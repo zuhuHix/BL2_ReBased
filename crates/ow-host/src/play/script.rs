@@ -1,0 +1,237 @@
+//! Owner: lane H-PLAY-SYNC. Extended `--play-script` parser preserving 100% compatibility with
+//! `ow_assets::movement::walk::parse_script` while adding scriptable gameplay actions
+//! (`interact`, `reload`, `phaselock`, `wait`).
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon). Host scripting format (not a game format; UNVERIFIED).
+//!
+//! **Syntax:**
+//! - Blank lines and `#` comments are skipped.
+//! - Every `walk::parse_script` line (`seconds forward strafe actions yaw name...`) parses to the exact
+//!   same [`Segment`]; the `actions` column accepts `0`, `1`, `j`, `f`, `jf`, `fj`, `1f` plus optional
+//!   single-letter flags `e` (interact on first tick), `r` (reload on first tick), `p` (phaselock on
+//!   first tick), `w` (explicit wait / no-op), or comma-separated words (`interact`, `reload`,
+//!   `phaselock`, `fire`, `jump`, `wait`).
+//! - Shorthand directive lines:
+//!   - `wait <seconds> [name...]`
+//!   - `interact [seconds] [name...]` (defaults to one simulation tick when `seconds` is omitted)
+//!   - `reload [seconds] [name...]`
+//!   - `phaselock [seconds] [name...]`
+
+use std::borrow::Cow;
+
+use crate::movement::walk::Segment;
+use crate::play::step_seconds;
+
+/// Per-segment gameplay action triggers beyond `Segment::jump` and `Segment::fire` (fired on the
+/// segment's first simulation tick, matching `Segment::jump`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SegmentActions {
+    pub interact: bool,
+    pub reload: bool,
+    pub phaselock: bool,
+}
+
+impl SegmentActions {
+    pub const fn none() -> Self {
+        Self {
+            interact: false,
+            reload: false,
+            phaselock: false,
+        }
+    }
+
+    pub const fn any(&self) -> bool {
+        self.interact || self.reload || self.phaselock
+    }
+}
+
+/// Parsed play script: standard movement/fire [`Segment`]s paired 1-to-1 with [`SegmentActions`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PlayScript {
+    pub segments: Vec<Segment>,
+    pub actions: Vec<SegmentActions>,
+}
+
+impl PlayScript {
+    /// Wraps plain `walk` segments with no extra gameplay actions.
+    pub fn from_segments(segments: Vec<Segment>) -> Self {
+        let actions = vec![SegmentActions::none(); segments.len()];
+        Self { segments, actions }
+    }
+
+    pub fn push(&mut self, segment: Segment, action: SegmentActions) {
+        self.segments.push(segment);
+        self.actions.push(action);
+    }
+
+    pub fn actions_for(&self, segment: usize) -> SegmentActions {
+        self.actions.get(segment).copied().unwrap_or_default()
+    }
+}
+
+/// Parses an action token into `(jump, fire, SegmentActions)`.
+fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), String> {
+    if token.is_empty() {
+        return Err("empty actions token".into());
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower == "0" || lower == "wait" {
+        return Ok((false, false, SegmentActions::none()));
+    }
+    // Named word or comma-separated words (e.g. `interact`, `fire,reload`, `phaselock`).
+    if lower.contains(',') || matches!(lower.as_str(), "jump" | "fire" | "interact" | "reload" | "phaselock") {
+        let mut jump = false;
+        let mut fire = false;
+        let mut extra = SegmentActions::none();
+        for part in lower.split(',') {
+            match part {
+                "0" | "wait" => {}
+                "1" | "j" | "jump" => jump = true,
+                "f" | "fire" => fire = true,
+                "e" | "interact" => extra.interact = true,
+                "r" | "reload" => extra.reload = true,
+                "p" | "phaselock" => extra.phaselock = true,
+                other => {
+                    return Err(format!(
+                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, or wait)"
+                    ));
+                }
+            }
+        }
+        return Ok((jump, fire, extra));
+    }
+
+    // Compact flag string (compatible with walk::parse_script: 1, j, f, jf, fj, 1f, plus e, r, p, w).
+    let mut jump = false;
+    let mut fire = false;
+    let mut extra = SegmentActions::none();
+    for ch in lower.chars() {
+        match ch {
+            '1' | 'j' => jump = true,
+            'f' => fire = true,
+            'e' => extra.interact = true,
+            'r' => extra.reload = true,
+            'p' => extra.phaselock = true,
+            'w' => {}
+            _ => {
+                return Err(format!(
+                    "the actions must be 0, 1 (or j), f, e, r, p, wait, or combinations thereof (got {token:?})"
+                ));
+            }
+        }
+    }
+    Ok((jump, fire, extra))
+}
+
+/// Parses a shorthand directive (`wait`, `interact`, `reload`, `phaselock`) if the line starts with one.
+fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, SegmentActions), String>> {
+    let mut words = line.split_whitespace();
+    let head = words.next()?.to_ascii_lowercase();
+    let (default_name, extra, requires_duration) = match head.as_str() {
+        "wait" => ("wait", SegmentActions::none(), true),
+        "interact" => (
+            "interact",
+            SegmentActions {
+                interact: true,
+                ..SegmentActions::none()
+            },
+            false,
+        ),
+        "reload" => (
+            "reload",
+            SegmentActions {
+                reload: true,
+                ..SegmentActions::none()
+            },
+            false,
+        ),
+        "phaselock" => (
+            "phaselock",
+            SegmentActions {
+                phaselock: true,
+                ..SegmentActions::none()
+            },
+            false,
+        ),
+        _ => return None,
+    };
+
+    let bad = |what: &str| format!("script line {line_no}: {what}: {line:?}");
+    let rest: Vec<&str> = words.collect();
+    let (seconds, name_words) = if requires_duration {
+        let Some(first) = rest.first() else {
+            return Some(Err(bad("wait requires a duration in seconds")));
+        };
+        let Ok(secs) = first.parse::<f64>() else {
+            return Some(Err(bad("wait seconds is not a number")));
+        };
+        if !(secs.is_finite() && secs >= 0.0) {
+            return Some(Err(bad("wait seconds must be finite and >= 0")));
+        }
+        (secs, &rest[1..])
+    } else if let Some(first) = rest.first()
+        && let Ok(secs) = first.parse::<f64>()
+    {
+        if !(secs.is_finite() && secs >= 0.0) {
+            return Some(Err(bad("seconds must be finite and >= 0")));
+        }
+        (secs, &rest[1..])
+    } else {
+        (step_seconds(), &rest[..])
+    };
+
+    let name = if name_words.is_empty() {
+        default_name.to_string()
+    } else {
+        name_words.join(" ")
+    };
+    let mut seg = Segment::new("", seconds, 0.0, 0.0, false, 0);
+    seg.name = Cow::Owned(name);
+    Some(Ok((seg, extra)))
+}
+
+/// Parses `--play-script` text (module documentation).
+pub fn parse_play_script(text: &str) -> Result<PlayScript, String> {
+    let mut out = PlayScript::default();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line_no = n + 1;
+        if let Some(res) = try_parse_directive(line, line_no) {
+            let (seg, extra) = res?;
+            out.push(seg, extra);
+            continue;
+        }
+        let bad = |what: &str| format!("script line {line_no}: {what}: {line:?}");
+        let mut words = line.split_whitespace();
+        let mut number = |what: &str| -> Result<f64, String> {
+            let w = words.next().ok_or_else(|| bad(&format!("no {what}")))?;
+            w.parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| bad(&format!("{what} is not a number")))
+        };
+        let seconds = number("seconds")?;
+        let forward = number("forward")?;
+        let strafe = number("strafe")?;
+        if !(seconds >= 0.0) || !(-1.0..=1.0).contains(&forward) || !(-1.0..=1.0).contains(&strafe) {
+            return Err(bad("seconds must be 0 or more, forward and strafe within -1..1"));
+        }
+        let action_word = words.next().ok_or_else(|| bad("no actions"))?;
+        let (jump, fire, extra) = parse_action_token(action_word).map_err(|e| bad(&e))?;
+        let yaw = words
+            .next()
+            .and_then(|w| w.parse::<i32>().ok())
+            .ok_or_else(|| bad("yaw is not a whole number"))?;
+        let name: Vec<&str> = words.collect();
+        let mut seg = Segment::new("", seconds, forward, strafe, jump, yaw);
+        seg.name = Cow::Owned(name.join(" "));
+        seg.fire = fire;
+        out.push(seg, extra);
+    }
+    Ok(out)
+}

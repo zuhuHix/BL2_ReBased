@@ -12,13 +12,14 @@
 
 use ow_core::num::pow_f64;
 
+use crate::down::DownPhase;
 use crate::frame::Mat4;
-use crate::sim::ShotView;
+use crate::sim::{HudSnapshot, ShotView};
 
 /// How long the impact marker stays, simulation steps (2 s at 1/60 s).
 pub const MARKER_STEPS: u64 = 120;
 /// How many rectangles one frame may draw.
-pub const MAX_RECTS: usize = 16;
+pub const MAX_RECTS: usize = 24;
 
 /// A filled rectangle: pixels `x0..x1` by `y0..y1` (top left origin) in an sRGB colour.
 #[non_exhaustive]
@@ -43,6 +44,64 @@ const BARREL: [u8; 4] = [40, 41, 44, 255];
 const FLASH: [u8; 4] = [255, 214, 90, 255];
 const HIT: [u8; 4] = [230, 40, 40, 255];
 const NOT_YET: [u8; 4] = [255, 150, 30, 255];
+const BAR_BG: [u8; 4] = [24, 26, 30, 255];
+const HEALTH_FILL: [u8; 4] = [208, 46, 46, 255];
+const SHIELD_FILL: [u8; 4] = [56, 166, 232, 255];
+const FFYL_FILL: [u8; 4] = [235, 160, 36, 255];
+const PROMPT_FILL: [u8; 4] = [235, 224, 120, 255];
+
+/// [`rects`] plus placeholder bottom-left health/shield/FFYL/prompt status bars when `hud` is present
+/// (host stand-in debug overlay, UNVERIFIED as the game's HUD).
+pub fn rects_with_hud(
+    width: u32,
+    height: u32,
+    shot: Option<&ShotView>,
+    hud: Option<&HudSnapshot>,
+    view_proj: &Mat4,
+) -> Vec<Rect> {
+    let mut out = rects(width, height, shot, view_proj);
+    let Some(hud) = hud else { return out };
+    if width == 0 || height == 0 {
+        return out;
+    }
+    let (w, h) = (width as f32, height as f32);
+    let bar_w = (w * 0.18).clamp(80.0, 240.0);
+    let x0 = (w * 0.03).clamp(12.0, 48.0);
+    let mut y = h - (h * 0.05).clamp(20.0, 48.0);
+    if let (Some(hp), Some(max_hp)) = (hud.health, hud.max_health)
+        && hp.is_finite()
+        && max_hp.is_finite()
+        && max_hp > 0.0
+    {
+        let frac = (hp / max_hp).clamp(0.0, 1.0);
+        out.push(Rect::new(x0, y - 10.0, x0 + bar_w, y, BAR_BG));
+        if frac > 0.0 {
+            out.push(Rect::new(x0, y - 10.0, x0 + bar_w * frac, y, HEALTH_FILL));
+        }
+        y -= 14.0;
+    }
+    if let (Some(sh), Some(max_sh)) = (hud.shield, hud.max_shield)
+        && sh.is_finite()
+        && max_sh.is_finite()
+        && max_sh > 0.0
+    {
+        let frac = (sh / max_sh).clamp(0.0, 1.0);
+        out.push(Rect::new(x0, y - 8.0, x0 + bar_w, y, BAR_BG));
+        if frac > 0.0 {
+            out.push(Rect::new(x0, y - 8.0, x0 + bar_w * frac, y, SHIELD_FILL));
+        }
+        y -= 12.0;
+    }
+    if matches!(hud.down_phase, DownPhase::Downed | DownPhase::BleedingOut | DownPhase::Respawning) {
+        out.push(Rect::new(x0, y - 8.0, x0 + bar_w, y, FFYL_FILL));
+    }
+    if hud.target_prompt.is_some() {
+        let cx = w / 2.0;
+        let cy = h * 0.62;
+        out.push(Rect::new(cx - 24.0, cy - 3.0, cx + 24.0, cy + 3.0, PROMPT_FILL));
+    }
+    out
+}
 
 /// The overlay of a `width` x `height` frame (module documentation).
 pub fn rects(width: u32, height: u32, shot: Option<&ShotView>, view_proj: &Mat4) -> Vec<Rect> {

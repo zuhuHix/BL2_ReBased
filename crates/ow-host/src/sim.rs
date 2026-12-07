@@ -14,7 +14,13 @@
 use std::fmt;
 use std::time::Duration;
 
+use ow_core::DetMap;
 use ow_core::units::Rotator;
+use ow_ui::movie::AsValue;
+
+use crate::anim::arms::ArmsAction;
+use crate::anim::pawns::WorldPawnSnapshot;
+use crate::down::DownPhase;
 
 /// What the host tells the simulation, in the order it happened since the last step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +32,33 @@ pub enum HostCommand {
     CloseRequested,
     /// The player's input since the last step (lane H4-PLAY, `crate::play`).
     Play(PlayInput),
+    /// Wave-2 gameplay action presses (`E` interact, `R` reload, `F` action skill / Phaselock) since the last step
+    /// (lane H-PLAY-SYNC).
+    PlayActions(PlayActions),
+}
+
+/// One-shot Wave-2 gameplay action presses gathered since the last step (lane H-PLAY-SYNC).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PlayActions {
+    /// Interact / use (`E`) was pressed since the last step.
+    pub interact: bool,
+    /// Reload (`R`) was pressed since the last step.
+    pub reload: bool,
+    /// Action skill / Phaselock (`F`) was pressed since the last step.
+    pub phaselock: bool,
+}
+
+impl PlayActions {
+    /// Constructs a [`PlayActions`] message with all three action flags.
+    pub const fn new(interact: bool, reload: bool, phaselock: bool) -> Self {
+        Self { interact, reload, phaselock }
+    }
+
+    /// True when any action press is set.
+    pub const fn any(&self) -> bool {
+        self.interact || self.reload || self.phaselock
+    }
 }
 
 /// The player's input gathered by the host since the last step: the keys held now, the presses since the last step,
@@ -87,6 +120,94 @@ pub struct Snapshot {
     /// The loaded world's placed pawns as its last tick left them, when the play mode runs on a world (lane
     /// H-WORLD); the drawer places their meshes from these and never writes back.
     pub pawns: Option<Vec<crate::world::PawnActor>>,
+    /// One-shot first-person arms action triggered during this frame's steps (lane H-PLAY-SYNC; host stand-in,
+    /// UNVERIFIED in game).
+    pub arms_action: Option<ArmsAction>,
+    /// Rich world pawn and loot-marker snapshots (role, alive/downed/dead pose state, visibility) for
+    /// `PawnLayer::sync_snapshots` (lane H-PLAY-SYNC).
+    pub pawn_snapshots: Option<Vec<WorldPawnSnapshot>>,
+    /// Gameplay HUD summary (health, shield, ammo, down phase, interact prompt, mission/Phaselock state, world
+    /// tick/halt status; lane H-PLAY-SYNC).
+    pub hud: Option<HudSnapshot>,
+    /// Headless or windowed Ruffle UI movie state (loaded handles, callback counts, watched ActionScript
+    /// variables; lane H-PLAY-SYNC).
+    pub ui: Option<UiSnapshot>,
+    /// Non-fatal gameplay stops (`NotYet` refusals or subsystem errors) observed on this frame without swallowing
+    /// (lane H-PLAY-SYNC).
+    pub diagnostics: Vec<GameplayStop>,
+}
+
+/// Active Phaselock status surfaced on [`HudSnapshot`] (lane H-PLAY-SYNC, UNVERIFIED in game).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PhaselockHudState {
+    pub active_target: Option<String>,
+    pub state_name: Option<String>,
+    pub lifted: bool,
+    pub on_cooldown: bool,
+    pub duration_seconds: Option<f32>,
+    pub cooldown_remaining: Option<f32>,
+    pub cooldown_max: Option<f32>,
+}
+
+/// Plain-data gameplay HUD state carried across the `Send` snapshot boundary (lane H-PLAY-SYNC; host stand-in,
+/// UNVERIFIED in game).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HudSnapshot {
+    pub health: Option<f32>,
+    pub max_health: Option<f32>,
+    pub shield: Option<f32>,
+    pub max_shield: Option<f32>,
+    pub ammo_in_clip: Option<i32>,
+    pub ammo_clip_size: Option<i32>,
+    pub ammo_total: Option<i32>,
+    pub reloading: bool,
+    pub down_phase: DownPhase,
+    pub bleedout_remaining: f32,
+    pub target_prompt: Option<String>,
+    pub interact_status: Option<String>,
+    pub mission_status: Option<String>,
+    pub phaselock: Option<PhaselockHudState>,
+    pub active_arms_action: Option<ArmsAction>,
+    pub world_ticks: u64,
+    pub world_halted: Option<String>,
+}
+
+/// One loaded Ruffle movie's status in [`UiSnapshot`] (lane H-PLAY-SYNC).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovieStatus {
+    pub handle: u64,
+    pub path: String,
+    pub paused: bool,
+    pub frames_stepped: u64,
+}
+
+/// Plain-data Ruffle UI state carried across the `Send` snapshot boundary (lane H-PLAY-SYNC, UNVERIFIED in game).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UiSnapshot {
+    pub backend_wgpu: bool,
+    pub movies: Vec<MovieStatus>,
+    pub total_callbacks: u64,
+    pub last_step_callbacks: u64,
+    pub post_widget_init_due: bool,
+    /// Watched ActionScript variables (`path -> value`), in deterministic sorted order.
+    pub variables: DetMap<String, AsValue>,
+    /// Last non-fatal UI error or `NotYet` notice, if any.
+    pub last_error: Option<String>,
+}
+
+/// One non-fatal subsystem stop (`NotYet` or error) surfaced on [`Snapshot::diagnostics`] without swallowing.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameplayStop {
+    pub step: u64,
+    pub subsystem: String,
+    pub not_yet: bool,
+    pub partial_writes: bool,
+    pub message: String,
 }
 
 /// The last shot, as the overlay draws it: where it hit and how long ago.
@@ -159,6 +280,11 @@ impl Simulation for StubWorld {
             finished: false,
             shot: None,
             pawns: None,
+            arms_action: None,
+            pawn_snapshots: None,
+            hud: None,
+            ui: None,
+            diagnostics: Vec::new(),
         })
     }
 }
@@ -167,7 +293,11 @@ impl Simulation for StubWorld {
 const _: fn() = || {
     fn is_send<T: Send>() {}
     is_send::<HostCommand>();
+    is_send::<PlayActions>();
     is_send::<Snapshot>();
+    is_send::<HudSnapshot>();
+    is_send::<UiSnapshot>();
+    is_send::<GameplayStop>();
     is_send::<SimError>();
 };
 

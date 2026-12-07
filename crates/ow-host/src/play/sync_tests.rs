@@ -1,0 +1,1158 @@
+//! Owner: lane H-PLAY-SYNC. Synthetic Wave-2 integration tests for `PlayWorld` + `GameplayWorld` +
+//! `GameplayWorldLink` + `HeadlessUiHost` + `PawnLayer::sync_snapshots` + `parse_play_script` +
+//! `InputCollector`/`ActionBridge` + `overlay::rects_with_hud`.
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon). Invented synthetic worlds, classes, geometry, and SWFs only
+//! (AGENTS.md rule 9; zero game bytes).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use ow_attr::registry::AttributeSystem;
+use ow_balance::types::{
+    AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
+};
+use ow_core::ParityMode;
+use ow_core::units::Rotator;
+use ow_defs::DefStore;
+use ow_object::heap::{ObjectSpace, Origin};
+use ow_object::ids::{ClassId, ObjRef, PropAddr, StructId};
+use ow_object::layout::{PropKind, PropertyDecl};
+use ow_object::value::Value;
+use ow_ui::movie::{AsValue, MovieDescriptor, MovieService};
+use ow_vm::api::Vm;
+use ow_vm::error::VmError;
+use ow_world::pools::{Counters, PoolRef};
+use ow_world::world::{BalanceState, World};
+use ruffle_core::swf::{self, Compression, FileAttributes, Fixed8, Header, Rectangle, Tag, Twips};
+use winit::keyboard::KeyCode;
+
+use super::*;
+use crate::anim::arms::ArmsAction;
+use crate::anim::pawns::{PawnLayer, PawnPoseState, PawnRole, loot_marker_pawn};
+use crate::down::{
+    DownConfig, DownConstraints, DownPhase, FFYL_CRAWL_SPEED_SCALE, FFYL_EYE_HEIGHT, HostDownState, RespawnHandoff,
+    StationSelectionSource,
+};
+use crate::frame::Mat4;
+use crate::movement::collide::{Brush, CollisionWorld};
+use crate::movement::geom::ZERO;
+use crate::movement::mover::{MovementParams, Mover};
+use crate::movement::walk::{self, SANCTUARY_SCRIPT};
+use crate::nav::NavMap;
+use crate::overlay;
+use crate::play::script::{PlayScript, parse_play_script};
+use crate::play::ui_layer::{HeadlessUiHost, install_headless_movie_service};
+use crate::play::world_sync::{
+    AUTHORITATIVE_TELEPORT_EPSILON, GameplayStep, GameplayStepReply, GameplayStepRequest, GameplayWorld,
+    GameplayWorldLink, PAWN_HIT_BRUSH_SENTINEL,
+};
+use crate::sim::{HostCommand, HudSnapshot, PlayActions, PlayInput, Simulation};
+use crate::weapon::{Gun, WeaponStats};
+use crate::world::{LoadSummary, WorldFrame};
+
+const FRAME_60: Duration = Duration::from_micros(16_667);
+
+fn rot_zero() -> Rotator {
+    Rotator::new(0, 0, 0)
+}
+
+fn empty_nav() -> NavMap {
+    NavMap::new(Vec::new())
+}
+
+fn cuboid(lo: V3, hi: V3, source: u32) -> Brush {
+    let mut points = Vec::new();
+    for i in 0..8 {
+        points.push([
+            if i & 4 == 0 { lo[0] } else { hi[0] },
+            if i & 2 == 0 { lo[1] } else { hi[1] },
+            if i & 1 == 0 { lo[2] } else { hi[2] },
+        ]);
+    }
+    Brush::from_hull(&points, &[], source).expect("synthetic cuboid brush")
+}
+
+fn flat_arena() -> CollisionWorld {
+    CollisionWorld::new(vec![
+        cuboid([-5000.0, -5000.0, -100.0], [5000.0, 5000.0, 0.0], 0),
+        cuboid([900.0, -5000.0, 0.0], [1000.0, 5000.0, 400.0], 1),
+    ])
+}
+
+fn maya_mover(loc: V3, rot: Rotator) -> Mover {
+    Mover::spawn(MovementParams::maya(), loc, rot)
+}
+
+fn default_balance() -> BalanceState {
+    let snap = BalanceSnapshot::new(
+        Playthrough::NORMAL,
+        OpLevel::new(0).unwrap(),
+        PlayerCount::SINGLE,
+        ExpLevel::new(8),
+        GameStage(8),
+        AwesomeLevel::new(0),
+        LevelCapUpgrades::ALL,
+    )
+    .unwrap();
+    BalanceState::new(snap)
+}
+
+fn add_struct(space: &mut ObjectSpace, path: &str, fields: &[(&str, PropKind)]) -> StructId {
+    let props = fields
+        .iter()
+        .map(|(name, kind)| PropertyDecl::new(space.names.intern(name), kind.clone()))
+        .collect();
+    space.classes.define_struct(path, None, props).unwrap()
+}
+
+fn add_class(
+    space: &mut ObjectSpace,
+    path: &str,
+    super_cls: Option<ClassId>,
+    props: &[(&str, PropKind)],
+) -> ClassId {
+    let decls = props
+        .iter()
+        .map(|(name, kind)| PropertyDecl::new(space.names.intern(name), kind.clone()))
+        .collect();
+    space.classes.define(path, super_cls, decls).unwrap()
+}
+
+fn write_prop(world: &mut World, o: ObjRef, name: &str, v: Value) {
+    let class = world.vm.space.heap.get(o).unwrap().class;
+    let p = world.vm.space.prop(class, name).unwrap_or_else(|| panic!("no prop {name}"));
+    world.vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+}
+
+fn read_vec(world: &World, o: ObjRef, name: &str) -> [f32; 3] {
+    let class = world.vm.space.heap.get(o).unwrap().class;
+    let p = world.vm.space.prop(class, name).unwrap();
+    let Value::Struct(sv) = world.vm.space.read(o, PropAddr::scalar(p)).unwrap() else {
+        panic!("expected vector struct");
+    };
+    let f = |v: &Value| match *v {
+        Value::Float(x) => x,
+        _ => panic!("expected float"),
+    };
+    [f(&sv.fields[0]), f(&sv.fields[1]), f(&sv.fields[2])]
+}
+
+fn vec_val(ty: StructId, loc: [f32; 3]) -> Value {
+    Value::structure(ty, vec![Value::Float(loc[0]), Value::Float(loc[1]), Value::Float(loc[2])])
+}
+
+fn rot_val(ty: StructId, rot: Rotator) -> Value {
+    Value::structure(ty, vec![Value::Int(rot.pitch), Value::Int(rot.yaw), Value::Int(rot.roll)])
+}
+
+struct ToyIds {
+    vec_ty: StructId,
+    rot_ty: StructId,
+    pool_ref_ty: StructId,
+    world_info_cls: ClassId,
+    controller_cls: ClassId,
+    player_pawn_cls: ClassId,
+    enemy_pawn_cls: ClassId,
+    weapon_cls: ClassId,
+    pickup_cls: ClassId,
+    pool_cls: ClassId,
+    health_pool_cls: ClassId,
+    shield_pool_cls: ClassId,
+    pool_mgr_cls: ClassId,
+    cyl_cls: ClassId,
+    skill_cls: ClassId,
+}
+
+fn build_synthetic_world(parity: ParityMode) -> (World, ToyIds) {
+    let mut space = ObjectSpace::new();
+    let obj_cls = add_class(&mut space, "Core.Object", None, &[]);
+    let any_obj = PropKind::Object { class: obj_cls };
+
+    let vec_ty = add_struct(
+        &mut space,
+        "Core.Object.Vector",
+        &[("X", PropKind::Float), ("Y", PropKind::Float), ("Z", PropKind::Float)],
+    );
+    let rot_ty = add_struct(
+        &mut space,
+        "Core.Object.Rotator",
+        &[("Pitch", PropKind::Int), ("Yaw", PropKind::Int), ("Roll", PropKind::Int)],
+    );
+    let pool_ref_ty = add_struct(
+        &mut space,
+        "Engine.ResourcePoolReference",
+        &[
+            ("PoolManager", any_obj.clone()),
+            ("PoolIndexInManager", PropKind::Byte { enum_: None }),
+            ("PoolGUID", PropKind::Byte { enum_: None }),
+            ("Data", any_obj.clone()),
+        ],
+    );
+
+    let cyl_cls = add_class(
+        &mut space,
+        "Engine.CylinderComponent",
+        Some(obj_cls),
+        &[
+            ("CollisionRadius", PropKind::Float),
+            ("CollisionHeight", PropKind::Float),
+        ],
+    );
+    let actor_cls = add_class(
+        &mut space,
+        "Engine.Actor",
+        Some(obj_cls),
+        &[
+            ("Location", PropKind::Struct(vec_ty)),
+            ("Rotation", PropKind::Struct(rot_ty)),
+            ("Velocity", PropKind::Struct(vec_ty)),
+            ("CollisionComponent", PropKind::Object { class: cyl_cls }),
+            ("Components", PropKind::Array(Box::new(any_obj.clone()))),
+            ("bDeleteMe", PropKind::Bool),
+            ("Role", PropKind::Byte { enum_: None }),
+        ],
+    );
+    let world_info_cls = add_class(
+        &mut space,
+        "Engine.WorldInfo",
+        Some(actor_cls),
+        &[
+            ("TimeSeconds", PropKind::Float),
+            ("DeltaSeconds", PropKind::Float),
+        ],
+    );
+    let pool_cls = add_class(
+        &mut space,
+        "Engine.ResourcePool",
+        Some(obj_cls),
+        &[
+            ("CurrentValue", PropKind::Float),
+            ("MaxValue", PropKind::Float),
+            ("MinValue", PropKind::Float),
+            ("LastValue", PropKind::Float),
+            ("LastMaxValue", PropKind::Float),
+            ("LastMinValue", PropKind::Float),
+            ("PoolGUID", PropKind::Byte { enum_: None }),
+            ("bIsAuthoritative", PropKind::Bool),
+            ("bEnableAutoClamp", PropKind::Bool),
+            ("bIsCreatedAndNotModified", PropKind::Bool),
+        ],
+    );
+    let health_pool_cls = add_class(&mut space, "WillowGame.HealthResourcePool", Some(pool_cls), &[]);
+    let shield_pool_cls = add_class(&mut space, "WillowGame.ShieldResourcePool", Some(pool_cls), &[]);
+    let pool_mgr_cls = {
+        let name = space.names.intern("ResourcePools");
+        space
+            .classes
+            .define(
+                "Engine.ResourcePoolManager",
+                Some(actor_cls),
+                vec![PropertyDecl::new(name, PropKind::Object { class: pool_cls }).with_array_dim(16)],
+            )
+            .unwrap()
+    };
+    let weapon_cls = add_class(
+        &mut space,
+        "WillowGame.WillowWeapon",
+        Some(actor_cls),
+        &[
+            ("InstantHitDamage", PropKind::Float),
+            ("FireInterval", PropKind::Float),
+            ("ClipSize", PropKind::Int),
+            ("ShotCost", PropKind::Int),
+            ("ReloadTime", PropKind::Float),
+            ("ReloadCnt", PropKind::Int),
+            ("ProjectilesPerShot", PropKind::Int),
+            ("Spread", PropKind::Float),
+        ],
+    );
+    let pickup_cls = add_class(
+        &mut space,
+        "WillowGame.WillowPickup",
+        Some(actor_cls),
+        &[
+            ("bPickupable", PropKind::Bool),
+            ("Inventory", any_obj.clone()),
+        ],
+    );
+    let skill_cls = add_class(
+        &mut space,
+        "WillowGame.PhaselockSkill",
+        Some(actor_cls),
+        &[
+            ("LiftedPawn", any_obj.clone()),
+            ("SkillDuration", PropKind::Float),
+        ],
+    );
+    let controller_cls = add_class(
+        &mut space,
+        "WillowGame.WillowPlayerController",
+        Some(actor_cls),
+        &[
+            ("Pawn", any_obj.clone()),
+            ("ResourcePoolManager", PropKind::Object { class: pool_mgr_cls }),
+            ("CurrentSeenPickupable", PropKind::Object { class: pickup_cls }),
+            ("CurrentTouchedPickupable", PropKind::Object { class: pickup_cls }),
+            ("myHUD", any_obj.clone()),
+            ("ActionSkillCooldownPool", PropKind::Object { class: pool_cls }),
+        ],
+    );
+    let base_pawn_cls = add_class(
+        &mut space,
+        "Engine.Pawn",
+        Some(actor_cls),
+        &[
+            ("Controller", PropKind::Object { class: controller_cls }),
+            ("Weapon", PropKind::Object { class: weapon_cls }),
+            ("bIsInjured", PropKind::Bool),
+            ("bIsDead", PropKind::Bool),
+            ("HealthPool", PropKind::Struct(pool_ref_ty)),
+            ("ShieldPool", PropKind::Struct(pool_ref_ty)),
+            ("MaxHealth", PropKind::Int),
+            ("Health", PropKind::Int),
+        ],
+    );
+    let willow_pawn_cls = add_class(&mut space, "WillowGame.WillowPawn", Some(base_pawn_cls), &[]);
+    let player_pawn_cls = add_class(&mut space, "WillowGame.WillowPlayerPawn", Some(willow_pawn_cls), &[]);
+    let enemy_pawn_cls = add_class(&mut space, "WillowGame.WillowAIPawn", Some(willow_pawn_cls), &[]);
+
+    let sys = Rc::new(AttributeSystem::standard().unwrap());
+    let vm = Vm::new(space, DefStore::new_empty(), sys, parity);
+    let mut world = World::new(vm, default_balance(), &[]).unwrap();
+    if parity == ParityMode::Off {
+        world.vm.add_service(ow_world::pools::ResetIdleTimerOff(|_, _| Ok(()))).unwrap();
+        world.vm.add_service(ow_world::pools::ShieldPostStampHookOff(|_, _| Ok(()))).unwrap();
+    }
+
+    let ids = ToyIds {
+        vec_ty,
+        rot_ty,
+        pool_ref_ty,
+        world_info_cls,
+        controller_cls,
+        player_pawn_cls,
+        enemy_pawn_cls,
+        weapon_cls,
+        pickup_cls,
+        pool_cls,
+        health_pool_cls,
+        shield_pool_cls,
+        pool_mgr_cls,
+        cyl_cls,
+        skill_cls,
+    };
+    (world, ids)
+}
+
+fn alloc_world_info(world: &mut World, ids: &ToyIds) -> ObjRef {
+    let wi = world
+        .vm
+        .space
+        .alloc(ids.world_info_cls, "WorldInfo_0", None, Origin::Runtime)
+        .unwrap();
+    write_prop(world, wi, "TimeSeconds", Value::Float(10.0));
+    world.actors().borrow_mut().place_world_info(wi).unwrap();
+    wi
+}
+
+fn alloc_actor(world: &mut World, cls: ClassId, name: &str, loc: [f32; 3], rot: Rotator, ids: &ToyIds) -> ObjRef {
+    let o = world.vm.space.alloc(cls, name, None, Origin::Runtime).unwrap();
+    write_prop(world, o, "Location", vec_val(ids.vec_ty, loc));
+    write_prop(world, o, "Rotation", rot_val(ids.rot_ty, rot));
+    write_prop(world, o, "Velocity", vec_val(ids.vec_ty, [0.0, 0.0, 0.0]));
+    world.actors().borrow_mut().place(o).unwrap();
+    o
+}
+
+fn attach_cylinder(world: &mut World, actor: ObjRef, radius: f32, half_height: f32, ids: &ToyIds) -> ObjRef {
+    let cyl = world.vm.space.alloc(ids.cyl_cls, "Cyl_0", None, Origin::Runtime).unwrap();
+    write_prop(world, cyl, "CollisionRadius", Value::Float(radius));
+    write_prop(world, cyl, "CollisionHeight", Value::Float(half_height));
+    write_prop(world, actor, "CollisionComponent", Value::Object(Some(cyl)));
+    cyl
+}
+
+fn attach_pool(
+    world: &mut World,
+    mgr: ObjRef,
+    index: u32,
+    guid: u8,
+    pawn: ObjRef,
+    field: &str,
+    pool_cls: ClassId,
+    cur: f32,
+    max: f32,
+    ids: &ToyIds,
+) -> ObjRef {
+    let pool_name = format!("{field}_Pool_{index}");
+    let pool = world.vm.space.alloc(pool_cls, &pool_name, None, Origin::Runtime).unwrap();
+    write_prop(world, pool, "CurrentValue", Value::Float(cur));
+    write_prop(world, pool, "MaxValue", Value::Float(max));
+    write_prop(world, pool, "MinValue", Value::Float(0.0));
+    write_prop(world, pool, "LastValue", Value::Float(cur));
+    write_prop(world, pool, "LastMaxValue", Value::Float(max));
+    write_prop(world, pool, "PoolGUID", Value::Byte(guid));
+    write_prop(world, pool, "bIsAuthoritative", Value::Bool(true));
+    write_prop(world, pool, "bEnableAutoClamp", Value::Bool(true));
+    let p_pools = world.vm.space.prop(ids.pool_mgr_cls, "ResourcePools").unwrap();
+    world
+        .vm
+        .space
+        .write(mgr, PropAddr { prop: p_pools, index }, Value::Object(Some(pool)))
+        .unwrap();
+    let pool_ref = ow_world::pools::ref_value(
+        &world.vm.space,
+        ids.pool_ref_ty,
+        PoolRef::new(Some(mgr), index as u8, guid, Some(pool)),
+    )
+    .unwrap();
+    write_prop(world, pawn, field, pool_ref);
+    pool
+}
+
+/// Builds a tiny synthetic AVM1 SWF in memory that sets `bootTag = "ok"` and fires
+/// `getURL("fscommand:hud_ping", "1")` on frame 1 (zero game bytes).
+fn build_synthetic_hud_swf() -> Vec<u8> {
+    let mut actions = Vec::new();
+    // OP_PUSH (0x96): two string literals ("bootTag", "ok")
+    let mut push_payload = Vec::new();
+    push_payload.push(0x00);
+    push_payload.extend_from_slice(b"bootTag\0");
+    push_payload.push(0x00);
+    push_payload.extend_from_slice(b"ok\0");
+    actions.push(0x96);
+    actions.extend_from_slice(&(push_payload.len() as u16).to_le_bytes());
+    actions.extend_from_slice(&push_payload);
+    // OP_SET_VARIABLE (0x1D)
+    actions.push(0x1D);
+    // OP_GET_URL (0x83): "fscommand:hud_ping\0" + "1\0"
+    let mut url_payload = Vec::new();
+    url_payload.extend_from_slice(b"fscommand:hud_ping\0");
+    url_payload.extend_from_slice(b"1\0");
+    actions.push(0x83);
+    actions.extend_from_slice(&(url_payload.len() as u16).to_le_bytes());
+    actions.extend_from_slice(&url_payload);
+    // OP_END (0x00)
+    actions.push(0x00);
+
+    let header = Header {
+        compression: Compression::None,
+        version: 8,
+        stage_size: Rectangle {
+            x_min: Twips::ZERO,
+            x_max: Twips::from_pixels(320.0),
+            y_min: Twips::ZERO,
+            y_max: Twips::from_pixels(240.0),
+        },
+        frame_rate: Fixed8::from_f32(60.0),
+        num_frames: 1,
+    };
+    let tags = vec![
+        Tag::FileAttributes(FileAttributes::empty()),
+        Tag::DoAction(&actions),
+        Tag::ShowFrame,
+    ];
+    let mut out = Vec::new();
+    swf::write_swf(&header, &tags, &mut out).expect("synthetic SWF write");
+    out
+}
+
+fn synthetic_gun_stats() -> WeaponStats {
+    WeaponStats {
+        damage: 40.0,
+        fire_interval: 0.25,
+        projectiles: Some(1.0),
+        range: Some(5000.0),
+        notifications_not_applied: Vec::new(),
+        automatic_burst_count: 0,
+        burst_interval: 0.0,
+        spread_degrees: 0.0,
+        clip_size: Some(4),
+        shot_cost: 1,
+        reload_time: Some(0.5),
+        reload_complete_percent: 1.0,
+        initial_clip: Some(4),
+        initial_total_ammo: Some(40),
+        weapon_object: None,
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------ tests
+
+#[test]
+fn parse_play_script_matches_walk_parser_and_parses_extended_actions() {
+    let legacy_text = "\
+        # Standard walk script\n\
+        0.5 0 0 0 0 settle\n\
+        1.0 1 0 j 0 jump_run\n\
+        0.5 1 0 f 100 fire_walk\n\
+    ";
+    let legacy = walk::parse_script(legacy_text).unwrap();
+    let parsed = parse_play_script(legacy_text).unwrap();
+    assert_eq!(parsed.segments, legacy);
+    assert!(parsed.actions.iter().all(|a| !a.any()));
+
+    let from_sanctuary = PlayScript::from_segments(SANCTUARY_SCRIPT.to_vec());
+    assert_eq!(from_sanctuary.segments.len(), SANCTUARY_SCRIPT.len());
+    assert_eq!(from_sanctuary.actions.len(), SANCTUARY_SCRIPT.len());
+
+    let extended = "\
+        # Wave-2 play script\n\
+        wait 0.25\n\
+        1.0 0 0 interact 0\n\
+        reload 0.5\n\
+        phaselock\n\
+        0.5 1 0 f,e,r,p 0 combo\n\
+    ";
+    let ps = parse_play_script(extended).unwrap();
+    assert_eq!(ps.segments.len(), 5);
+    assert_eq!(ps.actions.len(), 5);
+    assert_eq!(ps.segments[0].name, "wait");
+    assert!(!ps.actions[0].any());
+    assert!(ps.actions[1].interact && !ps.actions[1].reload && !ps.actions[1].phaselock);
+    assert!(ps.actions[2].reload && !ps.actions[2].interact);
+    assert!(ps.actions[3].phaselock && !ps.actions[3].interact);
+    assert!(ps.segments[4].fire && ps.actions[4].interact && ps.actions[4].reload && ps.actions[4].phaselock);
+    assert_eq!(ps.segments[4].name, "combo");
+
+    // Empty script matches walk::parse_script (0 segments); malformed lines fail cleanly.
+    assert!(parse_play_script("").unwrap().segments.is_empty());
+    assert!(parse_play_script("wait -1.0").is_err());
+    assert!(parse_play_script("0.5 1 0 z_unknown 0").is_err());
+}
+
+#[test]
+fn input_collector_and_action_bridge_wire_e_r_f_without_breaking_fly_camera() {
+    let bridge = ActionBridge::default();
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+
+    // Pressing E sets BOTH fly-camera up AND latches interact (ignoring repeat and synthetic press).
+    input.key(KeyCode::KeyE, true, false, false);
+    input.key(KeyCode::KeyR, true, false, false);
+    input.key(KeyCode::KeyF, true, false, false);
+    let msg = input.take();
+    assert!(msg.up, "E must remain fly-camera up");
+    let actions = bridge.take();
+    assert!(actions.interact && actions.reload && actions.phaselock);
+
+    // Auto-repeat and synthetic presses do not re-latch one-shot actions.
+    input.key(KeyCode::KeyE, true, true, false);
+    input.key(KeyCode::KeyR, true, false, true);
+    input.key(KeyCode::KeyF, true, true, false);
+    let _ = input.take();
+    assert!(!bridge.take().any());
+
+    // Focus lost clears pending actions.
+    let mut direct = InputCollector::new(true);
+    direct.key(KeyCode::KeyE, true, false, false);
+    direct.key(KeyCode::KeyR, true, false, false);
+    direct.key(KeyCode::KeyF, true, false, false);
+    direct.focus_lost();
+    assert!(!direct.take_actions().any());
+}
+
+#[test]
+fn gameplay_world_and_headless_ui_refuse_parity_mode_reference_write_free() {
+    let (mut ref_world, _ids) = build_synthetic_world(ParityMode::Reference);
+    let before = Counters::read(&ref_world.vm);
+    assert!(ref_world.vm.service::<MovieService>().is_none());
+
+    // install_headless_movie_service must be a write-free no-op in ParityMode::Reference.
+    install_headless_movie_service(&mut ref_world.vm).unwrap();
+    assert!(ref_world.vm.service::<MovieService>().is_none());
+    let mid = Counters::read(&ref_world.vm);
+    assert_eq!(mid, before);
+
+    // GameplayWorld::new refuses ParityMode::Reference write-free with NotYet.
+    let err = match GameplayWorld::new(
+        ref_world,
+        flat_arena(),
+        empty_nav(),
+        Gun::new(Ok(synthetic_gun_stats())),
+        true,
+    ) {
+        Ok(_) => panic!("GameplayWorld::new must refuse ParityMode::Reference"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, VmError::NotYet(_)), "expected NotYet, got {err:?}");
+}
+
+#[test]
+fn play_world_pushes_mover_pose_and_pulls_back_authoritative_world_teleport() {
+    let (mut world, ids) = build_synthetic_world(ParityMode::Off);
+    let _wi = alloc_world_info(&mut world, &ids);
+    let ctrl = alloc_actor(&mut world, ids.controller_cls, "WillowPC_0", [0.0; 3], rot_zero(), &ids);
+    let pawn = alloc_actor(&mut world, ids.player_pawn_cls, "MayaPawn_0", [0.0, 0.0, 90.0], rot_zero(), &ids);
+    write_prop(&mut world, ctrl, "Pawn", Value::Object(Some(pawn)));
+    write_prop(&mut world, pawn, "Controller", Value::Object(Some(ctrl)));
+
+    let gw = GameplayWorld::new(
+        world,
+        flat_arena(),
+        empty_nav(),
+        Gun::new(Ok(synthetic_gun_stats())),
+        true,
+    )
+    .unwrap()
+    .with_player_handles(Some(ctrl), Some(pawn));
+
+    // Wrap GameplayWorld so we can inspect pushed world pawn pose and inject an authoritative teleport.
+    struct TeleportSpy {
+        inner: GameplayWorld,
+        pawn: ObjRef,
+        vec_ty: StructId,
+        saw_pushed_x: Rc<RefCell<Option<f32>>>,
+        trigger_teleport_at: u64,
+    }
+    impl GameplayStep for TeleportSpy {
+        fn step_gameplay(&mut self, req: &GameplayStepRequest) -> GameplayStepReply {
+            let mut reply = self.inner.step_gameplay(req);
+            let pushed = read_vec(self.inner.world(), self.pawn, "Location");
+            *self.saw_pushed_x.borrow_mut() = Some(pushed[0]);
+            if req.step == self.trigger_teleport_at {
+                // Authoritative server/world teleport far from pushed mover location.
+                let dest = [450.0f32, -120.0, 90.0];
+                let dest_rot = Rotator::new(0, 16384, 0);
+                write_prop(self.inner.world_mut(), self.pawn, "Location", vec_val(self.vec_ty, dest));
+                assert!((dest[0] - pushed[0]).abs() > AUTHORITATIVE_TELEPORT_EPSILON);
+                reply.authoritative_teleport = Some((dest, dest_rot));
+            }
+            reply
+        }
+        fn initial_frame(&self) -> WorldFrame {
+            self.inner.initial_frame()
+        }
+        fn initial_pawn_snapshots(&self) -> Vec<WorldPawnSnapshot> {
+            self.inner.initial_pawn_snapshots()
+        }
+        fn initial_down_constraints(&self) -> DownConstraints {
+            self.inner.initial_down_constraints()
+        }
+        fn initial_hud(&self) -> HudSnapshot {
+            self.inner.initial_hud()
+        }
+        fn initial_ui(&self) -> Option<UiSnapshot> {
+            self.inner.initial_ui()
+        }
+    }
+
+    let saw_pushed_x = Rc::new(RefCell::new(None));
+    let spy = TeleportSpy {
+        inner: gw,
+        pawn,
+        vec_ty: ids.vec_ty,
+        saw_pushed_x: Rc::clone(&saw_pushed_x),
+        trigger_teleport_at: 6,
+    };
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 90.0], rot_zero()),
+        None,
+        Rc::clone(&stats),
+    )
+    .with_gameplay_world(Box::new(spy));
+
+    // Walk forward for 5 steps: mover X increases and is pushed to world Maya pawn BEFORE tick.
+    let forward = PlayInput { forward: true, ..PlayInput::default() };
+    for _ in 0..5 {
+        sim.step(&[HostCommand::Play(forward)], FRAME_60).unwrap();
+    }
+    let pushed_x = saw_pushed_x.borrow().expect("pose must be pushed");
+    assert!(pushed_x > 1.0, "expected pushed pawn X > 1, got {pushed_x}");
+    assert!(
+        (pushed_x - sim.mover().location[0] as f32).abs() < 1e-3,
+        "pushed X {pushed_x} must match mover X {}",
+        sim.mover().location[0]
+    );
+
+    // Step 6 triggers authoritative world teleport to [450, -120, 90].
+    let snap = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    assert!((sim.mover().location[0] - 450.0).abs() < 1e-3);
+    assert!((sim.mover().location[1] - (-120.0)).abs() < 1e-3);
+    assert_eq!(sim.mover().velocity, ZERO);
+    let view = snap.view.expect("play snapshot must carry view");
+    assert!((view.eye[0] - 450.0).abs() < 1e-2);
+    assert_eq!(view.rotation.yaw, 16384);
+}
+
+#[test]
+fn play_world_weapon_combat_hits_enemy_pawn_reloads_and_triggers_arms_actions() {
+    let (mut world, ids) = build_synthetic_world(ParityMode::Off);
+    let _wi = alloc_world_info(&mut world, &ids);
+    let ctrl = alloc_actor(&mut world, ids.controller_cls, "WillowPC_0", [0.0; 3], rot_zero(), &ids);
+    let maya = alloc_actor(&mut world, ids.player_pawn_cls, "MayaPawn_0", [0.0, 0.0, 82.0], rot_zero(), &ids);
+    let enemy = alloc_actor(&mut world, ids.enemy_pawn_cls, "Bandit_0", [300.0, 0.0, 82.0], rot_zero(), &ids);
+    let weapon = alloc_actor(&mut world, ids.weapon_cls, "Pistol_0", [0.0; 3], rot_zero(), &ids);
+
+    write_prop(&mut world, weapon, "InstantHitDamage", Value::Float(35.0));
+    write_prop(&mut world, weapon, "FireInterval", Value::Float(0.2));
+    write_prop(&mut world, weapon, "ClipSize", Value::Int(4));
+    write_prop(&mut world, weapon, "ShotCost", Value::Int(1));
+    write_prop(&mut world, weapon, "ReloadTime", Value::Float(0.5));
+    write_prop(&mut world, weapon, "ReloadCnt", Value::Int(4));
+    write_prop(&mut world, weapon, "ProjectilesPerShot", Value::Int(1));
+    write_prop(&mut world, weapon, "Spread", Value::Float(0.0));
+
+    let mgr = alloc_actor(&mut world, ids.pool_mgr_cls, "PoolMgr_0", [0.0; 3], rot_zero(), &ids);
+    write_prop(&mut world, ctrl, "ResourcePoolManager", Value::Object(Some(mgr)));
+    write_prop(&mut world, ctrl, "Pawn", Value::Object(Some(maya)));
+    write_prop(&mut world, maya, "Controller", Value::Object(Some(ctrl)));
+    write_prop(&mut world, maya, "Weapon", Value::Object(Some(weapon)));
+    let _maya_hp = attach_pool(&mut world, mgr, 0, 1, maya, "HealthPool", ids.health_pool_cls, 120.0, 120.0, &ids);
+    let _maya_sh = attach_pool(&mut world, mgr, 1, 2, maya, "ShieldPool", ids.shield_pool_cls, 60.0, 60.0, &ids);
+    let _enemy_hp = attach_pool(&mut world, mgr, 2, 3, enemy, "HealthPool", ids.health_pool_cls, 100.0, 100.0, &ids);
+    write_prop(&mut world, enemy, "Health", Value::Int(100));
+    write_prop(&mut world, enemy, "MaxHealth", Value::Int(100));
+
+    // weapon_override = false so GameplayWorld auto-resolves Pistol_0 from Maya's equipped Weapon slot!
+    let gw = GameplayWorld::new(
+        world,
+        flat_arena(),
+        empty_nav(),
+        Gun::new(Err(crate::weapon::equipped_weapon())),
+        false,
+    )
+    .unwrap()
+    .with_player_handles(Some(ctrl), Some(maya));
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 82.0], rot_zero()),
+        None,
+        Rc::clone(&stats),
+    )
+    .with_gameplay_world(Box::new(gw));
+
+    // Fire at the enemy straight ahead along +X.
+    let fire = PlayInput { fire: true, ..PlayInput::default() };
+    let snap = sim.step(&[HostCommand::Play(fire)], FRAME_60).unwrap();
+    assert_eq!(snap.arms_action, Some(ArmsAction::Fire));
+    let hud = snap.hud.as_ref().expect("hud must be populated");
+    assert_eq!(hud.health, Some(120.0));
+    assert_eq!(hud.shield, Some(60.0));
+    assert_eq!(hud.ammo_in_clip, Some(3));
+    assert_eq!(hud.ammo_clip_size, Some(4));
+
+    {
+        let stats_ref = stats.borrow();
+        let shots = &stats_ref.shots;
+        assert_eq!(shots.len(), 1);
+        let hit = shots[0].0.hit.expect("shot must strike the enemy pawn");
+        assert_eq!(hit.brush, PAWN_HIT_BRUSH_SENTINEL);
+        assert!(shots[0].1.contains("Bandit_0"), "unexpected shot label: {}", shots[0].1);
+    }
+
+    // Press R to reload: emits ArmsAction::Reload and HUD reports reloading.
+    let reload_snap = sim
+        .step(
+            &[
+                HostCommand::Play(PlayInput::default()),
+                HostCommand::PlayActions(PlayActions::new(false, true, false)),
+            ],
+            FRAME_60,
+        )
+        .unwrap();
+    assert_eq!(reload_snap.arms_action, Some(ArmsAction::Reload));
+    assert!(reload_snap.hud.as_ref().unwrap().reloading);
+}
+
+#[test]
+fn play_world_interact_prompt_and_phaselock_and_pawn_snapshots_work_together() {
+    let (mut world, ids) = build_synthetic_world(ParityMode::Off);
+    let _wi = alloc_world_info(&mut world, &ids);
+    let ctrl = alloc_actor(&mut world, ids.controller_cls, "WillowPC_0", [0.0; 3], rot_zero(), &ids);
+    let maya = alloc_actor(&mut world, ids.player_pawn_cls, "MayaPawn_0", [0.0, 0.0, 82.0], rot_zero(), &ids);
+    let _enemy = alloc_actor(&mut world, ids.enemy_pawn_cls, "Raider_0", [260.0, 0.0, 82.0], rot_zero(), &ids);
+    let pickup = alloc_actor(&mut world, ids.pickup_cls, "LootBox_0", [120.0, 0.0, 140.0], rot_zero(), &ids);
+    attach_cylinder(&mut world, pickup, 24.0, 24.0, &ids);
+    let skill = alloc_actor(&mut world, ids.skill_cls, "Phaselock_0", [0.0; 3], rot_zero(), &ids);
+    let cd_pool = world.vm.space.alloc(ids.pool_cls, "CooldownPool_0", None, Origin::Runtime).unwrap();
+    write_prop(&mut world, cd_pool, "CurrentValue", Value::Float(0.0));
+    write_prop(&mut world, cd_pool, "MaxValue", Value::Float(13.0));
+    write_prop(&mut world, pickup, "bPickupable", Value::Bool(true));
+    write_prop(&mut world, ctrl, "Pawn", Value::Object(Some(maya)));
+    write_prop(&mut world, ctrl, "CurrentSeenPickupable", Value::Object(Some(pickup)));
+    write_prop(&mut world, ctrl, "ActionSkillCooldownPool", Value::Object(Some(cd_pool)));
+    write_prop(&mut world, maya, "Controller", Value::Object(Some(ctrl)));
+
+    let gw = GameplayWorld::new(
+        world,
+        flat_arena(),
+        empty_nav(),
+        Gun::new(Ok(synthetic_gun_stats())),
+        true,
+    )
+    .unwrap()
+    .with_player_handles(Some(ctrl), Some(maya))
+    .with_phaselock(Some(skill), Some(cd_pool));
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 82.0], rot_zero()),
+        None,
+        Rc::clone(&stats),
+    )
+    .with_gameplay_world(Box::new(gw));
+
+    // First idle step: aimed pickup prompt and pawn snapshots (hidden Maya, visible Raider, LootBox marker).
+    let snap = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    let hud = snap.hud.as_ref().unwrap();
+    assert!(
+        hud.target_prompt.as_deref().is_some_and(|p| p.contains("LootBox_0")),
+        "expected LootBox_0 prompt, got {:?}",
+        hud.target_prompt
+    );
+    let snaps = snap.pawn_snapshots.as_ref().expect("pawn_snapshots must be populated");
+    assert!(snaps.iter().any(|s| s.actor.path.contains("MayaPawn_0") && s.visible == Some(false)));
+    assert!(
+        snaps
+            .iter()
+            .any(|s| s.actor.path.contains("Raider_0") && s.visible != Some(false) && s.pose_state == PawnPoseState::Alive)
+    );
+    assert!(snaps.iter().any(|s| s.actor.path.contains("LootBox_0") && s.role == PawnRole::LootMarker));
+
+    // Sync those snapshots into PawnLayer: enemy and loot marker spawn cleanly; hidden Maya stays invisible.
+    let mut layer = PawnLayer::new(Vec::new());
+    let report = layer.sync_snapshots(snaps, |s, placement| loot_marker_pawn(&s.actor.path, placement));
+    assert_eq!(report.spawn_failed.len(), 0);
+    assert_eq!(report.spawned.len(), snaps.len());
+    assert_eq!(layer.len(), snaps.len());
+
+    // Pressing E and F invokes HostInteract without panicking and surfaces any NotYet honestly on diagnostics.
+    let after = sim
+        .step(
+            &[
+                HostCommand::Play(PlayInput::default()),
+                HostCommand::PlayActions(PlayActions::new(true, false, true)),
+            ],
+            FRAME_60,
+        )
+        .unwrap();
+    let any_feedback = stats.borrow().interact_uses > 0
+        || stats.borrow().phaselock_casts > 0
+        || !after.diagnostics.is_empty();
+    assert!(any_feedback, "E/F interaction must either succeed or surface an explicit diagnostic");
+}
+
+#[test]
+fn play_world_down_constraints_gate_ffyl_and_apply_respawn_handoff() {
+    // Scripted GameplayStep simulating Alive -> Downed (FFYL) -> BleedingOut -> RespawnHandoff.
+    struct DownScript {
+        cfg: DownConfig,
+        phase: DownPhase,
+        handoff_at: u64,
+        dest_ref: ObjRef,
+        exit_ref: ObjRef,
+        last_req_fire: Rc<RefCell<bool>>,
+        last_req_interact: Rc<RefCell<bool>>,
+        last_req_phaselock: Rc<RefCell<bool>>,
+    }
+
+    impl GameplayStep for DownScript {
+        fn step_gameplay(&mut self, req: &GameplayStepRequest) -> GameplayStepReply {
+            *self.last_req_fire.borrow_mut() = req.fire_held;
+            *self.last_req_interact.borrow_mut() = req.interact_pressed;
+            *self.last_req_phaselock.borrow_mut() = req.phaselock_pressed;
+
+            let mut handoff = None;
+            if req.step == 1 {
+                self.phase = DownPhase::Downed;
+            } else if req.step == 3 {
+                self.phase = DownPhase::BleedingOut;
+            } else if req.step == self.handoff_at {
+                self.phase = DownPhase::Alive;
+                handoff = Some(RespawnHandoff {
+                    source: StationSelectionSource::ActiveStation,
+                    station_actor: None,
+                    teleport_dest: self.dest_ref,
+                    exit_point: self.exit_ref,
+                    exit_point_index: 0,
+                    location: [777.0, 222.0, 95.0],
+                    rotation: Rotator::new(0, 8192, 0),
+                    restored_health: Some(120.0),
+                    max_health: Some(120.0),
+                    restored_shield: Some(60.0),
+                    max_shield: Some(60.0),
+                    respawn_fee: Some(0),
+                });
+            }
+            let constraints = DownConstraints::for_phase(self.phase, &self.cfg, false);
+            GameplayStepReply {
+                down_state: HostDownState { phase: self.phase, ..HostDownState::default() },
+                down_constraints: constraints,
+                respawn_handoff: handoff,
+                hud: HudSnapshot { down_phase: self.phase, ..HudSnapshot::default() },
+                ..GameplayStepReply::default()
+            }
+        }
+
+        fn initial_frame(&self) -> WorldFrame {
+            WorldFrame::default()
+        }
+        fn initial_pawn_snapshots(&self) -> Vec<WorldPawnSnapshot> {
+            Vec::new()
+        }
+        fn initial_down_constraints(&self) -> DownConstraints {
+            DownConstraints::for_phase(DownPhase::Alive, &self.cfg, false)
+        }
+        fn initial_hud(&self) -> HudSnapshot {
+            HudSnapshot::default()
+        }
+        fn initial_ui(&self) -> Option<UiSnapshot> {
+            None
+        }
+    }
+
+    let mut space = ObjectSpace::new();
+    let obj_cls = add_class(&mut space, "Core.Object", None, &[]);
+    let dest_ref = space.alloc(obj_cls, "NewU_Dest", None, Origin::Runtime).unwrap();
+    let exit_ref = space.alloc(obj_cls, "NewU_Exit", None, Origin::Runtime).unwrap();
+
+    let cfg = DownConfig::default();
+    let last_fire = Rc::new(RefCell::new(false));
+    let last_interact = Rc::new(RefCell::new(false));
+    let last_phaselock = Rc::new(RefCell::new(false));
+    let ds = DownScript {
+        cfg: cfg.clone(),
+        phase: DownPhase::Alive,
+        handoff_at: 5,
+        dest_ref,
+        exit_ref,
+        last_req_fire: Rc::clone(&last_fire),
+        last_req_interact: Rc::clone(&last_interact),
+        last_req_phaselock: Rc::clone(&last_phaselock),
+    };
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 90.0], rot_zero()),
+        None,
+        Rc::clone(&stats),
+    )
+    .with_gameplay_world(Box::new(ds));
+
+    // Step 1 transitions into Downed (FFYL).
+    let s1 = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    assert_eq!(sim.down_constraints().phase, DownPhase::Downed);
+    assert_eq!(sim.mover().params.base_eye_height, FFYL_EYE_HEIGHT);
+    assert!(
+        (sim.mover().params.speed_fraction - MovementParams::maya().speed_fraction * FFYL_CRAWL_SPEED_SCALE).abs()
+            < 1e-6
+    );
+    assert_eq!(s1.hud.as_ref().unwrap().down_phase, DownPhase::Downed);
+
+    // Step 2 (in FFYL): pitch is clamped, fire stays allowed, interact & phaselock are gated off.
+    let extreme_pitch = PlayInput {
+        forward: true,
+        jump: true,
+        fire: true,
+        pitch: 20000,
+        ..PlayInput::default()
+    };
+    let s2 = sim
+        .step(
+            &[
+                HostCommand::Play(extreme_pitch),
+                HostCommand::PlayActions(PlayActions::new(true, true, true)),
+            ],
+            FRAME_60,
+        )
+        .unwrap();
+    assert!(*last_fire.borrow(), "firing must stay allowed in FFYL for Second Wind");
+    assert!(!*last_interact.borrow(), "interact must be disabled in FFYL");
+    assert!(!*last_phaselock.borrow(), "Phaselock must be disabled in FFYL");
+    let v2 = s2.view.unwrap();
+    assert!(
+        (cfg.ffyl_pitch_min..=cfg.ffyl_pitch_max).contains(&v2.rotation.pitch),
+        "FFYL pitch must be clamped to {}..={}, got {}",
+        cfg.ffyl_pitch_min,
+        cfg.ffyl_pitch_max,
+        v2.rotation.pitch
+    );
+
+    // Step 3 enters BleedingOut; Step 4 verifies firing is blocked during BleedingOut.
+    sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    assert_eq!(sim.down_constraints().phase, DownPhase::BleedingOut);
+    sim.step(&[HostCommand::Play(PlayInput { fire: true, ..PlayInput::default() })], FRAME_60)
+        .unwrap();
+    assert!(!*last_fire.borrow(), "firing must be locked during BleedingOut");
+
+    // Step 5 triggers RespawnHandoff -> Mover & ViewPose snap to New-U exit point and standing params return.
+    let s5 = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    assert_eq!(stats.borrow().respawns, 1);
+    assert!((sim.mover().location[0] - 777.0).abs() < 1e-3);
+    assert!((sim.mover().location[1] - 222.0).abs() < 1e-3);
+    assert!((sim.mover().location[2] - 95.0).abs() < 1e-3);
+    assert_eq!(sim.mover().params.base_eye_height, MovementParams::maya().base_eye_height);
+    let v5 = s5.view.unwrap();
+    assert!((v5.eye[0] - 777.0).abs() < 1e-2);
+    assert_eq!(v5.rotation.yaw, 8192);
+}
+
+#[test]
+fn headless_ruffle_ui_steps_with_play_world_and_syncs_hud_vars_and_overlay_fallback() {
+    let (mut world, ids) = build_synthetic_world(ParityMode::Off);
+    let _wi = alloc_world_info(&mut world, &ids);
+    let ctrl = alloc_actor(&mut world, ids.controller_cls, "WillowPC_0", [0.0; 3], rot_zero(), &ids);
+    let maya = alloc_actor(&mut world, ids.player_pawn_cls, "MayaPawn_0", [0.0, 0.0, 82.0], rot_zero(), &ids);
+    let mgr = alloc_actor(&mut world, ids.pool_mgr_cls, "PoolMgr_0", [0.0; 3], rot_zero(), &ids);
+    write_prop(&mut world, ctrl, "ResourcePoolManager", Value::Object(Some(mgr)));
+    write_prop(&mut world, ctrl, "Pawn", Value::Object(Some(maya)));
+    write_prop(&mut world, maya, "Controller", Value::Object(Some(ctrl)));
+    let _hp = attach_pool(&mut world, mgr, 0, 1, maya, "HealthPool", ids.health_pool_cls, 95.0, 120.0, &ids);
+    let _sh = attach_pool(&mut world, mgr, 1, 2, maya, "ShieldPool", ids.shield_pool_cls, 45.0, 60.0, &ids);
+
+    let mut gw = GameplayWorld::new(
+        world,
+        flat_arena(),
+        empty_nav(),
+        Gun::new(Ok(synthetic_gun_stats())),
+        true,
+    )
+    .unwrap()
+    .with_player_handles(Some(ctrl), Some(maya));
+
+    let swf_bytes = build_synthetic_hud_swf();
+    let desc = MovieDescriptor::new("synthetic_hud", swf_bytes);
+    let handle = gw.load_ui_movie(&desc).unwrap();
+    gw.watch_ui_variable(handle, "bootTag");
+    gw.watch_ui_variable(handle, "ow_hud.health");
+    gw.watch_ui_variable(handle, "ow_hud.max_health");
+    gw.watch_ui_variable(handle, "ow_hud.ammo_in_clip");
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 82.0], rot_zero()),
+        None,
+        Rc::clone(&stats),
+    )
+    .with_gameplay_world(Box::new(gw));
+
+    let snap = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    let ui = snap.ui.as_ref().expect("ui snapshot must be present");
+    assert_eq!(ui.movies.len(), 1);
+    assert_eq!(ui.movies[0].path, "synthetic_hud");
+    assert!(ui.movies[0].frames_stepped >= 1);
+    assert!(ui.total_callbacks >= 1, "expected fscommand callback from synthetic SWF");
+    assert_eq!(ui.variables.get("bootTag"), Some(&AsValue::String("ok".into())));
+    assert_eq!(ui.variables.get("ow_hud.health"), Some(&AsValue::Number(95.0)));
+    assert_eq!(ui.variables.get("ow_hud.max_health"), Some(&AsValue::Number(120.0)));
+    assert_eq!(ui.variables.get("ow_hud.ammo_in_clip"), Some(&AsValue::Number(4.0)));
+
+    // Verify overlay fallback rects: debug HUD bars when hud=Some(..), crosshair-only when hud=None.
+    let hud = snap.hud.as_ref().unwrap();
+    let ident = Mat4::IDENTITY;
+    let base_rects = overlay::rects(1280, 720, None, &ident);
+    let with_hud_rects = overlay::rects_with_hud(1280, 720, None, Some(hud), &ident);
+    let crosshair_only = overlay::rects_with_hud(1280, 720, None, None, &ident);
+    assert!(with_hud_rects.len() > crosshair_only.len(), "debug HUD bars should appear when hud is provided");
+    assert_eq!(crosshair_only.len(), base_rects.len(), "crosshair-only when no debug HUD bars are requested");
+    assert!(with_hud_rects.len() <= overlay::MAX_RECTS);
+
+    // Standalone HeadlessUiHost works cleanly without GameplayWorld (--no-world --ui-swf).
+    let mut standalone = HeadlessUiHost::new();
+    let h2 = standalone.load_movie(&desc).unwrap();
+    standalone.watch_variable(h2, "bootTag");
+    let mut bare = PlayWorld::new(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 82.0], rot_zero()),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_headless_ui(standalone);
+    let bare_snap = bare.step(&[], FRAME_60).unwrap();
+    assert_eq!(
+        bare_snap.ui.as_ref().unwrap().variables.get("bootTag"),
+        Some(&AsValue::String("ok".into()))
+    );
+}
+
+#[test]
+fn non_finite_gameplay_request_is_refused_write_free_and_threaded_link_runs_script() {
+    let (mut world, ids) = build_synthetic_world(ParityMode::Off);
+    let _wi = alloc_world_info(&mut world, &ids);
+    let ctrl = alloc_actor(&mut world, ids.controller_cls, "WillowPC_0", [0.0; 3], rot_zero(), &ids);
+    let maya = alloc_actor(&mut world, ids.player_pawn_cls, "MayaPawn_0", [0.0, 0.0, 82.0], rot_zero(), &ids);
+    write_prop(&mut world, ctrl, "Pawn", Value::Object(Some(maya)));
+    write_prop(&mut world, maya, "Controller", Value::Object(Some(ctrl)));
+
+    let mut gw = GameplayWorld::new(
+        world,
+        flat_arena(),
+        empty_nav(),
+        Gun::new(Ok(synthetic_gun_stats())),
+        true,
+    )
+    .unwrap()
+    .with_player_handles(Some(ctrl), Some(maya));
+
+    let bad_req = GameplayStepRequest {
+        step: 1,
+        dt: DEFAULT_STEP_SECONDS,
+        mover_location: [f64::NAN, 0.0, 82.0],
+        mover_rotation: rot_zero(),
+        mover_velocity: ZERO,
+        eye: [0.0, 0.0, 152.0],
+        fire_held: false,
+        reload_pressed: false,
+        interact_pressed: false,
+        phaselock_pressed: false,
+        fly_active: false,
+    };
+    let reply = gw.step_gameplay(&bad_req);
+    assert_eq!(reply.world_frame.ticks, 0, "non-finite input must be refused write-free");
+    assert!(!reply.diagnostics.is_empty());
+
+    // Threaded GameplayWorldLink round-trips an extended PlayScript cleanly across the Send boundary.
+    let (link, _summary): (GameplayWorldLink, LoadSummary) = GameplayWorldLink::spawn(Box::new(move || {
+        let (mut w, ids) = build_synthetic_world(ParityMode::Off);
+        let _wi = alloc_world_info(&mut w, &ids);
+        let ctrl = alloc_actor(&mut w, ids.controller_cls, "WillowPC_0", [0.0; 3], rot_zero(), &ids);
+        let maya = alloc_actor(&mut w, ids.player_pawn_cls, "MayaPawn_0", [0.0, 0.0, 82.0], rot_zero(), &ids);
+        write_prop(&mut w, ctrl, "Pawn", Value::Object(Some(maya)));
+        write_prop(&mut w, maya, "Controller", Value::Object(Some(ctrl)));
+        let gw = GameplayWorld::new(
+            w,
+            flat_arena(),
+            empty_nav(),
+            Gun::new(Ok(synthetic_gun_stats())),
+            true,
+        )
+        .map_err(|e| e.to_string())?
+        .with_player_handles(Some(ctrl), Some(maya));
+        Ok((gw, LoadSummary::default()))
+    }))
+    .unwrap();
+    assert_eq!(link.initial_down_constraints().phase, DownPhase::Alive);
+
+    let play_script = parse_play_script(
+        "wait 0.1\n\
+         0.2 1 0 f 0 shoot\n\
+         reload 0.1\n",
+    )
+    .unwrap();
+    let stats = run_headless_gameplay(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 82.0], rot_zero()),
+        play_script,
+        &HEADLESS_FRAMES,
+        Gun::new(Ok(synthetic_gun_stats())),
+        Vec::new(),
+        Some(Box::new(link)),
+        None,
+    )
+    .unwrap();
+    assert!(stats.finished);
+    assert!(stats.steps > 0);
+    assert!(!stats.shots.is_empty(), "expected at least one shot in scripted gameplay run");
+    let text = stats_text(&stats);
+    assert!(text.contains("play gameplay:"), "{text}");
+}
