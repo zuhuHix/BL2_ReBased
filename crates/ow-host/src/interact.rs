@@ -3,7 +3,7 @@
 //! (Link 9), and interactive-object / mission giver hooks (Links 10 to 12).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
-//! `docs/decisions/2026-12/2026-12-07-NNN-host-interact-pickup-phaselock-mission.md`.
+//! `docs/decisions/2026-12/2026-12-07-06-host-interact-pickup-phaselock-mission.md`.
 //!
 //! **Host stand-in scope (UNVERIFIED in the running game).** None of the host rules or defaults below were confirmed in
 //! a live bl-sdk session; every game rule cited comes from existing clean-room records and remains UNVERIFIED in game:
