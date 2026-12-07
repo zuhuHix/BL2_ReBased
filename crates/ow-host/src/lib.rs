@@ -15,6 +15,7 @@ pub mod gpu;
 pub mod sim;
 pub mod stats;
 pub mod ui;
+pub mod terrain_draw;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
