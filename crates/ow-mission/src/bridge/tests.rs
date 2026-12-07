@@ -3270,7 +3270,13 @@ fn place_marcus_mind_plan_refusal_marks_partial_writes_and_makes_no_mind() {
                 "expected partial-writes prefix after director writes, got: {}",
                 n.what
             );
-            assert!(n.what.contains("a sub-object of the template that is not a component"), "{}", n.what);
+            assert!(n.what.contains("StrayMindSubobject"), "{}", n.what);
+            assert!(
+                n.what.contains("a sub-object of the template that is not a component")
+                    || n.what.contains("not this spawn's own copy"),
+                "{}",
+                n.what
+            );
         }
         other => panic!("expected NotYet, got {other:?}"),
     }
