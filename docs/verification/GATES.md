@@ -60,6 +60,28 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**TRACK-V-SANCTUARY-VISUALS-COMPLETE-C2 (2026-12-07, pc-hummer, Runner R Candidate 2, on main ef7e7c306 / PRs #1012-#1015):**
+AI-assisted (Antigravity / Gemini 4 Neon). Track V Sanctuary visuals & renderer upgrade (`V1`-`V5`, PRs `#1012`-`#1015`,
+decisions `2026-12-07-13` through `2026-12-07-16`) recorded on `main` (`ef7e7c3069e7edf561260b2f809b72d1f164f263`, exact
+Runner R Candidate 2 tree `99390d0f787cd357b145c5892751ed08f0f223dd`). Automated builds and tests (Rust 1.96.0, Temurin
+JDK 21.0.13+9): `cargo build --workspace --locked -j 8` and `cargo build --release -p ow-host --locked -j 8` exited 0
+(0 warnings); `cargo test --workspace --locked -j 8 --no-fail-fast -q`: 5,446 passed / 0 failed / 63 ignored (48 suites,
+0 warnings); `cargo test -p ow-host --locked -j 8 -- --ignored bsp_draw::tests terrain_draw::tests ui::tests render::tests`:
+9 passed / 0 failed (0 `wgpu` validation errors); `tests/crate_edges_test.py`: 20/20 OK; `decisions_index.py`: OK;
+`leak_gate.py`: 0 errors, 0 warnings; `ctest` not run on Runner R (`build/` is not configured there). Runtime & visual
+proofs on NVIDIA GeForce RTX 5070 Ti (Vulkan, 0 `wgpu` validation errors across all runs): (1) `ow-host --walk` exited 0
+(`PASS`, `fell through: false, stuck: false`, `3562.2 uu`, 1,050 ticks, digest `fd6551c9598c8ec7`); (2) headless
+`ow-host --slice-gate` exited 0, 14/14 ok, `X = 14.000/14 = 100.0%`; (3) windowed GPU `ow-host --slice-gate --windowed`
+exited 0, 14/14 ok, `X = 14.000/14 = 100.0%`, 1,157 frames presented (0 skipped), 1,880 draw calls, `ui_wgpu=true`,
+620 Ruffle `wgpu` UI compositor frames; (4) `Sanctuary` (`1280x720`, 35 frames, median `16.445 ms`, p95 `23.471 ms`):
+`4,126` drawn, `305` hidden helpers, `8` terrain meshes (`10,390` tris), `12` BSP batches (`571` tris), `996` dynamic
+lights, `499` textures uploaded (`0` failed, `0` grey materials), `untextured after` reduced from `9 no-mat, 149 no-diffuse`
+to `3 no-mat, 64 no-diffuse` (all 64 blended-skipped), visual capture confirmed zero white blowout; (5) `Fyrestone_P`
+(`1280x720`, 35 frames, median `16.658 ms`, p95 `17.337 ms`): `4,003` drawn, `210` hidden, `6` terrain meshes (`66,406`
+tris), `2` BSP batches (`12` tris), `187` dynamic lights, `341` textures (`0` failed, `0` grey materials), visual capture
+confirmed zero blowout. Real-game parity: not run (`UNVERIFIED` in the running game; all decoded visual, material,
+terrain, BSP, normal-map, emissive, fog, and dynamic-light rules await live `bl-sdk` verification).
+
 **OPTION-1-HOST-SLICE-GATE-COMPLETE-C11 (2026-12-07, pc-hummer, Runner R Candidate 11, on main 435e89946 / PR #1010):**
 AI-assisted (Antigravity / Gemini 4 Neon). Option 1 playable Rust host vertical slice (`ow-host --play` / `ow-host --slice-gate`,
 Steps 6 and 7 of `docs/rust-port/SLICE_RUN_PLAN.md`) recorded on `main` (`435e8994654426faede190f6b2e29f6e8675ca3c`,
