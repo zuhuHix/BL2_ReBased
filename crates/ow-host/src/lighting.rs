@@ -5,7 +5,7 @@
 //! the levels hold.
 //!
 //! AI-assisted (Claude Code; extended by Antigravity / Gemini 4 Neon). Decisions:
-//! `docs/decisions/2026-11/2026-11-16-58-*`, `docs/decisions/2026-12/2026-12-07-NNN-visual-pbr-normals-lights-fog-wiring.md`.
+//! `docs/decisions/2026-11/2026-11-16-58-*`, `docs/decisions/2026-12/2026-12-07-16-visual-pbr-normals-lights-fog-wiring.md`.
 //!
 //! **Where the reads come from.** `tools/prepare_level.py` `Scene.lighting_manifest` and
 //! `Scene.static_light_collection_records`:

@@ -18,7 +18,7 @@ Files touched:
 - `crates/ow-host/src/play.rs`
 - `crates/ow-host/src/main.rs`
 - `crates/ow-host/src/slice_gate/windowed.rs`
-- this decision file (`docs/decisions/2026-12/2026-12-07-NNN-visual-pbr-normals-lights-fog-wiring.md`)
+- this decision file (`docs/decisions/2026-12/2026-12-07-16-visual-pbr-normals-lights-fog-wiring.md`)
 
 No edits were made to `crates/ow-container/`, `crates/ow-package/`, `src/`, `Cargo.toml`, `Cargo.lock`,
 `THIRD_PARTY.md`, `LICENSE`, `ROADMAP.md`, or `.github/assets/BL2_ReEngine-logo-512.png`. No new external crates were
@@ -67,7 +67,7 @@ added.
     with `(1 - fog_factor)` and modulate surfaces fade toward unity.
   - **Bounded dynamic point & spot lights (`pack_dynamic_lights`, `@group(0) @binding(1)`):** uploads up to 128 active
     finite lights into an 8,208-byte uniform buffer and evaluates smooth `(1 - (d/R)^2)^2` window attenuation and
-    `smoothstep(cos_outer, cos_inner, cos_theta)` spot cone falloff with normal-mapped `N·L`, while preserving existing
+    `smoothstep(cos_outer, cos_inner, cos_theta)` spot cone falloff with normal-mapped `NÂ·L`, while preserving existing
     baked texture/vertex lightmaps and shadowmaps.
   - **Terrain & BSP render-pass integration:** `SceneRenderer` owns optional `TerrainRenderer` and `BspRenderer` drawn
     inside the main scene render pass alongside opaque/masked static meshes (sharing reverse-Z `Depth32Float`, camera
