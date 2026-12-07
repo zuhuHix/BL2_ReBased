@@ -19,7 +19,7 @@ Files touched:
 - `crates/ow-host/src/draw.rs` and `crates/ow-host/src/draw/tests.rs`
 - `crates/ow-host/src/render/tests.rs` (4-line update to the `fn slot(...)` test helper struct literal to initialize the
   new `MaterialSlot` fields; `crates/ow-host/src/render.rs` is untouched)
-- this decision file (`docs/decisions/2026-12/2026-12-07-NNN-visual-sanctuary-materials-and-helpers.md`)
+- this decision file (`docs/decisions/2026-12/2026-12-07-15-visual-sanctuary-materials-and-helpers.md`)
 
 No edits were made to `crates/ow-assets/src/lib.rs`, `crates/ow-host/src/lib.rs`, `crates/ow-host/src/render.rs`,
 `crates/ow-host/src/play.rs`, `crates/ow-host/src/main.rs`, `Cargo.toml`, `Cargo.lock`, `THIRD_PARTY.md`, `LICENSE`,
