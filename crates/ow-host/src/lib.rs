@@ -86,6 +86,7 @@ pub fn find_install(root: &Path) -> Result<Install, InstallError> {
 pub mod ai;
 pub mod anim;
 pub mod frame;
+pub mod interact;
 pub mod movement;
 pub mod nav;
 pub mod overlay;
