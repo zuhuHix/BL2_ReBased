@@ -14,13 +14,14 @@ the counts, and grades the run:
 
 The drivers are `combat-run`, `slice-run`, `equip-run` (link 8) and `phaselock-cast` (link 9, lane
 SLICE-GATE-DRIVERS, decision 2026-11-19-39), `sanctuary-walk` (link 2, lane LINK-2-HEADLESS-MOVER, decision
-2026-11-19-66), `pickup` (link 6) and `pickup-aimed` (link 7; lane IMPL-PICKUP, decision 2026-11-19-68), or `none`.
-Each of the last five drives its own link only. An ok `phaselock_enemy` row (link 9) must be driven by
-`phaselock-cast` with exactly the steps spawn and cast: its evidence is the driver's own check of the skill's lift
-writes (lane LINK9-EVIDENCE-CHECK, review r1 of #568).
+2026-11-19-66), `pickup` (link 6) and `pickup-aimed` (link 7; lane IMPL-PICKUP, decision 2026-11-19-68),
+`host-play` (all 14 links driven through `ow-host --slice-gate`, lane SLICE-GATE-HOST), or `none`.
+Each of the five single-link headless drivers drives its own link only. An ok `phaselock_enemy` row (link 9) must be
+driven by `phaselock-cast` or `host-play` with exactly the steps spawn and cast: its evidence is the driver's own check
+of the skill's lift writes (lane LINK9-EVIDENCE-CHECK, review r1 of #568).
 An ok `reach_fight_area` row (link 2)
-must be driven by `sanctuary-walk` with exactly the steps load, spawn, walk and fight_area, in that order: the
-fight-area check is a port fixture (decision 2026-11-19-76, review r1 of #470).
+must be driven by `sanctuary-walk` or `host-play` with exactly the steps load, spawn, walk and fight_area, in that
+order: the fight-area check is a port fixture (decision 2026-11-19-76, review r1 of #470).
 
 A pass says the Rust port's headless drivers did each link in Off; it says nothing about the real game (UNVERIFIED).
 
@@ -38,21 +39,25 @@ from check_slice_gate import NAMES  # noqa: E402  (the gate's 14 link names, in 
 RESULTS = ('ok', 'notyet', 'error')
 GRADINGS = ('strict', 'past-errors')
 DRIVERS = ('combat-run', 'slice-run', 'equip-run', 'phaselock-cast', 'sanctuary-walk', 'pickup', 'pickup-aimed',
-           'none')
+           'host-play', 'none')
+HOST_DRIVER = 'host-play'
 # The drivers that run one link only, and the link each runs (decisions 2026-11-19-39, 2026-11-19-66 and 2026-11-19-68).
 DRIVER_LINK = {'equip-run': 'equip_gun', 'phaselock-cast': 'phaselock_enemy', 'sanctuary-walk': 'reach_fight_area',
                'pickup': 'pick_up_gun', 'pickup-aimed': 'pick_up_aimed_not_nearest'}
 # Drivers with no evidence check chosen yet: a row they drive is never ok. `sanctuary-walk` left this list with
 # lane LINK-2-FIGHT-AREA (decision 2026-11-19-76): its driver now checks that Maya's walk ends in the fight area (a
 # labelled port fixture) with the target dummy placed there, so its row may be ok, but only as ARRIVAL_STEPS says.
-# Link 9's cast: ok only from its own driver, after its two steps (its evidence is the driver's check; review r1 of #568).
+# Link 9's cast: ok only from its own driver (or host-play), after its two steps (its evidence is the driver's check;
+# review r1 of #568; lane SLICE-GATE-HOST).
 CAST_LINK = 'phaselock_enemy'
 CAST_DRIVER = 'phaselock-cast'
+CAST_DRIVERS = (CAST_DRIVER, HOST_DRIVER)
 CAST_STEPS = ['spawn', 'cast']
-# An ok `reach_fight_area` row: driven by `sanctuary-walk`, with exactly these steps in this order, the fight-area check
-# last (decision 2026-11-19-76; review r1 of #470: no other driver, no missing or extra step).
+# An ok `reach_fight_area` row: driven by `sanctuary-walk` or `host-play`, with exactly these steps in this order,
+# the fight-area check last (decision 2026-11-19-76; review r1 of #470; lane SLICE-GATE-HOST).
 ARRIVAL_LINK = 'reach_fight_area'
 ARRIVAL_DRIVER = 'sanctuary-walk'
+ARRIVAL_DRIVERS = (ARRIVAL_DRIVER, HOST_DRIVER)
 ARRIVAL_STEPS = ['load', 'spawn', 'walk', 'fight_area']
 
 STOP_FIELDS = ('step', 'native', 'record', 'text')
@@ -98,6 +103,9 @@ def parse(lines):
             raise Malformed(f'{where}: steps is not a list of strings')
         if not _string(row.get('scope')):
             raise Malformed(f'{where}: scope is not a string')
+        if 'harness' in row:
+            if not isinstance(row['harness'], list) or not all(_string(h) for h in row['harness']):
+                raise Malformed(f'{where}: harness is not a list of strings')
         lines_ = row.get('error_lines')
         if not isinstance(lines_, list) or not all(
                 isinstance(e, dict) and _string(e.get('step')) and _string(e.get('text')) for e in lines_):
@@ -127,13 +135,14 @@ def parse(lines):
         if row['driver'] == 'none' and row['result'] == 'ok':
             raise Malformed(f'{where}: a link without a driver cannot be ok')
         if row['link'] == CAST_LINK and row['result'] == 'ok':
-            if row['driver'] != CAST_DRIVER:
-                raise Malformed(f'{where}: an ok {CAST_LINK} row must be driven by {CAST_DRIVER}, not {row["driver"]}')
+            if row['driver'] not in CAST_DRIVERS:
+                raise Malformed(f'{where}: an ok {CAST_LINK} row must be driven by {" or ".join(CAST_DRIVERS)}, '
+                                f'not {row["driver"]}')
             if row['steps'] != CAST_STEPS:
                 raise Malformed(f'{where}: an ok {CAST_LINK} row needs the steps {CAST_STEPS}, not {row["steps"]}')
         if row['link'] == ARRIVAL_LINK and row['result'] == 'ok':
-            if row['driver'] != ARRIVAL_DRIVER:
-                raise Malformed(f'{where}: an ok {ARRIVAL_LINK} row must be driven by {ARRIVAL_DRIVER}, '
+            if row['driver'] not in ARRIVAL_DRIVERS:
+                raise Malformed(f'{where}: an ok {ARRIVAL_LINK} row must be driven by {" or ".join(ARRIVAL_DRIVERS)}, '
                                 f'not {row["driver"]}')
             if row['steps'] != ARRIVAL_STEPS:
                 raise Malformed(f'{where}: an ok {ARRIVAL_LINK} row needs the steps {ARRIVAL_STEPS}, '
