@@ -825,3 +825,372 @@ fn wgpu_shared_device_renders_movie_and_compositor_blits_over_scene() {
         errors.lock().unwrap()
     );
 }
+
+/// Builds a synthetic AVM1 script creating cyclic objects, cyclic arrays, a deep chain exceeding
+/// `MAX_VALUE_DEPTH`, a shared non-cyclic DAG, and a child `MovieClip` for sanitizer regression tests.
+fn build_synthetic_cycles_and_clip_script() -> Vec<u8> {
+    let return_cyclic_body = {
+        let mut f = Avm1Asm::new();
+        f.push_str("_root");
+        f.op(OP_GET_VAR);
+        f.push_str("cyclicObj");
+        f.op(OP_GET_MEMBER);
+        f.op(OP_RETURN);
+        f.finish()
+    };
+
+    let return_panel_body = {
+        let mut f = Avm1Asm::new();
+        f.push_str("_root");
+        f.op(OP_GET_VAR);
+        f.push_str("panel");
+        f.op(OP_GET_MEMBER);
+        f.op(OP_RETURN);
+        f.finish()
+    };
+
+    let mut a = Avm1Asm::new();
+
+    // cyclicObj = { label: "loop" }; cyclicObj.self = cyclicObj;
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("cyclicObj");
+    a.push_i32(0);
+    a.op(OP_INIT_OBJECT);
+    a.op(OP_SET_MEMBER);
+
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("cyclicObj");
+    a.op(OP_GET_MEMBER);
+    a.push_str("label");
+    a.push_str("loop");
+    a.op(OP_SET_MEMBER);
+
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("cyclicObj");
+    a.op(OP_GET_MEMBER);
+    a.push_str("self");
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("cyclicObj");
+    a.op(OP_GET_MEMBER);
+    a.op(OP_SET_MEMBER);
+
+    // nodeA = { name: "A" }; nodeB = { name: "B" }; nodeA.peer = nodeB; nodeB.peer = nodeA;
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("nodeA");
+    a.push_i32(0);
+    a.op(OP_INIT_OBJECT);
+    a.op(OP_SET_MEMBER);
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("nodeB");
+    a.push_i32(0);
+    a.op(OP_INIT_OBJECT);
+    a.op(OP_SET_MEMBER);
+
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("nodeA");
+    a.op(OP_GET_MEMBER);
+    a.push_str("name");
+    a.push_str("A");
+    a.op(OP_SET_MEMBER);
+
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("nodeB");
+    a.op(OP_GET_MEMBER);
+    a.push_str("name");
+    a.push_str("B");
+    a.op(OP_SET_MEMBER);
+
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("nodeA");
+    a.op(OP_GET_MEMBER);
+    a.push_str("peer");
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("nodeB");
+    a.op(OP_GET_MEMBER);
+    a.op(OP_SET_MEMBER);
+
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("nodeB");
+    a.op(OP_GET_MEMBER);
+    a.push_str("peer");
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("nodeA");
+    a.op(OP_GET_MEMBER);
+    a.op(OP_SET_MEMBER);
+
+    // cyclicArr = [10]; cyclicArr.push(cyclicArr);
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("cyclicArr");
+    a.push_i32(10);
+    a.push_i32(1);
+    a.op(OP_INIT_ARRAY);
+    a.op(OP_SET_MEMBER);
+
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("cyclicArr");
+    a.op(OP_GET_MEMBER);
+    a.push_i32(1);
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("cyclicArr");
+    a.op(OP_GET_MEMBER);
+    a.push_str("push");
+    a.op(OP_CALL_METHOD);
+    a.op(OP_POP);
+
+    // deep = { next: { next: ... } } with 40 levels (> MAX_VALUE_DEPTH)
+    a.push_i32(0);
+    a.op(OP_INIT_OBJECT);
+    a.store_reg(0);
+    a.op(OP_POP);
+    a.push_i32(0);
+    a.store_reg(1);
+    a.op(OP_POP);
+    a.label("deep_loop");
+    a.push_reg(1);
+    a.push_i32(40);
+    a.op(OP_LESS2);
+    a.op(OP_NOT);
+    a.branch(OP_IF, "deep_done");
+    a.push_i32(0);
+    a.op(OP_INIT_OBJECT);
+    a.store_reg(2);
+    a.op(OP_POP);
+    a.push_reg(2);
+    a.push_str("next");
+    a.push_reg(0);
+    a.op(OP_SET_MEMBER);
+    a.push_reg(2);
+    a.store_reg(0);
+    a.op(OP_POP);
+    a.push_reg(1);
+    a.op(OP_INCREMENT);
+    a.store_reg(1);
+    a.op(OP_POP);
+    a.branch(OP_JUMP, "deep_loop");
+    a.label("deep_done");
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("deep");
+    a.push_reg(0);
+    a.op(OP_SET_MEMBER);
+
+    // leaf = { v: 7 }; dag = { a: leaf, b: leaf };
+    a.push_i32(0);
+    a.op(OP_INIT_OBJECT);
+    a.store_reg(0);
+    a.op(OP_POP);
+    a.push_reg(0);
+    a.push_str("v");
+    a.push_i32(7);
+    a.op(OP_SET_MEMBER);
+
+    a.push_i32(0);
+    a.op(OP_INIT_OBJECT);
+    a.store_reg(1);
+    a.op(OP_POP);
+    a.push_reg(1);
+    a.push_str("a");
+    a.push_reg(0);
+    a.op(OP_SET_MEMBER);
+    a.push_reg(1);
+    a.push_str("b");
+    a.push_reg(0);
+    a.op(OP_SET_MEMBER);
+
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("dag");
+    a.push_reg(1);
+    a.op(OP_SET_MEMBER);
+
+    // _root.createEmptyMovieClip("panel", 1); panel.score = 77; panel._visible = false;
+    a.push_i32(1);
+    a.push_str("panel");
+    a.push_i32(2);
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("createEmptyMovieClip");
+    a.op(OP_CALL_METHOD);
+    a.store_reg(0);
+    a.op(OP_POP);
+
+    a.push_reg(0);
+    a.push_str("score");
+    a.push_i32(77);
+    a.op(OP_SET_MEMBER);
+
+    a.push_reg(0);
+    a.push_str("_visible");
+    a.push_bool(false);
+    a.op(OP_SET_MEMBER);
+
+    // holder = { clip: _root.panel, ok: true }
+    a.push_i32(0);
+    a.op(OP_INIT_OBJECT);
+    a.store_reg(1);
+    a.op(OP_POP);
+    a.push_reg(1);
+    a.push_str("clip");
+    a.push_reg(0);
+    a.op(OP_SET_MEMBER);
+    a.push_reg(1);
+    a.push_str("ok");
+    a.push_bool(true);
+    a.op(OP_SET_MEMBER);
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("holder");
+    a.push_reg(1);
+    a.op(OP_SET_MEMBER);
+
+    // _root.getCyclicObj = function() { return _root.cyclicObj; }
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("getCyclicObj");
+    a.define_anon_fn(&[], &return_cyclic_body);
+    a.op(OP_SET_MEMBER);
+
+    // _root.getPanel = function() { return _root.panel; }
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("getPanel");
+    a.define_anon_fn(&[], &return_panel_body);
+    a.op(OP_SET_MEMBER);
+
+    a.op(OP_END);
+    a.finish()
+}
+
+#[test]
+fn cyclic_objects_arrays_and_deep_nesting_return_cleanly_without_crashing() {
+    let mut player = RuffleMoviePlayer::new_headless();
+    let actions = build_synthetic_cycles_and_clip_script();
+    let swf = build_synthetic_swf(Compression::None, 9, 24.0, Some(&actions));
+    let handle = player
+        .load(&MovieDescriptor::new("SynthPkg.CyclicMovie", swf))
+        .unwrap();
+
+    // Direct self-cycle via get_variable and invoke breaks the back-edge to Undefined.
+    let mut expected_cyclic = OrderedMap::new();
+    expected_cyclic.insert("label".to_string(), AsValue::String("loop".to_string()));
+    expected_cyclic.insert("self".to_string(), AsValue::Undefined);
+    assert_eq!(
+        player.get_variable(handle, "cyclicObj").unwrap(),
+        AsValue::Record(expected_cyclic.clone())
+    );
+    assert_eq!(
+        player.invoke(handle, "getCyclicObj", &[]).unwrap(),
+        AsValue::Record(expected_cyclic)
+    );
+
+    // Mutual 2-node cycle A -> B -> A breaks cleanly on return to A.
+    let mut expected_b = OrderedMap::new();
+    expected_b.insert("name".to_string(), AsValue::String("B".to_string()));
+    expected_b.insert("peer".to_string(), AsValue::Undefined);
+    let mut expected_a = OrderedMap::new();
+    expected_a.insert("name".to_string(), AsValue::String("A".to_string()));
+    expected_a.insert("peer".to_string(), AsValue::Record(expected_b));
+    assert_eq!(
+        player.get_variable(handle, "nodeA").unwrap(),
+        AsValue::Record(expected_a)
+    );
+
+    // Self-referential Array breaks cleanly without crashing.
+    assert_eq!(
+        player.get_variable(handle, "cyclicArr").unwrap(),
+        AsValue::Array(vec![AsValue::Number(10.0), AsValue::Undefined])
+    );
+
+    // Deep chain (> MAX_VALUE_DEPTH) terminates cleanly at the depth cap with Undefined.
+    let deep = player.get_variable(handle, "deep").unwrap();
+    let mut cur = &deep;
+    let mut observed_depth = 0usize;
+    while let AsValue::Record(fields) = cur {
+        observed_depth += 1;
+        cur = fields.get("next").expect("chain node has next field");
+    }
+    assert_eq!(*cur, AsValue::Undefined);
+    assert_eq!(observed_depth, MAX_VALUE_DEPTH);
+
+    // Shared non-cyclic DAG preserves both sibling references.
+    let mut leaf = OrderedMap::new();
+    leaf.insert("v".to_string(), AsValue::Number(7.0));
+    let mut expected_dag = OrderedMap::new();
+    expected_dag.insert("a".to_string(), AsValue::Record(leaf.clone()));
+    expected_dag.insert("b".to_string(), AsValue::Record(leaf));
+    assert_eq!(
+        player.get_variable(handle, "dag").unwrap(),
+        AsValue::Record(expected_dag)
+    );
+
+    // Reading a function variable returns Undefined (never traverses cyclic function prototypes).
+    assert_eq!(
+        player.get_variable(handle, "getCyclicObj").unwrap(),
+        AsValue::Undefined
+    );
+}
+
+#[test]
+fn movie_clip_targets_return_undefined_while_clip_properties_remain_readable() {
+    let mut player = RuffleMoviePlayer::new_headless();
+    let actions = build_synthetic_cycles_and_clip_script();
+    let swf = build_synthetic_swf(Compression::None, 9, 24.0, Some(&actions));
+    let handle = player
+        .load(&MovieDescriptor::new("SynthPkg.ClipMovie", swf))
+        .unwrap();
+
+    // Per NATIVE_GFX_BRIDGE.md:223,233, MovieClips map to Undefined (not Null) on get_variable/invoke.
+    assert_eq!(
+        player.get_variable(handle, "_root").unwrap(),
+        AsValue::Undefined
+    );
+    assert_eq!(
+        player.get_variable(handle, "panel").unwrap(),
+        AsValue::Undefined
+    );
+    assert_eq!(
+        player.invoke(handle, "getPanel", &[]).unwrap(),
+        AsValue::Undefined
+    );
+
+    // Nested MovieClip inside a plain object also maps to Undefined rather than Null.
+    let mut expected_holder = OrderedMap::new();
+    expected_holder.insert("clip".to_string(), AsValue::Undefined);
+    expected_holder.insert("ok".to_string(), AsValue::Bool(true));
+    assert_eq!(
+        player.get_variable(handle, "holder").unwrap(),
+        AsValue::Record(expected_holder)
+    );
+
+    // Primitive properties on the MovieClip remain readable and writable via dotted paths.
+    assert_eq!(
+        player.get_variable(handle, "panel.score").unwrap(),
+        AsValue::Number(77.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "panel._visible").unwrap(),
+        AsValue::Bool(false)
+    );
+    player
+        .set_variable(handle, "panel._visible", AsValue::Bool(true))
+        .unwrap();
+    assert_eq!(
+        player.get_variable(handle, "panel._visible").unwrap(),
+        AsValue::Bool(true)
+    );
+}

@@ -20,6 +20,12 @@ dependencies already landed on `feature/host-ruffle-deps`. No new crate was adde
     frame-1 `DoAction` bridge (pure Adobe SWF v9 bytecode; no game bytes) that registers `__ow_bridge` via
     `flash.external.ExternalInterface.addCallback` and installs the three `_global` Scaleform hooks
     (`CLIK_loadCallback`, `CLIK_unloadCallback`, `gfxProcessSound`, per `docs/verification/NATIVE_GFX_BRIDGE.md`).
+    Before `"get"` or `"invoke"` results cross Ruffle's `ExternalInterface` (`Value::from_avm1`), a
+    `DefineFunction2` sanitizer inside the AVM1 bridge maps `"movieclip"` and `"function"` values to
+    `undefined` (`NATIVE_GFX_BRIDGE.md:223,233`) and clones `Array` / plain `Object` values into fresh
+    acyclic copies bounded by `MAX_VALUE_DEPTH = 32`, an ancestor `seen` stack (`===`), and a total visited
+    node cap (`MAX_SANITIZE_NODES = 1024`), breaking cycles or excess nesting cleanly to `undefined` so
+    cyclic AS2/CLIK graphs cannot stack-overflow inside Ruffle.
   - `RuffleMoviePlayer` implementing `ow_ui::movie::MoviePlayer`:
     - Dual render modes: `new_headless` / `new_headless_with_size` using `ruffle_render::backend::null::NullRenderer`
       (for unit tests and headless `--play-script` runs with no GPU device) and `new_wgpu` sharing `ow-host`'s
@@ -41,23 +47,24 @@ dependencies already landed on `feature/host-ruffle-deps`. No new crate was adde
     blending for non-sRGB targets, exposing `create_bind_group`, `encode_bind_group`, `encode`, and
     `encode_many` for Wave-2 `PlayDrawer` integration.
 - `crates/ow-host/src/lib.rs`: added `pub mod ui;` right after `pub mod stats;`.
-- `crates/ow-host/src/ui/tests.rs`: added 6 headless synthetic SWF unit tests plus 1 `#[ignore]` offscreen
+- `crates/ow-host/src/ui/tests.rs`: added 8 headless synthetic SWF unit tests plus 1 `#[ignore]` offscreen
   shared-device wgpu + `UiCompositor` test (all fixtures assembled in memory from the public SWF spec; zero
   game bytes), covering lifecycle/pause/close, variable round-trips and strict preflight, ActionScript method
   invocation (`this` binding, `ExternalInterface`, `fscommand`, CLIK/sound hooks), `CFX`/`GFX` normalization
-  and malformed-payload refusal, concurrent movie isolation and deterministic stepping, and
-  `ow_ui::movie::MovieBridge` / `ParityMode::Reference` invariance.
+  and malformed-payload refusal, concurrent movie isolation and deterministic stepping, cyclic object/array/deep-chain
+  sanitization without crashing, `MovieClip` -> `AsValue::Undefined` mapping (while clip properties stay
+  accessible), and `ow_ui::movie::MovieBridge` / `ParityMode::Reference` invariance.
 
 ### Verification and status
 
-- Automated builds and tests (Windows `pc-hummer`, Rust `1.96.0`, Temurin JDK `21.0.13+9` on `PATH`, base
-  `origin/feature/host-ruffle-deps` `fe12357e3`):
+- Automated builds and tests (Windows `pc-hummer`, Rust `1.96.0`, Temurin JDK `21.0.13+9` on `PATH`, rebased
+  on `origin/main` `21fb48ef8`):
   - `$env:CARGO_PROFILE_DEV_DEBUG=0; cargo build --workspace --locked -j 8`: exited 0 (0 warnings).
-  - `$env:CARGO_PROFILE_DEV_DEBUG=0; cargo test --workspace --locked -j 8 --no-fail-fast -q`: `5,320 passed / 0 failed / 60 ignored` across 48 test binaries (+6 new headless synthetic unit tests and +1 new `#[ignore]` offscreen wgpu test in `ow-host`; 0 warnings in touched crates).
+  - `$env:CARGO_PROFILE_DEV_DEBUG=0; cargo test --workspace --locked -j 8 --no-fail-fast -q`: `5,339 passed / 0 failed / 60 ignored` across 48 test binaries (+8 headless synthetic SWF unit tests and +1 `#[ignore]` offscreen wgpu test in `ow-host`; 0 warnings in touched crates).
   - `$env:CARGO_PROFILE_DEV_DEBUG=0; cargo test -p ow-host --locked -j 8 -- --ignored ui::tests`: `1 passed / 0 failed` (`wgpu_shared_device_renders_movie_and_compositor_blits_over_scene`, 0 wgpu validation errors).
   - `python tests/crate_edges_test.py`: `20/20 OK`.
-  - `python tools/decisions_index.py --check --baseline origin/feature/host-ruffle-deps`: checked (only flags the literal `NNN` placeholder, which the hub numbers on landing).
-  - `python -I -S tools/leak_gate.py --range origin/feature/host-ruffle-deps..HEAD`: verified after commit (0 errors, 0 warnings).
+  - `python tools/decisions_index.py --check --baseline origin/main`: OK.
+  - `python -I -S tools/leak_gate.py --range origin/main..HEAD`: 0 errors, 0 warnings.
 - Visual validation: not run (no window or installed-game scene run; heavy suites are owned by Runner R).
 - Runtime / real-game validation: not run (no real-game `bl-sdk` session granted). Every GFx / Scaleform
   bridge rule encoded in `crates/ow-host/src/ui.rs` (path resolution, value conversion, `CFX`/`GFX` header

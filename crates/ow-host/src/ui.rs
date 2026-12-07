@@ -54,6 +54,10 @@ pub const MAX_UNCOMPRESSED_SWF_BYTES: u32 = 128 * 1024 * 1024;
 /// Maximum recursion depth allowed when converting nested `AsValue` <-> Ruffle `ExternalValue` trees.
 pub const MAX_VALUE_DEPTH: usize = 32;
 
+/// Maximum object/array nodes visited while sanitizing an ActionScript return value before crossing
+/// Ruffle's `ExternalInterface` boundary (guards against cyclic graphs, diamond DAGs, and huge arrays).
+pub const MAX_SANITIZE_NODES: usize = 1024;
+
 /// Maximum dotted path segment count accepted by `get_variable`, `set_variable`, and `invoke`.
 pub const MAX_PATH_SEGMENTS: usize = 64;
 
@@ -301,6 +305,7 @@ const OP_NOT: u8 = 0x12;
 const OP_POP: u8 = 0x17;
 const OP_GET_VAR: u8 = 0x1C;
 const OP_RETURN: u8 = 0x3E;
+const OP_INIT_ARRAY: u8 = 0x42;
 const OP_INIT_OBJECT: u8 = 0x43;
 const OP_TYPE_OF: u8 = 0x44;
 const OP_LESS2: u8 = 0x48;
@@ -310,7 +315,11 @@ const OP_SET_MEMBER: u8 = 0x4F;
 const OP_INCREMENT: u8 = 0x50;
 const OP_DECREMENT: u8 = 0x51;
 const OP_CALL_METHOD: u8 = 0x52;
+const OP_INSTANCE_OF: u8 = 0x54;
+const OP_ENUMERATE2: u8 = 0x55;
+const OP_STRICT_EQUALS: u8 = 0x66;
 const OP_STORE_REG: u8 = 0x87;
+const OP_DEFINE_FUNCTION2: u8 = 0x8E;
 const OP_PUSH: u8 = 0x96;
 const OP_JUMP: u8 = 0x99;
 const OP_DEFINE_FUNCTION: u8 = 0x9B;
@@ -396,6 +405,22 @@ impl Avm1Asm {
         self.code.extend_from_slice(body);
     }
 
+    fn define_anon_fn2(&mut self, register_count: u8, params: &[(u8, &str)], body: &[u8]) {
+        let mut payload = Vec::new();
+        payload.push(0); // anonymous function name
+        payload.extend_from_slice(&(params.len() as u16).to_le_bytes());
+        payload.push(register_count);
+        payload.extend_from_slice(&0u16.to_le_bytes()); // flags: no preloaded registers
+        for &(reg, name) in params {
+            payload.push(reg);
+            payload.extend_from_slice(name.as_bytes());
+            payload.push(0);
+        }
+        payload.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        self.op_payload(OP_DEFINE_FUNCTION2, &payload);
+        self.code.extend_from_slice(body);
+    }
+
     fn push_external_interface(&mut self) {
         self.push_str("flash");
         self.op(OP_GET_VAR);
@@ -430,7 +455,7 @@ fn build_avm1_bridge_actions() -> Vec<u8> {
     let mut a = Avm1Asm::new();
 
     // flash.external.ExternalInterface.addCallback("__ow_bridge", _root, bridge_fn)
-    a.define_anon_fn(&["op", "segments", "arg"], &bridge_body);
+    a.define_anon_fn2(12, &[(1, "op"), (2, "segments"), (3, "arg")], &bridge_body);
     a.push_str("_root");
     a.op(OP_GET_VAR);
     a.push_str(BRIDGE_CALLBACK_NAME);
@@ -493,165 +518,496 @@ fn build_two_arg_ei_relay(ei_name: &str) -> Vec<u8> {
     a.finish()
 }
 
-fn build_bridge_fn_body() -> Vec<u8> {
+/// Builds a `DefineFunction2` sanitizer `sanitize(r1=self_fn, r2=val, r3=depth, r4=seen, r5=state)`
+/// that runs inside AVM1 before values cross Ruffle's `ExternalInterface` (`Value::from_avm1`):
+/// - Maps `"movieclip"` and `"function"` values to `undefined` (`NATIVE_GFX_BRIDGE.md:223,233`).
+/// - Passes primitives (`undefined`, `null`, `boolean`, `number`, `string`) straight through.
+/// - Clones `Array` and plain `Object` values into acyclic, depth-bounded (`MAX_VALUE_DEPTH`) and
+///   node-budget-bounded (`MAX_SANITIZE_NODES`) copies, breaking any cyclic reference (`===`) or
+///   excess nesting to `undefined` so Ruffle's `Value::from_avm1` can never recurse unboundedly.
+fn build_sanitize_fn_body() -> Vec<u8> {
     let mut a = Avm1Asm::new();
 
-    // r0 = _root
-    a.push_str("_root");
-    a.op(OP_GET_VAR);
-    a.store_reg(0);
+    // r6 = typeof(r2)
+    a.push_reg(2);
+    a.op(OP_TYPE_OF);
+    a.store_reg(6);
     a.op(OP_POP);
 
-    // r2 = segments.length - 1
-    a.push_str("segments");
+    // if (r6 == "movieclip") return undefined
+    a.push_reg(6);
+    a.push_str("movieclip");
+    a.op(OP_EQUALS2);
+    a.branch(OP_IF, "ret_undef");
+
+    // if (r6 == "function") return undefined
+    a.push_reg(6);
+    a.push_str("function");
+    a.op(OP_EQUALS2);
+    a.branch(OP_IF, "ret_undef");
+
+    // if (r6 != "object") return r2 (safe primitive)
+    a.push_reg(6);
+    a.push_str("object");
+    a.op(OP_EQUALS2);
+    a.branch(OP_IF, "is_object");
+    a.push_reg(2);
+    a.op(OP_RETURN);
+
+    a.label("is_object");
+    // if (!(r3 < MAX_VALUE_DEPTH)) return undefined
+    a.push_reg(3);
+    a.push_i32(MAX_VALUE_DEPTH as i32);
+    a.op(OP_LESS2);
+    a.op(OP_NOT);
+    a.branch(OP_IF, "ret_undef");
+
+    // r7 = state[0]; if (!(r7 < MAX_SANITIZE_NODES)) return undefined; state[0] = r7 + 1
+    a.push_reg(5);
+    a.push_i32(0);
+    a.op(OP_GET_MEMBER);
+    a.store_reg(7);
+    a.op(OP_POP);
+    a.push_reg(7);
+    a.push_i32(MAX_SANITIZE_NODES as i32);
+    a.op(OP_LESS2);
+    a.op(OP_NOT);
+    a.branch(OP_IF, "ret_undef");
+    a.push_reg(5);
+    a.push_i32(0);
+    a.push_reg(7);
+    a.op(OP_INCREMENT);
+    a.op(OP_SET_MEMBER);
+
+    // Check cycle against active ancestor stack `seen` (r4) using strict identity (===).
+    a.push_i32(0);
+    a.store_reg(6);
+    a.op(OP_POP);
+    a.push_reg(4);
+    a.push_str("length");
+    a.op(OP_GET_MEMBER);
+    a.store_reg(7);
+    a.op(OP_POP);
+
+    a.label("seen_loop");
+    a.push_reg(6);
+    a.push_reg(7);
+    a.op(OP_LESS2);
+    a.op(OP_NOT);
+    a.branch(OP_IF, "not_seen");
+
+    a.push_reg(4);
+    a.push_reg(6);
+    a.op(OP_GET_MEMBER);
+    a.push_reg(2);
+    a.op(OP_STRICT_EQUALS);
+    a.branch(OP_IF, "ret_undef");
+
+    a.push_reg(6);
+    a.op(OP_INCREMENT);
+    a.store_reg(6);
+    a.op(OP_POP);
+    a.branch(OP_JUMP, "seen_loop");
+
+    a.label("not_seen");
+    // seen.push(r2)
+    a.push_reg(2);
+    a.push_i32(1);
+    a.push_reg(4);
+    a.push_str("push");
+    a.op(OP_CALL_METHOD);
+    a.op(OP_POP);
+
+    // if (r2 instanceof Array) goto do_array
+    a.push_reg(2);
+    a.push_str("Array");
     a.op(OP_GET_VAR);
+    a.op(OP_INSTANCE_OF);
+    a.branch(OP_IF, "do_array");
+
+    // Plain object: r8 = {}, r9 = [] (own enumerable keys)
+    a.push_i32(0);
+    a.op(OP_INIT_OBJECT);
+    a.store_reg(8);
+    a.op(OP_POP);
+
+    a.push_i32(0);
+    a.op(OP_INIT_ARRAY);
+    a.store_reg(9);
+    a.op(OP_POP);
+
+    // Drain OP_ENUMERATE2 keys into r9 so the operand stack stays clean across recursive calls.
+    a.push_reg(2);
+    a.op(OP_ENUMERATE2);
+    a.label("enum_drain");
+    a.store_reg(10);
+    a.push_undefined();
+    a.op(OP_STRICT_EQUALS);
+    a.branch(OP_IF, "enum_done");
+    a.push_reg(10);
+    a.push_i32(1);
+    a.push_reg(9);
+    a.push_str("push");
+    a.op(OP_CALL_METHOD);
+    a.op(OP_POP);
+    a.branch(OP_JUMP, "enum_drain");
+
+    a.label("enum_done");
+    a.push_i32(0);
+    a.store_reg(6);
+    a.op(OP_POP);
+    a.push_reg(9);
+    a.push_str("length");
+    a.op(OP_GET_MEMBER);
+    a.store_reg(7);
+    a.op(OP_POP);
+
+    a.label("obj_loop");
+    a.push_reg(6);
+    a.push_reg(7);
+    a.op(OP_LESS2);
+    a.op(OP_NOT);
+    a.branch(OP_IF, "pop_and_return");
+
+    // r10 = keys[i]; r11 = r2[r10]
+    a.push_reg(9);
+    a.push_reg(6);
+    a.op(OP_GET_MEMBER);
+    a.store_reg(10);
+    a.op(OP_POP);
+
+    a.push_reg(2);
+    a.push_reg(10);
+    a.op(OP_GET_MEMBER);
+    a.store_reg(11);
+    a.op(OP_POP);
+
+    // r11 = r1.call(null, r1, r11, r3 + 1, r4, r5)
+    a.push_reg(5);
+    a.push_reg(4);
+    a.push_reg(3);
+    a.op(OP_INCREMENT);
+    a.push_reg(11);
+    a.push_reg(1);
+    a.push_null();
+    a.push_i32(6);
+    a.push_reg(1);
+    a.push_str("call");
+    a.op(OP_CALL_METHOD);
+    a.store_reg(11);
+    a.op(OP_POP);
+
+    // r8[r10] = r11
+    a.push_reg(8);
+    a.push_reg(10);
+    a.push_reg(11);
+    a.op(OP_SET_MEMBER);
+
+    a.push_reg(6);
+    a.op(OP_INCREMENT);
+    a.store_reg(6);
+    a.op(OP_POP);
+    a.branch(OP_JUMP, "obj_loop");
+
+    a.label("do_array");
+    // r7 = r2.length; refuse huge/sparse arrays beyond MAX_SANITIZE_NODES cleanly.
+    a.push_reg(2);
+    a.push_str("length");
+    a.op(OP_GET_MEMBER);
+    a.store_reg(7);
+    a.op(OP_POP);
+    a.push_i32(MAX_SANITIZE_NODES as i32);
+    a.push_reg(7);
+    a.op(OP_LESS2);
+    a.branch(OP_IF, "pop_and_undef");
+
+    a.push_i32(0);
+    a.op(OP_INIT_ARRAY);
+    a.store_reg(8);
+    a.op(OP_POP);
+
+    a.push_i32(0);
+    a.store_reg(6);
+    a.op(OP_POP);
+
+    a.label("arr_loop");
+    a.push_reg(6);
+    a.push_reg(7);
+    a.op(OP_LESS2);
+    a.op(OP_NOT);
+    a.branch(OP_IF, "pop_and_return");
+
+    a.push_reg(2);
+    a.push_reg(6);
+    a.op(OP_GET_MEMBER);
+    a.store_reg(11);
+    a.op(OP_POP);
+
+    // r11 = r1.call(null, r1, r11, r3 + 1, r4, r5)
+    a.push_reg(5);
+    a.push_reg(4);
+    a.push_reg(3);
+    a.op(OP_INCREMENT);
+    a.push_reg(11);
+    a.push_reg(1);
+    a.push_null();
+    a.push_i32(6);
+    a.push_reg(1);
+    a.push_str("call");
+    a.op(OP_CALL_METHOD);
+    a.store_reg(11);
+    a.op(OP_POP);
+
+    a.push_reg(11);
+    a.push_i32(1);
+    a.push_reg(8);
+    a.push_str("push");
+    a.op(OP_CALL_METHOD);
+    a.op(OP_POP);
+
+    a.push_reg(6);
+    a.op(OP_INCREMENT);
+    a.store_reg(6);
+    a.op(OP_POP);
+    a.branch(OP_JUMP, "arr_loop");
+
+    a.label("pop_and_return");
+    a.push_i32(0);
+    a.push_reg(4);
+    a.push_str("pop");
+    a.op(OP_CALL_METHOD);
+    a.op(OP_POP);
+    a.push_reg(8);
+    a.op(OP_RETURN);
+
+    a.label("pop_and_undef");
+    a.push_i32(0);
+    a.push_reg(4);
+    a.push_str("pop");
+    a.op(OP_CALL_METHOD);
+    a.op(OP_POP);
+
+    a.label("ret_undef");
+    a.push_undefined();
+    a.op(OP_RETURN);
+
+    a.finish()
+}
+
+/// Builds the `DefineFunction2` host bridge `bridge(r1=op, r2=segments, r3=arg)` using local
+/// registers (`r4=cur`, `r5=i`, `r6=last_idx`, `r7=result/next`, `r8..r10=sanitize scratch`).
+fn build_bridge_fn_body() -> Vec<u8> {
+    let sanitize_body = build_sanitize_fn_body();
+    let mut a = Avm1Asm::new();
+
+    // r4 = _root
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.store_reg(4);
+    a.op(OP_POP);
+
+    // r6 = segments.length - 1
+    a.push_reg(2);
     a.push_str("length");
     a.op(OP_GET_MEMBER);
     a.op(OP_DECREMENT);
-    a.store_reg(2);
+    a.store_reg(6);
     a.op(OP_POP);
 
-    // r1 = 0
+    // r5 = 0
     a.push_i32(0);
-    a.store_reg(1);
+    a.store_reg(5);
     a.op(OP_POP);
 
     // if (op == "set") goto do_set
-    a.push_str("op");
-    a.op(OP_GET_VAR);
+    a.push_reg(1);
     a.push_str("set");
     a.op(OP_EQUALS2);
     a.branch(OP_IF, "do_set");
 
     // Walk segments[0..last_idx] for "get" and "invoke"
     a.label("walk_loop");
-    a.push_reg(1);
-    a.push_reg(2);
+    a.push_reg(5);
+    a.push_reg(6);
     a.op(OP_LESS2);
     a.op(OP_NOT);
     a.branch(OP_IF, "after_walk");
 
-    a.push_reg(0);
+    a.push_reg(4);
     a.push_null();
     a.op(OP_EQUALS2);
     a.branch(OP_IF, "ret_undef");
 
-    a.push_reg(0);
-    a.push_str("segments");
-    a.op(OP_GET_VAR);
-    a.push_reg(1);
+    a.push_reg(4);
+    a.push_reg(2);
+    a.push_reg(5);
     a.op(OP_GET_MEMBER);
     a.op(OP_GET_MEMBER);
-    a.store_reg(0);
+    a.store_reg(4);
     a.op(OP_POP);
 
-    a.push_reg(1);
+    a.push_reg(5);
     a.op(OP_INCREMENT);
-    a.store_reg(1);
+    a.store_reg(5);
     a.op(OP_POP);
     a.branch(OP_JUMP, "walk_loop");
 
     a.label("after_walk");
-    a.push_reg(0);
+    a.push_reg(4);
     a.push_null();
     a.op(OP_EQUALS2);
     a.branch(OP_IF, "ret_undef");
 
-    // r3 = cur[segments[last_idx]]
-    a.push_reg(0);
-    a.push_str("segments");
-    a.op(OP_GET_VAR);
+    // r7 = cur[segments[last_idx]]
+    a.push_reg(4);
     a.push_reg(2);
+    a.push_reg(6);
     a.op(OP_GET_MEMBER);
     a.op(OP_GET_MEMBER);
-    a.store_reg(3);
+    a.store_reg(7);
     a.op(OP_POP);
 
-    // if (op == "get") return r3
-    a.push_str("op");
-    a.op(OP_GET_VAR);
+    // if (op == "get") goto sanitize_and_return
+    a.push_reg(1);
     a.push_str("get");
     a.op(OP_EQUALS2);
-    a.op(OP_NOT);
-    a.branch(OP_IF, "do_invoke");
-    a.push_reg(3);
-    a.op(OP_RETURN);
+    a.branch(OP_IF, "sanitize_and_return");
 
-    a.label("do_invoke");
-    // if (typeof(r3) != "function") return undefined
-    a.push_reg(3);
+    // "invoke": if (typeof(r7) != "function") return undefined
+    a.push_reg(7);
     a.op(OP_TYPE_OF);
     a.push_str("function");
     a.op(OP_EQUALS2);
     a.op(OP_NOT);
     a.branch(OP_IF, "ret_undef");
 
-    // return r3.apply(cur, arg)
-    a.push_str("arg");
-    a.op(OP_GET_VAR);
-    a.push_reg(0);
-    a.push_i32(2);
+    // r7 = r7.apply(cur, arg)
     a.push_reg(3);
+    a.push_reg(4);
+    a.push_i32(2);
+    a.push_reg(7);
     a.push_str("apply");
+    a.op(OP_CALL_METHOD);
+    a.store_reg(7);
+    a.op(OP_POP);
+
+    a.label("sanitize_and_return");
+    // Fast path for primitives, MovieClips, and functions before creating any sanitizer arrays.
+    a.push_reg(7);
+    a.op(OP_TYPE_OF);
+    a.store_reg(8);
+    a.op(OP_POP);
+
+    a.push_reg(8);
+    a.push_str("movieclip");
+    a.op(OP_EQUALS2);
+    a.branch(OP_IF, "ret_undef");
+
+    a.push_reg(8);
+    a.push_str("function");
+    a.op(OP_EQUALS2);
+    a.branch(OP_IF, "ret_undef");
+
+    a.push_reg(8);
+    a.push_str("object");
+    a.op(OP_EQUALS2);
+    a.branch(OP_IF, "sanitize_object");
+
+    a.push_reg(7);
+    a.op(OP_RETURN);
+
+    a.label("sanitize_object");
+    // r8 = sanitize_fn, r9 = [] (seen stack), r10 = [0] (visited node counter)
+    a.define_anon_fn2(
+        12,
+        &[
+            (1, "self_fn"),
+            (2, "val"),
+            (3, "depth"),
+            (4, "seen"),
+            (5, "state"),
+        ],
+        &sanitize_body,
+    );
+    a.store_reg(8);
+    a.op(OP_POP);
+
+    a.push_i32(0);
+    a.op(OP_INIT_ARRAY);
+    a.store_reg(9);
+    a.op(OP_POP);
+
+    a.push_i32(0);
+    a.push_i32(1);
+    a.op(OP_INIT_ARRAY);
+    a.store_reg(10);
+    a.op(OP_POP);
+
+    // return r8.call(null, r8, r7, 0, r9, r10)
+    a.push_reg(10);
+    a.push_reg(9);
+    a.push_i32(0);
+    a.push_reg(7);
+    a.push_reg(8);
+    a.push_null();
+    a.push_i32(6);
+    a.push_reg(8);
+    a.push_str("call");
     a.op(OP_CALL_METHOD);
     a.op(OP_RETURN);
 
     a.label("do_set");
     a.label("set_loop");
-    a.push_reg(1);
-    a.push_reg(2);
+    a.push_reg(5);
+    a.push_reg(6);
     a.op(OP_LESS2);
     a.op(OP_NOT);
     a.branch(OP_IF, "set_leaf");
 
-    // r3 = cur[segments[i]]
-    a.push_reg(0);
-    a.push_str("segments");
-    a.op(OP_GET_VAR);
-    a.push_reg(1);
+    // r7 = cur[segments[i]]
+    a.push_reg(4);
+    a.push_reg(2);
+    a.push_reg(5);
     a.op(OP_GET_MEMBER);
     a.op(OP_GET_MEMBER);
-    a.store_reg(3);
+    a.store_reg(7);
     a.op(OP_POP);
 
-    a.push_reg(3);
+    a.push_reg(7);
     a.push_null();
     a.op(OP_EQUALS2);
     a.op(OP_NOT);
     a.branch(OP_IF, "set_have_next");
 
-    // r3 = {} ; cur[segments[i]] = r3
+    // r7 = {} ; cur[segments[i]] = r7
     a.push_i32(0);
     a.op(OP_INIT_OBJECT);
-    a.store_reg(3);
+    a.store_reg(7);
     a.op(OP_POP);
-    a.push_reg(0);
-    a.push_str("segments");
-    a.op(OP_GET_VAR);
-    a.push_reg(1);
+    a.push_reg(4);
+    a.push_reg(2);
+    a.push_reg(5);
     a.op(OP_GET_MEMBER);
-    a.push_reg(3);
+    a.push_reg(7);
     a.op(OP_SET_MEMBER);
 
     a.label("set_have_next");
-    a.push_reg(3);
-    a.store_reg(0);
+    a.push_reg(7);
+    a.store_reg(4);
     a.op(OP_POP);
 
-    a.push_reg(1);
+    a.push_reg(5);
     a.op(OP_INCREMENT);
-    a.store_reg(1);
+    a.store_reg(5);
     a.op(OP_POP);
     a.branch(OP_JUMP, "set_loop");
 
     a.label("set_leaf");
-    a.push_reg(0);
-    a.push_str("segments");
-    a.op(OP_GET_VAR);
+    a.push_reg(4);
     a.push_reg(2);
+    a.push_reg(6);
     a.op(OP_GET_MEMBER);
-    a.push_str("arg");
-    a.op(OP_GET_VAR);
+    a.push_reg(3);
     a.op(OP_SET_MEMBER);
     a.push_bool(true);
     a.op(OP_RETURN);
