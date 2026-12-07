@@ -12,7 +12,7 @@ Owned files only:
 - `crates/ow-assets/src/gestalt_mesh.rs`
 - `crates/ow-assets/src/gestalt_mesh/tests.rs`
 - `crates/ow-assets/src/lib.rs` (`+1` line: `pub mod gestalt_mesh;` after `pub mod bsp;`)
-- This decision file (`docs/decisions/2026-12/2026-12-07-NNN-play-native-skelmesh-and-gestalt.md`)
+- This decision file (`docs/decisions/2026-12/2026-12-07-18-play-native-skelmesh-and-gestalt.md`)
 
 No edits were made to `Cargo.toml`, `Cargo.lock`, `THIRD_PARTY.md`, `LICENSE`, `ROADMAP.md`, `crates/ow-container/`, `crates/ow-package/`, `src/`, or `.github/assets/BL2_ReEngine-logo-512.png`.
 
