@@ -1212,4 +1212,15 @@ fn cooked_only_material_textures_are_registered_and_decodable() {
         },
     );
     assert!(scene_off.textures.contains_key("Materials.Tex_Extra"));
+
+    // On-demand decode_terrains and decode_bsp_batches handle 0-terrain / 0-BSP maps cleanly with no errors
+    // and preserve ParityMode::Reference invariance.
+    let terrains = scene_off.decode_terrains(&defs_off);
+    assert!(terrains.meshes.is_empty());
+    assert!(terrains.errors.is_empty());
+    assert_eq!(terrains.total_triangles(), 0);
+    let bsp = scene_off.decode_bsp_batches(&defs_off, &crate::bsp::BspBatchOptions::default());
+    assert!(bsp.batches.is_empty());
+    assert!(bsp.errors.is_empty());
+    assert_eq!(bsp.total_triangles(), 0);
 }

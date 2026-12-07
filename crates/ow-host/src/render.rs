@@ -1,7 +1,10 @@
-//! Owner: lane H2-DRAW (host track, stage 2). The scene renderer on wgpu: it uploads a [`DrawPlan`] once (LOD 0
-//! vertex and index buffers, one instance buffer, the textures) and draws it: each opaque, masked or sky batch as one
-//! instanced, indexed draw, each blended instance on its own (lane H8-MATERIALS, below). Nothing here claims BL2's
-//! look (no normal maps, lightmaps, fog or shadows).
+//! Owner: lane H2-DRAW (extended by H8-MATERIALS, H9-LIGHTMAPS, and V4-PBR-NORMALS-LIGHTS-FOG). The scene renderer
+//! on wgpu: it uploads a [`DrawPlan`] once (LOD 0 vertex and index buffers, one instance buffer, the textures) and
+//! draws it alongside optional [`crate::terrain_draw::TerrainRenderer`] and [`crate::bsp_draw::BspRenderer`] passes:
+//! each opaque, masked or sky batch as one instanced, indexed draw, each blended instance on its own. Static meshes
+//! support diffuse tinting, tangent-space normal maps (via a guarded screen-space cotangent frame), emissive textures
+//! and glow colours, bounded dynamic point and spot lights, baked lightmaps/shadowmaps, and linear distance fog
+//! (bypassed on sky dome geometry). All visual shading approximations remain **UNVERIFIED** in the running game.
 //!
 //! AI-assisted (Claude Code). Written from the wgpu 30.0.1 API, not from any listing. Decision:
 //! `docs/decisions/2026-11/2026-11-16-51-*`.
@@ -69,18 +72,25 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ow_assets::bsp::BspSurfaceBatch;
+use ow_assets::terrain::TerrainMesh;
 use ow_assets::texture::TextureAsset;
 use ow_core::DetMap;
+use ow_core::num::{cos_f64, sqrt_f64};
 use wgpu::util::DeviceExt;
 
+use crate::bsp_draw::{BspCameraUniform, BspFogParams, BspLightingUniform, BspMaterialInput, BspRenderer, FLAT_NORMAL};
 use crate::camera::{Controls, FlyCamera};
 use crate::draw::{
     BatchKey, DrawPlan, Instance, LightMode, MaterialSlot, ShadowMode, VERTEX_BYTES, back_to_front,
     pick_from,
 };
 use crate::frame::Mat4;
-use crate::lighting::SceneLights;
-use crate::material::{Blend, SKY_HORIZON_ROW};
+use crate::lighting::{
+    DynamicLight, DynamicLightKind, MAX_DYNAMIC_LIGHTS, SceneLights, select_dynamic_lights,
+};
+use crate::material::{Blend, BspMaterialPaths, SKY_HORIZON_ROW};
+use crate::terrain_draw::{TerrainCameraUniform, TerrainLightingUniform, TerrainRenderer};
 
 /// The front face of a draw whose transform does not mirror (module documentation).
 pub const FRONT_FACE: wgpu::FrontFace = wgpu::FrontFace::Ccw;
@@ -111,36 +121,72 @@ const VERTEX_LIGHT_BYTES: u64 = 8;
 /// Half the width of the band around one half over which a distance-field shadow map goes from shadowed to lit
 /// (a host choice: the game's penumbra scale is not read; UNVERIFIED).
 pub const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
-/// Bytes of the per-frame uniforms: view-projection, sun direction, sun, sky upper, sky lower, exposure.
-const GLOBALS_BYTES: u64 = 144;
+/// Bytes of the per-frame uniforms: view-projection (64) + 7 vec4 rows (112) = 176 bytes.
+const GLOBALS_BYTES: u64 = 176;
+/// Bytes of one packed GPU dynamic light (4 `vec4<f32>` rows = 64 bytes).
+pub const GPU_LIGHT_BYTES: usize = 64;
+/// Bytes of the bounded GPU dynamic light uniform buffer: 16-byte header + `MAX_DYNAMIC_LIGHTS` entries.
+pub const LIGHTS_BUFFER_BYTES: u64 = (16 + MAX_DYNAMIC_LIGHTS * GPU_LIGHT_BYTES) as u64;
 
 const SHADER: &str = r#"
 struct Globals {
     view_proj: mat4x4<f32>,
+    // xyz = direction toward sun (Z-up), w = fog_start (uu)
     sun_dir: vec4<f32>,
+    // xyz = sun linear colour * brightness, w = fog_end (uu)
     sun: vec4<f32>,
+    // xyz = sky upper hemisphere linear colour * brightness, w = fog_max_opacity (0..1)
     sky_upper: vec4<f32>,
+    // xyz = sky lower hemisphere linear colour * brightness, w = unused
     sky_lower: vec4<f32>,
+    // x = exposure, y/z/w = unused
     params: vec4<f32>,
+    // xyz = camera world eye position (uu), w = unused
+    camera_pos: vec4<f32>,
+    // xyz = linear distance-fog colour, w = unused
+    fog_color: vec4<f32>,
+};
+
+struct GpuLight {
+    // xyz = world position (uu), w = 1.0 / radius
+    pos_inv_radius: vec4<f32>,
+    // xyz = linear colour * brightness, w = kind (0.0 = point, 1.0 = spot)
+    color_kind: vec4<f32>,
+    // xyz = unit shine direction (spot), w = cos(outer_cone)
+    dir_cos_outer: vec4<f32>,
+    // x = cos(inner_cone), y/z/w = unused
+    cone_params: vec4<f32>,
+};
+
+struct LightBuffer {
+    // x = active dynamic light count (0..=128)
+    count: vec4<u32>,
+    lights: array<GpuLight, 128>,
 };
 
 struct Material {
+    // xyz = constant linear colour or diffuse tint multiplier, w = 1.0
     color: vec4<f32>,
     // x clip, y unlit, z masked, w alpha mode (0 opaque, 1 translucent, 2 additive, 3 modulate)
     params: vec4<f32>,
     // x strip column, y sky brightness, z cloud brightness, w cloud cap opacity
     sky: vec4<f32>,
-    // x sky, y the strip row the clouds take their colour from
+    // x sky, y the strip row the clouds take their colour from, z normal map strength (0 disables), w unused
     flags: vec4<f32>,
+    // xyz = linear emissive colour / multiplier, w = unused
+    emissive: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
+@group(0) @binding(1) var<uniform> dynamic_lights: LightBuffer;
 @group(1) @binding(0) var colour: texture_2d<f32>;
 @group(1) @binding(1) var colour_sampler: sampler;
 @group(1) @binding(2) var data: texture_2d<f32>;
 @group(1) @binding(3) var<uniform> material: Material;
 // The sky strip's own sampler: clamped, so a column or row at the strip's edge does not blend with the other edge.
 @group(1) @binding(4) var strip_sampler: sampler;
+@group(1) @binding(5) var normal_map: texture_2d<f32>;
+@group(1) @binding(6) var emissive_map: texture_2d<f32>;
 @group(2) @binding(0) var light_map_0: texture_2d<f32>;
 @group(2) @binding(1) var light_map_1: texture_2d<f32>;
 @group(2) @binding(2) var shadow_map: texture_2d<f32>;
@@ -180,13 +226,15 @@ struct VertexOut {
     @location(6) @interpolate(flat) l3: vec4<f32>,
     @location(7) s0: vec3<f32>,
     @location(8) s1: vec3<f32>,
+    @location(9) world_pos: vec3<f32>,
 };
 
 @vertex
 fn vs_main(v: VertexIn) -> VertexOut {
     let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+    let world = model * vec4<f32>(v.position, 1.0);
     var out: VertexOut;
-    out.clip = globals.view_proj * (model * vec4<f32>(v.position, 1.0));
+    out.clip = globals.view_proj * world;
     let normal_matrix = mat3x3<f32>(v.n0.xyz, v.n1.xyz, v.n2.xyz);
     out.normal = normal_matrix * v.normal;
     out.uv = v.uv;
@@ -197,22 +245,61 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.l3 = v.l3;
     out.s0 = unpack4x8unorm(v.samples.x).zyx;
     out.s1 = unpack4x8unorm(v.samples.y).zyx;
+    out.world_pos = world.xyz;
     return out;
+}
+
+// Clean-room screen-space cotangent frame perturbation guarded against degenerate/zero derivatives (UNVERIFIED).
+fn perturb_normal(
+    unit_n: vec3<f32>,
+    dp1: vec3<f32>,
+    dp2: vec3<f32>,
+    duv1: vec2<f32>,
+    duv2: vec2<f32>,
+    map_sample: vec3<f32>,
+    strength: f32,
+) -> vec3<f32> {
+    let dp2_perp = cross(dp2, unit_n);
+    let dp1_perp = cross(unit_n, dp1);
+    let tangent = dp2_perp * duv1.x + dp1_perp * duv2.x;
+    let bitangent = dp2_perp * duv1.y + dp1_perp * duv2.y;
+    let max_sq = max(dot(tangent, tangent), dot(bitangent, bitangent));
+    if (max_sq <= 1e-8) {
+        return unit_n;
+    }
+    let inv_max = inverseSqrt(max_sq);
+    let t = tangent * inv_max;
+    let b = bitangent * inv_max;
+
+    let map_xy = (map_sample.xy * 2.0 - 1.0) * strength;
+    let map_z = max(map_sample.z * 2.0 - 1.0, 0.001);
+    let perturbed = t * map_xy.x + b * map_xy.y + unit_n * map_z;
+    let p_len = length(perturbed);
+    if (p_len <= 1e-6) {
+        return unit_n;
+    }
+    return perturbed / p_len;
 }
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    // Every sample first, in uniform control flow.
+    // Every texture sample and screen-space derivative first, in uniform control flow.
     let texel = textureSample(colour, colour_sampler, in.uv);
     let strip_sky = textureSample(colour, strip_sampler, vec2<f32>(material.sky.x, in.uv.y));
     let strip_cloud = textureSample(colour, strip_sampler, vec2<f32>(material.sky.x, material.flags.y));
     let cloud = textureSample(data, colour_sampler, in.uv).r;
+    let normal_texel = textureSample(normal_map, colour_sampler, in.uv).xyz;
+    let emissive_texel = textureSample(emissive_map, colour_sampler, in.uv).rgb;
     let coefficient_0 = textureSample(light_map_0, light_sampler, in.light_uv * in.l0.xy + in.l0.zw).rgb;
     let coefficient_1 = textureSample(light_map_1, light_sampler, in.light_uv * in.l0.xy + in.l0.zw).rgb;
     let shadow_texel = textureSample(shadow_map, light_sampler, in.light_uv * in.l1.xy + in.l1.zw).r;
+    let dp1 = dpdx(in.world_pos);
+    let dp2 = dpdy(in.world_pos);
+    let duv1 = dpdx(in.uv);
+    let duv2 = dpdy(in.uv);
+
     if (material.flags.x > 0.5) {
-        // The sky record's formula (NATIVE_SKY_APPROXIMATION.md): the strip at the time-of-day column and the dome's
-        // V, the clouds' colour from the strip's horizon row, mixed by the cloud texture's R times the cap opacity.
+        // The sky record's formula (NATIVE_SKY_APPROXIMATION.md): bypassed by world lighting and distance fog.
         let sky = strip_sky.rgb * material.sky.y;
         let cloud_colour = strip_cloud.rgb * material.sky.y * material.sky.z;
         let coverage = clamp(cloud * material.sky.w, 0.0, 1.0);
@@ -230,12 +317,19 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
         let len = length(n);
         var unit = vec3<f32>(0.0, 0.0, 1.0);
-        var sun = vec3<f32>(0.0, 0.0, 0.0);
-        if (len > 0.0) {
+        if (len > 1e-6) {
             unit = n / len;
-            sun = globals.sun.rgb * max(dot(unit, normalize(globals.sun_dir.xyz)), 0.0);
         }
-        var indirect = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, unit.z * 0.5 + 0.5);
+        var shaded_n = unit;
+        if (material.flags.z > 0.0) {
+            shaded_n = perturb_normal(unit, dp1, dp2, duv1, duv2, normal_texel, material.flags.z);
+        }
+        var sun = vec3<f32>(0.0, 0.0, 0.0);
+        let sun_len = length(globals.sun_dir.xyz);
+        if (sun_len > 1e-6) {
+            sun = globals.sun.rgb * max(dot(shaded_n, globals.sun_dir.xyz / sun_len), 0.0);
+        }
+        var indirect = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, shaded_n.z * 0.5 + 0.5);
         if (in.l2.w > 1.5) {
             indirect = coefficient_0 * in.l2.xyz + coefficient_1 * in.l3.xyz;
         } else if (in.l2.w > 0.5) {
@@ -247,9 +341,54 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         } else if (in.l3.w > 0.5) {
             visible = shadow_texel;
         }
-        light = (indirect + sun * visible) * globals.params.x;
+        // Dynamic point and spot lights (clean-room smooth distance & spot cone attenuation; UNVERIFIED).
+        var dynamic_sum = vec3<f32>(0.0, 0.0, 0.0);
+        let light_count = min(dynamic_lights.count.x, 128u);
+        for (var i = 0u; i < light_count; i = i + 1u) {
+            let dl = dynamic_lights.lights[i];
+            let to_light = dl.pos_inv_radius.xyz - in.world_pos;
+            let dist_sq = dot(to_light, to_light);
+            let inv_r = dl.pos_inv_radius.w;
+            let norm_d_sq = dist_sq * inv_r * inv_r;
+            if (norm_d_sq < 1.0 && dist_sq > 1e-8) {
+                let dist = sqrt(dist_sq);
+                let l_dir = to_light / dist;
+                let ndotl = max(dot(shaded_n, l_dir), 0.0);
+                if (ndotl > 0.0) {
+                    let window = 1.0 - norm_d_sq;
+                    var atten = window * window;
+                    if (dl.color_kind.w > 0.5) {
+                        let cos_theta = dot(-l_dir, dl.dir_cos_outer.xyz);
+                        let cos_outer = dl.dir_cos_outer.w;
+                        let cos_inner = max(dl.cone_params.x, cos_outer + 1e-4);
+                        atten = atten * smoothstep(cos_outer, cos_inner, cos_theta);
+                    }
+                    dynamic_sum = dynamic_sum + dl.color_kind.rgb * (ndotl * atten);
+                }
+            }
+        }
+        light = (indirect + sun * visible + dynamic_sum) * globals.params.x;
     }
-    let rgb = base.rgb * light;
+    // Emissive glow with soft high-intensity roll-off so signs/bulbs pop without turning the frame white (UNVERIFIED).
+    let raw_emissive = max(emissive_texel * material.emissive.rgb, vec3<f32>(0.0));
+    let emissive_out = raw_emissive / (vec3<f32>(1.0) + raw_emissive * 0.25);
+    var rgb = base.rgb * light + emissive_out;
+
+    // Clean-room linear distance fog toward the sky horizon colour (matching terrain_draw.rs and bsp_draw.rs; UNVERIFIED).
+    let fog_start = globals.sun_dir.w;
+    let fog_end = globals.sun.w;
+    let fog_max = clamp(globals.sky_upper.w, 0.0, 1.0);
+    if (fog_max > 0.0 && fog_end > fog_start) {
+        let dist = length(in.world_pos - globals.camera_pos.xyz);
+        let fog_factor = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0) * fog_max;
+        if (material.params.w > 1.5 && material.params.w < 2.5) {
+            rgb = rgb * (1.0 - fog_factor);
+        } else if (material.params.w >= 2.5) {
+            rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), fog_factor);
+        } else {
+            rgb = mix(rgb, globals.fog_color.rgb, fog_factor);
+        }
+    }
     if (material.params.w > 0.5 && material.params.w < 1.5) {
         return vec4<f32>(rgb, base.a);
     }
@@ -308,22 +447,104 @@ pub fn capture_order(format: wgpu::TextureFormat) -> Option<bool> {
     }
 }
 
-/// The per-frame uniforms for `view_proj` and `lighting`.
-fn globals_bytes(view_proj: &Mat4, lighting: &Lighting) -> Vec<u8> {
+/// Sanitizes a linear RGB triple: falls back to `default` if any component is non-finite or negative.
+fn sanitize_rgb(rgb: [f32; 3], default: [f32; 3]) -> [f32; 3] {
+    if rgb.iter().all(|c| c.is_finite() && *c >= 0.0) {
+        rgb
+    } else {
+        default
+    }
+}
+
+/// The per-frame uniforms for `view_proj`, `eye`, and `lighting` (including distance fog).
+fn globals_bytes(view_proj: &Mat4, eye: [f32; 3], lighting: &Lighting) -> Vec<u8> {
+    let fog = lighting.fog.sanitized();
+    let eye = if eye.iter().all(|c| c.is_finite()) {
+        eye
+    } else {
+        [0.0; 3]
+    };
     let mut out = Vec::with_capacity(GLOBALS_BYTES as usize);
     matrix_bytes(view_proj, &mut out);
-    for v3 in [
-        lighting.sun_direction,
-        lighting.sun,
-        lighting.sky_upper,
-        lighting.sky_lower,
-        [lighting.exposure, 0.0, 0.0],
-    ] {
-        for v in v3.iter().chain(&[0.0]) {
+    let rows: [[f32; 4]; 7] = [
+        [lighting.sun_direction[0], lighting.sun_direction[1], lighting.sun_direction[2], fog.start],
+        [lighting.sun[0], lighting.sun[1], lighting.sun[2], fog.end],
+        [lighting.sky_upper[0], lighting.sky_upper[1], lighting.sky_upper[2], fog.max_opacity],
+        [lighting.sky_lower[0], lighting.sky_lower[1], lighting.sky_lower[2], 0.0],
+        [lighting.exposure, 0.0, 0.0, 0.0],
+        [eye[0], eye[1], eye[2], 0.0],
+        [fog.color[0], fog.color[1], fog.color[2], 0.0],
+    ];
+    for row in rows {
+        for v in row {
             out.extend_from_slice(&v.to_le_bytes());
         }
     }
+    debug_assert_eq!(out.len(), GLOBALS_BYTES as usize);
     out
+}
+
+/// Packs up to [`MAX_DYNAMIC_LIGHTS`] finite point/spot lights deterministically into the GPU `LightBuffer` layout
+/// (`LIGHTS_BUFFER_BYTES` bytes). Returns `(buffer_bytes, active_count)`.
+///
+/// **Status: UNVERIFIED** clean-room host lighting layout.
+pub fn pack_dynamic_lights(lights: &[DynamicLight]) -> (Vec<u8>, usize) {
+    let selected = select_dynamic_lights(lights, MAX_DYNAMIC_LIGHTS);
+    let mut out = vec![0u8; LIGHTS_BUFFER_BYTES as usize];
+    let mut active = 0usize;
+    let mut offset = 16usize;
+    for light in &selected {
+        if active >= MAX_DYNAMIC_LIGHTS {
+            break;
+        }
+        let inv_radius = 1.0 / light.radius;
+        let scaled_color = [
+            light.color[0] * light.brightness,
+            light.color[1] * light.brightness,
+            light.color[2] * light.brightness,
+        ];
+        if !inv_radius.is_finite() || !scaled_color.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let (kind_f, dir, cos_outer, cos_inner) = if light.kind == DynamicLightKind::Spot {
+            let len_sq = f64::from(light.direction[0]) * f64::from(light.direction[0])
+                + f64::from(light.direction[1]) * f64::from(light.direction[1])
+                + f64::from(light.direction[2]) * f64::from(light.direction[2]);
+            if !len_sq.is_finite() || len_sq <= 1e-10 {
+                continue;
+            }
+            let inv_len = 1.0 / sqrt_f64(len_sq);
+            let unit_dir = [
+                (f64::from(light.direction[0]) * inv_len) as f32,
+                (f64::from(light.direction[1]) * inv_len) as f32,
+                (f64::from(light.direction[2]) * inv_len) as f32,
+            ];
+            let outer_rad = f64::from(light.outer_cone_deg) * (std::f64::consts::PI / 180.0);
+            let inner_rad = f64::from(light.inner_cone_deg) * (std::f64::consts::PI / 180.0);
+            let c_outer = cos_f64(outer_rad) as f32;
+            let c_inner = cos_f64(inner_rad) as f32;
+            if !unit_dir.iter().all(|c| c.is_finite()) || !c_outer.is_finite() || !c_inner.is_finite() {
+                continue;
+            }
+            (1.0f32, unit_dir, c_outer, c_inner)
+        } else {
+            (0.0f32, [0.0, 0.0, -1.0], -1.0, 1.0)
+        };
+        let floats: [f32; 16] = [
+            light.position[0], light.position[1], light.position[2], inv_radius,
+            scaled_color[0], scaled_color[1], scaled_color[2], kind_f,
+            dir[0], dir[1], dir[2], cos_outer,
+            cos_inner, 0.0, 0.0, 0.0,
+        ];
+        for v in floats {
+            out[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
+            offset += 4;
+        }
+        active += 1;
+    }
+    let count_u32 = u32::try_from(active).unwrap_or(0);
+    out[0..4].copy_from_slice(&count_u32.to_le_bytes());
+    (out, active)
 }
 
 /// The mips of `texture` the GPU can take as one chain: the first resident mip and each following one that halves
@@ -370,6 +591,10 @@ pub struct UploadStats {
     pub grey_materials: usize,
     /// Material slots uploaded.
     pub slots: usize,
+    /// Material slots with a decoded tangent-space normal map bound (lane V4).
+    pub normal_maps: usize,
+    /// Material slots with a decoded emissive texture bound (lane V4).
+    pub emissive_maps: usize,
     /// Sky batches drawn with both their textures (the strip and the clouds); a sky batch missing one is drawn
     /// with grey in its place and not counted.
     pub sky_batches: usize,
@@ -389,6 +614,114 @@ pub struct UploadStats {
     pub vertex_light_bytes: u64,
 }
 
+/// Clean-room linear distance fog parameters shared across static meshes, terrain, and BSP
+/// (**UNVERIFIED** host approximation; bypassed on sky dome geometry).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FogParams {
+    /// Linear RGB fog colour (sky horizon tint).
+    pub color: [f32; 3],
+    /// Distance in UE3 uu where fog begins.
+    pub start: f32,
+    /// Distance in UE3 uu where fog reaches `max_opacity`.
+    pub end: f32,
+    /// Maximum fog blend factor in `0.0..=1.0` (`0.0` disables fog).
+    pub max_opacity: f32,
+}
+
+impl FogParams {
+    /// Distance fog disabled (`max_opacity = 0.0`).
+    pub fn disabled() -> Self {
+        Self {
+            color: [0.45, 0.58, 0.74],
+            start: 4_000.0,
+            end: 24_000.0,
+            max_opacity: 0.0,
+        }
+    }
+
+    /// Clean-room linear distance fog from `start` to `end` uu.
+    pub fn linear(color: [f32; 3], start: f32, end: f32, max_opacity: f32) -> Self {
+        Self {
+            color,
+            start,
+            end,
+            max_opacity,
+        }
+    }
+
+    /// Derives Sanctuary-balanced horizon distance fog from `lights` and `exposure`
+    /// (**UNVERIFIED** host approximation).
+    pub fn from_scene(lights: &SceneLights, exposure: f32) -> Self {
+        let exp = if exposure.is_finite() && exposure > 0.0 {
+            exposure
+        } else {
+            1.0
+        };
+        if let Some(hf) = &lights.height_fog {
+            let scale = (hf.brightness * exp).clamp(0.18, 0.90);
+            let color = [
+                (hf.color[0] * scale).clamp(0.06, 0.85),
+                (hf.color[1] * scale).clamp(0.06, 0.85),
+                (hf.color[2] * scale).clamp(0.06, 0.85),
+            ];
+            let start = hf.start_distance.max(1_800.0).min(12_000.0);
+            let end = hf.extinction_distance.max(start + 10_000.0).min(45_000.0);
+            let max_opacity = (hf.density * 8_000.0).clamp(0.25, 0.65);
+            return Self::linear(color, start, end, max_opacity);
+        }
+        let color = match &lights.sky {
+            Some(sky) => {
+                let raw = [0, 1, 2].map(|k| {
+                    (sky.color[k] * sky.brightness * 0.65
+                        + sky.lower_color[k] * sky.lower_brightness * 0.35)
+                        * exp
+                });
+                let peak = raw[0].max(raw[1]).max(raw[2]);
+                if peak > 0.02 && raw.iter().all(|c| c.is_finite()) {
+                    raw.map(|c| c.clamp(0.08, 0.82))
+                } else {
+                    [0.45, 0.58, 0.74]
+                }
+            }
+            None => [0.45, 0.58, 0.74],
+        };
+        Self::linear(color, 3_500.0, 28_000.0, 0.60)
+    }
+
+    /// Clamps and replaces any non-finite field so GPU uniform packing never emits NaN or invalid bounds.
+    pub fn sanitized(self) -> Self {
+        let color = sanitize_rgb(self.color, [0.45, 0.58, 0.74]);
+        let start = if self.start.is_finite() {
+            self.start.max(0.0)
+        } else {
+            0.0
+        };
+        let end = if self.end.is_finite() {
+            self.end.max(start)
+        } else {
+            start
+        };
+        let max_opacity = if self.max_opacity.is_finite() {
+            self.max_opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            color,
+            start,
+            end,
+            max_opacity,
+        }
+    }
+}
+
+impl Default for FogParams {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
 /// The scene's light as the shader takes it.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -402,10 +735,13 @@ pub struct Lighting {
     pub sky_lower: [f32; 3],
     /// What the lit sum is multiplied by.
     pub exposure: f32,
+    /// Shared linear distance fog (disabled by default in [`Lighting::viewer`]; UNVERIFIED).
+    pub fog: FogParams,
 }
 
 impl Lighting {
-    /// Stage 2's viewer constants: [`SUN_DIRECTION`], [`SUN`] and [`AMBIENT`] in both hemispheres, exposure 1.
+    /// Stage 2's viewer constants: [`SUN_DIRECTION`], [`SUN`] and [`AMBIENT`] in both hemispheres, exposure 1,
+    /// distance fog disabled.
     pub fn viewer() -> Lighting {
         Lighting {
             sun_direction: SUN_DIRECTION,
@@ -413,13 +749,41 @@ impl Lighting {
             sky_upper: [AMBIENT; 3],
             sky_lower: [AMBIENT; 3],
             exposure: 1.0,
+            fog: FogParams::disabled(),
         }
     }
 
+    /// Returns a copy of this lighting preset with `fog` applied.
+    pub fn with_fog(mut self, fog: FogParams) -> Lighting {
+        self.fog = fog;
+        self
+    }
+
+    /// Converts this lighting + fog preset into [`TerrainLightingUniform`] so terrain matches static meshes.
+    pub fn to_terrain_uniform(&self) -> TerrainLightingUniform {
+        let fog = self.fog.sanitized();
+        TerrainLightingUniform::from_lighting(self).with_fog(
+            fog.color,
+            fog.start,
+            fog.end,
+            fog.max_opacity,
+        )
+    }
+
+    /// Converts this lighting + fog preset into [`BspLightingUniform`] so BSP matches static meshes.
+    pub fn to_bsp_uniform(&self) -> BspLightingUniform {
+        let fog = self.fog.sanitized();
+        BspLightingUniform::from_scene_lighting(
+            self,
+            BspFogParams::linear(fog.color, fog.start, fog.end, fog.max_opacity),
+        )
+    }
+
     /// From the packages' lights: the sun's colour times brightness along its direction, the sky light's two
-    /// hemispheres. The exposure maps the brightest sum (the sun at full incidence plus the upper sky) to 1: a viewer
-    /// choice, since how BL2 exposes and tonemaps them, and the lightmaps that carry its indirect light, are not read.
-    /// [`Lighting::viewer`] when the scene has no directional light.
+    /// hemispheres, and clean-room horizon distance fog. The exposure maps the brightest sum (the sun at full
+    /// incidence plus the upper sky) to 1: a viewer choice, since how BL2 exposes and tonemaps them, and the
+    /// lightmaps that carry its indirect light, are not read. [`Lighting::viewer`] when the scene has no directional
+    /// light.
     pub fn from_scene(lights: &SceneLights) -> Lighting {
         let Some(sun) = &lights.sun else {
             return Lighting::viewer();
@@ -436,16 +800,18 @@ impl Lighting {
         let peak = (0..3)
             .map(|k| sun_light[k] + upper[k])
             .fold(0.0f32, f32::max);
+        let exposure = if peak > 0.0 && peak.is_finite() {
+            1.0 / peak
+        } else {
+            1.0
+        };
         Lighting {
             sun_direction: sun.toward(),
             sun: sun_light,
             sky_upper: upper,
             sky_lower: lower,
-            exposure: if peak > 0.0 && peak.is_finite() {
-                1.0 / peak
-            } else {
-                1.0
-            },
+            exposure,
+            fog: FogParams::from_scene(lights, exposure),
         }
     }
 }
@@ -490,13 +856,25 @@ impl Pass {
     }
 }
 
-/// Bytes of one material uniform: colour, parameters, sky inputs, flags.
-const MATERIAL_BYTES: u64 = 64;
+/// Bytes of one material uniform: colour/tint, parameters, sky inputs, flags (incl. normal strength), emissive colour.
+const MATERIAL_BYTES: u64 = 80;
 
 /// A slot's uniform (the shader's `Material`).
-fn material_bytes(slot: Option<&MaterialSlot>, pass: Pass) -> Vec<u8> {
+fn material_bytes(
+    slot: Option<&MaterialSlot>,
+    pass: Pass,
+    normal_strength: f32,
+    emissive_color: [f32; 3],
+) -> Vec<u8> {
     let mut v = [0f32; (MATERIAL_BYTES / 4) as usize];
-    let color = slot.and_then(|s| s.constant).unwrap_or([1.0, 1.0, 1.0]);
+    // Constant colour for untextured constant slots; otherwise diffuse_tint multiplier (avoiding double-tinting).
+    let color = slot
+        .and_then(|s| s.constant)
+        .map(|c| sanitize_rgb(c, [1.0, 1.0, 1.0]))
+        .unwrap_or_else(|| {
+            slot.map(|s| sanitize_rgb(s.diffuse_tint, [1.0, 1.0, 1.0]))
+                .unwrap_or([1.0, 1.0, 1.0])
+        });
     v[..3].copy_from_slice(&color);
     v[3] = 1.0;
     if let Some(s) = slot {
@@ -512,7 +890,21 @@ fn material_bytes(slot: Option<&MaterialSlot>, pass: Pass) -> Vec<u8> {
             v[12] = 1.0;
             v[13] = SKY_HORIZON_ROW;
         }
+        v[14] = if pass == Pass::Sky || !normal_strength.is_finite() {
+            0.0
+        } else {
+            normal_strength.max(0.0)
+        };
     }
+    let emis = if pass == Pass::Sky {
+        [0.0; 3]
+    } else {
+        sanitize_rgb(emissive_color, [0.0; 3])
+    };
+    v[16] = emis[0];
+    v[17] = emis[1];
+    v[18] = emis[2];
+    v[19] = 0.0;
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
@@ -546,6 +938,8 @@ pub struct SceneRenderer {
     format: wgpu::TextureFormat,
     pipelines: DetMap<(Pass, bool, bool), wgpu::RenderPipeline>,
     globals: wgpu::Buffer,
+    lights_buffer: wgpu::Buffer,
+    dynamic_light_count: usize,
     globals_group: wgpu::BindGroup,
     lighting: Lighting,
     material_groups: Vec<wgpu::BindGroup>,
@@ -558,6 +952,8 @@ pub struct SceneRenderer {
     meshes: Vec<GpuMesh>,
     instances: Option<wgpu::Buffer>,
     batches: Vec<GpuBatch>,
+    terrain: Option<TerrainRenderer>,
+    bsp: Option<BspRenderer>,
     depth: Option<(wgpu::TextureView, u32, u32)>,
     pub upload: UploadStats,
 }
@@ -565,6 +961,32 @@ pub struct SceneRenderer {
 /// Texture views by (object path, sRGB), each decoded once, with whether every texel of the largest uploaded level
 /// has alpha 255: `None` when it failed.
 type Uploaded = DetMap<(String, bool), Option<(wgpu::TextureView, bool)>>;
+
+/// Resolves one BSP batch's diffuse texture, optional normal map, and linear tint through `textures` using
+/// pre-resolved [`BspMaterialPaths`] (lane V4 wiring; UNVERIFIED).
+pub fn resolve_bsp_material_input(
+    paths: Option<&BspMaterialPaths>,
+    textures: &mut dyn FnMut(&str) -> Result<TextureAsset, String>,
+) -> BspMaterialInput {
+    let Some(paths) = paths else {
+        return BspMaterialInput::fallback_neutral();
+    };
+    let mut pick_decoded = |candidates: &[crate::draw::DiffuseCandidate]| -> Option<TextureAsset> {
+        let mut failed: Vec<String> = Vec::new();
+        loop {
+            let pick = pick_from(candidates, &|p| !failed.iter().any(|f| f == p))?;
+            let path = pick.path.clone();
+            match textures(&path) {
+                Ok(tex) => return Some(tex),
+                Err(_) => failed.push(path),
+            }
+        }
+    };
+    let diffuse = pick_decoded(&paths.diffuse);
+    let normal_map = pick_decoded(&paths.normal);
+    let tint = sanitize_rgb(paths.tint, [1.0, 1.0, 1.0]);
+    BspMaterialInput::new(diffuse, normal_map, tint)
+}
 
 impl SceneRenderer {
     /// Uploads `plan` for drawing into `format` targets lit by `lighting`, decoding its textures through `textures`.
@@ -619,7 +1041,10 @@ impl SceneRenderer {
         };
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
-            entries: &[uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &[
+                uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                uniform(1, wgpu::ShaderStages::FRAGMENT),
+            ],
         });
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material"),
@@ -639,6 +1064,8 @@ impl SceneRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                texture_entry(5),
+                texture_entry(6),
             ],
         });
         let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -762,13 +1189,25 @@ impl SceneRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let (empty_lights, _) = pack_dynamic_lights(&[]);
+        let lights_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("dynamic lights"),
+            contents: &empty_lights,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
         let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
             layout: &globals_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: globals.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: lights_buffer.as_entire_binding(),
+                },
+            ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("material"),
@@ -791,7 +1230,11 @@ impl SceneRenderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let group = |colour: &wgpu::TextureView, data: &wgpu::TextureView, params: &[u8]| {
+        let group = |colour: &wgpu::TextureView,
+                     data: &wgpu::TextureView,
+                     normal: &wgpu::TextureView,
+                     emissive: &wgpu::TextureView,
+                     params: &[u8]| {
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("material"),
                 contents: params,
@@ -821,6 +1264,14 @@ impl SceneRenderer {
                         binding: 4,
                         resource: wgpu::BindingResource::Sampler(&strip_sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(normal),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(emissive),
+                    },
                 ],
             })
         };
@@ -830,7 +1281,17 @@ impl SceneRenderer {
             upload_rgba(device, queue, &[(1, 1, &GREY[..])], true).create_view(&Default::default());
         let white = upload_rgba(device, queue, &[(1, 1, &[255, 255, 255, 255][..])], true)
             .create_view(&Default::default());
-        let default_group = group(&grey, &grey, &material_bytes(None, Pass::Opaque));
+        let black_srgb = upload_rgba(device, queue, &[(1, 1, &[0, 0, 0, 255][..])], true)
+            .create_view(&Default::default());
+        let flat_normal = upload_rgba(device, queue, &[(1, 1, &FLAT_NORMAL[..])], false)
+            .create_view(&Default::default());
+        let default_group = group(
+            &grey,
+            &grey,
+            &flat_normal,
+            &black_srgb,
+            &material_bytes(None, Pass::Opaque, 0.0, [0.0; 3]),
+        );
         let max_dimension = device.limits().max_texture_dimension_2d;
         let mut uploaded: Uploaded = DetMap::new();
         // Decodes and uploads `path` once per colour space; `None` when it fails.
@@ -876,24 +1337,83 @@ impl SceneRenderer {
         let mut skipped = vec![false; plan.slots.len()];
         for (index, slot) in plan.slots.iter().enumerate() {
             let pass = Pass::of(Some(slot));
-            let params = material_bytes(Some(slot), pass);
             if let Some(sky) = &slot.sky {
                 // The strip is colour (sRGB), the clouds are data (linear), as the sky record samples them.
+                let params = material_bytes(Some(slot), pass, 0.0, [0.0; 3]);
                 let strip = fetch(&sky.strip, true, &mut upload);
                 let clouds = fetch(&sky.clouds, false, &mut upload);
                 sky_complete.push(strip.is_some() && clouds.is_some());
                 let strip = strip.map_or_else(|| grey.clone(), |s| s.0);
                 let clouds = clouds.map_or_else(|| grey.clone(), |c| c.0);
-                material_groups.push(group(&strip, &clouds, &params));
+                material_groups.push(group(&strip, &clouds, &flat_normal, &black_srgb, &params));
                 continue;
             }
             sky_complete.push(false);
+
+            // Resolve first usable tangent-space normal map (linear Rgba8Unorm); flat fallback disables perturbation.
+            let (normal_view, normal_strength) = if slot.normal_candidates.is_empty() {
+                (flat_normal.clone(), 0.0f32)
+            } else {
+                let mut failed_nrm: Vec<String> = Vec::new();
+                let picked_nrm = loop {
+                    let Some(pick) =
+                        pick_from(&slot.normal_candidates, &|p| !failed_nrm.iter().any(|f| f == p))
+                    else {
+                        break None;
+                    };
+                    let path = pick.path.clone();
+                    match fetch(&path, false, &mut upload) {
+                        Some((view, _)) => break Some(view),
+                        None => failed_nrm.push(path),
+                    }
+                };
+                match picked_nrm {
+                    Some(view) => {
+                        upload.normal_maps += 1;
+                        (view, 1.0f32)
+                    }
+                    None => (flat_normal.clone(), 0.0f32),
+                }
+            };
+
+            // Resolve first usable emissive texture (sRGB); white fallback if emissive_color set with no texture
+            // candidates, black fallback otherwise.
+            let sanitized_emissive = sanitize_rgb(slot.emissive_color, [0.0; 3]);
+            let has_emissive_color = sanitized_emissive.iter().any(|&c| c > 0.0);
+            let (emissive_view, effective_emissive_color) = if !has_emissive_color {
+                (black_srgb.clone(), [0.0; 3])
+            } else if slot.emissive_candidates.is_empty() {
+                (white.clone(), sanitized_emissive)
+            } else {
+                let mut failed_emis: Vec<String> = Vec::new();
+                let picked_emis = loop {
+                    let Some(pick) = pick_from(&slot.emissive_candidates, &|p| {
+                        !failed_emis.iter().any(|f| f == p)
+                    }) else {
+                        break None;
+                    };
+                    let path = pick.path.clone();
+                    match fetch(&path, true, &mut upload) {
+                        Some((view, _)) => break Some(view),
+                        None => failed_emis.push(path),
+                    }
+                };
+                match picked_emis {
+                    Some(view) => {
+                        upload.emissive_maps += 1;
+                        (view, sanitized_emissive)
+                    }
+                    None => (black_srgb.clone(), [0.0; 3]),
+                }
+            };
+
+            let params = material_bytes(Some(slot), pass, normal_strength, effective_emissive_color);
             if slot.constant.is_some() {
-                material_groups.push(group(&white, &grey, &params));
+                material_groups.push(group(&white, &grey, &normal_view, &emissive_view, &params));
                 continue;
             }
             if slot.diffuse.is_empty() {
-                material_groups.push(group(&grey, &grey, &params));
+                material_groups.push(group(&grey, &grey, &normal_view, &emissive_view, &params));
                 continue;
             }
             let best = pick_from(&slot.diffuse, &|_| true).map(|c| c.path.clone());
@@ -920,7 +1440,7 @@ impl SceneRenderer {
                             *s = true;
                         }
                     }
-                    material_groups.push(group(&view, &grey, &params));
+                    material_groups.push(group(&view, &grey, &normal_view, &emissive_view, &params));
                 }
                 None => {
                     upload.grey_materials += 1;
@@ -930,7 +1450,7 @@ impl SceneRenderer {
                             *s = true;
                         }
                     }
-                    material_groups.push(group(&grey, &grey, &params));
+                    material_groups.push(group(&grey, &grey, &normal_view, &emissive_view, &params));
                 }
             }
         }
@@ -1129,6 +1649,8 @@ impl SceneRenderer {
             format,
             pipelines,
             globals,
+            lights_buffer,
+            dynamic_light_count: 0,
             globals_group,
             lighting,
             material_groups,
@@ -1140,9 +1662,43 @@ impl SceneRenderer {
             meshes,
             instances,
             batches,
+            terrain: None,
+            bsp: None,
             depth: None,
             upload,
         })
+    }
+
+    /// Uploads up to [`MAX_DYNAMIC_LIGHTS`] finite point/spot lights into the scene's GPU light buffer.
+    pub fn set_dynamic_lights(&mut self, queue: &wgpu::Queue, lights: &[DynamicLight]) {
+        let (bytes, count) = pack_dynamic_lights(lights);
+        queue.write_buffer(&self.lights_buffer, 0, &bytes);
+        self.dynamic_light_count = count;
+    }
+
+    /// Number of active dynamic point/spot lights currently uploaded to the GPU.
+    pub fn dynamic_light_count(&self) -> usize {
+        self.dynamic_light_count
+    }
+
+    /// Attaches or detaches a [`TerrainRenderer`] drawn in the main opaque scene render pass.
+    pub fn set_terrain(&mut self, terrain: Option<TerrainRenderer>) {
+        self.terrain = terrain;
+    }
+
+    /// Currently attached [`TerrainRenderer`], if any.
+    pub fn terrain(&self) -> Option<&TerrainRenderer> {
+        self.terrain.as_ref()
+    }
+
+    /// Attaches or detaches a [`BspRenderer`] drawn in the main opaque scene render pass.
+    pub fn set_bsp(&mut self, bsp: Option<BspRenderer>) {
+        self.bsp = bsp;
+    }
+
+    /// Currently attached [`BspRenderer`], if any.
+    pub fn bsp(&self) -> Option<&BspRenderer> {
+        self.bsp.as_ref()
     }
 
     /// The number of instanced draws a frame issues for opaque, masked and sky batches; blended batches are drawn
@@ -1187,7 +1743,8 @@ impl SceneRenderer {
     }
 
     /// Encodes one frame into `target` (`width` x `height`, the renderer's format) seen through `view_proj` from
-    /// `eye` (uu): the sky, the opaque and masked batches, then every blended instance back to front.
+    /// `eye` (uu): the sky, the opaque and masked batches, attached terrain and BSP geometry, then every blended
+    /// instance back to front.
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -1202,10 +1759,11 @@ impl SceneRenderer {
         self.encode_with(device, queue, encoder, target, size, view_proj, eye, &mut |_| {});
     }
 
-    /// [`SceneRenderer::encode`] with `world` called inside the scene pass, after the opaque and masked batches and
-    /// before the blended ones (lane H-PAWNS: skinned pawns drawn as world objects, depth-tested against the scene
-    /// and under its translucency). `world` may set any pipeline, bind group and buffer whose layout fits the pass
-    /// (this format, [`DEPTH_FORMAT`], one sample); the scene's own bindings are set again after it.
+    /// [`SceneRenderer::encode`] with `world` called inside the scene pass, after the opaque/masked static meshes,
+    /// terrain, and BSP batches and before the blended ones (lane H-PAWNS: skinned pawns drawn as world objects,
+    /// depth-tested against the scene and under its translucency). `world` may set any pipeline, bind group and
+    /// buffer whose layout fits the pass (this format, [`DEPTH_FORMAT`], one sample); the scene's own bindings are
+    /// set again after it.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_with(
         &mut self,
@@ -1218,7 +1776,24 @@ impl SceneRenderer {
         eye: [f32; 3],
         world: &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
     ) {
-        queue.write_buffer(&self.globals, 0, &globals_bytes(view_proj, &self.lighting));
+        queue.write_buffer(&self.globals, 0, &globals_bytes(view_proj, eye, &self.lighting));
+        if let Some(terrain) = &self.terrain
+            && terrain.mesh_count() > 0
+        {
+            let cam = TerrainCameraUniform {
+                view_proj: *view_proj,
+                camera_pos: eye,
+            };
+            let light = self.lighting.to_terrain_uniform();
+            let _ = terrain.update_uniforms(queue, &cam, &light);
+        }
+        if let Some(bsp) = &self.bsp
+            && bsp.batch_count() > 0
+        {
+            let cam = BspCameraUniform::new(*view_proj, eye);
+            let light = self.lighting.to_bsp_uniform();
+            let _ = bsp.write_uniforms(&cam, &light);
+        }
         let depth = self.depth_view(device, size.0, size.1);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene"),
@@ -1241,88 +1816,97 @@ impl SceneRenderer {
             }),
             ..Default::default()
         });
-        let Some(instances) = &self.instances else {
-            world(&mut pass);
-            return;
-        };
-        pass.set_bind_group(0, &self.globals_group, &[]);
-        // The instance buffer is bound once and each batch addressed by its first instance; the pipeline, bind
-        // groups and mesh buffers are set only when they change from the previous draw (batches are sorted by mesh,
-        // then material, then lighting, so consecutive draws often share them).
-        pass.set_vertex_buffer(1, instances.slice(..));
-        let mut bound = Bound::default();
         let draw = |pass: &mut wgpu::RenderPass<'_>,
                     bound: &mut Bound,
                     b: &GpuBatch,
                     range: std::ops::Range<u32>| {
-                let (Some(mesh), Some(pipeline)) = (
-                    self.meshes.get(b.key.mesh as usize),
-                    self.pipelines
-                        .get(&(b.pass, b.key.two_sided, b.key.mirrored)),
-                ) else {
-                    return;
-                };
-                let pipeline_key = (b.pass, b.key.two_sided, b.key.mirrored);
-                if bound.pipeline != Some(pipeline_key) {
-                    pass.set_pipeline(pipeline);
-                    bound.pipeline = Some(pipeline_key);
-                }
-                if bound.material != Some(b.key.material) {
-                    let group = b
-                        .key
-                        .material
-                        .and_then(|m| self.material_groups.get(m as usize))
-                        .unwrap_or(&self.default_group);
-                    pass.set_bind_group(1, group, &[]);
-                    bound.material = Some(b.key.material);
-                }
-                if bound.lighting != Some(b.key.lighting) {
-                    let lighting = b.key.lighting.map(|l| l as usize);
-                    let light_group = lighting
-                        .and_then(|l| self.lighting_groups.get(l))
-                        .unwrap_or(&self.default_lighting);
-                    pass.set_bind_group(2, light_group, &[]);
-                    let vertex_light = lighting
-                        .and_then(|l| self.vertex_lights.get(l))
-                        .and_then(Option::as_ref)
-                        .unwrap_or(&self.zero_light);
-                    pass.set_vertex_buffer(2, vertex_light.slice(..));
-                    bound.lighting = Some(b.key.lighting);
-                }
-                if bound.mesh != Some(b.key.mesh) {
-                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                    bound.mesh = Some(b.key.mesh);
-                }
-                let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) else {
-                    return;
-                };
-                let first = b.first_index;
-                pass.draw_indexed(
-                    first..first + b.index_count,
-                    0,
-                    base + range.start..base + range.end,
-                );
+            let (Some(mesh), Some(pipeline)) = (
+                self.meshes.get(b.key.mesh as usize),
+                self.pipelines
+                    .get(&(b.pass, b.key.two_sided, b.key.mirrored)),
+            ) else {
+                return;
             };
-        let mut blended = Vec::new();
-        for (i, b) in self.batches.iter().enumerate() {
-            if b.pass.blended() {
-                for (k, origin) in b.origins.iter().enumerate() {
-                    blended.push((i, u32::try_from(k).unwrap_or(u32::MAX), *origin));
-                }
-            } else {
-                draw(&mut pass, &mut bound, b, 0..b.instances);
+            let pipeline_key = (b.pass, b.key.two_sided, b.key.mirrored);
+            if bound.pipeline != Some(pipeline_key) {
+                pass.set_pipeline(pipeline);
+                bound.pipeline = Some(pipeline_key);
             }
+            if bound.material != Some(b.key.material) {
+                let group = b
+                    .key
+                    .material
+                    .and_then(|m| self.material_groups.get(m as usize))
+                    .unwrap_or(&self.default_group);
+                pass.set_bind_group(1, group, &[]);
+                bound.material = Some(b.key.material);
+            }
+            if bound.lighting != Some(b.key.lighting) {
+                let lighting = b.key.lighting.map(|l| l as usize);
+                let light_group = lighting
+                    .and_then(|l| self.lighting_groups.get(l))
+                    .unwrap_or(&self.default_lighting);
+                pass.set_bind_group(2, light_group, &[]);
+                let vertex_light = lighting
+                    .and_then(|l| self.vertex_lights.get(l))
+                    .and_then(Option::as_ref)
+                    .unwrap_or(&self.zero_light);
+                pass.set_vertex_buffer(2, vertex_light.slice(..));
+                bound.lighting = Some(b.key.lighting);
+            }
+            if bound.mesh != Some(b.key.mesh) {
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                bound.mesh = Some(b.key.mesh);
+            }
+            let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) else {
+                return;
+            };
+            let first = b.first_index;
+            pass.draw_indexed(
+                first..first + b.index_count,
+                0,
+                base + range.start..base + range.end,
+            );
+        };
+        let mut blended = Vec::new();
+        if let Some(instances) = &self.instances {
+            pass.set_bind_group(0, &self.globals_group, &[]);
+            // The instance buffer is bound once and each batch addressed by its first instance; the pipeline, bind
+            // groups and mesh buffers are set only when they change from the previous draw (batches are sorted by
+            // mesh, then material, then lighting, so consecutive draws often share them).
+            pass.set_vertex_buffer(1, instances.slice(..));
+            let mut bound = Bound::default();
+            for (i, b) in self.batches.iter().enumerate() {
+                if b.pass.blended() {
+                    for (k, origin) in b.origins.iter().enumerate() {
+                        blended.push((i, u32::try_from(k).unwrap_or(u32::MAX), *origin));
+                    }
+                } else {
+                    draw(&mut pass, &mut bound, b, 0..b.instances);
+                }
+            }
+        }
+        // Opaque terrain and BSP geometry share the reverse-Z depth buffer, camera, lighting, and distance fog.
+        if let Some(terrain) = &self.terrain {
+            terrain.draw_prepared(&mut pass);
+        }
+        if let Some(bsp) = &self.bsp {
+            bsp.draw_bound(&mut pass);
         }
         // The world objects drawn by the caller (encode_with), then the scene's bindings set again and the bound
         // state forgotten, so the next batch rebinds everything it needs.
         world(&mut pass);
-        pass.set_bind_group(0, &self.globals_group, &[]);
-        pass.set_vertex_buffer(1, instances.slice(..));
-        bound = Bound::default();
-        for (i, k) in back_to_front(&blended, eye) {
-            if let Some(b) = self.batches.get(i) {
-                draw(&mut pass, &mut bound, b, k..k + 1);
+        if let Some(instances) = &self.instances
+            && !blended.is_empty()
+        {
+            pass.set_bind_group(0, &self.globals_group, &[]);
+            pass.set_vertex_buffer(1, instances.slice(..));
+            let mut bound = Bound::default();
+            for (i, k) in back_to_front(&blended, eye) {
+                if let Some(b) = self.batches.get(i) {
+                    draw(&mut pass, &mut bound, b, k..k + 1);
+                }
             }
         }
     }
@@ -1523,6 +2107,14 @@ pub struct DrawReport {
     pub draw_calls: usize,
     /// Blended instances, each drawn on its own in back-to-front order.
     pub blended_instances: usize,
+    /// Uploaded terrain meshes and triangles (lane V4).
+    pub terrain_meshes: usize,
+    pub terrain_triangles: usize,
+    /// Uploaded BSP surface batches and triangles (lane V4).
+    pub bsp_batches: usize,
+    pub bsp_triangles: u64,
+    /// Active dynamic point/spot lights uploaded (lane V4).
+    pub dynamic_lights: usize,
     /// Intervals between successive presents.
     pub intervals: Vec<Duration>,
     /// Where a screenshot was written, or why it was not.
@@ -1548,6 +2140,10 @@ impl DrawReport {
 pub struct SceneDrawer {
     plan: Option<DrawPlan>,
     lighting: Lighting,
+    dynamic_lights: Vec<DynamicLight>,
+    terrain_meshes: Vec<TerrainMesh>,
+    bsp_batches: Vec<BspSurfaceBatch>,
+    bsp_materials: DetMap<String, BspMaterialPaths>,
     textures: TextureSource,
     renderer: Option<SceneRenderer>,
     camera: FlyCamera,
@@ -1575,6 +2171,10 @@ impl SceneDrawer {
         SceneDrawer {
             plan: Some(plan),
             lighting,
+            dynamic_lights: Vec::new(),
+            terrain_meshes: Vec::new(),
+            bsp_batches: Vec::new(),
+            bsp_materials: DetMap::new(),
             textures,
             renderer: None,
             camera,
@@ -1586,6 +2186,30 @@ impl SceneDrawer {
             last_present: None,
             report,
         }
+    }
+
+    /// Uploads dynamic point and spot lights alongside the scene (lane V4).
+    pub fn with_dynamic_lights(mut self, lights: Vec<DynamicLight>) -> SceneDrawer {
+        self.dynamic_lights = lights;
+        self
+    }
+
+    /// Uploads decoded terrain meshes into a [`TerrainRenderer`] drawn in the main scene pass (lane V4).
+    pub fn with_terrain(mut self, meshes: Vec<TerrainMesh>) -> SceneDrawer {
+        self.terrain_meshes = meshes;
+        self
+    }
+
+    /// Uploads decoded BSP surface batches and their pre-resolved material paths into a [`BspRenderer`] drawn in
+    /// the main scene pass (lane V4).
+    pub fn with_bsp(
+        mut self,
+        batches: Vec<BspSurfaceBatch>,
+        materials: DetMap<String, BspMaterialPaths>,
+    ) -> SceneDrawer {
+        self.bsp_batches = batches;
+        self.bsp_materials = materials;
+        self
     }
 
     fn key(&mut self, code: winit::keyboard::KeyCode, down: bool) {
@@ -1617,7 +2241,7 @@ impl Drawer for SceneDrawer {
     ) -> Result<(), String> {
         let started = Instant::now();
         let plan = self.plan.take().ok_or("the scene is attached already")?;
-        let renderer = SceneRenderer::new(
+        let mut renderer = SceneRenderer::new(
             device,
             queue,
             format,
@@ -1625,11 +2249,57 @@ impl Drawer for SceneDrawer {
             self.lighting,
             &mut self.textures,
         )?;
+        if !self.dynamic_lights.is_empty() {
+            renderer.set_dynamic_lights(queue, &self.dynamic_lights);
+        }
+        let terrain_meshes = std::mem::take(&mut self.terrain_meshes);
+        let (uploaded_terrain_meshes, uploaded_terrain_tris) = if !terrain_meshes.is_empty() {
+            let terrain = TerrainRenderer::from_meshes(
+                device,
+                queue,
+                format,
+                &terrain_meshes,
+                &mut self.textures,
+            )
+            .map_err(|e| format!("uploading terrain: {e}"))?;
+            let stats = terrain.stats();
+            renderer.set_terrain(Some(terrain));
+            (stats.meshes, stats.triangles)
+        } else {
+            (0, 0)
+        };
+        let bsp_batches = std::mem::take(&mut self.bsp_batches);
+        let bsp_materials = std::mem::take(&mut self.bsp_materials);
+        let (uploaded_bsp_batches, uploaded_bsp_tris) = if !bsp_batches.is_empty() {
+            let textures = &mut self.textures;
+            let bsp = BspRenderer::from_batches(
+                device,
+                queue,
+                format,
+                &bsp_batches,
+                |mat_path| {
+                    let paths = mat_path.and_then(|p| bsp_materials.get(p));
+                    resolve_bsp_material_input(paths, textures)
+                },
+            )
+            .map_err(|e| format!("uploading BSP: {e}"))?;
+            let count = bsp.batch_count();
+            let tris = bsp.triangle_count();
+            renderer.set_bsp(Some(bsp));
+            (count, tris)
+        } else {
+            (0, 0)
+        };
         let mut report = self.report.borrow_mut();
         report.upload_time = started.elapsed();
         report.upload = renderer.upload;
         report.draw_calls = renderer.draw_calls();
         report.blended_instances = renderer.blended_instances();
+        report.terrain_meshes = uploaded_terrain_meshes;
+        report.terrain_triangles = uploaded_terrain_tris;
+        report.bsp_batches = uploaded_bsp_batches;
+        report.bsp_triangles = uploaded_bsp_tris;
+        report.dynamic_lights = renderer.dynamic_light_count();
         self.renderer = Some(renderer);
         Ok(())
     }

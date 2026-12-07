@@ -49,7 +49,8 @@ use ow_object::value::Value;
 use ow_package::PackageId;
 
 use crate::draw::{
-    Channel, channel_for_parameter, diffuse_candidates, emissive_candidates, normal_candidates,
+    Channel, DiffuseCandidate, channel_for_parameter, diffuse_candidates, emissive_candidates,
+    normal_candidates,
 };
 use crate::scene::{
     self, Holder, Scene, SceneMaterial, SceneTexture, read, read_bool, read_float, read_object,
@@ -260,7 +261,8 @@ const INSPECTED_SCENE_RECIPES: &[InspectedSceneRecipe] = &[
         diffuse: Some("Prop_Wiretech.XmasLightBulbs_Dif"),
         emissive: Some("Prop_Wiretech.XmasLightBulbs_Dif"),
         diffuse_tint: None,
-        emissive_color: Some([1.0, 0.62, 0.28]),
+        // Warm amber bulb prominence calibrated to match Mati_LightStrips_01 without washing out (UNVERIFIED).
+        emissive_color: Some([2.0, 1.24, 0.56]),
     },
     InspectedSceneRecipe {
         material: "Prop_Electronics.Materials.Mat_WorldMap",
@@ -635,6 +637,418 @@ impl MaterialLibrary {
             .get(path)
             .or_else(|| self.textures.get(path))
             .cloned()
+    }
+
+    /// Ensures every terrain layer's diffuse texture path is registered in `scene.textures` or `self.textures`
+    /// so [`decode_texture`] can decode it on demand during GPU upload (lane V4 wiring; UNVERIFIED).
+    ///
+    /// When a layer's `diffuse_texture_path` is absent, also checks `layer.material_path` against this library's
+    /// material rules (including inspected fallbacks and cooked `_Dif` discovery).
+    pub fn prepare_terrain_textures(
+        &mut self,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        scene: &Scene,
+        meshes: &mut [ow_assets::terrain::TerrainMesh],
+    ) {
+        if meshes.is_empty() {
+            return;
+        }
+        let mut level_tex_index: Option<DetMap<String, (PackageId, i32, String)>> = None;
+        for mesh in meshes.iter_mut() {
+            for layer in &mut mesh.layers {
+                if layer.diffuse_texture_path.is_none()
+                    && let Some(mat_path) = layer.material_path.clone()
+                {
+                    let resolved = self.resolve_material_paths(defs, space, scene, &mat_path);
+                    if let Some(best) = crate::draw::pick_from(&resolved.diffuse, &|_| true) {
+                        layer.diffuse_texture_path = Some(best.path.clone());
+                    }
+                }
+                if let Some(raw_path) = layer.diffuse_texture_path.clone()
+                    && let Some(canonical) = self.ensure_texture_registered(
+                        defs,
+                        space,
+                        scene,
+                        &raw_path,
+                        &mut level_tex_index,
+                    )
+                {
+                    layer.diffuse_texture_path = Some(canonical);
+                }
+            }
+        }
+    }
+
+    /// Resolves diffuse candidates, optional normal-map candidates, and linear tint for every unique material path
+    /// referenced by `batches`, registering any newly discovered textures in `self.textures` so [`decode_texture`]
+    /// can decode them during `BspRenderer::from_batches` (lane V4 wiring; UNVERIFIED).
+    pub fn prepare_bsp_materials(
+        &mut self,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        scene: &Scene,
+        batches: &[ow_assets::bsp::BspSurfaceBatch],
+    ) -> DetMap<String, BspMaterialPaths> {
+        let mut out: DetMap<String, BspMaterialPaths> = DetMap::new();
+        if batches.is_empty() {
+            return out;
+        }
+        let mut level_tex_index: Option<DetMap<String, (PackageId, i32, String)>> = None;
+        for batch in batches {
+            let Some(mat_path) = batch.material_path.as_deref() else {
+                continue;
+            };
+            if out.contains_key(mat_path) {
+                continue;
+            }
+            let mut paths = self.resolve_material_paths(defs, space, scene, mat_path);
+            for cand in &mut paths.diffuse {
+                if let Some(canonical) = self.ensure_texture_registered(
+                    defs,
+                    space,
+                    scene,
+                    &cand.path,
+                    &mut level_tex_index,
+                ) {
+                    cand.path = canonical;
+                }
+            }
+            for cand in &mut paths.normal {
+                if let Some(canonical) = self.ensure_texture_registered(
+                    defs,
+                    space,
+                    scene,
+                    &cand.path,
+                    &mut level_tex_index,
+                ) {
+                    cand.path = canonical;
+                }
+            }
+            out.insert(mat_path.to_string(), paths);
+        }
+        out
+    }
+
+    /// Finds `raw_path` in `scene.textures` / `self.textures` (exact or case-insensitive / stripped-prefix), else
+    /// locates it across `scene.levels` exports or `defs.find` and registers it in `self.textures`.
+    fn ensure_texture_registered(
+        &mut self,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        scene: &Scene,
+        raw_path: &str,
+        level_tex_index: &mut Option<DetMap<String, (PackageId, i32, String)>>,
+    ) -> Option<String> {
+        if scene.textures.contains_key(raw_path) || self.textures.contains_key(raw_path) {
+            return Some(raw_path.to_string());
+        }
+        let want_short = strip_package_prefix(raw_path);
+        if let Some((k, _)) = scene
+            .textures
+            .iter()
+            .find(|(k, _)| strip_package_prefix(k).eq_ignore_ascii_case(want_short))
+        {
+            return Some(k.clone());
+        }
+        if let Some((k, _)) = self
+            .textures
+            .iter()
+            .find(|(k, _)| strip_package_prefix(k).eq_ignore_ascii_case(want_short))
+        {
+            return Some(k.clone());
+        }
+        let index = level_tex_index.get_or_insert_with(|| {
+            let mut map = DetMap::new();
+            for level in &scene.levels {
+                let pkg = defs.packages().get(level.package);
+                let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+                for exp in 1..=count {
+                    let Ok(obj) = pkg.object(exp) else { continue };
+                    if obj.class == 0 {
+                        continue;
+                    }
+                    let Ok(cls) = pkg.path_of(obj.class) else {
+                        continue;
+                    };
+                    if !scene::TEXTURE_CLASSES.contains(&cls.as_str()) {
+                        continue;
+                    }
+                    if let Ok(rel) = pkg.path_of(exp) {
+                        map.entry(rel.to_ascii_lowercase())
+                            .or_insert((level.package, exp, cls.clone()));
+                    }
+                    if let Ok(full) = scene::full_path(pkg, exp) {
+                        map.entry(full.to_ascii_lowercase())
+                            .or_insert((level.package, exp, cls));
+                    }
+                }
+            }
+            map
+        });
+        let folded = want_short.to_ascii_lowercase();
+        let found = index.get(&folded).cloned().or_else(|| {
+            folded
+                .split_once('.')
+                .and_then(|(_, rest)| index.get(rest))
+                .cloned()
+        });
+        if let Some((package, export, class)) = found {
+            let pkg = defs.packages().get(package);
+            let canonical = scene::full_path(pkg, export).unwrap_or_else(|_| raw_path.to_string());
+            let holder = Some(Holder {
+                package,
+                file: pkg.name.clone(),
+                export,
+            });
+            if !scene.textures.contains_key(canonical.as_str())
+                && !self.textures.contains_key(canonical.as_str())
+            {
+                self.textures
+                    .insert(canonical.clone(), SceneTexture { class, holder });
+            }
+            return Some(canonical);
+        }
+        // Fallback: resolve via DefStore across cooked packages.
+        let obj_path = ObjectPath::parse(want_short).ok()?;
+        let found = defs.find(space, &obj_path).ok()??;
+        let obj = space.heap.get(found).ok()?;
+        let class = space
+            .classes
+            .get_layout(obj.class)
+            .map(|l| l.path().as_str().to_string())
+            .unwrap_or_default();
+        if !scene::TEXTURE_CLASSES.contains(&class.as_str()) {
+            return None;
+        }
+        let (package, export) = match obj.origin {
+            Origin::Export { package, index } | Origin::Resource { package, index } if index > 0 => {
+                (package, index)
+            }
+            _ => return None,
+        };
+        let pkg = defs.packages().get(package);
+        let canonical = scene::full_path(pkg, export).ok()?;
+        let holder = Some(Holder {
+            package,
+            file: pkg.name.clone(),
+            export,
+        });
+        if !scene.textures.contains_key(canonical.as_str())
+            && !self.textures.contains_key(canonical.as_str())
+        {
+            self.textures
+                .insert(canonical.clone(), SceneTexture { class, holder });
+        }
+        Some(canonical)
+    }
+
+    /// Resolves diffuse candidates, normal candidates, and linear tint for a material path (used by BSP and
+    /// terrain material lookup; reads extra materials through `defs`/`space` when not present in `scene.materials`).
+    fn resolve_material_paths(
+        &mut self,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        scene: &Scene,
+        mat_path: &str,
+    ) -> BspMaterialPaths {
+        let want_short = strip_package_prefix(mat_path);
+        // 1. Check already-read scene/library materials (exact, then stripped-prefix case-insensitive).
+        let existing_key = if scene.materials.contains_key(mat_path) {
+            Some(mat_path.to_string())
+        } else {
+            scene
+                .materials
+                .iter()
+                .find(|(k, _)| strip_package_prefix(k).eq_ignore_ascii_case(want_short))
+                .map(|(k, _)| k.clone())
+        };
+        if let Some(key) = existing_key
+            && let Some(scene_mat) = scene.materials.get(key.as_str())
+        {
+            let info = self.materials.get(key.as_str());
+            return bsp_paths_from_material(scene_mat, info);
+        }
+
+        // 2. Not in scene.materials (e.g. a BSP-only or terrain-only material): read on demand via Reader.
+        let mut temp_mat = SceneMaterial {
+            class: String::new(),
+            parent: None,
+            textures: Vec::new(),
+            two_sided: None,
+            status: scene::MaterialStatus::Read,
+        };
+        let info = if let (Ok(instance), Ok(base)) = (
+            defs.class_id(space, "Engine.MaterialInstance"),
+            defs.class_id(space, "Engine.Material"),
+        ) {
+            // Collect TextureParameterValues from the instance chain so named diffuse/normal params resolve too.
+            collect_instance_textures(defs, space, scene, instance, want_short, &mut temp_mat, &mut self.textures);
+            let mut resolved_refs: ResolvedRefCache = DetMap::new();
+            let mut level_paths: LevelPathCache = DetMap::new();
+            let mut reader = Reader {
+                defs,
+                space,
+                scene,
+                instance,
+                base,
+                extra: &mut self.textures,
+                resolved_refs: &mut resolved_refs,
+                level_paths: &mut level_paths,
+            };
+            reader.material(want_short, &temp_mat)
+        } else {
+            MaterialInfo::empty()
+        };
+        bsp_paths_from_material(&temp_mat, Some(&info))
+    }
+}
+
+/// Resolved texture candidates and linear tint for one BSP (or terrain) material (UNVERIFIED host approximation).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct BspMaterialPaths {
+    pub diffuse: Vec<DiffuseCandidate>,
+    pub normal: Vec<DiffuseCandidate>,
+    pub tint: [f32; 3],
+}
+
+impl Default for BspMaterialPaths {
+    fn default() -> Self {
+        Self {
+            diffuse: Vec::new(),
+            normal: Vec::new(),
+            tint: [1.0, 1.0, 1.0],
+        }
+    }
+}
+
+fn is_stub_texture(path: &str) -> bool {
+    path.to_ascii_lowercase().contains("common_textures.stub.")
+}
+
+fn bsp_paths_from_material(
+    scene_mat: &SceneMaterial,
+    info: Option<&MaterialInfo>,
+) -> BspMaterialPaths {
+    let mut diffuse = diffuse_candidates(scene_mat);
+    let mut normal = normal_candidates(scene_mat);
+    let mut tint = [1.0, 1.0, 1.0];
+    if let Some(info) = info {
+        tint = info.diffuse_tint;
+        if let DiffuseSource::RegularFallback(t) = &info.diffuse {
+            diffuse = vec![DiffuseCandidate {
+                path: t.clone(),
+                priority: 100,
+                stub: is_stub_texture(t),
+            }];
+        } else if diffuse.is_empty()
+            && let Some(t) = info.diffuse.texture()
+        {
+            diffuse.push(DiffuseCandidate {
+                path: t.to_string(),
+                priority: 0,
+                stub: is_stub_texture(t),
+            });
+        }
+        for nrm in &info.normal_candidates {
+            if !normal.iter().any(|c| c.path == *nrm) {
+                normal.push(DiffuseCandidate {
+                    path: nrm.clone(),
+                    priority: 0,
+                    stub: is_stub_texture(nrm),
+                });
+            }
+        }
+    }
+    BspMaterialPaths {
+        diffuse,
+        normal,
+        tint,
+    }
+}
+
+/// Walks a `MaterialInstance` parent chain for a BSP/terrain-only material and records its `TextureParameterValues`
+/// onto `out_mat` while registering any referenced `Texture2D` holders into `extra`.
+fn collect_instance_textures(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    scene: &Scene,
+    instance_class: ClassId,
+    mat_path: &str,
+    out_mat: &mut SceneMaterial,
+    extra: &mut OrderedMap<String, SceneTexture>,
+) {
+    let Ok(object) = ObjectPath::parse(mat_path) else {
+        return;
+    };
+    let Ok(mut cursor) = defs.find(space, &object) else {
+        return;
+    };
+    for depth in 0..MAX_CHAIN {
+        let Some(m) = cursor else { break };
+        if defs.ensure_loaded(space, m).is_err() {
+            break;
+        }
+        let Ok(obj) = space.heap.get(m) else { break };
+        if !space.classes.is_child_of(obj.class, instance_class) {
+            break;
+        }
+        if let Ok(Some(Value::Array(items))) = read(space, m, "TextureParameterValues") {
+            let mut entries: Vec<(Option<String>, ObjRef)> = Vec::new();
+            for item in items.iter() {
+                let param = match struct_field(space, item, "ParameterName") {
+                    Some(Value::Name(n)) => {
+                        let s = space.names.text(*n);
+                        (s != "None").then(|| s.to_string())
+                    }
+                    _ => None,
+                };
+                if let Some(Value::Object(Some(tex_ref))) =
+                    struct_field(space, item, "ParameterValue")
+                {
+                    entries.push((param, *tex_ref));
+                }
+            }
+            for (param, tex_ref) in entries {
+                if let Ok(tex_obj) = space.heap.get(tex_ref)
+                    && let Origin::Export { package, index } | Origin::Resource { package, index } =
+                        tex_obj.origin
+                    && index > 0
+                {
+                    let pkg = defs.packages().get(package);
+                    if let Ok(tex_path) = scene::full_path(pkg, index) {
+                        let class = space
+                            .classes
+                            .get_layout(tex_obj.class)
+                            .map(|l| l.path().as_str().to_string())
+                            .unwrap_or_default();
+                        if !scene.textures.contains_key(tex_path.as_str())
+                            && !extra.contains_key(tex_path.as_str())
+                        {
+                            extra.insert(
+                                tex_path.clone(),
+                                SceneTexture {
+                                    class,
+                                    holder: Some(Holder {
+                                        package,
+                                        file: pkg.name.clone(),
+                                        export: index,
+                                    }),
+                                },
+                            );
+                        }
+                        out_mat.textures.push(scene::MaterialTexture {
+                            path: tex_path,
+                            parameter: param,
+                            from: scene::TextureSource::Instance,
+                            depth: depth as u32,
+                        });
+                    }
+                }
+            }
+        }
+        cursor = read_object(space, m, "Parent").ok().flatten();
     }
 }
 

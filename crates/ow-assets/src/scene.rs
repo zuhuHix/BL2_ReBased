@@ -604,6 +604,160 @@ impl Scene {
         }
     }
 
+    /// On-demand decode of every `Engine.Terrain` actor recorded in [`Scene::terrains`] into world-space
+    /// [`crate::terrain::TerrainMesh`]es (lane V4 wiring; does not alter [`Scene::placements`], collision, or
+    /// `ParityMode::Reference`).
+    ///
+    /// Cross-package layer setup and `TerrainMaterial` imports are resolved across all levels in [`Scene::levels`]
+    /// in deterministic level order. Maps with 0 terrain actors return empty results with no errors. Per-actor decode
+    /// errors are recorded in [`DecodedTerrains::errors`] without aborting other actors.
+    ///
+    /// **Status: UNVERIFIED** in the running game (all terrain visual/blending/hole rules remain host approximations).
+    pub fn decode_terrains(&self, defs: &DefStore) -> DecodedTerrains {
+        let mut out = DecodedTerrains::default();
+        if self.terrains.is_empty() {
+            return out;
+        }
+        // Build a deterministic folded path -> (PackageId, export) index across all loaded level packages so
+        // cross-level TerrainLayerSetup / TerrainMaterial imports (e.g. Sanctuary_Land -> Sanctuary_P) resolve.
+        let mut level_exports: DetMap<String, (PackageId, i32)> = DetMap::new();
+        for level in &self.levels {
+            let pkg = defs.packages().get(level.package);
+            let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+            for export in 1..=count {
+                if let Ok(rel) = pkg.path_of(export) {
+                    level_exports
+                        .entry(rel.to_ascii_lowercase())
+                        .or_insert((level.package, export));
+                }
+                if let Ok(full) = full_path(pkg, export) {
+                    level_exports
+                        .entry(full.to_ascii_lowercase())
+                        .or_insert((level.package, export));
+                }
+            }
+        }
+        let packages = defs.packages();
+        for (key, actor) in self.terrains.iter() {
+            let Some(level) = self.levels.get(key.level as usize) else {
+                continue;
+            };
+            let pkg = packages.get(level.package);
+            let decoded = match crate::terrain::decode_terrain(pkg, key.export) {
+                Ok(t) => t,
+                Err(e) => {
+                    out.errors.push(format!("{}:{}: {e}", level.name, actor.path));
+                    continue;
+                }
+            };
+            let layers = match crate::terrain::resolve_terrain_layers_with(pkg, &decoded, |path| {
+                let folded = path.to_ascii_lowercase();
+                level_exports
+                    .get(&folded)
+                    .or_else(|| {
+                        folded
+                            .split_once('.')
+                            .and_then(|(_, rest)| level_exports.get(rest))
+                    })
+                    .map(|&(pid, exp)| (packages.get(pid), exp))
+            }) {
+                Ok(l) => l,
+                Err(e) => {
+                    out.errors
+                        .push(format!("{}:{} layers: {e}", level.name, actor.path));
+                    continue;
+                }
+            };
+            let mesh_result = if !decoded.components.is_empty() {
+                let mut geometries = Vec::with_capacity(decoded.components.len());
+                let mut comp_err: Option<String> = None;
+                for &comp_ref in &decoded.components {
+                    match crate::terrain::decode_terrain_component(pkg, comp_ref)
+                        .and_then(|comp| {
+                            let geom = crate::terrain::decode_component_geometry(pkg, &decoded, &comp)?;
+                            crate::terrain::validate_leaf_coverage(&comp, &geom)?;
+                            Ok(geom)
+                        }) {
+                        Ok(geom) => geometries.push(geom),
+                        Err(e) => {
+                            comp_err = Some(e.to_string());
+                            break;
+                        }
+                    }
+                }
+                if let Some(err) = comp_err {
+                    out.errors
+                        .push(format!("{}:{} components: {err}", level.name, actor.path));
+                    crate::terrain::build_terrain_mesh(Some(pkg), &decoded, &layers, None)
+                } else {
+                    crate::terrain::build_terrain_mesh(Some(pkg), &decoded, &layers, Some(&geometries))
+                }
+            } else {
+                crate::terrain::build_terrain_mesh(Some(pkg), &decoded, &layers, None)
+            };
+            match mesh_result {
+                Ok(mesh) => out.meshes.push(mesh),
+                Err(e) => out
+                    .errors
+                    .push(format!("{}:{} mesh: {e}", level.name, actor.path)),
+            }
+        }
+        out
+    }
+
+    /// On-demand decode of persistent-level root `Engine.Model` BSP exports across every level in [`Scene::models`]
+    /// into triangulated [`crate::bsp::BspSurfaceBatch`]es (lane V4 wiring; does not alter [`Scene::placements`],
+    /// collision, or `ParityMode::Reference`).
+    ///
+    /// Maps with 0 BSP models return empty results with no errors. Per-model decode errors are recorded in
+    /// [`DecodedBsp::errors`] without aborting other levels.
+    ///
+    /// **Status: UNVERIFIED** in the running game (poly flag masks, UV projection scale, and V orientation remain
+    /// host approximations).
+    pub fn decode_bsp_batches(
+        &self,
+        defs: &DefStore,
+        options: &crate::bsp::BspBatchOptions,
+    ) -> DecodedBsp {
+        let mut out = DecodedBsp::default();
+        if self.models.is_empty() {
+            return out;
+        }
+        let packages = defs.packages();
+        for &level_key in self.models.keys() {
+            let Some(level) = self.levels.get(level_key as usize) else {
+                continue;
+            };
+            let pkg = packages.get(level.package);
+            let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+            for export in 1..=count {
+                if crate::bsp::require_persistent_level_root(pkg, export, "Engine.Model").is_err() {
+                    continue;
+                }
+                let model = match crate::bsp::decode_model(
+                    pkg,
+                    export,
+                    crate::bsp::MODEL_PROPERTY_OFFSET,
+                    &NoArrayTypes,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let path = pkg.path_of(export).unwrap_or_else(|_| format!("export#{export}"));
+                        out.errors.push(format!("{}:{path}: {e}", level.name));
+                        continue;
+                    }
+                };
+                match crate::bsp::build_surface_batches(&model, options) {
+                    Ok(batches) => out.batches.extend(batches),
+                    Err(e) => out
+                        .errors
+                        .push(format!("{}:{} batches: {e}", level.name, model.path)),
+                }
+            }
+        }
+        out
+    }
+
     /// The effective material of each LOD 0 section of placement `p`: the override at the section's slot where it
     /// has one, else the mesh's section material. Empty for a mesh that did not decode.
     ///
@@ -702,6 +856,36 @@ pub struct SceneSummary {
     pub triangles_drawn: u64,
     /// Gaps by part and reason.
     pub gaps: DetMap<(GapPart, String), usize>,
+}
+
+/// Output of [`Scene::decode_terrains`]: decoded world-space terrain meshes and any per-actor errors.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default)]
+pub struct DecodedTerrains {
+    pub meshes: Vec<crate::terrain::TerrainMesh>,
+    pub errors: Vec<String>,
+}
+
+impl DecodedTerrains {
+    /// Total triangles across all decoded terrain meshes.
+    pub fn total_triangles(&self) -> usize {
+        self.meshes.iter().map(|m| m.triangle_count).sum()
+    }
+}
+
+/// Output of [`Scene::decode_bsp_batches`]: material-grouped BSP surface batches and any per-model errors.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default)]
+pub struct DecodedBsp {
+    pub batches: Vec<crate::bsp::BspSurfaceBatch>,
+    pub errors: Vec<String>,
+}
+
+impl DecodedBsp {
+    /// Total triangles across all decoded BSP batches.
+    pub fn total_triangles(&self) -> usize {
+        self.batches.iter().map(|b| b.indices.len() / 3).sum()
+    }
 }
 
 /// Why [`Scene::decode_texture`] gave no texture.

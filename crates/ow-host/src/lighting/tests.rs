@@ -70,3 +70,52 @@ fn colours_are_linear_and_the_sun_shines_along_its_forward_axis() {
     let t = sun.toward();
     assert!(t[2] > 0.999 && t[0].abs() < 1e-6, "{t:?}");
 }
+
+#[test]
+fn dynamic_light_validation_and_deterministic_selection() {
+    // Rejects non-finite, non-positive radius/brightness, and invalid spot cones/directions.
+    assert!(DynamicLight::point("P.Ok", [0.0, 0.0, 0.0], [1.0, 0.8, 0.5], 2.0, 400.0).is_valid());
+    assert!(!DynamicLight::point("P.Nan", [f32::NAN, 0.0, 0.0], [1.0; 3], 1.0, 400.0).is_valid());
+    assert!(!DynamicLight::point("P.ZeroR", [0.0; 3], [1.0; 3], 1.0, 0.0).is_valid());
+    assert!(!DynamicLight::point("P.ZeroB", [0.0; 3], [1.0; 3], 0.0, 400.0).is_valid());
+    assert!(DynamicLight::spot("S.Ok", [0.0; 3], [1.0, 0.0, 0.0], [1.0; 3], 2.0, 500.0, 15.0, 40.0).is_valid());
+    assert!(!DynamicLight::spot("S.ZeroDir", [0.0; 3], [0.0; 3], [1.0; 3], 2.0, 500.0, 15.0, 40.0).is_valid());
+    assert!(!DynamicLight::spot("S.BadCone", [0.0; 3], [1.0, 0.0, 0.0], [1.0; 3], 2.0, 500.0, 45.0, 30.0).is_valid());
+    assert!(!DynamicLight::spot("S.WideCone", [0.0; 3], [1.0, 0.0, 0.0], [1.0; 3], 2.0, 500.0, 0.0, 90.0).is_valid());
+
+    // Small pool (<= max_lights): retains even small-radius valid lights, ordered deterministically by score then path.
+    let small = vec![
+        DynamicLight::point("L.B", [0.0; 3], [1.0; 3], 1.0, 80.0),
+        DynamicLight::point("L.A", [0.0; 3], [1.0; 3], 1.0, 80.0),
+        DynamicLight::point("L.Top", [10.0, 0.0, 0.0], [1.0; 3], 3.0, 100.0),
+        DynamicLight::point("L.Invalid", [0.0; 3], [1.0; 3], -1.0, 100.0),
+    ];
+    let picked = select_dynamic_lights(&small, MAX_DYNAMIC_LIGHTS);
+    let paths: Vec<&str> = picked.iter().map(|l| l.path.as_str()).collect();
+    assert_eq!(paths, vec!["L.Top", "L.A", "L.B"]);
+
+    // Oversized pool (> max_lights): applies spatial cell quota (2 per 1500 uu cell) and cap deterministically.
+    let mut big = Vec::new();
+    // 5 lights in the same cell (0,0,0): only top 2 survive the per-cell quota.
+    for i in 0..5 {
+        big.push(DynamicLight::point(
+            format!("Cell0.L{i}"),
+            [10.0 * i as f32, 0.0, 0.0],
+            [1.0; 3],
+            1.0 + i as f32,
+            500.0,
+        ));
+    }
+    // 2 lights in another cell (3000, 0, 0) plus one below threshold (radius 64 < 128).
+    big.push(DynamicLight::point("Cell2.High", [3100.0, 0.0, 0.0], [1.0; 3], 10.0, 500.0));
+    big.push(DynamicLight::point("Cell2.Low", [3100.0, 0.0, 0.0], [1.0; 3], 2.0, 500.0));
+    big.push(DynamicLight::point("Cell3.Tiny", [6000.0, 0.0, 0.0], [1.0; 3], 50.0, 64.0));
+
+    let capped = select_dynamic_lights(&big, 4);
+    let cap_paths: Vec<&str> = capped.iter().map(|l| l.path.as_str()).collect();
+    assert_eq!(cap_paths, vec!["Cell2.High", "Cell0.L4", "Cell0.L3", "Cell2.Low"]);
+    // Permutation invariance: reversed input yields identical ordering.
+    big.reverse();
+    let capped_rev = select_dynamic_lights(&big, 4);
+    assert_eq!(capped, capped_rev);
+}

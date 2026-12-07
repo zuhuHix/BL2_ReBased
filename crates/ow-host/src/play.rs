@@ -40,16 +40,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
+use ow_assets::bsp::BspSurfaceBatch;
+use ow_assets::terrain::TerrainMesh;
+use ow_core::DetMap;
 use ow_core::num::{atan_f64, tan_f64, trunc_i32_f64};
 use ow_core::sim::DEFAULT_STEP_SECONDS;
 use ow_core::units::Rotator;
 
 use crate::anim::arms::ArmsAction;
 use crate::anim::pawns::{Pawn, PawnLayer, PawnRole, SyncReport, WorldPawnSnapshot, loot_marker_pawn};
+use crate::bsp_draw::BspRenderer;
 use crate::camera::{Controls, FlyCamera, PITCH_LIMIT};
 use crate::down::{DownConfig, DownConstraints, DownPhase};
 use crate::draw::DrawPlan;
 use crate::frame::{self, Mat4, Placement};
+use crate::lighting::DynamicLight;
+use crate::material::BspMaterialPaths;
 use crate::movement::collide::CollisionWorld;
 use crate::movement::geom::{V3, ZERO, floor_index};
 use crate::movement::mover::{MoveInput, MovementParams, Mover};
@@ -57,11 +63,14 @@ use crate::movement::walk::{PathDigest, ScriptCursor, Segment};
 use crate::play::script::{PlayScript, SegmentActions};
 use crate::play::ui_layer::{HeadlessUiHost, WindowedUiLayer};
 use crate::play::world_sync::{GameplayStep, GameplayStepRequest, PAWN_HIT_BRUSH_SENTINEL};
-use crate::render::{DrawReport, Drawer, Lighting, SceneRenderer, TextureSource};
+use crate::render::{
+    DrawReport, Drawer, Lighting, SceneRenderer, TextureSource, resolve_bsp_material_input,
+};
 use crate::sim::{
     GameplayStop, HostCommand, HudSnapshot, PlayActions, PlayInput, ShotView, SimError, Simulation, Snapshot,
     UiSnapshot, ViewPose,
 };
+use crate::terrain_draw::TerrainRenderer;
 use crate::weapon::{Gun, RangeSource, Shot};
 use crate::world::{WorldFrame, WorldTick};
 
@@ -1254,6 +1263,10 @@ pub fn start_shot_due(frame: u64, presented: u64, finished: bool) -> bool {
 pub struct PlayDrawer {
     plan: Option<DrawPlan>,
     lighting: Lighting,
+    dynamic_lights: Vec<DynamicLight>,
+    terrain_meshes: Vec<TerrainMesh>,
+    bsp_batches: Vec<BspSurfaceBatch>,
+    bsp_materials: DetMap<String, BspMaterialPaths>,
     textures: TextureSource,
     renderer: Option<SceneRenderer>,
     /// The placeholder first-person overlay (lane H4-WEAPON) and the last shot it draws.
@@ -1296,6 +1309,10 @@ impl PlayDrawer {
         PlayDrawer {
             plan: Some(plan),
             lighting,
+            dynamic_lights: Vec::new(),
+            terrain_meshes: Vec::new(),
+            bsp_batches: Vec::new(),
+            bsp_materials: DetMap::new(),
             textures,
             renderer: None,
             overlay: None,
@@ -1316,6 +1333,30 @@ impl PlayDrawer {
             ui: None,
             format: None,
         }
+    }
+
+    /// Uploads dynamic point and spot lights into the scene renderer (lane V4).
+    pub fn with_dynamic_lights(mut self, lights: Vec<DynamicLight>) -> PlayDrawer {
+        self.dynamic_lights = lights;
+        self
+    }
+
+    /// Uploads decoded terrain meshes into a [`TerrainRenderer`] drawn in the main scene pass (lane V4).
+    pub fn with_terrain(mut self, meshes: Vec<TerrainMesh>) -> PlayDrawer {
+        self.terrain_meshes = meshes;
+        self
+    }
+
+    /// Uploads decoded BSP surface batches and their pre-resolved material paths into a [`BspRenderer`] drawn in
+    /// the main scene pass (lane V4).
+    pub fn with_bsp(
+        mut self,
+        batches: Vec<BspSurfaceBatch>,
+        materials: DetMap<String, BspMaterialPaths>,
+    ) -> PlayDrawer {
+        self.bsp_batches = batches;
+        self.bsp_materials = materials;
+        self
     }
 
     /// Draws third-person pawns too (lane H-PAWNS).
@@ -1418,7 +1459,48 @@ impl Drawer for PlayDrawer {
     fn attach(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Result<(), String> {
         let started = Instant::now();
         let plan = self.plan.take().ok_or("the scene is attached already")?;
-        let renderer = SceneRenderer::new(device, queue, format, &plan, self.lighting, &mut self.textures)?;
+        let mut renderer = SceneRenderer::new(device, queue, format, &plan, self.lighting, &mut self.textures)?;
+        if !self.dynamic_lights.is_empty() {
+            renderer.set_dynamic_lights(queue, &self.dynamic_lights);
+        }
+        let terrain_meshes = std::mem::take(&mut self.terrain_meshes);
+        let (uploaded_terrain_meshes, uploaded_terrain_tris) = if !terrain_meshes.is_empty() {
+            let terrain = TerrainRenderer::from_meshes(
+                device,
+                queue,
+                format,
+                &terrain_meshes,
+                &mut self.textures,
+            )
+            .map_err(|e| format!("uploading terrain: {e}"))?;
+            let stats = terrain.stats();
+            renderer.set_terrain(Some(terrain));
+            (stats.meshes, stats.triangles)
+        } else {
+            (0, 0)
+        };
+        let bsp_batches = std::mem::take(&mut self.bsp_batches);
+        let bsp_materials = std::mem::take(&mut self.bsp_materials);
+        let (uploaded_bsp_batches, uploaded_bsp_tris) = if !bsp_batches.is_empty() {
+            let textures = &mut self.textures;
+            let bsp = BspRenderer::from_batches(
+                device,
+                queue,
+                format,
+                &bsp_batches,
+                |mat_path| {
+                    let paths = mat_path.and_then(|p| bsp_materials.get(p));
+                    resolve_bsp_material_input(paths, textures)
+                },
+            )
+            .map_err(|e| format!("uploading BSP: {e}"))?;
+            let count = bsp.batch_count();
+            let tris = bsp.triangle_count();
+            renderer.set_bsp(Some(bsp));
+            (count, tris)
+        } else {
+            (0, 0)
+        };
         if let Some(arms) = &mut self.arms {
             arms.attach(device, format)?;
         }
@@ -1435,6 +1517,11 @@ impl Drawer for PlayDrawer {
         report.draw.upload = renderer.upload;
         report.draw.draw_calls = renderer.draw_calls();
         report.draw.blended_instances = renderer.blended_instances();
+        report.draw.terrain_meshes = uploaded_terrain_meshes;
+        report.draw.terrain_triangles = uploaded_terrain_tris;
+        report.draw.bsp_batches = uploaded_bsp_batches;
+        report.draw.bsp_triangles = uploaded_bsp_tris;
+        report.draw.dynamic_lights = renderer.dynamic_light_count();
         self.renderer = Some(renderer);
         self.overlay = Some(crate::overlay::Overlay::new(device, format));
         Ok(())

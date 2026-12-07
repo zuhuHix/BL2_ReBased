@@ -233,10 +233,15 @@ pub fn run_windowed(
         mut space,
         ..
     } = loaded;
-    let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+    let mut library = MaterialLibrary::read(&mut defs, &mut space, &scene);
     let lights = SceneLights::read(&mut defs, &mut space, &scene);
     let lighting = Lighting::from_scene(&lights);
     let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
+    let mut terrains = scene.decode_terrains(&defs);
+    library.prepare_terrain_textures(&mut defs, &mut space, &scene, &mut terrains.meshes);
+    let bsp = scene.decode_bsp_batches(&defs, &ow_assets::bsp::BspBatchOptions::default());
+    let bsp_materials = library.prepare_bsp_materials(&mut defs, &mut space, &scene, &bsp.batches);
+    let dynamic_lights = lights.dynamic_lights;
     let plan = DrawPlan::build_lit(&scene, Some(&library), Some(&baked));
     let textures = Box::new(move |path: &str| texture_or_lighting(&defs, &scene, &library, &baked, path));
 
@@ -250,6 +255,9 @@ pub fn run_windowed(
         None,
         Rc::clone(&draw_report),
     )
+    .with_dynamic_lights(dynamic_lights)
+    .with_terrain(terrains.meshes)
+    .with_bsp(bsp.batches, bsp_materials)
     .with_pawns(Some(PawnLayer::new(Vec::new())))
     .with_ui(WindowedUiLayer::with_movies(ui_movies.clone()));
 
