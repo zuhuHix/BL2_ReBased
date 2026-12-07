@@ -1,8 +1,17 @@
-//! Owner: lane H2-DRAW (host track, stage 2). What the renderer draws, built from a [`Scene`] with no GPU: the meshes
-//! to upload (LOD 0 vertices and indices), the textures to decode, and the instance batches, one per mesh section,
-//! diffuse texture, sidedness and mirroring, each holding the world matrices of its placements.
+//! Owner: lane H2-DRAW (extended by V1-WHITE-BOXES-AND-MATERIALS). What the renderer draws, built from a [`Scene`]
+//! with no GPU: the meshes to upload (LOD 0 vertices and indices), the textures to decode, and the instance batches,
+//! one per mesh section, material slot, lighting slot, sidedness and mirroring, each holding the world matrices of its
+//! placements.
 //!
-//! AI-assisted (Claude Code). Decision: `docs/decisions/2026-11/2026-11-16-51-*`.
+//! AI-assisted (Claude Code; extended by Antigravity / Gemini 4 Neon). Decisions:
+//! `docs/decisions/2026-11/2026-11-16-51-*`, `docs/decisions/2026-12/2026-12-07-NNN-*`.
+//!
+//! **Helper-mesh visual hiding** (`hidden_visual_mesh`, ported from `tools/prepare_level.py`; UNVERIFIED host visual
+//! approximations). Collision in `ow-assets::scene` stays independent of visual hiding: `Blocking_Cube`, unassigned or
+//! `Mat_Collision` `CollisionCube` placements, the three oversized `BoxLrg` blocking volumes, the three oversized
+//! concrete-override `Sanctuary_P` `CollisionCube` helpers, unrecovered opaque `Cloud` and `WorldTransition` helper
+//! planes, and placements whose effective materials are exclusively `Mat_Collision` / `EditorOnly` are excluded from
+//! draw batches and counted in [`PlanStats::hidden_helpers`].
 //!
 //! **World transforms** come from the boundary module ([`crate::frame`], lane H3): an attached placement is
 //! [`frame::component_to_world`] of its component pose and its actor pose; a collection placement is
@@ -65,8 +74,10 @@ pub enum Channel {
     Emissive,
 }
 
-/// `prepare_level.py` `CHANNELS`, then `ALIASES`, by folded parameter name.
-const CHANNEL_NAMES: [(&str, Channel); 23] = [
+/// `prepare_level.py` `CHANNELS`, then `ALIASES`, plus narrow diffuse/normal/specular/emissive aliases by folded
+/// parameter name. Masks, noise, and cubemaps stay excluded so FX/sky planes do not become opaque white geometry.
+const CHANNEL_NAMES: &[(&str, Channel)] = &[
+    // `prepare_level.py` CHANNELS
     ("p_diffuse", Channel::Diffuse),
     ("diffuse", Channel::Diffuse),
     ("p_normal", Channel::Normal),
@@ -75,6 +86,7 @@ const CHANNEL_NAMES: [(&str, Channel); 23] = [
     ("specular", Channel::Specular),
     ("p_emissive", Channel::Emissive),
     ("emissive", Channel::Emissive),
+    // `prepare_level.py` ALIASES
     ("p_dif", Channel::Diffuse),
     ("dif", Channel::Diffuse),
     ("ad_diff", Channel::Diffuse),
@@ -90,7 +102,188 @@ const CHANNEL_NAMES: [(&str, Channel); 23] = [
     ("tex_spec", Channel::Specular),
     ("emissive_gp", Channel::Emissive),
     ("emissiveopacityinput", Channel::Emissive),
+    // Additional narrow UE3/BL2 channel parameter aliases (UNVERIFIED host approximations)
+    ("p_diff", Channel::Diffuse),
+    ("diff", Channel::Diffuse),
+    ("p_diffuse_a", Channel::Diffuse),
+    ("p_diffuse_b", Channel::Diffuse),
+    ("p_diffuse_c", Channel::Diffuse),
+    ("diffusemap", Channel::Diffuse),
+    ("diffuse_map", Channel::Diffuse),
+    ("p_basecolor", Channel::Diffuse),
+    ("basecolor", Channel::Diffuse),
+    ("p_albedo", Channel::Diffuse),
+    ("albedo", Channel::Diffuse),
+    ("p_norm", Channel::Normal),
+    ("norm", Channel::Normal),
+    ("p_normalmap", Channel::Normal),
+    ("normal_map", Channel::Normal),
+    ("tex_nrm", Channel::Normal),
+    ("tex_norm", Channel::Normal),
+    ("normal_a", Channel::Normal),
+    ("normal_b", Channel::Normal),
+    ("p_normal_a", Channel::Normal),
+    ("p_normal_b", Channel::Normal),
+    ("nrm_texture", Channel::Normal),
+    ("normal_texture", Channel::Normal),
+    ("p_spec", Channel::Specular),
+    ("spec", Channel::Specular),
+    ("specularmap", Channel::Specular),
+    ("specular_map", Channel::Specular),
+    ("p_emis", Channel::Emissive),
+    ("emis", Channel::Emissive),
+    ("emissivemap", Channel::Emissive),
+    ("emissive_map", Channel::Emissive),
+    ("p_emissivemap", Channel::Emissive),
+    ("emissive_texture", Channel::Emissive),
+    ("p_emissive_texture", Channel::Emissive),
+    ("tex_emissive", Channel::Emissive),
+    ("tex_emis", Channel::Emissive),
+    ("p_glow", Channel::Emissive),
+    ("glow_texture", Channel::Emissive),
 ];
+
+/// Ported from `tools/prepare_level.py` helper-mesh visual exclusion constants (UNVERIFIED host visual policy;
+/// collision stays independent in `ow-assets::scene`).
+pub const HIDDEN_VISUAL_MESH: &str = "Common_Meshes.Blocking.Blocking_Cube";
+pub const HIDDEN_COLLISION_MESH: &str = "Common_Meshes.CollisionCube";
+pub const HIDDEN_COLLISION_MATERIAL: &str = "Common_Meshes.Collision.Mat_Collision";
+pub const HIDDEN_CLOUD_MESH: &str = "Common_Meshes.Blocking.Blocking_Plane";
+pub const HIDDEN_CLOUD_MATERIALS: [&str; 2] = [
+    "Env_Ice.Materials.Mat_CloudLayer_Light",
+    "Env_Ice.Materials.Mat_CloudLayer_01",
+];
+pub const HIDDEN_TRANSITION_MESH: &str = "Common_Meshes.BasePlane_256x128";
+pub const HIDDEN_TRANSITION_MATERIAL: &str = "Common_Materials.Environment.WorldTransition";
+pub const HIDDEN_BOX_LRG_MESH: &str = "Prop_Garbage.Meshes.BoxLrg";
+pub const HIDDEN_BOX_LRG_SOURCES: [&str; 3] = [
+    "TheWorld.PersistentLevel.InterpActor_26.StaticMeshComponent_20",
+    "TheWorld.PersistentLevel.InterpActor_33.StaticMeshComponent_20",
+    "TheWorld.PersistentLevel.InterpActor_34.StaticMeshComponent_20",
+];
+pub const HIDDEN_COLLISION_SOURCES: [&str; 3] = [
+    "TheWorld.PersistentLevel.StaticMeshActor_372.StaticMeshComponent_2968",
+    "TheWorld.PersistentLevel.StaticMeshActor_690.StaticMeshComponent_2968",
+    "TheWorld.PersistentLevel.StaticMeshCollectionActor_27.StaticMeshActor_SMC_544",
+];
+
+fn strip_package_prefix(path: &str) -> &str {
+    path.rsplit_once(':').map_or(path, |(_, tail)| tail)
+}
+
+/// Whether `material` is a collision-only or editor-only helper material (e.g. `Mat_Collision`, `EditorOnly`) that
+/// should never render as an opaque grey/white box in the host (UNVERIFIED host visual policy).
+pub fn is_collision_or_editor_material(material: &str) -> bool {
+    let lower = strip_package_prefix(material).to_ascii_lowercase();
+    let short = lower.rsplit('.').next().unwrap_or(&lower);
+    lower == "common_meshes.collision.mat_collision"
+        || lower == "common_materials.collision.mat_collision"
+        || short == "mat_collision"
+        || short.starts_with("mat_collision_")
+        || lower.contains("editoronly")
+        || lower.contains("editor_only")
+        || lower.contains("collisiononly")
+        || lower.contains("collision_only")
+}
+
+/// Whether an observed helper placement has no recoverable host-side visual (`tools/prepare_level.py`
+/// `hidden_visual_mesh`, extended to catch collision/editor-only material helpers; UNVERIFIED host visual policy).
+/// Collision in `ow-assets::scene` stays independent of this visual exclusion.
+pub fn hidden_visual_mesh(
+    mesh_identity: &str,
+    effective_materials: &[Option<String>],
+    source: &str,
+    level_name: Option<&str>,
+    source_hidden: bool,
+) -> bool {
+    let mesh = strip_package_prefix(mesh_identity);
+    if mesh.eq_ignore_ascii_case(HIDDEN_BOX_LRG_MESH)
+        && HIDDEN_BOX_LRG_SOURCES.contains(&source)
+    {
+        return true;
+    }
+    if mesh.eq_ignore_ascii_case(HIDDEN_COLLISION_MESH)
+        && HIDDEN_COLLISION_SOURCES.contains(&source)
+        && level_name.is_none_or(|l| l.eq_ignore_ascii_case("Sanctuary_P"))
+    {
+        return true;
+    }
+    if source_hidden && !source.contains(".InterpActor_") {
+        return true;
+    }
+    if mesh.eq_ignore_ascii_case(HIDDEN_COLLISION_MESH) {
+        if source_hidden {
+            return true;
+        }
+        return !effective_materials
+            .iter()
+            .flatten()
+            .any(|m| !is_collision_or_editor_material(m));
+    }
+    if mesh.eq_ignore_ascii_case(HIDDEN_VISUAL_MESH) {
+        return true;
+    }
+    if mesh.eq_ignore_ascii_case(HIDDEN_CLOUD_MESH)
+        && !effective_materials.is_empty()
+        && effective_materials.iter().all(|slot| {
+            slot.as_deref().is_some_and(|m| {
+                let s = strip_package_prefix(m);
+                HIDDEN_CLOUD_MATERIALS
+                    .iter()
+                    .any(|c| s.eq_ignore_ascii_case(c))
+            })
+        })
+    {
+        return true;
+    }
+    if mesh.eq_ignore_ascii_case(HIDDEN_TRANSITION_MESH)
+        && !effective_materials.is_empty()
+        && effective_materials.iter().all(|slot| {
+            slot.as_deref().is_some_and(|m| {
+                strip_package_prefix(m).eq_ignore_ascii_case(HIDDEN_TRANSITION_MATERIAL)
+            })
+        })
+    {
+        return true;
+    }
+    // Catch any remaining placement surfaced exclusively with Mat_Collision / EditorOnly helper materials.
+    let mut assigned = effective_materials.iter().flatten().peekable();
+    if assigned.peek().is_some() && assigned.all(|m| is_collision_or_editor_material(m)) {
+        return true;
+    }
+    false
+}
+
+/// Sanctuary unassigned-section companion/same-mesh material approximations (`tools/prepare_level.py`
+/// `apply_section_material_policies`; UNVERIFIED host visual approximations).
+fn fallback_unassigned_section_material<'a>(
+    scene: &'a Scene,
+    mesh: &str,
+    slot: usize,
+    effective: &'a [Option<String>],
+) -> Option<&'a str> {
+    let short = strip_package_prefix(mesh);
+    if short.eq_ignore_ascii_case("Env_Sanctuary.Meshes.SancBuild1_Trim") && slot == 1 {
+        let slot0 = effective.first().and_then(|m| m.as_deref())?;
+        if strip_package_prefix(slot0)
+            .eq_ignore_ascii_case("Prop_SancBuildings.Material.Mati_SancBuild1a_04")
+            && scene.materials.contains_key(slot0)
+        {
+            return Some(slot0);
+        }
+    }
+    if short.eq_ignore_ascii_case("Prop_RolandsResistance.Mesh.ResistanceBanner_03") && slot == 1 {
+        let companion = "Prop_RolandsResistance.Materials.Mati_ResistanceBanners_Static";
+        if let Some((key, _)) = scene
+            .materials
+            .iter()
+            .find(|(k, _)| strip_package_prefix(k).eq_ignore_ascii_case(companion))
+        {
+            return Some(key.as_str());
+        }
+    }
+    None
+}
 
 /// The channel a texture parameter feeds (`prepare_level.py` `channel_for_parameter`): its name folded, looked up in
 /// `CHANNELS`, then `ALIASES`.
@@ -102,11 +295,17 @@ pub fn channel_for_parameter(name: &str) -> Option<Channel> {
         .map(|&(_, c)| c)
 }
 
-/// `prepare_level.py` `parameter_priority`: a direct diffuse override over a shared master default.
+/// `prepare_level.py` `parameter_priority`: a direct channel override over a shared master default.
 pub fn parameter_priority(name: &str) -> i32 {
     match name.to_lowercase().as_str() {
-        "p_diffuse" | "diffuse" => 100,
-        "diffuse_a" | "diffuse_b" | "diffuse_c" | "p_dif" | "dif" | "ad_diff" | "tex_diff" => 90,
+        "p_diffuse" | "diffuse" | "p_normal" | "normal" | "p_emissive" | "emissive"
+        | "p_specular" | "specular" => 100,
+        "diffuse_a" | "diffuse_b" | "diffuse_c" | "p_diffuse_a" | "p_diffuse_b"
+        | "p_diffuse_c" | "p_dif" | "dif" | "p_diff" | "diff" | "ad_diff" | "tex_diff"
+        | "p_nrm" | "nrm" | "p_norm" | "norm" | "normalmap" | "p_normalmap" | "normal_map"
+        | "normal_a" | "normal_b" | "p_normal_a" | "p_normal_b" | "tex_nrm" | "tex_norm"
+        | "p_emis" | "emis" | "emissive_gp" | "emissivemap" | "p_emissivemap"
+        | "emissive_map" | "tex_emissive" | "tex_emis" | "tex_spec" | "p_spec" | "spec" => 90,
         "p_snowdiffuse" => 50,
         _ => 80,
     }
@@ -117,7 +316,7 @@ fn is_stub(texture: &str) -> bool {
     texture.to_lowercase().contains("common_textures.stub.")
 }
 
-/// A texture a material names under a diffuse parameter, with what the tool ranks it by.
+/// A texture a material names under a channel parameter, with what the tool ranks it by.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DiffuseCandidate {
@@ -129,10 +328,10 @@ pub struct DiffuseCandidate {
     pub stub: bool,
 }
 
-/// The diffuse candidates of `material` in the tool's order (module documentation): its named texture parameters as
-/// the tool's dict holds them, the deepest parent first and a nearer level replacing a name in place, then those
-/// whose name maps to the diffuse channel.
-pub fn diffuse_candidates(material: &SceneMaterial) -> Vec<DiffuseCandidate> {
+/// The candidates of `material` for `channel` in the tool's order (module documentation): its named texture
+/// parameters as the tool's dict holds them, the deepest parent first and a nearer level replacing a name in place,
+/// then those whose name maps to `channel`.
+pub fn channel_candidates(material: &SceneMaterial, channel: Channel) -> Vec<DiffuseCandidate> {
     let mut entries: Vec<_> = material
         .textures
         .iter()
@@ -155,13 +354,28 @@ pub fn diffuse_candidates(material: &SceneMaterial) -> Vec<DiffuseCandidate> {
     }
     parameters
         .into_iter()
-        .filter(|(name, _)| channel_for_parameter(name) == Some(Channel::Diffuse))
+        .filter(|(name, _)| channel_for_parameter(name) == Some(channel))
         .map(|(name, texture)| DiffuseCandidate {
             path: texture.to_string(),
             priority: parameter_priority(&name),
             stub: is_stub(texture),
         })
         .collect()
+}
+
+/// The diffuse candidates of `material` in the tool's order.
+pub fn diffuse_candidates(material: &SceneMaterial) -> Vec<DiffuseCandidate> {
+    channel_candidates(material, Channel::Diffuse)
+}
+
+/// The normal-map candidates of `material` in the tool's order.
+pub fn normal_candidates(material: &SceneMaterial) -> Vec<DiffuseCandidate> {
+    channel_candidates(material, Channel::Normal)
+}
+
+/// The emissive-map candidates of `material` in the tool's order.
+pub fn emissive_candidates(material: &SceneMaterial) -> Vec<DiffuseCandidate> {
+    channel_candidates(material, Channel::Emissive)
 }
 
 /// The tool's channel loop over `candidates`, skipping those `usable` refuses (a texture that does not decode): the
@@ -432,6 +646,10 @@ pub struct PlanStats {
     pub placements: usize,
     /// Hidden by their serialized flags.
     pub hidden: usize,
+    /// Not hidden by serialized flags, but excluded as a visual helper (`hidden_visual_mesh`: `Blocking_Cube`,
+    /// `CollisionCube`, `BoxLrg` blocking volumes, cloud/transition helper planes, and collision/editor-only material
+    /// placements; collision stays independent in `ow-assets::scene`).
+    pub hidden_helpers: usize,
     /// Not hidden, but their mesh did not decode.
     pub no_mesh: usize,
     /// Not hidden, but the boundary refused their transform.
@@ -505,7 +723,7 @@ pub struct MaterialSlot {
     pub path: String,
     /// The diffuse candidates in the tool's order; empty draws untextured.
     pub diffuse: Vec<DiffuseCandidate>,
-    /// An unconnected input's constant, drawn instead of a texture.
+    /// An unconnected input's constant or vector-parameter colour, drawn instead of a texture when `diffuse` is empty.
     pub constant: Option<[f32; 3]>,
     pub blend: Blend,
     pub unlit: bool,
@@ -513,6 +731,14 @@ pub struct MaterialSlot {
     pub clip: f32,
     /// The sky dome's inputs: drawn first, unlit, behind everything.
     pub sky: Option<SkyInputs>,
+    /// Normal-map candidates (`Channel::Normal` parameters, inspected fallback, and cooked `_Nrm`/`_Norm` fallbacks).
+    pub normal_candidates: Vec<DiffuseCandidate>,
+    /// Emissive-map candidates (`Channel::Emissive` parameters, inspected fallback, and cooked `_Emis`/`_Emi` fallbacks).
+    pub emissive_candidates: Vec<DiffuseCandidate>,
+    /// Linear RGB diffuse tint multiplier (default `[1.0, 1.0, 1.0]`; UNVERIFIED host approximation).
+    pub diffuse_tint: [f32; 3],
+    /// Linear RGB emissive colour / multiplier (default `[0.0, 0.0, 0.0]`; UNVERIFIED host approximation).
+    pub emissive_color: [f32; 3],
 }
 
 impl MaterialSlot {
@@ -523,6 +749,8 @@ impl MaterialSlot {
         library: Option<&MaterialLibrary>,
     ) -> MaterialSlot {
         let named = diffuse_candidates(material);
+        let named_normal = normal_candidates(material);
+        let named_emissive = emissive_candidates(material);
         let info = library.and_then(|l| l.materials.get(path));
         let mut slot = MaterialSlot {
             path: path.to_string(),
@@ -532,21 +760,55 @@ impl MaterialSlot {
             unlit: false,
             clip: DEFAULT_CLIP,
             sky: None,
+            normal_candidates: named_normal,
+            emissive_candidates: named_emissive,
+            diffuse_tint: [1.0, 1.0, 1.0],
+            emissive_color: [0.0, 0.0, 0.0],
         };
         if let Some(info) = info {
             slot.blend = info.blend;
             slot.unlit = info.unlit();
             slot.clip = info.opacity_mask_clip;
             slot.sky = info.sky.clone();
-            if slot.diffuse.is_empty() {
+            slot.diffuse_tint = info.diffuse_tint;
+            slot.emissive_color = info.emissive_color;
+            for nrm in &info.normal_candidates {
+                if !slot.normal_candidates.iter().any(|c| c.path == *nrm) {
+                    slot.normal_candidates.push(DiffuseCandidate {
+                        path: nrm.clone(),
+                        priority: 0,
+                        stub: is_stub(nrm),
+                    });
+                }
+            }
+            for emis in &info.emissive_candidates {
+                if !slot.emissive_candidates.iter().any(|c| c.path == *emis) {
+                    slot.emissive_candidates.push(DiffuseCandidate {
+                        path: emis.clone(),
+                        priority: 0,
+                        stub: is_stub(emis),
+                    });
+                }
+            }
+            if let DiffuseSource::RegularFallback(t) = &info.diffuse {
+                slot.diffuse = vec![DiffuseCandidate {
+                    path: t.clone(),
+                    priority: 100,
+                    stub: is_stub(t),
+                }];
+            } else if slot.diffuse.is_empty() {
                 if let Some(t) = info.diffuse.texture() {
                     slot.diffuse.push(DiffuseCandidate {
                         path: t.to_string(),
                         priority: 0,
                         stub: is_stub(t),
                     });
-                } else if let DiffuseSource::Constant(c) = info.diffuse {
+                } else if let Some(c) = info.diffuse.constant_color() {
                     slot.constant = Some(c);
+                } else if matches!(info.blend, Blend::Opaque | Blend::Masked)
+                    && info.diffuse_tint != [1.0, 1.0, 1.0]
+                {
+                    slot.constant = Some(info.diffuse_tint);
                 }
             }
         }
@@ -656,6 +918,12 @@ impl DrawPlan {
             stats.placements += 1;
             if p.is_hidden() {
                 stats.hidden += 1;
+                continue;
+            }
+            let level_name = scene.levels.get(key.level as usize).map(|l| l.name.as_str());
+            let effective = scene.effective_materials(p);
+            if hidden_visual_mesh(&p.mesh, &effective, &p.path, level_name, p.is_hidden()) {
+                stats.hidden_helpers += 1;
                 continue;
             }
             let mesh_id = match mesh_ids.get(&p.mesh) {
@@ -769,13 +1037,17 @@ impl DrawPlan {
                 }
                 None => None,
             };
-            let effective = scene.effective_materials(p);
             for (slot, range) in mesh.sections.iter().enumerate() {
                 if range.index_count == 0 {
                     stats.empty_sections += 1;
                     continue;
                 }
-                let path = effective.get(slot).and_then(|m| m.as_deref());
+                let path = effective
+                    .get(slot)
+                    .and_then(|m| m.as_deref())
+                    .or_else(|| {
+                        fallback_unassigned_section_material(scene, &p.mesh, slot, &effective)
+                    });
                 let material = path.and_then(|m| scene.materials.get(m).map(|sm| (m, sm)));
                 let index = material.map(|(m, sm)| {
                     *slot_ids.entry(m.to_string()).or_insert_with(|| {
@@ -790,10 +1062,13 @@ impl DrawPlan {
                     (Some(_), Some(m)) if m.sky.is_some() => {}
                     (Some(_), Some(m)) if m.constant.is_some() => stats.constant_coloured += 1,
                     (Some(_), Some(m)) if m.diffuse.is_empty() => stats.untextured_no_diffuse += 1,
-                    (Some(_), Some(m)) => {
+                    (Some(p_mat), Some(m)) => {
                         let named =
                             material.is_some_and(|(_, sm)| !diffuse_candidates(sm).is_empty());
-                        if !named && !m.diffuse.is_empty() {
+                        let replaced_regular = library
+                            .and_then(|l| l.materials.get(p_mat))
+                            .is_some_and(|i| matches!(i.diffuse, DiffuseSource::RegularFallback(_)));
+                        if (replaced_regular || !named) && !m.diffuse.is_empty() {
                             stats.fallback_textured += 1;
                         }
                     }
