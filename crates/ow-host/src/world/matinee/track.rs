@@ -37,7 +37,7 @@
 //! UNCERTAIN at runtime dispatch).
 
 use ow_core::NotYet;
-use ow_core::num::sqrt_f64;
+use ow_core::num::{acos_f64, pow_f64, sin_f64, sqrt_f64, trunc_i32_f64};
 use ow_core::units::Rotator;
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ObjRef, PropAddr};
@@ -48,6 +48,8 @@ use crate::frame::{Affine, ToEngine, fits_f32, normalize_axis, rotator_axes, rot
 
 /// The record this module implements from.
 pub const RECORD: &str = "NATIVE_KISMET_MATINEE.md";
+/// The Sanctuary tick-1 Matinee record (`H-WORLD-TICK2`, UNVERIFIED in game).
+pub const TICK1_RECORD: &str = "docs/verification/NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md (section 5)";
 
 /// How a segment from a key is evaluated (the key's `InterpMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,10 +79,15 @@ pub struct Curve {
 }
 
 impl Curve {
-    /// The curve at time `t` (module notes).
+    /// The curve at time `t` (module notes); returns `[0.0; 3]` when empty.
     pub fn eval(&self, t: f32) -> [f32; 3] {
+        self.eval_or(t, [0.0; 3])
+    }
+
+    /// The curve at time `t`, returning `default` when `keys` is empty.
+    pub fn eval_or(&self, t: f32, default: [f32; 3]) -> [f32; 3] {
         let (Some(first), Some(last)) = (self.keys.first(), self.keys.last()) else {
-            return [0.0; 3];
+            return default;
         };
         if self.keys.len() == 1 || t <= first.time {
             return first.value;
@@ -214,6 +221,134 @@ fn add_winding(composed: Rotator, key_rot: Rotator) -> Rotator {
     )
 }
 
+/// One key of a scalar float curve (`InterpCurveFloat`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloatKey {
+    pub time: f32,
+    pub value: f32,
+    pub arrive: f32,
+    pub leave: f32,
+    pub mode: Mode,
+}
+
+/// A scalar float curve (`InterpCurveFloat`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FloatCurve {
+    pub keys: Vec<FloatKey>,
+    pub broken: bool,
+}
+
+impl FloatCurve {
+    /// Evaluates the float curve at time `t`, returning `default` when `keys` is empty.
+    pub fn eval_or(&self, t: f32, default: f32) -> f32 {
+        let (Some(first), Some(last)) = (self.keys.first(), self.keys.last()) else {
+            return default;
+        };
+        if self.keys.len() == 1 || t <= first.time {
+            return first.value;
+        }
+        if t >= last.time {
+            return last.value;
+        }
+        let i = self.keys.iter().position(|k| t < k.time).unwrap_or(self.keys.len() - 1);
+        let (a, b) = (&self.keys[i - 1], &self.keys[i]);
+        let dt = b.time - a.time;
+        if dt <= 0.0 {
+            return a.value;
+        }
+        let s = (t - a.time) / dt;
+        match a.mode {
+            Mode::Constant => a.value,
+            Mode::Linear => a.value + (b.value - a.value) * s,
+            Mode::Curve => {
+                let (s2, s3) = (s * s, s * s * s);
+                let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+                let h10 = s3 - 2.0 * s2 + s;
+                let h01 = -2.0 * s3 + 3.0 * s2;
+                let h11 = s3 - s2;
+                let scale = if self.broken { 1.0 } else { dt };
+                h00 * a.value + h10 * (scale * a.leave) + h11 * (scale * b.arrive) + h01 * b.value
+            }
+        }
+    }
+}
+
+/// Converts a row-vector rotation matrix `m` (`v' = v * m`) to unit quaternion `(x, y, z, w)`.
+fn axes_to_quat(m: &[[f64; 3]; 3]) -> [f64; 4] {
+    let trace = m[0][0] + m[1][1] + m[2][2];
+    let (x, y, z, w) = if trace > 0.0 {
+        let s = sqrt_f64(trace + 1.0) * 2.0;
+        ((m[1][2] - m[2][1]) / s, (m[2][0] - m[0][2]) / s, (m[0][1] - m[1][0]) / s, 0.25 * s)
+    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
+        let s = sqrt_f64(1.0 + m[0][0] - m[1][1] - m[2][2]) * 2.0;
+        (0.25 * s, (m[0][1] + m[1][0]) / s, (m[0][2] + m[2][0]) / s, (m[1][2] - m[2][1]) / s)
+    } else if m[1][1] > m[2][2] {
+        let s = sqrt_f64(1.0 + m[1][1] - m[0][0] - m[2][2]) * 2.0;
+        ((m[0][1] + m[1][0]) / s, 0.25 * s, (m[1][2] + m[2][1]) / s, (m[2][0] - m[0][2]) / s)
+    } else {
+        let s = sqrt_f64(1.0 + m[2][2] - m[0][0] - m[1][1]) * 2.0;
+        ((m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25 * s, (m[0][1] - m[1][0]) / s)
+    };
+    let len = sqrt_f64(x * x + y * y + z * z + w * w);
+    if len.is_finite() && len > 0.0 { [x / len, y / len, z / len, w / len] } else { [0.0, 0.0, 0.0, 1.0] }
+}
+
+/// Converts unit quaternion `(x, y, z, w)` back to a UE3 row-vector rotation matrix (`v' = v * rows`).
+fn quat_to_axes(q: [f64; 4]) -> [[f64; 3]; 3] {
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+    let (xx, yy, zz) = (x * x, y * y, z * z);
+    let (xy, xz, yz) = (x * y, x * z, y * z);
+    let (wx, wy, wz) = (w * x, w * y, w * z);
+    [
+        [1.0 - 2.0 * (yy + zz), 2.0 * (xy + wz), 2.0 * (xz - wy)],
+        [2.0 * (xy - wz), 1.0 - 2.0 * (xx + zz), 2.0 * (yz + wx)],
+        [2.0 * (xz + wy), 2.0 * (yz - wx), 1.0 - 2.0 * (xx + yy)],
+    ]
+}
+
+fn euler_deg_to_rotator(deg: [f32; 3]) -> Rotator {
+    let units = |d: f32| trunc_i32_f64(f64::from(d * 65536.0 / 360.0));
+    Rotator::new(units(deg[1]), units(deg[2]), units(deg[0]))
+}
+
+fn quat_to_rotator(q: [f64; 4]) -> Rotator {
+    let rows = quat_to_axes(q);
+    let affine = Affine { rows, translation: [0.0; 3] };
+    rotator_from_engine(&affine.to_engine()).unwrap_or(Rotator::new(0, 0, 0))
+}
+
+/// Shortest-arc quaternion slerp between two Euler degree keys (`NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` §5.8,
+/// UNVERIFIED in game).
+fn quat_slerp_rotator(a_deg: [f32; 3], b_deg: [f32; 3], alpha: f64) -> Rotator {
+    let q0 = axes_to_quat(&rotator_axes(euler_deg_to_rotator(a_deg)));
+    let q1 = axes_to_quat(&rotator_axes(euler_deg_to_rotator(b_deg)));
+    let dot = q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3];
+    let raw_cos = dot.abs();
+    let sign = if dot < 0.0 { -1.0 } else { 1.0 };
+    let (s0, s1) = if raw_cos >= 0.9999 {
+        (1.0 - alpha, sign * alpha)
+    } else {
+        let omega = acos_f64(raw_cos.clamp(-1.0, 1.0));
+        let sin_omega = sin_f64(omega);
+        if sin_omega.abs() < 1e-12 {
+            (1.0 - alpha, sign * alpha)
+        } else {
+            (sin_f64((1.0 - alpha) * omega) / sin_omega, sign * sin_f64(alpha * omega) / sin_omega)
+        }
+    };
+    let mut q = [
+        s0 * q0[0] + s1 * q1[0],
+        s0 * q0[1] + s1 * q1[1],
+        s0 * q0[2] + s1 * q1[2],
+        s0 * q0[3] + s1 * q1[3],
+    ];
+    let len = sqrt_f64(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if len.is_finite() && len > 0.0 {
+        q = [q[0] / len, q[1] / len, q[2] / len, q[3] / len];
+    }
+    quat_to_rotator(q)
+}
+
 /// A movement track, read (module notes).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MoveTrack {
@@ -222,17 +357,42 @@ pub struct MoveTrack {
     pub frame: MoveFrame,
     pub rot_mode: RotMode,
     pub disable_movement: bool,
+    pub use_quat_interpolation: bool,
 }
 
 impl MoveTrack {
     /// The keyed location (uu) and rotation at time `t`, before the move frame (module notes). `bDisableMovement`
-    /// evaluates at time 0.
+    /// evaluates at time 0. When `use_quat_interpolation` is true, rotation uses shortest-arc quaternion slerp
+    /// ignoring `InterpMode` and tangents (`NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` §5.8, UNVERIFIED in game).
     pub fn key_pose(&self, t: f32) -> ([f32; 3], Rotator) {
         let t = if self.disable_movement { 0.0 } else { t };
         let location = self.position.eval(t);
-        let e = self.euler.eval(t);
-        let units = |deg: f32| ow_core::num::trunc_i32_f64(f64::from(deg * 65536.0 / 360.0));
-        (location, Rotator::new(units(e[1]), units(e[2]), units(e[0])))
+        if !self.use_quat_interpolation {
+            let e = self.euler.eval(t);
+            return (location, euler_deg_to_rotator(e));
+        }
+        let keys = &self.euler.keys;
+        let rot = match (keys.first(), keys.last()) {
+            (None, _) | (_, None) => Rotator::new(0, 0, 0),
+            (Some(first), _) if keys.len() == 1 || t <= first.time => {
+                quat_to_rotator(axes_to_quat(&rotator_axes(euler_deg_to_rotator(first.value))))
+            }
+            (_, Some(last)) if t >= last.time => {
+                quat_to_rotator(axes_to_quat(&rotator_axes(euler_deg_to_rotator(last.value))))
+            }
+            _ => {
+                let i = keys.iter().position(|k| t < k.time).unwrap_or(keys.len() - 1);
+                let (a, b) = (&keys[i - 1], &keys[i]);
+                let dt = b.time - a.time;
+                if dt <= 0.0 {
+                    quat_to_rotator(axes_to_quat(&rotator_axes(euler_deg_to_rotator(a.value))))
+                } else {
+                    let alpha = f64::from(((t - a.time) / dt).clamp(0.0, 1.0));
+                    quat_slerp_rotator(a.value, b.value, alpha)
+                }
+            }
+        };
+        (location, rot)
     }
 
     /// The last key time of either curve (0 with no keys).
@@ -643,9 +803,7 @@ pub fn read_track_gate(space: &ObjectSpace, track: ObjRef) -> Result<TrackGate, 
 pub fn read_move(space: &ObjectSpace, track: ObjRef) -> Result<MoveTrack, NotYet> {
     let not_yet = |what: String| NotYet::not_read(what, RECORD);
     let data = |e: String| NotYet::not_read(format!("an InterpTrackMove the reader refuses: {e}"), RECORD);
-    if optional_bool(space, track, "bUseQuatInterpolation", false).map_err(data)? {
-        return Err(not_yet("an InterpTrackMove with quaternion interpolation".into()));
-    }
+    let use_quat_interpolation = optional_bool(space, track, "bUseQuatInterpolation", false).map_err(data)?;
     if let Some((val, decl)) = scalar_prop_opt(space, track, "SubTracks").map_err(data)? {
         if !matches!(decl.kind, PropKind::Array(_)) {
             return Err(data("SubTracks is not an array".into()));
@@ -689,6 +847,7 @@ pub fn read_move(space: &ObjectSpace, track: ObjRef) -> Result<MoveTrack, NotYet
         frame,
         rot_mode,
         disable_movement,
+        use_quat_interpolation,
     })
 }
 
@@ -724,6 +883,509 @@ pub fn read_event(space: &ObjectSpace, track: ObjRef) -> Result<EventTrack, NotY
     let fire_backwards = optional_bool(space, track, "bFireEventsWhenBackwards", true).map_err(data)?;
     let fire_jumping_forwards = optional_bool(space, track, "bFireEventsWhenJumpingForwards", false).map_err(data)?;
     Ok(EventTrack { keys, fire_forwards, fire_backwards, fire_jumping_forwards })
+}
+
+// ------------------------------------------------------------------------------------------------------ §5.1 Visibility
+
+/// `EVisibilityTrackAction` (`NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` §5.1, UNVERIFIED in game).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisibilityAction {
+    Hide,
+    Show,
+    Toggle,
+}
+
+/// `EVisibilityTrackCondition` (§5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisibilityCondition {
+    Always,
+    GoreEnabled,
+    GoreDisabled,
+}
+
+/// One key of `InterpTrackVisibility.VisibilityTrack`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VisibilityKey {
+    pub time: f32,
+    pub action: VisibilityAction,
+    pub active_condition: VisibilityCondition,
+}
+
+/// Decoded `InterpTrackVisibility`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisibilityTrack {
+    pub keys: Vec<VisibilityKey>,
+    pub fire_forwards: bool,
+    pub fire_backwards: bool,
+    pub fire_jumping_forwards: bool,
+}
+
+/// Runtime instance of a [`VisibilityTrack`]; `LastUpdatePosition` starts at `0.0` (§5.1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisibilityTrackInst {
+    pub track: VisibilityTrack,
+    pub last_update_position: f32,
+}
+
+impl VisibilityTrackInst {
+    pub fn new(track: VisibilityTrack) -> VisibilityTrackInst {
+        VisibilityTrackInst { track, last_update_position: 0.0 }
+    }
+
+    /// Evaluates matching visibility keys for a step to `new_pos` (§5.1) and updates `last_update_position`.
+    /// Returns `(action, condition, going_backwards)` in execution order.
+    pub fn eval_step(
+        &mut self,
+        new_pos: f32,
+        length: f32,
+        reverse: bool,
+        playing: bool,
+        jump: bool,
+        show_gore: bool,
+    ) -> Vec<(VisibilityAction, VisibilityCondition, bool)> {
+        let last = self.last_update_position;
+        let backwards = (playing && reverse) || (jump && !playing && new_pos < last);
+        let (mut low, high, dir_flag) = if backwards {
+            let l = if new_pos == 0.0 { new_pos - 0.0001 } else { new_pos };
+            (l, last, self.track.fire_backwards)
+        } else {
+            let h = if new_pos == length { new_pos + 0.0001 } else { new_pos };
+            (last, h, self.track.fire_forwards)
+        };
+        if high < low {
+            low = 0.0;
+        }
+        let mut out = Vec::new();
+        if dir_flag && (!jump || self.track.fire_jumping_forwards) {
+            let cond_ok = |c: VisibilityCondition| match c {
+                VisibilityCondition::Always => true,
+                VisibilityCondition::GoreEnabled => show_gore,
+                VisibilityCondition::GoreDisabled => !show_gore,
+            };
+            if backwards {
+                for key in self.track.keys.iter().rev() {
+                    if low < key.time && key.time <= high && cond_ok(key.active_condition) {
+                        out.push((key.action, key.active_condition, true));
+                    }
+                }
+            } else {
+                for key in &self.track.keys {
+                    if low <= key.time && key.time <= high && cond_ok(key.active_condition) {
+                        out.push((key.action, key.active_condition, false));
+                    }
+                }
+            }
+        }
+        self.last_update_position = new_pos;
+        out
+    }
+}
+
+fn field_enum_or_byte(space: &ObjectSpace, v: &Value, name: &str) -> Result<(Option<String>, u8), String> {
+    let (val, decl) = struct_field_decl(space, v, name).ok_or_else(|| format!("{name} is missing"))?;
+    if decl.array_dim != 1 {
+        return Err(format!("{name} has array_dim {}", decl.array_dim));
+    }
+    let &Value::Byte(b) = val else {
+        return Err(format!("{name} holds {}, expected byte", val.kind_name()));
+    };
+    let name_opt = match decl.kind {
+        PropKind::Byte { enum_: Some(e) } => space
+            .classes
+            .enum_layout(e)
+            .and_then(|l| l.values().get(usize::from(b)).map(|n| space.names.text(*n).into_owned())),
+        PropKind::Byte { enum_: None } => None,
+        _ => return Err(format!("{name} is not a byte property")),
+    };
+    Ok((name_opt, b))
+}
+
+/// Reads an `InterpTrackVisibility` (§5.1).
+pub fn read_visibility(space: &ObjectSpace, track: ObjRef) -> Result<VisibilityTrack, NotYet> {
+    let data = |e: String| NotYet::not_read(format!("an InterpTrackVisibility the reader refuses: {e}"), TICK1_RECORD);
+    let mut keys = Vec::new();
+    match scalar_prop_opt(space, track, "VisibilityTrack").map_err(data)? {
+        None => {}
+        Some((Value::Array(items), decl)) if matches!(decl.kind, PropKind::Array(_)) => {
+            for item in items.iter() {
+                let time = match struct_field_decl(space, item, "Time") {
+                    Some((Value::Float(f), d))
+                        if d.array_dim == 1 && matches!(d.kind, PropKind::Float) && f.is_finite() =>
+                    {
+                        *f
+                    }
+                    Some((Value::Float(_), _)) => return Err(data("VisibilityTrack: Time is not finite".into())),
+                    _ => return Err(data("VisibilityTrack: Time is not a scalar float".into())),
+                };
+                let (act_name, act_b) = field_enum_or_byte(space, item, "Action").map_err(data)?;
+                let action = match (act_name.as_deref(), act_b) {
+                    (Some("EVTA_Hide"), _) | (None, 0) => VisibilityAction::Hide,
+                    (Some("EVTA_Show"), _) | (None, 1) => VisibilityAction::Show,
+                    (Some("EVTA_Toggle"), _) | (None, 2) => VisibilityAction::Toggle,
+                    (other, b) => return Err(data(format!("VisibilityTrack: unknown Action {other:?} ({b})"))),
+                };
+                let active_condition = match struct_field_decl(space, item, "ActiveCondition") {
+                    None => VisibilityCondition::Always,
+                    Some(_) => {
+                        let (c_name, c_b) = field_enum_or_byte(space, item, "ActiveCondition").map_err(data)?;
+                        match (c_name.as_deref(), c_b) {
+                            (Some("EVTC_Always"), _) | (None, 0) => VisibilityCondition::Always,
+                            (Some("EVTC_GoreEnabled"), _) | (None, 1) => VisibilityCondition::GoreEnabled,
+                            (Some("EVTC_GoreDisabled"), _) | (None, 2) => VisibilityCondition::GoreDisabled,
+                            (other, b) => {
+                                return Err(data(format!("VisibilityTrack: unknown ActiveCondition {other:?} ({b})")));
+                            }
+                        }
+                    }
+                };
+                keys.push(VisibilityKey { time, action, active_condition });
+            }
+        }
+        Some((other, _)) => return Err(data(format!("VisibilityTrack holds {}, expected array", other.kind_name()))),
+    }
+    let fire_forwards = optional_bool(space, track, "bFireEventsWhenForwards", true).map_err(data)?;
+    let fire_backwards = optional_bool(space, track, "bFireEventsWhenBackwards", true).map_err(data)?;
+    let fire_jumping_forwards = optional_bool(space, track, "bFireEventsWhenJumpingForwards", false).map_err(data)?;
+    Ok(VisibilityTrack { keys, fire_forwards, fire_backwards, fire_jumping_forwards })
+}
+
+// ------------------------------------------------------------------------------------------------------ §5.2 Toggle
+
+/// `ETrackToggleAction` (`NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` §5.2, UNVERIFIED in game).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToggleAction {
+    Off,
+    On,
+    Toggle,
+    Trigger,
+}
+
+/// One key of `InterpTrackToggle.ToggleTrack`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToggleKey {
+    pub time: f32,
+    pub action: ToggleAction,
+}
+
+/// Decoded `InterpTrackToggle`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToggleTrack {
+    pub keys: Vec<ToggleKey>,
+    pub fire_forwards: bool,
+    pub fire_backwards: bool,
+    pub fire_jumping_forwards: bool,
+    pub activate_system_each_update: bool,
+}
+
+/// Runtime instance of a [`ToggleTrack`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToggleTrackInst {
+    pub track: ToggleTrack,
+    pub last_update_position: f32,
+}
+
+impl ToggleTrackInst {
+    /// `InitTrackInst` (§5.2): if `!bFireEventsWhenJumpingForwards`, initializes `LastUpdatePosition = start_position`.
+    pub fn new(track: ToggleTrack, start_position: f32) -> ToggleTrackInst {
+        let last_update_position = if !track.fire_jumping_forwards { start_position } else { 0.0 };
+        ToggleTrackInst { track, last_update_position }
+    }
+
+    /// Evaluates the selected toggle key for a step to `new_pos` (§5.2) and updates `last_update_position`.
+    /// Returns `Some((action, going_backwards))` for the last matching key in scan order.
+    pub fn eval_step(
+        &mut self,
+        new_pos: f32,
+        length: f32,
+        reverse: bool,
+        playing: bool,
+        jump: bool,
+    ) -> Option<(ToggleAction, bool)> {
+        let last = self.last_update_position;
+        let backwards = (playing && reverse) || (jump && !playing && new_pos < last);
+        let jump_ok = !jump || (self.track.fire_jumping_forwards && !backwards);
+        let (mut low, high, dir_flag) = if backwards {
+            let l = if new_pos == 0.0 { new_pos - 0.0001 } else { new_pos };
+            (l, last, self.track.fire_backwards)
+        } else {
+            let h = if new_pos == length { new_pos + 0.0001 } else { new_pos };
+            (last, h, self.track.fire_forwards)
+        };
+        if high < low {
+            low = 0.0;
+        }
+        let mut selected = None;
+        if dir_flag && jump_ok {
+            if backwards {
+                for key in self.track.keys.iter().rev() {
+                    if low < key.time && key.time <= high {
+                        selected = Some((key.action, true));
+                    }
+                }
+            } else {
+                for key in &self.track.keys {
+                    if low <= key.time && key.time < high {
+                        selected = Some((key.action, false));
+                    }
+                }
+            }
+        }
+        self.last_update_position = new_pos;
+        selected
+    }
+}
+
+/// Reads an `InterpTrackToggle` (§5.2).
+pub fn read_toggle(space: &ObjectSpace, track: ObjRef) -> Result<ToggleTrack, NotYet> {
+    let data = |e: String| NotYet::not_read(format!("an InterpTrackToggle the reader refuses: {e}"), TICK1_RECORD);
+    let mut keys = Vec::new();
+    match scalar_prop_opt(space, track, "ToggleTrack").map_err(data)? {
+        None => {}
+        Some((Value::Array(items), decl)) if matches!(decl.kind, PropKind::Array(_)) => {
+            for item in items.iter() {
+                let time = match struct_field_decl(space, item, "Time") {
+                    Some((Value::Float(f), d))
+                        if d.array_dim == 1 && matches!(d.kind, PropKind::Float) && f.is_finite() =>
+                    {
+                        *f
+                    }
+                    Some((Value::Float(_), _)) => return Err(data("ToggleTrack: Time is not finite".into())),
+                    _ => return Err(data("ToggleTrack: Time is not a scalar float".into())),
+                };
+                let (act_name, act_b) = field_enum_or_byte(space, item, "ToggleAction").map_err(data)?;
+                let action = match (act_name.as_deref(), act_b) {
+                    (Some("ETTA_Off"), _) | (None, 0) => ToggleAction::Off,
+                    (Some("ETTA_On"), _) | (None, 1) => ToggleAction::On,
+                    (Some("ETTA_Toggle"), _) | (None, 2) => ToggleAction::Toggle,
+                    (Some("ETTA_Trigger"), _) | (None, 3) => ToggleAction::Trigger,
+                    (other, b) => return Err(data(format!("ToggleTrack: unknown ToggleAction {other:?} ({b})"))),
+                };
+                keys.push(ToggleKey { time, action });
+            }
+        }
+        Some((other, _)) => return Err(data(format!("ToggleTrack holds {}, expected array", other.kind_name()))),
+    }
+    let fire_forwards = optional_bool(space, track, "bFireEventsWhenForwards", true).map_err(data)?;
+    let fire_backwards = optional_bool(space, track, "bFireEventsWhenBackwards", true).map_err(data)?;
+    let fire_jumping_forwards = optional_bool(space, track, "bFireEventsWhenJumpingForwards", false).map_err(data)?;
+    let activate_system_each_update = optional_bool(space, track, "bActivateSystemEachUpdate", false).map_err(data)?;
+    Ok(ToggleTrack { keys, fire_forwards, fire_backwards, fire_jumping_forwards, activate_system_each_update })
+}
+
+// ------------------------------------------------------------------------------------------------------ §5.3 Property tracks
+
+fn float_curve(space: &ObjectSpace, track: ObjRef, name: &str) -> Result<FloatCurve, String> {
+    let Some((v, decl)) = scalar_prop_opt(space, track, name)? else {
+        return Ok(FloatCurve::default());
+    };
+    if !matches!(decl.kind, PropKind::Struct(_)) {
+        return Err(format!("{name} is not a struct"));
+    }
+    let Some((Value::Array(points), pdecl)) = struct_field_decl(space, v, "Points") else {
+        return Err(format!("{name}.Points is not an array"));
+    };
+    if pdecl.array_dim != 1 {
+        return Err(format!("{name}.Points has array_dim {}", pdecl.array_dim));
+    }
+    let read_f = |p: &Value, field: &str| -> Result<f32, String> {
+        match struct_field_decl(space, p, field) {
+            Some((Value::Float(f), d)) if d.array_dim == 1 && matches!(d.kind, PropKind::Float) && f.is_finite() => {
+                Ok(*f)
+            }
+            Some((Value::Float(_), _)) => Err(format!("{name}: a key's {field} is not finite")),
+            _ => Err(format!("{name}: a key's {field} is not a scalar float")),
+        }
+    };
+    let mut keys = Vec::new();
+    for p in points.iter() {
+        let mode = match field_enum(space, p, "InterpMode") {
+            Some(m) => mode_of(&m)?,
+            None => return Err(format!("{name}: a key's InterpMode is not an enum byte")),
+        };
+        keys.push(FloatKey {
+            time: read_f(p, "InVal")?,
+            value: read_f(p, "OutVal")?,
+            arrive: read_f(p, "ArriveTangent")?,
+            leave: read_f(p, "LeaveTangent")?,
+            mode,
+        });
+    }
+    if keys.windows(2).any(|w| w[1].time < w[0].time) {
+        return Err(format!("{name}: the keys are not in time order"));
+    }
+    let broken = match (struct_field_decl(space, v, "InterpMethod"), field_enum(space, v, "InterpMethod")) {
+        (None, _) => false,
+        (Some(_), Some(m)) => m == "IMT_UseBrokenTangentEval",
+        (Some(_), None) => return Err(format!("{name}.InterpMethod is not an enum byte")),
+    };
+    Ok(FloatCurve { keys, broken })
+}
+
+fn read_property_name(space: &ObjectSpace, track: ObjRef) -> Result<String, String> {
+    match scalar_prop_opt(space, track, "PropertyName")? {
+        None => Ok(String::new()),
+        Some((Value::Name(n), decl)) if matches!(decl.kind, PropKind::Name) => {
+            let text = space.names.text(*n);
+            Ok(if text == "None" { String::new() } else { text.into_owned() })
+        }
+        Some((other, _)) => Err(format!("PropertyName holds {}, expected scalar name", other.kind_name())),
+    }
+}
+
+/// Decoded `InterpTrackFloatProp` (§5.3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FloatPropTrack {
+    pub property_name: String,
+    pub curve: FloatCurve,
+}
+
+/// Decoded `InterpTrackVectorProp` (§5.3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorPropTrack {
+    pub property_name: String,
+    pub curve: Curve,
+}
+
+/// Decoded `InterpTrackColorProp` (§5.3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColorPropTrack {
+    pub property_name: String,
+    pub curve: Curve,
+}
+
+pub fn read_float_prop(space: &ObjectSpace, track: ObjRef) -> Result<FloatPropTrack, NotYet> {
+    let data = |e: String| NotYet::not_read(format!("an InterpTrackFloatProp the reader refuses: {e}"), TICK1_RECORD);
+    let property_name = read_property_name(space, track).map_err(data)?;
+    let curve = float_curve(space, track, "FloatTrack").map_err(data)?;
+    Ok(FloatPropTrack { property_name, curve })
+}
+
+pub fn read_vector_prop(space: &ObjectSpace, track: ObjRef) -> Result<VectorPropTrack, NotYet> {
+    let data = |e: String| NotYet::not_read(format!("an InterpTrackVectorProp the reader refuses: {e}"), TICK1_RECORD);
+    let property_name = read_property_name(space, track).map_err(data)?;
+    let curve = match scalar_prop_opt(space, track, "VectorTrack").map_err(data)? {
+        None => Curve::default(),
+        Some(_) => curve(space, track, "VectorTrack").map_err(data)?,
+    };
+    Ok(VectorPropTrack { property_name, curve })
+}
+
+pub fn read_color_prop(space: &ObjectSpace, track: ObjRef) -> Result<ColorPropTrack, NotYet> {
+    let data = |e: String| NotYet::not_read(format!("an InterpTrackColorProp the reader refuses: {e}"), TICK1_RECORD);
+    let property_name = read_property_name(space, track).map_err(data)?;
+    let curve = match scalar_prop_opt(space, track, "VectorTrack").map_err(data)? {
+        None => Curve::default(),
+        Some(_) => curve(space, track, "VectorTrack").map_err(data)?,
+    };
+    Ok(ColorPropTrack { property_name, curve })
+}
+
+/// sRGB byte `[0..=255]` to linear float (gamma 2.2) for `InterpTrackColorProp` default (§5.3, UNVERIFIED in game).
+pub fn srgb_byte_to_linear(b: u8) -> f32 {
+    pow_f64(f64::from(b) / 255.0, 2.2) as f32
+}
+
+/// Linear float to sRGB byte `[0..=255]` per `NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` §5.3 (UNVERIFIED in game):
+/// `clamp(trunc(pow(max(c, 0), (double)(1.0f / 2.2f)) * 255.0f), 0, 255)`.
+pub fn linear_to_srgb_byte(c: f32) -> u8 {
+    let clamped = if c.is_finite() && c > 0.0 { c } else { 0.0 };
+    let gamma = f64::from(1.0f32 / 2.2f32);
+    let scaled = pow_f64(f64::from(clamped), gamma) * f64::from(255.0f32);
+    trunc_i32_f64(scaled).clamp(0, 255) as u8
+}
+
+// ------------------------------------------------------------------------------------------------------ §5.7 Director
+
+/// One entry of `InterpTrackDirector.CutTrack` (§5.7).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectorCut {
+    pub time: f32,
+    pub transition_time: f32,
+    pub target_cam_group: String,
+}
+
+/// Decoded `InterpTrackDirector` (§5.7).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectorTrack {
+    pub cuts: Vec<DirectorCut>,
+    pub simulate_camera_cuts_on_clients: bool,
+}
+
+impl DirectorTrack {
+    /// `InterpTrackDirector.GetCutTrackNameAtTime(NewPos)` (§5.7): if `CutTrack` is non-empty and
+    /// `new_pos > CutTrack[0].Time`, selects the latest entry with `Time <= new_pos`; otherwise returns the director
+    /// group's own name with `transition_time = 0.0`.
+    pub fn cut_at_time(&self, new_pos: f32, director_group_name: &str) -> (String, f32) {
+        let Some(first) = self.cuts.first() else {
+            return (director_group_name.to_string(), 0.0);
+        };
+        if new_pos <= first.time {
+            return (director_group_name.to_string(), 0.0);
+        }
+        let mut chosen = first;
+        for cut in &self.cuts {
+            if cut.time <= new_pos {
+                chosen = cut;
+            }
+        }
+        (chosen.target_cam_group.clone(), chosen.transition_time)
+    }
+}
+
+/// Runtime instance of a [`DirectorTrack`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectorTrackInst {
+    pub track: DirectorTrack,
+    pub old_view_target: Option<ObjRef>,
+}
+
+impl DirectorTrackInst {
+    pub fn new(track: DirectorTrack) -> DirectorTrackInst {
+        DirectorTrackInst { track, old_view_target: None }
+    }
+}
+
+/// Reads an `InterpTrackDirector` (§5.7).
+pub fn read_director(space: &ObjectSpace, track: ObjRef) -> Result<DirectorTrack, NotYet> {
+    let data = |e: String| NotYet::not_read(format!("an InterpTrackDirector the reader refuses: {e}"), TICK1_RECORD);
+    let mut cuts = Vec::new();
+    match scalar_prop_opt(space, track, "CutTrack").map_err(data)? {
+        None => {}
+        Some((Value::Array(items), decl)) if matches!(decl.kind, PropKind::Array(_)) => {
+            for item in items.iter() {
+                let time = match struct_field_decl(space, item, "Time") {
+                    Some((Value::Float(f), d))
+                        if d.array_dim == 1 && matches!(d.kind, PropKind::Float) && f.is_finite() =>
+                    {
+                        *f
+                    }
+                    Some((Value::Float(_), _)) => return Err(data("CutTrack: Time is not finite".into())),
+                    _ => return Err(data("CutTrack: Time is not a scalar float".into())),
+                };
+                let transition_time = match struct_field_decl(space, item, "TransitionTime") {
+                    None => 0.0,
+                    Some((Value::Float(f), d))
+                        if d.array_dim == 1 && matches!(d.kind, PropKind::Float) && f.is_finite() =>
+                    {
+                        *f
+                    }
+                    Some((Value::Float(_), _)) => return Err(data("CutTrack: TransitionTime is not finite".into())),
+                    _ => return Err(data("CutTrack: TransitionTime is not a scalar float".into())),
+                };
+                let target_cam_group = match struct_field_decl(space, item, "TargetCamGroup") {
+                    Some((Value::Name(n), d)) if d.array_dim == 1 && matches!(d.kind, PropKind::Name) => {
+                        space.names.text(*n).into_owned()
+                    }
+                    _ => return Err(data("CutTrack: TargetCamGroup is not a scalar name".into())),
+                };
+                cuts.push(DirectorCut { time, transition_time, target_cam_group });
+            }
+        }
+        Some((other, _)) => return Err(data(format!("CutTrack holds {}, expected array", other.kind_name()))),
+    }
+    let simulate_camera_cuts_on_clients =
+        optional_bool(space, track, "bSimulateCameraCutsOnClients", false).map_err(data)?;
+    Ok(DirectorTrack { cuts, simulate_camera_cuts_on_clients })
 }
 
 #[cfg(test)]

@@ -1123,8 +1123,44 @@ pub fn install_physics(world: &mut World, bindings: MatineeBindings) -> Result<(
         .map_err(|e| e.to_string())
 }
 
-/// Installs the host's physics step together with [`matinee::MatineeRuntime`] (lane H-WORLD-TICK1):
-/// - Sets `World::set_physics_step` using [`physics_step_with_matinee`].
+/// Executes the host's physics step for one actor with an installed [`matinee::MatineeRuntime`] (lane H-WORLD-TICK2):
+/// - In `ParityMode::Reference`, delegates write-free and load-free to [`physics_rule`] (rule R3).
+/// - In `ParityMode::Off`:
+///   - `PHYS_None`: no-op.
+///   - `PHYS_Interpolating`: delegates to [`physics_step_with_matinee`].
+///   - `PHYS_Rotating`: runs `ow_world::world::physics::perform_physics_rotating` (§2, UNVERIFIED in game).
+///   - `PHYS_Walking`: runs `ow_world::world::physics::perform_physics_walking` (§4, UNVERIFIED in game).
+///   - `PHYS_NavMeshWalking`: runs `ow_world::world::physics::perform_physics_nav_mesh_walking` (§4, UNVERIFIED in game).
+///   - Every other mode (`PHYS_Falling`, `PHYS_Projectile`, ...) stays strictly `NotYet` via [`physics_rule`].
+pub fn run_physics_step_with_matinee(
+    vm: &mut Vm,
+    actor: ObjRef,
+    dt: f32,
+    bindings: &MatineeBindings,
+    runtime: &matinee::MatineeRuntime,
+) -> Result<(), VmError> {
+    let mode = physics_name(&vm.space, actor);
+    if vm.parity != ParityMode::Off {
+        let driver = Driver::of(bindings, actor);
+        let class = ow_attr::eval::class_path(&vm.space, actor);
+        return physics_rule(&mode, &class, &driver, vm.parity).map_err(VmError::NotYet);
+    }
+    match mode.as_str() {
+        "PHYS_None" => Ok(()),
+        "PHYS_Interpolating" => physics_step_with_matinee(vm, actor, bindings, runtime).map_err(VmError::NotYet),
+        "PHYS_Rotating" => ow_world::world::physics::perform_physics_rotating(vm, actor, dt),
+        "PHYS_Walking" => ow_world::world::physics::perform_physics_walking(vm, actor, dt),
+        "PHYS_NavMeshWalking" => ow_world::world::physics::perform_physics_nav_mesh_walking(vm, actor, dt),
+        _ => {
+            let driver = Driver::of(bindings, actor);
+            let class = ow_attr::eval::class_path(&vm.space, actor);
+            physics_rule(&mode, &class, &driver, vm.parity).map_err(VmError::NotYet)
+        }
+    }
+}
+
+/// Installs the host's physics step together with [`matinee::MatineeRuntime`] (lanes H-WORLD-TICK1 & H-WORLD-TICK2):
+/// - Sets `World::set_physics_step` using [`run_physics_step_with_matinee`].
 /// - Registers an Off-only per-tick hook ([`MATINEE_TICK_HOOK_KEY`]) via `ow_world::world::add_tick_hook` so active
 ///   and level-load `SeqAct_Interp` ops advance once per `World::tick(dt)`. No-op for the hook in `Reference`.
 pub fn install_physics_with_matinee(
@@ -1135,9 +1171,9 @@ pub fn install_physics_with_matinee(
     let bindings = Rc::new(bindings);
     let phys_rt = Rc::clone(&runtime);
     world
-        .set_physics_step(Rc::new(move |vm: &mut Vm, actor: ObjRef, _dt: f32| {
+        .set_physics_step(Rc::new(move |vm: &mut Vm, actor: ObjRef, dt: f32| {
             let rt = phys_rt.try_borrow().map_err(|_| VmError::ServiceBorrowed("MatineeRuntime"))?;
-            physics_step_with_matinee(vm, actor, &bindings, &rt).map_err(VmError::NotYet)
+            run_physics_step_with_matinee(vm, actor, dt, &bindings, &rt)
         }))
         .map_err(|e| e.to_string())?;
     let tick_rt = runtime;

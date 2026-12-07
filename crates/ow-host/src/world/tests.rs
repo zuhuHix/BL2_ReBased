@@ -1154,6 +1154,10 @@ fn engine_tick1() -> Vec<u8> {
     for f in ["Pitch", "Yaw", "Roll"] {
         t.prop("Int", rotator, f, 0, 0);
     }
+    let color = toy_struct(&mut t, object, "Color", None);
+    for c in ["B", "G", "R", "A"] {
+        t.prop("Byte", color, c, 0, 0);
+    }
     let actor = t.class("Actor", object);
     let physics = enum_export(&mut t, actor, "EPhysics", &[
         "PHYS_None",
@@ -1166,6 +1170,7 @@ fn engine_tick1() -> Vec<u8> {
         "bDeleteMe",
         "bPendingDelete",
         "bStatic",
+        "bMovable",
         "bNoDelete",
         "bRouteBeginPlayEvenIfStatic",
         "bScriptInitialized",
@@ -1174,7 +1179,10 @@ fn engine_tick1() -> Vec<u8> {
         "bLoadIfPhysXLevel1",
         "bLoadIfPhysXLevel2",
         "bHidden",
+        "bNetDirty",
         "bCollideActors",
+        "bCollideAsEncroacher",
+        "bNoEncroachCheck",
         "bCollideWorld",
         "bCollideWhenPlacing",
         "bShouldBaseAtStartup",
@@ -1188,7 +1196,7 @@ fn engine_tick1() -> Vec<u8> {
         t.prop("Byte", actor, b, 0, 0);
     }
     t.prop("Byte", actor, "Physics", 0, physics);
-    for f in ["LifeSpan", "LastRenderTime", "CreationTime"] {
+    for f in ["LifeSpan", "LastRenderTime", "CreationTime", "DrawScale"] {
         t.prop("Float", actor, f, 0, 0);
     }
     for o in ["Base", "Owner", "Instigator", "WorldInfo", "PhysicsVolume", "CollisionComponent"] {
@@ -1197,10 +1205,27 @@ fn engine_tick1() -> Vec<u8> {
     t.prop("Struct", actor, "Location", 0, vector);
     t.prop("Struct", actor, "Rotation", 0, rotator);
     t.prop("Struct", actor, "RotationRate", 0, rotator);
+    t.prop("Struct", actor, "AngularVelocity", 0, vector);
+    t.prop("Struct", actor, "Velocity", 0, vector);
+    t.prop("Struct", actor, "Acceleration", 0, vector);
+    t.prop("Struct", actor, "OffsetVec", 0, vector);
+    t.prop("Struct", actor, "TintColor", 0, color);
     toy_array_of(&mut t, actor, "Attached", "Object", actor);
     toy_array_of(&mut t, actor, "Touching", "Object", actor);
     toy_array_of(&mut t, actor, "Components", "Object", object);
     toy_array_of(&mut t, actor, "AllComponents", "Object", object);
+
+    let toy_comp = t.class("ToyComponent", object);
+    t.prop("Float", toy_comp, "CompFloat", 0, 0);
+    t.prop("Struct", toy_comp, "CompVec", 0, vector);
+    t.prop("Struct", toy_comp, "CompColor", 0, color);
+
+    let interp_actor = t.class("InterpActor", actor);
+    let _ = interp_actor;
+    let emitter = t.class("Emitter", actor);
+    t.prop("Bool", emitter, "bCurrentlyActive", 0, 0);
+    t.class("Light", actor);
+    t.class("LensFlareSource", actor);
 
     let world_info = t.class("WorldInfo", actor);
     for f in ["TimeSeconds", "RealTimeSeconds", "AudioTimeSeconds", "TimeDilation", "DeltaSeconds"] {
@@ -1217,10 +1242,13 @@ fn engine_tick1() -> Vec<u8> {
 
     let pawn = t.class("Pawn", actor);
     let controller = t.class("Controller", actor);
+    t.prop("Object", pawn, "Controller", 0, controller);
+    t.prop("Bool", pawn, "bRunPhysicsWithNoController", 0, 0);
     t.prop("Object", controller, "Pawn", 0, pawn);
     let player_controller = t.class("PlayerController", controller);
     t.prop("Byte", player_controller, "NetPlayerIndex", 0, 0);
     t.prop("Object", player_controller, "Player", 0, object);
+    t.prop("Object", player_controller, "ViewTarget", 0, actor);
 
     let local_player = t.class("LocalPlayer", object);
     t.prop("Object", local_player, "Actor", 0, player_controller);
@@ -1303,9 +1331,43 @@ fn engine_tick1() -> Vec<u8> {
         "bLastFrameEventFired",
         "bFireCompleteEventWhenJumpToLastFrame",
         "bInterpForPathBuilding",
+        "bClientSideOnly",
     ] {
         t.prop("Bool", interp, b, 0, 0);
     }
+
+    // Native hooks for InterpTrackToggle (`OnInterpToggle`) and InterpTrackDirector (`SetViewTarget` /
+    // `NotifyDirectorControl`) synthetic tests.
+    t.function(
+        actor,
+        "OnInterpToggle",
+        &[Param::new("Bool", "bActive")],
+        None,
+        &[],
+        &FunctionSpec::new(FUNC_NATIVE, "OnInterpToggle"),
+        |_| None,
+    );
+    t.function(
+        player_controller,
+        "NotifyDirectorControl",
+        &[
+            Param::new("Bool", "bNowControlling"),
+            Param { kind: "Object".into(), name: "CurrentMatinee".into(), flags: 0, type_ref: interp },
+        ],
+        None,
+        &[],
+        &FunctionSpec::new(FUNC_NATIVE, "NotifyDirectorControl"),
+        |_| None,
+    );
+    t.function(
+        player_controller,
+        "SetViewTarget",
+        &[Param { kind: "Object".into(), name: "NewViewTarget".into(), flags: 0, type_ref: actor }],
+        None,
+        &[],
+        &FunctionSpec::new(FUNC_NATIVE, "SetViewTarget"),
+        |_| None,
+    );
 
     let interp_data = t.class("InterpData", object);
     t.prop("Float", interp_data, "InterpLength", 0, 0);
@@ -1316,7 +1378,8 @@ fn engine_tick1() -> Vec<u8> {
     t.prop("Bool", interp_group, "bIsFolder", 0, 0);
     t.prop("Bool", interp_group, "bRunTracksWhenSkippingToLastFrame", 0, 0);
     toy_array_of(&mut t, interp_group, "InterpTracks", "Object", object);
-    t.class("InterpGroupDirector", interp_group);
+    let dir_group = t.class("InterpGroupDirector", interp_group);
+    t.prop("Name", dir_group, "AttachedGroupName", 0, 0);
 
     let active_cond = enum_export(&mut t, object, "ETrackActiveCondition", &[
         "ETAC_Always",
@@ -1382,8 +1445,80 @@ fn engine_tick1() -> Vec<u8> {
         t.prop("Bool", event_track, b, 0, 0);
     }
 
+    let fpoint = toy_struct(&mut t, object, "InterpCurvePointFloat", None);
+    for f in ["InVal", "OutVal", "ArriveTangent", "LeaveTangent"] {
+        t.prop("Float", fpoint, f, 0, 0);
+    }
+    t.prop("Byte", fpoint, "InterpMode", 0, curve_mode);
+    let fcurve = toy_struct(&mut t, object, "InterpCurveFloat", None);
+    toy_array_of(&mut t, fcurve, "Points", "Struct", fpoint);
+    t.prop("Byte", fcurve, "InterpMethod", 0, curve_method);
+
+    // Section 5 track classes (§5.1–§5.7).
+    let vis_act = enum_export(&mut t, object, "EVisibilityTrackAction", &["EVTA_Hide", "EVTA_Show", "EVTA_Toggle"]);
+    let vis_cond = enum_export(&mut t, object, "EVisibilityTrackCondition", &[
+        "EVTC_Always",
+        "EVTC_GoreEnabled",
+        "EVTC_GoreDisabled",
+    ]);
+    let vis_key = toy_struct(&mut t, object, "VisibilityTrackKey", None);
+    t.prop("Float", vis_key, "Time", 0, 0);
+    t.prop("Byte", vis_key, "Action", 0, vis_act);
+    t.prop("Byte", vis_key, "ActiveCondition", 0, vis_cond);
+    let vis_track = t.class("InterpTrackVisibility", interp_track);
+    toy_array_of(&mut t, vis_track, "VisibilityTrack", "Struct", vis_key);
+    for b in ["bFireEventsWhenForwards", "bFireEventsWhenBackwards", "bFireEventsWhenJumpingForwards"] {
+        t.prop("Bool", vis_track, b, 0, 0);
+    }
+
+    let tog_act = enum_export(&mut t, object, "ETrackToggleAction", &[
+        "ETTA_Off",
+        "ETTA_On",
+        "ETTA_Toggle",
+        "ETTA_Trigger",
+    ]);
+    let tog_key = toy_struct(&mut t, object, "ToggleTrackKey", None);
+    t.prop("Float", tog_key, "Time", 0, 0);
+    t.prop("Byte", tog_key, "ToggleAction", 0, tog_act);
+    let tog_track = t.class("InterpTrackToggle", interp_track);
+    toy_array_of(&mut t, tog_track, "ToggleTrack", "Struct", tog_key);
+    for b in [
+        "bFireEventsWhenForwards",
+        "bFireEventsWhenBackwards",
+        "bFireEventsWhenJumpingForwards",
+        "bActivateSystemEachUpdate",
+    ] {
+        t.prop("Bool", tog_track, b, 0, 0);
+    }
+
+    let float_prop = t.class("InterpTrackFloatProp", interp_track);
+    t.prop("Name", float_prop, "PropertyName", 0, 0);
+    t.prop("Struct", float_prop, "FloatTrack", 0, fcurve);
+
+    let vec_prop = t.class("InterpTrackVectorProp", interp_track);
+    t.prop("Name", vec_prop, "PropertyName", 0, 0);
+    t.prop("Struct", vec_prop, "VectorTrack", 0, curve);
+
+    let col_prop = t.class("InterpTrackColorProp", interp_track);
+    t.prop("Name", col_prop, "PropertyName", 0, 0);
+    t.prop("Struct", col_prop, "VectorTrack", 0, curve);
+
+    t.class("InterpTrackFloatMaterialParam", interp_track);
+    t.class("InterpTrackVectorMaterialParam", interp_track);
+    t.class("InterpTrackAkEvent", interp_track);
+    let anim_ctrl = t.class("InterpTrackAnimControl", interp_track);
+    t.prop("Bool", anim_ctrl, "bEnableRootMotion", 0, 0);
+
+    let dir_cut = toy_struct(&mut t, object, "DirectorTrackCut", None);
+    t.prop("Float", dir_cut, "Time", 0, 0);
+    t.prop("Float", dir_cut, "TransitionTime", 0, 0);
+    t.prop("Name", dir_cut, "TargetCamGroup", 0, 0);
+    let dir_track = t.class("InterpTrackDirector", interp_track);
+    toy_array_of(&mut t, dir_track, "CutTrack", "Struct", dir_cut);
+    t.prop("Bool", dir_track, "bSimulateCameraCutsOnClients", 0, 0);
+
     // Unread track class for NotYet regression tests.
-    t.class("InterpTrackFloatProp", interp_track);
+    t.class("InterpTrackFaceFX", interp_track);
 
     let var = t.class("SeqVar_Object", object);
     t.prop("Object", var, "ObjValue", 0, object);
@@ -1500,6 +1635,42 @@ fn tick1_world(parity: ParityMode, physics: &str, rotate_to_desired: bool, yaw_r
     (world, summary, pawn)
 }
 
+/// Helper: builds an `InterpCurveVector` struct value with linear keys.
+fn make_vec_curve(vm: &Vm, keys: &[(f32, [f32; 3])]) -> Value {
+    let vec_ty = vm.space.classes.struct_by_path("Engine.Object.Vector").unwrap();
+    let pt_ty = vm.space.classes.struct_by_path("Engine.Object.InterpCurvePointVector").unwrap();
+    let curve_ty = vm.space.classes.struct_by_path("Engine.Object.InterpCurveVector").unwrap();
+    let make_vec = |v: [f32; 3]| -> Value {
+        let layout = vm.space.classes.struct_layout(vec_ty).unwrap();
+        let Value::Struct(zero) = layout.zero().clone() else { panic!() };
+        let mut fields = zero.fields.clone();
+        for (axis, val) in ["X", "Y", "Z"].iter().zip(v) {
+            let (entry, _) = layout.field(vm.space.names.find(axis).unwrap()).unwrap();
+            fields[usize::try_from(entry).unwrap()] = Value::Float(val);
+        }
+        Value::structure(vec_ty, fields)
+    };
+    let pt_layout = vm.space.classes.struct_layout(pt_ty).unwrap();
+    let mut pts = Vec::new();
+    for &(time, val) in keys {
+        let Value::Struct(zero) = pt_layout.zero().clone() else { panic!() };
+        let mut fields = zero.fields.clone();
+        let (e_t, _) = pt_layout.field(vm.space.names.find("InVal").unwrap()).unwrap();
+        let (e_v, _) = pt_layout.field(vm.space.names.find("OutVal").unwrap()).unwrap();
+        let (e_m, _) = pt_layout.field(vm.space.names.find("InterpMode").unwrap()).unwrap();
+        fields[usize::try_from(e_t).unwrap()] = Value::Float(time);
+        fields[usize::try_from(e_v).unwrap()] = make_vec(val);
+        fields[usize::try_from(e_m).unwrap()] = Value::Byte(0); // CIM_Linear
+        pts.push(Value::structure(pt_ty, fields));
+    }
+    let c_layout = vm.space.classes.struct_layout(curve_ty).unwrap();
+    let Value::Struct(zero) = c_layout.zero().clone() else { panic!() };
+    let mut fields = zero.fields.clone();
+    let (e_p, _) = c_layout.field(vm.space.names.find("Points").unwrap()).unwrap();
+    fields[usize::try_from(e_p).unwrap()] = Value::array(pts);
+    Value::structure(curve_ty, fields)
+}
+
 /// Helper: constructs a runtime `InterpTrackMove` with linear keys `pos_keys` and `euler_keys` (in degrees).
 fn make_move_track(
     vm: &mut Vm,
@@ -1511,44 +1682,8 @@ fn make_move_track(
 ) -> ObjRef {
     let cls = vm.find_class("Engine.InterpTrackMove").unwrap();
     let track = vm.space.alloc(cls, "MoveTrack_0", None, Origin::Runtime).unwrap();
-    let vec_ty = vm.space.classes.struct_by_path("Engine.Object.Vector").unwrap();
-    let pt_ty = vm.space.classes.struct_by_path("Engine.Object.InterpCurvePointVector").unwrap();
-    let curve_ty = vm.space.classes.struct_by_path("Engine.Object.InterpCurveVector").unwrap();
-
-    let make_vec = |vm: &Vm, v: [f32; 3]| -> Value {
-        let layout = vm.space.classes.struct_layout(vec_ty).unwrap();
-        let Value::Struct(zero) = layout.zero().clone() else { panic!() };
-        let mut fields = zero.fields.clone();
-        for (axis, val) in ["X", "Y", "Z"].iter().zip(v) {
-            let (entry, _) = layout.field(vm.space.names.find(axis).unwrap()).unwrap();
-            fields[usize::try_from(entry).unwrap()] = Value::Float(val);
-        }
-        Value::structure(vec_ty, fields)
-    };
-    let make_curve = |vm: &Vm, keys: &[(f32, [f32; 3])]| -> Value {
-        let pt_layout = vm.space.classes.struct_layout(pt_ty).unwrap();
-        let mut pts = Vec::new();
-        for &(time, val) in keys {
-            let Value::Struct(zero) = pt_layout.zero().clone() else { panic!() };
-            let mut fields = zero.fields.clone();
-            let (e_t, _) = pt_layout.field(vm.space.names.find("InVal").unwrap()).unwrap();
-            let (e_v, _) = pt_layout.field(vm.space.names.find("OutVal").unwrap()).unwrap();
-            let (e_m, _) = pt_layout.field(vm.space.names.find("InterpMode").unwrap()).unwrap();
-            fields[usize::try_from(e_t).unwrap()] = Value::Float(time);
-            fields[usize::try_from(e_v).unwrap()] = make_vec(vm, val);
-            fields[usize::try_from(e_m).unwrap()] = Value::Byte(0); // CIM_Linear
-            pts.push(Value::structure(pt_ty, fields));
-        }
-        let c_layout = vm.space.classes.struct_layout(curve_ty).unwrap();
-        let Value::Struct(zero) = c_layout.zero().clone() else { panic!() };
-        let mut fields = zero.fields.clone();
-        let (e_p, _) = c_layout.field(vm.space.names.find("Points").unwrap()).unwrap();
-        fields[usize::try_from(e_p).unwrap()] = Value::array(pts);
-        Value::structure(curve_ty, fields)
-    };
-
-    let pos_val = make_curve(vm, pos_keys);
-    let euler_val = make_curve(vm, euler_keys);
+    let pos_val = make_vec_curve(vm, pos_keys);
+    let euler_val = make_vec_curve(vm, euler_keys);
     set_prop(vm, track, "PosTrack", pos_val);
     set_prop(vm, track, "EulerTrack", euler_val);
     set_prop(vm, track, "MoveFrame", Value::Byte(frame));
@@ -1654,6 +1789,7 @@ fn move_track_inst_composes_relative_world_winding_base_and_rebaseline() {
         frame: MoveFrame::RelativeToInitial,
         rot_mode: RotMode::Keyframed,
         disable_movement: false,
+        use_quat_interpolation: false,
     };
 
     // Actor starts at (10, 20, 30) facing +Y (yaw 16384 = 90 deg).
@@ -1686,6 +1822,7 @@ fn move_track_inst_composes_relative_world_winding_base_and_rebaseline() {
         frame: MoveFrame::World,
         rot_mode: RotMode::Keyframed,
         disable_movement: false,
+        use_quat_interpolation: false,
     };
     let w_inst = winding_track.init_inst(0.0, [99.0, 99.0, 99.0], Rotator::default(), None).unwrap();
     let (w_loc, w_rot) = w_inst.eval_pose(2.0, Rotator::default(), None).unwrap();
@@ -1916,48 +2053,24 @@ fn matinee_runtime_refuses_unread_track_features_without_partial_writes() {
         assert!(!rt.op_state(op).unwrap().active);
     };
 
-    // 1. Unread track class (`InterpTrackFloatProp`).
+    // 1. Unread track class (`InterpTrackFaceFX`).
     {
         let (mut world, _, pawn) = tick1_world(ParityMode::Off, "PHYS_Interpolating", false, 0);
-        let cls = world.vm.find_class("Engine.InterpTrackFloatProp").unwrap();
-        let bad_track = world.vm.space.alloc(cls, "FloatTrack_0", None, Origin::Runtime).unwrap();
+        let cls = world.vm.find_class("Engine.InterpTrackFaceFX").unwrap();
+        let bad_track = world.vm.space.alloc(cls, "FaceFXTrack_0", None, Origin::Runtime).unwrap();
         let op = make_matinee_op(&mut world.vm, pawn, "G", vec![bad_track], 1.0, &["Completed", "Reversed"]);
-        assert_refused_write_free(&mut world, op, pawn, "InterpTrackFloatProp");
+        assert_refused_write_free(&mut world, op, pawn, "InterpTrackFaceFX");
     }
 
-    // 2. Quaternion `InterpTrackMove`.
+    // 2. Unread `RotMode = IMR_LookAtGroup` (`1`) on `InterpTrackMove`.
     {
         let (mut world, _, pawn) = tick1_world(ParityMode::Off, "PHYS_Interpolating", false, 0);
-        let q_track = make_move_track(&mut world.vm, &[(0.0, [0.0; 3])], &[(0.0, [0.0; 3])], 0, 0, true);
-        let op = make_matinee_op(&mut world.vm, pawn, "G", vec![q_track], 1.0, &["Completed", "Reversed"]);
-        assert_refused_write_free(&mut world, op, pawn, "quaternion interpolation");
+        let look_track = make_move_track(&mut world.vm, &[(0.0, [0.0; 3])], &[(0.0, [0.0; 3])], 0, 1, false);
+        let op = make_matinee_op(&mut world.vm, pawn, "G", vec![look_track], 1.0, &["Completed", "Reversed"]);
+        assert_refused_write_free(&mut world, op, pawn, "IMR_LookAtGroup");
     }
 
-    // 3. `InterpGroupDirector`.
-    {
-        let (mut world, _, pawn) = tick1_world(ParityMode::Off, "PHYS_Interpolating", false, 0);
-        let dir_cls = world.vm.find_class("Engine.InterpGroupDirector").unwrap();
-        let dir_group = world.vm.space.alloc(dir_cls, "DirGroup", None, Origin::Runtime).unwrap();
-        let data_cls = world.vm.find_class("Engine.InterpData").unwrap();
-        let data = world.vm.space.alloc(data_cls, "InterpData_Dir", None, Origin::Runtime).unwrap();
-        set_prop(&mut world.vm, data, "InterpLength", Value::Float(1.0));
-        set_prop(&mut world.vm, data, "InterpGroups", Value::array(vec![Value::Object(Some(dir_group))]));
-        let op_cls = world.vm.find_class("Engine.SeqAct_Interp").unwrap();
-        let op = world.vm.space.alloc(op_cls, "SeqAct_Dir", None, Origin::Runtime).unwrap();
-        set_prop(&mut world.vm, op, "PlayRate", Value::Float(1.0));
-        let link_ty = world.vm.space.classes.struct_by_path("Engine.Object.SeqVarLink").unwrap();
-        let layout = world.vm.space.classes.struct_layout(link_ty).unwrap();
-        let Value::Struct(zero) = layout.zero().clone() else { panic!() };
-        let mut fields = zero.fields.clone();
-        let (e_d, _) = layout.field(world.vm.space.names.find("LinkDesc").unwrap()).unwrap();
-        let (e_v, _) = layout.field(world.vm.space.names.find("LinkedVariables").unwrap()).unwrap();
-        fields[usize::try_from(e_d).unwrap()] = Value::Str("Data".into());
-        fields[usize::try_from(e_v).unwrap()] = Value::array(vec![Value::Object(Some(data))]);
-        set_prop(&mut world.vm, op, "VariableLinks", Value::array(vec![Value::structure(link_ty, fields)]));
-        assert_refused_write_free(&mut world, op, pawn, "InterpGroupDirector");
-    }
-
-    // 4. `bIsSkipped = true` and negative `PlayRate`.
+    // 3. `bIsSkipped = true` and negative `PlayRate`.
     {
         let (mut world, _, pawn) = tick1_world(ParityMode::Off, "PHYS_Interpolating", false, 0);
         let move_t = make_move_track(&mut world.vm, &[(0.0, [0.0; 3])], &[(0.0, [0.0; 3])], 0, 0, false);
@@ -1969,7 +2082,7 @@ fn matinee_runtime_refuses_unread_track_features_without_partial_writes() {
         assert_refused_write_free(&mut world, op, pawn, "negative PlayRate");
     }
 
-    // 5. Actor with live `Attached` entry on active `MoveTrack`.
+    // 4. Actor with live `Attached` entry on active `MoveTrack`.
     {
         let (mut world, _, pawn) = tick1_world(ParityMode::Off, "PHYS_Interpolating", false, 0);
         let wi = world.actors().borrow().world_info().unwrap();
@@ -1980,34 +2093,56 @@ fn matinee_runtime_refuses_unread_track_features_without_partial_writes() {
     }
 }
 
-/// `PHYS_Rotating` has no own-words reading in `NATIVE_ENGINE_CORE.md`: under rule R3 it stays strictly
-/// `NotYet::not_read` for both `bRotateToDesired = false` and `true`, in both `Off` and `Reference`, leaving
-/// `Rotation` untouched.
+/// `PHYS_Rotating` in `ParityMode::Off` executes `Actor.performPhysics` / `Actor.physicsRotation` on non-`Pawn`
+/// actors (`NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` §2, UNVERIFIED in game), while `ParityMode::Reference` keeps
+/// the strict write-free `NotYet::not_read` refusal (rule R3).
 #[test]
-fn phys_rotating_stays_strictly_not_yet_for_both_rotate_to_desired_values() {
+fn phys_rotating_runs_in_off_for_interp_actor_and_stays_not_yet_in_reference() {
     use matinee::MatineeRuntime;
     use ow_core::notyet::Missing;
 
-    for parity in [ParityMode::Off, ParityMode::Reference] {
-        for rotate_to_desired in [false, true] {
-            let (mut world, _, pawn) = tick1_world(parity, "PHYS_Rotating", rotate_to_desired, 1820);
-            set_pose(&mut world.vm, pawn, [1.0, 2.0, 3.0], Rotator::new(0, 4096, 0));
-            let rt = Rc::new(RefCell::new(MatineeRuntime::default()));
-            install_physics_with_matinee(&mut world, MatineeBindings::default(), rt).unwrap();
-            let err = world.tick(0.25).unwrap_err();
-            let WorldError::Vm(VmError::NotYet(ny)) = err else {
-                panic!("expected NotYet for PHYS_Rotating ({parity:?}, bRotateToDesired={rotate_to_desired}), got {err:?}");
-            };
-            assert!(matches!(ny.missing, Missing::NotRead), "{ny}");
-            assert_eq!(ny.record, ENGINE_RECORD);
-            assert!(ny.what.contains("the rotating physics"), "{ny}");
-            assert_eq!(
-                transform(&world.vm.space, pawn).unwrap().1,
-                Rotator::new(0, 4096, 0),
-                "Rotation must remain untouched on NotYet refusal"
-            );
-        }
+    // 1. ParityMode::Reference invariance: refuses write-free with NotRead for both bRotateToDesired values.
+    for rotate_to_desired in [false, true] {
+        let (mut world, _, pawn) = tick1_world(ParityMode::Reference, "PHYS_Rotating", rotate_to_desired, 1820);
+        set_pose(&mut world.vm, pawn, [1.0, 2.0, 3.0], Rotator::new(0, 4096, 0));
+        let rt = Rc::new(RefCell::new(MatineeRuntime::default()));
+        install_physics_with_matinee(&mut world, MatineeBindings::default(), rt).unwrap();
+        let err = world.tick(0.25).unwrap_err();
+        let WorldError::Vm(VmError::NotYet(ny)) = err else {
+            panic!("expected NotYet for PHYS_Rotating in Reference, got {err:?}");
+        };
+        assert!(matches!(ny.missing, Missing::NotRead), "{ny}");
+        assert_eq!(ny.record, ENGINE_RECORD);
+        assert!(ny.what.contains("the rotating physics"), "{ny}");
+        assert_eq!(transform(&world.vm.space, pawn).unwrap().1, Rotator::new(0, 4096, 0));
     }
+
+    // 2. ParityMode::Off: InterpActor rotates unmasked via run_physics_step_with_matinee, and controller-less
+    //    PHYS_Walking Pawn zeroes velocity and ticks cleanly.
+    let (mut world, _, pawn) = tick1_world(ParityMode::Off, "PHYS_Walking", false, 0);
+    let interp_cls = world.vm.find_class("Engine.InterpActor").unwrap();
+    let rotor = world.vm.space.alloc(interp_cls, "InterpActor_0", None, Origin::Runtime).unwrap();
+    let wi = world.actors().borrow().world_info().unwrap();
+    set_prop(&mut world.vm, rotor, "WorldInfo", Value::Object(Some(wi)));
+    set_prop(&mut world.vm, rotor, "Role", Value::Byte(3));
+    set_prop(&mut world.vm, rotor, "Physics", Value::Byte(3)); // PHYS_Rotating in engine_tick1 enum
+    set_prop(&mut world.vm, rotor, "bMovable", Value::Bool(true));
+    set_pose(&mut world.vm, rotor, [0.0; 3], Rotator::new(0, 65500, 0));
+    {
+        let rot_val = read(&world.vm.space, rotor, "RotationRate").unwrap();
+        let s = rot_val.as_struct().unwrap();
+        let layout = world.vm.space.classes.struct_layout(s.ty).unwrap();
+        let mut fields = s.fields.clone();
+        let (yi, _) = layout.field(world.vm.space.names.find("Yaw").unwrap()).unwrap();
+        fields[usize::try_from(yi).unwrap()] = Value::Int(1820);
+        set_prop(&mut world.vm, rotor, "RotationRate", Value::Struct(Rc::new(StructValue { ty: s.ty, fields })));
+    }
+    world.actors().borrow_mut().place(rotor).unwrap();
+    let rt = Rc::new(RefCell::new(MatineeRuntime::default()));
+    install_physics_with_matinee(&mut world, MatineeBindings::default(), rt).unwrap();
+    world.tick(0.25).unwrap();
+    assert_eq!(transform(&world.vm.space, rotor).unwrap().1, Rotator::new(0, 65955, 0));
+    let _ = pawn;
 }
 
 /// Full Off-mode map bring-up (`bring_up_play_world`) and local-player spawn expose the spawned controller and
@@ -2141,10 +2276,12 @@ fn parity_mode_reference_stays_invariant_for_bringup_packs_and_matinee_runtime()
     assert!(matches!(bound_ref.missing, Missing::LayerAbsent(_)), "{bound_ref}");
 }
 
-/// Review r1 finding 1: an `InterpGroupDirector` export whose class was not yet loaded before `activate()` must still
-/// be caught as `NotYet::not_read` after `ensure_loaded` loads it inside the group loop (never silently bypassed).
+/// Review r1 finding 1 (updated for `H-WORLD-TICK2`): an unloaded `InterpGroupDirector` export loads cleanly and
+/// binds zero director groups when no `PlayerController` is present (§5.7), while an unloaded unread track class
+/// (`InterpTrackFaceFX`) whose class was not yet loaded before `activate()` is still caught as `NotYet::not_read`
+/// after `ensure_loaded`.
 #[test]
-fn unloaded_director_group_export_is_refused_after_lazy_load() {
+fn unloaded_director_group_loads_cleanly_and_unloaded_unread_track_is_refused() {
     use matinee::{Input, MatineeRuntime, Start};
     use ow_core::notyet::Missing;
 
@@ -2156,12 +2293,19 @@ fn unloaded_director_group_export_is_refused_after_lazy_load() {
     let _ = std::fs::remove_dir_all(&dir);
     let eng = engine_tick1();
 
-    // Package with SeqAct_Interp (1) -> InterpData (2) -> unloaded InterpGroupDirector (3).
+    // Package with SeqAct_Interp (1) -> InterpData (2) -> unloaded InterpGroupDirector (3),
+    // and SeqAct_Interp (4) -> InterpData (5) -> InterpGroup (6) -> unloaded InterpTrackFaceFX (7).
     let mut p = PackageBuilder::new_empty();
     p.names(["None"]);
     let engine = p.add_import("Core", "Package", 0, "Engine");
     let cls = |p: &mut PackageBuilder, name: &str| p.add_import("Core", "Class", engine, name);
-    let (interp_c, data_c, dir_c) = (cls(&mut p, "SeqAct_Interp"), cls(&mut p, "InterpData"), cls(&mut p, "InterpGroupDirector"));
+    let (interp_c, data_c, dir_c, grp_c, ffx_c) = (
+        cls(&mut p, "SeqAct_Interp"),
+        cls(&mut p, "InterpData"),
+        cls(&mut p, "InterpGroupDirector"),
+        cls(&mut p, "InterpGroup"),
+        cls(&mut p, "InterpTrackFaceFX"),
+    );
     let add = |p: &mut PackageBuilder, class: i32, name: &str, tags: Vec<Vec<u8>>| {
         let mut body = vec![0u8; 4];
         for t in tags {
@@ -2180,26 +2324,272 @@ fn unloaded_director_group_export_is_refused_after_lazy_load() {
     let groups = p.array_tag("InterpGroups", 1, &ints(&[3]));
     assert_eq!(add(&mut p, data_c, "InterpData_0", vec![interp_len, groups]), 2);
     assert_eq!(add(&mut p, dir_c, "InterpGroupDirector_0", Vec::new()), 3);
+
+    let mut link2 = p.str_tag("LinkDesc", "Data");
+    link2.extend(p.array_tag("LinkedVariables", 1, &ints(&[5])));
+    link2.extend_from_slice(&p.none());
+    let links2 = p.array_tag("VariableLinks", 1, &link2);
+    let play_rate2 = p.float_tag("PlayRate", 1.0);
+    assert_eq!(add(&mut p, interp_c, "SeqAct_Interp_1", vec![links2, play_rate2]), 4);
+    let interp_len2 = p.float_tag("InterpLength", 1.0);
+    let groups2 = p.array_tag("InterpGroups", 1, &ints(&[6]));
+    assert_eq!(add(&mut p, data_c, "InterpData_1", vec![interp_len2, groups2]), 5);
+    let tracks2 = p.array_tag("InterpTracks", 1, &ints(&[7]));
+    assert_eq!(add(&mut p, grp_c, "InterpGroup_0", vec![tracks2]), 6);
+    assert_eq!(add(&mut p, ffx_c, "InterpTrackFaceFX_0", Vec::new()), 7);
     let map_bytes = p.build();
 
     let files: [(&str, &[u8]); 2] = [("Engine.upk", &eng), ("DirTest_P.upk", &map_bytes)];
     let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
     let pkg = vm.defs.code_mut().1.load(&PackageName::parse("DirTest_P").unwrap()).unwrap();
-    let op = vm.defs.resolve_ref(&mut vm.space, pkg, 1).unwrap().unwrap();
-    // Crucial precondition: InterpGroupDirector is NOT in `vm.space.classes` before `activate`.
-    assert!(
-        vm.space.classes.by_path(matinee::DIRECTOR_GROUP_CLASS).is_none(),
-        "InterpGroupDirector must not be loaded before activate"
+    let op_dir = vm.defs.resolve_ref(&mut vm.space, pkg, 1).unwrap().unwrap();
+    let op_ffx = vm.defs.resolve_ref(&mut vm.space, pkg, 4).unwrap().unwrap();
+    assert!(vm.space.classes.by_path("Engine.InterpTrackFaceFX").is_none());
+
+    let mut rt = MatineeRuntime::default();
+    rt.register_op(op_dir, Start::AtLoad(vec!["Engine.SeqEvent_LevelLoaded".into()]), 0);
+    rt.register_op(op_ffx, Start::AtLoad(vec!["Engine.SeqEvent_LevelLoaded".into()]), 0);
+    // Director group with 0 local PlayerControllers succeeds cleanly with 0 bound groups.
+    rt.activate(&mut vm, op_dir, Input::Play).unwrap();
+    assert!(rt.op_state(op_dir).unwrap().groups.is_empty());
+    // Unloaded unread track class (`InterpTrackFaceFX`) still refuses with NotRead.
+    let err = rt.activate(&mut vm, op_ffx, Input::Play).unwrap_err();
+    let _ = std::fs::remove_dir_all(&dir);
+    let VmError::NotYet(ny) = err else { panic!("expected NotYet for InterpTrackFaceFX, got {err:?}") };
+    assert!(matches!(ny.missing, Missing::NotRead), "{ny}");
+    assert!(ny.what.contains("InterpTrackFaceFX"), "{ny}");
+}
+
+/// Sanctuary `AtLoad` Matinee tracks (§5.1–§5.8): `Visibility`, `Toggle` (`OnInterpToggle` + presentation classes),
+/// `FloatProp` / `VectorProp` / `ColorProp` (actor + owned component + restore on inactive gate), pure presentation
+/// tracks (`FloatMaterialParam`, `VectorMaterialParam`, `AkEvent`, ambient `AnimControl`, and `bEnableRootMotion`
+/// `LayerAbsent`), `InterpGroupDirector` + `InterpTrackDirector`, and `InterpTrackMove.bUseQuatInterpolation`.
+#[test]
+fn sanctuary_at_load_matinee_tracks_and_director_group_runtime() {
+    use matinee::{Input, MatineeRuntime, Start};
+    use ow_core::notyet::Missing;
+    use ow_vm::api::NativeCall;
+
+    let (mut world, _, actor) = tick1_world(ParityMode::Off, "PHYS_Interpolating", false, 0);
+    let wi = world.actors().borrow().world_info().unwrap();
+    let comp_cls = world.vm.find_class("Engine.ToyComponent").unwrap();
+    let comp = world.vm.space.alloc(comp_cls, "ToyComp_0", Some(actor), Origin::Runtime).unwrap();
+    set_prop(&mut world.vm, actor, "Components", Value::array(vec![Value::Object(Some(comp))]));
+    set_prop(&mut world.vm, actor, "DrawScale", Value::Float(1.0));
+    set_prop(&mut world.vm, comp, "CompFloat", Value::Float(2.0));
+
+    // Bind native hooks to observe OnInterpToggle, NotifyDirectorControl, and SetViewTarget.
+    let toggles: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let toggles_cb = Rc::clone(&toggles);
+    world
+        .vm
+        .register_native(
+            "Actor.OnInterpToggle(bool)",
+            Rc::new(move |c: &mut NativeCall<'_>| {
+                if let Value::Bool(b) = c.arg(0)? {
+                    toggles_cb.borrow_mut().push(*b);
+                }
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+    let director_notifies: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let dir_cb = Rc::clone(&director_notifies);
+    world
+        .vm
+        .register_native(
+            "PlayerController.NotifyDirectorControl(bool,object)",
+            Rc::new(move |c: &mut NativeCall<'_>| {
+                if let Value::Bool(b) = c.arg(0)? {
+                    dir_cb.borrow_mut().push(*b);
+                }
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+    let view_targets: Rc<RefCell<Vec<ObjRef>>> = Rc::new(RefCell::new(Vec::new()));
+    let vt_cb = Rc::clone(&view_targets);
+    world
+        .vm
+        .register_native(
+            "PlayerController.SetViewTarget(object)",
+            Rc::new(move |c: &mut NativeCall<'_>| {
+                if let Value::Object(Some(target)) = c.arg(0)? {
+                    vt_cb.borrow_mut().push(*target);
+                }
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+
+    // 1. Visibility track: Hide at 0.25, Show at 0.75.
+    let vis_cls = world.vm.find_class("Engine.InterpTrackVisibility").unwrap();
+    let vis_t = world.vm.space.alloc(vis_cls, "Vis_0", None, Origin::Runtime).unwrap();
+    set_prop(&mut world.vm, vis_t, "bFireEventsWhenForwards", Value::Bool(true));
+    set_prop(&mut world.vm, vis_t, "bFireEventsWhenBackwards", Value::Bool(true));
+    let vis_key_ty = world.vm.space.classes.struct_by_path("Engine.Object.VisibilityTrackKey").unwrap();
+    let mk_vis = |vm: &Vm, time: f32, action: u8| {
+        let layout = vm.space.classes.struct_layout(vis_key_ty).unwrap();
+        let Value::Struct(z) = layout.zero().clone() else { panic!() };
+        let mut f = z.fields.clone();
+        f[usize::try_from(layout.field(vm.space.names.find("Time").unwrap()).unwrap().0).unwrap()] = Value::Float(time);
+        f[usize::try_from(layout.field(vm.space.names.find("Action").unwrap()).unwrap().0).unwrap()] = Value::Byte(action);
+        Value::structure(vis_key_ty, f)
+    };
+    let vk0 = mk_vis(&world.vm, 0.25, 0); // EVTA_Hide
+    let vk1 = mk_vis(&world.vm, 0.75, 1); // EVTA_Show
+    set_prop(&mut world.vm, vis_t, "VisibilityTrack", Value::array(vec![vk0, vk1]));
+
+    // 2. Toggle track: On at 0.25, Off at 0.75.
+    let tog_cls = world.vm.find_class("Engine.InterpTrackToggle").unwrap();
+    let tog_t = world.vm.space.alloc(tog_cls, "Tog_0", None, Origin::Runtime).unwrap();
+    set_prop(&mut world.vm, tog_t, "bFireEventsWhenForwards", Value::Bool(true));
+    let tog_key_ty = world.vm.space.classes.struct_by_path("Engine.Object.ToggleTrackKey").unwrap();
+    let mk_tog = |vm: &Vm, time: f32, action: u8| {
+        let layout = vm.space.classes.struct_layout(tog_key_ty).unwrap();
+        let Value::Struct(z) = layout.zero().clone() else { panic!() };
+        let mut f = z.fields.clone();
+        f[usize::try_from(layout.field(vm.space.names.find("Time").unwrap()).unwrap().0).unwrap()] = Value::Float(time);
+        f[usize::try_from(layout.field(vm.space.names.find("ToggleAction").unwrap()).unwrap().0).unwrap()] = Value::Byte(action);
+        Value::structure(tog_key_ty, f)
+    };
+    let tk0 = mk_tog(&world.vm, 0.25, 1); // ETTA_On
+    let tk1 = mk_tog(&world.vm, 0.75, 0); // ETTA_Off
+    set_prop(&mut world.vm, tog_t, "ToggleTrack", Value::array(vec![tk0, tk1]));
+
+    // 3. FloatProp targeting owned component property `CompFloat` (linear 2.0 -> 10.0 over 1.0s).
+    let fp_cls = world.vm.find_class("Engine.InterpTrackFloatProp").unwrap();
+    let fp_t = world.vm.space.alloc(fp_cls, "FloatProp_0", None, Origin::Runtime).unwrap();
+    let comp_float_name = world.vm.space.names.intern("CompFloat");
+    set_prop(&mut world.vm, fp_t, "PropertyName", Value::Name(comp_float_name));
+    let fpt_ty = world.vm.space.classes.struct_by_path("Engine.Object.InterpCurvePointFloat").unwrap();
+    let fcv_ty = world.vm.space.classes.struct_by_path("Engine.Object.InterpCurveFloat").unwrap();
+    let mk_fpt = |vm: &Vm, t: f32, v: f32| {
+        let l = vm.space.classes.struct_layout(fpt_ty).unwrap();
+        let Value::Struct(z) = l.zero().clone() else { panic!() };
+        let mut f = z.fields.clone();
+        f[usize::try_from(l.field(vm.space.names.find("InVal").unwrap()).unwrap().0).unwrap()] = Value::Float(t);
+        f[usize::try_from(l.field(vm.space.names.find("OutVal").unwrap()).unwrap().0).unwrap()] = Value::Float(v);
+        Value::structure(fpt_ty, f)
+    };
+    let fpts = Value::array(vec![mk_fpt(&world.vm, 0.0, 2.0), mk_fpt(&world.vm, 1.0, 10.0)]);
+    {
+        let l = world.vm.space.classes.struct_layout(fcv_ty).unwrap();
+        let Value::Struct(z) = l.zero().clone() else { panic!() };
+        let mut f = z.fields.clone();
+        f[usize::try_from(l.field(world.vm.space.names.find("Points").unwrap()).unwrap().0).unwrap()] = fpts;
+        set_prop(&mut world.vm, fp_t, "FloatTrack", Value::structure(fcv_ty, f));
+    }
+
+    // 4. VectorProp targeting actor `OffsetVec` & ColorProp targeting actor `TintColor`.
+    let vp_cls = world.vm.find_class("Engine.InterpTrackVectorProp").unwrap();
+    let vp_t = world.vm.space.alloc(vp_cls, "VecProp_0", None, Origin::Runtime).unwrap();
+    let off_name = world.vm.space.names.intern("OffsetVec");
+    set_prop(&mut world.vm, vp_t, "PropertyName", Value::Name(off_name));
+    let vcurve = make_vec_curve(&world.vm, &[(0.0, [0.0, 0.0, 0.0]), (1.0, [10.0, 20.0, 30.0])]);
+    set_prop(&mut world.vm, vp_t, "VectorTrack", vcurve);
+
+    let cp_cls = world.vm.find_class("Engine.InterpTrackColorProp").unwrap();
+    let cp_t = world.vm.space.alloc(cp_cls, "ColProp_0", None, Origin::Runtime).unwrap();
+    let tint_name = world.vm.space.names.intern("TintColor");
+    set_prop(&mut world.vm, cp_t, "PropertyName", Value::Name(tint_name));
+    let ccurve = make_vec_curve(&world.vm, &[(0.0, [1.0, 0.5, 0.0]), (1.0, [1.0, 0.5, 0.0])]);
+    set_prop(&mut world.vm, cp_t, "VectorTrack", ccurve);
+
+    let alloc_cls = |vm: &mut Vm, path: &str, name: &str| -> ObjRef {
+        let c = vm.find_class(path).unwrap();
+        vm.space.alloc(c, name, None, Origin::Runtime).unwrap()
+    };
+    // 5. Quaternion MoveTrack (350 deg -> 10 deg across 1.0s) + 4 pure presentation tracks.
+    let q_move = make_move_track(&mut world.vm, &[(0.0, [0.0; 3]), (1.0, [0.0; 3])], &[(0.0, [0.0, 0.0, 350.0]), (1.0, [0.0, 0.0, 10.0])], 0, 0, true);
+    let fmp_t = alloc_cls(&mut world.vm, "Engine.InterpTrackFloatMaterialParam", "FMP_0");
+    let vmp_t = alloc_cls(&mut world.vm, "Engine.InterpTrackVectorMaterialParam", "VMP_0");
+    let ak_t = alloc_cls(&mut world.vm, "Engine.InterpTrackAkEvent", "Ak_0");
+    let anim_t = alloc_cls(&mut world.vm, "Engine.InterpTrackAnimControl", "Anim_0");
+
+    // 6. Director group + track cutting to group "G" at t=0.1, with a live local PlayerController.
+    let pc = alloc_cls(&mut world.vm, "Engine.PlayerController", "PC_0");
+    set_prop(&mut world.vm, pc, "Role", Value::Byte(3));
+    set_prop(&mut world.vm, pc, "ViewTarget", Value::Object(Some(pc)));
+    world.actors().borrow_mut().place(pc).unwrap();
+    world.actors().borrow_mut().add_local_player(pc).unwrap();
+
+    let dir_t = alloc_cls(&mut world.vm, "Engine.InterpTrackDirector", "Dir_0");
+    let cut_ty = world.vm.space.classes.struct_by_path("Engine.Object.DirectorTrackCut").unwrap();
+    let cut_val = {
+        let l = world.vm.space.classes.struct_layout(cut_ty).unwrap();
+        let Value::Struct(z) = l.zero().clone() else { panic!() };
+        let mut f = z.fields.clone();
+        let g_name = world.vm.space.names.intern("G");
+        f[usize::try_from(l.field(world.vm.space.names.find("Time").unwrap()).unwrap().0).unwrap()] = Value::Float(0.1);
+        f[usize::try_from(l.field(world.vm.space.names.find("TargetCamGroup").unwrap()).unwrap().0).unwrap()] = Value::Name(g_name);
+        Value::structure(cut_ty, f)
+    };
+    set_prop(&mut world.vm, dir_t, "CutTrack", Value::array(vec![cut_val]));
+
+    let dir_grp = alloc_cls(&mut world.vm, "Engine.InterpGroupDirector", "DirGroup");
+    let dir_name = world.vm.space.names.intern("DirGroup");
+    set_prop(&mut world.vm, dir_grp, "GroupName", Value::Name(dir_name));
+    set_prop(&mut world.vm, dir_grp, "InterpTracks", Value::array(vec![Value::Object(Some(dir_t))]));
+
+    let op = make_matinee_op(
+        &mut world.vm,
+        actor,
+        "G",
+        vec![vis_t, tog_t, fp_t, vp_t, cp_t, q_move, fmp_t, vmp_t, ak_t, anim_t],
+        1.0,
+        &["Completed", "Reversed"],
     );
+    // Append the director group to op's InterpData.InterpGroups.
+    let Value::Array(links) = read(&world.vm.space, op, "VariableLinks").unwrap() else { panic!() };
+    let Value::Array(vars) = field(&world.vm.space, &links[0], "LinkedVariables").unwrap() else { panic!() };
+    let Value::Object(Some(data)) = vars[0] else { panic!() };
+    let Value::Array(grps) = read(&world.vm.space, data, "InterpGroups").unwrap() else { panic!() };
+    let mut grps = (*grps).clone();
+    grps.push(Value::Object(Some(dir_grp)));
+    set_prop(&mut world.vm, data, "InterpGroups", Value::array(grps));
 
     let mut rt = MatineeRuntime::default();
     rt.register_op(op, Start::AtLoad(vec!["Engine.SeqEvent_LevelLoaded".into()]), 0);
-    let err = rt.activate(&mut vm, op, Input::Play).unwrap_err();
-    let _ = std::fs::remove_dir_all(&dir);
-    let VmError::NotYet(ny) = err else { panic!("expected NotYet for InterpGroupDirector, got {err:?}") };
-    assert!(matches!(ny.missing, Missing::NotRead), "{ny}");
-    assert!(ny.what.contains("InterpGroupDirector"), "{ny}");
+    rt.activate(&mut world.vm, op, Input::Play).unwrap();
+    assert_eq!(rt.op_state(op).unwrap().presentation_tracks.len(), 4);
+
+    // Tick to t = 0.5: Hide fired, Toggle On fired, CompFloat = 6.0, OffsetVec = (5, 10, 15), TintColor = (255, 186, 0, 255),
+    // quaternion slerp yaw ~0, Director cut to `actor`.
+    rt.tick(&mut world.vm, 0.5).unwrap();
+    assert_eq!(read(&world.vm.space, actor, "bHidden"), Some(Value::Bool(true)));
+    assert_eq!(read(&world.vm.space, actor, "bNetDirty"), Some(Value::Bool(true)));
+    assert_eq!(*toggles.borrow(), vec![true]);
+    assert_eq!(read(&world.vm.space, comp, "CompFloat"), Some(Value::Float(6.0)));
+    assert_eq!(vector_of(&world.vm.space, &read(&world.vm.space, actor, "OffsetVec").unwrap()), Some([5.0, 10.0, 15.0]));
+    let tint = read(&world.vm.space, actor, "TintColor").unwrap();
+    let ch = |name: &str| match field(&world.vm.space, &tint, name) {
+        Some(Value::Byte(b)) => *b,
+        other => panic!("{name}: {other:?}"),
+    };
+    assert_eq!((ch("R"), ch("G"), ch("B"), ch("A")), (255, 186, 0, 255));
+    assert!(transform(&world.vm.space, actor).unwrap().1.yaw.abs() <= 2);
+    assert_eq!(*director_notifies.borrow(), vec![true]);
+    assert_eq!(*view_targets.borrow(), vec![actor]);
+
+    // Tick past end (t = 1.0) and one more tick to trigger Deactivated -> Show + Toggle Off + Director restore!
+    rt.tick(&mut world.vm, 0.6).unwrap();
+    assert_eq!(read(&world.vm.space, actor, "bHidden"), Some(Value::Bool(false)));
+    assert_eq!(*toggles.borrow(), vec![true, false]);
+    rt.tick(&mut world.vm, 0.1).unwrap();
+    assert_eq!(*director_notifies.borrow(), vec![true, false]);
+    assert_eq!(*view_targets.borrow(), vec![actor, actor, pc]);
+
+    // 7. AnimControl with bEnableRootMotion == true refuses write-free with LayerAbsent.
+    let anim_rm = alloc_cls(&mut world.vm, "Engine.InterpTrackAnimControl", "AnimRM_0");
+    set_prop(&mut world.vm, anim_rm, "bEnableRootMotion", Value::Bool(true));
+    let op_rm = make_matinee_op(&mut world.vm, actor, "G", vec![anim_rm], 1.0, &["Completed", "Reversed"]);
+    let mut rt_rm = MatineeRuntime::default();
+    rt_rm.register_op(op_rm, Start::StartupUnknown { touch: false }, 0);
+    let err_rm = rt_rm.activate(&mut world.vm, op_rm, Input::Play).unwrap_err();
+    assert!(matches!(err_rm, VmError::NotYet(ref n) if matches!(n.missing, Missing::LayerAbsent(_))), "{err_rm:?}");
+    let _ = wi;
 }
 
 /// Review r1 finding 2: `load_input_of` and `MatineeRuntime::from_graph` only pick `InputLinkIdx` from edges whose

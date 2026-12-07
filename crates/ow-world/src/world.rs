@@ -407,11 +407,18 @@ impl World {
                 )?;
             }
         }
+        let mut ticked = ow_core::FixedHashSet::default();
         let mut index = 0u8;
         while let Some(group) = TickGroup::from_index(index) {
             for &(actor, g) in &plan {
-                if g == group.index() && !is_destroyed(&self.vm.space, actor)? {
-                    self.tick_actor(actor, step.dt)?;
+                if g == group.index() && !ticked.contains(&actor) && !is_destroyed(&self.vm.space, actor)? {
+                    if self.vm.parity == ParityMode::Off {
+                        self.pre_tick_base_if_needed(actor, g, step.dt, &mut ticked)?;
+                    }
+                    if !ticked.contains(&actor) && !is_destroyed(&self.vm.space, actor)? {
+                        ticked.insert(actor);
+                        self.tick_actor(actor, step.dt)?;
+                    }
                 }
             }
             index += 1;
@@ -460,6 +467,145 @@ impl World {
             )
             .into()),
         }
+    }
+
+    /// `Pawn.Tick` pre-tick base ordering (`NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` section 3, `ParityMode::Off`,
+    /// UNVERIFIED): when a pawn has `bNeedsBaseTickedFirst == true` and shares `TickGroup` with an unticked,
+    /// non-static, tick-enabled `Base`, tick `Base` before the pawn.
+    fn pre_tick_base_if_needed(
+        &mut self,
+        actor: ObjRef,
+        group: u8,
+        dt: f32,
+        ticked: &mut ow_core::FixedHashSet<ObjRef>,
+    ) -> Result<(), WorldError> {
+        let mut chain = Vec::new();
+        let mut cur = actor;
+        for _ in 0..64 {
+            let needs = match self.read_opt_scalar_bool(cur, "bNeedsBaseTickedFirst")? {
+                Some(b) => b,
+                None => false,
+            };
+            if !needs {
+                break;
+            }
+            let base = self.read_opt_scalar_object(cur, "Base")?;
+            let Some(b) = base else { break };
+            if b == cur || ticked.contains(&b) || chain.contains(&b) || is_destroyed(&self.vm.space, b)? {
+                break;
+            }
+            self.require_resident(b, "Pawn.Tick Base")?;
+            let b_static = self.read_opt_scalar_bool(b, "bStatic")?.unwrap_or(false);
+            let b_disabled = self.read_opt_scalar_bool(b, "bTickIsDisabled")?.unwrap_or(false);
+            if b_static || b_disabled || byte(&self.vm.space, b, "TickGroup")? != group {
+                break;
+            }
+            chain.push(b);
+            cur = b;
+        }
+        // Tick deepest unticked base first.
+        for b in chain.into_iter().rev() {
+            if !ticked.contains(&b) && !is_destroyed(&self.vm.space, b)? {
+                ticked.insert(b);
+                self.tick_actor(b, dt)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn require_resident(&self, o: ObjRef, label: &str) -> Result<(), WorldError> {
+        let x = self.vm.space.heap.get(o).map_err(VmError::from)?;
+        let undefined = self.vm.space.classes.get_layout(x.class).is_none_or(|l| !l.is_defined());
+        let short = self
+            .vm
+            .space
+            .classes
+            .get_layout(x.class)
+            .is_some_and(|l| x.slots.len() < l.slot_count() as usize);
+        if undefined || self.vm.defs.is_unloaded(&self.vm.space, o) || self.vm.defs.is_failed(&self.vm.space, o) || short {
+            return Err(NotYet::not_ported(
+                format!("World::tick: {label} is not resident (a load is a write)"),
+                physics::RECORD,
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn read_opt_scalar_bool(&self, o: ObjRef, name: &str) -> Result<Option<bool>, WorldError> {
+        let class = self.vm.space.heap.get(o).map_err(VmError::from)?.class;
+        let Some(p) = self.vm.space.prop(class, name) else {
+            return Ok(None);
+        };
+        let decl = self.vm.space.classes.decl(p).ok_or_else(|| VmError::Script {
+            function: "World::tick".into(),
+            message: format!("{name} has no declaration"),
+        })?;
+        if decl.array_dim != 1 || !matches!(decl.kind, ow_object::layout::PropKind::Bool) {
+            return Err(VmError::Script {
+                function: "World::tick".into(),
+                message: format!("{name} is not a scalar bool"),
+            }
+            .into());
+        }
+        if self.vm.defs.is_skipped_or_inherited(&self.vm.space, o, p) {
+            return Err(NotYet::not_read(
+                format!("World::tick: {}.{name} was skipped on decode (tainted default)", ow_attr::eval::class_path(&self.vm.space, o)),
+                physics::RECORD,
+            )
+            .into());
+        }
+        match self.vm.space.read(o, ow_object::ids::PropAddr::scalar(p)).map_err(VmError::from)? {
+            Value::Bool(b) => Ok(Some(*b)),
+            other => Err(VmError::Script {
+                function: "World::tick".into(),
+                message: format!("{name} holds {}, expected bool", other.kind_name()),
+            }
+            .into()),
+        }
+    }
+
+    fn read_opt_scalar_object(&self, o: ObjRef, name: &str) -> Result<Option<ObjRef>, WorldError> {
+        let class = self.vm.space.heap.get(o).map_err(VmError::from)?.class;
+        let Some(p) = self.vm.space.prop(class, name) else {
+            return Ok(None);
+        };
+        let decl = self.vm.space.classes.decl(p).ok_or_else(|| VmError::Script {
+            function: "World::tick".into(),
+            message: format!("{name} has no declaration"),
+        })?;
+        if decl.array_dim != 1 || !matches!(decl.kind, ow_object::layout::PropKind::Object { .. }) {
+            return Err(VmError::Script {
+                function: "World::tick".into(),
+                message: format!("{name} is not a scalar object"),
+            }
+            .into());
+        }
+        if self.vm.defs.is_skipped_or_inherited(&self.vm.space, o, p) {
+            return Err(NotYet::not_read(
+                format!("World::tick: {}.{name} was skipped on decode (tainted default)", ow_attr::eval::class_path(&self.vm.space, o)),
+                physics::RECORD,
+            )
+            .into());
+        }
+        match self.vm.space.read(o, ow_object::ids::PropAddr::scalar(p)).map_err(VmError::from)? {
+            Value::Object(r) => Ok(*r),
+            other => Err(VmError::Script {
+                function: "World::tick".into(),
+                message: format!("{name} holds {}, expected object", other.kind_name()),
+            }
+            .into()),
+        }
+    }
+
+    /// `Actor.TickAuthoritative` physics gate (`NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` section 3, `ParityMode::Off`,
+    /// UNVERIFIED): returns `true` when `actor.WorldInfo != None && actor.WorldInfo.bStatusMenuOnly == true`.
+    fn is_status_menu_only(&self, actor: ObjRef) -> Result<bool, WorldError> {
+        let Some(wi) = self.read_opt_scalar_object(actor, "WorldInfo")? else {
+            return Ok(false);
+        };
+        self.require_resident(wi, "Actor.WorldInfo")?;
+        Ok(self.read_opt_scalar_bool(wi, "bStatusMenuOnly")?.unwrap_or(false))
     }
 
     /// One actor's tick (module documentation, step 3).
@@ -527,14 +673,18 @@ impl World {
         if physics(space, actor)? != "PHYS_None"
             && byte(space, actor, "Role")? != ROLE_SIMULATED_PROXY
         {
-            if object(space, actor, "Base")?.is_some() {
-                return Err(NotYet::not_read(
-                    "the physics condition of an actor with a Base (whether its base is being moved by a rigid-body step)",
-                    RECORD,
-                )
-                .into());
+            if self.vm.parity != ParityMode::Off {
+                if object(space, actor, "Base")?.is_some() {
+                    return Err(NotYet::not_read(
+                        "the physics condition of an actor with a Base (whether its base is being moved by a rigid-body step)",
+                        RECORD,
+                    )
+                    .into());
+                }
+                self.physics_or_not_yet(actor, dt)?;
+            } else if !self.is_status_menu_only(actor)? {
+                self.physics_or_not_yet(actor, dt)?;
             }
-            self.physics_or_not_yet(actor, dt)?;
         }
         Ok(())
     }
@@ -693,6 +843,9 @@ impl NativePack for Pack {
             // Pawn.IsPlayerPawn() (NATIVE_BODYCOMP_RENDER_HOOKS.md section 6, UNVERIFIED; lane
             // FIX-IS-PLAYER-PAWN-AND-UNBOUND-KEYS): hook 2's pawn test as the native; keep-existing by key, Off only.
             render_hooks::register(vm)?;
+            // Controller.InitNavigationHandle and WillowMind.InitNavigationHandle (lane H-WORLD-TICK2,
+            // NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md section 1, UNVERIFIED): keep-existing by key, Off only.
+            init_nav_handle::register(vm)?;
         }
         Ok(())
     }
@@ -852,6 +1005,8 @@ pub mod actor_trace;
 pub mod set_physics;
 pub mod set_base;
 pub mod all_controllers;
+pub mod init_nav_handle;
+pub mod physics;
 pub mod proxy_natives;
 pub mod weapon_hold;
 

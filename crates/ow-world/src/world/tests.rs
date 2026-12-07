@@ -213,6 +213,8 @@ fn package() -> Vec<u8> {
         "bCollideComplex",
         // Its trace filters (lane IMPL-SPAWN-TRACE-FILTERS, NATIVE_SPAWN_PLACEMENT.md section 7).
         "bWorldGeometry",
+        // Section 3 of NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md (lane H-WORLD-TICK2).
+        "bTickIsDisabled",
     ] {
         let r = t.prop("Bool", actor, b, 0, 0);
         if b == "bCollideActors" {
@@ -362,7 +364,7 @@ fn package() -> Vec<u8> {
     ] {
         t.prop("Float", world_info, f, 0, 0);
     }
-    for b in ["bBegunPlay", "bStartup"] {
+    for b in ["bBegunPlay", "bStartup", "bStatusMenuOnly"] {
         t.prop("Bool", world_info, b, 0, 0);
     }
     t.prop("Byte", world_info, "NetMode", 0, 0);
@@ -509,6 +511,7 @@ fn package() -> Vec<u8> {
     t.prop("Object", pawn, "NextPawn", 0, actor);
     t.prop("Object", pawn, "Controller", 0, actor);
     t.prop("Struct", pawn, "Floor", 0, vector);
+    t.prop("Bool", pawn, "bNeedsBaseTickedFirst", 0, 0);
     // The kill's state (review r1 of #481, item 1): `Dying.BeginState` notes 30, standing for its dying writes.
     let dying = toy_state(&mut t, pawn, "Dying");
     void(&mut t, dying, "BeginState", &[], |_, a| note(a, &ids, 30));
@@ -2341,8 +2344,10 @@ fn each_actor_ticks_once_per_tick_and_a_spawned_one_waits_for_the_next() {
 }
 
 #[test]
-fn physics_skips_a_simulated_proxy_and_an_actor_with_a_base_is_not_yet() {
+fn physics_skips_a_simulated_proxy_and_gates_on_status_menu_only_in_off_and_base_in_reference() {
     run(|| {
+        // Off mode: Section 3 of NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md (UNVERIFIED in game):
+        // Actor.TickAuthoritative gates performPhysics on WorldInfo == None || !WorldInfo.bStatusMenuOnly, not Base.
         let mut x = fx();
         let p = x.spawn("Probe");
         let other = x.spawn("Probe");
@@ -2358,14 +2363,58 @@ fn physics_skips_a_simulated_proxy_and_an_actor_with_a_base_is_not_yet() {
             Ok(())
         }))
         .unwrap();
-        assert!(matches!(
-            missing(x.w.tick(0.1).unwrap_err()),
-            Missing::NotRead
-        ));
-        assert_eq!(*seen.borrow(), 0, "the hook is not asked for a based actor");
-        set_field(&mut x.w.vm.space, p, "Base", Value::Object(None)).unwrap();
+        // Base != None with bStatusMenuOnly == false runs physics in Off.
         x.tick(0.1);
-        assert_eq!(*seen.borrow(), 1);
+        assert_eq!(*seen.borrow(), 1, "based actor runs physics when !WorldInfo.bStatusMenuOnly");
+        // WorldInfo.bStatusMenuOnly == true skips physics cleanly.
+        let wi = x.wi;
+        set_field(&mut x.w.vm.space, wi, "bStatusMenuOnly", Value::Bool(true)).unwrap();
+        x.tick(0.1);
+        assert_eq!(*seen.borrow(), 1, "physics skipped when WorldInfo.bStatusMenuOnly == true");
+        // WorldInfo == None still runs physics.
+        set_field(&mut x.w.vm.space, p, "WorldInfo", Value::Object(None)).unwrap();
+        x.tick(0.1);
+        assert_eq!(*seen.borrow(), 2, "physics runs when actor.WorldInfo == None");
+
+        // Reference mode invariance: an actor with a Base still refuses with Missing::NotRead.
+        let mut xr = fx_in(true, ParityMode::Reference);
+        let pr = xr.spawn("Probe");
+        let other_r = xr.spawn("Probe");
+        set_field(&mut xr.w.vm.space, pr, "Physics", Value::Byte(2)).unwrap();
+        set_field(&mut xr.w.vm.space, pr, "Role", Value::Byte(3)).unwrap();
+        set_field(&mut xr.w.vm.space, pr, "Base", Value::Object(Some(other_r))).unwrap();
+        let seen_r = Rc::new(RefCell::new(0));
+        let sr2 = seen_r.clone();
+        xr.w.set_physics_step(Rc::new(move |_, _, _| {
+            *sr2.borrow_mut() += 1;
+            Ok(())
+        }))
+        .unwrap();
+        assert!(matches!(missing(xr.w.tick(0.1).unwrap_err()), Missing::NotRead));
+        assert_eq!(*seen_r.borrow(), 0, "Reference keeps the Base NotRead refusal");
+    });
+}
+
+#[test]
+fn pawn_needs_base_ticked_first_pre_ticks_base_once_in_off() {
+    run(|| {
+        let mut x = fx();
+        // Spawn pawn BEFORE its base so list order puts pawn first.
+        let pawn = x.spawn("Pawn");
+        let base = x.spawn("Probe");
+        set_field(&mut x.w.vm.space, pawn, "Base", Value::Object(Some(base))).unwrap();
+        set_field(&mut x.w.vm.space, pawn, "bNeedsBaseTickedFirst", Value::Bool(true)).unwrap();
+        set_field(&mut x.w.vm.space, pawn, "Physics", Value::Byte(1)).unwrap();
+        set_field(&mut x.w.vm.space, base, "Physics", Value::Byte(1)).unwrap();
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let o2 = order.clone();
+        x.w.set_physics_step(Rc::new(move |_, actor, _| {
+            o2.borrow_mut().push(actor);
+            Ok(())
+        }))
+        .unwrap();
+        x.tick(0.1);
+        assert_eq!(*order.borrow(), vec![base, pawn], "base must tick before pawn and only once");
     });
 }
 
