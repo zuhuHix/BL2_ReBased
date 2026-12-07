@@ -882,8 +882,18 @@ impl MaterialLibrary {
             defs.class_id(space, "Engine.MaterialInstance"),
             defs.class_id(space, "Engine.Material"),
         ) {
-            // Collect TextureParameterValues from the instance chain so named diffuse/normal params resolve too.
-            collect_instance_textures(defs, space, scene, instance, want_short, &mut temp_mat, &mut self.textures);
+            // Collect TextureParameterValues from the instance chain and Expressions from the base Material so
+            // named diffuse/normal params resolve on BSP-only / terrain-only materials too.
+            collect_chain_textures(
+                defs,
+                space,
+                scene,
+                instance,
+                base,
+                want_short,
+                &mut temp_mat,
+                &mut self.textures,
+            );
             let mut resolved_refs: ResolvedRefCache = DetMap::new();
             let mut level_paths: LevelPathCache = DetMap::new();
             let mut reader = Reader {
@@ -968,13 +978,67 @@ fn bsp_paths_from_material(
     }
 }
 
-/// Walks a `MaterialInstance` parent chain for a BSP/terrain-only material and records its `TextureParameterValues`
-/// onto `out_mat` while registering any referenced `Texture2D` holders into `extra`.
-fn collect_instance_textures(
+/// Registers one `Texture2D`/`TextureCube` object reference into `extra` (if absent from `scene.textures`) and
+/// appends a [`scene::MaterialTexture`] entry onto `out_mat`.
+#[allow(clippy::too_many_arguments)]
+fn record_chain_texture(
+    defs: &DefStore,
+    space: &ObjectSpace,
+    scene: &Scene,
+    extra: &mut OrderedMap<String, SceneTexture>,
+    out_mat: &mut SceneMaterial,
+    tex_ref: ObjRef,
+    parameter: Option<String>,
+    from: scene::TextureSource,
+    depth: u32,
+) {
+    if let Ok(tex_obj) = space.heap.get(tex_ref)
+        && let Origin::Export { package, index } | Origin::Resource { package, index } =
+            tex_obj.origin
+        && index > 0
+    {
+        let pkg = defs.packages().get(package);
+        if let Ok(tex_path) = scene::full_path(pkg, index) {
+            let class = space
+                .classes
+                .get_layout(tex_obj.class)
+                .map(|l| l.path().as_str().to_string())
+                .unwrap_or_default();
+            if !scene.textures.contains_key(tex_path.as_str())
+                && !extra.contains_key(tex_path.as_str())
+            {
+                extra.insert(
+                    tex_path.clone(),
+                    SceneTexture {
+                        class,
+                        holder: Some(Holder {
+                            package,
+                            file: pkg.name.clone(),
+                            export: index,
+                        }),
+                    },
+                );
+            }
+            out_mat.textures.push(scene::MaterialTexture {
+                path: tex_path,
+                parameter,
+                from,
+                depth,
+            });
+        }
+    }
+}
+
+/// Walks a `MaterialInstance` parent chain and its base `Material` for a BSP/terrain-only material, recording both
+/// `TextureParameterValues` (`TextureSource::Instance`) and base `Material.Expressions` (`TextureSource::Expression`)
+/// onto `out_mat` while registering referenced texture holders into `extra`.
+#[allow(clippy::too_many_arguments)]
+fn collect_chain_textures(
     defs: &mut DefStore,
     space: &mut ObjectSpace,
     scene: &Scene,
     instance_class: ClassId,
+    base_class: ClassId,
     mat_path: &str,
     out_mat: &mut SceneMaterial,
     extra: &mut OrderedMap<String, SceneTexture>,
@@ -990,65 +1054,83 @@ fn collect_instance_textures(
         if defs.ensure_loaded(space, m).is_err() {
             break;
         }
-        let Ok(obj) = space.heap.get(m) else { break };
-        if !space.classes.is_child_of(obj.class, instance_class) {
+        let Ok(obj_class) = space.heap.get(m).map(|obj| obj.class) else {
             break;
-        }
-        if let Ok(Some(Value::Array(items))) = read(space, m, "TextureParameterValues") {
-            let mut entries: Vec<(Option<String>, ObjRef)> = Vec::new();
-            for item in items.iter() {
-                let param = match struct_field(space, item, "ParameterName") {
-                    Some(Value::Name(n)) => {
-                        let s = space.names.text(*n);
-                        (s != "None").then(|| s.to_string())
-                    }
-                    _ => None,
-                };
-                if let Some(Value::Object(Some(tex_ref))) =
-                    struct_field(space, item, "ParameterValue")
-                {
-                    entries.push((param, *tex_ref));
-                }
-            }
-            for (param, tex_ref) in entries {
-                if let Ok(tex_obj) = space.heap.get(tex_ref)
-                    && let Origin::Export { package, index } | Origin::Resource { package, index } =
-                        tex_obj.origin
-                    && index > 0
-                {
-                    let pkg = defs.packages().get(package);
-                    if let Ok(tex_path) = scene::full_path(pkg, index) {
-                        let class = space
-                            .classes
-                            .get_layout(tex_obj.class)
-                            .map(|l| l.path().as_str().to_string())
-                            .unwrap_or_default();
-                        if !scene.textures.contains_key(tex_path.as_str())
-                            && !extra.contains_key(tex_path.as_str())
-                        {
-                            extra.insert(
-                                tex_path.clone(),
-                                SceneTexture {
-                                    class,
-                                    holder: Some(Holder {
-                                        package,
-                                        file: pkg.name.clone(),
-                                        export: index,
-                                    }),
-                                },
-                            );
+        };
+        if space.classes.is_child_of(obj_class, instance_class) {
+            if let Ok(Some(Value::Array(items))) = read(space, m, "TextureParameterValues") {
+                let mut entries: Vec<(Option<String>, ObjRef)> = Vec::new();
+                for item in items.iter() {
+                    let param = match struct_field(space, item, "ParameterName") {
+                        Some(Value::Name(n)) => {
+                            let s = space.names.text(*n);
+                            (s != "None").then(|| s.to_string())
                         }
-                        out_mat.textures.push(scene::MaterialTexture {
-                            path: tex_path,
-                            parameter: param,
-                            from: scene::TextureSource::Instance,
-                            depth: depth as u32,
-                        });
+                        _ => None,
+                    };
+                    if let Some(Value::Object(Some(tex_ref))) =
+                        struct_field(space, item, "ParameterValue")
+                    {
+                        entries.push((param, *tex_ref));
                     }
+                }
+                for (param, tex_ref) in entries {
+                    record_chain_texture(
+                        defs,
+                        space,
+                        scene,
+                        extra,
+                        out_mat,
+                        tex_ref,
+                        param,
+                        scene::TextureSource::Instance,
+                        depth as u32,
+                    );
+                }
+            }
+            cursor = read_object(space, m, "Parent").ok().flatten();
+            continue;
+        }
+        if space.classes.is_child_of(obj_class, base_class) {
+            let expr_refs: Vec<ObjRef> =
+                if let Ok(Some(Value::Array(items))) = read(space, m, "Expressions") {
+                    items
+                        .iter()
+                        .filter_map(|v| match v {
+                            Value::Object(Some(r)) => Some(*r),
+                            _ => None,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            for expr_ref in expr_refs {
+                if defs.ensure_loaded(space, expr_ref).is_err() {
+                    continue;
+                }
+                if let Ok(Some(tex_ref)) = read_object(space, expr_ref, "Texture") {
+                    let param = match read(space, expr_ref, "ParameterName") {
+                        Ok(Some(Value::Name(n))) => {
+                            let s = space.names.text(*n);
+                            (s != "None").then(|| s.to_string())
+                        }
+                        _ => None,
+                    };
+                    record_chain_texture(
+                        defs,
+                        space,
+                        scene,
+                        extra,
+                        out_mat,
+                        tex_ref,
+                        param,
+                        scene::TextureSource::Expression,
+                        depth as u32,
+                    );
                 }
             }
         }
-        cursor = read_object(space, m, "Parent").ok().flatten();
+        break;
     }
 }
 

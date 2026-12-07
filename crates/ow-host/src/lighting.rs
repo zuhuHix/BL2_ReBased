@@ -705,13 +705,14 @@ fn read_height_fog(
     {
         return Ok(None);
     }
+    let start_distance = start_distance.max(0.0);
     Ok(Some(HeightFog {
         path: String::new(),
         level: String::new(),
         color,
         brightness: brightness.max(0.0),
         density,
-        start_distance: start_distance.max(0.0),
+        start_distance,
         extinction_distance: extinction_distance.max(start_distance),
     }))
 }
