@@ -1,0 +1,1701 @@
+//! Owner: lane H-PLAY-SYNC. Wave-2 `PlayWorld` gameplay synchronization pipeline (`ParityMode::Off` only):
+//! bridges H4 `Mover` <-> `ow_world::World` Maya player pawn, `HostAiRuntime`, `Gun::step_combat` +
+//! `dispatch_combat_shot`, `HostInteract`, `DownController`, dynamic `WorldPawnSnapshot` + loot markers,
+//! and headless `RuffleMoviePlayer` stepping behind a strictly `Send` request/reply channel (`GameplayWorldLink`).
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon). Host integration over the Wave-1 modules (`ai`, `weapon`,
+//! `interact`, `down`, `anim`, `ui`, `world`).
+//!
+//! **UNVERIFIED status:** Every host-sync rule here (H4 `Mover` -> world pawn pose push, authoritative
+//! displacement threshold, default enemy cylinder fallback, interact priority order, HUD variable mapping,
+//! and headless movie stepping) is a labelled host stand-in and remains **UNVERIFIED** in the running game.
+//!
+//! **`ParityMode::Reference` invariance:** `GameplayWorld::new` and `GameplayWorld::step_gameplay` refuse
+//! `ParityMode::Reference` write-free and load-free with `NotYet::not_read`.
+
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
+
+use ow_core::units::Rotator;
+use ow_core::{DetSet, NotYet, ParityMode};
+use ow_mission::interactive::UT_PRIMARY;
+use ow_mission::slice::FireMissionSlice;
+use ow_mission::tracker::Status as MissionStatus;
+use ow_object::heap::{ObjectSpace, Origin};
+use ow_object::ids::{ObjRef, PropAddr, PropId, StructId};
+use ow_object::layout::PropKind;
+use ow_object::value::Value;
+use ow_ui::movie::{MovieDescriptor, MovieError, MovieHandle};
+use ow_vm::api::Vm;
+use ow_vm::error::VmError;
+use ow_world::world::{World, WorldError};
+
+use crate::ai::{AiHostError, AiPawnRegistration, HostAiRuntime};
+use crate::anim::arms::ArmsAction;
+use crate::anim::pawns::{PawnPoseState, PawnRole, WorldPawnSnapshot};
+use crate::down::{
+    DownConfig, DownConstraints, DownController, DownHostError, DownPhase, HostDownState, RespawnHandoff,
+};
+use crate::frame::normalize_axis;
+use crate::interact::{
+    AimPose, FireMissionAction, HostInteract, InteractiveTarget, PhaselockCandidate, PhaselockCastOutcome,
+    PhaselockCastRequest, PickupTakeOutcome, WILLOW_PICKUP_CLASS,
+};
+use crate::movement::collide::{CollisionWorld, Shape};
+use crate::movement::geom::{V3, is_finite};
+use crate::nav::NavMap;
+use crate::play::ui_layer::{HeadlessUiHost, install_headless_movie_service};
+use crate::sim::{GameplayStop, HudSnapshot, PhaselockHudState, UiSnapshot};
+use crate::weapon::{
+    CombatHitContext, Gun, Shot, ShotHit, TraceTarget, collect_world_pawn_targets, dispatch_combat_shot,
+    resolve_equipped_weapon,
+};
+use crate::world::{Halt, LoadSummary, PAWN_CLASS, PawnActor, WorldFrame, build_installed, read_player};
+
+/// Record cited by `NotYet` refusals emitted by this module.
+pub const RECORD: &str = "docs/rust-port/SLICE_RUN_PLAN.md; lane H-PLAY-SYNC";
+
+/// Minimum position difference (uu) between the pushed H4 mover location and post-tick world pawn `Location`
+/// treated as an authoritative world teleport/displacement (host stand-in, UNVERIFIED in game).
+pub const AUTHORITATIVE_TELEPORT_EPSILON: f32 = 0.5;
+
+/// Host stand-in fallback collision cylinder for enemy pawns that declare no `CylinderComponent` (UNVERIFIED).
+pub const FALLBACK_ENEMY_SHAPE: Shape = Shape::Cylinder {
+    radius: 42.0,
+    half_height: 82.0,
+};
+
+/// Sentinel `ShotHit::brush` value when the primary combat pellet struck a world pawn rather than a map brush.
+pub const PAWN_HIT_BRUSH_SENTINEL: u32 = u32::MAX;
+
+/// Per-fixed-tick request sent from `PlayWorld` to [`GameplayStep`] (strictly `Send`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GameplayStepRequest {
+    pub step: u64,
+    pub dt: f32,
+    pub mover_location: V3,
+    pub mover_rotation: Rotator,
+    pub mover_velocity: V3,
+    pub eye: V3,
+    pub fire_held: bool,
+    pub reload_pressed: bool,
+    pub interact_pressed: bool,
+    pub phaselock_pressed: bool,
+    pub fly_active: bool,
+}
+
+/// Per-fixed-tick reply returned from [`GameplayStep`] to `PlayWorld` (strictly `Send`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct GameplayStepReply {
+    pub world_frame: WorldFrame,
+    pub pawn_snapshots: Vec<WorldPawnSnapshot>,
+    pub down_state: HostDownState,
+    pub down_constraints: DownConstraints,
+    pub respawn_handoff: Option<RespawnHandoff>,
+    pub authoritative_teleport: Option<([f32; 3], Rotator)>,
+    pub shot: Option<Shot>,
+    pub shot_label: Option<String>,
+    pub combat_hits: u64,
+    pub combat_kills: u64,
+    pub interact_used: bool,
+    pub phaselock_cast: bool,
+    pub arms_trigger: Option<ArmsAction>,
+    pub hud: HudSnapshot,
+    pub ui: Option<UiSnapshot>,
+    pub diagnostics: Vec<GameplayStop>,
+}
+
+impl Default for GameplayStepReply {
+    fn default() -> Self {
+        Self {
+            world_frame: WorldFrame::default(),
+            pawn_snapshots: Vec::new(),
+            down_state: HostDownState::default(),
+            down_constraints: DownConstraints::for_phase(DownPhase::Alive, &DownConfig::default(), false),
+            respawn_handoff: None,
+            authoritative_teleport: None,
+            shot: None,
+            shot_label: None,
+            combat_hits: 0,
+            combat_kills: 0,
+            interact_used: false,
+            phaselock_cast: false,
+            arms_trigger: None,
+            hud: HudSnapshot::default(),
+            ui: None,
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
+// Cross-thread request/reply boundary must remain `Send` (decision D18).
+const _: fn() = || {
+    fn is_send<T: Send>() {}
+    is_send::<GameplayStepRequest>();
+    is_send::<GameplayStepReply>();
+};
+
+/// Synchronous or threaded Wave-2 gameplay step interface consumed by [`crate::play::PlayWorld`].
+pub trait GameplayStep {
+    fn step_gameplay(&mut self, req: &GameplayStepRequest) -> GameplayStepReply;
+    fn initial_frame(&self) -> WorldFrame;
+    fn initial_pawn_snapshots(&self) -> Vec<WorldPawnSnapshot>;
+    fn initial_down_constraints(&self) -> DownConstraints;
+    fn initial_hud(&self) -> HudSnapshot;
+    fn initial_ui(&self) -> Option<UiSnapshot>;
+}
+
+/// Initial state snapshot captured right after constructing a [`GameplayWorld`].
+#[derive(Debug, Clone)]
+pub struct InitialGameplayState {
+    pub frame: WorldFrame,
+    pub pawn_snapshots: Vec<WorldPawnSnapshot>,
+    pub down_constraints: DownConstraints,
+    pub hud: HudSnapshot,
+    pub ui: Option<UiSnapshot>,
+}
+
+/// Unified `!Send` gameplay world driving `ow_world::World` plus all Wave-1 host gameplay subsystems in
+/// `ParityMode::Off` (module documentation).
+pub struct GameplayWorld {
+    world: World,
+    collision: Rc<CollisionWorld>,
+    ai: HostAiRuntime,
+    ai_globals: Option<ObjRef>,
+    gun: Gun,
+    weapon_override: bool,
+    resolved_weapon_obj: Option<ObjRef>,
+    combat_ctx: CombatHitContext,
+    interact: HostInteract,
+    interactive_targets: Vec<InteractiveTarget>,
+    phaselock_skill: Option<ObjRef>,
+    phaselock_cooldown_pool: Option<ObjRef>,
+    fire_mission: Option<FireMissionSlice>,
+    completed_missions: DetSet<String>,
+    down: DownController,
+    ui: HeadlessUiHost,
+    player_controller_override: Option<ObjRef>,
+    player_pawn_override: Option<ObjRef>,
+    world_frame: WorldFrame,
+    last_interact_status: Option<String>,
+    last_mission_status: Option<String>,
+    last_phaselock: Option<PhaselockHudState>,
+    last_arms_action: Option<ArmsAction>,
+    startup_diagnostics: Vec<GameplayStop>,
+}
+
+impl GameplayWorld {
+    /// Creates a new `GameplayWorld` in `ParityMode::Off`, installing `HostAiRuntime` (`SharedHostAiSenses` +
+    /// `NavLocomotion`) and the headless `RuffleMoviePlayer` `MovieService` on `world.vm`.
+    ///
+    /// Refuses `ParityMode::Reference` write-free and load-free with `NotYet::not_read`.
+    pub fn new(
+        mut world: World,
+        collision: CollisionWorld,
+        nav_map: NavMap,
+        gun: Gun,
+        weapon_override: bool,
+    ) -> Result<Self, VmError> {
+        if world.vm.parity != ParityMode::Off {
+            return Err(NotYet::not_read(
+                "GameplayWorld requires ParityMode::Off (Reference behaviour unchanged)",
+                RECORD,
+            )
+            .into());
+        }
+        let collision = Rc::new(collision);
+        let nav_map = Rc::new(nav_map);
+        let ai = HostAiRuntime::new(Rc::clone(&collision), nav_map);
+        let mut startup_diagnostics = Vec::new();
+
+        let ai_globals = world
+            .query()
+            .try_borrow()
+            .ok()
+            .and_then(|q| q.globals());
+        if let Some(globals) = ai_globals
+            && let Err(e) = ai.install_into_vm(&mut world.vm, globals)
+        {
+            startup_diagnostics.push(vm_stop(0, "ai_install", &e));
+        }
+
+        if world.vm.service::<ow_ui::movie::MovieService>().is_none()
+            && let Err(e) = install_headless_movie_service(&mut world.vm)
+        {
+            startup_diagnostics.push(vm_stop(0, "ui_service_install", &e));
+        }
+
+        let interact = HostInteract::new(Rc::clone(&collision));
+        let down = DownController::default();
+        let ui = HeadlessUiHost::new();
+
+        let mut gw = Self {
+            world,
+            collision,
+            ai,
+            ai_globals,
+            gun,
+            weapon_override,
+            resolved_weapon_obj: None,
+            combat_ctx: CombatHitContext::default(),
+            interact,
+            interactive_targets: Vec::new(),
+            phaselock_skill: None,
+            phaselock_cooldown_pool: None,
+            fire_mission: None,
+            completed_missions: DetSet::new(),
+            down,
+            ui,
+            player_controller_override: None,
+            player_pawn_override: None,
+            world_frame: WorldFrame::default(),
+            last_interact_status: None,
+            last_mission_status: None,
+            last_phaselock: None,
+            last_arms_action: None,
+            startup_diagnostics,
+        };
+        gw.refresh_initial_handles();
+        Ok(gw)
+    }
+
+    fn refresh_initial_handles(&mut self) {
+        let (_, pawn) = self.resolve_player_handles();
+        if let Some(p) = pawn {
+            let _ = self.ai.register_player(p, Some(self.down.config().standing_eye_height));
+            if !self.weapon_override
+                && let Ok(eq) = resolve_equipped_weapon(&self.world, p)
+            {
+                self.resolved_weapon_obj = Some(eq.weapon);
+                self.gun = Gun::new(Ok(eq.stats));
+            }
+        }
+        let _ = self.read_back_world_frame();
+    }
+
+    /// Sets explicit player controller and pawn handles (useful for synthetic tests without full map bring-up).
+    pub fn with_player_handles(mut self, controller: Option<ObjRef>, pawn: Option<ObjRef>) -> Self {
+        self.player_controller_override = controller;
+        self.player_pawn_override = pawn;
+        self.refresh_initial_handles();
+        self
+    }
+
+    /// Installs a custom [`DownConfig`] (validated write-free).
+    pub fn with_down_config(mut self, config: DownConfig) -> Result<Self, DownHostError> {
+        self.down = DownController::new(config)?;
+        Ok(self)
+    }
+
+    /// Supplies default combat dispatch context (e.g. damage type / damage source / firing mode).
+    pub fn with_combat_context(mut self, ctx: CombatHitContext) -> Self {
+        self.combat_ctx = ctx;
+        self
+    }
+
+    /// Configures explicit Phaselock skill and/or cooldown pool handles.
+    pub fn with_phaselock(mut self, skill: Option<ObjRef>, cooldown_pool: Option<ObjRef>) -> Self {
+        self.phaselock_skill = skill;
+        self.phaselock_cooldown_pool = cooldown_pool;
+        self
+    }
+
+    /// Attaches a [`FireMissionSlice`] for Links 10-12 interactive mission progression.
+    pub fn with_fire_mission(mut self, slice: FireMissionSlice) -> Self {
+        self.last_mission_status = Some(format!("{:?}", slice.mission().status()));
+        self.fire_mission = Some(slice);
+        self
+    }
+
+    pub fn register_interactive(&mut self, target: InteractiveTarget) {
+        self.interactive_targets.push(target);
+    }
+
+    pub fn register_ai_pawn(&mut self, reg: AiPawnRegistration) -> Result<(), AiHostError> {
+        self.ai.register_ai_pawn(reg)
+    }
+
+    pub fn request_ai_path(&mut self, pawn: ObjRef, dest: V3) -> Result<bool, VmError> {
+        self.ai.request_path(&self.world.vm, pawn, dest)
+    }
+
+    pub fn load_ui_movie(&mut self, descriptor: &MovieDescriptor) -> Result<MovieHandle, MovieError> {
+        self.ui.load_movie(descriptor)
+    }
+
+    pub fn watch_ui_variable(&mut self, handle: MovieHandle, path: impl Into<String>) {
+        self.ui.watch_variable(handle, path);
+    }
+
+    pub fn ui_mut(&mut self) -> &mut HeadlessUiHost {
+        &mut self.ui
+    }
+
+    pub fn world(&self) -> &World {
+        &self.world
+    }
+
+    pub fn world_mut(&mut self) -> &mut World {
+        &mut self.world
+    }
+
+    pub fn ai(&self) -> &HostAiRuntime {
+        &self.ai
+    }
+
+    pub fn ai_mut(&mut self) -> &mut HostAiRuntime {
+        &mut self.ai
+    }
+
+    pub fn down(&self) -> &DownController {
+        &self.down
+    }
+
+    pub fn gun(&self) -> &Gun {
+        &self.gun
+    }
+
+    pub fn initial_state(&mut self) -> InitialGameplayState {
+        let _ = self.read_back_world_frame();
+        let (_, pawn) = self.resolve_player_handles();
+        let pawn_snapshots = self.collect_pawn_snapshots(pawn);
+        let hud = self.build_hud_snapshot(None);
+        let ui = (self.ui.player().movie_count() > 0).then(|| self.ui.snapshot());
+        InitialGameplayState {
+            frame: self.world_frame.clone(),
+            pawn_snapshots,
+            down_constraints: self.down.constraints(),
+            hud,
+            ui,
+        }
+    }
+
+    fn resolve_player_handles(&self) -> (Option<ObjRef>, Option<ObjRef>) {
+        let vm = &self.world.vm;
+        let is_live = |o: ObjRef| vm.space.heap.get(o).is_ok_and(|obj| !obj.destroyed);
+        let ctrl = self.player_controller_override.filter(|&o| is_live(o)).or_else(|| {
+            let actors = ow_world::actors::actors_of(vm).ok()?;
+            let guard = actors.try_borrow().ok()?;
+            guard.local_players().iter().copied().find(|&c| is_live(c))
+        });
+        let pawn = self.player_pawn_override.filter(|&o| is_live(o)).or_else(|| {
+            let c = ctrl?;
+            read_scalar_object(&vm.space, c, "Pawn").filter(|&p| is_live(p))
+        });
+        (ctrl, pawn)
+    }
+
+    fn read_back_world_frame(&mut self) -> Result<(), VmError> {
+        let wi = self
+            .world
+            .actors()
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+            .world_info();
+        let (t, d) = match wi {
+            Some(wi) => (
+                read_finite_float(&self.world.vm.space, wi, "TimeSeconds"),
+                read_finite_float(&self.world.vm.space, wi, "DeltaSeconds"),
+            ),
+            None => (None, None),
+        };
+        let (pawns, unplaced) = read_world_pawns(&self.world.vm)?;
+        let player = read_player(&self.world.vm)?;
+        self.world_frame.time_seconds = t;
+        self.world_frame.delta_seconds = d;
+        self.world_frame.pawns = pawns;
+        self.world_frame.unplaced = unplaced;
+        self.world_frame.player = player;
+        Ok(())
+    }
+
+    /// Collects rich [`WorldPawnSnapshot`]s (pawns with Alive/Downed/Dead pose state + live `WillowPickup`
+    /// loot markers) for `PawnLayer::sync_snapshots`.
+    fn collect_pawn_snapshots(&self, player_pawn: Option<ObjRef>) -> Vec<WorldPawnSnapshot> {
+        let vm = &self.world.vm;
+        let Ok(actors) = ow_world::actors::actors_of(vm) else {
+            return Vec::new();
+        };
+        let Ok(guard) = actors.try_borrow() else {
+            return Vec::new();
+        };
+        let list = guard.list().to_vec();
+        drop(guard);
+
+        let pawn_class = vm.space.classes.by_path(PAWN_CLASS);
+        let pickup_class = vm.space.classes.by_path(WILLOW_PICKUP_CLASS);
+        let mut out = Vec::new();
+
+        for o in list {
+            let Ok(obj) = vm.space.heap.get(o) else {
+                continue;
+            };
+            if obj.destroyed {
+                continue;
+            }
+            let is_pawn = pawn_class.is_some_and(|c| vm.space.classes.is_child_of(obj.class, c));
+            let is_pickup = !is_pawn
+                && pickup_class.is_some_and(|c| vm.space.classes.is_child_of(obj.class, c));
+            if !is_pawn && !is_pickup {
+                continue;
+            }
+            let Ok(Ok(actor)) = pawn_actor_of(vm, o) else {
+                continue;
+            };
+            if is_pickup {
+                // Skip disabled/consumed pickups (bPickupable == false or bDeleteMe == true).
+                if read_scalar_bool(&vm.space, o, "bDeleteMe").unwrap_or(false)
+                    || read_scalar_bool(&vm.space, o, "bPickupable") == Some(false)
+                {
+                    continue;
+                }
+                let snap = WorldPawnSnapshot::from_actor(actor)
+                    .with_role(PawnRole::LootMarker)
+                    .with_pose_state(PawnPoseState::Alive);
+                out.push(snap);
+                continue;
+            }
+
+            let is_dead = read_scalar_bool(&vm.space, o, "bDeleteMe").unwrap_or(false)
+                || read_scalar_bool(&vm.space, o, "bIsDead").unwrap_or(false)
+                || read_pawn_health_value(&vm.space, o).is_some_and(|hp| hp <= 0.0);
+            let is_injured = read_scalar_bool(&vm.space, o, "bIsInjured").unwrap_or(false);
+            let pose_state = if is_dead {
+                PawnPoseState::Dead
+            } else if is_injured {
+                PawnPoseState::Downed
+            } else {
+                PawnPoseState::Alive
+            };
+            let role = if pose_state == PawnPoseState::Downed {
+                PawnRole::Downed
+            } else {
+                PawnRole::classify(&actor.class, actor.archetype.as_deref())
+            };
+            let mut snap = WorldPawnSnapshot::from_actor(actor)
+                .with_role(role)
+                .with_pose_state(pose_state);
+            // Hide the local player's own third-person body in first-person view so it never blocks the camera.
+            if Some(o) == player_pawn {
+                snap = snap.with_visible(false);
+            }
+            out.push(snap);
+        }
+        out
+    }
+
+    fn collect_live_pickups(&self) -> Vec<ObjRef> {
+        let vm = &self.world.vm;
+        let Some(pickup_class) = vm.space.classes.by_path(WILLOW_PICKUP_CLASS) else {
+            return Vec::new();
+        };
+        let Ok(actors) = ow_world::actors::actors_of(vm) else {
+            return Vec::new();
+        };
+        let Ok(guard) = actors.try_borrow() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for &o in guard.list() {
+            let Ok(obj) = vm.space.heap.get(o) else {
+                continue;
+            };
+            if obj.destroyed || !vm.space.classes.is_child_of(obj.class, pickup_class) {
+                continue;
+            }
+            if read_scalar_bool(&vm.space, o, "bDeleteMe").unwrap_or(false) {
+                continue;
+            }
+            out.push(o);
+        }
+        out
+    }
+
+    fn collect_phaselock_candidates(&self, exclude: Option<ObjRef>) -> Vec<PhaselockCandidate> {
+        let vm = &self.world.vm;
+        let Some(pawn_class) = vm.space.classes.by_path(PAWN_CLASS) else {
+            return Vec::new();
+        };
+        let Ok(actors) = ow_world::actors::actors_of(vm) else {
+            return Vec::new();
+        };
+        let Ok(guard) = actors.try_borrow() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for &o in guard.list() {
+            if Some(o) == exclude {
+                continue;
+            }
+            let Ok(obj) = vm.space.heap.get(o) else {
+                continue;
+            };
+            if obj.destroyed || !vm.space.classes.is_child_of(obj.class, pawn_class) {
+                continue;
+            }
+            if read_scalar_bool(&vm.space, o, "bDeleteMe").unwrap_or(false)
+                || read_scalar_bool(&vm.space, o, "bIsDead").unwrap_or(false)
+            {
+                continue;
+            }
+            let mut radius = 42.0f64;
+            if let Some(cyl) = read_scalar_object(&vm.space, o, "CylinderComponent")
+                && let Some(r) = read_finite_float(&vm.space, cyl, "CollisionRadius")
+                && r > 0.0
+            {
+                radius = f64::from(r);
+            }
+            out.push(PhaselockCandidate::new(o, radius, 0.0));
+        }
+        out
+    }
+
+    fn build_hud_snapshot(&self, target_prompt: Option<String>) -> HudSnapshot {
+        let ds = self.down.state();
+        let ammo = self.gun.ammo();
+        HudSnapshot {
+            health: ds.health,
+            max_health: ds.max_health,
+            shield: ds.shield,
+            max_shield: ds.max_shield,
+            ammo_in_clip: ammo.map(|a| a.in_clip),
+            ammo_clip_size: ammo.map(|a| a.clip_size),
+            ammo_total: ammo.and_then(|a| a.total_ammo),
+            reloading: self.gun.is_reloading(),
+            down_phase: ds.phase,
+            bleedout_remaining: ds.bleedout_remaining(),
+            target_prompt,
+            interact_status: self.last_interact_status.clone(),
+            mission_status: self.last_mission_status.clone(),
+            phaselock: self.last_phaselock.clone(),
+            active_arms_action: self.last_arms_action,
+            world_ticks: self.world_frame.ticks,
+            world_halted: self.world_frame.halted.as_ref().map(|h| h.message.clone()),
+        }
+    }
+
+    fn step_inner(&mut self, req: &GameplayStepRequest) -> GameplayStepReply {
+        let mut diagnostics = std::mem::take(&mut self.startup_diagnostics);
+
+        // Write-free preflight: parity mode and finite request inputs.
+        if self.world.vm.parity != ParityMode::Off {
+            let ny = NotYet::not_read(
+                "GameplayWorld::step_gameplay requires ParityMode::Off (Reference unchanged)",
+                RECORD,
+            );
+            diagnostics.push(GameplayStop {
+                step: req.step,
+                subsystem: "preflight".into(),
+                not_yet: true,
+                partial_writes: false,
+                message: ny.to_string(),
+            });
+            return GameplayStepReply {
+                world_frame: self.world_frame.clone(),
+                down_state: self.down.state().clone(),
+                down_constraints: self.down.constraints(),
+                hud: self.build_hud_snapshot(None),
+                diagnostics,
+                ..GameplayStepReply::default()
+            };
+        }
+        if !req.dt.is_finite()
+            || req.dt < 0.0
+            || !is_finite(req.mover_location)
+            || !is_finite(req.mover_velocity)
+            || !is_finite(req.eye)
+            || !req.mover_location.iter().all(|&c| (c as f32).is_finite())
+            || !req.mover_velocity.iter().all(|&c| (c as f32).is_finite())
+            || !req.eye.iter().all(|&c| (c as f32).is_finite())
+        {
+            diagnostics.push(GameplayStop {
+                step: req.step,
+                subsystem: "preflight".into(),
+                not_yet: false,
+                partial_writes: false,
+                message: "non-finite or negative gameplay step request input".into(),
+            });
+            return GameplayStepReply {
+                world_frame: self.world_frame.clone(),
+                down_state: self.down.state().clone(),
+                down_constraints: self.down.constraints(),
+                hud: self.build_hud_snapshot(None),
+                diagnostics,
+                ..GameplayStepReply::default()
+            };
+        }
+
+        let (player_ctrl, player_pawn) = self.resolve_player_handles();
+
+        // 1. Push H4 Mover pose (Location, Rotation, Velocity) -> world Maya player pawn BEFORE world/AI/combat/interact/down.
+        let mut pushed_loc: Option<[f32; 3]> = None;
+        if !req.fly_active
+            && let Some(pawn) = player_pawn
+        {
+            let loc = [
+                req.mover_location[0] as f32,
+                req.mover_location[1] as f32,
+                req.mover_location[2] as f32,
+            ];
+            let vel = [
+                req.mover_velocity[0] as f32,
+                req.mover_velocity[1] as f32,
+                req.mover_velocity[2] as f32,
+            ];
+            let rot = Rotator::new(
+                req.mover_rotation.pitch,
+                normalize_axis(req.mover_rotation.yaw),
+                req.mover_rotation.roll,
+            );
+            match push_mover_pose(&mut self.world.vm, pawn, player_ctrl, loc, rot, vel) {
+                Ok(()) => pushed_loc = Some(loc),
+                Err(e) => diagnostics.push(vm_stop(req.step, "player_pose_push", &e)),
+            }
+            if !self.ai.senses().borrow().registered_actors().contains(&pawn) {
+                let _ = self.ai.register_player(pawn, Some(self.down.config().standing_eye_height));
+            }
+        }
+
+        // 2. Step ow_world::World::tick (terminal on halt, matching world.rs semantics).
+        if self.world_frame.halted.is_none() && req.dt > 0.0 {
+            let tick = self.world_frame.ticks + 1;
+            let clock_before = self.world.vm.clock.tick();
+            match self.world.tick(req.dt) {
+                Ok(_) => self.world_frame.ticks = tick,
+                Err(e) => {
+                    let not_yet = matches!(e, WorldError::Vm(VmError::NotYet(_)));
+                    let partial_writes = self.world.vm.clock.tick() != clock_before;
+                    let msg = e.to_string();
+                    self.world_frame.halted = Some(Halt {
+                        tick,
+                        message: msg.clone(),
+                        not_yet,
+                        partial_writes,
+                    });
+                    diagnostics.push(GameplayStop {
+                        step: req.step,
+                        subsystem: "world_tick".into(),
+                        not_yet,
+                        partial_writes,
+                        message: msg,
+                    });
+                }
+            }
+        }
+
+        // 3. Step HostAiRuntime (senses + minds + waypoint locomotion).
+        if req.dt > 0.0 {
+            if let Err(e) = self.ai.sync_destroyed(&self.world.vm) {
+                diagnostics.push(vm_stop(req.step, "ai_sync", &e));
+            }
+            let has_minds = !self.ai.minds().is_empty();
+            let has_followers = !self.ai.follower().registered_pawns().is_empty();
+            if has_minds || has_followers {
+                match self.ai_globals {
+                    Some(globals) => {
+                        if let Err(e) = self.ai.step(&mut self.world.vm, globals, req.dt) {
+                            diagnostics.push(vm_stop(req.step, "ai_step", &e));
+                        }
+                    }
+                    None if has_followers => {
+                        if let Err(e) = self.ai.step_locomotion(&mut self.world.vm, f64::from(req.dt)) {
+                            diagnostics.push(vm_stop(req.step, "ai_locomotion", &e));
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        // 4. Weapon combat: resolve equipped weapon -> reload -> Gun::step_combat -> dispatch_combat_shot.
+        let mut arms_trigger: Option<ArmsAction> = None;
+        if !self.weapon_override
+            && let Some(pawn) = player_pawn
+        {
+            match resolve_equipped_weapon(&self.world, pawn) {
+                Ok(eq) if self.resolved_weapon_obj != Some(eq.weapon) => {
+                    self.resolved_weapon_obj = Some(eq.weapon);
+                    self.gun = Gun::new(Ok(eq.stats));
+                }
+                Ok(_) | Err(VmError::NotYet(_)) => {}
+                Err(e) => diagnostics.push(vm_stop(req.step, "weapon_resolve", &e)),
+            }
+        }
+
+        if !req.fly_active && req.reload_pressed && self.gun.begin_reload() {
+            arms_trigger = Some(ArmsAction::Reload);
+        }
+
+        let targets = match collect_world_pawn_targets(&self.world, player_pawn, Some(FALLBACK_ENEMY_SHAPE)) {
+            Ok(t) => t,
+            Err(e) => {
+                diagnostics.push(vm_stop(req.step, "weapon_targets", &e));
+                Vec::new()
+            }
+        };
+
+        let was_reloading = self.gun.is_reloading();
+        let mut shot_out: Option<Shot> = None;
+        let mut shot_label: Option<String> = None;
+        let mut combat_hits = 0u64;
+        let mut combat_kills = 0u64;
+
+        let fire_held = !req.fly_active && req.fire_held;
+        if let Some(combat_shot) = self.gun.step_combat(
+            &self.collision,
+            &targets,
+            &mut self.world.vm.rng,
+            fire_held,
+            req.eye,
+            req.mover_rotation,
+            f64::from(req.dt),
+            req.step,
+        ) {
+            arms_trigger = Some(ArmsAction::Fire);
+            // Summarize the nearest hit across pellets for PlayStats / overlay impact marker.
+            let mut best_hit: Option<(Option<ShotHit>, Option<String>, f64)> = None;
+            for pellet in &combat_shot.pellets {
+                match &pellet.target {
+                    Some(TraceTarget::Pawn(ph)) => {
+                        if best_hit.as_ref().is_none_or(|b| ph.distance < b.2) {
+                            let label = object_label(&self.world.vm, ph.pawn);
+                            best_hit = Some((
+                                Some(ShotHit {
+                                    point: ph.point,
+                                    normal: ph.normal,
+                                    brush: PAWN_HIT_BRUSH_SENTINEL,
+                                    distance: ph.distance,
+                                }),
+                                Some(format!("pawn {label}")),
+                                ph.distance,
+                            ));
+                        }
+                    }
+                    Some(TraceTarget::World(wh)) => {
+                        if best_hit.as_ref().is_none_or(|b| wh.distance < b.2) {
+                            best_hit = Some((Some(*wh), None, wh.distance));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            let (primary_hit, primary_label) = match best_hit {
+                Some((h, l, _)) => (h, l),
+                None => (None, None),
+            };
+            shot_out = Some(Shot {
+                step: combat_shot.step,
+                origin: combat_shot.origin,
+                direction: combat_shot.aim_direction,
+                range: combat_shot.range,
+                range_source: combat_shot.range_source,
+                hit: primary_hit,
+                damage: combat_shot.damage.clone(),
+                projectiles: Some(combat_shot.pellets.len() as f64),
+            });
+            shot_label = primary_label;
+
+            let any_pawn_hit = combat_shot
+                .pellets
+                .iter()
+                .any(|p| matches!(p.target, Some(TraceTarget::Pawn(_))));
+            if any_pawn_hit {
+                let mut ctx = self.combat_ctx.clone();
+                if ctx.instigator.is_none() {
+                    ctx.instigator = player_ctrl;
+                }
+                if ctx.shooter_pawn.is_none() {
+                    ctx.shooter_pawn = player_pawn;
+                }
+                if ctx.weapon.is_none() {
+                    ctx.weapon = self.resolved_weapon_obj;
+                }
+                match dispatch_combat_shot(&mut self.world, &combat_shot, &ctx) {
+                    Ok(dispatches) => {
+                        combat_hits = dispatches.len() as u64;
+                        combat_kills = dispatches.iter().filter(|d| d.killed).count() as u64;
+                    }
+                    Err(e) => diagnostics.push(vm_stop(req.step, "combat_hit", &e)),
+                }
+            }
+        }
+        if !was_reloading && self.gun.is_reloading() {
+            arms_trigger.get_or_insert(ArmsAction::Reload);
+        }
+
+        // 5. Interactions (aimed pickup, interactive object, Fire mission, Phaselock cast & cooldown drain).
+        let mut interact_used = false;
+        let mut phaselock_cast = false;
+        let pose = AimPose::new(req.eye, req.mover_rotation).ok();
+
+        // Drain Phaselock cooldown pool if active.
+        if req.dt > 0.0 {
+            let cooldown_pool = self.phaselock_cooldown_pool.or_else(|| {
+                player_ctrl.and_then(|c| read_scalar_object(&self.world.vm.space, c, "ActionSkillCooldownPool"))
+            });
+            if let Some(pool) = cooldown_pool
+                && let Some(cur) = read_finite_float(&self.world.vm.space, pool, "CurrentValue")
+                && cur > 0.0
+            {
+                match self.interact.drain_phaselock_cooldown(&mut self.world.vm, pool, req.dt) {
+                    Ok(drained) => {
+                        let slot = self.last_phaselock.get_or_insert_with(PhaselockHudState::default);
+                        slot.cooldown_remaining = Some(drained.after);
+                        slot.on_cooldown = drained.after > 0.0;
+                    }
+                    Err(e) => diagnostics.push(vm_stop(req.step, "phaselock_cooldown", &e)),
+                }
+            }
+        }
+
+        // Read-only aimed target prompt scan.
+        let live_pickups = self.collect_live_pickups();
+        let mut target_prompt: Option<String> = None;
+        let mut aimed_pickup: Option<ObjRef> = None;
+        if let Some(pose) = pose {
+            if !live_pickups.is_empty() {
+                match self.interact.select_aimed_pickup(&self.world.vm, pose, &live_pickups) {
+                    Ok(Some(cand)) => {
+                        aimed_pickup = Some(cand.pickup);
+                        target_prompt = Some(format!("Pick up {}", object_label(&self.world.vm, cand.pickup)));
+                    }
+                    Ok(None) => {}
+                    Err(e) => diagnostics.push(vm_stop(req.step, "pickup_probe", &e)),
+                }
+            }
+            if target_prompt.is_none() && !self.interactive_targets.is_empty() {
+                match self.interact.select_usable_interactive(
+                    &self.world.vm,
+                    pose,
+                    &self.interactive_targets,
+                    true,
+                ) {
+                    Ok(sel) => {
+                        if let Some(actor) = sel.usable {
+                            target_prompt = Some(format!("Use {}", object_label(&self.world.vm, actor)));
+                        }
+                    }
+                    Err(e) => diagnostics.push(vm_stop(req.step, "interactive_probe", &e)),
+                }
+            }
+        }
+
+        // Handle Interact (`E` / scripted `interact`).
+        if !req.fly_active && req.interact_pressed {
+            let mut handled = false;
+            if let (Some(pose), Some(ctrl)) = (pose, player_ctrl) {
+                let has_pickup_slot = aimed_pickup.is_some()
+                    || read_scalar_object(&self.world.vm.space, ctrl, "CurrentSeenPickupable").is_some()
+                    || read_scalar_object(&self.world.vm.space, ctrl, "CurrentTouchedPickupable").is_some();
+                if has_pickup_slot {
+                    let has_hud = read_scalar_object(&self.world.vm.space, ctrl, "myHUD").is_some();
+                    let take_res = if has_hud {
+                        self.interact
+                            .use_aimed_pickup(&mut self.world.vm, ctrl, pose, true)
+                            .map(|o| o.take)
+                    } else {
+                        self.interact.take_pickup(&mut self.world.vm, ctrl, true)
+                    };
+                    match take_res {
+                        Ok(PickupTakeOutcome::Attempted {
+                            target_pickup,
+                            pickup_destroyed,
+                            item_in_inventory,
+                            ..
+                        }) => {
+                            handled = true;
+                            interact_used = true;
+                            self.last_interact_status = Some(format!(
+                                "pickup {} (destroyed={pickup_destroyed}, in_inventory={item_in_inventory})",
+                                object_label(&self.world.vm, target_pickup)
+                            ));
+                            if item_in_inventory {
+                                // Re-check active equipped weapon next tick.
+                                self.resolved_weapon_obj = None;
+                            }
+                        }
+                        Ok(PickupTakeOutcome::NothingToTake) => {}
+                        Err(e) => {
+                            handled = true;
+                            diagnostics.push(vm_stop(req.step, "interact_pickup", &e));
+                        }
+                    }
+                }
+                if !handled && !self.interactive_targets.is_empty() {
+                    match self.interact.select_usable_interactive(
+                        &self.world.vm,
+                        pose,
+                        &self.interactive_targets,
+                        true,
+                    ) {
+                        Ok(sel) => {
+                            if let Some(target) = sel.usable {
+                                match self
+                                    .interact
+                                    .use_interactive_object(&mut self.world.vm, ctrl, target, UT_PRIMARY)
+                                {
+                                    Ok(out) => {
+                                        handled = true;
+                                        interact_used = out.used;
+                                        self.last_interact_status = Some(format!(
+                                            "used {} (ok={})",
+                                            object_label(&self.world.vm, out.target),
+                                            out.used
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        handled = true;
+                                        diagnostics.push(vm_stop(req.step, "interact_object", &e));
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => diagnostics.push(vm_stop(req.step, "interact_select", &e)),
+                    }
+                }
+            }
+            if !handled && let Some(slice) = self.fire_mission.as_mut() {
+                let completed = &self.completed_missions;
+                let action = match slice.mission().status() {
+                    MissionStatus::NotStarted => FireMissionAction::Accept { completed },
+                    MissionStatus::ReadyToTurnIn => FireMissionAction::TurnIn,
+                    _ => FireMissionAction::UseGiver { completed },
+                };
+                match self.interact.interact_fire_mission(&mut self.world.vm, slice, action) {
+                    Ok(out) => {
+                        interact_used = out.changed;
+                        self.last_mission_status = Some(format!("{:?}", out.status));
+                        self.last_interact_status = Some(format!("mission {:?}", out.status));
+                    }
+                    Err(e) => diagnostics.push(GameplayStop {
+                        step: req.step,
+                        subsystem: "interact_mission".into(),
+                        not_yet: matches!(e, ow_mission::tracker::MissionError::Vm(VmError::NotYet(_))),
+                        partial_writes: false,
+                        message: e.to_string(),
+                    }),
+                }
+            }
+        }
+
+        // Handle Action Skill / Phaselock (`F` / scripted `phaselock`).
+        if !req.fly_active
+            && req.phaselock_pressed
+            && let (Some(pose), Some(ctrl), Some(pawn)) = (pose, player_ctrl, player_pawn)
+        {
+            let candidates = self.collect_phaselock_candidates(Some(pawn));
+            let picked = match self
+                .interact
+                .select_phaselock_target(&self.world.vm, pose, &candidates)
+            {
+                Ok(pick) => pick.map(|p| p.pawn),
+                Err(e) => {
+                    diagnostics.push(vm_stop(req.step, "phaselock_target", &e));
+                    None
+                }
+            };
+            let mut cast_req = match self.phaselock_skill {
+                Some(skill) => PhaselockCastRequest::lift(ctrl, pawn, skill, picked),
+                None => PhaselockCastRequest::start_action_skill(ctrl, pawn, None, picked),
+            };
+            if let Some(pool) = self.phaselock_cooldown_pool {
+                cast_req = cast_req.with_cooldown_pool(pool);
+            }
+            match self.interact.cast_phaselock(&mut self.world.vm, &cast_req) {
+                Ok(PhaselockCastOutcome::Cast(state)) => {
+                    phaselock_cast = true;
+                    arms_trigger = Some(ArmsAction::PhaselockCast);
+                    self.last_phaselock = Some(PhaselockHudState {
+                        active_target: state.active_target.map(|t| object_label(&self.world.vm, t)),
+                        state_name: state.state_name,
+                        lifted: state.lifted,
+                        on_cooldown: state.cooldown_remaining.is_some_and(|r| r > 0.0),
+                        duration_seconds: state.duration_seconds,
+                        cooldown_remaining: state.cooldown_remaining,
+                        cooldown_max: state.cooldown_max,
+                    });
+                }
+                Ok(PhaselockCastOutcome::OnCooldown { remaining, max }) => {
+                    self.last_phaselock = Some(PhaselockHudState {
+                        active_target: None,
+                        state_name: None,
+                        lifted: false,
+                        on_cooldown: true,
+                        duration_seconds: None,
+                        cooldown_remaining: Some(remaining),
+                        cooldown_max: Some(max),
+                    });
+                }
+                Err(e) => diagnostics.push(vm_stop(req.step, "phaselock_cast", &e)),
+            }
+        }
+
+        // 6. Step DownController (FFYL / bleed-out / station respawn handoff).
+        let mut respawn_handoff: Option<RespawnHandoff> = None;
+        if req.dt > 0.0
+            && let Some(pawn) = player_pawn
+            && has_prop(&self.world.vm.space, pawn, "bIsInjured")
+        {
+            match self
+                .down
+                .step(&mut self.world, pawn, player_ctrl, f64::from(req.dt))
+            {
+                Ok(report) => {
+                    respawn_handoff = report.handoff;
+                }
+                Err(e) => diagnostics.push(vm_stop(req.step, "down", &e)),
+            }
+        }
+
+        // 7. Detect authoritative world teleport/displacement when no explicit RespawnHandoff occurred.
+        let mut authoritative_teleport: Option<([f32; 3], Rotator)> = None;
+        if respawn_handoff.is_none()
+            && let (Some(pushed), Some(pawn)) = (pushed_loc, player_pawn)
+            && let Ok((post_loc, post_rot)) = read_transform(&self.world.vm.space, pawn)
+        {
+            let dx = (post_loc[0] - pushed[0]).abs();
+            let dy = (post_loc[1] - pushed[1]).abs();
+            let dz = (post_loc[2] - pushed[2]).abs();
+            if dx > AUTHORITATIVE_TELEPORT_EPSILON
+                || dy > AUTHORITATIVE_TELEPORT_EPSILON
+                || dz > AUTHORITATIVE_TELEPORT_EPSILON
+            {
+                authoritative_teleport = Some((post_loc, post_rot));
+            }
+        }
+
+        // 8. Read back WorldFrame, rich WorldPawnSnapshots, HudSnapshot, and headless Ruffle UI.
+        if let Err(e) = self.read_back_world_frame() {
+            diagnostics.push(vm_stop(req.step, "world_readback", &e));
+        }
+        let pawn_snapshots = self.collect_pawn_snapshots(player_pawn);
+        if arms_trigger.is_some() {
+            self.last_arms_action = arms_trigger;
+        }
+        let hud = self.build_hud_snapshot(target_prompt);
+        let ui = if self.ui.player().movie_count() > 0 {
+            Some(self.ui.step(req.dt, Some(&hud)))
+        } else {
+            None
+        };
+
+        GameplayStepReply {
+            world_frame: self.world_frame.clone(),
+            pawn_snapshots,
+            down_state: self.down.state().clone(),
+            down_constraints: self.down.constraints(),
+            respawn_handoff,
+            authoritative_teleport,
+            shot: shot_out,
+            shot_label,
+            combat_hits,
+            combat_kills,
+            interact_used,
+            phaselock_cast,
+            arms_trigger,
+            hud,
+            ui,
+            diagnostics,
+        }
+    }
+}
+
+impl GameplayStep for GameplayWorld {
+    fn step_gameplay(&mut self, req: &GameplayStepRequest) -> GameplayStepReply {
+        self.step_inner(req)
+    }
+
+    fn initial_frame(&self) -> WorldFrame {
+        self.world_frame.clone()
+    }
+
+    fn initial_pawn_snapshots(&self) -> Vec<WorldPawnSnapshot> {
+        let (_, pawn) = self.resolve_player_handles();
+        self.collect_pawn_snapshots(pawn)
+    }
+
+    fn initial_down_constraints(&self) -> DownConstraints {
+        self.down.constraints()
+    }
+
+    fn initial_hud(&self) -> HudSnapshot {
+        self.build_hud_snapshot(None)
+    }
+
+    fn initial_ui(&self) -> Option<UiSnapshot> {
+        // Non-mutating summary when queried before stepping; active movies report via step().
+        let player = self.ui.player();
+        if player.movie_count() == 0 {
+            return None;
+        }
+        let movies = player
+            .active_handles()
+            .into_iter()
+            .map(|h| crate::sim::MovieStatus {
+                handle: h.raw(),
+                path: player.movie_path(h).unwrap_or_default().to_string(),
+                paused: player.is_paused(h).unwrap_or(false),
+                frames_stepped: player.frames_stepped(h).unwrap_or(0),
+            })
+            .collect();
+        Some(UiSnapshot {
+            backend_wgpu: player.is_wgpu(),
+            movies,
+            ..UiSnapshot::default()
+        })
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------ threaded link
+
+/// Builder closure executed on the dedicated `ow-world` thread (with `ow_vm::interp::STACK_SIZE`).
+pub type GameplayBuilder = Box<dyn FnOnce() -> Result<(GameplayWorld, LoadSummary), String> + Send>;
+
+enum LinkRequest {
+    Step(GameplayStepRequest),
+}
+
+/// Threaded host link owning a [`GameplayWorld`] on a deep-stack `ow-world` worker thread and serving
+/// [`GameplayStep`] over strictly `Send` channels (decision D18).
+pub struct GameplayWorldLink {
+    requests: Option<Sender<LinkRequest>>,
+    replies: Receiver<GameplayStepReply>,
+    thread: Option<JoinHandle<()>>,
+    initial: InitialGameplayState,
+    last: GameplayStepReply,
+}
+
+impl GameplayWorldLink {
+    /// Spawns the dedicated `ow-world` thread, builds the [`GameplayWorld`] via `build`, and returns the
+    /// ready link together with the map's [`LoadSummary`].
+    pub fn spawn(build: GameplayBuilder) -> Result<(Self, LoadSummary), String> {
+        let (req_tx, req_rx) = mpsc::channel::<LinkRequest>();
+        let (rep_tx, rep_rx) = mpsc::channel::<GameplayStepReply>();
+        let (load_tx, load_rx) = mpsc::channel::<Result<(LoadSummary, InitialGameplayState), String>>();
+        let thread = std::thread::Builder::new()
+            .name("ow-play-world".into())
+            .stack_size(ow_vm::interp::STACK_SIZE)
+            .spawn(move || serve_gameplay(build, &load_tx, &req_rx, &rep_tx))
+            .map_err(|e| format!("cannot start the gameplay world thread: {e}"))?;
+        let (summary, initial) = match load_rx.recv() {
+            Ok(Ok(loaded)) => loaded,
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                return Err(e);
+            }
+            Err(_) => {
+                return Err(match thread.join() {
+                    Err(_) => "the gameplay world thread panicked before loading".into(),
+                    Ok(()) => "the gameplay world thread stopped before loading".into(),
+                });
+            }
+        };
+        let last = GameplayStepReply {
+            world_frame: initial.frame.clone(),
+            pawn_snapshots: initial.pawn_snapshots.clone(),
+            down_constraints: initial.down_constraints,
+            hud: initial.hud.clone(),
+            ui: initial.ui.clone(),
+            ..GameplayStepReply::default()
+        };
+        Ok((
+            Self {
+                requests: Some(req_tx),
+                replies: rep_rx,
+                thread: Some(thread),
+                initial,
+                last,
+            },
+            summary,
+        ))
+    }
+}
+
+impl GameplayStep for GameplayWorldLink {
+    fn step_gameplay(&mut self, req: &GameplayStepRequest) -> GameplayStepReply {
+        let sent = self
+            .requests
+            .as_ref()
+            .is_some_and(|tx| tx.send(LinkRequest::Step(*req)).is_ok());
+        match sent.then(|| self.replies.recv().ok()).flatten() {
+            Some(reply) => {
+                self.last = reply.clone();
+                reply
+            }
+            None => {
+                let why = match self.thread.take().map(JoinHandle::join) {
+                    Some(Err(_)) => "the gameplay world thread panicked".to_string(),
+                    _ => "the gameplay world thread stopped".to_string(),
+                };
+                self.last.world_frame.halted = Some(Halt {
+                    tick: self.last.world_frame.ticks + 1,
+                    message: why.clone(),
+                    not_yet: false,
+                    partial_writes: true,
+                });
+                self.last.diagnostics = vec![GameplayStop {
+                    step: req.step,
+                    subsystem: "world_thread".into(),
+                    not_yet: false,
+                    partial_writes: true,
+                    message: why,
+                }];
+                self.last.clone()
+            }
+        }
+    }
+
+    fn initial_frame(&self) -> WorldFrame {
+        self.initial.frame.clone()
+    }
+
+    fn initial_pawn_snapshots(&self) -> Vec<WorldPawnSnapshot> {
+        self.initial.pawn_snapshots.clone()
+    }
+
+    fn initial_down_constraints(&self) -> DownConstraints {
+        self.initial.down_constraints
+    }
+
+    fn initial_hud(&self) -> HudSnapshot {
+        self.initial.hud.clone()
+    }
+
+    fn initial_ui(&self) -> Option<UiSnapshot> {
+        self.initial.ui.clone()
+    }
+}
+
+impl Drop for GameplayWorldLink {
+    fn drop(&mut self) {
+        self.requests = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn serve_gameplay(
+    build: GameplayBuilder,
+    load: &Sender<Result<(LoadSummary, InitialGameplayState), String>>,
+    requests: &Receiver<LinkRequest>,
+    replies: &Sender<GameplayStepReply>,
+) {
+    let (mut gw, summary) = match build() {
+        Ok(built) => built,
+        Err(e) => {
+            let _ = load.send(Err(e));
+            return;
+        }
+    };
+    let initial = gw.initial_state();
+    if load.send(Ok((summary, initial))).is_err() {
+        return;
+    }
+    while let Ok(LinkRequest::Step(req)) = requests.recv() {
+        let reply = gw.step_gameplay(&req);
+        if replies.send(reply).is_err() {
+            return;
+        }
+    }
+}
+
+/// Builds an installed `ParityMode::Off` [`GameplayWorld`] from `cooked` and `map` (runs on the world thread).
+#[allow(clippy::too_many_arguments)]
+pub fn build_installed_gameplay(
+    cooked: PathBuf,
+    map: String,
+    collision: CollisionWorld,
+    nav_map: NavMap,
+    gun: Gun,
+    weapon_override: bool,
+    ui_movies: Vec<MovieDescriptor>,
+) -> Result<(GameplayWorld, LoadSummary), String> {
+    let (world, summary) = build_installed(cooked, map, ParityMode::Off)?;
+    let mut gw = GameplayWorld::new(world, collision, nav_map, gun, weapon_override)
+        .map_err(|e| format!("initialising gameplay world: {e}"))?;
+    for desc in &ui_movies {
+        gw.load_ui_movie(desc)
+            .map_err(|e| format!("loading headless UI movie {}: {e}", desc.path))?;
+    }
+    Ok((gw, summary))
+}
+
+// ------------------------------------------------------------------------------------------------------ VM helpers
+
+fn vm_stop(step: u64, subsystem: &str, err: &VmError) -> GameplayStop {
+    let msg = err.to_string();
+    let not_yet = matches!(err, VmError::NotYet(_));
+    let partial_writes = msg.contains("stopped after partial writes:");
+    GameplayStop {
+        step,
+        subsystem: subsystem.to_string(),
+        not_yet,
+        partial_writes,
+        message: msg,
+    }
+}
+
+fn bad_sync(what: &str, message: impl Into<String>) -> VmError {
+    VmError::Script {
+        function: what.to_string(),
+        message: message.into(),
+    }
+}
+
+fn check_resident_read_only(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
+    let space = &vm.space;
+    let obj = space.heap.get(o)?;
+    if obj.destroyed {
+        return Err(bad_sync(what, "object is destroyed"));
+    }
+    if vm.defs.is_unloaded(space, o) {
+        return Err(NotYet::not_read(
+            format!("{what}: {} is an unloaded handle (a load is a write)", ow_attr::eval::class_path(space, o)),
+            RECORD,
+        )
+        .into());
+    }
+    if vm.defs.is_failed(space, o) {
+        return Err(NotYet::not_read(
+            format!("{what}: {} failed to load", ow_attr::eval::class_path(space, o)),
+            RECORD,
+        )
+        .into());
+    }
+    let short = !matches!(obj.origin, Origin::Runtime)
+        && space
+            .classes
+            .get_layout(obj.class)
+            .is_none_or(|l| !l.is_defined() || obj.slots.len() < l.slot_count() as usize);
+    if short {
+        return Err(NotYet::not_read(
+            format!("{what}: {} is a stand-in with no properties", ow_attr::eval::class_path(space, o)),
+            RECORD,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn has_prop(space: &ObjectSpace, o: ObjRef, name: &str) -> bool {
+    let Ok(obj) = space.heap.get(o) else {
+        return false;
+    };
+    space.prop(obj.class, name).is_some()
+}
+
+fn read_scalar_prop(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<(PropId, Value)> {
+    let class = space.heap.get(o).ok()?.class;
+    let p = space.prop(class, name)?;
+    let decl = space.classes.decl(p)?;
+    if decl.array_dim != 1 {
+        return None;
+    }
+    Some((p, space.read(o, PropAddr::scalar(p)).ok()?.clone()))
+}
+
+fn read_scalar_bool(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<bool> {
+    let class = space.heap.get(o).ok()?.class;
+    let p = space.prop(class, name)?;
+    let decl = space.classes.decl(p)?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Bool) {
+        return None;
+    }
+    match space.read(o, PropAddr::scalar(p)).ok()? {
+        Value::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
+fn read_scalar_object(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<ObjRef> {
+    let class = space.heap.get(o).ok()?.class;
+    let p = space.prop(class, name)?;
+    let decl = space.classes.decl(p)?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
+        return None;
+    }
+    match space.read(o, PropAddr::scalar(p)).ok()? {
+        Value::Object(r) => *r,
+        _ => None,
+    }
+}
+
+fn read_finite_float(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<f32> {
+    let class = space.heap.get(o).ok()?.class;
+    let p = space.prop(class, name)?;
+    let decl = space.classes.decl(p)?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Float | PropKind::FloatAttribute) {
+        return None;
+    }
+    match space.read(o, PropAddr::scalar(p)).ok()? {
+        Value::Float(f) if f.is_finite() => Some(*f),
+        _ => None,
+    }
+}
+
+fn read_pawn_health_value(space: &ObjectSpace, o: ObjRef) -> Option<f32> {
+    let (_, val) = read_scalar_prop(space, o, "HealthPool")?;
+    let r = ow_world::pools::read_ref(space, &val).ok()?;
+    let (_, Some(pool)) = ow_world::pools::resolve(space, r).ok()? else {
+        return None;
+    };
+    read_finite_float(space, pool, "CurrentValue")
+}
+
+fn field_with_decl<'v>(
+    space: &'v ObjectSpace,
+    v: &'v Value,
+    name: &str,
+) -> Option<(&'v Value, &'v ow_object::layout::PropertyDecl)> {
+    let s = v.as_struct()?;
+    let layout = space.classes.struct_layout(s.ty)?;
+    let (entry, decl) = layout.field(space.names.find(name)?)?;
+    if decl.array_dim != 1 {
+        return None;
+    }
+    Some((s.fields.get(usize::try_from(entry).ok()?)?, decl))
+}
+
+fn vector_of(space: &ObjectSpace, v: &Value) -> Option<[f32; 3]> {
+    let mut out = [0.0f32; 3];
+    for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+        match field_with_decl(space, v, axis) {
+            Some((Value::Float(f), d)) if matches!(d.kind, PropKind::Float) && f.is_finite() => out[i] = *f,
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn rotator_of(space: &ObjectSpace, v: &Value) -> Option<Rotator> {
+    let mut r = [0i32; 3];
+    for (i, axis) in ["Pitch", "Yaw", "Roll"].iter().enumerate() {
+        match field_with_decl(space, v, axis) {
+            Some((Value::Int(n), d)) if matches!(d.kind, PropKind::Int) => r[i] = *n,
+            _ => return None,
+        }
+    }
+    Some(Rotator::new(r[0], r[1], r[2]))
+}
+
+fn read_transform(space: &ObjectSpace, o: ObjRef) -> Result<([f32; 3], Rotator), &'static str> {
+    let (_, loc) = read_scalar_prop(space, o, "Location").ok_or("no Location")?;
+    let loc = vector_of(space, &loc).ok_or("its Location is not a vector")?;
+    let (_, rot) = read_scalar_prop(space, o, "Rotation").ok_or("no Rotation")?;
+    let rot = rotator_of(space, &rot).ok_or("its Rotation is not a rotator")?;
+    Ok((loc, rot))
+}
+
+fn make_vector_value(space: &ObjectSpace, ty: StructId, coords: [f32; 3], what: &str) -> Result<Value, VmError> {
+    let layout = space
+        .classes
+        .struct_layout(ty)
+        .ok_or_else(|| bad_sync(what, format!("Vector struct {ty:?} has no layout")))?;
+    let mut fields = vec![Value::None; layout.slot_count() as usize];
+    for (slot, decl) in layout.fields() {
+        let name = space.names.text(decl.name);
+        let val = if name.eq_ignore_ascii_case("X") {
+            Value::Float(coords[0])
+        } else if name.eq_ignore_ascii_case("Y") {
+            Value::Float(coords[1])
+        } else if name.eq_ignore_ascii_case("Z") {
+            Value::Float(coords[2])
+        } else {
+            space.classes.zero_value(&decl.kind)
+        };
+        if let Some(target) = fields.get_mut(slot as usize) {
+            *target = val;
+        }
+    }
+    Ok(Value::structure(ty, fields))
+}
+
+fn make_rotator_value(space: &ObjectSpace, ty: StructId, rot: Rotator, what: &str) -> Result<Value, VmError> {
+    let layout = space
+        .classes
+        .struct_layout(ty)
+        .ok_or_else(|| bad_sync(what, format!("Rotator struct {ty:?} has no layout")))?;
+    let mut fields = vec![Value::None; layout.slot_count() as usize];
+    for (slot, decl) in layout.fields() {
+        let name = space.names.text(decl.name);
+        let val = if name.eq_ignore_ascii_case("Pitch") {
+            Value::Int(rot.pitch)
+        } else if name.eq_ignore_ascii_case("Yaw") {
+            Value::Int(rot.yaw)
+        } else if name.eq_ignore_ascii_case("Roll") {
+            Value::Int(rot.roll)
+        } else {
+            space.classes.zero_value(&decl.kind)
+        };
+        if let Some(target) = fields.get_mut(slot as usize) {
+            *target = val;
+        }
+    }
+    Ok(Value::structure(ty, fields))
+}
+
+/// Validates and pushes H4 `Mover` `(Location, Rotation, Velocity)` onto `pawn` (and `Rotation` onto
+/// `controller` when declared) using write-free preflight (`check_write_in`) before committing any write.
+fn push_mover_pose(
+    vm: &mut Vm,
+    pawn: ObjRef,
+    controller: Option<ObjRef>,
+    loc: [f32; 3],
+    rot: Rotator,
+    vel: [f32; 3],
+) -> Result<(), VmError> {
+    const WHAT: &str = "push_mover_pose";
+    check_resident_read_only(vm, pawn, WHAT)?;
+    let pawn_cls = vm.space.heap.get(pawn)?.class;
+    let Some(pawn_base) = vm.space.classes.by_path(PAWN_CLASS) else {
+        return Err(NotYet::not_read(format!("{WHAT}: {PAWN_CLASS} is not loaded"), RECORD).into());
+    };
+    if !vm.space.classes.is_child_of(pawn_cls, pawn_base) {
+        return Err(bad_sync(WHAT, format!("{} is not an {PAWN_CLASS}", ow_attr::eval::class_path(&vm.space, pawn))));
+    }
+
+    let validate_struct = |o: ObjRef, name: &str| -> Result<(PropId, StructId), VmError> {
+        let cls = vm.space.heap.get(o)?.class;
+        let p = vm
+            .space
+            .prop(cls, name)
+            .ok_or_else(|| bad_sync(WHAT, format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, o))))?;
+        let decl = vm
+            .space
+            .classes
+            .decl(p)
+            .ok_or_else(|| bad_sync(WHAT, format!("{name} has no declaration")))?;
+        if decl.array_dim != 1 {
+            return Err(bad_sync(WHAT, format!("{name} is not a scalar struct")));
+        }
+        let PropKind::Struct(sid) = decl.kind else {
+            return Err(bad_sync(WHAT, format!("{name} is not declared as a struct")));
+        };
+        if vm.defs.is_skipped_or_inherited(&vm.space, o, p) {
+            return Err(NotYet::not_read(format!("{WHAT}: {name} was skipped when decoded"), RECORD).into());
+        }
+        Ok((p, sid))
+    };
+
+    let (p_loc, loc_ty) = validate_struct(pawn, "Location")?;
+    let (p_rot, rot_ty) = validate_struct(pawn, "Rotation")?;
+    let opt_vel = if has_prop(&vm.space, pawn, "Velocity") {
+        let (p_vel, vel_ty) = validate_struct(pawn, "Velocity")?;
+        Some((p_vel, make_vector_value(&vm.space, vel_ty, vel, WHAT)?))
+    } else {
+        None
+    };
+    let opt_ctrl_rot = if let Some(ctrl) = controller
+        && vm.space.heap.get(ctrl).is_ok_and(|o| !o.destroyed)
+        && has_prop(&vm.space, ctrl, "Rotation")
+    {
+        check_resident_read_only(vm, ctrl, WHAT)?;
+        let (p_crot, crot_ty) = validate_struct(ctrl, "Rotation")?;
+        Some((ctrl, p_crot, make_rotator_value(&vm.space, crot_ty, rot, WHAT)?))
+    } else {
+        None
+    };
+
+    let loc_val = make_vector_value(&vm.space, loc_ty, loc, WHAT)?;
+    let rot_val = make_rotator_value(&vm.space, rot_ty, rot, WHAT)?;
+
+    // Dry-run every write before committing any slot.
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(p_loc), &[], &loc_val)?;
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(p_rot), &[], &rot_val)?;
+    if let Some((p_vel, ref vel_val)) = opt_vel {
+        vm.space
+            .heap
+            .check_write_in(&vm.space.classes, pawn, PropAddr::scalar(p_vel), &[], vel_val)?;
+    }
+    if let Some((ctrl, p_crot, ref crot_val)) = opt_ctrl_rot {
+        vm.space
+            .heap
+            .check_write_in(&vm.space.classes, ctrl, PropAddr::scalar(p_crot), &[], crot_val)?;
+    }
+
+    // Commit writes.
+    vm.space.write(pawn, PropAddr::scalar(p_loc), loc_val)?;
+    vm.space.write(pawn, PropAddr::scalar(p_rot), rot_val)?;
+    if let Some((p_vel, vel_val)) = opt_vel {
+        vm.space.write(pawn, PropAddr::scalar(p_vel), vel_val)?;
+    }
+    if let Some((ctrl, p_crot, crot_val)) = opt_ctrl_rot {
+        vm.space.write(ctrl, PropAddr::scalar(p_crot), crot_val)?;
+    }
+    Ok(())
+}
+
+fn object_path_and_archetype(vm: &Vm, o: ObjRef) -> Result<(String, Option<String>), VmError> {
+    let object = vm.space.heap.get(o)?;
+    Ok(match object.origin {
+        Origin::Export { package, index } | Origin::Resource { package, index } => {
+            let pkg = vm.defs.packages().get(package);
+            let path = format!("{}.{}", pkg.name, pkg.path_of(index).unwrap_or_default());
+            let archetype = pkg
+                .object(index)
+                .ok()
+                .map(|e| e.archetype)
+                .filter(|&a| a != 0)
+                .and_then(|a| pkg.path_of(a).ok());
+            (path, archetype)
+        }
+        _ => (vm.space.names.text(object.name).into_owned(), None),
+    })
+}
+
+fn object_label(vm: &Vm, o: ObjRef) -> String {
+    object_path_and_archetype(vm, o)
+        .map(|(p, _)| p)
+        .unwrap_or_else(|_| format!("{o:?}"))
+}
+
+fn pawn_actor_of(vm: &Vm, o: ObjRef) -> Result<Result<PawnActor, String>, VmError> {
+    let (path, archetype) = object_path_and_archetype(vm, o)?;
+    let (location, rotation) = match read_transform(&vm.space, o) {
+        Ok(t) => t,
+        Err(why) => return Ok(Err(format!("{path}: {why}"))),
+    };
+    Ok(Ok(PawnActor {
+        path,
+        class: ow_attr::eval::class_path(&vm.space, o),
+        archetype,
+        location,
+        rotation,
+    }))
+}
+
+fn read_world_pawns(vm: &Vm) -> Result<(Vec<PawnActor>, Vec<String>), VmError> {
+    let Some(pawn_class) = vm.space.classes.by_path(PAWN_CLASS) else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let list = {
+        let actors = ow_world::actors::actors_of(vm)?;
+        actors
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+            .list()
+            .to_vec()
+    };
+    let mut out = Vec::new();
+    let mut unplaced = Vec::new();
+    for o in list {
+        let object = vm.space.heap.get(o)?;
+        if object.destroyed || !vm.space.classes.is_child_of(object.class, pawn_class) {
+            continue;
+        }
+        match pawn_actor_of(vm, o)? {
+            Ok(p) => out.push(p),
+            Err(why) => unplaced.push(why),
+        }
+    }
+    Ok((out, unplaced))
+}

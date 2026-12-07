@@ -66,21 +66,33 @@ fn main() -> ExitCode {
             ),
             Err(code) => code,
         },
-        Command::Play { game, map, script, vsync, size, screenshot, weapon, arms, pawns, world, world_pawns } => {
-            match check(&game) {
-                Ok(()) => play(
-                    &game,
-                    &map,
-                    script.as_deref(),
-                    weapon.as_deref(),
-                    world,
-                    Some(PlayWindow { vsync, size, screenshot, arms, pawns, world_pawns }),
-                ),
-                Err(code) => code,
-            }
-        }
-        Command::PlayHeadless { game, map, script, weapon, world } => match check(&game) {
-            Ok(()) => play(&game, &map, Some(&script), weapon.as_deref(), world, None),
+        Command::Play {
+            game,
+            map,
+            script,
+            vsync,
+            size,
+            screenshot,
+            weapon,
+            arms,
+            pawns,
+            world,
+            world_pawns,
+            ui_swfs,
+        } => match check(&game) {
+            Ok(()) => play(
+                &game,
+                &map,
+                script.as_deref(),
+                weapon.as_deref(),
+                world,
+                &ui_swfs,
+                Some(PlayWindow { vsync, size, screenshot, arms, pawns, world_pawns }),
+            ),
+            Err(code) => code,
+        },
+        Command::PlayHeadless { game, map, script, weapon, world, ui_swfs } => match check(&game) {
+            Ok(()) => play(&game, &map, Some(&script), weapon.as_deref(), world, &ui_swfs, None),
             Err(code) => code,
         },
         Command::Window { game, frames, vsync, time_limit } => match check(&game) {
@@ -415,24 +427,28 @@ struct PlayWindow {
 }
 
 /// `--play` (with `window`) or a headless `--play-script` (lane H4-PLAY), on the map loaded as a world unless
-/// `on_world` is off (lane H-WORLD).
+/// `on_world` is off (lane H-WORLD / H-PLAY-SYNC).
 fn play(
     game: &Path,
     map: &str,
     script: Option<&Path>,
     weapon: Option<&Path>,
     on_world: bool,
+    ui_swfs: &[PathBuf],
     window: Option<PlayWindow>,
 ) -> ExitCode {
     use ow_host::movement::sanctuary;
-    use ow_host::play::{self, InputCollector, PlayDrawReport, PlayDrawer, PlayStats, PlayWorld};
+    use ow_host::play::script::parse_play_script;
+    use ow_host::play::ui_layer::{HeadlessUiHost, WindowedUiLayer, load_movie_descriptor};
+    use ow_host::play::world_sync::{GameplayBuilder, GameplayStep, GameplayWorldLink, build_installed_gameplay};
+    use ow_host::play::{self, ActionBridge, InputCollector, PlayDrawReport, PlayDrawer, PlayStats, PlayWorld};
     let Ok(install) = ow_host::find_install(game) else {
         return ExitCode::from(1);
     };
     let script = match script {
         Some(path) => match std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
-            .and_then(|text| ow_host::movement::walk::parse_script(&text))
+            .and_then(|text| parse_play_script(&text))
         {
             Ok(script) => Some(script),
             Err(e) => {
@@ -442,6 +458,16 @@ fn play(
         },
         None => None,
     };
+    let mut ui_movies = Vec::with_capacity(ui_swfs.len());
+    for swf_path in ui_swfs {
+        match load_movie_descriptor(swf_path) {
+            Ok(desc) => ui_movies.push(desc),
+            Err(e) => {
+                eprintln!("ow-host: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
     let (map, map_file) = match sanctuary::resolve_map(&install.cooked, map) {
         Ok(m) => m,
         Err(e) => {
@@ -467,6 +493,7 @@ fn play(
     };
     print!("{spawn_text}");
     // The held weapon (lane H4-WEAPON): the file's, evaluated through ow-items, or the equipped one (NotYet).
+    let weapon_override = weapon.is_some();
     let stats = match weapon {
         Some(path) => {
             let spec = match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| ow_host::weapon::parse_spec(&t)) {
@@ -513,16 +540,32 @@ fn play(
         .map(|p| format!("{} ({})", p.path, p.mesh))
         .collect();
     let sanctuary::Loaded { scene, mut defs, mut space, collision, .. } = loaded;
-    // The map as a world (lane H-WORLD), on its own thread, in Off: the slice gate counts only there.
-    let world = if on_world {
+    // The map as a Wave-2 GameplayWorld (lane H-PLAY-SYNC), on its own thread, in Off: the slice gate counts only there.
+    let gameplay = if on_world {
+        let (nav_map, nav_problems) = ow_host::nav::NavMap::from_scene(&scene, &defs);
+        if !nav_problems.is_empty() {
+            println!("navmesh: {} meshes loaded, {} read problems", nav_map.meshes().len(), nav_problems.len());
+        }
         let (cooked, name) = (install.cooked.clone(), map.clone());
-        let build: ow_host::world::Builder =
-            Box::new(move || ow_host::world::build_installed(cooked, name, ow_core::ParityMode::Off));
-        match ow_host::world::WorldLink::spawn(build) {
+        let world_collision = collision.world.clone();
+        let world_gun = gun.clone();
+        let headless_movies = if window.is_none() { ui_movies.clone() } else { Vec::new() };
+        let build: GameplayBuilder = Box::new(move || {
+            build_installed_gameplay(
+                cooked,
+                name,
+                world_collision,
+                nav_map,
+                world_gun,
+                weapon_override,
+                headless_movies,
+            )
+        });
+        match GameplayWorldLink::spawn(build) {
             Ok((link, summary)) => {
                 print!("{}", summary.text());
                 let pawns = summary.pawns.clone();
-                Some((Box::new(link) as Box<dyn ow_host::world::WorldTick>, pawns))
+                Some((Box::new(link) as Box<dyn GameplayStep>, pawns))
             }
             Err(e) => {
                 eprintln!("ow-host: loading {map} as a world: {e}");
@@ -535,8 +578,29 @@ fn play(
     };
     let Some(window) = window else {
         let Some(script) = script else { return ExitCode::from(2) };
+        let standalone_ui = if !on_world && !ui_movies.is_empty() {
+            let mut host = HeadlessUiHost::new();
+            for desc in &ui_movies {
+                if let Err(e) = host.load_movie(desc) {
+                    eprintln!("ow-host: loading headless UI movie {}: {e}", desc.path);
+                    return ExitCode::from(1);
+                }
+            }
+            Some(host)
+        } else {
+            None
+        };
         let started = Instant::now();
-        return match play::run_headless_on(collision.world, mover, script, &play::HEADLESS_FRAMES, gun, labels, world) {
+        return match play::run_headless_gameplay(
+            collision.world,
+            mover,
+            script,
+            &play::HEADLESS_FRAMES,
+            gun,
+            labels,
+            gameplay.map(|(link, _)| link),
+            standalone_ui,
+        ) {
             Ok(stats) => {
                 print!("{}", play::stats_text(&stats));
                 println!("headless play in {} ms", millis(started.elapsed()));
@@ -586,7 +650,7 @@ fn play(
     // pawns from their archetypes (lane H-WORLD): the look is read through the scene's store, never the world's.
     let mut world_drawn = Vec::new();
     if !window.world_pawns.is_empty()
-        && let Some((_, placed)) = &world
+        && let Some((_, placed)) = &gameplay
     {
         for actor in placed {
             let Some(archetype) = &actor.archetype else {
@@ -603,7 +667,7 @@ fn play(
             }
         }
     }
-    let pawns = if window.pawns.is_empty() && world_drawn.is_empty() {
+    let pawns = if window.pawns.is_empty() && world_drawn.is_empty() && gameplay.is_none() {
         None
     } else {
         let mut loaded = world_drawn;
@@ -642,14 +706,17 @@ fn play(
         ow_core::fmt::fmt_f(play::step_seconds(), 6),
         play::MAX_STEPS_PER_FRAME
     );
-    let source = Box::new(move |path: &str| texture_or_lighting(&defs, &scene, &library, &baked, path));
+    let defs_cell = Rc::new(RefCell::new(defs));
+    let space_cell = Rc::new(RefCell::new(space));
+    let tex_defs = Rc::clone(&defs_cell);
+    let source = Box::new(move |path: &str| texture_or_lighting(&tex_defs.borrow(), &scene, &library, &baked, path));
     let stats = Rc::new(RefCell::new(PlayStats::default()));
     let draw = Rc::new(RefCell::new(PlayDrawReport::default()));
     let end_shot = window.screenshot.as_ref().map(|p| {
         let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         p.with_file_name(format!("{stem}_end.png"))
     });
-    let drawer = PlayDrawer::new(
+    let mut drawer = PlayDrawer::new(
         plan,
         lighting,
         source,
@@ -660,12 +727,42 @@ fn play(
     )
     .with_arms(arms)
     .with_pawns(pawns);
-    let mut sim = PlayWorld::new(collision.world, mover, script, Rc::clone(&stats)).with_gun(gun, labels, !scripted);
-    if let Some((link, pawns)) = world {
-        sim = sim.with_world(link, pawns);
+    if !window.world_pawns.is_empty() {
+        let roots = window.world_pawns.clone();
+        let spawner_defs = Rc::clone(&defs_cell);
+        let spawner_space = Rc::clone(&space_cell);
+        drawer = drawer.with_pawn_spawner(Box::new(move |snap, placement| {
+            let archetype = snap
+                .actor
+                .archetype
+                .as_deref()
+                .ok_or_else(|| format!("world pawn {} names no archetype", snap.actor.path))?;
+            ow_host::anim::pawns::load_archetype(
+                &mut spawner_defs.borrow_mut(),
+                &mut spawner_space.borrow_mut(),
+                &snap.actor.path,
+                archetype,
+                &roots,
+                placement,
+            )
+        }));
+    }
+    if !ui_movies.is_empty() {
+        drawer = drawer.with_ui(WindowedUiLayer::with_movies(ui_movies));
+    }
+    let action_bridge = ActionBridge::default();
+    let mut sim = PlayWorld::new(collision.world, mover, None, Rc::clone(&stats))
+        .with_gun(gun, labels, !scripted)
+        .with_action_bridge(action_bridge.clone());
+    if let Some(script) = script {
+        sim = sim.with_play_script(script);
+    }
+    if let Some((link, _)) = gameplay {
+        sim = sim.with_gameplay_world(link);
     }
     let options = RunOptions { frames: None, vsync: window.vsync, time_limit: None };
-    let code = match app::run_play(options, sim, Some(Box::new(drawer)), InputCollector::new(!scripted)) {
+    let input = InputCollector::new(!scripted).with_action_bridge(action_bridge);
+    let code = match app::run_play(options, sim, Some(Box::new(drawer)), input) {
         Ok(report) => print_run(&report, options),
         Err(e) => {
             eprintln!("ow-host: {e}");

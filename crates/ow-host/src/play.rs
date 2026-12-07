@@ -36,23 +36,38 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use ow_core::num::{atan_f64, tan_f64, trunc_i32_f64};
 use ow_core::sim::DEFAULT_STEP_SECONDS;
 use ow_core::units::Rotator;
 
+use crate::anim::arms::ArmsAction;
+use crate::anim::pawns::{Pawn, PawnLayer, PawnRole, SyncReport, WorldPawnSnapshot, loot_marker_pawn};
 use crate::camera::{Controls, FlyCamera, PITCH_LIMIT};
+use crate::down::{DownConfig, DownConstraints, DownPhase};
 use crate::draw::DrawPlan;
-use crate::frame::{self, Mat4};
+use crate::frame::{self, Mat4, Placement};
 use crate::movement::collide::CollisionWorld;
-use crate::movement::geom::{V3, floor_index};
-use crate::movement::mover::{MoveInput, Mover};
+use crate::movement::geom::{V3, ZERO, floor_index};
+use crate::movement::mover::{MoveInput, MovementParams, Mover};
 use crate::movement::walk::{PathDigest, ScriptCursor, Segment};
+use crate::play::script::{PlayScript, SegmentActions};
+use crate::play::ui_layer::{HeadlessUiHost, WindowedUiLayer};
+use crate::play::world_sync::{GameplayStep, GameplayStepRequest, PAWN_HIT_BRUSH_SENTINEL};
 use crate::render::{DrawReport, Drawer, Lighting, SceneRenderer, TextureSource};
-use crate::sim::{HostCommand, PlayInput, ShotView, SimError, Simulation, Snapshot, ViewPose};
+use crate::sim::{
+    GameplayStop, HostCommand, HudSnapshot, PlayActions, PlayInput, ShotView, SimError, Simulation, Snapshot,
+    UiSnapshot, ViewPose,
+};
 use crate::weapon::{Gun, RangeSource, Shot};
 use crate::world::{WorldFrame, WorldTick};
+
+pub mod script;
+pub mod ui_layer;
+pub mod world_sync;
 
 /// The simulation step: `--walk`'s, decision D13's default 1/60 s, as `f64`.
 pub fn step_seconds() -> f64 {
@@ -107,6 +122,44 @@ pub fn view_projection_near(view: &ViewPose, width: u32, height: u32, near: f32)
 
 // ------------------------------------------------------------------------------------------------------ input
 
+/// Lock-free bridge carrying one-shot `E`/`R`/`F` action presses from [`InputCollector::take`] to
+/// [`PlayWorld::step`] without altering `PlayInput` or `app.rs` (lane H-PLAY-SYNC).
+#[derive(Debug, Clone, Default)]
+pub struct ActionBridge(Arc<AtomicU8>);
+
+impl ActionBridge {
+    const INTERACT_BIT: u8 = 1 << 0;
+    const RELOAD_BIT: u8 = 1 << 1;
+    const PHASELOCK_BIT: u8 = 1 << 2;
+
+    /// Records any pressed flags from `actions`.
+    pub fn push(&self, actions: PlayActions) {
+        let mut bits = 0u8;
+        if actions.interact {
+            bits |= Self::INTERACT_BIT;
+        }
+        if actions.reload {
+            bits |= Self::RELOAD_BIT;
+        }
+        if actions.phaselock {
+            bits |= Self::PHASELOCK_BIT;
+        }
+        if bits != 0 {
+            self.0.fetch_or(bits, Ordering::Release);
+        }
+    }
+
+    /// Drains all recorded action flags since the previous take.
+    pub fn take(&self) -> PlayActions {
+        let bits = self.0.swap(0, Ordering::AcqRel);
+        PlayActions::new(
+            (bits & Self::INTERACT_BIT) != 0,
+            (bits & Self::RELOAD_BIT) != 0,
+            (bits & Self::PHASELOCK_BIT) != 0,
+        )
+    }
+}
+
 /// Host-side input: winit events in, one [`PlayInput`] per frame out (module documentation).
 #[derive(Debug, Clone, Default)]
 pub struct InputCollector {
@@ -122,6 +175,12 @@ pub struct InputCollector {
     look: bool,
     /// The trigger was pressed since the last message (a click shorter than a frame still counts).
     fire_press: bool,
+    /// Interact (`E`), reload (`R`), and Phaselock (`F`) presses latched since the last message (lane H-PLAY-SYNC).
+    interact: bool,
+    reload: bool,
+    phaselock: bool,
+    /// Optional bridge delivering one-shot action presses to `PlayWorld` during `take()`.
+    action_bridge: Option<ActionBridge>,
 }
 
 impl InputCollector {
@@ -129,6 +188,21 @@ impl InputCollector {
     /// F1 do nothing, and the cursor is left alone).
     pub fn new(interactive: bool) -> InputCollector {
         InputCollector { interactive, want_grab: interactive, ..InputCollector::default() }
+    }
+
+    /// Connects an [`ActionBridge`] so [`InputCollector::take`] forwards `E`/`R`/`F` presses to [`PlayWorld`].
+    pub fn with_action_bridge(mut self, bridge: ActionBridge) -> InputCollector {
+        self.action_bridge = Some(bridge);
+        self
+    }
+
+    /// Drains pending `E` (interact), `R` (reload), and `F` (Phaselock) action presses directly.
+    pub fn take_actions(&mut self) -> PlayActions {
+        PlayActions::new(
+            std::mem::take(&mut self.interact),
+            std::mem::take(&mut self.reload),
+            std::mem::take(&mut self.phaselock),
+        )
     }
 
     pub fn wants_grab(&self) -> bool {
@@ -183,8 +257,15 @@ impl InputCollector {
             KeyCode::KeyS => self.held.back = down,
             KeyCode::KeyA => self.held.left = down,
             KeyCode::KeyD => self.held.right = down,
-            KeyCode::KeyE => self.held.up = down,
+            KeyCode::KeyE => {
+                self.held.up = down;
+                if press {
+                    self.interact = true;
+                }
+            }
             KeyCode::KeyQ => self.held.down = down,
+            KeyCode::KeyR if press => self.reload = true,
+            KeyCode::KeyF if press => self.phaselock = true,
             KeyCode::ShiftLeft | KeyCode::ShiftRight => self.held.fast = down,
             KeyCode::Space if press => self.jump = true,
             _ => {}
@@ -214,6 +295,9 @@ impl InputCollector {
     pub fn focus_lost(&mut self) {
         self.held = PlayInput::default();
         self.jump = false;
+        self.interact = false;
+        self.reload = false;
+        self.phaselock = false;
         self.want_grab = false;
     }
 
@@ -241,6 +325,14 @@ impl InputCollector {
         let pressed = std::mem::take(&mut self.fire_press);
         out.fire = self.held.fire || pressed;
         out.jump = std::mem::take(&mut self.jump);
+        if let Some(bridge) = &self.action_bridge {
+            let actions = PlayActions::new(
+                std::mem::take(&mut self.interact),
+                std::mem::take(&mut self.reload),
+                std::mem::take(&mut self.phaselock),
+            );
+            bridge.push(actions);
+        }
         out.toggle_fly = std::mem::take(&mut self.toggle_fly);
         out.yaw = yaw;
         out.pitch = pitch;
@@ -277,6 +369,16 @@ pub struct PlayStats {
     pub shot_digest: PathDigest,
     /// The loaded world's side of the run, when there is one (lane H-WORLD).
     pub world: Option<WorldStats>,
+    /// Wave-2 gameplay counters and state snapshots (lane H-PLAY-SYNC).
+    pub combat_hits: u64,
+    pub combat_kills: u64,
+    pub interact_uses: u64,
+    pub phaselock_casts: u64,
+    pub respawns: u64,
+    pub hud: Option<HudSnapshot>,
+    pub ui: Option<UiSnapshot>,
+    /// Non-fatal subsystem stops (`NotYet` / errors) recorded over the run without swallowing.
+    pub gameplay_stops: Vec<GameplayStop>,
 }
 
 /// What the loaded world did over a play run (lane H-WORLD).
@@ -316,11 +418,21 @@ impl WorldStats {
 pub struct PlayWorld {
     world: CollisionWorld,
     mover: Mover,
+    standing_params: MovementParams,
+    down_constraints: DownConstraints,
+    down_constraints_active: bool,
     prev_eye: V3,
     accumulator: f64,
     script: Option<ScriptCursor>,
+    script_actions: Vec<SegmentActions>,
+    /// Last script segment index whose first-tick extra action was consumed.
+    segment_action_fired: Option<usize>,
     held: PlayInput,
     jump: bool,
+    interact_latched: bool,
+    reload_latched: bool,
+    phaselock_latched: bool,
+    action_bridge: Option<ActionBridge>,
     /// Turn received and not yet stepped, rotator units (yaw, pitch).
     turn: (i32, i32),
     fly: Option<FlyCamera>,
@@ -342,21 +454,39 @@ pub struct PlayWorld {
     echo: bool,
     /// The loaded world, ticked once per step (lane H-WORLD).
     loaded: Option<Box<dyn WorldTick>>,
+    /// Full Wave-2 gameplay world sync pipeline (lane H-PLAY-SYNC, `ParityMode::Off` only).
+    gameplay: Option<Box<dyn GameplayStep>>,
+    /// Optional standalone headless Ruffle UI host (for `--no-world --ui-swf` or headless UI tests).
+    headless_ui: Option<HeadlessUiHost>,
+    last_pawn_snapshots: Option<Vec<WorldPawnSnapshot>>,
+    last_hud: Option<HudSnapshot>,
+    last_ui: Option<UiSnapshot>,
 }
 
 impl PlayWorld {
     /// The pawn `mover` in `world`; driven by `script` when given, else by [`HostCommand::Play`] messages.
     pub fn new(world: CollisionWorld, mover: Mover, script: Option<Vec<Segment>>, stats: Rc<RefCell<PlayStats>>) -> PlayWorld {
         let prev_eye = mover.eye();
+        let standing_params = mover.params;
+        let down_constraints = DownConstraints::for_phase(DownPhase::Alive, &DownConfig::default(), false);
         stats.borrow_mut().end = mover.location;
         PlayWorld {
             world,
             mover,
+            standing_params,
+            down_constraints,
+            down_constraints_active: false,
             prev_eye,
             accumulator: 0.0,
             script: script.map(|s| ScriptCursor::new(s, step_seconds())),
+            script_actions: Vec::new(),
+            segment_action_fired: None,
             held: PlayInput::default(),
             jump: false,
+            interact_latched: false,
+            reload_latched: false,
+            phaselock_latched: false,
+            action_bridge: None,
             turn: (0, 0),
             fly: None,
             viewport: (0, 0),
@@ -370,7 +500,28 @@ impl PlayWorld {
             labels: Vec::new(),
             echo: false,
             loaded: None,
+            gameplay: None,
+            headless_ui: None,
+            last_pawn_snapshots: None,
+            last_hud: None,
+            last_ui: None,
         }
+    }
+
+    /// Connects an [`ActionBridge`] populated by [`InputCollector::take`] so interactive `E`/`R`/`F` presses reach
+    /// [`PlayWorld::step`] alongside [`HostCommand::PlayActions`].
+    pub fn with_action_bridge(mut self, bridge: ActionBridge) -> PlayWorld {
+        self.action_bridge = Some(bridge);
+        self
+    }
+
+    /// Replaces the script with an extended [`PlayScript`] (preserving `walk` segments plus per-segment
+    /// `interact`, `reload`, and `phaselock` actions).
+    pub fn with_play_script(mut self, play_script: PlayScript) -> PlayWorld {
+        self.script = Some(ScriptCursor::new(play_script.segments, step_seconds()));
+        self.script_actions = play_script.actions;
+        self.segment_action_fired = None;
+        self
     }
 
     /// The same play run on a loaded world (lane H-WORLD): `world` is ticked once per step, after the mover, and
@@ -379,6 +530,40 @@ impl PlayWorld {
         self.loaded = Some(world);
         let last = WorldFrame { pawns, ..WorldFrame::default() };
         self.stats.borrow_mut().world = Some(WorldStats { last, ..WorldStats::default() });
+        self
+    }
+
+    /// Attaches a full Wave-2 [`GameplayStep`] driver (lane H-PLAY-SYNC, `ParityMode::Off` only):
+    /// syncs H4 `Mover` <-> world player pawn, gates inputs/movement/view through `DownConstraints`,
+    /// and drives AI, weapon combat, interact/Phaselock, down-state/respawn, pawn snapshots, and headless UI.
+    pub fn with_gameplay_world(mut self, gameplay: Box<dyn GameplayStep>) -> PlayWorld {
+        let initial_frame = gameplay.initial_frame();
+        let initial_pawns = gameplay.initial_pawn_snapshots();
+        let initial_constraints = gameplay.initial_down_constraints();
+        let initial_hud = gameplay.initial_hud();
+        let initial_ui = gameplay.initial_ui();
+        self.down_constraints = initial_constraints;
+        self.down_constraints_active = true;
+        self.last_pawn_snapshots = Some(initial_pawns);
+        self.last_hud = Some(initial_hud.clone());
+        self.last_ui = initial_ui.clone();
+        {
+            let mut stats = self.stats.borrow_mut();
+            stats.world = Some(WorldStats { last: initial_frame, ..WorldStats::default() });
+            stats.hud = Some(initial_hud);
+            stats.ui = initial_ui;
+        }
+        self.gameplay = Some(gameplay);
+        self
+    }
+
+    /// Attaches a standalone headless Ruffle UI host (used when running without a `GameplayWorld`, e.g.
+    /// `--no-world --ui-swf`).
+    pub fn with_headless_ui(mut self, mut ui: HeadlessUiHost) -> PlayWorld {
+        let snap = ui.snapshot();
+        self.last_ui = Some(snap.clone());
+        self.stats.borrow_mut().ui = Some(snap);
+        self.headless_ui = Some(ui);
         self
     }
 
@@ -391,6 +576,11 @@ impl PlayWorld {
         self
     }
 
+    /// Current down-state constraints active on this play simulation.
+    pub fn down_constraints(&self) -> DownConstraints {
+        self.down_constraints
+    }
+
     /// One step's trigger: the script segment's, else the player's, held or latched since the last step (never while
     /// the fly camera is on). The latch is used up by the step either way.
     fn trigger(&mut self, segment: Option<usize>) -> bool {
@@ -399,6 +589,31 @@ impl PlayWorld {
             (Some(cursor), Some(s)) => cursor.script().get(s).is_some_and(|s| s.fire),
             (Some(_), None) => false,
             (None, _) => (self.fire || latched) && self.fly.is_none(),
+        }
+    }
+
+    /// One step's one-shot gameplay actions (`interact`, `reload`, `phaselock`): the script segment's first tick,
+    /// else the player's latched presses (never while the fly camera is on).
+    fn step_actions(&mut self, segment: Option<usize>) -> SegmentActions {
+        let player = SegmentActions {
+            interact: std::mem::take(&mut self.interact_latched),
+            reload: std::mem::take(&mut self.reload_latched),
+            phaselock: std::mem::take(&mut self.phaselock_latched),
+        };
+        if self.fly.is_some() {
+            return SegmentActions::none();
+        }
+        match (&self.script, segment) {
+            (Some(_), Some(seg)) => {
+                if self.segment_action_fired != Some(seg) {
+                    self.segment_action_fired = Some(seg);
+                    self.script_actions.get(seg).copied().unwrap_or_default()
+                } else {
+                    SegmentActions::none()
+                }
+            }
+            (Some(_), None) => SegmentActions::none(),
+            (None, _) => player,
         }
     }
 
@@ -459,20 +674,47 @@ impl PlayWorld {
                 None => Some(FlyCamera::at(self.view(1.0).eye, self.view(1.0).rotation)),
             };
         }
-        self.held = *input;
-        self.fire = input.fire;
-        self.fire_latched |= input.fire;
+        // Gate pawn inputs through active DownConstraints (debug FlyCamera bypasses pawn gating).
+        let effective = if self.down_constraints_active && self.fly.is_none() {
+            self.down_constraints.gate_play_input(*input)
+        } else {
+            *input
+        };
+        self.held = effective;
+        self.fire = effective.fire;
+        self.fire_latched |= effective.fire;
         match self.fly.as_mut() {
             Some(fly) => {
                 fly.yaw = (f64::from(fly.yaw) + f64::from(input.yaw)).rem_euclid(65536.0) as f32;
                 fly.pitch = (fly.pitch + input.pitch as f32).clamp(-PITCH_LIMIT, PITCH_LIMIT);
             }
             None if self.script.is_none() => {
-                self.jump |= input.jump;
-                self.turn = (self.turn.0.saturating_add(input.yaw), self.turn.1.saturating_add(input.pitch));
+                self.jump |= effective.jump;
+                self.turn = (
+                    self.turn.0.saturating_add(effective.yaw),
+                    self.turn.1.saturating_add(effective.pitch),
+                );
             }
             None => {}
         }
+    }
+
+    fn hear_actions(&mut self, mut actions: PlayActions) {
+        if self.fly.is_some() || self.script.is_some() {
+            return;
+        }
+        if self.down_constraints_active {
+            if !self.down_constraints.allow_fire {
+                actions.reload = false;
+            }
+            if self.down_constraints.phase != DownPhase::Alive {
+                actions.interact = false;
+                actions.phaselock = false;
+            }
+        }
+        self.interact_latched |= actions.interact;
+        self.reload_latched |= actions.reload;
+        self.phaselock_latched |= actions.phaselock;
     }
 
     /// The view at `alpha` (0: the step before the last, 1: the last) of the way between the last two steps.
@@ -483,14 +725,50 @@ impl PlayWorld {
         let eye = self.mover.eye();
         let a = alpha.clamp(0.0, 1.0);
         let lerp = |i: usize| (self.prev_eye[i] + (eye[i] - self.prev_eye[i]) * a) as f32;
-        let p = &self.mover.params;
-        let pitch = self.mover.view.pitch.saturating_add(self.turn.1).clamp(p.view_pitch_min, p.view_pitch_max);
-        let yaw = frame::normalize_axis(self.mover.view.yaw.wrapping_add(self.turn.0));
+        let (min_pitch, max_pitch) = if self.down_constraints_active {
+            (
+                self.down_constraints.pitch_min.max(self.mover.params.view_pitch_min),
+                self.down_constraints.pitch_max.min(self.mover.params.view_pitch_max),
+            )
+        } else {
+            (self.mover.params.view_pitch_min, self.mover.params.view_pitch_max)
+        };
+        let (turn_yaw, turn_pitch) = if self.down_constraints_active && !self.down_constraints.allow_look {
+            (0, 0)
+        } else {
+            self.turn
+        };
+        let pitch = self.mover.view.pitch.saturating_add(turn_pitch).clamp(min_pitch, max_pitch);
+        let yaw = frame::normalize_axis(self.mover.view.yaw.wrapping_add(turn_yaw));
         ViewPose { eye: [lerp(0), lerp(1), lerp(2)], rotation: Rotator::new(pitch, yaw, 0), fly: false }
     }
 
     fn finished(&self) -> bool {
         self.script.as_ref().is_some_and(ScriptCursor::done)
+    }
+
+    fn record_shot(&mut self, shot: Shot, label_override: Option<String>) {
+        let label = match label_override {
+            Some(l) => l,
+            None => shot.hit.map_or_else(String::new, |h| {
+                if h.brush == PAWN_HIT_BRUSH_SENTINEL {
+                    "pawn".to_string()
+                } else {
+                    self.label(h.brush)
+                }
+            }),
+        };
+        let mut stats = self.stats.borrow_mut();
+        let end = shot
+            .hit
+            .map_or_else(|| add_v(shot.origin, shot.direction, shot.range), |h| h.point);
+        stats.shot_digest.push(end);
+        stats.shot_digest.push([shot.step as f64, *shot.damage.as_ref().unwrap_or(&-1.0), shot.range]);
+        self.last_shot = Some((shot.step, shot.hit.map(|h| h.point), shot.damage.is_ok()));
+        if self.echo {
+            println!("{}", shot_text(stats.shots.len(), &shot, &label));
+        }
+        stats.shots.push((shot, label));
     }
 }
 
@@ -500,7 +778,14 @@ impl Simulation for PlayWorld {
             match command {
                 HostCommand::Resized { width, height } => self.viewport = (*width, *height),
                 HostCommand::Play(input) => self.hear(input),
+                HostCommand::PlayActions(actions) => self.hear_actions(*actions),
                 _ => {}
+            }
+        }
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            let bridged = bridge.take();
+            if bridged.any() {
+                self.hear_actions(bridged);
             }
         }
         let dt = step_seconds();
@@ -508,11 +793,30 @@ impl Simulation for PlayWorld {
         self.accumulator += real_dt.as_secs_f64();
         let mut taken = 0u32;
         let shots_before = self.stats.borrow().shots.len();
+        let mut frame_arms_action: Option<ArmsAction> = None;
+        let mut frame_diagnostics: Vec<GameplayStop> = Vec::new();
         while self.accumulator >= dt && taken < MAX_STEPS_PER_FRAME && !self.finished() {
-            let Some((segment, input)) = self.next_input() else { break };
+            let Some((segment, mut input)) = self.next_input() else { break };
             // Segments the cursor passed without a tick end where the previous one did.
             if let Some(segment) = segment {
                 self.report_segments_before(segment);
+            }
+            let mut actions = self.step_actions(segment);
+            let mut held = self.trigger(segment);
+            if self.down_constraints_active {
+                self.mover.params = self.down_constraints.apply_to_movement_params(self.standing_params);
+                input = self
+                    .down_constraints
+                    .gate_move_input(input)
+                    .map_err(|e| SimError { message: e.to_string() })?;
+                if !self.down_constraints.allow_fire {
+                    held = false;
+                    actions.reload = false;
+                }
+                if self.down_constraints.phase != DownPhase::Alive {
+                    actions.interact = false;
+                    actions.phaselock = false;
+                }
             }
             self.prev_eye = self.mover.eye();
             self.mover.tick(&self.world, &input, dt);
@@ -528,24 +832,103 @@ impl Simulation for PlayWorld {
             }
             let step = stats.steps;
             drop(stats);
-            if let Some(world) = self.loaded.as_mut() {
-                let frame = world.tick(DEFAULT_STEP_SECONDS);
-                if let Some(w) = self.stats.borrow_mut().world.as_mut() {
-                    w.record(step, frame);
+
+            if let Some(mut gameplay) = self.gameplay.take() {
+                let req = GameplayStepRequest {
+                    step,
+                    dt: DEFAULT_STEP_SECONDS,
+                    mover_location: self.mover.location,
+                    mover_rotation: self.mover.view,
+                    mover_velocity: self.mover.velocity,
+                    eye: self.mover.eye(),
+                    fire_held: held,
+                    reload_pressed: actions.reload,
+                    interact_pressed: actions.interact,
+                    phaselock_pressed: actions.phaselock,
+                    fly_active: self.fly.is_some(),
+                };
+                let reply = gameplay.step_gameplay(&req);
+                self.gameplay = Some(gameplay);
+
+                self.down_constraints = reply.down_constraints;
+                self.mover.params = self.down_constraints.apply_to_movement_params(self.standing_params);
+                if let Some(handoff) = reply.respawn_handoff {
+                    handoff
+                        .apply_to_mover(&mut self.mover, self.standing_params)
+                        .map_err(|e| SimError { message: e.to_string() })?;
+                    self.prev_eye = self.mover.eye();
+                    let mut stats = self.stats.borrow_mut();
+                    stats.respawns = stats.respawns.saturating_add(1);
+                    stats.end = self.mover.location;
+                } else if let Some((loc, rot)) = reply.authoritative_teleport
+                    && loc.iter().all(|c| c.is_finite())
+                {
+                    let prev = self.mover.location;
+                    let next = [f64::from(loc[0]), f64::from(loc[1]), f64::from(loc[2])];
+                    let jump_dist = (next[0] - prev[0])
+                        .abs()
+                        .max((next[1] - prev[1]).abs())
+                        .max((next[2] - prev[2]).abs());
+                    self.mover.location = next;
+                    if jump_dist > 32.0 {
+                        self.mover.velocity = ZERO;
+                    }
+                    let pitch = frame::normalize_axis(rot.pitch)
+                        .clamp(self.mover.params.view_pitch_min, self.mover.params.view_pitch_max);
+                    let yaw = frame::normalize_axis(rot.yaw);
+                    self.mover.view = Rotator::new(pitch, yaw, 0);
+                    self.prev_eye = self.mover.eye();
+                    self.stats.borrow_mut().end = self.mover.location;
                 }
-            }
-            let held = self.trigger(segment);
-            if let Some(shot) = self.gun.step(&self.world, held, self.mover.eye(), self.mover.view, dt, step) {
-                let label = shot.hit.map_or_else(String::new, |h| self.label(h.brush));
-                let mut stats = self.stats.borrow_mut();
-                let end = shot.hit.map_or_else(|| add_v(shot.origin, shot.direction, shot.range), |h| h.point);
-                stats.shot_digest.push(end);
-                stats.shot_digest.push([shot.step as f64, *shot.damage.as_ref().unwrap_or(&-1.0), shot.range]);
-                self.last_shot = Some((shot.step, shot.hit.map(|h| h.point), shot.damage.is_ok()));
-                if self.echo {
-                    println!("{}", shot_text(stats.shots.len(), &shot, &label));
+
+                if let Some(shot) = reply.shot {
+                    self.record_shot(shot, reply.shot_label);
                 }
-                stats.shots.push((shot, label));
+                if let Some(trigger) = reply.arms_trigger {
+                    frame_arms_action = Some(trigger);
+                }
+                if !reply.diagnostics.is_empty() {
+                    frame_diagnostics.extend(reply.diagnostics.iter().cloned());
+                    self.stats.borrow_mut().gameplay_stops.extend(reply.diagnostics);
+                }
+                {
+                    let mut stats = self.stats.borrow_mut();
+                    if let Some(w) = stats.world.as_mut() {
+                        w.record(step, reply.world_frame);
+                    }
+                    stats.combat_hits = stats.combat_hits.saturating_add(reply.combat_hits);
+                    stats.combat_kills = stats.combat_kills.saturating_add(reply.combat_kills);
+                    stats.interact_uses = stats.interact_uses.saturating_add(u64::from(reply.interact_used));
+                    stats.phaselock_casts = stats.phaselock_casts.saturating_add(u64::from(reply.phaselock_cast));
+                    stats.hud = Some(reply.hud.clone());
+                    if let Some(ref ui) = reply.ui {
+                        stats.ui = Some(ui.clone());
+                    }
+                }
+                self.last_pawn_snapshots = Some(reply.pawn_snapshots);
+                self.last_hud = Some(reply.hud);
+                if reply.ui.is_some() {
+                    self.last_ui = reply.ui;
+                }
+            } else {
+                if let Some(world) = self.loaded.as_mut() {
+                    let frame = world.tick(DEFAULT_STEP_SECONDS);
+                    if let Some(w) = self.stats.borrow_mut().world.as_mut() {
+                        w.record(step, frame);
+                    }
+                }
+                if actions.reload && self.gun.begin_reload() {
+                    frame_arms_action = Some(ArmsAction::Reload);
+                }
+                if let Some(shot) = self.gun.step(&self.world, held, self.mover.eye(), self.mover.view, dt, step) {
+                    frame_arms_action = Some(ArmsAction::Fire);
+                    self.record_shot(shot, None);
+                }
+                if let Some(ui) = self.headless_ui.as_mut() {
+                    let ui_snap = ui.step(DEFAULT_STEP_SECONDS, self.last_hud.as_ref());
+                    self.stats.borrow_mut().ui = Some(ui_snap.clone());
+                    self.last_ui = Some(ui_snap);
+                }
             }
             if let (Some(segment), Some(cursor)) = (segment, &self.script)
                 && cursor.at_segment_end()
@@ -601,6 +984,11 @@ impl Simulation for PlayWorld {
                 damage_known,
             }),
             pawns: self.stats.borrow().world.as_ref().map(|w| w.last.pawns.clone()),
+            arms_action: frame_arms_action,
+            pawn_snapshots: self.last_pawn_snapshots.clone(),
+            hud: self.last_hud.clone(),
+            ui: self.last_ui.clone(),
+            diagnostics: frame_diagnostics,
         })
     }
 }
@@ -644,6 +1032,40 @@ pub fn run_headless_on(
     }
     let frames = if frames.is_empty() { &HEADLESS_FRAMES[..] } else { frames };
     // Ten million frames at the shortest pattern frame is hours of game time: a guard, not a limit anyone meets.
+    for i in 0..10_000_000usize {
+        let snapshot = sim.step(&[], frames[i % frames.len()])?;
+        if snapshot.finished {
+            break;
+        }
+    }
+    let out = stats.borrow().clone();
+    Ok(out)
+}
+
+/// Runs an extended [`PlayScript`] headlessly with optional Wave-2 [`GameplayStep`] and standalone
+/// [`HeadlessUiHost`] (lane H-PLAY-SYNC).
+#[allow(clippy::too_many_arguments)]
+pub fn run_headless_gameplay(
+    world: CollisionWorld,
+    mover: Mover,
+    script: PlayScript,
+    frames: &[Duration],
+    gun: Gun,
+    labels: Vec<String>,
+    gameplay: Option<Box<dyn GameplayStep>>,
+    headless_ui: Option<HeadlessUiHost>,
+) -> Result<PlayStats, SimError> {
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world, mover, None, Rc::clone(&stats))
+        .with_play_script(script)
+        .with_gun(gun, labels, false);
+    if let Some(g) = gameplay {
+        sim = sim.with_gameplay_world(g);
+    }
+    if let Some(ui) = headless_ui {
+        sim = sim.with_headless_ui(ui);
+    }
+    let frames = if frames.is_empty() { &HEADLESS_FRAMES[..] } else { frames };
     for i in 0..10_000_000usize {
         let snapshot = sim.step(&[], frames[i % frames.len()])?;
         if snapshot.finished {
@@ -726,6 +1148,38 @@ pub fn stats_text(s: &PlayStats) -> String {
     if let Some(w) = &s.world {
         out.push_str(&world_text(w));
     }
+    if let Some(hud) = &s.hud {
+        let _ = writeln!(
+            out,
+            "play gameplay: hits {}, kills {}, interacts {}, phaselocks {}, respawns {}, down {:?}, stops {}",
+            s.combat_hits,
+            s.combat_kills,
+            s.interact_uses,
+            s.phaselock_casts,
+            s.respawns,
+            hud.down_phase,
+            s.gameplay_stops.len()
+        );
+    }
+    if let Some(ui) = &s.ui {
+        let _ = writeln!(
+            out,
+            "play ui: {} movies (wgpu={}), {} callbacks, {} watched vars",
+            ui.movies.len(),
+            ui.backend_wgpu,
+            ui.total_callbacks,
+            ui.variables.len()
+        );
+    }
+    for stop in &s.gameplay_stops {
+        let kind = if stop.not_yet { "NotYet" } else { "error" };
+        let partial = if stop.partial_writes { ", stopped after partial writes" } else { "" };
+        let _ = writeln!(
+            out,
+            "play gameplay stop step {} [{}] ({kind}{partial}): {}",
+            stop.step, stop.subsystem, stop.message
+        );
+    }
     out
 }
 
@@ -769,6 +1223,9 @@ pub fn world_text(w: &WorldStats) -> String {
 
 // --------------------------------------------------------------------------------------------------- drawing
 
+/// Dynamic pawn spawner callback invoked by [`PlayDrawer`] when a newly appeared world pawn is synced.
+pub type PawnSpawner = Box<dyn FnMut(&WorldPawnSnapshot, Placement) -> Result<Pawn, String>>;
+
 /// Where the play drawer's screenshots went, or why they did not.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default)]
@@ -776,6 +1233,12 @@ pub struct PlayDrawReport {
     pub draw: DrawReport,
     pub start_shot: Option<Result<PathBuf, String>>,
     pub end_shot: Option<Result<PathBuf, String>>,
+    /// Any `ArmsActionError` recorded when triggering an arms one-shot (never fabricated or panicked).
+    pub arms_action_errors: Vec<String>,
+    /// Last `PawnLayer::sync_snapshots` summary.
+    pub pawn_sync: Option<SyncReport>,
+    /// Last windowed Ruffle UI snapshot.
+    pub ui: Option<UiSnapshot>,
 }
 
 /// Whether the start screenshot (asked for at presented frame `frame`) is due at presented frame `presented`: at
@@ -794,6 +1257,7 @@ pub struct PlayDrawer {
     /// The placeholder first-person overlay (lane H4-WEAPON) and the last shot it draws.
     overlay: Option<crate::overlay::Overlay>,
     shot: Option<ShotView>,
+    hud: Option<HudSnapshot>,
     view: Option<ViewPose>,
     finished: bool,
     size: Option<(u32, u32)>,
@@ -808,7 +1272,11 @@ pub struct PlayDrawer {
     /// Maya's first-person arms, drawn over the scene when given (lane H6-SKIN, `crate::anim::arms`).
     arms: Option<crate::anim::arms::ArmsLayer>,
     /// Third-person skinned pawns drawn in the scene pass (lane H-PAWNS, `crate::anim::pawns`).
-    pawns: Option<crate::anim::pawns::PawnLayer>,
+    pawns: Option<PawnLayer>,
+    /// Optional dynamic spawner for newly appeared enemy pawns (loot markers spawn automatically).
+    pawn_spawner: Option<PawnSpawner>,
+    /// Optional windowed Ruffle UI + WGSL `UiCompositor` pass (lane H-PLAY-SYNC).
+    ui: Option<WindowedUiLayer>,
     /// The target format, for screenshots that draw the arms too.
     format: Option<wgpu::TextureFormat>,
 }
@@ -830,6 +1298,7 @@ impl PlayDrawer {
             renderer: None,
             overlay: None,
             shot: None,
+            hud: None,
             view: None,
             finished: false,
             size: None,
@@ -841,19 +1310,36 @@ impl PlayDrawer {
             report,
             arms: None,
             pawns: None,
+            pawn_spawner: None,
+            ui: None,
             format: None,
         }
     }
 
-    /// Draws the first-person arms too (lane H6-SKIN).
     /// Draws third-person pawns too (lane H-PAWNS).
-    pub fn with_pawns(mut self, pawns: Option<crate::anim::pawns::PawnLayer>) -> PlayDrawer {
+    pub fn with_pawns(mut self, pawns: Option<PawnLayer>) -> PlayDrawer {
         self.pawns = pawns;
         self
     }
 
+    /// Draws the first-person arms too (lane H6-SKIN).
     pub fn with_arms(mut self, arms: Option<crate::anim::arms::ArmsLayer>) -> PlayDrawer {
         self.arms = arms;
+        self
+    }
+
+    /// Installs a dynamic pawn spawner for `PawnLayer::sync_snapshots` (lane H-PLAY-SYNC).
+    pub fn with_pawn_spawner(mut self, spawner: PawnSpawner) -> PlayDrawer {
+        if self.pawns.is_none() {
+            self.pawns = Some(PawnLayer::new(Vec::new()));
+        }
+        self.pawn_spawner = Some(spawner);
+        self
+    }
+
+    /// Attaches a windowed Ruffle [`WindowedUiLayer`] (`UiCompositor` over the 3D scene; lane H-PLAY-SYNC).
+    pub fn with_ui(mut self, ui: WindowedUiLayer) -> PlayDrawer {
+        self.ui = Some(ui);
         self
     }
 
@@ -863,17 +1349,27 @@ impl PlayDrawer {
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         let eye = view.eye;
         let lighting = self.lighting;
-        let (arms, pawns) = (&mut self.arms, &mut self.pawns);
+        let (arms, pawns, ui, hud) = (&mut self.arms, &mut self.pawns, &mut self.ui, self.hud.as_ref());
+        let has_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_movies);
         let mut rgba = match self.format {
-            Some(format) if arms.is_some() || pawns.is_some() => {
+            Some(format) if arms.is_some() || pawns.is_some() || has_ui => {
                 crate::anim::arms::capture_with(device, queue, format, size, &mut |encoder, target| {
-                    draw_world(device, queue, encoder, target, size, &vp, eye, &lighting, renderer, arms, pawns)
+                    draw_world(device, queue, encoder, target, size, &vp, eye, &lighting, renderer, arms, pawns)?;
+                    if let Some(ui_layer) = ui.as_mut() {
+                        let _ = ui_layer.encode(device, encoder, target, size, 0.0, hud)?;
+                    }
+                    Ok(())
                 })?
             }
             _ => renderer.capture(device, queue, size, &vp, eye)?,
         };
-        // The capture draws the scene (with the pawns and the arms) only: the overlay is painted onto it.
-        crate::overlay::paint(&mut rgba, size.0, size.1, &crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp));
+        // The capture draws the scene (with pawns, arms, and Ruffle UI): the debug overlay is painted onto it.
+        let rects = if has_ui {
+            crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp)
+        } else {
+            crate::overlay::rects_with_hud(size.0, size.1, self.shot.as_ref(), self.hud.as_ref(), &vp)
+        };
+        crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
         let png = ow_assets::png::encode(size.0, size.1, &rgba).map_err(|e| e.to_string())?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -897,11 +1393,11 @@ fn draw_world(
     lighting: &crate::render::Lighting,
     renderer: &mut SceneRenderer,
     arms: &mut Option<crate::anim::arms::ArmsLayer>,
-    pawns: &mut Option<crate::anim::pawns::PawnLayer>,
+    pawns: &mut Option<PawnLayer>,
 ) -> Result<(), String> {
     match pawns {
         Some(pawns) => {
-            pawns.prepare(queue, encoder, vp, lighting)?;
+            pawns.prepare_with_device(device, queue, encoder, vp, lighting)?;
             renderer.encode_with(device, queue, encoder, target, size, vp, eye, &mut |pass| pawns.draw(pass));
         }
         None => renderer.encode(device, queue, encoder, target, size, vp, eye),
@@ -927,6 +1423,10 @@ impl Drawer for PlayDrawer {
         if let Some(pawns) = &mut self.pawns {
             pawns.attach(device, format)?;
         }
+        if let Some(ui) = &mut self.ui {
+            let initial_size = self.window.unwrap_or(crate::ui::DEFAULT_VIEWPORT_SIZE);
+            ui.attach(device, queue, format, initial_size)?;
+        }
         self.format = Some(format);
         let mut report = self.report.borrow_mut();
         report.draw.upload_time = started.elapsed();
@@ -947,13 +1447,41 @@ impl Drawer for PlayDrawer {
         }
         if let Some(arms) = &mut self.arms {
             arms.snapshot(snapshot.view, snapshot.sim_time);
+            if let Some(action) = snapshot.arms_action
+                && let Err(err) = arms.trigger_action(action)
+            {
+                self.report.borrow_mut().arms_action_errors.push(err.to_string());
+            }
         }
-        if let Some(pawns) = &mut self.pawns {
+        if let Some(snaps) = &snapshot.pawn_snapshots {
+            if self.pawns.is_none()
+                && snaps.iter().any(|s| s.role == PawnRole::LootMarker)
+                && self.format.is_none()
+            {
+                self.pawns = Some(PawnLayer::new(Vec::new()));
+            }
+            if let Some(pawns) = &mut self.pawns {
+                pawns.snapshot(snapshot.sim_time);
+                let spawner = &mut self.pawn_spawner;
+                let sync_report = pawns.sync_snapshots(snaps, |snap, placement| {
+                    if snap.role == PawnRole::LootMarker {
+                        return loot_marker_pawn(&snap.actor.path, placement);
+                    }
+                    if let Some(cb) = spawner.as_mut() {
+                        cb(snap, placement)
+                    } else {
+                        Err("no dynamic pawn spawner or --world-pawns folder configured".into())
+                    }
+                });
+                self.report.borrow_mut().pawn_sync = Some(sync_report);
+            }
+        } else if let Some(pawns) = &mut self.pawns {
             pawns.snapshot(snapshot.sim_time);
             if let Some(actors) = &snapshot.pawns {
                 pawns.place_world(actors);
             }
         }
+        self.hud = snapshot.hud.clone();
         self.finished = snapshot.finished;
         self.shot = snapshot.shot;
     }
@@ -967,7 +1495,7 @@ impl Drawer for PlayDrawer {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         size: (u32, u32),
-        _dt: Duration,
+        dt: Duration,
     ) -> Result<(), String> {
         self.size = Some(size);
         let view = self.view.ok_or("the simulation gave no view")?;
@@ -975,8 +1503,20 @@ impl Drawer for PlayDrawer {
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         let lighting = self.lighting;
         draw_world(device, queue, encoder, target, size, &vp, view.eye, &lighting, renderer, &mut self.arms, &mut self.pawns)?;
+        let mut ui_rendered = false;
+        if let Some(ui) = &mut self.ui {
+            if let Some(ui_snap) = ui.encode(device, encoder, target, size, dt.as_secs_f32(), self.hud.as_ref())? {
+                ui_rendered = !ui_snap.movies.is_empty() && ui_snap.backend_wgpu;
+                self.report.borrow_mut().ui = Some(ui_snap);
+            }
+        }
         if let Some(overlay) = &self.overlay {
-            overlay.encode(queue, encoder, target, size, &crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp));
+            let rects = if ui_rendered {
+                crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp)
+            } else {
+                crate::overlay::rects_with_hud(size.0, size.1, self.shot.as_ref(), self.hud.as_ref(), &vp)
+            };
+            overlay.encode(queue, encoder, target, size, &rects);
         }
         Ok(())
     }
@@ -1009,5 +1549,7 @@ impl Drawer for PlayDrawer {
     }
 }
 
+#[cfg(test)]
+mod sync_tests;
 #[cfg(test)]
 mod tests;

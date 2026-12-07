@@ -46,8 +46,8 @@ use std::path::PathBuf;
 pub const USAGE: &str = "usage: ow-host --game <Borderlands 2 install folder> [--window | --frames N [--time-limit S]] [--no-vsync]\n       \
                          [--map NAME [--size WxH] [--screenshot PATH]]\n       \
                          ow-host --game <Borderlands 2 install folder> --walk\n       \
-                         ow-host --game <Borderlands 2 install folder> --map NAME --play [--play-script FILE] [--weapon FILE] [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--no-world] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
-                         ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE] [--no-world]\n       \
+                         ow-host --game <Borderlands 2 install folder> --map NAME --play [--play-script FILE] [--weapon FILE] [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-world] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
+                         ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE] [--ui-swf FILE]... [--no-world]\n       \
                          ow-host --headless-probe";
 
 /// One `--pawn NAME DIR X Y Z YAW` (lane H-PAWNS): a pawn kind (`anim::pawns::KINDS`), the UModel export folder of
@@ -101,9 +101,18 @@ pub enum Command {
         world: bool,
         /// UModel export folders to draw the world's placed pawns from (lane H-WORLD).
         world_pawns: Vec<PathBuf>,
+        /// Optional SWF/GFX UI movies to load into Ruffle and composite over the 3D scene (lane H-PLAY-SYNC).
+        ui_swfs: Vec<PathBuf>,
     },
     /// The script through the play simulation with no window.
-    PlayHeadless { game: PathBuf, map: String, script: PathBuf, weapon: Option<PathBuf>, world: bool },
+    PlayHeadless {
+        game: PathBuf,
+        map: String,
+        script: PathBuf,
+        weapon: Option<PathBuf>,
+        world: bool,
+        ui_swfs: Vec<PathBuf>,
+    },
 }
 
 /// `WxH` with both parts positive whole numbers.
@@ -132,6 +141,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     let mut pawns: Vec<PawnArg> = Vec::new();
     let mut no_world = false;
     let mut world_pawns: Vec<PathBuf> = Vec::new();
+    let mut ui_swfs: Vec<PathBuf> = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let Some(flag) = arg.to_str() else {
@@ -218,6 +228,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                 }
             }
             "--world-pawns" => world_pawns.push(PathBuf::from(it.next().ok_or("--world-pawns needs a folder")?)),
+            "--ui-swf" => ui_swfs.push(PathBuf::from(it.next().ok_or("--ui-swf needs a file")?)),
             "--no-world" => no_world = set_once(no_world, "--no-world")?,
             "--play" => play = set_once(play, "--play")?,
             "--window" => window = set_once(window, "--window")?,
@@ -238,6 +249,9 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     }
     if !world_pawns.is_empty() && (!play || no_world) {
         return Err("--world-pawns needs --play on the world (not with --no-world)".into());
+    }
+    if !ui_swfs.is_empty() && !(play || play_script.is_some()) {
+        return Err("--ui-swf needs --play or --play-script".into());
     }
     if map.is_none() && (size.is_some() || screenshot.is_some()) {
         return Err("--size and --screenshot need --map".into());
@@ -282,13 +296,14 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                 pawns,
                 world: !no_world,
                 world_pawns,
+                ui_swfs,
             });
         }
         if no_vsync || size.is_some() || screenshot.is_some() {
             return Err("--play-script without --play opens no window: no --no-vsync, --size or --screenshot".into());
         }
         let script = play_script.ok_or("--play-script needs a file")?;
-        return Ok(Command::PlayHeadless { game, map, script, weapon, world: !no_world });
+        return Ok(Command::PlayHeadless { game, map, script, weapon, world: !no_world, ui_swfs });
     }
     if window && frames.is_some() {
         return Err("--window and --frames exclude each other".into());
@@ -420,6 +435,7 @@ mod tests {
                 pawns: Vec::new(),
                 world: true,
                 world_pawns: Vec::new(),
+                ui_swfs: Vec::new(),
             })
         );
         assert_eq!(
@@ -436,6 +452,7 @@ mod tests {
                 pawns: Vec::new(),
                 world: true,
                 world_pawns: Vec::new(),
+                ui_swfs: Vec::new(),
             })
         );
         assert_eq!(
@@ -452,31 +469,42 @@ mod tests {
                 pawns: Vec::new(),
                 world: true,
                 world_pawns: Vec::new(),
+                ui_swfs: Vec::new(),
             })
         );
         assert_eq!(
             p(&["--game", "X", "--map", "S", "--play-script", "w.txt"]),
-            Ok(Command::PlayHeadless { game: "X".into(), map: "S".into(), script: "w.txt".into(), weapon: None, world: true })
+            Ok(Command::PlayHeadless {
+                game: "X".into(),
+                map: "S".into(),
+                script: "w.txt".into(),
+                weapon: None,
+                world: true,
+                ui_swfs: Vec::new(),
+            })
         );
         assert_eq!(
-            p(&["--game", "X", "--map", "S", "--play-script", "w.txt", "--weapon", "gun.txt"]),
+            p(&["--game", "X", "--map", "S", "--play-script", "w.txt", "--weapon", "gun.txt", "--ui-swf", "hud.swf"]),
             Ok(Command::PlayHeadless {
                 game: "X".into(),
                 map: "S".into(),
                 script: "w.txt".into(),
                 weapon: Some("gun.txt".into()),
                 world: true,
+                ui_swfs: vec!["hud.swf".into()],
             })
         );
         assert!(matches!(
-            p(&["--game", "X", "--map", "S", "--play", "--weapon", "gun.txt"]),
-            Ok(Command::Play { weapon: Some(_), .. })
+            p(&["--game", "X", "--map", "S", "--play", "--weapon", "gun.txt", "--ui-swf", "a.swf", "--ui-swf", "b.gfx"]),
+            Ok(Command::Play { weapon: Some(_), ref ui_swfs, .. }) if ui_swfs.len() == 2
         ));
         for bad in [
             &["--game", "X", "--weapon", "gun.txt"][..],
             &["--game", "X", "--map", "S", "--window", "--weapon", "gun.txt"],
             &["--game", "X", "--map", "S", "--play", "--weapon", "a", "--weapon", "b"],
             &["--game", "X", "--map", "S", "--play", "--weapon"],
+            &["--game", "X", "--ui-swf", "hud.swf"],
+            &["--game", "X", "--map", "S", "--play", "--ui-swf"],
         ] {
             assert!(p(bad).is_err(), "{bad:?} was accepted");
         }
@@ -498,6 +526,7 @@ mod tests {
                 ],
                 world: true,
                 world_pawns: Vec::new(),
+                ui_swfs: Vec::new(),
             })
         );
         // Lane H-WORLD: the world is on unless --no-world; --world-pawns needs --play on the world.
