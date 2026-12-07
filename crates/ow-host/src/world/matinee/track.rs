@@ -1288,9 +1288,14 @@ pub fn srgb_byte_to_linear(b: u8) -> f32 {
 /// Linear float to sRGB byte `[0..=255]` per `NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` §5.3 (UNVERIFIED in game):
 /// `clamp(trunc(pow(max(c, 0), (double)(1.0f / 2.2f)) * 255.0f), 0, 255)`.
 pub fn linear_to_srgb_byte(c: f32) -> u8 {
-    let clamped = if c.is_finite() && c > 0.0 { c } else { 0.0 };
+    if !c.is_finite() || c <= 0.0 {
+        return 0;
+    }
+    if c >= 1.0 {
+        return 255;
+    }
     let gamma = f64::from(1.0f32 / 2.2f32);
-    let scaled = pow_f64(f64::from(clamped), gamma) * f64::from(255.0f32);
+    let scaled = pow_f64(f64::from(c), gamma) * f64::from(255.0f32);
     trunc_i32_f64(scaled).clamp(0, 255) as u8
 }
 

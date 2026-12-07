@@ -44,6 +44,8 @@ const MAX_WALKING_SUBSTEP: f32 = 0.05;
 const RMM_ACCEL: u8 = 3;
 /// `ActiveSpecialNavMeshMove == GBXNAVSPECIALMOVE_ForceMoveToDestination` (section 4).
 const SPECIAL_MOVE_REGULAR_WALKING: u8 = 2;
+/// `WillowNavigationHandle.FixMode == PathFix_Failed` (4: skips `UpdateAnchor(false)`, section 4).
+const FIX_MODE_SKIP_UPDATE_ANCHOR: u8 = 4;
 
 const HALF_TURN: f64 = 32768.0;
 
@@ -604,7 +606,6 @@ fn fixed_turn(current: i32, desired: i32, delta_rate: i32) -> i32 {
 
 enum PawnRotPlan {
     None,
-    ZeroAngVel { ang_vel_prop: Option<PropId> },
     Rotate {
         rot_prop: PropId,
         new_rot: Rotator,
@@ -660,15 +661,20 @@ fn preflight_pawn_rotation(
     if controller.is_none() {
         return Ok(PawnRotPlan::None);
     }
-    let ang_vel_prop = opt_vec3_prop(vm, pawn, "AngularVelocity", what)?.map(|(p, _)| p);
-    let desired_set = opt_bool(vm, pawn, "bDesiredRotationSet", false, what)?;
-    if !desired_set {
-        return Ok(PawnRotPlan::ZeroAngVel { ang_vel_prop });
-    }
-    // `WillowAIPawn.physicsRotation` drives turning from WillowMind/WillowNav/AIComponent/BodyClass (section 2).
+    // `WillowAIPawn.physicsRotation` overrides `Pawn.physicsRotation` and drives turning from
+    // `WillowMind`, `WillowNav`, `AIComponent`, and `BodyClass` (section 2): check before `bDesiredRotationSet`.
     if is_a(vm, pawn, "WillowGame.WillowAIPawn")? {
         return Err(NotYet::not_read(
             "WillowAIPawn.physicsRotation turning from WillowMind, WillowNav, AIComponent, and BodyClass",
+            RECORD,
+        )
+        .into());
+    }
+    let ang_vel_prop = opt_vec3_prop(vm, pawn, "AngularVelocity", what)?.map(|(p, _)| p);
+    let desired_set = opt_bool(vm, pawn, "bDesiredRotationSet", false, what)?;
+    if !desired_set {
+        return Err(NotYet::not_read(
+            "Pawn.physicsRotation Controller desired-rotation query when bDesiredRotationSet is false",
             RECORD,
         )
         .into());
@@ -887,11 +893,6 @@ fn commit_post_physics(vm: &mut Vm, pawn: ObjRef, post: &PostPhysicsPlan, what: 
     }
     match &post.rot_plan {
         PawnRotPlan::None => {}
-        PawnRotPlan::ZeroAngVel { ang_vel_prop } => {
-            if let Some(p) = *ang_vel_prop {
-                write_vec3_prop(&mut vm.space, pawn, p, [0.0, 0.0, 0.0], what)?;
-            }
-        }
         PawnRotPlan::Rotate { rot_prop, new_rot, ang_vel_prop, ang_vel } => {
             write_rotator_prop(&mut vm.space, pawn, *rot_prop, *new_rot, what)?;
             if let Some(p) = *ang_vel_prop {
@@ -1026,6 +1027,16 @@ pub fn perform_physics_nav_mesh_walking(vm: &mut Vm, pawn: ObjRef, dt: f32) -> R
     if let Some(nav_ref) = nav
         && !needs_regular
     {
+        // `UpdateAnchor(bForce = false)` runs unless `WillowNavigationHandle.FixMode == 4` (section 4).
+        let fix_mode = opt_byte(vm, nav_ref, "FixMode", 0, WHAT)?;
+        if fix_mode != FIX_MODE_SKIP_UPDATE_ANCHOR {
+            return Err(NotYet::layer_absent(
+                "GearboxPawn.physNavMeshWalking UpdateAnchor",
+                "navigation mesh (GBXNavMesh polygon layer)",
+                RECORD,
+            )
+            .into());
+        }
         let (_, kind, anchor_val) = req_prop(vm, nav_ref, "Anchor", WHAT)?;
         if !matches!(kind, PropKind::Struct(_)) {
             return Err(script(WHAT, format!("Anchor is {}, expected PolyReference struct", kind.kind_name())));

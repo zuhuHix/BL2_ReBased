@@ -178,10 +178,11 @@ fn visibility_toggle_color_and_director_track_rules() {
     assert_eq!(tog.eval_step(0.5, 1.0, false, true, false), Some((ToggleAction::On, false)));
     assert_eq!(tog.eval_step(1.0, 1.0, false, true, false), Some((ToggleAction::Off, false)));
 
-    // 3. Linear-to-sRGB gamma conversion (§5.3).
+    // 3. Linear-to-sRGB gamma conversion (§5.3), including HDR overflow clamping.
     assert_eq!(linear_to_srgb_byte(0.0), 0);
     assert_eq!(linear_to_srgb_byte(-1.0), 0);
     assert_eq!(linear_to_srgb_byte(1.0), 255);
+    assert_eq!(linear_to_srgb_byte(1e20), 255);
     assert_eq!(linear_to_srgb_byte(0.5), 186);
 
     // 4. DirectorTrack::cut_at_time (§5.7).
