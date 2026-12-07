@@ -177,3 +177,273 @@ fn the_arms_projection_has_its_own_near_plane() {
     assert!(depth(&scene) > 1.0, "{}", depth(&scene));
     assert!(ArmsLayer::view_projection(&view, (0, 720)).is_none());
 }
+
+fn synthetic_arms_mesh() -> SkeletalMesh {
+    use ow_assets::skeletal::{Bone, BoneTransform};
+    let id = [0.0, 0.0, 0.0, 1.0];
+    let bones = vec![
+        Bone::new("Camera", None, BoneTransform::new(id, [0.0; 3])),
+        Bone::new("R_Hand", Some(0), BoneTransform::new(id, [10.0, 0.0, 0.0])),
+    ];
+    SkeletalMesh::new(bones, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+}
+
+fn hold_clip(name: &str, frames: usize, hand_x: f32) -> crate::anim::tree::ClipInfo {
+    use ow_assets::animation::BoundClip;
+    use ow_assets::skeletal::BoneTransform;
+    let id = [0.0, 0.0, 0.0, 1.0];
+    let cam = vec![BoneTransform::new(id, [0.0; 3]); frames];
+    let hand = vec![BoneTransform::new(id, [hand_x, 0.0, 0.0]); frames];
+    crate::anim::tree::ClipInfo::new(
+        BoundClip::new(name, 10.0, frames, vec![Some(cam), Some(hand)]),
+        1.0,
+        Vec::new(),
+    )
+}
+
+fn synthetic_hands_tree(with_slot: bool, with_weapon_action: bool) -> TreeDef {
+    use crate::anim::tree::{Child, Kind, Node, SequenceParams};
+    use ow_core::OrderedMap;
+    let seq_idle = Node::new(
+        "TestHands.Idle",
+        "Engine.AnimNodeSequence",
+        Kind::Sequence(SequenceParams::new(Some("Idle".into()), 1.0, true, true)),
+        Vec::new(),
+    );
+    let mut nodes: OrderedMap<i32, Node> = OrderedMap::new();
+    let mut next_child = 4;
+    nodes.insert(4, seq_idle);
+    if with_slot {
+        nodes.insert(
+            3,
+            Node::new(
+                "TestHands.MainSlot",
+                "WillowGame.WillowAnimNodeSlot",
+                Kind::Slot,
+                vec![Child::new("Source", Some(next_child)), Child::new("Channel 0", None)],
+            ),
+        );
+        next_child = 3;
+    }
+    if with_weapon_action {
+        nodes.insert(
+            2,
+            Node::new(
+                "TestHands.Move",
+                "GearboxFramework.AnimNodeSpecialMoveBlend",
+                Kind::SpecialMove,
+                vec![Child::new("Normal", Some(next_child)), Child::new("Child1", None)],
+            )
+            .with_name("WeaponAction"),
+        );
+        next_child = 2;
+    }
+    nodes.insert(
+        1,
+        Node::new(
+            "TestHands.Root",
+            "Engine.AnimTree",
+            Kind::Root,
+            vec![Child::new("Child", Some(next_child))],
+        ),
+    );
+    TreeDef::new("TestHands.Tree", 1, nodes)
+}
+
+fn synthetic_arms(
+    with_slot: bool,
+    with_weapon_action: bool,
+    clips: Vec<crate::anim::tree::ClipInfo>,
+) -> Arms {
+    let mesh = synthetic_arms_mesh();
+    let skeleton = Skeleton::new(&mesh).unwrap();
+    let tree = synthetic_hands_tree(with_slot, with_weapon_action);
+    let mut lib = ClipLibrary::new();
+    lib.add_set("SyntheticHands", clips);
+    Arms::from_parts(mesh, skeleton, tree, lib, Vec::new(), 0).unwrap()
+}
+
+#[test]
+fn fire_reload_and_phaselock_cast_drive_poses_and_return_to_idle() {
+    let mut arms = synthetic_arms(
+        true,
+        true,
+        vec![
+            hold_clip("Idle", 4, 10.0),
+            hold_clip("Fire", 4, 25.0),
+            hold_clip("Reload_Jakobs", 6, 40.0),
+            hold_clip("Phase_Lock_Lift", 5, 60.0),
+        ],
+    );
+    assert_eq!(arms.action(), ArmsAction::Idle);
+    let idle = arms.advance_steps(1, 0.05).unwrap();
+    assert!((idle.model[1].translation[0] - 10.0).abs() < 1e-9);
+
+    // Fire plays on MainSlot (blend_in 0.02, blend_out 0.08, length 0.4 s) and returns to Idle after completion.
+    let active = arms.trigger_action(ArmsAction::Fire).unwrap();
+    assert_eq!(active.action, ArmsAction::Fire);
+    assert_eq!(active.slot.as_deref(), Some("MainSlot"));
+    assert_eq!(active.clip.as_deref(), Some("Fire"));
+    let mid_fire = arms.advance_steps(3, 0.05).unwrap();
+    assert_eq!(arms.action(), ArmsAction::Fire);
+    assert!(
+        (mid_fire.model[1].translation[0] - 25.0).abs() < 1e-5,
+        "at t=0.15 s fire is fully weighted: {}",
+        mid_fire.model[1].translation[0]
+    );
+    let after_fire = arms.advance_steps(6, 0.05).unwrap();
+    assert_eq!(arms.action(), ArmsAction::Idle);
+    assert_eq!(arms.active_action().slot, None);
+    assert_eq!(arms.active_action().clip, None);
+    assert!((after_fire.model[1].translation[0] - 10.0).abs() < 1e-9);
+
+    // Reload plays Reload_Jakobs on MainSlot (0.6 s) and returns to Idle on completion.
+    let active = arms.trigger_action(ArmsAction::Reload).unwrap();
+    assert_eq!(active.action, ArmsAction::Reload);
+    assert_eq!(active.clip.as_deref(), Some("Reload_Jakobs"));
+    let mid_reload = arms.advance_steps(6, 0.05).unwrap();
+    assert_eq!(arms.action(), ArmsAction::Reload);
+    assert!((mid_reload.model[1].translation[0] - 40.0).abs() < 1e-5);
+    let after_reload = arms.advance_steps(7, 0.05).unwrap();
+    assert_eq!(arms.action(), ArmsAction::Idle);
+    assert!((after_reload.model[1].translation[0] - 10.0).abs() < 1e-9);
+
+    // Triggering PhaselockCast during Reload cancels Reload on MainSlot and plays Phase_Lock_Lift on WeaponAction.
+    arms.trigger_action(ArmsAction::Reload).unwrap();
+    let _ = arms.advance_steps(2, 0.05).unwrap();
+    let cast = arms.trigger_action(ArmsAction::PhaselockCast).unwrap();
+    assert_eq!(cast.action, ArmsAction::PhaselockCast);
+    assert_eq!(cast.slot.as_deref(), Some("WeaponAction"));
+    assert_eq!(cast.clip.as_deref(), Some("Phase_Lock_Lift"));
+    let mid_cast = arms.advance_steps(4, 0.05).unwrap();
+    assert_eq!(arms.action(), ArmsAction::PhaselockCast);
+    assert!((mid_cast.model[1].translation[0] - 60.0).abs() < 1e-5);
+    let after_cast = arms.advance_steps(7, 0.05).unwrap();
+    assert_eq!(arms.action(), ArmsAction::Idle);
+    assert!((after_cast.model[1].translation[0] - 10.0).abs() < 1e-9);
+
+    // Explicit Idle trigger cancels an active action immediately.
+    arms.trigger_action(ArmsAction::Fire).unwrap();
+    let _ = arms.advance_steps(2, 0.05).unwrap();
+    assert_eq!(arms.action(), ArmsAction::Fire);
+    let idle_now = arms.trigger_action(ArmsAction::Idle).unwrap();
+    assert_eq!(idle_now.action, ArmsAction::Idle);
+    let pose = arms.advance_steps(0, 0.0).unwrap();
+    assert!((pose.model[1].translation[0] - 10.0).abs() < 1e-9);
+}
+
+#[test]
+fn missing_clip_and_missing_slot_refuse_with_not_yet_and_leave_state_unchanged() {
+    use ow_core::Missing;
+
+    // Missing clips: only Idle is loaded.
+    let mut arms = synthetic_arms(true, true, vec![hold_clip("Idle", 4, 10.0)]);
+    for action in [ArmsAction::Fire, ArmsAction::Reload, ArmsAction::PhaselockCast] {
+        let err = arms.trigger_action(action).unwrap_err();
+        assert!(matches!(err, ArmsActionError::MissingClip { action: a, .. } if a == action));
+        let ny = err.not_yet().expect("missing clip must carry typed NotYet");
+        assert_eq!(ny.missing, Missing::NotRead);
+        assert!(ny.what.contains("UNVERIFIED"), "{ny}");
+        assert_eq!(arms.action(), ArmsAction::Idle);
+    }
+
+    // Write-free preflight: failing Fire trigger while Reload is active leaves Reload running undisturbed.
+    let mut arms_partial = synthetic_arms(
+        true,
+        true,
+        vec![hold_clip("Idle", 4, 10.0), hold_clip("Reload_Jakobs", 6, 40.0)],
+    );
+    arms_partial.trigger_action(ArmsAction::Reload).unwrap();
+    let _ = arms_partial.advance_steps(5, 0.05).unwrap();
+    let err = arms_partial.trigger_action(ArmsAction::Fire).unwrap_err();
+    assert!(matches!(err, ArmsActionError::MissingClip { action: ArmsAction::Fire, .. }));
+    assert_eq!(arms_partial.action(), ArmsAction::Reload);
+    assert_eq!(arms_partial.active_action().clip.as_deref(), Some("Reload_Jakobs"));
+    let still_reload = arms_partial.advance_steps(1, 0.05).unwrap();
+    assert!((still_reload.model[1].translation[0] - 40.0).abs() < 1e-5);
+
+    // Missing slots: tree without WeaponAction refuses PhaselockCast; slotless tree refuses Fire/Reload.
+    let mut no_special = synthetic_arms(
+        true,
+        false,
+        vec![
+            hold_clip("Idle", 4, 10.0),
+            hold_clip("Phase_Lock_Lift", 5, 60.0),
+        ],
+    );
+    let err = no_special.trigger_action(ArmsAction::PhaselockCast).unwrap_err();
+    assert!(matches!(err, ArmsActionError::MissingSlot { action: ArmsAction::PhaselockCast, .. }));
+    assert_eq!(err.not_yet().map(|n| n.missing), Some(Missing::NotRead));
+    assert_eq!(no_special.action(), ArmsAction::Idle);
+
+    let mut no_slots = synthetic_arms(
+        false,
+        false,
+        vec![hold_clip("Idle", 4, 10.0), hold_clip("Reload", 6, 40.0)],
+    );
+    let err = no_slots.trigger_action(ArmsAction::Reload).unwrap_err();
+    assert!(matches!(err, ArmsActionError::MissingSlot { action: ArmsAction::Reload, .. }));
+    assert!(err.not_yet().is_some());
+
+    // Bad binding values refused before touching state.
+    let mut bad_map = ArmsActionMap::default();
+    bad_map.fire.rate = f32::NAN;
+    arms.set_action_map(bad_map);
+    assert!(matches!(
+        arms.trigger_action(ArmsAction::Fire),
+        Err(ArmsActionError::BadBinding { action: ArmsAction::Fire, .. })
+    ));
+    let mut bad_blend = ArmsActionMap::default();
+    bad_blend.reload.blend_in = f32::INFINITY;
+    arms.set_action_map(bad_blend);
+    assert!(matches!(
+        arms.trigger_action(ArmsAction::Reload),
+        Err(ArmsActionError::BadBinding { action: ArmsAction::Reload, .. })
+    ));
+    assert!(arms.advance_steps(1, f64::NAN).is_err());
+    assert!(arms.advance_steps(1, -0.1).is_err());
+}
+
+#[test]
+fn arms_action_playback_is_deterministic_across_equal_runs() {
+    let run = || {
+        let mut layer = ArmsLayer::new(synthetic_arms(
+            true,
+            true,
+            vec![
+                hold_clip("Idle", 4, 10.0),
+                hold_clip("Fire", 4, 25.0),
+                hold_clip("Reload_Jakobs", 6, 40.0),
+                hold_clip("Phase_Lock_Lift", 5, 60.0),
+            ],
+        ));
+        let mut trace = Vec::new();
+        let mut pal = Vec::new();
+        for action in [
+            ArmsAction::Fire,
+            ArmsAction::Reload,
+            ArmsAction::PhaselockCast,
+        ] {
+            let active = layer.trigger_action(action).unwrap();
+            trace.push((active.action, active.slot, active.clip, 0u32, [0.0; 3], Vec::new()));
+            for tick in 1..=14 {
+                let pose = layer.arms_mut().advance_steps(1, 0.05).unwrap();
+                layer.arms().palette_into(&pose, &mut pal);
+                let active = layer.active_action();
+                trace.push((
+                    active.action,
+                    active.slot,
+                    active.clip,
+                    tick,
+                    pose.model[1].translation,
+                    pal.clone(),
+                ));
+            }
+        }
+        trace
+    };
+    let a = run();
+    let b = run();
+    assert_eq!(a, b);
+    assert_eq!(a.last().unwrap().0, ArmsAction::Idle);
+}

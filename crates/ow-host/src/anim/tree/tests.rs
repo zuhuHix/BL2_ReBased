@@ -883,3 +883,58 @@ fn a_resumed_driver_continues_where_it_stopped() {
     bad.speed = f32::NAN;
     assert_eq!(Driver::resume(&t, &lib, &sk, bad, saved).err(), Some(EvalError::BadInput("speed")));
 }
+
+#[test]
+fn tree_slot_lookup_and_driver_slot_inspection() {
+    let t = tree(vec![
+        (1, node("T.Root", Kind::Root, &[("Child", Some(2))])),
+        (
+            2,
+            node(
+                "T.Move",
+                Kind::SpecialMove,
+                &[("Normal", Some(3)), ("Child1", None)],
+            )
+            .with_name("WeaponAction"),
+        ),
+        (
+            3,
+            node(
+                "T.MainSlot",
+                Kind::Slot,
+                &[("Source", Some(4)), ("Channel 0", None)],
+            ),
+        ),
+        (4, node("T.Idle", seq("Idle", true), &[])),
+    ]);
+    assert_eq!(t.first_slot_node(false).map(|(id, _)| id), Some(3));
+    assert_eq!(t.first_slot_node(true).map(|(id, _)| id), Some(2));
+    assert_eq!(t.find_slot_node("WeaponAction").map(|(id, _)| id), Some(2));
+    assert_eq!(t.find_slot_node("MainSlot").map(|(id, _)| id), Some(3));
+    assert_eq!(t.find_slot_node("Missing"), None);
+
+    let lib = library(vec![
+        hold("Idle", 4, ID, [10.0, 0.0, 0.0]),
+        hold("Shot", 4, ID, [30.0, 0.0, 0.0]),
+    ]);
+    let sk = skeleton();
+    let mut d = Driver::new(&t, &lib, &sk, Inputs::default()).unwrap();
+    assert_eq!(d.active_shot_count(), 0);
+    assert_eq!(d.slot_clip("MainSlot"), None);
+    assert_eq!(d.slot_progress("MainSlot"), None);
+
+    d.play("MainSlot", Play::once("Shot", 0.05, 0.05)).unwrap();
+    assert_eq!(d.active_shot_count(), 1);
+    assert_eq!(d.slot_clip("MainSlot"), Some("Shot"));
+    let (time, len) = d.slot_progress("MainSlot").unwrap();
+    assert!(close(time, 0.0, 1e-12) && close(len, 0.4, 1e-12));
+
+    d.tick(0.2).unwrap();
+    let (time, _) = d.slot_progress("MainSlot").unwrap();
+    assert!(close(time, 0.2, 1e-12));
+
+    d.tick(0.25).unwrap();
+    assert_eq!(d.active_shot_count(), 0);
+    assert_eq!(d.slot_clip("MainSlot"), None);
+    assert_eq!(d.slot_progress("MainSlot"), None);
+}

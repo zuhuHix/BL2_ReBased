@@ -3,9 +3,14 @@
 //!
 //! AI-assisted (Claude Code). Decision: `docs/decisions/2026-11/2026-11-16-64-*`.
 //!
-//! **What is posed.** The hands tree (`GD_PlayerShared.Character.AnimTree_PlayerHands`) with no input set: the idle
-//! path, as H7's installed report drives it, with the same AnimSets (the hands component's three and the pistol's).
-//! Its two `NotYet` nodes are passed to their first child ([`Unsupported::PassFirstChild`]), as in that report.
+//! **What is posed.** The hands tree (`GD_PlayerShared.Character.AnimTree_PlayerHands`) with no input set for the
+//! idle path, as H7's installed report drives it, with the same AnimSets (the hands component's three and the
+//! pistol's). One-shot action triggers ([`ArmsAction`]: `Idle`, `Fire`, `Reload`, `PhaselockCast`) drive slot and
+//! special-move nodes on the same deterministic clock ([`Arms::trigger_action`]), automatically returning to
+//! [`ArmsAction::Idle`] when the clip ends; absent slots or clips are refused with a typed `NotYet`
+//! ([`ArmsActionError`]) and never fabricated (**UNVERIFIED** host mapping: which node and blend times the game uses
+//! for fire, reload, and Phaselock cast are not confirmed live). Its two `NotYet` nodes are passed to their first
+//! child ([`Unsupported::PassFirstChild`]), as in that report.
 //! The clock is the host's frame-time clock (`Snapshot::sim_time`, the sum of the real frame times, dropped time
 //! included), cut into step-sized chunks (`crate::play::step_seconds`, 1/60 s) with the remainder carried to the
 //! next frame. So the pose after `n` chunks is the same whatever the frame times. It is not tied to
@@ -29,10 +34,12 @@
 //! **Debt.** [`capture_with`] repeats the readback of `crate::render::SceneRenderer::capture`, so the arms can be
 //! drawn into the same captured frame without changing that file; the two should become one helper.
 
+use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use ow_assets::skeletal::{SkeletalMesh, read_psk_file};
+use ow_core::NotYet;
 use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
 
@@ -42,10 +49,14 @@ use super::pose::{Pose, Skeleton};
 use super::skin::skin_matrices;
 use super::tree::eval::DriverState;
 use super::tree::report::{HANDS_SETS, HANDS_TREE, library, locate};
-use super::tree::{ClipLibrary, Driver, Inputs, TreeDef, Unsupported, load_tree};
+use super::tree::{
+    ClipLibrary, Driver, Ending, EvalError, Inputs, Play, TreeDef, Unsupported, load_tree,
+};
 use crate::frame::{Affine, Mat4, Placement, ToEngine};
 use crate::render::Lighting;
 use crate::sim::ViewPose;
+
+const ACTION_RECORD: &str = "docs/decisions/2026-11/2026-11-16-56";
 
 /// The bone the arms hang from (module notes).
 pub const CAMERA_BONE: &str = "Camera";
@@ -57,7 +68,253 @@ pub const ARMS_NEAR: f32 = 1.0;
 /// the rest dropped. Not the simulation's limit (`crate::play::MAX_STEPS_PER_FRAME`, 8): see the module notes.
 pub const MAX_POSE_STEPS: u32 = 240;
 
-/// The arms, loaded: mesh, skeleton, tree, clips, bind normals, and the driver's state between frames.
+/// First-person arms action state (**UNVERIFIED** host mapping: which AnimTree slot and blend times the game uses
+/// for fire, reload, and Phaselock cast are not confirmed live; see decision 2026-11-16-56 and
+/// `NATIVE_PHASELOCK_PRESENTATION.md` section 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ArmsAction {
+    #[default]
+    Idle,
+    Fire,
+    Reload,
+    PhaselockCast,
+}
+
+impl ArmsAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            ArmsAction::Idle => "idle",
+            ArmsAction::Fire => "fire",
+            ArmsAction::Reload => "reload",
+            ArmsAction::PhaselockCast => "phaselock_cast",
+        }
+    }
+}
+
+/// Which AnimTree slot or special-move node an [`ArmsAction`] targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotTarget {
+    /// Exact `NodeName` or export path tail of a `Kind::Slot` or `Kind::SpecialMove` node.
+    Named(String),
+    /// First `Kind::Slot` node in deterministic export-index order.
+    FirstSlot,
+    /// First `Kind::SpecialMove` node in deterministic export-index order.
+    FirstSpecialMove,
+}
+
+impl SlotTarget {
+    fn describe(&self) -> String {
+        match self {
+            SlotTarget::Named(name) => name.clone(),
+            SlotTarget::FirstSlot => "<first Kind::Slot>".into(),
+            SlotTarget::FirstSpecialMove => "<first Kind::SpecialMove>".into(),
+        }
+    }
+
+    fn resolve(&self, tree: &TreeDef) -> Option<String> {
+        let (_, node) = match self {
+            SlotTarget::Named(name) => tree.find_slot_node(name)?,
+            SlotTarget::FirstSlot => tree.first_slot_node(false)?,
+            SlotTarget::FirstSpecialMove => tree.first_slot_node(true)?,
+        };
+        if !node.name.is_empty() {
+            Some(node.name.clone())
+        } else {
+            Some(node.path.rsplit('.').next().unwrap_or(&node.path).to_string())
+        }
+    }
+}
+
+/// Binding of one non-idle [`ArmsAction`] to an AnimTree slot/special-move node and candidate clips.
+///
+/// Default bindings are labelled host stand-ins (**UNVERIFIED** in the running game; decision 2026-11-16-56).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionBinding {
+    pub target: SlotTarget,
+    /// Candidate clip names checked in order against the loaded [`ClipLibrary`].
+    pub clips: Vec<String>,
+    pub rate: f32,
+    pub blend_in: f32,
+    pub blend_out: f32,
+    pub ending: Ending,
+}
+
+impl ActionBinding {
+    /// A one-shot binding at rate 1.0 with `Ending::OnBlendOut`.
+    pub fn once(
+        target: SlotTarget,
+        clips: impl IntoIterator<Item = impl Into<String>>,
+        blend_in: f32,
+        blend_out: f32,
+    ) -> Self {
+        ActionBinding {
+            target,
+            clips: clips.into_iter().map(Into::into).collect(),
+            rate: 1.0,
+            blend_in,
+            blend_out,
+            ending: Ending::OnBlendOut,
+        }
+    }
+
+    pub fn with_ending(mut self, ending: Ending) -> Self {
+        self.ending = ending;
+        self
+    }
+
+    pub fn with_rate(mut self, rate: f32) -> Self {
+        self.rate = rate;
+        self
+    }
+}
+
+/// Action-to-slot/clip table for [`Arms`].
+///
+/// Default bindings (all **UNVERIFIED** in the running game):
+/// - `Fire`: first `Kind::Slot` node, candidate clips `["Fire", "Fire_Pistol", "Fire_Jakobs"]`, blends 0.02 / 0.08 s,
+///   `OnBlendOut`. Note that `WillowAnimNode_WeaponRecoil` is `Kind::NotYet` and additive `ADD_Fire_Recoil` clips are
+///   not fed into a replacement slot; when no full-pose fire clip exists in the loaded AnimSets, triggering `Fire`
+///   refuses with [`ArmsActionError::MissingClip`] carrying a typed [`NotYet`].
+/// - `Reload`: first `Kind::Slot` node, candidate clips `["Reload", "Reload_Jakobs"]`, blends 0.2 / 0.2 s,
+///   `OnBlendOut` (same stand-in clip and blends as `anim::tree::report`).
+/// - `PhaselockCast`: `SlotTarget::Named("WeaponAction")`, candidate clip `["Phase_Lock_Lift"]`, blends 0.1 / 0.1 s,
+///   `OnAnimEnd` (clip name from `NATIVE_PHASELOCK_PRESENTATION.md` section 3; node choice UNVERIFIED).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArmsActionMap {
+    pub fire: ActionBinding,
+    pub reload: ActionBinding,
+    pub phaselock_cast: ActionBinding,
+}
+
+impl Default for ArmsActionMap {
+    fn default() -> Self {
+        ArmsActionMap {
+            fire: ActionBinding::once(
+                SlotTarget::FirstSlot,
+                ["Fire", "Fire_Pistol", "Fire_Jakobs"],
+                0.02,
+                0.08,
+            ),
+            reload: ActionBinding::once(
+                SlotTarget::FirstSlot,
+                ["Reload", "Reload_Jakobs"],
+                0.2,
+                0.2,
+            ),
+            phaselock_cast: ActionBinding::once(
+                SlotTarget::Named("WeaponAction".into()),
+                ["Phase_Lock_Lift"],
+                0.1,
+                0.1,
+            )
+            .with_ending(Ending::OnAnimEnd),
+        }
+    }
+}
+
+impl ArmsActionMap {
+    /// The binding for a non-idle action (`None` for [`ArmsAction::Idle`]).
+    pub fn binding(&self, action: ArmsAction) -> Option<&ActionBinding> {
+        match action {
+            ArmsAction::Idle => None,
+            ArmsAction::Fire => Some(&self.fire),
+            ArmsAction::Reload => Some(&self.reload),
+            ArmsAction::PhaselockCast => Some(&self.phaselock_cast),
+        }
+    }
+}
+
+/// Snapshot of the currently active first-person arms action.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveArmsAction {
+    pub action: ArmsAction,
+    /// The resolved AnimTree slot or special-move node driving this action (`None` when `Idle`).
+    pub slot: Option<String>,
+    /// The resolved clip playing for this action (`None` when `Idle`).
+    pub clip: Option<String>,
+}
+
+/// Why triggering an [`ArmsAction`] was refused.
+///
+/// Preflight checks run before any driver or action state is written: a refused trigger leaves the current action and
+/// AnimTree driver state untouched.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ArmsActionError {
+    /// No matching `Kind::Slot` or `Kind::SpecialMove` node exists in the loaded AnimTree (never fabricated).
+    MissingSlot {
+        action: ArmsAction,
+        target: String,
+        not_yet: NotYet,
+    },
+    /// None of the candidate clips exist in the loaded [`ClipLibrary`] (never fabricated).
+    MissingClip {
+        action: ArmsAction,
+        candidates: Vec<String>,
+        not_yet: NotYet,
+    },
+    /// The action binding has invalid play parameters (non-finite/non-positive rate, non-finite blend, or empty clips).
+    BadBinding { action: ArmsAction, reason: String },
+    /// Underlying AnimTree evaluator error.
+    Eval(EvalError),
+}
+
+impl ArmsActionError {
+    /// The typed [`NotYet`] when this refusal reports an absent slot, absent clip, or unread AnimTree node.
+    pub fn not_yet(&self) -> Option<&NotYet> {
+        match self {
+            ArmsActionError::MissingSlot { not_yet, .. }
+            | ArmsActionError::MissingClip { not_yet, .. } => Some(not_yet),
+            ArmsActionError::Eval(EvalError::NotYet(not_yet)) => Some(not_yet),
+            ArmsActionError::BadBinding { .. } | ArmsActionError::Eval(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for ArmsActionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ArmsActionError::MissingSlot {
+                action,
+                target,
+                not_yet,
+            } => write!(
+                f,
+                "arms action {} refused: missing slot {} ({not_yet})",
+                action.label(),
+                target
+            ),
+            ArmsActionError::MissingClip {
+                action,
+                candidates,
+                not_yet,
+            } => write!(
+                f,
+                "arms action {} refused: none of {:?} in loaded AnimSets ({not_yet})",
+                action.label(),
+                candidates
+            ),
+            ArmsActionError::BadBinding { action, reason } => {
+                write!(f, "arms action {} has bad binding: {reason}", action.label())
+            }
+            ArmsActionError::Eval(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for ArmsActionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ArmsActionError::MissingSlot { not_yet, .. }
+            | ArmsActionError::MissingClip { not_yet, .. } => Some(not_yet),
+            ArmsActionError::Eval(e) => Some(e),
+            ArmsActionError::BadBinding { .. } => None,
+        }
+    }
+}
+
+/// The arms, loaded: mesh, skeleton, tree, clips, bind normals, action state, and the driver's state between frames.
 pub struct Arms {
     pub mesh: SkeletalMesh,
     pub skeleton: Skeleton,
@@ -65,6 +322,10 @@ pub struct Arms {
     pub clips: ClipLibrary,
     pub normals: Vec<[f32; 3]>,
     pub camera_bone: usize,
+    actions: ArmsActionMap,
+    active_action: ArmsAction,
+    active_slot: Option<String>,
+    active_clip: Option<String>,
     state: Option<DriverState>,
 }
 
@@ -84,24 +345,224 @@ pub fn load(
     let tree = load_tree(defs, space, HANDS_TREE).map_err(|e| e.to_string())?;
     let clips = library(defs, space, &mesh, &HANDS_SETS, roots).map_err(|e| e.to_string())?;
     let normals = bind_normals(&mesh);
-    let mut arms = Arms {
-        mesh,
-        skeleton,
-        tree,
-        clips,
-        normals,
-        camera_bone,
-        state: None,
-    };
-    // Check the tree evaluates at once, so a broken set-up fails at load and not on the first frame.
-    arms.advance(0.0)?;
-    Ok(arms)
+    Arms::from_parts(mesh, skeleton, tree, clips, normals, camera_bone)
 }
 
 impl Arms {
+    /// Builds [`Arms`] directly from already-loaded parts (used by [`load`] and synthetic tests). Evaluates the tree
+    /// once at `0.0` s so a broken setup fails at load and not on the first frame.
+    pub fn from_parts(
+        mesh: SkeletalMesh,
+        skeleton: Skeleton,
+        tree: TreeDef,
+        clips: ClipLibrary,
+        normals: Vec<[f32; 3]>,
+        camera_bone: usize,
+    ) -> Result<Arms, String> {
+        if camera_bone >= skeleton.bone_count() {
+            return Err(format!(
+                "camera bone index {camera_bone} out of range for {} bones",
+                skeleton.bone_count()
+            ));
+        }
+        if normals.len() != mesh.vertices.len() {
+            return Err("not one bind normal per vertex".into());
+        }
+        let mut arms = Arms {
+            mesh,
+            skeleton,
+            tree,
+            clips,
+            normals,
+            camera_bone,
+            actions: ArmsActionMap::default(),
+            active_action: ArmsAction::Idle,
+            active_slot: None,
+            active_clip: None,
+            state: None,
+        };
+        // Check the tree evaluates at once, so a broken set-up fails at load and not on the first frame.
+        arms.advance(0.0)?;
+        Ok(arms)
+    }
+
+    /// The current action-to-slot/clip mapping.
+    pub fn action_map(&self) -> &ArmsActionMap {
+        &self.actions
+    }
+
+    /// Replaces the action-to-slot/clip mapping (does not interrupt an already-playing one-shot).
+    pub fn set_action_map(&mut self, map: ArmsActionMap) {
+        self.actions = map;
+    }
+
+    /// The currently active first-person arms action (`Idle` when no action clip is playing).
+    pub fn action(&self) -> ArmsAction {
+        self.active_action
+    }
+
+    /// The currently active action together with the resolved slot node and clip name.
+    pub fn active_action(&self) -> ActiveArmsAction {
+        ActiveArmsAction {
+            action: self.active_action,
+            slot: self.active_slot.clone(),
+            clip: self.active_clip.clone(),
+        }
+    }
+
+    /// Triggers `action` on the hands AnimTree.
+    ///
+    /// - [`ArmsAction::Idle`] stops any active action one-shot and returns immediately to idle.
+    /// - [`ArmsAction::Fire`], [`ArmsAction::Reload`], and [`ArmsAction::PhaselockCast`] preflight the binding,
+    ///   target slot/special-move node, and candidate clips in the loaded AnimSets **before** mutating any state.
+    ///   If the slot or clip is absent, returns [`ArmsActionError::MissingSlot`] or [`ArmsActionError::MissingClip`]
+    ///   with a typed [`NotYet`] (never fabricating a missing clip) and leaves the current state untouched.
+    /// - Once started, advancing past the clip's duration via [`Arms::advance_steps`] or [`Arms::advance`]
+    ///   automatically returns [`Arms::action`] to [`ArmsAction::Idle`].
+    pub fn trigger_action(
+        &mut self,
+        action: ArmsAction,
+    ) -> Result<ActiveArmsAction, ArmsActionError> {
+        if action == ArmsAction::Idle {
+            if let Some(prev_slot) = self.active_slot.take() {
+                if let Some(saved) = self.state.take() {
+                    match Driver::resume(
+                        &self.tree,
+                        &self.clips,
+                        &self.skeleton,
+                        Inputs::default(),
+                        saved.clone(),
+                    ) {
+                        Ok(mut d) => {
+                            d.unsupported = Unsupported::PassFirstChild;
+                            let _ = d.stop(&prev_slot);
+                            self.state = Some(d.into_state());
+                        }
+                        Err(e) => {
+                            self.state = Some(saved);
+                            self.active_slot = Some(prev_slot);
+                            return Err(ArmsActionError::Eval(e));
+                        }
+                    }
+                }
+            }
+            self.active_action = ArmsAction::Idle;
+            self.active_clip = None;
+            return Ok(self.active_action());
+        }
+
+        // Write-free preflight: validate binding, slot node, clip presence, and effective playback speed.
+        let binding = self
+            .actions
+            .binding(action)
+            .ok_or_else(|| ArmsActionError::BadBinding {
+                action,
+                reason: "no binding for action".into(),
+            })?;
+        if !(binding.rate.is_finite() && binding.rate > 0.0) {
+            return Err(ArmsActionError::BadBinding {
+                action,
+                reason: "rate must be finite and above 0".into(),
+            });
+        }
+        if !(binding.blend_in.is_finite() && binding.blend_out.is_finite()) {
+            return Err(ArmsActionError::BadBinding {
+                action,
+                reason: "blend times must be finite".into(),
+            });
+        }
+        if binding.clips.is_empty() {
+            return Err(ArmsActionError::BadBinding {
+                action,
+                reason: "candidate clip list is empty".into(),
+            });
+        }
+        let slot_name = binding.target.resolve(&self.tree).ok_or_else(|| {
+            let target = binding.target.describe();
+            ArmsActionError::MissingSlot {
+                action,
+                target: target.clone(),
+                not_yet: NotYet::not_read(
+                    format!(
+                        "UNVERIFIED arms {} slot '{}' absent in loaded AnimTree '{}'",
+                        action.label(),
+                        target,
+                        self.tree.path
+                    ),
+                    ACTION_RECORD,
+                ),
+            }
+        })?;
+        let (clip_name, info) = binding
+            .clips
+            .iter()
+            .find_map(|c| self.clips.find(c).map(|(_, info)| (c.clone(), info)))
+            .ok_or_else(|| ArmsActionError::MissingClip {
+                action,
+                candidates: binding.clips.clone(),
+                not_yet: NotYet::not_read(
+                    format!(
+                        "UNVERIFIED arms {} clip (candidates {:?}) absent in loaded AnimSets",
+                        action.label(),
+                        binding.clips
+                    ),
+                    ACTION_RECORD,
+                ),
+            })?;
+        let speed = f64::from(binding.rate) * f64::from(info.rate_scale);
+        if !(speed.is_finite() && speed > 0.0) {
+            return Err(ArmsActionError::BadBinding {
+                action,
+                reason: format!("rate of {clip_name} times its RateScale must be finite and above 0"),
+            });
+        }
+
+        let play = Play {
+            clip: clip_name.clone(),
+            rate: binding.rate,
+            blend_in: binding.blend_in,
+            blend_out: binding.blend_out,
+            ending: binding.ending,
+        };
+
+        // Commit to the AnimTree driver; restore prior state on any unexpected failure.
+        let saved = self.state.take();
+        let driver_res = match saved.clone() {
+            Some(s) => Driver::resume(&self.tree, &self.clips, &self.skeleton, Inputs::default(), s),
+            None => Driver::new(&self.tree, &self.clips, &self.skeleton, Inputs::default()),
+        };
+        let mut d = match driver_res {
+            Ok(d) => d,
+            Err(e) => {
+                self.state = saved;
+                return Err(ArmsActionError::Eval(e));
+            }
+        };
+        d.unsupported = Unsupported::PassFirstChild;
+        if let Some(prev_slot) = self.active_slot.as_deref()
+            && prev_slot != slot_name
+        {
+            let _ = d.stop(prev_slot);
+        }
+        if let Err(e) = d.play(&slot_name, play) {
+            self.state = saved;
+            return Err(ArmsActionError::Eval(e));
+        }
+        self.state = Some(d.into_state());
+        self.active_action = action;
+        self.active_slot = Some(slot_name);
+        self.active_clip = Some(clip_name);
+        Ok(self.active_action())
+    }
+
     /// Ticks the tree `steps` times by `step` seconds and returns the pose.
+    /// Automatically returns [`Arms::action`] to [`ArmsAction::Idle`] when an active action clip finishes.
     pub fn advance_steps(&mut self, steps: u32, step: f64) -> Result<Pose, String> {
-        let mut d = match self.state.take() {
+        if !step.is_finite() || step < 0.0 {
+            return Err(EvalError::BadStep.to_string());
+        }
+        let saved = self.state.take();
+        let mut d = match saved.clone() {
             Some(s) => Driver::resume(
                 &self.tree,
                 &self.clips,
@@ -111,12 +572,35 @@ impl Arms {
             ),
             None => Driver::new(&self.tree, &self.clips, &self.skeleton, Inputs::default()),
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            self.state = saved.clone();
+            e.to_string()
+        })?;
         d.unsupported = Unsupported::PassFirstChild;
         for _ in 0..steps {
-            d.tick(step).map_err(|e| e.to_string())?;
+            if let Err(e) = d.tick(step) {
+                self.state = saved;
+                return Err(e.to_string());
+            }
         }
-        let locals = d.locals().map_err(|e| e.to_string())?;
+        let locals = match d.locals() {
+            Ok(locals) => locals,
+            Err(e) => {
+                self.state = saved;
+                return Err(e.to_string());
+            }
+        };
+        if self.active_action != ArmsAction::Idle {
+            let still_playing = self
+                .active_slot
+                .as_deref()
+                .is_some_and(|slot| d.is_playing(slot));
+            if !still_playing {
+                self.active_action = ArmsAction::Idle;
+                self.active_slot = None;
+                self.active_clip = None;
+            }
+        }
         // Notifies are reported, not applied (H7); a long session must not keep them.
         d.log.notifies.clear();
         self.state = Some(d.into_state());
@@ -177,6 +661,40 @@ impl ArmsLayer {
             drawn_at: Duration::ZERO,
             carry: 0.0,
         }
+    }
+
+    /// The underlying arms state.
+    pub fn arms(&self) -> &Arms {
+        &self.arms
+    }
+
+    /// Mutable access to the underlying arms state.
+    pub fn arms_mut(&mut self) -> &mut Arms {
+        &mut self.arms
+    }
+
+    /// The currently active first-person arms action.
+    pub fn action(&self) -> ArmsAction {
+        self.arms.action()
+    }
+
+    /// The currently active action together with the resolved slot node and clip name.
+    pub fn active_action(&self) -> ActiveArmsAction {
+        self.arms.active_action()
+    }
+
+    /// Replaces the action-to-slot/clip table on the underlying arms.
+    pub fn set_action_map(&mut self, map: ArmsActionMap) {
+        self.arms.set_action_map(map);
+    }
+
+    /// Triggers `action` on the underlying arms AnimTree (write-free preflight; refuses absent clips or slots with a
+    /// typed [`ArmsActionError`]).
+    pub fn trigger_action(
+        &mut self,
+        action: ArmsAction,
+    ) -> Result<ActiveArmsAction, ArmsActionError> {
+        self.arms.trigger_action(action)
     }
 
     pub fn attach(
