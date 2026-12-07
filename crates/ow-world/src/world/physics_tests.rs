@@ -369,41 +369,67 @@ fn phys_rotating_updates_rigid_attached_child_and_skips_skel_attached_child() {
 #[test]
 fn phys_walking_controllerless_fast_path_and_stationary_floor_skip() {
     let mut fx = make_fx(ParityMode::Off);
-    let pawn = spawn_obj(&mut fx.vm, "WillowGame.WillowAIPawn");
-    set(&mut fx.vm, pawn, "Physics", Value::Byte(1)); // PHYS_Walking
-    set_vec(&mut fx.vm, pawn, "Velocity", [50.0, -20.0, 10.0]);
-    set_vec(&mut fx.vm, pawn, "Acceleration", [100.0, 0.0, 0.0]);
+    let ai_pawn = spawn_obj(&mut fx.vm, "WillowGame.WillowAIPawn");
+    set(&mut fx.vm, ai_pawn, "Physics", Value::Byte(1)); // PHYS_Walking
+    set_vec(&mut fx.vm, ai_pawn, "Velocity", [50.0, -20.0, 10.0]);
+    set_vec(&mut fx.vm, ai_pawn, "Acceleration", [100.0, 0.0, 0.0]);
 
     // 1. Controller == None && !bRunPhysicsWithNoController -> zeroes Velocity & Acceleration cleanly.
-    perform_physics_walking(&mut fx.vm, pawn, 0.05).unwrap();
-    assert_eq!(get_vec(&fx.vm, pawn, "Velocity"), [0.0, 0.0, 0.0]);
-    assert_eq!(get_vec(&fx.vm, pawn, "Acceleration"), [0.0, 0.0, 0.0]);
-    assert_eq!(get(&fx.vm, pawn, "bSimulateGravity"), Value::Bool(true));
+    perform_physics_walking(&mut fx.vm, ai_pawn, 0.05).unwrap();
+    assert_eq!(get_vec(&fx.vm, ai_pawn, "Velocity"), [0.0, 0.0, 0.0]);
+    assert_eq!(get_vec(&fx.vm, ai_pawn, "Acceleration"), [0.0, 0.0, 0.0]);
+    assert_eq!(get(&fx.vm, ai_pawn, "bSimulateGravity"), Value::Bool(true));
 
-    // 2. Controller != None, stationary on a bWorldGeometry base with matching RelativeLocation -> skips FindFloor.
+    // Shared stationary bWorldGeometry floor setup.
     let ctrl = spawn_obj(&mut fx.vm, "Engine.Controller");
     set(&mut fx.vm, ctrl, "MoveTimer", Value::Float(1.0));
     let floor = spawn_obj(&mut fx.vm, "Engine.Actor");
     set(&mut fx.vm, floor, "bWorldGeometry", Value::Bool(true));
     set(&mut fx.vm, floor, "bCollideActors", Value::Bool(true));
     set_vec(&mut fx.vm, floor, "Location", [100.0, 200.0, 0.0]);
+
+    // 2. Controlled non-AI Pawn with bDesiredRotationSet == true, stationary on bWorldGeometry base -> skips FindFloor.
+    let pawn = spawn_obj(&mut fx.vm, "Engine.Pawn");
+    set(&mut fx.vm, pawn, "Physics", Value::Byte(1));
     set_vec(&mut fx.vm, pawn, "Location", [110.0, 220.0, 50.0]);
     set_vec(&mut fx.vm, pawn, "RelativeLocation", [10.0, 20.0, 50.0]);
     set(&mut fx.vm, pawn, "Controller", Value::Object(Some(ctrl)));
     set(&mut fx.vm, pawn, "Base", Value::Object(Some(floor)));
+    set(&mut fx.vm, pawn, "bDesiredRotationSet", Value::Bool(true));
 
     perform_physics_walking(&mut fx.vm, pawn, 0.05).unwrap();
     let Value::Float(mt) = get(&fx.vm, ctrl, "MoveTimer") else { panic!() };
     assert!((mt - 0.95).abs() < 1e-5, "{mt}");
 
-    // 3. Base == None -> FindFloor refuses write-free with LayerAbsent.
+    // 3. Controlled non-AI Pawn with bDesiredRotationSet == false -> write-free NotRead (unread Controller query).
+    set(&mut fx.vm, pawn, "bDesiredRotationSet", Value::Bool(false));
+    let mark_rot = WriteMark::now(&fx.vm);
+    let err_rot = perform_physics_walking(&mut fx.vm, pawn, 0.05).unwrap_err();
+    assert!(matches!(err_rot, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err_rot:?}");
+    assert!(mark_rot.still(&fx.vm), "controlled Pawn !bDesiredRotationSet NotRead must be write-free");
+    set(&mut fx.vm, pawn, "bDesiredRotationSet", Value::Bool(true));
+
+    // 4. Controlled WillowAIPawn refuses write-free with NotRead regardless of bDesiredRotationSet (override check first).
+    set_vec(&mut fx.vm, ai_pawn, "Location", [110.0, 220.0, 50.0]);
+    set_vec(&mut fx.vm, ai_pawn, "RelativeLocation", [10.0, 20.0, 50.0]);
+    set(&mut fx.vm, ai_pawn, "Controller", Value::Object(Some(ctrl)));
+    set(&mut fx.vm, ai_pawn, "Base", Value::Object(Some(floor)));
+    for desired_set in [false, true] {
+        set(&mut fx.vm, ai_pawn, "bDesiredRotationSet", Value::Bool(desired_set));
+        let mark_ai = WriteMark::now(&fx.vm);
+        let err_ai = perform_physics_walking(&mut fx.vm, ai_pawn, 0.05).unwrap_err();
+        assert!(matches!(err_ai, VmError::NotYet(ref n) if n.missing == Missing::NotRead), "{err_ai:?}");
+        assert!(mark_ai.still(&fx.vm), "controlled WillowAIPawn physicsRotation NotRead must be write-free");
+    }
+
+    // 5. Base == None -> FindFloor refuses write-free with LayerAbsent.
     set(&mut fx.vm, pawn, "Base", Value::Object(None));
     let mark = WriteMark::now(&fx.vm);
     let err = perform_physics_walking(&mut fx.vm, pawn, 0.05).unwrap_err();
     assert!(matches!(err, VmError::NotYet(ref n) if matches!(n.missing, Missing::LayerAbsent(_))), "{err:?}");
     assert!(mark.still(&fx.vm), "FindFloor LayerAbsent must be write-free");
 
-    // 4. Non-zero horizontal move -> MoveActor refuses write-free with LayerAbsent.
+    // 6. Non-zero horizontal move -> MoveActor refuses write-free with LayerAbsent.
     set(&mut fx.vm, pawn, "Base", Value::Object(Some(floor)));
     set_vec(&mut fx.vm, pawn, "Velocity", [200.0, 0.0, 0.0]);
     let mark2 = WriteMark::now(&fx.vm);
@@ -413,26 +439,30 @@ fn phys_walking_controllerless_fast_path_and_stationary_floor_skip() {
 }
 
 #[test]
-fn phys_nav_mesh_walking_dead_guard_fallback_and_valid_anchor_layer_absent() {
+fn phys_nav_mesh_walking_dead_guard_update_anchor_fallback_and_valid_anchor_layer_absent() {
     let mut fx = make_fx(ParityMode::Off);
-    let pawn = spawn_obj(&mut fx.vm, "WillowGame.WillowAIPawn");
-    set(&mut fx.vm, pawn, "Physics", Value::Byte(12)); // PHYS_NavMeshWalking
-    set(&mut fx.vm, pawn, "WalkingPhysics", Value::Byte(12));
+    let ai_pawn = spawn_obj(&mut fx.vm, "WillowGame.WillowAIPawn");
+    set(&mut fx.vm, ai_pawn, "Physics", Value::Byte(12)); // PHYS_NavMeshWalking
+    set(&mut fx.vm, ai_pawn, "WalkingPhysics", Value::Byte(12));
 
     // 1. bIsDead == true -> returns immediately without touching Velocity.
-    set(&mut fx.vm, pawn, "bIsDead", Value::Bool(true));
-    set_vec(&mut fx.vm, pawn, "Velocity", [10.0, 20.0, 0.0]);
-    perform_physics_nav_mesh_walking(&mut fx.vm, pawn, 0.05).unwrap();
-    assert_eq!(get_vec(&fx.vm, pawn, "Velocity"), [10.0, 20.0, 0.0]);
-    set(&mut fx.vm, pawn, "bIsDead", Value::Bool(false));
+    set(&mut fx.vm, ai_pawn, "bIsDead", Value::Bool(true));
+    set_vec(&mut fx.vm, ai_pawn, "Velocity", [10.0, 20.0, 0.0]);
+    perform_physics_nav_mesh_walking(&mut fx.vm, ai_pawn, 0.05).unwrap();
+    assert_eq!(get_vec(&fx.vm, ai_pawn, "Velocity"), [10.0, 20.0, 0.0]);
+    set(&mut fx.vm, ai_pawn, "bIsDead", Value::Bool(false));
 
     // 2. Controller == None -> falls back to PHYS_Walking, zeroes Velocity, restores PHYS_NavMeshWalking.
-    perform_physics_nav_mesh_walking(&mut fx.vm, pawn, 0.05).unwrap();
-    assert_eq!(get_vec(&fx.vm, pawn, "Velocity"), [0.0, 0.0, 0.0]);
-    assert_eq!(get(&fx.vm, pawn, "Physics"), Value::Byte(12));
-    assert_eq!(get(&fx.vm, pawn, "WalkingPhysics"), Value::Byte(12));
+    perform_physics_nav_mesh_walking(&mut fx.vm, ai_pawn, 0.05).unwrap();
+    assert_eq!(get_vec(&fx.vm, ai_pawn, "Velocity"), [0.0, 0.0, 0.0]);
+    assert_eq!(get(&fx.vm, ai_pawn, "Physics"), Value::Byte(12));
+    assert_eq!(get(&fx.vm, ai_pawn, "WalkingPhysics"), Value::Byte(12));
 
-    // 3. Controller + WillowNavigationHandle with invalid Anchor (NavMesh == None) -> falls back to PHYS_Walking.
+    // Controlled GearboxPawn on stationary bWorldGeometry floor with bDesiredRotationSet == true.
+    let pawn = spawn_obj(&mut fx.vm, "GearboxFramework.GearboxPawn");
+    set(&mut fx.vm, pawn, "Physics", Value::Byte(12));
+    set(&mut fx.vm, pawn, "WalkingPhysics", Value::Byte(12));
+    set(&mut fx.vm, pawn, "bDesiredRotationSet", Value::Bool(true));
     let ctrl = spawn_obj(&mut fx.vm, "Engine.Controller");
     let nav = spawn_obj(&mut fx.vm, "WillowGame.WillowNavigationHandle");
     set(&mut fx.vm, ctrl, "NavigationHandle", Value::Object(Some(nav)));
@@ -441,10 +471,24 @@ fn phys_nav_mesh_walking_dead_guard_fallback_and_valid_anchor_layer_absent() {
     set(&mut fx.vm, floor, "bWorldGeometry", Value::Bool(true));
     set(&mut fx.vm, floor, "bCollideActors", Value::Bool(true));
     set(&mut fx.vm, pawn, "Base", Value::Object(Some(floor)));
+
+    // 3. FixMode != 4 (default 0) -> UpdateAnchor(false) refuses write-free with LayerAbsent before Anchor/fallback.
+    set(&mut fx.vm, nav, "FixMode", Value::Byte(0));
+    let mark_ua = WriteMark::now(&fx.vm);
+    let err_ua = perform_physics_nav_mesh_walking(&mut fx.vm, pawn, 0.05).unwrap_err();
+    assert!(
+        matches!(err_ua, VmError::NotYet(ref n) if matches!(n.missing, Missing::LayerAbsent(_)) && n.what.contains("UpdateAnchor")),
+        "{err_ua:?}"
+    );
+    assert!(mark_ua.still(&fx.vm), "FixMode != 4 UpdateAnchor LayerAbsent must be write-free");
+
+    // 4. FixMode == 4 skips UpdateAnchor(false): invalid Anchor (NavMesh == None) falls back to PHYS_Walking.
+    set(&mut fx.vm, nav, "FixMode", Value::Byte(4));
     perform_physics_nav_mesh_walking(&mut fx.vm, pawn, 0.05).unwrap();
     assert_eq!(get(&fx.vm, pawn, "Physics"), Value::Byte(12));
+    assert_eq!(get(&fx.vm, pawn, "WalkingPhysics"), Value::Byte(12));
 
-    // 4. Valid-looking Anchor (NavMesh != None && PolyIdx >= 0) -> write-free LayerAbsent (GBXNavMesh polygon layer).
+    // 5. FixMode == 4 with valid-looking Anchor (NavMesh != None && PolyIdx >= 0) -> write-free LayerAbsent.
     let fake_mesh = spawn_obj(&mut fx.vm, "Engine.Object");
     let mut anchor = get(&fx.vm, nav, "Anchor");
     {
@@ -461,7 +505,9 @@ fn phys_nav_mesh_walking_dead_guard_fallback_and_valid_anchor_layer_absent() {
     assert!(matches!(err, VmError::NotYet(ref n) if matches!(n.missing, Missing::LayerAbsent(_))), "{err:?}");
     assert!(mark.still(&fx.vm), "valid anchor LayerAbsent must be write-free");
 
-    // 5. NeedsRegularWalkingPhysics (ActiveSpecialNavMeshMove == 2) bypasses anchor and falls back to PHYS_Walking!
+    // 6. NeedsRegularWalkingPhysics (ActiveSpecialNavMeshMove == 2) bypasses UpdateAnchor (even with FixMode == 0)
+    //    and Anchor check, falling back to PHYS_Walking cleanly!
+    set(&mut fx.vm, nav, "FixMode", Value::Byte(0));
     set(&mut fx.vm, nav, "ActiveSpecialNavMeshMove", Value::Byte(2));
     perform_physics_nav_mesh_walking(&mut fx.vm, pawn, 0.05).unwrap();
     assert_eq!(get(&fx.vm, pawn, "Physics"), Value::Byte(12));
