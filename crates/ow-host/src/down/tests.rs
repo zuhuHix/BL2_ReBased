@@ -1,0 +1,1485 @@
+//! Synthetic unit tests for `ow_host::down` (AGENTS.md rule 9): invented classes, values, stations, and scripts only.
+//! AI-assisted (Antigravity / Gemini 4 Neon).
+
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use ow_attr::registry::AttributeSystem;
+use ow_balance::types::{
+    AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
+};
+use ow_core::units::Rotator;
+use ow_core::{Missing, ParityMode};
+use ow_defs::DefStore;
+use ow_defs::identity::IdentityPolicy;
+use ow_object::heap::{ObjectSpace, Origin};
+use ow_object::ids::{ClassId, ObjRef, PropAddr, StructId};
+use ow_object::layout::{PropKind, PropertyDecl};
+use ow_object::value::Value;
+use ow_package::testkit::script::{Asm, FunctionSpec, Param, ScriptToy};
+use ow_package::testkit::{Export, ints};
+use ow_vm::api::Vm;
+use ow_vm::error::VmError;
+use ow_world::pools::{Counters, PoolRef};
+use ow_world::world::{BalanceState, World};
+
+use crate::movement::geom::ZERO;
+use crate::movement::mover::{MoveInput, MovementParams, Mover, Physics};
+use crate::sim::PlayInput;
+
+use super::*;
+
+static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
+const DT: f64 = 1.0 / 60.0;
+
+fn scratch_dir(label: &str) -> PathBuf {
+    let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("ow-host-down-test-{}-{n}-{label}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn default_balance() -> BalanceState {
+    let snap = BalanceSnapshot::new(
+        Playthrough::NORMAL,
+        OpLevel::new(0).unwrap(),
+        PlayerCount::SINGLE,
+        ExpLevel::new(8),
+        GameStage(8),
+        AwesomeLevel::new(0),
+        LevelCapUpgrades::ALL,
+    )
+    .unwrap();
+    BalanceState::new(snap)
+}
+
+struct ToyIds {
+    vec_ty: StructId,
+    rot_ty: StructId,
+    pool_ref_ty: StructId,
+    world_info_cls: ClassId,
+    pawn_cls: ClassId,
+    controller_cls: ClassId,
+    pri_cls: ClassId,
+    pool_mgr_cls: ClassId,
+    health_pool_cls: ClassId,
+    shield_pool_cls: ClassId,
+    travel_def_cls: ClassId,
+    fast_station_cls: ClassId,
+    resurrect_station_cls: ClassId,
+    level_station_cls: ClassId,
+    dest_cls: ClassId,
+    exit_cls: ClassId,
+    prop_cls: ClassId,
+}
+
+fn add_struct(space: &mut ObjectSpace, path: &str, fields: &[(&str, PropKind)]) -> StructId {
+    let props = fields
+        .iter()
+        .map(|(name, kind)| PropertyDecl::new(space.names.intern(name), kind.clone()))
+        .collect();
+    space.classes.define_struct(path, None, props).unwrap()
+}
+
+fn add_class(
+    space: &mut ObjectSpace,
+    path: &str,
+    super_cls: Option<ClassId>,
+    props: &[(&str, PropKind)],
+) -> ClassId {
+    let decls = props
+        .iter()
+        .map(|(name, kind)| PropertyDecl::new(space.names.intern(name), kind.clone()))
+        .collect();
+    space.classes.define(path, super_cls, decls).unwrap()
+}
+
+fn build_toy_world(parity: ParityMode) -> (World, ToyIds) {
+    let mut space = ObjectSpace::new();
+    let obj_cls = add_class(&mut space, "Core.Object", None, &[]);
+    let any_obj = PropKind::Object { class: obj_cls };
+
+    let vec_ty = add_struct(
+        &mut space,
+        "Core.Object.Vector",
+        &[("X", PropKind::Float), ("Y", PropKind::Float), ("Z", PropKind::Float)],
+    );
+    let rot_ty = add_struct(
+        &mut space,
+        "Core.Object.Rotator",
+        &[("Pitch", PropKind::Int), ("Yaw", PropKind::Int), ("Roll", PropKind::Int)],
+    );
+    let pool_ref_ty = add_struct(
+        &mut space,
+        "Engine.ResourcePoolReference",
+        &[
+            ("PoolManager", any_obj.clone()),
+            ("PoolIndexInManager", PropKind::Byte { enum_: None }),
+            ("PoolGUID", PropKind::Byte { enum_: None }),
+            ("Data", any_obj.clone()),
+        ],
+    );
+
+    let actor_cls = add_class(
+        &mut space,
+        "Engine.Actor",
+        Some(obj_cls),
+        &[
+            ("Location", PropKind::Struct(vec_ty)),
+            ("Rotation", PropKind::Struct(rot_ty)),
+            ("bDeleteMe", PropKind::Bool),
+            ("Role", PropKind::Byte { enum_: None }),
+        ],
+    );
+    let world_info_cls = add_class(
+        &mut space,
+        "Engine.WorldInfo",
+        Some(actor_cls),
+        &[("TimeSeconds", PropKind::Float), ("DeltaSeconds", PropKind::Float)],
+    );
+    let pool_cls = add_class(
+        &mut space,
+        "Engine.ResourcePool",
+        Some(obj_cls),
+        &[
+            ("Definition", any_obj.clone()),
+            ("CurrentValue", PropKind::Float),
+            ("MaxValue", PropKind::Float),
+            ("MinValue", PropKind::Float),
+            ("LastValue", PropKind::Float),
+            ("LastMaxValue", PropKind::Float),
+            ("LastMinValue", PropKind::Float),
+            ("PoolIdleDelayStartTime", PropKind::Float),
+            ("PoolGUID", PropKind::Byte { enum_: None }),
+            ("bIsAuthoritative", PropKind::Bool),
+            ("bIntegerOnlyUpdates", PropKind::Bool),
+            ("bEnableAutoClamp", PropKind::Bool),
+            ("bIsCreatedAndNotModified", PropKind::Bool),
+        ],
+    );
+    let health_pool_cls = add_class(&mut space, "WillowGame.HealthResourcePool", Some(pool_cls), &[]);
+    let shield_pool_cls = add_class(&mut space, "WillowGame.ShieldResourcePool", Some(pool_cls), &[]);
+    let pool_mgr_cls = {
+        let name = space.names.intern("ResourcePools");
+        space
+            .classes
+            .define(
+                "Engine.ResourcePoolManager",
+                Some(actor_cls),
+                vec![PropertyDecl::new(name, PropKind::Object { class: pool_cls }).with_array_dim(16)],
+            )
+            .unwrap()
+    };
+    let pri_cls = add_class(
+        &mut space,
+        "WillowGame.WillowPlayerReplicationInfo",
+        Some(actor_cls),
+        &[
+            ("RevivePct", PropKind::Float),
+            ("ActiveRespawnCheckpointTeleportActor", any_obj.clone()),
+        ],
+    );
+    let controller_cls = add_class(
+        &mut space,
+        "WillowGame.WillowPlayerController",
+        Some(actor_cls),
+        &[
+            ("Pawn", any_obj.clone()),
+            ("PlayerReplicationInfo", PropKind::Object { class: pri_cls }),
+            ("ResourcePoolManager", PropKind::Object { class: pool_mgr_cls }),
+        ],
+    );
+    let base_pawn_cls = add_class(
+        &mut space,
+        "Engine.Pawn",
+        Some(actor_cls),
+        &[
+            ("Controller", PropKind::Object { class: controller_cls }),
+            ("PlayerReplicationInfo", PropKind::Object { class: pri_cls }),
+            ("bIsInjured", PropKind::Bool),
+            ("bIsDead", PropKind::Bool),
+            ("HealthPool", PropKind::Struct(pool_ref_ty)),
+            ("ShieldPool", PropKind::Struct(pool_ref_ty)),
+        ],
+    );
+    let willow_pawn_cls = add_class(
+        &mut space,
+        "WillowGame.WillowPawn",
+        Some(base_pawn_cls),
+        &[
+            ("InjuredState", PropKind::Byte { enum_: None }),
+            ("InjuredDeadState", PropKind::Byte { enum_: None }),
+            ("SecondWindReason", PropKind::Byte { enum_: None }),
+            ("TotalBleedoutTime", PropKind::Float),
+            ("flInjuredTargetedTime", PropKind::Float),
+            ("NumSuccessiveInjuries", PropKind::Int),
+        ],
+    );
+    let pawn_cls = add_class(
+        &mut space,
+        "WillowGame.WillowPlayerPawn",
+        Some(willow_pawn_cls),
+        &[("bInjuredDeadCameraActive", PropKind::Bool)],
+    );
+
+    let travel_def_cls = add_class(
+        &mut space,
+        "WillowGame.FastTravelStationDefinition",
+        Some(obj_cls),
+        &[("bInitiallyActive", PropKind::Bool)],
+    );
+    let dest_cls = add_class(
+        &mut space,
+        "WillowGame.StationTeleporterDestination",
+        Some(actor_cls),
+        &[
+            ("ExitPoints", PropKind::Array(Box::new(any_obj))),
+            ("ExitPointsCounter", PropKind::Int),
+        ],
+    );
+    let exit_cls = add_class(
+        &mut space,
+        "WillowGame.ExitPoint",
+        Some(actor_cls),
+        &[("bVehicleExitPoint", PropKind::Bool)],
+    );
+    let travel_station_cls = add_class(
+        &mut space,
+        "WillowGame.TravelStation",
+        Some(actor_cls),
+        &[
+            ("TeleportDest", PropKind::Object { class: dest_cls }),
+            ("TravelDefinition", PropKind::Object { class: travel_def_cls }),
+            ("StationDefinition", PropKind::Object { class: travel_def_cls }),
+            ("bCurrentlyActive", PropKind::Bool),
+            ("bShouldBeActive", PropKind::Bool),
+        ],
+    );
+    let fast_station_cls = add_class(&mut space, "WillowGame.FastTravelStation", Some(travel_station_cls), &[]);
+    let resurrect_station_cls = add_class(&mut space, "WillowGame.ResurrectTravelStation", Some(travel_station_cls), &[]);
+    let level_station_cls = add_class(&mut space, "WillowGame.LevelTravelStation", Some(travel_station_cls), &[]);
+    let prop_cls = add_class(&mut space, "WillowGame.PlainProp", Some(actor_cls), &[]);
+
+    let sys = Rc::new(AttributeSystem::standard().unwrap());
+    let vm = Vm::new(space, DefStore::new_empty(), sys, parity);
+    let mut world = World::new(vm, default_balance(), &[]).unwrap();
+    // Register ResetIdleTimerOff / ShieldPostStampHookOff as benign no-ops in tests so ShieldResourcePool
+    // SetCurrentValue works cleanly without requiring full combat-state fixtures.
+    if parity == ParityMode::Off {
+        world
+            .vm
+            .add_service(ow_world::pools::ResetIdleTimerOff(|_, _| Ok(())))
+            .unwrap();
+        world
+            .vm
+            .add_service(ow_world::pools::ShieldPostStampHookOff(|_, _| Ok(())))
+            .unwrap();
+    }
+
+    let ids = ToyIds {
+        vec_ty,
+        rot_ty,
+        pool_ref_ty,
+        world_info_cls,
+        pawn_cls,
+        controller_cls,
+        pri_cls,
+        pool_mgr_cls,
+        health_pool_cls,
+        shield_pool_cls,
+        travel_def_cls,
+        fast_station_cls,
+        resurrect_station_cls,
+        level_station_cls,
+        dest_cls,
+        exit_cls,
+        prop_cls,
+    };
+    (world, ids)
+}
+
+fn write_prop(world: &mut World, o: ObjRef, name: &str, v: Value) {
+    let class = world.vm.space.heap.get(o).unwrap().class;
+    let p = world.vm.space.prop(class, name).unwrap_or_else(|| panic!("no prop {name}"));
+    world.vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+}
+
+fn vec_val(ty: StructId, loc: [f32; 3]) -> Value {
+    Value::structure(ty, vec![Value::Float(loc[0]), Value::Float(loc[1]), Value::Float(loc[2])])
+}
+
+fn rot_val(ty: StructId, rot: Rotator) -> Value {
+    Value::structure(ty, vec![Value::Int(rot.pitch), Value::Int(rot.yaw), Value::Int(rot.roll)])
+}
+
+fn alloc_actor(world: &mut World, cls: ClassId, name: &str, loc: [f32; 3], rot: Rotator, ids: &ToyIds) -> ObjRef {
+    let o = world.vm.space.alloc(cls, name, None, Origin::Runtime).unwrap();
+    write_prop(world, o, "Location", vec_val(ids.vec_ty, loc));
+    write_prop(world, o, "Rotation", rot_val(ids.rot_ty, rot));
+    world.actors().borrow_mut().place(o).unwrap();
+    o
+}
+
+fn make_pool(world: &mut World, cls: ClassId, name: &str, current: f32, max: f32, guid: u8) -> ObjRef {
+    let p = world.vm.space.alloc(cls, name, None, Origin::Runtime).unwrap();
+    write_prop(world, p, "CurrentValue", Value::Float(current));
+    write_prop(world, p, "MaxValue", Value::Float(max));
+    write_prop(world, p, "MinValue", Value::Float(0.0));
+    write_prop(world, p, "LastValue", Value::Float(current));
+    write_prop(world, p, "LastMaxValue", Value::Float(max));
+    write_prop(world, p, "PoolGUID", Value::Byte(guid));
+    write_prop(world, p, "bIsAuthoritative", Value::Bool(true));
+    write_prop(world, p, "bEnableAutoClamp", Value::Bool(true));
+    p
+}
+
+fn spawn_player(
+    world: &mut World,
+    ids: &ToyIds,
+    loc: [f32; 3],
+    health: (f32, f32),
+    shield: Option<(f32, f32)>,
+) -> (ObjRef, ObjRef, ObjRef, ObjRef, Option<ObjRef>) {
+    let wi = world
+        .vm
+        .space
+        .alloc(ids.world_info_cls, "WorldInfo_0", None, Origin::Runtime)
+        .unwrap();
+    write_prop(world, wi, "TimeSeconds", Value::Float(100.0));
+    world.actors().borrow_mut().place_world_info(wi).unwrap();
+
+    let pri = alloc_actor(world, ids.pri_cls, "PRI_0", ZERO.map(|x| x as f32), Rotator::default(), ids);
+    let mgr = alloc_actor(world, ids.pool_mgr_cls, "PoolMgr_0", [0.0; 3], Rotator::default(), ids);
+    let ctrl = alloc_actor(world, ids.controller_cls, "PC_0", loc, Rotator::default(), ids);
+    let pawn = alloc_actor(world, ids.pawn_cls, "PlayerPawn_0", loc, Rotator::default(), ids);
+
+    let h_pool = make_pool(world, ids.health_pool_cls, "HealthPool_0", health.0, health.1, 1);
+    let p_pools = world.vm.space.prop(ids.pool_mgr_cls, "ResourcePools").unwrap();
+    world
+        .vm
+        .space
+        .write(mgr, PropAddr { prop: p_pools, index: 0 }, Value::Object(Some(h_pool)))
+        .unwrap();
+    let s_pool = shield.map(|(cur, max)| {
+        let sp = make_pool(world, ids.shield_pool_cls, "ShieldPool_0", cur, max, 2);
+        world
+            .vm
+            .space
+            .write(mgr, PropAddr { prop: p_pools, index: 1 }, Value::Object(Some(sp)))
+            .unwrap();
+        sp
+    });
+
+    write_prop(world, ctrl, "Pawn", Value::Object(Some(pawn)));
+    write_prop(world, ctrl, "PlayerReplicationInfo", Value::Object(Some(pri)));
+    write_prop(world, ctrl, "ResourcePoolManager", Value::Object(Some(mgr)));
+    write_prop(world, pawn, "Controller", Value::Object(Some(ctrl)));
+    write_prop(world, pawn, "PlayerReplicationInfo", Value::Object(Some(pri)));
+
+    let href = ow_world::pools::ref_value(
+        &world.vm.space,
+        ids.pool_ref_ty,
+        PoolRef::new(Some(mgr), 0, 1, Some(h_pool)),
+    )
+    .unwrap();
+    write_prop(world, pawn, "HealthPool", href);
+
+    if let Some(sp) = s_pool {
+        let sref = ow_world::pools::ref_value(
+            &world.vm.space,
+            ids.pool_ref_ty,
+            PoolRef::new(Some(mgr), 1, 2, Some(sp)),
+        )
+        .unwrap();
+        write_prop(world, pawn, "ShieldPool", sref);
+    }
+
+    (wi, ctrl, pri, pawn, s_pool)
+}
+
+fn add_exit_point(
+    world: &mut World,
+    ids: &ToyIds,
+    name: &str,
+    loc: [f32; 3],
+    rot: Rotator,
+    vehicle: bool,
+) -> ObjRef {
+    let e = alloc_actor(world, ids.exit_cls, name, loc, rot, ids);
+    write_prop(world, e, "bVehicleExitPoint", Value::Bool(vehicle));
+    e
+}
+
+fn add_station(
+    world: &mut World,
+    ids: &ToyIds,
+    cls: ClassId,
+    name: &str,
+    loc: [f32; 3],
+    exits: &[ObjRef],
+    active: bool,
+    initially_active: Option<bool>,
+) -> (ObjRef, ObjRef) {
+    let dest = alloc_actor(world, ids.dest_cls, &format!("{name}_Dest"), loc, Rotator::default(), ids);
+    let arr: Vec<Value> = exits.iter().map(|&e| Value::Object(Some(e))).collect();
+    write_prop(world, dest, "ExitPoints", Value::array(arr));
+    write_prop(world, dest, "ExitPointsCounter", Value::Int(0));
+
+    let station = alloc_actor(world, cls, name, loc, Rotator::default(), ids);
+    write_prop(world, station, "TeleportDest", Value::Object(Some(dest)));
+    write_prop(world, station, "bCurrentlyActive", Value::Bool(active));
+    if let Some(init) = initially_active {
+        let def = world
+            .vm
+            .space
+            .alloc(ids.travel_def_cls, &format!("{name}_Def"), None, Origin::Runtime)
+            .unwrap();
+        write_prop(world, def, "bInitiallyActive", Value::Bool(init));
+        write_prop(world, station, "TravelDefinition", Value::Object(Some(def)));
+    }
+    (station, dest)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 1. Config & input/camera gating validation
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn config_validation_rejects_non_finite_and_out_of_range_inputs() {
+    assert!(DownConfig::default().validate().is_ok());
+    assert!(DownController::new(DownConfig::default()).is_ok());
+
+    let mut bad_cfg = DownConfig::default();
+    bad_cfg.ffyl_eye_height = f64::NAN;
+    assert!(DownController::new(bad_cfg).is_err());
+
+    let mut bad_cfg = DownConfig::default();
+    bad_cfg.ffyl_crawl_speed_scale = 0.0;
+    assert!(DownController::new(bad_cfg).is_err());
+
+    let mut bad_cfg = DownConfig::default();
+    bad_cfg.ffyl_crawl_speed_scale = 1.5;
+    assert!(DownController::new(bad_cfg).is_err());
+
+    let mut bad_cfg = DownConfig::default();
+    bad_cfg.ffyl_pitch_min = 5000;
+    bad_cfg.ffyl_pitch_max = -5000;
+    assert!(DownController::new(bad_cfg).is_err());
+
+    let mut bad_cfg = DownConfig::default();
+    bad_cfg.respawn_hold_duration = -0.1;
+    assert!(DownController::new(bad_cfg).is_err());
+
+    let mut bad_cfg = DownConfig::default();
+    bad_cfg.respawn_health_fraction = 0.0;
+    assert!(DownController::new(bad_cfg).is_err());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 2. Link 13: Alive -> Downed camera/crawl/input gating (firing still allowed)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn alive_to_downed_gates_camera_crawl_and_input_while_allowing_fire() {
+    let (mut world, ids) = build_toy_world(ParityMode::Off);
+    let (_wi, ctrl, _pri, pawn, _sp) =
+        spawn_player(&mut world, &ids, [100.0, 200.0, 50.0], (200.0, 200.0), Some((100.0, 100.0)));
+    let mut down = DownController::default();
+
+    // Alive step: normal eye height, full speed, jump/sprint/fire allowed.
+    let rep_alive = down.step(&mut world, pawn, Some(ctrl), DT).unwrap();
+    assert_eq!(rep_alive.state.phase, DownPhase::Alive);
+    assert!(rep_alive.events.is_empty());
+    assert_eq!(rep_alive.constraints.eye_height, STANDING_EYE_HEIGHT);
+    assert_eq!(rep_alive.constraints.speed_scale, 1.0);
+    assert!(rep_alive.constraints.allow_move);
+    assert!(rep_alive.constraints.allow_look);
+    assert!(rep_alive.constraints.allow_jump);
+    assert!(rep_alive.constraints.allow_sprint);
+    assert!(rep_alive.constraints.allow_fire);
+
+    // Transition pawn into FFYL (`bIsInjured = true`, targeted state 2, 3s elapsed of 12s bleed-out).
+    write_prop(&mut world, pawn, "bIsInjured", Value::Bool(true));
+    write_prop(&mut world, pawn, "InjuredState", Value::Byte(2));
+    write_prop(&mut world, pawn, "TotalBleedoutTime", Value::Float(12.0));
+    write_prop(&mut world, pawn, "flInjuredTargetedTime", Value::Float(3.0));
+    write_prop(&mut world, pawn, "NumSuccessiveInjuries", Value::Int(1));
+
+    let rep_down = down.step(&mut world, pawn, Some(ctrl), DT).unwrap();
+    assert_eq!(rep_down.state.phase, DownPhase::Downed);
+    assert_eq!(rep_down.state.down_count, 1);
+    assert!((rep_down.state.bleedout_remaining() - 9.0).abs() < 1e-5);
+    assert!((rep_down.state.bleedout_fraction() - 0.75).abs() < 1e-5);
+    assert_eq!(
+        rep_down.events,
+        vec![DownEvent::EnteredDown {
+            down_number: 1,
+            total_bleedout: 12.0,
+            successive_injuries: 1,
+        }]
+    );
+
+    // Verify FFYL constraints: lowered eye height, reduced crawl speed, jump/sprint disabled, fire allowed.
+    let c = rep_down.constraints;
+    assert_eq!(c.eye_height, FFYL_EYE_HEIGHT);
+    assert_eq!(c.speed_scale, FFYL_CRAWL_SPEED_SCALE);
+    assert!(c.allow_move);
+    assert!(c.allow_look);
+    assert!(!c.allow_jump);
+    assert!(!c.allow_sprint);
+    assert!(c.allow_fire);
+    assert!(!c.pawn_hidden);
+
+    // Verify PlayInput gating drops jump/sprint while preserving crawl, look, fire, and toggle_fly.
+    let raw_play = PlayInput {
+        forward: true,
+        back: false,
+        left: false,
+        right: true,
+        up: false,
+        down: false,
+        fast: true,
+        jump: true,
+        toggle_fly: true,
+        fire: true,
+        yaw: 400,
+        pitch: -200,
+    };
+    let gated_play = c.gate_play_input(raw_play);
+    assert!(gated_play.forward && gated_play.right);
+    assert!(!gated_play.jump, "jump must be disabled in FFYL");
+    assert!(!gated_play.fast, "sprint must be disabled in FFYL");
+    assert!(gated_play.fire, "firing must stay allowed in FFYL for Second Wind");
+    assert!(gated_play.toggle_fly);
+    assert_eq!((gated_play.yaw, gated_play.pitch), (400, -200));
+
+    // Verify MoveInput gating and non-finite rejection.
+    let gated_move = c.gate_move_input(MoveInput::new(1.0, -0.5, true, 120, 80)).unwrap();
+    assert_eq!((gated_move.forward, gated_move.strafe), (1.0, -0.5));
+    assert!(!gated_move.jump);
+    assert_eq!((gated_move.yaw, gated_move.pitch), (120, 80));
+    assert!(c.gate_move_input(MoveInput::new(f64::NAN, 0.0, false, 0, 0)).is_err());
+
+    // Verify MovementParams & ViewPose application.
+    let maya_down = c.apply_to_movement_params(MovementParams::maya());
+    assert_eq!(maya_down.base_eye_height, FFYL_EYE_HEIGHT);
+    assert!((maya_down.speed_fraction - FFYL_CRAWL_SPEED_SCALE).abs() < 1e-12);
+    assert_eq!(maya_down.view_pitch_min, FFYL_CAMERA_PITCH_MIN);
+    assert_eq!(maya_down.view_pitch_max, FFYL_CAMERA_PITCH_MAX);
+
+    let pose = c.view_pose([100.0, 200.0, 50.0], Rotator::new(15000, 8192, 999)).unwrap();
+    assert_eq!(pose.eye, [100.0, 200.0, (50.0 + FFYL_EYE_HEIGHT) as f32]);
+    assert_eq!(pose.rotation, Rotator::new(FFYL_CAMERA_PITCH_MAX, 8192, 0));
+    assert!(c.camera_eye([f64::INFINITY, 0.0, 0.0]).is_err());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 3. Link 13: Second Wind recovery back to normal state
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn second_wind_recovery_restores_standing_camera_and_input() {
+    let (mut world, ids) = build_toy_world(ParityMode::Off);
+    let (_wi, ctrl, _pri, pawn, sp) = spawn_player(&mut world, &ids, [0.0, 0.0, 0.0], (0.0, 200.0), Some((0.0, 100.0)));
+    let sp = sp.unwrap();
+    let mut down = DownController::default();
+
+    // Enter FFYL.
+    write_prop(&mut world, pawn, "bIsInjured", Value::Bool(true));
+    write_prop(&mut world, pawn, "InjuredState", Value::Byte(2));
+    write_prop(&mut world, pawn, "TotalBleedoutTime", Value::Float(12.0));
+    let r1 = down.step(&mut world, pawn, Some(ctrl), DT).unwrap();
+    assert_eq!(r1.state.phase, DownPhase::Downed);
+    assert!(!r1.constraints.allow_jump);
+
+    // Player gets a Second Wind kill (reason 1 = KilledEnemy): bIsInjured clears, health 25%, shield 90%.
+    write_prop(&mut world, pawn, "SecondWindReason", Value::Byte(1));
+    write_prop(&mut world, pawn, "bIsInjured", Value::Bool(false));
+    write_prop(&mut world, pawn, "InjuredState", Value::Byte(0));
+    let h_pool = ow_world::pools::health_pool(&world.vm.space, pawn).unwrap().unwrap();
+    write_prop(&mut world, h_pool, "CurrentValue", Value::Float(200.0 * SECOND_WIND_HEALTH_FRACTION));
+    write_prop(&mut world, sp, "CurrentValue", Value::Float(100.0 * SECOND_WIND_SHIELD_FRACTION));
+
+    let r2 = down.step(&mut world, pawn, Some(ctrl), DT).unwrap();
+    assert_eq!(r2.state.phase, DownPhase::Alive);
+    assert_eq!(r2.state.second_wind_count, 1);
+    assert_eq!(r2.state.respawn_count, 0);
+    assert!(r2.handoff.is_none());
+    assert_eq!(
+        r2.events,
+        vec![DownEvent::SecondWindRecovered {
+            reason: 1,
+            restored_health: Some(50.0),
+            restored_shield: Some(90.0),
+        }]
+    );
+    assert_eq!(r2.constraints.eye_height, STANDING_EYE_HEIGHT);
+    assert_eq!(r2.constraints.speed_scale, 1.0);
+    assert!(r2.constraints.allow_jump);
+    assert!(r2.constraints.allow_sprint);
+    assert!(r2.constraints.allow_fire);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 4. Link 14: Downed -> BleedOut -> RespawnHandoff at New-U station transform
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn downed_bleedout_and_station_respawn_handoff_resets_pose_and_pools() {
+    let (mut world, ids) = build_toy_world(ParityMode::Off);
+    let (wi, ctrl, _pri, pawn, sp) =
+        spawn_player(&mut world, &ids, [50.0, 60.0, 70.0], (0.0, 200.0), Some((0.0, 120.0)));
+    let sp = sp.unwrap();
+
+    // New-U station with exit 0 = vehicle exit (skipped on pass 1) and exit 1 = walking exit.
+    let exit_veh = add_exit_point(&mut world, &ids, "ExitVeh", [999.0, 999.0, 999.0], Rotator::new(0, 0, 0), true);
+    let exit_walk = add_exit_point(
+        &mut world,
+        &ids,
+        "ExitWalk",
+        [1200.0, -450.0, 128.0],
+        Rotator::new(0, 16384, 0),
+        false,
+    );
+    let (station, dest) = add_station(
+        &mut world,
+        &ids,
+        ids.resurrect_station_cls,
+        "NewU_0",
+        [1150.0, -450.0, 128.0],
+        &[exit_veh, exit_walk],
+        false,
+        None,
+    );
+
+    let mut down = DownController::default();
+
+    // Enter FFYL.
+    write_prop(&mut world, pawn, "bIsInjured", Value::Bool(true));
+    write_prop(&mut world, pawn, "InjuredState", Value::Byte(2));
+    write_prop(&mut world, pawn, "TotalBleedoutTime", Value::Float(12.0));
+    write_prop(&mut world, pawn, "NumSuccessiveInjuries", Value::Int(2));
+    let r_down = down.step(&mut world, pawn, Some(ctrl), DT).unwrap();
+    assert_eq!(r_down.state.phase, DownPhase::Downed);
+
+    // Bleed-out expires: death camera begins (`InjuredDeadState = 1`, `bInjuredDeadCameraActive = true`).
+    write_prop(&mut world, wi, "TimeSeconds", Value::Float(115.0));
+    write_prop(&mut world, pawn, "InjuredDeadState", Value::Byte(1));
+    write_prop(&mut world, pawn, "bInjuredDeadCameraActive", Value::Bool(true));
+    let r_bleed = down.step(&mut world, pawn, Some(ctrl), DT).unwrap();
+    assert_eq!(r_bleed.state.phase, DownPhase::BleedingOut);
+    assert!(r_bleed.handoff.is_none());
+    assert!(r_bleed.events.contains(&DownEvent::BleedOutStarted { injured_dead_state: 1 }));
+    // All input disabled during bleed-out death camera.
+    assert!(!r_bleed.constraints.allow_move);
+    assert!(!r_bleed.constraints.allow_look);
+    assert!(!r_bleed.constraints.allow_jump);
+    assert!(!r_bleed.constraints.allow_sprint);
+    assert!(!r_bleed.constraints.allow_fire);
+    let gated = r_bleed.constraints.gate_play_input(PlayInput {
+        forward: true,
+        jump: true,
+        fast: true,
+        fire: true,
+        yaw: 500,
+        pitch: 300,
+        ..PlayInput::default()
+    });
+    assert!(!gated.forward && !gated.jump && !gated.fast && !gated.fire && gated.yaw == 0 && gated.pitch == 0);
+
+    // Death camera finishes (`bInjuredDeadCameraActive = false`): station respawn resolves and commits handoff.
+    write_prop(&mut world, wi, "TimeSeconds", Value::Float(120.76));
+    write_prop(&mut world, pawn, "bInjuredDeadCameraActive", Value::Bool(false));
+    let r_respawn = down.step(&mut world, pawn, Some(ctrl), DT).unwrap();
+    assert_eq!(r_respawn.state.phase, DownPhase::Respawning);
+    assert_eq!(r_respawn.state.respawn_count, 1);
+    assert!(r_respawn.constraints.pawn_hidden, "pawn is hidden during holding-cell window");
+    assert!(!r_respawn.constraints.allow_move && !r_respawn.constraints.allow_fire);
+    assert!(r_respawn.events.contains(&DownEvent::DeathCameraEnded));
+
+    let handoff = r_respawn.handoff.expect("respawn handoff emitted");
+    assert_eq!(handoff.source, StationSelectionSource::NearestCapableStation);
+    assert_eq!(handoff.station_actor, Some(station));
+    assert_eq!(handoff.teleport_dest, dest);
+    assert_eq!(handoff.exit_point, exit_walk);
+    assert_eq!(handoff.exit_point_index, 1);
+    assert_eq!(handoff.location, [1200.0, -450.0, 128.0]);
+    assert_eq!(handoff.rotation, Rotator::new(0, 16384, 0));
+    assert_eq!(handoff.restored_health, Some(200.0));
+    assert_eq!(handoff.max_health, Some(200.0));
+    assert_eq!(handoff.restored_shield, Some(120.0));
+    assert_eq!(handoff.max_shield, Some(120.0));
+
+    // Verify VM pawn & station state were updated cleanly.
+    let (_, _, pawn_loc) = read_location(&world.vm, pawn, "test").unwrap();
+    assert_eq!(pawn_loc, [1200.0, -450.0, 128.0]);
+    assert!(!read_bool_req(&world.vm, pawn, "bIsInjured", "test").unwrap().1);
+    assert_eq!(read_byte_opt(&world.vm, pawn, "InjuredDeadState", "test").unwrap().unwrap().1, 0);
+    assert_eq!(read_int_or_byte_opt(&world.vm, pawn, "NumSuccessiveInjuries", "test").unwrap().unwrap().2, 0);
+    assert_eq!(read_int_opt(&world.vm, dest, "ExitPointsCounter", "test").unwrap().unwrap().1, 0);
+    let h_pool = ow_world::pools::health_pool(&world.vm.space, pawn).unwrap().unwrap();
+    assert_eq!(read_finite_float_opt(&world.vm, h_pool, "CurrentValue", "test").unwrap().unwrap().1, 200.0);
+    assert_eq!(read_finite_float_opt(&world.vm, sp, "CurrentValue", "test").unwrap().unwrap().1, 120.0);
+
+    // Apply handoff to host Mover and verify pose/camera reset.
+    let mut mover = Mover::spawn(MovementParams::maya(), [50.0, 60.0, 70.0], Rotator::new(3000, 1000, 0));
+    mover.velocity = [100.0, -200.0, 50.0];
+    mover.physics = Physics::Walking;
+    handoff.apply_to_mover(&mut mover, MovementParams::maya()).unwrap();
+    assert_eq!(mover.location, [1200.0, -450.0, 128.0]);
+    assert_eq!(mover.velocity, ZERO);
+    assert_eq!(mover.physics, Physics::Falling);
+    assert_eq!(mover.view, Rotator::new(0, 16384, 0));
+    assert_eq!(mover.params.base_eye_height, STANDING_EYE_HEIGHT);
+
+    let pose = handoff.view_pose(STANDING_EYE_HEIGHT).unwrap();
+    assert_eq!(pose.eye, [1200.0, -450.0, 198.0]);
+    assert_eq!(pose.rotation, Rotator::new(0, 16384, 0));
+
+    // Advance past holding-cell + reveal window (still locked until input return at 3.0 + 6.8 = 9.8s).
+    write_prop(&mut world, wi, "TimeSeconds", Value::Float(120.76 + 5.0));
+    let r_mid = down.step(&mut world, pawn, Some(ctrl), DT).unwrap();
+    assert_eq!(r_mid.state.phase, DownPhase::Respawning);
+    assert!(!r_mid.constraints.pawn_hidden, "unhidden after hold + reveal delay");
+    assert!(!r_mid.constraints.allow_move, "input stays locked until input-return delay");
+
+    // Advance past input return (3.0 + 6.8 = 9.8s): returns cleanly to Alive.
+    write_prop(&mut world, wi, "TimeSeconds", Value::Float(120.76 + 10.0));
+    let r_done = down.step(&mut world, pawn, Some(ctrl), DT).unwrap();
+    assert_eq!(r_done.state.phase, DownPhase::Alive);
+    assert_eq!(r_done.events, vec![DownEvent::RespawnInputRestored]);
+    assert!(r_done.constraints.allow_move && r_done.constraints.allow_jump && r_done.constraints.allow_fire);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 5. Station selection order (Checkpoint > ActiveStation > NearestCapable) & round-robin exits
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn station_selection_order_and_round_robin_exit_points() {
+    let (mut world, ids) = build_toy_world(ParityMode::Off);
+    let (_wi, ctrl, pri, pawn, _sp) = spawn_player(&mut world, &ids, [0.0, 0.0, 0.0], (100.0, 100.0), None);
+
+    // LevelTravelStation (never eligible) right next to player.
+    let e_lvl = add_exit_point(&mut world, &ids, "ExitLvl", [10.0, 0.0, 0.0], Rotator::default(), false);
+    add_station(&mut world, &ids, ids.level_station_cls, "Lvl_0", [10.0, 0.0, 0.0], &[e_lvl], true, None);
+
+    // Inactive FastTravelStation with bInitiallyActive = false (not eligible).
+    let e_inact = add_exit_point(&mut world, &ids, "ExitInact", [20.0, 0.0, 0.0], Rotator::default(), false);
+    add_station(&mut world, &ids, ids.fast_station_cls, "FastInact", [20.0, 0.0, 0.0], &[e_inact], false, Some(false));
+
+    // Farther ResurrectTravelStation vs nearer initially-active FastTravelStation.
+    let e_far = add_exit_point(&mut world, &ids, "ExitFar", [500.0, 0.0, 0.0], Rotator::default(), false);
+    add_station(&mut world, &ids, ids.resurrect_station_cls, "NewU_Far", [500.0, 0.0, 0.0], &[e_far], false, None);
+
+    let e_near0 = add_exit_point(&mut world, &ids, "ExitNear0", [200.0, 0.0, 0.0], Rotator::new(0, 100, 0), false);
+    let e_near1 = add_exit_point(&mut world, &ids, "ExitNear1", [250.0, 0.0, 0.0], Rotator::new(0, 200, 0), false);
+    let (fast_near, _dest_near) = add_station(
+        &mut world,
+        &ids,
+        ids.fast_station_cls,
+        "FastNearInit",
+        [200.0, 0.0, 0.0],
+        &[e_near0, e_near1],
+        false,
+        Some(true),
+    );
+
+    // Tier 3: NearestCapableStation picks FastNearInit (distance 200 < 500).
+    let r_tier3 = resolve_respawn_station(&world, pawn, Some(ctrl)).unwrap();
+    assert_eq!(r_tier3.source, StationSelectionSource::NearestCapableStation);
+    assert_eq!(r_tier3.station_actor, Some(fast_near));
+    assert_eq!(r_tier3.exit_point, e_near0);
+    assert_eq!(r_tier3.next_exit_counter, 1);
+
+    // Commit twice to verify round-robin exit rotation (0 -> 1 -> 0).
+    let mut down = DownController::default();
+    let h1 = down.complete_station_respawn(&mut world, pawn, Some(ctrl)).unwrap();
+    assert_eq!(h1.exit_point, e_near0);
+    let h2 = down.complete_station_respawn(&mut world, pawn, Some(ctrl)).unwrap();
+    assert_eq!(h2.exit_point, e_near1);
+    let h3 = down.complete_station_respawn(&mut world, pawn, Some(ctrl)).unwrap();
+    assert_eq!(h3.exit_point, e_near0);
+
+    // Tier 2: Active station (even if farther away) beats nearer inactive capable station.
+    let e_act = add_exit_point(&mut world, &ids, "ExitAct", [900.0, 0.0, 0.0], Rotator::default(), false);
+    let (fast_active, _dest_act) = add_station(
+        &mut world,
+        &ids,
+        ids.fast_station_cls,
+        "FastActiveFar",
+        [900.0, 0.0, 0.0],
+        &[e_act],
+        true,
+        Some(false),
+    );
+    let r_tier2 = resolve_respawn_station(&world, pawn, Some(ctrl)).unwrap();
+    assert_eq!(r_tier2.source, StationSelectionSource::ActiveStation);
+    assert_eq!(r_tier2.station_actor, Some(fast_active));
+    assert_eq!(r_tier2.exit_point, e_act);
+
+    // Tier 1: PRI.ActiveRespawnCheckpointTeleportActor wins over active stations.
+    let e_ckpt = add_exit_point(&mut world, &ids, "ExitCkpt", [-300.0, 400.0, 64.0], Rotator::new(0, -8192, 0), false);
+    let ckpt_dest = alloc_actor(&mut world, ids.dest_cls, "CkptDest", [-300.0, 400.0, 64.0], Rotator::default(), &ids);
+    write_prop(&mut world, ckpt_dest, "ExitPoints", Value::array(vec![Value::Object(Some(e_ckpt))]));
+    write_prop(&mut world, pri, "ActiveRespawnCheckpointTeleportActor", Value::Object(Some(ckpt_dest)));
+
+    let r_tier1 = resolve_respawn_station(&world, pawn, Some(ctrl)).unwrap();
+    assert_eq!(r_tier1.source, StationSelectionSource::ActiveCheckpoint);
+    assert_eq!(r_tier1.station_actor, None);
+    assert_eq!(r_tier1.teleport_dest, ckpt_dest);
+    assert_eq!(r_tier1.exit_point, e_ckpt);
+    assert_eq!(r_tier1.location, [-300.0, 400.0, 64.0]);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 6. Missing-station / empty-exits / unloaded-def refusal with ZERO partial writes (rule R3)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn missing_station_and_empty_exits_refuse_write_free_without_partial_writes() {
+    let (mut world, ids) = build_toy_world(ParityMode::Off);
+    let (_wi, ctrl, _pri, pawn, _sp) = spawn_player(&mut world, &ids, [10.0, 20.0, 30.0], (0.0, 100.0), None);
+    write_prop(&mut world, pawn, "bIsInjured", Value::Bool(true));
+    write_prop(&mut world, pawn, "InjuredDeadState", Value::Byte(1));
+    write_prop(&mut world, pawn, "bInjuredDeadCameraActive", Value::Bool(false));
+
+    let mut down = DownController::default();
+
+    // Case A: No stations in world at all -> NotYet::NotRead, zero writes, no partial-writes prefix.
+    let before = Counters::read(&world.vm);
+    let err_res = resolve_respawn_station(&world, pawn, Some(ctrl)).unwrap_err();
+    match &err_res {
+        VmError::NotYet(ny) => {
+            assert_eq!(ny.missing, Missing::NotRead);
+            assert!(!ny.what.starts_with("stopped after partial writes: "), "{}", ny.what);
+            assert_eq!(ny.what.as_ref(), NO_STATION_REFUSAL);
+        }
+        other => panic!("expected NotYet::NotRead, got {other:?}"),
+    }
+    let err_commit = down.complete_station_respawn(&mut world, pawn, Some(ctrl)).unwrap_err();
+    assert!(matches!(
+        &err_commit,
+        VmError::NotYet(ny) if ny.missing == Missing::NotRead && !ny.what.starts_with("stopped after partial writes: ")
+    ));
+    let err_step = down.step(&mut world, pawn, Some(ctrl), DT).unwrap_err();
+    assert!(matches!(
+        &err_step,
+        VmError::NotYet(ny) if ny.missing == Missing::NotRead && !ny.what.starts_with("stopped after partial writes: ")
+    ));
+    assert_eq!(Counters::read(&world.vm), before, "missing station must cause zero writes/loads/draws");
+    assert!(read_bool_req(&world.vm, pawn, "bIsInjured", "test").unwrap().1);
+    assert_eq!(read_location(&world.vm, pawn, "test").unwrap().2, [10.0, 20.0, 30.0]);
+
+    // Case B: Station with empty ExitPoints -> NotYet::NotRead, zero writes.
+    let (station_empty, _dest_empty) = add_station(
+        &mut world,
+        &ids,
+        ids.resurrect_station_cls,
+        "NewU_Empty",
+        [500.0, 0.0, 0.0],
+        &[],
+        false,
+        None,
+    );
+    let before_empty = Counters::read(&world.vm);
+    let err_empty = down.complete_station_respawn(&mut world, pawn, Some(ctrl)).unwrap_err();
+    match &err_empty {
+        VmError::NotYet(ny) => {
+            assert_eq!(ny.missing, Missing::NotRead);
+            assert!(!ny.what.starts_with("stopped after partial writes: "));
+            assert_eq!(ny.what.as_ref(), EMPTY_EXIT_POINTS_REFUSAL);
+        }
+        other => panic!("expected NotYet::NotRead for empty exits, got {other:?}"),
+    }
+    assert_eq!(Counters::read(&world.vm), before_empty);
+
+    // Case C: Station with TeleportDest == None -> NotYet::NotRead, zero writes.
+    write_prop(&mut world, station_empty, "TeleportDest", Value::Object(None));
+    let before_nodest = Counters::read(&world.vm);
+    let err_nodest = down.complete_station_respawn(&mut world, pawn, Some(ctrl)).unwrap_err();
+    assert!(matches!(
+        &err_nodest,
+        VmError::NotYet(ny) if ny.missing == Missing::NotRead && ny.what.as_ref() == MISSING_TELEPORT_DEST_REFUSAL
+    ));
+    assert_eq!(Counters::read(&world.vm), before_nodest);
+}
+
+#[test]
+fn unloaded_travel_definition_refuses_without_loading_or_writing() {
+    let (mut world, ids) = build_toy_world(ParityMode::Off);
+    let (_wi, ctrl, _pri, pawn, _sp) = spawn_player(&mut world, &ids, [0.0, 0.0, 0.0], (0.0, 100.0), None);
+
+    let e = add_exit_point(&mut world, &ids, "Exit0", [300.0, 0.0, 0.0], Rotator::default(), false);
+    let (station, _dest) = add_station(
+        &mut world,
+        &ids,
+        ids.fast_station_cls,
+        "FastCold",
+        [300.0, 0.0, 0.0],
+        &[e],
+        false,
+        None,
+    );
+    // Attach an unloaded Resource stand-in handle (slotless Resource origin) as TravelDefinition.
+    let cold_def = world
+        .vm
+        .space
+        .alloc_stand_in(
+            ids.travel_def_cls,
+            "ColdTravelDef",
+            Origin::Resource {
+                package: 0,
+                index: 1,
+            },
+        )
+        .unwrap();
+    write_prop(&mut world, station, "TravelDefinition", Value::Object(Some(cold_def)));
+
+    let before = Counters::read(&world.vm);
+    let err = resolve_respawn_station(&world, pawn, Some(ctrl)).unwrap_err();
+    match &err {
+        VmError::NotYet(ny) => {
+            assert_eq!(ny.missing, Missing::NotRead);
+            assert!(!ny.what.starts_with("stopped after partial writes: "));
+        }
+        other => panic!("expected NotYet::NotRead for unloaded TravelDefinition, got {other:?}"),
+    }
+    assert_eq!(Counters::read(&world.vm), before, "must never load or write on cold definition");
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 7. Script `injured` state: load-free preflight & `"stopped after partial writes: "` tagging
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn script_injured_tick_unloaded_code_preflight_and_partial_writes_tagging() {
+    let dir = scratch_dir("script-injured");
+    let pkg = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "Function",
+            "State",
+            "BoolProperty",
+            "ByteProperty",
+            "FloatProperty",
+            "ObjectProperty",
+        ]);
+        let actor = t.class("Actor", 0);
+        let _p_del = t.prop("Bool", actor, "bDeleteMe", 0, 0);
+        let pawn = t.class("Pawn", actor);
+        let _p_inj = t.prop("Bool", pawn, "bIsInjured", 0, 0);
+        let p_tgt = t.prop("Float", pawn, "flInjuredTargetedTime", 0, 0);
+        let _p_ds = t.prop("Byte", pawn, "InjuredDeadState", 0, 0);
+        let player_pawn = t.class("PlayerPawnToy", pawn);
+
+        // Native function called AFTER writing `flInjuredTargetedTime = 1.5`.
+        let unread_native = t.function(
+            player_pawn,
+            "UnreadCameraHook",
+            &[],
+            None,
+            &[],
+            &FunctionSpec::new(0x400, "UnreadCameraHook"),
+            |_| None,
+        );
+
+        let mut st = Export::new(t.import("State"), "injured", ints(&[0, 0, 0, 0]));
+        st.outer = player_pawn;
+        let injured_state = t.p.add_export_with(st);
+
+        t.function(
+            injured_state,
+            "Tick",
+            &[Param::new("Float", "DeltaTime")],
+            None,
+            &[],
+            &FunctionSpec::new(0, "Tick"),
+            |_| {
+                let mut a = Asm::new();
+                // EX_Let (0x0F), EX_InstanceVariable (0x01) p_tgt, EX_FloatConst (0x1E) 1.5f
+                a.stmt().raw(&[0x0F, 0x01]).reference(p_tgt).raw(&[0x1E]).raw(&1.5f32.to_le_bytes());
+                // EX_FinalFunction (0x1C) unread_native, EX_EndFunctionParms (0x16)
+                a.stmt().raw(&[0x1C]).reference(unread_native.function).raw(&[0x16]);
+                // EX_Return (0x04) EX_Nothing (0x0B)
+                a.stmt().raw(&[0x04, 0x0B]);
+                a.end();
+                Some(a)
+            },
+        );
+        t.build()
+    };
+
+    let files = [("Engine.upk", pkg.as_slice())];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let sys = Rc::new(AttributeSystem::standard().unwrap());
+    let mut vm = Vm::new(ObjectSpace::new(), defs, sys, ParityMode::Off);
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    let mut world = World::new(vm, default_balance(), &[]).unwrap();
+
+    // Define class layout ONLY (code NOT loaded yet).
+    let cls_id = {
+        let (code, store) = world.vm.defs.code_mut();
+        let key = code.find_class(store, "Engine.PlayerPawnToy").unwrap();
+        code.define_layout(store, &mut world.vm.space.names, &mut world.vm.space.classes, key)
+            .unwrap()
+    };
+    let pawn_obj = world.vm.space.alloc(cls_id, "ToyPlayer_0", None, Origin::Runtime).unwrap();
+    let injured_name = world.vm.space.names.intern("injured");
+    world.vm.space.heap.get_mut(pawn_obj).unwrap().state = Some(injured_name);
+    write_prop(&mut world, pawn_obj, "bIsInjured", Value::Bool(true));
+
+    let mut down = DownController::default();
+
+    // 1. Before class code is loaded, `step` refuses write-free & load-free (NO partial-writes prefix).
+    let before_cold = Counters::read(&world.vm);
+    let err_cold = down.step(&mut world, pawn_obj, None, DT).unwrap_err();
+    match &err_cold {
+        VmError::NotYet(ny) => {
+            assert_eq!(ny.missing, Missing::NotRead);
+            assert!(!ny.what.starts_with("stopped after partial writes: "), "{}", ny.what);
+        }
+        other => panic!("expected unloaded code NotYet::NotRead, got {other:?}"),
+    }
+    assert_eq!(Counters::read(&world.vm), before_cold, "cold code refusal must not load or write");
+
+    // 2. Load class code explicitly, bind `UnreadCameraHook` to return `NotYet::not_read`, and call `step`:
+    //    `Tick` mutates `flInjuredTargetedTime = 1.5` before the refusal, so `step` tags `"stopped after partial writes: "`.
+    world.vm.find_class("Engine.PlayerPawnToy").unwrap();
+    world
+        .vm
+        .register_native(
+            "PlayerPawnToy.UnreadCameraHook()",
+            Rc::new(|_| Err(NotYet::not_read("PlayerPawnToy.UnreadCameraHook: unread native", RECORD).into())),
+        )
+        .unwrap();
+
+    let err_partial = down.step(&mut world, pawn_obj, None, DT).unwrap_err();
+    match &err_partial {
+        VmError::NotYet(ny) => {
+            assert_eq!(ny.missing, Missing::NotRead);
+            assert!(
+                ny.what.starts_with("stopped after partial writes: "),
+                "expected partial-writes prefix after Tick mutated heap, got: {}",
+                ny.what
+            );
+        }
+        other => panic!("expected partial-writes NotYet, got {other:?}"),
+    }
+    assert_eq!(
+        read_finite_float_opt(&world.vm, pawn_obj, "flInjuredTargetedTime", "test").unwrap().unwrap().1,
+        1.5,
+        "Tick's heap write occurred before the refusal"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 8. Strict scalar/finite validation rejects malformed properties & inputs write-free
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn strict_scalar_and_finite_validation_rejects_malformed_fields() {
+    let (mut world, ids) = build_toy_world(ParityMode::Off);
+    let (_wi, ctrl, _pri, pawn, _sp) = spawn_player(&mut world, &ids, [0.0, 0.0, 0.0], (100.0, 100.0), None);
+    let mut down = DownController::default();
+
+    // Bad dt (NaN, Inf, 0.0, negative) -> VmError::Script, zero writes.
+    let before = Counters::read(&world.vm);
+    for bad_dt in [f64::NAN, f64::INFINITY, 0.0, -0.016] {
+        assert!(matches!(down.step(&mut world, pawn, Some(ctrl), bad_dt), Err(VmError::Script { .. })));
+    }
+    assert_eq!(Counters::read(&world.vm), before);
+
+    // Non-finite TotalBleedoutTime -> VmError::Script.
+    write_prop(&mut world, pawn, "TotalBleedoutTime", Value::Float(f32::NAN));
+    assert!(matches!(down.observe(&world, pawn), Err(VmError::Script { .. })));
+    write_prop(&mut world, pawn, "TotalBleedoutTime", Value::Float(12.0));
+
+    // Non-finite Location.X -> VmError::Script on resolve_respawn_station.
+    write_prop(&mut world, pawn, "Location", vec_val(ids.vec_ty, [f32::INFINITY, 0.0, 0.0]));
+    assert!(matches!(resolve_respawn_station(&world, pawn, Some(ctrl)), Err(VmError::Script { .. })));
+    write_prop(&mut world, pawn, "Location", vec_val(ids.vec_ty, [0.0, 0.0, 0.0]));
+
+    // Non-pawn actor -> VmError::Script.
+    let prop = alloc_actor(&mut world, ids.prop_cls, "Prop_0", [0.0; 3], Rotator::default(), &ids);
+    assert!(matches!(down.observe(&world, prop), Err(VmError::Script { .. })));
+    assert!(matches!(resolve_respawn_station(&world, prop, None), Err(VmError::Script { .. })));
+
+    // Static array `bIsInjured[2]` on a malformed Pawn subclass -> VmError::Script.
+    let base_pawn = world.vm.space.classes.by_path("Engine.Pawn").unwrap();
+    let n_inj = world.vm.space.names.intern("bIsInjured");
+    let bad_pawn_cls = world
+        .vm
+        .space
+        .classes
+        .define("WillowGame.BadArrayPawn", Some(base_pawn), vec![PropertyDecl::new(n_inj, PropKind::Bool).with_array_dim(2)])
+        .unwrap();
+    let bad_pawn = world.vm.space.alloc(bad_pawn_cls, "BadPawn_0", None, Origin::Runtime).unwrap();
+    assert!(matches!(down.observe(&world, bad_pawn), Err(VmError::Script { .. })));
+
+    // Wrong property kind `InjuredState: Int` instead of `Byte` -> VmError::Script.
+    let n_state = world.vm.space.names.intern("InjuredState");
+    let bad_kind_cls = world
+        .vm
+        .space
+        .classes
+        .define("WillowGame.BadKindPawn", Some(base_pawn), vec![PropertyDecl::new(n_state, PropKind::Int)])
+        .unwrap();
+    let bad_kind_pawn = world.vm.space.alloc(bad_kind_cls, "BadKindPawn_0", None, Origin::Runtime).unwrap();
+    assert!(matches!(down.observe(&world, bad_kind_pawn), Err(VmError::Script { .. })));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 9. ParityMode::Reference invariance (write-free & load-free across every VM-facing entry point)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn parity_mode_reference_invariance_is_write_free() {
+    let (mut world, ids) = build_toy_world(ParityMode::Reference);
+    let (_wi, ctrl, _pri, pawn, _sp) = spawn_player(&mut world, &ids, [0.0, 0.0, 0.0], (0.0, 100.0), Some((0.0, 50.0)));
+    let exit = add_exit_point(&mut world, &ids, "ExitRef", [400.0, 0.0, 0.0], Rotator::default(), false);
+    add_station(&mut world, &ids, ids.resurrect_station_cls, "NewU_Ref", [400.0, 0.0, 0.0], &[exit], true, None);
+    write_prop(&mut world, pawn, "bIsInjured", Value::Bool(true));
+    write_prop(&mut world, pawn, "InjuredDeadState", Value::Byte(1));
+
+    let mut down = DownController::default();
+    let before = Counters::read(&world.vm);
+
+    for res in [
+        down.observe(&world, pawn).map(|_| ()),
+        resolve_respawn_station(&world, pawn, Some(ctrl)).map(|_| ()),
+        down.complete_station_respawn(&mut world, pawn, Some(ctrl)).map(|_| ()),
+        down.step(&mut world, pawn, Some(ctrl), DT).map(|_| ()),
+    ] {
+        match res {
+            Err(VmError::NotYet(ny)) => {
+                assert_eq!(ny.missing, Missing::NotRead);
+                assert!(!ny.what.starts_with("stopped after partial writes: "), "{}", ny.what);
+            }
+            other => panic!("expected write-free NotYet::NotRead in Reference, got {other:?}"),
+        }
+    }
+
+    assert_eq!(Counters::read(&world.vm), before, "Reference mode must incur zero writes/loads/draws");
+    assert_eq!(down.state().phase, DownPhase::Alive);
+    assert_eq!(down.state().down_count, 0);
+    assert_eq!(down.state().respawn_count, 0);
+}
+
+#[test]
+fn missing_shield_hook_refuses_respawn_before_any_pawn_or_station_writes() {
+    // Build a standalone Off world without `ShieldPostStampHookOff` so `ShieldResourcePool::SetCurrentValue` refuses.
+    let mut space = ObjectSpace::new();
+    let obj_cls = add_class(&mut space, "Core.Object", None, &[]);
+    let any_obj = PropKind::Object { class: obj_cls };
+    let vec_ty = add_struct(
+        &mut space,
+        "Core.Object.Vector",
+        &[("X", PropKind::Float), ("Y", PropKind::Float), ("Z", PropKind::Float)],
+    );
+    let rot_ty = add_struct(
+        &mut space,
+        "Core.Object.Rotator",
+        &[("Pitch", PropKind::Int), ("Yaw", PropKind::Int), ("Roll", PropKind::Int)],
+    );
+    let pool_ref_ty = add_struct(
+        &mut space,
+        "Engine.ResourcePoolReference",
+        &[
+            ("PoolManager", any_obj.clone()),
+            ("PoolIndexInManager", PropKind::Byte { enum_: None }),
+            ("PoolGUID", PropKind::Byte { enum_: None }),
+            ("Data", any_obj.clone()),
+        ],
+    );
+    let actor_cls = add_class(
+        &mut space,
+        "Engine.Actor",
+        Some(obj_cls),
+        &[
+            ("Location", PropKind::Struct(vec_ty)),
+            ("Rotation", PropKind::Struct(rot_ty)),
+            ("bDeleteMe", PropKind::Bool),
+        ],
+    );
+    let wi_cls = add_class(&mut space, "Engine.WorldInfo", Some(actor_cls), &[("TimeSeconds", PropKind::Float)]);
+    let pool_cls = add_class(
+        &mut space,
+        "Engine.ResourcePool",
+        Some(obj_cls),
+        &[
+            ("Definition", any_obj.clone()),
+            ("CurrentValue", PropKind::Float),
+            ("MaxValue", PropKind::Float),
+            ("MinValue", PropKind::Float),
+            ("PoolIdleDelayStartTime", PropKind::Float),
+            ("PoolGUID", PropKind::Byte { enum_: None }),
+            ("bIsAuthoritative", PropKind::Bool),
+        ],
+    );
+    let shield_cls = add_class(&mut space, "WillowGame.ShieldResourcePool", Some(pool_cls), &[]);
+    let mgr_cls = {
+        let name = space.names.intern("ResourcePools");
+        space
+            .classes
+            .define(
+                "Engine.ResourcePoolManager",
+                Some(actor_cls),
+                vec![PropertyDecl::new(name, PropKind::Object { class: pool_cls }).with_array_dim(16)],
+            )
+            .unwrap()
+    };
+    let pawn_cls = add_class(
+        &mut space,
+        "Engine.Pawn",
+        Some(actor_cls),
+        &[
+            ("bIsInjured", PropKind::Bool),
+            ("ShieldPool", PropKind::Struct(pool_ref_ty)),
+        ],
+    );
+    let dest_cls = add_class(
+        &mut space,
+        "WillowGame.StationTeleporterDestination",
+        Some(actor_cls),
+        &[
+            ("ExitPoints", PropKind::Array(Box::new(any_obj))),
+            ("ExitPointsCounter", PropKind::Int),
+        ],
+    );
+    let station_cls = add_class(
+        &mut space,
+        "WillowGame.ResurrectTravelStation",
+        Some(actor_cls),
+        &[("TeleportDest", PropKind::Object { class: dest_cls })],
+    );
+    let vm = Vm::new(space, DefStore::new_empty(), Rc::new(AttributeSystem::standard().unwrap()), ParityMode::Off);
+    let mut w = World::new(vm, default_balance(), &[]).unwrap();
+
+    let wi = w.vm.space.alloc(wi_cls, "WI", None, Origin::Runtime).unwrap();
+    w.actors().borrow_mut().place_world_info(wi).unwrap();
+
+    let mgr = w.vm.space.alloc(mgr_cls, "Mgr", None, Origin::Runtime).unwrap();
+    let sp = w.vm.space.alloc(shield_cls, "SP", None, Origin::Runtime).unwrap();
+    write_prop(&mut w, sp, "CurrentValue", Value::Float(0.0));
+    write_prop(&mut w, sp, "MaxValue", Value::Float(100.0));
+    write_prop(&mut w, sp, "MinValue", Value::Float(0.0));
+    write_prop(&mut w, sp, "PoolGUID", Value::Byte(1));
+    write_prop(&mut w, sp, "bIsAuthoritative", Value::Bool(true));
+    let p_pools = w.vm.space.prop(mgr_cls, "ResourcePools").unwrap();
+    w.vm.space.write(mgr, PropAddr { prop: p_pools, index: 0 }, Value::Object(Some(sp))).unwrap();
+
+    let pawn = w.vm.space.alloc(pawn_cls, "P", None, Origin::Runtime).unwrap();
+    write_prop(&mut w, pawn, "Location", vec_val(vec_ty, [1.0, 2.0, 3.0]));
+    write_prop(&mut w, pawn, "Rotation", rot_val(rot_ty, Rotator::default()));
+    write_prop(&mut w, pawn, "bIsInjured", Value::Bool(true));
+    let sref = ow_world::pools::ref_value(&w.vm.space, pool_ref_ty, PoolRef::new(Some(mgr), 0, 1, Some(sp))).unwrap();
+    write_prop(&mut w, pawn, "ShieldPool", sref);
+    w.actors().borrow_mut().place(pawn).unwrap();
+
+    let exit = w.vm.space.alloc(actor_cls, "Exit", None, Origin::Runtime).unwrap();
+    write_prop(&mut w, exit, "Location", vec_val(vec_ty, [500.0, 600.0, 700.0]));
+    write_prop(&mut w, exit, "Rotation", rot_val(rot_ty, Rotator::new(0, 4096, 0)));
+    w.actors().borrow_mut().place(exit).unwrap();
+    let dest = w.vm.space.alloc(dest_cls, "Dest", None, Origin::Runtime).unwrap();
+    write_prop(&mut w, dest, "ExitPoints", Value::array(vec![Value::Object(Some(exit))]));
+    write_prop(&mut w, dest, "ExitPointsCounter", Value::Int(0));
+    w.actors().borrow_mut().place(dest).unwrap();
+    let st = w.vm.space.alloc(station_cls, "St", None, Origin::Runtime).unwrap();
+    write_prop(&mut w, st, "Location", vec_val(vec_ty, [500.0, 600.0, 700.0]));
+    write_prop(&mut w, st, "TeleportDest", Value::Object(Some(dest)));
+    w.actors().borrow_mut().place(st).unwrap();
+
+    let mut down = DownController::default();
+    let before = Counters::read(&w.vm);
+    let err = down.complete_station_respawn(&mut w, pawn, None).unwrap_err();
+    match err {
+        VmError::NotYet(ny) => {
+            assert_eq!(ny.missing, Missing::NotRead);
+            assert!(!ny.what.starts_with("stopped after partial writes: "), "{}", ny.what);
+        }
+        other => panic!("expected write-free NotYet::NotRead, got {other:?}"),
+    }
+    assert_eq!(Counters::read(&w.vm), before, "must refuse before moving pawn or advancing ExitPointsCounter");
+    assert_eq!(read_location(&w.vm, pawn, "test").unwrap().2, [1.0, 2.0, 3.0]);
+    assert!(read_bool_req(&w.vm, pawn, "bIsInjured", "test").unwrap().1);
+    assert_eq!(read_int_opt(&w.vm, dest, "ExitPointsCounter", "test").unwrap().unwrap().1, 0);
+}
+
+#[test]
+fn respawn_dialog_fee_fires_at_dialog_delay_after_input_returns() {
+    let dir = scratch_dir("respawn-dialog-fee");
+    let pkg = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "Function",
+            "BoolProperty",
+            "ByteProperty",
+            "IntProperty",
+            "FloatProperty",
+            "ObjectProperty",
+        ]);
+        let actor = t.class("Actor", 0);
+        let _p_del = t.prop("Bool", actor, "bDeleteMe", 0, 0);
+        let pawn = t.class("Pawn", actor);
+        let _p_inj = t.prop("Bool", pawn, "bIsInjured", 0, 0);
+        let _p_pri = t.prop("Object", pawn, "PlayerReplicationInfo", 0, actor);
+        let _p_ctrl = t.prop("Object", pawn, "Controller", 0, actor);
+        let player_pawn = t.class("RespawnFeePawn", pawn);
+        t.function(
+            player_pawn,
+            "ShowRespawnDialog",
+            &[],
+            None,
+            &[],
+            &FunctionSpec::new(0x400, "ShowRespawnDialog"),
+            |_| None,
+        );
+        t.build()
+    };
+
+    let files = [("Engine.upk", pkg.as_slice())];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let sys = Rc::new(AttributeSystem::standard().unwrap());
+    let mut vm = Vm::new(ObjectSpace::new(), defs, sys, ParityMode::Off);
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    let mut world = World::new(vm, default_balance(), &[]).unwrap();
+
+    // Load `Engine.RespawnFeePawn` and define minimal companion classes for Location, Rotation, PRI, and station.
+    let pawn_cls = world.vm.find_class("Engine.RespawnFeePawn").unwrap();
+    let actor_cls = world.vm.space.classes.by_path("Engine.Actor").unwrap();
+    let vec_ty = add_struct(
+        &mut world.vm.space,
+        "Core.Object.Vector",
+        &[("X", PropKind::Float), ("Y", PropKind::Float), ("Z", PropKind::Float)],
+    );
+    let rot_ty = add_struct(
+        &mut world.vm.space,
+        "Core.Object.Rotator",
+        &[("Pitch", PropKind::Int), ("Yaw", PropKind::Int), ("Roll", PropKind::Int)],
+    );
+    let curr_ty = add_struct(&mut world.vm.space, "WillowGame.CurrencyState", &[("CurrentAmount", PropKind::Int)]);
+    let wi_cls = add_class(&mut world.vm.space, "Engine.WorldInfo", Some(actor_cls), &[("TimeSeconds", PropKind::Float)]);
+    let pri_cls = {
+        let name = world.vm.space.names.intern("Currency");
+        world
+            .vm
+            .space
+            .classes
+            .define(
+                "WillowGame.FeePRI",
+                Some(actor_cls),
+                vec![PropertyDecl::new(name, PropKind::Struct(curr_ty)).with_array_dim(13)],
+            )
+            .unwrap()
+    };
+    let sub_pawn_cls = add_class(
+        &mut world.vm.space,
+        "WillowGame.FeePlayerPawn",
+        Some(pawn_cls),
+        &[
+            ("Location", PropKind::Struct(vec_ty)),
+            ("Rotation", PropKind::Struct(rot_ty)),
+        ],
+    );
+    let dest_cls = add_class(
+        &mut world.vm.space,
+        "WillowGame.StationTeleporterDestination",
+        Some(actor_cls),
+        &[
+            ("Location", PropKind::Struct(vec_ty)),
+            ("Rotation", PropKind::Struct(rot_ty)),
+            ("ExitPoints", PropKind::Array(Box::new(PropKind::Object { class: actor_cls }))),
+            ("ExitPointsCounter", PropKind::Int),
+        ],
+    );
+    let exit_cls = add_class(
+        &mut world.vm.space,
+        "WillowGame.FeeExit",
+        Some(actor_cls),
+        &[
+            ("Location", PropKind::Struct(vec_ty)),
+            ("Rotation", PropKind::Struct(rot_ty)),
+        ],
+    );
+    let st_cls = add_class(
+        &mut world.vm.space,
+        "WillowGame.ResurrectTravelStation",
+        Some(actor_cls),
+        &[
+            ("Location", PropKind::Struct(vec_ty)),
+            ("TeleportDest", PropKind::Object { class: dest_cls }),
+        ],
+    );
+
+    let wi = world.vm.space.alloc(wi_cls, "WI", None, Origin::Runtime).unwrap();
+    write_prop(&mut world, wi, "TimeSeconds", Value::Float(100.0));
+    world.actors().borrow_mut().place_world_info(wi).unwrap();
+
+    let pri = world.vm.space.alloc(pri_cls, "PRI", None, Origin::Runtime).unwrap();
+    ow_combat::down::set_currency_on_hand(&mut world.vm, pri, 0, 3000).unwrap();
+
+    let pawn = world.vm.space.alloc(sub_pawn_cls, "P", None, Origin::Runtime).unwrap();
+    write_prop(&mut world, pawn, "Location", vec_val(vec_ty, [0.0, 0.0, 0.0]));
+    write_prop(&mut world, pawn, "Rotation", rot_val(rot_ty, Rotator::default()));
+    write_prop(&mut world, pawn, "PlayerReplicationInfo", Value::Object(Some(pri)));
+    world.actors().borrow_mut().place(pawn).unwrap();
+
+    let exit = world.vm.space.alloc(exit_cls, "E0", None, Origin::Runtime).unwrap();
+    write_prop(&mut world, exit, "Location", vec_val(vec_ty, [250.0, 0.0, 0.0]));
+    write_prop(&mut world, exit, "Rotation", rot_val(rot_ty, Rotator::default()));
+    world.actors().borrow_mut().place(exit).unwrap();
+
+    let dest = world.vm.space.alloc(dest_cls, "D0", None, Origin::Runtime).unwrap();
+    write_prop(&mut world, dest, "ExitPoints", Value::array(vec![Value::Object(Some(exit))]));
+    world.actors().borrow_mut().place(dest).unwrap();
+
+    let st = world.vm.space.alloc(st_cls, "S0", None, Origin::Runtime).unwrap();
+    write_prop(&mut world, st, "Location", vec_val(vec_ty, [250.0, 0.0, 0.0]));
+    write_prop(&mut world, st, "TeleportDest", Value::Object(Some(dest)));
+    world.actors().borrow_mut().place(st).unwrap();
+
+    // Bind `ShowRespawnDialog` to deduct the 7% fee (210 credits from 3000 -> 2790).
+    world
+        .vm
+        .register_native(
+            "RespawnFeePawn.ShowRespawnDialog()",
+            Rc::new(move |c| {
+                ow_combat::down::set_currency_on_hand(c.vm, pri, 0, 2790)?;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+
+    let mut down = DownController::default();
+    let _handoff = down.complete_station_respawn(&mut world, pawn, None).unwrap();
+
+    // At +9.9 s: input restores (phase -> Alive), fee has NOT fired yet (dialog is at +11.8 s).
+    write_prop(&mut world, wi, "TimeSeconds", Value::Float(109.9));
+    let r_unlock = down.step(&mut world, pawn, None, DT).unwrap();
+    assert_eq!(r_unlock.state.phase, DownPhase::Alive);
+    assert_eq!(r_unlock.events, vec![DownEvent::RespawnInputRestored]);
+    assert_eq!(ow_combat::down::currency_on_hand(&mut world.vm, pri, 0).unwrap(), 3000);
+
+    // At +11.9 s (after returning to Alive): `ShowRespawnDialog` fires and emits `RespawnFeeCharged`.
+    write_prop(&mut world, wi, "TimeSeconds", Value::Float(111.9));
+    let r_fee = down.step(&mut world, pawn, None, DT).unwrap();
+    assert_eq!(r_fee.state.phase, DownPhase::Alive);
+    assert_eq!(r_fee.events, vec![DownEvent::RespawnFeeCharged { before: 3000, charged: 210 }]);
+    assert_eq!(
+        r_fee.state.active_respawn_handoff.as_ref().and_then(|h| h.respawn_fee),
+        Some(210)
+    );
+    assert_eq!(ow_combat::down::currency_on_hand(&mut world.vm, pri, 0).unwrap(), 2790);
+
+    // Next step does NOT charge again.
+    write_prop(&mut world, wi, "TimeSeconds", Value::Float(113.0));
+    let r_after = down.step(&mut world, pawn, None, DT).unwrap();
+    assert!(r_after.events.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

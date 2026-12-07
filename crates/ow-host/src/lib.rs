@@ -18,6 +18,7 @@ pub mod stats;
 use std::fmt;
 use std::path::{Path, PathBuf};
 pub mod draw;
+pub mod down;
 pub mod render;
 pub mod camera;
 pub mod material;
