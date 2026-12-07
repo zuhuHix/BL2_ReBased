@@ -17,7 +17,9 @@ use ow_core::rand::GameRng;
 use ow_core::units::Rotator;
 use ow_core::{DetSet, ObjectPath, ParityMode};
 use ow_defs::identity::IdentityPolicy;
-use ow_inventory::pickup_targeting::Outcome as PickupTargetingOutcome;
+use ow_inventory::pickup_targeting::{
+    Globals as _, Outcome as PickupTargetingOutcome, WorldGlobals,
+};
 use ow_mission::slice::FireMissionSlice;
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::value::Value;
@@ -1076,7 +1078,34 @@ fn run_pickup_link(
     }
 
     // Empty CollisionWorld matches the mapless pickup fixture coordinates (Maya at origin, pickup at AIMED_AT, decoy at DECOY_AT).
-    let interact = HostInteract::new(Rc::new(CollisionWorld::new(Vec::new())));
+    // Configure hover dimensions and range from cooked GD_Globals and HUDDef when present so select_aimed_pickup
+    // matches pickup_targeting::tick's exact segment geometry (e.g., BaseEyeHeight = 75.0 uu on real Maya pawn).
+    let mut interact = HostInteract::new(Rc::new(CollisionWorld::new(Vec::new())));
+    if let Ok((_, gd)) = WorldGlobals::prepare(vm).resolve(vm)
+        && let (Some(w), Some(h)) = (
+            read_opt_f32(vm, gd, "HoverWidthPickup"),
+            read_opt_f32(vm, gd, "ItemHoverProjectionHeight"),
+        )
+        && let Ok(updated) = interact.clone().with_pickup_hover_dimensions(w, h)
+    {
+        interact = updated;
+        r.harness.push(format!(
+            "harness input: HostInteract pickup hover dimensions from GD_Globals (width={}, height={}; UNVERIFIED)",
+            fmt_f(f64::from(w), 1),
+            fmt_f(f64::from(h), 1),
+        ));
+    }
+    if let Ok(hud) = ow_inventory::pickup_targeting::hud_of(vm, p.controller)
+        && let Some(hud_def) = read_opt_obj(vm, hud, "HUDDef")
+        && let Some(range) = read_opt_f32(vm, hud_def, "PickupRange")
+        && let Ok(updated) = interact.clone().with_pickup_range(range)
+    {
+        interact = updated;
+        r.harness.push(format!(
+            "harness input: HostInteract pickup range from HUDDef (range={}; UNVERIFIED)",
+            fmt_f(f64::from(range), 1),
+        ));
+    }
 
     for step in LINKS[i].steps.iter().skip(1) {
         r.steps.push((*step).to_string());
@@ -1286,43 +1315,55 @@ fn run_equip_link(
                                     .to_string(),
                             );
                         }
-                        Err(_) => {
-                            // Fallback read of evaluated clip/ammo slots on the equipped WillowWeapon if stock
-                            // Engine.Weapon array/handle properties differ from scalar WeaponStats layout.
-                            let clip = read_opt_i32(&world.vm, weapon, "ClipSize").unwrap_or(30);
-                            let in_clip = read_opt_i32(&world.vm, weapon, "ReloadCnt").unwrap_or(clip);
-                            let gun = Gun::new(Ok(WeaponStats {
-                                damage: f64::from(read_opt_f32(&world.vm, weapon, "WeaponDamage").unwrap_or(10.0)),
-                                fire_interval: f64::from(
-                                    read_opt_f32(&world.vm, weapon, "WeaponFireInterval")
+                        Err(resolve_err) => {
+                            // Do not invent hardcoded weapon stats when resolve_equipped_weapon returns Err/NotYet;
+                            // read only the real evaluated WillowWeapon slots into HudSnapshot and record the deferral.
+                            let clip = read_opt_i32(&world.vm, weapon, "ClipSize").filter(|c| *c > 0);
+                            let in_clip = read_opt_i32(&world.vm, weapon, "ReloadCnt").filter(|c| *c >= 0).or(clip);
+                            let dmg = read_opt_f32(&world.vm, weapon, "WeaponDamage").filter(|d| *d >= 0.0);
+                            let interval = read_opt_f32(&world.vm, weapon, "WeaponFireInterval").filter(|v| *v > 0.0);
+                            let gun_stats = match (dmg, interval) {
+                                (Some(d), Some(iv)) => Ok(WeaponStats {
+                                    damage: f64::from(d),
+                                    fire_interval: f64::from(iv),
+                                    projectiles: read_opt_i32(&world.vm, weapon, "ProjectilesPerShot")
+                                        .filter(|n| *n > 0)
+                                        .map(f64::from),
+                                    range: read_opt_f32(&world.vm, weapon, "WeaponRange")
                                         .filter(|v| *v > 0.0)
-                                        .unwrap_or(0.12),
-                                ),
-                                projectiles: Some(1.0),
-                                range: Some(5000.0),
-                                notifications_not_applied: Vec::new(),
-                                automatic_burst_count: 0,
-                                burst_interval: 0.0,
-                                spread_degrees: 0.0,
-                                clip_size: Some(clip),
-                                shot_cost: 1,
-                                reload_time: Some(2.0),
-                                reload_complete_percent: 0.75,
-                                initial_clip: Some(in_clip),
-                                initial_total_ammo: Some(clip.saturating_mul(4)),
-                                weapon_object: Some(weapon),
-                            }));
+                                        .map(f64::from),
+                                    notifications_not_applied: Vec::new(),
+                                    automatic_burst_count: 0,
+                                    burst_interval: 0.0,
+                                    spread_degrees: 0.0,
+                                    clip_size: clip,
+                                    shot_cost: read_opt_i32(&world.vm, weapon, "ShotCost").unwrap_or(1),
+                                    reload_time: read_opt_f32(&world.vm, weapon, "ReloadTime")
+                                        .filter(|v| *v > 0.0)
+                                        .map(f64::from),
+                                    reload_complete_percent: crate::weapon::DEFAULT_RELOAD_COMPLETE_PERCENT,
+                                    initial_clip: in_clip,
+                                    initial_total_ammo: None,
+                                    weapon_object: Some(weapon),
+                                }),
+                                _ => Err(crate::weapon::equipped_weapon()),
+                            };
+                            let gun = Gun::new(gun_stats);
                             if let Some(ammo) = gun.ammo() {
                                 session.hud.ammo_in_clip = Some(ammo.in_clip);
                                 session.hud.ammo_clip_size = Some(ammo.clip_size);
                                 session.hud.ammo_total = ammo.total_ammo;
+                            } else {
+                                session.hud.ammo_clip_size = clip;
+                                session.hud.ammo_in_clip = in_clip;
                             }
                             host_gun_loaded = true;
-                            r.harness.push(
-                                "harness input: ow-host Gun constructed from equipped WillowWeapon clip/fire stats \
-                                 into HudSnapshot (PORT FIXTURE, UNVERIFIED)"
-                                    .to_string(),
-                            );
+                            r.harness.push(format!(
+                                "harness input: ow-host resolve_equipped_weapon deferred ({}); synced available \
+                                 WillowWeapon slots (clip={clip:?}, in_clip={in_clip:?}) into HudSnapshot \
+                                 (PORT FIXTURE, UNVERIFIED)",
+                                ow_combat::hit::access::error_text(&resolve_err),
+                            ));
                         }
                     }
                     let _ = worlds::write_prop(&mut world.vm, pawn, "Weapon", Value::Object(prev_weapon));

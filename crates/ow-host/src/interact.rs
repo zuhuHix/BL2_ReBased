@@ -386,9 +386,10 @@ fn read_strict_float_required(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Res
     })
 }
 
-fn read_strict_vector_required(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<[f32; 3], VmError> {
-    let val = read_strict_scalar_opt(vm, o, name, what, "a struct", |k| matches!(k, PropKind::Struct(_)))?
-        .ok_or_else(|| bad(what, format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, o))))?;
+fn read_strict_vector_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<[f32; 3]>, VmError> {
+    let Some(val) = read_strict_scalar_opt(vm, o, name, what, "a struct", |k| matches!(k, PropKind::Struct(_)))? else {
+        return Ok(None);
+    };
     let s = val.as_struct().ok_or_else(|| bad(what, format!("{name} holds {}, not a struct", val.kind_name())))?;
     let layout = vm
         .space
@@ -415,7 +416,114 @@ fn read_strict_vector_required(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Re
             None => return Err(bad(what, format!("{name}.{axis} slot is missing"))),
         }
     }
-    Ok(out)
+    Ok(Some(out))
+}
+
+fn read_strict_vector_required(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<[f32; 3], VmError> {
+    read_strict_vector_opt(vm, o, name, what)?
+        .ok_or_else(|| bad(what, format!("{} declares no {name}", ow_attr::eval::class_path(&vm.space, o))))
+}
+
+fn read_strict_rotator_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<(i32, i32, i32)>, VmError> {
+    let Some(val) = read_strict_scalar_opt(vm, o, name, what, "a struct", |k| matches!(k, PropKind::Struct(_)))? else {
+        return Ok(None);
+    };
+    let s = val.as_struct().ok_or_else(|| bad(what, format!("{name} holds {}, not a struct", val.kind_name())))?;
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(s.ty)
+        .ok_or_else(|| bad(what, format!("{name}'s struct has no layout")))?;
+    let mut out = [0i32; 3];
+    for (slot, axis) in out.iter_mut().zip(["Pitch", "Yaw", "Roll"]) {
+        let id = vm
+            .space
+            .names
+            .find(axis)
+            .ok_or_else(|| bad(what, format!("{name} struct declares no {axis}")))?;
+        let (idx, decl) = layout
+            .field(id)
+            .ok_or_else(|| bad(what, format!("{name} struct declares no {axis}")))?;
+        if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Int) {
+            return Err(bad(what, format!("{name}.{axis} is not declared as a scalar int")));
+        }
+        match s.fields.get(idx as usize) {
+            Some(Value::Int(x)) => *slot = *x,
+            Some(other) => return Err(bad(what, format!("{name}.{axis} holds {}, not an int", other.kind_name()))),
+            None => return Err(bad(what, format!("{name}.{axis} slot is missing"))),
+        }
+    }
+    Ok(Some((out[0], out[1], out[2])))
+}
+
+/// Strictly read-only, load-free `PickupFlagOffset` lookup matching `ow_inventory::pickup_targeting::particle_offset`.
+/// Returns `[0.0; 3]` when the pickup has no `Inventory`, no `DefinitionData` definition, or no `PickupFlagOffset`.
+fn read_pickup_flag_offset_opt(vm: &Vm, pickup: ObjRef, what: &str) -> Result<[f32; 3], VmError> {
+    let Some(inv) = read_strict_object_opt(vm, pickup, "Inventory", what)? else {
+        return Ok([0.0; 3]);
+    };
+    check_resident(vm, inv, what)?;
+    let Some(data) = read_strict_scalar_opt(vm, inv, "DefinitionData", what, "a struct", |k| {
+        matches!(k, PropKind::Struct(_))
+    })?
+    else {
+        return Ok([0.0; 3]);
+    };
+    let s = data
+        .as_struct()
+        .ok_or_else(|| bad(what, format!("DefinitionData holds {}, not a struct", data.kind_name())))?;
+    let layout = vm
+        .space
+        .classes
+        .struct_layout(s.ty)
+        .ok_or_else(|| bad(what, "DefinitionData struct has no layout"))?;
+    let is_weapon = vm
+        .space
+        .classes
+        .by_path(WILLOW_WEAPON_CLASS)
+        .is_some_and(|base| vm.space.classes.is_child_of(vm.space.heap.get(inv).map_or(base, |h| h.class), base));
+    let field_candidates: [&str; 2] = if is_weapon {
+        ["WeaponTypeDefinition", "ItemDefinition"]
+    } else {
+        ["ItemDefinition", "WeaponTypeDefinition"]
+    };
+    let mut def_ref: Option<ObjRef> = None;
+    for field_name in field_candidates {
+        let Some(id) = vm.space.names.find(field_name) else {
+            continue;
+        };
+        let Some((idx, decl)) = layout.field(id) else {
+            continue;
+        };
+        if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
+            return Err(bad(what, format!("DefinitionData.{field_name} is not declared as a scalar object")));
+        }
+        match s.fields.get(idx as usize) {
+            Some(Value::Object(o)) => {
+                def_ref = *o;
+                break;
+            }
+            Some(other) => {
+                return Err(bad(
+                    what,
+                    format!("DefinitionData.{field_name} holds {}, not an object", other.kind_name()),
+                ));
+            }
+            None => return Err(bad(what, format!("DefinitionData.{field_name} slot is missing"))),
+        }
+    }
+    let Some(def) = def_ref else {
+        return Ok([0.0; 3]);
+    };
+    check_resident(vm, def, what)?;
+    let Some(offset) = read_strict_vector_opt(vm, def, "PickupFlagOffset", what)? else {
+        return Ok([0.0; 3]);
+    };
+    if offset == [0.0; 3] {
+        return Ok([0.0; 3]);
+    }
+    let (pitch, yaw, roll) = read_strict_rotator_opt(vm, pickup, "Rotation", what)?.unwrap_or((0, 0, 0));
+    Ok(pickup_targeting::rotate(offset, pitch, yaw, roll))
 }
 
 /// Reads an optional byte/enum scalar property and maps its value through the declared `EnumLayout` when present.
@@ -1099,8 +1207,10 @@ impl HostInteract {
             if !(half_h.is_finite() && half_h >= 0.0) {
                 return Err(bad(WHAT, "bounding cylinder half-height must be finite and >= 0"));
             }
-            let top = [loc[0], loc[1], loc[2] + height];
-            let bottom = [loc[0], loc[1], loc[2] - half_h * 0.75];
+            let offset = read_pickup_flag_offset_opt(vm, pickup, WHAT)?;
+            let centre = [loc[0] + offset[0], loc[1] + offset[1], loc[2] + offset[2]];
+            let top = [centre[0], centre[1], centre[2] + height];
+            let bottom = [centre[0], centre[1], centre[2] - half_h * 0.75];
             let to_top = [top[0] - eye[0], top[1] - eye[1], top[2] - eye[2]];
             let ray_len = 100.0 * f32_len(to_top);
             let ray_end = [eye[0] + look[0] * ray_len, eye[1] + look[1] * ray_len, eye[2] + look[2] * ray_len];

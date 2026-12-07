@@ -14,6 +14,7 @@ and exits `0` when all 14 links pass under `strict` grading (`2` when 0 errors a
 otherwise).
 
 Owned files only: `crates/ow-host/src/args.rs`, `crates/ow-host/src/lib.rs`, `crates/ow-host/src/main.rs`,
+`crates/ow-host/src/interact.rs`, `crates/ow-host/src/interact/tests.rs`,
 `crates/ow-host/src/slice_gate/mod.rs`, `crates/ow-host/src/slice_gate/worlds.rs`,
 `crates/ow-host/src/slice_gate/drivers.rs`, `crates/ow-host/src/slice_gate/windowed.rs`,
 `crates/ow-host/src/slice_gate/tests.rs`, `tools/check_slice_run_off.py`, `tests/check_slice_run_off_test.py`, and
@@ -64,11 +65,15 @@ AGENTS.md rule 7).
       to Ruffle HUD.
     - Link 5 (`loot_drop_on_kill`): checks Link 3's `loot.` rows and spawns a `PawnRole::LootMarker` via
       `PawnLayer::sync_snapshots` (`loot_marker_pawn`).
-    - Links 6 & 7 (`pick_up_gun`, `pick_up_aimed_not_nearest`): drives `HostInteract::touch_pickup`,
+    - Links 6 & 7 (`pick_up_gun`, `pick_up_aimed_not_nearest`): configures `HostInteract` hover dimensions and range
+      from cooked `GD_Globals` (`HoverWidthPickup`, `ItemHoverProjectionHeight`) and `HUDDef` (`PickupRange`),
+      applies read-only `PickupFlagOffset` in `HostInteract::select_aimed_pickup` (matching
+      `ow_inventory::pickup_targeting::particle_offset`), and drives `HostInteract::touch_pickup`,
       `HostInteract::select_aimed_pickup` + `HostInteract::aim_pickup` (aimed gun beats closer off-axis decoy), and
       `HostInteract::take_pickup` (`PickupSomething`), verifying weapon acquired and decoy untouched.
     - Link 8 (`equip_gun`): drives `init`, `bases`, `equip`, `unequip`, exercises `resolve_equipped_weapon` / `Gun`
-      firing block into `HudSnapshot` + Ruffle HUD, and verifies external modifier add/remove with 0 error lines.
+      firing block into `HudSnapshot` + Ruffle HUD (recording any `resolve_equipped_weapon` deferral transparently
+      without inventing hardcoded stats), and verifies external modifier add/remove with 0 error lines.
     - Link 9 (`phaselock_enemy`): drives `HostInteract::cast_phaselock` (`PhaselockCastRequest::lift`) +
       `ArmsAction::PhaselockCast`, verifying `LiftedPawn == target`, `CurrentState == EPLS_Intro`, and Ruffle
       `ow_hud.phaselock_active == true`.
@@ -90,18 +95,20 @@ AGENTS.md rule 7).
   - Added `"host-play"` (`HOST_DRIVER`) to accepted drivers while preserving every existing strict check for headless
     drivers and enforcing exact `ARRIVAL_STEPS` on Link 2, exact `CAST_STEPS` on Link 9, and list-of-strings
     validation on `harness`.
-- `crates/ow-host/src/slice_gate/tests.rs`:
-  - Added 14 synthetic unit tests covering all 14 link names/steps, JSON row formatting, `grade_rows` (`strict`,
-    `past-errors`, `blocked_by`, `after_errors_in`, missing evidence, `NotYet` exit code `2`), `ParityMode::Reference`
-    write-free refusal, CLI flag parsing and mutual exclusions, synthetic cooked-dir discovery, headless Ruffle
-    `synthetic_hud_swf` variable round-trips, `SliceGateSimulation` frame streaming / close / disconnect handling,
-    and `DownConstraints` / `RespawnHandoff` / `PawnLayer` `LootMarker` checks.
+- `crates/ow-host/src/slice_gate/tests.rs` and `crates/ow-host/src/interact/tests.rs`:
+  - Added 14 synthetic unit tests in `slice_gate::tests` covering all 14 link names/steps, JSON row formatting,
+    `grade_rows` (`strict`, `past-errors`, `blocked_by`, `after_errors_in`, missing evidence, `NotYet` exit code `2`),
+    `ParityMode::Reference` write-free refusal, CLI flag parsing and mutual exclusions, synthetic cooked-dir
+    discovery, headless Ruffle `synthetic_hud_swf` variable round-trips, `SliceGateSimulation` frame streaming /
+    close / disconnect handling, and `DownConstraints` / `RespawnHandoff` / `PawnLayer` `LootMarker` checks, plus 1
+    synthetic Link 7 regression test in `interact::tests` covering `BaseEyeHeight = 75.0`, `GlobalsDefinition` hover
+    dimensions, and `PickupFlagOffset`.
 
 ### Verification and status
 
 - Automated builds and tests (Windows `pc-hummer`, base `origin/main` `47504e86d`):
   - `$env:CARGO_PROFILE_DEV_DEBUG='0'; cargo build --workspace --locked -j 8`: exited 0 (0 warnings).
-  - `$env:CARGO_PROFILE_DEV_DEBUG='0'; cargo test --workspace --locked -j 8 --no-fail-fast -q`: `5,415 passed / 0 failed / 60 ignored` across 48 test binaries (`ow-host`: `302 passed / 0 failed / 24 ignored`, including 14 new `slice_gate::tests`).
+  - `$env:CARGO_PROFILE_DEV_DEBUG='0'; cargo test --workspace --locked -j 8 --no-fail-fast -q`: `5,416 passed / 0 failed / 60 ignored` across 48 test binaries (`ow-host`: `303 passed / 0 failed / 24 ignored`, including 14 new `slice_gate::tests` and 1 new `interact::tests` Link 7 regression test).
   - `python tests/crate_edges_test.py`: `20/20 OK`.
   - `python -m unittest discover -s tests -p "*slice*test*.py"`: `284/284 OK` (including new `test_host_play_passes_14_of_14_and_enforces_strict_steps`).
 - Visual validation: not run on this feature lane (heavy installed headless and `--windowed` GPU `ow-host --slice-gate`
