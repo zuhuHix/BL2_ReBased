@@ -4,7 +4,7 @@
 //! placements.
 //!
 //! AI-assisted (Claude Code; extended by Antigravity / Gemini 4 Neon). Decisions:
-//! `docs/decisions/2026-11/2026-11-16-51-*`, `docs/decisions/2026-12/2026-12-07-NNN-*`.
+//! `docs/decisions/2026-11/2026-11-16-51-*`, `docs/decisions/2026-12/2026-12-07-15-*`.
 //!
 //! **Helper-mesh visual hiding** (`hidden_visual_mesh`, ported from `tools/prepare_level.py`; UNVERIFIED host visual
 //! approximations). Collision in `ow-assets::scene` stays independent of visual hiding: `Blocking_Cube`, unassigned or

@@ -4,7 +4,7 @@
 //! scalars and vectors, the diffuse/normal/emissive candidates and tint/emissive colours, and the sky dome's inputs.
 //!
 //! AI-assisted (Claude Code; extended by Antigravity / Gemini 4 Neon). Decisions:
-//! `docs/decisions/2026-11/2026-11-16-58-*`, `docs/decisions/2026-12/2026-12-07-NNN-*`.
+//! `docs/decisions/2026-11/2026-11-16-58-*`, `docs/decisions/2026-12/2026-12-07-15-*`.
 //!
 //! **Where the rules come from.** Every rule is ported from `tools/prepare_level.py`, cited at its use, and stays
 //! **UNVERIFIED** in the running game:
