@@ -3,7 +3,7 @@
 //! and event-key interval evaluation from `NATIVE_KISMET_MATINEE.md`.
 //!
 //! AI-assisted (Claude Code; extended by Antigravity / Gemini 4 Neon). Decisions:
-//! `docs/decisions/2026-11/2026-11-19-53-*`, `docs/decisions/2026-12/2026-12-07-NNN-*`.
+//! `docs/decisions/2026-11/2026-11-19-53-*`, `docs/decisions/2026-12/2026-12-07-03-*`.
 //!
 //! **What is read**, all by property name with class defaults applied and strict scalar/field checks
 //! (`array_dim == 1`, finite floats, exact property kind), nothing from a binary layout:

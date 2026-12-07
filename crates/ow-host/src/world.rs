@@ -5,7 +5,7 @@
 //!
 //! AI-assisted (Claude Code; extended by Antigravity / Gemini 4 Neon). Decisions:
 //! `docs/decisions/2026-11/2026-11-19-01-*`, `docs/decisions/2026-11/2026-11-19-22-*`,
-//! `docs/decisions/2026-11/2026-11-19-53-*`, `docs/decisions/2026-12/2026-12-07-NNN-*`.
+//! `docs/decisions/2026-11/2026-11-19-53-*`, `docs/decisions/2026-12/2026-12-07-03-*`.
 //!
 //! **Where the world runs.** `World` and its `Vm` are `!Send` (D18), and the VM wants a deep stack
 //! (`ow_vm::interp::STACK_SIZE`, as `ow-cli` runs every VM command). So [`WorldLink::spawn`] starts one thread with
