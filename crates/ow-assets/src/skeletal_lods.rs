@@ -80,12 +80,17 @@
 
 use std::fmt;
 
+use ow_core::num::sqrt_f64;
+use ow_core::units::Rotator;
 use ow_package::package::Package;
-use ow_package::props::{self, ArrayTyper};
-
+use ow_package::props::{self, ArrayTyper, PropEntry, PropValue};
 use ow_package::reader::Reader;
 
+use crate::skeletal::{Bone, BoneTransform, Influence, MAX_INFLUENCES, SkeletalMesh, SkinSection, SkinVertex};
 use crate::texture::{AssetError, check, class_name, count, read_u16, real};
+
+/// Standard UE3 property stream byte offset for `SkeletalMesh` and `SkeletalMeshSocket` exports.
+pub const SKELETAL_MESH_PROPERTY_OFFSET: usize = 4;
 
 /// The bytes of one reference-skeleton bone (module documentation, item 4).
 pub const BONE_BYTES: usize = 52;
@@ -174,6 +179,8 @@ pub enum LodCountError {
     Trailer(i64),
     /// The fitted layout ends this many bytes before the export does.
     Leftover { bytes: usize },
+    /// A socket entry in `Sockets` or its `SkeletalMeshSocket` export could not be decoded.
+    Socket { index: i32, reason: &'static str },
 }
 
 impl fmt::Display for LodCountError {
@@ -207,6 +214,7 @@ impl fmt::Display for LodCountError {
             LodCountError::NameMap { entry } => write!(f, "the bone-name map's entry {entry} misfits the skeleton"),
             LodCountError::Trailer(v) => write!(f, "a trailer value of {v}, outside the fitted layout"),
             LodCountError::Leftover { bytes } => write!(f, "{bytes} bytes left after the fitted layout"),
+            LodCountError::Socket { index, reason } => write!(f, "socket export {index}: {reason}"),
         }
     }
 }
@@ -230,12 +238,15 @@ pub fn read_lod_count(
     read_prefix(package, index, property_offset, typer).map(|p| p.lods)
 }
 
-/// What the prefix read leaves for the LOD-model read: the counts, the tagged `bHasVertexColors`, and the bones with
-/// their names still as validated name-table references (review r1 of #693, item 1: no name text is built until the
-/// whole export has passed every check).
+/// What the prefix read leaves for the LOD-model read: the counts, the tagged `bHasVertexColors`, the material
+/// references, optional decoded `Sockets` export references, and the bones with their names still as validated
+/// name-table references (review r1 of #693, item 1: no name text is built until the whole export has passed every
+/// check).
 struct Prefix {
     lods: SkeletalLods,
     vertex_colors: bool,
+    material_refs: Vec<i32>,
+    socket_refs: Vec<i32>,
     skeleton: Vec<RefBone<(i32, i32)>>,
 }
 
@@ -275,19 +286,52 @@ impl ArrayTyper for LodInfoTyper<'_> {
     }
 }
 
+/// The caller's array typer, with root `LODInfo` typed as `SkeletalMeshLODInfo` and root `Sockets` typed as
+/// `ObjectProperty`, used by [`read_lod0`] / [`lod0_to_skeletal_mesh`].
+struct SkeletalMeshTyper<'a>(&'a dyn ArrayTyper);
+
+impl ArrayTyper for SkeletalMeshTyper<'_> {
+    fn element(&self, scope: &props::ArrayScope<'_>, property: &str) -> Option<props::ElementType> {
+        if scope.path.is_empty() {
+            if property.eq_ignore_ascii_case("LODInfo") {
+                return Some(props::ElementType::Struct("SkeletalMeshLODInfo".into()));
+            }
+            if property.eq_ignore_ascii_case("Sockets") {
+                return Some(props::ElementType::Object);
+            }
+        }
+        self.0.element(scope, property)
+    }
+}
+
 fn read_prefix(
     package: &Package,
     index: i32,
     property_offset: usize,
     typer: &dyn ArrayTyper,
 ) -> Result<Prefix, LodCountError> {
+    read_prefix_inner(package, index, property_offset, typer, false)
+}
+
+fn read_prefix_inner(
+    package: &Package,
+    index: i32,
+    property_offset: usize,
+    typer: &dyn ArrayTyper,
+    decode_sockets: bool,
+) -> Result<Prefix, LodCountError> {
     let class = class_name(package, index)?;
     if class != "SkeletalMesh" {
         return Err(LodCountError::NotSkeletalMesh(class));
     }
     let (_, object_end) = props::property_range(package, index, property_offset).map_err(AssetError::from)?;
-    let typer = LodInfoTyper(typer);
-    let walked = props::read_tagged(package, index, property_offset, &typer).map_err(AssetError::from)?;
+    let walked = if decode_sockets {
+        let typer = SkeletalMeshTyper(typer);
+        props::read_tagged(package, index, property_offset, &typer).map_err(AssetError::from)?
+    } else {
+        let typer = LodInfoTyper(typer);
+        props::read_tagged(package, index, property_offset, &typer).map_err(AssetError::from)?
+    };
     // The decoded entries, not the declared count (review r1 of #673, item 1): the walker decodes each element as a
     // tagged struct and requires the elements to fill the tag's size exactly.
     let tagged = match walked.entries.iter().find(|e| e.name.eq_ignore_ascii_case("LODInfo") && e.index == 0) {
@@ -301,6 +345,33 @@ fn read_prefix(
         .entries
         .iter()
         .any(|e| e.name.eq_ignore_ascii_case("bHasVertexColors") && e.value == props::PropValue::Bool(true));
+    let mut socket_refs = Vec::new();
+    if decode_sockets {
+        if let Some(entry) = walked.entries.iter().find(|e| e.name.eq_ignore_ascii_case("Sockets") && e.index == 0) {
+            match &entry.value {
+                PropValue::Array(elements) => {
+                    socket_refs.reserve(elements.len());
+                    for elem in elements {
+                        match elem {
+                            PropValue::Object(obj) => socket_refs.push(*obj),
+                            _ => {
+                                return Err(LodCountError::Socket {
+                                    index,
+                                    reason: "Sockets array element is not an object reference",
+                                });
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    return Err(LodCountError::Socket {
+                        index,
+                        reason: "Sockets property did not decode as an object array",
+                    });
+                }
+            }
+        }
+    }
     let base = package.object(index)?.offset as usize;
     let mut r = package.reader();
     r.set_pos(base + walked.end);
@@ -311,11 +382,13 @@ fn read_prefix(
     }
     let (bounds_origin, bounds_extent) = ([bounds[0], bounds[1], bounds[2]], [bounds[3], bounds[4], bounds[5]]);
     let materials = count(&mut r, 4)?;
+    let mut material_refs = Vec::with_capacity(materials);
     for _ in 0..materials {
         let m = r.i32()?;
         if m != 0 {
             package.object(m)?;
         }
+        material_refs.push(m);
     }
     r.skip(24)?;
     let bones = count(&mut r, BONE_BYTES)?;
@@ -372,7 +445,7 @@ fn read_prefix(
         return Err(LodCountError::LodInfo { native: lod_count, tagged });
     }
     let lods = SkeletalLods { materials, bones, depth: computed, lod_count, lods_at: r.pos(), object_end, bounds_origin, bounds_extent };
-    Ok(Prefix { lods, vertex_colors, skeleton })
+    Ok(Prefix { lods, vertex_colors, material_refs, socket_refs, skeleton })
 }
 
 /// One LOD model's counts (module documentation, "The LOD models").
@@ -417,13 +490,38 @@ pub fn read_lod_models(
     property_offset: usize,
     typer: &dyn ArrayTyper,
 ) -> Result<SkeletalLodModels, LodCountError> {
-    let Prefix { lods: prefix, vertex_colors, skeleton } = read_prefix(package, index, property_offset, typer)?;
+    let (models, _) = read_export_full(package, index, property_offset, typer, false)?;
+    Ok(models)
+}
+
+/// Internal full-export reader shared by [`read_lod_models`] and [`read_lod0`]. Every structural oracle of
+/// [`read_lod_models`] runs regardless of `capture_lod0`; when `capture_lod0` is true, LOD 0 geometry, material refs,
+/// and `Sockets` exports are also retained.
+fn read_export_full(
+    package: &Package,
+    index: i32,
+    property_offset: usize,
+    typer: &dyn ArrayTyper,
+    capture_lod0: bool,
+) -> Result<(SkeletalLodModels, Option<DecodedLod0>), LodCountError> {
+    let Prefix {
+        lods: prefix,
+        vertex_colors,
+        material_refs,
+        socket_refs,
+        skeleton,
+    } = read_prefix_inner(package, index, property_offset, typer, capture_lod0)?;
     let mut r = package.reader();
     r.set_pos(prefix.lods_at);
     r.set_limit(prefix.object_end);
     let mut models = Vec::with_capacity(prefix.lod_count);
+    let mut captured_lod0 = None;
     for lod in 0..prefix.lod_count {
-        models.push(read_model(&mut r, lod, &prefix, vertex_colors)?);
+        let (model, captured) = read_model(&mut r, lod, &prefix, vertex_colors, capture_lod0 && lod == 0)?;
+        if lod == 0 {
+            captured_lod0 = captured;
+        }
+        models.push(model);
     }
     // The bone-name map: one (name, bone) pair per bone, each name the bone's own, each bone once.
     let entries = count(&mut r, 12)?;
@@ -469,7 +567,22 @@ pub fn read_lod_models(
         return Err(LodCountError::Leftover { bytes: prefix.object_end.saturating_sub(r.pos()) });
     }
     let skeleton = name_bones(package, skeleton)?;
-    Ok(SkeletalLodModels { prefix, models, skeleton })
+    let decoded_lod0 = if let Some(raw) = captured_lod0 {
+        let sockets = read_sockets(package, &socket_refs, property_offset, typer)?;
+        Some(DecodedLod0 {
+            prefix: prefix.clone(),
+            material_refs,
+            skeleton: skeleton.clone(),
+            sections: raw.sections,
+            indices: raw.indices,
+            chunks: raw.chunks,
+            vertices: raw.vertices,
+            sockets,
+        })
+    } else {
+        None
+    };
+    Ok((SkeletalLodModels { prefix, models, skeleton }, decoded_lod0))
 }
 
 /// The text length of name-table entry `(index, number)`: the entry's own, plus `_` and the digits of `number - 1`
@@ -592,8 +705,15 @@ fn check_vertex(v: &[u8], lod: usize, map: usize, uv_sets: usize, prefix: &Skele
     Ok(())
 }
 
-/// One LOD model (module documentation, "The LOD models").
-fn read_model(r: &mut Reader<'_>, lod: usize, prefix: &SkeletalLods, vertex_colors: bool) -> Result<LodModel, LodCountError> {
+/// One LOD model (module documentation, "The LOD models"). When `capture` is true, retains the decoded sections,
+/// indices, chunks (including `bone_map`), and per-vertex fields for LOD 0 conversion.
+fn read_model(
+    r: &mut Reader<'_>,
+    lod: usize,
+    prefix: &SkeletalLods,
+    vertex_colors: bool,
+    capture: bool,
+) -> Result<(LodModel, Option<CapturedLod0>), LodCountError> {
     // 1. The sections: (chunk, first index, triangles) kept for the span checks after the chunks.
     let sections = count(r, SECTION_BYTES)?;
     if sections == 0 {
@@ -601,15 +721,26 @@ fn read_model(r: &mut Reader<'_>, lod: usize, prefix: &SkeletalLods, vertex_colo
     }
     let mut triangles = 0usize;
     let mut spans = Vec::with_capacity(sections);
+    let mut captured_sections = if capture { Vec::with_capacity(sections) } else { Vec::new() };
     for _ in 0..sections {
         // The material index is not checked: a placeholder cube in the census holds 255 against one material.
-        read_u16(r)?;
-        let chunk = usize::from(read_u16(r)?);
+        let material_index = read_u16(r)?;
+        let chunk_u16 = read_u16(r)?;
+        let chunk = usize::from(chunk_u16);
         let first = r.u32()? as usize;
         let tris = r.u32()? as usize;
         triangles = triangles.checked_add(tris).ok_or(misfit(lod, "section triangle count", tris as i64))?;
-        byte(r)?;
+        let sort = byte(r)?;
         spans.push((chunk, first, tris));
+        if capture {
+            captured_sections.push(Lod0Section {
+                material_index,
+                chunk_index: chunk_u16,
+                first_index: first,
+                triangle_count: tris,
+                sort,
+            });
+        }
     }
     // 2. The index buffer, every index decoded.
     let access = r.u32()?;
@@ -629,8 +760,13 @@ fn read_model(r: &mut Reader<'_>, lod: usize, prefix: &SkeletalLods, vertex_colo
         return Err(misfit(lod, "index count", count_of_indices as i64));
     }
     let mut indices = Vec::with_capacity(count_of_indices);
+    let mut captured_indices = if capture { Vec::with_capacity(count_of_indices) } else { Vec::new() };
     for _ in 0..count_of_indices {
-        indices.push(if width == 2 { u32::from(read_u16(r)?) } else { r.u32()? } as usize);
+        let raw = if width == 2 { u32::from(read_u16(r)?) } else { r.u32()? };
+        indices.push(raw as usize);
+        if capture {
+            captured_indices.push(raw);
+        }
     }
     // 3. The active bones.
     let active = count(r, 2)?;
@@ -640,6 +776,7 @@ fn read_model(r: &mut Reader<'_>, lod: usize, prefix: &SkeletalLods, vertex_colo
     // 4. The chunks, each starting where the one before ends: (first vertex, vertex count, bone map length).
     let chunk_count = count(r, CHUNK_MIN_BYTES)?;
     let mut chunks = Vec::with_capacity(chunk_count);
+    let mut captured_chunks = if capture { Vec::with_capacity(chunk_count) } else { Vec::new() };
     let mut vertices = 0usize;
     for _ in 0..chunk_count {
         let first = r.u32()? as usize;
@@ -653,8 +790,13 @@ fn read_model(r: &mut Reader<'_>, lod: usize, prefix: &SkeletalLods, vertex_colo
             }
         }
         let map = count(r, 2)?;
+        let mut bone_map = if capture { Vec::with_capacity(map) } else { Vec::new() };
         for _ in 0..map {
-            bone(read_u16(r)?, lod, prefix, "chunk bone map entry")?;
+            let b = read_u16(r)?;
+            bone(b, lod, prefix, "chunk bone map entry")?;
+            if capture {
+                bone_map.push(b);
+            }
         }
         let mut own = 0usize;
         for field in ["chunk rigid vertex count", "chunk soft vertex count"] {
@@ -668,6 +810,13 @@ fn read_model(r: &mut Reader<'_>, lod: usize, prefix: &SkeletalLods, vertex_colo
             return Err(misfit(lod, "chunk influence count", i64::from(influences)));
         }
         chunks.push((first, own, map));
+        if capture {
+            captured_chunks.push(Lod0Chunk {
+                first_vertex: first,
+                vertex_count: own,
+                bone_map,
+            });
+        }
     }
     // The sections against the index buffer and the chunks (review r1 of #673, item 3): each span fits the index
     // buffer, with checked arithmetic, and every index it covers names a vertex of the section's own chunk.
@@ -742,10 +891,14 @@ fn read_model(r: &mut Reader<'_>, lod: usize, prefix: &SkeletalLods, vertex_colo
     }
     // Each vertex decoded field by field (fitted, UNVERIFIED meanings; reviews r1 and r2 of #673): module
     // documentation, item 8.
+    let mut captured_vertices = if capture { Vec::with_capacity(vertices) } else { Vec::new() };
     for &(_, own, map) in &chunks {
         for _ in 0..own {
             let vertex = r.take(stride)?;
             check_vertex(vertex, lod, map, uv_sets, prefix)?;
+            if capture {
+                captured_vertices.push(decode_lod0_vertex(vertex)?);
+            }
         }
     }
     // 9. The colour buffer, when the mesh's tag says it has one: one 4-byte colour per vertex, each read as a
@@ -765,7 +918,600 @@ fn read_model(r: &mut Reader<'_>, lod: usize, prefix: &SkeletalLods, vertex_colo
     if trailing != 0 {
         return Err(LodCountError::TrailingArray { lod, count: trailing });
     }
-    Ok(LodModel { sections, triangles, chunks: chunk_count, vertices, uv_sets, vertex_colors, trailing: 0 })
+    let captured = capture.then_some(CapturedLod0 {
+        sections: captured_sections,
+        indices: captured_indices,
+        chunks: captured_chunks,
+        vertices: captured_vertices,
+    });
+    Ok((
+        LodModel { sections, triangles, chunks: chunk_count, vertices, uv_sets, vertex_colors, trailing: 0 },
+        captured,
+    ))
+}
+
+/// One socket decoded from a `SkeletalMesh` export's tagged `Sockets` array (`Engine.SkeletalMeshSocket`).
+///
+/// Omitted fields default to UE3 engine defaults (`relative_location = [0.0; 3]`,
+/// `relative_rotation = Rotator::default()`, `relative_scale = [1.0; 3]`), matching `tools/gestalt_sockets.py`.
+/// **UNVERIFIED** in the running game.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkeletalSocket {
+    pub socket_name: String,
+    pub bone_name: String,
+    pub relative_location: [f32; 3],
+    pub relative_rotation: Rotator,
+    pub relative_scale: [f32; 3],
+}
+
+impl SkeletalSocket {
+    pub fn new(
+        socket_name: impl Into<String>,
+        bone_name: impl Into<String>,
+        relative_location: [f32; 3],
+        relative_rotation: Rotator,
+        relative_scale: [f32; 3],
+    ) -> Self {
+        SkeletalSocket {
+            socket_name: socket_name.into(),
+            bone_name: bone_name.into(),
+            relative_location,
+            relative_rotation,
+            relative_scale,
+        }
+    }
+}
+
+/// One decoded LOD 0 section record (fitted from the census; **UNVERIFIED** in the running game).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lod0Section {
+    pub material_index: u16,
+    pub chunk_index: u16,
+    pub first_index: usize,
+    pub triangle_count: usize,
+    pub sort: u8,
+}
+
+/// One decoded LOD 0 skinning chunk and its local-to-skeleton bone map (**UNVERIFIED** in the running game).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lod0Chunk {
+    pub first_vertex: usize,
+    pub vertex_count: usize,
+    pub bone_map: Vec<u16>,
+}
+
+/// One decoded LOD 0 GPU-skin vertex (**UNVERIFIED** in the running game).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lod0Vertex {
+    /// Unpacked tangent-basis Z vector (`b / 127.5 - 1`).
+    pub tangent_z: [f32; 3],
+    /// True when the packed tangent-basis Z vector was shorter than `PACKED_ZERO`.
+    pub tangent_z_zero: bool,
+    /// Four chunk-local bone indices.
+    pub bone_indices: [u8; 4],
+    /// Four 8-bit weights (sum to 255 in every validated vertex).
+    pub bone_weights: [u8; 4],
+    /// Bind-pose position in game uu.
+    pub position: [f32; 3],
+    /// UV set 0 decoded from IEEE-754 binary16 halves.
+    pub uv0: [f32; 2],
+}
+
+struct CapturedLod0 {
+    sections: Vec<Lod0Section>,
+    indices: Vec<u32>,
+    chunks: Vec<Lod0Chunk>,
+    vertices: Vec<Lod0Vertex>,
+}
+
+/// Full LOD 0 geometry, material references, reference skeleton, and sockets decoded from a `SkeletalMesh` export.
+///
+/// Every structural oracle of [`read_lod_models`] has held before this value is returned. All fitted field meanings
+/// remain **UNVERIFIED** in the running game.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedLod0 {
+    pub prefix: SkeletalLods,
+    pub material_refs: Vec<i32>,
+    pub skeleton: Vec<RefBone>,
+    pub sections: Vec<Lod0Section>,
+    pub indices: Vec<u32>,
+    pub chunks: Vec<Lod0Chunk>,
+    pub vertices: Vec<Lod0Vertex>,
+    pub sockets: Vec<SkeletalSocket>,
+}
+
+/// A native LOD 0 `SkeletalMesh` decoded directly from an 832/46 `.upk` package without UModel `.psk`/`.gltf` exports.
+///
+/// Bone rotations come directly from [`RefBone::rotation`] (unit-normalized, no non-root conjugation; equal bone for
+/// bone to `.psk` across 106/106 census meshes / 1,398 bones, decision 2026-11-25-27). Triangle indices remain in
+/// native UE3 order (matching `skeletal::read_psk`'s unmirrored game order). Every decoded rule remains
+/// **UNVERIFIED** in the running game.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeSkeletalMesh {
+    pub mesh: SkeletalMesh,
+    /// Per-vertex unit normals (1:1 with `mesh.vertices`), unpacked from LOD 0 tangent-basis Z or computed from UE3
+    /// face normals when a packed tangent-basis Z is zero.
+    pub normals: Vec<[f32; 3]>,
+    /// Full `Package.Group.Object` material paths resolved from the mesh's native material table (`"None"` for null
+    /// slots).
+    pub material_paths: Vec<String>,
+    /// Sockets decoded from the export's tagged `Sockets` array (`Engine.SkeletalMeshSocket`).
+    pub sockets: Vec<SkeletalSocket>,
+    /// Native prefix bounds origin (game uu).
+    pub bounds_origin: [f32; 3],
+    /// Native prefix bounds half-extent (game uu).
+    pub bounds_extent: [f32; 3],
+}
+
+impl NativeSkeletalMesh {
+    pub fn new(
+        mesh: SkeletalMesh,
+        normals: Vec<[f32; 3]>,
+        material_paths: Vec<String>,
+        sockets: Vec<SkeletalSocket>,
+        bounds_origin: [f32; 3],
+        bounds_extent: [f32; 3],
+    ) -> Self {
+        NativeSkeletalMesh {
+            mesh,
+            normals,
+            material_paths,
+            sockets,
+            bounds_origin,
+            bounds_extent,
+        }
+    }
+
+    /// Finds the first socket matching `name` (ASCII case-insensitive).
+    pub fn socket(&self, name: &str) -> Option<&SkeletalSocket> {
+        self.sockets.iter().find(|s| s.socket_name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// Reads export `export_index` to its end (enforcing all structural oracles of [`read_lod_models`]) and retains its
+/// LOD 0 geometry, material refs, reference skeleton, and `Sockets`. **UNVERIFIED** in the running game.
+pub fn read_lod0(
+    package: &Package,
+    export_index: i32,
+    property_offset: usize,
+    typer: &dyn ArrayTyper,
+) -> Result<DecodedLod0, LodCountError> {
+    let (_, decoded) = read_export_full(package, export_index, property_offset, typer, true)?;
+    decoded.ok_or_else(|| misfit(0, "LOD 0 model", 0))
+}
+
+/// Decodes a `SkeletalMesh` export's LOD 0 directly into a [`NativeSkeletalMesh`] using the standard UE3 property
+/// offset ([`SKELETAL_MESH_PROPERTY_OFFSET`] = 4). **UNVERIFIED** in the running game.
+pub fn lod0_to_skeletal_mesh(package: &Package, export_index: i32) -> Result<NativeSkeletalMesh, LodCountError> {
+    lod0_to_skeletal_mesh_with_offset(package, export_index, SKELETAL_MESH_PROPERTY_OFFSET, &props::NoArrayTypes)
+}
+
+/// Decodes a `SkeletalMesh` export's LOD 0 into a [`NativeSkeletalMesh`] with a caller-supplied property offset and
+/// array typer. **UNVERIFIED** in the running game.
+pub fn lod0_to_skeletal_mesh_with_offset(
+    package: &Package,
+    export_index: i32,
+    property_offset: usize,
+    typer: &dyn ArrayTyper,
+) -> Result<NativeSkeletalMesh, LodCountError> {
+    let decoded = read_lod0(package, export_index, property_offset, typer)?;
+    to_skeletal_mesh(package, &decoded)
+}
+
+/// Converts a validated [`DecodedLod0`] into a [`NativeSkeletalMesh`], resolving material paths from `package`,
+/// mapping per-chunk vertex bone indices into skeleton bone indices, normalizing bone quaternions and 4-bone weights,
+/// unpacking UV set 0 and tangent-basis Z normals (with UE3 face-normal fallback for zero packed normals), and
+/// preserving UE3 triangle winding. **UNVERIFIED** in the running game.
+pub fn to_skeletal_mesh(package: &Package, decoded: &DecodedLod0) -> Result<NativeSkeletalMesh, LodCountError> {
+    if decoded.skeleton.is_empty() {
+        return Err(LodCountError::Asset(AssetError::NegativeCount));
+    }
+    let mut material_paths = Vec::with_capacity(decoded.material_refs.len());
+    for &mat_ref in &decoded.material_refs {
+        if mat_ref != 0 {
+            material_paths.push(package.path_of(mat_ref)?);
+        } else {
+            material_paths.push(String::from("None"));
+        }
+    }
+
+    // RefBone.rotation already matches ow_assets::skeletal::BoneTransform.rotation directly across all 106 census
+    // meshes (1,398 bones, decision 2026-11-25-27); only unit-normalize for clean f32 length.
+    let mut bones = Vec::with_capacity(decoded.skeleton.len());
+    for (bone_idx, b) in decoded.skeleton.iter().enumerate() {
+        if !b.rotation.iter().all(|c| c.is_finite()) || !b.position.iter().all(|c| c.is_finite()) {
+            return Err(LodCountError::NonFinite { bone: bone_idx });
+        }
+        let rot = normalize_quat(b.rotation).ok_or(LodCountError::NotUnit { bone: bone_idx })?;
+        bones.push(Bone::new(
+            b.name.clone(),
+            b.parent,
+            BoneTransform::new(rot, b.position),
+        ));
+    }
+
+    // Validate chunk coverage and build SkinVertices + unpacked normals.
+    let vertex_count = decoded.vertices.len();
+    let mut covered = 0usize;
+    let mut vertices = Vec::with_capacity(vertex_count);
+    let mut normals = Vec::with_capacity(vertex_count);
+    let mut zero_normal_flags = Vec::with_capacity(vertex_count);
+    let mut needs_face_normals = false;
+
+    for chunk in &decoded.chunks {
+        if chunk.first_vertex != covered {
+            return Err(misfit(0, "chunk first vertex", chunk.first_vertex as i64));
+        }
+        let chunk_end = chunk
+            .first_vertex
+            .checked_add(chunk.vertex_count)
+            .filter(|&e| e <= vertex_count)
+            .ok_or_else(|| misfit(0, "chunk vertex count", chunk.vertex_count as i64))?;
+        for vi in chunk.first_vertex..chunk_end {
+            let v = &decoded.vertices[vi];
+            if !v.position.iter().all(|c| c.is_finite()) {
+                return Err(misfit(0, "vertex position", vi as i64));
+            }
+            if !v.uv0.iter().all(|c| c.is_finite()) {
+                return Err(misfit(0, "vertex UV", 0));
+            }
+            let total_u32: u32 = v.bone_weights.iter().map(|&w| u32::from(w)).sum();
+            if total_u32 == 0 {
+                return Err(misfit(0, "vertex weight total", 0));
+            }
+            let mut influences: Vec<Influence> = Vec::with_capacity(MAX_INFLUENCES);
+            let inv_total = 1.0f64 / f64::from(total_u32);
+            for k in 0..MAX_INFLUENCES {
+                let raw_w = v.bone_weights[k];
+                if raw_w == 0 {
+                    continue;
+                }
+                let local_bone = usize::from(v.bone_indices[k]);
+                let &skel_u16 = chunk
+                    .bone_map
+                    .get(local_bone)
+                    .ok_or_else(|| misfit(0, "vertex bone index", i64::from(v.bone_indices[k])))?;
+                let skel_bone = usize::from(skel_u16);
+                if skel_bone >= bones.len() {
+                    return Err(misfit(0, "chunk bone map entry", i64::from(skel_u16)));
+                }
+                let w = (f64::from(raw_w) * inv_total) as f32;
+                if let Some(existing) = influences.iter_mut().find(|inf| inf.bone == skel_bone) {
+                    existing.weight += w;
+                } else {
+                    influences.push(Influence::new(skel_bone, w));
+                }
+            }
+            vertices.push(SkinVertex::new(v.position, v.uv0, vi, influences));
+
+            if v.tangent_z_zero {
+                needs_face_normals = true;
+                normals.push([0.0, 0.0, 0.0]);
+                zero_normal_flags.push(true);
+            } else if let Some(unit) = normalize_vec3(v.tangent_z) {
+                normals.push(unit);
+                zero_normal_flags.push(false);
+            } else {
+                needs_face_normals = true;
+                normals.push([0.0, 0.0, 0.0]);
+                zero_normal_flags.push(true);
+            }
+        }
+        covered = chunk_end;
+    }
+    if covered != vertex_count {
+        return Err(misfit(0, "vertex buffer count", vertex_count as i64));
+    }
+
+    if decoded.indices.len() % 3 != 0 {
+        return Err(misfit(0, "index count", decoded.indices.len() as i64));
+    }
+    for &idx in &decoded.indices {
+        if (idx as usize) >= vertex_count {
+            return Err(misfit(0, "index", i64::from(idx)));
+        }
+    }
+
+    let mut sections = Vec::with_capacity(decoded.sections.len());
+    for s in &decoded.sections {
+        let end = s
+            .triangle_count
+            .checked_mul(3)
+            .and_then(|n| s.first_index.checked_add(n))
+            .filter(|&e| e <= decoded.indices.len())
+            .ok_or_else(|| misfit(0, "section index span", s.first_index as i64))?;
+        let _ = end;
+        sections.push(SkinSection::new(
+            usize::from(s.material_index),
+            s.first_index,
+            s.triangle_count,
+        ));
+    }
+
+    // Native UE3 LOD 0 indices are already in game winding order (no corner swap; ActorX .psk only swaps corners to
+    // undo UModel's Y-mirror export). Fill any zero packed normals using UE3 outward face normals (-(e1 x e2)).
+    if needs_face_normals {
+        fill_zero_normals(&vertices, &decoded.indices, &zero_normal_flags, &mut normals);
+    }
+
+    let mesh = SkeletalMesh::new(
+        bones,
+        vertices,
+        decoded.indices.clone(),
+        sections,
+        material_paths.clone(),
+    );
+    Ok(NativeSkeletalMesh {
+        mesh,
+        normals,
+        material_paths,
+        sockets: decoded.sockets.clone(),
+        bounds_origin: decoded.prefix.bounds_origin,
+        bounds_extent: decoded.prefix.bounds_extent,
+    })
+}
+
+/// Decodes one already-validated LOD 0 vertex slice into [`Lod0Vertex`].
+fn decode_lod0_vertex(v: &[u8]) -> Result<Lod0Vertex, LodCountError> {
+    let (z, z_square) = packed_vector(v, 4);
+    let tangent_z_zero = z_square < PACKED_ZERO * PACKED_ZERO;
+    let at = VERTEX_INFLUENCE_AT;
+    let bone_indices = [v[at], v[at + 1], v[at + 2], v[at + 3]];
+    let bone_weights = [v[at + 4], v[at + 5], v[at + 6], v[at + 7]];
+    let position = [
+        f32::from_le_bytes([v[16], v[17], v[18], v[19]]),
+        f32::from_le_bytes([v[20], v[21], v[22], v[23]]),
+        f32::from_le_bytes([v[24], v[25], v[26], v[27]]),
+    ];
+    let u_bits = u16::from_le_bytes([v[VERTEX_BASE_BYTES], v[VERTEX_BASE_BYTES + 1]]);
+    let v_bits = u16::from_le_bytes([v[VERTEX_BASE_BYTES + 2], v[VERTEX_BASE_BYTES + 3]]);
+    let uv0 = [decode_half(u_bits)?, decode_half(v_bits)?];
+    Ok(Lod0Vertex {
+        tangent_z: z,
+        tangent_z_zero,
+        bone_indices,
+        bone_weights,
+        position,
+        uv0,
+    })
+}
+
+/// Decodes an IEEE-754 binary16 half-float (matching `crate::mesh::half`, no float library calls: rule N3).
+fn decode_half(bits: u16) -> Result<f32, AssetError> {
+    let exponent = i32::from((bits >> 10) & 31);
+    let mantissa = f32::from(bits & 1023);
+    check(exponent != 31, AssetError::NonFiniteHalf)?;
+    let sign = if bits & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+    let magnitude = if exponent != 0 {
+        (1024.0 + mantissa) * power_of_two(exponent - 25)
+    } else {
+        mantissa * power_of_two(-24)
+    };
+    let value = sign * magnitude;
+    check(value.is_finite(), AssetError::NonFiniteHalf)?;
+    Ok(value)
+}
+
+/// Exact `2^e` for `e` in `-24..=5`, built from IEEE-754 float bits.
+fn power_of_two(e: i32) -> f32 {
+    f32::from_bits(((e + 127) as u32) << 23)
+}
+
+/// Unit-normalizes a quaternion using `ow_core::num::sqrt_f64` (rule N3).
+fn normalize_quat(q: [f32; 4]) -> Option<[f32; 4]> {
+    let sq = f64::from(q[0]) * f64::from(q[0])
+        + f64::from(q[1]) * f64::from(q[1])
+        + f64::from(q[2]) * f64::from(q[2])
+        + f64::from(q[3]) * f64::from(q[3]);
+    let len = sqrt_f64(sq);
+    if len > 0.0 && len.is_finite() {
+        let out = [
+            (f64::from(q[0]) / len) as f32,
+            (f64::from(q[1]) / len) as f32,
+            (f64::from(q[2]) / len) as f32,
+            (f64::from(q[3]) / len) as f32,
+        ];
+        out.iter().all(|c| c.is_finite()).then_some(out)
+    } else {
+        None
+    }
+}
+
+/// Unit-normalizes a 3-vector using `ow_core::num::sqrt_f64` (rule N3).
+fn normalize_vec3(v: [f32; 3]) -> Option<[f32; 3]> {
+    if !v.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let sq = f64::from(v[0]) * f64::from(v[0])
+        + f64::from(v[1]) * f64::from(v[1])
+        + f64::from(v[2]) * f64::from(v[2]);
+    let len = sqrt_f64(sq);
+    if len > 0.0 && len.is_finite() {
+        let out = [
+            (f64::from(v[0]) / len) as f32,
+            (f64::from(v[1]) / len) as f32,
+            (f64::from(v[2]) / len) as f32,
+        ];
+        out.iter().all(|c| c.is_finite()).then_some(out)
+    } else {
+        None
+    }
+}
+
+/// Computes area-weighted outward face normals in UE3 winding (`-(e1 x e2)`, matching `ow-host::anim::gpu::bind_normals`)
+/// for vertices whose packed tangent-basis Z vector was zero. Falls back to `[0.0, 0.0, 1.0]` for isolated or
+/// degenerate vertices.
+fn fill_zero_normals(
+    vertices: &[SkinVertex],
+    indices: &[u32],
+    zero_flags: &[bool],
+    normals: &mut [[f32; 3]],
+) {
+    let mut accum = vec![[0.0f64; 3]; vertices.len()];
+    for tri in indices.chunks_exact(3) {
+        let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if !(zero_flags[ia] || zero_flags[ib] || zero_flags[ic]) {
+            continue;
+        }
+        let pa = vertices[ia].position.map(f64::from);
+        let pb = vertices[ib].position.map(f64::from);
+        let pc = vertices[ic].position.map(f64::from);
+        let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+        let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+        let n = [
+            -(e1[1] * e2[2] - e1[2] * e2[1]),
+            -(e1[2] * e2[0] - e1[0] * e2[2]),
+            -(e1[0] * e2[1] - e1[1] * e2[0]),
+        ];
+        for i in [ia, ib, ic] {
+            if zero_flags[i] {
+                accum[i][0] += n[0];
+                accum[i][1] += n[1];
+                accum[i][2] += n[2];
+            }
+        }
+    }
+    for (i, &is_zero) in zero_flags.iter().enumerate() {
+        if !is_zero {
+            continue;
+        }
+        let a = accum[i];
+        let len = sqrt_f64(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+        if len > 0.0 && len.is_finite() {
+            let unit = [(a[0] / len) as f32, (a[1] / len) as f32, (a[2] / len) as f32];
+            normals[i] = if unit.iter().all(|c| c.is_finite()) { unit } else { [0.0, 0.0, 1.0] };
+        } else {
+            normals[i] = [0.0, 0.0, 1.0];
+        }
+    }
+}
+
+/// Decodes each non-null `SkeletalMeshSocket` export referenced by a `SkeletalMesh`'s `Sockets` array.
+fn read_sockets(
+    package: &Package,
+    socket_refs: &[i32],
+    property_offset: usize,
+    typer: &dyn ArrayTyper,
+) -> Result<Vec<SkeletalSocket>, LodCountError> {
+    let mut out = Vec::with_capacity(socket_refs.len());
+    for &sock_ref in socket_refs {
+        if sock_ref == 0 {
+            continue;
+        }
+        if sock_ref < 0 {
+            return Err(LodCountError::Socket {
+                index: sock_ref,
+                reason: "socket reference is an import outside this package",
+            });
+        }
+        let cls = class_name(package, sock_ref)?;
+        if cls != "SkeletalMeshSocket" {
+            return Err(LodCountError::Socket {
+                index: sock_ref,
+                reason: "referenced export is not a SkeletalMeshSocket",
+            });
+        }
+        let walked = props::read_tagged(package, sock_ref, property_offset, typer).map_err(AssetError::from)?;
+        out.push(parse_socket_entries(sock_ref, &walked.entries)?);
+    }
+    Ok(out)
+}
+
+fn parse_socket_entries(index: i32, entries: &[PropEntry]) -> Result<SkeletalSocket, LodCountError> {
+    let find = |name: &str| entries.iter().find(|e| e.name.eq_ignore_ascii_case(name) && e.index == 0);
+    let socket_name = match find("SocketName") {
+        Some(PropEntry { value: PropValue::Name(s), .. }) => s.clone(),
+        _ => {
+            return Err(LodCountError::Socket {
+                index,
+                reason: "missing or non-name SocketName",
+            });
+        }
+    };
+    let bone_name = match find("BoneName") {
+        Some(PropEntry { value: PropValue::Name(s), .. }) => s.clone(),
+        _ => {
+            return Err(LodCountError::Socket {
+                index,
+                reason: "missing or non-name BoneName",
+            });
+        }
+    };
+    let relative_location = match find("RelativeLocation") {
+        None => [0.0, 0.0, 0.0],
+        Some(e) => parse_socket_vector(index, &e.value, [0.0, 0.0, 0.0])?,
+    };
+    let relative_rotation = match find("RelativeRotation") {
+        None => Rotator::default(),
+        Some(e) => parse_socket_rotator(index, &e.value)?,
+    };
+    let relative_scale = match find("RelativeScale") {
+        None => [1.0, 1.0, 1.0],
+        Some(e) => parse_socket_vector(index, &e.value, [1.0, 1.0, 1.0])?,
+    };
+    Ok(SkeletalSocket {
+        socket_name,
+        bone_name,
+        relative_location,
+        relative_rotation,
+        relative_scale,
+    })
+}
+
+fn parse_socket_vector(index: i32, value: &PropValue, default: [f32; 3]) -> Result<[f32; 3], LodCountError> {
+    let PropValue::Struct { fields, .. } = value else {
+        return Err(LodCountError::Socket {
+            index,
+            reason: "vector socket property is not a struct",
+        });
+    };
+    let mut out = default;
+    for (axis, name) in ["X", "Y", "Z"].iter().enumerate() {
+        if let Some(entry) = fields.iter().find(|f| f.name.eq_ignore_ascii_case(name)) {
+            match entry.value {
+                PropValue::Float(v) if v.is_finite() => out[axis] = v,
+                _ => {
+                    return Err(LodCountError::Socket {
+                        index,
+                        reason: "vector socket component is not a finite float",
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_socket_rotator(index: i32, value: &PropValue) -> Result<Rotator, LodCountError> {
+    let PropValue::Struct { fields, .. } = value else {
+        return Err(LodCountError::Socket {
+            index,
+            reason: "RelativeRotation property is not a struct",
+        });
+    };
+    let mut pitch = 0i32;
+    let mut yaw = 0i32;
+    let mut roll = 0i32;
+    for (name, slot) in [("Pitch", &mut pitch), ("Yaw", &mut yaw), ("Roll", &mut roll)] {
+        if let Some(entry) = fields.iter().find(|f| f.name.eq_ignore_ascii_case(name)) {
+            match entry.value {
+                PropValue::Int(v) => *slot = v,
+                _ => {
+                    return Err(LodCountError::Socket {
+                        index,
+                        reason: "RelativeRotation component is not an integer",
+                    });
+                }
+            }
+        }
+    }
+    Ok(Rotator::new(pitch, yaw, roll))
 }
 
 #[cfg(test)]

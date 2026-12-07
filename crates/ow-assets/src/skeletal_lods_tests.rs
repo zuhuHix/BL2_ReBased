@@ -553,3 +553,374 @@ fn many_bones_naming_one_long_entry_are_refused_before_any_name_is_built() {
     assert_eq!(got.skeleton.len(), 2);
     assert_eq!(got.skeleton[1].name, long);
 }
+
+/// Helper: build a fixed-layout `Vector` (3 LE f32s) and `Rotator` (3 LE i32s).
+fn vec3_bytes(v: [f32; 3]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn rotator_bytes(pitch: i32, yaw: i32, roll: i32) -> Vec<u8> {
+    [pitch, yaw, roll].iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// Builds a synthetic 2-chunk, 2-material `SkeletalMesh` export with custom bone rotations, chunk bone maps,
+/// 4-bone weights, half-float UVs, optional zero packed normals, and two `SkeletalMeshSocket` exports.
+fn rich_lod0_package(zero_normals: bool) -> (Package, i32) {
+    let mut b = PackageBuilder::new_empty();
+    b.names(["None"]);
+    let skel_cls = b.add_import("Core", "Class", 0, "SkeletalMesh");
+    let sock_cls = b.add_import("Core", "Class", 0, "SkeletalMeshSocket");
+    let mat_pkg = b.add_import("Core", "Package", 0, "ToyMatPkg");
+    let mat_grp = b.add_import("Core", "Package", mat_pkg, "Materials");
+    let mat0 = b.add_import("Engine", "MaterialInstanceConstant", mat_grp, "ToyMatA");
+    let mat1 = b.add_import("Engine", "MaterialInstanceConstant", mat_grp, "ToyMatB");
+
+    // Socket 1: all fields explicitly populated.
+    let mut s1 = words(&[0]);
+    s1.extend(b.name_tag("SocketName", "ToyMuzzleSocket"));
+    s1.extend(b.name_tag("BoneName", "ToyBarrel"));
+    let loc_bytes = vec3_bytes([12.5, -1.25, 3.0]);
+    s1.extend(b.struct_tag("RelativeLocation", "Vector", &loc_bytes));
+    let rot_bytes = rotator_bytes(1024, -16384, 512);
+    s1.extend(b.struct_tag("RelativeRotation", "Rotator", &rot_bytes));
+    let scale_bytes = vec3_bytes([1.0, 2.0, 0.5]);
+    s1.extend(b.struct_tag("RelativeScale", "Vector", &scale_bytes));
+    s1.extend(b.none());
+    let sock1_ref = b.add_export(sock_cls, "ToySocket_0", s1);
+
+    // Socket 2: omits RelativeLocation, RelativeRotation, RelativeScale -> engine defaults.
+    let mut s2 = words(&[0]);
+    s2.extend(b.name_tag("SocketName", "ToyEjectSocket"));
+    s2.extend(b.name_tag("BoneName", "ToyRoot"));
+    s2.extend(b.none());
+    let sock2_ref = b.add_export(sock_cls, "ToySocket_1", s2);
+
+    // Build SkeletalMesh tagged properties: LODInfo (1 entry) + Sockets ([sock1, 0, sock2]).
+    let mut payload = words(&[0]);
+    let none = b.none();
+    payload.extend(b.array_tag("LODInfo", 1, &none));
+    let mut sock_body = Vec::new();
+    for r in [sock1_ref, 0i32, sock2_ref] {
+        sock_body.extend(r.to_le_bytes());
+    }
+    payload.extend(b.array_tag("Sockets", 3, &sock_body));
+    payload.extend(b.none());
+
+    // Bounds: origin 0, extent 50, radius 90.
+    for f in [0.0f32, 0.0, 0.0, 50.0, 50.0, 50.0, 90.0] {
+        payload.extend(f.to_le_bytes());
+    }
+    // 2 materials: [mat0, mat1]
+    payload.extend(words(&[2]));
+    payload.extend(mat0.to_le_bytes());
+    payload.extend(mat1.to_le_bytes());
+    // Origin + RotOrigin (24 zero bytes)
+    payload.extend(vec![0u8; 24]);
+
+    // 4 bones with non-trivial child rotation matching skeletal.rs convention (no non-root conjugation).
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    let bones: [(&str, i32, i32, [f32; 4], [f32; 3]); 4] = [
+        ("ToyRoot", 2, 0, [0.0, 0.0, 0.6, -0.8], [0.0, 0.0, 0.0]),
+        ("ToyBody", 1, 0, [0.0, 0.0, s, s], [0.0, 5.0, 0.0]),
+        ("ToyBarrel", 0, 1, [0.0, 0.0, 0.0, 1.0], [10.0, 0.0, 2.0]),
+        ("ToyStock", 0, 0, [0.0, 0.0, 0.0, 1.0], [-8.0, 0.0, 0.0]),
+    ];
+    payload.extend(words(&[bones.len() as u32]));
+    let mut bone_names = Vec::new();
+    for (name, kids, parent, rot, pos) in &bones {
+        let n = b.name(name);
+        bone_names.push(n);
+        payload.extend(n.to_le_bytes());
+        payload.extend(0i32.to_le_bytes());
+        payload.extend(words(&[0])); // flags
+        for v in [rot[0], rot[1], rot[2], rot[3], pos[0], pos[1], pos[2]] {
+            payload.extend(v.to_le_bytes());
+        }
+        payload.extend(kids.to_le_bytes());
+        payload.extend(parent.to_le_bytes());
+        payload.extend(words(&[u32::MAX]));
+    }
+    payload.extend(3i32.to_le_bytes()); // depth
+    payload.extend(1i32.to_le_bytes()); // lod_count
+
+    // Probe offset where this export's payload lands.
+    let mesh_ref = b.next_export();
+    let base = {
+        let mut probe = b.clone();
+        probe.add_export(skel_cls, "ToyRichMesh", payload.clone());
+        let pkg = Package::from_decoded(Default::default(), "probe".into(), probe.build()).unwrap();
+        pkg.object(mesh_ref).unwrap().offset as usize
+    };
+    let lod_at = base + payload.len();
+
+    // LOD 0: 2 sections (sec 0: mat 0, chunk 0, first 0, 1 tri; sec 1: mat 1, chunk 1, first 3, 1 tri).
+    let mut lod = words(&[2]);
+    // Section 0
+    lod.extend(0u16.to_le_bytes()); // mat 0
+    lod.extend(0u16.to_le_bytes()); // chunk 0
+    lod.extend(words(&[0, 1])); // first=0, tris=1
+    lod.push(0);
+    // Section 1
+    lod.extend(1u16.to_le_bytes()); // mat 1
+    lod.extend(1u16.to_le_bytes()); // chunk 1
+    lod.extend(words(&[3, 1])); // first=3, tris=1
+    lod.push(0);
+
+    // Index buffer: 6 u16 indices -> tri 0 = (0, 2, 1) (UE3 winding: -(e1 x e2) points +Z), tri 1 = (3, 5, 4).
+    lod.extend(words(&[1]));
+    lod.push(2);
+    lod.extend(words(&[2, 6]));
+    for idx in [0u16, 2, 1, 3, 5, 4] {
+        lod.extend(idx.to_le_bytes());
+    }
+
+    // Active bones: all 4
+    lod.extend(words(&[4]));
+    for bi in 0u16..4 {
+        lod.extend(bi.to_le_bytes());
+    }
+
+    // 2 Chunks with distinct bone maps!
+    // Chunk 0: first=0, 3 verts, bone_map = [2 (ToyBarrel), 0 (ToyRoot)]
+    // Chunk 1: first=3, 3 verts, bone_map = [3 (ToyStock), 1 (ToyBody)]
+    lod.extend(words(&[2]));
+    // Chunk 0
+    lod.extend(words(&[0, 0, 0, 2]));
+    for bm in [2u16, 0] {
+        lod.extend(bm.to_le_bytes());
+    }
+    lod.extend(words(&[1, 2, 2])); // rigid=1, soft=2, max_influences=2
+    // Chunk 1
+    lod.extend(words(&[3, 0, 0, 2]));
+    for bm in [3u16, 1] {
+        lod.extend(bm.to_le_bytes());
+    }
+    lod.extend(words(&[0, 3, 2])); // rigid=0, soft=3, max_influences=2
+
+    // Unidentified word, vertex count = 6, required bones = [0, 1, 2, 3].
+    lod.extend(words(&[0, 6, 4]));
+    lod.extend([0u8, 1, 2, 3]);
+
+    // Empty bulk block pointing to its own position.
+    lod.extend(words(&[0, 0, 0]));
+    let here = (lod_at + lod.len() + 4) as u32;
+    lod.extend(words(&[here]));
+
+    // Vertex buffer: 1 UV set, stride 32, 6 vertices.
+    lod.extend(words(&[1, 1, 0, 1]));
+    for f in [1.0f32, 1.0, 1.0, 0.0, 0.0, 0.0] {
+        lod.extend(f.to_le_bytes());
+    }
+    lod.extend(words(&[32, 6]));
+
+    let packed_normal = if zero_normals {
+        [128u8, 128, 128, 128, 128, 128, 128, 255]
+    } else {
+        [255u8, 128, 128, 128, 128, 128, 255, 255] // X=+1, Z=+1
+    };
+    let verts: [([f32; 3], [u8; 4], [u8; 4], [u16; 2]); 6] = [
+        // Chunk 0 (bone_map [2, 0]): local 0 -> skel 2, local 1 -> skel 0
+        ([0.0, 0.0, 0.0], [0, 1, 0, 0], [153, 102, 0, 0], [0x0000, 0x0000]), // 0.6 / 0.4, uv (0, 0)
+        ([10.0, 0.0, 0.0], [0, 0, 0, 0], [255, 0, 0, 0], [0x3C00, 0x3800]),  // 1.0 on skel 2, uv (1.0, 0.5)
+        ([0.0, 10.0, 0.0], [1, 0, 0, 0], [255, 0, 0, 0], [0xBC00, 0x3C00]),  // 1.0 on skel 0, uv (-1.0, 1.0)
+        // Chunk 1 (bone_map [3, 1]): local 0 -> skel 3, local 1 -> skel 1
+        ([20.0, 0.0, 0.0], [0, 1, 0, 0], [51, 204, 0, 0], [0x3800, 0x3800]), // 0.2 on skel 3, 0.8 on skel 1
+        ([30.0, 0.0, 0.0], [1, 0, 0, 0], [255, 0, 0, 0], [0x4000, 0x0000]),  // uv (2.0, 0.0)
+        ([20.0, 10.0, 0.0], [0, 0, 0, 0], [255, 0, 0, 0], [0x0000, 0x4000]), // uv (0.0, 2.0)
+    ];
+    for (pos, bi, bw, uv) in verts {
+        lod.extend(packed_normal);
+        lod.extend(bi);
+        lod.extend(bw);
+        for c in pos {
+            lod.extend(c.to_le_bytes());
+        }
+        lod.extend(uv[0].to_le_bytes());
+        lod.extend(uv[1].to_le_bytes());
+    }
+    lod.extend(0i32.to_le_bytes()); // trailing count = 0
+    payload.extend(lod);
+
+    // Bone-name map + trailer.
+    payload.extend(words(&[bones.len() as u32]));
+    for (i, &n) in bone_names.iter().enumerate() {
+        payload.extend(n.to_le_bytes());
+        payload.extend(0i32.to_le_bytes());
+        payload.extend((i as i32).to_le_bytes());
+    }
+    payload.extend(words(&[0, 0, 0, 2, 0, 0, 4]));
+    for _ in 0..4 {
+        payload.extend(1.0f32.to_le_bytes());
+    }
+
+    let got_ref = b.add_export(skel_cls, "ToyRichMesh", payload);
+    assert_eq!(got_ref, mesh_ref);
+    let pkg = Package::from_decoded(Default::default(), "rich_lod0".into(), b.build()).unwrap();
+    (pkg, mesh_ref)
+}
+
+#[test]
+fn lod0_to_skeletal_mesh_converts_bones_chunks_weights_uvs_materials_and_sockets() {
+    let (pkg, mesh_ref) = rich_lod0_package(false);
+    let native = lod0_to_skeletal_mesh(&pkg, mesh_ref).unwrap();
+
+    // Material paths resolved via package.path_of(mat_ref).
+    assert_eq!(
+        native.material_paths,
+        vec![
+            "ToyMatPkg.Materials.ToyMatA".to_string(),
+            "ToyMatPkg.Materials.ToyMatB".to_string(),
+        ]
+    );
+    assert_eq!(native.mesh.materials, native.material_paths);
+
+    // Reference skeleton: 1:1 bones, unit quaternions matching skeletal::read_psk (no non-root conjugation).
+    assert_eq!(native.mesh.bones.len(), 4);
+    assert_eq!(native.mesh.bones[0].name, "ToyRoot");
+    assert_eq!(native.mesh.bones[0].parent, None);
+    assert!((native.mesh.bones[0].bind.rotation[2] - 0.6).abs() < 1e-6);
+    assert!((native.mesh.bones[0].bind.rotation[3] - (-0.8)).abs() < 1e-6);
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    assert_eq!(native.mesh.bones[1].name, "ToyBody");
+    assert_eq!(native.mesh.bones[1].parent, Some(0));
+    assert_eq!(native.mesh.bones[1].bind.translation, [0.0, 5.0, 0.0]);
+    assert!((native.mesh.bones[1].bind.rotation[2] - s).abs() < 1e-6);
+    assert!((native.mesh.bones[1].bind.rotation[3] - s).abs() < 1e-6);
+
+    // Chunk bone-map remapping + normalized 4-bone weights.
+    // Vertex 0 (chunk 0, bone_map [2, 0]): weights [153, 102] -> 0.6 on bone 2, 0.4 on bone 0.
+    let v0 = &native.mesh.vertices[0];
+    assert_eq!(v0.influences.len(), 2);
+    assert_eq!(v0.influences[0].bone, 2);
+    assert!((v0.influences[0].weight - 0.6).abs() < 1e-6);
+    assert_eq!(v0.influences[1].bone, 0);
+    assert!((v0.influences[1].weight - 0.4).abs() < 1e-6);
+
+    // Vertex 3 (chunk 1, bone_map [3, 1]): weights [51, 204] -> 0.2 on bone 3, 0.8 on bone 1.
+    let v3 = &native.mesh.vertices[3];
+    assert_eq!(v3.influences.len(), 2);
+    assert_eq!(v3.influences[0].bone, 3);
+    assert!((v3.influences[0].weight - 0.2).abs() < 1e-6);
+    assert_eq!(v3.influences[1].bone, 1);
+    assert!((v3.influences[1].weight - 0.8).abs() < 1e-6);
+
+    // Half-float UV set 0 decoding.
+    assert_eq!(native.mesh.vertices[0].uv, [0.0, 0.0]);
+    assert_eq!(native.mesh.vertices[1].uv, [1.0, 0.5]);
+    assert_eq!(native.mesh.vertices[2].uv, [-1.0, 1.0]);
+    assert_eq!(native.mesh.vertices[4].uv, [2.0, 0.0]);
+
+    // Sections and UE3 native triangle winding preserved.
+    assert_eq!(native.mesh.indices, vec![0, 2, 1, 3, 5, 4]);
+    assert_eq!(native.mesh.sections.len(), 2);
+    assert_eq!(native.mesh.sections[0], SkinSection::new(0, 0, 1));
+    assert_eq!(native.mesh.sections[1], SkinSection::new(1, 3, 1));
+
+    // Packed tangent-basis Z normal unpacked & normalized to +Z.
+    assert_eq!(native.normals.len(), 6);
+    for n in &native.normals {
+        assert!(n.iter().all(|c| c.is_finite()));
+        assert!(n[2] > 0.99, "expected +Z normal, got {n:?}");
+    }
+
+    // Sockets decoded (null entry skipped, explicit fields read, omitted fields default to UE3 engine defaults).
+    assert_eq!(native.sockets.len(), 2);
+    let muzzle = native.socket("ToyMuzzleSocket").unwrap();
+    assert_eq!(muzzle.bone_name, "ToyBarrel");
+    assert_eq!(muzzle.relative_location, [12.5, -1.25, 3.0]);
+    assert_eq!(muzzle.relative_rotation, Rotator::new(1024, -16384, 512));
+    assert_eq!(muzzle.relative_scale, [1.0, 2.0, 0.5]);
+
+    let eject = native.socket("toyejectsocket").unwrap();
+    assert_eq!(eject.bone_name, "ToyRoot");
+    assert_eq!(eject.relative_location, [0.0, 0.0, 0.0]);
+    assert_eq!(eject.relative_rotation, Rotator::default());
+    assert_eq!(eject.relative_scale, [1.0, 1.0, 1.0]);
+}
+
+#[test]
+fn lod0_to_skeletal_mesh_computes_ue3_face_normals_when_packed_normal_is_zero() {
+    let (pkg, mesh_ref) = rich_lod0_package(true);
+    let native = lod0_to_skeletal_mesh(&pkg, mesh_ref).unwrap();
+    // Triangle (0, 2, 1) has p0=(0,0,0), p2=(0,10,0), p1=(10,0,0):
+    // e1 = p2 - p0 = (0,10,0), e2 = p1 - p0 = (10,0,0), e1 x e2 = (0,0,-100),
+    // UE3 outward normal = -(e1 x e2) = (0,0,+100) -> normalized (0, 0, 1).
+    for n in &native.normals {
+        assert!(n[0].abs() < 1e-6 && n[1].abs() < 1e-6 && (n[2] - 1.0).abs() < 1e-6, "{n:?}");
+    }
+}
+
+#[test]
+fn lod0_bone_rotation_matches_psk_convention_without_conjugation() {
+    // Compare the exact same 2-bone hierarchy read through skeletal::read_psk (which conjugates non-root ActorX
+    // bones) and lod0_to_skeletal_mesh (which keeps RefBone.rotation unit-normalized directly).
+    let psk = crate::skeletal::tests::quad_psk(&[
+        (1.0, 0, 0),
+        (0.25, 1, 0),
+        (0.75, 1, 1),
+        (1.0, 2, 1),
+        (0.5, 3, 0),
+        (0.5, 3, 1),
+    ]);
+    let from_psk = crate::skeletal::read_psk(&psk).unwrap();
+    let (pkg, mesh_ref) = rich_lod0_package(false);
+    let from_native = lod0_to_skeletal_mesh(&pkg, mesh_ref).unwrap();
+
+    // Bone 0 (root) and bone 1 (child) carry the same logical rotations and translations.
+    for i in 0..2 {
+        assert_eq!(from_native.mesh.bones[i].parent, from_psk.bones[i].parent);
+        assert_eq!(from_native.mesh.bones[i].bind.translation, from_psk.bones[i].bind.translation);
+        for axis in 0..4 {
+            assert!(
+                (from_native.mesh.bones[i].bind.rotation[axis] - from_psk.bones[i].bind.rotation[axis]).abs() < 1e-6,
+                "bone {i} axis {axis}: native {:?} vs psk {:?}",
+                from_native.mesh.bones[i].bind.rotation,
+                from_psk.bones[i].bind.rotation
+            );
+        }
+    }
+}
+
+#[test]
+fn decode_half_handles_zero_subnormals_normals_negatives_and_refuses_inf_nan() {
+    assert_eq!(decode_half(0x0000).unwrap(), 0.0);
+    assert_eq!(decode_half(0x3C00).unwrap(), 1.0);
+    assert_eq!(decode_half(0x3800).unwrap(), 0.5);
+    assert_eq!(decode_half(0xBC00).unwrap(), -1.0);
+    assert_eq!(decode_half(0x7BFF).unwrap(), 65504.0);
+    assert!(decode_half(0x0001).unwrap() > 0.0);
+    assert_eq!(decode_half(0x7C00), Err(AssetError::NonFiniteHalf));
+    assert_eq!(decode_half(0x7E00), Err(AssetError::NonFiniteHalf));
+}
+
+#[test]
+fn lod0_to_skeletal_mesh_refuses_bad_socket_export_and_import_refs() {
+    let mut b = PackageBuilder::new_empty();
+    b.names(["None"]);
+    let sock_cls = b.add_import("Core", "Class", 0, "SkeletalMeshSocket");
+    let other_cls = b.add_import("Core", "Class", 0, "StaticMesh");
+    let ext_sock = b.add_import("Engine", "SkeletalMeshSocket", 0, "ExtSock");
+
+    let mut wrong_class = words(&[0]);
+    wrong_class.extend(b.none());
+    let wrong_ref = b.add_export(other_cls, "Wrong", wrong_class);
+
+    let mut missing_bone = words(&[0]);
+    missing_bone.extend(b.name_tag("SocketName", "Muzzle"));
+    missing_bone.extend(b.none());
+    let missing_bone_ref = b.add_export(sock_cls, "MissingBone", missing_bone);
+
+    let pkg = Package::from_decoded(Default::default(), "socks".into(), b.build()).unwrap();
+    assert!(matches!(
+        read_sockets(&pkg, &[ext_sock], 4, &props::NoArrayTypes),
+        Err(LodCountError::Socket { index, .. }) if index == ext_sock
+    ));
+    assert!(matches!(
+        read_sockets(&pkg, &[wrong_ref], 4, &props::NoArrayTypes),
+        Err(LodCountError::Socket { index, .. }) if index == wrong_ref
+    ));
+    assert!(matches!(
+        read_sockets(&pkg, &[missing_bone_ref], 4, &props::NoArrayTypes),
+        Err(LodCountError::Socket { index, .. }) if index == missing_bone_ref
+    ));
+}
