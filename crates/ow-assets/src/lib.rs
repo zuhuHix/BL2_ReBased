@@ -7,6 +7,7 @@
 pub mod actorx;
 pub mod aim_profiles;
 pub mod animation;
+pub mod bsp;
 pub mod collision;
 pub mod mesh;
 pub mod movement;
