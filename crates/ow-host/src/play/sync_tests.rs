@@ -1108,6 +1108,7 @@ fn non_finite_gameplay_request_is_refused_write_free_and_threaded_link_runs_scri
         interact_pressed: false,
         phaselock_pressed: false,
         fly_active: false,
+        swap_gun: None,
     };
     let reply = gw.step_gameplay(&bad_req);
     assert_eq!(reply.world_frame.ticks, 0, "non-finite input must be refused write-free");
@@ -1470,5 +1471,121 @@ fn respawn_handoff_and_authoritative_teleport_lift_out_of_solid_on_floor_resting
         sim.mover().location[0] > tp_x + 2.0,
         "mover should walk freely after authoritative_teleport lift; start={tp_x}, now={}",
         sim.mover().location[0]
+    );
+}
+
+#[test]
+fn g4_loadout_switching_firing_phaselock_and_script_directives() {
+    use crate::loadout::{GestaltParts, LoadoutSlot, PlayLoadout, WeaponFamily};
+    use crate::sim::LoadoutHudView;
+
+    let make_slot = |title: &str, mfg: &str, fam: WeaponFamily, clip: i32| {
+        let mut ws = WeaponStats::new(25.0, 0.1, Some(1.0), Some(4000.0));
+        ws.clip_size = Some(clip);
+        ws.initial_clip = Some(clip);
+        ws.reload_time = Some(1.2);
+        LoadoutSlot::new(title, mfg, fam, "Rare", 8, ws, GestaltParts::default())
+    };
+
+    let loadout = PlayLoadout::new(vec![
+        make_slot("Test Pistol", "Vladof", WeaponFamily::Pistol, 12),
+        make_slot("Test SMG", "Dahl", WeaponFamily::Smg, 24),
+        make_slot("Test Rifle", "Jakobs", WeaponFamily::AssaultRifle, 16),
+        make_slot("Test Shotgun", "Tediore", WeaponFamily::Shotgun, 6),
+    ]);
+
+    // 1. Extended play script parser supports `slot <1-4>` and `fire`.
+    let parsed = parse_play_script(
+        "\
+        slot 2 0.05 equip smg
+        fire 0.05 shoot smg
+        slot 4 0.05 equip shotgun
+        phaselock 0.05 cast orb
+        ",
+    )
+    .expect("parse extended g4 play script");
+    assert_eq!(parsed.segments.len(), 4);
+    assert_eq!(parsed.actions_for(0).slot_select, Some(2));
+    assert!(parsed.segments[1].fire);
+    assert_eq!(parsed.actions_for(2).slot_select, Some(4));
+    assert!(parsed.actions_for(3).phaselock);
+
+    // 2. Scripted PlayWorld with loadout switches slots, fires (emitting ShotVfxEvent + recoil), and casts Phaselock.
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 90.0], rot_zero()),
+        None,
+        Rc::clone(&stats),
+    )
+    .with_loadout(loadout.clone())
+    .with_play_script(parsed);
+
+    let mut saw_slot_2 = false;
+    let mut saw_shot_vfx = false;
+    let mut saw_feel = false;
+    let mut saw_slot_4 = false;
+    let mut saw_orb = false;
+    let mut last_hud: Option<LoadoutHudView> = None;
+    for _ in 0..40 {
+        let snap = sim.step(&[], FRAME_60).unwrap();
+        if snap.active_weapon_slot == Some(1) {
+            saw_slot_2 = true;
+        }
+        if snap.active_weapon_slot == Some(3) {
+            saw_slot_4 = true;
+        }
+        if !snap.shot_vfx.is_empty() {
+            saw_shot_vfx = true;
+        }
+        if snap.weapon_feel_offset != ([0.0; 3], [0.0; 3]) {
+            saw_feel = true;
+        }
+        if snap.phaselock_orb.is_some() {
+            saw_orb = true;
+        }
+        if snap.loadout_hud.is_some() {
+            last_hud = snap.loadout_hud.clone();
+        }
+        if snap.finished {
+            break;
+        }
+    }
+    assert!(saw_slot_2, "scripted `slot 2` must select index 1");
+    assert!(saw_shot_vfx, "scripted `fire` must emit ShotVfxEvent");
+    assert!(saw_feel, "firing / switching must drive WeaponFeel offset");
+    assert!(saw_slot_4, "scripted `slot 4` must select index 3");
+    assert!(saw_orb, "scripted `phaselock` must spawn PhaselockOrb in Snapshot");
+    let hud_view = last_hud.expect("loadout HUD view");
+    assert_eq!(hud_view.slot_index, 3);
+    assert_eq!(hud_view.slot_count, 4);
+    assert!(hud_view.phaselock_label.contains("ACTIVE"));
+
+    // 3. Interactive InputCollector captures Digit1..Digit4 and mouse wheel scroll through ActionBridge.
+    let bridge = ActionBridge::default();
+    let mut collector = InputCollector::new(true).with_action_bridge(bridge.clone());
+    collector.set_look(true);
+    collector.key(KeyCode::Digit3, true, false, false);
+    let _ = collector.take();
+    let actions = bridge.take();
+    assert_eq!(actions.slot_select, Some(3));
+    assert_eq!(actions.slot_cycle, 0);
+
+    collector.window_event(&winit::event::WindowEvent::MouseWheel {
+        device_id: winit::event::DeviceId::dummy(),
+        delta: winit::event::MouseScrollDelta::LineDelta(0.0, -1.0),
+        phase: winit::event::TouchPhase::Moved,
+    });
+    let _ = collector.take();
+    let wheel_actions = bridge.take();
+    assert_eq!(wheel_actions.slot_cycle, 1);
+
+    // 4. First-person overlay omits the grey placeholder block when 3D viewmodels are active and renders compact HUD.
+    let vp = Mat4::IDENTITY;
+    let rects = overlay::rects_first_person(1280, 720, None, None, Some(&hud_view), true, false, &vp);
+    assert!(rects.len() > 20, "compact HUD text + crosshair should emit rects, got {}", rects.len());
+    assert!(
+        !rects.iter().any(|r| r.srgb == [70, 72, 76, 255]),
+        "grey placeholder gun body must be omitted when 3D viewmodels are active"
     );
 }

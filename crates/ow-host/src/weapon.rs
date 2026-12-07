@@ -281,87 +281,111 @@ fn read_optional_bool_lenient(space: &ObjectSpace, object: ObjRef, name: &str) -
     }
 }
 
+/// Reusable offline weapon stat evaluator sharing a single `DefStore`, `Vm`, and `ow_world::World` across multiple
+/// [`WeaponSpec`] evaluations (eliminates repeated package-index scans when rolling a multi-slot starter loadout).
+pub struct WeaponEvaluator {
+    sys: Rc<AttributeSystem>,
+    world: World,
+    notified: Rc<RefCell<Vec<PropId>>>,
+}
+
+impl WeaponEvaluator {
+    /// Opens one `DefStore`, `Vm`, and `World` for evaluating weapons against `cooked`.
+    pub fn open(cooked: &Path) -> Result<Self, ItemError> {
+        let defs = DefStore::open(cooked.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off)?;
+        let sys = Rc::new(AttributeSystem::standard()?);
+        let world_error = |e: String| ItemError::BadData(format!("the world for the weapon: {e}"));
+        let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::clone(&sys), ParityMode::Off);
+        ow_vm::natives_core::register(&mut vm).map_err(|e| world_error(e.to_string()))?;
+        // The weapon's change notifications: recorded, not applied (module documentation).
+        let notified: Rc<RefCell<Vec<PropId>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&notified);
+        vm.register_attribute_notify(
+            WEAPON_CLASS,
+            Rc::new(move |_vm, _owner, prop, _forms| {
+                record_notification(&sink, prop);
+                Ok(())
+            }),
+        )
+        .map_err(|e| world_error(e.to_string()))?;
+        let world =
+            World::new(vm, BalanceState::new(snapshot(1)?), &[]).map_err(|e| world_error(e.to_string()))?;
+        Ok(Self { sys, world, notified })
+    }
+
+    /// Evaluates `spec` using the shared `DefStore` and `World`.
+    pub fn evaluate(&mut self, spec: &WeaponSpec) -> Result<WeaponStats, ItemError> {
+        let data = definition_data(spec)?;
+        *self.world.balance().borrow_mut() = BalanceState::new(snapshot(spec.level)?);
+        self.notified.borrow_mut().clear();
+        let (object, damage, interval, projectiles) = {
+            let mut cx = EvalCx::new(&mut self.world.vm);
+            let instance = instantiate_stats(&data, spec.level, &self.sys, &mut cx, &DetMap::new())?;
+            let o = instance.object;
+            (
+                o,
+                instance_stat(o, "WeaponDamage", &self.sys, &mut cx)?,
+                instance_stat(o, "WeaponFireInterval", &self.sys, &mut cx)?,
+                instance_stat(o, "WeaponProjectilesPerShot", &self.sys, &mut cx)?,
+            )
+        };
+        let unresolved = |what: &'static str| {
+            ItemError::from(NotYet::not_read(format!("the weapon's {what} (its attribute did not resolve)"), RECORD))
+        };
+        let damage = damage.filter(|d| d.is_finite()).ok_or_else(|| unresolved("WeaponDamage"))?;
+        let interval =
+            interval.filter(|i| i.is_finite() && *i > 0.0).ok_or_else(|| unresolved("WeaponFireInterval"))?;
+        let space = self.world.vm.parts().space;
+        let range = read_optional_finite_float_lenient(space, object, "WeaponRange").filter(|r| *r > 0.0);
+        let disable_spread = read_optional_bool_lenient(space, object, "bDisableWeaponSpread").unwrap_or(false);
+        let spread_degrees = if disable_spread {
+            0.0
+        } else {
+            read_optional_finite_float_lenient(space, object, "Spread").filter(|s| *s >= 0.0).unwrap_or(0.0)
+        };
+        let automatic_burst_count = read_optional_int_lenient(space, object, "AutomaticBurstCount")
+            .filter(|c| *c >= 0)
+            .unwrap_or(0);
+        let burst_interval = read_optional_finite_float_lenient(space, object, "BurstInterval")
+            .filter(|b| *b >= 0.0)
+            .unwrap_or(0.0);
+        let clip_size = read_optional_int_lenient(space, object, "ClipSize").filter(|c| *c > 0);
+        let shot_cost = read_optional_int_lenient(space, object, "ShotCost").unwrap_or(1);
+        let reload_time = read_optional_finite_float_lenient(space, object, "ReloadTime").filter(|t| *t > 0.0);
+        let notifications_not_applied = self
+            .notified
+            .borrow()
+            .iter()
+            .map(|p| {
+                space
+                    .classes
+                    .decl(*p)
+                    .map_or_else(|| format!("{p:?}"), |d| space.names.text(d.name).into_owned())
+            })
+            .collect();
+        Ok(WeaponStats {
+            damage,
+            fire_interval: interval,
+            projectiles,
+            range,
+            notifications_not_applied,
+            automatic_burst_count,
+            burst_interval,
+            spread_degrees,
+            clip_size,
+            shot_cost,
+            reload_time,
+            reload_complete_percent: DEFAULT_RELOAD_COMPLETE_PERCENT,
+            initial_clip: clip_size,
+            initial_total_ammo: None,
+            weapon_object: None,
+        })
+    }
+}
+
 /// Evaluates `spec` against the install at `cooked` (module documentation).
 pub fn evaluate(cooked: &Path, spec: &WeaponSpec) -> Result<WeaponStats, ItemError> {
-    let data = definition_data(spec)?;
-    let defs = DefStore::open(cooked.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off)?;
-    let sys = Rc::new(AttributeSystem::standard()?);
-    let world_error = |e: String| ItemError::BadData(format!("the world for the weapon: {e}"));
-    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::clone(&sys), ParityMode::Off);
-    ow_vm::natives_core::register(&mut vm).map_err(|e| world_error(e.to_string()))?;
-    // The weapon's change notifications: recorded, not applied (module documentation).
-    let notified: Rc<RefCell<Vec<PropId>>> = Rc::new(RefCell::new(Vec::new()));
-    let sink = Rc::clone(&notified);
-    vm.register_attribute_notify(
-        WEAPON_CLASS,
-        Rc::new(move |_vm, _owner, prop, _forms| {
-            record_notification(&sink, prop);
-            Ok(())
-        }),
-    )
-    .map_err(|e| world_error(e.to_string()))?;
-    let mut world =
-        World::new(vm, BalanceState::new(snapshot(spec.level)?), &[]).map_err(|e| world_error(e.to_string()))?;
-    let (object, damage, interval, projectiles) = {
-        let mut cx = EvalCx::new(&mut world.vm);
-        let instance = instantiate_stats(&data, spec.level, &sys, &mut cx, &DetMap::new())?;
-        let o = instance.object;
-        (
-            o,
-            instance_stat(o, "WeaponDamage", &sys, &mut cx)?,
-            instance_stat(o, "WeaponFireInterval", &sys, &mut cx)?,
-            instance_stat(o, "WeaponProjectilesPerShot", &sys, &mut cx)?,
-        )
-    };
-    let unresolved = |what: &'static str| {
-        ItemError::from(NotYet::not_read(format!("the weapon's {what} (its attribute did not resolve)"), RECORD))
-    };
-    let damage = damage.filter(|d| d.is_finite()).ok_or_else(|| unresolved("WeaponDamage"))?;
-    let interval = interval.filter(|i| i.is_finite() && *i > 0.0).ok_or_else(|| unresolved("WeaponFireInterval"))?;
-    let space = world.vm.parts().space;
-    let range = read_optional_finite_float_lenient(space, object, "WeaponRange").filter(|r| *r > 0.0);
-    let disable_spread = read_optional_bool_lenient(space, object, "bDisableWeaponSpread").unwrap_or(false);
-    let spread_degrees = if disable_spread {
-        0.0
-    } else {
-        read_optional_finite_float_lenient(space, object, "Spread").filter(|s| *s >= 0.0).unwrap_or(0.0)
-    };
-    let automatic_burst_count = read_optional_int_lenient(space, object, "AutomaticBurstCount")
-        .filter(|c| *c >= 0)
-        .unwrap_or(0);
-    let burst_interval = read_optional_finite_float_lenient(space, object, "BurstInterval")
-        .filter(|b| *b >= 0.0)
-        .unwrap_or(0.0);
-    let clip_size = read_optional_int_lenient(space, object, "ClipSize").filter(|c| *c > 0);
-    let shot_cost = read_optional_int_lenient(space, object, "ShotCost").unwrap_or(1);
-    let reload_time = read_optional_finite_float_lenient(space, object, "ReloadTime").filter(|t| *t > 0.0);
-    let notifications_not_applied = notified
-        .borrow()
-        .iter()
-        .map(|p| {
-            space
-                .classes
-                .decl(*p)
-                .map_or_else(|| format!("{p:?}"), |d| space.names.text(d.name).into_owned())
-        })
-        .collect();
-    Ok(WeaponStats {
-        damage,
-        fire_interval: interval,
-        projectiles,
-        range,
-        notifications_not_applied,
-        automatic_burst_count,
-        burst_interval,
-        spread_degrees,
-        clip_size,
-        shot_cost,
-        reload_time,
-        reload_complete_percent: DEFAULT_RELOAD_COMPLETE_PERCENT,
-        initial_clip: clip_size,
-        initial_total_ammo: None,
-        weapon_object: None,
-    })
+    WeaponEvaluator::open(cooked)?.evaluate(spec)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1315,6 +1339,14 @@ impl Gun {
 
     pub fn ammo(&self) -> Option<AmmoState> {
         self.ammo
+    }
+
+    /// Updates the current magazine count in place (clamped to `0..=clip_size`), used to keep inactive loadout slots
+    /// synchronized with `GameplayWorld`'s live ammo tracking when switching weapons (lane G4).
+    pub fn sync_ammo_in_clip(&mut self, in_clip: i32) {
+        if let Some(ammo) = self.ammo.as_mut() {
+            ammo.in_clip = in_clip.clamp(0, ammo.clip_size);
+        }
     }
 
     pub fn reload_state(&self) -> Option<ReloadState> {

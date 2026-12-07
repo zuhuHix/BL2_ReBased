@@ -21,6 +21,8 @@ use ow_ui::movie::AsValue;
 use crate::anim::arms::ArmsAction;
 use crate::anim::pawns::WorldPawnSnapshot;
 use crate::down::DownPhase;
+use crate::loadout::WeaponFamily;
+use crate::vfx::PhaselockOrb;
 
 /// What the host tells the simulation, in the order it happened since the last step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +39,7 @@ pub enum HostCommand {
     PlayActions(PlayActions),
 }
 
-/// One-shot Wave-2 gameplay action presses gathered since the last step (lane H-PLAY-SYNC).
+/// One-shot Wave-2 gameplay action presses gathered since the last step (lane H-PLAY-SYNC, extended by G4).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PlayActions {
@@ -47,17 +49,21 @@ pub struct PlayActions {
     pub reload: bool,
     /// Action skill / Phaselock (`F`) was pressed since the last step.
     pub phaselock: bool,
+    /// Direct 1-based weapon slot selection (`1`..=`4`) pressed since the last step (lane G4).
+    pub slot_select: Option<u8>,
+    /// Relative weapon slot cycle delta from mouse wheel since the last step (lane G4).
+    pub slot_cycle: i32,
 }
 
 impl PlayActions {
-    /// Constructs a [`PlayActions`] message with all three action flags.
+    /// Constructs a [`PlayActions`] message with the three Wave-2 action flags (`slot_select: None`, `slot_cycle: 0`).
     pub const fn new(interact: bool, reload: bool, phaselock: bool) -> Self {
-        Self { interact, reload, phaselock }
+        Self { interact, reload, phaselock, slot_select: None, slot_cycle: 0 }
     }
 
-    /// True when any action press is set.
+    /// True when any action press or weapon-slot change is set.
     pub const fn any(&self) -> bool {
-        self.interact || self.reload || self.phaselock
+        self.interact || self.reload || self.phaselock || self.slot_select.is_some() || self.slot_cycle != 0
     }
 }
 
@@ -135,6 +141,50 @@ pub struct Snapshot {
     /// Non-fatal gameplay stops (`NotYet` refusals or subsystem errors) observed on this frame without swallowing
     /// (lane H-PLAY-SYNC).
     pub diagnostics: Vec<GameplayStop>,
+    /// Currently equipped 0-based weapon slot index when Maya's 4-slot loadout is active (lane G4; UNVERIFIED).
+    pub active_weapon_slot: Option<usize>,
+    /// Camera-space first-person weapon/arms feel offset `(pos_uu, [pitch, yaw, roll]_rad)` from `WeaponFeel`
+    /// (lane G4; UNVERIFIED).
+    pub weapon_feel_offset: ([f32; 3], [f32; 3]),
+    /// Newly fired projectile/pellet VFX endpoints from this frame's steps (lane G4; UNVERIFIED).
+    pub shot_vfx: Vec<ShotVfxEvent>,
+    /// Active 3D Phaselock orb for `VfxState::set_phaselock_orb` (lane G4; UNVERIFIED).
+    pub phaselock_orb: Option<PhaselockOrb>,
+    /// Compact active weapon + Phaselock HUD summary for first-person rendering (lane G4; UNVERIFIED).
+    pub loadout_hud: Option<LoadoutHudView>,
+}
+
+/// One newly fired pellet's world endpoint and optional hit normal for spawning muzzle flash, tracer, and impact
+/// spark 3D VFX in `PlayDrawer` (lane G4; **UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShotVfxEvent {
+    /// World-space end point of the bullet ray (hit point or max-range point, uu).
+    pub end_point: [f32; 3],
+    /// World-space surface normal if the pellet struck geometry or a pawn.
+    pub hit_normal: Option<[f32; 3]>,
+    /// Active weapon family (scales muzzle flash intensity/size).
+    pub weapon_family: WeaponFamily,
+    /// True on the first pellet of a trigger pull so multi-pellet shotguns spawn one muzzle flash + N tracers.
+    pub primary_pellet: bool,
+}
+
+/// Compact first-person weapon loadout + Phaselock HUD data sent over the `Send` snapshot boundary (lane G4;
+/// **UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadoutHudView {
+    pub slot_index: usize,
+    pub slot_count: usize,
+    pub title: String,
+    pub manufacturer: String,
+    pub weapon_type: String,
+    pub rarity_name: String,
+    pub rarity_color: [f32; 3],
+    pub ammo_in_clip: Option<i32>,
+    pub ammo_clip_size: Option<i32>,
+    pub reloading: bool,
+    pub phaselock_label: String,
 }
 
 /// Active Phaselock status surfaced on [`HudSnapshot`] (lane H-PLAY-SYNC, UNVERIFIED in game).
@@ -285,6 +335,11 @@ impl Simulation for StubWorld {
             hud: None,
             ui: None,
             diagnostics: Vec::new(),
+            active_weapon_slot: None,
+            weapon_feel_offset: ([0.0; 3], [0.0; 3]),
+            shot_vfx: Vec::new(),
+            phaselock_orb: None,
+            loadout_hud: None,
         })
     }
 }
@@ -298,6 +353,8 @@ const _: fn() = || {
     is_send::<HudSnapshot>();
     is_send::<UiSnapshot>();
     is_send::<GameplayStop>();
+    is_send::<ShotVfxEvent>();
+    is_send::<LoadoutHudView>();
     is_send::<SimError>();
 };
 

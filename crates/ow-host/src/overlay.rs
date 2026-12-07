@@ -14,12 +14,14 @@ use ow_core::num::pow_f64;
 
 use crate::down::DownPhase;
 use crate::frame::Mat4;
-use crate::sim::{HudSnapshot, ShotView};
+use crate::sim::{HudSnapshot, LoadoutHudView, ShotView};
 
 /// How long the impact marker stays, simulation steps (2 s at 1/60 s).
 pub const MARKER_STEPS: u64 = 120;
-/// How many rectangles one frame may draw.
+/// Legacy cap for basic debug rects (kept for existing callers/tests).
 pub const MAX_RECTS: usize = 24;
+/// GPU vertex buffer capacity in rectangles, large enough for compact 5x7 bitmap HUD text (`rects_first_person`).
+const GPU_MAX_RECTS: usize = 4096;
 
 /// A filled rectangle: pixels `x0..x1` by `y0..y1` (top left origin) in an sRGB colour.
 #[non_exhaustive]
@@ -49,6 +51,259 @@ const HEALTH_FILL: [u8; 4] = [208, 46, 46, 255];
 const SHIELD_FILL: [u8; 4] = [56, 166, 232, 255];
 const FFYL_FILL: [u8; 4] = [235, 160, 36, 255];
 const PROMPT_FILL: [u8; 4] = [235, 224, 120, 255];
+const HUD_PANEL_BG: [u8; 4] = [14, 18, 24, 210];
+const HUD_BORDER: [u8; 4] = [68, 78, 92, 220];
+const HUD_TEXT_MAIN: [u8; 4] = [242, 244, 248, 255];
+const HUD_TEXT_SUB: [u8; 4] = [196, 206, 218, 255];
+const HUD_PHASELOCK_READY: [u8; 4] = [198, 128, 255, 255];
+const HUD_PHASELOCK_ACTIVE: [u8; 4] = [238, 120, 255, 255];
+const HUD_PHASELOCK_CD: [u8; 4] = [165, 170, 184, 255];
+
+fn linear_channel_to_srgb_u8(linear: f32) -> u8 {
+    if !linear.is_finite() || linear <= 0.0 {
+        return 0;
+    }
+    let c = f64::from(linear.clamp(0.0, 1.0));
+    let s = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * pow_f64(c, 1.0 / 2.4) - 0.055
+    };
+    (s.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8
+}
+
+/// Compact 5x7 ASCII bitmap glyph rows (bit 4 = leftmost pixel, bit 0 = rightmost pixel).
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '0' => [0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
+        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '\'' => [0b00100, 0b00100, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
+        _ => [0; 7],
+    }
+}
+
+/// Emits horizontal run-merged pixel rectangles for `text` in a 5x7 bitmap font (`scale` px per pixel) so strings
+/// stay compact inside `GPU_MAX_RECTS`.
+fn push_bitmap_text(out: &mut Vec<Rect>, x0: f32, y0: f32, scale: f32, text: &str, color: [u8; 4]) {
+    let mut cursor_x = x0;
+    let advance = 6.0 * scale;
+    for ch in text.chars() {
+        let rows = glyph_5x7(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            let py0 = y0 + (ry as f32) * scale;
+            let py1 = py0 + scale;
+            let mut col = 0u8;
+            while col < 5 {
+                let mask = 1u8 << (4 - col);
+                if (bits & mask) != 0 {
+                    let start = col;
+                    while col < 5 && (bits & (1u8 << (4 - col))) != 0 {
+                        col += 1;
+                    }
+                    out.push(Rect::new(
+                        cursor_x + f32::from(start) * scale,
+                        py0,
+                        cursor_x + f32::from(col) * scale,
+                        py1,
+                        color,
+                    ));
+                } else {
+                    col += 1;
+                }
+            }
+        }
+        cursor_x += advance;
+    }
+}
+
+/// First-person play HUD rectangles (lane G4; **UNVERIFIED** host HUD):
+/// - Subtle center crosshair (and impact marker when recent).
+/// - Omits the legacy grey placeholder gun rectangle and 2D flash box whenever `has_3d_viewmodel` is true.
+/// - Includes bottom-left health/shield/FFYL bars from `hud` when `include_status_bars` is true.
+/// - Includes a compact bottom-right weapon loadout + ammo + Phaselock indicator panel when `loadout_hud` is present.
+pub fn rects_first_person(
+    width: u32,
+    height: u32,
+    shot: Option<&ShotView>,
+    hud: Option<&HudSnapshot>,
+    loadout_hud: Option<&LoadoutHudView>,
+    has_3d_viewmodel: bool,
+    include_status_bars: bool,
+    view_proj: &Mat4,
+) -> Vec<Rect> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    if !has_3d_viewmodel && loadout_hud.is_none() {
+        return if include_status_bars {
+            rects_with_hud(width, height, shot, hud, view_proj)
+        } else {
+            rects(width, height, shot, view_proj)
+        };
+    }
+
+    let (w, h) = (width as f32, height as f32);
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let mut out = vec![
+        // Subtle crisp center crosshair (4 ticks).
+        Rect::new(cx - 8.0, cy - 1.0, cx - 3.0, cy + 1.0, WHITE),
+        Rect::new(cx + 3.0, cy - 1.0, cx + 8.0, cy + 1.0, WHITE),
+        Rect::new(cx - 1.0, cy - 8.0, cx + 1.0, cy - 3.0, WHITE),
+        Rect::new(cx - 1.0, cy + 3.0, cx + 1.0, cy + 8.0, WHITE),
+    ];
+
+    if !has_3d_viewmodel {
+        out.push(Rect::new(0.62 * w, 0.80 * h, 0.82 * w, h, BODY));
+        out.push(Rect::new(0.58 * w, 0.76 * h, 0.66 * w, 0.82 * h, BARREL));
+        if shot.is_some_and(|s| s.this_frame) {
+            out.push(Rect::new(0.555 * w, 0.725 * h, 0.595 * w, 0.775 * h, FLASH));
+        }
+    }
+
+    if include_status_bars
+        && let Some(hud) = hud
+    {
+        let bar_w = (w * 0.18).clamp(80.0, 240.0);
+        let x0 = (w * 0.03).clamp(12.0, 48.0);
+        let mut y = h - (h * 0.05).clamp(20.0, 48.0);
+        if let (Some(hp), Some(max_hp)) = (hud.health, hud.max_health)
+            && hp.is_finite()
+            && max_hp.is_finite()
+            && max_hp > 0.0
+        {
+            let frac = (hp / max_hp).clamp(0.0, 1.0);
+            out.push(Rect::new(x0, y - 10.0, x0 + bar_w, y, BAR_BG));
+            if frac > 0.0 {
+                out.push(Rect::new(x0, y - 10.0, x0 + bar_w * frac, y, HEALTH_FILL));
+            }
+            y -= 14.0;
+        }
+        if let (Some(sh), Some(max_sh)) = (hud.shield, hud.max_shield)
+            && sh.is_finite()
+            && max_sh.is_finite()
+            && max_sh > 0.0
+        {
+            let frac = (sh / max_sh).clamp(0.0, 1.0);
+            out.push(Rect::new(x0, y - 8.0, x0 + bar_w, y, BAR_BG));
+            if frac > 0.0 {
+                out.push(Rect::new(x0, y - 8.0, x0 + bar_w * frac, y, SHIELD_FILL));
+            }
+            y -= 12.0;
+        }
+        if matches!(hud.down_phase, DownPhase::Downed | DownPhase::BleedingOut | DownPhase::Respawning) {
+            out.push(Rect::new(x0, y - 8.0, x0 + bar_w, y, FFYL_FILL));
+        }
+        if hud.target_prompt.is_some() {
+            let py = h * 0.62;
+            out.push(Rect::new(cx - 24.0, py - 3.0, cx + 24.0, py + 3.0, PROMPT_FILL));
+        }
+    }
+
+    if let Some(lh) = loadout_hud {
+        let scale = if width >= 1100 { 2.0 } else { 1.5 };
+        let line1 = format!(
+            "[{}/{}] {} ({} {})",
+            lh.slot_index + 1,
+            lh.slot_count.max(1),
+            lh.title,
+            lh.manufacturer,
+            lh.weapon_type,
+        );
+        let ammo_str = match (lh.ammo_in_clip, lh.ammo_clip_size) {
+            (Some(cur), Some(cap)) if lh.reloading => format!("RELOAD {cur}/{cap}"),
+            (Some(cur), Some(cap)) => format!("{cur}/{cap}"),
+            _ => "--/--".to_string(),
+        };
+        let line2_ammo = format!("{ammo_str} | ");
+        let line2_pl = format!("F: {}", lh.phaselock_label);
+        let chars_w = line1.chars().count().max(line2_ammo.chars().count() + line2_pl.chars().count()) as f32;
+        let pad_x = 12.0;
+        let pad_y = 9.0;
+        let line_h = 7.0 * scale;
+        let line_gap = 6.0;
+        let panel_w = (chars_w * 6.0 * scale + pad_x * 2.0 + 8.0).min(w * 0.62);
+        let panel_h = pad_y * 2.0 + line_h * 2.0 + line_gap;
+        let margin = (w * 0.02).clamp(12.0, 28.0);
+        let px1 = w - margin;
+        let px0 = (px1 - panel_w).max(margin);
+        let py1 = h - margin;
+        let py0 = (py1 - panel_h).max(margin);
+
+        let rarity_srgb = [
+            linear_channel_to_srgb_u8(lh.rarity_color[0]),
+            linear_channel_to_srgb_u8(lh.rarity_color[1]),
+            linear_channel_to_srgb_u8(lh.rarity_color[2]),
+            255,
+        ];
+        // Panel backdrop, top hairline border, and rarity left accent bar.
+        out.push(Rect::new(px0, py0, px1, py1, HUD_PANEL_BG));
+        out.push(Rect::new(px0, py0, px1, py0 + 1.0, HUD_BORDER));
+        out.push(Rect::new(px0, py0, px0 + 4.0, py1, rarity_srgb));
+
+        let tx = px0 + 4.0 + pad_x * 0.75;
+        let ty1 = py0 + pad_y;
+        let ty2 = ty1 + line_h + line_gap;
+        push_bitmap_text(&mut out, tx, ty1, scale, &line1, HUD_TEXT_MAIN);
+        push_bitmap_text(&mut out, tx, ty2, scale, &line2_ammo, HUD_TEXT_SUB);
+        let pl_x = tx + (line2_ammo.chars().count() as f32) * 6.0 * scale;
+        let pl_color = if lh.phaselock_label.contains("ACTIVE") {
+            HUD_PHASELOCK_ACTIVE
+        } else if lh.phaselock_label.contains("CD") {
+            HUD_PHASELOCK_CD
+        } else {
+            HUD_PHASELOCK_READY
+        };
+        push_bitmap_text(&mut out, pl_x, ty2, scale, &line2_pl, pl_color);
+    }
+
+    out
+}
 
 /// [`rects`] plus placeholder bottom-left health/shield/FFYL/prompt status bars when `hud` is present
 /// (host stand-in debug overlay, UNVERIFIED as the game's HUD).
@@ -159,7 +414,17 @@ pub fn paint(rgba: &mut [u8], width: u32, height: u32, rects: &[Rect]) {
         for y in y0..y1 {
             for x in x0..x1 {
                 let i = (y * w + x) * 4;
-                rgba[i..i + 4].copy_from_slice(&r.srgb);
+                if r.srgb[3] == 255 {
+                    rgba[i..i + 4].copy_from_slice(&r.srgb);
+                } else {
+                    let a = u16::from(r.srgb[3]);
+                    let inv = 255u16 - a;
+                    for c in 0..3 {
+                        let blended = (u16::from(r.srgb[c]) * a + u16::from(rgba[i + c]) * inv + 127) / 255;
+                        rgba[i + c] = blended as u8;
+                    }
+                    rgba[i + 3] = 255;
+                }
             }
         }
     }
@@ -223,7 +488,7 @@ impl Overlay {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: Some(wgpu::BlendState::REPLACE),
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -232,7 +497,7 @@ impl Overlay {
         });
         let vertices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("overlay vertices"),
-            size: (MAX_RECTS as u64) * 6 * VERTEX,
+            size: (GPU_MAX_RECTS as u64) * 6 * VERTEX,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -252,13 +517,18 @@ impl Overlay {
         if size.0 == 0 || size.1 == 0 || rects.is_empty() {
             return;
         }
-        let mut bytes = Vec::with_capacity(rects.len().min(MAX_RECTS) * 6 * VERTEX as usize);
-        for r in rects.iter().take(MAX_RECTS) {
-            let colour = r.srgb.map(|b| if self.srgb_target { linear(b) } else { f32::from(b) / 255.0 });
+        let mut bytes = Vec::with_capacity(rects.len().min(GPU_MAX_RECTS) * 6 * VERTEX as usize);
+        for r in rects.iter().take(GPU_MAX_RECTS) {
+            let colour = [
+                if self.srgb_target { linear(r.srgb[0]) } else { f32::from(r.srgb[0]) / 255.0 },
+                if self.srgb_target { linear(r.srgb[1]) } else { f32::from(r.srgb[1]) / 255.0 },
+                if self.srgb_target { linear(r.srgb[2]) } else { f32::from(r.srgb[2]) / 255.0 },
+                f32::from(r.srgb[3]) / 255.0,
+            ];
             let (x0, x1) = (r.x0 / w * 2.0 - 1.0, r.x1 / w * 2.0 - 1.0);
             let (y0, y1) = (1.0 - r.y0 / h * 2.0, 1.0 - r.y1 / h * 2.0);
             for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)] {
-                for v in [x, y, colour[0], colour[1], colour[2], 1.0] {
+                for v in [x, y, colour[0], colour[1], colour[2], colour[3]] {
                     bytes.extend_from_slice(&v.to_le_bytes());
                 }
             }

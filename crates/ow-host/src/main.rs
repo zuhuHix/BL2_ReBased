@@ -534,46 +534,113 @@ fn play(
         }
     };
     print!("{spawn_text}");
-    // The held weapon (lane H4-WEAPON): the file's, evaluated through ow-items, or the equipped one (NotYet).
-    let weapon_override = weapon.is_some();
-    let stats = match weapon {
-        Some(path) => {
-            let spec = match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| ow_host::weapon::parse_spec(&t)) {
-                Ok(spec) => spec,
-                Err(e) => {
-                    eprintln!("ow-host: the weapon file {}: {e}", path.display());
-                    return ExitCode::from(2);
+    // The held weapon / Maya's 4-slot rolled loadout (lanes H4-WEAPON, G3, G4).
+    let parsed_weapon_spec = match weapon {
+        Some(path) => match std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| ow_host::weapon::parse_spec(&t))
+        {
+            Ok(spec) => Some(spec),
+            Err(e) => {
+                eprintln!("ow-host: the weapon file {}: {e}", path.display());
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let (play_loadout, gun, weapon_override) = if window.is_some() {
+        let roll_started = Instant::now();
+        let (rolled_loadout, roll_report) = ow_host::loadout::roll_starter_loadout_with_report(
+            &install.cooked,
+            &ow_host::loadout::LoadoutConfig::default(),
+            parsed_weapon_spec.as_ref(),
+        );
+        if !rolled_loadout.is_empty() {
+            println!(
+                "loadout: rolled {} starter weapons in {} ms (seed 0x{:x}, level {})",
+                rolled_loadout.len(),
+                millis(roll_started.elapsed()),
+                ow_host::loadout::DEFAULT_LOADOUT_SEED,
+                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+            );
+            for (i, slot) in rolled_loadout.slots.iter().enumerate() {
+                let stats_desc = match slot.gun.stats() {
+                    Ok(ws) => format!(
+                        "dmg {}, rate {} s, clip {}",
+                        ow_core::fmt::fmt_f(ws.damage, 1),
+                        ow_core::fmt::fmt_f(ws.fire_interval, 3),
+                        ws.clip_size.map_or_else(|| "--".to_string(), |c| c.to_string()),
+                    ),
+                    Err(e) => format!("stats: {e}"),
+                };
+                println!(
+                    "  [{}] {} ({} {}, {}, {stats_desc})",
+                    i + 1,
+                    slot.formatted_title(),
+                    slot.manufacturer,
+                    slot.weapon_type.label(),
+                    slot.rarity_name,
+                );
+            }
+            let initial_gun = rolled_loadout
+                .active_slot()
+                .map(|s| s.gun.clone())
+                .unwrap_or_else(|| ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())));
+            (Some(rolled_loadout), initial_gun, true)
+        } else {
+            for diag in &roll_report {
+                println!("loadout: {diag}");
+            }
+            let fallback_gun = match parsed_weapon_spec.as_ref() {
+                Some(spec) => match ow_host::weapon::evaluate(&install.cooked, spec) {
+                    Ok(stats) => ow_host::weapon::Gun::new(Ok(stats)),
+                    Err(e) => {
+                        eprintln!("ow-host: the weapon {}: {e}", spec.definition);
+                        return ExitCode::from(1);
+                    }
+                },
+                None => {
+                    let not_yet = ow_host::weapon::equipped_weapon();
+                    println!("weapon: {not_yet}");
+                    ow_host::weapon::Gun::new(Err(not_yet))
                 }
             };
-            let started = Instant::now();
-            match ow_host::weapon::evaluate(&install.cooked, &spec) {
-                Ok(stats) => {
-                    println!(
-                        "weapon {} (level {}): damage {}, fire interval {} s, projectiles {}, range {}; {} (evaluated in {} ms)",
-                        spec.definition,
-                        spec.level,
-                        ow_core::fmt::fmt_f(stats.damage, 2),
-                        ow_core::fmt::fmt_f(stats.fire_interval, 4),
-                        stats.projectiles.map_or_else(|| "unresolved".to_string(), |p| ow_core::fmt::fmt_f(p, 0)),
-                        stats.range.map_or_else(|| "none".to_string(), |r| format!("{} uu", ow_core::fmt::fmt_f(r, 0))),
-                        stats.notifications_text(),
-                        millis(started.elapsed())
-                    );
-                    Ok(stats)
-                }
-                Err(e) => {
-                    eprintln!("ow-host: the weapon {}: {e}", spec.definition);
-                    return ExitCode::from(1);
+            (None, fallback_gun, parsed_weapon_spec.is_some())
+        }
+    } else {
+        let weapon_override = parsed_weapon_spec.is_some();
+        let stats = match parsed_weapon_spec.as_ref() {
+            Some(spec) => {
+                let started = Instant::now();
+                match ow_host::weapon::evaluate(&install.cooked, spec) {
+                    Ok(stats) => {
+                        println!(
+                            "weapon {} (level {}): damage {}, fire interval {} s, projectiles {}, range {}; {} (evaluated in {} ms)",
+                            spec.definition,
+                            spec.level,
+                            ow_core::fmt::fmt_f(stats.damage, 2),
+                            ow_core::fmt::fmt_f(stats.fire_interval, 4),
+                            stats.projectiles.map_or_else(|| "unresolved".to_string(), |p| ow_core::fmt::fmt_f(p, 0)),
+                            stats.range.map_or_else(|| "none".to_string(), |r| format!("{} uu", ow_core::fmt::fmt_f(r, 0))),
+                            stats.notifications_text(),
+                            millis(started.elapsed())
+                        );
+                        Ok(stats)
+                    }
+                    Err(e) => {
+                        eprintln!("ow-host: the weapon {}: {e}", spec.definition);
+                        return ExitCode::from(1);
+                    }
                 }
             }
-        }
-        None => {
-            let not_yet = ow_host::weapon::equipped_weapon();
-            println!("weapon: {not_yet}");
-            Err(not_yet)
-        }
+            None => {
+                let not_yet = ow_host::weapon::equipped_weapon();
+                println!("weapon: {not_yet}");
+                Err(not_yet)
+            }
+        };
+        (None, ow_host::weapon::Gun::new(stats), weapon_override)
     };
-    let gun = ow_host::weapon::Gun::new(stats);
     // Each brush's placement, by `Brush::source` (the placement's ordinal), for the shot log.
     let labels: Vec<String> = loaded
         .scene
@@ -610,8 +677,15 @@ fn play(
                 Some((Box::new(link) as Box<dyn GameplayStep>, pawns))
             }
             Err(e) => {
-                eprintln!("ow-host: loading {map} as a world: {e}");
-                return ExitCode::from(1);
+                if window.is_some() {
+                    eprintln!(
+                        "world: bring-up stopped ({e}); continuing windowed --play on scene collision + loadout runtime (UNVERIFIED fallback)"
+                    );
+                    None
+                } else {
+                    eprintln!("ow-host: loading {map} as a world: {e}");
+                    return ExitCode::from(1);
+                }
             }
         }
     } else {
@@ -681,26 +755,110 @@ fn play(
         bsp.batches.len(),
         bsp.total_triangles()
     );
-    // The arms load through the scene's store and object space, before the store moves into the texture source.
+    // Maya's first-person arms (lane H6-SKIN / G4): `--arms DIR` loads UModel `.psk`/`.psa` clips + Siren textures;
+    // with no `--arms` flag, decodes `GD_Siren_Streaming_SF.upk` -> `Char_Siren.Hands_Siren` natively with textures.
     let arms = match &window.arms {
         Some(dir) => match ow_host::anim::arms::load(&mut defs, &mut space, std::slice::from_ref(dir)) {
             Ok(arms) => {
+                let arm_mats = ow_host::viewmodel::resolve_arms_materials(
+                    &install.cooked,
+                    &arms.mesh.materials,
+                    &mut defs,
+                    &mut space,
+                    &scene,
+                    &mut library,
+                    None,
+                );
+                let diff_n = arm_mats.iter().filter(|m| m.diffuse.is_some()).count();
+                let nrm_n = arm_mats.iter().filter(|m| m.normal.is_some()).count();
                 println!(
-                    "arms: {} bones, {} vertices, {} triangles, posed by {}",
+                    "arms: {} bones, {} vertices, {} triangles, {} materials ({} diffuse, {} normal), posed by {}",
                     arms.skeleton.bone_count(),
                     arms.mesh.vertices.len(),
                     arms.mesh.triangle_count(),
+                    arm_mats.len(),
+                    diff_n,
+                    nrm_n,
                     ow_host::anim::tree::report::HANDS_TREE
                 );
-                Some(ow_host::anim::arms::ArmsLayer::new(arms))
+                Some(ow_host::anim::arms::ArmsLayer::new(arms).with_materials(arm_mats))
             }
             Err(e) => {
                 eprintln!("ow-host: loading the arms from {}: {e}", dir.display());
                 return ExitCode::from(1);
             }
         },
-        None => None,
+        None => {
+            let arms_started = Instant::now();
+            match ow_host::viewmodel::load_native_maya_arms(
+                &install.cooked,
+                &mut defs,
+                &mut space,
+                &scene,
+                &mut library,
+            ) {
+                Ok((layer, rep)) => {
+                    println!(
+                        "arms (native {} in {} ms): {} bones, {} vertices, {} triangles, {} materials ({} diffuse, {} normal, procedural_pose={})",
+                        rep.source,
+                        millis(arms_started.elapsed()),
+                        rep.bones,
+                        rep.vertices,
+                        rep.triangles,
+                        rep.materials,
+                        rep.diffuse_textures,
+                        rep.normal_textures,
+                        rep.procedural_pose,
+                    );
+                    Some(layer)
+                }
+                Err(e) => {
+                    println!("arms (native): unavailable ({e})");
+                    None
+                }
+            }
+        }
     };
+    // Assemble 3D Gestalt weapons for Maya's rolled loadout (lane G4).
+    let weapon_visuals = play_loadout.as_ref().map(|loadout| {
+        let weap_started = Instant::now();
+        let (visuals, reports) = ow_host::viewmodel::load_loadout_visuals(
+            loadout,
+            &mut defs,
+            &mut space,
+            &scene,
+            &mut library,
+        );
+        println!(
+            "weapons (3D Gestalt): assembled {}/{} slots in {} ms",
+            visuals.assembled_count(),
+            visuals.slot_count(),
+            millis(weap_started.elapsed()),
+        );
+        for rep in &reports {
+            match &rep.note {
+                Some(note) if rep.vertices == 0 => {
+                    println!("  [{}] {} ({}): skipped ({note})", rep.slot_index + 1, rep.title, rep.weapon_type);
+                }
+                _ => {
+                    println!(
+                        "  [{}] {} ({}): {} verts, {} tris, {} sections, {} mats ({} diffuse, {} normal), muzzle={}",
+                        rep.slot_index + 1,
+                        rep.title,
+                        rep.weapon_type,
+                        rep.vertices,
+                        rep.triangles,
+                        rep.sections,
+                        rep.materials,
+                        rep.diffuse_textures,
+                        rep.normal_textures,
+                        rep.has_muzzle_socket,
+                    );
+                }
+            }
+        }
+        visuals
+    });
     // Third-person pawns, through the same store and object space (lane H-PAWNS), and the loaded world's placed
     // pawns from their archetypes (lane H-WORLD): the look is read through the scene's store, never the world's.
     let mut world_drawn = Vec::new();
@@ -784,6 +942,7 @@ fn play(
     .with_terrain(terrains.meshes)
     .with_bsp(bsp.batches, bsp_materials)
     .with_arms(arms)
+    .with_weapons(weapon_visuals)
     .with_pawns(pawns);
     if !window.world_pawns.is_empty() {
         let roots = window.world_pawns.clone();
@@ -812,6 +971,9 @@ fn play(
     let mut sim = PlayWorld::new(collision.world, mover, None, Rc::clone(&stats))
         .with_gun(gun, labels, !scripted)
         .with_action_bridge(action_bridge.clone());
+    if let Some(loadout) = play_loadout {
+        sim = sim.with_loadout(loadout);
+    }
     if let Some(script) = script {
         sim = sim.with_play_script(script);
     }

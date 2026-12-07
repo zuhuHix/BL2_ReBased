@@ -907,6 +907,199 @@ impl MaterialLibrary {
         };
         bsp_paths_from_material(&temp_mat, Some(&info))
     }
+
+    /// Resolves a character or weapon material chain (`MaterialInstance` -> base `Material`) through `defs`/`space`,
+    /// registering any discovered `Texture2D` holders in `self.textures` so [`decode_texture`] can decode them.
+    ///
+    /// Strictly excludes `Common_Textures.Stub.*` from normal and emissive candidates and zeroes `emissive_color`
+    /// unless a non-stub emissive candidate exists so viewmodel materials never blow out to white (**UNVERIFIED**
+    /// host material resolution).
+    pub fn resolve_skinned_material(
+        &mut self,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        scene: &Scene,
+        mat_path: &str,
+    ) -> SkinnedMaterialResolved {
+        let want_short = strip_package_prefix(mat_path);
+        let mut temp_mat = SceneMaterial {
+            class: String::new(),
+            parent: None,
+            textures: Vec::new(),
+            two_sided: None,
+            status: scene::MaterialStatus::Read,
+        };
+        let info = if let (Ok(instance), Ok(base)) = (
+            defs.class_id(space, "Engine.MaterialInstance"),
+            defs.class_id(space, "Engine.Material"),
+        ) {
+            collect_chain_textures(
+                defs,
+                space,
+                scene,
+                instance,
+                base,
+                want_short,
+                &mut temp_mat,
+                &mut self.textures,
+            );
+            let mut resolved_refs: ResolvedRefCache = DetMap::new();
+            let mut level_paths: LevelPathCache = DetMap::new();
+            let mut reader = Reader {
+                defs,
+                space,
+                scene,
+                instance,
+                base,
+                extra: &mut self.textures,
+                resolved_refs: &mut resolved_refs,
+                level_paths: &mut level_paths,
+            };
+            reader.material(want_short, &temp_mat)
+        } else {
+            MaterialInfo::empty()
+        };
+
+        let mut level_tex_index: Option<DetMap<String, (PackageId, i32, String)>> = None;
+        let mut register = |path: &str| -> String {
+            self.ensure_texture_registered(defs, space, scene, path, &mut level_tex_index)
+                .unwrap_or_else(|| path.to_string())
+        };
+
+        let mut diffuse: Vec<DiffuseCandidate> = diffuse_candidates(&temp_mat)
+            .into_iter()
+            .filter(|c| !c.stub)
+            .collect();
+        if diffuse.is_empty()
+            && let Some(t) = info.diffuse.texture()
+            && !is_stub_texture(t)
+        {
+            diffuse.push(DiffuseCandidate {
+                path: t.to_string(),
+                priority: 0,
+                stub: false,
+            });
+        }
+        for c in &mut diffuse {
+            c.path = register(&c.path);
+        }
+
+        let mut normal: Vec<DiffuseCandidate> = normal_candidates(&temp_mat)
+            .into_iter()
+            .filter(|c| !c.stub)
+            .collect();
+        for nrm in &info.normal_candidates {
+            if !is_stub_texture(nrm) && !normal.iter().any(|c| c.path == *nrm) {
+                normal.push(DiffuseCandidate {
+                    path: nrm.clone(),
+                    priority: 0,
+                    stub: false,
+                });
+            }
+        }
+        for c in &mut normal {
+            c.path = register(&c.path);
+        }
+
+        let mut emissive: Vec<DiffuseCandidate> = emissive_candidates(&temp_mat)
+            .into_iter()
+            .filter(|c| !c.stub)
+            .collect();
+        for emis in &info.emissive_candidates {
+            if !is_stub_texture(emis) && !emissive.iter().any(|c| c.path == *emis) {
+                emissive.push(DiffuseCandidate {
+                    path: emis.clone(),
+                    priority: 0,
+                    stub: false,
+                });
+            }
+        }
+        for c in &mut emissive {
+            c.path = register(&c.path);
+        }
+
+        // Collect all non-stub named texture parameters (e.g. `p_Masks`, `p_Pattern`, `p_Diffuse`) for Master_Gun paint.
+        let mut named_textures: DetMap<String, String> = DetMap::new();
+        for tex in &temp_mat.textures {
+            if let Some(param) = &tex.parameter
+                && !is_stub_texture(&tex.path)
+            {
+                let key = param.to_ascii_lowercase();
+                let canonical = register(&tex.path);
+                named_textures.entry(key).or_insert(canonical);
+            }
+        }
+
+        // Keep emissive strictly zeroed unless an actual non-stub emissive texture exists (prevents white blowout).
+        let emissive_color = if !emissive.is_empty()
+            && info.emissive_color.iter().all(|c| c.is_finite() && *c >= 0.0)
+            && info.emissive_color.iter().any(|&c| c > 0.0)
+        {
+            info.emissive_color
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+
+        let alpha_clip = (info.blend == Blend::Masked).then_some(info.opacity_mask_clip.clamp(0.0, 1.0));
+        let constant_color = info.diffuse.constant_color();
+
+        SkinnedMaterialResolved {
+            base: info.base.clone(),
+            diffuse,
+            normal,
+            emissive,
+            diffuse_tint: info.diffuse_tint,
+            emissive_color,
+            constant_color,
+            alpha_clip,
+            named_textures,
+            scalars: info.scalars,
+            vectors: info.vectors,
+        }
+    }
+}
+
+/// Resolved texture candidates, parameters, and safe shading values for a skinned character or weapon material
+/// (**UNVERIFIED** host approximation).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkinnedMaterialResolved {
+    pub base: Option<String>,
+    pub diffuse: Vec<DiffuseCandidate>,
+    pub normal: Vec<DiffuseCandidate>,
+    pub emissive: Vec<DiffuseCandidate>,
+    pub diffuse_tint: [f32; 3],
+    pub emissive_color: [f32; 3],
+    pub constant_color: Option<[f32; 3]>,
+    pub alpha_clip: Option<f32>,
+    /// Lowercase parameter name -> registered texture path (non-stub entries, child-overrides-parent order).
+    pub named_textures: DetMap<String, String>,
+    pub scalars: Vec<(String, f32)>,
+    pub vectors: Vec<(String, [f32; 4])>,
+}
+
+impl SkinnedMaterialResolved {
+    pub fn scalar(&self, name: &str) -> Option<f32> {
+        let folded = name.to_ascii_lowercase();
+        self.scalars
+            .iter()
+            .find(|(n, _)| n.to_ascii_lowercase() == folded)
+            .map(|&(_, v)| v)
+    }
+
+    pub fn vector(&self, name: &str) -> Option<[f32; 4]> {
+        let folded = name.to_ascii_lowercase();
+        self.vectors
+            .iter()
+            .find(|(n, _)| n.to_ascii_lowercase() == folded)
+            .map(|&(_, v)| v)
+    }
+
+    pub fn named_texture(&self, name: &str) -> Option<&str> {
+        self.named_textures
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
 }
 
 /// Resolved texture candidates and linear tint for one BSP (or terrain) material (UNVERIFIED host approximation).

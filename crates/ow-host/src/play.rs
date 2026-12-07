@@ -36,29 +36,32 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ow_assets::bsp::BspSurfaceBatch;
 use ow_assets::terrain::TerrainMesh;
 use ow_core::DetMap;
-use ow_core::num::{atan_f64, tan_f64, trunc_i32_f64};
+use ow_core::num::{atan_f64, sqrt_f64, tan_f64, trunc_i32_f64};
+use ow_core::rand::GameRng;
 use ow_core::sim::DEFAULT_STEP_SECONDS;
 use ow_core::units::Rotator;
 
 use crate::anim::arms::ArmsAction;
-use crate::anim::pawns::{Pawn, PawnLayer, PawnRole, SyncReport, WorldPawnSnapshot, loot_marker_pawn};
+use crate::anim::pawns::{Pawn, PawnLayer, PawnPoseState, PawnRole, SyncReport, WorldPawnSnapshot, loot_marker_pawn};
 use crate::bsp_draw::BspRenderer;
 use crate::camera::{Controls, FlyCamera, PITCH_LIMIT};
 use crate::down::{DownConfig, DownConstraints, DownPhase};
 use crate::draw::DrawPlan;
-use crate::frame::{self, Mat4, Placement};
+use crate::frame::{self, Mat4, Placement, rotator_axes};
 use crate::lighting::DynamicLight;
+use crate::loadout::{
+    PhaselockCastResult, PhaselockPlayState, PhaselockTargetCandidate, PlayLoadout, WeaponFamily, WeaponFeel,
+};
 use crate::material::BspMaterialPaths;
-use crate::movement::collide::CollisionWorld;
+use crate::movement::collide::{CollisionWorld, Shape};
 use crate::movement::geom::{V3, ZERO, floor_index};
-use crate::movement::mover::{MoveInput, MovementParams, Mover};
+use crate::movement::mover::{MoveInput, MovementParams, Mover, Physics};
 use crate::movement::walk::{PathDigest, ScriptCursor, Segment};
 use crate::play::script::{PlayScript, SegmentActions};
 use crate::play::ui_layer::{HeadlessUiHost, WindowedUiLayer};
@@ -67,11 +70,13 @@ use crate::render::{
     DrawReport, Drawer, Lighting, SceneRenderer, TextureSource, resolve_bsp_material_input,
 };
 use crate::sim::{
-    GameplayStop, HostCommand, HudSnapshot, PlayActions, PlayInput, ShotView, SimError, Simulation, Snapshot,
-    UiSnapshot, ViewPose,
+    GameplayStop, HostCommand, HudSnapshot, LoadoutHudView, PlayActions, PlayInput, ShotVfxEvent, ShotView,
+    SimError, Simulation, Snapshot, UiSnapshot, ViewPose,
 };
 use crate::terrain_draw::TerrainRenderer;
-use crate::weapon::{Gun, RangeSource, Shot};
+use crate::vfx::{PhaselockOrb, VfxRenderer, VfxState};
+use crate::viewmodel::LoadoutVisuals;
+use crate::weapon::{Gun, RangeSource, Shot, TraceTarget};
 use crate::world::{WorldFrame, WorldTick};
 
 pub mod script;
@@ -131,41 +136,37 @@ pub fn view_projection_near(view: &ViewPose, width: u32, height: u32, near: f32)
 
 // ------------------------------------------------------------------------------------------------------ input
 
-/// Lock-free bridge carrying one-shot `E`/`R`/`F` action presses from [`InputCollector::take`] to
-/// [`PlayWorld::step`] without altering `PlayInput` or `app.rs` (lane H-PLAY-SYNC).
+/// Bridge carrying one-shot `E`/`R`/`F`, `1`..`4` slot selection, and mouse-wheel slot cycle presses from
+/// [`InputCollector::take`] to [`PlayWorld::step`] without altering `PlayInput` or `app.rs` (lanes H-PLAY-SYNC, G4).
 #[derive(Debug, Clone, Default)]
-pub struct ActionBridge(Arc<AtomicU8>);
+pub struct ActionBridge(Arc<Mutex<PlayActions>>);
 
 impl ActionBridge {
-    const INTERACT_BIT: u8 = 1 << 0;
-    const RELOAD_BIT: u8 = 1 << 1;
-    const PHASELOCK_BIT: u8 = 1 << 2;
-
-    /// Records any pressed flags from `actions`.
+    /// Records any pressed flags and slot-selection changes from `actions`.
     pub fn push(&self, actions: PlayActions) {
-        let mut bits = 0u8;
-        if actions.interact {
-            bits |= Self::INTERACT_BIT;
+        if !actions.any() {
+            return;
         }
-        if actions.reload {
-            bits |= Self::RELOAD_BIT;
-        }
-        if actions.phaselock {
-            bits |= Self::PHASELOCK_BIT;
-        }
-        if bits != 0 {
-            self.0.fetch_or(bits, Ordering::Release);
+        if let Ok(mut pending) = self.0.lock() {
+            pending.interact |= actions.interact;
+            pending.reload |= actions.reload;
+            pending.phaselock |= actions.phaselock;
+            if let Some(slot) = actions.slot_select {
+                pending.slot_select = Some(slot);
+                pending.slot_cycle = 0;
+            }
+            if actions.slot_cycle != 0 {
+                pending.slot_cycle = pending.slot_cycle.saturating_add(actions.slot_cycle);
+            }
         }
     }
 
-    /// Drains all recorded action flags since the previous take.
+    /// Drains all recorded action flags and slot changes since the previous take.
     pub fn take(&self) -> PlayActions {
-        let bits = self.0.swap(0, Ordering::AcqRel);
-        PlayActions::new(
-            (bits & Self::INTERACT_BIT) != 0,
-            (bits & Self::RELOAD_BIT) != 0,
-            (bits & Self::PHASELOCK_BIT) != 0,
-        )
+        match self.0.lock() {
+            Ok(mut pending) => std::mem::take(&mut *pending),
+            Err(_) => PlayActions::default(),
+        }
     }
 }
 
@@ -188,6 +189,9 @@ pub struct InputCollector {
     interact: bool,
     reload: bool,
     phaselock: bool,
+    /// Direct 1-based weapon slot press (`1`..`4`) and mouse-wheel scroll cycle delta latched since last message (G4).
+    slot_select: Option<u8>,
+    slot_cycle: i32,
     /// Optional bridge delivering one-shot action presses to `PlayWorld` during `take()`.
     action_bridge: Option<ActionBridge>,
 }
@@ -199,19 +203,22 @@ impl InputCollector {
         InputCollector { interactive, want_grab: interactive, ..InputCollector::default() }
     }
 
-    /// Connects an [`ActionBridge`] so [`InputCollector::take`] forwards `E`/`R`/`F` presses to [`PlayWorld`].
+    /// Connects an [`ActionBridge`] so [`InputCollector::take`] forwards `E`/`R`/`F` and weapon-slot inputs to [`PlayWorld`].
     pub fn with_action_bridge(mut self, bridge: ActionBridge) -> InputCollector {
         self.action_bridge = Some(bridge);
         self
     }
 
-    /// Drains pending `E` (interact), `R` (reload), and `F` (Phaselock) action presses directly.
+    /// Drains pending `E` (interact), `R` (reload), `F` (Phaselock), and weapon-slot inputs directly.
     pub fn take_actions(&mut self) -> PlayActions {
-        PlayActions::new(
+        let mut actions = PlayActions::new(
             std::mem::take(&mut self.interact),
             std::mem::take(&mut self.reload),
             std::mem::take(&mut self.phaselock),
-        )
+        );
+        actions.slot_select = self.slot_select.take();
+        actions.slot_cycle = std::mem::take(&mut self.slot_cycle);
+        actions
     }
 
     pub fn wants_grab(&self) -> bool {
@@ -232,7 +239,7 @@ impl InputCollector {
     }
 
     pub fn window_event(&mut self, event: &winit::event::WindowEvent) {
-        use winit::event::{ElementState, MouseButton, WindowEvent};
+        use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
         use winit::keyboard::PhysicalKey;
         match event {
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
@@ -242,6 +249,17 @@ impl InputCollector {
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 self.left_button(*state == ElementState::Pressed);
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.interactive && self.look => {
+                let y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => f64::from(*y),
+                    MouseScrollDelta::PixelDelta(pos) => pos.y,
+                };
+                if y.is_finite() && y.abs() > 1e-4 {
+                    // Scroll up -> previous slot (-1), scroll down -> next slot (+1).
+                    let step = if y > 0.0 { -1 } else { 1 };
+                    self.slot_cycle = self.slot_cycle.saturating_add(step);
+                }
             }
             WindowEvent::Focused(false) => self.focus_lost(),
             _ => {}
@@ -275,6 +293,10 @@ impl InputCollector {
             KeyCode::KeyQ => self.held.down = down,
             KeyCode::KeyR if press => self.reload = true,
             KeyCode::KeyF if press => self.phaselock = true,
+            KeyCode::Digit1 if press => self.slot_select = Some(1),
+            KeyCode::Digit2 if press => self.slot_select = Some(2),
+            KeyCode::Digit3 if press => self.slot_select = Some(3),
+            KeyCode::Digit4 if press => self.slot_select = Some(4),
             KeyCode::ShiftLeft | KeyCode::ShiftRight => self.held.fast = down,
             KeyCode::Space if press => self.jump = true,
             _ => {}
@@ -307,6 +329,8 @@ impl InputCollector {
         self.interact = false;
         self.reload = false;
         self.phaselock = false;
+        self.slot_select = None;
+        self.slot_cycle = 0;
         self.want_grab = false;
     }
 
@@ -335,11 +359,13 @@ impl InputCollector {
         out.fire = self.held.fire || pressed;
         out.jump = std::mem::take(&mut self.jump);
         if let Some(bridge) = &self.action_bridge {
-            let actions = PlayActions::new(
+            let mut actions = PlayActions::new(
                 std::mem::take(&mut self.interact),
                 std::mem::take(&mut self.reload),
                 std::mem::take(&mut self.phaselock),
             );
+            actions.slot_select = self.slot_select.take();
+            actions.slot_cycle = std::mem::take(&mut self.slot_cycle);
             bridge.push(actions);
         }
         out.toggle_fly = std::mem::take(&mut self.toggle_fly);
@@ -441,6 +467,8 @@ pub struct PlayWorld {
     interact_latched: bool,
     reload_latched: bool,
     phaselock_latched: bool,
+    slot_select_latched: Option<u8>,
+    slot_cycle_latched: i32,
     action_bridge: Option<ActionBridge>,
     /// Turn received and not yet stepped, rotator units (yaw, pitch).
     turn: (i32, i32),
@@ -452,6 +480,12 @@ pub struct PlayWorld {
     reported: usize,
     /// The held weapon (lane H4-WEAPON), the player's trigger, and the last shot (its step, impact, damage known).
     gun: Gun,
+    /// Optional Maya 4-slot rolled loadout, first-person feel spring, and Phaselock play controller (lane G4).
+    loadout: Option<PlayLoadout>,
+    loadout_rng: GameRng,
+    weapon_feel: WeaponFeel,
+    phaselock_play: PhaselockPlayState,
+    pending_gun_swap: Option<Gun>,
     fire: bool,
     /// The trigger came in a message since the last step: a press that ended before any step still fires one (latched
     /// as the jump is; review r1 of PR #366).
@@ -495,6 +529,8 @@ impl PlayWorld {
             interact_latched: false,
             reload_latched: false,
             phaselock_latched: false,
+            slot_select_latched: None,
+            slot_cycle_latched: 0,
             action_bridge: None,
             turn: (0, 0),
             fly: None,
@@ -503,6 +539,11 @@ impl PlayWorld {
             stats,
             reported: 0,
             gun: Gun::new(Err(crate::weapon::equipped_weapon())),
+            loadout: None,
+            loadout_rng: GameRng::from_world_seed(0x5349_5245, ow_core::ParityMode::Off),
+            weapon_feel: WeaponFeel::new(),
+            phaselock_play: PhaselockPlayState::new(),
+            pending_gun_swap: None,
             fire: false,
             fire_latched: false,
             last_shot: None,
@@ -585,6 +626,105 @@ impl PlayWorld {
         self
     }
 
+    /// Attaches Maya's 4-slot rolled loadout (`PlayLoadout`) together with live `WeaponFeel` and
+    /// `PhaselockPlayState` (lane G4; **UNVERIFIED** host gameplay).
+    pub fn with_loadout(mut self, loadout: PlayLoadout) -> PlayWorld {
+        if let Some(slot) = loadout.active_slot() {
+            self.gun = slot.gun.clone();
+            self.pending_gun_swap = Some(slot.gun.clone());
+        }
+        self.loadout = Some(loadout);
+        self
+    }
+
+    fn active_weapon_family(&self) -> WeaponFamily {
+        self.loadout
+            .as_ref()
+            .and_then(PlayLoadout::active_slot)
+            .map(|s| s.weapon_type)
+            .unwrap_or(WeaponFamily::Pistol)
+    }
+
+    fn sync_active_slot_ammo(&mut self, in_clip: Option<i32>) {
+        if let (Some(loadout), Some(cur)) = (self.loadout.as_mut(), in_clip)
+            && let Some(slot) = loadout.active_slot_mut()
+        {
+            slot.gun.sync_ammo_in_clip(cur);
+        }
+    }
+
+    fn build_loadout_hud(&self) -> Option<LoadoutHudView> {
+        let loadout = self.loadout.as_ref()?;
+        let slot = loadout.active_slot()?;
+        let (ammo_in_clip, ammo_clip_size, reloading) = if let Some(hud) = self.last_hud.as_ref()
+            && (hud.ammo_in_clip.is_some() || hud.ammo_clip_size.is_some())
+        {
+            (hud.ammo_in_clip, hud.ammo_clip_size, hud.reloading)
+        } else {
+            let ammo = self.gun.ammo().or_else(|| slot.gun.ammo());
+            (
+                ammo.map(|a| a.in_clip),
+                ammo.map(|a| a.clip_size),
+                self.gun.is_reloading() || slot.gun.is_reloading(),
+            )
+        };
+        Some(LoadoutHudView {
+            slot_index: loadout.active_index(),
+            slot_count: loadout.len(),
+            title: slot.formatted_title(),
+            manufacturer: slot.manufacturer.clone(),
+            weapon_type: slot.weapon_type.label().to_string(),
+            rarity_name: slot.rarity_name.clone(),
+            rarity_color: slot.rarity_color,
+            ammo_in_clip,
+            ammo_clip_size,
+            reloading,
+            phaselock_label: self.phaselock_play.hud_label(),
+        })
+    }
+
+    fn current_phaselock_orb(&self) -> Option<PhaselockOrb> {
+        if self.loadout.is_none() || !self.phaselock_play.is_active() {
+            return None;
+        }
+        let pos = self.phaselock_play.orb_position?;
+        let mut orb = PhaselockOrb::new(pos, 34.0, self.phaselock_play.duration)?;
+        orb.remaining = self.phaselock_play.active_remaining;
+        Some(orb)
+    }
+
+    fn trigger_host_phaselock(&mut self) -> bool {
+        let eye = self.mover.eye();
+        let [fwd, _, _] = rotator_axes(self.mover.view);
+        let range = f64::from(self.phaselock_play.range);
+        const RAY_SHAPE: Shape = Shape::Cylinder { radius: 0.0, half_height: 0.0 };
+        let trace = self.world.trace(&RAY_SHAPE, eye, add_v(eye, fwd, range));
+        let world_hit = trace
+            .brush
+            .map(|_| [trace.end[0] as f32, trace.end[1] as f32, trace.end[2] as f32]);
+        let candidates: Vec<PhaselockTargetCandidate> = self
+            .last_pawn_snapshots
+            .as_ref()
+            .map(|snaps| {
+                snaps
+                    .iter()
+                    .filter(|s| {
+                        s.visible.unwrap_or(true)
+                            && s.role != PawnRole::LootMarker
+                            && s.pose_state == PawnPoseState::Alive
+                    })
+                    .map(|s| PhaselockTargetCandidate::new(s.actor.location, 42.0, true))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let eye_f = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+        let fwd_f = [fwd[0] as f32, fwd[1] as f32, fwd[2] as f32];
+        matches!(
+            self.phaselock_play.try_cast(eye_f, fwd_f, world_hit, &candidates),
+            PhaselockCastResult::LockedTarget { .. } | PhaselockCastResult::OrbAtPoint { .. }
+        )
+    }
+
     /// Current down-state constraints active on this play simulation.
     pub fn down_constraints(&self) -> DownConstraints {
         self.down_constraints
@@ -601,28 +741,30 @@ impl PlayWorld {
         }
     }
 
-    /// One step's one-shot gameplay actions (`interact`, `reload`, `phaselock`): the script segment's first tick,
-    /// else the player's latched presses (never while the fly camera is on).
-    fn step_actions(&mut self, segment: Option<usize>) -> SegmentActions {
+    /// One step's one-shot gameplay actions (`interact`, `reload`, `phaselock`, `slot_select`): the script segment's
+    /// first tick, else the player's latched presses (never while the fly camera is on).
+    fn step_actions(&mut self, segment: Option<usize>) -> (SegmentActions, i32) {
         let player = SegmentActions {
             interact: std::mem::take(&mut self.interact_latched),
             reload: std::mem::take(&mut self.reload_latched),
             phaselock: std::mem::take(&mut self.phaselock_latched),
+            slot_select: self.slot_select_latched.take(),
         };
+        let cycle = std::mem::take(&mut self.slot_cycle_latched);
         if self.fly.is_some() {
-            return SegmentActions::none();
+            return (SegmentActions::none(), 0);
         }
         match (&self.script, segment) {
             (Some(_), Some(seg)) => {
                 if self.segment_action_fired != Some(seg) {
                     self.segment_action_fired = Some(seg);
-                    self.script_actions.get(seg).copied().unwrap_or_default()
+                    (self.script_actions.get(seg).copied().unwrap_or_default(), 0)
                 } else {
-                    SegmentActions::none()
+                    (SegmentActions::none(), 0)
                 }
             }
-            (Some(_), None) => SegmentActions::none(),
-            (None, _) => player,
+            (Some(_), None) => (SegmentActions::none(), 0),
+            (None, _) => (player, cycle),
         }
     }
 
@@ -724,6 +866,13 @@ impl PlayWorld {
         self.interact_latched |= actions.interact;
         self.reload_latched |= actions.reload;
         self.phaselock_latched |= actions.phaselock;
+        if let Some(slot) = actions.slot_select {
+            self.slot_select_latched = Some(slot);
+            self.slot_cycle_latched = 0;
+        }
+        if actions.slot_cycle != 0 {
+            self.slot_cycle_latched = self.slot_cycle_latched.saturating_add(actions.slot_cycle);
+        }
     }
 
     /// The view at `alpha` (0: the step before the last, 1: the last) of the way between the last two steps.
@@ -804,13 +953,14 @@ impl Simulation for PlayWorld {
         let shots_before = self.stats.borrow().shots.len();
         let mut frame_arms_action: Option<ArmsAction> = None;
         let mut frame_diagnostics: Vec<GameplayStop> = Vec::new();
+        let mut frame_shot_vfx: Vec<ShotVfxEvent> = Vec::new();
         while self.accumulator >= dt && taken < MAX_STEPS_PER_FRAME && !self.finished() {
             let Some((segment, mut input)) = self.next_input() else { break };
             // Segments the cursor passed without a tick end where the previous one did.
             if let Some(segment) = segment {
                 self.report_segments_before(segment);
             }
-            let mut actions = self.step_actions(segment);
+            let (mut actions, slot_cycle) = self.step_actions(segment);
             let mut held = self.trigger(segment);
             if self.down_constraints_active {
                 self.mover.params = self.down_constraints.apply_to_movement_params(self.standing_params);
@@ -842,6 +992,42 @@ impl Simulation for PlayWorld {
             let step = stats.steps;
             drop(stats);
 
+            // Handle weapon slot switching (1-4 keys, mouse wheel, or scripted `slot <1-4>`) before firing.
+            if self.loadout.is_some() && (actions.slot_select.is_some() || slot_cycle != 0) {
+                let cur_in_clip = self
+                    .last_hud
+                    .as_ref()
+                    .and_then(|h| h.ammo_in_clip)
+                    .or_else(|| self.gun.ammo().map(|a| a.in_clip));
+                self.sync_active_slot_ammo(cur_in_clip);
+                let switched = if let Some(loadout) = self.loadout.as_mut() {
+                    if let Some(k) = actions.slot_select {
+                        loadout.select_key(k)
+                    } else {
+                        loadout.cycle(slot_cycle)
+                    }
+                } else {
+                    false
+                };
+                if switched {
+                    self.weapon_feel.kick_equip();
+                    if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
+                        self.gun = slot.gun.clone();
+                        self.pending_gun_swap = Some(slot.gun.clone());
+                        if self.echo {
+                            println!(
+                                "equip [{}]: {} ({} {})",
+                                self.loadout.as_ref().map_or(1, |l| l.active_index() + 1),
+                                slot.formatted_title(),
+                                slot.manufacturer,
+                                slot.weapon_type.label()
+                            );
+                        }
+                    }
+                    frame_arms_action = Some(ArmsAction::Idle);
+                }
+            }
+
             if let Some(mut gameplay) = self.gameplay.take() {
                 let req = GameplayStepRequest {
                     step,
@@ -855,6 +1041,7 @@ impl Simulation for PlayWorld {
                     interact_pressed: actions.interact,
                     phaselock_pressed: actions.phaselock,
                     fly_active: self.fly.is_some(),
+                    swap_gun: self.pending_gun_swap.take(),
                 };
                 let reply = gameplay.step_gameplay(&req);
                 self.gameplay = Some(gameplay);
@@ -893,6 +1080,30 @@ impl Simulation for PlayWorld {
                 }
 
                 if let Some(shot) = reply.shot {
+                    let family = self.active_weapon_family();
+                    if self.loadout.is_some() {
+                        self.weapon_feel.kick_fire(family);
+                    }
+                    if !reply.pellet_impacts.is_empty() {
+                        for (idx, (end_point, hit_normal)) in reply.pellet_impacts.iter().enumerate() {
+                            frame_shot_vfx.push(ShotVfxEvent {
+                                end_point: *end_point,
+                                hit_normal: *hit_normal,
+                                weapon_family: family,
+                                primary_pellet: idx == 0,
+                            });
+                        }
+                    } else {
+                        let end = shot
+                            .hit
+                            .map_or_else(|| add_v(shot.origin, shot.direction, shot.range), |h| h.point);
+                        frame_shot_vfx.push(ShotVfxEvent {
+                            end_point: [end[0] as f32, end[1] as f32, end[2] as f32],
+                            hit_normal: shot.hit.map(|h| [h.normal[0] as f32, h.normal[1] as f32, h.normal[2] as f32]),
+                            weapon_family: family,
+                            primary_pellet: true,
+                        });
+                    }
                     self.record_shot(shot, reply.shot_label);
                 }
                 if let Some(trigger) = reply.arms_trigger {
@@ -901,6 +1112,29 @@ impl Simulation for PlayWorld {
                 if !reply.diagnostics.is_empty() {
                     frame_diagnostics.extend(reply.diagnostics.iter().cloned());
                     self.stats.borrow_mut().gameplay_stops.extend(reply.diagnostics);
+                }
+                let mut hud = reply.hud;
+                self.sync_active_slot_ammo(hud.ammo_in_clip);
+                if self.loadout.is_some() {
+                    self.weapon_feel.set_reload_progress(reply.reload_progress);
+                    let mut host_pl_cast = false;
+                    if actions.phaselock && self.fly.is_none() {
+                        host_pl_cast = self.trigger_host_phaselock();
+                        if host_pl_cast {
+                            frame_arms_action = Some(ArmsAction::PhaselockCast);
+                            if self.echo {
+                                println!("phaselock: {}", self.phaselock_play.hud_label());
+                            }
+                        }
+                    }
+                    self.phaselock_play.step(DEFAULT_STEP_SECONDS);
+                    if hud.phaselock.is_none() || self.phaselock_play.is_active() || self.phaselock_play.is_on_cooldown() {
+                        hud.phaselock = Some(self.phaselock_play.to_hud_state());
+                    }
+                    if host_pl_cast && !reply.phaselock_cast {
+                        let mut stats = self.stats.borrow_mut();
+                        stats.phaselock_casts = stats.phaselock_casts.saturating_add(1);
+                    }
                 }
                 {
                     let mut stats = self.stats.borrow_mut();
@@ -911,13 +1145,13 @@ impl Simulation for PlayWorld {
                     stats.combat_kills = stats.combat_kills.saturating_add(reply.combat_kills);
                     stats.interact_uses = stats.interact_uses.saturating_add(u64::from(reply.interact_used));
                     stats.phaselock_casts = stats.phaselock_casts.saturating_add(u64::from(reply.phaselock_cast));
-                    stats.hud = Some(reply.hud.clone());
+                    stats.hud = Some(hud.clone());
                     if let Some(ref ui) = reply.ui {
                         stats.ui = Some(ui.clone());
                     }
                 }
                 self.last_pawn_snapshots = Some(reply.pawn_snapshots);
-                self.last_hud = Some(reply.hud);
+                self.last_hud = Some(hud);
                 if reply.ui.is_some() {
                     self.last_ui = reply.ui;
                 }
@@ -931,15 +1165,95 @@ impl Simulation for PlayWorld {
                 if actions.reload && self.gun.begin_reload() {
                     frame_arms_action = Some(ArmsAction::Reload);
                 }
-                if let Some(shot) = self.gun.step(&self.world, held, self.mover.eye(), self.mover.view, dt, step) {
+                if self.loadout.is_some() {
+                    if let Some(combat_shot) = self.gun.step_combat(
+                        &self.world,
+                        &[],
+                        &mut self.loadout_rng,
+                        held,
+                        self.mover.eye(),
+                        self.mover.view,
+                        dt,
+                        step,
+                    ) {
+                        frame_arms_action = Some(ArmsAction::Fire);
+                        let family = self.active_weapon_family();
+                        self.weapon_feel.kick_fire(family);
+                        let mut primary_hit = None;
+                        let mut best_dist = f64::INFINITY;
+                        for (idx, pellet) in combat_shot.pellets.iter().enumerate() {
+                            let (end_point, hit_normal) = match &pellet.target {
+                                Some(TraceTarget::World(wh)) => {
+                                    if wh.distance < best_dist {
+                                        best_dist = wh.distance;
+                                        primary_hit = Some(*wh);
+                                    }
+                                    (
+                                        [wh.point[0] as f32, wh.point[1] as f32, wh.point[2] as f32],
+                                        Some([wh.normal[0] as f32, wh.normal[1] as f32, wh.normal[2] as f32]),
+                                    )
+                                }
+                                Some(TraceTarget::Pawn(ph)) => (
+                                    [ph.point[0] as f32, ph.point[1] as f32, ph.point[2] as f32],
+                                    Some([ph.normal[0] as f32, ph.normal[1] as f32, ph.normal[2] as f32]),
+                                ),
+                                None => {
+                                    let end = add_v(combat_shot.origin, pellet.direction, combat_shot.range);
+                                    ([end[0] as f32, end[1] as f32, end[2] as f32], None)
+                                }
+                            };
+                            frame_shot_vfx.push(ShotVfxEvent {
+                                end_point,
+                                hit_normal,
+                                weapon_family: family,
+                                primary_pellet: idx == 0,
+                            });
+                        }
+                        let shot = Shot {
+                            step: combat_shot.step,
+                            origin: combat_shot.origin,
+                            direction: combat_shot.aim_direction,
+                            range: combat_shot.range,
+                            range_source: combat_shot.range_source,
+                            hit: primary_hit,
+                            damage: combat_shot.damage,
+                            projectiles: Some(combat_shot.pellets.len() as f64),
+                        };
+                        self.record_shot(shot, None);
+                    }
+                } else if let Some(shot) = self.gun.step(&self.world, held, self.mover.eye(), self.mover.view, dt, step) {
                     frame_arms_action = Some(ArmsAction::Fire);
                     self.record_shot(shot, None);
+                }
+                self.sync_active_slot_ammo(self.gun.ammo().map(|a| a.in_clip));
+                if self.loadout.is_some() {
+                    let rel = self.gun.reload_state().map(|r| {
+                        if r.duration > 0.0 && r.elapsed.is_finite() {
+                            (r.elapsed / r.duration).clamp(0.0, 1.0) as f32
+                        } else {
+                            0.0
+                        }
+                    });
+                    self.weapon_feel.set_reload_progress(rel);
+                    if actions.phaselock && self.fly.is_none() && self.trigger_host_phaselock() {
+                        frame_arms_action = Some(ArmsAction::PhaselockCast);
+                        let mut stats = self.stats.borrow_mut();
+                        stats.phaselock_casts = stats.phaselock_casts.saturating_add(1);
+                    }
+                    self.phaselock_play.step(DEFAULT_STEP_SECONDS);
                 }
                 if let Some(ui) = self.headless_ui.as_mut() {
                     let ui_snap = ui.step(DEFAULT_STEP_SECONDS, self.last_hud.as_ref());
                     self.stats.borrow_mut().ui = Some(ui_snap.clone());
                     self.last_ui = Some(ui_snap);
                 }
+            }
+            if self.loadout.is_some() {
+                let vx = self.mover.velocity[0];
+                let vy = self.mover.velocity[1];
+                let speed = sqrt_f64(vx * vx + vy * vy) as f32;
+                let grounded = self.mover.physics == Physics::Walking;
+                self.weapon_feel.step(DEFAULT_STEP_SECONDS, speed, grounded, false);
             }
             if let (Some(segment), Some(cursor)) = (segment, &self.script)
                 && cursor.at_segment_end()
@@ -1000,6 +1314,15 @@ impl Simulation for PlayWorld {
             hud: self.last_hud.clone(),
             ui: self.last_ui.clone(),
             diagnostics: frame_diagnostics,
+            active_weapon_slot: self.loadout.as_ref().map(PlayLoadout::active_index),
+            weapon_feel_offset: if self.loadout.is_some() {
+                self.weapon_feel.local_offset()
+            } else {
+                ([0.0; 3], [0.0; 3])
+            },
+            shot_vfx: frame_shot_vfx,
+            phaselock_orb: self.current_phaselock_orb(),
+            loadout_hud: self.build_loadout_hud(),
         })
     }
 }
@@ -1286,6 +1609,17 @@ pub struct PlayDrawer {
     report: Rc<RefCell<PlayDrawReport>>,
     /// Maya's first-person arms, drawn over the scene when given (lane H6-SKIN, `crate::anim::arms`).
     arms: Option<crate::anim::arms::ArmsLayer>,
+    /// Assembled 3D Gestalt weapon slots synced with the active loadout slot and rendered into Maya's shared
+    /// first-person reverse-Z depth buffer (lane G4, `crate::viewmodel::LoadoutVisuals`).
+    weapons: Option<LoadoutVisuals>,
+    /// Live 3D VFX state & renderer (muzzle flashes, bullet tracers, impact sparks, Phaselock orb; lanes G2/G4).
+    vfx_state: VfxState,
+    vfx_renderer: Option<VfxRenderer>,
+    vfx_sim_time: Duration,
+    /// Camera-space first-person weapon/arms feel offset `(pos_uu, [pitch, yaw, roll]_rad)` from the latest snapshot.
+    feel_offset: ([f32; 3], [f32; 3]),
+    /// Compact first-person loadout + Phaselock HUD data from the latest snapshot (lane G4).
+    loadout_hud: Option<LoadoutHudView>,
     /// Third-person skinned pawns drawn in the scene pass (lane H-PAWNS, `crate::anim::pawns`).
     pawns: Option<PawnLayer>,
     /// Optional dynamic spawner for newly appeared enemy pawns (loot markers spawn automatically).
@@ -1328,6 +1662,12 @@ impl PlayDrawer {
             last_present: None,
             report,
             arms: None,
+            weapons: None,
+            vfx_state: VfxState::new(),
+            vfx_renderer: None,
+            vfx_sim_time: Duration::ZERO,
+            feel_offset: ([0.0; 3], [0.0; 3]),
+            loadout_hud: None,
             pawns: None,
             pawn_spawner: None,
             ui: None,
@@ -1371,6 +1711,13 @@ impl PlayDrawer {
         self
     }
 
+    /// Draws the active 3D Gestalt weapon slot attached to Maya's hands in the shared first-person depth layer
+    /// (lane G4).
+    pub fn with_weapons(mut self, weapons: Option<LoadoutVisuals>) -> PlayDrawer {
+        self.weapons = weapons;
+        self
+    }
+
     /// Installs a dynamic pawn spawner for `PawnLayer::sync_snapshots` (lane H-PLAY-SYNC).
     pub fn with_pawn_spawner(mut self, spawner: PawnSpawner) -> PlayDrawer {
         if self.pawns.is_none() {
@@ -1390,28 +1737,59 @@ impl PlayDrawer {
         let (view, size) = (self.view.ok_or("no view yet")?, self.size.ok_or("no frame yet")?);
         let vp = view_projection(&view, size.0, size.1).ok_or("the view's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
-        let eye = view.eye;
         let lighting = self.lighting;
-        let (arms, pawns, ui, hud) = (&mut self.arms, &mut self.pawns, &mut self.ui, self.hud.as_ref());
+        let feel_offset = self.feel_offset;
+        let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
+        let (arms, weapons, vfx_renderer, vfx_state, pawns, ui, hud) = (
+            &mut self.arms,
+            &mut self.weapons,
+            &mut self.vfx_renderer,
+            &self.vfx_state,
+            &mut self.pawns,
+            &mut self.ui,
+            self.hud.as_ref(),
+        );
         let has_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_movies);
+        let has_vfx = vfx_renderer.is_some() && !vfx_state.is_empty();
         let mut rgba = match self.format {
-            Some(format) if arms.is_some() || pawns.is_some() || has_ui => {
+            Some(format) if arms.is_some() || weapons.is_some() || pawns.is_some() || has_vfx || has_ui => {
                 crate::anim::arms::capture_with(device, queue, format, size, &mut |encoder, target| {
-                    draw_world(device, queue, encoder, target, size, &vp, eye, &lighting, renderer, arms, pawns)?;
+                    draw_world(
+                        device,
+                        queue,
+                        encoder,
+                        target,
+                        size,
+                        &vp,
+                        &view,
+                        &lighting,
+                        feel_offset,
+                        renderer,
+                        arms,
+                        weapons,
+                        vfx_renderer,
+                        vfx_state,
+                        pawns,
+                    )?;
                     if let Some(ui_layer) = ui.as_mut() {
                         let _ = ui_layer.encode(device, encoder, target, size, 0.0, hud)?;
                     }
                     Ok(())
                 })?
             }
-            _ => renderer.capture(device, queue, size, &vp, eye)?,
+            _ => renderer.capture(device, queue, size, &vp, view.eye)?,
         };
-        // The capture draws the scene (with pawns, arms, and Ruffle UI): the debug overlay is painted onto it.
-        let rects = if has_ui {
-            crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp)
-        } else {
-            crate::overlay::rects_with_hud(size.0, size.1, self.shot.as_ref(), self.hud.as_ref(), &vp)
-        };
+        // The capture draws the scene (with pawns, VFX, arms, 3D weapon, and Ruffle UI): the overlay paints onto it.
+        let rects = crate::overlay::rects_first_person(
+            size.0,
+            size.1,
+            self.shot.as_ref(),
+            self.hud.as_ref(),
+            self.loadout_hud.as_ref(),
+            has_3d_viewmodel,
+            !has_ui,
+            &vp,
+        );
         crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
         let png = ow_assets::png::encode(size.0, size.1, &rgba).map_err(|e| e.to_string())?;
         if let Some(parent) = path.parent() {
@@ -1422,8 +1800,8 @@ impl PlayDrawer {
     }
 }
 
-/// The scene with the pawns drawn inside its pass (skinned first), then the first-person arms over it: one frame's
-/// world, the same for the window and the screenshots (lanes H6-SKIN and H-PAWNS).
+/// The scene with pawns and glowing 3D VFX drawn inside its reverse-Z pass, followed by Maya's first-person arms and
+/// attached 3D Gestalt weapon sharing Maya's cleared first-person reverse-Z depth buffer (lanes H6-SKIN, H-PAWNS, G4).
 #[allow(clippy::too_many_arguments)]
 fn draw_world(
     device: &wgpu::Device,
@@ -1432,21 +1810,59 @@ fn draw_world(
     target: &wgpu::TextureView,
     size: (u32, u32),
     vp: &Mat4,
-    eye: [f32; 3],
+    view: &ViewPose,
     lighting: &crate::render::Lighting,
+    feel_offset: ([f32; 3], [f32; 3]),
     renderer: &mut SceneRenderer,
     arms: &mut Option<crate::anim::arms::ArmsLayer>,
+    weapons: &mut Option<LoadoutVisuals>,
+    vfx_renderer: &mut Option<VfxRenderer>,
+    vfx_state: &VfxState,
     pawns: &mut Option<PawnLayer>,
 ) -> Result<(), String> {
-    match pawns {
-        Some(pawns) => {
-            pawns.prepare_with_device(device, queue, encoder, vp, lighting)?;
-            renderer.encode_with(device, queue, encoder, target, size, vp, eye, &mut |pass| pawns.draw(pass));
+    let mut draw_vfx = false;
+    if let Some(vfx) = vfx_renderer.as_mut() {
+        let [_, right_d, up_d] = rotator_axes(view.rotation);
+        let right = [right_d[0] as f32, right_d[1] as f32, right_d[2] as f32];
+        let up = [up_d[0] as f32, up_d[1] as f32, up_d[2] as f32];
+        if let Ok(quads) = vfx.update(queue, vp, view.eye, right, up, vfx_state) {
+            draw_vfx = quads > 0;
         }
-        None => renderer.encode(device, queue, encoder, target, size, vp, eye),
     }
-    if let Some(arms) = arms {
+    if let Some(pawns) = pawns.as_mut() {
+        pawns.prepare_with_device(device, queue, encoder, vp, lighting)?;
+    }
+    if pawns.is_some() || draw_vfx {
+        let vfx_ref = vfx_renderer.as_ref();
+        renderer.encode_with(device, queue, encoder, target, size, vp, view.eye, &mut |pass| {
+            if let Some(p) = pawns.as_ref() {
+                p.draw(pass);
+            }
+            if draw_vfx && let Some(vfx) = vfx_ref {
+                vfx.draw(pass);
+            }
+        });
+    } else {
+        renderer.encode(device, queue, encoder, target, size, vp, view.eye);
+    }
+    if let Some(arms) = arms.as_mut() {
         arms.encode(device, queue, encoder, target, size, lighting)?;
+    }
+    if let Some(weapons) = weapons.as_mut() {
+        let bone = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::weapon_attachment);
+        let depth = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::depth_texture_view);
+        weapons.encode(
+            device,
+            queue,
+            encoder,
+            target,
+            size,
+            view,
+            lighting,
+            bone.as_ref(),
+            depth,
+            feel_offset,
+        )?;
     }
     Ok(())
 }
@@ -1502,7 +1918,13 @@ impl Drawer for PlayDrawer {
             (0, 0)
         };
         if let Some(arms) = &mut self.arms {
-            arms.attach(device, format)?;
+            arms.attach_with_queue(device, queue, format)?;
+        }
+        if let Some(weapons) = &mut self.weapons {
+            weapons.attach(device, queue, format)?;
+        }
+        if let Ok(vfx) = VfxRenderer::new(device, format) {
+            self.vfx_renderer = Some(vfx);
         }
         if let Some(pawns) = &mut self.pawns {
             pawns.attach(device, format)?;
@@ -1534,7 +1956,17 @@ impl Drawer for PlayDrawer {
         if snapshot.view.is_some() {
             self.view = snapshot.view;
         }
+        self.feel_offset = snapshot.weapon_feel_offset;
+        if let Some(slot_idx) = snapshot.active_weapon_slot
+            && let Some(weapons) = &mut self.weapons
+        {
+            weapons.set_active(slot_idx);
+        }
         if let Some(arms) = &mut self.arms {
+            arms.set_feel_offset(self.feel_offset);
+            if let Some(weapons) = &self.weapons {
+                arms.set_weapon_family(weapons.active_family());
+            }
             arms.snapshot(snapshot.view, snapshot.sim_time);
             if let Some(action) = snapshot.arms_action
                 && let Err(err) = arms.trigger_action(action)
@@ -1542,6 +1974,42 @@ impl Drawer for PlayDrawer {
                 self.report.borrow_mut().arms_action_errors.push(err.to_string());
             }
         }
+        let vfx_dt = snapshot.sim_time.saturating_sub(self.vfx_sim_time).as_secs_f32();
+        self.vfx_sim_time = snapshot.sim_time;
+        if vfx_dt.is_finite() && vfx_dt > 0.0 {
+            self.vfx_state.step(vfx_dt.min(0.25));
+        }
+        self.vfx_state.set_phaselock_orb(snapshot.phaselock_orb);
+        if !snapshot.shot_vfx.is_empty()
+            && let Some(view) = self.view
+        {
+            let muzzle = self.weapons.as_ref().map_or_else(
+                || {
+                    let [fwd, right, up] = rotator_axes(view.rotation);
+                    [
+                        view.eye[0] + (fwd[0] * 48.0 + right[0] * 11.0 - up[0] * 10.0) as f32,
+                        view.eye[1] + (fwd[1] * 48.0 + right[1] * 11.0 - up[1] * 10.0) as f32,
+                        view.eye[2] + (fwd[2] * 48.0 + right[2] * 11.0 - up[2] * 10.0) as f32,
+                    ]
+                },
+                |w| w.active_muzzle_world(&view),
+            );
+            for ev in &snapshot.shot_vfx {
+                if ev.primary_pellet {
+                    let flash_scale = match ev.weapon_family {
+                        WeaponFamily::Shotgun | WeaponFamily::Launcher => 14.0,
+                        WeaponFamily::AssaultRifle | WeaponFamily::SniperRifle => 11.0,
+                        WeaponFamily::Pistol | WeaponFamily::Smg => 9.0,
+                    };
+                    self.vfx_state.spawn_muzzle_flash(muzzle, flash_scale);
+                }
+                self.vfx_state.spawn_tracer_default(muzzle, ev.end_point);
+                if let Some(normal) = ev.hit_normal {
+                    self.vfx_state.spawn_impact(ev.end_point, normal);
+                }
+            }
+        }
+        self.loadout_hud = snapshot.loadout_hud.clone();
         if let Some(snaps) = &snapshot.pawn_snapshots {
             if self.pawns.is_none()
                 && snaps.iter().any(|s| s.role == PawnRole::LootMarker)
@@ -1591,7 +2059,25 @@ impl Drawer for PlayDrawer {
         let vp = view_projection(&view, size.0, size.1).ok_or("the view's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         let lighting = self.lighting;
-        draw_world(device, queue, encoder, target, size, &vp, view.eye, &lighting, renderer, &mut self.arms, &mut self.pawns)?;
+        let feel_offset = self.feel_offset;
+        let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
+        draw_world(
+            device,
+            queue,
+            encoder,
+            target,
+            size,
+            &vp,
+            &view,
+            &lighting,
+            feel_offset,
+            renderer,
+            &mut self.arms,
+            &mut self.weapons,
+            &mut self.vfx_renderer,
+            &self.vfx_state,
+            &mut self.pawns,
+        )?;
         let mut ui_rendered = false;
         if let Some(ui) = &mut self.ui {
             if let Some(ui_snap) = ui.encode(device, encoder, target, size, dt.as_secs_f32(), self.hud.as_ref())? {
@@ -1600,11 +2086,16 @@ impl Drawer for PlayDrawer {
             }
         }
         if let Some(overlay) = &self.overlay {
-            let rects = if ui_rendered {
-                crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp)
-            } else {
-                crate::overlay::rects_with_hud(size.0, size.1, self.shot.as_ref(), self.hud.as_ref(), &vp)
-            };
+            let rects = crate::overlay::rects_first_person(
+                size.0,
+                size.1,
+                self.shot.as_ref(),
+                self.hud.as_ref(),
+                self.loadout_hud.as_ref(),
+                has_3d_viewmodel,
+                !ui_rendered,
+                &vp,
+            );
             overlay.encode(queue, encoder, target, size, &rects);
         }
         Ok(())
