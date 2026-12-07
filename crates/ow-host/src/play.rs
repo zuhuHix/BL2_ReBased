@@ -856,6 +856,7 @@ impl Simulation for PlayWorld {
                     handoff
                         .apply_to_mover(&mut self.mover, self.standing_params)
                         .map_err(|e| SimError { message: e.to_string() })?;
+                    self.mover.lift_out_of_solid(&self.world);
                     self.prev_eye = self.mover.eye();
                     let mut stats = self.stats.borrow_mut();
                     stats.respawns = stats.respawns.saturating_add(1);
@@ -870,6 +871,7 @@ impl Simulation for PlayWorld {
                         .max((next[1] - prev[1]).abs())
                         .max((next[2] - prev[2]).abs());
                     self.mover.location = next;
+                    self.mover.lift_out_of_solid(&self.world);
                     if jump_dist > 32.0 {
                         self.mover.velocity = ZERO;
                     }

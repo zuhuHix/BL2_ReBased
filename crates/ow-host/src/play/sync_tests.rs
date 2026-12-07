@@ -13,6 +13,7 @@ use ow_attr::registry::AttributeSystem;
 use ow_balance::types::{
     AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
 };
+use ow_core::ObjectPath;
 use ow_core::ParityMode;
 use ow_core::units::Rotator;
 use ow_defs::DefStore;
@@ -21,7 +22,7 @@ use ow_object::ids::{ClassId, ObjRef, PropAddr, StructId};
 use ow_object::layout::{PropKind, PropertyDecl};
 use ow_object::value::Value;
 use ow_ui::movie::{AsValue, MovieDescriptor, MovieService};
-use ow_vm::api::Vm;
+use ow_vm::api::{FunctionDecl, NativeCall, Vm};
 use ow_vm::error::VmError;
 use ow_world::pools::{Counters, PoolRef};
 use ow_world::world::{BalanceState, World};
@@ -286,10 +287,11 @@ fn build_synthetic_world(parity: ParityMode) -> (World, ToyIds) {
             ("SkillDuration", PropKind::Float),
         ],
     );
+    let base_controller_cls = add_class(&mut space, "Engine.Controller", Some(actor_cls), &[]);
     let controller_cls = add_class(
         &mut space,
         "WillowGame.WillowPlayerController",
-        Some(actor_cls),
+        Some(base_controller_cls),
         &[
             ("Pawn", any_obj.clone()),
             ("ResourcePoolManager", PropKind::Object { class: pool_mgr_cls }),
@@ -1155,4 +1157,318 @@ fn non_finite_gameplay_request_is_refused_write_free_and_threaded_link_runs_scri
     assert!(!stats.shots.is_empty(), "expected at least one shot in scripted gameplay run");
     let text = stats_text(&stats);
     assert!(text.contains("play gameplay:"), "{text}");
+}
+
+#[test]
+fn dead_and_non_resident_pawns_do_not_block_or_disable_shots_at_live_enemy() {
+    let (mut world, ids) = build_synthetic_world(ParityMode::Off);
+    let _wi = alloc_world_info(&mut world, &ids);
+    let mgr = alloc_actor(&mut world, ids.pool_mgr_cls, "PoolMgr_0", [0.0; 3], rot_zero(), &ids);
+    let ctrl = alloc_actor(&mut world, ids.controller_cls, "WillowPC_0", [0.0; 3], rot_zero(), &ids);
+    let maya = alloc_actor(&mut world, ids.player_pawn_cls, "MayaPawn_0", [0.0, 0.0, 82.0], rot_zero(), &ids);
+
+    // Three dead/deleting pawns directly in front of Maya along +X.
+    let dead_flag = alloc_actor(&mut world, ids.enemy_pawn_cls, "CorpseFlag_0", [140.0, 0.0, 82.0], rot_zero(), &ids);
+    write_prop(&mut world, dead_flag, "bIsDead", Value::Bool(true));
+    let _ = attach_pool(&mut world, mgr, 0, 1, dead_flag, "HealthPool", ids.health_pool_cls, 50.0, 100.0, &ids);
+
+    let zero_hp = alloc_actor(&mut world, ids.enemy_pawn_cls, "CorpseZeroHp_0", [190.0, 0.0, 82.0], rot_zero(), &ids);
+    let _ = attach_pool(&mut world, mgr, 1, 2, zero_hp, "HealthPool", ids.health_pool_cls, 0.0, 100.0, &ids);
+
+    let deleting = alloc_actor(&mut world, ids.enemy_pawn_cls, "CorpseDelete_0", [240.0, 0.0, 82.0], rot_zero(), &ids);
+    write_prop(&mut world, deleting, "bDeleteMe", Value::Bool(true));
+    let _ = attach_pool(&mut world, mgr, 2, 3, deleting, "HealthPool", ids.health_pool_cls, 100.0, 100.0, &ids);
+
+    // One non-resident stand-in pawn (non-Runtime origin with cleared slots -> check_resident_read_only returns NotYet).
+    let standin = world
+        .vm
+        .space
+        .alloc(
+            ids.enemy_pawn_cls,
+            "NonResidentStandIn_0",
+            None,
+            Origin::Default { class: ids.enemy_pawn_cls },
+        )
+        .unwrap();
+    world.vm.space.heap.get_mut(standin).unwrap().slots.clear();
+    world.actors().borrow_mut().place(standin).unwrap();
+
+    // Live enemy behind all three corpses along +X.
+    let live = alloc_actor(&mut world, ids.enemy_pawn_cls, "LiveBandit_0", [350.0, 0.0, 82.0], rot_zero(), &ids);
+    let _ = attach_pool(&mut world, mgr, 3, 4, live, "HealthPool", ids.health_pool_cls, 100.0, 100.0, &ids);
+
+    write_prop(&mut world, ctrl, "ResourcePoolManager", Value::Object(Some(mgr)));
+    write_prop(&mut world, ctrl, "Pawn", Value::Object(Some(maya)));
+    write_prop(&mut world, maya, "Controller", Value::Object(Some(ctrl)));
+
+    let gw = GameplayWorld::new(
+        world,
+        flat_arena(),
+        empty_nav(),
+        Gun::new(Ok(synthetic_gun_stats())),
+        true,
+    )
+    .unwrap()
+    .with_player_handles(Some(ctrl), Some(maya));
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 82.0], rot_zero()),
+        None,
+        Rc::clone(&stats),
+    )
+    .with_gameplay_world(Box::new(gw));
+
+    let snap = sim
+        .step(&[HostCommand::Play(PlayInput { fire: true, ..PlayInput::default() })], FRAME_60)
+        .unwrap();
+
+    // Non-resident pawn is surfaced honestly in diagnostics without disabling shooting at live enemies.
+    assert!(
+        snap.diagnostics.iter().any(|d| d.subsystem == "weapon_targets" && d.not_yet),
+        "expected weapon_targets NotYet diagnostic for non-resident pawn, got {:?}",
+        snap.diagnostics
+    );
+    let stats_ref = stats.borrow();
+    assert_eq!(stats_ref.shots.len(), 1);
+    let hit = stats_ref.shots[0].0.hit.expect("shot must pass through corpses and hit live enemy");
+    assert_eq!(hit.brush, PAWN_HIT_BRUSH_SENTINEL);
+    assert!(
+        stats_ref.shots[0].1.contains("LiveBandit_0"),
+        "dead/deleting pawns must not absorb hits; got label {:?}",
+        stats_ref.shots[0].1
+    );
+}
+
+#[test]
+fn interact_without_hud_takes_aimed_pickup_instead_of_touched_decoy() {
+    let (mut world, ids) = build_synthetic_world(ParityMode::Off);
+    let _wi = alloc_world_info(&mut world, &ids);
+    let ctrl = alloc_actor(&mut world, ids.controller_cls, "WillowPC_0", [0.0; 3], rot_zero(), &ids);
+    let maya = alloc_actor(&mut world, ids.player_pawn_cls, "MayaPawn_0", [0.0, 0.0, 82.0], rot_zero(), &ids);
+    let decoy = alloc_actor(&mut world, ids.pickup_cls, "DecoyLoot_0", [-100.0, 0.0, 82.0], rot_zero(), &ids);
+    let aimed = alloc_actor(&mut world, ids.pickup_cls, "AimedLoot_0", [120.0, 0.0, 140.0], rot_zero(), &ids);
+    attach_cylinder(&mut world, decoy, 24.0, 24.0, &ids);
+    attach_cylinder(&mut world, aimed, 24.0, 24.0, &ids);
+    write_prop(&mut world, decoy, "bPickupable", Value::Bool(true));
+    write_prop(&mut world, aimed, "bPickupable", Value::Bool(true));
+
+    // Link 7 scenario without myHUD: myHUD = None, CurrentSeenPickupable = None, CurrentTouchedPickupable = decoy.
+    write_prop(&mut world, ctrl, "Pawn", Value::Object(Some(maya)));
+    write_prop(&mut world, ctrl, "myHUD", Value::Object(None));
+    write_prop(&mut world, ctrl, "CurrentSeenPickupable", Value::Object(None));
+    write_prop(&mut world, ctrl, "CurrentTouchedPickupable", Value::Object(Some(decoy)));
+    write_prop(&mut world, maya, "Controller", Value::Object(Some(ctrl)));
+
+    // Register synthetic `WillowPlayerController.PickupSomething(bEquip)` that honors CurrentSeenPickupable over
+    // CurrentTouchedPickupable, marks the chosen pickup destroyed, and records which ObjRef was taken.
+    let taken_ref: Rc<RefCell<Option<ObjRef>>> = Rc::new(RefCell::new(None));
+    let taken_capture = Rc::clone(&taken_ref);
+    {
+        let key = "test.WillowGame.WillowPlayerController.PickupSomething".to_string();
+        let mut decl = FunctionDecl::script(
+            ObjectPath::parse("WillowGame.WillowPlayerController.PickupSomething").expect("func path"),
+        );
+        decl.owner = Some(ids.controller_cls);
+        decl.native_key = Some(key.clone());
+        let param_name = world.vm.space.names.intern("bEquip");
+        decl.params.push(PropertyDecl::new(param_name, PropKind::Bool));
+        let fid = world.vm.declare_function(decl).unwrap();
+        world
+            .vm
+            .register_native(
+                &key,
+                Rc::new(move |c: &mut NativeCall<'_>| {
+                    let pc = c.this.expect("controller");
+                    let cls = c.vm.space.heap.get(pc)?.class;
+                    let read_slot = |vm: &Vm, field: &str| -> Option<ObjRef> {
+                        let p = vm.space.prop(cls, field)?;
+                        match vm.space.read(pc, PropAddr::scalar(p)).ok()? {
+                            Value::Object(r) => *r,
+                            _ => None,
+                        }
+                    };
+                    let chosen = read_slot(c.vm, "CurrentSeenPickupable")
+                        .or_else(|| read_slot(c.vm, "CurrentTouchedPickupable"));
+                    *taken_capture.borrow_mut() = chosen;
+                    if let Some(p) = chosen {
+                        let p_cls = c.vm.space.heap.get(p)?.class;
+                        if let Some(del) = c.vm.space.prop(p_cls, "bDeleteMe") {
+                            c.vm.space.write(p, PropAddr::scalar(del), Value::Bool(true))?;
+                        }
+                        if let Some(pick) = c.vm.space.prop(p_cls, "bPickupable") {
+                            c.vm.space.write(p, PropAddr::scalar(pick), Value::Bool(false))?;
+                        }
+                    }
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+        world.vm.declare_method(ids.controller_cls, "PickupSomething", None, fid).unwrap();
+    }
+
+    let gw = GameplayWorld::new(
+        world,
+        flat_arena(),
+        empty_nav(),
+        Gun::new(Ok(synthetic_gun_stats())),
+        true,
+    )
+    .unwrap()
+    .with_player_handles(Some(ctrl), Some(maya));
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 82.0], rot_zero()),
+        None,
+        Rc::clone(&stats),
+    )
+    .with_gameplay_world(Box::new(gw));
+
+    // Press E while looking straight at AimedLoot_0: must take AimedLoot_0, NOT DecoyLoot_0.
+    let snap = sim
+        .step(
+            &[
+                HostCommand::Play(PlayInput::default()),
+                HostCommand::PlayActions(PlayActions::new(true, false, false)),
+            ],
+            FRAME_60,
+        )
+        .unwrap();
+
+    assert_eq!(
+        *taken_ref.borrow(),
+        Some(aimed),
+        "E without myHUD must take aimed pickup over touched decoy; diagnostics={:?}",
+        snap.diagnostics
+    );
+    assert_eq!(stats.borrow().interact_uses, 1);
+    let status = snap.hud.as_ref().and_then(|h| h.interact_status.as_deref()).unwrap_or("");
+    assert!(status.contains("AimedLoot_0"), "expected AimedLoot_0 in interact_status, got {status:?}");
+}
+
+#[test]
+fn respawn_handoff_and_authoritative_teleport_lift_out_of_solid_on_floor_resting_exit() {
+    struct FloorExitScript {
+        cfg: DownConfig,
+        dest_ref: ObjRef,
+        exit_ref: ObjRef,
+    }
+
+    impl GameplayStep for FloorExitScript {
+        fn step_gameplay(&mut self, req: &GameplayStepRequest) -> GameplayStepReply {
+            // Exact floor_z (0.0) + Maya half_height (80.0) = 80.0, which CollisionWorld::trace treats as start_solid.
+            let respawn_handoff = if req.step == 1 {
+                Some(RespawnHandoff {
+                    source: StationSelectionSource::ActiveStation,
+                    station_actor: None,
+                    teleport_dest: self.dest_ref,
+                    exit_point: self.exit_ref,
+                    exit_point_index: 0,
+                    location: [400.0, 50.0, 80.0],
+                    rotation: Rotator::new(0, 0, 0),
+                    restored_health: Some(120.0),
+                    max_health: Some(120.0),
+                    restored_shield: Some(60.0),
+                    max_shield: Some(60.0),
+                    respawn_fee: Some(0),
+                })
+            } else {
+                None
+            };
+            let authoritative_teleport = if req.step == 8 {
+                Some(([600.0f32, -50.0, 80.0], Rotator::new(0, 0, 0)))
+            } else {
+                None
+            };
+            GameplayStepReply {
+                down_constraints: DownConstraints::for_phase(DownPhase::Alive, &self.cfg, false),
+                respawn_handoff,
+                authoritative_teleport,
+                ..GameplayStepReply::default()
+            }
+        }
+        fn initial_frame(&self) -> WorldFrame {
+            WorldFrame::default()
+        }
+        fn initial_pawn_snapshots(&self) -> Vec<WorldPawnSnapshot> {
+            Vec::new()
+        }
+        fn initial_down_constraints(&self) -> DownConstraints {
+            DownConstraints::for_phase(DownPhase::Alive, &self.cfg, false)
+        }
+        fn initial_hud(&self) -> HudSnapshot {
+            HudSnapshot::default()
+        }
+        fn initial_ui(&self) -> Option<UiSnapshot> {
+            None
+        }
+    }
+
+    let mut space = ObjectSpace::new();
+    let obj_cls = add_class(&mut space, "Core.Object", None, &[]);
+    let dest_ref = space.alloc(obj_cls, "NewU_Dest", None, Origin::Runtime).unwrap();
+    let exit_ref = space.alloc(obj_cls, "NewU_Exit", None, Origin::Runtime).unwrap();
+    let script = FloorExitScript { cfg: DownConfig::default(), dest_ref, exit_ref };
+
+    let arena = flat_arena();
+    let shape = MovementParams::maya().shape;
+    // Confirm z = 80.0 (floor_z + Maya half_height 80.0) is indeed start_solid against the z = 0.0 floor.
+    assert!(arena.trace(&shape, [400.0, 50.0, 80.0], [400.0, 50.0, 80.0]).start_solid);
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 90.0], rot_zero()),
+        None,
+        Rc::clone(&stats),
+    )
+    .with_gameplay_world(Box::new(script));
+
+    // Step 1: RespawnHandoff at floor-resting z = 80.0 must lift out of solid so Maya is not pinned.
+    sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    assert!(
+        sim.mover().location[2] > 80.0,
+        "respawn must lift above floor-resting z=80.0, got {}",
+        sim.mover().location[2]
+    );
+    assert!(
+        !arena.trace(&shape, sim.mover().location, sim.mover().location).start_solid,
+        "mover must not remain in start_solid after respawn"
+    );
+
+    // Steps 2..=7: walking forward moves cleanly along +X (not pinned).
+    let start_x = sim.mover().location[0];
+    let forward = PlayInput { forward: true, ..PlayInput::default() };
+    for _ in 0..6 {
+        sim.step(&[HostCommand::Play(forward)], FRAME_60).unwrap();
+    }
+    assert!(
+        sim.mover().location[0] > start_x + 2.0,
+        "mover should walk freely after respawn lift; start={start_x}, now={}",
+        sim.mover().location[0]
+    );
+
+    // Step 8: authoritative_teleport to floor-resting [600, -50, 80] must also lift out of solid.
+    sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    assert!(
+        sim.mover().location[2] > 80.0,
+        "authoritative_teleport must lift above floor-resting z=80.0, got {}",
+        sim.mover().location[2]
+    );
+    assert!(
+        !arena.trace(&shape, sim.mover().location, sim.mover().location).start_solid,
+        "mover must not remain in start_solid after authoritative_teleport"
+    );
+    let tp_x = sim.mover().location[0];
+    for _ in 0..6 {
+        sim.step(&[HostCommand::Play(forward)], FRAME_60).unwrap();
+    }
+    assert!(
+        sim.mover().location[0] > tp_x + 2.0,
+        "mover should walk freely after authoritative_teleport lift; start={tp_x}, now={}",
+        sim.mover().location[0]
+    );
 }
