@@ -1,6 +1,6 @@
 # Native rules for Sanctuary bring-up and tick 1: navigation handles, rotation physics, actor base tick guard, AI walking physics, and AtLoad Matinee tracks (2026-12-07)
 
-AI-assisted (Antigravity / Gemini 4 Neon), analyst lane `ANALYST-HOST-TICK1-PHYSICS` (clean room, `docs/LANE_BRIEF.md`, decision `2026-12-07-NNN`). This record specifies the native engine behavior needed by follow-up implementer lane `H-WORLD-TICK2` to unblock Sanctuary bring-up and tick 1 in `ow-host --play` on `origin/main` (`21fb48ef8`):
+AI-assisted (Antigravity / Gemini 4 Neon), analyst lane `ANALYST-HOST-TICK1-PHYSICS` (clean room, `docs/LANE_BRIEF.md`, decision `2026-12-07-09`). This record specifies the native engine behavior needed by follow-up implementer lane `H-WORLD-TICK2` to unblock Sanctuary bring-up and tick 1 in `ow-host --play` on `origin/main` (`21fb48ef8`):
 
 1. `Controller.InitNavigationHandle()` and `WillowMind.InitNavigationHandle()` (the live Sanctuary bring-up stop observed in `bring_up_map_for_play`).
 2. `PHYS_Rotating` (`Actor.performPhysics` and `Actor.physicsRotation`, plus the `Pawn` and `WillowAIPawn` overrides).
