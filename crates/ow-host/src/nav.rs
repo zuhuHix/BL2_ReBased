@@ -562,11 +562,13 @@ pub struct NavLocomotion {
     /// The pawn's last path, its destination, and the stance byte last asked for.
     paths: DetMap<ObjRef, NavPath>,
     speeds: DetMap<ObjRef, u8>,
+    /// Monotonic per-pawn route revision counter, incremented whenever a pawn's path is set, replaced, or cleared.
+    generations: DetMap<ObjRef, u64>,
 }
 
 /// How near the path's end the pawn must be to have arrived: within the run's radius in plan and the run's height
 /// vertically. A host choice.
-fn arrived(path: &NavPath, at: V3) -> bool {
+pub(crate) fn arrived(path: &NavPath, at: V3) -> bool {
     let Some(end) = path.waypoints.last() else {
         return false;
     };
@@ -582,12 +584,85 @@ impl NavLocomotion {
             handles: DetMap::new(),
             paths: DetMap::new(),
             speeds: DetMap::new(),
+            generations: DetMap::new(),
         }
+    }
+
+    /// The navigation map backing this movement seam.
+    pub fn nav_map(&self) -> &Rc<NavMap> {
+        &self.map
     }
 
     /// Says that navigation handle `handle` moves `pawn`, a pawn of collision radius `radius` uu.
     pub fn register(&mut self, handle: ObjRef, pawn: ObjRef, radius: f64) {
         self.handles.insert(handle, (pawn, radius));
+    }
+
+    /// Removes `handle`'s registration. If no other handle maps to that pawn, its stored path and stance are cleared.
+    pub fn unregister(&mut self, handle: ObjRef) -> Option<(ObjRef, f64)> {
+        let removed = self.handles.remove(&handle)?;
+        let (pawn, _) = removed;
+        if !self.handles.values().any(|(p, _)| *p == pawn) {
+            if self.paths.remove(&pawn).is_some() {
+                self.bump_generation(pawn);
+            }
+            self.speeds.remove(&pawn);
+        }
+        Some(removed)
+    }
+
+    /// Removes every handle registered for `pawn`, along with its stored path and stance.
+    pub fn unregister_pawn(&mut self, pawn: ObjRef) -> bool {
+        let handles: Vec<ObjRef> = self
+            .handles
+            .iter()
+            .filter_map(|(&h, &(p, _))| (p == pawn).then_some(h))
+            .collect();
+        let had_any = !handles.is_empty()
+            || self.paths.contains_key(&pawn)
+            || self.speeds.contains_key(&pawn);
+        for h in handles {
+            self.handles.remove(&h);
+        }
+        if self.paths.remove(&pawn).is_some() {
+            self.bump_generation(pawn);
+        }
+        self.speeds.remove(&pawn);
+        had_any
+    }
+
+    /// Unique registered `(pawn, radius)` pairs in deterministic `ObjRef` order.
+    pub fn registered_pawns(&self) -> Vec<(ObjRef, f64)> {
+        let mut by_pawn: DetMap<ObjRef, f64> = DetMap::new();
+        for &(pawn, radius) in self.handles.values() {
+            by_pawn.entry(pawn).or_insert(radius);
+        }
+        by_pawn.into_iter().collect()
+    }
+
+    /// Stores a host-computed path directly for `pawn` and bumps its route generation.
+    pub fn set_path(&mut self, pawn: ObjRef, path: NavPath) {
+        self.paths.insert(pawn, path);
+        self.bump_generation(pawn);
+    }
+
+    /// Clears `pawn`'s active path (without requiring a navigation handle). Returns whether a path was present.
+    pub fn clear_pawn_path(&mut self, pawn: ObjRef) -> bool {
+        let removed = self.paths.remove(&pawn).is_some();
+        if removed {
+            self.bump_generation(pawn);
+        }
+        removed
+    }
+
+    /// Monotonic route revision counter for `pawn` (0 before any path was set or cleared).
+    pub fn path_generation(&self, pawn: ObjRef) -> u64 {
+        self.generations.get(&pawn).copied().unwrap_or(0)
+    }
+
+    fn bump_generation(&mut self, pawn: ObjRef) {
+        let entry = self.generations.entry(pawn).or_insert(0);
+        *entry = entry.wrapping_add(1);
     }
 
     /// The pawn's current path, for the host to follow.
@@ -645,16 +720,21 @@ impl Locomotion for NavLocomotion {
             .handles
             .get(&handle)
             .ok_or_else(|| unregistered("the pawn of a navigation handle"))?;
-        self.paths.remove(&pawn);
+        if self.paths.remove(&pawn).is_some() {
+            self.bump_generation(pawn);
+        }
         let from = location(vm, pawn)?;
         match self.map.find_path(from, v(dest), radius) {
             Ok(path) => {
                 self.paths.insert(pawn, path);
+                self.bump_generation(pawn);
                 Ok(true)
             }
             Err(NavError::NotYet(n)) => Err(n.into()),
             Err(_) => {
-                self.paths.remove(&pawn);
+                if self.paths.remove(&pawn).is_some() {
+                    self.bump_generation(pawn);
+                }
                 Ok(false)
             }
         }
@@ -666,7 +746,11 @@ impl Locomotion for NavLocomotion {
             .handles
             .get(&handle)
             .ok_or_else(|| unregistered("the pawn of a navigation handle"))?;
-        Ok(self.paths.remove(&pawn).is_some())
+        let removed = self.paths.remove(&pawn).is_some();
+        if removed {
+            self.bump_generation(pawn);
+        }
+        Ok(removed)
     }
 
     fn path_is_valid(&mut self, vm: &mut Vm, pawn: ObjRef) -> Result<bool, VmError> {
@@ -676,7 +760,9 @@ impl Locomotion for NavLocomotion {
 
     fn invalidate_path(&mut self, vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
         host_only(vm)?;
-        self.paths.remove(&pawn);
+        if self.paths.remove(&pawn).is_some() {
+            self.bump_generation(pawn);
+        }
         Ok(())
     }
 
