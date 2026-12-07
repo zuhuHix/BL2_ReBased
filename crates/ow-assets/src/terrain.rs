@@ -3,7 +3,7 @@
 //! `tools/terrain_decode.py` and the mesh/layer assembly side of `tools/prepare_terrain.py`.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
-//! `docs/decisions/2026-12/2026-12-07-NNN-visual-terrain-decode-and-draw.md` (and prior cooked
+//! `docs/decisions/2026-12/2026-12-07-14-visual-terrain-decode-and-draw.md` (and prior cooked
 //! `WeightedMaterials` record `docs/decisions/2026-09/2026-09-22-03-terrain-layer-weights-read-from-the-cooked-weightedmaterials.md`).
 //!
 //! **What is decoded.**

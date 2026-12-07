@@ -6,7 +6,7 @@
 //! `crate::render`'s reverse-Z infinite-perspective depth buffer (`Depth32Float`,
 //! `CompareFunction::Greater`, clear 0.0), front-face winding (`FRONT_FACE = FrontFace::Ccw`),
 //! target formats (`capture_order`), and hemisphere-sky + sun lighting conventions. Decision:
-//! `docs/decisions/2026-12/2026-12-07-NNN-visual-terrain-decode-and-draw.md`.
+//! `docs/decisions/2026-12/2026-12-07-14-visual-terrain-decode-and-draw.md`.
 //!
 //! **Visual status:** multi-layer blending (`w0*t0 + w1*t1 + w2*t2 + w3*t3`, normalized), per-layer
 //! UV scale/pan/rotation, neutral snow/rock fallback textures, hemisphere sky + directional sun
