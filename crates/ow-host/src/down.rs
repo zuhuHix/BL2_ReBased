@@ -1,0 +1,2049 @@
+//! Owner: lane H-DOWN. Host down-state (Fight For Your Life / FFYL) and New-U travel-station respawn facade
+//! ([`HostDownState`] / [`DownController`]) for `ow-host --play` in `ParityMode::Off`, ready for Wave-2
+//! `PlayWorld` / `WorldLink` wiring (`docs/rust-port/SLICE_RUN_PLAN.md`, section 4, H-DOWN; slice Links 13
+//! `go_down` and 14 `bleed_out_respawn`).
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
+//! `docs/decisions/2026-12/2026-12-07-NNN-host-down-state-and-respawn-h-down.md`.
+//!
+//! **Clean-room sources and UNVERIFIED status.** Built from the recorded clean-room notes
+//! `docs/verification/COMBAT_DOWN_RESPAWN.md`, `docs/verification/NATIVE_DOWN_TIMERS.md`,
+//! `docs/verification/NATIVE_RESPAWN_STATIONS.md`, and the ported `ow-combat`, `ow-world`, and `ow-mission::stations`
+//! rules. Every host stand-in rule and game rule below stays **UNVERIFIED** in the running game unless a cited record
+//! explicitly names a live confirmation:
+//! - **FFYL camera, crawl, and input gating (Link 13, HOST STAND-IN, UNVERIFIED):** native FFYL eye-height, crawl
+//!   speed, and pitch clamp constants are unread. While `DownPhase::Downed`, the host lowers eye height to
+//!   [`FFYL_EYE_HEIGHT`] (from [`STANDING_EYE_HEIGHT`]), scales movement speed by [`FFYL_CRAWL_SPEED_SCALE`], disables
+//!   jump and sprint, clamps camera pitch to [`FFYL_CAMERA_PITCH_MIN`]..=[`FFYL_CAMERA_PITCH_MAX`], and keeps firing
+//!   enabled so the player can score a Second Wind kill.
+//! - **Bleed-out and station respawn (Link 14):** drives the pawn's loaded `injured` state callbacks
+//!   (`SwitchToSidearm`, `Tick`, `InjuredDeathAnimDone`, `CalcInjuredDeadCamera`, `ShowRespawnDialog`) and actor
+//!   timers (`ow_world::timers::update_pass`) using the live-observed stand-in delays (`SPECIAL_MOVE_END`,
+//!   `RAGDOLL_DELAY`, `RESPAWN_HOLD_DURATION`, `RESPAWN_INPUT_RETURN_DELAY`, `RESPAWN_DIALOG_DELAY`, UNVERIFIED as
+//!   native rules). Resolves the respawn station transform from `ow_world::World` following the script selection order
+//!   in `ow_mission::stations` (`ActiveRespawnCheckpointTeleportActor` -> first active travel station -> nearest
+//!   capable `ResurrectTravelStation` / initially-active `FastTravelStation`, then round-robin `ExitPoints` via
+//!   `ExitPointsCounter`). Unread `Actor.CollidingActors` overlap checks are omitted as a labelled host stand-in
+//!   (UNVERIFIED); missing stations (SLICE_RUN_PLAN.md question 16), empty `ExitPoints`, unloaded objects, and unread
+//!   native rules stay strictly `NotYet` under architecture rule R3.
+//! - **Strict preflight and `ParityMode::Reference` invariance:** every VM-facing entry point refuses
+//!   `ParityMode::Reference` write-free and load-free with `NotYet::not_read` (no C++ host down layer exists in
+//!   `src/`). In `ParityMode::Off`, every read checks residency (`!is_unloaded`, `!is_failed`, full slot count,
+//!   defined layout), decode-skip taint (`DefStore::is_skipped_or_inherited`), scalar `array_dim == 1`, exact
+//!   `PropKind`, and finite floats before any write; every commit dry-runs heap writes via `Heap::check_write_in`
+//!   and pool hook preflight via `ow_world::pools::current_hook_refusal_for`; any `NotYet` raised after an actual
+//!   write/draw/load carries `"stopped after partial writes: "` via `ow_world::pools::after_counted_writes`.
+
+use std::fmt;
+
+use ow_core::units::Rotator;
+use ow_core::{NotYet, ParityMode};
+use ow_object::heap::{ObjectSpace, Origin};
+use ow_object::ids::{FuncId, ObjRef, PropAddr, PropId, StructId};
+use ow_object::layout::PropKind;
+use ow_object::value::{StructValue, Value};
+use ow_vm::api::Vm;
+use ow_vm::error::VmError;
+use ow_world::pools::{Counters, after_counted_writes};
+use ow_world::world::World;
+
+use crate::frame::normalize_axis;
+use crate::movement::geom::ZERO;
+use crate::movement::mover::{MoveInput, MovementParams, Mover, Physics};
+use crate::sim::{PlayInput, ViewPose};
+
+#[cfg(test)]
+mod tests;
+
+/// Clean-room records for the down state and station respawn rules.
+pub const RECORD: &str = "docs/verification/COMBAT_DOWN_RESPAWN.md; docs/verification/NATIVE_DOWN_TIMERS.md; \
+                          docs/verification/NATIVE_RESPAWN_STATIONS.md; docs/rust-port/SLICE_RUN_PLAN.md";
+
+/// Standing eye height above pawn center, uu (Maya's live `BaseEyeHeight`, `MovementParams::maya()`).
+pub const STANDING_EYE_HEIGHT: f64 = 70.0;
+/// Host stand-in lowered FFYL eye height above pawn center, uu (UNVERIFIED in game: native FFYL camera offset unread).
+pub const FFYL_EYE_HEIGHT: f64 = 28.0;
+/// Host stand-in FFYL crawl speed multiplier applied to `MovementParams::speed_fraction` (UNVERIFIED in game).
+pub const FFYL_CRAWL_SPEED_SCALE: f64 = 0.25;
+/// Host stand-in minimum FFYL camera pitch, rotator units (UNVERIFIED in game).
+pub const FFYL_CAMERA_PITCH_MIN: i32 = -12000;
+/// Host stand-in maximum FFYL camera pitch, rotator units (UNVERIFIED in game).
+pub const FFYL_CAMERA_PITCH_MAX: i32 = 12000;
+
+/// Live-observed injured special-move end (`SwitchToSidearm`) delay, seconds (`COMBAT_DOWN_RESPAWN.md`, UNVERIFIED from data).
+pub const SPECIAL_MOVE_END: f64 = 2.28;
+/// Live-observed injured-death animation end (`InjuredDeathAnimDone`) delay, seconds (`COMBAT_DOWN_RESPAWN.md`, UNVERIFIED from data).
+pub const RAGDOLL_DELAY: f64 = 0.84;
+/// Live-observed holding-cell duration from `ResurrectPlayer` to arrival, seconds (`COMBAT_DOWN_RESPAWN.md`, UNVERIFIED native rule).
+pub const RESPAWN_HOLD_DURATION: f64 = 3.0;
+/// Live-observed delay from arrival to `Player_ReRez` unhide, seconds (`COMBAT_DOWN_RESPAWN.md`, UNVERIFIED).
+pub const RESPAWN_REVEAL_DELAY: f64 = 1.5;
+/// Live-observed delay from arrival to `RezGear`, seconds (`COMBAT_DOWN_RESPAWN.md`, UNVERIFIED).
+pub const RESPAWN_GEAR_DELAY: f64 = 4.5;
+/// Host stand-in delay from arrival until input returns, seconds (inside live 6.4-7.4 s bracket in `COMBAT_DOWN_RESPAWN.md`, UNVERIFIED).
+pub const RESPAWN_INPUT_RETURN_DELAY: f64 = 6.8;
+/// Live-observed total delay from `ResurrectPlayer` to `ShowRespawnDialog`, seconds (`COMBAT_DOWN_RESPAWN.md`, UNVERIFIED).
+pub const RESPAWN_DIALOG_DELAY: f64 = 11.8;
+
+/// Second Wind health fraction (`RejuvenatedHealthPctOfMax`, confirmed live in `COMBAT_DOWN_RESPAWN.md`).
+pub const SECOND_WIND_HEALTH_FRACTION: f32 = 0.25;
+/// Second Wind shield fraction (confirmed live in `COMBAT_DOWN_RESPAWN.md` section D).
+pub const SECOND_WIND_SHIELD_FRACTION: f32 = 0.90;
+/// Respawn health fraction (`ResurrectedHealthPctOfMax`, confirmed live in `COMBAT_DOWN_RESPAWN.md`).
+pub const RESPAWN_HEALTH_FRACTION: f32 = 1.0;
+/// Respawn shield fraction (confirmed live in `COMBAT_DOWN_RESPAWN.md`).
+pub const RESPAWN_SHIELD_FRACTION: f32 = 1.0;
+
+/// Timing tolerance matching `ow_combat::run::player::EPSILON`.
+const EPSILON: f64 = 1e-9;
+
+const PAWN_CLASS: &str = "Engine.Pawn";
+const FAST_TRAVEL_STATION_CLASS: &str = "WillowGame.FastTravelStation";
+const RESURRECT_STATION_CLASS: &str = "WillowGame.ResurrectTravelStation";
+const TELEPORTER_DEST_CLASS: &str = "Engine.TeleporterDestination";
+const STATION_DEST_CLASS: &str = "WillowGame.StationTeleporterDestination";
+const SHIELD_POOL_CLASS: &str = "WillowGame.ShieldResourcePool";
+
+/// Refusal text when no active or capable respawn station exists in the world (`SLICE_RUN_PLAN.md` question 16).
+pub const NO_STATION_REFUSAL: &str =
+    "host down respawn: no active or capable respawn station in world (no-station fallback is unread; SLICE_RUN_PLAN.md question 16)";
+/// Refusal text when the chosen station has no `TeleportDest`.
+pub const MISSING_TELEPORT_DEST_REFUSAL: &str =
+    "host down respawn: chosen travel station has no TeleportDest (no-destination fallback is unread)";
+/// Refusal text when `TeleporterDestination.ExitPoints` is empty or holds no valid exit actor.
+pub const EMPTY_EXIT_POINTS_REFUSAL: &str =
+    "TeleporterDestination.GetNextExitPoint: destination has no valid ExitPoints (empty-exit fallback is unread)";
+
+/// Errors returned by pure host-side down-state config, input-gating, and mover-handoff helpers (outside VM calls).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownHostError {
+    /// Non-finite or out-of-range coordinate, scale, delay, pitch bound, or fraction.
+    InvalidInput(&'static str),
+}
+
+impl fmt::Display for DownHostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DownHostError::InvalidInput(why) => write!(f, "invalid host down-state input: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for DownHostError {}
+
+/// High-level player down and respawn lifecycle phase tracked by [`DownController`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownPhase {
+    /// Player is healthy/upright; normal movement, camera, and input apply.
+    #[default]
+    Alive,
+    /// Player is in Fight For Your Life (`bIsInjured == true`, `InjuredDeadState == 0`): lowered eye height,
+    /// reduced crawl speed, jump/sprint disabled, firing still allowed.
+    Downed,
+    /// Bleed-out expired (`bIsInjured == true`, `InjuredDeadState != 0`): death camera / ragdoll sequence,
+    /// all movement, look, and firing input disabled.
+    BleedingOut,
+    /// Respawned at a New-U / travel station, waiting through the holding-cell and re-rez input lock window.
+    Respawning,
+}
+
+/// Host stand-in configuration for FFYL camera/movement gating and respawn wait timings (UNVERIFIED in game).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DownConfig {
+    pub standing_eye_height: f64,
+    pub ffyl_eye_height: f64,
+    pub ffyl_crawl_speed_scale: f64,
+    pub ffyl_pitch_min: i32,
+    pub ffyl_pitch_max: i32,
+    pub special_move_end_delay: f64,
+    pub ragdoll_delay: f64,
+    pub respawn_hold_duration: f64,
+    pub respawn_reveal_delay: f64,
+    pub respawn_input_return_delay: f64,
+    pub respawn_dialog_delay: f64,
+    pub respawn_health_fraction: f32,
+    pub respawn_shield_fraction: f32,
+}
+
+impl Default for DownConfig {
+    fn default() -> Self {
+        Self {
+            standing_eye_height: STANDING_EYE_HEIGHT,
+            ffyl_eye_height: FFYL_EYE_HEIGHT,
+            ffyl_crawl_speed_scale: FFYL_CRAWL_SPEED_SCALE,
+            ffyl_pitch_min: FFYL_CAMERA_PITCH_MIN,
+            ffyl_pitch_max: FFYL_CAMERA_PITCH_MAX,
+            special_move_end_delay: SPECIAL_MOVE_END,
+            ragdoll_delay: RAGDOLL_DELAY,
+            respawn_hold_duration: RESPAWN_HOLD_DURATION,
+            respawn_reveal_delay: RESPAWN_REVEAL_DELAY,
+            respawn_input_return_delay: RESPAWN_INPUT_RETURN_DELAY,
+            respawn_dialog_delay: RESPAWN_DIALOG_DELAY,
+            respawn_health_fraction: RESPAWN_HEALTH_FRACTION,
+            respawn_shield_fraction: RESPAWN_SHIELD_FRACTION,
+        }
+    }
+}
+
+impl DownConfig {
+    /// Validates that every float is finite and every scale, delay, pitch bound, and restore fraction is in range.
+    pub fn validate(&self) -> Result<(), DownHostError> {
+        if !self.standing_eye_height.is_finite() || !self.ffyl_eye_height.is_finite() {
+            return Err(DownHostError::InvalidInput("eye heights must be finite"));
+        }
+        if !(self.ffyl_crawl_speed_scale.is_finite()
+            && self.ffyl_crawl_speed_scale > 0.0
+            && self.ffyl_crawl_speed_scale <= 1.0)
+        {
+            return Err(DownHostError::InvalidInput("ffyl_crawl_speed_scale must be finite and in (0, 1]"));
+        }
+        if self.ffyl_pitch_min > self.ffyl_pitch_max {
+            return Err(DownHostError::InvalidInput("ffyl_pitch_min must be <= ffyl_pitch_max"));
+        }
+        for d in [
+            self.special_move_end_delay,
+            self.ragdoll_delay,
+            self.respawn_hold_duration,
+            self.respawn_reveal_delay,
+            self.respawn_input_return_delay,
+            self.respawn_dialog_delay,
+        ] {
+            if !(d.is_finite() && d >= 0.0) {
+                return Err(DownHostError::InvalidInput("timing delays must be finite and >= 0"));
+            }
+        }
+        for frac in [self.respawn_health_fraction, self.respawn_shield_fraction] {
+            if !(frac.is_finite() && frac > 0.0 && frac <= 1.0) {
+                return Err(DownHostError::InvalidInput("respawn restore fractions must be finite and in (0, 1]"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Movement, camera, and input constraints derived from the current [`DownPhase`] (HOST STAND-IN, UNVERIFIED).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DownConstraints {
+    pub phase: DownPhase,
+    pub eye_height: f64,
+    pub speed_scale: f64,
+    pub allow_move: bool,
+    pub allow_look: bool,
+    pub allow_jump: bool,
+    pub allow_sprint: bool,
+    pub allow_fire: bool,
+    /// True while the player pawn is hidden in the holding-cell / pre-re-rez window during respawn.
+    pub pawn_hidden: bool,
+    pub pitch_min: i32,
+    pub pitch_max: i32,
+}
+
+impl DownConstraints {
+    /// Computes constraints for `phase` using `config` and whether the pawn is currently hidden during respawn.
+    pub fn for_phase(phase: DownPhase, config: &DownConfig, pawn_hidden: bool) -> Self {
+        let normal = MovementParams::maya();
+        match phase {
+            DownPhase::Alive => Self {
+                phase,
+                eye_height: config.standing_eye_height,
+                speed_scale: 1.0,
+                allow_move: true,
+                allow_look: true,
+                allow_jump: true,
+                allow_sprint: true,
+                allow_fire: true,
+                pawn_hidden: false,
+                pitch_min: normal.view_pitch_min,
+                pitch_max: normal.view_pitch_max,
+            },
+            DownPhase::Downed => Self {
+                phase,
+                eye_height: config.ffyl_eye_height,
+                speed_scale: config.ffyl_crawl_speed_scale,
+                allow_move: true,
+                allow_look: true,
+                allow_jump: false,
+                allow_sprint: false,
+                allow_fire: true,
+                pawn_hidden: false,
+                pitch_min: config.ffyl_pitch_min,
+                pitch_max: config.ffyl_pitch_max,
+            },
+            DownPhase::BleedingOut => Self {
+                phase,
+                eye_height: config.ffyl_eye_height,
+                speed_scale: 0.0,
+                allow_move: false,
+                allow_look: false,
+                allow_jump: false,
+                allow_sprint: false,
+                allow_fire: false,
+                pawn_hidden: false,
+                pitch_min: config.ffyl_pitch_min,
+                pitch_max: config.ffyl_pitch_max,
+            },
+            DownPhase::Respawning => Self {
+                phase,
+                eye_height: config.standing_eye_height,
+                speed_scale: 0.0,
+                allow_move: false,
+                allow_look: false,
+                allow_jump: false,
+                allow_sprint: false,
+                allow_fire: false,
+                pawn_hidden,
+                pitch_min: normal.view_pitch_min,
+                pitch_max: normal.view_pitch_max,
+            },
+        }
+    }
+
+    /// Gates a host [`PlayInput`] message according to these constraints. Debug `toggle_fly` is preserved.
+    pub fn gate_play_input(&self, mut input: PlayInput) -> PlayInput {
+        if !self.allow_move {
+            input.forward = false;
+            input.back = false;
+            input.left = false;
+            input.right = false;
+            input.up = false;
+            input.down = false;
+        }
+        if !self.allow_jump {
+            input.jump = false;
+        }
+        if !self.allow_sprint {
+            input.fast = false;
+        }
+        if !self.allow_fire {
+            input.fire = false;
+        }
+        if !self.allow_look {
+            input.yaw = 0;
+            input.pitch = 0;
+        }
+        input
+    }
+
+    /// Gates a [`MoveInput`] step according to these constraints, rejecting non-finite axes.
+    pub fn gate_move_input(&self, mut input: MoveInput) -> Result<MoveInput, DownHostError> {
+        if !(input.forward.is_finite() && input.strafe.is_finite()) {
+            return Err(DownHostError::InvalidInput("move input axes must be finite"));
+        }
+        if !self.allow_move {
+            input.forward = 0.0;
+            input.strafe = 0.0;
+        }
+        if !self.allow_jump {
+            input.jump = false;
+        }
+        if !self.allow_look {
+            input.yaw = 0;
+            input.pitch = 0;
+        }
+        Ok(input)
+    }
+
+    /// Applies lowered eye height, crawl speed scale, and pitch clamp onto `base` movement parameters.
+    pub fn apply_to_movement_params(&self, mut base: MovementParams) -> MovementParams {
+        base.speed_fraction *= self.speed_scale;
+        base.base_eye_height = self.eye_height;
+        base.view_pitch_min = self.pitch_min.max(base.view_pitch_min);
+        base.view_pitch_max = self.pitch_max.min(base.view_pitch_max);
+        base
+    }
+
+    /// Computes the camera eye position in uu from `pawn_location`.
+    pub fn camera_eye(&self, pawn_location: [f64; 3]) -> Result<[f64; 3], DownHostError> {
+        if !pawn_location.iter().all(|c| c.is_finite()) {
+            return Err(DownHostError::InvalidInput("pawn location must be finite"));
+        }
+        Ok([pawn_location[0], pawn_location[1], pawn_location[2] + self.eye_height])
+    }
+
+    /// Builds a clamped [`ViewPose`] for the current phase at `pawn_location` and `rotation`.
+    pub fn view_pose(&self, pawn_location: [f64; 3], rotation: Rotator) -> Result<ViewPose, DownHostError> {
+        let eye = self.camera_eye(pawn_location)?;
+        let pitch = normalize_axis(rotation.pitch).clamp(self.pitch_min, self.pitch_max);
+        let yaw = normalize_axis(rotation.yaw);
+        Ok(ViewPose {
+            eye: [eye[0] as f32, eye[1] as f32, eye[2] as f32],
+            rotation: Rotator::new(pitch, yaw, 0),
+            fly: false,
+        })
+    }
+}
+
+/// Which selection tier of `WillowPlayerPawn.GetBestPlayerPlacementPoint` (`ow_mission::stations`) chose the station.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StationSelectionSource {
+    /// `WillowPlayerReplicationInfo.ActiveRespawnCheckpointTeleportActor`.
+    ActiveCheckpoint,
+    /// First travel station in actor order with `bCurrentlyActive == true` or `bShouldBeActive == true`.
+    ActiveStation,
+    /// Nearest travel station to the pawn with `CanResurrectHere(false) == true` (`ResurrectTravelStation`,
+    /// or `FastTravelStation` with `bInitiallyActive == true`).
+    NearestCapableStation,
+}
+
+/// Read-only result of resolving the player's New-U / travel-station respawn point (`resolve_respawn_station`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedRespawnStation {
+    pub source: StationSelectionSource,
+    /// Chosen `FastTravelStation` / `ResurrectTravelStation`, or `None` when resolved directly from
+    /// `PRI.ActiveRespawnCheckpointTeleportActor`.
+    pub station_actor: Option<ObjRef>,
+    /// Chosen `TeleporterDestination` / `StationTeleporterDestination`.
+    pub teleport_dest: ObjRef,
+    /// Chosen exit point actor from `TeleportDest.ExitPoints`.
+    pub exit_point: ObjRef,
+    /// Zero-based index of `exit_point` inside `TeleportDest.ExitPoints`.
+    pub exit_point_index: usize,
+    /// Next round-robin `ExitPointsCounter` value `(exit_point_index + 1) % len`.
+    pub next_exit_counter: i32,
+    /// Respawn coordinates, uu.
+    pub location: [f32; 3],
+    /// Respawn rotation, rotator units.
+    pub rotation: Rotator,
+}
+
+/// Host mover/camera handoff emitted when a bleed-out respawn resolves and commits at a travel station (Link 14).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RespawnHandoff {
+    pub source: StationSelectionSource,
+    pub station_actor: Option<ObjRef>,
+    pub teleport_dest: ObjRef,
+    pub exit_point: ObjRef,
+    pub exit_point_index: usize,
+    pub location: [f32; 3],
+    pub rotation: Rotator,
+    pub restored_health: Option<f32>,
+    pub max_health: Option<f32>,
+    pub restored_shield: Option<f32>,
+    pub max_shield: Option<f32>,
+    pub respawn_fee: Option<i64>,
+}
+
+impl RespawnHandoff {
+    /// Resets `mover` to this respawn transform with `standing_params`, zero velocity, and falling physics (to settle
+    /// onto the station floor).
+    pub fn apply_to_mover(&self, mover: &mut Mover, standing_params: MovementParams) -> Result<(), DownHostError> {
+        if !self.location.iter().all(|c| c.is_finite()) {
+            return Err(DownHostError::InvalidInput("respawn handoff location must be finite"));
+        }
+        if !standing_params.base_eye_height.is_finite() || !standing_params.speed_fraction.is_finite() {
+            return Err(DownHostError::InvalidInput("standing movement params must be finite"));
+        }
+        mover.params = standing_params;
+        mover.location = [
+            f64::from(self.location[0]),
+            f64::from(self.location[1]),
+            f64::from(self.location[2]),
+        ];
+        mover.velocity = ZERO;
+        mover.physics = Physics::Falling;
+        mover.view = Rotator::new(0, normalize_axis(self.rotation.yaw), 0);
+        Ok(())
+    }
+
+    /// Builds the post-respawn [`ViewPose`] at `self.location` plus `standing_eye_height`.
+    pub fn view_pose(&self, standing_eye_height: f64) -> Result<ViewPose, DownHostError> {
+        if !self.location.iter().all(|c| c.is_finite()) || !standing_eye_height.is_finite() {
+            return Err(DownHostError::InvalidInput("respawn location and eye height must be finite"));
+        }
+        Ok(ViewPose {
+            eye: [
+                self.location[0],
+                self.location[1],
+                (f64::from(self.location[2]) + standing_eye_height) as f32,
+            ],
+            rotation: Rotator::new(0, normalize_axis(self.rotation.yaw), 0),
+            fly: false,
+        })
+    }
+}
+
+/// Snapshot of the player pawn's down, bleed-out, Second Wind, and respawn state observed from `ow_world::World`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HostDownState {
+    pub phase: DownPhase,
+    pub is_injured: bool,
+    pub is_dead: bool,
+    pub injured_state: u8,
+    pub injured_dead_state: u8,
+    pub second_wind_reason: u8,
+    pub bleedout_total: f32,
+    pub bleedout_elapsed: f32,
+    pub num_successive_injuries: i32,
+    pub dead_camera_active: bool,
+    pub revive_pct: Option<f32>,
+    pub health: Option<f32>,
+    pub max_health: Option<f32>,
+    pub shield: Option<f32>,
+    pub max_shield: Option<f32>,
+    pub down_count: u32,
+    pub second_wind_count: u32,
+    pub respawn_count: u32,
+    pub active_respawn_handoff: Option<RespawnHandoff>,
+}
+
+impl HostDownState {
+    /// Remaining FFYL bleed-out time in seconds (`0.0` when `bleedout_total <= 0.0` or expired).
+    pub fn bleedout_remaining(&self) -> f32 {
+        if self.bleedout_total > 0.0 && self.bleedout_elapsed.is_finite() {
+            (self.bleedout_total - self.bleedout_elapsed).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Remaining FFYL bleed-out fraction in `[0.0, 1.0]`.
+    pub fn bleedout_fraction(&self) -> f32 {
+        if self.bleedout_total > 0.0 {
+            (self.bleedout_remaining() / self.bleedout_total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Derives [`DownConstraints`] from this snapshot's phase and `config`.
+    pub fn constraints(&self, config: &DownConfig) -> DownConstraints {
+        DownConstraints::for_phase(self.phase, config, self.phase == DownPhase::Respawning)
+    }
+}
+
+/// Discrete lifecycle transitions emitted by [`DownController::step`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum DownEvent {
+    EnteredDown {
+        down_number: u32,
+        total_bleedout: f32,
+        successive_injuries: i32,
+    },
+    TargetedStarted,
+    SecondWindRecovered {
+        reason: u8,
+        restored_health: Option<f32>,
+        restored_shield: Option<f32>,
+    },
+    BleedOutStarted {
+        injured_dead_state: u8,
+    },
+    DeathRagdollStarted,
+    DeathCameraEnded,
+    RespawnReady(RespawnHandoff),
+    RespawnInputRestored,
+    RespawnFeeCharged {
+        before: i64,
+        charged: i64,
+    },
+}
+
+/// Output of one [`DownController::step`] tick.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownStepReport {
+    pub state: HostDownState,
+    pub constraints: DownConstraints,
+    pub events: Vec<DownEvent>,
+    /// Populated on the step when a bleed-out respawn resolves and hands off to the host mover/camera.
+    pub handoff: Option<RespawnHandoff>,
+}
+
+// Cross-boundary types must stay `Send` (decision D18): checked at compile time.
+const _: fn() = || {
+    fn is_send<T: Send>() {}
+    is_send::<DownHostError>();
+    is_send::<DownPhase>();
+    is_send::<DownConfig>();
+    is_send::<DownConstraints>();
+    is_send::<StationSelectionSource>();
+    is_send::<ResolvedRespawnStation>();
+    is_send::<RespawnHandoff>();
+    is_send::<HostDownState>();
+    is_send::<DownEvent>();
+    is_send::<DownStepReport>();
+};
+
+// ---------------------------------------------------------------------------------------------------------------
+// Strict write-free, load-free preflight & reflected property helpers (ParityMode::Off only)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn bad(what: &str, message: impl Into<String>) -> VmError {
+    VmError::Script {
+        function: what.to_string(),
+        message: message.into(),
+    }
+}
+
+fn host_only(vm: &Vm, what: &str) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(NotYet::not_read(
+            format!("{what}: ParityMode::Reference has no host down/respawn layer"),
+            RECORD,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn class_path(space: &ObjectSpace, o: ObjRef) -> String {
+    ow_attr::eval::class_path(space, o)
+}
+
+fn is_a_readonly(space: &ObjectSpace, o: ObjRef, path: &str) -> Result<bool, VmError> {
+    let mut cursor = Some(space.heap.get(o)?.class);
+    let mut steps = 0usize;
+    while let Some(c) = cursor.filter(|_| steps < 256) {
+        steps += 1;
+        let Some(l) = space.classes.get_layout(c) else {
+            return Ok(false);
+        };
+        if l.path().as_str().eq_ignore_ascii_case(path) {
+            return Ok(true);
+        }
+        cursor = l.super_class();
+    }
+    Ok(false)
+}
+
+fn check_resident_read_only(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
+    let space = &vm.space;
+    let obj = space.heap.get(o).map_err(|e| bad(what, format!("object is not live ({e})")))?;
+    if vm.defs.is_unloaded(space, o) {
+        return Err(NotYet::not_read(
+            format!("{what}: {} is an unloaded handle (a load is a write)", class_path(space, o)),
+            RECORD,
+        )
+        .into());
+    }
+    if vm.defs.is_failed(space, o) {
+        return Err(NotYet::not_read(
+            format!("{what}: {} failed to load", class_path(space, o)),
+            RECORD,
+        )
+        .into());
+    }
+    let short = !matches!(obj.origin, Origin::Runtime)
+        && space
+            .classes
+            .get_layout(obj.class)
+            .is_none_or(|l| !l.is_defined() || obj.slots.len() < l.slot_count() as usize);
+    if short {
+        return Err(NotYet::not_read(
+            format!("{what}: {} is a stand-in with no properties", class_path(space, o)),
+            RECORD,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn scalar_prop_opt(
+    vm: &Vm,
+    o: ObjRef,
+    name: &str,
+    what: &str,
+    want: &str,
+    kind_ok: fn(&PropKind) -> bool,
+) -> Result<Option<(PropId, Value)>, VmError> {
+    let space = &vm.space;
+    let class = space.heap.get(o)?.class;
+    let Some(p) = space.prop(class, name) else {
+        return Ok(None);
+    };
+    let cls = class_path(space, o);
+    match space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && kind_ok(&d.kind) => {}
+        Some(d) if d.array_dim != 1 => {
+            return Err(bad(
+                what,
+                format!("{cls}.{name} is a static array of {} (expected scalar)", d.array_dim),
+            ));
+        }
+        _ => {
+            return Err(bad(what, format!("{cls}.{name} is not declared as {want}")));
+        }
+    }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {cls}.{name} was skipped when loading this object or its archetype"),
+            RECORD,
+        )
+        .into());
+    }
+    let v = space.read(o, PropAddr::scalar(p))?.clone();
+    Ok(Some((p, v)))
+}
+
+fn read_bool_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<(PropId, bool)>, VmError> {
+    let Some((p, v)) = scalar_prop_opt(vm, o, name, what, "a bool", |k| matches!(k, PropKind::Bool))? else {
+        return Ok(None);
+    };
+    match v {
+        Value::Bool(b) => Ok(Some((p, b))),
+        other => Err(bad(what, format!("{name} holds {}, not a bool", other.kind_name()))),
+    }
+}
+
+fn read_bool_req(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<(PropId, bool), VmError> {
+    read_bool_opt(vm, o, name, what)?.ok_or_else(|| bad(what, format!("{} declares no {name}", class_path(&vm.space, o))))
+}
+
+fn read_byte_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<(PropId, u8)>, VmError> {
+    let Some((p, v)) = scalar_prop_opt(vm, o, name, what, "a byte", |k| matches!(k, PropKind::Byte { .. }))? else {
+        return Ok(None);
+    };
+    match v {
+        Value::Byte(b) => Ok(Some((p, b))),
+        other => Err(bad(what, format!("{name} holds {}, not a byte", other.kind_name()))),
+    }
+}
+
+fn read_int_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<(PropId, i32)>, VmError> {
+    let Some((p, v)) = scalar_prop_opt(vm, o, name, what, "an int", |k| matches!(k, PropKind::Int))? else {
+        return Ok(None);
+    };
+    match v {
+        Value::Int(i) => Ok(Some((p, i))),
+        other => Err(bad(what, format!("{name} holds {}, not an int", other.kind_name()))),
+    }
+}
+
+fn read_int_or_byte_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<(PropId, PropKind, i32)>, VmError> {
+    let space = &vm.space;
+    let class = space.heap.get(o)?.class;
+    let Some(p) = space.prop(class, name) else {
+        return Ok(None);
+    };
+    let cls = class_path(space, o);
+    let kind = match space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Int | PropKind::Byte { .. }) => d.kind.clone(),
+        Some(d) if d.array_dim != 1 => {
+            return Err(bad(
+                what,
+                format!("{cls}.{name} is a static array of {} (expected scalar)", d.array_dim),
+            ));
+        }
+        _ => return Err(bad(what, format!("{cls}.{name} is not declared as an int or byte"))),
+    };
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(space, o, p) {
+        return Err(NotYet::not_read(
+            format!("{what}: {cls}.{name} was skipped when loading this object or its archetype"),
+            RECORD,
+        )
+        .into());
+    }
+    let v = match space.read(o, PropAddr::scalar(p))? {
+        Value::Int(i) if matches!(kind, PropKind::Int) => *i,
+        Value::Byte(b) if matches!(kind, PropKind::Byte { .. }) => i32::from(*b),
+        other => return Err(bad(what, format!("{name} holds {}, not an int/byte", other.kind_name()))),
+    };
+    Ok(Some((p, kind, v)))
+}
+
+fn read_finite_float_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<(PropId, f32)>, VmError> {
+    let Some((p, v)) = scalar_prop_opt(vm, o, name, what, "a float", |k| {
+        matches!(k, PropKind::Float | PropKind::FloatAttribute)
+    })?
+    else {
+        return Ok(None);
+    };
+    match v {
+        Value::Float(f) if f.is_finite() => Ok(Some((p, f))),
+        Value::Float(f) => Err(bad(what, format!("{name} is not finite ({f})"))),
+        other => Err(bad(what, format!("{name} holds {}, not a float", other.kind_name()))),
+    }
+}
+
+fn read_object_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<(PropId, Option<ObjRef>)>, VmError> {
+    let Some((p, v)) = scalar_prop_opt(vm, o, name, what, "an object", |k| {
+        matches!(k, PropKind::Object { .. } | PropKind::Interface { .. })
+    })?
+    else {
+        return Ok(None);
+    };
+    match v {
+        Value::Object(r) | Value::Interface(r) => Ok(Some((p, r))),
+        Value::None => Ok(Some((p, None))),
+        other => Err(bad(what, format!("{name} holds {}, not an object", other.kind_name()))),
+    }
+}
+
+fn struct_scalar_field<'a>(
+    space: &'a ObjectSpace,
+    s: &'a StructValue,
+    name: &str,
+    what: &str,
+    want: &str,
+    kind_ok: fn(&PropKind) -> bool,
+) -> Result<(usize, &'a Value), VmError> {
+    let layout = space
+        .classes
+        .struct_layout(s.ty)
+        .ok_or_else(|| bad(what, format!("struct {:?} has no layout", s.ty)))?;
+    let id = space
+        .names
+        .find(name)
+        .ok_or_else(|| bad(what, format!("struct {} declares no {name}", layout.path())))?;
+    let (idx, decl) = layout
+        .field(id)
+        .ok_or_else(|| bad(what, format!("struct {} declares no {name}", layout.path())))?;
+    if decl.array_dim != 1 {
+        return Err(bad(
+            what,
+            format!("{}.{name} is a static array of {} (expected scalar)", layout.path(), decl.array_dim),
+        ));
+    }
+    if !kind_ok(&decl.kind) {
+        return Err(bad(what, format!("{}.{name} is not declared as {want}", layout.path())));
+    }
+    let val = s
+        .fields
+        .get(idx as usize)
+        .ok_or_else(|| bad(what, format!("{}.{name} field index out of bounds", layout.path())))?;
+    Ok((idx as usize, val))
+}
+
+fn read_location(vm: &Vm, o: ObjRef, what: &str) -> Result<(PropId, StructId, [f32; 3]), VmError> {
+    let (p, v) = scalar_prop_opt(vm, o, "Location", what, "a Vector struct", |k| matches!(k, PropKind::Struct(_)))?
+        .ok_or_else(|| bad(what, format!("{} declares no Location", class_path(&vm.space, o))))?;
+    let Value::Struct(ref s) = v else {
+        return Err(bad(what, format!("Location holds {}, not a struct", v.kind_name())));
+    };
+    let mut loc = [0.0f32; 3];
+    for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+        let (_, fv) = struct_scalar_field(&vm.space, s, axis, what, "a float", |k| matches!(k, PropKind::Float))?;
+        match fv {
+            Value::Float(f) if f.is_finite() => loc[i] = *f,
+            Value::Float(f) => return Err(bad(what, format!("Location.{axis} is not finite ({f})"))),
+            other => return Err(bad(what, format!("Location.{axis} holds {}, not a float", other.kind_name()))),
+        }
+    }
+    Ok((p, s.ty, loc))
+}
+
+fn read_rotation(vm: &Vm, o: ObjRef, what: &str) -> Result<(PropId, StructId, Rotator), VmError> {
+    let (p, v) = scalar_prop_opt(vm, o, "Rotation", what, "a Rotator struct", |k| matches!(k, PropKind::Struct(_)))?
+        .ok_or_else(|| bad(what, format!("{} declares no Rotation", class_path(&vm.space, o))))?;
+    let Value::Struct(ref s) = v else {
+        return Err(bad(what, format!("Rotation holds {}, not a struct", v.kind_name())));
+    };
+    let mut r = [0i32; 3];
+    for (i, axis) in ["Pitch", "Yaw", "Roll"].iter().enumerate() {
+        let (_, fv) = struct_scalar_field(&vm.space, s, axis, what, "an int", |k| matches!(k, PropKind::Int))?;
+        match fv {
+            Value::Int(n) => r[i] = *n,
+            other => return Err(bad(what, format!("Rotation.{axis} holds {}, not an int", other.kind_name()))),
+        }
+    }
+    Ok((p, s.ty, Rotator::new(r[0], r[1], r[2])))
+}
+
+fn make_vector_value(space: &ObjectSpace, ty: StructId, loc: [f32; 3], what: &str) -> Result<Value, VmError> {
+    let layout = space
+        .classes
+        .struct_layout(ty)
+        .ok_or_else(|| bad(what, format!("Vector struct {ty:?} has no layout")))?;
+    let mut fields = vec![Value::None; layout.slot_count() as usize];
+    for (slot, decl) in layout.fields() {
+        let name = space.names.text(decl.name);
+        let val = if name.eq_ignore_ascii_case("X") {
+            Value::Float(loc[0])
+        } else if name.eq_ignore_ascii_case("Y") {
+            Value::Float(loc[1])
+        } else if name.eq_ignore_ascii_case("Z") {
+            Value::Float(loc[2])
+        } else {
+            space.classes.zero_value(&decl.kind)
+        };
+        if let Some(target) = fields.get_mut(slot as usize) {
+            *target = val;
+        }
+    }
+    Ok(Value::structure(ty, fields))
+}
+
+fn make_rotator_value(space: &ObjectSpace, ty: StructId, rot: Rotator, what: &str) -> Result<Value, VmError> {
+    let layout = space
+        .classes
+        .struct_layout(ty)
+        .ok_or_else(|| bad(what, format!("Rotator struct {ty:?} has no layout")))?;
+    let mut fields = vec![Value::None; layout.slot_count() as usize];
+    for (slot, decl) in layout.fields() {
+        let name = space.names.text(decl.name);
+        let val = if name.eq_ignore_ascii_case("Pitch") {
+            Value::Int(rot.pitch)
+        } else if name.eq_ignore_ascii_case("Yaw") {
+            Value::Int(rot.yaw)
+        } else if name.eq_ignore_ascii_case("Roll") {
+            Value::Int(rot.roll)
+        } else {
+            space.classes.zero_value(&decl.kind)
+        };
+        if let Some(target) = fields.get_mut(slot as usize) {
+            *target = val;
+        }
+    }
+    Ok(Value::structure(ty, fields))
+}
+
+/// Strictly read-only, load-free resolution of a `ResourcePoolReference` property (`HealthPool` / `ShieldPool`)
+/// into `(pool_obj, current, max)`.
+fn read_pool_ref_values(
+    vm: &Vm,
+    owner: ObjRef,
+    prop_name: &str,
+    what: &str,
+) -> Result<Option<(ObjRef, f32, f32)>, VmError> {
+    let Some((_, val)) =
+        scalar_prop_opt(vm, owner, prop_name, what, "a ResourcePoolReference struct", |k| matches!(k, PropKind::Struct(_)))?
+    else {
+        return Ok(None);
+    };
+    let r = ow_world::pools::read_ref(&vm.space, &val)?;
+    if let Some(m) = r.manager {
+        check_resident_read_only(vm, m, what)?;
+    }
+    if let Some(d) = r.data {
+        check_resident_read_only(vm, d, what)?;
+    }
+    let (_, pool_opt) = ow_world::pools::resolve(&vm.space, r)?;
+    let Some(pool) = pool_opt else {
+        return Ok(None);
+    };
+    read_pool_object_values(vm, pool, what).map(Some)
+}
+
+fn read_pool_object_values(vm: &Vm, pool: ObjRef, what: &str) -> Result<(ObjRef, f32, f32), VmError> {
+    check_resident_read_only(vm, pool, what)?;
+    let (_, current) = read_finite_float_opt(vm, pool, "CurrentValue", what)?
+        .ok_or_else(|| bad(what, format!("{} declares no CurrentValue", class_path(&vm.space, pool))))?;
+    let (_, max) = read_finite_float_opt(vm, pool, "MaxValue", what)?
+        .ok_or_else(|| bad(what, format!("{} declares no MaxValue", class_path(&vm.space, pool))))?;
+    Ok((pool, current, max))
+}
+
+/// Resolves the player's optional shield pool read-only and load-free: first `pawn.ShieldPool`, else the first
+/// resident `WillowGame.ShieldResourcePool` slot inside `controller.ResourcePoolManager`.
+fn find_shield_pool_readonly(
+    vm: &Vm,
+    pawn: ObjRef,
+    controller: Option<ObjRef>,
+    what: &str,
+) -> Result<Option<(ObjRef, f32, f32)>, VmError> {
+    if let Some(found) = read_pool_ref_values(vm, pawn, "ShieldPool", what)? {
+        return Ok(Some(found));
+    }
+    let Some(ctrl) = controller else {
+        return Ok(None);
+    };
+    check_resident_read_only(vm, ctrl, what)?;
+    let Some((_, Some(manager))) = read_object_opt(vm, ctrl, "ResourcePoolManager", what)? else {
+        return Ok(None);
+    };
+    check_resident_read_only(vm, manager, what)?;
+    for (_, pool) in ow_world::pools::pools_of(&vm.space, manager)? {
+        check_resident_read_only(vm, pool, what)?;
+        if is_a_readonly(&vm.space, pool, SHIELD_POOL_CLASS)? {
+            return read_pool_object_values(vm, pool, what).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn state_name_readonly(vm: &Vm, o: ObjRef) -> Result<String, VmError> {
+    Ok(match vm.space.heap.get(o)?.state {
+        Some(s) => vm.space.names.text(s).into_owned(),
+        None => String::new(),
+    })
+}
+
+fn is_in_injured_state(vm: &Vm, pawn: ObjRef) -> Result<bool, VmError> {
+    Ok(state_name_readonly(vm, pawn)?.eq_ignore_ascii_case("injured"))
+}
+
+fn read_world_time(world: &World, what: &str) -> Result<f64, VmError> {
+    let vm = &world.vm;
+    let wi = {
+        let actors_rc = world.actors();
+        let actors = actors_rc.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?;
+        actors.world_info()
+    };
+    if let Some(wi) = wi {
+        check_resident_read_only(vm, wi, what)?;
+        if let Some((_, t)) = read_finite_float_opt(vm, wi, "TimeSeconds", what)? {
+            return Ok(f64::from(t));
+        }
+    }
+    let secs = f64::from(vm.clock.time_seconds());
+    if !secs.is_finite() {
+        return Err(bad(what, format!("world clock time is not finite ({secs})")));
+    }
+    Ok(secs)
+}
+
+fn resolve_controller_readonly(
+    vm: &Vm,
+    pawn: ObjRef,
+    controller: Option<ObjRef>,
+    what: &str,
+) -> Result<Option<ObjRef>, VmError> {
+    if let Some(c) = controller {
+        let obj = vm.space.heap.get(c)?;
+        if obj.destroyed {
+            return Err(bad(what, "controller is destroyed"));
+        }
+        check_resident_read_only(vm, c, what)?;
+        return Ok(Some(c));
+    }
+    let Some((_, Some(c))) = read_object_opt(vm, pawn, "Controller", what)? else {
+        return Ok(None);
+    };
+    let obj = vm.space.heap.get(c)?;
+    if obj.destroyed {
+        return Ok(None);
+    }
+    check_resident_read_only(vm, c, what)?;
+    Ok(Some(c))
+}
+
+fn resolve_pri_readonly(
+    vm: &Vm,
+    pawn: ObjRef,
+    controller: Option<ObjRef>,
+    what: &str,
+) -> Result<Option<ObjRef>, VmError> {
+    if let Some(c) = controller
+        && let Some((_, Some(pri))) = read_object_opt(vm, c, "PlayerReplicationInfo", what)?
+        && !vm.space.heap.get(pri)?.destroyed
+    {
+        check_resident_read_only(vm, pri, what)?;
+        return Ok(Some(pri));
+    }
+    if let Some((_, Some(pri))) = read_object_opt(vm, pawn, "PlayerReplicationInfo", what)?
+        && !vm.space.heap.get(pri)?.destroyed
+    {
+        check_resident_read_only(vm, pri, what)?;
+        return Ok(Some(pri));
+    }
+    Ok(None)
+}
+
+/// Checks whether a method on `pawn` is loaded without triggering a class code load.
+/// Returns `Ok(Some(func))` if loaded and present, `Ok(None)` if loaded and absent, or `Err(NotYet::not_read)` if
+/// the class's bytecode has not been loaded yet (a load is a write).
+fn loaded_state_method(vm: &Vm, pawn: ObjRef, name: &str, what: &str) -> Result<Option<FuncId>, VmError> {
+    let entry = vm.space.heap.get(pawn)?;
+    match vm.find_loaded_method(entry.class, name, entry.state) {
+        Some(opt) => Ok(opt),
+        None => Err(NotYet::not_read(
+            format!("{what}: class code for {}.{name} is not loaded (a load is a write)", class_path(&vm.space, pawn)),
+            RECORD,
+        )
+        .into()),
+    }
+}
+
+fn call_loaded_method(vm: &mut Vm, o: ObjRef, func: FuncId, mut args: Vec<Value>) -> Result<Value, VmError> {
+    let params = vm.function(func).map(|d| d.params.clone()).unwrap_or_default();
+    for p in params.iter().skip(args.len()) {
+        args.push(vm.space.classes.zero_value(&p.kind));
+    }
+    Ok(vm.call(func, Some(o), args)?.ret)
+}
+
+fn has_active_respawn_dialog_timer(vm: &Vm, pawn: ObjRef) -> Result<bool, VmError> {
+    let Some(respawn_name) = vm.space.names.find("ShowRespawnDialog") else {
+        return Ok(false);
+    };
+    let Some(timers) = vm.service::<ow_world::timers::Timers>() else {
+        return Ok(false);
+    };
+    let borrowed = timers.try_borrow().map_err(|_| VmError::ServiceBorrowed("Timers"))?;
+    for entry in borrowed.of(pawn) {
+        if entry.func == respawn_name && entry.rate > 0.0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Respawn station & exit-point resolution (read-only & load-free; ParityMode::Off only)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Reads `ExitPoints` on a `TeleporterDestination` and resolves the next round-robin exit point without writing
+/// `ExitPointsCounter` (`NATIVE_DOWN_TIMERS.md`, `ow_mission::stations`; host stand-in omits unread
+/// `Actor.CollidingActors` overlap check, UNVERIFIED).
+fn resolve_exit_point_readonly(
+    vm: &Vm,
+    dest: ObjRef,
+    source: StationSelectionSource,
+    station_actor: Option<ObjRef>,
+    what: &str,
+) -> Result<ResolvedRespawnStation, VmError> {
+    check_resident_read_only(vm, dest, what)?;
+    if !is_a_readonly(&vm.space, dest, TELEPORTER_DEST_CLASS)?
+        && !is_a_readonly(&vm.space, dest, STATION_DEST_CLASS)?
+    {
+        return Err(bad(
+            what,
+            format!("{} is not a TeleporterDestination", class_path(&vm.space, dest)),
+        ));
+    }
+
+    let space = &vm.space;
+    let class = space.heap.get(dest)?.class;
+    let p_exits = space
+        .prop(class, "ExitPoints")
+        .ok_or_else(|| bad(what, format!("{} declares no ExitPoints", class_path(space, dest))))?;
+    match space.classes.decl(p_exits) {
+        Some(d) if d.array_dim == 1 => match &d.kind {
+            PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }) => {}
+            _ => {
+                return Err(bad(
+                    what,
+                    format!("{}.ExitPoints is not declared as an array of objects", class_path(space, dest)),
+                ));
+            }
+        },
+        Some(d) => {
+            return Err(bad(
+                what,
+                format!("{}.ExitPoints is a static array of {} (expected dynamic array)", class_path(space, dest), d.array_dim),
+            ));
+        }
+        None => return Err(bad(what, "ExitPoints has no declaration")),
+    }
+    if vm.defs.is_skipped_or_inherited(space, dest, p_exits) {
+        return Err(NotYet::not_read(
+            format!("{what}: {}.ExitPoints was skipped when loading this object or its archetype", class_path(space, dest)),
+            RECORD,
+        )
+        .into());
+    }
+    let exits = match space.read(dest, PropAddr::scalar(p_exits))? {
+        Value::Array(items) => items.as_ref().clone(),
+        other => return Err(bad(what, format!("ExitPoints holds {}, not an array", other.kind_name()))),
+    };
+    if exits.is_empty() {
+        return Err(NotYet::not_read(EMPTY_EXIT_POINTS_REFUSAL, RECORD).into());
+    }
+
+    // Validate every element type and collect candidate exit actors.
+    let mut exit_refs: Vec<Option<ObjRef>> = Vec::with_capacity(exits.len());
+    for (i, item) in exits.iter().enumerate() {
+        match item {
+            Value::Object(r) => exit_refs.push(*r),
+            Value::None => exit_refs.push(None),
+            other => {
+                return Err(bad(
+                    what,
+                    format!("ExitPoints[{i}] holds {}, not an object", other.kind_name()),
+                ));
+            }
+        }
+    }
+
+    let counter = read_int_opt(vm, dest, "ExitPointsCounter", what)?.map_or(0, |(_, n)| n);
+    let len = exit_refs.len();
+    let start = counter.rem_euclid(len as i32) as usize;
+
+    // Pass 1: non-vehicle exit points starting from `ExitPointsCounter` round-robin; pass 2: vehicle exit points.
+    let mut chosen: Option<(usize, ObjRef)> = None;
+    for pass_vehicle in [false, true] {
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            let Some(actor) = exit_refs[idx] else {
+                continue;
+            };
+            let entry = vm.space.heap.get(actor)?;
+            if entry.destroyed {
+                continue;
+            }
+            check_resident_read_only(vm, actor, what)?;
+            if read_bool_opt(vm, actor, "bDeleteMe", what)?.is_some_and(|(_, b)| b) {
+                continue;
+            }
+            let is_vehicle = read_bool_opt(vm, actor, "bVehicleExitPoint", what)?.is_some_and(|(_, b)| b);
+            if is_vehicle == pass_vehicle {
+                chosen = Some((idx, actor));
+                break;
+            }
+        }
+        if chosen.is_some() {
+            break;
+        }
+    }
+
+    let Some((exit_point_index, exit_point)) = chosen else {
+        return Err(NotYet::not_read(EMPTY_EXIT_POINTS_REFUSAL, RECORD).into());
+    };
+    let (_, _, location) = read_location(vm, exit_point, what)?;
+    let (_, _, rotation) = read_rotation(vm, exit_point, what)?;
+    let next_exit_counter = ((exit_point_index + 1) % len) as i32;
+
+    Ok(ResolvedRespawnStation {
+        source,
+        station_actor,
+        teleport_dest: dest,
+        exit_point,
+        exit_point_index,
+        next_exit_counter,
+        location,
+        rotation,
+    })
+}
+
+/// Resolves the player's respawn station and exit-point transform in `world` (`ParityMode::Off`, strictly read-only
+/// and load-free, matching `WillowPlayerPawn.GetBestPlayerPlacementPoint` and `TeleporterDestination.GetNextExitPoint`
+/// in `ow_mission::stations`).
+///
+/// Selection order:
+/// 1. `PlayerReplicationInfo.ActiveRespawnCheckpointTeleportActor`, when set;
+/// 2. Else the first travel station in `world.actors()` order with `bCurrentlyActive == true` or
+///    `bShouldBeActive == true`;
+/// 3. Else the nearest travel station to `pawn.Location` that can resurrect (`ResurrectTravelStation`, or
+///    `FastTravelStation` whose resident `TravelDefinition` / `StationDefinition` has `bInitiallyActive == true`);
+/// 4. Else `Err(VmError::NotYet(NotRead))` ([`NO_STATION_REFUSAL`]) without inventing a fallback origin (rule R3).
+pub fn resolve_respawn_station(
+    world: &World,
+    pawn: ObjRef,
+    controller: Option<ObjRef>,
+) -> Result<ResolvedRespawnStation, VmError> {
+    const WHAT: &str = "resolve_respawn_station";
+    let vm = &world.vm;
+    host_only(vm, WHAT)?;
+
+    let pawn_entry = vm.space.heap.get(pawn)?;
+    if pawn_entry.destroyed {
+        return Err(bad(WHAT, "player pawn is destroyed"));
+    }
+    check_resident_read_only(vm, pawn, WHAT)?;
+    if !is_a_readonly(&vm.space, pawn, PAWN_CLASS)? {
+        return Err(bad(WHAT, format!("{} is not an Engine.Pawn", class_path(&vm.space, pawn))));
+    }
+    let (_, _, pawn_loc) = read_location(vm, pawn, WHAT)?;
+    let effective_ctrl = resolve_controller_readonly(vm, pawn, controller, WHAT)?;
+
+    // Tier 1: replication info's active checkpoint destination.
+    if let Some(pri) = resolve_pri_readonly(vm, pawn, effective_ctrl, WHAT)?
+        && let Some((_, Some(dest))) = read_object_opt(vm, pri, "ActiveRespawnCheckpointTeleportActor", WHAT)?
+        && !vm.space.heap.get(dest)?.destroyed
+    {
+        return resolve_exit_point_readonly(vm, dest, StationSelectionSource::ActiveCheckpoint, None, WHAT);
+    }
+
+    // Tier 2 & Tier 3: walk placed/spawned world actors in deterministic actor order.
+    let actor_list = {
+        let actors_rc = world.actors();
+        let actors = actors_rc.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?;
+        actors.list().to_vec()
+    };
+
+    let mut first_active: Option<ObjRef> = None;
+    let mut nearest_capable: Option<(ObjRef, f64)> = None;
+
+    for actor in actor_list {
+        let entry = vm.space.heap.get(actor)?;
+        if entry.destroyed {
+            continue;
+        }
+        let is_fast = is_a_readonly(&vm.space, actor, FAST_TRAVEL_STATION_CLASS)?;
+        let is_resurrect = !is_fast && is_a_readonly(&vm.space, actor, RESURRECT_STATION_CLASS)?;
+        if !is_fast && !is_resurrect {
+            continue;
+        }
+        check_resident_read_only(vm, actor, WHAT)?;
+        if read_bool_opt(vm, actor, "bDeleteMe", WHAT)?.is_some_and(|(_, b)| b) {
+            continue;
+        }
+        let active = read_bool_opt(vm, actor, "bCurrentlyActive", WHAT)?.is_some_and(|(_, b)| b)
+            || read_bool_opt(vm, actor, "bShouldBeActive", WHAT)?.is_some_and(|(_, b)| b);
+        if active && first_active.is_none() {
+            first_active = Some(actor);
+        }
+
+        let can_resurrect = if is_resurrect {
+            true
+        } else if active {
+            true
+        } else {
+            // FastTravelStation.CanResurrectHere: checks TravelDefinition (else StationDefinition).bInitiallyActive.
+            let def_opt = match read_object_opt(vm, actor, "TravelDefinition", WHAT)? {
+                Some((_, Some(r))) => Some(r),
+                _ => read_object_opt(vm, actor, "StationDefinition", WHAT)?.and_then(|(_, r)| r),
+            };
+            if let Some(def) = def_opt {
+                check_resident_read_only(vm, def, WHAT)?;
+                read_bool_opt(vm, def, "bInitiallyActive", WHAT)?.is_some_and(|(_, b)| b)
+            } else {
+                false
+            }
+        };
+
+        if can_resurrect {
+            let (_, _, sloc) = read_location(vm, actor, WHAT)?;
+            let dx = f64::from(sloc[0]) - f64::from(pawn_loc[0]);
+            let dy = f64::from(sloc[1]) - f64::from(pawn_loc[1]);
+            let dz = f64::from(sloc[2]) - f64::from(pawn_loc[2]);
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if nearest_capable.is_none_or(|(_, best)| dist_sq < best) {
+                nearest_capable = Some((actor, dist_sq));
+            }
+        }
+    }
+
+    let (source, station) = if let Some(s) = first_active {
+        (StationSelectionSource::ActiveStation, s)
+    } else if let Some((s, _)) = nearest_capable {
+        (StationSelectionSource::NearestCapableStation, s)
+    } else {
+        return Err(NotYet::not_read(NO_STATION_REFUSAL, RECORD).into());
+    };
+
+    let Some((_, Some(dest))) = read_object_opt(vm, station, "TeleportDest", WHAT)? else {
+        return Err(NotYet::not_read(MISSING_TELEPORT_DEST_REFUSAL, RECORD).into());
+    };
+    if vm.space.heap.get(dest)?.destroyed {
+        return Err(NotYet::not_read(MISSING_TELEPORT_DEST_REFUSAL, RECORD).into());
+    }
+    resolve_exit_point_readonly(vm, dest, source, Some(station), WHAT)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// DownController: host down-state observation, gating, and respawn lifecycle facade
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Stateful host down-state and respawn controller for `ow-host --play` in `ParityMode::Off`.
+#[derive(Debug, Clone)]
+pub struct DownController {
+    config: DownConfig,
+    state: HostDownState,
+    down_at: Option<f64>,
+    targeted_sent: bool,
+    dead_at: Option<f64>,
+    ragdoll_sent: bool,
+    camera_ended: bool,
+    respawn_started_at: Option<f64>,
+    respawn_input_restored: bool,
+    respawn_dialog_sent: bool,
+}
+
+impl Default for DownController {
+    fn default() -> Self {
+        Self::new(DownConfig::default()).expect("default DownConfig is valid")
+    }
+}
+
+impl DownController {
+    /// Creates a new controller with validated `config`.
+    pub fn new(config: DownConfig) -> Result<Self, DownHostError> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            state: HostDownState::default(),
+            down_at: None,
+            targeted_sent: false,
+            dead_at: None,
+            ragdoll_sent: false,
+            camera_ended: false,
+            respawn_started_at: None,
+            respawn_input_restored: false,
+            respawn_dialog_sent: false,
+        })
+    }
+
+    pub fn config(&self) -> &DownConfig {
+        &self.config
+    }
+
+    pub fn state(&self) -> &HostDownState {
+        &self.state
+    }
+
+    /// Current movement, camera, and input constraints for the active [`DownPhase`].
+    pub fn constraints(&self) -> DownConstraints {
+        let hidden = self.state.phase == DownPhase::Respawning && !self.respawn_input_restored;
+        DownConstraints::for_phase(self.state.phase, &self.config, hidden)
+    }
+
+    /// Strictly read-only, load-free observation of `pawn`'s down/FFYL state from `world` (`ParityMode::Off` only).
+    ///
+    /// Performs zero heap writes, zero lazy loads, and zero RNG draws. Refuses `ParityMode::Reference` write-free.
+    pub fn observe(&self, world: &World, pawn: ObjRef) -> Result<HostDownState, VmError> {
+        const WHAT: &str = "DownController::observe";
+        let vm = &world.vm;
+        host_only(vm, WHAT)?;
+
+        let entry = vm.space.heap.get(pawn)?;
+        if entry.destroyed {
+            return Err(bad(WHAT, "player pawn is destroyed"));
+        }
+        check_resident_read_only(vm, pawn, WHAT)?;
+        if !is_a_readonly(&vm.space, pawn, PAWN_CLASS)? {
+            return Err(bad(WHAT, format!("{} is not an Engine.Pawn", class_path(&vm.space, pawn))));
+        }
+
+        let (_, is_injured) = read_bool_req(vm, pawn, "bIsInjured", WHAT)?;
+        let delete_me = read_bool_opt(vm, pawn, "bDeleteMe", WHAT)?.is_some_and(|(_, b)| b);
+        let dead_flag = read_bool_opt(vm, pawn, "bIsDead", WHAT)?.is_some_and(|(_, b)| b);
+        let is_dead = delete_me || dead_flag;
+
+        let injured_state = read_byte_opt(vm, pawn, "InjuredState", WHAT)?.map_or(0, |(_, b)| b);
+        let injured_dead_state = read_byte_opt(vm, pawn, "InjuredDeadState", WHAT)?.map_or(0, |(_, b)| b);
+        let second_wind_reason = read_byte_opt(vm, pawn, "SecondWindReason", WHAT)?.map_or(0, |(_, b)| b);
+        let bleedout_total = read_finite_float_opt(vm, pawn, "TotalBleedoutTime", WHAT)?.map_or(0.0, |(_, f)| f);
+        let bleedout_elapsed =
+            read_finite_float_opt(vm, pawn, "flInjuredTargetedTime", WHAT)?.map_or(0.0, |(_, f)| f);
+        let num_successive_injuries =
+            read_int_or_byte_opt(vm, pawn, "NumSuccessiveInjuries", WHAT)?.map_or(0, |(_, _, n)| n);
+        let dead_camera_active =
+            read_bool_opt(vm, pawn, "bInjuredDeadCameraActive", WHAT)?.is_some_and(|(_, b)| b);
+
+        let effective_ctrl = resolve_controller_readonly(vm, pawn, None, WHAT)?;
+        let revive_pct = match resolve_pri_readonly(vm, pawn, effective_ctrl, WHAT)? {
+            Some(pri) => read_finite_float_opt(vm, pri, "RevivePct", WHAT)?.map(|(_, f)| f),
+            None => None,
+        };
+
+        let (health, max_health) = match read_pool_ref_values(vm, pawn, "HealthPool", WHAT)? {
+            Some((_, cur, max)) => (Some(cur), Some(max)),
+            None => (None, None),
+        };
+        let (shield, max_shield) = match find_shield_pool_readonly(vm, pawn, effective_ctrl, WHAT)? {
+            Some((_, cur, max)) => (Some(cur), Some(max)),
+            None => (None, None),
+        };
+
+        let phase = if is_injured {
+            if injured_dead_state != 0 {
+                DownPhase::BleedingOut
+            } else {
+                DownPhase::Downed
+            }
+        } else if self.state.phase == DownPhase::Respawning && !self.respawn_input_restored {
+            DownPhase::Respawning
+        } else {
+            DownPhase::Alive
+        };
+
+        Ok(HostDownState {
+            phase,
+            is_injured,
+            is_dead,
+            injured_state,
+            injured_dead_state,
+            second_wind_reason,
+            bleedout_total,
+            bleedout_elapsed,
+            num_successive_injuries,
+            dead_camera_active,
+            revive_pct,
+            health,
+            max_health,
+            shield,
+            max_shield,
+            down_count: self.state.down_count,
+            second_wind_count: self.state.second_wind_count,
+            respawn_count: self.state.respawn_count,
+            active_respawn_handoff: self.state.active_respawn_handoff.clone(),
+        })
+    }
+
+    /// Resolves the respawn station transform, validates every write in a strictly write-free and load-free preflight,
+    /// commits the respawn state on `pawn` (and `ExitPointsCounter` on the station destination), restores health and
+    /// shield pools, and returns the [`RespawnHandoff`] for the host mover and camera (`ParityMode::Off` only).
+    ///
+    /// If no active/capable station exists, if `ExitPoints` is empty, if any referenced object is unloaded, or if any
+    /// pool hook refuses, this method returns `Err` with **zero** heap writes, **zero** lazy loads, and **zero** RNG
+    /// draws. If a `NotYet` occurs after a write starts, it is tagged `"stopped after partial writes: "`.
+    pub fn complete_station_respawn(
+        &mut self,
+        world: &mut World,
+        pawn: ObjRef,
+        controller: Option<ObjRef>,
+    ) -> Result<RespawnHandoff, VmError> {
+        const WHAT: &str = "DownController::complete_station_respawn";
+        host_only(&world.vm, WHAT)?;
+        let before = Counters::read(&world.vm);
+        let plan = preflight_station_respawn(world, pawn, controller, &self.config, WHAT)?;
+        let now = read_world_time(world, WHAT)?;
+
+        let handoff = commit_station_respawn(&mut world.vm, pawn, &plan)
+            .map_err(|e| after_counted_writes(&world.vm, before, e))?;
+
+        self.down_at = None;
+        self.targeted_sent = false;
+        self.dead_at = None;
+        self.ragdoll_sent = false;
+        self.camera_ended = false;
+        self.respawn_started_at = Some(now);
+        self.respawn_input_restored = false;
+        self.respawn_dialog_sent = false;
+        self.state.respawn_count = self.state.respawn_count.saturating_add(1);
+        self.state.phase = DownPhase::Respawning;
+        self.state.is_injured = false;
+        self.state.injured_state = 0;
+        self.state.injured_dead_state = 0;
+        self.state.second_wind_reason = 0;
+        self.state.num_successive_injuries = 0;
+        self.state.dead_camera_active = false;
+        self.state.health = handoff.restored_health;
+        self.state.max_health = handoff.max_health;
+        self.state.shield = handoff.restored_shield;
+        self.state.max_shield = handoff.max_shield;
+        self.state.active_respawn_handoff = Some(handoff.clone());
+
+        Ok(handoff)
+    }
+
+    /// Advances the host down-state and respawn lifecycle by `dt` seconds (`ParityMode::Off` only).
+    ///
+    /// - Strictly validates `ParityMode::Off`, `dt > 0.0 && dt.is_finite()`, pawn/controller residency, and scalar
+    ///   field schemas before any write.
+    /// - Observes `Alive -> Downed`, `Downed -> Alive` (Second Wind), and `Downed -> BleedingOut` transitions.
+    /// - When `pawn` is in the UnrealScript `injured` state, drives `SwitchToSidearm`, `Tick(dt)`,
+    ///   `InjuredDeathAnimDone`, `CalcInjuredDeadCamera(dt)`, and `ow_world::timers::update_pass` cleanly without
+    ///   lazy class loads during preflight.
+    /// - When bleed-out finishes (`InjuredDeadState != 0 && !bInjuredDeadCameraActive`, or script exited `injured`
+    ///   after `CalcInjuredDeadCamera` ended), resolves the respawn station transform and emits
+    ///   [`DownEvent::RespawnReady`] with a [`RespawnHandoff`].
+    /// - During `DownPhase::Respawning`, tracks the holding-cell hidden window, input-return unlock, and optional
+    ///   `ShowRespawnDialog` fee callback.
+    /// - Any `NotYet` raised after an actual write/load/RNG draw carries `"stopped after partial writes: "`.
+    pub fn step(
+        &mut self,
+        world: &mut World,
+        pawn: ObjRef,
+        controller: Option<ObjRef>,
+        dt: f64,
+    ) -> Result<DownStepReport, VmError> {
+        const WHAT: &str = "DownController::step";
+        host_only(&world.vm, WHAT)?;
+        if !(dt.is_finite() && dt > 0.0) {
+            return Err(bad(WHAT, format!("dt must be finite and > 0, got {dt}")));
+        }
+
+        let before = Counters::read(&world.vm);
+        let effective_ctrl = resolve_controller_readonly(&world.vm, pawn, controller, WHAT)?;
+        let observed = self.observe(world, pawn)?;
+        let now = read_world_time(world, WHAT)?;
+        let in_script_injured = is_in_injured_state(&world.vm, pawn)?;
+
+        // Write-free, load-free preflight of any loaded script callbacks we may invoke on `pawn` this step.
+        let (fn_switch, fn_tick, fn_ragdoll, fn_cam) = if in_script_injured {
+            (
+                loaded_state_method(&world.vm, pawn, "SwitchToSidearm", WHAT)?,
+                loaded_state_method(&world.vm, pawn, "Tick", WHAT)?,
+                loaded_state_method(&world.vm, pawn, "InjuredDeathAnimDone", WHAT)?,
+                loaded_state_method(&world.vm, pawn, "CalcInjuredDeadCamera", WHAT)?,
+            )
+        } else {
+            (None, None, None, None)
+        };
+
+        let prev_phase = self.state.phase;
+        let mut events = Vec::new();
+        let mut handoff: Option<RespawnHandoff> = None;
+
+        // 1. Detect Alive (or finished Respawning) -> Downed entry.
+        if observed.is_injured && prev_phase != DownPhase::Downed && prev_phase != DownPhase::BleedingOut {
+            self.down_at = Some(now);
+            self.targeted_sent = observed.injured_state >= 2;
+            self.dead_at = (observed.injured_dead_state != 0).then_some(now);
+            self.ragdoll_sent = observed.injured_dead_state >= 4;
+            self.camera_ended = false;
+            self.respawn_started_at = None;
+            self.respawn_input_restored = false;
+            self.respawn_dialog_sent = false;
+            self.state.active_respawn_handoff = None;
+            self.state.down_count = self.state.down_count.saturating_add(1);
+            events.push(DownEvent::EnteredDown {
+                down_number: self.state.down_count,
+                total_bleedout: observed.bleedout_total,
+                successive_injuries: observed.num_successive_injuries,
+            });
+            if observed.injured_dead_state != 0 {
+                events.push(DownEvent::BleedOutStarted {
+                    injured_dead_state: observed.injured_dead_state,
+                });
+            }
+        }
+
+        // 2. Drive loaded UnrealScript `injured` state callbacks when present.
+        if in_script_injured && observed.is_injured {
+            let down_at = self.down_at.unwrap_or(now);
+            if !self.targeted_sent && now - down_at >= self.config.special_move_end_delay - EPSILON {
+                if let Some(f) = fn_switch {
+                    call_loaded_method(&mut world.vm, pawn, f, Vec::new())
+                        .map_err(|e| after_counted_writes(&world.vm, before, e))?;
+                }
+                self.targeted_sent = true;
+                events.push(DownEvent::TargetedStarted);
+            }
+
+            if let Some(f) = fn_tick {
+                call_loaded_method(&mut world.vm, pawn, f, vec![Value::Float(dt as f32)])
+                    .map_err(|e| after_counted_writes(&world.vm, before, e))?;
+            }
+
+            let mid_dead_state = read_byte_opt(&world.vm, pawn, "InjuredDeadState", WHAT)
+                .map_err(|e| after_counted_writes(&world.vm, before, e))?
+                .map_or(0, |(_, b)| b);
+            if self.dead_at.is_none() && mid_dead_state != 0 {
+                self.dead_at = Some(now);
+                events.push(DownEvent::BleedOutStarted {
+                    injured_dead_state: mid_dead_state,
+                });
+            }
+
+            if let Some(dead_at) = self.dead_at
+                && !self.ragdoll_sent
+                && is_in_injured_state(&world.vm, pawn)?
+                && now - dead_at >= self.config.ragdoll_delay - EPSILON
+            {
+                if let Some(f) = fn_ragdoll {
+                    call_loaded_method(&mut world.vm, pawn, f, Vec::new())
+                        .map_err(|e| after_counted_writes(&world.vm, before, e))?;
+                }
+                self.ragdoll_sent = true;
+                events.push(DownEvent::DeathRagdollStarted);
+            }
+
+            if self.dead_at.is_some()
+                && !self.camera_ended
+                && is_in_injured_state(&world.vm, pawn)?
+                && read_bool_opt(&world.vm, pawn, "bInjuredDeadCameraActive", WHAT)
+                    .map_err(|e| after_counted_writes(&world.vm, before, e))?
+                    .is_some_and(|(_, b)| b)
+            {
+                if let Some(f) = fn_cam {
+                    call_loaded_method(&mut world.vm, pawn, f, vec![Value::Float(dt as f32)])
+                        .map_err(|e| after_counted_writes(&world.vm, before, e))?;
+                }
+                let still_active = read_bool_opt(&world.vm, pawn, "bInjuredDeadCameraActive", WHAT)
+                    .map_err(|e| after_counted_writes(&world.vm, before, e))?
+                    .is_some_and(|(_, b)| b);
+                if !still_active {
+                    self.camera_ended = true;
+                    events.push(DownEvent::DeathCameraEnded);
+                }
+            }
+        }
+
+        // Advance actor timers if the world installed the `Timers` service (only when pawn has timers).
+        let has_timers = world
+            .vm
+            .service::<ow_world::timers::Timers>()
+            .map(|t| t.try_borrow().map_err(|_| VmError::ServiceBorrowed("Timers")).map(|g| !g.of(pawn).is_empty()))
+            .transpose()?
+            .unwrap_or(false);
+        if has_timers {
+            ow_world::timers::update_pass(&mut world.vm, pawn, dt as f32)
+                .map_err(|e| after_counted_writes(&world.vm, before, e))?;
+        }
+
+        // 3. Re-observe post-tick state and resolve transitions.
+        let mut after = self
+            .observe(world, pawn)
+            .map_err(|e| after_counted_writes(&world.vm, before, e))?;
+
+        let was_down_or_bleeding = matches!(prev_phase, DownPhase::Downed | DownPhase::BleedingOut)
+            || observed.is_injured;
+
+        if was_down_or_bleeding && !after.is_injured {
+            if self.camera_ended || prev_phase == DownPhase::BleedingOut {
+                // Script completed `InjuredRespawn` after death camera ended: resolve station transform for handoff.
+                let resolved = resolve_respawn_station(world, pawn, effective_ctrl)
+                    .map_err(|e| after_counted_writes(&world.vm, before, e))?;
+                let made = RespawnHandoff {
+                    source: resolved.source,
+                    station_actor: resolved.station_actor,
+                    teleport_dest: resolved.teleport_dest,
+                    exit_point: resolved.exit_point,
+                    exit_point_index: resolved.exit_point_index,
+                    location: resolved.location,
+                    rotation: resolved.rotation,
+                    restored_health: after.health,
+                    max_health: after.max_health,
+                    restored_shield: after.shield,
+                    max_shield: after.max_shield,
+                    respawn_fee: None,
+                };
+                self.down_at = None;
+                self.targeted_sent = false;
+                self.dead_at = None;
+                self.ragdoll_sent = false;
+                self.camera_ended = false;
+                self.respawn_started_at = Some(now);
+                self.respawn_input_restored = false;
+                self.respawn_dialog_sent = false;
+                self.state.respawn_count = self.state.respawn_count.saturating_add(1);
+                after.phase = DownPhase::Respawning;
+                after.respawn_count = self.state.respawn_count;
+                after.active_respawn_handoff = Some(made.clone());
+                events.push(DownEvent::RespawnReady(made.clone()));
+                handoff = Some(made);
+            } else {
+                // Second Wind recovery back to healthy standing state.
+                let reason = if after.second_wind_reason != 0 {
+                    after.second_wind_reason
+                } else {
+                    observed.second_wind_reason
+                };
+                self.down_at = None;
+                self.targeted_sent = false;
+                self.dead_at = None;
+                self.ragdoll_sent = false;
+                self.camera_ended = false;
+                self.state.second_wind_count = self.state.second_wind_count.saturating_add(1);
+                after.phase = DownPhase::Alive;
+                after.second_wind_count = self.state.second_wind_count;
+                events.push(DownEvent::SecondWindRecovered {
+                    reason,
+                    restored_health: after.health,
+                    restored_shield: after.shield,
+                });
+            }
+        } else if after.is_injured && after.injured_dead_state != 0 {
+            if self.dead_at.is_none() {
+                self.dead_at = Some(now);
+                events.push(DownEvent::BleedOutStarted {
+                    injured_dead_state: after.injured_dead_state,
+                });
+            }
+            if !after.dead_camera_active && fn_cam.is_none() {
+                // Death camera finished (or synthetic pawn without `CalcInjuredDeadCamera` finished bleeding out):
+                // run write-free preflight + station respawn commit.
+                if prev_phase == DownPhase::BleedingOut || observed.dead_camera_active {
+                    events.push(DownEvent::DeathCameraEnded);
+                }
+                let made = self
+                    .complete_station_respawn(world, pawn, effective_ctrl)
+                    .map_err(|e| after_counted_writes(&world.vm, before, e))?;
+                after = self
+                    .observe(world, pawn)
+                    .map_err(|e| after_counted_writes(&world.vm, before, e))?;
+                after.phase = DownPhase::Respawning;
+                after.respawn_count = self.state.respawn_count;
+                after.active_respawn_handoff = Some(made.clone());
+                events.push(DownEvent::RespawnReady(made.clone()));
+                handoff = Some(made);
+            }
+        } else if self.state.phase == DownPhase::Respawning {
+            // 4. Advance post-respawn hold / re-rez input lock.
+            let started = self.respawn_started_at.unwrap_or(now);
+            let elapsed = (now - started).max(0.0);
+            if !self.respawn_input_restored
+                && elapsed >= self.config.respawn_hold_duration + self.config.respawn_input_return_delay - EPSILON
+            {
+                self.respawn_input_restored = true;
+                after.phase = DownPhase::Alive;
+                events.push(DownEvent::RespawnInputRestored);
+            }
+        }
+
+        // 5. Post-respawn `ShowRespawnDialog` fee callback (11.8 s after `ResurrectPlayer`, which falls 2.0 s AFTER
+        //    input returns at 9.8 s in `COMBAT_DOWN_RESPAWN.md`, so it runs independently of `DownPhase::Respawning`).
+        if let Some(started) = self.respawn_started_at
+            && !self.respawn_dialog_sent
+            && (now - started).max(0.0) >= self.config.respawn_dialog_delay - EPSILON
+            && !has_active_respawn_dialog_timer(&world.vm, pawn)?
+        {
+            if let Some(f) = loaded_state_method(&world.vm, pawn, "ShowRespawnDialog", WHAT)
+                .map_err(|e| after_counted_writes(&world.vm, before, e))?
+            {
+                let pri = resolve_pri_readonly(&world.vm, pawn, effective_ctrl, WHAT)
+                    .map_err(|e| after_counted_writes(&world.vm, before, e))?;
+                let cash_before = match pri {
+                    Some(info) => Some(
+                        ow_combat::down::currency_on_hand(&mut world.vm, info, 0)
+                            .map_err(|e| after_counted_writes(&world.vm, before, e))?,
+                    ),
+                    None => None,
+                };
+                call_loaded_method(&mut world.vm, pawn, f, Vec::new())
+                    .map_err(|e| after_counted_writes(&world.vm, before, e))?;
+                self.respawn_dialog_sent = true;
+                if let (Some(info), Some(cash_b)) = (pri, cash_before) {
+                    let cash_after = ow_combat::down::currency_on_hand(&mut world.vm, info, 0)
+                        .map_err(|e| after_counted_writes(&world.vm, before, e))?;
+                    let charged = cash_b.saturating_sub(cash_after);
+                    if let Some(h) = self.state.active_respawn_handoff.as_mut() {
+                        h.respawn_fee = Some(charged);
+                    }
+                    after.active_respawn_handoff = self.state.active_respawn_handoff.clone();
+                    events.push(DownEvent::RespawnFeeCharged {
+                        before: cash_b,
+                        charged,
+                    });
+                }
+            } else {
+                // Class code is loaded (or synthetic without script) and defines no `ShowRespawnDialog`.
+                self.respawn_dialog_sent = true;
+            }
+        }
+
+        self.state = after.clone();
+        let pawn_hidden = if self.state.phase == DownPhase::Respawning {
+            let started = self.respawn_started_at.unwrap_or(now);
+            let elapsed = (now - started).max(0.0);
+            elapsed < self.config.respawn_hold_duration + self.config.respawn_reveal_delay - EPSILON
+        } else {
+            false
+        };
+        let constraints = DownConstraints::for_phase(self.state.phase, &self.config, pawn_hidden);
+
+        Ok(DownStepReport {
+            state: after,
+            constraints,
+            events,
+            handoff,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Write-free preflight & commit plan for station respawn (complete_station_respawn)
+// ---------------------------------------------------------------------------------------------------------------
+
+struct StationRespawnPlan {
+    resolved: ResolvedRespawnStation,
+    p_location: PropId,
+    val_location: Value,
+    p_rotation: PropId,
+    val_rotation: Value,
+    p_is_injured: PropId,
+    opt_injured_state: Option<PropId>,
+    opt_injured_dead_state: Option<PropId>,
+    opt_second_wind_reason: Option<PropId>,
+    opt_successive: Option<(PropId, Value)>,
+    opt_dead_cam: Option<PropId>,
+    opt_exit_counter: Option<PropId>,
+    health_pool: Option<(ObjRef, f32, f32)>,
+    shield_pool: Option<(ObjRef, f32, f32)>,
+}
+
+/// Write-free, load-free preflight matching `ow_world::pools::set_current` so a malformed pool, unloaded
+/// `Definition`/`Resource`, or missing `ShieldPostStampHookOff` refuses BEFORE any respawn write commits.
+fn preflight_pool_set_current(vm: &Vm, pool: ObjRef, target: f32, what: &str) -> Result<(), VmError> {
+    check_resident_read_only(vm, pool, what)?;
+    let (_, authoritative) = read_bool_req(vm, pool, "bIsAuthoritative", what)?;
+    if !authoritative {
+        return Ok(());
+    }
+    let _ = read_finite_float_opt(vm, pool, "MinValue", what)?
+        .ok_or_else(|| bad(what, format!("{} declares no MinValue", class_path(&vm.space, pool))))?;
+    let _ = read_finite_float_opt(vm, pool, "MaxValue", what)?
+        .ok_or_else(|| bad(what, format!("{} declares no MaxValue", class_path(&vm.space, pool))))?;
+    let (_, def_opt) = read_object_opt(vm, pool, "Definition", what)?
+        .ok_or_else(|| bad(what, format!("{} declares no Definition", class_path(&vm.space, pool))))?;
+    if let Some(def) = def_opt {
+        check_resident_read_only(vm, def, what)?;
+        if let Some((_, Some(res))) = read_object_opt(vm, def, "Resource", what)? {
+            check_resident_read_only(vm, res, what)?;
+            let _ = read_bool_req(vm, res, "bIntegerOnlyUpdates", what)?;
+        }
+    }
+    let (p_cur, _) = read_finite_float_opt(vm, pool, "CurrentValue", what)?
+        .ok_or_else(|| bad(what, format!("{} declares no CurrentValue", class_path(&vm.space, pool))))?;
+    let (p_idle, _) = read_finite_float_opt(vm, pool, "PoolIdleDelayStartTime", what)?
+        .ok_or_else(|| bad(what, format!("{} declares no PoolIdleDelayStartTime", class_path(&vm.space, pool))))?;
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, pool, PropAddr::scalar(p_cur), &[], &Value::Float(target))
+        .map_err(|e| bad(what, format!("pool CurrentValue write preflight failed: {e}")))?;
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, pool, PropAddr::scalar(p_idle), &[], &Value::Float(0.0))
+        .map_err(|e| bad(what, format!("pool PoolIdleDelayStartTime write preflight failed: {e}")))?;
+    ow_world::pools::current_hook_refusal_for(vm, pool, Some(target))?;
+    Ok(())
+}
+
+fn preflight_station_respawn(
+    world: &World,
+    pawn: ObjRef,
+    controller: Option<ObjRef>,
+    config: &DownConfig,
+    what: &str,
+) -> Result<StationRespawnPlan, VmError> {
+    let vm = &world.vm;
+    let resolved = resolve_respawn_station(world, pawn, controller)?;
+    let effective_ctrl = resolve_controller_readonly(vm, pawn, controller, what)?;
+
+    let (p_location, loc_ty, _) = read_location(vm, pawn, what)?;
+    let (p_rotation, rot_ty, _) = read_rotation(vm, pawn, what)?;
+    let (p_is_injured, _) = read_bool_req(vm, pawn, "bIsInjured", what)?;
+
+    let val_location = make_vector_value(&vm.space, loc_ty, resolved.location, what)?;
+    let val_rotation = make_rotator_value(&vm.space, rot_ty, resolved.rotation, what)?;
+
+    let opt_injured_state = read_byte_opt(vm, pawn, "InjuredState", what)?.map(|(p, _)| p);
+    let opt_injured_dead_state = read_byte_opt(vm, pawn, "InjuredDeadState", what)?.map(|(p, _)| p);
+    let opt_second_wind_reason = read_byte_opt(vm, pawn, "SecondWindReason", what)?.map(|(p, _)| p);
+    let opt_successive = read_int_or_byte_opt(vm, pawn, "NumSuccessiveInjuries", what)?.map(|(p, kind, _)| {
+        let zero = match kind {
+            PropKind::Byte { .. } => Value::Byte(0),
+            _ => Value::Int(0),
+        };
+        (p, zero)
+    });
+    let opt_dead_cam = read_bool_opt(vm, pawn, "bInjuredDeadCameraActive", what)?.map(|(p, _)| p);
+    let opt_exit_counter = read_int_opt(vm, resolved.teleport_dest, "ExitPointsCounter", what)?.map(|(p, _)| p);
+
+    // Dry-run every pawn and station heap write BEFORE mutating a single slot.
+    let check_write = |o: ObjRef, p: PropId, v: &Value, field_name: &str| -> Result<(), VmError> {
+        vm.space
+            .heap
+            .check_write_in(&vm.space.classes, o, PropAddr::scalar(p), &[], v)
+            .map_err(|e| bad(what, format!("{field_name} write preflight failed: {e}")))
+    };
+    check_write(pawn, p_location, &val_location, "Location")?;
+    check_write(pawn, p_rotation, &val_rotation, "Rotation")?;
+    check_write(pawn, p_is_injured, &Value::Bool(false), "bIsInjured")?;
+    if let Some(p) = opt_injured_state {
+        check_write(pawn, p, &Value::Byte(0), "InjuredState")?;
+    }
+    if let Some(p) = opt_injured_dead_state {
+        check_write(pawn, p, &Value::Byte(0), "InjuredDeadState")?;
+    }
+    if let Some(p) = opt_second_wind_reason {
+        check_write(pawn, p, &Value::Byte(0), "SecondWindReason")?;
+    }
+    if let Some((p, ref z)) = opt_successive {
+        check_write(pawn, p, z, "NumSuccessiveInjuries")?;
+    }
+    if let Some(p) = opt_dead_cam {
+        check_write(pawn, p, &Value::Bool(false), "bInjuredDeadCameraActive")?;
+    }
+    if let Some(p) = opt_exit_counter {
+        check_write(
+            resolved.teleport_dest,
+            p,
+            &Value::Int(resolved.next_exit_counter),
+            "ExitPointsCounter",
+        )?;
+    }
+
+    // Preflight health & optional shield pool restorations (write-free & load-free).
+    let health_pool = match read_pool_ref_values(vm, pawn, "HealthPool", what)? {
+        Some((pool, _, max)) => {
+            let target = (max * config.respawn_health_fraction).clamp(0.0, max.max(0.0));
+            if !target.is_finite() {
+                return Err(bad(what, format!("restored health is not finite ({target})")));
+            }
+            preflight_pool_set_current(vm, pool, target, what)?;
+            Some((pool, target, max))
+        }
+        None => None,
+    };
+
+    let shield_pool = match find_shield_pool_readonly(vm, pawn, effective_ctrl, what)? {
+        Some((pool, _, max)) => {
+            let target = (max * config.respawn_shield_fraction).clamp(0.0, max.max(0.0));
+            if !target.is_finite() {
+                return Err(bad(what, format!("restored shield is not finite ({target})")));
+            }
+            preflight_pool_set_current(vm, pool, target, what)?;
+            Some((pool, target, max))
+        }
+        None => None,
+    };
+
+    Ok(StationRespawnPlan {
+        resolved,
+        p_location,
+        val_location,
+        p_rotation,
+        val_rotation,
+        p_is_injured,
+        opt_injured_state,
+        opt_injured_dead_state,
+        opt_second_wind_reason,
+        opt_successive,
+        opt_dead_cam,
+        opt_exit_counter,
+        health_pool,
+        shield_pool,
+    })
+}
+
+fn commit_station_respawn(
+    vm: &mut Vm,
+    pawn: ObjRef,
+    plan: &StationRespawnPlan,
+) -> Result<RespawnHandoff, VmError> {
+    if let Some(p) = plan.opt_exit_counter {
+        vm.space.write(
+            plan.resolved.teleport_dest,
+            PropAddr::scalar(p),
+            Value::Int(plan.resolved.next_exit_counter),
+        )?;
+    }
+    vm.space
+        .write(pawn, PropAddr::scalar(plan.p_location), plan.val_location.clone())?;
+    vm.space
+        .write(pawn, PropAddr::scalar(plan.p_rotation), plan.val_rotation.clone())?;
+    vm.space
+        .write(pawn, PropAddr::scalar(plan.p_is_injured), Value::Bool(false))?;
+    if let Some(p) = plan.opt_injured_state {
+        vm.space.write(pawn, PropAddr::scalar(p), Value::Byte(0))?;
+    }
+    if let Some(p) = plan.opt_injured_dead_state {
+        vm.space.write(pawn, PropAddr::scalar(p), Value::Byte(0))?;
+    }
+    if let Some(p) = plan.opt_second_wind_reason {
+        vm.space.write(pawn, PropAddr::scalar(p), Value::Byte(0))?;
+    }
+    if let Some((p, ref z)) = plan.opt_successive {
+        vm.space.write(pawn, PropAddr::scalar(p), z.clone())?;
+    }
+    if let Some(p) = plan.opt_dead_cam {
+        vm.space.write(pawn, PropAddr::scalar(p), Value::Bool(false))?;
+    }
+
+    let (restored_health, max_health) = match plan.health_pool {
+        Some((pool, target, max)) => {
+            ow_world::pools::set_current(vm, pool, target)?;
+            let actual = read_finite_float_opt(vm, pool, "CurrentValue", "commit_station_respawn")?
+                .map_or(target, |(_, f)| f);
+            (Some(actual), Some(max))
+        }
+        None => (None, None),
+    };
+    let (restored_shield, max_shield) = match plan.shield_pool {
+        Some((pool, target, max)) => {
+            ow_world::pools::set_current(vm, pool, target)?;
+            let actual = read_finite_float_opt(vm, pool, "CurrentValue", "commit_station_respawn")?
+                .map_or(target, |(_, f)| f);
+            (Some(actual), Some(max))
+        }
+        None => (None, None),
+    };
+
+    Ok(RespawnHandoff {
+        source: plan.resolved.source,
+        station_actor: plan.resolved.station_actor,
+        teleport_dest: plan.resolved.teleport_dest,
+        exit_point: plan.resolved.exit_point,
+        exit_point_index: plan.resolved.exit_point_index,
+        location: plan.resolved.location,
+        rotation: plan.resolved.rotation,
+        restored_health,
+        max_health,
+        restored_shield,
+        max_shield,
+        respawn_fee: None,
+    })
+}
