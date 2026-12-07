@@ -4,7 +4,7 @@
 //! [`HostAiRuntime`] facade ready for Wave-2 `PlayWorld` / `WorldLink` wiring.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
-//! `docs/decisions/2026-12/2026-12-07-NNN-host-ai-senses-and-locomotion.md`.
+//! `docs/decisions/2026-12/2026-12-07-01-host-ai-senses-and-locomotion.md`.
 //!
 //! **Host stand-in scope (UNVERIFIED in game).** None of the host rules below were read from native visibility,
 //! targetable-registry, or movement code in `Borderlands2.exe`, and none have been confirmed in the running game:
