@@ -727,6 +727,7 @@ fn light_maps_and_shadow_maps_light_the_surface_as_the_fit_says() {
         sky_upper: [0.0; 3],
         sky_lower: [0.0; 3],
         exposure: 1.0,
+        fog: FogParams::disabled(),
     };
     let near =
         |px: [u8; 4], want: [u8; 3]| px[..3].iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3);
@@ -799,5 +800,531 @@ fn light_maps_and_shadow_maps_light_the_surface_as_the_fit_says() {
     let (px, upload) = lit_centre_with_upload(&device, &queue, light, broken, sky, &colours);
     assert_eq!((upload.lightings, upload.lighting_failed), (1, 1));
     assert!(near(px, [188, 188, 188]), "{px:?}");
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
+
+#[test]
+fn pack_dynamic_lights_validates_bounds_and_packs_header() {
+    use crate::lighting::DynamicLight;
+    let lights = vec![
+        DynamicLight::point("P.1", [10.0, 20.0, 30.0], [1.0, 0.5, 0.25], 2.0, 200.0),
+        DynamicLight::spot(
+            "S.1",
+            [1.0, 2.0, 3.0],
+            [0.0, 3.0, 0.0],
+            [0.2, 0.8, 1.0],
+            3.0,
+            500.0,
+            15.0,
+            45.0,
+        ),
+        // Invalid lights skipped cleanly.
+        DynamicLight::point("P.Bad", [f32::NAN, 0.0, 0.0], [1.0; 3], 1.0, 200.0),
+        DynamicLight::spot("S.BadCone", [0.0; 3], [1.0, 0.0, 0.0], [1.0; 3], 1.0, 200.0, 50.0, 30.0),
+    ];
+    let (bytes, active) = pack_dynamic_lights(&lights);
+    assert_eq!(bytes.len(), LIGHTS_BUFFER_BYTES as usize);
+    assert_eq!(active, 2);
+    let count = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    assert_eq!(count, 2);
+    // Highest score first: S.1 (3.0 * 500 = 1500) before P.1 (2.0 * 200 = 400).
+    let read_f32 = |off: usize| f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+    // Light 0 (S.1): kind == 1.0, normalized direction == (0, 1, 0), cos(45 deg) ~= 0.7071
+    assert_eq!(read_f32(16 + 28), 1.0);
+    assert!((read_f32(16 + 36) - 1.0).abs() < 1e-5);
+    assert!((read_f32(16 + 44) - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
+    // Light 1 (P.1): pos == (10, 20, 30), inv_radius == 1/200, kind == 0.0
+    let l1 = 16 + GPU_LIGHT_BYTES;
+    assert_eq!(read_f32(l1), 10.0);
+    assert!((read_f32(l1 + 12) - 0.005).abs() < 1e-6);
+    assert_eq!(read_f32(l1 + 28), 0.0);
+}
+
+#[test]
+fn fog_params_sanitize_and_convert_to_terrain_and_bsp() {
+    let bad = FogParams::linear([f32::NAN, -1.0, 0.5], -100.0, -200.0, 3.0).sanitized();
+    assert!(bad.color.iter().all(|c| c.is_finite() && *c >= 0.0));
+    assert!(bad.start >= 0.0 && bad.end >= bad.start);
+    assert!((0.0..=1.0).contains(&bad.max_opacity));
+
+    let fog = FogParams::linear([0.3, 0.5, 0.7], 2_000.0, 18_000.0, 0.55);
+    let lighting = Lighting::viewer().with_fog(fog);
+    let t = lighting.to_terrain_uniform();
+    assert_eq!(t.fog_color, fog.color);
+    assert_eq!((t.fog_start, t.fog_end, t.fog_max_opacity), (fog.start, fog.end, fog.max_opacity));
+    let b = lighting.to_bsp_uniform();
+    assert_eq!(b.fog.color, fog.color);
+    assert_eq!((b.fog.start, b.fog.end, b.fog.density), (fog.start, fog.end, fog.max_opacity));
+}
+
+#[test]
+fn material_bytes_applies_diffuse_tint_without_double_tinting_constant() {
+    let read_f32 = |bytes: &[u8], idx: usize| {
+        f32::from_le_bytes(bytes[idx * 4..idx * 4 + 4].try_into().unwrap())
+    };
+    let mut textured = slot_of("Tex.0");
+    textured.diffuse_tint = [0.25, 0.5, 0.75];
+    let tb = material_bytes(Some(&textured), Pass::Opaque, 1.0, [0.1, 0.2, 0.3]);
+    assert_eq!(tb.len(), MATERIAL_BYTES as usize);
+    assert_eq!([read_f32(&tb, 0), read_f32(&tb, 1), read_f32(&tb, 2)], [0.25, 0.5, 0.75]);
+    assert_eq!(read_f32(&tb, 14), 1.0);
+    assert_eq!([read_f32(&tb, 16), read_f32(&tb, 17), read_f32(&tb, 18)], [0.1, 0.2, 0.3]);
+
+    // Constant slot uses constant colour directly without multiplying diffuse_tint twice.
+    let mut constant = slot(Vec::new());
+    constant.constant = Some([0.4, 0.6, 0.8]);
+    constant.diffuse_tint = [0.4, 0.6, 0.8];
+    let cb = material_bytes(Some(&constant), Pass::Opaque, 0.0, [0.0; 3]);
+    assert_eq!([read_f32(&cb, 0), read_f32(&cb, 1), read_f32(&cb, 2)], [0.4, 0.6, 0.8]);
+
+    // Sky pass forces normal strength and emissive to zero.
+    let sb = material_bytes(Some(&textured), Pass::Sky, 1.0, [2.0, 2.0, 2.0]);
+    assert_eq!(read_f32(&sb, 14), 0.0);
+    assert_eq!([read_f32(&sb, 16), read_f32(&sb, 17), read_f32(&sb, 18)], [0.0, 0.0, 0.0]);
+}
+
+/// A 2-triangle quad in the local YZ plane facing -X with non-degenerate UVs so screen-space cotangent frames
+/// have clean dpdx/dpdy and duv/dx, duv/dy derivatives.
+fn uv_quad(y0: f32, y1: f32, z0: f32, z1: f32, degenerate_uv: bool) -> MeshData {
+    let normal = [-1.0, 0.0, 0.0];
+    let uv = |u: f32, v: f32| if degenerate_uv { [0.0, 0.0] } else { [u, v] };
+    let vertices = vec![
+        Vertex { position: [0.0, y0, z0], normal, uv: uv(0.0, 0.0), lightmap_uv: [0.0, 0.0] },
+        Vertex { position: [0.0, y1, z0], normal, uv: uv(1.0, 0.0), lightmap_uv: [1.0, 0.0] },
+        Vertex { position: [0.0, y1, z1], normal, uv: uv(1.0, 1.0), lightmap_uv: [1.0, 1.0] },
+        Vertex { position: [0.0, y0, z1], normal, uv: uv(0.0, 1.0), lightmap_uv: [0.0, 1.0] },
+    ];
+    MeshData {
+        path: "Meshes.UvQuad".into(),
+        vertices,
+        indices: vec![0, 1, 2, 0, 2, 3],
+        sections: vec![SectionRange {
+            first_index: 0,
+            index_count: 6,
+        }],
+        lightmap_uvs: true,
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn pbr_normals_tint_emissive_fog_dynamic_lights_and_terrain_bsp_co_render() {
+    use crate::bsp_draw::BspRenderer;
+    use crate::lighting::DynamicLight;
+    use crate::terrain_draw::TerrainRenderer;
+
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let camera = FlyCamera::at([0.0; 3], Rotator::default());
+    let vp = camera.view_projection(48, 48).unwrap();
+    let sample_px = |rgba: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let off = (y * 48 + x) * 4;
+        [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+    };
+
+    // BGRA texels: 0 = white, 1 = black, 2 = blue, 3 = tilted normal (+X tangent = (255, 128, 128) RGBA -> BGRA (128, 128, 255, 255)), 4 = red
+    let colours: [[u8; 4]; 5] = [
+        [255, 255, 255, 255],
+        [0, 0, 0, 255],
+        [255, 0, 0, 255],
+        [128, 128, 255, 255],
+        [0, 0, 255, 255],
+    ];
+    let make_source = || {
+        move |path: &str| -> Result<TextureAsset, String> {
+            let idx: usize = path
+                .trim_start_matches("Tex.")
+                .parse()
+                .map_err(|_| "unknown tex".to_string())?;
+            solid_texture(colours[idx])
+        }
+    };
+
+    // 1. Diffuse tint: unlit white diffuse multiplied by [1.0, 0.25, 0.0] -> bright red, low-mid green, zero blue.
+    {
+        let (mut p, _) = plan(uv_quad(-80.0, 80.0, -80.0, 80.0, false), [1.0; 3], true);
+        let mut s = unlit(0, Blend::Opaque);
+        s.diffuse_tint = [1.0, 0.25, 0.0];
+        p.slots = vec![s];
+        p.batches[0].key.material = Some(0);
+        let mut src = make_source();
+        let mut r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &p,
+            Lighting::viewer(),
+            &mut src,
+        )
+        .unwrap();
+        let rgba = r.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap();
+        let px = sample_px(&rgba, 24, 24);
+        assert!(px[0] > 240 && px[1] > 100 && px[1] < 160 && px[2] == 0, "diffuse tint: {px:?}");
+    }
+
+    // 2. Tangent-space normal map perturbation + degenerate-UV NaN guard:
+    //    Quad faces -X, sun comes strictly from +Y (dot(geom_n, sun) == 0).
+    let grazing_sun = Lighting {
+        sun_direction: [0.0, 1.0, 0.0],
+        sun: [1.0, 1.0, 1.0],
+        sky_upper: [0.0; 3],
+        sky_lower: [0.0; 3],
+        exposure: 1.0,
+        fog: FogParams::disabled(),
+    };
+    let render_normal_case = |with_normal: bool, degenerate_uv: bool| -> ([u8; 4], usize) {
+        let (mut p, _) = plan(uv_quad(-80.0, 80.0, -80.0, 80.0, degenerate_uv), [1.0; 3], true);
+        let mut s = slot_of("Tex.0");
+        if with_normal {
+            s.normal_candidates = vec![DiffuseCandidate {
+                path: "Tex.3".into(),
+                priority: 100,
+                stub: false,
+            }];
+        }
+        p.slots = vec![s];
+        p.batches[0].key.material = Some(0);
+        let mut src = make_source();
+        let mut r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &p,
+            grazing_sun,
+            &mut src,
+        )
+        .unwrap();
+        let rgba = r.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap();
+        (sample_px(&rgba, 24, 24), r.upload.normal_maps)
+    };
+    let (flat_px, flat_nrms) = render_normal_case(false, false);
+    let (bumped_px, bumped_nrms) = render_normal_case(true, false);
+    let (degen_px, _) = render_normal_case(true, true);
+    assert_eq!(flat_nrms, 0);
+    assert_eq!(bumped_nrms, 1);
+    assert!(flat_px[0] <= 2, "unbumped grazing quad should be dark: {flat_px:?}");
+    assert!(
+        bumped_px[0] > 100,
+        "tangent-space normal map should tilt normal toward +Y sun: {bumped_px:?}"
+    );
+    assert!(degen_px[0] <= 2, "degenerate UV guard falls back cleanly to geometric normal: {degen_px:?}");
+
+    // 3. Emissive glow (constant white fallback AND textured emissive) in a dark scene:
+    let dark = Lighting {
+        sun_direction: [-1.0, 0.0, 0.0],
+        sun: [0.0; 3],
+        sky_upper: [0.0; 3],
+        sky_lower: [0.0; 3],
+        exposure: 1.0,
+        fog: FogParams::disabled(),
+    };
+    {
+        // Emissive colour with no emissive texture -> 1x1 white fallback glows bright green.
+        let (mut p, _) = plan(uv_quad(-80.0, 80.0, -80.0, 80.0, false), [1.0; 3], true);
+        let mut s = slot_of("Tex.0");
+        s.emissive_color = [0.0, 1.5, 0.0];
+        p.slots = vec![s];
+        p.batches[0].key.material = Some(0);
+        let mut src = make_source();
+        let mut r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &p,
+            dark,
+            &mut src,
+        )
+        .unwrap();
+        let rgba = r.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap();
+        let px = sample_px(&rgba, 24, 24);
+        assert!(px[0] == 0 && px[1] > 200 && px[2] == 0, "emissive colour fallback: {px:?}");
+
+        // Textured emissive (Tex.2 = blue) with emissive_color = [1, 1, 1].
+        let mut s2 = slot_of("Tex.1");
+        s2.emissive_candidates = vec![DiffuseCandidate {
+            path: "Tex.2".into(),
+            priority: 100,
+            stub: false,
+        }];
+        s2.emissive_color = [1.0, 1.0, 1.0];
+        p.slots = vec![s2];
+        let mut src2 = make_source();
+        let mut r2 = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &p,
+            dark,
+            &mut src2,
+        )
+        .unwrap();
+        assert_eq!(r2.upload.emissive_maps, 1);
+        let rgba2 = r2.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap();
+        let px2 = sample_px(&rgba2, 24, 24);
+        assert!(px2[0] == 0 && px2[1] == 0 && px2[2] > 200, "textured emissive: {px2:?}");
+    }
+
+    // 4. Distance fog applied to opaque world geometry AND bypassed on sky dome:
+    {
+        let foggy = dark.with_fog(FogParams::linear([0.2, 0.5, 0.8], 50.0, 200.0, 1.0));
+        let (mut p, _) = plan(uv_quad(-80.0, 80.0, -80.0, 80.0, false), [1.0; 3], true);
+        p.slots = vec![slot_of("Tex.1")];
+        p.batches[0].key.material = Some(0);
+        let mut src = make_source();
+        let mut r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &p,
+            foggy,
+            &mut src,
+        )
+        .unwrap();
+        let rgba = r.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap();
+        let px = sample_px(&rgba, 24, 24);
+        assert!(
+            px[2] > px[1] && px[1] > px[0] && px[2] > 200,
+            "opaque world surface at fog_end should blend to blue-ish fog: {px:?}"
+        );
+
+        // Sky dome (red strip Tex.4) under identical fog must bypass distance fog completely.
+        let mut sky_slot = unlit(4, Blend::Opaque);
+        sky_slot.sky = Some(SkyInputs {
+            strip: "Tex.4".into(),
+            clouds: "Tex.1".into(),
+            time_of_day: 0.0,
+            sky_brightness: 1.0,
+            cloud_brightness: 1.0,
+            cloud_cap_opacity: 0.0,
+        });
+        p.slots = vec![sky_slot];
+        let mut src_sky = make_source();
+        let mut r_sky = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &p,
+            foggy,
+            &mut src_sky,
+        )
+        .unwrap();
+        let rgba_sky = r_sky.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap();
+        let px_sky = sample_px(&rgba_sky, 24, 24);
+        assert_eq!(px_sky, [255, 0, 0, 255], "sky dome must bypass distance fog");
+    }
+
+    // 5. Dynamic point & spot lights in a dark scene:
+    {
+        let (mut p, _) = plan(uv_quad(-80.0, 80.0, -80.0, 80.0, false), [1.0; 3], true);
+        p.slots = vec![slot_of("Tex.0")];
+        p.batches[0].key.material = Some(0);
+        let mut src = make_source();
+        let mut r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &p,
+            dark,
+            &mut src,
+        )
+        .unwrap();
+        let px_none = sample_px(&r.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap(), 24, 24);
+        assert_eq!(px_none[..3], [0, 0, 0]);
+
+        // Red point light in front of the -X facing quad.
+        r.set_dynamic_lights(
+            &queue,
+            &[DynamicLight::point("Pt.Red", [120.0, 0.0, 0.0], [1.0, 0.0, 0.0], 2.0, 400.0)],
+        );
+        assert_eq!(r.dynamic_light_count(), 1);
+        let px_pt = sample_px(&r.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap(), 24, 24);
+        assert!(px_pt[0] > 140 && px_pt[1] == 0 && px_pt[2] == 0, "point light: {px_pt:?}");
+
+        // Green spot light aimed +X (onto the quad) vs -X (away from the quad).
+        r.set_dynamic_lights(
+            &queue,
+            &[DynamicLight::spot(
+                "Spot.On",
+                [120.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                2.0,
+                400.0,
+                15.0,
+                40.0,
+            )],
+        );
+        let px_spot_on = sample_px(&r.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap(), 24, 24);
+        assert!(px_spot_on[1] > 140 && px_spot_on[0] == 0 && px_spot_on[2] == 0, "spot on: {px_spot_on:?}");
+
+        r.set_dynamic_lights(
+            &queue,
+            &[DynamicLight::spot(
+                "Spot.Away",
+                [120.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                2.0,
+                400.0,
+                15.0,
+                40.0,
+            )],
+        );
+        let px_spot_off = sample_px(&r.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap(), 24, 24);
+        assert_eq!(px_spot_off[..3], [0, 0, 0], "spot aimed away must not light surface");
+    }
+
+    // 6. Static mesh (left) + TerrainRenderer (center) + BspRenderer (right) co-rendering in one pass:
+    {
+        use ow_assets::bsp::{BspBatchOptions, ModelPrefixPolicy, build_surface_batches, decode_model_native};
+        use ow_assets::terrain::{TERRAIN_PREFIX, decode_terrain_mesh};
+        use ow_package::package::Package;
+        use ow_package::testkit::PackageBuilder;
+
+        // Left: red static mesh at x = 200, y in [-140, -50], z in [-60, 60].
+        let (mut p, _) = plan(uv_quad(-140.0, -50.0, -60.0, 60.0, false), [1.0; 3], true);
+        p.slots = vec![unlit(4, Blend::Opaque)];
+        p.batches[0].key.material = Some(0);
+        let mut src = make_source();
+        let mut r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &p,
+            Lighting::viewer(),
+            &mut src,
+        )
+        .unwrap();
+
+        // Center: green terrain mesh decoded end-to-end via ow_assets::terrain::decode_terrain_mesh,
+        // pitched vertically at x = 200, y in [-40, 40], z in [-60, 60] (or flat ground viewed from above).
+        // Keep the camera looking along +X from (0,0,0) and place a 1x1 patch rotated so it faces -X at x=200.
+        let terrain_mesh = {
+            let mut b = PackageBuilder::new_empty();
+            b.names(["None"]);
+            let cls_terrain = b.add_import("Engine", "Class", 0, "Terrain");
+            let tref = b.add_export(cls_terrain, "Terrain_CoRender", Vec::new());
+            let mut payload = vec![0u8; TERRAIN_PREFIX];
+            payload.extend(b.int_tag("NumPatchesX", 1));
+            payload.extend(b.int_tag("NumPatchesY", 1));
+            // Pitch +90 deg (+16384): local +X -> world +Z, local +Y -> world +Y, local +Z -> world -X.
+            // Origin at [200, -40, -60], scale [120, 80, 1] => X=200, Y in [-40, 40], Z in [-60, 60], front normal -X.
+            let loc: Vec<u8> = [200.0f32, -40.0, -60.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let rot: Vec<u8> = [16384i32, 0, 0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let scale: Vec<u8> = [120.0f32, 80.0, 1.0]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            payload.extend(b.struct_tag("Location", "Vector", &loc));
+            payload.extend(b.struct_tag("Rotation", "Rotator", &rot));
+            payload.extend(b.struct_tag("DrawScale3D", "Vector", &scale));
+            payload.extend(b.none());
+            // Height grid: 2x2 samples at midpoint 32768.
+            payload.extend(4u32.to_le_bytes());
+            for _ in 0..4 {
+                payload.extend(32768u16.to_le_bytes());
+            }
+            // InfoData: 2x2 zeros (no holes).
+            payload.extend(4u32.to_le_bytes());
+            payload.extend([0u8; 4]);
+            b.set_payload(tref, payload);
+            let pkg = Package::from_decoded(Default::default(), "co_terrain".into(), b.build()).unwrap();
+            let mut mesh = decode_terrain_mesh(&pkg, tref).unwrap();
+            if let Some(layer) = mesh.layers.first_mut() {
+                layer.diffuse_texture_path = Some("Tex.Green".into());
+            }
+            mesh
+        };
+        let mut green_tex = |_: &str| solid_texture([0, 255, 0, 255]);
+        let terrain = TerrainRenderer::from_meshes(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &[terrain_mesh],
+            &mut green_tex,
+        )
+        .unwrap();
+        r.set_terrain(Some(terrain));
+
+        // Right: blue BSP quad decoded end-to-end via ow_assets::bsp::decode_model_native + build_surface_batches
+        // at x = 200, y in [50, 140], z in [-60, 60] facing -X.
+        let bsp_batches = {
+            let f32s = |vs: &[f32]| -> Vec<u8> { vs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+            let i32s = |vs: &[i32]| -> Vec<u8> { vs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+            let u32s = |vs: &[u32]| -> Vec<u8> { vs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+            let bulk = |stride: u32, rows: &[Vec<u8>]| -> Vec<u8> {
+                let mut out = u32s(&[stride, rows.len() as u32]);
+                for row in rows {
+                    out.extend_from_slice(row);
+                }
+                out
+            };
+            let plane = [-1.0f32, 0.0, 0.0, -200.0];
+            let pts = [
+                [200.0f32, 50.0, -60.0],
+                [200.0, 50.0, 60.0],
+                [200.0, 140.0, 60.0],
+                [200.0, 140.0, -60.0],
+            ];
+            let mut raw = vec![0u8; 28];
+            raw.extend_from_slice(&bulk(
+                12,
+                &[f32s(&[-1.0, 0.0, 0.0]), f32s(&[0.0, 1.0, 0.0]), f32s(&[0.0, 0.0, -1.0])],
+            ));
+            let pt_rows: Vec<Vec<u8>> = pts.iter().map(|pt| f32s(pt)).collect();
+            raw.extend_from_slice(&bulk(12, &pt_rows));
+            let mut node = f32s(&plane);
+            node.extend_from_slice(&i32s(&[0, 0, 0, 0, 0, -1, -1, -1, -1, (4u32 << 16) as i32, -1, -1]));
+            raw.extend_from_slice(&bulk(64, &[node]));
+            raw.extend_from_slice(&i32s(&[2]));
+            let mut surf = i32s(&[1, 0, 0, 0, 1, 2, 0, 0]);
+            surf.extend_from_slice(&f32s(&plane));
+            surf.extend_from_slice(&i32s(&[0, 0, 0]));
+            raw.extend_from_slice(&u32s(&[1]));
+            raw.extend_from_slice(&surf);
+            let verts: Vec<Vec<u8>> = (0..4)
+                .map(|i| {
+                    let mut v = i32s(&[i, -1]);
+                    v.extend_from_slice(&f32s(&[0.0, 0.0, 0.0, 0.0]));
+                    v
+                })
+                .collect();
+            raw.extend_from_slice(&bulk(24, &verts));
+            let model = decode_model_native(
+                &raw,
+                2,
+                "Model_CoRender".into(),
+                ModelPrefixPolicy::RequireZero,
+                &mut |_| Ok(Some("Mat.Blue".into())),
+            )
+            .unwrap();
+            build_surface_batches(&model, &BspBatchOptions::default()).unwrap()
+        };
+        let bsp = BspRenderer::from_batches(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &bsp_batches,
+            |_| BspMaterialInput::new(solid_texture([255, 0, 0, 255]).ok(), None, [1.0, 1.0, 1.0]),
+        )
+        .unwrap();
+        r.set_bsp(Some(bsp));
+
+        let rgba = r.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap();
+        let left_px = sample_px(&rgba, 10, 24);
+        let center_px = sample_px(&rgba, 24, 24);
+        let right_px = sample_px(&rgba, 38, 24);
+        assert!(left_px[0] > 200 && left_px[1] == 0 && left_px[2] == 0, "static mesh left: {left_px:?}");
+        assert!(center_px[1] > 120 && center_px[0] == 0 && center_px[2] == 0, "terrain center: {center_px:?}");
+        assert!(right_px[2] > 120 && right_px[0] == 0 && right_px[1] == 0, "bsp right: {right_px:?}");
+    }
+
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }

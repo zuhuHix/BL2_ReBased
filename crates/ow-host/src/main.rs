@@ -220,21 +220,36 @@ fn scene_window(
         }
     };
     let loaded = started.elapsed();
-    // Lane H8: the materials' and lights' reads, then the plan with them; the named-only plan for the counts before.
-    let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+    // Lane H8/V4: the materials' and lights' reads, terrain and BSP decodes, then the draw plan.
+    let mut library = MaterialLibrary::read(&mut defs, &mut space, &scene);
     let lights = SceneLights::read(&mut defs, &mut space, &scene);
     let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
+    let mut terrains = scene.decode_terrains(&defs);
+    library.prepare_terrain_textures(&mut defs, &mut space, &scene, &mut terrains.meshes);
+    let bsp = scene.decode_bsp_batches(&defs, &ow_assets::bsp::BspBatchOptions::default());
+    let bsp_materials = library.prepare_bsp_materials(&mut defs, &mut space, &scene, &bsp.batches);
     let materials_read = started.elapsed();
     let before = DrawPlan::build(&scene).stats;
     let plan = DrawPlan::build_lit(&scene, Some(&library), Some(&baked));
     let planned = started.elapsed();
     let s = plan.stats;
     println!(
-        "materials and lights read in {} ms: {} materials, {} textures only cooked lists name",
+        "materials and lights read in {} ms: {} materials, {} textures only cooked lists name, {} dynamic lights",
         millis(materials_read - loaded),
         library.materials.len(),
-        library.textures.len()
+        library.textures.len(),
+        lights.dynamic_lights.len()
     );
+    println!(
+        "terrain: {} meshes, {} tris; bsp: {} batches, {} tris",
+        terrains.meshes.len(),
+        terrains.total_triangles(),
+        bsp.batches.len(),
+        bsp.total_triangles()
+    );
+    for e in terrains.errors.iter().chain(&bsp.errors).take(5) {
+        println!("  terrain/bsp decode note: {e}");
+    }
     let lighting = Lighting::from_scene(&lights);
     match &lights.sun {
         Some(sun) => println!(
@@ -352,6 +367,7 @@ fn scene_window(
         Some(p) => println!("camera at player start {} (+{} uu)", p.path, EYE_HEIGHT),
         None => println!("no player start: camera at the origin"),
     }
+    let dynamic_lights = lights.dynamic_lights;
     // The texture source owns the scene and the store, and decodes one texture at a time while the renderer uploads.
     let source = Box::new(move |path: &str| texture_or_lighting(&defs, &scene, &library, &baked, path));
     let report = Rc::new(RefCell::new(DrawReport::default()));
@@ -363,7 +379,10 @@ fn scene_window(
         size,
         screenshot.clone().map(|path| (u64::from(args::SCREENSHOT_FRAME), path)),
         Rc::clone(&report),
-    );
+    )
+    .with_dynamic_lights(dynamic_lights)
+    .with_terrain(terrains.meshes)
+    .with_bsp(bsp.batches, bsp_materials);
     let code = window_with(options, Some(Box::new(drawer)));
     let r = report.borrow();
     let u = r.upload;
@@ -636,18 +655,31 @@ fn play(
         };
     };
     let scripted = script.is_some();
-    // Drawn with the materials and lights as `scene_window` draws them (lane H8); drawing never feeds the simulation.
+    // Drawn with the materials, lights, terrain, and BSP as `scene_window` draws them (lanes H8/V4); drawing never feeds the simulation.
     let read_started = Instant::now();
-    let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+    let mut library = MaterialLibrary::read(&mut defs, &mut space, &scene);
     let lights = SceneLights::read(&mut defs, &mut space, &scene);
     let lighting = Lighting::from_scene(&lights);
     let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
+    let mut terrains = scene.decode_terrains(&defs);
+    library.prepare_terrain_textures(&mut defs, &mut space, &scene, &mut terrains.meshes);
+    let bsp = scene.decode_bsp_batches(&defs, &ow_assets::bsp::BspBatchOptions::default());
+    let bsp_materials = library.prepare_bsp_materials(&mut defs, &mut space, &scene, &bsp.batches);
+    let dynamic_lights = lights.dynamic_lights;
     println!(
-        "materials and lights read in {} ms: {} materials; exposure {}; {} components with baked lighting",
+        "materials and lights read in {} ms: {} materials, {} dynamic lights; exposure {}; {} components with baked lighting",
         millis(read_started.elapsed()),
         library.materials.len(),
+        dynamic_lights.len(),
         lighting.exposure,
         baked.components.len()
+    );
+    println!(
+        "terrain: {} meshes, {} tris; bsp: {} batches, {} tris",
+        terrains.meshes.len(),
+        terrains.total_triangles(),
+        bsp.batches.len(),
+        bsp.total_triangles()
     );
     // The arms load through the scene's store and object space, before the store moves into the texture source.
     let arms = match &window.arms {
@@ -748,6 +780,9 @@ fn play(
         end_shot,
         Rc::clone(&draw),
     )
+    .with_dynamic_lights(dynamic_lights)
+    .with_terrain(terrains.meshes)
+    .with_bsp(bsp.batches, bsp_materials)
     .with_arms(arms)
     .with_pawns(pawns);
     if !window.world_pawns.is_empty() {
