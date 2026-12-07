@@ -436,6 +436,86 @@ fn inspected_color_fallbacks_and_glacier_select_diffuse_normal_emissive() {
 }
 
 #[test]
+fn stub_emissive_black_emissive_and_generic_color_tint_do_not_blow_out() {
+    let planar = |_: &str| Some("Engine.Texture2D".to_string());
+    let stub_mat = scene_material(vec![
+        MaterialTexture {
+            path: "Common_Textures.Stub.White_Emis".into(),
+            parameter: Some("p_Emissive".into()),
+            from: TextureSource::Instance,
+            depth: 1,
+        },
+        MaterialTexture {
+            path: "Common_Textures.Stub.Flat_Nrm".into(),
+            parameter: Some("p_Normal".into()),
+            from: TextureSource::Instance,
+            depth: 1,
+        },
+    ]);
+    let mut stub_info = info(
+        Blend::Opaque,
+        &[
+            "Common_Textures.Stub.White_Emis",
+            "Common_Textures.Stub.Flat_Nrm",
+        ],
+    );
+    stub_info.emissive_candidates =
+        resolve_emissive_candidates("Sanctuary.Mat_Road", &stub_mat, &stub_info, &planar);
+    stub_info.normal_candidates =
+        resolve_normal_candidates("Sanctuary.Mat_Road", &stub_mat, &stub_info, &planar);
+    assert!(
+        stub_info.emissive_candidates.is_empty(),
+        "stub emissive textures must be excluded"
+    );
+    assert!(
+        stub_info.normal_candidates.is_empty(),
+        "stub normal textures must be excluded"
+    );
+    assert_eq!(
+        resolve_emissive_color("Sanctuary.Mat_Road", &stub_info),
+        [0.0, 0.0, 0.0]
+    );
+
+    // Explicit black EmissiveColor or zero EmissiveIntensity disables emissive even with a real _Emis texture.
+    let none = scene_material(vec![]);
+    let mut black_emis = info(Blend::Opaque, &["Prop_Signs.Sign_Emis"]);
+    black_emis.emissive_candidates =
+        resolve_emissive_candidates("Prop_Signs.Mat_Sign", &none, &black_emis, &planar);
+    black_emis
+        .vectors
+        .push(("p_EmissiveColor".into(), [0.0, 0.0, 0.0, 1.0]));
+    assert_eq!(
+        resolve_emissive_color("Prop_Signs.Mat_Sign", &black_emis),
+        [0.0, 0.0, 0.0]
+    );
+
+    let mut zero_int = info(Blend::Opaque, &["Prop_Signs.Sign_Emis"]);
+    zero_int.emissive_candidates =
+        resolve_emissive_candidates("Prop_Signs.Mat_Sign", &none, &zero_int, &planar);
+    zero_int
+        .vectors
+        .push(("p_EmissiveColor".into(), [1.0, 1.0, 1.0, 1.0]));
+    zero_int.scalars.push(("p_EmissiveIntensity".into(), 0.0));
+    assert_eq!(
+        resolve_emissive_color("Prop_Signs.Mat_Sign", &zero_int),
+        [0.0, 0.0, 0.0]
+    );
+
+    // Generic p_Color / p_Tint parameters must not tint arbitrary lit materials.
+    let mut generic_color = info(Blend::Opaque, &["Env.Wall_Dif"]);
+    generic_color
+        .vectors
+        .push(("p_Color".into(), [0.02, 0.02, 0.02, 1.0]));
+    generic_color
+        .vectors
+        .push(("p_Tint".into(), [6.0, 6.0, 6.0, 1.0]));
+    assert_eq!(
+        resolve_diffuse_tint("Env.Mat_Wall", &generic_color),
+        [1.0, 1.0, 1.0]
+    );
+}
+
+#[test]
 fn vector_tints_emissive_regular_fallback_and_reference_parity_invariance() {
     use ow_defs::identity::IdentityPolicy;
     use ow_object::heap::ObjectSpace;

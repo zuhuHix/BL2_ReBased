@@ -310,18 +310,13 @@ const INSPECTED_EMISSIVE_MULTIPLIERS: &[(&str, &str, &str)] = &[(
 )];
 
 /// Priority-ordered vector parameter names treated as a diffuse tint multiplier (UNVERIFIED host approximation).
+/// Deliberately restricted to explicit diffuse-tint names so generic shader parameters (`p_Color`, `p_Tint`) that
+/// drive masked overlays or secondary layers do not darken or blow out unrelated meshes.
 const DIFFUSE_TINT_PARAMS: &[&str] = &[
     "p_diffmod",
     "p_diffusetint",
     "diffusetint",
     "diffuse_tint",
-    "p_diffusecolor",
-    "diffusecolor",
-    "diffuse_color",
-    "p_tint",
-    "tint",
-    "p_color",
-    "color",
 ];
 
 /// Priority-ordered vector parameter names treated as a constant colour fallback when a material has no diffuse
@@ -1879,7 +1874,7 @@ pub fn resolve_normal_candidates(
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for c in normal_candidates(material) {
-        if !out.contains(&c.path) {
+        if !c.stub && !out.contains(&c.path) {
             out.push(c.path);
         }
     }
@@ -1896,11 +1891,15 @@ pub fn resolve_normal_candidates(
             .map(String::as_str)
             .filter(|t| class_of(t).as_deref() == Some("Engine.Texture2D") && is_normal_name(t)),
     );
-    // Prefer non-secondary normal maps first, keeping deterministic cooked order.
+    // Prefer non-secondary normal maps, skipping stub placeholders.
     for &t in cooked_nrms
         .iter()
-        .filter(|t| !is_secondary_overlay_name(t))
-        .chain(cooked_nrms.iter().filter(|t| is_secondary_overlay_name(t)))
+        .filter(|t| !is_stub_texture(t) && !is_secondary_overlay_name(t))
+        .chain(
+            cooked_nrms
+                .iter()
+                .filter(|t| !is_stub_texture(t) && is_secondary_overlay_name(t)),
+        )
     {
         if !out.iter().any(|p| p == t) {
             out.push(t.to_string());
@@ -1909,8 +1908,8 @@ pub fn resolve_normal_candidates(
     out
 }
 
-/// Resolves emissive-map texture candidates for `material`: named `Channel::Emissive` parameters first, then any
-/// inspected fallback/recipe emissive texture, then cooked `_Emis`/`_Emi` `Texture2D` entries.
+/// Resolves emissive-map texture candidates for `material`: non-stub named `Channel::Emissive` parameters first, then
+/// any inspected fallback/recipe emissive texture, then non-stub cooked `_Emis`/`_Emi` `Texture2D` entries.
 pub fn resolve_emissive_candidates(
     path: &str,
     material: &SceneMaterial,
@@ -1919,13 +1918,14 @@ pub fn resolve_emissive_candidates(
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for c in emissive_candidates(material) {
-        if !out.contains(&c.path) {
+        if !c.stub && !out.contains(&c.path) {
             out.push(c.path);
         }
     }
     if let Some(fb) = inspected_color_fallback(path, info)
         && let Some(emis) = fb.emissive
         && let Some(found) = find_cooked_texture(info, emis, class_of)
+        && !is_stub_texture(found)
         && !out.iter().any(|p| p == found)
     {
         out.push(found.to_string());
@@ -1933,6 +1933,7 @@ pub fn resolve_emissive_candidates(
     if let Some(recipe) = inspected_scene_recipe(path, info)
         && let Some(emis) = recipe.emissive
         && let Some(found) = find_cooked_texture(info, emis, class_of)
+        && !is_stub_texture(found)
         && !out.iter().any(|p| p == found)
     {
         out.push(found.to_string());
@@ -1941,12 +1942,15 @@ pub fn resolve_emissive_candidates(
         info.cooked_textures
             .iter()
             .map(String::as_str)
-            .filter(|t| class_of(t).as_deref() == Some("Engine.Texture2D") && is_emissive_name(t)),
+            .filter(|t| {
+                class_of(t).as_deref() == Some("Engine.Texture2D")
+                    && is_emissive_name(t)
+                    && !is_stub_texture(t)
+            }),
     );
     for &t in cooked_emis
         .iter()
         .filter(|t| !is_secondary_overlay_name(t))
-        .chain(cooked_emis.iter().filter(|t| is_secondary_overlay_name(t)))
     {
         if !out.iter().any(|p| p == t) {
             out.push(t.to_string());
@@ -1989,7 +1993,7 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
     }
     for &param in DIFFUSE_TINT_PARAMS {
         if let Some(rgb) = info.vector(param).and_then(valid_rgb)
-            && rgb[0].max(rgb[1]).max(rgb[2]) > 0.01
+            && rgb.iter().all(|&c| (0.05..=2.0).contains(&c))
         {
             return rgb;
         }
@@ -2023,20 +2027,26 @@ pub fn resolve_emissive_color(path: &str, info: &MaterialInfo) -> [f32; 3] {
         .find_map(|&p| info.scalar(p))
         .filter(|&v| v.is_finite() && (0.0..=MAX_COLOR_COMPONENT).contains(&v))
         .unwrap_or(1.0);
-    let has_emissive_tex = !info.emissive_candidates.is_empty();
-    if has_emissive_tex || info.unlit() {
-        for &param in EMISSIVE_COLOR_PARAMS {
-            if let Some(rgb) = info.vector(param).and_then(valid_rgb)
-                && rgb[0].max(rgb[1]).max(rgb[2]) > 0.0
-            {
-                return [rgb[0] * intensity, rgb[1] * intensity, rgb[2] * intensity];
+    if intensity <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
+    let has_emissive_tex = info
+        .emissive_candidates
+        .iter()
+        .any(|t| !is_stub_texture(t));
+    if !has_emissive_tex {
+        return [0.0, 0.0, 0.0];
+    }
+    for &param in EMISSIVE_COLOR_PARAMS {
+        if let Some(rgb) = info.vector(param).and_then(valid_rgb) {
+            if rgb[0].max(rgb[1]).max(rgb[2]) <= 0.001 {
+                return [0.0, 0.0, 0.0];
             }
+            return [rgb[0] * intensity, rgb[1] * intensity, rgb[2] * intensity];
         }
     }
-    if has_emissive_tex {
-        return [intensity, intensity, intensity];
-    }
-    [0.0, 0.0, 0.0]
+    let capped = intensity.min(4.0);
+    [capped, capped, capped]
 }
 
 /// `prepare_level.py` `AUXILIARY_TEXTURE`: a name that marks a normal, packed, mask, noise or utility map.
