@@ -60,6 +60,7 @@ struct ToyIds {
     rot_ty: StructId,
     pool_ref_ty: StructId,
     world_info_cls: ClassId,
+    gri_cls: ClassId,
     pawn_cls: ClassId,
     controller_cls: ClassId,
     pri_cls: ClassId,
@@ -133,11 +134,21 @@ fn build_toy_world(parity: ParityMode) -> (World, ToyIds) {
             ("Role", PropKind::Byte { enum_: None }),
         ],
     );
+    let gri_cls = add_class(
+        &mut space,
+        "WillowGame.WillowGameReplicationInfo",
+        Some(actor_cls),
+        &[("ActiveRespawnCheckpointTeleportActor", any_obj.clone())],
+    );
     let world_info_cls = add_class(
         &mut space,
         "Engine.WorldInfo",
         Some(actor_cls),
-        &[("TimeSeconds", PropKind::Float), ("DeltaSeconds", PropKind::Float)],
+        &[
+            ("TimeSeconds", PropKind::Float),
+            ("DeltaSeconds", PropKind::Float),
+            ("GRI", PropKind::Object { class: gri_cls }),
+        ],
     );
     let pool_cls = add_class(
         &mut space,
@@ -176,10 +187,7 @@ fn build_toy_world(parity: ParityMode) -> (World, ToyIds) {
         &mut space,
         "WillowGame.WillowPlayerReplicationInfo",
         Some(actor_cls),
-        &[
-            ("RevivePct", PropKind::Float),
-            ("ActiveRespawnCheckpointTeleportActor", any_obj.clone()),
-        ],
+        &[("RevivePct", PropKind::Float)],
     );
     let controller_cls = add_class(
         &mut space,
@@ -253,7 +261,7 @@ fn build_toy_world(parity: ParityMode) -> (World, ToyIds) {
             ("TeleportDest", PropKind::Object { class: dest_cls }),
             ("TravelDefinition", PropKind::Object { class: travel_def_cls }),
             ("StationDefinition", PropKind::Object { class: travel_def_cls }),
-            ("bCurrentlyActive", PropKind::Bool),
+            ("bIsCurrentlyActive", PropKind::Bool),
             ("bShouldBeActive", PropKind::Bool),
         ],
     );
@@ -283,6 +291,7 @@ fn build_toy_world(parity: ParityMode) -> (World, ToyIds) {
         rot_ty,
         pool_ref_ty,
         world_info_cls,
+        gri_cls,
         pawn_cls,
         controller_cls,
         pri_cls,
@@ -429,7 +438,7 @@ fn add_station(
 
     let station = alloc_actor(world, cls, name, loc, Rotator::default(), ids);
     write_prop(world, station, "TeleportDest", Value::Object(Some(dest)));
-    write_prop(world, station, "bCurrentlyActive", Value::Bool(active));
+    write_prop(world, station, "bIsCurrentlyActive", Value::Bool(active));
     if let Some(init) = initially_active {
         let def = world
             .vm
@@ -760,7 +769,7 @@ fn downed_bleedout_and_station_respawn_handoff_resets_pose_and_pools() {
 #[test]
 fn station_selection_order_and_round_robin_exit_points() {
     let (mut world, ids) = build_toy_world(ParityMode::Off);
-    let (_wi, ctrl, pri, pawn, _sp) = spawn_player(&mut world, &ids, [0.0, 0.0, 0.0], (100.0, 100.0), None);
+    let (wi, ctrl, _pri, pawn, _sp) = spawn_player(&mut world, &ids, [0.0, 0.0, 0.0], (100.0, 100.0), None);
 
     // LevelTravelStation (never eligible) right next to player.
     let e_lvl = add_exit_point(&mut world, &ids, "ExitLvl", [10.0, 0.0, 0.0], Rotator::default(), false);
@@ -820,11 +829,13 @@ fn station_selection_order_and_round_robin_exit_points() {
     assert_eq!(r_tier2.station_actor, Some(fast_active));
     assert_eq!(r_tier2.exit_point, e_act);
 
-    // Tier 1: PRI.ActiveRespawnCheckpointTeleportActor wins over active stations.
+    // Tier 1: `WorldInfo.GRI.ActiveRespawnCheckpointTeleportActor` (`WillowGameReplicationInfo`) wins over active stations.
     let e_ckpt = add_exit_point(&mut world, &ids, "ExitCkpt", [-300.0, 400.0, 64.0], Rotator::new(0, -8192, 0), false);
     let ckpt_dest = alloc_actor(&mut world, ids.dest_cls, "CkptDest", [-300.0, 400.0, 64.0], Rotator::default(), &ids);
     write_prop(&mut world, ckpt_dest, "ExitPoints", Value::array(vec![Value::Object(Some(e_ckpt))]));
-    write_prop(&mut world, pri, "ActiveRespawnCheckpointTeleportActor", Value::Object(Some(ckpt_dest)));
+    let gri = alloc_actor(&mut world, ids.gri_cls, "GRI_0", [0.0; 3], Rotator::default(), &ids);
+    write_prop(&mut world, gri, "ActiveRespawnCheckpointTeleportActor", Value::Object(Some(ckpt_dest)));
+    write_prop(&mut world, wi, "GRI", Value::Object(Some(gri)));
 
     let r_tier1 = resolve_respawn_station(&world, pawn, Some(ctrl)).unwrap();
     assert_eq!(r_tier1.source, StationSelectionSource::ActiveCheckpoint);
@@ -848,8 +859,10 @@ fn missing_station_and_empty_exits_refuse_write_free_without_partial_writes() {
 
     let mut down = DownController::default();
 
-    // Case A: No stations in world at all -> NotYet::NotRead, zero writes, no partial-writes prefix.
+    // Case A: No stations in world at all -> NotYet::NotRead, zero writes, no partial-writes prefix,
+    // and `DownController` state stays completely unchanged across repeated retries.
     let before = Counters::read(&world.vm);
+    let state_before = down.state().clone();
     let err_res = resolve_respawn_station(&world, pawn, Some(ctrl)).unwrap_err();
     match &err_res {
         VmError::NotYet(ny) => {
@@ -864,11 +877,21 @@ fn missing_station_and_empty_exits_refuse_write_free_without_partial_writes() {
         &err_commit,
         VmError::NotYet(ny) if ny.missing == Missing::NotRead && !ny.what.starts_with("stopped after partial writes: ")
     ));
-    let err_step = down.step(&mut world, pawn, Some(ctrl), DT).unwrap_err();
-    assert!(matches!(
-        &err_step,
-        VmError::NotYet(ny) if ny.missing == Missing::NotRead && !ny.what.starts_with("stopped after partial writes: ")
-    ));
+    let err_step1 = down.step(&mut world, pawn, Some(ctrl), DT).unwrap_err();
+    let err_step2 = down.step(&mut world, pawn, Some(ctrl), DT).unwrap_err();
+    for err_step in [&err_step1, &err_step2] {
+        assert!(matches!(
+            err_step,
+            VmError::NotYet(ny) if ny.missing == Missing::NotRead && !ny.what.starts_with("stopped after partial writes: ")
+        ));
+    }
+    assert_eq!(
+        down.state(),
+        &state_before,
+        "failed step must not mutate DownController state or increment down_count on retries"
+    );
+    assert_eq!(down.state().down_count, 0);
+    assert_eq!(down.state().phase, DownPhase::Alive);
     assert_eq!(Counters::read(&world.vm), before, "missing station must cause zero writes/loads/draws");
     assert!(read_bool_req(&world.vm, pawn, "bIsInjured", "test").unwrap().1);
     assert_eq!(read_location(&world.vm, pawn, "test").unwrap().2, [10.0, 20.0, 30.0]);
@@ -1482,4 +1505,259 @@ fn respawn_dialog_fee_fires_at_dialog_delay_after_input_returns() {
     assert!(r_after.events.is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unloaded_gri_refuses_station_resolution_write_free() {
+    let (mut world, ids) = build_toy_world(ParityMode::Off);
+    let (wi, ctrl, _pri, pawn, _sp) = spawn_player(&mut world, &ids, [0.0, 0.0, 0.0], (0.0, 100.0), None);
+    let e = add_exit_point(&mut world, &ids, "Exit0", [300.0, 0.0, 0.0], Rotator::default(), false);
+    add_station(&mut world, &ids, ids.resurrect_station_cls, "NewU_0", [300.0, 0.0, 0.0], &[e], true, None);
+
+    let cold_gri = world
+        .vm
+        .space
+        .alloc_stand_in(ids.gri_cls, "ColdGRI", Origin::Resource { package: 0, index: 2 })
+        .unwrap();
+    write_prop(&mut world, wi, "GRI", Value::Object(Some(cold_gri)));
+
+    let before = Counters::read(&world.vm);
+    let err = resolve_respawn_station(&world, pawn, Some(ctrl)).unwrap_err();
+    match err {
+        VmError::NotYet(ny) => {
+            assert_eq!(ny.missing, Missing::NotRead);
+            assert!(!ny.what.starts_with("stopped after partial writes: "), "{}", ny.what);
+        }
+        other => panic!("expected write-free NotYet::NotRead for unloaded GRI, got {other:?}"),
+    }
+    assert_eq!(Counters::read(&world.vm), before, "unloaded GRI must not load or write");
+}
+
+#[test]
+fn respawn_dialog_timer_fires_once_without_double_charging_fee() {
+    let dir = scratch_dir("respawn-dialog-timer-once");
+    let pkg = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "Function",
+            "BoolProperty",
+            "ByteProperty",
+            "IntProperty",
+            "FloatProperty",
+            "ObjectProperty",
+        ]);
+        let actor = t.class("Actor", 0);
+        let _p_del = t.prop("Bool", actor, "bDeleteMe", 0, 0);
+        let pawn = t.class("Pawn", actor);
+        let _p_inj = t.prop("Bool", pawn, "bIsInjured", 0, 0);
+        let _p_pri = t.prop("Object", pawn, "PlayerReplicationInfo", 0, actor);
+        let _p_ctrl = t.prop("Object", pawn, "Controller", 0, actor);
+        let player_pawn = t.class("TimerFeePawn", pawn);
+        t.function(
+            player_pawn,
+            "ShowRespawnDialog",
+            &[],
+            None,
+            &[],
+            &FunctionSpec::new(0x400, "ShowRespawnDialog"),
+            |_| None,
+        );
+        t.build()
+    };
+
+    let files = [("Engine.upk", pkg.as_slice())];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let sys = Rc::new(AttributeSystem::standard().unwrap());
+    let mut vm = Vm::new(ObjectSpace::new(), defs, sys, ParityMode::Off);
+    ow_vm::natives_core::register(&mut vm).unwrap();
+    let mut world = World::new(vm, default_balance(), &[]).unwrap();
+
+    let pawn_cls = world.vm.find_class("Engine.TimerFeePawn").unwrap();
+    let actor_cls = world.vm.space.classes.by_path("Engine.Actor").unwrap();
+    let vec_ty = add_struct(
+        &mut world.vm.space,
+        "Core.Object.Vector",
+        &[("X", PropKind::Float), ("Y", PropKind::Float), ("Z", PropKind::Float)],
+    );
+    let rot_ty = add_struct(
+        &mut world.vm.space,
+        "Core.Object.Rotator",
+        &[("Pitch", PropKind::Int), ("Yaw", PropKind::Int), ("Roll", PropKind::Int)],
+    );
+    let curr_ty = add_struct(&mut world.vm.space, "WillowGame.CurrencyState", &[("CurrentAmount", PropKind::Int)]);
+    let wi_cls = add_class(&mut world.vm.space, "Engine.WorldInfo", Some(actor_cls), &[("TimeSeconds", PropKind::Float)]);
+    let pri_cls = {
+        let name = world.vm.space.names.intern("Currency");
+        world
+            .vm
+            .space
+            .classes
+            .define(
+                "WillowGame.TimerFeePRI",
+                Some(actor_cls),
+                vec![PropertyDecl::new(name, PropKind::Struct(curr_ty)).with_array_dim(13)],
+            )
+            .unwrap()
+    };
+    let sub_pawn_cls = add_class(
+        &mut world.vm.space,
+        "WillowGame.TimerFeePlayerPawn",
+        Some(pawn_cls),
+        &[
+            ("Location", PropKind::Struct(vec_ty)),
+            ("Rotation", PropKind::Struct(rot_ty)),
+        ],
+    );
+    let dest_cls = add_class(
+        &mut world.vm.space,
+        "WillowGame.StationTeleporterDestination",
+        Some(actor_cls),
+        &[
+            ("Location", PropKind::Struct(vec_ty)),
+            ("Rotation", PropKind::Struct(rot_ty)),
+            ("ExitPoints", PropKind::Array(Box::new(PropKind::Object { class: actor_cls }))),
+            ("ExitPointsCounter", PropKind::Int),
+        ],
+    );
+    let exit_cls = add_class(
+        &mut world.vm.space,
+        "WillowGame.TimerFeeExit",
+        Some(actor_cls),
+        &[
+            ("Location", PropKind::Struct(vec_ty)),
+            ("Rotation", PropKind::Struct(rot_ty)),
+        ],
+    );
+    let st_cls = add_class(
+        &mut world.vm.space,
+        "WillowGame.ResurrectTravelStation",
+        Some(actor_cls),
+        &[
+            ("Location", PropKind::Struct(vec_ty)),
+            ("TeleportDest", PropKind::Object { class: dest_cls }),
+        ],
+    );
+
+    let wi = world.vm.space.alloc(wi_cls, "WI", None, Origin::Runtime).unwrap();
+    write_prop(&mut world, wi, "TimeSeconds", Value::Float(100.0));
+    world.actors().borrow_mut().place_world_info(wi).unwrap();
+
+    let pri = world.vm.space.alloc(pri_cls, "PRI", None, Origin::Runtime).unwrap();
+    ow_combat::down::set_currency_on_hand(&mut world.vm, pri, 0, 3000).unwrap();
+
+    let pawn = world.vm.space.alloc(sub_pawn_cls, "P", None, Origin::Runtime).unwrap();
+    write_prop(&mut world, pawn, "Location", vec_val(vec_ty, [0.0, 0.0, 0.0]));
+    write_prop(&mut world, pawn, "Rotation", rot_val(rot_ty, Rotator::default()));
+    write_prop(&mut world, pawn, "PlayerReplicationInfo", Value::Object(Some(pri)));
+    world.actors().borrow_mut().place(pawn).unwrap();
+
+    let exit = world.vm.space.alloc(exit_cls, "E0", None, Origin::Runtime).unwrap();
+    write_prop(&mut world, exit, "Location", vec_val(vec_ty, [250.0, 0.0, 0.0]));
+    write_prop(&mut world, exit, "Rotation", rot_val(rot_ty, Rotator::default()));
+    world.actors().borrow_mut().place(exit).unwrap();
+
+    let dest = world.vm.space.alloc(dest_cls, "D0", None, Origin::Runtime).unwrap();
+    write_prop(&mut world, dest, "ExitPoints", Value::array(vec![Value::Object(Some(exit))]));
+    world.actors().borrow_mut().place(dest).unwrap();
+
+    let st = world.vm.space.alloc(st_cls, "S0", None, Origin::Runtime).unwrap();
+    write_prop(&mut world, st, "Location", vec_val(vec_ty, [250.0, 0.0, 0.0]));
+    write_prop(&mut world, st, "TeleportDest", Value::Object(Some(dest)));
+    world.actors().borrow_mut().place(st).unwrap();
+
+    let calls = Rc::new(std::cell::Cell::new(0u32));
+    let calls_cb = Rc::clone(&calls);
+    world
+        .vm
+        .register_native(
+            "TimerFeePawn.ShowRespawnDialog()",
+            Rc::new(move |c| {
+                calls_cb.set(calls_cb.get() + 1);
+                let cur = ow_combat::down::currency_on_hand(c.vm, pri, 0)?;
+                ow_combat::down::set_currency_on_hand(c.vm, pri, 0, cur - 210)?;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+
+    let mut down = DownController::default();
+    let _handoff = down.complete_station_respawn(&mut world, pawn, None).unwrap();
+
+    // Arm a one-shot 2.0 s `ShowRespawnDialog` timer on `pawn` (matching script `NotifyTeleported`).
+    let fn_name = world.vm.space.names.intern("ShowRespawnDialog");
+    ow_world::timers::timers_of(&world.vm)
+        .unwrap()
+        .borrow_mut()
+        .set(pawn, 2.0, false, fn_name, pawn);
+
+    // At +12.0 s (past 11.8 s fallback) with dt=1.0 s: timer is active (count=1.0 <= 2.0), so neither timer nor fallback fires.
+    write_prop(&mut world, wi, "TimeSeconds", Value::Float(112.0));
+    let r1 = down.step(&mut world, pawn, None, 1.0).unwrap();
+    assert_eq!(calls.get(), 0, "active timer suppresses fallback");
+    assert!(!r1.events.iter().any(|e| matches!(e, DownEvent::RespawnFeeCharged { .. })));
+
+    // Next step with dt=1.5 s (count=2.5 > 2.0): timer fires ONCE inside `update_pass` and removes itself;
+    // the 11.8 s fallback MUST NOT fire a second time on this step or any subsequent step.
+    write_prop(&mut world, wi, "TimeSeconds", Value::Float(113.5));
+    let r2 = down.step(&mut world, pawn, None, 1.5).unwrap();
+    assert_eq!(calls.get(), 1, "ShowRespawnDialog timer must fire exactly once");
+    assert_eq!(ow_combat::down::currency_on_hand(&mut world.vm, pri, 0).unwrap(), 2790);
+    assert_eq!(
+        r2.events.iter().filter(|e| matches!(e, DownEvent::RespawnFeeCharged { .. })).count(),
+        1
+    );
+    assert!(r2.events.contains(&DownEvent::RespawnFeeCharged { before: 3000, charged: 210 }));
+    assert_eq!(
+        r2.state.active_respawn_handoff.as_ref().and_then(|h| h.respawn_fee),
+        Some(210)
+    );
+
+    // Another step afterwards: still 1 call, no double charge.
+    write_prop(&mut world, wi, "TimeSeconds", Value::Float(115.0));
+    let r3 = down.step(&mut world, pawn, None, DT).unwrap();
+    assert_eq!(calls.get(), 1);
+    assert_eq!(ow_combat::down::currency_on_hand(&mut world.vm, pri, 0).unwrap(), 2790);
+    assert!(r3.events.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn view_pose_guards_inverted_pitch_and_f32_overflow_without_panicking() {
+    let mut inverted = DownConstraints::for_phase(DownPhase::Downed, &DownConfig::default(), false);
+    inverted.pitch_min = 5000;
+    inverted.pitch_max = -5000;
+    assert!(matches!(
+        inverted.view_pose([0.0, 0.0, 0.0], Rotator::default()),
+        Err(DownHostError::InvalidInput(_))
+    ));
+    let safe_params = inverted.apply_to_movement_params(MovementParams::maya());
+    assert!(safe_params.view_pitch_min <= safe_params.view_pitch_max);
+
+    let normal = DownConstraints::for_phase(DownPhase::Alive, &DownConfig::default(), false);
+    assert!(matches!(
+        normal.view_pose([1.0e300, 0.0, 0.0], Rotator::default()),
+        Err(DownHostError::InvalidInput(_))
+    ));
+
+    let (mut world, ids) = build_toy_world(ParityMode::Off);
+    let (_wi, _ctrl, _pri, pawn, _sp) = spawn_player(&mut world, &ids, [0.0, 0.0, 0.0], (100.0, 100.0), None);
+    let handoff = RespawnHandoff {
+        source: StationSelectionSource::ActiveCheckpoint,
+        station_actor: None,
+        teleport_dest: pawn,
+        exit_point: pawn,
+        exit_point_index: 0,
+        location: [0.0, 0.0, 100.0],
+        rotation: Rotator::default(),
+        restored_health: Some(100.0),
+        max_health: Some(100.0),
+        restored_shield: None,
+        max_shield: None,
+        respawn_fee: None,
+    };
+    assert!(matches!(
+        handoff.view_pose(1.0e300),
+        Err(DownHostError::InvalidInput(_))
+    ));
 }

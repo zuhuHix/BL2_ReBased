@@ -38,8 +38,9 @@ Add the host down-state and respawn facade in `crates/ow-host/src/down.rs` (expo
    `ResolvedRespawnStation`, `RespawnHandoff`, `DownController::complete_station_respawn`, `DownController::step`):**
    - `resolve_respawn_station` runs strictly read-only and load-free in `ParityMode::Off`, following the selection order
      recorded in `crates/ow-mission/src/stations.rs` and `docs/verification/COMBAT_DOWN_RESPAWN.md`:
-     1. `PlayerReplicationInfo.ActiveRespawnCheckpointTeleportActor` (`StationSelectionSource::ActiveCheckpoint`);
-     2. else the first travel station in `world.actors()` order with `bCurrentlyActive` or `bShouldBeActive`
+     1. `WorldInfo.GRI.ActiveRespawnCheckpointTeleportActor` (`WillowGameReplicationInfo`,
+        `StationSelectionSource::ActiveCheckpoint`);
+     2. else the first travel station in `world.actors()` order with `bIsCurrentlyActive` or `bShouldBeActive`
         (`StationSelectionSource::ActiveStation`);
      3. else the nearest capable station (`ResurrectTravelStation`, or `FastTravelStation` with resident
         `TravelDefinition` / `StationDefinition` having `bInitiallyActive == true`,
@@ -54,19 +55,24 @@ Add the host down-state and respawn facade in `crates/ow-host/src/down.rs` (expo
      `ow_world::pools::current_hook_refusal_for` and `Definition`/`Resource` residency) before committing station
      `Location`, `Rotation`, `ExitPointsCounter`, cleared injured/dead flags, and restored health/shield pools via
      `ow_world::pools::set_current`, returning a `Send` `RespawnHandoff` with `apply_to_mover` and `view_pose`.
-   - `DownController::step` drives loaded UnrealScript `injured` state callbacks (`SwitchToSidearm`, `Tick`,
-     `InjuredDeathAnimDone`, `CalcInjuredDeadCamera`), actor timers (`ow_world::timers::update_pass`), the post-respawn
+   - `DownController::step` stages lifecycle state mutations on a local copy and commits them to `self` only on success,
+     drives loaded UnrealScript `injured` state callbacks (`SwitchToSidearm`, `Tick`, `InjuredDeathAnimDone`,
+     `CalcInjuredDeadCamera`), inspects due `ShowRespawnDialog` timers before `ow_world::timers::update_pass` so a
+     timer-driven fee callback is recorded once and never double-fired by the fallback, advances the post-respawn
      holding-cell / input-return wait (`RESPAWN_HOLD_DURATION = 3.0`, `RESPAWN_REVEAL_DELAY = 1.5`,
-     `RESPAWN_INPUT_RETURN_DELAY = 6.8`), and the post-respawn `ShowRespawnDialog` fee callback at
-     `RESPAWN_DIALOG_DELAY = 11.8` (which fires 2.0 s after input return, matching `COMBAT_DOWN_RESPAWN.md`, UNVERIFIED
+     `RESPAWN_INPUT_RETURN_DELAY = 6.8`), and runs the post-respawn `ShowRespawnDialog` fallback at
+     `RESPAWN_DIALOG_DELAY = 11.8` (which falls 2.0 s after input return, matching `COMBAT_DOWN_RESPAWN.md`, UNVERIFIED
      as native rules).
+   - `DownConstraints::view_pose` and `RespawnHandoff::view_pose` validate `pitch_min <= pitch_max` and finite `f32`
+     eye coordinates without panicking or producing `f32::INFINITY`.
 3. **Strict preflight, partial-writes tagging, and `ParityMode::Reference` invariance:**
    - Every VM-facing entry point (`observe`, `resolve_respawn_station`, `complete_station_respawn`, `step`) refuses
      `ParityMode::Reference` write-free and load-free with `NotYet::NotRead` (no C++ host down layer exists in `src/`).
    - Every VM property read enforces residency (`!is_unloaded`, `!is_failed`, full slot count, defined layout),
-     decode-skip taint (`DefStore::is_skipped_or_inherited`), `array_dim == 1`, exact `PropKind`, and finite floats
-     before any write. Any `NotYet` raised after an actual heap write, RNG draw, def load, or class code load is tagged
-     `"stopped after partial writes: "` via `ow_world::pools::after_counted_writes`.
+     decode-skip taint (`DefStore::is_skipped_or_inherited`, including `ResourcePoolManager.ResourcePools`),
+     `array_dim == 1`, exact `PropKind`, and finite floats before any write. Any `NotYet` raised after an actual heap
+     write, RNG draw, def load, class code load, or timer table write is tagged `"stopped after partial writes: "` via
+     `ow_world::pools::after_counted_writes` / `after_partial_writes`.
 
 ### Verification Status
 
@@ -75,12 +81,15 @@ Add the host down-state and respawn facade in `crates/ow-host/src/down.rs` (expo
   check, live-observed callback/respawn wait timings, and station respawn commit handoff) stays **UNVERIFIED** in a
   live bl-sdk session. (Only the previously recorded live observations cited in `docs/verification/COMBAT_DOWN_RESPAWN.md`
   were confirmed in earlier sessions.)
-- **Automated tests (synthetic fixtures only, AGENTS.md rule 9):** 12 unit tests in `crates/ow-host/src/down/tests.rs`
+- **Automated tests (synthetic fixtures only, AGENTS.md rule 9):** 15 unit tests in `crates/ow-host/src/down/tests.rs`
   covering config validation, `Alive -> Downed` camera/crawl/input gating with firing preserved, Second Wind recovery,
   `Downed -> BleedingOut -> RespawnHandoff` at a New-U station transform with mover/camera reset and input unlock,
-  3-tier station selection priority and round-robin exit rotation, write-free missing-station / empty-exit / missing-dest
-  / unloaded-definition / missing-shield-hook refusals, load-free cold-code preflight and `"stopped after partial
-  writes: "` tagging on synthetic `injured.Tick` bytecode, strict scalar/finite validation, `ShowRespawnDialog` fee
-  firing at `11.8` s after input return, and `ParityMode::Reference` write-free invariance.
+  3-tier station selection priority (`WorldInfo.GRI.ActiveRespawnCheckpointTeleportActor`, `bIsCurrentlyActive`,
+  nearest capable) and round-robin exit rotation, write-free missing-station / empty-exit / missing-dest /
+  unloaded-definition / unloaded-GRI / missing-shield-hook refusals with `DownController` state rollback on step
+  failure, load-free cold-code preflight and `"stopped after partial writes: "` tagging on synthetic `injured.Tick`
+  bytecode, strict scalar/finite validation, `ShowRespawnDialog` fallback at `11.8` s and one-shot `Timers` single-fire
+  without double charge, `view_pose` inverted-pitch and `f32`-overflow guards, and `ParityMode::Reference` write-free
+  invariance.
 - **Visual and runtime validation:** not run (no window, renderer, installed `--slice-gate`, `--walk`, or `--play` run
   by this feature lane). No new dependency, `THIRD_PARTY.md`, or `LICENSE` change.
