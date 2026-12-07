@@ -690,7 +690,21 @@ impl Scene {
                         .push(format!("{}:{} components: {err}", level.name, actor.path));
                     crate::terrain::build_terrain_mesh(Some(pkg), &decoded, &layers, None)
                 } else {
-                    crate::terrain::build_terrain_mesh(Some(pkg), &decoded, &layers, Some(&geometries))
+                    match crate::terrain::build_terrain_mesh(
+                        Some(pkg),
+                        &decoded,
+                        &layers,
+                        Some(&geometries),
+                    ) {
+                        Ok(mesh) => Ok(mesh),
+                        Err(e) => {
+                            out.errors.push(format!(
+                                "{}:{} component tiling: {e}",
+                                level.name, actor.path
+                            ));
+                            crate::terrain::build_terrain_mesh(Some(pkg), &decoded, &layers, None)
+                        }
+                    }
                 }
             } else {
                 crate::terrain::build_terrain_mesh(Some(pkg), &decoded, &layers, None)
