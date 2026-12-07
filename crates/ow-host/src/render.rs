@@ -367,7 +367,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 }
             }
         }
-        light = (indirect + sun * visible + dynamic_sum) * globals.params.x;
+        // Soft-compress dynamic lights and attenuate on surfaces that already carry baked lightmaps so
+        // StaticLightCollectionActor lights do not double-count baked illumination (UNVERIFIED).
+        let dyn_soft = dynamic_sum / (vec3<f32>(1.0) + dynamic_sum * 0.5);
+        let dyn_weight = select(0.15, 0.85, in.l2.w < 0.5);
+        light = (indirect + sun * visible + dyn_soft * dyn_weight) * globals.params.x;
     }
     // Emissive glow with soft high-intensity roll-off so signs/bulbs pop without turning the frame white (UNVERIFIED).
     let raw_emissive = max(emissive_texel * material.emissive.rgb, vec3<f32>(0.0));
@@ -1350,14 +1354,20 @@ impl SceneRenderer {
             }
             sky_complete.push(false);
 
-            // Resolve first usable tangent-space normal map (linear Rgba8Unorm); flat fallback disables perturbation.
-            let (normal_view, normal_strength) = if slot.normal_candidates.is_empty() {
+            // Resolve first usable non-stub tangent-space normal map (linear Rgba8Unorm); flat fallback disables perturbation.
+            let non_stub_normals: Vec<_> = slot
+                .normal_candidates
+                .iter()
+                .filter(|c| !c.stub)
+                .cloned()
+                .collect();
+            let (normal_view, normal_strength) = if non_stub_normals.is_empty() {
                 (flat_normal.clone(), 0.0f32)
             } else {
                 let mut failed_nrm: Vec<String> = Vec::new();
                 let picked_nrm = loop {
                     let Some(pick) =
-                        pick_from(&slot.normal_candidates, &|p| !failed_nrm.iter().any(|f| f == p))
+                        pick_from(&non_stub_normals, &|p| !failed_nrm.iter().any(|f| f == p))
                     else {
                         break None;
                     };
@@ -1376,18 +1386,26 @@ impl SceneRenderer {
                 }
             };
 
-            // Resolve first usable emissive texture (sRGB); white fallback if emissive_color set with no texture
-            // candidates, black fallback otherwise.
+            // Resolve first usable non-stub emissive texture (sRGB); white fallback only when emissive_color is set
+            // with zero emissive candidates (inspected constant/unlit recipes), black fallback otherwise.
             let sanitized_emissive = sanitize_rgb(slot.emissive_color, [0.0; 3]);
             let has_emissive_color = sanitized_emissive.iter().any(|&c| c > 0.0);
+            let non_stub_emissive: Vec<_> = slot
+                .emissive_candidates
+                .iter()
+                .filter(|c| !c.stub)
+                .cloned()
+                .collect();
             let (emissive_view, effective_emissive_color) = if !has_emissive_color {
                 (black_srgb.clone(), [0.0; 3])
             } else if slot.emissive_candidates.is_empty() {
                 (white.clone(), sanitized_emissive)
+            } else if non_stub_emissive.is_empty() {
+                (black_srgb.clone(), [0.0; 3])
             } else {
                 let mut failed_emis: Vec<String> = Vec::new();
                 let picked_emis = loop {
-                    let Some(pick) = pick_from(&slot.emissive_candidates, &|p| {
+                    let Some(pick) = pick_from(&non_stub_emissive, &|p| {
                         !failed_emis.iter().any(|f| f == p)
                     }) else {
                         break None;
