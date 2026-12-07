@@ -2141,6 +2141,184 @@ fn parity_mode_reference_stays_invariant_for_bringup_packs_and_matinee_runtime()
     assert!(matches!(bound_ref.missing, Missing::LayerAbsent(_)), "{bound_ref}");
 }
 
+/// Review r1 finding 1: an `InterpGroupDirector` export whose class was not yet loaded before `activate()` must still
+/// be caught as `NotYet::not_read` after `ensure_loaded` loads it inside the group loop (never silently bypassed).
+#[test]
+fn unloaded_director_group_export_is_refused_after_lazy_load() {
+    use matinee::{Input, MatineeRuntime, Start};
+    use ow_core::notyet::Missing;
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-host-r1-dir-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let eng = engine_tick1();
+
+    // Package with SeqAct_Interp (1) -> InterpData (2) -> unloaded InterpGroupDirector (3).
+    let mut p = PackageBuilder::new_empty();
+    p.names(["None"]);
+    let engine = p.add_import("Core", "Package", 0, "Engine");
+    let cls = |p: &mut PackageBuilder, name: &str| p.add_import("Core", "Class", engine, name);
+    let (interp_c, data_c, dir_c) = (cls(&mut p, "SeqAct_Interp"), cls(&mut p, "InterpData"), cls(&mut p, "InterpGroupDirector"));
+    let add = |p: &mut PackageBuilder, class: i32, name: &str, tags: Vec<Vec<u8>>| {
+        let mut body = vec![0u8; 4];
+        for t in tags {
+            body.extend_from_slice(&t);
+        }
+        body.extend_from_slice(&p.none());
+        p.add_export_with(Export::new(class, name, body))
+    };
+    let mut link = p.str_tag("LinkDesc", "Data");
+    link.extend(p.array_tag("LinkedVariables", 1, &ints(&[2])));
+    link.extend_from_slice(&p.none());
+    let links = p.array_tag("VariableLinks", 1, &link);
+    let play_rate = p.float_tag("PlayRate", 1.0);
+    assert_eq!(add(&mut p, interp_c, "SeqAct_Interp_0", vec![links, play_rate]), 1);
+    let interp_len = p.float_tag("InterpLength", 1.0);
+    let groups = p.array_tag("InterpGroups", 1, &ints(&[3]));
+    assert_eq!(add(&mut p, data_c, "InterpData_0", vec![interp_len, groups]), 2);
+    assert_eq!(add(&mut p, dir_c, "InterpGroupDirector_0", Vec::new()), 3);
+    let map_bytes = p.build();
+
+    let files: [(&str, &[u8]); 2] = [("Engine.upk", &eng), ("DirTest_P.upk", &map_bytes)];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let pkg = vm.defs.code_mut().1.load(&PackageName::parse("DirTest_P").unwrap()).unwrap();
+    let op = vm.defs.resolve_ref(&mut vm.space, pkg, 1).unwrap().unwrap();
+    // Crucial precondition: InterpGroupDirector is NOT in `vm.space.classes` before `activate`.
+    assert!(
+        vm.space.classes.by_path(matinee::DIRECTOR_GROUP_CLASS).is_none(),
+        "InterpGroupDirector must not be loaded before activate"
+    );
+
+    let mut rt = MatineeRuntime::default();
+    rt.register_op(op, Start::AtLoad(vec!["Engine.SeqEvent_LevelLoaded".into()]), 0);
+    let err = rt.activate(&mut vm, op, Input::Play).unwrap_err();
+    let _ = std::fs::remove_dir_all(&dir);
+    let VmError::NotYet(ny) = err else { panic!("expected NotYet for InterpGroupDirector, got {err:?}") };
+    assert!(matches!(ny.missing, Missing::NotRead), "{ny}");
+    assert!(ny.what.contains("InterpGroupDirector"), "{ny}");
+}
+
+/// Review r1 finding 2: `load_input_of` and `MatineeRuntime::from_graph` only pick `InputLinkIdx` from edges whose
+/// source is a level-load event or reachable from one, so an unrelated earlier `Touch -> Stop` link cannot hijack
+/// `AtLoad` activation.
+#[test]
+fn unrelated_input_link_cannot_hijack_at_load_input_index() {
+    use matinee::{MatineeRuntime, read_graph};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-host-r1-inp-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let eng = engine_tick1();
+
+    let mut p = PackageBuilder::new_empty();
+    p.names(["None"]);
+    let engine = p.add_import("Core", "Package", 0, "Engine");
+    let cls = |p: &mut PackageBuilder, name: &str| p.add_import("Core", "Class", engine, name);
+    let (touch_c, loaded_c, action_c, interp_c) = (
+        cls(&mut p, "SeqEvent_Touch"),
+        cls(&mut p, "SeqEvent_LevelLoaded"),
+        cls(&mut p, "SequenceAction"),
+        cls(&mut p, "SeqAct_Interp"),
+    );
+    let output_link_idx = |p: &mut PackageBuilder, desc: &str, targets: &[(i32, i32)]| -> Vec<u8> {
+        let mut links = Vec::new();
+        for &(t, idx) in targets {
+            links.extend(p.object_tag("LinkedOp", t));
+            links.extend(p.int_tag("InputLinkIdx", idx));
+            links.extend_from_slice(&p.none());
+        }
+        let mut element = p.array_tag("Links", i32::try_from(targets.len()).unwrap(), &links);
+        element.extend(p.str_tag("LinkDesc", desc));
+        element.extend_from_slice(&p.none());
+        p.array_tag("OutputLinks", 1, &element)
+    };
+    let add = |p: &mut PackageBuilder, class: i32, name: &str, tags: Vec<Vec<u8>>| {
+        let mut body = vec![0u8; 4];
+        for t in tags {
+            body.extend_from_slice(&t);
+        }
+        body.extend_from_slice(&p.none());
+        p.add_export_with(Export::new(class, name, body))
+    };
+    // Export 1: Touch_0 (earlier in graph.ops) links to Interp_0 (4) with InputLinkIdx=2 (Stop) and Interp_1 (5) with 2.
+    let touch_out = output_link_idx(&mut p, "Touched", &[(4, 2), (5, 2)]);
+    assert_eq!(add(&mut p, touch_c, "Touch_0", vec![touch_out]), 1);
+    // Export 2: LevelLoaded_0 links directly to Interp_0 (4) with InputLinkIdx=0 (Play) and to Relay (3).
+    let load_out = output_link_idx(&mut p, "Out", &[(4, 0), (3, 0)]);
+    assert_eq!(add(&mut p, loaded_c, "LevelLoaded_0", vec![load_out]), 2);
+    // Export 3: Relay action links to Interp_1 (5) with InputLinkIdx=1 (Reverse).
+    let relay_out = output_link_idx(&mut p, "Out", &[(5, 1)]);
+    assert_eq!(add(&mut p, action_c, "Relay_0", vec![relay_out]), 3);
+    assert_eq!(add(&mut p, interp_c, "Interp_0", Vec::new()), 4);
+    assert_eq!(add(&mut p, interp_c, "Interp_1", Vec::new()), 5);
+    let map_bytes = p.build();
+
+    let files: [(&str, &[u8]); 2] = [("Engine.upk", &eng), ("InpTest_P.upk", &map_bytes)];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), ParityMode::Off);
+    let pkg = vm.defs.code_mut().1.load(&PackageName::parse("InpTest_P").unwrap()).unwrap();
+    let graph = read_graph(&mut vm, &[pkg].into_iter().collect()).unwrap();
+    let interp_0 = vm.defs.resolve_ref(&mut vm.space, pkg, 4).unwrap().unwrap();
+    let interp_1 = vm.defs.resolve_ref(&mut vm.space, pkg, 5).unwrap().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(graph.incomplete.is_empty(), "{:?}", graph.incomplete);
+    assert_eq!(matinee::load_input_of(&graph, interp_0), 0, "LevelLoaded->Play must not be hijacked by Touch->Stop");
+    assert_eq!(matinee::load_input_of(&graph, interp_1), 1, "LevelLoaded->Relay->Reverse must not be hijacked by Touch->Stop");
+    let rt = MatineeRuntime::from_graph(&graph);
+    assert_eq!(rt.op_state(interp_0).unwrap().load_input_idx, 0);
+    assert_eq!(rt.op_state(interp_1).unwrap().load_input_idx, 1);
+}
+
+/// Review r1 finding 3: looping `step_interp` with a tiny `InterpLength` (`1e-10`) where `dt / length >> 2^24` must
+/// terminate immediately with a finite wrapped position in `[0.0, length]` in both forward and reverse directions.
+#[test]
+fn looping_matinee_with_tiny_length_wraps_without_hanging() {
+    use matinee::{Input, MatineeRuntime, Start};
+
+    let (mut world, _, pawn) = tick1_world(ParityMode::Off, "PHYS_Interpolating", false, 0);
+    set_pose(&mut world.vm, pawn, [0.0; 3], Rotator::default());
+    let tiny = 1.0e-10f32;
+    let move_t = make_move_track(
+        &mut world.vm,
+        &[(0.0, [0.0; 3]), (tiny, [10.0, 0.0, 0.0])],
+        &[(0.0, [0.0; 3])],
+        0,
+        0,
+        false,
+    );
+    let op = make_matinee_op(&mut world.vm, pawn, "Tiny", vec![move_t], tiny, &["Completed", "Reversed"]);
+    set_prop(&mut world.vm, op, "bLooping", Value::Bool(true));
+
+    let mut rt = MatineeRuntime::default();
+    rt.register_op(op, Start::Outside(vec!["Engine.SeqEvent_Mission".into()]), 0);
+    let rt = Rc::new(RefCell::new(rt));
+    let mut bindings = MatineeBindings::default();
+    bindings.ops = 1;
+    bindings.bound.insert(pawn);
+    bindings.by_actor.entry(pawn).or_default().insert(op);
+    install_physics_with_matinee(&mut world, bindings, Rc::clone(&rt)).unwrap();
+
+    // Forward wrap with ratio 1.0 / 1e-10 = 1e10 >> 2^24.
+    rt.borrow_mut().activate(&mut world.vm, op, Input::Play).unwrap();
+    world.tick(1.0).unwrap();
+    let pos_fwd = rt.borrow().op_state(op).unwrap().position;
+    assert!(pos_fwd.is_finite() && (0.0..=tiny).contains(&pos_fwd), "pos_fwd={pos_fwd}");
+
+    // Reverse wrap with ratio -1.0 / 1e-10.
+    rt.borrow_mut().activate(&mut world.vm, op, Input::Reverse).unwrap();
+    world.tick(1.0).unwrap();
+    let pos_rev = rt.borrow().op_state(op).unwrap().position;
+    assert!(pos_rev.is_finite() && (0.0..=tiny).contains(&pos_rev), "pos_rev={pos_rev}");
+}
+
 /// Sanctuary on the installed game (`OW_BL2_ROOT`): the map loads into a world on the world thread and is ticked for
 /// a second of play steps. Writes `local/p2/h-world/installed.txt`.
 #[test]

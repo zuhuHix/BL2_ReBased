@@ -133,8 +133,8 @@ pub struct KismetGraph {
     pub activation_events: DetSet<ObjRef>,
     /// Why the graph may miss an edge or an op, with counts (module notes); empty when it is complete.
     pub incomplete: DetMap<String, usize>,
-    /// For each op targeted by an output link carrying `InputLinkIdx`, the input indices wired to it.
-    pub target_inputs: DetMap<ObjRef, Vec<i32>>,
+    /// For each op targeted by an output link carrying `InputLinkIdx`, the `(source, input_idx)` edges wired to it.
+    pub target_inputs: DetMap<ObjRef, Vec<(ObjRef, i32)>>,
 }
 
 /// How a Matinee op can start (module notes).
@@ -288,7 +288,7 @@ pub fn read_graph(vm: &mut Vm, packages: &DetSet<ow_package::PackageId>) -> Resu
         if !(off && sequences.contains(&o)) {
             for (target, _, input_idx) in targets {
                 graph.sources.entry(target).or_default().insert(o);
-                graph.target_inputs.entry(target).or_default().push(input_idx);
+                graph.target_inputs.entry(target).or_default().push((o, input_idx));
             }
         }
         // A subsequence's activation event runs when its sequence does.
@@ -340,7 +340,7 @@ pub fn read_graph(vm: &mut Vm, packages: &DetSet<ow_package::PackageId>) -> Resu
         }
         for (target, input_idx) in targets {
             graph.sources.entry(target).or_default().insert(finish);
-            graph.target_inputs.entry(target).or_default().push(input_idx);
+            graph.target_inputs.entry(target).or_default().push((finish, input_idx));
         }
     }
     Ok(graph)
@@ -548,6 +548,23 @@ pub struct MatineeRuntime {
     initialized_load_ops: bool,
 }
 
+/// The `InputLinkIdx` on an incoming link to `op` whose source is a level-load event or reachable from one
+/// (defaulting to `0` = `Input::Play` if none is recorded). Unrelated edges (e.g. a touch or mission event wired to
+/// `Stop` or `Reverse`) are ignored so they cannot hijack `AtLoad` activation.
+pub fn load_input_of(graph: &KismetGraph, op: ObjRef) -> i32 {
+    let Some(edges) = graph.target_inputs.get(&op) else {
+        return 0;
+    };
+    for &(source, input_idx) in edges {
+        if graph.load_events.contains(&source)
+            || upstream(graph, source).iter().any(|u| graph.load_events.contains(u))
+        {
+            return input_idx;
+        }
+    }
+    0
+}
+
 impl MatineeRuntime {
     /// Builds a runtime from the scanned Kismet graph (write-free and load-free).
     pub fn from_graph(graph: &KismetGraph) -> MatineeRuntime {
@@ -563,7 +580,7 @@ impl MatineeRuntime {
         let mut op_order = Vec::new();
         for &op in &graph.matinee {
             let start = start_of(graph, op);
-            let load_input_idx = graph.target_inputs.get(&op).and_then(|v| v.first().copied()).unwrap_or(0);
+            let load_input_idx = load_input_of(graph, op);
             if ops.insert(op, OpRuntime::new(op, start, load_input_idx)).is_none() {
                 op_order.push(op);
             }
@@ -851,16 +868,16 @@ fn build_group_instances(
         _ => Vec::new(),
     };
 
-    // Read-only class lookups over already-loaded classes (zero lazy class loads during preflight).
-    let director_class = vm.space.classes.by_path(DIRECTOR_GROUP_CLASS);
-    let move_class = vm.space.classes.by_path(MOVE_TRACK_CLASS);
-    let event_class = vm.space.classes.by_path(EVENT_TRACK_CLASS);
-
     let mut groups = Vec::new();
     for g in group_refs {
         vm.defs.ensure_loaded(&mut vm.space, g)?;
         let g_class_id = vm.space.heap.get(g)?.class;
-        if director_class.is_some_and(|dc| vm.space.classes.is_child_of(g_class_id, dc)) {
+        let g_class_path = ow_attr::eval::class_path(&vm.space, g);
+        // Resolve after `ensure_loaded` so freshly loaded classes and subclasses are visible without extra loads.
+        let director_class = vm.space.classes.by_path(DIRECTOR_GROUP_CLASS);
+        if g_class_path == DIRECTOR_GROUP_CLASS
+            || director_class.is_some_and(|dc| vm.space.classes.is_child_of(g_class_id, dc))
+        {
             return Err(NotYet::not_read("Matinee playback of InterpGroupDirector (director group)", KISMET_RECORD).into());
         }
         if opt_scalar_bool(&vm.space, g, "bIsFolder", false)
@@ -906,6 +923,8 @@ fn build_group_instances(
             }
             let t_class_id = vm.space.heap.get(t)?.class;
             let t_class_path = ow_attr::eval::class_path(&vm.space, t);
+            let move_class = vm.space.classes.by_path(MOVE_TRACK_CLASS);
+            let event_class = vm.space.classes.by_path(EVENT_TRACK_CLASS);
             if move_class.is_some_and(|mc| vm.space.classes.is_child_of(t_class_id, mc))
                 || t_class_path == MOVE_TRACK_CLASS
             {
@@ -1101,10 +1120,8 @@ fn step_interp(vm: &mut Vm, state: &mut OpRuntime, dt: f32) -> Result<(), VmErro
             update_interp(vm, state, length, false, false)?;
             update_interp(vm, state, 0.0, true, false)?;
             if length > 0.0 {
-                let mut wrapped = new_pos - length;
-                while wrapped > length {
-                    wrapped -= length;
-                }
+                let rem = new_pos.rem_euclid(length);
+                let wrapped = if rem.is_finite() { rem.clamp(0.0, length) } else { 0.0 };
                 update_interp(vm, state, wrapped, false, false)?;
             }
         }
@@ -1120,10 +1137,8 @@ fn step_interp(vm: &mut Vm, state: &mut OpRuntime, dt: f32) -> Result<(), VmErro
             update_interp(vm, state, 0.0, false, false)?;
             update_interp(vm, state, length, true, false)?;
             if length > 0.0 {
-                let mut wrapped = new_pos + length;
-                while wrapped < 0.0 {
-                    wrapped += length;
-                }
+                let rem = new_pos.rem_euclid(length);
+                let wrapped = if rem.is_finite() { rem.clamp(0.0, length) } else { 0.0 };
                 update_interp(vm, state, wrapped, false, false)?;
             }
         }
@@ -1345,7 +1360,15 @@ fn write_vector_prop(space: &mut ObjectSpace, actor: ObjRef, name: &str, v: [f32
             function: "MatineeRuntime::write_actor_pose".into(),
             message: format!("Vector layout missing {axis}"),
         })?;
-        fields[usize::try_from(entry).unwrap_or(0)] = Value::Float(val);
+        let idx = usize::try_from(entry).map_err(|_| VmError::Script {
+            function: "MatineeRuntime::write_actor_pose".into(),
+            message: format!("Vector field index {entry} out of range for {axis}"),
+        })?;
+        let slot = fields.get_mut(idx).ok_or_else(|| VmError::Script {
+            function: "MatineeRuntime::write_actor_pose".into(),
+            message: format!("Vector struct missing slot {idx} for {axis}"),
+        })?;
+        *slot = Value::Float(val);
     }
     let ty = s.ty;
     space.write(actor, PropAddr::scalar(prop), Value::Struct(Rc::new(StructValue { ty, fields })))?;
@@ -1377,7 +1400,15 @@ fn write_rotator_prop(space: &mut ObjectSpace, actor: ObjRef, name: &str, r: Rot
             function: "MatineeRuntime::write_actor_pose".into(),
             message: format!("Rotator layout missing {axis}"),
         })?;
-        fields[usize::try_from(entry).unwrap_or(0)] = Value::Int(val);
+        let idx = usize::try_from(entry).map_err(|_| VmError::Script {
+            function: "MatineeRuntime::write_actor_pose".into(),
+            message: format!("Rotator field index {entry} out of range for {axis}"),
+        })?;
+        let slot = fields.get_mut(idx).ok_or_else(|| VmError::Script {
+            function: "MatineeRuntime::write_actor_pose".into(),
+            message: format!("Rotator struct missing slot {idx} for {axis}"),
+        })?;
+        *slot = Value::Int(val);
     }
     let ty = s.ty;
     space.write(actor, PropAddr::scalar(prop), Value::Struct(Rc::new(StructValue { ty, fields })))?;
