@@ -28,7 +28,7 @@ Owned files touched in `crates/ow-host/` and `docs/decisions/` only:
 - `crates/ow-host/src/lib.rs` (`pub mod viewmodel;`)
 - `crates/ow-host/src/slice_gate/windowed.rs` (default new `Snapshot` fields)
 - `crates/ow-host/src/main.rs` (zero-flag starter loadout roll, native Maya arms decode, 3D Gestalt weapon assembly, graceful windowed fallback when `Sanctuary_P` VM world bring-up stops on an unbound native)
-- `docs/decisions/2026-12/2026-12-07-NNN-play-maya-guns-wiring.md` (this record)
+- `docs/decisions/2026-12/2026-12-07-20-play-maya-guns-wiring.md` (this record)
 
 No edits were made to `Cargo.toml`, `Cargo.lock`, `THIRD_PARTY.md`, `LICENSE`, `ROADMAP.md`, `crates/ow-container/`,
 `crates/ow-package/`, `src/`, or `.github/assets/BL2_ReEngine-logo-512.png`.

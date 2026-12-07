@@ -4,7 +4,7 @@
 //! rendering, and world-space `Muzzle` socket computation for `ow-host --play`.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
-//! `docs/decisions/2026-12/2026-12-07-NNN-play-maya-guns-wiring.md`.
+//! `docs/decisions/2026-12/2026-12-07-20-play-maya-guns-wiring.md`.
 //!
 //! **UNVERIFIED status (AGENTS.md rule 7):** Every visual, pose, attachment, and material rule in this module is a
 //! clean-room host approximation and remains **UNVERIFIED** in the running game:
