@@ -60,6 +60,31 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**TRACK-G-PLAYABLE-MAYA-GUNS-COMPLETE (2026-12-07, pc-hummer, Runner R G5-PLAY-PROOF, on main 0f8c29eff / PRs #1017-#1020):**
+AI-assisted (Antigravity / Gemini 4 Neon). Track G playable Maya first-person arms, live 3D Gestalt-assembled 4-slot
+rolled weapons, shooting VFX, Phaselock (`F`), and compact HUD (`G1`-`G5`, PRs `#1017`-`#1020`, decisions
+`2026-12-07-17` through `2026-12-07-20`) recorded on `main` (`0f8c29eff76c304a36a2d88d61c61374e21b865b`, exact Runner R
+`G5-PLAY-PROOF` tree `81e6a58d03351d45a0ed6833258fef6a3d731d42`). Automated builds and tests (Rust 1.96.0, Temurin JDK
+21.0.13+9): `cargo build --workspace --locked -j 8` and `cargo build --release -p ow-host --locked -j 8` exited 0
+(0 warnings; release `ow-host.exe` `38,032,896` bytes); `cargo test --workspace --locked -j 8 --no-fail-fast -q`: 5,480
+passed / 0 failed / 66 ignored (48 suites, 0 warnings); `cargo test -p ow-host --locked -j 8 -- --ignored anim::gpu
+vfx::tests bsp_draw::tests terrain_draw::tests ui::tests render::tests`: 16 passed / 0 failed (0 `wgpu` validation
+errors); `tests/crate_edges_test.py`: 20/20 OK; `decisions_index.py`: OK; `leak_gate.py`: 0 errors, 0 warnings; `ctest`
+not run on Runner R (`build/` is not configured there). Runtime & visual proofs on NVIDIA GeForce RTX 5070 Ti (Vulkan,
+0 `wgpu` validation errors across all runs): (1) `ow-host --walk` exited 0 (`PASS`, `fell through: false, stuck: false`,
+`3562.2 uu`, 1,050 ticks, digest `fd6551c9598c8ec7`); (2) headless `ow-host --slice-gate` exited 0, 14/14 ok,
+`X = 14.000/14 = 100.0%`; (3) windowed GPU `ow-host --slice-gate --windowed` exited 0, 14/14 ok,
+`X = 14.000/14 = 100.0%`, 1,168 frames presented (0 skipped), 1,880 draw calls, `ui_wgpu=true`, 585 Ruffle `wgpu` UI
+compositor frames; (4) zero-flag `ow-host --map Sanctuary --play` visual proof captures (`1280x720`, ~60 FPS median
+`16.60-16.69 ms`, 0 skipped frames, 499 textures uploaded with 0 failed) natively decoded Maya's Siren arms
+(`GD_Siren_Streaming_SF.upk:Char_Siren.Hands_Siren`: 47 bones, 2,204 verts, 3,692 tris, diffuse + normal) and assembled
+4/4 rolled starter 3D Gestalt weapons (`Vladof Resolute Dart` Pistol, `Dahl Smooth SMG`, `Jakobs Filled Scarab` AR,
+`Tediore Top-notch Octo` Shotgun, all `muzzle=true`), visually verified across Pistol + Phaselock cast & glowing purple
+orb, 8-pellet Shotgun fire (tracers + impact sparks), SMG fire, and compact bottom-right HUD with zero white blowout.
+Real-game parity: not run (`UNVERIFIED` in the running game; all decoded SkeletalMesh LOD0, Gestalt assembly, Master_Gun
+paint, procedural IK arms pose, weapon attachment, spring feel, VFX, Phaselock, and HUD rules await live `bl-sdk`
+verification).
+
 **TRACK-V-SANCTUARY-VISUALS-COMPLETE-C2 (2026-12-07, pc-hummer, Runner R Candidate 2, on main ef7e7c306 / PRs #1012-#1015):**
 AI-assisted (Antigravity / Gemini 4 Neon). Track V Sanctuary visuals & renderer upgrade (`V1`-`V5`, PRs `#1012`-`#1015`,
 decisions `2026-12-07-13` through `2026-12-07-16`) recorded on `main` (`ef7e7c3069e7edf561260b2f809b72d1f164f263`, exact
