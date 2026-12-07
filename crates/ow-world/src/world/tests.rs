@@ -728,7 +728,7 @@ fn package() -> Vec<u8> {
     let mut bare_payload = ow_package::testkit::ints(&[0]);
     bare_payload.extend_from_slice(&t.none);
     t.p.add_export_with(ow_package::testkit::Export::new(toolbox, "Toolbox_Bare", bare_payload));
-    // `Toolbox_Twin`: two sub-objects made from `ParentComp` (review r1 of #478, item 1).
+    // `Toolbox_Twin`: two sub-objects made from `ParentComp` with non-matching names (still ambiguous -> NotPorted).
     let twin_ref = t.p.next_export();
     let mut twin_payload = ow_package::testkit::ints(&[0]);
     twin_payload.extend_from_slice(&t.none);
@@ -742,10 +742,31 @@ fn package() -> Vec<u8> {
         sub.archetype = parent_ref;
         t.p.add_export_with(sub);
     }
-    // `Toolbox_Pointer`: its `Thing` names `Toolbox_Arch`, so loading it gives a handle of that archetype the store has
-    // not loaded yet (review r2 of #478).
+    // `Toolbox_TwinNamed`: two sub-objects made from `ParentComp`, one named `ParentComp` -> disambiguated by exact
+    // name match (gaps section 2.6).
+    let twin_named_ref = t.p.next_export();
+    let mut twin_named_payload = ow_package::testkit::ints(&[0]);
+    twin_named_payload.extend_from_slice(&t.none);
+    t.p.add_export_with(ow_package::testkit::Export::new(toolbox, "Toolbox_TwinNamed", twin_named_payload));
+    for (name, val) in [("OtherComp", 3), ("ParentComp", 11)] {
+        let mut payload = ow_package::testkit::ints(&[0, 0]);
+        payload.extend(t.p.int_tag("Payload", val));
+        payload.extend_from_slice(&t.none);
+        let mut sub = ow_package::testkit::Export::new(toy_component, name, payload);
+        sub.outer = twin_named_ref;
+        sub.archetype = parent_ref;
+        t.p.add_export_with(sub);
+    }
+    // `Toolbox_LazyRefused`: an archetype with `bPendingDelete = true` so loading it lazily triggers a refusal after
+    // the lazy load (review r2 of #478).
+    let lazy_refused_ref = t.p.next_export();
+    let mut lazy_refused_payload = ow_package::testkit::ints(&[0]);
+    lazy_refused_payload.extend(t.p.bool_tag("bPendingDelete", true));
+    lazy_refused_payload.extend_from_slice(&t.none);
+    t.p.add_export_with(ow_package::testkit::Export::new(toolbox, "Toolbox_LazyRefused", lazy_refused_payload));
+    // `Toolbox_Pointer`: its `Thing` names `Toolbox_LazyRefused`, so loading it gives an unloaded handle.
     let mut pointer_payload = ow_package::testkit::ints(&[0]);
-    pointer_payload.extend(t.p.tag("Thing", "ObjectProperty", &arch_ref.to_le_bytes()));
+    pointer_payload.extend(t.p.tag("Thing", "ObjectProperty", &lazy_refused_ref.to_le_bytes()));
     pointer_payload.extend_from_slice(&t.none);
     t.p.add_export_with(ow_package::testkit::Export::new(toolbox, "Toolbox_Pointer", pointer_payload));
     // Two `Actor` archetypes for the extent's loads (lane IMPL-LINK9-EXTENT, NATIVE_SPAWN_EXTENT.md section 5): each
@@ -2004,7 +2025,6 @@ fn templates_off_cannot_spawn_from_leave_nothing_behind() {
             (probe, pending, "pending-delete"),
             (probe, deleted, "pending-delete"),
             (probe, owned, "Owner is set"),
-            (toolbox, holder, "not a component"),
         ] {
             let (heap, list) = (x.w.vm.space.heap.len(), x.w.actors().borrow().list().len());
             let req = SpawnRequest::new(Some(class)).with_template(Some(template));
@@ -2018,6 +2038,10 @@ fn templates_off_cannot_spawn_from_leave_nothing_behind() {
             assert_eq!(x.w.vm.space.heap.len(), heap, "{what}: nothing on the heap");
             assert_eq!(x.w.actors().borrow().list().len(), list, "{what}: nothing in the level list");
         }
+        // Gaps section 2.4: plain non-component sub-object without CPF_NEED_CTOR_LINK stays shared and spawns cleanly.
+        let req = SpawnRequest::new(Some(toolbox)).with_template(Some(holder));
+        let actor = spawn(&mut x.w.vm, wi, &req).unwrap().unwrap();
+        assert_eq!(field(&x.w.vm.space, actor, "Thing").unwrap(), Value::Object(Some(plain)));
     });
 }
 
@@ -2086,9 +2110,10 @@ fn an_inherited_component_is_instanced_from_the_templates_own_sub_object() {
     });
 }
 
-/// A template with no sub-object made from the parent default's component keeps the refusal, with nothing made.
+/// Gaps section 2.6: a template with no sub-object made from the parent default's component leaves the reference
+/// unchanged (shared) and spawns cleanly.
 #[test]
-fn an_inherited_component_without_a_stand_in_is_refused() {
+fn an_inherited_component_without_a_stand_in_stays_shared() {
     run(|| {
         let mut x = fx_files(true, ParityMode::Off, true);
         let wi = x.wi;
@@ -2096,41 +2121,41 @@ fn an_inherited_component_without_a_stand_in_is_refused() {
         let path = ow_core::ObjectPath::parse("Engine.Toolbox_Bare").unwrap();
         let template = x.w.vm.defs.find(&mut x.w.vm.space, &path).unwrap().unwrap();
         set_field(&mut x.w.vm.space, template, "Comp", Value::Object(Some(parent))).unwrap();
-        let (heap, list) = (x.w.vm.space.heap.len(), x.w.actors().borrow().list().len());
         let toolbox = x.class("Toolbox");
         let req = SpawnRequest::new(Some(toolbox)).with_template(Some(template));
-        match spawn(&mut x.w.vm, wi, &req).unwrap_err() {
-            VmError::NotYet(n) => {
-                assert_eq!(n.missing, Missing::NotRead);
-                assert!(n.what.contains("with no sub-object of the template made from it"), "{n}");
-                assert!(n.record.contains("2026-11-19-91"), "{n}");
-            }
-            e => panic!("expected NotYet, got {e}"),
-        }
-        assert_eq!(x.w.vm.space.heap.len(), heap, "nothing on the heap");
-        assert_eq!(x.w.actors().borrow().list().len(), list, "nothing in the level list");
+        let actor = spawn(&mut x.w.vm, wi, &req).unwrap().unwrap();
+        assert_eq!(field(&x.w.vm.space, actor, "Comp").unwrap(), Value::Object(Some(parent)), "kept shared");
     });
 }
 
-/// A refusal decided from the template's own slots comes before any load (review r3 of #435, item 3): the archetype
-/// export's lazy component is still not loaded, and nothing was logged, when its reference back to itself is refused.
+/// Gaps section 2.3 & pass-1 invariant: a non-delegate reference back to `template` (`Toolbox_Arch.Thing`) stays
+/// pointing to `template` while its lazy component loads and copies; and a pass-1 refusal (`Toolbox_Twin` ambiguous
+/// duplicate) happens before any pass-2 lazy load.
 #[test]
 fn a_refusal_from_the_templates_slots_loads_nothing() {
     run(|| {
         let mut x = fx_files(true, ParityMode::Off, true);
         let path = ow_core::ObjectPath::parse("Engine.Toolbox_Arch").unwrap();
         let arch = x.w.vm.defs.find(&mut x.w.vm.space, &path).unwrap().unwrap();
+        let wi = x.wi;
+        let toolbox = x.class("Toolbox");
+        let req = SpawnRequest::new(Some(toolbox)).with_template(Some(arch));
+        let actor = spawn(&mut x.w.vm, wi, &req).unwrap().unwrap();
+        assert_eq!(field(&x.w.vm.space, actor, "Thing").unwrap(), Value::Object(Some(arch)), "self-ref kept");
+        // Pass-1 refusal on Toolbox_Twin loads nothing.
+        let parent = parent_default_component(&mut x, 5);
+        let twin_path = ow_core::ObjectPath::parse("Engine.Toolbox_Twin").unwrap();
+        let twin = x.w.vm.defs.find(&mut x.w.vm.space, &twin_path).unwrap().unwrap();
+        set_field(&mut x.w.vm.space, twin, "Comp", Value::Object(Some(parent))).unwrap();
         x.w.vm.log.extend(x.w.vm.defs.take_log());
-        let Value::Object(Some(comp)) = field(&x.w.vm.space, arch, "Comp").unwrap() else {
-            panic!("no component");
-        };
-        assert!(x.w.vm.defs.is_unloaded(&x.w.vm.space, comp), "the fixture's component is lazy");
         let log = x.w.vm.log.len();
-        match crate::actors::plan_components(&mut x.w.vm, arch).unwrap_err() {
-            VmError::NotYet(n) => assert!(n.what.contains("back to the template"), "{n}"),
-            e => panic!("expected NotYet, got {e}"),
+        match crate::actors::plan_components(&mut x.w.vm, twin).unwrap_err() {
+            VmError::NotYet(n) => {
+                assert_eq!(n.missing, Missing::NotPorted);
+                assert!(n.what.contains("more than one sub-object"), "{n}");
+            }
+            e => panic!("expected NotYet(NotPorted), got {e}"),
         }
-        assert!(x.w.vm.defs.is_unloaded(&x.w.vm.space, comp), "still not loaded");
         assert_eq!(x.w.vm.log.len(), log, "nothing logged");
     });
 }
@@ -3160,39 +3185,47 @@ mod placement {
     #[test]
     fn the_extent_loads_the_primitive_entries_and_marks_what_follows() {
         run(|| {
-            for (name, want) in [
-                ("Actor_ExtentLive", crate::world::bounding_cylinder::REFUSAL_L),
-                ("Actor_ExtentQuiet", "a sub-object of the template that is not a component"),
-            ] {
-                let mut x = fx_files(true, ParityMode::Off, true);
-                let wi = x.wi;
-                let s = script(&mut x, vec![], vec![], Test::Clear);
-                let (arch, entries) = extent_archetype(&mut x, name);
-                let (prim, other) = (entries[0].unwrap(), entries[2].unwrap());
-                let before = count(&x);
-                let actor = x.class("Actor");
-                let req = SpawnRequest::new(Some(actor)).with_template(Some(arch));
-                let (missing, text) = what(spawn(&mut x.w.vm, wi, &req).unwrap_err());
-                let kind = if name == "Actor_ExtentLive" {
-                    Missing::LayerAbsent(crate::world::bounding_cylinder::BOUNDS_LAYER)
-                } else {
-                    Missing::NotRead
-                };
-                assert_eq!(missing, kind, "{name}: {text}");
-                assert!(text.starts_with("stopped after partial writes: "), "{name}: {text}");
-                assert_eq!(text.matches("stopped after partial writes: ").count(), 1, "{name}: marked once: {text}");
-                assert!(text.contains(want), "{name}: {text}");
-                assert!(!x.w.vm.defs.is_unloaded(&x.w.vm.space, prim), "{name}: the primitive entry was loaded");
-                assert!(x.w.vm.defs.is_unloaded(&x.w.vm.space, other), "{name}: the other entry was not");
-                let asked = s.asked.borrow();
-                if name == "Actor_ExtentQuiet" {
-                    assert_eq!(asked.len(), 1, "{asked:?}");
-                    assert!(matches!(asked[0], Asked::Test([0.0, 0.0, 0.0], ..)), "{asked:?}");
-                } else {
-                    assert!(asked.is_empty(), "the extent refuses before the search: {asked:?}");
-                }
-                assert_eq!(count(&x), before, "{name}: nothing made");
-            }
+            // Actor_ExtentLive: attached & colliding -> loads primitive, refuses on bounds layer (marked once).
+            let mut x = fx_files(true, ParityMode::Off, true);
+            let wi = x.wi;
+            let s = script(&mut x, vec![], vec![], Test::Clear);
+            let (arch, entries) = extent_archetype(&mut x, "Actor_ExtentLive");
+            let (prim, other) = (entries[0].unwrap(), entries[2].unwrap());
+            let before = count(&x);
+            let actor = x.class("Actor");
+            let req = SpawnRequest::new(Some(actor)).with_template(Some(arch));
+            let (missing, text) = what(spawn(&mut x.w.vm, wi, &req).unwrap_err());
+            assert_eq!(missing, Missing::LayerAbsent(crate::world::bounding_cylinder::BOUNDS_LAYER), "{text}");
+            assert!(text.starts_with("stopped after partial writes: "), "{text}");
+            assert_eq!(text.matches("stopped after partial writes: ").count(), 1, "marked once: {text}");
+            assert!(text.contains(crate::world::bounding_cylinder::REFUSAL_L), "{text}");
+            assert!(!x.w.vm.defs.is_unloaded(&x.w.vm.space, prim), "the primitive entry was loaded");
+            assert!(x.w.vm.defs.is_unloaded(&x.w.vm.space, other), "the other entry was not");
+            assert!(s.asked.borrow().is_empty(), "the extent refuses before the search");
+            assert_eq!(count(&x), before, "nothing made");
+
+            // Actor_ExtentQuiet: unattached -> extent (0, 0, 0), zero-extent box test runs, non-component sub-objects
+            // without CPF_NEED_CTOR_LINK stay shared (gaps section 2.4), so component_attach refuses to write Owner
+            // onto the shared ExtentPrimitive (marked once, nothing made, `other` still unloaded).
+            let mut x = fx_files(true, ParityMode::Off, true);
+            let wi = x.wi;
+            let s = script(&mut x, vec![], vec![], Test::Clear);
+            let (arch, entries) = extent_archetype(&mut x, "Actor_ExtentQuiet");
+            let (prim, other) = (entries[0].unwrap(), entries[2].unwrap());
+            let before = count(&x);
+            let actor = x.class("Actor");
+            let req = SpawnRequest::new(Some(actor)).with_template(Some(arch));
+            let (missing, text) = what(spawn(&mut x.w.vm, wi, &req).unwrap_err());
+            assert_eq!(missing, Missing::NotPorted, "{text}");
+            assert!(text.starts_with("stopped after partial writes: "), "{text}");
+            assert_eq!(text.matches("stopped after partial writes: ").count(), 1, "marked once: {text}");
+            assert!(text.contains("not this spawn's own copy"), "{text}");
+            assert!(!x.w.vm.defs.is_unloaded(&x.w.vm.space, prim), "the primitive entry was loaded");
+            assert!(x.w.vm.defs.is_unloaded(&x.w.vm.space, other), "the other entry was not");
+            let asked = s.asked.borrow();
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(matches!(asked[0], Asked::Test([0.0, 0.0, 0.0], ..)), "{asked:?}");
+            assert_eq!(count(&x), before, "nothing made");
         });
     }
 
@@ -4283,10 +4316,10 @@ fn a_refusal_after_a_lazy_archetype_load_is_marked() {
     });
 }
 
-/// Review r1 of #478, item 1: a template with two sub-objects made from the inherited component's export is ambiguous,
-/// a `NotYet { NotRead }` with nothing made.
+/// Gaps section 2.6: two sub-objects made from `ParentComp` with non-matching names remain ambiguous (`NotPorted`,
+/// nothing made), while when one carries the exact name `ParentComp` (`Toolbox_TwinNamed`) it is selected cleanly.
 #[test]
-fn an_inherited_component_with_two_stand_ins_is_refused() {
+fn an_inherited_component_with_two_stand_ins_disambiguates_by_name_or_not_ported() {
     run(|| {
         let mut x = fx_files(true, ParityMode::Off, true);
         let wi = x.wi;
@@ -4299,20 +4332,33 @@ fn an_inherited_component_with_two_stand_ins_is_refused() {
         let req = SpawnRequest::new(Some(toolbox)).with_template(Some(template));
         match spawn(&mut x.w.vm, wi, &req).unwrap_err() {
             VmError::NotYet(n) => {
-                assert_eq!(n.missing, Missing::NotRead);
+                assert_eq!(n.missing, Missing::NotPorted);
                 assert!(n.what.contains("more than one sub-object"), "{n}");
             }
-            e => panic!("expected NotYet, got {e}"),
+            e => panic!("expected NotYet(NotPorted), got {e}"),
         }
         assert_eq!(x.w.vm.space.heap.len(), heap, "nothing on the heap");
         assert_eq!(x.w.actors().borrow().list().len(), list, "nothing in the level list");
+
+        // Exact name match disambiguates `Toolbox_TwinNamed`: picks `ParentComp` (Payload == 11).
+        let named_path = ow_core::ObjectPath::parse("Engine.Toolbox_TwinNamed").unwrap();
+        let named_template = x.w.vm.defs.find(&mut x.w.vm.space, &named_path).unwrap().unwrap();
+        set_field(&mut x.w.vm.space, named_template, "Comp", Value::Object(Some(parent))).unwrap();
+        let req_named = SpawnRequest::new(Some(toolbox)).with_template(Some(named_template));
+        let actor = spawn(&mut x.w.vm, wi, &req_named).unwrap().unwrap();
+        let Value::Object(Some(copy)) = field(&x.w.vm.space, actor, "Comp").unwrap() else {
+            panic!("no component");
+        };
+        assert_ne!(copy, parent);
+        assert_eq!(x.w.vm.space.heap.get(copy).unwrap().outer, Some(actor));
+        assert_eq!(field(&x.w.vm.space, copy, "Payload").unwrap(), Value::Int(11));
     });
 }
 
-/// Review r1 of #478, item 3: a slot naming an object inside a parent class default's component is refused, not
-/// shared into the parent default's graph.
+/// Gaps section 2.5 & 2.6: an object strictly outside `template`'s outer chain inside a parent-CDO component with no
+/// template stand-in stays shared rather than refusing.
 #[test]
-fn an_object_inside_an_inherited_component_is_refused() {
+fn an_object_inside_an_inherited_component_stays_shared() {
     run(|| {
         let mut x = fx_files(true, ParityMode::Off, true);
         let wi = x.wi;
@@ -4324,10 +4370,8 @@ fn an_object_inside_an_inherited_component_is_refused() {
         set_field(&mut x.w.vm.space, template, "Thing", Value::Object(Some(inner))).unwrap();
         let toolbox = x.class("Toolbox");
         let req = SpawnRequest::new(Some(toolbox)).with_template(Some(template));
-        match spawn(&mut x.w.vm, wi, &req).unwrap_err() {
-            VmError::NotYet(n) => assert!(n.what.contains("nested inside an inherited component"), "{n}"),
-            e => panic!("expected NotYet, got {e}"),
-        }
+        let actor = spawn(&mut x.w.vm, wi, &req).unwrap().unwrap();
+        assert_eq!(field(&x.w.vm.space, actor, "Thing").unwrap(), Value::Object(Some(inner)));
     });
 }
 
@@ -4357,8 +4401,8 @@ fn a_not_yet_after_registration_is_prefixed_in_off() {
     });
 }
 
-/// Review r2 of #478: a lazy load is a write. A template the store has not loaded is loaded by the spawn, and the
-/// plan's refusal after that load (its reference back to itself) is terminal in Off: prefixed, its kind kept, nothing
+/// Review r2 of #478: a lazy load is a write. A template the store has not loaded (`Toolbox_LazyRefused`, pending
+/// delete) is loaded by the spawn, and the refusal after that load is terminal in Off: prefixed, its kind kept, nothing
 /// made.
 #[test]
 fn a_refusal_after_the_spawns_lazy_load_is_prefixed() {
@@ -4378,7 +4422,7 @@ fn a_refusal_after_the_spawns_lazy_load_is_prefixed() {
             VmError::NotYet(n) => {
                 assert_eq!(n.missing, Missing::NotRead);
                 assert!(n.what.starts_with("stopped after partial writes: "), "{n}");
-                assert!(n.what.contains("back to the template"), "{n}");
+                assert!(n.what.contains("pending-delete"), "{n}");
             }
             e => panic!("expected NotYet, got {e}"),
         }

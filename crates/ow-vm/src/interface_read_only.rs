@@ -3,12 +3,12 @@
 //! section 5, UNVERIFIED in the running game). AI-assisted (Claude Code).
 //!
 //! - [`Vm::plain_interface_read_only`]: the plain `Object` answer over interface-table entries resolved already
-//!   ([`ow_object::reflect::CodeIndex::implements_resolved_chain`]); an entry not resolved yet is `NotYet { NotRead }`, never
-//!   the caching [`Vm::implements`].
+//!   ([`ow_object::reflect::CodeIndex::implements_resolved_chain`]); an entry not resolved yet is `NotYet { NotPorted }`
+//!   (VM setup/residency boundary, never the caching [`Vm::implements`]).
 //! - [`Vm::query_interface_read_only`]: the dispatch: the (object, interface) guard and the depth cap of
-//!   [`Vm::query_interface`], an unloaded stand-in refused `NotRead` before it is asked, then the nearest registered
-//!   rule on the class chain: a read-only one runs; a rule with no read-only form is `NotYet { NotPorted }`; with none,
-//!   the read-only plain answer.
+//!   [`Vm::query_interface`], an unloaded stand-in refused `NotPorted` (host residency boundary) before it is asked,
+//!   then the nearest registered rule on the class chain: a read-only one runs; a rule with no read-only form is
+//!   `NotYet { NotPorted }`; with none, the read-only plain answer.
 //! - [`Vm::resolve_interface_tables`]: the set-up step that resolves a class chain's entries (a load: the harness logs
 //!   it).
 //!
@@ -77,7 +77,7 @@ impl Vm {
     /// interface-table entry on its chain is `iface` or derives from it. Refusals, each changing nothing:
     /// - a world whose code layer holds no class at all: `NotYet { LayerAbsent }` (a class defined by hand, with no
     ///   package export behind it, implements nothing, as [`Vm::implements`] answers it);
-    /// - an entry not resolved yet, when no resolved one answers yes: `NotYet { NotRead }`;
+    /// - an entry not resolved yet, when no resolved one answers yes: `NotYet { NotPorted }`;
     /// - a "no" through an engine-native stand-in class: `NotYet`, as [`Vm::plain_interface`] answers it.
     pub fn plain_interface_read_only(&self, this: ObjRef, iface: ClassId) -> Result<Option<ObjRef>, VmError> {
         let own = self.space.heap.get(this)?.class;
@@ -108,7 +108,7 @@ impl Vm {
                 crate::interp::is_child(self, own, iface)?;
                 Ok(None)
             }
-            Err(at) => Err(NotYet::not_read(
+            Err(at) => Err(NotYet::not_ported(
                 format!(
                     "the interface table of {} has an entry not resolved at set-up (resolving it is a load)",
                     code.class(at).path
@@ -120,7 +120,7 @@ impl Vm {
     }
 
     /// `this`'s answer to `QueryInterface(iface)`, read-only (module notes): none when the question is being answered
-    /// further up `asking`'s chain; an error past [`MAX_INTERFACE_DEPTH`] objects; `NotYet { NotRead }` for an
+    /// further up `asking`'s chain; an error past [`MAX_INTERFACE_DEPTH`] objects; `NotYet { NotPorted }` for an
     /// unloaded stand-in; else the nearest rule on the class chain, read-only, or `NotYet { NotPorted }` when that
     /// rule has no read-only form; with no rule, [`Vm::plain_interface_read_only`].
     pub fn query_interface_read_only(
@@ -184,12 +184,12 @@ impl Vm {
     }
 }
 
-/// `NotYet { NotRead }` for an object the store has not loaded (an unloaded stand-in, or one whose load failed),
-/// before anything is asked of it.
+/// `NotYet { NotPorted }` for an object the store has not loaded (an unloaded stand-in, or one whose load failed),
+/// before anything is asked of it (host residency boundary; native `QueryInterface` performs zero lazy loads).
 fn refuse_unloaded(vm: &Vm, this: ObjRef) -> Result<(), VmError> {
-    if vm.defs.is_unloaded(&vm.space, this) {
+    if vm.defs.is_unloaded(&vm.space, this) || vm.defs.is_failed(&vm.space, this) {
         let class = vm.space.heap.get(this)?.class;
-        return Err(NotYet::not_read(
+        return Err(NotYet::not_ported(
             format!(
                 "QueryInterface asked of an unloaded {} ({}): reading it is a load",
                 vm.path_of(class),

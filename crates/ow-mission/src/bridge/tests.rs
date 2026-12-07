@@ -2807,18 +2807,23 @@ fn the_player_pawn_gets_its_own_copy_of_the_class_default_s_components() {
 }
 
 /// A plan refusal (review of #757, LOW 3): a sub-object of the class default that is not a component, in its
-/// `Components`, is the instancing plan's `NotRead` before the pawn is made. No pawn object is made and none is cached,
-/// so the next call plans again and refuses the same way.
+/// A plan refusal on `WillowPlayerPawn`'s default (here a slotless component stand-in in `Components`) refuses with
+/// `NotPorted` before the pawn is made. No pawn object is made and none is cached, so the next call plans again and
+/// refuses the same way.
 #[test]
 fn a_plan_refusal_makes_and_caches_no_player_pawn() {
     let mut env = Env::new(false);
     let s = env.script.clone();
     let vm = env.vm();
     let default = vm.defs.class_default(&mut vm.space, crate::bridge::PLAYER_PAWN_CLASS).unwrap();
-    let stray_class = vm.find_class("WillowGame.MissionDefinition").unwrap();
-    let stray = vm.space.alloc(stray_class, "Stray", Some(default), ow_object::heap::Origin::Runtime).unwrap();
+    let comp_class = vm.find_class("WillowGame.ToyPawnComponent").unwrap();
+    let stand_in = vm
+        .space
+        .alloc_stand_in(comp_class, "StandInComp", ow_object::heap::Origin::Resource { package: 0, index: 1 })
+        .unwrap();
+    vm.space.heap.get_mut(stand_in).unwrap().outer = Some(default);
     let mut list = get(&vm.space, default, "Components").unwrap();
-    list.array_mut().unwrap().push(Value::Object(Some(stray)));
+    list.array_mut().unwrap().push(Value::Object(Some(stand_in)));
     set(&mut vm.space, default, "Components", list).unwrap();
     let pawn_class = vm.find_class(crate::bridge::PLAYER_PAWN_CLASS).unwrap();
     let pawns = |vm: &Vm| {
@@ -2830,8 +2835,8 @@ fn a_plan_refusal_makes_and_caches_no_player_pawn() {
     for _ in 0..2 {
         match s.player_pawn(vm) {
             Err(BehaviorError::Vm(VmError::NotYet(n))) => {
-                assert_eq!(n.missing, ow_core::Missing::NotRead);
-                assert!(n.what.contains("a sub-object of the template that is not a component"), "{}", n.what);
+                assert_eq!(n.missing, ow_core::Missing::NotPorted);
+                assert!(n.what.contains("properties are not loaded"), "{}", n.what);
             }
             other => panic!("{other:?}"),
         }
