@@ -1469,8 +1469,16 @@ pub fn decode_component_geometry(
         let _gy = read_i16_le(&mut r, "vertex gradient y")?;
         let expected_x = i % lw;
         let expected_y = i / lw;
-        let terrain_h = terrain.heights[(y0 + vy) * terrain.width + (x0 + vx)];
-        if vx != expected_x || vy != expected_y || h != terrain_h {
+        if vx != expected_x || vy != expected_y {
+            return Err(TerrainError::VertexHeightMismatch { vertex: i });
+        }
+        let Some(&terrain_h) = terrain
+            .heights
+            .get((y0 + vy).saturating_mul(terrain.width) + (x0 + vx))
+        else {
+            return Err(TerrainError::VertexHeightMismatch { vertex: i });
+        };
+        if h != terrain_h {
             return Err(TerrainError::VertexHeightMismatch { vertex: i });
         }
     }
@@ -1880,7 +1888,10 @@ where
             }
         }
 
-        if best.is_some() {
+        if best
+            .as_ref()
+            .is_some_and(|&(prio, non_stub, _)| non_stub && prio >= 100)
+        {
             break;
         }
 
