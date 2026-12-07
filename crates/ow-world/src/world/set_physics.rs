@@ -1271,6 +1271,17 @@ pub fn preflight_check(vm: &Vm, actor: ObjRef, mode: u8) -> Result<(), VmError> 
     preflight(vm, actor, mode).map(|_| ())
 }
 
+/// Executes `Actor.SetPhysics(mode)` directly from native code (e.g. `Pawn.startNewPhysics` default branch falling
+/// back to `PHYS_None`, `NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` section 2). Same preflight and commit as the
+/// script native; Off only.
+pub(crate) fn run_native(vm: &mut Vm, actor: ObjRef, mode: u8) -> Result<(), VmError> {
+    let Some(plan) = preflight(vm, actor, mode)? else {
+        return Ok(());
+    };
+    let entry = crate::pools::Counters::read(vm);
+    commit_vm(vm, &plan).map_err(|e| crate::pools::after_counted_writes(vm, entry, e))
+}
+
 /// The native (module documentation).
 fn set_physics(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let actor = c.this.ok_or_else(|| script("called with no actor".to_string()))?;
@@ -1279,39 +1290,36 @@ fn set_physics(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         Value::Int(i) => (*i & 0xFF) as u8,
         other => return Err(script(format!("the mode is {}, not a byte", other.kind_name()))),
     };
-    let Some(plan) = preflight(c.vm, actor, mode)? else {
-        return Ok(Value::None);
-    };
-    let entry = crate::pools::Counters::read(c.vm);
-    commit(c, &plan).map_err(|e| crate::pools::after_counted_writes(c.vm, entry, e))
+    run_native(c.vm, actor, mode)?;
+    Ok(Value::None)
 }
 
-fn commit(c: &mut NativeCall<'_>, plan: &Plan) -> Result<Value, VmError> {
+fn commit_vm(vm: &mut Vm, plan: &Plan) -> Result<(), VmError> {
     // `WillowAIPawn.Stagger(None)` runs BEFORE `bHardAttach` and same-mode exits (`NATIVE_SET_PHYSICS_GAPS.md` §2.2).
     // Re-evaluate the post-stagger transition against live state because `Stagger` may mutate `bHardAttach`, `Physics`,
     // `Base`, or `PhysicsVolume`.
     let live_transition;
     let tr = if plan.stagger {
-        let f = event(c.vm, plan.actor, "Stagger", Shape::AnyObject, plan.actor)?;
-        c.call_script(f, Some(plan.actor), vec![Value::Object(None)])?;
-        live_transition = preflight_transition(c.vm, plan.actor, plan.layers, plan.mode)?;
+        let f = event(vm, plan.actor, "Stagger", Shape::AnyObject, plan.actor)?;
+        vm.call(f, Some(plan.actor), vec![Value::Object(None)])?;
+        live_transition = preflight_transition(vm, plan.actor, plan.layers, plan.mode)?;
         match &live_transition {
             Some(t) => t,
-            None => return Ok(Value::None),
+            None => return Ok(()),
         }
     } else {
         match &plan.transition {
             Some(t) => t,
-            None => return Ok(Value::None),
+            None => return Ok(()),
         }
     };
-    let class = c.vm.space.heap.get(plan.actor)?.class;
+    let class = vm.space.heap.get(plan.actor)?.class;
     if tr.stand_in {
-        c.vm.log.push(BASE_STAND_IN.to_string());
+        vm.log.push(BASE_STAND_IN.to_string());
     }
     if tr.force_floor {
-        let p = c.vm.space.prop(class, "bForceFloorCheck").ok_or_else(|| script("no bForceFloorCheck".to_string()))?;
-        let decl = c.vm.space.classes.decl(p).ok_or_else(|| script("bForceFloorCheck has no declaration".to_string()))?;
+        let p = vm.space.prop(class, "bForceFloorCheck").ok_or_else(|| script("no bForceFloorCheck".to_string()))?;
+        let decl = vm.space.classes.decl(p).ok_or_else(|| script("bForceFloorCheck has no declaration".to_string()))?;
         if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Bool) {
             return Err(script(format!(
                 "bForceFloorCheck is declared as {}[{}], expected scalar bool",
@@ -1319,31 +1327,31 @@ fn commit(c: &mut NativeCall<'_>, plan: &Plan) -> Result<Value, VmError> {
                 decl.array_dim
             )));
         }
-        c.vm.space.write(plan.actor, PropAddr::scalar(p), Value::Bool(true))?;
+        vm.space.write(plan.actor, PropAddr::scalar(p), Value::Bool(true))?;
     }
-    let p = c.vm.space.prop(class, "Physics").ok_or_else(|| script("the class declares no Physics".to_string()))?;
-    c.vm.space.write(plan.actor, PropAddr::scalar(p), Value::Byte(tr.mode))?;
+    let p = vm.space.prop(class, "Physics").ok_or_else(|| script("the class declares no Physics".to_string()))?;
+    vm.space.write(plan.actor, PropAddr::scalar(p), Value::Byte(tr.mode))?;
     if let Some((new_base, new_floor)) = tr.set_base {
-        super::set_base::run_native(c.vm, plan.actor, new_base, new_floor)?;
+        super::set_base::run_native(vm, plan.actor, new_base, new_floor)?;
     }
     if tr.zero {
         for f in ["Velocity", "Acceleration"] {
-            let p = c.vm.space.prop(class, f).ok_or_else(|| script(format!("no {f}")))?;
-            let v = zeroed(c.vm.space.read(plan.actor, PropAddr::scalar(p))?);
-            c.vm.space.write(plan.actor, PropAddr::scalar(p), v)?;
+            let p = vm.space.prop(class, f).ok_or_else(|| script(format!("no {f}")))?;
+            let v = zeroed(vm.space.read(plan.actor, PropAddr::scalar(p))?);
+            vm.space.write(plan.actor, PropAddr::scalar(p), v)?;
         }
     }
     // Each handler is resolved again, load-free, right before its dispatch: an earlier callback may have changed the
     // receiver's state (review r2 of #696). A refusal here comes after the Physics write, so it is marked.
     if let Some(volume) = tr.volume {
-        let f = event(c.vm, volume, "PhysicsChangedFor", Shape::Object, plan.actor)?;
-        c.call_script(f, Some(volume), vec![Value::Object(Some(plan.actor))])?;
+        let f = event(vm, volume, "PhysicsChangedFor", Shape::Object, plan.actor)?;
+        vm.call(f, Some(volume), vec![Value::Object(Some(plan.actor))])?;
     }
     for (name, shape, args) in &tr.events {
-        let f = event(c.vm, plan.actor, name, *shape, plan.actor)?;
-        c.call_script(f, Some(plan.actor), args.clone())?;
+        let f = event(vm, plan.actor, name, *shape, plan.actor)?;
+        vm.call(f, Some(plan.actor), args.clone())?;
     }
-    Ok(Value::None)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -64,7 +64,7 @@ use std::rc::Rc;
 use ow_core::{DetMap, DetSet, NotYet, ParityMode};
 use ow_core::units::Rotator;
 use ow_object::heap::ObjectSpace;
-use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::ids::{ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::{StructValue, Value};
 use ow_vm::api::Vm;
@@ -81,12 +81,23 @@ pub const SEQUENCE_OP_CLASS: &str = "Engine.SequenceOp";
 pub const MATINEE_OP_CLASS: &str = "Engine.SeqAct_Interp";
 /// The Matinee data class.
 pub const INTERP_DATA_CLASS: &str = "Engine.InterpData";
-/// The director group class (unread in `NATIVE_KISMET_MATINEE.md`).
+/// The director group class (`NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` §5.7, UNVERIFIED in game).
 pub const DIRECTOR_GROUP_CLASS: &str = "Engine.InterpGroupDirector";
 /// The movement track class.
 pub const MOVE_TRACK_CLASS: &str = "Engine.InterpTrackMove";
 /// The event track class.
 pub const EVENT_TRACK_CLASS: &str = "Engine.InterpTrackEvent";
+/// Gameplay-state and presentation Matinee track classes (`NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` §5, UNVERIFIED).
+pub const VISIBILITY_TRACK_CLASS: &str = "Engine.InterpTrackVisibility";
+pub const TOGGLE_TRACK_CLASS: &str = "Engine.InterpTrackToggle";
+pub const FLOAT_PROP_TRACK_CLASS: &str = "Engine.InterpTrackFloatProp";
+pub const VECTOR_PROP_TRACK_CLASS: &str = "Engine.InterpTrackVectorProp";
+pub const COLOR_PROP_TRACK_CLASS: &str = "Engine.InterpTrackColorProp";
+pub const FLOAT_MAT_PARAM_TRACK_CLASS: &str = "Engine.InterpTrackFloatMaterialParam";
+pub const VECTOR_MAT_PARAM_TRACK_CLASS: &str = "Engine.InterpTrackVectorMaterialParam";
+pub const AK_EVENT_TRACK_CLASS: &str = "Engine.InterpTrackAkEvent";
+pub const ANIM_CONTROL_TRACK_CLASS: &str = "Engine.InterpTrackAnimControl";
+pub const DIRECTOR_TRACK_CLASS: &str = "Engine.InterpTrackDirector";
 
 /// The event classes that fire while a level loads or starts (stock UE3: "Level Loaded" and "Level Startup"). An
 /// event of a class derived from one of these counts too.
@@ -445,11 +456,43 @@ pub fn start_of(graph: &KismetGraph, op: ObjRef) -> Start {
 
 // ------------------------------------------------------------------------------------------------------ playback
 
+/// Reflective float property track instance (`InterpTrackFloatProp`, §5.3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FloatPropInst {
+    pub track: track::FloatPropTrack,
+    pub target: Option<(ObjRef, PropId)>,
+    pub reset: Option<f32>,
+}
+
+/// Reflective vector property track instance (`InterpTrackVectorProp`, §5.3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorPropInst {
+    pub track: track::VectorPropTrack,
+    pub target: Option<(ObjRef, PropId)>,
+    pub reset: Option<[f32; 3]>,
+}
+
+/// Reflective color property track instance (`InterpTrackColorProp`, §5.3). `reset` is `[R, G, B, A]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColorPropInst {
+    pub track: track::ColorPropTrack,
+    pub target: Option<(ObjRef, PropId)>,
+    pub reset: Option<[u8; 4]>,
+}
+
 /// One instantiated track inside a [`GroupInst`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrackInst {
     Move(track::MoveTrackInst),
     Event(track::EventTrackInst),
+    Visibility(track::VisibilityTrackInst),
+    Toggle(track::ToggleTrackInst),
+    FloatProp(FloatPropInst),
+    VectorProp(VectorPropInst),
+    ColorProp(ColorPropInst),
+    Director(track::DirectorTrackInst),
+    /// Pure rendering/audio/ambient-animation presentation track (`LayerAbsent` headless no-op, §5).
+    PresentationNoOp(String),
 }
 
 /// A track paired with its wrapper gate (`NATIVE_KISMET_MATINEE.md`, "InterpGroup.UpdateGroup and the
@@ -494,6 +537,7 @@ pub struct OpRuntime {
     pub skip_next_update: bool,
     pub last_frame_event_fired: bool,
     pub fire_complete_on_last_frame: bool,
+    pub client_side_only: bool,
     pub show_gore: bool,
     pub interp_length: f32,
     pub interp_data: Option<ObjRef>,
@@ -502,6 +546,8 @@ pub struct OpRuntime {
     pub pending_inputs: [bool; 6],
     /// Output link names fired during playback (`Completed`, `Reversed`, and `InterpTrackEvent` keys).
     pub fired_outputs: Vec<String>,
+    /// Class paths of pure presentation tracks treated as `LayerAbsent` headless no-ops (§5).
+    pub presentation_tracks: Vec<String>,
 }
 
 impl OpRuntime {
@@ -527,6 +573,7 @@ impl OpRuntime {
             skip_next_update: false,
             last_frame_event_fired: false,
             fire_complete_on_last_frame: false,
+            client_side_only: false,
             show_gore: true,
             interp_length: 0.0,
             interp_data: None,
@@ -534,6 +581,7 @@ impl OpRuntime {
             latent_actors: Vec::new(),
             pending_inputs: [false; 6],
             fired_outputs: Vec::new(),
+            presentation_tracks: Vec::new(),
         }
     }
 }
@@ -749,6 +797,7 @@ struct OpSnapshot {
     skip_next_update: bool,
     last_frame_event_fired: bool,
     fire_complete_on_last_frame: bool,
+    client_side_only: bool,
 }
 
 fn read_op_snapshot(space: &ObjectSpace, op: ObjRef, fallback_position: f32) -> Result<OpSnapshot, VmError> {
@@ -781,6 +830,7 @@ fn read_op_snapshot(space: &ObjectSpace, op: ObjRef, fallback_position: f32) -> 
         last_frame_event_fired: opt_scalar_bool(space, op, "bLastFrameEventFired", false).map_err(&bad)?,
         fire_complete_on_last_frame: opt_scalar_bool(space, op, "bFireCompleteEventWhenJumpToLastFrame", false)
             .map_err(&bad)?,
+        client_side_only: opt_scalar_bool(space, op, "bClientSideOnly", false).map_err(&bad)?,
     })
 }
 
@@ -790,12 +840,12 @@ fn build_group_instances(
     vm: &mut Vm,
     op: ObjRef,
     start_position: f32,
-) -> Result<(Option<ObjRef>, f32, Vec<GroupInst>), VmError> {
+) -> Result<(Option<ObjRef>, f32, Vec<GroupInst>, Vec<String>), VmError> {
     let links = match scalar_prop_opt(&vm.space, op, "VariableLinks")
         .map_err(|e| NotYet::not_read(format!("SeqAct_Interp.VariableLinks: {e}"), KISMET_RECORD))?
     {
         Some((Value::Array(arr), decl)) if matches!(decl.kind, PropKind::Array(_)) => arr.clone(),
-        _ => return Ok((None, 0.0, Vec::new())),
+        _ => return Ok((None, 0.0, Vec::new(), Vec::new())),
     };
 
     // Collect (LinkDesc, LinkedVariables) before any ensure_loaded calls.
@@ -846,7 +896,7 @@ fn build_group_instances(
     }
 
     let Some(data_ref) = interp_data else {
-        return Ok((None, 0.0, Vec::new()));
+        return Ok((None, 0.0, Vec::new(), Vec::new()));
     };
 
     let length = opt_scalar_float(&vm.space, data_ref, "InterpLength", 0.0)
@@ -869,17 +919,11 @@ fn build_group_instances(
     };
 
     let mut groups = Vec::new();
+    let mut presentation_tracks = Vec::new();
     for g in group_refs {
         vm.defs.ensure_loaded(&mut vm.space, g)?;
         let g_class_id = vm.space.heap.get(g)?.class;
         let g_class_path = ow_attr::eval::class_path(&vm.space, g);
-        // Resolve after `ensure_loaded` so freshly loaded classes and subclasses are visible without extra loads.
-        let director_class = vm.space.classes.by_path(DIRECTOR_GROUP_CLASS);
-        if g_class_path == DIRECTOR_GROUP_CLASS
-            || director_class.is_some_and(|dc| vm.space.classes.is_child_of(g_class_id, dc))
-        {
-            return Err(NotYet::not_read("Matinee playback of InterpGroupDirector (director group)", KISMET_RECORD).into());
-        }
         if opt_scalar_bool(&vm.space, g, "bIsFolder", false)
             .map_err(|e| NotYet::not_read(format!("InterpGroup.bIsFolder: {e}"), KISMET_RECORD))?
         {
@@ -895,11 +939,6 @@ fn build_group_instances(
             .map_err(|e| {
                 NotYet::not_read(format!("InterpGroup.bRunTracksWhenSkippingToLastFrame: {e}"), KISMET_RECORD)
             })?;
-        // Match group actor by variable link description equal to group name (NATIVE_KISMET_MATINEE.md, line 71).
-        let actor = group_actors
-            .iter()
-            .find(|(desc, _)| desc.eq_ignore_ascii_case(&group_name))
-            .map(|(_, a)| *a);
 
         let track_refs: Vec<ObjRef> = match scalar_prop_opt(&vm.space, g, "InterpTracks")
             .map_err(|e| NotYet::not_read(format!("InterpGroup.InterpTracks: {e}"), KISMET_RECORD))?
@@ -914,49 +953,326 @@ fn build_group_instances(
             _ => Vec::new(),
         };
 
-        let mut tracks = Vec::new();
-        for t in track_refs {
-            vm.defs.ensure_loaded(&mut vm.space, t)?;
-            let gate = track::read_track_gate(&vm.space, t)?;
-            if gate.skipped_by_group() {
+        // Resolve director group vs normal group actor bindings (§5.7).
+        let director_class = vm.space.classes.by_path(DIRECTOR_GROUP_CLASS);
+        let is_director_group = g_class_path == DIRECTOR_GROUP_CLASS
+            || director_class.is_some_and(|dc| vm.space.classes.is_child_of(g_class_id, dc));
+
+        let bound_actors: Vec<Option<ObjRef>> = if is_director_group {
+            let attached_name = match scalar_prop_opt(&vm.space, g, "AttachedGroupName")
+                .map_err(|e| NotYet::not_read(format!("InterpGroupDirector.AttachedGroupName: {e}"), track::TICK1_RECORD))?
+            {
+                Some((v, _)) => text_of(vm, v).filter(|s| !s.is_empty() && s != "None"),
+                None => None,
+            };
+            let pcs = resolve_director_players(vm, attached_name.as_deref(), &group_actors)?;
+            // On AtLoad before any PlayerController joins, no InterpGroupInstDirector is bound (§5.7).
+            pcs.into_iter().map(Some).collect()
+        } else {
+            let actor = group_actors
+                .iter()
+                .find(|(desc, _)| desc.eq_ignore_ascii_case(&group_name))
+                .map(|(_, a)| *a);
+            vec![actor]
+        };
+
+        for actor in bound_actors {
+            let mut tracks = Vec::new();
+            for &t in &track_refs {
+                vm.defs.ensure_loaded(&mut vm.space, t)?;
+                let gate = track::read_track_gate(&vm.space, t)?;
+                if gate.skipped_by_group() {
+                    continue;
+                }
+                let bound = instantiate_track(vm, t, gate, actor, start_position, &mut presentation_tracks)?;
+                tracks.push(bound);
+            }
+            groups.push(GroupInst { group_name: group_name.clone(), actor, run_on_last_frame, tracks });
+        }
+    }
+    Ok((Some(data_ref), length, groups, presentation_tracks))
+}
+
+fn is_class_or_child(space: &ObjectSpace, class_id: ow_object::ids::ClassId, class_path: &str, target: &str) -> bool {
+    class_path == target || space.classes.by_path(target).is_some_and(|c| space.classes.is_child_of(class_id, c))
+}
+
+fn resolve_director_players(
+    vm: &Vm,
+    attached_group: Option<&str>,
+    group_actors: &[(String, ObjRef)],
+) -> Result<Vec<ObjRef>, VmError> {
+    let is_pc = |o: ObjRef| -> bool {
+        let Ok(obj) = vm.space.heap.get(o) else { return false };
+        if obj.destroyed {
+            return false;
+        }
+        let path = ow_attr::eval::class_path(&vm.space, o);
+        is_class_or_child(&vm.space, obj.class, &path, "Engine.PlayerController")
+    };
+    if let Some(name) = attached_group {
+        let mut out = Vec::new();
+        for (desc, actor) in group_actors {
+            if !desc.eq_ignore_ascii_case(name) {
                 continue;
             }
-            let t_class_id = vm.space.heap.get(t)?.class;
-            let t_class_path = ow_attr::eval::class_path(&vm.space, t);
-            let move_class = vm.space.classes.by_path(MOVE_TRACK_CLASS);
-            let event_class = vm.space.classes.by_path(EVENT_TRACK_CLASS);
-            if move_class.is_some_and(|mc| vm.space.classes.is_child_of(t_class_id, mc))
-                || t_class_path == MOVE_TRACK_CLASS
+            if is_pc(*actor) {
+                if !out.contains(actor) {
+                    out.push(*actor);
+                }
+            } else if let Some(ctrl) = super::read_scalar_object(&vm.space, *actor, "Controller")
+                && is_pc(ctrl)
+                && !out.contains(&ctrl)
             {
-                let parsed = track::read_move(&vm.space, t)?;
-                let inst = match actor {
-                    Some(a) if !vm.space.heap.get(a)?.destroyed => {
-                        check_no_attached_actors(&vm.space, a)?;
-                        let (loc, rot) = transform(&vm.space, a).map_err(|why| {
-                            NotYet::not_read(format!("Matinee group actor transform unreadable: {why}"), KISMET_RECORD)
-                        })?;
-                        let base = read_base_transform(&vm.space, a)?;
-                        parsed.init_inst(start_position, loc, rot, base)?
-                    }
-                    _ => track::MoveTrackInst { track: parsed, initial: track::RigidTransform::IDENTITY },
-                };
-                tracks.push(BoundTrack { gate, inst: TrackInst::Move(inst) });
-            } else if event_class.is_some_and(|ec| vm.space.classes.is_child_of(t_class_id, ec))
-                || t_class_path == EVENT_TRACK_CLASS
-            {
-                let parsed = track::read_event(&vm.space, t)?;
-                tracks.push(BoundTrack { gate, inst: TrackInst::Event(track::EventTrackInst::new(parsed, start_position)) });
-            } else {
-                return Err(NotYet::not_read(
-                    format!("Matinee playback of unread track class {t_class_path}"),
-                    KISMET_RECORD,
-                )
-                .into());
+                out.push(ctrl);
             }
         }
-        groups.push(GroupInst { group_name, actor, run_on_last_frame, tracks });
+        return Ok(out);
     }
-    Ok((Some(data_ref), length, groups))
+    let Ok(actors_svc) = ow_world::actors::actors_of(vm) else {
+        return Ok(Vec::new());
+    };
+    let local = actors_svc
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+        .local_players()
+        .to_vec();
+    Ok(local.into_iter().filter(|&pc| is_pc(pc)).collect())
+}
+
+fn instantiate_track(
+    vm: &mut Vm,
+    t: ObjRef,
+    gate: track::TrackGate,
+    actor: Option<ObjRef>,
+    start_position: f32,
+    presentation_tracks: &mut Vec<String>,
+) -> Result<BoundTrack, VmError> {
+    let t_class_id = vm.space.heap.get(t)?.class;
+    let t_class_path = ow_attr::eval::class_path(&vm.space, t);
+    let leaf = t_class_path.rsplit('.').next().unwrap_or_default();
+
+    if is_class_or_child(&vm.space, t_class_id, &t_class_path, MOVE_TRACK_CLASS) {
+        let parsed = track::read_move(&vm.space, t)?;
+        let inst = match actor {
+            Some(a) if !vm.space.heap.get(a)?.destroyed => {
+                check_no_attached_actors(&vm.space, a)?;
+                let (loc, rot) = transform(&vm.space, a).map_err(|why| {
+                    NotYet::not_read(format!("Matinee group actor transform unreadable: {why}"), KISMET_RECORD)
+                })?;
+                let base = read_base_transform(&vm.space, a)?;
+                parsed.init_inst(start_position, loc, rot, base)?
+            }
+            _ => track::MoveTrackInst { track: parsed, initial: track::RigidTransform::IDENTITY },
+        };
+        return Ok(BoundTrack { gate, inst: TrackInst::Move(inst) });
+    }
+    if is_class_or_child(&vm.space, t_class_id, &t_class_path, EVENT_TRACK_CLASS) {
+        let parsed = track::read_event(&vm.space, t)?;
+        return Ok(BoundTrack { gate, inst: TrackInst::Event(track::EventTrackInst::new(parsed, start_position)) });
+    }
+    if is_class_or_child(&vm.space, t_class_id, &t_class_path, VISIBILITY_TRACK_CLASS) {
+        let parsed = track::read_visibility(&vm.space, t)?;
+        return Ok(BoundTrack { gate, inst: TrackInst::Visibility(track::VisibilityTrackInst::new(parsed)) });
+    }
+    if is_class_or_child(&vm.space, t_class_id, &t_class_path, TOGGLE_TRACK_CLASS) {
+        let parsed = track::read_toggle(&vm.space, t)?;
+        return Ok(BoundTrack { gate, inst: TrackInst::Toggle(track::ToggleTrackInst::new(parsed, start_position)) });
+    }
+    if is_class_or_child(&vm.space, t_class_id, &t_class_path, FLOAT_PROP_TRACK_CLASS) {
+        let parsed = track::read_float_prop(&vm.space, t)?;
+        let target = resolve_reflective_prop(&vm.space, actor, &parsed.property_name, ReflectiveKind::Float);
+        let reset = target.and_then(|(o, p)| match vm.space.read(o, PropAddr::scalar(p)).ok()? {
+            Value::Float(f) if f.is_finite() => Some(*f),
+            _ => None,
+        });
+        return Ok(BoundTrack { gate, inst: TrackInst::FloatProp(FloatPropInst { track: parsed, target, reset }) });
+    }
+    if is_class_or_child(&vm.space, t_class_id, &t_class_path, VECTOR_PROP_TRACK_CLASS) {
+        let parsed = track::read_vector_prop(&vm.space, t)?;
+        let target = resolve_reflective_prop(&vm.space, actor, &parsed.property_name, ReflectiveKind::Vector);
+        let reset = target.and_then(|(o, p)| {
+            let v = vm.space.read(o, PropAddr::scalar(p)).ok()?;
+            super::vector_of(&vm.space, v)
+        });
+        return Ok(BoundTrack { gate, inst: TrackInst::VectorProp(VectorPropInst { track: parsed, target, reset }) });
+    }
+    if is_class_or_child(&vm.space, t_class_id, &t_class_path, COLOR_PROP_TRACK_CLASS) {
+        let parsed = track::read_color_prop(&vm.space, t)?;
+        let target = resolve_reflective_prop(&vm.space, actor, &parsed.property_name, ReflectiveKind::Color);
+        let reset = target.and_then(|(o, p)| {
+            let v = vm.space.read(o, PropAddr::scalar(p)).ok()?;
+            read_color_rgba(&vm.space, v)
+        });
+        return Ok(BoundTrack { gate, inst: TrackInst::ColorProp(ColorPropInst { track: parsed, target, reset }) });
+    }
+    if is_class_or_child(&vm.space, t_class_id, &t_class_path, DIRECTOR_TRACK_CLASS) {
+        let parsed = track::read_director(&vm.space, t)?;
+        return Ok(BoundTrack { gate, inst: TrackInst::Director(track::DirectorTrackInst::new(parsed)) });
+    }
+    // Pure rendering/audio presentation tracks (§5.4, §5.5): LayerAbsent headless no-ops (no gameplay state).
+    if is_class_or_child(&vm.space, t_class_id, &t_class_path, FLOAT_MAT_PARAM_TRACK_CLASS)
+        || is_class_or_child(&vm.space, t_class_id, &t_class_path, VECTOR_MAT_PARAM_TRACK_CLASS)
+        || is_class_or_child(&vm.space, t_class_id, &t_class_path, AK_EVENT_TRACK_CLASS)
+        || leaf.eq_ignore_ascii_case("InterpTrackAkEvent")
+    {
+        presentation_tracks.push(t_class_path.clone());
+        return Ok(BoundTrack { gate, inst: TrackInst::PresentationNoOp(t_class_path) });
+    }
+    // Mixed animation presentation track (§5.6): refuse bEnableRootMotion as LayerAbsent; standard ambient playback
+    // without root motion is animation presentation (LayerAbsent headless no-op).
+    if is_class_or_child(&vm.space, t_class_id, &t_class_path, ANIM_CONTROL_TRACK_CLASS) {
+        let root_motion = opt_scalar_bool(&vm.space, t, "bEnableRootMotion", false)
+            .map_err(|e| NotYet::not_read(format!("InterpTrackAnimControl.bEnableRootMotion: {e}"), track::TICK1_RECORD))?;
+        if root_motion && actor.is_some() {
+            return Err(NotYet::layer_absent(
+                "InterpTrackAnimControl with bEnableRootMotion set",
+                "skeletal animation root-motion layer",
+                track::TICK1_RECORD,
+            )
+            .into());
+        }
+        presentation_tracks.push(t_class_path.clone());
+        return Ok(BoundTrack { gate, inst: TrackInst::PresentationNoOp(t_class_path) });
+    }
+
+    Err(NotYet::not_read(format!("Matinee playback of unread track class {t_class_path}"), KISMET_RECORD).into())
+}
+
+#[derive(Clone, Copy)]
+enum ReflectiveKind {
+    Float,
+    Vector,
+    Color,
+}
+
+fn prop_matches_kind(space: &ObjectSpace, o: ObjRef, prop: PropId, kind: ReflectiveKind) -> bool {
+    let Some(decl) = space.classes.decl(prop) else { return false };
+    if decl.array_dim != 1 {
+        return false;
+    }
+    let Ok(val) = space.read(o, PropAddr::scalar(prop)) else { return false };
+    match kind {
+        ReflectiveKind::Float => matches!(decl.kind, PropKind::Float) && matches!(val, Value::Float(f) if f.is_finite()),
+        ReflectiveKind::Vector => matches!(decl.kind, PropKind::Struct(_)) && super::vector_of(space, val).is_some(),
+        ReflectiveKind::Color => matches!(decl.kind, PropKind::Struct(_)) && read_color_rgba(space, val).is_some(),
+    }
+}
+
+fn resolve_reflective_prop(
+    space: &ObjectSpace,
+    actor: Option<ObjRef>,
+    name: &str,
+    kind: ReflectiveKind,
+) -> Option<(ObjRef, PropId)> {
+    let actor = actor?;
+    if name.is_empty() || space.heap.get(actor).is_err_and(|_| true) || space.heap.get(actor).ok()?.destroyed {
+        return None;
+    }
+    let class = space.heap.get(actor).ok()?.class;
+    if let Some(p) = space.prop(class, name)
+        && prop_matches_kind(space, actor, p, kind)
+    {
+        return Some((actor, p));
+    }
+    // Search owned components (`Components`, then `AllComponents`) in array order (§5.3).
+    for arr_name in ["Components", "AllComponents"] {
+        let Some(Value::Array(items)) = read(space, actor, arr_name) else { continue };
+        for item in items.iter() {
+            let Value::Object(Some(comp)) = item else { continue };
+            let Ok(obj) = space.heap.get(*comp) else { continue };
+            if obj.destroyed {
+                continue;
+            }
+            if let Some(p) = space.prop(obj.class, name)
+                && prop_matches_kind(space, *comp, p, kind)
+            {
+                return Some((*comp, p));
+            }
+        }
+    }
+    None
+}
+
+fn read_color_rgba(space: &ObjectSpace, v: &Value) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    for (slot, ch) in out.iter_mut().zip(["R", "G", "B", "A"]) {
+        match super::field_with_decl(space, v, ch) {
+            Some((Value::Byte(b), d)) if matches!(d.kind, PropKind::Byte { .. }) => *slot = *b,
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn write_color_rgba(space: &mut ObjectSpace, target: ObjRef, prop: PropId, rgba: [u8; 4]) -> Result<(), VmError> {
+    let old = space.read(target, PropAddr::scalar(prop))?.clone();
+    let s = old.as_struct().ok_or_else(|| VmError::Script {
+        function: "MatineeRuntime::write_color_rgba".into(),
+        message: "Color property is not a struct".into(),
+    })?;
+    let layout = space.classes.struct_layout(s.ty).ok_or_else(|| VmError::Script {
+        function: "MatineeRuntime::write_color_rgba".into(),
+        message: "Color property has no struct layout".into(),
+    })?;
+    let mut fields = s.fields.clone();
+    for (ch, val) in ["R", "G", "B", "A"].iter().zip(rgba) {
+        let id = space.names.find(ch).ok_or_else(|| VmError::Script {
+            function: "MatineeRuntime::write_color_rgba".into(),
+            message: format!("Color missing {ch}"),
+        })?;
+        let (entry, _) = layout.field(id).ok_or_else(|| VmError::Script {
+            function: "MatineeRuntime::write_color_rgba".into(),
+            message: format!("Color layout missing {ch}"),
+        })?;
+        let idx = usize::try_from(entry).map_err(|_| VmError::Script {
+            function: "MatineeRuntime::write_color_rgba".into(),
+            message: format!("Color field index {entry} out of range for {ch}"),
+        })?;
+        let slot = fields.get_mut(idx).ok_or_else(|| VmError::Script {
+            function: "MatineeRuntime::write_color_rgba".into(),
+            message: format!("Color struct missing slot {idx} for {ch}"),
+        })?;
+        *slot = Value::Byte(val);
+    }
+    let ty = s.ty;
+    space.write(target, PropAddr::scalar(prop), Value::Struct(Rc::new(StructValue { ty, fields })))?;
+    Ok(())
+}
+
+fn write_vector_prop_by_id(space: &mut ObjectSpace, target: ObjRef, prop: PropId, v: [f32; 3]) -> Result<(), VmError> {
+    let old = space.read(target, PropAddr::scalar(prop))?.clone();
+    let s = old.as_struct().ok_or_else(|| VmError::Script {
+        function: "MatineeRuntime::write_vector_prop".into(),
+        message: "Vector property is not a struct".into(),
+    })?;
+    let layout = space.classes.struct_layout(s.ty).ok_or_else(|| VmError::Script {
+        function: "MatineeRuntime::write_vector_prop".into(),
+        message: "Vector property has no struct layout".into(),
+    })?;
+    let mut fields = s.fields.clone();
+    for (axis, val) in ["X", "Y", "Z"].iter().zip(v) {
+        let id = space.names.find(axis).ok_or_else(|| VmError::Script {
+            function: "MatineeRuntime::write_vector_prop".into(),
+            message: format!("Vector missing {axis}"),
+        })?;
+        let (entry, _) = layout.field(id).ok_or_else(|| VmError::Script {
+            function: "MatineeRuntime::write_vector_prop".into(),
+            message: format!("Vector layout missing {axis}"),
+        })?;
+        let idx = usize::try_from(entry).map_err(|_| VmError::Script {
+            function: "MatineeRuntime::write_vector_prop".into(),
+            message: format!("Vector field index {entry} out of range for {axis}"),
+        })?;
+        let slot = fields.get_mut(idx).ok_or_else(|| VmError::Script {
+            function: "MatineeRuntime::write_vector_prop".into(),
+            message: format!("Vector struct missing slot {idx} for {axis}"),
+        })?;
+        *slot = Value::Float(val);
+    }
+    let ty = s.ty;
+    space.write(target, PropAddr::scalar(prop), Value::Struct(Rc::new(StructValue { ty, fields })))?;
+    Ok(())
 }
 
 fn activate_inactive(vm: &mut Vm, state: &mut OpRuntime, input: Input) -> Result<(), VmError> {
@@ -968,7 +1284,7 @@ fn activate_inactive(vm: &mut Vm, state: &mut OpRuntime, input: Input) -> Result
     } else {
         snap.position
     };
-    let (interp_data, interp_length, groups) = build_group_instances(vm, state.op, start_pos)?;
+    let (interp_data, interp_length, groups, presentation_tracks) = build_group_instances(vm, state.op, start_pos)?;
 
     // Commit validated snapshot & group instances.
     state.position = start_pos;
@@ -985,9 +1301,11 @@ fn activate_inactive(vm: &mut Vm, state: &mut OpRuntime, input: Input) -> Result
     state.skip_next_update = snap.skip_next_update;
     state.last_frame_event_fired = snap.last_frame_event_fired;
     state.fire_complete_on_last_frame = snap.fire_complete_on_last_frame;
+    state.client_side_only = snap.client_side_only;
     state.interp_data = interp_data;
     state.interp_length = interp_length;
     state.groups = groups;
+    state.presentation_tracks = presentation_tracks;
     state.pending_inputs = [false; 6];
     state.active = true;
 
@@ -1168,6 +1486,9 @@ fn update_interp(
 
     // Collect enabled output link descriptions on `state.op` for InterpTrackEvent firing.
     let enabled_outputs = enabled_output_descs(vm, state.op);
+    // Snapshot group names -> actors for InterpTrackDirector cut resolution (§5.7).
+    let group_actors_snapshot: Vec<(String, Option<ObjRef>)> =
+        state.groups.iter().map(|g| (g.group_name.clone(), g.actor)).collect();
 
     for idx in order {
         let g = &mut state.groups[idx];
@@ -1175,8 +1496,10 @@ fn update_interp(
             continue;
         }
         let actor = g.actor;
+        let group_name = g.group_name.clone();
         for bound in &mut g.tracks {
             if !bound.gate.is_active(state.show_gore, state.reverse) {
+                restore_track_state(&mut vm.space, &bound.inst)?;
                 continue;
             }
             match &mut bound.inst {
@@ -1198,6 +1521,164 @@ fn update_interp(
                         }
                     }
                 }
+                TrackInst::Visibility(vis_inst) => {
+                    let Some(actor) = actor else { continue };
+                    if vm.space.heap.get(actor)?.destroyed {
+                        continue;
+                    }
+                    let actions =
+                        vis_inst.eval_step(clamped, length, state.reverse, state.playing, jump, state.show_gore);
+                    for (action, cond, backwards) in actions {
+                        let cur_hidden = opt_scalar_bool(&vm.space, actor, "bHidden", false)
+                            .map_err(|e| NotYet::not_read(format!("Actor.bHidden: {e}"), track::TICK1_RECORD))?;
+                        let new_hidden = match action {
+                            track::VisibilityAction::Hide => !backwards,
+                            track::VisibilityAction::Show => backwards,
+                            track::VisibilityAction::Toggle => !cur_hidden,
+                        };
+                        write_opt_scalar(&mut vm.space, actor, "bHidden", Value::Bool(new_hidden), PropKind::Bool)?;
+                        if !state.client_side_only && cond == track::VisibilityCondition::Always {
+                            write_opt_scalar(&mut vm.space, actor, "bNetDirty", Value::Bool(true), PropKind::Bool)?;
+                        }
+                    }
+                }
+                TrackInst::Toggle(tog_inst) => {
+                    let Some(actor) = actor else { continue };
+                    if vm.space.heap.get(actor)?.destroyed {
+                        continue;
+                    }
+                    let Some((action, backwards)) =
+                        tog_inst.eval_step(clamped, length, state.reverse, state.playing, jump)
+                    else {
+                        continue;
+                    };
+                    let a_cls = vm.space.heap.get(actor)?.class;
+                    let a_path = ow_attr::eval::class_path(&vm.space, actor);
+                    if is_class_or_child(&vm.space, a_cls, &a_path, "Engine.Emitter") {
+                        // Particle system activation is presentation; record bCurrentlyActive & bNetDirty if declared.
+                        if let Some(new_active) = match action {
+                            track::ToggleAction::Off => Some(backwards),
+                            track::ToggleAction::On => Some(!backwards),
+                            track::ToggleAction::Toggle => {
+                                let cur = opt_scalar_bool(&vm.space, actor, "bCurrentlyActive", false).unwrap_or(false);
+                                Some(!cur)
+                            }
+                            track::ToggleAction::Trigger => None,
+                        } {
+                            write_opt_scalar(
+                                &mut vm.space,
+                                actor,
+                                "bCurrentlyActive",
+                                Value::Bool(new_active),
+                                PropKind::Bool,
+                            )?;
+                            write_opt_scalar(&mut vm.space, actor, "bNetDirty", Value::Bool(true), PropKind::Bool)?;
+                        }
+                    } else if is_class_or_child(&vm.space, a_cls, &a_path, "Engine.LensFlareSource")
+                        || is_class_or_child(&vm.space, a_cls, &a_path, "Engine.Light")
+                    {
+                        // Pure rendering presentation no-op (§5.2).
+                    } else {
+                        // Generic actor gameplay-state dispatch: invoke OnInterpToggle(bool bActive) if declared (§5.2).
+                        let mut active = matches!(action, track::ToggleAction::On | track::ToggleAction::Trigger);
+                        if backwards {
+                            active = !active;
+                        }
+                        invoke_on_interp_toggle(vm, actor, active)?;
+                    }
+                }
+                TrackInst::FloatProp(fp_inst) => {
+                    if let Some((target, prop)) = fp_inst.target
+                        && !vm.space.heap.get(target)?.destroyed
+                    {
+                        let cur = match vm.space.read(target, PropAddr::scalar(prop))? {
+                            Value::Float(f) if f.is_finite() => *f,
+                            _ => 0.0,
+                        };
+                        let next = fp_inst.track.curve.eval_or(clamped, cur);
+                        if next.is_finite() {
+                            vm.space.write(target, PropAddr::scalar(prop), Value::Float(next))?;
+                        }
+                    }
+                }
+                TrackInst::VectorProp(vp_inst) => {
+                    if let Some((target, prop)) = vp_inst.target
+                        && !vm.space.heap.get(target)?.destroyed
+                    {
+                        let cur = super::vector_of(&vm.space, vm.space.read(target, PropAddr::scalar(prop))?)
+                            .unwrap_or([0.0; 3]);
+                        let next = vp_inst.track.curve.eval_or(clamped, cur);
+                        if next.iter().all(|v| v.is_finite()) {
+                            write_vector_prop_by_id(&mut vm.space, target, prop, next)?;
+                        }
+                    }
+                }
+                TrackInst::ColorProp(cp_inst) => {
+                    if let Some((target, prop)) = cp_inst.target
+                        && !vm.space.heap.get(target)?.destroyed
+                    {
+                        let cur_rgba = read_color_rgba(&vm.space, vm.space.read(target, PropAddr::scalar(prop))?)
+                            .unwrap_or([0, 0, 0, 255]);
+                        let default_lin = [
+                            track::srgb_byte_to_linear(cur_rgba[0]),
+                            track::srgb_byte_to_linear(cur_rgba[1]),
+                            track::srgb_byte_to_linear(cur_rgba[2]),
+                        ];
+                        let next_lin = cp_inst.track.curve.eval_or(clamped, default_lin);
+                        let rgba = [
+                            track::linear_to_srgb_byte(next_lin[0]),
+                            track::linear_to_srgb_byte(next_lin[1]),
+                            track::linear_to_srgb_byte(next_lin[2]),
+                            255u8,
+                        ];
+                        write_color_rgba(&mut vm.space, target, prop, rgba)?;
+                    }
+                }
+                TrackInst::Director(dir_inst) => {
+                    let Some(pc) = actor else { continue };
+                    if vm.space.heap.get(pc)?.destroyed {
+                        continue;
+                    }
+                    let is_authority = match scalar_prop_opt(&vm.space, pc, "Role") {
+                        Ok(Some((&Value::Byte(r), _))) => r == ow_world::actors::ROLE_AUTHORITY,
+                        _ => true,
+                    };
+                    if !(is_authority || state.client_side_only || dir_inst.track.simulate_camera_cuts_on_clients) {
+                        continue;
+                    }
+                    let (cut_group, transition_time) = dir_inst.track.cut_at_time(clamped, &group_name);
+                    let cut_target = group_actors_snapshot
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(&cut_group))
+                        .and_then(|(_, a)| *a)
+                        .filter(|&a| vm.space.heap.get(a).is_ok_and(|o| !o.destroyed));
+                    if let Some(target) = cut_target
+                        && target != pc
+                    {
+                        if dir_inst.old_view_target.is_none() {
+                            let saved = super::read_scalar_object(&vm.space, pc, "ViewTarget").unwrap_or(pc);
+                            dir_inst.old_view_target = Some(saved);
+                            ow_world::actors::send_event(
+                                vm,
+                                pc,
+                                "NotifyDirectorControl",
+                                vec![Value::Bool(true), Value::Object(Some(state.op))],
+                            )?;
+                        }
+                        apply_view_target(vm, pc, target, transition_time)?;
+                    } else if let Some(old_vt) = dir_inst.old_view_target.take() {
+                        if vm.space.heap.get(old_vt).is_ok_and(|o| !o.destroyed) {
+                            apply_view_target(vm, pc, old_vt, 0.0)?;
+                        }
+                        ow_world::actors::send_event(
+                            vm,
+                            pc,
+                            "NotifyDirectorControl",
+                            vec![Value::Bool(false), Value::Object(Some(state.op))],
+                        )?;
+                    }
+                }
+                TrackInst::PresentationNoOp(_) => {}
             }
         }
     }
@@ -1205,8 +1686,87 @@ fn update_interp(
     Ok(())
 }
 
-/// `SeqAct_Interp::Deactivated` (`NATIVE_KISMET_MATINEE.md`, lines 117-126).
+fn restore_track_state(space: &mut ObjectSpace, inst: &TrackInst) -> Result<(), VmError> {
+    match inst {
+        TrackInst::FloatProp(fp) => {
+            if let (Some((target, prop)), Some(val)) = (fp.target, fp.reset)
+                && space.heap.get(target).is_ok_and(|o| !o.destroyed)
+            {
+                space.write(target, PropAddr::scalar(prop), Value::Float(val))?;
+            }
+        }
+        TrackInst::VectorProp(vp) => {
+            if let (Some((target, prop)), Some(val)) = (vp.target, vp.reset)
+                && space.heap.get(target).is_ok_and(|o| !o.destroyed)
+            {
+                write_vector_prop_by_id(space, target, prop, val)?;
+            }
+        }
+        TrackInst::ColorProp(cp) => {
+            if let (Some((target, prop)), Some(val)) = (cp.target, cp.reset)
+                && space.heap.get(target).is_ok_and(|o| !o.destroyed)
+            {
+                write_color_rgba(space, target, prop, val)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn invoke_on_interp_toggle(vm: &mut Vm, actor: ObjRef, active: bool) -> Result<(), VmError> {
+    let (class, state) = {
+        let obj = vm.space.heap.get(actor)?;
+        (obj.class, obj.state)
+    };
+    let Some(f) = vm.find_method(class, "OnInterpToggle", state)? else {
+        return Ok(());
+    };
+    let params = vm.function(f).map(|d| d.params.clone()).unwrap_or_default();
+    if params.len() == 1 && params[0].array_dim == 1 && matches!(params[0].kind, PropKind::Bool) {
+        vm.call(f, Some(actor), vec![Value::Bool(active)])?;
+    }
+    Ok(())
+}
+
+fn apply_view_target(vm: &mut Vm, pc: ObjRef, target: ObjRef, _transition_time: f32) -> Result<(), VmError> {
+    let called = ow_world::actors::send_event(vm, pc, "SetViewTarget", vec![Value::Object(Some(target))])?;
+    if !called {
+        let class = vm.space.heap.get(pc)?.class;
+        if let Some(prop) = vm.space.prop(class, "ViewTarget")
+            && let Some(decl) = vm.space.classes.decl(prop)
+            && decl.array_dim == 1
+            && matches!(decl.kind, PropKind::Object { .. })
+        {
+            vm.space.write(pc, PropAddr::scalar(prop), Value::Object(Some(target)))?;
+        }
+    }
+    Ok(())
+}
+
+/// `SeqAct_Interp::Deactivated` (`NATIVE_KISMET_MATINEE.md`, lines 117-126; `InterpTrackInstDirector.TermTrackInst` §5.7).
 fn deactivated(vm: &mut Vm, state: &mut OpRuntime) -> Result<(), VmError> {
+    for g in &mut state.groups {
+        let Some(pc) = g.actor else { continue };
+        if vm.space.heap.get(pc).is_err_and(|_| true) || vm.space.heap.get(pc)?.destroyed {
+            continue;
+        }
+        for bound in &mut g.tracks {
+            if let TrackInst::Director(dir_inst) = &mut bound.inst
+                && let Some(old_vt) = dir_inst.old_view_target.take()
+            {
+                if vm.space.heap.get(old_vt).is_ok_and(|o| !o.destroyed) {
+                    apply_view_target(vm, pc, old_vt, 0.0)?;
+                }
+                ow_world::actors::send_event(
+                    vm,
+                    pc,
+                    "NotifyDirectorControl",
+                    vec![Value::Bool(false), Value::Object(Some(state.op))],
+                )?;
+            }
+        }
+    }
     if state.interp_data.is_some() {
         if state.position >= DEACTIVATE_EPSILON {
             if state.position > state.interp_length - DEACTIVATE_EPSILON {
