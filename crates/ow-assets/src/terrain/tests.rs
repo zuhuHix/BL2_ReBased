@@ -760,3 +760,121 @@ fn resolves_cross_package_terrain_setup_and_diffuse() {
     );
     assert!((layers[0].materials[0].effective_uv_mapping().scale[0] - 0.25).abs() < 1e-6);
 }
+
+#[test]
+fn component_vertex_oob_xy_returns_error_and_stub_diffuse_walks_parent() {
+    // 1. Out-of-range component vertex (vx=255, vy=255) must return VertexHeightMismatch instead of panicking.
+    let heights = [32768u16; 4];
+    let info_data = [0u8; 4];
+    let spec = SyntheticTerrainSpec {
+        patches_x: 1,
+        patches_y: 1,
+        num_vertices: None,
+        tessellation: 1,
+        location: [0.0; 3],
+        rotation: Rotator::default(),
+        draw_scale: 1.0,
+        draw_scale3d: [128.0; 3],
+        heights: &heights,
+        info_data: &info_data,
+        alpha_maps: None,
+        weighted_layers: None,
+        layer_count: 1,
+        use_local_to_mapping: false,
+        include_component: true,
+    };
+    let (pkg, tref, cref) = build_synthetic_package(&spec);
+    let cref = cref.unwrap();
+    let decoded = decode_terrain(&pkg, tref).unwrap();
+    let comp = decode_terrain_component(&pkg, cref).unwrap();
+    let mut bad_payload = export_payload(&pkg, comp.export_index).unwrap().to_vec();
+    // Overwrite vertex 0's (vx, vy) bytes inside the component vertex array with [255, 255].
+    let needle = [8u8, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0x80];
+    let pos = bad_payload
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("vertex array header present");
+    bad_payload[pos + 8] = 255;
+    bad_payload[pos + 9] = 255;
+    // Patch the 72-byte opaque block self-ref right before the vertex array to export 1.
+    bad_payload[pos - 4..pos].copy_from_slice(&1i32.to_le_bytes());
+    let mut bad_b = PackageBuilder::new_empty();
+    bad_b.names(["None"]);
+    let cls_comp_bad = bad_b.add_import("Engine", "Class", 0, "TerrainComponent");
+    let cref_bad = bad_b.add_export(cls_comp_bad, "TerrainComponent_Bad", bad_payload);
+    let pkg_bad = Package::from_decoded(Default::default(), "bad_comp".into(), bad_b.build()).unwrap();
+    let mut comp_bad = comp;
+    comp_bad.export_index = cref_bad;
+    let err = decode_component_geometry(&pkg_bad, &decoded, &comp_bad).unwrap_err();
+    assert!(matches!(err, TerrainError::VertexHeightMismatch { vertex: 0 }));
+
+    // 2. Child MIC with only a stub diffuse walks Parent to discover the real parent diffuse.
+    let mut b = PackageBuilder::new_empty();
+    b.names(["None"]);
+    let cls_terrain = b.add_import("Engine", "Class", 0, "Terrain");
+    let cls_setup = b.add_import("Engine", "Class", 0, "TerrainLayerSetup");
+    let cls_tmat = b.add_import("Engine", "Class", 0, "TerrainMaterial");
+    let cls_mic = b.add_import("Engine", "Class", 0, "MaterialInstanceConstant");
+    let cls_tex = b.add_import("Engine", "Class", 0, "Texture2D");
+    let pkg_stub = b.add_import("Core", "Package", 0, "Common_Textures");
+    let grp_stub = b.add_import("Core", "Package", pkg_stub, "Stub");
+    let stub_tex = b.add_import("Engine", "Texture2D", grp_stub, "Default_Dif");
+    let real_tex = b.add_export(cls_tex, "Parent_Real_Dif", vec![0u8; 4]);
+
+    let mut parent_param = Vec::new();
+    parent_param.extend(b.name_tag("ParameterName", "p_Diffuse"));
+    parent_param.extend(b.object_tag("ParameterValue", real_tex));
+    parent_param.extend(b.none());
+    let mut parent_mic_p = vec![0u8; ORDINARY_PREFIX];
+    parent_mic_p.extend(b.array_tag("TextureParameterValues", 1, &parent_param));
+    parent_mic_p.extend(b.none());
+    let parent_mic = b.add_export(cls_mic, "Parent_MIC", parent_mic_p);
+
+    let mut child_param = Vec::new();
+    child_param.extend(b.name_tag("ParameterName", "p_Diffuse"));
+    child_param.extend(b.object_tag("ParameterValue", stub_tex));
+    child_param.extend(b.none());
+    let mut child_mic_p = vec![0u8; ORDINARY_PREFIX];
+    child_mic_p.extend(b.object_tag("Parent", parent_mic));
+    child_mic_p.extend(b.array_tag("TextureParameterValues", 1, &child_param));
+    child_mic_p.extend(b.none());
+    let child_mic = b.add_export(cls_mic, "Child_MIC", child_mic_p);
+
+    let mut tm_p = vec![0u8; ORDINARY_PREFIX];
+    tm_p.extend(b.object_tag("Material", child_mic));
+    tm_p.extend(b.none());
+    let tm_ref = b.add_export(cls_tmat, "TM_ParentWalk", tm_p);
+    let mut fm = Vec::new();
+    fm.extend(b.object_tag("Material", tm_ref));
+    fm.extend(b.none());
+    let mut setup_p = vec![0u8; ORDINARY_PREFIX];
+    setup_p.extend(b.array_tag("Materials", 1, &fm));
+    setup_p.extend(b.none());
+    let setup_ref = b.add_export(cls_setup, "Setup_ParentWalk", setup_p);
+
+    let mut layer_body = Vec::new();
+    layer_body.extend(b.str_tag("Name", "ParentWalk"));
+    layer_body.extend(b.object_tag("Setup", setup_ref));
+    layer_body.extend(b.int_tag("AlphaMapIndex", 0));
+    layer_body.extend(b.bool_tag("Hidden", false));
+    layer_body.extend(b.none());
+    let mut tp = vec![0u8; TERRAIN_PREFIX];
+    tp.extend(b.int_tag("NumPatchesX", 1));
+    tp.extend(b.int_tag("NumPatchesY", 1));
+    tp.extend(b.array_tag("Layers", 1, &layer_body));
+    tp.extend(b.none());
+    tp.extend(4u32.to_le_bytes());
+    for _ in 0..4 {
+        tp.extend(32768u16.to_le_bytes());
+    }
+    tp.extend(4u32.to_le_bytes());
+    tp.extend([0u8; 4]);
+    let tref2 = b.add_export(cls_terrain, "Terrain_ParentWalk", tp);
+    let pkg2 = Package::from_decoded(Default::default(), "PkgPW".into(), b.build()).unwrap();
+    let dec2 = decode_terrain(&pkg2, tref2).unwrap();
+    let layers = resolve_terrain_layers(&pkg2, &dec2).unwrap();
+    assert_eq!(
+        layers[0].materials[0].diffuse_texture_path.as_deref(),
+        Some("Parent_Real_Dif")
+    );
+}
