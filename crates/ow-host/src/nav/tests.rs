@@ -498,6 +498,45 @@ fn locomotion_keeps_and_clears_paths_and_refuses_reference() {
     ));
 }
 
+#[test]
+fn locomotion_tracks_path_generation_and_unregistration() {
+    use ow_object::heap::{ObjectSpace, Origin};
+    let mut space = ObjectSpace::new();
+    let class = space.classes.define("Toy.Pawn", None, vec![]).unwrap();
+    let pawn_a = space.alloc(class, "PawnA", None, Origin::Runtime).unwrap();
+    let pawn_b = space.alloc(class, "PawnB", None, Origin::Runtime).unwrap();
+    let handle_a = space.alloc(class, "HandleA", None, Origin::Runtime).unwrap();
+    let handle_b = space.alloc(class, "HandleB", None, Origin::Runtime).unwrap();
+
+    let nav_map = Rc::new(map(&ring()));
+    let path = nav_map
+        .find_path([50.0, 50.0, 0.0], [250.0, 50.0, 0.0], 22.0)
+        .unwrap();
+    let mut moves = NavLocomotion::new(nav_map);
+    moves.register(handle_a, pawn_a, 22.0);
+    moves.register(handle_b, pawn_b, 22.0);
+    assert_eq!(moves.registered_pawns(), vec![(pawn_a, 22.0), (pawn_b, 22.0)]);
+    assert_eq!(moves.path_generation(pawn_a), 0);
+
+    moves.set_path(pawn_a, path.clone());
+    assert_eq!(moves.path_generation(pawn_a), 1);
+    assert!(moves.path_of(pawn_a).is_some());
+
+    assert!(moves.clear_pawn_path(pawn_a));
+    assert_eq!(moves.path_generation(pawn_a), 2);
+    assert!(!moves.clear_pawn_path(pawn_a));
+    assert_eq!(moves.path_generation(pawn_a), 2);
+
+    moves.set_path(pawn_b, path);
+    assert_eq!(moves.unregister(handle_b), Some((pawn_b, 22.0)));
+    assert!(moves.path_of(pawn_b).is_none());
+    assert_eq!(moves.registered_pawns(), vec![(pawn_a, 22.0)]);
+
+    assert!(moves.unregister_pawn(pawn_a));
+    assert!(!moves.unregister_pawn(pawn_a));
+    assert!(moves.registered_pawns().is_empty());
+}
+
 /// Sanctuary (local only, `OW_BL2_ROOT`): a few paths on the installed meshes, each checked against H4's collision.
 /// Nothing is written; the numbers go to stdout.
 /// `cargo test -p ow-host --release --locked -- --ignored sanctuary_paths_on_the_installed_game --nocapture`.
