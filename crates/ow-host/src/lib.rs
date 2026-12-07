@@ -14,6 +14,7 @@ pub mod executor;
 pub mod gpu;
 pub mod sim;
 pub mod stats;
+pub mod ui;
 
 use std::fmt;
 use std::path::{Path, PathBuf};

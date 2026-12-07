@@ -1,0 +1,1681 @@
+//! Owner: lane H5-RUFFLE-HOST. Embedded Ruffle 0.7.1 [`MoviePlayer`] backend and fullscreen WGSL UI
+//! compositor for `ow-host` (`docs/verification/ENGINE_BENCHMARK.md`, `docs/verification/NATIVE_GFX_BRIDGE.md`).
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon). Written from the public Ruffle 0.7.1, wgpu 30.0.1, and Adobe SWF
+//! specifications plus the clean-room contract in `docs/verification/NATIVE_GFX_BRIDGE.md`, not from any
+//! game listing.
+//!
+//! Two execution backends share the same [`RuffleMoviePlayer`] implementation:
+//! - **Headless (`new_headless`):** uses `ruffle_render::backend::null::NullRenderer`, so unit tests and
+//!   headless `--play-script` runs execute real SWF movies without creating a GPU device.
+//! - **GPU (`new_wgpu`):** shares `ow-host`'s existing `wgpu::Instance`, `wgpu::Adapter`, `wgpu::Device`, and
+//!   `wgpu::Queue` through `ruffle_render_wgpu::descriptors::Descriptors` and renders each active movie into its
+//!   own `Rgba8Unorm` `wgpu::Texture` via a lightweight [`GpuTextureTarget`] (no per-frame CPU readback).
+//!   [`UiCompositor`] alpha-blends those textures over the 3D scene in one render pass.
+//!
+//! **Status: UNVERIFIED in the running game.** Every GFx / Scaleform bridge rule (path resolution, value
+//! conversion, `_global` CLIK/sound hooks, `CFX`/`GFX` header normalization, and pause/close semantics) comes
+//! from `docs/verification/NATIVE_GFX_BRIDGE.md` and `tools/gfx_to_swf.py` and has not been confirmed against
+//! the running game via `bl-sdk`.
+
+use std::any::Any;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+use ow_core::{NotYet, OrderedMap};
+use ow_ui::movie::{
+    AdvanceReport, AsValue, GFX_BRIDGE_RECORD, MovieCallback, MovieDescriptor, MovieError,
+    MovieHandle, MoviePlayer,
+};
+use ruffle_core::backend::locale::DeterministicLocaleBackend;
+use ruffle_core::context::UpdateContext;
+use ruffle_core::external::{
+    ExternalInterfaceProvider, FsCommandProvider, Value as ExternalValue,
+};
+use ruffle_core::limits::ExecutionLimit;
+use ruffle_core::swf::read as swf_read;
+use ruffle_core::swf::write as swf_write;
+use ruffle_core::swf::{Compression, Header, TagCode};
+use ruffle_core::tag_utils::SwfMovieData;
+use ruffle_core::{FloatDuration, LoadBehavior, Player, PlayerBuilder, ViewportDimensions};
+use ruffle_render::backend::null::NullRenderer;
+use ruffle_render_wgpu::backend::WgpuRenderBackend;
+use ruffle_render_wgpu::descriptors::Descriptors;
+use ruffle_render_wgpu::target::{RenderTarget, RenderTargetFrame};
+
+/// Default viewport dimensions (width, height) when a caller does not specify a custom size.
+pub const DEFAULT_VIEWPORT_SIZE: (u32, u32) = (1280, 720);
+
+/// Maximum uncompressed SWF payload accepted during preflight (128 MiB, matching Ruffle's `swf` reader cap).
+pub const MAX_UNCOMPRESSED_SWF_BYTES: u32 = 128 * 1024 * 1024;
+
+/// Maximum recursion depth allowed when converting nested `AsValue` <-> Ruffle `ExternalValue` trees.
+pub const MAX_VALUE_DEPTH: usize = 32;
+
+/// Maximum dotted path segment count accepted by `get_variable`, `set_variable`, and `invoke`.
+pub const MAX_PATH_SEGMENTS: usize = 64;
+
+/// Maximum deterministic timeline frames stepped in a single [`MoviePlayer::advance`] call.
+pub const MAX_FRAMES_PER_ADVANCE: u32 = 8;
+
+/// Fallback frame rate (FPS) used when a movie header reports a non-positive or non-finite rate.
+const DEFAULT_FRAME_RATE: f64 = 24.0;
+
+/// Internal `ExternalInterface.addCallback` name installed by the injected AVM1 host bridge.
+const BRIDGE_CALLBACK_NAME: &str = "__ow_bridge";
+const CLIK_LOAD_CALLBACK: &str = "__ow_clik_load";
+const CLIK_UNLOAD_CALLBACK: &str = "__ow_clik_unload";
+const PROCESS_SOUND_CALLBACK: &str = "__ow_sound";
+
+// ------------------------------------------------------------------------------------------------ SWF / GFX normalization
+
+/// Original 3-byte container signature recognised by [`normalize_swf_bytes`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwfContainerKind {
+    /// Standard uncompressed Flash (`FWS`).
+    Fws,
+    /// Standard zlib-compressed Flash (`CWS`).
+    Cws,
+    /// Scaleform uncompressed (`GFX`, normalized in memory to `FWS`).
+    Gfx,
+    /// Scaleform zlib-compressed (`CFX`, normalized in memory to `CWS`).
+    Cfx,
+}
+
+/// Validated, normalized uncompressed SWF payload ready for Ruffle.
+#[derive(Debug, Clone)]
+pub struct NormalizedSwf {
+    pub container: SwfContainerKind,
+    pub original_version: u8,
+    pub is_avm2: bool,
+    pub frame_rate: f64,
+    pub width_px: u32,
+    pub height_px: u32,
+    /// Uncompressed `FWS` bytes (with the AVM1 host bridge injected for AVM1 movies).
+    pub bytes: Vec<u8>,
+}
+
+/// Validates raw SWF / Scaleform GFX bytes and normalizes `GFX`/`CFX` headers in memory to standard
+/// uncompressed `FWS` bytes. For AVM1 movies, injects a small frame-1 `DoAction` bridge so
+/// `get_variable`, `set_variable`, `invoke`, and the three Scaleform `_global` hooks work synchronously.
+///
+/// Write-free preflight: refuses truncated, corrupt, unsupported (`ZWS`, unknown magic), or malformed tag
+/// streams cleanly with [`MovieError::Backend`].
+pub fn normalize_swf_bytes(raw: &[u8]) -> Result<NormalizedSwf, MovieError> {
+    if raw.len() < 8 {
+        return Err(MovieError::Backend(format!(
+            "SWF/GFX payload too short ({} bytes, need at least 8)",
+            raw.len()
+        )));
+    }
+    let container = match &raw[0..3] {
+        b"FWS" => SwfContainerKind::Fws,
+        b"CWS" => SwfContainerKind::Cws,
+        b"GFX" => SwfContainerKind::Gfx,
+        b"CFX" => SwfContainerKind::Cfx,
+        other => {
+            return Err(MovieError::Backend(format!(
+                "unsupported SWF/GFX header signature {:02X} {:02X} {:02X}",
+                other[0], other[1], other[2]
+            )));
+        }
+    };
+    let original_version = raw[3];
+    if original_version == 0 {
+        return Err(MovieError::Backend(
+            "invalid SWF/GFX version 0".to_string(),
+        ));
+    }
+    let uncompressed_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    if uncompressed_len < 12 || uncompressed_len > MAX_UNCOMPRESSED_SWF_BYTES {
+        return Err(MovieError::Backend(format!(
+            "invalid SWF/GFX uncompressed length {uncompressed_len}"
+        )));
+    }
+
+    let is_compressed = matches!(container, SwfContainerKind::Cws | SwfContainerKind::Cfx);
+    if !is_compressed && raw.len() < uncompressed_len as usize {
+        return Err(MovieError::Backend(format!(
+            "truncated uncompressed SWF/GFX payload: have {} bytes, header claims {}",
+            raw.len(),
+            uncompressed_len
+        )));
+    }
+
+    // Rewrite Scaleform magic bytes in memory before handing to Ruffle's `swf` decoder.
+    let mut standard = raw.to_vec();
+    match container {
+        SwfContainerKind::Gfx => standard[0..3].copy_from_slice(b"FWS"),
+        SwfContainerKind::Cfx => standard[0..3].copy_from_slice(b"CWS"),
+        SwfContainerKind::Fws | SwfContainerKind::Cws => {}
+    }
+
+    let swf_buf = swf_read::decompress_swf(&standard[..]).map_err(|e| {
+        MovieError::Backend(format!("failed to decode SWF/GFX stream: {e}"))
+    })?;
+
+    // Strict tag-stream bounds validation (AGENTS.md rule 5): `swf::read::decompress_swf` only logs
+    // mid-stream decompression/truncation warnings, so we walk every tag header and verify it fits and
+    // terminates with a valid `End` tag.
+    let insert_offset = validate_and_find_bridge_offset(&swf_buf.data)?;
+
+    let is_avm2 = swf_buf.header.is_action_script_3();
+    let mut header: Header = swf_buf.header.swf_header().clone();
+    header.compression = Compression::None;
+
+    let raw_tags = if is_avm2 {
+        swf_buf.data
+    } else {
+        // ExternalInterface.addCallback requires Flash 8+, and Ruffle preserves empty strings verbatim
+        // across ExternalInterface starting at SWF version 9.
+        if header.version < 9 {
+            header.version = 9;
+        }
+        let bridge_tag = encode_swf_tag(TagCode::DoAction as u16, &build_avm1_bridge_actions());
+        let mut combined = Vec::with_capacity(swf_buf.data.len() + bridge_tag.len());
+        combined.extend_from_slice(&swf_buf.data[..insert_offset]);
+        combined.extend_from_slice(&bridge_tag);
+        combined.extend_from_slice(&swf_buf.data[insert_offset..]);
+        combined
+    };
+
+    let mut out = Vec::with_capacity(raw_tags.len() + 32);
+    swf_write::write_swf_raw_tags(&header, &raw_tags, &mut out).map_err(|e| {
+        MovieError::Backend(format!("failed to assemble normalized SWF: {e}"))
+    })?;
+
+    let raw_rate: f64 = header.frame_rate.into();
+    let frame_rate = if raw_rate.is_finite() && raw_rate > 0.0 {
+        raw_rate
+    } else {
+        DEFAULT_FRAME_RATE
+    };
+    let width_px = (header.stage_size.width().to_pixels() as i64).clamp(1, 16384) as u32;
+    let height_px = (header.stage_size.height().to_pixels() as i64).clamp(1, 16384) as u32;
+
+    Ok(NormalizedSwf {
+        container,
+        original_version,
+        is_avm2,
+        frame_rate,
+        width_px,
+        height_px,
+        bytes: out,
+    })
+}
+
+/// Walks the decompressed SWF tag stream, verifying strict bounds on every tag header and returning
+/// the byte offset right after leading header-metadata tags (where the frame-1 bridge `DoAction` can
+/// be inserted before any movie `DoAction` or `ShowFrame`).
+fn validate_and_find_bridge_offset(tags: &[u8]) -> Result<usize, MovieError> {
+    let mut pos = 0usize;
+    let mut bridge_offset: Option<usize> = None;
+    let mut saw_end = false;
+
+    while pos < tags.len() {
+        if pos + 2 > tags.len() {
+            return Err(MovieError::Backend(
+                "truncated SWF tag header".to_string(),
+            ));
+        }
+        let tag_start = pos;
+        let code_len = u16::from_le_bytes([tags[pos], tags[pos + 1]]);
+        pos += 2;
+        let code = code_len >> 6;
+        let short_len = (code_len & 0x3F) as usize;
+        let body_len = if short_len == 0x3F {
+            if pos + 4 > tags.len() {
+                return Err(MovieError::Backend(
+                    "truncated SWF long tag length".to_string(),
+                ));
+            }
+            let len = u32::from_le_bytes([tags[pos], tags[pos + 1], tags[pos + 2], tags[pos + 3]])
+                as usize;
+            pos += 4;
+            len
+        } else {
+            short_len
+        };
+
+        let next = pos.checked_add(body_len).ok_or_else(|| {
+            MovieError::Backend("SWF tag length overflow".to_string())
+        })?;
+        if next > tags.len() {
+            return Err(MovieError::Backend(format!(
+                "truncated SWF tag {code}: body needs {body_len} bytes, only {} remain",
+                tags.len() - pos
+            )));
+        }
+
+        // Insert right after leading file-level header tags (FileAttributes=69, Metadata=77,
+        // SetBackgroundColor=9, ScriptLimits=65, ProductInfo=41, EnableDebugger2=64).
+        let is_leading_meta = matches!(code, 69 | 77 | 9 | 65 | 41 | 64);
+        if bridge_offset.is_none() && !is_leading_meta {
+            bridge_offset = Some(tag_start);
+        }
+
+        pos = next;
+        if code == 0 {
+            saw_end = true;
+            break;
+        }
+    }
+
+    if !saw_end {
+        return Err(MovieError::Backend(
+            "SWF tag stream missing terminating End tag".to_string(),
+        ));
+    }
+    Ok(bridge_offset.unwrap_or(0))
+}
+
+fn encode_swf_tag(code: u16, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 6);
+    if body.len() < 0x3F {
+        let hdr = (code << 6) | (body.len() as u16);
+        out.extend_from_slice(&hdr.to_le_bytes());
+    } else {
+        let hdr = (code << 6) | 0x3F;
+        out.extend_from_slice(&hdr.to_le_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+// ------------------------------------------------------------------------------------------------ AVM1 host bridge assembler
+
+/// Minimal AVM1 bytecode assembler (Adobe SWF v9 specification) used only to emit our own host bridge
+/// callback and `_global` CLIK/sound hooks. Contains no game data.
+struct Avm1Asm {
+    code: Vec<u8>,
+    labels: BTreeMap<&'static str, usize>,
+    fixups: Vec<(usize, &'static str)>,
+}
+
+const OP_END: u8 = 0x00;
+const OP_NOT: u8 = 0x12;
+const OP_POP: u8 = 0x17;
+const OP_GET_VAR: u8 = 0x1C;
+const OP_RETURN: u8 = 0x3E;
+const OP_INIT_OBJECT: u8 = 0x43;
+const OP_TYPE_OF: u8 = 0x44;
+const OP_LESS2: u8 = 0x48;
+const OP_EQUALS2: u8 = 0x49;
+const OP_GET_MEMBER: u8 = 0x4E;
+const OP_SET_MEMBER: u8 = 0x4F;
+const OP_INCREMENT: u8 = 0x50;
+const OP_DECREMENT: u8 = 0x51;
+const OP_CALL_METHOD: u8 = 0x52;
+const OP_STORE_REG: u8 = 0x87;
+const OP_PUSH: u8 = 0x96;
+const OP_JUMP: u8 = 0x99;
+const OP_DEFINE_FUNCTION: u8 = 0x9B;
+const OP_IF: u8 = 0x9D;
+
+impl Avm1Asm {
+    fn new() -> Self {
+        Self {
+            code: Vec::new(),
+            labels: BTreeMap::new(),
+            fixups: Vec::new(),
+        }
+    }
+
+    fn op(&mut self, code: u8) {
+        self.code.push(code);
+    }
+
+    fn op_payload(&mut self, code: u8, payload: &[u8]) {
+        self.code.push(code);
+        self.code
+            .extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        self.code.extend_from_slice(payload);
+    }
+
+    fn push_str(&mut self, text: &str) {
+        let mut payload = Vec::with_capacity(text.len() + 2);
+        payload.push(0); // string tag
+        payload.extend_from_slice(text.as_bytes());
+        payload.push(0);
+        self.op_payload(OP_PUSH, &payload);
+    }
+
+    fn push_null(&mut self) {
+        self.op_payload(OP_PUSH, &[2]);
+    }
+
+    fn push_undefined(&mut self) {
+        self.op_payload(OP_PUSH, &[3]);
+    }
+
+    fn push_reg(&mut self, reg: u8) {
+        self.op_payload(OP_PUSH, &[4, reg]);
+    }
+
+    fn push_bool(&mut self, flag: bool) {
+        self.op_payload(OP_PUSH, &[5, u8::from(flag)]);
+    }
+
+    fn push_i32(&mut self, value: i32) {
+        let mut payload = [0u8; 5];
+        payload[0] = 7;
+        payload[1..5].copy_from_slice(&value.to_le_bytes());
+        self.op_payload(OP_PUSH, &payload);
+    }
+
+    fn store_reg(&mut self, reg: u8) {
+        self.op_payload(OP_STORE_REG, &[reg]);
+    }
+
+    fn branch(&mut self, code: u8, target: &'static str) {
+        self.code.push(code);
+        self.code.extend_from_slice(&2u16.to_le_bytes());
+        let patch_pos = self.code.len();
+        self.code.extend_from_slice(&0i16.to_le_bytes());
+        self.fixups.push((patch_pos, target));
+    }
+
+    fn label(&mut self, name: &'static str) {
+        self.labels.insert(name, self.code.len());
+    }
+
+    fn define_anon_fn(&mut self, params: &[&str], body: &[u8]) {
+        let mut payload = Vec::new();
+        payload.push(0); // anonymous function name
+        payload.extend_from_slice(&(params.len() as u16).to_le_bytes());
+        for p in params {
+            payload.extend_from_slice(p.as_bytes());
+            payload.push(0);
+        }
+        payload.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        self.op_payload(OP_DEFINE_FUNCTION, &payload);
+        self.code.extend_from_slice(body);
+    }
+
+    fn push_external_interface(&mut self) {
+        self.push_str("flash");
+        self.op(OP_GET_VAR);
+        self.push_str("external");
+        self.op(OP_GET_MEMBER);
+        self.push_str("ExternalInterface");
+        self.op(OP_GET_MEMBER);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        for (patch_pos, target) in self.fixups {
+            let dest = *self
+                .labels
+                .get(target)
+                .expect("internal AVM1 assembler label must exist");
+            let origin = patch_pos + 2;
+            let delta = (dest as isize - origin as isize) as i16;
+            self.code[patch_pos..patch_pos + 2].copy_from_slice(&delta.to_le_bytes());
+        }
+        self.code
+    }
+}
+
+/// Builds the frame-1 `DoAction` bytecode that registers `__ow_bridge` and installs the three
+/// Scaleform `_global` hooks (`CLIK_loadCallback`, `CLIK_unloadCallback`, `gfxProcessSound`).
+fn build_avm1_bridge_actions() -> Vec<u8> {
+    let bridge_body = build_bridge_fn_body();
+    let clik_load_body = build_two_arg_ei_relay(CLIK_LOAD_CALLBACK);
+    let clik_unload_body = build_two_arg_ei_relay(CLIK_UNLOAD_CALLBACK);
+    let sound_body = build_one_arg_ei_relay(PROCESS_SOUND_CALLBACK);
+
+    let mut a = Avm1Asm::new();
+
+    // flash.external.ExternalInterface.addCallback("__ow_bridge", _root, bridge_fn)
+    a.define_anon_fn(&["op", "segments", "arg"], &bridge_body);
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str(BRIDGE_CALLBACK_NAME);
+    a.push_i32(3);
+    a.push_external_interface();
+    a.push_str("addCallback");
+    a.op(OP_CALL_METHOD);
+    a.op(OP_POP);
+
+    // _global.CLIK_loadCallback = function(wName, wPath) { ... }
+    a.push_str("_global");
+    a.op(OP_GET_VAR);
+    a.push_str("CLIK_loadCallback");
+    a.define_anon_fn(&["a", "b"], &clik_load_body);
+    a.op(OP_SET_MEMBER);
+
+    // _global.CLIK_unloadCallback = function(wName, wPath) { ... }
+    a.push_str("_global");
+    a.op(OP_GET_VAR);
+    a.push_str("CLIK_unloadCallback");
+    a.define_anon_fn(&["a", "b"], &clik_unload_body);
+    a.op(OP_SET_MEMBER);
+
+    // _global.gfxProcessSound = function(evName) { ... }
+    a.push_str("_global");
+    a.op(OP_GET_VAR);
+    a.push_str("gfxProcessSound");
+    a.define_anon_fn(&["a"], &sound_body);
+    a.op(OP_SET_MEMBER);
+
+    a.op(OP_END);
+    a.finish()
+}
+
+fn build_one_arg_ei_relay(ei_name: &str) -> Vec<u8> {
+    let mut a = Avm1Asm::new();
+    a.push_str("a");
+    a.op(OP_GET_VAR);
+    a.push_str(ei_name);
+    a.push_i32(2);
+    a.push_external_interface();
+    a.push_str("call");
+    a.op(OP_CALL_METHOD);
+    a.op(OP_RETURN);
+    a.finish()
+}
+
+fn build_two_arg_ei_relay(ei_name: &str) -> Vec<u8> {
+    let mut a = Avm1Asm::new();
+    a.push_str("b");
+    a.op(OP_GET_VAR);
+    a.push_str("a");
+    a.op(OP_GET_VAR);
+    a.push_str(ei_name);
+    a.push_i32(3);
+    a.push_external_interface();
+    a.push_str("call");
+    a.op(OP_CALL_METHOD);
+    a.op(OP_RETURN);
+    a.finish()
+}
+
+fn build_bridge_fn_body() -> Vec<u8> {
+    let mut a = Avm1Asm::new();
+
+    // r0 = _root
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.store_reg(0);
+    a.op(OP_POP);
+
+    // r2 = segments.length - 1
+    a.push_str("segments");
+    a.op(OP_GET_VAR);
+    a.push_str("length");
+    a.op(OP_GET_MEMBER);
+    a.op(OP_DECREMENT);
+    a.store_reg(2);
+    a.op(OP_POP);
+
+    // r1 = 0
+    a.push_i32(0);
+    a.store_reg(1);
+    a.op(OP_POP);
+
+    // if (op == "set") goto do_set
+    a.push_str("op");
+    a.op(OP_GET_VAR);
+    a.push_str("set");
+    a.op(OP_EQUALS2);
+    a.branch(OP_IF, "do_set");
+
+    // Walk segments[0..last_idx] for "get" and "invoke"
+    a.label("walk_loop");
+    a.push_reg(1);
+    a.push_reg(2);
+    a.op(OP_LESS2);
+    a.op(OP_NOT);
+    a.branch(OP_IF, "after_walk");
+
+    a.push_reg(0);
+    a.push_null();
+    a.op(OP_EQUALS2);
+    a.branch(OP_IF, "ret_undef");
+
+    a.push_reg(0);
+    a.push_str("segments");
+    a.op(OP_GET_VAR);
+    a.push_reg(1);
+    a.op(OP_GET_MEMBER);
+    a.op(OP_GET_MEMBER);
+    a.store_reg(0);
+    a.op(OP_POP);
+
+    a.push_reg(1);
+    a.op(OP_INCREMENT);
+    a.store_reg(1);
+    a.op(OP_POP);
+    a.branch(OP_JUMP, "walk_loop");
+
+    a.label("after_walk");
+    a.push_reg(0);
+    a.push_null();
+    a.op(OP_EQUALS2);
+    a.branch(OP_IF, "ret_undef");
+
+    // r3 = cur[segments[last_idx]]
+    a.push_reg(0);
+    a.push_str("segments");
+    a.op(OP_GET_VAR);
+    a.push_reg(2);
+    a.op(OP_GET_MEMBER);
+    a.op(OP_GET_MEMBER);
+    a.store_reg(3);
+    a.op(OP_POP);
+
+    // if (op == "get") return r3
+    a.push_str("op");
+    a.op(OP_GET_VAR);
+    a.push_str("get");
+    a.op(OP_EQUALS2);
+    a.op(OP_NOT);
+    a.branch(OP_IF, "do_invoke");
+    a.push_reg(3);
+    a.op(OP_RETURN);
+
+    a.label("do_invoke");
+    // if (typeof(r3) != "function") return undefined
+    a.push_reg(3);
+    a.op(OP_TYPE_OF);
+    a.push_str("function");
+    a.op(OP_EQUALS2);
+    a.op(OP_NOT);
+    a.branch(OP_IF, "ret_undef");
+
+    // return r3.apply(cur, arg)
+    a.push_str("arg");
+    a.op(OP_GET_VAR);
+    a.push_reg(0);
+    a.push_i32(2);
+    a.push_reg(3);
+    a.push_str("apply");
+    a.op(OP_CALL_METHOD);
+    a.op(OP_RETURN);
+
+    a.label("do_set");
+    a.label("set_loop");
+    a.push_reg(1);
+    a.push_reg(2);
+    a.op(OP_LESS2);
+    a.op(OP_NOT);
+    a.branch(OP_IF, "set_leaf");
+
+    // r3 = cur[segments[i]]
+    a.push_reg(0);
+    a.push_str("segments");
+    a.op(OP_GET_VAR);
+    a.push_reg(1);
+    a.op(OP_GET_MEMBER);
+    a.op(OP_GET_MEMBER);
+    a.store_reg(3);
+    a.op(OP_POP);
+
+    a.push_reg(3);
+    a.push_null();
+    a.op(OP_EQUALS2);
+    a.op(OP_NOT);
+    a.branch(OP_IF, "set_have_next");
+
+    // r3 = {} ; cur[segments[i]] = r3
+    a.push_i32(0);
+    a.op(OP_INIT_OBJECT);
+    a.store_reg(3);
+    a.op(OP_POP);
+    a.push_reg(0);
+    a.push_str("segments");
+    a.op(OP_GET_VAR);
+    a.push_reg(1);
+    a.op(OP_GET_MEMBER);
+    a.push_reg(3);
+    a.op(OP_SET_MEMBER);
+
+    a.label("set_have_next");
+    a.push_reg(3);
+    a.store_reg(0);
+    a.op(OP_POP);
+
+    a.push_reg(1);
+    a.op(OP_INCREMENT);
+    a.store_reg(1);
+    a.op(OP_POP);
+    a.branch(OP_JUMP, "set_loop");
+
+    a.label("set_leaf");
+    a.push_reg(0);
+    a.push_str("segments");
+    a.op(OP_GET_VAR);
+    a.push_reg(2);
+    a.op(OP_GET_MEMBER);
+    a.push_str("arg");
+    a.op(OP_GET_VAR);
+    a.op(OP_SET_MEMBER);
+    a.push_bool(true);
+    a.op(OP_RETURN);
+
+    a.label("ret_undef");
+    a.push_undefined();
+    a.op(OP_RETURN);
+
+    a.finish()
+}
+
+// ------------------------------------------------------------------------------------------------ value & path conversion
+
+fn parse_dotted_path(path: &str, operation: &'static str) -> Result<Vec<String>, MovieError> {
+    if path.trim().is_empty() {
+        return Err(MovieError::InvalidArgument {
+            operation,
+            reason: "path must not be empty".to_string(),
+        });
+    }
+    let mut segments = Vec::new();
+    for segment in path.split('.') {
+        if segment.is_empty() || segment.trim().is_empty() {
+            return Err(MovieError::InvalidArgument {
+                operation,
+                reason: format!("dotted path {path:?} contains an empty segment"),
+            });
+        }
+        segments.push(segment.to_string());
+        if segments.len() > MAX_PATH_SEGMENTS {
+            return Err(MovieError::InvalidArgument {
+                operation,
+                reason: format!("path exceeds maximum segment count ({MAX_PATH_SEGMENTS})"),
+            });
+        }
+    }
+    Ok(segments)
+}
+
+fn as_value_to_external(
+    value: &AsValue,
+    operation: &'static str,
+    depth: usize,
+) -> Result<ExternalValue, MovieError> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(MovieError::InvalidArgument {
+            operation,
+            reason: format!("ActionScript value nesting exceeds limit ({MAX_VALUE_DEPTH})"),
+        });
+    }
+    match value {
+        AsValue::Undefined => Ok(ExternalValue::Undefined),
+        AsValue::Null => Ok(ExternalValue::Null),
+        AsValue::Bool(b) => Ok(ExternalValue::Bool(*b)),
+        AsValue::Number(n) => {
+            if !n.is_finite() {
+                return Err(MovieError::InvalidArgument {
+                    operation,
+                    reason: "ActionScript number must be finite".to_string(),
+                });
+            }
+            Ok(ExternalValue::Number(*n))
+        }
+        AsValue::String(s) => Ok(ExternalValue::String(s.clone())),
+        AsValue::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(as_value_to_external(item, operation, depth + 1)?);
+            }
+            Ok(ExternalValue::List(out))
+        }
+        AsValue::Record(fields) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in fields.iter() {
+                out.insert(k.clone(), as_value_to_external(v, operation, depth + 1)?);
+            }
+            Ok(ExternalValue::Object(out))
+        }
+        AsValue::Object(_) => Err(MovieError::NotYet(NotYet::not_ported(
+            "RuffleMoviePlayer AsValue::Object handle marshalling",
+            GFX_BRIDGE_RECORD,
+        ))),
+        _ => Err(MovieError::NotYet(NotYet::not_ported(
+            "RuffleMoviePlayer unknown AsValue variant",
+            GFX_BRIDGE_RECORD,
+        ))),
+    }
+}
+
+fn external_to_as_value(value: ExternalValue, depth: usize) -> AsValue {
+    if depth > MAX_VALUE_DEPTH {
+        return AsValue::Undefined;
+    }
+    match value {
+        ExternalValue::Undefined => AsValue::Undefined,
+        ExternalValue::Null => AsValue::Null,
+        ExternalValue::Bool(b) => AsValue::Bool(b),
+        ExternalValue::Number(n) => {
+            if n.is_finite() {
+                AsValue::Number(n)
+            } else {
+                AsValue::Undefined
+            }
+        }
+        ExternalValue::String(s) => AsValue::String(s),
+        ExternalValue::List(items) => AsValue::Array(
+            items
+                .into_iter()
+                .map(|v| external_to_as_value(v, depth + 1))
+                .collect(),
+        ),
+        ExternalValue::Object(map) => {
+            let mut out = OrderedMap::new();
+            for (k, v) in map {
+                out.insert(k, external_to_as_value(v, depth + 1));
+            }
+            AsValue::Record(out)
+        }
+    }
+}
+
+fn external_arg_as_string(args: &[ExternalValue], index: usize) -> String {
+    match args.get(index) {
+        Some(ExternalValue::String(s)) => s.clone(),
+        Some(ExternalValue::Number(n)) if n.is_finite() => n.to_string(),
+        Some(ExternalValue::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ callback capture
+
+#[derive(Default)]
+struct MovieCallbackState {
+    bridge_ready: bool,
+    pending: Vec<MovieCallback>,
+}
+
+struct HostExternalInterface {
+    state: Rc<RefCell<MovieCallbackState>>,
+}
+
+impl ExternalInterfaceProvider for HostExternalInterface {
+    fn call_method(
+        &self,
+        _context: &mut UpdateContext<'_>,
+        name: &str,
+        args: &[ExternalValue],
+    ) -> ExternalValue {
+        let mut st = self.state.borrow_mut();
+        match name {
+            CLIK_LOAD_CALLBACK => {
+                st.pending.push(MovieCallback::ClikWidgetInitialized {
+                    widget_name: external_arg_as_string(args, 0),
+                    widget_path: external_arg_as_string(args, 1),
+                    widget: None,
+                });
+                ExternalValue::Bool(true)
+            }
+            CLIK_UNLOAD_CALLBACK => {
+                st.pending.push(MovieCallback::ClikWidgetUnloaded {
+                    widget_name: external_arg_as_string(args, 0),
+                    widget_path: external_arg_as_string(args, 1),
+                    widget: None,
+                });
+                ExternalValue::Bool(true)
+            }
+            PROCESS_SOUND_CALLBACK => {
+                st.pending.push(MovieCallback::ProcessSound {
+                    event_name: external_arg_as_string(args, 0),
+                });
+                ExternalValue::Undefined
+            }
+            other => {
+                let converted = args
+                    .iter()
+                    .cloned()
+                    .map(|v| external_to_as_value(v, 0))
+                    .collect();
+                st.pending.push(MovieCallback::ExternalInterface {
+                    method: other.to_string(),
+                    args: converted,
+                });
+                ExternalValue::Undefined
+            }
+        }
+    }
+
+    fn on_callback_available(&self, name: &str) {
+        if name == BRIDGE_CALLBACK_NAME {
+            self.state.borrow_mut().bridge_ready = true;
+        }
+    }
+
+    fn get_id(&self) -> Option<String> {
+        Some("ow-host".to_string())
+    }
+}
+
+struct HostFsCommand {
+    state: Rc<RefCell<MovieCallbackState>>,
+}
+
+impl FsCommandProvider for HostFsCommand {
+    fn on_fs_command(&self, command: &str, args: &str) -> bool {
+        self.state.borrow_mut().pending.push(MovieCallback::FsCommand {
+            command: command.to_string(),
+            arg: args.to_string(),
+        });
+        true
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ GPU texture target
+
+#[derive(Debug)]
+struct GpuTextureTargetFrame(wgpu::TextureView);
+
+impl RenderTargetFrame for GpuTextureTargetFrame {
+    fn view(&self) -> &wgpu::TextureView {
+        &self.0
+    }
+
+    fn into_view(self) -> wgpu::TextureView {
+        self.0
+    }
+}
+
+/// Offscreen `Rgba8Unorm` texture target for Ruffle on `ow-host`'s shared `wgpu::Device`.
+/// Unlike `ruffle_render_wgpu::target::TextureTarget`, this does not allocate or copy into a `MAP_READ`
+/// staging buffer on every submit, so rendered frames stay on the GPU ready for [`UiCompositor`].
+#[derive(Debug)]
+struct GpuTextureTarget {
+    texture: wgpu::Texture,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+}
+
+impl GpuTextureTarget {
+    fn new(device: &wgpu::Device, size: (u32, u32)) -> Result<Self, MovieError> {
+        let max_dim = device.limits().max_texture_dimension_2d;
+        if size.0 == 0 || size.1 == 0 || size.0 > max_dim || size.1 > max_dim {
+            return Err(MovieError::InvalidArgument {
+                operation: "GpuTextureTarget::new",
+                reason: format!(
+                    "texture target size {}x{} must be within 1..={max_dim}",
+                    size.0, size.1
+                ),
+            });
+        }
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ow-host ruffle ui movie"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            view_formats: &[format],
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        });
+        Ok(Self {
+            texture,
+            format,
+            width: size.0,
+            height: size.1,
+        })
+    }
+
+    fn texture(&self) -> wgpu::Texture {
+        self.texture.clone()
+    }
+}
+
+impl RenderTarget for GpuTextureTarget {
+    type Frame = GpuTextureTargetFrame;
+
+    fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let w = width.clamp(1, max_dim);
+        let h = height.clamp(1, max_dim);
+        if let Ok(rebuilt) = Self::new(device, (w, h)) {
+            *self = rebuilt;
+        }
+    }
+
+    fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    fn width(&self) -> u32 {
+        self.width
+    }
+
+    fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn get_next_texture(&mut self) -> Option<Self::Frame> {
+        Some(GpuTextureTargetFrame(
+            self.texture.create_view(&wgpu::TextureViewDescriptor::default()),
+        ))
+    }
+
+    fn submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(
+        &self,
+        _device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        command_buffers: I,
+        _frame: Self::Frame,
+    ) -> wgpu::SubmissionIndex {
+        queue.submit(command_buffers)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ RuffleMoviePlayer
+
+enum RenderMode {
+    Headless,
+    Wgpu { descriptors: Arc<Descriptors> },
+}
+
+struct LoadedMovie {
+    path: String,
+    player: Arc<Mutex<Player>>,
+    callbacks: Rc<RefCell<MovieCallbackState>>,
+    paused: bool,
+    frame_rate: f64,
+    frame_accumulator_secs: f64,
+    frames_stepped: u64,
+    viewport_size: (u32, u32),
+}
+
+/// Embedded Ruffle 0.7.1 backend implementing [`ow_ui::movie::MoviePlayer`].
+///
+/// Manages multiple concurrent [`MovieHandle`] instances with deterministic frame stepping, in-memory
+/// `CFX`/`GFX` Scaleform header normalization, synchronous AVM1 variable/method bridging, callback
+/// capture, and optional shared-device wgpu texture rendering.
+pub struct RuffleMoviePlayer {
+    mode: RenderMode,
+    default_viewport: (u32, u32),
+    next_id: u64,
+    movies: BTreeMap<MovieHandle, LoadedMovie>,
+}
+
+impl RuffleMoviePlayer {
+    /// Creates a headless movie player backed by `ruffle_render::backend::null::NullRenderer`.
+    /// Suitable for unit tests and headless `--play-script` runs with no GPU device.
+    pub fn new_headless() -> Self {
+        Self {
+            mode: RenderMode::Headless,
+            default_viewport: DEFAULT_VIEWPORT_SIZE,
+            next_id: 1,
+            movies: BTreeMap::new(),
+        }
+    }
+
+    /// Creates a headless movie player with explicit default viewport dimensions (must be non-zero).
+    pub fn new_headless_with_size(width: u32, height: u32) -> Result<Self, MovieError> {
+        if width == 0 || height == 0 {
+            return Err(MovieError::InvalidArgument {
+                operation: "RuffleMoviePlayer::new_headless_with_size",
+                reason: "viewport dimensions must be non-zero".to_string(),
+            });
+        }
+        Ok(Self {
+            mode: RenderMode::Headless,
+            default_viewport: (width, height),
+            next_id: 1,
+            movies: BTreeMap::new(),
+        })
+    }
+
+    /// Creates a GPU-backed movie player sharing `ow-host`'s existing wgpu instance, adapter, device,
+    /// and queue. Each loaded movie renders into its own `Rgba8Unorm` `wgpu::Texture` of `default_size`.
+    pub fn new_wgpu(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        default_size: (u32, u32),
+    ) -> Result<Self, MovieError> {
+        let max_dim = device.limits().max_texture_dimension_2d;
+        if default_size.0 == 0
+            || default_size.1 == 0
+            || default_size.0 > max_dim
+            || default_size.1 > max_dim
+        {
+            return Err(MovieError::InvalidArgument {
+                operation: "RuffleMoviePlayer::new_wgpu",
+                reason: format!(
+                    "default viewport size {}x{} must be within 1..={max_dim}",
+                    default_size.0, default_size.1
+                ),
+            });
+        }
+        let descriptors = Arc::new(Descriptors::new(instance, adapter, device, queue));
+        Ok(Self {
+            mode: RenderMode::Wgpu { descriptors },
+            default_viewport: default_size,
+            next_id: 1,
+            movies: BTreeMap::new(),
+        })
+    }
+
+    /// Whether this player renders through a shared `wgpu::Device` (false when headless).
+    pub fn is_wgpu(&self) -> bool {
+        matches!(self.mode, RenderMode::Wgpu { .. })
+    }
+
+    /// Number of currently loaded movies.
+    pub fn movie_count(&self) -> usize {
+        self.movies.len()
+    }
+
+    /// All live [`MovieHandle`]s in deterministic ascending order.
+    pub fn active_handles(&self) -> Vec<MovieHandle> {
+        self.movies.keys().copied().collect()
+    }
+
+    /// Logical path registered for a loaded movie, if loaded.
+    pub fn movie_path(&self, movie: MovieHandle) -> Option<&str> {
+        self.movies.get(&movie).map(|m| m.path.as_str())
+    }
+
+    /// Whether `movie` is currently paused, or `None` if not loaded.
+    pub fn is_paused(&self, movie: MovieHandle) -> Option<bool> {
+        self.movies.get(&movie).map(|m| m.paused)
+    }
+
+    /// Total timeline frames stepped for `movie` (including frame 1 on load), or `None` if not loaded.
+    pub fn frames_stepped(&self, movie: MovieHandle) -> Option<u64> {
+        self.movies.get(&movie).map(|m| m.frames_stepped)
+    }
+
+    /// Drains any queued ActionScript callbacks (`ExternalInterface`, `fscommand`, CLIK, sound) for
+    /// `movie` without advancing its timeline.
+    pub fn drain_callbacks(&mut self, movie: MovieHandle) -> Result<Vec<MovieCallback>, MovieError> {
+        let Some(entry) = self.movies.get(&movie) else {
+            return Err(MovieError::InvalidMovie(movie));
+        };
+        let callbacks = std::mem::take(&mut entry.callbacks.borrow_mut().pending);
+        Ok(callbacks)
+    }
+
+    /// Resizes a loaded movie's viewport and (in wgpu mode) its backing texture target.
+    pub fn resize(
+        &mut self,
+        movie: MovieHandle,
+        width: u32,
+        height: u32,
+    ) -> Result<(), MovieError> {
+        if width == 0 || height == 0 {
+            return Err(MovieError::InvalidArgument {
+                operation: "RuffleMoviePlayer::resize",
+                reason: "viewport dimensions must be non-zero".to_string(),
+            });
+        }
+        if let RenderMode::Wgpu { ref descriptors } = self.mode {
+            let max_dim = descriptors.limits.max_texture_dimension_2d;
+            if width > max_dim || height > max_dim {
+                return Err(MovieError::InvalidArgument {
+                    operation: "RuffleMoviePlayer::resize",
+                    reason: format!(
+                        "viewport size {width}x{height} exceeds max texture dimension {max_dim}"
+                    ),
+                });
+            }
+        }
+        let Some(entry) = self.movies.get_mut(&movie) else {
+            return Err(MovieError::InvalidMovie(movie));
+        };
+        if entry.viewport_size == (width, height) {
+            return Ok(());
+        }
+        let mut guard = entry.player.lock().map_err(|_| {
+            MovieError::Backend("Ruffle player lock poisoned".to_string())
+        })?;
+        guard.set_viewport_dimensions(ViewportDimensions {
+            width,
+            height,
+            scale_factor: 1.0,
+        });
+        entry.viewport_size = (width, height);
+        Ok(())
+    }
+
+    /// Resizes the default viewport and every currently loaded movie (write-free preflight before
+    /// mutating any movie or the stored default size).
+    pub fn resize_all(&mut self, width: u32, height: u32) -> Result<(), MovieError> {
+        if width == 0 || height == 0 {
+            return Err(MovieError::InvalidArgument {
+                operation: "RuffleMoviePlayer::resize_all",
+                reason: "viewport dimensions must be non-zero".to_string(),
+            });
+        }
+        if let RenderMode::Wgpu { ref descriptors } = self.mode {
+            let max_dim = descriptors.limits.max_texture_dimension_2d;
+            if width > max_dim || height > max_dim {
+                return Err(MovieError::InvalidArgument {
+                    operation: "RuffleMoviePlayer::resize_all",
+                    reason: format!(
+                        "viewport size {width}x{height} exceeds max texture dimension {max_dim}"
+                    ),
+                });
+            }
+        }
+        let handles = self.active_handles();
+        for handle in handles {
+            self.resize(handle, width, height)?;
+        }
+        self.default_viewport = (width, height);
+        Ok(())
+    }
+
+    /// Renders `movie` into its offscreen `Rgba8Unorm` `wgpu::Texture` and returns a handle to that
+    /// texture ready to composite over the 3D scene via [`UiCompositor`].
+    ///
+    /// Fails cleanly on an unloaded handle or when the player was created in headless mode.
+    pub fn render_to_texture(&mut self, movie: MovieHandle) -> Result<wgpu::Texture, MovieError> {
+        let Some(entry) = self.movies.get(&movie) else {
+            return Err(MovieError::InvalidMovie(movie));
+        };
+        if !self.is_wgpu() {
+            return Err(MovieError::Backend(
+                "render_to_texture requires a wgpu backend; player is headless".to_string(),
+            ));
+        }
+        let mut guard = entry.player.lock().map_err(|_| {
+            MovieError::Backend("Ruffle player lock poisoned".to_string())
+        })?;
+        guard.render();
+        let backend = <dyn Any>::downcast_ref::<WgpuRenderBackend<GpuTextureTarget>>(
+            guard.renderer(),
+        )
+        .ok_or_else(|| {
+            MovieError::Backend("unexpected renderer backend inside wgpu movie".to_string())
+        })?;
+        Ok(backend.target().texture())
+    }
+
+    /// Returns a [`wgpu::TextureView`] of `movie`'s rendered offscreen texture (after rendering it).
+    pub fn render_to_texture_view(
+        &mut self,
+        movie: MovieHandle,
+    ) -> Result<wgpu::TextureView, MovieError> {
+        let texture = self.render_to_texture(movie)?;
+        Ok(texture.create_view(&wgpu::TextureViewDescriptor::default()))
+    }
+
+    fn call_bridge(
+        entry: &LoadedMovie,
+        op: &str,
+        segments: Vec<String>,
+        arg: ExternalValue,
+    ) -> Result<AsValue, MovieError> {
+        if !entry.callbacks.borrow().bridge_ready {
+            return Ok(AsValue::Undefined);
+        }
+        let seg_list = ExternalValue::List(
+            segments
+                .into_iter()
+                .map(ExternalValue::String)
+                .collect(),
+        );
+        let mut guard = entry.player.lock().map_err(|_| {
+            MovieError::Backend("Ruffle player lock poisoned".to_string())
+        })?;
+        let raw = guard.call_internal_interface(
+            BRIDGE_CALLBACK_NAME,
+            [ExternalValue::String(op.to_string()), seg_list, arg],
+        );
+        Ok(external_to_as_value(raw, 0))
+    }
+}
+
+impl MoviePlayer for RuffleMoviePlayer {
+    fn load(&mut self, descriptor: &MovieDescriptor) -> Result<MovieHandle, MovieError> {
+        // Write-free preflight: validate descriptor and SWF/GFX bytes before allocating or inserting.
+        descriptor.validate()?;
+        let normalized = normalize_swf_bytes(&descriptor.bytes)?;
+
+        let url = format!(
+            "file:///{}",
+            descriptor.path.replace('\\', "/").trim_start_matches('/')
+        );
+        let swf_movie = SwfMovieData::from_data(&normalized.bytes, url, None, None).map_err(
+            |e| MovieError::Backend(format!("Ruffle refused normalized SWF: {e}")),
+        )?;
+
+        let (vp_w, vp_h) = self.default_viewport;
+        let callback_state = Rc::new(RefCell::new(MovieCallbackState::default()));
+
+        let mut builder = PlayerBuilder::new()
+            .with_movie(swf_movie)
+            .with_locale(DeterministicLocaleBackend::default())
+            .with_load_behavior(LoadBehavior::Blocking)
+            .with_autoplay(true)
+            .with_viewport_dimensions(vp_w, vp_h, 1.0)
+            .with_external_interface(Box::new(HostExternalInterface {
+                state: Rc::clone(&callback_state),
+            }))
+            .with_fs_commands(Box::new(HostFsCommand {
+                state: Rc::clone(&callback_state),
+            }));
+
+        builder = match &self.mode {
+            RenderMode::Headless => builder.with_renderer(NullRenderer::new(ViewportDimensions {
+                width: vp_w,
+                height: vp_h,
+                scale_factor: 1.0,
+            })),
+            RenderMode::Wgpu { descriptors } => {
+                let target = GpuTextureTarget::new(&descriptors.device, (vp_w, vp_h))?;
+                let backend =
+                    WgpuRenderBackend::new(Arc::clone(descriptors), target).map_err(|e| {
+                        MovieError::Backend(format!("failed to create wgpu Ruffle backend: {e}"))
+                    })?;
+                builder.with_renderer(backend)
+            }
+        };
+
+        let player = builder.build();
+        {
+            let mut guard = player.lock().map_err(|_| {
+                MovieError::Backend("Ruffle player lock poisoned".to_string())
+            })?;
+            guard.set_window_mode("transparent");
+            guard.preload(&mut ExecutionLimit::none());
+            // Step frame 1 immediately so the injected AVM1 bridge registers and initial frame
+            // variables/functions become visible right after load().
+            guard.run_frame();
+            guard.set_is_playing(!descriptor.start_paused);
+        }
+
+        let handle = MovieHandle::new(self.next_id);
+        self.next_id = self.next_id.checked_add(1).ok_or_else(|| {
+            MovieError::Backend("MovieHandle counter exhausted".to_string())
+        })?;
+        self.movies.insert(
+            handle,
+            LoadedMovie {
+                path: descriptor.path.clone(),
+                player,
+                callbacks: callback_state,
+                paused: descriptor.start_paused,
+                frame_rate: normalized.frame_rate,
+                frame_accumulator_secs: 0.0,
+                frames_stepped: 1,
+                viewport_size: (vp_w, vp_h),
+            },
+        );
+        Ok(handle)
+    }
+
+    fn close(&mut self, movie: MovieHandle, unload: bool) -> Result<(), MovieError> {
+        if !self.movies.contains_key(&movie) {
+            return Err(MovieError::InvalidMovie(movie));
+        }
+        if unload {
+            self.movies.remove(&movie);
+        } else if let Some(entry) = self.movies.get_mut(&movie) {
+            let mut guard = entry.player.lock().map_err(|_| {
+                MovieError::Backend("Ruffle player lock poisoned".to_string())
+            })?;
+            guard.set_is_playing(false);
+            entry.paused = true;
+        }
+        Ok(())
+    }
+
+    fn set_paused(&mut self, movie: MovieHandle, paused: bool) -> Result<(), MovieError> {
+        let Some(entry) = self.movies.get_mut(&movie) else {
+            return Err(MovieError::InvalidMovie(movie));
+        };
+        let mut guard = entry.player.lock().map_err(|_| {
+            MovieError::Backend("Ruffle player lock poisoned".to_string())
+        })?;
+        guard.set_is_playing(!paused);
+        entry.paused = paused;
+        Ok(())
+    }
+
+    fn is_loaded(&self, movie: MovieHandle) -> bool {
+        self.movies.contains_key(&movie)
+    }
+
+    fn get_variable(&mut self, movie: MovieHandle, path: &str) -> Result<AsValue, MovieError> {
+        let segments = parse_dotted_path(path, "RuffleMoviePlayer::get_variable")?;
+        let Some(entry) = self.movies.get(&movie) else {
+            return Err(MovieError::InvalidMovie(movie));
+        };
+        Self::call_bridge(entry, "get", segments, ExternalValue::Undefined)
+    }
+
+    fn set_variable(
+        &mut self,
+        movie: MovieHandle,
+        path: &str,
+        value: AsValue,
+    ) -> Result<(), MovieError> {
+        let segments = parse_dotted_path(path, "RuffleMoviePlayer::set_variable")?;
+        let ext_val = as_value_to_external(&value, "RuffleMoviePlayer::set_variable", 0)?;
+        let Some(entry) = self.movies.get(&movie) else {
+            return Err(MovieError::InvalidMovie(movie));
+        };
+        let _ = Self::call_bridge(entry, "set", segments, ext_val)?;
+        Ok(())
+    }
+
+    fn invoke(
+        &mut self,
+        movie: MovieHandle,
+        method: &str,
+        args: &[AsValue],
+    ) -> Result<AsValue, MovieError> {
+        let segments = parse_dotted_path(method, "RuffleMoviePlayer::invoke")?;
+        let mut ext_args = Vec::with_capacity(args.len());
+        for arg in args {
+            ext_args.push(as_value_to_external(arg, "RuffleMoviePlayer::invoke", 0)?);
+        }
+        let Some(entry) = self.movies.get(&movie) else {
+            return Err(MovieError::InvalidMovie(movie));
+        };
+        Self::call_bridge(entry, "invoke", segments, ExternalValue::List(ext_args))
+    }
+
+    fn advance(
+        &mut self,
+        movie: MovieHandle,
+        delta_seconds: f32,
+    ) -> Result<AdvanceReport, MovieError> {
+        if !delta_seconds.is_finite() || delta_seconds < 0.0 {
+            return Err(MovieError::InvalidArgument {
+                operation: "RuffleMoviePlayer::advance",
+                reason: "delta_seconds must be finite and non-negative".to_string(),
+            });
+        }
+        let Some(entry) = self.movies.get_mut(&movie) else {
+            return Err(MovieError::InvalidMovie(movie));
+        };
+
+        if !entry.paused && delta_seconds > 0.0 {
+            let dt = f64::from(delta_seconds);
+            let frame_duration = 1.0 / entry.frame_rate;
+            entry.frame_accumulator_secs += dt;
+
+            let mut guard = entry.player.lock().map_err(|_| {
+                MovieError::Backend("Ruffle player lock poisoned".to_string())
+            })?;
+
+            let mut steps = 0u32;
+            while steps < MAX_FRAMES_PER_ADVANCE && entry.frame_accumulator_secs >= frame_duration {
+                guard.run_frame();
+                entry.frame_accumulator_secs -= frame_duration;
+                entry.frames_stepped = entry.frames_stepped.saturating_add(1);
+                steps += 1;
+            }
+            if entry.frame_accumulator_secs >= frame_duration {
+                // Drop excess accumulator after a stall instead of fast-forwarding unboundedly.
+                entry.frame_accumulator_secs = 0.0;
+            }
+            guard.update_timers(FloatDuration::from_secs(dt));
+        }
+
+        let callbacks = std::mem::take(&mut entry.callbacks.borrow_mut().pending);
+        Ok(AdvanceReport::new(callbacks))
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ WGSL UI compositor
+
+const COMPOSITOR_SHADER: &str = r#"
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@group(0) @binding(0) var ui_texture: texture_2d<f32>;
+@group(0) @binding(1) var ui_sampler: sampler;
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOut {
+    // Fullscreen triangle covering clip space [-1, 1] x [-1, 1] with top-left UV (0, 0).
+    let x = f32((idx << 1u) & 2u);
+    let y = f32(idx & 2u);
+    var out: VertexOut;
+    out.position = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    out.uv = vec2<f32>(x, y);
+    return out;
+}
+
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+@fragment
+fn fs_srgb_target(in: VertexOut) -> @location(0) vec4<f32> {
+    // Ruffle renders sRGB-encoded premultiplied RGBA into Rgba8Unorm.
+    return textureSample(ui_texture, ui_sampler, in.uv);
+}
+
+@fragment
+fn fs_linear_target(in: VertexOut) -> @location(0) vec4<f32> {
+    // Target is sRGB (hardware encodes linear -> sRGB on write). Unpremultiply sRGB, convert to
+    // linear, then re-premultiply for PREMULTIPLIED_ALPHA_BLENDING.
+    let tex = textureSample(ui_texture, ui_sampler, in.uv);
+    if (tex.a <= 0.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let straight = clamp(tex.rgb / tex.a, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lin = vec3<f32>(
+        srgb_channel_to_linear(straight.r),
+        srgb_channel_to_linear(straight.g),
+        srgb_channel_to_linear(straight.b),
+    );
+    return vec4<f32>(lin * tex.a, tex.a);
+}
+"#;
+
+/// Fullscreen premultiplied-alpha compositor for blitting Ruffle UI movie textures over `ow-host`'s
+/// 3D scene target in a single render pass (`LoadOp::Load`, no depth attachment).
+pub struct UiCompositor {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    target_format: wgpu::TextureFormat,
+}
+
+impl UiCompositor {
+    /// Builds the compositor pipeline targeting `target_format` (handles both sRGB and non-sRGB targets).
+    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ow-host ui compositor shader"),
+            source: wgpu::ShaderSource::Wgsl(COMPOSITOR_SHADER.into()),
+        });
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ow-host ui compositor layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ow-host ui compositor pipeline layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let fragment_entry = if target_format.is_srgb() {
+            "fs_linear_target"
+        } else {
+            "fs_srgb_target"
+        };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ow-host ui compositor"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some(fragment_entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ow-host ui compositor sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        Self {
+            pipeline,
+            bind_group_layout,
+            sampler,
+            target_format,
+        }
+    }
+
+    /// Surface/target texture format this compositor was compiled for.
+    pub fn target_format(&self) -> wgpu::TextureFormat {
+        self.target_format
+    }
+
+    /// Creates a reusable bind group for one movie texture view.
+    pub fn create_bind_group(
+        &self,
+        device: &wgpu::Device,
+        movie_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ow-host ui movie bind group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(movie_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+
+    /// Composites a pre-built movie bind group over `target`, keeping existing scene pixels.
+    pub fn encode_bind_group(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        bind_group: &wgpu::BindGroup,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ow-host ui composite"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// One-call convenience helper: composites `movie_view` over `target` with premultiplied alpha.
+    pub fn encode(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        movie_view: &wgpu::TextureView,
+    ) {
+        let bind_group = self.create_bind_group(device, movie_view);
+        self.encode_bind_group(encoder, target, &bind_group);
+    }
+
+    /// Composites several active movie layers over `target` in slice order (back to front) inside one
+    /// render pass. No-op when `movie_views` is empty.
+    pub fn encode_many(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        movie_views: &[&wgpu::TextureView],
+    ) {
+        if movie_views.is_empty() {
+            return;
+        }
+        let groups: Vec<wgpu::BindGroup> = movie_views
+            .iter()
+            .map(|view| self.create_bind_group(device, view))
+            .collect();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ow-host ui composite layers"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        for group in &groups {
+            pass.set_bind_group(0, group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
