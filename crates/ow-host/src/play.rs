@@ -645,11 +645,11 @@ impl PlayWorld {
             .unwrap_or(WeaponFamily::Pistol)
     }
 
-    fn sync_active_slot_ammo(&mut self, in_clip: Option<i32>) {
+    fn sync_active_slot_ammo(&mut self, in_clip: Option<i32>, total_ammo: Option<i32>) {
         if let (Some(loadout), Some(cur)) = (self.loadout.as_mut(), in_clip)
             && let Some(slot) = loadout.active_slot_mut()
         {
-            slot.gun.sync_ammo_in_clip(cur);
+            slot.gun.sync_ammo(cur, total_ammo);
         }
     }
 
@@ -999,7 +999,12 @@ impl Simulation for PlayWorld {
                     .as_ref()
                     .and_then(|h| h.ammo_in_clip)
                     .or_else(|| self.gun.ammo().map(|a| a.in_clip));
-                self.sync_active_slot_ammo(cur_in_clip);
+                let cur_total_ammo = self
+                    .last_hud
+                    .as_ref()
+                    .and_then(|h| h.ammo_total)
+                    .or_else(|| self.gun.ammo().and_then(|a| a.total_ammo));
+                self.sync_active_slot_ammo(cur_in_clip, cur_total_ammo);
                 let switched = if let Some(loadout) = self.loadout.as_mut() {
                     if let Some(k) = actions.slot_select {
                         loadout.select_key(k)
@@ -1114,7 +1119,7 @@ impl Simulation for PlayWorld {
                     self.stats.borrow_mut().gameplay_stops.extend(reply.diagnostics);
                 }
                 let mut hud = reply.hud;
-                self.sync_active_slot_ammo(hud.ammo_in_clip);
+                self.sync_active_slot_ammo(hud.ammo_in_clip, hud.ammo_total);
                 if self.loadout.is_some() {
                     self.weapon_feel.set_reload_progress(reply.reload_progress);
                     let mut host_pl_cast = false;
@@ -1165,6 +1170,7 @@ impl Simulation for PlayWorld {
                 if actions.reload && self.gun.begin_reload() {
                     frame_arms_action = Some(ArmsAction::Reload);
                 }
+                let was_reloading = self.gun.is_reloading();
                 if self.loadout.is_some() {
                     if let Some(combat_shot) = self.gun.step_combat(
                         &self.world,
@@ -1225,7 +1231,13 @@ impl Simulation for PlayWorld {
                     frame_arms_action = Some(ArmsAction::Fire);
                     self.record_shot(shot, None);
                 }
-                self.sync_active_slot_ammo(self.gun.ammo().map(|a| a.in_clip));
+                if !was_reloading && self.gun.is_reloading() {
+                    frame_arms_action.get_or_insert(ArmsAction::Reload);
+                }
+                self.sync_active_slot_ammo(
+                    self.gun.ammo().map(|a| a.in_clip),
+                    self.gun.ammo().and_then(|a| a.total_ammo),
+                );
                 if self.loadout.is_some() {
                     let rel = self.gun.reload_state().map(|r| {
                         if r.duration > 0.0 && r.elapsed.is_finite() {
