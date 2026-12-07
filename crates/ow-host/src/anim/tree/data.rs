@@ -226,6 +226,11 @@ impl TreeDef {
         }
     }
 
+    /// Empty placeholder tree (used when arms are driven procedurally without UModel `.psa` clips).
+    pub fn empty(path: impl Into<String>) -> Self {
+        TreeDef::new(path, 0, OrderedMap::new())
+    }
+
     /// Finds the first `Kind::Slot` or `Kind::SpecialMove` node matching `name` (by `NodeName` or export path tail),
     /// in deterministic export-index order.
     pub fn find_slot_node(&self, name: &str) -> Option<(NodeId, &Node)> {

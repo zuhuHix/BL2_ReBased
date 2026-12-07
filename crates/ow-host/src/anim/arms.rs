@@ -43,7 +43,7 @@ use ow_core::NotYet;
 use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
 
-use super::gpu::{SkinnedMesh, bind_normals};
+use super::gpu::{SkinnedMaterialInput, SkinnedMesh, bind_normals, bone_world_affine};
 use super::math::rigid_inverse;
 use super::pose::{Pose, Skeleton};
 use super::skin::skin_matrices;
@@ -53,8 +53,10 @@ use super::tree::{
     ClipLibrary, Driver, Ending, EvalError, Inputs, Play, TreeDef, Unsupported, load_tree,
 };
 use crate::frame::{Affine, Mat4, Placement, ToEngine};
+use crate::loadout::WeaponFamily;
 use crate::render::Lighting;
 use crate::sim::ViewPose;
+use crate::viewmodel::{WEAPON_ATTACH_BONES, evaluate_procedural_arms_pose, feel_local_affine};
 
 const ACTION_RECORD: &str = "docs/decisions/2026-11/2026-11-16-56";
 
@@ -327,6 +329,13 @@ pub struct Arms {
     active_slot: Option<String>,
     active_clip: Option<String>,
     state: Option<DriverState>,
+    /// True when loaded natively from `.upk` without UModel `.psa` clips, driven by
+    /// `crate::viewmodel::evaluate_procedural_arms_pose` (**UNVERIFIED** host approximation).
+    procedural: bool,
+    proc_time: f64,
+    proc_action_elapsed: f64,
+    proc_action_duration: f64,
+    weapon_family: WeaponFamily,
 }
 
 /// Loads the arms from UModel exports under `roots` and the hands tree and AnimSet tags from `defs` (the store the
@@ -380,10 +389,67 @@ impl Arms {
             active_slot: None,
             active_clip: None,
             state: None,
+            procedural: false,
+            proc_time: 0.0,
+            proc_action_elapsed: 0.0,
+            proc_action_duration: 0.0,
+            weapon_family: WeaponFamily::Pistol,
         };
         // Check the tree evaluates at once, so a broken set-up fails at load and not on the first frame.
         arms.advance(0.0)?;
         Ok(arms)
+    }
+
+    /// Builds [`Arms`] from a natively decoded `.upk` skeletal mesh driven by clean-room procedural 2-bone IK posing
+    /// (`crate::viewmodel::evaluate_procedural_arms_pose`, **UNVERIFIED** host approximation used when no UModel
+    /// `.psa` clips are supplied via `--arms`).
+    pub fn from_native_procedural(
+        mesh: SkeletalMesh,
+        skeleton: Skeleton,
+        tree: TreeDef,
+        clips: ClipLibrary,
+        normals: Vec<[f32; 3]>,
+        camera_bone: usize,
+    ) -> Result<Arms, String> {
+        if camera_bone >= skeleton.bone_count() {
+            return Err(format!(
+                "camera bone index {camera_bone} out of range for {} bones",
+                skeleton.bone_count()
+            ));
+        }
+        if normals.len() != mesh.vertices.len() {
+            return Err("not one bind normal per vertex".into());
+        }
+        let mut arms = Arms {
+            mesh,
+            skeleton,
+            tree,
+            clips,
+            normals,
+            camera_bone,
+            actions: ArmsActionMap::default(),
+            active_action: ArmsAction::Idle,
+            active_slot: None,
+            active_clip: None,
+            state: None,
+            procedural: true,
+            proc_time: 0.0,
+            proc_action_elapsed: 0.0,
+            proc_action_duration: 0.0,
+            weapon_family: WeaponFamily::Pistol,
+        };
+        arms.advance(0.0)?;
+        Ok(arms)
+    }
+
+    /// Whether these arms use clean-room procedural posing (zero-flag native `.upk` load) rather than `.psa` clips.
+    pub fn is_procedural(&self) -> bool {
+        self.procedural
+    }
+
+    /// Sets the active weapon family so procedural two-handed grip stances match the held gun (**UNVERIFIED**).
+    pub fn set_weapon_family(&mut self, family: WeaponFamily) {
+        self.weapon_family = family;
     }
 
     /// The current action-to-slot/clip mapping.
@@ -423,6 +489,19 @@ impl Arms {
         &mut self,
         action: ArmsAction,
     ) -> Result<ActiveArmsAction, ArmsActionError> {
+        if self.procedural {
+            self.active_action = action;
+            self.proc_action_elapsed = 0.0;
+            self.proc_action_duration = match action {
+                ArmsAction::Idle => 0.0,
+                ArmsAction::Fire => 0.14,
+                ArmsAction::Reload => 1.25,
+                ArmsAction::PhaselockCast => 0.55,
+            };
+            self.active_slot = (action != ArmsAction::Idle).then(|| "procedural".to_string());
+            self.active_clip = (action != ArmsAction::Idle).then(|| action.label().to_string());
+            return Ok(self.active_action());
+        }
         if action == ArmsAction::Idle {
             if let Some(prev_slot) = self.active_slot.take() {
                 if let Some(saved) = self.state.take() {
@@ -561,6 +640,33 @@ impl Arms {
         if !step.is_finite() || step < 0.0 {
             return Err(EvalError::BadStep.to_string());
         }
+        if self.procedural {
+            let dt = f64::from(steps) * step;
+            self.proc_time += dt;
+            if self.active_action != ArmsAction::Idle {
+                self.proc_action_elapsed += dt;
+                if self.proc_action_elapsed >= self.proc_action_duration {
+                    self.active_action = ArmsAction::Idle;
+                    self.active_slot = None;
+                    self.active_clip = None;
+                    self.proc_action_elapsed = 0.0;
+                    self.proc_action_duration = 0.0;
+                }
+            }
+            let progress = if self.proc_action_duration > 0.0 {
+                (self.proc_action_elapsed / self.proc_action_duration).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            return evaluate_procedural_arms_pose(
+                &self.skeleton,
+                self.camera_bone,
+                self.proc_time,
+                self.active_action,
+                progress,
+                self.weapon_family,
+            );
+        }
         let saved = self.state.take();
         let mut d = match saved.clone() {
             Some(s) => Driver::resume(
@@ -639,6 +745,13 @@ impl Arms {
 /// simulation's clock.
 pub struct ArmsLayer {
     arms: Arms,
+    /// Optional per-section textured/normal-mapped materials uploaded when `attach_with_queue` is called.
+    materials: Vec<SkinnedMaterialInput>,
+    /// Camera-space weapon/arms feel offset `(pos_uu, [pitch, yaw, roll]_rad)` from `WeaponFeel::local_offset()`.
+    feel_offset: ([f32; 3], [f32; 3]),
+    /// Last evaluated pose and world placement, retained for rigid bone attachment (`weapon_attachment`).
+    last_pose: Option<Pose>,
+    last_placement: Option<Affine>,
     /// The palette of the last frame, its allocation reused.
     palette: Vec<Mat4>,
     gpu: Option<SkinnedMesh>,
@@ -654,6 +767,10 @@ impl ArmsLayer {
     pub fn new(arms: Arms) -> ArmsLayer {
         ArmsLayer {
             arms,
+            materials: Vec::new(),
+            feel_offset: ([0.0; 3], [0.0; 3]),
+            last_pose: None,
+            last_placement: None,
             palette: Vec::new(),
             gpu: None,
             view: None,
@@ -661,6 +778,42 @@ impl ArmsLayer {
             drawn_at: Duration::ZERO,
             carry: 0.0,
         }
+    }
+
+    /// Attaches resolved per-section textured materials (diffuse + normal maps) for `attach_with_queue`.
+    pub fn with_materials(mut self, materials: Vec<SkinnedMaterialInput>) -> Self {
+        self.materials = materials;
+        self
+    }
+
+    /// Sets the active camera-space feel offset `(pos_uu, [pitch, yaw, roll]_rad)` applied to both the arms and the
+    /// attached weapon bone (**UNVERIFIED** host approximation).
+    pub fn set_feel_offset(&mut self, offset: ([f32; 3], [f32; 3])) {
+        self.feel_offset = offset;
+    }
+
+    /// Updates the held weapon family for procedural arm grip stances.
+    pub fn set_weapon_family(&mut self, family: WeaponFamily) {
+        self.arms.set_weapon_family(family);
+    }
+
+    /// Shared first-person reverse-Z depth texture view produced by the most recent arms draw, for drawing an
+    /// attached 3D weapon via [`SkinnedMesh::draw_into_depth`].
+    pub fn depth_texture_view(&self) -> Option<&wgpu::TextureView> {
+        self.gpu.as_ref().and_then(SkinnedMesh::depth_texture_view)
+    }
+
+    /// World-space [`Affine`] of Maya's weapon attachment bone (`R_Weapon_Bone`, `Weapon`, or `R_Hand`) from the
+    /// most recent [`ArmsLayer::encode`] call.
+    pub fn weapon_attachment(&self) -> Option<Affine> {
+        let pose = self.last_pose.as_ref()?;
+        let placement = self.last_placement.as_ref()?;
+        for bone in WEAPON_ATTACH_BONES {
+            if let Some(world) = bone_world_affine(&self.arms.skeleton, pose, placement, bone) {
+                return Some(world);
+            }
+        }
+        None
     }
 
     /// The underlying arms state.
@@ -711,6 +864,28 @@ impl ArmsLayer {
         Ok(())
     }
 
+    /// Uploads Maya's arms mesh using per-section textures/normal maps when [`ArmsLayer::with_materials`] was
+    /// supplied, falling back to [`ArmsLayer::attach`] otherwise.
+    pub fn attach_with_queue(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+    ) -> Result<(), String> {
+        if self.materials.is_empty() {
+            return self.attach(device, format);
+        }
+        self.gpu = Some(SkinnedMesh::new_textured(
+            device,
+            queue,
+            format,
+            &self.arms.mesh,
+            Some(&self.arms.normals),
+            &self.materials,
+        )?);
+        Ok(())
+    }
+
     /// The snapshot's view and clock. A fly-camera view hides nothing: the arms follow whatever view is drawn.
     pub fn snapshot(&mut self, view: Option<ViewPose>, sim_time: Duration) {
         if view.is_some() {
@@ -748,13 +923,25 @@ impl ArmsLayer {
         let pose = self
             .arms
             .advance_steps(steps, crate::play::step_seconds())?;
-        let placement = self
+        let base_placement = self
             .arms
             .placement(&pose, &view)
             .ok_or("the arms' placement is not finite")?;
+        let placement = if self.feel_offset != ([0.0; 3], [0.0; 3])
+            && let Some(cam) = pose.model.get(self.arms.camera_bone)
+            && let Some(eye) = Placement::new(view.eye, view.rotation, 1.0, [1.0; 3]).affine()
+        {
+            let feel = feel_local_affine(self.feel_offset.0, self.feel_offset.1);
+            let shifted = rigid_inverse(cam).then(&feel).then(&eye);
+            if shifted.is_finite() { shifted } else { base_placement }
+        } else {
+            base_placement
+        };
         let view_proj = ArmsLayer::view_projection(&view, size)
             .ok_or("the arms' view matrices are not finite")?;
         self.arms.palette_into(&pose, &mut self.palette);
+        self.last_pose = Some(pose);
+        self.last_placement = Some(placement);
         let gpu = self.gpu.as_mut().ok_or("the arms are not attached")?;
         gpu.skin(queue, encoder, &self.palette, &placement.to_engine())?;
         gpu.draw(device, queue, encoder, target, size, &view_proj, lighting);

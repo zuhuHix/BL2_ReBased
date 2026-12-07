@@ -55,7 +55,7 @@ use ow_package::props::{self, PropValue};
 use ow_package::schema::SchemaTyper;
 
 use crate::sim::PhaselockHudState;
-use crate::weapon::{DEFAULT_RELOAD_COMPLETE_PERCENT, Gun, WeaponStats, evaluate as evaluate_weapon};
+use crate::weapon::{DEFAULT_RELOAD_COMPLETE_PERCENT, Gun, WeaponEvaluator, WeaponStats};
 
 #[cfg(test)]
 mod tests;
@@ -997,15 +997,17 @@ fn stats_from_attributes(data: &RollData, recipe: &WeaponRecipe, level: i64) -> 
     Some(ws)
 }
 
-/// Evaluates `spec` via [`crate::weapon::evaluate`] first, falling back to [`stats_from_attributes`] when full VM
+/// Evaluates `spec` via the shared [`WeaponEvaluator`] first, falling back to [`stats_from_attributes`] when full VM
 /// class reflection is unavailable (e.g. minimal/synthetic package sets).
 fn evaluate_with_fallback(
-    cooked: &Path,
+    evaluator: &mut Option<WeaponEvaluator>,
     spec: &WeaponSpec,
     data: Option<&RollData>,
     recipe: Option<&WeaponRecipe>,
 ) -> Option<WeaponStats> {
-    if let Ok(mut ws) = evaluate_weapon(cooked, spec) {
+    if let Some(eval) = evaluator.as_mut()
+        && let Ok(mut ws) = eval.evaluate(spec)
+    {
         // Fill any missing magazine/reload metadata from offline weapon_attributes if available.
         if (ws.clip_size.is_none() || ws.reload_time.is_none())
             && let (Some(d), Some(r)) = (data, recipe)
@@ -1089,7 +1091,11 @@ fn weapon_balances_by_family(reg: &Registry) -> DetMap<WeaponFamily, Vec<String>
     merged
 }
 
-fn build_override_slot(cooked: &Path, spec: &WeaponSpec, data: Option<&RollData>) -> Option<LoadoutSlot> {
+fn build_override_slot(
+    evaluator: &mut Option<WeaponEvaluator>,
+    spec: &WeaponSpec,
+    data: Option<&RollData>,
+) -> Option<LoadoutSlot> {
     let recipe = {
         let mut r = WeaponRecipe::new(&spec.definition);
         if let Some(b) = &spec.balance {
@@ -1104,7 +1110,7 @@ fn build_override_slot(cooked: &Path, spec: &WeaponSpec, data: Option<&RollData>
         r = r.with_names(spec.prefix.as_deref(), spec.title.as_deref());
         r
     };
-    let stats = evaluate_with_fallback(cooked, spec, data, Some(&recipe))?;
+    let stats = evaluate_with_fallback(evaluator, spec, data, Some(&recipe))?;
     let family = WeaponFamily::infer_from_path(&spec.definition);
     let typed_parts = typed_parts_from_pairs(&spec.parts);
     let (display_name, manufacturer, rarity_name, gestalt) = match data {
@@ -1164,12 +1170,14 @@ pub fn roll_starter_loadout_with_report(
     let level_i32 = i32::try_from(config.level).unwrap_or(DEFAULT_LOADOUT_LEVEL as i32).clamp(1, 80);
 
     let roll_data = RollData::new(&census_input).ok();
+    // Share a single DefStore/Vm/World evaluator across all starter slots to avoid re-scanning cooked packages per slot.
+    let mut evaluator = WeaponEvaluator::open(&cooked).ok();
     let mut slots: Vec<LoadoutSlot> = Vec::with_capacity(max_slots);
     let mut used_families: DetSet<WeaponFamily> = DetSet::new();
 
     // Optional --weapon FILE override occupies slot 0.
     if let Some(override_spec) = weapon_override {
-        match build_override_slot(&cooked, override_spec, roll_data.as_ref()) {
+        match build_override_slot(&mut evaluator, override_spec, roll_data.as_ref()) {
             Some(slot) => {
                 used_families.insert(slot.weapon_type);
                 slots.push(slot);
@@ -1262,7 +1270,7 @@ pub fn roll_starter_loadout_with_report(
 
             let spec = weapon_spec_from_rolled(&rolled);
             let recipe = WeaponRecipe::from_rolled(&rolled);
-            let Some(stats) = evaluate_with_fallback(&cooked, &spec, Some(&data), Some(&recipe)) else {
+            let Some(stats) = evaluate_with_fallback(&mut evaluator, &spec, Some(&data), Some(&recipe)) else {
                 continue;
             };
 

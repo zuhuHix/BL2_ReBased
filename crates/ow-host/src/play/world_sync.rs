@@ -71,7 +71,7 @@ pub const PAWN_HIT_BRUSH_SENTINEL: u32 = u32::MAX;
 
 /// Per-fixed-tick request sent from `PlayWorld` to [`GameplayStep`] (strictly `Send`).
 #[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GameplayStepRequest {
     pub step: u64,
     pub dt: f32,
@@ -84,6 +84,9 @@ pub struct GameplayStepRequest {
     pub interact_pressed: bool,
     pub phaselock_pressed: bool,
     pub fly_active: bool,
+    /// Optional newly equipped weapon from Maya's 4-slot loadout (`PlayLoadout`) replacing `GameplayWorld::gun`
+    /// on slot switch (lane G4; UNVERIFIED).
+    pub swap_gun: Option<Gun>,
 }
 
 /// Per-fixed-tick reply returned from [`GameplayStep`] to `PlayWorld` (strictly `Send`).
@@ -98,6 +101,10 @@ pub struct GameplayStepReply {
     pub authoritative_teleport: Option<([f32; 3], Rotator)>,
     pub shot: Option<Shot>,
     pub shot_label: Option<String>,
+    /// Per-pellet `(end_point, optional_hit_normal)` for spawning 3D tracers and impact sparks (lane G4; UNVERIFIED).
+    pub pellet_impacts: Vec<([f32; 3], Option<[f32; 3]>)>,
+    /// Normalized reload progress (`0.0..=1.0`) while active, or `None` when not reloading (lane G4; UNVERIFIED).
+    pub reload_progress: Option<f32>,
     pub combat_hits: u64,
     pub combat_kills: u64,
     pub interact_used: bool,
@@ -119,6 +126,8 @@ impl Default for GameplayStepReply {
             authoritative_teleport: None,
             shot: None,
             shot_label: None,
+            pellet_impacts: Vec::new(),
+            reload_progress: None,
             combat_hits: 0,
             combat_kills: 0,
             interact_used: false,
@@ -802,8 +811,12 @@ impl GameplayWorld {
             }
         }
 
-        // 4. Weapon combat: resolve equipped weapon -> reload -> Gun::step_combat -> dispatch_combat_shot.
+        // 4. Weapon combat: optional loadout slot swap -> resolve equipped weapon -> reload -> Gun::step_combat -> dispatch_combat_shot.
         let mut arms_trigger: Option<ArmsAction> = None;
+        if let Some(new_gun) = &req.swap_gun {
+            self.gun = new_gun.clone();
+            self.weapon_override = true;
+        }
         if !self.weapon_override
             && let Some(pawn) = player_pawn
         {
@@ -826,6 +839,7 @@ impl GameplayWorld {
         let was_reloading = self.gun.is_reloading();
         let mut shot_out: Option<Shot> = None;
         let mut shot_label: Option<String> = None;
+        let mut pellet_impacts: Vec<([f32; 3], Option<[f32; 3]>)> = Vec::new();
         let mut combat_hits = 0u64;
         let mut combat_kills = 0u64;
 
@@ -841,11 +855,16 @@ impl GameplayWorld {
             req.step,
         ) {
             arms_trigger = Some(ArmsAction::Fire);
-            // Summarize the nearest hit across pellets for PlayStats / overlay impact marker.
+            // Summarize the nearest hit across pellets for PlayStats / overlay impact marker, and record every pellet
+            // endpoint/normal for 3D tracers & sparks.
             let mut best_hit: Option<(Option<ShotHit>, Option<String>, f64)> = None;
             for pellet in &combat_shot.pellets {
                 match &pellet.target {
                     Some(TraceTarget::Pawn(ph)) => {
+                        pellet_impacts.push((
+                            [ph.point[0] as f32, ph.point[1] as f32, ph.point[2] as f32],
+                            Some([ph.normal[0] as f32, ph.normal[1] as f32, ph.normal[2] as f32]),
+                        ));
                         if best_hit.as_ref().is_none_or(|b| ph.distance < b.2) {
                             let label = object_label(&self.world.vm, ph.pawn);
                             best_hit = Some((
@@ -861,11 +880,22 @@ impl GameplayWorld {
                         }
                     }
                     Some(TraceTarget::World(wh)) => {
+                        pellet_impacts.push((
+                            [wh.point[0] as f32, wh.point[1] as f32, wh.point[2] as f32],
+                            Some([wh.normal[0] as f32, wh.normal[1] as f32, wh.normal[2] as f32]),
+                        ));
                         if best_hit.as_ref().is_none_or(|b| wh.distance < b.2) {
                             best_hit = Some((Some(*wh), None, wh.distance));
                         }
                     }
-                    None => {}
+                    None => {
+                        let end = [
+                            (combat_shot.origin[0] + pellet.direction[0] * combat_shot.range) as f32,
+                            (combat_shot.origin[1] + pellet.direction[1] * combat_shot.range) as f32,
+                            (combat_shot.origin[2] + pellet.direction[2] * combat_shot.range) as f32,
+                        ];
+                        pellet_impacts.push((end, None));
+                    }
                 }
             }
             let (primary_hit, primary_label) = match best_hit {
@@ -1176,6 +1206,14 @@ impl GameplayWorld {
             None
         };
 
+        let reload_progress = self.gun.reload_state().map(|r| {
+            if r.duration > 0.0 && r.elapsed.is_finite() {
+                (r.elapsed / r.duration).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            }
+        });
+
         GameplayStepReply {
             world_frame: self.world_frame.clone(),
             pawn_snapshots,
@@ -1185,6 +1223,8 @@ impl GameplayWorld {
             authoritative_teleport,
             shot: shot_out,
             shot_label,
+            pellet_impacts,
+            reload_progress,
             combat_hits,
             combat_kills,
             interact_used,
@@ -1313,7 +1353,7 @@ impl GameplayStep for GameplayWorldLink {
         let sent = self
             .requests
             .as_ref()
-            .is_some_and(|tx| tx.send(LinkRequest::Step(*req)).is_ok());
+            .is_some_and(|tx| tx.send(LinkRequest::Step(req.clone())).is_ok());
         match sent.then(|| self.replies.recv().ok()).flatten() {
             Some(reply) => {
                 self.last = reply.clone();

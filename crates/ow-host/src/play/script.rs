@@ -30,6 +30,8 @@ pub struct SegmentActions {
     pub interact: bool,
     pub reload: bool,
     pub phaselock: bool,
+    /// Optional 1-based weapon slot switch (`1`..=`4`) on the segment's first tick (lane G4).
+    pub slot_select: Option<u8>,
 }
 
 impl SegmentActions {
@@ -38,11 +40,12 @@ impl SegmentActions {
             interact: false,
             reload: false,
             phaselock: false,
+            slot_select: None,
         }
     }
 
     pub const fn any(&self) -> bool {
-        self.interact || self.reload || self.phaselock
+        self.interact || self.reload || self.phaselock || self.slot_select.is_some()
     }
 }
 
@@ -80,8 +83,13 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
     if lower == "0" || lower == "wait" {
         return Ok((false, false, SegmentActions::none()));
     }
-    // Named word or comma-separated words (e.g. `interact`, `fire,reload`, `phaselock`).
-    if lower.contains(',') || matches!(lower.as_str(), "jump" | "fire" | "interact" | "reload" | "phaselock") {
+    // Named word or comma-separated words (e.g. `interact`, `fire,reload`, `phaselock`, `slot2`).
+    if lower.contains(',')
+        || matches!(
+            lower.as_str(),
+            "jump" | "fire" | "interact" | "reload" | "phaselock" | "slot1" | "slot2" | "slot3" | "slot4"
+        )
+    {
         let mut jump = false;
         let mut fire = false;
         let mut extra = SegmentActions::none();
@@ -93,9 +101,13 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 "e" | "interact" => extra.interact = true,
                 "r" | "reload" => extra.reload = true,
                 "p" | "phaselock" => extra.phaselock = true,
+                "slot1" => extra.slot_select = Some(1),
+                "slot2" => extra.slot_select = Some(2),
+                "slot3" => extra.slot_select = Some(3),
+                "slot4" => extra.slot_select = Some(4),
                 other => {
                     return Err(format!(
-                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, or wait)"
+                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, or wait)"
                     ));
                 }
             }
@@ -125,12 +137,51 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
     Ok((jump, fire, extra))
 }
 
-/// Parses a shorthand directive (`wait`, `interact`, `reload`, `phaselock`) if the line starts with one.
+/// Parses a shorthand directive (`wait`, `interact`, `reload`, `phaselock`, `fire`, `slot <1-4>`) if the line
+/// starts with one.
 fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, SegmentActions), String>> {
     let mut words = line.split_whitespace();
     let head = words.next()?.to_ascii_lowercase();
-    let (default_name, extra, requires_duration) = match head.as_str() {
-        "wait" => ("wait", SegmentActions::none(), true),
+    let bad = |what: &str| format!("script line {line_no}: {what}: {line:?}");
+    if head == "slot" {
+        let rest: Vec<&str> = words.collect();
+        let Some(slot_word) = rest.first() else {
+            return Some(Err(bad("slot requires a slot number 1..4")));
+        };
+        let Ok(slot_num) = slot_word.parse::<u8>() else {
+            return Some(Err(bad("slot number must be 1..4")));
+        };
+        if !(1..=4).contains(&slot_num) {
+            return Some(Err(bad("slot number must be 1..4")));
+        }
+        let (seconds, name_words) = if let Some(sec_word) = rest.get(1)
+            && let Ok(secs) = sec_word.parse::<f64>()
+        {
+            if !(secs.is_finite() && secs >= 0.0) {
+                return Some(Err(bad("seconds must be finite and >= 0")));
+            }
+            (secs, &rest[2..])
+        } else {
+            (step_seconds(), &rest[1..])
+        };
+        let name = if name_words.is_empty() {
+            format!("slot {slot_num}")
+        } else {
+            name_words.join(" ")
+        };
+        let mut seg = Segment::new("", seconds, 0.0, 0.0, false, 0);
+        seg.name = Cow::Owned(name);
+        return Some(Ok((
+            seg,
+            SegmentActions {
+                slot_select: Some(slot_num),
+                ..SegmentActions::none()
+            },
+        )));
+    }
+    let (default_name, extra, fire_flag, requires_duration, default_seconds) = match head.as_str() {
+        "wait" => ("wait", SegmentActions::none(), false, true, step_seconds()),
+        "fire" => ("fire", SegmentActions::none(), true, false, 0.10),
         "interact" => (
             "interact",
             SegmentActions {
@@ -138,6 +189,8 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
                 ..SegmentActions::none()
             },
             false,
+            false,
+            step_seconds(),
         ),
         "reload" => (
             "reload",
@@ -146,6 +199,8 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
                 ..SegmentActions::none()
             },
             false,
+            false,
+            step_seconds(),
         ),
         "phaselock" => (
             "phaselock",
@@ -154,11 +209,12 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
                 ..SegmentActions::none()
             },
             false,
+            false,
+            step_seconds(),
         ),
         _ => return None,
     };
 
-    let bad = |what: &str| format!("script line {line_no}: {what}: {line:?}");
     let rest: Vec<&str> = words.collect();
     let (seconds, name_words) = if requires_duration {
         let Some(first) = rest.first() else {
@@ -179,7 +235,7 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
         }
         (secs, &rest[1..])
     } else {
-        (step_seconds(), &rest[..])
+        (default_seconds, &rest[..])
     };
 
     let name = if name_words.is_empty() {
@@ -189,6 +245,7 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
     };
     let mut seg = Segment::new("", seconds, 0.0, 0.0, false, 0);
     seg.name = Cow::Owned(name);
+    seg.fire = fire_flag;
     Some(Ok((seg, extra)))
 }
 

@@ -173,6 +173,11 @@ impl Simulation for SliceGateSimulation {
             hud: Some(self.hud.clone()),
             ui: None,
             diagnostics: Vec::new(),
+            active_weapon_slot: None,
+            weapon_feel_offset: ([0.0; 3], [0.0; 3]),
+            shot_vfx: Vec::new(),
+            phaselock_orb: None,
+            loadout_hud: None,
         })
     }
 }
