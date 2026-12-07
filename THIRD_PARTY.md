@@ -174,9 +174,9 @@ decision before implementation.
   `%LOCALAPPDATA%/ruffle/video/`; it is Ruffle's, unused by this project.
 - Use: local execution only, as a timeboxed benchmark of running the game's
   converted HUD movie (maintainer approval 2026-09-26). Not a dependency, not
-  linked, not vendored. Ruffle is written in Rust, so the Rust host could embed
-  its crates (one of the Phase 0R benchmark questions, decision 2026-11-14-01);
-  that would make them a dependency and needs its own entry here first.
+  linked, not vendored. Since maintainer approval on 2026-12-07, `ow-host`
+  embeds Ruffle's crates natively (see "UI movie player crates: Ruffle" below);
+  the standalone desktop binary and web build here remain external tools only.
 - Web build `@ruffle-rs/ruffle` `0.7.0-nightly.2026.9.26` (MIT OR Apache-2.0,
   its `package.json`), unpacked under ignored `local/ui/run/ruffle/`. It is
   served locally to a browser by `tools/hud_overlay/serve.py` (maintainer
@@ -290,9 +290,9 @@ decision before implementation.
   (decision `docs/decisions/2026-11/2026-11-14-01-rust-replaces-the-ue5-host-engine-route-by-benchmark.md`). The
   toolchain is a build tool: nothing from it is vendored, and the workspace's binaries link only Rust's standard
   library.
-- **Crates:** the two engine crates in the next section, "Engine crates: wgpu and winit", and their transitive
-  closure, all in `ow-host` only. No other crate of the workspace has a third-party dependency. Each crate added
-  later needs an entry here before it lands (AGENTS.md rule 6).
+- **Crates:** the engine and UI runtime crates in the next two sections ("Engine crates: wgpu and winit" and "UI movie
+  player crates: Ruffle") and their transitive closure, all in `ow-host` only. No other crate of the workspace has a
+  third-party dependency. Each crate added later needs an entry here before it lands (AGENTS.md rule 6).
 - **Engine candidates for the Phase 0R benchmark:** Bevy, wgpu with winit, and optionally Fyrox. Their prototypes
   live under ignored `local/bench/`, outside the tree. The maintainer picked wgpu with winit on 2026-11-15; Bevy and
   Fyrox are not dependencies. Record: `docs/verification/ENGINE_BENCHMARK.md`.
@@ -304,7 +304,8 @@ The engine route is our own engine on wgpu + winit (decision
 entry in chat on 2026-11-16 for exactly these two direct dependencies, at the versions the Phase 0R benchmark built on
 Rust 1.96.0, and their transitive crates. The approval does not cover any other crate the benchmark prototype used
 (glam, bytemuck, pollster, serde, image, gltf, rapier3d, Ruffle): `ow-host` does without them (a std-only executor
-for wgpu's async calls, buffer bytes packed by hand, its own small matrix code), and each needs its own entry first.
+for wgpu's async calls, buffer bytes packed by hand, its own small matrix code), and each needs its own entry first
+(Ruffle was approved separately on 2026-12-07; see the next section).
 
 - **wgpu** 30.0.1, from crates.io (https://crates.io/crates/wgpu), upstream https://github.com/gfx-rs/wgpu. Licence
   MIT OR Apache-2.0: the published crate at 30.0.1 ships `LICENSE.MIT` ("Copyright (c) 2025 The gfx-rs developers")
@@ -336,6 +337,71 @@ for wgpu's async calls, buffer bytes packed by hand, its own small matrix code),
 - **How it is obtained:** cargo downloads the crates from crates.io at build time, checked against the checksums in
   `Cargo.lock`. Nothing is vendored: no crate source is in the repository, and no code from them is copied into it.
   The built `ow-host` links them statically; nothing is distributed by the project.
+
+## UI movie player crates: Ruffle (maintainer approval 2026-12-07)
+
+The maintainer approved embedding Ruffle natively on 2026-12-07 (Option B, lane `H5-RUFFLE-DEPS`) for exactly these
+three direct dependencies in `ow-host`, at the exact git commit the Phase 0R benchmark built on Rust 1.96.0
+(`docs/verification/ENGINE_BENCHMARK.md`), and their transitive closure. The approval does not cover any other direct
+third-party crate (`glam`, `bytemuck`, `pollster`, `serde`, `image`, `gltf`, `rapier3d`); although several of those
+appear inside Ruffle's transitive graph, none is a direct dependency of any workspace crate, and each still requires
+its own entry and approval before direct use.
+
+- **ruffle_core** 0.7.1, **ruffle_render** 0.7.1, **ruffle_render_wgpu** 0.7.1, from
+  https://github.com/ruffle-rs/ruffle at exact git rev `aa1deca6522ed748f22bfe1e5385ea33e133ecf1` (not published on
+  crates.io). Licence `MIT OR Apache-2.0`: upstream `LICENSE.md` at that commit ships the MIT License ("Copyright (c)
+  2018-2022 Ruffle LLC and Ruffle contributors") and Apache License 2.0, and each crate's Cargo
+  `license` field is `MIT OR Apache-2.0`. Upstream workspace edition is 2024; builds on the repository's pinned Rust
+  1.96.0 and shares `wgpu` 30.0.1 with `ow-host` without pulling a second copy of `wgpu`.
+- **Use:** `crates/ow-host` only, with default features (no optional features enabled): embedding Ruffle on `ow-host`'s
+  own `wgpu` device to implement `ow-ui`'s `MoviePlayer` trait for BL2's Scaleform UI movies.
+  `tests/crate_edges_test.py` allows these three crates only in `ow-host`'s `[dependencies]`, pinned to exact version
+  `=0.7.1` and exact git source `https://github.com/ruffle-rs/ruffle` at rev
+  `aa1deca6522ed748f22bfe1e5385ea33e133ecf1`, and refuses any other third-party crate in any crate and any `Cargo.lock`
+  package outside the approved engine and Ruffle closures.
+- **Build-time Java JDK requirement:** `ruffle_core`'s `build.rs` calls `build_playerglobal` -> `asc::run_asc`, which
+  spawns `java` from `PATH` (it does not read `JAVA_HOME` directly) with Ruffle's `tools/asc/asc.jar` to compile
+  Ruffle's built-in ActionScript 3 playerglobal definitions into Cargo's `OUT_DIR`. No JDK or JVM bytecode is linked
+  into or distributed with `ow-host`. Locally on Windows, the portable Temurin JDK 21 documented under "Ghidra and
+  Temurin JDK 21" above satisfies this when `%JAVA_HOME%\bin` is added to `PATH`. On GitHub Actions `windows-latest`,
+  the runner image ships pre-installed Temurin JDKs with a default `java` on `PATH` (matching Ruffle's own
+  `windows-2025` CI workflow, which runs without a `setup-java` step), so `.github/workflows/ci.yml` needed no change.
+- **Transitive closure** (`Cargo.lock` after the change, read with `cargo metadata --format-version 1 --locked` on
+  2026-12-07): 440 third-party packages total across the workspace (254 previously from `wgpu` + `winit`, plus 186
+  added by Ruffle; 0 existing locked packages changed or removed):
+  - 423 packages from the crates.io registry (`registry+https://github.com/rust-lang/crates.io-index`);
+  - 17 packages from git across four commit-pinned `github.com/ruffle-rs` repositories: 14 workspace crates from
+    `https://github.com/ruffle-rs/ruffle` rev `aa1deca6522ed748f22bfe1e5385ea33e133ecf1` (`asc`, `build_playerglobal`,
+    `flv-rs`, `naga-agal`, `naga-pixelbender`, `pixel_bender`, `ruffle_common`, `ruffle_core`, `ruffle_macros`,
+    `ruffle_render`, `ruffle_render_wgpu`, `ruffle_video`, `ruffle_wstr` 0.7.1 and `swf` 0.4.0, all `MIT OR
+    Apache-2.0`), plus 3 transitive git crates referenced by Ruffle's own manifests: `flash-lso` 0.7.0
+    (`https://github.com/ruffle-rs/rust-flash-lso` rev `11a0836a52c4aacbca96d8299bffd12f9715eec2`, `MIT`, pulled by
+    `ruffle_core`), `regress` 0.10.3 (`https://github.com/ruffle-rs/regras3` rev
+    `6d48179d6bd448f2cc66b76352c9f048dde968d1`, `MIT OR Apache-2.0`, pulled by `ruffle_core` and `ruffle_common`), and
+    `h263-rs-yuv` 0.1.0 (`https://github.com/ruffle-rs/h263-rs` rev `8215bc7a716f0aa7e0a9bbe97af76c97ac0bfb82`, `MIT OR
+    Apache-2.0`, pulled by `ruffle_render`).
+  - Of the 440 total third-party packages across all targets, 295 are compiled on Windows
+    (`cargo tree -p ow-host -e normal,build --locked`), 426 are reached across all targets
+    (`cargo tree -p ow-host --target all -e normal,build --locked`), and 14 are locked-only (not built with default
+    features on any target: `dispatch2`, 12 optional `objc2-*` crates, and `zlib-rs`).
+  - Licence expressions across all 440 third-party packages as each crate's Cargo `license` field states them (only
+    Ruffle's `LICENSE.md`, plus wgpu's and winit's licence files earlier, were read): `MIT OR Apache-2.0` 221, `MIT`
+    83, `Apache-2.0 OR MIT` 30, `MIT/Apache-2.0` 19, `Unicode-3.0` 18, `Apache-2.0` 10, `Zlib OR Apache-2.0 OR MIT` 10,
+    `Unlicense OR MIT` 8, `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` 6, `MIT OR Apache-2.0 OR Zlib` 6,
+    `Apache-2.0/MIT` 3, `Zlib` 3, `BSD-2-Clause OR Apache-2.0 OR MIT` 2, `BSD-3-Clause` 2, `BSD-3-Clause OR Apache-2.0`
+    2, `BSD-3-Clause OR MIT OR Apache-2.0` 2, `ISC` 2, `MIT OR Apache-2.0 OR LGPL-2.1-or-later` 2, `MIT OR Zlib OR
+    Apache-2.0` 2, `Unlicense/MIT` 2, `(Apache-2.0 OR MIT) AND BSD-3-Clause` 1, `(MIT OR Apache-2.0) AND Unicode-3.0`
+    1, `0BSD OR MIT OR Apache-2.0` 1, `Apache-2.0 / MIT` 1, `Apache-2.0 AND MIT` 1, `Apache-2.0 OR GPL-2.0-only` 1,
+    `BSD-2-Clause` 1. No crate is under a copyleft-only licence.
+- **Dual-licensed crates with a copyleft option:**
+  - `self_cell` 1.3.0 (`Apache-2.0 OR GPL-2.0-only`, pulled in by `fluent-bundle` -> `fluent-templates` ->
+    `ruffle_core`): the permissive `Apache-2.0` side is explicitly chosen.
+  - `r-efi` 5.3.0 and 6.0.0 (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`, UEFI target only, already present from
+    `wgpu`/`winit`): the permissive `MIT OR Apache-2.0` side is explicitly chosen.
+  - No other crate in the 440-package closure names GPL, LGPL, AGPL, MPL, or another copyleft licence.
+- **How it is obtained:** cargo fetches the pinned git repositories from GitHub and the registry crates from crates.io
+  at build time, checked against `Cargo.lock`. Nothing is vendored: no Ruffle source is in the repository, and no code
+  from it is copied into it. The built `ow-host` links them statically; nothing is distributed by the project.
 
 ## Tools CI installs for the tests (Node.js, numpy, Pillow)
 
