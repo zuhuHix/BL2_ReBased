@@ -12,7 +12,7 @@ Owned files only:
 - `crates/ow-host/src/vfx.rs` (NEW)
 - `crates/ow-host/src/vfx/tests.rs` (NEW)
 - `crates/ow-host/src/lib.rs` (`+1` line: `pub mod vfx;` right after `pub mod terrain_draw;`)
-- This decision file (`docs/decisions/2026-12/2026-12-07-NNN-play-textured-skinned-gpu-and-vfx.md`)
+- This decision file (`docs/decisions/2026-12/2026-12-07-17-play-textured-skinned-gpu-and-vfx.md`)
 
 No edits were made to `Cargo.toml`, `Cargo.lock`, `THIRD_PARTY.md`, `LICENSE`, `crates/ow-container/`, `crates/ow-package/`, `src/`, `ROADMAP.md`, or `.github/assets/BL2_ReEngine-logo-512.png`.
 
