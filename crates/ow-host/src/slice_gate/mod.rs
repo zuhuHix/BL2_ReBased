@@ -2,7 +2,7 @@
 //! [--past-errors] [--ui-swf <path>...]`, the playable host proof of the 14 vertical-slice links
 //! (`docs/verification/SLICE_GATE.md`, `docs/rust-port/SLICE_RUN_PLAN.md` Step 7) in `ParityMode::Off`.
 //!
-//! AI-assisted (Antigravity / Gemini 4 Neon). Decision `2026-12-07-NNN` (`host-slice-gate-14-links`).
+//! AI-assisted (Antigravity / Gemini 4 Neon). Decision `2026-12-07-12` (`host-slice-gate-14-links`).
 //!
 //! **Maintainer-approved fixture scope (2026-12-07, UNVERIFIED in the running game):**
 //! - Reuses headless `--slice-gate`'s labelled port-fixture fight-area spawn (`FIGHT_AREA`), fixed starting weapon
