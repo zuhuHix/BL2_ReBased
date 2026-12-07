@@ -81,7 +81,7 @@ fn engine(level_exported: bool) -> Vec<u8> {
     old.outer = mesh_actor_default;
     d.p.add_export_with(old);
     // Review r1 of PR #370: templates that break one part of the recorded layout each, and one with the allowed tail.
-    let mut template =
+    let template =
         |d: &mut Declarations, name: &str, word0: i32, name_at_4: &str, tail: &[i32]| {
             let named = d.p.name(name_at_4);
             let mut payload = ints(&[word0, named, 0, 0]);

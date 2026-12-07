@@ -33,6 +33,7 @@ fn engine_with(remote_named: bool) -> Vec<u8> {
         "NameProperty",
         "ByteProperty",
         "ObjectProperty",
+        "ClassProperty",
         "ArrayProperty",
         "StructProperty",
         "StrProperty",
@@ -1105,6 +1106,1039 @@ fn read_move_decodes_the_package_and_refuses_a_nan_key() {
 fn a_builder_error_comes_back_from_spawn() {
     let err = WorldLink::spawn(Box::new(|| Err("no store".to_string()))).unwrap_err();
     assert_eq!(err, "no store");
+}
+
+// ----------------------------------------------------------------------------------------- H-WORLD-TICK1 tests
+
+/// Builds a synthetic `Engine.upk` declaring the Matinee playback classes (`InterpData`, `InterpGroup`,
+/// `InterpGroupDirector`, `InterpTrackEvent`, `InterpTrackFloatProp`, full `SeqAct_Interp` flags, `SeqVarLink.LinkDesc`,
+/// `SeqOpOutputLink.bDisabled`, `Actor.Attached`, `Actor.RotationRate`, `Actor.bRotateToDesired`) plus the
+/// map-bring-up / local-player classes (`GameInfo`, `ToyGame`, `PlayerController`, `LocalPlayer`).
+fn engine_tick1() -> Vec<u8> {
+    let mut t = ScriptToy::with_imports(&[
+        "Class",
+        "Function",
+        "State",
+        "ScriptStruct",
+        "Enum",
+        "IntProperty",
+        "FloatProperty",
+        "BoolProperty",
+        "NameProperty",
+        "ByteProperty",
+        "ObjectProperty",
+        "ClassProperty",
+        "ArrayProperty",
+        "StructProperty",
+        "StrProperty",
+    ]);
+    let enum_export = |t: &mut ScriptToy, outer: i32, name: &str, values: &[&str]| {
+        let mut payload = ints(&[0]);
+        payload.extend_from_slice(&t.none);
+        payload.extend(ints(&[0, values.len() as i32]));
+        for v in values {
+            let bytes = t.p.fname(v, 0);
+            payload.extend_from_slice(&bytes);
+        }
+        let mut e = Export::new(t.import("Enum"), name, payload);
+        e.outer = outer;
+        t.p.add_export_with(e)
+    };
+
+    let object = t.class("Object", 0);
+    let vector = toy_struct(&mut t, object, "Vector", None);
+    for f in ["X", "Y", "Z"] {
+        t.prop("Float", vector, f, 0, 0);
+    }
+    let rotator = toy_struct(&mut t, object, "Rotator", None);
+    for f in ["Pitch", "Yaw", "Roll"] {
+        t.prop("Int", rotator, f, 0, 0);
+    }
+    let actor = t.class("Actor", object);
+    let physics = enum_export(&mut t, actor, "EPhysics", &[
+        "PHYS_None",
+        "PHYS_Walking",
+        "PHYS_Falling",
+        "PHYS_Rotating",
+        "PHYS_Interpolating",
+    ]);
+    for b in [
+        "bDeleteMe",
+        "bPendingDelete",
+        "bStatic",
+        "bNoDelete",
+        "bRouteBeginPlayEvenIfStatic",
+        "bScriptInitialized",
+        "bExchangedRoles",
+        "bLoadIfPhysXLevel0",
+        "bLoadIfPhysXLevel1",
+        "bLoadIfPhysXLevel2",
+        "bHidden",
+        "bCollideActors",
+        "bCollideWorld",
+        "bCollideWhenPlacing",
+        "bShouldBaseAtStartup",
+        "bNetTemporary",
+        "bTicked",
+        "bRotateToDesired",
+    ] {
+        t.prop("Bool", actor, b, 0, 0);
+    }
+    for b in ["Role", "RemoteRole", "TickGroup", "CollisionType"] {
+        t.prop("Byte", actor, b, 0, 0);
+    }
+    t.prop("Byte", actor, "Physics", 0, physics);
+    for f in ["LifeSpan", "LastRenderTime", "CreationTime"] {
+        t.prop("Float", actor, f, 0, 0);
+    }
+    for o in ["Base", "Owner", "Instigator", "WorldInfo", "PhysicsVolume", "CollisionComponent"] {
+        t.prop("Object", actor, o, 0, actor);
+    }
+    t.prop("Struct", actor, "Location", 0, vector);
+    t.prop("Struct", actor, "Rotation", 0, rotator);
+    t.prop("Struct", actor, "RotationRate", 0, rotator);
+    toy_array_of(&mut t, actor, "Attached", "Object", actor);
+    toy_array_of(&mut t, actor, "Touching", "Object", actor);
+    toy_array_of(&mut t, actor, "Components", "Object", object);
+    toy_array_of(&mut t, actor, "AllComponents", "Object", object);
+
+    let world_info = t.class("WorldInfo", actor);
+    for f in ["TimeSeconds", "RealTimeSeconds", "AudioTimeSeconds", "TimeDilation", "DeltaSeconds"] {
+        t.prop("Float", world_info, f, 0, 0);
+    }
+    for b in ["bBegunPlay", "bStartup"] {
+        t.prop("Bool", world_info, b, 0, 0);
+    }
+    t.prop("Byte", world_info, "NetMode", 0, 0);
+    t.prop("Object", world_info, "Game", 0, actor);
+    let class_ref = t.import("Class");
+    t.prop_tail("Class", world_info, "DefaultGameType", 0, &ints(&[class_ref, actor]));
+    toy_array_of(&mut t, world_info, "StreamingLevels", "Object", object);
+
+    let pawn = t.class("Pawn", actor);
+    let controller = t.class("Controller", actor);
+    t.prop("Object", controller, "Pawn", 0, pawn);
+    let player_controller = t.class("PlayerController", controller);
+    t.prop("Byte", player_controller, "NetPlayerIndex", 0, 0);
+    t.prop("Object", player_controller, "Player", 0, object);
+
+    let local_player = t.class("LocalPlayer", object);
+    t.prop("Object", local_player, "Actor", 0, player_controller);
+    t.prop("Bool", local_player, "bSentSplitJoin", 0, 0);
+
+    let game_info = t.class("GameInfo", actor);
+    let toy_game = t.class("ToyGame", game_info);
+    // `Login(string Portal, string Options, int UniqueId, out string ErrorMessage) -> PlayerController`
+    use ow_package::testkit::script::{CPF_OUT, FunctionSpec, Param};
+    const FUNC_NATIVE: u32 = 0x0400;
+    t.function(
+        toy_game,
+        "Login",
+        &[
+            Param::new("Str", "Portal"),
+            Param::new("Str", "Options"),
+            Param::new("Int", "UniqueId"),
+            Param { kind: "Str".into(), name: "ErrorMessage".into(), flags: CPF_OUT, type_ref: 0 },
+        ],
+        Some(("Object", player_controller)),
+        &[],
+        &FunctionSpec::new(FUNC_NATIVE, "Login"),
+        |_| None,
+    );
+    t.function(
+        toy_game,
+        "PostLogin",
+        &[Param { kind: "Object".into(), name: "NewPlayer".into(), flags: 0, type_ref: player_controller }],
+        None,
+        &[],
+        &FunctionSpec::new(FUNC_NATIVE, "PostLogin"),
+        |_| None,
+    );
+
+    // Kismet & Matinee classes.
+    let var_link = toy_struct(&mut t, object, "SeqVarLink", None);
+    t.prop_tail("Str", var_link, "LinkDesc", 0, &[]);
+    toy_array_of(&mut t, var_link, "LinkedVariables", "Object", object);
+
+    let input_link = toy_struct(&mut t, object, "SeqOpOutputInputLink", None);
+    let sequence_op = t.class("SequenceOp", object);
+    t.prop("Object", input_link, "LinkedOp", 0, sequence_op);
+    t.prop("Int", input_link, "InputLinkIdx", 0, 0);
+
+    let output_link = toy_struct(&mut t, object, "SeqOpOutputLink", None);
+    toy_array_of(&mut t, output_link, "Links", "Struct", input_link);
+    t.prop_tail("Str", output_link, "LinkDesc", 0, &[]);
+    t.prop("Bool", output_link, "bDisabled", 0, 0);
+    toy_array_of(&mut t, sequence_op, "OutputLinks", "Struct", output_link);
+
+    let event = t.class("SequenceEvent", sequence_op);
+    let action = t.class("SequenceAction", sequence_op);
+    t.class("Sequence", sequence_op);
+    for e in ["SeqEvent_LevelLoaded", "SeqEvent_Touch", "SeqEvent_SequenceActivated", "SeqEvent_Mission"] {
+        t.class(e, event);
+    }
+    let remote = t.class("SeqEvent_RemoteEvent", event);
+    t.prop("Name", remote, "EventName", 0, 0);
+    let activate = t.class("SeqAct_ActivateRemoteEvent", action);
+    t.prop("Name", activate, "EventName", 0, 0);
+    let finish = t.class("SeqAct_FinishSequence", action);
+    t.prop_tail("Str", finish, "OutputLabel", 0, &[]);
+
+    let interp = t.class("SeqAct_Interp", action);
+    toy_array_of(&mut t, interp, "VariableLinks", "Struct", var_link);
+    for f in ["Position", "PlayRate", "ForceStartPosition"] {
+        t.prop("Float", interp, f, 0, 0);
+    }
+    for b in [
+        "bIsPlaying",
+        "bPaused",
+        "bReversePlayback",
+        "bLooping",
+        "bRewindOnPlay",
+        "bNoResetOnRewind",
+        "bRewindIfAlreadyPlaying",
+        "bForceStartPos",
+        "bIsSkipped",
+        "bSkipNextUpdate",
+        "bLastFrameEventFired",
+        "bFireCompleteEventWhenJumpToLastFrame",
+        "bInterpForPathBuilding",
+    ] {
+        t.prop("Bool", interp, b, 0, 0);
+    }
+
+    let interp_data = t.class("InterpData", object);
+    t.prop("Float", interp_data, "InterpLength", 0, 0);
+    toy_array_of(&mut t, interp_data, "InterpGroups", "Object", object);
+
+    let interp_group = t.class("InterpGroup", object);
+    t.prop("Name", interp_group, "GroupName", 0, 0);
+    t.prop("Bool", interp_group, "bIsFolder", 0, 0);
+    t.prop("Bool", interp_group, "bRunTracksWhenSkippingToLastFrame", 0, 0);
+    toy_array_of(&mut t, interp_group, "InterpTracks", "Object", object);
+    t.class("InterpGroupDirector", interp_group);
+
+    let active_cond = enum_export(&mut t, object, "ETrackActiveCondition", &[
+        "ETAC_Always",
+        "ETAC_GoreEnabled",
+        "ETAC_GoreDisabled",
+    ]);
+    let play_dir = enum_export(&mut t, object, "ETrackPlayDirection", &[
+        "ETPD_PlayBoth",
+        "ETPD_PlayOnlyForward",
+        "ETPD_PlayOnlyReverse",
+    ]);
+    let interp_track = t.class("InterpTrack", object);
+    t.prop("Bool", interp_track, "bDisableTrack", 0, 0);
+    t.prop("Bool", interp_track, "bIsRecording", 0, 0);
+    t.prop("Byte", interp_track, "ActiveCondition", 0, active_cond);
+    t.prop("Byte", interp_track, "TrackPlayDirection", 0, play_dir);
+
+    let curve_mode = enum_export(&mut t, object, "EInterpCurveMode", &[
+        "CIM_Linear",
+        "CIM_CurveAuto",
+        "CIM_Constant",
+        "CIM_CurveUser",
+        "CIM_CurveBreak",
+        "CIM_CurveAutoClamped",
+    ]);
+    let curve_method = enum_export(&mut t, object, "EInterpCurveMethod", &[
+        "IMT_UseFixedTangentEvalAndNewAutoTangents",
+        "IMT_UseFixedTangentEval",
+        "IMT_UseBrokenTangentEval",
+    ]);
+    let point = toy_struct(&mut t, object, "InterpCurvePointVector", None);
+    t.prop("Float", point, "InVal", 0, 0);
+    for v in ["OutVal", "ArriveTangent", "LeaveTangent"] {
+        t.prop("Struct", point, v, 0, vector);
+    }
+    t.prop("Byte", point, "InterpMode", 0, curve_mode);
+    let curve = toy_struct(&mut t, object, "InterpCurveVector", None);
+    toy_array_of(&mut t, curve, "Points", "Struct", point);
+    t.prop("Byte", curve, "InterpMethod", 0, curve_method);
+
+    let move_track = t.class("InterpTrackMove", interp_track);
+    let frame_enum = enum_export(&mut t, move_track, "EInterpTrackMoveFrame", &["IMF_World", "IMF_RelativeToInitial"]);
+    let rot_enum = enum_export(&mut t, move_track, "EInterpTrackMoveRotMode", &[
+        "IMR_Keyframed",
+        "IMR_LookAtGroup",
+        "IMR_Ignore",
+    ]);
+    for c in ["PosTrack", "EulerTrack"] {
+        t.prop("Struct", move_track, c, 0, curve);
+    }
+    t.prop("Byte", move_track, "MoveFrame", 0, frame_enum);
+    t.prop("Byte", move_track, "RotMode", 0, rot_enum);
+    for b in ["bUseQuatInterpolation", "bDisableMovement"] {
+        t.prop("Bool", move_track, b, 0, 0);
+    }
+
+    let event_key = toy_struct(&mut t, object, "EventTrackKey", None);
+    t.prop("Float", event_key, "Time", 0, 0);
+    t.prop("Name", event_key, "EventName", 0, 0);
+    let event_track = t.class("InterpTrackEvent", interp_track);
+    toy_array_of(&mut t, event_track, "EventTrack", "Struct", event_key);
+    for b in ["bFireEventsWhenForwards", "bFireEventsWhenBackwards", "bFireEventsWhenJumpingForwards"] {
+        t.prop("Bool", event_track, b, 0, 0);
+    }
+
+    // Unread track class for NotYet regression tests.
+    t.class("InterpTrackFloatProp", interp_track);
+
+    let var = t.class("SeqVar_Object", object);
+    t.prop("Object", var, "ObjValue", 0, object);
+    let streaming = t.class("LevelStreaming", object);
+    t.prop("Name", streaming, "PackageName", 0, 0);
+    t.class("World", object);
+    t.class("Level", object);
+    t.p.build()
+}
+
+/// Helper: writes a scalar property on `o` in `vm.space`.
+fn set_prop(vm: &mut Vm, o: ObjRef, name: &str, v: Value) {
+    let class = vm.space.heap.get(o).unwrap().class;
+    let p = vm.space.prop(class, name).unwrap_or_else(|| panic!("missing prop {name}"));
+    vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+}
+
+/// Helper: writes `Location` and `Rotation` on `actor`.
+fn set_pose(vm: &mut Vm, actor: ObjRef, at: [f32; 3], rot: Rotator) {
+    let space = &mut vm.space;
+    let names = [("Location", ["X", "Y", "Z"]), ("Rotation", ["Pitch", "Yaw", "Roll"])];
+    let values = [
+        at.map(Value::Float),
+        [Value::Int(rot.pitch), Value::Int(rot.yaw), Value::Int(rot.roll)],
+    ];
+    for ((name, axes), values) in names.into_iter().zip(values) {
+        let class = space.heap.get(actor).unwrap().class;
+        let p = space.prop(class, name).unwrap();
+        let old = read(space, actor, name).unwrap();
+        let s = old.as_struct().unwrap();
+        let layout = space.classes.struct_layout(s.ty).unwrap();
+        let mut fields = s.fields.clone();
+        for (axis, v) in axes.into_iter().zip(values) {
+            let (entry, _) = layout.field(space.names.find(axis).unwrap()).unwrap();
+            fields[usize::try_from(entry).unwrap()] = v;
+        }
+        let ty = s.ty;
+        space.write(actor, PropAddr::scalar(p), Value::Struct(Rc::new(StructValue { ty, fields }))).unwrap();
+    }
+}
+
+/// Helper: builds a synthetic map over [`engine_tick1`] with `WorldInfo_0`, `Pawn_0` (`physics`), and optional
+/// `bRotateToDesired` + `RotationRate` tags.
+fn tick1_map(physics: &str, rotate_to_desired: bool, yaw_rate: i32) -> Vec<u8> {
+    let mut p = PackageBuilder::new_empty();
+    p.names(["None"]);
+    let engine = p.add_import("Core", "Package", 0, "Engine");
+    let class = |p: &mut PackageBuilder, name: &str| p.add_import("Core", "Class", engine, name);
+    let (world, level, world_info, pawn) = (
+        class(&mut p, "World"),
+        class(&mut p, "Level"),
+        class(&mut p, "WorldInfo"),
+        class(&mut p, "Pawn"),
+    );
+    let add = |p: &mut PackageBuilder, class: i32, name: &str, outer: i32, prefix: usize, tags: Vec<Vec<u8>>, tail: Vec<u8>| {
+        let mut body = vec![0u8; prefix];
+        for t in tags {
+            body.extend_from_slice(&t);
+        }
+        body.extend_from_slice(&p.none());
+        body.extend(tail);
+        let mut export = Export::new(class, name, body);
+        export.outer = outer;
+        p.add_export_with(export)
+    };
+    assert_eq!(add(&mut p, world, "TheWorld", 0, 4, Vec::new(), Vec::new()), 1);
+    let mut tail = ints(&[2, 2, 3, 4]);
+    tail.extend(ints(&[7]));
+    tail.extend_from_slice(b"unreal\0");
+    assert_eq!(add(&mut p, level, "PersistentLevel", 1, 4, Vec::new(), tail), 2);
+    let role = p.byte_tag("Role", 3);
+    let wi_tags = vec![
+        role.clone(),
+        p.float_tag("TimeDilation", 1.0),
+        p.bool_tag("bLoadIfPhysXLevel0", true),
+    ];
+    assert_eq!(add(&mut p, world_info, "WorldInfo_0", 2, 26, wi_tags, Vec::new()), 3);
+    let mut pawn_tags = vec![
+        role,
+        p.enum_tag("Physics", "EPhysics", physics),
+        p.bool_tag("bLoadIfPhysXLevel0", true),
+        p.bool_tag("bRotateToDesired", rotate_to_desired),
+    ];
+    if yaw_rate != 0 {
+        let mut rot_bytes = Vec::new();
+        rot_bytes.extend_from_slice(&0i32.to_le_bytes());
+        rot_bytes.extend_from_slice(&yaw_rate.to_le_bytes());
+        rot_bytes.extend_from_slice(&0i32.to_le_bytes());
+        pawn_tags.push(p.struct_tag("RotationRate", "Rotator", &rot_bytes));
+    }
+    assert_eq!(add(&mut p, pawn, "Pawn_0", 2, 26, pawn_tags, Vec::new()), 4);
+    p.build()
+}
+
+/// Builds a fresh synthetic [`World`] over [`engine_tick1`] + [`tick1_map`] in `parity`.
+fn tick1_world(parity: ParityMode, physics: &str, rotate_to_desired: bool, yaw_rate: i32) -> (World, LoadSummary, ObjRef) {
+    let dir = std::env::temp_dir().join(format!(
+        "ow-host-tick1-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let eng = engine_tick1();
+    let mp = tick1_map(physics, rotate_to_desired, yaw_rate);
+    let files: [(&str, &[u8]); 2] = [("Engine.upk", &eng), ("Tick1_P.upk", &mp)];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, parity).unwrap();
+    let vm = Vm::new(ObjectSpace::new(), defs, Rc::new(AttributeSystem::new_empty()), parity);
+    let mut world = World::new(vm, play_balance().unwrap(), &[]).unwrap();
+    let report = load_map(&mut world, &PackageName::parse("Tick1_P").unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let list = world.actors().borrow().list().to_vec();
+    let pawn = *list.last().unwrap();
+    let summary = LoadSummary::from_report("Tick1_P", parity, &report, list.len());
+    (world, summary, pawn)
+}
+
+/// Helper: constructs a runtime `InterpTrackMove` with linear keys `pos_keys` and `euler_keys` (in degrees).
+fn make_move_track(
+    vm: &mut Vm,
+    pos_keys: &[(f32, [f32; 3])],
+    euler_keys: &[(f32, [f32; 3])],
+    frame: u8,
+    rot_mode: u8,
+    quat: bool,
+) -> ObjRef {
+    let cls = vm.find_class("Engine.InterpTrackMove").unwrap();
+    let track = vm.space.alloc(cls, "MoveTrack_0", None, Origin::Runtime).unwrap();
+    let vec_ty = vm.space.classes.struct_by_path("Engine.Object.Vector").unwrap();
+    let pt_ty = vm.space.classes.struct_by_path("Engine.Object.InterpCurvePointVector").unwrap();
+    let curve_ty = vm.space.classes.struct_by_path("Engine.Object.InterpCurveVector").unwrap();
+
+    let make_vec = |vm: &Vm, v: [f32; 3]| -> Value {
+        let layout = vm.space.classes.struct_layout(vec_ty).unwrap();
+        let Value::Struct(zero) = layout.zero().clone() else { panic!() };
+        let mut fields = zero.fields.clone();
+        for (axis, val) in ["X", "Y", "Z"].iter().zip(v) {
+            let (entry, _) = layout.field(vm.space.names.find(axis).unwrap()).unwrap();
+            fields[usize::try_from(entry).unwrap()] = Value::Float(val);
+        }
+        Value::structure(vec_ty, fields)
+    };
+    let make_curve = |vm: &Vm, keys: &[(f32, [f32; 3])]| -> Value {
+        let pt_layout = vm.space.classes.struct_layout(pt_ty).unwrap();
+        let mut pts = Vec::new();
+        for &(time, val) in keys {
+            let Value::Struct(zero) = pt_layout.zero().clone() else { panic!() };
+            let mut fields = zero.fields.clone();
+            let (e_t, _) = pt_layout.field(vm.space.names.find("InVal").unwrap()).unwrap();
+            let (e_v, _) = pt_layout.field(vm.space.names.find("OutVal").unwrap()).unwrap();
+            let (e_m, _) = pt_layout.field(vm.space.names.find("InterpMode").unwrap()).unwrap();
+            fields[usize::try_from(e_t).unwrap()] = Value::Float(time);
+            fields[usize::try_from(e_v).unwrap()] = make_vec(vm, val);
+            fields[usize::try_from(e_m).unwrap()] = Value::Byte(0); // CIM_Linear
+            pts.push(Value::structure(pt_ty, fields));
+        }
+        let c_layout = vm.space.classes.struct_layout(curve_ty).unwrap();
+        let Value::Struct(zero) = c_layout.zero().clone() else { panic!() };
+        let mut fields = zero.fields.clone();
+        let (e_p, _) = c_layout.field(vm.space.names.find("Points").unwrap()).unwrap();
+        fields[usize::try_from(e_p).unwrap()] = Value::array(pts);
+        Value::structure(curve_ty, fields)
+    };
+
+    let pos_val = make_curve(vm, pos_keys);
+    let euler_val = make_curve(vm, euler_keys);
+    set_prop(vm, track, "PosTrack", pos_val);
+    set_prop(vm, track, "EulerTrack", euler_val);
+    set_prop(vm, track, "MoveFrame", Value::Byte(frame));
+    set_prop(vm, track, "RotMode", Value::Byte(rot_mode));
+    set_prop(vm, track, "bUseQuatInterpolation", Value::Bool(quat));
+    track
+}
+
+/// Helper: constructs a runtime `InterpTrackEvent` with `(time, name)` keys.
+fn make_event_track(vm: &mut Vm, keys: &[(f32, &str)], fwd: bool, bwd: bool, jump_fwd: bool) -> ObjRef {
+    let cls = vm.find_class("Engine.InterpTrackEvent").unwrap();
+    let track = vm.space.alloc(cls, "EventTrack_0", None, Origin::Runtime).unwrap();
+    let key_ty = vm.space.classes.struct_by_path("Engine.Object.EventTrackKey").unwrap();
+    let mut items = Vec::new();
+    for &(time, name) in keys {
+        let name_id = vm.space.names.intern(name);
+        let layout = vm.space.classes.struct_layout(key_ty).unwrap();
+        let Value::Struct(zero) = layout.zero().clone() else { panic!() };
+        let mut fields = zero.fields.clone();
+        let (e_t, _) = layout.field(vm.space.names.find("Time").unwrap()).unwrap();
+        let (e_n, _) = layout.field(vm.space.names.find("EventName").unwrap()).unwrap();
+        fields[usize::try_from(e_t).unwrap()] = Value::Float(time);
+        fields[usize::try_from(e_n).unwrap()] = Value::Name(name_id);
+        items.push(Value::structure(key_ty, fields));
+    }
+    set_prop(vm, track, "EventTrack", Value::array(items));
+    set_prop(vm, track, "bFireEventsWhenForwards", Value::Bool(fwd));
+    set_prop(vm, track, "bFireEventsWhenBackwards", Value::Bool(bwd));
+    set_prop(vm, track, "bFireEventsWhenJumpingForwards", Value::Bool(jump_fwd));
+    track
+}
+
+/// Helper: constructs a runtime `SeqAct_Interp` bound to `actor` under group `group_name` with `tracks`, `length`,
+/// and output link descriptions `outputs`.
+fn make_matinee_op(
+    vm: &mut Vm,
+    actor: ObjRef,
+    group_name: &str,
+    tracks: Vec<ObjRef>,
+    length: f32,
+    outputs: &[&str],
+) -> ObjRef {
+    let group_cls = vm.find_class("Engine.InterpGroup").unwrap();
+    let group = vm.space.alloc(group_cls, "InterpGroup_0", None, Origin::Runtime).unwrap();
+    let gname = vm.space.names.intern(group_name);
+    set_prop(vm, group, "GroupName", Value::Name(gname));
+    set_prop(vm, group, "bRunTracksWhenSkippingToLastFrame", Value::Bool(true));
+    set_prop(vm, group, "InterpTracks", Value::array(tracks.into_iter().map(|t| Value::Object(Some(t))).collect()));
+
+    let data_cls = vm.find_class("Engine.InterpData").unwrap();
+    let data = vm.space.alloc(data_cls, "InterpData_0", None, Origin::Runtime).unwrap();
+    set_prop(vm, data, "InterpLength", Value::Float(length));
+    set_prop(vm, data, "InterpGroups", Value::array(vec![Value::Object(Some(group))]));
+
+    let var_cls = vm.find_class("Engine.SeqVar_Object").unwrap();
+    let var = vm.space.alloc(var_cls, "SeqVar_Object_0", None, Origin::Runtime).unwrap();
+    set_prop(vm, var, "ObjValue", Value::Object(Some(actor)));
+
+    let op_cls = vm.find_class("Engine.SeqAct_Interp").unwrap();
+    let op = vm.space.alloc(op_cls, "SeqAct_Interp_0", None, Origin::Runtime).unwrap();
+    set_prop(vm, op, "PlayRate", Value::Float(1.0));
+
+    let link_ty = vm.space.classes.struct_by_path("Engine.Object.SeqVarLink").unwrap();
+    let make_var_link = |vm: &Vm, desc: &str, obj: ObjRef| -> Value {
+        let layout = vm.space.classes.struct_layout(link_ty).unwrap();
+        let Value::Struct(zero) = layout.zero().clone() else { panic!() };
+        let mut fields = zero.fields.clone();
+        let (e_d, _) = layout.field(vm.space.names.find("LinkDesc").unwrap()).unwrap();
+        let (e_v, _) = layout.field(vm.space.names.find("LinkedVariables").unwrap()).unwrap();
+        fields[usize::try_from(e_d).unwrap()] = Value::Str(desc.into());
+        fields[usize::try_from(e_v).unwrap()] = Value::array(vec![Value::Object(Some(obj))]);
+        Value::structure(link_ty, fields)
+    };
+    let links = vec![make_var_link(vm, "Data", data), make_var_link(vm, group_name, var)];
+    set_prop(vm, op, "VariableLinks", Value::array(links));
+
+    let out_ty = vm.space.classes.struct_by_path("Engine.Object.SeqOpOutputLink").unwrap();
+    let out_links: Vec<Value> = outputs
+        .iter()
+        .map(|&desc| {
+            let layout = vm.space.classes.struct_layout(out_ty).unwrap();
+            let Value::Struct(zero) = layout.zero().clone() else { panic!() };
+            let mut fields = zero.fields.clone();
+            let (e_d, _) = layout.field(vm.space.names.find("LinkDesc").unwrap()).unwrap();
+            fields[usize::try_from(e_d).unwrap()] = Value::Str(desc.into());
+            Value::structure(out_ty, fields)
+        })
+        .collect();
+    set_prop(vm, op, "OutputLinks", Value::array(out_links));
+    op
+}
+
+/// `MoveTrackInst` pose composition (world, relative-to-initial, whole-turn winding, `RotMode::Ignore`, base transform,
+/// `rebaseline`) and `EventTrackInst` interval firing (`NATIVE_KISMET_MATINEE.md`).
+#[test]
+fn move_track_inst_composes_relative_world_winding_base_and_rebaseline() {
+    use matinee::track::{Curve, EventKey, EventTrack, EventTrackInst, Key, Mode, MoveFrame, MoveTrack, RigidTransform, RotMode};
+
+    let key = |time: f32, value: [f32; 3]| Key { time, value, arrive: [0.0; 3], leave: [0.0; 3], mode: Mode::Linear };
+    let track = MoveTrack {
+        position: Curve { keys: vec![key(0.0, [0.0; 3]), key(1.0, [100.0, 0.0, 0.0])], broken: false },
+        euler: Curve { keys: vec![key(0.0, [0.0; 3]), key(1.0, [0.0, 0.0, 90.0])], broken: false },
+        frame: MoveFrame::RelativeToInitial,
+        rot_mode: RotMode::Keyframed,
+        disable_movement: false,
+    };
+
+    // Actor starts at (10, 20, 30) facing +Y (yaw 16384 = 90 deg).
+    let mut inst = track.init_inst(0.0, [10.0, 20.0, 30.0], Rotator::new(0, 16384, 0), None).unwrap();
+    let (loc0, rot0) = inst.eval_pose(0.0, Rotator::new(0, 16384, 0), None).unwrap();
+    for i in 0..3 {
+        assert!((loc0[i] - [10.0, 20.0, 30.0][i]).abs() < 1e-3, "{loc0:?}");
+    }
+    assert_eq!(rot0.yaw, 16384);
+
+    // At t=1: +100 along actor's initial forward (+Y) -> (10, 120, 30), yaw 180 deg (-32768 normalized).
+    let (loc1, rot1) = inst.eval_pose(1.0, rot0, None).unwrap();
+    for i in 0..3 {
+        assert!((loc1[i] - [10.0, 120.0, 30.0][i]).abs() < 1e-3, "{loc1:?}");
+    }
+    assert_eq!(rot1.yaw.abs(), 32768);
+
+    // Rebaseline from (10, 120, 30) yaw 0 at t=0 -> t=0 holds (10, 120, 30), t=1 moves to (110, 120, 30).
+    inst.rebaseline([10.0, 120.0, 30.0], Rotator::new(0, 0, 0), None).unwrap();
+    let (loc_rb, rot_rb) = inst.eval_pose(1.0, Rotator::new(0, 0, 0), None).unwrap();
+    for i in 0..3 {
+        assert!((loc_rb[i] - [110.0, 120.0, 30.0][i]).abs() < 1e-3, "{loc_rb:?}");
+    }
+    assert_eq!(rot_rb.yaw, 16384);
+
+    // Whole-turn winding preserved (720 deg = 131_072 units).
+    let winding_track = MoveTrack {
+        position: Curve { keys: vec![key(0.0, [0.0; 3]), key(2.0, [0.0; 3])], broken: false },
+        euler: Curve { keys: vec![key(0.0, [0.0; 3]), key(2.0, [0.0, 0.0, 720.0])], broken: false },
+        frame: MoveFrame::World,
+        rot_mode: RotMode::Keyframed,
+        disable_movement: false,
+    };
+    let w_inst = winding_track.init_inst(0.0, [99.0, 99.0, 99.0], Rotator::default(), None).unwrap();
+    let (w_loc, w_rot) = w_inst.eval_pose(2.0, Rotator::default(), None).unwrap();
+    assert_eq!(w_loc, [0.0; 3]);
+    assert_eq!(w_rot.yaw, 131_072);
+
+    // RotMode::Ignore preserves caller's current rotation.
+    let mut ignore_track = track.clone();
+    ignore_track.rot_mode = RotMode::Ignore;
+    let i_inst = ignore_track.init_inst(0.0, [0.0; 3], Rotator::new(0, 0, 0), None).unwrap();
+    let (_, i_rot) = i_inst.eval_pose(1.0, Rotator::new(100, 200, 300), None).unwrap();
+    assert_eq!(i_rot, Rotator::new(100, 200, 300));
+
+    // Base transform composition: actor at (15, 0, 0) on base at (10, 0, 0), then base moves to (50, 0, 0).
+    let base0 = RigidTransform::from_pose([10.0, 0.0, 0.0], Rotator::default()).unwrap();
+    let base1 = RigidTransform::from_pose([50.0, 0.0, 0.0], Rotator::default()).unwrap();
+    let b_inst = track.init_inst(0.0, [15.0, 0.0, 0.0], Rotator::default(), Some(base0)).unwrap();
+    let (b_loc, _) = b_inst.eval_pose(0.0, Rotator::default(), Some(base1)).unwrap();
+    assert!((b_loc[0] - 55.0).abs() < 1e-3, "{b_loc:?}");
+
+    // EventTrackInst: half-open forward/backward intervals with 0.0001 end nudges.
+    let ev = EventTrack {
+        keys: vec![
+            EventKey { time: 0.0, event_name: "AtZero".into() },
+            EventKey { time: 1.0, event_name: "AtMid".into() },
+            EventKey { time: 2.0, event_name: "AtEnd".into() },
+        ],
+        fire_forwards: true,
+        fire_backwards: true,
+        fire_jumping_forwards: false,
+    };
+    let mut ev_inst = EventTrackInst::new(ev, 0.0);
+    assert_eq!(ev_inst.eval_step(0.5, 2.0, false, true, false), vec!["AtZero"]);
+    assert_eq!(ev_inst.eval_step(1.0, 2.0, false, true, false), Vec::<String>::new());
+    assert_eq!(ev_inst.eval_step(2.0, 2.0, false, true, false), vec!["AtMid", "AtEnd"]);
+    // Jump backwards does not fire events.
+    assert_eq!(ev_inst.eval_step(1.5, 2.0, true, true, true), Vec::<String>::new());
+    // Backward play fires AtMid on crossing 1.0, then AtZero at 0.0 (nudged to -0.0001).
+    assert_eq!(ev_inst.eval_step(0.5, 2.0, true, true, false), vec!["AtMid"]);
+    assert_eq!(ev_inst.eval_step(0.0, 2.0, true, true, false), vec!["AtZero"]);
+}
+
+/// Inactive Matinee ops do not block `PHYS_Interpolating` physics until activated; once activated they advance
+/// `Position`, apply `MoveTrack` poses, handle `Pause`/`Stop`/`ChangeDir`/`Loop`/`LastFrame`, fire `Completed` /
+/// `Reversed` one tick after finish, and return to inactive.
+#[test]
+fn inactive_matinee_ops_do_not_block_physics_until_activated_then_play_and_reverse() {
+    use matinee::{Input, MatineeRuntime, Start};
+
+    let (mut world, _summary, pawn) = tick1_world(ParityMode::Off, "PHYS_Interpolating", false, 0);
+    set_pose(&mut world.vm, pawn, [10.0, 20.0, 30.0], Rotator::new(0, 0, 0));
+
+    let move_t = make_move_track(
+        &mut world.vm,
+        &[(0.0, [0.0, 0.0, 0.0]), (1.0, [40.0, 0.0, 0.0])],
+        &[(0.0, [0.0; 3]), (1.0, [0.0, 0.0, 90.0])],
+        1, // IMF_RelativeToInitial
+        0, // IMR_Keyframed
+        false,
+    );
+    let op = make_matinee_op(&mut world.vm, pawn, "Door", vec![move_t], 1.0, &["Completed", "Reversed"]);
+
+    let mut bindings = MatineeBindings::default();
+    bindings.ops = 1;
+    bindings.bound.insert(pawn);
+    bindings.by_actor.entry(pawn).or_default().insert(op);
+    bindings.starts.insert(op, Start::Outside(vec!["Engine.SeqEvent_Mission".into()]));
+
+    let mut rt = MatineeRuntime::default();
+    rt.register_op(op, Start::Outside(vec!["Engine.SeqEvent_Mission".into()]), 0);
+    let rt = Rc::new(RefCell::new(rt));
+    install_physics_with_matinee(&mut world, bindings, Rc::clone(&rt)).unwrap();
+
+    // Inactive op: ticks 1..3 pass without halting and actor stays at (10, 20, 30).
+    for _ in 0..3 {
+        world.tick(0.25).unwrap();
+    }
+    assert_eq!(transform(&world.vm.space, pawn).unwrap(), ([10.0, 20.0, 30.0], Rotator::new(0, 0, 0)));
+    assert!(!rt.borrow().op_state(op).unwrap().active);
+
+    // Stop / Pause while inactive are ignored.
+    rt.borrow_mut().activate(&mut world.vm, op, Input::Stop).unwrap();
+    rt.borrow_mut().activate(&mut world.vm, op, Input::Pause).unwrap();
+    assert!(!rt.borrow().op_state(op).unwrap().active);
+
+    // Activate Play -> tick 0.5 s -> Position 0.5, Location (30, 20, 30), yaw 8192 (45 deg).
+    rt.borrow_mut().activate(&mut world.vm, op, Input::Play).unwrap();
+    world.tick(0.5).unwrap();
+    let (loc, rot) = transform(&world.vm.space, pawn).unwrap();
+    assert!((loc[0] - 30.0).abs() < 1e-3 && (loc[1] - 20.0).abs() < 1e-3, "{loc:?}");
+    assert_eq!(rot.yaw, 8192);
+    assert!(rt.borrow().op_state(op).unwrap().playing);
+
+    // Pause while playing holds position.
+    rt.borrow_mut().activate(&mut world.vm, op, Input::Pause).unwrap();
+    world.tick(0.5).unwrap();
+    assert_eq!(rt.borrow().op_state(op).unwrap().position, 0.5);
+    assert!(rt.borrow().op_state(op).unwrap().paused);
+
+    // Unpause and finish forward run (Position clamps to 1.0, playing becomes false, still active for 1 frame).
+    rt.borrow_mut().activate(&mut world.vm, op, Input::Pause).unwrap();
+    world.tick(0.75).unwrap();
+    let (loc_end, rot_end) = transform(&world.vm.space, pawn).unwrap();
+    assert!((loc_end[0] - 50.0).abs() < 1e-3, "{loc_end:?}");
+    assert_eq!(rot_end.yaw, 16384);
+    {
+        let st = rt.borrow();
+        let s = st.op_state(op).unwrap();
+        assert_eq!(s.position, 1.0);
+        assert!(!s.playing);
+        assert!(s.active, "Deactivated runs one frame after reaching InterpLength");
+        assert!(s.fired_outputs.is_empty());
+    }
+
+    // Next tick runs Deactivated -> fires Completed and deactivates.
+    world.tick(0.25).unwrap();
+    {
+        let st = rt.borrow();
+        let s = st.op_state(op).unwrap();
+        assert!(!s.active);
+        assert_eq!(s.fired_outputs, vec!["Completed"]);
+    }
+
+    // Reverse from stopped keeps Position = 1.0, captures initial at 1.0, returns actor to (10, 20, 30) yaw 0.
+    rt.borrow_mut().activate(&mut world.vm, op, Input::Reverse).unwrap();
+    // Landing on exactly 0.0 keeps playing (NATIVE_KISMET_MATINEE.md: finishes when new < 0.0).
+    world.tick(1.0).unwrap();
+    let (loc_back, rot_back) = transform(&world.vm.space, pawn).unwrap();
+    for i in 0..3 {
+        assert!((loc_back[i] - [10.0, 20.0, 30.0][i]).abs() < 1e-3, "{loc_back:?}");
+    }
+    assert_eq!(rot_back.yaw, 0);
+    assert!(rt.borrow().op_state(op).unwrap().playing);
+    // Next tick crosses below 0.0 -> clamps to 0.0 and clears playing; one tick later Deactivated fires Reversed.
+    world.tick(0.1).unwrap();
+    assert!(!rt.borrow().op_state(op).unwrap().playing);
+    assert!(rt.borrow().op_state(op).unwrap().active);
+    world.tick(0.25).unwrap();
+    assert!(!rt.borrow().op_state(op).unwrap().active);
+    assert_eq!(rt.borrow().op_state(op).unwrap().fired_outputs, vec!["Completed", "Reversed"]);
+
+    // Mid-run Stop fires neither Completed nor Reversed.
+    rt.borrow_mut().activate(&mut world.vm, op, Input::Play).unwrap();
+    world.tick(0.4).unwrap();
+    rt.borrow_mut().activate(&mut world.vm, op, Input::Stop).unwrap();
+    world.tick(0.25).unwrap(); // Stop clears playing
+    world.tick(0.25).unwrap(); // Deactivated sees Position 0.4 -> fires neither
+    assert!(!rt.borrow().op_state(op).unwrap().active);
+    assert_eq!(rt.borrow().op_state(op).unwrap().fired_outputs, vec!["Completed", "Reversed"]);
+
+    // LastFrame jumps to end, skips next update, and suppresses Completed when bFireCompleteEventWhenJumpToLastFrame=false.
+    rt.borrow_mut().activate(&mut world.vm, op, Input::LastFrame).unwrap();
+    assert_eq!(rt.borrow().op_state(op).unwrap().position, 1.0);
+    world.tick(0.25).unwrap(); // clears bSkipNextUpdate
+    assert!(rt.borrow().op_state(op).unwrap().active);
+    world.tick(0.25).unwrap(); // Deactivated suppresses Completed
+    assert!(!rt.borrow().op_state(op).unwrap().active);
+    assert_eq!(rt.borrow().op_state(op).unwrap().fired_outputs, vec!["Completed", "Reversed"]);
+}
+
+/// A level-load Matinee op (`Start::AtLoad`) activates on tick 1 inside [`WorldLink`], advances `Position`, moves its
+/// bound `PHYS_Interpolating` actor in [`WorldFrame::pawns`], and fires its `InterpTrackEvent` + `Completed` outputs.
+#[test]
+fn level_load_matinee_op_activates_advances_position_and_fires_events() {
+    use matinee::{MatineeRuntime, Start};
+
+    let build: Builder = Box::new(|| {
+        let (mut world, summary, pawn) = tick1_world(ParityMode::Off, "PHYS_Interpolating", false, 0);
+        set_pose(&mut world.vm, pawn, [0.0, 0.0, 0.0], Rotator::default());
+        let move_t = make_move_track(
+            &mut world.vm,
+            &[(0.0, [0.0; 3]), (1.0, [100.0, 0.0, 0.0])],
+            &[(0.0, [0.0; 3]), (1.0, [0.0; 3])],
+            0, // IMF_World
+            0, // IMR_Keyframed
+            false,
+        );
+        let ev_t = make_event_track(&mut world.vm, &[(0.5, "Halfway"), (1.0, "MissingOutput")], true, true, false);
+        let op = make_matinee_op(&mut world.vm, pawn, "Lift", vec![move_t, ev_t], 1.0, &["Completed", "Reversed", "Halfway"]);
+
+        let mut bindings = MatineeBindings::default();
+        bindings.ops = 1;
+        bindings.bound.insert(pawn);
+        bindings.by_actor.entry(pawn).or_default().insert(op);
+        bindings.starts.insert(op, Start::AtLoad(vec!["Engine.SeqEvent_LevelLoaded".into()]));
+
+        let mut rt = MatineeRuntime::default();
+        rt.register_op(op, Start::AtLoad(vec!["Engine.SeqEvent_LevelLoaded".into()]), 0);
+        install_physics_with_matinee(&mut world, bindings, Rc::new(RefCell::new(rt)))?;
+        Ok((world, summary))
+    });
+
+    let (mut link, summary) = WorldLink::spawn(build).unwrap();
+    assert_eq!(summary.pawns[0].location, [0.0; 3]);
+    let f1 = link.tick(0.25);
+    assert_eq!(f1.halted, None);
+    assert_eq!(f1.ticks, 1);
+    assert!((f1.pawns[0].location[0] - 25.0).abs() < 1e-3, "{:?}", f1.pawns[0].location);
+    let f2 = link.tick(0.75);
+    assert_eq!(f2.halted, None);
+    assert!((f2.pawns[0].location[0] - 100.0).abs() < 1e-3, "{:?}", f2.pawns[0].location);
+    // Tick 3 runs Deactivated cleanly with no halt.
+    let f3 = link.tick(0.25);
+    assert_eq!(f3.halted, None);
+    assert_eq!(f3.ticks, 3);
+}
+
+/// Unread Matinee features (unread track class, director group, quaternion move track, `bIsSkipped`, negative
+/// `PlayRate`, non-empty `Actor.Attached`, incomplete graph, and external `bIsPlaying`) stay strictly `NotYet::not_read`
+/// with zero writes to the actor or op.
+#[test]
+fn matinee_runtime_refuses_unread_track_features_without_partial_writes() {
+    use matinee::{Input, MatineeRuntime, Start};
+    use ow_core::notyet::Missing;
+
+    let assert_refused_write_free = |world: &mut World, op: ObjRef, pawn: ObjRef, expected_substr: &str| {
+        let mut rt = MatineeRuntime::default();
+        rt.register_op(op, Start::AtLoad(vec!["Engine.SeqEvent_LevelLoaded".into()]), 0);
+        let pose_before = transform(&world.vm.space, pawn).unwrap();
+        let writes_before = world.vm.space.heap.committed_writes();
+        let err = rt.activate(&mut world.vm, op, Input::Play).unwrap_err();
+        let VmError::NotYet(ny) = err else { panic!("expected NotYet, got {err:?}") };
+        assert!(matches!(ny.missing, Missing::NotRead), "{ny}");
+        assert!(ny.what.contains(expected_substr), "{ny}");
+        assert!(!ow_core::notyet::is_partial_writes(&ny.what), "resident preflight must be write-free: {ny}");
+        assert_eq!(world.vm.space.heap.committed_writes(), writes_before, "zero heap writes on preflight refusal");
+        assert_eq!(transform(&world.vm.space, pawn).unwrap(), pose_before);
+        assert!(!rt.op_state(op).unwrap().active);
+    };
+
+    // 1. Unread track class (`InterpTrackFloatProp`).
+    {
+        let (mut world, _, pawn) = tick1_world(ParityMode::Off, "PHYS_Interpolating", false, 0);
+        let cls = world.vm.find_class("Engine.InterpTrackFloatProp").unwrap();
+        let bad_track = world.vm.space.alloc(cls, "FloatTrack_0", None, Origin::Runtime).unwrap();
+        let op = make_matinee_op(&mut world.vm, pawn, "G", vec![bad_track], 1.0, &["Completed", "Reversed"]);
+        assert_refused_write_free(&mut world, op, pawn, "InterpTrackFloatProp");
+    }
+
+    // 2. Quaternion `InterpTrackMove`.
+    {
+        let (mut world, _, pawn) = tick1_world(ParityMode::Off, "PHYS_Interpolating", false, 0);
+        let q_track = make_move_track(&mut world.vm, &[(0.0, [0.0; 3])], &[(0.0, [0.0; 3])], 0, 0, true);
+        let op = make_matinee_op(&mut world.vm, pawn, "G", vec![q_track], 1.0, &["Completed", "Reversed"]);
+        assert_refused_write_free(&mut world, op, pawn, "quaternion interpolation");
+    }
+
+    // 3. `InterpGroupDirector`.
+    {
+        let (mut world, _, pawn) = tick1_world(ParityMode::Off, "PHYS_Interpolating", false, 0);
+        let dir_cls = world.vm.find_class("Engine.InterpGroupDirector").unwrap();
+        let dir_group = world.vm.space.alloc(dir_cls, "DirGroup", None, Origin::Runtime).unwrap();
+        let data_cls = world.vm.find_class("Engine.InterpData").unwrap();
+        let data = world.vm.space.alloc(data_cls, "InterpData_Dir", None, Origin::Runtime).unwrap();
+        set_prop(&mut world.vm, data, "InterpLength", Value::Float(1.0));
+        set_prop(&mut world.vm, data, "InterpGroups", Value::array(vec![Value::Object(Some(dir_group))]));
+        let op_cls = world.vm.find_class("Engine.SeqAct_Interp").unwrap();
+        let op = world.vm.space.alloc(op_cls, "SeqAct_Dir", None, Origin::Runtime).unwrap();
+        set_prop(&mut world.vm, op, "PlayRate", Value::Float(1.0));
+        let link_ty = world.vm.space.classes.struct_by_path("Engine.Object.SeqVarLink").unwrap();
+        let layout = world.vm.space.classes.struct_layout(link_ty).unwrap();
+        let Value::Struct(zero) = layout.zero().clone() else { panic!() };
+        let mut fields = zero.fields.clone();
+        let (e_d, _) = layout.field(world.vm.space.names.find("LinkDesc").unwrap()).unwrap();
+        let (e_v, _) = layout.field(world.vm.space.names.find("LinkedVariables").unwrap()).unwrap();
+        fields[usize::try_from(e_d).unwrap()] = Value::Str("Data".into());
+        fields[usize::try_from(e_v).unwrap()] = Value::array(vec![Value::Object(Some(data))]);
+        set_prop(&mut world.vm, op, "VariableLinks", Value::array(vec![Value::structure(link_ty, fields)]));
+        assert_refused_write_free(&mut world, op, pawn, "InterpGroupDirector");
+    }
+
+    // 4. `bIsSkipped = true` and negative `PlayRate`.
+    {
+        let (mut world, _, pawn) = tick1_world(ParityMode::Off, "PHYS_Interpolating", false, 0);
+        let move_t = make_move_track(&mut world.vm, &[(0.0, [0.0; 3])], &[(0.0, [0.0; 3])], 0, 0, false);
+        let op = make_matinee_op(&mut world.vm, pawn, "G", vec![move_t], 1.0, &["Completed", "Reversed"]);
+        set_prop(&mut world.vm, op, "bIsSkipped", Value::Bool(true));
+        assert_refused_write_free(&mut world, op, pawn, "bIsSkipped");
+        set_prop(&mut world.vm, op, "bIsSkipped", Value::Bool(false));
+        set_prop(&mut world.vm, op, "PlayRate", Value::Float(-1.0));
+        assert_refused_write_free(&mut world, op, pawn, "negative PlayRate");
+    }
+
+    // 5. Actor with live `Attached` entry on active `MoveTrack`.
+    {
+        let (mut world, _, pawn) = tick1_world(ParityMode::Off, "PHYS_Interpolating", false, 0);
+        let wi = world.actors().borrow().world_info().unwrap();
+        set_prop(&mut world.vm, pawn, "Attached", Value::array(vec![Value::Object(Some(wi))]));
+        let move_t = make_move_track(&mut world.vm, &[(0.0, [0.0; 3]), (1.0, [5.0, 0.0, 0.0])], &[(0.0, [0.0; 3])], 0, 0, false);
+        let op = make_matinee_op(&mut world.vm, pawn, "G", vec![move_t], 1.0, &["Completed", "Reversed"]);
+        assert_refused_write_free(&mut world, op, pawn, "Actor.Attached");
+    }
+}
+
+/// `PHYS_Rotating` has no own-words reading in `NATIVE_ENGINE_CORE.md`: under rule R3 it stays strictly
+/// `NotYet::not_read` for both `bRotateToDesired = false` and `true`, in both `Off` and `Reference`, leaving
+/// `Rotation` untouched.
+#[test]
+fn phys_rotating_stays_strictly_not_yet_for_both_rotate_to_desired_values() {
+    use matinee::MatineeRuntime;
+    use ow_core::notyet::Missing;
+
+    for parity in [ParityMode::Off, ParityMode::Reference] {
+        for rotate_to_desired in [false, true] {
+            let (mut world, _, pawn) = tick1_world(parity, "PHYS_Rotating", rotate_to_desired, 1820);
+            set_pose(&mut world.vm, pawn, [1.0, 2.0, 3.0], Rotator::new(0, 4096, 0));
+            let rt = Rc::new(RefCell::new(MatineeRuntime::default()));
+            install_physics_with_matinee(&mut world, MatineeBindings::default(), rt).unwrap();
+            let err = world.tick(0.25).unwrap_err();
+            let WorldError::Vm(VmError::NotYet(ny)) = err else {
+                panic!("expected NotYet for PHYS_Rotating ({parity:?}, bRotateToDesired={rotate_to_desired}), got {err:?}");
+            };
+            assert!(matches!(ny.missing, Missing::NotRead), "{ny}");
+            assert_eq!(ny.record, ENGINE_RECORD);
+            assert!(ny.what.contains("the rotating physics"), "{ny}");
+            assert_eq!(
+                transform(&world.vm.space, pawn).unwrap().1,
+                Rotator::new(0, 4096, 0),
+                "Rotation must remain untouched on NotYet refusal"
+            );
+        }
+    }
+}
+
+/// Full Off-mode map bring-up (`bring_up_play_world`) and local-player spawn expose the spawned controller and
+/// possessed pawn in [`LoadSummary::player`] and [`WorldFrame::player`] across [`WorldLink`] ticks, and
+/// [`register_host_off_packs`] succeeds cleanly in Off.
+#[test]
+fn off_map_bringup_and_player_spawn_expose_player_in_summary_and_frames() {
+    use ow_vm::api::NativeCall;
+
+    let build: Builder = Box::new(|| {
+        let (mut world, report_summary, placed_pawn) = tick1_world(ParityMode::Off, "PHYS_None", false, 0);
+        register_host_off_packs(&mut world.vm).map_err(|e| e.to_string())?;
+        world.set_state_step(Rc::new(ow_vm::states::process_state)).map_err(|e| e.to_string())?;
+
+        // Synthetic `ToyGame.Login` spawns a PlayerController and a player Pawn at (100, -50, 25) yaw 8192.
+        world
+            .vm
+            .register_native(
+                "ToyGame.Login(string,string,int,string)",
+                Rc::new(|c: &mut NativeCall<'_>| {
+                    let this = c.this.expect("Login on ToyGame");
+                    let pc_cls = c.vm.find_class("Engine.PlayerController")?;
+                    let pc = ow_world::actors::spawn(c.vm, this, &ow_world::actors::SpawnRequest::new(Some(pc_cls)))?
+                        .expect("PlayerController spawned");
+                    let pawn_cls = c.vm.find_class("Engine.Pawn")?;
+                    let pawn = ow_world::actors::spawn(c.vm, pc, &ow_world::actors::SpawnRequest::new(Some(pawn_cls)))?
+                        .expect("Player Pawn spawned");
+                    set_pose(c.vm, pawn, [100.0, -50.0, 25.0], Rotator::new(0, 8192, 0));
+                    set_prop(c.vm, pc, "Pawn", Value::Object(Some(pawn)));
+                    Ok(Value::Object(Some(pc)))
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+        world
+            .vm
+            .register_native("ToyGame.PostLogin(object)", Rc::new(|_c: &mut NativeCall<'_>| Ok(Value::None)))
+            .map_err(|e| e.to_string())?;
+
+        // Keep placed pawn at a distinct coordinate so we can tell it apart from the spawned player pawn.
+        set_pose(&mut world.vm, placed_pawn, [1.0, 2.0, 3.0], Rotator::default());
+
+        let player = make_local_player(&mut world, LOCAL_PLAYER_CLASS).map_err(|e| e.to_string())?;
+        let mut harness_notes = Vec::new();
+        let brought = bring_up_play_world(&mut world, "Tick1_P", Some("Engine.ToyGame"), player, &mut harness_notes)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(brought.play_actor.index, 0);
+
+        let mut summary = report_summary;
+        summary.actors = world.actors().borrow().list().len();
+        summary.pending = brought
+            .map_bring_up
+            .bring_up
+            .pending
+            .iter()
+            .chain(&brought.map_bring_up.pending)
+            .map(ToString::to_string)
+            .collect();
+        summary.harness_notes = harness_notes;
+        install_physics(&mut world, MatineeBindings::default())?;
+        Ok((world, summary))
+    });
+
+    let (mut link, summary) = WorldLink::spawn(build).unwrap();
+    let player = summary.player.as_ref().expect("spawned player exposed in LoadSummary");
+    assert_eq!(player.index, 0);
+    assert_eq!(player.controller_class, "Engine.PlayerController");
+    let pawn = player.pawn.as_ref().expect("possessed player pawn exposed");
+    assert_eq!(pawn.class, "Engine.Pawn");
+    assert_eq!(pawn.location, [100.0, -50.0, 25.0]);
+    assert_eq!(pawn.rotation.yaw, 8192);
+    assert!(!summary.harness_notes.is_empty());
+    let text = summary.text();
+    assert!(text.contains("world harness input: host map bring-up Tick1_P"), "{text}");
+    assert!(text.contains("world player index 0 controller"), "{text}");
+
+    let f1 = link.tick(1.0 / 60.0);
+    assert_eq!(f1.halted, None);
+    assert_eq!(f1.ticks, 1);
+    assert_eq!(f1.player.as_ref(), Some(player));
+    assert_eq!(f1.pawns.len(), 2, "placed pawn plus spawned player pawn");
+}
+
+/// `ParityMode::Reference` invariance across all new H-WORLD-TICK1 surfaces: `register_host_off_packs` is a no-op,
+/// `bring_up_play_world` and `MatineeRuntime` refuse with `NotYet::not_ported` write-free, and
+/// `install_physics_with_matinee` matches `physics_rule` without activating or advancing any Matinee op.
+#[test]
+fn parity_mode_reference_stays_invariant_for_bringup_packs_and_matinee_runtime() {
+    use matinee::{Input, MatineeRuntime, Start};
+    use ow_core::notyet::Missing;
+
+    let (mut world, _, pawn) = tick1_world(ParityMode::Reference, "PHYS_Interpolating", false, 0);
+    let writes_0 = world.vm.space.heap.committed_writes();
+
+    // 1. `register_host_off_packs` is a no-op in Reference.
+    register_host_off_packs(&mut world.vm).unwrap();
+    assert_eq!(world.vm.space.heap.committed_writes(), writes_0);
+
+    // 2. `bring_up_play_world` refuses with NotPorted write-free in Reference.
+    let lp_cls = world.vm.find_class(LOCAL_PLAYER_CLASS).unwrap();
+    let player = world.vm.space.alloc(lp_cls, "LP_Ref", None, Origin::Runtime).unwrap();
+    let writes_1 = world.vm.space.heap.committed_writes();
+    let mut notes = Vec::new();
+    let err = bring_up_play_world(&mut world, "Tick1_P", Some("Engine.ToyGame"), player, &mut notes).unwrap_err();
+    let VmError::NotYet(ny) = err else { panic!("expected NotYet, got {err:?}") };
+    assert!(matches!(ny.missing, Missing::NotPorted), "{ny}");
+    assert_eq!(world.vm.space.heap.committed_writes(), writes_1);
+    assert!(notes.is_empty());
+
+    // 3. `MatineeRuntime::activate` and `tick` refuse with NotPorted write-free in Reference.
+    let move_t = make_move_track(&mut world.vm, &[(0.0, [0.0; 3]), (1.0, [50.0, 0.0, 0.0])], &[(0.0, [0.0; 3])], 0, 0, false);
+    let op = make_matinee_op(&mut world.vm, pawn, "G", vec![move_t], 1.0, &["Completed", "Reversed"]);
+    let mut rt = MatineeRuntime::default();
+    rt.register_op(op, Start::AtLoad(vec!["Engine.SeqEvent_LevelLoaded".into()]), 0);
+    let writes_2 = world.vm.space.heap.committed_writes();
+    let err_a = rt.activate(&mut world.vm, op, Input::Play).unwrap_err();
+    assert!(matches!(err_a, VmError::NotYet(ref n) if matches!(n.missing, Missing::NotPorted)), "{err_a:?}");
+    let err_t = rt.tick(&mut world.vm, 0.25).unwrap_err();
+    assert!(matches!(err_t, VmError::NotYet(ref n) if matches!(n.missing, Missing::NotPorted)), "{err_t:?}");
+    assert_eq!(world.vm.space.heap.committed_writes(), writes_2);
+
+    // 4. `physics_step_with_matinee` matches `physics_rule` in Reference (unbound -> NotPorted, bound AtLoad -> LayerAbsent).
+    let unbound = physics_step_with_matinee(&world.vm, pawn, &MatineeBindings::default(), &rt).unwrap_err();
+    assert!(matches!(unbound.missing, Missing::NotPorted), "{unbound}");
+
+    let mut bindings = MatineeBindings::default();
+    bindings.ops = 1;
+    bindings.bound.insert(pawn);
+    bindings.by_actor.entry(pawn).or_default().insert(op);
+    bindings.starts.insert(op, Start::AtLoad(vec!["Engine.SeqEvent_LevelLoaded".into()]));
+    let bound_ref = physics_step_with_matinee(&world.vm, pawn, &bindings, &rt).unwrap_err();
+    assert!(matches!(bound_ref.missing, Missing::LayerAbsent(_)), "{bound_ref}");
 }
 
 /// Sanctuary on the installed game (`OW_BL2_ROOT`): the map loads into a world on the world thread and is ticked for

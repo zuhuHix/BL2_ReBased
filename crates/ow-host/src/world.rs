@@ -1,7 +1,11 @@
-//! Owner: lane H-WORLD. The loaded world behind the play mode: a map's placed actors in an `ow_world` [`World`]
-//! (W5-MAPLOAD's `load_map`), ticked once per play step, with the placed pawns' transforms handed back for drawing.
+//! Owner: lane H-WORLD (extended by lane H-WORLD-TICK1). The loaded world behind the play mode: a map's placed actors
+//! in an `ow_world` [`World`] (`load_map`, plus full `ParityMode::Off` map bring-up and local-player spawn matching
+//! `ow-cli`'s `combat::map_route::build`), ticked once per play step, with the placed pawns' and spawned player's
+//! transforms handed back for drawing.
 //!
-//! AI-assisted (Claude Code). Decision: `docs/decisions/2026-11/2026-11-19-01-*`.
+//! AI-assisted (Claude Code; extended by Antigravity / Gemini 4 Neon). Decisions:
+//! `docs/decisions/2026-11/2026-11-19-01-*`, `docs/decisions/2026-11/2026-11-19-22-*`,
+//! `docs/decisions/2026-11/2026-11-19-53-*`, `docs/decisions/2026-12/2026-12-07-NNN-*`.
 //!
 //! **Where the world runs.** `World` and its `Vm` are `!Send` (D18), and the VM wants a deep stack
 //! (`ow_vm::interp::STACK_SIZE`, as `ow-cli` runs every VM command). So [`WorldLink::spawn`] starts one thread with
@@ -10,9 +14,20 @@
 //! world sees exactly one tick per play step, of the play step's length, whatever the frame times. Nothing but
 //! [`WorldFrame`] and [`LoadSummary`] (plain data) comes back across the channel.
 //!
+//! **Off-mode map bring-up and player spawn** ([`build_installed`], [`bring_up_play_world`]). In `ParityMode::Off`,
+//! `build_installed` mirrors `ow-cli`'s `combat::map_route::build`: it registers the Off native packs, installs the
+//! `ow_vm::states::process_state` state-code step, sets up `WillowGlobals` with `GD_Globals.General.Globals` and
+//! `Engine.LocalPlayer` (both logged transparently as UNVERIFIED harness inputs), runs `load_map`, runs
+//! `bring_up_map_for_play` (`RouteMode::EveryActor`, `reset_time: true`) using the install's configured default game,
+//! and runs `spawn_play_actor` (`NetIdAnswer::Empty`, `ROLE_SimulatedProxy`). The spawned player controller and its
+//! possessed pawn (when live with a readable transform) are exposed in [`LoadSummary::player`] and
+//! [`WorldFrame::player`]. In `ParityMode::Reference`, `build_installed` keeps the pre-existing `load_map`-only path
+//! with no Off packs, no bring-up, and no Matinee tick hook (rule R3).
+//!
 //! **What a tick does.** `World::tick(dt)`, which advances the world clock and writes `WorldInfo.TimeSeconds`,
-//! `RealTimeSeconds` and `DeltaSeconds`, then ticks the actors (`ow_world::world`, module notes). Afterwards the link
-//! reads back `TimeSeconds`, `DeltaSeconds` and each placed pawn's `Location` and `Rotation`.
+//! `RealTimeSeconds` and `DeltaSeconds`, ticks the actors (`ow_world::world`, module notes), and runs registered
+//! Off-only world tick hooks (including [`matinee::MatineeRuntime`]). Afterwards the link reads back `TimeSeconds`,
+//! `DeltaSeconds`, each placed pawn's `Location` and `Rotation`, and the local player's controller/pawn metadata.
 //!
 //! **When a tick fails** (an unread native's `NotYet`, a script error), the world is *halted*: the error is kept with
 //! the tick it happened on, and no later tick runs, because a world stopped partway through its actor pass is not a
@@ -20,25 +35,30 @@
 //! failure inside the actor pass the tick has advanced the clock, written the `WorldInfo` time fields and may have
 //! run earlier actors' script, so the halt says it stopped after partial writes ([`Halt::partial_writes`]). A tick
 //! refused before the clock advanced (a NaN delta) wrote nothing and says so (review r3 of #436). Either way the world
-//! refuses every later tick itself ([`step`] on a halted frame does nothing), not only its link. The play mode goes on (the pawn's movement is the host's, not the world's);
-//! [`WorldFrame::halted`] says why the world stopped, and the play report prints it. No `NotYet` is turned into a
-//! value here (rule R3).
+//! refuses every later tick itself ([`step`] on a halted frame does nothing), not only its link. The play mode goes on
+//! (the pawn's movement is the host's, not the world's); [`WorldFrame::halted`] says why the world stopped, and the
+//! play report prints it. No `NotYet` is turned into a value here (rule R3).
 //!
 //! **The physics step.** The world asks its host for the physics of every actor whose `Physics` is not `PHYS_None`.
-//! [`install_physics`] answers with [`physics_rule`] per mode (lane H-PHYSICS-MODES, decision 2026-11-19-22): an
-//! interpolating actor no loaded Matinee op names moves nothing; every other mode answers `NotYet` naming its
-//! question. The Matinee scan ([`matinee_bound`]) runs once, after the map load.
+//! - [`install_physics`] answers with the standalone static [`physics_rule`] per mode (lane H-PHYSICS-MODES, decision
+//!   2026-11-19-22).
+//! - [`install_physics_with_matinee`] pairs [`matinee::MatineeRuntime`] (Off-only) with the physics step:
+//!   - `PHYS_None`: no-op.
+//!   - `PHYS_Interpolating`: unbound actors are a no-op in Off (NotPorted in Reference); bound actors whose ops are
+//!     all managed by `MatineeRuntime` do not block physics while inactive (`!bIsPlaying`) and are advanced by
+//!     `MatineeRuntime::tick` when active (level-load or explicitly activated), while unread track classes/features,
+//!     incomplete scans/graphs, unmanaged ops, and `Reference` remain strictly `NotYet`.
+//!   - `PHYS_Rotating`, `PHYS_Walking`, `PHYS_Falling`, `PHYS_NavMeshWalking`, and every other mode remain strictly
+//!     `NotYet::not_read` (rule R3: rotating physics has no own-words reading in `NATIVE_ENGINE_CORE.md`, and
+//!     non-player walking / nav-mesh walking / `World::tick`'s `Base` condition remain unread).
 //!
-//! **What stays `NotYet`** before any tick: W5-MAPLOAD's three pending steps (the begin-play pass, the game info,
-//! the local player), listed in [`LoadSummary::pending`]. Their implementer is a separate lane (NATIVE_MAP_LOAD.md);
-//! this module does not run or stand in for them.
-//!
-//! **Pawns.** A placed actor whose class derives from `Engine.Pawn` is reported with its object path, class, archetype
-//! path (from its export's archetype, when it has one) and its `Location` / `Rotation` after each tick. The drawer
-//! reads each pawn's look from the archetype through its own store (`crate::anim::pawns`), so drawing never reads
-//! from, or loads into, the world's object space.
+//! **Pawns.** A placed or spawned actor whose class derives from `Engine.Pawn` is reported with its object path,
+//! class, archetype path (from its export's archetype, when it has one) and its `Location` / `Rotation` after each
+//! tick. The drawer reads each pawn's look from the archetype through its own store (`crate::anim::pawns`), so drawing
+//! never reads from, or loads into, the world's object space.
 
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
@@ -49,26 +69,43 @@ use ow_balance::types::{
     AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
 };
 use ow_core::units::Rotator;
-use ow_core::{PackageName, ParityMode};
+use ow_core::{ObjectPath, PackageName, ParityMode};
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::{ObjectSpace, Origin};
 use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativePack, Vm};
 use ow_vm::error::VmError;
+use ow_world::actors::ROLE_SIMULATED_PROXY;
+use ow_world::world::mapload::bringup::{BringUpOptions, MapBringUp, RouteMode, bring_up_map_for_play};
+use ow_world::world::mapload::game_info::{GameInfoInput, installed_default_game};
+use ow_world::world::mapload::player::{
+    NetIdAnswer, PlayActor, PlayActorInput, PlayActorOutcome, make_local_player, spawn_play_actor,
+};
 use ow_world::world::mapload::{MapReport, load_map};
 use ow_world::world::{BalanceState, World, WorldError};
 
 /// The class whose placed subclasses are reported as pawns.
 pub const PAWN_CLASS: &str = "Engine.Pawn";
 
-/// One placed pawn as the world last left it.
+/// The installed globals definition (`NATIVE_WILLOW_GLOBALS.md` section 2), matching `combat::map_route`.
+pub const GLOBALS_DEFINITION: &str = "GD_Globals.General.Globals";
+
+/// The engine's local player class, matching `combat::map_route`.
+pub const LOCAL_PLAYER_CLASS: &str = "Engine.LocalPlayer";
+
+/// Key under which `ow-host` registers its Off-only [`matinee::MatineeRuntime`] per-tick hook on `ow-world`.
+pub const MATINEE_TICK_HOOK_KEY: &str = "ow-host::matinee";
+
+/// One placed or spawned pawn as the world last left it.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PawnActor {
     /// The actor's full object path: its map file's package name, then its path in that file
-    /// (`Sanctuary_P.TheWorld.PersistentLevel.WillowAIPawn_3`), so two levels' actors of the same name stay apart.
+    /// (`Sanctuary_P.TheWorld.PersistentLevel.WillowAIPawn_3`), or its runtime object name for dynamically spawned
+    /// pawns, so two levels' actors of the same name stay apart.
     pub path: String,
     /// Its class path.
     pub class: String,
@@ -80,7 +117,30 @@ pub struct PawnActor {
     pub rotation: Rotator,
 }
 
-/// What a tick left: the world clock as the `WorldInfo` holds it, the pawns, and why the world stopped if it did.
+/// The local player's spawned controller and possessed pawn as the world holds them (lane H-WORLD-TICK1).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerActor {
+    /// Controller class path (e.g. `WillowGame.WillowPlayerController`).
+    pub controller_class: String,
+    /// Controller object path or runtime name.
+    pub controller_path: String,
+    /// Player index in `GamePlayers` (`NetPlayerIndex` when declared, else its `local_players` index).
+    pub index: u8,
+    /// Possessed pawn, when `Controller.Pawn` is set, live, and has a readable transform.
+    pub pawn: Option<PawnActor>,
+}
+
+/// Result of [`bring_up_play_world`]: the map bring-up report and spawned play actor.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct PlayBringUp {
+    pub map_bring_up: MapBringUp,
+    pub play_actor: PlayActor,
+}
+
+/// What a tick left: the world clock as the `WorldInfo` holds it, the pawns, the player metadata, and why the world
+/// stopped if it did.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct WorldFrame {
@@ -92,6 +152,8 @@ pub struct WorldFrame {
     pub pawns: Vec<PawnActor>,
     /// Placed pawns left out because their transform cannot be read: path and reason.
     pub unplaced: Vec<String>,
+    /// The local player's controller and possessed pawn, when spawned.
+    pub player: Option<PlayerActor>,
     pub halted: Option<Halt>,
 }
 
@@ -112,7 +174,7 @@ pub struct Halt {
     pub partial_writes: bool,
 }
 
-/// What loading the map did, as plain data.
+/// What loading the map (and, in Off, bringing it up and spawning the local player) did, as plain data.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LoadSummary {
@@ -125,12 +187,16 @@ pub struct LoadSummary {
     /// Refused actors by class with the first reason, over all levels.
     pub refused: Vec<(String, usize, String)>,
     pub missing_levels: Vec<String>,
-    /// The `NotYet`s the map load leaves (W5-MAPLOAD's three).
+    /// The `NotYet`s the map load (or, after bring-up, the unmodeled bring-up subsystems) leave.
     pub pending: Vec<String>,
-    /// The pawns as placed, before any tick.
+    /// The pawns as placed/spawned, before any tick.
     pub pawns: Vec<PawnActor>,
     /// Placed pawns left out because their transform cannot be read: path and reason.
     pub unplaced: Vec<String>,
+    /// The local player's controller and possessed pawn after Off map bring-up and player spawn, when run.
+    pub player: Option<PlayerActor>,
+    /// Transparent harness input lines logged during map bring-up and player spawn.
+    pub harness_notes: Vec<String>,
     /// How long opening the store and loading the map took.
     pub load_time: Duration,
 }
@@ -160,7 +226,8 @@ impl LoadSummary {
         }
     }
 
-    /// The report's lines: one for the load, one per level, one per refused class and pending step.
+    /// The report's lines: one for the load, one per level, one per refused class, pending step, harness note, player,
+    /// and pawn.
     pub fn text(&self) -> String {
         use std::fmt::Write as _;
         let mut out = String::new();
@@ -189,6 +256,12 @@ impl LoadSummary {
         for p in &self.pending {
             let _ = writeln!(out, "world pending: {p}");
         }
+        for h in &self.harness_notes {
+            let _ = writeln!(out, "world {h}");
+        }
+        if let Some(player) = &self.player {
+            let _ = writeln!(out, "world player {}", player_text(player));
+        }
         for p in &self.pawns {
             let _ = writeln!(out, "world pawn {}", pawn_text(p));
         }
@@ -212,6 +285,14 @@ pub fn pawn_text(p: &PawnActor) -> String {
         f(p.location[2]),
         p.rotation.yaw
     )
+}
+
+/// One local player's line: index, controller path/class, and possessed pawn when present.
+pub fn player_text(p: &PlayerActor) -> String {
+    match &p.pawn {
+        Some(pawn) => format!("index {} controller {} ({}), pawn {}", p.index, p.controller_path, p.controller_class, pawn_text(pawn)),
+        None => format!("index {} controller {} ({}), no pawn", p.index, p.controller_path, p.controller_class),
+    }
 }
 
 /// The world as the play loop sees it: one tick per play step. [`WorldLink`] is the real one; tests give their own.
@@ -269,6 +350,7 @@ impl WorldLink {
         let last = WorldFrame {
             pawns: summary.pawns.clone(),
             unplaced: summary.unplaced.clone(),
+            player: summary.player.clone(),
             ..WorldFrame::default()
         };
         Ok((WorldLink { requests: Some(request_tx), replies: reply_rx, thread: Some(thread), last }, summary))
@@ -343,6 +425,16 @@ fn serve(
             return;
         }
     }
+    match read_player(&world.vm) {
+        Ok(player) => {
+            summary.player = player.clone();
+            frame.player = player;
+        }
+        Err(e) => {
+            let _ = load.send(Err(format!("reading the local player: {e}")));
+            return;
+        }
+    }
     if load.send(Ok(summary)).is_err() {
         return;
     }
@@ -373,21 +465,24 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
             frame.halted = Some(Halt { tick, message: e.to_string(), not_yet, partial_writes });
         }
     }
-    type ReadBack = (Option<f32>, Option<f32>, (Vec<PawnActor>, Vec<String>));
-    let mut read = || -> Result<ReadBack, VmError> {
+    type ReadBack = (Option<f32>, Option<f32>, (Vec<PawnActor>, Vec<String>), Option<PlayerActor>);
+    let mut read_back = || -> Result<ReadBack, VmError> {
         let wi = world.actors().try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.world_info();
         let (t, d) = match wi {
             Some(wi) => (float(&world.vm.space, wi, "TimeSeconds"), float(&world.vm.space, wi, "DeltaSeconds")),
             None => (None, None),
         };
-        Ok((t, d, pawns(&mut world.vm)?))
+        let p = pawns(&mut world.vm)?;
+        let player = read_player(&world.vm)?;
+        Ok((t, d, p, player))
     };
-    match read() {
-        Ok((t, d, (p, unplaced))) => {
+    match read_back() {
+        Ok((t, d, (p, unplaced), player)) => {
             frame.time_seconds = t;
             frame.delta_seconds = d;
             frame.pawns = p;
             frame.unplaced = unplaced;
+            frame.player = player;
         }
         Err(e) if frame.halted.is_none() => {
             frame.halted = Some(Halt {
@@ -401,16 +496,26 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
     }
 }
 
-/// Property `name` of `o` when the class declares it.
+/// Property `name` of `o` when the class declares it as a scalar (`array_dim == 1`).
 fn read(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<Value> {
     let class = space.heap.get(o).ok()?.class;
     let p = space.prop(class, name)?;
+    let decl = space.classes.decl(p)?;
+    if decl.array_dim != 1 {
+        return None;
+    }
     space.read(o, PropAddr::scalar(p)).ok().cloned()
 }
 
 fn float(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<f32> {
-    match read(space, o, name) {
-        Some(Value::Float(f)) => Some(f),
+    let class = space.heap.get(o).ok()?.class;
+    let p = space.prop(class, name)?;
+    let decl = space.classes.decl(p)?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Float) {
+        return None;
+    }
+    match space.read(o, PropAddr::scalar(p)).ok()? {
+        Value::Float(f) if f.is_finite() => Some(*f),
         _ => None,
     }
 }
@@ -418,28 +523,45 @@ fn float(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<f32> {
 fn field<'v>(space: &ObjectSpace, v: &'v Value, name: &str) -> Option<&'v Value> {
     let s = v.as_struct()?;
     let layout = space.classes.struct_layout(s.ty)?;
-    let (entry, _) = layout.field(space.names.find(name)?)?;
+    let (entry, decl) = layout.field(space.names.find(name)?)?;
+    if decl.array_dim != 1 {
+        return None;
+    }
     s.fields.get(usize::try_from(entry).ok()?)
 }
 
-/// `X`, `Y`, `Z` of a vector value: `None` unless all three are floats.
+fn field_with_decl<'v>(
+    space: &'v ObjectSpace,
+    v: &'v Value,
+    name: &str,
+) -> Option<(&'v Value, &'v ow_object::layout::PropertyDecl)> {
+    let s = v.as_struct()?;
+    let layout = space.classes.struct_layout(s.ty)?;
+    let (entry, decl) = layout.field(space.names.find(name)?)?;
+    if decl.array_dim != 1 {
+        return None;
+    }
+    Some((s.fields.get(usize::try_from(entry).ok()?)?, decl))
+}
+
+/// `X`, `Y`, `Z` of a vector value: `None` unless all three are finite scalar floats.
 fn vector_of(space: &ObjectSpace, v: &Value) -> Option<[f32; 3]> {
     let mut out = [0.0f32; 3];
     for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
-        match field(space, v, axis) {
-            Some(Value::Float(f)) => out[i] = *f,
+        match field_with_decl(space, v, axis) {
+            Some((Value::Float(f), d)) if matches!(d.kind, PropKind::Float) && f.is_finite() => out[i] = *f,
             _ => return None,
         }
     }
     Some(out)
 }
 
-/// `Pitch`, `Yaw`, `Roll` of a rotator value: `None` unless all three are ints.
+/// `Pitch`, `Yaw`, `Roll` of a rotator value: `None` unless all three are scalar ints.
 fn rotator_of(space: &ObjectSpace, v: &Value) -> Option<Rotator> {
     let mut r = [0i32; 3];
     for (i, axis) in ["Pitch", "Yaw", "Roll"].iter().enumerate() {
-        match field(space, v, axis) {
-            Some(Value::Int(n)) => r[i] = *n,
+        match field_with_decl(space, v, axis) {
+            Some((Value::Int(n), d)) if matches!(d.kind, PropKind::Int) => r[i] = *n,
             _ => return None,
         }
     }
@@ -454,6 +576,42 @@ fn transform(space: &ObjectSpace, o: ObjRef) -> Result<([f32; 3], Rotator), &'st
     let rotation = read(space, o, "Rotation").ok_or("no Rotation")?;
     let rotation = rotator_of(space, &rotation).ok_or("its Rotation is not a rotator")?;
     Ok((location, rotation))
+}
+
+/// Full object path and optional archetype path of `o` (export path for map/resource objects; runtime name for spawned
+/// objects).
+fn object_path_and_archetype(vm: &Vm, o: ObjRef) -> Result<(String, Option<String>), VmError> {
+    let object = vm.space.heap.get(o)?;
+    Ok(match object.origin {
+        Origin::Export { package, index } | Origin::Resource { package, index } => {
+            let pkg = vm.defs.packages().get(package);
+            let path = format!("{}.{}", pkg.name, pkg.path_of(index).unwrap_or_default());
+            let archetype = pkg
+                .object(index)
+                .ok()
+                .map(|e| e.archetype)
+                .filter(|&a| a != 0)
+                .and_then(|a| pkg.path_of(a).ok());
+            (path, archetype)
+        }
+        _ => (vm.space.names.text(object.name).into_owned(), None),
+    })
+}
+
+/// Builds a [`PawnActor`] snapshot for live pawn `o`, or `Err(reason)` if its transform cannot be read.
+fn pawn_actor_of(vm: &Vm, o: ObjRef) -> Result<Result<PawnActor, String>, VmError> {
+    let (path, archetype) = object_path_and_archetype(vm, o)?;
+    let (location, rotation) = match transform(&vm.space, o) {
+        Ok(t) => t,
+        Err(why) => return Ok(Err(format!("{path}: {why}"))),
+    };
+    Ok(Ok(PawnActor {
+        path,
+        class: ow_attr::eval::class_path(&vm.space, o),
+        archetype,
+        location,
+        rotation,
+    }))
 }
 
 /// The listed actors whose class derives from [`PAWN_CLASS`] and that are not destroyed, in list order; and, apart,
@@ -474,36 +632,58 @@ fn pawns(vm: &mut Vm) -> Result<(Vec<PawnActor>, Vec<String>), VmError> {
         if object.destroyed || !vm.space.classes.is_child_of(object.class, pawn_class) {
             continue;
         }
-        let (path, archetype) = match object.origin {
-            Origin::Export { package, index } | Origin::Resource { package, index } => {
-                let pkg = vm.defs.packages().get(package);
-                let path = format!("{}.{}", pkg.name, pkg.path_of(index).unwrap_or_default());
-                let archetype = pkg
-                    .object(index)
-                    .ok()
-                    .map(|e| e.archetype)
-                    .filter(|&a| a != 0)
-                    .and_then(|a| pkg.path_of(a).ok());
-                (path, archetype)
-            }
-            _ => (String::new(), None),
-        };
-        let (location, rotation) = match transform(&vm.space, o) {
-            Ok(t) => t,
-            Err(why) => {
-                unplaced.push(format!("{path}: {why}"));
-                continue;
-            }
-        };
-        out.push(PawnActor {
-            path,
-            class: ow_attr::eval::class_path(&vm.space, o),
-            archetype,
-            location,
-            rotation,
-        });
+        match pawn_actor_of(vm, o)? {
+            Ok(p) => out.push(p),
+            Err(why) => unplaced.push(why),
+        }
     }
     Ok((out, unplaced))
+}
+
+/// Reads the first live local player controller and its possessed pawn (if any) from the world's `Actors` service.
+pub fn read_player(vm: &Vm) -> Result<Option<PlayerActor>, VmError> {
+    let Ok(actors) = ow_world::actors::actors_of(vm) else {
+        return Ok(None);
+    };
+    let local = actors
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+        .local_players()
+        .to_vec();
+    for (pos, ctrl) in local.into_iter().enumerate() {
+        let obj = vm.space.heap.get(ctrl)?;
+        if obj.destroyed {
+            continue;
+        }
+        let (controller_path, _) = object_path_and_archetype(vm, ctrl)?;
+        let controller_class = ow_attr::eval::class_path(&vm.space, ctrl);
+        let index = match read(&vm.space, ctrl, "NetPlayerIndex") {
+            Some(Value::Byte(b)) => b,
+            _ => u8::try_from(pos).unwrap_or(u8::MAX),
+        };
+        let pawn = match read_scalar_object(&vm.space, ctrl, "Pawn") {
+            Some(p) if vm.space.heap.get(p).is_ok_and(|o| !o.destroyed) => match pawn_actor_of(vm, p)? {
+                Ok(actor) => Some(actor),
+                Err(_) => None,
+            },
+            _ => None,
+        };
+        return Ok(Some(PlayerActor { controller_class, controller_path, index, pawn }));
+    }
+    Ok(None)
+}
+
+fn read_scalar_object(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<ObjRef> {
+    let class = space.heap.get(o).ok()?.class;
+    let p = space.prop(class, name)?;
+    let decl = space.classes.decl(p)?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
+        return None;
+    }
+    match space.read(o, PropAddr::scalar(p)).ok()? {
+        Value::Object(opt) => *opt,
+        _ => None,
+    }
 }
 
 /// The Matinee op class (NATIVE_KISMET_MATINEE.md: the op binds its group actors through object-variable links).
@@ -650,13 +830,23 @@ pub fn read_op_variables(vm: &mut Vm, op: ObjRef, out: &mut MatineeBindings) -> 
     Ok(())
 }
 
-/// [`matinee_bound`], then each op's start from the Kismet graph ([`matinee::start_of`]; lane H-MATINEE).
-pub fn scan_matinee(vm: &mut Vm, packages: &ow_core::DetSet<ow_package::PackageId>) -> Result<MatineeBindings, String> {
+/// [`matinee_bound`], then each op's start from the Kismet graph ([`matinee::start_of`]; lane H-MATINEE), returning
+/// both the bindings and the [`matinee::KismetGraph`].
+pub fn scan_matinee_with_graph(
+    vm: &mut Vm,
+    packages: &ow_core::DetSet<ow_package::PackageId>,
+) -> Result<(MatineeBindings, matinee::KismetGraph), String> {
     let mut bindings = matinee_bound(vm, packages).map_err(|e| format!("reading the Matinee bindings: {e}"))?;
     let graph = matinee::read_graph(vm, packages).map_err(|e| format!("reading the Kismet graph: {e}"))?;
     for &op in &graph.matinee {
         bindings.starts.insert(op, matinee::start_of(&graph, op));
     }
+    Ok((bindings, graph))
+}
+
+/// [`matinee_bound`], then each op's start from the Kismet graph ([`matinee::start_of`]; lane H-MATINEE).
+pub fn scan_matinee(vm: &mut Vm, packages: &ow_core::DetSet<ow_package::PackageId>) -> Result<MatineeBindings, String> {
+    let (bindings, _) = scan_matinee_with_graph(vm, packages)?;
     Ok(bindings)
 }
 
@@ -712,20 +902,30 @@ pub const PHYSICS_RECORD: &str = "NATIVE_PLAYER_MOVEMENT.md";
 
 /// The name of `o`'s `Physics` value in the property's enum, else its number.
 fn physics_name(space: &ObjectSpace, o: ObjRef) -> String {
-    let value = match read(space, o, "Physics") {
-        Some(Value::Byte(b)) => b,
+    let class = match space.heap.get(o) {
+        Ok(obj) => obj.class,
+        Err(_) => return "no Physics".into(),
+    };
+    let Some(p) = space.prop(class, "Physics") else {
+        return "no Physics".into();
+    };
+    let Some(decl) = space.classes.decl(p) else {
+        return "no Physics".into();
+    };
+    if decl.array_dim != 1 {
+        return "no Physics".into();
+    }
+    let value = match space.read(o, PropAddr::scalar(p)) {
+        Ok(Value::Byte(b)) => *b,
         _ => return "no Physics".into(),
     };
-    let name = space
-        .heap
-        .get(o)
-        .ok()
-        .and_then(|object| space.prop(object.class, "Physics"))
-        .and_then(|p| match space.classes.decl(p).map(|d| &d.kind) {
-            Some(ow_object::layout::PropKind::Byte { enum_: Some(e) }) => space.classes.enum_layout(*e),
-            _ => None,
-        })
-        .and_then(|layout| layout.values().get(usize::from(value)).map(|n| space.names.text(*n).into_owned()));
+    let name = match decl.kind {
+        PropKind::Byte { enum_: Some(e) } => space
+            .classes
+            .enum_layout(e)
+            .and_then(|layout| layout.values().get(usize::from(value)).map(|n| space.names.text(*n).into_owned())),
+        _ => None,
+    };
     name.unwrap_or_else(|| format!("Physics {value}"))
 }
 
@@ -795,25 +995,17 @@ pub const KISMET_RECORD: &str = "NATIVE_KISMET_MATINEE.md";
 /// The record of the actor tick and the modes it hands to physics.
 pub const ENGINE_RECORD: &str = "NATIVE_ENGINE_CORE.md";
 
-/// The host's physics for one placed actor of class `class` in physics mode `mode` (lane H-PHYSICS-MODES, decision
-/// 2026-11-19-22). `Ok` is a step that moves nothing; every other answer is a `NotYet` naming its question.
+/// The host's standalone static physics rule for one placed actor of class `class` in physics mode `mode` (lane
+/// H-PHYSICS-MODES, decision 2026-11-19-22). `Ok` is a step that moves nothing; every other answer is a `NotYet`
+/// naming its question.
 /// - `PHYS_None`: nothing (the world does not call physics for it; answered for completeness).
-/// - `PHYS_Interpolating`: in `ParityMode::Off`, an actor no loaded Matinee op names moves nothing. Stock UE3's
-///   interpolating mode is the one Matinee drives, and the world runs no other driver: it runs no Kismet, so the
-///   object variables empty at load stay empty. UNVERIFIED in the running game, and so is that the game's
-///   interpolating step does nothing else for such an actor. In `ParityMode::Reference` it answers `NotYet`: the C++
-///   reference has no host physics to stand in (rule R3). An actor a Matinee op names answers `NotYet` in every case
-///   (lane H-MATINEE, `matinee`): an op a level-load event starts, for that event and the playback (layer absent: the
-///   world runs no Kismet); one events from outside the graph can start, naming them (not read); one the graph does
-///   not start at load, for the startup paths outside the graph that are not ruled out (a script calling the op's
-///   `SetPosition`, and a touch from a spawn overlap when a touch reaches the op; not read); an incomplete graph, for
-///   its reasons (not read); an op whose start was not worked out, for the playback; an actor the scan cannot judge,
-///   `NotYet` (not read).
-/// - `PHYS_Walking` and `PHYS_Falling`: `NotYet`. The H4 mover is the player pawn's and is not applied to other pawns:
-///   the walking step itself is not read (NATIVE_PLAYER_MOVEMENT.md, "Not read yet"), a placed pawn's movement values
-///   are not read, its acceleration comes from a controller that does not exist before begin play, and the collision
-///   the mover uses lives on the host side, not with the world.
-/// - `PHYS_NavMeshWalking` (Gearbox's), `PHYS_Rotating` and every other mode: `NotYet` (not read).
+/// - `PHYS_Interpolating`: in `ParityMode::Off`, an actor no loaded Matinee op names moves nothing. In
+///   `ParityMode::Reference` it answers `NotYet`: the C++ reference has no host physics to stand in (rule R3). An
+///   actor a Matinee op names answers `NotYet` in every case here; when [`matinee::MatineeRuntime`] is installed via
+///   [`install_physics_with_matinee`], managed ops are stepped by the runtime and inactive ops do not block physics.
+/// - `PHYS_Walking` and `PHYS_Falling`: `NotYet` (walking step and non-player movement unread).
+/// - `PHYS_NavMeshWalking` (Gearbox's), `PHYS_Rotating` (no own-words reading of rotating physics in
+///   `NATIVE_ENGINE_CORE.md`), and every other mode: `NotYet` (not read).
 pub fn physics_rule(mode: &str, class: &str, driver: &Driver, parity: ParityMode) -> Result<(), ow_core::NotYet> {
     use ow_core::NotYet;
     match mode {
@@ -886,6 +1078,36 @@ pub fn physics_rule(mode: &str, class: &str, driver: &Driver, parity: ParityMode
     }
 }
 
+/// Evaluates the host's physics step for one actor with an installed [`matinee::MatineeRuntime`] (write-free).
+/// - In `ParityMode::Reference`, delegates unchanged to [`physics_rule`] (rule R3).
+/// - In `ParityMode::Off`, `PHYS_Interpolating` actors bound solely by ops managed in `runtime` do not block physics
+///   while inactive and are updated by `MatineeRuntime::tick` when active; incomplete scans/graphs, unmanaged ops,
+///   and every unread mode (`PHYS_Rotating`, `PHYS_Walking`, `PHYS_Falling`, `PHYS_NavMeshWalking`, ...) stay `NotYet`.
+pub fn physics_step_with_matinee(
+    vm: &Vm,
+    actor: ObjRef,
+    bindings: &MatineeBindings,
+    runtime: &matinee::MatineeRuntime,
+) -> Result<(), ow_core::NotYet> {
+    let mode = physics_name(&vm.space, actor);
+    let class = ow_attr::eval::class_path(&vm.space, actor);
+    if vm.parity != ParityMode::Off || mode != "PHYS_Interpolating" {
+        let driver = Driver::of(bindings, actor);
+        return physics_rule(&mode, &class, &driver, vm.parity);
+    }
+    if !bindings.complete() {
+        return physics_rule(&mode, &class, &Driver::Unknown, vm.parity);
+    }
+    if !bindings.bound.contains(&actor) {
+        return Ok(());
+    }
+    let Some(ops) = bindings.by_actor.get(&actor).filter(|ops| !ops.is_empty()) else {
+        return physics_rule(&mode, &class, &Driver::Bound, vm.parity);
+    };
+    let _any_active = runtime.check_actor_ops(vm, &class, ops)?;
+    Ok(())
+}
+
 /// Installs the host's physics step on `world` (`World::set_physics_step`): [`physics_rule`] for each actor, with
 /// `bindings` from [`matinee_bound`] over the loaded map, in the world VM's parity mode. While the scan is not
 /// complete ([`MatineeBindings::complete`]), every interpolating actor is [`Driver::Unknown`].
@@ -899,6 +1121,35 @@ pub fn install_physics(world: &mut World, bindings: MatineeBindings) -> Result<(
             physics_rule(&mode, &class, &driver, vm.parity).map_err(VmError::NotYet)
         }))
         .map_err(|e| e.to_string())
+}
+
+/// Installs the host's physics step together with [`matinee::MatineeRuntime`] (lane H-WORLD-TICK1):
+/// - Sets `World::set_physics_step` using [`physics_step_with_matinee`].
+/// - Registers an Off-only per-tick hook ([`MATINEE_TICK_HOOK_KEY`]) via `ow_world::world::add_tick_hook` so active
+///   and level-load `SeqAct_Interp` ops advance once per `World::tick(dt)`. No-op for the hook in `Reference`.
+pub fn install_physics_with_matinee(
+    world: &mut World,
+    bindings: MatineeBindings,
+    runtime: Rc<RefCell<matinee::MatineeRuntime>>,
+) -> Result<(), String> {
+    let bindings = Rc::new(bindings);
+    let phys_rt = Rc::clone(&runtime);
+    world
+        .set_physics_step(Rc::new(move |vm: &mut Vm, actor: ObjRef, _dt: f32| {
+            let rt = phys_rt.try_borrow().map_err(|_| VmError::ServiceBorrowed("MatineeRuntime"))?;
+            physics_step_with_matinee(vm, actor, &bindings, &rt).map_err(VmError::NotYet)
+        }))
+        .map_err(|e| e.to_string())?;
+    let tick_rt = runtime;
+    ow_world::world::add_tick_hook(
+        &mut world.vm,
+        MATINEE_TICK_HOOK_KEY,
+        Rc::new(move |vm: &mut Vm, dt: f32| {
+            let mut rt = tick_rt.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("MatineeRuntime"))?;
+            rt.tick(vm, dt)
+        }),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// The balance inputs of the play world: a host choice (normal playthrough, one player, level 1, no overpower), as
@@ -917,8 +1168,137 @@ pub fn play_balance() -> Result<BalanceState, String> {
     Ok(BalanceState::new(snapshot))
 }
 
-/// A world over the store at `cooked` in `mode` with `map` loaded: the Core natives, the behavior handlers, and in
-/// Off the INT localization roots of the install (as `ow-cli --slice-run` builds its VM). Runs on the world thread.
+/// Registers the Off-mode native packs and engine services required for map bring-up and local-player spawn,
+/// matching `ow-cli`'s `combat::world` and `combat::map_route::build`. No-op in `ParityMode::Reference`.
+pub fn register_host_off_packs(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    ow_world::world::online::register_offline_engine(vm)?;
+    ow_world::world::physx_level::set_physx_level(vm, ow_world::world::physx_level::HARNESS_PHYSX_LEVEL)?;
+    ow_inventory::equip::material_instances::register(vm)?;
+    ow_inventory::attach_mesh::bind_engine_attach(vm)?;
+    ow_inventory::manager::register_iterators(vm)?;
+    ow_inventory::pickup::register_get_inventory_pawn(vm)?;
+    ow_inventory::link6::register_play_ak_event(vm)?;
+    ow_inventory::equip::natives::register_remove_modifier(vm)?;
+    ow_behavior::kernel::register_get_behavior_context(vm)?;
+    ow_combat::starting_values::preload_kinds(vm)?;
+    ow_combat::links5_13_14::install_queries(vm)?;
+    ow_combat::links5_13_14::bind_resolve_context(vm)?;
+    ow_combat::protection_timer::bind_add_modifier(vm)?;
+    ow_skills::action_skill::special_move::register(vm)?;
+    ow_skills::action_skill::register_get_sm_component(vm)?;
+    ow_ai::awareness::vm::Pack.register(vm)?;
+    ow_inventory::globals::register(vm)?;
+    ow_behavior::kernel::natives::register_kernel_getter(vm)?;
+    Ok(())
+}
+
+fn host_script_err(message: String) -> VmError {
+    VmError::Script { function: "ow-host map bring-up".into(), message }
+}
+
+fn record_harness_note(world: &mut World, notes: &mut Vec<String>, line: String) {
+    notes.push(line.clone());
+    world.vm.log.push(line);
+}
+
+/// Sets up the world's `WillowGlobals` object and pawn data manager in `ParityMode::Off`, matching
+/// `combat::map_route::set_up_globals` (transparently logged as an UNVERIFIED harness input).
+fn set_up_globals(world: &mut World, notes: &mut Vec<String>) -> Result<(), VmError> {
+    record_harness_note(
+        world,
+        notes,
+        format!(
+            "harness input: the world's WillowGlobals from class defaults, TheGlobalsDefinition {GLOBALS_DEFINITION} \
+             (host map bring-up, SLICE_MAPLOAD.md section 3 step 2; UNVERIFIED)"
+        ),
+    );
+    let vm = &mut world.vm;
+    let class = vm.find_class("WillowGame.WillowGlobals")?;
+    let globals = ow_vm::interp::instantiate_from_defaults(vm, class)?;
+    let path = ObjectPath::parse(GLOBALS_DEFINITION).map_err(|e| host_script_err(format!("{GLOBALS_DEFINITION}: {e}")))?;
+    let found = vm.defs.find(&mut vm.space, &path);
+    vm.log.extend(vm.defs.take_log());
+    let definition = found?.ok_or_else(|| host_script_err(format!("{GLOBALS_DEFINITION}: no package holds it")))?;
+    let loaded = vm.defs.ensure_loaded(&mut vm.space, definition);
+    vm.log.extend(vm.defs.take_log());
+    loaded?;
+    ow_inventory::globals::globals_schemas(vm, globals, "the host world's globals set-up")?;
+    let p = vm
+        .space
+        .prop(class, "TheGlobalsDefinition")
+        .ok_or_else(|| host_script_err("WillowGlobals declares no TheGlobalsDefinition".into()))?;
+    vm.space.write(globals, PropAddr::scalar(p), Value::Object(Some(definition)))?;
+    world.query().try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("WorldQuery"))?.set_globals(globals);
+    ow_world::world::pawn_data::set_up(&mut world.vm, globals)?;
+    Ok(())
+}
+
+/// Runs Off-mode `bring_up_map_for_play` (`RouteMode::EveryActor`, `reset_time: true`) and `spawn_play_actor`
+/// (`NetIdAnswer::Empty`, `ROLE_SIMULATED_PROXY`) on a world whose map is already loaded, matching
+/// `combat::map_route::build`. Logs every harness input transparently to `world.vm.log` and `notes`.
+pub fn bring_up_play_world(
+    world: &mut World,
+    map: &str,
+    default_game: Option<&str>,
+    player: ObjRef,
+    notes: &mut Vec<String>,
+) -> Result<PlayBringUp, VmError> {
+    let input = GameInfoInput { options: "", default_game };
+    let map_bring_up =
+        bring_up_map_for_play(world, &input, BringUpOptions { reset_time: true, mode: RouteMode::EveryActor })?;
+    let game = map_bring_up.game_info.game;
+    let on_game: Vec<String> = map_bring_up
+        .bring_up
+        .failures
+        .iter()
+        .filter(|f| Some(f.actor) == game)
+        .map(|f| format!("{}: {}", f.step, f.text.chars().take(160).collect::<String>()))
+        .collect();
+    record_harness_note(
+        world,
+        notes,
+        format!(
+            "harness input: host map bring-up {map}: game info {}, bring-up failures {} (counted and gone past, \
+             SLICE_MAPLOAD.md Q4); on the game info: {}",
+            map_bring_up.game_info.class,
+            map_bring_up.bring_up.failures.len(),
+            if on_game.is_empty() { "none".to_string() } else { on_game.join(" | ") }
+        ),
+    );
+    record_harness_note(
+        world,
+        notes,
+        format!(
+            "harness input: the local-player spawn with URL text {map:?}, the empty net id and remote role \
+             ROLE_SimulatedProxy (port answers, UNVERIFIED)"
+        ),
+    );
+    let players = [player];
+    let given = PlayActorInput {
+        url: map,
+        game_players: &players,
+        net_id: NetIdAnswer::Empty,
+        remote_role: Some(ROLE_SIMULATED_PROXY),
+    };
+    let play_actor = match spawn_play_actor(world, player, &given)? {
+        PlayActorOutcome::Spawned(pa) => pa,
+        PlayActorOutcome::LoginFailed { error } => return Err(host_script_err(format!("Login failed: {error}"))),
+        other => return Err(host_script_err(format!("the local-player spawn answered {other:?}"))),
+    };
+    Ok(PlayBringUp { map_bring_up, play_actor })
+}
+
+/// A world over the store at `cooked` in `mode` with `map` loaded.
+/// - In `ParityMode::Off`: registers the Core natives, behavior handlers, INT localization roots, and Off native
+///   packs matching `combat::map_route::build`, wires `ow_vm::states::process_state`, sets up `WillowGlobals` and
+///   `Engine.LocalPlayer`, runs `load_map`, `bring_up_map_for_play`, and `spawn_play_actor`, scans Matinee, and
+///   installs [`install_physics_with_matinee`].
+/// - In `ParityMode::Reference`: keeps the pre-existing `load_map`-only path with no Off packs, no bring-up, and
+///   [`install_physics`] (rule R3).
+/// Runs on the world thread.
 pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result<(World, LoadSummary), String> {
     let started = Instant::now();
     let defs = DefStore::open(cooked.clone(), IdentityPolicy::FirstInScanOrder, mode).map_err(|e| e.to_string())?;
@@ -932,16 +1312,70 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         let backend = ow_world::world::localize::Localization::ready(roots, "INT", false).map_err(|e| e.to_string())?;
         vm.add_service(backend).map_err(|e| e.to_string())?;
     }
-    let mut world = World::new(vm, play_balance()?, &[]).map_err(|e| e.to_string())?;
+    let mut world = if mode == ParityMode::Off {
+        let hit = ow_combat::hit::Pack;
+        let manager = ow_skills::action_skill::manager::Pack;
+        let pawn_data = ow_world::world::pawn_data::Pack;
+        let skill_tree = ow_skills::tree::init::Pack;
+        let packs: [&dyn NativePack; 4] = [&hit, &manager, &pawn_data, &skill_tree];
+        World::new(vm, play_balance()?, &packs).map_err(|e| e.to_string())?
+    } else {
+        World::new(vm, play_balance()?, &[]).map_err(|e| e.to_string())?
+    };
+
     let name = PackageName::parse(&map).map_err(|e| format!("{map}: {e}"))?;
-    let report = load_map(&mut world, &name).map_err(|e| format!("loading {map} into the world: {e}"))?;
-    let actors = world.actors().borrow().list().len();
-    let mut summary = LoadSummary::from_report(&map, mode, &report, actors);
-    let packages = level_packages(&mut world.vm, &summary)?;
-    let bindings = scan_matinee(&mut world.vm, &packages).map_err(|e| format!("{map}: {e}"))?;
-    install_physics(&mut world, bindings)?;
-    summary.load_time = started.elapsed();
-    Ok((world, summary))
+    if mode == ParityMode::Off {
+        register_host_off_packs(&mut world.vm).map_err(|e| e.to_string())?;
+        world
+            .set_state_step(Rc::new(ow_vm::states::process_state))
+            .map_err(|e| e.to_string())?;
+        let mut harness_notes = Vec::new();
+        set_up_globals(&mut world, &mut harness_notes).map_err(|e| e.to_string())?;
+        record_harness_note(
+            &mut world,
+            &mut harness_notes,
+            format!(
+                "harness input: one {LOCAL_PLAYER_CLASS} from class defaults in GamePlayers, no actor (engine \
+                 start-up's local player, NATIVE_MAP_LOAD.md section 6.1; UNVERIFIED)"
+            ),
+        );
+        let player = make_local_player(&mut world, LOCAL_PLAYER_CLASS).map_err(|e| e.to_string())?;
+        let report = load_map(&mut world, &name).map_err(|e| format!("loading {map} into the world: {e}"))?;
+        let root = cooked
+            .parent()
+            .and_then(Path::parent)
+            .ok_or_else(|| format!("{} is not <install>/WillowGame/CookedPCConsole", cooked.display()))?;
+        let default_game = installed_default_game(root).map_err(|e| e.to_string())?;
+        let brought = bring_up_play_world(&mut world, &map, default_game.as_deref(), player, &mut harness_notes)
+            .map_err(|e| format!("bringing up {map} for play: {e}"))?;
+        let actors = world.actors().borrow().list().len();
+        let mut summary = LoadSummary::from_report(&map, mode, &report, actors);
+        summary.pending = brought
+            .map_bring_up
+            .bring_up
+            .pending
+            .iter()
+            .chain(&brought.map_bring_up.pending)
+            .map(ToString::to_string)
+            .collect();
+        summary.harness_notes = harness_notes;
+        summary.player = read_player(&world.vm).map_err(|e| format!("reading the local player: {e}"))?;
+        let packages = level_packages(&mut world.vm, &summary)?;
+        let (bindings, graph) = scan_matinee_with_graph(&mut world.vm, &packages).map_err(|e| format!("{map}: {e}"))?;
+        let runtime = Rc::new(RefCell::new(matinee::MatineeRuntime::from_graph(&graph)));
+        install_physics_with_matinee(&mut world, bindings, runtime)?;
+        summary.load_time = started.elapsed();
+        Ok((world, summary))
+    } else {
+        let report = load_map(&mut world, &name).map_err(|e| format!("loading {map} into the world: {e}"))?;
+        let actors = world.actors().borrow().list().len();
+        let mut summary = LoadSummary::from_report(&map, mode, &report, actors);
+        let packages = level_packages(&mut world.vm, &summary)?;
+        let bindings = scan_matinee(&mut world.vm, &packages).map_err(|e| format!("{map}: {e}"))?;
+        install_physics(&mut world, bindings)?;
+        summary.load_time = started.elapsed();
+        Ok((world, summary))
+    }
 }
 
 pub mod matinee;
