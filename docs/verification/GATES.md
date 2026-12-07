@@ -60,6 +60,25 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**OPTION-1-HOST-SLICE-GATE-COMPLETE-C11 (2026-12-07, pc-hummer, Runner R Candidate 11, on main 435e89946 / PR #1010):**
+AI-assisted (Antigravity / Gemini 4 Neon). Option 1 playable Rust host vertical slice (`ow-host --play` / `ow-host --slice-gate`,
+Steps 6 and 7 of `docs/rust-port/SLICE_RUN_PLAN.md`) recorded on `main` (`435e8994654426faede190f6b2e29f6e8675ca3c`,
+exact Runner R Candidate 11 tree `4bbae2a2ce897a78bd0329dbdc5b7890e0fe80cb`, after all 12/12 PRs `#999`-`#1010` landed,
+decisions `2026-12-07-01` through `2026-12-07-12`). Automated builds and tests (Rust 1.96.0, Temurin JDK 21.0.13+9):
+`cargo build --workspace --locked -j 8` and `cargo build --release -p ow-host --locked -j 8` exited 0 (0 warnings);
+`cargo test --workspace --locked -j 8 --no-fail-fast -q`: 5,416 passed / 0 failed / 60 ignored (0 warnings);
+`tests/crate_edges_test.py`: 20/20 OK; `tests/*slice*test*.py`: 284/284 OK; `decisions_index.py`: OK; `leak_gate.py`: 0 errors,
+0 warnings; `ctest` not run on Runner R (`build/` is not configured there). Runtime proofs under `tools/ue_lock.ps1`
+(`ParityMode::Off`, `strict` grading via `tools/check_slice_run_off.py`, maintainer-approved port-fixture `FIGHT_AREA`
+and `EQUIP_WEAPON`): (1) headless `ow-host --slice-gate` exited 0, grader exit 0 (`GATE PASS`), 14/14 ok, 0 notyet,
+0 errors, `X = 14.000/14 = 100.0%` (`1` synthetic Ruffle UI movie, 14 headless frames stepped, 14 HUD sync updates);
+(2) windowed GPU `ow-host --slice-gate --windowed` exited 0, grader exit 0 (`GATE PASS`), 14/14 ok, 0 notyet, 0 errors,
+`X = 14.000/14 = 100.0%`, 1,435 frames presented (0 skipped), 1,883 draw calls, `ui_wgpu=true`, 756 Ruffle `wgpu` UI
+compositor frames on NVIDIA GeForce RTX 5070 Ti, clean auto-exit; (3) `ow-host --walk` exited 0 (`PASS`,
+`fell through: false, stuck: false`, `3562.2 uu`, 1,050 ticks, digest `fd6551c9598c8ec7`); (4) headless CLI
+`ow-package --slice-gate` exited 0, grader exit 0 (`GATE PASS`), 14/14 ok, 0 notyet, 0 errors, `X = 14.000/14 = 100.0%`.
+Real-game parity: not run (`UNVERIFIED` in the running game; host stand-ins, port fixtures, and binary-derived rules
+await live `bl-sdk` verification).
 **PHASE-4-HEADLESS-COMPLETE-JOB-188 (2026-12-07, pc-hummer, Runner R JOB 188, on main 02df5d4b / PR #861):** AI-assisted
 (Antigravity). Final Phase 4 headless baseline recorded on `main` (`02df5d4b8510bbde3c93a26f85eb9ed859d2d732`, exact
 Runner R JOB 188 tree `e1e8a7419be2f33424d8150566b4b51543bc60c3`, after all 177/177 Phase 4 PRs landed). Automated
