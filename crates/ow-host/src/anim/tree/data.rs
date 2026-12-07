@@ -225,4 +225,27 @@ impl TreeDef {
             notes: Vec::new(),
         }
     }
+
+    /// Finds the first `Kind::Slot` or `Kind::SpecialMove` node matching `name` (by `NodeName` or export path tail),
+    /// in deterministic export-index order.
+    pub fn find_slot_node(&self, name: &str) -> Option<(NodeId, &Node)> {
+        self.nodes.iter().find_map(|(id, n)| {
+            let short = n.path.rsplit('.').next().unwrap_or(&n.path);
+            let named = n.name == name || short == name;
+            (named && matches!(n.kind, Kind::Slot | Kind::SpecialMove)).then_some((*id, n))
+        })
+    }
+
+    /// Finds the first `Kind::SpecialMove` (when `special_move` is true) or `Kind::Slot` (when false) node, in
+    /// deterministic export-index order.
+    pub fn first_slot_node(&self, special_move: bool) -> Option<(NodeId, &Node)> {
+        self.nodes.iter().find_map(|(id, n)| {
+            let matches_kind = if special_move {
+                matches!(n.kind, Kind::SpecialMove)
+            } else {
+                matches!(n.kind, Kind::Slot)
+            };
+            matches_kind.then_some((*id, n))
+        })
+    }
 }

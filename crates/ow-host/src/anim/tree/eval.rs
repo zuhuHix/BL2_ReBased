@@ -521,6 +521,30 @@ impl<'a> Driver<'a> {
         })
     }
 
+    /// The clip name of the one-shot currently playing on the named slot or special-move node, if any.
+    pub fn slot_clip(&self, node_name: &str) -> Option<&str> {
+        let (id, _) = self.tree.find_slot_node(node_name)?;
+        self.state
+            .get(&id)
+            .and_then(|s| s.shot.as_ref())
+            .map(|shot| shot.play.clip.as_str())
+    }
+
+    /// Progress `(time, length)` in clip seconds of the one-shot currently playing on the named slot or special-move
+    /// node, if any.
+    pub fn slot_progress(&self, node_name: &str) -> Option<(f64, f64)> {
+        let (id, _) = self.tree.find_slot_node(node_name)?;
+        self.state
+            .get(&id)
+            .and_then(|s| s.shot.as_ref())
+            .map(|shot| (shot.time, shot.length))
+    }
+
+    /// Count of slot and special-move nodes currently playing a one-shot clip.
+    pub fn active_shot_count(&self) -> usize {
+        self.state.values().filter(|s| s.shot.is_some()).count()
+    }
+
     /// The child a list, speed or condition node aims at now.
     fn target(&self, id: NodeId) -> Option<usize> {
         let node = self.tree.nodes.get(&id)?;
