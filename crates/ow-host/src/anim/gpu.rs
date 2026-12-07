@@ -2,7 +2,7 @@
 //! palette, per-section textured/normal-mapped/emissive materials, and a draw of the skinned mesh.
 //!
 //! AI-assisted (Claude Code; extended by Antigravity / Gemini 4 Neon). Written from the wgpu 30.0.1 API. Decisions:
-//! `docs/decisions/2026-11/2026-11-16-64-*`, `docs/decisions/2026-12/2026-12-07-NNN-play-textured-skinned-gpu-and-vfx.md`.
+//! `docs/decisions/2026-11/2026-11-16-64-*`, `docs/decisions/2026-12/2026-12-07-17-play-textured-skinned-gpu-and-vfx.md`.
 //!
 //! **Two steps, one buffer.** A compute pass skins every vertex into a buffer (`cs_main`: each vertex's position
 //! and normal through its up to four bones' palette matrices, weighted as stored, the same linear blend as the CPU
@@ -1031,10 +1031,15 @@ impl SkinnedMesh {
                     mat.color_fallback[2] * mat.diffuse_tint[2],
                 ]
             };
+            let emissive_color = if mat.emissive.is_some() && uploaded_emis.is_none() {
+                [0.0, 0.0, 0.0]
+            } else {
+                mat.emissive_color
+            };
             let alpha_clip = mat.alpha_clip.unwrap_or(-1.0);
             let params = pack_material_uniform(
                 diffuse_color,
-                mat.emissive_color,
+                emissive_color,
                 alpha_clip,
                 [use_diff, use_norm, use_emis, 0.0],
             );
@@ -1194,6 +1199,7 @@ impl SkinnedMesh {
         lighting: &Lighting,
     ) {
         if size.0 == 0 || size.1 == 0 {
+            self.depth = None;
             return;
         }
         self.set_view(queue, view_proj, lighting);

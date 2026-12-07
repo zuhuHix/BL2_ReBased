@@ -104,7 +104,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let core = exp(-uv.x * uv.x * 14.0);
         let glow = exp(-uv.x * uv.x * 2.8) * 0.45;
         let tail_taper = smoothstep(-1.0, -0.35, uv.y);
-        let head_taper = smoothstep(1.0, 0.72, uv.y);
+        let head_taper = 1.0 - smoothstep(0.72, 1.0, uv.y);
         mask = (core + glow) * tail_taper * head_taper;
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.98, 0.90) * 2.5, clamp(core * 0.65, 0.0, 1.0));
     } else if (shape < 1.5) {
@@ -112,12 +112,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         if (r >= 1.0) {
             discard;
         }
-        let ang = atan2(uv.y, uv.x) + phase;
+        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5) + phase;
         let spikes_a = pow(abs(cos(ang * 3.0)), 6.0);
         let spikes_b = pow(abs(sin(ang * 2.0 + 0.5)), 8.0);
         let rays = spikes_a * 0.65 + spikes_b * 0.35;
         let core = exp(-r * r * 11.0);
-        let flare = exp(-r * 2.9) * (0.35 + 0.65 * rays) * smoothstep(1.0, 0.15, r);
+        let flare = exp(-r * 2.9) * (0.35 + 0.65 * rays) * (1.0 - smoothstep(0.15, 1.0, r));
         mask = clamp(core + flare, 0.0, 1.0);
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.96, 0.85) * 3.0, clamp(core * 0.75, 0.0, 1.0));
     } else if (shape < 2.5) {
@@ -126,17 +126,17 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             discard;
         }
         let core = exp(-dot(uv, uv) * 6.0);
-        mask = core * smoothstep(1.0, 0.12, r);
+        mask = core * (1.0 - smoothstep(0.12, 1.0, r));
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.95, 0.82) * 2.6, clamp(core * 0.6, 0.0, 1.0));
     } else if (shape < 3.5) {
         // Maya's Phaselock pulsing purple/magenta energy orb (UNVERIFIED).
         if (r >= 1.0) {
             discard;
         }
-        let sphere_edge = smoothstep(1.0, 0.84, r);
+        let sphere_edge = 1.0 - smoothstep(0.84, 1.0, r);
         let core = exp(-r * r * 4.5) * 0.80;
         let rim = pow(clamp(r, 0.0, 1.0), 2.4) * sphere_edge * 1.10;
-        let ang = atan2(uv.y, uv.x);
+        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5);
         let swirl = 0.82 + 0.18 * sin(ang * 4.0 + phase * 5.0 - r * 6.0);
         mask = clamp((core + rim) * swirl * sphere_edge, 0.0, 1.0);
         let hot_core = vec3<f32>(1.0, 0.78, 1.0) * 1.8;
@@ -150,9 +150,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let pulse_r = 0.70 + 0.035 * sin(phase * 6.0);
         let ring_d = r - pulse_r;
         let ring = exp(-ring_d * ring_d * 85.0);
-        let ang = atan2(uv.y, uv.x);
+        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5);
         let arcs = 0.74 + 0.26 * cos(ang * 3.0 - phase * 4.5);
-        let outer_fade = smoothstep(1.0, 0.84, r);
+        let outer_fade = 1.0 - smoothstep(0.84, 1.0, r);
         mask = clamp(ring * arcs * outer_fade, 0.0, 1.0);
         rgb = in.color.rgb * 1.5;
     }
@@ -269,12 +269,13 @@ impl VfxState {
         Self::default()
     }
 
-    /// Removes all active effects while preserving elapsed time / deterministic seed.
+    /// Removes all active effects and resets elapsed time (preserving deterministic seed).
     pub fn clear(&mut self) {
         self.tracers.clear();
         self.muzzle_flashes.clear();
         self.sparks.clear();
         self.phaselock = None;
+        self.elapsed = 0.0;
     }
 
     /// Total simulated seconds elapsed via [`Self::step`].
@@ -312,7 +313,12 @@ impl VfxState {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
-        self.elapsed += dt;
+        let next_elapsed = self.elapsed + dt;
+        self.elapsed = if next_elapsed.is_finite() {
+            next_elapsed.rem_euclid(1_000_000.0)
+        } else {
+            0.0
+        };
 
         self.tracers.retain_mut(|t| {
             t.age += dt;
@@ -690,7 +696,11 @@ pub fn build_vfx_vertices(
         let fade_in = (age / 0.15).clamp(0.0, 1.0);
         let fade_out = (orb.remaining / 0.25).clamp(0.0, 1.0);
         let alpha = fade_in.min(fade_out);
-        let phase = state.elapsed;
+        let phase = if state.elapsed.is_finite() {
+            state.elapsed
+        } else {
+            0.0
+        };
         let pulse = 1.0 + 0.07 * sin_f64(f64::from(phase) * 7.0) as f32;
         let halo_pulse = 1.0 + 0.05 * cos_f64(f64::from(phase) * 5.0) as f32;
 
