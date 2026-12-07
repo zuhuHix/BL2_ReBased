@@ -317,6 +317,7 @@ impl WeaponEvaluator {
     pub fn evaluate(&mut self, spec: &WeaponSpec) -> Result<WeaponStats, ItemError> {
         let data = definition_data(spec)?;
         *self.world.balance().borrow_mut() = BalanceState::new(snapshot(spec.level)?);
+        self.world.vm.global_slots = Default::default();
         self.notified.borrow_mut().clear();
         let (object, damage, interval, projectiles) = {
             let mut cx = EvalCx::new(&mut self.world.vm);
@@ -1341,11 +1342,14 @@ impl Gun {
         self.ammo
     }
 
-    /// Updates the current magazine count in place (clamped to `0..=clip_size`), used to keep inactive loadout slots
-    /// synchronized with `GameplayWorld`'s live ammo tracking when switching weapons (lane G4).
-    pub fn sync_ammo_in_clip(&mut self, in_clip: i32) {
+    /// Updates the current magazine count (clamped to `0..=clip_size`) and optional finite reserve ammo in place,
+    /// used to keep inactive loadout slots synchronized with live ammo tracking when switching weapons (lane G4).
+    pub fn sync_ammo(&mut self, in_clip: i32, total_ammo: Option<i32>) {
         if let Some(ammo) = self.ammo.as_mut() {
             ammo.in_clip = in_clip.clamp(0, ammo.clip_size);
+            if let Some(total) = total_ammo {
+                ammo.total_ammo = Some(total.max(0));
+            }
         }
     }
 

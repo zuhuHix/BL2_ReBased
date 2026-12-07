@@ -697,8 +697,11 @@ fn solve_arm_ik(
     let Some(dir) = v3_norm(to_target) else {
         return;
     };
-    let min_d = (l1 - l2).abs() + 0.5;
     let max_d = (l1 + l2) * 0.985;
+    let min_d = ((l1 - l2).abs() + 0.5).min(max_d * 0.99);
+    if !(max_d > 1e-3 && min_d <= max_d) {
+        return;
+    }
     let dist = raw_dist.clamp(min_d, max_d);
 
     let cos_a = ((l1 * l1 + dist * dist - l2 * l2) / (2.0 * l1 * dist)).clamp(-1.0, 1.0);
