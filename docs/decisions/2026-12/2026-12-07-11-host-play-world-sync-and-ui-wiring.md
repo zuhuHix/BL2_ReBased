@@ -75,21 +75,23 @@ Owned files only: `crates/ow-host/src/sim.rs`, `crates/ow-host/src/overlay.rs`, 
     `NavMap::from_scene`, `GameplayWorldLink::spawn` (`build_installed_gameplay`), `run_headless_gameplay`,
     `WindowedUiLayer`, dynamic `PawnSpawner`, and `ActionBridge`.
 - `crates/ow-host/src/play/sync_tests.rs`:
-  - Added 9 synthetic Wave-2 integration tests (invented worlds, geometry, classes, and in-memory SWFs only;
+  - Added 12 synthetic Wave-2 integration tests (invented worlds, geometry, classes, and in-memory SWFs only;
     zero game bytes) covering script parsing, `InputCollector`/`ActionBridge`, `ParityMode::Reference` refusal,
     H4 mover push and authoritative teleport pull-back, weapon auto-resolution/combat/reload/`ArmsAction`,
-    interact prompt/Phaselock/`PawnLayer::sync_snapshots`, `DownConstraints` FFYL gating and `RespawnHandoff`,
-    headless Ruffle UI `ow_hud.*` variable sync and `overlay::rects_with_hud`, non-finite write-free refusal, and
-    threaded `GameplayWorldLink` + `run_headless_gameplay`.
+    dead/deleting/non-resident pawn target filtering, interact prompt/Phaselock/`PawnLayer::sync_snapshots`,
+    HUD-less `E` aimed-over-decoy pickup sync (`sync_seen_pickupable`), `DownConstraints` FFYL gating and
+    `RespawnHandoff` / `authoritative_teleport` `lift_out_of_solid`, headless Ruffle UI `ow_hud.*` variable sync
+    and `overlay::rects_with_hud`, non-finite write-free refusal, and threaded `GameplayWorldLink` +
+    `run_headless_gameplay`.
 
 ### Verification and status
 
 - Automated builds and tests (Windows `pc-hummer`, Rust `1.96.0`, base `origin/main` `19ae9d81b`):
   - `$env:CARGO_PROFILE_DEV_DEBUG='0'; cargo build --workspace --locked -j 8`: exited 0 (0 warnings).
-  - `$env:CARGO_PROFILE_DEV_DEBUG='0'; cargo test --workspace --locked -j 8 --no-fail-fast -q`: `5,381 passed / 0 failed / 60 ignored` across 48 test binaries (`ow-host`: `282 passed / 0 failed / 24 ignored`, +9 new Wave-2 integration tests in `play::sync_tests` plus extended `args::tests`).
+  - `$env:CARGO_PROFILE_DEV_DEBUG='0'; cargo test --workspace --locked -j 8 --no-fail-fast -q`: `5,384 passed / 0 failed / 60 ignored` across 48 test binaries (`ow-host`: `285 passed / 0 failed / 24 ignored`, +12 new Wave-2 integration tests in `play::sync_tests` plus extended `args::tests`).
   - `python tests/crate_edges_test.py`: `20/20 OK`.
-  - `python -I -S tools/decisions_index.py --check --baseline origin/main --at HEAD`: flagged only the literal `NNN` placeholder filename (`docs/decisions/2026-12/2026-12-07-NNN-host-play-world-sync-and-ui-wiring.md`), reserved for hub renumbering at merge time.
-  - `python -I -S tools/leak_gate.py --range origin/main..HEAD`: `0 error(s), 0 warning(s), 0 baselined, 1 commit(s) scanned` (private names list not present on this checkout).
+  - `python -I -S tools/decisions_index.py --check --baseline origin/main --at HEAD`: OK.
+  - `python -I -S tools/leak_gate.py --range origin/main..HEAD`: `0 error(s), 0 warning(s), 0 baselined, 3 commit(s) scanned` (private names list not present on this checkout).
 - Visual validation: not run (heavy windowed/installed-game runs are owned by Runner R).
 - Runtime / real-game validation: not run (no real-game `bl-sdk` session granted). Every Wave-2 host sync rule
   introduced here (H4 `Mover` -> world pawn pose push, `AUTHORITATIVE_TELEPORT_EPSILON = 0.5 uu`, fallback enemy

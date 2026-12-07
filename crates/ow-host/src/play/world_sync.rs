@@ -49,8 +49,7 @@ use crate::nav::NavMap;
 use crate::play::ui_layer::{HeadlessUiHost, install_headless_movie_service};
 use crate::sim::{GameplayStop, HudSnapshot, PhaselockHudState, UiSnapshot};
 use crate::weapon::{
-    CombatHitContext, Gun, Shot, ShotHit, TraceTarget, collect_world_pawn_targets, dispatch_combat_shot,
-    resolve_equipped_weapon,
+    CombatHitContext, Gun, PawnTarget, Shot, ShotHit, TraceTarget, dispatch_combat_shot, resolve_equipped_weapon,
 };
 use crate::world::{Halt, LoadSummary, PAWN_CLASS, PawnActor, WorldFrame, build_installed, read_player};
 
@@ -515,6 +514,97 @@ impl GameplayWorld {
         out
     }
 
+    /// Collects shootable live world pawn targets per-pawn so dead/deleting pawns never absorb shots and a single
+    /// non-resident/unloaded pawn logs a diagnostic without disabling hits against all live enemies (lane H-PLAY-SYNC).
+    fn collect_live_combat_targets(
+        &self,
+        step: u64,
+        exclude: Option<ObjRef>,
+        diagnostics: &mut Vec<GameplayStop>,
+    ) -> Vec<PawnTarget> {
+        const WHAT: &str = "collect_live_combat_targets";
+        let vm = &self.world.vm;
+        let actors = match ow_world::actors::actors_of(vm) {
+            Ok(a) => a,
+            Err(e) => {
+                diagnostics.push(vm_stop(step, "weapon_targets", &e));
+                return Vec::new();
+            }
+        };
+        let Ok(guard) = actors.try_borrow() else {
+            return Vec::new();
+        };
+        let list = guard.list().to_vec();
+        drop(guard);
+
+        let Some(pawn_class) = vm.space.classes.by_path(PAWN_CLASS) else {
+            return Vec::new();
+        };
+        let Shape::Cylinder { radius: fallback_r, half_height: fallback_h } = FALLBACK_ENEMY_SHAPE else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::new();
+        for o in list {
+            if Some(o) == exclude {
+                continue;
+            }
+            let Ok(obj) = vm.space.heap.get(o) else {
+                continue;
+            };
+            if obj.destroyed || !vm.space.classes.is_child_of(obj.class, pawn_class) {
+                continue;
+            }
+            if let Err(e) = check_resident_read_only(vm, o, WHAT) {
+                diagnostics.push(vm_stop(step, "weapon_targets", &e));
+                continue;
+            }
+            // Skip dead or deleting pawns so corpses do not absorb shots or shield live enemies behind them.
+            if read_scalar_bool(&vm.space, o, "bDeleteMe").unwrap_or(false)
+                || read_scalar_bool(&vm.space, o, "bIsDead").unwrap_or(false)
+                || read_pawn_health_value(&vm.space, o).is_some_and(|hp| hp <= 0.0)
+            {
+                continue;
+            }
+            let Some((p_loc, loc_val)) = read_scalar_prop(&vm.space, o, "Location") else {
+                continue;
+            };
+            if vm.defs.is_skipped_or_inherited(&vm.space, o, p_loc) {
+                let err: VmError = NotYet::not_read(
+                    format!("{WHAT}: {}.Location was skipped when decoded", object_label(vm, o)),
+                    RECORD,
+                )
+                .into();
+                diagnostics.push(vm_stop(step, "weapon_targets", &err));
+                continue;
+            }
+            let Some(loc_f32) = vector_of(&vm.space, &loc_val) else {
+                continue;
+            };
+            let loc = [f64::from(loc_f32[0]), f64::from(loc_f32[1]), f64::from(loc_f32[2])];
+
+            let mut dims: Option<(f64, f64)> = None;
+            if let Some(cyl) = read_scalar_object(&vm.space, o, "CylinderComponent") {
+                match check_resident_read_only(vm, cyl, WHAT) {
+                    Ok(()) => {
+                        if let (Some(r), Some(h)) = (
+                            read_finite_float(&vm.space, cyl, "CollisionRadius"),
+                            read_finite_float(&vm.space, cyl, "CollisionHeight"),
+                        ) && r > 0.0
+                            && h > 0.0
+                        {
+                            dims = Some((f64::from(r), f64::from(h)));
+                        }
+                    }
+                    Err(e) => diagnostics.push(vm_stop(step, "weapon_targets", &e)),
+                }
+            }
+            let (radius, half_height) = dims.unwrap_or((fallback_r, fallback_h));
+            out.push(PawnTarget::cylinder(o, loc, radius, half_height));
+        }
+        out
+    }
+
     fn collect_phaselock_candidates(&self, exclude: Option<ObjRef>) -> Vec<PhaselockCandidate> {
         let vm = &self.world.vm;
         let Some(pawn_class) = vm.space.classes.by_path(PAWN_CLASS) else {
@@ -539,6 +629,7 @@ impl GameplayWorld {
             }
             if read_scalar_bool(&vm.space, o, "bDeleteMe").unwrap_or(false)
                 || read_scalar_bool(&vm.space, o, "bIsDead").unwrap_or(false)
+                || read_pawn_health_value(&vm.space, o).is_some_and(|hp| hp <= 0.0)
             {
                 continue;
             }
@@ -730,13 +821,7 @@ impl GameplayWorld {
             arms_trigger = Some(ArmsAction::Reload);
         }
 
-        let targets = match collect_world_pawn_targets(&self.world, player_pawn, Some(FALLBACK_ENEMY_SHAPE)) {
-            Ok(t) => t,
-            Err(e) => {
-                diagnostics.push(vm_stop(req.step, "weapon_targets", &e));
-                Vec::new()
-            }
-        };
+        let targets = self.collect_live_combat_targets(req.step, player_pawn, &mut diagnostics);
 
         let was_reloading = self.gun.is_reloading();
         let mut shot_out: Option<Shot> = None;
@@ -897,6 +982,14 @@ impl GameplayWorld {
                         self.interact
                             .use_aimed_pickup(&mut self.world.vm, ctrl, pose, true)
                             .map(|o| o.take)
+                    } else if let Some(pickup) = aimed_pickup {
+                        // Without a live HUD actor to populate `CurrentSeenPickupable`, sync the aimed pickup into
+                        // `ctrl.CurrentSeenPickupable` after write-free preflight so Link 7 aimed-over-touched
+                        // priority holds (host stand-in, UNVERIFIED in game).
+                        match sync_seen_pickupable(&mut self.world.vm, ctrl, pickup) {
+                            Ok(()) => self.interact.take_pickup(&mut self.world.vm, ctrl, true),
+                            Err(e) => Err(e),
+                        }
                     } else {
                         self.interact.take_pickup(&mut self.world.vm, ctrl, true)
                     };
@@ -1537,6 +1630,50 @@ fn make_rotator_value(space: &ObjectSpace, ty: StructId, rot: Rotator, what: &st
         }
     }
     Ok(Value::structure(ty, fields))
+}
+
+/// Validates and writes `controller.CurrentSeenPickupable = Some(pickup)` in `ParityMode::Off` after write-free
+/// preflight (`check_write_in`), so `E` interact without `myHUD` prioritizes the aimed pickup over any
+/// `CurrentTouchedPickupable` decoy (host stand-in, UNVERIFIED in game).
+fn sync_seen_pickupable(vm: &mut Vm, controller: ObjRef, pickup: ObjRef) -> Result<(), VmError> {
+    const WHAT: &str = "sync_seen_pickupable";
+    if vm.parity != ParityMode::Off {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: requires ParityMode::Off (Reference behaviour unchanged)"),
+            RECORD,
+        )
+        .into());
+    }
+    check_resident_read_only(vm, controller, WHAT)?;
+    check_resident_read_only(vm, pickup, WHAT)?;
+    let ctrl_cls = vm.space.heap.get(controller)?.class;
+    let p = vm.space.prop(ctrl_cls, "CurrentSeenPickupable").ok_or_else(|| {
+        bad_sync(
+            WHAT,
+            format!("{} declares no CurrentSeenPickupable", ow_attr::eval::class_path(&vm.space, controller)),
+        )
+    })?;
+    let decl = vm
+        .space
+        .classes
+        .decl(p)
+        .ok_or_else(|| bad_sync(WHAT, "CurrentSeenPickupable has no declaration"))?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Object { .. }) {
+        return Err(bad_sync(WHAT, "CurrentSeenPickupable is not a scalar object property"));
+    }
+    if vm.defs.is_skipped_or_inherited(&vm.space, controller, p) {
+        return Err(NotYet::not_read(
+            format!("{WHAT}: CurrentSeenPickupable was skipped when decoded"),
+            RECORD,
+        )
+        .into());
+    }
+    let val = Value::Object(Some(pickup));
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, controller, PropAddr::scalar(p), &[], &val)?;
+    vm.space.write(controller, PropAddr::scalar(p), val)?;
+    Ok(())
 }
 
 /// Validates and pushes H4 `Mover` `(Location, Rotation, Velocity)` onto `pawn` (and `Rotation` onto
