@@ -9,7 +9,7 @@ verification is written down.
 Legend: <img src=".github/assets/icons/done.svg" width="18" align="absmiddle" alt=""> done and verified · <img src=".github/assets/icons/now.svg" width="18" align="absmiddle" alt=""> in progress · <img src=".github/assets/icons/todo.svg" width="18" align="absmiddle" alt=""> not started.
 Items marked *Caveat:* are done with a recorded limitation.
 
-**Phase 0 gate:** 2026-09-10 · **Now:** Phase 0R gate met 2026-11-25; the Rust port of the VM and rules is in progress (Phases 1-4) · **Last update:** 2026-11-25
+**Phase 0 gate:** 2026-09-10 · **Now:** Phase 0R gate met 2026-11-25; headless vertical slice passes 14/14 links in `ParityMode::Off` on `main` `02df5d4b`; next is wiring the slice into `ow-host --play` (Phases 1-4 host half) · **Last update:** 2026-12-07
 
 **2026-11-14: the host engine changes.** The maintainer reversed the Unreal Engine 5 host choice
 ([decision](docs/decisions/2026-11/2026-11-14-01-rust-replaces-the-ue5-host-engine-route-by-benchmark.md)). New runtime code is Rust; Python stays for tools and analysis. The UE5 host
@@ -66,7 +66,7 @@ backs it ([DECISIONS.md](DECISIONS.md) entry date or verification file). Where
 a number is an automated check it says so; "passes" is never parity with the
 original game.
 
-**As of 2026-11-25, the Rust route** (automated checks and host runs; none of it is parity, and every rule is
+**As of 2026-12-07, the Rust route** (automated checks and host runs; none of it is parity, and every rule is
 UNVERIFIED in the running game)
 
 - **The reader:** the Rust container decoder and package reader are ported
@@ -74,13 +74,12 @@ UNVERIFIED in the running game)
   [reader](docs/decisions/2026-11/2026-11-15-03-rust-package-reader-contract-as-shipped.md)). In lane
   FIX-FIRE-TO-HIT (pc-hummer, 2026-11-19), a run of main 86c28d00 plus that lane's branch, `tools/verify_packages.py`
   read the 9 code packages with 3,339 of 3,339 class bodies exact, with the C++ reader and with the Rust reader
-  ([gates](docs/verification/GATES.md), row FIX-FIRE-TO-HIT). On current main: [gates](docs/verification/GATES.md), row PHASE-0R-READER-CHECK: main a3b548d, 2026-11-25, 3,339 of 3,339 class bodies exact with both readers. The C++ code in `src/` is
+  ([gates](docs/verification/GATES.md), row FIX-FIRE-TO-HIT). On main: [gates](docs/verification/GATES.md), row PHASE-0R-READER-CHECK (main a3b548d, 2026-11-25) and row HEADLESS-OFF-SLICE-GATE-14-OF-14 (2026-12-05, 9/9 packages, 3,339/3,339 class bodies exact with the Rust reader). The C++ code in `src/` is
   still the reference; none of it has retired yet.
-- **The crates:** the 22 crates of [crates/README.md](crates/README.md) hold the ported reader, object model and
-  definition store, a script VM in progress (most of the slice's script runs in Reference only,
-  [SLICE_RUN_PLAN.md](docs/rust-port/SLICE_RUN_PLAN.md)), and the game rules ported so far. Rules are ported one native at a time in
-  `ParityMode::Off`, each from an own-words note, and answer a typed `NotYet` where a rule is not read yet. The
-  workspace test counts are in [gates](docs/verification/GATES.md) (each lane's row names the branch it ran on). Float-oracle tests whose bit
+- **The crates:** the 22 crates of [crates/README.md](crates/README.md) hold the ported reader, object model,
+  definition store, script VM, and the game rules ported so far. Rules are ported one native at a time in
+  `ParityMode::Off`, each from an own-words note, and answer a typed `NotYet` where a rule is not read yet. On `main`
+  `02df5d4b` (2026-12-07, row PHASE-4-HEADLESS-COMPLETE-JOB-188 in [gates](docs/verification/GATES.md)), `cargo test --workspace` passes 5,280 / 0 failed / 59 ignored and `tests/crate_edges_test.py` passes 19/19. Float-oracle tests whose bit
   parity is gated on Windows (rule N1 in `crates/ow-core/src/num.rs`) are not expected to pass on Linux.
 - **The engine:** our own engine on wgpu + winit, picked by the maintainer on 2026-11-15
   ([decision](docs/decisions/2026-11/2026-11-15-01-engine-route-own-engine-on-wgpu-and-winit.md)). wgpu 30.0.1 and
@@ -92,13 +91,12 @@ UNVERIFIED in the running game)
   actors, and it still halts at tick 1, since H-MATINEE (2026-11-19) on the level-load event that starts a Matinee
   op binding a `WillowSpectatorPoint`; the window drew 1 of 11 pawns (H-WORLD baseline)
   ([gates](docs/verification/GATES.md), the three host sections).
-- **The slice gate**, headless (`ow-package --slice-gate`, installed data, Off, strict): the reading is the
-  runner's, in [gates](docs/verification/GATES.md), row SLICE-GATE-READING (per link in
-  [SLICE_RUN_PLAN.md](docs/rust-port/SLICE_RUN_PLAN.md), section 2). Links that do not pass stop at a rule the port
-  has not read or built yet. Link 1 stops at `maya:8` whether or not a UModel export is present, because the reference skeleton
-  is read from the package (row SLICE-GATE-READING). `ow-host --play` does not count slice links
+- **The slice gate**, headless (`ow-package --slice-gate`, installed data, Off, strict): passes 14 of 14 links
+  (`L1 spawn_maya` through `L14 bleed_out_respawn`, `0 notyet`, `0 errors`, `X = 14.000/14 = 100.0%`, two identical
+  runs on `main` `02df5d4b` in Runner R JOB 188, row PHASE-4-HEADLESS-COMPLETE-JOB-188 in
+  [gates](docs/verification/GATES.md)). `ow-host --play` does not count slice links
   yet, and the gate counts only there ([plan](docs/rust-port/SLICE_RUN_PLAN.md), section 1), so the Phase 4 gate is
-  not met.
+  not met and every ported rule remains UNVERIFIED in the running game.
 
 **As of 2026-11-13, in the retired UE5 host** ("in the host" means the UE5 build with labelled stand-ins; a passing suite says the host did this, not parity)
 
@@ -394,7 +392,7 @@ No phase after Phase 0 and Phase 0R has passed its gate (Phase 0R: 2026-11-25, b
 ## Now / next
 
 The Rust route, in the order it is being taken (2026-11-14; status updated
-2026-11-25). Each status line names its record. A ticked box is an automated
+2026-12-07). Each status line names its record. A ticked box is an automated
 check or a decision, not parity, and nothing here is verified in the running game.
 
 - [x] Port `ow-container` (LZO1X and the chunk container) to Rust; the same
@@ -426,17 +424,20 @@ check or a decision, not parity, and nothing here is verified in the running gam
       (approved 2026-11-16, [THIRD_PARTY.md](THIRD_PARTY.md)); none of the
       others has one.
 - [ ] Port the script VM and the game rules (combat, missions, items,
-      weapons) crate by crate, each against the C++ results. *Status:* in
-      progress. The VM runs parts of the slice's script headless, most of it in
-      Reference only; in Off each link stops early
-      ([SLICE_RUN_PLAN.md](docs/rust-port/SLICE_RUN_PLAN.md), section 2). The
-      rules are ported native by native in Off. The slice gate's reading is the runner's
-      ([gates](docs/verification/GATES.md), row SLICE-GATE-READING).
+      weapons) crate by crate, each against the C++ results. *Status:* headless
+      vertical slice complete in `ParityMode::Off` (14 of 14 links passing on
+      `main` `02df5d4b`, 5,280 workspace tests, row PHASE-4-HEADLESS-COMPLETE-JOB-188
+      in [gates](docs/verification/GATES.md); all rules UNVERIFIED in the running
+      game). C++ `src/` retirement and real-game confirmation remain open.
 - [ ] Rebuild Sanctuary in the Rust host (Phase 1), then Maya (Phases 3-4),
       with the retired UE5 host's records as the behaviour target. *Status:*
-      started. The host walks Sanctuary in a window and loads it as a world,
-      which halts at tick 1 on a Matinee op's level-load event (H-MATINEE) ([gates](docs/verification/GATES.md), the host
-      sections); no slice link is counted in `ow-host --play` yet.
+      active next step. The host walks Sanctuary in a window and loads it as a
+      world, which halts at tick 1 on a Matinee op's level-load event (H-MATINEE)
+      ([gates](docs/verification/GATES.md), the host sections); no slice link is
+      counted in `ow-host --play` yet. Next lanes: wire the 14-link world
+      simulation into `ow-host --play` (`H-WORLD`, `H-AI-HOST`, `H-PAWNS`,
+      `H4-WEAPON2`, `H-INTERACT`, `H-DOWN`, `H5`/`W7-UI` per
+      [SLICE_RUN_PLAN.md](docs/rust-port/SLICE_RUN_PLAN.md), sections 4-5).
 
 The UE5-era list (sky, materials, terrain and BSP, visual defects, walking
 collision, performance, matched screenshots) is in
@@ -657,7 +658,7 @@ verified against the real game → work moves on to Phase 2 for the vertical
 slice (Sanctuary + one Vault Hunter). Full 82/82 map coverage remains the
 eventual completion target for this phase but is deferred until the Phase 4
 vertical-slice gate is met; see Phase 5. *(Three maps loaded in the retired
-UE5 host; none in the Rust host yet.)*
+UE5 host; Sanctuary loads and walks in `ow-host`, with visual verification against the real game still open.)*
 
 Records: [Material v1 / Ash](docs/verification/MATERIAL_LEVEL_V1_VERIFICATION.md)
 · [Phase 1 viewer](docs/verification/PHASE1_VIEWER_VERIFICATION.md)
@@ -823,6 +824,8 @@ Priority order:
 gun, equip it, use Phaselock, complete one hand-picked mission, die, respawn.
 This is the vertical slice; once met, broad map and character coverage
 (Phase 5/6) becomes the priority again.
+
+Gate progress on the Rust port (2026-12-07, row PHASE-4-HEADLESS-COMPLETE-JOB-188 in [gates](docs/verification/GATES.md)): the headless CLI (`ow-package --slice-gate`, installed data, `ParityMode::Off`, strict) passes 14 of 14 links (`L1 spawn_maya` through `L14 bleed_out_respawn`, 0 notyet, 0 errors, two identical runs on `main` `02df5d4b`, 5,280 workspace tests). All rules remain `UNVERIFIED` in the running game, and `ow-host --play` does not run or count the 14 links yet ([SLICE_RUN_PLAN.md](docs/rust-port/SLICE_RUN_PLAN.md), section 1), so the Phase 4 gate is not claimed as met.
 
 Gate progress in the retired UE5 host (history: 2026-11-11, the fight and respawn lines updated 2026-11-13; "in the host" means the UE5 build, with labelled stand-ins; none of it is parity, and none of it counts toward the gate for the Rust host).
 The Phase 4 gate is not claimed as met. `tools/test_slice_gate.ps1` (removed 2026-11-14) ran the whole loop in one session; its forced
