@@ -4,7 +4,7 @@
 //! `go_down` and 14 `bleed_out_respawn`).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
-//! `docs/decisions/2026-12/2026-12-07-NNN-host-down-state-and-respawn-h-down.md`.
+//! `docs/decisions/2026-12/2026-12-07-07-host-down-state-and-respawn-h-down.md`.
 //!
 //! **Clean-room sources and UNVERIFIED status.** Built from the recorded clean-room notes
 //! `docs/verification/COMBAT_DOWN_RESPAWN.md`, `docs/verification/NATIVE_DOWN_TIMERS.md`,
