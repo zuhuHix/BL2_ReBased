@@ -3,7 +3,7 @@
 //! host-side Phaselock play controller for `ow-host --play`.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
-//! `docs/decisions/2026-12/2026-12-07-NNN-play-maya-loadout-and-roll.md`.
+//! `docs/decisions/2026-12/2026-12-07-19-play-maya-loadout-and-roll.md`.
 //!
 //! **UNVERIFIED status.** Every host gameplay, starter loadout selection, rarity display palette, recoil/bob/equip
 //! spring, and Phaselock play-controller approximation in this module is a labelled host stand-in and remains
@@ -61,7 +61,7 @@ use crate::weapon::{DEFAULT_RELOAD_COMPLETE_PERCENT, Gun, WeaponStats, evaluate 
 mod tests;
 
 /// Record cited by `NotYet` / diagnostic notes in this module.
-pub const RECORD: &str = "docs/decisions/2026-12/2026-12-07-NNN-play-maya-loadout-and-roll.md; lane G3-PLAY-LOADOUT-AND-ROLL";
+pub const RECORD: &str = "docs/decisions/2026-12/2026-12-07-19-play-maya-loadout-and-roll.md; lane G3-PLAY-LOADOUT-AND-ROLL";
 
 /// Maximum number of quick-select weapon slots in Maya's loadout (matches BL2's 1-4 weapon slots; UNVERIFIED).
 pub const MAX_LOADOUT_SLOTS: usize = 4;
