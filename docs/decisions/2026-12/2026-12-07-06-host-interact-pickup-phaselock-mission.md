@@ -54,8 +54,10 @@ Add `crates/ow-host/src/interact.rs` and `crates/ow-host/src/interact/tests.rs` 
      = `ow_mission::interactive::PLAYER_INTERACTION_DISTANCE` = `350.0` uu) with `crate::weapon::ray_intersect_shape`
      and feeds distance-sorted hits (wall wins exact ties, earlier slice entry wins target ties) to
      `ow_mission::interactive::choose_usable`.
-   - `HostInteract::use_interactive_object` and `HostInteract::query_interactive_cost` dispatch loaded `UseObject` and
-     `ow_mission::interactive::query_cost` cleanly in `Off`.
+   - `HostInteract::use_interactive_object` and `HostInteract::query_interactive_cost` dispatch loaded
+     `IUsable.UseObject(Pawn User, PrimitiveComponent UsedComponent, EUsabilityType UsedType)` (resolving `User` from
+     `controller.Pawn` when parameter 0 expects `Engine.Pawn` and passing `(user, None, use_type)` for the 3-parameter
+     signature, while keeping 0/1/2-parameter synthetic forms) and `ow_mission::interactive::query_cost` cleanly in `Off`.
    - `HostInteract::accept_mission`, `advance_mission_objective`, `turn_in_mission`, `tick_mission`, and
      `interact_fire_mission` provide Off-only trigger helpers over `ow_mission::tracker::MissionSystem` and
      `ow_mission::slice::FireMissionSlice`.
@@ -63,8 +65,8 @@ Add `crates/ow-host/src/interact.rs` and `crates/ow-host/src/interact/tests.rs` 
    - Every VM-facing entry point refuses `ParityMode::Reference` write-free with `NotYet { NotRead }` (zero heap
      writes, zero RNG draws, zero loads).
    - Every entry point validates receiver liveness, residency, class ancestry (`by_path` / `is_child_of`, zero loads),
-     strict scalar/array declarations (`array_dim == 1` for scalars, `1..=2` for `bCanBeUsed`, exact `PropKind`,
-     decode-skip taint check via `DefStore::is_skipped_or_inherited`, finite floats), loaded methods
+     strict scalar/array declarations (`array_dim == 1` for scalars, `1..=2` for `bCanBeUsed` and `bUsable`, exact
+     `PropKind`, decode-skip taint check via `DefStore::is_skipped_or_inherited`, finite floats), loaded methods
      (`find_loaded_method`), and `Vm::check_call` before any write.
    - Post-write refusals are tagged with `"stopped after partial writes: "` via `ow_world::pools::after_counted_writes`
      only when write/draw/load counters actually moved.
@@ -75,11 +77,12 @@ Add `crates/ow-host/src/interact.rs` and `crates/ow-host/src/interact/tests.rs` 
   targeting, Phaselock LOS, and interactive rays; `default_phaselock_auto_aim()` and hover fallback constants; cylinder
   interactive bounds; and the `HostInteract` dispatch wiring) comes from existing clean-room records and is UNVERIFIED
   in a live bl-sdk session.
-- **Automated tests (synthetic fixtures only, AGENTS.md rule 9):** 16 unit tests in `crates/ow-host/src/interact/tests.rs`
+- **Automated tests (synthetic fixtures only, AGENTS.md rule 9):** 18 unit tests in `crates/ow-host/src/interact/tests.rs`
   covering single pickup touch/take and equip guard (Link 6), aimed-vs-nearest decoy pickup selection and real HUD
   targeting with H4 wall occlusion and `myHUD == None` `LayerAbsent` preservation (Link 7), Phaselock target selection,
   `LiftActionSkill` and `StartActionSkill` casts, cooldown gating, and cooldown drain (Link 9), interactive-object
-  selection/use and real synthetic `.upk` `MissionSystem` accept/objective/tick/turn-in lifecycle (Links 10 to 12),
-  write-free preflight refusal on non-finite/mistyped/non-scalar/slotless inputs, post-write `"stopped after partial
-  writes: "` tagging, and `ParityMode::Reference` invariance across every VM-facing entry point. No heavy installed
-  runs (`--slice-gate`, `--walk`, `--play` window) were run by this feature lane.
+  selection (including 2-element `bUsable[2]` NPC arrays), 2- and 3-parameter `UseObject(Pawn, UsedComponent, UsedType)`
+  dispatch with `UT_PRIMARY`/`UT_SECONDARY`, and real synthetic `.upk` `MissionSystem` accept/objective/tick/turn-in
+  lifecycle (Links 10 to 12), write-free preflight refusal on non-finite/mistyped/non-scalar/slotless inputs,
+  post-write `"stopped after partial writes: "` tagging, and `ParityMode::Reference` invariance across every VM-facing
+  entry point. No heavy installed runs (`--slice-gate`, `--walk`, `--play` window) were run by this feature lane.
