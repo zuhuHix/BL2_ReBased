@@ -117,14 +117,43 @@ fn a_material_with_no_named_diffuse_takes_the_tools_fallbacks_in_order() {
         ),
         DiffuseSource::CookedDif("T.A_Dif".into())
     );
-    // Two _Dif textures: no guess.
+    // Two _Dif textures: opaque picks a deterministic primary non-overlay _Dif; translucent refuses to guess.
+    assert_eq!(
+        diffuse_source(
+            &none,
+            &info(Blend::Opaque, &["T.SmokePanner_Dif", "T.Concrete_Dif"]),
+            &planar
+        ),
+        DiffuseSource::CookedPrimaryDif("T.Concrete_Dif".into())
+    );
     assert_eq!(
         diffuse_source(
             &none,
             &info(Blend::Opaque, &["T.A_Dif", "T.B_Dif"]),
             &planar
         ),
+        DiffuseSource::CookedPrimaryDif("T.A_Dif".into())
+    );
+    assert_eq!(
+        diffuse_source(
+            &none,
+            &info(Blend::Translucent, &["T.A_Dif", "T.B_Dif"]),
+            &planar
+        ),
         DiffuseSource::None
+    );
+    // Stem preference when material path is provided.
+    assert_eq!(
+        diffuse_source_for(
+            "Pkg.Mat_ChemTank02",
+            &none,
+            &info(
+                Blend::Opaque,
+                &["T.Smoke2_Dif", "T.Generic_Dif", "T.ChemTank02_Dif"]
+            ),
+            &planar
+        ),
+        DiffuseSource::CookedPrimaryDif("T.ChemTank02_Dif".into())
     );
     // A sole plain texture, for opaque and masked materials only.
     assert_eq!(
@@ -319,6 +348,354 @@ fn a_refused_cooked_list_keeps_the_scalars_and_a_constant_is_linear() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn inspected_color_fallbacks_and_glacier_select_diffuse_normal_emissive() {
+    let planar = |_: &str| Some("Engine.Texture2D".to_string());
+    let none = scene_material(vec![]);
+    let mut moon = info(
+        Blend::Opaque,
+        &[
+            "Prop_MoonBase.Textures.Tiling_SmokePanner2_Dif",
+            "Prop_MoonBase.Textures.MoonBase02a_Dif",
+            "Prop_MoonBase.Textures.MoonBase02a_Nrm",
+            "Prop_MoonBase.Textures.MoonBase02a_Emis",
+        ],
+    );
+    moon.base = Some("Prop_MoonBase.Materials.Mat_MoonBase_02a".into());
+    assert_eq!(
+        diffuse_source_for(
+            "Prop_MoonBase.Materials.Mati_MoonBase_02a",
+            &none,
+            &moon,
+            &planar
+        ),
+        DiffuseSource::InspectedFallback("Prop_MoonBase.Textures.MoonBase02a_Dif".into())
+    );
+    assert_eq!(
+        resolve_normal_candidates(
+            "Prop_MoonBase.Materials.Mati_MoonBase_02a",
+            &none,
+            &moon,
+            &planar
+        ),
+        vec!["Prop_MoonBase.Textures.MoonBase02a_Nrm".to_string()]
+    );
+    assert_eq!(
+        resolve_emissive_candidates(
+            "Prop_MoonBase.Materials.Mati_MoonBase_02a",
+            &none,
+            &moon,
+            &planar
+        ),
+        vec!["Prop_MoonBase.Textures.MoonBase02a_Emis".to_string()]
+    );
+
+    // Glacier primary layer (33 Sanctuary sections).
+    let mut glacier = info(
+        Blend::Opaque,
+        &[
+            "Prop_Terrain.Textures.Snow_Dif",
+            "Prop_Glacier.Textures.GlacierFront_Dif",
+            "Prop_Glacier.Textures.GlacierFront_Nrm",
+        ],
+    );
+    glacier.base = Some("Prop_Glacier.Materials.Mat_Glacier".into());
+    assert_eq!(
+        diffuse_source_for(
+            "Prop_Glacier.Materials.Mati_Glacier2x",
+            &none,
+            &glacier,
+            &planar
+        ),
+        DiffuseSource::InspectedFallback("Prop_Glacier.Textures.GlacierFront_Dif".into())
+    );
+    assert_eq!(
+        resolve_normal_candidates(
+            "Prop_Glacier.Materials.Mati_Glacier2x",
+            &none,
+            &glacier,
+            &planar
+        ),
+        vec!["Prop_Glacier.Textures.GlacierFront_Nrm".to_string()]
+    );
+
+    // Mismatched base must not match an inspected instance fallback.
+    let mut wrong_base = moon.clone();
+    wrong_base.base = Some("Other.Materials.Mat_Other".into());
+    assert!(matches!(
+        diffuse_source_for(
+            "Prop_MoonBase.Materials.Mati_MoonBase_02a",
+            &none,
+            &wrong_base,
+            &planar
+        ),
+        DiffuseSource::CookedPrimaryDif(_)
+    ));
+}
+
+#[test]
+fn vector_tints_emissive_regular_fallback_and_reference_parity_invariance() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    let f32s = |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let add = |p: &mut PackageBuilder, class: i32, name: &str, outer: i32, payload: Vec<u8>| {
+        let mut e = Export::new(class, name, payload);
+        e.outer = outer;
+        p.add_export_with(e)
+    };
+
+    // Core.upk with Color and LinearColor.
+    let core_bytes = {
+        let mut d = Declarations::new(&["Byte", "Float"]);
+        let object = d.cls("Object", 0);
+        d.default_object(object, "Object");
+        let color = d.struct_in(object, "Color", 0, None);
+        for f in ["A", "R", "G", "B"] {
+            d.prop("Byte", color, f, 0);
+        }
+        let lcolor = d.struct_in(object, "LinearColor", 0, None);
+        for f in ["A", "B", "G", "R"] {
+            d.prop("Float", lcolor, f, 0);
+        }
+        let package = d.cls("Package", object);
+        d.default_object(package, "Package");
+        d.build()
+    };
+
+    // Engine.upk with VectorParameterValues, ScalarParameterValues, Texture2D, and vector/scalar expressions.
+    let engine_bytes = {
+        let mut d = Declarations::new(&["Int", "Float", "Struct", "Object", "Array", "Name"]);
+        let core = d.p.add_import("Core", "Package", 0, "Core");
+        let object = d.p.add_import("Core", "Class", core, "Object");
+        let lcolor = d.p.add_import("Core", "ScriptStruct", object, "LinearColor");
+        let texture = d.cls("Texture", object);
+        d.default_object(texture, "Texture");
+        let tex2d = d.cls("Texture2D", texture);
+        d.default_object(tex2d, "Texture2D");
+        let interface = d.cls("MaterialInterface", object);
+        d.default_object(interface, "MaterialInterface");
+        let material = d.cls("Material", interface);
+        d.array_of(material, "Expressions", "Object", object);
+        d.default_object(material, "Material");
+        let instance = d.cls("MaterialInstance", interface);
+        d.prop("Object", instance, "Parent", interface);
+        let scalar = d.struct_in(instance, "ScalarParameterValue", 0, None);
+        d.prop("Float", scalar, "ParameterValue", 0);
+        d.prop("Name", scalar, "ParameterName", 0);
+        d.array_of(instance, "ScalarParameterValues", "Struct", scalar);
+        let vector = d.struct_in(instance, "VectorParameterValue", 0, None);
+        d.prop("Struct", vector, "ParameterValue", lcolor);
+        d.prop("Name", vector, "ParameterName", 0);
+        d.array_of(instance, "VectorParameterValues", "Struct", vector);
+        d.default_object(instance, "MaterialInstance");
+        let constant = d.cls("MaterialInstanceConstant", instance);
+        d.default_object(constant, "MaterialInstanceConstant");
+        let expr = d.cls("MaterialExpression", object);
+        d.default_object(expr, "MaterialExpression");
+        let vparam = d.cls("MaterialExpressionVectorParameter", expr);
+        d.prop("Name", vparam, "ParameterName", 0);
+        d.prop("Struct", vparam, "DefaultValue", lcolor);
+        d.default_object(vparam, "MaterialExpressionVectorParameter");
+        d.build()
+    };
+
+    // Synthetic package with:
+    // - Mat_Base (cooked textures: Brick_Dif, Brick_Nrm, Brick_Emis; base expression default p_diffmod=(1,1,1,1))
+    // - Mati_Tinted (parent Mat_Base; overrides p_diffmod=(0.8,0.4,0.2,1), p_EmissiveColor=(0.5,0.25,0.0,1),
+    //   p_EmissiveIntensity=2.0)
+    // - Mat_FlatColor (empty cooked list; base expression default p_Color=(0.2,0.5,0.7,1))
+    // - Prop_SancBuildings.Optimization.Sanc_HLS_Master + Mati_SancBuild4a + Textures.SancBuild4a_Dif
+    let mats_bytes = {
+        let mut p = PackageBuilder::new_empty();
+        p.names(["None"]);
+        let core = p.add_import("Core", "Package", 0, "Core");
+        let engine = p.add_import("Core", "Package", 0, "Engine");
+        let pkg_cls = p.add_import("Core", "Class", core, "Package");
+        let mat_cls = p.add_import("Core", "Class", engine, "Material");
+        let mic_cls = p.add_import("Core", "Class", engine, "MaterialInstanceConstant");
+        let vparam_cls = p.add_import("Core", "Class", engine, "MaterialExpressionVectorParameter");
+        let tex_cls = p.add_import("Core", "Class", engine, "Texture2D");
+
+        let tex_payload = |p: &mut PackageBuilder, shade: u8| {
+            let mut out = vec![0u8; 4];
+            let detail = p.fname("EPixelFormat", 0);
+            let value = p.fname("PF_G8", 0);
+            out.extend(p.tag_detail("Format", "ByteProperty", &detail, &value));
+            out.extend(p.none());
+            out.extend(vec![0u8; 16]);
+            out.extend(words(&[1, 0, 16, 16, 0]));
+            out.extend([shade; 16]);
+            out.extend(words(&[4, 4]));
+            out
+        };
+
+        let make_vec_entry = |p: &mut PackageBuilder, name: &str, rgba: [f32; 4]| {
+            let mut e = p.name_tag("ParameterName", name);
+            e.extend(p.struct_tag("ParameterValue", "LinearColor", &f32s(&rgba)));
+            e.extend(p.none());
+            e
+        };
+        let make_scalar_entry = |p: &mut PackageBuilder, name: &str, v: f32| {
+            let mut e = p.name_tag("ParameterName", name);
+            e.extend(p.float_tag("ParameterValue", v));
+            e.extend(p.none());
+            e
+        };
+
+        // Exports 1..3: Brick_Dif, Brick_Nrm, Brick_Emis
+        let tdif = tex_payload(&mut p, 180);
+        let brick_dif = add(&mut p, tex_cls, "Brick_Dif", 0, tdif);
+        let tnrm = tex_payload(&mut p, 128);
+        let brick_nrm = add(&mut p, tex_cls, "Brick_Nrm", 0, tnrm);
+        let temis = tex_payload(&mut p, 220);
+        let brick_emis = add(&mut p, tex_cls, "Brick_Emis", 0, temis);
+
+        // Export 4: vector expression p_diffmod = (1, 1, 1, 1)
+        let mut expr_base = vec![0u8; 4];
+        expr_base.extend(p.name_tag("ParameterName", "p_diffmod"));
+        expr_base.extend(p.struct_tag(
+            "DefaultValue",
+            "LinearColor",
+            &f32s(&[1.0, 1.0, 1.0, 1.0]),
+        ));
+        expr_base.extend(p.none());
+        let expr_diffmod = add(&mut p, vparam_cls, "VecExpr_0", 0, expr_base);
+
+        // Export 5: Mat_Base with cooked list [brick_dif, brick_nrm, brick_emis]
+        let mut mat_base_bytes = vec![0u8; 4];
+        mat_base_bytes.extend(p.array_tag("Expressions", 1, &words(&[expr_diffmod])));
+        mat_base_bytes.extend(p.none());
+        mat_base_bytes.extend(words(&[
+            0, 0, 7, 1, 2, 3, 4, 9, 3, brick_dif, brick_nrm, brick_emis,
+        ]));
+        let mat_base = add(&mut p, mat_cls, "Mat_Base", 0, mat_base_bytes);
+
+        // Export 6: Mati_Tinted overriding p_diffmod, p_EmissiveColor, p_EmissiveIntensity, plus a NaN vector (ignored)
+        let mut vecs = make_vec_entry(&mut p, "p_diffmod", [0.8, 0.4, 0.2, 1.0]);
+        vecs.extend(make_vec_entry(&mut p, "p_EmissiveColor", [0.5, 0.25, 0.0, 1.0]));
+        vecs.extend(make_vec_entry(&mut p, "BadNan", [f32::NAN, 0.0, 0.0, 1.0]));
+        let scs = make_scalar_entry(&mut p, "p_EmissiveIntensity", 2.0);
+        let mut inst_bytes = vec![0u8; 4];
+        inst_bytes.extend(p.object_tag("Parent", mat_base));
+        inst_bytes.extend(p.array_tag("VectorParameterValues", 3, &vecs));
+        inst_bytes.extend(p.array_tag("ScalarParameterValues", 1, &scs));
+        inst_bytes.extend(p.none());
+        add(&mut p, mic_cls, "Mati_Tinted", 0, inst_bytes);
+
+        // Export 7 & 8: Mat_FlatColor with no cooked textures and p_Color = (0.2, 0.5, 0.7, 1.0)
+        let mut expr_flat = vec![0u8; 4];
+        expr_flat.extend(p.name_tag("ParameterName", "p_Color"));
+        expr_flat.extend(p.struct_tag(
+            "DefaultValue",
+            "LinearColor",
+            &f32s(&[0.2, 0.5, 0.7, 1.0]),
+        ));
+        expr_flat.extend(p.none());
+        let expr_color = add(&mut p, vparam_cls, "VecExpr_1", 0, expr_flat);
+        let mut flat_bytes = vec![0u8; 4];
+        flat_bytes.extend(p.array_tag("Expressions", 1, &words(&[expr_color])));
+        flat_bytes.extend(p.none());
+        flat_bytes.extend(words(&[0, 0, 7, 1, 2, 3, 4, 9, 0]));
+        add(&mut p, mat_cls, "Mat_FlatColor", 0, flat_bytes);
+
+        // Prop_SancBuildings.Optimization.Sanc_HLS_Master + Mati_SancBuild4a + Textures.SancBuild4a_Dif
+        let empty_pkg = |p: &mut PackageBuilder| {
+            let mut b = vec![0u8; 4];
+            b.extend(p.none());
+            b
+        };
+        let b = empty_pkg(&mut p);
+        let g_root = add(&mut p, pkg_cls, "Prop_SancBuildings", 0, b);
+        let b = empty_pkg(&mut p);
+        let g_opt = add(&mut p, pkg_cls, "Optimization", g_root, b);
+        let b = empty_pkg(&mut p);
+        let g_tex = add(&mut p, pkg_cls, "Textures", g_root, b);
+        let mut hls_bytes = vec![0u8; 4];
+        hls_bytes.extend(p.none());
+        hls_bytes.extend(words(&[0, 0, 7, 1, 2, 3, 4, 9, 0]));
+        let hls_master = add(&mut p, mat_cls, "Sanc_HLS_Master", g_opt, hls_bytes);
+        let mut hls_inst_bytes = vec![0u8; 4];
+        hls_inst_bytes.extend(p.object_tag("Parent", hls_master));
+        hls_inst_bytes.extend(p.none());
+        add(&mut p, mic_cls, "Mati_SancBuild4a", g_opt, hls_inst_bytes);
+        let sanc_dif = tex_payload(&mut p, 99);
+        add(&mut p, tex_cls, "SancBuild4a_Dif", g_tex, sanc_dif);
+
+        p.build()
+    };
+
+    let dir = std::env::temp_dir().join(format!("ow-host-mat-v1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let files = [
+        ("Core.upk", core_bytes),
+        ("Engine.upk", engine_bytes),
+        ("Mats.upk", mats_bytes),
+    ];
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+
+    let run_mode = |mode: ow_core::ParityMode, sub: &str| {
+        let sub_dir = dir.join(sub);
+        let mut defs =
+            DefStore::from_synthetic(&sub_dir, &refs, IdentityPolicy::FirstInScanOrder, mode)
+                .expect("the store");
+        let mut space = ObjectSpace::new();
+        let mut scene = Scene::empty("Mats", crate::scene::SceneAssets::new(sub_dir));
+        for path in [
+            "Mats.Mati_Tinted",
+            "Mats.Mat_FlatColor",
+            "Prop_SancBuildings.Optimization.Mati_SancBuild4a",
+        ] {
+            scene.materials.insert(path.into(), scene_material(vec![]));
+        }
+        let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+        (defs, scene, library)
+    };
+
+    let (defs_off, mut scene_off, lib_off) = run_mode(ow_core::ParityMode::Off, "off");
+    let (_defs_ref, _scene_ref, lib_ref) = run_mode(ow_core::ParityMode::Reference, "ref");
+    // ParityMode::Reference invariance.
+    assert_eq!(lib_off.materials, lib_ref.materials);
+    assert_eq!(
+        lib_off.textures.keys().collect::<Vec<_>>(),
+        lib_ref.textures.keys().collect::<Vec<_>>()
+    );
+
+    let tinted = lib_off.materials.get("Mats.Mati_Tinted").unwrap();
+    assert_eq!(tinted.diffuse, DiffuseSource::CookedDif("Mats.Brick_Dif".into()));
+    assert_eq!(tinted.normal_candidates, vec!["Mats.Brick_Nrm".to_string()]);
+    assert_eq!(
+        tinted.emissive_candidates,
+        vec!["Mats.Brick_Emis".to_string()]
+    );
+    assert_eq!(tinted.diffuse_tint, [0.8, 0.4, 0.2]);
+    // Emissive color [0.5, 0.25, 0.0] scaled by p_EmissiveIntensity 2.0.
+    assert_eq!(tinted.emissive_color, [1.0, 0.5, 0.0]);
+    assert!(tinted.vector("BadNan").is_none(), "non-finite vector rejected");
+
+    let flat = lib_off.materials.get("Mats.Mat_FlatColor").unwrap();
+    assert_eq!(flat.diffuse, DiffuseSource::VectorColor([0.2, 0.5, 0.7]));
+
+    let hls = lib_off
+        .materials
+        .get("Prop_SancBuildings.Optimization.Mati_SancBuild4a")
+        .unwrap();
+    assert_eq!(
+        hls.diffuse,
+        DiffuseSource::RegularFallback("Prop_SancBuildings.Textures.SancBuild4a_Dif".into())
+    );
+    // Register extra library textures into scene and verify Scene::decode_texture succeeds directly!
+    lib_off.register_textures_into(&mut scene_off);
+    let decoded = scene_off
+        .decode_texture(&defs_off, "Prop_SancBuildings.Textures.SancBuild4a_Dif")
+        .expect("regular fallback texture decodes via Scene::decode_texture");
+    assert_eq!(&decoded.mips[0].rgba[..4], &[99, 99, 99, 255]);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ------------------------------------------------------------------------------------------ installed driver

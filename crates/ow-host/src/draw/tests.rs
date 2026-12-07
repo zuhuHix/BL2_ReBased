@@ -405,18 +405,12 @@ fn a_mesh_with_no_vertex_or_an_index_past_them_is_refused() {
 fn library(scene: &Scene) -> MaterialLibrary {
     use crate::material::{MaterialInfo, SkyInputs};
     let info = |blend, diffuse, sky| MaterialInfo {
-        base: None,
-        blend_name: None,
         blend,
-        lighting_model: None,
         two_sided: Some(false),
         opacity_mask_clip: 0.5,
-        cooked_textures: Vec::new(),
-        expression_classes: Vec::new(),
-        scalars: Vec::new(),
         diffuse,
         sky,
-        error: None,
+        ..MaterialInfo::empty()
     };
     let mut l = MaterialLibrary::default();
     let _ = scene;
@@ -496,18 +490,8 @@ fn a_fallback_texture_or_constant_fills_a_material_with_no_named_diffuse() {
     assert_eq!(named_only.untextured_no_diffuse, 2);
     let mut l = MaterialLibrary::default();
     let info = |diffuse| MaterialInfo {
-        base: None,
-        blend_name: None,
-        blend: Blend::Opaque,
-        lighting_model: None,
-        two_sided: None,
-        opacity_mask_clip: crate::material::DEFAULT_CLIP,
-        cooked_textures: Vec::new(),
-        expression_classes: Vec::new(),
-        scalars: Vec::new(),
         diffuse,
-        sky: None,
-        error: None,
+        ..MaterialInfo::empty()
     };
     l.materials.insert(
         "Mats.Plain".into(),
@@ -551,18 +535,11 @@ fn a_blended_material_with_nothing_to_draw_is_not_batched() {
     l.materials.insert(
         "Mats.Water".into(),
         MaterialInfo {
-            base: None,
             blend_name: Some("BLEND_Translucent".into()),
             blend: Blend::Translucent,
-            lighting_model: None,
-            two_sided: None,
-            opacity_mask_clip: crate::material::DEFAULT_CLIP,
-            cooked_textures: Vec::new(),
-            expression_classes: Vec::new(),
-            scalars: Vec::new(),
-            diffuse: DiffuseSource::None,
-            sky: None,
-            error: None,
+            // A non-white tint on an untextured blended material must not turn it into an opaque constant quad.
+            diffuse_tint: [0.2, 0.6, 0.9],
+            ..MaterialInfo::empty()
         },
     );
     let before = DrawPlan::build(&s);
@@ -766,6 +743,311 @@ fn the_diffuse_is_picked_by_parameter_name() {
         Some(Channel::Emissive)
     );
     assert_eq!(channel_for_parameter("p_Mask"), None);
+}
+
+#[test]
+fn hidden_visual_mesh_excludes_sanctuary_helpers_and_counts_them() {
+    let some = |s: &str| vec![Some(s.to_string())];
+    // Blocking_Cube is always hidden, even if an override material is attached.
+    assert!(hidden_visual_mesh(
+        HIDDEN_VISUAL_MESH,
+        &some("Mats.Concrete"),
+        "TheWorld.PersistentLevel.StaticMeshActor_1.StaticMeshComponent_1",
+        Some("Sanctuary_P"),
+        false,
+    ));
+    // CollisionCube with no material or Mat_Collision is hidden; with a concrete override it is visible!
+    assert!(hidden_visual_mesh(
+        HIDDEN_COLLISION_MESH,
+        &[None],
+        "TheWorld.PersistentLevel.StaticMeshActor_2.StaticMeshComponent_1",
+        Some("Sanctuary_Land"),
+        false,
+    ));
+    assert!(hidden_visual_mesh(
+        HIDDEN_COLLISION_MESH,
+        &some(HIDDEN_COLLISION_MATERIAL),
+        "TheWorld.PersistentLevel.StaticMeshActor_2.StaticMeshComponent_1",
+        Some("Sanctuary_Land"),
+        false,
+    ));
+    assert!(!hidden_visual_mesh(
+        HIDDEN_COLLISION_MESH,
+        &some("Prop_Sanc.Mati_FloorConcrete01"),
+        "TheWorld.PersistentLevel.StaticMeshActor_2.StaticMeshComponent_1",
+        Some("Sanctuary_Land"),
+        false,
+    ));
+    // The three exact Sanctuary_P oversized CollisionCube helpers stay hidden even with concrete override.
+    for src in HIDDEN_COLLISION_SOURCES {
+        assert!(hidden_visual_mesh(
+            HIDDEN_COLLISION_MESH,
+            &some("Prop_Sanc.Mati_FloorConcrete01"),
+            src,
+            Some("Sanctuary_P"),
+            false,
+        ));
+    }
+    // BoxLrg blocking volumes at the exact three InterpActor sources are hidden; ordinary BoxLrg stays visible.
+    for src in HIDDEN_BOX_LRG_SOURCES {
+        assert!(hidden_visual_mesh(
+            HIDDEN_BOX_LRG_MESH,
+            &some("Prop_Garbage.Mati_Box"),
+            src,
+            Some("Sanctuary_Outer"),
+            false,
+        ));
+    }
+    assert!(!hidden_visual_mesh(
+        HIDDEN_BOX_LRG_MESH,
+        &some("Prop_Garbage.Mati_Box"),
+        "TheWorld.PersistentLevel.StaticMeshActor_99.StaticMeshComponent_1",
+        Some("Sanctuary_P"),
+        false,
+    ));
+    // Cloud layer and WorldTransition helper planes.
+    for cloud_mat in HIDDEN_CLOUD_MATERIALS {
+        assert!(hidden_visual_mesh(
+            HIDDEN_CLOUD_MESH,
+            &some(cloud_mat),
+            "TheWorld.PersistentLevel.StaticMeshActor_5.StaticMeshComponent_1",
+            Some("Sanctuary_P"),
+            false,
+        ));
+    }
+    assert!(hidden_visual_mesh(
+        HIDDEN_TRANSITION_MESH,
+        &some(HIDDEN_TRANSITION_MATERIAL),
+        "TheWorld.PersistentLevel.StaticMeshActor_6.StaticMeshComponent_1",
+        Some("Sanctuary_P"),
+        false,
+    ));
+    assert!(!hidden_visual_mesh(
+        HIDDEN_TRANSITION_MESH,
+        &some("Env_Ice.Materials.IcePlate"),
+        "TheWorld.PersistentLevel.StaticMeshActor_6.StaticMeshComponent_1",
+        Some("Sanctuary_P"),
+        false,
+    ));
+    // Any mesh surfaced exclusively with Mat_Collision or EditorOnly is hidden.
+    assert!(hidden_visual_mesh(
+        "Custom.Meshes.Ramp",
+        &some("Common_Materials.Collision.Mat_Collision"),
+        "TheWorld.PersistentLevel.StaticMeshActor_7.StaticMeshComponent_1",
+        Some("Sanctuary_P"),
+        false,
+    ));
+    assert!(hidden_visual_mesh(
+        "Custom.Meshes.Marker",
+        &some("Common_Materials.EditorOnly_Mat"),
+        "TheWorld.PersistentLevel.StaticMeshActor_8.StaticMeshComponent_1",
+        Some("Sanctuary_P"),
+        false,
+    ));
+    // source_hidden hides static placements, not InterpActors directly in hidden_visual_mesh.
+    assert!(hidden_visual_mesh(
+        "Meshes.Wall",
+        &some("Mats.Base"),
+        "TheWorld.PersistentLevel.StaticMeshActor_9.StaticMeshComponent_1",
+        None,
+        true,
+    ));
+    assert!(!hidden_visual_mesh(
+        "Meshes.Door",
+        &some("Mats.Base"),
+        "TheWorld.PersistentLevel.InterpActor_9.StaticMeshComponent_1",
+        None,
+        true,
+    ));
+
+    // End-to-end DrawPlan check: helpers are counted in hidden_helpers and excluded from batches while remaining
+    // intact in scene.placements (collision independence).
+    let mut s = scene();
+    let mut helper_mesh = mesh(1);
+    helper_mesh.section_materials = vec![None];
+    s.meshes.insert(HIDDEN_VISUAL_MESH.into(), helper_mesh.clone());
+    s.meshes.insert(HIDDEN_COLLISION_MESH.into(), helper_mesh.clone());
+    s.meshes.insert(HIDDEN_BOX_LRG_MESH.into(), mesh(1));
+    s.meshes.insert(HIDDEN_CLOUD_MESH.into(), helper_mesh.clone());
+    s.meshes.insert(HIDDEN_TRANSITION_MESH.into(), helper_mesh);
+    s.materials.insert(
+        HIDDEN_COLLISION_MATERIAL.into(),
+        material(vec![], Some(false)),
+    );
+    s.materials.insert(
+        HIDDEN_CLOUD_MATERIALS[0].into(),
+        material(vec![], Some(false)),
+    );
+    s.materials.insert(
+        HIDDEN_TRANSITION_MATERIAL.into(),
+        material(vec![], Some(false)),
+    );
+    let mut p_box = placement(HIDDEN_BOX_LRG_MESH, attached([0.0; 3], [1.0; 3]), false, vec![]);
+    p_box.path = HIDDEN_BOX_LRG_SOURCES[0].into();
+    let helpers = [
+        placement(HIDDEN_VISUAL_MESH, attached([0.0; 3], [1.0; 3]), false, vec![]),
+        placement(
+            HIDDEN_COLLISION_MESH,
+            attached([0.0; 3], [1.0; 3]),
+            false,
+            vec![Some(HIDDEN_COLLISION_MATERIAL.into())],
+        ),
+        p_box,
+        placement(
+            HIDDEN_CLOUD_MESH,
+            attached([0.0; 3], [1.0; 3]),
+            false,
+            vec![Some(HIDDEN_CLOUD_MATERIALS[0].into())],
+        ),
+        placement(
+            HIDDEN_TRANSITION_MESH,
+            attached([0.0; 3], [1.0; 3]),
+            false,
+            vec![Some(HIDDEN_TRANSITION_MATERIAL.into())],
+        ),
+        // This CollisionCube has a real concrete material override -> NOT hidden!
+        placement(
+            HIDDEN_COLLISION_MESH,
+            attached([50.0, 0.0, 0.0], [1.0; 3]),
+            false,
+            vec![Some("Mats.Base".into())],
+        ),
+    ];
+    let placements_before = s.placements.len();
+    for (i, p) in helpers.into_iter().enumerate() {
+        s.placements.insert(
+            ExportKey {
+                level: 3,
+                export: i32::try_from(i).unwrap() + 1,
+            },
+            p,
+        );
+    }
+    assert_eq!(s.placements.len(), placements_before + 6);
+    let base_plan = DrawPlan::build(&scene());
+    let plan = DrawPlan::build(&s);
+    assert_eq!(plan.stats.hidden_helpers, 5);
+    assert_eq!(plan.stats.drawn, base_plan.stats.drawn + 1);
+}
+
+#[test]
+fn material_slot_exposes_normals_emissive_tints_and_regular_fallback() {
+    use crate::material::MaterialInfo;
+    let mut s = scene();
+    s.materials.insert(
+        "Mats.Pbr".into(),
+        material(
+            vec![
+                texture("Tex.Wall_Dif", Some("p_Dif"), 0),
+                texture("Tex.Wall_Nrm", Some("p_Nrm"), 0),
+                texture("Tex.Wall_Emis", Some("Emissive_GP"), 0),
+            ],
+            Some(false),
+        ),
+    );
+    s.materials.insert(
+        "Mats.UntexturedTinted".into(),
+        material(vec![], Some(false)),
+    );
+    s.materials.insert(
+        "Prop_SancBuildings.Optimization.Mati_SancBuild4a".into(),
+        material(
+            vec![texture("Tex.BadLuminosity", Some("p_Diffuse"), 0)],
+            Some(false),
+        ),
+    );
+    for (i, mat) in [
+        "Mats.Pbr",
+        "Mats.UntexturedTinted",
+        "Prop_SancBuildings.Optimization.Mati_SancBuild4a",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.placements.insert(
+            ExportKey {
+                level: 4,
+                export: i32::try_from(i).unwrap() + 1,
+            },
+            placement(
+                "Meshes.A",
+                attached([0.0; 3], [1.0; 3]),
+                false,
+                vec![Some(mat.into())],
+            ),
+        );
+    }
+    let mut lib = MaterialLibrary::default();
+    lib.materials.insert(
+        "Mats.Pbr".into(),
+        MaterialInfo {
+            diffuse: DiffuseSource::Named,
+            normal_candidates: vec!["Tex.Wall_Nrm".into(), "Tex.Cooked_Nrm".into()],
+            emissive_candidates: vec!["Tex.Wall_Emis".into()],
+            diffuse_tint: [0.9, 0.8, 0.7],
+            emissive_color: [1.5, 0.6, 0.2],
+            ..MaterialInfo::empty()
+        },
+    );
+    lib.materials.insert(
+        "Mats.UntexturedTinted".into(),
+        MaterialInfo {
+            diffuse: DiffuseSource::VectorColor([0.3, 0.4, 0.5]),
+            diffuse_tint: [0.3, 0.4, 0.5],
+            ..MaterialInfo::empty()
+        },
+    );
+    lib.materials.insert(
+        "Prop_SancBuildings.Optimization.Mati_SancBuild4a".into(),
+        MaterialInfo {
+            diffuse: DiffuseSource::RegularFallback(
+                "Prop_SancBuildings.Textures.SancBuild4a_Dif".into(),
+            ),
+            ..MaterialInfo::empty()
+        },
+    );
+    let plan = DrawPlan::build_with(&s, Some(&lib));
+    let pbr = plan.slots.iter().find(|m| m.path == "Mats.Pbr").unwrap();
+    assert_eq!(pbr.constant, None, "textured slot keeps constant None");
+    assert_eq!(pbr.diffuse_tint, [0.9, 0.8, 0.7]);
+    assert_eq!(pbr.emissive_color, [1.5, 0.6, 0.2]);
+    assert_eq!(
+        pbr.normal_candidates
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect::<Vec<_>>(),
+        ["Tex.Wall_Nrm", "Tex.Cooked_Nrm"]
+    );
+    assert_eq!(
+        pbr.emissive_candidates
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect::<Vec<_>>(),
+        ["Tex.Wall_Emis"]
+    );
+
+    let flat = plan
+        .slots
+        .iter()
+        .find(|m| m.path == "Mats.UntexturedTinted")
+        .unwrap();
+    assert!(flat.diffuse.is_empty());
+    assert_eq!(flat.constant, Some([0.3, 0.4, 0.5]));
+    assert_eq!(plan.stats.constant_coloured, 1);
+
+    let hls = plan
+        .slots
+        .iter()
+        .find(|m| m.path == "Prop_SancBuildings.Optimization.Mati_SancBuild4a")
+        .unwrap();
+    assert_eq!(
+        hls.diffuse
+            .iter()
+            .map(|c| c.path.as_str())
+            .collect::<Vec<_>>(),
+        ["Prop_SancBuildings.Textures.SancBuild4a_Dif"]
+    );
+    assert_eq!(plan.stats.fallback_textured, 1);
 }
 
 /// Sanctuary's draw plan on the installed game (`OW_BL2_ROOT`): counts for the report, and the winding data check of

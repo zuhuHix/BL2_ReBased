@@ -113,6 +113,10 @@ fn slot(diffuse: Vec<DiffuseCandidate>) -> MaterialSlot {
         unlit: false,
         clip: crate::material::DEFAULT_CLIP,
         sky: None,
+        normal_candidates: Vec::new(),
+        emissive_candidates: Vec::new(),
+        diffuse_tint: [1.0, 1.0, 1.0],
+        emissive_color: [0.0, 0.0, 0.0],
     }
 }
 

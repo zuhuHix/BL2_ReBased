@@ -49,9 +49,12 @@
 //! calls. The mesh is decoded with `ow_assets::mesh::read_mesh` from 4 bytes in, as the tool runs
 //! `--mesh`. Materials and textures go through the store (its identity policy picks their holder). A material's
 //! textures are the `ParameterValue`s of its `TextureParameterValues` and of its parents', and the `Texture` of each
-//! expression of the base `Material` (one level: material function calls are not followed). That is every texture
-//! the material's tags name, not the one diffuse texture per material the benchmark loaded. Textures are only located
-//! here; [`Scene::decode_texture`] decodes one on demand (all of Sanctuary's mips at once would take gigabytes).
+//! expression of the base `Material` (one level: material function calls are not followed). In addition, each base
+//! `Material`'s cooked texture list (its untagged tail, when it matches the recorded 832/46 prefix and names only
+//! `Texture2D`/`TextureCube` exports) is registered in [`Scene::textures`] so [`Scene::decode_texture`] can decode
+//! textures referenced only by cooked resources (such as fallback diffuse, normal, and emissive maps). Textures are
+//! only located here; [`Scene::decode_texture`] decodes one on demand (all of Sanctuary's mips at once would take
+//! gigabytes).
 //!
 //! **Order.** Levels in streaming order (the persistent level, then each `LevelStreaming*` `PackageName` breadth
 //! first, as the tool walks them); within a level, export order. Every map here is an [`OrderedMap`] filled in that
@@ -551,6 +554,7 @@ impl Scene {
             signatures: DetSet::new(),
             resolved: DetMap::new(),
             level_paths: DetMap::new(),
+            cooked_materials_done: DetSet::new(),
         };
         loader.levels(map, file)?;
         for level in 0..loader.scene.levels.len() {
@@ -590,6 +594,14 @@ impl Scene {
             &self.assets.tfc_root,
         )
         .map_err(TextureError::Refused)
+    }
+
+    /// Registers `texture` at `path` in [`Scene::textures`] when no entry for `path` is present yet, so
+    /// [`Scene::decode_texture`] can locate and decode textures discovered outside the material tag walk.
+    pub fn register_texture(&mut self, path: String, texture: SceneTexture) {
+        if !self.textures.contains_key(path.as_str()) {
+            self.textures.insert(path, texture);
+        }
     }
 
     /// The effective material of each LOD 0 section of placement `p`: the override at the section's slot where it
@@ -789,6 +801,8 @@ struct Loader<'a> {
     resolved: DetMap<(PackageId, i32), Resolved>,
     /// Per level package: folded export path -> the exports at it, in export order (built on first use).
     level_paths: DetMap<PackageId, DetMap<String, Vec<i32>>>,
+    /// Base `Material` objects whose cooked texture list has already been scanned into [`Scene::textures`].
+    cooked_materials_done: DetSet<ObjRef>,
 }
 
 impl Loader<'_> {
@@ -1427,6 +1441,7 @@ impl Loader<'_> {
                     _ => None,
                 };
                 self.expression_textures(m, at, &mut entry.textures)
+                    .map(|()| self.cooked_material_textures(m))
             } else {
                 entry.status = MaterialStatus::NotYet(NotYet::not_read(
                     "a material class outside Engine.Material and Engine.MaterialInstance",
@@ -1504,6 +1519,75 @@ impl Loader<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Registers `Texture2D`/`TextureCube` entries from base `Material` `m`'s cooked untagged tail into
+    /// [`Scene::textures`] so [`Scene::decode_texture`] can find textures named only in cooked resource lists.
+    /// A missing, truncated, or non-texture tail is ignored here (the material reader reports it on `MaterialInfo`).
+    fn cooked_material_textures(&mut self, m: ObjRef) {
+        if !self.cooked_materials_done.insert(m) {
+            return;
+        }
+        let Some(tail) = self.defs.raw_tail(m) else {
+            return;
+        };
+        let tail_package = tail.package;
+        let Ok(refs) = cooked_texture_references(tail.bytes()) else {
+            return;
+        };
+        let mut resolved_entries = Vec::with_capacity(refs.len());
+        for r in refs {
+            if r == 0 {
+                continue;
+            }
+            let resolved = match self.resolved.get(&(tail_package, r)) {
+                Some(cached) => cached.clone(),
+                None => {
+                    let found = match self.in_levels(tail_package, r) {
+                        Ok(Some(found)) => Ok(Some(found)),
+                        Ok(None) => self.defs.code_mut().1.resolve(tail_package, r),
+                        Err(_) => return,
+                    };
+                    self.resolved.insert((tail_package, r), found.clone());
+                    found
+                }
+            };
+            let (package, index) = match resolved {
+                Ok(Some(found)) => found,
+                Ok(None) => continue,
+                Err(_) => return,
+            };
+            let pkg = self.defs.packages().get(package);
+            let Ok(entry) = pkg.object(index) else {
+                return;
+            };
+            let class = match entry.class {
+                0 => String::from("Core.Class"),
+                c if c < 0 => match pkg.path_of(c) {
+                    Ok(p) => p,
+                    Err(_) => return,
+                },
+                c => match pkg.path_of(c) {
+                    Ok(p) => format!("{}.{p}", pkg.name),
+                    Err(_) => return,
+                },
+            };
+            if class != "Engine.Texture2D" && class != "Engine.TextureCube" {
+                return;
+            }
+            let Ok(path) = full_path(pkg, index) else {
+                return;
+            };
+            let holder = (index > 0).then(|| Holder {
+                package,
+                file: pkg.name.clone(),
+                export: index,
+            });
+            resolved_entries.push((path, SceneTexture { class, holder }));
+        }
+        for (path, texture) in resolved_entries {
+            self.scene.register_texture(path, texture);
+        }
     }
 
     /// Texture handle `t`, named by `parameter` from `from`: located once, and added to `out` unless the same entry is
@@ -1688,6 +1772,31 @@ impl Loader<'_> {
             .map(|l| l.path().as_str().to_string())
             .unwrap_or_default()
     }
+}
+
+/// The texture references of a cooked `Engine.Material`'s untagged tail (`tools/prepare_level.py`
+/// `cooked_texture_references`): two empty arrays (error and dependency lists; anything else is refused), a resource
+/// int, a GUID and a resource int (36 bytes up to the array), then the texture-reference count and the references.
+pub fn cooked_texture_references(tail: &[u8]) -> Result<Vec<i32>, String> {
+    let word = |at: usize| -> Option<i32> {
+        tail.get(at..at + 4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    if tail.len() < 36 {
+        return Err("truncated cooked material resource prefix".into());
+    }
+    if (word(0), word(4)) != (Some(0), Some(0)) {
+        return Err("unsupported cooked material error/dependency arrays".into());
+    }
+    let count = word(32).ok_or("truncated cooked material resource prefix")?;
+    let room = (tail.len() - 36) / 4;
+    let count = usize::try_from(count)
+        .ok()
+        .filter(|&c| c <= room)
+        .ok_or("invalid cooked material texture count")?;
+    (0..count)
+        .map(|i| word(36 + i * 4).ok_or_else(|| "truncated texture reference".to_string()))
+        .collect()
 }
 
 /// A `ParameterName` value: `None` for the name `None`.

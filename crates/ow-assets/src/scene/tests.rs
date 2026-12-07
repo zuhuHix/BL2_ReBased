@@ -1109,3 +1109,107 @@ fn a_map_no_file_holds_is_an_error() {
         "{result:?}"
     );
 }
+
+#[test]
+fn cooked_only_material_textures_are_registered_and_decodable() {
+    let dir = Scratch::new("cooked-tex");
+    let mut p = PackageBuilder::new_empty();
+    let c = Classes::new(&mut p);
+    let world = payload(&mut p, 4, &[]);
+    assert_eq!(add(&mut p, c.get("World"), "TheWorld", 0, world), 1);
+    let level = payload(&mut p, 4, &[]);
+    assert_eq!(add(&mut p, c.get("Level"), "PersistentLevel", 1, level), 2);
+    let actor = payload(&mut p, 26, &[]);
+    assert_eq!(
+        add(&mut p, c.get("StaticMeshActor"), "StaticMeshActor_0", 2, actor),
+        3
+    );
+    let (box_mesh, mat_cooked, tex_cooked, cube_cooked) = (6, 8, 9, 10);
+    let tags = [p.object_tag("StaticMesh", box_mesh)];
+    let comp = payload(&mut p, 8, &tags);
+    assert_eq!(
+        add(&mut p, c.get("StaticMeshComponent"), "StaticMeshComponent_0", 3, comp),
+        4
+    );
+    let mesh_group = payload(&mut p, 4, &[]);
+    assert_eq!(add(&mut p, c.get("Package"), "Meshes", 0, mesh_group), 5);
+    let mesh = mesh_payload(&mut p, mat_cooked);
+    assert_eq!(add(&mut p, c.get("StaticMesh"), "Box", 5, mesh), box_mesh);
+    let mat_group = payload(&mut p, 4, &[]);
+    assert_eq!(add(&mut p, c.get("Package"), "Materials", 0, mat_group), 7);
+    // Base Material with NO Expressions, only a cooked texture list tail naming Tex_CookedOnly and Cube_CookedOnly.
+    let mut mat = payload(&mut p, 4, &[]);
+    mat.extend(ints(&[0, 0, 7, 1, 2, 3, 4, 9, 2, tex_cooked, cube_cooked]));
+    assert_eq!(
+        add(&mut p, c.get("Material"), "Mat_Cooked", 7, mat),
+        mat_cooked
+    );
+    let tex = texture_payload(&mut p, 142);
+    assert_eq!(
+        add(&mut p, c.get("Texture2D"), "Tex_CookedOnly", 7, tex),
+        tex_cooked
+    );
+    let cube = payload(&mut p, 4, &[]);
+    assert_eq!(
+        add(&mut p, c.get("TextureCube"), "Cube_CookedOnly", 7, cube),
+        cube_cooked
+    );
+    let test_pkg = p.build();
+
+    let files = [
+        ("Core.upk", core()),
+        ("Engine.upk", engine()),
+        ("WillowGame.upk", willow_game()),
+        ("Cooked_P.upk", test_pkg),
+    ];
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+
+    let load_with = |mode: ParityMode, sub: &str| {
+        let sub_dir = dir.0.join(sub);
+        let mut defs = DefStore::from_synthetic(&sub_dir, &refs, IdentityPolicy::FirstInScanOrder, mode)
+            .expect("the store");
+        let mut space = ObjectSpace::new();
+        let map = PackageName::parse("Cooked_P").unwrap();
+        let scene = Scene::load(&mut defs, &mut space, &SceneAssets::new(sub_dir), &map)
+            .expect("the scene");
+        (defs, scene)
+    };
+
+    let (defs_off, mut scene_off) = load_with(ParityMode::Off, "off");
+    let (_defs_ref, scene_ref) = load_with(ParityMode::Reference, "ref");
+    // ParityMode::Reference invariance: both modes produce identical scene data and cooked texture tables.
+    assert_eq!(scene_off.placements, scene_ref.placements);
+    assert_eq!(scene_off.materials, scene_ref.materials);
+    assert_eq!(scene_off.textures, scene_ref.textures);
+
+    // Cooked-only textures are registered in Scene::textures and decodable via Scene::decode_texture.
+    assert!(scene_off.textures.contains_key("Materials.Tex_CookedOnly"));
+    assert!(scene_off.textures.contains_key("Materials.Cube_CookedOnly"));
+    let decoded = scene_off
+        .decode_texture(&defs_off, "Materials.Tex_CookedOnly")
+        .expect("cooked-only Texture2D decodes through Scene::decode_texture");
+    assert_eq!(&decoded.mips[0].rgba[..4], &[142, 142, 142, 255]);
+    assert!(matches!(
+        scene_off.decode_texture(&defs_off, "Materials.Cube_CookedOnly"),
+        Err(TextureError::NotYet(_))
+    ));
+
+    // register_texture inserts new entries without clobbering existing ones.
+    let existing = scene_off.textures.get("Materials.Tex_CookedOnly").unwrap().clone();
+    scene_off.register_texture(
+        "Materials.Tex_CookedOnly".into(),
+        SceneTexture {
+            class: "Engine.TextureCube".into(),
+            holder: None,
+        },
+    );
+    assert_eq!(scene_off.textures.get("Materials.Tex_CookedOnly"), Some(&existing));
+    scene_off.register_texture(
+        "Materials.Tex_Extra".into(),
+        SceneTexture {
+            class: "Engine.Texture2D".into(),
+            holder: None,
+        },
+    );
+    assert!(scene_off.textures.contains_key("Materials.Tex_Extra"));
+}
