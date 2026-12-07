@@ -1914,3 +1914,67 @@ fn links10_12_select_usable_interactive_accepts_two_element_busable_npc_array() 
     assert_eq!(Counters::read(vm), before);
     assert!(matches!(err, VmError::Script { .. }));
 }
+
+#[test]
+fn link7_select_aimed_pickup_respects_eye_height_75_globals_dimensions_and_flag_offset() {
+    let (mut world, fx) = InteractFixture::make_world(ParityMode::Off);
+    let vm = &mut world.vm;
+
+    let def_aimed = alloc_obj(vm, fx.item_def_cls, "WT_Aimed");
+    write_prop(&mut vm.space, def_aimed, "PickupFlagOffset", vec_val(fx.vec_ty, 0.0, 0.0, 0.0));
+    let def_decoy = alloc_obj(vm, fx.item_def_cls, "WT_Decoy");
+    write_prop(&mut vm.space, def_decoy, "PickupFlagOffset", vec_val(fx.vec_ty, 0.0, 0.0, 0.0));
+
+    let make_weap = |vm: &mut Vm, name: &str, def: ObjRef| -> ObjRef {
+        let w = alloc_obj(vm, fx.weapon_cls, name);
+        let data = Value::Struct(Rc::new(StructValue {
+            ty: fx.weap_def_data_ty,
+            fields: vec![Value::Object(Some(def)), Value::Object(None)],
+        }));
+        write_prop(&mut vm.space, w, "DefinitionData", data);
+        w
+    };
+    let aimed_weap = make_weap(vm, "AimedGun", def_aimed);
+    let decoy_weap = make_weap(vm, "DecoyGun", def_decoy);
+
+    let aimed = fx.spawn_pickup(vm, "AimedPickup", [150.0, 0.0, 0.0], aimed_weap);
+    let decoy = fx.spawn_pickup(vm, "DecoyPickup", [0.0, 45.0, 0.0], decoy_weap);
+
+    // Maya's real BaseEyeHeight = 75.0 uu looking horizontally along +X.
+    let pose = AimPose::new([0.0, 0.0, 75.0], Rotator::new(0, 0, 0)).expect("pose");
+
+    // 1. Default stand-in height (50.0 uu) with zero PickupFlagOffset misses eye_z = 75.0 (along_s > 1.0).
+    let default_interact = HostInteract::new(empty_collision());
+    let before = Counters::read(vm);
+    assert_eq!(
+        default_interact
+            .select_aimed_pickup(vm, pose, &[decoy, aimed])
+            .expect("default select"),
+        None
+    );
+    assert_eq!(Counters::read(vm), before);
+
+    // 2. GlobalsDefinition-configured hover height (e.g., 100.0 uu) selects aimed gun over closer off-axis decoy.
+    let globals_interact = HostInteract::new(empty_collision())
+        .with_pickup_hover_dimensions(300.0, 100.0)
+        .expect("hover dims")
+        .with_pickup_range(400.0)
+        .expect("range");
+    let before = Counters::read(vm);
+    let picked = globals_interact
+        .select_aimed_pickup(vm, pose, &[decoy, aimed])
+        .expect("globals select")
+        .expect("must select aimed gun");
+    assert_eq!(Counters::read(vm), before);
+    assert_eq!(picked.pickup, aimed);
+
+    // 3. Non-zero PickupFlagOffset on WeaponTypeDefinition shifts the hover column upward (matching pickup_targeting::tick).
+    write_prop(&mut vm.space, def_aimed, "PickupFlagOffset", vec_val(fx.vec_ty, 0.0, 0.0, 40.0));
+    let before = Counters::read(vm);
+    let picked_offset = default_interact
+        .select_aimed_pickup(vm, pose, &[decoy, aimed])
+        .expect("flag offset select")
+        .expect("must select aimed gun with PickupFlagOffset");
+    assert_eq!(Counters::read(vm), before);
+    assert_eq!(picked_offset.pickup, aimed);
+}
