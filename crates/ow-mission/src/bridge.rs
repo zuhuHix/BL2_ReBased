@@ -621,22 +621,24 @@ fn spawn_player_pawn(vm: &mut Vm, archetype: ObjRef, controller: ObjRef) -> Resu
     Ok(pawn)
 }
 
-/// Off (lane LINK1-RBPHYSICS-UNLOADED-COMPONENT, decision 2026-11-26-16): the bridge's player pawn from the class
-/// defaults, with its own copy of each component the class default owns, as the world's spawn gives every actor
+/// Off (lane LINK1-RBPHYSICS-UNLOADED-COMPONENT, decision 2026-11-26-16; extended to `place_marcus`'s `WillowMind`
+/// for PR #861 / Runner R `JOB 183`, decision 2026-12-04-39): builds an actor of `class_path` from its class defaults
+/// with its own copy of each component the class default owns, as the world's spawn gives every actor
 /// (`ow_world::actors::plan_components` / `apply_plan`, decision 2026-11-19-44; the target dummy's placement does the
-/// same). Without it the pawn's `Components` shared the class default's own sub-objects, store handles nothing loads.
-/// The plan, and its loads of those sub-objects, run before the pawn is made; each copy whose class declares `Owner`
-/// gets the pawn there, as the dummy's copies do. A refusal after a write (a plan load, the pawn) is marked "stopped
+/// same). Without it the actor's component slots (such as `WillowPlayerPawn.Components` or `WillowMind.AIComponent`)
+/// shared the class default's own sub-objects, store handles nothing loads.
+/// The plan, and its loads of those sub-objects, run before the actor is made; each copy whose class declares `Owner`
+/// gets the actor there, as the dummy's copies do. A refusal after a write (a plan load, the actor) is marked "stopped
 /// after partial writes" by #518's counters. UNVERIFIED in the running game (public UE3 component instancing).
 ///
 /// **The spawn's component attach** (lane BRIDGE-PAWN-ATTACH, the hub's ruling on #757, decision 2026-11-26-17): the
-/// pawn then takes the step every spawned actor takes (`ow_world::actors::component_attach`, NATIVE_SPAWN_COMPONENT_
+/// actor then takes the step every spawned actor takes (`ow_world::actors::component_attach`, NATIVE_SPAWN_COMPONENT_
 /// ATTACH.md). Its preflight ([`plan`](ow_world::actors::component_attach::plan)) runs on the class default with the
-/// instancing plan, before the pawn is made; its writes ([`apply`](ow_world::actors::component_attach::apply)) run on
+/// instancing plan, before the actor is made; its writes ([`apply`](ow_world::actors::component_attach::apply)) run on
 /// the copies after the `Owner` writes above, so the attach record's entries, published last, are current (an `Owner`
 /// write after publication would make one stale). The copies in `Components` thus land in the attach record under
-/// the pawn. UNVERIFIED in the running game.
-fn player_pawn_with_components(vm: &mut Vm, class_path: &str) -> Result<ObjRef, MissionError> {
+/// the actor. UNVERIFIED in the running game.
+fn actor_with_components(vm: &mut Vm, class_path: &str) -> Result<ObjRef, MissionError> {
     let before = ow_world::pools::Counters::read(vm);
     let made = (|| -> Result<ObjRef, VmError> {
         let class = vm.find_class(class_path)?;
@@ -645,14 +647,14 @@ fn player_pawn_with_components(vm: &mut Vm, class_path: &str) -> Result<ObjRef, 
         let default = default.map_err(VmError::Def)?;
         let plan = ow_world::actors::plan_components(vm, default)?;
         let attach = ow_world::actors::component_attach::plan(vm, default, &plan)?;
-        let pawn = ow_vm::interp::instantiate_from_defaults(vm, class)?;
-        // A failure while making the copies or writing their `Owner` frees the pawn (and the copies `apply_plan`
+        let actor = ow_vm::interp::instantiate_from_defaults(vm, class)?;
+        // A failure while making the copies or writing their `Owner` frees the actor (and the copies `apply_plan`
         // returned), as the spawn frees its actor (review of #757, LOW 2); `apply_plan` frees the copies it made
-        // before it fails. The pawn is not cached, so a later call makes it again.
-        let pairs = match ow_world::actors::apply_plan(vm, &plan, pawn) {
+        // before it fails. The actor is not cached, so a later call makes it again.
+        let pairs = match ow_world::actors::apply_plan(vm, &plan, actor) {
             Ok(pairs) => pairs,
             Err(e) => {
-                let _ = vm.space.free(pawn);
+                let _ = vm.space.free(actor);
                 return Err(e);
             }
         };
@@ -660,7 +662,7 @@ fn player_pawn_with_components(vm: &mut Vm, class_path: &str) -> Result<ObjRef, 
             for &(_, copy) in &pairs {
                 let c = vm.space.heap.get(copy)?.class;
                 if let Some(owner) = vm.space.prop(c, "Owner") {
-                    vm.space.write(copy, PropAddr::scalar(owner), Value::Object(Some(pawn)))?;
+                    vm.space.write(copy, PropAddr::scalar(owner), Value::Object(Some(actor)))?;
                 }
             }
             Ok(())
@@ -669,26 +671,26 @@ fn player_pawn_with_components(vm: &mut Vm, class_path: &str) -> Result<ObjRef, 
             for &(_, copy) in &pairs {
                 let _ = vm.space.free(copy);
             }
-            let _ = vm.space.free(pawn);
+            let _ = vm.space.free(actor);
             return Err(e);
         }
-        // A failure of the attach writes frees the pawn and its copies too, as the failure paths above do (review of
-        // #760, LOW 1): the pawn is not cached yet, so leaving it would orphan it. Attach-record entries already
+        // A failure of the attach writes frees the actor and its copies too, as the failure paths above do (review of
+        // #760, LOW 1): the actor is not cached yet, so leaving it would orphan it. Attach-record entries already
         // published for it are dropped with it. Unlike the spawn, which leaves its actor once it is in the level list,
-        // nothing here has registered the pawn.
-        if let Err(e) = ow_world::actors::component_attach::apply(vm, pawn, &attach, &pairs) {
+        // nothing here has registered the actor.
+        if let Err(e) = ow_world::actors::component_attach::apply(vm, actor, &attach, &pairs) {
             if let Some(layer) = vm.service::<ow_world::actors::SceneLayer>()
                 && let Ok(mut layer) = layer.try_borrow_mut()
             {
-                layer.forget(pawn);
+                layer.forget(actor);
             }
             for &(_, copy) in &pairs {
                 let _ = vm.space.free(copy);
             }
-            let _ = vm.space.free(pawn);
+            let _ = vm.space.free(actor);
             return Err(e);
         }
-        Ok(pawn)
+        Ok(actor)
     })();
     Ok(made.map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?)
 }
@@ -1800,7 +1802,7 @@ impl MissionScript {
                 } else if let Some(archetype) = player_archetype(vm, self.inner.o.controller)? {
                     spawn_player_pawn(vm, archetype, self.inner.o.controller)?
                 } else {
-                    player_pawn_with_components(vm, PLAYER_PAWN_CLASS)?
+                    actor_with_components(vm, PLAYER_PAWN_CLASS)?
                 };
                 // The player's pawn is controlled by the player's controller; Marcus has no player controller.
                 set(&mut vm.space, p, "Controller", Value::Object(Some(self.inner.o.controller)))?;
@@ -3324,6 +3326,7 @@ impl MissionScript {
         let Some(index) = store.get(id).find_export(path)?.filter(|&i| i > 0) else {
             return Ok(false);
         };
+        let before = ow_world::pools::Counters::read(vm);
         // mission_script.cpp:487, `instantiateExport(package, index, 4)`.
         let director = instantiate_export(vm, id, index, PropertyPrefix::Ordinary)?;
         self.inner.state.borrow_mut().director = Some(director);
@@ -3348,7 +3351,19 @@ impl MissionScript {
             set(&mut vm.space, director, "AIClass", Value::Object(Some(loaded)))?;
             let director_class = vm.space.heap.get(director)?.class;
             if vm.space.prop(director_class, "MyWillowMind").is_some() {
-                let mind = new_object(vm, "WillowGame.WillowMind")?;
+                // In Off, instance the class default's own components (`WillowAIComponent0`, etc.) and attach them,
+                // as the bridge's player pawn and spawned actors do (decisions 2026-11-26-16, 2026-11-26-17,
+                // 2026-12-04-39): otherwise `mind.AIComponent` shares the unloaded `Default__WillowMind` sub-object
+                // handle and load-free `AIComponent.ActivateEvent` refuses it during `use`. Reference keeps the
+                // bare `new_object` stand-in unchanged.
+                let mind = if vm.parity == ParityMode::Off {
+                    actor_with_components(vm, "WillowGame.WillowMind").map_err(|e| match e {
+                        BehaviorError::Vm(v) => BehaviorError::Vm(ow_world::pools::after_counted_writes(vm, before, v)),
+                        other => other,
+                    })?
+                } else {
+                    new_object(vm, "WillowGame.WillowMind")?
+                };
                 set(&mut vm.space, mind, "AIClass", Value::Object(Some(loaded)))?;
                 set(&mut vm.space, director, "MyWillowMind", Value::Object(Some(mind)))?;
             }

@@ -213,6 +213,21 @@ fn gearbox() -> Vec<u8> {
     let broadcast = [param("Struct", "ConsumerHandle", 0, handle), param("Name", "EventName", 0, 0)];
     native(&mut t, kernel, "BroadcastBehaviorEventFromScript", &broadcast, None, NATIVE | STATIC);
     native(&mut t, kernel, "RegisterBehaviorConsumer", &[param("Object", "Consumer", 0, object)], Some(("Struct", handle)), NATIVE | STATIC);
+    // AI component base for `place_marcus` `WillowMind` component instancing & load-free `ActivateEvent` regression tests.
+    let engine = t.p.add_import("Core", "Package", 0, "Engine");
+    let actor_component = t.p.add_import("Core", "Class", engine, "ActorComponent");
+    let ai_comp = t.class("AIComponent", actor_component);
+    let ptr = toy_struct(&mut t, ai_comp, "ToyStatePointer", None);
+    t.prop("Int", ptr, "Dummy", 0, 0);
+    t.prop("Object", ai_comp, "Owner", 0, object);
+    t.prop("Object", ai_comp, "Scene", 0, object);
+    for flag in ["bAttached", "bNeedsReattach", "bNeedsUpdateTransform", "bSkipChildComponentUpdate"] {
+        t.prop("Bool", ai_comp, flag, 0, 0);
+    }
+    t.prop("Object", ai_comp, "AI", 0, object);
+    t.prop("Object", ai_comp, "AIDef", 0, object);
+    t.prop("Struct", ai_comp, "CurrentState", 0, ptr);
+    native(&mut t, ai_comp, "ActivateEvent", &[param("Name", "EventName", 0, 0)], Some(("Bool", 0)), NATIVE);
     t.build()
 }
 
@@ -545,6 +560,27 @@ fn willowgame() -> Vec<u8> {
     t.prop("Object", ai_pawn, "MissionDirectives", 0, object);
     t.prop("Object", ai_pawn, "AIClass", 0, object);
     t.prop("Object", ai_pawn, "DialogComponent", 0, object);
+    t.prop("Object", ai_pawn, "MyWillowMind", 0, object);
+    // `WillowMind` and its class default's owned `WillowAIComponent0` sub-object (Runner R `JOB 183` / PR #861 L10
+    // regression fixture): `Default__WillowMind.AIComponent` and `Components[0]` both reference `WillowAIComponent0`.
+    let gbx_ai_comp = t.p.add_import("Core", "Class", gearbox, "AIComponent");
+    let willow_ai_comp = t.class("WillowAIComponent", gbx_ai_comp);
+    let willow_mind = t.class("WillowMind", actor);
+    toy_array_of(&mut t, willow_mind, "Components", "Object", object);
+    toy_array_of(&mut t, willow_mind, "AllComponents", "Object", object);
+    t.prop("Object", willow_mind, "AIClass", 0, object);
+    t.prop("Object", willow_mind, "AIComponent", 0, object);
+    let mut ai_comp_payload = 0i32.to_le_bytes().to_vec();
+    ai_comp_payload.extend(t.p.fname("WillowAIComponent0", 0));
+    ai_comp_payload.extend(0i32.to_le_bytes());
+    ai_comp_payload.extend_from_slice(&t.none);
+    let mind_comp = t.p.add_export(willow_ai_comp, "WillowAIComponent0", ai_comp_payload);
+    let mut mind_default_payload = 0i32.to_le_bytes().to_vec();
+    mind_default_payload.extend(t.p.object_tag("AIComponent", mind_comp));
+    mind_default_payload.extend(t.p.array_tag("Components", 1, &mind_comp.to_le_bytes()));
+    mind_default_payload.extend_from_slice(&t.none);
+    let mind_default = t.p.add_export(willow_mind, "Default__WillowMind", mind_default_payload);
+    t.p.set_outer(mind_comp, mind_default);
     // The director's AI class and dialog component (invented classes; the component is an actor component).
     let ai_class = t.class("AIClassDefinition", object);
     t.prop("Int", ai_class, "ToyLevel", 0, 0);
@@ -3101,4 +3137,155 @@ fn bind_use_refuses_foreign_prebound_get_behavior_context_in_off() {
             "run_optional_first={run_optional_first}: expected Registration error on foreign GetBehaviorContext, got {err:?}"
         );
     }
+}
+
+/// Regression for Runner R `JOB 183` (PR #861, L10 `mission_accept` `use` step):
+/// 1. A bare `instantiate_from_defaults` `WillowMind` leaves `AIComponent` pointing to the unloaded
+///    `WillowGame.Default__WillowMind.WillowAIComponent0` handle, so load-free `AIComponent.ActivateEvent('Used')`
+///    refuses with `NotYet { NotRead }` naming `WillowGame.Default__WillowMind.WillowAIComponent0` and zero loads.
+/// 2. `MissionScript::place_marcus` in `ParityMode::Off` instances and attaches `WillowMind`'s components via
+///    `actor_with_components`, so `director.MyWillowMind.AIComponent` is a resident per-actor copy owned by and
+///    attached to `mind`, and `AIComponent.ActivateEvent('Used')` returns `false` with zero runtime loads.
+#[test]
+fn place_marcus_mind_instances_aicomponent_for_load_free_activate_event_in_off() {
+    // Part 1: reproduce the exact JOB 183 failure on bare `instantiate_from_defaults`.
+    {
+        let mut env = Env::with_mode(false, ParityMode::Off);
+        let vm = env.vm();
+        ow_ai::awareness::actions::register_activate_event(vm).unwrap();
+        let mind_class = vm.find_class("WillowGame.WillowMind").unwrap();
+        let bare_mind = ow_vm::interp::instantiate_from_defaults(vm, mind_class).unwrap();
+        let Value::Object(Some(unloaded_comp)) = get(&vm.space, bare_mind, "AIComponent").unwrap() else {
+            panic!("bare WillowMind has no AIComponent");
+        };
+        assert!(vm.defs.is_unloaded(&vm.space, unloaded_comp), "default sub-object starts unloaded");
+        let f = vm.find_function(ow_ai::awareness::actions::ACTIVATE_EVENT).unwrap();
+        let used = Value::Name(vm.space.names.intern("Used"));
+        let loads_before = vm.defs.load_transitions();
+        let err = vm.call(f, Some(unloaded_comp), vec![used]).unwrap_err();
+        let VmError::NotYet(n) = err else {
+            panic!("expected NotYet on unloaded Default__WillowMind.WillowAIComponent0, got {err:?}");
+        };
+        assert_eq!(n.missing, ow_core::Missing::NotRead);
+        assert!(
+            n.what.contains("WillowGame.Default__WillowMind.WillowAIComponent0: an object the store has not loaded (a load is a write)"),
+            "unexpected NotYet text: {}",
+            n.what
+        );
+        assert_eq!(n.record, ow_ai::awareness::actions::RECORD_HOLDS_MOVEMENT);
+        assert_eq!(vm.defs.load_transitions(), loads_before, "load-free refusal must not load");
+    }
+
+    // Part 2: `place_marcus` in Off instances and attaches `WillowMind`'s components.
+    {
+        let mut env = Env::with_mode(false, ParityMode::Off);
+        let s = env.script.clone();
+        let vm = env.vm();
+        ow_ai::awareness::actions::register_activate_event(vm).unwrap();
+        let name = PackageName::parse("TestDirector").unwrap();
+        assert!(s.place_marcus(vm, &name, MARCUS_PAWN).unwrap());
+        let director = s.director().expect("placed director");
+        let Value::Object(Some(mind)) = get(&vm.space, director, "MyWillowMind").unwrap() else {
+            panic!("director has no MyWillowMind");
+        };
+        let Value::Object(Some(comp)) = get(&vm.space, mind, "AIComponent").unwrap() else {
+            panic!("mind has no AIComponent");
+        };
+        let default_comp = willow(vm, "Default__WillowMind.WillowAIComponent0");
+        assert_ne!(comp, default_comp, "Off place_marcus gives mind its own WillowAIComponent copy");
+        assert!(!vm.defs.is_unloaded(&vm.space, comp), "instanced component is resident");
+        assert_eq!(vm.space.heap.get(comp).unwrap().outer, Some(mind));
+        assert_eq!(get(&vm.space, comp, "Owner").unwrap(), Value::Object(Some(mind)));
+        assert_eq!(get(&vm.space, comp, "bAttached").unwrap(), Value::Bool(true));
+        assert!(ow_world::actors::attached_to(vm, comp, mind).unwrap(), "attached in SceneLayer");
+        let all_comps = get(&vm.space, mind, "AllComponents").unwrap().elements().unwrap().to_vec();
+        assert_eq!(all_comps, vec![Value::Object(Some(comp))]);
+        let f = vm.find_function(ow_ai::awareness::actions::ACTIVATE_EVENT).unwrap();
+        let used = Value::Name(vm.space.names.intern("Used"));
+        let loads_before = vm.defs.load_transitions();
+        let ret = vm.call(f, Some(comp), vec![used]).unwrap().ret;
+        assert_eq!(ret, Value::Bool(false));
+        assert_eq!(vm.defs.load_transitions(), loads_before, "ActivateEvent incurs zero runtime loads");
+    }
+}
+
+/// Reference invariance: `place_marcus` in `ParityMode::Reference` keeps bare `new_object` for `WillowMind` without
+/// instancing or attaching its default components.
+#[test]
+fn place_marcus_mind_keeps_shared_default_component_in_reference() {
+    let mut env = Env::with_mode(false, ParityMode::Reference);
+    let s = env.script.clone();
+    let vm = env.vm();
+    let name = PackageName::parse("TestDirector").unwrap();
+    assert!(s.place_marcus(vm, &name, MARCUS_PAWN).unwrap());
+    let director = s.director().expect("placed director");
+    let Value::Object(Some(mind)) = get(&vm.space, director, "MyWillowMind").unwrap() else {
+        panic!("director has no MyWillowMind");
+    };
+    let Value::Object(Some(comp)) = get(&vm.space, mind, "AIComponent").unwrap() else {
+        panic!("mind has no AIComponent");
+    };
+    let path = vm.defs.handle_path(comp).unwrap_or_default();
+    assert!(path.ends_with("Default__WillowMind.WillowAIComponent0"), "Reference shares it: {path}");
+    assert_ne!(vm.space.heap.get(comp).unwrap().outer, Some(mind));
+    assert!(!ow_world::actors::attached_to(vm, comp, mind).unwrap());
+}
+
+/// Partial-writes accounting: when `Default__WillowMind` fails component-instancing preflight during `place_marcus`
+/// in Off (after `director` and its references were already created), the refusal is prefixed
+/// `"stopped after partial writes: "`, allocates no `WillowMind`, and leaves `director.MyWillowMind == None`.
+#[test]
+fn place_marcus_mind_plan_refusal_marks_partial_writes_and_makes_no_mind() {
+    let mut env = Env::with_mode(false, ParityMode::Off);
+    let s = env.script.clone();
+    let vm = env.vm();
+    let default_mind = vm.defs.class_default(&mut vm.space, "WillowGame.WillowMind").unwrap();
+    let plain_class = vm.find_class("WillowGame.AIClassDefinition").unwrap();
+    let stray = vm
+        .space
+        .alloc(plain_class, "StrayMindSubobject", Some(default_mind), ow_object::heap::Origin::Runtime)
+        .unwrap();
+    let mut list = get(&vm.space, default_mind, "Components").unwrap();
+    list.array_mut().unwrap().push(Value::Object(Some(stray)));
+    set(&mut vm.space, default_mind, "Components", list).unwrap();
+
+    let mind_class = vm.find_class("WillowGame.WillowMind").unwrap();
+    let runtime = ow_object::heap::Origin::Runtime;
+    let count_minds = |vm: &Vm| {
+        vm.space
+            .heap
+            .handles()
+            .into_iter()
+            .filter(|&o| vm.space.heap.get(o).is_ok_and(|x| x.class == mind_class && x.origin == runtime))
+            .count()
+    };
+    let before = count_minds(vm);
+    let name = PackageName::parse("TestDirector").unwrap();
+    let err = s.place_marcus(vm, &name, MARCUS_PAWN).unwrap_err();
+    match err {
+        BehaviorError::Vm(VmError::NotYet(n)) => {
+            // `NotRead` before #976; `NotPorted` once #976 lands.
+            assert!(
+                matches!(n.missing, ow_core::Missing::NotRead | ow_core::Missing::NotPorted),
+                "expected NotRead or NotPorted, got {:?}",
+                n.missing
+            );
+            assert!(
+                n.what.starts_with(ow_core::notyet::PARTIAL_WRITES_PREFIX),
+                "expected partial-writes prefix after director writes, got: {}",
+                n.what
+            );
+            assert!(n.what.contains("StrayMindSubobject"), "{}", n.what);
+            assert!(
+                n.what.contains("a sub-object of the template that is not a component")
+                    || n.what.contains("not this spawn's own copy"),
+                "{}",
+                n.what
+            );
+        }
+        other => panic!("expected NotYet, got {other:?}"),
+    }
+    assert_eq!(count_minds(vm), before, "no WillowMind allocated on plan refusal");
+    let director = s.director().expect("director was set before mind creation");
+    assert_eq!(get(&vm.space, director, "MyWillowMind").unwrap(), Value::Object(None));
 }
