@@ -16,6 +16,7 @@ pub mod sim;
 pub mod stats;
 pub mod ui;
 pub mod terrain_draw;
+pub mod vfx;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
