@@ -1775,3 +1775,142 @@ fn preflight_refuses_non_finite_cooldown_and_mistyped_interactive_usable_write_f
     assert_eq!(Counters::read(vm), before);
     assert!(matches!(err, VmError::Script { .. }));
 }
+
+#[test]
+fn links10_12_use_interactive_object_three_param_iusable_signature_with_pawn_and_both_use_types() {
+    let (mut world, fx) = InteractFixture::make_world(ParityMode::Off);
+    let vm = &mut world.vm;
+
+    let ctrl = alloc_obj(vm, fx.player_controller_cls, "MayaCtrl");
+    let pawn = alloc_obj(vm, fx.player_pawn_cls, "MayaPawn");
+    let giver = alloc_obj(vm, fx.ai_pawn_cls, "MarcusNpc");
+    let comp_cls = vm
+        .space
+        .classes
+        .define("Engine.PrimitiveComponent", None, vec![])
+        .expect("PrimitiveComponent");
+
+    let calls = Rc::new(RefCell::new(Vec::<(Option<ObjRef>, Option<ObjRef>, u8)>::new()));
+    let calls_clone = Rc::clone(&calls);
+    let pawn_cls = fx.pawn_cls;
+    register_method(
+        vm,
+        fx.ai_pawn_cls,
+        "WillowGame.WillowAIPawn",
+        "UseObject",
+        None,
+        vec![
+            ("User", PropKind::Object { class: pawn_cls }),
+            ("UsedComponent", PropKind::Object { class: comp_cls }),
+            ("UsedType", PropKind::Byte { enum_: None }),
+        ],
+        Some(PropKind::Bool),
+        Rc::new(move |c: &mut NativeCall<'_>| {
+            let user = match c.arg(0)? {
+                Value::Object(o) => *o,
+                _ => None,
+            };
+            let comp = match c.arg(1)? {
+                Value::Object(o) => *o,
+                _ => None,
+            };
+            let ty = match c.arg(2)? {
+                Value::Byte(b) => *b,
+                _ => 255,
+            };
+            calls_clone.borrow_mut().push((user, comp, ty));
+            Ok(Value::Bool(ty == UT_PRIMARY))
+        }),
+    );
+
+    let interact = HostInteract::new(empty_collision());
+
+    // Without controller.Pawn set, 3-parameter UseObject(Pawn, ...) must refuse write-free.
+    let before = Counters::read(vm);
+    let err = interact
+        .use_interactive_object(vm, ctrl, giver, UT_PRIMARY)
+        .expect_err("missing controller.Pawn must refuse");
+    assert_eq!(Counters::read(vm), before, "missing Pawn refusal must write nothing");
+    assert!(matches!(err, VmError::Script { .. }));
+    assert!(calls.borrow().is_empty());
+
+    // Attach Pawn and exercise both UT_PRIMARY and UT_SECONDARY.
+    write_prop(&mut vm.space, ctrl, "Pawn", Value::Object(Some(pawn)));
+    let primary = interact
+        .use_interactive_object(vm, ctrl, giver, UT_PRIMARY)
+        .expect("primary UseObject");
+    assert_eq!(primary, InteractiveUseOutcome { target: giver, use_type: UT_PRIMARY, used: true });
+
+    let secondary = interact
+        .use_interactive_object(vm, ctrl, giver, UT_SECONDARY)
+        .expect("secondary UseObject");
+    assert_eq!(secondary, InteractiveUseOutcome { target: giver, use_type: UT_SECONDARY, used: false });
+
+    assert_eq!(
+        *calls.borrow(),
+        vec![(Some(pawn), None, UT_PRIMARY), (Some(pawn), None, UT_SECONDARY)]
+    );
+}
+
+#[test]
+fn links10_12_select_usable_interactive_accepts_two_element_busable_npc_array() {
+    let (mut world, fx) = InteractFixture::make_world(ParityMode::Off);
+    let vm = &mut world.vm;
+
+    // WillowAIPawn-style NPC declaring 2-element static array `bUsable[EUsabilityType]`.
+    let npc_props = vec![pdecl_dim(&mut vm.space, "bUsable", PropKind::Bool, 2)];
+    let npc_cls = vm
+        .space
+        .classes
+        .define("WillowGame.UsableAiNpc", Some(fx.ai_pawn_cls), npc_props)
+        .expect("UsableAiNpc");
+    let npc = alloc_obj(vm, npc_cls, "MarcusNpc");
+    let usable_prop = vm.space.prop(npc_cls, "bUsable").expect("bUsable");
+
+    let pose = AimPose::from_eye_and_direction([0.0, 0.0, 50.0], [1.0, 0.0, 0.0]).expect("pose");
+    let interact = HostInteract::new(empty_collision());
+    let targets = [InteractiveTarget::cylinder(npc, [150.0, 0.0, 50.0], 30.0, 50.0)];
+
+    // Only secondary usable (bUsable[0] = false, bUsable[1] = true): primary selection must ignore it.
+    vm.space
+        .write(npc, PropAddr { prop: usable_prop, index: 0 }, Value::Bool(false))
+        .expect("set primary false");
+    vm.space
+        .write(npc, PropAddr { prop: usable_prop, index: 1 }, Value::Bool(true))
+        .expect("set secondary true");
+    let before = Counters::read(vm);
+    let sel = interact
+        .select_usable_interactive(vm, pose, &targets, true)
+        .expect("secondary-only NPC");
+    assert_eq!(Counters::read(vm), before);
+    assert_eq!(sel.usable, None);
+
+    // Primary usable (bUsable[0] = true): NPC is selected cleanly.
+    vm.space
+        .write(npc, PropAddr { prop: usable_prop, index: 0 }, Value::Bool(true))
+        .expect("set primary true");
+    let sel = interact
+        .select_usable_interactive(vm, pose, &targets, true)
+        .expect("primary-usable NPC");
+    assert_eq!(sel.usable, Some(npc));
+
+    // Malformed 3-element `bUsable[3]` must still be rejected strictly write-free.
+    let bad_props = vec![pdecl_dim(&mut vm.space, "bUsable", PropKind::Bool, 3)];
+    let bad_cls = vm
+        .space
+        .classes
+        .define("WillowGame.BadUsableNpc", Some(fx.ai_pawn_cls), bad_props)
+        .expect("BadUsableNpc");
+    let bad_npc = alloc_obj(vm, bad_cls, "BadNpc");
+    let before = Counters::read(vm);
+    let err = interact
+        .select_usable_interactive(
+            vm,
+            pose,
+            &[InteractiveTarget::cylinder(bad_npc, [150.0, 0.0, 50.0], 30.0, 50.0)],
+            true,
+        )
+        .expect_err("bUsable[3] must be rejected");
+    assert_eq!(Counters::read(vm), before);
+    assert!(matches!(err, VmError::Script { .. }));
+}

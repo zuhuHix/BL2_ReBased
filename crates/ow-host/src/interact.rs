@@ -461,33 +461,43 @@ fn read_strict_enum_name_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Resu
     Ok(Some(resolved))
 }
 
-/// Reads `bCanBeUsed` on an interactive object: supports either a scalar bool or a static array indexed at `use_type`
-/// (matching `WillowInteractiveObject.bCanBeUsed[EUsabilityType]`), or falls back to scalar `bUsable` if declared.
-fn read_interactive_primary_usable(vm: &Vm, o: ObjRef, what: &str) -> Result<bool, VmError> {
+/// Reads a `UT_PRIMARY` bool flag from `name` on `o`, accepting either a scalar `Bool` (`array_dim == 1`) or a
+/// 2-element static `Bool` array (`array_dim == 2`, matching `WillowInteractiveObject.bCanBeUsed[EUsabilityType]` and
+/// `WillowPawn.bUsable[EUsabilityType]`). Returns `Ok(None)` when the class does not declare `name`.
+fn read_usability_primary_flag_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<bool>, VmError> {
     let space = &vm.space;
     let class = space.heap.get(o)?.class;
-    if let Some(p) = space.prop(class, "bCanBeUsed") {
-        let cls_path = ow_attr::eval::class_path(space, o);
-        let decl = space
-            .classes
-            .decl(p)
-            .ok_or_else(|| bad(what, format!("{cls_path}.bCanBeUsed has no declaration")))?;
-        if !matches!(decl.kind, PropKind::Bool) || !(1..=2).contains(&decl.array_dim) {
-            return Err(bad(
-                what,
-                format!("{cls_path}.bCanBeUsed must be a scalar or 2-element bool array"),
-            ));
-        }
-        if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(space, o, p) {
-            return Err(NotYet::not_read(format!("{what}: {cls_path}.bCanBeUsed was skipped when decoded"), RECORD).into());
-        }
-        let addr = PropAddr { prop: p, index: u32::from(UT_PRIMARY) };
-        return match space.read(o, addr)? {
-            Value::Bool(b) => Ok(*b),
-            other => Err(bad(what, format!("bCanBeUsed[0] holds {}, not a bool", other.kind_name()))),
-        };
+    let Some(p) = space.prop(class, name) else {
+        return Ok(None);
+    };
+    let cls_path = ow_attr::eval::class_path(space, o);
+    let decl = space
+        .classes
+        .decl(p)
+        .ok_or_else(|| bad(what, format!("{cls_path}.{name} has no declaration")))?;
+    if !matches!(decl.kind, PropKind::Bool) || !(1..=2).contains(&decl.array_dim) {
+        return Err(bad(
+            what,
+            format!("{cls_path}.{name} must be a scalar or 2-element bool array"),
+        ));
     }
-    Ok(read_strict_bool_opt(vm, o, "bUsable", what)?.unwrap_or(false))
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(space, o, p) {
+        return Err(NotYet::not_read(format!("{what}: {cls_path}.{name} was skipped when decoded"), RECORD).into());
+    }
+    let addr = PropAddr { prop: p, index: u32::from(UT_PRIMARY) };
+    match space.read(o, addr)? {
+        Value::Bool(b) => Ok(Some(*b)),
+        other => Err(bad(what, format!("{name}[0] holds {}, not a bool", other.kind_name()))),
+    }
+}
+
+/// Reads primary usability on an interactive actor (`WillowInteractiveObject.bCanBeUsed[EUsabilityType]` or
+/// `WillowPawn`/`WillowAIPawn.bUsable[EUsabilityType]`, each scalar or 2-element bool array; `NATIVE_USE_INTERACTION.md`).
+fn read_interactive_primary_usable(vm: &Vm, o: ObjRef, what: &str) -> Result<bool, VmError> {
+    if let Some(b) = read_usability_primary_flag_opt(vm, o, "bCanBeUsed", what)? {
+        return Ok(b);
+    }
+    Ok(read_usability_primary_flag_opt(vm, o, "bUsable", what)?.unwrap_or(false))
 }
 
 /// Resolves `name` on `o` using only already-loaded class code (load-free preflight).
@@ -1056,8 +1066,7 @@ impl HostInteract {
         off_only(vm, WHAT)?;
         let view = pose.pickup_view().map_err(|e| bad(WHAT, e.to_string()))?;
         let look = pickup_targeting::view_direction(&view);
-        let yaw_fwd = rotator_axes(Rotator::new(0, view.yaw, 0))[0];
-        let look_flat = [yaw_fwd[0] as f32, yaw_fwd[1] as f32, 0.0f32];
+        let look_flat = pickup_targeting::view_direction(&PickupView { pitch: 0, ..view });
         let eye = view.location;
         let range = self.pickup_range;
         let radius = self.hover_width_pickup * 0.1;
@@ -1542,8 +1551,13 @@ impl HostInteract {
         Ok(InteractiveSelection { usable, trade_proxy, distance })
     }
 
-    /// Invokes `UseObject(User, UseType)` on an interactive actor (such as a `WillowInteractiveObject` or mission
-    /// giver) after write-free and load-free preflight in `ParityMode::Off`.
+    /// Invokes `IUsable.UseObject(Pawn User, PrimitiveComponent UsedComponent, EUsabilityType UsedType)` (or
+    /// compatible 0/1/2-parameter synthetic signatures) on an interactive actor (such as a `WillowInteractiveObject`
+    /// or `WillowAIPawn` mission giver) after write-free and load-free preflight in `ParityMode::Off`.
+    ///
+    /// Resolves `User` from `controller.Pawn` (checked live, resident, and `Engine.Pawn`) when parameter 0 expects a
+    /// `Pawn` subclass, and passes `controller` when parameter 0 expects a `Controller` subclass. For the 3-parameter
+    /// `IUsable.UseObject` signature, passes `(user, None, use_type)`.
     pub fn use_interactive_object(
         &self,
         vm: &mut Vm,
@@ -1565,11 +1579,59 @@ impl HostInteract {
         }
 
         let f = resolve_loaded_method(vm, interactive, "UseObject", WHAT)?;
-        let param_count = vm.function(f).map_or(0, |d| d.params.len());
-        let given: Vec<Value> = match param_count {
-            0 => Vec::new(),
-            1 => vec![Value::Object(Some(controller))],
-            _ => vec![Value::Object(Some(controller)), Value::Byte(use_type)],
+        let params: Vec<PropKind> = vm
+            .function(f)
+            .ok_or_else(|| bad(WHAT, "UseObject function metadata missing"))?
+            .params
+            .iter()
+            .map(|p| p.kind.clone())
+            .collect();
+
+        let resolve_user = |kind: &PropKind| -> Result<ObjRef, VmError> {
+            let PropKind::Object { class: param_cls } = *kind else {
+                return Err(bad(WHAT, "UseObject parameter 0 is not declared as an object"));
+            };
+            let pawn_base = vm.space.classes.by_path(PAWN_CLASS);
+            let ctrl_base = vm.space.classes.by_path(CONTROLLER_CLASS);
+            if pawn_base.is_some_and(|pb| vm.space.classes.is_child_of(param_cls, pb)) {
+                let pawn = read_strict_object_opt(vm, controller, "Pawn", WHAT)?
+                    .ok_or_else(|| bad(WHAT, "controller has no Pawn for UseObject(Pawn, ...)"))?;
+                check_resident(vm, pawn, WHAT)?;
+                require_subclass(vm, pawn, PAWN_CLASS, WHAT)?;
+                Ok(pawn)
+            } else if ctrl_base.is_some_and(|cb| vm.space.classes.is_child_of(param_cls, cb)) {
+                Ok(controller)
+            } else {
+                Err(bad(
+                    WHAT,
+                    format!("UseObject parameter 0 must expect {PAWN_CLASS} or {CONTROLLER_CLASS}"),
+                ))
+            }
+        };
+
+        let given: Vec<Value> = match params.as_slice() {
+            [] => Vec::new(),
+            [p0] => vec![Value::Object(Some(resolve_user(p0)?))],
+            [p0, p1] => {
+                let user = resolve_user(p0)?;
+                match p1 {
+                    PropKind::Byte { .. } => vec![Value::Object(Some(user)), Value::Byte(use_type)],
+                    PropKind::Object { .. } | PropKind::Interface { .. } => {
+                        vec![Value::Object(Some(user)), Value::Object(None)]
+                    }
+                    _ => return Err(bad(WHAT, "UseObject parameter 1 must be a byte or component object")),
+                }
+            }
+            [p0, p1, p2, ..] => {
+                let user = resolve_user(p0)?;
+                if !matches!(p1, PropKind::Object { .. } | PropKind::Interface { .. }) {
+                    return Err(bad(WHAT, "UseObject parameter 1 must be a UsedComponent object"));
+                }
+                if !matches!(p2, PropKind::Byte { .. }) {
+                    return Err(bad(WHAT, "UseObject parameter 2 must be an EUsabilityType byte"));
+                }
+                vec![Value::Object(Some(user)), Value::Object(None), Value::Byte(use_type)]
+            }
         };
         let args = prepare_checked_args(vm, f, &given, WHAT)?;
 
