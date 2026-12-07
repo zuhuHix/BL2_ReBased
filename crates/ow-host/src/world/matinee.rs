@@ -3,7 +3,7 @@
 //! runtime (`MatineeRuntime`) from `NATIVE_KISMET_MATINEE.md`.
 //!
 //! AI-assisted (Claude Code; extended by Antigravity / Gemini 4 Neon). Decisions:
-//! `docs/decisions/2026-11/2026-11-19-53-*`, `docs/decisions/2026-12/2026-12-07-NNN-*`.
+//! `docs/decisions/2026-11/2026-11-19-53-*`, `docs/decisions/2026-12/2026-12-07-03-*`.
 //!
 //! **The graph** ([`read_graph`]). Every export of the loaded levels' map files (the loader's level packages, streaming
 //! levels with no placed actor included) whose class derives from `Engine.SequenceOp` is loaded: events, actions,
