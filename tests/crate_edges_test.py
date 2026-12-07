@@ -6,11 +6,12 @@ What it checks:
   - the workspace has exactly the 22 crates, and each crate's path dependencies stay inside the allowed closure of
     the edge table below (an edge outside it fails);
   - no dependency is anything but a workspace crate by path (no third-party crate; AGENTS.md rule 6), except the
-    engine crates of ENGINE_CRATES, which only ow-host may declare, only in its [dependencies], pinned to exactly the
-    approved version (maintainer approval 2026-11-16, THIRD_PARTY.md "Engine crates: wgpu and winit");
-  - Cargo.lock holds the workspace crates, the engine crates at those versions, and registry packages that only
-    ow-host's dependency tree reaches: a package with a `source` that no engine crate pulls in fails, and so does a
-    `source` other than crates.io;
+    engine and UI runtime crates of ENGINE_CRATES, which only ow-host may declare, only in its [dependencies], pinned
+    to exactly the approved version and source (maintainer approval 2026-11-16, THIRD_PARTY.md "Engine crates: wgpu and
+    winit"; maintainer approval 2026-12-07, THIRD_PARTY.md "UI movie player crates: Ruffle");
+  - Cargo.lock holds the workspace crates, the approved engine/UI crates at those exact versions and sources, and
+    packages from crates.io or the exact pinned Ruffle git sources that only ow-host's approved crates reach: a package
+    with a `source` that no approved crate pulls in fails, and so does any unapproved `source`;
   - the banned patterns appear in no Rust file outside the places allowed: N2 `mul_add`; N3 the float functions
     (powers, exponentials, logarithms, roots, trigonometry) outside ow-core/src/num.rs; N7 the std HashMap/HashSet
     outside ow-core/src/detmap.rs (which holds the fixed-hasher aliases); N6 a float format spec (`{:e}`, `{:.3}`)
@@ -59,13 +60,38 @@ EDGES['ow-cli'] = list(_LIBRARIES)   # everything except ow-host
 EDGES['ow-host'] = list(_LIBRARIES)  # everything except ow-cli
 CRATES = set(EDGES)
 
-# Third-party crates the maintainer approved, by name: (the one crate that may declare it, the exact version). Each
-# needs its THIRD_PARTY.md entry before it is added here (AGENTS.md rule 6).
-ENGINE_CRATES = {
-    'wgpu': ('ow-host', '30.0.1'),
-    'winit': ('ow-host', '0.30.13'),
-}
 CRATES_IO = 'registry+https://github.com/rust-lang/crates.io-index'
+RUFFLE_GIT_URL = 'https://github.com/ruffle-rs/ruffle'
+RUFFLE_GIT_REV = 'aa1deca6522ed748f22bfe1e5385ea33e133ecf1'
+RUFFLE_GIT_SOURCE = f'git+{RUFFLE_GIT_URL}?rev={RUFFLE_GIT_REV}#{RUFFLE_GIT_REV}'
+
+# Third-party crates the maintainer approved, by name:
+#   (the one crate that may declare it, exact version, git URL or None for crates.io, git rev or None).
+# Each needs its THIRD_PARTY.md entry before it is added here (AGENTS.md rule 6).
+ENGINE_CRATES = {
+    'wgpu': ('ow-host', '30.0.1', None, None),
+    'winit': ('ow-host', '0.30.13', None, None),
+    'ruffle_core': ('ow-host', '0.7.1', RUFFLE_GIT_URL, RUFFLE_GIT_REV),
+    'ruffle_render': ('ow-host', '0.7.1', RUFFLE_GIT_URL, RUFFLE_GIT_REV),
+    'ruffle_render_wgpu': ('ow-host', '0.7.1', RUFFLE_GIT_URL, RUFFLE_GIT_REV),
+}
+
+# Exact Cargo.lock sources allowed for third-party packages: crates.io, the pinned Ruffle repository, and the three
+# commit-pinned ruffle-rs git repositories that Ruffle's own manifests pull in (THIRD_PARTY.md, 2026-12-07).
+ALLOWED_LOCK_SOURCES = {
+    CRATES_IO,
+    RUFFLE_GIT_SOURCE,
+    'git+https://github.com/ruffle-rs/rust-flash-lso?rev=11a0836a52c4aacbca96d8299bffd12f9715eec2#11a0836a52c4aacbca96d8299bffd12f9715eec2',
+    'git+https://github.com/ruffle-rs/regras3?rev=6d48179d6bd448f2cc66b76352c9f048dde968d1#6d48179d6bd448f2cc66b76352c9f048dde968d1',
+    'git+https://github.com/ruffle-rs/h263-rs?rev=8215bc7a716f0aa7e0a9bbe97af76c97ac0bfb82#8215bc7a716f0aa7e0a9bbe97af76c97ac0bfb82',
+}
+
+
+def _approved_lock_source(dep):
+    _, _, git_url, git_rev = ENGINE_CRATES[dep]
+    if git_url is None:
+        return CRATES_IO
+    return f'git+{git_url}?rev={git_rev}#{git_rev}'
 
 # The float functions every rule reaches only through ow_core::num (5.1 N3): powers, exponentials, logarithms, roots,
 # trigonometry. The method form (`x.sqrt()`) and the path forms (`f64::sqrt(x)`, `<f64>::sqrt(x)`) are refused.
@@ -166,25 +192,39 @@ def check_edges(root):
 
 
 def _engine_problems(crate, table_name, dep, spec):
-    owner, version = ENGINE_CRATES[dep]
+    owner, version, git_url, git_rev = ENGINE_CRATES[dep]
     where = f'{crate}: [{table_name}] {dep}'
     if crate != owner:
         return [f'{where}: engine crates are allowed only in {owner} (architecture section 2.2)']
     if table_name != 'dependencies':
         return [f'{where}: engine crates belong in [dependencies] only']
-    requirement = spec if isinstance(spec, str) else spec.get('version') if isinstance(spec, dict) else None
-    extra = sorted(set(spec) - {'version', 'features'}) if isinstance(spec, dict) else []
     problems = []
-    if requirement != f'={version}':
-        problems.append(f'{where}: must be pinned "={version}", not {requirement!r}')
-    if extra:
-        problems.append(f'{where}: only version and features may be set, not {extra} (crates.io, no git or path)')
+    if git_url is None:
+        requirement = spec if isinstance(spec, str) else spec.get('version') if isinstance(spec, dict) else None
+        extra = sorted(set(spec) - {'version', 'features'}) if isinstance(spec, dict) else []
+        if requirement != f'={version}':
+            problems.append(f'{where}: must be pinned "={version}", not {requirement!r}')
+        if extra:
+            problems.append(f'{where}: only version and features may be set, not {extra} (crates.io, no git or path)')
+    else:
+        if not isinstance(spec, dict):
+            return [f'{where}: must be a table pinned to git={git_url!r}, rev={git_rev!r}, version="={version}"']
+        if spec.get('version') != f'={version}':
+            problems.append(f'{where}: must be pinned "={version}", not {spec.get("version")!r}')
+        if spec.get('git') != git_url:
+            problems.append(f'{where}: git must be {git_url!r}, not {spec.get("git")!r}')
+        if spec.get('rev') != git_rev:
+            problems.append(f'{where}: rev must be {git_rev!r}, not {spec.get("rev")!r}')
+        extra = sorted(set(spec) - {'version', 'git', 'rev', 'features'})
+        if extra:
+            problems.append(f'{where}: only version, git, rev and features may be set, not {extra}')
     return problems
 
 
 def _lock_problems(packages):
-    """Every registry package must be reachable from an engine crate at its approved version; nothing else may have
-    a source. Dependency entries in Cargo.lock are "name" or "name version" (the version only when two are locked)."""
+    """Every third-party package must come from an approved source and be reachable from an approved engine/UI crate at
+    its exact version and source; nothing else may have a source. Dependency entries in Cargo.lock are "name",
+    "name version", or "name version (source)"."""
     problems = []
     by_name = {}
     for package in packages:
@@ -194,28 +234,46 @@ def _lock_problems(packages):
         if source is None:
             if name not in CRATES:
                 problems.append(f'Cargo.lock: {name} is neither a workspace crate nor from a registry')
-        elif source != CRATES_IO:
-            problems.append(f'Cargo.lock: {name} comes from {source}, not crates.io')
-        elif name in ENGINE_CRATES and package.get('version') != ENGINE_CRATES[name][1]:
-            problems.append(f'Cargo.lock: {name} {package.get("version")} is not the approved {ENGINE_CRATES[name][1]}')
-    reached, todo = set(), [p for name in ENGINE_CRATES for p in by_name.get(name, [])
-                            if p.get('source') == CRATES_IO and p.get('version') == ENGINE_CRATES[name][1]]
+        elif source not in ALLOWED_LOCK_SOURCES:
+            problems.append(f'Cargo.lock: {name} comes from {source}, not an approved source')
+        elif name in ENGINE_CRATES:
+            expected_version = ENGINE_CRATES[name][1]
+            expected_source = _approved_lock_source(name)
+            if package.get('version') != expected_version:
+                problems.append(f'Cargo.lock: {name} {package.get("version")} is not the approved {expected_version}')
+            if source != expected_source:
+                problems.append(f'Cargo.lock: {name} comes from {source}, not the approved {expected_source}')
+    reached = set()
+    todo = [
+        p for name in ENGINE_CRATES for p in by_name.get(name, [])
+        if p.get('source') == _approved_lock_source(name) and p.get('version') == ENGINE_CRATES[name][1]
+    ]
     while todo:
         package = todo.pop()
-        key = (package.get('name'), package.get('version'))
+        key = (package.get('name'), package.get('version'), package.get('source'))
         if key in reached:
             continue
         reached.add(key)
         for entry in package.get('dependencies', []):
-            dep_name, _, dep_version = entry.partition(' ')
+            parts = entry.split(' ', 2)
+            dep_name = parts[0]
+            dep_version = parts[1] if len(parts) > 1 else ''
+            dep_source = parts[2][1:-1] if len(parts) > 2 and parts[2].startswith('(') and parts[2].endswith(')') else ''
             candidates = by_name.get(dep_name, [])
             if not dep_version:
                 # Cargo names the version only when two of a name are locked, so a bare name with several
                 # candidates is a hand-edited lock: it reaches none of them, and each is reported below.
                 candidates = candidates if len(candidates) == 1 else []
-            todo.extend(p for p in candidates if not dep_version or p.get('version') == dep_version)
+            else:
+                candidates = [p for p in candidates if p.get('version') == dep_version]
+                if dep_source:
+                    candidates = [p for p in candidates if p.get('source') == dep_source]
+                elif len(candidates) > 1:
+                    candidates = []
+            todo.extend(candidates)
     for package in packages:
-        if package.get('source') is not None and (package.get('name'), package.get('version')) not in reached:
+        key = (package.get('name'), package.get('version'), package.get('source'))
+        if package.get('source') is not None and key not in reached:
             problems.append(f'Cargo.lock: {package.get("name")} {package.get("version")} is not a workspace crate '
                             'and no approved engine crate depends on it (third-party crates need a THIRD_PARTY.md '
                             'entry, AGENTS.md rule 6)')
@@ -288,10 +346,20 @@ class WorkspaceShape(unittest.TestCase):
     def test_the_host_declares_exactly_the_engine_crates(self):
         host = tomllib.loads((ROOT / 'crates' / 'ow-host' / 'Cargo.toml').read_text(encoding='utf-8'))
         third_party = {dep: spec for dep, spec in host['dependencies'].items() if dep not in CRATES}
-        self.assertEqual(third_party, {name: f'={version}' for name, (_, version) in ENGINE_CRATES.items()})
-        locked = {(p['name'], p['version']) for p in tomllib.loads((ROOT / 'Cargo.lock').read_text(encoding='utf-8'))
-                  ['package'] if p['name'] in ENGINE_CRATES}
-        self.assertEqual(locked, {(name, version) for name, (_, version) in ENGINE_CRATES.items()})
+        expected_manifest = {
+            name: (f'={version}' if git_url is None else {'version': f'={version}', 'git': git_url, 'rev': git_rev})
+            for name, (_, version, git_url, git_rev) in ENGINE_CRATES.items()
+        }
+        self.assertEqual(third_party, expected_manifest)
+        locked = {
+            (p['name'], p['version'], p.get('source'))
+            for p in tomllib.loads((ROOT / 'Cargo.lock').read_text(encoding='utf-8'))['package']
+            if p['name'] in ENGINE_CRATES
+        }
+        self.assertEqual(
+            locked,
+            {(name, version, _approved_lock_source(name)) for name, (_, version, _, _) in ENGINE_CRATES.items()},
+        )
 
     def test_the_table_itself(self):
         self.assertEqual(len(CRATES), 22)
@@ -375,6 +443,66 @@ class FailsOnBadInput(unittest.TestCase):
         self._append('ow-host', '\n[dependencies.glam]\nversion = "=0.33.12"\n')
         problems = check_edges(self.tmp)
         self.assertTrue(any('ow-host' in p and 'glam' in p and 'THIRD_PARTY' in p for p in problems), problems)
+
+    def test_ruffle_git_pin_and_host_only_rule(self):
+        # Approved Ruffle crates are refused outside ow-host and outside ow-host's [dependencies].
+        self._append(
+            'ow-ui',
+            f'\n[dependencies.ruffle_core]\nversion = "=0.7.1"\ngit = "{RUFFLE_GIT_URL}"\nrev = "{RUFFLE_GIT_REV}"\n',
+        )
+        problems = check_edges(self.tmp)
+        self.assertTrue(any('ow-ui' in p and 'ruffle_core' in p and 'only in ow-host' in p for p in problems), problems)
+        # Restore ow-ui and test wrong table in ow-host.
+        shutil.copy(ROOT / 'crates' / 'ow-ui' / 'Cargo.toml', self.tmp / 'crates' / 'ow-ui' / 'Cargo.toml')
+        self._append(
+            'ow-host',
+            f'\n[build-dependencies.ruffle_render]\nversion = "=0.7.1"\ngit = "{RUFFLE_GIT_URL}"\nrev = "{RUFFLE_GIT_REV}"\n',
+        )
+        problems = check_edges(self.tmp)
+        self.assertTrue(any('ow-host' in p and 'build-dependencies' in p and 'ruffle_render' in p for p in problems), problems)
+        # Restore ow-host and test wrong rev, wrong git URL, branch instead of rev, crates.io source, and unapproved
+        # sibling crate from the same git repository.
+        manifest = self.tmp / 'crates' / 'ow-host' / 'Cargo.toml'
+        orig = (ROOT / 'crates' / 'ow-host' / 'Cargo.toml').read_text(encoding='utf-8')
+        manifest.write_text(orig.replace(RUFFLE_GIT_REV, '0000000000000000000000000000000000000000', 1), encoding='utf-8')
+        self.assertTrue(any('ruffle_core' in p and 'rev must be' in p for p in check_edges(self.tmp)))
+        manifest.write_text(orig.replace(RUFFLE_GIT_URL, 'https://example.invalid/ruffle', 1), encoding='utf-8')
+        self.assertTrue(any('ruffle_core' in p and 'git must be' in p for p in check_edges(self.tmp)))
+        manifest.write_text(orig.replace(f'rev = "{RUFFLE_GIT_REV}"', 'branch = "master"', 1), encoding='utf-8')
+        problems = check_edges(self.tmp)
+        self.assertTrue(any('ruffle_core' in p and 'rev must be' in p for p in problems), problems)
+        self.assertTrue(any('ruffle_core' in p and 'branch' in p for p in problems), problems)
+        manifest.write_text(
+            orig.replace(
+                f'ruffle_core = {{ version = "=0.7.1", git = "{RUFFLE_GIT_URL}", rev = "{RUFFLE_GIT_REV}" }}',
+                'ruffle_core = "=0.7.1"',
+            ),
+            encoding='utf-8',
+        )
+        self.assertTrue(any('ruffle_core' in p and 'must be a table pinned' in p for p in check_edges(self.tmp)))
+        manifest.write_text(
+            orig + f'\n[dependencies.ruffle_desktop]\nversion = "=0.7.1"\ngit = "{RUFFLE_GIT_URL}"\nrev = "{RUFFLE_GIT_REV}"\n',
+            encoding='utf-8',
+        )
+        self.assertTrue(any('ruffle_desktop' in p and 'THIRD_PARTY' in p for p in check_edges(self.tmp)))
+        # Restore manifest and check Cargo.lock rejects a wrong rev or unapproved git crate.
+        manifest.write_text(orig, encoding='utf-8')
+        lock = self.tmp / 'Cargo.lock'
+        lock_orig = (ROOT / 'Cargo.lock').read_text(encoding='utf-8')
+        lock.write_text(
+            lock_orig.replace(
+                f'name = "ruffle_core"\nversion = "0.7.1"\nsource = "{RUFFLE_GIT_SOURCE}"',
+                'name = "ruffle_core"\nversion = "0.7.1"\nsource = "git+https://github.com/ruffle-rs/ruffle?rev=deadbeef#deadbeef"',
+            ),
+            encoding='utf-8',
+        )
+        self.assertTrue(any('ruffle_core' in p and 'not an approved source' in p for p in check_edges(self.tmp)))
+        lock.write_text(
+            lock_orig + f'\n[[package]]\nname = "ruffle_desktop"\nversion = "0.7.1"\nsource = "{RUFFLE_GIT_SOURCE}"\n',
+            encoding='utf-8',
+        )
+        self.assertTrue(any('Cargo.lock: ruffle_desktop 0.7.1' in p and 'no approved engine crate' in p
+                            for p in check_edges(self.tmp)))
 
     def test_a_lock_entry_outside_the_engine_closure_fails(self):
         lock = self.tmp / 'Cargo.lock'
