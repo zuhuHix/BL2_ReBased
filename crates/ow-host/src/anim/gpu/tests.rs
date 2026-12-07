@@ -334,3 +334,368 @@ fn the_skinned_strip_is_drawn_where_the_cpu_puts_it() {
     assert!(corner[2] > corner[0], "corner {corner:?}");
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }
+
+/// Builds a synthetic `TextureAsset` (`PF_A8R8G8B8`, decoded to RGBA8) via `PackageBuilder` + `read_texture`.
+fn solid_texture(rgba: [u8; 4], size: u32) -> ow_assets::texture::TextureAsset {
+    use ow_package::package::Package;
+    use ow_package::props::NoArrayTypes;
+    use ow_package::testkit::{PackageBuilder, words};
+
+    let mut b = PackageBuilder::new_empty();
+    b.names(["None"]);
+    let class = b.add_import("Core", "Class", 0, "Texture2D");
+    let mut payload = words(&[0]);
+    let detail = b.fname("EPixelFormat", 0);
+    let value = b.fname("PF_A8R8G8B8", 0);
+    payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+    payload.extend(b.none());
+    payload.extend(vec![0u8; 16]);
+    payload.extend(words(&[1]));
+    let bgra = [rgba[2], rgba[1], rgba[0], rgba[3]];
+    let bytes = size * size * 4;
+    payload.extend(words(&[0, bytes, bytes, 0]));
+    for _ in 0..(size * size) {
+        payload.extend_from_slice(&bgra);
+    }
+    payload.extend(words(&[size, size]));
+    b.add_export(class, "SkinSynthTex", payload);
+    let package = Package::from_decoded(Default::default(), "synth".into(), b.build()).unwrap();
+    ow_assets::texture::read_texture(&package, 1, 4, &NoArrayTypes, std::path::Path::new("."))
+        .unwrap()
+}
+
+/// Two side-by-side textured quads in the YZ plane at X = 0 (facing -X toward a camera at the origin looking along
+/// +X): section 0 covers Y in [-24, 0], section 1 covers Y in [0, 24], Z in [-20, 20].
+fn two_section_billboard() -> SkeletalMesh {
+    let bones = vec![
+        Bone::new("Root", None, BoneTransform::new(ID, [0.0; 3])),
+        Bone::new(
+            "R_Weapon_Bone",
+            Some(0),
+            BoneTransform::new(ID, [5.0, 2.0, -3.0]),
+        ),
+    ];
+    let w = vec![Influence::new(0, 1.0)];
+    let vertices = vec![
+        // Section 0 (left: Y in [-24, 0])
+        SkinVertex::new([0.0, -24.0, -20.0], [0.0, 1.0], 0, w.clone()),
+        SkinVertex::new([0.0, 0.0, -20.0], [1.0, 1.0], 1, w.clone()),
+        SkinVertex::new([0.0, 0.0, 20.0], [1.0, 0.0], 2, w.clone()),
+        SkinVertex::new([0.0, -24.0, 20.0], [0.0, 0.0], 3, w.clone()),
+        // Section 1 (right: Y in [0, 24])
+        SkinVertex::new([0.0, 0.0, -20.0], [0.0, 1.0], 4, w.clone()),
+        SkinVertex::new([0.0, 24.0, -20.0], [1.0, 1.0], 5, w.clone()),
+        SkinVertex::new([0.0, 24.0, 20.0], [1.0, 0.0], 6, w.clone()),
+        SkinVertex::new([0.0, 0.0, 20.0], [0.0, 0.0], 7, w),
+    ];
+    // UE3 winding: cross(p1 - p0, p2 - p0) along +X so negated outward normal points along -X toward camera.
+    let indices = vec![
+        0, 1, 2, 0, 2, 3, // section 0
+        4, 5, 6, 4, 6, 7, // section 1
+    ];
+    SkeletalMesh::new(
+        bones,
+        vertices,
+        indices,
+        vec![SkinSection::new(0, 0, 2), SkinSection::new(1, 6, 2)],
+        vec!["LeftMat".into(), "RightMat".into()],
+    )
+}
+
+#[test]
+fn bone_world_affine_and_socket_world_affine_compose_rigidly() {
+    let mesh = strip();
+    let skeleton = Skeleton::new(&mesh).unwrap();
+    // Bent pose: B1 sits at (10, 0, 0) rotated +90 deg about Z, so B2 (at local +10 X) sits at (10, 10, 0).
+    let pose = skeleton.sample(&bend(), 0.0, Wrap::Clamp).unwrap();
+    let placement = Placement::new([100.0, -20.0, 5.0], Rotator::default(), 1.0, [1.0; 3])
+        .affine()
+        .unwrap();
+
+    // Exact and case-insensitive match agree.
+    let b2_exact = bone_world_affine(&skeleton, &pose, &placement, "B2").unwrap();
+    let b2_ci = bone_world_affine(&skeleton, &pose, &placement, "b2").unwrap();
+    assert_eq!(b2_exact, b2_ci);
+    assert!((b2_exact.translation[0] - 110.0).abs() < 1e-4);
+    assert!((b2_exact.translation[1] - -10.0).abs() < 1e-4);
+    assert!((b2_exact.translation[2] - 5.0).abs() < 1e-4);
+
+    // Socket offset along B2's local +X moves along world +Y (rotated by B1 +90 Z) and -Z (rotated by B2 -45 Y).
+    let muzzle_rel = Placement::new([10.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3]);
+    let muzzle_world = socket_world_affine(&skeleton, &pose, &placement, "B2", &muzzle_rel).unwrap();
+    let expected = b2_exact.point([10.0, 0.0, 0.0]);
+    for k in 0..3 {
+        assert!(
+            (muzzle_world.translation[k] - expected[k]).abs() < 1e-4,
+            "axis {k}: got {} expected {}",
+            muzzle_world.translation[k],
+            expected[k]
+        );
+    }
+
+    // Missing bone, mismatched pose length, and non-finite placement return None.
+    assert!(bone_world_affine(&skeleton, &pose, &placement, "NoSuchBone").is_none());
+    let mut bad_placement = placement;
+    bad_placement.translation[0] = f64::NAN;
+    assert!(bone_world_affine(&skeleton, &pose, &bad_placement, "B2").is_none());
+    let mut short_pose = pose.clone();
+    short_pose.model.pop();
+    assert!(bone_world_affine(&skeleton, &short_pose, &placement, "B2").is_none());
+}
+
+#[test]
+fn skinned_material_input_defaults_and_builders() {
+    let def = SkinnedMaterialInput::default();
+    assert!(def.diffuse.is_none());
+    assert!(def.normal.is_none());
+    assert!(def.emissive.is_none());
+    assert_eq!(def.diffuse_tint, [1.0, 1.0, 1.0]);
+    assert_eq!(def.emissive_color, [0.0, 0.0, 0.0]);
+    assert_eq!(def.color_fallback, SKIN_COLOR);
+    assert_eq!(def.alpha_clip, None);
+
+    let custom = SkinnedMaterialInput::flat([0.2, 0.4, 0.6])
+        .with_diffuse_tint([0.8, 0.9, 1.0])
+        .with_emissive_color([1.5, 0.2, 0.8])
+        .with_alpha_clip(Some(0.5));
+    assert_eq!(custom.color_fallback, [0.2, 0.4, 0.6]);
+    assert_eq!(custom.diffuse_tint, [0.8, 0.9, 1.0]);
+    assert_eq!(custom.emissive_color, [1.5, 0.2, 0.8]);
+    assert_eq!(custom.alpha_clip, Some(0.5));
+}
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn textured_normal_mapped_emissive_skinned_mesh_renders_and_preserves_readback() {
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mesh = two_section_billboard();
+    let skeleton = Skeleton::new(&mesh).unwrap();
+
+    // Section 0: green diffuse + perturbed normal map + subtle emissive; Section 1: blue diffuse + strong red emissive.
+    let green_tex = solid_texture([20, 230, 30, 255], 4);
+    let tilted_nrm = solid_texture([180, 140, 240, 255], 4);
+    let blue_tex = solid_texture([20, 40, 235, 255], 4);
+    let red_emis = solid_texture([255, 40, 20, 255], 4);
+
+    let mats = vec![
+        SkinnedMaterialInput::default()
+            .with_diffuse(Some(green_tex))
+            .with_normal(Some(tilted_nrm)),
+        SkinnedMaterialInput::default()
+            .with_diffuse(Some(blue_tex))
+            .with_emissive(Some(red_emis))
+            .with_emissive_color([1.6, 0.0, 0.0]),
+    ];
+
+    let mut gpu = SkinnedMesh::new_textured(&device, &queue, format, &mesh, None, &mats).unwrap();
+    assert_eq!(gpu.section_count(), 2);
+
+    // Invalid material input is refused without corrupting state.
+    let bad_mat = SkinnedMaterialInput::flat([f32::NAN, 0.5, 0.5]);
+    assert!(gpu.set_section_materials(&device, &queue, &[bad_mat]).is_err());
+
+    // Readback still matches CPU skinning to GPU_TOLERANCE.
+    let bind = skeleton.bind_pose();
+    let matrices = skin_matrices(&skeleton, &bind);
+    let cpu = skin(&mesh, &matrices).unwrap();
+    let palette: Vec<Mat4> = matrices.iter().map(Affine::to_engine).collect();
+    let got = gpu
+        .read_back(&device, &queue, &palette, &Mat4::IDENTITY)
+        .unwrap();
+    assert!(
+        worst(&got, &cpu) <= GPU_TOLERANCE,
+        "textured readback diff {}",
+        worst(&got, &cpu)
+    );
+
+    // Draw at X = 50 in front of camera at origin looking along +X.
+    let placed = Placement::new([50.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+        .affine()
+        .unwrap()
+        .to_engine();
+    let lighting = crate::render::Lighting::viewer();
+    let camera = crate::camera::FlyCamera::at([0.0; 3], Rotator::default());
+    let vp = camera.view_projection(64, 64).unwrap();
+    let rgba =
+        crate::anim::arms::capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
+            {
+                let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear black"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+            gpu.skin(&queue, encoder, &palette, &placed)?;
+            gpu.draw(&device, &queue, encoder, view, (64, 64), &vp, &lighting);
+            Ok(())
+        })
+        .unwrap();
+
+    let px = |x: usize, y: usize| &rgba[(y * 64 + x) * 4..][..3];
+    // Left section (Y < 0 -> screen left) is green-dominant; right section (Y > 0 -> screen right) has blue diffuse + red emissive.
+    let left = px(20, 32);
+    let right = px(44, 32);
+    assert!(
+        left[1] > left[0] && left[1] > left[2],
+        "expected green-dominant left section, got {left:?}"
+    );
+    assert!(
+        right[0] > 120 && right[2] > 100 && right[0] > right[1],
+        "expected red-emissive + blue-diffuse right section, got {right:?}"
+    );
+
+    // Replace materials dynamically via set_section_materials: section 0 alpha-clipped out, section 1 opaque blue.
+    let low_alpha = solid_texture([240, 240, 240, 40], 4);
+    let opaque_blue = solid_texture([20, 40, 235, 255], 4);
+    gpu.set_section_materials(
+        &device,
+        &queue,
+        &[
+            SkinnedMaterialInput::default()
+                .with_diffuse(Some(low_alpha))
+                .with_alpha_clip(Some(0.5)),
+            SkinnedMaterialInput::default().with_diffuse(Some(opaque_blue)),
+        ],
+    )
+    .unwrap();
+    let rgba_clipped =
+        crate::anim::arms::capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
+            {
+                let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear black 2"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+            gpu.skin(&queue, encoder, &palette, &placed)?;
+            gpu.draw(&device, &queue, encoder, view, (64, 64), &vp, &lighting);
+            Ok(())
+        })
+        .unwrap();
+    let left_clipped = &rgba_clipped[(32 * 64 + 20) * 4..][..3];
+    let right_kept = &rgba_clipped[(32 * 64 + 44) * 4..][..3];
+    assert_eq!(left_clipped, &[0, 0, 0], "section 0 should be alpha-clipped");
+    assert!(
+        right_kept[2] > right_kept[0] && right_kept[2] > 60,
+        "section 1 should remain opaque blue, got {right_kept:?}"
+    );
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn two_skinned_meshes_sharing_first_person_depth_occlude_correctly() {
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mesh = two_section_billboard();
+    let skeleton = Skeleton::new(&mesh).unwrap();
+    let bind = skeleton.bind_pose();
+    let palette: Vec<Mat4> = skin_matrices(&skeleton, &bind)
+        .iter()
+        .map(Affine::to_engine)
+        .collect();
+
+    let mut mesh_a =
+        SkinnedMesh::new_with_color(&device, format, &mesh, &bind_normals(&mesh), [0.9, 0.1, 0.1])
+            .unwrap();
+    let mesh_b =
+        SkinnedMesh::new_with_color(&device, format, &mesh, &bind_normals(&mesh), [0.1, 0.15, 0.9])
+            .unwrap();
+
+    let lighting = crate::render::Lighting::viewer();
+    let camera = crate::camera::FlyCamera::at([0.0; 3], Rotator::default());
+    let vp = camera.view_projection(64, 64).unwrap();
+
+    let place_at = |x: f32| {
+        Placement::new([x, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap()
+            .to_engine()
+    };
+
+    // Case 1: Red mesh_a at X = 40 (closer), Blue mesh_b at X = 75 (farther) drawn into mesh_a's depth -> red wins.
+    let rgba_red_front =
+        crate::anim::arms::capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
+            {
+                let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+            mesh_a.skin(&queue, encoder, &palette, &place_at(40.0))?;
+            mesh_b.skin(&queue, encoder, &palette, &place_at(75.0))?;
+            mesh_a.draw(&device, &queue, encoder, view, (64, 64), &vp, &lighting);
+            let fp_depth = mesh_a.depth_texture_view().expect("depth created by draw");
+            mesh_b.draw_into_depth(&queue, encoder, view, fp_depth, &vp, &lighting);
+            Ok(())
+        })
+        .unwrap();
+    let c1 = &rgba_red_front[(32 * 64 + 32) * 4..][..3];
+    assert!(
+        c1[0] > c1[2] + 60,
+        "closer red mesh_a must occlude farther blue mesh_b: {c1:?}"
+    );
+
+    // Case 2: Red mesh_a at X = 75 (farther), Blue mesh_b at X = 40 (closer) drawn into mesh_a's depth -> blue wins.
+    let rgba_blue_front =
+        crate::anim::arms::capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
+            {
+                let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+            mesh_a.skin(&queue, encoder, &palette, &place_at(75.0))?;
+            mesh_b.skin(&queue, encoder, &palette, &place_at(40.0))?;
+            mesh_a.draw(&device, &queue, encoder, view, (64, 64), &vp, &lighting);
+            let fp_depth = mesh_a.depth_texture_view().expect("depth created by draw");
+            mesh_b.draw_into_depth(&queue, encoder, view, fp_depth, &vp, &lighting);
+            Ok(())
+        })
+        .unwrap();
+    let c2 = &rgba_blue_front[(32 * 64 + 32) * 4..][..3];
+    assert!(
+        c2[2] > c2[0] + 60,
+        "closer blue mesh_b must occlude farther red mesh_a: {c2:?}"
+    );
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
