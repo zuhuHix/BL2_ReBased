@@ -69,8 +69,8 @@ No edits were made to `crates/ow-assets/src/scene.rs`, `crates/ow-host/src/mater
   - `$env:CARGO_PROFILE_DEV_DEBUG='0'; cargo test --workspace --locked -j 8 --no-fail-fast -q`: `5,423 passed / 0 failed / 61 ignored` across 48 test binaries (`ow-assets`: `97 passed / 0 failed / 2 ignored`, +5 new tests in `terrain::tests`; `ow-host`: `305 passed / 0 failed / 25 ignored`, +2 new CPU tests and +1 ignored offscreen GPU smoke test in `terrain_draw::tests`).
   - Synthetic offscreen GPU smoke test (`cargo test -p ow-host --locked -j 8 -- --ignored terrain_draw::tests`): `1 passed / 0 failed` (0 wgpu validation errors).
   - `python tests/crate_edges_test.py`: `20/20 OK`.
-  - `python -I -S tools/decisions_index.py --check --baseline origin/main --at HEAD`: checked below before push.
-  - `python -I -S tools/leak_gate.py --range origin/main..HEAD`: checked below before push.
+  - `python -I -S tools/decisions_index.py --check --baseline origin/main --at HEAD`: only the expected literal `NNN` placeholder notice (`2026-12-07-NNN-visual-terrain-decode-and-draw.md`, numbered by the hub on landing).
+  - `python -I -S tools/leak_gate.py --range origin/main..HEAD`: `0 error(s), 0 warning(s), 0 baselined, 2 commit(s) scanned` (private names list not present on this checkout).
 - Visual validation: synthetic 32x32 offscreen GPU blend + fog smoke test passed; installed Sanctuary visual validation
   was not run (heavy installed runs are owned by Runner R).
 - Runtime / real-game validation: not run (no real-game `bl-sdk` session granted). Every decoded terrain visual rule
