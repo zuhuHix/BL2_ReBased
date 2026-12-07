@@ -1,58 +1,65 @@
-//! Owner: lane H4-WEAPON. The held weapon of the play mode: left mouse fires, a ray against the H4 collision gives
-//! the impact point, and the shot reports the weapon's damage number. No weapon maths of its own: the numbers are
-//! `ow-items`' (W4-STATS: `instantiate_stats`, `instance_stat`), the refire interval goes through `ow-combat`'s
-//! `firing::fire_interval` (W1-FIRING), and what has no ported rule answers `NotYet` (rule R3).
+//! Owner: lane H4-WEAPON (extended by lane H4-WEAPON2). The held weapon of the play mode: world-inventory active
+//! weapon resolution with `--weapon FILE` override, firing mechanics wired to `ow-combat::firing`, composed
+//! world-collision and pawn-bounds raycasting, and a combat hit dispatch bridge into `ow-combat`'s hit/damage/kill
+//! pipeline.
 //!
-//! AI-assisted (Claude Code). Decision: `docs/decisions/2026-11/2026-11-16-61-*`.
+//! AI-assisted (Claude Code, Antigravity / Gemini 4 Neon). Decisions: `docs/decisions/2026-11/2026-11-16-61-*`
+//! (H4-WEAPON) and `docs/decisions/2026-12/2026-12-07-*-host-weapon-combat-bridge-h4-weapon2.md` (H4-WEAPON2).
 //!
-//! **Which weapon.** The player's equipped weapon would come from the save (its format waits on decision D9) or a
-//! starting loadout (not ported), so it is `NotYet` ([`equipped_weapon`]). A weapon file (`--weapon FILE`,
-//! [`parse_spec`]) names one instead: its definition, balance, manufacturer, parts, prefix, title and level, the
-//! fields of `ow-package --item-stats --data`. It is evaluated with that command's Off-mode rule ([`evaluate`]):
-//! `instantiate_stats`, then the instance's
-//! `WeaponDamage`, `WeaponFireInterval` and `WeaponProjectilesPerShot` through `ow-attr`, and its `WeaponRange`
-//! property (`Weapon.GetTraceRange`, NATIVE_WEAPON_TRIGGER_AMMO.md: the hit-scan range). A weapon file names game
-//! objects: keep it under ignored `local/`.
+//! **Which weapon.**
+//! - `--weapon FILE` ([`parse_spec`], [`evaluate`]) overrides world-inventory resolution: it names a weapon's
+//!   definition, balance, manufacturer, parts, prefix, title and level (the fields of `ow-package --item-stats
+//!   --data`) and evaluates it in an `ow_world::World` via W4-STATS (`instantiate_stats`, `instance_stat`). A weapon
+//!   file names game objects: keep it under ignored `local/`.
+//! - Otherwise, [`resolve_equipped_weapon`] inspects a player pawn in an `ow_world::World` (`ParityMode::Off` only,
+//!   strictly read-only and load-free): first `Pawn.Weapon`, then the first readied `WillowWeapon` in
+//!   `Pawn.InvManager.InventoryChain`. When no world or no equipped weapon exists (or under `ParityMode::Reference`,
+//!   keeping Reference behaviour unchanged), it answers `NotYet` ([`equipped_weapon`], rule R3).
+//!   [`resolve_weapon_with_override`] and [`resolve_or_override`] compose both sources with `--weapon` taking
+//!   precedence.
 //!
-//! **In which world.** Not `ow-balance`'s `OfflineWorld`, which `ow-package --item-stats --data` uses: it answers
-//! every attribute change notification `NotYet` (it has no world), and instantiating a weapon writes an attribute
-//! whose owner is notified, so a weapon never evaluates there (seen on the installed game, decision 61). The weapon
-//! is evaluated in an `ow_world::World` instead: the VM over the install's store with the core natives, the world's
-//! own packs and no other, at the weapon's level. The VM dispatches a change to the owner class's registered
-//! override and does nothing without one (NATIVE_ATTRIBUTES.md section 4, UNVERIFIED); no weapon override is
-//! registered for it (the weapon `ClipSize` override is still open in that record), so a notification changes
-//! nothing. It is not dropped silently, though: [`evaluate`] registers a `WillowGame.WillowWeapon` override that only
-//! records which properties were notified, and [`WeaponStats::notifications_not_applied`] names them, so the weapon
-//! line says what was skipped (review r1 of PR #366).
+//! **In which world (`evaluate`).** Not `ow-balance`'s `OfflineWorld`, which answers every attribute change
+//! notification `NotYet` (it has no world), and instantiating a weapon writes an attribute whose owner is notified, so
+//! a weapon never evaluates there (seen on the installed game, decision 61). [`evaluate`] uses an `ow_world::World`
+//! instead and registers a `WillowGame.WillowWeapon` override that only records which properties were notified;
+//! [`WeaponStats::notifications_not_applied`] names them (review r1 of PR #366).
 //!
-//! **One shot** ([`Gun::step`], once per simulation step, so a script's shots are a function of its steps):
-//! - the trigger is held and the refire time is up: the weapon's fire interval (`firing::fire_interval` with no
-//!   spin-up: the firing mode's spin-up fields are not read here); with no weapon, one shot per press;
-//! - one ray from the eye along the view (the pawn's rotation after the step's look), as long as the weapon's
-//!   `WeaponRange`, or [`PROBE_RANGE`] (a host stand-in, labelled in every shot) when there is no weapon or no range;
-//! - against the H4 collision (`CollisionWorld::trace` with a shape of no size): the impact point, its normal and the
-//!   brush, or none;
-//! - the damage: the weapon's `WeaponDamage` (the number its card shows), per projectile. Against what it hits it is
-//!   `NotYet`: the play mode has no pawns, and the hit chain and damage pipeline (`ow-combat` `hit`, `damage`) run
-//!   on a world's pawns.
-//! - Not applied, each open: spread, the firing pattern, accuracy, kick and recoil, one ray per pellet, ammunition
-//!   and reload, bullets in flight (most guns are Bullet, NATIVE_WEAPON_FIRING.md section 1.2), the burst. Their
-//!   rules are in `ow-combat::firing`; wiring them needs the weapon's firing mode and a `GameRng` stream.
-//! - **Two limits of the stepping** (review r1 of PR #366): at most one shot per simulation step, so a fire interval
-//!   under one step (1/60 s) is capped at one step; and every gun is treated as automatic (a held trigger keeps
-//!   firing), so the semi-automatic firing modes, one shot per press, are not modelled. Both are open.
+//! **Firing mechanics (`Gun::step` and `Gun::step_combat`, once per simulation step):**
+//! - Trigger and burst gating: wired to `ow_combat::firing::Burst` (`AutomaticBurstCount` 0 = full automatic while
+//!   trigger held, 1 = semi-automatic one shot per press, N > 1 = N-round burst per press), `firing::fire_interval`
+//!   (no spin-up read here) and `firing::burst_interval` (NATIVE_WEAPON_FIRING.md section 1.5, UNVERIFIED). With no
+//!   weapon (`Err(NotYet)`), one probe-range shot per press.
+//! - Pellets and spread: `ProjectilesPerShot` (clamped to `1..=MAX_HOST_PELLETS`) independent rays per trigger pull;
+//!   when `spread_degrees > 0.0` each pellet draws two floats from `GameRng::crt(CrtStream::FiringSpread)` and applies
+//!   `ow_combat::firing::spread_offset` in the aim's local frame (NATIVE_WEAPON_FIRING.md section 1.4; spread disc
+//!   formula confirmed live in WEAPON_PROJECTILES.md section 10, host local-frame application UNVERIFIED).
+//! - Magazine ammo and reload: when `clip_size` is configured, each trigger pull consumes `shot_cost` once per shot
+//!   (regardless of pellet count) from `AmmoState` (`NATIVE_WEAPON_TRIGGER_AMMO.md` section 2, UNVERIFIED). Reloads
+//!   (manual via [`Gun::begin_reload`] or automatic via `AbortRefireShared` after the refire tick when a shot empties
+//!   the clip with spare ammo) advance a [`ReloadState`] timer refilling the clip at `ReloadTime *
+//!   ReloadCompletePercent` and returning to active at `ReloadTime`; [`Gun::abort_reload`] cancels without refilling if
+//!   not yet past `refill_at` (`NATIVE_WEAPON_TRIGGER_AMMO.md` section 7, UNVERIFIED). Legacy [`WeaponStats::new`]
+//!   leaves `clip_size: None`, `automatic_burst_count: 0` and `spread_degrees: 0.0`, keeping all existing callers and
+//!   digests unchanged.
+//! - Trace range: `WeaponRange` (`RangeSource::Weapon`), or [`PROBE_RANGE`] (`RangeSource::Probe`, host stand-in) when
+//!   absent.
 //!
-//! **A duplication to retire** (review r1 of PR #366): [`definition_data`] and the balance snapshot here repeat
-//! `ow-cli`'s `items_stats.rs` (`definition_data`, `snapshot`). The two can drift: that command evaluates `--data` at
-//! level 1 unless told otherwise, this one at the weapon's level. The weapon file's reader and its definition data now
-//! live in `ow_items::data` (lane FIX-FIRE-TO-HIT), shared with `ow-package --combat-run`; `items_stats.rs` and the
-//! snapshot are still separate.
+//! **Pawn target hit-testing and combat bridge (H4-WEAPON2, supports slice Links 3, 5, 8):**
+//! - [`trace_world_and_pawns`] composes H4 `CollisionWorld::trace` (point ray) with vertical cylinder and capsule
+//!   bounds ([`PawnTarget`], [`ray_intersect_shape`]) for world pawns: the nearest impact wins (wall wins exact ties,
+//!   earlier target in slice order wins pawn-vs-pawn ties). Upper-band head/crit zone tagging (`is_crit` via
+//!   `head_zone_fraction`) is a labelled host stand-in (UNVERIFIED as the game's per-bone skeletal hit-region trace).
+//! - [`dispatch_pawn_hit`] and [`dispatch_combat_shot`] invoke `ow_combat::hit::hit_with` (and
+//!   `ow_combat::hit::shot::plan_shot` + `process_instant_hit_bullet` when a `WillowWeapon` + firing mode route is
+//!   used) on the hit pawn, after write-free, load-free preflight in `ParityMode::Off`. Any Off refusal after an
+//!   actual write carries `"stopped after partial writes: "` via `ow_world::pools::after_counted_writes`.
+//!   `ow_combat::hit::hit_with` currently passes zeroed `HitInfo`, so crit-region multiplication inside `AdjustDamage`
+//!   is not fabricated here (`is_crit` is reported honestly on [`PawnHitDispatch`]).
 //!
-//! Everything is UNVERIFIED in the running game.
-
-use std::path::Path;
+//! Everything here is UNVERIFIED in the running game unless a cited record states otherwise.
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 
 use ow_attr::AttributeSystem;
@@ -60,29 +67,53 @@ use ow_attr::api::{AttrWorld, EvalCx};
 use ow_balance::types::{
     AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
 };
+use ow_combat::firing::{Burst, Offset};
+use ow_combat::hit::shot::{BulletImpactOutcome, ImpactRecord, plan_shot, process_instant_hit_bullet};
+use ow_combat::hit::{CombatState, HitReport, ShotParts, hit_with};
+use ow_core::num::{cos_f64, sin_f64, sqrt_f64, trunc_i32_f64};
+use ow_core::rand::{CrtStream, GameRng, frand_f32};
 use ow_core::units::Rotator;
-use ow_core::{DetMap, NotYet, ParityMode};
+use ow_core::{DetMap, DetSet, NotYet, ParityMode};
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
 use ow_items::ItemError;
 use ow_items::stats::{instance_stat, instantiate_stats};
-use ow_object::heap::ObjectSpace;
-use ow_object::ids::{PropAddr, PropId};
+use ow_object::heap::{ObjectSpace, Origin};
+use ow_object::ids::{ClassId, ObjRef, PropAddr, PropId};
+use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::Vm;
+use ow_vm::error::VmError;
+use ow_world::pools::{Counters, after_counted_writes};
 use ow_world::world::{BalanceState, World};
 
 use crate::frame::rotator_axes;
 use crate::movement::collide::{CollisionWorld, Shape};
-use crate::movement::geom::{V3, add, scale};
+use crate::movement::geom::{V3, add, dot, is_finite, normalize, scale, sub};
 
-/// The record a `NotYet` of this module names.
+/// The record a `NotYet` of H4-WEAPON names.
 pub const RECORD: &str = "docs/decisions/2026-11/2026-11-16-61-host-held-weapon-fire-in-the-play-mode-h4-weapon.md";
+
+/// The records behind the H4-WEAPON2 extensions.
+pub const RECORD_H4_WEAPON2: &str =
+    "NATIVE_WEAPON_TRIGGER_AMMO.md; NATIVE_WEAPON_FIRING.md; NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md; lane H4-WEAPON2";
 
 /// The ray's length when no weapon range is known, uu: a host stand-in for the impact marker, not a game value.
 pub const PROBE_RANGE: f64 = 100_000.0;
 
-/// The player's equipped weapon: not available yet (module documentation).
+/// Cooked class default `ReloadTime` (seconds) from `NATIVE_WEAPON_TRIGGER_AMMO.md` section 7 (UNVERIFIED in game).
+pub const DEFAULT_RELOAD_TIME: f64 = 2.1;
+
+/// Cooked class default `ReloadCompletePercent` from `NATIVE_WEAPON_TRIGGER_AMMO.md` section 7 (UNVERIFIED in game).
+pub const DEFAULT_RELOAD_COMPLETE_PERCENT: f64 = 0.75;
+
+/// Host stand-in top height fraction of a pawn cylinder/capsule treated as a head/crit zone (UNVERIFIED).
+pub const DEFAULT_HEAD_ZONE_FRACTION: f64 = 0.22;
+
+/// Host work-budget cap on pellets traced per shot (matches `ow_combat::hit::shot::MAX_PELLETS_PER_SHOT`).
+pub const MAX_HOST_PELLETS: usize = 256;
+
+/// The player's equipped weapon: not available yet when no world inventory holds one (module documentation).
 pub fn equipped_weapon() -> NotYet {
     NotYet::layer_absent(
         "the player's equipped weapon (no save format, decision D9; no starting loadout ported)",
@@ -91,7 +122,7 @@ pub fn equipped_weapon() -> NotYet {
     )
 }
 
-/// What a shot's damage does to what it hits: not available in the play mode.
+/// What a shot's damage does to what it hits when no world pawn target is dispatched.
 pub fn target_damage() -> NotYet {
     NotYet::layer_absent(
         "the damage a shot deals to what it hits (the hit chain and damage pipeline run on a world's pawns)",
@@ -104,29 +135,71 @@ pub fn target_damage() -> NotYet {
 /// (decision 2026-11-19-06), which `ow-package --combat-run`'s `weapon:<file>` step shares; the names are kept.
 pub use ow_items::data::{WeaponSpec, parse_weapon_spec as parse_spec, weapon_definition_data as definition_data};
 
-/// The class whose change notifications [`evaluate`] records.
+/// The class whose change notifications [`evaluate`] records and whose instances [`resolve_equipped_weapon`] accepts.
 pub const WEAPON_CLASS: &str = "WillowGame.WillowWeapon";
+
+/// The base pawn class [`resolve_equipped_weapon`] and [`collect_world_pawn_targets`] check.
+pub const PAWN_CLASS: &str = "Engine.Pawn";
 
 /// The weapon's numbers the play mode uses.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct WeaponStats {
-    /// `WeaponDamage`, per projectile.
+    /// `WeaponDamage` / `InstantHitDamage`, per projectile.
     pub damage: f64,
-    /// `WeaponFireInterval`, seconds.
+    /// `WeaponFireInterval` / `FireInterval`, seconds.
     pub fire_interval: f64,
-    /// `WeaponProjectilesPerShot`, when it resolves.
+    /// `WeaponProjectilesPerShot` / `ProjectilesPerShot`, when it resolves.
     pub projectiles: Option<f64>,
     /// The `WeaponRange` property, uu, when the instance has one.
     pub range: Option<f64>,
     /// The weapon properties whose change notification the evaluation raised and nothing applied, by name in the order
     /// first raised (module documentation, "In which world").
     pub notifications_not_applied: Vec<String>,
+    /// `AutomaticBurstCount`: 0 = full automatic while trigger held, 1 = semi-automatic (one shot per press),
+    /// > 1 = N-round burst per press (`ow_combat::firing::Burst`, NATIVE_WEAPON_FIRING.md section 1.5).
+    pub automatic_burst_count: i32,
+    /// `BurstInterval`, seconds between bursts when `automatic_burst_count > 1` (0 = use fire interval).
+    pub burst_interval: f64,
+    /// `Spread`, full cone diameter in degrees (`ow_combat::firing::spread_offset`, 0 = no spread).
+    pub spread_degrees: f64,
+    /// `ClipSize`, magazine capacity (`None` = no magazine/reload tracking, keeping legacy callers unchanged).
+    pub clip_size: Option<i32>,
+    /// `ShotCost`, rounds consumed per trigger pull (default 1; `<= 0` = free shots).
+    pub shot_cost: i32,
+    /// `ReloadTime`, seconds (`None` falls back to [`DEFAULT_RELOAD_TIME`] only when `clip_size` is `Some`).
+    pub reload_time: Option<f64>,
+    /// `ReloadCompletePercent`, fraction of `ReloadTime` at which the magazine refills (default 0.75).
+    pub reload_complete_percent: f64,
+    /// Initial `ReloadCnt` in the magazine when resolved (`None` starts full at `clip_size`).
+    pub initial_clip: Option<i32>,
+    /// Initial total ammo available including the magazine (`None` = unlimited reserve).
+    pub initial_total_ammo: Option<i32>,
+    /// Backing `WillowWeapon` heap object when resolved from an `ow_world::World`.
+    pub weapon_object: Option<ObjRef>,
 }
 
 impl WeaponStats {
+    /// Constructs a legacy-compatible `WeaponStats` with automatic firing (`automatic_burst_count = 0`), zero spread,
+    /// and no magazine/reload gating (`clip_size = None`).
     pub fn new(damage: f64, fire_interval: f64, projectiles: Option<f64>, range: Option<f64>) -> WeaponStats {
-        WeaponStats { damage, fire_interval, projectiles, range, notifications_not_applied: Vec::new() }
+        WeaponStats {
+            damage,
+            fire_interval,
+            projectiles,
+            range,
+            notifications_not_applied: Vec::new(),
+            automatic_burst_count: 0,
+            burst_interval: 0.0,
+            spread_degrees: 0.0,
+            clip_size: None,
+            shot_cost: 1,
+            reload_time: None,
+            reload_complete_percent: DEFAULT_RELOAD_COMPLETE_PERCENT,
+            initial_clip: None,
+            initial_total_ammo: None,
+            weapon_object: None,
+        }
     }
 
     /// The text the weapon line gives for [`WeaponStats::notifications_not_applied`].
@@ -164,6 +237,50 @@ fn snapshot(level: i32) -> Result<BalanceSnapshot, ItemError> {
     )?)
 }
 
+/// Reads an optional scalar finite float/float-attribute property on `object` (returns `None` if undeclared, non-scalar,
+/// wrong kind, or non-finite). Used by [`evaluate`] where optional weapon properties may be absent on minimal classes.
+fn read_optional_finite_float_lenient(space: &ObjectSpace, object: ObjRef, name: &str) -> Option<f64> {
+    let class = space.heap.get(object).ok()?.class;
+    let p = space.prop(class, name)?;
+    let decl = space.classes.decl(p)?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Float | PropKind::FloatAttribute) {
+        return None;
+    }
+    match space.read(object, PropAddr::scalar(p)).ok()? {
+        Value::Float(v) if v.is_finite() => Some(f64::from(*v)),
+        _ => None,
+    }
+}
+
+/// Reads an optional scalar int/int-attribute property on `object` (returns `None` if undeclared, non-scalar, or wrong
+/// kind).
+fn read_optional_int_lenient(space: &ObjectSpace, object: ObjRef, name: &str) -> Option<i32> {
+    let class = space.heap.get(object).ok()?.class;
+    let p = space.prop(class, name)?;
+    let decl = space.classes.decl(p)?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Int | PropKind::IntAttribute) {
+        return None;
+    }
+    match space.read(object, PropAddr::scalar(p)).ok()? {
+        Value::Int(i) => Some(*i),
+        _ => None,
+    }
+}
+
+/// Reads an optional scalar bool property on `object`.
+fn read_optional_bool_lenient(space: &ObjectSpace, object: ObjRef, name: &str) -> Option<bool> {
+    let class = space.heap.get(object).ok()?.class;
+    let p = space.prop(class, name)?;
+    let decl = space.classes.decl(p)?;
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Bool) {
+        return None;
+    }
+    match space.read(object, PropAddr::scalar(p)).ok()? {
+        Value::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
 /// Evaluates `spec` against the install at `cooked` (module documentation).
 pub fn evaluate(cooked: &Path, spec: &WeaponSpec) -> Result<WeaponStats, ItemError> {
     let data = definition_data(spec)?;
@@ -199,15 +316,25 @@ pub fn evaluate(cooked: &Path, spec: &WeaponSpec) -> Result<WeaponStats, ItemErr
     let unresolved = |what: &'static str| {
         ItemError::from(NotYet::not_read(format!("the weapon's {what} (its attribute did not resolve)"), RECORD))
     };
-    let damage = damage.ok_or_else(|| unresolved("WeaponDamage"))?;
+    let damage = damage.filter(|d| d.is_finite()).ok_or_else(|| unresolved("WeaponDamage"))?;
     let interval = interval.filter(|i| i.is_finite() && *i > 0.0).ok_or_else(|| unresolved("WeaponFireInterval"))?;
     let space = world.vm.parts().space;
-    let range = space.heap.get(object).ok().and_then(|o| space.prop(o.class, "WeaponRange")).and_then(|p| {
-        match space.read(object, PropAddr::scalar(p)) {
-            Ok(Value::Float(r)) if r.is_finite() && *r > 0.0 => Some(f64::from(*r)),
-            _ => None,
-        }
-    });
+    let range = read_optional_finite_float_lenient(space, object, "WeaponRange").filter(|r| *r > 0.0);
+    let disable_spread = read_optional_bool_lenient(space, object, "bDisableWeaponSpread").unwrap_or(false);
+    let spread_degrees = if disable_spread {
+        0.0
+    } else {
+        read_optional_finite_float_lenient(space, object, "Spread").filter(|s| *s >= 0.0).unwrap_or(0.0)
+    };
+    let automatic_burst_count = read_optional_int_lenient(space, object, "AutomaticBurstCount")
+        .filter(|c| *c >= 0)
+        .unwrap_or(0);
+    let burst_interval = read_optional_finite_float_lenient(space, object, "BurstInterval")
+        .filter(|b| *b >= 0.0)
+        .unwrap_or(0.0);
+    let clip_size = read_optional_int_lenient(space, object, "ClipSize").filter(|c| *c > 0);
+    let shot_cost = read_optional_int_lenient(space, object, "ShotCost").unwrap_or(1);
+    let reload_time = read_optional_finite_float_lenient(space, object, "ReloadTime").filter(|t| *t > 0.0);
     let notifications_not_applied = notified
         .borrow()
         .iter()
@@ -218,8 +345,445 @@ pub fn evaluate(cooked: &Path, spec: &WeaponSpec) -> Result<WeaponStats, ItemErr
                 .map_or_else(|| format!("{p:?}"), |d| space.names.text(d.name).into_owned())
         })
         .collect();
-    Ok(WeaponStats { damage, fire_interval: interval, projectiles, range, notifications_not_applied })
+    Ok(WeaponStats {
+        damage,
+        fire_interval: interval,
+        projectiles,
+        range,
+        notifications_not_applied,
+        automatic_burst_count,
+        burst_interval,
+        spread_degrees,
+        clip_size,
+        shot_cost,
+        reload_time,
+        reload_complete_percent: DEFAULT_RELOAD_COMPLETE_PERCENT,
+        initial_clip: clip_size,
+        initial_total_ammo: None,
+        weapon_object: None,
+    })
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// World-inventory equipped weapon resolution (lane H4-WEAPON2, read-only & load-free)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Where [`resolve_equipped_weapon`] found the player pawn's active `WillowWeapon`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EquippedWeaponSource {
+    /// `Pawn.Weapon` scalar object reference.
+    PawnWeapon,
+    /// First readied `WillowWeapon` walked from `Pawn.InvManager.InventoryChain`.
+    InventoryChainReadied,
+}
+
+/// Active `WillowWeapon` resolved from an [`ow_world::World`] player pawn's inventory.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct EquippedWeapon {
+    pub weapon: ObjRef,
+    pub stats: WeaponStats,
+    pub source: EquippedWeaponSource,
+}
+
+fn bad_weapon(what: &str, message: impl Into<String>) -> VmError {
+    VmError::Script { function: what.to_string(), message: message.into() }
+}
+
+/// Strictly read-only, load-free residency check matching `ow-combat` / `ow-world` Off contracts.
+fn check_resident_read_only(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
+    let space = &vm.space;
+    let obj = space.heap.get(o).map_err(|e| bad_weapon(what, format!("object is not live ({e})")))?;
+    if vm.defs.is_unloaded(space, o) {
+        return Err(NotYet::not_read(
+            format!("{what}: {} is an unloaded handle (a load is a write)", ow_attr::eval::class_path(space, o)),
+            RECORD_H4_WEAPON2,
+        )
+        .into());
+    }
+    if vm.defs.is_failed(space, o) {
+        return Err(NotYet::not_read(
+            format!("{what}: {} failed to load", ow_attr::eval::class_path(space, o)),
+            RECORD_H4_WEAPON2,
+        )
+        .into());
+    }
+    let short = !matches!(obj.origin, Origin::Runtime)
+        && space.classes.get_layout(obj.class).is_none_or(|l| !l.is_defined() || obj.slots.len() < l.slot_count() as usize);
+    if short {
+        return Err(NotYet::not_read(
+            format!("{what}: {} is a stand-in with no properties", ow_attr::eval::class_path(space, o)),
+            RECORD_H4_WEAPON2,
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Strictly validates a scalar (`array_dim == 1`) property declaration, decode-skip taint (in Off), and value type.
+fn read_strict_scalar_opt<'a>(
+    vm: &'a Vm,
+    o: ObjRef,
+    name: &str,
+    what: &str,
+    want: &str,
+    kind_ok: fn(&PropKind) -> bool,
+) -> Result<Option<&'a Value>, VmError> {
+    let space = &vm.space;
+    let class = space.heap.get(o)?.class;
+    let Some(p) = space.prop(class, name) else {
+        return Ok(None);
+    };
+    let cls_path = ow_attr::eval::class_path(space, o);
+    match space.classes.decl(p) {
+        Some(d) if d.array_dim == 1 && kind_ok(&d.kind) => {}
+        Some(d) if d.array_dim != 1 => {
+            return Err(bad_weapon(
+                what,
+                format!("{cls_path}.{name} is a static array of {} (expected scalar)", d.array_dim),
+            ));
+        }
+        _ => {
+            return Err(bad_weapon(what, format!("{cls_path}.{name} is not declared as {want}")));
+        }
+    }
+    if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(space, o, p) {
+        return Err(NotYet::not_read(format!("{what}: {cls_path}.{name} was skipped when decoded"), RECORD_H4_WEAPON2).into());
+    }
+    Ok(Some(space.read(o, PropAddr::scalar(p))?))
+}
+
+fn read_strict_object_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, VmError> {
+    match read_strict_scalar_opt(vm, o, name, what, "an object", |k| matches!(k, PropKind::Object { .. }))? {
+        Some(Value::Object(v)) => Ok(*v),
+        Some(other) => Err(bad_weapon(what, format!("{name} holds {}, not an object", other.kind_name()))),
+        None => Ok(None),
+    }
+}
+
+fn read_strict_bool_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<bool>, VmError> {
+    match read_strict_scalar_opt(vm, o, name, what, "a bool", |k| matches!(k, PropKind::Bool))? {
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(other) => Err(bad_weapon(what, format!("{name} holds {}, not a bool", other.kind_name()))),
+        None => Ok(None),
+    }
+}
+
+fn read_strict_int_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<i32>, VmError> {
+    match read_strict_scalar_opt(vm, o, name, what, "an int", |k| matches!(k, PropKind::Int | PropKind::IntAttribute))? {
+        Some(Value::Int(i)) => Ok(Some(*i)),
+        Some(other) => Err(bad_weapon(what, format!("{name} holds {}, not an int", other.kind_name()))),
+        None => Ok(None),
+    }
+}
+
+fn read_strict_float_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<f64>, VmError> {
+    match read_strict_scalar_opt(vm, o, name, what, "a float", |k| matches!(k, PropKind::Float | PropKind::FloatAttribute))? {
+        Some(Value::Float(f)) if f.is_finite() => Ok(Some(f64::from(*f))),
+        Some(Value::Float(_)) => Err(bad_weapon(what, format!("{name} is not finite"))),
+        Some(other) => Err(bad_weapon(what, format!("{name} holds {}, not a float", other.kind_name()))),
+        None => Ok(None),
+    }
+}
+
+fn struct_scalar_field<'a>(
+    space: &'a ObjectSpace,
+    v: &'a Value,
+    name: &str,
+    what: &str,
+    want: &str,
+    kind_ok: fn(&PropKind) -> bool,
+) -> Result<Option<&'a Value>, VmError> {
+    let s = v.as_struct().ok_or_else(|| bad_weapon(what, format!("expected a struct, found {}", v.kind_name())))?;
+    let layout = space.classes.struct_layout(s.ty).ok_or_else(|| bad_weapon(what, "struct has no layout"))?;
+    let Some(id) = space.names.find(name) else {
+        return Ok(None);
+    };
+    let Some((idx, decl)) = layout.field(id) else {
+        return Ok(None);
+    };
+    if decl.array_dim != 1 {
+        return Err(bad_weapon(
+            what,
+            format!("struct.{name} is a static array of {} (expected scalar)", decl.array_dim),
+        ));
+    }
+    if !kind_ok(&decl.kind) {
+        return Err(bad_weapon(what, format!("struct.{name} is not declared as {want}")));
+    }
+    let idx = usize::try_from(idx).map_err(|_| bad_weapon(what, format!("struct.{name} index out of range")))?;
+    Ok(s.fields.get(idx))
+}
+
+/// Checks `o`'s class derives from `base_path` without triggering any class load.
+fn is_subclass_read_only(vm: &Vm, o: ObjRef, base_path: &str, what: &str) -> Result<bool, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(base) = vm.space.classes.by_path(base_path) else {
+        return Err(NotYet::not_read(
+            format!("{what}: {base_path} is not loaded (a load is a write)"),
+            RECORD_H4_WEAPON2,
+        )
+        .into());
+    };
+    Ok(vm.space.classes.is_child_of(class, base))
+}
+
+/// Reads total ammo available to `weapon` following `NATIVE_WEAPON_TRIGGER_AMMO.md` section 2 /
+/// `ow_inventory::link6::ammo_count` (read-only and load-free). Returns `Ok(None)` when `InvManager.bInfiniteAmmo`
+/// is true or when neither an `AmmoPool` nor `StoredAmmo` is declared on `weapon`.
+fn read_weapon_total_ammo_opt(vm: &Vm, weapon: ObjRef, inv_manager: Option<ObjRef>, what: &str) -> Result<Option<i32>, VmError> {
+    let mgr = match read_strict_object_opt(vm, weapon, "InvManager", what)? {
+        Some(m) => Some(m),
+        None => inv_manager,
+    };
+    if let Some(m) = mgr {
+        check_resident_read_only(vm, m, what)?;
+        if read_strict_bool_opt(vm, m, "bInfiniteAmmo", what)?.unwrap_or(false) {
+            return Ok(None);
+        }
+    }
+    if let Some(pool_ref_val) =
+        read_strict_scalar_opt(vm, weapon, "AmmoPool", what, "a struct", |k| matches!(k, PropKind::Struct(_)))?
+    {
+        let r = ow_world::pools::read_ref(&vm.space, pool_ref_val)?;
+        if let Some(pool_mgr) = r.manager {
+            check_resident_read_only(vm, pool_mgr, what)?;
+        }
+        if let (_, Some(pool)) = ow_world::pools::resolve(&vm.space, r)? {
+            check_resident_read_only(vm, pool, what)?;
+            if let Some(cur) = read_strict_float_opt(vm, pool, "CurrentValue", what)? {
+                return Ok(Some(trunc_i32_f64(cur).max(0)));
+            }
+        }
+    }
+    if let Some(stored) = read_strict_int_opt(vm, weapon, "StoredAmmo", what)? {
+        return Ok(Some(stored.max(0)));
+    }
+    Ok(None)
+}
+
+/// Resolves a player pawn's active `WillowWeapon` and its stats from `world` (strictly read-only and load-free).
+///
+/// - Under `ParityMode::Reference`: returns `Err(VmError::NotYet(equipped_weapon()))` so Reference behaviour stays
+///   identical to H4-WEAPON (rule R3).
+/// - Under `ParityMode::Off`: checks `pawn` is a live resident `Engine.Pawn`, then looks for an active
+///   `WillowGame.WillowWeapon` in `Pawn.Weapon`, falling back to the first readied `WillowWeapon` (`bReadied == true`)
+///   in `Pawn.InvManager.InventoryChain`. Returns `Err(VmError::NotYet(equipped_weapon()))` when no active/readied
+///   weapon exists. Every field is strictly validated (`array_dim == 1`, exact `PropKind`, finite floats, not skipped).
+///
+/// UNVERIFIED in the running game.
+pub fn resolve_equipped_weapon(world: &World, pawn: ObjRef) -> Result<EquippedWeapon, VmError> {
+    const WHAT: &str = "resolve_equipped_weapon";
+    let vm = &world.vm;
+    if vm.parity == ParityMode::Reference {
+        return Err(VmError::NotYet(equipped_weapon()));
+    }
+    // Check class family before residency (strict receiver validation).
+    let pawn_obj = vm.space.heap.get(pawn)?;
+    if pawn_obj.destroyed {
+        return Err(bad_weapon(WHAT, "player pawn is destroyed"));
+    }
+    if !is_subclass_read_only(vm, pawn, PAWN_CLASS, WHAT)? {
+        return Err(bad_weapon(
+            WHAT,
+            format!("{} is not a {PAWN_CLASS}", ow_attr::eval::class_path(&vm.space, pawn)),
+        ));
+    }
+    check_resident_read_only(vm, pawn, WHAT)?;
+
+    let pawn_inv_mgr = read_strict_object_opt(vm, pawn, "InvManager", WHAT)?;
+    let direct = read_strict_object_opt(vm, pawn, "Weapon", WHAT)?;
+
+    let (weapon, source) = if let Some(w) = direct {
+        if vm.space.heap.get(w)?.destroyed {
+            return Err(bad_weapon(WHAT, "Pawn.Weapon is destroyed"));
+        }
+        if !is_subclass_read_only(vm, w, WEAPON_CLASS, WHAT)? {
+            return Err(bad_weapon(
+                WHAT,
+                format!("Pawn.Weapon ({}) is not a {WEAPON_CLASS}", ow_attr::eval::class_path(&vm.space, w)),
+            ));
+        }
+        check_resident_read_only(vm, w, WHAT)?;
+        (w, EquippedWeaponSource::PawnWeapon)
+    } else if let Some(mgr) = pawn_inv_mgr {
+        check_resident_read_only(vm, mgr, WHAT)?;
+        let mut cursor = read_strict_object_opt(vm, mgr, "InventoryChain", WHAT)?;
+        let mut seen: DetSet<ObjRef> = DetSet::new();
+        let mut found: Option<ObjRef> = None;
+        while let Some(entry) = cursor {
+            if !seen.insert(entry) {
+                return Err(bad_weapon(WHAT, "InvManager.InventoryChain contains a cycle"));
+            }
+            if seen.len() > ow_inventory::manager::MAX_CHAIN {
+                return Err(bad_weapon(
+                    WHAT,
+                    format!("InvManager.InventoryChain exceeds {} entries", ow_inventory::manager::MAX_CHAIN),
+                ));
+            }
+            check_resident_read_only(vm, entry, WHAT)?;
+            let is_weap = is_subclass_read_only(vm, entry, WEAPON_CLASS, WHAT)?;
+            if is_weap && read_strict_bool_opt(vm, entry, "bReadied", WHAT)?.unwrap_or(false) {
+                found = Some(entry);
+                break;
+            }
+            cursor = read_strict_object_opt(vm, entry, "Inventory", WHAT)?;
+        }
+        match found {
+            Some(w) => (w, EquippedWeaponSource::InventoryChainReadied),
+            None => return Err(VmError::NotYet(equipped_weapon())),
+        }
+    } else {
+        return Err(VmError::NotYet(equipped_weapon()));
+    };
+
+    let damage = read_strict_float_opt(vm, weapon, "InstantHitDamage", WHAT)?
+        .ok_or_else(|| NotYet::not_read("the equipped weapon declares no InstantHitDamage", RECORD_H4_WEAPON2))?;
+    if damage < 0.0 {
+        return Err(bad_weapon(WHAT, format!("InstantHitDamage is negative ({damage})")));
+    }
+    let fire_interval = read_strict_float_opt(vm, weapon, "FireInterval", WHAT)?
+        .ok_or_else(|| NotYet::not_read("the equipped weapon declares no FireInterval", RECORD_H4_WEAPON2))?;
+    if fire_interval <= 0.0 {
+        return Err(bad_weapon(WHAT, format!("FireInterval must be > 0, got {fire_interval}")));
+    }
+    let projectiles = match read_strict_int_opt(vm, weapon, "ProjectilesPerShot", WHAT)? {
+        Some(n) if n > 0 => Some(f64::from(n)),
+        Some(n) => return Err(bad_weapon(WHAT, format!("ProjectilesPerShot must be > 0, got {n}"))),
+        None => None,
+    };
+    let range = match read_strict_float_opt(vm, weapon, "WeaponRange", WHAT)? {
+        Some(r) if r > 0.0 => Some(r),
+        Some(r) if r == 0.0 => None,
+        Some(r) => return Err(bad_weapon(WHAT, format!("WeaponRange is negative ({r})"))),
+        None => None,
+    };
+    let disable_spread = read_strict_bool_opt(vm, weapon, "bDisableWeaponSpread", WHAT)?.unwrap_or(false);
+    let spread_degrees = if disable_spread {
+        0.0
+    } else {
+        match read_strict_float_opt(vm, weapon, "Spread", WHAT)? {
+            Some(s) if s >= 0.0 => s,
+            Some(s) => return Err(bad_weapon(WHAT, format!("Spread is negative ({s})"))),
+            None => 0.0,
+        }
+    };
+    let automatic_burst_count = match read_strict_int_opt(vm, weapon, "AutomaticBurstCount", WHAT)? {
+        Some(c) if c >= 0 => c,
+        Some(c) => return Err(bad_weapon(WHAT, format!("AutomaticBurstCount is negative ({c})"))),
+        None => 0,
+    };
+    let burst_interval = match read_strict_float_opt(vm, weapon, "BurstInterval", WHAT)? {
+        Some(b) if b >= 0.0 => b,
+        Some(b) => return Err(bad_weapon(WHAT, format!("BurstInterval is negative ({b})"))),
+        None => 0.0,
+    };
+    let clip_size = match read_strict_int_opt(vm, weapon, "ClipSize", WHAT)? {
+        Some(c) if c > 0 => Some(c),
+        Some(c) if c == 0 => None,
+        Some(c) => return Err(bad_weapon(WHAT, format!("ClipSize is negative ({c})"))),
+        None => None,
+    };
+    let shot_cost = read_strict_int_opt(vm, weapon, "ShotCost", WHAT)?.unwrap_or(1);
+    let reload_time = match read_strict_float_opt(vm, weapon, "ReloadTime", WHAT)? {
+        Some(t) if t > 0.0 => Some(t),
+        Some(t) if t == 0.0 => None,
+        Some(t) => return Err(bad_weapon(WHAT, format!("ReloadTime is negative ({t})"))),
+        None => None,
+    };
+    let initial_clip = match read_strict_int_opt(vm, weapon, "ReloadCnt", WHAT)? {
+        Some(c) if c >= 0 => Some(c),
+        Some(c) => return Err(bad_weapon(WHAT, format!("ReloadCnt is negative ({c})"))),
+        None => clip_size,
+    };
+    let initial_total_ammo = read_weapon_total_ammo_opt(vm, weapon, pawn_inv_mgr, WHAT)?;
+
+    // Optional ReloadCompletePercent from DefinitionData.WeaponTypeDefinition.
+    let mut reload_complete_percent = DEFAULT_RELOAD_COMPLETE_PERCENT;
+    if let Some(def_data) =
+        read_strict_scalar_opt(vm, weapon, "DefinitionData", WHAT, "a struct", |k| matches!(k, PropKind::Struct(_)))?
+        && let Some(Value::Object(Some(wtype))) = struct_scalar_field(
+            &vm.space,
+            def_data,
+            "WeaponTypeDefinition",
+            WHAT,
+            "an object",
+            |k| matches!(k, PropKind::Object { .. }),
+        )?
+    {
+        check_resident_read_only(vm, *wtype, WHAT)?;
+        if let Some(pct) = read_strict_float_opt(vm, *wtype, "ReloadCompletePercent", WHAT)? {
+            if !(0.0..=1.0).contains(&pct) {
+                return Err(bad_weapon(WHAT, format!("ReloadCompletePercent {pct} is outside 0..=1")));
+            }
+            reload_complete_percent = pct;
+        }
+    }
+
+    Ok(EquippedWeapon {
+        weapon,
+        source,
+        stats: WeaponStats {
+            damage,
+            fire_interval,
+            projectiles,
+            range,
+            notifications_not_applied: Vec::new(),
+            automatic_burst_count,
+            burst_interval,
+            spread_degrees,
+            clip_size,
+            shot_cost,
+            reload_time,
+            reload_complete_percent,
+            initial_clip,
+            initial_total_ammo,
+            weapon_object: Some(weapon),
+        },
+    })
+}
+
+/// Resolves the held weapon with `--weapon FILE` override precedence over world-inventory lookup:
+/// 1. `file_override` (`Some(spec)`) -> [`evaluate(cooked, spec)`];
+/// 2. `world` (`Some((world, pawn))`) -> [`resolve_equipped_weapon(world, pawn)`];
+/// 3. neither -> `Err(ItemError::from(equipped_weapon()))` (`NotYet`, rule R3).
+pub fn resolve_weapon_with_override(
+    cooked: &Path,
+    file_override: Option<&WeaponSpec>,
+    world: Option<(&World, ObjRef)>,
+) -> Result<WeaponStats, ItemError> {
+    if let Some(spec) = file_override {
+        return evaluate(cooked, spec);
+    }
+    match world {
+        Some((w, pawn)) => match resolve_equipped_weapon(w, pawn) {
+            Ok(eq) => Ok(eq.stats),
+            Err(VmError::NotYet(ny)) => Err(ItemError::NotYet(ny)),
+            Err(e) => Err(ItemError::BadData(e.to_string())),
+        },
+        None => Err(ItemError::from(equipped_weapon())),
+    }
+}
+
+/// Pure-memory weapon resolution with an optional pre-evaluated override (`--weapon` stats take precedence over world
+/// inventory, keeping `NotYet` when neither yields a weapon).
+pub fn resolve_or_override(
+    override_stats: Option<WeaponStats>,
+    world: Option<(&World, ObjRef)>,
+) -> Result<WeaponStats, VmError> {
+    if let Some(stats) = override_stats {
+        return Ok(stats);
+    }
+    match world {
+        Some((w, pawn)) => resolve_equipped_weapon(w, pawn).map(|eq| eq.stats),
+        None => Err(VmError::NotYet(equipped_weapon())),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Rays, pawn bounds hit-testing and composed world+pawn trace (lane H4-WEAPON2)
+// ---------------------------------------------------------------------------------------------------------------
 
 /// Where a ray's length came from.
 #[non_exhaustive]
@@ -231,7 +795,7 @@ pub enum RangeSource {
     Probe,
 }
 
-/// What the ray hit.
+/// What the ray hit in the H4 collision world.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShotHit {
@@ -242,7 +806,348 @@ pub struct ShotHit {
     pub distance: f64,
 }
 
-/// One shot.
+/// A targetable world pawn's collision bounds for weapon raycasting.
+///
+/// Host stand-in geometry (UNVERIFIED as the game's per-bone skeletal trace): vertical cylinder or capsule centred at
+/// `location`, with an upper head/crit zone band (`head_zone_fraction` of total height from the top).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PawnTarget {
+    pub pawn: ObjRef,
+    pub location: V3,
+    pub shape: Shape,
+    /// Fraction of total height from the top treated as the head/crit zone (`0.0..=1.0`; host stand-in, UNVERIFIED).
+    pub head_zone_fraction: f64,
+    /// Optional bone name attached when the head/crit zone is struck (e.g. `"Head"`).
+    pub head_bone: Option<String>,
+}
+
+impl PawnTarget {
+    pub fn cylinder(pawn: ObjRef, location: V3, radius: f64, half_height: f64) -> PawnTarget {
+        PawnTarget {
+            pawn,
+            location,
+            shape: Shape::Cylinder { radius, half_height },
+            head_zone_fraction: DEFAULT_HEAD_ZONE_FRACTION,
+            head_bone: Some("Head".to_string()),
+        }
+    }
+
+    pub fn capsule(pawn: ObjRef, location: V3, radius: f64, half_height: f64) -> PawnTarget {
+        PawnTarget {
+            pawn,
+            location,
+            shape: Shape::Capsule { radius, half_height },
+            head_zone_fraction: DEFAULT_HEAD_ZONE_FRACTION,
+            head_bone: Some("Head".to_string()),
+        }
+    }
+
+    pub fn with_head_zone(mut self, fraction: f64, head_bone: Option<String>) -> PawnTarget {
+        self.head_zone_fraction = fraction;
+        self.head_bone = head_bone;
+        self
+    }
+}
+
+/// A ray impact on a world pawn.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PawnShotHit {
+    pub pawn: ObjRef,
+    pub point: V3,
+    pub normal: V3,
+    pub distance: f64,
+    /// True when the impact point fell in the pawn's upper head/crit zone (host stand-in, UNVERIFIED).
+    pub is_crit: bool,
+    /// Optional bone name associated with a head/crit hit.
+    pub bone_name: Option<String>,
+}
+
+/// What a pellet ray hit: either H4 world collision geometry or a world pawn.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum TraceTarget {
+    World(ShotHit),
+    Pawn(PawnShotHit),
+}
+
+impl TraceTarget {
+    pub fn distance(&self) -> f64 {
+        match self {
+            TraceTarget::World(h) => h.distance,
+            TraceTarget::Pawn(h) => h.distance,
+        }
+    }
+
+    pub fn point(&self) -> V3 {
+        match self {
+            TraceTarget::World(h) => h.point,
+            TraceTarget::Pawn(h) => h.point,
+        }
+    }
+}
+
+/// Ray `origin + dir * t` (`dir` unit, `t in [0, max_distance]`) against a sphere of radius `radius` at `center`.
+fn ray_intersect_sphere(origin: V3, dir: V3, max_distance: f64, center: V3, radius: f64) -> Option<(f64, V3, V3)> {
+    let o = sub(origin, center);
+    let b = dot(o, dir);
+    let c = dot(o, o) - radius * radius;
+    if c <= 0.0 {
+        // Ray starts inside the sphere.
+        return Some((0.0, origin, scale(dir, -1.0)));
+    }
+    let disc = b * b - c;
+    if disc < 0.0 {
+        return None;
+    }
+    let t = -b - sqrt_f64(disc);
+    if t < 0.0 || t > max_distance {
+        return None;
+    }
+    let point = add(origin, scale(dir, t));
+    let normal = normalize(sub(point, center)).unwrap_or_else(|| scale(dir, -1.0));
+    Some((t, point, normal))
+}
+
+/// Ray `origin + dir * t` (`dir` unit, `t in [0, max_distance]`) against a vertical cylinder of `radius` and
+/// `half_height` centred at `center`.
+fn ray_intersect_cylinder(origin: V3, dir: V3, max_distance: f64, center: V3, radius: f64, half_height: f64) -> Option<(f64, V3, V3)> {
+    let o = sub(origin, center);
+    let a = dir[0] * dir[0] + dir[1] * dir[1];
+    let b = 2.0 * (o[0] * dir[0] + o[1] * dir[1]);
+    let c = o[0] * o[0] + o[1] * o[1] - radius * radius;
+
+    let (t_r0, t_r1) = if a <= 1e-18 {
+        if c > 0.0 {
+            return None;
+        }
+        (f64::NEG_INFINITY, f64::INFINITY)
+    } else {
+        let disc = b * b - 4.0 * a * c;
+        if disc < 0.0 {
+            return None;
+        }
+        let s = sqrt_f64(disc);
+        ((-b - s) / (2.0 * a), (-b + s) / (2.0 * a))
+    };
+
+    let (t_z0, t_z1) = if dir[2].abs() <= 1e-18 {
+        if o[2] < -half_height || o[2] > half_height {
+            return None;
+        }
+        (f64::NEG_INFINITY, f64::INFINITY)
+    } else {
+        let ta = (-half_height - o[2]) / dir[2];
+        let tb = (half_height - o[2]) / dir[2];
+        if ta <= tb { (ta, tb) } else { (tb, ta) }
+    };
+
+    let t_enter = t_r0.max(t_z0);
+    let t_exit = t_r1.min(t_z1);
+    if t_enter > t_exit || t_exit < 0.0 || t_enter > max_distance {
+        return None;
+    }
+    if t_enter <= 0.0 {
+        return Some((0.0, origin, scale(dir, -1.0)));
+    }
+    let point = add(origin, scale(dir, t_enter));
+    let normal = if t_z0 > t_r0 {
+        [0.0, 0.0, if dir[2] > 0.0 { -1.0 } else { 1.0 }]
+    } else {
+        let lp = sub(point, center);
+        normalize([lp[0], lp[1], 0.0]).unwrap_or_else(|| scale(dir, -1.0))
+    };
+    Some((t_enter, point, normal))
+}
+
+/// Exact ray intersection against a vertical `Shape::Cylinder` or `Shape::Capsule` centred at `center`.
+/// Returns `Some((distance, point, outward_normal))` for the earliest hit in `[0.0, max_distance]`.
+pub fn ray_intersect_shape(origin: V3, dir: V3, max_distance: f64, center: V3, shape: Shape) -> Option<(f64, V3, V3)> {
+    if !(is_finite(origin) && is_finite(dir) && is_finite(center) && max_distance.is_finite() && max_distance > 0.0) {
+        return None;
+    }
+    let dir = normalize(dir)?;
+    match shape {
+        Shape::Cylinder { radius, half_height } => {
+            if !(radius.is_finite() && half_height.is_finite() && radius > 0.0 && half_height > 0.0) {
+                return None;
+            }
+            ray_intersect_cylinder(origin, dir, max_distance, center, radius, half_height)
+        }
+        Shape::Capsule { radius, half_height } => {
+            if !(radius.is_finite() && half_height.is_finite() && radius > 0.0 && half_height > 0.0) {
+                return None;
+            }
+            let seg_h = (half_height - radius).max(0.0);
+            if seg_h <= 0.0 {
+                return ray_intersect_sphere(origin, dir, max_distance, center, radius);
+            }
+            let mut best: Option<(f64, V3, V3)> = None;
+            let mut consider = |cand: Option<(f64, V3, V3)>| {
+                if let Some(hit) = cand
+                    && best.is_none_or(|b| hit.0 < b.0)
+                {
+                    best = Some(hit);
+                }
+            };
+            consider(ray_intersect_cylinder(origin, dir, max_distance, center, radius, seg_h));
+            consider(ray_intersect_sphere(
+                origin,
+                dir,
+                max_distance,
+                add(center, [0.0, 0.0, seg_h]),
+                radius,
+            ));
+            consider(ray_intersect_sphere(
+                origin,
+                dir,
+                max_distance,
+                add(center, [0.0, 0.0, -seg_h]),
+                radius,
+            ));
+            best
+        }
+        _ => None,
+    }
+}
+
+/// Composed raycast against H4 `CollisionWorld` brushes and world [`PawnTarget`] bounds.
+///
+/// The nearest impact wins. On an exact distance tie between a wall and a pawn, the wall wins; on an exact tie between
+/// two pawns, the earlier target in `targets` wins (deterministic).
+pub fn trace_world_and_pawns(
+    world: &CollisionWorld,
+    targets: &[PawnTarget],
+    origin: V3,
+    direction: V3,
+    range: f64,
+) -> Option<TraceTarget> {
+    if !(is_finite(origin) && is_finite(direction) && range.is_finite() && range > 0.0) {
+        return None;
+    }
+    let dir = normalize(direction)?;
+    let trace = world.trace(&RAY, origin, add(origin, scale(dir, range)));
+    let (mut best_dist, mut best) = match trace.brush {
+        Some(brush) => {
+            let d = trace.fraction * range;
+            (
+                d,
+                Some(TraceTarget::World(ShotHit { point: trace.end, normal: trace.normal, brush, distance: d })),
+            )
+        }
+        None => (range, None),
+    };
+    for target in targets {
+        if !is_finite(target.location) {
+            continue;
+        }
+        if let Some((d, point, normal)) = ray_intersect_shape(origin, dir, best_dist, target.location, target.shape)
+            && d < best_dist
+        {
+            let half_h = target.shape.half_height();
+            let frac = if target.head_zone_fraction.is_finite() {
+                target.head_zone_fraction.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let crit_z_min = target.location[2] + half_h - (2.0 * half_h) * frac;
+            let is_crit = frac > 0.0 && point[2] >= crit_z_min - 1e-6;
+            let bone_name = if is_crit { target.head_bone.clone() } else { None };
+            best_dist = d;
+            best = Some(TraceTarget::Pawn(PawnShotHit {
+                pawn: target.pawn,
+                point,
+                normal,
+                distance: d,
+                is_crit,
+                bone_name,
+            }));
+        }
+    }
+    best
+}
+
+/// Extracts targetable live, non-destroyed `Engine.Pawn` actors from `world` (strictly read-only and load-free).
+///
+/// Reads `Location` (`Vector`) and, when present on the pawn, `CylinderComponent`'s `CollisionRadius` and
+/// `CollisionHeight` as `Shape::Cylinder`. Pawns without readable cylinder bounds use `fallback_shape` when supplied
+/// by the caller, or are skipped when `fallback_shape` is `None` (no silently invented dimensions).
+pub fn collect_world_pawn_targets(
+    world: &World,
+    exclude: Option<ObjRef>,
+    fallback_shape: Option<Shape>,
+) -> Result<Vec<PawnTarget>, VmError> {
+    const WHAT: &str = "collect_world_pawn_targets";
+    let vm = &world.vm;
+    let Some(pawn_class) = vm.space.classes.by_path(PAWN_CLASS) else {
+        return Ok(Vec::new());
+    };
+    let list = {
+        let actors = ow_world::actors::actors_of(vm)?;
+        let guard = actors.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?;
+        guard.list().to_vec()
+    };
+    let mut out = Vec::new();
+    for o in list {
+        if exclude == Some(o) {
+            continue;
+        }
+        let obj = vm.space.heap.get(o)?;
+        if obj.destroyed || !vm.space.classes.is_child_of(obj.class, pawn_class) {
+            continue;
+        }
+        check_resident_read_only(vm, o, WHAT)?;
+        let Some(loc_val) =
+            read_strict_scalar_opt(vm, o, "Location", WHAT, "a struct", |k| matches!(k, PropKind::Struct(_)))?
+        else {
+            continue;
+        };
+        let mut loc = [0.0f64; 3];
+        let mut loc_ok = true;
+        for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+            match struct_scalar_field(&vm.space, loc_val, axis, WHAT, "a float", |k| matches!(k, PropKind::Float))? {
+                Some(Value::Float(f)) if f.is_finite() => loc[i] = f64::from(*f),
+                _ => {
+                    loc_ok = false;
+                    break;
+                }
+            }
+        }
+        if !loc_ok {
+            continue;
+        }
+        let mut shape = None;
+        if let Some(cyl) = read_strict_object_opt(vm, o, "CylinderComponent", WHAT)? {
+            check_resident_read_only(vm, cyl, WHAT)?;
+            if let (Some(r), Some(h)) = (
+                read_strict_float_opt(vm, cyl, "CollisionRadius", WHAT)?,
+                read_strict_float_opt(vm, cyl, "CollisionHeight", WHAT)?,
+            ) && r > 0.0
+                && h > 0.0
+            {
+                shape = Some(Shape::Cylinder { radius: r, half_height: h });
+            }
+        }
+        let Some(shape) = shape.or(fallback_shape) else {
+            continue;
+        };
+        out.push(PawnTarget {
+            pawn: o,
+            location: loc,
+            shape,
+            head_zone_fraction: DEFAULT_HEAD_ZONE_FRACTION,
+            head_bone: Some("Head".to_string()),
+        });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Firing state, pellets, spread, ammo & reload (lane H4-WEAPON / H4-WEAPON2)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One shot (legacy H4-WEAPON return type, kept backwards-compatible for `play.rs`).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shot {
@@ -258,14 +1163,118 @@ pub struct Shot {
     pub projectiles: Option<f64>,
 }
 
+/// Magazine and reserve ammo state of a held [`Gun`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmmoState {
+    /// Magazine capacity (`ClipSize`).
+    pub clip_size: i32,
+    /// Rounds currently loaded in the magazine (`ReloadCnt`).
+    pub in_clip: i32,
+    /// Total ammo available including the magazine (`GetAmmoCount`; `None` = infinite reserve).
+    pub total_ammo: Option<i32>,
+    /// Rounds consumed per trigger pull (`ShotCost`).
+    pub shot_cost: i32,
+}
+
+impl AmmoState {
+    /// Rounds outside the magazine (`AmmoNotInClip`), or `None` when reserve is infinite.
+    pub fn spare(&self) -> Option<i32> {
+        self.total_ammo.map(|t| (t - self.in_clip).max(0))
+    }
+
+    /// `HasActiveAmmo` (`NATIVE_WEAPON_TRIGGER_AMMO.md` section 2): rounds in clip or free shots.
+    pub fn has_active_ammo(&self) -> bool {
+        self.in_clip > 0 || self.shot_cost <= 0
+    }
+
+    /// `HasSpareAmmo`: spare rounds available outside the clip, free shots, or infinite reserve.
+    pub fn has_spare_ammo(&self) -> bool {
+        self.shot_cost <= 0 || self.spare().is_none_or(|s| s > 0)
+    }
+
+    /// `HasAmmo`: total ammo above zero, free shots, or infinite reserve.
+    pub fn has_ammo(&self) -> bool {
+        self.shot_cost <= 0 || self.total_ammo.is_none_or(|t| t > 0)
+    }
+}
+
+/// Reload timer state (`NATIVE_WEAPON_TRIGGER_AMMO.md` section 7, UNVERIFIED in game).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReloadState {
+    pub elapsed: f64,
+    pub duration: f64,
+    /// Elapsed time when `AmmoReloaded` refills the magazine (`duration * reload_complete_percent`, clamped to
+    /// `(0, duration]`, with `<= 0` replaced by `duration`).
+    pub refill_at: f64,
+    /// True once `AmmoReloaded` has refilled the magazine during this reload.
+    pub refilled: bool,
+    /// True if started by [`Gun::begin_reload`] rather than auto-reload after an empty clip.
+    pub manual: bool,
+}
+
+/// One pellet traced during a combat shot.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PelletShot {
+    pub pellet_index: usize,
+    pub direction: V3,
+    pub spread_offset: Offset,
+    pub target: Option<TraceTarget>,
+}
+
+/// One trigger pull traced across all pellets against H4 collision and world pawns.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct CombatShot {
+    pub step: u64,
+    pub origin: V3,
+    pub aim_direction: V3,
+    pub range: f64,
+    pub range_source: RangeSource,
+    pub pellets: Vec<PelletShot>,
+    /// Per-projectile damage, or why there is none.
+    pub damage: Result<f64, NotYet>,
+    /// Ammo deducted on this trigger pull (0 when magazine tracking is off or shots are free).
+    pub ammo_spent: i32,
+    /// Magazine state after this trigger pull, when magazine tracking is active.
+    pub ammo_after: Option<AmmoState>,
+}
+
+/// Applies a local aim offset (`ow_combat::firing::Offset`, in UE3 rotator units) onto `view`'s local frame
+/// (`[forward, right, up]` from [`rotator_axes`]). Uses `ow_core::num` trig helpers (rule N3).
+pub fn apply_spread_to_aim(view: Rotator, offset: Offset) -> V3 {
+    let [forward, right, up] = rotator_axes(view);
+    if offset.pitch == 0.0 && offset.yaw == 0.0 {
+        return forward;
+    }
+    let scale_rad = std::f64::consts::PI / 32_768.0;
+    let pitch = offset.pitch * scale_rad;
+    let yaw = offset.yaw * scale_rad;
+    let (sp, cp) = (sin_f64(pitch), cos_f64(pitch));
+    let (sy, cy) = (sin_f64(yaw), cos_f64(yaw));
+    let raw = add(add(scale(forward, cp * cy), scale(right, cp * sy)), scale(up, sp));
+    normalize(raw).unwrap_or(forward)
+}
+
 /// The held weapon's state between steps.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gun {
     stats: Result<WeaponStats, NotYet>,
     /// Time left before the next shot may fire, seconds (0 or less: ready).
     cooldown: f64,
-    /// The trigger was held on the last step (one shot per press with no weapon).
+    /// The trigger was held on the last step.
     held_before: bool,
+    /// Semi-auto / automatic / burst gating (`ow_combat::firing::Burst`).
+    burst: Burst,
+    /// Magazine and reserve ammo state (`None` when `WeaponStats::clip_size` is `None`).
+    ammo: Option<AmmoState>,
+    /// Active reload timer state.
+    reloading: Option<ReloadState>,
+    /// Set when a shot empties the magazine with spare ammo; starts auto-reload once the refire timer elapses
+    /// (`AbortRefireShared`, NATIVE_WEAPON_TRIGGER_AMMO.md section 7).
+    auto_reload_pending: bool,
 }
 
 /// The refire time counts as up within this much of zero, seconds: an interval that is a whole number of steps
@@ -278,15 +1287,194 @@ const RAY: Shape = Shape::Cylinder { radius: 0.0, half_height: 0.0 };
 
 impl Gun {
     pub fn new(stats: Result<WeaponStats, NotYet>) -> Gun {
-        Gun { stats, cooldown: 0.0, held_before: false }
+        let ammo = stats.as_ref().ok().and_then(|s| {
+            let clip_size = s.clip_size.filter(|&c| c > 0)?;
+            let total = s.initial_total_ammo.map(|t| t.max(0));
+            let in_clip = match (s.initial_clip, total) {
+                (Some(c), Some(t)) => c.clamp(0, clip_size.min(t)),
+                (Some(c), None) => c.clamp(0, clip_size),
+                (None, Some(t)) => clip_size.min(t),
+                (None, None) => clip_size,
+            };
+            Some(AmmoState { clip_size, in_clip, total_ammo: total, shot_cost: s.shot_cost })
+        });
+        Gun {
+            stats,
+            cooldown: 0.0,
+            held_before: false,
+            burst: Burst::default(),
+            ammo,
+            reloading: None,
+            auto_reload_pending: false,
+        }
     }
 
     pub fn stats(&self) -> &Result<WeaponStats, NotYet> {
         &self.stats
     }
 
-    /// One simulation step of `dt` with the trigger `held`, the eye at `eye` looking along `view` (module
-    /// documentation). `Some` when it fired.
+    pub fn ammo(&self) -> Option<AmmoState> {
+        self.ammo
+    }
+
+    pub fn reload_state(&self) -> Option<ReloadState> {
+        self.reloading
+    }
+
+    pub fn is_reloading(&self) -> bool {
+        self.reloading.is_some()
+    }
+
+    pub fn burst(&self) -> Burst {
+        self.burst
+    }
+
+    /// Starts a manual reload (`BeginManualReload`, NATIVE_WEAPON_TRIGGER_AMMO.md section 7) when magazine tracking is
+    /// active, the clip is not full, spare ammo exists, and no reload is already running. Interrupts any active burst.
+    pub fn begin_reload(&mut self) -> bool {
+        self.start_reload(true)
+    }
+
+    /// Cancels an active reload (`StopReloading`, NATIVE_WEAPON_TRIGGER_AMMO.md section 7). If `AmmoReloaded` has not
+    /// yet fired (`!refilled`), the magazine stays unrefilled; otherwise the refilled magazine is kept.
+    pub fn abort_reload(&mut self) -> bool {
+        if self.reloading.take().is_some() {
+            self.auto_reload_pending = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn start_reload(&mut self, manual: bool) -> bool {
+        if self.reloading.is_some() {
+            return false;
+        }
+        let Ok(stats) = &self.stats else {
+            return false;
+        };
+        let Some(ammo) = self.ammo else {
+            return false;
+        };
+        if ammo.in_clip >= ammo.clip_size || !ammo.has_spare_ammo() {
+            return false;
+        }
+        let duration = stats.reload_time.filter(|t| t.is_finite() && *t > 0.0).unwrap_or(DEFAULT_RELOAD_TIME);
+        let pct = if stats.reload_complete_percent.is_finite() {
+            stats.reload_complete_percent.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_RELOAD_COMPLETE_PERCENT
+        };
+        let raw_refill = (duration * pct).clamp(0.0, duration);
+        let refill_at = if raw_refill <= 0.0 { duration } else { raw_refill };
+        self.burst.interrupt();
+        self.auto_reload_pending = false;
+        self.reloading = Some(ReloadState { elapsed: 0.0, duration, refill_at, refilled: false, manual });
+        true
+    }
+
+    /// Advances reload timer, cooldown, auto-reload, trigger/burst gating, and magazine deduction for one step.
+    /// Returns `Some(ammo_spent)` if a shot fires on this step.
+    fn advance_trigger(&mut self, held: bool, dt: f64) -> Option<i32> {
+        if !(dt.is_finite() && dt >= 0.0) {
+            return None;
+        }
+        let pressed = held && !self.held_before;
+        self.held_before = held;
+        if pressed {
+            self.burst.press();
+        }
+
+        // Advance active reload timer first.
+        if let Some(ref mut reload) = self.reloading {
+            reload.elapsed += dt;
+            if !reload.refilled && reload.elapsed + READY >= reload.refill_at {
+                reload.refilled = true;
+                if let Some(ref mut ammo) = self.ammo {
+                    ammo.in_clip = match ammo.total_ammo {
+                        Some(total) => ammo.clip_size.min(total),
+                        None => ammo.clip_size,
+                    };
+                }
+            }
+            if reload.elapsed + READY >= reload.duration {
+                self.reloading = None;
+                self.cooldown = 0.0;
+            }
+            return None;
+        }
+
+        if self.cooldown > 0.0 {
+            self.cooldown -= dt;
+        }
+
+        // Auto-reload on the refire tick after an emptying shot (`AbortRefireShared`).
+        if self.auto_reload_pending && self.cooldown <= READY {
+            self.auto_reload_pending = false;
+            if self.start_reload(false) {
+                return None;
+            }
+        }
+
+        let fires = match &self.stats {
+            Ok(_) => {
+                let ammo_ok = self.ammo.is_none_or(|a| a.has_active_ammo() && a.has_ammo());
+                ammo_ok && self.burst.wants_fire(held) && self.cooldown <= READY
+            }
+            Err(_) => pressed,
+        };
+        if !fires {
+            // A trigger let go does not bank refire time (when not inside a burst).
+            if !held && !self.burst.active() && self.cooldown < 0.0 {
+                self.cooldown = 0.0;
+            }
+            return None;
+        }
+
+        let mut ammo_spent = 0i32;
+        if let Ok(stats) = &self.stats {
+            let base_interval = ow_combat::firing::fire_interval(stats.fire_interval, false, 1.0, 0.0);
+            let ended_multi_burst = self.burst.shot(stats.automatic_burst_count);
+            let next_delay = if ended_multi_burst && stats.burst_interval > 0.0 {
+                ow_combat::firing::burst_interval(stats.burst_interval, base_interval, stats.fire_interval)
+            } else {
+                base_interval
+            };
+            self.cooldown += next_delay;
+
+            if let Some(ref mut ammo) = self.ammo {
+                if ammo.shot_cost > 0 {
+                    let avail = match ammo.total_ammo {
+                        Some(t) => ammo.clip_size.min(t),
+                        None => ammo.clip_size,
+                    };
+                    ammo.in_clip = (ammo.in_clip.min(avail) - ammo.shot_cost).max(0);
+                    if let Some(ref mut total) = ammo.total_ammo {
+                        *total = (*total - ammo.shot_cost).max(0);
+                    }
+                    ammo_spent = ammo.shot_cost;
+                }
+                if !ammo.has_active_ammo() {
+                    self.burst.interrupt();
+                    if ammo.has_spare_ammo() {
+                        self.auto_reload_pending = true;
+                    }
+                }
+            }
+        }
+
+        Some(ammo_spent)
+    }
+
+    fn trace_range(&self) -> (f64, RangeSource) {
+        match self.stats.as_ref().ok().and_then(|s| s.range) {
+            Some(r) => (r, RangeSource::Weapon),
+            None => (PROBE_RANGE, RangeSource::Probe),
+        }
+    }
+
+    /// One simulation step of `dt` with the trigger `held`, the eye at `eye` looking along `view` (backwards-compatible
+    /// H4-WEAPON entry point used by `play.rs`). `Some` when it fired.
     pub fn step(
         &mut self,
         world: &CollisionWorld,
@@ -296,31 +1484,9 @@ impl Gun {
         dt: f64,
         step: u64,
     ) -> Option<Shot> {
-        let pressed = held && !self.held_before;
-        self.held_before = held;
-        if self.cooldown > 0.0 {
-            self.cooldown -= dt;
-        }
-        let fires = match &self.stats {
-            Ok(_) => held && self.cooldown <= READY,
-            Err(_) => pressed,
-        };
-        if !fires {
-            // A trigger let go does not bank refire time.
-            if !held && self.cooldown < 0.0 {
-                self.cooldown = 0.0;
-            }
-            return None;
-        }
-        if let Ok(stats) = &self.stats {
-            // No spin-up: the firing mode's spin-up fields are not read (module documentation).
-            self.cooldown += ow_combat::firing::fire_interval(stats.fire_interval, false, 1.0, 0.0);
-        }
+        let _ammo_spent = self.advance_trigger(held, dt)?;
         let direction = rotator_axes(view)[0];
-        let (range, range_source) = match self.stats.as_ref().ok().and_then(|s| s.range) {
-            Some(r) => (r, RangeSource::Weapon),
-            None => (PROBE_RANGE, RangeSource::Probe),
-        };
+        let (range, range_source) = self.trace_range();
         let trace = world.trace(&RAY, eye, add(eye, scale(direction, range)));
         let hit = trace.brush.map(|brush| ShotHit {
             point: trace.end,
@@ -339,6 +1505,310 @@ impl Gun {
             projectiles: self.stats.as_ref().ok().and_then(|s| s.projectiles),
         })
     }
+
+    /// Full H4-WEAPON2 combat simulation step: trigger/burst/ammo/reload gating, deterministic `GameRng` spread per
+    /// pellet (`CrtStream::FiringSpread` + `ow_combat::firing::spread_offset`), and composed raycasting against H4
+    /// `CollisionWorld` and world [`PawnTarget`] bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_combat(
+        &mut self,
+        collision: &CollisionWorld,
+        targets: &[PawnTarget],
+        rng: &mut GameRng,
+        held: bool,
+        eye: V3,
+        view: Rotator,
+        dt: f64,
+        step: u64,
+    ) -> Option<CombatShot> {
+        let ammo_spent = self.advance_trigger(held, dt)?;
+        let aim_direction = rotator_axes(view)[0];
+        let (range, range_source) = self.trace_range();
+        let (pellet_count, spread_degrees) = match &self.stats {
+            Ok(s) => {
+                let count = s
+                    .projectiles
+                    .map_or(1, |p| {
+                        if p.is_finite() {
+                            usize::try_from(trunc_i32_f64(p).max(1)).unwrap_or(1)
+                        } else {
+                            1
+                        }
+                    })
+                    .min(MAX_HOST_PELLETS);
+                let spread = if s.spread_degrees.is_finite() && s.spread_degrees > 0.0 {
+                    s.spread_degrees
+                } else {
+                    0.0
+                };
+                (count, spread)
+            }
+            Err(_) => (1, 0.0),
+        };
+        let mut pellets = Vec::with_capacity(pellet_count);
+        for pellet_index in 0..pellet_count {
+            let spread_offset = if spread_degrees > 0.0 {
+                let stream = rng.crt(CrtStream::FiringSpread);
+                let r1 = f64::from(frand_f32(stream));
+                let r2 = f64::from(frand_f32(stream));
+                ow_combat::firing::spread_offset(spread_degrees, r1, r2)
+            } else {
+                Offset::default()
+            };
+            let direction = apply_spread_to_aim(view, spread_offset);
+            let target = trace_world_and_pawns(collision, targets, eye, direction, range);
+            pellets.push(PelletShot { pellet_index, direction, spread_offset, target });
+        }
+        Some(CombatShot {
+            step,
+            origin: eye,
+            aim_direction,
+            range,
+            range_source,
+            pellets,
+            damage: self.stats.as_ref().map(|s| s.damage).map_err(Clone::clone),
+            ammo_spent,
+            ammo_after: self.ammo,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Combat hit dispatch bridge into ow-combat (lane H4-WEAPON2, supports slice Links 3, 5, 8)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// World context supplied to [`dispatch_pawn_hit`] and [`dispatch_combat_shot`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CombatHitContext {
+    /// Instigating controller (`WillowPlayerController`, passed as `InstigatedBy` to `TakeDamage`).
+    pub instigator: Option<ObjRef>,
+    /// Shooting pawn (`WillowPlayerPawn`, passed to `ow_combat::hit::shot::plan_shot` for multi-pellet rules).
+    pub shooter_pawn: Option<ObjRef>,
+    /// Active `WillowWeapon` object (damage causer; also drives `plan_shot` / `process_instant_hit_bullet`).
+    pub weapon: Option<ObjRef>,
+    /// Optional `FiringModeDefinition` for `ow_combat::hit::shot::process_instant_hit_bullet` routing.
+    pub firing_mode: Option<ObjRef>,
+    /// Damage type definition (`DamageTypeDef`) when dispatching directly via `ow_combat::hit::hit_with`.
+    pub damage_type: Option<ObjRef>,
+    /// Damage source class (`WillowDmgSource_*`) when dispatching directly via `ow_combat::hit::hit_with`.
+    pub damage_source: Option<ClassId>,
+    /// Optional impact definition (`ImpactDefinition`) when dispatching directly via `ow_combat::hit::hit_with`.
+    pub impact_definition: Option<ObjRef>,
+}
+
+/// Result of dispatching one traced pawn hit through `ow-combat`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PawnHitDispatch {
+    pub victim: ObjRef,
+    /// Host stand-in head/crit zone flag from [`PawnShotHit`] (UNVERIFIED).
+    pub is_crit: bool,
+    pub bone_name: Option<String>,
+    /// Report from `ow_combat::hit::hit_with`, or `None` when a firing mode suppressed regular damage (e.g.
+    /// `mode == None` in Off or `ImpactResponses[idx].bDisableRegularBulletDamage == true`).
+    pub report: Option<HitReport>,
+    /// True if the hit reduced health from `> 0` to `<= 0` or destroyed the victim.
+    pub killed: bool,
+    /// Outcome from `ow_combat::hit::shot::process_instant_hit_bullet` when routed through a weapon firing mode.
+    pub bullet_outcome: Option<BulletImpactOutcome>,
+}
+
+/// Strictly read-only, load-free preflight before dispatching a hit to `ow-combat`.
+fn preflight_pawn_hit(vm: &Vm, hit: &PawnShotHit, damage: f64, ctx: &CombatHitContext) -> Result<(), VmError> {
+    const WHAT: &str = "dispatch_pawn_hit";
+    if !(damage.is_finite() && damage >= 0.0) {
+        return Err(bad_weapon(WHAT, format!("damage must be finite and >= 0, got {damage}")));
+    }
+    if !(hit.distance.is_finite() && hit.distance >= 0.0 && is_finite(hit.point) && is_finite(hit.normal)) {
+        return Err(bad_weapon(WHAT, "hit geometry contains non-finite or negative values"));
+    }
+    if vm.service::<CombatState>().is_none() {
+        return Err(NotYet::layer_absent("the combat state", "ow-combat (hit::Pack)", RECORD_H4_WEAPON2).into());
+    }
+    let victim_obj = vm.space.heap.get(hit.pawn)?;
+    if victim_obj.destroyed {
+        return Err(bad_weapon(WHAT, "hit pawn is already destroyed"));
+    }
+    if vm.parity == ParityMode::Off {
+        check_resident_read_only(vm, hit.pawn, WHAT)?;
+        for opt in [ctx.instigator, ctx.shooter_pawn, ctx.weapon, ctx.firing_mode, ctx.damage_type, ctx.impact_definition] {
+            if let Some(o) = opt {
+                check_resident_read_only(vm, o, WHAT)?;
+            }
+        }
+        if vm.space.classes.by_path("WillowGame.WillowDamagePipeline").is_none() {
+            return Err(NotYet::not_read(
+                format!("{WHAT}: WillowGame.WillowDamagePipeline is not loaded (a load is a write)"),
+                RECORD_H4_WEAPON2,
+            )
+            .into());
+        }
+        for method in ["TakeDamage", "GetHealth"] {
+            match vm.find_loaded_method(victim_obj.class, method, None) {
+                None => {
+                    return Err(NotYet::not_read(
+                        format!(
+                            "{WHAT}: code of {method} on {} is not loaded (a load is a write)",
+                            ow_attr::eval::class_path(&vm.space, hit.pawn)
+                        ),
+                        RECORD_H4_WEAPON2,
+                    )
+                    .into());
+                }
+                Some(None) => {
+                    return Err(bad_weapon(
+                        WHAT,
+                        format!("{} has no {method}", ow_attr::eval::class_path(&vm.space, hit.pawn)),
+                    ));
+                }
+                Some(Some(_)) => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn use_weapon_shot_route(ctx: &CombatHitContext) -> bool {
+    ctx.weapon.is_some() && (ctx.firing_mode.is_some() || ctx.damage_source.is_none())
+}
+
+/// Dispatches a single traced pawn impact into `ow-combat`'s hit/damage/kill pipeline (`TakeDamage -> AdjustDamage ->
+/// SetHealth -> NotifyTakeHit -> Died`).
+///
+/// - When `ctx.weapon` is `Some` and (`ctx.firing_mode.is_some()` or `ctx.damage_source.is_none()`), routes through
+///   `ow_combat::hit::shot::plan_shot` + `process_instant_hit_bullet`, delegating regular bullet damage to
+///   `ow_combat::hit::hit_with`. In `ParityMode::Off`, `firing_mode == None` returns cleanly with zero writes and
+///   `report: None`; in `ParityMode::Reference`, `plan_shot` preserves the Reference `NotRead` refusal unchanged.
+/// - Otherwise routes directly through `ow_combat::hit::hit_with` using `damage`, `ctx.damage_type`,
+///   `ctx.damage_source` and `ShotParts::new(ctx.impact_definition, ctx.weapon)`.
+/// - In `ParityMode::Off`, preflight runs strictly write-free and load-free before any heap write, and any post-write
+///   refusal carries `"stopped after partial writes: "` via `ow_world::pools::after_counted_writes`.
+pub fn dispatch_pawn_hit(
+    world: &mut World,
+    hit: &PawnShotHit,
+    damage: f64,
+    ctx: &CombatHitContext,
+) -> Result<PawnHitDispatch, VmError> {
+    preflight_pawn_hit(&world.vm, hit, damage, ctx)?;
+    let before = Counters::read(&world.vm);
+    let wrap = |vm: &Vm, e: VmError| {
+        if vm.parity == ParityMode::Off {
+            after_counted_writes(vm, before, e)
+        } else {
+            e
+        }
+    };
+    dispatch_pawn_hit_inner(&mut world.vm, hit, damage, ctx).map_err(|e| wrap(&world.vm, e))
+}
+
+fn dispatch_pawn_hit_inner(
+    vm: &mut Vm,
+    hit: &PawnShotHit,
+    damage: f64,
+    ctx: &CombatHitContext,
+) -> Result<PawnHitDispatch, VmError> {
+    if use_weapon_shot_route(ctx)
+        && let Some(weapon) = ctx.weapon
+    {
+        let Some(batch) = plan_shot(vm, weapon, ctx.firing_mode, ctx.shooter_pawn)? else {
+            return Ok(PawnHitDispatch {
+                victim: hit.pawn,
+                is_crit: hit.is_crit,
+                bone_name: hit.bone_name.clone(),
+                report: None,
+                killed: false,
+                bullet_outcome: None,
+            });
+        };
+        let impact = ImpactRecord::new(Some(hit.pawn), None, None);
+        let mut hit_report: Option<HitReport> = None;
+        let outcome = process_instant_hit_bullet(
+            vm,
+            weapon,
+            ctx.firing_mode,
+            Some(&batch.shot),
+            &impact,
+            Some(weapon),
+            ctx.shooter_pawn.or(ctx.instigator),
+            Some(hit.pawn),
+            None,
+            |vm, s| {
+                let r = hit_with(vm, hit.pawn, ctx.instigator, s.damage, s.damage_type, Some(s.source), s.parts)?;
+                hit_report = Some(r);
+                Ok(())
+            },
+        )?;
+        let destroyed = vm.space.heap.get(hit.pawn).map(|o| o.destroyed).unwrap_or(true);
+        let killed = destroyed || hit_report.as_ref().is_some_and(|r| r.health_before > 0.0 && r.health_after <= 0.0);
+        return Ok(PawnHitDispatch {
+            victim: hit.pawn,
+            is_crit: hit.is_crit,
+            bone_name: hit.bone_name.clone(),
+            report: hit_report,
+            killed,
+            bullet_outcome: Some(outcome),
+        });
+    }
+
+    let parts = ShotParts::new(ctx.impact_definition, ctx.weapon);
+    let report = hit_with(vm, hit.pawn, ctx.instigator, damage, ctx.damage_type, ctx.damage_source, parts)?;
+    let destroyed = vm.space.heap.get(hit.pawn).map(|o| o.destroyed).unwrap_or(true);
+    let killed = destroyed || (report.health_before > 0.0 && report.health_after <= 0.0);
+    Ok(PawnHitDispatch {
+        victim: hit.pawn,
+        is_crit: hit.is_crit,
+        bone_name: hit.bone_name.clone(),
+        report: Some(report),
+        killed,
+        bullet_outcome: None,
+    })
+}
+
+/// Dispatches every pawn hit in `shot` through [`dispatch_pawn_hit`] in pellet order.
+///
+/// Preflights `shot.damage` and every traced pawn hit BEFORE mutating any pawn so malformed targets refuse write-free;
+/// once dispatching starts, any post-write refusal in `ParityMode::Off` carries `"stopped after partial writes: "`.
+pub fn dispatch_combat_shot(
+    world: &mut World,
+    shot: &CombatShot,
+    ctx: &CombatHitContext,
+) -> Result<Vec<PawnHitDispatch>, VmError> {
+    let damage = match &shot.damage {
+        Ok(d) => *d,
+        Err(ny) => return Err(VmError::NotYet(ny.clone())),
+    };
+    let pawn_hits: Vec<&PawnShotHit> = shot
+        .pellets
+        .iter()
+        .filter_map(|p| match &p.target {
+            Some(TraceTarget::Pawn(h)) => Some(h),
+            _ => None,
+        })
+        .collect();
+    if pawn_hits.is_empty() {
+        return Ok(Vec::new());
+    }
+    for hit in &pawn_hits {
+        preflight_pawn_hit(&world.vm, hit, damage, ctx)?;
+    }
+    let before = Counters::read(&world.vm);
+    let mut outcomes = Vec::with_capacity(pawn_hits.len());
+    for hit in pawn_hits {
+        // If an earlier pellet destroyed this pawn, stop damaging the destroyed actor.
+        if world.vm.space.heap.get(hit.pawn).is_ok_and(|o| o.destroyed) {
+            continue;
+        }
+        let outcome = dispatch_pawn_hit_inner(&mut world.vm, hit, damage, ctx).map_err(|e| {
+            if world.vm.parity == ParityMode::Off {
+                after_counted_writes(&world.vm, before, e)
+            } else {
+                e
+            }
+        })?;
+        outcomes.push(outcome);
+    }
+    Ok(outcomes)
 }
 
 #[cfg(test)]
