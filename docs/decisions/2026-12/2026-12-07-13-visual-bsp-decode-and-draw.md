@@ -13,7 +13,7 @@ Owned files only:
 - `crates/ow-host/src/bsp_draw.rs`
 - `crates/ow-host/src/bsp_draw/tests.rs`
 - `crates/ow-host/src/lib.rs` (`+1` line: `pub mod bsp_draw;` after `pub mod lightmap;`)
-- This decision file (`docs/decisions/2026-12/2026-12-07-NNN-visual-bsp-decode-and-draw.md`)
+- This decision file (`docs/decisions/2026-12/2026-12-07-13-visual-bsp-decode-and-draw.md`)
 
 No edits were made to `crates/ow-assets/src/scene.rs`, `crates/ow-host/src/material.rs`, `draw.rs`, `render.rs`, `play.rs`, `main.rs`, `Cargo.toml`, `Cargo.lock`, `THIRD_PARTY.md`, `LICENSE`, `crates/ow-container/`, `crates/ow-package/`, or `src/`.
 
