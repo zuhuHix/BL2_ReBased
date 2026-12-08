@@ -80,6 +80,7 @@ fn main() -> ExitCode {
             world_pawns,
             ui_swfs,
             no_ui,
+            fov_deg,
         } => match check(&game) {
             Ok(()) => play(
                 &game,
@@ -88,7 +89,7 @@ fn main() -> ExitCode {
                 weapon.as_deref(),
                 world,
                 &ui_swfs,
-                Some(PlayWindow { vsync, size, screenshot, arms, pawns, world_pawns, no_ui }),
+                Some(PlayWindow { vsync, size, screenshot, arms, pawns, world_pawns, no_ui, fov_deg }),
             ),
             Err(code) => code,
         },
@@ -475,6 +476,8 @@ struct PlayWindow {
     world_pawns: Vec<PathBuf>,
     /// Explicitly disable Ruffle UI and fall back to `overlay.rs` (`--no-ui`, lane U4).
     no_ui: bool,
+    /// Horizontal world field of view in degrees at 16:9 (`60.0..=120.0`, default `90.0`; lane F2).
+    fov_deg: f64,
 }
 
 /// `--play` (with `window`) or a headless `--play-script` (lane H4-PLAY), on the map loaded as a world unless
@@ -663,8 +666,9 @@ fn play(
         let world_collision = collision.world.clone();
         let world_gun = gun.clone();
         let headless_movies = if window.is_none() { ui_movies.clone() } else { Vec::new() };
+        let gameplay_fov_deg = window.as_ref().map_or(play::DEFAULT_FOV_DEG, |w| w.fov_deg);
         let build: GameplayBuilder = Box::new(move || {
-            build_installed_gameplay(
+            let (gw, summary) = build_installed_gameplay(
                 cooked,
                 name,
                 world_collision,
@@ -672,7 +676,8 @@ fn play(
                 world_gun,
                 weapon_override,
                 headless_movies,
-            )
+            )?;
+            Ok((gw.with_fov_deg(gameplay_fov_deg), summary))
         });
         match GameplayWorldLink::spawn(build) {
             Ok((link, summary)) => {
@@ -962,14 +967,14 @@ fn play(
     };
     let plan = DrawPlan::build_lit_excluding(&scene, Some(&library), Some(&baked), &excluded_levels);
     println!(
-        "draw plan: {} drawn ({} excluded-level), {} batches, {} section instances; eye {} uu above the pawn's centre, vertical FOV {} \
-         degrees, step {} s, at most {} steps a frame",
+        "draw plan: {} drawn ({} excluded-level), {} batches, {} section instances; eye {} uu above the pawn's centre, world FOV {} deg horiz ({} deg vert), step {} s, at most {} steps a frame",
         plan.stats.drawn,
         plan.stats.excluded_level,
         plan.batches.len(),
         plan.stats.instances,
         ow_core::fmt::fmt_f(mover.params.base_eye_height, 0),
-        ow_core::fmt::fmt_f(play::vertical_fov_deg(), 2),
+        ow_core::fmt::fmt_f(window.fov_deg, 1),
+        ow_core::fmt::fmt_f(play::vertical_fov_deg_for(window.fov_deg), 2),
         ow_core::fmt::fmt_f(play::step_seconds(), 6),
         play::MAX_STEPS_PER_FRAME
     );
@@ -1003,7 +1008,8 @@ fn play(
     .with_bsp(bsp.batches, bsp_materials)
     .with_arms(arms)
     .with_weapons(weapon_visuals)
-    .with_pawns(pawns);
+    .with_pawns(pawns)
+    .with_fov_deg(window.fov_deg);
     {
         let wb_defs = Rc::clone(&defs_cell);
         let wb_space = Rc::clone(&space_cell);
@@ -1098,7 +1104,8 @@ fn play(
         .with_action_bridge(action_bridge.clone())
         .with_doors(doors)
         .with_loot(loot_state)
-        .with_vendors(vendors_state);
+        .with_vendors(vendors_state)
+        .with_fov_deg(window.fov_deg);
     if let Some(loadout) = play_loadout {
         sim = sim.with_loadout(loadout);
     }

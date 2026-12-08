@@ -57,6 +57,8 @@ pub enum WorldAudioCue {
     VendorSell,
     VendorDenied,
     VendorClose,
+    /// Maya pressed Phaselock (`F`) with no valid hostile enemy target in view (lane F2; UNVERIFIED).
+    PhaselockMiss,
 }
 
 /// One-shot Wave-2 gameplay action presses gathered since the last step (lane H-PLAY-SYNC, extended by G4/I2).
