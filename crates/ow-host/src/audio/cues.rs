@@ -33,7 +33,7 @@ use crate::anim::arms::ArmsAction;
 use crate::audio::AudioEngine;
 use crate::doors::DoorAudioCue;
 use crate::loadout::WeaponFamily;
-use crate::sim::Snapshot;
+use crate::sim::{Snapshot, WorldAudioCue};
 
 /// Named looping voice tag used for Sanctuary's ambient bed inside [`crate::audio::AudioMixer`].
 pub const SANCTUARY_AMBIENCE_LOOP_TAG: &str = "sanctuary_ambience";
@@ -533,7 +533,8 @@ impl PlayAudioBridge {
     }
 
     /// Inspects `snap` and frame delta `dt` (seconds), triggering audio cues for shots, edge-detected arms actions,
-    /// door cues, Phaselock collapse, and synthesized grounded footstep/jump/land movement.
+    /// door cues, world interaction cues (chests, pickups, vendors), Phaselock collapse, and synthesized grounded
+    /// footstep/jump/land movement.
     ///
     /// Returns the number of gameplay cues dispatched this frame (also available via [`Self::last_frame_cues`]).
     /// When running without Wwise archives (`cooked_dir == None`), cues are still detected and counted while
@@ -582,14 +583,31 @@ impl PlayAudioBridge {
             }
         }
 
-        // 4. Phaselock collapse when an active orb disappears.
+        // 4. World interaction cues (loot chests, pickups, and vending machines).
+        for &world_cue in &snap.world_audio_cues {
+            let cue = match world_cue {
+                WorldAudioCue::ChestOpen => PlayAudioCue::ChestOpen,
+                WorldAudioCue::PickupCash => PlayAudioCue::PickupCash,
+                WorldAudioCue::PickupAmmo => PlayAudioCue::PickupAmmo,
+                WorldAudioCue::PickupHealth => PlayAudioCue::PickupHealth,
+                WorldAudioCue::PickupWeapon => PlayAudioCue::PickupWeapon,
+                WorldAudioCue::VendorOpen => PlayAudioCue::VendorOpen,
+                WorldAudioCue::VendorBuy => PlayAudioCue::VendorBuy,
+                WorldAudioCue::VendorSell => PlayAudioCue::VendorSell,
+                WorldAudioCue::VendorDenied => PlayAudioCue::VendorDenied,
+                WorldAudioCue::VendorClose => PlayAudioCue::VendorClose,
+            };
+            self.dispatch_frame_cue(cue);
+        }
+
+        // 5. Phaselock collapse when an active orb disappears.
         let phaselock_active = snap.phaselock_orb.is_some();
         if self.phaselock_was_active && !phaselock_active {
             self.dispatch_frame_cue(PlayAudioCue::PhaselockEnd);
         }
         self.phaselock_was_active = phaselock_active;
 
-        // 5. Grounded footstep cadence + jump / landing detection (UNVERIFIED host stand-in).
+        // 6. Grounded footstep cadence + jump / landing detection (UNVERIFIED host stand-in).
         self.update_movement_audio(snap, dt);
 
         self.last_frame_cues.len()
