@@ -60,6 +60,36 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**TRACK-U-BL2-SCALEFORM-HUD-AND-SANCTUARY-VM-COMPLETE (2026-12-08, pc-hummer, Runner R Combined Final Proof, on main f9a384871 / PRs #1022-#1025):**
+AI-assisted (Antigravity / Gemini 4 Neon). Track U real Borderlands 2 Scaleform HUD (`UI_HUD.HUD` via native Rust
+`SwfMovie` conversion and embedded Ruffle `wgpu` compositing, suppressing the legacy 5x7 bitmap HUD box and duplicate
+2D crosshair by default in windowed `--play`) plus Sanctuary `GameplayWorld` VM bring-up in `ParityMode::Off`
+(`U1`-`U5`, PRs `#1022`-`#1025`, decisions `2026-12-08-01` through `2026-12-08-04`) recorded on `main`
+(`f9a3848718f7608cac0a3b0104162ec1b17ee4b6`, exact Runner R combined proof tree
+`356d3ef8d4b59532c5da58e26d38e0ce05dee27b`). Automated builds and tests (Rust 1.96.0, Temurin JDK 21.0.13+9):
+`cargo build --workspace --locked -j 8` and `cargo build --release -p ow-host --locked -j 8` exited 0 (0 warnings;
+release `ow-host.exe` `38,626,816` bytes); `cargo test --workspace --locked -j 8 --no-fail-fast -q`: 5,511 passed /
+0 failed / 69 ignored (48 suites, 0 warnings); `cargo test -p ow-assets --locked -j 8 --lib swf_movie -- --ignored`:
+1/1 passed (all 5 native BL2 HUD SWFs converted in 0.64s debug / ~273 ms release); `cargo test -p ow-host --locked -j 8 --lib -- --ignored --test-threads=1`
+(with `OW_BL2_ROOT` set, targeting the 17 GPU/UI/HUD tests + `world::tests::sanctuary_gameplay_world_brings_up_live_maya`):
+18 passed / 0 failed (0 `wgpu` validation errors; live Sanctuary Maya `HealthPool = 90.4 / 90.4`, `ShieldPool = None`,
+`ExpLevel = 1`, `12` live pawns = Maya + 11 Sanctuary NPCs); `tests/crate_edges_test.py`: 20/20 OK; `decisions_index.py`:
+OK; `leak_gate.py`: 0 errors, 0 warnings; `ctest` not run on Runner R (`build/` is not configured there). Runtime &
+visual proofs on NVIDIA GeForce RTX 5070 Ti (Vulkan, 0 `wgpu` validation errors across all runs): (1) `ow-host --walk`
+exited 0 (`PASS`, `fell through: false, stuck: false`, `3562.2 uu`, 1,050 ticks, digest `fd6551c9598c8ec7`); (2) headless
+`ow-host --slice-gate` exited 0, 14/14 ok, `X = 14.000/14 = 100.0%`; (3) windowed GPU `ow-host --slice-gate --windowed`
+exited 0, 14/14 ok, `X = 14.000/14 = 100.0%`, 1,207 frames presented (0 skipped), 1,880 draw calls, `ui_wgpu=true`,
+604 Ruffle `wgpu` UI compositor frames; (4) zero-flag `ow-host --map Sanctuary --play` combined proof (`1280x720`,
+median `16.619 ms`, p95 `18.198 ms`, 0 skipped frames, 499 textures uploaded with 0 failed) brought up `Sanctuary_P`
+`GameplayWorld` live (`2099` actors across 10 levels, `0` refused, `WillowPlayerController_0`, `WillowPlayerPawn_0`,
+`12` live pawns, zero `PlayerController.SetViewTarget` fallback stop), loaded native BL2 `UI_HUD.HUD` (`5` movies,
+`9` virtual SWF assets, `4,163 KiB` in `272.838 ms`), and visually verified honeycomb cyan shield, red health, `LV 08`
+XP bar, active Phaselock gold flames Siren icon (`AA-Siren.swf`), draining magenta/cyan Siren eye emblem, `3 / 3`
+grenades, live Pistol (`29 / 210` -> `27 / 210`), Shotgun (`5 / 80` -> `4 / 80` + circular crosshair bloom), and SMG
+(`26 / 360`) HUD states (tick 1 still notes pre-existing Matinee `Actor.Attached` `NotRead` and `DownController::observe`
+`NumSuccessiveInjuries` property-kind diagnostics). Real-game parity: not run (`UNVERIFIED` in the running game; all
+`SwfMovie` conversion, Ruffle HUD driver, and Sanctuary VM bring-up rules await live `bl-sdk` verification).
+
 **TRACK-G-PLAYABLE-MAYA-GUNS-COMPLETE (2026-12-07, pc-hummer, Runner R G5-PLAY-PROOF, on main 0f8c29eff / PRs #1017-#1020):**
 AI-assisted (Antigravity / Gemini 4 Neon). Track G playable Maya first-person arms, live 3D Gestalt-assembled 4-slot
 rolled weapons, shooting VFX, Phaselock (`F`), and compact HUD (`G1`-`G5`, PRs `#1017`-`#1020`, decisions
