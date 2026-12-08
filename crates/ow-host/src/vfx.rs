@@ -7,7 +7,7 @@
 //!   helical Siren plasma bands (`Depth32Float`, reverse-Z `GreaterEqual`, depth-write OFF, tuned additive blending).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
-//! `docs/decisions/2026-12/2026-12-08-NNN-native-animseq-and-3d-phaselock.md`.
+//! `docs/decisions/2026-12/2026-12-08-07-native-animseq-and-3d-phaselock.md`.
 //!
 //! **Status: UNVERIFIED.** Procedural quad shapes, beam widths, spark trajectories, colours, fade timings, and the
 //! 3D Phaselock vortex mesh/shader are clean-room host visual approximations; Borderlands 2's Cascade particle

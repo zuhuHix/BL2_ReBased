@@ -1,7 +1,7 @@
 //! Owner: lane P2-ANIMSEQ-AND-3D-PHASELOCK (Track P Wave 1). Pure-Rust native `.upk` `AnimSequence` and `AnimSet`
 //! compressed-track decoder for version 832/46 Borderlands 2 packages.
 //!
-//! AI-assisted (Antigravity / Gemini 4 Neon). Decision: `docs/decisions/2026-12/2026-12-08-NNN-native-animseq-and-3d-phaselock.md`.
+//! AI-assisted (Antigravity / Gemini 4 Neon). Decision: `docs/decisions/2026-12/2026-12-08-07-native-animseq-and-3d-phaselock.md`.
 //!
 //! **Status: Fitted, UNVERIFIED in the running game** (AGENTS.md rules 4 & 7). The binary layout, enum numbering,
 //! alignment rules, and Gearbox `ACF_PolarEncoded32` / `ACF_PolarEncoded48` bit encodings were recovered from cooked

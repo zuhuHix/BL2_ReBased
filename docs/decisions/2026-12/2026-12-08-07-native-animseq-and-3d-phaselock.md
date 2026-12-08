@@ -15,7 +15,7 @@ Owned files only:
 - `crates/ow-assets/src/lib.rs` (`+1` line: `pub mod anim_seq;`)
 - `crates/ow-host/src/vfx.rs`
 - `crates/ow-host/src/vfx/tests.rs`
-- This decision file (`docs/decisions/2026-12/2026-12-08-NNN-native-animseq-and-3d-phaselock.md`)
+- This decision file (`docs/decisions/2026-12/2026-12-08-07-native-animseq-and-3d-phaselock.md`)
 
 No edits were made to `Cargo.toml`, `Cargo.lock`, `THIRD_PARTY.md`, `LICENSE`, `ROADMAP.md`, `crates/ow-container/`, `crates/ow-package/`, `src/`, `crates/ow-host/src/down*`, `crates/ow-host/src/world*`, `crates/ow-host/src/anim/gpu*`, `crates/ow-host/src/material*`, `crates/ow-host/src/render*`, `crates/ow-host/src/viewmodel*`, or `crates/ow-host/src/play*`.
 
