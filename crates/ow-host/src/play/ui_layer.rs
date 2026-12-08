@@ -6,9 +6,11 @@
 //! host stand-ins (**UNVERIFIED** in the running game).
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
+use ow_assets::swf_movie::HudSwfBundle;
 use ow_core::{DetMap, ParityMode};
 use ow_ui::movie::{
     AsValue, MovieDescriptor, MovieError, MovieHandle, MoviePlayer, MovieService, Pack,
@@ -19,8 +21,9 @@ use ow_vm::error::VmError;
 
 use crate::down::DownPhase;
 use crate::executor::block_on;
+use crate::hud_movie::{Bl2HudDriver, Bl2HudState, HUD_PREWARM_FRAMES};
 use crate::sim::{HudSnapshot, MovieStatus, UiSnapshot};
-use crate::ui::{DEFAULT_VIEWPORT_SIZE, RuffleMoviePlayer, UiCompositor};
+use crate::ui::{DEFAULT_VIEWPORT_SIZE, RuffleMoviePlayer, UiCompositor, UiScaleMode};
 
 /// Reads an SWF / Scaleform GFX file from disk into a [`MovieDescriptor`] (used by `--ui-swf`).
 pub fn load_movie_descriptor(path: &Path) -> Result<MovieDescriptor, String> {
@@ -308,12 +311,21 @@ impl HeadlessUiHost {
     }
 }
 
+/// Queued native BL2 `UI_HUD/HUD.swf` movie + virtual asset table awaiting GPU [`WindowedUiLayer::attach`].
+struct PendingBl2Hud {
+    descriptor: MovieDescriptor,
+    virtual_assets: BTreeMap<String, Vec<u8>>,
+}
+
 /// Windowed Ruffle GPU UI layer owned by [`crate::play::PlayDrawer`]: manages [`RuffleMoviePlayer`]
-/// (via `new_wgpu`) and [`UiCompositor`] (`LoadOp::Load` premultiplied-alpha pass over the 3D scene).
+/// (via `new_wgpu`), optional native [`Bl2HudDriver`] (`UI_HUD.HUD`), and [`UiCompositor`]
+/// (`LoadOp::Load` premultiplied-alpha pass over the 3D scene).
 pub struct WindowedUiLayer {
     compositor: Option<UiCompositor>,
     player: Option<RuffleMoviePlayer>,
     pending_movies: Vec<MovieDescriptor>,
+    pending_bl2_hud: Option<PendingBl2Hud>,
+    bl2_hud: Option<Bl2HudDriver>,
     hud_movie: Option<MovieHandle>,
     watched_vars: Vec<(MovieHandle, String)>,
     last_size: (u32, u32),
@@ -335,6 +347,8 @@ impl WindowedUiLayer {
             compositor: None,
             player: None,
             pending_movies: Vec::new(),
+            pending_bl2_hud: None,
+            bl2_hud: None,
             hud_movie: None,
             watched_vars: Vec::new(),
             last_size: DEFAULT_VIEWPORT_SIZE,
@@ -349,6 +363,24 @@ impl WindowedUiLayer {
     pub fn with_movies(movies: Vec<MovieDescriptor>) -> Self {
         let mut layer = Self::new();
         layer.pending_movies = movies;
+        layer
+    }
+
+    /// Creates a windowed UI layer pre-populated with a converted Borderlands 2 `UI_HUD.HUD` bundle
+    /// (`ow_assets::swf_movie::convert_hud_bundle`) driven by [`Bl2HudDriver`] on [`WindowedUiLayer::attach`].
+    pub fn with_bl2_hud(bundle: HudSwfBundle) -> Self {
+        let descriptor = MovieDescriptor::new("UI_HUD/HUD.swf", bundle.hud_swf);
+        Self::with_bl2_hud_movie(descriptor, bundle.virtual_assets)
+    }
+
+    /// Creates a windowed UI layer for a caller-supplied HUD movie descriptor and virtual asset table
+    /// driven by [`Bl2HudDriver`] (also usable with synthetic fixtures in unit tests).
+    pub fn with_bl2_hud_movie(
+        descriptor: MovieDescriptor,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+    ) -> Self {
+        let mut layer = Self::new();
+        layer.pending_bl2_hud = Some(PendingBl2Hud { descriptor, virtual_assets });
         layer
     }
 
@@ -378,8 +410,29 @@ impl WindowedUiLayer {
         self.compositor.as_ref()
     }
 
+    pub fn bl2_hud_driver(&self) -> Option<&Bl2HudDriver> {
+        self.bl2_hud.as_ref()
+    }
+
+    /// True when this UI layer owns a queued or attached [`Bl2HudDriver`].
+    pub fn has_bl2_hud(&self) -> bool {
+        self.bl2_hud.is_some() || self.pending_bl2_hud.is_some()
+    }
+
+    /// True when the native BL2 `UI_HUD.HUD` movie is loaded on the `wgpu` backend and [`Bl2HudDriver`]
+    /// has booted to `"16_9"` / `p1`, so the legacy `overlay.rs` fallback HUD should be suppressed.
+    pub fn is_bl2_hud_ready(&self) -> bool {
+        self.bl2_hud.as_ref().is_some_and(Bl2HudDriver::is_booted)
+            && self
+                .player
+                .as_ref()
+                .is_some_and(|p| p.is_wgpu() && p.movie_count() > 0)
+    }
+
     pub fn has_active_movies(&self) -> bool {
-        self.player.as_ref().is_some_and(|p| p.movie_count() > 0) || !self.pending_movies.is_empty()
+        self.player.as_ref().is_some_and(|p| p.movie_count() > 0)
+            || !self.pending_movies.is_empty()
+            || self.pending_bl2_hud.is_some()
     }
 
     pub fn watch_variable(&mut self, handle: MovieHandle, path: impl Into<String>) {
@@ -402,7 +455,7 @@ impl WindowedUiLayer {
         let size = (initial_size.0.max(1), initial_size.1.max(1));
         self.last_size = size;
 
-        if self.player.is_none() && !self.pending_movies.is_empty() {
+        if self.player.is_none() && (!self.pending_movies.is_empty() || self.pending_bl2_hud.is_some()) {
             let instance = wgpu::Instance::new(
                 wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
             );
@@ -431,6 +484,25 @@ impl WindowedUiLayer {
         }
 
         if let Some(player) = self.player.as_mut() {
+            if let Some(pending) = self.pending_bl2_hud.take() {
+                let handle = player
+                    .load_with_virtual_assets(&pending.descriptor, pending.virtual_assets)
+                    .map_err(|e| format!("loading native BL2 HUD movie {}: {e}", pending.descriptor.path))?;
+                let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
+                let mut driver = Bl2HudDriver::new(handle);
+                // Pre-warm `UI_HUD.HUD` past its `"INITIALIZING..."` + `p1.character` boot-in flare so
+                // `AA-Siren.swf` loads and `apply_hud_3d_turn` reads steady-state bounds before frame 1.
+                let initial_state = Bl2HudState::from_play_snapshots(None, None);
+                for _ in 0..HUD_PREWARM_FRAMES {
+                    if driver.tick(player, &initial_state, 1.0 / 30.0).is_err() {
+                        break;
+                    }
+                }
+                self.bl2_hud = Some(driver);
+                if self.hud_movie.is_none() {
+                    self.hud_movie = Some(handle);
+                }
+            }
             let queued = std::mem::take(&mut self.pending_movies);
             for desc in queued {
                 let handle = player
@@ -455,6 +527,22 @@ impl WindowedUiLayer {
         dt: f32,
         hud: Option<&HudSnapshot>,
     ) -> Result<Option<UiSnapshot>, String> {
+        self.encode_with_bl2_hud(device, encoder, target, size, dt, hud, None)
+    }
+
+    /// Like [`WindowedUiLayer::encode`], additionally driving an attached [`Bl2HudDriver`] with `bl2_state`
+    /// after advancing the movie once per frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_bl2_hud(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        dt: f32,
+        hud: Option<&HudSnapshot>,
+        bl2_state: Option<&Bl2HudState>,
+    ) -> Result<Option<UiSnapshot>, String> {
         let (Some(compositor), Some(player)) = (&self.compositor, self.player.as_mut()) else {
             return Ok(None);
         };
@@ -478,7 +566,9 @@ impl WindowedUiLayer {
             }
         }
 
+        let bl2_movie = self.bl2_hud.as_ref().map(Bl2HudDriver::movie);
         if let (Some(hud_handle), Some(hud)) = (self.hud_movie, hud)
+            && bl2_movie != Some(hud_handle)
             && player.is_loaded(hud_handle)
             && let Err(e) = sync_hud_variables(player, hud_handle, hud)
         {
@@ -498,6 +588,13 @@ impl WindowedUiLayer {
                 Err(e) => {
                     self.last_error.get_or_insert_with(|| e.to_string());
                 }
+            }
+            if let Some(driver) = self.bl2_hud.as_mut()
+                && driver.movie() == handle
+                && let Some(state) = bl2_state
+                && let Err(e) = driver.sync_after_advance(player, state, step_dt)
+            {
+                self.last_error.get_or_insert_with(|| e.to_string());
             }
             match player.render_to_texture_view(handle) {
                 Ok(view) => views.push(view),

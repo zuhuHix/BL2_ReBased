@@ -510,6 +510,131 @@ fn driver_diff_skips_when_unchanged_and_pushes_all_hud_sections() {
     );
 }
 
+#[test]
+fn from_play_snapshots_supplies_maya_level_8_fallback_and_prefers_live_world() {
+    use crate::sim::{HudSnapshot, LoadoutHudView, PhaselockHudState};
+
+    // 1. Fallback mode (`GameplayWorld` absent): Maya Level 8 defaults + fallback reserve + bloom + Phaselock.
+    let mut active_pl = PhaselockHudState::default();
+    active_pl.lifted = true;
+    active_pl.duration_seconds = Some(3.0);
+    let pistol_loadout = LoadoutHudView {
+        slot_index: 0,
+        slot_count: 4,
+        title: "Synth Pistol".to_string(),
+        manufacturer: "Vladof".to_string(),
+        weapon_type: "Pistol".to_string(),
+        weapon_family: WeaponFamily::Pistol,
+        rarity_name: "Rare".to_string(),
+        rarity_color: [0.2, 0.56, 0.96],
+        ammo_in_clip: Some(29),
+        ammo_clip_size: Some(32),
+        ammo_reserve: None,
+        reloading: false,
+        crosshair_bloom: 0.5,
+        phaselock_label: "Phaselock ACTIVE (3.0s)".to_string(),
+        phaselock: active_pl,
+    };
+    let fb = Bl2HudState::from_play_snapshots(None, Some(&pistol_loadout));
+    assert_eq!(fb.health, PLAY_FALLBACK_HEALTH);
+    assert_eq!(fb.max_health, PLAY_FALLBACK_HEALTH);
+    assert_eq!(fb.shield, Some(PLAY_FALLBACK_SHIELD));
+    assert_eq!(fb.max_shield, Some(PLAY_FALLBACK_SHIELD));
+    assert_eq!(fb.grenades, PLAY_FALLBACK_GRENADES);
+    assert_eq!(fb.grenades_max, PLAY_FALLBACK_GRENADES);
+    assert_eq!(fb.level, PLAY_FALLBACK_LEVEL);
+    assert!((fb.xp_fraction - PLAY_FALLBACK_XP_FRACTION).abs() < 1e-6);
+    assert_eq!(fb.weapon_family, WeaponFamily::Pistol);
+    assert_eq!(fb.ammo_in_clip, 29);
+    assert_eq!(fb.ammo_clip_size, 32);
+    assert_eq!(fb.ammo_reserve, Some(fallback_ammo_reserve(WeaponFamily::Pistol)));
+    assert!((fb.crosshair_bloom - 0.5).abs() < 1e-6);
+    assert!((fb.skill_active_remaining.unwrap() - 0.6).abs() < 1e-4);
+    assert_eq!(fb.skill_cooldown_remaining, 1.0);
+
+    // 2. Live `GameplayWorld` HUD overrides fallback vitals, reserve ammo, down state, prompt, mission, and cooldown.
+    let mut cd_pl = PhaselockHudState::default();
+    cd_pl.on_cooldown = true;
+    cd_pl.cooldown_remaining = Some(6.5);
+    cd_pl.cooldown_max = Some(13.0);
+    let mut live_hud = HudSnapshot::default();
+    live_hud.health = Some(145.0);
+    live_hud.max_health = Some(260.0);
+    live_hud.shield = Some(92.0);
+    live_hud.max_shield = Some(150.0);
+    live_hud.ammo_in_clip = Some(4);
+    live_hud.ammo_clip_size = Some(6);
+    live_hud.ammo_total = Some(64);
+    live_hud.down_phase = DownPhase::BleedingOut;
+    live_hud.bleedout_remaining = 6.0;
+    live_hud.target_prompt = Some("Talk to Claptrap".to_string());
+    live_hud.mission_status = Some("Plan B".to_string());
+    live_hud.phaselock = Some(cd_pl);
+
+    let shotgun_loadout = LoadoutHudView {
+        weapon_family: WeaponFamily::Shotgun,
+        weapon_type: "Shotgun".to_string(),
+        ammo_in_clip: Some(4),
+        ammo_clip_size: Some(6),
+        ammo_reserve: None,
+        crosshair_bloom: 0.85,
+        ..pistol_loadout
+    };
+    let live = Bl2HudState::from_play_snapshots(Some(&live_hud), Some(&shotgun_loadout));
+    assert_eq!(live.health, 145.0);
+    assert_eq!(live.max_health, 260.0);
+    assert_eq!(live.shield, Some(92.0));
+    assert_eq!(live.max_shield, Some(150.0));
+    assert_eq!(live.weapon_family, WeaponFamily::Shotgun);
+    assert_eq!(live.ammo_in_clip, 4);
+    assert_eq!(live.ammo_clip_size, 6);
+    assert_eq!(live.ammo_reserve, Some(60));
+    assert_eq!(live.down_phase, DownPhase::BleedingOut);
+    assert!((live.bleedout_remaining - 0.5).abs() < 1e-6);
+    assert_eq!(live.use_prompt.as_ref().map(|u| u.text.as_str()), Some("Talk to Claptrap"));
+    assert_eq!(live.mission_tracker.as_ref().map(|m| m.mission.as_str()), Some("Plan B"));
+    assert_eq!(live.skill_active_remaining, None);
+    assert!((live.skill_cooldown_remaining - 0.5).abs() < 1e-4);
+
+    // 3. Live world with health but no equipped shield hides shield bar cleanly.
+    live_hud.shield = None;
+    live_hud.max_shield = None;
+    let no_shield = Bl2HudState::from_play_snapshots(Some(&live_hud), Some(&shotgun_loadout));
+    assert_eq!(no_shield.shield, None);
+    assert_eq!(no_shield.max_shield, None);
+}
+
+#[test]
+fn driver_sync_after_advance_applies_3d_turn_after_time_threshold() {
+    let mut player = RuffleMoviePlayer::new_headless();
+    let handle = player
+        .load(&MovieDescriptor::new(
+            "SynthPkg.MockHudSettle",
+            build_synthetic_mock_hud_swf(),
+        ))
+        .unwrap();
+
+    let mut driver = Bl2HudDriver::new(handle);
+    let state = Bl2HudState::default();
+
+    // Advance externally and sync via `sync_after_advance` (mirrors `WindowedUiLayer::encode_with_bl2_hud`).
+    for _ in 0..4 {
+        let _ = player.advance(handle, 1.0 / 30.0).unwrap();
+        assert!(driver.sync_after_advance(&mut player, &state, 1.0 / 30.0).unwrap());
+    }
+    assert!(driver.is_booted());
+    assert!(!driver.is_3d_turn_applied(), "synthetic empty objects have no MovieClip bounds yet");
+
+    // Once HUD_3D_SETTLE_SECONDS elapses, fallback time settle applies the 3D cluster turn cleanly.
+    let _ = player.advance(handle, HUD_3D_SETTLE_SECONDS).unwrap();
+    assert!(
+        driver
+            .sync_after_advance(&mut player, &state, HUD_3D_SETTLE_SECONDS)
+            .unwrap()
+    );
+    assert!(driver.is_3d_turn_applied());
+}
+
 // ------------------------------------------------------------------------------------------------ real BL2 HUD GPU test
 
 fn find_local_ui_run_dir() -> Option<PathBuf> {
@@ -751,9 +876,9 @@ fn real_bl2_hud_renders_maya_level_8_phaselock_on_wgpu() {
         vec![MissionTrackerLine::new("Talk to Scooter", false, false)],
     ));
 
-    // Step 50 frames (~1.67 s at 30 fps) so boot-in intro animations, 1 s 3D-turn settle delay,
+    // Step 55 frames (~1.83 s at 30 fps) so boot-in intro animations, 1.5 s 3D-turn settle delay,
     // and AA-Siren.swf loadMovie settle completely.
-    for _ in 0..50 {
+    for _ in 0..HUD_PREWARM_FRAMES {
         driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
     }
     assert!(driver.is_booted(), "UI_HUD.HUD must boot to 16_9 / p1");

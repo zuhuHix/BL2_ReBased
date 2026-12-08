@@ -75,9 +75,36 @@ pub const HUD_VIEW_3D_FOV_DEG: f64 = 70.0;
 pub const HUD_3D_SCALE: f64 = 1.095;
 
 /// Seconds to wait after boot before reading clip bounds for [`Bl2HudDriver::apply_hud_3d_turn`]
-/// (`ACTION_SKILL_HUD.md`, `tools/hud_overlay/index.html`: applying on the boot frame reads transient
-/// intro-animation bounds and pushes the action-skill icon off the left edge).
-pub const HUD_3D_SETTLE_SECONDS: f32 = 1.0;
+/// (`ACTION_SKILL_HUD.md`, `tools/hud_overlay/index.html`: applying on the boot frame or during
+/// `p1.character`'s ~1.3 s white cross-flare intro reads transient bounds ~585 px wide and pushes
+/// the action-skill icon off the left edge; steady-state `p1.character` settles to ~73 px by 1.5 s).
+pub const HUD_3D_SETTLE_SECONDS: f32 = 1.5;
+
+/// Pre-warm frames stepped at 30 fps during `WindowedUiLayer::attach` so `UI_HUD.HUD`'s `"INITIALIZING..."`
+/// text, `p1.character` boot-in flare, and `AA-Siren.swf` load finish before frame 1 and before
+/// [`Bl2HudDriver::apply_hud_3d_turn`] reads steady-state bounds (UNVERIFIED host choice).
+pub const HUD_PREWARM_FRAMES: u32 = 55;
+
+/// Level 8 Maya fallback vitals / progression values used in windowed `--play` when `GameplayWorld` is
+/// unavailable (host stand-ins, **UNVERIFIED** in the running game).
+pub const PLAY_FALLBACK_HEALTH: f32 = 220.0;
+pub const PLAY_FALLBACK_SHIELD: f32 = 180.0;
+pub const PLAY_FALLBACK_GRENADES: u32 = 3;
+pub const PLAY_FALLBACK_LEVEL: u32 = 8;
+pub const PLAY_FALLBACK_XP_FRACTION: f32 = 0.35;
+
+/// Host stand-in reserve ammo count per weapon family when a rolled starter weapon has no finite
+/// reserve pool yet, so `UI_HUD.HUD` renders `<mag> / <reserve>` authentically (**UNVERIFIED**).
+pub const fn fallback_ammo_reserve(family: WeaponFamily) -> i32 {
+    match family {
+        WeaponFamily::Pistol => 210,
+        WeaponFamily::Smg => 360,
+        WeaponFamily::AssaultRifle => 280,
+        WeaponFamily::Shotgun => 80,
+        WeaponFamily::SniperRifle => 72,
+        WeaponFamily::Launcher => 12,
+    }
+}
 
 /// Maximum firing bloom frame widening added on top of idle crosshair spread (UNVERIFIED host approximation).
 const MAX_BLOOM_SPREAD_DELTA: f64 = 8.0;
@@ -547,6 +574,137 @@ impl Bl2HudState {
         }
         st
     }
+
+    /// Builds a live play-mode [`Bl2HudState`] from optional [`HudSnapshot`] (`GameplayWorld`) and
+    /// [`LoadoutHudView`] (Maya's 4-slot rolled loadout + `PhaselockPlayState` + firing bloom).
+    ///
+    /// When `GameplayWorld` is live (`hud: Some`), prefers its real vitals, reserve ammo, down phase,
+    /// Phaselock state, interact prompt, and mission status. When running in fallback mode (`hud: None`),
+    /// supplies Level 8 Maya defaults (`220` health, `180` shield, `3 / 3` grenades, `LV 08`, `35%` XP,
+    /// and [`fallback_ammo_reserve`] per weapon family — all **UNVERIFIED** host stand-ins).
+    pub fn from_play_snapshots(
+        hud: Option<&HudSnapshot>,
+        loadout: Option<&LoadoutHudView>,
+    ) -> Self {
+        let weapon_family = loadout
+            .map(|lh| lh.weapon_family)
+            .unwrap_or(WeaponFamily::Pistol);
+        let mut st = Self {
+            health: PLAY_FALLBACK_HEALTH,
+            max_health: PLAY_FALLBACK_HEALTH,
+            shield: Some(PLAY_FALLBACK_SHIELD),
+            max_shield: Some(PLAY_FALLBACK_SHIELD),
+            weapon_family,
+            grenades: PLAY_FALLBACK_GRENADES,
+            grenades_max: PLAY_FALLBACK_GRENADES,
+            level: PLAY_FALLBACK_LEVEL,
+            xp_fraction: PLAY_FALLBACK_XP_FRACTION,
+            ..Self::default()
+        };
+
+        if let Some(h) = hud {
+            let has_live_health = if let (Some(hp), Some(max_hp)) = (h.health, h.max_health)
+                && hp.is_finite()
+                && max_hp.is_finite()
+                && max_hp > 0.0
+            {
+                st.health = hp;
+                st.max_health = max_hp;
+                true
+            } else {
+                false
+            };
+            match (h.shield, h.max_shield) {
+                (Some(sh), Some(max_sh))
+                    if sh.is_finite() && max_sh.is_finite() && max_sh > 0.0 =>
+                {
+                    st.shield = Some(sh);
+                    st.max_shield = Some(max_sh);
+                }
+                (_, Some(max_sh)) if max_sh.is_finite() && max_sh <= 0.0 => {
+                    st.shield = None;
+                    st.max_shield = None;
+                }
+                _ if has_live_health => {
+                    st.shield = None;
+                    st.max_shield = None;
+                }
+                _ => {}
+            }
+            if let Some(clip) = h.ammo_in_clip {
+                st.ammo_in_clip = clip.max(0);
+            }
+            if let Some(cap) = h.ammo_clip_size {
+                st.ammo_clip_size = cap.max(1);
+            }
+            st.down_phase = h.down_phase;
+            if h.bleedout_remaining.is_finite() {
+                st.bleedout_remaining = (h.bleedout_remaining / 12.0).clamp(0.0, 1.0);
+            }
+            if let Some(ref prompt) = h.target_prompt
+                && !prompt.trim().is_empty()
+            {
+                st.use_prompt = Some(UsePromptState::new("use", prompt.clone()));
+            }
+            if let Some(ref mission) = h.mission_status
+                && !mission.trim().is_empty()
+            {
+                st.mission_tracker = Some(MissionTrackerState::new(mission.clone(), Vec::new()));
+            }
+        }
+
+        if let Some(lh) = loadout {
+            if let Some(clip) = lh.ammo_in_clip {
+                st.ammo_in_clip = clip.max(0);
+            }
+            if let Some(cap) = lh.ammo_clip_size {
+                st.ammo_clip_size = cap.max(1);
+            }
+            st.crosshair_bloom = if lh.crosshair_bloom.is_finite() {
+                lh.crosshair_bloom.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            st.weapon_title = Some(lh.title.clone());
+            st.weapon_rarity_color = Some(lh.rarity_color);
+        }
+
+        st.ammo_reserve = if let Some(total) = hud.and_then(|h| h.ammo_total) {
+            Some((total - st.ammo_in_clip).max(0))
+        } else if let Some(res) = loadout.and_then(|lh| lh.ammo_reserve) {
+            Some(res.max(0))
+        } else {
+            Some(fallback_ammo_reserve(st.weapon_family))
+        };
+
+        let phaselock = hud
+            .and_then(|h| h.phaselock.as_ref())
+            .or_else(|| loadout.map(|lh| &lh.phaselock));
+        if let Some(pl) = phaselock {
+            if pl.lifted {
+                let frac = pl
+                    .duration_seconds
+                    .filter(|d| d.is_finite())
+                    .map(|rem| (rem / crate::loadout::PHASELOCK_DURATION_SECONDS.max(0.001)).clamp(0.0, 1.0))
+                    .unwrap_or(1.0);
+                st.skill_active_remaining = Some(frac);
+                st.skill_cooldown_remaining = 1.0;
+            } else if pl.on_cooldown {
+                st.skill_active_remaining = None;
+                let max_cd = pl
+                    .cooldown_max
+                    .filter(|c| c.is_finite() && *c > 0.0)
+                    .unwrap_or(crate::loadout::PHASELOCK_COOLDOWN_SECONDS);
+                let rem = pl.cooldown_remaining.filter(|r| r.is_finite()).unwrap_or(0.0);
+                st.skill_cooldown_remaining = (rem / max_cd).clamp(0.0, 1.0);
+            } else {
+                st.skill_active_remaining = None;
+                st.skill_cooldown_remaining = 0.0;
+            }
+        }
+
+        st
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ Bl2HudDriver
@@ -661,6 +819,19 @@ impl Bl2HudDriver {
         delta_seconds: f32,
     ) -> Result<bool, MovieError> {
         let _ = player.advance(self.movie, delta_seconds)?;
+        self.sync_after_advance(player, state, delta_seconds)
+    }
+
+    /// Completes the boot sequence if needed, diff-pushes `state` into `p1.*`, and applies the Scaleform
+    /// 3D cluster turn once `HUD_3D_SETTLE_SECONDS` has elapsed (avoiding `p1.character`'s transient
+    /// boot-in flare bounds). Used by [`crate::play::ui_layer::WindowedUiLayer`] after advancing the
+    /// movie once so callbacks and timeline stepping are never duplicated.
+    pub fn sync_after_advance(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        state: &Bl2HudState,
+        delta_seconds: f32,
+    ) -> Result<bool, MovieError> {
         if !self.booted {
             self.try_boot(player)?;
         }

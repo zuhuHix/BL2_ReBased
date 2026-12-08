@@ -169,7 +169,7 @@ pub struct ShotVfxEvent {
     pub primary_pellet: bool,
 }
 
-/// Compact first-person weapon loadout + Phaselock HUD data sent over the `Send` snapshot boundary (lane G4;
+/// Compact first-person weapon loadout + Phaselock HUD data sent over the `Send` snapshot boundary (lanes G4/U4;
 /// **UNVERIFIED**).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -179,12 +179,16 @@ pub struct LoadoutHudView {
     pub title: String,
     pub manufacturer: String,
     pub weapon_type: String,
+    pub weapon_family: WeaponFamily,
     pub rarity_name: String,
     pub rarity_color: [f32; 3],
     pub ammo_in_clip: Option<i32>,
     pub ammo_clip_size: Option<i32>,
+    pub ammo_reserve: Option<i32>,
     pub reloading: bool,
+    pub crosshair_bloom: f32,
     pub phaselock_label: String,
+    pub phaselock: PhaselockHudState,
 }
 
 /// Active Phaselock status surfaced on [`HudSnapshot`] (lane H-PLAY-SYNC, UNVERIFIED in game).

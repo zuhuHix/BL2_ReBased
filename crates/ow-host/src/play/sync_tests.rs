@@ -1559,7 +1559,15 @@ fn g4_loadout_switching_firing_phaselock_and_script_directives() {
     let hud_view = last_hud.expect("loadout HUD view");
     assert_eq!(hud_view.slot_index, 3);
     assert_eq!(hud_view.slot_count, 4);
+    assert_eq!(hud_view.weapon_family, WeaponFamily::Shotgun);
     assert!(hud_view.phaselock_label.contains("ACTIVE"));
+    assert!(hud_view.phaselock.lifted, "LoadoutHudView must mirror live Phaselock active state");
+
+    // Firing widens crosshair bloom on LoadoutHudView and switching slots resets it.
+    let bl2_state = crate::hud_movie::Bl2HudState::from_play_snapshots(None, Some(&hud_view));
+    assert_eq!(bl2_state.weapon_family, WeaponFamily::Shotgun);
+    assert!(bl2_state.skill_active_remaining.is_some());
+    assert_eq!(bl2_state.skill_cooldown_remaining, 1.0);
 
     // 3. Interactive InputCollector captures Digit1..Digit4 and mouse wheel scroll through ActionBridge.
     let bridge = ActionBridge::default();
@@ -1588,4 +1596,75 @@ fn g4_loadout_switching_firing_phaselock_and_script_directives() {
         !rects.iter().any(|r| r.srgb == [70, 72, 76, 255]),
         "grey placeholder gun body must be omitted when 3D viewmodels are active"
     );
+
+    // 5. Fallback overlay is completely suppressed when BL2's real Scaleform HUD is active.
+    assert!(
+        overlay::rects_first_person_gated(1280, 720, None, None, Some(&hud_view), true, true, false, &vp).is_empty()
+    );
+}
+
+#[test]
+fn u4_play_loadout_drives_crosshair_bloom_and_windowed_ui_bl2_hud_state() {
+    use crate::loadout::{GestaltParts, LoadoutSlot, PlayLoadout, WeaponFamily};
+    use crate::play::ui_layer::WindowedUiLayer;
+    use ow_ui::movie::MovieDescriptor;
+
+    let make_slot = |title: &str, fam: WeaponFamily, clip: i32| {
+        let mut ws = WeaponStats::new(25.0, 0.1, Some(1.0), Some(4000.0));
+        ws.clip_size = Some(clip);
+        ws.initial_clip = Some(clip);
+        ws.reload_time = Some(1.0);
+        LoadoutSlot::new(title, "Vladof", fam, "Rare", 8, ws, GestaltParts::default())
+    };
+    let loadout = PlayLoadout::new(vec![
+        make_slot("Bloom Pistol", WeaponFamily::Pistol, 12),
+        make_slot("Bloom Shotgun", WeaponFamily::Shotgun, 6),
+    ]);
+    let script = parse_play_script("fire 0.15\nwait 0.25\nslot 2 0.10\n").unwrap();
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 90.0], rot_zero()),
+        None,
+        stats,
+    )
+        .with_loadout(loadout)
+        .with_play_script(script);
+
+    let mut peak_bloom = 0.0f32;
+    let mut bloom_after_wait = 1.0f32;
+    let mut bloom_after_swap = 1.0f32;
+    let mut ammo_dropped = false;
+    for _ in 0..40 {
+        let snap = sim.step(&[], FRAME_60).unwrap();
+        if let Some(lh) = &snap.loadout_hud {
+            if lh.slot_index == 0 {
+                if lh.crosshair_bloom > peak_bloom {
+                    peak_bloom = lh.crosshair_bloom;
+                }
+                if lh.ammo_in_clip.is_some_and(|c| c < 12) {
+                    ammo_dropped = true;
+                }
+                bloom_after_wait = lh.crosshair_bloom;
+            } else if lh.slot_index == 1 {
+                bloom_after_swap = lh.crosshair_bloom;
+            }
+        }
+        if snap.finished {
+            break;
+        }
+    }
+    assert!(ammo_dropped, "firing pistol must decrement ammo_in_clip on LoadoutHudView");
+    assert!(peak_bloom > 0.3, "firing must widen crosshair_bloom, got {peak_bloom}");
+    assert!(bloom_after_wait < peak_bloom, "crosshair_bloom must decay after firing");
+    assert_eq!(bloom_after_swap, 0.0, "switching weapon slots must reset crosshair_bloom");
+
+    // Pre-attach WindowedUiLayer queued with a BL2 HUD descriptor reports queued state cleanly.
+    let layer = WindowedUiLayer::with_bl2_hud_movie(
+        MovieDescriptor::new("UI_HUD/HUD.swf", b"FWS\x09\x08\x00\x00\x00".to_vec()),
+        std::collections::BTreeMap::new(),
+    );
+    assert!(layer.has_bl2_hud());
+    assert!(layer.has_active_movies());
+    assert!(!layer.is_bl2_hud_ready(), "not ready before GPU attach + movie boot");
 }

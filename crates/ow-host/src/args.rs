@@ -46,7 +46,7 @@ use std::path::PathBuf;
 pub const USAGE: &str = "usage: ow-host --game <Borderlands 2 install folder> [--window | --frames N [--time-limit S]] [--no-vsync]\n       \
                          [--map NAME [--size WxH] [--screenshot PATH]]\n       \
                          ow-host --game <Borderlands 2 install folder> --walk\n       \
-                         ow-host --game <Borderlands 2 install folder> --map NAME --play [--play-script FILE] [--weapon FILE] [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-world] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
+                         ow-host --game <Borderlands 2 install folder> --map NAME --play [--play-script FILE] [--weapon FILE] [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-ui] [--no-world] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
                          ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE] [--ui-swf FILE]... [--no-world]\n       \
                          ow-host --slice-gate [--cooked DIR | --game DIR] [--windowed [--size WxH] [--no-vsync]] [--past-errors] [--ui-swf FILE]...\n       \
                          ow-host --headless-probe";
@@ -104,6 +104,8 @@ pub enum Command {
         world_pawns: Vec<PathBuf>,
         /// Optional SWF/GFX UI movies to load into Ruffle and composite over the 3D scene (lane H-PLAY-SYNC).
         ui_swfs: Vec<PathBuf>,
+        /// Explicitly disable Ruffle UI in windowed `--play`, falling back to `overlay.rs` (lane U4).
+        no_ui: bool,
     },
     /// The script through the play simulation with no window.
     PlayHeadless {
@@ -154,6 +156,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     let mut no_world = false;
     let mut world_pawns: Vec<PathBuf> = Vec::new();
     let mut ui_swfs: Vec<PathBuf> = Vec::new();
+    let mut no_ui = false;
     let mut slice_gate = false;
     let mut cooked: Option<PathBuf> = None;
     let mut windowed = false;
@@ -255,6 +258,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             "--windowed" => windowed = set_once(windowed, "--windowed")?,
             "--past-errors" => past_errors = set_once(past_errors, "--past-errors")?,
             "--no-world" => no_world = set_once(no_world, "--no-world")?,
+            "--no-ui" => no_ui = set_once(no_ui, "--no-ui")?,
             "--play" => play = set_once(play, "--play")?,
             "--window" => window = set_once(window, "--window")?,
             "--no-vsync" => no_vsync = set_once(no_vsync, "--no-vsync")?,
@@ -277,6 +281,12 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     }
     if !ui_swfs.is_empty() && !(play || play_script.is_some() || slice_gate) {
         return Err("--ui-swf needs --play, --play-script or --slice-gate".into());
+    }
+    if no_ui && !play {
+        return Err("--no-ui needs --play".into());
+    }
+    if no_ui && !ui_swfs.is_empty() {
+        return Err("--no-ui and --ui-swf exclude each other".into());
     }
     if !slice_gate && (cooked.is_some() || windowed || past_errors) {
         return Err("--cooked, --windowed and --past-errors need --slice-gate".into());
@@ -362,6 +372,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                 world: !no_world,
                 world_pawns,
                 ui_swfs,
+                no_ui,
             });
         }
         if no_vsync || size.is_some() || screenshot.is_some() {
@@ -501,6 +512,7 @@ mod tests {
                 world: true,
                 world_pawns: Vec::new(),
                 ui_swfs: Vec::new(),
+                no_ui: false,
             })
         );
         assert_eq!(
@@ -518,6 +530,7 @@ mod tests {
                 world: true,
                 world_pawns: Vec::new(),
                 ui_swfs: Vec::new(),
+                no_ui: false,
             })
         );
         assert_eq!(
@@ -535,6 +548,7 @@ mod tests {
                 world: true,
                 world_pawns: Vec::new(),
                 ui_swfs: Vec::new(),
+                no_ui: false,
             })
         );
         assert_eq!(
@@ -592,8 +606,22 @@ mod tests {
                 world: true,
                 world_pawns: Vec::new(),
                 ui_swfs: Vec::new(),
+                no_ui: false,
             })
         );
+        assert!(matches!(
+            p(&["--game", "X", "--map", "S", "--play", "--no-ui"]),
+            Ok(Command::Play { no_ui: true, .. })
+        ));
+        for bad in [
+            &["--game", "X", "--no-ui"][..],
+            &["--game", "X", "--map", "S", "--play-script", "w.txt", "--no-ui"],
+            &["--game", "X", "--map", "S", "--play", "--no-ui", "--no-ui"],
+            &["--game", "X", "--map", "S", "--play", "--no-ui", "--ui-swf", "a.swf"],
+            &["--slice-gate", "--no-ui"],
+        ] {
+            assert!(p(bad).is_err(), "{bad:?} was accepted");
+        }
         // Lane H-WORLD: the world is on unless --no-world; --world-pawns needs --play on the world.
         assert!(matches!(
             p(&["--game", "X", "--map", "S", "--play-script", "w.txt", "--no-world"]),
