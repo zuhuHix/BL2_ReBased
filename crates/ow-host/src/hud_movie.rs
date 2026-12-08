@@ -501,7 +501,6 @@ impl Bl2HudState {
             if let Some(cap) = h.ammo_clip_size {
                 st.ammo_clip_size = cap.max(1);
             }
-            st.ammo_reserve = h.ammo_total.map(|total| (total - st.ammo_in_clip).max(0));
             st.down_phase = h.down_phase;
             st.bleedout_remaining = (h.bleedout_remaining / 12.0).clamp(0.0, 1.0);
             if let Some(ref prompt) = h.target_prompt {
@@ -542,6 +541,9 @@ impl Bl2HudState {
             }
             st.weapon_title = Some(lh.title.clone());
             st.weapon_rarity_color = Some(lh.rarity_color);
+        }
+        if let Some(total) = hud.and_then(|h| h.ammo_total) {
+            st.ammo_reserve = Some((total - st.ammo_in_clip).max(0));
         }
         st
     }
@@ -779,6 +781,8 @@ impl Bl2HudDriver {
                 self.set_text_field(player, "p1.shield.shield_disp", &text)?;
                 self.last.shield_text = Some(text);
             }
+        } else {
+            self.last.shield_text = None;
         }
 
         // 5. Weapon ammo bar, text (`<mag>&#160;/&#160;<reserve>`), ammo icon, and crosshairs.
@@ -821,6 +825,9 @@ impl Bl2HudDriver {
                 self.goto_and_stop_frame(player, Some("p1.bullets.bullet_icon"), wf.ammo_icon_frame)?;
                 self.last.weapon_ammo_icon = Some(wf.ammo_icon_frame);
             }
+        } else {
+            self.last.ammo_text = None;
+            self.last.weapon_ammo_icon = None;
         }
 
         // 6. Grenades bar & text (`"none"` when max == 0).
@@ -845,6 +852,8 @@ impl Bl2HudDriver {
                 self.set_text_field(player, "p1.grenades.grenadesDisp", &text)?;
                 self.last.grenade_text = Some(text);
             }
+        } else {
+            self.last.grenade_text = None;
         }
 
         // 7. XP bar, zero-padded level, and class-mod title.
@@ -1047,6 +1056,12 @@ impl Bl2HudDriver {
                 xs * bounds.x_min,
                 xs * bounds.x_max,
             );
+            if ![proj.x0, proj.y0, proj.sx, proj.sy].into_iter().all(f64::is_finite)
+                || proj.sx <= 0.0
+                || proj.sy <= 0.0
+            {
+                continue;
+            }
             self.set_number(player, &format!("{clip}._x"), (proj.x0 - p1x) / HUD_3D_SCALE)?;
             self.set_number(player, &format!("{clip}._y"), (proj.y0 - p1y) / HUD_3D_SCALE)?;
             self.set_number(
