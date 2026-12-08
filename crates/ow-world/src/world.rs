@@ -846,6 +846,8 @@ impl NativePack for Pack {
             // Controller.InitNavigationHandle and WillowMind.InitNavigationHandle (lane H-WORLD-TICK2,
             // NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md section 1, UNVERIFIED): keep-existing by key, Off only.
             init_nav_handle::register(vm)?;
+            // PlayerController.SetViewTarget / GetViewTarget (lane U3-SANCTUARY-VM-BRINGUP, UNVERIFIED): keep-existing, Off only.
+            view_target::register(vm)?;
         }
         Ok(())
     }
@@ -899,7 +901,18 @@ pub fn is_local_player(vm: &Vm, this: ObjRef) -> Result<bool, VmError> {
     if players.contains(&this) {
         return Ok(!is_destroyed(&vm.space, this)?);
     }
-    if object(&vm.space, this, "Player")?.is_some() {
+    if let Some(player) = object(&vm.space, this, "Player")? {
+        // Stock UE3 `IsLocalPlayerController`: when `Player` is a live `Engine.LocalPlayer` (for instance during
+        // `GameInfo.PostLogin` before `Actors::add_local_player` runs), answer `!is_destroyed(this)` (UNVERIFIED).
+        if let Some(lp_cls) = vm.space.classes.by_path("Engine.LocalPlayer")
+            && vm
+                .space
+                .heap
+                .get(player)
+                .is_ok_and(|o| !o.destroyed && vm.space.classes.is_child_of(o.class, lp_cls))
+        {
+            return Ok(!is_destroyed(&vm.space, this)?);
+        }
         return Err(NotYet::not_ported(
             "PlayerController.IsLocalPlayerController on a controller outside the world's local-player list whose \
              Player is set (the world does not model Player objects)",
@@ -1007,7 +1020,9 @@ pub mod set_base;
 pub mod all_controllers;
 pub mod init_nav_handle;
 pub mod physics;
+pub mod player_login;
 pub mod proxy_natives;
+pub mod view_target;
 pub mod weapon_hold;
 
 #[cfg(test)]

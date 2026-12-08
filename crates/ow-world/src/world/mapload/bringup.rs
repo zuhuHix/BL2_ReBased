@@ -499,6 +499,20 @@ pub fn bring_up_map_for_play(
     input: &super::game_info::GameInfoInput<'_>,
     options: BringUpOptions,
 ) -> Result<MapBringUp, VmError> {
+    let gi_opts = super::game_info::GameInfoOptions {
+        options: input.options,
+        default_game: input.default_game,
+        ..Default::default()
+    };
+    bring_up_map_for_play_with(world, &gi_opts, options)
+}
+
+/// The map route with full [`super::game_info::GameInfoOptions`] (including `map_name` and `default_server_game`).
+pub fn bring_up_map_for_play_with(
+    world: &mut World,
+    input: &super::game_info::GameInfoOptions<'_>,
+    options: BringUpOptions,
+) -> Result<MapBringUp, VmError> {
     if world.vm.parity != ParityMode::Off {
         return Err(NotYet::not_ported(
             "the map load's game info routine under ParityMode::Reference (the C++ has no map load)",
@@ -506,10 +520,10 @@ pub fn bring_up_map_for_play(
         )
         .into());
     }
-    // Write-free bring-up preflight before `spawn_game_info` can mutate the world (`NATIVE_MAPLOAD_GAPS.md` §4).
+    // Write-free bring-up preflight before `spawn_game_info_with` can mutate the world (`NATIVE_MAPLOAD_GAPS.md` §4).
     preflight_bring_up(world, options)?;
     let mark = WriteMark::now(&world.vm);
-    let game_info = super::game_info::spawn_game_info(world, input)?;
+    let game_info = super::game_info::spawn_game_info_with(world, input)?;
     let bring_up = bring_up_for_play(world, options).map_err(|e| mark.mark_all(&world.vm, e))?;
     // NATIVE_MAPLOAD_GAPS.md section 3.1: RouteMode::SkipStatic skips AddLevelNavList.
     let pending = if options.mode == RouteMode::SkipStatic { Vec::new() } else { map_route_pending() };

@@ -1138,9 +1138,21 @@ fn spawn_from(
         requested
     };
     // In Off the base precheck comes after the placement check (review r1 of #463, item 2), both before anything is
-    // made, so a template that needs both meets the placement refusal first.
+    // made, so a template that needs both meets the placement refusal first. Under the explicit opt-in
+    // `NoLevelBaseSearch` + `holds_no_geometry()` harness service (same gate as `set_physics.rs`), the level base
+    // search misses cleanly and leaves `Base = None` (Off only; UNVERIFIED).
+    let skip_no_level_base = off
+        && vm.service::<crate::world::set_physics::NoLevelBaseSearch>().is_some()
+        && vm
+            .service::<crate::placement::CollisionService>()
+            .and_then(|s| s.try_borrow().ok().map(|c| c.0.holds_no_geometry()))
+            .unwrap_or(false);
     let space = &vm.space;
-    if off && begun && (needs_base_search(space, defaults)? || (source != defaults && needs_base_search(space, source)?)) {
+    if off
+        && begun
+        && !skip_no_level_base
+        && (needs_base_search(space, defaults)? || (source != defaults && needs_base_search(space, source)?))
+    {
         return Err(collision("the base search after PostBeginPlay"));
     }
 
@@ -1339,7 +1351,13 @@ fn after_insertion(
     if is_destroyed(&vm.space, actor)? {
         return Ok(None);
     }
-    if needs_base_search(&vm.space, actor)? {
+    let skip_no_level_base = off
+        && vm.service::<crate::world::set_physics::NoLevelBaseSearch>().is_some()
+        && vm
+            .service::<crate::placement::CollisionService>()
+            .and_then(|s| s.try_borrow().ok().map(|c| c.0.holds_no_geometry()))
+            .unwrap_or(false);
+    if !skip_no_level_base && needs_base_search(&vm.space, actor)? {
         return Err(collision(
             "the base search of an actor that its begin-play events made need one",
         ));

@@ -575,6 +575,44 @@ fn reference_binds_neither() {
     }
 }
 
+#[test]
+fn set_base_coincident_turned_hard_attach_opt_in_writes_zero_pose() {
+    use crate::world::set_base::{HARD_ATTACH, enable_coincident_turned_hard_attach};
+    let mut x = fx();
+    enable_coincident_turned_hard_attach(x.vm()).unwrap();
+
+    // Coincident pose on a turned base succeeds and writes zero RelativeLocation and zero RelativeRotation.
+    let (p, maya) = (x.obj("WillowGame.PawnInteractionProxy"), x.obj("Engine.Actor"));
+    x.set(p, "bHardAttach", Value::Bool(true));
+    x.set(p, "Role", Value::Byte(AUTHORITY));
+    let mut rot = x.get(maya, "Rotation");
+    rot.struct_mut().unwrap().fields[1] = Value::Int(8192);
+    x.set(maya, "Rotation", rot.clone());
+    x.set(p, "Rotation", rot);
+    let stale_loc = x.vector([1.0, 2.0, 3.0]);
+    x.set(p, "RelativeLocation", stale_loc);
+    let mut stale_rot = x.get(p, "RelativeRotation");
+    stale_rot.struct_mut().unwrap().fields[1] = Value::Int(999);
+    x.set(p, "RelativeRotation", stale_rot);
+
+    x.base(p, Some(maya)).unwrap();
+    assert_eq!(x.get(p, "Base"), Value::Object(Some(maya)));
+    let zero_loc = x.vector([0.0, 0.0, 0.0]);
+    assert_eq!(x.get(p, "RelativeLocation"), zero_loc);
+    let rel_rot = x.get(p, "RelativeRotation");
+    assert!(rel_rot.as_struct().unwrap().fields.iter().all(|f| *f == Value::Int(0)), "{rel_rot:?}");
+
+    // Non-coincident pose on a turned base still refuses write-free with HARD_ATTACH.
+    let p2 = x.obj("WillowGame.PawnInteractionProxy");
+    x.set(p2, "bHardAttach", Value::Bool(true));
+    x.set(p2, "Role", Value::Byte(AUTHORITY));
+    let offset = x.vector([5.0, 0.0, 0.0]);
+    x.set(p2, "Location", offset);
+    let before = x.counters();
+    assert_eq!(not_yet(x.base(p2, Some(maya))), (Missing::NotRead, HARD_ATTACH.to_string()));
+    assert_eq!(x.counters(), before);
+}
+
 /// A collision service with level geometry (it answers clear, but does not claim to hold none).
 struct WithGeometry;
 

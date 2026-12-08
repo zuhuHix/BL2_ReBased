@@ -1051,7 +1051,6 @@ fn search_base(vm: &Vm, actor: ObjRef) -> Result<BaseSearchResult, VmError> {
             }
         }
         for part in parts {
-            resident(vm, part)?;
             match crate::trace_filter::part_class(space, space.heap.get(part)?.class, primitive) {
                 crate::trace_filter::PartClass::Primitive => {}
                 crate::trace_filter::PartClass::Other => continue,
@@ -1066,6 +1065,7 @@ fn search_base(vm: &Vm, actor: ObjRef) -> Result<BaseSearchResult, VmError> {
                     .into());
                 }
             }
+            resident(vm, part)?;
             // In the walkers' order (NATIVE_FLOOR_TRACE_FLAGS.md section 3): the owner, the skip flag, the extent
             // flag, the per-component test, the bounds, the Owner chains; only rejecting.
             // A primitive with no owner is passed over (the walkers' first step; review of #816, item 3): a component
