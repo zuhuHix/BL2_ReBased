@@ -16,7 +16,7 @@ Strictly owned files touched:
 - `crates/ow-host/src/material.rs`, `crates/ow-host/src/material/tests.rs`
 - `crates/ow-host/src/anim/gpu.rs`, `crates/ow-host/src/anim/gpu/tests.rs`
 - `crates/ow-host/src/render.rs`, `crates/ow-host/src/render/tests.rs`
-- `docs/decisions/2026-12/2026-12-08-NNN-master-gun-shader-and-ink-outlines.md` (this record)
+- `docs/decisions/2026-12/2026-12-08-05-master-gun-shader-and-ink-outlines.md` (this record)
 
 No edits were made to `Cargo.toml`, `Cargo.lock`, `THIRD_PARTY.md`, `LICENSE`, `ROADMAP.md`, `crates/ow-container/`,
 `crates/ow-package/`, `src/`, `crates/ow-assets/`, `crates/ow-host/src/viewmodel*`, or `crates/ow-host/src/play*`.
