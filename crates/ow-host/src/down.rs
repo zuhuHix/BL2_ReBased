@@ -733,7 +733,7 @@ fn read_int_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<(Pr
     }
 }
 
-fn read_int_or_byte_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<(PropId, PropKind, i32)>, VmError> {
+fn read_numeric_count_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<(PropId, PropKind, i32)>, VmError> {
     let space = &vm.space;
     let class = space.heap.get(o)?.class;
     let Some(p) = space.prop(class, name) else {
@@ -741,14 +741,32 @@ fn read_int_or_byte_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Op
     };
     let cls = class_path(space, o);
     let kind = match space.classes.decl(p) {
-        Some(d) if d.array_dim == 1 && matches!(d.kind, PropKind::Int | PropKind::Byte { .. }) => d.kind.clone(),
+        Some(d)
+            if d.array_dim == 1
+                && matches!(
+                    d.kind,
+                    PropKind::Int
+                        | PropKind::IntAttribute
+                        | PropKind::Byte { .. }
+                        | PropKind::ByteAttribute { .. }
+                        | PropKind::Float
+                        | PropKind::FloatAttribute
+                ) =>
+        {
+            d.kind.clone()
+        }
         Some(d) if d.array_dim != 1 => {
             return Err(bad(
                 what,
                 format!("{cls}.{name} is a static array of {} (expected scalar)", d.array_dim),
             ));
         }
-        _ => return Err(bad(what, format!("{cls}.{name} is not declared as an int or byte"))),
+        _ => {
+            return Err(bad(
+                what,
+                format!("{cls}.{name} is not declared as an int, byte, or float"),
+            ));
+        }
     };
     if vm.parity == ParityMode::Off && vm.defs.is_skipped_or_inherited(space, o, p) {
         return Err(NotYet::not_read(
@@ -758,9 +776,24 @@ fn read_int_or_byte_opt(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Op
         .into());
     }
     let v = match space.read(o, PropAddr::scalar(p))? {
-        Value::Int(i) if matches!(kind, PropKind::Int) => *i,
-        Value::Byte(b) if matches!(kind, PropKind::Byte { .. }) => i32::from(*b),
-        other => return Err(bad(what, format!("{name} holds {}, not an int/byte", other.kind_name()))),
+        Value::Int(i) if matches!(kind, PropKind::Int | PropKind::IntAttribute) => *i,
+        Value::Byte(b) if matches!(kind, PropKind::Byte { .. } | PropKind::ByteAttribute { .. }) => i32::from(*b),
+        Value::Float(f) if matches!(kind, PropKind::Float | PropKind::FloatAttribute) => {
+            if !f.is_finite() {
+                return Err(bad(what, format!("{name} is not finite ({f})")));
+            }
+            let rounded = f64::from(*f).round();
+            if rounded < f64::from(i32::MIN) || rounded > f64::from(i32::MAX) {
+                return Err(bad(what, format!("{name} float value {f} is out of i32 range")));
+            }
+            rounded as i32
+        }
+        other => {
+            return Err(bad(
+                what,
+                format!("{name} holds {}, not an int/byte/float", other.kind_name()),
+            ));
+        }
     };
     Ok(Some((p, kind, v)))
 }
@@ -1529,7 +1562,7 @@ impl DownController {
         let bleedout_elapsed =
             read_finite_float_opt(vm, pawn, "flInjuredTargetedTime", WHAT)?.map_or(0.0, |(_, f)| f);
         let num_successive_injuries =
-            read_int_or_byte_opt(vm, pawn, "NumSuccessiveInjuries", WHAT)?.map_or(0, |(_, _, n)| n);
+            read_numeric_count_opt(vm, pawn, "NumSuccessiveInjuries", WHAT)?.map_or(0, |(_, _, n)| n);
         let dead_camera_active =
             read_bool_opt(vm, pawn, "bInjuredDeadCameraActive", WHAT)?.is_some_and(|(_, b)| b);
 
@@ -2056,9 +2089,10 @@ fn preflight_station_respawn(
     let opt_injured_state = read_byte_opt(vm, pawn, "InjuredState", what)?.map(|(p, _)| p);
     let opt_injured_dead_state = read_byte_opt(vm, pawn, "InjuredDeadState", what)?.map(|(p, _)| p);
     let opt_second_wind_reason = read_byte_opt(vm, pawn, "SecondWindReason", what)?.map(|(p, _)| p);
-    let opt_successive = read_int_or_byte_opt(vm, pawn, "NumSuccessiveInjuries", what)?.map(|(p, kind, _)| {
+    let opt_successive = read_numeric_count_opt(vm, pawn, "NumSuccessiveInjuries", what)?.map(|(p, kind, _)| {
         let zero = match kind {
-            PropKind::Byte { .. } => Value::Byte(0),
+            PropKind::Byte { .. } | PropKind::ByteAttribute { .. } => Value::Byte(0),
+            PropKind::Float | PropKind::FloatAttribute => Value::Float(0.0),
             _ => Value::Int(0),
         };
         (p, zero)

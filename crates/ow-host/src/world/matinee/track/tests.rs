@@ -197,3 +197,380 @@ fn visibility_toggle_color_and_director_track_rules() {
     assert_eq!(dir.cut_at_time(0.6, "DirGroup"), ("CamA".into(), 0.25));
     assert_eq!(dir.cut_at_time(2.0, "DirGroup"), ("CamB".into(), 0.0));
 }
+
+#[test]
+fn matinee_attached_actor_propagation_in_off_and_strict_refusal_in_reference() {
+    use std::rc::Rc;
+
+    use ow_attr::registry::AttributeSystem;
+    use ow_core::{Missing, ParityMode};
+    use ow_defs::DefStore;
+    use ow_object::heap::{ObjectSpace, Origin};
+    use ow_object::ids::{ClassId, ObjRef, PropAddr, StructId};
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_object::value::Value;
+    use ow_vm::api::Vm;
+    use ow_vm::error::VmError;
+
+    use crate::world::matinee::{Input, MatineeRuntime, Start};
+    use crate::world::transform;
+
+    struct Ids {
+        vec_ty: StructId,
+        rot_ty: StructId,
+        interp_pt_ty: StructId,
+        interp_curve_ty: StructId,
+        var_link_ty: StructId,
+        actor_cls: ClassId,
+        skel_comp_cls: ClassId,
+        op_cls: ClassId,
+        data_cls: ClassId,
+        group_cls: ClassId,
+        move_track_cls: ClassId,
+        var_obj_cls: ClassId,
+    }
+
+    let add_struct = |space: &mut ObjectSpace, path: &str, fields: &[(&str, PropKind)]| {
+        let decls = fields.iter().map(|(n, k)| PropertyDecl::new(space.names.intern(n), k.clone())).collect();
+        space.classes.define_struct(path, None, decls).unwrap()
+    };
+    let add_class = |space: &mut ObjectSpace, path: &str, sup: Option<ClassId>, fields: &[(&str, PropKind)]| {
+        let decls = fields.iter().map(|(n, k)| PropertyDecl::new(space.names.intern(n), k.clone())).collect();
+        space.classes.define(path, sup, decls).unwrap()
+    };
+
+    let build_vm = |parity: ParityMode| -> (Vm, Ids) {
+        let mut space = ObjectSpace::new();
+        let obj_cls = add_class(&mut space, "Core.Object", None, &[]);
+        let any_obj = PropKind::Object { class: obj_cls };
+        let vec_ty = add_struct(
+            &mut space,
+            "Core.Object.Vector",
+            &[("X", PropKind::Float), ("Y", PropKind::Float), ("Z", PropKind::Float)],
+        );
+        let rot_ty = add_struct(
+            &mut space,
+            "Core.Object.Rotator",
+            &[("Pitch", PropKind::Int), ("Yaw", PropKind::Int), ("Roll", PropKind::Int)],
+        );
+        let interp_mode_enum = space
+            .classes
+            .define_enum(
+                "Core.Object.EInterpCurveMode",
+                vec![
+                    space.names.intern("CIM_Linear"),
+                    space.names.intern("CIM_CurveAuto"),
+                    space.names.intern("CIM_Constant"),
+                ],
+            )
+            .unwrap();
+        let move_frame_enum = space
+            .classes
+            .define_enum(
+                "Engine.InterpTrackMove.EInterpTrackMoveFrame",
+                vec![space.names.intern("IMF_World"), space.names.intern("IMF_RelativeToInitial")],
+            )
+            .unwrap();
+        let rot_mode_enum = space
+            .classes
+            .define_enum(
+                "Engine.InterpTrackMove.EInterpTrackMoveRotMode",
+                vec![
+                    space.names.intern("IMR_Keyframed"),
+                    space.names.intern("IMR_LookAtGroup"),
+                    space.names.intern("IMR_Ignore"),
+                ],
+            )
+            .unwrap();
+        let interp_pt_ty = add_struct(
+            &mut space,
+            "Core.Object.InterpCurvePointVector",
+            &[
+                ("InVal", PropKind::Float),
+                ("OutVal", PropKind::Struct(vec_ty)),
+                ("ArriveTangent", PropKind::Struct(vec_ty)),
+                ("LeaveTangent", PropKind::Struct(vec_ty)),
+                ("InterpMode", PropKind::Byte { enum_: Some(interp_mode_enum) }),
+            ],
+        );
+        let interp_curve_ty = add_struct(
+            &mut space,
+            "Core.Object.InterpCurveVector",
+            &[("Points", PropKind::Array(Box::new(PropKind::Struct(interp_pt_ty))))],
+        );
+        let var_link_ty = add_struct(
+            &mut space,
+            "Engine.SequenceOp.SeqVarLink",
+            &[
+                ("LinkDesc", PropKind::Str),
+                ("LinkedVariables", PropKind::Array(Box::new(any_obj.clone()))),
+            ],
+        );
+        let skel_comp_cls = add_class(&mut space, "Engine.SkeletalMeshComponent", Some(obj_cls), &[]);
+        let actor_cls = add_class(
+            &mut space,
+            "Engine.Actor",
+            Some(obj_cls),
+            &[
+                ("Location", PropKind::Struct(vec_ty)),
+                ("Rotation", PropKind::Struct(rot_ty)),
+                ("RelativeLocation", PropKind::Struct(vec_ty)),
+                ("RelativeRotation", PropKind::Struct(rot_ty)),
+                ("bDeleteMe", PropKind::Bool),
+                ("bIgnoreBaseRotation", PropKind::Bool),
+                ("Base", any_obj.clone()),
+                ("BaseSkelComponent", PropKind::Object { class: skel_comp_cls }),
+                ("Attached", PropKind::Array(Box::new(any_obj.clone()))),
+            ],
+        );
+        let op_cls = add_class(
+            &mut space,
+            "Engine.SeqAct_Interp",
+            Some(obj_cls),
+            &[
+                ("VariableLinks", PropKind::Array(Box::new(PropKind::Struct(var_link_ty)))),
+                ("Position", PropKind::Float),
+                ("PlayRate", PropKind::Float),
+                ("bIsPlaying", PropKind::Bool),
+                ("bPaused", PropKind::Bool),
+                ("bReversePlayback", PropKind::Bool),
+            ],
+        );
+        let data_cls = add_class(
+            &mut space,
+            "Engine.InterpData",
+            Some(obj_cls),
+            &[
+                ("InterpLength", PropKind::Float),
+                ("InterpGroups", PropKind::Array(Box::new(any_obj.clone()))),
+            ],
+        );
+        let group_cls = add_class(
+            &mut space,
+            "Engine.InterpGroup",
+            Some(obj_cls),
+            &[
+                ("GroupName", PropKind::Name),
+                ("InterpTracks", PropKind::Array(Box::new(any_obj.clone()))),
+            ],
+        );
+        let move_track_cls = add_class(
+            &mut space,
+            "Engine.InterpTrackMove",
+            Some(obj_cls),
+            &[
+                ("PosTrack", PropKind::Struct(interp_curve_ty)),
+                ("EulerTrack", PropKind::Struct(interp_curve_ty)),
+                ("MoveFrame", PropKind::Byte { enum_: Some(move_frame_enum) }),
+                ("RotMode", PropKind::Byte { enum_: Some(rot_mode_enum) }),
+            ],
+        );
+        let var_obj_cls = add_class(
+            &mut space,
+            "Engine.SeqVar_Object",
+            Some(obj_cls),
+            &[("ObjValue", any_obj)],
+        );
+        let sys = Rc::new(AttributeSystem::standard().unwrap());
+        let vm = Vm::new(space, DefStore::new_empty(), sys, parity);
+        let ids = Ids {
+            vec_ty,
+            rot_ty,
+            interp_pt_ty,
+            interp_curve_ty,
+            var_link_ty,
+            actor_cls,
+            skel_comp_cls,
+            op_cls,
+            data_cls,
+            group_cls,
+            move_track_cls,
+            var_obj_cls,
+        };
+        (vm, ids)
+    };
+
+    let vec_v = |ty: StructId, xyz: [f32; 3]| {
+        Value::structure(ty, vec![Value::Float(xyz[0]), Value::Float(xyz[1]), Value::Float(xyz[2])])
+    };
+    let rot_v = |ty: StructId, r: Rotator| {
+        Value::structure(ty, vec![Value::Int(r.pitch), Value::Int(r.yaw), Value::Int(r.roll)])
+    };
+    let write = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| {
+        let cls = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    let make_curve = |ids: &Ids, keys: &[(f32, [f32; 3])]| {
+        let pts: Vec<Value> = keys
+            .iter()
+            .map(|&(t, v)| {
+                Value::structure(
+                    ids.interp_pt_ty,
+                    vec![
+                        Value::Float(t),
+                        vec_v(ids.vec_ty, v),
+                        vec_v(ids.vec_ty, [0.0; 3]),
+                        vec_v(ids.vec_ty, [0.0; 3]),
+                        Value::Byte(0), // CIM_Linear
+                    ],
+                )
+            })
+            .collect();
+        Value::structure(ids.interp_curve_ty, vec![Value::array(pts)])
+    };
+    let setup_op = |vm: &mut Vm, ids: &Ids, base_actor: ObjRef| -> ObjRef {
+        let track = vm.space.alloc(ids.move_track_cls, "Move_0", None, Origin::Runtime).unwrap();
+        // Move base from (0,0,0) yaw 0 -> (100,0,0) yaw 90 deg over [0, 1].
+        write(vm, track, "PosTrack", make_curve(ids, &[(0.0, [0.0; 3]), (1.0, [100.0, 0.0, 0.0])]));
+        write(vm, track, "EulerTrack", make_curve(ids, &[(0.0, [0.0; 3]), (1.0, [0.0, 0.0, 90.0])]));
+        write(vm, track, "MoveFrame", Value::Byte(0)); // IMF_World
+        write(vm, track, "RotMode", Value::Byte(0)); // IMR_Keyframed
+
+        let group = vm.space.alloc(ids.group_cls, "Group_0", None, Origin::Runtime).unwrap();
+        let gname = vm.space.names.intern("Lift");
+        write(vm, group, "GroupName", Value::Name(gname));
+        write(vm, group, "InterpTracks", Value::array(vec![Value::Object(Some(track))]));
+
+        let data = vm.space.alloc(ids.data_cls, "Data_0", None, Origin::Runtime).unwrap();
+        write(vm, data, "InterpLength", Value::Float(1.0));
+        write(vm, data, "InterpGroups", Value::array(vec![Value::Object(Some(group))]));
+
+        let var_obj = vm.space.alloc(ids.var_obj_cls, "Var_0", None, Origin::Runtime).unwrap();
+        write(vm, var_obj, "ObjValue", Value::Object(Some(base_actor)));
+
+        let op = vm.space.alloc(ids.op_cls, "Op_0", None, Origin::Runtime).unwrap();
+        write(vm, op, "PlayRate", Value::Float(1.0));
+        let data_link = Value::structure(
+            ids.var_link_ty,
+            vec![Value::Str(Rc::from("Data")), Value::array(vec![Value::Object(Some(data))])],
+        );
+        let actor_link = Value::structure(
+            ids.var_link_ty,
+            vec![Value::Str(Rc::from("Lift")), Value::array(vec![Value::Object(Some(var_obj))])],
+        );
+        write(vm, op, "VariableLinks", Value::array(vec![data_link, actor_link]));
+        op
+    };
+
+    // 1. ParityMode::Off propagates rigid base-relative transforms through multi-level Attached hierarchy,
+    //    honors bIgnoreBaseRotation, skips destroyed/bDeleteMe/skeletal children, and handles cycles safely.
+    {
+        let (mut vm, ids) = build_vm(ParityMode::Off);
+        let base = vm.space.alloc(ids.actor_cls, "Base", None, Origin::Runtime).unwrap();
+        let child = vm.space.alloc(ids.actor_cls, "Child", None, Origin::Runtime).unwrap();
+        let grand = vm.space.alloc(ids.actor_cls, "Grand", None, Origin::Runtime).unwrap();
+        let ign_rot = vm.space.alloc(ids.actor_cls, "IgnoreRot", None, Origin::Runtime).unwrap();
+        let skel_child = vm.space.alloc(ids.actor_cls, "SkelChild", None, Origin::Runtime).unwrap();
+        let skel_comp = vm.space.alloc(ids.skel_comp_cls, "SkelComp", None, Origin::Runtime).unwrap();
+        let deleting = vm.space.alloc(ids.actor_cls, "Deleting", None, Origin::Runtime).unwrap();
+        let destroyed = vm.space.alloc(ids.actor_cls, "Destroyed", None, Origin::Runtime).unwrap();
+        vm.space.heap.destroy(destroyed).unwrap();
+
+        write(&mut vm, child, "RelativeLocation", vec_v(ids.vec_ty, [10.0, 0.0, 0.0]));
+        write(&mut vm, child, "RelativeRotation", rot_v(ids.rot_ty, Rotator::new(0, 0, 0)));
+
+        write(&mut vm, grand, "RelativeLocation", vec_v(ids.vec_ty, [0.0, 5.0, 0.0]));
+        write(&mut vm, grand, "RelativeRotation", rot_v(ids.rot_ty, Rotator::new(0, 0, 0)));
+
+        write(&mut vm, ign_rot, "RelativeLocation", vec_v(ids.vec_ty, [0.0, 20.0, 0.0]));
+        write(&mut vm, ign_rot, "Rotation", rot_v(ids.rot_ty, Rotator::new(0, 4096, 0)));
+        write(&mut vm, ign_rot, "bIgnoreBaseRotation", Value::Bool(true));
+
+        write(&mut vm, skel_child, "Location", vec_v(ids.vec_ty, [7.0, 8.0, 9.0]));
+        write(&mut vm, skel_child, "BaseSkelComponent", Value::Object(Some(skel_comp)));
+
+        write(&mut vm, deleting, "Location", vec_v(ids.vec_ty, [1.0, 2.0, 3.0]));
+        write(&mut vm, deleting, "bDeleteMe", Value::Bool(true));
+
+        // Include a back-edge cycle (`child.Attached` contains `base`) to verify cycle safety.
+        write(
+            &mut vm,
+            child,
+            "Attached",
+            Value::array(vec![Value::Object(Some(grand)), Value::Object(Some(base))]),
+        );
+        write(
+            &mut vm,
+            base,
+            "Attached",
+            Value::array(vec![
+                Value::Object(Some(child)),
+                Value::Object(Some(ign_rot)),
+                Value::Object(Some(skel_child)),
+                Value::Object(Some(deleting)),
+                Value::Object(Some(destroyed)),
+                Value::Object(None),
+            ]),
+        );
+
+        let op = setup_op(&mut vm, &ids, base);
+        let mut rt = MatineeRuntime::default();
+        rt.register_op(op, Start::AtLoad(vec!["Engine.SeqEvent_LevelLoaded".into()]), 0);
+        rt.tick(&mut vm, 1.0).unwrap();
+
+        // At t=1.0: Base is at (100, 0, 0) yaw +90 deg (+16384): X-axis maps to +Y, Y-axis maps to -X.
+        let (base_loc, base_rot) = transform(&vm.space, base).unwrap();
+        assert!((base_loc[0] - 100.0).abs() < 1e-3 && base_loc[1].abs() < 1e-3 && base_loc[2].abs() < 1e-3, "{base_loc:?}");
+        assert_eq!(base_rot.yaw, 16384);
+
+        // Child at relative (10, 0, 0) rotated +90 deg around Z -> (100, 10, 0), yaw 16384.
+        let (child_loc, child_rot) = transform(&vm.space, child).unwrap();
+        assert!(
+            (child_loc[0] - 100.0).abs() < 1e-2 && (child_loc[1] - 10.0).abs() < 1e-2 && child_loc[2].abs() < 1e-2,
+            "child_loc={child_loc:?}"
+        );
+        assert!((child_rot.yaw - 16384).abs() <= 2, "child_rot={child_rot:?}");
+
+        // Grandchild at relative (0, 5, 0) on Child -> (-5, 0, 0) offset from (100, 10, 0) -> (95, 10, 0).
+        let (grand_loc, grand_rot) = transform(&vm.space, grand).unwrap();
+        assert!(
+            (grand_loc[0] - 95.0).abs() < 1e-2 && (grand_loc[1] - 10.0).abs() < 1e-2 && grand_loc[2].abs() < 1e-2,
+            "grand_loc={grand_loc:?}"
+        );
+        assert!((grand_rot.yaw - 16384).abs() <= 2, "grand_rot={grand_rot:?}");
+
+        // IgnoreRot at relative (0, 20, 0) -> (80, 0, 0), keeping its own yaw 4096.
+        let (ign_loc, ign_rot_after) = transform(&vm.space, ign_rot).unwrap();
+        assert!(
+            (ign_loc[0] - 80.0).abs() < 1e-2 && ign_loc[1].abs() < 1e-2 && ign_loc[2].abs() < 1e-2,
+            "ign_loc={ign_loc:?}"
+        );
+        assert_eq!(ign_rot_after.yaw, 4096);
+
+        // SkelChild and Deleting skipped untouched.
+        assert_eq!(transform(&vm.space, skel_child).unwrap().0, [7.0, 8.0, 9.0]);
+        assert_eq!(transform(&vm.space, deleting).unwrap().0, [1.0, 2.0, 3.0]);
+    }
+
+    // 2. ParityMode::Reference strictly refuses MatineeRuntime::activate/tick and check_no_attached_actors write-free.
+    {
+        let (mut vm, ids) = build_vm(ParityMode::Reference);
+        let base = vm.space.alloc(ids.actor_cls, "BaseRef", None, Origin::Runtime).unwrap();
+        let child = vm.space.alloc(ids.actor_cls, "ChildRef", None, Origin::Runtime).unwrap();
+        write(&mut vm, base, "Attached", Value::array(vec![Value::Object(Some(child))]));
+        let op = setup_op(&mut vm, &ids, base);
+        let writes_before = vm.space.heap.committed_writes();
+
+        let mut rt = MatineeRuntime::default();
+        rt.register_op(op, Start::AtLoad(vec!["Engine.SeqEvent_LevelLoaded".into()]), 0);
+        let err = rt.activate(&mut vm, op, Input::Play).unwrap_err();
+        assert!(matches!(err, VmError::NotYet(ref ny) if matches!(ny.missing, Missing::NotPorted)));
+        assert_eq!(vm.space.heap.committed_writes(), writes_before);
+
+        let err2 = rt.tick(&mut vm, 0.5).unwrap_err();
+        assert!(matches!(err2, VmError::NotYet(ref ny) if matches!(ny.missing, Missing::NotPorted)));
+        assert_eq!(vm.space.heap.committed_writes(), writes_before);
+
+        // Direct attached-update planner in Reference refuses strictly with NotRead on Actor.Attached.
+        let ref_plan_err = super::super::plan_attached_updates(&vm, base, [0.0; 3], Rotator::default())
+            .err()
+            .expect("Reference plan_attached_updates must refuse");
+        let VmError::NotYet(ny) = ref_plan_err else {
+            panic!("expected NotYet::not_read in Reference, got {ref_plan_err:?}");
+        };
+        assert!(matches!(ny.missing, Missing::NotRead), "{ny}");
+        assert!(ny.what.contains("Actor.Attached"), "{ny}");
+        assert_eq!(vm.space.heap.committed_writes(), writes_before);
+    }
+}
