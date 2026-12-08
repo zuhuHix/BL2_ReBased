@@ -1234,3 +1234,79 @@ fn draw_plan_records_dynamic_placement_instance_slots_and_normal_matrix_matches(
     assert_eq!(inst.world, affine.to_engine());
     assert_eq!(normal_matrix_from_cols(&inst.world.cols), normal_matrix(&affine));
 }
+
+#[test]
+fn draw_plan_build_lit_excluding_filters_levels_case_insensitively() {
+    let mut s = scene();
+    s.levels.push(crate::scene::SceneLevel {
+        name: "Test_P".into(),
+        package: 0,
+    });
+    s.levels.push(crate::scene::SceneLevel {
+        name: "Test_Outer".into(),
+        package: 1,
+    });
+    let outer_key = ExportKey { level: 1, export: 1 };
+    let mut outer_placement = placement("Meshes.A", attached([500.0, 600.0, 700.0], [1.0; 3]), false, Vec::new());
+    outer_placement.owner_class = "Engine.InterpActor".into();
+    s.placements.insert(outer_key, outer_placement);
+
+    let full = DrawPlan::build_lit(&s, None, None);
+    let filtered = DrawPlan::build_lit_excluding(&s, None, None, &["test_outer".into()]);
+
+    assert_eq!(full.stats.excluded_level, 0);
+    assert_eq!(filtered.stats.excluded_level, 1);
+    assert_eq!(filtered.stats.drawn + 1, full.stats.drawn);
+    assert!(full.dynamic_placements.contains_key(&outer_key));
+    assert!(!filtered.dynamic_placements.contains_key(&outer_key));
+}
+
+#[test]
+#[ignore]
+fn sanctuary_landed_draw_plan_excludes_sanctuary_outer_takeoff_meshes() {
+    use std::path::Path;
+    use ow_core::{PackageName, ParityMode};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+
+    let cooked = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole");
+    let mut defs = DefStore::open(cooked.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let mut space = ObjectSpace::new();
+    let assets = SceneAssets::new(cooked.to_path_buf());
+    let name = PackageName::parse("Sanctuary_P").unwrap();
+    let scene = Scene::load_at(&mut defs, &mut space, &assets, &name, None).unwrap();
+
+    let excluded = crate::movement::sanctuary::landed_excluded_levels("Sanctuary_P");
+    let plan_all = DrawPlan::build_lit(&scene, None, None);
+    let plan_landed = DrawPlan::build_lit_excluding(&scene, None, None, &excluded);
+
+    println!(
+        "Sanctuary DrawPlan: all drawn={}, landed drawn={}, excluded_level={}",
+        plan_all.stats.drawn, plan_landed.stats.drawn, plan_landed.stats.excluded_level
+    );
+    assert_eq!(plan_landed.stats.excluded_level, 29);
+    assert!(plan_landed.stats.drawn < plan_all.stats.drawn);
+
+    // None of Sanctuary_Outer's airborne/takeoff meshes may appear in the landed DrawPlan.
+    for forbidden in [
+        "Prop_Skybox.Meshes.SanctuarySky",
+        "FX_ENV_Sanctuary.Meshes.SanctuarySkybox_Antenna1",
+        "FX_ENV_Sanctuary.Meshes.SanctuarySkybox_Antenna2",
+        "FX_ENV_Sanctuary.Meshes.Sanc_Building01_Skybox",
+        "FX_ENV_Sanctuary.Meshes.Sanc_Building01_Roof_Skybox",
+    ] {
+        assert!(
+            !plan_landed.meshes.iter().any(|m| m.path.eq_ignore_ascii_case(forbidden)),
+            "forbidden takeoff mesh {forbidden} leaked into landed Sanctuary DrawPlan"
+        );
+    }
+    // Verify no Sanctuary_Outer ExportKey appears in dynamic_placements.
+    for key in plan_landed.dynamic_placements.keys() {
+        let lvl = &scene.levels[key.level as usize].name;
+        assert!(
+            !lvl.eq_ignore_ascii_case("Sanctuary_Outer"),
+            "Sanctuary_Outer dynamic placement leaked into landed DrawPlan"
+        );
+    }
+}

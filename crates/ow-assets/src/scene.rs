@@ -614,6 +614,16 @@ impl Scene {
     ///
     /// **Status: UNVERIFIED** in the running game (all terrain visual/blending/hole rules remain host approximations).
     pub fn decode_terrains(&self, defs: &DefStore) -> DecodedTerrains {
+        self.decode_terrains_excluding(defs, &[])
+    }
+
+    /// [`Scene::decode_terrains`], skipping any terrain actor owned by a level listed in `excluded_levels` (matched
+    /// ASCII case-insensitively).
+    pub fn decode_terrains_excluding(
+        &self,
+        defs: &DefStore,
+        excluded_levels: &[String],
+    ) -> DecodedTerrains {
         let mut out = DecodedTerrains::default();
         if self.terrains.is_empty() {
             return out;
@@ -642,6 +652,12 @@ impl Scene {
             let Some(level) = self.levels.get(key.level as usize) else {
                 continue;
             };
+            if excluded_levels
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(&level.name))
+            {
+                continue;
+            }
             let pkg = packages.get(level.package);
             let decoded = match crate::terrain::decode_terrain(pkg, key.export) {
                 Ok(t) => t,
@@ -710,7 +726,10 @@ impl Scene {
                 crate::terrain::build_terrain_mesh(Some(pkg), &decoded, &layers, None)
             };
             match mesh_result {
-                Ok(mesh) => out.meshes.push(mesh),
+                Ok(mesh) => {
+                    out.meshes.push(mesh);
+                    out.mesh_levels.push(level.name.clone());
+                }
                 Err(e) => out
                     .errors
                     .push(format!("{}:{} mesh: {e}", level.name, actor.path)),
@@ -733,6 +752,17 @@ impl Scene {
         defs: &DefStore,
         options: &crate::bsp::BspBatchOptions,
     ) -> DecodedBsp {
+        self.decode_bsp_batches_excluding(defs, options, &[])
+    }
+
+    /// [`Scene::decode_bsp_batches`], skipping any level listed in `excluded_levels` (matched ASCII
+    /// case-insensitively).
+    pub fn decode_bsp_batches_excluding(
+        &self,
+        defs: &DefStore,
+        options: &crate::bsp::BspBatchOptions,
+        excluded_levels: &[String],
+    ) -> DecodedBsp {
         let mut out = DecodedBsp::default();
         if self.models.is_empty() {
             return out;
@@ -742,6 +772,12 @@ impl Scene {
             let Some(level) = self.levels.get(level_key as usize) else {
                 continue;
             };
+            if excluded_levels
+                .iter()
+                .any(|ex| ex.eq_ignore_ascii_case(&level.name))
+            {
+                continue;
+            }
             let pkg = packages.get(level.package);
             let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
             for export in 1..=count {
@@ -877,6 +913,8 @@ pub struct SceneSummary {
 #[derive(Debug, Clone, Default)]
 pub struct DecodedTerrains {
     pub meshes: Vec<crate::terrain::TerrainMesh>,
+    /// Owning level package name for each entry of [`Self::meshes`], in the same order.
+    pub mesh_levels: Vec<String>,
     pub errors: Vec<String>,
 }
 

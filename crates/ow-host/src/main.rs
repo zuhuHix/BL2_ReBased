@@ -221,17 +221,22 @@ fn scene_window(
         }
     };
     let loaded = started.elapsed();
-    // Lane H8/V4: the materials' and lights' reads, terrain and BSP decodes, then the draw plan.
+    // Lane H8/V4/F1: the materials' and lights' reads, landed sublevel exclusions, terrain and BSP decodes, then the draw plan.
+    let excluded_levels = ow_host::movement::sanctuary::landed_excluded_levels(map);
     let mut library = MaterialLibrary::read(&mut defs, &mut space, &scene);
     let lights = SceneLights::read(&mut defs, &mut space, &scene);
     let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
-    let mut terrains = scene.decode_terrains(&defs);
+    let mut terrains = scene.decode_terrains_excluding(&defs, &excluded_levels);
     library.prepare_terrain_textures(&mut defs, &mut space, &scene, &mut terrains.meshes);
-    let bsp = scene.decode_bsp_batches(&defs, &ow_assets::bsp::BspBatchOptions::default());
+    let bsp = scene.decode_bsp_batches_excluding(
+        &defs,
+        &ow_assets::bsp::BspBatchOptions::default(),
+        &excluded_levels,
+    );
     let bsp_materials = library.prepare_bsp_materials(&mut defs, &mut space, &scene, &bsp.batches);
     let materials_read = started.elapsed();
     let before = DrawPlan::build(&scene).stats;
-    let plan = DrawPlan::build_lit(&scene, Some(&library), Some(&baked));
+    let plan = DrawPlan::build_lit_excluding(&scene, Some(&library), Some(&baked), &excluded_levels);
     let planned = started.elapsed();
     let s = plan.stats;
     println!(
@@ -313,10 +318,11 @@ fn scene_window(
     );
     println!("scene {map}: {} levels, {} placements, loaded in {} ms", scene.levels.len(), s.placements, millis(loaded));
     println!(
-        "draw plan in {} ms: {} drawn, {} hidden, {} without a decoded mesh, {} refused transforms, {} mirrored",
+        "draw plan in {} ms: {} drawn, {} hidden, {} excluded-level, {} without a decoded mesh, {} refused transforms, {} mirrored",
         millis(planned - materials_read),
         s.drawn,
         s.hidden,
+        s.excluded_level,
         s.no_mesh,
         s.bad_transform,
         s.mirrored
@@ -520,7 +526,7 @@ fn play(
             return ExitCode::from(1);
         }
     };
-    let loaded = match sanctuary::load_at(&install.cooked, &map, map_file.as_deref()) {
+    let loaded = match sanctuary::load_for_play_at(&install.cooked, &map, map_file.as_deref()) {
         Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("ow-host: loading {map}: {e}");
@@ -644,13 +650,8 @@ fn play(
         };
         (None, ow_host::weapon::Gun::new(stats), weapon_override)
     };
-    // Each brush's placement, by `Brush::source` (the placement's ordinal), for the shot log.
-    let labels: Vec<String> = loaded
-        .scene
-        .placements
-        .values()
-        .map(|p| format!("{} ({})", p.path, p.mesh))
-        .collect();
+    // Each brush's placement (plus BSP/terrain sources), by `Brush::source`, for the shot log.
+    let labels: Vec<String> = loaded.collision.source_labels(&loaded.scene);
     let sanctuary::Loaded { scene, mut defs, mut space, collision, .. } = loaded;
     // The map as a Wave-2 GameplayWorld (lane H-PLAY-SYNC), on its own thread, in Off: the slice gate counts only there.
     let gameplay = if on_world {
@@ -732,15 +733,20 @@ fn play(
         };
     };
     let scripted = script.is_some();
-    // Drawn with the materials, lights, terrain, and BSP as `scene_window` draws them (lanes H8/V4); drawing never feeds the simulation.
+    // Drawn with the materials, lights, terrain, and BSP as `scene_window` draws them (lanes H8/V4/F1); drawing never feeds the simulation.
+    let excluded_levels = sanctuary::landed_excluded_levels(&map);
     let read_started = Instant::now();
     let mut library = MaterialLibrary::read(&mut defs, &mut space, &scene);
     let lights = SceneLights::read(&mut defs, &mut space, &scene);
     let lighting = Lighting::from_scene(&lights);
     let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
-    let mut terrains = scene.decode_terrains(&defs);
+    let mut terrains = scene.decode_terrains_excluding(&defs, &excluded_levels);
     library.prepare_terrain_textures(&mut defs, &mut space, &scene, &mut terrains.meshes);
-    let bsp = scene.decode_bsp_batches(&defs, &ow_assets::bsp::BspBatchOptions::default());
+    let bsp = scene.decode_bsp_batches_excluding(
+        &defs,
+        &ow_assets::bsp::BspBatchOptions::default(),
+        &excluded_levels,
+    );
     let bsp_materials = library.prepare_bsp_materials(&mut defs, &mut space, &scene, &bsp.batches);
     let dynamic_lights = lights.dynamic_lights;
     println!(
@@ -954,11 +960,12 @@ fn play(
             (ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision)), ow_host::vendors::VendorsState::empty())
         }
     };
-    let plan = DrawPlan::build_lit(&scene, Some(&library), Some(&baked));
+    let plan = DrawPlan::build_lit_excluding(&scene, Some(&library), Some(&baked), &excluded_levels);
     println!(
-        "draw plan: {} drawn, {} batches, {} section instances; eye {} uu above the pawn's centre, vertical FOV {} \
+        "draw plan: {} drawn ({} excluded-level), {} batches, {} section instances; eye {} uu above the pawn's centre, vertical FOV {} \
          degrees, step {} s, at most {} steps a frame",
         plan.stats.drawn,
+        plan.stats.excluded_level,
         plan.batches.len(),
         plan.stats.instances,
         ow_core::fmt::fmt_f(mover.params.base_eye_height, 0),
