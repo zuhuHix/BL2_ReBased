@@ -40,6 +40,15 @@ pub const MAX_ANIM_TRACKS: usize = 4096;
 /// Maximum frame count accepted for a single `AnimSequence`.
 pub const MAX_ANIM_FRAMES: usize = 100_000;
 
+/// Maximum total decoded keys (`frame_count * track_count`) accepted for a single `AnimSequence` (~56 MiB).
+pub const MAX_TOTAL_ANIM_KEYS: usize = 2_000_000;
+
+/// Maximum sequence entries accepted for a single `AnimSet`.
+pub const MAX_ANIM_SET_SEQUENCES: usize = 4_096;
+
+/// Maximum cumulative decoded keys across all sequences in a single `AnimSet` (~224 MiB).
+pub const MAX_ANIM_SET_TOTAL_KEYS: usize = 8_000_000;
+
 /// Maximum compressed byte stream size accepted for a single `AnimSequence` (64 MiB).
 pub const MAX_COMPRESSED_STREAM_BYTES: usize = 64 * 1024 * 1024;
 
@@ -465,6 +474,17 @@ pub fn decode_anim_sequence(
     let mut raw_tracks: Vec<(Vec<[f32; 3]>, Vec<[f32; 4]>)> = Vec::with_capacity(raw_count);
     for t in 0..raw_count {
         let pos_count = read_bounded_count(&mut r, MAX_ANIM_FRAMES, "RawAnimationData.PosKeys")?;
+        let pos_bytes = pos_count.checked_mul(12).ok_or_else(|| {
+            AnimSeqError::InvalidMetadata("RawAnimationData.PosKeys byte size overflow".into())
+        })?;
+        let avail_pos = obj_end.saturating_sub(r.pos());
+        if pos_bytes > avail_pos {
+            return Err(AnimSeqError::TruncatedStream {
+                context: "RawAnimationData.PosKeys",
+                needed: pos_bytes,
+                available: avail_pos,
+            });
+        }
         let mut pos_keys = Vec::with_capacity(pos_count);
         for _ in 0..pos_count {
             let v = [read_f32(&mut r)?, read_f32(&mut r)?, read_f32(&mut r)?];
@@ -477,6 +497,17 @@ pub fn decode_anim_sequence(
             pos_keys.push(v);
         }
         let rot_count = read_bounded_count(&mut r, MAX_ANIM_FRAMES, "RawAnimationData.RotKeys")?;
+        let rot_bytes = rot_count.checked_mul(16).ok_or_else(|| {
+            AnimSeqError::InvalidMetadata("RawAnimationData.RotKeys byte size overflow".into())
+        })?;
+        let avail_rot = obj_end.saturating_sub(r.pos());
+        if rot_bytes > avail_rot {
+            return Err(AnimSeqError::TruncatedStream {
+                context: "RawAnimationData.RotKeys",
+                needed: rot_bytes,
+                available: avail_rot,
+            });
+        }
         let mut rot_keys = Vec::with_capacity(rot_count);
         for _ in 0..rot_count {
             let q = [
@@ -533,6 +564,11 @@ pub fn decode_anim_sequence(
     let total_keys = frame_count.checked_mul(track_count).ok_or_else(|| {
         AnimSeqError::InvalidMetadata("frame_count * track_count overflow".into())
     })?;
+    if total_keys > MAX_TOTAL_ANIM_KEYS {
+        return Err(AnimSeqError::InvalidMetadata(format!(
+            "total key count {total_keys} ({frame_count} frames x {track_count} tracks) exceeds {MAX_TOTAL_ANIM_KEYS}"
+        )));
+    }
     let mut keys = vec![
         RawKey {
             translation: [0.0; 3],
@@ -623,6 +659,12 @@ pub fn load_anim_set(pkg: &Package, anim_set_path: &str) -> Result<AnimSet, Anim
         ..
     }) = find_prop(&walked.entries, "Sequences")
     {
+        if items.len() > MAX_ANIM_SET_SEQUENCES {
+            return Err(AnimSeqError::InvalidMetadata(format!(
+                "AnimSet Sequences count {} exceeds {MAX_ANIM_SET_SEQUENCES}",
+                items.len()
+            )));
+        }
         seq_refs.reserve(items.len());
         for item in items {
             let PropValue::Object(obj_ref) = *item else {
@@ -635,8 +677,16 @@ pub fn load_anim_set(pkg: &Package, anim_set_path: &str) -> Result<AnimSet, Anim
     }
 
     let mut sequences = Vec::with_capacity(seq_refs.len());
+    let mut cumulative_keys: usize = 0;
     for seq_export_idx in seq_refs {
-        sequences.push(decode_anim_sequence(pkg, seq_export_idx, &track_bones)?);
+        let seq = decode_anim_sequence(pkg, seq_export_idx, &track_bones)?;
+        cumulative_keys = cumulative_keys.saturating_add(seq.keys.len());
+        if cumulative_keys > MAX_ANIM_SET_TOTAL_KEYS {
+            return Err(AnimSeqError::InvalidMetadata(format!(
+                "AnimSet cumulative key count {cumulative_keys} exceeds {MAX_ANIM_SET_TOTAL_KEYS}"
+            )));
+        }
+        sequences.push(seq);
     }
 
     Ok(AnimSet {
@@ -1037,7 +1087,7 @@ fn decode_uniform_rotation_track(
     }
     let mut pos = offset as usize;
     // In UE3 ConstantKeyLerp/VariableKeyLerp, single-key compressed rotation tracks are stored as ACF_Float96NoW (12 B).
-    let effective_fmt = if n == 1 && format != CompressionFormat::None {
+    let effective_fmt = if n == 1 && !matches!(format, CompressionFormat::None | CompressionFormat::Identity) {
         CompressionFormat::Float96NoW
     } else {
         format
@@ -1682,7 +1732,7 @@ fn resample_translations(
         }
         let mut out = Vec::with_capacity(frame_count);
         for frame in 0..frame_count {
-            let (i0, i1, alpha) = sample_time_table(ts, frame as u16);
+            let (i0, i1, alpha) = sample_time_table(ts, frame);
             out.push(lerp_vec3(keys[i0], keys[i1], alpha));
         }
         return Ok(out);
@@ -1724,7 +1774,7 @@ fn resample_rotations(
         }
         let mut out = Vec::with_capacity(frame_count);
         for frame in 0..frame_count {
-            let (i0, i1, alpha) = sample_time_table(ts, frame as u16);
+            let (i0, i1, alpha) = sample_time_table(ts, frame);
             out.push(slerp_quat(keys[i0], keys[i1], alpha));
         }
         return Ok(out);
@@ -1745,24 +1795,28 @@ fn resample_rotations(
     Ok(out)
 }
 
-fn sample_time_table(times: &[u16], frame: u16) -> (usize, usize, f64) {
+fn sample_time_table(times: &[u16], frame: usize) -> (usize, usize, f64) {
     let last = times.len() - 1;
-    if frame <= times[0] {
+    let t_first = usize::from(times[0]);
+    if frame <= t_first {
         return (0, 0, 0.0);
     }
-    if frame >= times[last] {
+    let t_last = usize::from(times[last]);
+    if frame >= t_last {
         return (last, last, 0.0);
     }
     // Binary search for first index with times[idx] >= frame.
-    let idx = times.partition_point(|&t| t < frame);
-    if times[idx] == frame {
+    let idx = times.partition_point(|&t| usize::from(t) < frame);
+    let t_hi = usize::from(times[idx]);
+    if t_hi == frame {
         return (idx, idx, 0.0);
     }
     let i0 = idx - 1;
     let i1 = idx;
-    let span = f64::from(times[i1] - times[i0]);
+    let t_lo = usize::from(times[i0]);
+    let span = (t_hi - t_lo) as f64;
     let alpha = if span > 0.0 {
-        f64::from(frame - times[i0]) / span
+        ((frame - t_lo) as f64) / span
     } else {
         0.0
     };

@@ -722,3 +722,22 @@ fn installed_bl2_siren_hands_and_packages_decode_cleanly() {
         assert!(set_count > 0 && seq_count > 0);
     }
 }
+
+#[test]
+fn sample_time_table_clamps_frames_above_u16_max_without_wrapping() {
+    let times = [0u16, 10, 100];
+    // Frames past u16::MAX (65_536) must hold the final key, never wrap to frame 0.
+    assert_eq!(sample_time_table(&times, 65_536), (2, 2, 0.0));
+    assert_eq!(sample_time_table(&times, 70_000), (2, 2, 0.0));
+    assert_eq!(sample_time_table(&times, 5), (0, 1, 0.5));
+}
+
+#[test]
+fn decode_uniform_rotation_identity_single_key_does_not_read_stream() {
+    let (keys, times, end) =
+        decode_uniform_rotation_track(&[], 0, 1, CompressionFormat::Identity, false, 1, 0)
+            .expect("single-key Identity track must succeed with empty stream");
+    assert_eq!(keys, vec![[0.0, 0.0, 0.0, 1.0]]);
+    assert!(times.is_none());
+    assert_eq!(end, 0);
+}
