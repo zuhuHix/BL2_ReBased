@@ -439,3 +439,167 @@ fn decodes_ieee_float_wav_with_non_finite_samples_and_data_before_fmt() {
     let clip = decode_wem_to_pcm(&riff).expect("decode float WAV with data before fmt");
     assert_eq!(clip.samples, vec![0.5, 0.0, 0.0, -0.25]);
 }
+
+#[test]
+fn audio_engine_filters_v62_switches_and_layers_multi_action_events() {
+    use ow_assets::wwise::{
+        HIRC_ACTION, HIRC_ACTION_PLAY, HIRC_EVENT, HIRC_SOUND, HIRC_SWITCH_CNTR, SWITCH_FIRST_PERSON,
+        SWITCH_GROUP_FIRST_OR_THIRD_PERSON, SWITCH_THIRD_PERSON, fnv1_32,
+    };
+
+    let dir = std::env::temp_dir().join(format!("ow-host-audio-switch-layers-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let bank_id = fnv1_32("Synth_Switch_Layer_Bank");
+    let wav_fp = build_pcm16_wav(48_000, 1, &[16_384, 16_384]); // +0.5
+    let wav_tp = build_pcm16_wav(48_000, 1, &[-16_384, -16_384]); // -0.5
+    let wav_layer2 = build_pcm16_wav(48_000, 1, &[8_192, 8_192]); // +0.25
+
+    let mut data = Vec::new();
+    let mut didx = Vec::new();
+    for (sid, w) in [(101u32, &wav_fp), (102u32, &wav_tp), (103u32, &wav_layer2)] {
+        let off = data.len() as u32;
+        data.extend_from_slice(w);
+        didx.extend_from_slice(&sid.to_le_bytes());
+        didx.extend_from_slice(&off.to_le_bytes());
+        didx.extend_from_slice(&(w.len() as u32).to_le_bytes());
+    }
+
+    let mut sw_body = Vec::new();
+    sw_body.extend_from_slice(&50u32.to_le_bytes());
+    sw_body.extend_from_slice(&[0, 0]); // FX
+    sw_body.extend_from_slice(&0u32.to_le_bytes()); // bus
+    sw_body.extend_from_slice(&0u32.to_le_bytes()); // parent
+    sw_body.extend_from_slice(&[0, 0]); // prio
+    sw_body.extend_from_slice(&[0, 0, 0]); // props, ranged, pos_override
+    sw_body.extend_from_slice(&[0; 9]); // AdvSettings
+    sw_body.extend_from_slice(&0u32.to_le_bytes()); // StateChunk
+    sw_body.extend_from_slice(&0u16.to_le_bytes()); // RTPC
+    sw_body.extend_from_slice(&0u32.to_le_bytes()); // eGroupType = Switch
+    sw_body.extend_from_slice(&SWITCH_GROUP_FIRST_OR_THIRD_PERSON.to_le_bytes());
+    sw_body.extend_from_slice(&SWITCH_THIRD_PERSON.to_le_bytes());
+    sw_body.push(0); // bIsContinuousValidation
+    sw_body.extend_from_slice(&2u32.to_le_bytes()); // Children: [10, 11]
+    sw_body.extend_from_slice(&10u32.to_le_bytes());
+    sw_body.extend_from_slice(&11u32.to_le_bytes());
+    sw_body.extend_from_slice(&2u32.to_le_bytes()); // SwitchList
+    sw_body.extend_from_slice(&SWITCH_FIRST_PERSON.to_le_bytes());
+    sw_body.extend_from_slice(&1u32.to_le_bytes());
+    sw_body.extend_from_slice(&10u32.to_le_bytes());
+    sw_body.extend_from_slice(&SWITCH_THIRD_PERSON.to_le_bytes());
+    sw_body.extend_from_slice(&1u32.to_le_bytes());
+    sw_body.extend_from_slice(&11u32.to_le_bytes());
+    sw_body.extend_from_slice(&2u32.to_le_bytes()); // SwitchParams
+    for cid in [10u32, 11u32] {
+        sw_body.extend_from_slice(&cid.to_le_bytes());
+        sw_body.extend_from_slice(&[0, 0]);
+        sw_body.extend_from_slice(&1u32.to_le_bytes());
+        sw_body.extend_from_slice(&0u32.to_le_bytes());
+        sw_body.extend_from_slice(&0u32.to_le_bytes());
+    }
+
+    let mut hirc = Vec::new();
+    hirc.extend_from_slice(&9u32.to_le_bytes());
+    let push_snd = |buf: &mut Vec<u8>, id: u32, src: u32| {
+        buf.push(HIRC_SOUND);
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&id.to_le_bytes());
+        buf.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&src.to_le_bytes());
+    };
+    push_snd(&mut hirc, 10, 101); // FP (+0.5)
+    push_snd(&mut hirc, 11, 102); // TP (-0.5)
+    push_snd(&mut hirc, 12, 103); // Layer 2 (+0.25)
+
+    hirc.push(HIRC_SWITCH_CNTR);
+    hirc.extend_from_slice(&(sw_body.len() as u32).to_le_bytes());
+    hirc.extend_from_slice(&sw_body);
+
+    let push_act = |buf: &mut Vec<u8>, id: u32, kind: u16, target: u32| {
+        buf.push(HIRC_ACTION);
+        buf.extend_from_slice(&17u32.to_le_bytes());
+        buf.extend_from_slice(&id.to_le_bytes());
+        buf.extend_from_slice(&kind.to_le_bytes());
+        buf.extend_from_slice(&target.to_le_bytes());
+        buf.extend_from_slice(&[0, 0, 4]);
+        buf.extend_from_slice(&bank_id.to_le_bytes());
+    };
+    push_act(&mut hirc, 20, HIRC_ACTION_PLAY, 50);
+    push_act(&mut hirc, 21, HIRC_ACTION_PLAY, 12);
+    push_act(&mut hirc, 22, 0x1204, 11); // non-Play ignored
+
+    let push_ev = |buf: &mut Vec<u8>, name: &str, acts: &[u32]| {
+        buf.push(HIRC_EVENT);
+        buf.extend_from_slice(&((8 + acts.len() * 4) as u32).to_le_bytes());
+        buf.extend_from_slice(&fnv1_32(name).to_le_bytes());
+        buf.extend_from_slice(&(acts.len() as u32).to_le_bytes());
+        for &a in acts {
+            buf.extend_from_slice(&a.to_le_bytes());
+        }
+    };
+    push_ev(&mut hirc, "Play_Switch_Single", &[20, 22]);
+    push_ev(&mut hirc, "Play_Switch_Layered", &[20, 21, 22]);
+
+    let chunk = |tag: &[u8; 4], payload: &[u8]| {
+        let mut c = Vec::with_capacity(8 + payload.len());
+        c.extend_from_slice(tag);
+        c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        c.extend_from_slice(payload);
+        c
+    };
+    let mut bkhd = Vec::new();
+    bkhd.extend_from_slice(&62u32.to_le_bytes());
+    bkhd.extend_from_slice(&bank_id.to_le_bytes());
+    let mut bnk = Vec::new();
+    bnk.extend_from_slice(&chunk(b"BKHD", &bkhd));
+    bnk.extend_from_slice(&chunk(b"DIDX", &didx));
+    bnk.extend_from_slice(&chunk(b"DATA", &data));
+    bnk.extend_from_slice(&chunk(b"HIRC", &hirc));
+
+    let header_size = 20 + 4 + 24 + 4 + 4u32;
+    let data_offset = 8 + header_size;
+    let mut pck = Vec::new();
+    pck.extend_from_slice(b"AKPK");
+    pck.extend_from_slice(&header_size.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&24u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&bank_id.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&(bnk.len() as u32).to_le_bytes());
+    pck.extend_from_slice(&data_offset.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&bnk);
+    fs::write(dir.join("Audio_Banks.pck"), &pck).unwrap();
+
+    let mut engine = AudioEngine::new_headless(Some(&dir), 48_000);
+
+    // FirstPerson selects +0.5 (never -0.5 TP!)
+    assert!(engine.play_event_with_switches("Play_Switch_Single", &[SWITCH_FIRST_PERSON], 1.0));
+    assert_eq!(engine.active_voice_count(), 1);
+    let mut buf = [0.0f32; 4];
+    engine.mixer().lock().unwrap().mix_into_stereo(&mut buf);
+    assert!((buf[0] - 0.5).abs() < 1e-4, "expected FP +0.5, got {}", buf[0]);
+
+    // Default/empty switches selects ThirdPerson (-0.5)
+    assert!(engine.play_event_with_switches("Play_Switch_Single", &[], 1.0));
+    engine.mixer().lock().unwrap().mix_into_stereo(&mut buf);
+    assert!((buf[0] + 0.5).abs() < 1e-4, "expected TP -0.5, got {}", buf[0]);
+
+    // Multi-action layered event queues 2 simultaneous voices (+0.5 and +0.25, equal-power scaled by 1/sqrt(2))
+    assert!(engine.play_event_with_switches("Play_Switch_Layered", &[SWITCH_FIRST_PERSON], 1.0));
+    assert_eq!(engine.active_voice_count(), 2);
+    engine.mixer().lock().unwrap().mix_into_stereo(&mut buf);
+    let expected = (0.5 + 0.25) / (ow_core::num::sqrt_f64(2.0) as f32);
+    assert!((buf[0] - expected).abs() < 1e-3, "expected layered {expected}, got {}", buf[0]);
+
+    let _ = fs::remove_dir_all(&dir);
+}

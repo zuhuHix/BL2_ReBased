@@ -5,13 +5,17 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use ow_assets::wwise::{
+    SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE, SWITCH_THIRD_PERSON, known_switch_name,
+};
 use ow_core::fmt::fmt_f;
 use ow_core::units::Rotator;
 
 use crate::anim::arms::ArmsAction;
 use crate::audio::cues::{
-    FOOTSTEP_STRIDE_SECONDS, PlayAudioBridge, PlayAudioCue, SANCTUARY_AMBIENCE_LOOP_TAG, cue_candidates,
-    cue_default_gain,
+    FOOTSTEP_STRIDE_SECONDS, PlayAudioBridge, PlayAudioCue, SANCTUARY_AMBIENCE_LOOP_TAG, WeaponAudioProfile,
+    WeaponManufacturerAudio, cue_candidates, cue_default_gain, cue_switches, is_etech_weapon,
+    weapon_equip_candidates, weapon_fire_candidates, weapon_reload_candidates,
 };
 use crate::audio::{WAVE_FORMAT_PCM, decode_wem_to_pcm};
 use crate::doors::DoorAudioCue;
@@ -585,12 +589,34 @@ fn real_install_verifies_every_play_audio_cue_decodes_cleanly() {
     eprintln!("First prewarmed gunshot latency: {shot_us} us");
     assert!(shot_us < 1_000, "first prewarmed gunshot took {shot_us} us, expected < 1000 us");
 
-    // Verify EVERY SINGLE PlayAudioCue variant resolves and decodes cleanly.
+    // Verify EVERY SINGLE PlayAudioCue variant resolves with verified switches and decodes cleanly.
     eprintln!(
-        "\n{:<26} | {:<42} | {:>4} | {:>9} | {:>7} | {:>6}",
-        "CUE", "WINNING BL2 EVENT", "SRCS", "FMT", "DUR(s)", "PEAK"
+        "\n{:<26} | {:<42} | {:<25} | {:<32} | {:>5} | {:>10} | {:>7} | {:>6}",
+        "CUE", "SELECTED AKEVENT", "BANK", "SWITCHES MATCHED", "SRCS", "RATE/CH", "DUR(ms)", "PEAK"
     );
-    eprintln!("{}", "-".repeat(108));
+    eprintln!("{}", "-".repeat(172));
+
+    let fmt_switches = |trace: &ow_assets::wwise::EventResolutionTrace| -> String {
+        if trace.matched_switches.is_empty() {
+            return "-".to_string();
+        }
+        let mut parts = Vec::new();
+        for ms in &trace.matched_switches {
+            let sw_label = ms
+                .matched_switch
+                .and_then(known_switch_name)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    ms.matched_switch
+                        .map(|id| format!("0x{id:08x}"))
+                        .unwrap_or_else(|| "all".to_string())
+                });
+            if !parts.contains(&sw_label) {
+                parts.push(sw_label);
+            }
+        }
+        parts.join("+")
+    };
 
     let mut verified_count = 0usize;
     let mut fallback_candidates_checked = 0usize;
@@ -599,9 +625,10 @@ fn real_install_verifies_every_play_audio_cue_decodes_cleanly() {
         let winning = bridge
             .resolved_event_name(cue)
             .expect("winning event must be cached after successful trigger");
+        let switches = cue_switches(cue);
         let store = bridge.engine().store().expect("WwiseAudioStore must be open");
         for &cand in cue_candidates(cue) {
-            let cand_sources = store.resolve_event_sources(cand);
+            let cand_sources = store.resolve_event_sources_with_switches(cand, switches);
             assert!(
                 !cand_sources.is_empty(),
                 "fallback candidate {cand} for cue {:?} resolved 0 sources in real BL2 install",
@@ -609,29 +636,185 @@ fn real_install_verifies_every_play_audio_cue_decodes_cleanly() {
             );
             fallback_candidates_checked += 1;
         }
-        let sources = store.resolve_event_sources(winning);
-        assert!(!sources.is_empty(), "winning event {winning} resolved 0 sources");
+        let trace = store
+            .resolve_event_trace_with_switches(winning, switches)
+            .expect("winning event must produce trace");
+        assert!(!trace.sources.is_empty(), "winning event {winning} resolved 0 sources");
 
-        let wem = store.read_wem(&sources[0]).expect("read_wem");
+        // Ensure no switch-equipped cue ever falls back to ThirdPerson!
+        for ms in &trace.matched_switches {
+            assert_ne!(
+                ms.matched_switch,
+                Some(SWITCH_THIRD_PERSON),
+                "cue {:?} ({winning}) must not select ThirdPerson",
+                cue
+            );
+        }
+
+        let wem = store.read_wem(&trace.sources[0]).expect("read_wem");
         let clip = decode_wem_to_pcm(&wem).expect("decode_wem_to_pcm");
         assert!(clip.frame_count() > 0, "decoded zero frames for {winning}");
         assert!(clip.samples.iter().all(|s| s.is_finite()), "non-finite PCM sample in {winning}");
         let peak = clip.peak_amplitude();
         assert!(peak > 0.01 && peak <= 2.5, "unexpected peak amplitude {peak} for {winning}");
 
+        let bank_label = trace
+            .bank_name
+            .clone()
+            .unwrap_or_else(|| format!("0x{:08x}", trace.bank_id));
+        let sw_str = fmt_switches(&trace);
         eprintln!(
-            "{:<26} | {:<42} | {:>4} | {:>5}Hz {}c | {:>7} | {:>6}",
+            "{:<26} | {:<42} | {:<25} | {:<32} | {:>5} | {:>5}Hz {}c | {:>7} | {:>6}",
             cue.label(),
             winning,
-            sources.len(),
+            bank_label,
+            sw_str,
+            trace.sources.len(),
             clip.sample_rate,
             clip.channels,
-            fmt_f(clip.duration_seconds(), 3),
+            fmt_f(clip.duration_seconds() * 1_000.0, 1),
             fmt_f(f64::from(peak), 4),
         );
         verified_count += 1;
     }
     assert_eq!(verified_count, PlayAudioCue::ALL.len());
+
+    // Verify Footstep / Jump / Land surface filtering reduction against real Audio_Banks.pck!
+    {
+        let store = bridge.engine().store().expect("store");
+        let fs_walk = store
+            .resolve_event_trace_with_switches("Ak_Play_Fs_Walk", &[SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE])
+            .unwrap();
+        assert_eq!(fs_walk.action_layers.len(), 2);
+        assert_eq!(fs_walk.action_layers[0].len(), 12, "Play_Fs_Walk Act0 must be 12 PM_Concrete steps");
+        assert_eq!(fs_walk.action_layers[1].len(), 12, "Play_Fs_Walk Act1 must be 12 FP armor foley");
+        assert_eq!(fs_walk.sources.len(), 24, "Play_Fs_Walk must drop from 147 mixed sources to 24");
+
+        let fs_jump = store
+            .resolve_event_trace_with_switches("Ak_Play_Fs_Jump", &[SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE])
+            .unwrap();
+        assert_eq!(fs_jump.sources.len(), 8, "Play_Fs_Jump must drop from 40 mixed sources to 8");
+
+        let fs_land = store
+            .resolve_event_trace_with_switches("Ak_Play_Fs_Land", &[SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE])
+            .unwrap();
+        assert_eq!(fs_land.sources.len(), 8, "Play_Fs_Land must drop from 43 mixed sources to 8");
+    }
+
+    // Verify Maya's 4 rolled starter loadout slots (Fire, Reload, Equip)!
+    let loadout = crate::loadout::roll_starter_loadout(
+        &cooked,
+        crate::loadout::DEFAULT_LOADOUT_SEED,
+        crate::loadout::DEFAULT_LOADOUT_LEVEL,
+        None,
+    );
+    assert_eq!(loadout.len(), 4);
+    eprintln!(
+        "\n{:<32} | {:<42} | {:<14} | {:<20} | {:>5} | {:>10} | {:>7} | {:>6}",
+        "STARTER SLOT / ACTION", "SELECTED AKEVENT", "BANK", "SWITCHES", "SRCS", "RATE/CH", "DUR(ms)", "PEAK"
+    );
+    eprintln!("{}", "-".repeat(156));
+    for (idx, slot) in loadout.slots.iter().enumerate() {
+        let profile = WeaponAudioProfile {
+            family: slot.weapon_type,
+            manufacturer: WeaponManufacturerAudio::parse(&slot.manufacturer),
+            is_etech: is_etech_weapon(&slot.display_name, slot.weapon_type.label(), &slot.rarity_name),
+        };
+        if idx == 0 {
+            assert!(
+                profile.is_etech,
+                "Starter [1] {:?} ({:?}) must be detected as E-Tech",
+                slot.display_name, slot.manufacturer
+            );
+        }
+        let actions: [(&str, &[&str]); 3] = [
+            ("Fire", weapon_fire_candidates(profile.family, profile.manufacturer, profile.is_etech)),
+            ("Reload", weapon_reload_candidates(profile.family, profile.manufacturer)),
+            ("Equip", weapon_equip_candidates(profile.family)),
+        ];
+        for (act_label, cands) in actions {
+            let store = bridge.engine().store().expect("store");
+            let winning = cands[0];
+            if idx == 0 && act_label == "Fire" {
+                assert_eq!(winning, "Ak_Play_Wep_Pistol_Alien_Shot");
+            }
+            let trace = store
+                .resolve_event_trace_with_switches(winning, &[SWITCH_FIRST_PERSON])
+                .unwrap_or_else(|| panic!("starter slot {idx} {act_label} ({winning}) failed to resolve"));
+            for ms in &trace.matched_switches {
+                assert_eq!(ms.matched_switch, Some(SWITCH_FIRST_PERSON));
+            }
+            let wem = store.read_wem(&trace.sources[0]).expect("read_wem");
+            let clip = decode_wem_to_pcm(&wem).expect("decode_wem_to_pcm");
+            let peak = clip.peak_amplitude();
+            assert!(peak > 0.01 && peak <= 2.5);
+            let tag = format!("[{}] {} ({})", idx + 1, slot.display_name, act_label);
+            let bank_label = trace.bank_name.clone().unwrap_or_default();
+            eprintln!(
+                "{:<32} | {:<42} | {:<14} | {:<20} | {:>5} | {:>5}Hz {}c | {:>7} | {:>6}",
+                tag,
+                winning,
+                bank_label,
+                fmt_switches(&trace),
+                trace.sources.len(),
+                clip.sample_rate,
+                clip.channels,
+                fmt_f(clip.duration_seconds() * 1_000.0, 1),
+                fmt_f(f64::from(peak), 4),
+            );
+        }
+    }
+
+    // Exhaustively verify EVERY (family, manufacturer, is_etech) candidate across Fire, Reload, and Equip!
+    let all_families = [
+        WeaponFamily::Pistol,
+        WeaponFamily::Smg,
+        WeaponFamily::AssaultRifle,
+        WeaponFamily::Shotgun,
+        WeaponFamily::SniperRifle,
+        WeaponFamily::Launcher,
+    ];
+    let all_mfgs = [
+        WeaponManufacturerAudio::Maliwan,
+        WeaponManufacturerAudio::Vladof,
+        WeaponManufacturerAudio::Jakobs,
+        WeaponManufacturerAudio::Hyperion,
+        WeaponManufacturerAudio::Dahl,
+        WeaponManufacturerAudio::Torgue,
+        WeaponManufacturerAudio::Bandit,
+        WeaponManufacturerAudio::Tediore,
+        WeaponManufacturerAudio::Unknown,
+    ];
+    let mut weapon_events_verified: BTreeSet<&'static str> = BTreeSet::new();
+    {
+        let store = bridge.engine().store().expect("store");
+        for fam in all_families {
+            for &ev in weapon_equip_candidates(fam) {
+                weapon_events_verified.insert(ev);
+            }
+            for mfg in all_mfgs {
+                for is_etech in [false, true] {
+                    for &ev in weapon_fire_candidates(fam, mfg, is_etech) {
+                        weapon_events_verified.insert(ev);
+                    }
+                }
+                for &ev in weapon_reload_candidates(fam, mfg) {
+                    weapon_events_verified.insert(ev);
+                }
+            }
+        }
+        for &ev in &weapon_events_verified {
+            let trace = store
+                .resolve_event_trace_with_switches(ev, &[SWITCH_FIRST_PERSON])
+                .unwrap_or_else(|| panic!("weapon event {ev} resolved 0 sources in real BL2 install"));
+            for ms in &trace.matched_switches {
+                assert_ne!(ms.matched_switch, Some(SWITCH_THIRD_PERSON), "{ev} selected ThirdPerson");
+            }
+            let wem = store.read_wem(&trace.sources[0]).expect("read_wem");
+            let clip = decode_wem_to_pcm(&wem).expect("decode_wem_to_pcm");
+            assert!(clip.peak_amplitude() > 0.01 && clip.samples.iter().all(|s| s.is_finite()));
+        }
+    }
 
     // Mix 100 ms of stereo 48 kHz audio from the live mixer and verify non-silent finite output.
     let mut mix_buf = vec![0.0f32; 4_800 * 2];
@@ -640,8 +823,163 @@ fn real_install_verifies_every_play_audio_cue_decodes_cleanly() {
     assert!(mix_buf.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
     assert!(mix_peak > 0.01 && mix_peak <= 1.0, "expected non-zero mixed stereo output, got peak={mix_peak}");
     eprintln!(
-        "\nVERIFIED {verified_count}/{} PlayAudioCue variants ({fallback_candidates_checked} primary+fallback candidates resolved); mixed 100 ms stereo peak={}",
+        "\nVERIFIED {verified_count}/{} PlayAudioCue variants ({fallback_candidates_checked} cue candidates + {} distinct per-weapon Fire/Reload/Equip events); mixed 100 ms stereo peak={}",
         PlayAudioCue::ALL.len(),
+        weapon_events_verified.len(),
         fmt_f(f64::from(mix_peak), 4),
     );
+}
+
+#[test]
+fn per_weapon_fire_reload_equip_and_etech_attribution_unit_tests() {
+    // 1. E-Tech detection: Starter [1] "Resolute Dart" is E-Tech; "Standard Pistol" must NOT false-positive on "dart".
+    assert!(is_etech_weapon("Resolute Dart", "Pistol", "Epic"));
+    assert!(is_etech_weapon("Expeditious Spiker", "Pistol", "E-Tech"));
+    assert!(is_etech_weapon("Sublime Plasma Caster", "SMG", "Rare"));
+    assert!(is_etech_weapon("Feral Blaster", "Assault Rifle", "E-Tech"));
+    assert!(is_etech_weapon("Critical Splatgun", "Shotgun", "E-Tech"));
+    assert!(is_etech_weapon("Auditing Railer", "Sniper Rifle", "E-Tech"));
+    assert!(is_etech_weapon("Derp PBFG", "Launcher", "E-Tech"));
+    assert!(!is_etech_weapon("Standard Pistol", "Pistol", "Common"));
+    assert!(!is_etech_weapon("Smooth SMG", "SMG", "Common"));
+    assert!(!is_etech_weapon("Filled Scarab", "Assault Rifle", "Common"));
+    assert!(!is_etech_weapon("Top-notch Octo", "Shotgun", "Rare"));
+
+    // 2. Manufacturer parsing.
+    assert_eq!(WeaponManufacturerAudio::parse("Vladof"), WeaponManufacturerAudio::Vladof);
+    assert_eq!(WeaponManufacturerAudio::parse("maliwan"), WeaponManufacturerAudio::Maliwan);
+    assert_eq!(WeaponManufacturerAudio::parse("Bandit"), WeaponManufacturerAudio::Bandit);
+    assert_eq!(WeaponManufacturerAudio::parse("BT"), WeaponManufacturerAudio::Bandit);
+    assert_eq!(WeaponManufacturerAudio::parse("Tediore"), WeaponManufacturerAudio::Tediore);
+    assert_eq!(WeaponManufacturerAudio::parse("UnknownCo"), WeaponManufacturerAudio::Unknown);
+
+    // 3. Exact per-weapon candidates for Maya's 4 starter slots + Sniper + Launcher.
+    assert_eq!(
+        weapon_fire_candidates(WeaponFamily::Pistol, WeaponManufacturerAudio::Vladof, true)[0],
+        "Ak_Play_Wep_Pistol_Alien_Shot"
+    );
+    assert_eq!(
+        weapon_fire_candidates(WeaponFamily::Pistol, WeaponManufacturerAudio::Vladof, false)[0],
+        "Ak_Play_Wep_Pistol_Vladof_Shot"
+    );
+    assert_eq!(
+        weapon_reload_candidates(WeaponFamily::Pistol, WeaponManufacturerAudio::Vladof)[0],
+        "Ak_Play_Wep_Pistol_Vladof_Clip_In"
+    );
+    assert_eq!(
+        weapon_fire_candidates(WeaponFamily::Smg, WeaponManufacturerAudio::Maliwan, false)[0],
+        "Ak_Play_Wep_SMG_Maliwan_Shot_Short"
+    );
+    assert_eq!(
+        weapon_fire_candidates(WeaponFamily::AssaultRifle, WeaponManufacturerAudio::Jakobs, false)[0],
+        "Ak_Play_Wep_Rifle_Jakobs_Shot"
+    );
+    assert_eq!(
+        weapon_reload_candidates(WeaponFamily::AssaultRifle, WeaponManufacturerAudio::Jakobs)[0],
+        "Ak_Play_Wep_Rifle_Jakobs_Reload_Clip_In"
+    );
+    assert_eq!(
+        weapon_fire_candidates(WeaponFamily::Shotgun, WeaponManufacturerAudio::Tediore, false)[0],
+        "Ak_Play_Wep_Shotgun_Tediore_Shot"
+    );
+    assert_eq!(
+        weapon_reload_candidates(WeaponFamily::Shotgun, WeaponManufacturerAudio::Tediore)[0],
+        "Ak_Play_Wep_Shotgun_Tediore_Reload_Throw"
+    );
+    assert_eq!(
+        weapon_equip_candidates(WeaponFamily::Shotgun)[0],
+        "Ak_Play_Obj_Pickup_Equip_Shotgun"
+    );
+    assert_eq!(
+        weapon_fire_candidates(WeaponFamily::SniperRifle, WeaponManufacturerAudio::Jakobs, false)[0],
+        "Ak_Play_wep_Sniper_Jakobs_shot"
+    );
+    assert_eq!(
+        weapon_reload_candidates(WeaponFamily::SniperRifle, WeaponManufacturerAudio::Jakobs)[0],
+        "Ak_Play_Wep_Sniper_Jakobs_Reload_Insert"
+    );
+    assert_eq!(
+        weapon_equip_candidates(WeaponFamily::Launcher)[0],
+        "Ak_Play_Obj_Pickup_Equip_RL"
+    );
+
+    // 4. Cue switches: movement cues require FirstPerson + PM_Concrete; weapon/phaselock cues require FirstPerson.
+    assert_eq!(cue_switches(PlayAudioCue::Footstep), &[SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE]);
+    assert_eq!(cue_switches(PlayAudioCue::Jump), &[SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE]);
+    assert_eq!(cue_switches(PlayAudioCue::Land), &[SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE]);
+    assert_eq!(cue_switches(PlayAudioCue::WeaponFirePistol), &[SWITCH_FIRST_PERSON]);
+    assert_eq!(cue_switches(PlayAudioCue::PhaselockMiss), &[SWITCH_FIRST_PERSON]);
+    assert_eq!(
+        cue_candidates(PlayAudioCue::PhaselockMiss),
+        &["Ak_Play_FX_Player_Phaselock_Miss", "Ak_Play_FX_Maya_Phaselock_False_Start"]
+    );
+}
+
+#[test]
+fn sync_snapshot_routes_per_weapon_fire_reload_and_equip_on_synthetic_pck() {
+    let dir = std::env::temp_dir().join(format!("ow-host-audio-per-weapon-synth-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let pck = build_synthetic_audio_banks_pck(&[
+        ("Play_Wep_Pistol_Alien_Shot", &[22_000, -22_000, 22_000, -22_000]),
+        ("Play_Wep_Pistol_Vladof_Clip_In", &[18_000, -18_000, 18_000, -18_000]),
+        ("Play_Obj_Pickup_Equip_Pistol", &[15_000, -15_000, 15_000, -15_000]),
+        ("Play_Wep_Shotgun_Tediore_Shot", &[26_000, -26_000, 26_000, -26_000]),
+        ("Play_Wep_Shotgun_Tediore_Reload_Throw", &[19_000, -19_000, 19_000, -19_000]),
+        ("Play_Obj_Pickup_Equip_Shotgun", &[16_000, -16_000, 16_000, -16_000]),
+        ("Play_FX_Player_Phaselock_Miss", &[20_000, -20_000, 20_000, -20_000]),
+    ]);
+    fs::write(dir.join("Audio_Banks.pck"), &pck).unwrap();
+
+    let mut bridge = PlayAudioBridge::new_headless(Some(&dir), 48_000, "Sanctuary_P");
+
+    // Slot 0: Starter [1] Vladof E-Tech "Resolute Dart" Pistol
+    let mut dart_hud = make_loadout_hud(WeaponFamily::Pistol);
+    dart_hud.title = "Resolute Dart".to_string();
+    dart_hud.manufacturer = "Vladof".to_string();
+
+    let mut snap = blank_snapshot(1);
+    snap.loadout_hud = Some(dart_hud.clone());
+    snap.shot = Some(ShotView { impact: None, age_steps: 0, this_frame: true, damage_known: false });
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 1);
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Wep_Pistol_Alien_Shot"));
+
+    // Reload Starter [1] -> Vladof Pistol Clip_In
+    let mut reload_snap = blank_snapshot(2);
+    reload_snap.loadout_hud = Some(dart_hud);
+    reload_snap.arms_action = Some(ArmsAction::Reload);
+    assert_eq!(bridge.sync_snapshot(&reload_snap, 0.016), 1);
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Wep_Pistol_Vladof_Clip_In"));
+
+    // Switch to Slot 3: Tediore Shotgun -> Equip_Shotgun, Fire Tediore Shotgun, Reload Tediore Throw
+    let mut sg_hud = make_loadout_hud(WeaponFamily::Shotgun);
+    sg_hud.slot_index = 3;
+    sg_hud.title = "Top-notch Octo".to_string();
+    sg_hud.manufacturer = "Tediore".to_string();
+
+    let mut eq_snap = blank_snapshot(3);
+    eq_snap.active_weapon_slot = Some(3);
+    eq_snap.loadout_hud = Some(sg_hud.clone());
+    eq_snap.arms_action = Some(ArmsAction::Equip);
+    assert_eq!(bridge.sync_snapshot(&eq_snap, 0.016), 1);
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Obj_Pickup_Equip_Shotgun"));
+
+    let mut sg_fire = blank_snapshot(4);
+    sg_fire.loadout_hud = Some(sg_hud.clone());
+    sg_fire.shot = Some(ShotView { impact: None, age_steps: 0, this_frame: true, damage_known: false });
+    assert_eq!(bridge.sync_snapshot(&sg_fire, 0.016), 1);
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Wep_Shotgun_Tediore_Shot"));
+
+    let mut sg_reload = blank_snapshot(5);
+    sg_reload.loadout_hud = Some(sg_hud);
+    sg_reload.arms_action = Some(ArmsAction::Reload);
+    assert_eq!(bridge.sync_snapshot(&sg_reload, 0.016), 1);
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Wep_Shotgun_Tediore_Reload_Throw"));
+
+    // Explicit PhaselockMiss cue trigger
+    assert!(bridge.trigger(PlayAudioCue::PhaselockMiss));
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_FX_Player_Phaselock_Miss"));
+
+    let _ = fs::remove_dir_all(&dir);
 }

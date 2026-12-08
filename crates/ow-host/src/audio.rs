@@ -23,7 +23,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use lewton::inside_ogg::OggStreamReader;
 use lewton::samples::InterleavedSamples;
-use ow_assets::wwise::{WwiseAudioStore, WwiseError, WwiseSourceRef, parse_wem_header};
+use ow_assets::wwise::{SWITCH_FIRST_PERSON, WwiseAudioStore, WwiseError, WwiseSourceRef, parse_wem_header};
+use ow_core::num::sqrt_f64;
 use ww2ogg::{CodebookLibrary, ForcePacketFormat, WwiseRiffVorbis};
 
 /// Maximum number of concurrent one-shot voices in [`AudioMixer`].
@@ -605,8 +606,8 @@ pub struct AudioEngine {
     clip_cache: BTreeMap<WwiseSourceRef, Arc<PcmClip>>,
     clip_cache_order: VecDeque<WwiseSourceRef>,
     clip_cache_bytes: usize,
-    event_sources_cache: BTreeMap<String, Vec<WwiseSourceRef>>,
-    event_cache_order: VecDeque<String>,
+    event_layers_cache: BTreeMap<(String, Vec<u32>), Vec<Vec<WwiseSourceRef>>>,
+    event_cache_order: VecDeque<(String, Vec<u32>)>,
     pick_counter: u64,
     output_sample_rate: u32,
     has_output_device: bool,
@@ -626,7 +627,7 @@ impl AudioEngine {
             clip_cache: BTreeMap::new(),
             clip_cache_order: VecDeque::new(),
             clip_cache_bytes: 0,
-            event_sources_cache: BTreeMap::new(),
+            event_layers_cache: BTreeMap::new(),
             event_cache_order: VecDeque::new(),
             pick_counter: 0,
             output_sample_rate,
@@ -645,7 +646,7 @@ impl AudioEngine {
             clip_cache: BTreeMap::new(),
             clip_cache_order: VecDeque::new(),
             clip_cache_bytes: 0,
-            event_sources_cache: BTreeMap::new(),
+            event_layers_cache: BTreeMap::new(),
             event_cache_order: VecDeque::new(),
             pick_counter: 0,
             output_sample_rate: rate,
@@ -685,30 +686,73 @@ impl AudioEngine {
         }
     }
 
-    /// Resolves and plays a one-shot Wwise event at center pan (`0.0`) with `gain`.
+    /// Resolves and plays a one-shot Wwise event at center pan (`0.0`) with `gain` using default
+    /// `[SWITCH_FIRST_PERSON]` switch priority.
     ///
     /// Decodes the selected `.wem` once off the audio thread and caches it; subsequent triggers reuse the cached
     /// stereo `Arc<PcmClip>` with sub-millisecond latency. Returns `true` if a voice was queued.
     pub fn play_event(&mut self, event_name: &str, gain: f32) -> bool {
-        self.play_event_panned(event_name, gain, 0.0)
+        self.play_event_panned_with_switches(event_name, &[SWITCH_FIRST_PERSON], gain, 0.0)
     }
 
-    /// Resolves and plays a one-shot Wwise event with `gain` and stereo `pan` (`-1.0..=1.0`).
+    /// Resolves and plays a one-shot Wwise event at center pan (`0.0`) with explicit Wwise switch priorities.
+    pub fn play_event_with_switches(&mut self, event_name: &str, switches: &[u32], gain: f32) -> bool {
+        self.play_event_panned_with_switches(event_name, switches, gain, 0.0)
+    }
+
+    /// Resolves and plays a one-shot Wwise event with `gain` and stereo `pan` (`-1.0..=1.0`) using default
+    /// `[SWITCH_FIRST_PERSON]` switch priority.
     pub fn play_event_panned(&mut self, event_name: &str, gain: f32, pan: f32) -> bool {
-        let Some(clip) = self.resolve_and_decode_next(event_name) else {
+        self.play_event_panned_with_switches(event_name, &[SWITCH_FIRST_PERSON], gain, pan)
+    }
+
+    /// Resolves and plays a one-shot Wwise event with explicit Wwise switch priorities, `gain`, and stereo `pan`.
+    ///
+    /// Events with multiple `HIRC_ACTION_PLAY` (`0x0403`) actions (such as `Play_Fs_Walk`, which layers a surface
+    /// footstep with first-person armor foley) trigger one variation per Play action simultaneously with equal-power
+    /// layer scaling (`1 / sqrt(layers)`), deduplicating identical `.wem` sources within the same trigger.
+    pub fn play_event_panned_with_switches(
+        &mut self,
+        event_name: &str,
+        switches: &[u32],
+        gain: f32,
+        pan: f32,
+    ) -> bool {
+        let clips = self.resolve_and_decode_next_layers(event_name, switches);
+        if clips.is_empty() {
             return false;
+        }
+        let layer_gain = if clips.len() > 1 {
+            gain / (sqrt_f64(clips.len() as f64) as f32)
+        } else {
+            gain
         };
         if let Ok(mut mixer) = self.mixer.lock() {
-            mixer.push_oneshot(clip, gain, pan);
+            for clip in clips {
+                mixer.push_oneshot(clip, layer_gain, pan);
+            }
             true
         } else {
             false
         }
     }
 
-    /// Resolves and starts (or replaces) a named looping ambience event under `tag` with `gain`.
+    /// Resolves and starts (or replaces) a named looping ambience event under `tag` with `gain` using default
+    /// `[SWITCH_FIRST_PERSON]` switch priority.
     pub fn play_looping_event(&mut self, tag: &str, event_name: &str, gain: f32) -> bool {
-        let Some(clip) = self.resolve_and_decode_next(event_name) else {
+        self.play_looping_event_with_switches(tag, event_name, &[SWITCH_FIRST_PERSON], gain)
+    }
+
+    /// Resolves and starts (or replaces) a named looping ambience event under `tag` with explicit switch priorities.
+    pub fn play_looping_event_with_switches(
+        &mut self,
+        tag: &str,
+        event_name: &str,
+        switches: &[u32],
+        gain: f32,
+    ) -> bool {
+        let clips = self.resolve_and_decode_next_layers(event_name, switches);
+        let Some(clip) = clips.into_iter().next() else {
             return false;
         };
         if let Ok(mut mixer) = self.mixer.lock() {
@@ -735,17 +779,40 @@ impl AudioEngine {
 
     /// Pre-decodes and caches every distinct `.wem` source for `event_name`. Returns the number of cached clips.
     pub fn prewarm_event(&mut self, event_name: &str) -> usize {
-        self.prewarm_event_max(event_name, usize::MAX)
+        self.prewarm_event_max_with_switches(event_name, &[SWITCH_FIRST_PERSON], usize::MAX)
     }
 
-    /// Pre-decodes and caches up to `max_clips` distinct `.wem` sources for `event_name` (and caches the event's
-    /// resolved source list). Returns the number of clips cached for this event.
+    /// Pre-decodes and caches up to `max_clips` distinct `.wem` sources for `event_name` using default
+    /// `[SWITCH_FIRST_PERSON]` switch priority. Returns the number of clips cached for this event.
     pub fn prewarm_event_max(&mut self, event_name: &str, max_clips: usize) -> usize {
-        let sources = self.lookup_event_sources(event_name);
+        self.prewarm_event_max_with_switches(event_name, &[SWITCH_FIRST_PERSON], max_clips)
+    }
+
+    /// Pre-decodes and caches up to `max_clips` distinct `.wem` sources for `event_name` with explicit switch
+    /// priorities, interleaving across multi-action layers so every simultaneous Play layer is warmed.
+    pub fn prewarm_event_max_with_switches(
+        &mut self,
+        event_name: &str,
+        switches: &[u32],
+        max_clips: usize,
+    ) -> usize {
+        let layers = self.lookup_event_layers(event_name, switches);
+        let max_len = layers.iter().map(Vec::len).max().unwrap_or(0);
         let mut count = 0usize;
-        for src in sources.into_iter().take(max_clips) {
-            if self.load_or_decode_clip(src).is_some() {
-                count += 1;
+        let mut seen: Vec<WwiseSourceRef> = Vec::new();
+        for idx in 0..max_len {
+            for layer in &layers {
+                if count >= max_clips {
+                    return count;
+                }
+                if let Some(&src) = layer.get(idx)
+                    && !seen.contains(&src)
+                {
+                    seen.push(src);
+                    if self.load_or_decode_clip(src).is_some() {
+                        count += 1;
+                    }
+                }
             }
         }
         count
@@ -753,48 +820,66 @@ impl AudioEngine {
 
     /// Returns `true` if `event_name` resolves to at least one playable `.wem` source in the opened store.
     pub fn has_event(&mut self, event_name: &str) -> bool {
-        !self.lookup_event_sources(event_name).is_empty()
+        self.has_event_with_switches(event_name, &[SWITCH_FIRST_PERSON])
     }
 
-    fn lookup_event_sources(&mut self, event_name: &str) -> Vec<WwiseSourceRef> {
-        if let Some(cached) = self.event_sources_cache.get(event_name) {
+    /// Returns `true` if `event_name` resolves to at least one playable `.wem` source under `switches`.
+    pub fn has_event_with_switches(&mut self, event_name: &str, switches: &[u32]) -> bool {
+        !self.lookup_event_layers(event_name, switches).is_empty()
+    }
+
+    fn lookup_event_layers(&mut self, event_name: &str, switches: &[u32]) -> Vec<Vec<WwiseSourceRef>> {
+        let key = (event_name.to_string(), switches.to_vec());
+        if let Some(cached) = self.event_layers_cache.get(&key) {
             return cached.clone();
         }
-        let sources = self
+        let layers = self
             .store
             .as_ref()
-            .map(|store| store.resolve_event_sources(event_name))
+            .map(|store| store.resolve_event_action_layers_with_switches(event_name, switches))
             .unwrap_or_default();
-        if !sources.is_empty() {
-            while self.event_sources_cache.len() >= MAX_CACHED_EVENTS {
+        if !layers.is_empty() {
+            while self.event_layers_cache.len() >= MAX_CACHED_EVENTS {
                 if let Some(old) = self.event_cache_order.pop_front() {
-                    self.event_sources_cache.remove(&old);
+                    self.event_layers_cache.remove(&old);
                 } else {
                     break;
                 }
             }
-            let key = event_name.to_string();
             self.event_cache_order.push_back(key.clone());
-            self.event_sources_cache.insert(key, sources.clone());
+            self.event_layers_cache.insert(key, layers.clone());
         }
-        sources
+        layers
     }
 
-    fn resolve_and_decode_next(&mut self, event_name: &str) -> Option<Arc<PcmClip>> {
-        let sources = self.lookup_event_sources(event_name);
-        if sources.is_empty() {
-            return None;
+    fn resolve_and_decode_next_layers(&mut self, event_name: &str, switches: &[u32]) -> Vec<Arc<PcmClip>> {
+        let layers = self.lookup_event_layers(event_name, switches);
+        if layers.is_empty() {
+            return Vec::new();
         }
-        // Deterministic round-robin across container variations (container selection rule is UNVERIFIED).
-        let start = (self.pick_counter as usize) % sources.len();
+        // Deterministic round-robin across container variations (random container rule is UNVERIFIED).
+        let pick = self.pick_counter as usize;
         self.pick_counter = self.pick_counter.wrapping_add(1);
-        for offset in 0..sources.len() {
-            let chosen = sources[(start + offset) % sources.len()];
-            if let Some(clip) = self.load_or_decode_clip(chosen) {
-                return Some(clip);
+        let mut chosen_clips = Vec::with_capacity(layers.len());
+        let mut used_sources: Vec<WwiseSourceRef> = Vec::with_capacity(layers.len());
+        for layer in layers {
+            if layer.is_empty() {
+                continue;
+            }
+            let start = pick % layer.len();
+            for offset in 0..layer.len() {
+                let candidate = layer[(start + offset) % layer.len()];
+                if used_sources.contains(&candidate) {
+                    continue;
+                }
+                if let Some(clip) = self.load_or_decode_clip(candidate) {
+                    used_sources.push(candidate);
+                    chosen_clips.push(clip);
+                    break;
+                }
             }
         }
-        None
+        chosen_clips
     }
 
     fn load_or_decode_clip(&mut self, src: WwiseSourceRef) -> Option<Arc<PcmClip>> {
