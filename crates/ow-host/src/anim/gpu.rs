@@ -244,14 +244,31 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let diff_sample = textureSample(diffuse_tex, mat_sampler, in.uv);
     let norm_sample = textureSample(normal_tex, mat_sampler, in.uv).xyz;
     let emis_sample = textureSample(emissive_tex, mat_sampler, in.uv).rgb;
-    let light_mask = textureSample(masks_tex, mat_sampler, vec2<f32>(in.uv.x, in.uv.y * 0.5)).rg;
-    let zone_mask = textureSample(masks_tex, mat_sampler, vec2<f32>(in.uv.x, in.uv.y * 0.5 + 0.5)).rgb;
-    let pat_uv = in.uv * material.mg_pattern_uv.xy + material.mg_pattern_uv.zw;
-    let pat_sample = textureSample(pattern_tex, mat_sampler, pat_uv).rgb;
     let dp1 = dpdx(in.world_pos);
     let dp2 = dpdy(in.world_pos);
     let duv1 = dpdx(in.uv);
     let duv2 = dpdy(in.uv);
+    let mask_v = fract(in.uv.y);
+    let mask_h = max(f32(textureDimensions(masks_tex).y), 2.0);
+    let mask_pad = min(0.5 / mask_h, 0.24);
+    let mask_duv1 = duv1 * vec2<f32>(1.0, 0.5);
+    let mask_duv2 = duv2 * vec2<f32>(1.0, 0.5);
+    let light_mask = textureSampleGrad(
+        masks_tex,
+        mat_sampler,
+        vec2<f32>(in.uv.x, clamp(mask_v * 0.5, mask_pad, 0.5 - mask_pad)),
+        mask_duv1,
+        mask_duv2,
+    ).rg;
+    let zone_mask = textureSampleGrad(
+        masks_tex,
+        mat_sampler,
+        vec2<f32>(in.uv.x, clamp(mask_v * 0.5 + 0.5, 0.5 + mask_pad, 1.0 - mask_pad)),
+        mask_duv1,
+        mask_duv2,
+    ).rgb;
+    let pat_uv = in.uv * material.mg_pattern_uv.xy + material.mg_pattern_uv.zw;
+    let pat_sample = textureSample(pattern_tex, mat_sampler, pat_uv).rgb;
 
     var base_rgb = material.diffuse_color.rgb;
     var base_a = 1.0;
@@ -359,38 +376,40 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let eye_dist = length(to_eye);
         if (eye_dist > 1e-4) {
             let v_dir = to_eye / eye_dist;
-            let ndotv_shaded = max(dot(shaded_n, v_dir), 0.0);
-            let ndotv_geom = max(dot(unit, v_dir), 0.0);
+            let ndotv_shaded = clamp(dot(shaded_n, v_dir), 0.0, 1.0);
+            let ndotv_geom = clamp(dot(unit, v_dir), 0.0, 1.0);
 
             if (has_sun && material.flags.w <= 0.5) {
                 let half_raw = sun_u + v_dir;
                 let half_len = length(half_raw);
                 if (half_len > 1e-5) {
                     let h_dir = half_raw / half_len;
-                    let ndoth = max(dot(shaded_n, h_dir), 0.0);
-                    if (material.mg_flags.x > 0.5) {
-                        let spec_pow = clamp(material.mg_sh_c.w, 4.0, 128.0);
-                        let rs = zone_mask * material.mg_reflect_ch_scale.rgb;
-                        let refl_w = select(0.55, clamp(dot(rs, rs), 0.18, 1.0), material.mg_flags.y > 0.5);
-                        let wear_boost = 0.25 + 0.55 * clamp(material.mg_sh_b.w * (0.35 + 0.65 * mg_high), 0.0, 1.0);
-                        let spec_tint = mix(
-                            material.mg_reflect_color.rgb,
-                            material.mg_reflect_color.rgb * max(base_rgb, vec3<f32>(0.15)),
-                            clamp(material.mg_pattern_ch_scale.w, 0.0, 1.0),
-                        );
-                        let spec_val = pow(ndoth, spec_pow) * refl_w * wear_boost;
-                        spec_rgb = globals.sun.rgb * globals.params.x * spec_tint * spec_val;
-                    } else if (material.flags.x > 0.5 || material.flags.y > 0.5) {
-                        // Subtle Blinn-Phong surface sheen on textured/normal-mapped character arms & weapons.
-                        let spec_val = pow(ndoth, 28.0) * 0.14;
-                        spec_rgb = globals.sun.rgb * globals.params.x * vec3<f32>(spec_val);
+                    let ndoth = clamp(dot(shaded_n, h_dir), 0.0, 1.0);
+                    if (ndoth > 0.0) {
+                        if (material.mg_flags.x > 0.5) {
+                            let spec_pow = clamp(material.mg_sh_c.w, 4.0, 128.0);
+                            let rs = zone_mask * material.mg_reflect_ch_scale.rgb;
+                            let refl_w = select(0.55, clamp(dot(rs, rs), 0.18, 1.0), material.mg_flags.y > 0.5);
+                            let wear_boost = 0.25 + 0.55 * clamp(material.mg_sh_b.w * (0.35 + 0.65 * mg_high), 0.0, 1.0);
+                            let spec_tint = mix(
+                                material.mg_reflect_color.rgb,
+                                material.mg_reflect_color.rgb * max(base_rgb, vec3<f32>(0.15)),
+                                clamp(material.mg_pattern_ch_scale.w, 0.0, 1.0),
+                            );
+                            let spec_val = pow(ndoth, spec_pow) * refl_w * wear_boost;
+                            spec_rgb = globals.sun.rgb * globals.params.x * spec_tint * spec_val;
+                        } else if (material.flags.x > 0.5 || material.flags.y > 0.5) {
+                            // Subtle Blinn-Phong surface sheen on textured/normal-mapped character arms & weapons.
+                            let spec_val = pow(ndoth, 28.0) * 0.14;
+                            spec_rgb = globals.sun.rgb * globals.params.x * vec3<f32>(spec_val);
+                        }
                     }
                 }
             }
 
             // Subtle stylized Fresnel rim light so arms, tattoos, and 3D weapons pop against Sanctuary.
             if (material.flags.w <= 0.5) {
-                let rim = pow(1.0 - ndotv_shaded, 3.2) * select(0.14, 0.22, material.mg_flags.x > 0.5);
+                let rim = pow(max(1.0 - ndotv_shaded, 0.0), 3.2) * select(0.14, 0.22, material.mg_flags.x > 0.5);
                 rim_rgb = (globals.sky_upper.rgb + globals.sun.rgb * 0.25) * globals.params.x * rim;
             }
 
