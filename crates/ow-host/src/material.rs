@@ -489,6 +489,223 @@ impl SkyInputs {
     }
 }
 
+/// Texture coordinate wrapping mode read from a `Texture2D`'s `AddressX`/`AddressY` tags (`TA_Wrap` default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TexAddressMode {
+    #[default]
+    Wrap,
+    Clamp,
+    Mirror,
+}
+
+impl TexAddressMode {
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "TA_Clamp" => TexAddressMode::Clamp,
+            "TA_Mirror" => TexAddressMode::Mirror,
+            _ => TexAddressMode::Wrap,
+        }
+    }
+}
+
+/// One static component mask entry decoded from a cooked `MaterialInstanceConstant`'s static parameter set
+/// (`tools/material_static_parameters.py`, **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StaticComponentMask {
+    pub r: bool,
+    pub g: bool,
+    pub b: bool,
+    pub a: bool,
+}
+
+impl StaticComponentMask {
+    pub const RGB: Self = Self {
+        r: true,
+        g: true,
+        b: true,
+        a: false,
+    };
+
+    pub const fn new(r: bool, g: bool, b: bool, a: bool) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// RGB channel mask as `0.0`/`1.0` flags for WGSL `select_channels`.
+    pub const fn rgb_mask_f32(self) -> [f32; 3] {
+        [
+            if self.r { 1.0 } else { 0.0 },
+            if self.g { 1.0 } else { 0.0 },
+            if self.b { 1.0 } else { 0.0 },
+        ]
+    }
+
+    /// If exactly one of R/G/B is set, returns its channel index (`0` = R, `1` = G, `2` = B).
+    pub const fn single_rgb_channel(self) -> Option<u32> {
+        match (self.r, self.g, self.b) {
+            (true, false, false) => Some(0),
+            (false, true, false) => Some(1),
+            (false, false, true) => Some(2),
+            _ => None,
+        }
+    }
+}
+
+/// Static parameters decoded from a cooked `MaterialInstanceConstant`'s trailing bytes after its tagged properties
+/// (`tools/material_static_parameters.py`, **UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MicStaticParameters {
+    /// `(parameter_name, value, override_flag)` entries.
+    pub switches: Vec<(String, bool, bool)>,
+    /// `(parameter_name, mask, override_flag)` entries.
+    pub component_masks: Vec<(String, StaticComponentMask, bool)>,
+}
+
+/// Clean-room binary decoder for the trailing bytes a cooked 832/46 `MaterialInstanceConstant` keeps after its
+/// tagged properties when `bHasStaticPermutationResource` is set (`tools/material_static_parameters.py`).
+///
+/// Enforces exact byte bounds and refuses unless every trailing byte is consumed cleanly. **UNVERIFIED** in the
+/// running game.
+pub fn decode_mic_static_parameters(
+    tail: &[u8],
+    names: &[String],
+) -> Result<MicStaticParameters, String> {
+    struct Cur<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Cur<'a> {
+        fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+            let end = self
+                .pos
+                .checked_add(n)
+                .ok_or_else(|| format!("tail offset overflow at {}", self.pos))?;
+            if end > self.data.len() {
+                return Err(format!(
+                    "truncated MIC static tail at {} (+{} of {})",
+                    self.pos,
+                    n,
+                    self.data.len()
+                ));
+            }
+            let slice = &self.data[self.pos..end];
+            self.pos = end;
+            Ok(slice)
+        }
+        fn i32(&mut self) -> Result<i32, String> {
+            let b = self.take(4)?;
+            Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        }
+        fn count(&mut self, record_size: usize) -> Result<usize, String> {
+            let v = self.i32()?;
+            let n = usize::try_from(v)
+                .ok()
+                .filter(|&n| n <= 4096)
+                .ok_or_else(|| format!("implausible MIC static count {v} at {}", self.pos - 4))?;
+            let bytes = n
+                .checked_mul(record_size)
+                .and_then(|b| self.pos.checked_add(b))
+                .ok_or_else(|| format!("MIC static count overflow {v}"))?;
+            if bytes > self.data.len() {
+                return Err(format!(
+                    "MIC static count {v} exceeds tail at {}",
+                    self.pos - 4
+                ));
+            }
+            Ok(n)
+        }
+        fn boolean(&mut self) -> Result<bool, String> {
+            match self.i32()? {
+                0 => Ok(false),
+                1 => Ok(true),
+                other => Err(format!("non-boolean {other} in MIC static tail at {}", self.pos - 4)),
+            }
+        }
+        fn name(&mut self, names: &[String]) -> Result<String, String> {
+            let idx = self.i32()?;
+            let num = self.i32()?;
+            let u = usize::try_from(idx)
+                .ok()
+                .filter(|&u| u < names.len())
+                .ok_or_else(|| format!("bad name ({idx}, {num}) in MIC static tail"))?;
+            if num < 0 {
+                return Err(format!("negative name number ({idx}, {num}) in MIC static tail"));
+            }
+            Ok(if num == 0 {
+                names[u].clone()
+            } else {
+                format!("{}_{}", names[u], num - 1)
+            })
+        }
+    }
+
+    let mut cur = Cur { data: tail, pos: 0 };
+    // 1. Leading compiled material_resource block.
+    if cur.count(4)? != 0 {
+        return Err("MIC static resource has compile error strings; not decoded".into());
+    }
+    if cur.count(8)? != 0 {
+        return Err("MIC static resource has texture dependency map entries; not decoded".into());
+    }
+    let _max_tex_dep = cur.i32()?;
+    let _res_id = cur.take(16)?;
+    let _user_texcoords = cur.i32()?;
+    let tex_count = cur.count(4)?;
+    let _ = cur.take(tex_count * 4)?;
+    let _flag_words = cur.take(6 * 4)?;
+    let lookup_count = cur.count(16)?;
+    let _ = cur.take(lookup_count * 16)?;
+    let _trailing_word = cur.i32()?;
+
+    // 2. Static parameter set.
+    let _base_material_id = cur.take(16)?;
+    let switch_count = cur.count(32)?;
+    let mut switches = Vec::with_capacity(switch_count);
+    for _ in 0..switch_count {
+        let name = cur.name(names)?;
+        let value = cur.boolean()?;
+        let ov = cur.boolean()?;
+        let _guid = cur.take(16)?;
+        switches.push((name, value, ov));
+    }
+    let mask_count = cur.count(44)?;
+    let mut component_masks = Vec::with_capacity(mask_count);
+    for _ in 0..mask_count {
+        let name = cur.name(names)?;
+        let r = cur.boolean()?;
+        let g = cur.boolean()?;
+        let b = cur.boolean()?;
+        let a = cur.boolean()?;
+        let ov = cur.boolean()?;
+        let _guid = cur.take(16)?;
+        component_masks.push((name, StaticComponentMask::new(r, g, b, a), ov));
+    }
+    let normal_count = cur.count(29)?;
+    for _ in 0..normal_count {
+        let _name = cur.name(names)?;
+        let _compression = cur.take(1)?;
+        let _ov = cur.boolean()?;
+        let _guid = cur.take(16)?;
+    }
+    let terrain_count = cur.count(32)?;
+    for _ in 0..terrain_count {
+        let _name = cur.name(names)?;
+        let _ov = cur.boolean()?;
+        let _guid = cur.take(16)?;
+        let _weightmap_index = cur.i32()?;
+    }
+    if cur.pos != tail.len() {
+        return Err(format!(
+            "{} trailing bytes left after MIC static parameters",
+            tail.len() - cur.pos
+        ));
+    }
+    Ok(MicStaticParameters {
+        switches,
+        component_masks,
+    })
+}
+
 /// What the packages say about one material.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -511,6 +728,9 @@ pub struct MaterialInfo {
     /// The chain's named RGBA vectors (`VectorParameterValues` / `MaterialExpressionVectorParameter`), base defaults
     /// first, each nearer level replacing a name in place.
     pub vectors: Vec<(String, [f32; 4])>,
+    /// Decoded static component masks from leaf-to-parent `MaterialInstanceConstant` static permutations
+    /// (`p_WeapClassSelect`, `p_PatternChannel`, `p_DecalChannel`, etc.; **UNVERIFIED**).
+    pub static_component_masks: Vec<(String, StaticComponentMask)>,
     pub diffuse: DiffuseSource,
     /// Normal-map texture paths (`Channel::Normal` parameters, inspected fallbacks, and cooked `_Nrm`/`_Norm` fallbacks).
     pub normal_candidates: Vec<String>,
@@ -539,6 +759,7 @@ impl MaterialInfo {
             expression_classes: Vec::new(),
             scalars: Vec::new(),
             vectors: Vec::new(),
+            static_component_masks: Vec::new(),
             diffuse: DiffuseSource::None,
             normal_candidates: Vec::new(),
             emissive_candidates: Vec::new(),
@@ -571,6 +792,15 @@ impl MaterialInfo {
             .find(|(n, _)| n.to_lowercase() == folded)
             .map(|&(_, v)| v)
     }
+
+    /// A named static component mask of the chain (`p_WeapClassSelect`, `p_PatternChannel`, `p_DecalChannel`, ...).
+    pub fn static_mask(&self, name: &str) -> Option<StaticComponentMask> {
+        let folded = name.to_ascii_lowercase();
+        self.static_component_masks
+            .iter()
+            .find(|(n, _)| n.to_ascii_lowercase() == folded)
+            .map(|&(_, m)| m)
+    }
 }
 
 /// Every scene material's [`MaterialInfo`], and the textures the fallback rules name that the scene does not hold.
@@ -592,6 +822,7 @@ impl MaterialLibrary {
         );
         let mut resolved_refs: ResolvedRefCache = DetMap::new();
         let mut level_paths: LevelPathCache = DetMap::new();
+        let mut param_children: BaseParamChildCache = DetMap::new();
         for (path, material) in scene.materials.iter() {
             let info = match &classes {
                 (Ok(instance), Ok(base)) => {
@@ -604,6 +835,7 @@ impl MaterialLibrary {
                         extra: &mut library.textures,
                         resolved_refs: &mut resolved_refs,
                         level_paths: &mut level_paths,
+                        param_children: &mut param_children,
                     };
                     reader.material(path, material)
                 }
@@ -891,6 +1123,7 @@ impl MaterialLibrary {
             );
             let mut resolved_refs: ResolvedRefCache = DetMap::new();
             let mut level_paths: LevelPathCache = DetMap::new();
+            let mut param_children: BaseParamChildCache = DetMap::new();
             let mut reader = Reader {
                 defs,
                 space,
@@ -900,6 +1133,7 @@ impl MaterialLibrary {
                 extra: &mut self.textures,
                 resolved_refs: &mut resolved_refs,
                 level_paths: &mut level_paths,
+                param_children: &mut param_children,
             };
             reader.material(want_short, &temp_mat)
         } else {
@@ -945,6 +1179,7 @@ impl MaterialLibrary {
             );
             let mut resolved_refs: ResolvedRefCache = DetMap::new();
             let mut level_paths: LevelPathCache = DetMap::new();
+            let mut param_children: BaseParamChildCache = DetMap::new();
             let mut reader = Reader {
                 defs,
                 space,
@@ -954,6 +1189,7 @@ impl MaterialLibrary {
                 extra: &mut self.textures,
                 resolved_refs: &mut resolved_refs,
                 level_paths: &mut level_paths,
+                param_children: &mut param_children,
             };
             reader.material(want_short, &temp_mat)
         } else {
@@ -1046,7 +1282,7 @@ impl MaterialLibrary {
             }
         }
 
-        // Decode primary non-stub normal, `p_Masks`, and `p_Pattern`/`p_Camo` textures when present and decodable.
+        // Decode primary non-stub normal, `p_Masks`, `p_Pattern`/`p_Camo`, `p_Decal`, and `P_SimpleReflect` textures.
         let normal_texture = normal
             .iter()
             .filter(|c| !c.stub && !is_stub_texture(&c.path))
@@ -1056,7 +1292,31 @@ impl MaterialLibrary {
             .find_map(|key| named_textures.get(*key))
             .filter(|p| !is_stub_texture(p))
             .and_then(|p| decode_texture(defs, scene, self, p).ok());
-        let pattern_texture = SKINNED_PATTERN_PARAMS
+        let pattern_path = SKINNED_PATTERN_PARAMS
+            .iter()
+            .find_map(|key| named_textures.get(*key))
+            .filter(|p| !is_stub_texture(p))
+            .cloned();
+        let pattern_address = pattern_path
+            .as_deref()
+            .map(|p| texture_address_modes(defs, scene, self, p))
+            .unwrap_or([TexAddressMode::Wrap; 2]);
+        let pattern_texture = pattern_path
+            .as_deref()
+            .and_then(|p| decode_texture(defs, scene, self, p).ok());
+        let decal_path = SKINNED_DECAL_PARAMS
+            .iter()
+            .find_map(|key| named_textures.get(*key))
+            .filter(|p| !is_stub_texture(p))
+            .cloned();
+        let decal_address = decal_path
+            .as_deref()
+            .map(|p| texture_address_modes(defs, scene, self, p))
+            .unwrap_or([TexAddressMode::Wrap; 2]);
+        let decal_texture = decal_path
+            .as_deref()
+            .and_then(|p| decode_texture(defs, scene, self, p).ok());
+        let reflect_texture = SKINNED_REFLECT_PARAMS
             .iter()
             .find_map(|key| named_textures.get(*key))
             .filter(|p| !is_stub_texture(p))
@@ -1072,11 +1332,12 @@ impl MaterialLibrary {
             [0.0, 0.0, 0.0]
         };
 
-        let master_gun_params = extract_master_gun_params(
+        let master_gun_params = extract_master_gun_params_with_masks(
             info.base.as_deref(),
             &named_textures,
             &info.scalars,
             &info.vectors,
+            &info.static_component_masks,
             emissive_color,
         );
 
@@ -1095,16 +1356,60 @@ impl MaterialLibrary {
             named_textures,
             scalars: info.scalars,
             vectors: info.vectors,
+            static_component_masks: info.static_component_masks,
             normal_texture,
             masks_texture,
             pattern_texture,
+            decal_texture,
+            reflect_texture,
+            pattern_address,
+            decal_address,
             master_gun_params,
         }
     }
 }
 
+/// Reads `AddressX` / `AddressY` enum tags of `path` from its owning `Texture2D` export (`TA_Wrap` default).
+fn texture_address_modes(
+    defs: &DefStore,
+    scene: &Scene,
+    library: &MaterialLibrary,
+    path: &str,
+) -> [TexAddressMode; 2] {
+    let Some(holder) = scene
+        .textures
+        .get(path)
+        .or_else(|| library.textures.get(path))
+        .and_then(|t| t.holder.as_ref())
+    else {
+        return [TexAddressMode::Wrap; 2];
+    };
+    let pkg = defs.packages().get(holder.package);
+    let Ok(walked) = ow_package::props::read_tagged(
+        pkg,
+        holder.export,
+        ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+        &ow_package::props::NoArrayTypes,
+    ) else {
+        return [TexAddressMode::Wrap; 2];
+    };
+    let read_axis = |prop: &str| -> TexAddressMode {
+        walked
+            .entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(prop) && e.index == 0)
+            .and_then(|e| match &e.value {
+                ow_package::props::PropValue::Enum(name) => Some(TexAddressMode::from_name(name)),
+                _ => None,
+            })
+            .unwrap_or(TexAddressMode::Wrap)
+    };
+    [read_axis("AddressX"), read_axis("AddressY")]
+}
+
 /// Priority-ordered lowercase parameter names for skinned normal maps (**UNVERIFIED** host approximation).
 const SKINNED_NORMAL_PARAMS: &[&str] = &[
+    "p_normalscopesemissive",
     "p_normal",
     "normal",
     "normalmap",
@@ -1119,6 +1424,12 @@ const SKINNED_MASKS_PARAMS: &[&str] = &["p_masks", "masks", "p_mask", "mask_map"
 
 /// Priority-ordered lowercase parameter names for `Master_Gun` pattern/camo textures (**UNVERIFIED**).
 const SKINNED_PATTERN_PARAMS: &[&str] = &["p_pattern", "p_camo", "p_patterntex", "pattern", "camo"];
+
+/// Priority-ordered lowercase parameter names for `Master_Gun` decal/logo/metal-pattern textures (**UNVERIFIED**).
+const SKINNED_DECAL_PARAMS: &[&str] = &["p_decal", "decal"];
+
+/// Priority-ordered lowercase parameter names for `Master_Gun` reflection environment maps (**UNVERIFIED**).
+const SKINNED_REFLECT_PARAMS: &[&str] = &["p_simplereflect", "simplereflect"];
 
 /// Clean-room GPU uniform inputs for Borderlands 2 `Master_Gun` weapon shading, extracted from
 /// `MaterialInstanceConstant` chains following our clean-room notes in `tools/weapon_paint_model.py` and
@@ -1150,33 +1461,49 @@ pub struct MasterGunGpuParams {
     pub shadows_intensity: f32,
     /// Pattern/camo tint (`p_PatternColor`, linear RGB).
     pub pattern_color: [f32; 3],
+    /// Static component mask for `p_Pattern` (`p_PatternChannel`, 0/1 per RGB channel; single channel broadcasts).
+    pub pattern_channels: [f32; 3],
     /// Per-zone squared mask weights for the pattern layer (`p_PatternChannelScale`).
     pub pattern_channel_scale: [f32; 3],
     /// Pattern UV `[scale_u, scale_v, offset_u, offset_v]` (`p_PatternScalePosition` / `p_PatternUV` / `p_PatternScale`).
     pub pattern_scale_offset: [f32; 4],
     /// `0.0` multiplies paint by pattern; `1.0` replaces paint with pattern (`p_ReplacePattern`).
     pub replace_pattern: f32,
-    /// Metallic/specular reflection tint (`p_ReflectColor`, linear RGB).
+    /// Decal tint (`p_DecalColor`, linear RGB).
+    pub decal_color: [f32; 3],
+    /// Static component mask for `p_Decal` (`p_DecalChannel`, 0/1 per RGB channel; single channel broadcasts).
+    pub decal_channels: [f32; 3],
+    /// Per-zone squared mask weights for the decal layer (vector parameter `p_DecalChannel`).
+    pub decal_channel_scale: [f32; 3],
+    /// Decal UV `[scale_u, scale_v, offset_u, offset_v]` (`p_DecalScalePosition`).
+    pub decal_scale_offset: [f32; 4],
+    /// Decal rotation in multiples of pi (`p_DecalRotate`).
+    pub decal_rotate: f32,
+    /// `1.0` full-colour decal using decal alpha, `0.0` single-channel decal (`p_UseFullColorDecal`).
+    pub use_full_color_decal: f32,
+    /// `0.0` multiplies paint by decal; `1.0` replaces paint with decal (`p_ReplaceDecal`).
+    pub replace_decal: f32,
+    /// Environment reflection tint (`p_ReflectColor`, linear RGB).
     pub reflect_color: [f32; 3],
     /// Per-zone reflection weights (`p_ReflectionChannelScale`).
     pub reflect_channel_scale: [f32; 3],
     /// `0.0` additive reflection tint, `1.0` colour-tinted metallic reflection (`p_ReflectColorScale`).
     pub reflect_color_scale: f32,
-    /// Edge-wear metallic boost (`p_Wear`, `UNVERIFIED` clean-room approximation).
+    /// Retained for API compatibility (`p_Wear`, `UNVERIFIED`).
     pub wear: f32,
-    /// Blinn-Phong specular exponent (`p_SpecPower` / `p_SpecularPower`, `UNVERIFIED`).
+    /// Retained for API compatibility (`p_SpecPower` / `p_SpecularPower`, `UNVERIFIED`).
     pub spec_power: f32,
-    /// `p_Diffuse` detail atlas channel (`0` = R, `1` = G, `2` = B, `3` = luminance / full RGB).
+    /// `p_Diffuse` detail atlas channel (`0` = R, `1` = G, `2` = B from `p_WeapClassSelect`; `3` = unresolved).
     pub detail_channel: u32,
-    /// Compiled `Master_Gun` albedo scale (`0.4` in `tools/weapon_paint_model.py`, default `0.45`; `UNVERIFIED`).
+    /// Albedo scale factor (`0.4` in compiled BL2 shaders; calibrated for host linear lighting; `UNVERIFIED`).
     pub diffuse_scale: f32,
-    /// Optional linear RGB emissive colour if an emissive source is present (zeroed by default).
+    /// Optional linear RGB emissive colour (`p_EmissiveColor * p_EmissiveScale` on `Master_Gun`; zeroed by default).
     pub emissive_color: [f32; 3],
 }
 
 impl Default for MasterGunGpuParams {
     fn default() -> Self {
-        let base = [0.22, 0.24, 0.27];
+        let base = [1.0, 1.0, 1.0];
         Self {
             enabled: false,
             d_color: base,
@@ -1189,19 +1516,27 @@ impl Default for MasterGunGpuParams {
             midtone_c: base,
             hilight_c: base,
             shadow_c: base,
-            highlights_intensity: 1.0,
-            shadows_intensity: 1.0,
+            highlights_intensity: 2.0,
+            shadows_intensity: 2.0,
             pattern_color: [1.0, 1.0, 1.0],
+            pattern_channels: [1.0, 1.0, 1.0],
             pattern_channel_scale: [0.0, 0.0, 0.0],
             pattern_scale_offset: [1.0, 1.0, 0.0, 0.0],
             replace_pattern: 0.0,
-            reflect_color: [0.35, 0.38, 0.42],
-            reflect_channel_scale: [0.6, 0.6, 0.6],
-            reflect_color_scale: 0.5,
+            decal_color: [1.0, 1.0, 1.0],
+            decal_channels: [1.0, 1.0, 1.0],
+            decal_channel_scale: [0.0, 0.0, 0.0],
+            decal_scale_offset: [1.0, 1.0, 0.0, 0.0],
+            decal_rotate: 0.0,
+            use_full_color_decal: 1.0,
+            replace_decal: 0.0,
+            reflect_color: [1.0, 1.0, 1.0],
+            reflect_channel_scale: [1.0, 1.0, 1.0],
+            reflect_color_scale: 1.0,
             wear: 0.35,
             spec_power: 24.0,
             detail_channel: 3,
-            diffuse_scale: 0.45,
+            diffuse_scale: 0.80,
             emissive_color: [0.0, 0.0, 0.0],
         }
     }
@@ -1212,28 +1547,37 @@ impl MasterGunGpuParams {
     pub fn sanitized(self) -> Self {
         let clean_rgb = |c: [f32; 3], fallback: [f32; 3]| -> [f32; 3] {
             if c.iter().all(|v| v.is_finite() && *v >= 0.0) {
-                [c[0].min(8.0), c[1].min(8.0), c[2].min(8.0)]
+                [c[0].min(32.0), c[1].min(32.0), c[2].min(32.0)]
             } else {
                 fallback
             }
         };
+        let clean_mask = |c: [f32; 3]| -> [f32; 3] {
+            [
+                if c[0].is_finite() && c[0] > 0.5 { 1.0 } else { 0.0 },
+                if c[1].is_finite() && c[1] > 0.5 { 1.0 } else { 0.0 },
+                if c[2].is_finite() && c[2] > 0.5 { 1.0 } else { 0.0 },
+            ]
+        };
         let clean_f = |v: f32, lo: f32, hi: f32, fallback: f32| -> f32 {
             if v.is_finite() { v.clamp(lo, hi) } else { fallback }
         };
-        let d_color = clean_rgb(self.d_color, [0.22, 0.24, 0.27]);
+        let clean_uv4 = |v: [f32; 4]| -> [f32; 4] {
+            if v.iter().all(|x| x.is_finite()) {
+                [
+                    v[0].clamp(-256.0, 256.0),
+                    v[1].clamp(-256.0, 256.0),
+                    v[2].clamp(-256.0, 256.0),
+                    v[3].clamp(-256.0, 256.0),
+                ]
+            } else {
+                [1.0, 1.0, 0.0, 0.0]
+            }
+        };
+        let d_color = clean_rgb(self.d_color, [1.0, 1.0, 1.0]);
         let midtone_a = clean_rgb(self.midtone_a, d_color);
         let midtone_b = clean_rgb(self.midtone_b, d_color);
         let midtone_c = clean_rgb(self.midtone_c, d_color);
-        let pat_uv = if self.pattern_scale_offset.iter().all(|v| v.is_finite()) {
-            [
-                self.pattern_scale_offset[0].clamp(-64.0, 64.0),
-                self.pattern_scale_offset[1].clamp(-64.0, 64.0),
-                self.pattern_scale_offset[2].clamp(-64.0, 64.0),
-                self.pattern_scale_offset[3].clamp(-64.0, 64.0),
-            ]
-        } else {
-            [1.0, 1.0, 0.0, 0.0]
-        };
         Self {
             enabled: self.enabled,
             d_color,
@@ -1246,19 +1590,27 @@ impl MasterGunGpuParams {
             midtone_c,
             hilight_c: clean_rgb(self.hilight_c, midtone_c),
             shadow_c: clean_rgb(self.shadow_c, midtone_c),
-            highlights_intensity: clean_f(self.highlights_intensity, 0.0, 4.0, 1.0),
-            shadows_intensity: clean_f(self.shadows_intensity, 0.0, 4.0, 1.0),
+            highlights_intensity: clean_f(self.highlights_intensity, 0.0, 16.0, 2.0),
+            shadows_intensity: clean_f(self.shadows_intensity, 0.0, 16.0, 2.0),
             pattern_color: clean_rgb(self.pattern_color, [1.0, 1.0, 1.0]),
+            pattern_channels: clean_mask(self.pattern_channels),
             pattern_channel_scale: clean_rgb(self.pattern_channel_scale, [0.0, 0.0, 0.0]),
-            pattern_scale_offset: pat_uv,
+            pattern_scale_offset: clean_uv4(self.pattern_scale_offset),
             replace_pattern: clean_f(self.replace_pattern, 0.0, 1.0, 0.0),
-            reflect_color: clean_rgb(self.reflect_color, [0.35, 0.38, 0.42]),
-            reflect_channel_scale: clean_rgb(self.reflect_channel_scale, [0.6, 0.6, 0.6]),
-            reflect_color_scale: clean_f(self.reflect_color_scale, 0.0, 1.0, 0.5),
+            decal_color: clean_rgb(self.decal_color, [1.0, 1.0, 1.0]),
+            decal_channels: clean_mask(self.decal_channels),
+            decal_channel_scale: clean_rgb(self.decal_channel_scale, [0.0, 0.0, 0.0]),
+            decal_scale_offset: clean_uv4(self.decal_scale_offset),
+            decal_rotate: clean_f(self.decal_rotate, -16.0, 16.0, 0.0),
+            use_full_color_decal: clean_f(self.use_full_color_decal, 0.0, 1.0, 1.0),
+            replace_decal: clean_f(self.replace_decal, 0.0, 1.0, 0.0),
+            reflect_color: clean_rgb(self.reflect_color, [1.0, 1.0, 1.0]),
+            reflect_channel_scale: clean_rgb(self.reflect_channel_scale, [1.0, 1.0, 1.0]),
+            reflect_color_scale: clean_f(self.reflect_color_scale, 0.0, 1.0, 1.0),
             wear: clean_f(self.wear, 0.0, 2.0, 0.35),
             spec_power: clean_f(self.spec_power, 2.0, 128.0, 24.0),
             detail_channel: self.detail_channel.min(3),
-            diffuse_scale: clean_f(self.diffuse_scale, 0.05, 2.0, 0.45),
+            diffuse_scale: clean_f(self.diffuse_scale, 0.05, 4.0, 0.80),
             emissive_color: clean_rgb(self.emissive_color, [0.0, 0.0, 0.0]),
         }
     }
@@ -1266,16 +1618,33 @@ impl MasterGunGpuParams {
 
 /// Extracts [`MasterGunGpuParams`] from a resolved material chain's base path, named textures, scalars, and vectors.
 ///
-/// Accepts both the compiled BL2 parameter names from `tools/weapon_paint_model.py` (`p_AColorMidtone`,
-/// `p_PatternScalePosition`, etc.) and common shorthand aliases (`p_MidtoneA`, `p_PatternScale`, `p_PatternUV`,
-/// `p_Wear`, `p_SpecPower`, `p_SpecularPower`). Returns `None` when the chain shows no `Master_Gun` indicators.
-///
+/// Convenience wrapper around [`extract_master_gun_params_with_masks`] with no static component masks.
 /// **Status: UNVERIFIED** clean-room extraction (AGENTS.md rule 7).
 pub fn extract_master_gun_params(
     base: Option<&str>,
     named_textures: &DetMap<String, String>,
     scalars: &[(String, f32)],
     vectors: &[(String, [f32; 4])],
+    emissive_color: [f32; 3],
+) -> Option<MasterGunGpuParams> {
+    extract_master_gun_params_with_masks(base, named_textures, scalars, vectors, &[], emissive_color)
+}
+
+/// Extracts [`MasterGunGpuParams`] from a resolved material chain's base path, named textures, scalars, vectors,
+/// and decoded static component masks (`p_WeapClassSelect`, `p_PatternChannel`, `p_DecalChannel`).
+///
+/// Accepts both the compiled BL2 parameter names from `tools/weapon_paint_model.py` (`p_AColorMidtone`,
+/// `p_PatternScalePosition`, `p_DecalScalePosition`, etc.) and common shorthand aliases (`p_MidtoneA`,
+/// `p_PatternScale`, `p_PatternUV`, `p_Wear`, `p_SpecPower`, `p_SpecularPower`). Returns `None` when the chain
+/// shows no `Master_Gun` indicators.
+///
+/// **Status: UNVERIFIED** clean-room extraction (AGENTS.md rule 7).
+pub fn extract_master_gun_params_with_masks(
+    base: Option<&str>,
+    named_textures: &DetMap<String, String>,
+    scalars: &[(String, f32)],
+    vectors: &[(String, [f32; 4])],
+    static_masks: &[(String, StaticComponentMask)],
     emissive_color: [f32; 3],
 ) -> Option<MasterGunGpuParams> {
     let find_scalar = |names: &[&str]| -> Option<f32> {
@@ -1307,12 +1676,15 @@ pub fn extract_master_gun_params(
             .and_then(valid_rgb)
             .unwrap_or(default)
     };
+    let find_mask = |name: &str| -> Option<StaticComponentMask> {
+        static_masks
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|&(_, m)| m)
+    };
 
     let has_base = base.is_some_and(|b| b.to_ascii_lowercase().contains("master_gun"));
     let has_masks = SKINNED_MASKS_PARAMS
-        .iter()
-        .any(|k| named_textures.contains_key(*k));
-    let has_pattern = SKINNED_PATTERN_PARAMS
         .iter()
         .any(|k| named_textures.contains_key(*k));
     let has_paint_vec = find_vec4(&[
@@ -1330,7 +1702,7 @@ pub fn extract_master_gun_params(
         return None;
     }
 
-    let d_color = find_rgb(&["p_dcolor"], [0.22, 0.24, 0.27]);
+    let d_color = find_rgb(&["p_dcolor"], [1.0, 1.0, 1.0]);
 
     let midtone_a = find_rgb(&["p_acolormidtone", "p_midtonea"], d_color);
     let hilight_a = find_rgb(&["p_acolorhilight", "p_hilighta", "p_highlighta"], midtone_a);
@@ -1345,18 +1717,15 @@ pub fn extract_master_gun_params(
     let shadow_c = find_rgb(&["p_ccolorshadow", "p_shadowc"], midtone_c);
 
     let highlights_intensity =
-        find_scalar(&["p_highlightsintensity", "p_highlightintensity"]).unwrap_or(1.0);
+        find_scalar(&["p_highlightsintensity", "p_highlightintensity"]).unwrap_or(2.0);
     let shadows_intensity =
-        find_scalar(&["p_shadowsintensity", "p_shadowintensity"]).unwrap_or(1.0);
+        find_scalar(&["p_shadowsintensity", "p_shadowintensity"]).unwrap_or(2.0);
 
     let pattern_color = find_rgb(&["p_patterncolor"], [1.0, 1.0, 1.0]);
-    let default_pat_scale = if has_pattern {
-        [0.7, 0.7, 0.7]
-    } else {
-        [0.0, 0.0, 0.0]
-    };
-    let pattern_channel_scale =
-        find_rgb(&["p_patternchannelscale", "p_patternchannel"], default_pat_scale);
+    let pattern_channels = find_mask("p_PatternChannel")
+        .map(StaticComponentMask::rgb_mask_f32)
+        .unwrap_or([1.0, 1.0, 1.0]);
+    let pattern_channel_scale = find_rgb(&["p_patternchannelscale"], [0.0, 0.0, 0.0]);
     let pattern_scale_offset =
         if let Some(v) = find_vec4(&["p_patternscaleposition", "p_patternuv", "p_patternscale"]) {
             let sx = if v[0].abs() > 1e-4 { v[0] } else { 1.0 };
@@ -1370,14 +1739,46 @@ pub fn extract_master_gun_params(
         };
     let replace_pattern = find_scalar(&["p_replacepattern"]).unwrap_or(0.0);
 
-    let reflect_color = find_rgb(&["p_reflectcolor"], [0.35, 0.38, 0.42]);
+    let decal_color = find_rgb(&["p_decalcolor"], [1.0, 1.0, 1.0]);
+    let decal_channels = find_mask("p_DecalChannel")
+        .map(StaticComponentMask::rgb_mask_f32)
+        .unwrap_or([1.0, 1.0, 1.0]);
+    let decal_channel_scale = find_rgb(&["p_decalchannel"], [0.0, 0.0, 0.0]);
+    let decal_scale_offset = if let Some(v) = find_vec4(&["p_decalscaleposition"]) {
+        let sx = if v[0].abs() > 1e-4 { v[0] } else { 1.0 };
+        let sy = if v[1].abs() > 1e-4 { v[1] } else { 1.0 };
+        [sx, sy, v[2], v[3]]
+    } else {
+        [1.0, 1.0, 0.0, 0.0]
+    };
+    let decal_rotate = find_scalar(&["p_decalrotate"]).unwrap_or(0.0);
+    let use_full_color_decal = find_scalar(&["p_usefullcolordecal"]).unwrap_or(1.0);
+    let replace_decal = find_scalar(&["p_replacedecal"]).unwrap_or(0.0);
+
+    let reflect_color = find_rgb(&["p_reflectcolor"], [1.0, 1.0, 1.0]);
     let reflect_channel_scale =
-        find_rgb(&["p_reflectionchannelscale", "p_reflectchannelscale"], [0.6, 0.6, 0.6]);
-    let reflect_color_scale = find_scalar(&["p_reflectcolorscale"]).unwrap_or(0.5);
+        find_rgb(&["p_reflectionchannelscale", "p_reflectchannelscale"], [1.0, 1.0, 1.0]);
+    let reflect_color_scale = find_scalar(&["p_reflectcolorscale"]).unwrap_or(1.0);
+
+    let detail_channel = find_mask("p_WeapClassSelect")
+        .and_then(StaticComponentMask::single_rgb_channel)
+        .unwrap_or(3);
 
     let wear = find_scalar(&["p_wear", "p_edgewear", "p_wearamount"]).unwrap_or(0.35);
     let spec_power =
         find_scalar(&["p_specpower", "p_specularpower", "p_gloss"]).unwrap_or(24.0);
+
+    // Master_Gun's p_EmissiveColor uses p_NormalScopesEmissive's blue channel mask when non-zero.
+    let mg_emissive = if emissive_color.iter().any(|&c| c > 0.0) {
+        emissive_color
+    } else if let Some(ec) = find_vec4(&["p_emissivecolor"]).and_then(valid_rgb)
+        && ec.iter().any(|&c| c > 0.001)
+    {
+        let scale = find_scalar(&["p_emissivescale"]).unwrap_or(1.0).clamp(0.0, 8.0);
+        [ec[0] * scale, ec[1] * scale, ec[2] * scale]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
 
     Some(
         MasterGunGpuParams {
@@ -1395,17 +1796,25 @@ pub fn extract_master_gun_params(
             highlights_intensity,
             shadows_intensity,
             pattern_color,
+            pattern_channels,
             pattern_channel_scale,
             pattern_scale_offset,
             replace_pattern,
+            decal_color,
+            decal_channels,
+            decal_channel_scale,
+            decal_scale_offset,
+            decal_rotate,
+            use_full_color_decal,
+            replace_decal,
             reflect_color,
             reflect_channel_scale,
             reflect_color_scale,
             wear,
             spec_power,
-            detail_channel: 3,
-            diffuse_scale: 0.45,
-            emissive_color,
+            detail_channel,
+            diffuse_scale: 0.80,
+            emissive_color: mg_emissive,
         }
         .sanitized(),
     )
@@ -1428,13 +1837,23 @@ pub struct SkinnedMaterialResolved {
     pub named_textures: DetMap<String, String>,
     pub scalars: Vec<(String, f32)>,
     pub vectors: Vec<(String, [f32; 4])>,
-    /// Decoded tangent-space normal map (`p_Normal`, `Normal`, `NormalMap`, `Normal_Map`, or cooked `_Nrm`).
+    /// Decoded static component masks (`p_WeapClassSelect`, `p_PatternChannel`, `p_DecalChannel`, ...).
+    pub static_component_masks: Vec<(String, StaticComponentMask)>,
+    /// Decoded tangent-space normal map (`p_NormalScopesEmissive`, `p_Normal`, `Normal`, `NormalMap`, or cooked `_Nrm`).
     pub normal_texture: Option<ow_assets::texture::TextureAsset>,
     /// Decoded `Master_Gun` stacked light/zone mask texture (`p_Masks`).
     pub masks_texture: Option<ow_assets::texture::TextureAsset>,
     /// Decoded `Master_Gun` pattern/camo texture (`p_Pattern`, `p_Camo`).
     pub pattern_texture: Option<ow_assets::texture::TextureAsset>,
-    /// Extracted GPU `Master_Gun` paint/wear/specular parameters (`UNVERIFIED`).
+    /// Decoded `Master_Gun` decal/logo/metal-pattern texture (`p_Decal`).
+    pub decal_texture: Option<ow_assets::texture::TextureAsset>,
+    /// Decoded `Master_Gun` reflection environment map (`P_SimpleReflect`).
+    pub reflect_texture: Option<ow_assets::texture::TextureAsset>,
+    /// Installed `[AddressX, AddressY]` for `p_Pattern`.
+    pub pattern_address: [TexAddressMode; 2],
+    /// Installed `[AddressX, AddressY]` for `p_Decal`.
+    pub decal_address: [TexAddressMode; 2],
+    /// Extracted GPU `Master_Gun` paint/decal/reflection parameters (`UNVERIFIED`).
     pub master_gun_params: Option<MasterGunGpuParams>,
 }
 
@@ -1684,6 +2103,7 @@ fn collect_chain_textures(
 
 type ResolvedRefCache = DetMap<(PackageId, i32), Result<Option<(PackageId, i32)>, String>>;
 type LevelPathCache = DetMap<PackageId, DetMap<String, Vec<i32>>>;
+type BaseParamChildCache = DetMap<PackageId, DetMap<i32, Vec<(i32, bool)>>>;
 
 /// The reads of one library.
 struct Reader<'a> {
@@ -1695,6 +2115,7 @@ struct Reader<'a> {
     extra: &'a mut OrderedMap<String, SceneTexture>,
     resolved_refs: &'a mut ResolvedRefCache,
     level_paths: &'a mut LevelPathCache,
+    param_children: &'a mut BaseParamChildCache,
 }
 
 impl Reader<'_> {
@@ -1805,6 +2226,24 @@ impl Reader<'_> {
                 scalar_levels.push(self.named_floats(m, "ScalarParameterValues", "ParameterValue")?);
                 vector_levels
                     .push(self.named_vectors(m, "VectorParameterValues", "ParameterValue")?);
+                // Leaf-to-parent static component masks (`tools/material_static_parameters.py`, UNVERIFIED):
+                // the nearest MIC carrying a static permutation wins for each parameter name.
+                if read_bool(self.space, m, "bHasStaticPermutationResource").ok() == Some(true)
+                    && let Some(tail) = self.defs.raw_tail(m)
+                    && !tail.bytes().is_empty()
+                    && let Ok(static_params) =
+                        decode_mic_static_parameters(tail.bytes(), &tail.data.names)
+                {
+                    for (name, mask, _override_flag) in static_params.component_masks {
+                        if !info
+                            .static_component_masks
+                            .iter()
+                            .any(|(n, _)| n.eq_ignore_ascii_case(&name))
+                        {
+                            info.static_component_masks.push((name, mask));
+                        }
+                    }
+                }
                 cursor = read_object(self.space, m, "Parent")?;
                 if depth == 0
                     && let Some(parent) = cursor
@@ -1888,6 +2327,15 @@ impl Reader<'_> {
                 }
             }
         }
+        // Fallback for cooked base Materials whose `Expressions` array was stripped or omitted parameter
+        // expressions (`tools/prepare_weapon_paint.py:base_defaults_from`): read surviving
+        // `MaterialExpressionScalarParameter` / `MaterialExpressionVectorParameter` child exports of `m`.
+        if let Ok(obj) = self.space.heap.get(m)
+            && let Origin::Export { package, index } = obj.origin
+            && index > 0
+        {
+            self.collect_base_child_defaults(package, index, info);
+        }
         let Some(tail) = self.defs.raw_tail(m) else {
             return Err("the base material has no untagged tail".into());
         };
@@ -1936,6 +2384,39 @@ impl Reader<'_> {
             info.cooked_textures.push(path);
         }
         Ok(())
+    }
+
+    /// Reads surviving `MaterialExpressionScalarParameter` / `MaterialExpressionVectorParameter` child exports
+    /// whose `outer == base_export`, filling any scalar/vector defaults omitted when a cooked base `Material`'s
+    /// `Expressions` array is stripped (`tools/prepare_weapon_paint.py:base_defaults_from`, **UNVERIFIED**).
+    fn collect_base_child_defaults(
+        &mut self,
+        package: PackageId,
+        base_export: i32,
+        info: &mut MaterialInfo,
+    ) {
+        let pkg = self.defs.packages().get(package);
+        let children = self
+            .param_children
+            .entry(package)
+            .or_insert_with(|| index_param_child_exports(pkg))
+            .get(&base_export)
+            .cloned()
+            .unwrap_or_default();
+        if children.is_empty() {
+            return;
+        }
+        let (scalars, vectors) = read_base_child_parameter_defaults(pkg, &children);
+        for (name, val) in scalars {
+            if !info.scalars.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                info.scalars.push((name, val));
+            }
+        }
+        for (name, val) in vectors {
+            if !info.vectors.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                info.vectors.push((name, val));
+            }
+        }
     }
 
     fn resolve_cooked_ref(
@@ -2204,6 +2685,125 @@ fn read_linear_color(space: &ObjectSpace, value: &Value) -> Option<[f32; 4]> {
         }
         _ => None,
     }
+}
+
+/// Indexes every `MaterialExpressionScalarParameter` (`false`) and `MaterialExpressionVectorParameter` (`true`)
+/// export of `pkg` by its `outer` export index.
+fn index_param_child_exports(pkg: &ow_package::package::Package) -> DetMap<i32, Vec<(i32, bool)>> {
+    let mut out: DetMap<i32, Vec<(i32, bool)>> = DetMap::new();
+    let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+    for exp in 1..=count {
+        let Ok(obj) = pkg.object(exp) else { continue };
+        if obj.outer <= 0 || obj.class == 0 {
+            continue;
+        }
+        let Ok(cls) = pkg.path_of(obj.class) else {
+            continue;
+        };
+        let short = cls.rsplit('.').next().unwrap_or(cls.as_str());
+        let is_vector = if short == "MaterialExpressionScalarParameter" {
+            false
+        } else if short == "MaterialExpressionVectorParameter" {
+            true
+        } else {
+            continue;
+        };
+        out.entry(obj.outer).or_default().push((exp, is_vector));
+    }
+    out
+}
+
+/// Reads scalar and vector parameter defaults from child expression exports of one base `Material`
+/// (`tools/prepare_weapon_paint.py:base_defaults_from`, **UNVERIFIED**).
+///
+/// Omitted `DefaultValue` tags take UE3's class default (`0.0` for scalar, `[0.0, 0.0, 0.0, 1.0]` for vector).
+/// Duplicate parameter names with conflicting values are dropped rather than guessed.
+pub(crate) fn read_base_child_parameter_defaults(
+    pkg: &ow_package::package::Package,
+    children: &[(i32, bool)],
+) -> (Vec<(String, f32)>, Vec<(String, [f32; 4])>) {
+    use ow_package::props::{NoArrayTypes, PropValue, read_tagged};
+
+    let mut scalars: Vec<(String, f32)> = Vec::new();
+    let mut scalar_conflicts: Vec<String> = Vec::new();
+    let mut vectors: Vec<(String, [f32; 4])> = Vec::new();
+    let mut vector_conflicts: Vec<String> = Vec::new();
+
+    for &(exp, is_vector) in children {
+        let Ok(walked) = read_tagged(
+            pkg,
+            exp,
+            ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+            &NoArrayTypes,
+        ) else {
+            continue;
+        };
+        let name = walked
+            .entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case("ParameterName") && e.index == 0)
+            .and_then(|e| match &e.value {
+                PropValue::Name(s) => scene::parameter_name(s),
+                _ => None,
+            });
+        let Some(name) = name else { continue };
+        let default_entry = walked
+            .entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case("DefaultValue") && e.index == 0);
+        if !is_vector {
+            let val = match default_entry {
+                None => 0.0f32,
+                Some(e) => match e.value {
+                    PropValue::Float(v) if v.is_finite() => v,
+                    _ => continue,
+                },
+            };
+            let folded = name.to_ascii_lowercase();
+            if let Some((_, existing)) = scalars.iter().find(|(n, _)| n.to_ascii_lowercase() == folded) {
+                if *existing != val && !scalar_conflicts.contains(&folded) {
+                    scalar_conflicts.push(folded);
+                }
+            } else {
+                scalars.push((name, val));
+            }
+        } else {
+            let val = match default_entry {
+                None => [0.0f32, 0.0, 0.0, 1.0],
+                Some(e) => match &e.value {
+                    PropValue::Struct { fields, .. } => {
+                        let comp = |c: &str, fallback: f32| -> Option<f32> {
+                            match fields.iter().find(|f| f.name.eq_ignore_ascii_case(c)) {
+                                Some(f) => match f.value {
+                                    PropValue::Float(v) if v.is_finite() => Some(v),
+                                    _ => None,
+                                },
+                                None => Some(fallback),
+                            }
+                        };
+                        let (Some(r), Some(g), Some(b), Some(a)) =
+                            (comp("R", 0.0), comp("G", 0.0), comp("B", 0.0), comp("A", 1.0))
+                        else {
+                            continue;
+                        };
+                        [r, g, b, a]
+                    }
+                    _ => continue,
+                },
+            };
+            let folded = name.to_ascii_lowercase();
+            if let Some((_, existing)) = vectors.iter().find(|(n, _)| n.to_ascii_lowercase() == folded) {
+                if *existing != val && !vector_conflicts.contains(&folded) {
+                    vector_conflicts.push(folded);
+                }
+            } else {
+                vectors.push((name, val));
+            }
+        }
+    }
+    scalars.retain(|(n, _)| !scalar_conflicts.contains(&n.to_ascii_lowercase()));
+    vectors.retain(|(n, _)| !vector_conflicts.contains(&n.to_ascii_lowercase()));
+    (scalars, vectors)
 }
 
 /// The texture references of a cooked material's untagged tail (`prepare_level.py` `cooked_texture_references`).

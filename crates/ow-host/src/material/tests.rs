@@ -873,6 +873,189 @@ fn extract_master_gun_params_reads_compiled_and_shorthand_names() {
     );
 }
 
+#[test]
+fn decode_mic_static_parameters_parses_switches_and_component_masks_strictly() {
+    let names = vec![
+        "None".to_string(),
+        "sw_FlipDecalOnRightSide".to_string(),
+        "p_WeapClassSelect".to_string(),
+        "p_PatternChannel".to_string(),
+        "p_DecalChannel".to_string(),
+    ];
+    let mut tail = Vec::new();
+    // material_resource: 0 compile errors, 0 dep map, max_dep=0, 16B guid, user_texcoords=2, 1 tex ref,
+    // 6 flag words, 1 lookup (16B), trailing_word=0.
+    tail.extend(words(&[0, 0, 0]));
+    tail.extend([0x11u8; 16]);
+    tail.extend(words(&[2, 1, -7]));
+    tail.extend(words(&[0, 0, 0, 0, 0, 0]));
+    tail.extend(words(&[1, 0, -7]));
+    tail.extend(1.0f32.to_le_bytes());
+    tail.extend(1.0f32.to_le_bytes());
+    tail.extend(words(&[0]));
+    // static_parameters: 16B base_material_id, 1 switch, 3 component masks, 0 normals, 0 terrain layers.
+    tail.extend([0x22u8; 16]);
+    tail.extend(words(&[1]));
+    tail.extend(words(&[1, 0, 0, 0])); // sw_FlipDecalOnRightSide = false, override = false
+    tail.extend([0x33u8; 16]);
+    tail.extend(words(&[3]));
+    // p_WeapClassSelect = B (0,0,1,0), override=1
+    tail.extend(words(&[2, 0, 0, 0, 1, 0, 1]));
+    tail.extend([0x44u8; 16]);
+    // p_PatternChannel = R (1,0,0,0), override=1
+    tail.extend(words(&[3, 0, 1, 0, 0, 0, 1]));
+    tail.extend([0x55u8; 16]);
+    // p_DecalChannel = RGB (1,1,1,0), override=0
+    tail.extend(words(&[4, 0, 1, 1, 1, 0, 0]));
+    tail.extend([0x66u8; 16]);
+    // 0 normals, 0 terrain layers.
+    tail.extend(words(&[0, 0]));
+
+    let parsed = decode_mic_static_parameters(&tail, &names).expect("valid MIC static tail");
+    assert_eq!(
+        parsed.switches,
+        vec![("sw_FlipDecalOnRightSide".to_string(), false, false)]
+    );
+    assert_eq!(parsed.component_masks.len(), 3);
+    assert_eq!(
+        parsed.component_masks[0],
+        ("p_WeapClassSelect".to_string(), StaticComponentMask::new(false, false, true, false), true)
+    );
+    assert_eq!(parsed.component_masks[0].1.single_rgb_channel(), Some(2));
+    assert_eq!(parsed.component_masks[1].1.rgb_mask_f32(), [1.0, 0.0, 0.0]);
+    assert_eq!(parsed.component_masks[2].1.rgb_mask_f32(), [1.0, 1.0, 1.0]);
+
+    // Leftover byte is refused.
+    let mut extra = tail.clone();
+    extra.push(0);
+    assert!(decode_mic_static_parameters(&extra, &names).is_err());
+    // Truncated tail is refused.
+    assert!(decode_mic_static_parameters(&tail[..tail.len() - 4], &names).is_err());
+    // Non-boolean value in a switch is refused.
+    let mut bad_bool = tail.clone();
+    let sw_val_off = 3 * 4 + 16 + 3 * 4 + 6 * 4 + 16 + 4 + 4 + 16 + 4 + 8;
+    bad_bool[sw_val_off..sw_val_off + 4].copy_from_slice(&2i32.to_le_bytes());
+    assert!(decode_mic_static_parameters(&bad_bool, &names).is_err());
+}
+
+#[test]
+fn base_child_parameter_defaults_reads_omitted_defaults_and_drops_conflicts() {
+    use ow_package::package::Package;
+    use ow_package::testkit::{PackageBuilder, words as uwords};
+
+    let mut b = PackageBuilder::new_empty();
+    b.names(["None"]);
+    let mat_cls = b.add_import("Engine", "Class", 0, "Material");
+    let sca_cls = b.add_import("Engine", "Class", 0, "MaterialExpressionScalarParameter");
+    let vec_cls = b.add_import("Engine", "Class", 0, "MaterialExpressionVectorParameter");
+
+    let mut base_payload = uwords(&[0]);
+    base_payload.extend(b.none());
+    let base_exp = b.add_export(mat_cls, "ToyMasterGun", base_payload);
+
+    let add_child = |b: &mut PackageBuilder, cls: i32, name: &str, payload: Vec<u8>| -> i32 {
+        let idx = b.add_export(cls, name, payload);
+        b.set_outer(idx, base_exp);
+        idx
+    };
+
+    // Explicit scalar: p_HighlightsIntensity = 2.0
+    let mut p1 = uwords(&[0]);
+    p1.extend(b.name_tag("ParameterName", "p_HighlightsIntensity"));
+    p1.extend(b.float_tag("DefaultValue", 2.0));
+    p1.extend(b.none());
+    let c1 = add_child(&mut b, sca_cls, "ScalarExpr_0", p1);
+
+    // Omitted scalar DefaultValue -> class default 0.0
+    let mut p2 = uwords(&[0]);
+    p2.extend(b.name_tag("ParameterName", "p_ReplacePattern"));
+    p2.extend(b.none());
+    let c2 = add_child(&mut b, sca_cls, "ScalarExpr_1", p2);
+
+    // Explicit LinearColor vector (native 16-byte RGBA floats): p_PatternScalePosition = (1, 1, 0, 0)
+    let mut lc_body = Vec::new();
+    for f in [1.0f32, 1.0, 0.0, 0.0] {
+        lc_body.extend(f.to_le_bytes());
+    }
+    let mut p3 = uwords(&[0]);
+    p3.extend(b.name_tag("ParameterName", "p_PatternScalePosition"));
+    p3.extend(b.struct_tag("DefaultValue", "LinearColor", &lc_body));
+    p3.extend(b.none());
+    let c3 = add_child(&mut b, vec_cls, "VecExpr_0", p3);
+
+    // Omitted vector DefaultValue -> class default [0, 0, 0, 1]
+    let mut p4 = uwords(&[0]);
+    p4.extend(b.name_tag("ParameterName", "p_EmissiveColor"));
+    p4.extend(b.none());
+    let c4 = add_child(&mut b, vec_cls, "VecExpr_1", p4);
+
+    // Conflicting duplicate scalar name -> omitted from result.
+    let mut p5a = uwords(&[0]);
+    p5a.extend(b.name_tag("ParameterName", "p_Conflict"));
+    p5a.extend(b.float_tag("DefaultValue", 1.0));
+    p5a.extend(b.none());
+    let c5a = add_child(&mut b, sca_cls, "ScalarExpr_2", p5a);
+    let mut p5b = uwords(&[0]);
+    p5b.extend(b.name_tag("ParameterName", "p_Conflict"));
+    p5b.extend(b.float_tag("DefaultValue", 3.0));
+    p5b.extend(b.none());
+    let c5b = add_child(&mut b, sca_cls, "ScalarExpr_3", p5b);
+
+    let pkg = Package::from_decoded(Default::default(), "toy_master".into(), b.build()).unwrap();
+    let indexed = index_param_child_exports(&pkg);
+    let kids = indexed.get(&base_exp).expect("indexed children for base_exp");
+    assert_eq!(kids.len(), 6);
+    assert!(kids.contains(&(c1, false)) && kids.contains(&(c2, false)) && kids.contains(&(c3, true)) && kids.contains(&(c4, true)));
+    let _ = (c5a, c5b);
+
+    let (scalars, vectors) = read_base_child_parameter_defaults(&pkg, kids);
+    assert!(scalars.contains(&("p_HighlightsIntensity".to_string(), 2.0)));
+    assert!(scalars.contains(&("p_ReplacePattern".to_string(), 0.0)));
+    assert!(!scalars.iter().any(|(n, _)| n == "p_Conflict"));
+    assert!(vectors.contains(&("p_PatternScalePosition".to_string(), [1.0, 1.0, 0.0, 0.0])));
+    assert!(vectors.contains(&("p_EmissiveColor".to_string(), [0.0, 0.0, 0.0, 1.0])));
+}
+
+#[test]
+fn extract_master_gun_params_with_masks_preserves_static_channels_decal_and_hdr_ranges() {
+    let masks = vec![
+        ("p_WeapClassSelect".to_string(), StaticComponentMask::new(false, true, false, false)),
+        ("p_PatternChannel".to_string(), StaticComponentMask::new(false, false, true, false)),
+        ("p_DecalChannel".to_string(), StaticComponentMask::new(false, false, true, false)),
+    ];
+    let scalars = vec![
+        ("p_ShadowsIntensity".to_string(), 8.0),
+        ("p_DecalRotate".to_string(), 0.25),
+        ("p_UseFullColorDecal".to_string(), 0.0),
+        ("p_ReplaceDecal".to_string(), 1.0),
+        ("p_ReflectColorScale".to_string(), 1.0),
+    ];
+    let vectors = vec![
+        ("p_DecalColor".to_string(), [5.5, 3.0, 0.5, 1.0]),
+        ("p_DecalChannel".to_string(), [0.85, 0.0, 0.0, 1.0]),
+        ("p_DecalScalePosition".to_string(), [7.14, 35.15, 0.36, 0.52]),
+    ];
+    let p = extract_master_gun_params_with_masks(
+        Some("Common_Materials.Weapons.Master_Gun"),
+        &DetMap::new(),
+        &scalars,
+        &vectors,
+        &masks,
+        [0.0; 3],
+    )
+    .expect("extracted");
+    assert_eq!(p.detail_channel, 1);
+    assert_eq!(p.pattern_channels, [0.0, 0.0, 1.0]);
+    assert_eq!(p.decal_channels, [0.0, 0.0, 1.0]);
+    assert_eq!(p.shadows_intensity, 8.0);
+    assert_eq!(p.decal_color, [5.5, 3.0, 0.5]);
+    assert_eq!(p.decal_channel_scale, [0.85, 0.0, 0.0]);
+    assert_eq!(p.decal_scale_offset, [7.14, 35.15, 0.36, 0.52]);
+    assert_eq!(p.decal_rotate, 0.25);
+    assert_eq!(p.use_full_color_decal, 0.0);
+    assert_eq!(p.replace_decal, 1.0);
+}
+
 // ------------------------------------------------------------------------------------------ installed driver
 
 /// Sanctuary's materials and lights on the installed game (`OW_BL2_ROOT`): counts by diffuse source, blend mode and

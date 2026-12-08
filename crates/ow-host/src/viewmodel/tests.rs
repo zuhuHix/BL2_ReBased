@@ -366,9 +366,14 @@ fn compose_skinned_material_spec_wires_live_master_gun_params_and_family_detail_
         named_textures: DetMap::new(),
         scalars: Vec::new(),
         vectors: Vec::new(),
+        static_component_masks: Vec::new(),
         normal_texture: None,
         masks_texture: None,
         pattern_texture: None,
+        decal_texture: Some(synthetic_solid_texture([255, 128, 0, 255], 2)),
+        reflect_texture: Some(synthetic_solid_texture([128, 128, 128, 255], 2)),
+        pattern_address: [crate::material::TexAddressMode::Wrap; 2],
+        decal_address: [crate::material::TexAddressMode::Clamp; 2],
         master_gun_params: Some(mg),
     };
 
@@ -391,6 +396,24 @@ fn compose_skinned_material_spec_wires_live_master_gun_params_and_family_detail_
     assert!(spec.base.normal.is_some());
     assert!(spec.masks.is_some());
     assert!(spec.pattern.is_some());
+    assert!(spec.decal.is_some());
+    assert!(spec.reflect.is_some());
+    assert_eq!(spec.decal_address, [crate::material::TexAddressMode::Clamp; 2]);
+
+    // When `p_WeapClassSelect` already chose a channel (0..=2), family fallback does NOT overwrite it.
+    let mut resolved_static = resolved.clone();
+    resolved_static.master_gun_params.as_mut().unwrap().detail_channel = 2;
+    let spec_static = compose_skinned_material_spec(
+        &resolved_static,
+        Some(WeaponFamily::AssaultRifle),
+        WEAPON_FALLBACK_COLOR,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(spec_static.master_gun.unwrap().detail_channel, 2);
 
     // Non-weapon (e.g. Maya Siren arms) keeps normal map and diffuse tint without enabling Master_Gun.
     let arms_spec = compose_skinned_material_spec(
@@ -406,4 +429,20 @@ fn compose_skinned_material_spec_wires_live_master_gun_params_and_family_detail_
     assert!(arms_spec.master_gun.is_none());
     assert!(arms_spec.base.normal.is_some());
     assert_eq!(arms_spec.base.diffuse_tint, [0.5, 0.5, 0.5]);
+}
+
+#[test]
+fn multi_section_weapon_skin_overrides_master_gun_sections_but_keeps_scope_lens() {
+    assert!(should_apply_weapon_skin_to_section(0, "None", false));
+    assert!(should_apply_weapon_skin_to_section(1, "None", false));
+    assert!(should_apply_weapon_skin_to_section(
+        1,
+        "Common_GunMaterials.Materials.Pistol.Mati_DahlUncommon",
+        true
+    ));
+    assert!(!should_apply_weapon_skin_to_section(
+        1,
+        "Weap_Sights.Materials.Mat_ScopeGlass",
+        false
+    ));
 }

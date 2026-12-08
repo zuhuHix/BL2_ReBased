@@ -44,7 +44,7 @@ use wgpu::util::DeviceExt;
 use crate::anim::pose::{Pose, Skeleton};
 use crate::bsp_draw::{FLAT_NORMAL, usable_mip_chain};
 use crate::frame::{Affine, Mat4, Placement};
-pub use crate::material::MasterGunGpuParams;
+pub use crate::material::{MasterGunGpuParams, TexAddressMode};
 use crate::render::{DEPTH_FORMAT, Lighting};
 
 /// Most bones the palette holds (the installed arms have 47, the body 27).
@@ -55,14 +55,14 @@ pub const WORKGROUP: u32 = 64;
 pub const SKIN_COLOR: [f32; 3] = [0.55, 0.42, 0.36];
 /// Bytes of one skinned vertex in the output buffer: position (vec4), normal (vec4), tangent+handedness (vec4).
 pub const OUT_VERTEX_BYTES: u64 = 48;
-/// Bytes of one static UV entry in vertex buffer 1: `vec2<f32>`.
-const UV_VERTEX_BYTES: u64 = 8;
+/// Bytes of one static UV entry in vertex buffer 1: `uv0: vec2<f32>` + `uv1: vec2<f32>`.
+const UV_VERTEX_BYTES: u64 = 16;
 /// Bytes of the compute uniform: the placement (mat4) and the vertex count (vec4<u32>).
 const PARAMS_BYTES: u64 = 80;
 /// Bytes of the draw uniform: view-projection, sun dir, sun, sky upper, sky lower, exposure, colour, camera eye.
 const GLOBALS_BYTES: u64 = 176;
-/// Bytes of the per-section material uniform (19 `vec4<f32>` rows = 304 bytes).
-const MATERIAL_BYTES: u64 = 304;
+/// Bytes of the per-section material uniform (25 `vec4<f32>` rows = 400 bytes).
+const MATERIAL_BYTES: u64 = 400;
 /// Default grazing-angle comic ink contour strength on skinned meshes (`UNVERIFIED` host stylized shading).
 pub const DEFAULT_SKINNED_INK_STRENGTH: f32 = 0.55;
 
@@ -123,37 +123,49 @@ struct Globals {
 };
 
 struct SkinMaterial {
-    // xyz = linear diffuse tint (or fallback * tint when untextured), w = Master_Gun detail channel (0/1/2/3)
+    // 0: xyz = linear diffuse tint (or fallback * tint when untextured), w = Master_Gun detail channel (0/1/2/3)
     diffuse_color: vec4<f32>,
-    // xyz = linear emissive colour/multiplier, w = alpha clip threshold (< 0 disables)
+    // 1: xyz = linear emissive colour/multiplier, w = alpha clip threshold (< 0 disables)
     emissive_and_clip: vec4<f32>,
-    // x = use_diffuse_tex, y = use_normal_tex, z = use_emissive_tex, w = use_global_color
+    // 2: x = use_diffuse_tex, y = use_normal_tex, z = use_emissive_tex, w = use_global_color
     flags: vec4<f32>,
-    // x = master_gun_enabled, y = use_masks_tex, z = use_pattern_tex, w = diffuse_scale
+    // 3: x = master_gun_enabled, y = use_masks_tex, z = use_pattern_tex, w = diffuse_scale
     mg_flags: vec4<f32>,
-    // xyz = p_DColor, w = p_HighlightsIntensity
+    // 4: x = use_decal_tex, y = use_reflect_tex, z = unused, w = unused
+    mg_flags2: vec4<f32>,
+    // 5: xyz = p_DColor, w = p_HighlightsIntensity
     mg_dcolor_hi: vec4<f32>,
-    // Zone A midtone, hilight, shadow (w = p_ShadowsIntensity)
+    // 6-8: Zone A midtone, hilight, shadow (w = p_ShadowsIntensity)
     mg_mid_a: vec4<f32>,
     mg_hi_a: vec4<f32>,
     mg_sh_a: vec4<f32>,
-    // Zone B midtone, hilight, shadow (w = p_Wear)
+    // 9-11: Zone B midtone, hilight, shadow (w = p_Wear)
     mg_mid_b: vec4<f32>,
     mg_hi_b: vec4<f32>,
     mg_sh_b: vec4<f32>,
-    // Zone C midtone, hilight, shadow (w = p_SpecPower)
+    // 12-14: Zone C midtone, hilight, shadow (w = p_SpecPower)
     mg_mid_c: vec4<f32>,
     mg_hi_c: vec4<f32>,
     mg_sh_c: vec4<f32>,
-    // xyz = p_PatternColor, w = p_ReplacePattern
+    // 15: xyz = p_PatternColor, w = p_ReplacePattern
     mg_pattern_color: vec4<f32>,
-    // xyz = p_PatternChannelScale, w = p_ReflectColorScale
+    // 16: xyz = p_PatternChannelScale, w = p_ReflectColorScale
     mg_pattern_ch_scale: vec4<f32>,
-    // xy = pattern UV scale, zw = pattern UV offset
+    // 17: xy = pattern UV scale, zw = pattern UV offset
     mg_pattern_uv: vec4<f32>,
-    // xyz = p_ReflectColor, w = ink_strength (0..1)
+    // 18: xyz = p_PatternChannel static component mask (0/1 RGB), w = unused
+    mg_pattern_mask: vec4<f32>,
+    // 19: xyz = p_DecalColor, w = p_DecalRotate
+    mg_decal_color: vec4<f32>,
+    // 20: xyz = p_DecalChannel vector weights, w = p_ReplaceDecal
+    mg_decal_ch_scale: vec4<f32>,
+    // 21: xy = decal UV scale, zw = decal UV offset
+    mg_decal_uv: vec4<f32>,
+    // 22: xyz = p_DecalChannel static component mask (0/1 RGB), w = p_UseFullColorDecal
+    mg_decal_mask: vec4<f32>,
+    // 23: xyz = p_ReflectColor, w = ink_strength (0..1)
     mg_reflect_color: vec4<f32>,
-    // xyz = p_ReflectionChannelScale, w = unused
+    // 24: xyz = p_ReflectionChannelScale, w = unused
     mg_reflect_ch_scale: vec4<f32>,
 };
 
@@ -163,8 +175,12 @@ struct SkinMaterial {
 @group(1) @binding(2) var emissive_tex: texture_2d<f32>;
 @group(1) @binding(3) var masks_tex: texture_2d<f32>;
 @group(1) @binding(4) var pattern_tex: texture_2d<f32>;
-@group(1) @binding(5) var mat_sampler: sampler;
-@group(1) @binding(6) var<uniform> material: SkinMaterial;
+@group(1) @binding(5) var decal_tex: texture_2d<f32>;
+@group(1) @binding(6) var reflect_tex: texture_2d<f32>;
+@group(1) @binding(7) var mat_sampler: sampler;
+@group(1) @binding(8) var pattern_sampler: sampler;
+@group(1) @binding(9) var decal_sampler: sampler;
+@group(1) @binding(10) var<uniform> material: SkinMaterial;
 
 struct VertexOut {
     @builtin(position) clip: vec4<f32>,
@@ -172,6 +188,7 @@ struct VertexOut {
     @location(1) tangent: vec4<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) world_pos: vec3<f32>,
+    @location(4) uv1: vec2<f32>,
 };
 
 @vertex
@@ -180,6 +197,7 @@ fn vs_main(
     @location(1) normal: vec4<f32>,
     @location(2) tangent: vec4<f32>,
     @location(3) uv: vec2<f32>,
+    @location(4) uv1: vec2<f32>,
 ) -> VertexOut {
     var out: VertexOut;
     out.clip = globals.view_proj * vec4<f32>(position.xyz, 1.0);
@@ -187,12 +205,17 @@ fn vs_main(
     out.tangent = tangent;
     out.uv = uv;
     out.world_pos = position.xyz;
+    out.uv1 = uv1;
     return out;
 }
 
-// Clean-room tangent-space normal perturbation using per-vertex UV tangents (with cotangent-frame fallback)
-// and reconstructed tangent-space Z matching crate::render's normal-map convention (UNVERIFIED).
-fn perturb_normal(
+struct TangentFrame {
+    t: vec3<f32>,
+    b: vec3<f32>,
+    valid: bool,
+};
+
+fn build_tangent_frame(
     unit_n: vec3<f32>,
     vert_tangent: vec4<f32>,
     front: bool,
@@ -200,23 +223,14 @@ fn perturb_normal(
     dp2: vec3<f32>,
     duv1: vec2<f32>,
     duv2: vec2<f32>,
-    map_sample: vec3<f32>,
-) -> vec3<f32> {
-    let map_xy = map_sample.xy * 2.0 - 1.0;
-    let map_z = sqrt(max(1.0 - dot(map_xy, map_xy), 0.001));
-
+) -> TangentFrame {
     let t_ortho = vert_tangent.xyz - unit_n * dot(vert_tangent.xyz, unit_n);
     let t_len = length(t_ortho);
     if (t_len > 1e-5) {
         let t = t_ortho / t_len;
         let handedness = select(-vert_tangent.w, vert_tangent.w, front);
         let b = cross(unit_n, t) * handedness;
-        let perturbed = t * map_xy.x + b * map_xy.y + unit_n * map_z;
-        let p_len = length(perturbed);
-        if (p_len > 1e-6) {
-            return perturbed / p_len;
-        }
-        return unit_n;
+        return TangentFrame(t, b, true);
     }
 
     let dp2_perp = cross(dp2, unit_n);
@@ -225,17 +239,64 @@ fn perturb_normal(
     let bitangent = dp2_perp * duv1.y + dp1_perp * duv2.y;
     let max_sq = max(dot(tangent, tangent), dot(bitangent, bitangent));
     if (max_sq <= 1e-8) {
-        return unit_n;
+        return TangentFrame(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), false);
     }
     let inv_max = inverseSqrt(max_sq);
-    let t = tangent * inv_max;
-    let b = bitangent * inv_max;
-    let perturbed = t * map_xy.x + b * map_xy.y + unit_n * map_z;
+    return TangentFrame(tangent * inv_max, bitangent * inv_max, true);
+}
+
+// Clean-room tangent-space normal perturbation using per-vertex UV tangents (with cotangent-frame fallback)
+// and reconstructed tangent-space Z matching crate::render's normal-map convention (UNVERIFIED).
+fn perturb_with_frame(
+    unit_n: vec3<f32>,
+    frame: TangentFrame,
+    map_sample: vec3<f32>,
+    z_scale: f32,
+) -> vec3<f32> {
+    if (!frame.valid) {
+        return unit_n;
+    }
+    let map_xy = map_sample.xy * 2.0 - 1.0;
+    let map_z = sqrt(max(1.0 - dot(map_xy, map_xy), 0.001)) * z_scale;
+    let perturbed = frame.t * map_xy.x + frame.b * map_xy.y + unit_n * map_z;
     let p_len = length(perturbed);
     if (p_len <= 1e-6) {
         return unit_n;
     }
     return perturbed / p_len;
+}
+
+// Static component mask (`tools/weapon_paint_model.py:select`): single channel broadcasts (c,c,c); multiple keep slots.
+fn select_channels(texel: vec3<f32>, mask: vec3<f32>) -> vec3<f32> {
+    let count = mask.r + mask.g + mask.b;
+    if (count > 0.5 && count < 1.5) {
+        let v = dot(texel, mask);
+        return vec3<f32>(v, v, v);
+    }
+    return texel * mask;
+}
+
+// Squared length of (mask * scale), clamped to 0..1 (`tools/weapon_paint_model.py:squared_weight`).
+fn squared_weight(mask: vec3<f32>, scale: vec3<f32>) -> f32 {
+    let ms = mask * scale;
+    return clamp(dot(ms, ms), 0.0, 1.0);
+}
+
+// Pattern/decal multiply-or-replace blend (`tools/weapon_paint_model.py:layer`).
+fn layer_blend(colour: vec3<f32>, tint: vec3<f32>, amount: vec3<f32>, replace: f32) -> vec3<f32> {
+    let mul_c = colour * (vec3<f32>(1.0) + (tint - vec3<f32>(1.0)) * amount);
+    let rep_c = colour + (tint - colour) * amount;
+    return mix(mul_c, rep_c, clamp(replace, 0.0, 1.0));
+}
+
+// Decal UV transform on UV1 (`tools/weapon_paint_model.py:decal_uv`).
+fn compute_decal_uv(uv1: vec2<f32>, sp: vec4<f32>, rot: f32) -> vec2<f32> {
+    let angle = rot * 3.14159265;
+    let s = sin(angle);
+    let c = cos(angle);
+    let p = uv1 + sp.zw - vec2<f32>(0.5, 0.5);
+    let r = vec2<f32>(c * p.x - s * p.y + 0.5, s * p.x + c * p.y + 0.5);
+    return r * sp.xy + (vec2<f32>(1.0, 1.0) - sp.xy) * 0.5;
 }
 
 @fragment
@@ -267,23 +328,62 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         mask_duv1,
         mask_duv2,
     ).rgb;
-    let pat_uv = in.uv * material.mg_pattern_uv.xy + material.mg_pattern_uv.zw;
-    let pat_sample = textureSample(pattern_tex, mat_sampler, pat_uv).rgb;
+    let pat_uv = in.uv1 * material.mg_pattern_uv.xy + material.mg_pattern_uv.zw;
+    let pat_sample = textureSample(pattern_tex, pattern_sampler, pat_uv).rgb;
+    let dec_uv = compute_decal_uv(in.uv1, material.mg_decal_uv, material.mg_decal_color.w);
+    let dec_sample = textureSample(decal_tex, decal_sampler, dec_uv);
+
+    // Compute geometric normal, tangent frame, perturbed normal, and tangent-space reflection UV in uniform flow
+    // so P_SimpleReflect sampling is always in uniform control flow.
+    var n = in.normal;
+    if (!front) {
+        n = -n;
+    }
+    let len = length(n);
+    var unit = vec3<f32>(0.0, 0.0, 1.0);
+    if (len > 1e-6) {
+        unit = n / len;
+    }
+    let frame = build_tangent_frame(unit, in.tangent, front, dp1, dp2, duv1, duv2);
+    var shaded_n = unit;
+    if (material.flags.y > 0.5 && len > 1e-6) {
+        let z_scale = select(1.0, 0.8, material.mg_flags.x > 0.5);
+        shaded_n = perturb_with_frame(unit, frame, norm_sample, z_scale);
+    }
+    var has_eye = false;
+    var eye_dist = 0.0;
+    var v_dir = unit;
+    if (globals.camera_pos.w > 0.5 && len > 1e-6) {
+        let to_eye = globals.camera_pos.xyz - in.world_pos;
+        eye_dist = length(to_eye);
+        if (eye_dist > 1e-4) {
+            v_dir = to_eye / eye_dist;
+            has_eye = true;
+        }
+    }
+    let r_world = reflect(-v_dir, shaded_n);
+    let r_ts_x = select(r_world.x, dot(r_world, frame.t), frame.valid);
+    let r_ts_y = select(r_world.y, dot(r_world, frame.b), frame.valid);
+    let refl_uv = vec2<f32>(r_ts_x, r_ts_y) * 0.5 + vec2<f32>(0.5, 0.5);
+    let refl_sample = textureSample(reflect_tex, mat_sampler, refl_uv).rgb;
 
     var base_rgb = material.diffuse_color.rgb;
     var base_a = 1.0;
-    var mg_high = 0.0;
 
     if (material.flags.w > 0.5) {
         base_rgb = globals.color.rgb;
     } else if (material.mg_flags.x > 0.5) {
-        // Clean-room live GPU Master_Gun multi-region paint graph (tools/weapon_paint_model.py, UNVERIFIED).
+        // Clean-room live GPU Master_Gun paint model (`tools/weapon_paint_model.py`, UNVERIFIED).
+        let use_masks = material.mg_flags.y > 0.5;
+        let use_pattern = material.mg_flags.z > 0.5;
+        let use_decal = material.mg_flags2.x > 0.5;
+        let use_reflect = material.mg_flags2.y > 0.5;
+
         let high = clamp(light_mask.r * material.mg_dcolor_hi.w, 0.0, 1.0);
         let low = clamp(light_mask.g * material.mg_sh_a.w, 0.0, 1.0);
-        mg_high = high;
 
         var paint = material.mg_mid_a.rgb;
-        if (material.mg_flags.y > 0.5) {
+        if (use_masks) {
             let za = mix(mix(material.mg_mid_a.rgb, material.mg_hi_a.rgb, high), material.mg_sh_a.rgb, low);
             let zb = mix(mix(material.mg_mid_b.rgb, material.mg_hi_b.rgb, high), material.mg_sh_b.rgb, low);
             let zc = mix(mix(material.mg_mid_c.rgb, material.mg_hi_c.rgb, high), material.mg_sh_c.rgb, low);
@@ -292,19 +392,28 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             paint = mix(paint, zc, zone_mask.b);
         }
 
-        if (material.mg_flags.z > 0.5) {
-            let pat_tint = pat_sample * material.mg_pattern_color.rgb;
-            var pat_w = 0.0;
-            if (material.mg_flags.y > 0.5) {
-                let ps = zone_mask * material.mg_pattern_ch_scale.rgb;
-                pat_w = clamp(dot(ps, ps), 0.0, 1.0);
-            } else {
-                let ps = material.mg_pattern_ch_scale.rgb;
-                pat_w = clamp(dot(ps, ps) * 0.3333, 0.0, 1.0);
-            }
-            let pat_mul = paint * mix(vec3<f32>(1.0), pat_tint, pat_w);
-            let pat_rep = mix(paint, pat_tint, pat_w);
-            paint = mix(pat_mul, pat_rep, clamp(material.mg_pattern_color.w, 0.0, 1.0));
+        if (use_pattern) {
+            let pat_sel = select_channels(pat_sample, material.mg_pattern_mask.rgb);
+            let pat_tint = pat_sel * material.mg_pattern_color.rgb;
+            let pat_w = select(
+                squared_weight(vec3<f32>(0.57735), material.mg_pattern_ch_scale.rgb),
+                squared_weight(zone_mask, material.mg_pattern_ch_scale.rgb),
+                use_masks,
+            );
+            paint = layer_blend(paint, pat_tint, vec3<f32>(pat_w), material.mg_pattern_color.w);
+        }
+
+        if (use_decal) {
+            let dec_rgb = select_channels(dec_sample.rgb, material.mg_decal_mask.rgb);
+            let full_col = clamp(material.mg_decal_mask.w, 0.0, 1.0);
+            let dec_tint = mix(material.mg_decal_color.rgb, material.mg_decal_color.rgb * dec_rgb, full_col);
+            let dec_w = select(
+                squared_weight(vec3<f32>(0.57735), material.mg_decal_ch_scale.rgb),
+                squared_weight(zone_mask, material.mg_decal_ch_scale.rgb),
+                use_masks,
+            );
+            let dec_amt = mix(dec_rgb * dec_w, vec3<f32>(dec_w * dec_sample.a), full_col);
+            paint = layer_blend(paint, dec_tint, dec_amt, material.mg_decal_ch_scale.w);
         }
 
         if (material.flags.x > 0.5) {
@@ -317,19 +426,26 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             } else if (ch < 2.5) {
                 detail = diff_sample.b;
             }
-            paint = paint * (0.25 + 0.95 * detail);
+            paint = paint * detail;
             base_a = diff_sample.a;
         }
 
-        // Subtle metallic edge-wear brightening along mask highlights (UNVERIFIED).
-        let wear_amt = clamp(material.mg_sh_b.w * high * 0.35, 0.0, 0.45);
-        paint = mix(paint, max(paint, material.mg_reflect_color.rgb * 1.15), wear_amt);
+        if (use_reflect) {
+            let refl_w = select(
+                squared_weight(vec3<f32>(0.57735), material.mg_reflect_ch_scale.rgb),
+                squared_weight(zone_mask, material.mg_reflect_ch_scale.rgb),
+                use_masks,
+            );
+            let refl = refl_sample * material.mg_reflect_color.rgb * refl_w;
+            let rcs = clamp(material.mg_pattern_ch_scale.w, 0.0, 1.0);
+            paint = paint + refl + (refl * paint - refl) * rcs;
+        }
 
-        // Apply Master_Gun DIFFUSE_SCALE with hue-preserving shoulder so bright metals stay rich.
         paint = paint * material.mg_flags.w;
+        // Gentle hue-preserving highlight shoulder above 1.0 so HDR metallic/decal highlights retain tint without clipping.
         let peak = max(paint.r, max(paint.g, paint.b));
         if (peak > 1.0) {
-            paint = paint * (1.0 / (1.0 + (peak - 1.0) * 0.65));
+            paint = paint * (1.0 / (1.0 + (peak - 1.0) * 0.55));
         }
         base_rgb = paint * material.diffuse_color.rgb;
     } else if (material.flags.x > 0.5) {
@@ -339,20 +455,6 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     if (material.emissive_and_clip.w >= 0.0 && base_a < material.emissive_and_clip.w) {
         discard;
-    }
-
-    var n = in.normal;
-    if (!front) {
-        n = -n;
-    }
-    let len = length(n);
-    var unit = vec3<f32>(0.0, 0.0, 1.0);
-    if (len > 1e-6) {
-        unit = n / len;
-    }
-    var shaded_n = unit;
-    if (material.flags.y > 0.5 && len > 1e-6) {
-        shaded_n = perturb_normal(unit, in.tangent, front, dp1, dp2, duv1, duv2, norm_sample);
     }
 
     var sun_u = vec3<f32>(0.0, 0.0, 1.0);
@@ -367,69 +469,60 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let sky = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, shaded_n.z * 0.5 + 0.5);
     let light = (sky + sun) * globals.params.x;
 
-    // View vector for Blinn-Phong metallic/wear specular, Fresnel rim light, and comic ink edge contour.
+    // Subtle specular glint, Fresnel rim, and comic ink edge contour.
     var spec_rgb = vec3<f32>(0.0, 0.0, 0.0);
     var rim_rgb = vec3<f32>(0.0, 0.0, 0.0);
     var ink_alpha = 0.0;
-    if (globals.camera_pos.w > 0.5 && len > 1e-6) {
-        let to_eye = globals.camera_pos.xyz - in.world_pos;
-        let eye_dist = length(to_eye);
-        if (eye_dist > 1e-4) {
-            let v_dir = to_eye / eye_dist;
-            let ndotv_shaded = clamp(dot(shaded_n, v_dir), 0.0, 1.0);
-            let ndotv_geom = clamp(dot(unit, v_dir), 0.0, 1.0);
+    if (has_eye) {
+        let ndotv_shaded = clamp(dot(shaded_n, v_dir), 0.0, 1.0);
+        let ndotv_geom = clamp(dot(unit, v_dir), 0.0, 1.0);
 
-            if (has_sun && material.flags.w <= 0.5) {
-                let half_raw = sun_u + v_dir;
-                let half_len = length(half_raw);
-                if (half_len > 1e-5) {
-                    let h_dir = half_raw / half_len;
-                    let ndoth = clamp(dot(shaded_n, h_dir), 0.0, 1.0);
-                    if (ndoth > 0.0) {
-                        if (material.mg_flags.x > 0.5) {
-                            let spec_pow = clamp(material.mg_sh_c.w, 4.0, 128.0);
-                            let rs = zone_mask * material.mg_reflect_ch_scale.rgb;
-                            let refl_w = select(0.55, clamp(dot(rs, rs), 0.18, 1.0), material.mg_flags.y > 0.5);
-                            let wear_boost = 0.25 + 0.55 * clamp(material.mg_sh_b.w * (0.35 + 0.65 * mg_high), 0.0, 1.0);
-                            let spec_tint = mix(
-                                material.mg_reflect_color.rgb,
-                                material.mg_reflect_color.rgb * max(base_rgb, vec3<f32>(0.15)),
-                                clamp(material.mg_pattern_ch_scale.w, 0.0, 1.0),
-                            );
-                            let spec_val = pow(ndoth, spec_pow) * refl_w * wear_boost;
-                            spec_rgb = globals.sun.rgb * globals.params.x * spec_tint * spec_val;
-                        } else if (material.flags.x > 0.5 || material.flags.y > 0.5) {
-                            // Subtle Blinn-Phong surface sheen on textured/normal-mapped character arms & weapons.
-                            let spec_val = pow(ndoth, 28.0) * 0.14;
-                            spec_rgb = globals.sun.rgb * globals.params.x * vec3<f32>(spec_val);
-                        }
+        if (has_sun && material.flags.w <= 0.5) {
+            let half_raw = sun_u + v_dir;
+            let half_len = length(half_raw);
+            if (half_len > 1e-5) {
+                let h_dir = half_raw / half_len;
+                let ndoth = clamp(dot(shaded_n, h_dir), 0.0, 1.0);
+                if (ndoth > 0.0) {
+                    if (material.mg_flags.x > 0.5) {
+                        // Compiled Master_Gun light pass adds a subtle pow(R.L, 15) glint; primary shine is P_SimpleReflect.
+                        let glint_scale = select(0.14, 0.06, material.mg_flags2.y > 0.5);
+                        let spec_val = pow(ndoth, 18.0) * glint_scale;
+                        spec_rgb = globals.sun.rgb * globals.params.x * vec3<f32>(spec_val);
+                    } else if (material.flags.x > 0.5 || material.flags.y > 0.5) {
+                        let spec_val = pow(ndoth, 28.0) * 0.14;
+                        spec_rgb = globals.sun.rgb * globals.params.x * vec3<f32>(spec_val);
                     }
                 }
             }
+        }
 
-            // Subtle stylized Fresnel rim light so arms, tattoos, and 3D weapons pop against Sanctuary.
-            if (material.flags.w <= 0.5) {
-                let rim = pow(max(1.0 - ndotv_shaded, 0.0), 3.2) * select(0.14, 0.22, material.mg_flags.x > 0.5);
-                rim_rgb = (globals.sky_upper.rgb + globals.sun.rgb * 0.25) * globals.params.x * rim;
-            }
+        if (material.flags.w <= 0.5) {
+            let rim_scale = select(0.14, 0.08, material.mg_flags.x > 0.5);
+            let rim = pow(max(1.0 - ndotv_shaded, 0.0), 3.4) * rim_scale;
+            rim_rgb = (globals.sky_upper.rgb + globals.sun.rgb * 0.25) * globals.params.x * rim;
+        }
 
-            // Crisp view-angle grazing comic ink contour (fades out past 2200 uu so distant pawns stay clean).
-            let ink_strength = clamp(material.mg_reflect_color.w, 0.0, 1.0);
-            if (ink_strength > 0.0) {
-                let contour_n = mix(ndotv_geom, ndotv_shaded, 0.25);
-                let grazing = 1.0 - smoothstep(0.06, 0.27, contour_n);
-                let dist_fade = 1.0 - smoothstep(1400.0, 2400.0, eye_dist);
-                ink_alpha = clamp(grazing * ink_strength * dist_fade, 0.0, 0.65);
-            }
+        // Crisp view-angle grazing comic ink contour (fades out past 2200 uu so distant pawns stay clean).
+        let ink_strength = clamp(material.mg_reflect_color.w, 0.0, 1.0);
+        if (ink_strength > 0.0) {
+            let contour_n = mix(ndotv_geom, ndotv_shaded, 0.25);
+            let grazing = 1.0 - smoothstep(0.06, 0.26, contour_n);
+            let dist_fade = 1.0 - smoothstep(1400.0, 2400.0, eye_dist);
+            ink_alpha = clamp(grazing * ink_strength * dist_fade, 0.0, 0.65);
         }
     }
 
-    // Emissive glow with soft high-intensity roll-off matching crate::render (UNVERIFIED).
+    // Emissive glow: on Master_Gun without a separate emissive texture, p_NormalScopesEmissive.b masks p_EmissiveColor.
     var emis_rgb = vec3<f32>(0.0, 0.0, 0.0);
     if (material.flags.w <= 0.5) {
-        let emis_tex = select(vec3<f32>(1.0, 1.0, 1.0), emis_sample, material.flags.z > 0.5);
-        let raw_emis = max(emis_tex * material.emissive_and_clip.rgb, vec3<f32>(0.0));
-        emis_rgb = raw_emis / (vec3<f32>(1.0) + raw_emis * 0.25);
+        if (material.mg_flags.x > 0.5 && material.flags.z <= 0.5 && material.flags.y > 0.5) {
+            emis_rgb = clamp(material.emissive_and_clip.rgb * norm_sample.b, vec3<f32>(0.0), vec3<f32>(4.0));
+        } else {
+            let emis_tex = select(vec3<f32>(1.0, 1.0, 1.0), emis_sample, material.flags.z > 0.5);
+            let raw_emis = max(emis_tex * material.emissive_and_clip.rgb, vec3<f32>(0.0));
+            emis_rgb = raw_emis / (vec3<f32>(1.0) + raw_emis * 0.25);
+        }
     }
 
     var out_rgb = base_rgb * light + spec_rgb + rim_rgb + emis_rgb;
@@ -542,8 +635,8 @@ impl SkinnedMaterialInput {
 }
 
 /// Extended per-section material specification supporting live GPU `Master_Gun` multi-region paint shading
-/// (`p_Masks`, `p_Pattern`, [`MasterGunGpuParams`]) and skinned-mesh comic ink contours while keeping
-/// [`SkinnedMaterialInput`] struct literals 100% backward-compatible (**UNVERIFIED** host approximation).
+/// (`p_Masks`, `p_Pattern`, `p_Decal`, `P_SimpleReflect`, [`MasterGunGpuParams`]) and skinned-mesh comic ink
+/// contours while keeping [`SkinnedMaterialInput`] struct literals 100% backward-compatible (**UNVERIFIED**).
 #[derive(Debug, Clone)]
 pub struct SkinnedMaterialSpec {
     pub base: SkinnedMaterialInput,
@@ -551,7 +644,15 @@ pub struct SkinnedMaterialSpec {
     pub masks: Option<TextureAsset>,
     /// Optional sRGB `p_Pattern` / `p_Camo` texture (`Rgba8UnormSrgb`). Falls back to 1x1 white identity pattern.
     pub pattern: Option<TextureAsset>,
-    /// Optional live GPU `Master_Gun` paint/wear/specular parameters (`UNVERIFIED`).
+    /// Optional sRGB `p_Decal` logo/engraving texture (`Rgba8UnormSrgb`). Falls back to 1x1 transparent texel.
+    pub decal: Option<TextureAsset>,
+    /// Optional sRGB `P_SimpleReflect` environment reflection texture (`Rgba8UnormSrgb`).
+    pub reflect: Option<TextureAsset>,
+    /// Installed `[AddressX, AddressY]` for `p_Pattern` (`Wrap` default).
+    pub pattern_address: [TexAddressMode; 2],
+    /// Installed `[AddressX, AddressY]` for `p_Decal` (`Wrap` default; logos use `Clamp`).
+    pub decal_address: [TexAddressMode; 2],
+    /// Optional live GPU `Master_Gun` paint/decal/reflection parameters (`UNVERIFIED`).
     pub master_gun: Option<MasterGunGpuParams>,
     /// Grazing-angle comic ink contour strength in `0.0..=1.0` (default [`DEFAULT_SKINNED_INK_STRENGTH`]).
     pub ink_strength: f32,
@@ -569,6 +670,10 @@ impl From<SkinnedMaterialInput> for SkinnedMaterialSpec {
             base,
             masks: None,
             pattern: None,
+            decal: None,
+            reflect: None,
+            pattern_address: [TexAddressMode::Wrap; 2],
+            decal_address: [TexAddressMode::Wrap; 2],
             master_gun: None,
             ink_strength: DEFAULT_SKINNED_INK_STRENGTH,
         }
@@ -622,6 +727,26 @@ impl SkinnedMaterialSpec {
 
     pub fn with_pattern(mut self, pattern: Option<TextureAsset>) -> Self {
         self.pattern = pattern;
+        self
+    }
+
+    pub fn with_decal(mut self, decal: Option<TextureAsset>) -> Self {
+        self.decal = decal;
+        self
+    }
+
+    pub fn with_reflect(mut self, reflect: Option<TextureAsset>) -> Self {
+        self.reflect = reflect;
+        self
+    }
+
+    pub fn with_pattern_address(mut self, address: [TexAddressMode; 2]) -> Self {
+        self.pattern_address = address;
+        self
+    }
+
+    pub fn with_decal_address(mut self, address: [TexAddressMode; 2]) -> Self {
+        self.decal_address = address;
         self
     }
 
@@ -893,12 +1018,16 @@ fn pack_material_uniform(
     master_gun: Option<MasterGunGpuParams>,
     use_masks: bool,
     use_pattern: bool,
+    use_decal: bool,
+    use_reflect: bool,
     ink_strength: f32,
 ) -> [u8; MATERIAL_BYTES as usize] {
     let mg = master_gun.map(MasterGunGpuParams::sanitized).unwrap_or_default();
     let mg_enabled = if mg.enabled { 1.0f32 } else { 0.0 };
     let masks_flag = if use_masks { 1.0f32 } else { 0.0 };
     let pattern_flag = if use_pattern { 1.0f32 } else { 0.0 };
+    let decal_flag = if use_decal { 1.0f32 } else { 0.0 };
+    let reflect_flag = if use_reflect { 1.0f32 } else { 0.0 };
     let ink = if ink_strength.is_finite() {
         ink_strength.clamp(0.0, 1.0)
     } else {
@@ -913,29 +1042,41 @@ fn pack_material_uniform(
         flags[0], flags[1], flags[2], flags[3],
         // 3: mg_flags
         mg_enabled, masks_flag, pattern_flag, mg.diffuse_scale,
-        // 4: mg_dcolor_hi
+        // 4: mg_flags2
+        decal_flag, reflect_flag, 0.0, 0.0,
+        // 5: mg_dcolor_hi
         mg.d_color[0], mg.d_color[1], mg.d_color[2], mg.highlights_intensity,
-        // 5-7: Zone A
+        // 6-8: Zone A
         mg.midtone_a[0], mg.midtone_a[1], mg.midtone_a[2], 0.0,
         mg.hilight_a[0], mg.hilight_a[1], mg.hilight_a[2], 0.0,
         mg.shadow_a[0], mg.shadow_a[1], mg.shadow_a[2], mg.shadows_intensity,
-        // 8-10: Zone B
+        // 9-11: Zone B
         mg.midtone_b[0], mg.midtone_b[1], mg.midtone_b[2], 0.0,
         mg.hilight_b[0], mg.hilight_b[1], mg.hilight_b[2], 0.0,
         mg.shadow_b[0], mg.shadow_b[1], mg.shadow_b[2], mg.wear,
-        // 11-13: Zone C
+        // 12-14: Zone C
         mg.midtone_c[0], mg.midtone_c[1], mg.midtone_c[2], 0.0,
         mg.hilight_c[0], mg.hilight_c[1], mg.hilight_c[2], 0.0,
         mg.shadow_c[0], mg.shadow_c[1], mg.shadow_c[2], mg.spec_power,
-        // 14: mg_pattern_color (w = replace_pattern)
+        // 15: mg_pattern_color (w = replace_pattern)
         mg.pattern_color[0], mg.pattern_color[1], mg.pattern_color[2], mg.replace_pattern,
-        // 15: mg_pattern_ch_scale (w = reflect_color_scale)
+        // 16: mg_pattern_ch_scale (w = reflect_color_scale)
         mg.pattern_channel_scale[0], mg.pattern_channel_scale[1], mg.pattern_channel_scale[2], mg.reflect_color_scale,
-        // 16: mg_pattern_uv
+        // 17: mg_pattern_uv
         mg.pattern_scale_offset[0], mg.pattern_scale_offset[1], mg.pattern_scale_offset[2], mg.pattern_scale_offset[3],
-        // 17: mg_reflect_color (w = ink_strength)
+        // 18: mg_pattern_mask
+        mg.pattern_channels[0], mg.pattern_channels[1], mg.pattern_channels[2], 0.0,
+        // 19: mg_decal_color (w = decal_rotate)
+        mg.decal_color[0], mg.decal_color[1], mg.decal_color[2], mg.decal_rotate,
+        // 20: mg_decal_ch_scale (w = replace_decal)
+        mg.decal_channel_scale[0], mg.decal_channel_scale[1], mg.decal_channel_scale[2], mg.replace_decal,
+        // 21: mg_decal_uv
+        mg.decal_scale_offset[0], mg.decal_scale_offset[1], mg.decal_scale_offset[2], mg.decal_scale_offset[3],
+        // 22: mg_decal_mask (w = use_full_color_decal)
+        mg.decal_channels[0], mg.decal_channels[1], mg.decal_channels[2], mg.use_full_color_decal,
+        // 23: mg_reflect_color (w = ink_strength)
         mg.reflect_color[0], mg.reflect_color[1], mg.reflect_color[2], ink,
-        // 18: mg_reflect_ch_scale
+        // 24: mg_reflect_ch_scale
         mg.reflect_channel_scale[0], mg.reflect_channel_scale[1], mg.reflect_channel_scale[2], 0.0,
     ];
     let mut out = [0u8; MATERIAL_BYTES as usize];
@@ -943,6 +1084,40 @@ fn pack_material_uniform(
         out[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
     }
     out
+}
+
+fn address_mode_index(mode: TexAddressMode) -> usize {
+    match mode {
+        TexAddressMode::Wrap => 0,
+        TexAddressMode::Clamp => 1,
+        TexAddressMode::Mirror => 2,
+    }
+}
+
+fn wgpu_address_mode(mode: TexAddressMode) -> wgpu::AddressMode {
+    match mode {
+        TexAddressMode::Wrap => wgpu::AddressMode::Repeat,
+        TexAddressMode::Clamp => wgpu::AddressMode::ClampToEdge,
+        TexAddressMode::Mirror => wgpu::AddressMode::MirrorRepeat,
+    }
+}
+
+fn create_address_samplers(device: &wgpu::Device) -> [[wgpu::Sampler; 3]; 3] {
+    let modes = [TexAddressMode::Wrap, TexAddressMode::Clamp, TexAddressMode::Mirror];
+    std::array::from_fn(|u| {
+        std::array::from_fn(|v| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("skin sampler"),
+                address_mode_u: wgpu_address_mode(modes[u]),
+                address_mode_v: wgpu_address_mode(modes[v]),
+                address_mode_w: wgpu::AddressMode::Repeat,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            })
+        })
+    })
 }
 
 fn create_dummy_texture(device: &wgpu::Device, label: &str, srgb: bool) -> (wgpu::Texture, wgpu::TextureView) {
@@ -1070,7 +1245,7 @@ pub struct SkinnedMesh {
     globals: wgpu::Buffer,
     globals_group: wgpu::BindGroup,
     material_layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
+    samplers: [[wgpu::Sampler; 3]; 3],
     dummy_srgb_tex: wgpu::Texture,
     dummy_srgb: wgpu::TextureView,
     dummy_flat_normal_tex: wgpu::Texture,
@@ -1079,6 +1254,8 @@ pub struct SkinnedMesh {
     dummy_zero_masks: wgpu::TextureView,
     dummy_identity_pattern_tex: wgpu::Texture,
     dummy_identity_pattern: wgpu::TextureView,
+    dummy_transparent_decal_tex: wgpu::Texture,
+    dummy_transparent_decal: wgpu::TextureView,
     default_material_group: wgpu::BindGroup,
     material_groups: Vec<wgpu::BindGroup>,
     depth: Option<(wgpu::TextureView, u32, u32)>,
@@ -1114,6 +1291,7 @@ impl SkinnedMesh {
             if !v.position.iter().all(|c| c.is_finite())
                 || !n.iter().all(|c| c.is_finite())
                 || !v.uv.iter().all(|c| c.is_finite())
+                || !v.uv1.iter().all(|c| c.is_finite())
             {
                 return Err("a vertex position, normal, or UV is not finite".into());
             }
@@ -1131,7 +1309,7 @@ impl SkinnedMesh {
         let tangents = bind_tangents(mesh, normals);
         let mut src = Vec::with_capacity(mesh.vertices.len() * 16);
         let mut bones = Vec::with_capacity(mesh.vertices.len() * 4);
-        let mut uv_data = Vec::with_capacity(mesh.vertices.len() * 2);
+        let mut uv_data = Vec::with_capacity(mesh.vertices.len() * 4);
         for ((v, n), t) in mesh.vertices.iter().zip(normals).zip(&tangents) {
             let mut w = [0.0f32; 4];
             let mut b = [0u32; 4];
@@ -1156,6 +1334,7 @@ impl SkinnedMesh {
             src.extend_from_slice(&w);
             bones.extend_from_slice(&b);
             uv_data.extend_from_slice(&v.uv);
+            uv_data.extend_from_slice(&v.uv1);
         }
         let mut sections = Vec::new();
         if !mesh.sections.is_empty() {
@@ -1350,6 +1529,12 @@ impl SkinnedMesh {
             },
             count: None,
         };
+        let samp_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("skin material"),
             entries: &[
@@ -1358,14 +1543,13 @@ impl SkinnedMesh {
                 tex_entry(2),
                 tex_entry(3),
                 tex_entry(4),
+                tex_entry(5),
+                tex_entry(6),
+                samp_entry(7),
+                samp_entry(8),
+                samp_entry(9),
                 wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
+                    binding: 10,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -1376,16 +1560,8 @@ impl SkinnedMesh {
                 },
             ],
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("skin sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            address_mode_w: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
+        let samplers = create_address_samplers(device);
+        let repeat_sampler = &samplers[0][0];
         let (dummy_srgb_tex, dummy_srgb) = create_dummy_texture(device, "skin dummy srgb", true);
         let (dummy_flat_normal_tex, dummy_flat_normal) =
             create_dummy_texture(device, "skin dummy flat normal", false);
@@ -1393,21 +1569,29 @@ impl SkinnedMesh {
             create_dummy_texture(device, "skin dummy zero masks", false);
         let (dummy_identity_pattern_tex, dummy_identity_pattern) =
             create_dummy_texture(device, "skin dummy identity pattern", true);
+        let (dummy_transparent_decal_tex, dummy_transparent_decal) =
+            create_dummy_texture(device, "skin dummy transparent decal", true);
         let default_material_group = Self::make_material_group(
             device,
             &material_layout,
-            &sampler,
+            repeat_sampler,
+            repeat_sampler,
+            repeat_sampler,
             &dummy_srgb,
             &dummy_flat_normal,
             &dummy_srgb,
             &dummy_zero_masks,
             &dummy_identity_pattern,
+            &dummy_transparent_decal,
+            &dummy_srgb,
             &pack_material_uniform(
                 SKIN_COLOR,
                 [0.0; 3],
                 -1.0,
                 [0.0, 0.0, 0.0, 1.0],
                 None,
+                false,
+                false,
                 false,
                 false,
                 DEFAULT_SKINNED_INK_STRENGTH,
@@ -1435,7 +1619,7 @@ impl SkinnedMesh {
                     Some(wgpu::VertexBufferLayout {
                         array_stride: UV_VERTEX_BYTES,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![3 => Float32x2],
+                        attributes: &wgpu::vertex_attr_array![3 => Float32x2, 4 => Float32x2],
                     }),
                 ],
             },
@@ -1481,7 +1665,7 @@ impl SkinnedMesh {
             globals,
             globals_group,
             material_layout,
-            sampler,
+            samplers,
             dummy_srgb_tex,
             dummy_srgb,
             dummy_flat_normal_tex,
@@ -1490,6 +1674,8 @@ impl SkinnedMesh {
             dummy_zero_masks,
             dummy_identity_pattern_tex,
             dummy_identity_pattern,
+            dummy_transparent_decal_tex,
+            dummy_transparent_decal,
             default_material_group,
             material_groups: Vec::new(),
             depth: None,
@@ -1590,11 +1776,12 @@ impl SkinnedMesh {
                 ));
             }
         }
-        // Populate canonical 1x1 fallback textures (flat normal [128,128,255,255], zero masks, identity pattern).
+        // Populate canonical 1x1 fallback textures (flat normal [128,128,255,255], zero masks, identity pattern, transparent decal).
         write_1x1_rgba(queue, &self.dummy_srgb_tex, [0, 0, 0, 255]);
         write_1x1_rgba(queue, &self.dummy_flat_normal_tex, FLAT_NORMAL);
         write_1x1_rgba(queue, &self.dummy_zero_masks_tex, [0, 0, 0, 255]);
         write_1x1_rgba(queue, &self.dummy_identity_pattern_tex, [255, 255, 255, 255]);
+        write_1x1_rgba(queue, &self.dummy_transparent_decal_tex, [0, 0, 0, 0]);
 
         let mut groups = Vec::with_capacity(materials.len());
         for (i, spec) in materials.iter().enumerate() {
@@ -1613,6 +1800,12 @@ impl SkinnedMesh {
             });
             let uploaded_pattern = spec.pattern.as_ref().and_then(|t| {
                 upload_texture_asset(device, queue, &format!("skin pattern[{i}]"), t, true)
+            });
+            let uploaded_decal = spec.decal.as_ref().and_then(|t| {
+                upload_texture_asset(device, queue, &format!("skin decal[{i}]"), t, true)
+            });
+            let uploaded_reflect = spec.reflect.as_ref().and_then(|t| {
+                upload_texture_asset(device, queue, &format!("skin reflect[{i}]"), t, true)
             });
 
             let use_diff = if uploaded_diff.is_some() { 1.0 } else { 0.0 };
@@ -1647,6 +1840,8 @@ impl SkinnedMesh {
                 spec.master_gun,
                 uploaded_masks.is_some(),
                 uploaded_pattern.is_some(),
+                uploaded_decal.is_some(),
+                uploaded_reflect.is_some(),
                 spec.ink_strength,
             );
 
@@ -1655,15 +1850,25 @@ impl SkinnedMesh {
             let emis_view = uploaded_emis.as_ref().unwrap_or(&self.dummy_srgb);
             let masks_view = uploaded_masks.as_ref().unwrap_or(&self.dummy_zero_masks);
             let pat_view = uploaded_pattern.as_ref().unwrap_or(&self.dummy_identity_pattern);
+            let dec_view = uploaded_decal.as_ref().unwrap_or(&self.dummy_transparent_decal);
+            let refl_view = uploaded_reflect.as_ref().unwrap_or(&self.dummy_srgb);
+            let pat_samp = &self.samplers[address_mode_index(spec.pattern_address[0])]
+                [address_mode_index(spec.pattern_address[1])];
+            let dec_samp = &self.samplers[address_mode_index(spec.decal_address[0])]
+                [address_mode_index(spec.decal_address[1])];
             groups.push(Self::make_material_group(
                 device,
                 &self.material_layout,
-                &self.sampler,
+                &self.samplers[0][0],
+                pat_samp,
+                dec_samp,
                 diff_view,
                 norm_view,
                 emis_view,
                 masks_view,
                 pat_view,
+                dec_view,
+                refl_view,
                 &params,
             ));
         }
@@ -1675,12 +1880,16 @@ impl SkinnedMesh {
     fn make_material_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-        sampler: &wgpu::Sampler,
+        mat_sampler: &wgpu::Sampler,
+        pattern_sampler: &wgpu::Sampler,
+        decal_sampler: &wgpu::Sampler,
         diffuse: &wgpu::TextureView,
         normal: &wgpu::TextureView,
         emissive: &wgpu::TextureView,
         masks: &wgpu::TextureView,
         pattern: &wgpu::TextureView,
+        decal: &wgpu::TextureView,
+        reflect: &wgpu::TextureView,
         params: &[u8; MATERIAL_BYTES as usize],
     ) -> wgpu::BindGroup {
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1714,10 +1923,26 @@ impl SkinnedMesh {
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
-                    resource: wgpu::BindingResource::Sampler(sampler),
+                    resource: wgpu::BindingResource::TextureView(decal),
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
+                    resource: wgpu::BindingResource::TextureView(reflect),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::Sampler(mat_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::Sampler(pattern_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::Sampler(decal_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
                     resource: uniform.as_entire_binding(),
                 },
             ],

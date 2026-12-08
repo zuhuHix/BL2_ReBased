@@ -192,8 +192,9 @@ fn detail_channel_for_family(family: WeaponFamily) -> u32 {
 }
 
 /// Pure helper assembling a live GPU [`SkinnedMaterialSpec`] from a resolved [`SkinnedMaterialResolved`] and its
-/// decoded texture slots, wiring `Master_Gun` GPU parameters (`detail_channel` per `weapon_family`), `p_Masks`,
-/// `p_Pattern`, tangent-space normal maps, and safe emissive clamping (**UNVERIFIED**).
+/// decoded texture slots, wiring `Master_Gun` GPU parameters (`p_WeapClassSelect` static component mask with
+/// `weapon_family` fallback for `detail_channel`), `p_Masks`, `p_Pattern`, `p_Decal`, `P_SimpleReflect`, installed
+/// texture address modes, tangent-space normal maps, and safe emissive clamping (**UNVERIFIED**).
 pub fn compose_skinned_material_spec(
     resolved: &SkinnedMaterialResolved,
     weapon_family: Option<WeaponFamily>,
@@ -204,9 +205,41 @@ pub fn compose_skinned_material_spec(
     masks: Option<TextureAsset>,
     pattern: Option<TextureAsset>,
 ) -> SkinnedMaterialSpec {
+    compose_skinned_material_spec_full(
+        resolved,
+        weapon_family,
+        fallback_color,
+        diffuse,
+        normal,
+        emissive,
+        masks,
+        pattern,
+        resolved.decal_texture.clone(),
+        resolved.reflect_texture.clone(),
+    )
+}
+
+/// Full [`compose_skinned_material_spec`] accepting explicit decoded `decal` (`p_Decal`) and `reflect`
+/// (`P_SimpleReflect`) textures (**UNVERIFIED**).
+#[allow(clippy::too_many_arguments)]
+pub fn compose_skinned_material_spec_full(
+    resolved: &SkinnedMaterialResolved,
+    weapon_family: Option<WeaponFamily>,
+    fallback_color: [f32; 3],
+    diffuse: Option<TextureAsset>,
+    normal: Option<TextureAsset>,
+    emissive: Option<TextureAsset>,
+    masks: Option<TextureAsset>,
+    pattern: Option<TextureAsset>,
+    decal: Option<TextureAsset>,
+    reflect: Option<TextureAsset>,
+) -> SkinnedMaterialSpec {
     let master_gun = if let Some(fam) = weapon_family {
         resolved.master_gun_params.map(|mut mg| {
-            mg.detail_channel = detail_channel_for_family(fam);
+            // Honour decoded `p_WeapClassSelect` static component mask (0/1/2); fall back to family table only if absent.
+            if mg.detail_channel >= 3 {
+                mg.detail_channel = detail_channel_for_family(fam);
+            }
             mg.sanitized()
         })
     } else {
@@ -242,15 +275,36 @@ pub fn compose_skinned_material_spec(
     if master_gun.is_some() {
         base.with_masks(masks)
             .with_pattern(pattern)
+            .with_decal(decal)
+            .with_reflect(reflect)
+            .with_pattern_address(resolved.pattern_address)
+            .with_decal_address(resolved.decal_address)
             .with_master_gun(master_gun)
     } else {
         base.into_spec()
     }
 }
 
+/// Returns whether section `section_index` of an assembled Gestalt weapon should receive the weapon's rolled
+/// `Master_Gun` skin material (`slot.skin_material_path`) instead of keeping `mesh_material_path` (**UNVERIFIED**).
+///
+/// Section 0, null/`"None"` slots, and secondary sections whose default mesh material is itself a `Master_Gun`
+/// body/part material (such as `GestaltDef_Pistol`'s section 1) receive the rolled skin; non-`Master_Gun` sections
+/// (glass, scope lenses, holographic reticles) keep their own material.
+pub fn should_apply_weapon_skin_to_section(
+    section_index: usize,
+    mesh_material_path: &str,
+    mesh_material_is_master_gun: bool,
+) -> bool {
+    section_index == 0
+        || mesh_material_path.is_empty()
+        || mesh_material_path.eq_ignore_ascii_case("None")
+        || mesh_material_is_master_gun
+}
+
 /// Builds a live GPU [`SkinnedMaterialSpec`] for one material path, strictly excluding `Common_Textures.Stub.*`,
-/// passing full `Master_Gun` GPU shader parameters + `p_Masks` + `p_Pattern` + `p_Diffuse` detail atlas + normal map
-/// directly to `SkinnedMesh::new_with_specs` without downscaled CPU paint baking (**UNVERIFIED**).
+/// passing full `Master_Gun` GPU shader parameters + `p_Masks` + `p_Pattern` + `p_Decal` + `P_SimpleReflect` +
+/// `p_Diffuse` detail atlas + normal map directly to `SkinnedMesh::new_with_specs` (**UNVERIFIED**).
 fn build_skinned_material_spec(
     mat_path: &str,
     weapon_family: Option<WeaponFamily>,
@@ -265,6 +319,26 @@ fn build_skinned_material_spec(
         return SkinnedMaterialSpec::flat(fallback_color);
     }
     let resolved = library.resolve_skinned_material(defs, space, scene, mat_path);
+    build_skinned_material_spec_from_resolved(
+        &resolved,
+        weapon_family,
+        fallback_color,
+        defs,
+        scene,
+        library,
+        fallback_pkg,
+    )
+}
+
+fn build_skinned_material_spec_from_resolved(
+    resolved: &SkinnedMaterialResolved,
+    weapon_family: Option<WeaponFamily>,
+    fallback_color: [f32; 3],
+    defs: &DefStore,
+    scene: &Scene,
+    library: &MaterialLibrary,
+    fallback_pkg: Option<&Package>,
+) -> SkinnedMaterialSpec {
     let is_live_master_gun = weapon_family.is_some() && resolved.master_gun_params.is_some();
 
     let diffuse = if is_live_master_gun {
@@ -329,8 +403,38 @@ fn build_skinned_material_spec(
         None
     };
 
-    compose_skinned_material_spec(
-        &resolved,
+    let decal = if is_live_master_gun {
+        resolved.decal_texture.clone().or_else(|| {
+            for key in ["p_decal", "decal"] {
+                if let Some(p) = resolved.named_texture(key)
+                    && let Some(tex) = decode_texture_with_pkg_fallback(defs, scene, library, p, fallback_pkg)
+                {
+                    return Some(tex);
+                }
+            }
+            None
+        })
+    } else {
+        None
+    };
+
+    let reflect = if is_live_master_gun {
+        resolved.reflect_texture.clone().or_else(|| {
+            for key in ["p_simplereflect", "simplereflect"] {
+                if let Some(p) = resolved.named_texture(key)
+                    && let Some(tex) = decode_texture_with_pkg_fallback(defs, scene, library, p, fallback_pkg)
+                {
+                    return Some(tex);
+                }
+            }
+            None
+        })
+    } else {
+        None
+    };
+
+    compose_skinned_material_spec_full(
+        resolved,
         weapon_family,
         fallback_color,
         diffuse,
@@ -338,6 +442,8 @@ fn build_skinned_material_spec(
         emissive,
         masks,
         pattern,
+        decal,
+        reflect,
     )
 }
 
@@ -1454,18 +1560,12 @@ fn assemble_slot_visual(
         }
     };
 
-    // Resolve per-section materials: slot.skin_material_path overrides section 0 and any "None" material slot.
-    let mat_count = assembled.material_paths.len().max(1);
-    let mut materials = Vec::with_capacity(mat_count);
-    for m_idx in 0..mat_count {
-        let mesh_mat = assembled.material_paths.get(m_idx).map(String::as_str).unwrap_or("None");
-        let effective_path = if m_idx == 0 || mesh_mat.eq_ignore_ascii_case("None") || mesh_mat.is_empty() {
-            slot.skin_material_path.as_deref().unwrap_or(mesh_mat)
-        } else {
-            mesh_mat
-        };
-        let mat_spec = build_skinned_material_spec(
-            effective_path,
+    // Resolve per-section materials: apply `slot.skin_material_path` to section 0, any `"None"` slot, and any
+    // secondary section whose default mesh material is itself a `Master_Gun` body/part material (while preserving
+    // glass, scope-lens, and sight materials on non-`Master_Gun` sections). Decode the rolled skin once per slot.
+    let skin_spec = slot.skin_material_path.as_deref().map(|skin_path| {
+        build_skinned_material_spec(
+            skin_path,
             Some(slot.weapon_type),
             WEAPON_FALLBACK_COLOR,
             defs,
@@ -1473,7 +1573,53 @@ fn assemble_slot_visual(
             scene,
             library,
             None,
-        );
+        )
+    });
+    let mat_count = assembled.material_paths.len().max(1);
+    let mut materials = Vec::with_capacity(mat_count);
+    for m_idx in 0..mat_count {
+        let mesh_mat = assembled.material_paths.get(m_idx).map(String::as_str).unwrap_or("None");
+        let mat_spec = if let Some(skin) = skin_spec.as_ref() {
+            if should_apply_weapon_skin_to_section(m_idx, mesh_mat, false) {
+                skin.clone()
+            } else {
+                let lower = mesh_mat.to_ascii_lowercase();
+                if lower.starts_with("common_gunmaterials.") || lower.contains("master_gun") {
+                    skin.clone()
+                } else {
+                    let resolved = library.resolve_skinned_material(defs, space, scene, mesh_mat);
+                    let is_mg = resolved.master_gun_params.is_some()
+                        || resolved
+                            .base
+                            .as_deref()
+                            .is_some_and(|b| b.to_ascii_lowercase().contains("master_gun"));
+                    if should_apply_weapon_skin_to_section(m_idx, mesh_mat, is_mg) {
+                        skin.clone()
+                    } else {
+                        build_skinned_material_spec_from_resolved(
+                            &resolved,
+                            Some(slot.weapon_type),
+                            WEAPON_FALLBACK_COLOR,
+                            defs,
+                            scene,
+                            library,
+                            None,
+                        )
+                    }
+                }
+            }
+        } else {
+            build_skinned_material_spec(
+                mesh_mat,
+                Some(slot.weapon_type),
+                WEAPON_FALLBACK_COLOR,
+                defs,
+                space,
+                scene,
+                library,
+                None,
+            )
+        };
         materials.push(mat_spec);
     }
 
