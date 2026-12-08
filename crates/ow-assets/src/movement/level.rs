@@ -29,7 +29,7 @@ use ow_object::value::Value;
 use super::collide::{Brush, CollisionWorld};
 use super::geom::V3;
 use crate::placement::{Affine, Placement as FramePlacement, Ue3Matrix, component_to_world};
-use crate::scene::{MeshStatus, Pose, Scene};
+use crate::scene::{ExportKey, MeshStatus, Pose, Scene};
 
 /// The record a `NotYet` of this module names.
 pub const RECORD: &str = "docs/decisions/2026-11/2026-11-16-52-host-movement-and-collision-h4.md";
@@ -76,6 +76,25 @@ pub struct CollisionCensus {
 pub struct LevelCollision {
     pub world: CollisionWorld,
     pub census: CollisionCensus,
+    /// Mapping from placement [`ExportKey`] to the [`Brush::source`] tag assigned to its brushes in [`Self::world`].
+    pub placement_sources: DetMap<ExportKey, u32>,
+}
+
+impl LevelCollision {
+    /// Builds a `LevelCollision` from an existing collision world and placement-to-source mapping (useful for
+    /// synthetic tests).
+    pub fn from_world(world: CollisionWorld, placement_sources: DetMap<ExportKey, u32>) -> Self {
+        Self {
+            world,
+            census: CollisionCensus::default(),
+            placement_sources,
+        }
+    }
+
+    /// Returns the collision [`Brush::source`] tag assigned to placement `key`, if it contributed at least one brush.
+    pub fn placement_source(&self, key: &ExportKey) -> Option<u32> {
+        self.placement_sources.get(key).copied()
+    }
 }
 
 /// A body read once per mesh path.
@@ -92,6 +111,7 @@ pub fn build(scene: &Scene, defs: &mut DefStore, space: &mut ObjectSpace) -> Lev
     let mut census = CollisionCensus::default();
     let mut bodies: DetMap<String, BodyState> = DetMap::new();
     let mut brushes = Vec::new();
+    let mut placement_sources: DetMap<ExportKey, u32> = DetMap::new();
     for (key, placement) in scene.placements.iter() {
         census.placements = census.placements.saturating_add(1);
         let Some(level) = scene.levels.get(key.level as usize) else {
@@ -157,16 +177,21 @@ pub fn build(scene: &Scene, defs: &mut DefStore, space: &mut ObjectSpace) -> Lev
         };
         census.placed_with_hulls = census.placed_with_hulls.saturating_add(1);
         let source = u32::try_from(census.placements - 1).unwrap_or(u32::MAX);
+        let mut added_brushes = false;
         for hull in &body.hulls {
             let points: Vec<V3> = hull.vertices.iter().map(|v| affine.point(*v)).collect();
             match Brush::from_hull(&points, &hull.triangles, source) {
                 Ok(b) => {
                     brushes.push(b);
+                    added_brushes = true;
                     census.brushes = census.brushes.saturating_add(1);
                     bump(&mut census.brushes_by_level, level.name.clone());
                 }
                 Err(e) => bump(&mut census.brushes_refused, e.to_string()),
             }
+        }
+        if added_brushes {
+            placement_sources.insert(*key, source);
         }
     }
     let terrain_components: u64 = scene.terrains.values().map(|t| u64::from(t.components)).sum();
@@ -191,7 +216,7 @@ pub fn build(scene: &Scene, defs: &mut DefStore, space: &mut ObjectSpace) -> Lev
         census.mesh_without_body as u64,
         NotYet::not_read("per-polygon (kDOP) static mesh collision", RECORD),
     ));
-    LevelCollision { world: CollisionWorld::new(brushes), census }
+    LevelCollision { world: CollisionWorld::new(brushes), census, placement_sources }
 }
 
 /// The mesh's body: resolved from its `body_setup` reference in the holder package, then read.

@@ -910,6 +910,8 @@ fn play(
         }
         Some(layer)
     };
+    let doors = ow_host::doors::DoorsState::from_scene(&scene, &collision);
+    println!("doors: {} interactive door(s) discovered", doors.len());
     let plan = DrawPlan::build_lit(&scene, Some(&library), Some(&baked));
     println!(
         "draw plan: {} drawn, {} batches, {} section instances; eye {} uu above the pawn's centre, vertical FOV {} \
@@ -999,7 +1001,8 @@ fn play(
     let action_bridge = ActionBridge::default();
     let mut sim = PlayWorld::new(collision.world, mover, None, Rc::clone(&stats))
         .with_gun(gun, labels, !scripted)
-        .with_action_bridge(action_bridge.clone());
+        .with_action_bridge(action_bridge.clone())
+        .with_doors(doors);
     if let Some(loadout) = play_loadout {
         sim = sim.with_loadout(loadout);
     }

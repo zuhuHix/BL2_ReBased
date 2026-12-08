@@ -51,6 +51,7 @@ use crate::anim::arms::ArmsAction;
 use crate::anim::pawns::{Pawn, PawnLayer, PawnPoseState, PawnRole, SyncReport, WorldPawnSnapshot, loot_marker_pawn};
 use crate::bsp_draw::BspRenderer;
 use crate::camera::{Controls, FlyCamera, PITCH_LIMIT};
+use crate::doors::{DoorAudioCue, DoorTransformUpdate, DoorsState};
 use crate::down::{DownConfig, DownConstraints, DownPhase};
 use crate::draw::DrawPlan;
 use crate::frame::{self, Mat4, Placement, rotator_axes};
@@ -506,6 +507,10 @@ pub struct PlayWorld {
     last_pawn_snapshots: Option<Vec<WorldPawnSnapshot>>,
     last_hud: Option<HudSnapshot>,
     last_ui: Option<UiSnapshot>,
+    /// Interactive door controller (`Engine.InterpActor` doors; lane I1, UNVERIFIED host stand-in).
+    doors: DoorsState,
+    /// Dynamic collision-source toggles queued for `GameplayWorld` (`(source, enabled)`, lane I1).
+    pending_collision_toggles: Vec<(u32, bool)>,
 }
 
 impl PlayWorld {
@@ -558,7 +563,20 @@ impl PlayWorld {
             last_pawn_snapshots: None,
             last_hud: None,
             last_ui: None,
+            doors: DoorsState::empty(),
+            pending_collision_toggles: Vec::new(),
         }
+    }
+
+    /// Attaches interactive doors discovered from the loaded scene (lane I1; UNVERIFIED host stand-in).
+    pub fn with_doors(mut self, doors: DoorsState) -> PlayWorld {
+        self.doors = doors;
+        self
+    }
+
+    /// Read-only view of the interactive door controller.
+    pub fn doors(&self) -> &DoorsState {
+        &self.doors
     }
 
     /// Connects an [`ActionBridge`] populated by [`InputCollector::take`] so interactive `E`/`R`/`F` presses reach
@@ -973,6 +991,8 @@ impl Simulation for PlayWorld {
         let mut frame_arms_action: Option<ArmsAction> = None;
         let mut frame_diagnostics: Vec<GameplayStop> = Vec::new();
         let mut frame_shot_vfx: Vec<ShotVfxEvent> = Vec::new();
+        let mut frame_door_updates: Vec<DoorTransformUpdate> = Vec::new();
+        let mut frame_door_audio_cues: Vec<DoorAudioCue> = Vec::new();
         while self.accumulator >= dt && taken < MAX_STEPS_PER_FRAME && !self.finished() {
             let Some((segment, mut input)) = self.next_input() else { break };
             // Segments the cursor passed without a tick end where the previous one did.
@@ -1053,6 +1073,7 @@ impl Simulation for PlayWorld {
                 }
             }
 
+            let mut gameplay_interact_used = false;
             if let Some(mut gameplay) = self.gameplay.take() {
                 let req = GameplayStepRequest {
                     step,
@@ -1067,8 +1088,10 @@ impl Simulation for PlayWorld {
                     phaselock_pressed: actions.phaselock,
                     fly_active: self.fly.is_some(),
                     swap_gun: self.pending_gun_swap.take(),
+                    collision_toggles: std::mem::take(&mut self.pending_collision_toggles),
                 };
                 let reply = gameplay.step_gameplay(&req);
+                gameplay_interact_used = reply.interact_used;
                 self.gameplay = Some(gameplay);
 
                 self.down_constraints = reply.down_constraints;
@@ -1290,6 +1313,59 @@ impl Simulation for PlayWorld {
                 self.weapon_feel.step(DEFAULT_STEP_SECONDS, speed, grounded, false);
                 self.crosshair_bloom = (self.crosshair_bloom - 2.8 * DEFAULT_STEP_SECONDS).max(0.0);
             }
+
+            // Step interactive Sanctuary doors AFTER `GameplayWorld` so live pickups/interactives take `E` priority,
+            // and propagate collision-source toggles to both `PlayWorld` and `GameplayWorld`.
+            if !self.doors.is_empty() {
+                if self.fly.is_none() {
+                    let hud_has_target = self
+                        .last_hud
+                        .as_ref()
+                        .and_then(|h| h.target_prompt.as_deref())
+                        .is_some();
+                    if !hud_has_target {
+                        self.doors.update_aim(&self.world, self.mover.eye(), self.mover.view);
+                        if actions.interact
+                            && !gameplay_interact_used
+                            && let Some(cue) = self.doors.toggle_aimed()
+                        {
+                            frame_door_audio_cues.push(cue);
+                            {
+                                let mut stats = self.stats.borrow_mut();
+                                stats.interact_uses = stats.interact_uses.saturating_add(1);
+                            }
+                            if self.echo
+                                && let Some(door) = self.doors.aimed_door()
+                            {
+                                let verb = match cue {
+                                    DoorAudioCue::Open => "opening",
+                                    DoorAudioCue::Close => "closing",
+                                };
+                                println!("door: {verb} {} ({})", door.display_name, door.path);
+                            }
+                        }
+                    }
+                }
+                let updates = self.doors.step(
+                    DEFAULT_STEP_SECONDS,
+                    self.mover.location,
+                    &self.mover.params.shape,
+                );
+                for u in updates {
+                    if let Some(source) = u.collision_source {
+                        let prev = self.world.is_source_enabled(source);
+                        self.world.set_source_enabled(source, u.collision_enabled);
+                        if prev != u.collision_enabled {
+                            self.pending_collision_toggles.push((source, u.collision_enabled));
+                        }
+                    }
+                    if let Some(slot) = frame_door_updates.iter_mut().find(|prev| prev.key == u.key) {
+                        *slot = u;
+                    } else {
+                        frame_door_updates.push(u);
+                    }
+                }
+            }
             if let (Some(segment), Some(cursor)) = (segment, &self.script)
                 && cursor.at_segment_end()
             {
@@ -1330,12 +1406,27 @@ impl Simulation for PlayWorld {
             };
             fly.advance(&controls, real_dt.as_secs_f32());
         }
+        let view = self.view(self.accumulator / dt);
+        let hud_prompt = self
+            .last_hud
+            .as_ref()
+            .and_then(|h| h.target_prompt.clone());
+        let door_prompt = if hud_prompt.is_none() && !self.doors.is_empty() && self.fly.is_none() {
+            self.doors.update_aim(
+                &self.world,
+                [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])],
+                view.rotation,
+            )
+        } else {
+            None
+        };
+        let interact_prompt = hud_prompt.or(door_prompt);
         Ok(Snapshot {
             step: self.stats.borrow().steps,
             sim_time: self.sim_time,
             viewport: self.viewport,
             clear: crate::sim::STUB_CLEAR,
-            view: Some(self.view(self.accumulator / dt)),
+            view: Some(view),
             finished,
             shot: self.last_shot.map(|(step, impact, damage_known)| ShotView {
                 impact: impact.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]),
@@ -1358,6 +1449,9 @@ impl Simulation for PlayWorld {
             shot_vfx: frame_shot_vfx,
             phaselock_orb: self.current_phaselock_orb(),
             loadout_hud: self.build_loadout_hud(),
+            door_updates: frame_door_updates,
+            door_audio_cues: frame_door_audio_cues,
+            interact_prompt,
         })
     }
 }
@@ -1661,6 +1755,10 @@ pub struct PlayDrawer {
     pawn_spawner: Option<PawnSpawner>,
     /// Optional windowed Ruffle UI + WGSL `UiCompositor` pass (lane H-PLAY-SYNC).
     ui: Option<WindowedUiLayer>,
+    /// Queued dynamic door GPU transform updates buffered from `snapshot()` and flushed in `encode()`.
+    pending_door_updates: Vec<DoorTransformUpdate>,
+    /// Active interaction prompt banner drawn alongside `UI_HUD` (lane I1).
+    interact_prompt: Option<String>,
     /// The target format, for screenshots that draw the arms too.
     format: Option<wgpu::TextureFormat>,
 }
@@ -1706,6 +1804,8 @@ impl PlayDrawer {
             pawns: None,
             pawn_spawner: None,
             ui: None,
+            pending_door_updates: Vec::new(),
+            interact_prompt: None,
             format: None,
         }
     }
@@ -1772,6 +1872,11 @@ impl PlayDrawer {
         let (view, size) = (self.view.ok_or("no view yet")?, self.size.ok_or("no frame yet")?);
         let vp = view_projection(&view, size.0, size.1).ok_or("the view's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
+        if !self.pending_door_updates.is_empty() {
+            for u in self.pending_door_updates.drain(..) {
+                renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+            }
+        }
         let lighting = self.lighting;
         let feel_offset = self.feel_offset;
         let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
@@ -1833,8 +1938,8 @@ impl PlayDrawer {
             _ => renderer.capture(device, queue, size, &vp, view.eye)?,
         };
         // The capture draws the scene (with pawns, VFX, arms, 3D weapon, and Ruffle UI): the fallback overlay paints
-        // only when BL2's real Scaleform HUD is not active.
-        let rects = crate::overlay::rects_first_person_gated(
+        // only when BL2's real Scaleform HUD is not active, while the `[E]` prompt banner overlays cleanly alongside it.
+        let mut rects = crate::overlay::rects_first_person_gated(
             size.0,
             size.1,
             self.shot.as_ref(),
@@ -1845,6 +1950,13 @@ impl PlayDrawer {
             !bl2_hud_ready,
             &vp,
         );
+        if let Some(prompt) = self.interact_prompt.as_deref() {
+            let shown_by_scaleform =
+                bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
+            if !shown_by_scaleform {
+                rects.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
+            }
+        }
         if !rects.is_empty() {
             crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
         }
@@ -2097,6 +2209,14 @@ impl Drawer for PlayDrawer {
                 pawns.place_world(actors);
             }
         }
+        for u in &snapshot.door_updates {
+            if let Some(slot) = self.pending_door_updates.iter_mut().find(|prev| prev.key == u.key) {
+                *slot = *u;
+            } else {
+                self.pending_door_updates.push(*u);
+            }
+        }
+        self.interact_prompt = snapshot.interact_prompt.clone();
         self.hud = snapshot.hud.clone();
         self.finished = snapshot.finished;
         self.shot = snapshot.shot;
@@ -2117,6 +2237,11 @@ impl Drawer for PlayDrawer {
         let view = self.view.ok_or("the simulation gave no view")?;
         let vp = view_projection(&view, size.0, size.1).ok_or("the view's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
+        if !self.pending_door_updates.is_empty() {
+            for u in self.pending_door_updates.drain(..) {
+                renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+            }
+        }
         let lighting = self.lighting;
         let feel_offset = self.feel_offset;
         let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
@@ -2158,7 +2283,7 @@ impl Drawer for PlayDrawer {
             }
         }
         if let Some(overlay) = &self.overlay {
-            let rects = crate::overlay::rects_first_person_gated(
+            let mut rects = crate::overlay::rects_first_person_gated(
                 size.0,
                 size.1,
                 self.shot.as_ref(),
@@ -2169,6 +2294,9 @@ impl Drawer for PlayDrawer {
                 !bl2_hud_ready,
                 &vp,
             );
+            if let Some(prompt) = self.interact_prompt.as_deref() {
+                rects.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
+            }
             if !rects.is_empty() {
                 overlay.encode(queue, encoder, target, size, &rects);
             }

@@ -7,7 +7,7 @@ use crate::draw::{
     Batch, DiffuseCandidate, Instance, MaterialSlot, MeshData, SectionRange, Vertex,
 };
 use crate::executor::block_on;
-use crate::frame::{self, Affine};
+use crate::frame::{self, Affine, ToEngine};
 use crate::material::{Blend, SkyInputs};
 use ow_core::units::Rotator;
 
@@ -98,6 +98,7 @@ fn plan(mesh: MeshData, scale3d: [f32; 3], two_sided: bool) -> (DrawPlan, Affine
             key,
             instances: vec![Instance::new(&affine)],
         }],
+        dynamic_placements: DetMap::new(),
         stats: Default::default(),
     };
     (plan, affine)
@@ -451,6 +452,7 @@ fn centre_sorted_from(
         slots,
         lightings: Vec::new(),
         batches,
+        dynamic_placements: DetMap::new(),
         stats: Default::default(),
     };
     let colours = colours.to_vec();
@@ -1384,6 +1386,59 @@ fn comic_ink_outline_pass_outlines_geometry_without_sky_artifacts() {
     assert!(
         darkened_edges >= 2,
         "expected crisp charcoal ink outlines along both left and right quad silhouettes, found {darkened_edges}"
+    );
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
+
+#[test]
+#[ignore = "uses a GPU adapter (or the platform's software fallback)"]
+fn update_placement_transform_moves_dynamic_instance_without_reallocating() {
+    let Some((device, queue, errors)) = headless() else {
+        return;
+    };
+    let vp = frame::perspective_reverse_z_infinite(60.0, 1.0, 10.0)
+        .unwrap()
+        .mul(&frame::view_matrix([0.0; 3], Rotator::default()).unwrap());
+    let (mut p, _) = plan(triangle(true), [1.0, 1.0, 1.0], true);
+    let key = ExportKey { level: 0, export: 77 };
+    p.dynamic_placements.insert(
+        key,
+        vec![crate::draw::DynamicInstanceRef {
+            batch: 0,
+            instance: 0,
+        }],
+    );
+    let mut src = |_: &str| Err("no texture".to_string());
+    let mut r = SceneRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &p,
+        Lighting::viewer(),
+        &mut src,
+    )
+    .unwrap();
+    r.set_ink_outlines(false);
+    assert_eq!(r.dynamic_placement_count(), 1);
+    let before = r.capture(&device, &queue, (32, 32), &vp, [0.0; 3]).unwrap();
+
+    // Move the triangle far to the side (+Y = 5000) so the center pixel turns back to sky clear.
+    let moved = frame::Placement::new([200.0, 5000.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+        .affine()
+        .unwrap()
+        .to_engine();
+    assert_eq!(r.update_placement_transform(&queue, &key, moved.cols), 1);
+    assert_eq!(
+        r.update_placement_transform(&queue, &ExportKey { level: 0, export: 999 }, moved.cols),
+        0
+    );
+    let after = r.capture(&device, &queue, (32, 32), &vp, [0.0; 3]).unwrap();
+
+    let center = (16 * 32 + 16) * 4;
+    assert_ne!(
+        &before[center..center + 4],
+        &after[center..center + 4],
+        "moving dynamic instance must change rendered center pixel"
     );
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }

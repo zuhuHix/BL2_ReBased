@@ -1109,6 +1109,7 @@ fn non_finite_gameplay_request_is_refused_write_free_and_threaded_link_runs_scri
         phaselock_pressed: false,
         fly_active: false,
         swap_gun: None,
+        collision_toggles: Vec::new(),
     };
     let reply = gw.step_gameplay(&bad_req);
     assert_eq!(reply.world_frame.ticks, 0, "non-finite input must be refused write-free");
@@ -1844,4 +1845,133 @@ fn build_hud_snapshot_reads_live_pri_exp_level_across_numeric_kinds() {
 
         assert_eq!(gw.initial_hud().exp_level, expected);
     }
+}
+
+#[test]
+fn play_world_interactive_door_prompt_open_walk_through_and_close() {
+    use crate::doors::{DoorAudioCue, DoorsState};
+    use ow_assets::mesh::{MeshAsset, MeshLod, MeshSection, MeshVertex};
+    use ow_assets::movement::level::LevelCollision;
+    use ow_assets::scene::{
+        ActorPose, ComponentPose, ExportKey, HiddenFlags, MeshStatus, Placement as ScenePlacement, Pose, Scene,
+        SceneAssets, SceneMesh,
+    };
+    use ow_core::DetMap;
+
+    // Floor (source 0) + closed door barrier across x = 180..196 (source 77).
+    let floor_brush = cuboid([-1000.0, -1000.0, -100.0], [2000.0, 1000.0, 0.0], 0);
+    let door_brush = cuboid([180.0, -80.0, 0.0], [196.0, 80.0, 220.0], 77);
+    let world = CollisionWorld::new(vec![floor_brush, door_brush]);
+
+    let door_key = ExportKey { level: 0, export: 55 };
+    let mut scene = Scene::empty("SynthDoor_P", SceneAssets::new("."));
+    let mut lod = MeshLod::default();
+    for i in 0..8 {
+        let mut v = MeshVertex::default();
+        v.position = [
+            if i & 1 == 0 { 0.0 } else { 16.0 },
+            if i & 2 == 0 { 0.0 } else { 160.0 },
+            if i & 4 == 0 { 0.0 } else { 220.0 },
+        ];
+        v.normal = [-1.0, 0.0, 0.0];
+        v.uvs = vec![[0.0, 0.0]];
+        lod.vertices.push(v);
+    }
+    lod.indices = vec![0, 1, 2];
+    let mut sec = MeshSection::default();
+    sec.face_count = 1;
+    sec.max_vertex = 2;
+    lod.sections.push(sec);
+    let mut asset = MeshAsset::default();
+    asset.lods.push(lod);
+    scene.meshes.insert(
+        "Prop_Doors.Meshes.GenericDoor".into(),
+        SceneMesh {
+            holder: None,
+            status: MeshStatus::Decoded(asset),
+            section_materials: vec![None],
+        },
+    );
+    scene.placements.insert(
+        door_key,
+        ScenePlacement {
+            path: "TheWorld.PersistentLevel.InterpActor_1.StaticMeshComponent_0".into(),
+            owner_class: "Engine.InterpActor".into(),
+            mesh: "Prop_Doors.Meshes.GenericDoor".into(),
+            pose: Pose::Attached {
+                actor: ActorPose {
+                    location: [180.0, -80.0, 0.0],
+                    rotation: rot_zero(),
+                    draw_scale: 1.0,
+                    draw_scale3d: [1.0; 3],
+                },
+                component: ComponentPose {
+                    translation: [0.0; 3],
+                    rotation: rot_zero(),
+                    scale: 1.0,
+                    scale3d: [1.0; 3],
+                },
+            },
+            hidden: HiddenFlags::default(),
+            materials: Vec::new(),
+        },
+    );
+    let mut placement_sources = DetMap::new();
+    placement_sources.insert(door_key, 77);
+    let level_col = LevelCollision::from_world(world.clone(), placement_sources);
+    let doors = DoorsState::from_scene(&scene, &level_col);
+    assert_eq!(doors.len(), 1);
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        world,
+        maya_mover([0.0, 0.0, 90.0], rot_zero()),
+        None,
+        Rc::clone(&stats),
+    )
+    .with_doors(doors);
+
+    // 1. Settle on floor facing the closed door: prompt appears and walking forward is blocked before x = 180.
+    let mut forward = PlayInput::default();
+    forward.forward = true;
+    for _ in 0..45 {
+        sim.step(&[HostCommand::Play(forward)], FRAME_60).unwrap();
+    }
+    assert!(
+        sim.mover().location[0] < 180.0 - 40.0,
+        "closed door must block player, x={}",
+        sim.mover().location[0]
+    );
+    let idle = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    assert_eq!(idle.interact_prompt.as_deref(), Some("[E] Open Door"));
+
+    // 2. Press E to open the door: audio cue fires, transform updates emit, collision disables, player walks through!
+    let open_snap = sim
+        .step(
+            &[HostCommand::PlayActions(PlayActions::new(true, false, false))],
+            FRAME_60,
+        )
+        .unwrap();
+    assert_eq!(open_snap.door_audio_cues, vec![DoorAudioCue::Open]);
+    assert!(
+        open_snap.door_updates.iter().any(|u| u.key == door_key),
+        "opening door must emit GPU transform update"
+    );
+
+    let mut disabled_seen = false;
+    for _ in 0..60 {
+        let s = sim.step(&[HostCommand::Play(forward)], FRAME_60).unwrap();
+        if s.door_updates
+            .iter()
+            .any(|u| u.key == door_key && u.collision_source == Some(77) && !u.collision_enabled)
+        {
+            disabled_seen = true;
+        }
+    }
+    assert!(disabled_seen, "door collision source must disable once opened past threshold");
+    assert!(
+        sim.mover().location[0] > 260.0,
+        "player must walk straight through opened door, x={}",
+        sim.mover().location[0]
+    );
 }

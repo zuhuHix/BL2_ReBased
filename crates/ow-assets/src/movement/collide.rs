@@ -25,6 +25,10 @@
 //! same brushes and the same trace give the same bits.
 
 use super::geom::{V3, add, cross, dot, floor_index, normalize, scale, sub};
+use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ow_core::DetSet;
 use ow_core::num::sqrt_f64;
 
 /// How far short of a surface a trace stops, uu, along the surface normal (module documentation).
@@ -271,6 +275,75 @@ impl Hit {
     }
 }
 
+/// Thread-safe, zero-overhead-when-empty dynamic set of disabled [`Brush::source`] tags.
+struct DisabledSources {
+    has_any: AtomicBool,
+    set: Arc<RwLock<DetSet<u32>>>,
+}
+
+impl DisabledSources {
+    fn new() -> Self {
+        Self {
+            has_any: AtomicBool::new(false),
+            set: Arc::new(RwLock::new(DetSet::new())),
+        }
+    }
+
+    fn set_enabled(&self, source: u32, enabled: bool) {
+        if let Ok(mut guard) = self.set.write() {
+            if enabled {
+                guard.remove(&source);
+            } else {
+                guard.insert(source);
+            }
+            self.has_any.store(!guard.is_empty(), Ordering::Release);
+        }
+    }
+
+    fn is_disabled(&self, source: u32) -> bool {
+        if !self.has_any.load(Ordering::Acquire) {
+            return false;
+        }
+        self.set.read().map(|g| g.contains(&source)).unwrap_or(false)
+    }
+
+    fn len(&self) -> usize {
+        if !self.has_any.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.set.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    fn snapshot(&self) -> DetSet<u32> {
+        if !self.has_any.load(Ordering::Acquire) {
+            return DetSet::new();
+        }
+        self.set.read().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl std::fmt::Debug for DisabledSources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.snapshot().iter()).finish()
+    }
+}
+
+impl Clone for DisabledSources {
+    fn clone(&self) -> Self {
+        let copy = self.snapshot();
+        Self {
+            has_any: AtomicBool::new(!copy.is_empty()),
+            set: Arc::new(RwLock::new(copy)),
+        }
+    }
+}
+
+impl PartialEq for DisabledSources {
+    fn eq(&self, other: &Self) -> bool {
+        self.snapshot() == other.snapshot()
+    }
+}
+
 /// The brushes and a uniform grid over them in X and Y.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollisionWorld {
@@ -280,6 +353,8 @@ pub struct CollisionWorld {
     columns: usize,
     rows: usize,
     cells: Vec<Vec<u32>>,
+    /// Optional set of disabled `Brush::source` tags (empty by default, leaving `--walk` bit-identical).
+    disabled_sources: DisabledSources,
 }
 
 impl CollisionWorld {
@@ -319,6 +394,7 @@ impl CollisionWorld {
             columns,
             rows,
             cells: vec![Vec::new(); columns * rows],
+            disabled_sources: DisabledSources::new(),
         };
         for index in 0..world.brushes.len() {
             if !gridded(&world.brushes[index]) {
@@ -342,6 +418,24 @@ impl CollisionWorld {
 
     pub fn brushes(&self) -> &[Brush] {
         &self.brushes
+    }
+
+    /// Enables or disables collision against all brushes whose [`Brush::source`] equals `source`.
+    ///
+    /// When no sources are disabled (the default), [`CollisionWorld::trace`] skips this check and stays
+    /// bit-identical to a static world.
+    pub fn set_source_enabled(&self, source: u32, enabled: bool) {
+        self.disabled_sources.set_enabled(source, enabled);
+    }
+
+    /// True when brushes tagged with `source` participate in traces (default `true`).
+    pub fn is_source_enabled(&self, source: u32) -> bool {
+        !self.disabled_sources.is_disabled(source)
+    }
+
+    /// Count of currently disabled collision sources.
+    pub fn disabled_source_count(&self) -> usize {
+        self.disabled_sources.len()
     }
 
     /// The grid cell holding X, Y of `p`, clamped into the grid.
@@ -376,6 +470,9 @@ impl CollisionWorld {
         let mut best = Hit { fraction: 1.0, end, normal: [0.0; 3], brush: None, start_solid: false };
         for index in self.candidates(lo, hi) {
             let brush = &self.brushes[index as usize];
+            if self.disabled_sources.is_disabled(brush.source) {
+                continue;
+            }
             if (0..3).any(|i| brush.hi[i] < lo[i] || brush.lo[i] > hi[i]) {
                 continue;
             }

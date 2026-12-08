@@ -83,9 +83,10 @@ use crate::bsp_draw::{BspCameraUniform, BspFogParams, BspLightingUniform, BspMat
 use crate::camera::{Controls, FlyCamera};
 use crate::draw::{
     BatchKey, DrawPlan, Instance, LightMode, MaterialSlot, ShadowMode, VERTEX_BYTES, back_to_front,
-    pick_from,
+    normal_matrix_from_cols, pick_from,
 };
 use crate::frame::Mat4;
+use crate::scene::ExportKey;
 use crate::lighting::{
     DynamicLight, DynamicLightKind, MAX_DYNAMIC_LIGHTS, SceneLights, select_dynamic_lights,
 };
@@ -1035,8 +1036,20 @@ struct GpuBatch {
     index_count: u32,
     instance_offset: u64,
     instances: u32,
+    /// Original index in [`DrawPlan::batches`], used to resolve dynamic instance slots after pass sorting.
+    plan_batch_index: usize,
     /// Each instance's origin, for the back-to-front order of blended batches.
     origins: Vec<[f32; 3]>,
+}
+
+/// GPU location and template state for one section instance of a dynamic-capable placement.
+struct DynamicInstanceSlot {
+    byte_offset: u64,
+    light_ok: bool,
+    shadow_ok: bool,
+    template: Instance,
+    gpu_batch: Option<usize>,
+    instance_index: usize,
 }
 
 struct InkTargets {
@@ -1065,6 +1078,7 @@ pub struct SceneRenderer {
     zero_light: wgpu::Buffer,
     meshes: Vec<GpuMesh>,
     instances: Option<wgpu::Buffer>,
+    dynamic_instances: DetMap<ExportKey, Vec<DynamicInstanceSlot>>,
     batches: Vec<GpuBatch>,
     terrain: Option<TerrainRenderer>,
     bsp: Option<BspRenderer>,
@@ -1708,8 +1722,9 @@ impl SceneRenderer {
 
         let mut instance_data = Vec::new();
         let mut batches = Vec::with_capacity(plan.batches.len());
+        let mut batch_upload_info: DetMap<usize, (u64, bool, bool)> = DetMap::new();
         let mut pipelines = DetMap::new();
-        for b in &plan.batches {
+        for (plan_batch_index, b) in plan.batches.iter().enumerate() {
             let Some(range) = plan
                 .meshes
                 .get(b.key.mesh as usize)
@@ -1751,6 +1766,7 @@ impl SceneRenderer {
             for i in &b.instances {
                 instance_bytes(i, light_ok, shadow_ok, &mut instance_data);
             }
+            batch_upload_info.insert(plan_batch_index, (instance_offset, light_ok, shadow_ok));
             batches.push(GpuBatch {
                 key: b.key,
                 pass,
@@ -1759,6 +1775,7 @@ impl SceneRenderer {
                 instance_offset,
                 instances: u32::try_from(b.instances.len())
                     .map_err(|_| format!("a batch of {} instances", b.instances.len()))?,
+                plan_batch_index,
                 origins: b
                     .instances
                     .iter()
@@ -1768,13 +1785,42 @@ impl SceneRenderer {
         }
         // Frame order: sky, opaque (and masked), then the blended passes.
         batches.sort_by_key(|b| b.pass);
+        let mut plan_to_gpu_batch: DetMap<usize, usize> = DetMap::new();
+        for (gpu_idx, b) in batches.iter().enumerate() {
+            plan_to_gpu_batch.insert(b.plan_batch_index, gpu_idx);
+        }
+        let mut dynamic_instances: DetMap<ExportKey, Vec<DynamicInstanceSlot>> = DetMap::new();
+        for (&export_key, refs) in &plan.dynamic_placements {
+            let mut slots = Vec::with_capacity(refs.len());
+            for r in refs {
+                if let Some(&(base_offset, light_ok, shadow_ok)) = batch_upload_info.get(&r.batch)
+                    && let Some(&template) = plan
+                        .batches
+                        .get(r.batch)
+                        .and_then(|b| b.instances.get(r.instance))
+                {
+                    let byte_offset = base_offset + (r.instance as u64) * INSTANCE_BYTES;
+                    slots.push(DynamicInstanceSlot {
+                        byte_offset,
+                        light_ok,
+                        shadow_ok,
+                        template,
+                        gpu_batch: plan_to_gpu_batch.get(&r.batch).copied(),
+                        instance_index: r.instance,
+                    });
+                }
+            }
+            if !slots.is_empty() {
+                dynamic_instances.insert(export_key, slots);
+            }
+        }
         upload.instance_bytes = instance_data.len() as u64;
         fits("instances", upload.instance_bytes)?;
         let instances = (!instance_data.is_empty()).then(|| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("instances"),
                 contents: &instance_data,
-                usage: wgpu::BufferUsages::VERTEX,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             })
         });
 
@@ -1865,6 +1911,7 @@ impl SceneRenderer {
             zero_light,
             meshes,
             instances,
+            dynamic_instances,
             batches,
             terrain: None,
             bsp: None,
@@ -1876,6 +1923,53 @@ impl SceneRenderer {
             ink_targets: None,
             upload,
         })
+    }
+
+    /// Number of dynamic-capable placements tracked for live GPU transform updates.
+    pub fn dynamic_placement_count(&self) -> usize {
+        self.dynamic_instances.len()
+    }
+
+    /// Updates the GPU world and normal matrices for every uploaded section instance of dynamic placement `key`
+    /// via targeted `queue.write_buffer` writes with zero GPU buffer reallocation.
+    ///
+    /// Returns the number of uploaded section instances updated (`0` if `key` is unknown or `world_matrix`
+    /// contains non-finite values).
+    pub fn update_placement_transform(
+        &mut self,
+        queue: &wgpu::Queue,
+        key: &ExportKey,
+        world_matrix: [[f32; 4]; 4],
+    ) -> usize {
+        if !world_matrix.iter().flatten().all(|v| v.is_finite()) {
+            return 0;
+        }
+        let Some(buffer) = self.instances.as_ref() else {
+            return 0;
+        };
+        let Some(slots) = self.dynamic_instances.get_mut(key) else {
+            return 0;
+        };
+        let normal = normal_matrix_from_cols(&world_matrix);
+        let origin = [world_matrix[3][0], world_matrix[3][1], world_matrix[3][2]];
+        let mut bytes = Vec::with_capacity(INSTANCE_BYTES as usize);
+        let mut updated = 0usize;
+        for slot in slots.iter_mut() {
+            slot.template.world = Mat4 { cols: world_matrix };
+            slot.template.normal = normal;
+            bytes.clear();
+            instance_bytes(&slot.template, slot.light_ok, slot.shadow_ok, &mut bytes);
+            debug_assert_eq!(bytes.len(), INSTANCE_BYTES as usize);
+            queue.write_buffer(buffer, slot.byte_offset, &bytes);
+            if let Some(batch_idx) = slot.gpu_batch
+                && let Some(batch) = self.batches.get_mut(batch_idx)
+                && let Some(o) = batch.origins.get_mut(slot.instance_index)
+            {
+                *o = origin;
+            }
+            updated += 1;
+        }
+        updated
     }
 
     /// Enables or disables the screen-space depth + luminance Sobel comic ink outline pass (enabled by default;

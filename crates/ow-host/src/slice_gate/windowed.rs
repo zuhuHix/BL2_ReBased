@@ -178,6 +178,9 @@ impl Simulation for SliceGateSimulation {
             shot_vfx: Vec::new(),
             phaselock_orb: None,
             loadout_hud: None,
+            door_updates: Vec::new(),
+            door_audio_cues: Vec::new(),
+            interact_prompt: None,
         })
     }
 }
