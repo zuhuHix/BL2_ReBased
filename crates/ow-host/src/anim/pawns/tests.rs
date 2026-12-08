@@ -161,6 +161,7 @@ fn wall() -> DrawPlan {
             },
             instances: vec![Instance::new(&affine)],
         }],
+        dynamic_placements: ow_core::DetMap::new(),
         stats: Default::default(),
     }
 }

@@ -1204,3 +1204,33 @@ fn sanctuary_plan_on_the_installed_game() {
     std::fs::write(out.join("plan.md"), &r).expect("plan.md");
     print!("{r}");
 }
+
+#[test]
+fn draw_plan_records_dynamic_placement_instance_slots_and_normal_matrix_matches() {
+    let mut s = scene();
+    let interp_key = ExportKey { level: 0, export: 90 };
+    let static_key = ExportKey { level: 0, export: 91 };
+    let interactive_key = ExportKey { level: 0, export: 92 };
+
+    let mut p_interp = placement("Meshes.A", attached([10.0, 20.0, 30.0], [1.0, 2.0, 0.5]), false, Vec::new());
+    p_interp.owner_class = "Engine.InterpActor".into();
+    let p_static = placement("Meshes.A", attached([40.0, 50.0, 60.0], [1.0, 1.0, 1.0]), false, Vec::new());
+    let mut p_inter = placement("Meshes.A", attached([70.0, 80.0, 90.0], [1.0, 1.0, 1.0]), false, Vec::new());
+    p_inter.owner_class = "WillowGame.WillowInteractiveObject".into();
+
+    s.placements.insert(interp_key, p_interp.clone());
+    s.placements.insert(static_key, p_static);
+    s.placements.insert(interactive_key, p_inter);
+
+    let plan = DrawPlan::build(&s);
+    assert!(plan.dynamic_placements.contains_key(&interp_key));
+    assert!(plan.dynamic_placements.contains_key(&interactive_key));
+    assert!(!plan.dynamic_placements.contains_key(&static_key));
+
+    let refs = &plan.dynamic_placements[&interp_key];
+    assert_eq!(refs.len(), 1);
+    let inst = plan.batches[refs[0].batch].instances[refs[0].instance];
+    let affine = world_affine(&p_interp.pose).unwrap();
+    assert_eq!(inst.world, affine.to_engine());
+    assert_eq!(normal_matrix_from_cols(&inst.world.cols), normal_matrix(&affine));
+}

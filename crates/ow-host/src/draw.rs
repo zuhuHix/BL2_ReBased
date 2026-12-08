@@ -62,7 +62,7 @@ use ow_core::DetMap;
 use crate::frame::{self, Affine, Mat4, ToEngine, Ue3Matrix};
 use crate::lightmap::{COEFFICIENTS, LightMap, SAMPLE_BYTES, SceneLighting};
 use crate::material::{Blend, DEFAULT_CLIP, DiffuseSource, MaterialLibrary, SkyInputs};
-use crate::scene::{MeshStatus, Pose, Scene, SceneMaterial};
+use crate::scene::{ExportKey, MeshStatus, Pose, Scene, SceneMaterial};
 
 /// A material channel the tool names (`prepare_level.py` `CHANNELS` values).
 #[non_exhaustive]
@@ -830,6 +830,43 @@ pub fn back_to_front(items: &[(usize, u32, [f32; 3])], eye: [f32; 3]) -> Vec<(us
     keyed.into_iter().map(|(_, b, i)| (b, i)).collect()
 }
 
+/// Owner classes whose rendered instance transforms may be updated dynamically at runtime without reallocating
+/// GPU buffers (doors/movers and interactive objects; **UNVERIFIED** host policy).
+pub fn is_dynamic_owner_class(owner_class: &str) -> bool {
+    matches!(
+        owner_class,
+        "Engine.InterpActor" | "WillowGame.WillowInteractiveObject"
+    )
+}
+
+/// The normal matrix of a transform from its column-major 4x4 engine matrix (`Mat4::cols`), delegating to
+/// [`normal_matrix`] so dynamic transform updates match initial uploads bit-for-bit.
+pub fn normal_matrix_from_cols(cols: &[[f32; 4]; 4]) -> [[f32; 3]; 3] {
+    let affine = Affine {
+        rows: [
+            [f64::from(cols[0][0]), f64::from(cols[0][1]), f64::from(cols[0][2])],
+            [f64::from(cols[1][0]), f64::from(cols[1][1]), f64::from(cols[1][2])],
+            [f64::from(cols[2][0]), f64::from(cols[2][1]), f64::from(cols[2][2])],
+        ],
+        translation: [
+            f64::from(cols[3][0]),
+            f64::from(cols[3][1]),
+            f64::from(cols[3][2]),
+        ],
+    };
+    normal_matrix(&affine)
+}
+
+/// One section-instance slot inside [`DrawPlan::batches`] belonging to a dynamic-capable placement.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DynamicInstanceRef {
+    /// Index into [`DrawPlan::batches`].
+    pub batch: usize,
+    /// Instance index inside `batches[batch].instances`.
+    pub instance: usize,
+}
+
 /// Everything the renderer needs from a scene.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -841,6 +878,9 @@ pub struct DrawPlan {
     pub lightings: Vec<LightingSlot>,
     /// Sorted by [`BatchKey`].
     pub batches: Vec<Batch>,
+    /// Instance locations for dynamic-capable placements (`Engine.InterpActor` and
+    /// `WillowGame.WillowInteractiveObject`), keyed by placement [`ExportKey`].
+    pub dynamic_placements: DetMap<ExportKey, Vec<DynamicInstanceRef>>,
     pub stats: PlanStats,
 }
 
@@ -914,6 +954,7 @@ impl DrawPlan {
         let mut slots: Vec<MaterialSlot> = Vec::new();
         let mut slot_ids: DetMap<String, u32> = DetMap::new();
         let mut batches: DetMap<BatchKey, Vec<Instance>> = DetMap::new();
+        let mut dynamic_entries: DetMap<ExportKey, Vec<(BatchKey, usize)>> = DetMap::new();
         for (key, p) in scene.placements.iter() {
             stats.placements += 1;
             if p.is_hidden() {
@@ -1102,18 +1143,48 @@ impl DrawPlan {
                     two_sided,
                     mirrored,
                 };
-                batches.entry(batch).or_default().push(instance);
+                let list = batches.entry(batch).or_default();
+                let instance_index = list.len();
+                list.push(instance);
+                if is_dynamic_owner_class(&p.owner_class) {
+                    dynamic_entries
+                        .entry(*key)
+                        .or_default()
+                        .push((batch, instance_index));
+                }
                 stats.instances += 1;
+            }
+        }
+        let mut batch_indices: DetMap<BatchKey, usize> = DetMap::new();
+        let batch_vec: Vec<Batch> = batches
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (key, instances))| {
+                batch_indices.insert(key, idx);
+                Batch { key, instances }
+            })
+            .collect();
+        let mut dynamic_placements: DetMap<ExportKey, Vec<DynamicInstanceRef>> = DetMap::new();
+        for (export_key, refs) in dynamic_entries {
+            let mapped: Vec<DynamicInstanceRef> = refs
+                .into_iter()
+                .filter_map(|(bk, instance)| {
+                    batch_indices
+                        .get(&bk)
+                        .copied()
+                        .map(|batch| DynamicInstanceRef { batch, instance })
+                })
+                .collect();
+            if !mapped.is_empty() {
+                dynamic_placements.insert(export_key, mapped);
             }
         }
         DrawPlan {
             meshes,
             slots,
             lightings,
-            batches: batches
-                .into_iter()
-                .map(|(key, instances)| Batch { key, instances })
-                .collect(),
+            batches: batch_vec,
+            dynamic_placements,
             stats,
         }
     }

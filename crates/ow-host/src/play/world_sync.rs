@@ -87,6 +87,8 @@ pub struct GameplayStepRequest {
     /// Optional newly equipped weapon from Maya's 4-slot loadout (`PlayLoadout`) replacing `GameplayWorld::gun`
     /// on slot switch (lane G4; UNVERIFIED).
     pub swap_gun: Option<Gun>,
+    /// Pending dynamic collision-source enable/disable toggles from host doors (`(source, enabled)`, lane I1).
+    pub collision_toggles: Vec<(u32, bool)>,
 }
 
 /// Per-fixed-tick reply returned from [`GameplayStep`] to `PlayWorld` (strictly `Send`).
@@ -744,6 +746,12 @@ impl GameplayWorld {
                 diagnostics,
                 ..GameplayStepReply::default()
             };
+        }
+
+        // 0. Propagate dynamic host collision-source toggles (e.g. opened/closed doors, lane I1) into the shared
+        // `GameplayWorld` collision world BEFORE weapon traces, interact probes, and AI senses run.
+        for &(source, enabled) in &req.collision_toggles {
+            self.collision.set_source_enabled(source, enabled);
         }
 
         let (player_ctrl, player_pawn) = self.resolve_player_handles();

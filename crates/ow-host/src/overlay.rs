@@ -58,6 +58,11 @@ const HUD_TEXT_SUB: [u8; 4] = [196, 206, 218, 255];
 const HUD_PHASELOCK_READY: [u8; 4] = [198, 128, 255, 255];
 const HUD_PHASELOCK_ACTIVE: [u8; 4] = [238, 120, 255, 255];
 const HUD_PHASELOCK_CD: [u8; 4] = [165, 170, 184, 255];
+const PROMPT_BANNER_BG: [u8; 4] = [12, 16, 22, 218];
+const PROMPT_BANNER_BORDER: [u8; 4] = [68, 198, 232, 235];
+const PROMPT_KEYCAP_BG: [u8; 4] = [242, 188, 42, 255];
+const PROMPT_KEYCAP_BORDER: [u8; 4] = [255, 228, 130, 255];
+const PROMPT_KEYCAP_TEXT: [u8; 4] = [18, 20, 24, 255];
 
 fn linear_channel_to_srgb_u8(linear: f32) -> u8 {
     if !linear.is_finite() || linear <= 0.0 {
@@ -120,6 +125,8 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
         '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
         '\'' => [0b00100, 0b00100, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
         _ => [0; 7],
     }
@@ -160,6 +167,95 @@ fn push_bitmap_text(out: &mut Vec<Rect>, x0: f32, y0: f32, scale: f32, text: &st
         }
         cursor_x += advance;
     }
+}
+
+/// Builds a crisp Borderlands-style lower-center `[E] ...` interaction prompt banner.
+///
+/// Designed to overlay cleanly alongside Borderlands 2's Scaleform `UI_HUD.HUD` without hiding `UI_HUD`
+/// (lane I1; **UNVERIFIED** host UI stand-in).
+pub fn rects_interact_prompt(width: u32, height: u32, prompt: &str) -> Vec<Rect> {
+    let trimmed = prompt.trim();
+    if width == 0 || height == 0 || trimmed.is_empty() {
+        return Vec::new();
+    }
+    let (w, h) = (width as f32, height as f32);
+    let scale = if width >= 960 { 2.0 } else { 1.5 };
+    let glyph_h = 7.0 * scale;
+    let char_adv = 6.0 * scale;
+
+    // Split an optional leading `[X]` keycap (e.g. `[E] Open Door`) so the key gets a Borderlands amber badge.
+    let (keycap, label) = if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((key, tail)) = rest.split_once(']')
+        && !key.is_empty()
+        && key.chars().count() <= 3
+    {
+        (Some(key.trim()), tail.trim())
+    } else {
+        (None, trimmed)
+    };
+
+    let pad_x = 12.0;
+    let pad_y = 8.0;
+    let key_pad_x = 6.0;
+    let key_pad_y = 4.0;
+    let gap = if keycap.is_some() && !label.is_empty() { 10.0 } else { 0.0 };
+
+    let key_w = keycap.map_or(0.0, |k| {
+        (k.chars().count() as f32) * char_adv - scale + key_pad_x * 2.0
+    });
+    let max_banner_w = (w * 0.72).max(pad_x * 2.0 + key_w + gap + char_adv * 4.0);
+    let max_label_w = (max_banner_w - pad_x * 2.0 - key_w - gap).max(0.0);
+    let max_label_chars = ((max_label_w + scale) / char_adv).floor().max(0.0) as usize;
+    let fitted_label: String = if label.chars().count() > max_label_chars {
+        if max_label_chars >= 4 {
+            let mut s: String = label.chars().take(max_label_chars - 3).collect();
+            s.push_str("...");
+            s
+        } else {
+            label.chars().take(max_label_chars).collect()
+        }
+    } else {
+        label.to_string()
+    };
+    let label_w = if fitted_label.is_empty() {
+        0.0
+    } else {
+        (fitted_label.chars().count() as f32) * char_adv - scale
+    };
+    let content_w = key_w + gap + label_w;
+    let banner_w = (content_w + pad_x * 2.0).min(w * 0.72);
+    let banner_h = glyph_h + (key_pad_y + pad_y) * 2.0;
+
+    let cx = w * 0.5;
+    let cy = h * 0.68;
+    let x0 = (cx - banner_w * 0.5).max(8.0);
+    let x1 = (cx + banner_w * 0.5).min(w - 8.0);
+    let y0 = (cy - banner_h * 0.5).max(8.0);
+    let y1 = (cy + banner_h * 0.5).min(h - 8.0);
+
+    let mut out = Vec::with_capacity(64);
+    // Dark slate backdrop with crisp Borderlands cyan accent borders and amber left bar.
+    out.push(Rect::new(x0, y0, x1, y1, PROMPT_BANNER_BG));
+    out.push(Rect::new(x0, y0, x1, y0 + 2.0, PROMPT_BANNER_BORDER));
+    out.push(Rect::new(x0, y1 - 1.0, x1, y1, PROMPT_BANNER_BORDER));
+    out.push(Rect::new(x0, y0, x0 + 3.0, y1, PROMPT_KEYCAP_BG));
+
+    let mut cursor_x = x0 + pad_x;
+    let text_y = y0 + (banner_h - glyph_h) * 0.5;
+    if let Some(key) = keycap {
+        let kx0 = cursor_x;
+        let kx1 = kx0 + key_w;
+        let ky0 = text_y - key_pad_y;
+        let ky1 = text_y + glyph_h + key_pad_y;
+        out.push(Rect::new(kx0, ky0, kx1, ky1, PROMPT_KEYCAP_BG));
+        out.push(Rect::new(kx0, ky0, kx1, ky0 + 1.0, PROMPT_KEYCAP_BORDER));
+        push_bitmap_text(&mut out, kx0 + key_pad_x, text_y, scale, key, PROMPT_KEYCAP_TEXT);
+        cursor_x = kx1 + gap;
+    }
+    if !fitted_label.is_empty() {
+        push_bitmap_text(&mut out, cursor_x, text_y, scale, &fitted_label, HUD_TEXT_MAIN);
+    }
+    out
 }
 
 /// First-person play HUD rectangles gated by `show_fallback_hud` (lane U4):
@@ -678,5 +774,21 @@ mod tests {
             &vp(),
         );
         assert!(shown.len() > 20, "fallback overlay must still render when --no-ui / fallback is active");
+    }
+
+    #[test]
+    fn rects_interact_prompt_renders_keycap_and_centered_banner() {
+        let banner = rects_interact_prompt(1280, 720, "[E] Open Door");
+        assert!(banner.len() > 15, "expected backdrop + keycap + bitmap glyphs");
+        assert!(banner.iter().any(|r| r.srgb == PROMPT_BANNER_BG));
+        assert!(banner.iter().any(|r| r.srgb == PROMPT_KEYCAP_BG));
+        // Centered horizontally in the lower-center third of the screen.
+        let bg = banner[0];
+        let mid_x = 0.5 * (bg.x0 + bg.x1);
+        let mid_y = 0.5 * (bg.y0 + bg.y1);
+        assert!((mid_x - 640.0).abs() < 1.0, "expected centered x, got {mid_x}");
+        assert!(mid_y > 420.0 && mid_y < 560.0, "expected lower-center y, got {mid_y}");
+        assert!(rects_interact_prompt(1280, 720, "   ").is_empty());
+        assert!(rects_interact_prompt(0, 720, "[E] Open Door").is_empty());
     }
 }

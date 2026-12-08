@@ -20,6 +20,7 @@ use ow_ui::movie::AsValue;
 
 use crate::anim::arms::ArmsAction;
 use crate::anim::pawns::WorldPawnSnapshot;
+use crate::doors::{DoorAudioCue, DoorTransformUpdate};
 use crate::down::DownPhase;
 use crate::loadout::WeaponFamily;
 use crate::vfx::PhaselockOrb;
@@ -152,6 +153,13 @@ pub struct Snapshot {
     pub phaselock_orb: Option<PhaselockOrb>,
     /// Compact active weapon + Phaselock HUD summary for first-person rendering (lane G4; UNVERIFIED).
     pub loadout_hud: Option<LoadoutHudView>,
+    /// Dynamic door world-matrix & collision state updates emitted during this frame's steps (lane I1; UNVERIFIED).
+    pub door_updates: Vec<DoorTransformUpdate>,
+    /// One-shot door open/close audio cues emitted during this frame's steps (lane I1; UNVERIFIED).
+    pub door_audio_cues: Vec<DoorAudioCue>,
+    /// Active interaction prompt banner shown in lower-center screen (merging aimed door prompt and
+    /// `hud.target_prompt`; lane I1; UNVERIFIED).
+    pub interact_prompt: Option<String>,
 }
 
 /// One newly fired pellet's world endpoint and optional hit normal for spawning muzzle flash, tracer, and impact
@@ -347,6 +355,9 @@ impl Simulation for StubWorld {
             shot_vfx: Vec::new(),
             phaselock_orb: None,
             loadout_hud: None,
+            door_updates: Vec::new(),
+            door_audio_cues: Vec::new(),
+            interact_prompt: None,
         })
     }
 }
@@ -362,6 +373,8 @@ const _: fn() = || {
     is_send::<GameplayStop>();
     is_send::<ShotVfxEvent>();
     is_send::<LoadoutHudView>();
+    is_send::<DoorTransformUpdate>();
+    is_send::<DoorAudioCue>();
     is_send::<SimError>();
 };
 

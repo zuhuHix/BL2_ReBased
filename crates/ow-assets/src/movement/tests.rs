@@ -420,3 +420,34 @@ fn the_air_start_kick_uses_the_frame() {
     let v2 = v1 * (1.0 - 0.3 * 0.05) + a * 0.05;
     assert!(close(m.velocity[0], v2, 1e-9), "vx {} expected {v2}", m.velocity[0]);
 }
+
+#[test]
+fn disabling_a_collision_source_lets_traces_and_mover_pass_through_and_reenabling_restores_it() {
+    let door = cuboid([160.0, -100.0, FLOOR_TOP], [180.0, 100.0, FLOOR_TOP + 220.0], 42);
+    let world = CollisionWorld::new(vec![floor(), door]);
+    assert!(world.is_source_enabled(42));
+    assert_eq!(world.disabled_source_count(), 0);
+
+    let shape = Shape::Cylinder { radius: 42.0, half_height: 80.0 };
+    let blocked = world.trace(&shape, [0.0, 0.0, REST], [300.0, 0.0, REST]);
+    assert!(blocked.blocked(), "closed door blocks trace");
+
+    // Disable the door source: trace and mover pass cleanly through while the floor stays solid.
+    world.set_source_enabled(42, false);
+    assert!(!world.is_source_enabled(42));
+    assert_eq!(world.disabled_source_count(), 1);
+    let open = world.trace(&shape, [0.0, 0.0, REST], [300.0, 0.0, REST]);
+    assert!(!open.blocked(), "open door lets trace pass");
+
+    let mut m = standing(&world, [0.0, 0.0], 0);
+    hold(&world, &mut m, FORWARD, 1.0);
+    assert!(m.location[0] > 300.0, "mover walked past disabled door to x={}", m.location[0]);
+    assert!(close(m.location[2], REST, 1e-6), "floor still supports mover");
+
+    // Re-enable the door source: trace is bit-identical to the initial blocked trace.
+    world.set_source_enabled(42, true);
+    assert!(world.is_source_enabled(42));
+    assert_eq!(world.disabled_source_count(), 0);
+    let reblocked = world.trace(&shape, [0.0, 0.0, REST], [300.0, 0.0, REST]);
+    assert_eq!(reblocked, blocked);
+}
