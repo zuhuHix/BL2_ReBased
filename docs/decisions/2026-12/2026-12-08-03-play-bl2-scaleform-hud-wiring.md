@@ -29,7 +29,7 @@ Owned files touched:
 - `crates/ow-host/src/play/sync_tests.rs` (loadout/bloom/Phaselock/overlay-gate assertions + new U4 test)
 - `crates/ow-host/src/main.rs` (zero-flag windowed `--play` auto-loading via `ow_assets::swf_movie::convert_hud_bundle`
   with `Localization/INT` discovery, graceful fallback to `overlay.rs`, and `--no-ui` / `--ui-swf` routing)
-- `docs/decisions/2026-12/2026-12-08-NNN-play-bl2-scaleform-hud-wiring.md` (this record)
+- `docs/decisions/2026-12/2026-12-08-03-play-bl2-scaleform-hud-wiring.md` (this record)
 
 No edits were made to `crates/ow-world/`, `crates/ow-host/src/world.rs`, `crates/ow-host/src/world/*`, `Cargo.toml`,
 `Cargo.lock`, `THIRD_PARTY.md`, `LICENSE`, `ROADMAP.md`, `crates/ow-container/`, `crates/ow-package/`, `src/`, or
