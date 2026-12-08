@@ -42,8 +42,9 @@ use ow_assets::texture::TextureAsset;
 use wgpu::util::DeviceExt;
 
 use crate::anim::pose::{Pose, Skeleton};
-use crate::bsp_draw::usable_mip_chain;
+use crate::bsp_draw::{FLAT_NORMAL, usable_mip_chain};
 use crate::frame::{Affine, Mat4, Placement};
+pub use crate::material::MasterGunGpuParams;
 use crate::render::{DEPTH_FORMAT, Lighting};
 
 /// Most bones the palette holds (the installed arms have 47, the body 27).
@@ -52,16 +53,18 @@ pub const MAX_BONES: usize = 256;
 pub const WORKGROUP: u32 = 64;
 /// The arms' flat colour, linear RGB (a host choice: a neutral skin tone).
 pub const SKIN_COLOR: [f32; 3] = [0.55, 0.42, 0.36];
-/// Bytes of one skinned vertex in the output buffer: position (vec4) and normal (vec4).
-pub const OUT_VERTEX_BYTES: u64 = 32;
+/// Bytes of one skinned vertex in the output buffer: position (vec4), normal (vec4), tangent+handedness (vec4).
+pub const OUT_VERTEX_BYTES: u64 = 48;
 /// Bytes of one static UV entry in vertex buffer 1: `vec2<f32>`.
 const UV_VERTEX_BYTES: u64 = 8;
 /// Bytes of the compute uniform: the placement (mat4) and the vertex count (vec4<u32>).
 const PARAMS_BYTES: u64 = 80;
-/// Bytes of the draw uniform: view-projection, sun direction, sun, sky upper, sky lower, exposure, colour.
-const GLOBALS_BYTES: u64 = 160;
-/// Bytes of the per-section material uniform: `diffuse_color`, `emissive_and_clip`, `flags`.
-const MATERIAL_BYTES: u64 = 48;
+/// Bytes of the draw uniform: view-projection, sun dir, sun, sky upper, sky lower, exposure, colour, camera eye.
+const GLOBALS_BYTES: u64 = 176;
+/// Bytes of the per-section material uniform (19 `vec4<f32>` rows = 304 bytes).
+const MATERIAL_BYTES: u64 = 304;
+/// Default grazing-angle comic ink contour strength on skinned meshes (`UNVERIFIED` host stylized shading).
+pub const DEFAULT_SKINNED_INK_STRENGTH: f32 = 0.55;
 
 const SHADER: &str = r#"
 struct Params {
@@ -75,29 +78,36 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> dst: array<vec4<f32>>;
 @group(0) @binding(4) var<uniform> params: Params;
 
-// Each source vertex is three vec4s: (position, 1), (normal, 0), (weights). Its four bone indices are one vec4<u32>.
+// Each source vertex is four vec4s: (position, 1), (normal, 0), (tangent.xyz, handedness), (weights).
+// Its four bone indices are one vec4<u32>.
 @compute @workgroup_size(64)
 fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
     let i = id.x;
     if (i >= params.count.x) {
         return;
     }
-    let p = vec4<f32>(src[3u * i].xyz, 1.0);
-    let n = vec4<f32>(src[3u * i + 1u].xyz, 0.0);
-    let w = src[3u * i + 2u];
+    let p = vec4<f32>(src[4u * i].xyz, 1.0);
+    let n = vec4<f32>(src[4u * i + 1u].xyz, 0.0);
+    let t_src = src[4u * i + 2u];
+    let t = vec4<f32>(t_src.xyz, 0.0);
+    let w = src[4u * i + 3u];
     let b = bones[i];
     var sp = vec4<f32>(0.0);
     var sn = vec4<f32>(0.0);
+    var st = vec4<f32>(0.0);
     for (var k = 0u; k < 4u; k = k + 1u) {
         if (w[k] != 0.0) {
             let m = palette[b[k]];
             sp = sp + w[k] * (m * p);
             sn = sn + w[k] * (m * n);
+            st = st + w[k] * (m * t);
         }
     }
     // Skinned in model space; then placed (module notes).
-    dst[2u * i] = params.place * vec4<f32>(sp.xyz, 1.0);
-    dst[2u * i + 1u] = params.place * vec4<f32>(sn.xyz, 0.0);
+    dst[3u * i] = params.place * vec4<f32>(sp.xyz, 1.0);
+    dst[3u * i + 1u] = params.place * vec4<f32>(sn.xyz, 0.0);
+    let placed_t = (params.place * vec4<f32>(st.xyz, 0.0)).xyz;
+    dst[3u * i + 2u] = vec4<f32>(placed_t, t_src.w);
 }
 
 struct Globals {
@@ -108,54 +118,107 @@ struct Globals {
     sky_lower: vec4<f32>,
     params: vec4<f32>,
     color: vec4<f32>,
+    // xyz = camera world eye position, w > 0.5 when valid
+    camera_pos: vec4<f32>,
 };
 
 struct SkinMaterial {
-    // xyz = linear diffuse tint (or fallback * tint when untextured), w = unused
+    // xyz = linear diffuse tint (or fallback * tint when untextured), w = Master_Gun detail channel (0/1/2/3)
     diffuse_color: vec4<f32>,
     // xyz = linear emissive colour/multiplier, w = alpha clip threshold (< 0 disables)
     emissive_and_clip: vec4<f32>,
     // x = use_diffuse_tex, y = use_normal_tex, z = use_emissive_tex, w = use_global_color
     flags: vec4<f32>,
+    // x = master_gun_enabled, y = use_masks_tex, z = use_pattern_tex, w = diffuse_scale
+    mg_flags: vec4<f32>,
+    // xyz = p_DColor, w = p_HighlightsIntensity
+    mg_dcolor_hi: vec4<f32>,
+    // Zone A midtone, hilight, shadow (w = p_ShadowsIntensity)
+    mg_mid_a: vec4<f32>,
+    mg_hi_a: vec4<f32>,
+    mg_sh_a: vec4<f32>,
+    // Zone B midtone, hilight, shadow (w = p_Wear)
+    mg_mid_b: vec4<f32>,
+    mg_hi_b: vec4<f32>,
+    mg_sh_b: vec4<f32>,
+    // Zone C midtone, hilight, shadow (w = p_SpecPower)
+    mg_mid_c: vec4<f32>,
+    mg_hi_c: vec4<f32>,
+    mg_sh_c: vec4<f32>,
+    // xyz = p_PatternColor, w = p_ReplacePattern
+    mg_pattern_color: vec4<f32>,
+    // xyz = p_PatternChannelScale, w = p_ReflectColorScale
+    mg_pattern_ch_scale: vec4<f32>,
+    // xy = pattern UV scale, zw = pattern UV offset
+    mg_pattern_uv: vec4<f32>,
+    // xyz = p_ReflectColor, w = ink_strength (0..1)
+    mg_reflect_color: vec4<f32>,
+    // xyz = p_ReflectionChannelScale, w = unused
+    mg_reflect_ch_scale: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(1) @binding(0) var diffuse_tex: texture_2d<f32>;
 @group(1) @binding(1) var normal_tex: texture_2d<f32>;
 @group(1) @binding(2) var emissive_tex: texture_2d<f32>;
-@group(1) @binding(3) var mat_sampler: sampler;
-@group(1) @binding(4) var<uniform> material: SkinMaterial;
+@group(1) @binding(3) var masks_tex: texture_2d<f32>;
+@group(1) @binding(4) var pattern_tex: texture_2d<f32>;
+@group(1) @binding(5) var mat_sampler: sampler;
+@group(1) @binding(6) var<uniform> material: SkinMaterial;
 
 struct VertexOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
-    @location(1) uv: vec2<f32>,
-    @location(2) world_pos: vec3<f32>,
+    @location(1) tangent: vec4<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) world_pos: vec3<f32>,
 };
 
 @vertex
 fn vs_main(
     @location(0) position: vec4<f32>,
     @location(1) normal: vec4<f32>,
-    @location(2) uv: vec2<f32>,
+    @location(2) tangent: vec4<f32>,
+    @location(3) uv: vec2<f32>,
 ) -> VertexOut {
     var out: VertexOut;
     out.clip = globals.view_proj * vec4<f32>(position.xyz, 1.0);
     out.normal = normal.xyz;
+    out.tangent = tangent;
     out.uv = uv;
     out.world_pos = position.xyz;
     return out;
 }
 
-// Clean-room screen-space cotangent frame perturbation guarded against degenerate derivatives (UNVERIFIED).
+// Clean-room tangent-space normal perturbation using per-vertex UV tangents (with cotangent-frame fallback)
+// and reconstructed tangent-space Z matching crate::render's normal-map convention (UNVERIFIED).
 fn perturb_normal(
     unit_n: vec3<f32>,
+    vert_tangent: vec4<f32>,
+    front: bool,
     dp1: vec3<f32>,
     dp2: vec3<f32>,
     duv1: vec2<f32>,
     duv2: vec2<f32>,
     map_sample: vec3<f32>,
 ) -> vec3<f32> {
+    let map_xy = map_sample.xy * 2.0 - 1.0;
+    let map_z = sqrt(max(1.0 - dot(map_xy, map_xy), 0.001));
+
+    let t_ortho = vert_tangent.xyz - unit_n * dot(vert_tangent.xyz, unit_n);
+    let t_len = length(t_ortho);
+    if (t_len > 1e-5) {
+        let t = t_ortho / t_len;
+        let handedness = select(-vert_tangent.w, vert_tangent.w, front);
+        let b = cross(unit_n, t) * handedness;
+        let perturbed = t * map_xy.x + b * map_xy.y + unit_n * map_z;
+        let p_len = length(perturbed);
+        if (p_len > 1e-6) {
+            return perturbed / p_len;
+        }
+        return unit_n;
+    }
+
     let dp2_perp = cross(dp2, unit_n);
     let dp1_perp = cross(unit_n, dp1);
     let tangent = dp2_perp * duv1.x + dp1_perp * duv2.x;
@@ -167,9 +230,6 @@ fn perturb_normal(
     let inv_max = inverseSqrt(max_sq);
     let t = tangent * inv_max;
     let b = bitangent * inv_max;
-
-    let map_xy = map_sample.xy * 2.0 - 1.0;
-    let map_z = max(map_sample.z * 2.0 - 1.0, 0.001);
     let perturbed = t * map_xy.x + b * map_xy.y + unit_n * map_z;
     let p_len = length(perturbed);
     if (p_len <= 1e-6) {
@@ -184,6 +244,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let diff_sample = textureSample(diffuse_tex, mat_sampler, in.uv);
     let norm_sample = textureSample(normal_tex, mat_sampler, in.uv).xyz;
     let emis_sample = textureSample(emissive_tex, mat_sampler, in.uv).rgb;
+    let light_mask = textureSample(masks_tex, mat_sampler, vec2<f32>(in.uv.x, in.uv.y * 0.5)).rg;
+    let zone_mask = textureSample(masks_tex, mat_sampler, vec2<f32>(in.uv.x, in.uv.y * 0.5 + 0.5)).rgb;
+    let pat_uv = in.uv * material.mg_pattern_uv.xy + material.mg_pattern_uv.zw;
+    let pat_sample = textureSample(pattern_tex, mat_sampler, pat_uv).rgb;
     let dp1 = dpdx(in.world_pos);
     let dp2 = dpdy(in.world_pos);
     let duv1 = dpdx(in.uv);
@@ -191,12 +255,71 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     var base_rgb = material.diffuse_color.rgb;
     var base_a = 1.0;
+    var mg_high = 0.0;
+
     if (material.flags.w > 0.5) {
         base_rgb = globals.color.rgb;
+    } else if (material.mg_flags.x > 0.5) {
+        // Clean-room live GPU Master_Gun multi-region paint graph (tools/weapon_paint_model.py, UNVERIFIED).
+        let high = clamp(light_mask.r * material.mg_dcolor_hi.w, 0.0, 1.0);
+        let low = clamp(light_mask.g * material.mg_sh_a.w, 0.0, 1.0);
+        mg_high = high;
+
+        var paint = material.mg_mid_a.rgb;
+        if (material.mg_flags.y > 0.5) {
+            let za = mix(mix(material.mg_mid_a.rgb, material.mg_hi_a.rgb, high), material.mg_sh_a.rgb, low);
+            let zb = mix(mix(material.mg_mid_b.rgb, material.mg_hi_b.rgb, high), material.mg_sh_b.rgb, low);
+            let zc = mix(mix(material.mg_mid_c.rgb, material.mg_hi_c.rgb, high), material.mg_sh_c.rgb, low);
+            paint = mix(material.mg_dcolor_hi.rgb, za, zone_mask.r);
+            paint = mix(paint, zb, zone_mask.g);
+            paint = mix(paint, zc, zone_mask.b);
+        }
+
+        if (material.mg_flags.z > 0.5) {
+            let pat_tint = pat_sample * material.mg_pattern_color.rgb;
+            var pat_w = 0.0;
+            if (material.mg_flags.y > 0.5) {
+                let ps = zone_mask * material.mg_pattern_ch_scale.rgb;
+                pat_w = clamp(dot(ps, ps), 0.0, 1.0);
+            } else {
+                let ps = material.mg_pattern_ch_scale.rgb;
+                pat_w = clamp(dot(ps, ps) * 0.3333, 0.0, 1.0);
+            }
+            let pat_mul = paint * mix(vec3<f32>(1.0), pat_tint, pat_w);
+            let pat_rep = mix(paint, pat_tint, pat_w);
+            paint = mix(pat_mul, pat_rep, clamp(material.mg_pattern_color.w, 0.0, 1.0));
+        }
+
+        if (material.flags.x > 0.5) {
+            let ch = material.diffuse_color.w;
+            var detail = dot(diff_sample.rgb, vec3<f32>(0.299, 0.587, 0.114));
+            if (ch < 0.5) {
+                detail = diff_sample.r;
+            } else if (ch < 1.5) {
+                detail = diff_sample.g;
+            } else if (ch < 2.5) {
+                detail = diff_sample.b;
+            }
+            paint = paint * (0.25 + 0.95 * detail);
+            base_a = diff_sample.a;
+        }
+
+        // Subtle metallic edge-wear brightening along mask highlights (UNVERIFIED).
+        let wear_amt = clamp(material.mg_sh_b.w * high * 0.35, 0.0, 0.45);
+        paint = mix(paint, max(paint, material.mg_reflect_color.rgb * 1.15), wear_amt);
+
+        // Apply Master_Gun DIFFUSE_SCALE with hue-preserving shoulder so bright metals stay rich.
+        paint = paint * material.mg_flags.w;
+        let peak = max(paint.r, max(paint.g, paint.b));
+        if (peak > 1.0) {
+            paint = paint * (1.0 / (1.0 + (peak - 1.0) * 0.65));
+        }
+        base_rgb = paint * material.diffuse_color.rgb;
     } else if (material.flags.x > 0.5) {
         base_rgb = diff_sample.rgb * material.diffuse_color.rgb;
         base_a = diff_sample.a;
     }
+
     if (material.emissive_and_clip.w >= 0.0 && base_a < material.emissive_and_clip.w) {
         discard;
     }
@@ -205,7 +328,6 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (!front) {
         n = -n;
     }
-    // The scene shader's lit rule (crate::render, H8).
     let len = length(n);
     var unit = vec3<f32>(0.0, 0.0, 1.0);
     if (len > 1e-6) {
@@ -213,15 +335,75 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     var shaded_n = unit;
     if (material.flags.y > 0.5 && len > 1e-6) {
-        shaded_n = perturb_normal(unit, dp1, dp2, duv1, duv2, norm_sample);
+        shaded_n = perturb_normal(unit, in.tangent, front, dp1, dp2, duv1, duv2, norm_sample);
     }
+
+    var sun_u = vec3<f32>(0.0, 0.0, 1.0);
+    var has_sun = false;
     var sun = vec3<f32>(0.0, 0.0, 0.0);
     let sun_len = length(globals.sun_dir.xyz);
     if (len > 1e-6 && sun_len > 1e-6) {
-        sun = globals.sun.rgb * max(dot(shaded_n, globals.sun_dir.xyz / sun_len), 0.0);
+        sun_u = globals.sun_dir.xyz / sun_len;
+        has_sun = true;
+        sun = globals.sun.rgb * max(dot(shaded_n, sun_u), 0.0);
     }
     let sky = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, shaded_n.z * 0.5 + 0.5);
     let light = (sky + sun) * globals.params.x;
+
+    // View vector for Blinn-Phong metallic/wear specular, Fresnel rim light, and comic ink edge contour.
+    var spec_rgb = vec3<f32>(0.0, 0.0, 0.0);
+    var rim_rgb = vec3<f32>(0.0, 0.0, 0.0);
+    var ink_alpha = 0.0;
+    if (globals.camera_pos.w > 0.5 && len > 1e-6) {
+        let to_eye = globals.camera_pos.xyz - in.world_pos;
+        let eye_dist = length(to_eye);
+        if (eye_dist > 1e-4) {
+            let v_dir = to_eye / eye_dist;
+            let ndotv_shaded = max(dot(shaded_n, v_dir), 0.0);
+            let ndotv_geom = max(dot(unit, v_dir), 0.0);
+
+            if (has_sun && material.flags.w <= 0.5) {
+                let half_raw = sun_u + v_dir;
+                let half_len = length(half_raw);
+                if (half_len > 1e-5) {
+                    let h_dir = half_raw / half_len;
+                    let ndoth = max(dot(shaded_n, h_dir), 0.0);
+                    if (material.mg_flags.x > 0.5) {
+                        let spec_pow = clamp(material.mg_sh_c.w, 4.0, 128.0);
+                        let rs = zone_mask * material.mg_reflect_ch_scale.rgb;
+                        let refl_w = select(0.55, clamp(dot(rs, rs), 0.18, 1.0), material.mg_flags.y > 0.5);
+                        let wear_boost = 0.25 + 0.55 * clamp(material.mg_sh_b.w * (0.35 + 0.65 * mg_high), 0.0, 1.0);
+                        let spec_tint = mix(
+                            material.mg_reflect_color.rgb,
+                            material.mg_reflect_color.rgb * max(base_rgb, vec3<f32>(0.15)),
+                            clamp(material.mg_pattern_ch_scale.w, 0.0, 1.0),
+                        );
+                        let spec_val = pow(ndoth, spec_pow) * refl_w * wear_boost;
+                        spec_rgb = globals.sun.rgb * globals.params.x * spec_tint * spec_val;
+                    } else if (material.flags.x > 0.5 || material.flags.y > 0.5) {
+                        // Subtle Blinn-Phong surface sheen on textured/normal-mapped character arms & weapons.
+                        let spec_val = pow(ndoth, 28.0) * 0.14;
+                        spec_rgb = globals.sun.rgb * globals.params.x * vec3<f32>(spec_val);
+                    }
+                }
+            }
+
+            // Subtle stylized Fresnel rim light so arms, tattoos, and 3D weapons pop against Sanctuary.
+            if (material.flags.w <= 0.5) {
+                let rim = pow(1.0 - ndotv_shaded, 3.2) * select(0.14, 0.22, material.mg_flags.x > 0.5);
+                rim_rgb = (globals.sky_upper.rgb + globals.sun.rgb * 0.25) * globals.params.x * rim;
+            }
+
+            // Crisp view-angle grazing comic ink contour (fades out past 2200 uu so distant pawns stay clean).
+            let ink_strength = clamp(material.mg_reflect_color.w, 0.0, 1.0);
+            if (ink_strength > 0.0) {
+                let contour_n = mix(ndotv_geom, ndotv_shaded, 0.25);
+                let grazing = 1.0 - smoothstep(0.06, 0.27, contour_n);
+                let dist_fade = 1.0 - smoothstep(1400.0, 2400.0, eye_dist);
+                ink_alpha = clamp(grazing * ink_strength * dist_fade, 0.0, 0.65);
+            }
+        }
+    }
 
     // Emissive glow with soft high-intensity roll-off matching crate::render (UNVERIFIED).
     var emis_rgb = vec3<f32>(0.0, 0.0, 0.0);
@@ -230,7 +412,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let raw_emis = max(emis_tex * material.emissive_and_clip.rgb, vec3<f32>(0.0));
         emis_rgb = raw_emis / (vec3<f32>(1.0) + raw_emis * 0.25);
     }
-    return vec4<f32>(base_rgb * light + emis_rgb, 1.0);
+
+    var out_rgb = base_rgb * light + spec_rgb + rim_rgb + emis_rgb;
+    if (ink_alpha > 0.0) {
+        let ink_color = vec3<f32>(0.035, 0.035, 0.04);
+        out_rgb = mix(out_rgb, ink_color, ink_alpha);
+    }
+    return vec4<f32>(out_rgb, 1.0);
 }
 "#;
 
@@ -309,6 +497,122 @@ impl SkinnedMaterialInput {
 
     pub fn with_alpha_clip(mut self, alpha_clip: Option<f32>) -> Self {
         self.alpha_clip = alpha_clip;
+        self
+    }
+
+    /// Converts this base input into a [`SkinnedMaterialSpec`] that can carry optional `Master_Gun` GPU textures
+    /// (`masks`, `pattern`), [`MasterGunGpuParams`], and skinned-mesh comic ink contour strength.
+    pub fn into_spec(self) -> SkinnedMaterialSpec {
+        SkinnedMaterialSpec::from(self)
+    }
+
+    /// Attaches a `Master_Gun` stacked `p_Masks` texture, returning a [`SkinnedMaterialSpec`].
+    pub fn with_masks(self, masks: Option<TextureAsset>) -> SkinnedMaterialSpec {
+        self.into_spec().with_masks(masks)
+    }
+
+    /// Attaches a `Master_Gun` `p_Pattern` / `p_Camo` texture, returning a [`SkinnedMaterialSpec`].
+    pub fn with_pattern(self, pattern: Option<TextureAsset>) -> SkinnedMaterialSpec {
+        self.into_spec().with_pattern(pattern)
+    }
+
+    /// Attaches live GPU [`MasterGunGpuParams`], returning a [`SkinnedMaterialSpec`].
+    pub fn with_master_gun(self, master_gun: Option<MasterGunGpuParams>) -> SkinnedMaterialSpec {
+        self.into_spec().with_master_gun(master_gun)
+    }
+}
+
+/// Extended per-section material specification supporting live GPU `Master_Gun` multi-region paint shading
+/// (`p_Masks`, `p_Pattern`, [`MasterGunGpuParams`]) and skinned-mesh comic ink contours while keeping
+/// [`SkinnedMaterialInput`] struct literals 100% backward-compatible (**UNVERIFIED** host approximation).
+#[derive(Debug, Clone)]
+pub struct SkinnedMaterialSpec {
+    pub base: SkinnedMaterialInput,
+    /// Optional linear `p_Masks` stacked light/zone mask texture (`Rgba8Unorm`). Falls back to 1x1 zero mask.
+    pub masks: Option<TextureAsset>,
+    /// Optional sRGB `p_Pattern` / `p_Camo` texture (`Rgba8UnormSrgb`). Falls back to 1x1 white identity pattern.
+    pub pattern: Option<TextureAsset>,
+    /// Optional live GPU `Master_Gun` paint/wear/specular parameters (`UNVERIFIED`).
+    pub master_gun: Option<MasterGunGpuParams>,
+    /// Grazing-angle comic ink contour strength in `0.0..=1.0` (default [`DEFAULT_SKINNED_INK_STRENGTH`]).
+    pub ink_strength: f32,
+}
+
+impl Default for SkinnedMaterialSpec {
+    fn default() -> Self {
+        Self::from(SkinnedMaterialInput::default())
+    }
+}
+
+impl From<SkinnedMaterialInput> for SkinnedMaterialSpec {
+    fn from(base: SkinnedMaterialInput) -> Self {
+        Self {
+            base,
+            masks: None,
+            pattern: None,
+            master_gun: None,
+            ink_strength: DEFAULT_SKINNED_INK_STRENGTH,
+        }
+    }
+}
+
+impl SkinnedMaterialSpec {
+    pub fn flat(color: [f32; 3]) -> Self {
+        Self::from(SkinnedMaterialInput::flat(color))
+    }
+
+    pub fn with_diffuse(mut self, diffuse: Option<TextureAsset>) -> Self {
+        self.base.diffuse = diffuse;
+        self
+    }
+
+    pub fn with_normal(mut self, normal: Option<TextureAsset>) -> Self {
+        self.base.normal = normal;
+        self
+    }
+
+    pub fn with_emissive(mut self, emissive: Option<TextureAsset>) -> Self {
+        self.base.emissive = emissive;
+        self
+    }
+
+    pub fn with_diffuse_tint(mut self, diffuse_tint: [f32; 3]) -> Self {
+        self.base.diffuse_tint = diffuse_tint;
+        self
+    }
+
+    pub fn with_emissive_color(mut self, emissive_color: [f32; 3]) -> Self {
+        self.base.emissive_color = emissive_color;
+        self
+    }
+
+    pub fn with_color_fallback(mut self, color_fallback: [f32; 3]) -> Self {
+        self.base.color_fallback = color_fallback;
+        self
+    }
+
+    pub fn with_alpha_clip(mut self, alpha_clip: Option<f32>) -> Self {
+        self.base.alpha_clip = alpha_clip;
+        self
+    }
+
+    pub fn with_masks(mut self, masks: Option<TextureAsset>) -> Self {
+        self.masks = masks;
+        self
+    }
+
+    pub fn with_pattern(mut self, pattern: Option<TextureAsset>) -> Self {
+        self.pattern = pattern;
+        self
+    }
+
+    pub fn with_master_gun(mut self, master_gun: Option<MasterGunGpuParams>) -> Self {
+        self.master_gun = master_gun;
+        self
+    }
+
+    pub fn with_ink_strength(mut self, ink_strength: f32) -> Self {
+        self.ink_strength = ink_strength;
         self
     }
 }
@@ -409,6 +713,139 @@ pub fn bind_normals(mesh: &SkeletalMesh) -> Vec<[f32; 3]> {
         .collect()
 }
 
+/// Computes smooth UV-derivative tangent vectors (`[tx, ty, tz, handedness]`) per vertex at bind pose, with a safe
+/// orthonormal fallback whenever UVs or triangles are degenerate (`UNVERIFIED` clean-room tangent basis).
+pub fn bind_tangents(mesh: &SkeletalMesh, normals: &[[f32; 3]]) -> Vec<[f32; 4]> {
+    let count = mesh.vertices.len();
+    let mut tan_acc = vec![[0.0f64; 3]; count];
+    let mut bitan_acc = vec![[0.0f64; 3]; count];
+
+    for tri in mesh.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let (Some(v0), Some(v1), Some(v2)) = (
+            mesh.vertices.get(i0),
+            mesh.vertices.get(i1),
+            mesh.vertices.get(i2),
+        ) else {
+            continue;
+        };
+        let e1 = [
+            f64::from(v1.position[0]) - f64::from(v0.position[0]),
+            f64::from(v1.position[1]) - f64::from(v0.position[1]),
+            f64::from(v1.position[2]) - f64::from(v0.position[2]),
+        ];
+        let e2 = [
+            f64::from(v2.position[0]) - f64::from(v0.position[0]),
+            f64::from(v2.position[1]) - f64::from(v0.position[1]),
+            f64::from(v2.position[2]) - f64::from(v0.position[2]),
+        ];
+        let du1 = f64::from(v1.uv[0]) - f64::from(v0.uv[0]);
+        let dv1 = f64::from(v1.uv[1]) - f64::from(v0.uv[1]);
+        let du2 = f64::from(v2.uv[0]) - f64::from(v0.uv[0]);
+        let dv2 = f64::from(v2.uv[1]) - f64::from(v0.uv[1]);
+        let det = du1 * dv2 - du2 * dv1;
+        if !det.is_finite() || det.abs() <= 1e-10 {
+            continue;
+        }
+        let r = 1.0 / det;
+        let t = [
+            (e1[0] * dv2 - e2[0] * dv1) * r,
+            (e1[1] * dv2 - e2[1] * dv1) * r,
+            (e1[2] * dv2 - e2[2] * dv1) * r,
+        ];
+        let b = [
+            (e2[0] * du1 - e1[0] * du2) * r,
+            (e2[1] * du1 - e1[1] * du2) * r,
+            (e2[2] * du1 - e1[2] * du2) * r,
+        ];
+        if !t.iter().all(|c| c.is_finite()) || !b.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        for idx in [i0, i1, i2] {
+            for k in 0..3 {
+                tan_acc[idx][k] += t[k];
+                bitan_acc[idx][k] += b[k];
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let n_raw = normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]).map(f64::from);
+        let n_len = ow_core::num::sqrt_f64(n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]);
+        if !(n_len.is_finite() && n_len > 1e-8) {
+            out.push([1.0, 0.0, 0.0, 1.0]);
+            continue;
+        }
+        let n = [n_raw[0] / n_len, n_raw[1] / n_len, n_raw[2] / n_len];
+        let t = tan_acc[i];
+        let b = bitan_acc[i];
+        let ndott = n[0] * t[0] + n[1] * t[1] + n[2] * t[2];
+        let ortho = [t[0] - n[0] * ndott, t[1] - n[1] * ndott, t[2] - n[2] * ndott];
+        let o_len = ow_core::num::sqrt_f64(ortho[0] * ortho[0] + ortho[1] * ortho[1] + ortho[2] * ortho[2]);
+        if o_len.is_finite() && o_len > 1e-8 {
+            let tu = [ortho[0] / o_len, ortho[1] / o_len, ortho[2] / o_len];
+            let cross = [
+                n[1] * tu[2] - n[2] * tu[1],
+                n[2] * tu[0] - n[0] * tu[2],
+                n[0] * tu[1] - n[1] * tu[0],
+            ];
+            let handedness = if cross[0] * b[0] + cross[1] * b[1] + cross[2] * b[2] < 0.0 {
+                -1.0f32
+            } else {
+                1.0f32
+            };
+            out.push([tu[0] as f32, tu[1] as f32, tu[2] as f32, handedness]);
+        } else {
+            // Safe orthonormal fallback tangent perpendicular to `n` when UVs are degenerate.
+            let ref_axis = if n[2].abs() < 0.9 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            let fb = [
+                ref_axis[1] * n[2] - ref_axis[2] * n[1],
+                ref_axis[2] * n[0] - ref_axis[0] * n[2],
+                ref_axis[0] * n[1] - ref_axis[1] * n[0],
+            ];
+            let fb_len = ow_core::num::sqrt_f64(fb[0] * fb[0] + fb[1] * fb[1] + fb[2] * fb[2]);
+            if fb_len.is_finite() && fb_len > 1e-8 {
+                out.push([(fb[0] / fb_len) as f32, (fb[1] / fb_len) as f32, (fb[2] / fb_len) as f32, 1.0]);
+            } else {
+                out.push([1.0, 0.0, 0.0, 1.0]);
+            }
+        }
+    }
+    out
+}
+
+/// Recovers the world-space camera eye position from an engine reverse-Z `view_proj = P * V` matrix (where rows 0, 1,
+/// and 3 scale the orthonormal view axes `right`, `up`, and `forward`). Returns `None` if `view_proj` is degenerate.
+pub(crate) fn camera_eye_from_view_proj(vp: &Mat4) -> Option<[f32; 3]> {
+    let row = |r: usize| -> Option<([f64; 3], f64)> {
+        let v = [
+            f64::from(vp.cols[0][r]),
+            f64::from(vp.cols[1][r]),
+            f64::from(vp.cols[2][r]),
+        ];
+        let w = f64::from(vp.cols[3][r]);
+        let len = ow_core::num::sqrt_f64(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if !(len.is_finite() && len > 1e-8 && w.is_finite()) {
+            return None;
+        }
+        Some(([v[0] / len, v[1] / len, v[2] / len], -w / len))
+    };
+    let (r_hat, dr) = row(0)?;
+    let (u_hat, du) = row(1)?;
+    let (f_hat, df) = row(3)?;
+    let eye = [
+        (r_hat[0] * dr + u_hat[0] * du + f_hat[0] * df) as f32,
+        (r_hat[1] * dr + u_hat[1] * du + f_hat[1] * df) as f32,
+        (r_hat[2] * dr + u_hat[2] * du + f_hat[2] * df) as f32,
+    ];
+    eye.iter().all(|c| c.is_finite()).then_some(eye)
+}
+
 /// The palette's bytes: the matrices' 16 floats each, column by column.
 fn palette_bytes(palette: &[Mat4]) -> Vec<u8> {
     palette
@@ -428,25 +865,59 @@ fn validate_non_negative_rgb(rgb: [f32; 3], label: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_material_uniform(
     diffuse_color: [f32; 3],
     emissive_color: [f32; 3],
     alpha_clip: f32,
     flags: [f32; 4],
+    master_gun: Option<MasterGunGpuParams>,
+    use_masks: bool,
+    use_pattern: bool,
+    ink_strength: f32,
 ) -> [u8; MATERIAL_BYTES as usize] {
-    let raw = [
-        diffuse_color[0],
-        diffuse_color[1],
-        diffuse_color[2],
-        1.0,
-        emissive_color[0],
-        emissive_color[1],
-        emissive_color[2],
-        alpha_clip,
-        flags[0],
-        flags[1],
-        flags[2],
-        flags[3],
+    let mg = master_gun.map(MasterGunGpuParams::sanitized).unwrap_or_default();
+    let mg_enabled = if mg.enabled { 1.0f32 } else { 0.0 };
+    let masks_flag = if use_masks { 1.0f32 } else { 0.0 };
+    let pattern_flag = if use_pattern { 1.0f32 } else { 0.0 };
+    let ink = if ink_strength.is_finite() {
+        ink_strength.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_SKINNED_INK_STRENGTH
+    };
+    let raw: [f32; (MATERIAL_BYTES / 4) as usize] = [
+        // 0: diffuse_color (w = detail_channel)
+        diffuse_color[0], diffuse_color[1], diffuse_color[2], mg.detail_channel as f32,
+        // 1: emissive_and_clip
+        emissive_color[0], emissive_color[1], emissive_color[2], alpha_clip,
+        // 2: flags
+        flags[0], flags[1], flags[2], flags[3],
+        // 3: mg_flags
+        mg_enabled, masks_flag, pattern_flag, mg.diffuse_scale,
+        // 4: mg_dcolor_hi
+        mg.d_color[0], mg.d_color[1], mg.d_color[2], mg.highlights_intensity,
+        // 5-7: Zone A
+        mg.midtone_a[0], mg.midtone_a[1], mg.midtone_a[2], 0.0,
+        mg.hilight_a[0], mg.hilight_a[1], mg.hilight_a[2], 0.0,
+        mg.shadow_a[0], mg.shadow_a[1], mg.shadow_a[2], mg.shadows_intensity,
+        // 8-10: Zone B
+        mg.midtone_b[0], mg.midtone_b[1], mg.midtone_b[2], 0.0,
+        mg.hilight_b[0], mg.hilight_b[1], mg.hilight_b[2], 0.0,
+        mg.shadow_b[0], mg.shadow_b[1], mg.shadow_b[2], mg.wear,
+        // 11-13: Zone C
+        mg.midtone_c[0], mg.midtone_c[1], mg.midtone_c[2], 0.0,
+        mg.hilight_c[0], mg.hilight_c[1], mg.hilight_c[2], 0.0,
+        mg.shadow_c[0], mg.shadow_c[1], mg.shadow_c[2], mg.spec_power,
+        // 14: mg_pattern_color (w = replace_pattern)
+        mg.pattern_color[0], mg.pattern_color[1], mg.pattern_color[2], mg.replace_pattern,
+        // 15: mg_pattern_ch_scale (w = reflect_color_scale)
+        mg.pattern_channel_scale[0], mg.pattern_channel_scale[1], mg.pattern_channel_scale[2], mg.reflect_color_scale,
+        // 16: mg_pattern_uv
+        mg.pattern_scale_offset[0], mg.pattern_scale_offset[1], mg.pattern_scale_offset[2], mg.pattern_scale_offset[3],
+        // 17: mg_reflect_color (w = ink_strength)
+        mg.reflect_color[0], mg.reflect_color[1], mg.reflect_color[2], ink,
+        // 18: mg_reflect_ch_scale
+        mg.reflect_channel_scale[0], mg.reflect_channel_scale[1], mg.reflect_channel_scale[2], 0.0,
     ];
     let mut out = [0u8; MATERIAL_BYTES as usize];
     for (i, v) in raw.iter().enumerate() {
@@ -455,7 +926,7 @@ fn pack_material_uniform(
     out
 }
 
-fn create_dummy_texture_view(device: &wgpu::Device, label: &str, srgb: bool) -> wgpu::TextureView {
+fn create_dummy_texture(device: &wgpu::Device, label: &str, srgb: bool) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -474,7 +945,30 @@ fn create_dummy_texture_view(device: &wgpu::Device, label: &str, srgb: bool) -> 
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    tex.create_view(&Default::default())
+    let view = tex.create_view(&Default::default());
+    (tex, view)
+}
+
+fn write_1x1_rgba(queue: &wgpu::Queue, texture: &wgpu::Texture, rgba: [u8; 4]) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
 }
 
 fn upload_texture_asset(
@@ -558,8 +1052,14 @@ pub struct SkinnedMesh {
     globals_group: wgpu::BindGroup,
     material_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    dummy_srgb_tex: wgpu::Texture,
     dummy_srgb: wgpu::TextureView,
-    dummy_linear: wgpu::TextureView,
+    dummy_flat_normal_tex: wgpu::Texture,
+    dummy_flat_normal: wgpu::TextureView,
+    dummy_zero_masks_tex: wgpu::Texture,
+    dummy_zero_masks: wgpu::TextureView,
+    dummy_identity_pattern_tex: wgpu::Texture,
+    dummy_identity_pattern: wgpu::TextureView,
     default_material_group: wgpu::BindGroup,
     material_groups: Vec<wgpu::BindGroup>,
     depth: Option<(wgpu::TextureView, u32, u32)>,
@@ -588,9 +1088,9 @@ impl SkinnedMesh {
         }
         let vertex_count = u32::try_from(mesh.vertices.len()).map_err(|_| "too many vertices")?;
         let index_count = u32::try_from(mesh.indices.len()).map_err(|_| "too many indices")?;
-        let mut src = Vec::with_capacity(mesh.vertices.len() * 12);
-        let mut bones = Vec::with_capacity(mesh.vertices.len() * 4);
-        let mut uv_data = Vec::with_capacity(mesh.vertices.len() * 2);
+        if mesh.indices.iter().any(|i| *i >= vertex_count) {
+            return Err("an index points past the vertices".into());
+        }
         for (v, n) in mesh.vertices.iter().zip(normals) {
             if !v.position.iter().all(|c| c.is_finite())
                 || !n.iter().all(|c| c.is_finite())
@@ -603,12 +1103,20 @@ impl SkinnedMesh {
                     "a vertex has more than four influences or names a missing bone".into(),
                 );
             }
-            let mut w = [0.0f32; 4];
-            let mut b = [0u32; 4];
-            for (k, inf) in v.influences.iter().enumerate() {
+            for inf in &v.influences {
                 if !inf.weight.is_finite() {
                     return Err("a vertex influence weight is not finite".into());
                 }
+            }
+        }
+        let tangents = bind_tangents(mesh, normals);
+        let mut src = Vec::with_capacity(mesh.vertices.len() * 16);
+        let mut bones = Vec::with_capacity(mesh.vertices.len() * 4);
+        let mut uv_data = Vec::with_capacity(mesh.vertices.len() * 2);
+        for ((v, n), t) in mesh.vertices.iter().zip(normals).zip(&tangents) {
+            let mut w = [0.0f32; 4];
+            let mut b = [0u32; 4];
+            for (k, inf) in v.influences.iter().enumerate() {
                 w[k] = inf.weight;
                 b[k] = u32::try_from(inf.bone).map_err(|_| "bone index")?;
             }
@@ -621,13 +1129,14 @@ impl SkinnedMesh {
                 n[1],
                 n[2],
                 0.0,
+                t[0],
+                t[1],
+                t[2],
+                t[3],
             ]);
             src.extend_from_slice(&w);
             bones.extend_from_slice(&b);
             uv_data.extend_from_slice(&v.uv);
-        }
-        if mesh.indices.iter().any(|i| *i >= vertex_count) {
-            return Err("an index points past the vertices".into());
         }
         let mut sections = Vec::new();
         if !mesh.sections.is_empty() {
@@ -828,14 +1337,16 @@ impl SkinnedMesh {
                 tex_entry(0),
                 tex_entry(1),
                 tex_entry(2),
+                tex_entry(3),
+                tex_entry(4),
                 wgpu::BindGroupLayoutEntry {
-                    binding: 3,
+                    binding: 5,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 4,
+                    binding: 6,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -856,16 +1367,32 @@ impl SkinnedMesh {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let dummy_srgb = create_dummy_texture_view(device, "skin dummy srgb", true);
-        let dummy_linear = create_dummy_texture_view(device, "skin dummy linear", false);
+        let (dummy_srgb_tex, dummy_srgb) = create_dummy_texture(device, "skin dummy srgb", true);
+        let (dummy_flat_normal_tex, dummy_flat_normal) =
+            create_dummy_texture(device, "skin dummy flat normal", false);
+        let (dummy_zero_masks_tex, dummy_zero_masks) =
+            create_dummy_texture(device, "skin dummy zero masks", false);
+        let (dummy_identity_pattern_tex, dummy_identity_pattern) =
+            create_dummy_texture(device, "skin dummy identity pattern", true);
         let default_material_group = Self::make_material_group(
             device,
             &material_layout,
             &sampler,
             &dummy_srgb,
-            &dummy_linear,
+            &dummy_flat_normal,
             &dummy_srgb,
-            &pack_material_uniform(SKIN_COLOR, [0.0; 3], -1.0, [0.0, 0.0, 0.0, 1.0]),
+            &dummy_zero_masks,
+            &dummy_identity_pattern,
+            &pack_material_uniform(
+                SKIN_COLOR,
+                [0.0; 3],
+                -1.0,
+                [0.0, 0.0, 0.0, 1.0],
+                None,
+                false,
+                false,
+                DEFAULT_SKINNED_INK_STRENGTH,
+            ),
         );
 
         let draw_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -884,12 +1411,12 @@ impl SkinnedMesh {
                     Some(wgpu::VertexBufferLayout {
                         array_stride: OUT_VERTEX_BYTES,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
                     }),
                     Some(wgpu::VertexBufferLayout {
                         array_stride: UV_VERTEX_BYTES,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![2 => Float32x2],
+                        attributes: &wgpu::vertex_attr_array![3 => Float32x2],
                     }),
                 ],
             },
@@ -936,8 +1463,14 @@ impl SkinnedMesh {
             globals_group,
             material_layout,
             sampler,
+            dummy_srgb_tex,
             dummy_srgb,
-            dummy_linear,
+            dummy_flat_normal_tex,
+            dummy_flat_normal,
+            dummy_zero_masks_tex,
+            dummy_zero_masks,
+            dummy_identity_pattern_tex,
+            dummy_identity_pattern,
             default_material_group,
             material_groups: Vec::new(),
             depth: None,
@@ -972,6 +1505,20 @@ impl SkinnedMesh {
         normals: Option<&[[f32; 3]]>,
         materials: &[SkinnedMaterialInput],
     ) -> Result<SkinnedMesh, String> {
+        let specs: Vec<SkinnedMaterialSpec> = materials.iter().cloned().map(SkinnedMaterialSpec::from).collect();
+        Self::new_with_specs(device, queue, format, mesh, normals, &specs)
+    }
+
+    /// Uploads `mesh` with extended per-section [`SkinnedMaterialSpec`]s (including live GPU `Master_Gun` paint
+    /// parameters, `p_Masks`, `p_Pattern`, tangent-space normal maps, and skinned comic ink contours).
+    pub fn new_with_specs(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        mesh: &SkeletalMesh,
+        normals: Option<&[[f32; 3]]>,
+        materials: &[SkinnedMaterialSpec],
+    ) -> Result<SkinnedMesh, String> {
         let computed;
         let normals = match normals {
             Some(n) => n,
@@ -981,7 +1528,7 @@ impl SkinnedMesh {
             }
         };
         let mut gpu = Self::new(device, format, mesh, normals)?;
-        gpu.set_section_materials(device, queue, materials)?;
+        gpu.set_section_material_specs(device, queue, materials)?;
         Ok(gpu)
     }
 
@@ -993,8 +1540,21 @@ impl SkinnedMesh {
         queue: &wgpu::Queue,
         materials: &[SkinnedMaterialInput],
     ) -> Result<(), String> {
+        let specs: Vec<SkinnedMaterialSpec> = materials.iter().cloned().map(SkinnedMaterialSpec::from).collect();
+        self.set_section_material_specs(device, queue, &specs)
+    }
+
+    /// Replaces the per-section material bind groups using extended [`SkinnedMaterialSpec`] inputs (supporting live
+    /// GPU `Master_Gun` shading, `p_Masks`, `p_Pattern`, and normal maps with safe 1x1 fallback textures).
+    pub fn set_section_material_specs(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        materials: &[SkinnedMaterialSpec],
+    ) -> Result<(), String> {
         // Validate every material input upfront before mutating GPU bind groups.
-        for (i, mat) in materials.iter().enumerate() {
+        for (i, spec) in materials.iter().enumerate() {
+            let mat = &spec.base;
             validate_non_negative_rgb(mat.diffuse_tint, &format!("material[{i}].diffuse_tint"))?;
             validate_non_negative_rgb(mat.emissive_color, &format!("material[{i}].emissive_color"))?;
             validate_non_negative_rgb(mat.color_fallback, &format!("material[{i}].color_fallback"))?;
@@ -1005,9 +1565,21 @@ impl SkinnedMesh {
                     "material[{i}].alpha_clip must be finite and in 0.0..=1.0"
                 ));
             }
+            if !(spec.ink_strength.is_finite() && (0.0..=1.0).contains(&spec.ink_strength)) {
+                return Err(format!(
+                    "material[{i}].ink_strength must be finite and in 0.0..=1.0"
+                ));
+            }
         }
+        // Populate canonical 1x1 fallback textures (flat normal [128,128,255,255], zero masks, identity pattern).
+        write_1x1_rgba(queue, &self.dummy_srgb_tex, [0, 0, 0, 255]);
+        write_1x1_rgba(queue, &self.dummy_flat_normal_tex, FLAT_NORMAL);
+        write_1x1_rgba(queue, &self.dummy_zero_masks_tex, [0, 0, 0, 255]);
+        write_1x1_rgba(queue, &self.dummy_identity_pattern_tex, [255, 255, 255, 255]);
+
         let mut groups = Vec::with_capacity(materials.len());
-        for (i, mat) in materials.iter().enumerate() {
+        for (i, spec) in materials.iter().enumerate() {
+            let mat = &spec.base;
             let uploaded_diff = mat.diffuse.as_ref().and_then(|t| {
                 upload_texture_asset(device, queue, &format!("skin diff[{i}]"), t, true)
             });
@@ -1017,12 +1589,19 @@ impl SkinnedMesh {
             let uploaded_emis = mat.emissive.as_ref().and_then(|t| {
                 upload_texture_asset(device, queue, &format!("skin emis[{i}]"), t, true)
             });
+            let uploaded_masks = spec.masks.as_ref().and_then(|t| {
+                upload_texture_asset(device, queue, &format!("skin masks[{i}]"), t, false)
+            });
+            let uploaded_pattern = spec.pattern.as_ref().and_then(|t| {
+                upload_texture_asset(device, queue, &format!("skin pattern[{i}]"), t, true)
+            });
 
             let use_diff = if uploaded_diff.is_some() { 1.0 } else { 0.0 };
             let use_norm = if uploaded_norm.is_some() { 1.0 } else { 0.0 };
             let use_emis = if uploaded_emis.is_some() { 1.0 } else { 0.0 };
 
-            let diffuse_color = if uploaded_diff.is_some() {
+            let mg_active = spec.master_gun.is_some_and(|p| p.enabled);
+            let diffuse_color = if uploaded_diff.is_some() || mg_active {
                 mat.diffuse_tint
             } else {
                 [
@@ -1033,8 +1612,12 @@ impl SkinnedMesh {
             };
             let emissive_color = if mat.emissive.is_some() && uploaded_emis.is_none() {
                 [0.0, 0.0, 0.0]
-            } else {
+            } else if mat.emissive_color.iter().any(|&c| c > 0.0) {
                 mat.emissive_color
+            } else if let Some(mg) = spec.master_gun {
+                mg.sanitized().emissive_color
+            } else {
+                [0.0, 0.0, 0.0]
             };
             let alpha_clip = mat.alpha_clip.unwrap_or(-1.0);
             let params = pack_material_uniform(
@@ -1042,11 +1625,17 @@ impl SkinnedMesh {
                 emissive_color,
                 alpha_clip,
                 [use_diff, use_norm, use_emis, 0.0],
+                spec.master_gun,
+                uploaded_masks.is_some(),
+                uploaded_pattern.is_some(),
+                spec.ink_strength,
             );
 
             let diff_view = uploaded_diff.as_ref().unwrap_or(&self.dummy_srgb);
-            let norm_view = uploaded_norm.as_ref().unwrap_or(&self.dummy_linear);
+            let norm_view = uploaded_norm.as_ref().unwrap_or(&self.dummy_flat_normal);
             let emis_view = uploaded_emis.as_ref().unwrap_or(&self.dummy_srgb);
+            let masks_view = uploaded_masks.as_ref().unwrap_or(&self.dummy_zero_masks);
+            let pat_view = uploaded_pattern.as_ref().unwrap_or(&self.dummy_identity_pattern);
             groups.push(Self::make_material_group(
                 device,
                 &self.material_layout,
@@ -1054,6 +1643,8 @@ impl SkinnedMesh {
                 diff_view,
                 norm_view,
                 emis_view,
+                masks_view,
+                pat_view,
                 &params,
             ));
         }
@@ -1061,6 +1652,7 @@ impl SkinnedMesh {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_material_group(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -1068,6 +1660,8 @@ impl SkinnedMesh {
         diffuse: &wgpu::TextureView,
         normal: &wgpu::TextureView,
         emissive: &wgpu::TextureView,
+        masks: &wgpu::TextureView,
+        pattern: &wgpu::TextureView,
         params: &[u8; MATERIAL_BYTES as usize],
     ) -> wgpu::BindGroup {
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1093,10 +1687,18 @@ impl SkinnedMesh {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::Sampler(sampler),
+                    resource: wgpu::BindingResource::TextureView(masks),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
+                    resource: wgpu::BindingResource::TextureView(pattern),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
                     resource: uniform.as_entire_binding(),
                 },
             ],
@@ -1272,7 +1874,8 @@ impl SkinnedMesh {
         self.color = color;
     }
 
-    /// Writes the draw's view-projection, lighting and colour, for [`SkinnedMesh::draw_in`] (call before the pass).
+    /// Writes the draw's view-projection, lighting, colour, and recovered camera eye, for [`SkinnedMesh::draw_in`]
+    /// (call before the pass).
     pub fn set_view(&self, queue: &wgpu::Queue, view_proj: &Mat4, lighting: &Lighting) {
         let mut globals = palette_bytes(std::slice::from_ref(view_proj));
         for v3 in [
@@ -1285,6 +1888,12 @@ impl SkinnedMesh {
         }
         globals.extend(floats(&[lighting.exposure, 0.0, 0.0, 0.0]));
         globals.extend(floats(&[self.color[0], self.color[1], self.color[2], 1.0]));
+        let (eye, has_eye) = match camera_eye_from_view_proj(view_proj) {
+            Some(e) => (e, 1.0f32),
+            None => ([0.0; 3], 0.0f32),
+        };
+        globals.extend(floats(&[eye[0], eye[1], eye[2], has_eye]));
+        debug_assert_eq!(globals.len(), GLOBALS_BYTES as usize);
         queue.write_buffer(&self.globals, 0, &globals);
     }
 
@@ -1355,7 +1964,7 @@ impl SkinnedMesh {
         }
         let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
         let out = data
-            .chunks_exact(32)
+            .chunks_exact(OUT_VERTEX_BYTES as usize)
             .map(|v| {
                 let f = |k: usize| f32::from_le_bytes([v[k], v[k + 1], v[k + 2], v[k + 3]]);
                 [f(0), f(4), f(8)]

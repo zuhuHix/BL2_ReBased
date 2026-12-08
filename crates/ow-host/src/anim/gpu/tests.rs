@@ -699,3 +699,239 @@ fn two_skinned_meshes_sharing_first_person_depth_occlude_correctly() {
     );
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }
+
+/// Builds a custom `width x height` RGBA8 synthetic `TextureAsset` via `PackageBuilder` + `read_texture`.
+fn custom_texture(width: u32, height: u32, rgba_pixels: &[[u8; 4]]) -> ow_assets::texture::TextureAsset {
+    use ow_package::package::Package;
+    use ow_package::props::NoArrayTypes;
+    use ow_package::testkit::{PackageBuilder, words};
+
+    assert_eq!(rgba_pixels.len(), (width * height) as usize);
+    let mut b = PackageBuilder::new_empty();
+    b.names(["None"]);
+    let class = b.add_import("Core", "Class", 0, "Texture2D");
+    let mut payload = words(&[0]);
+    let detail = b.fname("EPixelFormat", 0);
+    let value = b.fname("PF_A8R8G8B8", 0);
+    payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+    payload.extend(b.none());
+    payload.extend(vec![0u8; 16]);
+    payload.extend(words(&[1]));
+    let bytes = width * height * 4;
+    payload.extend(words(&[0, bytes, bytes, 0]));
+    for rgba in rgba_pixels {
+        payload.extend_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
+    }
+    payload.extend(words(&[width, height]));
+    b.add_export(class, "SkinCustomTex", payload);
+    let package = Package::from_decoded(Default::default(), "synth".into(), b.build()).unwrap();
+    ow_assets::texture::read_texture(&package, 1, 4, &NoArrayTypes, std::path::Path::new("."))
+        .unwrap()
+}
+
+#[test]
+fn bind_tangents_computes_uv_basis_and_handles_degenerate_uvs() {
+    let mesh = two_section_billboard();
+    let normals = bind_normals(&mesh);
+    let tangents = bind_tangents(&mesh, &normals);
+    assert_eq!(tangents.len(), mesh.vertices.len());
+    for (t, n) in tangents.iter().zip(&normals) {
+        assert!(t.iter().all(|c| c.is_finite()));
+        let len = ow_core::num::sqrt_f64(
+            f64::from(t[0]) * f64::from(t[0])
+                + f64::from(t[1]) * f64::from(t[1])
+                + f64::from(t[2]) * f64::from(t[2]),
+        );
+        assert!((len - 1.0).abs() < 1e-4, "unit tangent expected: {t:?}");
+        let dot = t[0] * n[0] + t[1] * n[1] + t[2] * n[2];
+        assert!(dot.abs() < 1e-4, "tangent must be orthogonal to normal: dot={dot}");
+        assert!(t[3] == 1.0 || t[3] == -1.0, "handedness must be +-1: {t:?}");
+        // Section quads increase U along +Y, so tangent should point along +Y.
+        assert!(t[1] > 0.99, "expected +Y tangent on billboard: {t:?}");
+    }
+
+    // Degenerate UVs (`strip()` has [0, 0] UVs on every vertex) still produce safe unit orthonormal tangents.
+    let degen = strip();
+    let dn = bind_normals(&degen);
+    let dt = bind_tangents(&degen, &dn);
+    assert_eq!(dt.len(), degen.vertices.len());
+    for (t, n) in dt.iter().zip(&dn) {
+        assert!(t.iter().all(|c| c.is_finite()));
+        let len = ow_core::num::sqrt_f64(
+            f64::from(t[0]) * f64::from(t[0])
+                + f64::from(t[1]) * f64::from(t[1])
+                + f64::from(t[2]) * f64::from(t[2]),
+        );
+        assert!((len - 1.0).abs() < 1e-4, "fallback tangent must be unit: {t:?}");
+        let dot = t[0] * n[0] + t[1] * n[1] + t[2] * n[2];
+        assert!(dot.abs() < 1e-4, "fallback tangent must be orthogonal: dot={dot}");
+    }
+}
+
+#[test]
+fn camera_eye_from_view_proj_recovers_arbitrary_cameras() {
+    for (eye, rot) in [
+        ([0.0, 0.0, 0.0], Rotator::default()),
+        ([125.0, -340.5, 88.25], Rotator::new(4096, 12000, 0)),
+        ([-2500.0, 1800.0, 420.0], Rotator::new(-8192, -24576, 3000)),
+    ] {
+        let view = crate::frame::view_matrix(eye, rot).unwrap();
+        let proj = crate::frame::perspective_reverse_z_infinite(70.0, 16.0 / 9.0, 10.0).unwrap();
+        let vp = proj.mul(&view);
+        let recovered = camera_eye_from_view_proj(&vp).expect("recovered eye");
+        for k in 0..3 {
+            assert!(
+                (recovered[k] - eye[k]).abs() < 1e-2,
+                "axis {k}: got {} expected {}",
+                recovered[k],
+                eye[k]
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn master_gun_gpu_shader_renders_zones_pattern_normals_and_ink_cleanly() {
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mesh = two_section_billboard();
+    let skeleton = Skeleton::new(&mesh).unwrap();
+    let bind = skeleton.bind_pose();
+    let palette: Vec<Mat4> = skin_matrices(&skeleton, &bind)
+        .iter()
+        .map(Affine::to_engine)
+        .collect();
+
+    // Stacked 4x4 p_Masks:
+    // - Upper half (y = 0, 1): neutral highlight/shadow [128, 0, 0, 255]
+    // - Lower half (y = 2, 3): left columns (x = 0, 1) -> Zone A [255, 0, 0, 255]; right columns (x = 2, 3) -> Zone B [0, 255, 0, 255]
+    let mut masks_px = vec![[0u8, 0, 0, 255]; 16];
+    for y in 0..2 {
+        for x in 0..4 {
+            masks_px[y * 4 + x] = [128, 0, 0, 255];
+        }
+    }
+    for y in 2..4 {
+        for x in 0..2 {
+            masks_px[y * 4 + x] = [255, 0, 0, 255];
+        }
+        for x in 2..4 {
+            masks_px[y * 4 + x] = [0, 255, 0, 255];
+        }
+    }
+    let masks_tex = custom_texture(4, 4, &masks_px);
+    let detail_tex = solid_texture([220, 220, 220, 255], 4);
+    let normal_tex = solid_texture([190, 128, 240, 255], 4);
+    let pattern_tex = solid_texture([40, 40, 255, 255], 4);
+
+    let mg_params = MasterGunGpuParams {
+        enabled: true,
+        d_color: [0.2, 0.2, 0.2],
+        midtone_a: [1.6, 0.1, 0.1],
+        hilight_a: [2.0, 0.2, 0.2],
+        shadow_a: [0.5, 0.05, 0.05],
+        midtone_b: [0.1, 1.6, 0.1],
+        hilight_b: [0.2, 2.0, 0.2],
+        shadow_b: [0.05, 0.5, 0.05],
+        pattern_color: [0.2, 0.4, 2.0],
+        pattern_channel_scale: [1.0, 1.0, 0.0],
+        pattern_scale_offset: [2.0, 2.0, 0.0, 0.0],
+        replace_pattern: 0.8,
+        wear: 0.5,
+        spec_power: 32.0,
+        detail_channel: 0,
+        diffuse_scale: 0.55,
+        ..MasterGunGpuParams::default()
+    };
+
+    // Section 0: Master_Gun with p_Masks (Zone A red on left, Zone B green on right), no pattern.
+    // Section 1: Same Master_Gun + blue p_Pattern replacement enabled.
+    let spec_no_pat = SkinnedMaterialInput::default()
+        .with_diffuse(Some(detail_tex.clone()))
+        .with_normal(Some(normal_tex.clone()))
+        .with_masks(Some(masks_tex.clone()))
+        .with_master_gun(Some(mg_params));
+    let spec_with_pat = SkinnedMaterialInput::default()
+        .with_diffuse(Some(detail_tex))
+        .with_normal(Some(normal_tex))
+        .with_masks(Some(masks_tex))
+        .with_pattern(Some(pattern_tex))
+        .with_master_gun(Some(mg_params));
+
+    let mut gpu = SkinnedMesh::new_with_specs(
+        &device,
+        &queue,
+        format,
+        &mesh,
+        None,
+        &[spec_no_pat, spec_with_pat],
+    )
+    .unwrap();
+
+    let placed = Placement::new([50.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+        .affine()
+        .unwrap()
+        .to_engine();
+    let lighting = crate::render::Lighting::viewer();
+    let camera = crate::camera::FlyCamera::at([0.0; 3], Rotator::default());
+    let vp = camera.view_projection(64, 64).unwrap();
+
+    let render = |gpu: &mut SkinnedMesh, place: &Mat4| -> Vec<u8> {
+        crate::anim::arms::capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
+            {
+                let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear mg"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+            gpu.skin(&queue, encoder, &palette, place)?;
+            gpu.draw(&device, &queue, encoder, view, (64, 64), &vp, &lighting);
+            Ok(())
+        })
+        .unwrap()
+    };
+
+    let rgba = render(&mut gpu, &placed);
+    let px = |buf: &[u8], x: usize, y: usize| [buf[(y * 64 + x) * 4], buf[(y * 64 + x) * 4 + 1], buf[(y * 64 + x) * 4 + 2]];
+
+    // Section 0 covers left half of billboard (screen x ~ 10..31): left sub-half (x=14) is Zone A (red),
+    // right sub-half (x=27) is Zone B (green).
+    let zone_a = px(&rgba, 14, 32);
+    let zone_b = px(&rgba, 27, 32);
+    // Section 1 covers right half (screen x ~ 33..54) with blue pattern replacement.
+    let pat_px = px(&rgba, 44, 32);
+    assert!(zone_a[0] > zone_a[1] + 40 && zone_a[0] > zone_a[2] + 40, "Zone A should be red-dominant: {zone_a:?}");
+    assert!(zone_b[1] > zone_b[0] + 40 && zone_b[1] > zone_b[2] + 40, "Zone B should be green-dominant: {zone_b:?}");
+    assert!(pat_px[2] > pat_px[0] + 30, "Pattern section should be blue-tinted: {pat_px:?}");
+
+    // Grazing-angle yaw (~81 deg, ndotv ~= 0.15) triggers skinned comic ink edge contour vs ink_strength = 0.0.
+    let grazing_place = Placement::new([50.0, 0.0, 0.0], Rotator::new(0, 14_800, 0), 1.0, [1.0; 3])
+        .affine()
+        .unwrap()
+        .to_engine();
+    let bright_ink = SkinnedMaterialSpec::flat([0.9, 0.9, 0.9]).with_ink_strength(0.65);
+    let bright_no_ink = SkinnedMaterialSpec::flat([0.9, 0.9, 0.9]).with_ink_strength(0.0);
+    gpu.set_section_material_specs(&device, &queue, &[bright_ink.clone(), bright_ink]).unwrap();
+    let grazing_with_ink = render(&mut gpu, &grazing_place);
+    gpu.set_section_material_specs(&device, &queue, &[bright_no_ink.clone(), bright_no_ink]).unwrap();
+    let grazing_without_ink = render(&mut gpu, &grazing_place);
+    let c_ink = px(&grazing_with_ink, 32, 32);
+    let c_no_ink = px(&grazing_without_ink, 32, 32);
+    assert!(
+        i32::from(c_ink[0]) + 15 < i32::from(c_no_ink[0]),
+        "grazing skinned surface should be darkened by comic ink contour: with={c_ink:?} without={c_no_ink:?}"
+    );
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}

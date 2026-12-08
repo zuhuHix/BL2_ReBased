@@ -1328,3 +1328,62 @@ fn pbr_normals_tint_emissive_fog_dynamic_lights_and_terrain_bsp_co_render() {
 
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn comic_ink_outline_pass_outlines_geometry_without_sky_artifacts() {
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let camera = FlyCamera::at([0.0; 3], Rotator::default());
+    let vp = camera.view_projection(64, 64).unwrap();
+
+    // Bright white unlit quad at X = 200 covering the middle of the 64x64 frame surrounded by clear sky.
+    let (mut p, _) = plan(uv_quad(-50.0, 50.0, -50.0, 50.0, false), [1.0; 3], true);
+    p.slots = vec![unlit(0, Blend::Opaque)];
+    p.batches[0].key.material = Some(0);
+    let mut src = |_: &str| solid_texture([255, 255, 255, 255]);
+    let mut r = SceneRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &p,
+        Lighting::viewer(),
+        &mut src,
+    )
+    .unwrap();
+    assert!(r.ink_outlines(), "comic ink outlines should be enabled by default");
+    let with_ink = r.capture(&device, &queue, (64, 64), &vp, [0.0; 3]).unwrap();
+
+    r.set_ink_outlines(false);
+    assert!(!r.ink_outlines());
+    let without_ink = r.capture(&device, &queue, (64, 64), &vp, [0.0; 3]).unwrap();
+
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let off = (y * 64 + x) * 4;
+        [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+    };
+
+    // Sky corners must be bit-for-bit identical (zero sky outline artifacts).
+    assert_eq!(px(&with_ink, 2, 2), px(&without_ink, 2, 2), "sky must have zero ink artifacts");
+    assert_eq!(px(&with_ink, 61, 61), px(&without_ink, 61, 61), "sky must have zero ink artifacts");
+
+    // Flat interior center pixel of the quad must remain bright white (zero false ink on flat planes).
+    assert_eq!(px(&with_ink, 32, 32), [255, 255, 255, 255]);
+    assert_eq!(px(&without_ink, 32, 32), [255, 255, 255, 255]);
+
+    // Along the middle row (y = 32), find silhouette boundary pixels where ink darkened the white quad edge.
+    let mut darkened_edges = 0usize;
+    for x in 0..64 {
+        let a = px(&with_ink, x, 32);
+        let b = px(&without_ink, x, 32);
+        if b[0] == 255 && i32::from(a[0]) + 25 < i32::from(b[0]) {
+            darkened_edges += 1;
+        }
+    }
+    assert!(
+        darkened_edges >= 2,
+        "expected crisp charcoal ink outlines along both left and right quad silhouettes, found {darkened_edges}"
+    );
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
