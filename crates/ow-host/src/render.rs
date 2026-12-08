@@ -174,7 +174,7 @@ fn fs_ink(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let d_c = load_depth(c, max_c);
 
     // Sky/horizon pixels have reverse-Z depth == 0 -> strictly zero outline artifacts on sky or clouds.
-    if (d_c <= 1e-6 || ink.strength <= 0.0) {
+    if (!(d_c > 1e-6) || !(ink.strength > 0.0)) {
         return center;
     }
 
@@ -1882,6 +1882,9 @@ impl SceneRenderer {
     /// **UNVERIFIED** host stylized post-process).
     pub fn set_ink_outlines(&mut self, enabled: bool) {
         self.ink_outlines = enabled;
+        if !enabled {
+            self.ink_targets = None;
+        }
     }
 
     /// Whether the world comic ink outline pass is enabled (default `true`).
