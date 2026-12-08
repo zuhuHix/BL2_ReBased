@@ -1652,14 +1652,35 @@ pub fn register_host_off_packs(vm: &mut Vm) -> Result<(), VmError> {
                     function: "MissionTracker.ValidateData".into(),
                     message: "called without a MissionTracker receiver".into(),
                 })?;
-                if c.vm.space.heap.get(me)?.destroyed {
+                let obj = c.vm.space.heap.get(me)?;
+                if obj.destroyed {
                     return Err(VmError::Script {
                         function: "MissionTracker.ValidateData".into(),
                         message: "receiver MissionTracker is destroyed".into(),
                     });
                 }
-                let cls = c.vm.space.heap.get(me)?.class;
-                if let Some(p) = c.vm.space.prop(cls, "bDataValidated") {
+                let cls = obj.class;
+                let undefined = c.vm.space.classes.get_layout(cls).is_none_or(|l| !l.is_defined());
+                let short = c.vm.space.classes.get_layout(cls).is_some_and(|l| obj.slots.len() < l.slot_count() as usize);
+                if undefined
+                    || c.vm.defs.is_unloaded(&c.vm.space, me)
+                    || c.vm.defs.is_failed(&c.vm.space, me)
+                    || short
+                {
+                    return Err(ow_core::NotYet::not_ported(
+                        "MissionTracker.ValidateData: receiver is not resident (a load is a write)",
+                        ow_world::world::player_login::RECORD,
+                    )
+                    .into());
+                }
+                if let Some(p) = c.vm.space.prop(cls, "bDataValidated")
+                    && !c.vm.defs.is_skipped_or_inherited(&c.vm.space, me, p)
+                    && c.vm
+                        .space
+                        .classes
+                        .decl(p)
+                        .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Bool))
+                {
                     c.vm.space.write(me, PropAddr::scalar(p), Value::Bool(true))?;
                 }
                 Ok(Value::None)

@@ -288,4 +288,29 @@ fn reference_mode_leaves_view_target_unbound_and_refuses_write_free() {
     assert_eq!(ny.missing, Missing::NotPorted);
     assert_eq!(Counters::read(&fx.world.vm), before, "Reference refusal must be write-free");
     assert_eq!(fx.get(pc, "ViewTarget"), Value::Object(None));
+
+    // Even if directly registered under Reference, the thunk must refuse with NotYet before arg validation.
+    fx.world
+        .vm
+        .register_native_in(ENGINE_PACKAGE, SET_VIEW_TARGET_KEY, Rc::new(super::set_view_target))
+        .unwrap();
+    let err = fx.world.vm.call(fx.f_pc_set, Some(pc), vec![Value::Int(42)]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref ny) if ny.missing == Missing::NotPorted), "{err:?}");
+    assert_eq!(Counters::read(&fx.world.vm), before, "Reference thunk refusal must be write-free");
+}
+
+#[test]
+fn set_view_target_skips_short_camera_without_error_or_partial_mutation() {
+    let mut fx = build_fx(ParityMode::Off);
+    let pc = fx.inst(fx.pc_cls, "PC_ShortCam");
+    let cam = fx.inst(fx.cam_cls, "Cam_Short");
+    let pawn = fx.inst(fx.pawn_cls, "Pawn_ShortCam");
+    fx.set(pc, "PlayerCamera", Value::Object(Some(cam)));
+    // Truncate camera slots so `cam` is short / non-resident.
+    fx.world.vm.space.heap.get_mut(cam).unwrap().slots.clear();
+
+    let resolved = exec_set_view_target(&mut fx.world.vm, Some(pc), Some(pawn)).unwrap();
+    assert_eq!(resolved, pawn);
+    assert_eq!(fx.get(pc, "ViewTarget"), Value::Object(Some(pawn)));
+    assert_eq!(fx.world.vm.space.heap.get(cam).unwrap().slots.len(), 0);
 }

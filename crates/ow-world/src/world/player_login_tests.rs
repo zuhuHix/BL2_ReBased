@@ -443,3 +443,46 @@ fn off_login_and_pawn_natives_behave_cleanly_and_reject_bad_receivers() {
     assert!(matches!(vm.call(f_clear_path, Some(pawn), vec![]).unwrap_err(), VmError::Script { .. }));
     assert_eq!(Counters::read(vm), before);
 }
+
+#[test]
+fn set_anchor_refuses_short_navigation_point_write_free() {
+    let (mut w, obj_cls, actor_cls) = new_world(ParityMode::Off);
+    let vm = &mut w.vm;
+    let obj_prop = PropKind::Object { class: obj_cls };
+    let nav_cls = def_class(
+        vm,
+        "Engine.NavigationPoint",
+        Some(actor_cls),
+        vec![("AnchoredPawn", obj_prop.clone()), ("LastAnchoredPawnTime", PropKind::Float)],
+    );
+    let pawn_cls = def_class(vm, "Engine.Pawn", Some(actor_cls), vec![("Anchor", obj_prop.clone())]);
+    let f_set_anchor = add_native(
+        vm,
+        pawn_cls,
+        "Engine.Pawn.SetAnchor",
+        SET_ANCHOR_KEY,
+        vec![("NewAnchor", obj_prop)],
+    );
+
+    let pawn = vm.instantiate(pawn_cls, "Pawn_Anchor").unwrap();
+    let short_nav = vm.instantiate(nav_cls, "Nav_Short").unwrap();
+    vm.space.heap.get_mut(short_nav).unwrap().slots.clear();
+
+    let before = Counters::read(vm);
+    let err = vm.call(f_set_anchor, Some(pawn), vec![Value::Object(Some(short_nav))]).unwrap_err();
+    assert!(matches!(err, VmError::NotYet(ref ny) if ny.missing == Missing::NotPorted), "{err:?}");
+    assert_eq!(Counters::read(vm), before, "short NavigationPoint must refuse write-free");
+    assert_eq!(get_prop(vm, pawn, "Anchor"), Value::Object(None));
+
+    // bDeleteMe NavigationPoint is treated as destroyed and clears Anchor cleanly.
+    let live_nav = vm.instantiate(nav_cls, "Nav_Live").unwrap();
+    vm.call(f_set_anchor, Some(pawn), vec![Value::Object(Some(live_nav))]).unwrap();
+    assert_eq!(get_prop(vm, pawn, "Anchor"), Value::Object(Some(live_nav)));
+    assert_eq!(get_prop(vm, live_nav, "AnchoredPawn"), Value::Object(Some(pawn)));
+
+    let dead_nav = vm.instantiate(nav_cls, "Nav_Deleted").unwrap();
+    set_prop(vm, dead_nav, "bDeleteMe", Value::Bool(true));
+    vm.call(f_set_anchor, Some(pawn), vec![Value::Object(Some(dead_nav))]).unwrap();
+    assert_eq!(get_prop(vm, pawn, "Anchor"), Value::Object(None));
+    assert_eq!(get_prop(vm, dead_nav, "AnchoredPawn"), Value::Object(None));
+}

@@ -28,7 +28,7 @@ use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 
 /// Clean-room decision record for `PlayerController.SetViewTarget`.
-pub const RECORD: &str = "docs/decisions/2026-12/2026-12-08-NNN-sanctuary-vm-bringup.md";
+pub const RECORD: &str = "docs/decisions/2026-12/2026-12-08-04-sanctuary-vm-bringup.md";
 /// Native key of `Engine.PlayerController.SetViewTarget(Actor, optional ViewTargetTransitionParams)`.
 pub const SET_VIEW_TARGET_KEY: &str = "PlayerController.SetViewTarget(object,viewtargettransitionparams)";
 /// Native key of `WillowGame.WillowPlayerController.SetViewTarget(Actor, optional ViewTargetTransitionParams)`.
@@ -83,11 +83,18 @@ fn class_path(vm: &Vm, o: ObjRef) -> String {
         .map_or_else(String::new, |l| l.path().to_string())
 }
 
-fn require_resident(vm: &Vm, o: ObjRef, label: &str) -> Result<(), VmError> {
-    let x = vm.space.heap.get(o)?;
+fn is_resident(vm: &Vm, o: ObjRef) -> bool {
+    let Ok(x) = vm.space.heap.get(o) else {
+        return false;
+    };
     let undefined = vm.space.classes.get_layout(x.class).is_none_or(|l| !l.is_defined());
     let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
-    if undefined || vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+    !(undefined || vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short)
+}
+
+fn require_resident(vm: &Vm, o: ObjRef, label: &str) -> Result<(), VmError> {
+    let _ = vm.space.heap.get(o)?;
+    if !is_resident(vm, o) {
         return Err(NotYet::not_ported(
             format!("{WHAT}: {label} is not resident (a load is a write)"),
             RECORD,
@@ -159,6 +166,13 @@ fn is_actor_destroyed(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
 
 /// Native thunk for `Engine.PlayerController.SetViewTarget(Actor, optional ViewTargetTransitionParams)`.
 pub fn set_view_target(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    if c.vm.parity != ParityMode::Off {
+        return Err(NotYet::not_ported(
+            "PlayerController.SetViewTarget under ParityMode::Reference",
+            RECORD,
+        )
+        .into());
+    }
     let target = match c.arg(0)? {
         Value::Object(opt) => *opt,
         Value::None => None,
@@ -249,13 +263,19 @@ pub fn exec_set_view_target(vm: &mut Vm, this: Option<ObjRef>, new_view_target: 
         None
     };
 
-    // Inspect optional PlayerCamera before writing anything.
+    // Inspect optional PlayerCamera and build its updated ViewTarget struct in preflight
+    // before mutating `me`, so a read/residency failure on `cam` can never leave `me`
+    // partially updated.
     let camera_target_write = if let Some(cam_prop) = player_camera_prop {
         if let Value::Object(Some(cam)) = vm.space.read(me, PropAddr::scalar(cam_prop))? {
             let cam = *cam;
-            if vm.space.heap.get(cam).is_ok_and(|o| !o.destroyed) && !vm.defs.is_unloaded(&vm.space, cam) {
+            if vm.space.heap.get(cam).is_ok_and(|o| !o.destroyed)
+                && is_resident(vm, cam)
+                && !is_actor_destroyed(vm, cam)?
+            {
                 let cam_class = vm.space.heap.get(cam)?.class;
                 if let Some(cam_vt_prop) = vm.space.prop(cam_class, "ViewTarget")
+                    && !vm.defs.is_skipped_or_inherited(&vm.space, cam, cam_vt_prop)
                     && let Some(decl) = vm.space.classes.decl(cam_vt_prop)
                     && decl.array_dim == 1
                     && let PropKind::Struct(vt_struct) = decl.kind
@@ -266,13 +286,29 @@ pub fn exec_set_view_target(vm: &mut Vm, this: Option<ObjRef>, new_view_target: 
                     && field_decl.array_dim == 1
                     && matches!(field_decl.kind, PropKind::Object { .. })
                 {
+                    let slot = slot as usize;
                     let pri_slot = layout
                         .fields()
                         .find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case("PRI"))
                         .and_then(|(s, d)| {
                             (d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. })).then_some(s as usize)
                         });
-                    Some((cam, cam_vt_prop, slot as usize, pri_slot))
+                    let mut vt_val = vm.space.read(cam, PropAddr::scalar(cam_vt_prop))?.clone();
+                    if let Value::Struct(s) = &mut vt_val
+                        && s.ty == vt_struct
+                        && slot < s.fields.len()
+                    {
+                        let fields = &mut Rc::make_mut(s).fields;
+                        fields[slot] = Value::Object(Some(resolved));
+                        if let Some(ps) = pri_slot
+                            && ps < fields.len()
+                        {
+                            fields[ps] = Value::Object(real_view_target_val);
+                        }
+                        Some((cam, cam_vt_prop, vt_val))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -286,25 +322,13 @@ pub fn exec_set_view_target(vm: &mut Vm, this: Option<ObjRef>, new_view_target: 
         None
     };
 
-    // Apply writes.
+    // Apply writes (all pre-validated and pre-built).
     vm.space.write(me, PropAddr::scalar(view_target_prop), Value::Object(Some(resolved)))?;
     if let Some(rvt_prop) = real_view_target_prop {
         vm.space.write(me, PropAddr::scalar(rvt_prop), Value::Object(real_view_target_val))?;
     }
-    if let Some((cam, cam_vt_prop, slot, pri_slot)) = camera_target_write {
-        let mut vt_val = vm.space.read(cam, PropAddr::scalar(cam_vt_prop))?.clone();
-        if let Value::Struct(s) = &mut vt_val
-            && slot < s.fields.len()
-        {
-            let fields = &mut Rc::make_mut(s).fields;
-            fields[slot] = Value::Object(Some(resolved));
-            if let Some(ps) = pri_slot
-                && ps < fields.len()
-            {
-                fields[ps] = Value::Object(real_view_target_val);
-            }
-            vm.space.write(cam, PropAddr::scalar(cam_vt_prop), vt_val)?;
-        }
+    if let Some((cam, cam_vt_prop, vt_val)) = camera_target_write {
+        vm.space.write(cam, PropAddr::scalar(cam_vt_prop), vt_val)?;
     }
 
     Ok(resolved)
@@ -446,6 +470,7 @@ pub fn camera_set_view_target(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
             .then_some(*pri)
     });
     let cam_write = if let Some(cam_vt_prop) = c.vm.space.prop(cam_class, "ViewTarget")
+        && !c.vm.defs.is_skipped_or_inherited(&c.vm.space, cam, cam_vt_prop)
         && let Some(decl) = c.vm.space.classes.decl(cam_vt_prop)
         && decl.array_dim == 1
         && let PropKind::Struct(vt_struct) = decl.kind
@@ -462,13 +487,14 @@ pub fn camera_set_view_target(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
             .and_then(|(s, d)| {
                 (d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. })).then_some(s as usize)
             });
-        Some((cam_vt_prop, target_slot as usize, pri_slot))
+        Some((cam_vt_prop, vt_struct, target_slot as usize, pri_slot))
     } else {
         None
     };
-    if let Some((cam_vt_prop, target_slot, pri_slot)) = cam_write {
+    if let Some((cam_vt_prop, vt_struct, target_slot, pri_slot)) = cam_write {
         let mut vt_val = c.vm.space.read(cam, PropAddr::scalar(cam_vt_prop))?.clone();
         if let Value::Struct(s) = &mut vt_val
+            && s.ty == vt_struct
             && target_slot < s.fields.len()
         {
             let fields = &mut Rc::make_mut(s).fields;
