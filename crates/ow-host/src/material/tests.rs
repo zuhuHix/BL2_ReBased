@@ -778,6 +778,101 @@ fn vector_tints_emissive_regular_fallback_and_reference_parity_invariance() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn extract_master_gun_params_reads_compiled_and_shorthand_names() {
+    let mut named = DetMap::new();
+    named.insert("p_masks".into(), "Weap.Test_Masks".into());
+    named.insert("p_pattern".into(), "Weap.Test_Pattern".into());
+
+    // 1. Compiled BL2 parameter names from tools/weapon_paint_model.py.
+    let scalars = vec![
+        ("p_HighlightsIntensity".into(), 1.35),
+        ("p_ShadowsIntensity".into(), 0.85),
+        ("p_ReplacePattern".into(), 0.5),
+        ("p_ReflectColorScale".into(), 0.75),
+        ("p_Wear".into(), 0.6),
+        ("p_SpecularPower".into(), 48.0),
+    ];
+    let vectors = vec![
+        ("p_DColor".into(), [0.15, 0.16, 0.18, 1.0]),
+        ("p_AColorMidtone".into(), [0.8, 0.2, 0.1, 1.0]),
+        ("p_AColorHilight".into(), [1.0, 0.5, 0.3, 1.0]),
+        ("p_AColorShadow".into(), [0.3, 0.05, 0.02, 1.0]),
+        ("p_BColorMidtone".into(), [0.1, 0.6, 0.2, 1.0]),
+        ("p_CColorMidtone".into(), [0.1, 0.2, 0.7, 1.0]),
+        ("p_PatternColor".into(), [0.9, 0.85, 0.2, 1.0]),
+        ("p_PatternChannelScale".into(), [1.0, 0.5, 0.0, 1.0]),
+        ("p_PatternScalePosition".into(), [4.0, 4.0, 0.25, 0.5]),
+        ("p_ReflectColor".into(), [0.7, 0.75, 0.8, 1.0]),
+        ("p_ReflectionChannelScale".into(), [0.9, 0.4, 0.2, 1.0]),
+    ];
+    let p = extract_master_gun_params(
+        Some("Common_Materials.Weapons.Master_Gun"),
+        &named,
+        &scalars,
+        &vectors,
+        [0.0, 0.0, 0.0],
+    )
+    .expect("Master_Gun params extracted");
+    assert!(p.enabled);
+    assert_eq!(p.d_color, [0.15, 0.16, 0.18]);
+    assert_eq!(p.midtone_a, [0.8, 0.2, 0.1]);
+    assert_eq!(p.hilight_a, [1.0, 0.5, 0.3]);
+    assert_eq!(p.shadow_a, [0.3, 0.05, 0.02]);
+    assert_eq!(p.midtone_b, [0.1, 0.6, 0.2]);
+    assert_eq!(p.midtone_c, [0.1, 0.2, 0.7]);
+    assert_eq!(p.highlights_intensity, 1.35);
+    assert_eq!(p.shadows_intensity, 0.85);
+    assert_eq!(p.pattern_color, [0.9, 0.85, 0.2]);
+    assert_eq!(p.pattern_channel_scale, [1.0, 0.5, 0.0]);
+    assert_eq!(p.pattern_scale_offset, [4.0, 4.0, 0.25, 0.5]);
+    assert_eq!(p.replace_pattern, 0.5);
+    assert_eq!(p.reflect_color, [0.7, 0.75, 0.8]);
+    assert_eq!(p.reflect_channel_scale, [0.9, 0.4, 0.2]);
+    assert_eq!(p.reflect_color_scale, 0.75);
+    assert_eq!(p.wear, 0.6);
+    assert_eq!(p.spec_power, 48.0);
+
+    // 2. Shorthand aliases (`p_MidtoneA`, `p_HilightA`, `p_ShadowA`, `p_PatternScale`, `p_SpecPower`) and clamping.
+    let short_scalars = vec![
+        ("p_PatternScale".into(), 3.0),
+        ("p_SpecPower".into(), 500.0), // clamped to 128
+        ("p_Wear".into(), f32::NAN),   // falls back to default 0.35
+    ];
+    let short_vectors = vec![
+        ("p_MidtoneA".into(), [0.4, 0.5, 0.6, 1.0]),
+        ("p_HilightA".into(), [0.8, 0.9, 1.0, 1.0]),
+        ("p_ShadowA".into(), [0.1, 0.15, 0.2, 1.0]),
+    ];
+    let p2 = extract_master_gun_params(
+        None,
+        &DetMap::new(),
+        &short_scalars,
+        &short_vectors,
+        [0.0, 0.2, 0.4],
+    )
+    .expect("shorthand params extracted");
+    assert_eq!(p2.midtone_a, [0.4, 0.5, 0.6]);
+    assert_eq!(p2.hilight_a, [0.8, 0.9, 1.0]);
+    assert_eq!(p2.shadow_a, [0.1, 0.15, 0.2]);
+    assert_eq!(p2.pattern_scale_offset, [3.0, 3.0, 0.0, 0.0]);
+    assert_eq!(p2.spec_power, 128.0);
+    assert_eq!(p2.wear, 0.35);
+    assert_eq!(p2.emissive_color, [0.0, 0.2, 0.4]);
+
+    // 3. Non-Master_Gun material returns None.
+    assert!(
+        extract_master_gun_params(
+            Some("Common_Materials.Environment.Master_World"),
+            &DetMap::new(),
+            &[("p_SpecPower".into(), 16.0)],
+            &[("p_diffmod".into(), [0.8, 0.8, 0.8, 1.0])],
+            [0.0; 3],
+        )
+        .is_none()
+    );
+}
+
 // ------------------------------------------------------------------------------------------ installed driver
 
 /// Sanctuary's materials and lights on the installed game (`OW_BL2_ROOT`): counts by diffuse source, blend mode and

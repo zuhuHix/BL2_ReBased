@@ -1018,7 +1018,8 @@ impl MaterialLibrary {
             c.path = register(&c.path);
         }
 
-        // Collect all non-stub named texture parameters (e.g. `p_Masks`, `p_Pattern`, `p_Diffuse`) for Master_Gun paint.
+        // Collect all non-stub named texture parameters (e.g. `p_Masks`, `p_Pattern`, `p_Diffuse`, `p_Normal`)
+        // for Master_Gun paint and normal-map resolution.
         let mut named_textures: DetMap<String, String> = DetMap::new();
         for tex in &temp_mat.textures {
             if let Some(param) = &tex.parameter
@@ -1030,6 +1031,37 @@ impl MaterialLibrary {
             }
         }
 
+        // Ensure standard normal parameter names (`p_Normal`, `Normal`, `NormalMap`, `Normal_Map`, etc.) appear in
+        // `normal` candidates even if a cooked instance didn't match earlier alias passes.
+        for key in SKINNED_NORMAL_PARAMS {
+            if let Some(path) = named_textures.get(*key)
+                && !is_stub_texture(path)
+                && !normal.iter().any(|c| c.path == *path)
+            {
+                normal.push(DiffuseCandidate {
+                    path: path.clone(),
+                    priority: 95,
+                    stub: false,
+                });
+            }
+        }
+
+        // Decode primary non-stub normal, `p_Masks`, and `p_Pattern`/`p_Camo` textures when present and decodable.
+        let normal_texture = normal
+            .iter()
+            .filter(|c| !c.stub && !is_stub_texture(&c.path))
+            .find_map(|c| decode_texture(defs, scene, self, &c.path).ok());
+        let masks_texture = SKINNED_MASKS_PARAMS
+            .iter()
+            .find_map(|key| named_textures.get(*key))
+            .filter(|p| !is_stub_texture(p))
+            .and_then(|p| decode_texture(defs, scene, self, p).ok());
+        let pattern_texture = SKINNED_PATTERN_PARAMS
+            .iter()
+            .find_map(|key| named_textures.get(*key))
+            .filter(|p| !is_stub_texture(p))
+            .and_then(|p| decode_texture(defs, scene, self, p).ok());
+
         // Keep emissive strictly zeroed unless an actual non-stub emissive texture exists (prevents white blowout).
         let emissive_color = if !emissive.is_empty()
             && info.emissive_color.iter().all(|c| c.is_finite() && *c >= 0.0)
@@ -1039,6 +1071,14 @@ impl MaterialLibrary {
         } else {
             [0.0, 0.0, 0.0]
         };
+
+        let master_gun_params = extract_master_gun_params(
+            info.base.as_deref(),
+            &named_textures,
+            &info.scalars,
+            &info.vectors,
+            emissive_color,
+        );
 
         let alpha_clip = (info.blend == Blend::Masked).then_some(info.opacity_mask_clip.clamp(0.0, 1.0));
         let constant_color = info.diffuse.constant_color();
@@ -1055,8 +1095,320 @@ impl MaterialLibrary {
             named_textures,
             scalars: info.scalars,
             vectors: info.vectors,
+            normal_texture,
+            masks_texture,
+            pattern_texture,
+            master_gun_params,
         }
     }
+}
+
+/// Priority-ordered lowercase parameter names for skinned normal maps (**UNVERIFIED** host approximation).
+const SKINNED_NORMAL_PARAMS: &[&str] = &[
+    "p_normal",
+    "normal",
+    "normalmap",
+    "normal_map",
+    "p_normalmap",
+    "p_nrm",
+    "p_detailnormal",
+];
+
+/// Priority-ordered lowercase parameter names for `Master_Gun` stacked mask textures (**UNVERIFIED**).
+const SKINNED_MASKS_PARAMS: &[&str] = &["p_masks", "masks", "p_mask", "mask_map"];
+
+/// Priority-ordered lowercase parameter names for `Master_Gun` pattern/camo textures (**UNVERIFIED**).
+const SKINNED_PATTERN_PARAMS: &[&str] = &["p_pattern", "p_camo", "p_patterntex", "pattern", "camo"];
+
+/// Clean-room GPU uniform inputs for Borderlands 2 `Master_Gun` weapon shading, extracted from
+/// `MaterialInstanceConstant` chains following our clean-room notes in `tools/weapon_paint_model.py` and
+/// `docs/TOOLING.md`.
+///
+/// **Status: UNVERIFIED** in the running game (AGENTS.md rule 7); every parameter mapping, default, and shading
+/// coefficient is a clean-room host approximation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MasterGunGpuParams {
+    /// Whether live GPU `Master_Gun` paint evaluation is active for this section.
+    pub enabled: bool,
+    /// Base weapon colour (`p_DColor`, linear RGB).
+    pub d_color: [f32; 3],
+    /// Zone A (`p_Masks` lower-half red) midtone, highlight, and shadow linear RGB colours.
+    pub midtone_a: [f32; 3],
+    pub hilight_a: [f32; 3],
+    pub shadow_a: [f32; 3],
+    /// Zone B (`p_Masks` lower-half green) midtone, highlight, and shadow linear RGB colours.
+    pub midtone_b: [f32; 3],
+    pub hilight_b: [f32; 3],
+    pub shadow_b: [f32; 3],
+    /// Zone C (`p_Masks` lower-half blue) midtone, highlight, and shadow linear RGB colours.
+    pub midtone_c: [f32; 3],
+    pub hilight_c: [f32; 3],
+    pub shadow_c: [f32; 3],
+    /// Upper-half red highlight map scalar (`p_HighlightsIntensity`).
+    pub highlights_intensity: f32,
+    /// Upper-half green shadow map scalar (`p_ShadowsIntensity`).
+    pub shadows_intensity: f32,
+    /// Pattern/camo tint (`p_PatternColor`, linear RGB).
+    pub pattern_color: [f32; 3],
+    /// Per-zone squared mask weights for the pattern layer (`p_PatternChannelScale`).
+    pub pattern_channel_scale: [f32; 3],
+    /// Pattern UV `[scale_u, scale_v, offset_u, offset_v]` (`p_PatternScalePosition` / `p_PatternUV` / `p_PatternScale`).
+    pub pattern_scale_offset: [f32; 4],
+    /// `0.0` multiplies paint by pattern; `1.0` replaces paint with pattern (`p_ReplacePattern`).
+    pub replace_pattern: f32,
+    /// Metallic/specular reflection tint (`p_ReflectColor`, linear RGB).
+    pub reflect_color: [f32; 3],
+    /// Per-zone reflection weights (`p_ReflectionChannelScale`).
+    pub reflect_channel_scale: [f32; 3],
+    /// `0.0` additive reflection tint, `1.0` colour-tinted metallic reflection (`p_ReflectColorScale`).
+    pub reflect_color_scale: f32,
+    /// Edge-wear metallic boost (`p_Wear`, `UNVERIFIED` clean-room approximation).
+    pub wear: f32,
+    /// Blinn-Phong specular exponent (`p_SpecPower` / `p_SpecularPower`, `UNVERIFIED`).
+    pub spec_power: f32,
+    /// `p_Diffuse` detail atlas channel (`0` = R, `1` = G, `2` = B, `3` = luminance / full RGB).
+    pub detail_channel: u32,
+    /// Compiled `Master_Gun` albedo scale (`0.4` in `tools/weapon_paint_model.py`, default `0.45`; `UNVERIFIED`).
+    pub diffuse_scale: f32,
+    /// Optional linear RGB emissive colour if an emissive source is present (zeroed by default).
+    pub emissive_color: [f32; 3],
+}
+
+impl Default for MasterGunGpuParams {
+    fn default() -> Self {
+        let base = [0.22, 0.24, 0.27];
+        Self {
+            enabled: false,
+            d_color: base,
+            midtone_a: base,
+            hilight_a: base,
+            shadow_a: base,
+            midtone_b: base,
+            hilight_b: base,
+            shadow_b: base,
+            midtone_c: base,
+            hilight_c: base,
+            shadow_c: base,
+            highlights_intensity: 1.0,
+            shadows_intensity: 1.0,
+            pattern_color: [1.0, 1.0, 1.0],
+            pattern_channel_scale: [0.0, 0.0, 0.0],
+            pattern_scale_offset: [1.0, 1.0, 0.0, 0.0],
+            replace_pattern: 0.0,
+            reflect_color: [0.35, 0.38, 0.42],
+            reflect_channel_scale: [0.6, 0.6, 0.6],
+            reflect_color_scale: 0.5,
+            wear: 0.35,
+            spec_power: 24.0,
+            detail_channel: 3,
+            diffuse_scale: 0.45,
+            emissive_color: [0.0, 0.0, 0.0],
+        }
+    }
+}
+
+impl MasterGunGpuParams {
+    /// Returns a copy with all floats finite and clamped to safe GPU shading ranges.
+    pub fn sanitized(self) -> Self {
+        let clean_rgb = |c: [f32; 3], fallback: [f32; 3]| -> [f32; 3] {
+            if c.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                [c[0].min(8.0), c[1].min(8.0), c[2].min(8.0)]
+            } else {
+                fallback
+            }
+        };
+        let clean_f = |v: f32, lo: f32, hi: f32, fallback: f32| -> f32 {
+            if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+        };
+        let d_color = clean_rgb(self.d_color, [0.22, 0.24, 0.27]);
+        let midtone_a = clean_rgb(self.midtone_a, d_color);
+        let midtone_b = clean_rgb(self.midtone_b, d_color);
+        let midtone_c = clean_rgb(self.midtone_c, d_color);
+        let pat_uv = if self.pattern_scale_offset.iter().all(|v| v.is_finite()) {
+            [
+                self.pattern_scale_offset[0].clamp(-64.0, 64.0),
+                self.pattern_scale_offset[1].clamp(-64.0, 64.0),
+                self.pattern_scale_offset[2].clamp(-64.0, 64.0),
+                self.pattern_scale_offset[3].clamp(-64.0, 64.0),
+            ]
+        } else {
+            [1.0, 1.0, 0.0, 0.0]
+        };
+        Self {
+            enabled: self.enabled,
+            d_color,
+            midtone_a,
+            hilight_a: clean_rgb(self.hilight_a, midtone_a),
+            shadow_a: clean_rgb(self.shadow_a, midtone_a),
+            midtone_b,
+            hilight_b: clean_rgb(self.hilight_b, midtone_b),
+            shadow_b: clean_rgb(self.shadow_b, midtone_b),
+            midtone_c,
+            hilight_c: clean_rgb(self.hilight_c, midtone_c),
+            shadow_c: clean_rgb(self.shadow_c, midtone_c),
+            highlights_intensity: clean_f(self.highlights_intensity, 0.0, 4.0, 1.0),
+            shadows_intensity: clean_f(self.shadows_intensity, 0.0, 4.0, 1.0),
+            pattern_color: clean_rgb(self.pattern_color, [1.0, 1.0, 1.0]),
+            pattern_channel_scale: clean_rgb(self.pattern_channel_scale, [0.0, 0.0, 0.0]),
+            pattern_scale_offset: pat_uv,
+            replace_pattern: clean_f(self.replace_pattern, 0.0, 1.0, 0.0),
+            reflect_color: clean_rgb(self.reflect_color, [0.35, 0.38, 0.42]),
+            reflect_channel_scale: clean_rgb(self.reflect_channel_scale, [0.6, 0.6, 0.6]),
+            reflect_color_scale: clean_f(self.reflect_color_scale, 0.0, 1.0, 0.5),
+            wear: clean_f(self.wear, 0.0, 2.0, 0.35),
+            spec_power: clean_f(self.spec_power, 2.0, 128.0, 24.0),
+            detail_channel: self.detail_channel.min(3),
+            diffuse_scale: clean_f(self.diffuse_scale, 0.05, 2.0, 0.45),
+            emissive_color: clean_rgb(self.emissive_color, [0.0, 0.0, 0.0]),
+        }
+    }
+}
+
+/// Extracts [`MasterGunGpuParams`] from a resolved material chain's base path, named textures, scalars, and vectors.
+///
+/// Accepts both the compiled BL2 parameter names from `tools/weapon_paint_model.py` (`p_AColorMidtone`,
+/// `p_PatternScalePosition`, etc.) and common shorthand aliases (`p_MidtoneA`, `p_PatternScale`, `p_PatternUV`,
+/// `p_Wear`, `p_SpecPower`, `p_SpecularPower`). Returns `None` when the chain shows no `Master_Gun` indicators.
+///
+/// **Status: UNVERIFIED** clean-room extraction (AGENTS.md rule 7).
+pub fn extract_master_gun_params(
+    base: Option<&str>,
+    named_textures: &DetMap<String, String>,
+    scalars: &[(String, f32)],
+    vectors: &[(String, [f32; 4])],
+    emissive_color: [f32; 3],
+) -> Option<MasterGunGpuParams> {
+    let find_scalar = |names: &[&str]| -> Option<f32> {
+        for &name in names {
+            if let Some(&(_, v)) = scalars
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                && v.is_finite()
+            {
+                return Some(v);
+            }
+        }
+        None
+    };
+    let find_vec4 = |names: &[&str]| -> Option<[f32; 4]> {
+        for &name in names {
+            if let Some(&(_, v)) = vectors
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                && v.iter().all(|c| c.is_finite())
+            {
+                return Some(v);
+            }
+        }
+        None
+    };
+    let find_rgb = |names: &[&str], default: [f32; 3]| -> [f32; 3] {
+        find_vec4(names)
+            .and_then(valid_rgb)
+            .unwrap_or(default)
+    };
+
+    let has_base = base.is_some_and(|b| b.to_ascii_lowercase().contains("master_gun"));
+    let has_masks = SKINNED_MASKS_PARAMS
+        .iter()
+        .any(|k| named_textures.contains_key(*k));
+    let has_pattern = SKINNED_PATTERN_PARAMS
+        .iter()
+        .any(|k| named_textures.contains_key(*k));
+    let has_paint_vec = find_vec4(&[
+        "p_dcolor",
+        "p_acolormidtone",
+        "p_midtonea",
+        "p_bcolormidtone",
+        "p_midtoneb",
+        "p_ccolormidtone",
+        "p_midtonec",
+    ])
+    .is_some();
+
+    if !(has_base || has_masks || has_paint_vec) {
+        return None;
+    }
+
+    let d_color = find_rgb(&["p_dcolor"], [0.22, 0.24, 0.27]);
+
+    let midtone_a = find_rgb(&["p_acolormidtone", "p_midtonea"], d_color);
+    let hilight_a = find_rgb(&["p_acolorhilight", "p_hilighta", "p_highlighta"], midtone_a);
+    let shadow_a = find_rgb(&["p_acolorshadow", "p_shadowa"], midtone_a);
+
+    let midtone_b = find_rgb(&["p_bcolormidtone", "p_midtoneb"], d_color);
+    let hilight_b = find_rgb(&["p_bcolorhilight", "p_hilightb", "p_highlightb"], midtone_b);
+    let shadow_b = find_rgb(&["p_bcolorshadow", "p_shadowb"], midtone_b);
+
+    let midtone_c = find_rgb(&["p_ccolormidtone", "p_midtonec"], d_color);
+    let hilight_c = find_rgb(&["p_ccolorhilight", "p_hilightc", "p_highlightc"], midtone_c);
+    let shadow_c = find_rgb(&["p_ccolorshadow", "p_shadowc"], midtone_c);
+
+    let highlights_intensity =
+        find_scalar(&["p_highlightsintensity", "p_highlightintensity"]).unwrap_or(1.0);
+    let shadows_intensity =
+        find_scalar(&["p_shadowsintensity", "p_shadowintensity"]).unwrap_or(1.0);
+
+    let pattern_color = find_rgb(&["p_patterncolor"], [1.0, 1.0, 1.0]);
+    let default_pat_scale = if has_pattern {
+        [0.7, 0.7, 0.7]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    let pattern_channel_scale =
+        find_rgb(&["p_patternchannelscale", "p_patternchannel"], default_pat_scale);
+    let pattern_scale_offset =
+        if let Some(v) = find_vec4(&["p_patternscaleposition", "p_patternuv", "p_patternscale"]) {
+            let sx = if v[0].abs() > 1e-4 { v[0] } else { 1.0 };
+            let sy = if v[1].abs() > 1e-4 { v[1] } else { 1.0 };
+            [sx, sy, v[2], v[3]]
+        } else if let Some(s) = find_scalar(&["p_patternscale", "p_patternuv"]) {
+            let s = if s.abs() > 1e-4 { s } else { 1.0 };
+            [s, s, 0.0, 0.0]
+        } else {
+            [1.0, 1.0, 0.0, 0.0]
+        };
+    let replace_pattern = find_scalar(&["p_replacepattern"]).unwrap_or(0.0);
+
+    let reflect_color = find_rgb(&["p_reflectcolor"], [0.35, 0.38, 0.42]);
+    let reflect_channel_scale =
+        find_rgb(&["p_reflectionchannelscale", "p_reflectchannelscale"], [0.6, 0.6, 0.6]);
+    let reflect_color_scale = find_scalar(&["p_reflectcolorscale"]).unwrap_or(0.5);
+
+    let wear = find_scalar(&["p_wear", "p_edgewear", "p_wearamount"]).unwrap_or(0.35);
+    let spec_power =
+        find_scalar(&["p_specpower", "p_specularpower", "p_gloss"]).unwrap_or(24.0);
+
+    Some(
+        MasterGunGpuParams {
+            enabled: true,
+            d_color,
+            midtone_a,
+            hilight_a,
+            shadow_a,
+            midtone_b,
+            hilight_b,
+            shadow_b,
+            midtone_c,
+            hilight_c,
+            shadow_c,
+            highlights_intensity,
+            shadows_intensity,
+            pattern_color,
+            pattern_channel_scale,
+            pattern_scale_offset,
+            replace_pattern,
+            reflect_color,
+            reflect_channel_scale,
+            reflect_color_scale,
+            wear,
+            spec_power,
+            detail_channel: 3,
+            diffuse_scale: 0.45,
+            emissive_color,
+        }
+        .sanitized(),
+    )
 }
 
 /// Resolved texture candidates, parameters, and safe shading values for a skinned character or weapon material
@@ -1076,6 +1428,14 @@ pub struct SkinnedMaterialResolved {
     pub named_textures: DetMap<String, String>,
     pub scalars: Vec<(String, f32)>,
     pub vectors: Vec<(String, [f32; 4])>,
+    /// Decoded tangent-space normal map (`p_Normal`, `Normal`, `NormalMap`, `Normal_Map`, or cooked `_Nrm`).
+    pub normal_texture: Option<ow_assets::texture::TextureAsset>,
+    /// Decoded `Master_Gun` stacked light/zone mask texture (`p_Masks`).
+    pub masks_texture: Option<ow_assets::texture::TextureAsset>,
+    /// Decoded `Master_Gun` pattern/camo texture (`p_Pattern`, `p_Camo`).
+    pub pattern_texture: Option<ow_assets::texture::TextureAsset>,
+    /// Extracted GPU `Master_Gun` paint/wear/specular parameters (`UNVERIFIED`).
+    pub master_gun_params: Option<MasterGunGpuParams>,
 }
 
 impl SkinnedMaterialResolved {
