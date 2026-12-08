@@ -1668,3 +1668,120 @@ fn u4_play_loadout_drives_crosshair_bloom_and_windowed_ui_bl2_hud_state() {
     assert!(layer.has_active_movies());
     assert!(!layer.is_bl2_hud_ready(), "not ready before GPU attach + movie boot");
 }
+
+#[test]
+fn gameplay_world_binds_blink_and_leviathan_gate_in_off_and_populates_initial_hud_health() {
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::script::{FunctionSpec, Param, ScriptToy};
+
+    let (mut world, ids) = build_synthetic_world(ParityMode::Off);
+    let _wi = alloc_world_info(&mut world, &ids);
+    let ctrl = alloc_actor(&mut world, ids.controller_cls, "PC_0", [0.0, 0.0, 90.0], rot_zero(), &ids);
+    let pawn = alloc_actor(&mut world, ids.player_pawn_cls, "Maya_0", [0.0, 0.0, 90.0], rot_zero(), &ids);
+    let mgr = alloc_actor(&mut world, ids.pool_mgr_cls, "RPM_0", [0.0, 0.0, 90.0], rot_zero(), &ids);
+    write_prop(&mut world, ctrl, "Pawn", Value::Object(Some(pawn)));
+    write_prop(&mut world, ctrl, "ResourcePoolManager", Value::Object(Some(mgr)));
+    write_prop(&mut world, pawn, "Controller", Value::Object(Some(ctrl)));
+    attach_pool(&mut world, mgr, 0, 1, pawn, "HealthPool", ids.health_pool_cls, 90.4, 90.4, &ids);
+
+    let gw = GameplayWorld::new(
+        world,
+        flat_arena(),
+        NavMap::new(Vec::new()),
+        Gun::new(Ok(WeaponStats::new(10.0, 0.1, Some(1.0), Some(1000.0)))),
+        true,
+    )
+    .expect("GameplayWorld::new in Off")
+    .with_player_handles(Some(ctrl), Some(pawn));
+
+    // 1. Both presentation/offline-telemetry natives are bound in Off.
+    assert!(gw.world().vm.is_bound_in("Engine", "SkeletalMeshComponent.Blink(float,float)"));
+    assert!(gw.world().vm.is_bound_in("WillowGame", "WillowLeviathanService.IsLeviathanEnabled()"));
+
+    // 2. Live player pawn health/shield is populated on frame 0 (`initial_hud()`), before step 1.
+    let init_hud = gw.initial_hud();
+    assert_eq!(init_hud.health, Some(90.4));
+    assert_eq!(init_hud.max_health, Some(90.4));
+    assert_eq!(init_hud.shield, None);
+
+    // 3. Direct invocation of Blink and IsLeviathanEnabled through synthetic packages.
+    let mut engine = ScriptToy::with_imports(&["Class", "Function", "FloatProperty", "BoolProperty"]);
+    let obj = engine.class("Object", 0);
+    let _actor = engine.class("Actor", obj);
+    let skel = engine.class("SkeletalMeshComponent", obj);
+    const FUNC_NATIVE: u32 = 0x0400;
+    engine.function(
+        skel,
+        "Blink",
+        &[Param::new("Float", "CloseTime"), Param::new("Float", "OpenTime")],
+        None,
+        &[],
+        &FunctionSpec::new(FUNC_NATIVE, "Blink"),
+        |_| None,
+    );
+    let mut willow = ScriptToy::with_imports(&["Class", "Function", "BoolProperty"]);
+    let w_obj = willow.class("Object", 0);
+    let lev = willow.class("WillowLeviathanService", w_obj);
+    willow.function(
+        lev,
+        "IsLeviathanEnabled",
+        &[],
+        Some(("Bool", 0)),
+        &[],
+        &FunctionSpec::new(FUNC_NATIVE, "IsLeviathanEnabled"),
+        |_| None,
+    );
+
+    let dir = std::env::temp_dir().join(format!("ow-host-p1-live-tick-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let eng_bytes = engine.build();
+    let wil_bytes = willow.build();
+    let files = [
+        ("Engine.upk", eng_bytes.as_slice()),
+        ("WillowGame.upk", wil_bytes.as_slice()),
+    ];
+    let defs = DefStore::from_synthetic(&dir, &files, IdentityPolicy::FirstInScanOrder, ParityMode::Off).unwrap();
+    let sys = Rc::new(AttributeSystem::standard().unwrap());
+    let vm = Vm::new(ObjectSpace::new(), defs, sys, ParityMode::Off);
+    let w2 = World::new(vm, default_balance(), &[]).unwrap();
+    let mut gw2 = GameplayWorld::new(
+        w2,
+        flat_arena(),
+        NavMap::new(Vec::new()),
+        Gun::new(Ok(WeaponStats::new(10.0, 0.1, Some(1.0), Some(1000.0)))),
+        true,
+    )
+    .unwrap();
+
+    let skel_cls = gw2.world_mut().vm.find_class("Engine.SkeletalMeshComponent").unwrap();
+    let skel_obj = gw2.world_mut().vm.space.alloc(skel_cls, "Skel_0", None, Origin::Runtime).unwrap();
+    let blink_fn = gw2.world_mut().vm.find_function("Engine.SkeletalMeshComponent.Blink").unwrap();
+    let res = gw2
+        .world_mut()
+        .vm
+        .call(blink_fn, Some(skel_obj), vec![Value::Float(0.125), Value::Float(0.083)])
+        .unwrap();
+    assert_eq!(res.ret, Value::None);
+
+    // Non-finite Blink arg refuses cleanly as Script error.
+    let bad_err = gw2
+        .world_mut()
+        .vm
+        .call(blink_fn, Some(skel_obj), vec![Value::Float(f32::NAN), Value::Float(0.083)])
+        .unwrap_err();
+    assert!(matches!(bad_err, VmError::Script { .. }), "{bad_err:?}");
+
+    // IsLeviathanEnabled returns false in offline host.
+    let lev_cls = gw2.world_mut().vm.find_class("WillowGame.WillowLeviathanService").unwrap();
+    let lev_obj = gw2.world_mut().vm.space.alloc(lev_cls, "Lev_0", None, Origin::Runtime).unwrap();
+    let lev_fn = gw2
+        .world_mut()
+        .vm
+        .find_function("WillowGame.WillowLeviathanService.IsLeviathanEnabled")
+        .unwrap();
+    let lev_res = gw2.world_mut().vm.call(lev_fn, Some(lev_obj), Vec::new()).unwrap();
+    assert_eq!(lev_res.ret, Value::Bool(false));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

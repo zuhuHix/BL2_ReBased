@@ -237,6 +237,10 @@ impl GameplayWorld {
             startup_diagnostics.push(vm_stop(0, "ui_service_install", &e));
         }
 
+        if let Err(e) = register_gameplay_presentation_natives(&mut world.vm) {
+            startup_diagnostics.push(vm_stop(0, "presentation_natives", &e));
+        }
+
         let interact = HostInteract::new(Rc::clone(&collision));
         let down = DownController::default();
         let ui = HeadlessUiHost::new();
@@ -656,18 +660,25 @@ impl GameplayWorld {
 
     fn build_hud_snapshot(&self, target_prompt: Option<String>) -> HudSnapshot {
         let ds = self.down.state();
+        let initial_obs = if ds.health.is_none() {
+            let (_, pawn) = self.resolve_player_handles();
+            pawn.and_then(|p| self.down.observe(&self.world, p).ok())
+        } else {
+            None
+        };
+        let vitals = initial_obs.as_ref().unwrap_or(ds);
         let ammo = self.gun.ammo();
         HudSnapshot {
-            health: ds.health,
-            max_health: ds.max_health,
-            shield: ds.shield,
-            max_shield: ds.max_shield,
+            health: vitals.health,
+            max_health: vitals.max_health,
+            shield: vitals.shield,
+            max_shield: vitals.max_shield,
             ammo_in_clip: ammo.map(|a| a.in_clip),
             ammo_clip_size: ammo.map(|a| a.clip_size),
             ammo_total: ammo.and_then(|a| a.total_ammo),
             reloading: self.gun.is_reloading(),
-            down_phase: ds.phase,
-            bleedout_remaining: ds.bleedout_remaining(),
+            down_phase: vitals.phase,
+            bleedout_remaining: vitals.bleedout_remaining(),
             target_prompt,
             interact_status: self.last_interact_status.clone(),
             mission_status: self.last_mission_status.clone(),
@@ -1459,6 +1470,84 @@ pub fn build_installed_gameplay(
 }
 
 // ------------------------------------------------------------------------------------------------------ VM helpers
+
+/// Registers host-level `ParityMode::Off` presentation-only and offline-telemetry natives required by live map actor
+/// timers:
+/// - `Engine.SkeletalMeshComponent.Blink(float,float)`: eyelid blink animation presentation no-op (`WillowPawn.TryBlink`,
+///   read from `WillowGame.upk`).
+/// - `WillowGame.WillowLeviathanService.IsLeviathanEnabled()`: offline single-player telemetry gate returning `false`
+///   (matches `WillowLeviathanService.NewPlaySession(object)` in `crate::world`).
+///
+/// Keep-existing: never overrides an already-bound handler. Refuses `ParityMode::Reference` write-free.
+/// **UNVERIFIED** in the running game.
+fn register_gameplay_presentation_natives(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(NotYet::not_read(
+            "register_gameplay_presentation_natives requires ParityMode::Off (Reference unchanged)",
+            RECORD,
+        )
+        .into());
+    }
+    if !vm.is_bound_in("Engine", "SkeletalMeshComponent.Blink(float,float)") {
+        vm.register_native_in(
+            "Engine",
+            "SkeletalMeshComponent.Blink(float,float)",
+            Rc::new(|c| {
+                if c.vm.parity != ParityMode::Off {
+                    return Err(NotYet::not_ported(
+                        "SkeletalMeshComponent.Blink under ParityMode::Reference",
+                        RECORD,
+                    )
+                    .into());
+                }
+                let me = c.this.ok_or_else(|| {
+                    bad_sync("SkeletalMeshComponent.Blink", "called without a SkeletalMeshComponent receiver")
+                })?;
+                if c.vm.space.heap.get(me)?.destroyed {
+                    return Err(bad_sync(
+                        "SkeletalMeshComponent.Blink",
+                        "receiver SkeletalMeshComponent is destroyed",
+                    ));
+                }
+                for idx in 0..c.arg_count() {
+                    match c.arg(idx)? {
+                        Value::Float(f) if f.is_finite() => {}
+                        Value::Float(f) => {
+                            return Err(bad_sync(
+                                "SkeletalMeshComponent.Blink",
+                                format!("arg {idx} is not finite ({f})"),
+                            ));
+                        }
+                        other => {
+                            return Err(bad_sync(
+                                "SkeletalMeshComponent.Blink",
+                                format!("arg {idx} holds {}, expected float", other.kind_name()),
+                            ));
+                        }
+                    }
+                }
+                Ok(Value::None)
+            }),
+        )?;
+    }
+    if !vm.is_bound_in("WillowGame", "WillowLeviathanService.IsLeviathanEnabled()") {
+        vm.register_native_in(
+            "WillowGame",
+            "WillowLeviathanService.IsLeviathanEnabled()",
+            Rc::new(|c| {
+                if c.vm.parity != ParityMode::Off {
+                    return Err(NotYet::not_ported(
+                        "WillowLeviathanService.IsLeviathanEnabled under ParityMode::Reference",
+                        RECORD,
+                    )
+                    .into());
+                }
+                Ok(Value::Bool(false))
+            }),
+        )?;
+    }
+    Ok(())
+}
 
 fn vm_stop(step: u64, subsystem: &str, err: &VmError) -> GameplayStop {
     let msg = err.to_string();

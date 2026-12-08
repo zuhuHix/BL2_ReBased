@@ -46,10 +46,16 @@
 //!   advancing `Position`, applying `InterpTrackMove` poses to their bound group actors, and recording
 //!   `InterpTrackEvent` / `Completed` / `Reversed` outputs. (UNVERIFIED: intermediate Kismet ops such as `SeqAct_Delay`
 //!   or `SeqCond_*` between the load event and the Matinee op are not evaluated yet.)
-//! - **Unread features stay `NotYet`:** `InterpGroupDirector`, any active track class other than `InterpTrackMove` and
-//!   `InterpTrackEvent` (`InterpTrackAkEvent`, `InterpTrackToggle`, `InterpTrackVisibility`, `InterpTrackAnimControl`,
-//!   `InterpTrackFloatProp`, etc.), quaternion interpolation, sub-tracks, lookup keys, `IMR_LookAtGroup`, `bIsSkipped`,
-//!   `bInterpForPathBuilding`, negative `PlayRate`, and refreshing `Attached` actors on a Matinee-moved actor.
+//! - **Unread features stay `NotYet`:** `InterpGroupDirector`, any active track class other than the implemented
+//!   gameplay/presentation tracks, sub-tracks, lookup keys, `IMR_LookAtGroup`, `bIsSkipped`,
+//!   `bInterpForPathBuilding`, and negative `PlayRate`.
+//! - **Attached actor propagation (`ParityMode::Off`, UNVERIFIED in game):** when a Matinee-moved actor has live
+//!   resident actors in `Actor.Attached` (excluding `bDeleteMe` and skeletal `BaseSkelComponent != None` attachments),
+//!   `ParityMode::Off` validates all attached targets in a write-free preflight and propagates the base's new pose via
+//!   rigid transform composition (`RelativeLocation` / `RelativeRotation`, honoring `bIgnoreBaseRotation`) in
+//!   deterministic `Attached` array index order (cycle-safe via `DetSet`). Destroyed, `bDeleteMe`, and unloaded
+//!   attached handles are skipped safely without lazy loads; `ParityMode::Reference` keeps its strict
+//!   `NotYet::not_read` refusal.
 //! - **Write-free preflight:** op/data/group/track/actor validation runs before any actor pose or op state write; any
 //!   refusal after a lazy load or heap write carries `after_partial_writes` via `WriteMark`.
 //!
@@ -1056,10 +1062,10 @@ fn instantiate_track(
         let parsed = track::read_move(&vm.space, t)?;
         let inst = match actor {
             Some(a) if !vm.space.heap.get(a)?.destroyed => {
-                check_no_attached_actors(&vm.space, a)?;
                 let (loc, rot) = transform(&vm.space, a).map_err(|why| {
                     NotYet::not_read(format!("Matinee group actor transform unreadable: {why}"), KISMET_RECORD)
                 })?;
+                let _ = plan_attached_updates(vm, a, loc, rot)?;
                 let base = read_base_transform(&vm.space, a)?;
                 parsed.init_inst(start_position, loc, rot, base)?
             }
@@ -1505,13 +1511,19 @@ fn update_interp(
             match &mut bound.inst {
                 TrackInst::Move(move_inst) => {
                     let Some(actor) = actor else { continue };
-                    check_no_attached_actors(&vm.space, actor)?;
                     let (_, current_rot) = transform(&vm.space, actor).map_err(|why| {
                         NotYet::not_read(format!("Matinee actor transform unreadable: {why}"), KISMET_RECORD)
                     })?;
                     let base = read_base_transform(&vm.space, actor)?;
                     let (new_loc, new_rot) = move_inst.eval_pose(clamped, current_rot, base)?;
+                    let effective_rot = if move_inst.track.rot_mode == track::RotMode::Ignore {
+                        current_rot
+                    } else {
+                        new_rot
+                    };
+                    let attached_updates = plan_attached_updates(vm, actor, new_loc, effective_rot)?;
                     write_actor_pose(&mut vm.space, actor, new_loc, new_rot, move_inst.track.rot_mode)?;
+                    apply_attached_updates(&mut vm.space, &attached_updates)?;
                 }
                 TrackInst::Event(event_inst) => {
                     let fired = event_inst.eval_step(clamped, length, state.reverse, state.playing, jump);
@@ -1831,7 +1843,7 @@ fn group_update_order(space: &ObjectSpace, groups: &[GroupInst]) -> Vec<usize> {
 }
 
 /// Refuses when `actor` declares an `Attached` array containing any live non-null actor (`NATIVE_KISMET_MATINEE.md`,
-/// "Not read yet": "attached-actor update details").
+/// "Not read yet": "attached-actor update details"). Preserved verbatim for `ParityMode::Reference`.
 fn check_no_attached_actors(space: &ObjectSpace, actor: ObjRef) -> Result<(), VmError> {
     let Some((val, decl)) = scalar_prop_opt(space, actor, "Attached")
         .map_err(|e| NotYet::not_read(format!("Actor.Attached: {e}"), KISMET_RECORD))?
@@ -1857,45 +1869,41 @@ fn check_no_attached_actors(space: &ObjectSpace, actor: ObjRef) -> Result<(), Vm
     Ok(())
 }
 
-/// Reads `actor.Base`'s rigid transform when `Base` is set and live (`None` when unset).
-fn read_base_transform(space: &ObjectSpace, actor: ObjRef) -> Result<Option<track::RigidTransform>, VmError> {
-    let Some((val, decl)) = scalar_prop_opt(space, actor, "Base")
-        .map_err(|e| NotYet::not_read(format!("Actor.Base: {e}"), KISMET_RECORD))?
-    else {
-        return Ok(None);
-    };
-    if !matches!(decl.kind, PropKind::Object { .. }) {
-        return Err(NotYet::not_read("Actor.Base is not an object property", KISMET_RECORD).into());
-    }
-    let &Value::Object(Some(base)) = val else {
-        return Ok(None);
-    };
-    if space.heap.get(base)?.destroyed {
-        return Ok(None);
-    }
-    let (loc, rot) = transform(space, base)
-        .map_err(|why| NotYet::not_read(format!("Matinee actor Base transform unreadable: {why}"), KISMET_RECORD))?;
-    let tf = track::RigidTransform::from_pose(loc, rot)
-        .map_err(|why| NotYet::not_read(format!("Matinee actor Base transform: {why}"), KISMET_RECORD))?;
-    Ok(Some(tf))
-}
-
-/// Writes `location` and (unless `RotMode::Ignore`) `rotation` to `actor` in `space`.
-fn write_actor_pose(
-    space: &mut ObjectSpace,
+/// One preflighted rigid-transform pose update for an actor attached to a Matinee-moved base (`ParityMode::Off`,
+/// UNVERIFIED in game).
+struct AttachedPoseUpdate {
     actor: ObjRef,
-    location: [f32; 3],
-    rotation: Rotator,
-    rot_mode: track::RotMode,
-) -> Result<(), VmError> {
-    write_vector_prop(space, actor, "Location", location)?;
-    if rot_mode != track::RotMode::Ignore {
-        write_rotator_prop(space, actor, "Rotation", rotation)?;
-    }
-    Ok(())
+    loc_prop: PropId,
+    loc_val: Value,
+    rot_prop: PropId,
+    rot_val: Value,
 }
 
-fn write_vector_prop(space: &mut ObjectSpace, actor: ObjRef, name: &str, v: [f32; 3]) -> Result<(), VmError> {
+fn is_resident_attached(vm: &Vm, o: ObjRef) -> bool {
+    let Ok(obj) = vm.space.heap.get(o) else {
+        return false;
+    };
+    if obj.destroyed {
+        return false;
+    }
+    if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) {
+        return false;
+    }
+    let short = !matches!(obj.origin, ow_object::heap::Origin::Runtime)
+        && vm
+            .space
+            .classes
+            .get_layout(obj.class)
+            .is_none_or(|l| !l.is_defined() || obj.slots.len() < l.slot_count() as usize);
+    !short
+}
+
+fn build_vector_prop_write(
+    space: &ObjectSpace,
+    actor: ObjRef,
+    name: &str,
+    v: [f32; 3],
+) -> Result<(PropId, Value), VmError> {
     let class = space.heap.get(actor)?.class;
     let prop = space.prop(class, name).ok_or_else(|| VmError::Script {
         function: "MatineeRuntime::write_actor_pose".into(),
@@ -1931,11 +1939,15 @@ fn write_vector_prop(space: &mut ObjectSpace, actor: ObjRef, name: &str, v: [f32
         *slot = Value::Float(val);
     }
     let ty = s.ty;
-    space.write(actor, PropAddr::scalar(prop), Value::Struct(Rc::new(StructValue { ty, fields })))?;
-    Ok(())
+    Ok((prop, Value::Struct(Rc::new(StructValue { ty, fields }))))
 }
 
-fn write_rotator_prop(space: &mut ObjectSpace, actor: ObjRef, name: &str, r: Rotator) -> Result<(), VmError> {
+fn build_rotator_prop_write(
+    space: &ObjectSpace,
+    actor: ObjRef,
+    name: &str,
+    r: Rotator,
+) -> Result<(PropId, Value), VmError> {
     let class = space.heap.get(actor)?.class;
     let prop = space.prop(class, name).ok_or_else(|| VmError::Script {
         function: "MatineeRuntime::write_actor_pose".into(),
@@ -1971,7 +1983,202 @@ fn write_rotator_prop(space: &mut ObjectSpace, actor: ObjRef, name: &str, r: Rot
         *slot = Value::Int(val);
     }
     let ty = s.ty;
-    space.write(actor, PropAddr::scalar(prop), Value::Struct(Rc::new(StructValue { ty, fields })))?;
+    Ok((prop, Value::Struct(Rc::new(StructValue { ty, fields }))))
+}
+
+/// Write-free, load-free preflight and planning for propagating a Matinee-moved actor's pose to its `Actor.Attached`
+/// hierarchy (`ParityMode::Off` only; **UNVERIFIED** in the running game, clean-room rule from
+/// `NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` §2-§3 and `NATIVE_KISMET_MATINEE.md`).
+///
+/// - In `ParityMode::Reference`, delegates directly to [`check_no_attached_actors`] (`NotYet::not_read`).
+/// - In `ParityMode::Off`, walks `Attached` in deterministic array index order (cycle-safe via `DetSet`), skips
+///   destroyed, `bDeleteMe`, unloaded/failed/short-slot handles, and skeletal bone/socket attachments
+///   (`BaseSkelComponent != None`), and computes rigid base-relative updates from `RelativeLocation` and
+///   `RelativeRotation` (honoring `bIgnoreBaseRotation`). Every write is dry-run with `check_write_in` before any
+///   mutation occurs.
+fn plan_attached_updates(
+    vm: &Vm,
+    root: ObjRef,
+    root_loc: [f32; 3],
+    root_rot: Rotator,
+) -> Result<Vec<AttachedPoseUpdate>, VmError> {
+    if vm.parity != ParityMode::Off {
+        check_no_attached_actors(&vm.space, root)?;
+        return Ok(Vec::new());
+    }
+    let parent_tf = track::RigidTransform::from_pose(root_loc, root_rot)
+        .map_err(|why| NotYet::not_read(format!("Actor.Attached base transform invalid: {why}"), KISMET_RECORD))?;
+    let mut visited = DetSet::new();
+    visited.insert(root);
+    let mut updates = Vec::new();
+    collect_attached_updates(vm, root, parent_tf, &mut visited, &mut updates)?;
+    Ok(updates)
+}
+
+fn collect_attached_updates(
+    vm: &Vm,
+    parent: ObjRef,
+    parent_tf: track::RigidTransform,
+    visited: &mut DetSet<ObjRef>,
+    out: &mut Vec<AttachedPoseUpdate>,
+) -> Result<(), VmError> {
+    let space = &vm.space;
+    let Some((val, decl)) = scalar_prop_opt(space, parent, "Attached")
+        .map_err(|e| NotYet::not_read(format!("Actor.Attached: {e}"), KISMET_RECORD))?
+    else {
+        return Ok(());
+    };
+    if !matches!(decl.kind, PropKind::Array(_)) {
+        return Ok(());
+    }
+    let Value::Array(items) = val else {
+        return Ok(());
+    };
+    let children: Vec<ObjRef> = items
+        .iter()
+        .filter_map(|v| match v {
+            Value::Object(Some(r)) => Some(*r),
+            _ => None,
+        })
+        .collect();
+
+    for child in children {
+        if !visited.insert(child) {
+            continue;
+        }
+        if !is_resident_attached(vm, child) {
+            continue;
+        }
+        if opt_scalar_bool(space, child, "bDeleteMe", false)
+            .map_err(|e| NotYet::not_read(format!("Actor.Attached child bDeleteMe: {e}"), KISMET_RECORD))?
+        {
+            continue;
+        }
+        // Skeletal bone/socket attachments update with the skeletal mesh component (`NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` §2-§3).
+        if super::read_scalar_object(space, child, "BaseSkelComponent").is_some() {
+            continue;
+        }
+
+        let rel_loc = match scalar_prop_opt(space, child, "RelativeLocation")
+            .map_err(|e| NotYet::not_read(format!("Actor.Attached child RelativeLocation: {e}"), KISMET_RECORD))?
+        {
+            Some((v, d)) if matches!(d.kind, PropKind::Struct(_)) => super::vector_of(space, v).ok_or_else(|| {
+                NotYet::not_read("Actor.Attached child RelativeLocation is not a finite Vector", KISMET_RECORD)
+            })?,
+            _ => {
+                return Err(NotYet::not_read(
+                    "Actor.Attached: attached actor declares no RelativeLocation",
+                    KISMET_RECORD,
+                )
+                .into());
+            }
+        };
+        let rel_rot = match scalar_prop_opt(space, child, "RelativeRotation")
+            .map_err(|e| NotYet::not_read(format!("Actor.Attached child RelativeRotation: {e}"), KISMET_RECORD))?
+        {
+            Some((v, d)) if matches!(d.kind, PropKind::Struct(_)) => super::rotator_of(space, v).ok_or_else(|| {
+                NotYet::not_read("Actor.Attached child RelativeRotation is not a Rotator", KISMET_RECORD)
+            })?,
+            _ => {
+                return Err(NotYet::not_read(
+                    "Actor.Attached: attached actor declares no RelativeRotation",
+                    KISMET_RECORD,
+                )
+                .into());
+            }
+        };
+        let ignore_base_rot = opt_scalar_bool(space, child, "bIgnoreBaseRotation", false)
+            .map_err(|e| NotYet::not_read(format!("Actor.Attached child bIgnoreBaseRotation: {e}"), KISMET_RECORD))?;
+        let (_, child_cur_rot) = transform(space, child)
+            .map_err(|why| NotYet::not_read(format!("Actor.Attached child transform unreadable: {why}"), KISMET_RECORD))?;
+
+        let rel_tf = track::RigidTransform::from_pose(rel_loc, rel_rot)
+            .map_err(|why| NotYet::not_read(format!("Actor.Attached child relative transform invalid: {why}"), KISMET_RECORD))?;
+        let composed = rel_tf.then(&parent_tf);
+        let new_loc = composed.location().ok_or_else(|| {
+            NotYet::not_read("Actor.Attached child composed Location is not finite", KISMET_RECORD)
+        })?;
+        let new_rot = if ignore_base_rot {
+            child_cur_rot
+        } else {
+            composed.rotation().ok_or_else(|| {
+                NotYet::not_read("Actor.Attached child composed Rotation is degenerate", KISMET_RECORD)
+            })?
+        };
+        let child_tf = track::RigidTransform::from_pose(new_loc, new_rot)
+            .map_err(|why| NotYet::not_read(format!("Actor.Attached child pose invalid: {why}"), KISMET_RECORD))?;
+
+        let (loc_prop, loc_val) = build_vector_prop_write(space, child, "Location", new_loc)?;
+        let (rot_prop, rot_val) = build_rotator_prop_write(space, child, "Rotation", new_rot)?;
+        space
+            .heap
+            .check_write_in(&space.classes, child, PropAddr::scalar(loc_prop), &[], &loc_val)?;
+        space
+            .heap
+            .check_write_in(&space.classes, child, PropAddr::scalar(rot_prop), &[], &rot_val)?;
+
+        out.push(AttachedPoseUpdate { actor: child, loc_prop, loc_val, rot_prop, rot_val });
+        collect_attached_updates(vm, child, child_tf, visited, out)?;
+    }
+    Ok(())
+}
+
+fn apply_attached_updates(space: &mut ObjectSpace, updates: &[AttachedPoseUpdate]) -> Result<(), VmError> {
+    for u in updates {
+        space.write(u.actor, PropAddr::scalar(u.loc_prop), u.loc_val.clone())?;
+        space.write(u.actor, PropAddr::scalar(u.rot_prop), u.rot_val.clone())?;
+    }
+    Ok(())
+}
+
+/// Reads `actor.Base`'s rigid transform when `Base` is set and live (`None` when unset).
+fn read_base_transform(space: &ObjectSpace, actor: ObjRef) -> Result<Option<track::RigidTransform>, VmError> {
+    let Some((val, decl)) = scalar_prop_opt(space, actor, "Base")
+        .map_err(|e| NotYet::not_read(format!("Actor.Base: {e}"), KISMET_RECORD))?
+    else {
+        return Ok(None);
+    };
+    if !matches!(decl.kind, PropKind::Object { .. }) {
+        return Err(NotYet::not_read("Actor.Base is not an object property", KISMET_RECORD).into());
+    }
+    let &Value::Object(Some(base)) = val else {
+        return Ok(None);
+    };
+    if space.heap.get(base)?.destroyed {
+        return Ok(None);
+    }
+    let (loc, rot) = transform(space, base)
+        .map_err(|why| NotYet::not_read(format!("Matinee actor Base transform unreadable: {why}"), KISMET_RECORD))?;
+    let tf = track::RigidTransform::from_pose(loc, rot)
+        .map_err(|why| NotYet::not_read(format!("Matinee actor Base transform: {why}"), KISMET_RECORD))?;
+    Ok(Some(tf))
+}
+
+/// Writes `location` and (unless `RotMode::Ignore`) `rotation` to `actor` in `space` after write-free preflight.
+fn write_actor_pose(
+    space: &mut ObjectSpace,
+    actor: ObjRef,
+    location: [f32; 3],
+    rotation: Rotator,
+    rot_mode: track::RotMode,
+) -> Result<(), VmError> {
+    let (loc_prop, loc_val) = build_vector_prop_write(space, actor, "Location", location)?;
+    space
+        .heap
+        .check_write_in(&space.classes, actor, PropAddr::scalar(loc_prop), &[], &loc_val)?;
+    let rot_write = if rot_mode != track::RotMode::Ignore {
+        let (rot_prop, rot_val) = build_rotator_prop_write(space, actor, "Rotation", rotation)?;
+        space
+            .heap
+            .check_write_in(&space.classes, actor, PropAddr::scalar(rot_prop), &[], &rot_val)?;
+        Some((rot_prop, rot_val))
+    } else {
+        None
+    };
+    space.write(actor, PropAddr::scalar(loc_prop), loc_val)?;
+    if let Some((rot_prop, rot_val)) = rot_write {
+        space.write(actor, PropAddr::scalar(rot_prop), rot_val)?;
+    }
     Ok(())
 }
 

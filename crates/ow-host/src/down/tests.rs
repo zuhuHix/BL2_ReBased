@@ -726,7 +726,7 @@ fn downed_bleedout_and_station_respawn_handoff_resets_pose_and_pools() {
     assert_eq!(pawn_loc, [1200.0, -450.0, 128.0]);
     assert!(!read_bool_req(&world.vm, pawn, "bIsInjured", "test").unwrap().1);
     assert_eq!(read_byte_opt(&world.vm, pawn, "InjuredDeadState", "test").unwrap().unwrap().1, 0);
-    assert_eq!(read_int_or_byte_opt(&world.vm, pawn, "NumSuccessiveInjuries", "test").unwrap().unwrap().2, 0);
+    assert_eq!(read_numeric_count_opt(&world.vm, pawn, "NumSuccessiveInjuries", "test").unwrap().unwrap().2, 0);
     assert_eq!(read_int_opt(&world.vm, dest, "ExitPointsCounter", "test").unwrap().unwrap().1, 0);
     let h_pool = ow_world::pools::health_pool(&world.vm.space, pawn).unwrap().unwrap();
     assert_eq!(read_finite_float_opt(&world.vm, h_pool, "CurrentValue", "test").unwrap().unwrap().1, 200.0);
@@ -1760,4 +1760,274 @@ fn view_pose_guards_inverted_pitch_and_f32_overflow_without_panicking() {
         handoff.view_pose(1.0e300),
         Err(DownHostError::InvalidInput(_))
     ));
+}
+
+fn build_toy_world_with_successive_kind(parity: ParityMode, successive_kind: PropKind) -> (World, ToyIds) {
+    let mut space = ObjectSpace::new();
+    let obj_cls = add_class(&mut space, "Core.Object", None, &[]);
+    let any_obj = PropKind::Object { class: obj_cls };
+
+    let vec_ty = add_struct(
+        &mut space,
+        "Core.Object.Vector",
+        &[("X", PropKind::Float), ("Y", PropKind::Float), ("Z", PropKind::Float)],
+    );
+    let rot_ty = add_struct(
+        &mut space,
+        "Core.Object.Rotator",
+        &[("Pitch", PropKind::Int), ("Yaw", PropKind::Int), ("Roll", PropKind::Int)],
+    );
+    let pool_ref_ty = add_struct(
+        &mut space,
+        "Engine.ResourcePoolReference",
+        &[
+            ("PoolManager", any_obj.clone()),
+            ("PoolIndexInManager", PropKind::Byte { enum_: None }),
+            ("PoolGUID", PropKind::Byte { enum_: None }),
+            ("Data", any_obj.clone()),
+        ],
+    );
+
+    let actor_cls = add_class(
+        &mut space,
+        "Engine.Actor",
+        Some(obj_cls),
+        &[
+            ("Location", PropKind::Struct(vec_ty)),
+            ("Rotation", PropKind::Struct(rot_ty)),
+            ("bDeleteMe", PropKind::Bool),
+            ("Role", PropKind::Byte { enum_: None }),
+        ],
+    );
+    let gri_cls = add_class(
+        &mut space,
+        "WillowGame.WillowGameReplicationInfo",
+        Some(actor_cls),
+        &[("ActiveRespawnCheckpointTeleportActor", any_obj.clone())],
+    );
+    let world_info_cls = add_class(
+        &mut space,
+        "Engine.WorldInfo",
+        Some(actor_cls),
+        &[
+            ("TimeSeconds", PropKind::Float),
+            ("DeltaSeconds", PropKind::Float),
+            ("GRI", PropKind::Object { class: gri_cls }),
+        ],
+    );
+    let pool_cls = add_class(
+        &mut space,
+        "Engine.ResourcePool",
+        Some(obj_cls),
+        &[
+            ("Definition", any_obj.clone()),
+            ("CurrentValue", PropKind::Float),
+            ("MaxValue", PropKind::Float),
+            ("MinValue", PropKind::Float),
+            ("LastValue", PropKind::Float),
+            ("LastMaxValue", PropKind::Float),
+            ("LastMinValue", PropKind::Float),
+            ("PoolIdleDelayStartTime", PropKind::Float),
+            ("PoolGUID", PropKind::Byte { enum_: None }),
+            ("bIsAuthoritative", PropKind::Bool),
+            ("bIntegerOnlyUpdates", PropKind::Bool),
+            ("bEnableAutoClamp", PropKind::Bool),
+            ("bIsCreatedAndNotModified", PropKind::Bool),
+        ],
+    );
+    let health_pool_cls = add_class(&mut space, "WillowGame.HealthResourcePool", Some(pool_cls), &[]);
+    let shield_pool_cls = add_class(&mut space, "WillowGame.ShieldResourcePool", Some(pool_cls), &[]);
+    let pool_mgr_cls = {
+        let name = space.names.intern("ResourcePools");
+        space
+            .classes
+            .define(
+                "Engine.ResourcePoolManager",
+                Some(actor_cls),
+                vec![PropertyDecl::new(name, PropKind::Object { class: pool_cls }).with_array_dim(16)],
+            )
+            .unwrap()
+    };
+    let pri_cls = add_class(
+        &mut space,
+        "WillowGame.WillowPlayerReplicationInfo",
+        Some(actor_cls),
+        &[("RevivePct", PropKind::Float)],
+    );
+    let controller_cls = add_class(
+        &mut space,
+        "WillowGame.WillowPlayerController",
+        Some(actor_cls),
+        &[
+            ("Pawn", any_obj.clone()),
+            ("PlayerReplicationInfo", PropKind::Object { class: pri_cls }),
+            ("ResourcePoolManager", PropKind::Object { class: pool_mgr_cls }),
+        ],
+    );
+    let base_pawn_cls = add_class(
+        &mut space,
+        "Engine.Pawn",
+        Some(actor_cls),
+        &[
+            ("Controller", PropKind::Object { class: controller_cls }),
+            ("PlayerReplicationInfo", PropKind::Object { class: pri_cls }),
+            ("bIsInjured", PropKind::Bool),
+            ("bIsDead", PropKind::Bool),
+            ("HealthPool", PropKind::Struct(pool_ref_ty)),
+            ("ShieldPool", PropKind::Struct(pool_ref_ty)),
+        ],
+    );
+    let willow_pawn_cls = add_class(
+        &mut space,
+        "WillowGame.WillowPawn",
+        Some(base_pawn_cls),
+        &[
+            ("InjuredState", PropKind::Byte { enum_: None }),
+            ("InjuredDeadState", PropKind::Byte { enum_: None }),
+            ("SecondWindReason", PropKind::Byte { enum_: None }),
+            ("TotalBleedoutTime", PropKind::Float),
+            ("flInjuredTargetedTime", PropKind::Float),
+            ("NumSuccessiveInjuries", successive_kind),
+        ],
+    );
+    let pawn_cls = add_class(
+        &mut space,
+        "WillowGame.WillowPlayerPawn",
+        Some(willow_pawn_cls),
+        &[("bInjuredDeadCameraActive", PropKind::Bool)],
+    );
+    let travel_def_cls = add_class(
+        &mut space,
+        "WillowGame.FastTravelStationDefinition",
+        Some(obj_cls),
+        &[("bInitiallyActive", PropKind::Bool)],
+    );
+    let dest_cls = add_class(
+        &mut space,
+        "WillowGame.StationTeleporterDestination",
+        Some(actor_cls),
+        &[
+            ("ExitPoints", PropKind::Array(Box::new(any_obj))),
+            ("ExitPointsCounter", PropKind::Int),
+        ],
+    );
+    let exit_cls = add_class(
+        &mut space,
+        "WillowGame.ExitPoint",
+        Some(actor_cls),
+        &[("bVehicleExitPoint", PropKind::Bool)],
+    );
+    let travel_station_cls = add_class(
+        &mut space,
+        "WillowGame.TravelStation",
+        Some(actor_cls),
+        &[
+            ("TeleportDest", PropKind::Object { class: dest_cls }),
+            ("TravelDefinition", PropKind::Object { class: travel_def_cls }),
+            ("StationDefinition", PropKind::Object { class: travel_def_cls }),
+            ("bIsCurrentlyActive", PropKind::Bool),
+            ("bShouldBeActive", PropKind::Bool),
+        ],
+    );
+    let fast_station_cls = add_class(&mut space, "WillowGame.FastTravelStation", Some(travel_station_cls), &[]);
+    let resurrect_station_cls = add_class(&mut space, "WillowGame.ResurrectTravelStation", Some(travel_station_cls), &[]);
+    let level_station_cls = add_class(&mut space, "WillowGame.LevelTravelStation", Some(travel_station_cls), &[]);
+    let prop_cls = add_class(&mut space, "WillowGame.PlainProp", Some(actor_cls), &[]);
+
+    let sys = Rc::new(AttributeSystem::standard().unwrap());
+    let vm = Vm::new(space, DefStore::new_empty(), sys, parity);
+    let mut world = World::new(vm, default_balance(), &[]).unwrap();
+    if parity == ParityMode::Off {
+        world.vm.add_service(ow_world::pools::ResetIdleTimerOff(|_, _| Ok(()))).unwrap();
+        world.vm.add_service(ow_world::pools::ShieldPostStampHookOff(|_, _| Ok(()))).unwrap();
+    }
+    let ids = ToyIds {
+        vec_ty,
+        rot_ty,
+        pool_ref_ty,
+        world_info_cls,
+        gri_cls,
+        pawn_cls,
+        controller_cls,
+        pri_cls,
+        pool_mgr_cls,
+        health_pool_cls,
+        shield_pool_cls,
+        travel_def_cls,
+        fast_station_cls,
+        resurrect_station_cls,
+        level_station_cls,
+        dest_cls,
+        exit_cls,
+        prop_cls,
+    };
+    (world, ids)
+}
+
+#[test]
+fn num_successive_injuries_supports_float_attribute_and_byte_kinds_in_observe_and_respawn() {
+    let cases = [
+        (PropKind::Float, Value::Float(2.0), Value::Float(0.0), 2),
+        (PropKind::FloatAttribute, Value::Float(3.0), Value::Float(0.0), 3),
+        (PropKind::IntAttribute, Value::Int(4), Value::Int(0), 4),
+        (PropKind::Byte { enum_: None }, Value::Byte(2), Value::Byte(0), 2),
+        (PropKind::ByteAttribute { enum_: None }, Value::Byte(5), Value::Byte(0), 5),
+    ];
+
+    for (kind, initial_val, expected_zero, expected_count) in cases {
+        let (mut world, ids) = build_toy_world_with_successive_kind(ParityMode::Off, kind.clone());
+        let (_wi, ctrl, _pri, pawn, _sp) = spawn_player(&mut world, &ids, [0.0, 0.0, 0.0], (90.4, 90.4), None);
+        let exit = add_exit_point(&mut world, &ids, "Exit0", [100.0, 200.0, 300.0], Rotator::default(), false);
+        let _ = add_station(
+            &mut world,
+            &ids,
+            ids.resurrect_station_cls,
+            "Station0",
+            [100.0, 200.0, 300.0],
+            &[exit],
+            true,
+            None,
+        );
+
+        write_prop(&mut world, pawn, "NumSuccessiveInjuries", initial_val);
+        let mut down = DownController::default();
+        let obs = down.observe(&world, pawn).unwrap();
+        assert_eq!(obs.num_successive_injuries, expected_count, "observe failed for {kind:?}");
+        assert_eq!(obs.health, Some(90.4));
+        assert_eq!(obs.max_health, Some(90.4));
+
+        // Respawn commit must reset NumSuccessiveInjuries using the property's declared zero value.
+        let _handoff = down.complete_station_respawn(&mut world, pawn, Some(ctrl)).unwrap();
+        let cls = world.vm.space.heap.get(pawn).unwrap().class;
+        let prop = world.vm.space.prop(cls, "NumSuccessiveInjuries").unwrap();
+        assert_eq!(
+            *world.vm.space.read(pawn, PropAddr::scalar(prop)).unwrap(),
+            expected_zero,
+            "respawn zero mismatch for {kind:?}"
+        );
+        assert_eq!(down.observe(&world, pawn).unwrap().num_successive_injuries, 0);
+    }
+
+    // Non-finite and out-of-i32-range Float values refuse write-free.
+    let (mut world, ids) = build_toy_world_with_successive_kind(ParityMode::Off, PropKind::Float);
+    let (_wi, _ctrl, _pri, pawn, _sp) = spawn_player(&mut world, &ids, [0.0, 0.0, 0.0], (90.4, 90.4), None);
+    let down = DownController::default();
+    for bad_f in [f32::NAN, f32::INFINITY, 1.0e20] {
+        write_prop(&mut world, pawn, "NumSuccessiveInjuries", Value::Float(bad_f));
+        let before = Counters::read(&world.vm);
+        let err = down.observe(&world, pawn).unwrap_err();
+        assert!(matches!(err, VmError::Script { .. }), "expected script error for {bad_f}, got {err:?}");
+        assert_eq!(Counters::read(&world.vm), before, "refusal must be write-free");
+    }
+
+    // ParityMode::Reference remains strictly refused write-free even with Float NumSuccessiveInjuries.
+    let (mut ref_world, ref_ids) = build_toy_world_with_successive_kind(ParityMode::Reference, PropKind::Float);
+    let (_wi, _ctrl, _pri, ref_pawn, _sp) = spawn_player(&mut ref_world, &ref_ids, [0.0; 3], (90.4, 90.4), None);
+    let before = Counters::read(&ref_world.vm);
+    let err = down.observe(&ref_world, ref_pawn).unwrap_err();
+    let VmError::NotYet(ny) = err else {
+        panic!("expected NotYet in Reference, got {err:?}");
+    };
+    assert!(matches!(ny.missing, Missing::NotRead));
+    assert_eq!(Counters::read(&ref_world.vm), before);
 }
