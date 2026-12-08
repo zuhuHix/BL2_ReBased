@@ -1,0 +1,441 @@
+use super::*;
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+
+fn build_pcm16_wav(sample_rate: u32, channels: u16, samples_i16: &[i16]) -> Vec<u8> {
+    let mut fmt_body = Vec::new();
+    fmt_body.extend_from_slice(&WAVE_FORMAT_PCM.to_le_bytes());
+    fmt_body.extend_from_slice(&channels.to_le_bytes());
+    fmt_body.extend_from_slice(&sample_rate.to_le_bytes());
+    let byte_rate = sample_rate * u32::from(channels) * 2;
+    fmt_body.extend_from_slice(&byte_rate.to_le_bytes());
+    fmt_body.extend_from_slice(&(channels * 2).to_le_bytes());
+    fmt_body.extend_from_slice(&16u16.to_le_bytes());
+
+    let mut data_body = Vec::with_capacity(samples_i16.len() * 2);
+    for &s in samples_i16 {
+        data_body.extend_from_slice(&s.to_le_bytes());
+    }
+
+    let mut wave = Vec::new();
+    wave.extend_from_slice(b"WAVE");
+    wave.extend_from_slice(b"fmt ");
+    wave.extend_from_slice(&(fmt_body.len() as u32).to_le_bytes());
+    wave.extend_from_slice(&fmt_body);
+    wave.extend_from_slice(b"data");
+    wave.extend_from_slice(&(data_body.len() as u32).to_le_bytes());
+    wave.extend_from_slice(&data_body);
+
+    let mut riff = Vec::new();
+    riff.extend_from_slice(b"RIFF");
+    riff.extend_from_slice(&(wave.len() as u32).to_le_bytes());
+    riff.extend_from_slice(&wave);
+    riff
+}
+
+#[test]
+fn decodes_plain_pcm16_wav_and_resamples_to_stereo() {
+    let raw_samples = [0i16, 16_384, 32_767, -16_384, -32_768, 0];
+    let wav = build_pcm16_wav(24_000, 1, &raw_samples);
+
+    let clip = decode_wem_to_pcm(&wav).expect("decode PCM16 WAV");
+    assert_eq!(clip.sample_rate, 24_000);
+    assert_eq!(clip.channels, 1);
+    assert_eq!(clip.frame_count(), 6);
+    assert!((clip.samples[1] - 0.5).abs() < 1e-4);
+    assert!((clip.samples[4] + 1.0).abs() < 1e-4);
+    assert!(clip.peak_amplitude() >= 0.999);
+
+    let stereo = clip.to_stereo_at_rate(48_000);
+    assert_eq!(stereo.sample_rate, 48_000);
+    assert_eq!(stereo.channels, 2);
+    assert_eq!(stereo.frame_count(), 12);
+    for frame in 0..stereo.frame_count() {
+        assert_eq!(stereo.samples[frame * 2], stereo.samples[frame * 2 + 1]);
+    }
+}
+
+#[test]
+fn mixer_mixes_oneshots_loops_pan_and_clamps_output() {
+    let mut mixer = AudioMixer::new(48_000);
+    let clip_a = Arc::new(PcmClip {
+        sample_rate: 48_000,
+        channels: 2,
+        samples: vec![0.8, 0.8, 0.4, 0.4],
+    });
+    let clip_b = Arc::new(PcmClip {
+        sample_rate: 48_000,
+        channels: 2,
+        samples: vec![0.6, 0.6, 0.6, 0.6],
+    });
+
+    // Pan clip_a hard left (-1.0) and clip_b hard right (+1.0).
+    mixer.push_oneshot(Arc::clone(&clip_a), 1.0, -1.0);
+    mixer.push_oneshot(Arc::clone(&clip_b), 1.0, 1.0);
+    assert_eq!(mixer.active_voice_count(), 2);
+
+    let mut out = [0.0f32; 6]; // 3 stereo frames
+    mixer.mix_into_stereo(&mut out);
+    assert!((out[0] - 0.8).abs() < 1e-5);
+    assert!((out[1] - 0.6).abs() < 1e-5);
+    assert!((out[2] - 0.4).abs() < 1e-5);
+    assert!((out[3] - 0.6).abs() < 1e-5);
+    assert_eq!(out[4], 0.0);
+    assert_eq!(out[5], 0.0);
+    // Both 2-frame one-shots drained and retired.
+    assert_eq!(mixer.active_voice_count(), 0);
+
+    // Clipping test: two loud center voices clamp cleanly to 1.0.
+    mixer.push_oneshot(Arc::clone(&clip_a), 1.0, 0.0);
+    mixer.push_oneshot(Arc::clone(&clip_b), 1.0, 0.0);
+    let mut loud = [0.0f32; 2];
+    mixer.mix_into_stereo(&mut loud);
+    assert_eq!(loud[0], 1.0);
+    assert_eq!(loud[1], 1.0);
+}
+
+#[test]
+fn mixer_enforces_32_voice_cap_and_loops_seamlessly() {
+    let mut mixer = AudioMixer::new(48_000);
+    let short_clip = Arc::new(PcmClip {
+        sample_rate: 48_000,
+        channels: 2,
+        samples: vec![0.25, -0.25, 0.5, -0.5],
+    });
+    for _ in 0..40 {
+        mixer.push_oneshot(Arc::clone(&short_clip), 0.1, 0.0);
+    }
+    assert_eq!(mixer.oneshot_voice_count(), MAX_ONESHOT_VOICES);
+
+    mixer.set_loop("ambience", Arc::clone(&short_clip), 0.5, 0.0);
+    assert_eq!(mixer.loop_voice_count(), 1);
+    assert_eq!(mixer.active_voice_count(), MAX_ONESHOT_VOICES + 1);
+
+    // Drain the 2-frame one-shots; the loop keeps wrapping cleanly across 5 frames.
+    let mut buf = [0.0f32; 10];
+    mixer.mix_into_stereo(&mut buf);
+    assert_eq!(mixer.oneshot_voice_count(), 0);
+    assert_eq!(mixer.loop_voice_count(), 1);
+    // Frame 2 (after one-shots ended) is loop index 0 * 0.5 -> (0.125, -0.125).
+    assert!((buf[4] - 0.125).abs() < 1e-5);
+    assert!((buf[5] + 0.125).abs() < 1e-5);
+    // Frame 3 is loop index 1 * 0.5 -> (0.25, -0.25).
+    assert!((buf[6] - 0.25).abs() < 1e-5);
+    assert!((buf[7] + 0.25).abs() < 1e-5);
+
+    assert!(mixer.stop_loop("ambience"));
+    assert!(!mixer.stop_loop("ambience"));
+    assert_eq!(mixer.active_voice_count(), 0);
+}
+
+#[test]
+fn audio_engine_degrades_gracefully_without_archives() {
+    let missing = std::env::temp_dir().join(format!("ow-host-audio-missing-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&missing);
+
+    let mut headless = AudioEngine::new_headless(Some(&missing), 48_000);
+    assert!(!headless.has_output_device());
+    assert!(headless.store().is_none());
+    assert_eq!(headless.output_sample_rate(), 48_000);
+    assert!(!headless.play_event("Ak_Play_Door_Wood_Open", 1.0));
+    assert!(!headless.play_looping_event("bg", "Ak_Play_Door_Wood_Open", 0.5));
+    assert!(!headless.stop_loop("bg"));
+    assert_eq!(headless.active_voice_count(), 0);
+
+    // new_optional must also never panic on a missing cooked dir (whether or not a hardware audio device exists).
+    let mut optional = AudioEngine::new_optional(&missing);
+    assert!(optional.store().is_none());
+    assert!(!optional.play_event("Ak_Play_Door_Wood_Open", 1.0));
+}
+
+#[test]
+fn audio_engine_plays_and_caches_synthetic_pck_event() {
+    let dir = std::env::temp_dir().join(format!("ow-host-audio-synth-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Build a minimal synthetic Audio_Banks.pck with 1 bank containing 1 PCM16 .wem event.
+    let bank_name = "Synth_Audio_Bank";
+    let bank_id = ow_assets::wwise::fnv1_32(bank_name);
+    let event_name = "Play_Synth_Tone";
+    let event_id = ow_assets::wwise::fnv1_32(event_name);
+    let wav = build_pcm16_wav(48_000, 1, &[16_384, -16_384, 16_384, -16_384]);
+
+    let chunk = |tag: &[u8; 4], payload: &[u8]| {
+        let mut c = Vec::with_capacity(8 + payload.len());
+        c.extend_from_slice(tag);
+        c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        c.extend_from_slice(payload);
+        c
+    };
+
+    let mut bkhd = Vec::new();
+    bkhd.extend_from_slice(&62u32.to_le_bytes());
+    bkhd.extend_from_slice(&bank_id.to_le_bytes());
+
+    let mut didx = Vec::new();
+    didx.extend_from_slice(&777u32.to_le_bytes());
+    didx.extend_from_slice(&0u32.to_le_bytes());
+    didx.extend_from_slice(&(wav.len() as u32).to_le_bytes());
+
+    let mut hirc = Vec::new();
+    hirc.extend_from_slice(&3u32.to_le_bytes());
+    // Sound 10 -> in-bank 777
+    hirc.push(ow_assets::wwise::HIRC_SOUND);
+    hirc.extend_from_slice(&16u32.to_le_bytes());
+    hirc.extend_from_slice(&10u32.to_le_bytes());
+    hirc.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+    hirc.extend_from_slice(&0u32.to_le_bytes());
+    hirc.extend_from_slice(&777u32.to_le_bytes());
+    // Action 20 (Play) -> 10
+    hirc.push(ow_assets::wwise::HIRC_ACTION);
+    hirc.extend_from_slice(&17u32.to_le_bytes());
+    hirc.extend_from_slice(&20u32.to_le_bytes());
+    hirc.extend_from_slice(&ow_assets::wwise::HIRC_ACTION_PLAY.to_le_bytes());
+    hirc.extend_from_slice(&10u32.to_le_bytes());
+    hirc.extend_from_slice(&[0, 0, 4]);
+    hirc.extend_from_slice(&bank_id.to_le_bytes());
+    // Event -> [20]
+    hirc.push(ow_assets::wwise::HIRC_EVENT);
+    hirc.extend_from_slice(&12u32.to_le_bytes());
+    hirc.extend_from_slice(&event_id.to_le_bytes());
+    hirc.extend_from_slice(&1u32.to_le_bytes());
+    hirc.extend_from_slice(&20u32.to_le_bytes());
+
+    let mut bnk = Vec::new();
+    bnk.extend_from_slice(&chunk(b"BKHD", &bkhd));
+    bnk.extend_from_slice(&chunk(b"DIDX", &didx));
+    bnk.extend_from_slice(&chunk(b"DATA", &wav));
+    bnk.extend_from_slice(&chunk(b"HIRC", &hirc));
+
+    // Minimal AKPK with 0 languages, 1 bank, 0 streams, 0 externals.
+    let lang_size = 4u32;
+    let bank_size = 24u32;
+    let stream_size = 4u32;
+    let ext_size = 4u32;
+    let header_size = 20 + lang_size + bank_size + stream_size + ext_size;
+    let data_offset = 8 + header_size;
+
+    let mut pck = Vec::new();
+    pck.extend_from_slice(b"AKPK");
+    pck.extend_from_slice(&header_size.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&lang_size.to_le_bytes());
+    pck.extend_from_slice(&bank_size.to_le_bytes());
+    pck.extend_from_slice(&stream_size.to_le_bytes());
+    pck.extend_from_slice(&ext_size.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes()); // lang count
+    pck.extend_from_slice(&1u32.to_le_bytes()); // bank count
+    pck.extend_from_slice(&bank_id.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&(bnk.len() as u32).to_le_bytes());
+    pck.extend_from_slice(&data_offset.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes()); // stream count
+    pck.extend_from_slice(&0u32.to_le_bytes()); // ext count
+    pck.extend_from_slice(&bnk);
+
+    fs::write(dir.join("Audio_Banks.pck"), &pck).unwrap();
+
+    let mut engine = AudioEngine::new_headless(Some(&dir), 48_000);
+    assert!(engine.play_event("Ak_Play_Synth_Tone", 0.5));
+    assert_eq!(engine.cached_clip_count(), 1);
+    assert_eq!(engine.active_voice_count(), 1);
+
+    let mut buf = [0.0f32; 8];
+    engine.mixer().lock().unwrap().mix_into_stereo(&mut buf);
+    assert!((buf[0] - 0.25).abs() < 1e-4);
+    assert!((buf[1] - 0.25).abs() < 1e-4);
+    assert!((buf[2] + 0.25).abs() < 1e-4);
+    assert_eq!(engine.active_voice_count(), 0);
+
+    // Looping event + stop_loop
+    assert!(engine.play_looping_event("hum", event_name, 0.25));
+    assert_eq!(engine.active_voice_count(), 1);
+    assert!(engine.stop_loop("hum"));
+    assert_eq!(engine.active_voice_count(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn real_bl2_cooked_dir() -> PathBuf {
+    let root = std::env::var_os("OPENWILLOW_BL2")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+    ow_core::install::cooked_or_join(&root).unwrap()
+}
+
+#[test]
+#[ignore = "requires local Borderlands 2 installation"]
+fn real_install_decodes_bl2_wem_files_and_verifies_codebooks_and_mixer() {
+    let cooked = real_bl2_cooked_dir();
+    assert!(cooked.is_dir(), "BL2 CookedPCConsole not found at {}", cooked.display());
+
+    let store = WwiseAudioStore::open(&cooked).expect("open BL2 WwiseAudioStore");
+    let test_events = [
+        "Ak_Play_Wep_Pistol_Maliwan_Shot",
+        "Ak_Play_Door_Wood_Open",
+        "Ak_Play_Door_Wood_Close",
+        "Ak_Play_Obj_Pickup_Equip_Pistol",
+        "Ak_Play_Wep_Pistol_Maliwan_Clip_Out",
+        "Ak_Play_Wep_Pistol_Maliwan_Clip_In",
+        "Ak_Play_VOSQ_RockPaperGeno_01_EchoX_Marcus",
+    ];
+
+    let mut aotuv_ok = 0usize;
+    let mut aotuv_validate_ok = 0usize;
+    let mut default_ok = 0usize;
+    let mut default_validate_ok = 0usize;
+    let mut total_wems = 0usize;
+
+    for event in test_events {
+        let sources = store.resolve_event_sources(event);
+        assert!(!sources.is_empty(), "event {event} resolved 0 sources");
+        for src in sources {
+            total_wems += 1;
+            let wem = store.read_wem(&src).expect("read_wem");
+            let hdr = parse_wem_header(&wem).expect("parse_wem_header");
+
+            // Test aoTuV codebooks explicitly
+            if let Ok(ogg) = convert_wem_to_ogg(&wem, WwiseCodebooks::Aotuv) {
+                if ww2ogg::validate(&ogg).is_ok() {
+                    aotuv_validate_ok += 1;
+                }
+                if decode_ogg_to_pcm(&ogg).is_ok() {
+                    aotuv_ok += 1;
+                }
+            }
+            // Test default codebooks explicitly
+            if let Ok(ogg) = convert_wem_to_ogg(&wem, WwiseCodebooks::Default) {
+                if ww2ogg::validate(&ogg).is_ok() {
+                    default_validate_ok += 1;
+                }
+                if decode_ogg_to_pcm(&ogg).is_ok() {
+                    default_ok += 1;
+                }
+            }
+
+            let clip = decode_wem_to_pcm(&wem).expect("decode_wem_to_pcm");
+            assert_eq!(clip.sample_rate, hdr.sample_rate);
+            assert_eq!(clip.channels, hdr.channels);
+            assert!(clip.frame_count() > 0);
+            if let Some(expected_frames) = hdr.vorbis_samples {
+                assert_eq!(
+                    clip.frame_count(),
+                    expected_frames as usize,
+                    "decoded frame count mismatch for {event} src={}",
+                    src.source_id
+                );
+            }
+            let peak = clip.peak_amplitude();
+            assert!(peak > 0.01 && peak <= 2.0, "unexpected peak amplitude {peak} for {event}");
+            assert!(clip.samples.iter().all(|s| s.is_finite()), "non-finite PCM sample in {event}");
+
+            let hdr_dur = hdr.vorbis_samples.map(|s| f64::from(s) / f64::from(hdr.sample_rate)).unwrap_or(0.0);
+            let dec_dur = clip.duration_seconds();
+            eprintln!(
+                "  DECODED {event} src={} in_bank={}: {}Hz {}ch frames={} (hdr={:?}) dur={}s (hdr={}s) peak={}",
+                src.source_id,
+                src.in_bank,
+                clip.sample_rate,
+                clip.channels,
+                clip.frame_count(),
+                hdr.vorbis_samples,
+                ow_core::fmt::fmt_f(dec_dur, 3),
+                ow_core::fmt::fmt_f(hdr_dur, 3),
+                ow_core::fmt::fmt_f(f64::from(peak), 4),
+            );
+        }
+    }
+
+    eprintln!(
+        "CODEBOOK COMPARISON across {total_wems} real BL2 .wem files: aotuv decode={aotuv_ok}/{total_wems} validate={aotuv_validate_ok}/{total_wems}; default decode={default_ok}/{total_wems} validate={default_validate_ok}/{total_wems}"
+    );
+    assert!(total_wems >= 11);
+    assert_eq!(aotuv_ok, total_wems, "all BL2 .wem files should decode with aoTuV codebooks");
+    assert_eq!(aotuv_validate_ok, total_wems, "all BL2 .wem files should pass ww2ogg::validate with aoTuV codebooks");
+    assert_eq!(default_ok, 0, "default codebooks should not match BL2 aoTuV streams");
+
+    // Test headless AudioEngine caching, sub-millisecond re-trigger, and stereo mix output.
+    let mut engine = AudioEngine::new_headless(Some(&cooked), 48_000);
+    assert!(engine.play_event("Ak_Play_Door_Wood_Open", 0.8));
+    assert_eq!(engine.cached_clip_count(), 1);
+    assert_eq!(engine.active_voice_count(), 1);
+
+    // Warmed cache re-trigger latency check (< 1 ms).
+    let t_retrigger = Instant::now();
+    assert!(engine.play_event("Ak_Play_Door_Wood_Open", 0.8));
+    let retrigger_us = t_retrigger.elapsed().as_micros();
+    eprintln!("Cached re-trigger latency: {retrigger_us} us");
+    assert!(retrigger_us < 1_000, "cached re-trigger took {retrigger_us} us, expected < 1000 us");
+
+    let mut mix_buf = vec![0.0f32; 4_800 * 2]; // 100 ms of stereo 48 kHz audio
+    engine.mixer().lock().unwrap().mix_into_stereo(&mut mix_buf);
+    let mix_peak = mix_buf.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+    eprintln!("Mixed 100ms stereo buffer peak={}", ow_core::fmt::fmt_f(f64::from(mix_peak), 4));
+    assert!(mix_peak > 0.01 && mix_peak <= 1.0);
+}
+
+#[test]
+fn mixer_sanitizes_non_finite_values_and_caps_loops() {
+    let mut mixer = AudioMixer::new(48_000);
+    let dirty_clip = Arc::new(PcmClip {
+        sample_rate: 48_000,
+        channels: 2,
+        samples: vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5],
+    });
+    mixer.set_master_gain(f32::NAN);
+    assert_eq!(mixer.master_gain(), 0.0);
+    mixer.set_master_gain(f32::INFINITY);
+    assert_eq!(mixer.master_gain(), 0.0);
+    mixer.set_master_gain(1.0);
+
+    mixer.push_oneshot(Arc::clone(&dirty_clip), f32::INFINITY, f32::NAN);
+    mixer.push_oneshot(Arc::clone(&dirty_clip), 1.0, 0.0);
+
+    for i in 0..(MAX_LOOP_VOICES + 4) {
+        mixer.set_loop(&format!("loop_{i:02}"), Arc::clone(&dirty_clip), 0.25, 0.0);
+    }
+    assert_eq!(mixer.loop_voice_count(), MAX_LOOP_VOICES);
+
+    let mut out = [0.0f32; 4];
+    mixer.mix_into_stereo(&mut out);
+    for &s in &out {
+        assert!(s.is_finite(), "mixed output must be finite, got {s}");
+        assert!((-1.0..=1.0).contains(&s), "mixed output out of range: {s}");
+    }
+}
+
+#[test]
+fn decodes_ieee_float_wav_with_non_finite_samples_and_data_before_fmt() {
+    let mut fmt_body = Vec::new();
+    fmt_body.extend_from_slice(&WAVE_FORMAT_IEEE_FLOAT.to_le_bytes());
+    fmt_body.extend_from_slice(&1u16.to_le_bytes());
+    fmt_body.extend_from_slice(&48_000u32.to_le_bytes());
+    fmt_body.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+    fmt_body.extend_from_slice(&4u16.to_le_bytes());
+    fmt_body.extend_from_slice(&32u16.to_le_bytes());
+
+    let mut data_body = Vec::new();
+    for s in [0.5f32, f32::NAN, f32::INFINITY, -0.25f32] {
+        data_body.extend_from_slice(&s.to_le_bytes());
+    }
+
+    let mut wave = Vec::new();
+    wave.extend_from_slice(b"WAVE");
+    wave.extend_from_slice(b"data");
+    wave.extend_from_slice(&(data_body.len() as u32).to_le_bytes());
+    wave.extend_from_slice(&data_body);
+    wave.extend_from_slice(b"fmt ");
+    wave.extend_from_slice(&(fmt_body.len() as u32).to_le_bytes());
+    wave.extend_from_slice(&fmt_body);
+
+    let mut riff = Vec::new();
+    riff.extend_from_slice(b"RIFF");
+    riff.extend_from_slice(&(wave.len() as u32).to_le_bytes());
+    riff.extend_from_slice(&wave);
+
+    let clip = decode_wem_to_pcm(&riff).expect("decode float WAV with data before fmt");
+    assert_eq!(clip.samples, vec![0.5, 0.0, 0.0, -0.25]);
+}

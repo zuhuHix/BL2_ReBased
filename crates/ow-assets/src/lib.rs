@@ -24,3 +24,4 @@ pub mod skeletal_lods;
 pub mod terrain;
 pub mod texture;
 pub mod tfc;
+pub mod wwise;

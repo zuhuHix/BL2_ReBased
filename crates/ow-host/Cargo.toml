@@ -18,10 +18,11 @@ path = "src/main.rs"
 path = "src/lib.rs"
 
 # The whole allowed closure of architecture section 2.2, declared once by W0-SCAFFOLD, plus the engine crates
-# lane H1 added (maintainer approval 2026-11-16, THIRD_PARTY.md "Engine crates: wgpu and winit") and the embedded
+# lane H1 added (maintainer approval 2026-11-16, THIRD_PARTY.md "Engine crates: wgpu and winit"), the embedded
 # Ruffle crates lane H5-RUFFLE-DEPS added (maintainer approval 2026-12-07, THIRD_PARTY.md "UI movie player crates:
-# Ruffle"). Engine and UI runtime crates live only here; tests/crate_edges_test.py refuses any other third-party
-# crate, and these anywhere else.
+# Ruffle"), and the audio crates lane A1 added (maintainer approval 2026-12-08, THIRD_PARTY.md "Audio playback and
+# Wwise Vorbis decoding crates: cpal, lewton, ww2ogg"). Engine, UI, and audio runtime crates live only here;
+# tests/crate_edges_test.py refuses any other third-party crate, and these anywhere else.
 [dependencies]
 # Engine crates, pinned exactly, default features (the benchmark built on them; no feature was needed beyond them).
 wgpu = "=30.0.1"
@@ -30,6 +31,10 @@ winit = "=0.30.13"
 ruffle_core = { version = "=0.7.1", git = "https://github.com/ruffle-rs/ruffle", rev = "aa1deca6522ed748f22bfe1e5385ea33e133ecf1" }
 ruffle_render = { version = "=0.7.1", git = "https://github.com/ruffle-rs/ruffle", rev = "aa1deca6522ed748f22bfe1e5385ea33e133ecf1" }
 ruffle_render_wgpu = { version = "=0.7.1", git = "https://github.com/ruffle-rs/ruffle", rev = "aa1deca6522ed748f22bfe1e5385ea33e133ecf1" }
+# Audio playback and Wwise Vorbis decoding crates, pinned exactly, default features (maintainer approval 2026-12-08).
+cpal = "=0.18.2"
+lewton = "=0.10.2"
+ww2ogg = "=0.1.0"
 ow-core = { path = "../ow-core" }
 ow-container = { path = "../ow-container" }
 ow-package = { path = "../ow-package" }

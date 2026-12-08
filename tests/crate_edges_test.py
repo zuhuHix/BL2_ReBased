@@ -6,9 +6,10 @@ What it checks:
   - the workspace has exactly the 22 crates, and each crate's path dependencies stay inside the allowed closure of
     the edge table below (an edge outside it fails);
   - no dependency is anything but a workspace crate by path (no third-party crate; AGENTS.md rule 6), except the
-    engine and UI runtime crates of ENGINE_CRATES, which only ow-host may declare, only in its [dependencies], pinned
-    to exactly the approved version and source (maintainer approval 2026-11-16, THIRD_PARTY.md "Engine crates: wgpu and
-    winit"; maintainer approval 2026-12-07, THIRD_PARTY.md "UI movie player crates: Ruffle");
+    engine, UI and audio runtime crates of ENGINE_CRATES, which only ow-host may declare, only in its [dependencies],
+    pinned to exactly the approved version and source (maintainer approval 2026-11-16, THIRD_PARTY.md "Engine crates:
+    wgpu and winit"; maintainer approval 2026-12-07, THIRD_PARTY.md "UI movie player crates: Ruffle"; maintainer
+    approval 2026-12-08, THIRD_PARTY.md "Audio playback and Wwise Vorbis decoding crates: cpal, lewton, ww2ogg");
   - Cargo.lock holds the workspace crates, the approved engine/UI crates at those exact versions and sources, and
     packages from crates.io or the exact pinned Ruffle git sources that only ow-host's approved crates reach: a package
     with a `source` that no approved crate pulls in fails, and so does any unapproved `source`;
@@ -74,6 +75,9 @@ ENGINE_CRATES = {
     'ruffle_core': ('ow-host', '0.7.1', RUFFLE_GIT_URL, RUFFLE_GIT_REV),
     'ruffle_render': ('ow-host', '0.7.1', RUFFLE_GIT_URL, RUFFLE_GIT_REV),
     'ruffle_render_wgpu': ('ow-host', '0.7.1', RUFFLE_GIT_URL, RUFFLE_GIT_REV),
+    'cpal': ('ow-host', '0.18.2', None, None),
+    'lewton': ('ow-host', '0.10.2', None, None),
+    'ww2ogg': ('ow-host', '0.1.0', None, None),
 }
 
 # Exact Cargo.lock sources allowed for third-party packages: crates.io, the pinned Ruffle repository, and the three
@@ -503,6 +507,25 @@ class FailsOnBadInput(unittest.TestCase):
         )
         self.assertTrue(any('Cargo.lock: ruffle_desktop 0.7.1' in p and 'no approved engine crate' in p
                             for p in check_edges(self.tmp)))
+
+    def test_audio_crates_host_only_and_exact_pin_rule(self):
+        # Approved audio crates are refused in ow-assets (and any other library crate) and outside [dependencies].
+        self._append('ow-assets', '\n[dependencies.ww2ogg]\nversion = "=0.1.0"\n')
+        problems = check_edges(self.tmp)
+        self.assertTrue(any('ow-assets' in p and 'ww2ogg' in p and 'only in ow-host' in p for p in problems), problems)
+        shutil.copy(ROOT / 'crates' / 'ow-assets' / 'Cargo.toml', self.tmp / 'crates' / 'ow-assets' / 'Cargo.toml')
+        self._append('ow-host', '\n[dev-dependencies.cpal]\nversion = "=0.18.2"\n')
+        problems = check_edges(self.tmp)
+        self.assertTrue(any('ow-host' in p and 'dev-dependencies' in p and 'cpal' in p for p in problems), problems)
+        manifest = self.tmp / 'crates' / 'ow-host' / 'Cargo.toml'
+        orig = (ROOT / 'crates' / 'ow-host' / 'Cargo.toml').read_text(encoding='utf-8')
+        manifest.write_text(orig.replace('lewton = "=0.10.2"', 'lewton = "0.10"'), encoding='utf-8')
+        self.assertTrue(any('lewton' in p and 'pinned' in p for p in check_edges(self.tmp)))
+        manifest.write_text(
+            orig.replace('cpal = "=0.18.2"', 'cpal = { version = "=0.18.2", git = "https://example.invalid/cpal" }'),
+            encoding='utf-8',
+        )
+        self.assertTrue(any('cpal' in p and 'git' in p for p in check_edges(self.tmp)))
 
     def test_a_lock_entry_outside_the_engine_closure_fails(self):
         lock = self.tmp / 'Cargo.lock'

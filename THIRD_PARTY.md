@@ -290,9 +290,10 @@ decision before implementation.
   (decision `docs/decisions/2026-11/2026-11-14-01-rust-replaces-the-ue5-host-engine-route-by-benchmark.md`). The
   toolchain is a build tool: nothing from it is vendored, and the workspace's binaries link only Rust's standard
   library.
-- **Crates:** the engine and UI runtime crates in the next two sections ("Engine crates: wgpu and winit" and "UI movie
-  player crates: Ruffle") and their transitive closure, all in `ow-host` only. No other crate of the workspace has a
-  third-party dependency. Each crate added later needs an entry here before it lands (AGENTS.md rule 6).
+- **Crates:** the engine, UI and audio runtime crates in the next three sections ("Engine crates: wgpu and winit", "UI
+  movie player crates: Ruffle", and "Audio playback and Wwise Vorbis decoding crates: cpal, lewton, ww2ogg") and their
+  transitive closure, all in `ow-host` only. No other crate of the workspace has a third-party dependency. Each crate
+  added later needs an entry here before it lands (AGENTS.md rule 6).
 - **Engine candidates for the Phase 0R benchmark:** Bevy, wgpu with winit, and optionally Fyrox. Their prototypes
   live under ignored `local/bench/`, outside the tree. The maintainer picked wgpu with winit on 2026-11-15; Bevy and
   Fyrox are not dependencies. Record: `docs/verification/ENGINE_BENCHMARK.md`.
@@ -402,6 +403,65 @@ its own entry and approval before direct use.
 - **How it is obtained:** cargo fetches the pinned git repositories from GitHub and the registry crates from crates.io
   at build time, checked against `Cargo.lock`. Nothing is vendored: no Ruffle source is in the repository, and no code
   from it is copied into it. The built `ow-host` links them statically; nothing is distributed by the project.
+
+## Audio playback and Wwise Vorbis decoding crates: cpal, lewton, ww2ogg (maintainer approval 2026-12-08)
+
+The maintainer (`zuhuHix`) approved adding these three permissive audio crates on 2026-12-08 (lane
+`lane/a1-wwise-audio-crates`) ONLY to `crates/ow-host/Cargo.toml` (`[dependencies]`), matching the precedent of `wgpu`,
+`winit`, and Ruffle. No other crate in the workspace (including `ow-assets`, which implements the clean-room Wwise
+`.pck`/`.bnk` container reader with stdlib + `ow-core` only) may depend on them, and no other direct third-party crate
+is covered by this approval.
+
+- **cpal** 0.18.2, from crates.io (https://crates.io/crates/cpal/0.18.2), upstream https://github.com/RustAudio/cpal.
+  Licence `Apache-2.0`: the published crate at 0.18.2 ships `LICENSE` (Apache License 2.0), and its Cargo `license`
+  field is `Apache-2.0`. Requires Rust 1.85 or newer (`rust-version`), so the 1.96.0 pin holds.
+- **lewton** 0.10.2, from crates.io (https://crates.io/crates/lewton/0.10.2), upstream
+  https://github.com/RustAudio/lewton. Licence `MIT OR Apache-2.0`: the published crate at 0.10.2 ships `LICENSE`
+  ("Copyright (c) 2016 est31 and contributors", MIT License and Apache License 2.0), and its Cargo `license` field is
+  `MIT OR Apache-2.0`. Pure-Rust Ogg Vorbis PCM decoder.
+- **ww2ogg** 0.1.0, from crates.io (https://crates.io/crates/ww2ogg/0.1.0), upstream
+  https://github.com/coconutbird/ww2ogg-rs. Licence `BSD-3-Clause` per its Cargo `license` field (the published crate
+  tarball omits a standalone license file; upstream repository carries BSD-3-Clause matching the original C++ `ww2ogg`).
+  Pure-Rust Wwise RIFF/RIFX Vorbis (`.wem`) to standard Ogg Vorbis converter with built-in standard and aoTuV 6.03
+  codebook libraries.
+- **Use:** `crates/ow-host` only, pinned exactly (`=0.18.2`, `=0.10.2`, `=0.1.0`) with default features: converting
+  player-installed BL2 Wwise `.wem` blobs to Ogg Vorbis (`ww2ogg`), decoding Vorbis streams to `f32` PCM (`lewton`),
+  and playing mixed stereo audio through the host OS backend (`cpal`, WASAPI on Windows), degrading gracefully when no
+  audio output device is present. `tests/crate_edges_test.py` allows these three crates only in `ow-host`'s
+  `[dependencies]`, only at those exact versions from crates.io, and refuses them in any other crate or table.
+- **Transitive closure** (`Cargo.lock` after the change, read with `cargo metadata --format-version 1 --locked` on
+  2026-12-08): 454 third-party packages total across the workspace (440 previously from `wgpu` + `winit` + Ruffle, plus
+  14 added by `cpal` + `lewton` + `ww2ogg`; 0 existing locked packages changed or removed):
+  - All 14 newly added packages come from the crates.io registry (`registry+https://github.com/rust-lang/crates.io-index`,
+    bringing crates.io packages from 423 to 437; the 17 pinned `ruffle-rs` git packages are unchanged):
+    `cpal` 0.18.2 (`Apache-2.0`), `lewton` 0.10.2 (`MIT OR Apache-2.0`), `ww2ogg` 0.1.0 (`BSD-3-Clause`),
+    `dasp_sample` 0.11.0 (`MIT OR Apache-2.0`), `ogg` 0.8.0 (`BSD-3-Clause`), `tinyvec` 1.13.3
+    (`Zlib OR Apache-2.0 OR MIT`), `alsa` 0.11.0 (`Apache-2.0/MIT`), `alsa-sys` 0.4.0 (`MIT`), `coreaudio-rs` 0.14.2
+    (`MIT/Apache-2.0`), `mach2` 0.6.0 (`BSD-2-Clause OR MIT OR Apache-2.0`), and four Apple bindings
+    `objc2-audio-toolbox` / `objc2-avf-audio` / `objc2-core-audio` / `objc2-core-audio-types` 0.3.2
+    (`Zlib OR Apache-2.0 OR MIT`).
+  - Of the 454 total third-party packages across all targets, 300 are compiled on Windows
+    (`cargo tree -p ow-host -e normal,build --locked`), 441 are reached across all targets
+    (`cargo tree -p ow-host --target all -e normal,build --locked`), and 13 are locked-only (not built with default
+    features on any target: 12 optional `objc2-*` crates and `zlib-rs`; `dispatch2` is now reached on Apple targets by
+    the new `objc2-*` audio bindings).
+  - Licence expressions across all 454 third-party packages as each crate's Cargo `license` field states them:
+    `MIT OR Apache-2.0` 223, `MIT` 84, `Apache-2.0 OR MIT` 30, `MIT/Apache-2.0` 20, `Unicode-3.0` 18,
+    `Zlib OR Apache-2.0 OR MIT` 15, `Apache-2.0` 11, `Unlicense OR MIT` 8,
+    `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` 6, `MIT OR Apache-2.0 OR Zlib` 6, `Apache-2.0/MIT` 4,
+    `BSD-3-Clause` 4, `Zlib` 3, `BSD-2-Clause OR Apache-2.0 OR MIT` 2, `BSD-3-Clause OR Apache-2.0` 2,
+    `BSD-3-Clause OR MIT OR Apache-2.0` 2, `ISC` 2, `MIT OR Apache-2.0 OR LGPL-2.1-or-later` 2,
+    `MIT OR Zlib OR Apache-2.0` 2, `Unlicense/MIT` 2, `(Apache-2.0 OR MIT) AND BSD-3-Clause` 1,
+    `(MIT OR Apache-2.0) AND Unicode-3.0` 1, `0BSD OR MIT OR Apache-2.0` 1, `Apache-2.0 / MIT` 1,
+    `Apache-2.0 AND MIT` 1, `Apache-2.0 OR GPL-2.0-only` 1, `BSD-2-Clause` 1, `BSD-2-Clause OR MIT OR Apache-2.0` 1.
+    No newly added crate carries any copyleft licence or copyleft option, and no crate in the 454-package closure is
+    under a copyleft-only licence.
+- **Dual-licensed crates with a copyleft option:** unchanged from the Ruffle entry above (`self_cell` 1.3.0 taking
+  `Apache-2.0`, and `r-efi` 5.3.0 / 6.0.0 taking `MIT OR Apache-2.0`). None of the 14 newly added audio crates mentions
+  GPL, LGPL, AGPL, MPL, or any other copyleft licence.
+- **How it is obtained:** cargo downloads the crates from crates.io at build time, checked against the checksums in
+  `Cargo.lock`. Nothing is vendored: no crate source is in the repository, and no code from them is copied into it.
+  The built `ow-host` links them statically; nothing is distributed by the project.
 
 ## Tools CI installs for the tests (Node.js, numpy, Pillow)
 
