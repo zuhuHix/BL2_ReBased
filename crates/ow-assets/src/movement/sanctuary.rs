@@ -17,7 +17,7 @@ use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::ObjectSpace;
 
 use super::collide::CollisionWorld;
-use super::level::{self, CollisionCensus, LevelCollision};
+use super::level::{self, CollisionCensus, CollisionOptions, LevelCollision};
 use super::mover::{MovementParams, Mover, Physics};
 use super::walk::{self, SANCTUARY_SCRIPT, WalkReport};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,22 @@ use crate::scene::{Scene, SceneAssets};
 
 /// The map the walk loads.
 pub const MAP: &str = "Sanctuary_P";
+
+/// Kismet-streamed airborne/takeoff sublevels excluded when loading Sanctuary in its landed state
+/// (`docs/decisions/2026-09/2026-09-25-01-landed-walk-excludes-sanctuary-outer.md`).
+pub const SANCTUARY_LANDED_EXCLUDED_LEVELS: [&str; 1] = ["Sanctuary_Outer"];
+
+/// Returns the sublevel names excluded for landed play/viewing of `map` (empty for non-Sanctuary maps).
+pub fn landed_excluded_levels(map: &str) -> Vec<String> {
+    if map.eq_ignore_ascii_case("Sanctuary_P") || map.eq_ignore_ascii_case("Sanctuary") {
+        SANCTUARY_LANDED_EXCLUDED_LEVELS
+            .iter()
+            .map(|&name| name.to_string())
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
 
 /// Samples printed: one every this many ticks (a quarter second at 1/60 s).
 pub const SAMPLE_EVERY: u64 = 15;
@@ -89,7 +105,25 @@ pub fn load(cooked: &Path, map: &str) -> Result<Loaded, String> {
 }
 
 /// [`load`] with the persistent level read from `file` when given (the file [`resolve_map`] selected).
+/// Uses the H4 `--walk` collision baseline (`level::build`, hulls only) so `--walk` stays bit-identical.
 pub fn load_at(cooked: &Path, map: &str, file: Option<&Path>) -> Result<Loaded, String> {
+    load_with_options_at(cooked, map, file, &CollisionOptions::walk_default())
+}
+
+/// Loads map `map` for `--play` mode: excludes airborne-only landed Sanctuary sublevels (`Sanctuary_Outer` on
+/// `Sanctuary_P`) and builds full collision (`RB_BodySetup` hulls + per-polygon static mesh fallback + BSP + terrain).
+pub fn load_for_play_at(cooked: &Path, map: &str, file: Option<&Path>) -> Result<Loaded, String> {
+    let options = CollisionOptions::full_play(landed_excluded_levels(map));
+    load_with_options_at(cooked, map, file, &options)
+}
+
+/// Loads map `map` and builds collision according to `options`.
+pub fn load_with_options_at(
+    cooked: &Path,
+    map: &str,
+    file: Option<&Path>,
+    options: &CollisionOptions,
+) -> Result<Loaded, String> {
     let started = Instant::now();
     let mut defs = DefStore::open(cooked.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off)
         .map_err(|e| format!("definition store: {e}"))?;
@@ -99,7 +133,7 @@ pub fn load_at(cooked: &Path, map: &str, file: Option<&Path>) -> Result<Loaded, 
     let scene = Scene::load_at(&mut defs, &mut space, &assets, &name, file).map_err(|e| format!("scene: {e}"))?;
     let scene_time = started.elapsed();
     let built = Instant::now();
-    let collision = level::build(&scene, &mut defs, &mut space);
+    let collision = level::build_with_options(&scene, &mut defs, &mut space, options);
     let build_time = built.elapsed();
     let mut text = String::new();
     let _ = writeln!(
@@ -232,6 +266,29 @@ fn census_text(out: &mut String, c: &CollisionCensus) {
         c.brushes,
         c.brushes_refused.values().sum::<usize>()
     );
+    if c.skipped_excluded_level > 0
+        || c.placed_per_poly > 0
+        || c.bsp_brushes > 0
+        || c.terrain_brushes > 0
+    {
+        let hull_brushes = c
+            .brushes
+            .saturating_sub(c.per_poly_brushes)
+            .saturating_sub(c.bsp_brushes)
+            .saturating_sub(c.terrain_brushes);
+        let _ = writeln!(
+            out,
+            "  full-play breakdown: excluded-level placements {}, hull brushes {}, per-poly {} placements ({} brushes), BSP {} models ({} brushes), terrain {} meshes ({} brushes)",
+            c.skipped_excluded_level,
+            hull_brushes,
+            c.placed_per_poly,
+            c.per_poly_brushes,
+            c.bsp_models,
+            c.bsp_brushes,
+            c.terrain_meshes,
+            c.terrain_brushes
+        );
+    }
     let by_level: Vec<String> = c.brushes_by_level.iter().map(|(l, n)| format!("{l} {n}")).collect();
     let _ = writeln!(out, "  brushes by level: {}", by_level.join(", "));
     let beyond = c

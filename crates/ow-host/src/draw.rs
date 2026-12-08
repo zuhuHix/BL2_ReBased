@@ -644,6 +644,9 @@ pub struct Batch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PlanStats {
     pub placements: usize,
+    /// Skipped because their owning sublevel was listed in `excluded_levels` (e.g. `Sanctuary_Outer` for landed
+    /// Sanctuary; `docs/decisions/2026-09/2026-09-25-01-landed-walk-excludes-sanctuary-outer.md`).
+    pub excluded_level: usize,
     /// Hidden by their serialized flags.
     pub hidden: usize,
     /// Not hidden by serialized flags, but excluded as a visual helper (`hidden_visual_mesh`: `Blocking_Cube`,
@@ -946,6 +949,17 @@ impl DrawPlan {
         library: Option<&MaterialLibrary>,
         lighting: Option<&SceneLighting>,
     ) -> DrawPlan {
+        Self::build_lit_excluding(scene, library, lighting, &[])
+    }
+
+    /// [`DrawPlan::build_lit`], skipping any placement whose owning sublevel matches an entry in `excluded_levels`
+    /// (ASCII case-insensitive, e.g. `Sanctuary_Outer` for landed Sanctuary rendering).
+    pub fn build_lit_excluding(
+        scene: &Scene,
+        library: Option<&MaterialLibrary>,
+        lighting: Option<&SceneLighting>,
+        excluded_levels: &[String],
+    ) -> DrawPlan {
         let mut stats = PlanStats::default();
         let mut lightings: Vec<LightingSlot> = Vec::new();
         let mut lighting_ids: DetMap<LightingKey, u32> = DetMap::new();
@@ -957,11 +971,19 @@ impl DrawPlan {
         let mut dynamic_entries: DetMap<ExportKey, Vec<(BatchKey, usize)>> = DetMap::new();
         for (key, p) in scene.placements.iter() {
             stats.placements += 1;
+            let level_name = scene.levels.get(key.level as usize).map(|l| l.name.as_str());
+            if level_name.is_some_and(|name| {
+                excluded_levels
+                    .iter()
+                    .any(|ex| ex.eq_ignore_ascii_case(name))
+            }) {
+                stats.excluded_level += 1;
+                continue;
+            }
             if p.is_hidden() {
                 stats.hidden += 1;
                 continue;
             }
-            let level_name = scene.levels.get(key.level as usize).map(|l| l.name.as_str());
             let effective = scene.effective_materials(p);
             if hidden_visual_mesh(&p.mesh, &effective, &p.path, level_name, p.is_hidden()) {
                 stats.hidden_helpers += 1;

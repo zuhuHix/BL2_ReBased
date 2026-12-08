@@ -451,3 +451,657 @@ fn disabling_a_collision_source_lets_traces_and_mover_pass_through_and_reenablin
     let reblocked = world.trace(&shape, [0.0, 0.0, REST], [300.0, 0.0, REST]);
     assert_eq!(reblocked, blocked);
 }
+
+#[test]
+fn landed_excluded_levels_matches_sanctuary_case_insensitively() {
+    use super::sanctuary::{SANCTUARY_LANDED_EXCLUDED_LEVELS, landed_excluded_levels};
+    assert_eq!(SANCTUARY_LANDED_EXCLUDED_LEVELS, ["Sanctuary_Outer"]);
+    assert_eq!(landed_excluded_levels("Sanctuary_P"), vec!["Sanctuary_Outer"]);
+    assert_eq!(landed_excluded_levels("sanctuary_p"), vec!["Sanctuary_Outer"]);
+    assert_eq!(landed_excluded_levels("Sanctuary"), vec!["Sanctuary_Outer"]);
+    assert!(landed_excluded_levels("Glacial_P").is_empty());
+}
+
+#[test]
+fn full_play_collision_covers_excluded_levels_per_poly_fallback_bsp_and_terrain() {
+    use super::level::{self, CollisionOptions};
+    use crate::mesh::{MeshAsset, MeshLod, MeshSection, MeshVertex};
+    use crate::scene::{
+        ActorPose, ComponentPose, ExportKey, HiddenFlags, Holder, LevelModels, MeshStatus, Placement, Pose, Scene,
+        SceneAssets, SceneLevel, SceneMesh, TerrainActor,
+    };
+    use ow_core::{PackageName, ParityMode};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder, ints, words};
+
+    fn f32s(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+    fn i32s(values: &[i32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+    fn u32s(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+    fn bulk(stride: u32, rows: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = u32s(&[stride, rows.len() as u32]);
+        for r in rows {
+            out.extend_from_slice(r);
+        }
+        out
+    }
+
+    // Minimal Core.upk and Engine.upk declaring Actor + PrimitiveComponent collision flags.
+    let core_bytes = {
+        let mut d = Declarations::new(&["Float", "Int"]);
+        let object = d.cls("Object", 0);
+        d.default_object(object, "Object");
+        let vector = d.struct_in(object, "Vector", 0, None);
+        for f in ["Z", "Y", "X"] {
+            d.prop("Float", vector, f, 0);
+        }
+        let rotator = d.struct_in(object, "Rotator", 0, None);
+        for f in ["Roll", "Yaw", "Pitch"] {
+            d.prop("Int", rotator, f, 0);
+        }
+        let component = d.cls("Component", object);
+        d.default_object(component, "Component");
+        d.build()
+    };
+    let engine_bytes = {
+        let mut d = Declarations::new(&["Bool", "Float", "Struct"]);
+        let core = d.p.add_import("Core", "Package", 0, "Core");
+        let object = d.p.add_import("Core", "Class", core, "Object");
+        let component = d.p.add_import("Core", "Class", core, "Component");
+        let vector = d.p.add_import("Core", "ScriptStruct", object, "Vector");
+        let rotator = d.p.add_import("Core", "ScriptStruct", object, "Rotator");
+
+        let actor = d.cls("Actor", object);
+        d.prop("Bool", actor, "bCollideActors", 0);
+        d.prop("Bool", actor, "bBlockActors", 0);
+        d.prop("Struct", actor, "Location", vector);
+        d.prop("Struct", actor, "Rotation", rotator);
+        d.prop("Float", actor, "DrawScale", 0);
+        d.prop("Struct", actor, "DrawScale3D", vector);
+        let mut actor_cdo = ints(&[0]);
+        actor_cdo.extend(d.p.bool_tag("bCollideActors", true));
+        actor_cdo.extend(d.p.bool_tag("bBlockActors", true));
+        actor_cdo.extend(d.p.float_tag("DrawScale", 1.0));
+        actor_cdo.extend(d.p.struct_tag("DrawScale3D", "Vector", &f32s(&[1.0, 1.0, 1.0])));
+        actor_cdo.extend_from_slice(&d.none);
+        d.p.add_export(actor, "Default__Actor", actor_cdo);
+
+        let actor_comp = d.cls("ActorComponent", component);
+        d.default_object(actor_comp, "ActorComponent");
+        let prim = d.cls("PrimitiveComponent", actor_comp);
+        for flag in ["CollideActors", "BlockActors", "BlockNonZeroExtent"] {
+            d.prop("Bool", prim, flag, 0);
+        }
+        let mut prim_cdo = ints(&[0]);
+        for flag in ["CollideActors", "BlockActors", "BlockNonZeroExtent"] {
+            prim_cdo.extend(d.p.bool_tag(flag, true));
+        }
+        prim_cdo.extend_from_slice(&d.none);
+        d.p.add_export(prim, "Default__PrimitiveComponent", prim_cdo);
+
+        let smc = d.cls("StaticMeshComponent", prim);
+        d.default_object(smc, "StaticMeshComponent");
+        for (name, sup) in [
+            ("StaticMeshActor", actor),
+            ("InterpActor", actor),
+            ("World", object),
+            ("Level", object),
+            ("Model", object),
+            ("Terrain", actor),
+            ("RB_BodySetup", object),
+        ] {
+            let cls = d.cls(name, sup);
+            d.default_object(cls, name);
+        }
+        d.build()
+    };
+
+    // Synthetic persistent level FloorTest_P.upk with:
+    // - StaticMeshActor_NoBody + StaticMeshComponent_NoBody (blocking, NoBody mesh)
+    // - StaticMeshActor_EmptyHull + StaticMeshComponent_EmptyHull (blocking, empty RB_BodySetup)
+    // - InterpActor_Sky + StaticMeshComponent_Sky (owner bCollideActors=false)
+    // - Engine.Model (1 solid BSP floor quad at x=3000..3400, y=0..400, z=200)
+    // - Engine.Terrain (2x2 flat patches at location=(4000,0,300), scale=(256,256,1))
+    let (main_pkg_bytes, comp_nobody, comp_empty, comp_sky, empty_body_export, terrain_export) = {
+        let mut p = PackageBuilder::new_empty();
+        p.names(["None"]);
+        let engine = p.add_import("Core", "Package", 0, "Engine");
+        let cls_world = p.add_import("Core", "Class", engine, "World");
+        let cls_level = p.add_import("Core", "Class", engine, "Level");
+        let cls_sma = p.add_import("Core", "Class", engine, "StaticMeshActor");
+        let cls_interp = p.add_import("Core", "Class", engine, "InterpActor");
+        let cls_smc = p.add_import("Core", "Class", engine, "StaticMeshComponent");
+        let cls_body = p.add_import("Core", "Class", engine, "RB_BodySetup");
+        let cls_model = p.add_import("Core", "Class", engine, "Model");
+        let cls_terrain = p.add_import("Core", "Class", engine, "Terrain");
+
+        let world = p.add_export(cls_world, "TheWorld", vec![0u8; 4]);
+        let mut lvl_exp = Export::new(cls_level, "PersistentLevel", vec![0u8; 4]);
+        lvl_exp.outer = world;
+        let level = p.add_export_with(lvl_exp);
+
+        let make_actor = |p: &mut PackageBuilder, cls: i32, name: &str, collide: bool| -> i32 {
+            let mut body = vec![0u8; 26];
+            body.extend(p.bool_tag("bCollideActors", collide));
+            body.extend(p.bool_tag("bBlockActors", collide));
+            body.extend(p.none());
+            let mut exp = Export::new(cls, name, body);
+            exp.outer = level;
+            p.add_export_with(exp)
+        };
+        let make_comp = |p: &mut PackageBuilder, outer: i32, name: &str| -> i32 {
+            let mut body = vec![0u8; 8];
+            body.extend(p.bool_tag("CollideActors", true));
+            body.extend(p.bool_tag("BlockActors", true));
+            body.extend(p.bool_tag("BlockNonZeroExtent", true));
+            body.extend(p.none());
+            let mut exp = Export::new(cls_smc, name, body);
+            exp.outer = outer;
+            p.add_export_with(exp)
+        };
+
+        let a_nb = make_actor(&mut p, cls_sma, "StaticMeshActor_NoBody", true);
+        let c_nb = make_comp(&mut p, a_nb, "StaticMeshComponent_NoBody");
+        let a_eh = make_actor(&mut p, cls_sma, "StaticMeshActor_EmptyHull", true);
+        let c_eh = make_comp(&mut p, a_eh, "StaticMeshComponent_EmptyHull");
+        let a_sky = make_actor(&mut p, cls_interp, "InterpActor_Sky", false);
+        let c_sky = make_comp(&mut p, a_sky, "StaticMeshComponent_Sky");
+
+        // Empty RB_BodySetup (no AggGeom tag -> empty hulls).
+        let mut empty_body = vec![0u8; 4];
+        empty_body.extend(p.none());
+        let body_exp = p.add_export(cls_body, "RB_BodySetup_Empty", empty_body);
+
+        // Persistent-level root Engine.Model with 1 solid floor quad at z=200, x=3000..3400, y=0..400.
+        let model_exp = p.add_export(cls_model, "Model_0", Vec::new());
+        p.set_outer(model_exp, level);
+        let plane = [0.0f32, 0.0, 1.0, 200.0];
+        let mut m_payload = words(&[0]);
+        m_payload.extend(p.none());
+        m_payload.extend(vec![0u8; 28]); // root prefix
+        m_payload.extend(bulk(
+            12,
+            &[
+                f32s(&[0.0, 0.0, 1.0]),
+                f32s(&[1.0, 0.0, 0.0]),
+                f32s(&[0.0, -1.0, 0.0]),
+            ],
+        ));
+        m_payload.extend(bulk(
+            12,
+            &[
+                f32s(&[3000.0, 0.0, 200.0]),
+                f32s(&[3400.0, 0.0, 200.0]),
+                f32s(&[3400.0, 400.0, 200.0]),
+                f32s(&[3000.0, 400.0, 200.0]),
+            ],
+        ));
+        let mut node = f32s(&plane);
+        node.extend(i32s(&[0, 0, 0, 0, 0, -1, -1, -1, -1, (4u32 << 16) as i32, -1, -1]));
+        m_payload.extend(bulk(64, &[node]));
+        m_payload.extend(i32s(&[model_exp]));
+        let mut surf = i32s(&[0, 0, 1, 0, 1, 2, 0, 0]);
+        surf.extend(f32s(&plane));
+        surf.extend(i32s(&[0, 0, 0]));
+        m_payload.extend(u32s(&[1]));
+        m_payload.extend(surf);
+        let vert_rows: Vec<Vec<u8>> = (0..4)
+            .map(|i| {
+                let mut v = i32s(&[i, -1]);
+                v.extend(f32s(&[0.0, 0.0, 0.0, 0.0]));
+                v
+            })
+            .collect();
+        m_payload.extend(bulk(24, &vert_rows));
+        p.set_payload(model_exp, m_payload);
+
+        // Flat 2x2 Engine.Terrain at (4000, 0, 300), scale (256, 256, 1) -> x=4000..4512, y=0..512, z=300.
+        let mut t_payload = vec![0u8; 26];
+        t_payload.extend(p.int_tag("NumPatchesX", 2));
+        t_payload.extend(p.int_tag("NumPatchesY", 2));
+        t_payload.extend(p.struct_tag("Location", "Vector", &f32s(&[4000.0, 0.0, 300.0])));
+        t_payload.extend(p.struct_tag("Rotation", "Rotator", &i32s(&[0, 0, 0])));
+        t_payload.extend(p.float_tag("DrawScale", 1.0));
+        t_payload.extend(p.struct_tag("DrawScale3D", "Vector", &f32s(&[256.0, 256.0, 1.0])));
+        t_payload.extend(p.none());
+        let heights = [32768u16; 9];
+        t_payload.extend((heights.len() as u32).to_le_bytes());
+        for h in heights {
+            t_payload.extend(h.to_le_bytes());
+        }
+        let info = [0u8; 9];
+        t_payload.extend((info.len() as u32).to_le_bytes());
+        t_payload.extend(info);
+        let mut t_exp = Export::new(cls_terrain, "Terrain_0", t_payload);
+        t_exp.outer = level;
+        let terrain_exp = p.add_export_with(t_exp);
+
+        (p.build(), c_nb, c_eh, c_sky, body_exp, terrain_exp)
+    };
+
+    // Synthetic excluded sublevel FloorTest_Outer.upk with one blocking placement at x=5000..5400, z=400.
+    let (outer_pkg_bytes, comp_outer) = {
+        let mut p = PackageBuilder::new_empty();
+        p.names(["None"]);
+        let engine = p.add_import("Core", "Package", 0, "Engine");
+        let cls_world = p.add_import("Core", "Class", engine, "World");
+        let cls_level = p.add_import("Core", "Class", engine, "Level");
+        let cls_interp = p.add_import("Core", "Class", engine, "InterpActor");
+        let cls_smc = p.add_import("Core", "Class", engine, "StaticMeshComponent");
+
+        let world = p.add_export(cls_world, "TheWorld", vec![0u8; 4]);
+        let mut lvl_exp = Export::new(cls_level, "PersistentLevel", vec![0u8; 4]);
+        lvl_exp.outer = world;
+        let level = p.add_export_with(lvl_exp);
+
+        let mut actor_body = vec![0u8; 26];
+        actor_body.extend(p.bool_tag("bCollideActors", true));
+        actor_body.extend(p.bool_tag("bBlockActors", true));
+        actor_body.extend(p.none());
+        let mut a_exp = Export::new(cls_interp, "InterpActor_Outer", actor_body);
+        a_exp.outer = level;
+        let actor = p.add_export_with(a_exp);
+
+        let mut comp_body = vec![0u8; 8];
+        comp_body.extend(p.bool_tag("CollideActors", true));
+        comp_body.extend(p.bool_tag("BlockActors", true));
+        comp_body.extend(p.bool_tag("BlockNonZeroExtent", true));
+        comp_body.extend(p.none());
+        let mut c_exp = Export::new(cls_smc, "StaticMeshComponent_Outer", comp_body);
+        c_exp.outer = actor;
+        let comp = p.add_export_with(c_exp);
+        (p.build(), comp)
+    };
+
+    let scratch = std::env::temp_dir().join(format!(
+        "ow-assets-f1-full-play-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let files: [(&str, &[u8]); 4] = [
+        ("Core.upk", &core_bytes),
+        ("Engine.upk", &engine_bytes),
+        ("FloorTest_P.upk", &main_pkg_bytes),
+        ("FloorTest_Outer.upk", &outer_pkg_bytes),
+    ];
+    let mut defs = DefStore::from_synthetic(
+        &scratch,
+        &files,
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .expect("synthetic DefStore");
+    let main_pkg_id = defs
+        .code_mut()
+        .1
+        .load(&PackageName::parse("FloorTest_P").unwrap())
+        .expect("load FloorTest_P");
+    let outer_pkg_id = defs
+        .code_mut()
+        .1
+        .load(&PackageName::parse("FloorTest_Outer").unwrap())
+        .expect("load FloorTest_Outer");
+
+    // Build a 400x400 flat quad mesh asset (2 triangles on Z=0).
+    let make_floor_mesh = |body_setup: i32| -> SceneMesh {
+        let mut lod = MeshLod::default();
+        for pos in [
+            [0.0, 0.0, 0.0],
+            [400.0, 0.0, 0.0],
+            [400.0, 400.0, 0.0],
+            [0.0, 400.0, 0.0],
+        ] {
+            let mut v = MeshVertex::default();
+            v.position = pos;
+            v.normal = [0.0, 0.0, 1.0];
+            lod.vertices.push(v);
+        }
+        lod.indices = vec![0, 1, 2, 0, 2, 3];
+        let mut sec = MeshSection::default();
+        sec.face_count = 2;
+        sec.max_vertex = 3;
+        lod.sections.push(sec);
+        let mut asset = MeshAsset::default();
+        asset.body_setup = body_setup;
+        asset.lods.push(lod);
+        SceneMesh {
+            holder: Some(Holder {
+                package: main_pkg_id,
+                file: "FloorTest_P".into(),
+                export: 1,
+            }),
+            status: MeshStatus::Decoded(asset),
+            section_materials: vec![None],
+        }
+    };
+
+    let attached_at = |loc: [f32; 3]| Pose::Attached {
+        actor: ActorPose {
+            location: loc,
+            rotation: Rotator::default(),
+            draw_scale: 1.0,
+            draw_scale3d: [1.0; 3],
+        },
+        component: ComponentPose {
+            translation: [0.0; 3],
+            rotation: Rotator::default(),
+            scale: 1.0,
+            scale3d: [1.0; 3],
+        },
+    };
+
+    let mut scene = Scene::empty("FloorTest_P", SceneAssets::new(scratch.clone()));
+    scene.levels.push(SceneLevel {
+        name: "FloorTest_P".into(),
+        package: main_pkg_id,
+    });
+    scene.levels.push(SceneLevel {
+        name: "FloorTest_Outer".into(),
+        package: outer_pkg_id,
+    });
+    scene.meshes.insert("Meshes.NoBodyFloor".into(), make_floor_mesh(0));
+    scene
+        .meshes
+        .insert("Meshes.EmptyHullFloor".into(), make_floor_mesh(empty_body_export));
+
+    let k_nobody = ExportKey { level: 0, export: comp_nobody };
+    let k_empty = ExportKey { level: 0, export: comp_empty };
+    let k_sky = ExportKey { level: 0, export: comp_sky };
+    let k_outer = ExportKey { level: 1, export: comp_outer };
+
+    scene.placements.insert(
+        k_nobody,
+        Placement {
+            path: "TheWorld.PersistentLevel.StaticMeshActor_NoBody.StaticMeshComponent_NoBody".into(),
+            owner_class: "Engine.StaticMeshActor".into(),
+            mesh: "Meshes.NoBodyFloor".into(),
+            pose: attached_at([0.0, 0.0, 0.0]),
+            hidden: HiddenFlags::default(),
+            materials: Vec::new(),
+        },
+    );
+    scene.placements.insert(
+        k_empty,
+        Placement {
+            path: "TheWorld.PersistentLevel.StaticMeshActor_EmptyHull.StaticMeshComponent_EmptyHull".into(),
+            owner_class: "Engine.StaticMeshActor".into(),
+            mesh: "Meshes.EmptyHullFloor".into(),
+            pose: attached_at([1000.0, 0.0, 100.0]),
+            hidden: HiddenFlags::default(),
+            materials: Vec::new(),
+        },
+    );
+    scene.placements.insert(
+        k_sky,
+        Placement {
+            path: "TheWorld.PersistentLevel.InterpActor_Sky.StaticMeshComponent_Sky".into(),
+            owner_class: "Engine.InterpActor".into(),
+            mesh: "Meshes.NoBodyFloor".into(),
+            pose: attached_at([2000.0, 0.0, 150.0]),
+            hidden: HiddenFlags::default(),
+            materials: Vec::new(),
+        },
+    );
+    scene.placements.insert(
+        k_outer,
+        Placement {
+            path: "TheWorld.PersistentLevel.InterpActor_Outer.StaticMeshComponent_Outer".into(),
+            owner_class: "Engine.InterpActor".into(),
+            mesh: "Meshes.NoBodyFloor".into(),
+            pose: attached_at([5000.0, 0.0, 400.0]),
+            hidden: HiddenFlags::default(),
+            materials: Vec::new(),
+        },
+    );
+    scene.models.insert(0, LevelModels { models: 1, components: 0 });
+    scene.terrains.insert(
+        ExportKey { level: 0, export: terrain_export },
+        TerrainActor {
+            path: "TheWorld.PersistentLevel.Terrain_0".into(),
+            pose: ActorPose {
+                location: [4000.0, 0.0, 300.0],
+                rotation: Rotator::default(),
+                draw_scale: 1.0,
+                draw_scale3d: [256.0, 256.0, 1.0],
+            },
+            components: 0,
+        },
+    );
+
+    let mut space = ObjectSpace::new();
+
+    // 1. Default walk build: no per-poly, no BSP, no terrain -> 0 brushes, matches walk_default() bit-identically.
+    let walk_col = level::build(&scene, &mut defs, &mut space);
+    let walk_opt = level::build_with_options(&scene, &mut defs, &mut space, &CollisionOptions::walk_default());
+    assert_eq!(walk_col, walk_opt);
+    assert_eq!(walk_col.world.brushes().len(), 0);
+    assert_eq!(walk_col.census.mesh_without_body, 3);
+    assert_eq!(walk_col.census.body_empty, 1);
+
+    // 2. Full play build excluding FloorTest_Outer (case-insensitive).
+    let full = level::build_with_options(
+        &scene,
+        &mut defs,
+        &mut space,
+        &CollisionOptions::full_play(vec!["floortest_outer".into()]),
+    );
+    assert_eq!(full.census.skipped_excluded_level, 1);
+    assert_eq!(full.census.placed_per_poly, 2, "NoBody + EmptyHull placed, Sky skipped by owner flags");
+    assert_eq!(full.census.per_poly_brushes, 4, "2 triangles each for NoBody + EmptyHull");
+    assert_eq!(full.census.bsp_models, 1);
+    assert_eq!(full.census.bsp_brushes, 2, "1 quad = 2 BSP triangles");
+    assert_eq!(full.census.terrain_meshes, 1);
+    assert_eq!(full.census.terrain_brushes, 8, "2x2 terrain = 4 quads = 8 triangles");
+    assert_eq!(full.world.brushes().len(), 14);
+    assert_eq!(full.census.brushes_by_level.get("FloorTest_Outer").copied().unwrap_or(0), 0);
+
+    // Check placement_sources mapping & non-overlapping extra BSP/terrain sources.
+    assert_eq!(full.placement_source(&k_nobody), Some(0));
+    assert_eq!(full.placement_source(&k_empty), Some(1));
+    assert_eq!(full.placement_source(&k_sky), None);
+    assert_eq!(full.placement_source(&k_outer), None);
+    assert_eq!(full.extra_source_labels.len(), 2);
+    assert!(full.extra_source_labels.keys().all(|&s| s >= scene.placements.len() as u32));
+    let labels = full.source_labels(&scene);
+    assert!(labels[0].contains("StaticMeshComponent_NoBody"));
+    assert!(labels[1].contains("StaticMeshComponent_EmptyHull"));
+    assert!(labels.iter().any(|l| l.starts_with("BSP FloorTest_P:")));
+    assert!(labels.iter().any(|l| l.starts_with("Terrain FloorTest_P:")));
+
+    // Helper: drop Maya from `z_start` and verify she lands solidly at `expected_z` (or keeps falling if None).
+    let drop_at = |x: f64, y: f64, z_start: f64| -> Mover {
+        let mut m = Mover::spawn(MovementParams::maya(), [x, y, z_start], Rotator::default());
+        for _ in 0..180 {
+            m.tick(&full.world, &MoveInput::default(), DT);
+        }
+        m
+    };
+
+    // Lands solidly on NoBody per-poly floor (z = 0 -> rests at 80 + SKIN).
+    let m_nobody = drop_at(200.0, 200.0, 200.0);
+    assert_eq!(m_nobody.physics, Physics::Walking);
+    assert!(close(m_nobody.location[2], 80.0 + SKIN, 1e-4), "NoBody z={}", m_nobody.location[2]);
+
+    // Lands solidly on empty-hull RB_BodySetup per-poly floor (z = 100 -> rests at 180 + SKIN).
+    let m_empty = drop_at(1200.0, 200.0, 300.0);
+    assert_eq!(m_empty.physics, Physics::Walking);
+    assert!(close(m_empty.location[2], 180.0 + SKIN, 1e-4), "EmptyHull z={}", m_empty.location[2]);
+
+    // Falls straight through Sky InterpActor whose owner has bCollideActors=false.
+    let m_sky = drop_at(2200.0, 200.0, 350.0);
+    assert_eq!(m_sky.physics, Physics::Falling);
+    assert!(m_sky.location[2] < 0.0, "Sky should not block: z={}", m_sky.location[2]);
+
+    // Lands solidly on BSP quad floor (z = 200 -> rests at 280 + SKIN).
+    let m_bsp = drop_at(3200.0, 200.0, 400.0);
+    assert_eq!(m_bsp.physics, Physics::Walking);
+    assert!(close(m_bsp.location[2], 280.0 + SKIN, 1e-4), "BSP z={}", m_bsp.location[2]);
+
+    // Lands solidly on Terrain floor (z = 300 -> rests at 380 + SKIN).
+    let m_terrain = drop_at(4256.0, 256.0, 500.0);
+    assert_eq!(m_terrain.physics, Physics::Walking);
+    assert!(close(m_terrain.location[2], 380.0 + SKIN, 1e-4), "Terrain z={}", m_terrain.location[2]);
+
+    // Falls straight through excluded level FloorTest_Outer.
+    let m_outer = drop_at(5200.0, 200.0, 600.0);
+    assert_eq!(m_outer.physics, Physics::Falling);
+    assert!(m_outer.location[2] < 0.0, "Excluded outer level should not block: z={}", m_outer.location[2]);
+
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+#[ignore]
+fn sanctuary_landed_full_play_collision_and_floor_drops() {
+    use std::path::Path;
+    use std::time::Instant;
+    use super::level::{self, CollisionOptions};
+    use super::sanctuary;
+
+    let cooked = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole");
+
+    // 1. Verify `--walk` baseline remains 100% bit-identical (`fd6551c9598c8ec7`).
+    let walk_run = sanctuary::run(cooked).expect("sanctuary --walk run");
+    assert!(walk_run.passed, "baseline --walk must pass:\n{}", walk_run.text);
+    assert!(
+        walk_run.text.contains("digest fd6551c9598c8ec7"),
+        "baseline --walk digest changed!\n{}",
+        walk_run.text
+    );
+
+    // 2. Load Sanctuary for full play (excludes Sanctuary_Outer, includes per-poly + BSP + terrain).
+    let t_load = Instant::now();
+    let loaded = sanctuary::load_for_play_at(cooked, sanctuary::MAP, None).expect("load_for_play_at");
+    let total_load_s = ow_core::fmt::fmt_f(t_load.elapsed().as_secs_f64(), 2);
+    println!("=== FULL PLAY LOAD ({total_load_s} s total) ===");
+    print!("{}", loaded.text);
+
+    // Verify all 29 Sanctuary_Outer placements were excluded and 0 brushes belong to Sanctuary_Outer.
+    let outer_placements: Vec<String> = loaded
+        .scene
+        .placements
+        .iter()
+        .filter(|(k, _)| loaded.scene.levels[k.level as usize].name.eq_ignore_ascii_case("Sanctuary_Outer"))
+        .map(|(_, p)| format!("{} ({})", p.path, p.mesh))
+        .collect();
+    println!("=== EXCLUDED Sanctuary_Outer PLACEMENTS ({}) ===", outer_placements.len());
+    for line in &outer_placements {
+        println!("  {line}");
+    }
+    assert_eq!(outer_placements.len(), 29, "expected 29 Sanctuary_Outer placements in scene");
+    assert_eq!(loaded.collision.census.skipped_excluded_level, 29);
+    assert_eq!(
+        loaded.collision.census.brushes_by_level.get("Sanctuary_Outer").copied().unwrap_or(0),
+        0,
+        "Sanctuary_Outer must contribute 0 collision brushes"
+    );
+    assert!(loaded.collision.census.placed_per_poly > 0, "expected per-poly fallback placements");
+    assert!(loaded.collision.census.per_poly_brushes > 0, "expected per-poly triangle brushes");
+    assert!(loaded.collision.census.bsp_brushes > 0, "expected BSP triangle brushes");
+    assert!(loaded.collision.census.terrain_brushes > 0, "expected terrain triangle brushes");
+
+    // Verify placement_sources and extra_source_labels do not overlap.
+    let max_placement_source = loaded.collision.placement_sources.values().copied().max().unwrap_or(0);
+    let min_extra_source = loaded.collision.extra_source_labels.keys().copied().min().unwrap_or(u32::MAX);
+    assert!(
+        min_extra_source > max_placement_source,
+        "extra sources ({min_extra_source}) must not overlap placement sources (max {max_placement_source})"
+    );
+    let labels = loaded.collision.source_labels(&loaded.scene);
+    for (&src, expected_label) in loaded.collision.extra_source_labels.iter() {
+        assert_eq!(labels.get(src as usize).map(String::as_str), Some(expected_label.as_str()));
+    }
+
+    // 3. Measure isolated build_with_options timing and scripted walk timing.
+    let mut defs = loaded.defs;
+    let mut space = loaded.space;
+    let t_build = Instant::now();
+    let rebuilt = level::build_with_options(
+        &loaded.scene,
+        &mut defs,
+        &mut space,
+        &CollisionOptions::full_play(sanctuary::landed_excluded_levels(sanctuary::MAP)),
+    );
+    let build_s = ow_core::fmt::fmt_f(t_build.elapsed().as_secs_f64(), 3);
+    println!(
+        "isolated build_with_options: {build_s} s, total brushes={}",
+        rebuilt.world.brushes().len()
+    );
+
+    let mut spawn_out = String::new();
+    let mut walk_mover = sanctuary::spawn(&loaded.scene, &rebuilt.world, &mut spawn_out).expect("spawn");
+    print!("{spawn_out}");
+    let t_walk = Instant::now();
+    let walk_report = sanctuary::scripted_walk(&rebuilt.world, &mut walk_mover);
+    let walk_s = ow_core::fmt::fmt_f(t_walk.elapsed().as_secs_f64(), 3);
+    println!(
+        "full-play scripted walk ({} ticks): {walk_s} s, passed={}, fell_through={}, stuck={}, lowest_z={}",
+        walk_report.ticks,
+        walk_report.passed(),
+        walk_report.fell_through,
+        walk_report.stuck,
+        ow_core::fmt::fmt_f(walk_report.lowest_z, 2)
+    );
+    assert!(walk_report.passed(), "full-play scripted walk should pass");
+
+    // 4. Drop Maya at key Sanctuary coordinates across town (spawn, plaza, terrain roads, Roland's HQ / Archives,
+    // Dr. Zed's, Moxxi's, Pierce Station, Scooter's stairs).
+    let probes: &[(&str, [f64; 3], f64, f64)] = &[
+        ("Spawn (player start)", [655.6, -6348.9, 2860.0], 2700.0, 2900.0),
+        ("Main street / south plaza", [8424.0, -1500.0, 3850.0], 3550.0, 3800.0),
+        ("Central plinth ring (west)", [8000.0, 632.0, 3950.0], 3650.0, 3850.0),
+        ("Central plaza north", [8424.0, 1500.0, 3950.0], 3550.0, 3800.0),
+        ("Central plaza terrain (east)", [9600.0, 632.0, 3850.0], 3600.0, 3800.0),
+        ("Roland's HQ / Archives upper", [12480.0, 857.3, 4456.0], 4300.0, 4400.0),
+        ("Roland's HQ / Archives center", [12600.0, 650.0, 4456.0], 4300.0, 4370.0),
+        ("Dr. Zed's clinic interior", [8600.0, -4500.0, 3850.0], 3600.0, 3800.0),
+        ("Moxxi's interior", [4000.0, 5200.0, 3800.0], 3550.0, 3750.0),
+        ("Pierce Station / north plaza", [8900.0, 3100.0, 3900.0], 3650.0, 3850.0),
+        ("Moxxi's exterior / north street", [7500.0, 4800.0, 3850.0], 3500.0, 3800.0),
+        ("Scooter's stairs", [6200.0, -2800.0, 3600.0], 2800.0, 3550.0),
+    ];
+
+    println!("\n=== FLOOR DROP PROBES ===");
+    let mut failures = Vec::new();
+    for &(label, start, min_z, max_z) in probes {
+        let mut m = Mover::spawn(MovementParams::maya(), start, Rotator::default());
+        let lifted = m.lift_out_of_solid(&rebuilt.world);
+        for _ in 0..240 {
+            m.tick(&rebuilt.world, &MoveInput::default(), DT);
+        }
+        let down = rebuilt.world.trace(
+            &m.params.shape,
+            m.location,
+            [m.location[0], m.location[1], m.location[2] - 20.0],
+        );
+        let hit_label = down
+            .brush
+            .and_then(|bi| rebuilt.world.brushes().get(bi as usize))
+            .and_then(|b| labels.get(b.source as usize))
+            .map(String::as_str)
+            .unwrap_or("<none>");
+        let z_txt = ow_core::fmt::fmt_f(m.location[2], 2);
+        println!(
+            "  {label:32} start=({},{},{}) lift={lifted:?} -> z={z_txt} physics={:?} on={hit_label}",
+            ow_core::fmt::fmt_f(start[0], 1),
+            ow_core::fmt::fmt_f(start[1], 1),
+            ow_core::fmt::fmt_f(start[2], 1),
+            m.physics
+        );
+        if m.physics != Physics::Walking || m.location[2] < min_z || m.location[2] > max_z {
+            failures.push(format!(
+                "{label}: z={z_txt} physics={:?} on={hit_label} (expected [{min_z}, {max_z}])",
+                m.physics
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "floor drop probe failures:\n{}", failures.join("\n"));
+}
