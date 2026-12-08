@@ -9,6 +9,7 @@ pub mod aim_profiles;
 pub mod animation;
 pub mod bsp;
 pub mod gestalt_mesh;
+pub mod swf_movie;
 pub mod collision;
 pub mod mesh;
 pub mod movement;
