@@ -106,13 +106,15 @@ impl Influence {
     }
 }
 
-/// A vertex at the bind pose: a wedge of the export (its point's position and influences, its own UV).
+/// A vertex at the bind pose: a wedge of the export (its point's position and influences, its own UV0 and UV1).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkinVertex {
     /// In uu, in the mesh's frame.
     pub position: [f32; 3],
     pub uv: [f32; 2],
+    /// Secondary texture coordinates (UV set 1, used by `Master_Gun` `p_Pattern` / `p_Decal`; equals `uv` when absent).
+    pub uv1: [f32; 2],
     /// The welded point the vertex came from (vertices that share a point share its position and weights).
     pub point: usize,
     /// One to [`MAX_INFLUENCES`] influences.
@@ -124,9 +126,16 @@ impl SkinVertex {
         SkinVertex {
             position,
             uv,
+            uv1: uv,
             point,
             influences,
         }
+    }
+
+    /// Sets the secondary UV set (`uv1`) on this vertex.
+    pub fn with_uv1(mut self, uv1: [f32; 2]) -> Self {
+        self.uv1 = uv1;
+        self
     }
 }
 

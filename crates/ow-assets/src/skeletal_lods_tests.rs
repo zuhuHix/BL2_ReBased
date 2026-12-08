@@ -924,3 +924,137 @@ fn lod0_to_skeletal_mesh_refuses_bad_socket_export_and_import_refs() {
         Err(LodCountError::Socket { index, .. }) if index == missing_bone_ref
     ));
 }
+
+#[test]
+fn lod0_to_skeletal_mesh_decodes_uv1_when_two_uv_sets_present_and_preserves_through_gestalt_filter() {
+    use crate::gestalt_mesh::{DecodedGestaltDef, GestaltPartInfo, filter_gestalt_mesh};
+
+    let mut b = PackageBuilder::new_empty();
+    b.names(["None"]);
+    let skel_cls = b.add_import("Core", "Class", 0, "SkeletalMesh");
+    let mat = b.add_import("ToyPkg", "Material", 0, "ToyMat");
+
+    let mut payload = words(&[0]);
+    let none = b.none();
+    payload.extend(b.array_tag("LODInfo", 1, &none));
+    payload.extend(b.none());
+
+    for f in [0.0f32, 0.0, 0.0, 100.0, 100.0, 100.0, 150.0] {
+        payload.extend(f.to_le_bytes());
+    }
+    payload.extend(words(&[1]));
+    payload.extend(mat.to_le_bytes());
+    payload.extend(vec![0u8; 24]);
+
+    payload.extend(words(&[1]));
+    let root_name = b.name("ToyRoot");
+    payload.extend(root_name.to_le_bytes());
+    payload.extend(0i32.to_le_bytes());
+    payload.extend(words(&[0]));
+    for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] {
+        payload.extend(f.to_le_bytes());
+    }
+    payload.extend(0i32.to_le_bytes());
+    payload.extend(0i32.to_le_bytes());
+    payload.extend(words(&[u32::MAX]));
+    payload.extend(1i32.to_le_bytes()); // depth
+    payload.extend(1i32.to_le_bytes()); // lod_count
+
+    let base = {
+        let mut probe = b.clone();
+        probe.add_export(skel_cls, "ToyUv1Mesh", payload.clone());
+        let pkg = Package::from_decoded(Default::default(), "uv1_probe".into(), probe.build()).unwrap();
+        pkg.object(1).unwrap().offset as usize
+    };
+    let lod_at = base + payload.len();
+
+    let mut lod = words(&[1]);
+    lod.extend([0u8, 0, 0, 0]);
+    lod.extend(words(&[0, 1]));
+    lod.push(0);
+    // Index buffer: 3 u16 indices.
+    lod.extend(words(&[1]));
+    lod.push(2);
+    lod.extend(words(&[2, 3]));
+    for idx in [0u16, 1, 2] {
+        lod.extend(idx.to_le_bytes());
+    }
+    // Active bones + 1 chunk of 3 vertices.
+    lod.extend(words(&[1]));
+    lod.extend(0u16.to_le_bytes());
+    lod.extend(words(&[1, 0, 0, 0, 1]));
+    lod.extend(0u16.to_le_bytes());
+    lod.extend(words(&[3, 0, 1]));
+    lod.extend(words(&[0, 3, 1]));
+    lod.push(0);
+    lod.extend(words(&[0, 0, 0]));
+    let here = (lod_at + lod.len() + 4) as u32;
+    lod.extend(words(&[here]));
+
+    // Vertex buffer: 2 UV sets, stride = 28 + 4 * 2 = 36, 3 vertices.
+    lod.extend(words(&[2, 2, 0, 1]));
+    for f in [1.0f32, 1.0, 1.0, 0.0, 0.0, 0.0] {
+        lod.extend(f.to_le_bytes());
+    }
+    lod.extend(words(&[36, 3]));
+    let packed = [255u8, 128, 128, 128, 128, 128, 255, 255];
+    let verts: [([f32; 3], [u16; 2], [u16; 2]); 3] = [
+        ([0.0, 0.0, 0.0], [0x0000, 0x3C00], [0x3800, 0x3400]),   // uv0=(0, 1), uv1=(0.5, 0.25)
+        ([10.0, 0.0, 0.0], [0x3C00, 0x0000], [0x4000, 0xBC00]),  // uv0=(1, 0), uv1=(2.0, -1.0)
+        ([0.0, 10.0, 0.0], [0x3800, 0x3800], [0x3000, 0x3E00]),  // uv0=(0.5, 0.5), uv1=(0.125, 1.5)
+    ];
+    for (pos, uv0, uv1) in verts {
+        lod.extend(packed);
+        lod.extend([0u8, 0, 0, 0]);
+        lod.extend([255u8, 0, 0, 0]);
+        for c in pos {
+            lod.extend(c.to_le_bytes());
+        }
+        lod.extend(uv0[0].to_le_bytes());
+        lod.extend(uv0[1].to_le_bytes());
+        lod.extend(uv1[0].to_le_bytes());
+        lod.extend(uv1[1].to_le_bytes());
+    }
+    lod.extend(0i32.to_le_bytes());
+    payload.extend(lod);
+
+    // Bone-name map + trailer.
+    payload.extend(words(&[1]));
+    payload.extend(root_name.to_le_bytes());
+    payload.extend(0i32.to_le_bytes());
+    payload.extend(0i32.to_le_bytes());
+    payload.extend(words(&[0, 0, 0, 1, 0, 4]));
+    for _ in 0..4 {
+        payload.extend(1.0f32.to_le_bytes());
+    }
+    b.add_export(skel_cls, "ToyUv1Mesh", payload);
+    let pkg = Package::from_decoded(Default::default(), "uv1_pkg".into(), b.build()).unwrap();
+
+    let native = lod0_to_skeletal_mesh(&pkg, 1).unwrap();
+    assert_eq!(native.mesh.vertices[0].uv, [0.0, 1.0]);
+    assert_eq!(native.mesh.vertices[0].uv1, [0.5, 0.25]);
+    assert_eq!(native.mesh.vertices[1].uv, [1.0, 0.0]);
+    assert_eq!(native.mesh.vertices[1].uv1, [2.0, -1.0]);
+    assert_eq!(native.mesh.vertices[2].uv, [0.5, 0.5]);
+    assert_eq!(native.mesh.vertices[2].uv1, [0.125, 1.5]);
+
+    // Gestalt filtering compacts vertices while preserving uv1 verbatim.
+    let def = DecodedGestaltDef::new(
+        1,
+        Some("ToyUv1Mesh".into()),
+        vec![GestaltPartInfo::new("Body_Toy", 0, 0, 1)],
+        Vec::new(),
+        Vec::new(),
+    );
+    let assembled = filter_gestalt_mesh(&native, &def, &["Body_Toy"]).unwrap();
+    assert_eq!(assembled.mesh.vertices[0].uv1, [0.5, 0.25]);
+    assert_eq!(assembled.mesh.vertices[1].uv1, [2.0, -1.0]);
+    assert_eq!(assembled.mesh.vertices[2].uv1, [0.125, 1.5]);
+
+    // Single-UV-set meshes default uv1 == uv0.
+    let (one_uv_pkg, one_uv_ref) = rich_lod0_package(false);
+    let one_uv = lod0_to_skeletal_mesh(&one_uv_pkg, one_uv_ref).unwrap();
+    for v in &one_uv.mesh.vertices {
+        assert_eq!(v.uv1, v.uv);
+    }
+}

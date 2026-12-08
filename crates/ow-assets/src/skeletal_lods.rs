@@ -897,7 +897,7 @@ fn read_model(
             let vertex = r.take(stride)?;
             check_vertex(vertex, lod, map, uv_sets, prefix)?;
             if capture {
-                captured_vertices.push(decode_lod0_vertex(vertex)?);
+                captured_vertices.push(decode_lod0_vertex(vertex, uv_sets)?);
             }
         }
     }
@@ -999,6 +999,8 @@ pub struct Lod0Vertex {
     pub position: [f32; 3],
     /// UV set 0 decoded from IEEE-754 binary16 halves.
     pub uv0: [f32; 2],
+    /// UV set 1 decoded from IEEE-754 binary16 halves when `uv_sets >= 2`, else equal to `uv0`.
+    pub uv1: [f32; 2],
 }
 
 struct CapturedLod0 {
@@ -1161,6 +1163,9 @@ pub fn to_skeletal_mesh(package: &Package, decoded: &DecodedLod0) -> Result<Nati
             if !v.uv0.iter().all(|c| c.is_finite()) {
                 return Err(misfit(0, "vertex UV", 0));
             }
+            if !v.uv1.iter().all(|c| c.is_finite()) {
+                return Err(misfit(0, "vertex UV", 1));
+            }
             let total_u32: u32 = v.bone_weights.iter().map(|&w| u32::from(w)).sum();
             if total_u32 == 0 {
                 return Err(misfit(0, "vertex weight total", 0));
@@ -1188,7 +1193,7 @@ pub fn to_skeletal_mesh(package: &Package, decoded: &DecodedLod0) -> Result<Nati
                     influences.push(Influence::new(skel_bone, w));
                 }
             }
-            vertices.push(SkinVertex::new(v.position, v.uv0, vi, influences));
+            vertices.push(SkinVertex::new(v.position, v.uv0, vi, influences).with_uv1(v.uv1));
 
             if v.tangent_z_zero {
                 needs_face_normals = true;
@@ -1258,7 +1263,7 @@ pub fn to_skeletal_mesh(package: &Package, decoded: &DecodedLod0) -> Result<Nati
 }
 
 /// Decodes one already-validated LOD 0 vertex slice into [`Lod0Vertex`].
-fn decode_lod0_vertex(v: &[u8]) -> Result<Lod0Vertex, LodCountError> {
+fn decode_lod0_vertex(v: &[u8], uv_sets: usize) -> Result<Lod0Vertex, LodCountError> {
     let (z, z_square) = packed_vector(v, 4);
     let tangent_z_zero = z_square < PACKED_ZERO * PACKED_ZERO;
     let at = VERTEX_INFLUENCE_AT;
@@ -1269,9 +1274,17 @@ fn decode_lod0_vertex(v: &[u8]) -> Result<Lod0Vertex, LodCountError> {
         f32::from_le_bytes([v[20], v[21], v[22], v[23]]),
         f32::from_le_bytes([v[24], v[25], v[26], v[27]]),
     ];
-    let u_bits = u16::from_le_bytes([v[VERTEX_BASE_BYTES], v[VERTEX_BASE_BYTES + 1]]);
-    let v_bits = u16::from_le_bytes([v[VERTEX_BASE_BYTES + 2], v[VERTEX_BASE_BYTES + 3]]);
-    let uv0 = [decode_half(u_bits)?, decode_half(v_bits)?];
+    let u0_bits = u16::from_le_bytes([v[VERTEX_BASE_BYTES], v[VERTEX_BASE_BYTES + 1]]);
+    let v0_bits = u16::from_le_bytes([v[VERTEX_BASE_BYTES + 2], v[VERTEX_BASE_BYTES + 3]]);
+    let uv0 = [decode_half(u0_bits)?, decode_half(v0_bits)?];
+    let uv1 = if uv_sets >= 2 {
+        let off = VERTEX_BASE_BYTES + 4;
+        let u1_bits = u16::from_le_bytes([v[off], v[off + 1]]);
+        let v1_bits = u16::from_le_bytes([v[off + 2], v[off + 3]]);
+        [decode_half(u1_bits)?, decode_half(v1_bits)?]
+    } else {
+        uv0
+    };
     Ok(Lod0Vertex {
         tangent_z: z,
         tangent_z_zero,
@@ -1279,6 +1292,7 @@ fn decode_lod0_vertex(v: &[u8]) -> Result<Lod0Vertex, LodCountError> {
         bone_weights,
         position,
         uv0,
+        uv1,
     })
 }
 

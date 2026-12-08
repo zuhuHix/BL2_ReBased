@@ -935,3 +935,170 @@ fn master_gun_gpu_shader_renders_zones_pattern_normals_and_ink_cleanly() {
     );
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn master_gun_gpu_shader_samples_uv1_broadcasts_pattern_channel_and_applies_decal_and_reflection() {
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+    // Single billboard facing -X at X=50, where UV0 covers [0..1]^2 and UV1 is pinned to the RIGHT half [0.75, 0.5]
+    // so sampling UV1 vs UV0 hits completely different halves of the 2x2 pattern and decal textures!
+    let bones = vec![Bone::new("Root", None, BoneTransform::new(ID, [0.0; 3]))];
+    let v = |y: f32, z: f32, uv0: [f32; 2], uv1: [f32; 2], idx: usize| {
+        SkinVertex::new([0.0, y, z], uv0, idx, vec![Influence::new(0, 1.0)]).with_uv1(uv1)
+    };
+    let mesh = SkeletalMesh::new(
+        bones,
+        vec![
+            v(-20.0, -20.0, [0.0, 1.0], [0.75, 0.5], 0),
+            v(20.0, -20.0, [1.0, 1.0], [0.75, 0.5], 1),
+            v(20.0, 20.0, [1.0, 0.0], [0.75, 0.5], 2),
+            v(-20.0, 20.0, [0.0, 0.0], [0.75, 0.5], 3),
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+        vec![SkinSection::new(0, 0, 2)],
+        vec!["M0".into()],
+    );
+    let skeleton = Skeleton::new(&mesh).unwrap();
+    let palette: Vec<Mat4> = skin_matrices(&skeleton, &skeleton.bind_pose())
+        .iter()
+        .map(Affine::to_engine)
+        .collect();
+    let placed = Placement::new([50.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+        .affine()
+        .unwrap()
+        .to_engine();
+    let lighting = crate::render::Lighting::viewer();
+    let camera = crate::camera::FlyCamera::at([0.0; 3], Rotator::default());
+    let vp = camera.view_projection(64, 64).unwrap();
+
+    // Stacked 2x2 p_Masks: upper row neutral [0,0,0], lower row Zone A [255,0,0].
+    let masks_tex = custom_texture(
+        2,
+        2,
+        &[
+            [0, 0, 0, 255],
+            [0, 0, 0, 255],
+            [255, 0, 0, 255],
+            [255, 0, 0, 255],
+        ],
+    );
+    let detail_tex = solid_texture([255, 255, 255, 255], 2);
+
+    // 2x1 pattern texture: left texel (u<0.5) has R=255,G=0,B=0; right texel (u>=0.5, where UV1=0.75 lands!) has R=0,G=0,B=255.
+    // With p_PatternChannel = [0, 0, 1] (single channel B), B=1.0 broadcasts to (1, 1, 1) -> neutral white!
+    // If UV0 were sampled instead on the left half of the quad, B=0 would render black; if RGB weren't broadcast,
+    // B-only would render pure blue instead of grayscale white!
+    let pat_tex = custom_texture(2, 1, &[[255, 0, 0, 255], [0, 0, 255, 255]]);
+    let mg_pat = MasterGunGpuParams {
+        enabled: true,
+        d_color: [0.0, 0.0, 0.0],
+        midtone_a: [0.0, 0.0, 0.0],
+        hilight_a: [0.0, 0.0, 0.0],
+        shadow_a: [0.0, 0.0, 0.0],
+        pattern_color: [1.0, 1.0, 1.0],
+        pattern_channels: [0.0, 0.0, 1.0],
+        pattern_channel_scale: [1.0, 0.0, 0.0],
+        pattern_scale_offset: [1.0, 1.0, 0.0, 0.0],
+        replace_pattern: 1.0,
+        detail_channel: 0,
+        diffuse_scale: 1.0,
+        ..MasterGunGpuParams::default()
+    };
+    let spec_pat = SkinnedMaterialInput::default()
+        .with_diffuse(Some(detail_tex.clone()))
+        .with_masks(Some(masks_tex.clone()))
+        .with_pattern(Some(pat_tex))
+        .with_master_gun(Some(mg_pat))
+        .with_ink_strength(0.0);
+
+    let mut gpu = SkinnedMesh::new_with_specs(&device, &queue, format, &mesh, None, &[spec_pat]).unwrap();
+    let render = |gpu: &mut SkinnedMesh| -> [u8; 3] {
+        let rgba = crate::anim::arms::capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
+            {
+                let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear uv1"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+            gpu.skin(&queue, encoder, &palette, &placed)?;
+            gpu.draw(&device, &queue, encoder, view, (64, 64), &vp, &lighting);
+            Ok(())
+        })
+        .unwrap();
+        // Sample left side of quad (x=20, y=32) where UV0.x < 0.35 but UV1.x == 0.75!
+        let off = (32 * 64 + 20) * 4;
+        [rgba[off], rgba[off + 1], rgba[off + 2]]
+    };
+    let px_pat = render(&mut gpu);
+    assert!(
+        px_pat[0] > 150 && (i32::from(px_pat[0]) - i32::from(px_pat[2])).abs() <= 15,
+        "UV1 single-channel B broadcast must render bright neutral grey/white even on UV0-left half: {px_pat:?}"
+    );
+
+    // Now test p_Decal on UV1 (single-channel B with p_UseFullColorDecal=0, p_ReplaceDecal=1, orange p_DecalColor)
+    // and P_SimpleReflect brightening with add_reflection.
+    let decal_tex = custom_texture(2, 1, &[[0, 0, 0, 255], [0, 0, 255, 255]]);
+    let mg_decal = MasterGunGpuParams {
+        enabled: true,
+        d_color: [0.05, 0.05, 0.05],
+        midtone_a: [0.05, 0.05, 0.05],
+        hilight_a: [0.05, 0.05, 0.05],
+        shadow_a: [0.05, 0.05, 0.05],
+        decal_color: [1.5, 0.5, 0.05],
+        decal_channels: [0.0, 0.0, 1.0],
+        decal_channel_scale: [1.0, 0.0, 0.0],
+        decal_scale_offset: [1.0, 1.0, 0.0, 0.0],
+        decal_rotate: 0.0,
+        use_full_color_decal: 0.0,
+        replace_decal: 1.0,
+        reflect_color: [1.0, 1.0, 1.0],
+        reflect_channel_scale: [1.0, 0.0, 0.0],
+        reflect_color_scale: 0.0,
+        detail_channel: 0,
+        diffuse_scale: 1.0,
+        ..MasterGunGpuParams::default()
+    };
+    let spec_decal = SkinnedMaterialInput::default()
+        .with_diffuse(Some(detail_tex.clone()))
+        .with_masks(Some(masks_tex.clone()))
+        .with_master_gun(Some(mg_decal))
+        .with_decal(Some(decal_tex.clone()))
+        .with_decal_address([TexAddressMode::Clamp; 2])
+        .with_ink_strength(0.0);
+    gpu.set_section_material_specs(&device, &queue, &[spec_decal]).unwrap();
+    let px_decal = render(&mut gpu);
+    assert!(
+        px_decal[0] > px_decal[2] + 100 && px_decal[1] > px_decal[2] + 40,
+        "UV1 single-channel decal must tint orange over dark base: {px_decal:?}"
+    );
+
+    // Adding bright P_SimpleReflect with reflect_color_scale=0.0 lifts blue channel visibly via add_reflection.
+    let refl_tex = solid_texture([200, 200, 200, 255], 2);
+    let spec_refl = SkinnedMaterialInput::default()
+        .with_diffuse(Some(detail_tex))
+        .with_masks(Some(masks_tex))
+        .with_master_gun(Some(mg_decal))
+        .with_decal(Some(decal_tex))
+        .with_reflect(Some(refl_tex))
+        .with_ink_strength(0.0);
+    gpu.set_section_material_specs(&device, &queue, &[spec_refl]).unwrap();
+    let px_refl = render(&mut gpu);
+    assert!(
+        px_refl[2] > px_decal[2] + 40,
+        "P_SimpleReflect add_reflection must lift luminance: without={px_decal:?} with={px_refl:?}"
+    );
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
