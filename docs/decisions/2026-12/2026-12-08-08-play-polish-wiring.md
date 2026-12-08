@@ -12,7 +12,7 @@ Strictly owned files touched:
 - `crates/ow-host/src/play.rs`, `crates/ow-host/src/play/world_sync.rs`, `crates/ow-host/src/play/sync_tests.rs`
 - `crates/ow-host/src/sim.rs`
 - `crates/ow-host/src/hud_movie.rs`, `crates/ow-host/src/hud_movie/tests.rs`
-- `docs/decisions/2026-12/2026-12-08-NNN-play-polish-wiring.md` (this record; literal `NNN` preserved for hub numbering)
+- `docs/decisions/2026-12/2026-12-08-08-play-polish-wiring.md` (this record)
 
 No edits were made to `Cargo.toml`, `Cargo.lock`, `THIRD_PARTY.md`, `LICENSE`, `ROADMAP.md`, `rust-toolchain.toml`, `src/`, `crates/ow-container/`, `crates/ow-package/`, `crates/ow-assets/`, `crates/ow-skills/`, or `crates/ow-host/src/main.rs`.
 

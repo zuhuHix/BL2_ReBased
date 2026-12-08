@@ -6,7 +6,7 @@
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Decisions:
 //! `docs/decisions/2026-12/2026-12-07-20-play-maya-guns-wiring.md`,
-//! `docs/decisions/2026-12/2026-12-08-NNN-play-polish-wiring.md`.
+//! `docs/decisions/2026-12/2026-12-08-08-play-polish-wiring.md`.
 //!
 //! **UNVERIFIED status (AGENTS.md rule 7):** Every visual, pose, attachment, and material rule in this module is a
 //! clean-room host approximation and remains **UNVERIFIED** in the running game:
