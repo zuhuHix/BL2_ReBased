@@ -79,6 +79,7 @@ fn main() -> ExitCode {
             world,
             world_pawns,
             ui_swfs,
+            no_ui,
         } => match check(&game) {
             Ok(()) => play(
                 &game,
@@ -87,7 +88,7 @@ fn main() -> ExitCode {
                 weapon.as_deref(),
                 world,
                 &ui_swfs,
-                Some(PlayWindow { vsync, size, screenshot, arms, pawns, world_pawns }),
+                Some(PlayWindow { vsync, size, screenshot, arms, pawns, world_pawns, no_ui }),
             ),
             Err(code) => code,
         },
@@ -466,6 +467,8 @@ struct PlayWindow {
     pawns: Vec<args::PawnArg>,
     /// UModel export folders for the loaded world's pawns (lane H-WORLD).
     world_pawns: Vec<PathBuf>,
+    /// Explicitly disable Ruffle UI and fall back to `overlay.rs` (`--no-ui`, lane U4).
+    no_ui: bool,
 }
 
 /// `--play` (with `window`) or a headless `--play-script` (lane H4-PLAY), on the map loaded as a world unless
@@ -964,8 +967,34 @@ fn play(
             )
         }));
     }
-    if !ui_movies.is_empty() {
+    if window.no_ui {
+        println!("hud: Ruffle UI disabled (--no-ui); using legacy overlay");
+    } else if !ui_movies.is_empty() {
         drawer = drawer.with_ui(WindowedUiLayer::with_movies(ui_movies));
+    } else {
+        let hud_started = Instant::now();
+        let loc_dir = install
+            .cooked
+            .parent()
+            .and_then(|parent| ow_core::install::resolve(parent, "Localization/INT").ok().flatten())
+            .filter(|dir| dir.is_dir());
+        match ow_assets::swf_movie::convert_hud_bundle(&install.cooked, loc_dir.as_deref()) {
+            Ok(bundle) => {
+                println!(
+                    "hud: loaded native BL2 UI_HUD.HUD ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
+                    bundle.reports.len(),
+                    bundle.virtual_assets.len(),
+                    bundle.hud_swf.len() / 1024,
+                    millis(hud_started.elapsed()),
+                );
+                drawer = drawer.with_ui(WindowedUiLayer::with_bl2_hud(bundle));
+            }
+            Err(e) => {
+                println!(
+                    "hud: native BL2 UI_HUD.HUD unavailable ({e}); falling back to legacy overlay"
+                );
+            }
+        }
     }
     let action_bridge = ActionBridge::default();
     let mut sim = PlayWorld::new(collision.world, mover, None, Rc::clone(&stats))

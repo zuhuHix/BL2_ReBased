@@ -54,6 +54,7 @@ use crate::camera::{Controls, FlyCamera, PITCH_LIMIT};
 use crate::down::{DownConfig, DownConstraints, DownPhase};
 use crate::draw::DrawPlan;
 use crate::frame::{self, Mat4, Placement, rotator_axes};
+use crate::hud_movie::Bl2HudState;
 use crate::lighting::DynamicLight;
 use crate::loadout::{
     PhaselockCastResult, PhaselockPlayState, PhaselockTargetCandidate, PlayLoadout, WeaponFamily, WeaponFeel,
@@ -484,6 +485,7 @@ pub struct PlayWorld {
     loadout: Option<PlayLoadout>,
     loadout_rng: GameRng,
     weapon_feel: WeaponFeel,
+    crosshair_bloom: f32,
     phaselock_play: PhaselockPlayState,
     pending_gun_swap: Option<Gun>,
     fire: bool,
@@ -542,6 +544,7 @@ impl PlayWorld {
             loadout: None,
             loadout_rng: GameRng::from_world_seed(0x5349_5245, ow_core::ParityMode::Off),
             weapon_feel: WeaponFeel::new(),
+            crosshair_bloom: 0.0,
             phaselock_play: PhaselockPlayState::new(),
             pending_gun_swap: None,
             fire: false,
@@ -653,33 +656,49 @@ impl PlayWorld {
         }
     }
 
+    fn kick_crosshair_bloom(&mut self, family: WeaponFamily) {
+        let kick = match family {
+            WeaponFamily::Shotgun | WeaponFamily::Launcher => 0.85,
+            WeaponFamily::SniperRifle => 0.70,
+            WeaponFamily::Pistol | WeaponFamily::AssaultRifle => 0.45,
+            WeaponFamily::Smg => 0.30,
+        };
+        self.crosshair_bloom = (self.crosshair_bloom + kick).clamp(0.0, 1.0);
+    }
+
     fn build_loadout_hud(&self) -> Option<LoadoutHudView> {
         let loadout = self.loadout.as_ref()?;
         let slot = loadout.active_slot()?;
-        let (ammo_in_clip, ammo_clip_size, reloading) = if let Some(hud) = self.last_hud.as_ref()
+        let (ammo_in_clip, ammo_clip_size, ammo_total, reloading) = if let Some(hud) = self.last_hud.as_ref()
             && (hud.ammo_in_clip.is_some() || hud.ammo_clip_size.is_some())
         {
-            (hud.ammo_in_clip, hud.ammo_clip_size, hud.reloading)
+            (hud.ammo_in_clip, hud.ammo_clip_size, hud.ammo_total, hud.reloading)
         } else {
             let ammo = self.gun.ammo().or_else(|| slot.gun.ammo());
             (
                 ammo.map(|a| a.in_clip),
                 ammo.map(|a| a.clip_size),
+                ammo.and_then(|a| a.total_ammo),
                 self.gun.is_reloading() || slot.gun.is_reloading(),
             )
         };
+        let ammo_reserve = ammo_total.map(|total| (total - ammo_in_clip.unwrap_or(0)).max(0));
         Some(LoadoutHudView {
             slot_index: loadout.active_index(),
             slot_count: loadout.len(),
             title: slot.formatted_title(),
             manufacturer: slot.manufacturer.clone(),
             weapon_type: slot.weapon_type.label().to_string(),
+            weapon_family: slot.weapon_type,
             rarity_name: slot.rarity_name.clone(),
             rarity_color: slot.rarity_color,
             ammo_in_clip,
             ammo_clip_size,
+            ammo_reserve,
             reloading,
+            crosshair_bloom: self.crosshair_bloom,
             phaselock_label: self.phaselock_play.hud_label(),
+            phaselock: self.phaselock_play.to_hud_state(),
         })
     }
 
@@ -1016,6 +1035,7 @@ impl Simulation for PlayWorld {
                 };
                 if switched {
                     self.weapon_feel.kick_equip();
+                    self.crosshair_bloom = 0.0;
                     if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
                         self.gun = slot.gun.clone();
                         self.pending_gun_swap = Some(slot.gun.clone());
@@ -1088,6 +1108,7 @@ impl Simulation for PlayWorld {
                     let family = self.active_weapon_family();
                     if self.loadout.is_some() {
                         self.weapon_feel.kick_fire(family);
+                        self.kick_crosshair_bloom(family);
                     }
                     if !reply.pellet_impacts.is_empty() {
                         for (idx, (end_point, hit_normal)) in reply.pellet_impacts.iter().enumerate() {
@@ -1185,6 +1206,7 @@ impl Simulation for PlayWorld {
                         frame_arms_action = Some(ArmsAction::Fire);
                         let family = self.active_weapon_family();
                         self.weapon_feel.kick_fire(family);
+                        self.kick_crosshair_bloom(family);
                         let mut primary_hit = None;
                         let mut best_dist = f64::INFINITY;
                         for (idx, pellet) in combat_shot.pellets.iter().enumerate() {
@@ -1266,6 +1288,7 @@ impl Simulation for PlayWorld {
                 let speed = sqrt_f64(vx * vx + vy * vy) as f32;
                 let grounded = self.mover.physics == Physics::Walking;
                 self.weapon_feel.step(DEFAULT_STEP_SECONDS, speed, grounded, false);
+                self.crosshair_bloom = (self.crosshair_bloom - 2.8 * DEFAULT_STEP_SECONDS).max(0.0);
             }
             if let (Some(segment), Some(cursor)) = (segment, &self.script)
                 && cursor.at_segment_end()
@@ -1752,7 +1775,7 @@ impl PlayDrawer {
         let lighting = self.lighting;
         let feel_offset = self.feel_offset;
         let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
-        let (arms, weapons, vfx_renderer, vfx_state, pawns, ui, hud) = (
+        let (arms, weapons, vfx_renderer, vfx_state, pawns, ui, hud, loadout_hud) = (
             &mut self.arms,
             &mut self.weapons,
             &mut self.vfx_renderer,
@@ -1760,8 +1783,14 @@ impl PlayDrawer {
             &mut self.pawns,
             &mut self.ui,
             self.hud.as_ref(),
+            self.loadout_hud.as_ref(),
         );
         let has_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_movies);
+        let bl2_state = ui
+            .as_ref()
+            .is_some_and(WindowedUiLayer::has_bl2_hud)
+            .then(|| Bl2HudState::from_play_snapshots(hud, loadout_hud));
+        let mut bl2_hud_ready = false;
         let has_vfx = vfx_renderer.is_some() && !vfx_state.is_empty();
         let mut rgba = match self.format {
             Some(format) if arms.is_some() || weapons.is_some() || pawns.is_some() || has_vfx || has_ui => {
@@ -1783,16 +1812,29 @@ impl PlayDrawer {
                         vfx_state,
                         pawns,
                     )?;
-                    if let Some(ui_layer) = ui.as_mut() {
-                        let _ = ui_layer.encode(device, encoder, target, size, 0.0, hud)?;
+                    if let Some(ui_layer) = ui.as_mut()
+                        && let Some(ui_snap) = ui_layer.encode_with_bl2_hud(
+                            device,
+                            encoder,
+                            target,
+                            size,
+                            0.0,
+                            hud,
+                            bl2_state.as_ref(),
+                        )?
+                    {
+                        bl2_hud_ready = !ui_snap.movies.is_empty()
+                            && ui_snap.backend_wgpu
+                            && ui_layer.is_bl2_hud_ready();
                     }
                     Ok(())
                 })?
             }
             _ => renderer.capture(device, queue, size, &vp, view.eye)?,
         };
-        // The capture draws the scene (with pawns, VFX, arms, 3D weapon, and Ruffle UI): the overlay paints onto it.
-        let rects = crate::overlay::rects_first_person(
+        // The capture draws the scene (with pawns, VFX, arms, 3D weapon, and Ruffle UI): the fallback overlay paints
+        // only when BL2's real Scaleform HUD is not active.
+        let rects = crate::overlay::rects_first_person_gated(
             size.0,
             size.1,
             self.shot.as_ref(),
@@ -1800,9 +1842,12 @@ impl PlayDrawer {
             self.loadout_hud.as_ref(),
             has_3d_viewmodel,
             !has_ui,
+            !bl2_hud_ready,
             &vp,
         );
-        crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
+        if !rects.is_empty() {
+            crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
+        }
         let png = ow_assets::png::encode(size.0, size.1, &rgba).map_err(|e| e.to_string())?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -2091,14 +2136,27 @@ impl Drawer for PlayDrawer {
             &mut self.pawns,
         )?;
         let mut ui_rendered = false;
+        let mut bl2_hud_ready = false;
         if let Some(ui) = &mut self.ui {
-            if let Some(ui_snap) = ui.encode(device, encoder, target, size, dt.as_secs_f32(), self.hud.as_ref())? {
+            let bl2_state = ui
+                .has_bl2_hud()
+                .then(|| Bl2HudState::from_play_snapshots(self.hud.as_ref(), self.loadout_hud.as_ref()));
+            if let Some(ui_snap) = ui.encode_with_bl2_hud(
+                device,
+                encoder,
+                target,
+                size,
+                dt.as_secs_f32(),
+                self.hud.as_ref(),
+                bl2_state.as_ref(),
+            )? {
                 ui_rendered = !ui_snap.movies.is_empty() && ui_snap.backend_wgpu;
+                bl2_hud_ready = ui_rendered && ui.is_bl2_hud_ready();
                 self.report.borrow_mut().ui = Some(ui_snap);
             }
         }
         if let Some(overlay) = &self.overlay {
-            let rects = crate::overlay::rects_first_person(
+            let rects = crate::overlay::rects_first_person_gated(
                 size.0,
                 size.1,
                 self.shot.as_ref(),
@@ -2106,9 +2164,12 @@ impl Drawer for PlayDrawer {
                 self.loadout_hud.as_ref(),
                 has_3d_viewmodel,
                 !ui_rendered,
+                !bl2_hud_ready,
                 &vp,
             );
-            overlay.encode(queue, encoder, target, size, &rects);
+            if !rects.is_empty() {
+                overlay.encode(queue, encoder, target, size, &rects);
+            }
         }
         Ok(())
     }

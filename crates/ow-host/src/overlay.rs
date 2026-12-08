@@ -162,6 +162,36 @@ fn push_bitmap_text(out: &mut Vec<Rect>, x0: f32, y0: f32, scale: f32, text: &st
     }
 }
 
+/// First-person play HUD rectangles gated by `show_fallback_hud` (lane U4):
+/// returns an empty `Vec` when Borderlands 2's real Scaleform `UI_HUD.HUD` is active (`show_fallback_hud = false`),
+/// suppressing the homemade 5x7 bitmap panel box, fallback status bars, and duplicate 2D crosshair.
+#[allow(clippy::too_many_arguments)]
+pub fn rects_first_person_gated(
+    width: u32,
+    height: u32,
+    shot: Option<&ShotView>,
+    hud: Option<&HudSnapshot>,
+    loadout_hud: Option<&LoadoutHudView>,
+    has_3d_viewmodel: bool,
+    include_status_bars: bool,
+    show_fallback_hud: bool,
+    view_proj: &Mat4,
+) -> Vec<Rect> {
+    if !show_fallback_hud {
+        return Vec::new();
+    }
+    rects_first_person(
+        width,
+        height,
+        shot,
+        hud,
+        loadout_hud,
+        has_3d_viewmodel,
+        include_status_bars,
+        view_proj,
+    )
+}
+
 /// First-person play HUD rectangles (lane G4; **UNVERIFIED** host HUD):
 /// - Subtle center crosshair (and impact marker when recent).
 /// - Omits the legacy grey placeholder gun rectangle and 2D flash box whenever `has_3d_viewmodel` is true.
@@ -600,5 +630,53 @@ mod tests {
         let mut short = vec![0u8; 3];
         paint(&mut short, 4, 4, &[Rect::new(0.0, 0.0, 4.0, 4.0, WHITE)]);
         assert_eq!(short, vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn rects_first_person_gated_suppresses_overlay_when_bl2_hud_active() {
+        let loadout_hud = LoadoutHudView {
+            slot_index: 0,
+            slot_count: 4,
+            title: "Synth Pistol".to_string(),
+            manufacturer: "Vladof".to_string(),
+            weapon_type: "Pistol".to_string(),
+            weapon_family: crate::loadout::WeaponFamily::Pistol,
+            rarity_name: "Rare".to_string(),
+            rarity_color: [0.2, 0.56, 0.96],
+            ammo_in_clip: Some(12),
+            ammo_clip_size: Some(12),
+            ammo_reserve: Some(210),
+            reloading: false,
+            crosshair_bloom: 0.0,
+            phaselock_label: "Phaselock READY".to_string(),
+            phaselock: crate::sim::PhaselockHudState::default(),
+        };
+        let suppressed = rects_first_person_gated(
+            1280,
+            720,
+            None,
+            None,
+            Some(&loadout_hud),
+            true,
+            true,
+            false,
+            &vp(),
+        );
+        assert!(
+            suppressed.is_empty(),
+            "fallback bitmap HUD and duplicate crosshair must be suppressed when BL2 HUD is active"
+        );
+        let shown = rects_first_person_gated(
+            1280,
+            720,
+            None,
+            None,
+            Some(&loadout_hud),
+            true,
+            true,
+            true,
+            &vp(),
+        );
+        assert!(shown.len() > 20, "fallback overlay must still render when --no-ui / fallback is active");
     }
 }
