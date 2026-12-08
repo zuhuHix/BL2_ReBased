@@ -6,6 +6,7 @@
 
 pub mod actorx;
 pub mod aim_profiles;
+pub mod anim_seq;
 pub mod animation;
 pub mod bsp;
 pub mod gestalt_mesh;

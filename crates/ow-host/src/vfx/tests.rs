@@ -1,6 +1,7 @@
 //! Synthetic CPU unit tests and `#[ignore]` offscreen `wgpu` GPU smoke tests for `ow_host::vfx`
 //! (AGENTS.md rule 9: invented values only).
 
+use ow_core::num::sqrt_f64;
 use ow_core::units::Rotator;
 
 use super::*;
@@ -37,12 +38,12 @@ fn vfx_state_spawns_steps_and_expires_deterministically() {
     assert!(a.phaselock_orb().is_some());
 
     // Deterministic vertex output across identical states.
+    // Phaselock is rendered via the dedicated 3D mesh pipeline, so quad count is 1 muzzle + 1 tracer + 8 sparks = 10.
     let va = build_vfx_vertices([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &a).unwrap();
     let vb = build_vfx_vertices([0.0; 3], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &b).unwrap();
     assert_eq!(va, vb);
-    // 2 (orb + halo) + 1 muzzle + 1 tracer + 8 sparks = 12 quads.
-    assert_eq!(va.1, 12);
-    assert_eq!(va.0.len(), 12 * 4 * VFX_VERTEX_BYTES);
+    assert_eq!(va.1, 10);
+    assert_eq!(va.0.len(), 10 * 4 * VFX_VERTEX_BYTES);
 
     // Step past muzzle flash (~0.042 s) while tracer/sparks/orb remain active.
     a.step(0.05);
@@ -96,7 +97,7 @@ fn vfx_state_rejects_non_finite_and_invalid_inputs() {
 }
 
 #[test]
-fn vfx_quad_builder_enforces_max_quad_cap_and_prioritizes_phaselock() {
+fn vfx_quad_builder_enforces_max_quad_cap_and_prioritizes_muzzle_and_tracers() {
     let mut state = VfxState::new();
     for i in 0..200 {
         state.spawn_impact([100.0 + i as f32, 0.0, 0.0], [0.0, 0.0, 1.0]);
@@ -111,14 +112,120 @@ fn vfx_quad_builder_enforces_max_quad_cap_and_prioritizes_phaselock() {
     assert_eq!(quads, MAX_VFX_QUADS);
     assert_eq!(bytes.len(), MAX_VFX_QUADS * 4 * VFX_VERTEX_BYTES);
 
-    // Verify first quad is SHAPE_PHASELOCK_ORB (3.0) and second quad is SHAPE_PHASELOCK_HALO (4.0).
+    // First quad is SHAPE_MUZZLE (1.0) and second quad is SHAPE_TRACER (0.0); Phaselock uses the 3D mesh pipeline.
     let read_f32 = |off: usize| -> f32 {
         f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
     };
     let shape0 = read_f32(36);
     let shape1 = read_f32(4 * VFX_VERTEX_BYTES + 36);
-    assert!((shape0 - SHAPE_PHASELOCK_ORB).abs() < 1e-6, "shape0={shape0}");
-    assert!((shape1 - SHAPE_PHASELOCK_HALO).abs() < 1e-6, "shape1={shape1}");
+    assert!((shape0 - SHAPE_MUZZLE).abs() < 1e-6, "shape0={shape0}");
+    assert!((shape1 - SHAPE_TRACER).abs() < 1e-6, "shape1={shape1}");
+}
+
+#[test]
+fn phaselock_3d_vortex_mesh_has_valid_geometry_normals_indices_and_four_layers() {
+    let mesh = build_phaselock_vortex_mesh();
+    assert!(mesh.vertex_count > 1500);
+    assert_eq!(mesh.vertices.len(), mesh.vertex_count * PHASELOCK_VERTEX_BYTES);
+    assert_eq!(mesh.indices.len(), mesh.index_count);
+    assert_eq!(mesh.index_count % 3, 0);
+    assert!(mesh.index_count > 6000);
+
+    for &idx in &mesh.indices {
+        assert!(
+            (idx as usize) < mesh.vertex_count,
+            "index {idx} out of vertex bounds {}",
+            mesh.vertex_count
+        );
+    }
+
+    let mut part_counts = [0usize; 4];
+    let mut part_max_r = [0.0f64; 4];
+    let mut ring_max_abs_z = [0.0f64; 2];
+
+    for v in mesh.vertices.chunks_exact(PHASELOCK_VERTEX_BYTES) {
+        let f = |i: usize| -> f32 {
+            f32::from_le_bytes([v[i * 4], v[i * 4 + 1], v[i * 4 + 2], v[i * 4 + 3]])
+        };
+        let pos = [f(0), f(1), f(2)];
+        let nrm = [f(3), f(4), f(5)];
+        let uv = [f(6), f(7)];
+        let part = f(8);
+        assert!(is_finite_3(pos), "non-finite position {pos:?}");
+        assert!(is_finite_3(nrm), "non-finite normal {nrm:?}");
+        assert!(uv[0].is_finite() && uv[1].is_finite(), "non-finite uv {uv:?}");
+        assert!((0.0..=1.0).contains(&uv[0]) && (0.0..=1.0).contains(&uv[1]));
+
+        let n_len = sqrt_f64(
+            f64::from(nrm[0]) * f64::from(nrm[0])
+                + f64::from(nrm[1]) * f64::from(nrm[1])
+                + f64::from(nrm[2]) * f64::from(nrm[2]),
+        );
+        assert!(
+            (n_len - 1.0).abs() < 1e-4,
+            "non-unit normal length {n_len} for part {part}"
+        );
+
+        let r = sqrt_f64(
+            f64::from(pos[0]) * f64::from(pos[0])
+                + f64::from(pos[1]) * f64::from(pos[1])
+                + f64::from(pos[2]) * f64::from(pos[2]),
+        );
+        let p_idx = part.round() as usize;
+        assert!(p_idx < 4 && (part - p_idx as f32).abs() < 1e-6);
+        part_counts[p_idx] += 1;
+        part_max_r[p_idx] = part_max_r[p_idx].max(r);
+        if p_idx == 1 || p_idx == 2 {
+            ring_max_abs_z[p_idx - 1] = ring_max_abs_z[p_idx - 1].max(f64::from(pos[2]).abs());
+        }
+    }
+
+    assert!(part_counts.iter().all(|&c| c > 300), "all 4 mesh parts must be populated: {part_counts:?}");
+    assert!((part_max_r[0] - 0.62).abs() < 1e-3, "core radius={}", part_max_r[0]);
+    assert!(part_max_r[1] > 1.10 && part_max_r[1] < 1.25, "ring A r={}", part_max_r[1]);
+    assert!(part_max_r[2] > 1.20 && part_max_r[2] < 1.35, "ring B r={}", part_max_r[2]);
+    assert!((part_max_r[3] - 1.48).abs() < 1e-3, "outer bubble radius={}", part_max_r[3]);
+    assert!(
+        ring_max_abs_z[0] > 0.4 && ring_max_abs_z[1] > 0.5,
+        "rings must be tilted in 3D: {ring_max_abs_z:?}"
+    );
+}
+
+#[test]
+fn phaselock_anim_phases_scale_in_sustain_and_collapse_cleanly() {
+    let mut orb = PhaselockOrb::new([100.0, 0.0, 20.0], 30.0, 4.0).unwrap();
+
+    // At cast start (age = 0.0): alpha == 0, radius is small seed.
+    let at_cast = evaluate_phaselock_anim(&orb, 0.0);
+    assert_eq!(at_cast.scale_in, 0.0);
+    assert_eq!(at_cast.alpha, 0.0);
+    assert!(at_cast.effective_radius < 10.0);
+
+    // Mid-scale-in (age = 0.09): growing smoothly.
+    orb.remaining = 3.91;
+    let mid_in = evaluate_phaselock_anim(&orb, 0.09);
+    assert!(mid_in.scale_in > 0.5 && mid_in.scale_in < 1.0);
+    assert!(mid_in.alpha > 0.5);
+    assert!(mid_in.effective_radius > at_cast.effective_radius);
+
+    // Sustained phase (age = 1.5, remaining = 2.5): full alpha, pulsing gently with sim_time.
+    orb.remaining = 2.5;
+    let sus_a = evaluate_phaselock_anim(&orb, 1.5);
+    let sus_b = evaluate_phaselock_anim(&orb, 1.8);
+    assert!((sus_a.alpha - 1.0).abs() < 1e-6);
+    assert!((sus_b.alpha - 1.0).abs() < 1e-6);
+    assert!((sus_a.effective_radius - sus_b.effective_radius).abs() > 0.1);
+
+    // Collapse fade-out (remaining = 0.07): shrinking and fading smoothly.
+    orb.remaining = 0.07;
+    let collapse = evaluate_phaselock_anim(&orb, 3.93);
+    assert!(collapse.fade_out < 0.25 && collapse.fade_out > 0.0);
+    assert!(collapse.alpha < 0.25 && collapse.alpha > 0.0);
+    assert!(collapse.effective_radius < orb.radius * 0.6);
+
+    // Non-finite sim_time handled without NaN.
+    let safe = evaluate_phaselock_anim(&orb, f32::NAN);
+    assert!(safe.effective_radius.is_finite() && safe.alpha.is_finite() && safe.sim_time == 0.0);
 }
 
 #[test]
@@ -129,6 +236,8 @@ fn offscreen_wgpu_vfx_renders_tracer_muzzle_sparks_and_phaselock_orb() {
     };
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = VfxRenderer::new(&device, format).unwrap();
+    let (v_cnt, i_cnt) = renderer.phaselock_mesh_counts();
+    assert!(v_cnt > 1500 && i_cnt > 6000);
 
     let camera = FlyCamera::at([0.0; 3], Rotator::default());
     let vp = camera.view_projection(64, 64).unwrap();
@@ -155,43 +264,47 @@ fn offscreen_wgpu_vfx_renders_tracer_muzzle_sparks_and_phaselock_orb() {
             .create_view(&Default::default())
     };
 
-    let render_state = |renderer: &mut VfxRenderer, state: &VfxState, depth_clear: f32| -> Vec<u8> {
-        let depth_view = make_depth();
-        renderer
-            .update(&queue, &vp, cam_pos, cam_right, cam_up, state)
-            .unwrap();
-        capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("vfx test pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(depth_clear),
-                        store: wgpu::StoreOp::Store,
+    let render_state =
+        |renderer: &mut VfxRenderer, state: &VfxState, depth_clear: f32| -> (usize, Vec<u8>) {
+            let depth_view = make_depth();
+            let staged = renderer
+                .update(&queue, &vp, cam_pos, cam_right, cam_up, state)
+                .unwrap();
+            let rgba = capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("vfx test pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(depth_clear),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
                     }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            renderer.draw(&mut pass);
-            Ok(())
-        })
-        .unwrap()
-    };
+                    ..Default::default()
+                });
+                renderer.draw(&mut pass);
+                Ok(())
+            })
+            .unwrap();
+            (staged, rgba)
+        };
 
     // 1. Empty state draws cleanly with zero panics and black output.
     let empty = VfxState::new();
-    let black = render_state(&mut renderer, &empty, 0.0);
+    let (empty_staged, black) = render_state(&mut renderer, &empty, 0.0);
+    assert_eq!(empty_staged, 0);
     assert_eq!(renderer.active_quad_count(), 0);
+    assert!(!renderer.has_active_phaselock());
     assert!(black.chunks_exact(4).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0));
 
     // 2. Tracer + muzzle flash + impact sparks render bright warm pixels.
@@ -200,8 +313,10 @@ fn offscreen_wgpu_vfx_renders_tracer_muzzle_sparks_and_phaselock_orb() {
     combat.spawn_tracer_default([50.0, -14.0, 0.0], [90.0, 22.0, 6.0]);
     combat.spawn_impact([70.0, 14.0, 4.0], [-1.0, 0.0, 0.0]);
     combat.step(0.01);
-    let combat_rgba = render_state(&mut renderer, &combat, 0.0);
+    let (combat_staged, combat_rgba) = render_state(&mut renderer, &combat, 0.0);
+    assert!(combat_staged >= 10);
     assert!(renderer.active_quad_count() >= 10);
+    assert!(!renderer.has_active_phaselock());
     let warm_pixels = combat_rgba
         .chunks_exact(4)
         .filter(|p| p[0] > 80 && p[0] > p[2])
@@ -211,28 +326,54 @@ fn offscreen_wgpu_vfx_renders_tracer_muzzle_sparks_and_phaselock_orb() {
         "expected bright warm pixels from muzzle/tracer/sparks, found {warm_pixels}"
     );
 
-    // 3. Maya's Phaselock orb renders glowing purple/magenta pixels (R > G and B > G).
+    // 3. Maya's 3D Phaselock vortex renders glowing magenta/violet/cyan 3D geometry without white blowout.
     let mut pl = VfxState::new();
-    pl.set_phaselock_orb(PhaselockOrb::new([80.0, 0.0, 0.0], 22.0, 4.0));
-    pl.step(0.20); // past fade-in
-    let pl_rgba = render_state(&mut renderer, &pl, 0.0);
-    assert_eq!(renderer.active_quad_count(), 2);
-    let purple_pixels = pl_rgba
+    pl.set_phaselock_orb(PhaselockOrb::new([80.0, 0.0, 0.0], 20.0, 4.0));
+    pl.step(0.25); // past scale-in
+    let (pl_staged, pl_rgba_t0) = render_state(&mut renderer, &pl, 0.0);
+    assert_eq!(pl_staged, 1, "3D Phaselock alone must return staged > 0 for play.rs draw gate");
+    assert_eq!(renderer.active_quad_count(), 0, "Phaselock must use the 3D mesh pipeline, not 2D quads");
+    assert!(renderer.has_active_phaselock());
+
+    let purple_pixels = pl_rgba_t0
         .chunks_exact(4)
         .filter(|p| p[0] > 60 && p[2] > 80 && p[2] > p[1])
         .count();
+    let blown_white_pixels = pl_rgba_t0
+        .chunks_exact(4)
+        .filter(|p| p[0] >= 252 && p[1] >= 252 && p[2] >= 252)
+        .count();
     assert!(
-        purple_pixels > 40,
-        "expected glowing purple/magenta Phaselock orb + halo pixels, found {purple_pixels}"
+        purple_pixels > 100,
+        "expected rich 3D glowing purple/magenta Phaselock pixels, found {purple_pixels}"
+    );
+    assert!(
+        blown_white_pixels * 10 < purple_pixels,
+        "3D Phaselock should stay chromatic without white blowout (white={blown_white_pixels}, purple={purple_pixels})"
     );
 
-    // 4. Reverse-Z depth test: clearing depth to 0.9 (closer than orb at X = 80) occludes the orb cleanly.
-    let occluded = render_state(&mut renderer, &pl, 0.9);
+    // 4. Live 3D counter-rotation & shader animation: advancing sim_time changes rendered pixels.
+    pl.step(0.65);
+    let (_, pl_rgba_t1) = render_state(&mut renderer, &pl, 0.0);
+    let changed_pixels = pl_rgba_t0
+        .chunks_exact(4)
+        .zip(pl_rgba_t1.chunks_exact(4))
+        .filter(|(a, b)| {
+            a[0].abs_diff(b[0]) > 4 || a[1].abs_diff(b[1]) > 4 || a[2].abs_diff(b[2]) > 4
+        })
+        .count();
+    assert!(
+        changed_pixels > 40,
+        "expected animated 3D rings/plasma to change rendered pixels over sim_time, changed={changed_pixels}"
+    );
+
+    // 5. Reverse-Z depth test: clearing depth to 0.9 (closer than vortex at X = 80) occludes it cleanly.
+    let (_, occluded) = render_state(&mut renderer, &pl, 0.9);
     assert!(
         occluded
             .chunks_exact(4)
             .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0),
-        "reverse-Z depth test must occlude VFX behind closer scene geometry"
+        "reverse-Z depth test must occlude 3D Phaselock behind closer scene geometry"
     );
 
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
