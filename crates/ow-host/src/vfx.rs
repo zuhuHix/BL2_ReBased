@@ -240,7 +240,11 @@ fn vs_phaselock(v: VertexIn) -> VertexOut {
 @fragment
 fn fs_phaselock(in: VertexOut) -> @location(0) vec4<f32> {
     let t = u.camera_time.w;
-    let n = normalize(in.world_normal);
+    let n = select(
+        vec3<f32>(0.0, 0.0, 1.0),
+        normalize(in.world_normal),
+        dot(in.world_normal, in.world_normal) > 1e-8,
+    );
     let to_cam = u.camera_time.xyz - in.world_pos;
     let view_dir = select(vec3<f32>(1.0, 0.0, 0.0), normalize(to_cam), dot(to_cam, to_cam) > 1e-8);
     let ndotv = abs(dot(n, view_dir));
@@ -258,9 +262,9 @@ fn fs_phaselock(in: VertexOut) -> @location(0) vec4<f32> {
         // Inner 3D energy core: multi-layered Fresnel + scrolling helical Siren plasma bands (UNVERIFIED).
         let fresnel_soft = pow(rim, 1.65);
         let fresnel_edge = pow(rim, 3.2);
-        let helix_a = 0.5 + 0.5 * sin(in.uv.x * TAU * 4.0 + in.uv.y * TAU * 3.0 - t * 4.6);
-        let helix_b = 0.5 + 0.5 * sin(in.uv.x * TAU * 3.0 - in.uv.y * TAU * 5.0 + t * 3.4);
-        let plasma = pow(helix_a * 0.62 + helix_b * 0.38, 1.8);
+        let helix_a = max(0.5 + 0.5 * sin(in.uv.x * TAU * 4.0 + in.uv.y * TAU * 3.0 - t * 4.6), 0.0);
+        let helix_b = max(0.5 + 0.5 * sin(in.uv.x * TAU * 3.0 - in.uv.y * TAU * 5.0 + t * 3.4), 0.0);
+        let plasma = pow(max(helix_a * 0.62 + helix_b * 0.38, 0.0), 1.8);
         let cyan_vein = pow(clamp(helix_a * helix_b, 0.0, 1.0), 3.0);
 
         rgb = mix(deep_violet, siren_magenta, clamp(0.35 + plasma * 0.65, 0.0, 1.0));
@@ -272,21 +276,21 @@ fn fs_phaselock(in: VertexOut) -> @location(0) vec4<f32> {
         // Counter-rotating 3D toroidal energy tether rings (UNVERIFIED).
         let is_ring_b = step(1.5, in.part);
         let dir = mix(1.0, -1.0, is_ring_b);
-        let pulse_a = 0.5 + 0.5 * sin(in.uv.x * TAU * 3.0 - dir * t * 6.2);
-        let pulse_b = 0.5 + 0.5 * sin(in.uv.x * TAU * 7.0 + dir * t * 8.5 + in.uv.y * TAU);
+        let pulse_a = max(0.5 + 0.5 * sin(in.uv.x * TAU * 3.0 - dir * t * 6.2), 0.0);
+        let pulse_b = max(0.5 + 0.5 * sin(in.uv.x * TAU * 7.0 + dir * t * 8.5 + in.uv.y * TAU), 0.0);
         let energy = 0.35 + 0.45 * pow(pulse_a, 1.6) + 0.20 * pulse_b;
         let tube_rim = pow(rim, 1.4);
 
         let base_ring = mix(siren_magenta, deep_violet * 1.15, is_ring_b * 0.45);
-        let cyan_mix = clamp((0.18 + 0.40 * is_ring_b) * pow(pulse_a, 2.0) + 0.18 * tube_rim, 0.0, 0.75);
+        let cyan_mix = clamp((0.18 + 0.40 * is_ring_b) * (pulse_a * pulse_a) + 0.18 * tube_rim, 0.0, 0.75);
         rgb = mix(base_ring, arcane_cyan, cyan_mix) * (0.65 + 0.35 * energy);
         layer_alpha = (0.28 + 0.34 * energy) * (0.72 + 0.28 * (1.0 - rim * 0.4));
     } else {
         // Outer translucent containment bubble sphere: crisp violet Fresnel rim + swirling arcane bands (UNVERIFIED).
         let crisp_rim = pow(rim, 2.8);
         let soft_shell = pow(rim, 1.35) * 0.22;
-        let band_a = 0.5 + 0.5 * sin(in.uv.y * TAU * 5.0 + in.uv.x * TAU * 2.0 - t * 2.9);
-        let band_b = 0.5 + 0.5 * cos(in.uv.y * TAU * 8.0 - in.uv.x * TAU * 3.0 + t * 2.1);
+        let band_a = max(0.5 + 0.5 * sin(in.uv.y * TAU * 5.0 + in.uv.x * TAU * 2.0 - t * 2.9), 0.0);
+        let band_b = max(0.5 + 0.5 * cos(in.uv.y * TAU * 8.0 - in.uv.x * TAU * 3.0 + t * 2.1), 0.0);
         let arcane_band = pow(band_a, 4.0) * 0.65 + pow(band_b, 5.0) * 0.35;
 
         rgb = mix(deep_violet, siren_magenta, clamp(crisp_rim * 0.75 + arcane_band * 0.4, 0.0, 1.0));
@@ -1481,7 +1485,11 @@ impl VfxRenderer {
             && orb.remaining > 0.0
         {
             let anim = evaluate_phaselock_anim(orb, state.elapsed);
-            if anim.alpha > 0.001 && anim.effective_radius > 0.0 {
+            if anim.alpha.is_finite()
+                && anim.alpha > 0.001
+                && anim.effective_radius.is_finite()
+                && anim.effective_radius > 0.0
+            {
                 let uniform_bytes = encode_phaselock_uniform(view_proj, camera_pos, orb, &anim);
                 queue.write_buffer(&self.phaselock_uniform, 0, &uniform_bytes);
                 self.phaselock_active = true;
