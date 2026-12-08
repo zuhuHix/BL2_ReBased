@@ -660,19 +660,25 @@ impl GameplayWorld {
 
     fn build_hud_snapshot(&self, target_prompt: Option<String>) -> HudSnapshot {
         let ds = self.down.state();
+        let (ctrl, pawn) = self.resolve_player_handles();
         let initial_obs = if ds.health.is_none() {
-            let (_, pawn) = self.resolve_player_handles();
             pawn.and_then(|p| self.down.observe(&self.world, p).ok())
         } else {
             None
         };
         let vitals = initial_obs.as_ref().unwrap_or(ds);
+        let exp_level = if self.world.vm.parity == ParityMode::Off {
+            read_player_exp_level(&self.world.vm.space, ctrl, pawn)
+        } else {
+            None
+        };
         let ammo = self.gun.ammo();
         HudSnapshot {
             health: vitals.health,
             max_health: vitals.max_health,
             shield: vitals.shield,
             max_shield: vitals.max_shield,
+            exp_level,
             ammo_in_clip: ammo.map(|a| a.in_clip),
             ammo_clip_size: ammo.map(|a| a.clip_size),
             ammo_total: ammo.and_then(|a| a.total_ammo),
@@ -1546,6 +1552,10 @@ fn register_gameplay_presentation_natives(vm: &mut Vm) -> Result<(), VmError> {
             }),
         )?;
     }
+    // Register Off-mode `PlayerSkillTree` query/state natives (`GetSkillState`, `GetBranchState`, `GetTierState`,
+    // `RegisterListener`, `UnRegisterListener`) keep-existing so live Phaselock skill-tree queries succeed without
+    // shadowing any already-bound handler (UNVERIFIED).
+    ow_vm::api::NativePack::register(&ow_skills::tree::Pack, vm)?;
     Ok(())
 }
 
@@ -1658,6 +1668,42 @@ fn read_finite_float(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<f32> 
         Value::Float(f) if f.is_finite() => Some(*f),
         _ => None,
     }
+}
+
+fn read_scalar_int_or_float(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<i32> {
+    let class = space.heap.get(o).ok()?.class;
+    let p = space.prop(class, name)?;
+    let decl = space.classes.decl(p)?;
+    if decl.array_dim != 1 {
+        return None;
+    }
+    match (decl.kind.clone(), space.read(o, PropAddr::scalar(p)).ok()?) {
+        (PropKind::Int | PropKind::IntAttribute, Value::Int(n)) => Some(*n),
+        (PropKind::Byte { .. } | PropKind::ByteAttribute { .. }, Value::Byte(b)) => Some(i32::from(*b)),
+        (PropKind::Float | PropKind::FloatAttribute, Value::Float(f)) if f.is_finite() => {
+            let rounded = f64::from(*f).round();
+            if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded) {
+                Some(ow_core::num::trunc_i32_f64(rounded))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Read-only lookup of live player `WillowPlayerReplicationInfo.ExpLevel` via `controller.PlayerReplicationInfo`
+/// (falling back to `pawn.PlayerReplicationInfo`; **UNVERIFIED** host read).
+fn read_player_exp_level(space: &ObjectSpace, ctrl: Option<ObjRef>, pawn: Option<ObjRef>) -> Option<i32> {
+    let is_live = |o: ObjRef| space.heap.get(o).is_ok_and(|obj| !obj.destroyed);
+    let pri = ctrl
+        .and_then(|c| read_scalar_object(space, c, "PlayerReplicationInfo"))
+        .filter(|&o| is_live(o))
+        .or_else(|| {
+            pawn.and_then(|p| read_scalar_object(space, p, "PlayerReplicationInfo"))
+                .filter(|&o| is_live(o))
+        })?;
+    read_scalar_int_or_float(space, pri, "ExpLevel")
 }
 
 fn read_pawn_health_value(space: &ObjectSpace, o: ObjRef) -> Option<f32> {

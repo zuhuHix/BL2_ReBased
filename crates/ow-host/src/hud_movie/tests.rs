@@ -73,6 +73,46 @@ fn text_encoding_and_formatting_match_hud_fields() {
 }
 
 #[test]
+fn from_play_snapshots_streams_live_exp_level_and_clamps_minimum_to_one() {
+    let fallback = Bl2HudState::from_play_snapshots(None, None);
+    assert_eq!(fallback.level, PLAY_FALLBACK_LEVEL);
+
+    let hud_none = HudSnapshot::default();
+    assert_eq!(
+        Bl2HudState::from_play_snapshots(Some(&hud_none), None).level,
+        PLAY_FALLBACK_LEVEL
+    );
+
+    let hud_lv1 = HudSnapshot {
+        exp_level: Some(1),
+        ..HudSnapshot::default()
+    };
+    assert_eq!(Bl2HudState::from_play_snapshots(Some(&hud_lv1), None).level, 1);
+    assert_eq!(
+        Bl2HudState::from_snapshots(Some(&hud_lv1), None, WeaponFamily::Pistol).level,
+        1
+    );
+
+    let hud_zero = HudSnapshot {
+        exp_level: Some(0),
+        ..HudSnapshot::default()
+    };
+    assert_eq!(Bl2HudState::from_play_snapshots(Some(&hud_zero), None).level, 1);
+
+    let hud_neg = HudSnapshot {
+        exp_level: Some(-5),
+        ..HudSnapshot::default()
+    };
+    assert_eq!(Bl2HudState::from_play_snapshots(Some(&hud_neg), None).level, 1);
+
+    let hud_lv72 = HudSnapshot {
+        exp_level: Some(72),
+        ..HudSnapshot::default()
+    };
+    assert_eq!(Bl2HudState::from_play_snapshots(Some(&hud_lv72), None).level, 72);
+}
+
+#[test]
 fn weapon_hud_frames_and_bloom_widening() {
     let pistol = weapon_hud_frames(WeaponFamily::Pistol);
     assert_eq!(pistol.outer_frame, 3);

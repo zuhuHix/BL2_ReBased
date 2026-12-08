@@ -1,32 +1,38 @@
-//! Owner: lane G4-PLAY-MAYA-GUNS-WIRING (Track G Wave 2). Native first-person Maya arms (`Hands_Siren` from
-//! `GD_Siren_Streaming_SF.upk`), 4-slot 3D Gestalt weapon assembly (`ow_assets::gestalt_mesh`), clean-room
-//! `Master_Gun` manufacturer paint texture baking, rigid bone attachment (`R_Weapon_Bone`), shared reverse-Z depth
-//! rendering, and world-space `Muzzle` socket computation for `ow-host --play`.
+//! Owner: lane G4-PLAY-MAYA-GUNS-WIRING / P4-PLAY-POLISH-WIRING. Native first-person Maya arms (`Hands_Siren`
+//! and native `.upk` `AnimSequence` clips from `GD_Siren_Streaming_SF.upk`), 4-slot 3D Gestalt weapon assembly
+//! (`ow_assets::gestalt_mesh`), live GPU `Master_Gun` multi-region shading + tangent-space normal maps + comic ink
+//! contours (`SkinnedMaterialSpec`), rigid bone attachment (`R_Weapon_Bone`), shared reverse-Z depth rendering, and
+//! world-space `Muzzle` socket computation for `ow-host --play`.
 //!
-//! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
-//! `docs/decisions/2026-12/2026-12-07-20-play-maya-guns-wiring.md`.
+//! AI-assisted (Antigravity / Gemini 4 Neon). Decisions:
+//! `docs/decisions/2026-12/2026-12-07-20-play-maya-guns-wiring.md`,
+//! `docs/decisions/2026-12/2026-12-08-NNN-play-polish-wiring.md`.
 //!
 //! **UNVERIFIED status (AGENTS.md rule 7):** Every visual, pose, attachment, and material rule in this module is a
 //! clean-room host approximation and remains **UNVERIFIED** in the running game:
 //! - Native Maya arms decoding from `GD_Siren_Streaming_SF.upk` (`Char_Siren.Hands_Siren`) via
 //!   `ow_assets::skeletal_lods::lod0_to_skeletal_mesh`.
-//! - Procedural 2-bone analytical IK first-person arm posing (used when no UModel `.psa` clips are provided via
-//!   `--arms DIR`).
+//! - Native `.upk` `AnimSequence` clip playback via `ow_assets::anim_seq::load_siren_hands_anim_sets` (per-weapon
+//!   `Idle`, `Draw` equip, `Fire` / additive `ADD_Fire_Recoil`, `Reload_*`, and `Phase_Lock_Lift`),
+//!   with procedural 2-bone analytical IK retained only as fallback when no native clips are loaded.
 //! - 3D Gestalt weapon assembly via `ow_assets::gestalt_mesh::{assemble_gestalt_weapon, decode_gestalt_def,
 //!   filter_gestalt_mesh}` (supporting both same-package and `ExternalSkeletalMesh` cross-package references).
-//! - Clean-room `Master_Gun` CPU paint bake (blending `p_DColor` + `p_MidtoneA`/`B`/`C` + `p_Hilight*`/`p_Shadow*`
-//!   through `p_Masks` and `p_Diffuse` detail atlas channel; `tools/weapon_paint_model.py`, UNVERIFIED).
+//! - Live GPU `Master_Gun` shading via `SkinnedMaterialSpec` (`p_Masks`, `p_Pattern`, `p_Diffuse` detail channel,
+//!   `MasterGunGpuParams`, tangent-space normal maps, and comic ink contours; `UNVERIFIED`).
 //! - Weapon bone attachment (`R_Weapon_Bone` / `Weapon` / `R_Hand`) with `+90°` yaw alignment (mapping BL2's `-Y`
 //!   barrel axis onto `+X` forward) and `Muzzle` socket world-space lookup via `anim::gpu::socket_world_affine`.
 
 use std::path::Path;
 
+use ow_assets::anim_seq::load_siren_hands_anim_sets;
+use ow_assets::animation::AnimSet;
 use ow_assets::gestalt_mesh::{
     AssembledGestaltMesh, GestaltMeshError, assemble_gestalt_weapon, decode_gestalt_def, filter_gestalt_mesh,
 };
+use ow_assets::skeletal::SkeletalMesh;
 use ow_assets::skeletal_lods::{NativeSkeletalMesh, lod0_to_skeletal_mesh};
-use ow_assets::texture::{PixelFormat, TextureAsset, TextureMip, read_texture};
-use ow_core::num::{acos_f64, cos_f64, pow_f64, sin_f64, sqrt_f64};
+use ow_assets::texture::{TextureAsset, read_texture};
+use ow_core::num::{acos_f64, cos_f64, sin_f64, sqrt_f64};
 use ow_core::units::Rotator;
 use ow_core::{DetMap, ObjectPath};
 use ow_defs::DefStore;
@@ -34,8 +40,12 @@ use ow_object::heap::{ObjectSpace, Origin};
 use ow_package::package::Package;
 use ow_package::props::NoArrayTypes;
 
-use crate::anim::arms::{Arms, ArmsAction, ArmsLayer, CAMERA_BONE};
-use crate::anim::gpu::{SKIN_COLOR, SkinnedMaterialInput, SkinnedMesh, socket_world_affine};
+use crate::anim::arms::{
+    Arms, ArmsAction, ArmsLayer, CAMERA_BONE, NativeFireClip, NativeHandsClips, NativeWeaponClips,
+};
+use crate::anim::gpu::{
+    SKIN_COLOR, SkinnedMaterialInput, SkinnedMaterialSpec, SkinnedMesh, socket_world_affine,
+};
 use crate::anim::math::{Quat, conjugate, mul as quat_mul, normalize as quat_norm, rotate as quat_rotate};
 use crate::anim::pose::{Local, Pose, Skeleton};
 use crate::anim::skin::skin_matrices;
@@ -57,8 +67,6 @@ pub const SIREN_HANDS_PATH: &str = "Char_Siren.Hands_Siren";
 pub const WEAPON_ATTACH_BONES: [&str; 3] = ["R_Weapon_Bone", "Weapon", "R_Hand"];
 /// Default steel fallback linear RGB for weapon sections whose material has no decodable diffuse (`UNVERIFIED`).
 const WEAPON_FALLBACK_COLOR: [f32; 3] = [0.22, 0.24, 0.27];
-/// Maximum texture dimension for CPU-baked `Master_Gun` paint textures so startup stays fast (`UNVERIFIED`).
-const MAX_PAINT_DIM: u32 = 512;
 
 /// Summary diagnostics for Maya's natively loaded first-person arms.
 #[non_exhaustive]
@@ -72,6 +80,9 @@ pub struct NativeArmsReport {
     pub diffuse_textures: usize,
     pub normal_textures: usize,
     pub procedural_pose: bool,
+    pub native_anim_sets: usize,
+    pub native_sequences: usize,
+    pub has_phaselock_lift: bool,
 }
 
 /// Summary diagnostics for one assembled 3D Gestalt weapon slot.
@@ -87,6 +98,9 @@ pub struct WeaponVisualReport {
     pub materials: usize,
     pub diffuse_textures: usize,
     pub normal_textures: usize,
+    pub master_gun_sections: usize,
+    pub masks_textures: usize,
+    pub pattern_textures: usize,
     pub has_muzzle_socket: bool,
     pub note: Option<String>,
 }
@@ -101,31 +115,6 @@ fn sanitize_rgb(rgb: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     } else {
         fallback
     }
-}
-
-fn linear_to_srgb_u8(linear: f32) -> u8 {
-    if !linear.is_finite() || linear <= 0.0 {
-        return 0;
-    }
-    let c = f64::from(linear.clamp(0.0, 1.0));
-    let s = if c <= 0.0031308 {
-        c * 12.92
-    } else {
-        1.055 * pow_f64(c, 1.0 / 2.4) - 0.055
-    };
-    let byte = (s.clamp(0.0, 1.0) * 255.0 + 0.5).floor();
-    // Bounded in 0..=255.
-    byte as u8
-}
-
-fn srgb_u8_to_linear(byte: u8) -> f32 {
-    let c = f64::from(byte) / 255.0;
-    let l = if c <= 0.04045 {
-        c / 12.92
-    } else {
-        pow_f64((c + 0.055) / 1.055, 2.4)
-    };
-    l as f32
 }
 
 /// Decodes a `Texture2D` either through the scene/library `decode_texture` or directly from `fallback_pkg` when
@@ -190,31 +179,7 @@ fn pick_decoded_texture(
     }
 }
 
-/// Selects the largest mip of `asset` whose width and height are within `max_dim` (falls back to smallest valid mip).
-fn select_mip(asset: &TextureAsset, max_dim: u32) -> Option<&TextureMip> {
-    asset
-        .mips
-        .iter()
-        .find(|m| m.width > 0 && m.height > 0 && m.width <= max_dim && m.height <= max_dim && m.rgba.len() == (m.width as usize) * (m.height as usize) * 4)
-        .or_else(|| {
-            asset.mips.iter().rev().find(|m| {
-                m.width > 0 && m.height > 0 && m.rgba.len() == (m.width as usize) * (m.height as usize) * 4
-            })
-        })
-}
-
-fn sample_rgba_nearest(mip: &TextureMip, u: f32, v: f32) -> [u8; 4] {
-    let w = mip.width as usize;
-    let h = mip.height as usize;
-    let uu = u.rem_euclid(1.0);
-    let vv = v.rem_euclid(1.0);
-    let x = ((uu * w as f32).floor() as usize).min(w - 1);
-    let y = ((vv * h as f32).floor() as usize).min(h - 1);
-    let i = (y * w + x) * 4;
-    [mip.rgba[i], mip.rgba[i + 1], mip.rgba[i + 2], mip.rgba[i + 3]]
-}
-
-fn detail_channel_for_family(family: WeaponFamily) -> usize {
+fn detail_channel_for_family(family: WeaponFamily) -> u32 {
     // Matches tools/render_weapon_previews.py DETAIL_CHANNELS (UNVERIFIED host approximation).
     match family {
         WeaponFamily::Pistol => 2,
@@ -226,189 +191,30 @@ fn detail_channel_for_family(family: WeaponFamily) -> usize {
     }
 }
 
-fn vec_rgb(resolved: &SkinnedMaterialResolved, name: &str, default: [f32; 3]) -> [f32; 3] {
-    resolved
-        .vector(name)
-        .map(|v| sanitize_rgb([v[0], v[1], v[2]], default))
-        .unwrap_or(default)
-}
-
-fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    let t = t.clamp(0.0, 1.0);
-    [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-    ]
-}
-
-/// Clean-room CPU albedo bake for Borderlands 2 `Master_Gun` weapon materials (`UNVERIFIED` host visual
-/// approximation following `tools/weapon_paint_model.py`: stacked `p_Masks` light/zone map + zone A/B/C
-/// `Midtone`/`Hilight`/`Shadow` vectors over `p_DColor`, multiplied by the family's `p_Diffuse` detail channel).
-fn bake_master_gun_diffuse(
+/// Pure helper assembling a live GPU [`SkinnedMaterialSpec`] from a resolved [`SkinnedMaterialResolved`] and its
+/// decoded texture slots, wiring `Master_Gun` GPU parameters (`detail_channel` per `weapon_family`), `p_Masks`,
+/// `p_Pattern`, tangent-space normal maps, and safe emissive clamping (**UNVERIFIED**).
+pub fn compose_skinned_material_spec(
     resolved: &SkinnedMaterialResolved,
-    family: WeaponFamily,
-    defs: &DefStore,
-    scene: &Scene,
-    library: &MaterialLibrary,
-) -> Option<TextureAsset> {
-    let is_master_gun = resolved
-        .base
-        .as_deref()
-        .is_some_and(|b| b.to_ascii_lowercase().contains("master_gun"))
-        || resolved.named_texture("p_masks").is_some()
-        || resolved.vector("p_midtonea").is_some();
-    if !is_master_gun {
-        return None;
-    }
-
-    let masks_tex = resolved
-        .named_texture("p_masks")
-        .and_then(|p| decode_texture_with_pkg_fallback(defs, scene, library, p, None));
-    let detail_tex = resolved
-        .named_texture("p_diffuse")
-        .and_then(|p| decode_texture_with_pkg_fallback(defs, scene, library, p, None));
-
-    let masks_mip = masks_tex.as_ref().and_then(|t| select_mip(t, MAX_PAINT_DIM));
-    let detail_mip = detail_tex.as_ref().and_then(|t| select_mip(t, MAX_PAINT_DIM));
-
-    let (width, height) = match (masks_mip, detail_mip) {
-        (Some(m), _) => (m.width.min(MAX_PAINT_DIM), (m.height / 2).max(1).min(MAX_PAINT_DIM)),
-        (None, Some(d)) => (d.width.min(MAX_PAINT_DIM), d.height.min(MAX_PAINT_DIM)),
-        (None, None) => (4, 4),
-    };
-
-    let d_color = vec_rgb(resolved, "p_dcolor", [0.22, 0.24, 0.27]);
-    let mid_a = vec_rgb(resolved, "p_midtonea", d_color);
-    let hi_a = vec_rgb(resolved, "p_hilighta", mid_a);
-    let sh_a = vec_rgb(resolved, "p_shadowa", mid_a);
-
-    let mid_b = vec_rgb(resolved, "p_midtoneb", d_color);
-    let hi_b = vec_rgb(resolved, "p_hilightb", mid_b);
-    let sh_b = vec_rgb(resolved, "p_shadowb", mid_b);
-
-    let mid_c = vec_rgb(resolved, "p_midtonec", d_color);
-    let hi_c = vec_rgb(resolved, "p_hilightc", mid_c);
-    let sh_c = vec_rgb(resolved, "p_shadowc", mid_c);
-
-    let hi_int = resolved.scalar("p_highlightsintensity").filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.0, 2.0);
-    let sh_int = resolved.scalar("p_shadowsintensity").filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.0, 2.0);
-    let detail_ch = detail_channel_for_family(family);
-
-    let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    for y in 0..height {
-        let v0 = (y as f32 + 0.5) / (height as f32);
-        for x in 0..width {
-            let u0 = (x as f32 + 0.5) / (width as f32);
-            let mut rgb = d_color;
-
-            if let Some(mm) = masks_mip {
-                // Upper half = light/dark map (linear); lower half = RGB zone mask (linear).
-                let light_px = sample_rgba_nearest(mm, u0, v0 * 0.5);
-                let mask_px = sample_rgba_nearest(mm, u0, v0 * 0.5 + 0.5);
-                let high = (f32::from(light_px[0]) / 255.0 * hi_int).clamp(0.0, 1.0);
-                let low = (f32::from(light_px[1]) / 255.0 * sh_int).clamp(0.0, 1.0);
-                let ma = f32::from(mask_px[0]) / 255.0;
-                let mb = f32::from(mask_px[1]) / 255.0;
-                let mc = f32::from(mask_px[2]) / 255.0;
-
-                let za = lerp3(lerp3(mid_a, hi_a, high), sh_a, low);
-                let zb = lerp3(lerp3(mid_b, hi_b, high), sh_b, low);
-                let zc = lerp3(lerp3(mid_c, hi_c, high), sh_c, low);
-
-                rgb = lerp3(rgb, za, ma);
-                rgb = lerp3(rgb, zb, mb);
-                rgb = lerp3(rgb, zc, mc);
-            } else {
-                rgb = mid_a;
-            }
-
-            if let Some(dm) = detail_mip {
-                let d_px = sample_rgba_nearest(dm, u0, v0);
-                let detail = srgb_u8_to_linear(d_px[detail_ch]);
-                // Keep detail modulation well-lit and crisp under host lighting (UNVERIFIED).
-                let factor = 0.25 + 0.95 * detail;
-                rgb = [rgb[0] * factor, rgb[1] * factor, rgb[2] * factor];
-            }
-
-            // Apply Master_Gun's compiled DIFFUSE_SCALE (0.4 in tools/weapon_paint_model.py, UNVERIFIED) before
-            // soft hue-preserving shoulder so bright metals stay rich and readable without blowing out.
-            rgb = [rgb[0] * 0.45, rgb[1] * 0.45, rgb[2] * 0.45];
-            let peak = rgb[0].max(rgb[1]).max(rgb[2]);
-            if peak > 1.0 {
-                let scale = 1.0 / peak;
-                rgb = [rgb[0] * scale, rgb[1] * scale, rgb[2] * scale];
-            }
-            rgba.extend_from_slice(&[
-                linear_to_srgb_u8(rgb[0]),
-                linear_to_srgb_u8(rgb[1]),
-                linear_to_srgb_u8(rgb[2]),
-                255,
-            ]);
-        }
-    }
-
-    let Some((base_tex, base_mip)) = masks_tex
-        .as_ref()
-        .zip(masks_mip)
-        .or_else(|| detail_tex.as_ref().zip(detail_mip))
-    else {
-        return None;
-    };
-    let mut tex = base_tex.clone();
-    let mut mip = base_mip.clone();
-    let byte_len = u32::try_from(rgba.len()).ok()?;
-    mip.index = 0;
-    mip.flags = 0;
-    mip.width = width;
-    mip.height = height;
-    mip.decoded_bytes = byte_len;
-    mip.stored_bytes = byte_len;
-    mip.offset = 0;
-    mip.rgba = rgba;
-    tex.path = format!("baked:{}", resolved.base.as_deref().unwrap_or("Master_Gun"));
-    tex.format = PixelFormat::A8R8G8B8;
-    tex.cache_name.clear();
-    tex.serialized_mip_count = 1;
-    tex.mips = vec![mip];
-    Some(tex)
-}
-
-/// Builds a safe [`SkinnedMaterialInput`] for one material path, strictly excluding `Common_Textures.Stub.*` from
-/// normal and emissive channels and keeping emissive zeroed unless an actual non-stub emissive texture exists.
-fn build_skinned_material_input(
-    mat_path: &str,
     weapon_family: Option<WeaponFamily>,
     fallback_color: [f32; 3],
-    defs: &mut DefStore,
-    space: &mut ObjectSpace,
-    scene: &Scene,
-    library: &mut MaterialLibrary,
-    fallback_pkg: Option<&Package>,
-) -> SkinnedMaterialInput {
-    if mat_path.is_empty() || mat_path.eq_ignore_ascii_case("None") {
-        return SkinnedMaterialInput::flat(fallback_color);
-    }
-    let resolved = library.resolve_skinned_material(defs, space, scene, mat_path);
-    let baked_weapon_diffuse = weapon_family
-        .and_then(|fam| bake_master_gun_diffuse(&resolved, fam, defs, scene, library));
-
-    let diffuse = baked_weapon_diffuse
-        .or_else(|| pick_decoded_texture(&resolved.diffuse, defs, scene, library, fallback_pkg));
-    let normal = pick_decoded_texture(&resolved.normal, defs, scene, library, fallback_pkg).or_else(|| {
-        for key in ["p_normal", "p_normalmap", "p_nrm", "p_detailnormal", "normal"] {
-            if let Some(p) = resolved.named_texture(key)
-                && let Some(tex) = decode_texture_with_pkg_fallback(defs, scene, library, p, fallback_pkg)
-            {
-                return Some(tex);
-            }
-        }
+    diffuse: Option<TextureAsset>,
+    normal: Option<TextureAsset>,
+    emissive: Option<TextureAsset>,
+    masks: Option<TextureAsset>,
+    pattern: Option<TextureAsset>,
+) -> SkinnedMaterialSpec {
+    let master_gun = if let Some(fam) = weapon_family {
+        resolved.master_gun_params.map(|mut mg| {
+            mg.detail_channel = detail_channel_for_family(fam);
+            mg.sanitized()
+        })
+    } else {
         None
-    });
-    let emissive = pick_decoded_texture(&resolved.emissive, defs, scene, library, fallback_pkg);
+    };
 
-    let diffuse_tint = if weapon_family.is_some() {
-        // Baked Master_Gun diffuse already folds manufacturer colours.
+    let diffuse_tint = if master_gun.is_some() {
+        // Live GPU Master_Gun shader folds manufacturer colours from MasterGunGpuParams.
         [1.0, 1.0, 1.0]
     } else {
         sanitize_rgb(resolved.diffuse_tint, [1.0, 1.0, 1.0])
@@ -423,7 +229,7 @@ fn build_skinned_material_input(
         .map(|c| sanitize_rgb(c, fallback_color))
         .unwrap_or(fallback_color);
 
-    SkinnedMaterialInput {
+    let base = SkinnedMaterialInput {
         diffuse,
         normal,
         emissive,
@@ -431,7 +237,108 @@ fn build_skinned_material_input(
         emissive_color,
         color_fallback,
         alpha_clip: resolved.alpha_clip,
+    };
+
+    if master_gun.is_some() {
+        base.with_masks(masks)
+            .with_pattern(pattern)
+            .with_master_gun(master_gun)
+    } else {
+        base.into_spec()
     }
+}
+
+/// Builds a live GPU [`SkinnedMaterialSpec`] for one material path, strictly excluding `Common_Textures.Stub.*`,
+/// passing full `Master_Gun` GPU shader parameters + `p_Masks` + `p_Pattern` + `p_Diffuse` detail atlas + normal map
+/// directly to `SkinnedMesh::new_with_specs` without downscaled CPU paint baking (**UNVERIFIED**).
+fn build_skinned_material_spec(
+    mat_path: &str,
+    weapon_family: Option<WeaponFamily>,
+    fallback_color: [f32; 3],
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    scene: &Scene,
+    library: &mut MaterialLibrary,
+    fallback_pkg: Option<&Package>,
+) -> SkinnedMaterialSpec {
+    if mat_path.is_empty() || mat_path.eq_ignore_ascii_case("None") {
+        return SkinnedMaterialSpec::flat(fallback_color);
+    }
+    let resolved = library.resolve_skinned_material(defs, space, scene, mat_path);
+    let is_live_master_gun = weapon_family.is_some() && resolved.master_gun_params.is_some();
+
+    let diffuse = if is_live_master_gun {
+        resolved
+            .named_texture("p_diffuse")
+            .and_then(|p| decode_texture_with_pkg_fallback(defs, scene, library, p, fallback_pkg))
+            .or_else(|| pick_decoded_texture(&resolved.diffuse, defs, scene, library, fallback_pkg))
+    } else {
+        pick_decoded_texture(&resolved.diffuse, defs, scene, library, fallback_pkg)
+    };
+
+    let normal = resolved
+        .normal_texture
+        .clone()
+        .or_else(|| pick_decoded_texture(&resolved.normal, defs, scene, library, fallback_pkg))
+        .or_else(|| {
+            for key in [
+                "p_normalscopesemissive",
+                "p_normal",
+                "p_normalmap",
+                "p_nrm",
+                "p_detailnormal",
+                "normal",
+            ] {
+                if let Some(p) = resolved.named_texture(key)
+                    && let Some(tex) = decode_texture_with_pkg_fallback(defs, scene, library, p, fallback_pkg)
+                {
+                    return Some(tex);
+                }
+            }
+            None
+        });
+    let emissive = pick_decoded_texture(&resolved.emissive, defs, scene, library, fallback_pkg);
+
+    let masks = if is_live_master_gun {
+        resolved.masks_texture.clone().or_else(|| {
+            for key in ["p_masks", "masks", "p_mask", "mask_map"] {
+                if let Some(p) = resolved.named_texture(key)
+                    && let Some(tex) = decode_texture_with_pkg_fallback(defs, scene, library, p, fallback_pkg)
+                {
+                    return Some(tex);
+                }
+            }
+            None
+        })
+    } else {
+        None
+    };
+
+    let pattern = if is_live_master_gun {
+        resolved.pattern_texture.clone().or_else(|| {
+            for key in ["p_pattern", "p_camo", "p_patterntex", "pattern", "camo"] {
+                if let Some(p) = resolved.named_texture(key)
+                    && let Some(tex) = decode_texture_with_pkg_fallback(defs, scene, library, p, fallback_pkg)
+                {
+                    return Some(tex);
+                }
+            }
+            None
+        })
+    } else {
+        None
+    };
+
+    compose_skinned_material_spec(
+        &resolved,
+        weapon_family,
+        fallback_color,
+        diffuse,
+        normal,
+        emissive,
+        masks,
+        pattern,
+    )
 }
 
 /// Resolves per-section [`SkinnedMaterialInput`]s for Maya's first-person arms mesh (`Hands_Siren`), using both
@@ -460,7 +367,7 @@ pub fn resolve_arms_materials(
     }
     let mut out = Vec::with_capacity(material_paths.len());
     for mat_path in material_paths {
-        let mut mat = build_skinned_material_input(
+        let mut mat = build_skinned_material_spec(
             mat_path,
             None,
             SKIN_COLOR,
@@ -469,7 +376,8 @@ pub fn resolve_arms_materials(
             scene,
             library,
             pkg,
-        );
+        )
+        .base;
         // Direct Siren hands texture fallback when `Mati_Siren_Hands` wasn't indexed in DefStore yet.
         if mat.diffuse.is_none()
             && mat_path.to_ascii_lowercase().contains("siren_hands")
@@ -500,9 +408,161 @@ pub fn resolve_arms_materials(
     out
 }
 
+fn weapon_family_for_anim_set(set_path: &str) -> Option<WeaponFamily> {
+    let lower = set_path.to_ascii_lowercase();
+    if lower.ends_with("1st_person_pistol") {
+        Some(WeaponFamily::Pistol)
+    } else if lower.ends_with("1st_person_smg") {
+        Some(WeaponFamily::Smg)
+    } else if lower.ends_with("1st_person_assaultrifle") {
+        Some(WeaponFamily::AssaultRifle)
+    } else if lower.ends_with("1st_person_shotgun") {
+        Some(WeaponFamily::Shotgun)
+    } else if lower.ends_with("1st_person_sniperrifle") {
+        Some(WeaponFamily::SniperRifle)
+    } else if lower.ends_with("1st_person_rocketlauncher") {
+        Some(WeaponFamily::Launcher)
+    } else {
+        None
+    }
+}
+
+fn bind_first_named(
+    set: &AnimSet,
+    mesh: &SkeletalMesh,
+    candidates: &[&str],
+) -> Option<ow_assets::animation::BoundClip> {
+    for &want in candidates {
+        if let Some(idx) = set
+            .sequences
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(want))
+            && let Ok(bound) = set.bind(idx, mesh)
+        {
+            return Some(bound);
+        }
+    }
+    None
+}
+
+fn reload_candidates_for_family(family: WeaponFamily) -> &'static [&'static str] {
+    // Ordered to match Maya's 4 starter rolled weapon manufacturers first, then common BL2 reload variants (UNVERIFIED).
+    match family {
+        WeaponFamily::Pistol => &[
+            "Reload_Vladof",
+            "Reload_Jakobs",
+            "Reload_Dahl",
+            "Reload_Hyperion",
+            "Reload_Maliwan",
+            "Reload_Torgue",
+            "Reload_Tediore",
+            "Reload_BanditMade",
+            "Reload",
+        ],
+        WeaponFamily::Smg => &[
+            "Reload_Dahl",
+            "Reload_Maliwan",
+            "Reload_Hyperion",
+            "Reload_Tediore",
+            "Reload_BanditMade",
+            "Reload",
+        ],
+        WeaponFamily::AssaultRifle => &[
+            "Reload_Jakobs",
+            "Reload_Dahl",
+            "Reload_Vladof",
+            "Reload_Torgue",
+            "Reload_BanditMade",
+            "Reload",
+        ],
+        WeaponFamily::Shotgun => &[
+            "Reload_Tediore",
+            "Reload_Jakobs",
+            "Reload_Hyperion",
+            "Reload_Torgue",
+            "Reload_BanditMade",
+            "Reload",
+        ],
+        WeaponFamily::SniperRifle => &[
+            "Reload_Jakobs",
+            "Reload_Dahl",
+            "Reload_Hyperion",
+            "Reload_Maliwan",
+            "Reload_Vladof",
+            "Reload",
+        ],
+        WeaponFamily::Launcher => &[
+            "Reload_Tediore",
+            "Reload_Maliwan",
+            "Reload_Torgue",
+            "Reload_Vladof",
+            "Reload_BanditMade",
+            "Reload",
+        ],
+    }
+}
+
+/// Binds decoded native `.upk` `AnimSet`s (`ow_assets::anim_seq::load_siren_hands_anim_sets`) onto Maya's
+/// `Hands_Siren` mesh for per-weapon-family `Idle`, `Draw` equip, `Fire` / `ADD_Fire_Recoil`, `Reload_*`, and
+/// `Phase_Lock_Lift` playback (**UNVERIFIED** in the running game).
+pub fn build_native_hands_clips(
+    mesh: &SkeletalMesh,
+    anim_sets: &[(String, AnimSet)],
+) -> NativeHandsClips {
+    let mut out = NativeHandsClips {
+        anim_set_count: anim_sets.len(),
+        sequence_count: anim_sets.iter().map(|(_, s)| s.sequences.len()).sum(),
+        ..NativeHandsClips::default()
+    };
+
+    for (set_path, set) in anim_sets {
+        let lower = set_path.to_ascii_lowercase();
+        if lower.ends_with("1st_person_unarmed") {
+            if out.unarmed_idle.is_none() {
+                out.unarmed_idle = bind_first_named(set, mesh, &["Idle"]);
+            }
+            continue;
+        }
+        if lower.ends_with("siren_1st") {
+            if out.phaselock_cast.is_none() {
+                out.phaselock_cast = bind_first_named(set, mesh, &["Phase_Lock_Lift"]);
+            }
+            continue;
+        }
+        if let Some(family) = weapon_family_for_anim_set(set_path) {
+            let idle = bind_first_named(set, mesh, &["Idle"]);
+            let equip = bind_first_named(set, mesh, &["Draw", "PickUp_Equip"]);
+            let fire = bind_first_named(set, mesh, &["Fire", "Fire_Pump"])
+                .map(NativeFireClip::Full)
+                .or_else(|| {
+                    bind_first_named(set, mesh, &["ADD_Fire_Recoil", "ADD_Fire_Revolver_Recoil"])
+                        .map(NativeFireClip::Additive)
+                });
+            let reload = bind_first_named(set, mesh, reload_candidates_for_family(family)).or_else(|| {
+                set.sequences
+                    .iter()
+                    .enumerate()
+                    .find(|(_, s)| s.name.to_ascii_lowercase().starts_with("reload"))
+                    .and_then(|(idx, _)| set.bind(idx, mesh).ok())
+            });
+            out.by_family.insert(
+                family,
+                NativeWeaponClips {
+                    idle,
+                    fire,
+                    reload,
+                    equip,
+                },
+            );
+        }
+    }
+    out
+}
+
 /// Decodes Maya's native first-person arms (`Char_Siren.Hands_Siren`) directly from `GD_Siren_Streaming_SF.upk`
-/// using `ow_assets::skeletal_lods::lod0_to_skeletal_mesh`, resolves its diffuse + normal-map materials, and builds a
-/// textured [`ArmsLayer`] driven by a clean-room procedural first-person pose (**UNVERIFIED**).
+/// using `ow_assets::skeletal_lods::lod0_to_skeletal_mesh`, binds native `.upk` `AnimSequence` clips via
+/// `ow_assets::anim_seq::load_siren_hands_anim_sets` (falling back to procedural 2-bone IK only if native clip
+/// loading fails), resolves diffuse + normal-map materials, and builds a textured [`ArmsLayer`] (**UNVERIFIED**).
 pub fn load_native_maya_arms(
     cooked: &Path,
     defs: &mut DefStore,
@@ -550,25 +610,55 @@ pub fn load_native_maya_arms(
     let diffuse_textures = materials.iter().filter(|m| m.diffuse.is_some()).count();
     let normal_textures = materials.iter().filter(|m| m.normal.is_some()).count();
 
+    let loaded_native_clips = load_siren_hands_anim_sets(cooked)
+        .ok()
+        .map(|sets| build_native_hands_clips(&native.mesh, &sets))
+        .filter(|clips| clips.idle_for(WeaponFamily::Pistol).is_some());
+
+    let (arms, procedural_pose, native_anim_sets, native_sequences, has_phaselock_lift) =
+        if let Some(native_clips) = loaded_native_clips {
+            let set_n = native_clips.anim_set_count;
+            let seq_n = native_clips.sequence_count;
+            let has_pl = native_clips.phaselock_cast.is_some();
+            println!(
+                "arms: native AnimSequence clips loaded ({set_n} sets, {seq_n} sequences, Phase_Lock_Lift={has_pl})"
+            );
+            let arms = Arms::from_native_clips(
+                native.mesh,
+                skeleton,
+                tree,
+                ClipLibrary::new(),
+                native.normals,
+                camera_bone,
+                native_clips,
+            )?;
+            (arms, false, set_n, seq_n, has_pl)
+        } else {
+            let arms = Arms::from_native_procedural(
+                native.mesh,
+                skeleton,
+                tree,
+                ClipLibrary::new(),
+                native.normals,
+                camera_bone,
+            )?;
+            (arms, true, 0, 0, false)
+        };
+
     let report = NativeArmsReport {
         source: format!("{SIREN_STREAMING_PACKAGE}:{SIREN_HANDS_PATH}"),
-        bones: skeleton.bone_count(),
-        vertices: native.mesh.vertices.len(),
-        triangles: native.mesh.triangle_count(),
+        bones: arms.skeleton.bone_count(),
+        vertices: arms.mesh.vertices.len(),
+        triangles: arms.mesh.triangle_count(),
         materials: materials.len(),
         diffuse_textures,
         normal_textures,
-        procedural_pose: true,
+        procedural_pose,
+        native_anim_sets,
+        native_sequences,
+        has_phaselock_lift,
     };
 
-    let arms = Arms::from_native_procedural(
-        native.mesh,
-        skeleton,
-        tree,
-        ClipLibrary::new(),
-        native.normals,
-        camera_bone,
-    )?;
     let layer = ArmsLayer::new(arms).with_materials(materials);
     Ok((layer, report))
 }
@@ -863,6 +953,12 @@ pub fn evaluate_procedural_arms_pose(
             // Right arm drops slightly out of the way during the cast.
             r_cam[2] -= 2.5 * lift;
         }
+        ArmsAction::Equip => {
+            let dip = (1.0 - p).clamp(0.0, 1.0);
+            r_cam[2] -= 10.0 * dip;
+            l_cam[2] -= 8.0 * dip;
+            r_pitch = -0.30 * dip;
+        }
         ArmsAction::Idle => {}
     }
 
@@ -945,7 +1041,8 @@ pub fn evaluate_procedural_arms_pose(
 // 3D Gestalt weapon slot visuals & LoadoutVisuals renderer
 // ---------------------------------------------------------------------------------------------------------------
 
-/// One weapon slot's assembled 3D Gestalt mesh, materials, skeleton, and lazily uploaded GPU [`SkinnedMesh`].
+/// One weapon slot's assembled 3D Gestalt mesh, live GPU material specs, skeleton, and lazily uploaded GPU
+/// [`SkinnedMesh`].
 pub struct WeaponVisualSlot {
     pub title: String,
     pub family: WeaponFamily,
@@ -953,17 +1050,17 @@ pub struct WeaponVisualSlot {
     pub skeleton: Skeleton,
     pub bind_pose: Pose,
     pub bind_palette: Vec<Mat4>,
-    pub materials: Vec<SkinnedMaterialInput>,
+    pub materials: Vec<SkinnedMaterialSpec>,
     gpu: Option<SkinnedMesh>,
 }
 
 impl WeaponVisualSlot {
-    /// Builds a CPU-side [`WeaponVisualSlot`] from an [`AssembledGestaltMesh`] and per-section materials.
+    /// Builds a CPU-side [`WeaponVisualSlot`] from an [`AssembledGestaltMesh`] and per-section material specs.
     pub fn from_assembled(
         title: impl Into<String>,
         family: WeaponFamily,
         assembled: AssembledGestaltMesh,
-        materials: Vec<SkinnedMaterialInput>,
+        materials: Vec<SkinnedMaterialSpec>,
     ) -> Result<Self, String> {
         let skeleton = Skeleton::new(&assembled.mesh).map_err(|e| e.to_string())?;
         let bind_pose = skeleton.bind_pose();
@@ -983,14 +1080,15 @@ impl WeaponVisualSlot {
         })
     }
 
-    /// Uploads this weapon's mesh and resolved textures/normal maps to the GPU via [`SkinnedMesh::new_textured`].
+    /// Uploads this weapon's mesh and full live GPU `Master_Gun` + normal-map material specs via
+    /// [`SkinnedMesh::new_with_specs`].
     pub fn attach(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
     ) -> Result<(), String> {
-        let gpu = SkinnedMesh::new_textured(
+        let gpu = SkinnedMesh::new_with_specs(
             device,
             queue,
             format,
@@ -1029,7 +1127,8 @@ impl WeaponVisualSlot {
 }
 
 /// Local weapon-to-bone alignment converting Borderlands 2's weapon-mesh axes (`-Y` barrel forward, `+X` right,
-/// `+Z` up) onto a forward-pointing weapon bone (`+X` forward, `+Y` right, `+Z` up) (**UNVERIFIED**).
+/// `+Z` up) onto a forward-pointing weapon bone (`+X` forward, `+Y` right, `+Z` up) for procedural IK fallback
+/// (**UNVERIFIED**).
 pub fn weapon_bone_local_alignment(family: WeaponFamily) -> Affine {
     // +90 deg yaw (+16384 rotator units) maps local -Y -> +X (forward), +X -> +Y (right), +Z -> +Z (up), det = +1.
     let offset = match family {
@@ -1039,6 +1138,14 @@ pub fn weapon_bone_local_alignment(family: WeaponFamily) -> Affine {
         WeaponFamily::Shotgun | WeaponFamily::Launcher => [8.0, 0.0, -2.0],
     };
     Placement::new(offset, Rotator::new(0, 16384, 0), 1.0, [1.0, 1.0, 1.0])
+        .affine()
+        .unwrap_or(Affine::IDENTITY)
+}
+
+/// Local weapon-to-bone alignment for natively animated `R_Weapon_Bone` poses decoded from `GD_Siren_Streaming_SF.upk`,
+/// where `R_Weapon_Bone` is already positioned at BL2's exact weapon grip origin (**UNVERIFIED**).
+pub fn native_weapon_bone_alignment() -> Affine {
+    Placement::new([0.0, 0.0, 0.0], Rotator::new(0, 16384, 0), 1.0, [1.0, 1.0, 1.0])
         .affine()
         .unwrap_or(Affine::IDENTITY)
 }
@@ -1129,12 +1236,30 @@ impl LoadoutVisuals {
         arms_weapon_bone: Option<&Affine>,
         feel_offset: ([f32; 3], [f32; 3]),
     ) -> Option<Affine> {
+        self.compute_weapon_world_aligned(view, arms_weapon_bone, false, feel_offset)
+    }
+
+    /// Computes the active weapon's world [`Affine`], selecting [`native_weapon_bone_alignment`] when Maya's arms are
+    /// driven by native `.upk` `AnimSequence` clips (`native_arms = true`) or [`weapon_bone_local_alignment`] for
+    /// procedural IK fallback (`native_arms = false`).
+    pub fn compute_weapon_world_aligned(
+        &self,
+        view: &ViewPose,
+        arms_weapon_bone: Option<&Affine>,
+        native_arms: bool,
+        feel_offset: ([f32; 3], [f32; 3]),
+    ) -> Option<Affine> {
         let family = self.active_family();
-        let align = weapon_bone_local_alignment(family);
         if let Some(bone_world) = arms_weapon_bone {
+            let align = if native_arms {
+                native_weapon_bone_alignment()
+            } else {
+                weapon_bone_local_alignment(family)
+            };
             let world = align.then(bone_world);
             return world.is_finite().then_some(world);
         }
+        let align = weapon_bone_local_alignment(family);
         let eye = Placement::new(view.eye, view.rotation, 1.0, [1.0; 3]).affine()?;
         let base_cam = Placement::new([34.0, 12.0, -14.0], Rotator::default(), 1.0, [1.0; 3]).affine()?;
         let feel = feel_local_affine(feel_offset.0, feel_offset.1);
@@ -1159,7 +1284,41 @@ impl LoadoutVisuals {
         arms_depth: Option<&wgpu::TextureView>,
         feel_offset: ([f32; 3], [f32; 3]),
     ) -> Result<(), String> {
-        let Some(weapon_world) = self.compute_weapon_world(view, arms_weapon_bone, feel_offset) else {
+        self.encode_with_arms_mode(
+            device,
+            queue,
+            encoder,
+            target,
+            size,
+            view,
+            lighting,
+            arms_weapon_bone,
+            false,
+            arms_depth,
+            feel_offset,
+        )
+    }
+
+    /// [`LoadoutVisuals::encode`] with explicit `native_arms` indicator so natively animated `R_Weapon_Bone` poses
+    /// use zero-offset BL2 bone attachment ([`native_weapon_bone_alignment`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_arms_mode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        view: &ViewPose,
+        lighting: &Lighting,
+        arms_weapon_bone: Option<&Affine>,
+        native_arms: bool,
+        arms_depth: Option<&wgpu::TextureView>,
+        feel_offset: ([f32; 3], [f32; 3]),
+    ) -> Result<(), String> {
+        let Some(weapon_world) =
+            self.compute_weapon_world_aligned(view, arms_weapon_bone, native_arms, feel_offset)
+        else {
             return Ok(());
         };
         self.last_weapon_world = Some(weapon_world);
@@ -1305,7 +1464,7 @@ fn assemble_slot_visual(
         } else {
             mesh_mat
         };
-        let mat_input = build_skinned_material_input(
+        let mat_spec = build_skinned_material_spec(
             effective_path,
             Some(slot.weapon_type),
             WEAPON_FALLBACK_COLOR,
@@ -1315,11 +1474,17 @@ fn assemble_slot_visual(
             library,
             None,
         );
-        materials.push(mat_input);
+        materials.push(mat_spec);
     }
 
-    let diffuse_textures = materials.iter().filter(|m| m.diffuse.is_some()).count();
-    let normal_textures = materials.iter().filter(|m| m.normal.is_some()).count();
+    let diffuse_textures = materials.iter().filter(|m| m.base.diffuse.is_some()).count();
+    let normal_textures = materials.iter().filter(|m| m.base.normal.is_some()).count();
+    let master_gun_sections = materials
+        .iter()
+        .filter(|m| m.master_gun.is_some_and(|p| p.enabled))
+        .count();
+    let masks_textures = materials.iter().filter(|m| m.masks.is_some()).count();
+    let pattern_textures = materials.iter().filter(|m| m.pattern.is_some()).count();
     let report = WeaponVisualReport {
         slot_index,
         title: slot.formatted_title(),
@@ -1330,6 +1495,9 @@ fn assemble_slot_visual(
         materials: materials.len(),
         diffuse_textures,
         normal_textures,
+        master_gun_sections,
+        masks_textures,
+        pattern_textures,
         has_muzzle_socket: assembled.socket("Muzzle").is_some(),
         note: if assembled.missing_fragments.is_empty() {
             None

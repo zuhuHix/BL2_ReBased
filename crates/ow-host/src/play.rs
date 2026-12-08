@@ -1049,7 +1049,7 @@ impl Simulation for PlayWorld {
                             );
                         }
                     }
-                    frame_arms_action = Some(ArmsAction::Idle);
+                    frame_arms_action = Some(ArmsAction::Equip);
                 }
             }
 
@@ -1907,8 +1907,9 @@ fn draw_world(
     }
     if let Some(weapons) = weapons.as_mut() {
         let bone = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::weapon_attachment);
+        let native_arms = arms.as_ref().is_some_and(crate::anim::arms::ArmsLayer::has_native_clips);
         let depth = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::depth_texture_view);
-        weapons.encode(
+        weapons.encode_with_arms_mode(
             device,
             queue,
             encoder,
@@ -1917,6 +1918,7 @@ fn draw_world(
             view,
             lighting,
             bone.as_ref(),
+            native_arms,
             depth,
             feel_offset,
         )?;

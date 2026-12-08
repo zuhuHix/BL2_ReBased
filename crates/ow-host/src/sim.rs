@@ -213,6 +213,9 @@ pub struct HudSnapshot {
     pub max_health: Option<f32>,
     pub shield: Option<f32>,
     pub max_shield: Option<f32>,
+    /// Live player experience level read from `WillowPlayerReplicationInfo.ExpLevel` (`None` when unavailable;
+    /// **UNVERIFIED** host read).
+    pub exp_level: Option<i32>,
     pub ammo_in_clip: Option<i32>,
     pub ammo_clip_size: Option<i32>,
     pub ammo_total: Option<i32>,

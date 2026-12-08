@@ -143,7 +143,7 @@ fn muzzle_world_position_resolves_through_weapon_alignment() {
         "Synthetic Pistol",
         WeaponFamily::Pistol,
         assembled,
-        vec![SkinnedMaterialInput::flat([0.5, 0.5, 0.5])],
+        vec![SkinnedMaterialSpec::flat([0.5, 0.5, 0.5])],
     )
     .expect("slot");
     let visuals = LoadoutVisuals::new(vec![Some(slot)]);
@@ -173,4 +173,237 @@ fn feel_local_affine_handles_finite_and_non_finite_inputs() {
 
     let fallback = feel_local_affine([f32::NAN, 0.0, 0.0], [0.0; 3]);
     assert_eq!(fallback, Affine::IDENTITY);
+}
+
+fn synthetic_solid_texture(rgba: [u8; 4], size: u32) -> TextureAsset {
+    use ow_package::package::Package;
+    use ow_package::props::NoArrayTypes;
+    use ow_package::testkit::{PackageBuilder, words};
+
+    let mut b = PackageBuilder::new_empty();
+    b.names(["None"]);
+    let class = b.add_import("Core", "Class", 0, "Texture2D");
+    let mut payload = words(&[0]);
+    let detail = b.fname("EPixelFormat", 0);
+    let value = b.fname("PF_A8R8G8B8", 0);
+    payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+    payload.extend(b.none());
+    payload.extend(vec![0u8; 16]);
+    payload.extend(words(&[1]));
+    let bgra = [rgba[2], rgba[1], rgba[0], rgba[3]];
+    let bytes = size * size * 4;
+    payload.extend(words(&[0, bytes, bytes, 0]));
+    for _ in 0..(size * size) {
+        payload.extend_from_slice(&bgra);
+    }
+    payload.extend(words(&[size, size]));
+    b.add_export(class, "SynthTex", payload);
+    let package = Package::from_decoded(Default::default(), "synth".into(), b.build()).unwrap();
+    read_texture(&package, 1, 4, &NoArrayTypes, std::path::Path::new(".")).unwrap()
+}
+
+#[test]
+fn native_hands_clips_play_switch_and_mask_phaselock_cleanly() {
+    use ow_assets::animation::BoundClip;
+
+    // Synthetic skeleton with Camera, R_Hand, R_Weapon_Bone, and L_Clavicle -> L_Hand.
+    let bone = |name: &str, parent: Option<usize>, pos: [f32; 3]| {
+        Bone::new(name, parent, BoneTransform::new([0.0, 0.0, 0.0, 1.0], pos))
+    };
+    let mesh = SkeletalMesh::new(
+        vec![
+            bone("Root", None, [0.0, 0.0, 0.0]),
+            bone("Camera", Some(0), [0.0, 0.0, 165.0]),
+            bone("R_Hand", Some(0), [30.0, 15.0, 145.0]),
+            bone("R_Weapon_Bone", Some(2), [10.0, 0.0, 0.0]),
+            bone("L_Clavicle", Some(0), [0.0, -15.0, 150.0]),
+            bone("L_Hand", Some(4), [30.0, 0.0, -10.0]),
+        ],
+        vec![
+            SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+            SkinVertex::new([1.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+            SkinVertex::new([0.0, 1.0, 0.0], [0.0, 1.0], 2, vec![Influence::new(0, 1.0)]),
+        ],
+        vec![0, 1, 2],
+        vec![SkinSection::new(0, 0, 1)],
+        vec!["Mat0".to_string()],
+    );
+    let make_clip = |name: &str, frames: usize, r_hand_x: f32, l_hand_z: f32| -> BoundClip {
+        let tracks = mesh
+            .bones
+            .iter()
+            .map(|b| {
+                let mut t = b.bind.translation;
+                if b.name == "R_Hand" {
+                    t[0] = r_hand_x;
+                } else if b.name == "L_Hand" {
+                    t[2] = l_hand_z;
+                }
+                Some(vec![BoneTransform::new([0.0, 0.0, 0.0, 1.0], t); frames])
+            })
+            .collect();
+        BoundClip::new(name, 30.0, frames, tracks)
+    };
+    let make_add_clip = |name: &str, frames: usize, dx: f32| -> BoundClip {
+        let tracks = mesh
+            .bones
+            .iter()
+            .map(|b| {
+                let t = if b.name == "R_Hand" { [dx, 0.0, 0.0] } else { [0.0; 3] };
+                Some(vec![BoneTransform::new([0.0, 0.0, 0.0, 1.0], t); frames])
+            })
+            .collect();
+        BoundClip::new(name, 30.0, frames, tracks)
+    };
+
+    let mut native_clips = NativeHandsClips {
+        by_family: DetMap::new(),
+        unarmed_idle: None,
+        // Phase_Lock_Lift puts R_Hand low (-99) and raises L_Hand (+25): left-arm mask must keep R_Hand at Pistol Idle (42)!
+        phaselock_cast: Some(make_clip("Phase_Lock_Lift", 12, -99.0, 25.0)),
+        anim_set_count: 3,
+        sequence_count: 9,
+    };
+    native_clips.by_family.insert(
+        WeaponFamily::Pistol,
+        NativeWeaponClips {
+            idle: Some(make_clip("Idle", 10, 42.0, -10.0)),
+            fire: Some(NativeFireClip::Additive(make_add_clip("ADD_Fire_Recoil", 6, -5.0))),
+            reload: Some(make_clip("Reload_Vladof", 12, 15.0, -25.0)),
+            equip: Some(make_clip("Draw", 6, 20.0, -18.0)),
+        },
+    );
+    native_clips.by_family.insert(
+        WeaponFamily::Shotgun,
+        NativeWeaponClips {
+            idle: Some(make_clip("Idle", 10, 32.0, -14.0)),
+            fire: Some(NativeFireClip::Full(make_clip("Fire", 6, 24.0, -14.0))),
+            reload: Some(make_clip("Reload_Tediore", 12, 12.0, -28.0)),
+            equip: Some(make_clip("Draw", 6, 18.0, -20.0)),
+        },
+    );
+
+    let skel = Skeleton::new(&mesh).unwrap();
+    let cam = mesh.bone_index("Camera").unwrap();
+    let rh = mesh.bone_index("R_Hand").unwrap();
+    let lh = mesh.bone_index("L_Hand").unwrap();
+    let mut arms = Arms::from_native_clips(
+        mesh,
+        skel,
+        TreeDef::empty("SynthTree"),
+        ClipLibrary::new(),
+        vec![[0.0, 0.0, 1.0]; 3],
+        cam,
+        native_clips,
+    )
+    .unwrap();
+    assert!(!arms.is_procedural());
+    assert!(arms.has_native_clips());
+
+    // Pistol idle holds R_Hand at x=42.
+    let p_idle = arms.advance_steps(1, 1.0 / 60.0).unwrap();
+    assert!((p_idle.model[rh].translation[0] - 42.0).abs() < 1e-4);
+
+    // Pistol additive fire recoil kicks R_Hand back toward 37 then returns to Idle.
+    let active_fire = arms.trigger_action(ArmsAction::Fire).unwrap();
+    assert_eq!(active_fire.clip.as_deref(), Some("ADD_Fire_Recoil"));
+    let p_fire = arms.advance_steps(5, 1.0 / 60.0).unwrap();
+    assert!(p_fire.model[rh].translation[0] < 39.0, "got {}", p_fire.model[rh].translation[0]);
+    let _ = arms.advance_steps(20, 1.0 / 60.0).unwrap();
+    assert_eq!(arms.action(), ArmsAction::Idle);
+
+    // PhaselockCast plays full-pose Phase_Lock_Lift (matching AnimTree_PlayerHands' WeaponAction special move),
+    // raising L_Hand prominently and returning cleanly to Idle after completion.
+    let active_pl = arms.trigger_action(ArmsAction::PhaselockCast).unwrap();
+    assert_eq!(active_pl.clip.as_deref(), Some("Phase_Lock_Lift"));
+    let p_pl = arms.advance_steps(12, 1.0 / 60.0).unwrap();
+    assert!(
+        p_pl.model[lh].translation[2] > 165.0,
+        "left hand must lift during Phase_Lock_Lift: got {:?}",
+        p_pl.model[lh].translation
+    );
+    let _ = arms.advance_steps(30, 1.0 / 60.0).unwrap();
+    assert_eq!(arms.action(), ArmsAction::Idle);
+    let p_after_pl = arms.advance_steps(1, 1.0 / 60.0).unwrap();
+    assert!(
+        (p_after_pl.model[rh].translation[0] - 42.0).abs() < 1e-4,
+        "right hand must return to Pistol idle after Phase_Lock_Lift: got {}",
+        p_after_pl.model[rh].translation[0]
+    );
+
+    // Switching weapon family to Shotgun triggers Equip and settles into Shotgun Idle (R_Hand x=32).
+    arms.set_weapon_family(WeaponFamily::Shotgun);
+    let active_eq = arms.trigger_action(ArmsAction::Equip).unwrap();
+    assert_eq!(active_eq.clip.as_deref(), Some("Draw"));
+    let _ = arms.advance_steps(30, 1.0 / 60.0).unwrap();
+    assert_eq!(arms.action(), ArmsAction::Idle);
+    let p_shotgun = arms.advance_steps(1, 1.0 / 60.0).unwrap();
+    assert!(
+        (p_shotgun.model[rh].translation[0] - 32.0).abs() < 1e-4,
+        "shotgun idle R_Hand x=32, got {}",
+        p_shotgun.model[rh].translation[0]
+    );
+}
+
+#[test]
+fn compose_skinned_material_spec_wires_live_master_gun_params_and_family_detail_channel() {
+    use crate::material::{MasterGunGpuParams, SkinnedMaterialResolved};
+
+    let mut mg = MasterGunGpuParams::default();
+    mg.enabled = true;
+    mg.midtone_a = [0.8, 0.2, 0.1];
+    mg.detail_channel = 3;
+
+    let resolved = SkinnedMaterialResolved {
+        base: Some("WEP_Materials.Master_Gun".to_string()),
+        diffuse: Vec::new(),
+        normal: Vec::new(),
+        emissive: Vec::new(),
+        diffuse_tint: [0.5, 0.5, 0.5],
+        emissive_color: [0.0, 0.0, 0.0],
+        constant_color: None,
+        alpha_clip: None,
+        named_textures: DetMap::new(),
+        scalars: Vec::new(),
+        vectors: Vec::new(),
+        normal_texture: None,
+        masks_texture: None,
+        pattern_texture: None,
+        master_gun_params: Some(mg),
+    };
+
+    let spec = compose_skinned_material_spec(
+        &resolved,
+        Some(WeaponFamily::Shotgun),
+        WEAPON_FALLBACK_COLOR,
+        Some(synthetic_solid_texture([200, 200, 200, 255], 2)),
+        Some(synthetic_solid_texture([128, 128, 255, 255], 2)),
+        None,
+        Some(synthetic_solid_texture([255, 0, 0, 255], 2)),
+        Some(synthetic_solid_texture([64, 128, 255, 255], 2)),
+    );
+    let out_mg = spec.master_gun.expect("live GPU MasterGunGpuParams must be preserved");
+    assert!(out_mg.enabled);
+    assert_eq!(out_mg.detail_channel, 1, "Shotgun uses G channel (1)");
+    assert_eq!(out_mg.midtone_a, [0.8, 0.2, 0.1]);
+    assert_eq!(spec.base.diffuse_tint, [1.0, 1.0, 1.0]);
+    assert!(spec.base.diffuse.is_some());
+    assert!(spec.base.normal.is_some());
+    assert!(spec.masks.is_some());
+    assert!(spec.pattern.is_some());
+
+    // Non-weapon (e.g. Maya Siren arms) keeps normal map and diffuse tint without enabling Master_Gun.
+    let arms_spec = compose_skinned_material_spec(
+        &resolved,
+        None,
+        SKIN_COLOR,
+        Some(synthetic_solid_texture([210, 170, 150, 255], 2)),
+        Some(synthetic_solid_texture([128, 128, 255, 255], 2)),
+        None,
+        None,
+        None,
+    );
+    assert!(arms_spec.master_gun.is_none());
+    assert!(arms_spec.base.normal.is_some());
+    assert_eq!(arms_spec.base.diffuse_tint, [0.5, 0.5, 0.5]);
 }
