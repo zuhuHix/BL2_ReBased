@@ -32,7 +32,7 @@ use ow_vm::error::VmError;
 use crate::actors::Actors;
 
 /// Decision record for the Sanctuary VM bring-up native pack.
-pub const RECORD: &str = "docs/decisions/2026-12/2026-12-08-NNN-sanctuary-vm-bringup.md";
+pub const RECORD: &str = "docs/decisions/2026-12/2026-12-08-04-sanctuary-vm-bringup.md";
 
 pub const ENGINE_PACKAGE: &str = "Engine";
 pub const GAME_FRAMEWORK_PACKAGE: &str = "GameFramework";
@@ -261,6 +261,33 @@ fn class_path(vm: &Vm, o: ObjRef) -> String {
         .map_or_else(String::new, |l| l.path().to_string())
 }
 
+fn require_resident(vm: &Vm, o: ObjRef, label: &str, what: &str) -> Result<(), VmError> {
+    let obj = vm.space.heap.get(o)?;
+    let undefined = vm.space.classes.get_layout(obj.class).is_none_or(|l| !l.is_defined());
+    let short = vm.space.classes.get_layout(obj.class).is_some_and(|l| obj.slots.len() < l.slot_count() as usize);
+    if undefined || vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || short {
+        return Err(NotYet::not_ported(format!("{what}: {label} is not resident (a load is a write)"), RECORD).into());
+    }
+    Ok(())
+}
+
+fn is_actor_destroyed(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
+    let obj = vm.space.heap.get(o)?;
+    if obj.destroyed {
+        return Ok(true);
+    }
+    if let Some(prop) = vm.space.prop(obj.class, "bDeleteMe")
+        && !vm.defs.is_skipped_or_inherited(&vm.space, o, prop)
+        && let Some(decl) = vm.space.classes.decl(prop)
+        && decl.array_dim == 1
+        && matches!(decl.kind, PropKind::Bool)
+        && let Ok(Value::Bool(true)) = vm.space.read(o, PropAddr::scalar(prop))
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn require_live_receiver(vm: &Vm, this: Option<ObjRef>, expected_class: &str, what: &str) -> Result<ObjRef, VmError> {
     if vm.parity != ParityMode::Off {
         return Err(NotYet::not_ported(format!("{what} under ParityMode::Reference"), RECORD).into());
@@ -270,16 +297,13 @@ fn require_live_receiver(vm: &Vm, this: Option<ObjRef>, expected_class: &str, wh
     if obj.destroyed {
         return Err(script(what, format!("receiver {expected_class} is destroyed")));
     }
-    let undefined = vm.space.classes.get_layout(obj.class).is_none_or(|l| !l.is_defined());
-    let short = vm.space.classes.get_layout(obj.class).is_some_and(|l| obj.slots.len() < l.slot_count() as usize);
-    if undefined || vm.defs.is_unloaded(&vm.space, me) || vm.defs.is_failed(&vm.space, me) || short {
-        return Err(NotYet::not_ported(format!("{what}: receiver is not resident (a load is a write)"), RECORD).into());
-    }
+    require_resident(vm, me, "receiver", what)?;
+    let class = vm.space.heap.get(me)?.class;
     let is_child = vm
         .space
         .classes
         .by_path(expected_class)
-        .is_some_and(|c| vm.space.classes.is_child_of(obj.class, c));
+        .is_some_and(|c| vm.space.classes.is_child_of(class, c));
     if !is_child {
         return Err(script(what, format!("receiver {} does not derive from {expected_class}", class_path(vm, me))));
     }
@@ -521,60 +545,72 @@ fn set_anchor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         if nav_obj.destroyed {
             None
         } else {
-            if let Some(nav_cls) = c.vm.space.classes.by_path("Engine.NavigationPoint")
-                && !c.vm.space.classes.is_child_of(nav_obj.class, nav_cls)
-            {
-                return Err(script(
-                    WHAT,
-                    format!("NewAnchor {} does not derive from Engine.NavigationPoint", class_path(c.vm, nav)),
-                ));
+            require_resident(c.vm, nav, "NewAnchor", WHAT)?;
+            if is_actor_destroyed(c.vm, nav)? {
+                None
+            } else {
+                let nav_class = c.vm.space.heap.get(nav)?.class;
+                if let Some(nav_cls) = c.vm.space.classes.by_path("Engine.NavigationPoint")
+                    && !c.vm.space.classes.is_child_of(nav_class, nav_cls)
+                {
+                    return Err(script(
+                        WHAT,
+                        format!("NewAnchor {} does not derive from Engine.NavigationPoint", class_path(c.vm, nav)),
+                    ));
+                }
+                let anchored_prop = c
+                    .vm
+                    .space
+                    .prop(nav_class, "AnchoredPawn")
+                    .filter(|&p| {
+                        !c.vm.defs.is_skipped_or_inherited(&c.vm.space, nav, p)
+                            && c.vm
+                                .space
+                                .classes
+                                .decl(p)
+                                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
+                    });
+                let time_prop = c
+                    .vm
+                    .space
+                    .prop(nav_class, "LastAnchoredPawnTime")
+                    .filter(|&p| {
+                        !c.vm.defs.is_skipped_or_inherited(&c.vm.space, nav, p)
+                            && c.vm
+                                .space
+                                .classes
+                                .decl(p)
+                                .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Float))
+                    });
+                let now = if time_prop.is_some() {
+                    c.vm.service::<Actors>()
+                        .and_then(|a| a.try_borrow().ok()?.world_info())
+                        .and_then(|wi| {
+                            let wi_cls = c.vm.space.heap.get(wi).ok()?.class;
+                            let ts = c.vm.space.prop(wi_cls, "TimeSeconds")?;
+                            match c.vm.space.read(wi, PropAddr::scalar(ts)).ok()? {
+                                Value::Float(f) => Some(*f),
+                                _ => None,
+                            }
+                        })
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                Some((nav, anchored_prop, time_prop, now))
             }
-            let anchored_prop = c
-                .vm
-                .space
-                .prop(nav_obj.class, "AnchoredPawn")
-                .filter(|&p| {
-                    c.vm.space
-                        .classes
-                        .decl(p)
-                        .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. }))
-                });
-            let time_prop = c
-                .vm
-                .space
-                .prop(nav_obj.class, "LastAnchoredPawnTime")
-                .filter(|&p| {
-                    c.vm.space
-                        .classes
-                        .decl(p)
-                        .is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Float))
-                });
-            Some((nav, anchored_prop, time_prop))
         }
     } else {
         None
     };
 
-    let stored_anchor = nav_update.as_ref().map(|(nav, _, _)| *nav);
+    let stored_anchor = nav_update.as_ref().map(|(nav, _, _, _)| *nav);
     c.vm.space.write(me, PropAddr::scalar(anchor_prop), Value::Object(stored_anchor))?;
-    if let Some((nav, anchored_prop, time_prop)) = nav_update {
+    if let Some((nav, anchored_prop, time_prop, now)) = nav_update {
         if let Some(ap) = anchored_prop {
             c.vm.space.write(nav, PropAddr::scalar(ap), Value::Object(Some(me)))?;
         }
         if let Some(tp) = time_prop {
-            let now = c
-                .vm
-                .service::<Actors>()
-                .and_then(|a| a.try_borrow().ok()?.world_info())
-                .and_then(|wi| {
-                    let wi_cls = c.vm.space.heap.get(wi).ok()?.class;
-                    let ts = c.vm.space.prop(wi_cls, "TimeSeconds")?;
-                    match c.vm.space.read(wi, PropAddr::scalar(ts)).ok()? {
-                        Value::Float(f) => Some(*f),
-                        _ => None,
-                    }
-                })
-                .unwrap_or(0.0);
             c.vm.space.write(nav, PropAddr::scalar(tp), Value::Float(now))?;
         }
     }
@@ -1229,12 +1265,21 @@ fn set_desired_rotation(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         "a rotator struct property",
         WHAT,
     )?;
+    if let Some(PropKind::Struct(expected_ty)) = c.vm.space.classes.decl(desired_prop).map(|d| &d.kind)
+        && let Value::Struct(s) = &target_rot
+        && s.ty != *expected_ty
+    {
+        return Err(script(WHAT, "TargetDesiredRotation struct type does not match DesiredRotation"));
+    }
     let class = c.vm.space.heap.get(me)?.class;
     let lock_prop = c
         .vm
         .space
         .prop(class, "bLockDesiredRotation")
-        .filter(|&p| c.vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Bool)));
+        .filter(|&p| {
+            !c.vm.defs.is_skipped_or_inherited(&c.vm.space, me, p)
+                && c.vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Bool))
+        });
     if let Some(p) = lock_prop
         && matches!(c.vm.space.read(me, PropAddr::scalar(p))?, Value::Bool(true))
     {
@@ -1244,12 +1289,18 @@ fn set_desired_rotation(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         .vm
         .space
         .prop(class, "bDesiredRotationSet")
-        .filter(|&p| c.vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Bool)));
+        .filter(|&p| {
+            !c.vm.defs.is_skipped_or_inherited(&c.vm.space, me, p)
+                && c.vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Bool))
+        });
     let unlock_prop = c
         .vm
         .space
         .prop(class, "bUnlockWhenReached")
-        .filter(|&p| c.vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Bool)));
+        .filter(|&p| {
+            !c.vm.defs.is_skipped_or_inherited(&c.vm.space, me, p)
+                && c.vm.space.classes.decl(p).is_some_and(|d| d.array_dim == 1 && matches!(d.kind, PropKind::Bool))
+        });
 
     // Stock UE3 `APawn::SetDesiredRotation` updates `DesiredRotation`, `bDesiredRotationSet`,
     // `bLockDesiredRotation`, and `bUnlockWhenReached` (UNVERIFIED).
