@@ -1054,6 +1054,42 @@ fn extract_master_gun_params_with_masks_preserves_static_channels_decal_and_hdr_
     assert_eq!(p.decal_rotate, 0.25);
     assert_eq!(p.use_full_color_decal, 0.0);
     assert_eq!(p.replace_decal, 1.0);
+    assert_eq!(p.diffuse_scale, 0.50);
+}
+
+#[test]
+fn master_gun_diffuse_scale_calibration_and_hdr_emissive_extraction() {
+    // Default and sanitized fallback use calibrated diffuse_scale = 0.50 (WEAPON_VISUALS.md section 8).
+    let def = MasterGunGpuParams::default();
+    assert_eq!(def.diffuse_scale, 0.50);
+    let mut bad = def;
+    bad.diffuse_scale = f32::NAN;
+    assert_eq!(bad.sanitized().diffuse_scale, 0.50);
+
+    // HDR chrome paint vectors + Fire elemental p_EmissiveColor extract cleanly with diffuse_scale = 0.50.
+    let scalars = vec![
+        ("p_ReflectColorScale".to_string(), 1.0),
+        ("p_EmissiveScale".to_string(), 1.0),
+    ];
+    let vectors = vec![
+        ("p_DColor".to_string(), [1.14, 1.29, 1.68, 1.0]),
+        ("p_AColorMidtone".to_string(), [1.37, 1.42, 1.51, 1.0]),
+        ("p_BColorHilight".to_string(), [1.75, 2.07, 3.23, 1.0]),
+        ("p_ReflectColor".to_string(), [1.896, 2.125, 2.351, 1.0]),
+        ("p_EmissiveColor".to_string(), [4.02, 0.27, 0.0, 1.0]),
+    ];
+    let p = extract_master_gun_params_with_masks(
+        Some("Common_Materials.Weapons.Master_Gun"),
+        &DetMap::new(),
+        &scalars,
+        &vectors,
+        &[],
+        [0.0; 3],
+    )
+    .expect("extracted");
+    assert_eq!(p.diffuse_scale, 0.50);
+    assert_eq!(p.emissive_color, [4.02, 0.27, 0.0]);
+    assert_eq!(p.reflect_color, [1.896, 2.125, 2.351]);
 }
 
 // ------------------------------------------------------------------------------------------ installed driver

@@ -769,3 +769,247 @@ fn phaselock_free_orb_fallback_occlusion_cancel_and_invalid_input() {
         }
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// 5. Per-part MaterialVectorParameterValues (p_EmissiveColor) extraction in WEAPON_ALL_PARTS order
+// ---------------------------------------------------------------------------------------------------------------
+
+fn vector_param_array_tag(p: &mut PackageBuilder, entries: &[(&str, [f32; 4])]) -> Vec<u8> {
+    let mut elem_bytes = Vec::new();
+    for &(param_name, rgba) in entries {
+        let mut lc = Vec::with_capacity(16);
+        for c in rgba {
+            lc.extend_from_slice(&c.to_le_bytes());
+        }
+        elem_bytes.extend_from_slice(&p.name_tag("ParameterName", param_name));
+        elem_bytes.extend_from_slice(&p.struct_tag("ParameterValue", "LinearColor", &lc));
+        elem_bytes.extend_from_slice(&p.none());
+    }
+    p.array_tag("MaterialVectorParameterValues", entries.len() as i32, &elem_bytes)
+}
+
+#[test]
+fn part_vector_overrides_extract_in_weapon_all_parts_order_later_slot_wins_and_non_finite_ignored() {
+    let mut p = PackageBuilder::new_empty();
+    let core_pkg = p.add_import("Core", "Package", 0, "Core");
+    let willow_pkg = p.add_import("Core", "Package", 0, "WillowGame");
+    let cls_package = p.add_import("Core", "Class", core_pkg, "Package");
+    let cls_wtype = p.add_import("Core", "Class", willow_pkg, "WeaponTypeDefinition");
+    let cls_wpart = p.add_import("Core", "Class", willow_pkg, "WeaponPartDefinition");
+
+    let empty = tagged_payload(&mut p, &[]);
+    let root = p.add_export(cls_package, "SynEmis", empty.clone());
+    let _wt = add_child_export(&mut p, cls_wtype, root, "ToyType_AlienPistol", empty);
+
+    // Body (slot 0): sets an initial p_EmissiveColor and a separate custom vector.
+    let body_tags = [
+        p.name_tag("GestaltModeSkeletalMeshName", "Body_Alien"),
+        vector_param_array_tag(
+            &mut p,
+            &[
+                ("p_EmissiveColor", [0.2, 0.4, 0.8, 1.0]),
+                ("p_CustomTint", [0.5, 0.6, 0.7, 1.0]),
+            ],
+        ),
+    ];
+    let body_payload = tagged_payload(&mut p, &body_tags);
+    let _body = add_child_export(&mut p, cls_wpart, root, "Part_Body_Alien", body_payload);
+
+    // Sight placeholder (*_None): must be skipped even if it has MaterialVectorParameterValues.
+    let sight_none_tags = [vector_param_array_tag(
+        &mut p,
+        &[("p_EmissiveColor", [9.0, 9.0, 9.0, 1.0])],
+    )];
+    let sight_none_payload = tagged_payload(&mut p, &sight_none_tags);
+    let _sight_none = add_child_export(&mut p, cls_wpart, root, "Part_Sight_None", sight_none_payload);
+
+    // Elemental (slot 5): overwrites p_EmissiveColor case-insensitively with linear fire HDR glow.
+    let elem_tags = [
+        p.name_tag("GestaltModeSkeletalMeshName", "Acc_Elem_Fire"),
+        vector_param_array_tag(&mut p, &[("p_emissivecolor", [4.02, 0.27, 0.0, 1.0])]),
+    ];
+    let elem_payload = tagged_payload(&mut p, &elem_tags);
+    let _elem = add_child_export(&mut p, cls_wpart, root, "Part_Elem_Fire", elem_payload);
+
+    // Accessory1 (slot 6): adds a distinct vector without clobbering p_EmissiveColor.
+    let acc_tags = [vector_param_array_tag(
+        &mut p,
+        &[("p_AccessoryGlow", [0.1, 0.9, 0.3, 1.0])],
+    )];
+    let acc_payload = tagged_payload(&mut p, &acc_tags);
+    let _acc = add_child_export(&mut p, cls_wpart, root, "Part_Acc1", acc_payload);
+
+    // Barrel (slot 2): corrupt NaN inside LinearColor must fail safely without losing the barrel fragment.
+    let bad_barrel_tags = [
+        p.name_tag("GestaltModeSkeletalMeshName", "Barrel_Alien"),
+        vector_param_array_tag(&mut p, &[("p_EmissiveColor", [f32::NAN, 0.5, 0.0, 1.0])]),
+    ];
+    let bad_barrel_payload = tagged_payload(&mut p, &bad_barrel_tags);
+    let _barrel = add_child_export(&mut p, cls_wpart, root, "Part_Barrel_BadFloat", bad_barrel_payload);
+
+    let bytes = p.build();
+    let pkg = Package::from_bytes(PathBuf::from("SynEmis.upk"), "SynEmis".to_string(), &bytes).unwrap();
+
+    // Pass slots intentionally out of order to prove WEAPON_ALL_PARTS walk order:
+    // Body -> Barrel(NaN ignored) -> Sight(_None skipped) -> Elemental (wins over Body) -> Accessory1.
+    let parts = vec![
+        (WeaponSlot::Elemental, "SynEmis.Part_Elem_Fire".to_string()),
+        (WeaponSlot::Accessory1, "SynEmis.Part_Acc1".to_string()),
+        (WeaponSlot::Sight, "SynEmis.Part_Sight_None".to_string()),
+        (WeaponSlot::Body, "SynEmis.Part_Body_Alien".to_string()),
+        (WeaponSlot::Barrel, "SynEmis.Part_Barrel_BadFloat".to_string()),
+    ];
+
+    let extracted = extract_gestalt_parts_from_package(&pkg, "SynEmis.ToyType_AlienPistol", &parts);
+    assert_eq!(
+        extracted.gestalt_fragments,
+        vec!["Body_Alien", "Barrel_Alien", "Acc_Elem_Fire"]
+    );
+    assert_eq!(extracted.part_vector_overrides.len(), 3);
+    let find = |k: &str| {
+        extracted
+            .part_vector_overrides
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(k))
+            .map(|(_, v)| *v)
+    };
+    assert_eq!(find("p_EmissiveColor"), Some([4.02, 0.27, 0.0, 1.0]));
+    assert_eq!(find("p_CustomTint"), Some([0.5, 0.6, 0.7, 1.0]));
+    assert_eq!(find("p_AccessoryGlow"), Some([0.1, 0.9, 0.3, 1.0]));
+
+    // Direct upsert guard ignores NaN/Inf/empty/"None".
+    let mut v = Vec::new();
+    upsert_vector_override(&mut v, "p_EmissiveColor", [f32::NAN, 1.0, 0.0, 1.0]);
+    upsert_vector_override(&mut v, "p_EmissiveColor", [f32::INFINITY, 1.0, 0.0, 1.0]);
+    upsert_vector_override(&mut v, "None", [1.0, 1.0, 1.0, 1.0]);
+    upsert_vector_override(&mut v, "  ", [1.0, 1.0, 1.0, 1.0]);
+    assert!(v.is_empty());
+}
+
+#[test]
+fn roll_starter_loadout_and_override_populate_part_vector_overrides() {
+    let mut p = PackageBuilder::new_empty();
+    let core_pkg = p.add_import("Core", "Package", 0, "Core");
+    let willow_pkg = p.add_import("Core", "Package", 0, "WillowGame");
+    let engine_pkg = p.add_import("Core", "Package", 0, "Engine");
+
+    let cls_package = p.add_import("Core", "Class", core_pkg, "Package");
+    let cls_wbal = p.add_import("Core", "Class", willow_pkg, "WeaponBalanceDefinition");
+    let cls_wcoll = p.add_import("Core", "Class", willow_pkg, "WeaponPartListCollectionDefinition");
+    let cls_wtype = p.add_import("Core", "Class", willow_pkg, "WeaponTypeDefinition");
+    let cls_wpart = p.add_import("Core", "Class", willow_pkg, "WeaponPartDefinition");
+    let cls_wname = p.add_import("Core", "Class", willow_pkg, "WeaponNamePartDefinition");
+    let cls_mfg = p.add_import("Core", "Class", willow_pkg, "ManufacturerDefinition");
+    let cls_gestalt = p.add_import("Core", "Class", willow_pkg, "GestaltSkeletalMeshDefinition");
+    let cls_mic = p.add_import("Core", "Class", engine_pkg, "MaterialInstanceConstant");
+
+    let empty = tagged_payload(&mut p, &[]);
+    let root = p.add_export(cls_package, "SynFire", empty.clone());
+
+    let mfg_tags = [p.str_tag("ManufacturerName", "Acme")];
+    let mfg_payload = tagged_payload(&mut p, &mfg_tags);
+    let mfg = add_child_export(&mut p, cls_mfg, root, "Mfg_Acme", mfg_payload);
+
+    let title_tags = [p.str_tag("PartName", "Dart")];
+    let title_payload = tagged_payload(&mut p, &title_tags);
+    let title = add_child_export(&mut p, cls_wname, root, "Title_Dart", title_payload);
+
+    let gestalt = add_child_export(&mut p, cls_gestalt, root, "GestaltDef_FirePistol", empty.clone());
+    let mic = add_child_export(&mut p, cls_mic, root, "MIC_FirePistol_Skin", empty);
+
+    let body_tags = [p.name_tag("GestaltModeSkeletalMeshName", "FirePistol_Body")];
+    let body_payload = tagged_payload(&mut p, &body_tags);
+    let body = add_child_export(&mut p, cls_wpart, root, "Part_FirePistol_Body", body_payload);
+
+    let elem_tags = [
+        p.name_tag("GestaltModeSkeletalMeshName", "Acc_Barrel_Elemental2"),
+        vector_param_array_tag(&mut p, &[("p_EmissiveColor", [4.02, 0.27, 0.0, 1.0])]),
+    ];
+    let elem_payload = tagged_payload(&mut p, &elem_tags);
+    let elem = add_child_export(&mut p, cls_wpart, root, "Part_FirePistol_Elem", elem_payload);
+
+    let mat_tags = [p.object_tag("GestaltModeMaterial", mic)];
+    let mat_payload = tagged_payload(&mut p, &mat_tags);
+    let mat = add_child_export(&mut p, cls_wpart, root, "Part_FirePistol_Mat", mat_payload);
+
+    let make_part_data = |p: &mut PackageBuilder, slot_prop: &str, part_ref: i32| -> Vec<u8> {
+        let mut wp = Vec::new();
+        wp.extend_from_slice(&p.object_tag("Part", part_ref));
+        wp.extend_from_slice(&p.none());
+        let weighted_arr = p.array_tag("WeightedParts", 1, &wp);
+        let mut list_body = Vec::new();
+        list_body.extend_from_slice(&p.bool_tag("bEnabled", true));
+        list_body.extend_from_slice(&weighted_arr);
+        list_body.extend_from_slice(&p.none());
+        p.struct_tag(slot_prop, "WeaponPartListData", &list_body)
+    };
+
+    let mut grade = Vec::new();
+    grade.extend_from_slice(&p.int_tag("MinGameStage", 1));
+    grade.extend_from_slice(&p.int_tag("MaxGameStage", 100));
+    grade.extend_from_slice(&p.int_tag("ExpLevel", 1));
+    grade.extend_from_slice(&p.none());
+    let grades_arr = p.array_tag("Grades", 1, &grade);
+    let mut mfg_entry = Vec::new();
+    mfg_entry.extend_from_slice(&p.object_tag("Manufacturer", mfg));
+    mfg_entry.extend_from_slice(&grades_arr);
+    mfg_entry.extend_from_slice(&p.none());
+    let mfgs_arr = p.array_tag("Manufacturers", 1, &mfg_entry);
+
+    let title_arr = p.array_tag("TitleList", 1, &title.to_le_bytes());
+    let wt_tags = [
+        p.object_tag("GestaltMesh", gestalt),
+        p.float_tag("InstantHitDamage", 48.0),
+        p.float_tag("FireRate", 0.22),
+        p.int_tag("ClipSize", 16),
+        p.float_tag("ReloadTime", 1.7),
+        p.float_tag("WeaponRange", 3500.0),
+        title_arr,
+    ];
+    let wt_payload = tagged_payload(&mut p, &wt_tags);
+    let wt = add_child_export(&mut p, cls_wtype, root, "Weap_Pistol_Fire", wt_payload);
+
+    let coll_tags = [
+        make_part_data(&mut p, "BodyPartData", body),
+        make_part_data(&mut p, "ElementalPartData", elem),
+        make_part_data(&mut p, "MaterialPartData", mat),
+    ];
+    let coll_payload = tagged_payload(&mut p, &coll_tags);
+    let coll = add_child_export(&mut p, cls_wcoll, root, "Weap_Pistol_Fire_Coll", coll_payload);
+
+    let bal_tags = [
+        p.object_tag("InventoryDefinition", wt),
+        mfgs_arr,
+        p.object_tag("WeaponPartListCollection", coll),
+    ];
+    let bal_payload = tagged_payload(&mut p, &bal_tags);
+    let _bal = add_child_export(&mut p, cls_wbal, root, "Weap_Pistol_Fire_Bal", bal_payload);
+
+    let tmp = TempDir::new("fire_emissive");
+    tmp.write("SynFire.upk", &p.build());
+
+    // Rolled slot carries Elemental p_EmissiveColor.
+    let rolled = roll_starter_loadout(&tmp.0, 7, 8, None);
+    assert_eq!(rolled.len(), 1);
+    assert_eq!(
+        rolled.slots[0].part_vector_overrides,
+        vec![("p_EmissiveColor".to_string(), [4.02, 0.27, 0.0, 1.0])]
+    );
+
+    // Override slot (--weapon FILE) also carries Elemental p_EmissiveColor.
+    let mut override_spec = WeaponSpec::default();
+    override_spec.definition = "SynFire.Weap_Pistol_Fire".to_string();
+    override_spec.manufacturer = Some("SynFire.Mfg_Acme".to_string());
+    override_spec.parts = vec![
+        ("Body".to_string(), "SynFire.Part_FirePistol_Body".to_string()),
+        ("Elemental".to_string(), "SynFire.Part_FirePistol_Elem".to_string()),
+        ("Material".to_string(), "SynFire.Part_FirePistol_Mat".to_string()),
+    ];
+    override_spec.title = Some("SynFire.Title_Dart".to_string());
+    override_spec.level = 8;
+    let overridden = roll_starter_loadout(&tmp.0, 7, 8, Some(&override_spec));
+    assert_eq!(
+        overridden.slots[0].part_vector_overrides,
+        vec![("p_EmissiveColor".to_string(), [4.02, 0.27, 0.0, 1.0])]
+    );
+}

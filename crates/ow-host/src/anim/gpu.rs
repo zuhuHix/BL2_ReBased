@@ -65,6 +65,9 @@ const GLOBALS_BYTES: u64 = 176;
 const MATERIAL_BYTES: u64 = 400;
 /// Default grazing-angle comic ink contour strength on skinned meshes (`UNVERIFIED` host stylized shading).
 pub const DEFAULT_SKINNED_INK_STRENGTH: f32 = 0.55;
+/// Lighter grazing-angle comic ink contour strength on `Master_Gun` weapons so thin curved parts keep crisp outlines
+/// without turning into solid black silhouettes (`UNVERIFIED` host stylized shading).
+pub const DEFAULT_WEAPON_INK_STRENGTH: f32 = 0.35;
 
 const SHADER: &str = r#"
 struct Params {
@@ -333,8 +336,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let dec_uv = compute_decal_uv(in.uv1, material.mg_decal_uv, material.mg_decal_color.w);
     let dec_sample = textureSample(decal_tex, decal_sampler, dec_uv);
 
-    // Compute geometric normal, tangent frame, perturbed normal, and tangent-space reflection UV in uniform flow
-    // so P_SimpleReflect sampling is always in uniform control flow.
+    // Compute geometric normal, tangent frame, perturbed normal, and view-space reflection UV in uniform flow
+    // so P_SimpleReflect sampling is always in uniform control flow (`docs/verification/WEAPON_VISUALS.md`).
     var n = in.normal;
     if (!front) {
         n = -n;
@@ -362,9 +365,19 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
     }
     let r_world = reflect(-v_dir, shaded_n);
-    let r_ts_x = select(r_world.x, dot(r_world, frame.t), frame.valid);
-    let r_ts_y = select(r_world.y, dot(r_world, frame.b), frame.valid);
-    let refl_uv = vec2<f32>(r_ts_x, r_ts_y) * 0.5 + vec2<f32>(0.5, 0.5);
+    let cam_right_raw = vec3<f32>(globals.view_proj[0].x, globals.view_proj[1].x, globals.view_proj[2].x);
+    let cam_up_raw = vec3<f32>(globals.view_proj[0].y, globals.view_proj[1].y, globals.view_proj[2].y);
+    let cam_right_len = length(cam_right_raw);
+    let cam_up_len = length(cam_up_raw);
+    var r_vx = r_world.x;
+    var r_vy = r_world.y;
+    if (cam_right_len > 1e-6 && cam_up_len > 1e-6) {
+        let cam_right = cam_right_raw / cam_right_len;
+        let cam_up = cam_up_raw / cam_up_len;
+        r_vx = dot(r_world, cam_right);
+        r_vy = -dot(r_world, cam_up);
+    }
+    let refl_uv = vec2<f32>(r_vx, r_vy) * 0.5 + vec2<f32>(0.5, 0.5);
     let refl_sample = textureSample(reflect_tex, mat_sampler, refl_uv).rgb;
 
     var base_rgb = material.diffuse_color.rgb;
@@ -504,10 +517,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
 
         // Crisp view-angle grazing comic ink contour (fades out past 2200 uu so distant pawns stay clean).
+        // Master_Gun weapons use a slightly tighter grazing band so thin curved alien fins stay legible.
         let ink_strength = clamp(material.mg_reflect_color.w, 0.0, 1.0);
         if (ink_strength > 0.0) {
             let contour_n = mix(ndotv_geom, ndotv_shaded, 0.25);
-            let grazing = 1.0 - smoothstep(0.06, 0.26, contour_n);
+            let edge_lo = select(0.06, 0.03, material.mg_flags.x > 0.5);
+            let edge_hi = select(0.26, 0.19, material.mg_flags.x > 0.5);
+            let grazing = 1.0 - smoothstep(edge_lo, edge_hi, contour_n);
             let dist_fade = 1.0 - smoothstep(1400.0, 2400.0, eye_dist);
             ink_alpha = clamp(grazing * ink_strength * dist_fade, 0.0, 0.65);
         }
@@ -516,8 +532,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     // Emissive glow: on Master_Gun without a separate emissive texture, p_NormalScopesEmissive.b masks p_EmissiveColor.
     var emis_rgb = vec3<f32>(0.0, 0.0, 0.0);
     if (material.flags.w <= 0.5) {
-        if (material.mg_flags.x > 0.5 && material.flags.z <= 0.5 && material.flags.y > 0.5) {
-            emis_rgb = clamp(material.emissive_and_clip.rgb * norm_sample.b, vec3<f32>(0.0), vec3<f32>(4.0));
+        if (material.mg_flags.x > 0.5 && material.flags.z <= 0.5) {
+            if (material.flags.y > 0.5) {
+                emis_rgb = clamp(material.emissive_and_clip.rgb * norm_sample.b, vec3<f32>(0.0), vec3<f32>(4.0));
+            }
         } else {
             let emis_tex = select(vec3<f32>(1.0, 1.0, 1.0), emis_sample, material.flags.z > 0.5);
             let raw_emis = max(emis_tex * material.emissive_and_clip.rgb, vec3<f32>(0.0));
