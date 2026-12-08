@@ -1,0 +1,2822 @@
+//! Owner: lane U1-NATIVE-SWFMOVIE-CONVERT (Track U Wave 1). Native UE3 832/46 `GFxUI.SwfMovie`
+//! extraction and clean-room Scaleform `GFX`/`CFX` to standard uncompressed `FWS` SWF conversion.
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon). Direct pure-Rust port of the project's clean-room
+//! Scaleform conversion tools (`tools/extract_swfmovie.py`, `tools/gfx_compacted_font.py`,
+//! `tools/gfx_to_swf.py`, `tools/prepare_hud_icons.py`) and the public Adobe SWF and IETF
+//! RFC 1950/1951 (zlib/DEFLATE) specifications. No Scaleform SDK or proprietary source was consulted.
+//!
+//! **Status (AGENTS.md rule 7):** Every observed Scaleform tag layout and conversion rule here —
+//! `DefineCompactedFont` (1005) decoding (`ui15`/`si15`, contours, shared edge lists, 16 edge
+//! types, kerning tail, empty fallback for unsupported edge-word bit 0), `DefineExternalImage2`
+//! (1009) and its `[0x09, 0x00]` packed-atlas marker, `DefineSubImage` (1008) atlas cropping,
+//! `$Alias = Font Name` export detection, font-only `ImportAssets`/`ImportAssets2` inlining, and
+//! `.int` `$File.Section.Key` substitution in `DefineEditText`/`DoAction`/`DoInitAction` — is
+//! **UNVERIFIED** in the running game.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::Path;
+
+use ow_core::install::{self, PathCaseError};
+use ow_package::package::{Package, PackageError};
+use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, NoArrayTypes, PropError, PropValue};
+
+use crate::png::adler32;
+use crate::texture::{AssetError, class_name, read_texture};
+
+/// Standard UE3 property stream byte offset for `GFxUI.SwfMovie` exports (`tools/extract_swfmovie.py`).
+pub const SWF_MOVIE_PROPERTY_OFFSET: usize = 4;
+
+/// Maximum uncompressed SWF/CFX payload accepted by [`zlib_decompress`] (64 MiB).
+pub const MAX_DECOMPRESSED_SWF_BYTES: usize = 64 * 1024 * 1024;
+
+/// Scaleform tag codes (observed in BL2 packages; UNVERIFIED).
+const TAG_END: u16 = 0;
+const TAG_DO_ACTION: u16 = 12;
+const TAG_BITS_LOSSLESS2: u16 = 36;
+const TAG_EDIT_TEXT: u16 = 37;
+const TAG_DEFINE_SPRITE: u16 = 39;
+const TAG_EXPORT_ASSETS: u16 = 56;
+const TAG_IMPORT_ASSETS: u16 = 57;
+const TAG_DO_INIT_ACTION: u16 = 59;
+const TAG_IMPORT_ASSETS2: u16 = 71;
+const TAG_DEFINE_FONT3: u16 = 75;
+const TAG_COMPACTED_FONT: u16 = 1005;
+const TAG_SUB_IMAGE: u16 = 1008;
+const TAG_EXTERNAL_IMAGE2: u16 = 1009;
+
+/// Bytes 2..4 of a packed-atlas `DefineExternalImage2` tag (`tools/gfx_to_swf.py`; UNVERIFIED).
+const ATLAS_MARKER: [u8; 2] = [9, 0];
+
+/// `DefineFont3` EM square (1024 * 20 = 20480 twips) divided by Scaleform compacted font nominal
+/// size (256) = exact integer 80 (`tools/gfx_compacted_font.py`; UNVERIFIED).
+const COMPACTED_FONT_EM_SCALE: i32 = 80;
+
+/// Canonical virtual filename of BL2's shared font library movie.
+pub const FONT_LIBRARY_NAME: &str = "gfxfontlib.swf";
+
+// ------------------------------------------------------------------------------------------------ Errors
+
+/// Why extracting or converting a `GFxUI.SwfMovie` failed.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwfMovieError {
+    Package(PackageError),
+    Props(PropError),
+    Asset(AssetError),
+    PathCase(PathCaseError),
+    /// An I/O error reading localization files or packages.
+    Io {
+        path: String,
+        message: String,
+    },
+    /// The export is not a `GFxUI.SwfMovie`.
+    NotSwfMovie(String),
+    /// A requested movie export path was not found in the searched packages.
+    MovieNotFound {
+        movie_path: String,
+        package: String,
+    },
+    /// `RawData` property was absent or had an unexpected shape on a `SwfMovie` export.
+    MissingRawData(String),
+    /// Input does not start with a valid 8-byte SWF/GFX header (`FWS`, `CWS`, `GFX`, `CFX`).
+    InvalidHeader(String),
+    /// Zlib / DEFLATE decompression failed (corrupt, truncated, bad Adler-32, or size limit).
+    Zlib(String),
+    /// SWF tag stream was truncated or malformed.
+    MalformedTag {
+        tag_code: u16,
+        reason: String,
+    },
+    /// `DefineSubImage` referenced an atlas index that was not previously defined.
+    UnknownAtlas {
+        character: u16,
+        atlas: u16,
+    },
+    /// `DefineSubImage` had an invalid crop rectangle (`x2 <= x1` or `y2 <= y1`).
+    InvalidSubImageRect {
+        character: u16,
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+    },
+    /// `DefineCompactedFont` header or glyph table was truncated or malformed.
+    MalformedCompactedFont(String),
+}
+
+impl fmt::Display for SwfMovieError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SwfMovieError::Package(e) => write!(f, "{e}"),
+            SwfMovieError::Props(e) => write!(f, "{e}"),
+            SwfMovieError::Asset(e) => write!(f, "{e}"),
+            SwfMovieError::PathCase(e) => write!(f, "{e}"),
+            SwfMovieError::Io { path, message } => write!(f, "{path}: {message}"),
+            SwfMovieError::NotSwfMovie(cls) => write!(f, "export is {cls}, not SwfMovie"),
+            SwfMovieError::MovieNotFound { movie_path, package } => {
+                write!(f, "SwfMovie {movie_path} was not found in {package}")
+            }
+            SwfMovieError::MissingRawData(reason) => write!(f, "SwfMovie.RawData: {reason}"),
+            SwfMovieError::InvalidHeader(reason) => write!(f, "invalid SWF/GFX header: {reason}"),
+            SwfMovieError::Zlib(reason) => write!(f, "zlib error: {reason}"),
+            SwfMovieError::MalformedTag { tag_code, reason } => {
+                write!(f, "malformed SWF tag {tag_code}: {reason}")
+            }
+            SwfMovieError::UnknownAtlas { character, atlas } => {
+                write!(f, "DefineSubImage {character} references unknown atlas {atlas}")
+            }
+            SwfMovieError::InvalidSubImageRect {
+                character,
+                x1,
+                y1,
+                x2,
+                y2,
+            } => write!(
+                f,
+                "DefineSubImage {character} has invalid crop rect ({x1}, {y1})..({x2}, {y2})"
+            ),
+            SwfMovieError::MalformedCompactedFont(reason) => {
+                write!(f, "malformed DefineCompactedFont: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SwfMovieError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SwfMovieError::Package(e) => Some(e),
+            SwfMovieError::Props(e) => Some(e),
+            SwfMovieError::Asset(e) => Some(e),
+            SwfMovieError::PathCase(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<PackageError> for SwfMovieError {
+    fn from(e: PackageError) -> Self {
+        SwfMovieError::Package(e)
+    }
+}
+
+impl From<PropError> for SwfMovieError {
+    fn from(e: PropError) -> Self {
+        SwfMovieError::Props(e)
+    }
+}
+
+impl From<AssetError> for SwfMovieError {
+    fn from(e: AssetError) -> Self {
+        SwfMovieError::Asset(e)
+    }
+}
+
+impl From<PathCaseError> for SwfMovieError {
+    fn from(e: PathCaseError) -> Self {
+        SwfMovieError::PathCase(e)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ Public data types
+
+/// An RGBA8 image decoded from a UE3 `Texture2D` (mip 0) or built synthetically in tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RgbaImage {
+    pub width: u32,
+    pub height: u32,
+    /// `width * height * 4` bytes, R, G, B, A, rows top first.
+    pub rgba: Vec<u8>,
+}
+
+impl RgbaImage {
+    /// Creates a validated RGBA8 image. Returns `None` if `width * height * 4 != rgba.len()`.
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Option<Self> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        if rgba.len() != expected {
+            return None;
+        }
+        Some(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    /// Creates a transparent `(0, 0, 0, 0)` RGBA8 image of `width x height` pixels.
+    pub fn transparent(width: u32, height: u32) -> Self {
+        let w = width.max(1);
+        let h = height.max(1);
+        Self {
+            width: w,
+            height: h,
+            rgba: vec![0u8; (w as usize) * (h as usize) * 4],
+        }
+    }
+
+    /// Crops `(x1, y1)..(x2, y2)` matching Pillow's `Image.crop` semantics: pixels outside
+    /// `0..width, 0..height` are filled with transparent `(0, 0, 0, 0)`.
+    pub fn crop(&self, x1: u32, y1: u32, x2: u32, y2: u32) -> Self {
+        let out_w = x2.saturating_sub(x1).max(1);
+        let out_h = y2.saturating_sub(y1).max(1);
+        let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+        if x1 >= self.width || y1 >= self.height || x2 <= x1 || y2 <= y1 {
+            return Self {
+                width: out_w,
+                height: out_h,
+                rgba: out,
+            };
+        }
+        let copy_w = (x2.min(self.width) - x1) as usize;
+        let copy_h = (y2.min(self.height) - y1) as usize;
+        let src_stride = (self.width as usize) * 4;
+        let dst_stride = (out_w as usize) * 4;
+        let row_bytes = copy_w * 4;
+        for row in 0..copy_h {
+            let src_start = ((y1 as usize) + row) * src_stride + (x1 as usize) * 4;
+            let dst_start = row * dst_stride;
+            out[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&self.rgba[src_start..src_start + row_bytes]);
+        }
+        Self {
+            width: out_w,
+            height: out_h,
+            rgba: out,
+        }
+    }
+}
+
+/// Raw `GFxUI.SwfMovie` payload and metadata extracted from a UE3 package export.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedSwfMovie {
+    pub export_index: i32,
+    pub path: String,
+    pub source_file: Option<String>,
+    /// Raw Scaleform (`CFX`/`GFX`) or Flash (`FWS`/`CWS`) bytes from `RawData`.
+    pub raw_data: Vec<u8>,
+    /// Same-package `Texture2D` export indices listed in `References` or sharing the movie's outer group.
+    pub texture_exports: Vec<i32>,
+    /// Movie paths listed in `ReferencedSwfs`.
+    pub referenced_swfs: Vec<String>,
+}
+
+/// Summary of one external image or packed atlas processed during GFX -> SWF conversion.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalImageReport {
+    pub character_id: u32,
+    pub is_atlas: bool,
+    pub atlas_index: Option<u16>,
+    pub width: u16,
+    pub height: u16,
+    pub export_name: String,
+    pub file_name: String,
+    pub found: bool,
+}
+
+/// Summary of one `DefineCompactedFont` (1005) converted to `DefineFont3` (75).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConvertedFontReport {
+    pub font_id: u16,
+    pub name: String,
+    pub glyph_count: usize,
+    /// Unicode code points whose outlines used unsupported edge-word bit 0 and were emitted empty.
+    pub skipped_glyphs: Vec<u16>,
+    pub exported_aliases: Vec<String>,
+}
+
+/// Summary of one font symbol inlined from a converted font library into an importing movie.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlinedFontReport {
+    pub character_id: u16,
+    pub name: String,
+    pub from_url: String,
+}
+
+/// Counts of `$File.Section.Key` localization token replacements during conversion.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalizationCounts {
+    pub translated: usize,
+    pub untranslated: usize,
+    pub script_skipped: usize,
+}
+
+/// Structured conversion report returned alongside converted `FWS` bytes.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConvertReport {
+    pub swf_version: u8,
+    pub output_bytes: usize,
+    pub external_images: Vec<ExternalImageReport>,
+    pub sub_images: usize,
+    pub fonts: Vec<ConvertedFontReport>,
+    pub inlined_fonts: Vec<InlinedFontReport>,
+    pub localization: LocalizationCounts,
+    /// Counts of dropped Scaleform-private tags (`code >= 1000`) keyed by tag code.
+    pub dropped_scaleform_tags: BTreeMap<u16, usize>,
+}
+
+/// Inputs controlling [`convert_gfx_to_swf`].
+#[derive(Debug, Clone)]
+pub struct ConvertOptions<'a> {
+    /// Decoded RGBA8 textures keyed by ASCII-lowercase file stem (or export name).
+    pub textures: &'a BTreeMap<String, RgbaImage>,
+    /// Localization table keyed by lowercase `"file.section.key"` (from [`load_localization`]).
+    pub localization: Option<&'a BTreeMap<String, String>>,
+    /// Converted font libraries available for font-only import inlining:
+    /// maps ASCII-lowercase library filename (e.g. `"gfxfontlib.swf"`) or normalized URL to
+    /// `{ export_name -> DefineFont3 tag body }`.
+    pub font_libraries: Option<&'a BTreeMap<String, BTreeMap<String, Vec<u8>>>>,
+}
+
+/// Converted `FWS` SWF bytes together with their [`ConvertReport`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConvertedSwf {
+    pub bytes: Vec<u8>,
+    pub report: ConvertReport,
+}
+
+/// Per-movie conversion summary inside [`HudSwfBundle`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovieConvertSummary {
+    pub virtual_path: String,
+    pub export_path: String,
+    pub source_package: String,
+    pub report: ConvertReport,
+}
+
+/// Complete converted Borderlands 2 HUD Flash movie bundle ready for in-memory Ruffle playback.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HudSwfBundle {
+    /// Main converted `UI_HUD/HUD.swf` uncompressed `FWS` bytes.
+    pub hud_swf: Vec<u8>,
+    /// Virtual URL / relative path -> standard uncompressed `FWS` bytes.
+    ///
+    /// Includes:
+    /// - `"UI_HUD/HUD.swf"`
+    /// - `"gfxfontlib.swf"`, `"UI_HUD/gfxfontlib.swf"`, `"SharedWillowComponents/gfxfontlib.swf"`,
+    ///   `"SharedComponents/gfxfontlib.swf"`
+    /// - `"SharedWillowComponents/SharedWillowComponents.swf"`
+    /// - `"SharedComponents/ConsoleComponents.swf"`
+    /// - `"UI_HUD_AAIcons/AA-Siren.swf"`
+    /// - `"/ package/UI_HUD_AAIcons/AA-Siren"`
+    pub virtual_assets: BTreeMap<String, Vec<u8>>,
+    /// Per-movie conversion reports in conversion order.
+    pub reports: Vec<MovieConvertSummary>,
+}
+
+impl HudSwfBundle {
+    /// Resolves a virtual URL or relative path (normalizing `\` -> `/` and stripping leading `./`
+    /// or `../` prefixes when matching a bundled asset).
+    pub fn resolve_asset(&self, url: &str) -> Option<&[u8]> {
+        if let Some(bytes) = self.virtual_assets.get(url) {
+            return Some(bytes.as_slice());
+        }
+        let normalized = url.replace('\\', "/");
+        if let Some(bytes) = self.virtual_assets.get(&normalized) {
+            return Some(bytes.as_slice());
+        }
+        let stripped = normalized
+            .trim_start_matches("./")
+            .trim_start_matches("../")
+            .trim_start_matches('/');
+        if let Some(bytes) = self.virtual_assets.get(stripped) {
+            return Some(bytes.as_slice());
+        }
+        self.virtual_assets
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&normalized) || k.eq_ignore_ascii_case(stripped))
+            .map(|(_, v)| v.as_slice())
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ 1. SwfMovie extraction
+
+struct SwfMovieArrayTyper;
+
+impl ArrayTyper for SwfMovieArrayTyper {
+    fn element(&self, _scope: &ArrayScope<'_>, property: &str) -> Option<ElementType> {
+        match property {
+            "References" => Some(ElementType::Object),
+            "ReferencedSwfs" => Some(ElementType::Str),
+            _ => None,
+        }
+    }
+}
+
+/// Locates a `GFxUI.SwfMovie` export in `package` by its full dotted `export_path` (e.g.
+/// `"UI_HUD.HUD"`). Returns `Ok(None)` if no export has that path.
+pub fn find_swf_movie(package: &Package, export_path: &str) -> Result<Option<i32>, SwfMovieError> {
+    for raw_idx in 1..=package.exports.len() {
+        let idx = raw_idx as i32;
+        if class_name(package, idx)? != "SwfMovie" {
+            continue;
+        }
+        if package.path_of(idx)? == export_path {
+            return Ok(Some(idx));
+        }
+    }
+    Ok(None)
+}
+
+/// Extracts a `GFxUI.SwfMovie` export at `export_index` using [`SWF_MOVIE_PROPERTY_OFFSET`].
+pub fn extract_swf_movie(
+    package: &Package,
+    export_index: i32,
+) -> Result<ExtractedSwfMovie, SwfMovieError> {
+    extract_swf_movie_with_offset(package, export_index, SWF_MOVIE_PROPERTY_OFFSET)
+}
+
+/// Extracts a `GFxUI.SwfMovie` export at `export_index` with a caller-supplied property offset.
+///
+/// Decodes `RawData` (`ArrayProperty` of bytes), `SourceFile`, `References` (`Texture2D` export
+/// indices), and `ReferencedSwfs`, and also collects same-outer sibling `Texture2D` exports as a
+/// fallback (matching `tools/extract_swfmovie.py` and `tools/prepare_hud_icons.py`).
+pub fn extract_swf_movie_with_offset(
+    package: &Package,
+    export_index: i32,
+    property_offset: usize,
+) -> Result<ExtractedSwfMovie, SwfMovieError> {
+    let cls = class_name(package, export_index)?;
+    if cls != "SwfMovie" {
+        return Err(SwfMovieError::NotSwfMovie(cls));
+    }
+    let path = package.path_of(export_index)?;
+    let walked = props::read_tagged(package, export_index, property_offset, &SwfMovieArrayTyper)?;
+
+    let mut raw_data: Option<Vec<u8>> = None;
+    let mut source_file: Option<String> = None;
+    let mut texture_exports: Vec<i32> = Vec::new();
+    let mut seen_textures: BTreeSet<i32> = BTreeSet::new();
+    let mut referenced_swfs: Vec<String> = Vec::new();
+
+    for entry in walked.entries {
+        match entry.name.as_str() {
+            "RawData" => {
+                let expected_count = entry
+                    .tag
+                    .as_ref()
+                    .and_then(|t| t.array.as_ref())
+                    .map(|a| a.count);
+                match entry.value {
+                    PropValue::Raw(bytes) => {
+                        if let Some(count) = expected_count
+                            && (count < 0 || count as usize != bytes.len())
+                        {
+                            return Err(SwfMovieError::MissingRawData(format!(
+                                "element count ({count}) does not match raw byte length ({})",
+                                bytes.len()
+                            )));
+                        }
+                        raw_data = Some(bytes);
+                    }
+                    PropValue::Array(items) if items.is_empty() => {
+                        return Err(SwfMovieError::MissingRawData("RawData is empty".to_string()));
+                    }
+                    _ => {
+                        return Err(SwfMovieError::MissingRawData(
+                            "RawData is not a raw byte array".to_string(),
+                        ));
+                    }
+                }
+            }
+            "SourceFile" => {
+                if let PropValue::Str(s) = entry.value {
+                    source_file = Some(s);
+                }
+            }
+            "References" => {
+                if let PropValue::Array(items) = entry.value {
+                    for item in items {
+                        if let PropValue::Object(obj_ref) = item
+                            && obj_ref > 0
+                            && class_name(package, obj_ref)? == "Texture2D"
+                            && seen_textures.insert(obj_ref)
+                        {
+                            texture_exports.push(obj_ref);
+                        }
+                    }
+                }
+            }
+            "ReferencedSwfs" => {
+                if let PropValue::Array(items) = entry.value {
+                    for item in items {
+                        if let PropValue::Str(s) = item {
+                            referenced_swfs.push(s);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let raw_data = raw_data
+        .ok_or_else(|| SwfMovieError::MissingRawData(format!("{path} has no RawData property")))?;
+    if raw_data.len() < 8
+        || !matches!(&raw_data[0..3], b"CFX" | b"GFX" | b"FWS" | b"CWS")
+    {
+        return Err(SwfMovieError::InvalidHeader(format!(
+            "{path}: RawData does not start with CFX/GFX/FWS/CWS"
+        )));
+    }
+
+    // Fallback: include sibling Texture2D exports sharing the movie's outer group (e.g.
+    // `UI_HUD_AAIcons.AA-Siren_I1` when `References` is omitted or sparse).
+    let outer = package.object(export_index)?.outer;
+    if outer != 0 {
+        for raw_idx in 1..=package.exports.len() {
+            let idx = raw_idx as i32;
+            if package.object(idx)?.outer == outer
+                && class_name(package, idx)? == "Texture2D"
+                && seen_textures.insert(idx)
+            {
+                texture_exports.push(idx);
+            }
+        }
+    }
+
+    Ok(ExtractedSwfMovie {
+        export_index,
+        path,
+        source_file,
+        raw_data,
+        texture_exports,
+        referenced_swfs,
+    })
+}
+
+/// Decodes all `Texture2D` exports associated with `movie` (mip 0 RGBA8) into a map keyed by
+/// ASCII-lowercase export leaf name.
+pub fn extract_swf_movie_textures(
+    package: &Package,
+    movie: &ExtractedSwfMovie,
+    tfc_root: &Path,
+) -> Result<BTreeMap<String, RgbaImage>, SwfMovieError> {
+    let mut textures = BTreeMap::new();
+    for &tex_index in &movie.texture_exports {
+        let tex = read_texture(
+            package,
+            tex_index,
+            SWF_MOVIE_PROPERTY_OFFSET,
+            &NoArrayTypes,
+            tfc_root,
+        )?;
+        let mip0 = &tex.mips[0];
+        let leaf = package.object(tex_index)?.name.to_ascii_lowercase();
+        if let Some(img) = RgbaImage::new(mip0.width, mip0.height, mip0.rgba.clone()) {
+            textures.insert(leaf, img);
+        }
+    }
+    Ok(textures)
+}
+
+// ------------------------------------------------------------------------------------------------ 2. Pure-Rust RFC 1950 / 1951 Zlib
+
+/// Encodes `data` into a valid RFC 1950 zlib stream using RFC 1951 stored (uncompressed) DEFLATE
+/// blocks of at most 65,535 bytes plus a trailing big-endian Adler-32 checksum.
+pub fn zlib_compress_stored(data: &[u8]) -> Vec<u8> {
+    let blocks = data.len().div_ceil(65535).max(1);
+    let mut out = Vec::with_capacity(data.len() + blocks * 5 + 6);
+    // CMF = 0x78 (deflate, 32 KiB window), FLG = 0x01 (no dict, fastest, 0x7801 % 31 == 0).
+    out.extend_from_slice(&[0x78, 0x01]);
+    if data.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+    } else {
+        let mut at = 0usize;
+        while at < data.len() {
+            let chunk = (data.len() - at).min(65535);
+            let is_final = at + chunk == data.len();
+            out.push(u8::from(is_final));
+            let len16 = chunk as u16;
+            out.extend_from_slice(&len16.to_le_bytes());
+            out.extend_from_slice(&(!len16).to_le_bytes());
+            out.extend_from_slice(&data[at..at + chunk]);
+            at += chunk;
+        }
+    }
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+
+/// Decompresses an RFC 1950 zlib stream (stored, fixed Huffman, and dynamic Huffman RFC 1951
+/// DEFLATE blocks), enforcing `max_out` and verifying the trailing Adler-32 checksum.
+pub fn zlib_decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>, SwfMovieError> {
+    if input.len() < 6 {
+        return Err(SwfMovieError::Zlib(format!(
+            "zlib stream too short ({} bytes, need at least 6)",
+            input.len()
+        )));
+    }
+    let cmf = input[0];
+    let flg = input[1];
+    if (cmf & 0x0F) != 8 {
+        return Err(SwfMovieError::Zlib(format!(
+            "unsupported zlib compression method {}",
+            cmf & 0x0F
+        )));
+    }
+    if (cmf >> 4) > 7 {
+        return Err(SwfMovieError::Zlib(format!(
+            "invalid zlib window size code {}",
+            cmf >> 4
+        )));
+    }
+    if ((u16::from(cmf) << 8) | u16::from(flg)) % 31 != 0 {
+        return Err(SwfMovieError::Zlib("invalid zlib header checksum".to_string()));
+    }
+    if (flg & 0x20) != 0 {
+        return Err(SwfMovieError::Zlib(
+            "preset zlib dictionary is unsupported".to_string(),
+        ));
+    }
+
+    let mut bits = DeflateBits::new(&input[2..input.len() - 4]);
+    let mut out = Vec::new();
+    let fixed_lit = HuffmanTree::fixed_lit()?;
+    let fixed_dist = HuffmanTree::fixed_dist()?;
+
+    loop {
+        let bfinal = bits.read_bits(1)?;
+        let btype = bits.read_bits(2)?;
+        match btype {
+            0 => {
+                bits.align_byte();
+                let len = bits.read_aligned_u16()?;
+                let nlen = bits.read_aligned_u16()?;
+                if len != !nlen {
+                    return Err(SwfMovieError::Zlib(
+                        "stored deflate block LEN/NLEN mismatch".to_string(),
+                    ));
+                }
+                let len = len as usize;
+                if out.len().saturating_add(len) > max_out {
+                    return Err(SwfMovieError::Zlib(format!(
+                        "decompressed size exceeds limit ({max_out} bytes)"
+                    )));
+                }
+                let slice = bits.read_aligned_bytes(len)?;
+                out.extend_from_slice(slice);
+            }
+            1 => {
+                inflate_huffman_block(&mut bits, &fixed_lit, &fixed_dist, &mut out, max_out)?;
+            }
+            2 => {
+                let (lit_tree, dist_tree) = read_dynamic_trees(&mut bits)?;
+                inflate_huffman_block(&mut bits, &lit_tree, &dist_tree, &mut out, max_out)?;
+            }
+            _ => {
+                return Err(SwfMovieError::Zlib(
+                    "invalid deflate block type 3".to_string(),
+                ));
+            }
+        }
+        if bfinal != 0 {
+            break;
+        }
+    }
+
+    // Verify Adler-32 trailer (immediately after the byte-aligned DEFLATE stream, or at the end
+    // of `input` if there is no trailing garbage).
+    bits.align_byte();
+    let trailer_pos = 2 + bits.byte_pos();
+    if trailer_pos + 4 > input.len() {
+        return Err(SwfMovieError::Zlib("truncated zlib Adler-32 trailer".to_string()));
+    }
+    let expected = u32::from_be_bytes([
+        input[trailer_pos],
+        input[trailer_pos + 1],
+        input[trailer_pos + 2],
+        input[trailer_pos + 3],
+    ]);
+    let actual = adler32(&out);
+    if actual != expected {
+        return Err(SwfMovieError::Zlib(format!(
+            "zlib Adler-32 mismatch: expected 0x{expected:08x}, got 0x{actual:08x}"
+        )));
+    }
+    Ok(out)
+}
+
+/// LSB-first bit reader for RFC 1951 DEFLATE streams.
+struct DeflateBits<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit_buf: u32,
+    bit_count: u32,
+}
+
+impl<'a> DeflateBits<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            bit_buf: 0,
+            bit_count: 0,
+        }
+    }
+
+    fn read_bits(&mut self, n: u32) -> Result<u32, SwfMovieError> {
+        while self.bit_count < n {
+            if self.pos >= self.data.len() {
+                return Err(SwfMovieError::Zlib(
+                    "unexpected end of deflate stream".to_string(),
+                ));
+            }
+            self.bit_buf |= u32::from(self.data[self.pos]) << self.bit_count;
+            self.pos += 1;
+            self.bit_count += 8;
+        }
+        let val = self.bit_buf & ((1u32 << n) - 1);
+        self.bit_buf >>= n;
+        self.bit_count -= n;
+        Ok(val)
+    }
+
+    fn align_byte(&mut self) {
+        let drop_bits = self.bit_count % 8;
+        self.bit_buf >>= drop_bits;
+        self.bit_count -= drop_bits;
+    }
+
+    fn byte_pos(&self) -> usize {
+        self.pos - (self.bit_count as usize / 8)
+    }
+
+    fn read_aligned_u16(&mut self) -> Result<u16, SwfMovieError> {
+        let b = self.read_aligned_bytes(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn read_aligned_bytes(&mut self, count: usize) -> Result<&'a [u8], SwfMovieError> {
+        // Rewind any whole unread bytes still buffered in `bit_buf`.
+        let buffered_bytes = (self.bit_count as usize) / 8;
+        self.pos -= buffered_bytes;
+        self.bit_buf = 0;
+        self.bit_count = 0;
+        let end = self
+            .pos
+            .checked_add(count)
+            .ok_or_else(|| SwfMovieError::Zlib("deflate stored length overflow".to_string()))?;
+        if end > self.data.len() {
+            return Err(SwfMovieError::Zlib(
+                "truncated stored deflate block".to_string(),
+            ));
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+}
+
+/// Canonical Huffman decoding table (RFC 1951 section 3.2.2).
+struct HuffmanTree {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl HuffmanTree {
+    fn from_lengths(lengths: &[u8], allow_empty: bool) -> Result<Self, SwfMovieError> {
+        let mut counts = [0u16; 16];
+        for &len in lengths {
+            if len > 15 {
+                return Err(SwfMovieError::Zlib(format!(
+                    "Huffman code length {len} exceeds 15"
+                )));
+            }
+            if len > 0 {
+                counts[len as usize] += 1;
+            }
+        }
+        let total: usize = counts[1..].iter().map(|&c| c as usize).sum();
+        if total == 0 {
+            if allow_empty {
+                return Ok(Self {
+                    counts,
+                    symbols: Vec::new(),
+                });
+            }
+            return Err(SwfMovieError::Zlib("empty Huffman tree".to_string()));
+        }
+
+        // Check for oversubscribed tree (RFC 1951).
+        let mut left: i32 = 1;
+        for &c in &counts[1..] {
+            left = (left << 1) - i32::from(c);
+            if left < 0 {
+                return Err(SwfMovieError::Zlib(
+                    "oversubscribed Huffman tree".to_string(),
+                ));
+            }
+        }
+
+        let mut offsets = [0usize; 16];
+        for len in 1..15 {
+            offsets[len + 1] = offsets[len] + counts[len] as usize;
+        }
+        let mut symbols = vec![0u16; total];
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let l = len as usize;
+                symbols[offsets[l]] = sym as u16;
+                offsets[l] += 1;
+            }
+        }
+        Ok(Self { counts, symbols })
+    }
+
+    fn fixed_lit() -> Result<Self, SwfMovieError> {
+        let mut lens = [0u8; 288];
+        for l in &mut lens[0..=143] {
+            *l = 8;
+        }
+        for l in &mut lens[144..=255] {
+            *l = 9;
+        }
+        for l in &mut lens[256..=279] {
+            *l = 7;
+        }
+        for l in &mut lens[280..=287] {
+            *l = 8;
+        }
+        Self::from_lengths(&lens, false)
+    }
+
+    fn fixed_dist() -> Result<Self, SwfMovieError> {
+        Self::from_lengths(&[5u8; 32], false)
+    }
+
+    fn decode(&self, bits: &mut DeflateBits<'_>) -> Result<u16, SwfMovieError> {
+        let mut code: i32 = 0;
+        let mut first: i32 = 0;
+        let mut index: usize = 0;
+        for len in 1..=15 {
+            code |= bits.read_bits(1)? as i32;
+            let count = i32::from(self.counts[len]);
+            if code - count < first {
+                return Ok(self.symbols[index + (code - first) as usize]);
+            }
+            index += count as usize;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err(SwfMovieError::Zlib("invalid Huffman symbol".to_string()))
+    }
+}
+
+fn read_dynamic_trees(
+    bits: &mut DeflateBits<'_>,
+) -> Result<(HuffmanTree, HuffmanTree), SwfMovieError> {
+    const ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    let hlit = (bits.read_bits(5)? + 257) as usize;
+    let hdist = (bits.read_bits(5)? + 1) as usize;
+    let hclen = (bits.read_bits(4)? + 4) as usize;
+    if hlit > 286 || hdist > 32 {
+        return Err(SwfMovieError::Zlib(format!(
+            "invalid dynamic deflate header (hlit={hlit}, hdist={hdist})"
+        )));
+    }
+
+    let mut cl_lengths = [0u8; 19];
+    for i in 0..hclen {
+        cl_lengths[ORDER[i]] = bits.read_bits(3)? as u8;
+    }
+    let cl_tree = HuffmanTree::from_lengths(&cl_lengths, false)?;
+
+    let total = hlit + hdist;
+    let mut lengths = Vec::with_capacity(total);
+    while lengths.len() < total {
+        let sym = cl_tree.decode(bits)?;
+        match sym {
+            0..=15 => lengths.push(sym as u8),
+            16 => {
+                let prev = *lengths.last().ok_or_else(|| {
+                    SwfMovieError::Zlib("repeat-previous code with no previous length".to_string())
+                })?;
+                let repeat = (bits.read_bits(2)? + 3) as usize;
+                if lengths.len() + repeat > total {
+                    return Err(SwfMovieError::Zlib(
+                        "code-length repeat exceeds table size".to_string(),
+                    ));
+                }
+                lengths.resize(lengths.len() + repeat, prev);
+            }
+            17 => {
+                let repeat = (bits.read_bits(3)? + 3) as usize;
+                if lengths.len() + repeat > total {
+                    return Err(SwfMovieError::Zlib(
+                        "zero-length repeat exceeds table size".to_string(),
+                    ));
+                }
+                lengths.resize(lengths.len() + repeat, 0);
+            }
+            18 => {
+                let repeat = (bits.read_bits(7)? + 11) as usize;
+                if lengths.len() + repeat > total {
+                    return Err(SwfMovieError::Zlib(
+                        "long zero-length repeat exceeds table size".to_string(),
+                    ));
+                }
+                lengths.resize(lengths.len() + repeat, 0);
+            }
+            _ => {
+                return Err(SwfMovieError::Zlib(format!(
+                    "invalid code-length symbol {sym}"
+                )));
+            }
+        }
+    }
+
+    if lengths[256] == 0 {
+        return Err(SwfMovieError::Zlib(
+            "dynamic deflate block missing end-of-block symbol".to_string(),
+        ));
+    }
+    let lit_tree = HuffmanTree::from_lengths(&lengths[..hlit], false)?;
+    let dist_tree = HuffmanTree::from_lengths(&lengths[hlit..], true)?;
+    Ok((lit_tree, dist_tree))
+}
+
+fn inflate_huffman_block(
+    bits: &mut DeflateBits<'_>,
+    lit_tree: &HuffmanTree,
+    dist_tree: &HuffmanTree,
+    out: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<(), SwfMovieError> {
+    const LEN_BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+
+    loop {
+        let sym = lit_tree.decode(bits)?;
+        if sym < 256 {
+            if out.len() >= max_out {
+                return Err(SwfMovieError::Zlib(format!(
+                    "decompressed size exceeds limit ({max_out} bytes)"
+                )));
+            }
+            out.push(sym as u8);
+        } else if sym == 256 {
+            return Ok(());
+        } else {
+            let len_idx = (sym - 257) as usize;
+            if len_idx >= LEN_BASE.len() {
+                return Err(SwfMovieError::Zlib(format!(
+                    "invalid deflate length symbol {sym}"
+                )));
+            }
+            let extra_len = LEN_EXTRA[len_idx];
+            let length = LEN_BASE[len_idx]
+                + if extra_len > 0 {
+                    bits.read_bits(extra_len)? as usize
+                } else {
+                    0
+                };
+            let dist_sym = dist_tree.decode(bits)? as usize;
+            if dist_sym >= DIST_BASE.len() {
+                return Err(SwfMovieError::Zlib(format!(
+                    "invalid deflate distance symbol {dist_sym}"
+                )));
+            }
+            let extra_dist = DIST_EXTRA[dist_sym];
+            let dist = DIST_BASE[dist_sym]
+                + if extra_dist > 0 {
+                    bits.read_bits(extra_dist)? as usize
+                } else {
+                    0
+                };
+            if dist == 0 || dist > out.len() {
+                return Err(SwfMovieError::Zlib(format!(
+                    "deflate distance {dist} exceeds output buffer ({})",
+                    out.len()
+                )));
+            }
+            if out.len().saturating_add(length) > max_out {
+                return Err(SwfMovieError::Zlib(format!(
+                    "decompressed size exceeds limit ({max_out} bytes)"
+                )));
+            }
+            for _ in 0..length {
+                let b = out[out.len() - dist];
+                out.push(b);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ 3. SWF container & tag framing
+
+/// Decompresses (if `CFX`/`CWS`) and parses a SWF/GFX movie into `(version, uncompressed_body,
+/// header_end_offset)`.
+fn unpack_movie_body(raw: &[u8]) -> Result<(u8, Vec<u8>, usize), SwfMovieError> {
+    if raw.len() < 8 {
+        return Err(SwfMovieError::InvalidHeader(format!(
+            "payload too short ({} bytes, need at least 8)",
+            raw.len()
+        )));
+    }
+    let compressed = match &raw[0..3] {
+        b"FWS" | b"GFX" => false,
+        b"CWS" | b"CFX" => true,
+        other => {
+            return Err(SwfMovieError::InvalidHeader(format!(
+                "unsupported magic {:02X} {:02X} {:02X}",
+                other[0], other[1], other[2]
+            )));
+        }
+    };
+    let version = raw[3];
+    if version == 0 {
+        return Err(SwfMovieError::InvalidHeader("SWF version is 0".to_string()));
+    }
+    let declared_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+    if declared_len < 12 || declared_len > MAX_DECOMPRESSED_SWF_BYTES + 8 {
+        return Err(SwfMovieError::InvalidHeader(format!(
+            "invalid uncompressed length {declared_len}"
+        )));
+    }
+
+    let body = if compressed {
+        zlib_decompress(&raw[8..], MAX_DECOMPRESSED_SWF_BYTES)?
+    } else {
+        if raw.len() < declared_len {
+            return Err(SwfMovieError::InvalidHeader(format!(
+                "truncated uncompressed SWF: have {} bytes, header claims {declared_len}",
+                raw.len()
+            )));
+        }
+        raw[8..declared_len].to_vec()
+    };
+
+    if body.is_empty() {
+        return Err(SwfMovieError::InvalidHeader(
+            "empty SWF body after 8-byte header".to_string(),
+        ));
+    }
+    let nbits = usize::from(body[0] >> 3);
+    let rect_bytes = (5 + 4 * nbits).div_ceil(8);
+    let header_end = rect_bytes + 4; // frame RECT + u16 frame_rate + u16 frame_count
+    if header_end > body.len() {
+        return Err(SwfMovieError::InvalidHeader(format!(
+            "truncated SWF header (need {header_end} bytes, have {})",
+            body.len()
+        )));
+    }
+    Ok((version, body, header_end))
+}
+
+/// Reads all SWF tags from `data[start..end]`, stopping after `End` (tag 0).
+fn read_tags<'a>(data: &'a [u8], start: usize, end: usize) -> Result<Vec<(u16, &'a [u8])>, SwfMovieError> {
+    let mut tags = Vec::new();
+    let mut pos = start;
+    while pos < end {
+        if pos + 2 > end {
+            return Err(SwfMovieError::MalformedTag {
+                tag_code: 0,
+                reason: "truncated 2-byte tag header".to_string(),
+            });
+        }
+        let code_len = u16::from_le_bytes([data[pos], data[pos + 1]]);
+        pos += 2;
+        let code = code_len >> 6;
+        let short_len = usize::from(code_len & 0x3F);
+        let length = if short_len == 0x3F {
+            if pos + 4 > end {
+                return Err(SwfMovieError::MalformedTag {
+                    tag_code: code,
+                    reason: "truncated 4-byte long tag length".to_string(),
+                });
+            }
+            let len = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+                as usize;
+            pos += 4;
+            len
+        } else {
+            short_len
+        };
+        let next = pos.checked_add(length).ok_or_else(|| SwfMovieError::MalformedTag {
+            tag_code: code,
+            reason: "tag length overflow".to_string(),
+        })?;
+        if next > end {
+            return Err(SwfMovieError::MalformedTag {
+                tag_code: code,
+                reason: format!(
+                    "tag body truncated (needs {length} bytes, only {} remain)",
+                    end - pos
+                ),
+            });
+        }
+        tags.push((code, &data[pos..next]));
+        pos = next;
+        if code == TAG_END {
+            break;
+        }
+    }
+    Ok(tags)
+}
+
+fn write_tag(out: &mut Vec<u8>, code: u16, body: &[u8]) {
+    // Match `tools/gfx_to_swf.py`: DefineBitsLossless2 always uses the long record header.
+    if body.len() < 0x3F && code != TAG_BITS_LOSSLESS2 {
+        let header = (code << 6) | (body.len() as u16);
+        out.extend_from_slice(&header.to_le_bytes());
+    } else {
+        let header = (code << 6) | 0x3F;
+        out.extend_from_slice(&header.to_le_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    }
+    out.extend_from_slice(body);
+}
+
+fn decode_latin1(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| char::from(b)).collect()
+}
+
+fn encode_latin1(text: &str) -> Vec<u8> {
+    text.chars()
+        .map(|c| {
+            let cp = u32::from(c);
+            if cp <= 0xFF { cp as u8 } else { b'?' }
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------------------------------------------ 4. DefineCompactedFont (1005) -> DefineFont3 (75)
+
+#[derive(Debug, Clone)]
+enum CompactedEdge {
+    Line(i32, i32),
+    Curve(i32, i32, i32, i32),
+}
+
+#[derive(Debug, Clone)]
+struct CompactedGlyph {
+    code: u16,
+    advance: u16,
+    contours: Vec<(i32, i32, Vec<CompactedEdge>)>,
+    bounds: (i32, i32, i32, i32),
+}
+
+#[derive(Debug, Clone)]
+struct CompactedFont {
+    id: u16,
+    name: String,
+    ascent: u16,
+    descent: u16,
+    leading: i16,
+    glyphs: Vec<CompactedGlyph>,
+    kerning: Vec<(u16, u16, i16)>,
+    skipped: Vec<u16>,
+}
+
+struct CompactedReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> CompactedReader<'a> {
+    fn new(data: &'a [u8], pos: usize) -> Self {
+        Self { data, pos }
+    }
+
+    fn u8(&mut self) -> Result<u8, ()> {
+        let b = *self.data.get(self.pos).ok_or(())?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn ui15(&mut self) -> Result<u16, ()> {
+        let first = self.u8()?;
+        if (first & 1) != 0 {
+            let second = self.u8()?;
+            Ok((u16::from(first) | (u16::from(second) << 8)) >> 1)
+        } else {
+            Ok(u16::from(first >> 1))
+        }
+    }
+
+    fn si15(&mut self) -> Result<i32, ()> {
+        let first = self.u8()?;
+        if (first & 1) != 0 {
+            let second = self.u8()?;
+            let v = (i32::from(first) | (i32::from(second) << 8)) >> 1;
+            Ok(if (v & 0x4000) != 0 { v - 0x8000 } else { v })
+        } else {
+            let v = i32::from(first >> 1);
+            Ok(if (v & 0x40) != 0 { v - 0x80 } else { v })
+        }
+    }
+}
+
+fn sign_extend_u128(value: u128, bits: u32) -> i32 {
+    let sign_bit = 1u128 << (bits - 1);
+    if (value & sign_bit) != 0 {
+        (value as i128 - (1i128 << bits)) as i32
+    } else {
+        value as i32
+    }
+}
+
+fn read_compacted_edges(
+    reader: &mut CompactedReader<'_>,
+    count: usize,
+) -> Result<Vec<CompactedEdge>, ()> {
+    const LINE_BITS: [u32; 4] = [6, 10, 14, 18];
+    const CURVE_BITS: [u32; 8] = [5, 7, 9, 11, 13, 15, 17, 19];
+
+    let mut edges = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        let first = *reader.data.get(reader.pos).ok_or(())?;
+        let kind = first & 0x0F;
+        let bits: u32 = if kind < 4 {
+            if kind == 0 || kind == 2 { 12 } else { 20 }
+        } else if kind < 8 {
+            2 * LINE_BITS[(kind - 4) as usize]
+        } else {
+            4 * CURVE_BITS[(kind - 8) as usize]
+        };
+        let size = ((4 + bits) / 8) as usize;
+        let end = reader.pos.checked_add(size).ok_or(())?;
+        if end > reader.data.len() || size > 16 {
+            return Err(());
+        }
+        let mut word: u128 = 0;
+        for (i, &b) in reader.data[reader.pos..end].iter().enumerate() {
+            word |= u128::from(b) << (8 * i);
+        }
+        word >>= 4;
+        reader.pos = end;
+
+        if kind < 4 {
+            let val = sign_extend_u128(word, bits);
+            if kind == 0 || kind == 1 {
+                edges.push(CompactedEdge::Line(val, 0));
+            } else {
+                edges.push(CompactedEdge::Line(0, val));
+            }
+        } else if kind < 8 {
+            let b = LINE_BITS[(kind - 4) as usize];
+            let mask = (1u128 << b) - 1;
+            let dx = sign_extend_u128(word & mask, b);
+            let dy = sign_extend_u128((word >> b) & mask, b);
+            edges.push(CompactedEdge::Line(dx, dy));
+        } else {
+            let b = CURVE_BITS[(kind - 8) as usize];
+            let mask = (1u128 << b) - 1;
+            let cx = sign_extend_u128(word & mask, b);
+            let cy = sign_extend_u128((word >> b) & mask, b);
+            let ax = sign_extend_u128((word >> (2 * b)) & mask, b);
+            let ay = sign_extend_u128((word >> (3 * b)) & mask, b);
+            edges.push(CompactedEdge::Curve(cx, cy, ax, ay));
+        }
+    }
+    Ok(edges)
+}
+
+/// Decodes a Scaleform `DefineCompactedFont` (tag 1005) body (`tools/gfx_compacted_font.py`; UNVERIFIED).
+fn decode_compacted_font(tag: &[u8]) -> Result<CompactedFont, SwfMovieError> {
+    if tag.len() < 3 {
+        return Err(SwfMovieError::MalformedCompactedFont(
+            "tag body shorter than 3 bytes".to_string(),
+        ));
+    }
+    let font_id = u16::from_le_bytes([tag[0], tag[1]]);
+    let name_rel_end = tag[2..]
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| {
+            SwfMovieError::MalformedCompactedFont("unterminated font name".to_string())
+        })?;
+    let name_end = 2 + name_rel_end;
+    let name = decode_latin1(&tag[2..name_end]);
+    let hdr_start = name_end + 1;
+    let data_start = hdr_start
+        .checked_add(18)
+        .ok_or_else(|| SwfMovieError::MalformedCompactedFont("header offset overflow".to_string()))?;
+    if data_start > tag.len() {
+        return Err(SwfMovieError::MalformedCompactedFont(
+            "truncated 18-byte font metrics header".to_string(),
+        ));
+    }
+
+    let _flags = u16::from_le_bytes([tag[hdr_start], tag[hdr_start + 1]]);
+    let _nominal = u16::from_le_bytes([tag[hdr_start + 2], tag[hdr_start + 3]]);
+    let ascent = u16::from_le_bytes([tag[hdr_start + 4], tag[hdr_start + 5]]);
+    let descent = u16::from_le_bytes([tag[hdr_start + 6], tag[hdr_start + 7]]);
+    let leading = i16::from_le_bytes([tag[hdr_start + 8], tag[hdr_start + 9]]);
+    let count = u32::from_le_bytes([
+        tag[hdr_start + 10],
+        tag[hdr_start + 11],
+        tag[hdr_start + 12],
+        tag[hdr_start + 13],
+    ]) as usize;
+    let glyph_data_size = u32::from_le_bytes([
+        tag[hdr_start + 14],
+        tag[hdr_start + 15],
+        tag[hdr_start + 16],
+        tag[hdr_start + 17],
+    ]) as usize;
+
+    let table = data_start
+        .checked_add(glyph_data_size)
+        .ok_or_else(|| SwfMovieError::MalformedCompactedFont("glyph table offset overflow".to_string()))?;
+    let table_bytes = count
+        .checked_mul(8)
+        .ok_or_else(|| SwfMovieError::MalformedCompactedFont("glyph table size overflow".to_string()))?;
+    let table_end = table
+        .checked_add(table_bytes)
+        .ok_or_else(|| SwfMovieError::MalformedCompactedFont("glyph table end overflow".to_string()))?;
+    if table_end > tag.len() {
+        return Err(SwfMovieError::MalformedCompactedFont(format!(
+            "glyph table exceeds tag body (need {table_end}, have {})",
+            tag.len()
+        )));
+    }
+
+    let mut glyphs = Vec::with_capacity(count);
+    let mut skipped = Vec::new();
+    for i in 0..count {
+        let entry_at = table + i * 8;
+        let code = u16::from_le_bytes([tag[entry_at], tag[entry_at + 1]]);
+        let advance = u16::from_le_bytes([tag[entry_at + 2], tag[entry_at + 3]]);
+        let offset = u32::from_le_bytes([
+            tag[entry_at + 4],
+            tag[entry_at + 5],
+            tag[entry_at + 6],
+            tag[entry_at + 7],
+        ]) as usize;
+        let glyph_pos = 2usize.checked_add(offset).ok_or_else(|| {
+            SwfMovieError::MalformedCompactedFont(format!("glyph {i} offset overflow"))
+        })?;
+        let mut reader = CompactedReader::new(tag, glyph_pos);
+        let x1 = reader.si15().map_err(|_| {
+            SwfMovieError::MalformedCompactedFont(format!("glyph {i} bounds truncated"))
+        })?;
+        let y1 = reader.si15().map_err(|_| {
+            SwfMovieError::MalformedCompactedFont(format!("glyph {i} bounds truncated"))
+        })?;
+        let x2 = reader.si15().map_err(|_| {
+            SwfMovieError::MalformedCompactedFont(format!("glyph {i} bounds truncated"))
+        })?;
+        let y2 = reader.si15().map_err(|_| {
+            SwfMovieError::MalformedCompactedFont(format!("glyph {i} bounds truncated"))
+        })?;
+
+        let contours = match read_glyph_contours(tag, &mut reader) {
+            Ok(c) => c,
+            Err(()) => {
+                // UNVERIFIED: edge-word bit 0 (seen on accented Latin glyphs) is unsupported;
+                // emit an empty outline and record the skipped code point.
+                skipped.push(code);
+                Vec::new()
+            }
+        };
+        let bounds = if x1 > x2 { (0, 0, 0, 0) } else { (x1, y1, x2, y2) };
+        glyphs.push(CompactedGlyph {
+            code,
+            advance,
+            contours,
+            bounds,
+        });
+    }
+
+    // Kerning records: (u16 code1, u16 code2, s16 adjust) aligned to the tag body's end.
+    let rest = &tag[table_end..];
+    let usable = rest.len() - (rest.len() % 6);
+    let kern_start = rest.len() - usable;
+    let mut kerning = Vec::with_capacity(usable / 6);
+    let mut at = kern_start;
+    while at < rest.len() {
+        let a = u16::from_le_bytes([rest[at], rest[at + 1]]);
+        let b = u16::from_le_bytes([rest[at + 2], rest[at + 3]]);
+        let adj = i16::from_le_bytes([rest[at + 4], rest[at + 5]]);
+        kerning.push((a, b, adj));
+        at += 6;
+    }
+
+    Ok(CompactedFont {
+        id: font_id,
+        name,
+        ascent,
+        descent,
+        leading,
+        glyphs,
+        kerning,
+        skipped,
+    })
+}
+
+fn read_glyph_contours(
+    tag: &[u8],
+    reader: &mut CompactedReader<'_>,
+) -> Result<Vec<(i32, i32, Vec<CompactedEdge>)>, ()> {
+    let contour_count = usize::from(reader.ui15()?);
+    let mut contours = Vec::with_capacity(contour_count.min(64));
+    for _ in 0..contour_count {
+        let x = reader.si15()?;
+        let y = reader.si15()?;
+        let word = reader.ui15()?;
+        if (word & 1) != 0 {
+            return Err(());
+        }
+        let edges = if (word & 2) != 0 {
+            let shared_offset = 2usize.checked_add(usize::from(word >> 2)).ok_or(())?;
+            let mut shared = CompactedReader::new(tag, shared_offset);
+            let shared_word = shared.ui15()?;
+            read_compacted_edges(&mut shared, usize::from(shared_word >> 2))?
+        } else {
+            read_compacted_edges(reader, usize::from(word >> 2))?
+        };
+        contours.push((x, y, edges));
+    }
+    Ok(contours)
+}
+
+/// MSB-first bit writer for Adobe SWF `SHAPE` and `RECT` records.
+struct SwfBitWriter {
+    out: Vec<u8>,
+    acc: u8,
+    n: u8,
+}
+
+impl SwfBitWriter {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            acc: 0,
+            n: 0,
+        }
+    }
+
+    fn put_unsigned(&mut self, value: u32, bits: u32) {
+        for i in (0..bits).rev() {
+            self.acc = (self.acc << 1) | (((value >> i) & 1) as u8);
+            self.n += 1;
+            if self.n == 8 {
+                self.out.push(self.acc);
+                self.acc = 0;
+                self.n = 0;
+            }
+        }
+    }
+
+    fn put_signed(&mut self, value: i32, bits: u32) {
+        let mask = if bits >= 32 { u32::MAX } else { (1u32 << bits) - 1 };
+        self.put_unsigned((value as u32) & mask, bits);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.n > 0 {
+            self.out.push(self.acc << (8 - self.n));
+        }
+        self.out
+    }
+}
+
+/// Minimum two's-complement bit count needed to represent every signed integer in `values`, at
+/// least `min_bits`.
+fn signed_bits_needed(values: &[i32], min_bits: u32) -> u32 {
+    let mut best = min_bits;
+    for &v in values {
+        let bits = if v == 0 {
+            1
+        } else if v > 0 {
+            (64 - (v as u64).leading_zeros()) + 1
+        } else {
+            let inv = !(v as i64) as u64;
+            if inv == 0 {
+                1
+            } else {
+                (64 - inv.leading_zeros()) + 1
+            }
+        };
+        if bits > best {
+            best = bits;
+        }
+    }
+    best
+}
+
+fn encode_font_shape(contours: &[(i32, i32, Vec<CompactedEdge>)]) -> Vec<u8> {
+    let mut bits = SwfBitWriter::new();
+    bits.put_unsigned(1, 4); // NumFillBits = 1
+    bits.put_unsigned(0, 4); // NumLineBits = 0
+    let mut first = true;
+    for (x, y, edges) in contours {
+        let mx = x.saturating_mul(COMPACTED_FONT_EM_SCALE);
+        let my = y.saturating_mul(COMPACTED_FONT_EM_SCALE);
+        let n = signed_bits_needed(&[mx, my], 2).min(31);
+        bits.put_unsigned(0, 1); // style change record
+        bits.put_unsigned(0, 1); // StateNewStyles
+        bits.put_unsigned(0, 1); // StateLineStyle
+        bits.put_unsigned(u32::from(first), 1); // StateFillStyle1
+        bits.put_unsigned(0, 1); // StateFillStyle0
+        bits.put_unsigned(1, 1); // StateMoveTo
+        bits.put_unsigned(n, 5);
+        bits.put_signed(mx, n);
+        bits.put_signed(my, n);
+        if first {
+            bits.put_unsigned(1, 1); // FillStyle1 = 1
+            first = false;
+        }
+        for edge in edges {
+            match *edge {
+                CompactedEdge::Line(dx, dy) => {
+                    let sdx = dx.saturating_mul(COMPACTED_FONT_EM_SCALE);
+                    let sdy = dy.saturating_mul(COMPACTED_FONT_EM_SCALE);
+                    let n = signed_bits_needed(&[sdx, sdy], 2).min(17);
+                    bits.put_unsigned(1, 1); // edge record
+                    bits.put_unsigned(1, 1); // straight edge
+                    bits.put_unsigned(n - 2, 4);
+                    bits.put_unsigned(1, 1); // general line
+                    bits.put_signed(sdx, n);
+                    bits.put_signed(sdy, n);
+                }
+                CompactedEdge::Curve(cx, cy, ax, ay) => {
+                    let scx = cx.saturating_mul(COMPACTED_FONT_EM_SCALE);
+                    let scy = cy.saturating_mul(COMPACTED_FONT_EM_SCALE);
+                    let sax = ax.saturating_mul(COMPACTED_FONT_EM_SCALE);
+                    let say = ay.saturating_mul(COMPACTED_FONT_EM_SCALE);
+                    let n = signed_bits_needed(&[scx, scy, sax, say], 2).min(17);
+                    bits.put_unsigned(1, 1); // edge record
+                    bits.put_unsigned(0, 1); // curved edge
+                    bits.put_unsigned(n - 2, 4);
+                    bits.put_signed(scx, n);
+                    bits.put_signed(scy, n);
+                    bits.put_signed(sax, n);
+                    bits.put_signed(say, n);
+                }
+            }
+        }
+    }
+    bits.put_unsigned(0, 6); // EndShapeRecord
+    bits.finish()
+}
+
+fn encode_swf_rect(x1: i32, y1: i32, x2: i32, y2: i32) -> Vec<u8> {
+    // SWF RECT field order: Xmin, Xmax, Ymin, Ymax.
+    let values = [x1, x2, y1, y2];
+    let n = signed_bits_needed(&values, 1).min(31);
+    let mut bits = SwfBitWriter::new();
+    bits.put_unsigned(n, 5);
+    for v in values {
+        bits.put_signed(v, n);
+    }
+    bits.finish()
+}
+
+/// Encodes a decoded [`CompactedFont`] into a standard Adobe SWF `DefineFont3` (tag 75) body.
+fn encode_define_font3(font: &CompactedFont) -> Vec<u8> {
+    let mut glyphs = font.glyphs.clone();
+    glyphs.sort_by_key(|g| g.code);
+
+    let shapes: Vec<Vec<u8>> = glyphs
+        .iter()
+        .map(|g| encode_font_shape(&g.contours))
+        .collect();
+    let count = glyphs.len();
+    let mut offsets = Vec::with_capacity(count);
+    let mut pos: u32 = (4 * count + 4) as u32;
+    for s in &shapes {
+        offsets.push(pos);
+        pos = pos.saturating_add(s.len() as u32);
+    }
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&font.id.to_le_bytes());
+    body.push(0x8C); // HasLayout (0x80) | WideOffsets (0x08) | WideCodes (0x04)
+    body.push(1); // LanguageCode = Latin
+    let name_bytes = encode_latin1(&font.name);
+    let name_len = name_bytes.len().min(255);
+    body.push(name_len as u8);
+    body.extend_from_slice(&name_bytes[..name_len]);
+    body.extend_from_slice(&(count as u16).to_le_bytes());
+
+    for o in offsets {
+        body.extend_from_slice(&o.to_le_bytes());
+    }
+    body.extend_from_slice(&pos.to_le_bytes());
+    for s in &shapes {
+        body.extend_from_slice(s);
+    }
+    for g in &glyphs {
+        body.extend_from_slice(&g.code.to_le_bytes());
+    }
+
+    let ascent = (i32::from(font.ascent).saturating_mul(COMPACTED_FONT_EM_SCALE))
+        .clamp(0, i32::from(u16::MAX)) as u16;
+    let descent = (i32::from(font.descent).saturating_mul(COMPACTED_FONT_EM_SCALE))
+        .clamp(0, i32::from(u16::MAX)) as u16;
+    let leading = (i32::from(font.leading).saturating_mul(COMPACTED_FONT_EM_SCALE))
+        .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    body.extend_from_slice(&ascent.to_le_bytes());
+    body.extend_from_slice(&descent.to_le_bytes());
+    body.extend_from_slice(&leading.to_le_bytes());
+
+    for g in &glyphs {
+        let adv = (i32::from(g.advance).saturating_mul(COMPACTED_FONT_EM_SCALE))
+            .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        body.extend_from_slice(&adv.to_le_bytes());
+    }
+    for g in &glyphs {
+        let (x1, y1, x2, y2) = g.bounds;
+        body.extend_from_slice(&encode_swf_rect(
+            x1.saturating_mul(COMPACTED_FONT_EM_SCALE),
+            y1.saturating_mul(COMPACTED_FONT_EM_SCALE),
+            x2.saturating_mul(COMPACTED_FONT_EM_SCALE),
+            y2.saturating_mul(COMPACTED_FONT_EM_SCALE),
+        ));
+    }
+
+    let codes: BTreeSet<u16> = glyphs.iter().map(|g| g.code).collect();
+    let kerning: Vec<(u16, u16, i16)> = font
+        .kerning
+        .iter()
+        .copied()
+        .filter(|(a, b, _)| codes.contains(a) && codes.contains(b))
+        .collect();
+    body.extend_from_slice(&(kerning.len() as u16).to_le_bytes());
+    for (a, b, adj) in kerning {
+        let scaled = (i32::from(adj).saturating_mul(COMPACTED_FONT_EM_SCALE))
+            .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        body.extend_from_slice(&a.to_le_bytes());
+        body.extend_from_slice(&b.to_le_bytes());
+        body.extend_from_slice(&scaled.to_le_bytes());
+    }
+    body
+}
+
+// ------------------------------------------------------------------------------------------------ 5. Images, imports, aliases
+
+/// Encodes an [`RgbaImage`] into a standard Adobe SWF `DefineBitsLossless2` (tag 36, format 5:
+/// zlib-compressed premultiplied ARGB) body.
+fn encode_bits_lossless2(character: u16, image: &RgbaImage) -> Vec<u8> {
+    let mut premul = vec![0u8; image.rgba.len()];
+    for (src, dst) in image.rgba.chunks_exact(4).zip(premul.chunks_exact_mut(4)) {
+        let r = u16::from(src[0]);
+        let g = u16::from(src[1]);
+        let b = u16::from(src[2]);
+        let a = u16::from(src[3]);
+        dst[0] = src[3];
+        dst[1] = ((r * a) / 255) as u8;
+        dst[2] = ((g * a) / 255) as u8;
+        dst[3] = ((b * a) / 255) as u8;
+    }
+    let compressed = zlib_compress_stored(&premul);
+    let mut body = Vec::with_capacity(7 + compressed.len());
+    body.extend_from_slice(&character.to_le_bytes());
+    body.push(5); // BitmapFormat 5 = 32-bit ARGB
+    body.extend_from_slice(&(image.width as u16).to_le_bytes());
+    body.extend_from_slice(&(image.height as u16).to_le_bytes());
+    body.extend_from_slice(&compressed);
+    body
+}
+
+struct ExternalImage2Info {
+    character_id: u32,
+    width: u16,
+    height: u16,
+    export_name: String,
+    file_name: String,
+}
+
+fn parse_external_image2(body: &[u8]) -> Result<ExternalImage2Info, SwfMovieError> {
+    if body.len() < 12 {
+        return Err(SwfMovieError::MalformedTag {
+            tag_code: TAG_EXTERNAL_IMAGE2,
+            reason: format!("body too short ({} bytes, need at least 12)", body.len()),
+        });
+    }
+    let character_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+    let _fmt = u16::from_le_bytes([body[4], body[5]]);
+    let width = u16::from_le_bytes([body[6], body[7]]);
+    let height = u16::from_le_bytes([body[8], body[9]]);
+    let export_len = usize::from(body[10]);
+    let export_end = 11 + export_len;
+    if export_end >= body.len() {
+        return Err(SwfMovieError::MalformedTag {
+            tag_code: TAG_EXTERNAL_IMAGE2,
+            reason: "export name exceeds tag body".to_string(),
+        });
+    }
+    let export_name = decode_latin1(&body[11..export_end]);
+    let file_len = usize::from(body[export_end]);
+    let file_start = export_end + 1;
+    let file_end = file_start + file_len;
+    if file_end > body.len() {
+        return Err(SwfMovieError::MalformedTag {
+            tag_code: TAG_EXTERNAL_IMAGE2,
+            reason: "file name exceeds tag body".to_string(),
+        });
+    }
+    let file_name = decode_latin1(&body[file_start..file_end]);
+    Ok(ExternalImage2Info {
+        character_id,
+        width,
+        height,
+        export_name,
+        file_name,
+    })
+}
+
+fn file_stem_lower(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let stem = match base.rfind('.') {
+        Some(dot) if dot > 0 => &base[..dot],
+        _ => base,
+    };
+    stem.to_ascii_lowercase()
+}
+
+fn parse_assets_tag(
+    code: u16,
+    body: &[u8],
+) -> Result<(Option<String>, Vec<(u16, String)>), SwfMovieError> {
+    let mut pos = 0usize;
+    let url = if code != TAG_EXPORT_ASSETS {
+        let nul = body.iter().position(|&b| b == 0).ok_or_else(|| {
+            SwfMovieError::MalformedTag {
+                tag_code: code,
+                reason: "unterminated import URL".to_string(),
+            }
+        })?;
+        let s = decode_latin1(&body[..nul]);
+        pos = nul + 1;
+        if code == TAG_IMPORT_ASSETS2 {
+            pos += 2; // reserved bytes
+        }
+        Some(s)
+    } else {
+        None
+    };
+
+    if pos + 2 > body.len() {
+        return Err(SwfMovieError::MalformedTag {
+            tag_code: code,
+            reason: "truncated asset count".to_string(),
+        });
+    }
+    let count = usize::from(u16::from_le_bytes([body[pos], body[pos + 1]]));
+    pos += 2;
+    let mut items = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        if pos + 2 > body.len() {
+            return Err(SwfMovieError::MalformedTag {
+                tag_code: code,
+                reason: "truncated asset character id".to_string(),
+            });
+        }
+        let character = u16::from_le_bytes([body[pos], body[pos + 1]]);
+        pos += 2;
+        let nul_rel = body[pos..].iter().position(|&b| b == 0).ok_or_else(|| {
+            SwfMovieError::MalformedTag {
+                tag_code: code,
+                reason: "unterminated asset export name".to_string(),
+            }
+        })?;
+        let name = decode_latin1(&body[pos..pos + nul_rel]);
+        pos += nul_rel + 1;
+        items.push((character, name));
+    }
+    Ok((url, items))
+}
+
+fn normalize_import_url(body: &[u8]) -> Vec<u8> {
+    let Some(nul) = body.iter().position(|&b| b == 0) else {
+        return body.to_vec();
+    };
+    let mut out = Vec::with_capacity(body.len());
+    for &b in &body[..nul] {
+        out.push(if b == b'\\' { b'/' } else { b });
+    }
+    out.extend_from_slice(&body[nul..]);
+    out
+}
+
+fn encode_export_assets(items: &[(u16, &str)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&(items.len() as u16).to_le_bytes());
+    for &(id, name) in items {
+        body.extend_from_slice(&id.to_le_bytes());
+        body.extend_from_slice(&encode_latin1(name));
+        body.push(0);
+    }
+    body
+}
+
+/// Extracts `{ export_name -> DefineFont3 body }` from an already-converted standard SWF movie.
+pub fn extract_exported_fonts(swf_bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, SwfMovieError> {
+    let (_version, body, header_end) = unpack_movie_body(swf_bytes)?;
+    let tags = read_tags(&body, header_end, body.len())?;
+    let mut fonts: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+    let mut exports: Vec<(u16, String)> = Vec::new();
+    for (code, tag_body) in tags {
+        if code == TAG_DEFINE_FONT3 && tag_body.len() >= 2 {
+            let id = u16::from_le_bytes([tag_body[0], tag_body[1]]);
+            fonts.insert(id, tag_body.to_vec());
+        } else if code == TAG_EXPORT_ASSETS {
+            let (_, items) = parse_assets_tag(code, tag_body)?;
+            exports.extend(items);
+        }
+    }
+    let mut result = BTreeMap::new();
+    for (id, name) in exports {
+        if let Some(font_body) = fonts.get(&id) {
+            result.insert(name, font_body.clone());
+        }
+    }
+    Ok(result)
+}
+
+/// Detects `{ font_name -> [alias] }` from `"$Alias = Font Name"` sample `DefineEditText` tags
+/// (`tools/gfx_to_swf.py:font_aliases`; UNVERIFIED).
+fn detect_font_aliases(tags: &[(u16, &[u8])]) -> BTreeMap<String, Vec<String>> {
+    let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for &(code, body) in tags {
+        if code != TAG_EDIT_TEXT {
+            continue;
+        }
+        let latin = decode_latin1(body);
+        let stripped = strip_html_tags(&latin).replace("&nbsp;", " ");
+        let bytes = stripped.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'$' {
+                let alias_start = i;
+                i += 1;
+                while i < bytes.len() && is_word_byte(bytes[i]) {
+                    i += 1;
+                }
+                if i > alias_start + 1 {
+                    let alias = &stripped[alias_start..i];
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'=' {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        let name_start = j;
+                        while j < bytes.len() && bytes[j] != 0 && bytes[j] != b'<' {
+                            j += 1;
+                        }
+                        let font_name = stripped[name_start..j].trim();
+                        if !font_name.is_empty() {
+                            aliases
+                                .entry(font_name.to_string())
+                                .or_default()
+                                .push(alias.to_string());
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    aliases
+}
+
+/// Removes `<[^>]+>` HTML tags (only when a closing `>` is present), matching `re.sub(r'<[^>]+>', '', s)`.
+fn strip_html_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('>') {
+            if close == 0 {
+                // Empty `<>` is not matched by `<[^>]+>`
+                out.push_str("<>");
+            }
+            rest = &after_open[close + 1..];
+        } else {
+            out.push_str(&rest[open..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+// ------------------------------------------------------------------------------------------------ 6. Localization (.int + DefineEditText + DoAction)
+
+/// Loads UE3 `*.int` localization files from `dir` into a lowercase `"file.section.key"` -> value
+/// map, applying `Patched*.int` overrides after their base files (`tools/gfx_to_swf.py:load_localization`).
+pub fn load_localization(dir: &Path) -> Result<BTreeMap<String, String>, SwfMovieError> {
+    let entries = std::fs::read_dir(dir).map_err(|e| SwfMovieError::Io {
+        path: dir.display().to_string(),
+        message: e.to_string(),
+    })?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| SwfMovieError::Io {
+            path: dir.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("int"))
+        {
+            files.push(path);
+        }
+    }
+    // Sort base files first, `Patched*` files second (lexicographically within each group).
+    files.sort_by(|a, b| {
+        let an = a
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let bn = b
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ap = an.starts_with("patched");
+        let bp = bn.starts_with("patched");
+        ap.cmp(&bp).then_with(|| an.cmp(&bn))
+    });
+
+    let mut table = BTreeMap::new();
+    for path in files {
+        let raw = std::fs::read(&path).map_err(|e| SwfMovieError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let text = decode_int_text(&raw);
+        let raw_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let stem = if raw_stem.len() >= 7 && raw_stem[..7].eq_ignore_ascii_case("patched") {
+            &raw_stem[7..]
+        } else {
+            raw_stem
+        };
+        let mut section: Option<String> = None;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') && line.ends_with(']') && line.len() >= 2 {
+                section = Some(line[1..line.len() - 1].to_string());
+            } else if let Some(sec) = section.as_deref()
+                && !line.starts_with(';')
+                && let Some((key, val)) = line.split_once('=')
+            {
+                let full_key = format!("{stem}.{sec}.{}", key.trim()).to_ascii_lowercase();
+                let cleaned = val.trim().trim_matches('"').to_string();
+                table.insert(full_key, cleaned);
+            }
+        }
+    }
+    Ok(table)
+}
+
+fn decode_int_text(raw: &[u8]) -> String {
+    if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        let units: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        let units: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        decode_latin1(raw)
+    }
+}
+
+/// Replaces `$File.Section.Key` tokens in `raw` UTF-8 bytes using `table`.
+fn translate_tokens(
+    raw: &[u8],
+    table: &BTreeMap<String, String>,
+    counts: &mut LocalizationCounts,
+) -> Vec<u8> {
+    if !raw.contains(&b'$') {
+        return raw.to_vec();
+    }
+    let text = String::from_utf8_lossy(raw);
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$'
+            && let Some(end) = match_token_end(bytes, i + 1)
+        {
+            let key = text[i + 1..end].to_ascii_lowercase();
+            if let Some(value) = table.get(&key) {
+                counts.translated += 1;
+                out.push_str(value);
+            } else {
+                counts.untranslated += 1;
+                out.push_str(&text[i..end]);
+            }
+            i = end;
+            continue;
+        }
+        // Advance one UTF-8 char.
+        let ch = text[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out.into_bytes()
+}
+
+/// If `bytes[start..]` begins with `[A-Za-z0-9_]+\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+`, returns the end
+/// index of the 3-segment token.
+fn match_token_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    for seg in 0..3 {
+        let seg_start = pos;
+        while pos < bytes.len() && is_word_byte(bytes[pos]) {
+            pos += 1;
+        }
+        if pos == seg_start {
+            return None;
+        }
+        if seg < 2 {
+            if pos >= bytes.len() || bytes[pos] != b'.' {
+                return None;
+            }
+            pos += 1;
+        }
+    }
+    Some(pos)
+}
+
+fn count_tokens_in_bytes(data: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < data.len() {
+        if data[i] == b'$'
+            && let Some(end) = match_token_end(data, i + 1)
+        {
+            count += 1;
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    count
+}
+
+/// Replaces `$File.Section.Key` tokens in a `DefineEditText` (tag 37) initial text string.
+fn localize_edit_text(
+    body: &[u8],
+    table: &BTreeMap<String, String>,
+    counts: &mut LocalizationCounts,
+) -> Vec<u8> {
+    if table.is_empty() || body.len() < 4 || body.last() != Some(&0) {
+        return body.to_vec();
+    }
+    let rect_bits = usize::from(body[2] >> 3);
+    let flags_at = 2 + (5 + 4 * rect_bits).div_ceil(8);
+    if flags_at >= body.len() || (body[flags_at] & 0x80) == 0 {
+        return body.to_vec();
+    }
+    let Some(prev_nul) = body[..body.len() - 1].iter().rposition(|&b| b == 0) else {
+        return body.to_vec();
+    };
+    let start = prev_nul + 1;
+    let translated = translate_tokens(&body[start..body.len() - 1], table, counts);
+    let mut out = Vec::with_capacity(start + translated.len() + 1);
+    out.extend_from_slice(&body[..start]);
+    out.extend_from_slice(&translated);
+    out.push(0);
+    out
+}
+
+/// Translates `$File.Section.Key` strings in AVM1 `ConstantPool` (`0x88`) and `Push` (`0x96`)
+/// payloads, re-measuring branch/function/`With`/`Try` distances (`tools/gfx_to_swf.py:localize_actions`).
+fn localize_actions(
+    code: &[u8],
+    table: &BTreeMap<String, String>,
+    counts: &mut LocalizationCounts,
+) -> Vec<u8> {
+    if table.is_empty() || !code.contains(&b'$') {
+        return code.to_vec();
+    }
+
+    let mut records: Vec<(usize, u8, Option<&[u8]>)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < code.len() && code[pos] != 0 {
+        let op = code[pos];
+        if op >= 0x80 {
+            if pos + 3 > code.len() {
+                counts.script_skipped += count_tokens_in_bytes(code);
+                return code.to_vec();
+            }
+            let size = usize::from(u16::from_le_bytes([code[pos + 1], code[pos + 2]]));
+            let end = pos + 3 + size;
+            if end > code.len() {
+                counts.script_skipped += count_tokens_in_bytes(code);
+                return code.to_vec();
+            }
+            records.push((pos, op, Some(&code[pos + 3..end])));
+            pos = end;
+        } else {
+            records.push((pos, op, None));
+            pos += 1;
+        }
+    }
+    let tail = pos;
+
+    let mut local = LocalizationCounts::default();
+    let mut payloads: Vec<Option<Vec<u8>>> = Vec::with_capacity(records.len());
+    for &(_, op, data) in &records {
+        match (op, data) {
+            (0x88 | 0x96, Some(bytes)) => {
+                let Some(updated) = translate_action_strings(op, bytes, table, &mut local) else {
+                    counts.script_skipped += count_tokens_in_bytes(code);
+                    return code.to_vec();
+                };
+                if updated.len() > usize::from(u16::MAX) {
+                    counts.script_skipped += count_tokens_in_bytes(code);
+                    return code.to_vec();
+                }
+                payloads.push(Some(updated));
+            }
+            (_, Some(bytes)) => payloads.push(Some(bytes.to_vec())),
+            (_, None) => payloads.push(None),
+        }
+    }
+
+    if local.translated == 0 && local.untranslated == 0 {
+        return code.to_vec();
+    }
+
+    let mut moved: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut new_pos = 0usize;
+    for (&(old, _, _), data) in records.iter().zip(&payloads) {
+        moved.insert(old, new_pos);
+        new_pos += match data {
+            None => 1,
+            Some(b) => 3 + b.len(),
+        };
+    }
+    moved.insert(tail, new_pos);
+
+    let distance = |old_to: usize, new_from: usize| -> Option<isize> {
+        let &new_to = moved.get(&old_to)?;
+        Some(new_to as isize - new_from as isize)
+    };
+
+    for i in 0..records.len() {
+        let (old, op, orig) = records[i];
+        let Some(orig_bytes) = orig else { continue };
+        let Some(new_bytes) = payloads[i].as_mut() else {
+            continue;
+        };
+        let old_end = old + 3 + orig_bytes.len();
+        let new_end = moved[&old] + 3 + new_bytes.len();
+        let ok = match op {
+            // Jump / If: s16 offset from action's end.
+            0x99 | 0x9D => {
+                if orig_bytes.len() < 2 {
+                    false
+                } else {
+                    let off = i16::from_le_bytes([orig_bytes[0], orig_bytes[1]]);
+                    let target = (old_end as isize).checked_add(isize::from(off));
+                    if let Some(t) = target
+                        && t >= 0
+                        && let Some(delta) = distance(t as usize, new_end)
+                        && let Ok(d16) = i16::try_from(delta)
+                    {
+                        new_bytes[0..2].copy_from_slice(&d16.to_le_bytes());
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            // DefineFunction / DefineFunction2 / With: trailing u16 body size.
+            0x9B | 0x8E | 0x94 => {
+                if new_bytes.len() < 2 {
+                    false
+                } else {
+                    let n = new_bytes.len();
+                    let size = usize::from(u16::from_le_bytes([new_bytes[n - 2], new_bytes[n - 1]]));
+                    if let Some(target) = old_end.checked_add(size)
+                        && let Some(delta) = distance(target, new_end)
+                        && let Ok(d16) = u16::try_from(delta)
+                    {
+                        new_bytes[n - 2..n].copy_from_slice(&d16.to_le_bytes());
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            // Try: three u16 block sizes at bytes 1..7.
+            0x8F => {
+                if new_bytes.len() < 7 {
+                    false
+                } else {
+                    let s0 = usize::from(u16::from_le_bytes([new_bytes[1], new_bytes[2]]));
+                    let s1 = usize::from(u16::from_le_bytes([new_bytes[3], new_bytes[4]]));
+                    let s2 = usize::from(u16::from_le_bytes([new_bytes[5], new_bytes[6]]));
+                    let b0 = old_end.checked_add(s0);
+                    let b1 = b0.and_then(|v| v.checked_add(s1));
+                    let b2 = b1.and_then(|v| v.checked_add(s2));
+                    if let (Some(b0), Some(b1), Some(b2)) = (b0, b1, b2)
+                        && let Some(&n1) = moved.get(&b0)
+                        && let Some(&n2) = moved.get(&b1)
+                        && let Some(d0) = distance(b0, new_end)
+                        && let Some(d1) = distance(b1, n1)
+                        && let Some(d2) = distance(b2, n2)
+                        && let (Ok(u0), Ok(u1), Ok(u2)) =
+                            (u16::try_from(d0), u16::try_from(d1), u16::try_from(d2))
+                    {
+                        new_bytes[1..3].copy_from_slice(&u0.to_le_bytes());
+                        new_bytes[3..5].copy_from_slice(&u1.to_le_bytes());
+                        new_bytes[5..7].copy_from_slice(&u2.to_le_bytes());
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            _ => true,
+        };
+        if !ok {
+            counts.script_skipped += count_tokens_in_bytes(code);
+            return code.to_vec();
+        }
+    }
+
+    counts.translated += local.translated;
+    counts.untranslated += local.untranslated;
+
+    let mut out = Vec::with_capacity(new_pos + (code.len() - tail));
+    for (&(_, op, _), data) in records.iter().zip(&payloads) {
+        out.push(op);
+        if let Some(bytes) = data {
+            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+    }
+    out.extend_from_slice(&code[tail..]);
+    out
+}
+
+fn translate_action_strings(
+    op: u8,
+    data: &[u8],
+    table: &BTreeMap<String, String>,
+    counts: &mut LocalizationCounts,
+) -> Option<Vec<u8>> {
+    if op == 0x88 {
+        if data.len() < 2 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(data.len());
+        out.extend_from_slice(&data[..2]);
+        let mut pos = 2usize;
+        while pos < data.len() {
+            let nul_rel = data[pos..].iter().position(|&b| b == 0)?;
+            let translated = translate_tokens(&data[pos..pos + nul_rel], table, counts);
+            out.extend_from_slice(&translated);
+            out.push(0);
+            pos += nul_rel + 1;
+        }
+        return Some(out);
+    }
+
+    // ActionPush (0x96)
+    let mut out = Vec::with_capacity(data.len());
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let kind = data[pos];
+        if kind == 0 {
+            let nul_rel = data[pos + 1..].iter().position(|&b| b == 0)?;
+            let translated = translate_tokens(&data[pos + 1..pos + 1 + nul_rel], table, counts);
+            out.push(0);
+            out.extend_from_slice(&translated);
+            out.push(0);
+            pos += 1 + nul_rel + 1;
+        } else {
+            let extra = match kind {
+                1 => 4, // float
+                2 => 0, // null
+                3 => 0, // undefined
+                4 => 1, // register
+                5 => 1, // boolean
+                6 => 8, // double
+                7 => 4, // integer
+                8 => 1, // constant8
+                9 => 2, // constant16
+                _ => return None,
+            };
+            let end = pos + 1 + extra;
+            if end > data.len() {
+                return None;
+            }
+            out.extend_from_slice(&data[pos..end]);
+            pos = end;
+        }
+    }
+    Some(out)
+}
+
+// ------------------------------------------------------------------------------------------------ 7. GFX/CFX -> FWS converter
+
+struct Converter<'a> {
+    options: &'a ConvertOptions<'a>,
+    aliases: BTreeMap<String, Vec<String>>,
+    atlases: BTreeMap<u16, RgbaImage>,
+    report: ConvertReport,
+}
+
+impl<'a> Converter<'a> {
+    fn new(options: &'a ConvertOptions<'a>, aliases: BTreeMap<String, Vec<String>>) -> Self {
+        Self {
+            options,
+            aliases,
+            atlases: BTreeMap::new(),
+            report: ConvertReport::default(),
+        }
+    }
+
+    fn load_texture(&self, file_name: &str, export_name: &str, width: u16, height: u16) -> (RgbaImage, bool) {
+        let stem = file_stem_lower(file_name);
+        let found = self.options.textures.get(&stem).or_else(|| {
+            if export_name.is_empty() {
+                None
+            } else {
+                self.options.textures.get(&export_name.to_ascii_lowercase())
+            }
+        });
+        match found {
+            Some(img) => (
+                img.crop(0, 0, u32::from(width.max(1)), u32::from(height.max(1))),
+                true,
+            ),
+            None => (
+                RgbaImage::transparent(u32::from(width.max(1)), u32::from(height.max(1))),
+                false,
+            ),
+        }
+    }
+
+    fn convert_import(&mut self, out: &mut Vec<u8>, code: u16, raw_body: &[u8]) -> Result<(), SwfMovieError> {
+        let body = normalize_import_url(raw_body);
+        let Some(libs) = self.options.font_libraries else {
+            write_tag(out, code, &body);
+            return Ok(());
+        };
+        let (url_opt, items) = parse_assets_tag(code, &body)?;
+        let url = url_opt.unwrap_or_default();
+        let lower = url.to_ascii_lowercase();
+        let base = lower.rsplit('/').next().unwrap_or(&lower);
+        let Some(fonts) = libs.get(&lower).or_else(|| libs.get(base)) else {
+            write_tag(out, code, &body);
+            return Ok(());
+        };
+        if items.is_empty() || items.iter().any(|(_, name)| !fonts.contains_key(name)) {
+            write_tag(out, code, &body);
+            return Ok(());
+        }
+
+        // Inline font-only import (avoids Ruffle stopping preload on nested library imports).
+        for &(character, ref name) in &items {
+            let font_body = &fonts[name];
+            if font_body.len() < 2 {
+                continue;
+            }
+            let mut rebound = Vec::with_capacity(font_body.len());
+            rebound.extend_from_slice(&character.to_le_bytes());
+            rebound.extend_from_slice(&font_body[2..]);
+            write_tag(out, TAG_DEFINE_FONT3, &rebound);
+            self.report.inlined_fonts.push(InlinedFontReport {
+                character_id: character,
+                name: name.clone(),
+                from_url: url.clone(),
+            });
+        }
+        let export_refs: Vec<(u16, &str)> = items.iter().map(|(id, n)| (*id, n.as_str())).collect();
+        write_tag(out, TAG_EXPORT_ASSETS, &encode_export_assets(&export_refs));
+        Ok(())
+    }
+
+    fn convert_tags(&mut self, tags: &[(u16, &[u8])]) -> Result<Vec<u8>, SwfMovieError> {
+        let mut out = Vec::new();
+        for &(code, body) in tags {
+            match code {
+                TAG_EXTERNAL_IMAGE2 => {
+                    let info = parse_external_image2(body)?;
+                    if body[2..4] == ATLAS_MARKER {
+                        let atlas_index = u16::from_le_bytes([body[0], body[1]]);
+                        let (image, found) = self.load_texture(
+                            &info.file_name,
+                            &info.export_name,
+                            info.width,
+                            info.height,
+                        );
+                        self.atlases.insert(atlas_index, image);
+                        self.report.external_images.push(ExternalImageReport {
+                            character_id: info.character_id,
+                            is_atlas: true,
+                            atlas_index: Some(atlas_index),
+                            width: info.width,
+                            height: info.height,
+                            export_name: info.export_name,
+                            file_name: info.file_name,
+                            found,
+                        });
+                    } else {
+                        let (image, found) = self.load_texture(
+                            &info.file_name,
+                            &info.export_name,
+                            info.width,
+                            info.height,
+                        );
+                        let character = (info.character_id & 0xFFFF) as u16;
+                        let lossless = encode_bits_lossless2(character, &image);
+                        write_tag(&mut out, TAG_BITS_LOSSLESS2, &lossless);
+                        self.report.external_images.push(ExternalImageReport {
+                            character_id: info.character_id,
+                            is_atlas: false,
+                            atlas_index: None,
+                            width: info.width,
+                            height: info.height,
+                            export_name: info.export_name,
+                            file_name: info.file_name,
+                            found,
+                        });
+                    }
+                }
+                TAG_SUB_IMAGE => {
+                    if body.len() < 12 {
+                        return Err(SwfMovieError::MalformedTag {
+                            tag_code: TAG_SUB_IMAGE,
+                            reason: format!(
+                                "DefineSubImage body too short ({} bytes, need 12)",
+                                body.len()
+                            ),
+                        });
+                    }
+                    let character = u16::from_le_bytes([body[0], body[1]]);
+                    let atlas_index = u16::from_le_bytes([body[2], body[3]]);
+                    let x1 = u16::from_le_bytes([body[4], body[5]]);
+                    let y1 = u16::from_le_bytes([body[6], body[7]]);
+                    let x2 = u16::from_le_bytes([body[8], body[9]]);
+                    let y2 = u16::from_le_bytes([body[10], body[11]]);
+                    if x2 <= x1 || y2 <= y1 {
+                        return Err(SwfMovieError::InvalidSubImageRect {
+                            character,
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                        });
+                    }
+                    let atlas = self.atlases.get(&atlas_index).ok_or(
+                        SwfMovieError::UnknownAtlas {
+                            character,
+                            atlas: atlas_index,
+                        },
+                    )?;
+                    let cropped = atlas.crop(
+                        u32::from(x1),
+                        u32::from(y1),
+                        u32::from(x2),
+                        u32::from(y2),
+                    );
+                    let lossless = encode_bits_lossless2(character, &cropped);
+                    write_tag(&mut out, TAG_BITS_LOSSLESS2, &lossless);
+                    self.report.sub_images += 1;
+                }
+                TAG_DEFINE_SPRITE => {
+                    if body.len() < 4 {
+                        return Err(SwfMovieError::MalformedTag {
+                            tag_code: TAG_DEFINE_SPRITE,
+                            reason: "DefineSprite body shorter than 4 bytes".to_string(),
+                        });
+                    }
+                    let inner_tags = read_tags(body, 4, body.len())?;
+                    let inner_bytes = self.convert_tags(&inner_tags)?;
+                    let mut sprite = Vec::with_capacity(4 + inner_bytes.len());
+                    sprite.extend_from_slice(&body[..4]);
+                    sprite.extend_from_slice(&inner_bytes);
+                    write_tag(&mut out, TAG_DEFINE_SPRITE, &sprite);
+                }
+                TAG_COMPACTED_FONT => {
+                    let font = decode_compacted_font(body)?;
+                    let font3 = encode_define_font3(&font);
+                    write_tag(&mut out, TAG_DEFINE_FONT3, &font3);
+                    let exported_aliases = self
+                        .aliases
+                        .get(&font.name)
+                        .cloned()
+                        .unwrap_or_default();
+                    if !exported_aliases.is_empty() {
+                        let items: Vec<(u16, &str)> = exported_aliases
+                            .iter()
+                            .map(|a| (font.id, a.as_str()))
+                            .collect();
+                        write_tag(&mut out, TAG_EXPORT_ASSETS, &encode_export_assets(&items));
+                    }
+                    self.report.fonts.push(ConvertedFontReport {
+                        font_id: font.id,
+                        name: font.name,
+                        glyph_count: font.glyphs.len(),
+                        skipped_glyphs: font.skipped,
+                        exported_aliases,
+                    });
+                }
+                TAG_EDIT_TEXT => {
+                    if let Some(table) = self.options.localization {
+                        let localized =
+                            localize_edit_text(body, table, &mut self.report.localization);
+                        write_tag(&mut out, code, &localized);
+                    } else {
+                        write_tag(&mut out, code, body);
+                    }
+                }
+                TAG_DO_ACTION => {
+                    if let Some(table) = self.options.localization {
+                        let localized =
+                            localize_actions(body, table, &mut self.report.localization);
+                        write_tag(&mut out, code, &localized);
+                    } else {
+                        write_tag(&mut out, code, body);
+                    }
+                }
+                TAG_DO_INIT_ACTION => {
+                    if let Some(table) = self.options.localization
+                        && body.len() >= 2
+                    {
+                        let localized =
+                            localize_actions(&body[2..], table, &mut self.report.localization);
+                        let mut combined = Vec::with_capacity(2 + localized.len());
+                        combined.extend_from_slice(&body[..2]);
+                        combined.extend_from_slice(&localized);
+                        write_tag(&mut out, code, &combined);
+                    } else {
+                        write_tag(&mut out, code, body);
+                    }
+                }
+                TAG_IMPORT_ASSETS | TAG_IMPORT_ASSETS2 => {
+                    self.convert_import(&mut out, code, body)?;
+                }
+                c if c >= 1000 => {
+                    *self.report.dropped_scaleform_tags.entry(c).or_insert(0) += 1;
+                }
+                _ => {
+                    write_tag(&mut out, code, body);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Converts a raw Scaleform (`CFX`/`GFX`) or Flash (`CWS`/`FWS`) movie into standard uncompressed
+/// `FWS` bytes ready for Ruffle, rewriting Scaleform compacted fonts, external images, sub-images,
+/// font-only imports, and `$File.Section.Key` localization tokens.
+pub fn convert_gfx_to_swf(
+    raw: &[u8],
+    options: &ConvertOptions<'_>,
+) -> Result<ConvertedSwf, SwfMovieError> {
+    let (version, body, header_end) = unpack_movie_body(raw)?;
+    let tags = read_tags(&body, header_end, body.len())?;
+    let aliases = detect_font_aliases(&tags);
+
+    let mut converter = Converter::new(options, aliases);
+    let converted_tags = converter.convert_tags(&tags)?;
+
+    let total_len = 8usize
+        .checked_add(header_end)
+        .and_then(|n| n.checked_add(converted_tags.len()))
+        .ok_or_else(|| SwfMovieError::InvalidHeader("converted SWF length overflow".to_string()))?;
+    let total_u32 = u32::try_from(total_len).map_err(|_| {
+        SwfMovieError::InvalidHeader(format!("converted SWF too large ({total_len} bytes)"))
+    })?;
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(b"FWS");
+    out.push(version);
+    out.extend_from_slice(&total_u32.to_le_bytes());
+    out.extend_from_slice(&body[..header_end]);
+    out.extend_from_slice(&converted_tags);
+
+    converter.report.swf_version = version;
+    converter.report.output_bytes = total_len;
+    Ok(ConvertedSwf {
+        bytes: out,
+        report: converter.report,
+    })
+}
+
+/// Convenience helper: finds `export_path` in `package`, extracts its `RawData` and decoded
+/// `Texture2D` exports, and converts it to standard uncompressed `FWS` bytes.
+pub fn convert_package_movie(
+    package: &Package,
+    export_path: &str,
+    tfc_root: &Path,
+    localization: Option<&BTreeMap<String, String>>,
+    font_libraries: Option<&BTreeMap<String, BTreeMap<String, Vec<u8>>>>,
+) -> Result<ConvertedSwf, SwfMovieError> {
+    let idx = find_swf_movie(package, export_path)?.ok_or_else(|| SwfMovieError::MovieNotFound {
+        movie_path: export_path.to_string(),
+        package: package.name.clone(),
+    })?;
+    let movie = extract_swf_movie(package, idx)?;
+    let textures = extract_swf_movie_textures(package, &movie, tfc_root)?;
+    let opts = ConvertOptions {
+        textures: &textures,
+        localization,
+        font_libraries,
+    };
+    convert_gfx_to_swf(&movie.raw_data, &opts)
+}
+
+// ------------------------------------------------------------------------------------------------ 8. High-level HUD bundle loader
+
+/// Loads and converts all 5 real Borderlands 2 HUD Flash movies directly from the player's
+/// installed `CookedPCConsole` packages (`Startup.upk` and `WillowGame.upk`) in memory:
+///
+/// 1. `UI_FontsEn.FontsEn` -> `gfxfontlib.swf`
+/// 2. `SharedWillowComponents.SharedWillowComponents` -> `SharedWillowComponents/SharedWillowComponents.swf` (fonts inlined)
+/// 3. `SharedComponents.ConsoleComponents` -> `SharedComponents/ConsoleComponents.swf` (fonts inlined)
+/// 4. `UI_HUD.HUD` -> `UI_HUD/HUD.swf` (fonts inlined + `.int` localization)
+/// 5. `UI_HUD_AAIcons.AA-Siren` -> `UI_HUD_AAIcons/AA-Siren.swf` (with `AA-Siren_I1` texture)
+///
+/// If `loc_dir` is `Some(path)`, loads `.int` localization files from `path`. If `loc_dir` is
+/// `None`, attempts to resolve `<install>/WillowGame/Localization/INT` relative to `cooked` and
+/// proceeds without localization if absent.
+pub fn convert_hud_bundle(
+    cooked: &Path,
+    loc_dir: Option<&Path>,
+) -> Result<HudSwfBundle, SwfMovieError> {
+    let startup_path = install::resolve_or_join(cooked, "Startup.upk")?;
+    let willow_path = install::resolve_or_join(cooked, "WillowGame.upk")?;
+    let startup = Package::load(&startup_path)?;
+    let willow = Package::load(&willow_path)?;
+
+    let localization = match loc_dir {
+        Some(dir) => load_localization(dir)?,
+        None => {
+            if let Some(parent) = cooked.parent()
+                && let Some(auto_int) = install::resolve(parent, "Localization/INT")?
+                && auto_int.is_dir()
+            {
+                load_localization(&auto_int)?
+            } else {
+                BTreeMap::new()
+            }
+        }
+    };
+    let loc_opt = (!localization.is_empty()).then_some(&localization);
+
+    // 1. Font library (`UI_FontsEn.FontsEn` in `Startup.upk`)
+    let fonts_swf = convert_package_movie(&startup, "UI_FontsEn.FontsEn", cooked, None, None)?;
+    let exported_fonts = extract_exported_fonts(&fonts_swf.bytes)?;
+    let mut font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+    font_libs.insert(FONT_LIBRARY_NAME.to_string(), exported_fonts);
+
+    // 2. SharedWillowComponents (`WillowGame.upk`), fonts inlined
+    let shared_willow = convert_package_movie(
+        &willow,
+        "SharedWillowComponents.SharedWillowComponents",
+        cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+
+    // 3. ConsoleComponents (`WillowGame.upk`), fonts inlined
+    let console_components = convert_package_movie(
+        &willow,
+        "SharedComponents.ConsoleComponents",
+        cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+
+    // 4. Main HUD (`UI_HUD.HUD` in `Startup.upk`), fonts inlined + localized
+    let hud = convert_package_movie(
+        &startup,
+        "UI_HUD.HUD",
+        cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+
+    // 5. Siren Action Skill icon (`UI_HUD_AAIcons.AA-Siren` in `Startup.upk`)
+    let aa_siren = convert_package_movie(
+        &startup,
+        "UI_HUD_AAIcons.AA-Siren",
+        cooked,
+        None,
+        Some(&font_libs),
+    )?;
+
+    let mut virtual_assets = BTreeMap::new();
+    virtual_assets.insert(FONT_LIBRARY_NAME.to_string(), fonts_swf.bytes.clone());
+    virtual_assets.insert(
+        format!("UI_HUD/{FONT_LIBRARY_NAME}"),
+        fonts_swf.bytes.clone(),
+    );
+    virtual_assets.insert(
+        format!("SharedWillowComponents/{FONT_LIBRARY_NAME}"),
+        fonts_swf.bytes.clone(),
+    );
+    virtual_assets.insert(
+        format!("SharedComponents/{FONT_LIBRARY_NAME}"),
+        fonts_swf.bytes,
+    );
+    virtual_assets.insert(
+        "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+        shared_willow.bytes,
+    );
+    virtual_assets.insert(
+        "SharedComponents/ConsoleComponents.swf".to_string(),
+        console_components.bytes,
+    );
+    virtual_assets.insert("UI_HUD/HUD.swf".to_string(), hud.bytes.clone());
+    virtual_assets.insert(
+        "UI_HUD_AAIcons/AA-Siren.swf".to_string(),
+        aa_siren.bytes.clone(),
+    );
+    virtual_assets.insert("/ package/UI_HUD_AAIcons/AA-Siren".to_string(), aa_siren.bytes);
+
+    let reports = vec![
+        MovieConvertSummary {
+            virtual_path: FONT_LIBRARY_NAME.to_string(),
+            export_path: "UI_FontsEn.FontsEn".to_string(),
+            source_package: "Startup.upk".to_string(),
+            report: fonts_swf.report,
+        },
+        MovieConvertSummary {
+            virtual_path: "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+            export_path: "SharedWillowComponents.SharedWillowComponents".to_string(),
+            source_package: "WillowGame.upk".to_string(),
+            report: shared_willow.report,
+        },
+        MovieConvertSummary {
+            virtual_path: "SharedComponents/ConsoleComponents.swf".to_string(),
+            export_path: "SharedComponents.ConsoleComponents".to_string(),
+            source_package: "WillowGame.upk".to_string(),
+            report: console_components.report,
+        },
+        MovieConvertSummary {
+            virtual_path: "UI_HUD/HUD.swf".to_string(),
+            export_path: "UI_HUD.HUD".to_string(),
+            source_package: "Startup.upk".to_string(),
+            report: hud.report,
+        },
+        MovieConvertSummary {
+            virtual_path: "UI_HUD_AAIcons/AA-Siren.swf".to_string(),
+            export_path: "UI_HUD_AAIcons.AA-Siren".to_string(),
+            source_package: "Startup.upk".to_string(),
+            report: aa_siren.report,
+        },
+    ];
+
+    Ok(HudSwfBundle {
+        hud_swf: hud.bytes,
+        virtual_assets,
+        reports,
+    })
+}
+
+#[cfg(test)]
+mod tests;
