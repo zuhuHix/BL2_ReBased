@@ -10,11 +10,14 @@
 //! ## Verification status
 //! - `AKPK` header/table tiling, `BKHD`/`DIDX`/`DATA`/`HIRC`/`STID` chunk layouts, and 32-bit FNV-1 hashing of
 //!   lower-cased event and bank names match the census oracles on the installed game (`SLICE_AUDIO_CHAIN.md`).
-//! - Container child extraction scans for `[u32 count][u32 id; count]` runs matching known audio-node IDs in the
-//!   same bank rather than decoding every variable-length Wwise bank-v62 node parameter block (**UNVERIFIED** as
-//!   the engine's exact selection/routing rule; random/switch/layer selection rules remain **UNVERIFIED**).
+//! - Wwise bank-v62 `SwitchCntr` (`0x06`) `NodeBaseParams` + `eGroupType`/`ulGroupID`/`ulDefaultSwitch`/
+//!   `bIsContinuousValidation`/`Children`/`SwitchList`/`SwitchParams` layout matches 995/995 `SwitchCntr` objects
+//!   across all 100 base-game BL2 banks with zero trailing bytes (`2026-12-08-19-accurate-wwise-switch-and-weapon-audio-attribution.md`).
+//! - Other container types (`RanSeqCntr`, `ActorMixer`, `LayerCntr`) and unparsed/synthetic `SwitchCntr` objects
+//!   still use the `[u32 count][u32 id; count]` child-list heuristic (**UNVERIFIED** as the engine's exact random/
+//!   layer selection rule).
 //! - Action type `0x0403` is treated as Play (the action type seen on play actions in BL2's install; **UNVERIFIED**
-//!   name).
+//!   name). Non-Play actions (e.g. `0x0103` Stop, `0x1204` SetState) are ignored during playback resolution.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -42,6 +45,56 @@ pub const HIRC_LAYER_CNTR: u8 = 0x09;
 
 /// Action type value observed on Play actions in BL2 bank version 62 (UNVERIFIED name).
 pub const HIRC_ACTION_PLAY: u16 = 0x0403;
+
+/// Verified BL2 Wwise switch group ID: `fnv1_32("FirstOrThirdPerson")`.
+pub const SWITCH_GROUP_FIRST_OR_THIRD_PERSON: u32 = 0x336a_82e2;
+/// Verified BL2 Wwise switch ID: `fnv1_32("FirstPerson")`.
+pub const SWITCH_FIRST_PERSON: u32 = 0x47c7_8432;
+/// Verified BL2 Wwise switch ID: `fnv1_32("ThirdPerson")`.
+pub const SWITCH_THIRD_PERSON: u32 = 0xa4b0_480f;
+
+/// Verified BL2 Wwise surface switch group ID: `fnv1_32("Ground_Textures")`.
+pub const SWITCH_GROUP_GROUND_TEXTURES: u32 = 0x2114_eb9f;
+/// Verified BL2 surface switch IDs under `Ground_Textures` (all 14 non-empty footstep branches).
+pub const SWITCH_PM_CONCRETE: u32 = 0x5ca8_4ed2;
+pub const SWITCH_PM_METAL_SOLID: u32 = 0x77e1_9110;
+pub const SWITCH_PM_ROCK: u32 = 0x3ae7_4c64;
+pub const SWITCH_PM_CARAPACE: u32 = 0x78bb_4a2d;
+pub const SWITCH_PM_GRAVEL: u32 = 0x3bca_d936;
+pub const SWITCH_PM_DIRT: u32 = 0x69b2_bc78;
+pub const SWITCH_PM_GRASS: u32 = 0x2d65_85a7;
+pub const SWITCH_PM_MUD: u32 = 0x7465_1f7b;
+pub const SWITCH_PM_WOOD: u32 = 0xfdc3_7ae0;
+pub const SWITCH_PM_GLASS: u32 = 0x0d58_57f1;
+pub const SWITCH_PM_WATER: u32 = 0x845e_88c8;
+pub const SWITCH_PM_SNOW: u32 = 0xb20c_f04e;
+pub const SWITCH_PM_ICE: u32 = 0x9a6e_5528;
+pub const SWITCH_PM_SAND: u32 = 0xd31e_6d29;
+
+/// Returns a human-readable label for known BL2 Wwise switch and switch-group IDs.
+pub fn known_switch_name(id: u32) -> Option<&'static str> {
+    match id {
+        SWITCH_GROUP_FIRST_OR_THIRD_PERSON => Some("FirstOrThirdPerson"),
+        SWITCH_FIRST_PERSON => Some("FirstPerson"),
+        SWITCH_THIRD_PERSON => Some("ThirdPerson"),
+        SWITCH_GROUP_GROUND_TEXTURES => Some("Ground_Textures"),
+        SWITCH_PM_CONCRETE => Some("PM_Concrete"),
+        SWITCH_PM_METAL_SOLID => Some("PM_Metal_Solid"),
+        SWITCH_PM_ROCK => Some("PM_Rock"),
+        SWITCH_PM_CARAPACE => Some("PM_Carapace"),
+        SWITCH_PM_GRAVEL => Some("PM_Gravel"),
+        SWITCH_PM_DIRT => Some("PM_Dirt"),
+        SWITCH_PM_GRASS => Some("PM_Grass"),
+        SWITCH_PM_MUD => Some("PM_Mud"),
+        SWITCH_PM_WOOD => Some("PM_Wood"),
+        SWITCH_PM_GLASS => Some("PM_Glass"),
+        SWITCH_PM_WATER => Some("PM_Water"),
+        SWITCH_PM_SNOW => Some("PM_Snow"),
+        SWITCH_PM_ICE => Some("PM_Ice"),
+        SWITCH_PM_SAND => Some("PM_Sand"),
+        _ => None,
+    }
+}
 
 /// Wwise plugin ID observed on media-less generator sounds in BL2 (UNVERIFIED).
 pub const WWISE_PLUGIN_GENERATOR: u32 = 0x0065_0002;
@@ -403,12 +456,87 @@ pub struct HircEvent {
     pub action_ids: Vec<u32>,
 }
 
+/// One switch branch (`ulSwitchID` -> child node IDs) inside a parsed Wwise bank v62 `SwitchCntr` (`0x06`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchBranch {
+    pub switch_id: u32,
+    pub node_ids: Vec<u32>,
+}
+
+/// Decoded Wwise bank v62 `SwitchCntr` (`0x06`) routing header and switch table.
+///
+/// Verified against 995/995 `SwitchCntr` objects across all 100 base-game Borderlands 2 sound banks
+/// (`Audio_Banks.pck` and `English(US)/Audio_Banks.pck`) with exact end-of-body agreement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HircSwitchContainer {
+    pub id: u32,
+    /// `0` = Switch group, `1` = State group (stored as `u32` in Wwise bank version 62).
+    pub group_type: u32,
+    /// FNV-1 32-bit hash of the switch/state group name (e.g. `FirstOrThirdPerson`, `Ground_Textures`).
+    pub group_id: u32,
+    /// Default switch ID selected when no caller-supplied preferred switch matches.
+    pub default_switch: u32,
+    pub is_continuous_validation: bool,
+    pub children: Vec<u32>,
+    pub switch_list: Vec<SwitchBranch>,
+}
+
+impl HircSwitchContainer {
+    /// Selects the child node IDs for `preferred_switches` (in priority order):
+    /// 1. First switch ID in `preferred_switches` that appears in `switch_list` with non-empty `node_ids`.
+    /// 2. Otherwise `default_switch` if it appears in `switch_list` with non-empty `node_ids`.
+    /// 3. Otherwise falls back to all `children` (only when `switch_list` had no matching non-empty branch).
+    ///
+    /// Returns `(selected_node_ids, matched_switch_id)`.
+    pub fn select_children(&self, preferred_switches: &[u32]) -> (&[u32], Option<u32>) {
+        for &pref in preferred_switches {
+            if let Some(branch) = self
+                .switch_list
+                .iter()
+                .find(|b| b.switch_id == pref && !b.node_ids.is_empty())
+            {
+                return (&branch.node_ids, Some(pref));
+            }
+        }
+        if self.default_switch != 0
+            && let Some(branch) = self
+                .switch_list
+                .iter()
+                .find(|b| b.switch_id == self.default_switch && !b.node_ids.is_empty())
+        {
+            return (&branch.node_ids, Some(self.default_switch));
+        }
+        (&self.children, None)
+    }
+}
+
+/// Record of one `SwitchCntr` branch choice made while resolving an event (for diagnostics and audit tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatchedSwitchTrace {
+    pub container_id: u32,
+    pub group_id: u32,
+    pub matched_switch: Option<u32>,
+    pub branch_count: usize,
+}
+
+/// Diagnostic trace returned by [`WwiseAudioStore::resolve_event_trace_with_switches`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventResolutionTrace {
+    pub bank_id: u32,
+    pub bank_name: Option<String>,
+    pub play_action_count: usize,
+    pub ignored_action_count: usize,
+    pub matched_switches: Vec<MatchedSwitchTrace>,
+    pub action_layers: Vec<Vec<WwiseSourceRef>>,
+    pub sources: Vec<WwiseSourceRef>,
+}
+
 /// HIRC container object (`RanSeqCntr` `0x05`, `SwitchCntr` `0x06`, `ActorMixer` `0x07`, `LayerCntr` `0x09`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HircContainer {
     pub id: u32,
     pub kind: u8,
-    /// Raw HIRC body (starting with `id: u32`) kept for child-list extraction without full v62 parameter parsing.
+    /// Raw HIRC body (starting with `id: u32`) kept for child-list extraction on containers without full v62 decoding.
     body: Vec<u8>,
 }
 
@@ -428,6 +556,8 @@ pub struct WwiseBank {
     pub actions: DetMap<u32, HircAction>,
     pub sounds: DetMap<u32, HircSound>,
     pub containers: DetMap<u32, HircContainer>,
+    /// Fully parsed Wwise bank v62 `SwitchCntr` (`0x06`) objects keyed by container ID.
+    pub switch_containers: DetMap<u32, HircSwitchContainer>,
     /// All HIRC audio-node IDs (`Sound` + container types) in this bank, used by container child extraction.
     audio_node_ids: DetSet<u32>,
     /// Total HIRC objects parsed (including Settings, Bus, etc.).
@@ -470,6 +600,7 @@ impl WwiseBank {
         let mut actions = DetMap::default();
         let mut sounds = DetMap::default();
         let mut containers = DetMap::default();
+        let mut switch_containers = DetMap::default();
         let mut audio_node_ids = DetSet::default();
         let mut hirc_object_count = 0usize;
 
@@ -552,6 +683,7 @@ impl WwiseBank {
                         &mut actions,
                         &mut sounds,
                         &mut containers,
+                        &mut switch_containers,
                         &mut audio_node_ids,
                     )?;
                 }
@@ -614,6 +746,7 @@ impl WwiseBank {
             actions,
             sounds,
             containers,
+            switch_containers,
             audio_node_ids,
             hirc_object_count,
         })
@@ -645,21 +778,47 @@ impl WwiseBank {
 
     /// Extracts child audio-node IDs for a HIRC container (`RanSeqCntr`, `SwitchCntr`, `ActorMixer`, `LayerCntr`).
     ///
-    /// UNVERIFIED heuristic matching `tools/audio_census.py`: locates the longest `[u32 count][u32 id; count]`
-    /// run inside the container body whose IDs all exist in this bank's audio-node set (excluding self).
+    /// For parsed Wwise bank v62 `SwitchCntr` objects, returns the parsed `Children` list directly; otherwise
+    /// falls back to the `[u32 count][u32 id; count]` heuristic matching `tools/audio_census.py` (**UNVERIFIED**).
     pub fn container_children(&self, container_id: u32) -> Vec<u32> {
+        if let Some(sw) = self.switch_containers.get(&container_id) {
+            return sw.children.clone();
+        }
         let Some(container) = self.containers.get(&container_id) else {
             return Vec::new();
         };
         extract_container_children(&container.body, container.id, &self.audio_node_ids)
     }
 
-    /// Walks an Event ID inside this bank: Event -> Play Actions -> Sound / Containers -> leaf [`HircSound`]s.
+    /// Walks an Event ID inside this bank with default `[SWITCH_FIRST_PERSON]` switch priority:
+    /// Event -> Play Actions (`0x0403` only) -> Sound / Containers -> leaf [`HircSound`]s.
     pub fn resolve_event_sounds(&self, event_id: u32) -> Vec<HircSound> {
+        self.resolve_event_sounds_with_switches(event_id, &[SWITCH_FIRST_PERSON])
+    }
+
+    /// Walks an Event ID inside this bank, filtering `SwitchCntr` (`0x06`) branches using `preferred_switches`
+    /// (in priority order, falling back to `ulDefaultSwitch`, then all children if unparsed/empty) and following
+    /// ONLY `HIRC_ACTION_PLAY` (`0x0403`) actions.
+    pub fn resolve_event_sounds_with_switches(&self, event_id: u32, preferred_switches: &[u32]) -> Vec<HircSound> {
+        let mut out = Vec::new();
+        for layer in self.resolve_event_action_sound_layers(event_id, preferred_switches, None) {
+            out.extend(layer);
+        }
+        out
+    }
+
+    /// Walks an Event ID inside this bank and returns one leaf-sound `Vec<HircSound>` per `HIRC_ACTION_PLAY`
+    /// (`0x0403`) action, optionally recording `SwitchCntr` decisions in `switch_trace`.
+    pub fn resolve_event_action_sound_layers(
+        &self,
+        event_id: u32,
+        preferred_switches: &[u32],
+        mut switch_trace: Option<&mut Vec<MatchedSwitchTrace>>,
+    ) -> Vec<Vec<HircSound>> {
         let Some(event) = self.events.get(&event_id) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
+        let mut layers = Vec::new();
         for &action_id in &event.action_ids {
             let Some(action) = self.actions.get(&action_id) else {
                 continue;
@@ -668,17 +827,30 @@ impl WwiseBank {
                 continue;
             }
             let mut visited = DetSet::default();
-            self.collect_leaf_sounds(action.target_id, 0, &mut visited, &mut out);
+            let mut layer = Vec::new();
+            self.collect_leaf_sounds(
+                action.target_id,
+                0,
+                preferred_switches,
+                &mut visited,
+                &mut layer,
+                switch_trace.as_deref_mut(),
+            );
+            if !layer.is_empty() {
+                layers.push(layer);
+            }
         }
-        out
+        layers
     }
 
     fn collect_leaf_sounds(
         &self,
         node_id: u32,
         depth: usize,
+        preferred_switches: &[u32],
         visited: &mut DetSet<u32>,
         out: &mut Vec<HircSound>,
+        mut switch_trace: Option<&mut Vec<MatchedSwitchTrace>>,
     ) {
         if depth > MAX_HIRC_DEPTH || !visited.insert(node_id) {
             return;
@@ -687,10 +859,39 @@ impl WwiseBank {
             out.push(sound);
             return;
         }
+        if let Some(sw) = self.switch_containers.get(&node_id) {
+            let (selected, matched) = sw.select_children(preferred_switches);
+            if let Some(trace) = switch_trace.as_deref_mut() {
+                trace.push(MatchedSwitchTrace {
+                    container_id: sw.id,
+                    group_id: sw.group_id,
+                    matched_switch: matched,
+                    branch_count: sw.switch_list.len(),
+                });
+            }
+            for &child_id in selected {
+                self.collect_leaf_sounds(
+                    child_id,
+                    depth + 1,
+                    preferred_switches,
+                    visited,
+                    out,
+                    switch_trace.as_deref_mut(),
+                );
+            }
+            return;
+        }
         if let Some(container) = self.containers.get(&node_id) {
             let children = extract_container_children(&container.body, container.id, &self.audio_node_ids);
             for child_id in children {
-                self.collect_leaf_sounds(child_id, depth + 1, visited, out);
+                self.collect_leaf_sounds(
+                    child_id,
+                    depth + 1,
+                    preferred_switches,
+                    visited,
+                    out,
+                    switch_trace.as_deref_mut(),
+                );
             }
         }
     }
@@ -837,24 +1038,81 @@ impl WwiseAudioStore {
         self.bank(fnv1_32(bank_name))
     }
 
-    /// Resolves a Wwise event name (hashed with [`fnv1_32`]) to all distinct playable `.wem` sources across banks.
+    /// Resolves a Wwise event name (hashed with [`fnv1_32`]) to all distinct playable `.wem` sources across banks,
+    /// preferring [`SWITCH_FIRST_PERSON`] on `FirstOrThirdPerson` `SwitchCntr` containers.
     ///
     /// If the exact name is not found and begins with the UE3 `AkEvent` object-name prefix `"Ak_"`
     /// (case-insensitive; `SLICE_AUDIO_CHAIN.md` notes all 47 slice `AkEvent`s strip `Ak_` for their Wwise name),
     /// this falls back to resolving the suffix without `"Ak_"`.
     pub fn resolve_event_sources(&self, event_name: &str) -> Vec<WwiseSourceRef> {
-        let direct = self.resolve_event_by_id(fnv1_32(event_name));
+        self.resolve_event_sources_with_switches(event_name, &[SWITCH_FIRST_PERSON])
+    }
+
+    /// Resolves a Wwise event name with explicit Wwise switch priorities (`preferred_switches`), following ONLY
+    /// `HIRC_ACTION_PLAY` (`0x0403`) actions and selecting matching `SwitchCntr` (`0x06`) branches.
+    pub fn resolve_event_sources_with_switches(
+        &self,
+        event_name: &str,
+        preferred_switches: &[u32],
+    ) -> Vec<WwiseSourceRef> {
+        let direct = self.resolve_event_by_id_with_switches(fnv1_32(event_name), preferred_switches);
         if !direct.is_empty() {
             return direct;
         }
         if event_name.len() > 3 && event_name.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
-            return self.resolve_event_by_id(fnv1_32(&event_name[3..]));
+            return self.resolve_event_by_id_with_switches(fnv1_32(&event_name[3..]), preferred_switches);
         }
         Vec::new()
     }
 
-    /// Resolves a numeric Wwise event ID across all indexed banks to distinct playable `.wem` sources.
+    /// Resolves a Wwise event name into per-`HIRC_ACTION_PLAY` source layers using `preferred_switches`.
+    ///
+    /// Multi-action Wwise events (such as `Play_Fs_Walk`, whose Action 0 plays surface footsteps and Action 1 plays
+    /// simultaneous armor/cloth foley) return one `Vec<WwiseSourceRef>` per Play action from the first matching bank
+    /// with playable audio, allowing callers to trigger one variation per layer simultaneously.
+    pub fn resolve_event_action_layers_with_switches(
+        &self,
+        event_name: &str,
+        preferred_switches: &[u32],
+    ) -> Vec<Vec<WwiseSourceRef>> {
+        let direct = self.resolve_event_action_layers_by_id(fnv1_32(event_name), preferred_switches);
+        if !direct.is_empty() {
+            return direct;
+        }
+        if event_name.len() > 3 && event_name.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
+            return self.resolve_event_action_layers_by_id(fnv1_32(&event_name[3..]), preferred_switches);
+        }
+        Vec::new()
+    }
+
+    /// Resolves a Wwise event name and returns a detailed [`EventResolutionTrace`] (bank, action counts, matched
+    /// `SwitchCntr` branches, per-action layers, and distinct sources) from the winning bank.
+    pub fn resolve_event_trace_with_switches(
+        &self,
+        event_name: &str,
+        preferred_switches: &[u32],
+    ) -> Option<EventResolutionTrace> {
+        if let Some(trace) = self.resolve_event_trace_by_id(fnv1_32(event_name), preferred_switches) {
+            return Some(trace);
+        }
+        if event_name.len() > 3 && event_name.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
+            return self.resolve_event_trace_by_id(fnv1_32(&event_name[3..]), preferred_switches);
+        }
+        None
+    }
+
+    /// Resolves a numeric Wwise event ID across all indexed banks to distinct playable `.wem` sources
+    /// (defaulting to `[SWITCH_FIRST_PERSON]` switch priority).
     pub fn resolve_event_by_id(&self, event_id: u32) -> Vec<WwiseSourceRef> {
+        self.resolve_event_by_id_with_switches(event_id, &[SWITCH_FIRST_PERSON])
+    }
+
+    /// Resolves a numeric Wwise event ID across all indexed banks with explicit `preferred_switches`.
+    pub fn resolve_event_by_id_with_switches(
+        &self,
+        event_id: u32,
+        preferred_switches: &[u32],
+    ) -> Vec<WwiseSourceRef> {
         let Some(bank_indices) = self.event_to_banks.get(&event_id) else {
             return Vec::new();
         };
@@ -862,38 +1120,9 @@ impl WwiseAudioStore {
         let mut out = Vec::new();
         for &bank_idx in bank_indices {
             let indexed = &self.banks[bank_idx];
-            let sounds = indexed.bank.resolve_event_sounds(event_id);
+            let sounds = indexed.bank.resolve_event_sounds_with_switches(event_id, preferred_switches);
             for snd in sounds {
-                if snd.plugin_id == WWISE_PLUGIN_GENERATOR {
-                    continue;
-                }
-                let src_ref = if snd.stream_type == 0 {
-                    if indexed.bank.didx.contains_key(&snd.source_id) {
-                        Some(WwiseSourceRef {
-                            bank_id: indexed.bank.bank_id,
-                            source_id: snd.source_id,
-                            in_bank: true,
-                        })
-                    } else {
-                        None
-                    }
-                } else if self.has_stream(indexed.pck_entry.lang_id, snd.source_id) {
-                    Some(WwiseSourceRef {
-                        bank_id: indexed.bank.bank_id,
-                        source_id: snd.source_id,
-                        in_bank: false,
-                    })
-                } else if indexed.bank.didx.contains_key(&snd.source_id) {
-                    Some(WwiseSourceRef {
-                        bank_id: indexed.bank.bank_id,
-                        source_id: snd.source_id,
-                        in_bank: true,
-                    })
-                } else {
-                    None
-                };
-
-                if let Some(r) = src_ref
+                if let Some(r) = self.sound_to_source_ref(indexed, snd)
                     && seen.insert((r.source_id, r.in_bank))
                 {
                     out.push(r);
@@ -901,6 +1130,115 @@ impl WwiseAudioStore {
             }
         }
         out
+    }
+
+    fn resolve_event_action_layers_by_id(
+        &self,
+        event_id: u32,
+        preferred_switches: &[u32],
+    ) -> Vec<Vec<WwiseSourceRef>> {
+        self.resolve_event_trace_by_id(event_id, preferred_switches)
+            .map(|t| t.action_layers)
+            .unwrap_or_default()
+    }
+
+    fn resolve_event_trace_by_id(
+        &self,
+        event_id: u32,
+        preferred_switches: &[u32],
+    ) -> Option<EventResolutionTrace> {
+        let bank_indices = self.event_to_banks.get(&event_id)?;
+        for &bank_idx in bank_indices {
+            let indexed = &self.banks[bank_idx];
+            let Some(event) = indexed.bank.events.get(&event_id) else {
+                continue;
+            };
+            let mut play_action_count = 0usize;
+            let mut ignored_action_count = 0usize;
+            for &aid in &event.action_ids {
+                if let Some(act) = indexed.bank.actions.get(&aid) {
+                    if act.action_type == HIRC_ACTION_PLAY {
+                        play_action_count += 1;
+                    } else {
+                        ignored_action_count += 1;
+                    }
+                }
+            }
+            let mut matched_switches = Vec::new();
+            let sound_layers = indexed.bank.resolve_event_action_sound_layers(
+                event_id,
+                preferred_switches,
+                Some(&mut matched_switches),
+            );
+            let mut action_layers = Vec::new();
+            let mut seen_all = DetSet::default();
+            let mut sources = Vec::new();
+            for layer_sounds in sound_layers {
+                let mut seen_layer = DetSet::default();
+                let mut layer_refs = Vec::new();
+                for snd in layer_sounds {
+                    if let Some(r) = self.sound_to_source_ref(indexed, snd) {
+                        if seen_layer.insert((r.source_id, r.in_bank)) {
+                            layer_refs.push(r);
+                        }
+                        if seen_all.insert((r.source_id, r.in_bank)) {
+                            sources.push(r);
+                        }
+                    }
+                }
+                if !layer_refs.is_empty() {
+                    action_layers.push(layer_refs);
+                }
+            }
+            if !sources.is_empty() {
+                return Some(EventResolutionTrace {
+                    bank_id: indexed.bank.bank_id,
+                    bank_name: indexed.bank.name().map(str::to_string),
+                    play_action_count,
+                    ignored_action_count,
+                    matched_switches,
+                    action_layers,
+                    sources,
+                });
+            }
+        }
+        None
+    }
+
+    fn sound_to_source_ref(&self, indexed: &IndexedBank, snd: HircSound) -> Option<WwiseSourceRef> {
+        if snd.plugin_id == WWISE_PLUGIN_GENERATOR {
+            return None;
+        }
+        if snd.stream_type == 0 {
+            if indexed.bank.didx.contains_key(&snd.source_id) {
+                Some(WwiseSourceRef {
+                    bank_id: indexed.bank.bank_id,
+                    source_id: snd.source_id,
+                    in_bank: true,
+                })
+            } else {
+                None
+            }
+        } else if self.has_stream(indexed.pck_entry.lang_id, snd.source_id) {
+            Some(WwiseSourceRef {
+                bank_id: indexed.bank.bank_id,
+                source_id: snd.source_id,
+                in_bank: false,
+            })
+        } else if indexed.bank.didx.contains_key(&snd.source_id) {
+            Some(WwiseSourceRef {
+                bank_id: indexed.bank.bank_id,
+                source_id: snd.source_id,
+                in_bank: true,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Returns an iterator over all indexed [`WwiseBank`]s (for verification and audit tests).
+    pub fn banks(&self) -> impl Iterator<Item = &WwiseBank> {
+        self.banks.iter().map(|b| &b.bank)
     }
 
     /// Reads the raw `.wem` bytes for a [`WwiseSourceRef`] (from `DIDX`+`DATA` if `in_bank`, else from streaming `.pck`).
@@ -1333,6 +1671,7 @@ fn parse_hirc(
     actions: &mut DetMap<u32, HircAction>,
     sounds: &mut DetMap<u32, HircSound>,
     containers: &mut DetMap<u32, HircContainer>,
+    switch_containers: &mut DetMap<u32, HircSwitchContainer>,
     audio_node_ids: &mut DetSet<u32>,
 ) -> Result<usize, WwiseError> {
     if data.is_empty() {
@@ -1405,6 +1744,11 @@ fn parse_hirc(
                 }
             }
             HIRC_RAN_SEQ_CNTR | HIRC_SWITCH_CNTR | HIRC_ACTOR_MIXER | HIRC_LAYER_CNTR => {
+                if kind == HIRC_SWITCH_CNTR
+                    && let Some(parsed_sw) = parse_switch_container_v62(body)
+                {
+                    switch_containers.insert(id, parsed_sw);
+                }
                 containers.insert(id, HircContainer { id, kind, body: body.to_vec() });
                 audio_node_ids.insert(id);
             }
@@ -1412,6 +1756,183 @@ fn parse_hirc(
         }
     }
     Ok(count)
+}
+
+/// Strictly parses a Wwise bank version 62 `SwitchCntr` (`0x06`) HIRC body (starting at `ulID`).
+///
+/// Layout verified empirically against 995/995 `SwitchCntr` objects across all 100 base-game BL2 banks
+/// (`Audio_Banks.pck` + `English(US)/Audio_Banks.pck`, 0 parse failures, exact end-of-body agreement):
+/// - `ulID: u32`
+/// - `NodeBaseParams`:
+///   - `NodeInitialFxParams`: `bIsOverrideParentFX: u8`, `uNumFx: u8`, if `uNumFx > 0`: `bitsFXBypass: u8` + `uNumFx * 7`
+///   - `OverrideBusId: u32`, `DirectParentID: u32`, priority flags (`2` bytes)
+///   - `NodeInitialParams`: `cProps: u8` + `cProps * 5`, `cRanged: u8` + `cRanged * 9`
+///   - `PositioningParams`: `bOverride: u8`, if non-zero: `bIs3D: u8`; if `0`: `bPanner: u8`; else `e3DPosType: u32`,
+///     `uAttenuationID: u32`, `bIsSpatialized: u8`, if `e3DPosType == 3` (GameDefined): `bIsDynamic: u8`, else
+///     (UserDefined): 10-byte path header + `nVerts * 16` + `nPlayList * 20`
+///   - `AdvSettingsParams`: `9` bytes
+///   - `StateChunk`: `ulNumStates: u32` (must be `0`; non-zero StateChunk layout is unobserved in BL2 SwitchCntrs)
+///   - `InitialRTPC`: `uNumRTPC: u16`, per RTPC: `13` bytes + `uSize: u16` + `uSize * 12`
+/// - `SwitchCntr` fields:
+///   - `eGroupType: u32` (`0` = Switch, `1` = State), `ulGroupID: u32`, `ulDefaultSwitch: u32`,
+///     `bIsContinuousValidation: u8` (`0` or `1`)
+///   - `Children`: `ulNumChilds: u32` + `[u32; ulNumChilds]`
+///   - `SwitchList`: `ulNumSwitchGroups: u32` + per group: `ulSwitchID: u32`, `ulNumItems: u32`, `[u32; ulNumItems]`
+///   - `SwitchParams`: `ulNumSwitchParams: u32` + `ulNumSwitchParams * 18`
+///
+/// Returns `None` if any bounds check fails or if the parsed byte cursor does not land on `body.len()`.
+pub fn parse_switch_container_v62(body: &[u8]) -> Option<HircSwitchContainer> {
+    let take_u8 = |p: &mut usize| -> Option<u8> {
+        let b = *body.get(*p)?;
+        *p = p.checked_add(1)?;
+        Some(b)
+    };
+    let take_u16 = |p: &mut usize| -> Option<u16> {
+        let end = p.checked_add(2)?;
+        if end > body.len() {
+            return None;
+        }
+        let v = read_u16_le(body, *p);
+        *p = end;
+        Some(v)
+    };
+    let take_u32 = |p: &mut usize| -> Option<u32> {
+        let end = p.checked_add(4)?;
+        if end > body.len() {
+            return None;
+        }
+        let v = read_u32_le(body, *p);
+        *p = end;
+        Some(v)
+    };
+    let skip = |p: &mut usize, n: usize| -> Option<()> {
+        let end = p.checked_add(n)?;
+        if end > body.len() {
+            return None;
+        }
+        *p = end;
+        Some(())
+    };
+
+    let mut pos = 0usize;
+    let id = take_u32(&mut pos)?;
+
+    // 1. NodeInitialFxParams
+    let _b_override_fx = take_u8(&mut pos)?;
+    let u_num_fx = usize::from(take_u8(&mut pos)?);
+    if u_num_fx > 0 {
+        skip(&mut pos, 1usize.checked_add(u_num_fx.checked_mul(7)?)?)?;
+    }
+
+    // 2. OverrideBusId (4) + DirectParentID (4) + Priority flags (2)
+    skip(&mut pos, 10)?;
+
+    // 3. NodeInitialParams: AkPropBundle + RangedModifiers
+    let c_props = usize::from(take_u8(&mut pos)?);
+    skip(&mut pos, c_props.checked_mul(5)?)?;
+    let c_ranged = usize::from(take_u8(&mut pos)?);
+    skip(&mut pos, c_ranged.checked_mul(9)?)?;
+
+    // 4. PositioningParams
+    let b_pos_override = take_u8(&mut pos)?;
+    if b_pos_override != 0 {
+        let b_is_3d = take_u8(&mut pos)?;
+        if b_is_3d == 0 {
+            skip(&mut pos, 1)?; // bPannerEnabled
+        } else {
+            let e_3d_pos_type = take_u32(&mut pos)?;
+            skip(&mut pos, 5)?; // uAttenuationID (4) + bIsSpatialized (1)
+            if e_3d_pos_type == 3 {
+                skip(&mut pos, 1)?; // GameDefined: bIsDynamic
+            } else {
+                skip(&mut pos, 10)?; // ePathMode (4) + bIsLooping (1) + TransitionTime (4) + bFollowOrientation (1)
+                let n_verts = usize::try_from(take_u32(&mut pos)?).ok()?;
+                skip(&mut pos, n_verts.checked_mul(16)?)?;
+                let n_pl = usize::try_from(take_u32(&mut pos)?).ok()?;
+                skip(&mut pos, n_pl.checked_mul(20)?)?;
+            }
+        }
+    }
+
+    // 5. AdvSettingsParams (9 bytes)
+    skip(&mut pos, 9)?;
+
+    // 6. StateChunk (0 on 995/995 BL2 SwitchCntr objects; bail out cleanly rather than guessing if non-zero)
+    let state_chunk_head = take_u32(&mut pos)?;
+    if state_chunk_head != 0 {
+        return None;
+    }
+
+    // 7. InitialRTPC
+    let num_rtpc = usize::from(take_u16(&mut pos)?);
+    for _ in 0..num_rtpc {
+        skip(&mut pos, 13)?; // RTPCID(4) + ParamID(4) + RTPCCurveID(4) + eScaling(1)
+        let ul_size = usize::from(take_u16(&mut pos)?);
+        skip(&mut pos, ul_size.checked_mul(12)?)?;
+    }
+
+    // 8. SwitchCntr payload
+    let group_type = take_u32(&mut pos)?;
+    if group_type > 1 {
+        return None;
+    }
+    let group_id = take_u32(&mut pos)?;
+    let default_switch = take_u32(&mut pos)?;
+    let b_cont = take_u8(&mut pos)?;
+    if b_cont > 1 {
+        return None;
+    }
+
+    // Children
+    let num_childs = usize::try_from(take_u32(&mut pos)?).ok()?;
+    if num_childs > MAX_CONTAINER_CHILDREN {
+        return None;
+    }
+    let mut children = Vec::with_capacity(num_childs);
+    for _ in 0..num_childs {
+        children.push(take_u32(&mut pos)?);
+    }
+
+    // SwitchList
+    let num_groups = usize::try_from(take_u32(&mut pos)?).ok()?;
+    if num_groups > MAX_CONTAINER_CHILDREN {
+        return None;
+    }
+    let mut switch_list = Vec::with_capacity(num_groups);
+    for _ in 0..num_groups {
+        let switch_id = take_u32(&mut pos)?;
+        let num_items = usize::try_from(take_u32(&mut pos)?).ok()?;
+        if num_items > MAX_CONTAINER_CHILDREN {
+            return None;
+        }
+        let mut node_ids = Vec::with_capacity(num_items);
+        for _ in 0..num_items {
+            node_ids.push(take_u32(&mut pos)?);
+        }
+        switch_list.push(SwitchBranch { switch_id, node_ids });
+    }
+
+    // SwitchParams (18 bytes per entry: ulNodeID u32, bIsFirstOnly u8, bContinuePlayback u8,
+    // eOnSwitchMode u32, FadeOutTime u32, FadeInTime u32)
+    let num_params = usize::try_from(take_u32(&mut pos)?).ok()?;
+    if num_params > MAX_CONTAINER_CHILDREN {
+        return None;
+    }
+    skip(&mut pos, num_params.checked_mul(18)?)?;
+
+    if pos != body.len() {
+        return None;
+    }
+
+    Some(HircSwitchContainer {
+        id,
+        group_type,
+        group_id,
+        default_switch,
+        is_continuous_validation: b_cont != 0,
+        children,
+        switch_list,
+    })
 }
 
 fn extract_container_children(body: &[u8], self_id: u32, audio_node_ids: &DetSet<u32>) -> Vec<u32> {

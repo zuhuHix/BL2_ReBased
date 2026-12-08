@@ -264,6 +264,267 @@ fn fnv1_32_matches_known_wwise_ids() {
     assert_eq!(fnv1_32("startup_sfx"), 0xf394_9abc);
     assert_eq!(fnv1_32("Sanctuary_P_SFX"), 0x425d_3044);
     assert_eq!(fnv1_32("Startup_Voice"), 0x549a_a87b);
+
+    // Verified BL2 switch groups and switch names.
+    assert_eq!(fnv1_32("FirstOrThirdPerson"), SWITCH_GROUP_FIRST_OR_THIRD_PERSON);
+    assert_eq!(fnv1_32("FirstPerson"), SWITCH_FIRST_PERSON);
+    assert_eq!(fnv1_32("ThirdPerson"), SWITCH_THIRD_PERSON);
+    assert_eq!(fnv1_32("Ground_Textures"), SWITCH_GROUP_GROUND_TEXTURES);
+    assert_eq!(fnv1_32("PM_Concrete"), SWITCH_PM_CONCRETE);
+    assert_eq!(fnv1_32("PM_Metal_Solid"), SWITCH_PM_METAL_SOLID);
+    assert_eq!(fnv1_32("PM_Rock"), SWITCH_PM_ROCK);
+    assert_eq!(fnv1_32("PM_Carapace"), SWITCH_PM_CARAPACE);
+    assert_eq!(fnv1_32("PM_Gravel"), SWITCH_PM_GRAVEL);
+    assert_eq!(fnv1_32("PM_Dirt"), SWITCH_PM_DIRT);
+    assert_eq!(fnv1_32("PM_Grass"), SWITCH_PM_GRASS);
+    assert_eq!(fnv1_32("PM_Mud"), SWITCH_PM_MUD);
+    assert_eq!(fnv1_32("PM_Wood"), SWITCH_PM_WOOD);
+    assert_eq!(fnv1_32("PM_Glass"), SWITCH_PM_GLASS);
+    assert_eq!(fnv1_32("PM_Water"), SWITCH_PM_WATER);
+    assert_eq!(fnv1_32("PM_Snow"), SWITCH_PM_SNOW);
+    assert_eq!(fnv1_32("PM_Ice"), SWITCH_PM_ICE);
+    assert_eq!(fnv1_32("PM_Sand"), SWITCH_PM_SAND);
+    assert_eq!(known_switch_name(SWITCH_FIRST_PERSON), Some("FirstPerson"));
+    assert_eq!(known_switch_name(SWITCH_PM_CONCRETE), Some("PM_Concrete"));
+    assert_eq!(known_switch_name(0xDEAD_BEEF), None);
+}
+
+/// Builds a strictly valid Wwise bank version 62 `SwitchCntr` (`0x06`) HIRC body (starting at `ulID`).
+fn build_v62_switch_cntr_body(
+    id: u32,
+    group_type: u32,
+    group_id: u32,
+    default_switch: u32,
+    children: &[u32],
+    switch_list: &[(u32, &[u32])],
+) -> Vec<u8> {
+    let mut b = Vec::new();
+    push_u32(&mut b, id);
+    // NodeBaseParams (minimal v62: 0 FX, bus=0, parent=0, prio=0, 0 props, 0 ranged, pos_override=0,
+    // 9-byte AdvSettings, 0 states, 0 RTPCs).
+    b.extend_from_slice(&[0, 0]); // FX
+    push_u32(&mut b, 0); // OverrideBusId
+    push_u32(&mut b, 0); // DirectParentID
+    b.extend_from_slice(&[0, 0]); // Priority flags
+    b.push(0); // cProps
+    b.push(0); // cRanged
+    b.push(0); // bPositioningInfoOverrideParent
+    b.extend_from_slice(&[0; 9]); // AdvSettingsParams
+    push_u32(&mut b, 0); // StateChunk
+    push_u16(&mut b, 0); // uNumRTPC
+
+    // SwitchCntr fields
+    push_u32(&mut b, group_type);
+    push_u32(&mut b, group_id);
+    push_u32(&mut b, default_switch);
+    b.push(0); // bIsContinuousValidation
+
+    // Children
+    push_u32(&mut b, children.len() as u32);
+    for &c in children {
+        push_u32(&mut b, c);
+    }
+
+    // SwitchList
+    push_u32(&mut b, switch_list.len() as u32);
+    for &(sw_id, items) in switch_list {
+        push_u32(&mut b, sw_id);
+        push_u32(&mut b, items.len() as u32);
+        for &nid in items {
+            push_u32(&mut b, nid);
+        }
+    }
+
+    // SwitchParams (18 bytes per child)
+    push_u32(&mut b, children.len() as u32);
+    for &c in children {
+        push_u32(&mut b, c);
+        b.extend_from_slice(&[0, 0]); // bIsFirstOnly, bContinuePlayback
+        push_u32(&mut b, 1); // eOnSwitchMode
+        push_u32(&mut b, 0); // FadeOutTime
+        push_u32(&mut b, 0); // FadeInTime
+    }
+    b
+}
+
+#[test]
+fn v62_switch_cntr_filters_first_person_nested_surface_default_and_play_only_actions() {
+    let dir = TempDir::new("switch-v62");
+    let bank_name = "Synth_Switch_Bank";
+    let bank_id = fnv1_32(bank_name);
+
+    // 5 synthetic WEMs:
+    // 5001 = FP Concrete step, 5002 = FP Water splash, 5003 = TP Footstep,
+    // 5004 = FP Armor foley (Action 1 layer), 5005 = Non-Play action decoy (must never resolve!)
+    let mut didx = Vec::new();
+    let mut data = Vec::new();
+    for (i, sid) in [5001u32, 5002, 5003, 5004, 5005].into_iter().enumerate() {
+        let wem = build_synth_wem(48_000, 1, &[(i as u8) + 1, 2, 3, 4]);
+        let off = data.len() as u32;
+        data.extend_from_slice(&wem);
+        push_u32(&mut didx, sid);
+        push_u32(&mut didx, off);
+        push_u32(&mut didx, wem.len() as u32);
+    }
+
+    let mut bkhd = Vec::new();
+    push_u32(&mut bkhd, 62);
+    push_u32(&mut bkhd, bank_id);
+
+    let sound_body = |id: u32, src: u32| {
+        let mut b = Vec::new();
+        push_u32(&mut b, id);
+        push_u32(&mut b, 0x0004_0001);
+        push_u32(&mut b, 0);
+        push_u32(&mut b, src);
+        b
+    };
+    let action_body = |id: u32, kind: u16, target: u32| {
+        let mut b = Vec::new();
+        push_u32(&mut b, id);
+        push_u16(&mut b, kind);
+        push_u32(&mut b, target);
+        b.extend_from_slice(&[0, 0, 4]);
+        push_u32(&mut b, bank_id);
+        b
+    };
+    let event_body = |name: &str, actions: &[u32]| {
+        let mut b = Vec::new();
+        push_u32(&mut b, fnv1_32(name));
+        push_u32(&mut b, actions.len() as u32);
+        for &a in actions {
+            push_u32(&mut b, a);
+        }
+        b
+    };
+
+    let mut hirc_objects = Vec::new();
+    // Leaf sounds 101..105
+    hirc_objects.push(build_hirc_object(HIRC_SOUND, &sound_body(101, 5001))); // FP Concrete
+    hirc_objects.push(build_hirc_object(HIRC_SOUND, &sound_body(102, 5002))); // FP Water
+    hirc_objects.push(build_hirc_object(HIRC_SOUND, &sound_body(103, 5003))); // TP
+    hirc_objects.push(build_hirc_object(HIRC_SOUND, &sound_body(104, 5004))); // FP Armor
+    hirc_objects.push(build_hirc_object(HIRC_SOUND, &sound_body(105, 5005))); // Non-Play decoy
+
+    // Nested surface SwitchCntr 201 under FirstPerson: PM_Concrete -> [101], PM_Water -> [102], PM_Lava -> []
+    hirc_objects.push(build_hirc_object(
+        HIRC_SWITCH_CNTR,
+        &build_v62_switch_cntr_body(
+            201,
+            0,
+            SWITCH_GROUP_GROUND_TEXTURES,
+            0,
+            &[101, 102],
+            &[
+                (SWITCH_PM_CONCRETE, &[101]),
+                (SWITCH_PM_WATER, &[102]),
+                (fnv1_32("PM_Lava"), &[]),
+            ],
+        ),
+    ));
+
+    // Top-level perspective SwitchCntr 200: default=ThirdPerson, FirstPerson -> [201], ThirdPerson -> [103]
+    hirc_objects.push(build_hirc_object(
+        HIRC_SWITCH_CNTR,
+        &build_v62_switch_cntr_body(
+            200,
+            0,
+            SWITCH_GROUP_FIRST_OR_THIRD_PERSON,
+            SWITCH_THIRD_PERSON,
+            &[201, 103],
+            &[(SWITCH_FIRST_PERSON, &[201]), (SWITCH_THIRD_PERSON, &[103])],
+        ),
+    ));
+
+    // Action 1 armor foley SwitchCntr 202: default=ThirdPerson, FirstPerson -> [104], ThirdPerson -> [103]
+    hirc_objects.push(build_hirc_object(
+        HIRC_SWITCH_CNTR,
+        &build_v62_switch_cntr_body(
+            202,
+            0,
+            SWITCH_GROUP_FIRST_OR_THIRD_PERSON,
+            SWITCH_THIRD_PERSON,
+            &[104, 103],
+            &[(SWITCH_FIRST_PERSON, &[104]), (SWITCH_THIRD_PERSON, &[103])],
+        ),
+    ));
+
+    // Actions: 300 Play->200, 301 Play->202, 302 SetState(0x1204)->105, 303 Stop(0x0103)->105
+    hirc_objects.push(build_hirc_object(HIRC_ACTION, &action_body(300, HIRC_ACTION_PLAY, 200)));
+    hirc_objects.push(build_hirc_object(HIRC_ACTION, &action_body(301, HIRC_ACTION_PLAY, 202)));
+    hirc_objects.push(build_hirc_object(HIRC_ACTION, &action_body(302, 0x1204, 105)));
+    hirc_objects.push(build_hirc_object(HIRC_ACTION, &action_body(303, 0x0103, 105)));
+
+    hirc_objects.push(build_hirc_object(
+        HIRC_EVENT,
+        &event_body("Play_Synth_Footstep", &[300, 301, 302, 303]),
+    ));
+    hirc_objects.push(build_hirc_object(
+        HIRC_EVENT,
+        &event_body("Play_Synth_PerspectiveOnly", &[300, 302]),
+    ));
+
+    let mut hirc = Vec::new();
+    push_u32(&mut hirc, hirc_objects.len() as u32);
+    for obj in hirc_objects {
+        hirc.extend_from_slice(&obj);
+    }
+
+    let mut bnk = Vec::new();
+    bnk.extend_from_slice(&build_chunk(b"BKHD", &bkhd));
+    bnk.extend_from_slice(&build_chunk(b"DIDX", &didx));
+    bnk.extend_from_slice(&build_chunk(b"DATA", &data));
+    bnk.extend_from_slice(&build_chunk(b"HIRC", &hirc));
+
+    let pck = build_synth_pck(&[(0, "SFX")], &[(bank_id, 0, &bnk)], &[]);
+    fs::write(dir.0.join("Audio_Banks.pck"), &pck).unwrap();
+
+    let store = WwiseAudioStore::open(&dir.0).unwrap();
+    let bank = store.bank(bank_id).unwrap();
+    assert_eq!(bank.switch_containers.len(), 3, "all 3 v62 SwitchCntr objects must parse strictly");
+
+    // 1. FirstPerson + PM_Concrete selects ONLY Concrete (5001) + FP Armor (5004), ignoring Water (5002),
+    //    ThirdPerson (5003), and non-Play decoy actions 0x1204/0x0103 (5005).
+    let concrete = store.resolve_event_sources_with_switches(
+        "Ak_Play_Synth_Footstep",
+        &[SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE],
+    );
+    assert_eq!(
+        concrete.iter().map(|s| s.source_id).collect::<Vec<_>>(),
+        vec![5001, 5004]
+    );
+
+    // 2. Per-action layers return 2 distinct layers ([5001], [5004]) and trace records both Play & ignored actions.
+    let trace = store
+        .resolve_event_trace_with_switches("Play_Synth_Footstep", &[SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE])
+        .unwrap();
+    assert_eq!(trace.play_action_count, 2);
+    assert_eq!(trace.ignored_action_count, 2);
+    assert_eq!(trace.action_layers.len(), 2);
+    assert_eq!(trace.action_layers[0][0].source_id, 5001);
+    assert_eq!(trace.action_layers[1][0].source_id, 5004);
+    assert_eq!(trace.matched_switches.len(), 3);
+    assert_eq!(trace.matched_switches[0].matched_switch, Some(SWITCH_FIRST_PERSON));
+    assert_eq!(trace.matched_switches[1].matched_switch, Some(SWITCH_PM_CONCRETE));
+    assert_eq!(trace.matched_switches[2].matched_switch, Some(SWITCH_FIRST_PERSON));
+
+    // 3. FirstPerson + PM_Water selects Water (5002) instead of Concrete (5001).
+    let water = store.resolve_event_sources_with_switches(
+        "Play_Synth_PerspectiveOnly",
+        &[SWITCH_FIRST_PERSON, SWITCH_PM_WATER],
+    );
+    assert_eq!(water.iter().map(|s| s.source_id).collect::<Vec<_>>(), vec![5002]);
+
+    // 4. Priority order: [PM_Water, PM_Concrete] picks Water first; empty branch (PM_Lava) falls through to PM_Concrete.
+    let prio = store.resolve_event_sources_with_switches(
+        "Play_Synth_PerspectiveOnly",
+        &[SWITCH_FIRST_PERSON, fnv1_32("PM_Lava"), SWITCH_PM_CONCRETE],
+    );
+    assert_eq!(prio.iter().map(|s| s.source_id).collect::<Vec<_>>(), vec![5001]);
+
+    // 5. Empty preferred_switches falls back to ulDefaultSwitch (ThirdPerson -> 5003).
+    let default_tp = store.resolve_event_sources_with_switches("Play_Synth_PerspectiveOnly", &[]);
+    assert_eq!(default_tp.iter().map(|s| s.source_id).collect::<Vec<_>>(), vec![5003]);
 }
 
 #[test]
@@ -418,6 +679,30 @@ fn real_install_indexes_banks_and_resolves_slice_events() {
     let sanctuary = store.find_bank_by_name("Sanctuary_P_SFX").expect("Sanctuary_P_SFX bank");
     assert_eq!(sanctuary.version, 62);
     assert_eq!(sanctuary.bank_id, 0x425d_3044);
+
+    // Verify 100% of all SwitchCntr (0x06) objects across all 100 base-game banks parse cleanly!
+    let mut total_switch_raw = 0usize;
+    let mut total_switch_parsed = 0usize;
+    for bank in store.banks() {
+        total_switch_raw += bank.containers.values().filter(|c| c.kind == HIRC_SWITCH_CNTR).count();
+        total_switch_parsed += bank.switch_containers.len();
+    }
+    eprintln!("Parsed v62 SwitchCntr objects across all 100 banks: {total_switch_parsed}/{total_switch_raw}");
+    assert_eq!(total_switch_raw, 995);
+    assert_eq!(total_switch_parsed, total_switch_raw, "100% of BL2 SwitchCntr objects must parse strictly");
+
+    // Verify Play_Fs_Walk drops from 147 unfiltered mixed sources to 24 (12 PM_Concrete footsteps + 12 FP armor foley).
+    let fs_trace = store
+        .resolve_event_trace_with_switches("Ak_Play_Fs_Walk", &[SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE])
+        .expect("Play_Fs_Walk trace");
+    assert_eq!(fs_trace.play_action_count, 2);
+    assert_eq!(fs_trace.action_layers.len(), 2);
+    assert_eq!(fs_trace.action_layers[0].len(), 12, "Action 0 must be 12 FirstPerson + PM_Concrete footsteps");
+    assert_eq!(fs_trace.action_layers[1].len(), 12, "Action 1 must be 12 FirstPerson armor foley clips");
+    assert_eq!(fs_trace.sources.len(), 24, "Play_Fs_Walk must drop from 147 mixed sources to 24");
+    assert_eq!(fs_trace.matched_switches[0].matched_switch, Some(SWITCH_FIRST_PERSON));
+    assert_eq!(fs_trace.matched_switches[1].matched_switch, Some(SWITCH_PM_CONCRETE));
+    assert_eq!(fs_trace.matched_switches[2].matched_switch, Some(SWITCH_FIRST_PERSON));
 
     let events = [
         ("Ak_Play_Wep_Pistol_Maliwan_Shot", 5usize, true),
