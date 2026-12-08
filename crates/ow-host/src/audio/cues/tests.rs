@@ -1,6 +1,8 @@
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use ow_core::fmt::fmt_f;
@@ -13,8 +15,13 @@ use crate::audio::cues::{
 };
 use crate::audio::{WAVE_FORMAT_PCM, decode_wem_to_pcm};
 use crate::doors::DoorAudioCue;
+use crate::draw::DrawPlan;
 use crate::loadout::WeaponFamily;
-use crate::sim::{LoadoutHudView, PhaselockHudState, ShotView, Simulation, Snapshot, StubWorld, ViewPose};
+use crate::play::{PlayDrawReport, PlayDrawer};
+use crate::render::{Drawer, Lighting};
+use crate::sim::{
+    LoadoutHudView, PhaselockHudState, ShotView, Simulation, Snapshot, StubWorld, ViewPose, WorldAudioCue,
+};
 use crate::vfx::PhaselockOrb;
 
 fn blank_snapshot(step: u64) -> Snapshot {
@@ -300,6 +307,121 @@ fn sync_snapshot_routes_shots_arms_doors_and_phaselock_with_edge_detection() {
 
     // Next frame still inactive -> no double-fire.
     assert_eq!(bridge.sync_snapshot(&blank_snapshot(15), 0.016), 0);
+}
+
+#[test]
+fn sync_snapshot_routes_all_world_audio_cues_exhaustively() {
+    let mut bridge = PlayAudioBridge::new_headless(None, 48_000, "Sanctuary_P");
+    let mut snap = blank_snapshot(1);
+    snap.world_audio_cues = vec![
+        WorldAudioCue::ChestOpen,
+        WorldAudioCue::PickupCash,
+        WorldAudioCue::PickupAmmo,
+        WorldAudioCue::PickupHealth,
+        WorldAudioCue::PickupWeapon,
+        WorldAudioCue::VendorOpen,
+        WorldAudioCue::VendorBuy,
+        WorldAudioCue::VendorSell,
+        WorldAudioCue::VendorDenied,
+        WorldAudioCue::VendorClose,
+    ];
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 10);
+    assert_eq!(
+        bridge.last_frame_cues(),
+        &[
+            PlayAudioCue::ChestOpen,
+            PlayAudioCue::PickupCash,
+            PlayAudioCue::PickupAmmo,
+            PlayAudioCue::PickupHealth,
+            PlayAudioCue::PickupWeapon,
+            PlayAudioCue::VendorOpen,
+            PlayAudioCue::VendorBuy,
+            PlayAudioCue::VendorSell,
+            PlayAudioCue::VendorDenied,
+            PlayAudioCue::VendorClose,
+        ]
+    );
+
+    // Subsequent frame with no world cues emits zero cues.
+    assert_eq!(bridge.sync_snapshot(&blank_snapshot(2), 0.016), 0);
+    assert!(bridge.last_frame_cues().is_empty());
+}
+
+fn empty_draw_plan() -> DrawPlan {
+    DrawPlan {
+        meshes: Vec::new(),
+        slots: Vec::new(),
+        lightings: Vec::new(),
+        batches: Vec::new(),
+        dynamic_placements: ow_core::DetMap::new(),
+        stats: crate::draw::PlanStats::default(),
+    }
+}
+
+#[test]
+fn play_drawer_with_audio_routes_world_cues_and_computes_clamped_dt() {
+    // Default PlayDrawer (headless / --slice-gate / unit tests) keeps audio disabled.
+    let silent_report = Rc::new(RefCell::new(PlayDrawReport::default()));
+    let mut silent_drawer = PlayDrawer::new(
+        empty_draw_plan(),
+        Lighting::viewer(),
+        Box::new(|_| Err(String::new())),
+        None,
+        None,
+        None,
+        Rc::clone(&silent_report),
+    );
+    let mut silent_snap = blank_snapshot(1);
+    silent_snap.world_audio_cues.push(WorldAudioCue::ChestOpen);
+    silent_drawer.snapshot(&silent_snap);
+    assert!(silent_report.borrow().audio.is_none());
+
+    // Attached PlayAudioBridge receives world cues and finite, clamped simulation deltas.
+    let dir = std::env::temp_dir().join(format!("ow-host-audio-drawer-synth-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let pck = build_synthetic_audio_banks_pck(&[
+        ("Play_Chest_Open_01", &[20_000, -20_000, 20_000, -20_000]),
+        ("Play_Fs_Walk", &[14_000, -14_000, 14_000, -14_000]),
+    ]);
+    fs::write(dir.join("Audio_Banks.pck"), &pck).unwrap();
+
+    let report = Rc::new(RefCell::new(PlayDrawReport::default()));
+    let bridge = PlayAudioBridge::new_headless(Some(&dir), 48_000, "Sanctuary_P");
+    let mut drawer = PlayDrawer::new(
+        empty_draw_plan(),
+        Lighting::viewer(),
+        Box::new(|_| Err(String::new())),
+        None,
+        None,
+        None,
+        Rc::clone(&report),
+    )
+    .with_audio(bridge);
+    assert_eq!(report.borrow().audio.expect("initial audio stats").total_triggered, 0);
+
+    // Frame 1 with non-zero initial sim_time seeds eye position cleanly (audio_dt = 0.0) and routes ChestOpen.
+    let mut snap = blank_snapshot(1);
+    snap.sim_time = Duration::from_secs(5);
+    snap.view = Some(make_view([0.0, 0.0, 100.0], false));
+    snap.world_audio_cues = vec![WorldAudioCue::ChestOpen];
+    drawer.snapshot(&snap);
+    assert_eq!(report.borrow().audio.unwrap().total_triggered, 1);
+
+    // Walk forward at 200 uu/s over 10 frames x 50 ms = 0.50 s (> 0.42 s stride -> 1 Footstep).
+    snap.world_audio_cues.clear();
+    let mut x = 0.0f32;
+    for step in 2..=11u64 {
+        x += 10.0;
+        snap.step = step;
+        snap.sim_time += Duration::from_millis(50);
+        snap.view = Some(make_view([x, 0.0, 100.0], false));
+        drawer.snapshot(&snap);
+    }
+    assert_eq!(report.borrow().audio.unwrap().total_triggered, 2, "expected ChestOpen + 1 Footstep");
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

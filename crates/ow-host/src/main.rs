@@ -1065,6 +1065,26 @@ fn play(
             }
         }
     }
+    let audio = if scripted {
+        ow_host::audio::cues::PlayAudioBridge::new_headless(Some(&install.cooked), 48_000, &map)
+    } else {
+        ow_host::audio::cues::PlayAudioBridge::new(&install.cooked, &map)
+    };
+    let audio_stats = audio.stats();
+    let audio_mode = if scripted {
+        "headless (scripted)"
+    } else if audio_stats.has_output_device {
+        "live output"
+    } else {
+        "silent (no output device)"
+    };
+    println!(
+        "audio: {audio_mode} ({} cues resolved, {} clips prewarmed, ambience {})",
+        audio_stats.resolved_cues,
+        audio_stats.prewarmed_clips,
+        if audio_stats.ambience_active { "on" } else { "off" },
+    );
+    drawer = drawer.with_audio(audio);
     let action_bridge = ActionBridge::default();
     let mut sim = PlayWorld::new(collision.world, mover, None, Rc::clone(&stats))
         .with_gun(gun, labels, !scripted)

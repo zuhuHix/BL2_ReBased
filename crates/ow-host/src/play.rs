@@ -49,6 +49,7 @@ use ow_core::units::Rotator;
 
 use crate::anim::arms::ArmsAction;
 use crate::anim::pawns::{Pawn, PawnLayer, PawnPoseState, PawnRole, SyncReport, WorldPawnSnapshot, loot_marker_pawn};
+use crate::audio::cues::{AudioBridgeStats, PlayAudioBridge};
 use crate::bsp_draw::BspRenderer;
 use crate::camera::{Controls, FlyCamera, PITCH_LIMIT};
 use crate::doors::{DoorAudioCue, DoorTransformUpdate, DoorsState};
@@ -2220,6 +2221,8 @@ pub struct PlayDrawReport {
     pub pawn_sync: Option<SyncReport>,
     /// Last windowed Ruffle UI snapshot.
     pub ui: Option<UiSnapshot>,
+    /// Live-play audio bridge diagnostics, when attached (lane A3).
+    pub audio: Option<AudioBridgeStats>,
 }
 
 /// Whether the start screenshot (asked for at presented frame `frame`) is due at presented frame `presented`: at
@@ -2273,6 +2276,10 @@ pub struct PlayDrawer {
     pawn_spawner: Option<PawnSpawner>,
     /// Optional windowed Ruffle UI + WGSL `UiCompositor` pass (lane H-PLAY-SYNC).
     ui: Option<WindowedUiLayer>,
+    /// Optional live-play Wwise audio bridge (default `None` so headless / `--slice-gate` / tests stay silent; lane A3).
+    audio: Option<PlayAudioBridge>,
+    /// Previous `Snapshot::sim_time` seen by the audio bridge (`None` on first frame so `audio_dt` starts at `0.0`).
+    audio_sim_time: Option<Duration>,
     /// Queued dynamic door GPU transform updates buffered from `snapshot()` and flushed in `encode()`.
     pending_door_updates: Vec<DoorTransformUpdate>,
     /// Queued dynamic loot container GPU transform updates buffered from `snapshot()` and flushed in `encode()`.
@@ -2333,6 +2340,8 @@ impl PlayDrawer {
             pawns: None,
             pawn_spawner: None,
             ui: None,
+            audio: None,
+            audio_sim_time: None,
             pending_door_updates: Vec::new(),
             pending_loot_updates: Vec::new(),
             weapon_builder: None,
@@ -2407,6 +2416,13 @@ impl PlayDrawer {
     /// Attaches a windowed Ruffle [`WindowedUiLayer`] (`UiCompositor` over the 3D scene; lane H-PLAY-SYNC).
     pub fn with_ui(mut self, ui: WindowedUiLayer) -> PlayDrawer {
         self.ui = Some(ui);
+        self
+    }
+
+    /// Attaches a live-play [`PlayAudioBridge`] driven from [`PlayDrawer::snapshot`] (lane A3).
+    pub fn with_audio(mut self, audio: PlayAudioBridge) -> PlayDrawer {
+        self.report.borrow_mut().audio = Some(audio.stats());
+        self.audio = Some(audio);
         self
     }
 
@@ -2711,6 +2727,17 @@ impl Drawer for PlayDrawer {
         self.vfx_sim_time = snapshot.sim_time;
         if vfx_dt.is_finite() && vfx_dt > 0.0 {
             self.vfx_state.step(vfx_dt.min(0.25));
+        }
+        let audio_dt = match self.audio_sim_time.replace(snapshot.sim_time) {
+            Some(prev) => {
+                let raw = snapshot.sim_time.saturating_sub(prev).as_secs_f32();
+                if raw.is_finite() && raw > 0.0 { raw.min(0.25) } else { 0.0 }
+            }
+            None => 0.0,
+        };
+        if let Some(audio) = &mut self.audio {
+            audio.sync_snapshot(snapshot, audio_dt);
+            self.report.borrow_mut().audio = Some(audio.stats());
         }
         self.vfx_state.set_phaselock_orb(snapshot.phaselock_orb);
         self.vfx_state.set_loot_beams(&snapshot.loot_beams);
