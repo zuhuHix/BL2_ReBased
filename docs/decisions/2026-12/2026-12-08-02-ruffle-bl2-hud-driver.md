@@ -21,7 +21,7 @@ Owned files touched:
 - `crates/ow-host/src/hud_movie/tests.rs` (new: unit tests for all formulas/escaping/3D projection/diff-skipping +
   `#[ignore]` real `UI_HUD/HUD.swf` 1280x720 `wgpu` smoke test)
 - `crates/ow-host/src/lib.rs` (`+1` line: `pub mod hud_movie;`)
-- `docs/decisions/2026-12/2026-12-08-NNN-ruffle-bl2-hud-driver.md` (this record)
+- `docs/decisions/2026-12/2026-12-08-02-ruffle-bl2-hud-driver.md` (this record)
 
 No edits were made to `Cargo.toml`, `Cargo.lock`, `THIRD_PARTY.md`, `LICENSE`, `ROADMAP.md`, `crates/ow-assets/`,
 `crates/ow-world/`, `crates/ow-host/src/play.rs`, `crates/ow-host/src/main.rs`, `crates/ow-host/src/overlay.rs`, or
