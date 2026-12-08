@@ -38,14 +38,15 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use ow_assets::animation::BoundClip;
 use ow_assets::skeletal::{SkeletalMesh, read_psk_file};
-use ow_core::NotYet;
+use ow_core::{DetMap, NotYet};
 use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
 
 use super::gpu::{SkinnedMaterialInput, SkinnedMesh, bind_normals, bone_world_affine};
-use super::math::rigid_inverse;
-use super::pose::{Pose, Skeleton};
+use super::math::{mul as quat_mul, nlerp, normalize as quat_norm, rigid_inverse};
+use super::pose::{Local, Pose, Skeleton, Wrap};
 use super::skin::skin_matrices;
 use super::tree::eval::DriverState;
 use super::tree::report::{HANDS_SETS, HANDS_TREE, library, locate};
@@ -79,6 +80,7 @@ pub enum ArmsAction {
     Idle,
     Fire,
     Reload,
+    Equip,
     PhaselockCast,
 }
 
@@ -88,6 +90,7 @@ impl ArmsAction {
             ArmsAction::Idle => "idle",
             ArmsAction::Fire => "fire",
             ArmsAction::Reload => "reload",
+            ArmsAction::Equip => "equip",
             ArmsAction::PhaselockCast => "phaselock_cast",
         }
     }
@@ -185,6 +188,7 @@ impl ActionBinding {
 pub struct ArmsActionMap {
     pub fire: ActionBinding,
     pub reload: ActionBinding,
+    pub equip: ActionBinding,
     pub phaselock_cast: ActionBinding,
 }
 
@@ -202,6 +206,12 @@ impl Default for ArmsActionMap {
                 ["Reload", "Reload_Jakobs"],
                 0.2,
                 0.2,
+            ),
+            equip: ActionBinding::once(
+                SlotTarget::FirstSlot,
+                ["Draw", "PickUp_Equip"],
+                0.06,
+                0.08,
             ),
             phaselock_cast: ActionBinding::once(
                 SlotTarget::Named("WeaponAction".into()),
@@ -221,6 +231,7 @@ impl ArmsActionMap {
             ArmsAction::Idle => None,
             ArmsAction::Fire => Some(&self.fire),
             ArmsAction::Reload => Some(&self.reload),
+            ArmsAction::Equip => Some(&self.equip),
             ArmsAction::PhaselockCast => Some(&self.phaselock_cast),
         }
     }
@@ -316,6 +327,148 @@ impl std::error::Error for ArmsActionError {
     }
 }
 
+/// Fire clip for a weapon family: either a full-pose replacement clip (e.g. `Shotgun.Fire`) or an additive recoil
+/// delta overlaid onto the active `Idle` pose (e.g. `ADD_Fire_Recoil`; **UNVERIFIED** in the running game).
+#[derive(Debug, Clone)]
+pub enum NativeFireClip {
+    Full(BoundClip),
+    Additive(BoundClip),
+}
+
+impl NativeFireClip {
+    pub fn clip(&self) -> &BoundClip {
+        match self {
+            NativeFireClip::Full(c) | NativeFireClip::Additive(c) => c,
+        }
+    }
+}
+
+/// Bound native `.upk` `AnimSequence` clips for one weapon family on Maya's `Hands_Siren` skeleton (**UNVERIFIED**).
+#[derive(Debug, Clone, Default)]
+pub struct NativeWeaponClips {
+    pub idle: Option<BoundClip>,
+    pub fire: Option<NativeFireClip>,
+    pub reload: Option<BoundClip>,
+    pub equip: Option<BoundClip>,
+}
+
+/// Collection of bound native `.upk` `AnimSequence` clips decoded from `GD_Siren_Streaming_SF.upk` for zero-flag
+/// `ow-host --play` (**UNVERIFIED** in the running game).
+#[derive(Debug, Clone, Default)]
+pub struct NativeHandsClips {
+    pub by_family: DetMap<WeaponFamily, NativeWeaponClips>,
+    pub unarmed_idle: Option<BoundClip>,
+    pub phaselock_cast: Option<BoundClip>,
+    pub anim_set_count: usize,
+    pub sequence_count: usize,
+}
+
+impl NativeHandsClips {
+    pub fn idle_for(&self, family: WeaponFamily) -> Option<&BoundClip> {
+        self.by_family
+            .get(&family)
+            .and_then(|w| w.idle.as_ref())
+            .or(self.unarmed_idle.as_ref())
+            .or_else(|| self.by_family.values().find_map(|w| w.idle.as_ref()))
+    }
+
+    pub fn fire_for(&self, family: WeaponFamily) -> Option<&NativeFireClip> {
+        self.by_family
+            .get(&family)
+            .and_then(|w| w.fire.as_ref())
+            .or_else(|| self.by_family.values().find_map(|w| w.fire.as_ref()))
+    }
+
+    pub fn reload_for(&self, family: WeaponFamily) -> Option<&BoundClip> {
+        self.by_family
+            .get(&family)
+            .and_then(|w| w.reload.as_ref())
+            .or_else(|| self.by_family.values().find_map(|w| w.reload.as_ref()))
+    }
+
+    pub fn equip_for(&self, family: WeaponFamily) -> Option<&BoundClip> {
+        self.by_family
+            .get(&family)
+            .and_then(|w| w.equip.as_ref())
+            .or_else(|| self.by_family.values().find_map(|w| w.equip.as_ref()))
+    }
+}
+
+fn clip_duration_secs(clip: &BoundClip) -> f64 {
+    let rate = f64::from(clip.frame_rate);
+    if clip.frame_count == 0 || !rate.is_finite() || rate <= 0.0 {
+        return 0.0;
+    }
+    clip.frame_count as f64 / rate
+}
+
+fn blend_local(a: Local, b: Local, w: f64) -> Local {
+    let w = w.clamp(0.0, 1.0);
+    let rotation = nlerp(a.rotation, b.rotation, w).unwrap_or(a.rotation);
+    let translation = [0, 1, 2].map(|k| a.translation[k] * (1.0 - w) + b.translation[k] * w);
+    Local {
+        rotation,
+        translation,
+    }
+}
+
+fn apply_additive_locals(skeleton: &Skeleton, base: &[Local], delta: &[Local], w: f64) -> Vec<Local> {
+    let w = w.clamp(0.0, 1.0);
+    base.iter()
+        .zip(delta)
+        .enumerate()
+        .map(|(bone, (b, d))| {
+            let dw = nlerp([0.0, 0.0, 0.0, 1.0], d.rotation, w).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let rotation = if skeleton.parents.get(bone).copied().flatten().is_some() {
+                quat_mul(b.rotation, dw)
+            } else {
+                quat_mul(dw, b.rotation)
+            };
+            let rotation = quat_norm(rotation).unwrap_or(b.rotation);
+            let translation = [0, 1, 2].map(|k| b.translation[k] + w * d.translation[k]);
+            Local {
+                rotation,
+                translation,
+            }
+        })
+        .collect()
+}
+
+fn sample_additive_locals(skeleton: &Skeleton, clip: &BoundClip, time: f64) -> Result<Vec<Local>, String> {
+    let mut locals = skeleton
+        .sample(clip, time, Wrap::Clamp)
+        .map_err(|e| e.to_string())?
+        .locals;
+    for (local, track) in locals.iter_mut().zip(&clip.tracks) {
+        if track.is_none() {
+            *local = Local {
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                translation: [0.0; 3],
+            };
+        }
+    }
+    Ok(locals)
+}
+
+fn oneshot_envelope(elapsed: f64, duration: f64, blend_in: f64, blend_out: f64) -> f64 {
+    if duration <= 0.0 {
+        return 0.0;
+    }
+    let t = elapsed.clamp(0.0, duration);
+    let in_w = if blend_in > 1e-6 {
+        (t / blend_in).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let rem = (duration - t).max(0.0);
+    let out_w = if blend_out > 1e-6 {
+        (rem / blend_out).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    in_w.min(out_w)
+}
+
 /// The arms, loaded: mesh, skeleton, tree, clips, bind normals, action state, and the driver's state between frames.
 pub struct Arms {
     pub mesh: SkeletalMesh,
@@ -329,7 +482,18 @@ pub struct Arms {
     active_slot: Option<String>,
     active_clip: Option<String>,
     state: Option<DriverState>,
-    /// True when loaded natively from `.upk` without UModel `.psa` clips, driven by
+    /// Native `.upk` `AnimSequence` clips decoded directly from `GD_Siren_Streaming_SF.upk` (**UNVERIFIED**).
+    native_clips: Option<NativeHandsClips>,
+    native_idle_time: f64,
+    native_action_elapsed: f64,
+    native_action_duration: f64,
+    native_blend_in: f64,
+    native_blend_out: f64,
+    native_transition_from: Option<Vec<Local>>,
+    native_transition_elapsed: f64,
+    native_transition_duration: f64,
+    native_last_locals: Option<Vec<Local>>,
+    /// True when loaded natively from `.upk` without native `.upk` or UModel `.psa` clips, driven by
     /// `crate::viewmodel::evaluate_procedural_arms_pose` (**UNVERIFIED** host approximation).
     procedural: bool,
     proc_time: f64,
@@ -389,6 +553,16 @@ impl Arms {
             active_slot: None,
             active_clip: None,
             state: None,
+            native_clips: None,
+            native_idle_time: 0.0,
+            native_action_elapsed: 0.0,
+            native_action_duration: 0.0,
+            native_blend_in: 0.0,
+            native_blend_out: 0.0,
+            native_transition_from: None,
+            native_transition_elapsed: 0.0,
+            native_transition_duration: 0.0,
+            native_last_locals: None,
             procedural: false,
             proc_time: 0.0,
             proc_action_elapsed: 0.0,
@@ -400,9 +574,61 @@ impl Arms {
         Ok(arms)
     }
 
+    /// Builds [`Arms`] from a natively decoded `.upk` skeletal mesh driven by real decoded `.upk` `AnimSequence`
+    /// clips (`ow_assets::anim_seq::load_siren_hands_anim_sets`, **UNVERIFIED** in the running game).
+    pub fn from_native_clips(
+        mesh: SkeletalMesh,
+        skeleton: Skeleton,
+        tree: TreeDef,
+        clips: ClipLibrary,
+        normals: Vec<[f32; 3]>,
+        camera_bone: usize,
+        native_clips: NativeHandsClips,
+    ) -> Result<Arms, String> {
+        if camera_bone >= skeleton.bone_count() {
+            return Err(format!(
+                "camera bone index {camera_bone} out of range for {} bones",
+                skeleton.bone_count()
+            ));
+        }
+        if normals.len() != mesh.vertices.len() {
+            return Err("not one bind normal per vertex".into());
+        }
+        let mut arms = Arms {
+            mesh,
+            skeleton,
+            tree,
+            clips,
+            normals,
+            camera_bone,
+            actions: ArmsActionMap::default(),
+            active_action: ArmsAction::Idle,
+            active_slot: None,
+            active_clip: None,
+            state: None,
+            native_clips: Some(native_clips),
+            native_idle_time: 0.0,
+            native_action_elapsed: 0.0,
+            native_action_duration: 0.0,
+            native_blend_in: 0.0,
+            native_blend_out: 0.0,
+            native_transition_from: None,
+            native_transition_elapsed: 0.0,
+            native_transition_duration: 0.0,
+            native_last_locals: None,
+            procedural: false,
+            proc_time: 0.0,
+            proc_action_elapsed: 0.0,
+            proc_action_duration: 0.0,
+            weapon_family: WeaponFamily::Pistol,
+        };
+        arms.advance(0.0)?;
+        Ok(arms)
+    }
+
     /// Builds [`Arms`] from a natively decoded `.upk` skeletal mesh driven by clean-room procedural 2-bone IK posing
-    /// (`crate::viewmodel::evaluate_procedural_arms_pose`, **UNVERIFIED** host approximation used when no UModel
-    /// `.psa` clips are supplied via `--arms`).
+    /// (`crate::viewmodel::evaluate_procedural_arms_pose`, **UNVERIFIED** host approximation used only when no native
+    /// `.upk` or UModel `.psa` clips are available).
     pub fn from_native_procedural(
         mesh: SkeletalMesh,
         skeleton: Skeleton,
@@ -432,6 +658,16 @@ impl Arms {
             active_slot: None,
             active_clip: None,
             state: None,
+            native_clips: None,
+            native_idle_time: 0.0,
+            native_action_elapsed: 0.0,
+            native_action_duration: 0.0,
+            native_blend_in: 0.0,
+            native_blend_out: 0.0,
+            native_transition_from: None,
+            native_transition_elapsed: 0.0,
+            native_transition_duration: 0.0,
+            native_last_locals: None,
             procedural: true,
             proc_time: 0.0,
             proc_action_elapsed: 0.0,
@@ -442,13 +678,27 @@ impl Arms {
         Ok(arms)
     }
 
-    /// Whether these arms use clean-room procedural posing (zero-flag native `.upk` load) rather than `.psa` clips.
+    /// Whether these arms use clean-room procedural posing rather than native `.upk` or `.psa` clips.
     pub fn is_procedural(&self) -> bool {
         self.procedural
     }
 
-    /// Sets the active weapon family so procedural two-handed grip stances match the held gun (**UNVERIFIED**).
+    /// Whether these arms are driven by natively decoded `.upk` `AnimSequence` clips.
+    pub fn has_native_clips(&self) -> bool {
+        self.native_clips.is_some()
+    }
+
+    /// Sets the active weapon family so native `.upk` per-family clips (or procedural fallback stances) match the
+    /// held gun, cross-fading smoothly when switching slots (**UNVERIFIED**).
     pub fn set_weapon_family(&mut self, family: WeaponFamily) {
+        if self.weapon_family != family && self.native_clips.is_some() {
+            if let Some(prev) = self.native_last_locals.clone() {
+                self.native_transition_from = Some(prev);
+                self.native_transition_elapsed = 0.0;
+                self.native_transition_duration = 0.14;
+            }
+            self.native_idle_time = 0.0;
+        }
         self.weapon_family = family;
     }
 
@@ -489,6 +739,121 @@ impl Arms {
         &mut self,
         action: ArmsAction,
     ) -> Result<ActiveArmsAction, ArmsActionError> {
+        if let Some(native) = &self.native_clips {
+            if action == ArmsAction::Idle {
+                self.active_action = ArmsAction::Idle;
+                self.active_slot = None;
+                self.active_clip = None;
+                self.native_action_elapsed = 0.0;
+                self.native_action_duration = 0.0;
+                return Ok(self.active_action());
+            }
+            let (clip_name, duration, blend_in, blend_out, slot_label) = match action {
+                ArmsAction::Idle => unreachable!(),
+                ArmsAction::Fire => match native.fire_for(self.weapon_family) {
+                    Some(fire_clip) => {
+                        let c = fire_clip.clip();
+                        (
+                            c.name.clone(),
+                            clip_duration_secs(c),
+                            0.02,
+                            0.08,
+                            "native_fire",
+                        )
+                    }
+                    None => {
+                        return Err(ArmsActionError::MissingClip {
+                            action,
+                            candidates: vec!["Fire".into(), "ADD_Fire_Recoil".into()],
+                            not_yet: NotYet::not_read(
+                                format!(
+                                    "UNVERIFIED native fire clip absent for {:?}",
+                                    self.weapon_family
+                                ),
+                                ACTION_RECORD,
+                            ),
+                        });
+                    }
+                },
+                ArmsAction::Reload => match native.reload_for(self.weapon_family) {
+                    Some(c) => (
+                        c.name.clone(),
+                        clip_duration_secs(c),
+                        0.10,
+                        0.12,
+                        "native_reload",
+                    ),
+                    None => {
+                        return Err(ArmsActionError::MissingClip {
+                            action,
+                            candidates: vec!["Reload".into()],
+                            not_yet: NotYet::not_read(
+                                format!(
+                                    "UNVERIFIED native reload clip absent for {:?}",
+                                    self.weapon_family
+                                ),
+                                ACTION_RECORD,
+                            ),
+                        });
+                    }
+                },
+                ArmsAction::Equip => match native.equip_for(self.weapon_family) {
+                    Some(c) => (
+                        c.name.clone(),
+                        clip_duration_secs(c),
+                        0.05,
+                        0.10,
+                        "native_equip",
+                    ),
+                    None => {
+                        return Err(ArmsActionError::MissingClip {
+                            action,
+                            candidates: vec!["Draw".into(), "PickUp_Equip".into()],
+                            not_yet: NotYet::not_read(
+                                format!(
+                                    "UNVERIFIED native equip clip absent for {:?}",
+                                    self.weapon_family
+                                ),
+                                ACTION_RECORD,
+                            ),
+                        });
+                    }
+                },
+                ArmsAction::PhaselockCast => match native.phaselock_cast.as_ref() {
+                    Some(c) => (
+                        c.name.clone(),
+                        clip_duration_secs(c),
+                        0.08,
+                        0.12,
+                        "native_phaselock",
+                    ),
+                    None => {
+                        return Err(ArmsActionError::MissingClip {
+                            action,
+                            candidates: vec!["Phase_Lock_Lift".into()],
+                            not_yet: NotYet::not_read(
+                                "UNVERIFIED native Phase_Lock_Lift clip absent",
+                                ACTION_RECORD,
+                            ),
+                        });
+                    }
+                },
+            };
+            if !(duration.is_finite() && duration > 0.0) {
+                return Err(ArmsActionError::BadBinding {
+                    action,
+                    reason: format!("native clip {clip_name} has non-positive duration"),
+                });
+            }
+            self.active_action = action;
+            self.active_slot = Some(slot_label.to_string());
+            self.active_clip = Some(clip_name);
+            self.native_action_elapsed = 0.0;
+            self.native_action_duration = duration;
+            self.native_blend_in = blend_in;
+            self.native_blend_out = blend_out;
+            return Ok(self.active_action());
+        }
         if self.procedural {
             self.active_action = action;
             self.proc_action_elapsed = 0.0;
@@ -496,6 +861,7 @@ impl Arms {
                 ArmsAction::Idle => 0.0,
                 ArmsAction::Fire => 0.14,
                 ArmsAction::Reload => 1.25,
+                ArmsAction::Equip => 0.35,
                 ArmsAction::PhaselockCast => 0.55,
             };
             self.active_slot = (action != ArmsAction::Idle).then(|| "procedural".to_string());
@@ -639,6 +1005,153 @@ impl Arms {
     pub fn advance_steps(&mut self, steps: u32, step: f64) -> Result<Pose, String> {
         if !step.is_finite() || step < 0.0 {
             return Err(EvalError::BadStep.to_string());
+        }
+        if self.native_clips.is_some() {
+            let dt = f64::from(steps) * step;
+            self.native_idle_time += dt;
+            if self.native_transition_from.is_some() {
+                self.native_transition_elapsed += dt;
+                if self.native_transition_elapsed >= self.native_transition_duration {
+                    self.native_transition_from = None;
+                    self.native_transition_elapsed = 0.0;
+                    self.native_transition_duration = 0.0;
+                }
+            }
+            if self.active_action != ArmsAction::Idle {
+                self.native_action_elapsed += dt;
+                if self.native_action_elapsed >= self.native_action_duration {
+                    self.active_action = ArmsAction::Idle;
+                    self.active_slot = None;
+                    self.active_clip = None;
+                    self.native_action_elapsed = 0.0;
+                    self.native_action_duration = 0.0;
+                }
+            }
+            let native = self.native_clips.as_ref().expect("checked is_some");
+            let base = match native.idle_for(self.weapon_family) {
+                Some(idle_clip) => self
+                    .skeleton
+                    .sample(idle_clip, self.native_idle_time, Wrap::Loop)
+                    .map_err(|e| e.to_string())?
+                    .locals,
+                None => self.skeleton.bind.clone(),
+            };
+            let mut locals = match self.active_action {
+                ArmsAction::Idle => base,
+                ArmsAction::Fire => {
+                    let w = oneshot_envelope(
+                        self.native_action_elapsed,
+                        self.native_action_duration,
+                        self.native_blend_in,
+                        self.native_blend_out,
+                    );
+                    match native.fire_for(self.weapon_family) {
+                        Some(NativeFireClip::Additive(clip)) if w > 1e-6 => {
+                            let delta = sample_additive_locals(
+                                &self.skeleton,
+                                clip,
+                                self.native_action_elapsed,
+                            )?;
+                            apply_additive_locals(&self.skeleton, &base, &delta, w)
+                        }
+                        Some(NativeFireClip::Full(clip)) if w > 1e-6 => {
+                            let act = self
+                                .skeleton
+                                .sample(clip, self.native_action_elapsed, Wrap::Clamp)
+                                .map_err(|e| e.to_string())?
+                                .locals;
+                            base.iter()
+                                .zip(act)
+                                .map(|(&b, a)| blend_local(b, a, w))
+                                .collect()
+                        }
+                        _ => base,
+                    }
+                }
+                ArmsAction::Reload => {
+                    let w = oneshot_envelope(
+                        self.native_action_elapsed,
+                        self.native_action_duration,
+                        self.native_blend_in,
+                        self.native_blend_out,
+                    );
+                    match native.reload_for(self.weapon_family) {
+                        Some(clip) if w > 1e-6 => {
+                            let act = self
+                                .skeleton
+                                .sample(clip, self.native_action_elapsed, Wrap::Clamp)
+                                .map_err(|e| e.to_string())?
+                                .locals;
+                            base.iter()
+                                .zip(act)
+                                .map(|(&b, a)| blend_local(b, a, w))
+                                .collect()
+                        }
+                        _ => base,
+                    }
+                }
+                ArmsAction::Equip => {
+                    let w = oneshot_envelope(
+                        self.native_action_elapsed,
+                        self.native_action_duration,
+                        self.native_blend_in,
+                        self.native_blend_out,
+                    );
+                    match native.equip_for(self.weapon_family) {
+                        Some(clip) if w > 1e-6 => {
+                            let act = self
+                                .skeleton
+                                .sample(clip, self.native_action_elapsed, Wrap::Clamp)
+                                .map_err(|e| e.to_string())?
+                                .locals;
+                            base.iter()
+                                .zip(act)
+                                .map(|(&b, a)| blend_local(b, a, w))
+                                .collect()
+                        }
+                        _ => base,
+                    }
+                }
+                ArmsAction::PhaselockCast => {
+                    let w = oneshot_envelope(
+                        self.native_action_elapsed,
+                        self.native_action_duration,
+                        self.native_blend_in,
+                        self.native_blend_out,
+                    );
+                    match native.phaselock_cast.as_ref() {
+                        Some(clip) if w > 1e-6 => {
+                            let act = self
+                                .skeleton
+                                .sample(clip, self.native_action_elapsed, Wrap::Clamp)
+                                .map_err(|e| e.to_string())?
+                                .locals;
+                            base.iter()
+                                .zip(act)
+                                .map(|(&b, a)| blend_local(b, a, w))
+                                .collect()
+                        }
+                        _ => base,
+                    }
+                }
+            };
+            if let Some(prev) = &self.native_transition_from
+                && prev.len() == locals.len()
+                && self.native_transition_duration > 1e-6
+            {
+                let alpha =
+                    (self.native_transition_elapsed / self.native_transition_duration).clamp(0.0, 1.0);
+                locals = prev
+                    .iter()
+                    .zip(locals)
+                    .map(|(&p, cur)| blend_local(p, cur, alpha))
+                    .collect();
+            }
+            self.native_last_locals = Some(locals.clone());
+            return self
+                .skeleton
+                .pose_from_locals(locals)
+                .map_err(|e| e.to_string());
         }
         if self.procedural {
             let dt = f64::from(steps) * step;
@@ -792,9 +1305,19 @@ impl ArmsLayer {
         self.feel_offset = offset;
     }
 
-    /// Updates the held weapon family for procedural arm grip stances.
+    /// Updates the held weapon family for native `.upk` per-family clips or procedural arm grip stances.
     pub fn set_weapon_family(&mut self, family: WeaponFamily) {
         self.arms.set_weapon_family(family);
+    }
+
+    /// Whether the underlying arms use procedural 2-bone IK fallback rather than real `.upk` / `.psa` clips.
+    pub fn is_procedural(&self) -> bool {
+        self.arms.is_procedural()
+    }
+
+    /// Whether the underlying arms are driven by natively decoded `.upk` `AnimSequence` clips.
+    pub fn has_native_clips(&self) -> bool {
+        self.arms.has_native_clips()
     }
 
     /// Shared first-person reverse-Z depth texture view produced by the most recent arms draw, for drawing an

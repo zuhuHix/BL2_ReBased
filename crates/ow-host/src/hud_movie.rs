@@ -522,6 +522,9 @@ impl Bl2HudState {
                     st.max_shield = None;
                 }
             }
+            if let Some(lvl) = h.exp_level {
+                st.level = u32::try_from(lvl.max(1)).unwrap_or(1);
+            }
             if let Some(clip) = h.ammo_in_clip {
                 st.ammo_in_clip = clip.max(0);
             }
@@ -630,6 +633,9 @@ impl Bl2HudState {
                     st.max_shield = None;
                 }
                 _ => {}
+            }
+            if let Some(lvl) = h.exp_level {
+                st.level = u32::try_from(lvl.max(1)).unwrap_or(1);
             }
             if let Some(clip) = h.ammo_in_clip {
                 st.ammo_in_clip = clip.max(0);

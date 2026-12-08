@@ -1785,3 +1785,63 @@ fn gameplay_world_binds_blink_and_leviathan_gate_in_off_and_populates_initial_hu
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn build_hud_snapshot_reads_live_pri_exp_level_across_numeric_kinds() {
+    for (kind, value, expected) in [
+        (PropKind::Int, Value::Int(1), Some(1)),
+        (PropKind::IntAttribute, Value::Int(14), Some(14)),
+        (PropKind::Float, Value::Float(7.0), Some(7)),
+        (PropKind::FloatAttribute, Value::Float(50.4), Some(50)),
+        (PropKind::Float, Value::Float(f32::NAN), None),
+    ] {
+        let mut space = ObjectSpace::new();
+        let obj_cls = add_class(&mut space, "Core.Object", None, &[]);
+        let actor_cls = add_class(&mut space, "Engine.Actor", Some(obj_cls), &[]);
+        let any_obj = PropKind::Object { class: obj_cls };
+        let pri_cls = add_class(
+            &mut space,
+            "WillowGame.WillowPlayerReplicationInfo",
+            Some(actor_cls),
+            &[("ExpLevel", kind)],
+        );
+        let ctrl_cls = add_class(
+            &mut space,
+            "WillowGame.WillowPlayerController",
+            Some(actor_cls),
+            &[
+                ("Pawn", any_obj.clone()),
+                ("PlayerReplicationInfo", PropKind::Object { class: pri_cls }),
+            ],
+        );
+        let pawn_cls = add_class(
+            &mut space,
+            "WillowGame.WillowPlayerPawn",
+            Some(actor_cls),
+            &[("PlayerReplicationInfo", PropKind::Object { class: pri_cls })],
+        );
+        let pri = space.alloc(pri_cls, "PRI_0", None, Origin::Runtime).unwrap();
+        let ctrl = space.alloc(ctrl_cls, "PC_0", None, Origin::Runtime).unwrap();
+        let pawn = space.alloc(pawn_cls, "Pawn_0", None, Origin::Runtime).unwrap();
+
+        let defs = DefStore::new_empty();
+        let sys = Rc::new(AttributeSystem::standard().unwrap());
+        let vm = Vm::new(space, defs, sys, ParityMode::Off);
+        let mut world = World::new(vm, default_balance(), &[]).unwrap();
+        write_prop(&mut world, pri, "ExpLevel", value);
+        write_prop(&mut world, ctrl, "PlayerReplicationInfo", Value::Object(Some(pri)));
+        write_prop(&mut world, ctrl, "Pawn", Value::Object(Some(pawn)));
+
+        let gw = GameplayWorld::new(
+            world,
+            flat_arena(),
+            empty_nav(),
+            Gun::new(Ok(WeaponStats::new(10.0, 0.1, Some(1.0), Some(1000.0)))),
+            true,
+        )
+        .unwrap()
+        .with_player_handles(Some(ctrl), Some(pawn));
+
+        assert_eq!(gw.initial_hud().exp_level, expected);
+    }
+}
