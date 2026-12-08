@@ -24,6 +24,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 pub mod draw;
 pub mod doors;
+pub mod loot;
+pub mod vendors;
 pub mod down;
 pub mod render;
 pub mod camera;

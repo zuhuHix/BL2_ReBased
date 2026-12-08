@@ -17,6 +17,7 @@ use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
 use wgpu::util::DeviceExt;
 
 use crate::frame::Mat4;
+use crate::loot::LootBeamVisual;
 use crate::render::{DEPTH_FORMAT, FRONT_FACE, capture_order};
 
 /// Hard cap on simultaneously rendered VFX quads so dynamic GPU vertex uploads stay strictly bounded.
@@ -65,6 +66,8 @@ pub const DEFAULT_PHASELOCK_COLOR: [f32; 3] = [0.82, 0.20, 1.0];
 const SHAPE_TRACER: f32 = 0.0;
 const SHAPE_MUZZLE: f32 = 1.0;
 const SHAPE_SPARK: f32 = 2.0;
+const SHAPE_LOOT_BEAM: f32 = 3.0;
+const SHAPE_LOOT_GEM: f32 = 4.0;
 
 const PART_CORE_SPHERE: f32 = 0.0;
 const PART_RING_A: f32 = 1.0;
@@ -134,7 +137,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let flare = exp(-r * 2.9) * (0.35 + 0.65 * rays) * (1.0 - smoothstep(0.15, 1.0, r));
         mask = clamp(core + flare, 0.0, 1.0);
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.96, 0.85) * 3.0, clamp(core * 0.75, 0.0, 1.0));
-    } else {
+    } else if (shape < 2.5) {
         // Impact spark glow (UNVERIFIED).
         if (r >= 1.0) {
             discard;
@@ -142,6 +145,30 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let core = exp(-dot(uv, uv) * 6.0);
         mask = core * (1.0 - smoothstep(0.12, 1.0, r));
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.95, 0.82) * 2.6, clamp(core * 0.6, 0.0, 1.0));
+    } else if (shape < 3.5) {
+        // Borderlands vertical rarity light pillar: hot core + soft rarity outer halo + rising shimmer (UNVERIFIED).
+        let t_h = clamp((uv.y + 1.0) * 0.5, 0.0, 1.0);
+        let width_scale = mix(1.0, 0.55, t_h);
+        let x_n = uv.x / max(width_scale, 0.25);
+        let core = exp(-x_n * x_n * 18.0);
+        let halo = exp(-x_n * x_n * 3.2) * 0.52;
+        let base_flare = exp(-t_h * 5.0) * 0.45;
+        let top_fade = pow(clamp(1.0 - t_h, 0.0, 1.0), 1.35);
+        let bottom_fade = smoothstep(0.0, 0.04, t_h);
+        let shimmer = 0.86 + 0.14 * sin(t_h * 18.0 - phase * 4.5);
+        mask = (core + halo + base_flare * halo) * top_fade * bottom_fade * shimmer;
+        rgb = mix(in.color.rgb * 1.45, vec3<f32>(1.0, 0.99, 0.96) * 2.1, clamp(core * 0.58, 0.0, 1.0));
+    } else {
+        // Floating 3D loot pickup core gem: crisp diamond energy core + soft pulsing halo (UNVERIFIED).
+        if (r >= 1.0) {
+            discard;
+        }
+        let diamond = abs(uv.x) + abs(uv.y);
+        let core = smoothstep(0.58, 0.08, diamond);
+        let halo = exp(-r * r * 4.2) * 0.55;
+        let pulse = 0.90 + 0.10 * sin(phase * 5.2);
+        mask = clamp((core + halo) * pulse, 0.0, 1.0) * (1.0 - smoothstep(0.45, 1.0, r));
+        rgb = mix(in.color.rgb * 1.5, vec3<f32>(1.0, 0.99, 0.95) * 2.2, clamp(core * 0.65, 0.0, 1.0));
     }
 
     let alpha = clamp(mask * in.color.a, 0.0, 1.0);
@@ -639,6 +666,7 @@ pub struct VfxState {
     muzzle_flashes: Vec<MuzzleFlashEffect>,
     sparks: Vec<SparkEffect>,
     phaselock: Option<PhaselockOrb>,
+    loot_beams: Vec<LootBeamVisual>,
 }
 
 impl VfxState {
@@ -652,6 +680,7 @@ impl VfxState {
         self.muzzle_flashes.clear();
         self.sparks.clear();
         self.phaselock = None;
+        self.loot_beams.clear();
         self.elapsed = 0.0;
     }
 
@@ -666,6 +695,7 @@ impl VfxState {
             && self.muzzle_flashes.is_empty()
             && self.sparks.is_empty()
             && self.phaselock.is_none()
+            && self.loot_beams.is_empty()
     }
 
     pub fn tracer_count(&self) -> usize {
@@ -682,6 +712,18 @@ impl VfxState {
 
     pub fn phaselock_orb(&self) -> Option<&PhaselockOrb> {
         self.phaselock.as_ref()
+    }
+
+    pub fn loot_beam_count(&self) -> usize {
+        self.loot_beams.len()
+    }
+
+    /// Replaces the active 3D Borderlands rarity loot beams (filtering non-finite/invalid entries cleanly).
+    pub fn set_loot_beams(&mut self, beams: &[LootBeamVisual]) {
+        self.loot_beams.clear();
+        for b in beams.iter().filter(|b| b.is_valid()).take(MAX_VFX_QUADS / 4) {
+            self.loot_beams.push(b.clone());
+        }
     }
 
     /// Deterministically advances all active effects by `dt` seconds and expires finished ones.
@@ -1052,7 +1094,10 @@ pub fn build_vfx_vertices(
     ])
     .ok_or_else(|| "VFX camera_up must be non-zero".to_string())?;
 
-    let quad_effects_total = state.muzzle_flashes.len() + state.tracers.len() + state.sparks.len();
+    let quad_effects_total = state.muzzle_flashes.len()
+        + state.tracers.len()
+        + state.sparks.len()
+        + state.loot_beams.len().saturating_mul(2);
     if quad_effects_total == 0 {
         return Ok((Vec::new(), 0));
     }
@@ -1122,6 +1167,45 @@ pub fn build_vfx_vertices(
             0.0,
             [s.color[0], s.color[1], s.color[2], alpha],
             [SHAPE_SPARK, t],
+        );
+    }
+
+    // 4. Borderlands vertical rarity loot pillars + floating pickup core gems.
+    for (idx, beam) in state.loot_beams.iter().enumerate() {
+        if quads >= MAX_VFX_QUADS {
+            break;
+        }
+        let phase = state.elapsed + (idx as f32) * 0.73;
+        let top = [beam.position[0], beam.position[1], beam.position[2] + beam.height];
+        let pillar_half_width = (beam.radius * 2.2).clamp(2.5, 18.0);
+        push_beam(
+            &mut bytes,
+            &mut quads,
+            beam.position,
+            top,
+            pillar_half_width,
+            cam_pos,
+            right,
+            up,
+            [beam.color_rgb[0], beam.color_rgb[1], beam.color_rgb[2], 0.92],
+            [SHAPE_LOOT_BEAM, phase],
+        );
+        if quads >= MAX_VFX_QUADS {
+            break;
+        }
+        let bob = (sin_f64(f64::from(phase) * 3.1) * 3.5) as f32;
+        let gem_pos = [beam.position[0], beam.position[1], beam.position[2] + 12.0 + bob];
+        let gem_half_size = (beam.radius * 2.5).clamp(6.5, 15.0);
+        push_billboard(
+            &mut bytes,
+            &mut quads,
+            gem_pos,
+            gem_half_size,
+            right,
+            up,
+            0.0,
+            [beam.color_rgb[0], beam.color_rgb[1], beam.color_rgb[2], 0.98],
+            [SHAPE_LOOT_GEM, phase],
         );
     }
 

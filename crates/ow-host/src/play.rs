@@ -58,7 +58,11 @@ use crate::frame::{self, Mat4, Placement, rotator_axes};
 use crate::hud_movie::Bl2HudState;
 use crate::lighting::DynamicLight;
 use crate::loadout::{
-    PhaselockCastResult, PhaselockPlayState, PhaselockTargetCandidate, PlayLoadout, WeaponFamily, WeaponFeel,
+    LoadoutSlot, MAX_LOADOUT_SLOTS, PhaselockCastResult, PhaselockPlayState, PhaselockTargetCandidate,
+    PlayLoadout, WeaponFamily, WeaponFeel,
+};
+use crate::loot::{
+    DEFAULT_STARTING_MONEY, LootAimTarget, LootPickupKind, LootTransformUpdate, LootWorldState,
 };
 use crate::material::BspMaterialPaths;
 use crate::movement::collide::{CollisionWorld, Shape};
@@ -73,11 +77,12 @@ use crate::render::{
 };
 use crate::sim::{
     GameplayStop, HostCommand, HudSnapshot, LoadoutHudView, PlayActions, PlayInput, ShotVfxEvent, ShotView,
-    SimError, Simulation, Snapshot, UiSnapshot, ViewPose,
+    SimError, Simulation, Snapshot, UiSnapshot, ViewPose, WorldAudioCue,
 };
 use crate::terrain_draw::TerrainRenderer;
+use crate::vendors::{VendorOverlayView, VendorTransactionContext, VendorsState, family_index};
 use crate::vfx::{PhaselockOrb, VfxRenderer, VfxState};
-use crate::viewmodel::LoadoutVisuals;
+use crate::viewmodel::{LoadoutVisuals, WeaponVisualSlot};
 use crate::weapon::{Gun, RangeSource, Shot, TraceTarget};
 use crate::world::{WorldFrame, WorldTick};
 
@@ -160,6 +165,12 @@ impl ActionBridge {
             if actions.slot_cycle != 0 {
                 pending.slot_cycle = pending.slot_cycle.saturating_add(actions.slot_cycle);
             }
+            if actions.ui_nav != 0 {
+                pending.ui_nav = pending.ui_nav.saturating_add(actions.ui_nav);
+            }
+            pending.ui_tab_toggle |= actions.ui_tab_toggle;
+            pending.ui_confirm |= actions.ui_confirm;
+            pending.ui_cancel |= actions.ui_cancel;
         }
     }
 
@@ -194,6 +205,11 @@ pub struct InputCollector {
     /// Direct 1-based weapon slot press (`1`..`4`) and mouse-wheel scroll cycle delta latched since last message (G4).
     slot_select: Option<u8>,
     slot_cycle: i32,
+    /// Vendor overlay navigation/confirm/cancel presses latched since the last message (lane I2).
+    ui_nav: i32,
+    ui_tab_toggle: bool,
+    ui_confirm: bool,
+    ui_cancel: bool,
     /// Optional bridge delivering one-shot action presses to `PlayWorld` during `take()`.
     action_bridge: Option<ActionBridge>,
 }
@@ -211,7 +227,7 @@ impl InputCollector {
         self
     }
 
-    /// Drains pending `E` (interact), `R` (reload), `F` (Phaselock), and weapon-slot inputs directly.
+    /// Drains pending `E` (interact), `R` (reload), `F` (Phaselock), weapon-slot, and vendor-UI inputs directly.
     pub fn take_actions(&mut self) -> PlayActions {
         let mut actions = PlayActions::new(
             std::mem::take(&mut self.interact),
@@ -220,6 +236,10 @@ impl InputCollector {
         );
         actions.slot_select = self.slot_select.take();
         actions.slot_cycle = std::mem::take(&mut self.slot_cycle);
+        actions.ui_nav = std::mem::take(&mut self.ui_nav);
+        actions.ui_tab_toggle = std::mem::take(&mut self.ui_tab_toggle);
+        actions.ui_confirm = std::mem::take(&mut self.ui_confirm);
+        actions.ui_cancel = std::mem::take(&mut self.ui_cancel);
         actions
     }
 
@@ -279,13 +299,42 @@ impl InputCollector {
         }
         let press = down && !repeat;
         match code {
-            KeyCode::Escape if press => self.want_grab = false,
+            KeyCode::Escape if press => {
+                self.want_grab = false;
+                if self.interactive {
+                    self.ui_cancel = true;
+                }
+            }
             KeyCode::F1 if press => self.toggle_fly = true,
             _ if !self.interactive => {}
-            KeyCode::KeyW => self.held.forward = down,
-            KeyCode::KeyS => self.held.back = down,
-            KeyCode::KeyA => self.held.left = down,
-            KeyCode::KeyD => self.held.right = down,
+            KeyCode::KeyW => {
+                self.held.forward = down;
+                if press {
+                    self.ui_nav = self.ui_nav.saturating_sub(1);
+                }
+            }
+            KeyCode::KeyS => {
+                self.held.back = down;
+                if press {
+                    self.ui_nav = self.ui_nav.saturating_add(1);
+                }
+            }
+            KeyCode::KeyA => {
+                self.held.left = down;
+                if press {
+                    self.ui_tab_toggle = true;
+                }
+            }
+            KeyCode::KeyD => {
+                self.held.right = down;
+                if press {
+                    self.ui_tab_toggle = true;
+                }
+            }
+            KeyCode::ArrowUp if press => self.ui_nav = self.ui_nav.saturating_sub(1),
+            KeyCode::ArrowDown if press => self.ui_nav = self.ui_nav.saturating_add(1),
+            KeyCode::Tab | KeyCode::ArrowLeft | KeyCode::ArrowRight if press => self.ui_tab_toggle = true,
+            KeyCode::Enter | KeyCode::NumpadEnter if press => self.ui_confirm = true,
             KeyCode::KeyE => {
                 self.held.up = down;
                 if press {
@@ -333,6 +382,10 @@ impl InputCollector {
         self.phaselock = false;
         self.slot_select = None;
         self.slot_cycle = 0;
+        self.ui_nav = 0;
+        self.ui_tab_toggle = false;
+        self.ui_confirm = false;
+        self.ui_cancel = false;
         self.want_grab = false;
     }
 
@@ -368,6 +421,10 @@ impl InputCollector {
             );
             actions.slot_select = self.slot_select.take();
             actions.slot_cycle = std::mem::take(&mut self.slot_cycle);
+            actions.ui_nav = std::mem::take(&mut self.ui_nav);
+            actions.ui_tab_toggle = std::mem::take(&mut self.ui_tab_toggle);
+            actions.ui_confirm = std::mem::take(&mut self.ui_confirm);
+            actions.ui_cancel = std::mem::take(&mut self.ui_cancel);
             bridge.push(actions);
         }
         out.toggle_fly = std::mem::take(&mut self.toggle_fly);
@@ -471,6 +528,10 @@ pub struct PlayWorld {
     phaselock_latched: bool,
     slot_select_latched: Option<u8>,
     slot_cycle_latched: i32,
+    ui_nav_latched: i32,
+    ui_tab_toggle_latched: bool,
+    ui_confirm_latched: bool,
+    ui_cancel_latched: bool,
     action_bridge: Option<ActionBridge>,
     /// Turn received and not yet stepped, rotator units (yaw, pitch).
     turn: (i32, i32),
@@ -511,6 +572,23 @@ pub struct PlayWorld {
     doors: DoorsState,
     /// Dynamic collision-source toggles queued for `GameplayWorld` (`(source, enabled)`, lane I1).
     pending_collision_toggles: Vec<(u32, bool)>,
+    /// Interactive Sanctuary loot containers & 3D ground pickups (lane I2; UNVERIFIED host stand-in).
+    loot: LootWorldState,
+    /// Interactive Sanctuary vending machines & shop overlay state (lane I2; UNVERIFIED host stand-in).
+    vendors: VendorsState,
+    /// Player Credits wallet (`$` balance; lane I2, UNVERIFIED host stand-in).
+    player_money: u32,
+    /// Host-tracked player HP & max HP for health vials and Dr. Zed's Health Now! (synced to `HudSnapshot`).
+    host_health: f32,
+    host_max_health: f32,
+    /// Cumulative host-side healing bonus applied on top of VM pawn health (clamped to `max_health`, lane I2).
+    host_heal_bonus: f32,
+    /// Per-family reserve ammo pools `[Pistol, SMG, AR, Shotgun, Sniper, Launcher]` and max caps (lane I2).
+    ammo_reserves: [i32; 6],
+    ammo_caps: [i32; 6],
+    /// Monotonic loadout revision bumped on loot/vendor weapon changes so `PlayDrawer` syncs 3D Gestalt meshes.
+    loadout_revision: u64,
+    last_emitted_loadout_revision: u64,
 }
 
 impl PlayWorld {
@@ -538,6 +616,10 @@ impl PlayWorld {
             phaselock_latched: false,
             slot_select_latched: None,
             slot_cycle_latched: 0,
+            ui_nav_latched: 0,
+            ui_tab_toggle_latched: false,
+            ui_confirm_latched: false,
+            ui_cancel_latched: false,
             action_bridge: None,
             turn: (0, 0),
             fly: None,
@@ -565,6 +647,16 @@ impl PlayWorld {
             last_ui: None,
             doors: DoorsState::empty(),
             pending_collision_toggles: Vec::new(),
+            loot: LootWorldState::empty(),
+            vendors: VendorsState::empty(),
+            player_money: DEFAULT_STARTING_MONEY,
+            host_health: crate::hud_movie::PLAY_FALLBACK_HEALTH,
+            host_max_health: crate::hud_movie::PLAY_FALLBACK_HEALTH,
+            host_heal_bonus: 0.0,
+            ammo_reserves: [156, 270, 210, 60, 54, 9],
+            ammo_caps: [210, 360, 280, 80, 72, 12],
+            loadout_revision: 0,
+            last_emitted_loadout_revision: 0,
         }
     }
 
@@ -577,6 +669,72 @@ impl PlayWorld {
     /// Read-only view of the interactive door controller.
     pub fn doors(&self) -> &DoorsState {
         &self.doors
+    }
+
+    /// Attaches interactive Sanctuary loot containers and 3D ground pickups (lane I2; UNVERIFIED host stand-in).
+    pub fn with_loot(mut self, loot: LootWorldState) -> PlayWorld {
+        self.loot = loot;
+        self
+    }
+
+    /// Read-only view of the interactive loot container & pickup controller.
+    pub fn loot(&self) -> &LootWorldState {
+        &self.loot
+    }
+
+    /// Attaches interactive Sanctuary vending machines (lane I2; UNVERIFIED host stand-in).
+    pub fn with_vendors(mut self, vendors: VendorsState) -> PlayWorld {
+        self.vendors = vendors;
+        self
+    }
+
+    /// Read-only view of the interactive vending machine controller.
+    pub fn vendors(&self) -> &VendorsState {
+        &self.vendors
+    }
+
+    /// Overrides the starting `$` wallet balance (default [`DEFAULT_STARTING_MONEY`] = `$250`).
+    pub fn with_money(mut self, money: u32) -> PlayWorld {
+        self.player_money = money;
+        self
+    }
+
+    /// Current `$` Credits wallet balance.
+    pub fn player_money(&self) -> u32 {
+        self.player_money
+    }
+
+    /// Overrides host-tracked player health / max health (useful for testing Health Vial / Dr. Zed healing).
+    pub fn with_host_health(mut self, health: f32, max_health: f32) -> PlayWorld {
+        if max_health.is_finite() && max_health > 0.0 {
+            self.host_max_health = max_health;
+            self.host_health = if health.is_finite() {
+                health.clamp(0.0, max_health)
+            } else {
+                max_health
+            };
+        }
+        self
+    }
+
+    /// Current host-tracked player health.
+    pub fn host_health(&self) -> f32 {
+        self.host_health
+    }
+
+    /// Current per-family reserve ammo pool for `family`.
+    pub fn ammo_reserve_for(&self, family: WeaponFamily) -> i32 {
+        self.ammo_reserves[family_index(family)]
+    }
+
+    /// Read-only view of Maya's live 4-slot loadout, if attached.
+    pub fn loadout(&self) -> Option<&PlayLoadout> {
+        self.loadout.as_ref()
+    }
+
+    /// Current monotonic loadout revision counter.
+    pub fn loadout_revision(&self) -> u64 {
+        self.loadout_revision
     }
 
     /// Connects an [`ActionBridge`] populated by [`InputCollector::take`] so interactive `E`/`R`/`F` presses reach
@@ -671,6 +829,136 @@ impl PlayWorld {
             && let Some(slot) = loadout.active_slot_mut()
         {
             slot.gun.sync_ammo(cur, total_ammo);
+            if let Some(total) = total_ammo {
+                let fi = family_index(slot.weapon_type);
+                let reserve = total.saturating_sub(cur).clamp(0, self.ammo_caps[fi]);
+                self.ammo_reserves[fi] = reserve;
+            }
+        }
+    }
+
+    /// Synchronizes all loadout slots (and active `self.gun` / `pending_gun_swap`) matching `family` with the
+    /// updated host reserve ammo pool in `self.ammo_reserves`.
+    fn apply_ammo_reserve_to_loadout(&mut self, family: WeaponFamily) {
+        let reserve = self.ammo_reserves[family_index(family)].max(0);
+        let mut active_updated = None;
+        if let Some(loadout) = self.loadout.as_mut() {
+            let active_idx = loadout.active_index();
+            for (idx, slot) in loadout.slots.iter_mut().enumerate() {
+                if slot.weapon_type != family {
+                    continue;
+                }
+                let in_clip = slot.gun.ammo().map(|a| a.in_clip).unwrap_or(0);
+                let total = in_clip.saturating_add(reserve);
+                slot.gun.sync_ammo(in_clip, Some(total));
+                if idx == active_idx {
+                    active_updated = Some((in_clip, total, slot.gun.clone()));
+                }
+            }
+        }
+        if let Some((in_clip, total, gun_clone)) = active_updated {
+            self.gun.sync_ammo(in_clip, Some(total));
+            self.pending_gun_swap = Some(gun_clone);
+            if let Some(hud) = self.last_hud.as_mut() {
+                hud.ammo_total = Some(total);
+            }
+        }
+    }
+
+    /// Activates the currently selected weapon slot after a chest weapon pickup, vendor purchase, or weapon sale.
+    fn sync_loadout_mutation(&mut self, frame_arms_action: &mut Option<ArmsAction>) {
+        self.loadout_revision = self.loadout_revision.saturating_add(1);
+        self.weapon_feel.kick_equip();
+        self.crosshair_bloom = 0.0;
+        if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
+            let fam = slot.weapon_type;
+            let reserve = self.ammo_reserves[family_index(fam)].max(0);
+            let mut updated_gun = slot.gun.clone();
+            if let Some(ammo) = updated_gun.ammo() {
+                let total = ammo.in_clip.saturating_add(reserve);
+                updated_gun.sync_ammo(ammo.in_clip, Some(total));
+                if let Some(hud) = self.last_hud.as_mut() {
+                    hud.ammo_in_clip = Some(ammo.in_clip);
+                    hud.ammo_clip_size = Some(ammo.clip_size);
+                    hud.ammo_total = Some(total);
+                }
+            }
+            self.gun = updated_gun.clone();
+            self.pending_gun_swap = Some(updated_gun);
+            *frame_arms_action = Some(ArmsAction::Equip);
+        }
+    }
+
+    /// Applies a collected 3D ground loot pickup onto player wallet, reserve ammo, HP, or Maya's 4-slot loadout.
+    fn apply_collected_pickup(
+        &mut self,
+        collected: crate::loot::CollectedPickup,
+        frame_arms_action: &mut Option<ArmsAction>,
+    ) {
+        match collected.kind {
+            LootPickupKind::Cash { amount } => {
+                let next = ow_mission::vendors::capped_currency_amount(
+                    0,
+                    (self.player_money as i32).saturating_add(amount as i32),
+                );
+                self.player_money = u32::try_from(next.max(0)).unwrap_or(self.player_money);
+                if self.echo {
+                    println!("loot: picked up ${amount} Cash (wallet: ${})", self.player_money);
+                }
+            }
+            LootPickupKind::Ammo { family, amount } => {
+                let fi = family_index(family);
+                self.ammo_reserves[fi] = self.ammo_reserves[fi].saturating_add(amount).min(self.ammo_caps[fi]);
+                self.apply_ammo_reserve_to_loadout(family);
+                if self.echo {
+                    println!(
+                        "loot: picked up {amount} {} Ammo (reserve: {}/{})",
+                        family.label(),
+                        self.ammo_reserves[fi],
+                        self.ammo_caps[fi]
+                    );
+                }
+            }
+            LootPickupKind::Health { amount } => {
+                if amount.is_finite() && amount > 0.0 {
+                    let before = self.host_health;
+                    self.host_health = (self.host_health + amount).min(self.host_max_health);
+                    let gained = (self.host_health - before).max(0.0);
+                    self.host_heal_bonus = (self.host_heal_bonus + gained).min(self.host_max_health);
+                    if let Some(hud) = self.last_hud.as_mut() {
+                        hud.health = Some(self.host_health);
+                        hud.max_health = Some(self.host_max_health);
+                    }
+                    if self.echo {
+                        println!(
+                            "loot: picked up Health Vial (+{} HP -> {}/{})",
+                            amount.round() as i32,
+                            self.host_health.round() as i32,
+                            self.host_max_health.round() as i32
+                        );
+                    }
+                }
+            }
+            LootPickupKind::Weapon { slot } => {
+                let title = slot.formatted_title();
+                let rarity = slot.rarity_name.clone();
+                if let Some(loadout) = self.loadout.as_mut() {
+                    if loadout.slots.len() < MAX_LOADOUT_SLOTS {
+                        loadout.slots.push(*slot);
+                        let new_idx = loadout.slots.len() - 1;
+                        loadout.select_slot(new_idx);
+                    } else {
+                        let active = loadout.active_index().min(loadout.slots.len() - 1);
+                        loadout.slots[active] = *slot;
+                    }
+                } else {
+                    self.loadout = Some(PlayLoadout::new(vec![*slot]));
+                }
+                self.sync_loadout_mutation(frame_arms_action);
+                if self.echo {
+                    println!("loot: equipped [{rarity}] {title}");
+                }
+            }
         }
     }
 
@@ -700,7 +988,15 @@ impl PlayWorld {
                 self.gun.is_reloading() || slot.gun.is_reloading(),
             )
         };
-        let ammo_reserve = ammo_total.map(|total| (total - ammo_in_clip.unwrap_or(0)).max(0));
+        let ammo_reserve = ammo_total
+            .map(|total| (total - ammo_in_clip.unwrap_or(0)).max(0))
+            .or_else(|| {
+                if !self.loot.is_empty() || !self.vendors.is_empty() {
+                    Some(self.ammo_reserves[family_index(slot.weapon_type)])
+                } else {
+                    None
+                }
+            });
         Some(LoadoutHudView {
             slot_index: loadout.active_index(),
             slot_count: loadout.len(),
@@ -862,8 +1158,10 @@ impl PlayWorld {
                 None => Some(FlyCamera::at(self.view(1.0).eye, self.view(1.0).rotation)),
             };
         }
-        // Gate pawn inputs through active DownConstraints (debug FlyCamera bypasses pawn gating).
-        let effective = if self.down_constraints_active && self.fly.is_none() {
+        // Gate pawn inputs through active DownConstraints or open Vendor Overlay (debug FlyCamera bypasses).
+        let effective = if self.vendors.is_open() && self.fly.is_none() {
+            PlayInput::default()
+        } else if self.down_constraints_active && self.fly.is_none() {
             self.down_constraints.gate_play_input(*input)
         } else {
             *input
@@ -871,6 +1169,12 @@ impl PlayWorld {
         self.held = effective;
         self.fire = effective.fire;
         self.fire_latched |= effective.fire;
+        if self.vendors.is_open() && self.fly.is_none() {
+            self.fire = false;
+            self.fire_latched = false;
+            self.jump = false;
+            self.turn = (0, 0);
+        }
         match self.fly.as_mut() {
             Some(fly) => {
                 fly.yaw = (f64::from(fly.yaw) + f64::from(input.yaw)).rem_euclid(65536.0) as f32;
@@ -910,6 +1214,12 @@ impl PlayWorld {
         if actions.slot_cycle != 0 {
             self.slot_cycle_latched = self.slot_cycle_latched.saturating_add(actions.slot_cycle);
         }
+        if actions.ui_nav != 0 {
+            self.ui_nav_latched = self.ui_nav_latched.saturating_add(actions.ui_nav);
+        }
+        self.ui_tab_toggle_latched |= actions.ui_tab_toggle;
+        self.ui_confirm_latched |= actions.ui_confirm;
+        self.ui_cancel_latched |= actions.ui_cancel;
     }
 
     /// The view at `alpha` (0: the step before the last, 1: the last) of the way between the last two steps.
@@ -993,14 +1303,85 @@ impl Simulation for PlayWorld {
         let mut frame_shot_vfx: Vec<ShotVfxEvent> = Vec::new();
         let mut frame_door_updates: Vec<DoorTransformUpdate> = Vec::new();
         let mut frame_door_audio_cues: Vec<DoorAudioCue> = Vec::new();
+        let mut frame_world_audio_cues: Vec<WorldAudioCue> = Vec::new();
+        let mut frame_loot_updates: Vec<LootTransformUpdate> = Vec::new();
         while self.accumulator >= dt && taken < MAX_STEPS_PER_FRAME && !self.finished() {
             let Some((segment, mut input)) = self.next_input() else { break };
             // Segments the cursor passed without a tick end where the previous one did.
             if let Some(segment) = segment {
                 self.report_segments_before(segment);
             }
-            let (mut actions, slot_cycle) = self.step_actions(segment);
+            let (mut actions, mut slot_cycle) = self.step_actions(segment);
             let mut held = self.trigger(segment);
+            let ui_nav = std::mem::take(&mut self.ui_nav_latched);
+            let ui_tab_toggle = std::mem::take(&mut self.ui_tab_toggle_latched);
+            let ui_confirm = std::mem::take(&mut self.ui_confirm_latched);
+            let ui_cancel = std::mem::take(&mut self.ui_cancel_latched);
+
+            // Interaction priority #1: when the interactive vendor menu is open, pause movement/mouselook/firing
+            // and consume W/S/Up/Down, Tab/A/D/Left/Right, Enter/E, and Esc exclusively for the shop!
+            let vendor_was_open = self.vendors.is_open() && self.fly.is_none();
+            if vendor_was_open {
+                input = MoveInput::default();
+                held = false;
+                actions.reload = false;
+                actions.phaselock = false;
+                actions.slot_select = None;
+                slot_cycle = 0;
+
+                if ui_cancel {
+                    if let Some(cue) = self.vendors.close() {
+                        frame_world_audio_cues.push(cue);
+                    }
+                } else {
+                    if ui_tab_toggle {
+                        self.vendors.toggle_tab();
+                    }
+                    if ui_nav != 0 {
+                        let lo_len = self.loadout.as_ref().map_or(0, PlayLoadout::len);
+                        self.vendors.move_selection(ui_nav, lo_len);
+                    }
+                    if ui_confirm || actions.interact {
+                        let hp_before = self.host_health;
+                        let mut ctx = VendorTransactionContext {
+                            player_money: &mut self.player_money,
+                            player_health: &mut self.host_health,
+                            player_max_health: self.host_max_health,
+                            ammo_reserves: &mut self.ammo_reserves,
+                            ammo_caps: &self.ammo_caps,
+                            loadout: self.loadout.as_mut(),
+                        };
+                        if let Some(outcome) = self.vendors.confirm(&mut ctx) {
+                            frame_world_audio_cues.push(outcome.audio_cue);
+                            if outcome.succeeded {
+                                let mut stats = self.stats.borrow_mut();
+                                stats.interact_uses = stats.interact_uses.saturating_add(1);
+                            }
+                            if outcome.loadout_changed {
+                                self.sync_loadout_mutation(&mut frame_arms_action);
+                            }
+                            if let Some(fam) = outcome.ammo_family_refilled {
+                                self.apply_ammo_reserve_to_loadout(fam);
+                            }
+                            if outcome.health_changed {
+                                let gained = (self.host_health - hp_before).max(0.0);
+                                self.host_heal_bonus = (self.host_heal_bonus + gained).min(self.host_max_health);
+                                let hp = self.host_health;
+                                let max_hp = self.host_max_health;
+                                if let Some(hud) = self.last_hud.as_mut() {
+                                    hud.health = Some(hp);
+                                    hud.max_health = Some(max_hp);
+                                }
+                            }
+                            if self.echo {
+                                println!("vendor: {} (wallet: ${})", outcome.toast, self.player_money);
+                            }
+                        }
+                    }
+                }
+                actions.interact = false;
+            }
+
             if self.down_constraints_active {
                 self.mover.params = self.down_constraints.apply_to_movement_params(self.standing_params);
                 input = self
@@ -1163,6 +1544,16 @@ impl Simulation for PlayWorld {
                     self.stats.borrow_mut().gameplay_stops.extend(reply.diagnostics);
                 }
                 let mut hud = reply.hud;
+                if let (Some(vm_hp), Some(vm_max)) = (hud.health, hud.max_health)
+                    && vm_hp.is_finite()
+                    && vm_max.is_finite()
+                    && vm_max > 0.0
+                {
+                    let effective_hp = (vm_hp + self.host_heal_bonus).min(vm_max).max(0.0);
+                    self.host_health = effective_hp;
+                    self.host_max_health = vm_max;
+                    hud.health = Some(effective_hp);
+                }
                 self.sync_active_slot_ammo(hud.ammo_in_clip, hud.ammo_total);
                 if self.loadout.is_some() {
                     self.weapon_feel.set_reload_progress(reply.reload_progress);
@@ -1314,38 +1705,125 @@ impl Simulation for PlayWorld {
                 self.crosshair_bloom = (self.crosshair_bloom - 2.8 * DEFAULT_STEP_SECONDS).max(0.0);
             }
 
-            // Step interactive Sanctuary doors AFTER `GameplayWorld` so live pickups/interactives take `E` priority,
-            // and propagate collision-source toggles to both `PlayWorld` and `GameplayWorld`.
-            if !self.doors.is_empty() {
-                if self.fly.is_none() {
-                    let hud_has_target = self
-                        .last_hud
-                        .as_ref()
-                        .and_then(|h| h.target_prompt.as_deref())
-                        .is_some();
-                    if !hud_has_target {
-                        self.doors.update_aim(&self.world, self.mover.eye(), self.mover.view);
-                        if actions.interact
-                            && !gameplay_interact_used
-                            && let Some(cue) = self.doors.toggle_aimed()
+            // Step interactive Sanctuary loot, vendors, and doors AFTER `GameplayWorld` with strict `E` priority:
+            //   1. Vendor menu open (handled above, never falls through)
+            //   2. Live GameplayWorld pickup/NPC (`gameplay_interact_used` / `hud.target_prompt`)
+            //   3. Ground loot pickup -> `[E] Pick up <Item>`
+            //   4. Vending machine -> `[E] <Vendor Name>`
+            //   5. Closed loot container -> `[E] Open <Container>`
+            //   6. Sanctuary door -> `[E] Open/Close <Door>`
+            if !self.vendors.is_empty() {
+                self.vendors.step(DEFAULT_STEP_SECONDS);
+            }
+
+            let mut interact_consumed = vendor_was_open || gameplay_interact_used;
+            if self.fly.is_none() && !vendor_was_open {
+                let hud_has_target = self
+                    .last_hud
+                    .as_ref()
+                    .and_then(|h| h.target_prompt.as_deref())
+                    .is_some();
+                let eye = self.mover.eye();
+                let rot = self.mover.view;
+
+                if !hud_has_target {
+                    let loot_aim = if !self.loot.is_empty() {
+                        self.loot.update_aim(&self.world, eye, rot).map(|(t, _)| t)
+                    } else {
+                        None
+                    };
+                    let vendor_aim = if !self.vendors.is_empty() {
+                        self.vendors.update_aim(&self.world, eye, rot).map(|(idx, _)| idx)
+                    } else {
+                        None
+                    };
+
+                    if actions.interact && !interact_consumed {
+                        // Priority #3: live ground loot pickup.
+                        if matches!(loot_aim, Some(LootAimTarget::Pickup(_)))
+                            && let Some(collected) = self.loot.collect_aimed_pickup()
                         {
-                            frame_door_audio_cues.push(cue);
+                            frame_world_audio_cues.push(collected.audio_cue);
+                            self.apply_collected_pickup(collected, &mut frame_arms_action);
                             {
                                 let mut stats = self.stats.borrow_mut();
                                 stats.interact_uses = stats.interact_uses.saturating_add(1);
                             }
-                            if self.echo
-                                && let Some(door) = self.doors.aimed_door()
+                            interact_consumed = true;
+                        }
+                        // Priority #4: vending machine.
+                        else if vendor_aim.is_some()
+                            && let Some(cue) = self.vendors.open_aimed()
+                        {
+                            frame_world_audio_cues.push(cue);
                             {
-                                let verb = match cue {
-                                    DoorAudioCue::Open => "opening",
-                                    DoorAudioCue::Close => "closing",
-                                };
-                                println!("door: {verb} {} ({})", door.display_name, door.path);
+                                let mut stats = self.stats.borrow_mut();
+                                stats.interact_uses = stats.interact_uses.saturating_add(1);
+                            }
+                            interact_consumed = true;
+                        }
+                        // Priority #5: closed loot container.
+                        else if matches!(loot_aim, Some(LootAimTarget::Container(_)))
+                            && let Some(opened) = self.loot.open_aimed_container()
+                        {
+                            frame_world_audio_cues.push(opened.audio_cue);
+                            {
+                                let mut stats = self.stats.borrow_mut();
+                                stats.interact_uses = stats.interact_uses.saturating_add(1);
+                            }
+                            if self.echo {
+                                println!(
+                                    "loot: opened {} ({} drop(s) spawned)",
+                                    opened.container_name,
+                                    opened.spawned_pickup_ids.len()
+                                );
+                            }
+                            interact_consumed = true;
+                        }
+                    }
+
+                    // Priority #6: Sanctuary doors.
+                    if !self.doors.is_empty() {
+                        let blocked_by_higher = matches!(loot_aim, Some(LootAimTarget::Pickup(_)))
+                            || vendor_aim.is_some()
+                            || matches!(loot_aim, Some(LootAimTarget::Container(_)));
+                        if !blocked_by_higher {
+                            self.doors.update_aim(&self.world, eye, rot);
+                            if actions.interact
+                                && !interact_consumed
+                                && let Some(cue) = self.doors.toggle_aimed()
+                            {
+                                frame_door_audio_cues.push(cue);
+                                {
+                                    let mut stats = self.stats.borrow_mut();
+                                    stats.interact_uses = stats.interact_uses.saturating_add(1);
+                                }
+                                if self.echo
+                                    && let Some(door) = self.doors.aimed_door()
+                                {
+                                    let verb = match cue {
+                                        DoorAudioCue::Open => "opening",
+                                        DoorAudioCue::Close => "closing",
+                                    };
+                                    println!("door: {verb} {} ({})", door.display_name, door.path);
+                                }
                             }
                         }
                     }
                 }
+            }
+
+            if !self.loot.is_empty() {
+                let loot_updates = self.loot.step(DEFAULT_STEP_SECONDS);
+                for u in loot_updates {
+                    if let Some(slot) = frame_loot_updates.iter_mut().find(|prev| prev.key == u.key) {
+                        *slot = u;
+                    } else {
+                        frame_loot_updates.push(u);
+                    }
+                }
+            }
+            if !self.doors.is_empty() {
                 let updates = self.doors.step(
                     DEFAULT_STEP_SECONDS,
                     self.mover.location,
@@ -1407,20 +1885,51 @@ impl Simulation for PlayWorld {
             fly.advance(&controls, real_dt.as_secs_f32());
         }
         let view = self.view(self.accumulator / dt);
-        let hud_prompt = self
-            .last_hud
-            .as_ref()
-            .and_then(|h| h.target_prompt.clone());
-        let door_prompt = if hud_prompt.is_none() && !self.doors.is_empty() && self.fly.is_none() {
-            self.doors.update_aim(
-                &self.world,
-                [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])],
-                view.rotation,
-            )
+        let vendor_ui = self.vendors.overlay_view(self.player_money, self.loadout.as_ref());
+        let interact_prompt = if vendor_ui.is_some() || self.fly.is_some() {
+            None
+        } else {
+            let hud_prompt = self
+                .last_hud
+                .as_ref()
+                .and_then(|h| h.target_prompt.clone());
+            if hud_prompt.is_some() {
+                hud_prompt
+            } else {
+                let eye = [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])];
+                let loot_aim = if !self.loot.is_empty() {
+                    self.loot.update_aim(&self.world, eye, view.rotation)
+                } else {
+                    None
+                };
+                if let Some((LootAimTarget::Pickup(_), prompt)) = &loot_aim {
+                    Some(prompt.clone())
+                } else if let Some((_, prompt)) = if !self.vendors.is_empty() {
+                    self.vendors.update_aim(&self.world, eye, view.rotation)
+                } else {
+                    None
+                } {
+                    Some(prompt)
+                } else if let Some((LootAimTarget::Container(_), prompt)) = loot_aim {
+                    Some(prompt)
+                } else if !self.doors.is_empty() {
+                    self.doors.update_aim(&self.world, eye, view.rotation)
+                } else {
+                    None
+                }
+            }
+        };
+        let loadout_slots_sync = if self.loadout_revision != self.last_emitted_loadout_revision {
+            self.last_emitted_loadout_revision = self.loadout_revision;
+            self.loadout.as_ref().map(|lo| lo.slots.clone())
         } else {
             None
         };
-        let interact_prompt = hud_prompt.or(door_prompt);
+        let loot_beams = if self.loot.is_empty() {
+            Vec::new()
+        } else {
+            self.loot.loot_beams()
+        };
         Ok(Snapshot {
             step: self.stats.borrow().steps,
             sim_time: self.sim_time,
@@ -1452,6 +1961,12 @@ impl Simulation for PlayWorld {
             door_updates: frame_door_updates,
             door_audio_cues: frame_door_audio_cues,
             interact_prompt,
+            world_audio_cues: frame_world_audio_cues,
+            loot_transform_updates: frame_loot_updates,
+            loot_beams,
+            vendor_ui,
+            loadout_revision: self.loadout_revision,
+            loadout_slots_sync,
         })
     }
 }
@@ -1689,6 +2204,9 @@ pub fn world_text(w: &WorldStats) -> String {
 /// Dynamic pawn spawner callback invoked by [`PlayDrawer`] when a newly appeared world pawn is synced.
 pub type PawnSpawner = Box<dyn FnMut(&WorldPawnSnapshot, Placement) -> Result<Pawn, String>>;
 
+/// Dynamic 3D Gestalt weapon slot builder invoked by [`PlayDrawer`] when a looted/bought weapon changes a slot.
+pub type WeaponSlotBuilder = Box<dyn FnMut(usize, &LoadoutSlot) -> Result<WeaponVisualSlot, String>>;
+
 /// Where the play drawer's screenshots went, or why they did not.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default)]
@@ -1757,6 +2275,17 @@ pub struct PlayDrawer {
     ui: Option<WindowedUiLayer>,
     /// Queued dynamic door GPU transform updates buffered from `snapshot()` and flushed in `encode()`.
     pending_door_updates: Vec<DoorTransformUpdate>,
+    /// Queued dynamic loot container GPU transform updates buffered from `snapshot()` and flushed in `encode()`.
+    pending_loot_updates: Vec<LootTransformUpdate>,
+    /// Optional 3D Gestalt weapon slot builder for rebuilding changed loadout slots on loot/vendor buy (lane I2).
+    weapon_builder: Option<WeaponSlotBuilder>,
+    /// Last synced loadout revision and pending updated slots waiting for GPU upload in `encode()`.
+    last_loadout_revision: u64,
+    pending_loadout_sync: Option<Vec<LoadoutSlot>>,
+    /// Latest requested active weapon slot index (applied again after `sync_slots` expands the slot vector).
+    pending_active_slot: Option<usize>,
+    /// Active interactive vendor shop overlay view, if open (lane I2).
+    vendor_ui: Option<VendorOverlayView>,
     /// Active interaction prompt banner drawn alongside `UI_HUD` (lane I1).
     interact_prompt: Option<String>,
     /// The target format, for screenshots that draw the arms too.
@@ -1805,6 +2334,12 @@ impl PlayDrawer {
             pawn_spawner: None,
             ui: None,
             pending_door_updates: Vec::new(),
+            pending_loot_updates: Vec::new(),
+            weapon_builder: None,
+            last_loadout_revision: 0,
+            pending_loadout_sync: None,
+            pending_active_slot: None,
+            vendor_ui: None,
             interact_prompt: None,
             format: None,
         }
@@ -1853,6 +2388,13 @@ impl PlayDrawer {
         self
     }
 
+    /// Installs a dynamic 3D Gestalt weapon slot builder so looted or purchased weapons rebuild live in Maya's hands
+    /// without restarting the host (lane I2).
+    pub fn with_weapon_builder(mut self, builder: WeaponSlotBuilder) -> PlayDrawer {
+        self.weapon_builder = Some(builder);
+        self
+    }
+
     /// Installs a dynamic pawn spawner for `PawnLayer::sync_snapshots` (lane H-PLAY-SYNC).
     pub fn with_pawn_spawner(mut self, spawner: PawnSpawner) -> PlayDrawer {
         if self.pawns.is_none() {
@@ -1875,6 +2417,23 @@ impl PlayDrawer {
         if !self.pending_door_updates.is_empty() {
             for u in self.pending_door_updates.drain(..) {
                 renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+            }
+        }
+        if !self.pending_loot_updates.is_empty() {
+            for u in self.pending_loot_updates.drain(..) {
+                renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+            }
+        }
+        if let Some(updated_slots) = self.pending_loadout_sync.take()
+            && let (Some(weapons), Some(builder), Some(format)) =
+                (&mut self.weapons, &mut self.weapon_builder, self.format)
+        {
+            weapons.sync_slots(&updated_slots, device, queue, format, &mut **builder);
+            if let Some(slot_idx) = self.pending_active_slot {
+                weapons.set_active(slot_idx);
+                if let Some(arms) = &mut self.arms {
+                    arms.set_weapon_family(weapons.active_family());
+                }
             }
         }
         let lighting = self.lighting;
@@ -1950,7 +2509,9 @@ impl PlayDrawer {
             !bl2_hud_ready,
             &vp,
         );
-        if let Some(prompt) = self.interact_prompt.as_deref() {
+        if let Some(vendor_view) = self.vendor_ui.as_ref() {
+            rects.extend(crate::overlay::rects_vendor_overlay(size.0, size.1, vendor_view));
+        } else if let Some(prompt) = self.interact_prompt.as_deref() {
             let shown_by_scaleform =
                 bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
             if !shown_by_scaleform {
@@ -2128,6 +2689,7 @@ impl Drawer for PlayDrawer {
             self.view = snapshot.view;
         }
         self.feel_offset = snapshot.weapon_feel_offset;
+        self.pending_active_slot = snapshot.active_weapon_slot;
         if let Some(slot_idx) = snapshot.active_weapon_slot
             && let Some(weapons) = &mut self.weapons
         {
@@ -2151,6 +2713,7 @@ impl Drawer for PlayDrawer {
             self.vfx_state.step(vfx_dt.min(0.25));
         }
         self.vfx_state.set_phaselock_orb(snapshot.phaselock_orb);
+        self.vfx_state.set_loot_beams(&snapshot.loot_beams);
         if !snapshot.shot_vfx.is_empty()
             && let Some(view) = self.view
         {
@@ -2216,6 +2779,20 @@ impl Drawer for PlayDrawer {
                 self.pending_door_updates.push(*u);
             }
         }
+        for u in &snapshot.loot_transform_updates {
+            if let Some(slot) = self.pending_loot_updates.iter_mut().find(|prev| prev.key == u.key) {
+                *slot = *u;
+            } else {
+                self.pending_loot_updates.push(*u);
+            }
+        }
+        if snapshot.loadout_revision != self.last_loadout_revision {
+            self.last_loadout_revision = snapshot.loadout_revision;
+            if let Some(slots) = &snapshot.loadout_slots_sync {
+                self.pending_loadout_sync = Some(slots.clone());
+            }
+        }
+        self.vendor_ui = snapshot.vendor_ui.clone();
         self.interact_prompt = snapshot.interact_prompt.clone();
         self.hud = snapshot.hud.clone();
         self.finished = snapshot.finished;
@@ -2240,6 +2817,23 @@ impl Drawer for PlayDrawer {
         if !self.pending_door_updates.is_empty() {
             for u in self.pending_door_updates.drain(..) {
                 renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+            }
+        }
+        if !self.pending_loot_updates.is_empty() {
+            for u in self.pending_loot_updates.drain(..) {
+                renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+            }
+        }
+        if let Some(updated_slots) = self.pending_loadout_sync.take()
+            && let (Some(weapons), Some(builder), Some(format)) =
+                (&mut self.weapons, &mut self.weapon_builder, self.format)
+        {
+            weapons.sync_slots(&updated_slots, device, queue, format, &mut **builder);
+            if let Some(slot_idx) = self.pending_active_slot {
+                weapons.set_active(slot_idx);
+                if let Some(arms) = &mut self.arms {
+                    arms.set_weapon_family(weapons.active_family());
+                }
             }
         }
         let lighting = self.lighting;
@@ -2294,8 +2888,14 @@ impl Drawer for PlayDrawer {
                 !bl2_hud_ready,
                 &vp,
             );
-            if let Some(prompt) = self.interact_prompt.as_deref() {
-                rects.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
+            if let Some(vendor_view) = self.vendor_ui.as_ref() {
+                rects.extend(crate::overlay::rects_vendor_overlay(size.0, size.1, vendor_view));
+            } else if let Some(prompt) = self.interact_prompt.as_deref() {
+                let shown_by_scaleform =
+                    bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
+                if !shown_by_scaleform {
+                    rects.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
+                }
             }
             if !rects.is_empty() {
                 overlay.encode(queue, encoder, target, size, &rects);

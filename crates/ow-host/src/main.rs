@@ -912,6 +912,48 @@ fn play(
     };
     let doors = ow_host::doors::DoorsState::from_scene(&scene, &collision);
     println!("doors: {} interactive door(s) discovered", doors.len());
+    let interact_started = Instant::now();
+    let level_names: Vec<&str> = scene.levels.iter().map(|l| l.name.as_str()).collect();
+    let scoped_census = ow_host::loot::build_scoped_map_census(&install.cooked, &level_names);
+    let (loot_state, vendors_state) = match ow_mission::vendors::MapView::open_for_mode(
+        &scoped_census,
+        &install.root,
+        &map,
+        ParityMode::Off,
+    ) {
+        Ok(map_view) => {
+            let weapon_pool = ow_host::loadout::roll_weapon_pool(
+                &install.cooked,
+                ow_host::loot::DEFAULT_LOOT_SEED,
+                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                16,
+                &[],
+            );
+            let loot = ow_host::loot::LootWorldState::from_scene_and_map(
+                &scene,
+                Some(&collision),
+                &map_view,
+            )
+            .with_weapon_pool(weapon_pool.clone());
+            let vendors = ow_host::vendors::VendorsState::from_map_view(
+                &map_view,
+                ow_host::vendors::DEFAULT_VENDOR_LEVEL,
+                weapon_pool,
+            );
+            println!(
+                "loot & vendors in {} ms: {} loot container(s), {} vending machine(s), restock {} s",
+                millis(interact_started.elapsed()),
+                loot.container_count(),
+                vendors.len(),
+                ow_core::fmt::fmt_f(f64::from(vendors.reset_interval_seconds()), 0),
+            );
+            (loot, vendors)
+        }
+        Err(e) => {
+            println!("loot & vendors: MapView unavailable ({e}); falling back to scene-only containers");
+            (ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision)), ow_host::vendors::VendorsState::empty())
+        }
+    };
     let plan = DrawPlan::build_lit(&scene, Some(&library), Some(&baked));
     println!(
         "draw plan: {} drawn, {} batches, {} section instances; eye {} uu above the pawn's centre, vertical FOV {} \
@@ -926,8 +968,14 @@ fn play(
     );
     let defs_cell = Rc::new(RefCell::new(defs));
     let space_cell = Rc::new(RefCell::new(space));
+    let scene_rc = Rc::new(scene);
+    let library_cell = Rc::new(RefCell::new(library));
     let tex_defs = Rc::clone(&defs_cell);
-    let source = Box::new(move |path: &str| texture_or_lighting(&tex_defs.borrow(), &scene, &library, &baked, path));
+    let tex_scene = Rc::clone(&scene_rc);
+    let tex_lib = Rc::clone(&library_cell);
+    let source = Box::new(move |path: &str| {
+        texture_or_lighting(&tex_defs.borrow(), &tex_scene, &tex_lib.borrow(), &baked, path)
+    });
     let stats = Rc::new(RefCell::new(PlayStats::default()));
     let draw = Rc::new(RefCell::new(PlayDrawReport::default()));
     let end_shot = window.screenshot.as_ref().map(|p| {
@@ -949,6 +997,25 @@ fn play(
     .with_arms(arms)
     .with_weapons(weapon_visuals)
     .with_pawns(pawns);
+    {
+        let wb_defs = Rc::clone(&defs_cell);
+        let wb_space = Rc::clone(&space_cell);
+        let wb_scene = Rc::clone(&scene_rc);
+        let wb_lib = Rc::clone(&library_cell);
+        let mut base_cache = ow_core::DetMap::new();
+        drawer = drawer.with_weapon_builder(Box::new(move |slot_idx, slot| {
+            let (visual, _rep) = ow_host::viewmodel::assemble_weapon_slot_visual(
+                slot_idx,
+                slot,
+                &mut wb_defs.borrow_mut(),
+                &mut wb_space.borrow_mut(),
+                &wb_scene,
+                &mut wb_lib.borrow_mut(),
+                &mut base_cache,
+            )?;
+            Ok(visual)
+        }));
+    }
     if !window.world_pawns.is_empty() {
         let roots = window.world_pawns.clone();
         let spawner_defs = Rc::clone(&defs_cell);
@@ -1002,7 +1069,9 @@ fn play(
     let mut sim = PlayWorld::new(collision.world, mover, None, Rc::clone(&stats))
         .with_gun(gun, labels, !scripted)
         .with_action_bridge(action_bridge.clone())
-        .with_doors(doors);
+        .with_doors(doors)
+        .with_loot(loot_state)
+        .with_vendors(vendors_state);
     if let Some(loadout) = play_loadout {
         sim = sim.with_loadout(loadout);
     }

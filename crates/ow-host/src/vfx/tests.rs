@@ -378,3 +378,51 @@ fn offscreen_wgpu_vfx_renders_tracer_muzzle_sparks_and_phaselock_orb() {
 
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }
+
+#[test]
+fn loot_beams_emit_deterministic_vertical_pillar_and_gem_quads_and_reject_invalid() {
+    use crate::loot::LootBeamVisual;
+
+    let mut state = VfxState::new();
+    assert!(state.is_empty());
+
+    let valid_beam = LootBeamVisual {
+        position: [160.0, 20.0, 12.0],
+        color_rgb: [0.95, 0.65, 0.12],
+        height: 118.0,
+        radius: 6.5,
+        rarity_label: "Legendary".to_string(),
+    };
+    let invalid_nan = LootBeamVisual {
+        position: [f32::NAN, 0.0, 0.0],
+        color_rgb: [1.0, 1.0, 1.0],
+        height: 80.0,
+        radius: 5.0,
+        rarity_label: "Common".to_string(),
+    };
+    let invalid_zero_h = LootBeamVisual {
+        position: [180.0, 0.0, 0.0],
+        color_rgb: [0.2, 0.9, 0.3],
+        height: 0.0,
+        radius: 5.0,
+        rarity_label: "Uncommon".to_string(),
+    };
+
+    state.set_loot_beams(&[valid_beam, invalid_nan, invalid_zero_h]);
+    assert_eq!(state.loot_beam_count(), 1);
+    assert!(!state.is_empty());
+
+    let (bytes_a, quads_a) =
+        build_vfx_vertices([0.0, 0.0, 60.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &state).unwrap();
+    let (bytes_b, quads_b) =
+        build_vfx_vertices([0.0, 0.0, 60.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &state).unwrap();
+    assert_eq!(quads_a, 2, "each valid loot beam emits 1 vertical beam + 1 floating pickup gem");
+    assert_eq!(quads_a, quads_b);
+    assert_eq!(bytes_a, bytes_b, "loot beam vertices must be byte-deterministic");
+    assert_eq!(bytes_a.len(), 2 * 4 * VFX_VERTEX_BYTES);
+
+    // Clearing loot beams returns VfxState to empty.
+    state.set_loot_beams(&[]);
+    assert_eq!(state.loot_beam_count(), 0);
+    assert!(state.is_empty());
+}

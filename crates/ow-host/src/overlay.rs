@@ -15,13 +15,14 @@ use ow_core::num::pow_f64;
 use crate::down::DownPhase;
 use crate::frame::Mat4;
 use crate::sim::{HudSnapshot, LoadoutHudView, ShotView};
+use crate::vendors::{VendorOverlayView, VendorTab};
 
 /// How long the impact marker stays, simulation steps (2 s at 1/60 s).
 pub const MARKER_STEPS: u64 = 120;
 /// Legacy cap for basic debug rects (kept for existing callers/tests).
 pub const MAX_RECTS: usize = 24;
-/// GPU vertex buffer capacity in rectangles, large enough for compact 5x7 bitmap HUD text (`rects_first_person`).
-const GPU_MAX_RECTS: usize = 4096;
+/// GPU vertex buffer capacity in rectangles, large enough for compact 5x7 bitmap HUD text and vendor shop overlay.
+const GPU_MAX_RECTS: usize = 24_576;
 
 /// A filled rectangle: pixels `x0..x1` by `y0..y1` (top left origin) in an sRGB colour.
 #[non_exhaustive]
@@ -63,6 +64,17 @@ const PROMPT_BANNER_BORDER: [u8; 4] = [68, 198, 232, 235];
 const PROMPT_KEYCAP_BG: [u8; 4] = [242, 188, 42, 255];
 const PROMPT_KEYCAP_BORDER: [u8; 4] = [255, 228, 130, 255];
 const PROMPT_KEYCAP_TEXT: [u8; 4] = [18, 20, 24, 255];
+const VENDOR_SCRIM: [u8; 4] = [6, 9, 14, 152];
+const VENDOR_PANEL_BG: [u8; 4] = [14, 20, 28, 238];
+const VENDOR_HEADER_BG: [u8; 4] = [20, 28, 40, 245];
+const VENDOR_ROW_BG: [u8; 4] = [22, 30, 42, 220];
+const VENDOR_ROW_SELECTED: [u8; 4] = [34, 54, 76, 245];
+const VENDOR_GOLD: [u8; 4] = [250, 204, 52, 255];
+const VENDOR_CYAN: [u8; 4] = [68, 204, 238, 255];
+const VENDOR_TOAST_OK_BG: [u8; 4] = [22, 68, 44, 238];
+const VENDOR_TOAST_ERR_BG: [u8; 4] = [96, 24, 28, 242];
+const VENDOR_PRICE_CANT_AFFORD: [u8; 4] = [232, 82, 82, 255];
+const VENDOR_SOLD_OUT_TEXT: [u8; 4] = [132, 140, 152, 255];
 
 fn linear_channel_to_srgb_u8(linear: f32) -> u8 {
     if !linear.is_finite() || linear <= 0.0 {
@@ -128,6 +140,12 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
         '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
         '\'' => [0b00100, 0b00100, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
+        '$' => [0b00100, 0b01111, 0b10100, 0b01110, 0b00101, 0b11110, 0b00100],
+        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+        '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
+        ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00100, 0b01000],
+        '>' => [0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000],
+        '<' => [0b00001, 0b00010, 0b00100, 0b01000, 0b00100, 0b00010, 0b00001],
         _ => [0; 7],
     }
 }
@@ -255,6 +273,264 @@ pub fn rects_interact_prompt(width: u32, height: u32, prompt: &str) -> Vec<Rect>
     if !fitted_label.is_empty() {
         push_bitmap_text(&mut out, cursor_x, text_y, scale, &fitted_label, HUD_TEXT_MAIN);
     }
+    out
+}
+
+fn fit_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars >= 4 {
+        let mut s: String = text.chars().take(max_chars - 3).collect();
+        s.push_str("...");
+        s
+    } else {
+        text.chars().take(max_chars).collect()
+    }
+}
+
+/// Builds a crisp Borderlands-style interactive Vending Machine shop overlay (dark-slate panel, cyan/amber borders,
+/// `ITEM OF THE DAY` header, rarity-colored rows, `$` wallet balance, `MM:SS` restock countdown, feedback toast,
+/// and keybind footer; lane I2, **UNVERIFIED** host UI stand-in).
+pub fn rects_vendor_overlay(width: u32, height: u32, view: &VendorOverlayView) -> Vec<Rect> {
+    if width < 240 || height < 180 {
+        return Vec::new();
+    }
+    let (w, h) = (width as f32, height as f32);
+    let scale: f32 = if width >= 1100 { 2.0 } else { 1.5 };
+    let small_scale = (scale * 0.75).max(1.0);
+    let char_w = 6.0 * scale;
+    let small_char_w = 6.0 * small_scale;
+    let glyph_h = 7.0 * scale;
+    let small_h = 7.0 * small_scale;
+
+    let panel_w = (w * 0.74).clamp(480.0_f32.min(w - 24.0), 960.0);
+    let panel_h = (h * 0.78).clamp(360.0_f32.min(h - 24.0), 620.0);
+    let x0 = ((w - panel_w) * 0.5).max(12.0);
+    let y0 = ((h - panel_h) * 0.5).max(12.0);
+    let x1 = (x0 + panel_w).min(w - 12.0);
+    let y1 = (y0 + panel_h).min(h - 12.0);
+    let inner_w = (x1 - x0 - 32.0).max(120.0);
+
+    let mut out = Vec::with_capacity(512);
+    // Dimming backdrop scrim.
+    out.push(Rect::new(0.0, 0.0, w, h, VENDOR_SCRIM));
+    // Main Borderlands dark-slate container + cyan/amber borders.
+    out.push(Rect::new(x0, y0, x1, y1, VENDOR_PANEL_BG));
+    out.push(Rect::new(x0, y0, x1, y0 + 3.0, VENDOR_CYAN));
+    out.push(Rect::new(x0, y1 - 2.0, x1, y1, VENDOR_CYAN));
+    out.push(Rect::new(x0, y0, x0 + 4.0, y1, VENDOR_GOLD));
+    out.push(Rect::new(x1 - 2.0, y0, x1, y1, HUD_BORDER));
+
+    // Header bar (vendor title + wallet balance + restock timer).
+    let header_h = glyph_h + small_h + 24.0;
+    let hy1 = y0 + header_h;
+    out.push(Rect::new(x0 + 4.0, y0 + 3.0, x1 - 2.0, hy1, VENDOR_HEADER_BG));
+    out.push(Rect::new(x0 + 4.0, hy1, x1 - 2.0, hy1 + 1.0, VENDOR_CYAN));
+
+    let left_x = x0 + 18.0;
+    let title_chars = ((inner_w * 0.58) / char_w).floor().max(8.0) as usize;
+    let vendor_title = fit_text(&view.vendor_name, title_chars);
+    push_bitmap_text(&mut out, left_x, y0 + 11.0, scale, &vendor_title, VENDOR_GOLD);
+    push_bitmap_text(
+        &mut out,
+        left_x,
+        y0 + 15.0 + glyph_h,
+        small_scale,
+        &view.shop_kind_label,
+        HUD_TEXT_SUB,
+    );
+
+    let money_str = format!("${}", view.player_money);
+    let money_w = (money_str.chars().count() as f32) * char_w;
+    push_bitmap_text(&mut out, x1 - 18.0 - money_w, y0 + 11.0, scale, &money_str, VENDOR_GOLD);
+    let timer_str = format!("RESTOCK {}", view.countdown_text);
+    let timer_w = (timer_str.chars().count() as f32) * small_char_w;
+    push_bitmap_text(
+        &mut out,
+        x1 - 18.0 - timer_w,
+        y0 + 15.0 + glyph_h,
+        small_scale,
+        &timer_str,
+        VENDOR_CYAN,
+    );
+
+    // BUY / SELL tabs.
+    let tab_y0 = hy1 + 8.0;
+    let tab_h = small_h + 14.0;
+    let tab_w = 108.0;
+    let buy_bg = if view.tab == VendorTab::Buy { VENDOR_GOLD } else { VENDOR_ROW_BG };
+    let buy_fg = if view.tab == VendorTab::Buy { PROMPT_KEYCAP_TEXT } else { HUD_TEXT_SUB };
+    let sell_bg = if view.tab == VendorTab::Sell { VENDOR_GOLD } else { VENDOR_ROW_BG };
+    let sell_fg = if view.tab == VendorTab::Sell { PROMPT_KEYCAP_TEXT } else { HUD_TEXT_SUB };
+    out.push(Rect::new(left_x, tab_y0, left_x + tab_w, tab_y0 + tab_h, buy_bg));
+    push_bitmap_text(&mut out, left_x + 28.0, tab_y0 + 7.0, small_scale, "BUY", buy_fg);
+    let sell_x = left_x + tab_w + 10.0;
+    out.push(Rect::new(sell_x, tab_y0, sell_x + tab_w, tab_y0 + tab_h, sell_bg));
+    push_bitmap_text(&mut out, sell_x + 24.0, tab_y0 + 7.0, small_scale, "SELL", sell_fg);
+
+    // Optional ITEM OF THE DAY strip when on BUY tab.
+    let mut list_y0 = tab_y0 + tab_h + 10.0;
+    if view.tab == VendorTab::Buy
+        && let Some(feat) = &view.featured
+    {
+        let iotd_h = small_h + 14.0;
+        out.push(Rect::new(left_x, list_y0, x1 - 18.0, list_y0 + iotd_h, [36, 30, 16, 232]));
+        out.push(Rect::new(left_x, list_y0, left_x + 4.0, list_y0 + iotd_h, VENDOR_GOLD));
+        out.push(Rect::new(left_x, list_y0, x1 - 18.0, list_y0 + 1.0, VENDOR_GOLD));
+        let tag = format!("ITEM OF THE DAY: {}", feat.title);
+        let max_c = ((inner_w - 90.0) / small_char_w).floor().max(10.0) as usize;
+        push_bitmap_text(
+            &mut out,
+            left_x + 10.0,
+            list_y0 + 7.0,
+            small_scale,
+            &fit_text(&tag, max_c),
+            VENDOR_GOLD,
+        );
+        let p_str = format!("{}{}", feat.currency_symbol, feat.price);
+        let pw = (p_str.chars().count() as f32) * small_char_w;
+        push_bitmap_text(
+            &mut out,
+            x1 - 24.0 - pw,
+            list_y0 + 7.0,
+            small_scale,
+            &p_str,
+            if feat.sold_out { VENDOR_SOLD_OUT_TEXT } else { HUD_TEXT_MAIN },
+        );
+        list_y0 += iotd_h + 8.0;
+    }
+
+    // Footer + optional feedback toast geometry reserved from bottom.
+    let footer_h = small_h + 14.0;
+    let footer_y0 = y1 - footer_h - 6.0;
+    let toast_h = if view.toast.is_some() { small_h + 14.0 } else { 0.0 };
+    let list_y1 = footer_y0 - toast_h - if view.toast.is_some() { 10.0 } else { 6.0 };
+
+    // Item list rows (windowed around `selected_index`).
+    let row_h = (small_h * 2.0 + 16.0).max(34.0);
+    let row_gap = 5.0;
+    let avail_h = (list_y1 - list_y0).max(row_h);
+    let max_visible = ((avail_h + row_gap) / (row_h + row_gap)).floor().max(1.0) as usize;
+    let total_rows = view.rows.len();
+    let start_idx = if total_rows <= max_visible {
+        0
+    } else {
+        let half = max_visible / 2;
+        view.selected_index.saturating_sub(half).min(total_rows - max_visible)
+    };
+    let end_idx = (start_idx + max_visible).min(total_rows);
+
+    if total_rows == 0 {
+        let empty_msg = match view.tab {
+            VendorTab::Buy => "NO ITEMS IN STOCK",
+            VendorTab::Sell => "NO WEAPONS TO SELL",
+        };
+        push_bitmap_text(&mut out, left_x + 12.0, list_y0 + 12.0, scale, empty_msg, HUD_TEXT_SUB);
+    } else {
+        for (vis_i, row_idx) in (start_idx..end_idx).enumerate() {
+            let row = &view.rows[row_idx];
+            let ry0 = list_y0 + (vis_i as f32) * (row_h + row_gap);
+            let ry1 = ry0 + row_h;
+            let selected = row_idx == view.selected_index;
+            let bg = if selected { VENDOR_ROW_SELECTED } else { VENDOR_ROW_BG };
+            let rarity_srgb = [
+                linear_channel_to_srgb_u8(row.rarity_color[0]),
+                linear_channel_to_srgb_u8(row.rarity_color[1]),
+                linear_channel_to_srgb_u8(row.rarity_color[2]),
+                255,
+            ];
+            out.push(Rect::new(left_x, ry0, x1 - 18.0, ry1, bg));
+            out.push(Rect::new(left_x, ry0, left_x + 5.0, ry1, rarity_srgb));
+            if selected {
+                out.push(Rect::new(left_x, ry0, x1 - 18.0, ry0 + 1.5, VENDOR_GOLD));
+                out.push(Rect::new(left_x, ry1 - 1.5, x1 - 18.0, ry1, VENDOR_GOLD));
+            }
+            let prefix = if selected { "> " } else { "  " };
+            let badge = if row.sold_out {
+                " [SOLD]"
+            } else if row.featured {
+                " [IOTD]"
+            } else {
+                ""
+            };
+            let title_raw = format!("{prefix}{}{badge}", row.title);
+            let max_title = ((inner_w - 115.0) / small_char_w).floor().max(10.0) as usize;
+            let title_col = if row.sold_out {
+                VENDOR_SOLD_OUT_TEXT
+            } else if selected {
+                HUD_TEXT_MAIN
+            } else {
+                rarity_srgb
+            };
+            push_bitmap_text(
+                &mut out,
+                left_x + 11.0,
+                ry0 + 5.0,
+                small_scale,
+                &fit_text(&title_raw, max_title),
+                title_col,
+            );
+            let max_sub = ((inner_w - 115.0) / small_char_w).floor().max(10.0) as usize;
+            push_bitmap_text(
+                &mut out,
+                left_x + 22.0,
+                ry0 + 8.0 + small_h,
+                small_scale,
+                &fit_text(&row.subtitle, max_sub),
+                HUD_TEXT_SUB,
+            );
+
+            let price_str = if row.sold_out {
+                "SOLD".to_string()
+            } else {
+                format!("{}{}", row.currency_symbol, row.price)
+            };
+            let price_col = if row.sold_out {
+                VENDOR_SOLD_OUT_TEXT
+            } else if !row.affordable && view.tab == VendorTab::Buy {
+                VENDOR_PRICE_CANT_AFFORD
+            } else {
+                VENDOR_GOLD
+            };
+            let pw = (price_str.chars().count() as f32) * small_char_w;
+            push_bitmap_text(&mut out, x1 - 26.0 - pw, ry0 + 9.0, small_scale, &price_str, price_col);
+        }
+    }
+
+    // Optional feedback toast.
+    if let Some(toast) = &view.toast {
+        let ty0 = footer_y0 - toast_h - 4.0;
+        let ty1 = ty0 + toast_h;
+        let bg = if view.toast_is_error { VENDOR_TOAST_ERR_BG } else { VENDOR_TOAST_OK_BG };
+        let accent = if view.toast_is_error { VENDOR_PRICE_CANT_AFFORD } else { VENDOR_GOLD };
+        out.push(Rect::new(left_x, ty0, x1 - 18.0, ty1, bg));
+        out.push(Rect::new(left_x, ty0, left_x + 4.0, ty1, accent));
+        let max_c = ((inner_w - 20.0) / small_char_w).floor().max(10.0) as usize;
+        push_bitmap_text(
+            &mut out,
+            left_x + 12.0,
+            ty0 + 7.0,
+            small_scale,
+            &fit_text(toast, max_c),
+            HUD_TEXT_MAIN,
+        );
+    }
+
+    // Keybind footer.
+    out.push(Rect::new(x0 + 4.0, footer_y0, x1 - 2.0, y1 - 2.0, VENDOR_HEADER_BG));
+    out.push(Rect::new(x0 + 4.0, footer_y0, x1 - 2.0, footer_y0 + 1.0, HUD_BORDER));
+    let footer = "[W/S] SELECT  [TAB] BUY/SELL  [ENTER/E] CONFIRM  [ESC] CLOSE";
+    let max_f = ((inner_w) / small_char_w).floor().max(16.0) as usize;
+    push_bitmap_text(
+        &mut out,
+        left_x,
+        footer_y0 + 7.0,
+        small_scale,
+        &fit_text(footer, max_f),
+        HUD_TEXT_SUB,
+    );
+
     out
 }
 
@@ -790,5 +1066,66 @@ mod tests {
         assert!(mid_y > 420.0 && mid_y < 560.0, "expected lower-center y, got {mid_y}");
         assert!(rects_interact_prompt(1280, 720, "   ").is_empty());
         assert!(rects_interact_prompt(0, 720, "[E] Open Door").is_empty());
+    }
+
+    #[test]
+    fn rects_vendor_overlay_renders_tabs_rows_wallet_and_toast() {
+        use crate::vendors::{VendorOverlayView, VendorRowView, VendorTab};
+
+        let featured = VendorRowView {
+            title: "Rare Vladof Pistol".to_string(),
+            subtitle: "LV 8 VLADOF PISTOL | DMG 34 MAG 14".to_string(),
+            rarity_name: "Rare".to_string(),
+            rarity_color: [0.20, 0.56, 0.96],
+            price: 208,
+            currency_symbol: "$".to_string(),
+            featured: true,
+            sold_out: false,
+            affordable: true,
+        };
+        let mut view = VendorOverlayView {
+            vendor_name: "Marcus Munitions".to_string(),
+            shop_kind_label: "WEAPONS".to_string(),
+            tab: VendorTab::Buy,
+            selected_index: 0,
+            player_money: 250,
+            countdown_text: "19:45".to_string(),
+            featured: Some(featured.clone()),
+            rows: vec![
+                featured,
+                VendorRowView {
+                    title: "Uncommon Jakobs Shotgun".to_string(),
+                    subtitle: "LV 8 JAKOBS SHOTGUN | DMG 82 MAG 2".to_string(),
+                    rarity_name: "Uncommon".to_string(),
+                    rarity_color: [0.24, 0.86, 0.34],
+                    price: 156,
+                    currency_symbol: "$".to_string(),
+                    featured: false,
+                    sold_out: false,
+                    affordable: true,
+                },
+            ],
+            toast: Some("Bought Uncommon Jakobs Shotgun for $156".to_string()),
+            toast_is_error: false,
+        };
+
+        let buy_rects = rects_vendor_overlay(1280, 720, &view);
+        assert!(buy_rects.len() > 200, "expected full Borderlands vendor panel + glyphs");
+        assert!(buy_rects.len() <= GPU_MAX_RECTS, "vendor rects must fit within GPU_MAX_RECTS");
+        assert!(buy_rects.iter().any(|r| r.srgb == VENDOR_SCRIM));
+        assert!(buy_rects.iter().any(|r| r.srgb == VENDOR_PANEL_BG));
+        assert!(buy_rects.iter().any(|r| r.srgb == VENDOR_GOLD));
+        assert!(buy_rects.iter().any(|r| r.srgb == VENDOR_TOAST_OK_BG));
+
+        // SELL tab + error toast also render cleanly and stay deterministic.
+        view.tab = VendorTab::Sell;
+        view.toast = Some("Not enough cash!".to_string());
+        view.toast_is_error = true;
+        let sell_rects = rects_vendor_overlay(1280, 720, &view);
+        assert!(sell_rects.iter().any(|r| r.srgb == VENDOR_TOAST_ERR_BG));
+        assert_eq!(sell_rects, rects_vendor_overlay(1280, 720, &view));
+
+        // Tiny viewport refuses cleanly without panicking.
+        assert!(rects_vendor_overlay(160, 120, &view).is_empty());
     }
 }

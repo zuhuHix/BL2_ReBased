@@ -42,6 +42,7 @@ use ow_core::num::{cos_f64, exp_f64, sin_f64, sqrt_f64, trunc_i32_f64};
 use ow_core::rand::{CrtRand, CrtStream, Rand15};
 use ow_core::{DetMap, DetSet, NotYet, ObjectPath, ParityMode};
 use ow_inventory::equip::natives::WEAPON_ALL_PARTS;
+use ow_items::cards::{CardText, weapon_card};
 use ow_items::data::{WeaponSlot, WeaponSpec};
 use ow_items::merge::{RollData, WEAPON_BALANCE_CLASSES};
 use ow_items::registry::{
@@ -635,6 +636,8 @@ pub struct LoadoutSlot {
     pub balance_path: Option<String>,
     /// Optional source `WeaponTypeDefinition` object path.
     pub weapon_type_path: Option<String>,
+    /// BL2 `MonetaryValue` (base sale value in Credits; `ow_items::cards::weapon_card` when rolled, fallback otherwise).
+    pub monetary_value: i32,
 }
 
 impl LoadoutSlot {
@@ -652,6 +655,7 @@ impl LoadoutSlot {
         let rarity_name = rarity_name.into();
         let rarity_color = rarity_color_for_band(&rarity_name);
         let gun = Gun::new(Ok(stats.clone()));
+        let monetary_value = fallback_weapon_monetary_value(level, &rarity_name);
         Self {
             display_name: display_name.into(),
             manufacturer: manufacturer.into(),
@@ -667,6 +671,7 @@ impl LoadoutSlot {
             gun,
             balance_path: None,
             weapon_type_path: None,
+            monetary_value,
         }
     }
 
@@ -1307,9 +1312,34 @@ fn build_override_slot(
         extract_part_vector_overrides_from_holders(part_holders, packages, &typed_parts);
     let level = u32::try_from(spec.level.clamp(1, 80)).unwrap_or(1);
     let mut slot = LoadoutSlot::new(display_name, manufacturer, family, rarity_name, level, stats, gestalt);
+    if let Some(d) = data
+        && let Some(val) = weapon_sale_value(d, &recipe, i64::from(level))
+    {
+        slot.monetary_value = val;
+    }
     slot.balance_path = spec.balance.clone();
     slot.weapon_type_path = Some(spec.definition.clone());
     Some(slot)
+}
+
+/// Fallback weapon `MonetaryValue` when `ow_items::cards::weapon_card` cannot evaluate (synthetic tests, **UNVERIFIED**).
+pub fn fallback_weapon_monetary_value(level: u32, rarity_name: &str) -> i32 {
+    let base = 24.0 * ow_core::num::pow_f64(1.12, f64::from(level.clamp(1, 80)));
+    let mult = match rarity_name.to_ascii_lowercase().as_str() {
+        "uncommon" | "green" => 1.6,
+        "rare" | "blue" => 2.6,
+        "epic" | "veryrare" | "very_rare" | "purple" => 3.8,
+        "legendary" | "orange" | "e-tech" | "etech" => 5.6,
+        _ => 1.0,
+    };
+    trunc_i32_f64((base * mult).max(1.0))
+}
+
+fn weapon_sale_value(data: &RollData, recipe: &WeaponRecipe, level: i64) -> Option<i32> {
+    let stats_data = StatsData::new(data);
+    let card = weapon_card(&stats_data, recipe, level, &CardText::default()).ok()?;
+    let val = card.sale_value?;
+    i32::try_from(val.clamp(1, 99_999_999)).ok()
 }
 
 /// Rolls Maya's starter 4-slot weapon loadout from the player's installed cooked `.upk` packages using `ow-items`
@@ -1467,6 +1497,9 @@ pub fn roll_starter_loadout_with_report(
             let level = u32::try_from(rolled.level.clamp(1, 80)).unwrap_or(1);
 
             let mut slot = LoadoutSlot::new(display_name, maker, family, rarity_name, level, stats, gestalt);
+            if let Some(val) = weapon_sale_value(&data, &recipe, i64::from(level)) {
+                slot.monetary_value = val;
+            }
             slot.balance_path = Some(rolled.balance);
             slot.weapon_type_path = Some(rolled.definition);
             rolled_slot = Some(slot);
@@ -1498,6 +1531,128 @@ pub fn roll_starter_loadout(
         ..LoadoutConfig::default()
     };
     roll_starter_loadout_with_report(cooked_or_install, &config, weapon_override).0
+}
+
+/// Rolls a deterministic batch of `count` real Borderlands 2 weapons across weapon families (or from explicit
+/// `preferred_balances` when non-empty) from the player's installed cooked packages in a single `Startup.upk` pass
+/// (host stand-in for weapon chests and Marcus Munitions shelves; **UNVERIFIED** in game).
+pub fn roll_weapon_pool(
+    cooked_or_install: &Path,
+    seed: u64,
+    level: u32,
+    count: usize,
+    preferred_balances: &[String],
+) -> Vec<LoadoutSlot> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let cooked = resolve_cooked_dir(cooked_or_install);
+    let (census_input, loaded_packages, _) = build_fast_weapon_census_with_packages(&cooked);
+    if census_input.paths.is_empty() {
+        return Vec::new();
+    }
+    let mut part_holders: DetMap<String, (PathBuf, i32)> = DetMap::new();
+    for entry in &census_input.paths {
+        if let Some(holder) = entry.holders.first() {
+            part_holders.insert(
+                entry.path.to_ascii_lowercase(),
+                (holder.file.clone(), holder.export),
+            );
+        }
+    }
+    let Ok(data) = RollData::new(&census_input) else {
+        return Vec::new();
+    };
+    let mut evaluator = WeaponEvaluator::open(&cooked).ok();
+    let reg = build_from_census(census_input, &python_path_text(&cooked.to_string_lossy()));
+    let by_family = weapon_balances_by_family(&reg);
+    let level_i32 = i32::try_from(level.clamp(1, 80)).unwrap_or(DEFAULT_LOADOUT_LEVEL as i32);
+    let Ok(snap) = balance_snapshot(level_i32) else {
+        return Vec::new();
+    };
+    let Ok(sys) = AttributeSystem::standard() else {
+        return Vec::new();
+    };
+    let mut attr_world = RollAttrWorld::new();
+
+    let all_families = [
+        WeaponFamily::Pistol,
+        WeaponFamily::Smg,
+        WeaponFamily::AssaultRifle,
+        WeaponFamily::Shotgun,
+        WeaponFamily::SniperRifle,
+        WeaponFamily::Launcher,
+    ];
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        let mut rolled_slot: Option<LoadoutSlot> = None;
+        let candidates: Vec<&str> = if !preferred_balances.is_empty() {
+            let start = (mix_u64(seed ^ (idx as u64).wrapping_mul(0x9E37_79B9)) as usize)
+                % preferred_balances.len();
+            (0..preferred_balances.len().min(12))
+                .map(|a| preferred_balances[(start + a) % preferred_balances.len()].as_str())
+                .collect()
+        } else {
+            let fam = all_families[idx % all_families.len()];
+            match by_family.get(&fam) {
+                Some(list) if !list.is_empty() => {
+                    let start = (mix_u64(seed ^ (idx as u64).wrapping_mul(0x9E37_79B9)) as usize)
+                        % list.len();
+                    (0..list.len().min(12))
+                        .map(|a| list[(start + a) % list.len()].as_str())
+                        .collect()
+                }
+                _ => Vec::new(),
+            }
+        };
+
+        for (attempt, bal_path) in candidates.iter().enumerate() {
+            let Ok(obj_path) = ObjectPath::parse(bal_path) else {
+                continue;
+            };
+            let seed_u32 = slot_seed(seed, idx, attempt);
+            let mut rng = CrtRand::new(seed_u32);
+            let mut rw = RollWorld::new(&mut attr_world, &mut rng, false);
+            let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Reference);
+            let rolled = match roll(&reg, &obj_path, &mut cx) {
+                Ok(RollResult::Item(item)) if item.kind == "weapon" => item,
+                _ => continue,
+            };
+            let family = WeaponFamily::infer_from_path(&rolled.definition);
+            let spec = weapon_spec_from_rolled(&rolled);
+            let recipe = WeaponRecipe::from_rolled(&rolled);
+            let Some(stats) = evaluate_with_fallback(&mut evaluator, &spec, Some(&data), Some(&recipe)) else {
+                continue;
+            };
+            let typed_parts = typed_parts_from_pairs(&spec.parts);
+            let mut gestalt = extract_gestalt_parts_from_data(&data, &rolled.definition, &typed_parts);
+            gestalt.part_vector_overrides =
+                extract_part_vector_overrides_from_holders(&part_holders, &loaded_packages, &typed_parts);
+            let maker = clean_manufacturer_name(&data, rolled.manufacturer.as_deref());
+            let display_name = build_display_name(
+                &data,
+                rolled.prefix.as_deref(),
+                rolled.title.as_deref(),
+                &rolled.definition,
+                Some(&rolled.balance),
+                family,
+            );
+            let rarity_name = normalize_rarity_name(rolled.rarity.band.as_deref());
+            let item_level = u32::try_from(rolled.level.clamp(1, 80)).unwrap_or(1);
+            let mut slot = LoadoutSlot::new(display_name, maker, family, rarity_name, item_level, stats, gestalt);
+            if let Some(val) = weapon_sale_value(&data, &recipe, i64::from(item_level)) {
+                slot.monetary_value = val;
+            }
+            slot.balance_path = Some(rolled.balance);
+            slot.weapon_type_path = Some(rolled.definition);
+            rolled_slot = Some(slot);
+            break;
+        }
+        if let Some(slot) = rolled_slot {
+            out.push(slot);
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------------------------
