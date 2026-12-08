@@ -387,10 +387,17 @@ impl HudSwfBundle {
         if let Some(bytes) = self.virtual_assets.get(&normalized) {
             return Some(bytes.as_slice());
         }
-        let stripped = normalized
-            .trim_start_matches("./")
-            .trim_start_matches("../")
-            .trim_start_matches('/');
+        let mut stripped = normalized.as_str();
+        loop {
+            let next = stripped
+                .strip_prefix("./")
+                .or_else(|| stripped.strip_prefix("../"))
+                .or_else(|| stripped.strip_prefix('/'));
+            match next {
+                Some(rest) => stripped = rest,
+                None => break,
+            }
+        }
         if let Some(bytes) = self.virtual_assets.get(stripped) {
             return Some(bytes.as_slice());
         }
@@ -1344,6 +1351,11 @@ fn decode_compacted_font(tag: &[u8]) -> Result<CompactedFont, SwfMovieError> {
         tag[hdr_start + 17],
     ]) as usize;
 
+    if count > usize::from(u16::MAX) {
+        return Err(SwfMovieError::MalformedCompactedFont(format!(
+            "glyph count {count} exceeds DefineFont3 u16 limit"
+        )));
+    }
     let table = data_start
         .checked_add(glyph_data_size)
         .ok_or_else(|| SwfMovieError::MalformedCompactedFont("glyph table offset overflow".to_string()))?;
@@ -1656,12 +1668,13 @@ fn encode_define_font3(font: &CompactedFont) -> Vec<u8> {
     }
 
     let codes: BTreeSet<u16> = glyphs.iter().map(|g| g.code).collect();
-    let kerning: Vec<(u16, u16, i16)> = font
+    let mut kerning: Vec<(u16, u16, i16)> = font
         .kerning
         .iter()
         .copied()
         .filter(|(a, b, _)| codes.contains(a) && codes.contains(b))
         .collect();
+    kerning.truncate(usize::from(u16::MAX));
     body.extend_from_slice(&(kerning.len() as u16).to_le_bytes());
     for (a, b, adj) in kerning {
         let scaled = (i32::from(adj).saturating_mul(COMPACTED_FONT_EM_SCALE))
@@ -2436,7 +2449,8 @@ impl<'a> Converter<'a> {
         Ok(())
     }
 
-    fn convert_tags(&mut self, tags: &[(u16, &[u8])]) -> Result<Vec<u8>, SwfMovieError> {
+    fn convert_tags(&mut self, tags: &[(u16, &[u8])], depth: usize) -> Result<Vec<u8>, SwfMovieError> {
+        const MAX_SPRITE_DEPTH: usize = 8;
         let mut out = Vec::new();
         for &(code, body) in tags {
             match code {
@@ -2525,6 +2539,14 @@ impl<'a> Converter<'a> {
                     self.report.sub_images += 1;
                 }
                 TAG_DEFINE_SPRITE => {
+                    if depth >= MAX_SPRITE_DEPTH {
+                        return Err(SwfMovieError::MalformedTag {
+                            tag_code: TAG_DEFINE_SPRITE,
+                            reason: format!(
+                                "DefineSprite nesting depth exceeds maximum ({MAX_SPRITE_DEPTH})"
+                            ),
+                        });
+                    }
                     if body.len() < 4 {
                         return Err(SwfMovieError::MalformedTag {
                             tag_code: TAG_DEFINE_SPRITE,
@@ -2532,7 +2554,7 @@ impl<'a> Converter<'a> {
                         });
                     }
                     let inner_tags = read_tags(body, 4, body.len())?;
-                    let inner_bytes = self.convert_tags(&inner_tags)?;
+                    let inner_bytes = self.convert_tags(&inner_tags, depth + 1)?;
                     let mut sprite = Vec::with_capacity(4 + inner_bytes.len());
                     sprite.extend_from_slice(&body[..4]);
                     sprite.extend_from_slice(&inner_bytes);
@@ -2621,7 +2643,7 @@ pub fn convert_gfx_to_swf(
     let aliases = detect_font_aliases(&tags);
 
     let mut converter = Converter::new(options, aliases);
-    let converted_tags = converter.convert_tags(&tags)?;
+    let converted_tags = converter.convert_tags(&tags, 0)?;
 
     let total_len = 8usize
         .checked_add(header_end)
