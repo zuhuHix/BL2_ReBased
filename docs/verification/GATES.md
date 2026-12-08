@@ -60,6 +60,37 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**TRACK-P-POLISH-ANIMSEQ-MASTER-GUN-INK-LIVE-TICK-COMPLETE (2026-12-08, pc-hummer, Runner R Final Proof, on main 005646652 / PRs #1027-#1030):**
+AI-assisted (Antigravity / Gemini 4 Neon). Track P continuous Sanctuary live `GameplayWorld` ticking (`stops 0` with live
+Maya health `90` and `LV 01` streaming into the real BL2 Scaleform HUD), pure-Rust native `.upk` `AnimSequence` decoding
+(`873/873` BL2 sequences, all 9 Maya hands `AnimSet`s / `232` clips including `Phase_Lock_Lift`, `procedural_pose=false`),
+3D procedural WGSL Phaselock vortex + counter-rotating tether rings, live GPU `Master_Gun` WGSL shading + tangent-space
+normal maps across all 4 rolled starter weapons (`100%` diffuse + normal), and Borderlands 2 comic cel ink outlines
+(`P1`-`P4`, PRs `#1027`-`#1030`, decisions `2026-12-08-05` through `2026-12-08-08`) recorded on `main`
+(`00564665254ec2d3667b47f962885f627c152081`, exact Runner R final proof tree
+`2a3bb009527236285a0b10f29ecb34f519cdfa68`). Automated builds and tests (Rust 1.96.0, Temurin JDK 21.0.13+9):
+`cargo build --workspace --locked -j 8` and `cargo build --release -p ow-host --locked -j 8` exited 0 (0 warnings;
+release `ow-host.exe` `38,873,600` bytes); `cargo test --workspace --locked -j 8 --no-fail-fast -q`: 5,531 passed /
+0 failed / 72 ignored (48 suites, 0 warnings); `cargo test -p ow-assets --locked -j 8 --lib swf_movie -- --ignored`:
+1/1 passed (0.65s); `cargo test -p ow-assets --locked -j 8 --lib anim_seq -- --ignored`: 1/1 passed (0.72s; 9 Maya hands
+`AnimSet`s / 232 sequences bound to `Hands_Siren`, plus 873/873 sequences across `GD_Siren_Streaming_SF.upk`,
+`Startup.upk`, and `Sanctuary_Dynamic.upk` with exact byte exhaustion); `cargo test -p ow-host --locked -j 8 --lib -- --ignored --test-threads=1 anim::gpu vfx::tests bsp_draw::tests terrain_draw::tests ui::tests hud_movie::tests render::tests world::tests::sanctuary_gameplay_world_brings_up_live_maya`
+(with `OW_BL2_ROOT` set): 20 passed / 0 failed (0 `wgpu` validation errors); `tests/crate_edges_test.py`: 20/20 OK;
+`decisions_index.py`: OK; `leak_gate.py`: 0 errors, 0 warnings; `ctest` not run on Runner R (`build/` is not configured
+there). Runtime & visual proofs on NVIDIA GeForce RTX 5070 Ti (Vulkan, 0 `wgpu` validation errors across all runs):
+(1) `ow-host --walk` exited 0 (`PASS`, `fell through: false, stuck: false`, `3562.2 uu`, 1,050 ticks, digest
+`fd6551c9598c8ec7`); (2) headless `ow-host --slice-gate` exited 0, 14/14 ok, `X = 14.000/14 = 100.0%`; (3) windowed GPU
+`ow-host --slice-gate --windowed` exited 0, 14/14 ok, `X = 14.000/14 = 100.0%`, 1,154 frames presented (0 skipped),
+1,880 draw calls, `ui_wgpu=true`, 622 Ruffle `wgpu` UI compositor frames; (4) zero-flag `ow-host --map Sanctuary --play`
+showcase runs (`1280x720`, median `16.11-16.39 ms`, 0 skipped frames, 499 textures uploaded with 0 failed,
+`play world halted: no`, **`stops 0`** across all 3 runs) visually verified Maya's native `Phase_Lock_Lift` Siren hand
+pose, 3D Phaselock vortex + counter-rotating rings, BL2 comic ink outlines with zero sky artifacts, live VM `90` health
+and `LV 01` in `UI_HUD.HUD`, and live GPU `Master_Gun` + normal maps on Pistol (`Vladof Resolute Dart`, `29/210` ->
+`27/210`), Shotgun (`Tediore Top-notch Octo`, `4/80` + circular crosshair bloom), and SMG (`Dahl Smooth SMG` digital
+desert camo, `25/360`). Real-game parity: not run (`UNVERIFIED` in the running game; all decoded `AnimSequence` layouts,
+procedural 3D Phaselock, `Master_Gun` WGSL shader, comic ink outlines, Matinee `Actor.Attached` refresh, and HUD mapping
+rules await live `bl-sdk` verification).
+
 **TRACK-U-BL2-SCALEFORM-HUD-AND-SANCTUARY-VM-COMPLETE (2026-12-08, pc-hummer, Runner R Combined Final Proof, on main f9a384871 / PRs #1022-#1025):**
 AI-assisted (Antigravity / Gemini 4 Neon). Track U real Borderlands 2 Scaleform HUD (`UI_HUD.HUD` via native Rust
 `SwfMovie` conversion and embedded Ruffle `wgpu` compositing, suppressing the legacy 5x7 bitmap HUD box and duplicate
