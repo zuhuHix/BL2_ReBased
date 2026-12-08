@@ -10,6 +10,7 @@
 
 pub mod app;
 pub mod args;
+pub mod audio;
 pub mod executor;
 pub mod gpu;
 pub mod sim;
