@@ -735,14 +735,25 @@ impl AudioEngine {
 
     /// Pre-decodes and caches every distinct `.wem` source for `event_name`. Returns the number of cached clips.
     pub fn prewarm_event(&mut self, event_name: &str) -> usize {
+        self.prewarm_event_max(event_name, usize::MAX)
+    }
+
+    /// Pre-decodes and caches up to `max_clips` distinct `.wem` sources for `event_name` (and caches the event's
+    /// resolved source list). Returns the number of clips cached for this event.
+    pub fn prewarm_event_max(&mut self, event_name: &str, max_clips: usize) -> usize {
         let sources = self.lookup_event_sources(event_name);
         let mut count = 0usize;
-        for src in sources {
+        for src in sources.into_iter().take(max_clips) {
             if self.load_or_decode_clip(src).is_some() {
                 count += 1;
             }
         }
         count
+    }
+
+    /// Returns `true` if `event_name` resolves to at least one playable `.wem` source in the opened store.
+    pub fn has_event(&mut self, event_name: &str) -> bool {
+        !self.lookup_event_sources(event_name).is_empty()
     }
 
     fn lookup_event_sources(&mut self, event_name: &str) -> Vec<WwiseSourceRef> {
@@ -907,6 +918,8 @@ fn open_optional_output_stream() -> (Option<cpal::Stream>, Arc<Mutex<AudioMixer>
         Err(_) => (None, mixer, sample_rate),
     }
 }
+
+pub mod cues;
 
 #[cfg(test)]
 mod tests;
