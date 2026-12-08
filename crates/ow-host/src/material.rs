@@ -1495,7 +1495,7 @@ pub struct MasterGunGpuParams {
     pub spec_power: f32,
     /// `p_Diffuse` detail atlas channel (`0` = R, `1` = G, `2` = B from `p_WeapClassSelect`; `3` = unresolved).
     pub detail_channel: u32,
-    /// Albedo scale factor (`0.4` in compiled BL2 shaders; calibrated for host linear lighting; `UNVERIFIED`).
+    /// Albedo scale factor (`0.4` in compiled BL2 shaders; `0.50` host calibration per `WEAPON_VISUALS.md` section 8; `UNVERIFIED`).
     pub diffuse_scale: f32,
     /// Optional linear RGB emissive colour (`p_EmissiveColor * p_EmissiveScale` on `Master_Gun`; zeroed by default).
     pub emissive_color: [f32; 3],
@@ -1536,7 +1536,7 @@ impl Default for MasterGunGpuParams {
             wear: 0.35,
             spec_power: 24.0,
             detail_channel: 3,
-            diffuse_scale: 0.80,
+            diffuse_scale: 0.50,
             emissive_color: [0.0, 0.0, 0.0],
         }
     }
@@ -1610,7 +1610,7 @@ impl MasterGunGpuParams {
             wear: clean_f(self.wear, 0.0, 2.0, 0.35),
             spec_power: clean_f(self.spec_power, 2.0, 128.0, 24.0),
             detail_channel: self.detail_channel.min(3),
-            diffuse_scale: clean_f(self.diffuse_scale, 0.05, 4.0, 0.80),
+            diffuse_scale: clean_f(self.diffuse_scale, 0.05, 4.0, 0.50),
             emissive_color: clean_rgb(self.emissive_color, [0.0, 0.0, 0.0]),
         }
     }
@@ -1813,7 +1813,7 @@ pub fn extract_master_gun_params_with_masks(
             wear,
             spec_power,
             detail_channel,
-            diffuse_scale: 0.80,
+            diffuse_scale: 0.50,
             emissive_color: mg_emissive,
         }
         .sanitized(),

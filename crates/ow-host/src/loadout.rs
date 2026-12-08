@@ -30,6 +30,7 @@
 //!   host stand-in, **UNVERIFIED**).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ow_attr::AttributeSystem;
 use ow_attr::api::{AttrError, AttrWorld, EvalCx, GlobalSlots, NumForms, WorldParts};
@@ -197,9 +198,10 @@ pub fn rarity_color_for_band(rarity_name: &str) -> [f32; 3] {
 // Gestalt part & skin material extraction
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Extracted gestalt mesh definition path, part fragment names, and manufacturer skin material path for one weapon.
+/// Extracted gestalt mesh definition path, part fragment names, manufacturer skin material path, and per-part
+/// `MaterialVectorParameterValues` overrides (walked in `WEAPON_ALL_PARTS` order, later part wins) for one weapon.
 #[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GestaltParts {
     /// `WeaponTypeDefinition.GestaltMesh` object path (e.g. `Weap_Pistol.GestaltDef_Pistol`), if present.
     pub gestalt_def_path: Option<String>,
@@ -207,6 +209,9 @@ pub struct GestaltParts {
     pub gestalt_fragments: Vec<String>,
     /// Skin material path from `MaterialPartDefinition` (`GestaltModeMaterial` preferred, else `Material`).
     pub skin_material_path: Option<String>,
+    /// Linear RGBA vector parameter overrides from `WillowInventoryPartDefinition.MaterialVectorParameterValues`
+    /// walked in `WEAPON_ALL_PARTS` order (e.g. elemental `p_EmissiveColor`; later part wins, **UNVERIFIED**).
+    pub part_vector_overrides: Vec<(String, [f32; 4])>,
 }
 
 fn short_name(path: &str) -> &str {
@@ -232,6 +237,133 @@ fn push_unique_fragment(out: &mut Vec<String>, name: Option<String>) {
 
 fn part_is_none_placeholder(path: &str) -> bool {
     short_name(path).to_ascii_lowercase().ends_with("_none")
+}
+
+/// Inserts or case-insensitively overwrites `(name, value)` in `out`, rejecting empty/`"None"` names and non-finite
+/// RGBA components (`docs/verification/NATIVE_WEAPON_VISUALS.md` section 1, **UNVERIFIED**).
+pub(crate) fn upsert_vector_override(
+    out: &mut Vec<(String, [f32; 4])>,
+    name: &str,
+    value: [f32; 4],
+) {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("None")
+        || !value.iter().all(|c| c.is_finite())
+    {
+        return;
+    }
+    if let Some(existing) = out.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case(trimmed)) {
+        existing.1 = value;
+    } else {
+        out.push((trimmed.to_string(), value));
+    }
+}
+
+fn read_linear_color_from_prop(value: &PropValue) -> Option<[f32; 4]> {
+    let PropValue::Struct { fields, .. } = value else {
+        return None;
+    };
+    let float_field = |name: &str| -> Option<f32> {
+        fields.iter().find_map(|f| {
+            if f.name.eq_ignore_ascii_case(name)
+                && let PropValue::Float(v) = f.value
+            {
+                Some(v)
+            } else {
+                None
+            }
+        })
+    };
+    let r = float_field("R")?;
+    let g = float_field("G")?;
+    let b = float_field("B")?;
+    let a = float_field("A").unwrap_or(1.0);
+    if r.is_finite() && g.is_finite() && b.is_finite() && a.is_finite() {
+        Some([r, g, b, a])
+    } else {
+        None
+    }
+}
+
+fn collect_part_vector_overrides_from_entries(
+    entries: &[props::PropEntry],
+    out: &mut Vec<(String, [f32; 4])>,
+) {
+    for entry in entries {
+        if !entry.name.eq_ignore_ascii_case("MaterialVectorParameterValues") {
+            continue;
+        }
+        let PropValue::Array(items) = &entry.value else {
+            continue;
+        };
+        for item in items {
+            let PropValue::Struct { fields, .. } = item else {
+                continue;
+            };
+            let param_name = fields.iter().find_map(|f| {
+                if f.name.eq_ignore_ascii_case("ParameterName") {
+                    match &f.value {
+                        PropValue::Name(n) | PropValue::Str(n) => Some(n.as_str()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            });
+            let param_val = fields.iter().find_map(|f| {
+                if f.name.eq_ignore_ascii_case("ParameterValue") {
+                    read_linear_color_from_prop(&f.value)
+                } else {
+                    None
+                }
+            });
+            if let (Some(name), Some(rgba)) = (param_name, param_val) {
+                upsert_vector_override(out, name, rgba);
+            }
+        }
+    }
+}
+
+fn part_vector_typer() -> SchemaTyper {
+    let mut typer = SchemaTyper::new_empty();
+    let _ = typer.add_text("MaterialVectorParameterValues=StructProperty:VectorParameterValue\n");
+    typer
+}
+
+/// Walks `parts` in `WEAPON_ALL_PARTS` order and reads each part's `MaterialVectorParameterValues` directly from the
+/// scanned `.upk` packages (linear RGBA, later part wins; `docs/verification/NATIVE_WEAPON_VISUALS.md`, **UNVERIFIED**).
+fn extract_part_vector_overrides_from_holders(
+    holders: &DetMap<String, (PathBuf, i32)>,
+    packages: &DetMap<PathBuf, Arc<Package>>,
+    parts: &[(WeaponSlot, String)],
+) -> Vec<(String, [f32; 4])> {
+    if holders.is_empty() || packages.is_empty() || parts.is_empty() {
+        return Vec::new();
+    }
+    let typer = part_vector_typer();
+    let mut out = Vec::new();
+    for &(slot, _field_name) in &GESTALT_WALK_SLOTS {
+        let Some((_, part_path)) = parts.iter().find(|(s, _)| *s == slot) else {
+            continue;
+        };
+        if part_path.is_empty() || part_is_none_placeholder(part_path) {
+            continue;
+        }
+        let lower = part_path.to_ascii_lowercase();
+        let found = holders.get(&lower).or_else(|| {
+            lower
+                .rsplit_once(':')
+                .and_then(|(_, tail)| holders.get(tail))
+        });
+        if let Some((file, export_idx)) = found
+            && let Some(pkg) = packages.get(file)
+            && let Ok(tagged) = props::read_tagged(pkg, *export_idx, 4, &typer)
+        {
+            collect_part_vector_overrides_from_entries(&tagged.entries, &mut out);
+        }
+    }
+    out
 }
 
 /// Extracts `GestaltMesh`, fragment names (in `WEAPON_ALL_PARTS` order), and `MaterialPartDefinition` skin material
@@ -346,14 +478,20 @@ fn find_export_in_package(pkg: &Package, object_path: &str) -> Option<i32> {
 /// synthetic `PackageBuilder` tests).
 ///
 /// Reads tagged properties starting at byte offset 4 (standard UE3 `NetIndex` prefix), using a `SchemaTyper` that
-/// understands `AdditionalGestaltModeSkeletalMeshNames=NameProperty` in addition to static-array entries.
+/// understands `AdditionalGestaltModeSkeletalMeshNames=NameProperty` and
+/// `MaterialVectorParameterValues=StructProperty:VectorParameterValue` in addition to static-array entries.
 pub fn extract_gestalt_parts_from_package(
     pkg: &Package,
     weapon_type: &str,
     parts: &[(WeaponSlot, String)],
 ) -> GestaltParts {
     let mut typer = SchemaTyper::new_empty();
-    let _ = typer.add_text("AdditionalGestaltModeSkeletalMeshNames=NameProperty\n");
+    let _ = typer.add_text(
+        "AdditionalGestaltModeSkeletalMeshNames=NameProperty\n\
+         MaterialVectorParameterValues=StructProperty:VectorParameterValue\n",
+    );
+    let mut fallback_typer = SchemaTyper::new_empty();
+    let _ = fallback_typer.add_text("AdditionalGestaltModeSkeletalMeshNames=NameProperty\n");
 
     let mut out = GestaltParts::default();
     if !weapon_type.is_empty()
@@ -382,7 +520,9 @@ pub fn extract_gestalt_parts_from_package(
         let Some(export_idx) = find_export_in_package(pkg, part_path) else {
             continue;
         };
-        let Ok(tagged) = props::read_tagged(pkg, export_idx, 4, &typer) else {
+        let Ok(tagged) = props::read_tagged(pkg, export_idx, 4, &typer)
+            .or_else(|_| props::read_tagged(pkg, export_idx, 4, &fallback_typer))
+        else {
             continue;
         };
 
@@ -437,6 +577,8 @@ pub fn extract_gestalt_parts_from_package(
             }
         }
 
+        collect_part_vector_overrides_from_entries(&tagged.entries, &mut out.part_vector_overrides);
+
         let primary = if is_gestalt_mode { gestalt_name } else { nongestalt_name };
         if let Some(primary_name) = primary {
             push_unique_fragment(&mut out.gestalt_fragments, Some(primary_name));
@@ -484,6 +626,9 @@ pub struct LoadoutSlot {
     pub gestalt_fragments: Vec<String>,
     /// Manufacturer skin material object path from `MaterialPartDefinition` (`GestaltModeMaterial` / `Material`).
     pub skin_material_path: Option<String>,
+    /// Linear RGBA vector parameter overrides from each part's `MaterialVectorParameterValues` (walked in
+    /// `WEAPON_ALL_PARTS` order, later part wins; e.g. elemental `p_EmissiveColor`; **UNVERIFIED**).
+    pub part_vector_overrides: Vec<(String, [f32; 4])>,
     /// Live firing, magazine ammo, burst, and reload state preserved across weapon switches.
     pub gun: Gun,
     /// Optional source `WeaponBalanceDefinition` object path.
@@ -518,6 +663,7 @@ impl LoadoutSlot {
             gestalt_def_path: gestalt.gestalt_def_path,
             gestalt_fragments: gestalt.gestalt_fragments,
             skin_material_path: gestalt.skin_material_path,
+            part_vector_overrides: gestalt.part_vector_overrides,
             gun,
             balance_path: None,
             weapon_type_path: None,
@@ -781,8 +927,11 @@ fn is_upk_file(path: &Path) -> bool {
 
 /// Scans `Startup.upk` (fast path on a real Borderlands 2 install, which holds all base-game weapon balances, parts,
 /// name parts, manufacturers, and `GD_Globals.General.Globals`) or all `.upk` files directly inside `cooked`
-/// (synthetic test directories) into a [`CensusInput`].
-fn build_fast_weapon_census(cooked: &Path) -> (CensusInput, Vec<String>) {
+/// (synthetic test directories) into a [`CensusInput`] and retains the loaded [`Package`]s for direct part-property
+/// reads such as `MaterialVectorParameterValues`.
+fn build_fast_weapon_census_with_packages(
+    cooked: &Path,
+) -> (CensusInput, DetMap<PathBuf, Arc<Package>>, Vec<String>) {
     let mut diagnostics = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
 
@@ -807,6 +956,7 @@ fn build_fast_weapon_census(cooked: &Path) -> (CensusInput, Vec<String>) {
     let mut holders_by_path: DetMap<String, Vec<Holder>> = DetMap::new();
     let mut path_order: Vec<String> = Vec::new();
     let mut seen_paths: DetSet<String> = DetSet::new();
+    let mut loaded_packages: DetMap<PathBuf, Arc<Package>> = DetMap::new();
 
     for file in &files {
         let pkg = match Package::load(file) {
@@ -843,6 +993,7 @@ fn build_fast_weapon_census(cooked: &Path) -> (CensusInput, Vec<String>) {
                 .or_default()
                 .push(Holder::new(file.clone(), class, export_i32));
         }
+        loaded_packages.insert(file.clone(), pkg);
     }
 
     input.paths = path_order
@@ -850,6 +1001,12 @@ fn build_fast_weapon_census(cooked: &Path) -> (CensusInput, Vec<String>) {
         .filter_map(|p| holders_by_path.remove(&p).map(|h| PathHolders::new(p, h)))
         .collect();
 
+    (input, loaded_packages, diagnostics)
+}
+
+#[cfg(test)]
+fn build_fast_weapon_census(cooked: &Path) -> (CensusInput, Vec<String>) {
+    let (input, _packages, diagnostics) = build_fast_weapon_census_with_packages(cooked);
     (input, diagnostics)
 }
 
@@ -1095,6 +1252,8 @@ fn build_override_slot(
     evaluator: &mut Option<WeaponEvaluator>,
     spec: &WeaponSpec,
     data: Option<&RollData>,
+    part_holders: &DetMap<String, (PathBuf, i32)>,
+    packages: &DetMap<PathBuf, Arc<Package>>,
 ) -> Option<LoadoutSlot> {
     let recipe = {
         let mut r = WeaponRecipe::new(&spec.definition);
@@ -1113,7 +1272,7 @@ fn build_override_slot(
     let stats = evaluate_with_fallback(evaluator, spec, data, Some(&recipe))?;
     let family = WeaponFamily::infer_from_path(&spec.definition);
     let typed_parts = typed_parts_from_pairs(&spec.parts);
-    let (display_name, manufacturer, rarity_name, gestalt) = match data {
+    let (display_name, manufacturer, rarity_name, mut gestalt) = match data {
         Some(d) => {
             let gestalt = extract_gestalt_parts_from_data(d, &spec.definition, &typed_parts);
             let maker = clean_manufacturer_name(d, spec.manufacturer.as_deref());
@@ -1144,6 +1303,8 @@ fn build_override_slot(
             (name, maker, "Common".to_string(), GestaltParts::default())
         }
     };
+    gestalt.part_vector_overrides =
+        extract_part_vector_overrides_from_holders(part_holders, packages, &typed_parts);
     let level = u32::try_from(spec.level.clamp(1, 80)).unwrap_or(1);
     let mut slot = LoadoutSlot::new(display_name, manufacturer, family, rarity_name, level, stats, gestalt);
     slot.balance_path = spec.balance.clone();
@@ -1165,7 +1326,16 @@ pub fn roll_starter_loadout_with_report(
     weapon_override: Option<&WeaponSpec>,
 ) -> (PlayLoadout, Vec<String>) {
     let cooked = resolve_cooked_dir(cooked_or_install);
-    let (census_input, mut notes) = build_fast_weapon_census(&cooked);
+    let (census_input, loaded_packages, mut notes) = build_fast_weapon_census_with_packages(&cooked);
+    let mut part_holders: DetMap<String, (PathBuf, i32)> = DetMap::new();
+    for entry in &census_input.paths {
+        if let Some(holder) = entry.holders.first() {
+            part_holders.insert(
+                entry.path.to_ascii_lowercase(),
+                (holder.file.clone(), holder.export),
+            );
+        }
+    }
     let max_slots = config.max_slots.clamp(1, MAX_LOADOUT_SLOTS);
     let level_i32 = i32::try_from(config.level).unwrap_or(DEFAULT_LOADOUT_LEVEL as i32).clamp(1, 80);
 
@@ -1177,7 +1347,13 @@ pub fn roll_starter_loadout_with_report(
 
     // Optional --weapon FILE override occupies slot 0.
     if let Some(override_spec) = weapon_override {
-        match build_override_slot(&mut evaluator, override_spec, roll_data.as_ref()) {
+        match build_override_slot(
+            &mut evaluator,
+            override_spec,
+            roll_data.as_ref(),
+            &part_holders,
+            &loaded_packages,
+        ) {
             Some(slot) => {
                 used_families.insert(slot.weapon_type);
                 slots.push(slot);
@@ -1275,7 +1451,9 @@ pub fn roll_starter_loadout_with_report(
             };
 
             let typed_parts = typed_parts_from_pairs(&spec.parts);
-            let gestalt = extract_gestalt_parts_from_data(&data, &rolled.definition, &typed_parts);
+            let mut gestalt = extract_gestalt_parts_from_data(&data, &rolled.definition, &typed_parts);
+            gestalt.part_vector_overrides =
+                extract_part_vector_overrides_from_holders(&part_holders, &loaded_packages, &typed_parts);
             let maker = clean_manufacturer_name(&data, rolled.manufacturer.as_deref());
             let display_name = build_display_name(
                 &data,

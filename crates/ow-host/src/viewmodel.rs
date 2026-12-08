@@ -44,7 +44,8 @@ use crate::anim::arms::{
     Arms, ArmsAction, ArmsLayer, CAMERA_BONE, NativeFireClip, NativeHandsClips, NativeWeaponClips,
 };
 use crate::anim::gpu::{
-    SKIN_COLOR, SkinnedMaterialInput, SkinnedMaterialSpec, SkinnedMesh, socket_world_affine,
+    DEFAULT_WEAPON_INK_STRENGTH, SKIN_COLOR, SkinnedMaterialInput, SkinnedMaterialSpec,
+    SkinnedMesh, socket_world_affine,
 };
 use crate::anim::math::{Quat, conjugate, mul as quat_mul, normalize as quat_norm, rotate as quat_rotate};
 use crate::anim::pose::{Local, Pose, Skeleton};
@@ -54,7 +55,9 @@ use crate::anim::tree::{ClipLibrary, TreeDef, load_tree};
 use crate::draw::pick_from;
 use crate::frame::{Affine, Mat4, Placement, ToEngine, rotator_axes};
 use crate::loadout::{LoadoutSlot, PlayLoadout, WeaponFamily};
-use crate::material::{MaterialLibrary, SkinnedMaterialResolved, decode_texture};
+use crate::material::{
+    MaterialLibrary, SkinnedMaterialResolved, decode_texture, extract_master_gun_params_with_masks,
+};
 use crate::render::Lighting;
 use crate::scene::Scene;
 use crate::sim::ViewPose;
@@ -280,8 +283,52 @@ pub fn compose_skinned_material_spec_full(
             .with_pattern_address(resolved.pattern_address)
             .with_decal_address(resolved.decal_address)
             .with_master_gun(master_gun)
+            .with_ink_strength(DEFAULT_WEAPON_INK_STRENGTH)
     } else {
         base.into_spec()
+    }
+}
+
+/// Applies per-part `MaterialVectorParameterValues` overrides (walked in `WEAPON_ALL_PARTS` order, later part
+/// wins, case-insensitive) onto `resolved.vectors` and re-extracts `resolved.master_gun_params` so elemental
+/// `p_EmissiveColor` and other part-level vector parameters flow into `MasterGunGpuParams`
+/// (`docs/verification/NATIVE_WEAPON_VISUALS.md` section 1, **UNVERIFIED**).
+pub fn apply_part_vector_overrides(
+    resolved: &mut SkinnedMaterialResolved,
+    overrides: &[(String, [f32; 4])],
+) {
+    if overrides.is_empty() {
+        return;
+    }
+    let mut changed = false;
+    for (name, value) in overrides {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("None")
+            || !value.iter().all(|c| c.is_finite())
+        {
+            continue;
+        }
+        if let Some(existing) = resolved
+            .vectors
+            .iter_mut()
+            .find(|(n, _)| n.eq_ignore_ascii_case(trimmed))
+        {
+            existing.1 = *value;
+        } else {
+            resolved.vectors.push((trimmed.to_string(), *value));
+        }
+        changed = true;
+    }
+    if changed {
+        resolved.master_gun_params = extract_master_gun_params_with_masks(
+            resolved.base.as_deref(),
+            &resolved.named_textures,
+            &resolved.scalars,
+            &resolved.vectors,
+            &resolved.static_component_masks,
+            resolved.emissive_color,
+        );
     }
 }
 
@@ -303,11 +350,14 @@ pub fn should_apply_weapon_skin_to_section(
 }
 
 /// Builds a live GPU [`SkinnedMaterialSpec`] for one material path, strictly excluding `Common_Textures.Stub.*`,
-/// passing full `Master_Gun` GPU shader parameters + `p_Masks` + `p_Pattern` + `p_Decal` + `P_SimpleReflect` +
-/// `p_Diffuse` detail atlas + normal map directly to `SkinnedMesh::new_with_specs` (**UNVERIFIED**).
+/// applying optional per-part `MaterialVectorParameterValues` overrides, and passing full `Master_Gun` GPU shader
+/// parameters + `p_Masks` + `p_Pattern` + `p_Decal` + `P_SimpleReflect` + `p_Diffuse` detail atlas + normal map
+/// directly to `SkinnedMesh::new_with_specs` (**UNVERIFIED**).
+#[allow(clippy::too_many_arguments)]
 fn build_skinned_material_spec(
     mat_path: &str,
     weapon_family: Option<WeaponFamily>,
+    part_vector_overrides: &[(String, [f32; 4])],
     fallback_color: [f32; 3],
     defs: &mut DefStore,
     space: &mut ObjectSpace,
@@ -318,7 +368,8 @@ fn build_skinned_material_spec(
     if mat_path.is_empty() || mat_path.eq_ignore_ascii_case("None") {
         return SkinnedMaterialSpec::flat(fallback_color);
     }
-    let resolved = library.resolve_skinned_material(defs, space, scene, mat_path);
+    let mut resolved = library.resolve_skinned_material(defs, space, scene, mat_path);
+    apply_part_vector_overrides(&mut resolved, part_vector_overrides);
     build_skinned_material_spec_from_resolved(
         &resolved,
         weapon_family,
@@ -476,6 +527,7 @@ pub fn resolve_arms_materials(
         let mut mat = build_skinned_material_spec(
             mat_path,
             None,
+            &[],
             SKIN_COLOR,
             defs,
             space,
@@ -1567,6 +1619,7 @@ fn assemble_slot_visual(
         build_skinned_material_spec(
             skin_path,
             Some(slot.weapon_type),
+            &slot.part_vector_overrides,
             WEAPON_FALLBACK_COLOR,
             defs,
             space,
@@ -1587,7 +1640,7 @@ fn assemble_slot_visual(
                 if lower.starts_with("common_gunmaterials.") || lower.contains("master_gun") {
                     skin.clone()
                 } else {
-                    let resolved = library.resolve_skinned_material(defs, space, scene, mesh_mat);
+                    let mut resolved = library.resolve_skinned_material(defs, space, scene, mesh_mat);
                     let is_mg = resolved.master_gun_params.is_some()
                         || resolved
                             .base
@@ -1596,6 +1649,7 @@ fn assemble_slot_visual(
                     if should_apply_weapon_skin_to_section(m_idx, mesh_mat, is_mg) {
                         skin.clone()
                     } else {
+                        apply_part_vector_overrides(&mut resolved, &slot.part_vector_overrides);
                         build_skinned_material_spec_from_resolved(
                             &resolved,
                             Some(slot.weapon_type),
@@ -1612,6 +1666,7 @@ fn assemble_slot_visual(
             build_skinned_material_spec(
                 mesh_mat,
                 Some(slot.weapon_type),
+                &slot.part_vector_overrides,
                 WEAPON_FALLBACK_COLOR,
                 defs,
                 space,

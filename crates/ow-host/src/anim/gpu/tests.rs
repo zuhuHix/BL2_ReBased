@@ -1102,3 +1102,180 @@ fn master_gun_gpu_shader_samples_uv1_broadcasts_pattern_channel_and_applies_deca
     );
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn master_gun_gpu_emissive_mask_view_space_reflect_and_hdr_chrome_calibration() {
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+    // Flat quad facing -X at X=50, UV0 spanning [0..1]^2.
+    let bones = vec![Bone::new("Root", None, BoneTransform::new(ID, [0.0; 3]))];
+    let v = |y: f32, z: f32, uv: [f32; 2], idx: usize| {
+        SkinVertex::new([0.0, y, z], uv, idx, vec![Influence::new(0, 1.0)])
+    };
+    let mesh = SkeletalMesh::new(
+        bones,
+        vec![
+            v(-20.0, -20.0, [0.0, 1.0], 0),
+            v(20.0, -20.0, [1.0, 1.0], 1),
+            v(20.0, 20.0, [1.0, 0.0], 2),
+            v(-20.0, 20.0, [0.0, 0.0], 3),
+        ],
+        vec![0, 1, 2, 0, 2, 3],
+        vec![SkinSection::new(0, 0, 2)],
+        vec!["M0".into()],
+    );
+    let skeleton = Skeleton::new(&mesh).unwrap();
+    let palette: Vec<Mat4> = skin_matrices(&skeleton, &skeleton.bind_pose())
+        .iter()
+        .map(Affine::to_engine)
+        .collect();
+    let lighting = crate::render::Lighting::viewer();
+    let camera = crate::camera::FlyCamera::at([0.0; 3], Rotator::default());
+    let vp = camera.view_projection(64, 64).unwrap();
+
+    let render_px = |gpu: &mut SkinnedMesh, yaw: i32, sx: usize, sy: usize| -> [u8; 3] {
+        let place = Placement::new([50.0, 0.0, 0.0], Rotator::new(0, yaw, 0), 1.0, [1.0; 3])
+            .affine()
+            .unwrap()
+            .to_engine();
+        let rgba = crate::anim::arms::capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
+            {
+                let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear emis refl"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+            gpu.skin(&queue, encoder, &palette, &place)?;
+            gpu.draw(&device, &queue, encoder, view, (64, 64), &vp, &lighting);
+            Ok(())
+        })
+        .unwrap();
+        let off = (sy * 64 + sx) * 4;
+        [rgba[off], rgba[off + 1], rgba[off + 2]]
+    };
+
+    // 1. Elemental emissive glow through p_NormalScopesEmissive.b:
+    //    4x1 packed normal map: left two texels B=0 (no glow at u=0.25), right two texels B=255 (full fire glow at u=0.75).
+    let nrm_masked = custom_texture(
+        4,
+        1,
+        &[
+            [128, 128, 0, 255],
+            [128, 128, 0, 255],
+            [128, 128, 255, 255],
+            [128, 128, 255, 255],
+        ],
+    );
+    let masks_tex = custom_texture(
+        2,
+        2,
+        &[
+            [0, 0, 0, 255],
+            [0, 0, 0, 255],
+            [255, 0, 0, 255],
+            [255, 0, 0, 255],
+        ],
+    );
+    let detail_tex = solid_texture([180, 180, 180, 255], 2);
+    let mg_fire = MasterGunGpuParams {
+        enabled: true,
+        d_color: [0.15, 0.20, 0.30],
+        midtone_a: [0.15, 0.20, 0.30],
+        hilight_a: [0.20, 0.25, 0.35],
+        shadow_a: [0.08, 0.10, 0.15],
+        detail_channel: 2,
+        diffuse_scale: 0.50,
+        emissive_color: [4.02, 0.27, 0.0],
+        ..MasterGunGpuParams::default()
+    };
+    let spec_fire = SkinnedMaterialInput::default()
+        .with_diffuse(Some(detail_tex.clone()))
+        .with_normal(Some(nrm_masked))
+        .with_masks(Some(masks_tex.clone()))
+        .with_master_gun(Some(mg_fire))
+        .with_ink_strength(0.0);
+
+    let mut gpu = SkinnedMesh::new_with_specs(&device, &queue, format, &mesh, None, &[spec_fire]).unwrap();
+    let px_steel = render_px(&mut gpu, 0, 22, 32);
+    let px_glow = render_px(&mut gpu, 0, 42, 32);
+    assert!(
+        px_steel[2] >= px_steel[0],
+        "unmasked B=0 half should stay cool steel without fire glow: {px_steel:?}"
+    );
+    assert!(
+        px_glow[0] > 230 && px_glow[0] > px_glow[2] + 150,
+        "masked B=1 half must glow bright fire red-orange from p_EmissiveColor: {px_glow:?}"
+    );
+
+    // Without a normal map, Master_Gun must NOT flood the whole surface with unmasked emissive.
+    let spec_no_nrm = SkinnedMaterialInput::default()
+        .with_diffuse(Some(detail_tex.clone()))
+        .with_masks(Some(masks_tex.clone()))
+        .with_master_gun(Some(mg_fire))
+        .with_ink_strength(0.0);
+    gpu.set_section_material_specs(&device, &queue, &[spec_no_nrm]).unwrap();
+    let px_no_nrm = render_px(&mut gpu, 0, 44, 32);
+    assert!(
+        px_no_nrm[0] < 140 && px_no_nrm[2] >= px_no_nrm[0],
+        "missing p_NormalScopesEmissive must not flood surface with fire glow: {px_no_nrm:?}"
+    );
+
+    // 2. View-space P_SimpleReflect lookup + diffuse_scale = 0.50 on HDR chrome (Mati_VladofEpic-like):
+    //    4x4 GlossyC-like reflection map: bright white center (1..=2, 1..=2), black outer border.
+    let mut glossy_px = vec![[0u8, 0, 0, 255]; 16];
+    for y in 1..3 {
+        for x in 1..3 {
+            glossy_px[y * 4 + x] = [255, 255, 255, 255];
+        }
+    }
+    let glossy_tex = custom_texture(4, 4, &glossy_px);
+    let flat_nrm = solid_texture([128, 128, 0, 255], 2);
+    let mg_chrome = MasterGunGpuParams {
+        enabled: true,
+        d_color: [1.14, 1.29, 1.68],
+        midtone_a: [1.37, 1.42, 1.51],
+        hilight_a: [1.75, 2.07, 3.23],
+        shadow_a: [0.30, 0.35, 0.45],
+        reflect_color: [1.896, 2.125, 2.351],
+        reflect_channel_scale: [1.0, 1.0, 1.0],
+        reflect_color_scale: 1.0,
+        detail_channel: 2,
+        diffuse_scale: 0.50,
+        ..MasterGunGpuParams::default()
+    };
+    let spec_chrome = SkinnedMaterialInput::default()
+        .with_diffuse(Some(detail_tex))
+        .with_normal(Some(flat_nrm))
+        .with_masks(Some(masks_tex))
+        .with_reflect(Some(glossy_tex))
+        .with_master_gun(Some(mg_chrome))
+        .with_ink_strength(DEFAULT_WEAPON_INK_STRENGTH);
+    gpu.set_section_material_specs(&device, &queue, &[spec_chrome]).unwrap();
+
+    // Head-on (yaw=0): reflection reflects straight back into GlossyC center -> bright highlight.
+    // Angled 45 deg (yaw=8192): view-space reflection shifts to dark border -> crisp metallic steel, no washout!
+    let px_head_on = render_px(&mut gpu, 0, 32, 32);
+    let px_angled = render_px(&mut gpu, 8192, 32, 32);
+    assert!(
+        i32::from(px_head_on[0]) > i32::from(px_angled[0]) + 40,
+        "view-space P_SimpleReflect must hit dark border on angled receiver vs bright center head-on: head_on={px_head_on:?} angled={px_angled:?}"
+    );
+    assert!(
+        px_angled[0] < 220 && px_angled[2] >= px_angled[0],
+        "angled HDR chrome with diffuse_scale=0.50 must stay cool steel without washing out to white: {px_angled:?}"
+    );
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}

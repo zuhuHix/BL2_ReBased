@@ -446,3 +446,73 @@ fn multi_section_weapon_skin_overrides_master_gun_sections_but_keeps_scope_lens(
         false
     ));
 }
+
+#[test]
+fn part_vector_overrides_propagate_emissive_color_and_weapon_ink_strength() {
+    use crate::anim::gpu::{DEFAULT_SKINNED_INK_STRENGTH, DEFAULT_WEAPON_INK_STRENGTH};
+    use crate::material::{MasterGunGpuParams, SkinnedMaterialResolved, TexAddressMode};
+
+    let mut resolved = SkinnedMaterialResolved {
+        base: Some("Common_Materials.Weapons.Master_Gun".to_string()),
+        diffuse: Vec::new(),
+        normal: Vec::new(),
+        emissive: Vec::new(),
+        diffuse_tint: [1.0, 1.0, 1.0],
+        emissive_color: [0.0, 0.0, 0.0],
+        constant_color: None,
+        alpha_clip: None,
+        named_textures: DetMap::new(),
+        scalars: vec![("p_EmissiveScale".to_string(), 1.0)],
+        vectors: vec![("p_EmissiveColor".to_string(), [0.0, 0.0, 0.0, 1.0])],
+        static_component_masks: Vec::new(),
+        normal_texture: None,
+        masks_texture: None,
+        pattern_texture: None,
+        decal_texture: None,
+        reflect_texture: None,
+        pattern_address: [TexAddressMode::Wrap; 2],
+        decal_address: [TexAddressMode::Wrap; 2],
+        master_gun_params: Some(MasterGunGpuParams {
+            enabled: true,
+            ..MasterGunGpuParams::default()
+        }),
+    };
+
+    // Case-insensitive overwrite applies Fire elemental p_EmissiveColor while ignoring non-finite overrides.
+    apply_part_vector_overrides(
+        &mut resolved,
+        &[
+            ("p_emissivecolor".to_string(), [4.02, 0.27, 0.0, 1.0]),
+            ("p_DColor".to_string(), [f32::NAN, 0.5, 0.5, 1.0]),
+        ],
+    );
+    let mg = resolved.master_gun_params.expect("master_gun_params refreshed");
+    assert_eq!(mg.emissive_color, [4.02, 0.27, 0.0]);
+    assert_eq!(mg.diffuse_scale, 0.50);
+
+    let weapon_spec = compose_skinned_material_spec(
+        &resolved,
+        Some(WeaponFamily::Pistol),
+        WEAPON_FALLBACK_COLOR,
+        None,
+        Some(synthetic_solid_texture([128, 128, 255, 255], 2)),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(weapon_spec.master_gun.unwrap().emissive_color, [4.02, 0.27, 0.0]);
+    assert_eq!(weapon_spec.ink_strength, DEFAULT_WEAPON_INK_STRENGTH);
+
+    let arms_spec = compose_skinned_material_spec(
+        &resolved,
+        None,
+        SKIN_COLOR,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(arms_spec.master_gun.is_none());
+    assert_eq!(arms_spec.ink_strength, DEFAULT_SKINNED_INK_STRENGTH);
+}
