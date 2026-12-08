@@ -181,6 +181,12 @@ impl Simulation for SliceGateSimulation {
             door_updates: Vec::new(),
             door_audio_cues: Vec::new(),
             interact_prompt: None,
+            world_audio_cues: Vec::new(),
+            loot_transform_updates: Vec::new(),
+            loot_beams: Vec::new(),
+            vendor_ui: None,
+            loadout_revision: 0,
+            loadout_slots_sync: None,
         })
     }
 }

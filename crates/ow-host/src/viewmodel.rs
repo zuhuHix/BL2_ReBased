@@ -1199,11 +1199,35 @@ pub fn evaluate_procedural_arms_pose(
 // 3D Gestalt weapon slot visuals & LoadoutVisuals renderer
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Fingerprint identifying one weapon's 3D Gestalt assembly so `LoadoutVisuals::sync_slots` only rebuilds slots
+/// whose weapon actually changed when picking up, buying, or selling weapons (lane I2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeaponVisualKey {
+    pub title: String,
+    pub balance_path: Option<String>,
+    pub gestalt_def_path: Option<String>,
+    pub gestalt_fragments: Vec<String>,
+    pub skin_material_path: Option<String>,
+}
+
+impl WeaponVisualKey {
+    pub fn from_slot(slot: &LoadoutSlot) -> Self {
+        Self {
+            title: slot.formatted_title(),
+            balance_path: slot.balance_path.clone(),
+            gestalt_def_path: slot.gestalt_def_path.clone(),
+            gestalt_fragments: slot.gestalt_fragments.clone(),
+            skin_material_path: slot.skin_material_path.clone(),
+        }
+    }
+}
+
 /// One weapon slot's assembled 3D Gestalt mesh, live GPU material specs, skeleton, and lazily uploaded GPU
 /// [`SkinnedMesh`].
 pub struct WeaponVisualSlot {
     pub title: String,
     pub family: WeaponFamily,
+    pub key: Option<WeaponVisualKey>,
     pub assembled: AssembledGestaltMesh,
     pub skeleton: Skeleton,
     pub bind_pose: Pose,
@@ -1229,6 +1253,7 @@ impl WeaponVisualSlot {
         Ok(Self {
             title: title.into(),
             family,
+            key: None,
             assembled,
             skeleton,
             bind_pose,
@@ -1236,6 +1261,11 @@ impl WeaponVisualSlot {
             materials,
             gpu: None,
         })
+    }
+
+    pub fn with_key(mut self, key: WeaponVisualKey) -> Self {
+        self.key = Some(key);
+        self
     }
 
     /// Uploads this weapon's mesh and full live GPU `Master_Gun` + normal-map material specs via
@@ -1384,6 +1414,48 @@ impl LoadoutVisuals {
             slot.attach(device, queue, format)?;
         }
         Ok(())
+    }
+
+    /// Synchronizes `self.slots` to match `updated_slots` after a loot pickup, vendor purchase, or weapon sale
+    /// (lane I2). Existing GPU-uploaded slots with matching [`WeaponVisualKey`] are reused with zero re-upload;
+    /// newly acquired weapons are assembled via `builder` and uploaded to the GPU in place.
+    pub fn sync_slots(
+        &mut self,
+        updated_slots: &[LoadoutSlot],
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        builder: &mut dyn FnMut(usize, &LoadoutSlot) -> Result<WeaponVisualSlot, String>,
+    ) {
+        let mut old: Vec<Option<WeaponVisualSlot>> = std::mem::take(&mut self.slots);
+        let mut next: Vec<Option<WeaponVisualSlot>> = Vec::with_capacity(updated_slots.len());
+        for (idx, slot) in updated_slots.iter().enumerate() {
+            let wanted_key = WeaponVisualKey::from_slot(slot);
+            if let Some(pos) = old.iter().position(|entry| {
+                entry
+                    .as_ref()
+                    .and_then(|v| v.key.as_ref())
+                    .is_some_and(|k| k == &wanted_key)
+            }) {
+                next.push(old[pos].take());
+                continue;
+            }
+            match builder(idx, slot) {
+                Ok(mut visual) => {
+                    visual.key = Some(wanted_key);
+                    if visual.attach(device, queue, format).is_ok() {
+                        next.push(Some(visual));
+                    } else {
+                        next.push(None);
+                    }
+                }
+                Err(_) => next.push(None),
+            }
+        }
+        self.slots = next;
+        if self.active >= self.slots.len() {
+            self.active = self.slots.len().saturating_sub(1);
+        }
     }
 
     /// Computes the active weapon's world [`Affine`], preferring `arms_weapon_bone` (`R_Weapon_Bone`) when Maya's
@@ -1706,8 +1778,23 @@ fn assemble_slot_visual(
             Some(format!("missing fragments: {:?}", assembled.missing_fragments))
         },
     };
-    let visual = WeaponVisualSlot::from_assembled(slot.formatted_title(), slot.weapon_type, assembled, materials)?;
+    let visual = WeaponVisualSlot::from_assembled(slot.formatted_title(), slot.weapon_type, assembled, materials)?
+        .with_key(WeaponVisualKey::from_slot(slot));
     Ok((visual, report))
+}
+
+/// Assembles a single newly acquired [`LoadoutSlot`] (from chest loot or Marcus Munitions purchase) into a CPU-side
+/// [`WeaponVisualSlot`] ready for [`WeaponVisualSlot::attach`] (lane I2; **UNVERIFIED**).
+pub fn assemble_weapon_slot_visual(
+    slot_index: usize,
+    slot: &LoadoutSlot,
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    scene: &Scene,
+    library: &mut MaterialLibrary,
+    base_cache: &mut DetMap<String, NativeSkeletalMesh>,
+) -> Result<(WeaponVisualSlot, WeaponVisualReport), String> {
+    assemble_slot_visual(slot_index, slot, defs, space, scene, library, base_cache)
 }
 
 #[cfg(test)]

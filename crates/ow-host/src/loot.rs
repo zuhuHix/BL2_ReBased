@@ -1,0 +1,1244 @@
+//! Owner: lane I2 (`lane/i2-sanctuary-loot-vendors`). Interactive Sanctuary loot containers (chests, lockers,
+//! safes, cardboard boxes, laundry machines, dumpsters, Dahl ammo crates, and the Golden Chest), 3D ground loot
+//! pickups, and iconic Borderlands vertical rarity light beams (`ow-host --play`).
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
+//! `docs/decisions/2026-12/2026-12-08-13-sanctuary-chests-loot-and-vendors.md`.
+//!
+//! **UNVERIFIED status (AGENTS.md rule 7):** Container classification, bounding boxes for opportunity-point
+//! containers, lid-open animation, deterministic drop tables, pickup spacing, rarity beam heights/radii, and
+//! aim-cone tolerance are clean-room host stand-ins and remain **UNVERIFIED** in the running game. Ammo pickup
+//! amounts (`Pistol 18`, `SMG 24`, `AR 18`, `Shotgun 8`) and the Sanctuary `GD_Population_Treasure.*` opportunity
+//! point layout come from package data (`docs/verification/VENDORS.md` §7).
+
+use std::path::{Path, PathBuf};
+
+use ow_assets::movement::collide::{CollisionWorld, Shape};
+use ow_assets::movement::geom::V3;
+use ow_assets::movement::level::LevelCollision;
+use ow_assets::scene::{ExportKey, Placement, Scene};
+use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
+use ow_core::units::Rotator;
+use ow_core::{DetMap, DetSet};
+use ow_defs::identity::{Census, CensusEntry, Owner};
+use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
+use ow_mission::vendors::MapView;
+use ow_package::package::Package;
+
+use crate::doors::{mesh_local_bounds, smoothstep, transform_aabb};
+use crate::draw::world_affine;
+use crate::frame::{Affine, Placement as FramePlacement, ToEngine, rotator_axes};
+use crate::loadout::{LoadoutSlot, WeaponFamily, rarity_color_for_band};
+use crate::sim::WorldAudioCue;
+
+#[cfg(test)]
+mod tests;
+
+/// Maximum interaction distance (uu), matching `ow_mission::interactive::PLAYER_INTERACTION_DISTANCE` (`350 uu`).
+pub const LOOT_INTERACT_DISTANCE: f64 = PLAYER_INTERACTION_DISTANCE as f64;
+
+/// Default container opening animation duration in seconds (**UNVERIFIED** host stand-in).
+pub const DEFAULT_CONTAINER_OPEN_SECONDS: f32 = 0.45;
+
+/// Starting wallet balance in Credits so the player can immediately test Sanctuary vendors (**UNVERIFIED** host choice).
+pub const DEFAULT_STARTING_MONEY: u32 = 250;
+
+/// Default deterministic seed for container loot rolls (**UNVERIFIED** host choice).
+pub const DEFAULT_LOOT_SEED: u64 = 0x4C4F_4F54_2049_3201;
+
+/// Package path prefix for Sanctuary lootable & treasure chest opportunity points (`docs/verification/VENDORS.md` §7).
+pub const TREASURE_POPULATION_PREFIX: &str = "GD_Population_Treasure.";
+
+/// Minimum cosine between camera forward and target vector for narrow-cone aim fallback (~20 deg; **UNVERIFIED**).
+const AIM_CONE_COS_MIN: f64 = 0.94;
+
+/// Padding (uu) around container world AABBs for forgiving aim ray intersection (**UNVERIFIED**).
+const CONTAINER_AIM_PAD: f64 = 10.0;
+
+/// Maximum single world-space extent (uu) for a placed `WillowInteractiveObject` loot container (**UNVERIFIED**).
+const MAX_CONTAINER_EXTENT: f64 = 320.0;
+
+/// Minimum largest world-space extent (uu) for a placed `WillowInteractiveObject` loot container (**UNVERIFIED**).
+const MIN_CONTAINER_EXTENT: f64 = 12.0;
+
+/// Rarity light beam parameters for a 3D world loot pickup rendered by [`crate::vfx::VfxRenderer`].
+///
+/// **UNVERIFIED** host visual stand-in.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct LootBeamVisual {
+    /// World-space base position of the pickup & vertical light pillar (uu, Z-up).
+    pub position: [f32; 3],
+    /// Linear RGB colour of the Borderlands rarity pillar (`0.0..=1.0`).
+    pub color_rgb: [f32; 3],
+    /// Vertical beam height in uu.
+    pub height: f32,
+    /// Beam half-width / pillar radius in uu.
+    pub radius: f32,
+    /// Human-readable rarity/category label (e.g. `"Cash"`, `"Ammo"`, `"Health"`, `"Rare"`, `"Epic"`).
+    pub rarity_label: String,
+}
+
+impl LootBeamVisual {
+    pub fn is_valid(&self) -> bool {
+        self.position.iter().all(|c| c.is_finite())
+            && self.color_rgb.iter().all(|c| c.is_finite() && *c >= 0.0)
+            && self.height.is_finite()
+            && self.height > 0.0
+            && self.radius.is_finite()
+            && self.radius > 0.0
+    }
+}
+
+/// Per-frame GPU placement transform update emitted while a dynamic placed loot container animates open.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LootTransformUpdate {
+    pub key: ExportKey,
+    pub world_matrix: [[f32; 4]; 4],
+}
+
+/// Category of an interactive Sanctuary loot container.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ContainerKind {
+    Locker,
+    Safe,
+    AmmoCrate,
+    WeaponChest,
+    GoldenChest,
+    CardboardBox,
+    LaundryMachine,
+    Dumpster,
+    LootBox,
+}
+
+impl ContainerKind {
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            ContainerKind::Locker => "Locker",
+            ContainerKind::Safe => "Safe",
+            ContainerKind::AmmoCrate => "Ammo Crate",
+            ContainerKind::WeaponChest => "Weapon Chest",
+            ContainerKind::GoldenChest => "Golden Chest",
+            ContainerKind::CardboardBox => "Cardboard Box",
+            ContainerKind::LaundryMachine => "Laundry Machine",
+            ContainerKind::Dumpster => "Dumpster",
+            ContainerKind::LootBox => "Loot Box",
+        }
+    }
+
+    /// Approximate local bounding box `(min, max)` (uu) for opportunity-point containers without a static scene mesh
+    /// (**UNVERIFIED** host stand-in).
+    pub const fn approx_local_bounds(self) -> ([f32; 3], [f32; 3]) {
+        match self {
+            ContainerKind::Locker => ([-24.0, -24.0, 0.0], [24.0, 24.0, 110.0]),
+            ContainerKind::Safe => ([-24.0, -24.0, 0.0], [24.0, 24.0, 48.0]),
+            ContainerKind::AmmoCrate => ([-30.0, -22.0, 0.0], [30.0, 22.0, 34.0]),
+            ContainerKind::WeaponChest => ([-52.0, -34.0, 0.0], [52.0, 34.0, 46.0]),
+            ContainerKind::GoldenChest => ([-60.0, -38.0, 0.0], [60.0, 38.0, 52.0]),
+            ContainerKind::CardboardBox => ([-24.0, -24.0, 0.0], [24.0, 24.0, 34.0]),
+            ContainerKind::LaundryMachine => ([-32.0, -32.0, 0.0], [32.0, 32.0, 62.0]),
+            ContainerKind::Dumpster => ([-64.0, -40.0, 0.0], [64.0, 40.0, 68.0]),
+            ContainerKind::LootBox => ([-26.0, -26.0, 0.0], [26.0, 26.0, 38.0]),
+        }
+    }
+}
+
+/// Lifecycle phase of an interactive loot container.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ContainerPhase {
+    Closed,
+    Opening(f32),
+    Open,
+}
+
+/// One discovered Sanctuary loot container tracked by [`LootWorldState`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct LootContainer {
+    pub id: String,
+    pub path: String,
+    pub mesh: String,
+    pub display_name: String,
+    pub kind: ContainerKind,
+    pub placement_key: Option<ExportKey>,
+    pub collision_source: Option<u32>,
+    pub rest_affine: Affine,
+    pub local_min: [f32; 3],
+    pub local_max: [f32; 3],
+    pub world_min: [f32; 3],
+    pub world_max: [f32; 3],
+    pub forward: [f32; 3],
+    pub phase: ContainerPhase,
+    pub progress: f32,
+}
+
+impl LootContainer {
+    pub fn is_closed(&self) -> bool {
+        matches!(self.phase, ContainerPhase::Closed)
+    }
+
+    pub fn prompt_text(&self) -> String {
+        format!("[E] Open {}", self.display_name)
+    }
+
+    pub fn world_center(&self) -> [f32; 3] {
+        [
+            0.5 * (self.world_min[0] + self.world_max[0]),
+            0.5 * (self.world_min[1] + self.world_max[1]),
+            0.5 * (self.world_min[2] + self.world_max[2]),
+        ]
+    }
+
+    /// Evaluates a gentle lid-pop / open tilt affine transform at normalized eased progress `eased` in `0.0..=1.0`
+    /// for dynamic scene placements (**UNVERIFIED** host stand-in).
+    pub fn open_affine_at(&self, eased: f32) -> Affine {
+        let t = f64::from(eased.clamp(0.0, 1.0));
+        let height = f64::from((self.local_max[2] - self.local_min[2]).abs().max(12.0));
+        let lift_z = (height * 0.14).min(12.0) * t;
+        let tilt = 0.22 * t;
+        let c = cos_f64(tilt);
+        let s = sin_f64(tilt);
+        let local_motion = Affine {
+            rows: [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]],
+            translation: [0.0, 0.0, lift_z],
+        };
+        local_motion.then(&self.rest_affine)
+    }
+}
+
+/// Payload carried by a 3D ground loot pickup.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum LootPickupKind {
+    Cash { amount: u32 },
+    Ammo { family: WeaponFamily, amount: i32 },
+    Health { amount: f32 },
+    Weapon { slot: Box<LoadoutSlot> },
+}
+
+impl LootPickupKind {
+    /// Player-facing pickup label for `[E] Pick up <label>`.
+    pub fn display_label(&self) -> String {
+        match self {
+            LootPickupKind::Cash { amount } => format!("${amount} Cash"),
+            LootPickupKind::Ammo { family, amount } => format!("{amount} {} Ammo", family.label()),
+            LootPickupKind::Health { amount } => format!("Health Vial (+{} HP)", amount.round() as i32),
+            LootPickupKind::Weapon { slot } => {
+                format!("[{}] {}", slot.rarity_name, slot.formatted_title())
+            }
+        }
+    }
+
+    /// Borderlands rarity beam visual style `(color_rgb, height_uu, radius_uu, rarity_label)` (**UNVERIFIED**).
+    pub fn beam_style(&self) -> ([f32; 3], f32, f32, String) {
+        match self {
+            LootPickupKind::Cash { .. } => ([1.0, 0.84, 0.14], 92.0, 3.2, "Cash".to_string()),
+            LootPickupKind::Ammo { .. } => ([0.20, 0.96, 0.35], 88.0, 3.0, "Ammo".to_string()),
+            LootPickupKind::Health { .. } => ([0.98, 0.18, 0.22], 88.0, 3.0, "Health".to_string()),
+            LootPickupKind::Weapon { slot } => {
+                let color = rarity_color_for_band(&slot.rarity_name);
+                let (height, radius) = match slot.rarity_name.to_ascii_lowercase().as_str() {
+                    "uncommon" | "green" => (132.0, 3.8),
+                    "rare" | "blue" => (152.0, 4.2),
+                    "epic" | "veryrare" | "very_rare" | "purple" => (172.0, 4.6),
+                    "legendary" | "orange" => (202.0, 5.2),
+                    "e-tech" | "etech" | "seraph" | "pearlescent" => (182.0, 4.8),
+                    _ => (116.0, 3.5),
+                };
+                (color, height, radius, slot.rarity_name.clone())
+            }
+        }
+    }
+
+    /// One-shot audio cue played when collecting this pickup.
+    pub const fn audio_cue(&self) -> WorldAudioCue {
+        match self {
+            LootPickupKind::Cash { .. } => WorldAudioCue::PickupCash,
+            LootPickupKind::Ammo { .. } => WorldAudioCue::PickupAmmo,
+            LootPickupKind::Health { .. } => WorldAudioCue::PickupHealth,
+            LootPickupKind::Weapon { .. } => WorldAudioCue::PickupWeapon,
+        }
+    }
+}
+
+/// One live 3D ground loot pickup in the world.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct LootPickup {
+    pub id: u64,
+    pub position: [f32; 3],
+    pub kind: LootPickupKind,
+    pub source_container: Option<usize>,
+}
+
+impl LootPickup {
+    pub fn prompt_text(&self) -> String {
+        format!("[E] Pick up {}", self.kind.display_label())
+    }
+
+    pub fn beam_visual(&self) -> LootBeamVisual {
+        let (color_rgb, height, radius, rarity_label) = self.kind.beam_style();
+        LootBeamVisual {
+            position: self.position,
+            color_rgb,
+            height,
+            radius,
+            rarity_label,
+        }
+    }
+}
+
+/// Active aimed loot target resolved by [`LootWorldState::update_aim`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LootAimTarget {
+    /// Live ground pickup (always prioritized ahead of closed containers).
+    Pickup(u64),
+    /// Closed loot container index into [`LootWorldState::containers`].
+    Container(usize),
+}
+
+/// Result returned when opening a closed container.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenedContainerReport {
+    pub container_index: usize,
+    pub container_name: String,
+    pub spawned_pickup_ids: Vec<u64>,
+    pub audio_cue: WorldAudioCue,
+}
+
+/// Result returned when collecting a ground pickup.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollectedPickup {
+    pub id: u64,
+    pub label: String,
+    pub kind: LootPickupKind,
+    pub audio_cue: WorldAudioCue,
+}
+
+/// Interactive Sanctuary loot container & 3D ground pickup controller owned by [`crate::play::PlayWorld`].
+#[derive(Debug, Clone)]
+pub struct LootWorldState {
+    containers: Vec<LootContainer>,
+    pickups: Vec<LootPickup>,
+    weapon_pool: Vec<LoadoutSlot>,
+    next_pickup_id: u64,
+    seed: u64,
+    aimed: Option<LootAimTarget>,
+    active_prompt: Option<String>,
+}
+
+impl Default for LootWorldState {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl LootWorldState {
+    pub fn empty() -> Self {
+        Self {
+            containers: Vec::new(),
+            pickups: Vec::new(),
+            weapon_pool: Vec::new(),
+            next_pickup_id: 1,
+            seed: DEFAULT_LOOT_SEED,
+            aimed: None,
+            active_prompt: None,
+        }
+    }
+
+    /// Discovers placed `WillowGame.WillowInteractiveObject` loot containers from `scene`, strictly excluding
+    /// vending machines, doors, switches, fast-travel stations, banks, Claptrap's stash, vault symbols, and
+    /// customization stations (**UNVERIFIED** host heuristic).
+    pub fn from_scene(scene: &Scene) -> Self {
+        Self::from_scene_with_collision(scene, None)
+    }
+
+    /// Same as [`Self::from_scene`], additionally linking each placed container to its collision source when present.
+    pub fn from_scene_with_collision(scene: &Scene, collision: Option<&LevelCollision>) -> Self {
+        let mut state = Self::empty();
+        for (&key, placement) in scene.placements.iter() {
+            if let Some(container) = build_placed_container(scene, collision, key, placement) {
+                state.containers.push(container);
+            }
+        }
+        state
+    }
+
+    /// Discovers both placed `WillowInteractiveObject` containers from `scene` and all `GD_Population_Treasure.*`
+    /// `WillowPopulationOpportunityPoint` chests/lockers/boxes from `map_view`.
+    pub fn from_scene_and_map(
+        scene: &Scene,
+        collision: Option<&LevelCollision>,
+        map_view: &MapView,
+    ) -> Self {
+        let mut state = Self::from_scene_with_collision(scene, collision);
+        state.add_treasure_points(map_view);
+        state
+    }
+
+    /// Constructs a controller directly from caller-supplied containers (useful for deterministic unit tests).
+    pub fn from_containers(containers: Vec<LootContainer>) -> Self {
+        let mut state = Self::empty();
+        state.containers = containers;
+        state
+    }
+
+    /// Attaches a deterministic pool of rolled BL2 weapons used when opening weapon chests / safes / Golden Chest.
+    pub fn with_weapon_pool(mut self, weapons: Vec<LoadoutSlot>) -> Self {
+        self.weapon_pool = weapons;
+        self
+    }
+
+    /// Overrides the deterministic loot roll seed.
+    pub fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Appends every `GD_Population_Treasure.*` `WillowPopulationOpportunityPoint` across `map_view.levels`.
+    pub fn add_treasure_points(&mut self, map_view: &MapView) {
+        for lvl in &map_view.levels {
+            for (path, class) in &lvl.exports {
+                if path.matches('.').count() != 2 || !path.starts_with("TheWorld.PersistentLevel.") {
+                    continue;
+                }
+                if class.rsplit('.').next() != Some("WillowPopulationOpportunityPoint") {
+                    continue;
+                }
+                let Ok(Some(pv)) = lvl.props(path) else {
+                    continue;
+                };
+                let Some(pop) = pv.at("PopulationDef").as_str() else {
+                    continue;
+                };
+                if !pop.starts_with(TREASURE_POPULATION_PREFIX) {
+                    continue;
+                }
+                let Some(loc) = read_pv_location(&pv) else {
+                    continue;
+                };
+                let rot = read_pv_rotation(&pv);
+                let kind = classify_treasure_population(pop);
+                let (local_min, local_max) = kind.approx_local_bounds();
+                let Some(rest_affine) = FramePlacement::new(loc, rot, 1.0, [1.0; 3]).affine() else {
+                    continue;
+                };
+                let (world_min, world_max) = transform_aabb(local_min, local_max, &rest_affine);
+                let [fwd_d, _, _] = rotator_axes(rot);
+                let forward = normalize_xy_or_default([fwd_d[0], fwd_d[1]], [1.0, 0.0, 0.0]);
+                let short_name = path.rsplit('.').next().unwrap_or(path);
+                let id = format!("{}:{short_name}", lvl.name);
+                self.containers.push(LootContainer {
+                    id,
+                    path: path.clone(),
+                    mesh: pop.to_string(),
+                    display_name: kind.display_name().to_string(),
+                    kind,
+                    placement_key: None,
+                    collision_source: None,
+                    rest_affine,
+                    local_min,
+                    local_max,
+                    world_min,
+                    world_max,
+                    forward,
+                    phase: ContainerPhase::Closed,
+                    progress: 0.0,
+                });
+            }
+        }
+    }
+
+    pub fn container_count(&self) -> usize {
+        self.containers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.containers.is_empty() && self.pickups.is_empty()
+    }
+
+    pub fn containers(&self) -> &[LootContainer] {
+        &self.containers
+    }
+
+    pub fn pickups(&self) -> &[LootPickup] {
+        &self.pickups
+    }
+
+    pub fn aimed(&self) -> Option<LootAimTarget> {
+        self.aimed
+    }
+
+    pub fn active_prompt(&self) -> Option<&str> {
+        self.active_prompt.as_deref()
+    }
+
+    /// Manually spawns a 3D world pickup at `position` (uu) and returns its unique pickup ID.
+    pub fn spawn_pickup(
+        &mut self,
+        position: [f32; 3],
+        kind: LootPickupKind,
+        source_container: Option<usize>,
+    ) -> u64 {
+        let id = self.next_pickup_id;
+        self.next_pickup_id = self.next_pickup_id.saturating_add(1);
+        self.pickups.push(LootPickup {
+            id,
+            position,
+            kind,
+            source_container,
+        });
+        id
+    }
+
+    /// Returns all active Borderlands vertical rarity light beams for live ground pickups.
+    pub fn loot_beams(&self) -> Vec<LootBeamVisual> {
+        self.pickups.iter().map(LootPickup::beam_visual).collect()
+    }
+
+    /// Updates the aimed pickup or closed container within [`LOOT_INTERACT_DISTANCE`] (`350 uu`) with solid-wall
+    /// occlusion checks against `world`. Live ground pickups ALWAYS take priority over closed containers.
+    pub fn update_aim(
+        &mut self,
+        world: &CollisionWorld,
+        eye: V3,
+        rotation: Rotator,
+    ) -> Option<(LootAimTarget, String)> {
+        if !eye.iter().all(|c| c.is_finite()) || (self.pickups.is_empty() && self.containers.is_empty()) {
+            self.aimed = None;
+            self.active_prompt = None;
+            return None;
+        }
+        let [fwd, _, _] = rotator_axes(rotation);
+
+        // 1. Live ground pickups (higher priority than closed containers).
+        if let Some((idx, _dist)) = self.find_aimed_pickup(world, eye, fwd) {
+            let pickup = &self.pickups[idx];
+            let target = LootAimTarget::Pickup(pickup.id);
+            let prompt = pickup.prompt_text();
+            self.aimed = Some(target);
+            self.active_prompt = Some(prompt.clone());
+            return Some((target, prompt));
+        }
+
+        // 2. Closed loot containers.
+        if let Some((idx, _dist)) = self.find_aimed_container(world, eye, fwd) {
+            let container = &self.containers[idx];
+            let target = LootAimTarget::Container(idx);
+            let prompt = container.prompt_text();
+            self.aimed = Some(target);
+            self.active_prompt = Some(prompt.clone());
+            return Some((target, prompt));
+        }
+
+        self.aimed = None;
+        self.active_prompt = None;
+        None
+    }
+
+    /// Queries the best aimed live pickup without mutating `aimed` (used for cross-subsystem priority checks).
+    pub fn aimed_pickup_prompt(&self) -> Option<(u64, String)> {
+        let LootAimTarget::Pickup(id) = self.aimed? else {
+            return None;
+        };
+        let p = self.pickups.iter().find(|p| p.id == id)?;
+        Some((id, p.prompt_text()))
+    }
+
+    /// Queries the best aimed closed container prompt (only when no ground pickup is aimed).
+    pub fn aimed_container_prompt(&self) -> Option<(usize, String)> {
+        let LootAimTarget::Container(idx) = self.aimed? else {
+            return None;
+        };
+        let c = self.containers.get(idx)?;
+        if !c.is_closed() {
+            return None;
+        }
+        Some((idx, c.prompt_text()))
+    }
+
+    /// Collects the currently aimed ground pickup, removing it and its rarity beam from the world.
+    pub fn collect_aimed_pickup(&mut self) -> Option<CollectedPickup> {
+        let LootAimTarget::Pickup(id) = self.aimed? else {
+            return None;
+        };
+        self.collect_pickup(id)
+    }
+
+    /// Collects a live ground pickup by `id`.
+    pub fn collect_pickup(&mut self, id: u64) -> Option<CollectedPickup> {
+        let pos = self.pickups.iter().position(|p| p.id == id)?;
+        let pickup = self.pickups.remove(pos);
+        if self.aimed == Some(LootAimTarget::Pickup(id)) {
+            self.aimed = None;
+            self.active_prompt = None;
+        }
+        let label = pickup.kind.display_label();
+        let audio_cue = pickup.kind.audio_cue();
+        Some(CollectedPickup {
+            id: pickup.id,
+            label,
+            kind: pickup.kind,
+            audio_cue,
+        })
+    }
+
+    /// Opens the currently aimed closed container and spawns 1–3 deterministic BL2 loot drops in front of it.
+    pub fn open_aimed_container(&mut self) -> Option<OpenedContainerReport> {
+        let LootAimTarget::Container(idx) = self.aimed? else {
+            return None;
+        };
+        self.open_container(idx)
+    }
+
+    /// Opens closed container `idx` and spawns 1–3 deterministic BL2 loot drops in front of it.
+    pub fn open_container(&mut self, idx: usize) -> Option<OpenedContainerReport> {
+        let container = self.containers.get_mut(idx)?;
+        if !container.is_closed() {
+            return None;
+        }
+        container.phase = ContainerPhase::Opening(0.0);
+        container.progress = 0.0;
+        let kind = container.kind;
+        let container_name = container.display_name.clone();
+        let center = container.world_center();
+        let base_z = container.world_min[2];
+        let forward = container.forward;
+        let right = [-forward[1], forward[0], 0.0];
+        let extent_xy = ((container.world_max[0] - container.world_min[0])
+            .abs()
+            .max((container.world_max[1] - container.world_min[1]).abs())
+            * 0.5)
+            .clamp(22.0, 56.0);
+
+        let mut rng_state = mix_u64(
+            self.seed
+                ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ hash_str_fnv1a(&container.id),
+        );
+        let drops = roll_container_drops(kind, &mut rng_state, &mut self.weapon_pool);
+        let drop_count = drops.len();
+        let mut spawned_pickup_ids = Vec::with_capacity(drop_count);
+
+        for (drop_i, drop_kind) in drops.into_iter().enumerate() {
+            let lateral = if drop_count <= 1 {
+                0.0f32
+            } else {
+                let frac = (drop_i as f32) / ((drop_count - 1) as f32) - 0.5;
+                frac * 44.0
+            };
+            let forward_dist = extent_xy + 22.0;
+            let pos = [
+                center[0] + forward[0] * forward_dist + right[0] * lateral,
+                center[1] + forward[1] * forward_dist + right[1] * lateral,
+                base_z + 6.0,
+            ];
+            let pid = self.spawn_pickup(pos, drop_kind, Some(idx));
+            spawned_pickup_ids.push(pid);
+        }
+
+        if self.aimed == Some(LootAimTarget::Container(idx)) {
+            self.aimed = None;
+            self.active_prompt = None;
+        }
+
+        Some(OpenedContainerReport {
+            container_index: idx,
+            container_name,
+            spawned_pickup_ids,
+            audio_cue: WorldAudioCue::ChestOpen,
+        })
+    }
+
+    /// Advances opening container animations by `dt` seconds and returns GPU transform updates for any dynamic
+    /// scene-placed container that moved this step.
+    pub fn step(&mut self, dt: f32) -> Vec<LootTransformUpdate> {
+        if self.containers.is_empty() || !dt.is_finite() || dt <= 0.0 {
+            return Vec::new();
+        }
+        let delta = dt / DEFAULT_CONTAINER_OPEN_SECONDS;
+        let mut updates = Vec::new();
+        for container in &mut self.containers {
+            if let ContainerPhase::Opening(p) = container.phase {
+                let next = (p + delta).min(1.0);
+                container.progress = next;
+                container.phase = if next >= 1.0 {
+                    ContainerPhase::Open
+                } else {
+                    ContainerPhase::Opening(next)
+                };
+                if let Some(key) = container.placement_key {
+                    let eased = smoothstep(next);
+                    let affine = container.open_affine_at(eased);
+                    updates.push(LootTransformUpdate {
+                        key,
+                        world_matrix: affine.to_engine().cols,
+                    });
+                }
+            }
+        }
+        updates
+    }
+
+    fn find_aimed_pickup(&self, world: &CollisionWorld, eye: V3, fwd: V3) -> Option<(usize, f64)> {
+        let mut best_ray: Option<(f64, usize)> = None;
+        let mut best_cone: Option<(f64, usize)> = None;
+        for (idx, p) in self.pickups.iter().enumerate() {
+            if !p.position.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let px = f64::from(p.position[0]);
+            let py = f64::from(p.position[1]);
+            let pz = f64::from(p.position[2]);
+            let lo = [px - 18.0, py - 18.0, pz - 4.0];
+            let hi = [px + 18.0, py + 18.0, pz + 72.0];
+            let center = [px, py, pz + 16.0];
+            let ignore_source = p
+                .source_container
+                .and_then(|ci| self.containers.get(ci))
+                .and_then(|c| c.collision_source);
+
+            if let Some(dist) = ray_aabb_distance(eye, fwd, lo, hi, LOOT_INTERACT_DISTANCE) {
+                let inside_ok = if dist <= 1e-4 {
+                    facing_toward(eye, fwd, center)
+                } else {
+                    true
+                };
+                if inside_ok {
+                    let target_pt = if dist > 1e-4 {
+                        [eye[0] + fwd[0] * dist, eye[1] + fwd[1] * dist, eye[2] + fwd[2] * dist]
+                    } else {
+                        center
+                    };
+                    if !is_occluded_by_wall(world, eye, target_pt, ignore_source)
+                        && best_ray.is_none_or(|(best_d, _)| dist < best_d)
+                    {
+                        best_ray = Some((dist, idx));
+                    }
+                    continue;
+                }
+            }
+
+            let dx = center[0] - eye[0];
+            let dy = center[1] - eye[1];
+            let dz = center[2] - eye[2];
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if dist_sq <= LOOT_INTERACT_DISTANCE * LOOT_INTERACT_DISTANCE && dist_sq > 1e-6 {
+                let dist = sqrt_f64(dist_sq);
+                let cos_angle = (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist;
+                if cos_angle >= AIM_CONE_COS_MIN
+                    && !is_occluded_by_wall(world, eye, center, ignore_source)
+                    && best_cone.is_none_or(|(best_d, _)| dist < best_d)
+                {
+                    best_cone = Some((dist, idx));
+                }
+            }
+        }
+        best_ray.or(best_cone).map(|(d, idx)| (idx, d))
+    }
+
+    fn find_aimed_container(&self, world: &CollisionWorld, eye: V3, fwd: V3) -> Option<(usize, f64)> {
+        let mut best_ray: Option<(f64, usize)> = None;
+        let mut best_cone: Option<(f64, usize)> = None;
+        for (idx, c) in self.containers.iter().enumerate() {
+            if !c.is_closed()
+                || !c.world_min.iter().all(|v| v.is_finite())
+                || !c.world_max.iter().all(|v| v.is_finite())
+            {
+                continue;
+            }
+            let min_b = [
+                f64::from(c.world_min[0].min(c.world_max[0])),
+                f64::from(c.world_min[1].min(c.world_max[1])),
+                f64::from(c.world_min[2].min(c.world_max[2])),
+            ];
+            let max_b = [
+                f64::from(c.world_min[0].max(c.world_max[0])),
+                f64::from(c.world_min[1].max(c.world_max[1])),
+                f64::from(c.world_min[2].max(c.world_max[2])),
+            ];
+            let lo = [
+                min_b[0] - CONTAINER_AIM_PAD,
+                min_b[1] - CONTAINER_AIM_PAD,
+                min_b[2] - CONTAINER_AIM_PAD,
+            ];
+            let hi = [
+                max_b[0] + CONTAINER_AIM_PAD,
+                max_b[1] + CONTAINER_AIM_PAD,
+                max_b[2] + CONTAINER_AIM_PAD,
+            ];
+            let center = [
+                0.5 * (min_b[0] + max_b[0]),
+                0.5 * (min_b[1] + max_b[1]),
+                0.5 * (min_b[2] + max_b[2]),
+            ];
+
+            if let Some(dist) = ray_aabb_distance(eye, fwd, lo, hi, LOOT_INTERACT_DISTANCE) {
+                let inside_ok = if dist <= 1e-4 {
+                    facing_toward(eye, fwd, center)
+                } else {
+                    true
+                };
+                if inside_ok {
+                    let target_pt = if dist > 1e-4 {
+                        [eye[0] + fwd[0] * dist, eye[1] + fwd[1] * dist, eye[2] + fwd[2] * dist]
+                    } else {
+                        center
+                    };
+                    if !is_occluded_by_wall(world, eye, target_pt, c.collision_source)
+                        && best_ray.is_none_or(|(best_d, _)| dist < best_d)
+                    {
+                        best_ray = Some((dist, idx));
+                    }
+                    continue;
+                }
+            }
+
+            let closest = [
+                eye[0].clamp(min_b[0], max_b[0]),
+                eye[1].clamp(min_b[1], max_b[1]),
+                eye[2].clamp(min_b[2], max_b[2]),
+            ];
+            let dx = closest[0] - eye[0];
+            let dy = closest[1] - eye[1];
+            let dz = closest[2] - eye[2];
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if dist_sq <= LOOT_INTERACT_DISTANCE * LOOT_INTERACT_DISTANCE && dist_sq > 1e-6 {
+                let dist = sqrt_f64(dist_sq);
+                let cos_angle = (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist;
+                if cos_angle >= AIM_CONE_COS_MIN
+                    && !is_occluded_by_wall(world, eye, closest, c.collision_source)
+                    && best_cone.is_none_or(|(best_d, _)| dist < best_d)
+                {
+                    best_cone = Some((dist, idx));
+                }
+            }
+        }
+        best_ray.or(best_cone).map(|(d, idx)| (idx, d))
+    }
+}
+
+/// Heuristic check: is `placement` a placed `WillowGame.WillowInteractiveObject` loot container?
+/// Explicitly excludes vending machines, doors, switches, fast-travel stations, banks, Claptrap's stash,
+/// Quick Change stations, vault symbols, pianos, and bulletin boards (**UNVERIFIED** host heuristic).
+pub fn is_loot_container_placement(placement: &Placement) -> bool {
+    if placement.owner_class != "WillowGame.WillowInteractiveObject" || placement.is_hidden() {
+        return false;
+    }
+    let mesh_lower = placement.mesh.to_ascii_lowercase();
+    let path_lower = placement.path.to_ascii_lowercase();
+    let combined = format!("{mesh_lower} {path_lower}");
+
+    const EXCLUDE: [&str; 22] = [
+        "vending",
+        "marcus",
+        "zed",
+        "earl",
+        "blackmarket",
+        "shop",
+        "door",
+        "gate",
+        "shutter",
+        "hatch",
+        "transition",
+        "switch",
+        "button",
+        "lever",
+        "fasttravel",
+        "travel",
+        "bank",
+        "clapstash",
+        "claptrap",
+        "customization",
+        "bulletin",
+        "piano",
+    ];
+    if EXCLUDE.iter().any(|kw| combined.contains(kw)) || mesh_lower.contains("baseplane") {
+        return false;
+    }
+
+    const INCLUDE: [&str; 12] = [
+        "chest",
+        "locker",
+        "safe",
+        "strongbox",
+        "cardboard",
+        "trash",
+        "laundry",
+        "dumpster",
+        "ammocrate",
+        "ammo_crate",
+        "dahl_ammo",
+        "lootbox",
+    ];
+    INCLUDE.iter().any(|kw| mesh_lower.contains(kw))
+}
+
+/// Classifies a `WillowInteractiveObject` mesh name or `GD_Population_Treasure.*` path into a [`ContainerKind`].
+pub fn classify_treasure_population(name: &str) -> ContainerKind {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("golden") {
+        ContainerKind::GoldenChest
+    } else if lower.contains("epicchest") || lower.contains("weaponchest") || lower.contains("chest") {
+        ContainerKind::WeaponChest
+    } else if lower.contains("ammo") {
+        ContainerKind::AmmoCrate
+    } else if lower.contains("locker") {
+        ContainerKind::Locker
+    } else if lower.contains("strongbox") || lower.contains("safe") {
+        ContainerKind::Safe
+    } else if lower.contains("cardboard") || lower.contains("trash") {
+        ContainerKind::CardboardBox
+    } else if lower.contains("laundry") {
+        ContainerKind::LaundryMachine
+    } else if lower.contains("dumpster") {
+        ContainerKind::Dumpster
+    } else {
+        ContainerKind::LootBox
+    }
+}
+
+fn build_placed_container(
+    scene: &Scene,
+    collision: Option<&LevelCollision>,
+    key: ExportKey,
+    placement: &Placement,
+) -> Option<LootContainer> {
+    if !is_loot_container_placement(placement) {
+        return None;
+    }
+    let rest_affine = world_affine(&placement.pose)?;
+    let (local_min, local_max) = mesh_local_bounds(scene, &placement.mesh)?;
+    let (world_min, world_max) = transform_aabb(local_min, local_max, &rest_affine);
+    let max_ext = f64::from(world_max[0] - world_min[0])
+        .max(f64::from(world_max[1] - world_min[1]))
+        .max(f64::from(world_max[2] - world_min[2]));
+    if !max_ext.is_finite() || !(MIN_CONTAINER_EXTENT..=MAX_CONTAINER_EXTENT).contains(&max_ext) {
+        return None;
+    }
+    let kind = classify_treasure_population(&placement.mesh);
+    let fwd_d = rest_affine.direction([1.0, 0.0, 0.0]);
+    let forward = normalize_xy_or_default([fwd_d[0], fwd_d[1]], [1.0, 0.0, 0.0]);
+    let level_name = scene
+        .levels
+        .get(key.level as usize)
+        .map(|l| l.name.as_str())
+        .unwrap_or("Level");
+    let id = format!("{level_name}:{}", placement.path);
+    Some(LootContainer {
+        id,
+        path: placement.path.clone(),
+        mesh: placement.mesh.clone(),
+        display_name: kind.display_name().to_string(),
+        kind,
+        placement_key: Some(key),
+        collision_source: collision.and_then(|c| c.placement_source(&key)),
+        rest_affine,
+        local_min,
+        local_max,
+        world_min,
+        world_max,
+        forward,
+        phase: ContainerPhase::Closed,
+        progress: 0.0,
+    })
+}
+
+/// Builds a fast, scoped [`Census`] over only the active map's level packages plus `Startup.upk` and `WillowGame.upk`
+/// so [`MapView::open_for_mode`] opens in under a second instead of scanning all 600+ install packages.
+pub fn build_scoped_map_census(cooked: &Path, level_names: &[&str]) -> Census {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut seen_files: DetSet<PathBuf> = DetSet::new();
+    let mut push_pkg = |name: &str| {
+        let file_name = if name.ends_with(".upk") {
+            name.to_string()
+        } else {
+            format!("{name}.upk")
+        };
+        if let Ok(path) = ow_core::install::resolve_or_join(cooked, &file_name)
+            && path.is_file()
+            && seen_files.insert(path.clone())
+        {
+            files.push(path);
+        }
+    };
+    for &name in level_names {
+        push_pkg(name);
+    }
+    push_pkg("Startup.upk");
+    push_pkg("WillowGame.upk");
+
+    let mut census = Census::default();
+    census.files = files.clone();
+    let mut entry_idx: DetMap<String, usize> = DetMap::new();
+    let mut default_idx: DetMap<String, usize> = DetMap::new();
+
+    for file in &files {
+        let Ok(pkg) = Package::load(file) else {
+            continue;
+        };
+        let stem = file
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        for idx in 1..=pkg.exports.len() {
+            let Ok(export_i32) = i32::try_from(idx) else {
+                break;
+            };
+            let Ok(path) = pkg.path_of(export_i32) else {
+                continue;
+            };
+            let class_ref = pkg.exports[idx - 1].class;
+            let class = if class_ref == 0 {
+                "Class".to_string()
+            } else {
+                pkg.path_of(class_ref).unwrap_or_default()
+            };
+            let owner = Owner::new(stem.clone(), file.clone(), export_i32, class, None);
+            let is_def = path.split('.').any(|seg| seg.starts_with("Default__"));
+            if is_def {
+                if let Some(&i) = default_idx.get(&path) {
+                    census.class_defaults[i].holders.push(owner);
+                } else {
+                    let i = census.class_defaults.len();
+                    default_idx.insert(path.clone(), i);
+                    census.class_defaults.push(CensusEntry::new(path, vec![owner]));
+                }
+            } else if let Some(&i) = entry_idx.get(&path) {
+                census.entries[i].holders.push(owner);
+            } else {
+                let i = census.entries.len();
+                entry_idx.insert(path.clone(), i);
+                census.entries.push(CensusEntry::new(path, vec![owner]));
+            }
+        }
+    }
+    census
+}
+
+/// Deterministic BL2 container loot roll (1–3 drops) using package ammo pickup amounts (`VENDORS.md` §7)
+/// and real rolled weapons from `weapon_pool` for weapon/golden chests (**UNVERIFIED** drop table stand-in).
+fn roll_container_drops(
+    kind: ContainerKind,
+    rng: &mut u64,
+    weapon_pool: &mut Vec<LoadoutSlot>,
+) -> Vec<LootPickupKind> {
+    let mut next_u64 = || -> u64 {
+        *rng = mix_u64(*rng);
+        *rng
+    };
+    let ammo_pick = |r: u64| -> LootPickupKind {
+        match r % 4 {
+            0 => LootPickupKind::Ammo { family: WeaponFamily::Pistol, amount: 18 },
+            1 => LootPickupKind::Ammo { family: WeaponFamily::Smg, amount: 24 },
+            2 => LootPickupKind::Ammo { family: WeaponFamily::AssaultRifle, amount: 18 },
+            _ => LootPickupKind::Ammo { family: WeaponFamily::Shotgun, amount: 8 },
+        }
+    };
+    let cash_pick = |r: u64| -> LootPickupKind {
+        let amount = 5 + (r % 41) as u32; // $5..=$45
+        LootPickupKind::Cash { amount }
+    };
+    let health_pick = || LootPickupKind::Health { amount: 25.0 };
+
+    let mut out = Vec::new();
+    match kind {
+        ContainerKind::GoldenChest => {
+            if let Some(slot) = take_best_weapon(weapon_pool) {
+                out.push(LootPickupKind::Weapon { slot: Box::new(slot) });
+            }
+            if let Some(slot) = take_best_weapon(weapon_pool) {
+                out.push(LootPickupKind::Weapon { slot: Box::new(slot) });
+            }
+            if out.is_empty() {
+                out.push(cash_pick(next_u64()));
+            }
+            out.push(LootPickupKind::Cash { amount: 45 });
+        }
+        ContainerKind::WeaponChest => {
+            if let Some(slot) = take_next_weapon(weapon_pool) {
+                out.push(LootPickupKind::Weapon { slot: Box::new(slot) });
+            } else {
+                out.push(cash_pick(next_u64()));
+            }
+            out.push(ammo_pick(next_u64()));
+            if (next_u64() % 2) == 0 {
+                out.push(cash_pick(next_u64()));
+            }
+        }
+        ContainerKind::AmmoCrate => {
+            let count = 2 + (next_u64() % 2) as usize;
+            for _ in 0..count {
+                out.push(ammo_pick(next_u64()));
+            }
+        }
+        ContainerKind::Safe => {
+            let count = 1 + (next_u64() % 3) as usize;
+            for i in 0..count {
+                let r = next_u64();
+                if i == 0 && (r % 5) == 0 && !weapon_pool.is_empty() {
+                    if let Some(slot) = take_next_weapon(weapon_pool) {
+                        out.push(LootPickupKind::Weapon { slot: Box::new(slot) });
+                        continue;
+                    }
+                }
+                match r % 10 {
+                    0..=4 => out.push(cash_pick(next_u64())),
+                    5..=7 => out.push(ammo_pick(next_u64())),
+                    _ => out.push(health_pick()),
+                }
+            }
+        }
+        ContainerKind::Locker
+        | ContainerKind::CardboardBox
+        | ContainerKind::LaundryMachine
+        | ContainerKind::Dumpster
+        | ContainerKind::LootBox => {
+            let count = 1 + (next_u64() % 3) as usize;
+            for _ in 0..count {
+                let r = next_u64();
+                match r % 10 {
+                    0..=3 => out.push(cash_pick(next_u64())),
+                    4..=7 => out.push(ammo_pick(next_u64())),
+                    _ => out.push(health_pick()),
+                }
+            }
+        }
+    }
+    out
+}
+
+fn rarity_rank(name: &str) -> u8 {
+    match name.to_ascii_lowercase().as_str() {
+        "legendary" | "orange" | "pearlescent" | "seraph" => 5,
+        "epic" | "veryrare" | "very_rare" | "purple" | "e-tech" | "etech" => 4,
+        "rare" | "blue" => 3,
+        "uncommon" | "green" => 2,
+        _ => 1,
+    }
+}
+
+fn take_next_weapon(pool: &mut Vec<LoadoutSlot>) -> Option<LoadoutSlot> {
+    if pool.is_empty() {
+        return None;
+    }
+    Some(pool.remove(0))
+}
+
+fn take_best_weapon(pool: &mut Vec<LoadoutSlot>) -> Option<LoadoutSlot> {
+    if pool.is_empty() {
+        return None;
+    }
+    let best_idx = pool
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, s)| rarity_rank(&s.rarity_name))
+        .map(|(i, _)| i)?;
+    Some(pool.remove(best_idx))
+}
+
+pub(crate) fn read_pv_location(pv: &ow_items::registry::Pv) -> Option<[f32; 3]> {
+    let loc = pv.at("Location");
+    let x = loc.at("X").number()?;
+    let y = loc.at("Y").number()?;
+    let z = loc.at("Z").number()?;
+    let out = [x as f32, y as f32, z as f32];
+    out.iter().all(|c| c.is_finite()).then_some(out)
+}
+
+pub(crate) fn read_pv_rotation(pv: &ow_items::registry::Pv) -> Rotator {
+    let rot = pv.at("Rotation");
+    let pitch = rot.at("Pitch").number().unwrap_or(0.0) as i32;
+    let yaw = rot.at("Yaw").number().unwrap_or(0.0) as i32;
+    let roll = rot.at("Roll").number().unwrap_or(0.0) as i32;
+    Rotator::new(pitch, yaw, roll)
+}
+
+fn normalize_xy_or_default(xy: [f64; 2], fallback: [f32; 3]) -> [f32; 3] {
+    let len_sq = xy[0] * xy[0] + xy[1] * xy[1];
+    if !len_sq.is_finite() || len_sq <= 1e-8 {
+        return fallback;
+    }
+    let inv = 1.0 / sqrt_f64(len_sq);
+    [(xy[0] * inv) as f32, (xy[1] * inv) as f32, 0.0]
+}
+
+fn mix_u64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn hash_str_fnv1a(s: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+pub(crate) fn facing_toward(eye: V3, fwd: V3, center: V3) -> bool {
+    let to_c = [center[0] - eye[0], center[1] - eye[1], center[2] - eye[2]];
+    let len_sq = to_c[0] * to_c[0] + to_c[1] * to_c[1] + to_c[2] * to_c[2];
+    len_sq <= 1e-6 || (to_c[0] * fwd[0] + to_c[1] * fwd[1] + to_c[2] * fwd[2]) / sqrt_f64(len_sq) > 0.25
+}
+
+pub(crate) fn is_occluded_by_wall(
+    world: &CollisionWorld,
+    eye: V3,
+    target: V3,
+    ignore_source: Option<u32>,
+) -> bool {
+    const RAY_SHAPE: Shape = Shape::Cylinder {
+        radius: 0.0,
+        half_height: 0.0,
+    };
+    let hit = world.trace(&RAY_SHAPE, eye, target);
+    let Some(brush_idx) = hit.brush else {
+        return false;
+    };
+    if hit.fraction >= 0.98 {
+        return false;
+    }
+    let Some(brush) = world.brushes().get(brush_idx as usize) else {
+        return false;
+    };
+    ignore_source != Some(brush.source)
+}
+
+pub(crate) fn ray_aabb_distance(origin: V3, dir: V3, lo: V3, hi: V3, max_dist: f64) -> Option<f64> {
+    let mut t_min = 0.0f64;
+    let mut t_max = max_dist;
+    for k in 0..3 {
+        if dir[k].abs() <= 1e-12 {
+            if origin[k] < lo[k] || origin[k] > hi[k] {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dir[k];
+            let mut t1 = (lo[k] - origin[k]) * inv;
+            let mut t2 = (hi[k] - origin[k]) * inv;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            t_min = t_min.max(t1);
+            t_max = t_max.min(t2);
+            if t_min > t_max {
+                return None;
+            }
+        }
+    }
+    if t_max < 0.0 || t_min > max_dist {
+        None
+    } else {
+        Some(t_min.max(0.0))
+    }
+}

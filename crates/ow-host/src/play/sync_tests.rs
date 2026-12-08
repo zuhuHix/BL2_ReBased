@@ -1975,3 +1975,284 @@ fn play_world_interactive_door_prompt_open_walk_through_and_close() {
         sim.mover().location[0]
     );
 }
+
+#[test]
+fn play_world_loot_pickup_weapon_equip_and_vendor_menu_e_priority() {
+    use crate::loadout::{GestaltParts, LoadoutSlot, PlayLoadout, WeaponFamily};
+    use crate::loot::{ContainerKind, LootWorldState};
+    use crate::sim::WorldAudioCue;
+    use crate::vendors::{VendorMachine, VendorTab, VendorsState, roll_stock_for_kind, vendor_display_name};
+    use crate::weapon::WeaponStats;
+    use ow_assets::mesh::{MeshAsset, MeshLod, MeshSection, MeshVertex};
+    use ow_assets::scene::{
+        ActorPose, ComponentPose, ExportKey, HiddenFlags, MeshStatus, Placement as ScenePlacement, Pose, Scene,
+        SceneAssets, SceneMesh,
+    };
+    use ow_mission::vendors::ShopKind;
+
+    let floor = cuboid([-600.0, -600.0, -40.0], [600.0, 600.0, 0.0], 1);
+    let world = CollisionWorld::new(vec![floor]);
+
+    // 1. Build a synthetic Weapon Chest at x=190 (directly in front of player) and Marcus Munitions at [190, 220, 0].
+    let mut scene = Scene::empty("SynthLoot_P", SceneAssets::new("."));
+    let mut lod = MeshLod::default();
+    for i in 0..8 {
+        let mut v = MeshVertex::default();
+        v.position = [
+            if i & 1 == 0 { -24.0 } else { 24.0 },
+            if i & 2 == 0 { -48.0 } else { 48.0 },
+            if i & 4 == 0 { 0.0 } else { 44.0 },
+        ];
+        v.normal = [-1.0, 0.0, 0.0];
+        v.uvs = vec![[0.0, 0.0]];
+        lod.vertices.push(v);
+    }
+    lod.indices = vec![0, 1, 2];
+    let mut sec = MeshSection::default();
+    sec.face_count = 1;
+    sec.max_vertex = 2;
+    lod.sections.push(sec);
+    let mut asset = MeshAsset::default();
+    asset.lods.push(lod);
+    scene.meshes.insert(
+        "Prop_Chests.Meshes.WeaponChest".into(),
+        SceneMesh {
+            holder: None,
+            status: MeshStatus::Decoded(asset),
+            section_materials: vec![None],
+        },
+    );
+    let chest_key = ExportKey { level: 0, export: 5001 };
+    scene.placements.insert(
+        chest_key,
+        ScenePlacement {
+            path: "TheWorld.PersistentLevel.WillowInteractiveObject_9.StaticMeshComponent_0".into(),
+            owner_class: "WillowGame.WillowInteractiveObject".into(),
+            mesh: "Prop_Chests.Meshes.WeaponChest".into(),
+            pose: Pose::Attached {
+                actor: ActorPose {
+                    location: [190.0, 0.0, 0.0],
+                    rotation: rot_zero(),
+                    draw_scale: 1.0,
+                    draw_scale3d: [1.0; 3],
+                },
+                component: ComponentPose {
+                    translation: [0.0; 3],
+                    rotation: rot_zero(),
+                    scale: 1.0,
+                    scale3d: [1.0; 3],
+                },
+            },
+            hidden: HiddenFlags::default(),
+            materials: Vec::new(),
+        },
+    );
+
+    let make_slot = |title: &str, mfr: &str, fam: WeaponFamily, rarity: &str, mv: i32| {
+        let mut stats = WeaponStats::new(35.0, 0.20, Some(1.0), Some(5000.0));
+        stats.clip_size = Some(12);
+        stats.initial_clip = Some(12);
+        let mut s = LoadoutSlot::new(title, mfr, fam, rarity, 8, stats, GestaltParts::default());
+        s.monetary_value = mv;
+        s
+    };
+    let starter = make_slot("Starter Pistol", "Vladof", WeaponFamily::Pistol, "Common", 25);
+    let rare_smg = make_slot("Plasma Caster", "Hyperion", WeaponFamily::Smg, "Epic", 45);
+    let pool = vec![rare_smg];
+    let loot = LootWorldState::from_scene(&scene).with_weapon_pool(pool.clone());
+    assert_eq!(loot.container_count(), 1);
+    assert_eq!(loot.containers()[0].kind, ContainerKind::WeaponChest);
+
+    let vendor_loc = [190.0f32, 220.0, 0.0];
+    let vendor_machine = VendorMachine {
+        id: "Marcus_Test".to_string(),
+        point: "TheWorld.PersistentLevel.Marcus_Test".to_string(),
+        kind: ShopKind::Weapons,
+        display_name: vendor_display_name(ShopKind::Weapons).to_string(),
+        location: vendor_loc,
+        rotation: rot_zero(),
+        world_min: [vendor_loc[0] - 44.0, vendor_loc[1] - 34.0, vendor_loc[2]],
+        world_max: [vendor_loc[0] + 44.0, vendor_loc[1] + 34.0, vendor_loc[2] + 128.0],
+        stock: roll_stock_for_kind(ShopKind::Weapons, 8, 0, &pool),
+        restock_count: 0,
+    };
+    let vendors = VendorsState::from_machines(vec![vendor_machine], 20.0, 8, pool);
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        world,
+        maya_mover([0.0, 0.0, 90.0], rot_zero()),
+        None,
+        Rc::clone(&stats),
+    )
+    .with_loadout(PlayLoadout::new(vec![starter]))
+    .with_loot(loot)
+    .with_vendors(vendors);
+
+    // Helper: compute rotator yaw/pitch delta in UE3 rotator units (65536 per turn) to aim at a target.
+    let aim_input_for = |snap: &Snapshot, target: [f32; 3]| -> PlayInput {
+        let view = snap.view.expect("view pose");
+        let eye = view.eye;
+        let dx = f64::from(target[0] - eye[0]);
+        let dy = f64::from(target[1] - eye[1]);
+        let dz = f64::from(target[2] - eye[2]);
+        let target_yaw_ru = (ow_core::num::atan2_f64(dy, dx).to_degrees() * (65536.0 / 360.0)).round() as i32;
+        let horiz = ow_core::num::sqrt_f64(dx * dx + dy * dy);
+        let target_pitch_ru = (ow_core::num::atan2_f64(dz, horiz).to_degrees() * (65536.0 / 360.0)).round() as i32;
+        let mut inp = PlayInput::default();
+        inp.yaw = target_yaw_ru.wrapping_sub(view.rotation.yaw);
+        inp.pitch = target_pitch_ru.wrapping_sub(view.rotation.pitch);
+        inp
+    };
+
+    // Settle on floor, then look down slightly toward the Weapon Chest at [190, 0, 22].
+    let mut settled = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    for _ in 0..30 {
+        settled = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    }
+    let look_at_chest = aim_input_for(&settled, [190.0, 0.0, 22.0]);
+    let before_open = sim.step(&[HostCommand::Play(look_at_chest)], FRAME_60).unwrap();
+    assert_eq!(before_open.interact_prompt.as_deref(), Some("[E] Open Weapon Chest"));
+    assert_eq!(before_open.loadout_revision, 0);
+    assert!(before_open.loot_beams.is_empty());
+
+    // Press E to open the Weapon Chest -> ChestOpen audio cue + GPU transform update + live loot beams!
+    let open_snap = sim
+        .step(
+            &[HostCommand::PlayActions(PlayActions::new(true, false, false))],
+            FRAME_60,
+        )
+        .unwrap();
+    assert!(open_snap.world_audio_cues.contains(&WorldAudioCue::ChestOpen));
+    assert!(
+        open_snap.loot_transform_updates.iter().any(|u| u.key == chest_key),
+        "opening placed chest must emit GPU transform update"
+    );
+    assert!(
+        !open_snap.loot_beams.is_empty(),
+        "opening chest must spawn 3D loot pickups with Borderlands rarity beams"
+    );
+
+    // Aim at each spawned pickup and press E to collect Cash/Ammo/Health/Weapon.
+    let mut picked_weapon = false;
+    let mut rev_bumped = false;
+    let mut saw_slots_sync = false;
+    let mut saw_pickup_cue = false;
+    let mut last_snap = open_snap;
+    for _ in 0..10 {
+        last_snap = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+        if last_snap.loot_beams.is_empty() {
+            break;
+        }
+        let b = &last_snap.loot_beams[0];
+        let look = aim_input_for(&last_snap, [b.position[0], b.position[1], b.position[2] + 18.0]);
+        let aimed = sim.step(&[HostCommand::Play(look)], FRAME_60).unwrap();
+        assert!(
+            aimed
+                .interact_prompt
+                .as_deref()
+                .is_some_and(|p| p.starts_with("[E] Pick up ")),
+            "expected pickup prompt, got {:?}",
+            aimed.interact_prompt
+        );
+        let grab = sim
+            .step(
+                &[HostCommand::PlayActions(PlayActions::new(true, false, false))],
+                FRAME_60,
+            )
+            .unwrap();
+        if grab.world_audio_cues.iter().any(|c| {
+            matches!(
+                c,
+                WorldAudioCue::PickupCash
+                    | WorldAudioCue::PickupAmmo
+                    | WorldAudioCue::PickupHealth
+                    | WorldAudioCue::PickupWeapon
+            )
+        }) {
+            saw_pickup_cue = true;
+        }
+        if grab.world_audio_cues.contains(&WorldAudioCue::PickupWeapon) {
+            picked_weapon = true;
+        }
+        if grab.loadout_revision > 0 {
+            rev_bumped = true;
+        }
+        if grab.loadout_slots_sync.is_some() {
+            saw_slots_sync = true;
+        }
+        last_snap = grab;
+    }
+    assert!(saw_pickup_cue, "expected pickup audio cue");
+    assert!(picked_weapon, "weapon chest must yield a weapon pickup");
+    assert!(rev_bumped, "picking up a weapon must bump Snapshot::loadout_revision");
+    assert!(
+        saw_slots_sync,
+        "picking up a weapon must emit Snapshot::loadout_slots_sync for PlayDrawer"
+    );
+
+    // 2. Turn toward Marcus Munitions at [190, 220, 0] and open the vending machine overlay.
+    let turn_to_vendor = aim_input_for(&last_snap, [vendor_loc[0], vendor_loc[1], vendor_loc[2] + 64.0]);
+    let aimed_vendor = sim.step(&[HostCommand::Play(turn_to_vendor)], FRAME_60).unwrap();
+    assert_eq!(aimed_vendor.interact_prompt.as_deref(), Some("[E] Marcus Munitions"));
+
+    // Press E to open vendor -> VendorOpen cue + active vendor_ui overlay!
+    let open_vendor = sim
+        .step(
+            &[HostCommand::PlayActions(PlayActions::new(true, false, false))],
+            FRAME_60,
+        )
+        .unwrap();
+    assert!(open_vendor.world_audio_cues.contains(&WorldAudioCue::VendorOpen));
+    assert!(open_vendor.vendor_ui.is_some());
+    assert!(
+        open_vendor.interact_prompt.is_none(),
+        "world interact prompt must hide while vendor UI is open"
+    );
+
+    // While vendor UI is open, movement and mouselook MUST be paused!
+    let pos_before = sim.mover().location;
+    let view_before = open_vendor.view.expect("view pose").rotation;
+    let mut blocked_move = PlayInput::default();
+    blocked_move.forward = true;
+    blocked_move.yaw = 5000;
+    blocked_move.pitch = 1500;
+    let still_open = sim.step(&[HostCommand::Play(blocked_move)], FRAME_60).unwrap();
+    assert_eq!(sim.mover().location, pos_before, "vendor menu must freeze movement");
+    assert_eq!(
+        still_open.view.expect("view pose").rotation,
+        view_before,
+        "vendor menu must freeze mouselook"
+    );
+
+    // Toggle to SELL tab via ui_tab_toggle, confirm with E (priority 1: confirms sell, never falls through).
+    let mut tab_action = PlayActions::default();
+    tab_action.ui_tab_toggle = true;
+    let sell_tab = sim
+        .step(&[HostCommand::PlayActions(tab_action)], FRAME_60)
+        .unwrap();
+    assert_eq!(sell_tab.vendor_ui.as_ref().unwrap().tab, VendorTab::Sell);
+
+    let money_before_sell = sell_tab.vendor_ui.as_ref().unwrap().player_money;
+    let sell_snap = sim
+        .step(
+            &[HostCommand::PlayActions(PlayActions::new(true, false, false))],
+            FRAME_60,
+        )
+        .unwrap();
+    assert!(sell_snap.world_audio_cues.contains(&WorldAudioCue::VendorSell));
+    assert!(
+        sell_snap.vendor_ui.as_ref().unwrap().player_money > money_before_sell,
+        "selling a weapon must increase wallet"
+    );
+    assert!(sell_snap.loadout_slots_sync.is_some());
+
+    // Close vendor menu with Esc (ui_cancel).
+    let mut close_action = PlayActions::default();
+    close_action.ui_cancel = true;
+    let closed = sim
+        .step(&[HostCommand::PlayActions(close_action)], FRAME_60)
+        .unwrap();
+    assert!(closed.vendor_ui.is_none(), "Esc must close vendor overlay");
+    assert!(closed.world_audio_cues.contains(&WorldAudioCue::VendorClose));
+}

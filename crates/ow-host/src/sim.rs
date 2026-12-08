@@ -22,7 +22,9 @@ use crate::anim::arms::ArmsAction;
 use crate::anim::pawns::WorldPawnSnapshot;
 use crate::doors::{DoorAudioCue, DoorTransformUpdate};
 use crate::down::DownPhase;
-use crate::loadout::WeaponFamily;
+use crate::loadout::{LoadoutSlot, WeaponFamily};
+use crate::loot::{LootBeamVisual, LootTransformUpdate};
+use crate::vendors::VendorOverlayView;
 use crate::vfx::PhaselockOrb;
 
 /// What the host tells the simulation, in the order it happened since the last step.
@@ -40,7 +42,24 @@ pub enum HostCommand {
     PlayActions(PlayActions),
 }
 
-/// One-shot Wave-2 gameplay action presses gathered since the last step (lane H-PLAY-SYNC, extended by G4).
+/// One-shot audio cue emitted for interactive Sanctuary loot containers, pickups, and vending machines
+/// (consumed by Track 2 Wwise audio wiring; lane I2, **UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorldAudioCue {
+    ChestOpen,
+    PickupCash,
+    PickupAmmo,
+    PickupHealth,
+    PickupWeapon,
+    VendorOpen,
+    VendorBuy,
+    VendorSell,
+    VendorDenied,
+    VendorClose,
+}
+
+/// One-shot Wave-2 gameplay action presses gathered since the last step (lane H-PLAY-SYNC, extended by G4/I2).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PlayActions {
@@ -54,17 +73,43 @@ pub struct PlayActions {
     pub slot_select: Option<u8>,
     /// Relative weapon slot cycle delta from mouse wheel since the last step (lane G4).
     pub slot_cycle: i32,
+    /// Vendor/UI vertical selection delta (`-1` up via `W`/`ArrowUp`, `+1` down via `S`/`ArrowDown`; lane I2).
+    pub ui_nav: i32,
+    /// Vendor/UI tab toggle (`Tab`, `A`/`D`, or `ArrowLeft`/`ArrowRight`; lane I2).
+    pub ui_tab_toggle: bool,
+    /// Vendor/UI confirm press (`Enter`; lane I2).
+    pub ui_confirm: bool,
+    /// Vendor/UI cancel/close press (`Escape`; lane I2).
+    pub ui_cancel: bool,
 }
 
 impl PlayActions {
     /// Constructs a [`PlayActions`] message with the three Wave-2 action flags (`slot_select: None`, `slot_cycle: 0`).
     pub const fn new(interact: bool, reload: bool, phaselock: bool) -> Self {
-        Self { interact, reload, phaselock, slot_select: None, slot_cycle: 0 }
+        Self {
+            interact,
+            reload,
+            phaselock,
+            slot_select: None,
+            slot_cycle: 0,
+            ui_nav: 0,
+            ui_tab_toggle: false,
+            ui_confirm: false,
+            ui_cancel: false,
+        }
     }
 
-    /// True when any action press or weapon-slot change is set.
+    /// True when any action press, weapon-slot change, or vendor UI press is set.
     pub const fn any(&self) -> bool {
-        self.interact || self.reload || self.phaselock || self.slot_select.is_some() || self.slot_cycle != 0
+        self.interact
+            || self.reload
+            || self.phaselock
+            || self.slot_select.is_some()
+            || self.slot_cycle != 0
+            || self.ui_nav != 0
+            || self.ui_tab_toggle
+            || self.ui_confirm
+            || self.ui_cancel
     }
 }
 
@@ -160,6 +205,20 @@ pub struct Snapshot {
     /// Active interaction prompt banner shown in lower-center screen (merging aimed door prompt and
     /// `hud.target_prompt`; lane I1; UNVERIFIED).
     pub interact_prompt: Option<String>,
+    /// One-shot audio cues for chests, loot pickups, and vending machines emitted on this frame (lane I2; UNVERIFIED).
+    pub world_audio_cues: Vec<WorldAudioCue>,
+    /// Dynamic GPU placement transform updates for animated placed loot containers (lane I2; UNVERIFIED).
+    pub loot_transform_updates: Vec<LootTransformUpdate>,
+    /// Active 3D Borderlands vertical rarity light beams for spawned ground pickups (lane I2; UNVERIFIED).
+    pub loot_beams: Vec<LootBeamVisual>,
+    /// Active interactive vendor shop overlay view while shopping, or `None` during normal play (lane I2; UNVERIFIED).
+    pub vendor_ui: Option<VendorOverlayView>,
+    /// Monotonic revision counter incremented whenever Maya's 4-slot loadout changes (pickup/buy/sell) so
+    /// `PlayDrawer` rebuilds changed 3D Gestalt weapon slots seamlessly (lane I2; UNVERIFIED).
+    pub loadout_revision: u64,
+    /// Updated loadout slots sent ONLY on frames where `loadout_revision` advanced so `PlayDrawer` can rebuild
+    /// changed 3D Gestalt weapons without per-frame cloning overhead (lane I2; UNVERIFIED).
+    pub loadout_slots_sync: Option<Vec<LoadoutSlot>>,
 }
 
 /// One newly fired pellet's world endpoint and optional hit normal for spawning muzzle flash, tracer, and impact
@@ -358,6 +417,12 @@ impl Simulation for StubWorld {
             door_updates: Vec::new(),
             door_audio_cues: Vec::new(),
             interact_prompt: None,
+            world_audio_cues: Vec::new(),
+            loot_transform_updates: Vec::new(),
+            loot_beams: Vec::new(),
+            vendor_ui: None,
+            loadout_revision: 0,
+            loadout_slots_sync: None,
         })
     }
 }
@@ -375,6 +440,10 @@ const _: fn() = || {
     is_send::<LoadoutHudView>();
     is_send::<DoorTransformUpdate>();
     is_send::<DoorAudioCue>();
+    is_send::<WorldAudioCue>();
+    is_send::<LootBeamVisual>();
+    is_send::<LootTransformUpdate>();
+    is_send::<VendorOverlayView>();
     is_send::<SimError>();
 };
 
