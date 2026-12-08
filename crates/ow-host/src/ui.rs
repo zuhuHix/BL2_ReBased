@@ -21,7 +21,9 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ow_core::{NotYet, OrderedMap};
@@ -29,7 +31,10 @@ use ow_ui::movie::{
     AdvanceReport, AsValue, GFX_BRIDGE_RECORD, MovieCallback, MovieDescriptor, MovieError,
     MovieHandle, MoviePlayer,
 };
+use ruffle_core::StageScaleMode;
 use ruffle_core::backend::locale::DeterministicLocaleBackend;
+use ruffle_core::backend::navigator::{NullExecutor, NullNavigatorBackend};
+use ruffle_core::config::Letterbox;
 use ruffle_core::context::UpdateContext;
 use ruffle_core::external::{
     ExternalInterfaceProvider, FsCommandProvider, Value as ExternalValue,
@@ -63,6 +68,413 @@ pub const MAX_PATH_SEGMENTS: usize = 64;
 
 /// Maximum deterministic timeline frames stepped in a single [`MoviePlayer::advance`] call.
 pub const MAX_FRAMES_PER_ADVANCE: u32 = 8;
+
+/// Maximum synchronous `preload()` + `executor.run()` passes performed while resolving `ImportAssets`
+/// tags on movie load. Bounds startup cleanly if an imported library is missing.
+const MAX_PRELOAD_PASSES: usize = 64;
+
+/// Sentinel filename written into rewritten `ImportAssets` tags when a referenced virtual asset is
+/// absent from the registered [`VirtualAssetTable`], guaranteeing Ruffle never escapes the sandbox.
+const MISSING_VIRTUAL_ASSET_SENTINEL: &str = "__ow_missing_virtual_asset__.swf";
+
+/// Monotonic sequence counter for per-movie RAII virtual asset staging directories.
+static NEXT_STAGE_DIR_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Scale mode for a Ruffle UI movie viewport (matches Flash `Stage.scaleMode`; `ExactFit` matches
+/// BL2's 1280x720 Scaleform HUD stretch behavior in `docs/verification/ACTION_SKILL_HUD.md`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiScaleMode {
+    ExactFit,
+    ShowAll,
+    NoBorder,
+    NoScale,
+}
+
+impl UiScaleMode {
+    fn to_ruffle(self) -> StageScaleMode {
+        match self {
+            UiScaleMode::ExactFit => StageScaleMode::ExactFit,
+            UiScaleMode::ShowAll => StageScaleMode::ShowAll,
+            UiScaleMode::NoBorder => StageScaleMode::NoBorder,
+            UiScaleMode::NoScale => StageScaleMode::NoScale,
+        }
+    }
+}
+
+/// Axis-aligned bounding box returned by AVM1 `MovieClip.getBounds()` in the clip's local space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipBounds {
+    pub x_min: f64,
+    pub y_min: f64,
+    pub x_max: f64,
+    pub y_max: f64,
+}
+
+impl ClipBounds {
+    /// True when all coordinates are finite, ordered, and not Ruffle's empty-clip sentinel (~6.7e6).
+    pub fn is_valid(&self) -> bool {
+        self.x_min.is_finite()
+            && self.y_min.is_finite()
+            && self.x_max.is_finite()
+            && self.y_max.is_finite()
+            && self.x_max >= self.x_min
+            && self.y_max >= self.y_min
+            && self.x_min.abs() < 1.0e6
+            && self.y_min.abs() < 1.0e6
+            && self.x_max.abs() < 1.0e6
+            && self.y_max.abs() < 1.0e6
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ virtual asset table
+
+/// Percent-decodes `%XX` sequences in a URL path segment (clean-room, zero extra crates).
+fn percent_decode_url(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strips any `?query` or `#fragment` suffix and checks for disallowed URL schemes or Windows drive
+/// prefixes before virtual path resolution.
+fn strip_url_query_and_check_scheme(raw: &str) -> Result<String, MovieError> {
+    let decoded = percent_decode_url(raw.trim_end());
+    let without_frag = decoded.split('#').next().unwrap_or("");
+    let without_query = without_frag.split('?').next().unwrap_or("");
+    let slashed = without_query.replace('\\', "/");
+
+    if let Some(colon) = slashed.find(':') {
+        let before_colon = &slashed[..colon];
+        if before_colon.eq_ignore_ascii_case("file") {
+            let rest = slashed[colon + 1..].trim_start_matches('/');
+            return Ok(rest.to_string());
+        }
+        return Err(MovieError::InvalidArgument {
+            operation: "virtual_asset_path",
+            reason: format!("disallowed URL scheme or drive prefix in {raw:?}"),
+        });
+    }
+    Ok(slashed)
+}
+
+/// Translates Scaleform's `"/ package/<Package>/<Movie>"` convention (matching `tools/hud_overlay/serve.py`)
+/// into `"<Package>/<Movie>.swf"` when present.
+fn strip_scaleform_package_prefix(slashed: &str) -> Option<String> {
+    let trimmed = slashed.strip_prefix('/').unwrap_or(slashed);
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with(" package/") {
+        &trimmed[" package/".len()..]
+    } else if lower.starts_with("package/") {
+        &trimmed["package/".len()..]
+    } else {
+        return None;
+    };
+    let rest = rest.trim_matches('/');
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.to_ascii_lowercase().ends_with(".swf") {
+        Some(rest.to_string())
+    } else {
+        Some(format!("{rest}.swf"))
+    }
+}
+
+/// Normalizes a virtual asset key to a canonical lowercase POSIX path relative to the virtual root
+/// (e.g. `"UI_HUD/HUD.swf"` -> `"ui_hud/hud.swf"`). Refuses empty paths, external schemes, and `..`
+/// escapes above the virtual root.
+pub fn normalize_virtual_asset_key(raw: &str) -> Result<String, MovieError> {
+    let slashed = strip_url_query_and_check_scheme(raw)?;
+    let candidate = strip_scaleform_package_prefix(&slashed).unwrap_or(slashed);
+    resolve_posix_segments(&[], &candidate, raw)
+}
+
+/// Converts a movie descriptor path into its canonical virtual path (`"UI_HUD.HUD"` -> `"ui_hud/hud.swf"`,
+/// `"UI_HUD/HUD.swf"` -> `"ui_hud/hud.swf"`).
+pub fn movie_virtual_path(descriptor_path: &str) -> Result<String, MovieError> {
+    let slashed = strip_url_query_and_check_scheme(descriptor_path)?;
+    if !slashed.contains('/') && slashed.contains('.') && !slashed.to_ascii_lowercase().ends_with(".swf")
+    {
+        if let Some((pkg, movie)) = slashed.split_once('.') {
+            if !pkg.is_empty() && !movie.is_empty() {
+                return normalize_virtual_asset_key(&format!("{pkg}/{movie}.swf"));
+            }
+        }
+    }
+    normalize_virtual_asset_key(&slashed)
+}
+
+/// Resolves a relative, root-relative, or Scaleform `/ package/` URL against `base_movie_path` into a
+/// canonical lowercase virtual asset key inside the virtual root.
+pub fn resolve_virtual_asset_path(base_movie_path: &str, raw_url: &str) -> Result<String, MovieError> {
+    let slashed = strip_url_query_and_check_scheme(raw_url)?;
+    if let Some(pkg_mapped) = strip_scaleform_package_prefix(&slashed) {
+        return resolve_posix_segments(&[], &pkg_mapped, raw_url);
+    }
+    if let Some(root_rel) = slashed.strip_prefix('/') {
+        return resolve_posix_segments(&[], root_rel, raw_url);
+    }
+    let base_norm = movie_virtual_path(base_movie_path)?;
+    let mut base_dir: Vec<&str> = base_norm.split('/').collect();
+    // Drop the movie filename so relative paths resolve against its containing directory.
+    if !base_dir.is_empty() {
+        base_dir.pop();
+    }
+    resolve_posix_segments(&base_dir, &slashed, raw_url)
+}
+
+fn resolve_posix_segments(
+    base_dir: &[&str],
+    relative: &str,
+    original_label: &str,
+) -> Result<String, MovieError> {
+    let mut stack: Vec<String> = base_dir.iter().map(|s| s.to_ascii_lowercase()).collect();
+    for seg in relative.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if stack.pop().is_none() {
+                return Err(MovieError::InvalidArgument {
+                    operation: "virtual_asset_path",
+                    reason: format!("virtual path {original_label:?} escapes virtual root"),
+                });
+            }
+            continue;
+        }
+        if seg.contains('\0') {
+            return Err(MovieError::InvalidArgument {
+                operation: "virtual_asset_path",
+                reason: format!("virtual path {original_label:?} contains NUL byte"),
+            });
+        }
+        stack.push(seg.to_ascii_lowercase());
+    }
+    if stack.is_empty() {
+        return Err(MovieError::InvalidArgument {
+            operation: "virtual_asset_path",
+            reason: format!("virtual path {original_label:?} resolved to empty path"),
+        });
+    }
+    Ok(stack.join("/"))
+}
+
+/// Rewrites Scaleform `GFX`/`CFX` header magic to standard `FWS`/`CWS` in memory for imported/child
+/// SWF assets (without injecting a duplicate AVM1 host bridge).
+fn normalize_child_swf_header(raw: &[u8]) -> Vec<u8> {
+    let mut out = raw.to_vec();
+    if out.len() >= 3 {
+        if &out[0..3] == b"GFX" {
+            out[0..3].copy_from_slice(b"FWS");
+        } else if &out[0..3] == b"CFX" {
+            out[0..3].copy_from_slice(b"CWS");
+        }
+    }
+    out
+}
+
+/// In-memory virtual SWF/asset table backed by `Arc<BTreeMap<String, Vec<u8>>>` (normalized lowercase
+/// POSIX keys).
+///
+/// Resolves relative `ImportAssets` URLs (`../SharedWillowComponents/SharedWillowComponents.swf`,
+/// `../SharedComponents/ConsoleComponents.swf`, `gfxfontlib.swf`), root-relative paths, and Scaleform
+/// `/ package/<Package>/<Movie>` URLs cleanly in memory without any HTTP server or network access.
+///
+/// Note on `ruffle_core 0.7.1`: `ruffle_core` does not re-export `url::Url` or `async_channel::{Receiver, Sender}`
+/// used in `NavigatorBackend`'s trait signatures, and `ow-host` keeps zero extra third-party crates
+/// (`AGENTS.md` rule 6, `tests/crate_edges_test.py`). [`RuffleMoviePlayer`] therefore resolves and
+/// validates every virtual asset through this in-memory table, canonicalizes `ImportAssets(2)` and
+/// `loadMovie` URLs in memory, and feeds Ruffle's `NullNavigatorBackend::with_base_path` + `NullExecutor`
+/// via a scoped RAII temp directory cleaned up automatically on `Drop`.
+#[derive(Debug, Clone, Default)]
+pub struct VirtualAssetTable {
+    entries: Arc<BTreeMap<String, Vec<u8>>>,
+}
+
+impl VirtualAssetTable {
+    /// Creates an empty virtual asset table.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builds a virtual asset table from raw `(path, bytes)` entries, normalizing every key and
+    /// rewriting Scaleform `GFX`/`CFX` headers to `FWS`/`CWS` in memory.
+    pub fn from_map(raw: BTreeMap<String, Vec<u8>>) -> Result<Self, MovieError> {
+        let mut table = Self::new();
+        table.extend(raw)?;
+        Ok(table)
+    }
+
+    /// Inserts normalized entries into this table (write-free preflight validates all keys first).
+    pub fn extend(&mut self, raw: BTreeMap<String, Vec<u8>>) -> Result<(), MovieError> {
+        let mut validated = Vec::with_capacity(raw.len());
+        for (key, bytes) in raw {
+            let norm = normalize_virtual_asset_key(&key)?;
+            validated.push((norm, normalize_child_swf_header(&bytes)));
+        }
+        let map = Arc::make_mut(&mut self.entries);
+        for (norm, bytes) in validated {
+            map.insert(norm, bytes);
+        }
+        Ok(())
+    }
+
+    /// True when no virtual assets are registered.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Number of registered virtual assets.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Underlying normalized `Arc<BTreeMap<String, Vec<u8>>>`.
+    pub fn entries(&self) -> &Arc<BTreeMap<String, Vec<u8>>> {
+        &self.entries
+    }
+
+    /// Resolves `raw_url` relative to `base_movie_path` and returns `(canonical_key, bytes)` or a
+    /// clean [`MovieError::Backend`] when absent.
+    pub fn resolve_bytes<'a>(
+        &'a self,
+        base_movie_path: &str,
+        raw_url: &str,
+    ) -> Result<(&'a str, &'a [u8]), MovieError> {
+        let primary = resolve_virtual_asset_path(base_movie_path, raw_url)?;
+        if let Some((k, v)) = self.entries.get_key_value(&primary) {
+            return Ok((k.as_str(), v.as_slice()));
+        }
+        // Fallback for virtual-root relative paths (e.g. `UI_HUD_AAIcons/AA-Siren.swf` or
+        // `gfxfontlib.swf` requested without `../` from inside `UI_HUD/HUD.swf`).
+        let slashed = raw_url.replace('\\', "/");
+        if !slashed.starts_with('/') && !slashed.contains("..") {
+            if let Ok(root_key) = normalize_virtual_asset_key(raw_url) {
+                if let Some((k, v)) = self.entries.get_key_value(&root_key) {
+                    return Ok((k.as_str(), v.as_slice()));
+                }
+            }
+        }
+        Err(MovieError::Backend(format!(
+            "virtual UI asset not found: {raw_url:?} (resolved {primary:?})"
+        )))
+    }
+
+    /// Computes a canonical POSIX relative URL from `base_movie_path`'s containing directory to
+    /// `target_key` (both normalized lowercase POSIX paths inside the virtual root).
+    pub fn relative_url_from(base_movie_path: &str, target_key: &str) -> String {
+        let base_norm = movie_virtual_path(base_movie_path)
+            .unwrap_or_else(|_| base_movie_path.to_ascii_lowercase());
+        let mut base_parts: Vec<&str> = base_norm.split('/').collect();
+        if !base_parts.is_empty() {
+            base_parts.pop();
+        }
+        let target_parts: Vec<&str> = target_key.split('/').collect();
+        let mut common = 0usize;
+        while common < base_parts.len()
+            && common < target_parts.len().saturating_sub(1)
+            && base_parts[common] == target_parts[common]
+        {
+            common += 1;
+        }
+        let mut out = Vec::new();
+        for _ in common..base_parts.len() {
+            out.push("..");
+        }
+        for part in &target_parts[common..] {
+            out.push(*part);
+        }
+        out.join("/")
+    }
+}
+
+/// Scoped RAII staging directory for [`NullNavigatorBackend::with_base_path`], deleted automatically
+/// when the last movie referencing it is unloaded or dropped.
+#[derive(Debug)]
+struct VirtualAssetStage {
+    root: PathBuf,
+}
+
+impl VirtualAssetStage {
+    fn materialize(table: &VirtualAssetTable, movie_virtual_rel: &str) -> Result<(Self, PathBuf), MovieError> {
+        let seq = NEXT_STAGE_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("ow-ruffle-vfs-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&root).map_err(|e| {
+            MovieError::Backend(format!("failed to create virtual UI staging dir: {e}"))
+        })?;
+        let stage = Self { root };
+
+        for (rel_key, bytes) in table.entries().iter() {
+            let dest = stage.join_safe(rel_key)?;
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    MovieError::Backend(format!(
+                        "failed to create virtual UI staging subdir for {rel_key}: {e}"
+                    ))
+                })?;
+            }
+            std::fs::write(&dest, bytes).map_err(|e| {
+                MovieError::Backend(format!(
+                    "failed to stage virtual UI asset {rel_key}: {e}"
+                ))
+            })?;
+        }
+
+        // Ensure the movie's own directory exists inside the stage root so
+        // `NullNavigatorBackend::with_base_path` resolves relative imports from it cleanly.
+        let movie_rel_path = Path::new(movie_virtual_rel);
+        let movie_dir = match movie_rel_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => stage.root.join(p),
+            _ => stage.root.clone(),
+        };
+        std::fs::create_dir_all(&movie_dir).map_err(|e| {
+            MovieError::Backend(format!("failed to create virtual UI movie dir: {e}"))
+        })?;
+        Ok((stage, movie_dir))
+    }
+
+    fn join_safe(&self, normalized_key: &str) -> Result<PathBuf, MovieError> {
+        let mut path = self.root.clone();
+        for seg in normalized_key.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+                return Err(MovieError::InvalidArgument {
+                    operation: "VirtualAssetStage::join_safe",
+                    reason: format!("invalid normalized virtual key {normalized_key:?}"),
+                });
+            }
+            path.push(seg);
+        }
+        Ok(path)
+    }
+}
+
+impl Drop for VirtualAssetStage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
 
 /// Fallback frame rate (FPS) used when a movie header reports a non-positive or non-finite rate.
 const DEFAULT_FRAME_RATE: f64 = 24.0;
@@ -109,6 +521,13 @@ pub struct NormalizedSwf {
 /// Write-free preflight: refuses truncated, corrupt, unsupported (`ZWS`, unknown magic), or malformed tag
 /// streams cleanly with [`MovieError::Backend`].
 pub fn normalize_swf_bytes(raw: &[u8]) -> Result<NormalizedSwf, MovieError> {
+    normalize_swf_bytes_with_imports(raw, None)
+}
+
+fn normalize_swf_bytes_with_imports(
+    raw: &[u8],
+    import_context: Option<(&str, &VirtualAssetTable)>,
+) -> Result<NormalizedSwf, MovieError> {
     if raw.len() < 8 {
         return Err(MovieError::Backend(format!(
             "SWF/GFX payload too short ({} bytes, need at least 8)",
@@ -163,15 +582,17 @@ pub fn normalize_swf_bytes(raw: &[u8]) -> Result<NormalizedSwf, MovieError> {
 
     // Strict tag-stream bounds validation (AGENTS.md rule 5): `swf::read::decompress_swf` only logs
     // mid-stream decompression/truncation warnings, so we walk every tag header and verify it fits and
-    // terminates with a valid `End` tag.
-    let insert_offset = validate_and_find_bridge_offset(&swf_buf.data)?;
+    // terminates with a valid `End` tag. When virtual assets are active, also canonicalize ImportAssets(2)
+    // URLs in memory so Ruffle resolves them strictly within the virtual root (case-insensitively).
+    let (rewritten_tags, insert_offset) =
+        validate_and_rewrite_tags(&swf_buf.data, import_context)?;
 
     let is_avm2 = swf_buf.header.is_action_script_3();
     let mut header: Header = swf_buf.header.swf_header().clone();
     header.compression = Compression::None;
 
     let raw_tags = if is_avm2 {
-        swf_buf.data
+        rewritten_tags
     } else {
         // ExternalInterface.addCallback requires Flash 8+, and Ruffle preserves empty strings verbatim
         // across ExternalInterface starting at SWF version 9.
@@ -179,10 +600,10 @@ pub fn normalize_swf_bytes(raw: &[u8]) -> Result<NormalizedSwf, MovieError> {
             header.version = 9;
         }
         let bridge_tag = encode_swf_tag(TagCode::DoAction as u16, &build_avm1_bridge_actions());
-        let mut combined = Vec::with_capacity(swf_buf.data.len() + bridge_tag.len());
-        combined.extend_from_slice(&swf_buf.data[..insert_offset]);
+        let mut combined = Vec::with_capacity(rewritten_tags.len() + bridge_tag.len());
+        combined.extend_from_slice(&rewritten_tags[..insert_offset]);
         combined.extend_from_slice(&bridge_tag);
-        combined.extend_from_slice(&swf_buf.data[insert_offset..]);
+        combined.extend_from_slice(&rewritten_tags[insert_offset..]);
         combined
     };
 
@@ -211,13 +632,18 @@ pub fn normalize_swf_bytes(raw: &[u8]) -> Result<NormalizedSwf, MovieError> {
     })
 }
 
-/// Walks the decompressed SWF tag stream, verifying strict bounds on every tag header and returning
-/// the byte offset right after leading header-metadata tags (where the frame-1 bridge `DoAction` can
-/// be inserted before any movie `DoAction` or `ShowFrame`).
-fn validate_and_find_bridge_offset(tags: &[u8]) -> Result<usize, MovieError> {
+/// Walks the decompressed SWF tag stream, verifying strict bounds on every tag header, optionally
+/// canonicalizing `ImportAssets` (57) / `ImportAssets2` (71) URLs against `import_context`, and
+/// returning the (possibly rewritten) tag stream plus the byte offset right after leading
+/// header-metadata tags where the frame-1 bridge `DoAction` can be inserted.
+fn validate_and_rewrite_tags(
+    tags: &[u8],
+    import_context: Option<(&str, &VirtualAssetTable)>,
+) -> Result<(Vec<u8>, usize), MovieError> {
     let mut pos = 0usize;
     let mut bridge_offset: Option<usize> = None;
     let mut saw_end = false;
+    let mut out = Vec::with_capacity(tags.len());
 
     while pos < tags.len() {
         if pos + 2 > tags.len() {
@@ -258,7 +684,29 @@ fn validate_and_find_bridge_offset(tags: &[u8]) -> Result<usize, MovieError> {
         // SetBackgroundColor=9, ScriptLimits=65, ProductInfo=41, EnableDebugger2=64).
         let is_leading_meta = matches!(code, 69 | 77 | 9 | 65 | 41 | 64);
         if bridge_offset.is_none() && !is_leading_meta {
-            bridge_offset = Some(tag_start);
+            bridge_offset = Some(out.len());
+        }
+
+        let body = &tags[pos..next];
+        if let Some((base_movie, table)) = import_context
+            && matches!(code, 57 | 71)
+            && !table.is_empty()
+        {
+            if let Some(nul) = body.iter().position(|&b| b == 0) {
+                let raw_url = String::from_utf8_lossy(&body[..nul]);
+                let rewritten_url = match table.resolve_bytes(base_movie, &raw_url) {
+                    Ok((target_key, _)) => VirtualAssetTable::relative_url_from(base_movie, target_key),
+                    Err(_) => MISSING_VIRTUAL_ASSET_SENTINEL.to_string(),
+                };
+                let mut new_body = Vec::with_capacity(rewritten_url.len() + 1 + body.len() - nul);
+                new_body.extend_from_slice(rewritten_url.as_bytes());
+                new_body.extend_from_slice(&body[nul..]);
+                out.extend_from_slice(&encode_swf_tag(code, &new_body));
+            } else {
+                out.extend_from_slice(&tags[tag_start..next]);
+            }
+        } else {
+            out.extend_from_slice(&tags[tag_start..next]);
         }
 
         pos = next;
@@ -273,7 +721,7 @@ fn validate_and_find_bridge_offset(tags: &[u8]) -> Result<usize, MovieError> {
             "SWF tag stream missing terminating End tag".to_string(),
         ));
     }
-    Ok(bridge_offset.unwrap_or(0))
+    Ok((out, bridge_offset.unwrap_or(0)))
 }
 
 fn encode_swf_tag(code: u16, body: &[u8]) -> Vec<u8> {
@@ -873,6 +1321,12 @@ fn build_bridge_fn_body() -> Vec<u8> {
     a.op(OP_EQUALS2);
     a.branch(OP_IF, "sanitize_and_return");
 
+    // if (op == "keys") goto do_keys (enumerates enumerable property/child names on r7 into Array)
+    a.push_reg(1);
+    a.push_str("keys");
+    a.op(OP_EQUALS2);
+    a.branch(OP_IF, "do_keys");
+
     // "invoke": if (typeof(r7) != "function") return undefined
     a.push_reg(7);
     a.op(OP_TYPE_OF);
@@ -1010,6 +1464,38 @@ fn build_bridge_fn_body() -> Vec<u8> {
     a.push_reg(3);
     a.op(OP_SET_MEMBER);
     a.push_bool(true);
+    a.op(OP_RETURN);
+
+    a.label("do_keys");
+    // r8 = [] ; if (r7 == null) return r8
+    a.push_i32(0);
+    a.op(OP_INIT_ARRAY);
+    a.store_reg(8);
+    a.op(OP_POP);
+
+    a.push_reg(7);
+    a.push_null();
+    a.op(OP_EQUALS2);
+    a.branch(OP_IF, "keys_done");
+
+    a.push_reg(7);
+    a.op(OP_ENUMERATE2);
+    a.label("keys_drain");
+    a.store_reg(9);
+    a.push_undefined();
+    a.op(OP_STRICT_EQUALS);
+    a.branch(OP_IF, "keys_done");
+
+    a.push_reg(9);
+    a.push_i32(1);
+    a.push_reg(8);
+    a.push_str("push");
+    a.op(OP_CALL_METHOD);
+    a.op(OP_POP);
+    a.branch(OP_JUMP, "keys_drain");
+
+    a.label("keys_done");
+    a.push_reg(8);
     a.op(OP_RETURN);
 
     a.label("ret_undef");
@@ -1339,7 +1825,11 @@ enum RenderMode {
 
 struct LoadedMovie {
     path: String,
+    virtual_path: String,
     player: Arc<Mutex<Player>>,
+    executor: NullExecutor,
+    virtual_assets: VirtualAssetTable,
+    _stage: Option<Arc<VirtualAssetStage>>,
     callbacks: Rc<RefCell<MovieCallbackState>>,
     paused: bool,
     frame_rate: f64,
@@ -1351,11 +1841,14 @@ struct LoadedMovie {
 /// Embedded Ruffle 0.7.1 backend implementing [`ow_ui::movie::MoviePlayer`].
 ///
 /// Manages multiple concurrent [`MovieHandle`] instances with deterministic frame stepping, in-memory
-/// `CFX`/`GFX` Scaleform header normalization, synchronous AVM1 variable/method bridging, callback
-/// capture, and optional shared-device wgpu texture rendering.
+/// `CFX`/`GFX` Scaleform header normalization, virtual `ImportAssets`/`loadMovie` asset resolution,
+/// synchronous AVM1 variable/method/keys/bounds bridging, callback capture, and optional shared-device
+/// wgpu texture rendering.
 pub struct RuffleMoviePlayer {
     mode: RenderMode,
     default_viewport: (u32, u32),
+    default_scale_mode: UiScaleMode,
+    virtual_assets: VirtualAssetTable,
     next_id: u64,
     movies: BTreeMap<MovieHandle, LoadedMovie>,
 }
@@ -1367,6 +1860,8 @@ impl RuffleMoviePlayer {
         Self {
             mode: RenderMode::Headless,
             default_viewport: DEFAULT_VIEWPORT_SIZE,
+            default_scale_mode: UiScaleMode::ExactFit,
+            virtual_assets: VirtualAssetTable::new(),
             next_id: 1,
             movies: BTreeMap::new(),
         }
@@ -1383,6 +1878,8 @@ impl RuffleMoviePlayer {
         Ok(Self {
             mode: RenderMode::Headless,
             default_viewport: (width, height),
+            default_scale_mode: UiScaleMode::ExactFit,
+            virtual_assets: VirtualAssetTable::new(),
             next_id: 1,
             movies: BTreeMap::new(),
         })
@@ -1415,9 +1912,111 @@ impl RuffleMoviePlayer {
         Ok(Self {
             mode: RenderMode::Wgpu { descriptors },
             default_viewport: default_size,
+            default_scale_mode: UiScaleMode::ExactFit,
+            virtual_assets: VirtualAssetTable::new(),
             next_id: 1,
             movies: BTreeMap::new(),
         })
+    }
+
+    /// Registers in-memory virtual SWF/asset payloads used to resolve `ImportAssets` and `loadMovie`
+    /// calls on subsequent [`MoviePlayer::load`] calls (write-free preflight validates all keys first).
+    pub fn register_virtual_assets(
+        &mut self,
+        assets: BTreeMap<String, Vec<u8>>,
+    ) -> Result<(), MovieError> {
+        self.virtual_assets.extend(assets)
+    }
+
+    /// Clears all player-level registered virtual assets (already-loaded movies keep their snapshot).
+    pub fn clear_virtual_assets(&mut self) {
+        self.virtual_assets = VirtualAssetTable::new();
+    }
+
+    /// Returns the player's currently registered [`VirtualAssetTable`].
+    pub fn virtual_assets(&self) -> &VirtualAssetTable {
+        &self.virtual_assets
+    }
+
+    /// Loads `descriptor` using the player's registered virtual assets merged with `extra_assets`
+    /// (`extra_assets` overrides matching keys for this movie only).
+    pub fn load_with_virtual_assets(
+        &mut self,
+        descriptor: &MovieDescriptor,
+        extra_assets: BTreeMap<String, Vec<u8>>,
+    ) -> Result<MovieHandle, MovieError> {
+        let mut merged = self.virtual_assets.clone();
+        merged.extend(extra_assets)?;
+        self.load_inner(descriptor, merged)
+    }
+
+    /// Sets the `Stage.scaleMode` of a loaded movie.
+    pub fn set_scale_mode(
+        &mut self,
+        movie: MovieHandle,
+        mode: UiScaleMode,
+    ) -> Result<(), MovieError> {
+        let Some(entry) = self.movies.get(&movie) else {
+            return Err(MovieError::InvalidMovie(movie));
+        };
+        let mut guard = entry.player.lock().map_err(|_| {
+            MovieError::Backend("Ruffle player lock poisoned".to_string())
+        })?;
+        guard.set_scale_mode(mode.to_ruffle());
+        Ok(())
+    }
+
+    /// Enumerates enumerable property and child MovieClip names on the target clip/object at `path`.
+    pub fn list_keys(
+        &mut self,
+        movie: MovieHandle,
+        path: &str,
+    ) -> Result<Vec<String>, MovieError> {
+        let segments = parse_dotted_path(path, "RuffleMoviePlayer::list_keys")?;
+        let Some(entry) = self.movies.get(&movie) else {
+            return Err(MovieError::InvalidMovie(movie));
+        };
+        let val = Self::call_bridge(entry, "keys", segments, ExternalValue::Undefined)?;
+        match val {
+            AsValue::Array(items) => Ok(items
+                .into_iter()
+                .filter_map(|v| match v {
+                    AsValue::String(s) if !s.is_empty() => Some(s),
+                    _ => None,
+                })
+                .collect()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Calls `getBounds()` on the MovieClip at `path`, returning `Ok(Some(bounds))` when the clip
+    /// exists and reports finite, non-sentinel coordinates.
+    pub fn get_bounds(
+        &mut self,
+        movie: MovieHandle,
+        path: &str,
+    ) -> Result<Option<ClipBounds>, MovieError> {
+        let method = format!("{path}.getBounds");
+        let val = self.invoke(movie, &method, &[])?;
+        let AsValue::Record(fields) = val else {
+            return Ok(None);
+        };
+        let num = |k: &str| match fields.get(k) {
+            Some(AsValue::Number(n)) if n.is_finite() => Some(*n),
+            _ => None,
+        };
+        let (Some(x_min), Some(y_min), Some(x_max), Some(y_max)) =
+            (num("xMin"), num("yMin"), num("xMax"), num("yMax"))
+        else {
+            return Ok(None);
+        };
+        let bounds = ClipBounds {
+            x_min,
+            y_min,
+            x_max,
+            y_max,
+        };
+        Ok(bounds.is_valid().then_some(bounds))
     }
 
     /// Whether this player renders through a shared `wgpu::Device` (false when headless).
@@ -1589,18 +2188,34 @@ impl RuffleMoviePlayer {
         );
         Ok(external_to_as_value(raw, 0))
     }
-}
-
-impl MoviePlayer for RuffleMoviePlayer {
-    fn load(&mut self, descriptor: &MovieDescriptor) -> Result<MovieHandle, MovieError> {
-        // Write-free preflight: validate descriptor and SWF/GFX bytes before allocating or inserting.
+    fn load_inner(
+        &mut self,
+        descriptor: &MovieDescriptor,
+        virtual_assets: VirtualAssetTable,
+    ) -> Result<MovieHandle, MovieError> {
+        // Write-free preflight: validate descriptor, virtual path, and SWF/GFX bytes before allocating.
         descriptor.validate()?;
-        let normalized = normalize_swf_bytes(&descriptor.bytes)?;
+        let virtual_path = movie_virtual_path(&descriptor.path)
+            .unwrap_or_else(|_| descriptor.path.replace('\\', "/").to_ascii_lowercase());
+        let import_ctx = if virtual_assets.is_empty() {
+            None
+        } else {
+            Some((virtual_path.as_str(), &virtual_assets))
+        };
+        let normalized = normalize_swf_bytes_with_imports(&descriptor.bytes, import_ctx)?;
 
-        let url = format!(
-            "file:///{}",
-            descriptor.path.replace('\\', "/").trim_start_matches('/')
-        );
+        let mut executor = NullExecutor::new();
+        let (stage, navigator) = if virtual_assets.is_empty() {
+            (None, NullNavigatorBackend::new())
+        } else {
+            let (staged, movie_dir) = VirtualAssetStage::materialize(&virtual_assets, &virtual_path)?;
+            let nav = NullNavigatorBackend::with_base_path(&movie_dir, &executor).map_err(|e| {
+                MovieError::Backend(format!("failed to initialize virtual navigator backend: {e}"))
+            })?;
+            (Some(Arc::new(staged)), nav)
+        };
+
+        let url = format!("file:///{}", virtual_path.trim_start_matches('/'));
         let swf_movie = SwfMovieData::from_data(&normalized.bytes, url, None, None).map_err(
             |e| MovieError::Backend(format!("Ruffle refused normalized SWF: {e}")),
         )?;
@@ -1611,7 +2226,10 @@ impl MoviePlayer for RuffleMoviePlayer {
         let mut builder = PlayerBuilder::new()
             .with_movie(swf_movie)
             .with_locale(DeterministicLocaleBackend::default())
+            .with_navigator(navigator)
             .with_load_behavior(LoadBehavior::Blocking)
+            .with_letterbox(Letterbox::Off)
+            .with_scale_mode(self.default_scale_mode.to_ruffle(), false)
             .with_autoplay(true)
             .with_viewport_dimensions(vp_w, vp_h, 1.0)
             .with_external_interface(Box::new(HostExternalInterface {
@@ -1643,12 +2261,31 @@ impl MoviePlayer for RuffleMoviePlayer {
                 MovieError::Backend("Ruffle player lock poisoned".to_string())
             })?;
             guard.set_window_mode("transparent");
-            guard.preload(&mut ExecutionLimit::none());
+        }
+        // Pump `preload()` + `executor.run()` outside the mutex so every virtual `ImportAssets(2)`
+        // library completes synchronously before frame 1 executes.
+        for _ in 0..MAX_PRELOAD_PASSES {
+            let done = {
+                let mut guard = player.lock().map_err(|_| {
+                    MovieError::Backend("Ruffle player lock poisoned".to_string())
+                })?;
+                guard.preload(&mut ExecutionLimit::none())
+            };
+            executor.run();
+            if done {
+                break;
+            }
+        }
+        {
+            let mut guard = player.lock().map_err(|_| {
+                MovieError::Backend("Ruffle player lock poisoned".to_string())
+            })?;
             // Step frame 1 immediately so the injected AVM1 bridge registers and initial frame
             // variables/functions become visible right after load().
             guard.run_frame();
             guard.set_is_playing(!descriptor.start_paused);
         }
+        executor.run();
 
         let handle = MovieHandle::new(self.next_id);
         self.next_id = self.next_id.checked_add(1).ok_or_else(|| {
@@ -1658,7 +2295,11 @@ impl MoviePlayer for RuffleMoviePlayer {
             handle,
             LoadedMovie {
                 path: descriptor.path.clone(),
+                virtual_path,
                 player,
+                executor,
+                virtual_assets,
+                _stage: stage,
                 callbacks: callback_state,
                 paused: descriptor.start_paused,
                 frame_rate: normalized.frame_rate,
@@ -1668,6 +2309,13 @@ impl MoviePlayer for RuffleMoviePlayer {
             },
         );
         Ok(handle)
+    }
+}
+
+impl MoviePlayer for RuffleMoviePlayer {
+    fn load(&mut self, descriptor: &MovieDescriptor) -> Result<MovieHandle, MovieError> {
+        let assets = self.virtual_assets.clone();
+        self.load_inner(descriptor, assets)
     }
 
     fn close(&mut self, movie: MovieHandle, unload: bool) -> Result<(), MovieError> {
@@ -1736,10 +2384,29 @@ impl MoviePlayer for RuffleMoviePlayer {
         for arg in args {
             ext_args.push(as_value_to_external(arg, "RuffleMoviePlayer::invoke", 0)?);
         }
-        let Some(entry) = self.movies.get(&movie) else {
+        let Some(entry) = self.movies.get_mut(&movie) else {
             return Err(MovieError::InvalidMovie(movie));
         };
-        Self::call_bridge(entry, "invoke", segments, ExternalValue::List(ext_args))
+        // Rewrite virtual URLs passed to `loadMovie(url)` (including Scaleform `/ package/...` paths)
+        // to canonical relative paths inside the movie's virtual asset sandbox.
+        let is_load_movie = segments
+            .last()
+            .is_some_and(|s| s.eq_ignore_ascii_case("loadmovie"));
+        if is_load_movie && !entry.virtual_assets.is_empty() {
+            if let Some(ExternalValue::String(raw_url)) = ext_args.first_mut() {
+                if let Ok((target_key, _)) =
+                    entry.virtual_assets.resolve_bytes(&entry.virtual_path, raw_url)
+                {
+                    *raw_url = VirtualAssetTable::relative_url_from(&entry.virtual_path, target_key);
+                } else {
+                    *raw_url = MISSING_VIRTUAL_ASSET_SENTINEL.to_string();
+                }
+            }
+        }
+        let res = Self::call_bridge(entry, "invoke", segments, ExternalValue::List(ext_args))?;
+        // Pump any async fetch spawned by `loadMovie` immediately (outside the player lock).
+        entry.executor.run();
+        Ok(res)
     }
 
     fn advance(
@@ -1762,22 +2429,26 @@ impl MoviePlayer for RuffleMoviePlayer {
             let frame_duration = 1.0 / entry.frame_rate;
             entry.frame_accumulator_secs += dt;
 
-            let mut guard = entry.player.lock().map_err(|_| {
-                MovieError::Backend("Ruffle player lock poisoned".to_string())
-            })?;
-
             let mut steps = 0u32;
-            while steps < MAX_FRAMES_PER_ADVANCE && entry.frame_accumulator_secs >= frame_duration {
-                guard.run_frame();
-                entry.frame_accumulator_secs -= frame_duration;
-                entry.frames_stepped = entry.frames_stepped.saturating_add(1);
-                steps += 1;
+            {
+                let mut guard = entry.player.lock().map_err(|_| {
+                    MovieError::Backend("Ruffle player lock poisoned".to_string())
+                })?;
+
+                while steps < MAX_FRAMES_PER_ADVANCE && entry.frame_accumulator_secs >= frame_duration
+                {
+                    guard.run_frame();
+                    entry.frame_accumulator_secs -= frame_duration;
+                    entry.frames_stepped = entry.frames_stepped.saturating_add(1);
+                    steps += 1;
+                }
+                if entry.frame_accumulator_secs >= frame_duration {
+                    // Drop excess accumulator after a stall instead of fast-forwarding unboundedly.
+                    entry.frame_accumulator_secs = 0.0;
+                }
+                guard.update_timers(FloatDuration::from_secs(dt));
             }
-            if entry.frame_accumulator_secs >= frame_duration {
-                // Drop excess accumulator after a stall instead of fast-forwarding unboundedly.
-                entry.frame_accumulator_secs = 0.0;
-            }
-            guard.update_timers(FloatDuration::from_secs(dt));
+            entry.executor.run();
         }
 
         let callbacks = std::mem::take(&mut entry.callbacks.borrow_mut().pending);
@@ -1823,18 +2494,32 @@ fn fs_srgb_target(in: VertexOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_linear_target(in: VertexOut) -> @location(0) vec4<f32> {
     // Target is sRGB (hardware encodes linear -> sRGB on write). Unpremultiply sRGB, convert to
-    // linear, then re-premultiply for PREMULTIPLIED_ALPHA_BLENDING.
+    // linear, then re-premultiply for PREMULTIPLIED_ALPHA_BLENDING while preserving any additive
+    // glow component (where tex.rgb > tex.a or tex.a == 0 with non-zero rgb).
     let tex = textureSample(ui_texture, ui_sampler, in.uv);
-    if (tex.a <= 0.0) {
-        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    let alpha = clamp(tex.a, 0.0, 1.0);
+    if (alpha <= 0.0001) {
+        let add_lin = vec3<f32>(
+            srgb_channel_to_linear(max(tex.r, 0.0)),
+            srgb_channel_to_linear(max(tex.g, 0.0)),
+            srgb_channel_to_linear(max(tex.b, 0.0)),
+        );
+        return vec4<f32>(add_lin, 0.0);
     }
-    let straight = clamp(tex.rgb / tex.a, vec3<f32>(0.0), vec3<f32>(1.0));
-    let lin = vec3<f32>(
+    let base_srgb = min(max(tex.rgb, vec3<f32>(0.0)), vec3<f32>(alpha));
+    let extra_srgb = max(tex.rgb - vec3<f32>(alpha), vec3<f32>(0.0));
+    let straight = clamp(base_srgb / alpha, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lin_base = vec3<f32>(
         srgb_channel_to_linear(straight.r),
         srgb_channel_to_linear(straight.g),
         srgb_channel_to_linear(straight.b),
+    ) * alpha;
+    let lin_extra = vec3<f32>(
+        srgb_channel_to_linear(extra_srgb.r),
+        srgb_channel_to_linear(extra_srgb.g),
+        srgb_channel_to_linear(extra_srgb.b),
     );
-    return vec4<f32>(lin * tex.a, tex.a);
+    return vec4<f32>(lin_base + lin_extra, alpha);
 }
 "#;
 

@@ -1,0 +1,869 @@
+//! Synthetic unit tests and ignored real-HUD GPU smoke test for [`super`] (`Bl2HudState`,
+//! `Bl2HudDriver`, pure frame/text/3D-turn helpers).
+//!
+//! All non-ignored unit tests use synthetic invented values and synthetic in-memory SWF fixtures
+//! (AGENTS.md rule 9; zero game bytes). The `#[ignore]` GPU smoke test loads the maintainer's locally
+//! converted `local/ui/run/UI_HUD/HUD.swf` and virtual libraries when present.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use ow_ui::movie::{AsValue, MovieDescriptor, MoviePlayer};
+use ruffle_core::swf::{self, Compression, FileAttributes, Fixed8, Header, Rectangle, Tag, Twips};
+
+use super::*;
+use crate::ui::{RuffleMoviePlayer, UiCompositor};
+
+// ------------------------------------------------------------------------------------------------ pure formula tests
+
+#[test]
+fn frame_formulas_match_hud_parity_and_action_skill_records() {
+    // 100-frame downward bars: 1 full .. 100 empty (HUD_PARITY.md, index.html).
+    assert_eq!(bar_frame_down(1.0), 1);
+    assert_eq!(bar_frame_down(0.0), 100);
+    assert_eq!(bar_frame_down(0.5), 51);
+    assert_eq!(bar_frame_down(1.5), 1);
+    assert_eq!(bar_frame_down(-0.25), 100);
+    assert_eq!(bar_frame_down(f32::NAN), 100);
+
+    // XP bar: 1..=100 upward (index.html).
+    assert_eq!(xp_frame(0.0), 1);
+    assert_eq!(xp_frame(0.004), 1);
+    assert_eq!(xp_frame(0.5), 50);
+    assert_eq!(xp_frame(1.0), 100);
+    assert_eq!(xp_frame(f32::INFINITY), 1);
+
+    // Action skill cooldown icon (ACTION_SKILL_HUD.md): 100 ready, 2 active, 3..=99 receding veil.
+    assert_eq!(action_skill_cooldown_frame(0.0), 100);
+    assert_eq!(action_skill_cooldown_frame(1.0), 2);
+    assert_eq!(action_skill_cooldown_frame(0.5), 51);
+    assert_eq!(action_skill_cooldown_frame(0.98), 3);
+    assert_eq!(action_skill_cooldown_frame(0.001), 99);
+    assert_eq!(action_skill_cooldown_frame(-1.0), 100);
+    assert_eq!(action_skill_cooldown_frame(2.0), 2);
+
+    // Action skill active emblem bar (ACTION_SKILL_HUD.md): 1 full .. 100 empty.
+    assert_eq!(action_skill_active_bar_frame(1.0), 1);
+    assert_eq!(action_skill_active_bar_frame(0.5), 50);
+    assert_eq!(action_skill_active_bar_frame(0.0), 100);
+    assert_eq!(action_skill_active_bar_frame(f32::NAN), 100);
+}
+
+#[test]
+fn text_encoding_and_formatting_match_hud_fields() {
+    assert!(!needs_html_text("250"));
+    assert!(!needs_html_text("08"));
+    let ammo = format_ratio_nbsp(12, 340);
+    assert!(needs_html_text(&ammo));
+    assert_eq!(encode_html_text(&ammo), "12&#160;/&#160;340");
+
+    // Markup characters and non-BMP codepoints become single numeric entities (hud_fields.js).
+    assert_eq!(encode_html_text("<A & B>"), "&#60;A &#38; B&#62;");
+    assert_eq!(encode_html_text("ok \u{1F600}"), "ok &#128512;");
+
+    // Rounded health/shield pools and 2-digit zero-padded level (HUD_PARITY.md).
+    assert_eq!(format_rounded_pool(250.4), "250");
+    assert_eq!(format_rounded_pool(250.6), "251");
+    assert_eq!(format_rounded_pool(-10.0), "0");
+    assert_eq!(format_rounded_pool(f32::NAN), "0");
+    assert_eq!(format_level_text(7), "07");
+    assert_eq!(format_level_text(8), "08");
+    assert_eq!(format_level_text(72), "72");
+}
+
+#[test]
+fn weapon_hud_frames_and_bloom_widening() {
+    let pistol = weapon_hud_frames(WeaponFamily::Pistol);
+    assert_eq!(pistol.outer_frame, 3);
+    assert_eq!(pistol.spread_frame, 9);
+    assert_eq!(pistol.ammo_icon_frame, 3);
+    assert!(pistol.verified_live);
+
+    let shotgun = weapon_hud_frames(WeaponFamily::Shotgun);
+    assert_eq!(shotgun.outer_frame, 7);
+    assert_eq!(shotgun.spread_frame, 17);
+    assert_eq!(shotgun.ammo_icon_frame, 5);
+    assert!(shotgun.verified_live);
+
+    for family in [
+        WeaponFamily::Smg,
+        WeaponFamily::AssaultRifle,
+        WeaponFamily::SniperRifle,
+        WeaponFamily::Launcher,
+    ] {
+        let f = weapon_hud_frames(family);
+        assert!(!f.verified_live, "{family:?} must stay UNVERIFIED");
+        assert!(f.outer_frame >= 1 && f.spread_frame >= 1 && f.ammo_icon_frame >= 1);
+    }
+
+    assert_eq!(crosshair_spread_frame(9, 0.0), 9);
+    assert!(crosshair_spread_frame(9, 1.0) > 9);
+    assert_eq!(crosshair_spread_frame(9, f32::NAN), 9);
+}
+
+#[test]
+fn hud_3d_projection_matches_hud3d_js_model() {
+    let focal = hud_3d_focal_px();
+    assert!((focal - 914.015).abs() < 0.05, "focal={focal}");
+
+    // Left cluster (+25 deg) and mirrored right cluster (-25 deg) yield finite, symmetric scales.
+    let left = project_turned_clip(25.0, 220.0, 620.0, 0.0, 260.0);
+    let right = project_turned_clip(-25.0, HUD_STAGE_WIDTH - 220.0, 620.0, -260.0, 0.0);
+    assert!(left.sx.is_finite() && left.sy.is_finite() && left.sx > 0.5 && left.sy > 0.5);
+    assert!((left.sx - right.sx).abs() < 1e-6);
+    assert!((left.sy - right.sy).abs() < 1e-6);
+    assert!((left.y0 - right.y0).abs() < 1e-6);
+    assert!(((left.x0 + right.x0) - HUD_STAGE_WIDTH).abs() < 1e-6);
+}
+
+// ------------------------------------------------------------------------------------------------ synthetic driver tests
+
+/// Builds a minimal synthetic 1-frame SWF whose frame-1 script creates a mock `p1` object tree with
+/// recording `gotoAndStop` / `gotoAndPlay` / `loadMovie` methods so [`Bl2HudDriver`] can be tested
+/// deterministically without any game SWF bytes.
+fn build_synthetic_mock_hud_swf() -> Vec<u8> {
+    // Minimal AVM1 bytecode assembler for this test fixture only.
+    const OP_END: u8 = 0x00;
+    const OP_POP: u8 = 0x17;
+    const OP_GET_VAR: u8 = 0x1C;
+    const OP_RETURN: u8 = 0x3E;
+    const OP_INIT_OBJECT: u8 = 0x43;
+    const OP_GET_MEMBER: u8 = 0x4E;
+    const OP_SET_MEMBER: u8 = 0x4F;
+    const OP_CALL_METHOD: u8 = 0x52;
+    const OP_PUSH: u8 = 0x96;
+    const OP_DEFINE_FUNCTION: u8 = 0x9B;
+
+    struct MiniAsm(Vec<u8>);
+    impl MiniAsm {
+        fn new() -> Self {
+            Self(Vec::new())
+        }
+        fn op(&mut self, c: u8) {
+            self.0.push(c);
+        }
+        fn push_str(&mut self, s: &str) {
+            let mut p = Vec::with_capacity(s.len() + 2);
+            p.push(0);
+            p.extend_from_slice(s.as_bytes());
+            p.push(0);
+            self.0.push(OP_PUSH);
+            self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+            self.0.extend_from_slice(&p);
+        }
+        fn push_i32(&mut self, v: i32) {
+            let mut p = [0u8; 5];
+            p[0] = 7;
+            p[1..5].copy_from_slice(&v.to_le_bytes());
+            self.0.push(OP_PUSH);
+            self.0.extend_from_slice(&5u16.to_le_bytes());
+            self.0.extend_from_slice(&p);
+        }
+        fn define_fn(&mut self, params: &[&str], body: &[u8]) {
+            let mut p = Vec::new();
+            p.push(0);
+            p.extend_from_slice(&(params.len() as u16).to_le_bytes());
+            for name in params {
+                p.extend_from_slice(name.as_bytes());
+                p.push(0);
+            }
+            p.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            self.0.push(OP_DEFINE_FUNCTION);
+            self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+            self.0.extend_from_slice(&p);
+            self.0.extend_from_slice(body);
+        }
+        fn init_child_obj(&mut self, parent_path: &[&str], name: &str) {
+            self.push_str("_root");
+            self.op(OP_GET_VAR);
+            for seg in parent_path {
+                self.push_str(seg);
+                self.op(OP_GET_MEMBER);
+            }
+            self.push_str(name);
+            self.push_i32(0);
+            self.op(OP_INIT_OBJECT);
+            self.op(OP_SET_MEMBER);
+        }
+        fn attach_recorder(&mut self, path: &[&str], method_name: &str, field_name: &str) {
+            let mut body = MiniAsm::new();
+            body.push_str("this");
+            body.op(OP_GET_VAR);
+            body.push_str(field_name);
+            body.push_str("arg");
+            body.op(OP_GET_VAR);
+            body.op(OP_SET_MEMBER);
+            body.op(OP_RETURN);
+
+            self.push_str("_root");
+            self.op(OP_GET_VAR);
+            for seg in path {
+                self.push_str(seg);
+                self.op(OP_GET_MEMBER);
+            }
+            self.push_str(method_name);
+            self.define_fn(&["arg"], &body.0);
+            self.op(OP_SET_MEMBER);
+        }
+    }
+
+    let mut a = MiniAsm::new();
+    // Create real MovieClip `p1` so `p1._name == "p1"` works cleanly.
+    a.push_i32(1);
+    a.push_str("p1");
+    a.push_i32(2);
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("createEmptyMovieClip");
+    a.op(OP_CALL_METHOD);
+    a.op(OP_POP);
+
+    // Populate mock child objects mirroring UI_HUD.HUD paths.
+    for clip in [
+        "bossModule",
+        "minimapEcho",
+        "health",
+        "shield",
+        "bullets",
+        "grenades",
+        "crosshairs",
+        "xpbar",
+        "levelClassMod",
+        "character",
+        "activeAbility",
+        "dying1",
+        "secondwind",
+        "MissionNotifications",
+        "tools",
+        "dmg_u",
+        "levelup",
+    ] {
+        a.init_child_obj(&["p1"], clip);
+        a.attach_recorder(&["p1", clip], "gotoAndStop", "frame");
+        a.attach_recorder(&["p1", clip], "gotoAndPlay", "playFrame");
+    }
+
+    a.init_child_obj(&["p1", "health"], "health_disp");
+    a.init_child_obj(&["p1", "shield"], "shield_disp");
+    a.init_child_obj(&["p1", "bullets"], "bullet_c");
+    a.init_child_obj(&["p1", "bullets"], "bullet_icon");
+    a.attach_recorder(&["p1", "bullets", "bullet_icon"], "gotoAndStop", "frame");
+    a.init_child_obj(&["p1", "grenades"], "grenadesDisp");
+    a.init_child_obj(&["p1", "crosshairs"], "outer");
+    a.attach_recorder(&["p1", "crosshairs", "outer"], "gotoAndStop", "frame");
+    a.init_child_obj(&["p1", "crosshairs", "outer"], "weapon");
+    a.attach_recorder(&["p1", "crosshairs", "outer", "weapon"], "gotoAndStop", "frame");
+    a.init_child_obj(&["p1", "levelClassMod"], "level");
+    a.init_child_obj(&["p1", "levelClassMod"], "comm");
+    a.init_child_obj(&["p1", "character"], "cooldown");
+    a.attach_recorder(&["p1", "character", "cooldown"], "gotoAndStop", "frame");
+    a.init_child_obj(&["p1", "character", "cooldown"], "icon");
+    a.init_child_obj(&["p1", "character", "cooldown", "icon"], "placeholderTexture");
+    a.attach_recorder(
+        &["p1", "character", "cooldown", "icon", "placeholderTexture"],
+        "loadMovie",
+        "loadedUrl",
+    );
+    a.init_child_obj(&["p1", "activeAbility"], "bar");
+    a.attach_recorder(&["p1", "activeAbility", "bar"], "gotoAndStop", "frame");
+    a.init_child_obj(&["p1", "dying1"], "bleedout");
+    a.attach_recorder(&["p1", "dying1", "bleedout"], "gotoAndStop", "frame");
+    a.init_child_obj(&["p1", "dying1"], "fight");
+    a.init_child_obj(&["p1", "dying1"], "suicide");
+    a.init_child_obj(&["p1", "secondwind"], "inner");
+    a.init_child_obj(&["p1", "secondwind", "inner"], "text1");
+    a.init_child_obj(&["p1", "secondwind", "inner"], "text2");
+    a.init_child_obj(&["p1", "dmg_u"], "inner");
+    a.attach_recorder(&["p1", "dmg_u", "inner"], "gotoAndStop", "frame");
+
+    for k in 1..=TRACKER_MODULE_COUNT {
+        let m = format!("Module{k}");
+        a.init_child_obj(&["p1", "MissionNotifications"], &m);
+        a.attach_recorder(&["p1", "MissionNotifications", &m], "gotoAndStop", "frame");
+        a.init_child_obj(&["p1", "MissionNotifications", &m], "inner");
+        a.attach_recorder(
+            &["p1", "MissionNotifications", &m, "inner"],
+            "gotoAndStop",
+            "frame",
+        );
+        a.init_child_obj(&["p1", "MissionNotifications", &m, "inner"], "text");
+    }
+    a.op(OP_END);
+
+    let header = Header {
+        compression: Compression::None,
+        version: 9,
+        stage_size: Rectangle {
+            x_min: Twips::ZERO,
+            x_max: Twips::from_pixels(1280.0),
+            y_min: Twips::ZERO,
+            y_max: Twips::from_pixels(720.0),
+        },
+        frame_rate: Fixed8::from_f32(30.0),
+        num_frames: 1,
+    };
+    let tags = vec![
+        Tag::FileAttributes(FileAttributes::empty()),
+        Tag::DoAction(&a.0),
+        Tag::ShowFrame,
+    ];
+    let mut out = Vec::new();
+    swf::write_swf(&header, &tags, &mut out).expect("synthetic mock HUD SWF must serialize");
+    out
+}
+
+#[test]
+fn driver_diff_skips_when_unchanged_and_pushes_all_hud_sections() {
+    let mut player = RuffleMoviePlayer::new_headless();
+    let handle = player
+        .load(&MovieDescriptor::new(
+            "SynthPkg.MockHud",
+            build_synthetic_mock_hud_swf(),
+        ))
+        .unwrap();
+
+    let mut driver = Bl2HudDriver::new(handle);
+    driver.set_apply_3d_turn(false);
+
+    let mut state = Bl2HudState::default();
+    state.health = 250.6;
+    state.max_health = 320.0;
+    state.shield = Some(90.0);
+    state.max_shield = Some(180.0);
+    state.ammo_in_clip = 12;
+    state.ammo_clip_size = 16;
+    state.ammo_reserve = Some(240);
+    state.grenades = 3;
+    state.grenades_max = 4;
+    state.level = 8;
+    state.xp_fraction = 0.65;
+    state.class_mod_text = "Cat".to_string();
+
+    assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+    assert!(driver.is_booted());
+
+    // Boss module and minimap hidden on boot.
+    assert_eq!(
+        player.get_variable(handle, "p1.bossModule._visible").unwrap(),
+        AsValue::Bool(false)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.minimapEcho._visible").unwrap(),
+        AsValue::Bool(false)
+    );
+
+    // Character, icon, vitals, ammo (with &#160; HTML escaping), level, XP, Phaselock ready.
+    assert_eq!(
+        player.get_variable(handle, "p1.character.frame").unwrap(),
+        AsValue::Number(6.0)
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.character.cooldown.icon.placeholderTexture.loadedUrl")
+            .unwrap(),
+        AsValue::String(MAYA_SKILL_ICON_PATH.to_string())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.health.health_disp.text").unwrap(),
+        AsValue::String("251".to_string())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.shield.frame").unwrap(),
+        AsValue::Number(f64::from(bar_frame_down(0.5)))
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.bullets.bullet_c.htmlText").unwrap(),
+        AsValue::String("12&#160;/&#160;240".to_string())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.crosshairs.outer.frame").unwrap(),
+        AsValue::Number(3.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.crosshairs.outer.weapon.frame").unwrap(),
+        AsValue::Number(9.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.bullets.bullet_icon.frame").unwrap(),
+        AsValue::Number(3.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.levelClassMod.level.text").unwrap(),
+        AsValue::String("08".to_string())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.xpbar.frame").unwrap(),
+        AsValue::Number(65.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.activeAbility.frame").unwrap(),
+        AsValue::String("none".to_string())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.character.cooldown.frame").unwrap(),
+        AsValue::Number(100.0)
+    );
+
+    // Diff-skipping: syncing an identical state issues ZERO additional AVM1 bridge calls!
+    let calls_after_first = driver.avm_calls_total();
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(
+        driver.avm_calls_total(),
+        calls_after_first,
+        "unchanged Bl2HudState must issue 0 AVM1 calls"
+    );
+
+    // Phaselock active, Shotgun swap, FFYL, mission tracker, use prompt, hit arrow, level-up banner.
+    state.weapon_family = WeaponFamily::Shotgun;
+    state.skill_active_remaining = Some(0.5);
+    state.skill_cooldown_remaining = 1.0;
+    state.down_phase = DownPhase::BleedingOut;
+    state.bleedout_remaining = 0.25;
+    state.injured_title = Some("FIGHT FOR YOUR LIFE".to_string());
+    state.second_wind_count = 1;
+    state.mission_tracker = Some(MissionTrackerState::new(
+        "Synth Mission",
+        vec![
+            MissionTrackerLine::new("Objective A", true, false),
+            MissionTrackerLine::new("Objective B", false, true),
+        ],
+    ));
+    state.use_prompt = Some(UsePromptState::new("talk", "Talk to Marcus"));
+    state.hit_count = 1;
+    state.hit_side = Some('u');
+    state.level_up_count = 1;
+
+    driver.sync_state(&mut player, &state).unwrap();
+
+    assert_eq!(
+        player.get_variable(handle, "p1.activeAbility.frame").unwrap(),
+        AsValue::String("siren_action".to_string())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.activeAbility.bar.frame").unwrap(),
+        AsValue::Number(50.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.character.cooldown.frame").unwrap(),
+        AsValue::Number(2.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.crosshairs.outer.frame").unwrap(),
+        AsValue::Number(7.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.bullets.bullet_icon.frame").unwrap(),
+        AsValue::Number(5.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.dying1.frame").unwrap(),
+        AsValue::String("fight".to_string())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.dying1.bleedout.frame").unwrap(),
+        AsValue::Number(f64::from(bar_frame_down(0.25)))
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.secondwind.playFrame").unwrap(),
+        AsValue::String("go".to_string())
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.MissionNotifications.Module1.inner.frame")
+            .unwrap(),
+        AsValue::String("MissionName".to_string())
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.MissionNotifications.Module2.inner.frame")
+            .unwrap(),
+        AsValue::String("Complete".to_string())
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.MissionNotifications.Module3.inner.frame")
+            .unwrap(),
+        AsValue::String("Optional".to_string())
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.MissionNotifications.Module4.frame")
+            .unwrap(),
+        AsValue::String("Off".to_string())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.tools.frame").unwrap(),
+        AsValue::String("talk".to_string())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.tools.desc").unwrap(),
+        AsValue::String("Talk to Marcus".to_string())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.dmg_u.playFrame").unwrap(),
+        AsValue::Number(2.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.levelup.playFrame").unwrap(),
+        AsValue::String("go".to_string())
+    );
+}
+
+// ------------------------------------------------------------------------------------------------ real BL2 HUD GPU test
+
+fn find_local_ui_run_dir() -> Option<PathBuf> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent()?.parent()?;
+    let run_dir = repo_root.join("local").join("ui").join("run");
+    if run_dir.join("UI_HUD").join("HUD.swf").is_file() {
+        Some(run_dir)
+    } else {
+        None
+    }
+}
+
+fn read_texture_rgba(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+) -> Vec<u8> {
+    let width = texture.width();
+    let height = texture.height();
+    let bytes_per_pixel = 4u32;
+    let unpadded_bpr = width * bytes_per_pixel;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+    let buf_size = u64::from(padded_bpr) * u64::from(height);
+
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("hud_movie test readback"),
+        size: buf_size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("hud_movie test copy"),
+    });
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bpr),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv().unwrap().expect("staging buffer map failed");
+
+    let mapped = slice.get_mapped_range().expect("staging buffer mapped range");
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    for y in 0..height as usize {
+        let src_start = y * padded_bpr as usize;
+        let dst_start = y * unpadded_bpr as usize;
+        rgba[dst_start..dst_start + unpadded_bpr as usize]
+            .copy_from_slice(&mapped[src_start..src_start + unpadded_bpr as usize]);
+    }
+    drop(mapped);
+    staging.unmap();
+    rgba
+}
+
+fn composite_hud_over_backdrop(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    compositor: &UiCompositor,
+    hud_view: &wgpu::TextureView,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hud_movie composite target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("hud_movie composite pass"),
+    });
+    {
+        // Clear to a dark Sanctuary-like slate background so HUD colors and semi-transparent glows read clearly.
+        let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("hud_movie backdrop clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.06,
+                        g: 0.08,
+                        b: 0.11,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+    }
+    compositor.encode(device, &mut encoder, &target_view, hud_view);
+    queue.submit([encoder.finish()]);
+    read_texture_rgba(device, queue, &target)
+}
+
+fn load_virtual_hud_assets(run_dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut assets = BTreeMap::new();
+    for rel in [
+        "SharedWillowComponents/SharedWillowComponents.swf",
+        "SharedComponents/ConsoleComponents.swf",
+        "gfxfontlib.swf",
+        "UI_HUD/gfxfontlib.swf",
+        "UI_HUD_AAIcons/AA-Siren.swf",
+    ] {
+        let full = run_dir.join(rel);
+        if full.is_file() {
+            assets.insert(
+                rel.to_string(),
+                std::fs::read(&full).expect("failed to read local UI SWF"),
+            );
+        }
+    }
+    assets
+}
+
+/// Offscreen GPU smoke test driving the REAL converted Borderlands 2 `UI_HUD/HUD.swf` + virtual
+/// component/font/icon libraries in `RuffleMoviePlayer::new_wgpu` at 1280x720.
+///
+/// Run with:
+/// `cargo test -p ow-host --locked -j 8 -- --ignored hud_movie::tests`
+///
+/// Optionally set `OW_DUMP_HUD_PNG=<temp-dir-outside-git>` to save composited 1280x720 PNG frames
+/// for visual inspection.
+#[test]
+#[ignore]
+fn real_bl2_hud_renders_maya_level_8_phaselock_on_wgpu() {
+    use crate::executor::block_on;
+
+    let Some(run_dir) = find_local_ui_run_dir() else {
+        eprintln!("skipping real_bl2_hud_renders_maya_level_8_phaselock_on_wgpu: local/ui/run/UI_HUD/HUD.swf missing");
+        return;
+    };
+
+    let hud_bytes = std::fs::read(run_dir.join("UI_HUD").join("HUD.swf"))
+        .expect("failed to read local/ui/run/UI_HUD/HUD.swf");
+    let virtual_assets = load_virtual_hud_assets(&run_dir);
+    assert!(
+        virtual_assets.len() >= 4,
+        "expected HUD virtual libraries in {}",
+        run_dir.display()
+    );
+
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .ok()
+    .or_else(|| {
+        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+        .ok()
+    })
+    .expect("no GPU or fallback adapter available");
+
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("ow-host real hud smoke test"),
+        required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+        ..Default::default()
+    }))
+    .expect("failed to request wgpu device");
+
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&errors);
+    device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+        if let Ok(mut list) = sink.lock() {
+            list.push(e.to_string());
+        }
+    }));
+
+    let (w, h) = (1280u32, 720u32);
+    let mut player = RuffleMoviePlayer::new_wgpu(
+        instance,
+        adapter,
+        device.clone(),
+        queue.clone(),
+        (w, h),
+    )
+    .expect("new_wgpu must succeed");
+    player
+        .register_virtual_assets(virtual_assets)
+        .expect("register_virtual_assets must succeed");
+
+    let handle = player
+        .load(&MovieDescriptor::new("UI_HUD/HUD.swf", hud_bytes))
+        .expect("UI_HUD/HUD.swf must load cleanly");
+
+    let mut driver = Bl2HudDriver::new(handle);
+    let mut state = Bl2HudState::default();
+    state.health = 248.0;
+    state.max_health = 320.0;
+    state.shield = Some(142.0);
+    state.max_shield = Some(180.0);
+    state.weapon_family = WeaponFamily::Pistol;
+    state.ammo_in_clip = 14;
+    state.ammo_clip_size = 18;
+    state.ammo_reserve = Some(260);
+    state.grenades = 3;
+    state.grenades_max = 4;
+    state.level = 8;
+    state.xp_fraction = 0.68;
+    state.class_mod_text = "Siren".to_string();
+    state.mission_tracker = Some(MissionTrackerState::new(
+        "Plan B",
+        vec![MissionTrackerLine::new("Talk to Scooter", false, false)],
+    ));
+
+    // Step 50 frames (~1.67 s at 30 fps) so boot-in intro animations, 1 s 3D-turn settle delay,
+    // and AA-Siren.swf loadMovie settle completely.
+    for _ in 0..50 {
+        driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+    }
+    assert!(driver.is_booted(), "UI_HUD.HUD must boot to 16_9 / p1");
+    assert!(driver.is_3d_turn_applied(), "3D cluster turn must apply after boot");
+
+    // Verify real AVM1 clip frames and text readbacks inside UI_HUD.HUD!
+    assert_eq!(
+        player.get_variable(handle, "p1._name").unwrap(),
+        AsValue::String("p1".to_string())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.character._currentframe").unwrap(),
+        AsValue::Number(6.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.health._currentframe").unwrap(),
+        AsValue::Number(f64::from(bar_frame_down(248.0 / 320.0)))
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.shield._currentframe").unwrap(),
+        AsValue::Number(f64::from(bar_frame_down(142.0 / 180.0)))
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.bullets._currentframe").unwrap(),
+        AsValue::Number(f64::from(bar_frame_down(14.0 / 18.0)))
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.character.cooldown._currentframe").unwrap(),
+        AsValue::Number(100.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.activeAbility._currentframe").unwrap(),
+        AsValue::Number(1.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.levelClassMod.level.text").unwrap(),
+        AsValue::String("08".to_string())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.health.health_disp.text").unwrap(),
+        AsValue::String("248".to_string())
+    );
+
+    let compositor = UiCompositor::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+
+    // Render Shot 1: Maya Level 8, Phaselock Ready.
+    let raw_tex_ready = player.render_to_texture(handle).unwrap();
+    let raw_rgba_ready = read_texture_rgba(&device, &queue, &raw_tex_ready);
+    let non_transparent_ready = raw_rgba_ready
+        .chunks_exact(4)
+        .filter(|px| px[3] > 16)
+        .count();
+    assert!(
+        non_transparent_ready > 5_000,
+        "expected substantial rendered HUD pixels, got {non_transparent_ready}"
+    );
+    let view_ready = raw_tex_ready.create_view(&wgpu::TextureViewDescriptor::default());
+    let comp_ready = composite_hud_over_backdrop(&device, &queue, &compositor, &view_ready, w, h);
+
+    // Switch to Shot 2: Phaselock ACTIVE (emblem frame 3, bar draining, gold flame icon frame 2) + Shotgun!
+    state.weapon_family = WeaponFamily::Shotgun;
+    state.ammo_in_clip = 6;
+    state.ammo_clip_size = 8;
+    state.ammo_reserve = Some(84);
+    state.skill_active_remaining = Some(0.60);
+    state.skill_cooldown_remaining = 1.0;
+    for _ in 0..3 {
+        driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+    }
+    assert_eq!(
+        player.get_variable(handle, "p1.activeAbility._currentframe").unwrap(),
+        AsValue::Number(3.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.activeAbility.bar._currentframe").unwrap(),
+        AsValue::Number(f64::from(action_skill_active_bar_frame(0.60)))
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.character.cooldown._currentframe").unwrap(),
+        AsValue::Number(2.0)
+    );
+    let view_active = player.render_to_texture_view(handle).unwrap();
+    let comp_active = composite_hud_over_backdrop(&device, &queue, &compositor, &view_active, w, h);
+
+    // Verify Shot 2 actually differs visually from Shot 1 (Phaselock emblem + gold icon + shotgun HUD).
+    let diff_pixels = comp_ready
+        .chunks_exact(4)
+        .zip(comp_active.chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        diff_pixels > 2_000,
+        "expected Phaselock active HUD render to differ from ready state, got {diff_pixels} changed pixels"
+    );
+
+    // Optional visual dump outside git when requested via OW_DUMP_HUD_PNG.
+    if let Ok(dump_dir) = std::env::var("OW_DUMP_HUD_PNG") {
+        let dir = PathBuf::from(dump_dir);
+        std::fs::create_dir_all(&dir).expect("create dump dir");
+        let p1 = dir.join("bl2_hud_ready.png");
+        let p2 = dir.join("bl2_hud_phaselock_active.png");
+        std::fs::write(&p1, ow_assets::png::encode(w, h, &comp_ready).unwrap()).unwrap();
+        std::fs::write(&p2, ow_assets::png::encode(w, h, &comp_active).unwrap()).unwrap();
+        eprintln!("wrote HUD inspection PNGs: {} and {}", p1.display(), p2.display());
+    }
+
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    assert!(
+        errors.lock().unwrap().is_empty(),
+        "unexpected wgpu validation errors: {:?}",
+        errors.lock().unwrap()
+    );
+}

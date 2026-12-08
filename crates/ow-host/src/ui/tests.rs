@@ -1194,3 +1194,168 @@ fn movie_clip_targets_return_undefined_while_clip_properties_remain_readable() {
         AsValue::Bool(true)
     );
 }
+
+#[test]
+fn virtual_asset_table_normalizes_relative_and_scaleform_package_urls() {
+    let mut raw = BTreeMap::new();
+    let lib_swf = build_synthetic_swf(Compression::None, 9, 24.0, None);
+    let mut gfx_icon = lib_swf.clone();
+    gfx_icon[0..3].copy_from_slice(b"GFX");
+
+    raw.insert(
+        "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+        lib_swf.clone(),
+    );
+    raw.insert(
+        "SharedComponents\\ConsoleComponents.swf".to_string(),
+        lib_swf.clone(),
+    );
+    raw.insert("gfxfontlib.swf".to_string(), lib_swf.clone());
+    raw.insert("UI_HUD_AAIcons/AA-Siren.swf".to_string(), gfx_icon);
+
+    let table = VirtualAssetTable::from_map(raw).unwrap();
+    assert_eq!(table.len(), 4);
+
+    // Relative imports from UI_HUD/HUD.swf (and dot-notation UI_HUD.HUD).
+    for base in ["UI_HUD/HUD.swf", "UI_HUD.HUD"] {
+        let (k1, _) = table
+            .resolve_bytes(base, "../SharedWillowComponents/SharedWillowComponents.swf")
+            .unwrap();
+        assert_eq!(k1, "sharedwillowcomponents/sharedwillowcomponents.swf");
+
+        let (k2, _) = table
+            .resolve_bytes(base, "../SharedComponents/ConsoleComponents.swf")
+            .unwrap();
+        assert_eq!(k2, "sharedcomponents/consolecomponents.swf");
+
+        // Bare and parent-relative gfxfontlib.swf both resolve cleanly.
+        let (k3, _) = table.resolve_bytes(base, "gfxfontlib.swf").unwrap();
+        assert_eq!(k3, "gfxfontlib.swf");
+        let (k4, _) = table.resolve_bytes(base, "../gfxfontlib.swf").unwrap();
+        assert_eq!(k4, "gfxfontlib.swf");
+
+        // Scaleform `/ package/<Pkg>/<Movie>` convention (raw space and percent-encoded %20).
+        let (k5, icon_bytes) = table
+            .resolve_bytes(base, "/ package/UI_HUD_AAIcons/AA-Siren")
+            .unwrap();
+        assert_eq!(k5, "ui_hud_aaicons/aa-siren.swf");
+        // Child GFX header was normalized in memory to standard FWS.
+        assert_eq!(&icon_bytes[0..3], b"FWS");
+
+        let (k6, _) = table
+            .resolve_bytes(base, "/%20package/UI_HUD_AAIcons/AA-Siren")
+            .unwrap();
+        assert_eq!(k6, "ui_hud_aaicons/aa-siren.swf");
+
+        let (k7, _) = table
+            .resolve_bytes(base, "UI_HUD_AAIcons/AA-Siren.swf")
+            .unwrap();
+        assert_eq!(k7, "ui_hud_aaicons/aa-siren.swf");
+
+        assert_eq!(
+            VirtualAssetTable::relative_url_from(base, k5),
+            "../ui_hud_aaicons/aa-siren.swf"
+        );
+    }
+
+    // Missing assets return clean Backend errors; external schemes and root escapes are refused.
+    assert!(matches!(
+        table.resolve_bytes("UI_HUD/HUD.swf", "DoesNotExist.swf"),
+        Err(MovieError::Backend(_))
+    ));
+    assert!(matches!(
+        table.resolve_bytes("UI_HUD/HUD.swf", "../../../escape.swf"),
+        Err(MovieError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        table.resolve_bytes("UI_HUD/HUD.swf", "https://example.invalid/bad.swf"),
+        Err(MovieError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        normalize_virtual_asset_key("C:\\Windows\\bad.swf"),
+        Err(MovieError::InvalidArgument { .. })
+    ));
+}
+
+#[test]
+fn virtual_load_movie_list_keys_and_get_bounds_work_in_headless_player() {
+    // Child SWF sets `_root.childLoaded = true`? No, inside loadMovie target clip it sets `this.loadedTag = "siren"`.
+    let child_actions = {
+        let mut a = Avm1Asm::new();
+        a.push_str("loadedTag");
+        a.push_str("siren");
+        a.op(OP_SET_VAR);
+        a.op(OP_END);
+        a.finish()
+    };
+    let child_swf = build_synthetic_swf(Compression::None, 9, 24.0, Some(&child_actions));
+
+    // Root SWF creates `p1` with child clip `holder` so we can test `list_keys`, `get_bounds`, and `loadMovie`.
+    let root_actions = {
+        let mut a = Avm1Asm::new();
+        // _root.createEmptyMovieClip("p1", 1)
+        a.push_i32(1);
+        a.push_str("p1");
+        a.push_i32(2);
+        a.push_str("_root");
+        a.op(OP_GET_VAR);
+        a.push_str("createEmptyMovieClip");
+        a.op(OP_CALL_METHOD);
+        a.store_reg(0);
+        a.op(OP_POP);
+
+        // p1.createEmptyMovieClip("holder", 1)
+        a.push_i32(1);
+        a.push_str("holder");
+        a.push_i32(2);
+        a.push_reg(0);
+        a.push_str("createEmptyMovieClip");
+        a.op(OP_CALL_METHOD);
+        a.op(OP_POP);
+
+        // p1.createEmptyMovieClip("health", 2)
+        a.push_i32(2);
+        a.push_str("health");
+        a.push_i32(2);
+        a.push_reg(0);
+        a.push_str("createEmptyMovieClip");
+        a.op(OP_CALL_METHOD);
+        a.op(OP_POP);
+
+        a.op(OP_END);
+        a.finish()
+    };
+    let root_swf = build_synthetic_swf(Compression::None, 9, 24.0, Some(&root_actions));
+
+    let mut player = RuffleMoviePlayer::new_headless();
+    let mut vfs = BTreeMap::new();
+    vfs.insert("UI_HUD_AAIcons/AA-Siren.swf".to_string(), child_swf);
+    player.register_virtual_assets(vfs).unwrap();
+
+    let handle = player
+        .load(&MovieDescriptor::new("UI_HUD/HUD.swf", root_swf))
+        .unwrap();
+
+    // `list_keys` discovers child clips on `p1`.
+    let keys = player.list_keys(handle, "p1").unwrap();
+    assert!(keys.iter().any(|k| k == "holder"), "keys={keys:?}");
+    assert!(keys.iter().any(|k| k == "health"), "keys={keys:?}");
+
+    // Empty clip reports `None` from `get_bounds` (Ruffle sentinel filtered out); setting scale mode succeeds.
+    assert!(player.get_bounds(handle, "p1.health").unwrap().is_none());
+    player.set_scale_mode(handle, UiScaleMode::ExactFit).unwrap();
+
+    // `loadMovie` using Scaleform `/ package/...` syntax resolves through the virtual asset table in memory.
+    player
+        .invoke(
+            handle,
+            "p1.holder.loadMovie",
+            &[AsValue::String("/ package/UI_HUD_AAIcons/AA-Siren".to_string())],
+        )
+        .unwrap();
+    player.advance(handle, 1.0 / 24.0).unwrap();
+    assert_eq!(
+        player.get_variable(handle, "p1.holder.loadedTag").unwrap(),
+        AsValue::String("siren".to_string())
+    );
+}

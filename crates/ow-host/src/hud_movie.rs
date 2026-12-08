@@ -1,0 +1,1265 @@
+//! Owner: lane U2-RUFFLE-VIRTUAL-IMPORTS-AND-HUD-DRIVER (Track U Wave 1).
+//! Real Borderlands 2 Scaleform HUD movie driver (`UI_HUD.HUD`) for `ow-host` over embedded Ruffle 0.7.1
+//! (`crate::ui::RuffleMoviePlayer`).
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon). Clean-room implementation built from:
+//! - `docs/verification/HUD_PARITY.md` (live-read vitals, ammo, grenades, pistol/shotgun crosshair & icon frames,
+//!   FFYL, mission tracker, use prompt, hit arrows, level-up banner)
+//! - `docs/verification/ACTION_SKILL_HUD.md` (live-read Maya frame `6`, Phaselock emblem & cooldown formulas,
+//!   3D cluster turn layout model)
+//! - `tools/hud_overlay/{index.html,hud_fields.js,action_skill.js,hud3d.js}` (our clean-room movie driver)
+//!
+//! **Verification status:**
+//! - **Confirmed live in the running game (2026-10-22, `HUD_PARITY.md`, `ACTION_SKILL_HUD.md`):**
+//!   - `p1.character` frame `6` for Maya, `UI_HUD_AAIcons/AA-Siren.swf` in `p1.character.cooldown.icon.placeholderTexture`.
+//!   - `p1.character.cooldown`: frame `100` ready (green Siren), frame `2` active (gold flames), frames `3..=99`
+//!     receding red veil (`floor(2 + 98 * (1 - cooldown_left))`).
+//!   - `p1.activeAbility`: `"siren_action"` (frame 3) while Phaselock holds a target with `p1.activeAbility.bar`
+//!     draining `floor(1 + 99 * (1 - active_left))`, `"none"` (frame 1) otherwise.
+//!   - Health/shield rounded integer texts; ammo/grenade `<cur>\u{00A0}/\u{00A0}<max>` with U+00A0 no-break spaces;
+//!     zero-padded 2-digit level text (`"08"`).
+//!   - Pistol (`outer=3`, `spread=9`, `ammo_icon=3`) and Shotgun (`outer=7`, `spread=17`, `ammo_icon=5`) frames.
+//!   - Stage `1280x720` `exactFit`, root on `"16_9"`, `p1` children carrying `_yrotation` (`+25` left, `-25` right).
+//! - **UNVERIFIED (host approximations / bench readings, not yet confirmed live in the running game):**
+//!   - Crosshair and ammo-icon frames for `Smg`, `AssaultRifle`, `SniperRifle`, and `Launcher`.
+//!   - Firing crosshair bloom widening (`crosshair_bloom`).
+//!   - 2D affine 3D cluster-turn stand-in (`HUD_3D_SCALE = 1.095` fitted, `project_turned_clip`), because Ruffle draws
+//!     2D affine transforms rather than Scaleform's native 3D perspective.
+//!   - FFYL (`p1.dying1`, `p1.secondwind`), mission tracker (`p1.MissionNotifications.Module1..6`), use prompt
+//!     (`p1.tools` / `desc`), damage direction arrows (`p1.dmg_u/r/d/l`), level-up banner (`p1.levelup`), and
+//!     unused panel visibility defaults (`bossModule`, `coop1..3`, `minimapEcho`).
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
+use ow_core::num::{cos_f64, sin_f64, tan_f64};
+use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
+
+use crate::down::DownPhase;
+use crate::loadout::WeaponFamily;
+use crate::sim::{HudSnapshot, LoadoutHudView};
+use crate::ui::RuffleMoviePlayer;
+
+#[cfg(test)]
+mod tests;
+
+/// Clean-room verification records cited by this module.
+pub const HUD_RECORD: &str =
+    "docs/verification/HUD_PARITY.md; docs/verification/ACTION_SKILL_HUD.md";
+
+/// Maya's live `p1.character` frame in BL2 (`docs/verification/ACTION_SKILL_HUD.md`).
+pub const MAYA_CHARACTER_FRAME: u32 = 6;
+
+/// Maya's class action-skill icon movie path (`docs/verification/ACTION_SKILL_HUD.md`).
+pub const MAYA_SKILL_ICON_PATH: &str = "UI_HUD_AAIcons/AA-Siren.swf";
+
+/// Number of stacked mission tracker modules in `p1.MissionNotifications` (`Module1..Module6`).
+pub const TRACKER_MODULE_COUNT: usize = 6;
+
+/// Reference stage width in pixels (`UI_HUD.HUD`, `ACTION_SKILL_HUD.md`).
+pub const HUD_STAGE_WIDTH: f64 = 1280.0;
+
+/// Reference stage height in pixels (`UI_HUD.HUD`, `ACTION_SKILL_HUD.md`).
+pub const HUD_STAGE_HEIGHT: f64 = 720.0;
+
+/// Reference stage horizontal centre in pixels.
+pub const HUD_STAGE_CX: f64 = 640.0;
+
+/// Reference stage vertical centre in pixels.
+pub const HUD_STAGE_CY: f64 = 360.0;
+
+/// Scaleform `UI_HUD.HUD_Definition.View3DFOV` in degrees (`ACTION_SKILL_HUD.md`).
+pub const HUD_VIEW_3D_FOV_DEG: f64 = 70.0;
+
+/// Fitted unturned-plane scale `F / D` for the 2D 3D-cluster-turn stand-in (UNVERIFIED, `ACTION_SKILL_HUD.md`).
+pub const HUD_3D_SCALE: f64 = 1.095;
+
+/// Seconds to wait after boot before reading clip bounds for [`Bl2HudDriver::apply_hud_3d_turn`]
+/// (`ACTION_SKILL_HUD.md`, `tools/hud_overlay/index.html`: applying on the boot frame reads transient
+/// intro-animation bounds and pushes the action-skill icon off the left edge).
+pub const HUD_3D_SETTLE_SECONDS: f32 = 1.0;
+
+/// Maximum firing bloom frame widening added on top of idle crosshair spread (UNVERIFIED host approximation).
+const MAX_BLOOM_SPREAD_DELTA: f64 = 8.0;
+
+/// Unused `p1` child clips hidden on boot when present in `UI_HUD.HUD` (host choice, UNVERIFIED).
+const BOOT_HIDDEN_CLIPS: &[&str] = &[
+    "bossModule",
+    "coop1",
+    "coop2",
+    "coop3",
+    "crosshairsDualWield",
+    "AssassinView",
+    "badassToken",
+    "challenges",
+    "tradingTips",
+    "slotmachine",
+];
+
+// ------------------------------------------------------------------------------------------------ pure formulas
+
+fn clamp01(v: f32) -> f64 {
+    if v.is_finite() {
+        f64::from(v.clamp(0.0, 1.0))
+    } else {
+        0.0
+    }
+}
+
+/// Maps a `0.0..=1.0` fill fraction to a 100-frame BL2 bar where frame `1` is full and frame `100`
+/// is empty (`p1.health`, `p1.shield`, `p1.bullets`, `p1.grenades`, `p1.dying1.bleedout`).
+pub fn bar_frame_down(fill: f32) -> u32 {
+    let clamped = clamp01(fill);
+    let frame = 1.0 + ((1.0 - clamped) * 99.0).round();
+    (frame as u32).clamp(1, 100)
+}
+
+/// Maps a `0.0..=1.0` XP progress fraction to `p1.xpbar` frame `1..=100` (frame `N` is `N%` full).
+pub fn xp_frame(fill: f32) -> u32 {
+    let clamped = clamp01(fill);
+    let frame = (clamped * 100.0).round() as u32;
+    frame.clamp(1, 100)
+}
+
+/// Maps a `0.0..=1.0` remaining cooldown fraction to `p1.character.cooldown` frame `2..=100`
+/// (`docs/verification/ACTION_SKILL_HUD.md`: `100` = ready green Siren, `2` = active gold flames,
+/// `3..=99` = receding dark-red veil).
+pub fn action_skill_cooldown_frame(cooldown_left: f32) -> u32 {
+    let clamped = clamp01(cooldown_left);
+    let frame = (2.0 + 98.0 * (1.0 - clamped)).floor() as u32;
+    frame.clamp(2, 100)
+}
+
+/// Maps a `0.0..=1.0` remaining Phaselock duration fraction to `p1.activeAbility.bar` frame `1..=100`
+/// (`docs/verification/ACTION_SKILL_HUD.md`: `1` = full emblem bar, `100` = empty).
+pub fn action_skill_active_bar_frame(active_left: f32) -> u32 {
+    let clamped = clamp01(active_left);
+    let frame = (1.0 + 99.0 * (1.0 - clamped)).floor() as u32;
+    frame.clamp(1, 100)
+}
+
+/// Encodes `text` for Flash `TextField.htmlText`, replacing every non-ASCII code point (including
+/// U+00A0 no-break space -> `&#160;` and non-BMP characters) plus `<`, `>`, `&` with numeric HTML
+/// character references (`docs/verification/HUD_PARITY.md`, `tools/hud_overlay/hud_fields.js`).
+pub fn encode_html_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        let code = ch as u32;
+        if code > 127 || matches!(ch, '<' | '>' | '&') {
+            let _ = write!(out, "&#{code};");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Returns true when `text` contains non-ASCII characters and should be sent through `htmlText`
+/// using [`encode_html_text`] (matching `tools/hud_overlay/hud_fields.js`).
+pub fn needs_html_text(text: &str) -> bool {
+    !text.is_ascii()
+}
+
+/// Formats an ammo or grenade ratio with U+00A0 no-break spaces around `/` (`HUD_PARITY.md`: `12 / 340`).
+pub fn format_ratio_nbsp(left: i32, right: i32) -> String {
+    format!("{left}\u{00A0}/\u{00A0}{right}")
+}
+
+/// Formats a health or shield pool rounded to the nearest non-negative integer (`HUD_PARITY.md`).
+pub fn format_rounded_pool(value: f32) -> String {
+    if !value.is_finite() || value <= 0.0 {
+        return "0".to_string();
+    }
+    format!("{}", value.round() as u64)
+}
+
+/// Formats the player level zero-padded to at least two digits (`HUD_PARITY.md`: `"08"`, `"72"`).
+pub fn format_level_text(level: u32) -> String {
+    format!("{level:02}")
+}
+
+/// Crosshair and ammo-icon frame mapping for a weapon archetype on `UI_HUD.HUD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WeaponHudFrames {
+    /// `p1.crosshairs.outer` frame (crosshair style).
+    pub outer_frame: u32,
+    /// `p1.crosshairs.outer.weapon` idle spread frame.
+    pub spread_frame: u32,
+    /// `p1.bullets.bullet_icon` frame (ammo type icon).
+    pub ammo_icon_frame: u32,
+    /// True only when confirmed against a live BL2 HUD read (`HUD_PARITY.md`: `Pistol`, `Shotgun`).
+    pub verified_live: bool,
+}
+
+/// Returns the crosshair style, idle spread, and ammo-icon frames for `family`.
+///
+/// `Pistol` (`3 / 9 / 3`) and `Shotgun` (`7 / 17 / 5`) were read live in the running game
+/// (`docs/verification/HUD_PARITY.md`, 2026-10-22). All other families are **UNVERIFIED** host
+/// approximations.
+pub const fn weapon_hud_frames(family: WeaponFamily) -> WeaponHudFrames {
+    match family {
+        WeaponFamily::Pistol => WeaponHudFrames {
+            outer_frame: 3,
+            spread_frame: 9,
+            ammo_icon_frame: 3,
+            verified_live: true,
+        },
+        WeaponFamily::Shotgun => WeaponHudFrames {
+            outer_frame: 7,
+            spread_frame: 17,
+            ammo_icon_frame: 5,
+            verified_live: true,
+        },
+        // UNVERIFIED host approximations for weapon families not captured in the 2026-10-22 live read.
+        WeaponFamily::Smg => WeaponHudFrames {
+            outer_frame: 4,
+            spread_frame: 11,
+            ammo_icon_frame: 2,
+            verified_live: false,
+        },
+        WeaponFamily::AssaultRifle => WeaponHudFrames {
+            outer_frame: 2,
+            spread_frame: 10,
+            ammo_icon_frame: 1,
+            verified_live: false,
+        },
+        WeaponFamily::SniperRifle => WeaponHudFrames {
+            outer_frame: 6,
+            spread_frame: 6,
+            ammo_icon_frame: 4,
+            verified_live: false,
+        },
+        WeaponFamily::Launcher => WeaponHudFrames {
+            outer_frame: 5,
+            spread_frame: 12,
+            ammo_icon_frame: 6,
+            verified_live: false,
+        },
+    }
+}
+
+/// Computes the active crosshair spread frame by adding an optional firing bloom widening (`0.0..=1.0`,
+/// **UNVERIFIED** host approximation) onto `base_spread`.
+pub fn crosshair_spread_frame(base_spread: u32, bloom: f32) -> u32 {
+    let b = clamp01(bloom);
+    let delta = (b * MAX_BLOOM_SPREAD_DELTA).round() as u32;
+    base_spread.saturating_add(delta).clamp(1, 30)
+}
+
+/// Result of [`project_turned_clip`] matching `tools/hud_overlay/hud3d.js` (UNVERIFIED host 2D stand-in
+/// for Scaleform's `_yrotation` 3D cluster turn).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnedClipProjection {
+    pub x0: f64,
+    pub y0: f64,
+    pub sx: f64,
+    pub sy: f64,
+}
+
+/// Focal length in stage pixels derived from `UI_HUD.HUD_Definition.View3DFOV = 70°` across 1280 px.
+pub fn hud_3d_focal_px() -> f64 {
+    let half_fov_rad = (HUD_VIEW_3D_FOV_DEG * 0.5) * (std::f64::consts::PI / 180.0);
+    HUD_STAGE_CX / tan_f64(half_fov_rad)
+}
+
+/// Projects a clip turned `angle_deg` degrees about its vertical origin `(ox, oy)` with local
+/// stage-pixel horizontal bounds `[u0, u1]` into a 2D affine scale + position meeting the perspective
+/// projection at both edges horizontally and at their midpoint vertically (`tools/hud_overlay/hud3d.js`,
+/// **UNVERIFIED** host approximation).
+pub fn project_turned_clip(
+    angle_deg: f64,
+    ox: f64,
+    oy: f64,
+    u0: f64,
+    u1: f64,
+) -> TurnedClipProjection {
+    let focal = hud_3d_focal_px();
+    let depth = focal / HUD_3D_SCALE;
+    let rad = angle_deg * (std::f64::consts::PI / 180.0);
+    let s = sin_f64(rad);
+    let c = cos_f64(rad);
+
+    let proj_x = |u: f64| HUD_STAGE_CX + (ox + u * c - HUD_STAGE_CX) * focal / (depth + u * s);
+    let x_u0 = proj_x(u0);
+    let sx = if u1 > u0 {
+        (proj_x(u1) - x_u0) / (u1 - u0)
+    } else {
+        focal * c / depth
+    };
+    let w_mid = depth + 0.5 * (u0 + u1) * s;
+    let sy = focal / w_mid;
+    TurnedClipProjection {
+        x0: x_u0 - sx * u0,
+        y0: HUD_STAGE_CY + (oy - HUD_STAGE_CY) * sy,
+        sx,
+        sy,
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ Bl2HudState
+
+/// One objective row shown in `p1.MissionNotifications.Module2..6` (`HUD_PARITY.md`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionTrackerLine {
+    pub text: String,
+    pub complete: bool,
+    pub optional: bool,
+}
+
+impl MissionTrackerLine {
+    pub fn new(text: impl Into<String>, complete: bool, optional: bool) -> Self {
+        Self {
+            text: text.into(),
+            complete,
+            optional,
+        }
+    }
+}
+
+/// Active mission tracker payload for `p1.MissionNotifications.Module1..6` (`HUD_PARITY.md`, UNVERIFIED).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionTrackerState {
+    pub mission: String,
+    pub turn_in: bool,
+    /// Optional localized turn-in label; `None` preserves the movie's own built-in text.
+    pub turn_in_label: Option<String>,
+    pub lines: Vec<MissionTrackerLine>,
+}
+
+impl MissionTrackerState {
+    pub fn new(mission: impl Into<String>, lines: Vec<MissionTrackerLine>) -> Self {
+        Self {
+            mission: mission.into(),
+            turn_in: false,
+            turn_in_label: None,
+            lines,
+        }
+    }
+}
+
+/// Interaction / use prompt shown on `p1.tools` (`HUD_PARITY.md`, `tools/hud_overlay/hud_fields.js`, UNVERIFIED).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsePromptState {
+    /// Frame label on `p1.tools` (e.g. `"use"`, `"talk"`, `"guns"`).
+    pub frame: String,
+    /// Text written to the bound `desc` variable on `p1.tools`.
+    pub text: String,
+}
+
+impl UsePromptState {
+    pub fn new(frame: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            frame: frame.into(),
+            text: text.into(),
+        }
+    }
+}
+
+/// Complete typed gameplay state pushed into Borderlands 2's real `UI_HUD.HUD` movie via [`Bl2HudDriver`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bl2HudState {
+    // Vitals
+    pub health: f32,
+    pub max_health: f32,
+    /// `None` hides the shield bar (`p1.shield.gotoAndStop("none")`).
+    pub shield: Option<f32>,
+    pub max_shield: Option<f32>,
+
+    // Weapon & ammo
+    pub weapon_out: bool,
+    pub weapon_family: WeaponFamily,
+    pub ammo_in_clip: i32,
+    pub ammo_clip_size: i32,
+    /// `None` for no-cost weapons (shows clip count only; UNVERIFIED).
+    pub ammo_reserve: Option<i32>,
+    /// Optional firing crosshair bloom in `0.0..=1.0` (UNVERIFIED host approximation).
+    pub crosshair_bloom: f32,
+    /// Optional active weapon display title (carried for host diagnostics / future item card hooks).
+    pub weapon_title: Option<String>,
+    /// Optional active weapon rarity accent RGB (linear `0.0..=1.0`, host stand-in, UNVERIFIED).
+    pub weapon_rarity_color: Option<[f32; 3]>,
+
+    // Grenades (`grenades_max == 0` hides the grenade bar via `"none"`).
+    pub grenades: u32,
+    pub grenades_max: u32,
+
+    // Character & progression
+    /// Frame of `p1.character` (`MAYA_CHARACTER_FRAME = 6` for Maya).
+    pub character_frame: u32,
+    /// Class action-skill icon SWF path loaded into `p1.character.cooldown.icon.placeholderTexture`.
+    pub skill_icon_path: Option<String>,
+    pub level: u32,
+    /// XP progress fraction in `0.0..=1.0`.
+    pub xp_fraction: f32,
+    pub class_mod_text: String,
+
+    // Action skill (Maya Phaselock)
+    /// `Some(remaining_fraction)` in `0.0..=1.0` while Phaselock actively holds a target; `None` otherwise.
+    pub skill_active_remaining: Option<f32>,
+    /// Cooldown pool remaining fraction (`0.0` = ready, `1.0` = full cooldown / active).
+    pub skill_cooldown_remaining: f32,
+
+    // Fight For Your Life / Second Wind
+    pub down_phase: DownPhase,
+    /// Bleed-out remaining fraction in `0.0..=1.0` while injured.
+    pub bleedout_remaining: f32,
+    pub injured_title: Option<String>,
+    pub injured_tip: Option<String>,
+    /// Monotonic counter of second winds; each increase plays `p1.secondwind` from `"go"`.
+    pub second_wind_count: u32,
+    pub second_wind_text: Option<String>,
+
+    // Mission tracker & interaction prompt
+    pub mission_tracker: Option<MissionTrackerState>,
+    pub use_prompt: Option<UsePromptState>,
+
+    // Feedback (damage arrows & level-up banner)
+    pub hit_count: u32,
+    /// Hit direction side `'u'`, `'r'`, `'d'`, or `'l'` when `hit_count` increases.
+    pub hit_side: Option<char>,
+    pub level_up_count: u32,
+
+    /// Whether `p1.minimapEcho` stays visible (`false` hides it until a tactical map movie is wired; UNVERIFIED).
+    pub show_minimap: bool,
+}
+
+impl Default for Bl2HudState {
+    fn default() -> Self {
+        Self {
+            health: 100.0,
+            max_health: 100.0,
+            shield: Some(80.0),
+            max_shield: Some(80.0),
+            weapon_out: true,
+            weapon_family: WeaponFamily::Pistol,
+            ammo_in_clip: 12,
+            ammo_clip_size: 12,
+            ammo_reserve: Some(200),
+            crosshair_bloom: 0.0,
+            weapon_title: None,
+            weapon_rarity_color: None,
+            grenades: 3,
+            grenades_max: 3,
+            character_frame: MAYA_CHARACTER_FRAME,
+            skill_icon_path: Some(MAYA_SKILL_ICON_PATH.to_string()),
+            level: 8,
+            xp_fraction: 0.0,
+            class_mod_text: String::new(),
+            skill_active_remaining: None,
+            skill_cooldown_remaining: 0.0,
+            down_phase: DownPhase::default(),
+            bleedout_remaining: 1.0,
+            injured_title: None,
+            injured_tip: None,
+            second_wind_count: 0,
+            second_wind_text: None,
+            mission_tracker: None,
+            use_prompt: None,
+            hit_count: 0,
+            hit_side: None,
+            level_up_count: 0,
+            show_minimap: false,
+        }
+    }
+}
+
+impl Bl2HudState {
+    /// Builds a [`Bl2HudState`] from `ow-host`'s existing [`HudSnapshot`] and [`LoadoutHudView`]
+    /// snapshot views (convenience helper for play-mode integration; falls back to Maya Level 8
+    /// defaults for fields not yet present on the snapshots).
+    pub fn from_snapshots(
+        hud: Option<&HudSnapshot>,
+        loadout: Option<&LoadoutHudView>,
+        weapon_family: WeaponFamily,
+    ) -> Self {
+        let mut st = Self {
+            weapon_family,
+            ..Self::default()
+        };
+        if let Some(h) = hud {
+            if let (Some(hp), Some(max_hp)) = (h.health, h.max_health) {
+                st.health = hp;
+                st.max_health = max_hp.max(1.0);
+            }
+            match (h.shield, h.max_shield) {
+                (Some(sh), Some(max_sh)) if max_sh > 0.0 => {
+                    st.shield = Some(sh);
+                    st.max_shield = Some(max_sh);
+                }
+                _ => {
+                    st.shield = None;
+                    st.max_shield = None;
+                }
+            }
+            if let Some(clip) = h.ammo_in_clip {
+                st.ammo_in_clip = clip.max(0);
+            }
+            if let Some(cap) = h.ammo_clip_size {
+                st.ammo_clip_size = cap.max(1);
+            }
+            st.ammo_reserve = h.ammo_total.map(|total| (total - st.ammo_in_clip).max(0));
+            st.down_phase = h.down_phase;
+            st.bleedout_remaining = (h.bleedout_remaining / 12.0).clamp(0.0, 1.0);
+            if let Some(ref prompt) = h.target_prompt {
+                if !prompt.trim().is_empty() {
+                    st.use_prompt = Some(UsePromptState::new("use", prompt.clone()));
+                }
+            }
+            if let Some(ref mission) = h.mission_status {
+                if !mission.trim().is_empty() {
+                    st.mission_tracker = Some(MissionTrackerState::new(mission.clone(), Vec::new()));
+                }
+            }
+            if let Some(ref pl) = h.phaselock {
+                if pl.lifted {
+                    let frac = pl
+                        .duration_seconds
+                        .map(|rem| (rem / 5.0).clamp(0.0, 1.0))
+                        .unwrap_or(1.0);
+                    st.skill_active_remaining = Some(frac);
+                    st.skill_cooldown_remaining = 1.0;
+                } else if pl.on_cooldown {
+                    st.skill_active_remaining = None;
+                    let max_cd = pl.cooldown_max.unwrap_or(13.0).max(0.001);
+                    let rem = pl.cooldown_remaining.unwrap_or(0.0);
+                    st.skill_cooldown_remaining = (rem / max_cd).clamp(0.0, 1.0);
+                } else {
+                    st.skill_active_remaining = None;
+                    st.skill_cooldown_remaining = 0.0;
+                }
+            }
+        }
+        if let Some(lh) = loadout {
+            if let Some(clip) = lh.ammo_in_clip {
+                st.ammo_in_clip = clip.max(0);
+            }
+            if let Some(cap) = lh.ammo_clip_size {
+                st.ammo_clip_size = cap.max(1);
+            }
+            st.weapon_title = Some(lh.title.clone());
+            st.weapon_rarity_color = Some(lh.rarity_color);
+        }
+        st
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ Bl2HudDriver
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BarTarget {
+    Frame(u32),
+    Label(&'static str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedDown {
+    injured: bool,
+    bleed_frame: u32,
+    title: Option<String>,
+    tip: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct AppliedHudCache {
+    character_frame: Option<u32>,
+    skill_icon_path: Option<String>,
+    health_frame: Option<u32>,
+    health_text: Option<String>,
+    shield_bar: Option<BarTarget>,
+    shield_text: Option<String>,
+    bullets_bar: Option<BarTarget>,
+    ammo_text: Option<String>,
+    weapon_outer: Option<u32>,
+    weapon_spread: Option<u32>,
+    weapon_ammo_icon: Option<u32>,
+    grenades_bar: Option<BarTarget>,
+    grenade_text: Option<String>,
+    xp_frame: Option<u32>,
+    level_text: Option<String>,
+    class_mod_text: Option<String>,
+    skill_emblem_active: Option<bool>,
+    skill_emblem_bar: Option<u32>,
+    skill_cooldown_frame: Option<u32>,
+    down: Option<AppliedDown>,
+    second_wind_count: u32,
+    mission_tracker: Option<Option<MissionTrackerState>>,
+    use_prompt: Option<Option<UsePromptState>>,
+    hit_count: Option<u32>,
+    level_up_count: Option<u32>,
+    show_minimap: Option<bool>,
+}
+
+/// Stateful diff-pushing driver for Borderlands 2's real `UI_HUD.HUD` Scaleform movie running inside
+/// [`RuffleMoviePlayer`].
+///
+/// Only invokes AVM1 bridge operations when quantized clip frames or formatted strings actually change,
+/// keeping per-frame overhead near zero at 60 FPS.
+pub struct Bl2HudDriver {
+    movie: MovieHandle,
+    booted: bool,
+    layout_3d_applied: bool,
+    apply_3d_turn: bool,
+    post_boot_seconds: f32,
+    p1_keys: BTreeSet<String>,
+    last: AppliedHudCache,
+    avm_calls_total: u64,
+}
+
+impl Bl2HudDriver {
+    /// Creates a new driver bound to a loaded `UI_HUD/HUD.swf` [`MovieHandle`].
+    pub fn new(movie: MovieHandle) -> Self {
+        Self {
+            movie,
+            booted: false,
+            layout_3d_applied: false,
+            apply_3d_turn: true,
+            post_boot_seconds: 0.0,
+            p1_keys: BTreeSet::new(),
+            last: AppliedHudCache::default(),
+            avm_calls_total: 0,
+        }
+    }
+
+    /// Underlying [`MovieHandle`] owned/driven by this HUD driver.
+    pub fn movie(&self) -> MovieHandle {
+        self.movie
+    }
+
+    /// True once `_framesloaded >= _totalframes`, `_root` has entered `"16_9"`, and `p1._name == "p1"`.
+    pub fn is_booted(&self) -> bool {
+        self.booted
+    }
+
+    /// True once the Scaleform 3D cluster-turn 2D approximation (`hud3d.js`) has been applied to `p1`.
+    pub fn is_3d_turn_applied(&self) -> bool {
+        self.layout_3d_applied
+    }
+
+    /// Enables or disables the 2D 3D-cluster-turn approximation (`true` by default).
+    pub fn set_apply_3d_turn(&mut self, enabled: bool) {
+        self.apply_3d_turn = enabled;
+    }
+
+    /// Cumulative count of AVM1 bridge calls issued by this driver (for diagnostics and diff-skip tests).
+    pub fn avm_calls_total(&self) -> u64 {
+        self.avm_calls_total
+    }
+
+    /// Advances the HUD movie by `delta_seconds`, completes the boot sequence if needed, and diff-pushes
+    /// `state` into `p1.*` clips. Returns `Ok(true)` once booted and synced, `Ok(false)` while still
+    /// waiting for movie boot.
+    pub fn tick(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        state: &Bl2HudState,
+        delta_seconds: f32,
+    ) -> Result<bool, MovieError> {
+        let _ = player.advance(self.movie, delta_seconds)?;
+        if !self.booted {
+            self.try_boot(player)?;
+        }
+        if !self.booted {
+            return Ok(false);
+        }
+        self.sync_state(player, state)?;
+        if delta_seconds.is_finite() && delta_seconds > 0.0 {
+            self.post_boot_seconds += delta_seconds;
+        }
+        if self.apply_3d_turn
+            && !self.layout_3d_applied
+            && self.post_boot_seconds >= HUD_3D_SETTLE_SECONDS
+        {
+            self.apply_hud_3d_turn(player)?;
+        }
+        Ok(true)
+    }
+
+    /// Runs the boot check (`_framesloaded >= _totalframes`, jump root to `"none"` then `"16_9"`, wait
+    /// for `p1._name == "p1"`, hide `bossModule` and unused coop/modal clips).
+    pub fn try_boot(&mut self, player: &mut RuffleMoviePlayer) -> Result<bool, MovieError> {
+        if self.booted {
+            return Ok(true);
+        }
+        let total = self.get_number(player, "_totalframes")?;
+        let loaded = self.get_number(player, "_framesloaded")?;
+        if total <= 0.0 || loaded < total {
+            return Ok(false);
+        }
+        let p1_name = self.get_string(player, "p1._name")?;
+        if p1_name.as_deref() != Some("p1") {
+            self.goto_and_stop_label(player, None, "none")?;
+            self.goto_and_stop_label(player, None, "16_9")?;
+            let p1_after = self.get_string(player, "p1._name")?;
+            if p1_after.as_deref() != Some("p1") {
+                return Ok(false);
+            }
+        }
+
+        // Cache direct child names of `p1` so we only touch clips that actually exist in the movie.
+        let keys = player.list_keys(self.movie, "p1")?;
+        self.avm_calls_total += 1;
+        self.p1_keys = keys.into_iter().collect();
+
+        for clip in BOOT_HIDDEN_CLIPS {
+            if self.p1_keys.contains(*clip) {
+                self.set_bool(player, &format!("p1.{clip}._visible"), false)?;
+            }
+        }
+        self.booted = true;
+        Ok(true)
+    }
+
+    /// Diff-pushes `state` into the booted `UI_HUD.HUD` movie (`p1.*`). No-op until [`is_booted`] is true.
+    pub fn sync_state(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        state: &Bl2HudState,
+    ) -> Result<(), MovieError> {
+        if !self.booted {
+            return Ok(());
+        }
+
+        // 1. Character frame MUST come first so `p1.character.cooldown` exists on Maya's frame 6.
+        let char_frame = state.character_frame.max(1);
+        if self.last.character_frame != Some(char_frame) {
+            self.goto_and_stop_frame(player, Some("p1.character"), char_frame)?;
+            self.last.character_frame = Some(char_frame);
+            // Changing character frame recreates `p1.character.cooldown`, so invalidate icon & cooldown cache.
+            self.last.skill_icon_path = None;
+            self.last.skill_cooldown_frame = None;
+        }
+
+        // 2. Class action-skill icon (`UI_HUD_AAIcons/AA-Siren.swf`).
+        if let Some(ref icon_path) = state.skill_icon_path {
+            if self.last.skill_icon_path.as_deref() != Some(icon_path.as_str()) {
+                self.invoke_raw(
+                    player,
+                    "p1.character.cooldown.icon.placeholderTexture.loadMovie",
+                    &[AsValue::String(icon_path.clone())],
+                )?;
+                self.last.skill_icon_path = Some(icon_path.clone());
+            }
+        }
+
+        // 3. Health bar & rounded integer text (`HUD_PARITY.md`).
+        let hp_fill = if state.max_health.is_finite() && state.max_health > 0.0 {
+            state.health / state.max_health
+        } else {
+            0.0
+        };
+        let hp_frame = bar_frame_down(hp_fill);
+        if self.last.health_frame != Some(hp_frame) {
+            self.goto_and_stop_frame(player, Some("p1.health"), hp_frame)?;
+            self.last.health_frame = Some(hp_frame);
+        }
+        let hp_text = format_rounded_pool(state.health);
+        if self.last.health_text.as_deref() != Some(hp_text.as_str()) {
+            self.set_text_field(player, "p1.health.health_disp", &hp_text)?;
+            self.last.health_text = Some(hp_text);
+        }
+
+        // 4. Shield bar & rounded integer text (`"none"` when no shield equipped).
+        let (sh_target, sh_text) = match (state.shield, state.max_shield) {
+            (Some(sh), Some(max_sh)) if max_sh.is_finite() && max_sh > 0.0 => (
+                BarTarget::Frame(bar_frame_down(sh / max_sh)),
+                Some(format_rounded_pool(sh)),
+            ),
+            _ => (BarTarget::Label("none"), None),
+        };
+        if self.last.shield_bar.as_ref() != Some(&sh_target) {
+            self.apply_bar_target(player, "p1.shield", &sh_target)?;
+            self.last.shield_bar = Some(sh_target);
+        }
+        if let Some(text) = sh_text {
+            if self.last.shield_text.as_deref() != Some(text.as_str()) {
+                self.set_text_field(player, "p1.shield.shield_disp", &text)?;
+                self.last.shield_text = Some(text);
+            }
+        }
+
+        // 5. Weapon ammo bar, text (`<mag>&#160;/&#160;<reserve>`), ammo icon, and crosshairs.
+        let bullets_target = if !state.weapon_out {
+            BarTarget::Label("noWeapon")
+        } else {
+            let fill = if state.ammo_clip_size > 0 {
+                state.ammo_in_clip.max(0) as f32 / state.ammo_clip_size as f32
+            } else {
+                0.0
+            };
+            BarTarget::Frame(bar_frame_down(fill))
+        };
+        if self.last.bullets_bar.as_ref() != Some(&bullets_target) {
+            self.apply_bar_target(player, "p1.bullets", &bullets_target)?;
+            self.last.bullets_bar = Some(bullets_target);
+        }
+        if state.weapon_out {
+            let ammo_text = match state.ammo_reserve {
+                Some(res) => format_ratio_nbsp(state.ammo_in_clip.max(0), res.max(0)),
+                None => format!("{}", state.ammo_in_clip.max(0)),
+            };
+            if self.last.ammo_text.as_deref() != Some(ammo_text.as_str()) {
+                self.set_text_field(player, "p1.bullets.bullet_c", &ammo_text)?;
+                self.last.ammo_text = Some(ammo_text);
+            }
+            let wf = weapon_hud_frames(state.weapon_family);
+            if self.last.weapon_outer != Some(wf.outer_frame) {
+                self.goto_and_stop_frame(player, Some("p1.crosshairs.outer"), wf.outer_frame)?;
+                self.last.weapon_outer = Some(wf.outer_frame);
+                // Switching crosshair outer frame resets the inner `weapon` clip; force spread re-push.
+                self.last.weapon_spread = None;
+            }
+            let spread = crosshair_spread_frame(wf.spread_frame, state.crosshair_bloom);
+            if self.last.weapon_spread != Some(spread) {
+                self.goto_and_stop_frame(player, Some("p1.crosshairs.outer.weapon"), spread)?;
+                self.last.weapon_spread = Some(spread);
+            }
+            if self.last.weapon_ammo_icon != Some(wf.ammo_icon_frame) {
+                self.goto_and_stop_frame(player, Some("p1.bullets.bullet_icon"), wf.ammo_icon_frame)?;
+                self.last.weapon_ammo_icon = Some(wf.ammo_icon_frame);
+            }
+        }
+
+        // 6. Grenades bar & text (`"none"` when max == 0).
+        let (gr_target, gr_text) = if state.grenades_max == 0 {
+            (BarTarget::Label("none"), None)
+        } else {
+            let fill = (state.grenades.min(state.grenades_max) as f32) / (state.grenades_max as f32);
+            (
+                BarTarget::Frame(bar_frame_down(fill)),
+                Some(format_ratio_nbsp(
+                    state.grenades as i32,
+                    state.grenades_max as i32,
+                )),
+            )
+        };
+        if self.last.grenades_bar.as_ref() != Some(&gr_target) {
+            self.apply_bar_target(player, "p1.grenades", &gr_target)?;
+            self.last.grenades_bar = Some(gr_target);
+        }
+        if let Some(text) = gr_text {
+            if self.last.grenade_text.as_deref() != Some(text.as_str()) {
+                self.set_text_field(player, "p1.grenades.grenadesDisp", &text)?;
+                self.last.grenade_text = Some(text);
+            }
+        }
+
+        // 7. XP bar, zero-padded level, and class-mod title.
+        let xpf = xp_frame(state.xp_fraction);
+        if self.last.xp_frame != Some(xpf) {
+            self.goto_and_stop_frame(player, Some("p1.xpbar"), xpf)?;
+            self.last.xp_frame = Some(xpf);
+        }
+        let lvl_text = format_level_text(state.level);
+        if self.last.level_text.as_deref() != Some(lvl_text.as_str()) {
+            self.set_text_field(player, "p1.levelClassMod.level", &lvl_text)?;
+            self.last.level_text = Some(lvl_text);
+        }
+        if self.last.class_mod_text.as_deref() != Some(state.class_mod_text.as_str()) {
+            self.set_text_field(player, "p1.levelClassMod.comm", &state.class_mod_text)?;
+            self.last.class_mod_text = Some(state.class_mod_text.clone());
+        }
+
+        // 8. Maya Action Skill / Phaselock (`ACTION_SKILL_HUD.md`).
+        match state.skill_active_remaining {
+            None => {
+                if self.last.skill_emblem_active != Some(false) {
+                    self.goto_and_stop_label(player, Some("p1.activeAbility"), "none")?;
+                    self.last.skill_emblem_active = Some(false);
+                    self.last.skill_emblem_bar = None;
+                }
+            }
+            Some(rem) => {
+                if self.last.skill_emblem_active != Some(true) {
+                    self.goto_and_stop_label(player, Some("p1.activeAbility"), "siren_action")?;
+                    self.last.skill_emblem_active = Some(true);
+                    self.last.skill_emblem_bar = None;
+                }
+                let bar_f = action_skill_active_bar_frame(rem);
+                if self.last.skill_emblem_bar != Some(bar_f) {
+                    self.goto_and_stop_frame(player, Some("p1.activeAbility.bar"), bar_f)?;
+                    self.last.skill_emblem_bar = Some(bar_f);
+                }
+            }
+        }
+        let eff_cooldown = if state.skill_active_remaining.is_some() {
+            1.0
+        } else {
+            state.skill_cooldown_remaining
+        };
+        let cd_frame = action_skill_cooldown_frame(eff_cooldown);
+        if self.last.skill_cooldown_frame != Some(cd_frame) {
+            self.goto_and_stop_frame(player, Some("p1.character.cooldown"), cd_frame)?;
+            self.last.skill_cooldown_frame = Some(cd_frame);
+        }
+
+        // 9. Fight For Your Life (`p1.dying1`) & Second Wind (`p1.secondwind`).
+        let is_injured = matches!(state.down_phase, DownPhase::Downed | DownPhase::BleedingOut);
+        let desired_down = AppliedDown {
+            injured: is_injured,
+            bleed_frame: if is_injured {
+                bar_frame_down(state.bleedout_remaining)
+            } else {
+                1
+            },
+            title: state.injured_title.clone(),
+            tip: state.injured_tip.clone(),
+        };
+        if self.last.down.as_ref() != Some(&desired_down) {
+            if !desired_down.injured {
+                self.goto_and_stop_label(player, Some("p1.dying1"), "off")?;
+            } else {
+                let was_injured = self.last.down.as_ref().is_some_and(|d| d.injured);
+                if !was_injured {
+                    self.goto_and_stop_label(player, Some("p1.dying1"), "fight")?;
+                }
+                self.goto_and_stop_frame(player, Some("p1.dying1.bleedout"), desired_down.bleed_frame)?;
+                if let Some(ref title) = desired_down.title {
+                    self.set_text_field(player, "p1.dying1.fight", title)?;
+                }
+                if let Some(ref tip) = desired_down.tip {
+                    self.set_text_field(player, "p1.dying1.suicide", tip)?;
+                }
+            }
+            self.last.down = Some(desired_down);
+        }
+        if state.second_wind_count > self.last.second_wind_count {
+            if let Some(ref text) = state.second_wind_text {
+                self.set_text_field(player, "p1.secondwind.inner.text1", text)?;
+                self.set_text_field(player, "p1.secondwind.inner.text2", text)?;
+            }
+            self.goto_and_play_label(player, Some("p1.secondwind"), "go")?;
+            self.last.second_wind_count = state.second_wind_count;
+        }
+
+        // 10. Mission tracker (`p1.MissionNotifications.Module1..6`).
+        if self.last.mission_tracker.as_ref() != Some(&state.mission_tracker) {
+            self.apply_mission_tracker(player, state.mission_tracker.as_ref())?;
+            self.last.mission_tracker = Some(state.mission_tracker.clone());
+        }
+
+        // 11. Interaction / use prompt (`p1.tools` + bound `desc` variable).
+        if self.last.use_prompt.as_ref() != Some(&state.use_prompt) {
+            match state.use_prompt.as_ref() {
+                None => {
+                    self.goto_and_stop_label(player, Some("p1.tools"), "none")?;
+                }
+                Some(prompt) if prompt.frame.trim().is_empty() => {
+                    self.goto_and_stop_label(player, Some("p1.tools"), "none")?;
+                }
+                Some(prompt) => {
+                    self.goto_and_stop_label(player, Some("p1.tools"), &prompt.frame)?;
+                    self.set_string(player, "p1.tools.desc", &prompt.text)?;
+                }
+            }
+            self.last.use_prompt = Some(state.use_prompt.clone());
+        }
+
+        // 12. Damage-direction arrows & level-up banner (first state establishes baseline).
+        match self.last.hit_count {
+            None => {
+                self.last.hit_count = Some(state.hit_count);
+            }
+            Some(prev) if state.hit_count > prev => {
+                if let Some(side) = state.hit_side
+                    && matches!(side, 'u' | 'r' | 'd' | 'l')
+                {
+                    let arrow = format!("p1.dmg_{side}");
+                    self.goto_and_stop_label(player, Some(&format!("{arrow}.inner")), "Health")?;
+                    self.goto_and_play_frame(player, Some(&arrow), 2)?;
+                }
+                self.last.hit_count = Some(state.hit_count);
+            }
+            _ => {}
+        }
+        match self.last.level_up_count {
+            None => {
+                self.last.level_up_count = Some(state.level_up_count);
+            }
+            Some(prev) if state.level_up_count > prev => {
+                self.goto_and_stop_label(player, Some("p1.levelup"), "stop")?;
+                self.goto_and_play_label(player, Some("p1.levelup"), "go")?;
+                self.last.level_up_count = Some(state.level_up_count);
+            }
+            _ => {}
+        }
+
+        // 13. Minimap visibility toggle (hide until a tactical map movie is wired).
+        if self.last.show_minimap != Some(state.show_minimap) && self.p1_keys.contains("minimapEcho")
+        {
+            self.set_bool(player, "p1.minimapEcho._visible", state.show_minimap)?;
+            self.last.show_minimap = Some(state.show_minimap);
+        }
+
+        Ok(())
+    }
+
+    /// Applies the Scaleform 3D cluster-turn 2D stand-in (`tools/hud_overlay/hud3d.js`, **UNVERIFIED**)
+    /// once after `p1` and `p1.character` have settled.
+    pub fn apply_hud_3d_turn(&mut self, player: &mut RuffleMoviePlayer) -> Result<Vec<String>, MovieError> {
+        if !self.booted || self.layout_3d_applied {
+            return Ok(Vec::new());
+        }
+        let px = self.get_number(player, "p1._x")?;
+        let py = self.get_number(player, "p1._y")?;
+        if !px.is_finite() || !py.is_finite() {
+            return Ok(Vec::new());
+        }
+        let p1x = HUD_STAGE_CX + (px - HUD_STAGE_CX) * HUD_3D_SCALE;
+        let p1y = HUD_STAGE_CY + (py - HUD_STAGE_CY) * HUD_3D_SCALE;
+
+        let mut turned = Vec::new();
+        let keys: Vec<String> = self.p1_keys.iter().cloned().collect();
+        for name in keys {
+            // Skip `minimapEcho` because its getBounds includes parked library template icons far to
+            // the right (`tools/hud_overlay/minimap.js:184`).
+            if name == "minimapEcho" {
+                continue;
+            }
+            let clip = format!("p1.{name}");
+            let angle = self.get_number(player, &format!("{clip}._yrotation"))?;
+            if !angle.is_finite() || angle == 0.0 {
+                continue;
+            }
+            let rot = self.get_number(player, &format!("{clip}._rotation"))?;
+            if rot.is_finite() && rot != 0.0 {
+                continue;
+            }
+            let Some(bounds) = player.get_bounds(self.movie, &clip)? else {
+                continue;
+            };
+            self.avm_calls_total += 1;
+            let x = self.get_number(player, &format!("{clip}._x"))?;
+            let y = self.get_number(player, &format!("{clip}._y"))?;
+            let xs = self.get_number(player, &format!("{clip}._xscale"))? / 100.0;
+            let ys = self.get_number(player, &format!("{clip}._yscale"))? / 100.0;
+            if ![x, y, xs, ys].into_iter().all(f64::is_finite) {
+                continue;
+            }
+
+            let proj = project_turned_clip(
+                angle,
+                px + x,
+                py + y,
+                xs * bounds.x_min,
+                xs * bounds.x_max,
+            );
+            self.set_number(player, &format!("{clip}._x"), (proj.x0 - p1x) / HUD_3D_SCALE)?;
+            self.set_number(player, &format!("{clip}._y"), (proj.y0 - p1y) / HUD_3D_SCALE)?;
+            self.set_number(
+                player,
+                &format!("{clip}._xscale"),
+                100.0 * xs * proj.sx / HUD_3D_SCALE,
+            )?;
+            self.set_number(
+                player,
+                &format!("{clip}._yscale"),
+                100.0 * ys * proj.sy / HUD_3D_SCALE,
+            )?;
+            turned.push(name);
+        }
+
+        self.set_number(player, "p1._x", p1x)?;
+        self.set_number(player, "p1._y", p1y)?;
+        self.set_number(player, "p1._xscale", 100.0 * HUD_3D_SCALE)?;
+        self.set_number(player, "p1._yscale", 100.0 * HUD_3D_SCALE)?;
+        self.layout_3d_applied = true;
+        Ok(turned)
+    }
+
+    // -------------------------------------------------------------------------------------------- internal AVM1 helpers
+
+    fn apply_mission_tracker(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        tracker: Option<&MissionTrackerState>,
+    ) -> Result<(), MovieError> {
+        let mut rows: Vec<(&'static str, Option<&str>)> = Vec::new();
+        if let Some(t) = tracker
+            && !t.mission.is_empty()
+        {
+            rows.push(("MissionName", Some(t.mission.as_str())));
+            if t.turn_in {
+                rows.push(("TurnIn", t.turn_in_label.as_deref()));
+            } else {
+                for line in &t.lines {
+                    let frame = if line.complete {
+                        "Complete"
+                    } else if line.optional {
+                        "Optional"
+                    } else {
+                        "NotComplete"
+                    };
+                    rows.push((frame, Some(line.text.as_str())));
+                }
+            }
+        }
+        for k in 1..=TRACKER_MODULE_COUNT {
+            let module = format!("p1.MissionNotifications.Module{k}");
+            match rows.get(k - 1) {
+                None => {
+                    self.goto_and_stop_label(player, Some(&module), "Off")?;
+                }
+                Some(&(inner_label, text)) => {
+                    self.goto_and_stop_label(player, Some(&module), "NoMovement")?;
+                    self.goto_and_stop_label(player, Some(&format!("{module}.inner")), inner_label)?;
+                    if let Some(txt) = text {
+                        self.set_text_field(player, &format!("{module}.inner.text"), txt)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_bar_target(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip: &str,
+        target: &BarTarget,
+    ) -> Result<(), MovieError> {
+        match target {
+            BarTarget::Frame(f) => self.goto_and_stop_frame(player, Some(clip), *f),
+            BarTarget::Label(label) => self.goto_and_stop_label(player, Some(clip), label),
+        }
+    }
+
+    fn set_text_field(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        field_path: &str,
+        text: &str,
+    ) -> Result<(), MovieError> {
+        if needs_html_text(text) {
+            let encoded = encode_html_text(text);
+            self.set_string(player, &format!("{field_path}.htmlText"), &encoded)
+        } else {
+            self.set_string(player, &format!("{field_path}.text"), text)
+        }
+    }
+
+    fn goto_and_stop_frame(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip: Option<&str>,
+        frame: u32,
+    ) -> Result<(), MovieError> {
+        let method = match clip {
+            Some(c) => format!("{c}.gotoAndStop"),
+            None => "gotoAndStop".to_string(),
+        };
+        self.invoke_raw(player, &method, &[AsValue::Number(f64::from(frame))])
+    }
+
+    fn goto_and_stop_label(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip: Option<&str>,
+        label: &str,
+    ) -> Result<(), MovieError> {
+        let method = match clip {
+            Some(c) => format!("{c}.gotoAndStop"),
+            None => "gotoAndStop".to_string(),
+        };
+        self.invoke_raw(player, &method, &[AsValue::String(label.to_string())])
+    }
+
+    fn goto_and_play_frame(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip: Option<&str>,
+        frame: u32,
+    ) -> Result<(), MovieError> {
+        let method = match clip {
+            Some(c) => format!("{c}.gotoAndPlay"),
+            None => "gotoAndPlay".to_string(),
+        };
+        self.invoke_raw(player, &method, &[AsValue::Number(f64::from(frame))])
+    }
+
+    fn goto_and_play_label(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip: Option<&str>,
+        label: &str,
+    ) -> Result<(), MovieError> {
+        let method = match clip {
+            Some(c) => format!("{c}.gotoAndPlay"),
+            None => "gotoAndPlay".to_string(),
+        };
+        self.invoke_raw(player, &method, &[AsValue::String(label.to_string())])
+    }
+
+    fn invoke_raw(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        method: &str,
+        args: &[AsValue],
+    ) -> Result<(), MovieError> {
+        let _ = player.invoke(self.movie, method, args)?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_string(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: &str,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::String(value.to_string()))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_bool(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: bool,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::Bool(value))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_number(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: f64,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::Number(value))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn get_number(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+    ) -> Result<f64, MovieError> {
+        let val = player.get_variable(self.movie, path)?;
+        self.avm_calls_total += 1;
+        Ok(match val {
+            AsValue::Number(n) => n,
+            _ => f64::NAN,
+        })
+    }
+
+    fn get_string(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+    ) -> Result<Option<String>, MovieError> {
+        let val = player.get_variable(self.movie, path)?;
+        self.avm_calls_total += 1;
+        Ok(match val {
+            AsValue::String(s) => Some(s),
+            _ => None,
+        })
+    }
+}
