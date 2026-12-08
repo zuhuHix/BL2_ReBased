@@ -611,3 +611,184 @@ fn right_click_drag_enables_ungrabbed_look_and_clears_on_release_or_focus_loss()
     scripted.mouse_motion(10.0, 0.0);
     assert_eq!(scripted.take().yaw, 0);
 }
+
+#[test]
+fn play_fov_defaults_to_90_deg_clamps_bounds_and_preserves_70_deg_viewmodel_fov() {
+    assert_eq!(DEFAULT_FOV_DEG, 70.0);
+    assert_eq!(PLAY_DEFAULT_FOV_DEG, 90.0);
+    assert_eq!(MIN_FOV_DEG, 60.0);
+    assert_eq!(MAX_FOV_DEG, 120.0);
+
+    // 90 deg horizontal at 16:9 -> 2 atan(tan(45 deg) * 0.5625) = 58.715507... deg (~58.72 deg).
+    let v90 = vertical_fov_deg_for(PLAY_DEFAULT_FOV_DEG);
+    assert!((v90 - 58.715_507).abs() < 1e-4, "expected ~58.72 deg vertical for 90 deg horiz, got {v90}");
+    assert!((vertical_fov_deg_for(DEFAULT_FOV_DEG) - vertical_fov_deg()).abs() < 1e-12);
+
+    // Out-of-range finite FOVs clamp cleanly to MIN_FOV_DEG..=MAX_FOV_DEG; non-finite falls back to PLAY_DEFAULT_FOV_DEG.
+    assert!((vertical_fov_deg_for(10.0) - vertical_fov_deg_for(MIN_FOV_DEG)).abs() < 1e-12);
+    assert!((vertical_fov_deg_for(175.0) - vertical_fov_deg_for(MAX_FOV_DEG)).abs() < 1e-12);
+    assert!((vertical_fov_deg_for(f64::NAN) - v90).abs() < 1e-12);
+    assert!((vertical_fov_deg_for(f64::INFINITY) - v90).abs() < 1e-12);
+
+    // 90 deg world projection projects an off-axis world point closer to screen center than 70 deg viewmodel projection.
+    let view = ViewPose { eye: [0.0; 3], rotation: Rotator::default(), fly: false };
+    let vp_70 = view_projection_near(&view, 1280, 720, NEAR).unwrap();
+    let vp_90 = view_projection_fov(&view, 1280, 720, NEAR, PLAY_DEFAULT_FOV_DEG).unwrap();
+    let p_70 = vp_70.apply([500.0, 200.0, 0.0, 1.0]);
+    let p_90 = vp_90.apply([500.0, 200.0, 0.0, 1.0]);
+    let ndc_x_70 = (p_70[0] / p_70[3]).abs();
+    let ndc_x_90 = (p_90[0] / p_90[3]).abs();
+    assert!(
+        ndc_x_90 < ndc_x_70,
+        "90 deg world FOV must be wider than 70 deg viewmodel FOV: ndc_x_90={ndc_x_90} vs ndc_x_70={ndc_x_70}"
+    );
+    assert!(view_projection_fov(&view, 0, 720, NEAR, 90.0).is_none());
+    assert!(view_projection_fov(&view, 1280, 720, NEAR, f64::NAN).is_none());
+}
+
+fn phaselock_test_loadout() -> PlayLoadout {
+    let mut ws = crate::weapon::WeaponStats::new(25.0, 0.1, Some(1.0), Some(4000.0));
+    ws.clip_size = Some(12);
+    ws.initial_clip = Some(12);
+    ws.reload_time = Some(1.2);
+    PlayLoadout::new(vec![LoadoutSlot::new(
+        "Test Pistol",
+        "Vladof",
+        WeaponFamily::Pistol,
+        "Rare",
+        8,
+        ws,
+        crate::loadout::GestaltParts::default(),
+    )])
+}
+
+fn synthetic_pawn_snapshot(path: &str, class: &str, role: PawnRole, loc: [f32; 3]) -> WorldPawnSnapshot {
+    WorldPawnSnapshot::from_actor(crate::world::PawnActor {
+        path: path.to_string(),
+        class: class.to_string(),
+        archetype: None,
+        location: loc,
+        rotation: Rotator::default(),
+    })
+    .with_role(role)
+    .with_pose_state(PawnPoseState::Alive)
+}
+
+#[test]
+fn play_world_phaselock_refuses_empty_air_and_friendly_npcs_with_whiff_lockout_and_miss_cue() {
+    let facing_x = || Mover::spawn(MovementParams::maya(), [0.0, 0.0, 90.0], Rotator::default());
+
+    // 1. Empty world / thin air: F -> NoTarget, no orb, no 13 s cooldown, WorldAudioCue::PhaselockMiss emitted once.
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), facing_x(), None, Rc::clone(&stats)).with_loadout(phaselock_test_loadout());
+    let snap = sim
+        .step(&[HostCommand::PlayActions(PlayActions::new(false, false, true))], FRAME_60)
+        .unwrap();
+    assert!(snap.phaselock_orb.is_none(), "empty world must never spawn a fake mid-air Phaselock orb");
+    assert_eq!(stats.borrow().phaselock_casts, 0);
+    assert_ne!(snap.arms_action, Some(ArmsAction::PhaselockCast));
+    assert!(
+        snap.world_audio_cues.contains(&WorldAudioCue::PhaselockMiss),
+        "empty-world Phaselock miss must emit WorldAudioCue::PhaselockMiss"
+    );
+    let lh = snap.loadout_hud.as_ref().expect("loadout_hud");
+    assert_eq!(lh.phaselock.state_name.as_deref(), Some("NoTarget"));
+    assert!(!lh.phaselock.on_cooldown && lh.phaselock.cooldown_remaining.is_none());
+    assert_eq!(snap.interact_prompt.as_deref(), Some("[F] Phaselock: NO TARGET"));
+
+    // Immediate repeat F inside 0.5 s whiff lockout must NOT spam WorldAudioCue::PhaselockMiss.
+    let spam = sim
+        .step(&[HostCommand::PlayActions(PlayActions::new(false, false, true))], FRAME_60)
+        .unwrap();
+    assert!(
+        !spam.world_audio_cues.contains(&WorldAudioCue::PhaselockMiss),
+        "whiff lockout must suppress repeat PhaselockMiss audio spam"
+    );
+
+    // 2. Friendly NPC directly in crosshair: strictly refused (NoTarget, no orb, no 13 s cooldown).
+    let npc = synthetic_pawn_snapshot(
+        "Sanctuary_P.TheWorld.PersistentLevel.Marcus_0",
+        "WillowGame.WillowPawn",
+        PawnRole::Pawn,
+        [500.0, 0.0, 90.0],
+    );
+    let stats_npc = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim_npc = PlayWorld::new(world(), facing_x(), None, Rc::clone(&stats_npc))
+        .with_loadout(phaselock_test_loadout())
+        .with_pawn_snapshots(vec![npc]);
+    let snap_npc = sim_npc
+        .step(&[HostCommand::PlayActions(PlayActions::new(false, false, true))], FRAME_60)
+        .unwrap();
+    assert!(snap_npc.phaselock_orb.is_none(), "friendly NPC must never be phaselocked");
+    assert_eq!(stats_npc.borrow().phaselock_casts, 0);
+    assert!(snap_npc.world_audio_cues.contains(&WorldAudioCue::PhaselockMiss));
+    assert!(!snap_npc.loadout_hud.as_ref().unwrap().phaselock.on_cooldown);
+}
+
+#[test]
+fn play_world_phaselock_locks_clear_los_enemy_and_blocks_enemy_behind_solid_wall() {
+    let facing_x = || Mover::spawn(MovementParams::maya(), [0.0, 0.0, 90.0], Rotator::default());
+    let enemy_loc = [600.0, 60.0, 90.0]; // slightly off-center inside BL2's magnetism cone
+    let enemy = synthetic_pawn_snapshot(
+        "TestMap.TheWorld.PersistentLevel.BanditRaider_0",
+        "WillowGame.WillowAIPawn",
+        PawnRole::Enemy,
+        enemy_loc,
+    );
+
+    // 1. Clear LOS hostile enemy -> LockedEnemy, orb centered on lifted enemy, enemy lifted, cooldown armed after 5 s.
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), facing_x(), None, Rc::clone(&stats))
+        .with_loadout(phaselock_test_loadout())
+        .with_pawn_snapshots(vec![enemy.clone()]);
+    let snap = sim
+        .step(&[HostCommand::PlayActions(PlayActions::new(false, false, true))], FRAME_60)
+        .unwrap();
+    let orb = snap.phaselock_orb.expect("clear-LOS hostile enemy must spawn Phaselock orb");
+    assert!((orb.position[0] - enemy_loc[0]).abs() < 1e-3);
+    assert!((orb.position[1] - enemy_loc[1]).abs() < 1e-3);
+    assert!((orb.position[2] - (enemy_loc[2] + crate::loadout::PHASELOCK_LIFT_HEIGHT_UU)).abs() < 1e-3);
+    assert_eq!(stats.borrow().phaselock_casts, 1);
+    assert_eq!(snap.arms_action, Some(ArmsAction::PhaselockCast));
+    assert!(!snap.world_audio_cues.contains(&WorldAudioCue::PhaselockMiss));
+    let lifted_snap = snap
+        .pawn_snapshots
+        .as_ref()
+        .unwrap()
+        .first()
+        .expect("enemy snapshot");
+    assert!(
+        lifted_snap.actor.location[2] > enemy_loc[2] + 50.0,
+        "locked hostile enemy must be lifted: z={}",
+        lifted_snap.actor.location[2]
+    );
+
+    // Step past 5.0 s active duration -> orb clears and 13.0 s cooldown arms.
+    let mut last_snap = snap;
+    for _ in 0..320 {
+        last_snap = sim.step(&[], FRAME_60).unwrap();
+    }
+    assert!(last_snap.phaselock_orb.is_none());
+    let pl_hud = &last_snap.loadout_hud.as_ref().unwrap().phaselock;
+    assert!(pl_hud.on_cooldown && pl_hud.cooldown_remaining.is_some_and(|r| r > 10.0));
+
+    // 2. Hostile enemy behind a solid wall (wall at x = 300..340 blocking player at x = 0 from enemy at x = 600) -> NoTarget.
+    let walled_world = CollisionWorld::new(vec![
+        cuboid([-1000.0, -1000.0, -20.0], [2000.0, 1000.0, 0.0], 0),
+        cuboid([300.0, -400.0, 0.0], [340.0, 400.0, 400.0], 1),
+    ]);
+    let stats_blocked = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim_blocked = PlayWorld::new(walled_world, facing_x(), None, Rc::clone(&stats_blocked))
+        .with_loadout(phaselock_test_loadout())
+        .with_pawn_snapshots(vec![enemy]);
+    let snap_blocked = sim_blocked
+        .step(&[HostCommand::PlayActions(PlayActions::new(false, false, true))], FRAME_60)
+        .unwrap();
+    assert!(
+        snap_blocked.phaselock_orb.is_none(),
+        "hostile enemy behind solid wall must NOT be phaselocked"
+    );
+    assert_eq!(stats_blocked.borrow().phaselock_casts, 0);
+    assert!(snap_blocked.world_audio_cues.contains(&WorldAudioCue::PhaselockMiss));
+    assert!(!snap_blocked.loadout_hud.as_ref().unwrap().phaselock.on_cooldown);
+}

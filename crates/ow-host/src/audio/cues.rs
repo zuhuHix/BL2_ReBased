@@ -1049,6 +1049,7 @@ impl PlayAudioBridge {
                 WorldAudioCue::VendorSell => PlayAudioCue::VendorSell,
                 WorldAudioCue::VendorDenied => PlayAudioCue::VendorDenied,
                 WorldAudioCue::VendorClose => PlayAudioCue::VendorClose,
+                WorldAudioCue::PhaselockMiss => PlayAudioCue::PhaselockMiss,
             };
             self.dispatch_frame_cue(cue);
         }

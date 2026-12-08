@@ -664,11 +664,11 @@ fn weapon_feel_equip_dip_walk_bob_reload_and_non_finite_clamping() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// 4. PhaselockPlayState: target lock, free-orb fallback, duration, cooldown & refusal rules
+// 4. PhaselockPlayState: enemy-only target lock, magnetism cone, NoTarget whiff lockout & refusal rules
 // ---------------------------------------------------------------------------------------------------------------
 
 #[test]
-fn phaselock_locks_aimed_target_tracks_duration_and_cooldown_and_refuses_until_ready() {
+fn phaselock_locks_hostile_enemy_tracks_duration_and_cooldown_and_refuses_until_ready() {
     let mut pl = PhaselockPlayState::new();
     assert!(pl.is_ready());
     assert_eq!(pl.duration, PHASELOCK_DURATION_SECONDS);
@@ -679,28 +679,30 @@ fn phaselock_locks_aimed_target_tracks_duration_and_cooldown_and_refuses_until_r
     let eye = [0.0, 0.0, 70.0];
     let fwd = [1.0, 0.0, 0.0];
     let targets = [
-        PhaselockTargetCandidate::new([600.0, 0.0, 70.0], 42.0, false), // dead -> ignored
-        PhaselockTargetCandidate::new([900.0, 20.0, 70.0], 42.0, true), // aimed alive -> chosen
-        PhaselockTargetCandidate::new([400.0, 350.0, 70.0], 42.0, true), // outside cone -> ignored
-        PhaselockTargetCandidate::new([3000.0, 0.0, 70.0], 42.0, true), // beyond range -> ignored
+        PhaselockTargetCandidate::enemy([600.0, 0.0, 70.0], 42.0, false, true), // dead -> ignored
+        PhaselockTargetCandidate::friendly([500.0, 0.0, 70.0], 42.0, true),     // friendly NPC -> ignored
+        PhaselockTargetCandidate::enemy([900.0, 20.0, 70.0], 42.0, true, true), // aimed hostile alive -> chosen
+        PhaselockTargetCandidate::enemy([400.0, 350.0, 70.0], 42.0, true, true), // outside magnetism cone -> ignored
+        PhaselockTargetCandidate::enemy([3000.0, 0.0, 70.0], 42.0, true, true), // beyond range -> ignored
     ];
 
     let res = pl.try_cast(eye, fwd, Some([1500.0, 0.0, 70.0]), &targets);
     assert_eq!(
         res,
-        PhaselockCastResult::LockedTarget {
-            target_index: 1,
+        PhaselockCastResult::LockedEnemy {
+            target_index: 2,
             orb_position: [900.0, 20.0, 70.0 + PHASELOCK_LIFT_HEIGHT_UU],
         }
     );
     assert!(pl.is_active());
-    assert_eq!(pl.locked_target_index, Some(1));
+    assert_eq!(pl.locked_target_index, Some(2));
     assert_eq!(pl.orb_position, Some([900.0, 20.0, 70.0 + PHASELOCK_LIFT_HEIGHT_UU]));
     assert_eq!(pl.try_cast(eye, fwd, None, &targets), PhaselockCastResult::AlreadyActive);
 
     let hud_active = pl.to_hud_state();
     assert!(hud_active.lifted && !hud_active.on_cooldown);
-    assert_eq!(hud_active.active_target.as_deref(), Some("target#1"));
+    assert_eq!(hud_active.active_target.as_deref(), Some("target#2"));
+    assert_eq!(hud_active.state_name.as_deref(), Some("Active"));
 
     // Step 2.0 s into active duration -> still active with 3.0 s remaining.
     pl.step(2.0);
@@ -731,43 +733,83 @@ fn phaselock_locks_aimed_target_tracks_duration_and_cooldown_and_refuses_until_r
 }
 
 #[test]
-fn phaselock_free_orb_fallback_occlusion_cancel_and_invalid_input() {
+fn phaselock_empty_air_friendly_npc_blocked_los_and_whiff_lockout_never_spawn_orb_or_cooldown() {
     let mut pl = PhaselockPlayState::new();
     let eye = [0.0, 0.0, 70.0];
     let fwd = [1.0, 0.0, 0.0];
 
-    // Non-finite or zero forward direction refused without mutating state.
+    // 1. Non-finite or zero forward direction refused without mutating state.
     assert_eq!(pl.try_cast([f32::NAN, 0.0, 0.0], fwd, None, &[]), PhaselockCastResult::InvalidInput);
     assert_eq!(pl.try_cast(eye, [0.0, 0.0, 0.0], None, &[]), PhaselockCastResult::InvalidInput);
     assert!(pl.is_ready());
+    assert!(!pl.is_whiff_locked());
 
-    // Target behind a closer world wall is occluded -> falls back to free orb at aimed wall point.
-    let behind_wall = [PhaselockTargetCandidate::new([1000.0, 0.0, 70.0], 42.0, true)];
-    let res = pl.try_cast(eye, fwd, Some([500.0, 0.0, 70.0]), &behind_wall);
+    // 2. Empty world / thin air -> NoTarget, NO orb, NO 13 s cooldown, brief whiff lockout & NO TARGET feedback.
+    assert_eq!(pl.try_cast(eye, fwd, None, &[]), PhaselockCastResult::NoTarget);
+    assert!(!pl.is_active());
+    assert!(!pl.is_on_cooldown());
+    assert_eq!(pl.cooldown_remaining, 0.0);
+    assert_eq!(pl.orb_position, None);
+    assert_eq!(pl.locked_target_index, None);
+    assert!(pl.is_whiff_locked());
+    assert!(pl.is_showing_no_target());
+    assert_eq!(pl.hud_label(), "Phaselock NO TARGET");
+    let hud_miss = pl.to_hud_state();
+    assert_eq!(hud_miss.state_name.as_deref(), Some("NoTarget"));
+    assert!(!hud_miss.lifted && !hud_miss.on_cooldown);
+    assert_eq!(hud_miss.cooldown_remaining, None);
+
+    // Pressing F again immediately during the 0.5 s whiff lockout returns WhiffLockout (no spam).
+    assert!(matches!(
+        pl.try_cast(eye, fwd, None, &[]),
+        PhaselockCastResult::WhiffLockout { remaining } if remaining > 0.0 && remaining <= PHASELOCK_WHIFF_LOCKOUT_SECONDS
+    ));
+
+    // After 0.5 s whiff lockout expires, feedback is still visible until 1.0 s, and F can be attempted again.
+    pl.step(PHASELOCK_WHIFF_LOCKOUT_SECONDS);
+    assert!(!pl.is_whiff_locked());
+    assert!(pl.is_showing_no_target());
+    pl.step(PHASELOCK_NO_TARGET_FEEDBACK_SECONDS);
+    assert!(!pl.is_showing_no_target());
+    assert_eq!(pl.hud_label(), "Phaselock READY");
+
+    // 3. Friendly NPC directly in crosshair -> NoTarget, NO orb, NO 13 s cooldown.
+    let friendly = [PhaselockTargetCandidate::friendly([600.0, 0.0, 70.0], 42.0, true)];
+    assert_eq!(pl.try_cast(eye, fwd, None, &friendly), PhaselockCastResult::NoTarget);
+    assert_eq!(pl.orb_position, None);
+    assert_eq!(pl.cooldown_remaining, 0.0);
+    pl.step(PHASELOCK_NO_TARGET_FEEDBACK_SECONDS);
+
+    // 4. Hostile enemy behind a solid wall (line_of_sight = false OR closer world_hit_point) -> NoTarget.
+    let blocked_los = [PhaselockTargetCandidate::enemy([1000.0, 0.0, 70.0], 42.0, true, false)];
+    assert_eq!(pl.try_cast(eye, fwd, None, &blocked_los), PhaselockCastResult::NoTarget);
+    assert_eq!(pl.orb_position, None);
+    assert_eq!(pl.cooldown_remaining, 0.0);
+    pl.step(PHASELOCK_NO_TARGET_FEEDBACK_SECONDS);
+
+    let behind_wall = [PhaselockTargetCandidate::enemy([1000.0, 0.0, 70.0], 42.0, true, true)];
     assert_eq!(
-        res,
-        PhaselockCastResult::OrbAtPoint {
-            orb_position: [500.0 - 36.0, 0.0, 70.0 + PHASELOCK_FREE_ORB_LIFT_UU],
+        pl.try_cast(eye, fwd, Some([500.0, 0.0, 70.0]), &behind_wall),
+        PhaselockCastResult::NoTarget
+    );
+    assert_eq!(pl.orb_position, None);
+    assert_eq!(pl.cooldown_remaining, 0.0);
+    pl.step(PHASELOCK_NO_TARGET_FEEDBACK_SECONDS);
+
+    // 5. Off-crosshair hostile enemy inside BL2's magnetism cone locks, and cancel() starts cooldown immediately.
+    // At depth 1000 uu and 90 deg horiz FOV (tan(vfov/2) = 0.5625), rS ≈ 0.228 -> offset y = 100 uu gives s ≈ 0.178 <= rS.
+    let magnet_enemy = [PhaselockTargetCandidate::enemy([1000.0, 100.0, 70.0], 42.0, true, true)];
+    assert_eq!(
+        pl.try_cast(eye, fwd, None, &magnet_enemy),
+        PhaselockCastResult::LockedEnemy {
+            target_index: 0,
+            orb_position: [1000.0, 100.0, 70.0 + PHASELOCK_LIFT_HEIGHT_UU],
         }
     );
-    assert_eq!(pl.locked_target_index, None);
-    assert!(pl.orb_position.is_some());
-
-    // Early cancel clears orb and starts cooldown immediately.
     pl.cancel();
     assert!(!pl.is_active() && pl.is_on_cooldown());
     assert_eq!(pl.orb_position, None);
     assert!((pl.cooldown_remaining - PHASELOCK_COOLDOWN_SECONDS).abs() < 1e-4);
-
-    // After cooldown expires, casting into open sky (no world hit) places orb at max range.
-    pl.step(PHASELOCK_COOLDOWN_SECONDS);
-    let sky = pl.try_cast(eye, fwd, None, &[]);
-    assert_eq!(
-        sky,
-        PhaselockCastResult::OrbAtPoint {
-            orb_position: [PHASELOCK_RANGE_UU, 0.0, 70.0],
-        }
-    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -977,8 +977,14 @@ fn sync_snapshot_routes_per_weapon_fire_reload_and_equip_on_synthetic_pck() {
     assert_eq!(bridge.sync_snapshot(&sg_reload, 0.016), 1);
     assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Wep_Shotgun_Tediore_Reload_Throw"));
 
-    // Explicit PhaselockMiss cue trigger
+    // Explicit PhaselockMiss cue trigger + WorldAudioCue::PhaselockMiss snapshot routing
     assert!(bridge.trigger(PlayAudioCue::PhaselockMiss));
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_FX_Player_Phaselock_Miss"));
+
+    let mut pl_miss = blank_snapshot(6);
+    pl_miss.world_audio_cues.push(WorldAudioCue::PhaselockMiss);
+    assert_eq!(bridge.sync_snapshot(&pl_miss, 0.016), 1);
+    assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::PhaselockMiss]);
     assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_FX_Player_Phaselock_Miss"));
 
     let _ = fs::remove_dir_all(&dir);

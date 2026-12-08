@@ -46,7 +46,7 @@ use std::path::PathBuf;
 pub const USAGE: &str = "usage: ow-host --game <Borderlands 2 install folder> [--window | --frames N [--time-limit S]] [--no-vsync]\n       \
                          [--map NAME [--size WxH] [--screenshot PATH]]\n       \
                          ow-host --game <Borderlands 2 install folder> --walk\n       \
-                         ow-host --game <Borderlands 2 install folder> --map NAME --play [--play-script FILE] [--weapon FILE] [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-ui] [--no-world] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
+                         ow-host --game <Borderlands 2 install folder> --map NAME --play [--play-script FILE] [--weapon FILE] [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-ui] [--no-world] [--fov DEG] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
                          ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE] [--ui-swf FILE]... [--no-world]\n       \
                          ow-host --slice-gate [--cooked DIR | --game DIR] [--windowed [--size WxH] [--no-vsync]] [--past-errors] [--ui-swf FILE]...\n       \
                          ow-host --headless-probe";
@@ -106,6 +106,8 @@ pub enum Command {
         ui_swfs: Vec<PathBuf>,
         /// Explicitly disable Ruffle UI in windowed `--play`, falling back to `overlay.rs` (lane U4).
         no_ui: bool,
+        /// Horizontal world field of view in degrees at 16:9 (`60.0..=120.0`, default `90.0`; lane F2).
+        fov_deg: f64,
     },
     /// The script through the play simulation with no window.
     PlayHeadless {
@@ -157,6 +159,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     let mut world_pawns: Vec<PathBuf> = Vec::new();
     let mut ui_swfs: Vec<PathBuf> = Vec::new();
     let mut no_ui = false;
+    let mut fov_deg: Option<f64> = None;
     let mut slice_gate = false;
     let mut cooked: Option<PathBuf> = None;
     let mut windowed = false;
@@ -248,6 +251,28 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             }
             "--world-pawns" => world_pawns.push(PathBuf::from(it.next().ok_or("--world-pawns needs a folder")?)),
             "--ui-swf" => ui_swfs.push(PathBuf::from(it.next().ok_or("--ui-swf needs a file")?)),
+            "--fov" => {
+                let text = it.next().ok_or("--fov needs a horizontal FOV angle in degrees (60..=120)")?;
+                let parsed = text
+                    .to_str()
+                    .and_then(|t| t.parse::<f64>().ok())
+                    .filter(|v| {
+                        v.is_finite()
+                            && *v >= crate::play::MIN_FOV_DEG
+                            && *v <= crate::play::MAX_FOV_DEG
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "--fov needs a finite number in {}..={}, not {}",
+                            crate::play::MIN_FOV_DEG,
+                            crate::play::MAX_FOV_DEG,
+                            text.to_string_lossy()
+                        )
+                    })?;
+                if fov_deg.replace(parsed).is_some() {
+                    return Err("--fov given twice".into());
+                }
+            }
             "--cooked" => {
                 let path = it.next().ok_or("--cooked needs a folder")?;
                 if cooked.replace(PathBuf::from(path)).is_some() {
@@ -288,6 +313,9 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     if no_ui && !ui_swfs.is_empty() {
         return Err("--no-ui and --ui-swf exclude each other".into());
     }
+    if fov_deg.is_some() && !play {
+        return Err("--fov needs --play".into());
+    }
     if !slice_gate && (cooked.is_some() || windowed || past_errors) {
         return Err("--cooked, --windowed and --past-errors need --slice-gate".into());
     }
@@ -308,6 +336,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             || slice_gate
             || windowed
             || past_errors
+            || fov_deg.is_some()
         {
             return Err("--headless-probe takes no other argument".into());
         }
@@ -327,6 +356,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             || no_world
             || !world_pawns.is_empty()
             || screenshot.is_some()
+            || fov_deg.is_some()
         {
             return Err("--slice-gate takes only --cooked/--game, --windowed, --past-errors, --ui-swf, --size and --no-vsync".into());
         }
@@ -373,6 +403,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                 world_pawns,
                 ui_swfs,
                 no_ui,
+                fov_deg: fov_deg.unwrap_or(crate::play::PLAY_DEFAULT_FOV_DEG),
             });
         }
         if no_vsync || size.is_some() || screenshot.is_some() {
@@ -513,6 +544,7 @@ mod tests {
                 world_pawns: Vec::new(),
                 ui_swfs: Vec::new(),
                 no_ui: false,
+                fov_deg: crate::play::PLAY_DEFAULT_FOV_DEG,
             })
         );
         assert_eq!(
@@ -531,6 +563,7 @@ mod tests {
                 world_pawns: Vec::new(),
                 ui_swfs: Vec::new(),
                 no_ui: false,
+                fov_deg: crate::play::PLAY_DEFAULT_FOV_DEG,
             })
         );
         assert_eq!(
@@ -549,6 +582,7 @@ mod tests {
                 world_pawns: Vec::new(),
                 ui_swfs: Vec::new(),
                 no_ui: false,
+                fov_deg: crate::play::PLAY_DEFAULT_FOV_DEG,
             })
         );
         assert_eq!(
@@ -607,12 +641,42 @@ mod tests {
                 world_pawns: Vec::new(),
                 ui_swfs: Vec::new(),
                 no_ui: false,
+                fov_deg: crate::play::PLAY_DEFAULT_FOV_DEG,
             })
         );
         assert!(matches!(
             p(&["--game", "X", "--map", "S", "--play", "--no-ui"]),
-            Ok(Command::Play { no_ui: true, .. })
+            Ok(Command::Play { no_ui: true, fov_deg, .. }) if (fov_deg - 90.0).abs() < 1e-12
         ));
+        assert!(matches!(
+            p(&["--game", "X", "--map", "S", "--play", "--fov", "110"]),
+            Ok(Command::Play { fov_deg, .. }) if (fov_deg - 110.0).abs() < 1e-12
+        ));
+        assert!(matches!(
+            p(&["--game", "X", "--map", "S", "--play", "--fov", "60"]),
+            Ok(Command::Play { fov_deg, .. }) if (fov_deg - 60.0).abs() < 1e-12
+        ));
+        assert!(matches!(
+            p(&["--game", "X", "--map", "S", "--play", "--fov", "120"]),
+            Ok(Command::Play { fov_deg, .. }) if (fov_deg - 120.0).abs() < 1e-12
+        ));
+        for bad in [
+            &["--game", "X", "--fov", "90"][..],
+            &["--game", "X", "--map", "S", "--play-script", "w.txt", "--fov", "90"],
+            &["--game", "X", "--map", "S", "--window", "--fov", "90"],
+            &["--slice-gate", "--fov", "90"],
+            &["--headless-probe", "--fov", "90"],
+            &["--game", "X", "--map", "S", "--play", "--fov"],
+            &["--game", "X", "--map", "S", "--play", "--fov", "wide"],
+            &["--game", "X", "--map", "S", "--play", "--fov", "nan"],
+            &["--game", "X", "--map", "S", "--play", "--fov", "inf"],
+            &["--game", "X", "--map", "S", "--play", "--fov", "59.9"],
+            &["--game", "X", "--map", "S", "--play", "--fov", "120.1"],
+            &["--game", "X", "--map", "S", "--play", "--fov", "-90"],
+            &["--game", "X", "--map", "S", "--play", "--fov", "90", "--fov", "100"],
+        ] {
+            assert!(p(bad).is_err(), "{bad:?} was accepted");
+        }
         for bad in [
             &["--game", "X", "--no-ui"][..],
             &["--game", "X", "--map", "S", "--play-script", "w.txt", "--no-ui"],

@@ -109,7 +109,15 @@ const MAX_KEY_TURN_DT_SECS: f64 = 0.1;
 /// wrapped through the int conversion.
 pub const MAX_TURN_PER_FRAME: f64 = 4.0 * 65536.0;
 /// The default field of view: 70 degrees horizontal at 16:9 (`NATIVE_PLAYER_MOVEMENT.md` sections 18-19).
+/// Kept for first-person viewmodel projection (`view_projection_near`), `interact.rs`, and `--slice-gate`.
 pub const DEFAULT_FOV_DEG: f64 = 70.0;
+/// Interactive `--play` default world horizontal field of view at 16:9 (matches PC Borderlands 2's 90 deg default;
+/// host choice, UNVERIFIED in the running game).
+pub const PLAY_DEFAULT_FOV_DEG: f64 = 90.0;
+/// Minimum allowed world horizontal field of view for `--fov` / [`vertical_fov_deg_for`], degrees.
+pub const MIN_FOV_DEG: f64 = 60.0;
+/// Maximum allowed world horizontal field of view for `--fov` / [`vertical_fov_deg_for`], degrees.
+pub const MAX_FOV_DEG: f64 = 120.0;
 /// The near plane, uu (the host's; the game's is not read).
 pub const NEAR: f32 = 10.0;
 /// The frame times the headless runner cycles through: uneven on purpose, one beyond [`MAX_STEPS_PER_FRAME`] steps, so
@@ -127,7 +135,19 @@ pub const TRACE_EVERY: u64 = 15;
 
 /// The vertical field of view of [`DEFAULT_FOV_DEG`] at 16:9: `ToVFOV` of section 18, `2 atan(tan(h / 2) x 0.5625)`.
 pub fn vertical_fov_deg() -> f64 {
-    let half = DEFAULT_FOV_DEG.to_radians() / 2.0;
+    vertical_fov_deg_for(DEFAULT_FOV_DEG)
+}
+
+/// The vertical field of view at 16:9 for an arbitrary horizontal field of view `horiz_fov_deg` (clamped to
+/// `MIN_FOV_DEG..=MAX_FOV_DEG`, falling back to [`PLAY_DEFAULT_FOV_DEG`] if non-finite):
+/// `2 atan(tan(h / 2) x 0.5625)`.
+pub fn vertical_fov_deg_for(horiz_fov_deg: f64) -> f64 {
+    let clamped = if horiz_fov_deg.is_finite() {
+        horiz_fov_deg.clamp(MIN_FOV_DEG, MAX_FOV_DEG)
+    } else {
+        PLAY_DEFAULT_FOV_DEG
+    };
+    let half = clamped.to_radians() / 2.0;
     (2.0 * atan_f64(tan_f64(half) * 0.5625)).to_degrees()
 }
 
@@ -137,13 +157,28 @@ pub fn view_projection(view: &ViewPose, width: u32, height: u32) -> Option<Mat4>
     view_projection_near(view, width, height, NEAR)
 }
 
-/// [`view_projection`] with another near plane, uu (the first-person arms use their own: `crate::anim::arms`).
+/// [`view_projection`] with another near plane, uu (the first-person arms and held weapon viewmodel use their own
+/// 70 deg horizontal FOV via `crate::anim::arms`).
 pub fn view_projection_near(view: &ViewPose, width: u32, height: u32, near: f32) -> Option<Mat4> {
-    if width == 0 || height == 0 {
+    view_projection_fov(view, width, height, near, DEFAULT_FOV_DEG)
+}
+
+/// Projection times view for `view` with an explicit horizontal field of view `horiz_fov_deg` (clamped to
+/// `MIN_FOV_DEG..=MAX_FOV_DEG`, reverse-Z infinite far plane). Returns `None` for zero dimensions, non-finite FOV, or
+/// a view the boundary refuses.
+pub fn view_projection_fov(
+    view: &ViewPose,
+    width: u32,
+    height: u32,
+    near: f32,
+    horiz_fov_deg: f64,
+) -> Option<Mat4> {
+    if width == 0 || height == 0 || !horiz_fov_deg.is_finite() {
         return None;
     }
     let aspect = width as f32 / height as f32;
-    let projection = frame::perspective_reverse_z_infinite(vertical_fov_deg() as f32, aspect, near)?;
+    let projection =
+        frame::perspective_reverse_z_infinite(vertical_fov_deg_for(horiz_fov_deg) as f32, aspect, near)?;
     Some(projection.mul(&frame::view_matrix(view.eye, view.rotation)?))
 }
 
@@ -677,6 +712,10 @@ pub struct PlayWorld {
     /// Monotonic loadout revision bumped on loot/vendor weapon changes so `PlayDrawer` syncs 3D Gestalt meshes.
     loadout_revision: u64,
     last_emitted_loadout_revision: u64,
+    /// Horizontal world field of view in degrees at 16:9 (used for Phaselock magnetism projection; lane F2).
+    fov_deg: f64,
+    /// Host-side lifted enemy snapshot `(actor.path, original_z)` when `phaselock_play` locked an enemy without VM lift.
+    locked_phaselock_enemy: Option<(String, f32)>,
 }
 
 impl PlayWorld {
@@ -745,7 +784,29 @@ impl PlayWorld {
             ammo_caps: [210, 360, 280, 80, 72, 12],
             loadout_revision: 0,
             last_emitted_loadout_revision: 0,
+            fov_deg: PLAY_DEFAULT_FOV_DEG,
+            locked_phaselock_enemy: None,
         }
+    }
+
+    /// Configures the horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
+    /// [`PLAY_DEFAULT_FOV_DEG`]; lane F2).
+    pub fn with_fov_deg(mut self, fov_deg: f64) -> PlayWorld {
+        if fov_deg.is_finite() {
+            self.fov_deg = fov_deg.clamp(MIN_FOV_DEG, MAX_FOV_DEG);
+        }
+        self
+    }
+
+    /// Active horizontal world field of view in degrees at 16:9.
+    pub fn fov_deg(&self) -> f64 {
+        self.fov_deg
+    }
+
+    /// Seeds initial world pawn snapshots (useful for host-side tests without a live `GameplayWorld`; lane F2).
+    pub fn with_pawn_snapshots(mut self, snapshots: Vec<WorldPawnSnapshot>) -> PlayWorld {
+        self.last_pawn_snapshots = Some(snapshots);
+        self
     }
 
     /// Attaches interactive doors discovered from the loaded scene (lane I1; UNVERIFIED host stand-in).
@@ -1114,36 +1175,78 @@ impl PlayWorld {
         Some(orb)
     }
 
-    fn trigger_host_phaselock(&mut self) -> bool {
+    fn trigger_host_phaselock(&mut self) -> PhaselockCastResult {
         let eye = self.mover.eye();
-        let [fwd, _, _] = rotator_axes(self.mover.view);
-        let range = f64::from(self.phaselock_play.range);
+        let axes = rotator_axes(self.mover.view);
         const RAY_SHAPE: Shape = Shape::Cylinder { radius: 0.0, half_height: 0.0 };
-        let trace = self.world.trace(&RAY_SHAPE, eye, add_v(eye, fwd, range));
-        let world_hit = trace
-            .brush
-            .map(|_| [trace.end[0] as f32, trace.end[1] as f32, trace.end[2] as f32]);
-        let candidates: Vec<PhaselockTargetCandidate> = self
-            .last_pawn_snapshots
-            .as_ref()
-            .map(|snaps| {
-                snaps
-                    .iter()
-                    .filter(|s| {
-                        s.visible.unwrap_or(true)
-                            && s.role != PawnRole::LootMarker
-                            && s.pose_state == PawnPoseState::Alive
-                    })
-                    .map(|s| PhaselockTargetCandidate::new(s.actor.location, 42.0, true))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut candidate_snap_indices: Vec<usize> = Vec::new();
+        let mut candidates: Vec<PhaselockTargetCandidate> = Vec::new();
+        if let Some(snaps) = self.last_pawn_snapshots.as_ref() {
+            for (snap_idx, s) in snaps.iter().enumerate() {
+                // Strictly hostile enemy pawns ONLY: alive, visible, never friendly NPCs or loot markers.
+                if s.role != PawnRole::Enemy
+                    || s.pose_state != PawnPoseState::Alive
+                    || !s.visible.unwrap_or(true)
+                    || world_sync::is_friendly_npc_hint(&s.actor.path, s.actor.archetype.as_deref())
+                {
+                    continue;
+                }
+                let loc = s.actor.location;
+                if !loc.iter().all(|c| c.is_finite()) {
+                    continue;
+                }
+                // Host stand-in chest aim point (+32 uu above pawn centre; NATIVE_PHASELOCK_TARGETING.md §3, UNVERIFIED).
+                let chest_off = crate::loadout::PHASELOCK_CHEST_AIM_Z_OFFSET_UU;
+                let target_pt = [
+                    f64::from(loc[0]),
+                    f64::from(loc[1]),
+                    f64::from(loc[2]) + f64::from(chest_off),
+                ];
+                let trace = self.world.trace(&RAY_SHAPE, eye, target_pt);
+                let los = !trace.blocked() && !trace.start_solid;
+                candidates.push(
+                    PhaselockTargetCandidate::enemy(loc, 42.0, true, los).with_aim_z_offset(chest_off),
+                );
+                candidate_snap_indices.push(snap_idx);
+            }
+        }
         let eye_f = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
-        let fwd_f = [fwd[0] as f32, fwd[1] as f32, fwd[2] as f32];
-        matches!(
-            self.phaselock_play.try_cast(eye_f, fwd_f, world_hit, &candidates),
-            PhaselockCastResult::LockedTarget { .. } | PhaselockCastResult::OrbAtPoint { .. }
-        )
+        let vfov = vertical_fov_deg_for(self.fov_deg);
+        let result = self
+            .phaselock_play
+            .try_cast_with_view(eye_f, axes, vfov, None, &candidates);
+        if let PhaselockCastResult::LockedEnemy { target_index, orb_position } = result
+            && let Some(&snap_idx) = candidate_snap_indices.get(target_index)
+            && let Some(snaps) = self.last_pawn_snapshots.as_mut()
+            && let Some(snap) = snaps.get_mut(snap_idx)
+        {
+            self.locked_phaselock_enemy = Some((snap.actor.path.clone(), snap.actor.location[2]));
+            if self.gameplay.is_none() {
+                snap.actor.location[2] = orb_position[2];
+            }
+        }
+        result
+    }
+
+    /// Keeps a host-lifted enemy suspended at `orb_position[2]` while `phaselock_play` is active, and restores its
+    /// ground height when Phaselock finishes (only when `GameplayWorld` did not already lift the pawn itself).
+    fn sync_host_phaselock_lift(&mut self, vm_lifted: bool) {
+        if self.phaselock_play.is_active() {
+            if !vm_lifted
+                && let (Some((locked_path, _)), Some(orb_pos)) =
+                    (&self.locked_phaselock_enemy, self.phaselock_play.orb_position)
+                && let Some(snaps) = self.last_pawn_snapshots.as_mut()
+                && let Some(snap) = snaps.iter_mut().find(|s| s.actor.path == *locked_path)
+            {
+                snap.actor.location[2] = orb_pos[2];
+            }
+        } else if let Some((locked_path, orig_z)) = self.locked_phaselock_enemy.take()
+            && self.gameplay.is_none()
+            && let Some(snaps) = self.last_pawn_snapshots.as_mut()
+            && let Some(snap) = snaps.iter_mut().find(|s| s.actor.path == locked_path)
+        {
+            snap.actor.location[2] = orig_z;
+        }
     }
 
     /// Current down-state constraints active on this play simulation.
@@ -1643,20 +1746,39 @@ impl Simulation for PlayWorld {
                     hud.health = Some(effective_hp);
                 }
                 self.sync_active_slot_ammo(hud.ammo_in_clip, hud.ammo_total);
+                self.last_pawn_snapshots = Some(reply.pawn_snapshots);
+                let vm_lifted = hud.phaselock.as_ref().is_some_and(|p| p.lifted);
                 if self.loadout.is_some() {
                     self.weapon_feel.set_reload_progress(reply.reload_progress);
                     let mut host_pl_cast = false;
                     if actions.phaselock && self.fly.is_none() {
-                        host_pl_cast = self.trigger_host_phaselock();
-                        if host_pl_cast {
-                            frame_arms_action = Some(ArmsAction::PhaselockCast);
-                            if self.echo {
-                                println!("phaselock: {}", self.phaselock_play.hud_label());
+                        match self.trigger_host_phaselock() {
+                            PhaselockCastResult::LockedEnemy { .. } => {
+                                host_pl_cast = true;
+                                frame_arms_action = Some(ArmsAction::PhaselockCast);
+                                if self.echo {
+                                    println!("phaselock: {}", self.phaselock_play.hud_label());
+                                }
                             }
+                            PhaselockCastResult::NoTarget => {
+                                frame_world_audio_cues.push(WorldAudioCue::PhaselockMiss);
+                                if self.echo {
+                                    println!("phaselock: NO TARGET (requires hostile enemy)");
+                                }
+                            }
+                            PhaselockCastResult::WhiffLockout { .. }
+                            | PhaselockCastResult::AlreadyActive
+                            | PhaselockCastResult::OnCooldown { .. }
+                            | PhaselockCastResult::InvalidInput => {}
                         }
                     }
                     self.phaselock_play.step(DEFAULT_STEP_SECONDS);
-                    if hud.phaselock.is_none() || self.phaselock_play.is_active() || self.phaselock_play.is_on_cooldown() {
+                    self.sync_host_phaselock_lift(vm_lifted);
+                    if hud.phaselock.is_none()
+                        || self.phaselock_play.is_active()
+                        || self.phaselock_play.is_on_cooldown()
+                        || self.phaselock_play.is_showing_no_target()
+                    {
                         hud.phaselock = Some(self.phaselock_play.to_hud_state());
                     }
                     if host_pl_cast && !reply.phaselock_cast {
@@ -1678,7 +1800,6 @@ impl Simulation for PlayWorld {
                         stats.ui = Some(ui.clone());
                     }
                 }
-                self.last_pawn_snapshots = Some(reply.pawn_snapshots);
                 self.last_hud = Some(hud);
                 if reply.ui.is_some() {
                     self.last_ui = reply.ui;
@@ -1771,12 +1892,30 @@ impl Simulation for PlayWorld {
                         }
                     });
                     self.weapon_feel.set_reload_progress(rel);
-                    if actions.phaselock && self.fly.is_none() && self.trigger_host_phaselock() {
-                        frame_arms_action = Some(ArmsAction::PhaselockCast);
-                        let mut stats = self.stats.borrow_mut();
-                        stats.phaselock_casts = stats.phaselock_casts.saturating_add(1);
+                    if actions.phaselock && self.fly.is_none() {
+                        match self.trigger_host_phaselock() {
+                            PhaselockCastResult::LockedEnemy { .. } => {
+                                frame_arms_action = Some(ArmsAction::PhaselockCast);
+                                let mut stats = self.stats.borrow_mut();
+                                stats.phaselock_casts = stats.phaselock_casts.saturating_add(1);
+                                if self.echo {
+                                    println!("phaselock: {}", self.phaselock_play.hud_label());
+                                }
+                            }
+                            PhaselockCastResult::NoTarget => {
+                                frame_world_audio_cues.push(WorldAudioCue::PhaselockMiss);
+                                if self.echo {
+                                    println!("phaselock: NO TARGET (requires hostile enemy)");
+                                }
+                            }
+                            PhaselockCastResult::WhiffLockout { .. }
+                            | PhaselockCastResult::AlreadyActive
+                            | PhaselockCastResult::OnCooldown { .. }
+                            | PhaselockCastResult::InvalidInput => {}
+                        }
                     }
                     self.phaselock_play.step(DEFAULT_STEP_SECONDS);
+                    self.sync_host_phaselock_lift(false);
                 }
                 if let Some(ui) = self.headless_ui.as_mut() {
                     let ui_snap = ui.step(DEFAULT_STEP_SECONDS, self.last_hud.as_ref());
@@ -2006,6 +2145,11 @@ impl Simulation for PlayWorld {
                     None
                 }
             }
+            .or_else(|| {
+                self.phaselock_play
+                    .is_showing_no_target()
+                    .then(|| "[F] Phaselock: NO TARGET".to_string())
+            })
         };
         let loadout_slots_sync = if self.loadout_revision != self.last_emitted_loadout_revision {
             self.last_emitted_loadout_revision = self.loadout_revision;
@@ -2382,6 +2526,9 @@ pub struct PlayDrawer {
     vendor_ui: Option<VendorOverlayView>,
     /// Active interaction prompt banner drawn alongside `UI_HUD` (lane I1).
     interact_prompt: Option<String>,
+    /// Horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
+    /// [`PLAY_DEFAULT_FOV_DEG`]; first-person arms and 3D held weapon stay at [`DEFAULT_FOV_DEG`] = 70 deg; lane F2).
+    fov_deg: f64,
     /// The target format, for screenshots that draw the arms too.
     format: Option<wgpu::TextureFormat>,
 }
@@ -2437,8 +2584,23 @@ impl PlayDrawer {
             pending_active_slot: None,
             vendor_ui: None,
             interact_prompt: None,
+            fov_deg: PLAY_DEFAULT_FOV_DEG,
             format: None,
         }
+    }
+
+    /// Configures the horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
+    /// [`PLAY_DEFAULT_FOV_DEG`]; first-person arms and 3D held weapon keep [`DEFAULT_FOV_DEG`]; lane F2).
+    pub fn with_fov_deg(mut self, fov_deg: f64) -> PlayDrawer {
+        if fov_deg.is_finite() {
+            self.fov_deg = fov_deg.clamp(MIN_FOV_DEG, MAX_FOV_DEG);
+        }
+        self
+    }
+
+    /// Active horizontal world field of view in degrees at 16:9.
+    pub fn fov_deg(&self) -> f64 {
+        self.fov_deg
     }
 
     /// Uploads dynamic point and spot lights into the scene renderer (lane V4).
@@ -2515,7 +2677,8 @@ impl PlayDrawer {
 
     fn shoot(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &PathBuf) -> Result<PathBuf, String> {
         let (view, size) = (self.view.ok_or("no view yet")?, self.size.ok_or("no frame yet")?);
-        let vp = view_projection(&view, size.0, size.1).ok_or("the view's matrices are not finite")?;
+        let vp = view_projection_fov(&view, size.0, size.1, NEAR, self.fov_deg)
+            .ok_or("the view's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         if !self.pending_door_updates.is_empty() {
             for u in self.pending_door_updates.drain(..) {
@@ -2926,7 +3089,8 @@ impl Drawer for PlayDrawer {
     ) -> Result<(), String> {
         self.size = Some(size);
         let view = self.view.ok_or("the simulation gave no view")?;
-        let vp = view_projection(&view, size.0, size.1).ok_or("the view's matrices are not finite")?;
+        let vp = view_projection_fov(&view, size.0, size.1, NEAR, self.fov_deg)
+            .ok_or("the view's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         if !self.pending_door_updates.is_empty() {
             for u in self.pending_door_updates.drain(..) {

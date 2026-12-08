@@ -194,6 +194,7 @@ pub struct GameplayWorld {
     last_interact_status: Option<String>,
     last_mission_status: Option<String>,
     last_phaselock: Option<PhaselockHudState>,
+    phaselock_no_target_remaining: f32,
     last_arms_action: Option<ArmsAction>,
     startup_diagnostics: Vec<GameplayStop>,
 }
@@ -243,7 +244,9 @@ impl GameplayWorld {
             startup_diagnostics.push(vm_stop(0, "presentation_natives", &e));
         }
 
-        let interact = HostInteract::new(Rc::clone(&collision));
+        let interact = HostInteract::new(Rc::clone(&collision))
+            .with_phaselock_auto_aim(crate::loadout::phaselock_auto_aim())
+            .unwrap_or_else(|_| HostInteract::new(Rc::clone(&collision)));
         let down = DownController::default();
         let ui = HeadlessUiHost::new();
 
@@ -270,6 +273,7 @@ impl GameplayWorld {
             last_interact_status: None,
             last_mission_status: None,
             last_phaselock: None,
+            phaselock_no_target_remaining: 0.0,
             last_arms_action: None,
             startup_diagnostics,
         };
@@ -316,6 +320,21 @@ impl GameplayWorld {
         self.phaselock_skill = skill;
         self.phaselock_cooldown_pool = cooldown_pool;
         self
+    }
+
+    /// Configures the horizontal world field of view (degrees at 16:9, clamped to `MIN_FOV_DEG..=MAX_FOV_DEG`)
+    /// used by `GameplayWorld`'s Phaselock auto-aim targeting so it matches `PlayWorld` and `PlayDrawer` (lane F2).
+    pub fn with_fov_deg(mut self, fov_deg: f64) -> Self {
+        let vfov = crate::play::vertical_fov_deg_for(fov_deg);
+        if let Ok(updated) = self.interact.clone().with_vertical_fov_deg(vfov) {
+            self.interact = updated;
+        }
+        self
+    }
+
+    /// Read-only view of the configured [`HostInteract`] facade.
+    pub fn interact(&self) -> &HostInteract {
+        &self.interact
     }
 
     /// Attaches a [`FireMissionSlice`] for Links 10-12 interactive mission progression.
@@ -487,8 +506,15 @@ impl GameplayWorld {
             };
             let role = if pose_state == PawnPoseState::Downed {
                 PawnRole::Downed
+            } else if Some(o) == player_pawn {
+                PawnRole::Pawn
             } else {
-                PawnRole::classify(&actor.class, actor.archetype.as_deref())
+                let classified = PawnRole::classify(&actor.class, actor.archetype.as_deref());
+                if classified == PawnRole::Enemy && !is_hostile_pawn_to_player(vm, player_pawn, o, &actor) {
+                    PawnRole::Pawn
+                } else {
+                    classified
+                }
             };
             let mut snap = WorldPawnSnapshot::from_actor(actor)
                 .with_role(role)
@@ -648,6 +674,12 @@ impl GameplayWorld {
             {
                 continue;
             }
+            let Ok(Ok(actor)) = pawn_actor_of(vm, o) else {
+                continue;
+            };
+            if !is_hostile_pawn_to_player(vm, exclude, o, &actor) {
+                continue;
+            }
             let mut radius = 42.0f64;
             if let Some(cyl) = read_scalar_object(&vm.space, o, "CylinderComponent")
                 && let Some(r) = read_finite_float(&vm.space, cyl, "CollisionRadius")
@@ -655,7 +687,11 @@ impl GameplayWorld {
             {
                 radius = f64::from(r);
             }
-            out.push(PhaselockCandidate::new(o, radius, 0.0));
+            out.push(PhaselockCandidate::new(
+                o,
+                radius,
+                f64::from(crate::loadout::PHASELOCK_CHEST_AIM_Z_OFFSET_UU),
+            ));
         }
         out
     }
@@ -972,23 +1008,47 @@ impl GameplayWorld {
         let mut phaselock_cast = false;
         let pose = AimPose::new(req.eye, req.mover_rotation).ok();
 
-        // Drain Phaselock cooldown pool if active.
-        if req.dt > 0.0 {
-            let cooldown_pool = self.phaselock_cooldown_pool.or_else(|| {
-                player_ctrl.and_then(|c| read_scalar_object(&self.world.vm.space, c, "ActionSkillCooldownPool"))
-            });
-            if let Some(pool) = cooldown_pool
-                && let Some(cur) = read_finite_float(&self.world.vm.space, pool, "CurrentValue")
-                && cur > 0.0
+        // Expire transient Phaselock `NoTarget` feedback on subsequent ticks so it never stays sticky.
+        if req.dt > 0.0 && self.phaselock_no_target_remaining > 0.0 {
+            self.phaselock_no_target_remaining = (self.phaselock_no_target_remaining - req.dt).max(0.0);
+            if self.phaselock_no_target_remaining <= 0.0
+                && self
+                    .last_phaselock
+                    .as_ref()
+                    .is_some_and(|p| p.state_name.as_deref() == Some("NoTarget") && !p.lifted && !p.on_cooldown)
             {
+                self.last_phaselock = None;
+            }
+        }
+
+        // Drain Phaselock cooldown pool if active.
+        let mut pool_cooldown: Option<(f32, Option<f32>)> = None;
+        let cooldown_pool = self.phaselock_cooldown_pool.or_else(|| {
+            player_ctrl.and_then(|c| read_scalar_object(&self.world.vm.space, c, "ActionSkillCooldownPool"))
+        });
+        if let Some(pool) = cooldown_pool
+            && let Some(cur) = read_finite_float(&self.world.vm.space, pool, "CurrentValue")
+            && cur > 0.0
+        {
+            let max = read_finite_float(&self.world.vm.space, pool, "MaxValue");
+            if req.dt > 0.0 {
                 match self.interact.drain_phaselock_cooldown(&mut self.world.vm, pool, req.dt) {
                     Ok(drained) => {
                         let slot = self.last_phaselock.get_or_insert_with(PhaselockHudState::default);
                         slot.cooldown_remaining = Some(drained.after);
+                        slot.cooldown_max = max.or(slot.cooldown_max);
                         slot.on_cooldown = drained.after > 0.0;
+                        if drained.after > 0.0 {
+                            pool_cooldown = Some((drained.after, max));
+                        }
                     }
-                    Err(e) => diagnostics.push(vm_stop(req.step, "phaselock_cooldown", &e)),
+                    Err(e) => {
+                        diagnostics.push(vm_stop(req.step, "phaselock_cooldown", &e));
+                        pool_cooldown = Some((cur, max));
+                    }
                 }
+            } else {
+                pool_cooldown = Some((cur, max));
             }
         }
 
@@ -1146,39 +1206,75 @@ impl GameplayWorld {
                     None
                 }
             };
-            let mut cast_req = match self.phaselock_skill {
-                Some(skill) => PhaselockCastRequest::lift(ctrl, pawn, skill, picked),
-                None => PhaselockCastRequest::start_action_skill(ctrl, pawn, None, picked),
-            };
-            if let Some(pool) = self.phaselock_cooldown_pool {
-                cast_req = cast_req.with_cooldown_pool(pool);
-            }
-            match self.interact.cast_phaselock(&mut self.world.vm, &cast_req) {
-                Ok(PhaselockCastOutcome::Cast(state)) => {
-                    phaselock_cast = true;
-                    arms_trigger = Some(ArmsAction::PhaselockCast);
-                    self.last_phaselock = Some(PhaselockHudState {
-                        active_target: state.active_target.map(|t| object_label(&self.world.vm, t)),
-                        state_name: state.state_name,
-                        lifted: state.lifted,
-                        on_cooldown: state.cooldown_remaining.is_some_and(|r| r > 0.0),
-                        duration_seconds: state.duration_seconds,
-                        cooldown_remaining: state.cooldown_remaining,
-                        cooldown_max: state.cooldown_max,
-                    });
-                }
-                Ok(PhaselockCastOutcome::OnCooldown { remaining, max }) => {
+            if picked.is_none() {
+                // No valid hostile enemy targeted: never activate Phaselock or trigger cooldown, and never clobber
+                // an already-active lock or active cooldown HUD state with `NoTarget`.
+                let already_active = self.last_phaselock.as_ref().is_some_and(|p| p.lifted);
+                let on_cooldown =
+                    self.last_phaselock.as_ref().is_some_and(|p| p.on_cooldown) || pool_cooldown.is_some();
+                if !already_active && !on_cooldown {
+                    self.phaselock_no_target_remaining = crate::loadout::PHASELOCK_NO_TARGET_FEEDBACK_SECONDS;
                     self.last_phaselock = Some(PhaselockHudState {
                         active_target: None,
-                        state_name: None,
+                        state_name: Some("NoTarget".to_string()),
+                        lifted: false,
+                        on_cooldown: false,
+                        duration_seconds: None,
+                        cooldown_remaining: None,
+                        cooldown_max: self.last_phaselock.as_ref().and_then(|p| p.cooldown_max),
+                    });
+                } else if let Some((rem, max)) = pool_cooldown
+                    && !already_active
+                    && !self.last_phaselock.as_ref().is_some_and(|p| p.on_cooldown)
+                {
+                    self.phaselock_no_target_remaining = 0.0;
+                    self.last_phaselock = Some(PhaselockHudState {
+                        active_target: None,
+                        state_name: Some("Cooldown".to_string()),
                         lifted: false,
                         on_cooldown: true,
                         duration_seconds: None,
-                        cooldown_remaining: Some(remaining),
-                        cooldown_max: Some(max),
+                        cooldown_remaining: Some(rem),
+                        cooldown_max: max,
                     });
                 }
-                Err(e) => diagnostics.push(vm_stop(req.step, "phaselock_cast", &e)),
+            } else {
+                let mut cast_req = match self.phaselock_skill {
+                    Some(skill) => PhaselockCastRequest::lift(ctrl, pawn, skill, picked),
+                    None => PhaselockCastRequest::start_action_skill(ctrl, pawn, None, picked),
+                };
+                if let Some(pool) = self.phaselock_cooldown_pool {
+                    cast_req = cast_req.with_cooldown_pool(pool);
+                }
+                match self.interact.cast_phaselock(&mut self.world.vm, &cast_req) {
+                    Ok(PhaselockCastOutcome::Cast(state)) => {
+                        phaselock_cast = true;
+                        arms_trigger = Some(ArmsAction::PhaselockCast);
+                        self.phaselock_no_target_remaining = 0.0;
+                        self.last_phaselock = Some(PhaselockHudState {
+                            active_target: state.active_target.map(|t| object_label(&self.world.vm, t)),
+                            state_name: state.state_name,
+                            lifted: state.lifted,
+                            on_cooldown: state.cooldown_remaining.is_some_and(|r| r > 0.0),
+                            duration_seconds: state.duration_seconds,
+                            cooldown_remaining: state.cooldown_remaining,
+                            cooldown_max: state.cooldown_max,
+                        });
+                    }
+                    Ok(PhaselockCastOutcome::OnCooldown { remaining, max }) => {
+                        self.phaselock_no_target_remaining = 0.0;
+                        self.last_phaselock = Some(PhaselockHudState {
+                            active_target: None,
+                            state_name: None,
+                            lifted: false,
+                            on_cooldown: true,
+                            duration_seconds: None,
+                            cooldown_remaining: Some(remaining),
+                            cooldown_max: Some(max),
+                        });
+                    }
+                    Err(e) => diagnostics.push(vm_stop(req.step, "phaselock_cast", &e)),
+                }
             }
         }
 
@@ -1952,6 +2048,85 @@ fn push_mover_pose(
         vm.space.write(ctrl, PropAddr::scalar(p_crot), crot_val)?;
     }
     Ok(())
+}
+
+/// Host heuristic recognizing friendly Sanctuary NPC / citizen actor paths or archetypes that must never be
+/// treated as hostile Phaselock targets (host stand-in, UNVERIFIED in the running game).
+pub(crate) fn is_friendly_npc_hint(path: &str, archetype: Option<&str>) -> bool {
+    const FRIENDLY_TOKENS: &[&str] = &[
+        "friendly",
+        "citizen",
+        "npc_",
+        "_npc",
+        "marcus",
+        "roland",
+        "moxxi",
+        "scooter",
+        "tannis",
+        "drzed",
+        "dr_zed",
+        "doctorzed",
+        "lilith",
+        "mordecai",
+        "brick",
+        "claptrap",
+        "crazyearl",
+        "crazy_earl",
+        "michaelmamaril",
+        "crimsonraider",
+        "sanctuary_citizen",
+        "shopkeeper",
+    ];
+    let lower_path = path.to_ascii_lowercase();
+    let lower_arch = archetype.unwrap_or("").to_ascii_lowercase();
+    FRIENDLY_TOKENS
+        .iter()
+        .any(|tok| lower_path.contains(tok) || lower_arch.contains(tok))
+}
+
+/// Read-only hostility check for Phaselock target filtering (host stand-in, UNVERIFIED in the running game):
+/// returns `true` only for hostile enemy pawns, strictly excluding friendly/neutral allegiances, same-allegiance
+/// allies, and known friendly Sanctuary NPC archetypes.
+fn is_hostile_pawn_to_player(
+    vm: &Vm,
+    player_pawn: Option<ObjRef>,
+    candidate: ObjRef,
+    actor: &PawnActor,
+) -> bool {
+    if Some(candidate) == player_pawn {
+        return false;
+    }
+    if is_friendly_npc_hint(&actor.path, actor.archetype.as_deref()) {
+        return false;
+    }
+    if has_prop(&vm.space, candidate, "Allegiance") {
+        let Some(cand_alleg) = read_scalar_object(&vm.space, candidate, "Allegiance") else {
+            // Pawn declares Allegiance but holds None -> Neutral per NATIVE_IS_FRIENDLY.md §3 (fail closed).
+            return false;
+        };
+        let player_alleg = player_pawn.and_then(|p| read_scalar_object(&vm.space, p, "Allegiance"));
+        if player_alleg == Some(cand_alleg) {
+            let self_opinion = read_scalar_int_or_float(&vm.space, cand_alleg, "SelfOpinion").unwrap_or(2);
+            return self_opinion == 0;
+        }
+        let alleg_label = object_label(vm, cand_alleg).to_ascii_lowercase();
+        if alleg_label.contains("friendly")
+            || alleg_label.contains("player")
+            || alleg_label.contains("citizen")
+            || alleg_label.contains("neutral")
+            || alleg_label.contains("sanctuary")
+            || alleg_label.contains("allied")
+            || alleg_label.contains("npc")
+        {
+            return false;
+        }
+        if let Some(default_op) = read_scalar_int_or_float(&vm.space, cand_alleg, "DefaultOpinion") {
+            return default_op == 0;
+        }
+        // Declared Allegiance whose DefaultOpinion is unreadable: fail closed unless explicitly hostile-named.
+        return alleg_label.contains("enemy") || alleg_label.contains("bandit") || alleg_label.contains("hostile");
+    }
+    PawnRole::classify(&actor.class, actor.archetype.as_deref()) == PawnRole::Enemy
 }
 
 fn object_path_and_archetype(vm: &Vm, o: ObjRef) -> Result<(String, Option<String>), VmError> {

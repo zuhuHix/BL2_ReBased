@@ -26,7 +26,8 @@
 //! - **First-person weapon feel (`WeaponFeel`)**: deterministic critically-damped springs for fire kickback, equip
 //!   dip, walk bob, and reload tilt with strict finite-float clamping (host stand-in, **UNVERIFIED**).
 //! - **Phaselock play controller (`PhaselockPlayState`)**: host-side `F` Action Skill timer and targeting helper
-//!   (`duration = 5.0 s`, `cooldown = 13.0 s`, `range = 2500.0 uu`, free-orb fallback when no pawn is in crosshair;
+//!   (`duration = 5.0 s`, `cooldown = 13.0 s`, `range = 2500.0 uu`, strictly hostile enemy-only targeting using
+//!   BL2's `ow_skills::phaselock` auto-aim magnetism cone with `NoTarget` whiff lockout and no fake mid-air orb;
 //!   host stand-in, **UNVERIFIED**).
 
 use std::path::{Path, PathBuf};
@@ -38,7 +39,7 @@ use ow_balance::types::{
     AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
 };
 use ow_core::fmt::fmt_f;
-use ow_core::num::{cos_f64, exp_f64, sin_f64, sqrt_f64, trunc_i32_f64};
+use ow_core::num::{cos_f64, exp_f64, sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::rand::{CrtRand, CrtStream, Rand15};
 use ow_core::{DetMap, DetSet, NotYet, ObjectPath, ParityMode};
 use ow_inventory::equip::natives::WEAPON_ALL_PARTS;
@@ -55,6 +56,7 @@ use ow_object::ids::{ObjRef, PropId};
 use ow_package::package::Package;
 use ow_package::props::{self, PropValue};
 use ow_package::schema::SchemaTyper;
+use ow_skills::phaselock::{self, AutoAim, Candidate as PhaselockAimCandidate};
 
 use crate::sim::PhaselockHudState;
 use crate::weapon::{DEFAULT_RELOAD_COMPLETE_PERCENT, Gun, WeaponEvaluator, WeaponStats};
@@ -94,11 +96,22 @@ pub const PHASELOCK_RANGE_UU: f32 = 2500.0;
 /// Host stand-in levitation lift height above locked pawn centre, uu (UNVERIFIED in the running game).
 pub const PHASELOCK_LIFT_HEIGHT_UU: f32 = 95.0;
 
-/// Host stand-in orb hover clearance above/before a free world aim point, uu (UNVERIFIED in the running game).
-pub const PHASELOCK_FREE_ORB_LIFT_UU: f32 = 48.0;
+/// Host stand-in chest aim-point vertical offset above pawn centre for Phaselock LOS and magnetism projection, uu
+/// (`docs/verification/NATIVE_PHASELOCK_TARGETING.md` section 3, UNVERIFIED in the running game).
+pub const PHASELOCK_CHEST_AIM_Z_OFFSET_UU: f32 = 32.0;
 
-/// Host stand-in crosshair cosine threshold (~15 degrees half-angle) for Phaselock target lock (UNVERIFIED).
-pub const PHASELOCK_LOCK_CONE_COS: f64 = 0.965;
+/// Brief whiff lockout after pressing `F` with no valid hostile target so holding/spamming `F` does not replay
+/// the miss audio every frame, seconds (host stand-in, UNVERIFIED in the running game).
+pub const PHASELOCK_WHIFF_LOCKOUT_SECONDS: f32 = 0.5;
+
+/// Brief HUD `"NO TARGET"` feedback duration after a Phaselock miss, seconds (host stand-in, UNVERIFIED in game).
+pub const PHASELOCK_NO_TARGET_FEEDBACK_SECONDS: f32 = 1.0;
+
+/// Borderlands 2 `GD_Autoaim.Default` auto-aim magnetism parameters (`docs/verification/NATIVE_PHASELOCK_TARGETING.md`
+/// section 2, UNVERIFIED in the running game).
+pub fn phaselock_auto_aim() -> AutoAim {
+    AutoAim::new(50_000.0, 0.0, 0.8, 0.5, 275.0)
+}
 
 /// The 9 weapon part slots walked for gestalt fragment extraction (`WEAPON_ALL_PARTS[..9]`).
 const GESTALT_WALK_SLOTS: [(WeaponSlot, &str); 9] = [
@@ -1910,38 +1923,76 @@ fn clamp_finite(value: f64, limit: f64) -> f32 {
 pub struct PhaselockTargetCandidate {
     /// World position of the target pawn's centre (uu, Z-up).
     pub position: [f32; 3],
-    /// Collision/lock radius (uu).
+    /// Collision/auto-aim radius (uu).
     pub radius: f32,
     /// Only alive targets may be locked.
     pub alive: bool,
+    /// Only hostile enemies (`PawnRole::Enemy`) may be locked; friendly NPCs and non-enemies are strictly refused.
+    pub hostile: bool,
+    /// Whether an unobstructed line-of-sight trace from the viewer's eye to this target passed.
+    pub line_of_sight: bool,
+    /// Vertical offset from `position[2]` to the target's aim point (e.g. chest point, uu; default `0.0`).
+    pub aim_z_offset: f32,
 }
 
 impl PhaselockTargetCandidate {
+    /// Creates a hostile candidate with clear line-of-sight (`hostile: true`, `line_of_sight: true`).
     pub const fn new(position: [f32; 3], radius: f32, alive: bool) -> Self {
-        Self { position, radius, alive }
+        Self { position, radius, alive, hostile: true, line_of_sight: true, aim_z_offset: 0.0 }
+    }
+
+    /// Creates a hostile enemy candidate with explicit `alive` and `line_of_sight` flags.
+    pub const fn enemy(position: [f32; 3], radius: f32, alive: bool, line_of_sight: bool) -> Self {
+        Self { position, radius, alive, hostile: true, line_of_sight, aim_z_offset: 0.0 }
+    }
+
+    /// Creates a non-hostile / friendly NPC candidate (`hostile: false`), which Phaselock must never lock.
+    pub const fn friendly(position: [f32; 3], radius: f32, alive: bool) -> Self {
+        Self { position, radius, alive, hostile: false, line_of_sight: true, aim_z_offset: 0.0 }
+    }
+
+    pub const fn with_hostile(mut self, hostile: bool) -> Self {
+        self.hostile = hostile;
+        self
+    }
+
+    pub const fn with_line_of_sight(mut self, line_of_sight: bool) -> Self {
+        self.line_of_sight = line_of_sight;
+        self
+    }
+
+    pub const fn with_aim_z_offset(mut self, aim_z_offset: f32) -> Self {
+        self.aim_z_offset = aim_z_offset;
+        self
     }
 }
 
-/// Outcome returned by [`PhaselockPlayState::try_cast`].
+/// Outcome returned by [`PhaselockPlayState::try_cast`] and [`PhaselockPlayState::try_cast_with_view`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PhaselockCastResult {
-    /// Locked onto `targets[target_index]` and suspended the glowing orb at `orb_position`.
-    LockedTarget { target_index: usize, orb_position: [f32; 3] },
-    /// No valid enemy was in the crosshair; suspended a free Phaselock orb at `orb_position` up to max range.
-    OrbAtPoint { orb_position: [f32; 3] },
+    /// Locked onto hostile enemy `targets[target_index]` and suspended the glowing orb at `orb_position`.
+    LockedEnemy { target_index: usize, orb_position: [f32; 3] },
+    /// No valid unobstructed hostile enemy was in range and within the targeting cone: no orb spawned,
+    /// no 13.0 s cooldown triggered, brief whiff lockout and `"NO TARGET"` HUD feedback armed.
+    NoTarget,
     /// Phaselock is already active.
     AlreadyActive,
     /// Phaselock is on cooldown (`remaining` seconds left).
     OnCooldown { remaining: f32 },
-    /// Non-finite eye or zero/non-finite forward direction was refused.
+    /// Brief whiff lockout after a recent `NoTarget` press (`remaining` seconds left); suppresses audio spam.
+    WhiffLockout { remaining: f32 },
+    /// Non-finite eye, view basis, FOV, or zero/non-finite forward direction was refused.
     InvalidInput,
 }
 
 /// Host-side play controller for Maya's `F` Action Skill (Phaselock).
 ///
-/// Defaults (`duration = 5.0 s`, `cooldown = 13.0 s`, `range = 2500.0 uu`, free-orb fallback when no enemy is in
-/// crosshair) are labelled host stand-ins and remain **UNVERIFIED** in the running game.
+/// Targets strictly hostile, alive, unobstructed enemies within range and Borderlands 2's logarithmic screen-space
+/// magnetism cone (`ow_skills::phaselock`, `docs/verification/NATIVE_PHASELOCK_TARGETING.md` sections 2-3). When no
+/// valid hostile enemy is targeted, returns [`PhaselockCastResult::NoTarget`] without spawning an orb or triggering
+/// the 13.0 s cooldown; a brief whiff lockout (`0.5 s`) prevents audio spam and arms `"NO TARGET"` HUD feedback
+/// (`1.0 s`). All host stand-in timings remain **UNVERIFIED** in the running game.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhaselockPlayState {
@@ -1950,6 +2001,8 @@ pub struct PhaselockPlayState {
     pub range: f32,
     pub active_remaining: f32,
     pub cooldown_remaining: f32,
+    pub whiff_lockout_remaining: f32,
+    pub no_target_feedback_remaining: f32,
     pub orb_position: Option<[f32; 3]>,
     pub locked_target_index: Option<usize>,
 }
@@ -1964,18 +2017,52 @@ fn vec3_finite(v: [f32; 3]) -> bool {
     v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
 }
 
+fn vec3_f64_finite(v: [f64; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize3_f64(v: [f64; 3]) -> Option<[f64; 3]> {
+    if !vec3_f64_finite(v) {
+        return None;
+    }
+    let len = sqrt_f64(dot3(v, v));
+    if !(len.is_finite() && len > 1e-6) {
+        return None;
+    }
+    Some([v[0] / len, v[1] / len, v[2] / len])
+}
+
 fn normalize3(v: [f32; 3]) -> Option<[f64; 3]> {
     if !vec3_finite(v) {
         return None;
     }
-    let x = f64::from(v[0]);
-    let y = f64::from(v[1]);
-    let z = f64::from(v[2]);
-    let len = sqrt_f64(x * x + y * y + z * z);
-    if !(len.is_finite() && len > 1e-6) {
-        return None;
-    }
-    Some([x / len, y / len, z / len])
+    normalize3_f64([f64::from(v[0]), f64::from(v[1]), f64::from(v[2])])
+}
+
+/// Builds a UE3 left-handed orthonormal camera basis `[forward, right, up]` from `forward` with zero roll
+/// (`+X` forward, `+Y` right, `+Z` up).
+fn basis_from_forward(forward: [f32; 3]) -> Option<[[f64; 3]; 3]> {
+    let fwd = normalize3(forward)?;
+    let world_up = if fwd[2].abs() < 0.999 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let right = normalize3_f64(cross3(world_up, fwd))?;
+    let up = normalize3_f64(cross3(fwd, right))?;
+    Some([fwd, right, up])
 }
 
 impl PhaselockPlayState {
@@ -1988,6 +2075,8 @@ impl PhaselockPlayState {
             range: PHASELOCK_RANGE_UU,
             active_remaining: 0.0,
             cooldown_remaining: 0.0,
+            whiff_lockout_remaining: 0.0,
+            no_target_feedback_remaining: 0.0,
             orb_position: None,
             locked_target_index: None,
         }
@@ -2002,6 +2091,8 @@ impl PhaselockPlayState {
             range: if range.is_finite() && range > 0.0 { range } else { PHASELOCK_RANGE_UU },
             active_remaining: 0.0,
             cooldown_remaining: 0.0,
+            whiff_lockout_remaining: 0.0,
+            no_target_feedback_remaining: 0.0,
             orb_position: None,
             locked_target_index: None,
         }
@@ -2019,11 +2110,23 @@ impl PhaselockPlayState {
         !self.is_active() && self.cooldown_remaining <= 0.0
     }
 
-    /// Attempts to cast Phaselock along `(eye, forward)`:
-    /// 1. Refuses non-finite inputs, active Phaselock, or active cooldown.
-    /// 2. Locks onto the best alive unoccluded pawn target within `range` and the crosshair cone (or ray-radius hit).
-    /// 3. If no enemy pawn is aimed at, suspends a glowing Phaselock orb at `world_hit_point` (pulled slightly off the
-    ///    surface and lifted) or at `eye + forward * range`, so Phaselock can be tested and seen anywhere in Sanctuary.
+    /// True while the brief whiff lockout after a `NoTarget` press is active.
+    pub fn is_whiff_locked(&self) -> bool {
+        self.whiff_lockout_remaining > 0.0
+    }
+
+    /// True while the brief `"NO TARGET"` HUD feedback banner/state should be shown.
+    pub fn is_showing_no_target(&self) -> bool {
+        !self.is_active() && !self.is_on_cooldown() && self.no_target_feedback_remaining > 0.0
+    }
+
+    /// Attempts to cast Phaselock along `(eye, forward)` using an orthonormal zero-roll basis and the interactive
+    /// default vertical FOV (`vertical_fov_deg_for(PLAY_DEFAULT_FOV_DEG)`):
+    /// 1. Refuses non-finite inputs, active Phaselock, active cooldown, or active whiff lockout.
+    /// 2. Locks onto the highest-scoring alive, hostile, unobstructed enemy within `range` and BL2's logarithmic
+    ///    auto-aim magnetism cone (`ow_skills::phaselock::pick_target`).
+    /// 3. When no valid hostile enemy is found, returns [`PhaselockCastResult::NoTarget`] without spawning an orb
+    ///    or triggering the 13.0 s cooldown, arming only the brief whiff lockout and `"NO TARGET"` HUD feedback.
     pub fn try_cast(
         &mut self,
         eye: [f32; 3],
@@ -2031,17 +2134,49 @@ impl PhaselockPlayState {
         world_hit_point: Option<[f32; 3]>,
         targets: &[PhaselockTargetCandidate],
     ) -> PhaselockCastResult {
-        if !vec3_finite(eye) {
-            return PhaselockCastResult::InvalidInput;
-        }
-        let Some(fwd) = normalize3(forward) else {
+        let Some(axes) = basis_from_forward(forward) else {
             return PhaselockCastResult::InvalidInput;
         };
+        let vfov = crate::play::vertical_fov_deg_for(crate::play::PLAY_DEFAULT_FOV_DEG);
+        self.try_cast_with_view(eye, axes, vfov, world_hit_point, targets)
+    }
+
+    /// Like [`Self::try_cast`], using an explicit camera basis `[forward, right, up]` (from `rotator_axes`) and
+    /// vertical field of view in degrees (`vertical_fov_deg_for(world_fov_deg)`).
+    pub fn try_cast_with_view(
+        &mut self,
+        eye: [f32; 3],
+        axes: [[f64; 3]; 3],
+        vertical_fov_deg: f64,
+        world_hit_point: Option<[f32; 3]>,
+        targets: &[PhaselockTargetCandidate],
+    ) -> PhaselockCastResult {
+        if !vec3_finite(eye)
+            || !vertical_fov_deg.is_finite()
+            || vertical_fov_deg <= 0.0
+            || vertical_fov_deg >= 180.0
+        {
+            return PhaselockCastResult::InvalidInput;
+        }
+        let (Some(fwd), Some(right), Some(up)) = (
+            normalize3_f64(axes[0]),
+            normalize3_f64(axes[1]),
+            normalize3_f64(axes[2]),
+        ) else {
+            return PhaselockCastResult::InvalidInput;
+        };
+        let tan_half_fov = tan_f64((vertical_fov_deg * 0.5).to_radians());
+        if !(tan_half_fov.is_finite() && tan_half_fov > 0.0) {
+            return PhaselockCastResult::InvalidInput;
+        }
         if self.is_active() {
             return PhaselockCastResult::AlreadyActive;
         }
         if self.cooldown_remaining > 0.0 {
             return PhaselockCastResult::OnCooldown { remaining: self.cooldown_remaining };
+        }
+        if self.whiff_lockout_remaining > 0.0 {
+            return PhaselockCastResult::WhiffLockout { remaining: self.whiff_lockout_remaining };
         }
 
         let range = f64::from(self.range);
@@ -2053,9 +2188,12 @@ impl PhaselockPlayState {
             sqrt_f64(dx * dx + dy * dy + dz * dz)
         });
 
-        let mut best: Option<(usize, f64, f64, [f32; 3])> = None;
+        let auto_aim = phaselock_auto_aim();
+        let mut projected: Vec<PhaselockAimCandidate> = Vec::with_capacity(targets.len());
+        let mut candidate_meta: Vec<(usize, [f32; 3])> = Vec::with_capacity(targets.len());
+
         for (idx, target) in targets.iter().enumerate() {
-            if !target.alive || !vec3_finite(target.position) {
+            if !target.alive || !target.hostile || !target.line_of_sight || !vec3_finite(target.position) {
                 continue;
             }
             let radius = if target.radius.is_finite() && target.radius > 0.0 {
@@ -2063,10 +2201,17 @@ impl PhaselockPlayState {
             } else {
                 0.0
             };
-            let dx = f64::from(target.position[0]) - eye_d[0];
-            let dy = f64::from(target.position[1]) - eye_d[1];
-            let dz = f64::from(target.position[2]) - eye_d[2];
-            let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+            let aim_z_off = if target.aim_z_offset.is_finite() {
+                f64::from(target.aim_z_offset)
+            } else {
+                0.0
+            };
+            let to = [
+                f64::from(target.position[0]) - eye_d[0],
+                f64::from(target.position[1]) - eye_d[1],
+                f64::from(target.position[2]) + aim_z_off - eye_d[2],
+            ];
+            let dist = sqrt_f64(dot3(to, to));
             if !(dist.is_finite() && dist > 1e-3 && dist <= range) {
                 continue;
             }
@@ -2075,64 +2220,52 @@ impl PhaselockPlayState {
             {
                 continue;
             }
-            let along = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
-            if along <= 0.0 {
+            let depth = dot3(to, fwd);
+            if !(depth.is_finite() && depth > 0.0) {
                 continue;
             }
-            let cos_angle = along / dist;
-            let perp_sq = (dist * dist - along * along).max(0.0);
-            let within_radius = radius > 0.0 && perp_sq <= radius * radius;
-            if cos_angle < PHASELOCK_LOCK_CONE_COS && !within_radius {
+            let denom = depth * tan_half_fov;
+            if !(denom.is_finite() && denom > 1e-6) {
                 continue;
             }
-
-            let better = match best {
-                None => true,
-                Some((_, best_cos, best_dist, _)) => {
-                    cos_angle > best_cos + 1e-6 || ((cos_angle - best_cos).abs() <= 1e-6 && dist < best_dist)
-                }
-            };
-            if better {
-                best = Some((idx, cos_angle, dist, target.position));
-            }
+            let x = dot3(to, right) / denom;
+            let y = dot3(to, up) / denom;
+            projected.push(PhaselockAimCandidate::new(true, x, y, depth, radius, true));
+            candidate_meta.push((idx, target.position));
         }
 
-        if let Some((target_index, _, _, pos)) = best {
+        if let Some(best_i) = phaselock::pick_target(&auto_aim, &projected, tan_half_fov) {
+            let (target_index, pos) = candidate_meta[best_i];
             let orb_position = [pos[0], pos[1], pos[2] + PHASELOCK_LIFT_HEIGHT_UU];
             self.active_remaining = self.duration;
             self.cooldown_remaining = 0.0;
+            self.whiff_lockout_remaining = 0.0;
+            self.no_target_feedback_remaining = 0.0;
             self.orb_position = Some(orb_position);
             self.locked_target_index = Some(target_index);
-            return PhaselockCastResult::LockedTarget { target_index, orb_position };
+            return PhaselockCastResult::LockedEnemy { target_index, orb_position };
         }
 
-        // Free-orb fallback (Sanctuary sandbox stand-in, UNVERIFIED): suspend at aimed world hit point up to range.
-        let orb_position = match (world_hit_point.filter(|p| vec3_finite(*p)), wall_dist) {
-            (Some(hit), Some(wd)) if wd <= range => {
-                let pull_back = if wd > 48.0 { 36.0 } else { 0.0 };
-                [
-                    (f64::from(hit[0]) - fwd[0] * pull_back) as f32,
-                    (f64::from(hit[1]) - fwd[1] * pull_back) as f32,
-                    (f64::from(hit[2]) - fwd[2] * pull_back) as f32 + PHASELOCK_FREE_ORB_LIFT_UU,
-                ]
-            }
-            _ => [
-                (eye_d[0] + fwd[0] * range) as f32,
-                (eye_d[1] + fwd[1] * range) as f32,
-                (eye_d[2] + fwd[2] * range) as f32,
-            ],
-        };
-        self.active_remaining = self.duration;
+        // No valid unobstructed hostile enemy in view: no fake orb, no 13.0 s cooldown.
+        self.active_remaining = 0.0;
         self.cooldown_remaining = 0.0;
-        self.orb_position = Some(orb_position);
+        self.orb_position = None;
         self.locked_target_index = None;
-        PhaselockCastResult::OrbAtPoint { orb_position }
+        self.whiff_lockout_remaining = PHASELOCK_WHIFF_LOCKOUT_SECONDS;
+        self.no_target_feedback_remaining = PHASELOCK_NO_TARGET_FEEDBACK_SECONDS;
+        PhaselockCastResult::NoTarget
     }
 
-    /// Advances active Phaselock duration and cooldown timers by `dt` seconds.
+    /// Advances active Phaselock duration, cooldown, whiff lockout, and `"NO TARGET"` HUD feedback timers by `dt` s.
     pub fn step(&mut self, dt: f32) {
         if !(dt.is_finite() && dt > 0.0) {
             return;
+        }
+        if self.whiff_lockout_remaining > 0.0 {
+            self.whiff_lockout_remaining = (self.whiff_lockout_remaining - dt).max(0.0);
+        }
+        if self.no_target_feedback_remaining > 0.0 {
+            self.no_target_feedback_remaining = (self.no_target_feedback_remaining - dt).max(0.0);
         }
         if self.active_remaining > 0.0 {
             self.active_remaining -= dt;
@@ -2154,17 +2287,21 @@ impl PhaselockPlayState {
             self.active_remaining = 0.0;
             self.orb_position = None;
             self.locked_target_index = None;
+            self.whiff_lockout_remaining = 0.0;
+            self.no_target_feedback_remaining = 0.0;
             self.cooldown_remaining = self.cooldown;
         }
     }
 
     /// Compact HUD label for Phaselock state (`"Phaselock READY"`, `"Phaselock ACTIVE (4.2s)"`,
-    /// `"Phaselock CD (9.5s)"`).
+    /// `"Phaselock CD (9.5s)"`, or `"Phaselock NO TARGET"`).
     pub fn hud_label(&self) -> String {
         if self.is_active() {
             format!("Phaselock ACTIVE ({}s)", fmt_f(f64::from(self.active_remaining), 1))
         } else if self.cooldown_remaining > 0.0 {
             format!("Phaselock CD ({}s)", fmt_f(f64::from(self.cooldown_remaining), 1))
+        } else if self.no_target_feedback_remaining > 0.0 {
+            "Phaselock NO TARGET".to_string()
         } else {
             "Phaselock READY".to_string()
         }
@@ -2175,12 +2312,13 @@ impl PhaselockPlayState {
         let mut hud = PhaselockHudState::default();
         hud.active_target = self
             .locked_target_index
-            .map(|idx| format!("target#{idx}"))
-            .or_else(|| self.orb_position.map(|_| "phaselock_orb".to_string()));
+            .map(|idx| format!("target#{idx}"));
         hud.state_name = Some(if self.is_active() {
             "Active".to_string()
         } else if self.is_on_cooldown() {
             "Cooldown".to_string()
+        } else if self.no_target_feedback_remaining > 0.0 {
+            "NoTarget".to_string()
         } else {
             "Ready".to_string()
         });

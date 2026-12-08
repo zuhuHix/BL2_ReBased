@@ -843,6 +843,147 @@ fn play_world_interact_prompt_and_phaselock_and_pawn_snapshots_work_together() {
 }
 
 #[test]
+fn gameplay_world_phaselock_refuses_friendly_sanctuary_npc_and_empty_air() {
+    let (mut world, ids) = build_synthetic_world(ParityMode::Off);
+    let _wi = alloc_world_info(&mut world, &ids);
+    let ctrl = alloc_actor(&mut world, ids.controller_cls, "WillowPC_0", [0.0; 3], rot_zero(), &ids);
+    let maya = alloc_actor(&mut world, ids.player_pawn_cls, "MayaPawn_0", [0.0, 0.0, 82.0], rot_zero(), &ids);
+    // Friendly Sanctuary NPC (`WillowAIPawn` named `Marcus_0`) standing directly in front of Maya.
+    let _marcus = alloc_actor(&mut world, ids.enemy_pawn_cls, "Marcus_0", [260.0, 0.0, 82.0], rot_zero(), &ids);
+    let skill = alloc_actor(&mut world, ids.skill_cls, "Phaselock_0", [0.0; 3], rot_zero(), &ids);
+    let cd_pool = world.vm.space.alloc(ids.pool_cls, "CooldownPool_0", None, Origin::Runtime).unwrap();
+    write_prop(&mut world, cd_pool, "CurrentValue", Value::Float(0.0));
+    write_prop(&mut world, cd_pool, "MaxValue", Value::Float(13.0));
+    write_prop(&mut world, ctrl, "Pawn", Value::Object(Some(maya)));
+    write_prop(&mut world, ctrl, "ActionSkillCooldownPool", Value::Object(Some(cd_pool)));
+    write_prop(&mut world, maya, "Controller", Value::Object(Some(ctrl)));
+
+    let gw = GameplayWorld::new(
+        world,
+        flat_arena(),
+        empty_nav(),
+        Gun::new(Ok(synthetic_gun_stats())),
+        true,
+    )
+    .unwrap()
+    .with_player_handles(Some(ctrl), Some(maya))
+    .with_phaselock(Some(skill), Some(cd_pool));
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 82.0], rot_zero()),
+        None,
+        Rc::clone(&stats),
+    )
+    .with_gameplay_world(Box::new(gw));
+
+    // Marcus must be classified as non-enemy (PawnRole::Pawn) and pressing F must NOT phaselock him or trigger cooldown.
+    let snap = sim
+        .step(
+            &[
+                HostCommand::Play(PlayInput::default()),
+                HostCommand::PlayActions(PlayActions::new(false, false, true)),
+            ],
+            FRAME_60,
+        )
+        .unwrap();
+    let snaps = snap.pawn_snapshots.as_ref().expect("pawn_snapshots");
+    assert!(
+        snaps.iter().any(|s| s.actor.path.contains("Marcus_0") && s.role == PawnRole::Pawn),
+        "friendly Sanctuary NPC must not be classified as PawnRole::Enemy: {snaps:?}"
+    );
+    assert_eq!(stats.borrow().phaselock_casts, 0, "friendly Sanctuary NPC must never be phaselocked");
+    assert!(snap.phaselock_orb.is_none());
+    let pl_hud = snap.hud.as_ref().and_then(|h| h.phaselock.as_ref()).expect("NoTarget HUD state");
+    assert_eq!(pl_hud.state_name.as_deref(), Some("NoTarget"));
+    assert!(!pl_hud.lifted && !pl_hud.on_cooldown);
+
+    // Transient `NoTarget` must expire cleanly on subsequent ticks (never remain sticky in GameplayWorld).
+    let mut later = snap;
+    for _ in 0..70 {
+        later = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    }
+    assert!(
+        later.hud.as_ref().and_then(|h| h.phaselock.as_ref()).is_none(),
+        "transient NoTarget must expire after 1.0 s, got {:?}",
+        later.hud.as_ref().and_then(|h| h.phaselock.as_ref())
+    );
+}
+
+#[test]
+fn gameplay_world_phaselock_cooldown_not_clobbered_by_empty_press_and_fov_alignment() {
+    let (mut world, ids) = build_synthetic_world(ParityMode::Off);
+    let _wi = alloc_world_info(&mut world, &ids);
+    let ctrl = alloc_actor(&mut world, ids.controller_cls, "WillowPC_0", [0.0; 3], rot_zero(), &ids);
+    let maya = alloc_actor(&mut world, ids.player_pawn_cls, "MayaPawn_0", [0.0, 0.0, 82.0], rot_zero(), &ids);
+    let skill = alloc_actor(&mut world, ids.skill_cls, "Phaselock_0", [0.0; 3], rot_zero(), &ids);
+    let cd_pool = world.vm.space.alloc(ids.pool_cls, "CooldownPool_0", None, Origin::Runtime).unwrap();
+    // Seed active cooldown (8.0 / 13.0 s remaining) with zero enemies in the world.
+    write_prop(&mut world, cd_pool, "CurrentValue", Value::Float(8.0));
+    write_prop(&mut world, cd_pool, "MaxValue", Value::Float(13.0));
+    write_prop(&mut world, ctrl, "Pawn", Value::Object(Some(maya)));
+    write_prop(&mut world, ctrl, "ActionSkillCooldownPool", Value::Object(Some(cd_pool)));
+    write_prop(&mut world, maya, "Controller", Value::Object(Some(ctrl)));
+
+    let gw = GameplayWorld::new(
+        world,
+        flat_arena(),
+        empty_nav(),
+        Gun::new(Ok(synthetic_gun_stats())),
+        true,
+    )
+    .unwrap()
+    .with_player_handles(Some(ctrl), Some(maya))
+    .with_phaselock(Some(skill), Some(cd_pool))
+    .with_fov_deg(crate::play::PLAY_DEFAULT_FOV_DEG);
+
+    // Medium 1: GameplayWorld's HostInteract matches PlayWorld's 90 deg FOV and GD_Autoaim.Default parameters.
+    assert!(
+        (gw.interact().vertical_fov_deg() - crate::play::vertical_fov_deg_for(90.0)).abs() < 1e-6,
+        "GameplayWorld vertical FOV must match vertical_fov_deg_for(90.0)"
+    );
+    assert_eq!(gw.interact().phaselock_auto_aim(), crate::loadout::phaselock_auto_aim());
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 82.0], rot_zero()),
+        None,
+        Rc::clone(&stats),
+    )
+    .with_gameplay_world(Box::new(gw));
+
+    // Medium 2: pressing F into empty air while on cooldown must preserve cooldown HUD state, not overwrite with NoTarget.
+    let snap = sim
+        .step(
+            &[
+                HostCommand::Play(PlayInput::default()),
+                HostCommand::PlayActions(PlayActions::new(false, false, true)),
+            ],
+            FRAME_60,
+        )
+        .unwrap();
+    let pl_hud = snap
+        .hud
+        .as_ref()
+        .and_then(|h| h.phaselock.as_ref())
+        .expect("cooldown HUD state preserved");
+    assert!(pl_hud.on_cooldown, "cooldown flag must remain true when pressing F into empty air");
+    assert_ne!(
+        pl_hud.state_name.as_deref(),
+        Some("NoTarget"),
+        "pressing F on cooldown must not clobber HUD state with NoTarget"
+    );
+    assert!(
+        pl_hud.cooldown_remaining.is_some_and(|r| r > 7.0 && r <= 8.0),
+        "expected preserved cooldown remaining in (7.0, 8.0], got {:?}",
+        pl_hud.cooldown_remaining
+    );
+    assert_eq!(stats.borrow().phaselock_casts, 0);
+}
+
+#[test]
 fn play_world_down_constraints_gate_ffyl_and_apply_respawn_handoff() {
     // Scripted GameplayStep simulating Alive -> Downed (FFYL) -> BleedingOut -> RespawnHandoff.
     struct DownScript {
@@ -1511,7 +1652,17 @@ fn g4_loadout_switching_firing_phaselock_and_script_directives() {
     assert_eq!(parsed.actions_for(2).slot_select, Some(4));
     assert!(parsed.actions_for(3).phaselock);
 
-    // 2. Scripted PlayWorld with loadout switches slots, fires (emitting ShotVfxEvent + recoil), and casts Phaselock.
+    // 2. Scripted PlayWorld with loadout switches slots, fires (emitting ShotVfxEvent + recoil), and casts Phaselock
+    //    against a hostile enemy in clear view (never spawning a fake mid-air orb when empty).
+    let enemy_snap = WorldPawnSnapshot::from_actor(crate::world::PawnActor {
+        path: "TestArena.TheWorld.PersistentLevel.BanditRaider_0".to_string(),
+        class: "WillowGame.WillowAIPawn".to_string(),
+        archetype: None,
+        location: [600.0, 0.0, 90.0],
+        rotation: rot_zero(),
+    })
+    .with_role(PawnRole::Enemy)
+    .with_pose_state(PawnPoseState::Alive);
     let stats = Rc::new(RefCell::new(PlayStats::default()));
     let mut sim = PlayWorld::new(
         flat_arena(),
@@ -1520,6 +1671,7 @@ fn g4_loadout_switching_firing_phaselock_and_script_directives() {
         Rc::clone(&stats),
     )
     .with_loadout(loadout.clone())
+    .with_pawn_snapshots(vec![enemy_snap])
     .with_play_script(parsed);
 
     let mut saw_slot_2 = false;
