@@ -292,11 +292,44 @@ fn check_actor(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     Ok(())
 }
 
+/// Off-only opt-in service allowing `Actor.SetBase` on a hard-attached actor whose `Location` and `Rotation`
+/// coincide with its turned, unit-scaled, zero-pivot base (`RelativeLocation = (0,0,0)`, `RelativeRotation = (0,0,0)`),
+/// used by `ow-host` when spawning `PawnInteractionProxy` on a rotated `PlayerStart` (UNVERIFIED).
+#[derive(Debug, Default)]
+pub struct AllowCoincidentTurnedHardAttach;
+
+/// Enables [`AllowCoincidentTurnedHardAttach`] in `ParityMode::Off` (no-op if already installed; refused under
+/// `ParityMode::Reference`).
+pub fn enable_coincident_turned_hard_attach(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ow_core::ParityMode::Off {
+        return Err(NotYet::not_ported(
+            "AllowCoincidentTurnedHardAttach under ParityMode::Reference",
+            RECORD,
+        )
+        .into());
+    }
+    if vm.service::<AllowCoincidentTurnedHardAttach>().is_none() {
+        vm.add_service(AllowCoincidentTurnedHardAttach)?;
+        vm.log.push(
+            "harness input: enable coincident turned hard-attach identity pose in SetBase (UNVERIFIED)".into(),
+        );
+    }
+    Ok(())
+}
+
+/// How step 8 writes `RelativeLocation` and `RelativeRotation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoseMode {
+    None,
+    Standard,
+    CoincidentIdentity,
+}
+
 /// What `Actor.SetBase` steps 6-10 do when steps 2-5 do not early-return.
 struct ActorBodyPlan {
     old: Option<ObjRef>,
     new: Option<ObjRef>,
-    pose: bool,
+    pose: PoseMode,
 }
 
 /// What the commit does.
@@ -327,15 +360,25 @@ fn check_receiver(vm: &Vm, receiver: ObjRef) -> Result<(), VmError> {
 }
 
 /// The checks of the receiver and the new base that step 8 needs (also run again after `Detach`).
-fn check_pose(vm: &Vm, receiver: ObjRef, new: Option<ObjRef>) -> Result<bool, VmError> {
+fn check_pose(vm: &Vm, receiver: ObjRef, new: Option<ObjRef>) -> Result<PoseMode, VmError> {
     check_receiver(vm, receiver)?;
-    let Some(new) = new else { return Ok(false) };
+    let Some(new) = new else { return Ok(PoseMode::None) };
     check_actor(vm, new)?;
     if flag(vm, new, "bWorldGeometry")? {
-        return Ok(false);
+        return Ok(PoseMode::None);
     }
     let hard = flag(vm, receiver, "bHardAttach")?;
     let simulated = role_is(vm, receiver, "ROLE_SimulatedProxy")?;
+    // Off-only opt-in for coincident hard-attach on a turned base (e.g. PawnInteractionProxy on a rotated
+    // PlayerStart): M_base^-1 * M_base = I -> zero RelativeLocation and zero RelativeRotation (UNVERIFIED).
+    if hard
+        && !simulated
+        && vm.parity == ow_core::ParityMode::Off
+        && vm.service::<AllowCoincidentTurnedHardAttach>().is_some()
+        && coincident_identity(vm, receiver, new)?
+    {
+        return Ok(PoseMode::CoincidentIdentity);
+    }
     // The identity case (NATIVE_PAWN_INTERACTION_PROXY.md section 5): a hard-attached receiver that is not a simulated
     // proxy, sitting exactly on an unturned, unscaled, unpivoted base, gets a zero relative pose; any other is the full
     // inverse's `NotRead`.
@@ -349,8 +392,10 @@ fn check_pose(vm: &Vm, receiver: ObjRef, new: Option<ObjRef>) -> Result<bool, Vm
         if !is_zero_rotation(vm, &base_rotation)? || !is_normalised(vm, &rotation) {
             return Err(NotYet::not_read(TURNED, RECORD).into());
         }
+        Ok(PoseMode::Standard)
+    } else {
+        Ok(PoseMode::None)
     }
-    Ok(pose)
 }
 
 /// Whether every float field of the vector struct `v` is `want` (a missing or non-float field is a data error).
@@ -369,6 +414,13 @@ fn vector_is(vm: &Vm, v: &Value, want: f32, what: &str) -> Result<bool, VmError>
 /// base's `Rotation` zero, `DrawScale` 1, `DrawScale3D` (1, 1, 1) and `PrePivot` zero. The base's three scale fields
 /// must be declared (a float and two structs), else `VmError::Script`. Reads only.
 fn identity(vm: &Vm, receiver: ObjRef, new: ObjRef) -> Result<bool, VmError> {
+    let base_rotation = structure(vm, new, "Rotation")?;
+    Ok(coincident_identity(vm, receiver, new)? && is_zero_rotation(vm, &base_rotation)?)
+}
+
+/// Coincident pose regardless of `new.Rotation`: receiver's `Location` (finite) and `Rotation` equal the base's,
+/// `DrawScale` 1, `DrawScale3D` (1, 1, 1) and `PrePivot` zero. Reads only.
+fn coincident_identity(vm: &Vm, receiver: ObjRef, new: ObjRef) -> Result<bool, VmError> {
     let scale = match field(vm, new, "DrawScale")? {
         (PropKind::Float, Value::Float(f)) => f,
         (k, _) => return Err(script(format!("DrawScale is declared as {}, not a float", k.kind_name()))),
@@ -382,10 +434,19 @@ fn identity(vm: &Vm, receiver: ObjRef, new: ObjRef) -> Result<bool, VmError> {
     Ok(finite(&location)
         && location == base_location
         && rotation == base_rotation
-        && is_zero_rotation(vm, &base_rotation)?
         && scale == 1.0
         && vector_is(vm, &scale_3d, 1.0, "DrawScale3D")?
         && vector_is(vm, &pivot, 0.0, "PrePivot")?)
+}
+
+fn zero_rotator(template: &Value) -> Value {
+    let mut out = template.clone();
+    if let Some(s) = out.struct_mut() {
+        for f in &mut s.fields {
+            *f = Value::Int(0);
+        }
+    }
+    out
 }
 
 /// `SetBase(new, new_floor, None, 'None')` preflight for native callers (`SetPhysics` `BASE_CLEAR` and `FindBase`
@@ -597,11 +658,21 @@ fn commit(vm: &mut Vm, receiver: ObjRef, plan: &Plan, b_notify_actor: bool) -> R
             && !flag(vm, new, "bWorldGeometry")?
         {
             // Step 8.
-            if pose {
-                let relative = minus(vm, &structure(vm, receiver, "Location")?, &structure(vm, new, "Location")?);
-                write(vm, receiver, "RelativeLocation", relative)?;
-                let rotation = structure(vm, receiver, "Rotation")?;
-                write(vm, receiver, "RelativeRotation", rotation)?;
+            match pose {
+                PoseMode::None => {}
+                PoseMode::Standard => {
+                    let relative = minus(vm, &structure(vm, receiver, "Location")?, &structure(vm, new, "Location")?);
+                    write(vm, receiver, "RelativeLocation", relative)?;
+                    let rotation = structure(vm, receiver, "Rotation")?;
+                    write(vm, receiver, "RelativeRotation", rotation)?;
+                }
+                PoseMode::CoincidentIdentity => {
+                    let loc = structure(vm, receiver, "Location")?;
+                    let relative = minus(vm, &loc, &loc);
+                    write(vm, receiver, "RelativeLocation", relative)?;
+                    let zero_rot = zero_rotator(&structure(vm, receiver, "Rotation")?);
+                    write(vm, receiver, "RelativeRotation", zero_rot)?;
+                }
             }
             // Step 9.
             let mut attached = objects(vm, new, "Attached")?;

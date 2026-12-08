@@ -79,8 +79,8 @@ use ow_object::value::Value;
 use ow_vm::api::{NativePack, Vm};
 use ow_vm::error::VmError;
 use ow_world::actors::ROLE_SIMULATED_PROXY;
-use ow_world::world::mapload::bringup::{BringUpOptions, MapBringUp, RouteMode, bring_up_map_for_play};
-use ow_world::world::mapload::game_info::{GameInfoInput, installed_default_game};
+use ow_world::world::mapload::bringup::{BringUpOptions, MapBringUp, RouteMode, bring_up_map_for_play_with};
+use ow_world::world::mapload::game_info::{GameInfoOptions, installed_default_game, installed_default_server_game};
 use ow_world::world::mapload::player::{
     NetIdAnswer, PlayActor, PlayActorInput, PlayActorOutcome, make_local_player, spawn_play_actor,
 };
@@ -1149,7 +1149,13 @@ pub fn run_physics_step_with_matinee(
         "PHYS_None" => Ok(()),
         "PHYS_Interpolating" => physics_step_with_matinee(vm, actor, bindings, runtime).map_err(VmError::NotYet),
         "PHYS_Rotating" => ow_world::world::physics::perform_physics_rotating(vm, actor, dt),
-        "PHYS_Walking" => ow_world::world::physics::perform_physics_walking(vm, actor, dt),
+        "PHYS_Walking" => {
+            if is_host_mover_driven_player_pawn(vm, actor) {
+                Ok(())
+            } else {
+                ow_world::world::physics::perform_physics_walking(vm, actor, dt)
+            }
+        }
         "PHYS_NavMeshWalking" => ow_world::world::physics::perform_physics_nav_mesh_walking(vm, actor, dt),
         _ => {
             let driver = Driver::of(bindings, actor);
@@ -1157,6 +1163,27 @@ pub fn run_physics_step_with_matinee(
             physics_rule(&mode, &class, &driver, vm.parity).map_err(VmError::NotYet)
         }
     }
+}
+
+/// Whether `actor` is a live local player's possessed pawn whose 3D walking/floor physics is owned by `ow-host`'s H4
+/// `Mover` (no VM floor `Base`, `NoLevelBaseSearch` active, `ParityMode::Off` only; UNVERIFIED).
+fn is_host_mover_driven_player_pawn(vm: &Vm, actor: ObjRef) -> bool {
+    if vm.parity != ParityMode::Off
+        || vm.service::<ow_world::world::set_physics::NoLevelBaseSearch>().is_none()
+        || read_scalar_object(&vm.space, actor, "Base").is_some()
+    {
+        return false;
+    }
+    let Ok(actors) = ow_world::actors::actors_of(vm) else {
+        return false;
+    };
+    let Ok(guard) = actors.try_borrow() else {
+        return false;
+    };
+    guard.local_players().iter().any(|&ctrl| {
+        vm.space.heap.get(ctrl).is_ok_and(|o| !o.destroyed)
+            && read_scalar_object(&vm.space, ctrl, "Pawn") == Some(actor)
+    })
 }
 
 /// Installs the host's physics step together with [`matinee::MatineeRuntime`] (lanes H-WORLD-TICK1 & H-WORLD-TICK2):
@@ -1204,6 +1231,129 @@ pub fn play_balance() -> Result<BalanceState, String> {
     Ok(BalanceState::new(snapshot))
 }
 
+/// Host-level Off-only `SpawnCollision` stand-in (UNVERIFIED): reports no BSP blocking (the host's H4
+/// `CollisionWorld` owns physical scene collision) and maps each placed map actor's primitive components to the
+/// owning actor's world pivot bounds (`actor_bounds`) so distant unloaded map primitives (`StaticMeshComponent`, etc.)
+/// are culled cleanly before their unloaded flags are read (`ow_world::placement::actor_walk`).
+#[derive(Default)]
+struct HostSpawnCollision {
+    component_bounds: RefCell<ow_core::DetMap<ObjRef, ow_world::placement::Bounds>>,
+}
+
+impl HostSpawnCollision {
+    fn index_world_actors(&self, vm: &Vm) {
+        let Some(actors) = vm.service::<ow_world::actors::Actors>() else {
+            return;
+        };
+        let Ok(actors) = actors.try_borrow() else {
+            return;
+        };
+        let Ok(mut map) = self.component_bounds.try_borrow_mut() else {
+            return;
+        };
+        let space = &vm.space;
+        for &actor in actors.list() {
+            let Ok((loc, _)) = transform(space, actor) else {
+                continue;
+            };
+            let b = ow_world::placement::Bounds { min: loc, max: loc };
+            if !b.is_sound() {
+                continue;
+            }
+            let Ok(obj) = space.heap.get(actor) else {
+                continue;
+            };
+            let cls = obj.class;
+            if let Some(p) = space.prop(cls, "CollisionComponent")
+                && let Ok(Value::Object(Some(comp))) = space.read(actor, PropAddr::scalar(p))
+            {
+                map.insert(*comp, b);
+            }
+            if let Some(p) = space.prop(cls, "Components")
+                && let Ok(val) = space.read(actor, PropAddr::scalar(p))
+            {
+                for elem in val.elements().unwrap_or(&[]) {
+                    if let Value::Object(Some(comp)) = elem {
+                        map.insert(*comp, b);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl ow_world::placement::SpawnCollision for HostSpawnCollision {
+    fn box_test(
+        &self,
+        _extent: [f32; 3],
+        _at: [f32; 3],
+        _mode: ow_world::placement::Mode,
+    ) -> Result<ow_world::placement::Test, VmError> {
+        Ok(ow_world::placement::Test::Clear)
+    }
+
+    fn box_sweep(
+        &self,
+        _extent: [f32; 3],
+        _start: [f32; 3],
+        _end: [f32; 3],
+    ) -> Result<ow_world::placement::Sweep, VmError> {
+        Ok(ow_world::placement::Sweep::Clear)
+    }
+
+    fn point_sweep(&self, _start: [f32; 3], _end: [f32; 3]) -> Result<ow_world::placement::Sweep, VmError> {
+        Ok(ow_world::placement::Sweep::Clear)
+    }
+
+    fn actor_bounds(
+        &self,
+        space: &ObjectSpace,
+        primitive: ObjRef,
+    ) -> Result<Option<ow_world::placement::Bounds>, VmError> {
+        if let Ok(map) = self.component_bounds.try_borrow()
+            && let Some(b) = map.get(&primitive).copied()
+        {
+            return Ok(Some(b));
+        }
+        let Some(owner) = space.heap.get(primitive).ok().and_then(|o| o.outer) else {
+            return Ok(None);
+        };
+        let Ok((loc, _)) = transform(space, owner) else {
+            return Ok(None);
+        };
+        let b = ow_world::placement::Bounds { min: loc, max: loc };
+        Ok(b.is_sound().then_some(b))
+    }
+
+    fn holds_no_geometry(&self) -> bool {
+        true
+    }
+}
+
+/// Off-only default `MissionConditionAnswers` for standalone `ow-host` worlds without an active save/mission bridge
+/// (all missions are `NotStarted` and not complete; UNVERIFIED).
+struct HostEmptyMissionConditions;
+
+impl ow_vm::mission_conditions::MissionConditionAnswers for HostEmptyMissionConditions {
+    fn verdict(&self, vm: &Vm, condition: ObjRef) -> Result<bool, VmError> {
+        let cls = vm.space.heap.get(condition)?.class;
+        if let Some(p) = vm.space.prop(cls, "MissionStatesToLinkTo")
+            && let Ok(Value::Struct(s)) = vm.space.read(condition, PropAddr::scalar(p))
+            && let Some(layout) = vm.space.classes.struct_layout(s.ty)
+            && let Some(id) = vm.space.names.find("bNotStarted")
+            && let Some((idx, _)) = layout.field(id)
+            && let Some(Value::Bool(b)) = s.fields.get(idx as usize)
+        {
+            return Ok(*b);
+        }
+        Ok(false)
+    }
+
+    fn mission_complete(&self, _vm: &Vm, _mission: ObjRef) -> Result<bool, VmError> {
+        Ok(false)
+    }
+}
+
 /// Registers the Off-mode native packs and engine services required for map bring-up and local-player spawn,
 /// matching `ow-cli`'s `combat::world` and `combat::map_route::build`. No-op in `ParityMode::Reference`.
 pub fn register_host_off_packs(vm: &mut Vm) -> Result<(), VmError> {
@@ -1228,6 +1378,294 @@ pub fn register_host_off_packs(vm: &mut Vm) -> Result<(), VmError> {
     ow_ai::awareness::vm::Pack.register(vm)?;
     ow_inventory::globals::register(vm)?;
     ow_behavior::kernel::natives::register_kernel_getter(vm)?;
+    // Standalone map login / player-spawn natives (Off only, keep-existing — registered AFTER combat/skills/inventory
+    // packs so verified crate bindings like Pawn.SetAnchor and Controller.IsUsingVehicleEx are never shadowed; UNVERIFIED).
+    ow_world::world::player_login::register(vm)?;
+    // Host-level spawn placement collision stand-in and opt-in headless harness services matching `ow-cli`'s
+    // `slice_gate` (Off only; UNVERIFIED).
+    let host_col = Rc::new(HostSpawnCollision::default());
+    vm.add_service(Rc::clone(&host_col))?;
+    ow_world::placement::install_collision(vm, host_col)?;
+    ow_world::world::set_physics::enable_no_level_base_search(vm)?;
+    ow_world::world::set_base::enable_coincident_turned_hard_attach(vm)?;
+    ow_world::world::proxy_natives::enable_nothing_touched(vm)?;
+    ow_world::world::actor_trace::enable_no_level_world_geometry_trace_miss(vm)?;
+    ow_combat::bcyl_tail::enable_trace_component_miss(vm)?;
+    ow_combat::combat_music::enable_threat_model_no_op(vm)?;
+    ow_combat::bleed_natives::enable_headless_presentation(vm)?;
+    ow_combat::bleed_natives::enable_headless_no_geometry_teleport(vm)?;
+    ow_combat::xp::enable_headless_xp_presentation_no_op(vm)?;
+    ow_combat::links5_13_14::enable_down_telemetry_no_op(vm)?;
+    ow_inventory::link6::enable_audio_stand_in(vm)?;
+    ow_inventory::pickup_targeting::enable_no_level_line_check(vm)?;
+    if vm.service::<ow_vm::mission_conditions::MissionConditions>().is_none() {
+        ow_vm::mission_conditions::install(vm, Rc::new(HostEmptyMissionConditions))?;
+    }
+    // Presentation-only UI movie queries/spawns (host Off only, keep-existing so `ow-mission`'s screen binding is never
+    // shadowed; UNVERIFIED).
+    if !vm.is_bound_in("WillowGame", "WillowGFxUIManager.GetPlayingMovie()") {
+        vm.register_native_in(
+            "WillowGame",
+            "WillowGFxUIManager.GetPlayingMovie()",
+            Rc::new(|c| {
+                if c.vm.parity != ParityMode::Off {
+                    return Err(ow_core::NotYet::not_ported(
+                        "WillowGFxUIManager.GetPlayingMovie under ParityMode::Reference",
+                        ow_world::world::player_login::RECORD,
+                    )
+                    .into());
+                }
+                let me = c.this.ok_or_else(|| VmError::Script {
+                    function: "WillowGFxUIManager.GetPlayingMovie".into(),
+                    message: "called without a WillowGFxUIManager receiver".into(),
+                })?;
+                if c.vm.space.heap.get(me)?.destroyed {
+                    return Err(VmError::Script {
+                        function: "WillowGFxUIManager.GetPlayingMovie".into(),
+                        message: "receiver WillowGFxUIManager is destroyed".into(),
+                    });
+                }
+                Ok(Value::Object(None))
+            }),
+        )?;
+    }
+    if !vm.is_bound_in("GearboxFramework", "GFxMovieDefinition.SpawnPlayerMovie(object,interface,object)") {
+        vm.register_native_in(
+            "GearboxFramework",
+            "GFxMovieDefinition.SpawnPlayerMovie(object,interface,object)",
+            Rc::new(|c| {
+                if c.vm.parity != ParityMode::Off {
+                    return Err(ow_core::NotYet::not_ported(
+                        "GFxMovieDefinition.SpawnPlayerMovie under ParityMode::Reference",
+                        ow_world::world::player_login::RECORD,
+                    )
+                    .into());
+                }
+                let me = c.this.ok_or_else(|| VmError::Script {
+                    function: "GFxMovieDefinition.SpawnPlayerMovie".into(),
+                    message: "called without a GFxMovieDefinition receiver".into(),
+                })?;
+                if c.vm.space.heap.get(me)?.destroyed {
+                    return Err(VmError::Script {
+                        function: "GFxMovieDefinition.SpawnPlayerMovie".into(),
+                        message: "receiver GFxMovieDefinition is destroyed".into(),
+                    });
+                }
+                Ok(Value::Object(None))
+            }),
+        )?;
+    }
+    // Editor sprite detach on Trigger spawn/init (presentation-only no-op in host Off; UNVERIFIED).
+    if !vm.is_bound_in("Engine", "Trigger.TriggerDetachSprites()") {
+        vm.register_native_in(
+            "Engine",
+            "Trigger.TriggerDetachSprites()",
+            Rc::new(|c| {
+                if c.vm.parity != ParityMode::Off {
+                    return Err(ow_core::NotYet::not_ported(
+                        "Trigger.TriggerDetachSprites under ParityMode::Reference",
+                        ow_world::world::player_login::RECORD,
+                    )
+                    .into());
+                }
+                let me = c.this.ok_or_else(|| VmError::Script {
+                    function: "Trigger.TriggerDetachSprites".into(),
+                    message: "called without a Trigger receiver".into(),
+                })?;
+                if c.vm.space.heap.get(me)?.destroyed {
+                    return Err(VmError::Script {
+                        function: "Trigger.TriggerDetachSprites".into(),
+                        message: "receiver Trigger is destroyed".into(),
+                    });
+                }
+                Ok(Value::None)
+            }),
+        )?;
+    }
+    // `WillowPlayerPawn.GetAwesomeLevel()` / `WillowPawn.GetAwesomeLevel()` (host Off only, keep-existing; UNVERIFIED).
+    for key in ["WillowPlayerPawn.GetAwesomeLevel()", "WillowPawn.GetAwesomeLevel()"] {
+        if !vm.is_bound_in("WillowGame", key) {
+            vm.register_native_in(
+                "WillowGame",
+                key,
+                Rc::new(|c| {
+                    if c.vm.parity != ParityMode::Off {
+                        return Err(ow_core::NotYet::not_ported(
+                            "WillowPlayerPawn.GetAwesomeLevel under ParityMode::Reference",
+                            ow_world::world::player_login::RECORD,
+                        )
+                        .into());
+                    }
+                    let me = c.this.ok_or_else(|| VmError::Script {
+                        function: "WillowPlayerPawn.GetAwesomeLevel".into(),
+                        message: "called without a WillowPawn receiver".into(),
+                    })?;
+                    if c.vm.space.heap.get(me)?.destroyed {
+                        return Err(VmError::Script {
+                            function: "WillowPlayerPawn.GetAwesomeLevel".into(),
+                            message: "receiver WillowPawn is destroyed".into(),
+                        });
+                    }
+                    let cls = c.vm.space.heap.get(me)?.class;
+                    let level = c
+                        .vm
+                        .space
+                        .prop(cls, "AwesomeLevel")
+                        .and_then(|p| c.vm.space.read(me, PropAddr::scalar(p)).ok())
+                        .and_then(|v| match v {
+                            Value::Int(n) => Some(*n),
+                            Value::Float(f) => Some(*f as i32),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    Ok(Value::Int(level))
+                }),
+            )?;
+        }
+    }
+    // `WillowPlayerController.ReloadDefaultSaveGame()` (host Off only, keep-existing; no save file loaded during
+    // standalone map bring-up; UNVERIFIED).
+    if !vm.is_bound_in("WillowGame", "WillowPlayerController.ReloadDefaultSaveGame()") {
+        vm.register_native_in(
+            "WillowGame",
+            "WillowPlayerController.ReloadDefaultSaveGame()",
+            Rc::new(|c| {
+                if c.vm.parity != ParityMode::Off {
+                    return Err(ow_core::NotYet::not_ported(
+                        "WillowPlayerController.ReloadDefaultSaveGame under ParityMode::Reference",
+                        ow_world::world::player_login::RECORD,
+                    )
+                    .into());
+                }
+                let me = c.this.ok_or_else(|| VmError::Script {
+                    function: "WillowPlayerController.ReloadDefaultSaveGame".into(),
+                    message: "called without a WillowPlayerController receiver".into(),
+                })?;
+                if c.vm.space.heap.get(me)?.destroyed {
+                    return Err(VmError::Script {
+                        function: "WillowPlayerController.ReloadDefaultSaveGame".into(),
+                        message: "receiver WillowPlayerController is destroyed".into(),
+                    });
+                }
+                Ok(Value::None)
+            }),
+        )?;
+    }
+    // `GearboxPlayerController.GenerateNewSessionGuid()` (host Off only, keep-existing; offline telemetry session GUID
+    // no-op; UNVERIFIED).
+    if !vm.is_bound_in("GearboxFramework", "GearboxPlayerController.GenerateNewSessionGuid()") {
+        vm.register_native_in(
+            "GearboxFramework",
+            "GearboxPlayerController.GenerateNewSessionGuid()",
+            Rc::new(|c| {
+                if c.vm.parity != ParityMode::Off {
+                    return Err(ow_core::NotYet::not_ported(
+                        "GearboxPlayerController.GenerateNewSessionGuid under ParityMode::Reference",
+                        ow_world::world::player_login::RECORD,
+                    )
+                    .into());
+                }
+                let me = c.this.ok_or_else(|| VmError::Script {
+                    function: "GearboxPlayerController.GenerateNewSessionGuid".into(),
+                    message: "called without a GearboxPlayerController receiver".into(),
+                })?;
+                if c.vm.space.heap.get(me)?.destroyed {
+                    return Err(VmError::Script {
+                        function: "GearboxPlayerController.GenerateNewSessionGuid".into(),
+                        message: "receiver GearboxPlayerController is destroyed".into(),
+                    });
+                }
+                Ok(Value::None)
+            }),
+        )?;
+    }
+    // `WillowLeviathanService.NewPlaySession(object)` (host Off only, keep-existing; offline telemetry no-op;
+    // UNVERIFIED).
+    if !vm.is_bound_in("WillowGame", "WillowLeviathanService.NewPlaySession(object)") {
+        vm.register_native_in(
+            "WillowGame",
+            "WillowLeviathanService.NewPlaySession(object)",
+            Rc::new(|c| {
+                if c.vm.parity != ParityMode::Off {
+                    return Err(ow_core::NotYet::not_ported(
+                        "WillowLeviathanService.NewPlaySession under ParityMode::Reference",
+                        ow_world::world::player_login::RECORD,
+                    )
+                    .into());
+                }
+                Ok(Value::None)
+            }),
+        )?;
+    }
+    // `MissionTracker.IsDataValid()` / `ValidateData()` (host Off only, keep-existing so `ow-mission`'s bridge
+    // bindings are never shadowed; reads/writes `bDataValidated`; UNVERIFIED).
+    if !vm.is_bound_in("WillowGame", "MissionTracker.IsDataValid()") {
+        vm.register_native_in(
+            "WillowGame",
+            "MissionTracker.IsDataValid()",
+            Rc::new(|c| {
+                if c.vm.parity != ParityMode::Off {
+                    return Err(ow_core::NotYet::not_ported(
+                        "MissionTracker.IsDataValid under ParityMode::Reference",
+                        ow_world::world::player_login::RECORD,
+                    )
+                    .into());
+                }
+                let me = c.this.ok_or_else(|| VmError::Script {
+                    function: "MissionTracker.IsDataValid".into(),
+                    message: "called without a MissionTracker receiver".into(),
+                })?;
+                if c.vm.space.heap.get(me)?.destroyed {
+                    return Err(VmError::Script {
+                        function: "MissionTracker.IsDataValid".into(),
+                        message: "receiver MissionTracker is destroyed".into(),
+                    });
+                }
+                let cls = c.vm.space.heap.get(me)?.class;
+                let valid = c
+                    .vm
+                    .space
+                    .prop(cls, "bDataValidated")
+                    .and_then(|p| c.vm.space.read(me, PropAddr::scalar(p)).ok())
+                    .and_then(|v| match v {
+                        Value::Bool(b) => Some(*b),
+                        _ => None,
+                    })
+                    .unwrap_or(false);
+                Ok(Value::Bool(valid))
+            }),
+        )?;
+    }
+    if !vm.is_bound_in("WillowGame", "MissionTracker.ValidateData()") {
+        vm.register_native_in(
+            "WillowGame",
+            "MissionTracker.ValidateData()",
+            Rc::new(|c| {
+                if c.vm.parity != ParityMode::Off {
+                    return Err(ow_core::NotYet::not_ported(
+                        "MissionTracker.ValidateData under ParityMode::Reference",
+                        ow_world::world::player_login::RECORD,
+                    )
+                    .into());
+                }
+                let me = c.this.ok_or_else(|| VmError::Script {
+                    function: "MissionTracker.ValidateData".into(),
+                    message: "called without a MissionTracker receiver".into(),
+                })?;
+                if c.vm.space.heap.get(me)?.destroyed {
+                    return Err(VmError::Script {
+                        function: "MissionTracker.ValidateData".into(),
+                        message: "receiver MissionTracker is destroyed".into(),
+                    });
+                }
+                let cls = c.vm.space.heap.get(me)?.class;
+                if let Some(p) = c.vm.space.prop(cls, "bDataValidated") {
+                    c.vm.space.write(me, PropAddr::scalar(p), Value::Bool(true))?;
+                }
+                Ok(Value::None)
+            }),
+        )?;
+    }
     Ok(())
 }
 
@@ -1272,6 +1710,31 @@ fn set_up_globals(world: &mut World, notes: &mut Vec<String>) -> Result<(), VmEr
     Ok(())
 }
 
+/// Classes constructed via UnrealScript `new` during `WillowCoopGameInfo` / `WillowPlayerController` / `WillowHUD`
+/// bring-up whose CDOs must be resident before `spawn_play_actor` (`NATIVE_VM_INTERP_EVAL_GAPS.md`, UNVERIFIED).
+const BRINGUP_NEW_CDOS: [&str; 4] = [
+    "WillowGame.WillowPauseTicker",
+    "Engine.MaterialInstanceConstant",
+    "WillowGame.WillowGFxUIManager",
+    "WillowGame.InstancedDesignerAttribute",
+];
+
+fn preload_bringup_cdos(world: &mut World, notes: &mut Vec<String>) -> Result<(), VmError> {
+    record_harness_note(
+        world,
+        notes,
+        format!(
+            "harness input: preload CDOs for UnrealScript `new` during login bring-up ({}; UNVERIFIED)",
+            BRINGUP_NEW_CDOS.join(", ")
+        ),
+    );
+    for path in BRINGUP_NEW_CDOS {
+        world.vm.defs.class_default(&mut world.vm.space, path)?;
+        world.vm.log.extend(world.vm.defs.take_log());
+    }
+    Ok(())
+}
+
 /// Runs Off-mode `bring_up_map_for_play` (`RouteMode::EveryActor`, `reset_time: true`) and `spawn_play_actor`
 /// (`NetIdAnswer::Empty`, `ROLE_SIMULATED_PROXY`) on a world whose map is already loaded, matching
 /// `combat::map_route::build`. Logs every harness input transparently to `world.vm.log` and `notes`.
@@ -1282,9 +1745,28 @@ pub fn bring_up_play_world(
     player: ObjRef,
     notes: &mut Vec<String>,
 ) -> Result<PlayBringUp, VmError> {
-    let input = GameInfoInput { options: "", default_game };
+    bring_up_play_world_with(world, map, default_game, default_game, player, notes)
+}
+
+/// Runs Off-mode `bring_up_map_for_play_with` (passing both `default_game` and `default_server_game`) and
+/// `spawn_play_actor` on a world whose map is already loaded.
+pub fn bring_up_play_world_with(
+    world: &mut World,
+    map: &str,
+    default_game: Option<&str>,
+    default_server_game: Option<&str>,
+    player: ObjRef,
+    notes: &mut Vec<String>,
+) -> Result<PlayBringUp, VmError> {
+    let input = GameInfoOptions {
+        map_name: map,
+        options: "",
+        portal: "",
+        default_game,
+        default_server_game,
+    };
     let map_bring_up =
-        bring_up_map_for_play(world, &input, BringUpOptions { reset_time: true, mode: RouteMode::EveryActor })?;
+        bring_up_map_for_play_with(world, &input, BringUpOptions { reset_time: true, mode: RouteMode::EveryActor })?;
     let game = map_bring_up.game_info.game;
     let on_game: Vec<String> = map_bring_up
         .bring_up
@@ -1377,13 +1859,29 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         );
         let player = make_local_player(&mut world, LOCAL_PLAYER_CLASS).map_err(|e| e.to_string())?;
         let report = load_map(&mut world, &name).map_err(|e| format!("loading {map} into the world: {e}"))?;
+        if let Some(col_svc) = world.vm.service::<Rc<HostSpawnCollision>>()
+            && let Ok(col) = col_svc.try_borrow()
+        {
+            col.index_world_actors(&world.vm);
+        }
         let root = cooked
             .parent()
             .and_then(Path::parent)
             .ok_or_else(|| format!("{} is not <install>/WillowGame/CookedPCConsole", cooked.display()))?;
         let default_game = installed_default_game(root).map_err(|e| e.to_string())?;
-        let brought = bring_up_play_world(&mut world, &map, default_game.as_deref(), player, &mut harness_notes)
-            .map_err(|e| format!("bringing up {map} for play: {e}"))?;
+        let default_server_game = installed_default_server_game(root).map_err(|e| e.to_string())?;
+        preload_bringup_cdos(&mut world, &mut harness_notes).map_err(|e| e.to_string())?;
+        let brought = bring_up_play_world_with(
+            &mut world,
+            &map,
+            default_game.as_deref(),
+            default_server_game.as_deref().or(default_game.as_deref()),
+            player,
+            &mut harness_notes,
+        )
+        .map_err(|e| format!("bringing up {map} for play: {e}"))?;
+        maya_preload::select_maya_for_play(&mut world.vm, brought.play_actor.controller, &mut harness_notes)
+            .map_err(|e| format!("selecting Maya for {map}: {e}"))?;
         let actors = world.actors().borrow().list().len();
         let mut summary = LoadSummary::from_report(&map, mode, &report, actors);
         summary.pending = brought
@@ -1415,6 +1913,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
 }
 
 pub mod matinee;
+pub mod maya_preload;
 
 #[cfg(test)]
 mod tests;

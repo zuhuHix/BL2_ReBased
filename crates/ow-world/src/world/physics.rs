@@ -125,8 +125,10 @@ fn opt_byte(vm: &Vm, o: ObjRef, name: &str, default: u8, what: &str) -> Result<u
 fn opt_float(vm: &Vm, o: ObjRef, name: &str, default: f32, what: &str) -> Result<f32, VmError> {
     match scalar_prop_opt(vm, o, name, what)? {
         None => Ok(default),
-        Some((_, PropKind::Float, Value::Float(f))) if f.is_finite() => Ok(f),
-        Some((_, PropKind::Float, Value::Float(_))) => Err(script(what, format!("{name} is not finite"))),
+        Some((_, PropKind::Float | PropKind::FloatAttribute, Value::Float(f))) if f.is_finite() => Ok(f),
+        Some((_, PropKind::Float | PropKind::FloatAttribute, Value::Float(_))) => {
+            Err(script(what, format!("{name} is not finite")))
+        }
         Some((_, k, _)) => Err(script(what, format!("{name} is {}, expected float", k.kind_name()))),
     }
 }

@@ -2961,3 +2961,171 @@ fn sanctuary_matinee_census() {
     std::fs::write(out.join("census.txt"), &text).unwrap();
     print!("{text}");
 }
+
+#[test]
+fn register_host_off_packs_is_off_only_and_host_spawn_collision_indexes_bounds() {
+    use ow_vm::api::FunctionDecl;
+    let make_world = |mode: ParityMode| {
+        let defs = DefStore::new(ow_package::store::PackageStore::new_empty(), IdentityPolicy::FirstInScanOrder, mode);
+        let attrs = AttributeSystem::standard().unwrap();
+        let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(attrs), mode);
+        let obj = vm.space.classes.define("Core.Object", None, vec![]).unwrap();
+        vm.space.classes.define("Engine.Actor", Some(obj), vec![]).unwrap();
+        (World::new(vm, play_balance().unwrap(), &[]).unwrap(), obj)
+    };
+
+    // Reference mode: register_host_off_packs is a strict no-op (zero bindings, zero services).
+    let (mut ref_w, _) = make_world(ParityMode::Reference);
+    register_host_off_packs(&mut ref_w.vm).unwrap();
+    assert!(!ref_w.vm.is_bound_in("WillowGame", "WillowGFxUIManager.GetPlayingMovie()"));
+    assert!(!ref_w.vm.is_bound_in("GearboxFramework", "GFxMovieDefinition.SpawnPlayerMovie(object,interface,object)"));
+    assert!(!ref_w.vm.is_bound_in("Engine", "Trigger.TriggerDetachSprites()"));
+    assert!(!ref_w.vm.is_bound_in("WillowGame", "WillowPlayerPawn.GetAwesomeLevel()"));
+    assert!(!ref_w.vm.is_bound_in("WillowGame", "WillowPlayerController.ReloadDefaultSaveGame()"));
+    assert!(!ref_w.vm.is_bound_in("GearboxFramework", "GearboxPlayerController.GenerateNewSessionGuid()"));
+    assert!(!ref_w.vm.is_bound_in("WillowGame", "WillowLeviathanService.NewPlaySession(object)"));
+    assert!(!ref_w.vm.is_bound_in("WillowGame", "MissionTracker.IsDataValid()"));
+    assert!(!ref_w.vm.is_bound_in("WillowGame", "MissionTracker.ValidateData()"));
+    assert!(ref_w.vm.service::<Rc<HostSpawnCollision>>().is_none());
+    assert!(ref_w.vm.service::<ow_vm::mission_conditions::MissionConditions>().is_none());
+
+    // Off mode: registers host Off bindings + HostSpawnCollision + MissionConditions, and MissionTracker
+    // IsDataValid / ValidateData round-trip cleanly.
+    let (mut off_w, obj_cls) = make_world(ParityMode::Off);
+    register_host_off_packs(&mut off_w.vm).unwrap();
+    assert!(off_w.vm.is_bound_in("WillowGame", "WillowGFxUIManager.GetPlayingMovie()"));
+    assert!(off_w.vm.is_bound_in("GearboxFramework", "GFxMovieDefinition.SpawnPlayerMovie(object,interface,object)"));
+    assert!(off_w.vm.is_bound_in("Engine", "Trigger.TriggerDetachSprites()"));
+    assert!(off_w.vm.is_bound_in("WillowGame", "WillowPlayerPawn.GetAwesomeLevel()"));
+    assert!(off_w.vm.is_bound_in("WillowGame", "MissionTracker.IsDataValid()"));
+    assert!(off_w.vm.is_bound_in("WillowGame", "MissionTracker.ValidateData()"));
+    assert!(off_w.vm.service::<Rc<HostSpawnCollision>>().is_some());
+    assert!(off_w.vm.service::<ow_vm::mission_conditions::MissionConditions>().is_some());
+
+    let vm = &mut off_w.vm;
+    let tracker_cls = vm
+        .space
+        .classes
+        .define(
+            "WillowGame.MissionTracker",
+            Some(obj_cls),
+            vec![ow_object::layout::PropertyDecl::new(
+                vm.space.names.intern("bDataValidated"),
+                PropKind::Bool,
+            )],
+        )
+        .unwrap();
+    let f_valid_id = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("WillowGame.MissionTracker.IsDataValid").unwrap(),
+                "MissionTracker.IsDataValid()",
+            )
+            .with_owner(tracker_cls),
+        )
+        .unwrap();
+    let f_val_id = vm
+        .declare_function(
+            FunctionDecl::native(
+                ObjectPath::parse("WillowGame.MissionTracker.ValidateData").unwrap(),
+                "MissionTracker.ValidateData()",
+            )
+            .with_owner(tracker_cls),
+        )
+        .unwrap();
+    let tr = vm.instantiate(tracker_cls, "MT_0").unwrap();
+    assert_eq!(vm.call(f_valid_id, Some(tr), vec![]).unwrap().ret, Value::Bool(false));
+    vm.call(f_val_id, Some(tr), vec![]).unwrap();
+    assert_eq!(vm.call(f_valid_id, Some(tr), vec![]).unwrap().ret, Value::Bool(true));
+
+    // Destroyed receiver safely rejected.
+    vm.space.heap.get_mut(tr).unwrap().destroyed = true;
+    assert!(matches!(vm.call(f_valid_id, Some(tr), vec![]).unwrap_err(), VmError::Script { .. }));
+}
+
+#[test]
+fn mover_driven_player_pawn_skips_headless_walking_in_off_only() {
+    let (mut world, _, pawn) = tick1_world(ParityMode::Off, "PHYS_Walking", false, 0);
+    let pc_cls = world.vm.find_class("Engine.PlayerController").unwrap();
+    let pc = world.vm.space.alloc(pc_cls, "PC_0", None, Origin::Runtime).unwrap();
+    let pawn_prop = world.vm.space.prop(pc_cls, "Pawn").unwrap();
+    world.vm.space.write(pc, PropAddr::scalar(pawn_prop), Value::Object(Some(pawn))).unwrap();
+    let ctrl_cls = world.vm.space.heap.get(pawn).unwrap().class;
+    let ctrl_prop = world.vm.space.prop(ctrl_cls, "Controller").unwrap();
+    world.vm.space.write(pawn, PropAddr::scalar(ctrl_prop), Value::Object(Some(pc))).unwrap();
+    world.actors().borrow_mut().add_local_player(pc).unwrap();
+
+    // Without NoLevelBaseSearch, helper returns false.
+    assert!(!is_host_mover_driven_player_pawn(&world.vm, pawn));
+    // With NoLevelBaseSearch + Base == None, helper returns true and run_physics_step_with_matinee returns Ok(()).
+    ow_world::world::set_physics::enable_no_level_base_search(&mut world.vm).unwrap();
+    assert!(is_host_mover_driven_player_pawn(&world.vm, pawn));
+    let rt = matinee::MatineeRuntime::from_graph(&matinee::KismetGraph::default());
+    run_physics_step_with_matinee(&mut world.vm, pawn, 1.0 / 60.0, &MatineeBindings::default(), &rt).unwrap();
+}
+
+/// Installed-game verification of Sanctuary `GameplayWorld::new` + live Maya (`Health`, `Shield`, `XP`, `Level`, pawns).
+#[test]
+#[ignore = "reads the installed game (OW_BL2_ROOT)"]
+fn sanctuary_gameplay_world_brings_up_live_maya() {
+    use crate::play::world_sync::{GameplayStep, GameplayWorld};
+    let root = std::env::var_os("OW_BL2_ROOT").expect("set OW_BL2_ROOT to the install folder");
+    let cooked = std::path::Path::new(&root).join("WillowGame/CookedPCConsole");
+    ow_vm::interp::on_vm_stack(move || {
+        let (world, summary) = build_installed(cooked, "Sanctuary_P".into(), ParityMode::Off).unwrap();
+        let player = summary.player.as_ref().expect("Sanctuary must bring up local player");
+        assert_eq!(player.controller_class, "WillowGame.WillowPlayerController");
+        let pawn = player.pawn.as_ref().expect("Sanctuary must spawn and possess Maya pawn");
+        assert_eq!(pawn.class, "WillowGame.WillowPlayerPawn");
+
+        // Read Maya's live HealthPool, ShieldPool, and PRI ExpLevel directly from the VM.
+        let ctrl = world.actors().borrow().local_players()[0];
+        let pawn_ref = read_scalar_object(&world.vm.space, ctrl, "Pawn")
+            .expect("WillowPlayerController must possess Maya pawn");
+        let pri = read_scalar_object(&world.vm.space, ctrl, "PlayerReplicationInfo")
+            .expect("WillowPlayerController must have a live PlayerReplicationInfo");
+        let exp_level = read(&world.vm.space, pri, "ExpLevel");
+        let read_pool = |space: &ObjectSpace, pool_field: &str| -> Option<(f32, f32)> {
+            let val = read(space, pawn_ref, pool_field)?;
+            let r = ow_world::pools::read_ref(space, &val).ok()?;
+            let (_, Some(pool)) = ow_world::pools::resolve(space, r).ok()? else {
+                return None;
+            };
+            let cur = match read(space, pool, "CurrentValue")? {
+                Value::Float(f) => f,
+                _ => return None,
+            };
+            let max = match read(space, pool, "MaxValue")? {
+                Value::Float(f) => f,
+                _ => return None,
+            };
+            Some((cur, max))
+        };
+        let health_pool = read_pool(&world.vm.space, "HealthPool");
+        let shield_pool = read_pool(&world.vm.space, "ShieldPool");
+        let exp_pool = read(&world.vm.space, ctrl, "ResourcePoolManager");
+
+        let gw = GameplayWorld::new(
+            world,
+            crate::movement::collide::CollisionWorld::new(Vec::new()),
+            crate::nav::NavMap::new(Vec::new()),
+            crate::weapon::Gun::new(Err(crate::weapon::equipped_weapon())),
+            false,
+        )
+        .expect("GameplayWorld::new on Sanctuary must succeed");
+        let pawns = gw.initial_pawn_snapshots();
+        println!(
+            "Sanctuary GameplayWorld live Maya: health_pool={health_pool:?}, shield_pool={shield_pool:?}, \
+             exp_level={exp_level:?}, rpm_present={}, pawns={}",
+            matches!(exp_pool, Some(Value::Object(Some(_)))),
+            pawns.len()
+        );
+        assert!(
+            health_pool.is_some_and(|(cur, max)| cur > 0.0 && max > 0.0),
+            "live Maya HealthPool must be > 0: {health_pool:?}"
+        );
+        assert!(matches!(exp_level, Some(Value::Int(l)) if l >= 1), "live Maya ExpLevel must be >= 1: {exp_level:?}");
+        assert!(pawns.len() >= 12, "expected Maya + 11 Sanctuary NPC pawns, got {}", pawns.len());
+    })
+    .unwrap();
+}
