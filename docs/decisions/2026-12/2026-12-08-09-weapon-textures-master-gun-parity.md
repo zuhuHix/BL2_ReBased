@@ -12,7 +12,7 @@ Strictly owned files touched:
 - `crates/ow-host/src/material.rs`, `crates/ow-host/src/material/tests.rs`
 - `crates/ow-host/src/anim/gpu.rs`, `crates/ow-host/src/anim/gpu/tests.rs`
 - `crates/ow-host/src/viewmodel.rs`, `crates/ow-host/src/viewmodel/tests.rs`
-- `docs/decisions/2026-12/2026-12-08-NNN-weapon-textures-master-gun-parity.md` (this record)
+- `docs/decisions/2026-12/2026-12-08-09-weapon-textures-master-gun-parity.md` (this record)
 
 No edits were made to `Cargo.toml`, `Cargo.lock`, `THIRD_PARTY.md`, `LICENSE`, `ROADMAP.md`, `rust-toolchain.toml`, `src/`, `crates/ow-container/`, `crates/ow-package/`, `crates/ow-world/`, `crates/ow-assets/src/gestalt_mesh.rs`, or other `ow-host` modules (`vfx*`, `render*`, `hud_movie*`, `down*`).
 
