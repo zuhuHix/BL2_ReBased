@@ -100,6 +100,11 @@ pub fn step_seconds() -> f64 {
 pub const MAX_STEPS_PER_FRAME: u32 = 8;
 /// Rotator units per pixel of mouse motion (a host choice, as `crate::camera`'s: about 0.11 degrees).
 pub const TURN_PER_PIXEL: f64 = 20.0;
+/// Rotator units per second for held keyboard arrow-key look backup (~110 deg/s, ~333 units per 60 Hz tick; host
+/// fallback, UNVERIFIED in game).
+pub const KEY_TURN_PER_SECOND: f64 = 20_000.0;
+/// Maximum frame delta applied to keyboard arrow-key look so a stall frame cannot spin the view.
+const MAX_KEY_TURN_DT_SECS: f64 = 0.1;
 /// The most turn one frame's mouse motion may add, rotator units (four turns): a wild motion is clamped, not
 /// wrapped through the int conversion.
 pub const MAX_TURN_PER_FRAME: f64 = 4.0 * 65536.0;
@@ -197,6 +202,13 @@ pub struct InputCollector {
     want_grab: bool,
     /// Whether mouse motion turns the view: set by the host from the grab it got.
     look: bool,
+    /// Temporary drag-look while holding right mouse button with the cursor ungrabbed (`!self.look`).
+    drag_look: bool,
+    /// Held arrow keys for keyboard look backup (yaw left/right, pitch up/down).
+    arrow_left: bool,
+    arrow_right: bool,
+    arrow_up: bool,
+    arrow_down: bool,
     /// The trigger was pressed since the last message (a click shorter than a frame still counts).
     fire_press: bool,
     /// Interact (`E`), reload (`R`), and Phaselock (`F`) presses latched since the last message (lane H-PLAY-SYNC).
@@ -248,14 +260,23 @@ impl InputCollector {
         self.want_grab
     }
 
+    /// Whether temporary right-click drag-look is active while the cursor is ungrabbed.
+    pub fn is_drag_looking(&self) -> bool {
+        self.drag_look
+    }
+
     /// The host says whether mouse motion should turn the view (the cursor is grabbed, or grabbing was refused and
     /// the raw motion is used with a visible cursor).
     /// With the cursor let go (Escape, focus lost, a refused grab with no fallback) the trigger is let go too, so a
     /// held button does not keep firing behind the menu-less cursor (review r1 of PR #366).
     pub fn set_look(&mut self, look: bool) {
         self.look = look;
-        if !look {
-            self.turn = [0.0; 2];
+        if look {
+            self.drag_look = false;
+        } else {
+            if !self.drag_look {
+                self.turn = [0.0; 2];
+            }
             self.held.fire = false;
             self.fire_press = false;
         }
@@ -272,6 +293,9 @@ impl InputCollector {
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 self.left_button(*state == ElementState::Pressed);
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => {
+                self.right_button(*state == ElementState::Pressed);
             }
             WindowEvent::MouseWheel { delta, .. } if self.interactive && self.look => {
                 let y = match delta {
@@ -332,9 +356,31 @@ impl InputCollector {
                     self.ui_tab_toggle = true;
                 }
             }
-            KeyCode::ArrowUp if press => self.ui_nav = self.ui_nav.saturating_sub(1),
-            KeyCode::ArrowDown if press => self.ui_nav = self.ui_nav.saturating_add(1),
-            KeyCode::Tab | KeyCode::ArrowLeft | KeyCode::ArrowRight if press => self.ui_tab_toggle = true,
+            KeyCode::ArrowUp => {
+                self.arrow_up = down;
+                if press {
+                    self.ui_nav = self.ui_nav.saturating_sub(1);
+                }
+            }
+            KeyCode::ArrowDown => {
+                self.arrow_down = down;
+                if press {
+                    self.ui_nav = self.ui_nav.saturating_add(1);
+                }
+            }
+            KeyCode::ArrowLeft => {
+                self.arrow_left = down;
+                if press {
+                    self.ui_tab_toggle = true;
+                }
+            }
+            KeyCode::ArrowRight => {
+                self.arrow_right = down;
+                if press {
+                    self.ui_tab_toggle = true;
+                }
+            }
+            KeyCode::Tab if press => self.ui_tab_toggle = true,
             KeyCode::Enter | KeyCode::NumpadEnter if press => self.ui_confirm = true,
             KeyCode::KeyE => {
                 self.held.up = down;
@@ -374,10 +420,31 @@ impl InputCollector {
         }
     }
 
+    /// The right mouse button: while the cursor is ungrabbed (`!self.look`), holding it temporarily enables
+    /// drag-look without needing cursor grab or confinement.
+    pub fn right_button(&mut self, down: bool) {
+        if !down {
+            if self.drag_look {
+                self.drag_look = false;
+                if !self.look {
+                    self.turn = [0.0; 2];
+                }
+            }
+        } else if self.interactive && !self.look {
+            self.drag_look = true;
+        }
+    }
+
     /// The window lost focus: every key counts as released, a pending jump is dropped, the cursor is let go.
     pub fn focus_lost(&mut self) {
         self.held = PlayInput::default();
         self.jump = false;
+        self.arrow_left = false;
+        self.arrow_right = false;
+        self.arrow_up = false;
+        self.arrow_down = false;
+        self.drag_look = false;
+        self.turn = [0.0; 2];
         self.interact = false;
         self.reload = false;
         self.phaselock = false;
@@ -390,9 +457,10 @@ impl InputCollector {
         self.want_grab = false;
     }
 
-    /// Raw mouse motion, pixels (right and down positive); counted only while the host says the view turns.
+    /// Mouse motion, pixels (right and down positive); counted while the host says the view turns or during
+    /// temporary right-click drag-look.
     pub fn mouse_motion(&mut self, dx: f64, dy: f64) {
-        if !self.look || !dx.is_finite() || !dy.is_finite() {
+        if (!self.look && !self.drag_look) || !dx.is_finite() || !dy.is_finite() {
             return;
         }
         let clamp = |v: f64| v.clamp(-MAX_TURN_PER_FRAME, MAX_TURN_PER_FRAME);
@@ -402,8 +470,27 @@ impl InputCollector {
     }
 
     /// This frame's message: the held keys, the presses since the last one, and the whole rotator units turned (the
-    /// fraction stays for the next frame).
+    /// fraction stays for the next frame). Uses a nominal 1/60 s step for held arrow-key look; windowed callers with
+    /// a measured frame duration should use [`Self::take_with_dt`].
     pub fn take(&mut self) -> PlayInput {
+        self.take_with_dt(Duration::from_secs_f64(step_seconds()))
+    }
+
+    /// Like [`Self::take`], scaling held keyboard arrow-key look by the measured frame duration `dt` (clamped to
+    /// `0.1 s` so a stall frame cannot spin the view).
+    pub fn take_with_dt(&mut self, dt: Duration) -> PlayInput {
+        if self.interactive && self.look {
+            let secs = dt.as_secs_f64().clamp(0.0, MAX_KEY_TURN_DT_SECS);
+            let yaw_axis = i32::from(self.arrow_right) - i32::from(self.arrow_left);
+            let pitch_axis = i32::from(self.arrow_up) - i32::from(self.arrow_down);
+            let clamp = |v: f64| v.clamp(-MAX_TURN_PER_FRAME, MAX_TURN_PER_FRAME);
+            if yaw_axis != 0 {
+                self.turn[0] = clamp(self.turn[0] + f64::from(yaw_axis) * KEY_TURN_PER_SECOND * secs);
+            }
+            if pitch_axis != 0 {
+                self.turn[1] = clamp(self.turn[1] + f64::from(pitch_axis) * KEY_TURN_PER_SECOND * secs);
+            }
+        }
         let whole = |v: f64| trunc_i32_f64(v.trunc());
         let (yaw, pitch) = (whole(self.turn[0]), whole(self.turn[1]));
         self.turn[0] -= f64::from(yaw);
