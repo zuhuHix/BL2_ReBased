@@ -506,3 +506,108 @@ fn the_snapshot_carries_the_world_s_pawns() {
     let mut bare = PlayWorld::new(world(), pawn(), Some(script()), Rc::new(RefCell::new(PlayStats::default())));
     assert_eq!(bare.step(&[], FRAME_60).unwrap().pawns, None);
 }
+
+#[test]
+fn arrow_keys_turn_camera_while_preserving_vendor_ui_presses() {
+    let bridge = ActionBridge::default();
+    let mut c = InputCollector::new(true).with_action_bridge(bridge.clone());
+    // Without look enabled (cursor released), arrow keys do not spin the camera.
+    c.key(KeyCode::ArrowRight, true, false, false);
+    assert_eq!(c.take().yaw, 0);
+    assert!(bridge.take().ui_tab_toggle, "initial ArrowRight press still triggers vendor tab toggle");
+
+    // With look enabled, holding ArrowRight injects ~333 rotator units per 60 Hz tick without re-triggering ui_tab_toggle.
+    c.set_look(true);
+    let step1 = c.take();
+    assert_eq!(step1.yaw, 333);
+    assert_eq!(step1.pitch, 0);
+    assert!(!bridge.take().ui_tab_toggle);
+
+    // Auto-repeat keeps turning smoothly without re-latching UI actions, carrying fractional remainder (3 x 333.33 -> 333, 333, 334).
+    c.key(KeyCode::ArrowRight, true, true, false);
+    let step2 = c.take();
+    assert_eq!(step2.yaw, 333);
+    assert!(!bridge.take().ui_tab_toggle);
+    let step3 = c.take();
+    assert_eq!(step3.yaw, 334);
+
+    // Opposing arrow keys cancel cleanly.
+    c.key(KeyCode::ArrowLeft, true, false, false);
+    assert_eq!(c.take().yaw, 0);
+    assert!(bridge.take().ui_tab_toggle);
+    c.key(KeyCode::ArrowRight, false, false, false);
+    assert_eq!(c.take().yaw, -333);
+    c.key(KeyCode::ArrowLeft, false, false, false);
+    assert_eq!(c.take().yaw, 0);
+
+    // ArrowUp / ArrowDown pitch up / down and still latch ui_nav on press.
+    c.key(KeyCode::ArrowUp, true, false, false);
+    assert_eq!(c.take().pitch, 333);
+    assert_eq!(bridge.take().ui_nav, -1);
+    c.key(KeyCode::ArrowUp, false, false, false);
+    c.key(KeyCode::ArrowDown, true, false, false);
+    assert_eq!(c.take().pitch, -333);
+    assert_eq!(bridge.take().ui_nav, 1);
+
+    // Frame-time scaling clamps long stalls at 0.1 s (2000 rotator units).
+    assert_eq!(c.take_with_dt(Duration::from_secs(5)).pitch, -2000);
+
+    // Focus loss clears held arrow keys.
+    c.focus_lost();
+    assert_eq!((c.take().yaw, c.take().pitch), (0, 0));
+
+    // Scripted collector ignores arrow keys.
+    let mut scripted = InputCollector::new(false);
+    scripted.set_look(true);
+    scripted.key(KeyCode::ArrowRight, true, false, false);
+    assert_eq!(scripted.take().yaw, 0);
+}
+
+#[test]
+fn right_click_drag_enables_ungrabbed_look_and_clears_on_release_or_focus_loss() {
+    let mut c = InputCollector::new(true);
+    c.set_look(false);
+    assert!(!c.is_drag_looking());
+
+    // Ungrabbed without RMB held: mouse motion is ignored.
+    c.mouse_motion(10.0, -5.0);
+    assert_eq!((c.take().yaw, c.take().pitch), (0, 0));
+
+    // Holding RMB while ungrabbed enables drag-look without needing cursor grab.
+    c.right_button(true);
+    assert!(c.is_drag_looking());
+    c.mouse_motion(2.0, -1.0);
+    // Repeated per-frame set_look(false) (matching App::sync_grab) preserves drag-look turn.
+    c.set_look(false);
+    let dragged = c.take();
+    assert_eq!((dragged.yaw, dragged.pitch), (40, 20));
+    assert!(!dragged.fire);
+
+    // Releasing RMB stops drag-look and clears leftover turn.
+    c.mouse_motion(0.25, 0.0);
+    c.right_button(false);
+    assert!(!c.is_drag_looking());
+    c.mouse_motion(5.0, 0.0);
+    assert_eq!(c.take().yaw, 0);
+
+    // Focus loss clears drag-look and pending turn.
+    c.right_button(true);
+    c.mouse_motion(3.0, 0.0);
+    c.focus_lost();
+    assert!(!c.is_drag_looking());
+    assert_eq!(c.take().yaw, 0);
+
+    // Taking a regular grab clears drag_look cleanly.
+    c.right_button(true);
+    assert!(c.is_drag_looking());
+    c.set_look(true);
+    assert!(!c.is_drag_looking());
+
+    // Scripted collector ignores right-click drag.
+    let mut scripted = InputCollector::new(false);
+    scripted.set_look(false);
+    scripted.right_button(true);
+    assert!(!scripted.is_drag_looking());
+    scripted.mouse_motion(10.0, 0.0);
+    assert_eq!(scripted.take().yaw, 0);
+}
