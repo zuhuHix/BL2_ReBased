@@ -169,7 +169,9 @@ fn strip_url_query_and_check_scheme(raw: &str) -> Result<String, MovieError> {
         let before_colon = &slashed[..colon];
         if before_colon.eq_ignore_ascii_case("file") {
             let rest = slashed[colon + 1..].trim_start_matches('/');
-            return Ok(rest.to_string());
+            if !rest.contains(':') {
+                return Ok(rest.to_string());
+            }
         }
         return Err(MovieError::InvalidArgument {
             operation: "virtual_asset_path",
@@ -264,10 +266,10 @@ fn resolve_posix_segments(
             }
             continue;
         }
-        if seg.contains('\0') {
+        if seg.contains('\0') || seg.contains(':') {
             return Err(MovieError::InvalidArgument {
                 operation: "virtual_asset_path",
-                reason: format!("virtual path {original_label:?} contains NUL byte"),
+                reason: format!("virtual path {original_label:?} contains disallowed character"),
             });
         }
         stack.push(seg.to_ascii_lowercase());
@@ -419,10 +421,26 @@ struct VirtualAssetStage {
 
 impl VirtualAssetStage {
     fn materialize(table: &VirtualAssetTable, movie_virtual_rel: &str) -> Result<(Self, PathBuf), MovieError> {
-        let seq = NEXT_STAGE_DIR_ID.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!("ow-ruffle-vfs-{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&root).map_err(|e| {
-            MovieError::Backend(format!("failed to create virtual UI staging dir: {e}"))
+        let pid = std::process::id();
+        let mut root = None;
+        for _ in 0..128 {
+            let seq = NEXT_STAGE_DIR_ID.fetch_add(1, Ordering::Relaxed);
+            let candidate = std::env::temp_dir().join(format!("ow-ruffle-vfs-{pid}-{seq}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    root = Some(candidate);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(MovieError::Backend(format!(
+                        "failed to create virtual UI staging dir: {e}"
+                    )));
+                }
+            }
+        }
+        let root = root.ok_or_else(|| {
+            MovieError::Backend("failed to allocate unique virtual UI staging dir".to_string())
         })?;
         let stage = Self { root };
 
@@ -444,11 +462,11 @@ impl VirtualAssetStage {
 
         // Ensure the movie's own directory exists inside the stage root so
         // `NullNavigatorBackend::with_base_path` resolves relative imports from it cleanly.
-        let movie_rel_path = Path::new(movie_virtual_rel);
-        let movie_dir = match movie_rel_path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => stage.root.join(p),
-            _ => stage.root.clone(),
-        };
+        let movie_staged_path = stage.join_safe(movie_virtual_rel)?;
+        let movie_dir = movie_staged_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| stage.root.clone());
         std::fs::create_dir_all(&movie_dir).map_err(|e| {
             MovieError::Backend(format!("failed to create virtual UI movie dir: {e}"))
         })?;
@@ -458,7 +476,13 @@ impl VirtualAssetStage {
     fn join_safe(&self, normalized_key: &str) -> Result<PathBuf, MovieError> {
         let mut path = self.root.clone();
         for seg in normalized_key.split('/') {
-            if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
+            if seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || seg.contains('\\')
+                || seg.contains(':')
+                || seg.contains('\0')
+            {
                 return Err(MovieError::InvalidArgument {
                     operation: "VirtualAssetStage::join_safe",
                     reason: format!("invalid normalized virtual key {normalized_key:?}"),
@@ -2195,8 +2219,12 @@ impl RuffleMoviePlayer {
     ) -> Result<MovieHandle, MovieError> {
         // Write-free preflight: validate descriptor, virtual path, and SWF/GFX bytes before allocating.
         descriptor.validate()?;
-        let virtual_path = movie_virtual_path(&descriptor.path)
-            .unwrap_or_else(|_| descriptor.path.replace('\\', "/").to_ascii_lowercase());
+        let virtual_path = if virtual_assets.is_empty() {
+            movie_virtual_path(&descriptor.path)
+                .unwrap_or_else(|_| descriptor.path.replace('\\', "/").to_ascii_lowercase())
+        } else {
+            movie_virtual_path(&descriptor.path)?
+        };
         let import_ctx = if virtual_assets.is_empty() {
             None
         } else {
@@ -2448,8 +2476,8 @@ impl MoviePlayer for RuffleMoviePlayer {
                 }
                 guard.update_timers(FloatDuration::from_secs(dt));
             }
-            entry.executor.run();
         }
+        entry.executor.run();
 
         let callbacks = std::mem::take(&mut entry.callbacks.borrow_mut().pending);
         Ok(AdvanceReport::new(callbacks))
