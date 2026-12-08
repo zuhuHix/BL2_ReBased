@@ -1,13 +1,17 @@
-//! Owner: lane G2-TEXTURED-SKINNED-GPU (Track G Wave 1). Self-contained `wgpu 30.0.1` clean-room VFX renderer for
-//! glowing 3D gameplay effects (bullet tracers, muzzle flashes, impact sparks, and Maya's Phaselock orb).
+//! Owner: lane G2-TEXTURED-SKINNED-GPU (Track G Wave 1), upgraded by lane P2-ANIMSEQ-AND-3D-PHASELOCK (Track P
+//! Wave 1). Self-contained `wgpu 30.0.1` clean-room VFX renderer for glowing 3D gameplay effects:
+//! - Quad pipeline: bullet tracers, muzzle flashes, and impact sparks (`Depth32Float`, reverse-Z `Greater`,
+//!   depth-write OFF, additive blending).
+//! - 3D Phaselock vortex pipeline: procedural 3D UV-sphere inner energy core, two counter-rotating tilted 3D
+//!   toroidal energy tether rings, and outer translucent containment bubble sphere with animated WGSL Fresnel and
+//!   helical Siren plasma bands (`Depth32Float`, reverse-Z `GreaterEqual`, depth-write OFF, tuned additive blending).
 //!
-//! AI-assisted (Antigravity / Gemini 4 Neon). Clean-room WGSL and wgpu 30.0.1 implementation matching
-//! [`crate::render`]'s reverse-Z depth (`Depth32Float`, `CompareFunction::Greater`, depth-write OFF, additive
-//! blending).
+//! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
+//! `docs/decisions/2026-12/2026-12-08-NNN-native-animseq-and-3d-phaselock.md`.
 //!
-//! **Status: UNVERIFIED.** Procedural quad shapes, beam widths, spark trajectories, colours, fade timings, and
-//! Phaselock orb/halo appearance are clean-room host visual approximations; Borderlands 2's Cascade particle systems
-//! and shaders are not read here (AGENTS.md rule 7).
+//! **Status: UNVERIFIED.** Procedural quad shapes, beam widths, spark trajectories, colours, fade timings, and the
+//! 3D Phaselock vortex mesh/shader are clean-room host visual approximations; Borderlands 2's Cascade particle
+//! systems and shaders are not read here (AGENTS.md rule 7).
 
 use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
 use wgpu::util::DeviceExt;
@@ -21,11 +25,18 @@ pub const MAX_VFX_QUADS: usize = 1024;
 pub const MAX_VFX_VERTICES: usize = MAX_VFX_QUADS * 4;
 /// Maximum `u32` indices corresponding to [`MAX_VFX_QUADS`].
 pub const MAX_VFX_INDICES: usize = MAX_VFX_QUADS * 6;
-/// Bytes per VFX vertex: `position: vec3<f32>` (12) + `uv: vec2<f32>` (8) + `color: vec4<f32>` (16) +
+/// Bytes per quad VFX vertex: `position: vec3<f32>` (12) + `uv: vec2<f32>` (8) + `color: vec4<f32>` (16) +
 /// `style: vec2<f32>` (8).
 pub const VFX_VERTEX_BYTES: usize = 44;
-/// Bytes of the VFX globals uniform (`view_proj: mat4x4<f32>`).
+/// Bytes of the quad VFX globals uniform (`view_proj: mat4x4<f32>`).
 const GLOBALS_BYTES: u64 = 64;
+
+/// Bytes per 3D Phaselock vortex vertex: `position: vec3<f32>` (12) + `normal: vec3<f32>` (12) +
+/// `uv: vec2<f32>` (8) + `part: f32` (4).
+pub const PHASELOCK_VERTEX_BYTES: usize = 36;
+/// Bytes of the 3D Phaselock uniform (`view_proj` 64 + `center_radius` 16 + `camera_time` 16 + `color_alpha` 16 +
+/// `anim_params` 16).
+const PHASELOCK_UNIFORM_BYTES: u64 = 128;
 
 /// Default bullet tracer lifetime in seconds (**UNVERIFIED** host approximation, ~0.08-0.15 s).
 pub const DEFAULT_TRACER_DURATION: f32 = 0.11;
@@ -48,16 +59,19 @@ const SPARKS_PER_IMPACT: usize = 8;
 /// Downward gravity applied to impact sparks in uu/s^2 (**UNVERIFIED** host approximation).
 const SPARK_GRAVITY: f32 = 420.0;
 
-/// Default Siren purple/magenta linear RGB tint for Maya's Phaselock orb (**UNVERIFIED** host approximation).
+/// Default Siren purple/magenta linear RGB tint for Maya's Phaselock vortex (**UNVERIFIED** host approximation).
 pub const DEFAULT_PHASELOCK_COLOR: [f32; 3] = [0.82, 0.20, 1.0];
 
 const SHAPE_TRACER: f32 = 0.0;
 const SHAPE_MUZZLE: f32 = 1.0;
 const SHAPE_SPARK: f32 = 2.0;
-const SHAPE_PHASELOCK_ORB: f32 = 3.0;
-const SHAPE_PHASELOCK_HALO: f32 = 4.0;
 
-const SHADER: &str = r#"
+const PART_CORE_SPHERE: f32 = 0.0;
+const PART_RING_A: f32 = 1.0;
+const PART_RING_B: f32 = 2.0;
+const PART_OUTER_BUBBLE: f32 = 3.0;
+
+const QUAD_SHADER: &str = r#"
 struct Globals {
     view_proj: mat4x4<f32>,
 };
@@ -68,7 +82,7 @@ struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
-    // x = shape id (0 tracer, 1 muzzle starburst, 2 impact spark, 3 phaselock orb, 4 phaselock halo),
+    // x = shape id (0 tracer, 1 muzzle starburst, 2 impact spark),
     // y = animation phase / rotation angle
     @location(3) style: vec2<f32>,
 };
@@ -120,7 +134,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let flare = exp(-r * 2.9) * (0.35 + 0.65 * rays) * (1.0 - smoothstep(0.15, 1.0, r));
         mask = clamp(core + flare, 0.0, 1.0);
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.96, 0.85) * 3.0, clamp(core * 0.75, 0.0, 1.0));
-    } else if (shape < 2.5) {
+    } else {
         // Impact spark glow (UNVERIFIED).
         if (r >= 1.0) {
             discard;
@@ -128,33 +142,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let core = exp(-dot(uv, uv) * 6.0);
         mask = core * (1.0 - smoothstep(0.12, 1.0, r));
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.95, 0.82) * 2.6, clamp(core * 0.6, 0.0, 1.0));
-    } else if (shape < 3.5) {
-        // Maya's Phaselock pulsing purple/magenta energy orb (UNVERIFIED).
-        if (r >= 1.0) {
-            discard;
-        }
-        let sphere_edge = 1.0 - smoothstep(0.84, 1.0, r);
-        let core = exp(-r * r * 4.5) * 0.80;
-        let rim = pow(clamp(r, 0.0, 1.0), 2.4) * sphere_edge * 1.10;
-        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5);
-        let swirl = 0.82 + 0.18 * sin(ang * 4.0 + phase * 5.0 - r * 6.0);
-        mask = clamp((core + rim) * swirl * sphere_edge, 0.0, 1.0);
-        let hot_core = vec3<f32>(1.0, 0.78, 1.0) * 1.8;
-        let shell_rim = in.color.rgb * 1.6;
-        rgb = mix(shell_rim, hot_core, clamp(core * 0.75, 0.0, 1.0));
-    } else {
-        // Maya's Phaselock outer halo ring (UNVERIFIED).
-        if (r >= 1.0) {
-            discard;
-        }
-        let pulse_r = 0.70 + 0.035 * sin(phase * 6.0);
-        let ring_d = r - pulse_r;
-        let ring = exp(-ring_d * ring_d * 85.0);
-        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5);
-        let arcs = 0.74 + 0.26 * cos(ang * 3.0 - phase * 4.5);
-        let outer_fade = 1.0 - smoothstep(0.84, 1.0, r);
-        mask = clamp(ring * arcs * outer_fade, 0.0, 1.0);
-        rgb = in.color.rgb * 1.5;
     }
 
     let alpha = clamp(mask * in.color.a, 0.0, 1.0);
@@ -165,18 +152,169 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Active Phaselock energy orb specification rendered around a Phaselocked target.
+const PHASELOCK_SHADER: &str = r#"
+const TAU: f32 = 6.28318530718;
+
+struct PhaselockUniform {
+    view_proj: mat4x4<f32>,
+    // xyz = world centre (uu), w = animated effective radius (uu)
+    center_radius: vec4<f32>,
+    // xyz = camera world position (uu), w = sim_time (seconds)
+    camera_time: vec4<f32>,
+    // rgb = linear Siren tint, a = envelope opacity [0, 1]
+    color_alpha: vec4<f32>,
+    // x = scale_in, y = fade_out, z = progress, w = pulse
+    anim_params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: PhaselockUniform;
+
+struct VertexIn {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    // 0 = inner energy core sphere, 1 = tether ring A, 2 = tether ring B, 3 = outer containment bubble
+    @location(3) part: f32,
+};
+
+struct VertexOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) part: f32,
+};
+
+fn rot_z(v: vec3<f32>, a: f32) -> vec3<f32> {
+    let c = cos(a);
+    let s = sin(a);
+    return vec3<f32>(v.x * c - v.y * s, v.x * s + v.y * c, v.z);
+}
+
+fn rot_x(v: vec3<f32>, a: f32) -> vec3<f32> {
+    let c = cos(a);
+    let s = sin(a);
+    return vec3<f32>(v.x, v.y * c - v.z * s, v.y * s + v.z * c);
+}
+
+fn rot_y(v: vec3<f32>, a: f32) -> vec3<f32> {
+    let c = cos(a);
+    let s = sin(a);
+    return vec3<f32>(v.x * c + v.z * s, v.y, -v.x * s + v.z * c);
+}
+
+fn animate_dir(v: vec3<f32>, part: f32, t: f32) -> vec3<f32> {
+    if (part < 0.5) {
+        // Inner core: steady axial spin with slight harmonic wobble.
+        return rot_x(rot_z(v, t * 1.15), sin(t * 1.7) * 0.14);
+    } else if (part < 1.5) {
+        // Ring A: counter-rotating fast orbit with gentle gyroscopic precession.
+        let spun = rot_z(v, t * 2.15);
+        return rot_y(rot_x(spun, sin(t * 0.9) * 0.18), t * 0.55);
+    } else if (part < 2.5) {
+        // Ring B: opposite rotation and opposing precession plane.
+        let spun = rot_z(v, -t * 1.75);
+        return rot_x(rot_y(spun, cos(t * 1.1) * 0.20), -t * 0.65);
+    } else {
+        // Outer containment shell: slow arcane drift.
+        return rot_z(v, -t * 0.42);
+    }
+}
+
+@vertex
+fn vs_phaselock(v: VertexIn) -> VertexOut {
+    let t = u.camera_time.w;
+    let local_pos = animate_dir(v.position, v.part, t);
+    let local_nrm = normalize(animate_dir(v.normal, v.part, t));
+    let world_pos = u.center_radius.xyz + local_pos * u.center_radius.w;
+
+    var out: VertexOut;
+    out.clip = u.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.world_normal = local_nrm;
+    out.uv = v.uv;
+    out.part = v.part;
+    return out;
+}
+
+@fragment
+fn fs_phaselock(in: VertexOut) -> @location(0) vec4<f32> {
+    let t = u.camera_time.w;
+    let n = normalize(in.world_normal);
+    let to_cam = u.camera_time.xyz - in.world_pos;
+    let view_dir = select(vec3<f32>(1.0, 0.0, 0.0), normalize(to_cam), dot(to_cam, to_cam) > 1e-8);
+    let ndotv = abs(dot(n, view_dir));
+    let rim = clamp(1.0 - ndotv, 0.0, 1.0);
+
+    let tint = clamp(u.color_alpha.rgb, vec3<f32>(0.0), vec3<f32>(1.5));
+    let deep_violet = tint * vec3<f32>(0.48, 0.22, 0.88);
+    let siren_magenta = tint * vec3<f32>(0.96, 0.32, 0.86);
+    let arcane_cyan = vec3<f32>(0.16, 0.78, 0.96);
+
+    var rgb = siren_magenta;
+    var layer_alpha = 0.0;
+
+    if (in.part < 0.5) {
+        // Inner 3D energy core: multi-layered Fresnel + scrolling helical Siren plasma bands (UNVERIFIED).
+        let fresnel_soft = pow(rim, 1.65);
+        let fresnel_edge = pow(rim, 3.2);
+        let helix_a = 0.5 + 0.5 * sin(in.uv.x * TAU * 4.0 + in.uv.y * TAU * 3.0 - t * 4.6);
+        let helix_b = 0.5 + 0.5 * sin(in.uv.x * TAU * 3.0 - in.uv.y * TAU * 5.0 + t * 3.4);
+        let plasma = pow(helix_a * 0.62 + helix_b * 0.38, 1.8);
+        let cyan_vein = pow(clamp(helix_a * helix_b, 0.0, 1.0), 3.0);
+
+        rgb = mix(deep_violet, siren_magenta, clamp(0.35 + plasma * 0.65, 0.0, 1.0));
+        rgb = mix(rgb, arcane_cyan, clamp(cyan_vein * 0.65 + fresnel_edge * 0.22, 0.0, 0.72));
+        // Keep per-layer intensity controlled so overlapping shells never clip to flat white.
+        rgb = rgb * (0.58 + 0.42 * fresnel_soft);
+        layer_alpha = (0.20 + 0.28 * plasma + 0.30 * fresnel_soft) * (0.85 + 0.15 * u.anim_params.w);
+    } else if (in.part < 2.5) {
+        // Counter-rotating 3D toroidal energy tether rings (UNVERIFIED).
+        let is_ring_b = step(1.5, in.part);
+        let dir = mix(1.0, -1.0, is_ring_b);
+        let pulse_a = 0.5 + 0.5 * sin(in.uv.x * TAU * 3.0 - dir * t * 6.2);
+        let pulse_b = 0.5 + 0.5 * sin(in.uv.x * TAU * 7.0 + dir * t * 8.5 + in.uv.y * TAU);
+        let energy = 0.35 + 0.45 * pow(pulse_a, 1.6) + 0.20 * pulse_b;
+        let tube_rim = pow(rim, 1.4);
+
+        let base_ring = mix(siren_magenta, deep_violet * 1.15, is_ring_b * 0.45);
+        let cyan_mix = clamp((0.18 + 0.40 * is_ring_b) * pow(pulse_a, 2.0) + 0.18 * tube_rim, 0.0, 0.75);
+        rgb = mix(base_ring, arcane_cyan, cyan_mix) * (0.65 + 0.35 * energy);
+        layer_alpha = (0.28 + 0.34 * energy) * (0.72 + 0.28 * (1.0 - rim * 0.4));
+    } else {
+        // Outer translucent containment bubble sphere: crisp violet Fresnel rim + swirling arcane bands (UNVERIFIED).
+        let crisp_rim = pow(rim, 2.8);
+        let soft_shell = pow(rim, 1.35) * 0.22;
+        let band_a = 0.5 + 0.5 * sin(in.uv.y * TAU * 5.0 + in.uv.x * TAU * 2.0 - t * 2.9);
+        let band_b = 0.5 + 0.5 * cos(in.uv.y * TAU * 8.0 - in.uv.x * TAU * 3.0 + t * 2.1);
+        let arcane_band = pow(band_a, 4.0) * 0.65 + pow(band_b, 5.0) * 0.35;
+
+        rgb = mix(deep_violet, siren_magenta, clamp(crisp_rim * 0.75 + arcane_band * 0.4, 0.0, 1.0));
+        rgb = mix(rgb, arcane_cyan, clamp(arcane_band * crisp_rim * 0.55, 0.0, 0.50));
+        rgb = rgb * (0.52 + 0.48 * crisp_rim);
+        layer_alpha = soft_shell * 0.45 + crisp_rim * 0.44 + arcane_band * (0.10 + 0.18 * crisp_rim);
+    }
+
+    let final_alpha = clamp(layer_alpha * u.color_alpha.a, 0.0, 0.85);
+    if (final_alpha <= 0.002) {
+        discard;
+    }
+    return vec4<f32>(min(rgb, vec3<f32>(1.15)), final_alpha);
+}
+"#;
+
+/// Active Phaselock vortex specification rendered around a Phaselocked target.
 ///
 /// **Status: UNVERIFIED** clean-room host visual approximation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PhaselockOrb {
-    /// World-space centre of the Phaselock orb (uu).
+    /// World-space centre of the Phaselock vortex (uu).
     pub position: [f32; 3],
-    /// Visual core radius in uu (outer halo expands around this).
+    /// Visual core radius in uu (tether rings and outer containment bubble scale proportionally).
     pub radius: f32,
-    /// Remaining duration in seconds (used for smooth fade-out).
+    /// Remaining duration in seconds (used for smooth collapse fade-out).
     pub remaining: f32,
-    /// Total duration in seconds (used for smooth fade-in and progress).
+    /// Total duration in seconds (used for smooth cast scale-in and progress).
     pub duration: f32,
     /// Linear RGB glow tint (defaults to [`DEFAULT_PHASELOCK_COLOR`]).
     pub color: [f32; 3],
@@ -217,6 +355,241 @@ impl PhaselockOrb {
             && self.remaining.is_finite()
             && self.remaining >= 0.0
             && is_non_negative_3(self.color)
+    }
+}
+
+/// Deterministic animation envelope computed for an active [`PhaselockOrb`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhaselockAnimState {
+    /// Effective 3D radius in uu after scale-in, sustained pulse, and collapse fade-out.
+    pub effective_radius: f32,
+    /// Overall opacity envelope in `[0.0, 1.0]`.
+    pub alpha: f32,
+    /// Cast scale-in factor in `[0.0, 1.0]`.
+    pub scale_in: f32,
+    /// Collapse fade-out factor in `[0.0, 1.0]`.
+    pub fade_out: f32,
+    /// Normalized lifetime progress in `[0.0, 1.0]`.
+    pub progress: f32,
+    /// Sustained harmonic breathing multiplier around `1.0`.
+    pub pulse: f32,
+    /// Simulation time in seconds driving counter-rotation and shader scroll.
+    pub sim_time: f32,
+}
+
+/// Evaluates the deterministic 3D Phaselock animation envelope (cast scale-in, sustained breathing pulse,
+/// and end-of-duration collapse fade-out).
+pub fn evaluate_phaselock_anim(orb: &PhaselockOrb, sim_time: f32) -> PhaselockAnimState {
+    let t = if sim_time.is_finite() { sim_time } else { 0.0 };
+    let age = (orb.duration - orb.remaining).max(0.0);
+    let progress = if orb.duration > 0.0 {
+        (age / orb.duration).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    // Smooth ease-out cubic scale-in over the first 0.18 s.
+    let in_lin = (age / 0.18).clamp(0.0, 1.0);
+    let inv_in = 1.0 - in_lin;
+    let scale_in = 1.0 - inv_in * inv_in * inv_in;
+    let settle_bump = 0.06 * sin_f64(f64::from(in_lin) * std::f64::consts::PI) as f32;
+
+    // Smoothstep collapse fade-out over the final 0.28 s.
+    let out_lin = (orb.remaining / 0.28).clamp(0.0, 1.0);
+    let fade_out = out_lin * out_lin * (3.0 - 2.0 * out_lin);
+
+    let pulse = 1.0 + 0.045 * sin_f64(f64::from(t) * 5.2) as f32;
+    let radius_scale =
+        ((0.25 + 0.75 * scale_in + settle_bump) * (0.35 + 0.65 * fade_out) * pulse).max(0.05);
+    let effective_radius = orb.radius * radius_scale;
+    let alpha = (scale_in * fade_out).clamp(0.0, 1.0);
+
+    PhaselockAnimState {
+        effective_radius,
+        alpha,
+        scale_in,
+        fade_out,
+        progress,
+        pulse,
+        sim_time: t,
+    }
+}
+
+/// Procedural 3D mesh buffers for Maya's Phaselock vortex (inner sphere, 2 tilted torus tether rings, outer bubble).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhaselockMeshData {
+    /// Little-endian packed vertices (`vertex_count * PHASELOCK_VERTEX_BYTES` bytes).
+    pub vertices: Vec<u8>,
+    /// Triangle-list `u32` vertex indices (`index_count` elements, multiple of 3).
+    pub indices: Vec<u32>,
+    pub vertex_count: usize,
+    pub index_count: usize,
+}
+
+fn push_phaselock_vertex(
+    out: &mut Vec<u8>,
+    pos: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+    part: f32,
+) {
+    for v in pos
+        .into_iter()
+        .chain(normal)
+        .chain(uv)
+        .chain([part])
+    {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn append_uv_sphere(
+    vertices: &mut Vec<u8>,
+    indices: &mut Vec<u32>,
+    vertex_count: &mut usize,
+    radius: f64,
+    lon_segments: usize,
+    lat_segments: usize,
+    part: f32,
+) {
+    let base = *vertex_count as u32;
+    let stride = (lon_segments + 1) as u32;
+    for lat in 0..=lat_segments {
+        let v = lat as f64 / lat_segments as f64;
+        let theta = v * std::f64::consts::PI;
+        let st = sin_f64(theta);
+        let ct = cos_f64(theta);
+        for lon in 0..=lon_segments {
+            let u = lon as f64 / lon_segments as f64;
+            let phi = u * std::f64::consts::TAU;
+            let sp = sin_f64(phi);
+            let cp = cos_f64(phi);
+            let nx = st * cp;
+            let ny = st * sp;
+            let nz = ct;
+            push_phaselock_vertex(
+                vertices,
+                [(nx * radius) as f32, (ny * radius) as f32, (nz * radius) as f32],
+                [nx as f32, ny as f32, nz as f32],
+                [u as f32, v as f32],
+                part,
+            );
+            *vertex_count += 1;
+        }
+    }
+    for lat in 0..lat_segments as u32 {
+        for lon in 0..lon_segments as u32 {
+            let i00 = base + lat * stride + lon;
+            let i10 = i00 + 1;
+            let i01 = i00 + stride;
+            let i11 = i01 + 1;
+            indices.extend_from_slice(&[i00, i01, i10, i10, i01, i11]);
+        }
+    }
+}
+
+fn rotate_xy_f64(v: [f64; 3], tilt_x: f64, tilt_y: f64) -> [f64; 3] {
+    let (sx, cx) = (sin_f64(tilt_x), cos_f64(tilt_x));
+    let a = [v[0], v[1] * cx - v[2] * sx, v[1] * sx + v[2] * cx];
+    let (sy, cy) = (sin_f64(tilt_y), cos_f64(tilt_y));
+    [a[0] * cy + a[2] * sy, a[1], -a[0] * sy + a[2] * cy]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_tilted_torus(
+    vertices: &mut Vec<u8>,
+    indices: &mut Vec<u32>,
+    vertex_count: &mut usize,
+    major_r: f64,
+    minor_r: f64,
+    major_segments: usize,
+    minor_segments: usize,
+    tilt_x_rad: f64,
+    tilt_y_rad: f64,
+    part: f32,
+) {
+    let base = *vertex_count as u32;
+    let stride = (minor_segments + 1) as u32;
+    for maj in 0..=major_segments {
+        let u = maj as f64 / major_segments as f64;
+        let phi = u * std::f64::consts::TAU;
+        let cp = cos_f64(phi);
+        let sp = sin_f64(phi);
+        for min in 0..=minor_segments {
+            let v = min as f64 / minor_segments as f64;
+            let theta = v * std::f64::consts::TAU;
+            let ct = cos_f64(theta);
+            let st = sin_f64(theta);
+            let r = major_r + minor_r * ct;
+            let p_raw = [r * cp, r * sp, minor_r * st];
+            let n_raw = [ct * cp, ct * sp, st];
+            let p = rotate_xy_f64(p_raw, tilt_x_rad, tilt_y_rad);
+            let n = normalize_f64(rotate_xy_f64(n_raw, tilt_x_rad, tilt_y_rad))
+                .unwrap_or([0.0, 0.0, 1.0]);
+            push_phaselock_vertex(
+                vertices,
+                [p[0] as f32, p[1] as f32, p[2] as f32],
+                [n[0] as f32, n[1] as f32, n[2] as f32],
+                [u as f32, v as f32],
+                part,
+            );
+            *vertex_count += 1;
+        }
+    }
+    for maj in 0..major_segments as u32 {
+        for min in 0..minor_segments as u32 {
+            let i00 = base + maj * stride + min;
+            let i10 = i00 + 1;
+            let i01 = i00 + stride;
+            let i11 = i01 + 1;
+            indices.extend_from_slice(&[i00, i01, i10, i10, i01, i11]);
+        }
+    }
+}
+
+/// Builds the procedural unit-scale 3D Phaselock vortex mesh:
+/// 1. Inner UV-sphere energy core (`r = 0.62`, 24x16)
+/// 2. Tilted 3D toroidal energy tether ring A (`R = 1.12`, tube `r = 0.065`, 48x12)
+/// 3. Counter-tilted 3D toroidal energy tether ring B (`R = 1.24`, tube `r = 0.055`, 48x12)
+/// 4. Outer translucent containment bubble sphere (`r = 1.48`, 28x18)
+pub fn build_phaselock_vortex_mesh() -> PhaselockMeshData {
+    let mut vertices = Vec::with_capacity(2300 * PHASELOCK_VERTEX_BYTES);
+    let mut indices = Vec::with_capacity(12_300);
+    let mut vertex_count = 0usize;
+
+    append_uv_sphere(&mut vertices, &mut indices, &mut vertex_count, 0.62, 24, 16, PART_CORE_SPHERE);
+    append_tilted_torus(
+        &mut vertices,
+        &mut indices,
+        &mut vertex_count,
+        1.12,
+        0.065,
+        48,
+        12,
+        0.56,
+        0.31,
+        PART_RING_A,
+    );
+    append_tilted_torus(
+        &mut vertices,
+        &mut indices,
+        &mut vertex_count,
+        1.24,
+        0.055,
+        48,
+        12,
+        -0.66,
+        -0.42,
+        PART_RING_B,
+    );
+    append_uv_sphere(&mut vertices, &mut indices, &mut vertex_count, 1.48, 28, 18, PART_OUTER_BUBBLE);
+
+    let index_count = indices.len();
+    PhaselockMeshData {
+        vertices,
+        indices,
+        vertex_count,
+        index_count,
     }
 }
 
@@ -643,11 +1016,11 @@ fn push_beam(
     *quads += 1;
 }
 
-/// Deterministically builds little-endian GPU vertex bytes and quad count for all active effects in `state`,
-/// strictly capped at [`MAX_VFX_QUADS`].
+/// Deterministically builds little-endian GPU vertex bytes and quad count for active quad VFX in `state`
+/// (muzzle flashes, bullet tracers, and impact sparks), strictly capped at [`MAX_VFX_QUADS`].
 ///
-/// Priority order ensures high-visibility gameplay cues (Phaselock orb, muzzle flashes, tracers) are never starved by
-/// large impact spark bursts.
+/// Maya's Phaselock effect is rendered via the dedicated 3D procedural mesh pipeline in [`VfxRenderer`],
+/// not as flat 2D billboard quads.
 pub fn build_vfx_vertices(
     camera_pos: [f32; 3],
     camera_right: [f32; 3],
@@ -675,60 +1048,16 @@ pub fn build_vfx_vertices(
     ])
     .ok_or_else(|| "VFX camera_up must be non-zero".to_string())?;
 
-    if state.is_empty() {
+    let quad_effects_total = state.muzzle_flashes.len() + state.tracers.len() + state.sparks.len();
+    if quad_effects_total == 0 {
         return Ok((Vec::new(), 0));
     }
 
-    let est_quads = (usize::from(state.phaselock.is_some()) * 2
-        + state.muzzle_flashes.len()
-        + state.tracers.len()
-        + state.sparks.len())
-    .min(MAX_VFX_QUADS);
+    let est_quads = quad_effects_total.min(MAX_VFX_QUADS);
     let mut bytes = Vec::with_capacity(est_quads * 4 * VFX_VERTEX_BYTES);
     let mut quads = 0usize;
 
-    // 1. Maya's Phaselock orb + outer halo ring (highest priority).
-    if let Some(orb) = &state.phaselock
-        && orb.is_valid()
-        && orb.remaining > 0.0
-    {
-        let age = (orb.duration - orb.remaining).max(0.0);
-        let fade_in = (age / 0.15).clamp(0.0, 1.0);
-        let fade_out = (orb.remaining / 0.25).clamp(0.0, 1.0);
-        let alpha = fade_in.min(fade_out);
-        let phase = if state.elapsed.is_finite() {
-            state.elapsed
-        } else {
-            0.0
-        };
-        let pulse = 1.0 + 0.07 * sin_f64(f64::from(phase) * 7.0) as f32;
-        let halo_pulse = 1.0 + 0.05 * cos_f64(f64::from(phase) * 5.0) as f32;
-
-        push_billboard(
-            &mut bytes,
-            &mut quads,
-            orb.position,
-            orb.radius * pulse,
-            right,
-            up,
-            0.0,
-            [orb.color[0], orb.color[1], orb.color[2], 0.92 * alpha],
-            [SHAPE_PHASELOCK_ORB, phase],
-        );
-        push_billboard(
-            &mut bytes,
-            &mut quads,
-            orb.position,
-            orb.radius * 1.65 * halo_pulse,
-            right,
-            up,
-            0.0,
-            [orb.color[0], orb.color[1], orb.color[2], 0.72 * alpha],
-            [SHAPE_PHASELOCK_HALO, phase],
-        );
-    }
-
-    // 2. Muzzle flashes.
+    // 1. Muzzle flashes (highest quad priority).
     for m in &state.muzzle_flashes {
         if quads >= MAX_VFX_QUADS {
             break;
@@ -749,7 +1078,7 @@ pub fn build_vfx_vertices(
         );
     }
 
-    // 3. Bullet tracers.
+    // 2. Bullet tracers.
     for tr in &state.tracers {
         if quads >= MAX_VFX_QUADS {
             break;
@@ -771,7 +1100,7 @@ pub fn build_vfx_vertices(
         );
     }
 
-    // 4. Impact sparks.
+    // 3. Impact sparks.
     for s in &state.sparks {
         if quads >= MAX_VFX_QUADS {
             break;
@@ -795,18 +1124,61 @@ pub fn build_vfx_vertices(
     Ok((bytes, quads))
 }
 
-/// Self-contained `wgpu 30.0.1` renderer for glowing additive 3D VFX drawn inside the scene's reverse-Z render pass.
+fn encode_phaselock_uniform(
+    view_proj: &Mat4,
+    camera_pos: [f32; 3],
+    orb: &PhaselockOrb,
+    anim: &PhaselockAnimState,
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(PHASELOCK_UNIFORM_BYTES as usize);
+    for v in view_proj.cols.iter().flatten() {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [
+        orb.position[0],
+        orb.position[1],
+        orb.position[2],
+        anim.effective_radius,
+        camera_pos[0],
+        camera_pos[1],
+        camera_pos[2],
+        anim.sim_time,
+        orb.color[0],
+        orb.color[1],
+        orb.color[2],
+        anim.alpha,
+        anim.scale_in,
+        anim.fade_out,
+        anim.progress,
+        anim.pulse,
+    ] {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes
+}
+
+/// Self-contained `wgpu 30.0.1` renderer for glowing 3D VFX drawn inside the scene's reverse-Z render pass
+/// (quad tracers/muzzle/sparks + procedural 3D Phaselock vortex mesh).
 pub struct VfxRenderer {
-    pipeline: wgpu::RenderPipeline,
-    globals: wgpu::Buffer,
-    globals_group: wgpu::BindGroup,
-    vertex_buffer: wgpu::Buffer,
-    index_buffer: wgpu::Buffer,
-    active_index_count: u32,
+    quad_pipeline: wgpu::RenderPipeline,
+    quad_globals: wgpu::Buffer,
+    quad_globals_group: wgpu::BindGroup,
+    quad_vertex_buffer: wgpu::Buffer,
+    quad_index_buffer: wgpu::Buffer,
+    active_quad_index_count: u32,
+
+    phaselock_pipeline: wgpu::RenderPipeline,
+    phaselock_uniform: wgpu::Buffer,
+    phaselock_group: wgpu::BindGroup,
+    phaselock_vertex_buffer: wgpu::Buffer,
+    phaselock_index_buffer: wgpu::Buffer,
+    phaselock_index_count: u32,
+    phaselock_vertex_count: usize,
+    phaselock_active: bool,
 }
 
 impl VfxRenderer {
-    /// Creates the VFX pipeline and pre-allocates bounded dynamic vertex + static quad index buffers for `format`
+    /// Creates both the quad VFX pipeline and the procedural 3D Phaselock vortex pipeline for `format`
     /// targets with reverse-Z `Depth32Float` depth testing (depth-write OFF, additive blending).
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Self, String> {
         if capture_order(format).is_none() {
@@ -815,50 +1187,66 @@ impl VfxRenderer {
             ));
         }
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("vfx shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        // 1. Quad VFX pipeline (tracers, muzzle flashes, sparks).
+        let quad_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vfx quad shader"),
+            source: wgpu::ShaderSource::Wgsl(QUAD_SHADER.into()),
         });
 
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+        let quad_globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vfx globals"),
             size: GLOBALS_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let quad_globals_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("vfx globals"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let quad_globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("vfx globals"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vfx globals"),
-            layout: &globals_layout,
+            layout: &quad_globals_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: globals.as_entire_binding(),
+                resource: quad_globals.as_entire_binding(),
             }],
         });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("vfx pipeline"),
-            bind_group_layouts: &[Some(&globals_layout)],
-            immediate_size: 0,
-        });
+        let quad_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("vfx quad pipeline"),
+                bind_group_layouts: &[Some(&quad_globals_layout)],
+                immediate_size: 0,
+            });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("vfx pipeline"),
-            layout: Some(&pipeline_layout),
+        let additive_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+
+        let quad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("vfx quad pipeline"),
+            layout: Some(&quad_pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &quad_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
@@ -887,23 +1275,12 @@ impl VfxRenderer {
             }),
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &quad_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::SrcAlpha,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::One,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
+                    blend: Some(additive_blend),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -911,43 +1288,168 @@ impl VfxRenderer {
             cache: None,
         });
 
-        let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("vfx vertices"),
+        let quad_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vfx quad vertices"),
             size: (MAX_VFX_VERTICES * VFX_VERTEX_BYTES) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
-        let mut indices = Vec::with_capacity(MAX_VFX_INDICES * 4);
+        let mut quad_indices = Vec::with_capacity(MAX_VFX_INDICES * 4);
         for q in 0..MAX_VFX_QUADS as u32 {
             let base = q * 4;
             for idx in [base, base + 1, base + 2, base, base + 2, base + 3] {
-                indices.extend_from_slice(&idx.to_le_bytes());
+                quad_indices.extend_from_slice(&idx.to_le_bytes());
             }
         }
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("vfx indices"),
-            contents: &indices,
+        let quad_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("vfx quad indices"),
+            contents: &quad_indices,
             usage: wgpu::BufferUsages::INDEX,
         });
 
+        // 2. Procedural 3D Phaselock vortex pipeline (inner sphere + 2 counter-rotating rings + outer bubble).
+        let phaselock_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vfx phaselock 3d shader"),
+            source: wgpu::ShaderSource::Wgsl(PHASELOCK_SHADER.into()),
+        });
+
+        let phaselock_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vfx phaselock 3d uniform"),
+            size: PHASELOCK_UNIFORM_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let phaselock_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("vfx phaselock 3d uniform"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let phaselock_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("vfx phaselock 3d uniform"),
+            layout: &phaselock_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: phaselock_uniform.as_entire_binding(),
+            }],
+        });
+
+        let phaselock_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("vfx phaselock 3d pipeline"),
+                bind_group_layouts: &[Some(&phaselock_layout)],
+                immediate_size: 0,
+            });
+
+        let phaselock_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("vfx phaselock 3d pipeline"),
+            layout: Some(&phaselock_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &phaselock_shader,
+                entry_point: Some("vs_phaselock"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: PHASELOCK_VERTEX_BYTES as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3,
+                        1 => Float32x3,
+                        2 => Float32x2,
+                        3 => Float32
+                    ],
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: FRONT_FACE,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &phaselock_shader,
+                entry_point: Some("fs_phaselock"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(additive_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let mesh = build_phaselock_vortex_mesh();
+        let phaselock_vertex_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("vfx phaselock 3d vertices"),
+                contents: &mesh.vertices,
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        let mut pl_idx_bytes = Vec::with_capacity(mesh.indices.len() * 4);
+        for idx in &mesh.indices {
+            pl_idx_bytes.extend_from_slice(&idx.to_le_bytes());
+        }
+        let phaselock_index_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("vfx phaselock 3d indices"),
+                contents: &pl_idx_bytes,
+                usage: wgpu::BufferUsages::INDEX,
+            });
+
         Ok(Self {
-            pipeline,
-            globals,
-            globals_group,
-            vertex_buffer,
-            index_buffer,
-            active_index_count: 0,
+            quad_pipeline,
+            quad_globals,
+            quad_globals_group,
+            quad_vertex_buffer,
+            quad_index_buffer,
+            active_quad_index_count: 0,
+            phaselock_pipeline,
+            phaselock_uniform,
+            phaselock_group,
+            phaselock_vertex_buffer,
+            phaselock_index_buffer,
+            phaselock_index_count: u32::try_from(mesh.index_count).unwrap_or(0),
+            phaselock_vertex_count: mesh.vertex_count,
+            phaselock_active: false,
         })
     }
 
-    /// Number of active VFX quads currently staged for [`Self::draw`].
+    /// Number of active quad VFX (tracers, muzzle flashes, sparks) currently staged for [`Self::draw`].
     pub fn active_quad_count(&self) -> usize {
-        (self.active_index_count / 6) as usize
+        (self.active_quad_index_count / 6) as usize
     }
 
-    /// Validates camera parameters, builds camera-facing world quads for `state`, and uploads the view-projection
-    /// uniform and dynamic vertices to the GPU. Returns the number of staged quads (`0` when `state` is empty).
+    /// True when the 3D Phaselock vortex mesh is staged for [`Self::draw`].
+    pub fn has_active_phaselock(&self) -> bool {
+        self.phaselock_active
+    }
+
+    /// `(vertex_count, index_count)` of the static procedural 3D Phaselock vortex mesh.
+    pub fn phaselock_mesh_counts(&self) -> (usize, usize) {
+        (self.phaselock_vertex_count, self.phaselock_index_count as usize)
+    }
+
+    /// Validates camera parameters, stages quad VFX vertices and the 3D Phaselock vortex uniform on the GPU,
+    /// and returns the total number of active staged draw items (`quad_count + 1` when 3D Phaselock is active,
+    /// `0` when `state` is empty).
     #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
@@ -963,29 +1465,59 @@ impl VfxRenderer {
         }
         let (vertex_bytes, quad_count) =
             build_vfx_vertices(camera_pos, camera_right, camera_up, state)?;
+
         let mut mat_bytes = Vec::with_capacity(GLOBALS_BYTES as usize);
         for v in view_proj.cols.iter().flatten() {
             mat_bytes.extend_from_slice(&v.to_le_bytes());
         }
-        queue.write_buffer(&self.globals, 0, &mat_bytes);
+        queue.write_buffer(&self.quad_globals, 0, &mat_bytes);
         if !vertex_bytes.is_empty() {
-            queue.write_buffer(&self.vertex_buffer, 0, &vertex_bytes);
+            queue.write_buffer(&self.quad_vertex_buffer, 0, &vertex_bytes);
         }
-        self.active_index_count = u32::try_from(quad_count * 6).unwrap_or(0);
-        Ok(quad_count)
+        self.active_quad_index_count = u32::try_from(quad_count * 6).unwrap_or(0);
+
+        if let Some(orb) = &state.phaselock
+            && orb.is_valid()
+            && orb.remaining > 0.0
+        {
+            let anim = evaluate_phaselock_anim(orb, state.elapsed);
+            if anim.alpha > 0.001 && anim.effective_radius > 0.0 {
+                let uniform_bytes = encode_phaselock_uniform(view_proj, camera_pos, orb, &anim);
+                queue.write_buffer(&self.phaselock_uniform, 0, &uniform_bytes);
+                self.phaselock_active = true;
+            } else {
+                self.phaselock_active = false;
+            }
+        } else {
+            self.phaselock_active = false;
+        }
+
+        Ok(quad_count + usize::from(self.phaselock_active))
     }
 
-    /// Draws all staged VFX quads into an active scene render pass (`Depth32Float`, reverse-Z `Greater`).
-    /// Safe no-op when zero quads are staged.
+    /// Draws all staged 3D Phaselock vortex geometry and quad VFX into an active scene render pass
+    /// (`Depth32Float`, reverse-Z). Safe no-op when nothing is staged.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if self.active_index_count == 0 {
-            return;
+        if self.phaselock_active && self.phaselock_index_count > 0 {
+            pass.set_pipeline(&self.phaselock_pipeline);
+            pass.set_bind_group(0, &self.phaselock_group, &[]);
+            pass.set_vertex_buffer(0, self.phaselock_vertex_buffer.slice(..));
+            pass.set_index_buffer(
+                self.phaselock_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            pass.draw_indexed(0..self.phaselock_index_count, 0, 0..1);
         }
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.globals_group, &[]);
-        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..self.active_index_count, 0, 0..1);
+        if self.active_quad_index_count > 0 {
+            pass.set_pipeline(&self.quad_pipeline);
+            pass.set_bind_group(0, &self.quad_globals_group, &[]);
+            pass.set_vertex_buffer(0, self.quad_vertex_buffer.slice(..));
+            pass.set_index_buffer(
+                self.quad_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            pass.draw_indexed(0..self.active_quad_index_count, 0, 0..1);
+        }
     }
 }
 
