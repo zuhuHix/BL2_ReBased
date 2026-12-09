@@ -328,8 +328,12 @@ fn sync_snapshot_routes_all_world_audio_cues_exhaustively() {
         WorldAudioCue::VendorSell,
         WorldAudioCue::VendorDenied,
         WorldAudioCue::VendorClose,
+        WorldAudioCue::InventoryOpen,
+        WorldAudioCue::InventoryClose,
+        WorldAudioCue::InventoryEquip,
+        WorldAudioCue::InventoryDrop,
     ];
-    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 10);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 14);
     assert_eq!(
         bridge.last_frame_cues(),
         &[
@@ -343,6 +347,10 @@ fn sync_snapshot_routes_all_world_audio_cues_exhaustively() {
             PlayAudioCue::VendorSell,
             PlayAudioCue::VendorDenied,
             PlayAudioCue::VendorClose,
+            PlayAudioCue::InventoryOpen,
+            PlayAudioCue::InventoryClose,
+            PlayAudioCue::InventoryEquip,
+            PlayAudioCue::InventoryDrop,
         ]
     );
 

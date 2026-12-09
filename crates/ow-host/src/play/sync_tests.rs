@@ -2463,3 +2463,168 @@ fn play_world_loot_pickup_weapon_equip_and_vendor_menu_e_priority() {
     assert!(closed.vendor_ui.is_none(), "Esc must close vendor overlay");
     assert!(closed.world_audio_cues.contains(&WorldAudioCue::VendorClose));
 }
+
+#[test]
+fn play_world_inventory_open_swap_drop_and_reloot_end_to_end() {
+    use crate::inventory::{InventoryPanelFocus, InventorySortMode, InventoryState, ItemMark};
+    use crate::loadout::{GestaltParts, LoadoutSlot, PlayLoadout, WeaponFamily};
+    use crate::weapon::WeaponStats;
+
+    let synth_gun = |name: &str, maker: &str, fam: WeaponFamily, rarity: &str, val: i32| {
+        let mut ws = WeaponStats::new(32.0, 0.2, Some(1.0), Some(5000.0));
+        ws.clip_size = Some(16);
+        ws.initial_clip = Some(16);
+        let mut s = LoadoutSlot::new(name, maker, fam, rarity, 8, ws, GestaltParts::default());
+        s.monetary_value = val;
+        s
+    };
+
+    let floor = CollisionWorld::new(vec![
+        Brush::from_hull(
+            &[
+                [-1000.0, -1000.0, -20.0],
+                [1000.0, -1000.0, -20.0],
+                [1000.0, 1000.0, -20.0],
+                [-1000.0, 1000.0, -20.0],
+                [-1000.0, -1000.0, 0.0],
+                [1000.0, -1000.0, 0.0],
+                [1000.0, 1000.0, 0.0],
+                [-1000.0, 1000.0, 0.0],
+            ],
+            &[],
+            0,
+        )
+        .unwrap(),
+    ]);
+    let loadout = PlayLoadout::new(vec![
+        synth_gun("Alpha", "Vladof", WeaponFamily::Pistol, "Common", 40),
+        synth_gun("Bravo", "Dahl", WeaponFamily::Smg, "Common", 50),
+        synth_gun("Charlie", "Jakobs", WeaponFamily::AssaultRifle, "Uncommon", 70),
+        synth_gun("Delta", "Tediore", WeaponFamily::Shotgun, "Uncommon", 80),
+    ]);
+    let inv = InventoryState::with_starter_items(
+        8,
+        vec![synth_gun("Echo Sniper", "Maliwan", WeaponFamily::SniperRifle, "Rare", 180)],
+    );
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 90.0], Rotator::default());
+    let mut sim = PlayWorld::new(floor, mover, None, Rc::clone(&stats))
+        .with_loadout(loadout)
+        .with_inventory(inv);
+
+    // Settle on floor; inventory_ui must be None during normal play.
+    let mut snap = sim.step(&[], FRAME_60).unwrap();
+    for _ in 0..25 {
+        snap = sim.step(&[], FRAME_60).unwrap();
+    }
+    assert!(snap.inventory_ui.is_none());
+
+    // Open inventory via ui_inventory_toggle -> InventoryOpen cue + InventoryOverlayView published!
+    let mut open_act = PlayActions::default();
+    open_act.ui_inventory_toggle = true;
+    let opened = sim.step(&[HostCommand::PlayActions(open_act)], FRAME_60).unwrap();
+    assert!(opened.world_audio_cues.contains(&WorldAudioCue::InventoryOpen));
+    let view = opened.inventory_ui.as_ref().expect("inventory_ui open");
+    assert_eq!(view.focus, InventoryPanelFocus::Equipped);
+    assert_eq!(view.backpack_used, 3);
+    assert_eq!(view.backpack_capacity, 12);
+    assert_eq!(view.eridium, 8);
+    assert!(opened.interact_prompt.is_none());
+
+    // Movement and mouselook MUST freeze while Inventory is open!
+    let pos_before = sim.mover().location;
+    let rot_before = opened.view.expect("view").rotation;
+    let mut move_in = PlayInput::default();
+    move_in.forward = true;
+    move_in.yaw = 4000;
+    move_in.pitch = 1000;
+    let frozen = sim.step(&[HostCommand::Play(move_in)], FRAME_60).unwrap();
+    assert_eq!(sim.mover().location, pos_before, "inventory must freeze movement");
+    assert_eq!(frozen.view.expect("view").rotation, rot_before, "inventory must freeze mouselook");
+
+    // Switch to Backpack, cycle sort (ALL -> TYPES -> weapons only), toggle compare, mark Favorite!
+    let mut nav_act = PlayActions::default();
+    nav_act.ui_panel_switch = true;
+    nav_act.ui_sort = 1;
+    nav_act.ui_compare = true;
+    nav_act.ui_mark_fav = true;
+    let bp_snap = sim.step(&[HostCommand::PlayActions(nav_act)], FRAME_60).unwrap();
+    let bp_view = bp_snap.inventory_ui.as_ref().expect("inventory open");
+    assert_eq!(bp_view.focus, InventoryPanelFocus::Backpack);
+    assert_eq!(bp_view.sort_mode, InventorySortMode::Types);
+    assert!(bp_view.compare_active);
+    assert!(bp_view.compare_card.is_some());
+    assert_eq!(bp_view.backpack_rows.len(), 1);
+    assert_eq!(bp_view.backpack_rows[0].title, "Maliwan Echo Sniper");
+    assert_eq!(bp_view.backpack_rows[0].mark, ItemMark::Favorite);
+
+    // Confirm on backpack weapon with 4/4 equipped slots -> stages two-step swap onto Equipped!
+    let mut confirm = PlayActions::default();
+    confirm.ui_confirm = true;
+    let staged = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
+    let staged_view = staged.inventory_ui.as_ref().unwrap();
+    assert_eq!(staged_view.focus, InventoryPanelFocus::Equipped);
+    assert!(staged_view.pending_swap_label.is_some());
+
+    // Move to weapon slot 2 (index 1) and confirm swap -> loadout_revision & loadout_slots_sync update!
+    let mut swap_confirm = PlayActions::default();
+    swap_confirm.ui_nav = 1;
+    swap_confirm.ui_confirm = true;
+    let swapped = sim.step(&[HostCommand::PlayActions(swap_confirm)], FRAME_60).unwrap();
+    assert!(swapped.world_audio_cues.contains(&WorldAudioCue::InventoryEquip));
+    assert!(swapped.loadout_revision > 0);
+    let synced_slots = swapped.loadout_slots_sync.as_ref().expect("loadout_slots_sync emitted");
+    assert_eq!(synced_slots[1].formatted_title(), "Maliwan Echo Sniper");
+    assert_eq!(swapped.active_weapon_slot, Some(1));
+
+    // Switch back to Backpack (which now holds displaced Dahl Bravo) and drop it with ui_drop!
+    let mut drop_act = PlayActions::default();
+    drop_act.ui_panel_switch = true;
+    drop_act.ui_drop = true;
+    let dropped_snap = sim.step(&[HostCommand::PlayActions(drop_act)], FRAME_60).unwrap();
+    assert!(dropped_snap.world_audio_cues.contains(&WorldAudioCue::InventoryDrop));
+    assert_eq!(dropped_snap.loot_beams.len(), 1, "dropped weapon must spawn a 3D ground pickup beam");
+    assert_eq!(dropped_snap.inventory_ui.as_ref().unwrap().backpack_used, 2);
+
+    // Close inventory via ui_cancel -> InventoryClose cue and inventory_ui == None.
+    let mut close_act = PlayActions::default();
+    close_act.ui_cancel = true;
+    let closed_inv = sim.step(&[HostCommand::PlayActions(close_act)], FRAME_60).unwrap();
+    assert!(closed_inv.inventory_ui.is_none());
+    assert!(closed_inv.world_audio_cues.contains(&WorldAudioCue::InventoryClose));
+
+    // Aim down at the dropped weapon beam right in front of Maya and pick it back up into Backpack!
+    let beam_pos = closed_inv.loot_beams[0].position;
+    let view_now = closed_inv.view.unwrap();
+    let dx = f64::from(beam_pos[0] - view_now.eye[0]);
+    let dy = f64::from(beam_pos[1] - view_now.eye[1]);
+    let dz = f64::from(beam_pos[2] + 16.0 - view_now.eye[2]);
+    let horiz = ow_core::num::sqrt_f64(dx * dx + dy * dy);
+    let target_yaw = (ow_core::num::atan2_f64(dy, dx).to_degrees() * (65536.0 / 360.0)).round() as i32;
+    let target_pitch = (ow_core::num::atan2_f64(dz, horiz).to_degrees() * (65536.0 / 360.0)).round() as i32;
+    let mut look_drop = PlayInput::default();
+    look_drop.yaw = target_yaw.wrapping_sub(view_now.rotation.yaw);
+    look_drop.pitch = target_pitch.wrapping_sub(view_now.rotation.pitch);
+    let aimed_drop = sim.step(&[HostCommand::Play(look_drop)], FRAME_60).unwrap();
+    assert!(
+        aimed_drop
+            .interact_prompt
+            .as_deref()
+            .is_some_and(|p| p.contains("Dahl Bravo")),
+        "expected dropped Dahl Bravo prompt, got {:?}",
+        aimed_drop.interact_prompt
+    );
+
+    let rev_before_pickup = aimed_drop.loadout_revision;
+    let picked_back = sim
+        .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
+        .unwrap();
+    assert!(picked_back.world_audio_cues.contains(&WorldAudioCue::PickupWeapon));
+    assert!(picked_back.loot_beams.is_empty(), "picked-up gun beam removed");
+    assert_eq!(
+        picked_back.loadout_revision, rev_before_pickup,
+        "when 4 slots are full, picked-up gun goes to backpack without overwriting active weapon"
+    );
+    assert_eq!(sim.inventory().used(), 3);
+}

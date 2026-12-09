@@ -251,6 +251,69 @@ fn wall_occludes_loot_container_and_pickup_aim() {
 }
 
 #[test]
+fn spawn_dropped_weapon_projects_to_floor_and_clamps_before_wall() {
+    let floor = Brush::from_hull(
+        &[
+            [-400.0, -400.0, -20.0],
+            [400.0, -400.0, -20.0],
+            [400.0, 400.0, -20.0],
+            [-400.0, 400.0, -20.0],
+            [-400.0, -400.0, 0.0],
+            [400.0, -400.0, 0.0],
+            [400.0, 400.0, 0.0],
+            [-400.0, 400.0, 0.0],
+        ],
+        &[],
+        1,
+    )
+    .expect("floor brush");
+    let wall = Brush::from_hull(
+        &[
+            [60.0, -200.0, 0.0],
+            [70.0, -200.0, 0.0],
+            [70.0, 200.0, 0.0],
+            [60.0, 200.0, 0.0],
+            [60.0, -200.0, 200.0],
+            [70.0, -200.0, 200.0],
+            [70.0, 200.0, 200.0],
+            [60.0, 200.0, 200.0],
+        ],
+        &[],
+        2,
+    )
+    .expect("wall brush");
+
+    let open_floor = CollisionWorld::new(vec![floor.clone()]);
+    let mut state = LootWorldState::empty();
+    let pid = state.spawn_dropped_weapon(
+        synthetic_weapon("Dropped Pistol", "Rare", WeaponFamily::Pistol),
+        [0.0, 0.0, 70.0],
+        [1.0, 0.0, 0.0],
+        &open_floor,
+    );
+    let dropped = state.pickups().iter().find(|p| p.id == pid).expect("dropped pickup");
+    assert!((dropped.position[0] - 95.0).abs() < 1.0, "expected ~95 uu ahead, got {:?}", dropped.position);
+    assert!((dropped.position[2] - 6.0).abs() < 1.0, "expected floor z+6, got {:?}", dropped.position);
+    assert_eq!(state.loot_beams().len(), 1);
+    assert_eq!(state.loot_beams()[0].rarity_label, "Rare");
+
+    // Wall at x=60 must clamp the drop point before the wall (~44 uu).
+    let walled = CollisionWorld::new(vec![floor, wall]);
+    let pid2 = state.spawn_dropped_weapon(
+        synthetic_weapon("Walled Gun", "Epic", WeaponFamily::Smg),
+        [0.0, 0.0, 70.0],
+        [1.0, 0.0, 0.0],
+        &walled,
+    );
+    let dropped2 = state.pickups().iter().find(|p| p.id == pid2).expect("walled pickup");
+    assert!(
+        dropped2.position[0] < 60.0 && dropped2.position[0] >= 20.0,
+        "drop must clamp cleanly before wall at x=60, got {:?}",
+        dropped2.position
+    );
+}
+
+#[test]
 #[ignore = "reads the installed game (OW_BL2_ROOT or default Steam path)"]
 fn sanctuary_real_install_loot_containers_discover_open_and_spawn_beams() {
     let root = std::env::var_os("OW_BL2_ROOT")

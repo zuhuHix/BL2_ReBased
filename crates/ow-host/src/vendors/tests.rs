@@ -106,6 +106,7 @@ fn synthetic_vendors_aim_open_buy_ammo_health_weapon_sell_and_refuse_edge_cases(
     assert!(state.is_open());
 
     let mut money = 250u32;
+    let mut eridium = 8u32;
     let mut health = 140.0f32;
     let max_health = 220.0f32;
     let mut ammo = [100, 360, 200, 60, 50, 8];
@@ -119,11 +120,13 @@ fn synthetic_vendors_aim_open_buy_ammo_health_weapon_sell_and_refuse_edge_cases(
     let buy_weap = state
         .confirm(&mut VendorTransactionContext {
             player_money: &mut money,
+            player_eridium: &mut eridium,
             player_health: &mut health,
             player_max_health: max_health,
             ammo_reserves: &mut ammo,
             ammo_caps: &caps,
             loadout: Some(&mut loadout),
+            inventory: None,
         })
         .expect("buy weapon outcome");
     assert!(buy_weap.succeeded);
@@ -138,11 +141,13 @@ fn synthetic_vendors_aim_open_buy_ammo_health_weapon_sell_and_refuse_edge_cases(
     let sold = state
         .confirm(&mut VendorTransactionContext {
             player_money: &mut money,
+            player_eridium: &mut eridium,
             player_health: &mut health,
             player_max_health: max_health,
             ammo_reserves: &mut ammo,
             ammo_caps: &caps,
             loadout: Some(&mut loadout),
+            inventory: None,
         })
         .expect("sell weapon outcome");
     assert!(sold.succeeded);
@@ -155,11 +160,13 @@ fn synthetic_vendors_aim_open_buy_ammo_health_weapon_sell_and_refuse_edge_cases(
     let denied_last = state
         .confirm(&mut VendorTransactionContext {
             player_money: &mut money,
+            player_eridium: &mut eridium,
             player_health: &mut health,
             player_max_health: max_health,
             ammo_reserves: &mut ammo,
             ammo_caps: &caps,
             loadout: Some(&mut loadout),
+            inventory: None,
         })
         .expect("refuse last weapon");
     assert!(!denied_last.succeeded);
@@ -173,11 +180,13 @@ fn synthetic_vendors_aim_open_buy_ammo_health_weapon_sell_and_refuse_edge_cases(
     let ammo_full = state
         .confirm(&mut VendorTransactionContext {
             player_money: &mut money,
+            player_eridium: &mut eridium,
             player_health: &mut health,
             player_max_health: max_health,
             ammo_reserves: &mut ammo,
             ammo_caps: &caps,
             loadout: Some(&mut loadout),
+            inventory: None,
         })
         .expect("ammo full refusal");
     assert!(!ammo_full.succeeded);
@@ -188,11 +197,13 @@ fn synthetic_vendors_aim_open_buy_ammo_health_weapon_sell_and_refuse_edge_cases(
     let ammo_ok = state
         .confirm(&mut VendorTransactionContext {
             player_money: &mut money,
+            player_eridium: &mut eridium,
             player_health: &mut health,
             player_max_health: max_health,
             ammo_reserves: &mut ammo,
             ammo_caps: &caps,
             loadout: Some(&mut loadout),
+            inventory: None,
         })
         .expect("buy pistol ammo");
     assert!(ammo_ok.succeeded);
@@ -205,11 +216,13 @@ fn synthetic_vendors_aim_open_buy_ammo_health_weapon_sell_and_refuse_edge_cases(
     let heal1 = state
         .confirm(&mut VendorTransactionContext {
             player_money: &mut money,
+            player_eridium: &mut eridium,
             player_health: &mut health,
             player_max_health: max_health,
             ammo_reserves: &mut ammo,
             ammo_caps: &caps,
             loadout: Some(&mut loadout),
+            inventory: None,
         })
         .expect("heal 1");
     assert!(heal1.succeeded && heal1.health_changed);
@@ -218,11 +231,13 @@ fn synthetic_vendors_aim_open_buy_ammo_health_weapon_sell_and_refuse_edge_cases(
     let heal2 = state
         .confirm(&mut VendorTransactionContext {
             player_money: &mut money,
+            player_eridium: &mut eridium,
             player_health: &mut health,
             player_max_health: max_health,
             ammo_reserves: &mut ammo,
             ammo_caps: &caps,
             loadout: Some(&mut loadout),
+            inventory: None,
         })
         .expect("heal 2");
     assert!(heal2.succeeded);
@@ -231,27 +246,51 @@ fn synthetic_vendors_aim_open_buy_ammo_health_weapon_sell_and_refuse_edge_cases(
     let heal_full = state
         .confirm(&mut VendorTransactionContext {
             player_money: &mut money,
+            player_eridium: &mut eridium,
             player_health: &mut health,
             player_max_health: max_health,
             ammo_reserves: &mut ammo,
             ammo_caps: &caps,
             loadout: Some(&mut loadout),
+            inventory: None,
         })
         .expect("health full refusal");
     assert!(!heal_full.succeeded);
     assert_eq!(heal_full.toast, "HEALTH FULL");
     assert_eq!(heal_full.audio_cue, WorldAudioCue::VendorDenied);
 
-    // Open Crazy Earl's Black Market: SDU preview returns informative denial cleanly.
+    // Open Crazy Earl's Black Market: row 0 (Backpack SDU) upgrades inventory capacity using Eridium,
+    // while row 1 (Pistol Ammo SDU preview) returns informative denial cleanly.
     assert_eq!(state.open_index(3), Some(WorldAudioCue::VendorOpen));
-    let earl = state
+    let mut inv = crate::inventory::InventoryState::new();
+    let sdu_buy = state
         .confirm(&mut VendorTransactionContext {
             player_money: &mut money,
+            player_eridium: &mut eridium,
             player_health: &mut health,
             player_max_health: max_health,
             ammo_reserves: &mut ammo,
             ammo_caps: &caps,
             loadout: Some(&mut loadout),
+            inventory: Some(&mut inv),
+        })
+        .expect("backpack sdu buy");
+    assert!(sdu_buy.succeeded);
+    assert_eq!(sdu_buy.audio_cue, WorldAudioCue::VendorBuy);
+    assert_eq!(inv.capacity(), 15);
+    assert_eq!(eridium, 4);
+
+    state.move_selection(1, loadout.len());
+    let earl = state
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: max_health,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: Some(&mut loadout),
+            inventory: Some(&mut inv),
         })
         .expect("earl preview");
     assert!(!earl.succeeded);
@@ -264,6 +303,96 @@ fn synthetic_vendors_aim_open_buy_ammo_health_weapon_sell_and_refuse_edge_cases(
     assert!((state.seconds_until_reset() - (before - 60.0)).abs() < 1e-3);
     assert!(state.step(1200.0), "expiring timer while closed must restock");
     assert_eq!(state.machines()[0].restock_count, 1);
+}
+
+#[test]
+fn vendor_buy_routes_to_backpack_when_loadout_full_and_sell_tab_lists_backpack_plus_equipped() {
+    let pool = vec![
+        synthetic_weapon("Shop Iron", "Rare", WeaponFamily::Pistol, 40),
+        synthetic_weapon("Shop Repeater", "Uncommon", WeaponFamily::Pistol, 20),
+    ];
+    let machines = vec![synthetic_machine("V_Weapons", ShopKind::Weapons, [200.0, 0.0, 0.0], &pool)];
+    let mut vendors = VendorsState::from_machines(machines, 20.0, 8, pool);
+    assert_eq!(vendors.open_index(0), Some(WorldAudioCue::VendorOpen));
+
+    let mut loadout = PlayLoadout::new(vec![
+        synthetic_weapon("Eq 1", "Common", WeaponFamily::Pistol, 10),
+        synthetic_weapon("Eq 2", "Common", WeaponFamily::Smg, 10),
+        synthetic_weapon("Eq 3", "Common", WeaponFamily::AssaultRifle, 10),
+        synthetic_weapon("Eq 4", "Common", WeaponFamily::Shotgun, 10),
+    ]);
+    let mut inv = crate::inventory::InventoryState::new();
+    inv.capacity = 1;
+    let mut money = 1000u32;
+    let mut eridium = 8u32;
+    let mut health = 200.0f32;
+    let mut ammo = [100; 6];
+    let caps = [200; 6];
+
+    // Buy row 0 (Shop Iron) -> goes to backpack without replacing active slot 0!
+    let bought = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: Some(&mut loadout),
+            inventory: Some(&mut inv),
+        })
+        .expect("buy into backpack");
+    assert!(bought.succeeded);
+    assert!(!bought.loadout_changed, "must not overwrite active weapon when backpack has space");
+    assert_eq!(loadout.slots[0].formatted_title(), "Jakobs Eq 1");
+    assert_eq!(inv.used(), 1);
+
+    // Backpack is now full (1/1): buying row 1 must refuse WITHOUT deducting money!
+    let money_before = money;
+    vendors.move_selection(1, loadout.len() + inv.used());
+    let denied = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: Some(&mut loadout),
+            inventory: Some(&mut inv),
+        })
+        .expect("backpack full refusal");
+    assert!(!denied.succeeded);
+    assert_eq!(denied.toast, "BACKPACK FULL");
+    assert_eq!(denied.audio_cue, WorldAudioCue::VendorDenied);
+    assert_eq!(money, money_before, "refused purchase must not deduct funds");
+
+    // Toggle to SELL tab: lists 1 backpack item + 4 equipped weapons = 5 rows; selling row 0 sells the backpack item!
+    vendors.toggle_tab();
+    let view = vendors
+        .overlay_view_with_inventory(money, eridium, Some(&loadout), Some(&inv))
+        .expect("sell overlay view");
+    assert_eq!(view.rows.len(), 5);
+    assert!(view.rows[0].title.starts_with("[BP]"));
+    assert!(view.rows[1].title.starts_with("[1]"));
+
+    let sold = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: Some(&mut loadout),
+            inventory: Some(&mut inv),
+        })
+        .expect("sell backpack item");
+    assert!(sold.succeeded);
+    assert!(!sold.loadout_changed);
+    assert_eq!(inv.used(), 0);
+    assert_eq!(loadout.len(), 4);
+    assert!(money > money_before);
 }
 
 #[test]
@@ -337,6 +466,7 @@ fn sanctuary_real_install_vendors_discover_stock_price_and_transact() {
     assert_eq!(vendors.open_index(marcus_idx), Some(WorldAudioCue::VendorOpen));
     let item_price = vendors.machines()[marcus_idx].stock[0].price as u32;
     let mut money = item_price + 500;
+    let mut eridium = 8u32;
     let mut health = 180.0f32;
     let mut ammo = [120, 200, 150, 40, 40, 6];
     let caps = [210, 360, 280, 80, 72, 12];
@@ -345,11 +475,13 @@ fn sanctuary_real_install_vendors_discover_stock_price_and_transact() {
     let buy = vendors
         .confirm(&mut VendorTransactionContext {
             player_money: &mut money,
+            player_eridium: &mut eridium,
             player_health: &mut health,
             player_max_health: 220.0,
             ammo_reserves: &mut ammo,
             ammo_caps: &caps,
             loadout: Some(&mut loadout),
+            inventory: None,
         })
         .expect("buy real BL2 weapon");
     assert!(buy.succeeded && buy.loadout_changed);
@@ -360,11 +492,13 @@ fn sanctuary_real_install_vendors_discover_stock_price_and_transact() {
     let sell = vendors
         .confirm(&mut VendorTransactionContext {
             player_money: &mut money,
+            player_eridium: &mut eridium,
             player_health: &mut health,
             player_max_health: 220.0,
             ammo_reserves: &mut ammo,
             ammo_caps: &caps,
             loadout: Some(&mut loadout),
+            inventory: None,
         })
         .expect("sell real BL2 weapon");
     assert!(sell.succeeded && sell.loadout_changed);

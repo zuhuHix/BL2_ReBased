@@ -30,7 +30,11 @@ use ow_mission::vendors::{
 
 use crate::doors::transform_aabb;
 use crate::frame::{Placement as FramePlacement, rotator_axes};
-use crate::loadout::{LoadoutSlot, WeaponFamily, rarity_color_for_band};
+use crate::inventory::{
+    BackpackItem, GearSlotKind, InventoryAddResult, InventoryState, ItemMark, MAX_BACKPACK_CAPACITY,
+    gear_item_from_vendor,
+};
+use crate::loadout::{LoadoutSlot, MAX_LOADOUT_SLOTS, WeaponFamily, rarity_color_for_band};
 use crate::loot::{facing_toward, is_occluded_by_wall, ray_aabb_distance, read_pv_location, read_pv_rotation};
 use crate::sim::WorldAudioCue;
 
@@ -89,6 +93,7 @@ pub enum VendorItemKind {
     Ammo { family: WeaponFamily, amount: i32 },
     Health { heal_fraction: f32 },
     Gear { category: String, description: String },
+    BackpackSdu { extra_slots: usize, description: String },
     EridiumPreview { description: String },
 }
 
@@ -173,15 +178,17 @@ pub struct VendorOverlayView {
     pub toast_is_error: bool,
 }
 
-/// Player context passed into vendor buy/sell confirmation so transactions validate live wallet, ammo, health,
-/// and Maya's 4-slot loadout cleanly.
+/// Player context passed into vendor buy/sell confirmation so transactions validate live wallet, Eridium, ammo,
+/// health, Maya's 4-slot loadout, and backpack inventory cleanly.
 pub struct VendorTransactionContext<'a> {
     pub player_money: &'a mut u32,
+    pub player_eridium: &'a mut u32,
     pub player_health: &'a mut f32,
     pub player_max_health: f32,
     pub ammo_reserves: &'a mut [i32; 6],
     pub ammo_caps: &'a [i32; 6],
     pub loadout: Option<&'a mut crate::loadout::PlayLoadout>,
+    pub inventory: Option<&'a mut InventoryState>,
 }
 
 /// Outcome of confirming a buy or sell action inside the open vendor overlay.
@@ -557,7 +564,64 @@ impl VendorsState {
             });
         }
 
-        // Pre-validate item-specific constraints (ammo full, health full) before taking funds.
+        if let VendorItemKind::BackpackSdu { extra_slots, .. } = &item.kind {
+            let cost = u32::try_from(item.price.max(0)).unwrap_or(u32::MAX);
+            let Some(inv) = ctx.inventory.as_mut() else {
+                let msg = "INVENTORY UNAVAILABLE".to_string();
+                self.set_toast(&msg, true);
+                return Some(VendorConfirmOutcome {
+                    audio_cue: WorldAudioCue::VendorDenied,
+                    toast: msg,
+                    succeeded: false,
+                    loadout_changed: false,
+                    ammo_family_refilled: None,
+                    health_changed: false,
+                });
+            };
+            if inv.capacity() >= MAX_BACKPACK_CAPACITY {
+                item.sold_out = true;
+                let msg = "MAX BACKPACK CAPACITY".to_string();
+                self.set_toast(&msg, true);
+                return Some(VendorConfirmOutcome {
+                    audio_cue: WorldAudioCue::VendorDenied,
+                    toast: msg,
+                    succeeded: false,
+                    loadout_changed: false,
+                    ammo_family_refilled: None,
+                    health_changed: false,
+                });
+            }
+            if *ctx.player_eridium < cost {
+                let msg = "INSUFFICIENT ERIDIUM".to_string();
+                self.set_toast(&msg, true);
+                return Some(VendorConfirmOutcome {
+                    audio_cue: WorldAudioCue::VendorDenied,
+                    toast: msg,
+                    succeeded: false,
+                    loadout_changed: false,
+                    ammo_family_refilled: None,
+                    health_changed: false,
+                });
+            }
+            *ctx.player_eridium -= cost;
+            let gained = inv.upgrade_capacity(*extra_slots);
+            let new_cap = inv.capacity();
+            if new_cap >= MAX_BACKPACK_CAPACITY {
+                item.sold_out = true;
+            }
+            let msg = format!("BACKPACK UPGRADED +{gained} (CAP {new_cap})");
+            self.set_toast(&msg, false);
+            return Some(VendorConfirmOutcome {
+                audio_cue: WorldAudioCue::VendorBuy,
+                toast: msg,
+                succeeded: true,
+                loadout_changed: false,
+                ammo_family_refilled: None,
+                health_changed: false,
+            });
+        }
+
+        // Pre-validate item-specific constraints (ammo full, health full, backpack full) before taking funds.
         match &item.kind {
             VendorItemKind::Ammo { family, .. } => {
                 let fi = family_index(*family);
@@ -577,6 +641,40 @@ impl VendorsState {
             VendorItemKind::Health { .. } => {
                 if *ctx.player_health >= ctx.player_max_health - 0.5 {
                     let msg = "HEALTH FULL".to_string();
+                    self.set_toast(&msg, true);
+                    return Some(VendorConfirmOutcome {
+                        audio_cue: WorldAudioCue::VendorDenied,
+                        toast: msg,
+                        succeeded: false,
+                        loadout_changed: false,
+                        ammo_family_refilled: None,
+                        health_changed: false,
+                    });
+                }
+            }
+            VendorItemKind::Weapon { .. } => {
+                if let Some(inv) = ctx.inventory.as_ref() {
+                    let lo_len = ctx.loadout.as_ref().map_or(0, |lo| lo.slots.len());
+                    if lo_len >= MAX_LOADOUT_SLOTS && inv.is_full() {
+                        let msg = "BACKPACK FULL".to_string();
+                        self.set_toast(&msg, true);
+                        return Some(VendorConfirmOutcome {
+                            audio_cue: WorldAudioCue::VendorDenied,
+                            toast: msg,
+                            succeeded: false,
+                            loadout_changed: false,
+                            ammo_family_refilled: None,
+                            health_changed: false,
+                        });
+                    }
+                }
+            }
+            VendorItemKind::Gear { category, .. } => {
+                if let Some(inv) = ctx.inventory.as_ref()
+                    && GearSlotKind::from_category_hint(category).is_some()
+                    && inv.is_full()
+                {
+                    let msg = "BACKPACK FULL".to_string();
                     self.set_toast(&msg, true);
                     return Some(VendorConfirmOutcome {
                         audio_cue: WorldAudioCue::VendorDenied,
@@ -608,6 +706,9 @@ impl VendorsState {
         // Deduct funds and deliver the item!
         *ctx.player_money -= price_u32;
         let title = item.title.clone();
+        let rarity_name = item.rarity_name.clone();
+        let item_level = u32::try_from(item.item_level.max(1)).unwrap_or(1);
+        let monetary_value = item.monetary_value;
         let mut loadout_changed = false;
         let mut ammo_family_refilled = None;
         let mut health_changed = false;
@@ -625,29 +726,83 @@ impl VendorsState {
                 format!("HEALED +{} HP", heal.round() as i32)
             }
             VendorItemKind::Weapon { slot } => {
-                if let Some(loadout) = ctx.loadout.as_mut() {
-                    if loadout.slots.len() < crate::loadout::MAX_LOADOUT_SLOTS {
-                        loadout.slots.push((**slot).clone());
-                        let new_idx = loadout.slots.len() - 1;
-                        loadout.select_slot(new_idx);
+                let purchased = (**slot).clone();
+                let delivered_to_backpack = if let Some(inv) = ctx.inventory.as_mut() {
+                    if let Some(lo) = ctx.loadout.as_mut() {
+                        if lo.slots.len() < MAX_LOADOUT_SLOTS {
+                            let new_idx = lo.slots.len();
+                            lo.slots.push(purchased);
+                            lo.select_slot(new_idx);
+                            loadout_changed = true;
+                            false
+                        } else {
+                            // All 4 weapon slots occupied -> store in backpack without overwriting active gun!
+                            let id = inv.alloc_id();
+                            inv.backpack.push(BackpackItem::Weapon {
+                                id,
+                                slot: Box::new(purchased),
+                                mark: ItemMark::None,
+                            });
+                            true
+                        }
                     } else {
-                        let active = loadout.active_index().min(loadout.slots.len() - 1);
-                        loadout.slots[active] = (**slot).clone();
+                        let mut temp_lo = None;
+                        match inv.add_weapon(purchased, &mut temp_lo) {
+                            Ok(InventoryAddResult::Backpack { .. }) => true,
+                            _ => false,
+                        }
                     }
-                    loadout_changed = true;
-                }
+                } else {
+                    if let Some(loadout) = ctx.loadout.as_mut() {
+                        if loadout.slots.len() < MAX_LOADOUT_SLOTS {
+                            loadout.slots.push(purchased);
+                            let new_idx = loadout.slots.len() - 1;
+                            loadout.select_slot(new_idx);
+                        } else {
+                            let active = loadout.active_index().min(loadout.slots.len() - 1);
+                            loadout.slots[active] = purchased;
+                        }
+                        loadout_changed = true;
+                    }
+                    false
+                };
                 if !item.infinite_stock {
                     item.sold_out = true;
                 }
-                format!("EQUIPPED {title}")
+                if delivered_to_backpack {
+                    format!("ADDED TO BACKPACK: {title}")
+                } else {
+                    format!("EQUIPPED {title}")
+                }
             }
-            VendorItemKind::Gear { .. } => {
+            VendorItemKind::Gear { category, description } => {
+                let stored = if let Some(inv) = ctx.inventory.as_mut()
+                    && let Some(slot_kind) = GearSlotKind::from_category_hint(category)
+                {
+                    let id = inv.alloc_id();
+                    let gear = gear_item_from_vendor(
+                        id,
+                        slot_kind,
+                        &title,
+                        &rarity_name,
+                        item_level,
+                        monetary_value,
+                        description,
+                    );
+                    inv.add_gear_to_backpack(gear).is_ok()
+                } else {
+                    false
+                };
                 if !item.infinite_stock {
                     item.sold_out = true;
                 }
-                format!("BOUGHT {title}")
+                if stored {
+                    format!("ADDED TO BACKPACK: {title}")
+                } else {
+                    format!("BOUGHT {title}")
+                }
             }
-            VendorItemKind::EridiumPreview { .. } => unreachable!(),
+            VendorItemKind::BackpackSdu { .. } | VendorItemKind::EridiumPreview { .. } => unreachable!(),
         };
 
         self.set_toast(&msg, false);
@@ -662,6 +817,45 @@ impl VendorsState {
     }
 
     fn confirm_sell(&mut self, ctx: &mut VendorTransactionContext<'_>) -> Option<VendorConfirmOutcome> {
+        let bp_len = ctx.inventory.as_ref().map_or(0, |inv| inv.backpack.len());
+        let lo_len = ctx.loadout.as_ref().map_or(0, |lo| lo.slots.len());
+        let total_rows = bp_len + lo_len;
+        if total_rows == 0 {
+            let msg = "NO ITEMS TO SELL".to_string();
+            self.set_toast(&msg, true);
+            return Some(VendorConfirmOutcome {
+                audio_cue: WorldAudioCue::VendorDenied,
+                toast: msg,
+                succeeded: false,
+                loadout_changed: false,
+                ammo_family_refilled: None,
+                health_changed: false,
+            });
+        }
+        let idx = self.selected_index.min(total_rows - 1);
+        if idx < bp_len {
+            let inv = ctx.inventory.as_mut()?;
+            let removed = inv.remove_backpack_at(idx)?;
+            let payout = sell_price(removed.monetary_value().max(1), removed.level() as i32).unwrap_or(1);
+            let new_money = capped_currency_amount(0, (*ctx.player_money as i32).saturating_add(payout));
+            *ctx.player_money = u32::try_from(new_money.max(0)).unwrap_or(*ctx.player_money);
+            let remaining = inv.backpack.len() + lo_len;
+            if self.selected_index >= remaining {
+                self.selected_index = remaining.saturating_sub(1);
+            }
+            let msg = format!("SOLD {} (+${payout})", removed.title());
+            self.set_toast(&msg, false);
+            return Some(VendorConfirmOutcome {
+                audio_cue: WorldAudioCue::VendorSell,
+                toast: msg,
+                succeeded: true,
+                loadout_changed: false,
+                ammo_family_refilled: None,
+                health_changed: false,
+            });
+        }
+
+        let eq_idx = idx - bp_len;
         let Some(loadout) = ctx.loadout.as_mut() else {
             let msg = "NO WEAPONS TO SELL".to_string();
             self.set_toast(&msg, true);
@@ -686,9 +880,12 @@ impl VendorsState {
                 health_changed: false,
             });
         }
-        let idx = self.selected_index.min(loadout.slots.len() - 1);
-        let removed = loadout.slots.remove(idx);
-        if idx < loadout.active {
+        let eq_clamped = eq_idx.min(loadout.slots.len() - 1);
+        let removed = loadout.slots.remove(eq_clamped);
+        if let Some(inv) = ctx.inventory.as_mut() {
+            inv.remove_equipped_weapon_mark(eq_clamped);
+        }
+        if eq_clamped < loadout.active {
             loadout.active = loadout.active.saturating_sub(1);
         } else if loadout.active >= loadout.slots.len() {
             loadout.active = loadout.slots.len().saturating_sub(1);
@@ -696,8 +893,9 @@ impl VendorsState {
         let payout = sell_price(removed.monetary_value.max(1), removed.level as i32).unwrap_or(1);
         let new_money = capped_currency_amount(0, (*ctx.player_money as i32).saturating_add(payout));
         *ctx.player_money = u32::try_from(new_money.max(0)).unwrap_or(*ctx.player_money);
-        if self.selected_index >= loadout.slots.len() {
-            self.selected_index = loadout.slots.len().saturating_sub(1);
+        let remaining = bp_len + loadout.slots.len();
+        if self.selected_index >= remaining {
+            self.selected_index = remaining.saturating_sub(1);
         }
         let msg = format!("SOLD {} (+${payout})", removed.formatted_title());
         self.set_toast(&msg, false);
@@ -758,6 +956,18 @@ impl VendorsState {
         player_money: u32,
         loadout: Option<&crate::loadout::PlayLoadout>,
     ) -> Option<VendorOverlayView> {
+        self.overlay_view_with_inventory(player_money, 0, loadout, None)
+    }
+
+    /// Builds [`VendorOverlayView`] including Eridium affordability for Backpack SDUs and Backpack + Equipped rows
+    /// on the SELL tab.
+    pub fn overlay_view_with_inventory(
+        &self,
+        player_money: u32,
+        player_eridium: u32,
+        loadout: Option<&crate::loadout::PlayLoadout>,
+        inventory: Option<&InventoryState>,
+    ) -> Option<VendorOverlayView> {
         let m_idx = self.open_machine?;
         let machine = self.machines.get(m_idx)?;
         let countdown_text = format_countdown_mm_ss(self.reset_state.seconds_until_reset);
@@ -766,9 +976,16 @@ impl VendorsState {
                 let mut featured_row = None;
                 let mut list = Vec::with_capacity(machine.stock.len());
                 for item in &machine.stock {
-                    let affordable = match item.currency {
-                        VendorCurrency::Credits => i64::from(player_money) >= i64::from(item.price.max(0)),
-                        VendorCurrency::Eridium => false,
+                    let affordable = match (&item.kind, item.currency) {
+                        (VendorItemKind::BackpackSdu { .. }, VendorCurrency::Eridium) => {
+                            !item.sold_out
+                                && inventory.is_some_and(|inv| inv.capacity() < MAX_BACKPACK_CAPACITY)
+                                && i64::from(player_eridium) >= i64::from(item.price.max(0))
+                        }
+                        (_, VendorCurrency::Credits) => {
+                            i64::from(player_money) >= i64::from(item.price.max(0))
+                        }
+                        (_, VendorCurrency::Eridium) => false,
                     };
                     let row = VendorRowView {
                         title: item.title.clone(),
@@ -789,28 +1006,44 @@ impl VendorsState {
                 (list, featured_row)
             }
             VendorTab::Sell => {
-                let list: Vec<VendorRowView> = loadout
-                    .map(|lo| {
-                        lo.slots
-                            .iter()
-                            .enumerate()
-                            .map(|(i, s)| {
-                                let val = sell_price(s.monetary_value.max(1), s.level as i32).unwrap_or(1);
-                                VendorRowView {
-                                    title: format!("[{}] {}", i + 1, s.formatted_title()),
-                                    subtitle: format!("LV {} {} {}", s.level, s.manufacturer, s.weapon_type.label()),
-                                    rarity_name: s.rarity_name.clone(),
-                                    rarity_color: s.rarity_color,
-                                    price: val,
-                                    currency_symbol: "$".to_string(),
-                                    featured: false,
-                                    sold_out: false,
-                                    affordable: true,
-                                }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let mut list: Vec<VendorRowView> = Vec::new();
+                if let Some(inv) = inventory {
+                    for item in &inv.backpack {
+                        let val = sell_price(item.monetary_value().max(1), item.level() as i32).unwrap_or(1);
+                        let tag = match item.mark() {
+                            ItemMark::Junk => "[BP/JUNK]",
+                            ItemMark::Favorite => "[BP/FAV]",
+                            ItemMark::None => "[BP]",
+                        };
+                        list.push(VendorRowView {
+                            title: format!("{tag} {}", item.title()),
+                            subtitle: format!("LV {} {} {}", item.level(), item.manufacturer(), item.category_label()),
+                            rarity_name: item.rarity_name().to_string(),
+                            rarity_color: item.rarity_color(),
+                            price: val,
+                            currency_symbol: "$".to_string(),
+                            featured: false,
+                            sold_out: false,
+                            affordable: true,
+                        });
+                    }
+                }
+                if let Some(lo) = loadout {
+                    for (i, s) in lo.slots.iter().enumerate() {
+                        let val = sell_price(s.monetary_value.max(1), s.level as i32).unwrap_or(1);
+                        list.push(VendorRowView {
+                            title: format!("[{}] {}", i + 1, s.formatted_title()),
+                            subtitle: format!("LV {} {} {}", s.level, s.manufacturer, s.weapon_type.label()),
+                            rarity_name: s.rarity_name.clone(),
+                            rarity_color: s.rarity_color,
+                            price: val,
+                            currency_symbol: "$".to_string(),
+                            featured: false,
+                            sold_out: false,
+                            affordable: true,
+                        });
+                    }
+                }
                 (list, None)
             }
         };
@@ -1098,17 +1331,17 @@ pub fn roll_stock_for_kind(
             stock
         }
         ShopKind::BlackMarket => {
-            let sdus: [(&str, &str, i32); 6] = [
-                ("Backpack SDU", "+3 BACKPACK INVENTORY SLOTS (ERIDIUM PREVIEW)", 4),
-                ("Pistol Ammo SDU", "+100 MAX PISTOL AMMO (ERIDIUM PREVIEW)", 4),
-                ("SMG Ammo SDU", "+120 MAX SMG AMMO (ERIDIUM PREVIEW)", 4),
-                ("Assault Rifle Ammo SDU", "+140 MAX AR AMMO (ERIDIUM PREVIEW)", 4),
-                ("Shotgun Ammo SDU", "+20 MAX SHOTGUN SHELLS (ERIDIUM PREVIEW)", 4),
-                ("Bank Vault SDU", "+2 SANCTUARY BANK SLOTS (ERIDIUM PREVIEW)", 4),
+            let sdus: [(&str, &str, i32, bool); 6] = [
+                ("Backpack SDU", "+3 BACKPACK INVENTORY SLOTS (4 ERIDIUM)", 4, true),
+                ("Pistol Ammo SDU", "+100 MAX PISTOL AMMO (ERIDIUM PREVIEW)", 4, false),
+                ("SMG Ammo SDU", "+120 MAX SMG AMMO (ERIDIUM PREVIEW)", 4, false),
+                ("Assault Rifle Ammo SDU", "+140 MAX AR AMMO (ERIDIUM PREVIEW)", 4, false),
+                ("Shotgun Ammo SDU", "+20 MAX SHOTGUN SHELLS (ERIDIUM PREVIEW)", 4, false),
+                ("Bank Vault SDU", "+2 SANCTUARY BANK SLOTS (ERIDIUM PREVIEW)", 4, false),
             ];
             sdus.into_iter()
                 .enumerate()
-                .map(|(i, (title, subtitle, eridium_cost))| VendorStockItem {
+                .map(|(i, (title, subtitle, eridium_cost, is_backpack))| VendorStockItem {
                     title: title.to_string(),
                     subtitle: subtitle.to_string(),
                     rarity_name: "Eridium".to_string(),
@@ -1120,8 +1353,15 @@ pub fn roll_stock_for_kind(
                     featured: i == 0,
                     infinite_stock: false,
                     sold_out: false,
-                    kind: VendorItemKind::EridiumPreview {
-                        description: subtitle.to_string(),
+                    kind: if is_backpack {
+                        VendorItemKind::BackpackSdu {
+                            extra_slots: 3,
+                            description: subtitle.to_string(),
+                        }
+                    } else {
+                        VendorItemKind::EridiumPreview {
+                            description: subtitle.to_string(),
+                        }
                     },
                 })
                 .collect()

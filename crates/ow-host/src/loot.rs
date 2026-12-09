@@ -28,6 +28,7 @@ use ow_package::package::Package;
 use crate::doors::{mesh_local_bounds, smoothstep, transform_aabb};
 use crate::draw::world_affine;
 use crate::frame::{Affine, Placement as FramePlacement, ToEngine, rotator_axes};
+use crate::inventory::GearItem;
 use crate::loadout::{LoadoutSlot, WeaponFamily, rarity_color_for_band};
 use crate::sim::WorldAudioCue;
 
@@ -217,6 +218,7 @@ pub enum LootPickupKind {
     Ammo { family: WeaponFamily, amount: i32 },
     Health { amount: f32 },
     Weapon { slot: Box<LoadoutSlot> },
+    Gear { item: Box<GearItem> },
 }
 
 impl LootPickupKind {
@@ -229,6 +231,9 @@ impl LootPickupKind {
             LootPickupKind::Weapon { slot } => {
                 format!("[{}] {}", slot.rarity_name, slot.formatted_title())
             }
+            LootPickupKind::Gear { item } => {
+                format!("[{}] {}", item.rarity_name, item.title)
+            }
         }
     }
 
@@ -240,15 +245,13 @@ impl LootPickupKind {
             LootPickupKind::Health { .. } => ([0.98, 0.18, 0.22], 88.0, 3.0, "Health".to_string()),
             LootPickupKind::Weapon { slot } => {
                 let color = rarity_color_for_band(&slot.rarity_name);
-                let (height, radius) = match slot.rarity_name.to_ascii_lowercase().as_str() {
-                    "uncommon" | "green" => (132.0, 3.8),
-                    "rare" | "blue" => (152.0, 4.2),
-                    "epic" | "veryrare" | "very_rare" | "purple" => (172.0, 4.6),
-                    "legendary" | "orange" => (202.0, 5.2),
-                    "e-tech" | "etech" | "seraph" | "pearlescent" => (182.0, 4.8),
-                    _ => (116.0, 3.5),
-                };
+                let (height, radius) = beam_dims_for_rarity(&slot.rarity_name);
                 (color, height, radius, slot.rarity_name.clone())
+            }
+            LootPickupKind::Gear { item } => {
+                let color = rarity_color_for_band(&item.rarity_name);
+                let (height, radius) = beam_dims_for_rarity(&item.rarity_name);
+                (color, height, radius, item.rarity_name.clone())
             }
         }
     }
@@ -259,8 +262,19 @@ impl LootPickupKind {
             LootPickupKind::Cash { .. } => WorldAudioCue::PickupCash,
             LootPickupKind::Ammo { .. } => WorldAudioCue::PickupAmmo,
             LootPickupKind::Health { .. } => WorldAudioCue::PickupHealth,
-            LootPickupKind::Weapon { .. } => WorldAudioCue::PickupWeapon,
+            LootPickupKind::Weapon { .. } | LootPickupKind::Gear { .. } => WorldAudioCue::PickupWeapon,
         }
+    }
+}
+
+fn beam_dims_for_rarity(rarity_name: &str) -> (f32, f32) {
+    match rarity_name.to_ascii_lowercase().as_str() {
+        "uncommon" | "green" => (132.0, 3.8),
+        "rare" | "blue" => (152.0, 4.2),
+        "epic" | "veryrare" | "very_rare" | "purple" => (172.0, 4.6),
+        "legendary" | "orange" => (202.0, 5.2),
+        "e-tech" | "etech" | "seraph" | "pearlescent" => (182.0, 4.8),
+        _ => (116.0, 3.5),
     }
 }
 
@@ -495,6 +509,41 @@ impl LootWorldState {
             source_container,
         });
         id
+    }
+
+    /// Spawns a dropped weapon on the floor roughly `95 uu` in front of Maya's eye pose, clamped against walls
+    /// and projected onto floor collision geometry (`world`) so it lands with a live Borderlands rarity light beam
+    /// (lane INV2; **UNVERIFIED** host stand-in).
+    pub fn spawn_dropped_weapon(
+        &mut self,
+        slot: LoadoutSlot,
+        eye: [f64; 3],
+        forward: [f64; 3],
+        world: &CollisionWorld,
+    ) -> u64 {
+        let pos = compute_drop_floor_position(eye, forward, world);
+        self.spawn_pickup(pos, LootPickupKind::Weapon { slot: Box::new(slot) }, None)
+    }
+
+    /// Spawns a dropped gear item on the floor roughly `95 uu` in front of Maya's eye pose with a Borderlands
+    /// rarity light beam (lane INV2; **UNVERIFIED** host stand-in).
+    pub fn spawn_dropped_gear(
+        &mut self,
+        item: GearItem,
+        eye: [f64; 3],
+        forward: [f64; 3],
+        world: &CollisionWorld,
+    ) -> u64 {
+        let pos = compute_drop_floor_position(eye, forward, world);
+        self.spawn_pickup(pos, LootPickupKind::Gear { item: Box::new(item) }, None)
+    }
+
+    /// Inspects the currently aimed ground pickup without removing it (used for backpack-full prechecks).
+    pub fn peek_aimed_pickup(&self) -> Option<&LootPickup> {
+        let LootAimTarget::Pickup(id) = self.aimed? else {
+            return None;
+        };
+        self.pickups.iter().find(|p| p.id == id)
     }
 
     /// Returns all active Borderlands vertical rarity light beams for live ground pickups.
@@ -1241,4 +1290,48 @@ pub(crate) fn ray_aabb_distance(origin: V3, dir: V3, lo: V3, hi: V3, max_dist: f
     } else {
         Some(t_min.max(0.0))
     }
+}
+
+/// Projects a dropped item roughly `95 uu` in front of Maya's eye onto collision floor geometry, pulling back
+/// cleanly from walls so dropped items never clip behind surfaces (**UNVERIFIED** host stand-in).
+fn compute_drop_floor_position(eye: V3, forward: V3, world: &CollisionWorld) -> [f32; 3] {
+    const DROP_DISTANCE_UU: f64 = 95.0;
+    const DROP_WALL_MARGIN_UU: f64 = 16.0;
+    const DROP_MIN_DISTANCE_UU: f64 = 20.0;
+    const FLOOR_TRACE_DEPTH_UU: f64 = 400.0;
+    const RAY_SHAPE: Shape = Shape::Cylinder {
+        radius: 0.0,
+        half_height: 0.0,
+    };
+
+    let h_len_sq = forward[0] * forward[0] + forward[1] * forward[1];
+    let (fx, fy) = if h_len_sq.is_finite() && h_len_sq > 1e-8 {
+        let inv = 1.0 / sqrt_f64(h_len_sq);
+        (forward[0] * inv, forward[1] * inv)
+    } else {
+        (1.0, 0.0)
+    };
+    let ex = if eye[0].is_finite() { eye[0] } else { 0.0 };
+    let ey = if eye[1].is_finite() { eye[1] } else { 0.0 };
+    let ez = if eye[2].is_finite() { eye[2] } else { 70.0 };
+
+    let horiz_end = [ex + fx * DROP_DISTANCE_UU, ey + fy * DROP_DISTANCE_UU, ez];
+    let wall_hit = world.trace(&RAY_SHAPE, [ex, ey, ez], horiz_end);
+    let dist = if wall_hit.blocked() && wall_hit.fraction.is_finite() {
+        (wall_hit.fraction * DROP_DISTANCE_UU - DROP_WALL_MARGIN_UU).max(DROP_MIN_DISTANCE_UU)
+    } else {
+        DROP_DISTANCE_UU
+    };
+    let drop_x = ex + fx * dist;
+    let drop_y = ey + fy * dist;
+
+    let floor_start = [drop_x, drop_y, ez];
+    let floor_end = [drop_x, drop_y, ez - FLOOR_TRACE_DEPTH_UU];
+    let floor_hit = world.trace(&RAY_SHAPE, floor_start, floor_end);
+    let drop_z = if floor_hit.blocked() && floor_hit.fraction.is_finite() {
+        ez - floor_hit.fraction * FLOOR_TRACE_DEPTH_UU + 6.0
+    } else {
+        ez - 64.0
+    };
+    [drop_x as f32, drop_y as f32, drop_z as f32]
 }
