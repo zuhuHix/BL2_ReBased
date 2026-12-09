@@ -237,7 +237,27 @@ fn scene_window(
     let bsp_materials = library.prepare_bsp_materials(&mut defs, &mut space, &scene, &bsp.batches);
     let materials_read = started.elapsed();
     let before = DrawPlan::build(&scene).stats;
-    let plan = DrawPlan::build_lit_excluding(&scene, Some(&library), Some(&baked), &excluded_levels);
+    let mut plan = DrawPlan::build_lit_excluding(&scene, Some(&library), Some(&baked), &excluded_levels);
+    let pillar_textures = match ow_host::sanctuary_pillar::load_if_sanctuary(&scene, &mut defs, &mut space) {
+        Ok(Some(pillar)) => {
+            pillar.append_to_draw_plan(&mut plan);
+            let (verts, tris, texs) = pillar.counts();
+            println!(
+                "central pillar: {} verts, {} tris, {} baked textures, world Z [{}..{}]",
+                verts,
+                tris,
+                texs,
+                ow_core::fmt::fmt_f(f64::from(pillar.world_aabb.min[2]), 1),
+                ow_core::fmt::fmt_f(f64::from(pillar.world_aabb.max[2]), 1),
+            );
+            pillar.textures
+        }
+        Ok(None) => ow_core::DetMap::new(),
+        Err(e) => {
+            println!("central pillar: skipped ({e})");
+            ow_core::DetMap::new()
+        }
+    };
     let planned = started.elapsed();
     let s = plan.stats;
     println!(
@@ -377,7 +397,12 @@ fn scene_window(
     }
     let dynamic_lights = lights.dynamic_lights;
     // The texture source owns the scene and the store, and decodes one texture at a time while the renderer uploads.
-    let source = Box::new(move |path: &str| texture_or_lighting(&defs, &scene, &library, &baked, path));
+    let source = Box::new(move |path: &str| {
+        if let Some(tex) = pillar_textures.get(path) {
+            return Ok(tex.clone());
+        }
+        texture_or_lighting(&defs, &scene, &library, &baked, path)
+    });
     let report = Rc::new(RefCell::new(DrawReport::default()));
     let drawer = SceneDrawer::new(
         plan,
@@ -654,8 +679,37 @@ fn play(
         (None, ow_host::weapon::Gun::new(stats), weapon_override)
     };
     // Each brush's placement (plus BSP/terrain sources), by `Brush::source`, for the shot log.
-    let labels: Vec<String> = loaded.collision.source_labels(&loaded.scene);
-    let sanctuary::Loaded { scene, mut defs, mut space, collision, .. } = loaded;
+    let mut labels: Vec<String> = loaded.collision.source_labels(&loaded.scene);
+    let sanctuary::Loaded { scene, mut defs, mut space, mut collision, .. } = loaded;
+    // Landed Sanctuary central pillar / monolith (lane F7): solid collision brushes in `--play` only
+    // (leaving `ow-host --walk` and `--slice-gate` untouched) plus textured draw batches below.
+    let pillar = match ow_host::sanctuary_pillar::load_if_sanctuary(&scene, &mut defs, &mut space) {
+        Ok(Some(pillar)) => {
+            let pillar_source = u32::try_from(labels.len()).unwrap_or(u32::MAX);
+            let pillar_brushes = pillar.collision_brushes(pillar_source);
+            let brush_count = pillar_brushes.len();
+            labels.push(ow_host::sanctuary_pillar::PILLAR_COMPONENT_PATH.to_string());
+            let mut all_brushes = collision.world.brushes().to_vec();
+            all_brushes.extend(pillar_brushes);
+            collision.world = ow_host::movement::collide::CollisionWorld::new(all_brushes);
+            let (verts, tris, texs) = pillar.counts();
+            println!(
+                "central pillar: {} verts, {} tris, {} baked textures, {} collision brushes, world Z [{}..{}]",
+                verts,
+                tris,
+                texs,
+                brush_count,
+                ow_core::fmt::fmt_f(f64::from(pillar.world_aabb.min[2]), 1),
+                ow_core::fmt::fmt_f(f64::from(pillar.world_aabb.max[2]), 1),
+            );
+            Some(pillar)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            println!("central pillar: skipped ({e})");
+            None
+        }
+    };
     // The map as a Wave-2 GameplayWorld (lane H-PLAY-SYNC), on its own thread, in Off: the slice gate counts only there.
     let gameplay = if on_world {
         let (nav_map, nav_problems) = ow_host::nav::NavMap::from_scene(&scene, &defs);
@@ -965,7 +1019,13 @@ fn play(
             (ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision)), ow_host::vendors::VendorsState::empty())
         }
     };
-    let plan = DrawPlan::build_lit_excluding(&scene, Some(&library), Some(&baked), &excluded_levels);
+    let mut plan = DrawPlan::build_lit_excluding(&scene, Some(&library), Some(&baked), &excluded_levels);
+    let pillar_textures = if let Some(pillar) = pillar {
+        pillar.append_to_draw_plan(&mut plan);
+        pillar.textures
+    } else {
+        ow_core::DetMap::new()
+    };
     println!(
         "draw plan: {} drawn ({} excluded-level), {} batches, {} section instances; eye {} uu above the pawn's centre, world FOV {} deg horiz ({} deg vert), step {} s, at most {} steps a frame",
         plan.stats.drawn,
@@ -986,6 +1046,9 @@ fn play(
     let tex_scene = Rc::clone(&scene_rc);
     let tex_lib = Rc::clone(&library_cell);
     let source = Box::new(move |path: &str| {
+        if let Some(tex) = pillar_textures.get(path) {
+            return Ok(tex.clone());
+        }
         texture_or_lighting(&tex_defs.borrow(), &tex_scene, &tex_lib.borrow(), &baked, path)
     });
     let stats = Rc::new(RefCell::new(PlayStats::default()));
