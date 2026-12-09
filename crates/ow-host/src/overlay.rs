@@ -82,7 +82,6 @@ const VENDOR_PRICE_CANT_AFFORD: [u8; 4] = [232, 82, 82, 255];
 const VENDOR_SOLD_OUT_TEXT: [u8; 4] = [132, 140, 152, 255];
 const INV_SCRIM: [u8; 4] = [5, 10, 18, 174];
 const INV_PANEL_BG_STANDALONE: [u8; 4] = [11, 19, 30, 232];
-const INV_PANEL_BG_NATIVE: [u8; 4] = [10, 18, 30, 206];
 const INV_HEADER_BG: [u8; 4] = [16, 28, 46, 240];
 const INV_SUBHEADER_BG: [u8; 4] = [18, 34, 54, 214];
 const INV_ROW_BG: [u8; 4] = [18, 28, 42, 216];
@@ -856,17 +855,16 @@ fn push_inventory_item_card(
 ///   screen (dimming scrim, top ECHO tabs, Equipped weapons + 2x2 Gear, Backpack list with sort mode
 ///   and sub-headers, Selected & Compare stat cards with green/red arrows, Ammo/Currency footer,
 ///   Pending Swap banner, Toast, and PC keybind strip).
-/// - `native_statusmenu_active == true`: suppresses ALL custom 5x7 inventory panels/cards so native
-///   BL2 `UI_StatusMenu.StatusMenu` renders at 100% visual parity; returns only a compact
-///   non-overlapping top-center notice pill when `view.pending_swap_label` or `view.toast` is active
-///   (and an empty vec otherwise).
+/// - `native_statusmenu_active == true`: suppresses ALL custom 5x7 inventory panels, cards, and
+///   top-center swap/toast banners so native BL2 `UI_StatusMenu.StatusMenu` renders cleanly with
+///   zero homemade overlay rects.
 pub fn rects_inventory_overlay(
     width: u32,
     height: u32,
     view: &InventoryOverlayView,
     native_statusmenu_active: bool,
 ) -> Vec<Rect> {
-    if width < 320 || height < 240 {
+    if native_statusmenu_active || width < 320 || height < 240 {
         return Vec::new();
     }
     let (w, h) = (width as f32, height as f32);
@@ -882,42 +880,6 @@ pub fn rects_inventory_overlay(
     let body_h = 7.0 * body_scale;
     let tiny_h = 7.0 * tiny_scale;
     let header_h = 7.0 * header_scale;
-
-    if native_statusmenu_active {
-        // Native `UI_StatusMenu.StatusMenu` renders all panels, cards, ammo, currency, and bottom
-        // tooltips directly; only emit a compact non-overlapping top-center toast / pending-swap
-        // notice when active.
-        let notice: Option<(&str, [u8; 4], [u8; 4])> = if let Some(label) = view.pending_swap_label.as_deref() {
-            Some((label, INV_COMPARE_GREEN, INV_COMPARE_GREEN))
-        } else if let Some((msg, is_err)) = view.toast.as_ref() {
-            let accent = if *is_err { INV_ARROW_WORSE } else { INV_GOLD };
-            Some((msg.as_str(), accent, WHITE))
-        } else {
-            None
-        };
-        let Some((text, border, text_col)) = notice else {
-            return Vec::new();
-        };
-        let mut out = Vec::with_capacity(256);
-        let max_chars = ((w * 0.44) / body_char_w).floor().max(12.0) as usize;
-        let clipped: String = text.chars().take(max_chars).collect();
-        let pill_w = ((clipped.chars().count() as f32) * body_char_w + 26.0).clamp(160.0, w * 0.50);
-        let pill_h = (body_h + 14.0).clamp(24.0, 32.0);
-        let x0 = (w - pill_w) * 0.5;
-        let y0 = 10.0;
-        out.push(Rect::new(x0, y0, x0 + pill_w, y0 + pill_h, INV_PANEL_BG_NATIVE));
-        out.push(Rect::new(x0, y0, x0 + 4.0, y0 + pill_h, border));
-        push_frame_outline(&mut out, x0, y0, x0 + pill_w, y0 + pill_h, 1.0, border);
-        push_bitmap_text(
-            &mut out,
-            x0 + 13.0,
-            y0 + (pill_h - body_h) * 0.5,
-            body_scale,
-            &clipped,
-            text_col,
-        );
-        return out;
-    }
 
     let panel_bg = INV_PANEL_BG_STANDALONE;
 
@@ -1176,9 +1138,11 @@ pub fn rects_inventory_overlay(
     let cell_h = ((gear_grid_h - g_gap) * 0.5).max(24.0);
     let gear_labels = ["SHIELD", "GRENADE", "CLASS MOD", "RELIC"];
 
+    // BL2 2x2 column-major gear order (`tools/hud_overlay/inventory.js:1344-1345`):
+    // col 0: Shield (TL), Grenade Mod (BL); col 1: Class Mod (TR), Relic (BR).
     for g_idx in 0..4 {
-        let col = g_idx % 2;
-        let row = g_idx / 2;
+        let col = g_idx / 2;
+        let row = g_idx % 2;
         let gx0 = eq_inner_x0 + (col as f32) * (cell_w + g_gap);
         let gy0 = gear_grid_y0 + (row as f32) * (cell_h + g_gap);
         let gx1 = gx0 + cell_w;
@@ -2217,21 +2181,39 @@ mod tests {
         assert!(standalone.iter().any(|r| r.srgb == INV_SCRIM));
         assert!(standalone.iter().any(|r| r.srgb == INV_FAV_BG));
 
-        // Native StatusMenu mode suppresses all custom 5x7 panels/cards, emitting ONLY a compact
-        // top-center toast pill when toast/pending_swap is active, and empty otherwise.
-        let layered_toast = rects_inventory_overlay(1280, 720, &normal_view, true);
-        assert!(!layered_toast.iter().any(|r| r.srgb == INV_SCRIM));
-        assert!(layered_toast.iter().any(|r| r.srgb == INV_PANEL_BG_NATIVE));
-        assert!(layered_toast.len() < 400, "native mode must only emit compact toast pill");
-        assert_eq!(layered_toast, rects_inventory_overlay(1280, 720, &normal_view, true));
-
-        let mut quiet_view = normal_view.clone();
-        quiet_view.toast = None;
-        quiet_view.pending_swap_label = None;
+        // Native StatusMenu mode suppresses ALL custom 5x7 panels, cards, and swap/toast banners.
         assert!(
-            rects_inventory_overlay(1280, 720, &quiet_view, true).is_empty(),
-            "native StatusMenu mode with no toast/pending_swap must emit zero overlay rects"
+            rects_inventory_overlay(1280, 720, &normal_view, true).is_empty(),
+            "native StatusMenu mode must emit zero homemade 5x7 rects even with toast active"
         );
+        let mut swap_view = normal_view.clone();
+        swap_view.pending_swap_label = Some("SWAP ITEM -> WEAPON SLOT 1".to_string());
+        assert!(
+            rects_inventory_overlay(1280, 720, &swap_view, true).is_empty(),
+            "native StatusMenu mode must emit zero homemade 5x7 rects during pending swap"
+        );
+
+        // Verify fallback 2x2 gear grid uses BL2's column-major order:
+        // Shield (4) TL, GrenadeMod (5) BL, ClassMod (6) TR, Relic (7) BR.
+        let selected_gear_center = |cursor: usize| -> (f32, f32) {
+            let mut v = normal_view.clone();
+            v.focus = InventoryPanelFocus::Equipped;
+            v.equipped_cursor = cursor;
+            let rects = rects_inventory_overlay(1280, 720, &v, false);
+            let cell = rects
+                .iter()
+                .find(|r| r.srgb == INV_ROW_SELECTED && r.y0 > 300.0 && (r.x1 - r.x0) < 220.0)
+                .expect("selected gear cell rect");
+            (0.5 * (cell.x0 + cell.x1), 0.5 * (cell.y0 + cell.y1))
+        };
+        let (shield_x, shield_y) = selected_gear_center(4);
+        let (grenade_x, grenade_y) = selected_gear_center(5);
+        let (class_x, class_y) = selected_gear_center(6);
+        let (relic_x, relic_y) = selected_gear_center(7);
+        assert!((shield_x - grenade_x).abs() < 1.0 && shield_y < grenade_y, "Shield TL above Grenade BL");
+        assert!((class_x - relic_x).abs() < 1.0 && class_y < relic_y, "ClassMod TR above Relic BR");
+        assert!(shield_x < class_x && (shield_y - class_y).abs() < 1.0, "Shield TL left of ClassMod TR");
+        assert!(grenade_x < relic_x && (grenade_y - relic_y).abs() < 1.0, "Grenade BL left of Relic BR");
 
         // Standalone fallback compare mode renders side-by-side green compare frame + both green better and red worse arrows!
         inv.switch_panel();

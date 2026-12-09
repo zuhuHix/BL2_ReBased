@@ -31,11 +31,13 @@ use crate::inventory::{
 };
 use crate::inventory_movie::{
     Bl2InventoryDriver, INVENTORY_PREWARM_FRAMES, InventoryVisualLayout,
+    STATUS_MENU_STAGE_HEIGHT, STATUS_MENU_STAGE_WIDTH,
 };
 use crate::loadout::WeaponFamily;
 use crate::sim::{HudSnapshot, MovieStatus, UiSnapshot};
 use crate::ui::{
     DEFAULT_VIEWPORT_SIZE, Menu3dTilt, RuffleMoviePlayer, UiCompositor, UiScaleMode,
+    rewrite_swf_stage_rect,
 };
 
 /// Target cadence for advancing and rasterizing Borderlands 2's Scaleform `UI_HUD.HUD` movie
@@ -544,7 +546,6 @@ struct DiscreteInventoryKey {
     equipped_gear: [Option<DiscreteSlotKey>; 4],
     backpack_rows: Vec<DiscreteSlotKey>,
     ammo_pools: Vec<InventoryAmmoView>,
-    toast: Option<(String, bool)>,
 }
 
 impl DiscreteInventoryKey {
@@ -576,7 +577,6 @@ impl DiscreteInventoryKey {
                 .map(DiscreteSlotKey::from_card)
                 .collect(),
             ammo_pools: view.ammo_pools.clone(),
-            toast: view.toast.clone(),
         }
     }
 }
@@ -599,7 +599,19 @@ enum HudFrameAction {
     ReuseCache,
 }
 
-/// Pure, GPU-free 60 Hz cadence and dirty-state tracker for [`WindowedUiLayer`].
+/// Scheduling policy for [`HudCadence::decide`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CadenceMode {
+    /// Non-BL2 synthetic movies (`--ui-swf`, `--slice-gate --windowed`): advance and render every frame.
+    EveryFrame,
+    /// Gameplay BL2 HUD (`UI_HUD.HUD`): 60 Hz periodic timer + immediate render on discrete change.
+    Periodic60Hz,
+    /// Open BL2 Inventory (`UI_StatusMenu.StatusMenu`): strictly event-driven (NO 60 Hz timer);
+    /// advances/renders ONLY on dirty, invalid cache, resize, discrete state change, or active settle frames.
+    EventDriven { needs_settle: bool },
+}
+
+/// Pure, GPU-free cadence and dirty-state tracker for [`WindowedUiLayer`].
 #[derive(Debug, Clone)]
 struct HudCadence {
     dt_accum: f32,
@@ -629,7 +641,7 @@ impl HudCadence {
     fn decide(
         &mut self,
         step_dt: f32,
-        throttle_enabled: bool,
+        mode: CadenceMode,
         has_valid_cache: bool,
         size_changed: bool,
         discrete_key: Option<DiscreteUiKey>,
@@ -639,66 +651,113 @@ impl HudCadence {
         } else {
             0.0
         };
-        if !throttle_enabled {
-            self.dt_accum = 0.0;
-            self.dirty = false;
-            self.last_discrete_key = discrete_key;
-            return HudFrameAction::Render { advance_dt: clean_dt };
-        }
+        match mode {
+            CadenceMode::EveryFrame => {
+                self.dt_accum = 0.0;
+                self.dirty = false;
+                self.last_discrete_key = discrete_key;
+                HudFrameAction::Render { advance_dt: clean_dt }
+            }
+            CadenceMode::Periodic60Hz => {
+                let clamped_dt = clean_dt.min(MAX_HUD_ADVANCE_DT_SECS);
+                self.dt_accum = (self.dt_accum + clamped_dt).min(MAX_HUD_ADVANCE_DT_SECS);
+                let discrete_changed = discrete_key != self.last_discrete_key;
+                let needs_render = self.dirty
+                    || !has_valid_cache
+                    || size_changed
+                    || discrete_changed
+                    || self.dt_accum >= HUD_STEP_INTERVAL_SECS;
 
-        let clamped_dt = clean_dt.min(MAX_HUD_ADVANCE_DT_SECS);
-        self.dt_accum = (self.dt_accum + clamped_dt).min(MAX_HUD_ADVANCE_DT_SECS);
-        let discrete_changed = discrete_key != self.last_discrete_key;
-        let needs_render = self.dirty
-            || !has_valid_cache
-            || size_changed
-            || discrete_changed
-            || self.dt_accum >= HUD_STEP_INTERVAL_SECS;
+                if needs_render {
+                    let advance_dt = self.dt_accum;
+                    self.dt_accum = 0.0;
+                    self.dirty = false;
+                    self.last_discrete_key = discrete_key;
+                    HudFrameAction::Render { advance_dt }
+                } else {
+                    HudFrameAction::ReuseCache
+                }
+            }
+            CadenceMode::EventDriven { needs_settle } => {
+                let discrete_changed = discrete_key != self.last_discrete_key;
+                let needs_render = self.dirty
+                    || !has_valid_cache
+                    || size_changed
+                    || discrete_changed
+                    || needs_settle;
 
-        if needs_render {
-            let advance_dt = self.dt_accum;
-            self.dt_accum = 0.0;
-            self.dirty = false;
-            self.last_discrete_key = discrete_key;
-            HudFrameAction::Render { advance_dt }
-        } else {
-            HudFrameAction::ReuseCache
+                if needs_render {
+                    let advance_dt = if needs_settle && clean_dt < 1.0 / 30.0 {
+                        1.0 / 30.0
+                    } else {
+                        clean_dt.min(MAX_HUD_ADVANCE_DT_SECS)
+                    };
+                    self.dt_accum = 0.0;
+                    self.dirty = false;
+                    self.last_discrete_key = discrete_key;
+                    HudFrameAction::Render { advance_dt }
+                } else {
+                    self.dt_accum = 0.0;
+                    HudFrameAction::ReuseCache
+                }
+            }
         }
     }
 }
 
-/// Cached GPU texture views, optional per-layer 3D tilts, and [`UiSnapshot`] for [`WindowedUiLayer`].
+/// Cached GPU bind groups and tilt/fade parameters for one composited UI movie handle.
+struct CachedLayerEntry {
+    handle: MovieHandle,
+    texture_gen: u64,
+    flat_bind_group: wgpu::BindGroup,
+    tilted_bind_group: wgpu::BindGroup,
+    tilt: Option<Menu3dTilt>,
+    right_fade: bool,
+}
+
+impl CachedLayerEntry {
+    fn uses_tilted_pipeline(&self) -> bool {
+        self.tilt.is_some_and(|t| t.is_active()) || self.right_fade
+    }
+
+    fn active_bind_group(&self) -> (&wgpu::BindGroup, bool) {
+        if self.uses_tilted_pipeline() {
+            (&self.tilted_bind_group, true)
+        } else {
+            (&self.flat_bind_group, false)
+        }
+    }
+}
+
+/// Cached GPU bind groups, optional per-layer 3D tilts/fades, and [`UiSnapshot`] for [`WindowedUiLayer`].
 #[derive(Default)]
 struct HudTextureCache {
     cadence: HudCadence,
-    handles: Vec<MovieHandle>,
-    views: Vec<wgpu::TextureView>,
-    tilts: Vec<Option<Menu3dTilt>>,
+    entries: Vec<CachedLayerEntry>,
     last_snapshot: Option<UiSnapshot>,
 }
 
 impl HudTextureCache {
     fn invalidate(&mut self) {
-        self.views.clear();
-        self.tilts.clear();
-        self.handles.clear();
+        self.entries.clear();
         self.last_snapshot = None;
         self.cadence.invalidate();
     }
 
     fn reset(&mut self) {
-        self.views.clear();
-        self.tilts.clear();
-        self.handles.clear();
+        self.entries.clear();
         self.last_snapshot = None;
         self.cadence.reset();
     }
 
     fn has_valid_cache(&self, active_handles: &[MovieHandle]) -> bool {
-        !self.views.is_empty()
-            && self.views.len() == active_handles.len()
-            && self.tilts.len() == active_handles.len()
-            && self.handles == active_handles
+        !self.entries.is_empty()
+            && self.entries.len() == active_handles.len()
+            && self
+                .entries
+                .iter()
+                .zip(active_handles)
+                .all(|(entry, handle)| entry.handle == *handle)
             && self.last_snapshot.is_some()
     }
 }
@@ -709,6 +768,7 @@ impl HudTextureCache {
 /// (`LoadOp::Load` premultiplied-alpha pass over the 3D scene).
 pub struct WindowedUiLayer {
     compositor: Option<UiCompositor>,
+    queue: Option<wgpu::Queue>,
     player: Option<RuffleMoviePlayer>,
     pending_movies: Vec<MovieDescriptor>,
     pending_bl2_hud: Option<PendingBl2Hud>,
@@ -738,6 +798,7 @@ impl WindowedUiLayer {
     pub fn new() -> Self {
         Self {
             compositor: None,
+            queue: None,
             player: None,
             pending_movies: Vec::new(),
             pending_bl2_hud: None,
@@ -933,6 +994,7 @@ impl WindowedUiLayer {
     ) -> Result<(), String> {
         self.hud_cache.reset();
         self.compositor = Some(UiCompositor::new(device, format));
+        self.queue = Some(queue.clone());
         let size = (initial_size.0.max(1), initial_size.1.max(1));
         self.last_size = size;
 
@@ -1041,9 +1103,19 @@ impl WindowedUiLayer {
         if self.bl2_inventory.is_some() || self.inventory_boot_failed {
             return;
         }
-        let (Some(player), Some(pending)) = (self.player.as_mut(), self.pending_bl2_inventory.take()) else {
+        let (Some(player), Some(mut pending)) = (self.player.as_mut(), self.pending_bl2_inventory.take()) else {
             return;
         };
+        // Rewrite BL2's `990x665` StatusMenu SWF header stage RECT to native `1280x720`
+        // (`0..25600, 0..14400` twips, matching `tools/hud_harness_swf.py:157-169`) so `_root`
+        // renders with 1:1 square pixels and zero horizontal aspect distortion.
+        if let Ok(rewritten) = rewrite_swf_stage_rect(
+            &pending.descriptor.bytes,
+            STATUS_MENU_STAGE_WIDTH as u32,
+            STATUS_MENU_STAGE_HEIGHT as u32,
+        ) {
+            pending.descriptor.bytes = rewritten;
+        }
         match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets) {
             Ok(handle) => {
                 let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
@@ -1051,16 +1123,12 @@ impl WindowedUiLayer {
                     let _ = player.resize(handle, size.0, size.1);
                 }
                 let mut driver = Bl2InventoryDriver::new(handle);
-                let mut settle_after_boot = 0u32;
                 for _ in 0..INVENTORY_PREWARM_FRAMES {
                     if driver.tick(player, view, 1.0 / 30.0).is_err() {
                         break;
                     }
-                    if driver.is_booted() {
-                        settle_after_boot += 1;
-                        if settle_after_boot >= 2 {
-                            break;
-                        }
+                    if driver.is_booted() && !driver.needs_settle_frames() {
+                        break;
                     }
                 }
                 self.inventory_movie = Some(handle);
@@ -1105,9 +1173,10 @@ impl WindowedUiLayer {
             self.ensure_inventory_loaded(inv_view, size);
         }
 
-        let (Some(compositor), Some(player)) = (&self.compositor, self.player.as_mut()) else {
+        let (Some(compositor), Some(player)) = (self.compositor.as_mut(), self.player.as_mut()) else {
             return Ok(None);
         };
+        let queue = self.queue.as_ref();
         if !player.is_wgpu() || size.0 == 0 || size.1 == 0 {
             self.hud_cache.invalidate();
             return Ok(Some(collect_ui_snapshot(
@@ -1160,13 +1229,22 @@ impl WindowedUiLayer {
             )));
         }
 
-        let throttle_enabled = if inventory_open {
-            self.bl2_inventory.is_some()
+        let cadence_mode = if inventory_open {
+            if let Some(driver) = self.bl2_inventory.as_ref() {
+                CadenceMode::EventDriven {
+                    needs_settle: driver.needs_settle_frames(),
+                }
+            } else {
+                CadenceMode::EveryFrame
+            }
+        } else if self.bl2_hud.is_some() {
+            CadenceMode::Periodic60Hz
         } else {
-            self.bl2_hud.is_some()
+            CadenceMode::EveryFrame
         };
+        let cache_enabled = !matches!(cadence_mode, CadenceMode::EveryFrame);
         let has_valid_cache = self.hud_cache.has_valid_cache(&active_handles);
-        let discrete_key = if !throttle_enabled {
+        let discrete_key = if !cache_enabled {
             None
         } else if let Some(inv_view) = inventory_ui {
             Some(DiscreteUiKey::Inventory(DiscreteInventoryKey::from_view(inv_view)))
@@ -1178,24 +1256,29 @@ impl WindowedUiLayer {
 
         let advance_dt = match self.hud_cache.cadence.decide(
             dt,
-            throttle_enabled,
+            cadence_mode,
             has_valid_cache,
             size_changed,
             discrete_key,
         ) {
             HudFrameAction::ReuseCache => {
-                if self.hud_cache.tilts.iter().any(|t| t.is_some_and(|m| m.is_active())) {
-                    let layers: Vec<(&wgpu::TextureView, Option<Menu3dTilt>)> = self
+                if let Some(q) = queue
+                    && let Some(tilted_entry) = self
                         .hud_cache
-                        .views
+                        .entries
                         .iter()
-                        .zip(self.hud_cache.tilts.iter().copied())
-                        .collect();
-                    compositor.encode_many_with_tilts(device, encoder, target, &layers);
-                } else {
-                    let view_refs: Vec<&wgpu::TextureView> = self.hud_cache.views.iter().collect();
-                    compositor.encode_many(device, encoder, target, &view_refs);
+                        .find(|e| e.uses_tilted_pipeline())
+                {
+                    let tilt = tilted_entry.tilt.unwrap_or_else(Menu3dTilt::identity);
+                    let _ = compositor.update_tilt_uniform(q, tilt, tilted_entry.right_fade);
                 }
+                let cached_refs: Vec<(&wgpu::BindGroup, bool)> = self
+                    .hud_cache
+                    .entries
+                    .iter()
+                    .map(CachedLayerEntry::active_bind_group)
+                    .collect();
+                compositor.encode_cached_layers(encoder, target, &cached_refs);
                 return Ok(self.hud_cache.last_snapshot.clone());
             }
             HudFrameAction::Render { advance_dt } => advance_dt,
@@ -1212,10 +1295,15 @@ impl WindowedUiLayer {
             self.last_error.get_or_insert_with(|| e.to_string());
         }
 
+        let prev_entries = std::mem::take(&mut self.hud_cache.entries);
+        let mut prev_by_handle: BTreeMap<MovieHandle, CachedLayerEntry> = prev_entries
+            .into_iter()
+            .map(|e| (e.handle, e))
+            .collect();
+
         let mut step_callbacks = 0u64;
         let mut widget_init = false;
-        let mut views = Vec::with_capacity(active_handles.len());
-        let mut tilts = Vec::with_capacity(active_handles.len());
+        let mut next_entries = Vec::with_capacity(active_handles.len());
         for &handle in &active_handles {
             match player.advance(handle, advance_dt) {
                 Ok(report) => {
@@ -1227,6 +1315,7 @@ impl WindowedUiLayer {
                 }
             }
             let mut layer_tilt = None;
+            let mut layer_right_fade = false;
             if inventory_open {
                 if let (Some(driver), Some(inv_view)) = (self.bl2_inventory.as_mut(), inventory_ui)
                     && driver.movie() == handle
@@ -1239,6 +1328,9 @@ impl WindowedUiLayer {
                         if tilt.is_active() {
                             layer_tilt = Some(tilt);
                         }
+                        // Normal Inventory fades out cleanly across `x = 0.73..0.77` (`inventory.html:10-13`)
+                        // to reveal 3rd-person Maya on the right; Compare/Inspect disables the fade.
+                        layer_right_fade = !driver.is_compare_or_inspect();
                     }
                 }
             } else if let Some(driver) = self.bl2_hud.as_mut()
@@ -1248,10 +1340,29 @@ impl WindowedUiLayer {
             {
                 self.last_error.get_or_insert_with(|| e.to_string());
             }
-            match player.render_to_texture_view(handle) {
-                Ok(view) => {
-                    views.push(view);
-                    tilts.push(layer_tilt);
+            match player.render_to_texture_with_generation(handle) {
+                Ok((texture, texture_gen)) => {
+                    let entry = match prev_by_handle.remove(&handle) {
+                        Some(mut existing) if existing.texture_gen == texture_gen => {
+                            existing.tilt = layer_tilt;
+                            existing.right_fade = layer_right_fade;
+                            existing
+                        }
+                        _ => {
+                            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                            let flat_bind_group = compositor.create_bind_group(device, &view);
+                            let tilted_bind_group = compositor.create_tilted_bind_group(device, &view);
+                            CachedLayerEntry {
+                                handle,
+                                texture_gen,
+                                flat_bind_group,
+                                tilted_bind_group,
+                                tilt: layer_tilt,
+                                right_fade: layer_right_fade,
+                            }
+                        }
+                    };
+                    next_entries.push(entry);
                 }
                 Err(e) => {
                     self.last_error.get_or_insert_with(|| e.to_string());
@@ -1262,15 +1373,18 @@ impl WindowedUiLayer {
         self.total_callbacks = self.total_callbacks.saturating_add(step_callbacks);
         self.post_widget_init_due = widget_init;
 
-        if !views.is_empty() {
-            if tilts.iter().any(|t| t.is_some_and(|m| m.is_active())) {
-                let layers: Vec<(&wgpu::TextureView, Option<Menu3dTilt>)> =
-                    views.iter().zip(tilts.iter().copied()).collect();
-                compositor.encode_many_with_tilts(device, encoder, target, &layers);
-            } else {
-                let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
-                compositor.encode_many(device, encoder, target, &view_refs);
+        if !next_entries.is_empty() {
+            if let Some(q) = queue
+                && let Some(tilted_entry) = next_entries.iter().find(|e| e.uses_tilted_pipeline())
+            {
+                let tilt = tilted_entry.tilt.unwrap_or_else(Menu3dTilt::identity);
+                let _ = compositor.update_tilt_uniform(q, tilt, tilted_entry.right_fade);
             }
+            let layer_refs: Vec<(&wgpu::BindGroup, bool)> = next_entries
+                .iter()
+                .map(CachedLayerEntry::active_bind_group)
+                .collect();
+            compositor.encode_cached_layers(encoder, target, &layer_refs);
         }
 
         let snapshot = collect_ui_snapshot(
@@ -1282,17 +1396,13 @@ impl WindowedUiLayer {
             self.last_error.clone(),
         );
 
-        if throttle_enabled && views.len() == active_handles.len() && self.last_error.is_none() {
-            self.hud_cache.handles = active_handles;
-            self.hud_cache.views = views;
-            self.hud_cache.tilts = tilts;
+        if cache_enabled && next_entries.len() == active_handles.len() && self.last_error.is_none() {
+            self.hud_cache.entries = next_entries;
             self.hud_cache.last_snapshot = Some(snapshot.clone());
         } else {
-            self.hud_cache.views.clear();
-            self.hud_cache.tilts.clear();
-            self.hud_cache.handles.clear();
+            self.hud_cache.entries.clear();
             self.hud_cache.last_snapshot = None;
-            if throttle_enabled {
+            if cache_enabled {
                 self.hud_cache.cadence.invalidate();
             }
         }
@@ -1321,7 +1431,7 @@ mod tests {
 
         // First frame must render immediately even with dt = 0.0.
         assert_eq!(
-            cadence.decide(0.0, true, false, false, key0.clone()),
+            cadence.decide(0.0, CadenceMode::Periodic60Hz, false, false, key0.clone()),
             HudFrameAction::Render { advance_dt: 0.0 }
         );
 
@@ -1331,14 +1441,14 @@ mod tests {
             state.crosshair_bloom = (i as f32) * 0.05;
             let key = hud_key(&state, None);
             assert_eq!(
-                cadence.decide(0.002, true, true, false, key),
+                cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, key),
                 HudFrameAction::ReuseCache,
                 "frame {i} should reuse cache before 60 Hz threshold"
             );
         }
 
         // 9th 2 ms frame reaches 18 ms >= 1/60 s and triggers an advance with full accumulated dt.
-        match cadence.decide(0.002, true, true, false, key0.clone()) {
+        match cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, key0.clone()) {
             HudFrameAction::Render { advance_dt } => {
                 assert!(
                     (advance_dt - 0.018).abs() < 1e-5,
@@ -1350,7 +1460,7 @@ mod tests {
 
         // Accumulator reset cleanly: the next 2 ms frame reuses cache again.
         assert_eq!(
-            cadence.decide(0.002, true, true, false, key0),
+            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, key0),
             HudFrameAction::ReuseCache
         );
     }
@@ -1364,18 +1474,18 @@ mod tests {
         // Prime first frame.
         let key0 = hud_key(&state, Some(&hud));
         assert_eq!(
-            cadence.decide(0.0, true, false, false, key0.clone()),
+            cadence.decide(0.0, CadenceMode::Periodic60Hz, false, false, key0.clone()),
             HudFrameAction::Render { advance_dt: 0.0 }
         );
         // Unchanged 2 ms frame reuses cache.
         assert_eq!(
-            cadence.decide(0.002, true, true, false, key0),
+            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, key0),
             HudFrameAction::ReuseCache
         );
 
         // Firing decrements ammo_in_clip -> immediate re-render consuming accumulated 4 ms.
         state.ammo_in_clip -= 1;
-        match cadence.decide(0.002, true, true, false, hud_key(&state, Some(&hud))) {
+        match cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_key(&state, Some(&hud))) {
             HudFrameAction::Render { advance_dt } => assert!((advance_dt - 0.004).abs() < 1e-5),
             HudFrameAction::ReuseCache => panic!("ammo change must trigger immediate render"),
         }
@@ -1383,7 +1493,7 @@ mod tests {
         // Taking health damage -> immediate re-render.
         state.health = 150.0;
         assert!(matches!(
-            cadence.decide(0.002, true, true, false, hud_key(&state, Some(&hud))),
+            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
 
@@ -1391,42 +1501,42 @@ mod tests {
         state.skill_active_remaining = Some(1.0);
         state.skill_cooldown_remaining = 1.0;
         assert!(matches!(
-            cadence.decide(0.002, true, true, false, hud_key(&state, Some(&hud))),
+            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
 
         // Smooth Phaselock active timer tick (Some(1.0) -> Some(0.99)) within 2 ms stays cached until 60 Hz.
         state.skill_active_remaining = Some(0.99);
         assert_eq!(
-            cadence.decide(0.002, true, true, false, hud_key(&state, Some(&hud))),
+            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::ReuseCache
         );
 
         // Phaselock ending (Some -> None) -> immediate re-render.
         state.skill_active_remaining = None;
         assert!(matches!(
-            cadence.decide(0.002, true, true, false, hud_key(&state, Some(&hud))),
+            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
 
         // Reloading flag toggle -> immediate re-render.
         hud.reloading = true;
         assert!(matches!(
-            cadence.decide(0.002, true, true, false, hud_key(&state, Some(&hud))),
+            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
 
         // Entering Fight For Your Life -> immediate re-render.
         state.down_phase = DownPhase::Downed;
         assert!(matches!(
-            cadence.decide(0.002, true, true, false, hud_key(&state, Some(&hud))),
+            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
 
         // Weapon title swap -> immediate re-render.
         state.weapon_title = Some("Vladof Resolute Dart".to_string());
         assert!(matches!(
-            cadence.decide(0.002, true, true, false, hud_key(&state, Some(&hud))),
+            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
     }
@@ -1438,16 +1548,16 @@ mod tests {
         let key = hud_key(&state, None);
 
         assert_eq!(
-            cadence.decide(0.0, true, false, false, key.clone()),
+            cadence.decide(0.0, CadenceMode::Periodic60Hz, false, false, key.clone()),
             HudFrameAction::Render { advance_dt: 0.0 }
         );
         assert_eq!(
-            cadence.decide(0.002, true, true, false, key.clone()),
+            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, key.clone()),
             HudFrameAction::ReuseCache
         );
 
         // Resize forces immediate re-render and consumes accumulated 4 ms.
-        match cadence.decide(0.002, true, false, true, key.clone()) {
+        match cadence.decide(0.002, CadenceMode::Periodic60Hz, false, true, key.clone()) {
             HudFrameAction::Render { advance_dt } => assert!((advance_dt - 0.004).abs() < 1e-5),
             HudFrameAction::ReuseCache => panic!("resize must force immediate render"),
         }
@@ -1455,23 +1565,23 @@ mod tests {
         // Explicit invalidate forces immediate re-render even when cache flag is still true.
         cadence.invalidate();
         assert!(matches!(
-            cadence.decide(0.002, true, true, false, key.clone()),
+            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, key.clone()),
             HudFrameAction::Render { .. }
         ));
 
         // Non-finite and negative dt are sanitized cleanly without poisoning accumulator.
         assert_eq!(
-            cadence.decide(f32::NAN, true, true, false, key.clone()),
+            cadence.decide(f32::NAN, CadenceMode::Periodic60Hz, true, false, key.clone()),
             HudFrameAction::ReuseCache
         );
         assert_eq!(
-            cadence.decide(-1.0, true, true, false, key.clone()),
+            cadence.decide(-1.0, CadenceMode::Periodic60Hz, true, false, key.clone()),
             HudFrameAction::ReuseCache
         );
 
         // Large stall dt is clamped to MAX_HUD_ADVANCE_DT_SECS.
         assert_eq!(
-            cadence.decide(2.5, true, true, false, key),
+            cadence.decide(2.5, CadenceMode::Periodic60Hz, true, false, key),
             HudFrameAction::Render { advance_dt: MAX_HUD_ADVANCE_DT_SECS }
         );
     }
@@ -1493,24 +1603,51 @@ mod tests {
 
         // Prime HUD frame, then verify cached reuse.
         assert_eq!(
-            cadence.decide(0.0, true, false, false, hud_k.clone()),
+            cadence.decide(0.0, CadenceMode::Periodic60Hz, false, false, hud_k.clone()),
             HudFrameAction::Render { advance_dt: 0.0 }
         );
         assert_eq!(
-            cadence.decide(0.002, true, true, false, hud_k.clone()),
+            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_k.clone()),
             HudFrameAction::ReuseCache
         );
 
-        // Opening Inventory immediately invalidates cache and renders.
+        // Opening Inventory immediately invalidates cache and renders (event-driven mode).
         assert!(matches!(
-            cadence.decide(0.002, true, true, false, inv_k_a.clone()),
+            cadence.decide(
+                0.002,
+                CadenceMode::EventDriven { needs_settle: true },
+                true,
+                false,
+                inv_k_a.clone()
+            ),
             HudFrameAction::Render { .. }
         ));
-        // Unchanged Inventory frame reuses cache until 60 Hz.
-        assert_eq!(
-            cadence.decide(0.002, true, true, false, inv_k_a),
-            HudFrameAction::ReuseCache
-        );
+        // Settle frame renders while needs_settle == true.
+        assert!(matches!(
+            cadence.decide(
+                0.002,
+                CadenceMode::EventDriven { needs_settle: true },
+                true,
+                false,
+                inv_k_a.clone()
+            ),
+            HudFrameAction::Render { .. }
+        ));
+        // Once settled (needs_settle == false), idle Inventory frames MUST return ReuseCache
+        // indefinitely even with dt > 16.67ms (60 Hz timer NEVER fires for StatusMenu!).
+        for step in 0..60 {
+            assert_eq!(
+                cadence.decide(
+                    0.050,
+                    CadenceMode::EventDriven { needs_settle: false },
+                    true,
+                    false,
+                    inv_k_a.clone()
+                ),
+                HudFrameAction::ReuseCache,
+                "settled idle inventory frame {step} with dt=50ms (>16.67ms) must reuse cache"
+            );
+        }
 
         // Moving cursor / switching panel immediately triggers a fresh render.
         inv.switch_panel();
@@ -1519,13 +1656,19 @@ mod tests {
             .unwrap();
         let inv_k_b = Some(DiscreteUiKey::Inventory(DiscreteInventoryKey::from_view(&view_b)));
         assert!(matches!(
-            cadence.decide(0.002, true, true, false, inv_k_b),
+            cadence.decide(
+                0.002,
+                CadenceMode::EventDriven { needs_settle: false },
+                true,
+                false,
+                inv_k_b
+            ),
             HudFrameAction::Render { .. }
         ));
 
         // Closing Inventory (back to HUD key) immediately invalidates cache and renders HUD.
         assert!(matches!(
-            cadence.decide(0.002, true, true, false, hud_k),
+            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_k),
             HudFrameAction::Render { .. }
         ));
     }
@@ -1575,17 +1718,17 @@ mod tests {
     fn hud_cadence_never_throttles_non_bl2_movies() {
         let mut cadence = HudCadence::default();
 
-        // Synthetic `--ui-swf` / `--slice-gate --windowed` movies (`throttle_enabled = false`) step every frame.
+        // Synthetic `--ui-swf` / `--slice-gate --windowed` movies (`CadenceMode::EveryFrame`) step every frame.
         assert_eq!(
-            cadence.decide(0.0, false, false, false, None),
+            cadence.decide(0.0, CadenceMode::EveryFrame, false, false, None),
             HudFrameAction::Render { advance_dt: 0.0 }
         );
         assert_eq!(
-            cadence.decide(0.002, false, true, false, None),
+            cadence.decide(0.002, CadenceMode::EveryFrame, true, false, None),
             HudFrameAction::Render { advance_dt: 0.002 }
         );
         assert_eq!(
-            cadence.decide(0.002, false, true, false, None),
+            cadence.decide(0.002, CadenceMode::EveryFrame, true, false, None),
             HudFrameAction::Render { advance_dt: 0.002 }
         );
     }
