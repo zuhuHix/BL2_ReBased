@@ -183,7 +183,7 @@ fn pawns_are_depth_tested_inside_the_scene_pass() {
         SceneRenderer::new(&device, &queue, format, &wall(), lighting, &mut none).unwrap();
     let mesh = quad();
     let skeleton = Skeleton::new(&mesh).unwrap();
-    let mut gpu = SkinnedMesh::new(&device, format, &mesh, &bind_normals(&mesh)).unwrap();
+    let mut gpu = SkinnedMesh::new(&device, scene.scene_color_format(), &mesh, &bind_normals(&mesh)).unwrap();
     gpu.set_color([0.9, 0.1, 0.1]);
     let palette: Vec<Mat4> = skin_matrices(&skeleton, &skeleton.bind_pose())
         .iter()

@@ -88,9 +88,12 @@ use crate::draw::{
 use crate::frame::Mat4;
 use crate::scene::ExportKey;
 use crate::lighting::{
-    DynamicLight, DynamicLightKind, MAX_DYNAMIC_LIGHTS, SceneLights, select_dynamic_lights,
+    DynamicLight, DynamicLightKind, MAX_DYNAMIC_LIGHTS, PostProcessSettings, SceneLights,
+    select_dynamic_lights,
 };
 use crate::material::{Blend, BspMaterialPaths, SKY_HORIZON_ROW};
+pub use crate::postprocess::{DEFAULT_WORLD_INK_STRENGTH, SCENE_HDR_FORMAT};
+use crate::postprocess::PostProcessPass;
 use crate::terrain_draw::{TerrainCameraUniform, TerrainLightingUniform, TerrainRenderer};
 
 /// The front face of a draw whose transform does not mirror (module documentation).
@@ -128,108 +131,6 @@ const GLOBALS_BYTES: u64 = 176;
 pub const GPU_LIGHT_BYTES: usize = 64;
 /// Bytes of the bounded GPU dynamic light uniform buffer: 16-byte header + `MAX_DYNAMIC_LIGHTS` entries.
 pub const LIGHTS_BUFFER_BYTES: u64 = (16 + MAX_DYNAMIC_LIGHTS * GPU_LIGHT_BYTES) as u64;
-/// Bytes of the screen-space comic ink outline uniform (`width`, `height`, `near_plane`, `strength`).
-const INK_PARAMS_BYTES: u64 = 16;
-/// Default comic ink outline strength applied over world geometry (`UNVERIFIED` host stylized post-process).
-pub const DEFAULT_WORLD_INK_STRENGTH: f32 = 1.0;
-
-const INK_SHADER: &str = r#"
-struct InkParams {
-    width: u32,
-    height: u32,
-    near_plane: f32,
-    strength: f32,
-};
-
-@group(0) @binding(0) var scene_color: texture_2d<f32>;
-@group(0) @binding(1) var scene_depth: texture_depth_2d;
-@group(0) @binding(2) var<uniform> ink: InkParams;
-
-@vertex
-fn vs_ink(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
-    let x = f32((idx & 1u) << 2u) - 1.0;
-    let y = f32((idx & 2u) << 1u) - 1.0;
-    return vec4<f32>(x, y, 0.0, 1.0);
-}
-
-fn clamp_coord(c: vec2<i32>, max_c: vec2<i32>) -> vec2<i32> {
-    return clamp(c, vec2<i32>(0, 0), max_c);
-}
-
-fn load_depth(c: vec2<i32>, max_c: vec2<i32>) -> f32 {
-    return textureLoad(scene_depth, clamp_coord(c, max_c), 0);
-}
-
-fn load_luma(c: vec2<i32>, max_c: vec2<i32>) -> f32 {
-    let rgb = textureLoad(scene_color, clamp_coord(c, max_c), 0).rgb;
-    let lin = max(dot(rgb, vec3<f32>(0.299, 0.587, 0.114)), 0.0);
-    return sqrt(lin);
-}
-
-// Clean-room screen-space reverse-Z depth Laplacian + perceptual luminance Sobel comic ink pass (UNVERIFIED).
-@fragment
-fn fs_ink(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let max_c = vec2<i32>(max(i32(ink.width) - 1, 0), max(i32(ink.height) - 1, 0));
-    let c = clamp_coord(vec2<i32>(pos.xy), max_c);
-    let center = textureLoad(scene_color, c, 0);
-    let d_c = load_depth(c, max_c);
-
-    // Sky/horizon pixels have reverse-Z depth == 0 -> strictly zero outline artifacts on sky or clouds.
-    if (!(d_c > 1e-6) || !(ink.strength > 0.0)) {
-        return center;
-    }
-
-    let z_c = min(ink.near_plane / d_c, 12000.0);
-    let depth_fade = 1.0 - smoothstep(2200.0, 5200.0, z_c);
-    if (depth_fade <= 1e-4) {
-        return center;
-    }
-
-    // Reverse-Z depth (near / z) is strictly linear across every flat plane in screen space, so its 2nd
-    // derivative vanishes on flat floors/walls at any grazing angle while peaking sharply at silhouettes and
-    // geometric creases.
-    let d_tl = load_depth(c + vec2<i32>(-1, -1), max_c);
-    let d_t  = load_depth(c + vec2<i32>( 0, -1), max_c);
-    let d_tr = load_depth(c + vec2<i32>( 1, -1), max_c);
-    let d_l  = load_depth(c + vec2<i32>(-1,  0), max_c);
-    let d_r  = load_depth(c + vec2<i32>( 1,  0), max_c);
-    let d_bl = load_depth(c + vec2<i32>(-1,  1), max_c);
-    let d_b  = load_depth(c + vec2<i32>( 0,  1), max_c);
-    let d_br = load_depth(c + vec2<i32>( 1,  1), max_c);
-
-    let lap_h = abs((d_l + d_r) - 2.0 * d_c);
-    let lap_v = abs((d_t + d_b) - 2.0 * d_c);
-    let lap_d1 = abs((d_tl + d_br) - 2.0 * d_c);
-    let lap_d2 = abs((d_tr + d_bl) - 2.0 * d_c);
-    let norm_lap = max(max(lap_h, lap_v), 0.7 * max(lap_d1, lap_d2)) / d_c;
-    let depth_edge = smoothstep(0.06, 0.24, norm_lap);
-
-    // Subtle perceptual luminance Sobel crease lines on close-to-mid surfaces (suppressed past ~2600 uu).
-    let luma_fade = 1.0 - smoothstep(900.0, 2600.0, z_c);
-    var luma_edge = 0.0;
-    if (luma_fade > 1e-4) {
-        let l_tl = load_luma(c + vec2<i32>(-1, -1), max_c);
-        let l_t  = load_luma(c + vec2<i32>( 0, -1), max_c);
-        let l_tr = load_luma(c + vec2<i32>( 1, -1), max_c);
-        let l_l  = load_luma(c + vec2<i32>(-1,  0), max_c);
-        let l_r  = load_luma(c + vec2<i32>( 1,  0), max_c);
-        let l_bl = load_luma(c + vec2<i32>(-1,  1), max_c);
-        let l_b  = load_luma(c + vec2<i32>( 0,  1), max_c);
-        let l_br = load_luma(c + vec2<i32>( 1,  1), max_c);
-        let gx = (l_tr + 2.0 * l_r + l_br) - (l_tl + 2.0 * l_l + l_bl);
-        let gy = (l_bl + 2.0 * l_b + l_br) - (l_tl + 2.0 * l_t + l_tr);
-        let grad = sqrt(gx * gx + gy * gy);
-        luma_edge = smoothstep(0.32, 0.78, grad) * 0.42 * luma_fade;
-    }
-
-    let ink_alpha = clamp(max(depth_edge * depth_fade, luma_edge) * ink.strength, 0.0, 0.65);
-    if (ink_alpha <= 1e-4) {
-        return center;
-    }
-    let ink_color = vec3<f32>(0.04, 0.04, 0.045);
-    return vec4<f32>(mix(center.rgb, ink_color, ink_alpha), center.a);
-}
-"#;
 
 const SHADER: &str = r#"
 struct Globals {
@@ -552,6 +453,11 @@ pub fn capture_order(format: wgpu::TextureFormat) -> Option<bool> {
         wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => Some(true),
         _ => None,
     }
+}
+
+/// Whether `format` is supported as a world scene render-pass colour attachment (8-bit RGBA/BGRA or HDR `Rgba16Float`).
+pub fn supports_scene_target(format: wgpu::TextureFormat) -> bool {
+    capture_order(format).is_some() || format == SCENE_HDR_FORMAT
 }
 
 /// Sanitizes a linear RGB triple: falls back to `default` if any component is non-finite or negative.
@@ -1191,14 +1097,6 @@ struct DynamicInstanceSlot {
     instance_index: usize,
 }
 
-struct InkTargets {
-    width: u32,
-    height: u32,
-    color_view: wgpu::TextureView,
-    depth_view: wgpu::TextureView,
-    bind_group: wgpu::BindGroup,
-}
-
 /// The uploaded scene and the pipelines that draw it.
 pub struct SceneRenderer {
     format: wgpu::TextureFormat,
@@ -1221,12 +1119,7 @@ pub struct SceneRenderer {
     batches: Vec<GpuBatch>,
     terrain: Option<TerrainRenderer>,
     bsp: Option<BspRenderer>,
-    depth: Option<(wgpu::TextureView, u32, u32)>,
-    ink_outlines: bool,
-    ink_pipeline: wgpu::RenderPipeline,
-    ink_layout: wgpu::BindGroupLayout,
-    ink_params: wgpu::Buffer,
-    ink_targets: Option<InkTargets>,
+    postprocess: PostProcessPass,
     last_visible_draws: usize,
     last_culled_draws: usize,
     last_visible_blended: usize,
@@ -1464,7 +1357,7 @@ impl SceneRenderer {
                     entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format,
+                        format: SCENE_HDR_FORMAT,
                         blend: Some(blend),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -2067,76 +1960,7 @@ impl SceneRenderer {
             })
         });
 
-        let ink_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("comic ink shader"),
-            source: wgpu::ShaderSource::Wgsl(INK_SHADER.into()),
-        });
-        let ink_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("comic ink"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                uniform(2, wgpu::ShaderStages::FRAGMENT),
-            ],
-        });
-        let ink_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("comic ink"),
-            bind_group_layouts: &[Some(&ink_layout)],
-            immediate_size: 0,
-        });
-        let ink_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("comic ink"),
-            layout: Some(&ink_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &ink_shader,
-                entry_point: Some("vs_ink"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &ink_shader,
-                entry_point: Some("fs_ink"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        let ink_params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("comic ink params"),
-            size: INK_PARAMS_BYTES,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let postprocess = PostProcessPass::new(device, queue, format)?;
 
         Ok(SceneRenderer {
             format,
@@ -2158,12 +1982,7 @@ impl SceneRenderer {
             batches,
             terrain: None,
             bsp: None,
-            depth: None,
-            ink_outlines: true,
-            ink_pipeline,
-            ink_layout,
-            ink_params,
-            ink_targets: None,
+            postprocess,
             last_visible_draws: 0,
             last_culled_draws: 0,
             last_visible_blended: 0,
@@ -2171,6 +1990,43 @@ impl SceneRenderer {
             last_state_binds: StateBindStats::default(),
             upload,
         })
+    }
+
+    /// Colour attachment format used by the offscreen world scene render pass (`Rgba16Float` HDR).
+    /// External renderers drawn inside [`SceneRenderer::encode_with`] (`TerrainRenderer`, `BspRenderer`,
+    /// `PawnLayer`, `VfxRenderer`) must create their pipelines for this format.
+    pub fn scene_color_format(&self) -> wgpu::TextureFormat {
+        SCENE_HDR_FORMAT
+    }
+
+    /// Enables HDR post-processing (multi-pass bloom, reverse-Z SSAO, filmic tone mapping, and BL2 colour
+    /// grading / optional 256x16 LUT) using `settings` and optional decoded `lut`.
+    pub fn set_post_process(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        settings: PostProcessSettings,
+        lut: Option<&TextureAsset>,
+    ) {
+        self.postprocess.config_mut().settings = settings.sanitized();
+        self.postprocess.config_mut().hdr_enabled = true;
+        self.postprocess.set_lut(device, queue, lut);
+    }
+
+    /// Enables or disables HDR post-processing (bloom, reverse-Z SSAO, filmic tone mapping, grading).
+    /// When disabled, the HDR scene pass resolves linearly into `target` (preserving comic ink if enabled).
+    pub fn set_hdr_post_process(&mut self, enabled: bool) {
+        self.postprocess.config_mut().hdr_enabled = enabled;
+    }
+
+    /// Whether HDR post-processing (bloom, SSAO, filmic tone map, colour grading) is active.
+    pub fn hdr_post_process(&self) -> bool {
+        self.postprocess.config().hdr_enabled
+    }
+
+    /// Mutable access to the underlying [`PostProcessPass`].
+    pub fn post_process_mut(&mut self) -> &mut PostProcessPass {
+        &mut self.postprocess
     }
 
     /// Number of dynamic-capable placements tracked for live GPU transform updates.
@@ -2230,15 +2086,16 @@ impl SceneRenderer {
     /// Enables or disables the screen-space depth + luminance Sobel comic ink outline pass (enabled by default;
     /// **UNVERIFIED** host stylized post-process).
     pub fn set_ink_outlines(&mut self, enabled: bool) {
-        self.ink_outlines = enabled;
-        if !enabled {
-            self.ink_targets = None;
-        }
+        self.postprocess.config_mut().ink_strength = if enabled {
+            DEFAULT_WORLD_INK_STRENGTH
+        } else {
+            0.0
+        };
     }
 
     /// Whether the world comic ink outline pass is enabled (default `true`).
     pub fn ink_outlines(&self) -> bool {
-        self.ink_outlines
+        self.postprocess.config().ink_strength > 0.0
     }
 
     /// Uploads up to [`MAX_DYNAMIC_LIGHTS`] finite point/spot lights into the scene's GPU light buffer.
@@ -2314,97 +2171,6 @@ impl SceneRenderer {
         self.last_state_binds
     }
 
-    /// The depth buffer for a `width` x `height` target, made on first use and on a size change.
-    fn depth_view(&mut self, device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
-        if let Some((view, w, h)) = &self.depth
-            && (*w, *h) == (width, height)
-        {
-            return view.clone();
-        }
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("depth"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
-        self.depth = Some((view.clone(), width, height));
-        view
-    }
-
-    /// Cached offscreen colour + sampleable reverse-Z depth targets and bind group for the comic ink outline pass.
-    fn ensure_ink_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) -> (wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup) {
-        if let Some(t) = &self.ink_targets
-            && (t.width, t.height) == (width, height)
-        {
-            return (t.color_view.clone(), t.depth_view.clone(), t.bind_group.clone());
-        }
-        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("scene ink color"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("scene ink depth"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let color_view = color_tex.create_view(&Default::default());
-        let depth_view = depth_tex.create_view(&Default::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("comic ink"),
-            layout: &self.ink_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&color_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.ink_params.as_entire_binding(),
-                },
-            ],
-        });
-        self.ink_targets = Some(InkTargets {
-            width,
-            height,
-            color_view: color_view.clone(),
-            depth_view: depth_view.clone(),
-            bind_group: bind_group.clone(),
-        });
-        (color_view, depth_view, bind_group)
-    }
-
     /// Encodes one frame into `target` (`width` x `height`, the renderer's format) seen through `view_proj` from
     /// `eye` (uu): the sky, the opaque and masked batches, attached terrain and BSP geometry, then every blended
     /// instance back to front.
@@ -2466,14 +2232,7 @@ impl SceneRenderer {
             return;
         }
         let frustum = Frustum::from_view_proj(view_proj);
-        let use_ink = self.ink_outlines;
-        let (scene_color_view, depth, ink_group) = if use_ink {
-            let (c, d, g) = self.ensure_ink_targets(device, size.0, size.1);
-            (Some(c), d, Some(g))
-        } else {
-            (None, self.depth_view(device, size.0, size.1), None)
-        };
-        let render_color_view = scene_color_view.as_ref().unwrap_or(target);
+        let (scene_color_view, depth) = self.postprocess.begin_scene(device, size.0, size.1);
         let mut visible_draws = 0usize;
         let mut culled_draws = 0usize;
         let mut visible_blended = 0usize;
@@ -2483,7 +2242,7 @@ impl SceneRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: render_color_view,
+                    view: &scene_color_view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -2495,11 +2254,7 @@ impl SceneRenderer {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0.0),
-                        store: if use_ink {
-                            wgpu::StoreOp::Store
-                        } else {
-                            wgpu::StoreOp::Discard
-                        },
+                        store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
                 }),
@@ -2653,32 +2408,8 @@ impl SceneRenderer {
         self.last_visible_blended = visible_blended;
         self.last_culled_blended = culled_blended;
         self.last_state_binds = state_binds;
-        if let Some(ink_group) = ink_group {
-            let mut ink_bytes = [0u8; INK_PARAMS_BYTES as usize];
-            ink_bytes[0..4].copy_from_slice(&size.0.to_le_bytes());
-            ink_bytes[4..8].copy_from_slice(&size.1.to_le_bytes());
-            ink_bytes[8..12].copy_from_slice(&crate::camera::NEAR.to_le_bytes());
-            ink_bytes[12..16].copy_from_slice(&DEFAULT_WORLD_INK_STRENGTH.to_le_bytes());
-            queue.write_buffer(&self.ink_params, 0, &ink_bytes);
-
-            let mut ink_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("comic ink outlines"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(CLEAR),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-            ink_pass.set_pipeline(&self.ink_pipeline);
-            ink_pass.set_bind_group(0, &ink_group, &[]);
-            ink_pass.draw(0..3, 0..1);
-        }
+        self.postprocess
+            .encode_resolve(device, queue, encoder, target, size, crate::camera::NEAR);
     }
 
     /// Draws one frame into a texture of its own and reads it back: `width` x `height` RGBA bytes, rows top first.
@@ -2971,6 +2702,8 @@ impl DrawReport {
 pub struct SceneDrawer {
     plan: Option<DrawPlan>,
     lighting: Lighting,
+    post_process: Option<PostProcessSettings>,
+    post_process_lut: Option<TextureAsset>,
     dynamic_lights: Vec<DynamicLight>,
     terrain_meshes: Vec<TerrainMesh>,
     bsp_batches: Vec<BspSurfaceBatch>,
@@ -3003,6 +2736,8 @@ impl SceneDrawer {
         SceneDrawer {
             plan: Some(plan),
             lighting,
+            post_process: None,
+            post_process_lut: None,
             dynamic_lights: Vec::new(),
             terrain_meshes: Vec::new(),
             bsp_batches: Vec::new(),
@@ -3024,6 +2759,17 @@ impl SceneDrawer {
     /// Provides a GPU-native texture source (BC1/BC3 compressed blocks or RGBA8) for [`SceneRenderer`] upload.
     pub fn with_gpu_textures(mut self, gpu_textures: GpuTextureSource) -> SceneDrawer {
         self.gpu_textures = Some(gpu_textures);
+        self
+    }
+
+    /// Configures decoded level post-process settings and optional 256x16 colour-grading LUT (lane VP1).
+    pub fn with_post_process(
+        mut self,
+        settings: Option<PostProcessSettings>,
+        lut: Option<TextureAsset>,
+    ) -> SceneDrawer {
+        self.post_process = settings;
+        self.post_process_lut = lut;
         self
     }
 
@@ -3099,15 +2845,22 @@ impl Drawer for SceneDrawer {
                 &mut self.textures,
             )?
         };
+        renderer.set_post_process(
+            device,
+            queue,
+            self.post_process.clone().unwrap_or_default(),
+            self.post_process_lut.as_ref(),
+        );
         if !self.dynamic_lights.is_empty() {
             renderer.set_dynamic_lights(queue, &self.dynamic_lights);
         }
+        let scene_fmt = renderer.scene_color_format();
         let terrain_meshes = std::mem::take(&mut self.terrain_meshes);
         let (uploaded_terrain_meshes, uploaded_terrain_tris) = if !terrain_meshes.is_empty() {
             let terrain = TerrainRenderer::from_meshes(
                 device,
                 queue,
-                format,
+                scene_fmt,
                 &terrain_meshes,
                 &mut self.textures,
             )
@@ -3125,7 +2878,7 @@ impl Drawer for SceneDrawer {
             let bsp = BspRenderer::from_batches(
                 device,
                 queue,
-                format,
+                scene_fmt,
                 &bsp_batches,
                 |mat_path| {
                     let paths = mat_path.and_then(|p| bsp_materials.get(p));

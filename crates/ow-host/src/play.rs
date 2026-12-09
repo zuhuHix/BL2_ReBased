@@ -57,7 +57,7 @@ use crate::down::{DownConfig, DownConstraints, DownPhase};
 use crate::draw::DrawPlan;
 use crate::frame::{self, Mat4, Placement, rotator_axes};
 use crate::hud_movie::Bl2HudState;
-use crate::lighting::DynamicLight;
+use crate::lighting::{DynamicLight, PostProcessSettings};
 use crate::loadout::{
     LoadoutSlot, MAX_LOADOUT_SLOTS, PhaselockCastResult, PhaselockPlayState, PhaselockTargetCandidate,
     PlayLoadout, WeaponFamily, WeaponFeel,
@@ -2469,6 +2469,8 @@ pub fn start_shot_due(frame: u64, presented: u64, finished: bool) -> bool {
 pub struct PlayDrawer {
     plan: Option<DrawPlan>,
     lighting: Lighting,
+    post_process: Option<PostProcessSettings>,
+    post_process_lut: Option<ow_assets::texture::TextureAsset>,
     dynamic_lights: Vec<DynamicLight>,
     terrain_meshes: Vec<TerrainMesh>,
     bsp_batches: Vec<BspSurfaceBatch>,
@@ -2549,6 +2551,8 @@ impl PlayDrawer {
         PlayDrawer {
             plan: Some(plan),
             lighting,
+            post_process: None,
+            post_process_lut: None,
             dynamic_lights: Vec::new(),
             terrain_meshes: Vec::new(),
             bsp_batches: Vec::new(),
@@ -2610,6 +2614,17 @@ impl PlayDrawer {
     /// Provides a GPU-native texture source (BC1/BC3 compressed blocks or RGBA8) for [`SceneRenderer`] upload.
     pub fn with_gpu_textures(mut self, gpu_textures: GpuTextureSource) -> PlayDrawer {
         self.gpu_textures = Some(gpu_textures);
+        self
+    }
+
+    /// Configures decoded level post-process settings and optional 256x16 colour-grading LUT (lane VP1).
+    pub fn with_post_process(
+        mut self,
+        settings: Option<PostProcessSettings>,
+        lut: Option<ow_assets::texture::TextureAsset>,
+    ) -> PlayDrawer {
+        self.post_process = settings;
+        self.post_process_lut = lut;
         self
     }
 
@@ -2895,15 +2910,22 @@ impl Drawer for PlayDrawer {
         } else {
             SceneRenderer::new(device, queue, format, &plan, self.lighting, &mut self.textures)?
         };
+        renderer.set_post_process(
+            device,
+            queue,
+            self.post_process.clone().unwrap_or_default(),
+            self.post_process_lut.as_ref(),
+        );
         if !self.dynamic_lights.is_empty() {
             renderer.set_dynamic_lights(queue, &self.dynamic_lights);
         }
+        let scene_fmt = renderer.scene_color_format();
         let terrain_meshes = std::mem::take(&mut self.terrain_meshes);
         let (uploaded_terrain_meshes, uploaded_terrain_tris) = if !terrain_meshes.is_empty() {
             let terrain = TerrainRenderer::from_meshes(
                 device,
                 queue,
-                format,
+                scene_fmt,
                 &terrain_meshes,
                 &mut self.textures,
             )
@@ -2921,7 +2943,7 @@ impl Drawer for PlayDrawer {
             let bsp = BspRenderer::from_batches(
                 device,
                 queue,
-                format,
+                scene_fmt,
                 &bsp_batches,
                 |mat_path| {
                     let paths = mat_path.and_then(|p| bsp_materials.get(p));
@@ -2942,11 +2964,11 @@ impl Drawer for PlayDrawer {
         if let Some(weapons) = &mut self.weapons {
             weapons.attach(device, queue, format)?;
         }
-        if let Ok(vfx) = VfxRenderer::new(device, format) {
+        if let Ok(vfx) = VfxRenderer::new(device, scene_fmt) {
             self.vfx_renderer = Some(vfx);
         }
         if let Some(pawns) = &mut self.pawns {
-            pawns.attach(device, format)?;
+            pawns.attach(device, scene_fmt)?;
         }
         if let Some(ui) = &mut self.ui {
             let initial_size = self.window.unwrap_or(crate::ui::DEFAULT_VIEWPORT_SIZE);

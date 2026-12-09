@@ -19,7 +19,7 @@ use ow_assets::texture::TextureAsset;
 use wgpu::util::DeviceExt;
 
 use crate::frame::Mat4;
-use crate::render::{DEPTH_FORMAT, FRONT_FACE, GREY, Lighting, capture_order};
+use crate::render::{DEPTH_FORMAT, FRONT_FACE, GREY, Lighting, supports_scene_target};
 
 /// Bytes per GPU BSP vertex: `position: vec3<f32>`, `normal: vec3<f32>`, `uv: vec2<f32>`.
 pub const BSP_VERTEX_BYTES: usize = 32;
@@ -684,7 +684,7 @@ impl BspRenderer {
     where
         F: FnMut(Option<&str>) -> BspMaterialInput,
     {
-        if capture_order(format).is_none() {
+        if !supports_scene_target(format) {
             return Err(BspDrawError::UnsupportedTargetFormat(format!("{format:?}")));
         }
 

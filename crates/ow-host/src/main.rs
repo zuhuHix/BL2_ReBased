@@ -278,6 +278,28 @@ fn scene_window(
         println!("  terrain/bsp decode note: {e}");
     }
     let lighting = Lighting::from_scene(&lights);
+    let post_process = lights.post_process.clone();
+    let post_process_lut = match post_process.as_ref() {
+        Some(pp) => {
+            println!("{}", pp.summary());
+            match ow_host::lighting::decode_color_grading_lut(&defs, &scene, pp) {
+                Ok(Some(tex)) => {
+                    let (w, h) = tex.mips.first().map_or((0, 0), |m| (m.width, m.height));
+                    println!("post-process LUT decoded: {w}x{h} ({} mips)", tex.mips.len());
+                    Some(tex)
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    println!("post-process LUT decode note: {e}");
+                    None
+                }
+            }
+        }
+        None => {
+            println!("post-process: none decoded (using clean-room defaults)");
+            None
+        }
+    };
     match &lights.sun {
         Some(sun) => println!(
             "sun {}:{}, brightness {}, toward {:?}; sky light {}; exposure {}",
@@ -432,6 +454,7 @@ fn scene_window(
         screenshot.clone().map(|path| (u64::from(args::SCREENSHOT_FRAME), path)),
         Rc::clone(&report),
     )
+    .with_post_process(post_process, post_process_lut)
     .with_gpu_textures(gpu_source)
     .with_dynamic_lights(dynamic_lights)
     .with_terrain(terrains.meshes)
@@ -866,6 +889,28 @@ fn play(
     let mut library = MaterialLibrary::read(&mut defs, &mut space, &scene);
     let lights = SceneLights::read(&mut defs, &mut space, &scene);
     let lighting = Lighting::from_scene(&lights);
+    let post_process = lights.post_process.clone();
+    let post_process_lut = match post_process.as_ref() {
+        Some(pp) => {
+            println!("{}", pp.summary());
+            match ow_host::lighting::decode_color_grading_lut(&defs, &scene, pp) {
+                Ok(Some(tex)) => {
+                    let (w, h) = tex.mips.first().map_or((0, 0), |m| (m.width, m.height));
+                    println!("post-process LUT decoded: {w}x{h} ({} mips)", tex.mips.len());
+                    Some(tex)
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    println!("post-process LUT decode note: {e}");
+                    None
+                }
+            }
+        }
+        None => {
+            println!("post-process: none decoded (using clean-room defaults)");
+            None
+        }
+    };
     let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
     let mut terrains = scene.decode_terrains_excluding(&defs, &excluded_levels);
     library.prepare_terrain_textures(&mut defs, &mut space, &scene, &mut terrains.meshes);
@@ -1151,6 +1196,7 @@ fn play(
         end_shot,
         Rc::clone(&draw),
     )
+    .with_post_process(post_process, post_process_lut)
     .with_gpu_textures(gpu_source)
     .with_dynamic_lights(dynamic_lights)
     .with_terrain(terrains.meshes)
