@@ -36,6 +36,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -59,7 +60,8 @@ use crate::draw::DrawPlan;
 use crate::frame::{self, Mat4, Placement, rotator_axes};
 use crate::hud_movie::Bl2HudState;
 use crate::inventory::{
-    DEFAULT_STARTING_ERIDIUM, DroppedInventoryItem, InventoryAddResult, InventoryState,
+    DEFAULT_STARTING_ERIDIUM, DroppedInventoryItem, InventoryAddResult, InventoryOverlayView,
+    InventoryPanelFocus, InventoryState,
 };
 use crate::lighting::{DynamicLight, PostProcessSettings};
 use crate::loadout::{
@@ -189,18 +191,33 @@ pub fn view_projection_fov(
 
 // ------------------------------------------------------------------------------------------------------ input
 
-/// Bridge carrying one-shot `E`/`R`/`F`, `1`..`4` slot selection, and mouse-wheel slot cycle presses from
-/// [`InputCollector::take`] to [`PlayWorld::step`] without altering `PlayInput` or `app.rs` (lanes H-PLAY-SYNC, G4).
+/// Bridge carrying one-shot `E`/`R`/`F`, `1`..`4` slot selection, mouse-wheel slot cycle presses,
+/// and modal-menu cursor release state between [`InputCollector`] and [`PlayWorld::step`] without
+/// altering `PlayInput` or `app.rs` (lanes H-PLAY-SYNC, G4, INV3).
 #[derive(Debug, Clone, Default)]
-pub struct ActionBridge(Arc<Mutex<PlayActions>>);
+pub struct ActionBridge {
+    pending: Arc<Mutex<PlayActions>>,
+    modal_open: Arc<AtomicBool>,
+}
 
 impl ActionBridge {
+    /// Records whether a modal overlay (Vendor or Inventory) is currently open so [`InputCollector`]
+    /// releases cursor grab smoothly while the menu is open and restores play on close.
+    pub fn set_modal_open(&self, open: bool) {
+        self.modal_open.store(open, Ordering::Relaxed);
+    }
+
+    /// True when a modal overlay (Vendor or Inventory) is open and wants the cursor released.
+    pub fn is_modal_open(&self) -> bool {
+        self.modal_open.load(Ordering::Relaxed)
+    }
+
     /// Records any pressed flags and slot-selection changes from `actions`.
     pub fn push(&self, actions: PlayActions) {
         if !actions.any() {
             return;
         }
-        if let Ok(mut pending) = self.0.lock() {
+        if let Ok(mut pending) = self.pending.lock() {
             pending.interact |= actions.interact;
             pending.reload |= actions.reload;
             pending.phaselock |= actions.phaselock;
@@ -231,7 +248,7 @@ impl ActionBridge {
 
     /// Drains all recorded action flags and slot changes since the previous take.
     pub fn take(&self) -> PlayActions {
-        match self.0.lock() {
+        match self.pending.lock() {
             Ok(mut pending) => std::mem::take(&mut *pending),
             Err(_) => PlayActions::default(),
         }
@@ -320,8 +337,13 @@ impl InputCollector {
         actions
     }
 
+    /// True when an open modal menu (Inventory or Vendor) wants cursor grab released (lane INV3).
+    pub fn wants_cursor_released(&self) -> bool {
+        self.action_bridge.as_ref().is_some_and(ActionBridge::is_modal_open)
+    }
+
     pub fn wants_grab(&self) -> bool {
-        self.want_grab
+        self.want_grab && !self.wants_cursor_released()
     }
 
     /// Whether temporary right-click drag-look is active while the cursor is ungrabbed.
@@ -389,7 +411,9 @@ impl InputCollector {
         let press = down && !repeat;
         match code {
             KeyCode::Escape if press => {
-                self.want_grab = false;
+                if !self.wants_cursor_released() {
+                    self.want_grab = false;
+                }
                 if self.interactive {
                     self.ui_cancel = true;
                 }
@@ -513,7 +537,7 @@ impl InputCollector {
                     self.turn = [0.0; 2];
                 }
             }
-        } else if self.interactive && !self.look {
+        } else if self.interactive && !self.look && !self.wants_cursor_released() {
             self.drag_look = true;
         }
     }
@@ -1412,6 +1436,7 @@ impl PlayWorld {
             reload: std::mem::take(&mut self.reload_latched),
             phaselock: std::mem::take(&mut self.phaselock_latched),
             slot_select: self.slot_select_latched.take(),
+            ..SegmentActions::none()
         };
         let cycle = std::mem::take(&mut self.slot_cycle_latched);
         if self.fly.is_some() {
@@ -1653,14 +1678,16 @@ impl Simulation for PlayWorld {
             }
             let (mut actions, mut slot_cycle) = self.step_actions(segment);
             let mut held = self.trigger(segment);
-            let ui_nav = std::mem::take(&mut self.ui_nav_latched);
+            let ui_nav = std::mem::take(&mut self.ui_nav_latched).saturating_add(actions.inv_nav);
             let ui_tab_toggle = std::mem::take(&mut self.ui_tab_toggle_latched);
-            let ui_confirm = std::mem::take(&mut self.ui_confirm_latched);
+            let ui_confirm = std::mem::take(&mut self.ui_confirm_latched) || actions.inv_equip;
             let ui_cancel = std::mem::take(&mut self.ui_cancel_latched);
-            let ui_inventory_toggle = std::mem::take(&mut self.ui_inventory_toggle_latched);
+            let ui_inventory_toggle =
+                std::mem::take(&mut self.ui_inventory_toggle_latched) || actions.inventory_toggle;
             let ui_panel_switch = std::mem::take(&mut self.ui_panel_switch_latched);
-            let ui_compare = std::mem::take(&mut self.ui_compare_latched);
-            let ui_sort = std::mem::take(&mut self.ui_sort_latched);
+            let ui_panel_dir = actions.inv_panel_dir;
+            let ui_compare = std::mem::take(&mut self.ui_compare_latched) || actions.inv_compare;
+            let ui_sort = std::mem::take(&mut self.ui_sort_latched).saturating_add(actions.inv_sort);
             let ui_drop = std::mem::take(&mut self.ui_drop_latched);
             let ui_mark_fav = std::mem::take(&mut self.ui_mark_fav_latched);
             let ui_mark_junk = std::mem::take(&mut self.ui_mark_junk_latched);
@@ -1764,7 +1791,15 @@ impl Simulation for PlayWorld {
                                 frame_world_audio_cues.push(cue);
                             }
                         } else {
-                            if ui_panel_switch {
+                            if ui_panel_dir < 0 {
+                                if self.inventory.focus != InventoryPanelFocus::Equipped {
+                                    self.inventory.switch_panel();
+                                }
+                            } else if ui_panel_dir > 0 {
+                                if self.inventory.focus != InventoryPanelFocus::Backpack {
+                                    self.inventory.switch_panel();
+                                }
+                            } else if ui_panel_switch {
                                 self.inventory.switch_panel();
                             }
                             if ui_nav != 0 {
@@ -2414,6 +2449,9 @@ impl Simulation for PlayWorld {
             &self.ammo_reserves,
             &self.ammo_caps,
         );
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            bridge.set_modal_open((self.vendors.is_open() || self.inventory.is_open()) && self.fly.is_none());
+        }
         let interact_prompt = if vendor_ui.is_some() || inventory_ui.is_some() || self.fly.is_some() {
             None
         } else {
@@ -2826,6 +2864,8 @@ pub struct PlayDrawer {
     pending_active_slot: Option<usize>,
     /// Active interactive vendor shop overlay view, if open (lane I2).
     vendor_ui: Option<VendorOverlayView>,
+    /// Active interactive ECHO inventory & backpack overlay view, if open (lane INV3).
+    inventory_ui: Option<InventoryOverlayView>,
     /// Active interaction prompt banner drawn alongside `UI_HUD` (lane I1).
     interact_prompt: Option<String>,
     /// Horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
@@ -2889,6 +2929,7 @@ impl PlayDrawer {
             pending_loadout_sync: None,
             pending_active_slot: None,
             vendor_ui: None,
+            inventory_ui: None,
             interact_prompt: None,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
             format: None,
@@ -3039,7 +3080,7 @@ impl PlayDrawer {
         let lighting = self.lighting;
         let feel_offset = self.feel_offset;
         let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
-        let (arms, weapons, vfx_renderer, vfx_state, ambient_vfx, pawns, ui, hud, loadout_hud) = (
+        let (arms, weapons, vfx_renderer, vfx_state, ambient_vfx, pawns, ui, hud, loadout_hud, inventory_ui) = (
             &mut self.arms,
             &mut self.weapons,
             &mut self.vfx_renderer,
@@ -3049,6 +3090,7 @@ impl PlayDrawer {
             &mut self.ui,
             self.hud.as_ref(),
             self.loadout_hud.as_ref(),
+            self.inventory_ui.as_ref(),
         );
         let has_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_movies);
         let bl2_state = ui
@@ -3056,6 +3098,7 @@ impl PlayDrawer {
             .is_some_and(WindowedUiLayer::has_bl2_hud)
             .then(|| Bl2HudState::from_play_snapshots(hud, loadout_hud));
         let mut bl2_hud_ready = false;
+        let mut bl2_inv_ready = false;
         let has_vfx = vfx_renderer.is_some()
             && (!vfx_state.is_empty() || ambient_vfx.is_some_and(|a| !a.is_empty()));
         let mut rgba = match self.format {
@@ -3080,7 +3123,7 @@ impl PlayDrawer {
                         pawns,
                     )?;
                     if let Some(ui_layer) = ui.as_mut()
-                        && let Some(ui_snap) = ui_layer.encode_with_bl2_hud(
+                        && let Some(ui_snap) = ui_layer.encode_with_bl2_ui(
                             device,
                             encoder,
                             target,
@@ -3088,39 +3131,48 @@ impl PlayDrawer {
                             0.0,
                             hud,
                             bl2_state.as_ref(),
+                            inventory_ui,
                         )?
                     {
                         bl2_hud_ready = !ui_snap.movies.is_empty()
                             && ui_snap.backend_wgpu
                             && ui_layer.is_bl2_hud_ready();
+                        bl2_inv_ready = !ui_snap.movies.is_empty()
+                            && ui_snap.backend_wgpu
+                            && ui_layer.is_bl2_inventory_ready();
                     }
                     Ok(())
                 })?
             }
             _ => renderer.capture(device, queue, size, &vp, view.eye)?,
         };
-        // The capture draws the scene (with pawns, VFX, arms, 3D weapon, and Ruffle UI): the fallback overlay paints
-        // only when BL2's real Scaleform HUD is not active, while the `[E]` prompt banner overlays cleanly alongside it.
-        let mut rects = crate::overlay::rects_first_person_gated(
-            size.0,
-            size.1,
-            self.shot.as_ref(),
-            self.hud.as_ref(),
-            self.loadout_hud.as_ref(),
-            has_3d_viewmodel,
-            !has_ui,
-            !bl2_hud_ready,
-            &vp,
-        );
-        if let Some(vendor_view) = self.vendor_ui.as_ref() {
-            rects.extend(crate::overlay::rects_vendor_overlay(size.0, size.1, vendor_view));
-        } else if let Some(prompt) = self.interact_prompt.as_deref() {
-            let shown_by_scaleform =
-                bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
-            if !shown_by_scaleform {
-                rects.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
+        // The capture draws the scene (with pawns, VFX, arms, 3D weapon, and Ruffle UI): when Inventory is open,
+        // paint the ECHO Inventory overlay (layered over native StatusMenu if ready, or standalone otherwise).
+        let rects = if let Some(inv_view) = self.inventory_ui.as_ref() {
+            crate::overlay::rects_inventory_overlay(size.0, size.1, inv_view, bl2_inv_ready)
+        } else {
+            let mut r = crate::overlay::rects_first_person_gated(
+                size.0,
+                size.1,
+                self.shot.as_ref(),
+                self.hud.as_ref(),
+                self.loadout_hud.as_ref(),
+                has_3d_viewmodel,
+                !has_ui,
+                !bl2_hud_ready,
+                &vp,
+            );
+            if let Some(vendor_view) = self.vendor_ui.as_ref() {
+                r.extend(crate::overlay::rects_vendor_overlay(size.0, size.1, vendor_view));
+            } else if let Some(prompt) = self.interact_prompt.as_deref() {
+                let shown_by_scaleform =
+                    bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
+                if !shown_by_scaleform {
+                    r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
+                }
             }
-        }
+            r
+        };
         if !rects.is_empty() {
             crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
         }
@@ -3430,6 +3482,7 @@ impl Drawer for PlayDrawer {
             }
         }
         self.vendor_ui = snapshot.vendor_ui.clone();
+        self.inventory_ui = snapshot.inventory_ui.clone();
         self.interact_prompt = snapshot.interact_prompt.clone();
         self.hud = snapshot.hud.clone();
         self.finished = snapshot.finished;
@@ -3497,11 +3550,12 @@ impl Drawer for PlayDrawer {
         )?;
         let mut ui_rendered = false;
         let mut bl2_hud_ready = false;
+        let mut bl2_inv_ready = false;
         if let Some(ui) = &mut self.ui {
             let bl2_state = ui
                 .has_bl2_hud()
                 .then(|| Bl2HudState::from_play_snapshots(self.hud.as_ref(), self.loadout_hud.as_ref()));
-            if let Some(ui_snap) = ui.encode_with_bl2_hud(
+            if let Some(ui_snap) = ui.encode_with_bl2_ui(
                 device,
                 encoder,
                 target,
@@ -3509,33 +3563,40 @@ impl Drawer for PlayDrawer {
                 dt.as_secs_f32(),
                 self.hud.as_ref(),
                 bl2_state.as_ref(),
+                self.inventory_ui.as_ref(),
             )? {
                 ui_rendered = !ui_snap.movies.is_empty() && ui_snap.backend_wgpu;
                 bl2_hud_ready = ui_rendered && ui.is_bl2_hud_ready();
+                bl2_inv_ready = ui_rendered && ui.is_bl2_inventory_ready();
                 self.report.borrow_mut().ui = Some(ui_snap);
             }
         }
         if let Some(overlay) = &self.overlay {
-            let mut rects = crate::overlay::rects_first_person_gated(
-                size.0,
-                size.1,
-                self.shot.as_ref(),
-                self.hud.as_ref(),
-                self.loadout_hud.as_ref(),
-                has_3d_viewmodel,
-                !ui_rendered,
-                !bl2_hud_ready,
-                &vp,
-            );
-            if let Some(vendor_view) = self.vendor_ui.as_ref() {
-                rects.extend(crate::overlay::rects_vendor_overlay(size.0, size.1, vendor_view));
-            } else if let Some(prompt) = self.interact_prompt.as_deref() {
-                let shown_by_scaleform =
-                    bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
-                if !shown_by_scaleform {
-                    rects.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
+            let rects = if let Some(inv_view) = self.inventory_ui.as_ref() {
+                crate::overlay::rects_inventory_overlay(size.0, size.1, inv_view, bl2_inv_ready)
+            } else {
+                let mut r = crate::overlay::rects_first_person_gated(
+                    size.0,
+                    size.1,
+                    self.shot.as_ref(),
+                    self.hud.as_ref(),
+                    self.loadout_hud.as_ref(),
+                    has_3d_viewmodel,
+                    !ui_rendered,
+                    !bl2_hud_ready,
+                    &vp,
+                );
+                if let Some(vendor_view) = self.vendor_ui.as_ref() {
+                    r.extend(crate::overlay::rects_vendor_overlay(size.0, size.1, vendor_view));
+                } else if let Some(prompt) = self.interact_prompt.as_deref() {
+                    let shown_by_scaleform =
+                        bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
+                    if !shown_by_scaleform {
+                        r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
+                    }
                 }
-            }
+                r
+            };
             if !rects.is_empty() {
                 overlay.encode(queue, encoder, target, size, &rects);
             }

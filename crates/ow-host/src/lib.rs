@@ -20,6 +20,7 @@ pub mod ui;
 pub mod terrain_draw;
 pub mod vfx;
 pub mod hud_movie;
+pub mod inventory_movie;
 
 use std::fmt;
 use std::path::{Path, PathBuf};

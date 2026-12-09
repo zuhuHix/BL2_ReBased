@@ -936,3 +936,91 @@ fn input_collector_maps_all_inventory_keybinds_via_action_bridge() {
     assert!(a.ui_mark_fav);
     assert!(a.ui_mark_junk);
 }
+
+#[test]
+fn inventory_open_releases_cursor_grab_and_close_restores_smooth_play() {
+    use winit::keyboard::KeyCode;
+
+    let bridge = ActionBridge::default();
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_action_bridge(bridge.clone())
+        .with_loadout(phaselock_test_loadout())
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()));
+
+    // Normal play: cursor is grabbed.
+    assert!(input.wants_grab());
+    assert!(!input.wants_cursor_released());
+
+    // Open inventory with KeyI -> PlayWorld publishes inventory_ui and releases cursor grab.
+    input.key(KeyCode::KeyI, true, false, false);
+    let play_in = input.take();
+    let snap = sim.step(&[HostCommand::Play(play_in)], FRAME_60).unwrap();
+    assert!(snap.inventory_ui.is_some());
+    assert!(input.wants_cursor_released());
+    assert!(!input.wants_grab(), "open inventory must release cursor grab");
+
+    // Right-click while inventory is open must not engage camera drag-look.
+    input.set_look(false);
+    input.right_button(true);
+    assert!(!input.is_drag_looking());
+
+    // Press Escape to close inventory -> cursor grab smoothly restores for normal play!
+    input.key(KeyCode::Escape, true, false, false);
+    let play_in2 = input.take();
+    let snap2 = sim.step(&[HostCommand::Play(play_in2)], FRAME_60).unwrap();
+    assert!(snap2.inventory_ui.is_none());
+    assert!(!input.wants_cursor_released());
+    assert!(input.wants_grab(), "closing inventory via Escape must restore normal play cursor grab");
+}
+
+#[test]
+fn play_script_inventory_directives_drive_inventory_and_compare_deterministically() {
+    use crate::inventory::{InventoryPanelFocus, InventorySortMode};
+    use crate::play::script::parse_play_script;
+
+    let text = "\
+        inventory 0.05 open\n\
+        inv_down 0.05 move down\n\
+        inv_up 0.05 move up\n\
+        inv_right 0.05 enter backpack\n\
+        inv_sort 0.05 cycle sort\n\
+        inv_compare 0.05 toggle compare\n\
+        inv_left 0.05 back to equipped\n\
+        inv_equip 0.05 confirm action\n";
+    let parsed = parse_play_script(text).expect("inventory script directives must parse");
+    assert_eq!(parsed.segments.len(), 8);
+    assert!(parsed.actions[0].inventory_toggle);
+    assert_eq!(parsed.actions[1].inv_nav, 1);
+    assert_eq!(parsed.actions[2].inv_nav, -1);
+    assert_eq!(parsed.actions[3].inv_panel_dir, 1);
+    assert_eq!(parsed.actions[4].inv_sort, 1);
+    assert!(parsed.actions[5].inv_compare);
+    assert_eq!(parsed.actions[6].inv_panel_dir, -1);
+    assert!(parsed.actions[7].inv_equip);
+
+    // Run a short scripted sequence that opens Inventory, switches to Backpack, sorts, and enables Compare.
+    let compare_script = parse_play_script(
+        "inventory 0.05\ninv_right 0.05\ninv_sort 0.05\ninv_compare 0.05\n",
+    )
+    .unwrap();
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_loadout(phaselock_test_loadout())
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()))
+        .with_play_script(compare_script);
+
+    let mut last = sim.step(&[], FRAME_60).unwrap();
+    for _ in 0..30 {
+        if last.finished {
+            break;
+        }
+        last = sim.step(&[], FRAME_60).unwrap();
+    }
+    assert!(last.finished);
+    let inv_ui = last.inventory_ui.as_ref().expect("scripted inventory must stay open");
+    assert_eq!(inv_ui.focus, InventoryPanelFocus::Backpack);
+    assert_eq!(inv_ui.sort_mode, InventorySortMode::Types);
+    assert!(inv_ui.compare_active);
+}
