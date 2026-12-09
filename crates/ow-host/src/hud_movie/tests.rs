@@ -645,6 +645,98 @@ fn from_play_snapshots_supplies_maya_level_8_fallback_and_prefers_live_world() {
 }
 
 #[test]
+fn phaselock_miss_fizzle_drives_scaleform_cooldown_red_veil_frames_then_snaps_to_ready_100() {
+    use crate::loadout::{PHASELOCK_RELEASE_BUFFER_SECONDS, PhaselockCastResult, PhaselockPlayState};
+    use crate::sim::HudSnapshot;
+
+    let mut player = RuffleMoviePlayer::new_headless();
+    let handle = player
+        .load(&MovieDescriptor::new(
+            "SynthPkg.MockHudPhaselockFizzle",
+            build_synthetic_mock_hud_swf(),
+        ))
+        .unwrap();
+    let mut driver = Bl2HudDriver::new(handle);
+
+    let mut pl = PhaselockPlayState::new();
+    let push_pl = |driver: &mut Bl2HudDriver, player: &mut RuffleMoviePlayer, pl: &PhaselockPlayState| {
+        let mut hud = HudSnapshot::default();
+        hud.phaselock = Some(pl.to_hud_state());
+        let state = Bl2HudState::from_play_snapshots(Some(&hud), None);
+        let _ = player.advance(handle, 1.0 / 30.0).unwrap();
+        let _ = driver.sync_after_advance(player, &state, 1.0 / 30.0).unwrap();
+        state
+    };
+
+    // 1. Ready before cast -> cooldown icon frame 100 (green READY), activeAbility "none".
+    let s_ready = push_pl(&mut driver, &mut player, &pl);
+    assert_eq!(s_ready.skill_active_remaining, None);
+    assert_eq!(s_ready.skill_cooldown_remaining, 0.0);
+    assert_eq!(
+        player.get_variable(handle, "p1.character.cooldown.frame").unwrap(),
+        AsValue::Number(100.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.activeAbility.frame").unwrap(),
+        AsValue::String("none".to_string())
+    );
+
+    // 2. Miss (`FizzleOut`) at t = 0.0 s -> pool = 13.0/13.0 -> frame 2, emblem stays "none".
+    assert_eq!(pl.try_cast([0.0, 0.0, 70.0], [1.0, 0.0, 0.0], None, &[]), PhaselockCastResult::NoTarget);
+    let s_t0 = push_pl(&mut driver, &mut player, &pl);
+    assert_eq!(s_t0.skill_active_remaining, None);
+    assert!((s_t0.skill_cooldown_remaining - 1.0).abs() < 1e-4);
+    assert_eq!(
+        player.get_variable(handle, "p1.character.cooldown.frame").unwrap(),
+        AsValue::Number(2.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.activeAbility.frame").unwrap(),
+        AsValue::String("none".to_string())
+    );
+
+    // 3. Mid-fizzle t = 0.5 s -> pool = 12.5/13.0 -> red veil frame 5 (inside 2..=9), emblem stays "none".
+    pl.step(0.5);
+    let s_mid = push_pl(&mut driver, &mut player, &pl);
+    assert_eq!(s_mid.skill_active_remaining, None);
+    assert!((s_mid.skill_cooldown_remaining - (12.5 / 13.0)).abs() < 1e-4);
+    assert_eq!(
+        player.get_variable(handle, "p1.character.cooldown.frame").unwrap(),
+        AsValue::Number(5.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.activeAbility.frame").unwrap(),
+        AsValue::String("none".to_string())
+    );
+
+    // 4. Late-fizzle t = 0.99 s -> pool = 12.01/13.0 -> red veil frame 9 (inside 2..=9), emblem stays "none".
+    pl.step(0.49);
+    let _s_late = push_pl(&mut driver, &mut player, &pl);
+    assert_eq!(
+        player.get_variable(handle, "p1.character.cooldown.frame").unwrap(),
+        AsValue::Number(9.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.activeAbility.frame").unwrap(),
+        AsValue::String("none".to_string())
+    );
+
+    // 5. EndSkill at t >= 1.0 s (`ReleaseBufferTime`) -> snaps immediately to frame 100 (green READY)!
+    pl.step(PHASELOCK_RELEASE_BUFFER_SECONDS - 0.99);
+    let s_end = push_pl(&mut driver, &mut player, &pl);
+    assert_eq!(s_end.skill_active_remaining, None);
+    assert_eq!(s_end.skill_cooldown_remaining, 0.0);
+    assert_eq!(
+        player.get_variable(handle, "p1.character.cooldown.frame").unwrap(),
+        AsValue::Number(100.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.activeAbility.frame").unwrap(),
+        AsValue::String("none".to_string())
+    );
+}
+
+#[test]
 fn driver_sync_after_advance_applies_3d_turn_after_time_threshold() {
     let mut player = RuffleMoviePlayer::new_headless();
     let handle = player

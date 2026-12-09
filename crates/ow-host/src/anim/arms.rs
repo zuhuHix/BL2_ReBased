@@ -5,7 +5,8 @@
 //!
 //! **What is posed.** The hands tree (`GD_PlayerShared.Character.AnimTree_PlayerHands`) with no input set for the
 //! idle path, as H7's installed report drives it, with the same AnimSets (the hands component's three and the
-//! pistol's). One-shot action triggers ([`ArmsAction`]: `Idle`, `Fire`, `Reload`, `PhaselockCast`) drive slot and
+//! pistol's). One-shot action triggers ([`ArmsAction`]: `Idle`, `Fire`, `Reload`, `Equip`, `PhaselockCast`,
+//! `PhaselockMiss`) drive slot and
 //! special-move nodes on the same deterministic clock ([`Arms::trigger_action`]), automatically returning to
 //! [`ArmsAction::Idle`] when the clip ends; absent slots or clips are refused with a typed `NotYet`
 //! ([`ArmsActionError`]) and never fabricated (**UNVERIFIED** host mapping: which node and blend times the game uses
@@ -82,6 +83,7 @@ pub enum ArmsAction {
     Reload,
     Equip,
     PhaselockCast,
+    PhaselockMiss,
 }
 
 impl ArmsAction {
@@ -92,6 +94,7 @@ impl ArmsAction {
             ArmsAction::Reload => "reload",
             ArmsAction::Equip => "equip",
             ArmsAction::PhaselockCast => "phaselock_cast",
+            ArmsAction::PhaselockMiss => "phaselock_miss",
         }
     }
 }
@@ -184,12 +187,16 @@ impl ActionBinding {
 ///   `OnBlendOut` (same stand-in clip and blends as `anim::tree::report`).
 /// - `PhaselockCast`: `SlotTarget::Named("WeaponAction")`, candidate clip `["Phase_Lock_Lift"]`, blends 0.1 / 0.1 s,
 ///   `OnAnimEnd` (clip name from `NATIVE_PHASELOCK_PRESENTATION.md` section 3; node choice UNVERIFIED).
+/// - `PhaselockMiss`: `SlotTarget::Named("WeaponAction")`, candidate clip `["Phase_Lock_Fail"]`, blends 0.1 / 0.1 s,
+///   `OnAnimEnd` (clip name from `NATIVE_PHASELOCK_PRESENTATION.md` section 3 & `PHASELOCK_STOCK_DATA.md` line 265;
+///   node choice UNVERIFIED).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArmsActionMap {
     pub fire: ActionBinding,
     pub reload: ActionBinding,
     pub equip: ActionBinding,
     pub phaselock_cast: ActionBinding,
+    pub phaselock_miss: ActionBinding,
 }
 
 impl Default for ArmsActionMap {
@@ -220,6 +227,13 @@ impl Default for ArmsActionMap {
                 0.1,
             )
             .with_ending(Ending::OnAnimEnd),
+            phaselock_miss: ActionBinding::once(
+                SlotTarget::Named("WeaponAction".into()),
+                ["Phase_Lock_Fail"],
+                0.1,
+                0.1,
+            )
+            .with_ending(Ending::OnAnimEnd),
         }
     }
 }
@@ -233,6 +247,7 @@ impl ArmsActionMap {
             ArmsAction::Reload => Some(&self.reload),
             ArmsAction::Equip => Some(&self.equip),
             ArmsAction::PhaselockCast => Some(&self.phaselock_cast),
+            ArmsAction::PhaselockMiss => Some(&self.phaselock_miss),
         }
     }
 }
@@ -359,6 +374,7 @@ pub struct NativeHandsClips {
     pub by_family: DetMap<WeaponFamily, NativeWeaponClips>,
     pub unarmed_idle: Option<BoundClip>,
     pub phaselock_cast: Option<BoundClip>,
+    pub phaselock_miss: Option<BoundClip>,
     pub anim_set_count: usize,
     pub sequence_count: usize,
 }
@@ -838,6 +854,25 @@ impl Arms {
                         });
                     }
                 },
+                ArmsAction::PhaselockMiss => match native.phaselock_miss.as_ref() {
+                    Some(c) => (
+                        c.name.clone(),
+                        clip_duration_secs(c),
+                        0.1,
+                        0.1,
+                        "native_phaselock_miss",
+                    ),
+                    None => {
+                        return Err(ArmsActionError::MissingClip {
+                            action,
+                            candidates: vec!["Phase_Lock_Fail".into()],
+                            not_yet: NotYet::not_read(
+                                "UNVERIFIED native Phase_Lock_Fail clip absent",
+                                ACTION_RECORD,
+                            ),
+                        });
+                    }
+                },
             };
             if !(duration.is_finite() && duration > 0.0) {
                 return Err(ArmsActionError::BadBinding {
@@ -863,6 +898,7 @@ impl Arms {
                 ArmsAction::Reload => 1.25,
                 ArmsAction::Equip => 0.35,
                 ArmsAction::PhaselockCast => 0.55,
+                ArmsAction::PhaselockMiss => 0.533,
             };
             self.active_slot = (action != ArmsAction::Idle).then(|| "procedural".to_string());
             self.active_clip = (action != ArmsAction::Idle).then(|| action.label().to_string());
@@ -1120,6 +1156,28 @@ impl Arms {
                         self.native_blend_out,
                     );
                     match native.phaselock_cast.as_ref() {
+                        Some(clip) if w > 1e-6 => {
+                            let act = self
+                                .skeleton
+                                .sample(clip, self.native_action_elapsed, Wrap::Clamp)
+                                .map_err(|e| e.to_string())?
+                                .locals;
+                            base.iter()
+                                .zip(act)
+                                .map(|(&b, a)| blend_local(b, a, w))
+                                .collect()
+                        }
+                        _ => base,
+                    }
+                }
+                ArmsAction::PhaselockMiss => {
+                    let w = oneshot_envelope(
+                        self.native_action_elapsed,
+                        self.native_action_duration,
+                        self.native_blend_in,
+                        self.native_blend_out,
+                    );
+                    match native.phaselock_miss.as_ref() {
                         Some(clip) if w > 1e-6 => {
                             let act = self
                                 .skeleton

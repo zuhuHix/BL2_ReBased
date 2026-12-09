@@ -1748,10 +1748,15 @@ impl Simulation for PlayWorld {
                 self.sync_active_slot_ammo(hud.ammo_in_clip, hud.ammo_total);
                 self.last_pawn_snapshots = Some(reply.pawn_snapshots);
                 let vm_lifted = hud.phaselock.as_ref().is_some_and(|p| p.lifted);
+                let vm_busy = vm_lifted
+                    || hud.phaselock.as_ref().is_some_and(|p| {
+                        p.on_cooldown && p.state_name.as_deref() != Some("Fizzled")
+                    });
                 if self.loadout.is_some() {
                     self.weapon_feel.set_reload_progress(reply.reload_progress);
+                    self.phaselock_play.step(DEFAULT_STEP_SECONDS);
                     let mut host_pl_cast = false;
-                    if actions.phaselock && self.fly.is_none() {
+                    if actions.phaselock && self.fly.is_none() && !vm_busy {
                         match self.trigger_host_phaselock() {
                             PhaselockCastResult::LockedEnemy { .. } => {
                                 host_pl_cast = true;
@@ -1761,23 +1766,23 @@ impl Simulation for PlayWorld {
                                 }
                             }
                             PhaselockCastResult::NoTarget => {
+                                frame_arms_action = Some(ArmsAction::PhaselockMiss);
                                 frame_world_audio_cues.push(WorldAudioCue::PhaselockMiss);
                                 if self.echo {
-                                    println!("phaselock: NO TARGET (requires hostile enemy)");
+                                    println!("phaselock: fizzled (no hostile target)");
                                 }
                             }
-                            PhaselockCastResult::WhiffLockout { .. }
+                            PhaselockCastResult::Fizzling { .. }
                             | PhaselockCastResult::AlreadyActive
                             | PhaselockCastResult::OnCooldown { .. }
                             | PhaselockCastResult::InvalidInput => {}
                         }
                     }
-                    self.phaselock_play.step(DEFAULT_STEP_SECONDS);
                     self.sync_host_phaselock_lift(vm_lifted);
-                    if hud.phaselock.is_none()
-                        || self.phaselock_play.is_active()
-                        || self.phaselock_play.is_on_cooldown()
-                        || self.phaselock_play.is_showing_no_target()
+                    if !vm_busy
+                        && (hud.phaselock.is_none()
+                            || self.phaselock_play.is_active()
+                            || self.phaselock_play.is_on_cooldown())
                     {
                         hud.phaselock = Some(self.phaselock_play.to_hud_state());
                     }
@@ -1892,6 +1897,7 @@ impl Simulation for PlayWorld {
                         }
                     });
                     self.weapon_feel.set_reload_progress(rel);
+                    self.phaselock_play.step(DEFAULT_STEP_SECONDS);
                     if actions.phaselock && self.fly.is_none() {
                         match self.trigger_host_phaselock() {
                             PhaselockCastResult::LockedEnemy { .. } => {
@@ -1903,18 +1909,18 @@ impl Simulation for PlayWorld {
                                 }
                             }
                             PhaselockCastResult::NoTarget => {
+                                frame_arms_action = Some(ArmsAction::PhaselockMiss);
                                 frame_world_audio_cues.push(WorldAudioCue::PhaselockMiss);
                                 if self.echo {
-                                    println!("phaselock: NO TARGET (requires hostile enemy)");
+                                    println!("phaselock: fizzled (no hostile target)");
                                 }
                             }
-                            PhaselockCastResult::WhiffLockout { .. }
+                            PhaselockCastResult::Fizzling { .. }
                             | PhaselockCastResult::AlreadyActive
                             | PhaselockCastResult::OnCooldown { .. }
                             | PhaselockCastResult::InvalidInput => {}
                         }
                     }
-                    self.phaselock_play.step(DEFAULT_STEP_SECONDS);
                     self.sync_host_phaselock_lift(false);
                 }
                 if let Some(ui) = self.headless_ui.as_mut() {
@@ -2145,11 +2151,6 @@ impl Simulation for PlayWorld {
                     None
                 }
             }
-            .or_else(|| {
-                self.phaselock_play
-                    .is_showing_no_target()
-                    .then(|| "[F] Phaselock: NO TARGET".to_string())
-            })
         };
         let loadout_slots_sync = if self.loadout_revision != self.last_emitted_loadout_revision {
             self.last_emitted_loadout_revision = self.loadout_revision;

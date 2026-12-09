@@ -675,10 +675,12 @@ fn synthetic_pawn_snapshot(path: &str, class: &str, role: PawnRole, loc: [f32; 3
 }
 
 #[test]
-fn play_world_phaselock_refuses_empty_air_and_friendly_npcs_with_whiff_lockout_and_miss_cue() {
+fn play_world_phaselock_miss_fizzles_authentically_without_no_target_banner() {
     let facing_x = || Mover::spawn(MovementParams::maya(), [0.0, 0.0, 90.0], Rotator::default());
 
-    // 1. Empty world / thin air: F -> NoTarget, no orb, no 13 s cooldown, WorldAudioCue::PhaselockMiss emitted once.
+    // 1. Empty world / thin air: F -> NoTarget (`FizzleOut`): NO orb, NO "[F] Phaselock: NO TARGET" banner,
+    //    `ArmsAction::PhaselockMiss` (`Phase_Lock_Fail`), `WorldAudioCue::PhaselockMiss` emitted once, and
+    //    cooldown pool starts at 13.0 s draining at 1.0 /s for 1.0 s (`ReleaseBufferTime`) before snapping to 0.0.
     let stats = Rc::new(RefCell::new(PlayStats::default()));
     let mut sim = PlayWorld::new(world(), facing_x(), None, Rc::clone(&stats)).with_loadout(phaselock_test_loadout());
     let snap = sim
@@ -686,26 +688,57 @@ fn play_world_phaselock_refuses_empty_air_and_friendly_npcs_with_whiff_lockout_a
         .unwrap();
     assert!(snap.phaselock_orb.is_none(), "empty world must never spawn a fake mid-air Phaselock orb");
     assert_eq!(stats.borrow().phaselock_casts, 0);
-    assert_ne!(snap.arms_action, Some(ArmsAction::PhaselockCast));
+    assert_eq!(
+        snap.arms_action,
+        Some(ArmsAction::PhaselockMiss),
+        "Phaselock miss must trigger ArmsAction::PhaselockMiss (Phase_Lock_Fail)"
+    );
     assert!(
         snap.world_audio_cues.contains(&WorldAudioCue::PhaselockMiss),
         "empty-world Phaselock miss must emit WorldAudioCue::PhaselockMiss"
     );
+    assert!(
+        snap.interact_prompt.is_none(),
+        "real BL2 never shows a NO TARGET banner on Phaselock miss: got {:?}",
+        snap.interact_prompt
+    );
     let lh = snap.loadout_hud.as_ref().expect("loadout_hud");
-    assert_eq!(lh.phaselock.state_name.as_deref(), Some("NoTarget"));
-    assert!(!lh.phaselock.on_cooldown && lh.phaselock.cooldown_remaining.is_none());
-    assert_eq!(snap.interact_prompt.as_deref(), Some("[F] Phaselock: NO TARGET"));
+    assert_eq!(lh.phaselock.state_name.as_deref(), Some("Fizzled"));
+    assert!(!lh.phaselock.lifted && lh.phaselock.on_cooldown);
+    assert_eq!(lh.phaselock.cooldown_remaining, Some(crate::loadout::PHASELOCK_COOLDOWN_SECONDS));
+    assert_eq!(lh.phaselock.cooldown_max, Some(crate::loadout::PHASELOCK_COOLDOWN_SECONDS));
+    assert!(!lh.phaselock_label.contains("NO TARGET"));
 
-    // Immediate repeat F inside 0.5 s whiff lockout must NOT spam WorldAudioCue::PhaselockMiss.
+    // Immediate repeat F inside the 1.0 s ReleaseBufferTime fizzle window must NOT replay audio/anim or reset pool.
     let spam = sim
         .step(&[HostCommand::PlayActions(PlayActions::new(false, false, true))], FRAME_60)
         .unwrap();
     assert!(
         !spam.world_audio_cues.contains(&WorldAudioCue::PhaselockMiss),
-        "whiff lockout must suppress repeat PhaselockMiss audio spam"
+        "1.0 s ReleaseBufferTime fizzle window must block repeat PhaselockMiss audio"
+    );
+    assert_ne!(spam.arms_action, Some(ArmsAction::PhaselockMiss));
+    assert!(spam.interact_prompt.is_none());
+    let spam_pl = &spam.loadout_hud.as_ref().unwrap().phaselock;
+    assert_eq!(spam_pl.state_name.as_deref(), Some("Fizzled"));
+    assert!(spam_pl.on_cooldown);
+    assert!(
+        spam_pl.cooldown_remaining.is_some_and(|r| r < 13.0 && r > 12.9),
+        "cooldown pool must drain at 1.0 /s during fizzle: got {:?}",
+        spam_pl.cooldown_remaining
     );
 
-    // 2. Friendly NPC directly in crosshair: strictly refused (NoTarget, no orb, no 13 s cooldown).
+    // Step to t >= 1.0 s (59 more ticks = 60 total ticks elapsed) -> pool snaps immediately back to 0.0 (READY)!
+    let mut after_fizzle = spam;
+    for _ in 0..59 {
+        after_fizzle = sim.step(&[], FRAME_60).unwrap();
+    }
+    let ready_lh = after_fizzle.loadout_hud.as_ref().unwrap();
+    assert_eq!(ready_lh.phaselock.state_name.as_deref(), Some("Ready"));
+    assert!(!ready_lh.phaselock.on_cooldown && ready_lh.phaselock.cooldown_remaining.is_none());
+    assert_eq!(ready_lh.phaselock_label, "Phaselock READY");
+
+    // 2. Friendly NPC directly in crosshair: strictly refused (`FizzleOut`, no orb, no banner, snaps ready at 1.0 s).
     let npc = synthetic_pawn_snapshot(
         "Sanctuary_P.TheWorld.PersistentLevel.Marcus_0",
         "WillowGame.WillowPawn",
@@ -720,9 +753,14 @@ fn play_world_phaselock_refuses_empty_air_and_friendly_npcs_with_whiff_lockout_a
         .step(&[HostCommand::PlayActions(PlayActions::new(false, false, true))], FRAME_60)
         .unwrap();
     assert!(snap_npc.phaselock_orb.is_none(), "friendly NPC must never be phaselocked");
+    assert!(snap_npc.interact_prompt.is_none());
     assert_eq!(stats_npc.borrow().phaselock_casts, 0);
+    assert_eq!(snap_npc.arms_action, Some(ArmsAction::PhaselockMiss));
     assert!(snap_npc.world_audio_cues.contains(&WorldAudioCue::PhaselockMiss));
-    assert!(!snap_npc.loadout_hud.as_ref().unwrap().phaselock.on_cooldown);
+    assert_eq!(
+        snap_npc.loadout_hud.as_ref().unwrap().phaselock.state_name.as_deref(),
+        Some("Fizzled")
+    );
 }
 
 #[test]
@@ -788,7 +826,11 @@ fn play_world_phaselock_locks_clear_los_enemy_and_blocks_enemy_behind_solid_wall
         snap_blocked.phaselock_orb.is_none(),
         "hostile enemy behind solid wall must NOT be phaselocked"
     );
+    assert!(snap_blocked.interact_prompt.is_none());
     assert_eq!(stats_blocked.borrow().phaselock_casts, 0);
+    assert_eq!(snap_blocked.arms_action, Some(ArmsAction::PhaselockMiss));
     assert!(snap_blocked.world_audio_cues.contains(&WorldAudioCue::PhaselockMiss));
-    assert!(!snap_blocked.loadout_hud.as_ref().unwrap().phaselock.on_cooldown);
+    let blocked_pl = &snap_blocked.loadout_hud.as_ref().unwrap().phaselock;
+    assert_eq!(blocked_pl.state_name.as_deref(), Some("Fizzled"));
+    assert!(blocked_pl.on_cooldown);
 }

@@ -273,6 +273,7 @@ fn fire_reload_and_phaselock_cast_drive_poses_and_return_to_idle() {
             hold_clip("Fire", 4, 25.0),
             hold_clip("Reload_Jakobs", 6, 40.0),
             hold_clip("Phase_Lock_Lift", 5, 60.0),
+            hold_clip("Phase_Lock_Fail", 5, 52.0),
         ],
     );
     assert_eq!(arms.action(), ArmsAction::Idle);
@@ -322,6 +323,23 @@ fn fire_reload_and_phaselock_cast_drive_poses_and_return_to_idle() {
     assert_eq!(arms.action(), ArmsAction::Idle);
     assert!((after_cast.model[1].translation[0] - 10.0).abs() < 1e-9);
 
+    // PhaselockMiss plays Phase_Lock_Fail on WeaponAction (blends 0.1/0.1 s, OnAnimEnd) and returns to Idle.
+    let miss_binding = arms.action_map().binding(ArmsAction::PhaselockMiss).unwrap();
+    assert_eq!(miss_binding.target, SlotTarget::Named("WeaponAction".into()));
+    assert_eq!(miss_binding.clips, vec!["Phase_Lock_Fail"]);
+    assert!((miss_binding.blend_in - 0.1).abs() < 1e-6);
+    assert!((miss_binding.blend_out - 0.1).abs() < 1e-6);
+    let miss = arms.trigger_action(ArmsAction::PhaselockMiss).unwrap();
+    assert_eq!(miss.action, ArmsAction::PhaselockMiss);
+    assert_eq!(miss.slot.as_deref(), Some("WeaponAction"));
+    assert_eq!(miss.clip.as_deref(), Some("Phase_Lock_Fail"));
+    let mid_miss = arms.advance_steps(4, 0.05).unwrap();
+    assert_eq!(arms.action(), ArmsAction::PhaselockMiss);
+    assert!((mid_miss.model[1].translation[0] - 52.0).abs() < 1e-5);
+    let after_miss = arms.advance_steps(7, 0.05).unwrap();
+    assert_eq!(arms.action(), ArmsAction::Idle);
+    assert!((after_miss.model[1].translation[0] - 10.0).abs() < 1e-9);
+
     // Explicit Idle trigger cancels an active action immediately.
     arms.trigger_action(ArmsAction::Fire).unwrap();
     let _ = arms.advance_steps(2, 0.05).unwrap();
@@ -338,7 +356,12 @@ fn missing_clip_and_missing_slot_refuse_with_not_yet_and_leave_state_unchanged()
 
     // Missing clips: only Idle is loaded.
     let mut arms = synthetic_arms(true, true, vec![hold_clip("Idle", 4, 10.0)]);
-    for action in [ArmsAction::Fire, ArmsAction::Reload, ArmsAction::PhaselockCast] {
+    for action in [
+        ArmsAction::Fire,
+        ArmsAction::Reload,
+        ArmsAction::PhaselockCast,
+        ArmsAction::PhaselockMiss,
+    ] {
         let err = arms.trigger_action(action).unwrap_err();
         assert!(matches!(err, ArmsActionError::MissingClip { action: a, .. } if a == action));
         let ny = err.not_yet().expect("missing clip must carry typed NotYet");
@@ -362,18 +385,23 @@ fn missing_clip_and_missing_slot_refuse_with_not_yet_and_leave_state_unchanged()
     let still_reload = arms_partial.advance_steps(1, 0.05).unwrap();
     assert!((still_reload.model[1].translation[0] - 40.0).abs() < 1e-5);
 
-    // Missing slots: tree without WeaponAction refuses PhaselockCast; slotless tree refuses Fire/Reload.
+    // Missing slots: tree without WeaponAction refuses PhaselockCast/PhaselockMiss; slotless tree refuses Fire/Reload.
     let mut no_special = synthetic_arms(
         true,
         false,
         vec![
             hold_clip("Idle", 4, 10.0),
             hold_clip("Phase_Lock_Lift", 5, 60.0),
+            hold_clip("Phase_Lock_Fail", 5, 52.0),
         ],
     );
     let err = no_special.trigger_action(ArmsAction::PhaselockCast).unwrap_err();
     assert!(matches!(err, ArmsActionError::MissingSlot { action: ArmsAction::PhaselockCast, .. }));
     assert_eq!(err.not_yet().map(|n| n.missing), Some(Missing::NotRead));
+    assert_eq!(no_special.action(), ArmsAction::Idle);
+    let err_miss = no_special.trigger_action(ArmsAction::PhaselockMiss).unwrap_err();
+    assert!(matches!(err_miss, ArmsActionError::MissingSlot { action: ArmsAction::PhaselockMiss, .. }));
+    assert_eq!(err_miss.not_yet().map(|n| n.missing), Some(Missing::NotRead));
     assert_eq!(no_special.action(), ArmsAction::Idle);
 
     let mut no_slots = synthetic_arms(
@@ -415,6 +443,7 @@ fn arms_action_playback_is_deterministic_across_equal_runs() {
                 hold_clip("Fire", 4, 25.0),
                 hold_clip("Reload_Jakobs", 6, 40.0),
                 hold_clip("Phase_Lock_Lift", 5, 60.0),
+                hold_clip("Phase_Lock_Fail", 5, 52.0),
             ],
         ));
         let mut trace = Vec::new();
@@ -423,6 +452,7 @@ fn arms_action_playback_is_deterministic_across_equal_runs() {
             ArmsAction::Fire,
             ArmsAction::Reload,
             ArmsAction::PhaselockCast,
+            ArmsAction::PhaselockMiss,
         ] {
             let active = layer.trigger_action(action).unwrap();
             trace.push((active.action, active.slot, active.clip, 0u32, [0.0; 3], Vec::new()));

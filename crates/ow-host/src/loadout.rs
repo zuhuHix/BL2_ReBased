@@ -27,8 +27,8 @@
 //!   dip, walk bob, and reload tilt with strict finite-float clamping (host stand-in, **UNVERIFIED**).
 //! - **Phaselock play controller (`PhaselockPlayState`)**: host-side `F` Action Skill timer and targeting helper
 //!   (`duration = 5.0 s`, `cooldown = 13.0 s`, `range = 2500.0 uu`, strictly hostile enemy-only targeting using
-//!   BL2's `ow_skills::phaselock` auto-aim magnetism cone with `NoTarget` whiff lockout and no fake mid-air orb;
-//!   host stand-in, **UNVERIFIED**).
+//!   BL2's `ow_skills::phaselock` auto-aim magnetism cone with BL2's `1.0 s` `ReleaseBufferTime` `FizzleOut`
+//!   cooldown-pool drain/snap lifecycle and no fake mid-air orb; host stand-in, **UNVERIFIED**).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -100,12 +100,11 @@ pub const PHASELOCK_LIFT_HEIGHT_UU: f32 = 95.0;
 /// (`docs/verification/NATIVE_PHASELOCK_TARGETING.md` section 3, UNVERIFIED in the running game).
 pub const PHASELOCK_CHEST_AIM_Z_OFFSET_UU: f32 = 32.0;
 
-/// Brief whiff lockout after pressing `F` with no valid hostile target so holding/spamming `F` does not replay
-/// the miss audio every frame, seconds (host stand-in, UNVERIFIED in the running game).
-pub const PHASELOCK_WHIFF_LOCKOUT_SECONDS: f32 = 0.5;
-
-/// Brief HUD `"NO TARGET"` feedback duration after a Phaselock miss, seconds (host stand-in, UNVERIFIED in game).
-pub const PHASELOCK_NO_TARGET_FEEDBACK_SECONDS: f32 = 1.0;
+/// Borderlands 2 `Default__LiftActionSkill.ReleaseBufferTime` (`1.0 s`, live-confirmed at `~1.01 s` in
+/// `docs/verification/ACTION_SKILL_HUD.md` line 49 & `docs/verification/PHASELOCK_STOCK_DATA.md` lines 31, 52–53,
+/// 190): duration of the Phaselock miss (`FizzleOut`) window during which re-casting is blocked and the cooldown pool
+/// drains from `13.0 s` at `1.0 /s` before `EndSkill` snaps it immediately back to `0.0`.
+pub const PHASELOCK_RELEASE_BUFFER_SECONDS: f32 = 1.0;
 
 /// Borderlands 2 `GD_Autoaim.Default` auto-aim magnetism parameters (`docs/verification/NATIVE_PHASELOCK_TARGETING.md`
 /// section 2, UNVERIFIED in the running game).
@@ -1973,15 +1972,17 @@ impl PhaselockTargetCandidate {
 pub enum PhaselockCastResult {
     /// Locked onto hostile enemy `targets[target_index]` and suspended the glowing orb at `orb_position`.
     LockedEnemy { target_index: usize, orb_position: [f32; 3] },
-    /// No valid unobstructed hostile enemy was in range and within the targeting cone: no orb spawned,
-    /// no 13.0 s cooldown triggered, brief whiff lockout and `"NO TARGET"` HUD feedback armed.
+    /// No valid unobstructed hostile enemy was in range and within the targeting cone: enters BL2's `FizzleOut`
+    /// (`ReleaseBufferTime = 1.0 s`) with no orb spawned, cooldown pool draining from `13.0 s` at `1.0 /s`, and
+    /// immediate snap back to `0.0` (ready) at `t >= 1.0 s` (`EndSkill`).
     NoTarget,
     /// Phaselock is already active.
     AlreadyActive,
     /// Phaselock is on cooldown (`remaining` seconds left).
     OnCooldown { remaining: f32 },
-    /// Brief whiff lockout after a recent `NoTarget` press (`remaining` seconds left); suppresses audio spam.
-    WhiffLockout { remaining: f32 },
+    /// Phaselock is currently in its `1.0 s` `ReleaseBufferTime` fizzle window (`remaining` seconds left);
+    /// re-casting is blocked until `EndSkill` snaps the cooldown pool back to `0.0`.
+    Fizzling { remaining: f32 },
     /// Non-finite eye, view basis, FOV, or zero/non-finite forward direction was refused.
     InvalidInput,
 }
@@ -1990,9 +1991,11 @@ pub enum PhaselockCastResult {
 ///
 /// Targets strictly hostile, alive, unobstructed enemies within range and Borderlands 2's logarithmic screen-space
 /// magnetism cone (`ow_skills::phaselock`, `docs/verification/NATIVE_PHASELOCK_TARGETING.md` sections 2-3). When no
-/// valid hostile enemy is targeted, returns [`PhaselockCastResult::NoTarget`] without spawning an orb or triggering
-/// the 13.0 s cooldown; a brief whiff lockout (`0.5 s`) prevents audio spam and arms `"NO TARGET"` HUD feedback
-/// (`1.0 s`). All host stand-in timings remain **UNVERIFIED** in the running game.
+/// valid hostile enemy is targeted, returns [`PhaselockCastResult::NoTarget`] and enters BL2's `FizzleOut`
+/// `ReleaseBufferTime` (`1.0 s`, confirmed live in `docs/verification/ACTION_SKILL_HUD.md` line 49): no orb is
+/// spawned, re-casting is blocked for `1.0 s`, and the cooldown pool starts at `cooldown` (`13.0 s`) and drains at
+/// `1.0 /s` before snapping immediately back to `0.0` at `t >= 1.0 s` (`EndSkill`). Host controller timings outside
+/// the live-confirmed `ReleaseBufferTime` remain **UNVERIFIED** in the running game.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PhaselockPlayState {
@@ -2001,8 +2004,7 @@ pub struct PhaselockPlayState {
     pub range: f32,
     pub active_remaining: f32,
     pub cooldown_remaining: f32,
-    pub whiff_lockout_remaining: f32,
-    pub no_target_feedback_remaining: f32,
+    pub fizzle_remaining: f32,
     pub orb_position: Option<[f32; 3]>,
     pub locked_target_index: Option<usize>,
 }
@@ -2075,8 +2077,7 @@ impl PhaselockPlayState {
             range: PHASELOCK_RANGE_UU,
             active_remaining: 0.0,
             cooldown_remaining: 0.0,
-            whiff_lockout_remaining: 0.0,
-            no_target_feedback_remaining: 0.0,
+            fizzle_remaining: 0.0,
             orb_position: None,
             locked_target_index: None,
         }
@@ -2091,8 +2092,7 @@ impl PhaselockPlayState {
             range: if range.is_finite() && range > 0.0 { range } else { PHASELOCK_RANGE_UU },
             active_remaining: 0.0,
             cooldown_remaining: 0.0,
-            whiff_lockout_remaining: 0.0,
-            no_target_feedback_remaining: 0.0,
+            fizzle_remaining: 0.0,
             orb_position: None,
             locked_target_index: None,
         }
@@ -2107,26 +2107,22 @@ impl PhaselockPlayState {
     }
 
     pub fn is_ready(&self) -> bool {
-        !self.is_active() && self.cooldown_remaining <= 0.0
+        !self.is_active() && !self.is_fizzling() && self.cooldown_remaining <= 0.0
     }
 
-    /// True while the brief whiff lockout after a `NoTarget` press is active.
-    pub fn is_whiff_locked(&self) -> bool {
-        self.whiff_lockout_remaining > 0.0
-    }
-
-    /// True while the brief `"NO TARGET"` HUD feedback banner/state should be shown.
-    pub fn is_showing_no_target(&self) -> bool {
-        !self.is_active() && !self.is_on_cooldown() && self.no_target_feedback_remaining > 0.0
+    /// True while BL2's `1.0 s` `ReleaseBufferTime` fizzle window (`FizzleOut`) is active after a miss.
+    pub fn is_fizzling(&self) -> bool {
+        !self.is_active() && self.fizzle_remaining > 0.0
     }
 
     /// Attempts to cast Phaselock along `(eye, forward)` using an orthonormal zero-roll basis and the interactive
     /// default vertical FOV (`vertical_fov_deg_for(PLAY_DEFAULT_FOV_DEG)`):
-    /// 1. Refuses non-finite inputs, active Phaselock, active cooldown, or active whiff lockout.
+    /// 1. Refuses non-finite inputs, active Phaselock, active fizzle (`ReleaseBufferTime`), or active cooldown.
     /// 2. Locks onto the highest-scoring alive, hostile, unobstructed enemy within `range` and BL2's logarithmic
     ///    auto-aim magnetism cone (`ow_skills::phaselock::pick_target`).
-    /// 3. When no valid hostile enemy is found, returns [`PhaselockCastResult::NoTarget`] without spawning an orb
-    ///    or triggering the 13.0 s cooldown, arming only the brief whiff lockout and `"NO TARGET"` HUD feedback.
+    /// 3. When no valid hostile enemy is found, returns [`PhaselockCastResult::NoTarget`] and enters BL2's `1.0 s`
+    ///    `FizzleOut` window (no orb, cooldown pool starts at `cooldown` and drains at `1.0 /s` before snapping back
+    ///    to `0.0` at `t >= 1.0 s`).
     pub fn try_cast(
         &mut self,
         eye: [f32; 3],
@@ -2172,11 +2168,11 @@ impl PhaselockPlayState {
         if self.is_active() {
             return PhaselockCastResult::AlreadyActive;
         }
+        if self.fizzle_remaining > 0.0 {
+            return PhaselockCastResult::Fizzling { remaining: self.fizzle_remaining };
+        }
         if self.cooldown_remaining > 0.0 {
             return PhaselockCastResult::OnCooldown { remaining: self.cooldown_remaining };
-        }
-        if self.whiff_lockout_remaining > 0.0 {
-            return PhaselockCastResult::WhiffLockout { remaining: self.whiff_lockout_remaining };
         }
 
         let range = f64::from(self.range);
@@ -2239,33 +2235,27 @@ impl PhaselockPlayState {
             let orb_position = [pos[0], pos[1], pos[2] + PHASELOCK_LIFT_HEIGHT_UU];
             self.active_remaining = self.duration;
             self.cooldown_remaining = 0.0;
-            self.whiff_lockout_remaining = 0.0;
-            self.no_target_feedback_remaining = 0.0;
+            self.fizzle_remaining = 0.0;
             self.orb_position = Some(orb_position);
             self.locked_target_index = Some(target_index);
             return PhaselockCastResult::LockedEnemy { target_index, orb_position };
         }
 
-        // No valid unobstructed hostile enemy in view: no fake orb, no 13.0 s cooldown.
+        // No valid unobstructed hostile enemy in view: authentic BL2 `FizzleOut` (`ReleaseBufferTime = 1.0 s`).
+        // No orb spawned; cooldown pool starts at full `cooldown` (13.0 s), drains at 1.0 /s for 1.0 s, then snaps
+        // immediately back to 0.0 (`EndSkill`).
         self.active_remaining = 0.0;
-        self.cooldown_remaining = 0.0;
         self.orb_position = None;
         self.locked_target_index = None;
-        self.whiff_lockout_remaining = PHASELOCK_WHIFF_LOCKOUT_SECONDS;
-        self.no_target_feedback_remaining = PHASELOCK_NO_TARGET_FEEDBACK_SECONDS;
+        self.fizzle_remaining = PHASELOCK_RELEASE_BUFFER_SECONDS;
+        self.cooldown_remaining = self.cooldown;
         PhaselockCastResult::NoTarget
     }
 
-    /// Advances active Phaselock duration, cooldown, whiff lockout, and `"NO TARGET"` HUD feedback timers by `dt` s.
+    /// Advances active Phaselock duration, `FizzleOut` (`ReleaseBufferTime`), and cooldown timers by `dt` s.
     pub fn step(&mut self, dt: f32) {
         if !(dt.is_finite() && dt > 0.0) {
             return;
-        }
-        if self.whiff_lockout_remaining > 0.0 {
-            self.whiff_lockout_remaining = (self.whiff_lockout_remaining - dt).max(0.0);
-        }
-        if self.no_target_feedback_remaining > 0.0 {
-            self.no_target_feedback_remaining = (self.no_target_feedback_remaining - dt).max(0.0);
         }
         if self.active_remaining > 0.0 {
             self.active_remaining -= dt;
@@ -2275,6 +2265,14 @@ impl PhaselockPlayState {
                 self.orb_position = None;
                 self.locked_target_index = None;
                 self.cooldown_remaining = (self.cooldown - overflow).max(0.0);
+            }
+        } else if self.fizzle_remaining > 0.0 {
+            self.fizzle_remaining -= dt;
+            if self.fizzle_remaining <= 1e-5 {
+                self.fizzle_remaining = 0.0;
+                self.cooldown_remaining = 0.0;
+            } else {
+                self.cooldown_remaining = (self.cooldown_remaining - dt).max(0.0);
             }
         } else if self.cooldown_remaining > 0.0 {
             self.cooldown_remaining = (self.cooldown_remaining - dt).max(0.0);
@@ -2287,21 +2285,18 @@ impl PhaselockPlayState {
             self.active_remaining = 0.0;
             self.orb_position = None;
             self.locked_target_index = None;
-            self.whiff_lockout_remaining = 0.0;
-            self.no_target_feedback_remaining = 0.0;
+            self.fizzle_remaining = 0.0;
             self.cooldown_remaining = self.cooldown;
         }
     }
 
-    /// Compact HUD label for Phaselock state (`"Phaselock READY"`, `"Phaselock ACTIVE (4.2s)"`,
-    /// `"Phaselock CD (9.5s)"`, or `"Phaselock NO TARGET"`).
+    /// Compact HUD label for fallback non-Scaleform overlay (`"Phaselock READY"`, `"Phaselock ACTIVE (4.2s)"`,
+    /// or `"Phaselock CD (12.5s)"` — never `"NO TARGET"`).
     pub fn hud_label(&self) -> String {
         if self.is_active() {
             format!("Phaselock ACTIVE ({}s)", fmt_f(f64::from(self.active_remaining), 1))
         } else if self.cooldown_remaining > 0.0 {
             format!("Phaselock CD ({}s)", fmt_f(f64::from(self.cooldown_remaining), 1))
-        } else if self.no_target_feedback_remaining > 0.0 {
-            "Phaselock NO TARGET".to_string()
         } else {
             "Phaselock READY".to_string()
         }
@@ -2315,10 +2310,10 @@ impl PhaselockPlayState {
             .map(|idx| format!("target#{idx}"));
         hud.state_name = Some(if self.is_active() {
             "Active".to_string()
+        } else if self.is_fizzling() {
+            "Fizzled".to_string()
         } else if self.is_on_cooldown() {
             "Cooldown".to_string()
-        } else if self.no_target_feedback_remaining > 0.0 {
-            "NoTarget".to_string()
         } else {
             "Ready".to_string()
         });

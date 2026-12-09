@@ -259,10 +259,11 @@ fn native_hands_clips_play_switch_and_mask_phaselock_cleanly() {
     let mut native_clips = NativeHandsClips {
         by_family: DetMap::new(),
         unarmed_idle: None,
-        // Phase_Lock_Lift puts R_Hand low (-99) and raises L_Hand (+25): left-arm mask must keep R_Hand at Pistol Idle (42)!
+        // Phase_Lock_Lift puts R_Hand low (-99) and raises L_Hand (+25); Phase_Lock_Fail raises L_Hand (+15).
         phaselock_cast: Some(make_clip("Phase_Lock_Lift", 12, -99.0, 25.0)),
+        phaselock_miss: Some(make_clip("Phase_Lock_Fail", 10, -80.0, 15.0)),
         anim_set_count: 3,
-        sequence_count: 9,
+        sequence_count: 10,
     };
     native_clips.by_family.insert(
         WeaponFamily::Pistol,
@@ -329,6 +330,24 @@ fn native_hands_clips_play_switch_and_mask_phaselock_cleanly() {
         (p_after_pl.model[rh].translation[0] - 42.0).abs() < 1e-4,
         "right hand must return to Pistol idle after Phase_Lock_Lift: got {}",
         p_after_pl.model[rh].translation[0]
+    );
+
+    // PhaselockMiss plays full-pose Phase_Lock_Fail and returns cleanly to Pistol Idle.
+    let active_miss = arms.trigger_action(ArmsAction::PhaselockMiss).unwrap();
+    assert_eq!(active_miss.clip.as_deref(), Some("Phase_Lock_Fail"));
+    let p_miss = arms.advance_steps(10, 1.0 / 60.0).unwrap();
+    assert!(
+        p_miss.model[lh].translation[2] > 155.0,
+        "left hand must lift during Phase_Lock_Fail: got {:?}",
+        p_miss.model[lh].translation
+    );
+    let _ = arms.advance_steps(30, 1.0 / 60.0).unwrap();
+    assert_eq!(arms.action(), ArmsAction::Idle);
+    let p_after_miss = arms.advance_steps(1, 1.0 / 60.0).unwrap();
+    assert!(
+        (p_after_miss.model[rh].translation[0] - 42.0).abs() < 1e-4,
+        "right hand must return to Pistol idle after Phase_Lock_Fail: got {}",
+        p_after_miss.model[rh].translation[0]
     );
 
     // Switching weapon family to Shotgun triggers Equip and settles into Shotgun Idle (R_Hand x=32).
@@ -515,4 +534,86 @@ fn part_vector_overrides_propagate_emissive_color_and_weapon_ink_strength() {
     );
     assert!(arms_spec.master_gun.is_none());
     assert_eq!(arms_spec.ink_strength, DEFAULT_SKINNED_INK_STRENGTH);
+}
+
+#[test]
+#[ignore = "requires local Borderlands 2 installation"]
+fn real_install_loads_phaselock_fail_clip_in_arms_layer() {
+    use std::path::PathBuf;
+    use ow_assets::anim_seq::load_siren_hands_anim_sets;
+    use ow_assets::skeletal_lods::lod0_to_skeletal_mesh;
+    use ow_package::package::Package;
+
+    let root = std::env::var_os("OPENWILLOW_BL2")
+        .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+    let cooked = ow_core::install::cooked_or_join(&root).expect("cooked dir");
+    let siren_upk = ow_core::install::resolve_or_join(&cooked, SIREN_STREAMING_PACKAGE).expect("siren upk");
+    let pkg = Package::load(&siren_upk).expect("load GD_Siren_Streaming_SF.upk");
+    let hands_idx = (1..=pkg.exports.len())
+        .filter_map(|i| i32::try_from(i).ok())
+        .find(|&exp| {
+            let cls = pkg
+                .object(exp)
+                .ok()
+                .and_then(|e| if e.class != 0 { pkg.path_of(e.class).ok() } else { None })
+                .unwrap_or_default();
+            cls.ends_with("SkeletalMesh")
+                && pkg.path_of(exp).is_ok_and(|p| p.eq_ignore_ascii_case(SIREN_HANDS_PATH))
+        })
+        .expect("Char_Siren.Hands_Siren export");
+    let native = lod0_to_skeletal_mesh(&pkg, hands_idx).expect("decode Hands_Siren");
+    let skeleton = Skeleton::new(&native.mesh).expect("skeleton");
+    let camera_bone = native.mesh.bone_index(CAMERA_BONE).expect("Camera bone");
+
+    let sets = load_siren_hands_anim_sets(&cooked).expect("load_siren_hands_anim_sets");
+    let clips = build_native_hands_clips(&native.mesh, &sets);
+    let lift = clips.phaselock_cast.as_ref().expect("Phase_Lock_Lift must bind");
+    let fail = clips.phaselock_miss.as_ref().expect("Phase_Lock_Fail must bind");
+    assert_eq!(lift.name, "Phase_Lock_Lift");
+    assert_eq!(lift.frame_count, 26);
+    assert_eq!(fail.name, "Phase_Lock_Fail");
+    assert_eq!(fail.frame_count, 16);
+    assert!((fail.frame_rate - 30.0).abs() < 0.05);
+    let fail_dur = fail.frame_count as f64 / f64::from(fail.frame_rate);
+    assert!((fail_dur - 0.533_333).abs() < 0.005, "expected ~0.533 s, got {fail_dur}");
+
+    let lift_dur = lift.frame_count as f64 / f64::from(lift.frame_rate);
+    eprintln!(
+        "real-install ArmsLayer: {} sets, {} seqs, Phase_Lock_Lift=true ({} frames / {}s), Phase_Lock_Fail=true ({} frames / {}s)",
+        clips.anim_set_count,
+        clips.sequence_count,
+        lift.frame_count,
+        ow_core::fmt::fmt_f(lift_dur, 3),
+        fail.frame_count,
+        ow_core::fmt::fmt_f(fail_dur, 3),
+    );
+
+    let arms = Arms::from_native_clips(
+        native.mesh,
+        skeleton,
+        TreeDef::empty("GD_PlayerShared.Character.AnimTree_PlayerHands"),
+        ClipLibrary::new(),
+        native.normals,
+        camera_bone,
+        clips,
+    )
+    .expect("Arms::from_native_clips");
+    let mut layer = ArmsLayer::new(arms);
+    assert!(layer.has_native_clips());
+    assert!(!layer.is_procedural());
+
+    let active = layer.trigger_action(ArmsAction::PhaselockMiss).expect("trigger PhaselockMiss");
+    assert_eq!(active.action, ArmsAction::PhaselockMiss);
+    assert_eq!(active.clip.as_deref(), Some("Phase_Lock_Fail"));
+
+    // Mid-clip (~0.25 s): still playing Phase_Lock_Fail with finite transforms.
+    let mid = layer.arms_mut().advance_steps(15, 1.0 / 60.0).expect("advance mid");
+    assert_eq!(layer.action(), ArmsAction::PhaselockMiss);
+    assert!(mid.model.iter().all(|m| m.translation.iter().all(|v| v.is_finite())));
+
+    // Past 0.533 s (~0.75 s total): automatically settles back to Idle.
+    let _end = layer.arms_mut().advance_steps(30, 1.0 / 60.0).expect("advance end");
+    assert_eq!(layer.action(), ArmsAction::Idle);
 }

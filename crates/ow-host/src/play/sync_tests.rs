@@ -895,18 +895,54 @@ fn gameplay_world_phaselock_refuses_friendly_sanctuary_npc_and_empty_air() {
     );
     assert_eq!(stats.borrow().phaselock_casts, 0, "friendly Sanctuary NPC must never be phaselocked");
     assert!(snap.phaselock_orb.is_none());
-    let pl_hud = snap.hud.as_ref().and_then(|h| h.phaselock.as_ref()).expect("NoTarget HUD state");
-    assert_eq!(pl_hud.state_name.as_deref(), Some("NoTarget"));
-    assert!(!pl_hud.lifted && !pl_hud.on_cooldown);
+    assert!(snap.interact_prompt.is_none(), "no NO TARGET banner on miss");
+    assert_eq!(
+        snap.arms_action,
+        Some(ArmsAction::PhaselockMiss),
+        "GameplayWorld Phaselock miss must trigger ArmsAction::PhaselockMiss"
+    );
+    let pl_hud = snap.hud.as_ref().and_then(|h| h.phaselock.as_ref()).expect("Fizzled HUD state");
+    assert_eq!(pl_hud.state_name.as_deref(), Some("Fizzled"));
+    assert!(!pl_hud.lifted && pl_hud.on_cooldown);
+    assert_eq!(pl_hud.cooldown_remaining, Some(13.0));
+    assert_eq!(pl_hud.cooldown_max, Some(13.0));
 
-    // Transient `NoTarget` must expire cleanly on subsequent ticks (never remain sticky in GameplayWorld).
-    let mut later = snap;
-    for _ in 0..70 {
+    // Mid-fizzle (0.5 s = 30 ticks): pool drains at 1.0 /s to ~12.5 s and re-pressing F is blocked!
+    let mut mid = snap;
+    for _ in 0..30 {
+        mid = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    }
+    let mid_pl = mid.hud.as_ref().and_then(|h| h.phaselock.as_ref()).expect("mid-fizzle HUD state");
+    assert_eq!(mid_pl.state_name.as_deref(), Some("Fizzled"));
+    assert!(!mid_pl.lifted && mid_pl.on_cooldown);
+    assert!(
+        mid_pl.cooldown_remaining.is_some_and(|r| (r - 12.5).abs() < 0.05),
+        "expected ~12.5 s remaining at t=0.5 s, got {:?}",
+        mid_pl.cooldown_remaining
+    );
+    let blocked_repress = sim
+        .step(
+            &[
+                HostCommand::Play(PlayInput::default()),
+                HostCommand::PlayActions(PlayActions::new(false, false, true)),
+            ],
+            FRAME_60,
+        )
+        .unwrap();
+    assert_ne!(
+        blocked_repress.arms_action,
+        Some(ArmsAction::PhaselockMiss),
+        "re-pressing F during 1.0 s ReleaseBufferTime fizzle must be blocked"
+    );
+
+    // At t >= 1.0 s (30 more ticks = 61 ticks total): EndSkill snaps cooldown immediately back to ready (None).
+    let mut later = blocked_repress;
+    for _ in 0..30 {
         later = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
     }
     assert!(
         later.hud.as_ref().and_then(|h| h.phaselock.as_ref()).is_none(),
-        "transient NoTarget must expire after 1.0 s, got {:?}",
+        "Fizzled cooldown must snap back to ready after 1.0 s ReleaseBufferTime, got {:?}",
         later.hud.as_ref().and_then(|h| h.phaselock.as_ref())
     );
 }
@@ -954,7 +990,8 @@ fn gameplay_world_phaselock_cooldown_not_clobbered_by_empty_press_and_fov_alignm
     )
     .with_gameplay_world(Box::new(gw));
 
-    // Medium 2: pressing F into empty air while on cooldown must preserve cooldown HUD state, not overwrite with NoTarget.
+    // Medium 2: pressing F into empty air while on cooldown must preserve real cooldown HUD state,
+    // never emit PhaselockMiss, and never snap cooldown to 0.0 after 1.0 s!
     let snap = sim
         .step(
             &[
@@ -964,6 +1001,7 @@ fn gameplay_world_phaselock_cooldown_not_clobbered_by_empty_press_and_fov_alignm
             FRAME_60,
         )
         .unwrap();
+    assert_ne!(snap.arms_action, Some(ArmsAction::PhaselockMiss));
     let pl_hud = snap
         .hud
         .as_ref()
@@ -972,8 +1010,8 @@ fn gameplay_world_phaselock_cooldown_not_clobbered_by_empty_press_and_fov_alignm
     assert!(pl_hud.on_cooldown, "cooldown flag must remain true when pressing F into empty air");
     assert_ne!(
         pl_hud.state_name.as_deref(),
-        Some("NoTarget"),
-        "pressing F on cooldown must not clobber HUD state with NoTarget"
+        Some("Fizzled"),
+        "pressing F on real cooldown must not clobber HUD state with Fizzled"
     );
     assert!(
         pl_hud.cooldown_remaining.is_some_and(|r| r > 7.0 && r <= 8.0),
@@ -981,6 +1019,23 @@ fn gameplay_world_phaselock_cooldown_not_clobbered_by_empty_press_and_fov_alignm
         pl_hud.cooldown_remaining
     );
     assert_eq!(stats.borrow().phaselock_casts, 0);
+
+    // Advancing 1.1 s (66 ticks) must keep the real cooldown active (never snapping to 0.0 after 1.0 s)!
+    let mut later = snap;
+    for _ in 0..66 {
+        later = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    }
+    let later_pl = later
+        .hud
+        .as_ref()
+        .and_then(|h| h.phaselock.as_ref())
+        .expect("real cooldown must still be active after 1.1 s");
+    assert!(later_pl.on_cooldown);
+    assert!(
+        later_pl.cooldown_remaining.is_some_and(|r| r > 6.5 && r <= 8.0),
+        "real cooldown must stay active in (6.5, 8.0] and never snap to 0.0, got {:?}",
+        later_pl.cooldown_remaining
+    );
 }
 
 #[test]
