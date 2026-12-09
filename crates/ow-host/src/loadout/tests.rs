@@ -1091,3 +1091,220 @@ fn roll_starter_loadout_and_override_populate_part_vector_overrides() {
         vec![("p_EmissiveColor".to_string(), [4.02, 0.27, 0.0, 1.0])]
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// 5. Full ow_items::cards::weapon_card() metadata retention on LoadoutSlot (Lane P2-CARDS-STATE)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn normalize_card_element_maps_all_bl2_swf_frame_names_and_skips_non_elemental() {
+    assert_eq!(normalize_card_element("Fire").as_deref(), Some("fire"));
+    assert_eq!(normalize_card_element("Incendiary").as_deref(), Some("fire"));
+    assert_eq!(normalize_card_element("DAMAGE_TYPE_Incindiary").as_deref(), Some("fire"));
+    assert_eq!(normalize_card_element("Shock").as_deref(), Some("shock"));
+    assert_eq!(normalize_card_element("Corrosive").as_deref(), Some("corrosive"));
+    assert_eq!(normalize_card_element("Explosive").as_deref(), Some("explosive"));
+    assert_eq!(normalize_card_element("Slag").as_deref(), Some("slag"));
+    assert_eq!(normalize_card_element("None"), None);
+    assert_eq!(normalize_card_element(""), None);
+}
+
+#[test]
+fn rollout_retains_full_weapon_card_element_status_accuracy_text_and_mission_flags() {
+    let mut p = PackageBuilder::new_empty();
+    let core_pkg = p.add_import("Core", "Package", 0, "Core");
+    let willow_pkg = p.add_import("Core", "Package", 0, "WillowGame");
+    let engine_pkg = p.add_import("Core", "Package", 0, "Engine");
+
+    let cls_package = p.add_import("Core", "Class", core_pkg, "Package");
+    let cls_mbal = p.add_import("Core", "Class", willow_pkg, "MissionWeaponBalanceDefinition");
+    let cls_wcoll = p.add_import("Core", "Class", willow_pkg, "WeaponPartListCollectionDefinition");
+    let cls_wtype = p.add_import("Core", "Class", willow_pkg, "WeaponTypeDefinition");
+    let cls_wpart = p.add_import("Core", "Class", willow_pkg, "WeaponPartDefinition");
+    let cls_wname = p.add_import("Core", "Class", willow_pkg, "WeaponNamePartDefinition");
+    let cls_mfg = p.add_import("Core", "Class", willow_pkg, "ManufacturerDefinition");
+    let cls_pres = p.add_import("Core", "Class", willow_pkg, "AttributePresentationDefinition");
+    let cls_dmg = p.add_import("Core", "Class", willow_pkg, "WillowDmgSource");
+    let cls_mic = p.add_import("Core", "Class", engine_pkg, "MaterialInstanceConstant");
+
+    let empty = tagged_payload(&mut p, &[]);
+    let root = p.add_export(cls_package, "SynCard", empty.clone());
+
+    // Build GD_AttributePresentation.Weapons.AttrPresent_WeaponSpread so weapon_card computes exact accuracy remap!
+    let attr_root = p.add_export(cls_package, "GD_AttributePresentation", empty.clone());
+    let attr_weapons = add_child_export(&mut p, cls_package, attr_root, "Weapons", empty.clone());
+    let bvc = |p: &mut PackageBuilder, field: &str, v: f32| -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&p.float_tag("BaseValueConstant", v));
+        body.extend_from_slice(&p.none());
+        p.struct_tag(field, "AttributeInitializationData", &body)
+    };
+    let mut remap_body = Vec::new();
+    remap_body.extend_from_slice(&bvc(&mut p, "InputValueMn", 0.0));
+    remap_body.extend_from_slice(&bvc(&mut p, "InputValueMx", 10.0));
+    remap_body.extend_from_slice(&bvc(&mut p, "OutputValueMn", 100.0));
+    remap_body.extend_from_slice(&bvc(&mut p, "OutputValueMx", 0.0));
+    remap_body.extend_from_slice(&p.none());
+    let spread_pres_tags = [
+        p.struct_tag("RemappingData", "RemappingData", &remap_body),
+        p.int_tag("FloatPrecision", 1),
+    ];
+    let spread_pres_payload = tagged_payload(&mut p, &spread_pres_tags);
+    let _spread_pres = add_child_export(
+        &mut p,
+        cls_pres,
+        attr_weapons,
+        "AttrPresent_WeaponSpread",
+        spread_pres_payload,
+    );
+
+    // Custom flavor presentation and StatusEffect definition so weapon_card populates status chance + text lines.
+    let cls_status = p.add_import("Core", "Class", willow_pkg, "StatusEffectDefinition");
+    let flavor_pres_tags = [
+        p.str_tag("Description", "Synthetic fiery flavor line."),
+        p.bool_tag("bDontDisplayNumber", true),
+    ];
+    let flavor_pres_payload = tagged_payload(&mut p, &flavor_pres_tags);
+    let flavor_pres = add_child_export(&mut p, cls_pres, root, "Pres_Flavor", flavor_pres_payload);
+
+    let mut surf_row = Vec::new();
+    surf_row.extend_from_slice(&p.enum_tag("SurfaceType", "EDamageSurfaceType", "DMGSURFACE_Generic"));
+    surf_row.extend_from_slice(&bvc(&mut p, "BaseChance", 15.0));
+    surf_row.extend_from_slice(&p.none());
+    let surf_arr = p.array_tag("DamageSurfaceChanceModifiers", 1, &surf_row);
+    let status_tags = [
+        p.bool_tag("bDoesDamageOverTime", true),
+        surf_arr,
+    ];
+    let status_payload = tagged_payload(&mut p, &status_tags);
+    let status_fire = add_child_export(&mut p, cls_status, root, "Status_Fire", status_payload);
+
+    let dmg_tags = [
+        p.enum_tag("DamageType", "EDamageType", "DAMAGE_TYPE_Incindiary"),
+        p.object_tag("StatusEffect", status_fire),
+    ];
+    let dmg_payload = tagged_payload(&mut p, &dmg_tags);
+    let dmg_fire = add_child_export(&mut p, cls_dmg, root, "Dmg_Fire", dmg_payload);
+
+    let mfg_tags = [p.str_tag("ManufacturerName", "Acme")];
+    let mfg_payload = tagged_payload(&mut p, &mfg_tags);
+    let mfg = add_child_export(&mut p, cls_mfg, root, "Mfg_Acme", mfg_payload);
+
+    let custom_pres_arr = p.array_tag("CustomPresentations", 1, &flavor_pres.to_le_bytes());
+    let title_tags = [p.str_tag("PartName", "Torch"), custom_pres_arr];
+    let title_payload = tagged_payload(&mut p, &title_tags);
+    let title = add_child_export(&mut p, cls_wname, root, "Title_Torch", title_payload);
+
+    let body_tags = [p.name_tag("GestaltModeSkeletalMeshName", "Torch_Body")];
+    let body_payload = tagged_payload(&mut p, &body_tags);
+    let body = add_child_export(&mut p, cls_wpart, root, "Part_Torch_Body", body_payload);
+
+    let elem_tags = [p.object_tag("CustomDamageTypeDefinition", dmg_fire)];
+    let elem_payload = tagged_payload(&mut p, &elem_tags);
+    let elem = add_child_export(&mut p, cls_wpart, root, "Part_Torch_Fire", elem_payload);
+
+    let mic = add_child_export(&mut p, cls_mic, root, "MIC_Torch", empty);
+    let mat_tags = [p.object_tag("Material", mic)];
+    let mat_payload = tagged_payload(&mut p, &mat_tags);
+    let mat = add_child_export(&mut p, cls_wpart, root, "Part_Torch_Mat", mat_payload);
+
+    let title_arr = p.array_tag("TitleList", 1, &title.to_le_bytes());
+    let wt_tags = [
+        p.float_tag("InstantHitDamage", 36.0),
+        p.float_tag("FireRate", 0.25),
+        p.int_tag("ClipSize", 12),
+        p.float_tag("ReloadTime", 2.0),
+        p.float_tag("Spread", 1.5),
+        p.float_tag("StatusEffectDamage", 24.5),
+        p.float_tag("WeaponRange", 3500.0),
+        title_arr,
+    ];
+    let wt_payload = tagged_payload(&mut p, &wt_tags);
+    let wt = add_child_export(&mut p, cls_wtype, root, "Weap_Pistol_Torch", wt_payload);
+
+    let make_part_data = |p: &mut PackageBuilder, slot_prop: &str, part_ref: i32| -> Vec<u8> {
+        let mut wp = Vec::new();
+        wp.extend_from_slice(&p.object_tag("Part", part_ref));
+        wp.extend_from_slice(&p.none());
+        let weighted_arr = p.array_tag("WeightedParts", 1, &wp);
+        let mut list_body = Vec::new();
+        list_body.extend_from_slice(&p.bool_tag("bEnabled", true));
+        list_body.extend_from_slice(&weighted_arr);
+        list_body.extend_from_slice(&p.none());
+        p.struct_tag(slot_prop, "WeaponPartListData", &list_body)
+    };
+    let coll_tags = [
+        make_part_data(&mut p, "BodyPartData", body),
+        make_part_data(&mut p, "ElementalPartData", elem),
+        make_part_data(&mut p, "MaterialPartData", mat),
+    ];
+    let coll_payload = tagged_payload(&mut p, &coll_tags);
+    let coll = add_child_export(&mut p, cls_wcoll, root, "Weap_Pistol_Torch_Coll", coll_payload);
+
+    let mut grade = Vec::new();
+    grade.extend_from_slice(&p.int_tag("MinGameStage", 1));
+    grade.extend_from_slice(&p.int_tag("MaxGameStage", 100));
+    grade.extend_from_slice(&p.int_tag("ExpLevel", 1));
+    grade.extend_from_slice(&p.none());
+    let grades_arr = p.array_tag("Grades", 1, &grade);
+    let mut mfg_entry = Vec::new();
+    mfg_entry.extend_from_slice(&p.object_tag("Manufacturer", mfg));
+    mfg_entry.extend_from_slice(&grades_arr);
+    mfg_entry.extend_from_slice(&p.none());
+    let mfgs_arr = p.array_tag("Manufacturers", 1, &mfg_entry);
+
+    let bal_tags = [
+        p.object_tag("InventoryDefinition", wt),
+        mfgs_arr,
+        p.object_tag("WeaponPartListCollection", coll),
+    ];
+    let bal_payload = tagged_payload(&mut p, &bal_tags);
+    let _bal = add_child_export(&mut p, cls_mbal, root, "Weap_Pistol_Torch_Bal", bal_payload);
+
+    let tmp = TempDir::new("card_fields");
+    tmp.write("SynCard.upk", &p.build());
+
+    let loadout = roll_starter_loadout(&tmp.0, 99, 8, None);
+    assert_eq!(loadout.len(), 1);
+    let slot = &loadout.slots[0];
+    assert_eq!(slot.card_element.as_deref(), Some("fire"));
+    assert!(
+        slot.card_accuracy.is_some_and(|a| (a - 85.0).abs() < 0.1),
+        "expected AttrPresent_WeaponSpread remap 85.0, got {:?}",
+        slot.card_accuracy
+    );
+    assert!(
+        slot.card_status_chance.is_some_and(|c| (c - 15.0).abs() < 0.1),
+        "expected status chance 15.0, got {:?}",
+        slot.card_status_chance
+    );
+    assert!(
+        slot.card_status_dps.is_some_and(|d| (d - 24.5).abs() < 0.1),
+        "expected status dps 24.5, got {:?}",
+        slot.card_status_dps
+    );
+    assert!(
+        slot.card_text_lines.iter().any(|l| l.contains("Synthetic fiery flavor line.")),
+        "expected custom presentation line, got {:?}",
+        slot.card_text_lines
+    );
+    assert!(
+        slot.card_fun_stats_markup
+            .as_deref()
+            .is_some_and(|m| m.contains("<font color=") && m.contains("Synthetic fiery flavor line.")),
+        "expected Scaleform HTML markup, got {:?}",
+        slot.card_fun_stats_markup
+    );
+    assert!(slot.mission_weapon, "MissionWeaponBalanceDefinition must set mission_weapon = true");
+
+    // Verify all card fields survive Clone intact.
+    let cloned = slot.clone();
+    assert_eq!(cloned.card_element, slot.card_element);
+    assert_eq!(cloned.card_status_dps, slot.card_status_dps);
+    assert_eq!(cloned.card_status_chance, slot.card_status_chance);
+    assert_eq!(cloned.card_accuracy, slot.card_accuracy);
+    assert_eq!(cloned.card_text_lines, slot.card_text_lines);
+    assert_eq!(cloned.card_fun_stats_markup, slot.card_fun_stats_markup);
+    assert_eq!(cloned.mission_weapon, slot.mission_weapon);
+    assert_eq!(cloned.grade_index, slot.grade_index);
+}

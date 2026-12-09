@@ -335,3 +335,708 @@ fn capacity_upgrades_clamp_at_39_and_full_backpack_refuses_new_weapons() {
     assert_eq!(inv.capacity(), MAX_BACKPACK_CAPACITY);
     assert_eq!(inv.upgrade_capacity(3), 0);
 }
+
+#[test]
+fn weapon_card_view_emits_element_status_rows_exact_accuracy_flavor_and_markup() {
+    let mut fire_gun = synth_weapon("Ember", "Maliwan", WeaponFamily::Smg, "Rare", 8, 180, 28.0, None, 0.12, 2.2, 24);
+    fire_gun.card_element = Some("fire".to_string());
+    fire_gun.card_status_dps = Some(19.34);
+    fire_gun.card_status_chance = Some(14.56);
+    fire_gun.card_accuracy = Some(93.45);
+    fire_gun.card_text_lines = vec![
+        "Burns bright.".to_string(),
+        "2.2x Weapon Zoom".to_string(),
+        "Consumes 2 ammo per shot.".to_string(),
+    ];
+    fire_gun.card_fun_stats_markup = Some("\u{2022} <font color=\"#FF0000\">Burns bright.</font>".to_string());
+
+    let mut shock_gun = synth_weapon("Arc", "Maliwan", WeaponFamily::Pistol, "Rare", 8, 160, 32.0, None, 0.25, 1.8, 12);
+    shock_gun.card_element = Some("shock".to_string());
+    shock_gun.card_status_dps = Some(22.1);
+    shock_gun.card_status_chance = Some(18.0);
+
+    let mut corr_gun = synth_weapon("Acid", "Dahl", WeaponFamily::AssaultRifle, "Rare", 8, 170, 30.0, None, 0.15, 2.5, 30);
+    corr_gun.card_element = Some("corrosive".to_string());
+    corr_gun.card_status_dps = Some(16.8);
+    corr_gun.card_status_chance = Some(12.4);
+
+    let mut slag_gun = synth_weapon("Slagger", "Maliwan", WeaponFamily::SniperRifle, "Epic", 8, 220, 120.0, None, 0.9, 3.0, 6);
+    slag_gun.card_element = Some("slag".to_string());
+    slag_gun.card_status_chance = Some(48.7);
+
+    let mut expl_gun = synth_weapon("Boom", "Torgue", WeaponFamily::Shotgun, "Uncommon", 8, 110, 40.0, Some(6.0), 0.7, 2.8, 6);
+    expl_gun.card_element = Some("explosive".to_string());
+
+    let loadout = PlayLoadout::new(vec![fire_gun, shock_gun, corr_gun, slag_gun]);
+    let mut inv = InventoryState::new();
+    let _ = inv.add_weapon_to_backpack(expl_gun);
+    inv.open(Some(0));
+    let view = inv
+        .build_overlay_view(Some(&loadout), 100, 5, 8, &[100; 6], &[200; 6])
+        .unwrap();
+
+    // Fire gun: exact accuracy (93.5 overrides spread 1.2 -> 88.0), 2 elemental status rows, flavor & HTML markup.
+    let fire = view.equipped_weapons[0].as_ref().unwrap();
+    assert_eq!(fire.element.as_deref(), Some("fire"));
+    assert_eq!(fire.stats[1].key, "accuracy");
+    assert_eq!(fire.stats[1].display, "93.5");
+    assert_eq!(fire.stats.len(), 7);
+    assert_eq!(fire.stats[5].label, "Burn Damage / sec.");
+    assert_eq!(fire.stats[5].display, "19.3");
+    assert_eq!(fire.stats[5].icon, "elementFire");
+    assert_eq!(fire.stats[6].label, "Ignite Chance");
+    assert_eq!(fire.stats[6].display, "14.6%");
+    assert_eq!(fire.stats[6].icon, "elementFire");
+    assert_eq!(
+        fire.flavor.as_deref(),
+        Some("Burns bright.; 2.2x Weapon Zoom; Consumes 2 ammo per shot.")
+    );
+    assert_eq!(
+        fire.fun_stats_markup.as_deref(),
+        Some("\u{2022} <font color=\"#FF0000\">Burns bright.</font>")
+    );
+
+    // Shock gun status rows + fallback accuracy from spread_degrees (1.2 -> 88.0).
+    let shock = view.equipped_weapons[1].as_ref().unwrap();
+    assert_eq!(shock.element.as_deref(), Some("shock"));
+    assert_eq!(shock.stats[1].display, "88.0");
+    assert_eq!(shock.stats[5].label, "Shock Damage / sec.");
+    assert_eq!(shock.stats[5].icon, "elementShock");
+    assert_eq!(shock.stats[6].label, "Electrocute Chance");
+    assert_eq!(shock.stats[6].icon, "elementShock");
+
+    // Corrosive gun status rows.
+    let corr = view.equipped_weapons[2].as_ref().unwrap();
+    assert_eq!(corr.element.as_deref(), Some("corrosive"));
+    assert_eq!(corr.stats[5].label, "Corrode Damage / sec.");
+    assert_eq!(corr.stats[5].icon, "elementCorrosive");
+    assert_eq!(corr.stats[6].label, "Corrode Chance");
+    assert_eq!(corr.stats[6].icon, "elementCorrosive");
+
+    // Slag gun emits only Slag chance row with elementSlag icon.
+    let slag = view.equipped_weapons[3].as_ref().unwrap();
+    assert_eq!(slag.element.as_deref(), Some("slag"));
+    assert_eq!(slag.stats.len(), 6);
+    assert_eq!(slag.stats[5].label, "Chance to Slag");
+    assert_eq!(slag.stats[5].display, "48.7%");
+    assert_eq!(slag.stats[5].icon, "elementSlag");
+
+    // Explosive gun carries element badge with no DoT status rows.
+    let expl = &view.backpack_rows[0];
+    assert_eq!(expl.element.as_deref(), Some("explosive"));
+    assert_eq!(expl.stats.len(), 5);
+
+    // Gear stat icon parity (`item_card.js:46`).
+    assert_eq!(gear_stat_icon("ampshotdrain"), "impactshield");
+    assert_eq!(gear_stat_icon("ampdamage"), "weaponDamage");
+}
+
+#[test]
+fn single_card_backpack_compare_arrows_always_computed_without_compare_active() {
+    let equipped_w = synth_weapon("Base", "Dahl", WeaponFamily::Pistol, "Common", 8, 50, 20.0, None, 0.25, 2.5, 10);
+    let better_w = synth_weapon("Upgrade", "Vladof", WeaponFamily::Pistol, "Rare", 8, 120, 35.0, None, 0.25, 1.9, 8);
+    let loadout = PlayLoadout::new(vec![equipped_w]);
+
+    let mut inv = InventoryState::with_starter_items(8, vec![better_w]);
+    inv.open(Some(0));
+    inv.switch_panel();
+    assert!(!inv.compare_active);
+
+    // Selected item 0 in ALL is the backpack weapon ("Vladof Upgrade") -> compare_card is None, yet arrows are populated!
+    let view = inv
+        .build_overlay_view(Some(&loadout), 250, 8, 8, &[100; 6], &[200; 6])
+        .unwrap();
+    assert!(!view.compare_active);
+    assert!(view.compare_card.is_none());
+    let sel = view.selected_card.as_ref().expect("selected backpack weapon");
+    assert_eq!(sel.stats[0].compare, CompareArrow::Better, "35 > 20 damage");
+    assert_eq!(sel.stats[2].compare, CompareArrow::Equal, "identical fire rate");
+    assert_eq!(sel.stats[3].compare, CompareArrow::Better, "1.9s < 2.5s reload");
+    assert_eq!(sel.stats[4].compare, CompareArrow::Worse, "8 < 10 magazine");
+
+    // Move down to the backup Shield in backpack -> arrows still computed against equipped Shield without compare_active!
+    inv.move_selection(2, 1); // 0: weapon, 1: Longbow MIRV, 2: Pangolin Turtle Shield
+    let view_gear = inv
+        .build_overlay_view(Some(&loadout), 250, 8, 8, &[100; 6], &[200; 6])
+        .unwrap();
+    assert!(view_gear.compare_card.is_none());
+    let sel_shield = view_gear.selected_card.as_ref().expect("selected backup shield");
+    assert_eq!(sel_shield.gear_slot, Some(GearSlotKind::Shield));
+    assert_eq!(sel_shield.stats[0].compare, CompareArrow::Better, "higher Turtle capacity");
+    assert_eq!(sel_shield.stats[1].compare, CompareArrow::Worse, "lower Turtle recharge rate");
+    assert_eq!(sel_shield.stats[2].compare, CompareArrow::Worse, "longer Turtle recharge delay");
+}
+
+#[test]
+fn monotonic_revision_and_zero_clone_cached_view_arc() {
+    let mut inv = InventoryState::with_starter_items(8, Vec::new());
+    let mut loadout = Some(PlayLoadout::new(vec![synth_weapon(
+        "Gun1",
+        "Vladof",
+        WeaponFamily::Pistol,
+        "Common",
+        8,
+        40,
+        20.0,
+        None,
+        0.2,
+        2.0,
+        12,
+    )]));
+    assert!(inv.revision >= 1);
+    let ammo = [100; 6];
+    let caps = [200; 6];
+    assert!(inv.build_overlay_view_arc(loadout.as_ref(), 250, 8, 8, &ammo, &caps, 1).is_none());
+
+    let r0 = inv.revision;
+    inv.open(Some(0));
+    assert!(inv.revision > r0);
+
+    // Idle frames with identical inputs must return the exact same Arc pointer (O(1) cache hit).
+    let a1 = inv
+        .build_overlay_view_arc(loadout.as_ref(), 250, 8, 8, &ammo, &caps, 1)
+        .unwrap();
+    let a2 = inv
+        .build_view_arc(loadout.as_ref(), 250, 8, 8, &ammo, &caps, 1)
+        .unwrap();
+    assert!(Arc::ptr_eq(&a1, &a2), "idle frames must reuse cached Arc<InventoryOverlayView>");
+    assert_eq!(a1.revision, inv.revision);
+
+    // Changing money, ammo, or loadout_revision invalidates the cache.
+    let a_money = inv
+        .build_overlay_view_arc(loadout.as_ref(), 300, 8, 8, &ammo, &caps, 1)
+        .unwrap();
+    assert!(!Arc::ptr_eq(&a1, &a_money));
+    let mut ammo2 = ammo;
+    ammo2[0] = 99;
+    let a_ammo = inv
+        .build_overlay_view_arc(loadout.as_ref(), 300, 8, 8, &ammo2, &caps, 1)
+        .unwrap();
+    assert!(!Arc::ptr_eq(&a_money, &a_ammo));
+    let a_lo = inv
+        .build_overlay_view_arc(loadout.as_ref(), 300, 8, 8, &ammo2, &caps, 2)
+        .unwrap();
+    assert!(!Arc::ptr_eq(&a_ammo, &a_lo));
+
+    // Every state mutation must strictly bump revision.
+    let mut prev = inv.revision;
+    let mut assert_bumped = |inv: &InventoryState, label: &str| {
+        assert!(inv.revision > prev, "expected revision bump on {label}");
+        prev = inv.revision;
+    };
+    inv.move_selection(1, 1);
+    assert_bumped(&inv, "move_selection");
+    inv.switch_panel();
+    assert_bumped(&inv, "switch_panel");
+    inv.cycle_sort(1);
+    assert_bumped(&inv, "cycle_sort");
+    inv.toggle_compare();
+    assert_bumped(&inv, "toggle_compare");
+    assert!(inv.cycle_mark(true, 1) || inv.hover_equipped(0));
+    assert_bumped(&inv, "mark or hover");
+    assert!(inv.open_inspect(loadout.as_ref()));
+    assert_bumped(&inv, "open_inspect");
+    assert!(inv.orbit_inspect(15.0, 10.0));
+    assert_bumped(&inv, "orbit_inspect");
+    assert!(inv.zoom_inspect(0.25));
+    assert_bumped(&inv, "zoom_inspect");
+    assert!(inv.close_inspect());
+    assert_bumped(&inv, "close_inspect");
+
+    // Toast tick does NOT churn revision while active, only when it expires!
+    inv.set_toast("HELLO", false);
+    assert_bumped(&inv, "set_toast");
+    let before_tick = inv.revision;
+    inv.step(0.5);
+    assert_eq!(inv.revision, before_tick, "active toast countdown must not invalidate cache");
+    inv.step(DEFAULT_TOAST_SECONDS);
+    assert_bumped(&inv, "toast expiry");
+
+    let _ = inv.add_weapon_to_backpack(synth_weapon(
+        "Spare",
+        "Dahl",
+        WeaponFamily::Smg,
+        "Common",
+        8,
+        50,
+        15.0,
+        None,
+        0.15,
+        2.0,
+        20,
+    ));
+    assert_bumped(&inv, "add_weapon_to_backpack");
+    let _ = inv.drop_selected(&mut loadout);
+    inv.close();
+    assert!(inv.revision > prev);
+}
+
+#[test]
+fn bl2_2x2_gear_spatial_navigation_and_analogue_return_without_wrap() {
+    let mut inv = InventoryState::with_starter_items(
+        8,
+        vec![synth_weapon(
+            "Rifle",
+            "Dahl",
+            WeaponFamily::AssaultRifle,
+            "Rare",
+            8,
+            120,
+            30.0,
+            None,
+            0.15,
+            2.2,
+            24,
+        )],
+    );
+    inv.open(Some(1));
+    assert_eq!(inv.equipped_cursor, 1);
+
+    // Up from 1 -> 0 -> stays 0 (no wrap).
+    inv.move_selection(-1, 4);
+    assert_eq!(inv.equipped_cursor, 0);
+    inv.move_selection(-1, 4);
+    assert_eq!(inv.equipped_cursor, 0);
+
+    // Down through 0 -> 1 -> 2 -> 3 -> 4 (Shield) -> 5 (GrenadeMod) -> stays 5 (no wrap).
+    for expected in [1, 2, 3, 4, 5, 5] {
+        inv.move_selection(1, 4);
+        assert_eq!(inv.equipped_cursor, expected);
+    }
+    // Left on left-hand gear column is a no-op; Right moves 5 -> 7 (Relic).
+    assert!(!inv.move_left(Some(1)));
+    assert!(inv.move_right());
+    assert_eq!(inv.equipped_cursor, 7);
+    // Down from 7 stays 7; Up moves 7 -> 6 (ClassMod) -> 3 (last unlocked weapon).
+    inv.move_selection(1, 4);
+    assert_eq!(inv.equipped_cursor, 7);
+    inv.move_selection(-1, 4);
+    assert_eq!(inv.equipped_cursor, 6);
+    assert!(inv.move_left(Some(1)));
+    assert_eq!(inv.equipped_cursor, 4);
+    assert!(inv.move_right());
+    assert_eq!(inv.equipped_cursor, 6);
+    inv.move_selection(-1, 4);
+    assert_eq!(inv.equipped_cursor, 3);
+
+    // Right from weapon slot enters Backpack; returning from Backpack focuses the selected item's analogue!
+    assert!(inv.move_right());
+    assert_eq!(inv.focus, InventoryPanelFocus::Backpack);
+    // Row 0 is the weapon -> returning with active slot 2 focuses weapon slot 2!
+    assert!(inv.move_left(Some(2)));
+    assert_eq!(inv.focus, InventoryPanelFocus::Equipped);
+    assert_eq!(inv.equipped_cursor, 2);
+
+    // Enter Backpack, select Grenade Mod (row 1) -> Left focuses Grenade Mod slot (5)!
+    assert!(inv.move_right());
+    inv.move_selection(1, 4);
+    assert!(inv.move_left(Some(2)));
+    assert_eq!(inv.equipped_cursor, 5);
+
+    // From Grenade Mod (5): first Right moves to Relic (7), second Right enters Backpack!
+    assert!(inv.move_right());
+    assert_eq!(inv.focus, InventoryPanelFocus::Equipped);
+    assert_eq!(inv.equipped_cursor, 7);
+    assert!(inv.move_right());
+    assert_eq!(inv.focus, InventoryPanelFocus::Backpack);
+    inv.move_selection(1, 4); // row 1 (GrenadeMod) -> row 2 (Shield)
+    inv.switch_panel();
+    assert_eq!(inv.focus, InventoryPanelFocus::Equipped);
+    assert_eq!(inv.equipped_cursor, 4);
+
+    // With slots_unlocked == 2, Up from Shield (4) or ClassMod (6) jumps to last unlocked weapon (1), skipping 2..3!
+    inv.set_slots_unlocked(2);
+    inv.move_selection(-1, 2);
+    assert_eq!(inv.equipped_cursor, 1);
+    inv.move_selection(1, 2);
+    assert_eq!(inv.equipped_cursor, 4);
+}
+
+#[test]
+fn equipped_origin_gear_swap_and_dedicated_unequip_selected() {
+    let mut inv = InventoryState::with_starter_items(8, Vec::new());
+    let mut loadout = Some(PlayLoadout::new(vec![
+        synth_weapon("W1", "Vladof", WeaponFamily::Pistol, "Common", 8, 40, 20.0, None, 0.2, 2.0, 12),
+        synth_weapon("W2", "Dahl", WeaponFamily::Smg, "Common", 8, 50, 18.0, None, 0.12, 2.2, 25),
+    ]));
+    inv.open(Some(0));
+
+    // Move to Shield (slot 4) and confirm -> enters Equipped-origin gear transfer/compare, NOT blind unequip!
+    assert!(inv.hover_equipped(4));
+    let stage = inv.confirm_action(&mut loadout);
+    assert!(!stage.gear_changed);
+    assert_eq!(inv.focus, InventoryPanelFocus::Backpack);
+    assert_eq!(inv.pending_equip_gear_slot, Some(GearSlotKind::Shield));
+    let view = inv
+        .build_overlay_view(loadout.as_ref(), 250, 8, 8, &[100; 6], &[200; 6])
+        .unwrap();
+    assert!(view.transfer_from_equipped);
+    assert!(view.compare_active);
+    assert_eq!(view.backpack_rows.len(), 1, "only compatible Shields shown during Shield transfer");
+    assert_eq!(view.backpack_rows[0].title, "Pangolin Turtle Shield");
+    assert_eq!(view.compare_card.as_ref().unwrap().title, "Anshin Adaptive Shield");
+
+    // Cancel returns focus to Shield slot without closing inventory.
+    assert!(inv.cancel_or_close().is_none());
+    assert!(inv.is_open());
+    assert_eq!(inv.focus, InventoryPanelFocus::Equipped);
+    assert_eq!(inv.equipped_cursor, 4);
+    assert!(inv.pending_equip_gear_slot.is_none());
+
+    // Confirm again and complete the Shield swap!
+    let _ = inv.confirm_action(&mut loadout);
+    let done = inv.confirm_action(&mut loadout);
+    assert!(done.gear_changed);
+    assert_eq!(done.audio_cue, Some(WorldAudioCue::InventoryEquip));
+    assert_eq!(inv.focus, InventoryPanelFocus::Equipped);
+    assert_eq!(inv.equipped_cursor, 4);
+    assert_eq!(inv.equipped_gear[0].as_ref().unwrap().title, "Pangolin Turtle Shield");
+    assert!(inv.backpack.iter().any(|i| i.title() == "Anshin Adaptive Shield"));
+
+    // Confirm on Relic (slot 7) with NO compatible backpack Relic announces toast and keeps Relic equipped.
+    assert!(inv.hover_equipped(7));
+    let no_compat = inv.confirm_action(&mut loadout);
+    assert!(!no_compat.gear_changed);
+    assert_eq!(no_compat.toast.as_deref(), Some("NO COMPATIBLE BACKPACK ITEMS"));
+    assert!(inv.equipped_gear[GearSlotKind::Relic.index()].is_some());
+
+    // Dedicated unequip_selected unequips Relic into backpack, and unequips Weapon 2 into backpack!
+    let un_gear = inv.unequip_selected(&mut loadout);
+    assert!(un_gear.gear_changed);
+    assert!(inv.equipped_gear[GearSlotKind::Relic.index()].is_none());
+    assert!(inv.backpack.iter().any(|i| i.title() == "Proficiency Relic"));
+
+    assert!(inv.hover_equipped(1));
+    let un_weap = inv.unequip_selected(&mut loadout);
+    assert!(un_weap.loadout_changed);
+    assert_eq!(loadout.as_ref().unwrap().len(), 1);
+    // Refuses to unequip the last remaining weapon.
+    assert!(inv.hover_equipped(0));
+    let denied = inv.unequip_selected(&mut loadout);
+    assert!(!denied.loadout_changed);
+    assert!(denied.is_error);
+}
+
+#[test]
+fn selectable_trailing_empty_backpack_slot_hides_card() {
+    let mut inv = InventoryState::with_starter_items(8, Vec::new());
+    let mut loadout = Some(PlayLoadout::new(vec![synth_weapon(
+        "W1",
+        "Vladof",
+        WeaponFamily::Pistol,
+        "Common",
+        8,
+        40,
+        20.0,
+        None,
+        0.2,
+        2.0,
+        12,
+    )]));
+    inv.open(Some(0));
+    inv.switch_panel();
+    // 2 starter backup gear items (indices 0, 1) + 1 trailing (EMPTY) slot (index 2).
+    inv.move_selection(1, 1); // -> 1
+    inv.move_selection(1, 1); // -> 2 ((EMPTY))
+    assert_eq!(inv.backpack_cursor, 2);
+    // Clamps at (EMPTY) without wrapping.
+    inv.move_selection(1, 1);
+    assert_eq!(inv.backpack_cursor, 2);
+
+    let view = inv
+        .build_overlay_view(loadout.as_ref(), 250, 8, 8, &[100; 6], &[200; 6])
+        .unwrap();
+    assert!(view.selected_empty_backpack_slot);
+    assert!(view.selected_card.is_none());
+    assert!(view.compare_card.is_none());
+    assert!(!inv.open_inspect(loadout.as_ref()), "empty slot cannot be inspected");
+    assert!(inv.drop_selected(&mut loadout).is_none());
+    assert!(!inv.cycle_mark(true, 1));
+
+    // Moving Up returns cleanly onto the last real item.
+    inv.move_selection(-1, 1);
+    let view_back = inv
+        .build_overlay_view(loadout.as_ref(), 250, 8, 8, &[100; 6], &[200; 6])
+        .unwrap();
+    assert!(!view_back.selected_empty_backpack_slot);
+    assert!(view_back.selected_card.is_some());
+}
+
+#[test]
+fn sort_parity_mission_weapons_and_brands_grade_level_title_tie_breaks() {
+    let mut inv = InventoryState::new();
+    let mut regular_leg = synth_weapon("Volcano", "Maliwan", WeaponFamily::SniperRifle, "Legendary", 8, 500, 150.0, None, 1.0, 3.0, 6);
+    regular_leg.grade_index = 2;
+
+    let mut mission_common = synth_weapon("Quest Gun", "Maliwan", WeaponFamily::Pistol, "Common", 5, 10, 15.0, None, 0.3, 2.0, 8);
+    mission_common.mission_weapon = true;
+    mission_common.grade_index = 0;
+
+    let mut brand_a_lv10 = synth_weapon("Alpha", "Maliwan", WeaponFamily::Smg, "Rare", 10, 200, 30.0, None, 0.12, 2.0, 25);
+    brand_a_lv10.grade_index = 1;
+    let mut brand_b_lv10 = synth_weapon("Beta", "Maliwan", WeaponFamily::Smg, "Rare", 10, 200, 30.0, None, 0.12, 2.0, 25);
+    brand_b_lv10.grade_index = 1;
+    let mut brand_lv8 = synth_weapon("Aardvark", "Maliwan", WeaponFamily::Smg, "Rare", 8, 180, 25.0, None, 0.12, 2.0, 25);
+    brand_lv8.grade_index = 1;
+
+    let _ = inv.add_weapon_to_backpack(regular_leg);
+    let _ = inv.add_weapon_to_backpack(brand_b_lv10);
+    let _ = inv.add_weapon_to_backpack(brand_lv8);
+    let _ = inv.add_weapon_to_backpack(brand_a_lv10);
+    let _ = inv.add_weapon_to_backpack(mission_common);
+
+    inv.open(Some(0));
+    let v_all = inv
+        .build_overlay_view(None, 0, 0, 10, &[0; 6], &[0; 6])
+        .unwrap();
+    assert_eq!(v_all.backpack_rows[0].title, "Maliwan Quest Gun");
+    assert_eq!(v_all.backpack_rows[0].category_header.as_deref(), Some("MISSION WEAPONS"));
+    assert_eq!(v_all.backpack_rows[1].title, "Maliwan Volcano");
+    assert_eq!(v_all.backpack_rows[1].category_header.as_deref(), Some("WEAPONS"));
+
+    // BRANDS: grade_index asc (0 -> 1 -> 2), then within grade 1: level desc (10 > 8), then title asc (Alpha < Beta)!
+    inv.cycle_sort(2); // ALL -> TYPES -> BRANDS
+    assert_eq!(inv.sort_mode, InventorySortMode::Brands);
+    let v_brands = inv
+        .build_overlay_view(None, 0, 0, 10, &[0; 6], &[0; 6])
+        .unwrap();
+    let titles: Vec<&str> = v_brands.backpack_rows.iter().map(|r| r.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        vec![
+            "Maliwan Quest Gun",
+            "Maliwan Alpha",
+            "Maliwan Beta",
+            "Maliwan Aardvark",
+            "Maliwan Volcano",
+        ]
+    );
+}
+
+#[test]
+fn inspect_mode_open_close_toggle_orbit_zoom_and_escape_cancel() {
+    let mut inv = InventoryState::with_starter_items(8, Vec::new());
+    let loadout = PlayLoadout {
+        slots: vec![synth_weapon(
+            "Dart",
+            "Vladof",
+            WeaponFamily::Pistol,
+            "Rare",
+            8,
+            200,
+            70.0,
+            None,
+            0.12,
+            2.2,
+            20,
+        )],
+        active: 0,
+    };
+    inv.open(Some(0));
+    assert!(!inv.inspect_open);
+    // Empty unlocked weapon slot (slot 1 with only 1 equipped weapon) must not open Inspect.
+    inv.equipped_cursor = 1;
+    assert!(!inv.open_inspect(Some(&loadout)), "empty unlocked weapon slot cannot open Inspect");
+    inv.equipped_cursor = 0;
+    assert!(inv.toggle_inspect(Some(&loadout)));
+    assert!(inv.inspect_open);
+    assert_eq!(inv.inspect_zoom, INSPECT_ZOOM_DEFAULT);
+
+    // Orbit wraps yaw 0..360 and clamps pitch -70..=70; NaN is safely ignored.
+    assert!(inv.orbit_inspect(-30.0, 95.0));
+    assert!((inv.inspect_yaw_deg - 330.0).abs() < 1e-4);
+    assert!((inv.inspect_pitch_deg - INSPECT_PITCH_MAX_DEG).abs() < 1e-4);
+    assert!(inv.orbit_inspect(60.0, -200.0));
+    assert!((inv.inspect_yaw_deg - 30.0).abs() < 1e-4);
+    assert!((inv.inspect_pitch_deg - INSPECT_PITCH_MIN_DEG).abs() < 1e-4);
+    assert!(!inv.orbit_inspect(f32::NAN, f32::INFINITY));
+
+    // Zoom clamps 0.6..=2.0.
+    assert!(inv.zoom_inspect(5.0));
+    assert!((inv.inspect_zoom - INSPECT_ZOOM_MAX).abs() < 1e-4);
+    assert!(inv.zoom_inspect(-5.0));
+    assert!((inv.inspect_zoom - INSPECT_ZOOM_MIN).abs() < 1e-4);
+    assert!(!inv.zoom_inspect(f32::NAN));
+
+    // Navigation is frozen while Inspect is open.
+    let cursor_before = inv.equipped_cursor;
+    inv.move_selection(1, 4);
+    assert_eq!(inv.equipped_cursor, cursor_before);
+
+    // Overlay view surfaces inspect state.
+    let view = inv.build_overlay_view(None, 0, 0, 8, &[0; 6], &[0; 6]).unwrap();
+    assert!(view.inspect_open);
+    assert!((view.inspect_zoom - INSPECT_ZOOM_MIN).abs() < 1e-4);
+
+    // Escape closes Inspect without closing inventory.
+    assert!(inv.cancel_or_close().is_none());
+    assert!(!inv.inspect_open);
+    assert!(inv.is_open());
+}
+
+#[test]
+fn mouse_hover_click_scroll_mark_by_id_and_drag_drop_transfers() {
+    let mut loadout = Some(PlayLoadout::new(vec![
+        synth_weapon("W1", "Vladof", WeaponFamily::Pistol, "Common", 8, 40, 20.0, None, 0.2, 2.0, 12),
+        synth_weapon("W2", "Dahl", WeaponFamily::Smg, "Uncommon", 8, 60, 22.0, None, 0.12, 2.0, 25),
+    ]));
+    let mut inv = InventoryState::with_starter_items(8, Vec::new());
+    let mut extra_ids = Vec::new();
+    for i in 0..8 {
+        let id = inv
+            .add_weapon_to_backpack(synth_weapon(
+                &format!("Gun{i}"),
+                "Jakobs",
+                WeaponFamily::Pistol,
+                "Rare",
+                8,
+                100 + i * 10,
+                35.0,
+                None,
+                0.25,
+                1.8,
+                6,
+            ))
+            .unwrap();
+        extra_ids.push(id);
+    }
+    inv.open(Some(0));
+
+    // Hover equipped & hover backpack row return true on change and false on repeat.
+    assert!(inv.hover_equipped(4));
+    assert!(!inv.hover_equipped(4));
+    assert!(inv.hover_backpack_row(1));
+    assert!(!inv.hover_backpack_row(1));
+
+    // Scroll backpack clamps cleanly.
+    assert!(inv.scroll_backpack(2));
+    assert_eq!(inv.backpack_scroll, 2);
+    assert!(inv.scroll_backpack(-10));
+    assert_eq!(inv.backpack_scroll, 0);
+
+    // toggle_mark_by_id works for equipped weapons (1..=4), equipped gear, and backpack items.
+    assert!(inv.toggle_mark_by_id(1, true, loadout.as_ref()));
+    assert_eq!(inv.equipped_weapon_marks[0], ItemMark::Favorite);
+    let shield_id = inv.equipped_gear[GearSlotKind::Shield.index()].as_ref().unwrap().id;
+    assert!(inv.toggle_mark_by_id(shield_id, false, loadout.as_ref()));
+    assert_eq!(inv.equipped_gear[GearSlotKind::Shield.index()].as_ref().unwrap().mark, ItemMark::Junk);
+    assert!(inv.toggle_mark_by_id(extra_ids[0], true, loadout.as_ref()));
+    assert_eq!(inv.backpack.iter().find(|i| i.id() == extra_ids[0]).unwrap().mark(), ItemMark::Favorite);
+
+    // Double-click equipped slot 1 activates weapon slot 1.
+    let act = inv.click_equipped(1, true, &mut loadout);
+    assert!(act.active_slot_changed);
+    assert_eq!(loadout.as_ref().unwrap().active_index(), 1);
+
+    // Drag-and-drop: swap equipped weapon slots 0 <-> 1 (marks follow weapons).
+    let swap_eq = inv.drag_drop_transfer(
+        InventoryDragTarget::EquippedWeapon(0),
+        InventoryDragTarget::EquippedWeapon(1),
+        &mut loadout,
+    );
+    assert!(swap_eq.loadout_changed);
+    assert_eq!(loadout.as_ref().unwrap().slots[1].formatted_title(), "Vladof W1");
+    assert_eq!(inv.equipped_weapon_marks[1], ItemMark::Favorite);
+
+    // Drag-and-drop: backpack weapon onto equipped slot 0.
+    let bp_to_eq = inv.drag_drop_transfer(
+        InventoryDragTarget::BackpackItem(extra_ids[0]),
+        InventoryDragTarget::EquippedWeapon(0),
+        &mut loadout,
+    );
+    assert!(bp_to_eq.loadout_changed);
+    assert_eq!(loadout.as_ref().unwrap().slots[0].formatted_title(), "Jakobs Gun0");
+
+    // Drag-and-drop: backup Shield onto EquippedGear(Shield).
+    let backup_shield_id = inv
+        .backpack
+        .iter()
+        .find(|i| i.gear_slot() == Some(GearSlotKind::Shield))
+        .unwrap()
+        .id();
+    let gear_drop = inv.drag_drop_transfer(
+        InventoryDragTarget::BackpackItem(backup_shield_id),
+        InventoryDragTarget::EquippedGear(GearSlotKind::Shield),
+        &mut loadout,
+    );
+    assert!(gear_drop.gear_changed);
+    assert_eq!(inv.equipped_gear[0].as_ref().unwrap().title, "Pangolin Turtle Shield");
+
+    // Wrong gear slot drop is safely refused (no-op).
+    let bad_drop = inv.drag_drop_transfer(
+        InventoryDragTarget::BackpackItem(extra_ids[1]),
+        InventoryDragTarget::EquippedGear(GearSlotKind::Relic),
+        &mut loadout,
+    );
+    assert!(!bad_drop.gear_changed && !bad_drop.loadout_changed);
+
+    // Drag-and-drop: equipped weapon & gear -> BackpackZone unequips cleanly.
+    let un_w = inv.drag_drop_transfer(
+        InventoryDragTarget::EquippedWeapon(1),
+        InventoryDragTarget::BackpackZone,
+        &mut loadout,
+    );
+    assert!(un_w.loadout_changed);
+    assert_eq!(loadout.as_ref().unwrap().len(), 1);
+    let un_g = inv.drag_drop_transfer(
+        InventoryDragTarget::EquippedGear(GearSlotKind::Relic),
+        InventoryDragTarget::BackpackZone,
+        &mut loadout,
+    );
+    assert!(un_g.gear_changed);
+    assert!(inv.equipped_gear[GearSlotKind::Relic.index()].is_none());
+
+    // Double-click backpack weapon row equips into open weapon slot!
+    let eq_click = inv.click_backpack_row(0, true, &mut loadout);
+    assert!(eq_click.loadout_changed);
+    assert_eq!(loadout.as_ref().unwrap().len(), 2);
+}
+
+#[test]
+fn early_return_clears_compare_and_invalidates_cached_view() {
+    let mut inv = InventoryState::with_starter_items(8, Vec::new());
+    let mut loadout: Option<PlayLoadout> = None;
+    inv.open(Some(0));
+    inv.toggle_compare();
+    let v1 = inv
+        .build_overlay_view_arc(loadout.as_ref(), 100, 0, 8, &[0; 6], &[0; 6], 1)
+        .unwrap();
+    assert!(v1.compare_active);
+
+    // drop_selected early-returns on empty weapon loadout, but cleared compare_active must bump revision & drop cache.
+    assert!(inv.drop_selected(&mut loadout).is_none());
+    let v2 = inv
+        .build_overlay_view_arc(loadout.as_ref(), 100, 0, 8, &[0; 6], &[0; 6], 1)
+        .unwrap();
+    assert!(!v2.compare_active);
+    assert!(v2.revision > v1.revision);
+
+    // Same for unequip_selected and drag_drop_transfer on early returns.
+    inv.toggle_compare();
+    let v3 = inv
+        .build_overlay_view_arc(loadout.as_ref(), 100, 0, 8, &[0; 6], &[0; 6], 1)
+        .unwrap();
+    assert!(v3.compare_active);
+    let _ = inv.unequip_selected(&mut loadout);
+    let v4 = inv
+        .build_overlay_view_arc(loadout.as_ref(), 100, 0, 8, &[0; 6], &[0; 6], 1)
+        .unwrap();
+    assert!(!v4.compare_active);
+    assert!(v4.revision > v3.revision);
+
+    inv.toggle_compare();
+    let v5 = inv
+        .build_overlay_view_arc(loadout.as_ref(), 100, 0, 8, &[0; 6], &[0; 6], 1)
+        .unwrap();
+    assert!(v5.compare_active);
+    let _ = inv.drag_drop_transfer(
+        InventoryDragTarget::EquippedWeapon(0),
+        InventoryDragTarget::EquippedWeapon(1),
+        &mut loadout,
+    );
+    let v6 = inv
+        .build_overlay_view_arc(loadout.as_ref(), 100, 0, 8, &[0; 6], &[0; 6], 1)
+        .unwrap();
+    assert!(!v6.compare_active);
+    assert!(v6.revision > v5.revision);
+}

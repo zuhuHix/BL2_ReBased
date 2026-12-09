@@ -43,7 +43,7 @@ use ow_core::num::{cos_f64, exp_f64, sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::rand::{CrtRand, CrtStream, Rand15};
 use ow_core::{DetMap, DetSet, NotYet, ObjectPath, ParityMode};
 use ow_inventory::equip::natives::WEAPON_ALL_PARTS;
-use ow_items::cards::{CardText, weapon_card};
+use ow_items::cards::{CardText, MISSION_BALANCE_CLASS, WeaponCard, fun_stats_markup, weapon_card};
 use ow_items::data::{WeaponSlot, WeaponSpec};
 use ow_items::merge::{RollData, WEAPON_BALANCE_CLASSES};
 use ow_items::registry::{
@@ -189,6 +189,35 @@ pub fn normalize_rarity_name(band: Option<&str>) -> String {
         "seraph" | "pink" => "Seraph".to_string(),
         "pearlescent" | "pearl" | "cyan" => "Pearlescent".to_string(),
         _ => stripped.to_string(),
+    }
+}
+
+/// Normalizes an `ow_items::cards::WeaponCard::element` string into a BL2 Scaleform SWF frame name
+/// (`"fire"`, `"shock"`, `"corrosive"`, `"explosive"`, `"slag"`), returning `None` for non-elemental weapons.
+pub fn normalize_card_element(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "none" | "non" | "normal" => None,
+        "fire" | "incendiary" | "incindiary" | "burn" => Some("fire".to_string()),
+        "shock" | "electric" | "electrocute" => Some("shock".to_string()),
+        "corrosive" | "corrode" | "acid" => Some("corrosive".to_string()),
+        "explosive" | "explosion" | "blast" => Some("explosive".to_string()),
+        "slag" | "amp" => Some("slag".to_string()),
+        _ => {
+            if lower.contains("fire") || lower.contains("incind") || lower.contains("incend") {
+                Some("fire".to_string())
+            } else if lower.contains("shock") {
+                Some("shock".to_string())
+            } else if lower.contains("corros") {
+                Some("corrosive".to_string())
+            } else if lower.contains("explos") {
+                Some("explosive".to_string())
+            } else if lower.contains("slag") {
+                Some("slag".to_string())
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -650,6 +679,25 @@ pub struct LoadoutSlot {
     pub weapon_type_path: Option<String>,
     /// BL2 `MonetaryValue` (base sale value in Credits; `ow_items::cards::weapon_card` when rolled, fallback otherwise).
     pub monetary_value: i32,
+    /// BL2 Scaleform SWF elemental frame name (`"fire"`, `"shock"`, `"corrosive"`, `"explosive"`, `"slag"`),
+    /// retained from `ow_items::cards::weapon_card()` when rolled.
+    pub card_element: Option<String>,
+    /// BL2 elemental status damage-per-second from `ow_items::cards::weapon_card().status.status_dps`.
+    pub card_status_dps: Option<f32>,
+    /// BL2 elemental status effect chance (%) from `ow_items::cards::weapon_card().status.status_chance`.
+    pub card_status_chance: Option<f32>,
+    /// Exact `AttrPresent_WeaponSpread` remapped accuracy from `ow_items::cards::weapon_card().accuracy`.
+    pub card_accuracy: Option<f32>,
+    /// Card plain text lines (red flavor text, `Nx Weapon Zoom`, `Consumes N ammo per shot.`, custom presentations)
+    /// from `ow_items::cards::weapon_card().text_lines`.
+    pub card_text_lines: Vec<String>,
+    /// Scaleform Flash `<font color>` HTML markup from `ow_items::cards::fun_stats_markup(&card.text_lines)`
+    /// (for `ItemCard.SetFunStats`, matching `tools/hud_overlay/item_card.js:218`; never for browser HTML).
+    pub card_fun_stats_markup: Option<String>,
+    /// True when this weapon comes from a `MissionWeaponBalanceDefinition` (sorted first under `"MISSION WEAPONS"`).
+    pub mission_weapon: bool,
+    /// Manufacturer grade index (`Rolled::grade`) used by BL2's `BRANDS` sort comparator (`NATIVE_INVENTORY_SORT.md`).
+    pub grade_index: i32,
 }
 
 impl LoadoutSlot {
@@ -684,6 +732,14 @@ impl LoadoutSlot {
             balance_path: None,
             weapon_type_path: None,
             monetary_value,
+            card_element: None,
+            card_status_dps: None,
+            card_status_chance: None,
+            card_accuracy: None,
+            card_text_lines: Vec::new(),
+            card_fun_stats_markup: None,
+            mission_weapon: false,
+            grade_index: 0,
         }
     }
 
@@ -1324,10 +1380,8 @@ fn build_override_slot(
         extract_part_vector_overrides_from_holders(part_holders, packages, &typed_parts);
     let level = u32::try_from(spec.level.clamp(1, 80)).unwrap_or(1);
     let mut slot = LoadoutSlot::new(display_name, manufacturer, family, rarity_name, level, stats, gestalt);
-    if let Some(d) = data
-        && let Some(val) = weapon_sale_value(d, &recipe, i64::from(level))
-    {
-        slot.monetary_value = val;
+    if let Some(d) = data {
+        populate_weapon_card_fields(&mut slot, d, &recipe, i64::from(level));
     }
     slot.balance_path = spec.balance.clone();
     slot.weapon_type_path = Some(spec.definition.clone());
@@ -1347,11 +1401,48 @@ pub fn fallback_weapon_monetary_value(level: u32, rarity_name: &str) -> i32 {
     trunc_i32_f64((base * mult).max(1.0))
 }
 
-fn weapon_sale_value(data: &RollData, recipe: &WeaponRecipe, level: i64) -> Option<i32> {
+/// Applies all evaluated [`WeaponCard`] fields onto `slot` (sale value, BL2 SWF element frame name, status DPS &
+/// chance, exact `AttrPresent_WeaponSpread` accuracy, plain card text lines, and Scaleform Flash fun-stats markup).
+pub fn apply_weapon_card_to_slot(slot: &mut LoadoutSlot, card: &WeaponCard) {
+    if let Some(val) = card.sale_value
+        && let Ok(clamped) = i32::try_from(val.clamp(1, 99_999_999))
+    {
+        slot.monetary_value = clamped;
+    }
+    slot.card_element = card.element.as_deref().and_then(normalize_card_element);
+    if let Some(status) = &card.status {
+        slot.card_status_dps = status
+            .status_dps
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v as f32);
+        slot.card_status_chance = status
+            .status_chance
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v as f32);
+    } else {
+        slot.card_status_dps = None;
+        slot.card_status_chance = None;
+    }
+    slot.card_accuracy = card.accuracy.filter(|v| v.is_finite()).map(|v| v as f32);
+    slot.card_text_lines = card
+        .text_lines
+        .iter()
+        .map(|line| line.text.clone())
+        .filter(|t| !t.is_empty())
+        .collect();
+    slot.card_fun_stats_markup = fun_stats_markup(&card.text_lines);
+}
+
+fn populate_weapon_card_fields(slot: &mut LoadoutSlot, data: &RollData, recipe: &WeaponRecipe, level: i64) {
+    if let Some(bal) = recipe.balance.as_deref() {
+        let cls = data.class_of(bal);
+        let short_cls = cls.rsplit('.').next().unwrap_or(&cls);
+        slot.mission_weapon = short_cls == MISSION_BALANCE_CLASS;
+    }
     let stats_data = StatsData::new(data);
-    let card = weapon_card(&stats_data, recipe, level, &CardText::default()).ok()?;
-    let val = card.sale_value?;
-    i32::try_from(val.clamp(1, 99_999_999)).ok()
+    if let Ok(card) = weapon_card(&stats_data, recipe, level, &CardText::default()) {
+        apply_weapon_card_to_slot(slot, &card);
+    }
 }
 
 /// Rolls Maya's starter 4-slot weapon loadout from the player's installed cooked `.upk` packages using `ow-items`
@@ -1509,9 +1600,8 @@ pub fn roll_starter_loadout_with_report(
             let level = u32::try_from(rolled.level.clamp(1, 80)).unwrap_or(1);
 
             let mut slot = LoadoutSlot::new(display_name, maker, family, rarity_name, level, stats, gestalt);
-            if let Some(val) = weapon_sale_value(&data, &recipe, i64::from(level)) {
-                slot.monetary_value = val;
-            }
+            populate_weapon_card_fields(&mut slot, &data, &recipe, i64::from(level));
+            slot.grade_index = rolled.grade.map_or(0, |g| i32::try_from(g).unwrap_or(i32::MAX));
             slot.balance_path = Some(rolled.balance);
             slot.weapon_type_path = Some(rolled.definition);
             rolled_slot = Some(slot);
@@ -1652,9 +1742,8 @@ pub fn roll_weapon_pool(
             let rarity_name = normalize_rarity_name(rolled.rarity.band.as_deref());
             let item_level = u32::try_from(rolled.level.clamp(1, 80)).unwrap_or(1);
             let mut slot = LoadoutSlot::new(display_name, maker, family, rarity_name, item_level, stats, gestalt);
-            if let Some(val) = weapon_sale_value(&data, &recipe, i64::from(item_level)) {
-                slot.monetary_value = val;
-            }
+            populate_weapon_card_fields(&mut slot, &data, &recipe, i64::from(item_level));
+            slot.grade_index = rolled.grade.map_or(0, |g| i32::try_from(g).unwrap_or(i32::MAX));
             slot.balance_path = Some(rolled.balance);
             slot.weapon_type_path = Some(rolled.definition);
             rolled_slot = Some(slot);
