@@ -32,6 +32,18 @@ pub struct SegmentActions {
     pub phaselock: bool,
     /// Optional 1-based weapon slot switch (`1`..=`4`) on the segment's first tick (lane G4).
     pub slot_select: Option<u8>,
+    /// Toggle Inventory / ECHO menu on the segment's first tick (lane INV3).
+    pub inventory_toggle: bool,
+    /// Toggle side-by-side Inventory compare mode on the segment's first tick (lane INV3).
+    pub inv_compare: bool,
+    /// Inventory vertical selection delta (`-1` up, `+1` down) on the segment's first tick (lane INV3).
+    pub inv_nav: i32,
+    /// Inventory horizontal panel target (`-1` Equipped / left, `+1` Backpack / right) on first tick (lane INV3).
+    pub inv_panel_dir: i32,
+    /// Inventory backpack sort cycle delta on first tick (lane INV3).
+    pub inv_sort: i32,
+    /// Inventory confirm / equip / swap action on first tick (lane INV3).
+    pub inv_equip: bool,
 }
 
 impl SegmentActions {
@@ -41,11 +53,26 @@ impl SegmentActions {
             reload: false,
             phaselock: false,
             slot_select: None,
+            inventory_toggle: false,
+            inv_compare: false,
+            inv_nav: 0,
+            inv_panel_dir: 0,
+            inv_sort: 0,
+            inv_equip: false,
         }
     }
 
     pub const fn any(&self) -> bool {
-        self.interact || self.reload || self.phaselock || self.slot_select.is_some()
+        self.interact
+            || self.reload
+            || self.phaselock
+            || self.slot_select.is_some()
+            || self.inventory_toggle
+            || self.inv_compare
+            || self.inv_nav != 0
+            || self.inv_panel_dir != 0
+            || self.inv_sort != 0
+            || self.inv_equip
     }
 }
 
@@ -83,11 +110,27 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
     if lower == "0" || lower == "wait" {
         return Ok((false, false, SegmentActions::none()));
     }
-    // Named word or comma-separated words (e.g. `interact`, `fire,reload`, `phaselock`, `slot2`).
+    // Named word or comma-separated words (e.g. `interact`, `fire,reload`, `phaselock`, `slot2`, `inventory`).
     if lower.contains(',')
         || matches!(
             lower.as_str(),
-            "jump" | "fire" | "interact" | "reload" | "phaselock" | "slot1" | "slot2" | "slot3" | "slot4"
+            "jump"
+                | "fire"
+                | "interact"
+                | "reload"
+                | "phaselock"
+                | "slot1"
+                | "slot2"
+                | "slot3"
+                | "slot4"
+                | "inventory"
+                | "inv_compare"
+                | "inv_up"
+                | "inv_down"
+                | "inv_left"
+                | "inv_right"
+                | "inv_sort"
+                | "inv_equip"
         )
     {
         let mut jump = false;
@@ -105,9 +148,17 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 "slot2" => extra.slot_select = Some(2),
                 "slot3" => extra.slot_select = Some(3),
                 "slot4" => extra.slot_select = Some(4),
+                "inventory" => extra.inventory_toggle = true,
+                "inv_compare" => extra.inv_compare = true,
+                "inv_up" => extra.inv_nav = extra.inv_nav.saturating_sub(1),
+                "inv_down" => extra.inv_nav = extra.inv_nav.saturating_add(1),
+                "inv_left" => extra.inv_panel_dir = -1,
+                "inv_right" => extra.inv_panel_dir = 1,
+                "inv_sort" => extra.inv_sort = extra.inv_sort.saturating_add(1),
+                "inv_equip" => extra.inv_equip = true,
                 other => {
                     return Err(format!(
-                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, or wait)"
+                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, or wait)"
                     ));
                 }
             }
@@ -206,6 +257,86 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             "phaselock",
             SegmentActions {
                 phaselock: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "inventory" => (
+            "inventory",
+            SegmentActions {
+                inventory_toggle: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "inv_compare" => (
+            "inv_compare",
+            SegmentActions {
+                inv_compare: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "inv_up" => (
+            "inv_up",
+            SegmentActions {
+                inv_nav: -1,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "inv_down" => (
+            "inv_down",
+            SegmentActions {
+                inv_nav: 1,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "inv_left" => (
+            "inv_left",
+            SegmentActions {
+                inv_panel_dir: -1,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "inv_right" => (
+            "inv_right",
+            SegmentActions {
+                inv_panel_dir: 1,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "inv_sort" => (
+            "inv_sort",
+            SegmentActions {
+                inv_sort: 1,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "inv_equip" => (
+            "inv_equip",
+            SegmentActions {
+                inv_equip: true,
                 ..SegmentActions::none()
             },
             false,

@@ -1258,7 +1258,7 @@ fn play(
             .parent()
             .and_then(|parent| ow_core::install::resolve(parent, "Localization/INT").ok().flatten())
             .filter(|dir| dir.is_dir());
-        match ow_assets::swf_movie::convert_hud_bundle(&install.cooked, loc_dir.as_deref()) {
+        let mut ui_layer = match ow_assets::swf_movie::convert_hud_bundle(&install.cooked, loc_dir.as_deref()) {
             Ok(bundle) => {
                 println!(
                     "hud: loaded native BL2 UI_HUD.HUD ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
@@ -1267,13 +1267,38 @@ fn play(
                     bundle.hud_swf.len() / 1024,
                     millis(hud_started.elapsed()),
                 );
-                drawer = drawer.with_ui(WindowedUiLayer::with_bl2_hud(bundle));
+                Some(WindowedUiLayer::with_bl2_hud(bundle))
             }
             Err(e) => {
                 println!(
                     "hud: native BL2 UI_HUD.HUD unavailable ({e}); falling back to legacy overlay"
                 );
+                None
             }
+        };
+        let inv_started = Instant::now();
+        match ow_assets::swf_movie::convert_status_menu_bundle_with_loc(&install.cooked, loc_dir.as_deref()) {
+            Ok(inv_bundle) => {
+                println!(
+                    "inventory ui: loaded native BL2 UI_StatusMenu.StatusMenu ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
+                    inv_bundle.movies.len(),
+                    inv_bundle.virtual_assets.len(),
+                    inv_bundle.status_menu_swf.len() / 1024,
+                    millis(inv_started.elapsed()),
+                );
+                ui_layer = Some(match ui_layer {
+                    Some(layer) => layer.with_bl2_inventory(inv_bundle),
+                    None => WindowedUiLayer::new().with_bl2_inventory(inv_bundle),
+                });
+            }
+            Err(e) => {
+                println!(
+                    "inventory ui: native BL2 UI_StatusMenu.StatusMenu unavailable ({e}); using ECHO overlay"
+                );
+            }
+        }
+        if let Some(layer) = ui_layer {
+            drawer = drawer.with_ui(layer);
         }
     }
     let audio = if scripted {

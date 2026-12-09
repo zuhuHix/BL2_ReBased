@@ -14,6 +14,10 @@ use ow_core::num::pow_f64;
 
 use crate::down::DownPhase;
 use crate::frame::Mat4;
+use crate::inventory::{
+    BACKPACK_VISIBLE_ROWS, CompareArrow, GearSlotKind, InventoryItemCardView, InventoryOverlayView,
+    InventoryPanelFocus, ItemMark,
+};
 use crate::sim::{HudSnapshot, LoadoutHudView, ShotView};
 use crate::vendors::{VendorOverlayView, VendorTab};
 
@@ -21,8 +25,9 @@ use crate::vendors::{VendorOverlayView, VendorTab};
 pub const MARKER_STEPS: u64 = 120;
 /// Legacy cap for basic debug rects (kept for existing callers/tests).
 pub const MAX_RECTS: usize = 24;
-/// GPU vertex buffer capacity in rectangles, large enough for compact 5x7 bitmap HUD text and vendor shop overlay.
-const GPU_MAX_RECTS: usize = 24_576;
+/// GPU vertex buffer capacity in rectangles, large enough for full side-by-side ECHO Inventory compare cards,
+/// equipped slots, backpack rows, ammo/currency footer, and 5x7 bitmap glyphs without truncation.
+const GPU_MAX_RECTS: usize = 65_536;
 
 /// A filled rectangle: pixels `x0..x1` by `y0..y1` (top left origin) in an sRGB colour.
 #[non_exhaustive]
@@ -75,6 +80,26 @@ const VENDOR_TOAST_OK_BG: [u8; 4] = [22, 68, 44, 238];
 const VENDOR_TOAST_ERR_BG: [u8; 4] = [96, 24, 28, 242];
 const VENDOR_PRICE_CANT_AFFORD: [u8; 4] = [232, 82, 82, 255];
 const VENDOR_SOLD_OUT_TEXT: [u8; 4] = [132, 140, 152, 255];
+const INV_SCRIM: [u8; 4] = [5, 10, 18, 174];
+const INV_PANEL_BG_STANDALONE: [u8; 4] = [11, 19, 30, 232];
+const INV_PANEL_BG_NATIVE: [u8; 4] = [10, 18, 30, 206];
+const INV_HEADER_BG: [u8; 4] = [16, 28, 46, 240];
+const INV_SUBHEADER_BG: [u8; 4] = [18, 34, 54, 214];
+const INV_ROW_BG: [u8; 4] = [18, 28, 42, 216];
+const INV_ROW_SELECTED: [u8; 4] = [32, 58, 86, 242];
+const INV_CARD_BG: [u8; 4] = [12, 21, 34, 238];
+const INV_CYAN: [u8; 4] = [68, 206, 242, 255];
+const INV_GOLD: [u8; 4] = [250, 204, 52, 255];
+const INV_COMPARE_GREEN: [u8; 4] = [76, 224, 118, 255];
+const INV_ARROW_BETTER: [u8; 4] = [72, 232, 104, 255];
+const INV_ARROW_WORSE: [u8; 4] = [240, 74, 74, 255];
+const INV_ARROW_EQUAL: [u8; 4] = [138, 158, 178, 255];
+const INV_ERIDIUM: [u8; 4] = [210, 120, 255, 255];
+const INV_FLAVOR_RED: [u8; 4] = [238, 92, 84, 255];
+const INV_SWAP_BANNER_BG: [u8; 4] = [64, 46, 12, 242];
+const INV_FAV_BG: [u8; 4] = [78, 60, 14, 235];
+const INV_JUNK_BG: [u8; 4] = [96, 28, 32, 235];
+const INV_DIM_BORDER: [u8; 4] = [44, 66, 88, 220];
 
 fn linear_channel_to_srgb_u8(linear: f32) -> u8 {
     if !linear.is_finite() || linear <= 0.0 {
@@ -146,6 +171,10 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00100, 0b01000],
         '>' => [0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000],
         '<' => [0b00001, 0b00010, 0b00100, 0b01000, 0b00100, 0b00010, 0b00001],
+        '*' => [0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000],
+        '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
+        '^' => [0b00100, 0b01010, 0b10001, 0b00000, 0b00000, 0b00000, 0b00000],
+        '?' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100],
         _ => [0; 7],
     }
 }
@@ -528,6 +557,993 @@ pub fn rects_vendor_overlay(width: u32, height: u32, view: &VendorOverlayView) -
         footer_y0 + 7.0,
         small_scale,
         &fit_text(footer, max_f),
+        HUD_TEXT_SUB,
+    );
+
+    out
+}
+
+fn srgb_from_linear_rgb(rgb: [f32; 3]) -> [u8; 4] {
+    [
+        linear_channel_to_srgb_u8(rgb[0]),
+        linear_channel_to_srgb_u8(rgb[1]),
+        linear_channel_to_srgb_u8(rgb[2]),
+        255,
+    ]
+}
+
+fn push_frame_outline(out: &mut Vec<Rect>, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, color: [u8; 4]) {
+    out.push(Rect::new(x0, y0, x1, y0 + t, color));
+    out.push(Rect::new(x0, y1 - t, x1, y1, color));
+    out.push(Rect::new(x0, y0, x0 + t, y1, color));
+    out.push(Rect::new(x1 - t, y0, x1, y1, color));
+}
+
+fn push_compare_arrow(out: &mut Vec<Rect>, cx: f32, cy: f32, half_h: f32, arrow: CompareArrow) {
+    match arrow {
+        CompareArrow::None => {}
+        CompareArrow::Equal => {
+            out.push(Rect::new(cx - 4.0, cy - 2.5, cx + 4.0, cy - 0.8, INV_ARROW_EQUAL));
+            out.push(Rect::new(cx - 4.0, cy + 0.8, cx + 4.0, cy + 2.5, INV_ARROW_EQUAL));
+        }
+        CompareArrow::Better => {
+            let steps = 5usize;
+            let row_h = (half_h * 2.0) / (steps as f32);
+            for i in 0..steps {
+                let frac = (i as f32 + 1.0) / (steps as f32);
+                let hw = (half_h * frac).max(1.2);
+                let ry0 = cy - half_h + (i as f32) * row_h;
+                out.push(Rect::new(cx - hw, ry0, cx + hw, ry0 + row_h + 0.25, INV_ARROW_BETTER));
+            }
+        }
+        CompareArrow::Worse => {
+            let steps = 5usize;
+            let row_h = (half_h * 2.0) / (steps as f32);
+            for i in 0..steps {
+                let frac = ((steps - i) as f32) / (steps as f32);
+                let hw = (half_h * frac).max(1.2);
+                let ry0 = cy - half_h + (i as f32) * row_h;
+                out.push(Rect::new(cx - hw, ry0, cx + hw, ry0 + row_h + 0.25, INV_ARROW_WORSE));
+            }
+        }
+    }
+}
+
+fn push_mark_badge(out: &mut Vec<Rect>, right_x: f32, y0: f32, scale: f32, mark: ItemMark) -> f32 {
+    let (label, bg, fg) = match mark {
+        ItemMark::None => return 0.0,
+        ItemMark::Favorite => ("*FAV", INV_FAV_BG, INV_GOLD),
+        ItemMark::Junk => ("JUNK", INV_JUNK_BG, INV_ARROW_WORSE),
+    };
+    let char_w = 6.0 * scale;
+    let pad_x = 4.0;
+    let pad_y = 2.0;
+    let bw = (label.chars().count() as f32) * char_w - scale + pad_x * 2.0;
+    let bh = 7.0 * scale + pad_y * 2.0;
+    let bx0 = right_x - bw;
+    out.push(Rect::new(bx0, y0, right_x, y0 + bh, bg));
+    push_frame_outline(out, bx0, y0, right_x, y0 + bh, 1.0, fg);
+    push_bitmap_text(out, bx0 + pad_x, y0 + pad_y, scale, label, fg);
+    bw + 4.0
+}
+
+fn wrap_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    if max_chars == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let add_len = if current.is_empty() {
+            word.chars().count()
+        } else {
+            current.chars().count() + 1 + word.chars().count()
+        };
+        if add_len <= max_chars {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        } else {
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                if lines.len() >= max_lines {
+                    break;
+                }
+            }
+            if word.chars().count() > max_chars {
+                current = fit_text(word, max_chars);
+            } else {
+                current.push_str(word);
+            }
+        }
+    }
+    if !current.is_empty() && lines.len() < max_lines {
+        lines.push(current);
+    }
+    lines
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_inventory_item_card(
+    out: &mut Vec<Rect>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    card: &InventoryItemCardView,
+    is_compare_card: bool,
+    player_level: u32,
+    title_scale: f32,
+    body_scale: f32,
+    tiny_scale: f32,
+) {
+    let w = (x1 - x0).max(80.0);
+    let pad = 12.0;
+    let inner_x0 = x0 + pad;
+    let inner_x1 = x1 - pad;
+    let inner_w = (inner_x1 - inner_x0).max(40.0);
+
+    let frame_col = if is_compare_card { INV_COMPARE_GREEN } else { INV_GOLD };
+    let rarity_srgb = srgb_from_linear_rgb(card.rarity_color);
+
+    out.push(Rect::new(x0, y0, x1, y1, INV_CARD_BG));
+    push_frame_outline(out, x0, y0, x1, y1, 2.0, frame_col);
+    // Top rarity accent bar inside the frame.
+    out.push(Rect::new(x0 + 2.0, y0 + 2.0, x1 - 2.0, y0 + 7.0, rarity_srgb));
+
+    let title_char_w = 6.0 * title_scale;
+    let body_char_w = 6.0 * body_scale;
+    let tiny_char_w = 6.0 * tiny_scale;
+    let title_h = 7.0 * title_scale;
+    let body_h = 7.0 * body_scale;
+    let tiny_h = 7.0 * tiny_scale;
+
+    // Header role tag + Level requirement.
+    let mut cy = y0 + 13.0;
+    let role_tag = if is_compare_card {
+        "EQUIPPED COMPARE"
+    } else if card.active_weapon {
+        "EQUIPPED - ACTIVE"
+    } else if card.equipped {
+        "EQUIPPED"
+    } else {
+        "SELECTED ITEM"
+    };
+    push_bitmap_text(out, inner_x0, cy, tiny_scale, role_tag, frame_col);
+
+    let lvl_str = format!("LV {}", card.level);
+    let lvl_w = (lvl_str.chars().count() as f32) * tiny_char_w;
+    let lvl_col = if card.level > player_level {
+        INV_ARROW_WORSE
+    } else {
+        HUD_TEXT_MAIN
+    };
+    push_bitmap_text(out, inner_x1 - lvl_w, cy, tiny_scale, &lvl_str, lvl_col);
+    cy += tiny_h + 7.0;
+
+    // Item title (wrapped up to 2 lines in rarity color).
+    let max_title_chars = (inner_w / title_char_w).floor().max(8.0) as usize;
+    let title_lines = wrap_lines(&card.title, max_title_chars, 2);
+    for line in &title_lines {
+        push_bitmap_text(out, inner_x0, cy, title_scale, line, rarity_srgb);
+        cy += title_h + 4.0;
+    }
+
+    // Manufacturer + item type subtitle + optional Fav/Junk badge.
+    let badge_used = push_mark_badge(out, inner_x1, cy - 2.0, tiny_scale, card.mark);
+    let sub_raw = format!("{} {}", card.manufacturer, card.item_type_label);
+    let max_sub_chars = ((inner_w - badge_used) / tiny_char_w).floor().max(8.0) as usize;
+    push_bitmap_text(
+        out,
+        inner_x0,
+        cy + 1.0,
+        tiny_scale,
+        &fit_text(&sub_raw, max_sub_chars),
+        HUD_TEXT_SUB,
+    );
+    cy += tiny_h + 10.0;
+
+    // Divider line.
+    out.push(Rect::new(inner_x0, cy, inner_x1, cy + 1.0, INV_DIM_BORDER));
+    cy += 10.0;
+
+    // Reserve footer strip at bottom of card.
+    let footer_h = body_h + 14.0;
+    let footer_y0 = y1 - footer_h - 2.0;
+
+    // Stat rows with right-aligned values and crisp green/red compare arrows.
+    let row_pitch = (body_h + 11.0).max(22.0);
+    let arrow_col_w = 16.0;
+    for (idx, stat) in card.stats.iter().enumerate() {
+        if cy + row_pitch > footer_y0 - 4.0 {
+            break;
+        }
+        if idx % 2 == 0 {
+            out.push(Rect::new(
+                inner_x0 - 4.0,
+                cy - 3.0,
+                inner_x1 + 4.0,
+                cy + body_h + 5.0,
+                [18, 30, 46, 150],
+            ));
+        }
+        let val_w = (stat.display.chars().count() as f32) * body_char_w;
+        let has_arrow = !is_compare_card && stat.compare != CompareArrow::None;
+        let val_right = if has_arrow {
+            inner_x1 - arrow_col_w
+        } else {
+            inner_x1 - 2.0
+        };
+        let label_avail = (val_right - val_w - 8.0 - inner_x0).max(24.0);
+        let max_lbl = (label_avail / tiny_char_w).floor().max(6.0) as usize;
+        push_bitmap_text(
+            out,
+            inner_x0,
+            cy + (body_h - tiny_h) * 0.5,
+            tiny_scale,
+            &fit_text(&stat.label, max_lbl),
+            HUD_TEXT_SUB,
+        );
+        let val_col = if !is_compare_card {
+            match stat.compare {
+                CompareArrow::Better => INV_ARROW_BETTER,
+                CompareArrow::Worse => INV_ARROW_WORSE,
+                CompareArrow::Equal | CompareArrow::None => HUD_TEXT_MAIN,
+            }
+        } else {
+            HUD_TEXT_MAIN
+        };
+        push_bitmap_text(out, val_right - val_w, cy, body_scale, &stat.display, val_col);
+        if has_arrow {
+            push_compare_arrow(
+                out,
+                inner_x1 - arrow_col_w * 0.45,
+                cy + body_h * 0.5,
+                (body_h * 0.45).clamp(4.0, 6.0),
+                stat.compare,
+            );
+        }
+        cy += row_pitch;
+    }
+
+    // Optional flavor / special notes block above the card footer.
+    if let Some(flavor) = card.flavor.as_deref()
+        && !flavor.trim().is_empty()
+        && cy + tiny_h + 12.0 < footer_y0
+    {
+        cy += 4.0;
+        out.push(Rect::new(inner_x0, cy, inner_x1, cy + 1.0, INV_DIM_BORDER));
+        cy += 8.0;
+        let avail_lines = (((footer_y0 - 6.0 - cy) / (tiny_h + 4.0)).floor() as usize).clamp(1, 3);
+        let max_fl = (inner_w / tiny_char_w).floor().max(10.0) as usize;
+        let flavor_col = if card.is_weapon { INV_FLAVOR_RED } else { [186, 218, 240, 255] };
+        for line in wrap_lines(flavor, max_fl, avail_lines) {
+            push_bitmap_text(out, inner_x0, cy, tiny_scale, &line, flavor_col);
+            cy += tiny_h + 4.0;
+        }
+    }
+
+    // Card footer: rarity badge left, `$VALUE` right.
+    out.push(Rect::new(x0 + 2.0, footer_y0, x1 - 2.0, y1 - 2.0, INV_HEADER_BG));
+    out.push(Rect::new(x0 + 2.0, footer_y0, x1 - 2.0, footer_y0 + 1.0, INV_DIM_BORDER));
+    let rar_max = ((w * 0.45) / tiny_char_w).floor().max(5.0) as usize;
+    push_bitmap_text(
+        out,
+        inner_x0,
+        footer_y0 + (footer_h - tiny_h) * 0.5,
+        tiny_scale,
+        &fit_text(&card.rarity_name, rar_max),
+        rarity_srgb,
+    );
+    let val_str = format!("${}", card.monetary_value.max(0));
+    let vw = (val_str.chars().count() as f32) * body_char_w;
+    push_bitmap_text(
+        out,
+        inner_x1 - vw,
+        footer_y0 + (footer_h - body_h) * 0.5,
+        body_scale,
+        &val_str,
+        INV_GOLD,
+    );
+}
+
+/// Builds a crisp, readable Borderlands ECHO Inventory & Backpack screen from
+/// [`InventoryOverlayView`] (lane INV3; **UNVERIFIED** host UI stand-in).
+///
+/// Works cleanly in both modes:
+/// - `native_statusmenu_active == false`: renders a complete self-contained ECHO Inventory screen
+///   (dimming scrim, top ECHO tabs, Equipped weapons + 2x2 Gear, Backpack list with sort mode and
+///   sub-headers, Selected & Compare stat cards with green/red arrows, Ammo/Currency footer,
+///   Pending Swap banner, Toast, and PC keybind strip).
+/// - `native_statusmenu_active == true`: layers cleanly inside native BL2 `UI_StatusMenu.StatusMenu`'s
+///   translucent curved glass (`ring`), `scanlines`, and top ECHO tab bar (`header`), omitting the
+///   redundant opaque scrim and duplicate top tab strip so there is zero overlapping/double-drawn text.
+pub fn rects_inventory_overlay(
+    width: u32,
+    height: u32,
+    view: &InventoryOverlayView,
+    native_statusmenu_active: bool,
+) -> Vec<Rect> {
+    if width < 320 || height < 240 {
+        return Vec::new();
+    }
+    let (w, h) = (width as f32, height as f32);
+    let compact_w = width < 1060;
+    let title_scale: f32 = if compact_w { 1.25 } else { 1.5 };
+    let body_scale: f32 = if compact_w { 1.15 } else { 1.35 };
+    let tiny_scale: f32 = if compact_w { 1.0 } else { 1.15 };
+    let header_scale: f32 = if compact_w { 1.35 } else { 1.7 };
+
+    let body_char_w = 6.0 * body_scale;
+    let tiny_char_w = 6.0 * tiny_scale;
+    let header_char_w = 6.0 * header_scale;
+    let body_h = 7.0 * body_scale;
+    let tiny_h = 7.0 * tiny_scale;
+    let header_h = 7.0 * header_scale;
+
+    let panel_bg = if native_statusmenu_active {
+        INV_PANEL_BG_NATIVE
+    } else {
+        INV_PANEL_BG_STANDALONE
+    };
+
+    let mut out = Vec::with_capacity(2048);
+
+    // 1. Standalone dimming backdrop + top ECHO tab bar when native StatusMenu SWF is not active.
+    let margin_x = (w * 0.02).clamp(12.0, 26.0);
+    let content_top = if native_statusmenu_active {
+        // Leave room at top for native BL2 `UI_StatusMenu.StatusMenu` header tabs & curved ECHO bezel,
+        // and place a compact character-level badge on the top-left (well clear of the centered-right native header).
+        let top_band = (h * 0.12).clamp(64.0, 92.0);
+        let char_badge = format!("MAYA  LV {:02}", view.player_level);
+        let badge_w = ((char_badge.chars().count() as f32) * header_char_w + 24.0).min(w * 0.30);
+        let badge_h = (header_h + 18.0).clamp(28.0, 42.0);
+        let badge_y0 = ((top_band - badge_h) * 0.5).max(16.0);
+        let badge_y1 = badge_y0 + badge_h;
+        out.push(Rect::new(margin_x, badge_y0, margin_x + badge_w, badge_y1, INV_HEADER_BG));
+        out.push(Rect::new(margin_x, badge_y0, margin_x + 4.0, badge_y1, INV_GOLD));
+        push_frame_outline(&mut out, margin_x, badge_y0, margin_x + badge_w, badge_y1, 1.0, INV_CYAN);
+        push_bitmap_text(
+            &mut out,
+            margin_x + 12.0,
+            badge_y0 + (badge_h - header_h) * 0.5,
+            header_scale,
+            &char_badge,
+            INV_CYAN,
+        );
+        top_band
+    } else {
+        out.push(Rect::new(0.0, 0.0, w, h, INV_SCRIM));
+        let bar_y0 = 14.0;
+        let bar_h = (header_h + 22.0).clamp(34.0, 48.0);
+        let bar_y1 = bar_y0 + bar_h;
+        out.push(Rect::new(margin_x, bar_y0, w - margin_x, bar_y1, INV_HEADER_BG));
+        out.push(Rect::new(margin_x, bar_y0, w - margin_x, bar_y0 + 2.0, INV_CYAN));
+        out.push(Rect::new(margin_x, bar_y1 - 2.0, w - margin_x, bar_y1, INV_DIM_BORDER));
+        out.push(Rect::new(margin_x, bar_y0, margin_x + 4.0, bar_y1, INV_GOLD));
+
+        let tabs = [
+            ("1 MISSIONS", false),
+            ("2 MAP", false),
+            ("3 INVENTORY", true),
+            ("4 SKILLS", false),
+            ("5 CHALLENGES", false),
+        ];
+        let mut tx = margin_x + 14.0;
+        for (label, active) in tabs {
+            let tw = (label.chars().count() as f32) * tiny_char_w + 16.0;
+            if tx + tw > w - margin_x - 240.0 {
+                break;
+            }
+            if active {
+                out.push(Rect::new(tx, bar_y0 + 5.0, tx + tw, bar_y1 - 5.0, INV_GOLD));
+                push_bitmap_text(
+                    &mut out,
+                    tx + 8.0,
+                    bar_y0 + (bar_h - tiny_h) * 0.5,
+                    tiny_scale,
+                    label,
+                    PROMPT_KEYCAP_TEXT,
+                );
+            } else {
+                out.push(Rect::new(tx, bar_y0 + 5.0, tx + tw, bar_y1 - 5.0, INV_ROW_BG));
+                push_bitmap_text(
+                    &mut out,
+                    tx + 8.0,
+                    bar_y0 + (bar_h - tiny_h) * 0.5,
+                    tiny_scale,
+                    label,
+                    HUD_TEXT_SUB,
+                );
+            }
+            tx += tw + 8.0;
+        }
+
+        let char_badge = format!("MAYA LV {:02}", view.player_level);
+        let cw = (char_badge.chars().count() as f32) * header_char_w;
+        push_bitmap_text(
+            &mut out,
+            w - margin_x - 14.0 - cw,
+            bar_y0 + (bar_h - header_h) * 0.5,
+            header_scale,
+            &char_badge,
+            INV_CYAN,
+        );
+        bar_y1 + 10.0
+    };
+
+    // 2. Reserve bottom keybind strip + ammo/currency bar.
+    let margin_bottom = (h * 0.018).clamp(10.0, 18.0);
+    let keybind_h = (tiny_h + 14.0).clamp(22.0, 28.0);
+    let keybind_y0 = h - margin_bottom - keybind_h;
+    let keybind_y1 = keybind_y0 + keybind_h;
+
+    let ammo_h = (tiny_h * 2.0 + 16.0).clamp(34.0, 44.0);
+    let ammo_y0 = keybind_y0 - 6.0 - ammo_h;
+    let ammo_y1 = ammo_y0 + ammo_h;
+
+    // Optional Pending Swap banner at top of content band.
+    let mut main_y0 = content_top;
+    if let Some(swap_label) = view.pending_swap_label.as_deref() {
+        let banner_h = (body_h + 12.0).clamp(22.0, 28.0);
+        out.push(Rect::new(margin_x, main_y0, w - margin_x, main_y0 + banner_h, INV_SWAP_BANNER_BG));
+        push_frame_outline(&mut out, margin_x, main_y0, w - margin_x, main_y0 + banner_h, 1.5, INV_GOLD);
+        let banner_txt = format!("SWAP MODE: {swap_label}  |  [ENTER/E] CONFIRM  [ESC] CANCEL");
+        let max_b = ((w - margin_x * 2.0 - 20.0) / tiny_char_w).floor().max(16.0) as usize;
+        push_bitmap_text(
+            &mut out,
+            margin_x + 10.0,
+            main_y0 + (banner_h - tiny_h) * 0.5,
+            tiny_scale,
+            &fit_text(&banner_txt, max_b),
+            INV_GOLD,
+        );
+        main_y0 += banner_h + 6.0;
+    }
+
+    // Optional feedback toast strip just above the Ammo/Currency bar.
+    let mut main_y1 = ammo_y0 - 8.0;
+    if let Some((toast_msg, is_err)) = view.toast.as_ref() {
+        let toast_h = (tiny_h + 12.0).clamp(20.0, 26.0);
+        let ty0 = main_y1 - toast_h;
+        let bg = if *is_err { VENDOR_TOAST_ERR_BG } else { VENDOR_TOAST_OK_BG };
+        let accent = if *is_err { INV_ARROW_WORSE } else { INV_GOLD };
+        out.push(Rect::new(margin_x, ty0, w - margin_x, main_y1, bg));
+        out.push(Rect::new(margin_x, ty0, margin_x + 4.0, main_y1, accent));
+        let max_t = ((w - margin_x * 2.0 - 20.0) / tiny_char_w).floor().max(14.0) as usize;
+        push_bitmap_text(
+            &mut out,
+            margin_x + 12.0,
+            ty0 + (toast_h - tiny_h) * 0.5,
+            tiny_scale,
+            &fit_text(toast_msg, max_t),
+            HUD_TEXT_MAIN,
+        );
+        main_y1 = ty0 - 6.0;
+    }
+
+    // 3. Column geometry: 3 columns in normal view, 4 non-overlapping columns in side-by-side Compare view.
+    let usable_w = (w - margin_x * 2.0).max(280.0);
+    let col_gap = 10.0;
+    let showing_compare = view.compare_active && view.compare_card.is_some();
+
+    let (eq_x0, eq_x1, bp_x0, bp_x1, card1_x0, card1_x1, card2_rect) = if showing_compare {
+        let eq_w = (usable_w * 0.215).floor();
+        let bp_w = (usable_w * 0.225).floor();
+        let cards_w = (usable_w - eq_w - bp_w - col_gap * 3.0).max(160.0);
+        let each_card_w = (cards_w * 0.5).floor();
+        let ex0 = margin_x;
+        let ex1 = ex0 + eq_w;
+        let bx0 = ex1 + col_gap;
+        let bx1 = bx0 + bp_w;
+        let c1x0 = bx1 + col_gap;
+        let c1x1 = c1x0 + each_card_w;
+        let c2x0 = c1x1 + col_gap;
+        let c2x1 = (margin_x + usable_w).max(c2x0 + 80.0);
+        (ex0, ex1, bx0, bx1, c1x0, c1x1, Some((c2x0, c2x1)))
+    } else {
+        let eq_w = (usable_w * 0.30).floor();
+        let bp_w = (usable_w * 0.34).floor();
+        let ex0 = margin_x;
+        let ex1 = ex0 + eq_w;
+        let bx0 = ex1 + col_gap;
+        let bx1 = bx0 + bp_w;
+        let c1x0 = bx1 + col_gap;
+        let c1x1 = (margin_x + usable_w).max(c1x0 + 120.0);
+        (ex0, ex1, bx0, bx1, c1x0, c1x1, None)
+    };
+
+    // ------------------------------------------------------------------------ Col 1: EQUIPPED (4 Weapons + 2x2 Gear)
+    let eq_focused = view.focus == InventoryPanelFocus::Equipped;
+    let eq_border = if eq_focused { INV_GOLD } else { INV_CYAN };
+    out.push(Rect::new(eq_x0, main_y0, eq_x1, main_y1, panel_bg));
+    push_frame_outline(&mut out, eq_x0, main_y0, eq_x1, main_y1, if eq_focused { 2.0 } else { 1.0 }, eq_border);
+
+    let sec_hdr_h = (body_h + 12.0).clamp(22.0, 28.0);
+    out.push(Rect::new(eq_x0 + 2.0, main_y0 + 2.0, eq_x1 - 2.0, main_y0 + sec_hdr_h, INV_HEADER_BG));
+    out.push(Rect::new(eq_x0 + 2.0, main_y0 + sec_hdr_h, eq_x1 - 2.0, main_y0 + sec_hdr_h + 1.0, eq_border));
+    push_bitmap_text(
+        &mut out,
+        eq_x0 + 10.0,
+        main_y0 + (sec_hdr_h - body_h) * 0.5,
+        body_scale,
+        "EQUIPPED",
+        if eq_focused { INV_GOLD } else { INV_CYAN },
+    );
+
+    let eq_pad = 8.0;
+    let eq_inner_x0 = eq_x0 + eq_pad;
+    let eq_inner_x1 = eq_x1 - eq_pad;
+    let eq_inner_w = (eq_inner_x1 - eq_inner_x0).max(60.0);
+    let eq_body_y0 = main_y0 + sec_hdr_h + 8.0;
+    let eq_body_h = (main_y1 - eq_pad - eq_body_y0).max(120.0);
+
+    // Allocate ~60% height to 4 weapon slots, ~40% to Gear divider + 2x2 gear grid.
+    let gear_label_h = tiny_h + 8.0;
+    let weapons_total_h = ((eq_body_h - gear_label_h - 10.0) * 0.58).max(80.0);
+    let weap_gap = 5.0;
+    let weap_h = ((weapons_total_h - weap_gap * 3.0) / 4.0).max(24.0);
+
+    for slot_idx in 0..4 {
+        let sy0 = eq_body_y0 + (slot_idx as f32) * (weap_h + weap_gap);
+        let sy1 = sy0 + weap_h;
+        let is_selected = eq_focused && view.equipped_cursor == slot_idx;
+        let row_bg = if is_selected { INV_ROW_SELECTED } else { INV_ROW_BG };
+        out.push(Rect::new(eq_inner_x0, sy0, eq_inner_x1, sy1, row_bg));
+
+        let card_opt = view.equipped_weapons[slot_idx].as_ref();
+        let stripe_col = card_opt.map_or(INV_DIM_BORDER, |c| srgb_from_linear_rgb(c.rarity_color));
+        out.push(Rect::new(eq_inner_x0, sy0, eq_inner_x0 + 5.0, sy1, stripe_col));
+        if is_selected {
+            push_frame_outline(&mut out, eq_inner_x0, sy0, eq_inner_x1, sy1, 1.5, INV_GOLD);
+        }
+
+        // Keycap badge [1]..[4].
+        let is_active = card_opt.is_some_and(|c| c.active_weapon);
+        let cap_w = tiny_char_w + 10.0;
+        let cap_h = tiny_h + 6.0;
+        let cap_x0 = eq_inner_x0 + 9.0;
+        let cap_y0 = sy0 + (weap_h - cap_h) * 0.5;
+        let cap_bg = if is_active { INV_GOLD } else { [34, 46, 62, 240] };
+        let cap_fg = if is_active { PROMPT_KEYCAP_TEXT } else { HUD_TEXT_SUB };
+        out.push(Rect::new(cap_x0, cap_y0, cap_x0 + cap_w, cap_y0 + cap_h, cap_bg));
+        push_bitmap_text(
+            &mut out,
+            cap_x0 + 5.0,
+            cap_y0 + 3.0,
+            tiny_scale,
+            &(slot_idx + 1).to_string(),
+            cap_fg,
+        );
+
+        let tx = cap_x0 + cap_w + 8.0;
+        let text_avail_w = (eq_inner_x1 - 6.0 - tx).max(24.0);
+        if let Some(card) = card_opt {
+            let badge_w = push_mark_badge(&mut out, eq_inner_x1 - 5.0, sy0 + 4.0, tiny_scale * 0.85, card.mark);
+            let max_t = ((text_avail_w - badge_w) / tiny_char_w).floor().max(5.0) as usize;
+            let title_col = if is_selected { HUD_TEXT_MAIN } else { stripe_col };
+            let line1_y = if weap_h >= tiny_h * 2.0 + 12.0 {
+                sy0 + 5.0
+            } else {
+                sy0 + (weap_h - tiny_h) * 0.5
+            };
+            push_bitmap_text(&mut out, tx, line1_y, tiny_scale, &fit_text(&card.title, max_t), title_col);
+            if weap_h >= tiny_h * 2.0 + 12.0 {
+                let sub = format!("{} {} LV{}", card.manufacturer, card.item_type_label, card.level);
+                let max_s = (text_avail_w / tiny_char_w).floor().max(5.0) as usize;
+                push_bitmap_text(
+                    &mut out,
+                    tx,
+                    line1_y + tiny_h + 4.0,
+                    tiny_scale,
+                    &fit_text(&sub, max_s),
+                    HUD_TEXT_SUB,
+                );
+            }
+        } else {
+            let max_e = (text_avail_w / tiny_char_w).floor().max(5.0) as usize;
+            push_bitmap_text(
+                &mut out,
+                tx,
+                sy0 + (weap_h - tiny_h) * 0.5,
+                tiny_scale,
+                &fit_text("(EMPTY SLOT)", max_e),
+                VENDOR_SOLD_OUT_TEXT,
+            );
+        }
+    }
+
+    // Gear section divider + 2x2 Gear Grid (Shield / Grenade Mod / Class Mod / Relic).
+    let gear_hdr_y0 = eq_body_y0 + weapons_total_h + 6.0;
+    push_bitmap_text(&mut out, eq_inner_x0, gear_hdr_y0 + 2.0, tiny_scale, "EQUIPPED GEAR", INV_CYAN);
+    let gear_grid_y0 = gear_hdr_y0 + gear_label_h;
+    let gear_grid_h = (main_y1 - eq_pad - gear_grid_y0).max(56.0);
+    let g_gap = 6.0;
+    let cell_w = ((eq_inner_w - g_gap) * 0.5).max(36.0);
+    let cell_h = ((gear_grid_h - g_gap) * 0.5).max(24.0);
+    let gear_labels = ["SHIELD", "GRENADE", "CLASS MOD", "RELIC"];
+
+    for g_idx in 0..4 {
+        let col = g_idx % 2;
+        let row = g_idx / 2;
+        let gx0 = eq_inner_x0 + (col as f32) * (cell_w + g_gap);
+        let gy0 = gear_grid_y0 + (row as f32) * (cell_h + g_gap);
+        let gx1 = gx0 + cell_w;
+        let gy1 = gy0 + cell_h;
+        let is_selected = eq_focused && view.equipped_cursor == 4 + g_idx;
+        let card_opt = view.equipped_gear[g_idx].as_ref();
+        let stripe_col = card_opt.map_or(INV_DIM_BORDER, |c| srgb_from_linear_rgb(c.rarity_color));
+
+        out.push(Rect::new(gx0, gy0, gx1, gy1, if is_selected { INV_ROW_SELECTED } else { INV_ROW_BG }));
+        out.push(Rect::new(gx0, gy0, gx0 + 4.0, gy1, stripe_col));
+        if is_selected {
+            push_frame_outline(&mut out, gx0, gy0, gx1, gy1, 1.5, INV_GOLD);
+        } else {
+            push_frame_outline(&mut out, gx0, gy0, gx1, gy1, 1.0, INV_DIM_BORDER);
+        }
+
+        let g_label = GearSlotKind::from_index(g_idx)
+            .map(|_| gear_labels[g_idx])
+            .unwrap_or("GEAR");
+        let max_g = ((cell_w - 12.0) / tiny_char_w).floor().max(4.0) as usize;
+        push_bitmap_text(&mut out, gx0 + 8.0, gy0 + 5.0, tiny_scale * 0.9, &fit_text(g_label, max_g), INV_CYAN);
+
+        if let Some(card) = card_opt {
+            if cell_h >= tiny_h * 2.0 + 14.0 {
+                let name_col = if is_selected { HUD_TEXT_MAIN } else { stripe_col };
+                push_bitmap_text(
+                    &mut out,
+                    gx0 + 8.0,
+                    gy0 + tiny_h + 9.0,
+                    tiny_scale,
+                    &fit_text(&card.title, max_g),
+                    name_col,
+                );
+            }
+            if cell_h >= tiny_h * 3.0 + 20.0 {
+                let foot = match card.mark {
+                    ItemMark::Favorite => format!("LV {} *FAV", card.level),
+                    ItemMark::Junk => format!("LV {} JUNK", card.level),
+                    ItemMark::None => format!("LV {}", card.level),
+                };
+                let foot_col = match card.mark {
+                    ItemMark::Favorite => INV_GOLD,
+                    ItemMark::Junk => INV_ARROW_WORSE,
+                    ItemMark::None => HUD_TEXT_SUB,
+                };
+                push_bitmap_text(
+                    &mut out,
+                    gx0 + 8.0,
+                    gy1 - tiny_h - 5.0,
+                    tiny_scale * 0.9,
+                    &fit_text(&foot, max_g),
+                    foot_col,
+                );
+            }
+        } else if cell_h >= tiny_h * 2.0 + 14.0 {
+            push_bitmap_text(
+                &mut out,
+                gx0 + 8.0,
+                gy0 + tiny_h + 9.0,
+                tiny_scale,
+                &fit_text("EMPTY", max_g),
+                VENDOR_SOLD_OUT_TEXT,
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------ Col 2: BACKPACK (Sort + Sub-headers + 7 Rows)
+    let bp_focused = view.focus == InventoryPanelFocus::Backpack;
+    let bp_border = if bp_focused { INV_GOLD } else { INV_CYAN };
+    out.push(Rect::new(bp_x0, main_y0, bp_x1, main_y1, panel_bg));
+    push_frame_outline(&mut out, bp_x0, main_y0, bp_x1, main_y1, if bp_focused { 2.0 } else { 1.0 }, bp_border);
+
+    out.push(Rect::new(bp_x0 + 2.0, main_y0 + 2.0, bp_x1 - 2.0, main_y0 + sec_hdr_h, INV_HEADER_BG));
+    out.push(Rect::new(bp_x0 + 2.0, main_y0 + sec_hdr_h, bp_x1 - 2.0, main_y0 + sec_hdr_h + 1.0, bp_border));
+
+    let bp_hdr = format!("BACKPACK ({})", view.sort_mode.label());
+    let cap_str = format!("{}/{}", view.backpack_used, view.backpack_capacity);
+    let cap_w = (cap_str.chars().count() as f32) * body_char_w;
+    let max_bp_hdr = (((bp_x1 - bp_x0) - cap_w - 28.0) / body_char_w).floor().max(8.0) as usize;
+    push_bitmap_text(
+        &mut out,
+        bp_x0 + 10.0,
+        main_y0 + (sec_hdr_h - body_h) * 0.5,
+        body_scale,
+        &fit_text(&bp_hdr, max_bp_hdr),
+        if bp_focused { INV_GOLD } else { INV_CYAN },
+    );
+    let cap_col = if view.backpack_used >= view.backpack_capacity {
+        INV_ARROW_WORSE
+    } else {
+        HUD_TEXT_MAIN
+    };
+    push_bitmap_text(
+        &mut out,
+        bp_x1 - 10.0 - cap_w,
+        main_y0 + (sec_hdr_h - body_h) * 0.5,
+        body_scale,
+        &cap_str,
+        cap_col,
+    );
+
+    let bp_pad = 8.0;
+    let bp_inner_x0 = bp_x0 + bp_pad;
+    let bp_inner_x1 = bp_x1 - bp_pad;
+    let bp_inner_w = (bp_inner_x1 - bp_inner_x0).max(60.0);
+    let mut bp_y = main_y0 + sec_hdr_h + 7.0;
+    let bp_limit_y = main_y1 - bp_pad;
+
+    if view.backpack_rows.is_empty() {
+        push_bitmap_text(
+            &mut out,
+            bp_inner_x0 + 8.0,
+            bp_y + 12.0,
+            body_scale,
+            "NO ITEMS IN THIS VIEW",
+            HUD_TEXT_SUB,
+        );
+    } else {
+        let scroll = view.backpack_scroll.min(view.backpack_rows.len().saturating_sub(1));
+        let end = (scroll + BACKPACK_VISIBLE_ROWS).min(view.backpack_rows.len());
+        let has_above = scroll > 0;
+        let has_below = end < view.backpack_rows.len();
+
+        let scroll_bar_h = tiny_h + 4.0;
+        if has_above {
+            push_bitmap_text(&mut out, bp_inner_x0 + 6.0, bp_y, tiny_scale * 0.9, "^ MORE ABOVE", INV_CYAN);
+            bp_y += scroll_bar_h;
+        }
+        let rows_bottom = if has_below {
+            bp_limit_y - scroll_bar_h
+        } else {
+            bp_limit_y
+        };
+
+        // Count sub-headers in the visible slice so row height fits cleanly inside the panel.
+        let mut header_count = 0usize;
+        let mut prev_hdr: Option<&str> = None;
+        for row in &view.backpack_rows[scroll..end] {
+            let h_opt = row.category_header.as_deref();
+            if h_opt.is_some() && h_opt != prev_hdr {
+                header_count += 1;
+            }
+            prev_hdr = h_opt;
+        }
+        let vis_count = (end - scroll).max(1);
+        let sub_hdr_h = tiny_h + 7.0;
+        let row_gap = 4.0;
+        let avail_for_rows = (rows_bottom - bp_y - (header_count as f32) * (sub_hdr_h + 2.0)).max(24.0);
+        let row_h = ((avail_for_rows - row_gap * (vis_count.saturating_sub(1) as f32)) / (vis_count as f32))
+            .clamp(24.0, 56.0);
+
+        let mut last_hdr: Option<&str> = None;
+        for (offset, row) in view.backpack_rows[scroll..end].iter().enumerate() {
+            let abs_idx = scroll + offset;
+            if let Some(hdr) = row.category_header.as_deref()
+                && Some(hdr) != last_hdr
+                && bp_y + sub_hdr_h <= rows_bottom
+            {
+                out.push(Rect::new(bp_inner_x0, bp_y, bp_inner_x1, bp_y + sub_hdr_h, INV_SUBHEADER_BG));
+                let max_h = ((bp_inner_w - 10.0) / tiny_char_w).floor().max(6.0) as usize;
+                push_bitmap_text(
+                    &mut out,
+                    bp_inner_x0 + 6.0,
+                    bp_y + 3.0,
+                    tiny_scale * 0.9,
+                    &fit_text(hdr, max_h),
+                    INV_CYAN,
+                );
+                bp_y += sub_hdr_h + 2.0;
+            }
+            last_hdr = row.category_header.as_deref();
+            if bp_y + 18.0 > rows_bottom {
+                break;
+            }
+            let ry0 = bp_y;
+            let ry1 = (bp_y + row_h).min(rows_bottom);
+            let actual_h = ry1 - ry0;
+            let is_selected = bp_focused && view.backpack_cursor == abs_idx;
+            let stripe_col = srgb_from_linear_rgb(row.rarity_color);
+
+            out.push(Rect::new(bp_inner_x0, ry0, bp_inner_x1, ry1, if is_selected { INV_ROW_SELECTED } else { INV_ROW_BG }));
+            out.push(Rect::new(bp_inner_x0, ry0, bp_inner_x0 + 5.0, ry1, stripe_col));
+            if is_selected {
+                push_frame_outline(&mut out, bp_inner_x0, ry0, bp_inner_x1, ry1, 1.5, INV_GOLD);
+            }
+
+            let price_str = format!("${}", row.monetary_value.max(0));
+            let price_w = (price_str.chars().count() as f32) * tiny_char_w;
+            let badge_w = push_mark_badge(&mut out, bp_inner_x1 - 6.0, ry0 + 4.0, tiny_scale * 0.85, row.mark);
+            let right_reserved = badge_w.max(price_w + 8.0);
+            let tx = bp_inner_x0 + 10.0;
+            let title_avail = (bp_inner_x1 - 8.0 - right_reserved - tx).max(24.0);
+            let max_t = (title_avail / tiny_char_w).floor().max(5.0) as usize;
+            let prefix = if is_selected { "> " } else { "" };
+            let title_raw = format!("{prefix}{}", row.title);
+            let title_col = if is_selected { HUD_TEXT_MAIN } else { stripe_col };
+
+            let two_lines = actual_h >= tiny_h * 2.0 + 11.0;
+            let line1_y = if two_lines {
+                ry0 + 5.0
+            } else {
+                ry0 + (actual_h - tiny_h) * 0.5
+            };
+            push_bitmap_text(&mut out, tx, line1_y, tiny_scale, &fit_text(&title_raw, max_t), title_col);
+            if two_lines {
+                let sub = format!("{} {} LV{}", row.manufacturer, row.item_type_label, row.level);
+                let max_s = ((bp_inner_x1 - 12.0 - price_w - tx) / tiny_char_w).floor().max(5.0) as usize;
+                push_bitmap_text(
+                    &mut out,
+                    tx,
+                    line1_y + tiny_h + 4.0,
+                    tiny_scale * 0.9,
+                    &fit_text(&sub, max_s),
+                    HUD_TEXT_SUB,
+                );
+                push_bitmap_text(
+                    &mut out,
+                    bp_inner_x1 - 6.0 - price_w,
+                    line1_y + tiny_h + 4.0,
+                    tiny_scale * 0.9,
+                    &price_str,
+                    INV_GOLD,
+                );
+            } else if badge_w == 0.0 {
+                push_bitmap_text(
+                    &mut out,
+                    bp_inner_x1 - 6.0 - price_w,
+                    line1_y,
+                    tiny_scale * 0.9,
+                    &price_str,
+                    INV_GOLD,
+                );
+            }
+            bp_y = ry1 + row_gap;
+        }
+
+        if has_below {
+            push_bitmap_text(
+                &mut out,
+                bp_inner_x0 + 6.0,
+                bp_limit_y - tiny_h - 1.0,
+                tiny_scale * 0.9,
+                "v MORE BELOW",
+                INV_CYAN,
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------ Col 3 (+ Col 4): Item Card & Compare Card
+    if let Some(sel) = view.selected_card.as_ref() {
+        push_inventory_item_card(
+            &mut out,
+            card1_x0,
+            main_y0,
+            card1_x1,
+            main_y1,
+            sel,
+            false,
+            view.player_level,
+            title_scale,
+            body_scale,
+            tiny_scale,
+        );
+    } else {
+        out.push(Rect::new(card1_x0, main_y0, card1_x1, main_y1, INV_CARD_BG));
+        push_frame_outline(&mut out, card1_x0, main_y0, card1_x1, main_y1, 1.0, INV_DIM_BORDER);
+        push_bitmap_text(
+            &mut out,
+            card1_x0 + 16.0,
+            main_y0 + 24.0,
+            body_scale,
+            "EMPTY SLOT",
+            HUD_TEXT_SUB,
+        );
+    }
+
+    if let (Some((c2x0, c2x1)), Some(cmp)) = (card2_rect, view.compare_card.as_ref()) {
+        push_inventory_item_card(
+            &mut out,
+            c2x0,
+            main_y0,
+            c2x1,
+            main_y1,
+            cmp,
+            true,
+            view.player_level,
+            title_scale,
+            body_scale,
+            tiny_scale,
+        );
+    }
+
+    // ------------------------------------------------------------------------ Ammo Pools + Wallet Strip
+    out.push(Rect::new(margin_x, ammo_y0, w - margin_x, ammo_y1, panel_bg));
+    push_frame_outline(&mut out, margin_x, ammo_y0, w - margin_x, ammo_y1, 1.0, INV_CYAN);
+
+    let wallet_w = (usable_w * 0.23).clamp(160.0, 260.0);
+    let ammo_area_x1 = w - margin_x - wallet_w - 8.0;
+    let pool_count = view.ammo_pools.len().max(1);
+    let pool_w = ((ammo_area_x1 - (margin_x + 8.0)) / (pool_count as f32)).max(36.0);
+    for (idx, pool) in view.ammo_pools.iter().enumerate() {
+        let px0 = margin_x + 8.0 + (idx as f32) * pool_w;
+        let px1 = (px0 + pool_w - 4.0).min(ammo_area_x1);
+        let py0 = ammo_y0 + 4.0;
+        let py1 = ammo_y1 - 4.0;
+        let bg = if pool.active { INV_ROW_SELECTED } else { INV_ROW_BG };
+        out.push(Rect::new(px0, py0, px1, py1, bg));
+        if pool.active {
+            push_frame_outline(&mut out, px0, py0, px1, py1, 1.0, INV_GOLD);
+        }
+        let short_lbl = match pool.key.as_str() {
+            "pistol" => "PISTOL",
+            "smg" => "SMG",
+            "ar" => "AR",
+            "shotgun" => "SHOTGUN",
+            "sniper" => "SNIPER",
+            "launcher" => "ROCKET",
+            "grenade" => "GRENADE",
+            _ => pool.label.as_str(),
+        };
+        let max_p = ((px1 - px0 - 6.0) / (tiny_char_w * 0.9)).floor().max(3.0) as usize;
+        push_bitmap_text(
+            &mut out,
+            px0 + 4.0,
+            py0 + 3.0,
+            tiny_scale * 0.85,
+            &fit_text(short_lbl, max_p),
+            if pool.active { INV_GOLD } else { INV_CYAN },
+        );
+        let ratio = format!("{}/{}", pool.current, pool.max);
+        let val_col = if pool.current <= 0 {
+            INV_ARROW_WORSE
+        } else {
+            HUD_TEXT_MAIN
+        };
+        push_bitmap_text(
+            &mut out,
+            px0 + 4.0,
+            py0 + tiny_h + 7.0,
+            tiny_scale * 0.9,
+            &fit_text(&ratio, max_p),
+            val_col,
+        );
+    }
+
+    // Wallet divider + Credits ($) + Eridium (E).
+    let wx0 = ammo_area_x1 + 6.0;
+    out.push(Rect::new(wx0, ammo_y0 + 4.0, wx0 + 1.0, ammo_y1 - 4.0, INV_DIM_BORDER));
+    let money_str = format!("${}", view.money);
+    let erid_str = format!("ERIDIUM {}", view.eridium);
+    push_bitmap_text(&mut out, wx0 + 10.0, ammo_y0 + 6.0, body_scale, &money_str, INV_GOLD);
+    push_bitmap_text(
+        &mut out,
+        wx0 + 10.0,
+        ammo_y0 + body_h + 11.0,
+        tiny_scale,
+        &erid_str,
+        INV_ERIDIUM,
+    );
+
+    // ------------------------------------------------------------------------ PC Keybind Footer Bar
+    out.push(Rect::new(margin_x, keybind_y0, w - margin_x, keybind_y1, INV_HEADER_BG));
+    out.push(Rect::new(margin_x, keybind_y0, w - margin_x, keybind_y0 + 1.0, INV_DIM_BORDER));
+    let keybinds = if view.pending_swap_label.is_some() {
+        "[W/S] PICK SLOT  [ENTER/E] CONFIRM SWAP  [ESC] CANCEL SWAP"
+    } else if view.compare_active {
+        "[W/S] NAV  [A/D] PANEL  [E/ENTER] EQUIP  [C] HIDE COMPARE  [Q/PGDN] SORT  [G] DROP  [V] FAV  [X] JUNK  [I/TAB/ESC] CLOSE"
+    } else {
+        "[W/S] NAV  [A/D] PANEL  [E/ENTER] EQUIP  [C] COMPARE  [Q/PGDN] SORT  [G] DROP  [V] FAV  [X] JUNK  [I/TAB/ESC] CLOSE"
+    };
+    let max_kb = ((usable_w - 20.0) / (tiny_char_w * 0.95)).floor().max(20.0) as usize;
+    push_bitmap_text(
+        &mut out,
+        margin_x + 10.0,
+        keybind_y0 + (keybind_h - tiny_h * 0.95) * 0.5,
+        tiny_scale * 0.95,
+        &fit_text(keybinds, max_kb),
         HUD_TEXT_SUB,
     );
 
@@ -1127,5 +2143,100 @@ mod tests {
 
         // Tiny viewport refuses cleanly without panicking.
         assert!(rects_vendor_overlay(160, 120, &view).is_empty());
+    }
+
+    #[test]
+    fn rects_inventory_overlay_renders_normal_and_compare_views_within_gpu_budget() {
+        use crate::inventory::InventoryState;
+        use crate::loadout::{GestaltParts, LoadoutSlot, PlayLoadout, WeaponFamily};
+        use crate::weapon::WeaponStats;
+
+        let mk = |title: &str, maker: &str, fam: WeaponFamily, rarity: &str, dmg: f64, clip: i32| {
+            let mut ws = WeaponStats::new(dmg, 0.2, Some(1.0), Some(3000.0));
+            ws.clip_size = Some(clip);
+            ws.initial_clip = Some(clip);
+            ws.reload_time = Some(1.8);
+            ws.spread_degrees = 1.4;
+            LoadoutSlot::new(title, maker, fam, rarity, 8, ws, GestaltParts::default())
+        };
+        let lo = PlayLoadout::new(vec![
+            mk("Resolute Dart", "Vladof", WeaponFamily::Pistol, "Rare", 42.0, 18),
+            mk("Plasma Caster", "Maliwan", WeaponFamily::Smg, "Epic", 36.0, 34),
+            mk("Coach Gun", "Jakobs", WeaponFamily::Shotgun, "Uncommon", 24.0, 2),
+            mk("Rifleman", "Dahl", WeaponFamily::AssaultRifle, "Common", 31.0, 24),
+        ]);
+        let mut extra_ws = WeaponStats::new(62.0, 0.25, Some(1.0), Some(4200.0));
+        extra_ws.clip_size = Some(10);
+        extra_ws.initial_clip = Some(10);
+        extra_ws.reload_time = Some(1.4);
+        extra_ws.spread_degrees = 0.6;
+        let extra = LoadoutSlot::new(
+            "Dastardly Iron",
+            "Jakobs",
+            WeaponFamily::Pistol,
+            "Epic",
+            8,
+            extra_ws,
+            GestaltParts::default(),
+        );
+        let mut inv = InventoryState::with_starter_items(8, vec![extra]);
+        let _ = inv.open(Some(0));
+        inv.cycle_mark(true, lo.len());
+        inv.set_toast("EQUIPPED FAVORITE", false);
+        let normal_view = inv
+            .build_overlay_view(
+                Some(&lo),
+                1_250,
+                10,
+                8,
+                &[156, 270, 210, 60, 54, 9],
+                &[210, 360, 280, 80, 72, 12],
+            )
+            .unwrap();
+
+        let standalone = rects_inventory_overlay(1280, 720, &normal_view, false);
+        assert!(standalone.len() > 500, "expected rich ECHO inventory rects");
+        assert!(
+            standalone.len() <= GPU_MAX_RECTS,
+            "normal inventory rects {} must fit in GPU_MAX_RECTS {}",
+            standalone.len(),
+            GPU_MAX_RECTS
+        );
+        assert!(standalone.iter().any(|r| r.srgb == INV_SCRIM));
+        assert!(standalone.iter().any(|r| r.srgb == INV_FAV_BG));
+
+        // Layered native mode omits full-screen scrim and uses translucent native panel background.
+        let layered = rects_inventory_overlay(1280, 720, &normal_view, true);
+        assert!(!layered.iter().any(|r| r.srgb == INV_SCRIM));
+        assert!(layered.iter().any(|r| r.srgb == INV_PANEL_BG_NATIVE));
+        assert_eq!(layered, rects_inventory_overlay(1280, 720, &normal_view, true));
+
+        // Compare mode renders side-by-side green compare frame + both green better and red worse arrows!
+        inv.switch_panel();
+        inv.toggle_compare();
+        let compare_view = inv
+            .build_overlay_view(
+                Some(&lo),
+                1_250,
+                10,
+                8,
+                &[156, 270, 210, 60, 54, 9],
+                &[210, 360, 280, 80, 72, 12],
+            )
+            .unwrap();
+        assert!(compare_view.compare_active && compare_view.compare_card.is_some());
+        let cmp_rects = rects_inventory_overlay(1280, 720, &compare_view, true);
+        assert!(
+            cmp_rects.len() <= GPU_MAX_RECTS,
+            "full compare view rects {} must fit inside GPU_MAX_RECTS {}",
+            cmp_rects.len(),
+            GPU_MAX_RECTS
+        );
+        assert!(cmp_rects.iter().any(|r| r.srgb == INV_COMPARE_GREEN));
+        assert!(cmp_rects.iter().any(|r| r.srgb == INV_ARROW_BETTER));
+        assert!(cmp_rects.iter().any(|r| r.srgb == INV_ARROW_WORSE));
+
+        // Tiny viewport refuses cleanly without panicking.
+        assert!(rects_inventory_overlay(200, 150, &compare_view, false).is_empty());
     }
 }

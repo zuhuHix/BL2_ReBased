@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
-use ow_assets::swf_movie::HudSwfBundle;
+use ow_assets::swf_movie::{HudSwfBundle, StatusMenuSwfBundle};
 use ow_core::{DetMap, ParityMode};
 use ow_ui::movie::{
     AsValue, MovieDescriptor, MovieError, MovieHandle, MoviePlayer, MovieService, Pack,
@@ -25,6 +25,10 @@ use crate::hud_movie::{
     Bl2HudDriver, Bl2HudState, HUD_PREWARM_FRAMES, MissionTrackerState, UsePromptState,
     bar_frame_down, xp_frame,
 };
+use crate::inventory::{
+    InventoryAmmoView, InventoryOverlayView, InventoryPanelFocus, InventorySortMode, ItemMark,
+};
+use crate::inventory_movie::{Bl2InventoryDriver, INVENTORY_PREWARM_FRAMES};
 use crate::loadout::WeaponFamily;
 use crate::sim::{HudSnapshot, MovieStatus, UiSnapshot};
 use crate::ui::{DEFAULT_VIEWPORT_SIZE, RuffleMoviePlayer, UiCompositor, UiScaleMode};
@@ -330,6 +334,13 @@ struct PendingBl2Hud {
     virtual_assets: BTreeMap<String, Vec<u8>>,
 }
 
+/// Queued native BL2 `UI_StatusMenu/StatusMenu.swf` movie + virtual asset table kept completely
+/// dormant until the player opens Inventory for the first time (zero gameplay FPS overhead when closed).
+struct PendingBl2Inventory {
+    descriptor: MovieDescriptor,
+    virtual_assets: BTreeMap<String, Vec<u8>>,
+}
+
 fn round_pool_key(value: f32) -> u64 {
     if !value.is_finite() || value <= 0.0 {
         0
@@ -425,13 +436,78 @@ impl DiscreteHudKey {
     }
 }
 
-/// Decision produced by [`HudCadence::decide`] for one [`WindowedUiLayer::encode_with_bl2_hud`] frame.
+/// Quantized discrete Inventory fields whose change triggers an immediate Ruffle `StatusMenu`
+/// re-render instead of waiting for the next [`HUD_STEP_INTERVAL_SECS`] tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiscreteInventoryKey {
+    focus: InventoryPanelFocus,
+    equipped_cursor: usize,
+    backpack_cursor: usize,
+    backpack_scroll: usize,
+    sort_mode: InventorySortMode,
+    compare_active: bool,
+    pending_swap_label: Option<String>,
+    backpack_used: usize,
+    backpack_capacity: usize,
+    money: u32,
+    eridium: u32,
+    player_level: u32,
+    selected_id: Option<u64>,
+    selected_mark: Option<ItemMark>,
+    compare_id: Option<u64>,
+    compare_mark: Option<ItemMark>,
+    equipped_weapon_ids: [Option<(u64, ItemMark)>; 4],
+    equipped_gear_ids: [Option<(u64, ItemMark)>; 4],
+    ammo_pools: Vec<InventoryAmmoView>,
+    toast: Option<(String, bool)>,
+}
+
+impl DiscreteInventoryKey {
+    fn from_view(view: &InventoryOverlayView) -> Self {
+        Self {
+            focus: view.focus,
+            equipped_cursor: view.equipped_cursor,
+            backpack_cursor: view.backpack_cursor,
+            backpack_scroll: view.backpack_scroll,
+            sort_mode: view.sort_mode,
+            compare_active: view.compare_active,
+            pending_swap_label: view.pending_swap_label.clone(),
+            backpack_used: view.backpack_used,
+            backpack_capacity: view.backpack_capacity,
+            money: view.money,
+            eridium: view.eridium,
+            player_level: view.player_level,
+            selected_id: view.selected_card.as_ref().map(|c| c.id),
+            selected_mark: view.selected_card.as_ref().map(|c| c.mark),
+            compare_id: view.compare_card.as_ref().map(|c| c.id),
+            compare_mark: view.compare_card.as_ref().map(|c| c.mark),
+            equipped_weapon_ids: std::array::from_fn(|i| {
+                view.equipped_weapons[i].as_ref().map(|c| (c.id, c.mark))
+            }),
+            equipped_gear_ids: std::array::from_fn(|i| {
+                view.equipped_gear[i].as_ref().map(|c| (c.id, c.mark))
+            }),
+            ammo_pools: view.ammo_pools.clone(),
+            toast: view.toast.clone(),
+        }
+    }
+}
+
+/// Unified discrete UI cache key switching cleanly between gameplay HUD and open Inventory modes
+/// so open/close transitions always invalidate the cached GPU texture immediately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DiscreteUiKey {
+    Hud(Option<DiscreteHudKey>),
+    Inventory(DiscreteInventoryKey),
+}
+
+/// Decision produced by [`HudCadence::decide`] for one [`WindowedUiLayer::encode_with_bl2_ui`] frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum HudFrameAction {
-    /// Advance Ruffle movies by `advance_dt`, sync [`Bl2HudDriver`], rasterize offscreen textures,
+    /// Advance Ruffle movies by `advance_dt`, sync the active driver, rasterize offscreen textures,
     /// and refresh the cached [`UiSnapshot`].
     Render { advance_dt: f32 },
-    /// Composite the previously cached offscreen HUD texture views directly, skipping Ruffle work.
+    /// Composite the previously cached offscreen UI texture views directly, skipping Ruffle work.
     ReuseCache,
 }
 
@@ -440,7 +516,7 @@ enum HudFrameAction {
 struct HudCadence {
     dt_accum: f32,
     dirty: bool,
-    last_discrete_key: Option<DiscreteHudKey>,
+    last_discrete_key: Option<DiscreteUiKey>,
 }
 
 impl Default for HudCadence {
@@ -468,7 +544,7 @@ impl HudCadence {
         throttle_enabled: bool,
         has_valid_cache: bool,
         size_changed: bool,
-        discrete_key: Option<DiscreteHudKey>,
+        discrete_key: Option<DiscreteUiKey>,
     ) -> HudFrameAction {
         let clean_dt = if step_dt.is_finite() && step_dt >= 0.0 {
             step_dt
@@ -536,7 +612,8 @@ impl HudTextureCache {
 }
 
 /// Windowed Ruffle GPU UI layer owned by [`crate::play::PlayDrawer`]: manages [`RuffleMoviePlayer`]
-/// (via `new_wgpu`), optional native [`Bl2HudDriver`] (`UI_HUD.HUD`), and [`UiCompositor`]
+/// (via `new_wgpu`), optional native [`Bl2HudDriver`] (`UI_HUD.HUD`), lazy native
+/// [`Bl2InventoryDriver`] (`UI_StatusMenu.StatusMenu`), and [`UiCompositor`]
 /// (`LoadOp::Load` premultiplied-alpha pass over the 3D scene).
 pub struct WindowedUiLayer {
     compositor: Option<UiCompositor>,
@@ -544,6 +621,11 @@ pub struct WindowedUiLayer {
     pending_movies: Vec<MovieDescriptor>,
     pending_bl2_hud: Option<PendingBl2Hud>,
     bl2_hud: Option<Bl2HudDriver>,
+    pending_bl2_inventory: Option<PendingBl2Inventory>,
+    bl2_inventory: Option<Bl2InventoryDriver>,
+    inventory_movie: Option<MovieHandle>,
+    inventory_boot_failed: bool,
+    last_inventory_open: bool,
     hud_movie: Option<MovieHandle>,
     watched_vars: Vec<(MovieHandle, String)>,
     last_size: (u32, u32),
@@ -568,6 +650,11 @@ impl WindowedUiLayer {
             pending_movies: Vec::new(),
             pending_bl2_hud: None,
             bl2_hud: None,
+            pending_bl2_inventory: None,
+            bl2_inventory: None,
+            inventory_movie: None,
+            inventory_boot_failed: false,
+            last_inventory_open: false,
             hud_movie: None,
             watched_vars: Vec::new(),
             last_size: DEFAULT_VIEWPORT_SIZE,
@@ -604,6 +691,40 @@ impl WindowedUiLayer {
         layer
     }
 
+    /// Attaches a converted Borderlands 2 `UI_StatusMenu.StatusMenu` bundle
+    /// (`ow_assets::swf_movie::convert_status_menu_bundle`), kept dormant until Inventory is first
+    /// opened so normal gameplay pays zero FPS overhead.
+    pub fn with_bl2_inventory(mut self, bundle: StatusMenuSwfBundle) -> Self {
+        self.set_bl2_inventory(bundle);
+        self
+    }
+
+    /// Sets or replaces the queued native `UI_StatusMenu.StatusMenu` bundle (loaded lazily on first open).
+    pub fn set_bl2_inventory(&mut self, bundle: StatusMenuSwfBundle) {
+        let descriptor = MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", bundle.status_menu_swf);
+        self.set_bl2_inventory_movie(descriptor, bundle.virtual_assets);
+    }
+
+    /// Builder variant of [`Self::set_bl2_inventory_movie`] (usable with synthetic fixtures in tests).
+    pub fn with_bl2_inventory_movie(
+        mut self,
+        descriptor: MovieDescriptor,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+    ) -> Self {
+        self.set_bl2_inventory_movie(descriptor, virtual_assets);
+        self
+    }
+
+    /// Queues a caller-supplied `StatusMenu` movie descriptor and virtual asset table for lazy first-open load.
+    pub fn set_bl2_inventory_movie(
+        &mut self,
+        descriptor: MovieDescriptor,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+    ) {
+        self.pending_bl2_inventory = Some(PendingBl2Inventory { descriptor, virtual_assets });
+        self.inventory_boot_failed = false;
+    }
+
     /// Creates a windowed UI layer around a caller-constructed [`RuffleMoviePlayer`] (e.g. from tests or
     /// `SLICE-GATE-HOST` with a shared `wgpu::Instance` / `wgpu::Adapter`).
     pub fn with_player(player: RuffleMoviePlayer) -> Self {
@@ -637,9 +758,18 @@ impl WindowedUiLayer {
         self.bl2_hud.as_ref()
     }
 
+    pub fn bl2_inventory_driver(&self) -> Option<&Bl2InventoryDriver> {
+        self.bl2_inventory.as_ref()
+    }
+
     /// True when this UI layer owns a queued or attached [`Bl2HudDriver`].
     pub fn has_bl2_hud(&self) -> bool {
         self.bl2_hud.is_some() || self.pending_bl2_hud.is_some()
+    }
+
+    /// True when this UI layer owns a queued (dormant) or attached [`Bl2InventoryDriver`].
+    pub fn has_bl2_inventory(&self) -> bool {
+        self.bl2_inventory.is_some() || self.pending_bl2_inventory.is_some()
     }
 
     /// True when the native BL2 `UI_HUD.HUD` movie is loaded on the `wgpu` backend and [`Bl2HudDriver`]
@@ -652,10 +782,20 @@ impl WindowedUiLayer {
                 .is_some_and(|p| p.is_wgpu() && p.movie_count() > 0)
     }
 
+    /// True when the native BL2 `UI_StatusMenu.StatusMenu` movie is lazily loaded on `wgpu` and
+    /// [`Bl2InventoryDriver`] has booted into `"inventory"`.
+    pub fn is_bl2_inventory_ready(&self) -> bool {
+        self.bl2_inventory.as_ref().is_some_and(Bl2InventoryDriver::is_booted)
+            && self.player.as_ref().is_some_and(|p| {
+                p.is_wgpu() && self.inventory_movie.is_some_and(|h| p.is_loaded(h))
+            })
+    }
+
     pub fn has_active_movies(&self) -> bool {
         self.player.as_ref().is_some_and(|p| p.movie_count() > 0)
             || !self.pending_movies.is_empty()
             || self.pending_bl2_hud.is_some()
+            || self.pending_bl2_inventory.is_some()
     }
 
     pub fn watch_variable(&mut self, handle: MovieHandle, path: impl Into<String>) {
@@ -681,7 +821,11 @@ impl WindowedUiLayer {
         let size = (initial_size.0.max(1), initial_size.1.max(1));
         self.last_size = size;
 
-        if self.player.is_none() && (!self.pending_movies.is_empty() || self.pending_bl2_hud.is_some()) {
+        if self.player.is_none()
+            && (!self.pending_movies.is_empty()
+                || self.pending_bl2_hud.is_some()
+                || self.pending_bl2_inventory.is_some())
+        {
             let instance = wgpu::Instance::new(
                 wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
             );
@@ -769,10 +913,87 @@ impl WindowedUiLayer {
         hud: Option<&HudSnapshot>,
         bl2_state: Option<&Bl2HudState>,
     ) -> Result<Option<UiSnapshot>, String> {
+        self.encode_with_bl2_ui(device, encoder, target, size, dt, hud, bl2_state, None)
+    }
+
+    /// Lazily loads and boots `pending_bl2_inventory` on the first open frame (never called while
+    /// Inventory is closed, so normal gameplay pays zero memory/CPU/GPU overhead).
+    fn ensure_inventory_loaded(
+        &mut self,
+        view: &InventoryOverlayView,
+        size: (u32, u32),
+    ) {
+        if self.bl2_inventory.is_some() || self.inventory_boot_failed {
+            return;
+        }
+        let (Some(player), Some(pending)) = (self.player.as_mut(), self.pending_bl2_inventory.take()) else {
+            return;
+        };
+        match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets) {
+            Ok(handle) => {
+                let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
+                if size.0 > 0 && size.1 > 0 {
+                    let _ = player.resize(handle, size.0, size.1);
+                }
+                let mut driver = Bl2InventoryDriver::new(handle);
+                let mut settle_after_boot = 0u32;
+                for _ in 0..INVENTORY_PREWARM_FRAMES {
+                    if driver.tick(player, view, 1.0 / 30.0).is_err() {
+                        break;
+                    }
+                    if driver.is_booted() {
+                        settle_after_boot += 1;
+                        if settle_after_boot >= 2 {
+                            break;
+                        }
+                    }
+                }
+                self.inventory_movie = Some(handle);
+                self.bl2_inventory = Some(driver);
+                self.hud_cache.invalidate();
+            }
+            Err(e) => {
+                self.inventory_boot_failed = true;
+                self.last_error = Some(format!(
+                    "loading native BL2 StatusMenu {}: {e}",
+                    pending.descriptor.path
+                ));
+            }
+        }
+    }
+
+    /// Drives the windowed Ruffle UI layer with both gameplay HUD (`UI_HUD.HUD`) and optional open
+    /// Inventory (`UI_StatusMenu.StatusMenu`):
+    /// - When `inventory_ui.is_none()`: never loads, advances, renders, or composites `StatusMenu`,
+    ///   preserving 100% gameplay FPS and the 60 Hz HUD texture cache.
+    /// - When `inventory_ui.is_some()`: lazily boots `StatusMenu` on first open, suppresses `UI_HUD`
+    ///   so the gameplay HUD never bleeds behind the ECHO menu, and caches `StatusMenu` at 60 Hz
+    ///   with immediate invalidation on discrete state changes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_bl2_ui(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        dt: f32,
+        hud: Option<&HudSnapshot>,
+        bl2_state: Option<&Bl2HudState>,
+        inventory_ui: Option<&InventoryOverlayView>,
+    ) -> Result<Option<UiSnapshot>, String> {
+        let inventory_open = inventory_ui.is_some();
+        if inventory_open != self.last_inventory_open {
+            self.hud_cache.invalidate();
+            self.last_inventory_open = inventory_open;
+        }
+        if let Some(inv_view) = inventory_ui {
+            self.ensure_inventory_loaded(inv_view, size);
+        }
+
         let (Some(compositor), Some(player)) = (&self.compositor, self.player.as_mut()) else {
             return Ok(None);
         };
-        if !player.is_wgpu() || player.movie_count() == 0 || size.0 == 0 || size.1 == 0 {
+        if !player.is_wgpu() || size.0 == 0 || size.1 == 0 {
             self.hud_cache.invalidate();
             return Ok(Some(collect_ui_snapshot(
                 player,
@@ -796,12 +1017,49 @@ impl WindowedUiLayer {
             }
         }
 
-        let active_handles = player.active_handles();
-        let throttle_enabled = self.bl2_hud.is_some();
+        // Select ONLY the handles active for the current screen mode:
+        // - Inventory open: only `inventory_movie` (suppress `bl2_hud` so HUD never bleeds behind ECHO menu).
+        // - Inventory closed: every movie EXCEPT `inventory_movie` (zero FPS cost from dormant StatusMenu!).
+        let active_handles: Vec<MovieHandle> = if inventory_open {
+            self.inventory_movie
+                .filter(|&h| player.is_loaded(h))
+                .into_iter()
+                .collect()
+        } else {
+            player
+                .active_handles()
+                .into_iter()
+                .filter(|&h| Some(h) != self.inventory_movie)
+                .collect()
+        };
+
+        if active_handles.is_empty() {
+            self.hud_cache.invalidate();
+            return Ok(Some(collect_ui_snapshot(
+                player,
+                &self.watched_vars,
+                self.total_callbacks,
+                self.last_step_callbacks,
+                self.post_widget_init_due,
+                self.last_error.clone(),
+            )));
+        }
+
+        let throttle_enabled = if inventory_open {
+            self.bl2_inventory.is_some()
+        } else {
+            self.bl2_hud.is_some()
+        };
         let has_valid_cache = self.hud_cache.has_valid_cache(&active_handles);
-        let discrete_key = throttle_enabled
-            .then(|| bl2_state.map(|state| DiscreteHudKey::from_state(state, hud)))
-            .flatten();
+        let discrete_key = if !throttle_enabled {
+            None
+        } else if let Some(inv_view) = inventory_ui {
+            Some(DiscreteUiKey::Inventory(DiscreteInventoryKey::from_view(inv_view)))
+        } else {
+            Some(DiscreteUiKey::Hud(
+                bl2_state.map(|state| DiscreteHudKey::from_state(state, hud)),
+            ))
+        };
 
         let advance_dt = match self.hud_cache.cadence.decide(
             dt,
@@ -820,7 +1078,8 @@ impl WindowedUiLayer {
 
         self.last_error = resize_error;
         let bl2_movie = self.bl2_hud.as_ref().map(Bl2HudDriver::movie);
-        if let (Some(hud_handle), Some(hud)) = (self.hud_movie, hud)
+        if !inventory_open
+            && let (Some(hud_handle), Some(hud)) = (self.hud_movie, hud)
             && bl2_movie != Some(hud_handle)
             && player.is_loaded(hud_handle)
             && let Err(e) = sync_hud_variables(player, hud_handle, hud)
@@ -841,7 +1100,14 @@ impl WindowedUiLayer {
                     self.last_error.get_or_insert_with(|| e.to_string());
                 }
             }
-            if let Some(driver) = self.bl2_hud.as_mut()
+            if inventory_open {
+                if let (Some(driver), Some(inv_view)) = (self.bl2_inventory.as_mut(), inventory_ui)
+                    && driver.movie() == handle
+                    && let Err(e) = driver.sync_after_advance(player, inv_view)
+                {
+                    self.last_error.get_or_insert_with(|| e.to_string());
+                }
+            } else if let Some(driver) = self.bl2_hud.as_mut()
                 && driver.movie() == handle
                 && let Some(state) = bl2_state
                 && let Err(e) = driver.sync_after_advance(player, state, advance_dt)
@@ -898,11 +1164,15 @@ mod tests {
         Bl2HudState::from_play_snapshots(None, None)
     }
 
+    fn hud_key(state: &Bl2HudState, hud: Option<&HudSnapshot>) -> Option<DiscreteUiKey> {
+        Some(DiscreteUiKey::Hud(Some(DiscreteHudKey::from_state(state, hud))))
+    }
+
     #[test]
     fn hud_cadence_renders_first_frame_and_reuses_cache_until_60hz_interval() {
         let mut cadence = HudCadence::default();
         let mut state = sample_state();
-        let key0 = Some(DiscreteHudKey::from_state(&state, None));
+        let key0 = hud_key(&state, None);
 
         // First frame must render immediately even with dt = 0.0.
         assert_eq!(
@@ -914,7 +1184,7 @@ mod tests {
         // even while crosshair_bloom smoothly decays between frames.
         for i in 1..=8 {
             state.crosshair_bloom = (i as f32) * 0.05;
-            let key = Some(DiscreteHudKey::from_state(&state, None));
+            let key = hud_key(&state, None);
             assert_eq!(
                 cadence.decide(0.002, true, true, false, key),
                 HudFrameAction::ReuseCache,
@@ -947,7 +1217,7 @@ mod tests {
         let mut hud = HudSnapshot::default();
 
         // Prime first frame.
-        let key0 = Some(DiscreteHudKey::from_state(&state, Some(&hud)));
+        let key0 = hud_key(&state, Some(&hud));
         assert_eq!(
             cadence.decide(0.0, true, false, false, key0.clone()),
             HudFrameAction::Render { advance_dt: 0.0 }
@@ -960,13 +1230,7 @@ mod tests {
 
         // Firing decrements ammo_in_clip -> immediate re-render consuming accumulated 4 ms.
         state.ammo_in_clip -= 1;
-        match cadence.decide(
-            0.002,
-            true,
-            true,
-            false,
-            Some(DiscreteHudKey::from_state(&state, Some(&hud))),
-        ) {
+        match cadence.decide(0.002, true, true, false, hud_key(&state, Some(&hud))) {
             HudFrameAction::Render { advance_dt } => assert!((advance_dt - 0.004).abs() < 1e-5),
             HudFrameAction::ReuseCache => panic!("ammo change must trigger immediate render"),
         }
@@ -974,13 +1238,7 @@ mod tests {
         // Taking health damage -> immediate re-render.
         state.health = 150.0;
         assert!(matches!(
-            cadence.decide(
-                0.002,
-                true,
-                true,
-                false,
-                Some(DiscreteHudKey::from_state(&state, Some(&hud)))
-            ),
+            cadence.decide(0.002, true, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
 
@@ -988,78 +1246,42 @@ mod tests {
         state.skill_active_remaining = Some(1.0);
         state.skill_cooldown_remaining = 1.0;
         assert!(matches!(
-            cadence.decide(
-                0.002,
-                true,
-                true,
-                false,
-                Some(DiscreteHudKey::from_state(&state, Some(&hud)))
-            ),
+            cadence.decide(0.002, true, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
 
         // Smooth Phaselock active timer tick (Some(1.0) -> Some(0.99)) within 2 ms stays cached until 60 Hz.
         state.skill_active_remaining = Some(0.99);
         assert_eq!(
-            cadence.decide(
-                0.002,
-                true,
-                true,
-                false,
-                Some(DiscreteHudKey::from_state(&state, Some(&hud)))
-            ),
+            cadence.decide(0.002, true, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::ReuseCache
         );
 
         // Phaselock ending (Some -> None) -> immediate re-render.
         state.skill_active_remaining = None;
         assert!(matches!(
-            cadence.decide(
-                0.002,
-                true,
-                true,
-                false,
-                Some(DiscreteHudKey::from_state(&state, Some(&hud)))
-            ),
+            cadence.decide(0.002, true, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
 
         // Reloading flag toggle -> immediate re-render.
         hud.reloading = true;
         assert!(matches!(
-            cadence.decide(
-                0.002,
-                true,
-                true,
-                false,
-                Some(DiscreteHudKey::from_state(&state, Some(&hud)))
-            ),
+            cadence.decide(0.002, true, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
 
         // Entering Fight For Your Life -> immediate re-render.
         state.down_phase = DownPhase::Downed;
         assert!(matches!(
-            cadence.decide(
-                0.002,
-                true,
-                true,
-                false,
-                Some(DiscreteHudKey::from_state(&state, Some(&hud)))
-            ),
+            cadence.decide(0.002, true, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
 
         // Weapon title swap -> immediate re-render.
         state.weapon_title = Some("Vladof Resolute Dart".to_string());
         assert!(matches!(
-            cadence.decide(
-                0.002,
-                true,
-                true,
-                false,
-                Some(DiscreteHudKey::from_state(&state, Some(&hud)))
-            ),
+            cadence.decide(0.002, true, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
     }
@@ -1068,7 +1290,7 @@ mod tests {
     fn hud_cadence_invalidates_on_resize_and_clamps_stall_dt() {
         let mut cadence = HudCadence::default();
         let state = sample_state();
-        let key = Some(DiscreteHudKey::from_state(&state, None));
+        let key = hud_key(&state, None);
 
         assert_eq!(
             cadence.decide(0.0, true, false, false, key.clone()),
@@ -1107,6 +1329,60 @@ mod tests {
             cadence.decide(2.5, true, true, false, key),
             HudFrameAction::Render { advance_dt: MAX_HUD_ADVANCE_DT_SECS }
         );
+    }
+
+    #[test]
+    fn hud_cadence_invalidates_on_inventory_open_close_and_state_changes() {
+        use crate::inventory::InventoryState;
+
+        let mut cadence = HudCadence::default();
+        let hud_state = sample_state();
+        let hud_k = hud_key(&hud_state, None);
+
+        let mut inv = InventoryState::with_starter_items(8, Vec::new());
+        let _ = inv.open(Some(0));
+        let view_a = inv
+            .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
+            .unwrap();
+        let inv_k_a = Some(DiscreteUiKey::Inventory(DiscreteInventoryKey::from_view(&view_a)));
+
+        // Prime HUD frame, then verify cached reuse.
+        assert_eq!(
+            cadence.decide(0.0, true, false, false, hud_k.clone()),
+            HudFrameAction::Render { advance_dt: 0.0 }
+        );
+        assert_eq!(
+            cadence.decide(0.002, true, true, false, hud_k.clone()),
+            HudFrameAction::ReuseCache
+        );
+
+        // Opening Inventory immediately invalidates cache and renders.
+        assert!(matches!(
+            cadence.decide(0.002, true, true, false, inv_k_a.clone()),
+            HudFrameAction::Render { .. }
+        ));
+        // Unchanged Inventory frame reuses cache until 60 Hz.
+        assert_eq!(
+            cadence.decide(0.002, true, true, false, inv_k_a),
+            HudFrameAction::ReuseCache
+        );
+
+        // Moving cursor / switching panel immediately triggers a fresh render.
+        inv.switch_panel();
+        let view_b = inv
+            .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
+            .unwrap();
+        let inv_k_b = Some(DiscreteUiKey::Inventory(DiscreteInventoryKey::from_view(&view_b)));
+        assert!(matches!(
+            cadence.decide(0.002, true, true, false, inv_k_b),
+            HudFrameAction::Render { .. }
+        ));
+
+        // Closing Inventory (back to HUD key) immediately invalidates cache and renders HUD.
+        assert!(matches!(
+            cadence.decide(0.002, true, true, false, hud_k),
+            HudFrameAction::Render { .. }
+        ));
     }
 
     #[test]
