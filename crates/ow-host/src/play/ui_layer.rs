@@ -26,12 +26,17 @@ use crate::hud_movie::{
     bar_frame_down, xp_frame,
 };
 use crate::inventory::{
-    InventoryAmmoView, InventoryOverlayView, InventoryPanelFocus, InventorySortMode, ItemMark,
+    CompareArrow, InventoryAmmoView, InventoryItemCardView, InventoryOverlayView,
+    InventoryPanelFocus, InventorySortMode, ItemMark,
 };
-use crate::inventory_movie::{Bl2InventoryDriver, INVENTORY_PREWARM_FRAMES};
+use crate::inventory_movie::{
+    Bl2InventoryDriver, INVENTORY_PREWARM_FRAMES, InventoryVisualLayout,
+};
 use crate::loadout::WeaponFamily;
 use crate::sim::{HudSnapshot, MovieStatus, UiSnapshot};
-use crate::ui::{DEFAULT_VIEWPORT_SIZE, RuffleMoviePlayer, UiCompositor, UiScaleMode};
+use crate::ui::{
+    DEFAULT_VIEWPORT_SIZE, Menu3dTilt, RuffleMoviePlayer, UiCompositor, UiScaleMode,
+};
 
 /// Target cadence for advancing and rasterizing Borderlands 2's Scaleform `UI_HUD.HUD` movie
 /// (`1 / 60 s` = 60 Hz; `UI_HUD.HUD` is authored at 30 fps, so 60 Hz is 2x its native rate).
@@ -436,6 +441,87 @@ impl DiscreteHudKey {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiscreteSlotKey {
+    id: u64,
+    title: String,
+    color_bits: [u32; 3],
+    mark: ItemMark,
+    category_header: Option<String>,
+}
+
+impl DiscreteSlotKey {
+    fn from_card(c: &InventoryItemCardView) -> Self {
+        Self {
+            id: c.id,
+            title: c.title.clone(),
+            color_bits: [
+                c.rarity_color[0].to_bits(),
+                c.rarity_color[1].to_bits(),
+                c.rarity_color[2].to_bits(),
+            ],
+            mark: c.mark,
+            category_header: c.category_header.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiscreteStatKey {
+    key: String,
+    label: String,
+    display: String,
+    compare: CompareArrow,
+    icon: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiscreteCardKey {
+    id: u64,
+    title: String,
+    manufacturer: String,
+    movie_type_icon: String,
+    color_bits: [u32; 3],
+    level: u32,
+    monetary_value: i32,
+    mark: ItemMark,
+    equipped: bool,
+    flavor: Option<String>,
+    stats: Vec<DiscreteStatKey>,
+}
+
+impl DiscreteCardKey {
+    fn from_card(c: &InventoryItemCardView) -> Self {
+        Self {
+            id: c.id,
+            title: c.title.clone(),
+            manufacturer: c.manufacturer.clone(),
+            movie_type_icon: c.movie_type_icon.clone(),
+            color_bits: [
+                c.rarity_color[0].to_bits(),
+                c.rarity_color[1].to_bits(),
+                c.rarity_color[2].to_bits(),
+            ],
+            level: c.level,
+            monetary_value: c.monetary_value,
+            mark: c.mark,
+            equipped: c.equipped,
+            flavor: c.flavor.clone(),
+            stats: c
+                .stats
+                .iter()
+                .map(|s| DiscreteStatKey {
+                    key: s.key.clone(),
+                    label: s.label.clone(),
+                    display: s.display.clone(),
+                    compare: s.compare,
+                    icon: s.icon.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Quantized discrete Inventory fields whose change triggers an immediate Ruffle `StatusMenu`
 /// re-render instead of waiting for the next [`HUD_STEP_INTERVAL_SECS`] tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -452,12 +538,11 @@ struct DiscreteInventoryKey {
     money: u32,
     eridium: u32,
     player_level: u32,
-    selected_id: Option<u64>,
-    selected_mark: Option<ItemMark>,
-    compare_id: Option<u64>,
-    compare_mark: Option<ItemMark>,
-    equipped_weapon_ids: [Option<(u64, ItemMark)>; 4],
-    equipped_gear_ids: [Option<(u64, ItemMark)>; 4],
+    selected_card: Option<DiscreteCardKey>,
+    compare_card: Option<DiscreteCardKey>,
+    equipped_weapons: [Option<DiscreteSlotKey>; 4],
+    equipped_gear: [Option<DiscreteSlotKey>; 4],
+    backpack_rows: Vec<DiscreteSlotKey>,
     ammo_pools: Vec<InventoryAmmoView>,
     toast: Option<(String, bool)>,
 }
@@ -477,16 +562,19 @@ impl DiscreteInventoryKey {
             money: view.money,
             eridium: view.eridium,
             player_level: view.player_level,
-            selected_id: view.selected_card.as_ref().map(|c| c.id),
-            selected_mark: view.selected_card.as_ref().map(|c| c.mark),
-            compare_id: view.compare_card.as_ref().map(|c| c.id),
-            compare_mark: view.compare_card.as_ref().map(|c| c.mark),
-            equipped_weapon_ids: std::array::from_fn(|i| {
-                view.equipped_weapons[i].as_ref().map(|c| (c.id, c.mark))
+            selected_card: view.selected_card.as_ref().map(DiscreteCardKey::from_card),
+            compare_card: view.compare_card.as_ref().map(DiscreteCardKey::from_card),
+            equipped_weapons: std::array::from_fn(|i| {
+                view.equipped_weapons[i].as_ref().map(DiscreteSlotKey::from_card)
             }),
-            equipped_gear_ids: std::array::from_fn(|i| {
-                view.equipped_gear[i].as_ref().map(|c| (c.id, c.mark))
+            equipped_gear: std::array::from_fn(|i| {
+                view.equipped_gear[i].as_ref().map(DiscreteSlotKey::from_card)
             }),
+            backpack_rows: view
+                .backpack_rows
+                .iter()
+                .map(DiscreteSlotKey::from_card)
+                .collect(),
             ammo_pools: view.ammo_pools.clone(),
             toast: view.toast.clone(),
         }
@@ -579,18 +667,20 @@ impl HudCadence {
     }
 }
 
-/// Cached GPU texture views and [`UiSnapshot`] for [`WindowedUiLayer`].
+/// Cached GPU texture views, optional per-layer 3D tilts, and [`UiSnapshot`] for [`WindowedUiLayer`].
 #[derive(Default)]
 struct HudTextureCache {
     cadence: HudCadence,
     handles: Vec<MovieHandle>,
     views: Vec<wgpu::TextureView>,
+    tilts: Vec<Option<Menu3dTilt>>,
     last_snapshot: Option<UiSnapshot>,
 }
 
 impl HudTextureCache {
     fn invalidate(&mut self) {
         self.views.clear();
+        self.tilts.clear();
         self.handles.clear();
         self.last_snapshot = None;
         self.cadence.invalidate();
@@ -598,6 +688,7 @@ impl HudTextureCache {
 
     fn reset(&mut self) {
         self.views.clear();
+        self.tilts.clear();
         self.handles.clear();
         self.last_snapshot = None;
         self.cadence.reset();
@@ -606,6 +697,7 @@ impl HudTextureCache {
     fn has_valid_cache(&self, active_handles: &[MovieHandle]) -> bool {
         !self.views.is_empty()
             && self.views.len() == active_handles.len()
+            && self.tilts.len() == active_handles.len()
             && self.handles == active_handles
             && self.last_snapshot.is_some()
     }
@@ -762,6 +854,15 @@ impl WindowedUiLayer {
         self.bl2_inventory.as_ref()
     }
 
+    /// Projected `1280x720` visual layout (3D tilt, equipped/backpack cell rects, scroll clip rect,
+    /// and card occluders) exported by the booted [`Bl2InventoryDriver`] for thumbnail compositing.
+    pub fn inventory_visual_layout(&self) -> Option<&InventoryVisualLayout> {
+        self.bl2_inventory
+            .as_ref()
+            .filter(|d| d.is_booted())
+            .map(Bl2InventoryDriver::visual_layout)
+    }
+
     /// True when this UI layer owns a queued or attached [`Bl2HudDriver`].
     pub fn has_bl2_hud(&self) -> bool {
         self.bl2_hud.is_some() || self.pending_bl2_hud.is_some()
@@ -791,11 +892,25 @@ impl WindowedUiLayer {
             })
     }
 
-    pub fn has_active_movies(&self) -> bool {
-        self.player.as_ref().is_some_and(|p| p.movie_count() > 0)
+    /// True when any gameplay HUD / non-inventory UI movie is loaded or queued (ignoring a dormant
+    /// or loaded `StatusMenu` inventory movie so fallback HUD status bars are never suppressed when
+    /// `UI_HUD` is absent).
+    pub fn has_active_hud_movies(&self) -> bool {
+        let loaded_non_inventory = self.player.as_ref().is_some_and(|p| {
+            p.active_handles()
+                .into_iter()
+                .any(|h| Some(h) != self.inventory_movie)
+        });
+        loaded_non_inventory
             || !self.pending_movies.is_empty()
             || self.pending_bl2_hud.is_some()
+            || self.bl2_hud.is_some()
+    }
+
+    pub fn has_active_movies(&self) -> bool {
+        self.has_active_hud_movies()
             || self.pending_bl2_inventory.is_some()
+            || self.inventory_movie.is_some()
     }
 
     pub fn watch_variable(&mut self, handle: MovieHandle, path: impl Into<String>) {
@@ -1069,8 +1184,18 @@ impl WindowedUiLayer {
             discrete_key,
         ) {
             HudFrameAction::ReuseCache => {
-                let view_refs: Vec<&wgpu::TextureView> = self.hud_cache.views.iter().collect();
-                compositor.encode_many(device, encoder, target, &view_refs);
+                if self.hud_cache.tilts.iter().any(|t| t.is_some_and(|m| m.is_active())) {
+                    let layers: Vec<(&wgpu::TextureView, Option<Menu3dTilt>)> = self
+                        .hud_cache
+                        .views
+                        .iter()
+                        .zip(self.hud_cache.tilts.iter().copied())
+                        .collect();
+                    compositor.encode_many_with_tilts(device, encoder, target, &layers);
+                } else {
+                    let view_refs: Vec<&wgpu::TextureView> = self.hud_cache.views.iter().collect();
+                    compositor.encode_many(device, encoder, target, &view_refs);
+                }
                 return Ok(self.hud_cache.last_snapshot.clone());
             }
             HudFrameAction::Render { advance_dt } => advance_dt,
@@ -1090,6 +1215,7 @@ impl WindowedUiLayer {
         let mut step_callbacks = 0u64;
         let mut widget_init = false;
         let mut views = Vec::with_capacity(active_handles.len());
+        let mut tilts = Vec::with_capacity(active_handles.len());
         for &handle in &active_handles {
             match player.advance(handle, advance_dt) {
                 Ok(report) => {
@@ -1100,12 +1226,20 @@ impl WindowedUiLayer {
                     self.last_error.get_or_insert_with(|| e.to_string());
                 }
             }
+            let mut layer_tilt = None;
             if inventory_open {
                 if let (Some(driver), Some(inv_view)) = (self.bl2_inventory.as_mut(), inventory_ui)
                     && driver.movie() == handle
-                    && let Err(e) = driver.sync_after_advance(player, inv_view)
                 {
-                    self.last_error.get_or_insert_with(|| e.to_string());
+                    if let Err(e) = driver.sync_after_advance(player, inv_view) {
+                        self.last_error.get_or_insert_with(|| e.to_string());
+                    }
+                    if driver.is_booted() {
+                        let tilt = driver.menu_tilt();
+                        if tilt.is_active() {
+                            layer_tilt = Some(tilt);
+                        }
+                    }
                 }
             } else if let Some(driver) = self.bl2_hud.as_mut()
                 && driver.movie() == handle
@@ -1115,7 +1249,10 @@ impl WindowedUiLayer {
                 self.last_error.get_or_insert_with(|| e.to_string());
             }
             match player.render_to_texture_view(handle) {
-                Ok(view) => views.push(view),
+                Ok(view) => {
+                    views.push(view);
+                    tilts.push(layer_tilt);
+                }
                 Err(e) => {
                     self.last_error.get_or_insert_with(|| e.to_string());
                 }
@@ -1126,8 +1263,14 @@ impl WindowedUiLayer {
         self.post_widget_init_due = widget_init;
 
         if !views.is_empty() {
-            let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
-            compositor.encode_many(device, encoder, target, &view_refs);
+            if tilts.iter().any(|t| t.is_some_and(|m| m.is_active())) {
+                let layers: Vec<(&wgpu::TextureView, Option<Menu3dTilt>)> =
+                    views.iter().zip(tilts.iter().copied()).collect();
+                compositor.encode_many_with_tilts(device, encoder, target, &layers);
+            } else {
+                let view_refs: Vec<&wgpu::TextureView> = views.iter().collect();
+                compositor.encode_many(device, encoder, target, &view_refs);
+            }
         }
 
         let snapshot = collect_ui_snapshot(
@@ -1142,9 +1285,11 @@ impl WindowedUiLayer {
         if throttle_enabled && views.len() == active_handles.len() && self.last_error.is_none() {
             self.hud_cache.handles = active_handles;
             self.hud_cache.views = views;
+            self.hud_cache.tilts = tilts;
             self.hud_cache.last_snapshot = Some(snapshot.clone());
         } else {
             self.hud_cache.views.clear();
+            self.hud_cache.tilts.clear();
             self.hud_cache.handles.clear();
             self.hud_cache.last_snapshot = None;
             if throttle_enabled {
@@ -1383,6 +1528,47 @@ mod tests {
             cadence.decide(0.002, true, true, false, hud_k),
             HudFrameAction::Render { .. }
         ));
+    }
+
+    #[test]
+    fn discrete_inventory_key_invalidates_on_backpack_rows_titles_colors_and_stat_deltas() {
+        use crate::inventory::InventoryState;
+
+        let mut inv = InventoryState::with_starter_items(8, Vec::new());
+        let _ = inv.open(Some(0));
+        inv.switch_panel();
+        let base = inv
+            .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
+            .unwrap();
+        assert!(base.selected_card.is_some());
+        let k0 = DiscreteInventoryKey::from_view(&base);
+
+        // Mutating a backpack row title invalidates key.
+        let mut mod_bp = base.clone();
+        mod_bp.backpack_rows[0].title.push_str(" Mk2");
+        assert_ne!(k0, DiscreteInventoryKey::from_view(&mod_bp));
+
+        // Mutating a card stat compare arrow invalidates key.
+        let mut mod_stat = base.clone();
+        mod_stat
+            .selected_card
+            .as_mut()
+            .unwrap()
+            .stats
+            .first_mut()
+            .unwrap()
+            .compare = CompareArrow::Better;
+        assert_ne!(k0, DiscreteInventoryKey::from_view(&mod_stat));
+
+        // WindowedUiLayer with only StatusMenu queued must NOT report active gameplay HUD movies.
+        let mut layer = WindowedUiLayer::new();
+        assert!(!layer.has_active_hud_movies());
+        layer.set_bl2_inventory_movie(
+            MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", vec![b'F', b'W', b'S', 9]),
+            BTreeMap::new(),
+        );
+        assert!(layer.has_active_movies());
+        assert!(!layer.has_active_hud_movies());
     }
 
     #[test]

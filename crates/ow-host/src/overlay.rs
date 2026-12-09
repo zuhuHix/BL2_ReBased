@@ -848,17 +848,18 @@ fn push_inventory_item_card(
     );
 }
 
-/// Builds a crisp, readable Borderlands ECHO Inventory & Backpack screen from
-/// [`InventoryOverlayView`] (lane INV3; **UNVERIFIED** host UI stand-in).
+/// Builds a crisp, readable Borderlands ECHO Inventory & Backpack fallback screen from
+/// [`InventoryOverlayView`] (lane VP-INV1; **UNVERIFIED** host UI stand-in).
 ///
 /// Works cleanly in both modes:
-/// - `native_statusmenu_active == false`: renders a complete self-contained ECHO Inventory screen
-///   (dimming scrim, top ECHO tabs, Equipped weapons + 2x2 Gear, Backpack list with sort mode and
-///   sub-headers, Selected & Compare stat cards with green/red arrows, Ammo/Currency footer,
+/// - `native_statusmenu_active == false`: renders a complete self-contained ECHO Inventory fallback
+///   screen (dimming scrim, top ECHO tabs, Equipped weapons + 2x2 Gear, Backpack list with sort mode
+///   and sub-headers, Selected & Compare stat cards with green/red arrows, Ammo/Currency footer,
 ///   Pending Swap banner, Toast, and PC keybind strip).
-/// - `native_statusmenu_active == true`: layers cleanly inside native BL2 `UI_StatusMenu.StatusMenu`'s
-///   translucent curved glass (`ring`), `scanlines`, and top ECHO tab bar (`header`), omitting the
-///   redundant opaque scrim and duplicate top tab strip so there is zero overlapping/double-drawn text.
+/// - `native_statusmenu_active == true`: suppresses ALL custom 5x7 inventory panels/cards so native
+///   BL2 `UI_StatusMenu.StatusMenu` renders at 100% visual parity; returns only a compact
+///   non-overlapping top-center notice pill when `view.pending_swap_label` or `view.toast` is active
+///   (and an empty vec otherwise).
 pub fn rects_inventory_overlay(
     width: u32,
     height: u32,
@@ -882,38 +883,49 @@ pub fn rects_inventory_overlay(
     let tiny_h = 7.0 * tiny_scale;
     let header_h = 7.0 * header_scale;
 
-    let panel_bg = if native_statusmenu_active {
-        INV_PANEL_BG_NATIVE
-    } else {
-        INV_PANEL_BG_STANDALONE
-    };
+    if native_statusmenu_active {
+        // Native `UI_StatusMenu.StatusMenu` renders all panels, cards, ammo, currency, and bottom
+        // tooltips directly; only emit a compact non-overlapping top-center toast / pending-swap
+        // notice when active.
+        let notice: Option<(&str, [u8; 4], [u8; 4])> = if let Some(label) = view.pending_swap_label.as_deref() {
+            Some((label, INV_COMPARE_GREEN, INV_COMPARE_GREEN))
+        } else if let Some((msg, is_err)) = view.toast.as_ref() {
+            let accent = if *is_err { INV_ARROW_WORSE } else { INV_GOLD };
+            Some((msg.as_str(), accent, WHITE))
+        } else {
+            None
+        };
+        let Some((text, border, text_col)) = notice else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(256);
+        let max_chars = ((w * 0.44) / body_char_w).floor().max(12.0) as usize;
+        let clipped: String = text.chars().take(max_chars).collect();
+        let pill_w = ((clipped.chars().count() as f32) * body_char_w + 26.0).clamp(160.0, w * 0.50);
+        let pill_h = (body_h + 14.0).clamp(24.0, 32.0);
+        let x0 = (w - pill_w) * 0.5;
+        let y0 = 10.0;
+        out.push(Rect::new(x0, y0, x0 + pill_w, y0 + pill_h, INV_PANEL_BG_NATIVE));
+        out.push(Rect::new(x0, y0, x0 + 4.0, y0 + pill_h, border));
+        push_frame_outline(&mut out, x0, y0, x0 + pill_w, y0 + pill_h, 1.0, border);
+        push_bitmap_text(
+            &mut out,
+            x0 + 13.0,
+            y0 + (pill_h - body_h) * 0.5,
+            body_scale,
+            &clipped,
+            text_col,
+        );
+        return out;
+    }
+
+    let panel_bg = INV_PANEL_BG_STANDALONE;
 
     let mut out = Vec::with_capacity(2048);
 
     // 1. Standalone dimming backdrop + top ECHO tab bar when native StatusMenu SWF is not active.
     let margin_x = (w * 0.02).clamp(12.0, 26.0);
-    let content_top = if native_statusmenu_active {
-        // Leave room at top for native BL2 `UI_StatusMenu.StatusMenu` header tabs & curved ECHO bezel,
-        // and place a compact character-level badge on the top-left (well clear of the centered-right native header).
-        let top_band = (h * 0.12).clamp(64.0, 92.0);
-        let char_badge = format!("MAYA  LV {:02}", view.player_level);
-        let badge_w = ((char_badge.chars().count() as f32) * header_char_w + 24.0).min(w * 0.30);
-        let badge_h = (header_h + 18.0).clamp(28.0, 42.0);
-        let badge_y0 = ((top_band - badge_h) * 0.5).max(16.0);
-        let badge_y1 = badge_y0 + badge_h;
-        out.push(Rect::new(margin_x, badge_y0, margin_x + badge_w, badge_y1, INV_HEADER_BG));
-        out.push(Rect::new(margin_x, badge_y0, margin_x + 4.0, badge_y1, INV_GOLD));
-        push_frame_outline(&mut out, margin_x, badge_y0, margin_x + badge_w, badge_y1, 1.0, INV_CYAN);
-        push_bitmap_text(
-            &mut out,
-            margin_x + 12.0,
-            badge_y0 + (badge_h - header_h) * 0.5,
-            header_scale,
-            &char_badge,
-            INV_CYAN,
-        );
-        top_band
-    } else {
+    let content_top = {
         out.push(Rect::new(0.0, 0.0, w, h, INV_SCRIM));
         let bar_y0 = 14.0;
         let bar_h = (header_h + 22.0).clamp(34.0, 48.0);
@@ -2205,13 +2217,23 @@ mod tests {
         assert!(standalone.iter().any(|r| r.srgb == INV_SCRIM));
         assert!(standalone.iter().any(|r| r.srgb == INV_FAV_BG));
 
-        // Layered native mode omits full-screen scrim and uses translucent native panel background.
-        let layered = rects_inventory_overlay(1280, 720, &normal_view, true);
-        assert!(!layered.iter().any(|r| r.srgb == INV_SCRIM));
-        assert!(layered.iter().any(|r| r.srgb == INV_PANEL_BG_NATIVE));
-        assert_eq!(layered, rects_inventory_overlay(1280, 720, &normal_view, true));
+        // Native StatusMenu mode suppresses all custom 5x7 panels/cards, emitting ONLY a compact
+        // top-center toast pill when toast/pending_swap is active, and empty otherwise.
+        let layered_toast = rects_inventory_overlay(1280, 720, &normal_view, true);
+        assert!(!layered_toast.iter().any(|r| r.srgb == INV_SCRIM));
+        assert!(layered_toast.iter().any(|r| r.srgb == INV_PANEL_BG_NATIVE));
+        assert!(layered_toast.len() < 400, "native mode must only emit compact toast pill");
+        assert_eq!(layered_toast, rects_inventory_overlay(1280, 720, &normal_view, true));
 
-        // Compare mode renders side-by-side green compare frame + both green better and red worse arrows!
+        let mut quiet_view = normal_view.clone();
+        quiet_view.toast = None;
+        quiet_view.pending_swap_label = None;
+        assert!(
+            rects_inventory_overlay(1280, 720, &quiet_view, true).is_empty(),
+            "native StatusMenu mode with no toast/pending_swap must emit zero overlay rects"
+        );
+
+        // Standalone fallback compare mode renders side-by-side green compare frame + both green better and red worse arrows!
         inv.switch_panel();
         inv.toggle_compare();
         let compare_view = inv
@@ -2225,7 +2247,7 @@ mod tests {
             )
             .unwrap();
         assert!(compare_view.compare_active && compare_view.compare_card.is_some());
-        let cmp_rects = rects_inventory_overlay(1280, 720, &compare_view, true);
+        let cmp_rects = rects_inventory_overlay(1280, 720, &compare_view, false);
         assert!(
             cmp_rects.len() <= GPU_MAX_RECTS,
             "full compare view rects {} must fit inside GPU_MAX_RECTS {}",
