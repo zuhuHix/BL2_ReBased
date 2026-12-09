@@ -160,6 +160,7 @@ fn wall() -> DrawPlan {
                 mirrored: false,
             },
             instances: vec![Instance::new(&affine)],
+            bounds: None,
         }],
         dynamic_placements: ow_core::DetMap::new(),
         stats: Default::default(),

@@ -1310,3 +1310,145 @@ fn sanctuary_landed_draw_plan_excludes_sanctuary_outer_takeoff_meshes() {
         );
     }
 }
+
+#[test]
+fn draw_plan_computes_world_aabbs_and_marks_sky_and_dynamic_batches_uncullable() {
+    let mut s = scene();
+    let plan = DrawPlan::build(&s);
+    // Mesh A local vertices: (0,0,0), (10,0,0), (0,10,0) => local AABB [0..10, 0..10, 0..0].
+    assert_eq!(plan.meshes[0].local_bounds(), Some(([0.0, 0.0, 0.0], [10.0, 10.0, 0.0])));
+
+    // Batch 0 has two instances of Meshes.A with yaw +16384 (+90 deg: local +X -> world +Y, local +Y -> world -X)
+    // at locations (1, 2, 3) and (9, 2, 3):
+    //   inst 0 corners span x in [-9, 1], y in [2, 12], z = 3
+    //   inst 1 corners span x in [-1, 9], y in [2, 12], z = 3
+    // Union: min = (-9, 2, 3), max = (9, 12, 3).
+    let (bmin, bmax) = plan.batches[0].bounds.expect("static batch has finite world AABB");
+    let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-3);
+    assert!(near(bmin, [-9.0, 2.0, 3.0]), "min={bmin:?}");
+    assert!(near(bmax, [9.0, 12.0, 3.0]), "max={bmax:?}");
+
+    // Batch 2 (Meshes.B, collection at x=500, scale=1, identity rot): min=(500, 0, 0), max=(510, 10, 0).
+    let b_batch = plan.batches.iter().find(|b| b.key.mesh == 1).unwrap();
+    let (cmin, cmax) = b_batch.bounds.expect("collection batch has finite world AABB");
+    assert!(near(cmin, [500.0, 0.0, 0.0]), "min={cmin:?}");
+    assert!(near(cmax, [510.0, 10.0, 0.0]), "max={cmax:?}");
+
+    // Sky batch (Mats.Glass via library) must have bounds == None so sky dome is never culled.
+    let lib = library(&s);
+    let plan_with_sky = DrawPlan::build_with(&s, Some(&lib));
+    let sky_batch = plan_with_sky
+        .batches
+        .iter()
+        .find(|b| {
+            b.key
+                .material
+                .and_then(|m| plan_with_sky.slots.get(m as usize))
+                .is_some_and(|slot| slot.sky.is_some())
+        })
+        .expect("sky batch present");
+    assert_eq!(sky_batch.bounds, None, "sky batch must remain uncullable");
+
+    // Non-sky translucent batch still receives valid world AABB.
+    let translucent_batch = plan_with_sky
+        .batches
+        .iter()
+        .find(|b| !b.key.mirrored && b.key.mesh == 0)
+        .expect("translucent batch present");
+    assert!(translucent_batch.bounds.is_some());
+
+    // A batch containing a dynamic placement (InterpActor or WillowInteractiveObject) must have bounds == None.
+    let dyn_key = ExportKey { level: 0, export: 99 };
+    let mut dyn_p = placement("Meshes.A", attached([100.0, 200.0, 300.0], [1.0; 3]), false, Vec::new());
+    dyn_p.owner_class = "Engine.InterpActor".into();
+    s.placements.insert(dyn_key, dyn_p);
+    let dyn_plan = DrawPlan::build(&s);
+    let refs = &dyn_plan.dynamic_placements[&dyn_key];
+    assert_eq!(refs.len(), 1);
+    let dyn_batch = &dyn_plan.batches[refs[0].batch];
+    assert_eq!(
+        dyn_batch.bounds, None,
+        "batch containing dynamic placement must be uncullable"
+    );
+    // Unaffected static batch (Meshes.B) still retains finite bounds.
+    let static_b = dyn_plan.batches.iter().find(|b| b.key.mesh == 1).unwrap();
+    assert!(static_b.bounds.is_some());
+}
+
+#[test]
+fn mesh_local_bounds_ignores_non_finite_vertices_and_rejects_empty() {
+    let mut m = MeshData {
+        path: "Meshes.Empty".into(),
+        vertices: Vec::new(),
+        indices: Vec::new(),
+        sections: Vec::new(),
+        lightmap_uvs: false,
+    };
+    assert_eq!(m.local_bounds(), None);
+
+    let v = |position| Vertex {
+        position,
+        normal: [0.0, 0.0, 1.0],
+        uv: [0.0, 0.0],
+        lightmap_uv: [0.0, 0.0],
+    };
+    m.vertices = vec![
+        v([f32::NAN, 0.0, 0.0]),
+        v([1.0, -2.0, 3.0]),
+        v([f32::INFINITY, 5.0, 0.0]),
+        v([-4.0, 6.0, -1.0]),
+    ];
+    assert_eq!(m.local_bounds(), Some(([-4.0, -2.0, -1.0], [1.0, 6.0, 3.0])));
+
+    m.vertices = vec![v([f32::NAN, 0.0, 0.0])];
+    assert_eq!(m.local_bounds(), None);
+}
+
+#[test]
+fn draw_plan_sorts_batches_by_render_state_and_keeps_dynamic_indices_accurate() {
+    let mut s = scene();
+    // Add a two-sided mesh 0 placement and an InterpActor on a one-sided mesh 1 placement so batch sorting
+    // reorders relative to BatchKey (mesh-first) order.
+    let dyn_key = ExportKey { level: 0, export: 120 };
+    let mut dyn_p = placement(
+        "Meshes.B",
+        attached([42.0, 84.0, 126.0], [1.0; 3]),
+        false,
+        vec![Some("Mats.Base".into())],
+    );
+    dyn_p.owner_class = "WillowGame.WillowInteractiveObject".into();
+    s.placements.insert(dyn_key, dyn_p.clone());
+
+    let plan = DrawPlan::build(&s);
+    // Verify batches are sorted by (two_sided, mirrored, blend, material, lighting, mesh, section).
+    for pair in plan.batches.windows(2) {
+        let key_of = |b: &Batch| {
+            let blend_rank = b
+                .key
+                .material
+                .and_then(|m| plan.slots.get(m as usize))
+                .map_or(0usize, |slot| blend_index(slot.blend));
+            (
+                b.key.two_sided,
+                b.key.mirrored,
+                blend_rank,
+                b.key.material,
+                b.key.lighting,
+                b.key.mesh,
+                b.key.section,
+            )
+        };
+        assert!(
+            key_of(&pair[0]) <= key_of(&pair[1]),
+            "batches out of state-sorted order: {:?} > {:?}",
+            pair[0].key,
+            pair[1].key
+        );
+    }
+    // Dynamic placement ref must point to the exact sorted batch and instance.
+    let refs = &plan.dynamic_placements[&dyn_key];
+    assert_eq!(refs.len(), 1);
+    let inst = plan.batches[refs[0].batch].instances[refs[0].instance];
+    assert_eq!(inst.world, world_affine(&dyn_p.pose).unwrap().to_engine());
+    assert_eq!(plan.batches[refs[0].batch].bounds, None);
+}

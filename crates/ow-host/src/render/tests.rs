@@ -5,6 +5,7 @@
 use super::*;
 use crate::draw::{
     Batch, DiffuseCandidate, Instance, MaterialSlot, MeshData, SectionRange, Vertex,
+    instances_world_bounds,
 };
 use crate::executor::block_on;
 use crate::frame::{self, Affine, ToEngine};
@@ -105,13 +106,16 @@ fn plan(mesh: MeshData, scale3d: [f32; 3], two_sided: bool) -> (DrawPlan, Affine
         two_sided,
         mirrored: affine.mirrors(),
     };
+    let instances = vec![Instance::new(&affine)];
+    let bounds = instances_world_bounds(mesh.local_bounds(), &instances);
     let plan = DrawPlan {
         meshes: vec![mesh],
         slots: Vec::new(),
         lightings: Vec::new(),
         batches: vec![Batch {
             key,
-            instances: vec![Instance::new(&affine)],
+            instances,
+            bounds,
         }],
         dynamic_placements: DetMap::new(),
         stats: Default::default(),
@@ -445,11 +449,20 @@ fn centre_sorted_from(
     colours: &[[u8; 4]],
     sort_eye: [f32; 3],
 ) -> [u8; 4] {
+    let mesh = triangle(true);
+    let local_bounds = mesh.local_bounds();
     let mut batches = Vec::new();
     for (i, distance) in [near, 200.0].into_iter().enumerate().take(slots.len()) {
         let affine = frame::Placement::new([distance, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
             .affine()
             .unwrap();
+        let instances = vec![Instance::new(&affine)];
+        let is_sky = slots.get(i).is_some_and(|s| s.sky.is_some());
+        let bounds = if is_sky {
+            None
+        } else {
+            instances_world_bounds(local_bounds, &instances)
+        };
         batches.push(Batch {
             key: BatchKey {
                 mesh: 0,
@@ -459,11 +472,12 @@ fn centre_sorted_from(
                 two_sided: true,
                 mirrored: false,
             },
-            instances: vec![Instance::new(&affine)],
+            instances,
+            bounds,
         });
     }
     let plan = DrawPlan {
-        meshes: vec![triangle(true)],
+        meshes: vec![mesh],
         slots,
         lightings: Vec::new(),
         batches,
@@ -1542,6 +1556,65 @@ fn bc_mip_chain_validates_alignment_halving_and_byte_counts() {
 }
 
 #[test]
+fn frustum_reverse_z_infinite_culls_outside_and_keeps_visible_aabbs() {
+    let view = frame::view_matrix([0.0, 0.0, 0.0], Rotator::default()).unwrap();
+    let proj = frame::perspective_reverse_z_infinite(60.0, 16.0 / 9.0, 10.0).unwrap();
+    let vp = proj.mul(&view);
+    let frustum = Frustum::from_view_proj(&vp);
+
+    // Box straight ahead at d = 200 uu -> visible.
+    assert!(frustum.intersects_aabb([190.0, -10.0, -10.0], [210.0, 10.0, 10.0]));
+    // Box straight ahead at d = 50_000 uu (infinite far plane) -> visible.
+    assert!(frustum.intersects_aabb([49_950.0, -50.0, -50.0], [50_050.0, 50.0, 50.0]));
+    // Box behind camera at d = -200 uu -> culled.
+    assert!(!frustum.intersects_aabb([-210.0, -10.0, -10.0], [-190.0, 10.0, 10.0]));
+    // Box strictly in front of origin but closer than near = 10 uu -> culled.
+    assert!(!frustum.intersects_aabb([2.0, -5.0, -5.0], [8.0, 5.0, 5.0]));
+    // Box far left (-Y), far right (+Y), far below (-Z), far above (+Z) at d = 200 -> culled.
+    assert!(!frustum.intersects_aabb([190.0, -600.0, -10.0], [210.0, -500.0, 10.0]));
+    assert!(!frustum.intersects_aabb([190.0, 500.0, -10.0], [210.0, 600.0, 10.0]));
+    assert!(!frustum.intersects_aabb([190.0, -10.0, -400.0], [210.0, 10.0, -300.0]));
+    assert!(!frustum.intersects_aabb([190.0, -10.0, 300.0], [210.0, 10.0, 400.0]));
+    // Large box straddling the near plane -> visible.
+    assert!(frustum.intersects_aabb([-50.0, -10.0, -10.0], [50.0, 10.0, 10.0]));
+    // Large box straddling the right frustum plane -> visible.
+    assert!(frustum.intersects_aabb([190.0, 50.0, -10.0], [210.0, 500.0, 10.0]));
+    // Huge box enclosing camera -> visible.
+    assert!(frustum.intersects_aabb([-10_000.0; 3], [10_000.0; 3]));
+    // Non-finite AABB -> never culled.
+    assert!(frustum.intersects_aabb([f32::NAN, 0.0, 0.0], [1.0, 1.0, 1.0]));
+    assert!(frustum.intersects_aabb([0.0, 0.0, 0.0], [f32::INFINITY, 1.0, 1.0]));
+    assert!(frustum.intersects_aabb([f32::NEG_INFINITY, 0.0, 0.0], [-500.0, 1.0, 1.0]));
+
+    // Non-finite view_proj -> never culls anything.
+    let mut bad_vp = vp;
+    bad_vp.cols[0][0] = f32::NAN;
+    let bad_frustum = Frustum::from_view_proj(&bad_vp);
+    assert!(bad_frustum.intersects_aabb([-210.0, -10.0, -10.0], [-190.0, 10.0, 10.0]));
+}
+
+#[test]
+fn frustum_respects_camera_translation_and_rotation() {
+    // Camera at (1000, 2000, 300) rotated +90 deg yaw (facing +Y, right = -X, up = +Z).
+    let eye = [1000.0, 2000.0, 300.0];
+    let view = frame::view_matrix(eye, Rotator::new(0, 16384, 0)).unwrap();
+    let proj = frame::perspective_reverse_z_infinite(70.0, 1.5, 10.0).unwrap();
+    let frustum = Frustum::from_view_proj(&proj.mul(&view));
+
+    // Straight ahead along +Y: (1000, 2500, 300) -> visible.
+    assert!(frustum.intersects_aabb([980.0, 2480.0, 280.0], [1020.0, 2520.0, 320.0]));
+    // Behind along -Y: (1000, 1500, 300) -> culled.
+    assert!(!frustum.intersects_aabb([980.0, 1480.0, 280.0], [1020.0, 1520.0, 320.0]));
+    // Far to the left (+X): (2500, 2500, 300) -> culled.
+    assert!(!frustum.intersects_aabb([2480.0, 2480.0, 280.0], [2520.0, 2520.0, 320.0]));
+    // Also check finite reverse-Z far plane culling.
+    let finite_proj = frame::perspective_reverse_z(70.0, 1.5, 10.0, 1000.0).unwrap();
+    let finite_frustum = Frustum::from_view_proj(&finite_proj.mul(&view));
+    assert!(finite_frustum.intersects_aabb([980.0, 2480.0, 280.0], [1020.0, 2520.0, 320.0]));
+    assert!(!finite_frustum.intersects_aabb([980.0, 3500.0, 280.0], [1020.0, 3600.0, 320.0]));
+}
+
+#[test]
 #[ignore = "needs a GPU adapter or the software fallback"]
 fn bc1_and_bc3_compressed_textures_render_and_respect_alpha_and_fallback() {
     let Some((device, queue, errors)) = headless() else {
@@ -1686,4 +1759,239 @@ fn bc1_and_bc3_compressed_textures_render_and_respect_alpha_and_fallback() {
         .unwrap();
     assert_eq!(&img_fb[center..center + 4], &[255, 0, 0, 255]);
     assert_eq!(fallback_errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn frustum_culling_skips_offscreen_batches_keeps_dynamic_and_deduplicates_state() {
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let mesh = triangle(true);
+    let local = mesh.local_bounds();
+    let make_batch = |pos: [f32; 3], mat: Option<u32>, two_sided: bool, mesh_id: u32| {
+        let affine = frame::Placement::new(pos, Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap();
+        let instances = vec![Instance::new(&affine)];
+        let bounds = instances_world_bounds(local, &instances);
+        Batch {
+            key: BatchKey {
+                mesh: mesh_id,
+                section: 0,
+                material: mat,
+                lighting: None,
+                two_sided,
+                mirrored: false,
+            },
+            instances,
+            bounds,
+        }
+    };
+    // Four batches:
+    //   0: visible ahead at +200 (mat 0, two_sided=true, mesh 0)
+    //   1: visible ahead at +300 (mat 0, two_sided=true, mesh 1) -> shares pipeline, material, lighting with batch 0!
+    //   2: behind camera at -400 (mat 1, two_sided=true, mesh 0) -> must be culled!
+    //   3: dynamic batch starting behind camera at -500 (mat 0, two_sided=true, mesh 0) -> moved ahead via
+    //      update_placement_transform and never culled!
+    let mut plan = DrawPlan {
+        meshes: vec![mesh.clone(), mesh],
+        slots: vec![unlit(0, Blend::Opaque), unlit(0, Blend::Opaque)],
+        lightings: Vec::new(),
+        batches: vec![
+            make_batch([200.0, 0.0, 0.0], Some(0), true, 0),
+            make_batch([300.0, 0.0, 0.0], Some(0), true, 1),
+            make_batch([-400.0, 0.0, 0.0], Some(1), true, 0),
+            make_batch([-500.0, 0.0, 0.0], Some(0), true, 0),
+        ],
+        dynamic_placements: DetMap::new(),
+        stats: Default::default(),
+    };
+    // Give batch 3 a distinct key (mirrored or different material) so it stays its own batch.
+    plan.batches[3].key.two_sided = false;
+    let dyn_key = ExportKey { level: 0, export: 42 };
+    plan.dynamic_placements.insert(
+        dyn_key,
+        vec![crate::draw::DynamicInstanceRef {
+            batch: 3,
+            instance: 0,
+        }],
+    );
+
+    let mut src = |_: &str| solid_texture([0, 0, 255, 255]);
+    let mut r = SceneRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &plan,
+        Lighting::viewer(),
+        &mut src,
+    )
+    .unwrap();
+    r.set_ink_outlines(false);
+    assert_eq!(r.draw_calls(), 4);
+
+    let camera = FlyCamera::at([0.0; 3], Rotator::default());
+    let vp = camera.view_projection(32, 32).unwrap();
+    let _ = r.capture(&device, &queue, (32, 32), &vp, [0.0; 3]).unwrap();
+
+    // Batch 2 (behind camera, static) is culled; batches 0, 1, and 3 (dynamic) are visible.
+    assert_eq!(r.last_visible_draws(), 3);
+    assert_eq!(r.last_culled_draws(), 1);
+    // Batches 0 and 1 share pipeline (Opaque, true, false), material 0, lighting None, vertex_light None:
+    // Batch 3 uses pipeline (Opaque, false, false) and material 0:
+    // => 2 pipeline binds, 1 material bind, 1 lighting bind, 1 vertex_light bind!
+    let binds = r.last_state_binds();
+    assert_eq!(binds.pipeline_binds, 2, "{binds:?}");
+    assert_eq!(binds.material_binds, 1, "{binds:?}");
+    assert_eq!(binds.lighting_binds, 1, "{binds:?}");
+    assert_eq!(binds.vertex_light_binds, 1, "{binds:?}");
+
+    // Moving the dynamic batch into view in front of the camera must render it cleanly.
+    let moved = frame::Placement::new([150.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+        .affine()
+        .unwrap()
+        .to_engine();
+    assert_eq!(r.update_placement_transform(&queue, &dyn_key, moved.cols), 1);
+    let _ = r.capture(&device, &queue, (32, 32), &vp, [0.0; 3]).unwrap();
+    assert_eq!(r.last_visible_draws(), 3);
+    assert_eq!(r.last_culled_draws(), 1);
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
+
+#[test]
+#[ignore = "reads the installed game (OW_BL2_ROOT) and needs a GPU adapter"]
+fn sanctuary_spawn_frustum_culling_and_state_dedup_report() {
+    use ow_core::{PackageName, ParityMode};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let root = std::env::var_os("OW_BL2_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+        });
+    let install = crate::find_install(&root).expect("BL2 install");
+    let mut defs = DefStore::open(
+        install.cooked.clone(),
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .expect("DefStore");
+    let mut space = ObjectSpace::new();
+    let assets = crate::scene::SceneAssets::new(install.cooked.clone());
+    let name = PackageName::parse("Sanctuary_P").unwrap();
+    let scene = crate::scene::Scene::load(&mut defs, &mut space, &assets, &name).expect("scene");
+    let excluded = crate::movement::sanctuary::landed_excluded_levels("Sanctuary_P");
+    let library = crate::material::MaterialLibrary::read(&mut defs, &mut space, &scene);
+    let lights = crate::lighting::SceneLights::read(&mut defs, &mut space, &scene);
+    let baked = crate::lightmap::SceneLighting::read(
+        &defs,
+        &scene,
+        lights.sun.as_ref().and_then(|s| s.light_guid),
+    );
+    let mut plan =
+        DrawPlan::build_lit_excluding(&scene, Some(&library), Some(&baked), &excluded);
+    let pillar_textures = match crate::sanctuary_pillar::load_if_sanctuary(&scene, &mut defs, &mut space) {
+        Ok(Some(pillar)) => {
+            pillar.append_to_draw_plan(&mut plan);
+            pillar.textures
+        }
+        _ => DetMap::new(),
+    };
+    let lighting = Lighting::from_scene(&lights);
+    let start = scene.player_starts.values().next().expect("player start");
+    let [x, y, z] = start.pose.location;
+    let camera = FlyCamera::at([x, y, z + 100.0], start.pose.rotation);
+    let vp = camera.view_projection(1280, 720).unwrap();
+
+    let mut source = |path: &str| {
+        if let Some(tex) = pillar_textures.get(path) {
+            Ok(tex.clone())
+        } else if path.starts_with(crate::lightmap::KEY_PREFIX) {
+            baked.decode(&defs, &scene, path)
+        } else {
+            crate::material::decode_texture(&defs, &scene, &library, path)
+        }
+    };
+    let mut r = SceneRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &plan,
+        lighting,
+        &mut source,
+    )
+    .expect("SceneRenderer");
+    let _ = r.capture(&device, &queue, (1280, 720), &vp, camera.position).unwrap();
+    let total_batches = r.draw_calls();
+    let visible_batches = r.last_visible_draws();
+    let culled_batches = r.last_culled_draws();
+    let total_blended = r.blended_instances();
+    let visible_blended = r.last_visible_blended();
+    let culled_blended = r.last_culled_blended();
+    let binds = r.last_state_binds();
+    let uncullable_batches = r
+        .batches
+        .iter()
+        .filter(|b| !b.pass.blended() && b.bounds.is_none())
+        .count();
+    let single_inst_batches = r
+        .batches
+        .iter()
+        .filter(|b| !b.pass.blended() && b.instances == 1)
+        .count();
+    let pct = if total_batches > 0 {
+        100.0 * culled_batches as f64 / total_batches as f64
+    } else {
+        0.0
+    };
+    println!(
+        "Sanctuary_P spawn ({:?}, rot {:?}) culling: opaque/sky {visible_batches}/{total_batches} visible ({culled_batches} culled, {}% culled; uncullable={uncullable_batches}, single_inst={single_inst_batches}); blended {visible_blended}/{total_blended} visible ({culled_blended} culled); binds={binds:?}",
+        camera.position,
+        start.pose.rotation,
+        ow_core::fmt::fmt_f(pct, 1),
+    );
+    // Also check facing 180 deg away from town and from Sanctuary plaza center (8424, 632, 700).
+    let back_cam = FlyCamera::at(
+        camera.position,
+        Rotator::new(
+            start.pose.rotation.pitch,
+            start.pose.rotation.yaw.wrapping_add(32768),
+            start.pose.rotation.roll,
+        ),
+    );
+    let back_vp = back_cam.view_projection(1280, 720).unwrap();
+    let _ = r.capture(&device, &queue, (1280, 720), &back_vp, back_cam.position).unwrap();
+    let back_pct = 100.0 * r.last_culled_draws() as f64 / total_batches.max(1) as f64;
+    println!(
+        "Sanctuary_P spawn-180deg culling: opaque/sky {}/{total_batches} visible ({} culled, {}% culled); blended {}/{total_blended} visible ({} culled); binds={:?}",
+        r.last_visible_draws(),
+        r.last_culled_draws(),
+        ow_core::fmt::fmt_f(back_pct, 1),
+        r.last_visible_blended(),
+        r.last_culled_blended(),
+        r.last_state_binds(),
+    );
+    let plaza_cam = FlyCamera::at([8424.0, 632.0, 700.0], Rotator::default());
+    let plaza_vp = plaza_cam.view_projection(1280, 720).unwrap();
+    let _ = r.capture(&device, &queue, (1280, 720), &plaza_vp, plaza_cam.position).unwrap();
+    let plaza_pct = 100.0 * r.last_culled_draws() as f64 / total_batches.max(1) as f64;
+    println!(
+        "Sanctuary_P plaza-center culling: opaque/sky {}/{total_batches} visible ({} culled, {}% culled); blended {}/{total_blended} visible ({} culled); binds={:?}",
+        r.last_visible_draws(),
+        r.last_culled_draws(),
+        ow_core::fmt::fmt_f(plaza_pct, 1),
+        r.last_visible_blended(),
+        r.last_culled_blended(),
+        r.last_state_binds(),
+    );
+    assert_eq!(visible_batches + culled_batches, total_batches);
+    assert_eq!(visible_blended + culled_blended, total_blended);
+    assert!(culled_batches > 0, "expected frustum culling to cull off-screen Sanctuary batches");
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }

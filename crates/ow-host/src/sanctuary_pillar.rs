@@ -285,8 +285,8 @@ impl SanctuaryPillar {
             let Ok(sec_u32) = u32::try_from(sec_idx) else {
                 continue;
             };
-            plan.batches.push(Batch {
-                key: BatchKey {
+            plan.batches.push(Batch::new(
+                BatchKey {
                     mesh: mesh_id,
                     section: sec_u32,
                     material: mat_id,
@@ -295,8 +295,9 @@ impl SanctuaryPillar {
                     two_sided: true,
                     mirrored,
                 },
-                instances: vec![instance],
-            });
+                vec![instance],
+                Some((self.world_aabb.min, self.world_aabb.max)),
+            ));
             added_instances += 1;
         }
 
