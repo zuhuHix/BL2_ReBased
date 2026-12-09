@@ -86,6 +86,7 @@ pub struct NativeArmsReport {
     pub native_anim_sets: usize,
     pub native_sequences: usize,
     pub has_phaselock_lift: bool,
+    pub has_phaselock_fail: bool,
 }
 
 /// Summary diagnostics for one assembled 3D Gestalt weapon slot.
@@ -661,8 +662,8 @@ fn reload_candidates_for_family(family: WeaponFamily) -> &'static [&'static str]
 }
 
 /// Binds decoded native `.upk` `AnimSet`s (`ow_assets::anim_seq::load_siren_hands_anim_sets`) onto Maya's
-/// `Hands_Siren` mesh for per-weapon-family `Idle`, `Draw` equip, `Fire` / `ADD_Fire_Recoil`, `Reload_*`, and
-/// `Phase_Lock_Lift` playback (**UNVERIFIED** in the running game).
+/// `Hands_Siren` mesh for per-weapon-family `Idle`, `Draw` equip, `Fire` / `ADD_Fire_Recoil`, `Reload_*`,
+/// `Phase_Lock_Lift`, and `Phase_Lock_Fail` playback (**UNVERIFIED** in the running game).
 pub fn build_native_hands_clips(
     mesh: &SkeletalMesh,
     anim_sets: &[(String, AnimSet)],
@@ -684,6 +685,9 @@ pub fn build_native_hands_clips(
         if lower.ends_with("siren_1st") {
             if out.phaselock_cast.is_none() {
                 out.phaselock_cast = bind_first_named(set, mesh, &["Phase_Lock_Lift"]);
+            }
+            if out.phaselock_miss.is_none() {
+                out.phaselock_miss = bind_first_named(set, mesh, &["Phase_Lock_Fail"]);
             }
             continue;
         }
@@ -773,13 +777,14 @@ pub fn load_native_maya_arms(
         .map(|sets| build_native_hands_clips(&native.mesh, &sets))
         .filter(|clips| clips.idle_for(WeaponFamily::Pistol).is_some());
 
-    let (arms, procedural_pose, native_anim_sets, native_sequences, has_phaselock_lift) =
+    let (arms, procedural_pose, native_anim_sets, native_sequences, has_phaselock_lift, has_phaselock_fail) =
         if let Some(native_clips) = loaded_native_clips {
             let set_n = native_clips.anim_set_count;
             let seq_n = native_clips.sequence_count;
             let has_pl = native_clips.phaselock_cast.is_some();
+            let has_pl_fail = native_clips.phaselock_miss.is_some();
             println!(
-                "arms: native AnimSequence clips loaded ({set_n} sets, {seq_n} sequences, Phase_Lock_Lift={has_pl})"
+                "arms: native AnimSequence clips loaded ({set_n} sets, {seq_n} sequences, Phase_Lock_Lift={has_pl}, Phase_Lock_Fail={has_pl_fail})"
             );
             let arms = Arms::from_native_clips(
                 native.mesh,
@@ -790,7 +795,7 @@ pub fn load_native_maya_arms(
                 camera_bone,
                 native_clips,
             )?;
-            (arms, false, set_n, seq_n, has_pl)
+            (arms, false, set_n, seq_n, has_pl, has_pl_fail)
         } else {
             let arms = Arms::from_native_procedural(
                 native.mesh,
@@ -800,7 +805,7 @@ pub fn load_native_maya_arms(
                 native.normals,
                 camera_bone,
             )?;
-            (arms, true, 0, 0, false)
+            (arms, true, 0, 0, false, false)
         };
 
     let report = NativeArmsReport {
@@ -815,6 +820,7 @@ pub fn load_native_maya_arms(
         native_anim_sets,
         native_sequences,
         has_phaselock_lift,
+        has_phaselock_fail,
     };
 
     let layer = ArmsLayer::new(arms).with_materials(materials);
@@ -1110,6 +1116,17 @@ pub fn evaluate_procedural_arms_pose(
             l_splay = lift;
             // Right arm drops slightly out of the way during the cast.
             r_cam[2] -= 2.5 * lift;
+        }
+        ArmsAction::PhaselockMiss => {
+            // Siren Phaselock fizzle: shorter left-hand raise and quick fizzle pull-back.
+            let lift = sin_f64(std::f64::consts::PI * p).clamp(0.0, 1.0);
+            l_cam = [
+                l_cam[0] + (28.0 - l_cam[0]) * lift,
+                l_cam[1] + (-7.0 - l_cam[1]) * lift,
+                l_cam[2] + (-7.5 - l_cam[2]) * lift,
+            ];
+            l_splay = 0.75 * lift;
+            r_cam[2] -= 1.5 * lift;
         }
         ArmsAction::Equip => {
             let dip = (1.0 - p).clamp(0.0, 1.0);

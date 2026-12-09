@@ -194,7 +194,9 @@ pub struct GameplayWorld {
     last_interact_status: Option<String>,
     last_mission_status: Option<String>,
     last_phaselock: Option<PhaselockHudState>,
-    phaselock_no_target_remaining: f32,
+    phaselock_fizzle_remaining: f32,
+    phaselock_fizzle_pool_remaining: f32,
+    phaselock_fizzle_pool_max: f32,
     last_arms_action: Option<ArmsAction>,
     startup_diagnostics: Vec<GameplayStop>,
 }
@@ -273,7 +275,9 @@ impl GameplayWorld {
             last_interact_status: None,
             last_mission_status: None,
             last_phaselock: None,
-            phaselock_no_target_remaining: 0.0,
+            phaselock_fizzle_remaining: 0.0,
+            phaselock_fizzle_pool_remaining: 0.0,
+            phaselock_fizzle_pool_max: crate::loadout::PHASELOCK_COOLDOWN_SECONDS,
             last_arms_action: None,
             startup_diagnostics,
         };
@@ -1008,16 +1012,38 @@ impl GameplayWorld {
         let mut phaselock_cast = false;
         let pose = AimPose::new(req.eye, req.mover_rotation).ok();
 
-        // Expire transient Phaselock `NoTarget` feedback on subsequent ticks so it never stays sticky.
-        if req.dt > 0.0 && self.phaselock_no_target_remaining > 0.0 {
-            self.phaselock_no_target_remaining = (self.phaselock_no_target_remaining - req.dt).max(0.0);
-            if self.phaselock_no_target_remaining <= 0.0
-                && self
+        // Advance active Phaselock `FizzleOut` (`ReleaseBufferTime = 1.0 s`): pool drains from `max_cd` (`13.0 s`)
+        // at `1.0 /s` during the 1.0 s window, then snaps immediately back to `0.0` (ready) at `EndSkill`.
+        if req.dt > 0.0 && self.phaselock_fizzle_remaining > 0.0 {
+            self.phaselock_fizzle_remaining -= req.dt;
+            if self.phaselock_fizzle_remaining <= 1e-5 {
+                self.phaselock_fizzle_remaining = 0.0;
+                self.phaselock_fizzle_pool_remaining = 0.0;
+                if self
                     .last_phaselock
                     .as_ref()
-                    .is_some_and(|p| p.state_name.as_deref() == Some("NoTarget") && !p.lifted && !p.on_cooldown)
-            {
-                self.last_phaselock = None;
+                    .is_some_and(|p| p.state_name.as_deref() == Some("Fizzled") && !p.lifted)
+                {
+                    self.last_phaselock = None;
+                }
+            } else {
+                self.phaselock_fizzle_pool_remaining =
+                    (self.phaselock_fizzle_pool_remaining - req.dt).max(0.0);
+                if self
+                    .last_phaselock
+                    .as_ref()
+                    .is_some_and(|p| p.state_name.as_deref() == Some("Fizzled") && !p.lifted)
+                {
+                    self.last_phaselock = Some(PhaselockHudState {
+                        active_target: None,
+                        state_name: Some("Fizzled".to_string()),
+                        lifted: false,
+                        on_cooldown: true,
+                        duration_seconds: None,
+                        cooldown_remaining: Some(self.phaselock_fizzle_pool_remaining),
+                        cooldown_max: Some(self.phaselock_fizzle_pool_max),
+                    });
+                }
             }
         }
 
@@ -1193,6 +1219,7 @@ impl GameplayWorld {
         // Handle Action Skill / Phaselock (`F` / scripted `phaselock`).
         if !req.fly_active
             && req.phaselock_pressed
+            && self.phaselock_fizzle_remaining <= 0.0
             && let (Some(pose), Some(ctrl), Some(pawn)) = (pose, player_ctrl, player_pawn)
         {
             let candidates = self.collect_phaselock_candidates(Some(pawn));
@@ -1207,27 +1234,41 @@ impl GameplayWorld {
                 }
             };
             if picked.is_none() {
-                // No valid hostile enemy targeted: never activate Phaselock or trigger cooldown, and never clobber
-                // an already-active lock or active cooldown HUD state with `NoTarget`.
+                // No valid hostile enemy targeted: enter authentic BL2 `FizzleOut` (`ReleaseBufferTime = 1.0 s`)
+                // only when ready — never clobber an already-active lock or real cooldown HUD state.
                 let already_active = self.last_phaselock.as_ref().is_some_and(|p| p.lifted);
                 let on_cooldown =
                     self.last_phaselock.as_ref().is_some_and(|p| p.on_cooldown) || pool_cooldown.is_some();
                 if !already_active && !on_cooldown {
-                    self.phaselock_no_target_remaining = crate::loadout::PHASELOCK_NO_TARGET_FEEDBACK_SECONDS;
+                    let max_cd = cooldown_pool
+                        .and_then(|pool| read_finite_float(&self.world.vm.space, pool, "MaxValue"))
+                        .filter(|&m| m > 0.0)
+                        .or_else(|| {
+                            self.last_phaselock
+                                .as_ref()
+                                .and_then(|p| p.cooldown_max)
+                                .filter(|&m| m > 0.0)
+                        })
+                        .unwrap_or(crate::loadout::PHASELOCK_COOLDOWN_SECONDS);
+                    self.phaselock_fizzle_remaining = crate::loadout::PHASELOCK_RELEASE_BUFFER_SECONDS;
+                    self.phaselock_fizzle_pool_max = max_cd;
+                    self.phaselock_fizzle_pool_remaining = max_cd;
+                    arms_trigger = Some(ArmsAction::PhaselockMiss);
                     self.last_phaselock = Some(PhaselockHudState {
                         active_target: None,
-                        state_name: Some("NoTarget".to_string()),
+                        state_name: Some("Fizzled".to_string()),
                         lifted: false,
-                        on_cooldown: false,
+                        on_cooldown: true,
                         duration_seconds: None,
-                        cooldown_remaining: None,
-                        cooldown_max: self.last_phaselock.as_ref().and_then(|p| p.cooldown_max),
+                        cooldown_remaining: Some(max_cd),
+                        cooldown_max: Some(max_cd),
                     });
                 } else if let Some((rem, max)) = pool_cooldown
                     && !already_active
                     && !self.last_phaselock.as_ref().is_some_and(|p| p.on_cooldown)
                 {
-                    self.phaselock_no_target_remaining = 0.0;
+                    self.phaselock_fizzle_remaining = 0.0;
+                    self.phaselock_fizzle_pool_remaining = 0.0;
                     self.last_phaselock = Some(PhaselockHudState {
                         active_target: None,
                         state_name: Some("Cooldown".to_string()),
@@ -1250,7 +1291,8 @@ impl GameplayWorld {
                     Ok(PhaselockCastOutcome::Cast(state)) => {
                         phaselock_cast = true;
                         arms_trigger = Some(ArmsAction::PhaselockCast);
-                        self.phaselock_no_target_remaining = 0.0;
+                        self.phaselock_fizzle_remaining = 0.0;
+                        self.phaselock_fizzle_pool_remaining = 0.0;
                         self.last_phaselock = Some(PhaselockHudState {
                             active_target: state.active_target.map(|t| object_label(&self.world.vm, t)),
                             state_name: state.state_name,
@@ -1262,7 +1304,8 @@ impl GameplayWorld {
                         });
                     }
                     Ok(PhaselockCastOutcome::OnCooldown { remaining, max }) => {
-                        self.phaselock_no_target_remaining = 0.0;
+                        self.phaselock_fizzle_remaining = 0.0;
+                        self.phaselock_fizzle_pool_remaining = 0.0;
                         self.last_phaselock = Some(PhaselockHudState {
                             active_target: None,
                             state_name: None,

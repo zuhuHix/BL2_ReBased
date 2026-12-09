@@ -240,8 +240,8 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_FX_GameContentOnly_Phaselock_Activate",
         ],
         PlayAudioCue::PhaselockMiss => &[
-            "Ak_Play_FX_Player_Phaselock_Miss",
             "Ak_Play_FX_Maya_Phaselock_False_Start",
+            "Ak_Play_FX_Player_Phaselock_Miss",
         ],
         PlayAudioCue::PhaselockEnd => &[
             "Ak_Play_FX_Player_Phaselock_Collapse",
@@ -1022,6 +1022,11 @@ impl PlayAudioBridge {
                         let _ = self.trigger_weapon_equip(weapon_profile.family);
                     }
                     ArmsAction::PhaselockCast => self.dispatch_frame_cue(PlayAudioCue::PhaselockCast),
+                    ArmsAction::PhaselockMiss => {
+                        if !snap.world_audio_cues.contains(&WorldAudioCue::PhaselockMiss) {
+                            self.dispatch_frame_cue(PlayAudioCue::PhaselockMiss);
+                        }
+                    }
                     ArmsAction::Idle | ArmsAction::Fire => {}
                 }
             }

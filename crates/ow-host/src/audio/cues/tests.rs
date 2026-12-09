@@ -699,6 +699,30 @@ fn real_install_verifies_every_play_audio_cue_decodes_cleanly() {
             .resolve_event_trace_with_switches("Ak_Play_Fs_Land", &[SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE])
             .unwrap();
         assert_eq!(fs_land.sources.len(), 8, "Play_Fs_Land must drop from 43 mixed sources to 8");
+
+        // Compare both Phaselock miss Wwise events side-by-side in Audio_Banks.pck:
+        // OnLiftFailed (FizzleOut) -> Ak_Play_FX_Maya_Phaselock_False_Start vs Phaselock_Impact -> Ak_Play_FX_Player_Phaselock_Miss.
+        eprintln!("\nPHASELOCK MISS EVENT COMPARISON (Audio_Banks.pck):");
+        for ev in [
+            "Ak_Play_FX_Maya_Phaselock_False_Start",
+            "Ak_Play_FX_Player_Phaselock_Miss",
+        ] {
+            let trace = store
+                .resolve_event_trace_with_switches(ev, &[SWITCH_FIRST_PERSON])
+                .unwrap_or_else(|| panic!("{ev} must resolve in Audio_Banks.pck"));
+            let wem = store.read_wem(&trace.sources[0]).expect("read_wem");
+            let clip = decode_wem_to_pcm(&wem).expect("decode_wem_to_pcm");
+            eprintln!(
+                "  {:<42} | bank={:<26} | srcs={} | {}Hz {}c | dur={} ms | peak={}",
+                ev,
+                trace.bank_name.as_deref().unwrap_or("-"),
+                trace.sources.len(),
+                clip.sample_rate,
+                clip.channels,
+                fmt_f(clip.duration_seconds() * 1_000.0, 1),
+                fmt_f(f64::from(clip.peak_amplitude()), 4),
+            );
+        }
     }
 
     // Verify Maya's 4 rolled starter loadout slots (Fire, Reload, Equip)!
@@ -911,7 +935,7 @@ fn per_weapon_fire_reload_equip_and_etech_attribution_unit_tests() {
     assert_eq!(cue_switches(PlayAudioCue::PhaselockMiss), &[SWITCH_FIRST_PERSON]);
     assert_eq!(
         cue_candidates(PlayAudioCue::PhaselockMiss),
-        &["Ak_Play_FX_Player_Phaselock_Miss", "Ak_Play_FX_Maya_Phaselock_False_Start"]
+        &["Ak_Play_FX_Maya_Phaselock_False_Start", "Ak_Play_FX_Player_Phaselock_Miss"]
     );
 }
 
@@ -928,7 +952,7 @@ fn sync_snapshot_routes_per_weapon_fire_reload_and_equip_on_synthetic_pck() {
         ("Play_Wep_Shotgun_Tediore_Shot", &[26_000, -26_000, 26_000, -26_000]),
         ("Play_Wep_Shotgun_Tediore_Reload_Throw", &[19_000, -19_000, 19_000, -19_000]),
         ("Play_Obj_Pickup_Equip_Shotgun", &[16_000, -16_000, 16_000, -16_000]),
-        ("Play_FX_Player_Phaselock_Miss", &[20_000, -20_000, 20_000, -20_000]),
+        ("Play_FX_Maya_Phaselock_False_Start", &[20_000, -20_000, 20_000, -20_000]),
     ]);
     fs::write(dir.join("Audio_Banks.pck"), &pck).unwrap();
 
@@ -977,15 +1001,32 @@ fn sync_snapshot_routes_per_weapon_fire_reload_and_equip_on_synthetic_pck() {
     assert_eq!(bridge.sync_snapshot(&sg_reload, 0.016), 1);
     assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_Wep_Shotgun_Tediore_Reload_Throw"));
 
-    // Explicit PhaselockMiss cue trigger + WorldAudioCue::PhaselockMiss snapshot routing
+    // Explicit PhaselockMiss cue trigger + WorldAudioCue::PhaselockMiss + ArmsAction::PhaselockMiss deduplication
     assert!(bridge.trigger(PlayAudioCue::PhaselockMiss));
-    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_FX_Player_Phaselock_Miss"));
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_FX_Maya_Phaselock_False_Start"));
 
+    // Both ArmsAction::PhaselockMiss AND WorldAudioCue::PhaselockMiss in the same snapshot must fire ONCE,
+    // never twice and never PhaselockCast!
     let mut pl_miss = blank_snapshot(6);
+    pl_miss.arms_action = Some(ArmsAction::PhaselockMiss);
     pl_miss.world_audio_cues.push(WorldAudioCue::PhaselockMiss);
     assert_eq!(bridge.sync_snapshot(&pl_miss, 0.016), 1);
     assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::PhaselockMiss]);
-    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_FX_Player_Phaselock_Miss"));
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_FX_Maya_Phaselock_False_Start"));
+
+    // Holding ArmsAction::PhaselockMiss on the following frame must NOT re-trigger audio.
+    let mut pl_miss_held = blank_snapshot(7);
+    pl_miss_held.arms_action = Some(ArmsAction::PhaselockMiss);
+    assert_eq!(bridge.sync_snapshot(&pl_miss_held, 0.016), 0);
+    assert!(bridge.last_frame_cues().is_empty());
+
+    // After clearing back to Idle, a fresh ArmsAction::PhaselockMiss alone (GameplayWorld without loadout) fires ONCE.
+    assert_eq!(bridge.sync_snapshot(&blank_snapshot(8), 0.016), 0);
+    let mut pl_miss_arms_only = blank_snapshot(9);
+    pl_miss_arms_only.arms_action = Some(ArmsAction::PhaselockMiss);
+    assert_eq!(bridge.sync_snapshot(&pl_miss_arms_only, 0.016), 1);
+    assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::PhaselockMiss]);
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_FX_Maya_Phaselock_False_Start"));
 
     let _ = fs::remove_dir_all(&dir);
 }

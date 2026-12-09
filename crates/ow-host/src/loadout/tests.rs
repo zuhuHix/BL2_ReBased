@@ -733,7 +733,7 @@ fn phaselock_locks_hostile_enemy_tracks_duration_and_cooldown_and_refuses_until_
 }
 
 #[test]
-fn phaselock_empty_air_friendly_npc_blocked_los_and_whiff_lockout_never_spawn_orb_or_cooldown() {
+fn phaselock_miss_fizzle_release_buffer_drains_and_snaps_cooldown_without_orb_or_clobber() {
     let mut pl = PhaselockPlayState::new();
     let eye = [0.0, 0.0, 70.0];
     let fwd = [1.0, 0.0, 0.0];
@@ -742,50 +742,69 @@ fn phaselock_empty_air_friendly_npc_blocked_los_and_whiff_lockout_never_spawn_or
     assert_eq!(pl.try_cast([f32::NAN, 0.0, 0.0], fwd, None, &[]), PhaselockCastResult::InvalidInput);
     assert_eq!(pl.try_cast(eye, [0.0, 0.0, 0.0], None, &[]), PhaselockCastResult::InvalidInput);
     assert!(pl.is_ready());
-    assert!(!pl.is_whiff_locked());
+    assert!(!pl.is_fizzling());
 
-    // 2. Empty world / thin air -> NoTarget, NO orb, NO 13 s cooldown, brief whiff lockout & NO TARGET feedback.
+    // 2. Empty world / thin air -> NoTarget (`FizzleOut`): NO orb, `lifted == false`, `on_cooldown == true` with
+    //    pool starting at 13.0 s, draining at 1.0 /s during `PHASELOCK_RELEASE_BUFFER_SECONDS` (1.0 s), and NO
+    //    "NO TARGET" label!
     assert_eq!(pl.try_cast(eye, fwd, None, &[]), PhaselockCastResult::NoTarget);
     assert!(!pl.is_active());
-    assert!(!pl.is_on_cooldown());
-    assert_eq!(pl.cooldown_remaining, 0.0);
+    assert!(pl.is_fizzling());
+    assert!(pl.is_on_cooldown());
+    assert!(!pl.is_ready());
+    assert!((pl.cooldown_remaining - PHASELOCK_COOLDOWN_SECONDS).abs() < 1e-4);
     assert_eq!(pl.orb_position, None);
     assert_eq!(pl.locked_target_index, None);
-    assert!(pl.is_whiff_locked());
-    assert!(pl.is_showing_no_target());
-    assert_eq!(pl.hud_label(), "Phaselock NO TARGET");
+    assert_eq!(pl.hud_label(), "Phaselock CD (13.0s)");
+    assert!(!pl.hud_label().contains("NO TARGET"));
     let hud_miss = pl.to_hud_state();
-    assert_eq!(hud_miss.state_name.as_deref(), Some("NoTarget"));
-    assert!(!hud_miss.lifted && !hud_miss.on_cooldown);
-    assert_eq!(hud_miss.cooldown_remaining, None);
+    assert_eq!(hud_miss.state_name.as_deref(), Some("Fizzled"));
+    assert!(!hud_miss.lifted && hud_miss.on_cooldown);
+    assert_eq!(hud_miss.cooldown_remaining, Some(PHASELOCK_COOLDOWN_SECONDS));
+    assert_eq!(hud_miss.cooldown_max, Some(PHASELOCK_COOLDOWN_SECONDS));
 
-    // Pressing F again immediately during the 0.5 s whiff lockout returns WhiffLockout (no spam).
+    // Re-pressing F during the 1.0 s ReleaseBufferTime fizzle window is blocked (`Fizzling`) and never resets timers.
     assert!(matches!(
         pl.try_cast(eye, fwd, None, &[]),
-        PhaselockCastResult::WhiffLockout { remaining } if remaining > 0.0 && remaining <= PHASELOCK_WHIFF_LOCKOUT_SECONDS
+        PhaselockCastResult::Fizzling { remaining } if (remaining - PHASELOCK_RELEASE_BUFFER_SECONDS).abs() < 1e-4
     ));
 
-    // After 0.5 s whiff lockout expires, feedback is still visible until 1.0 s, and F can be attempted again.
-    pl.step(PHASELOCK_WHIFF_LOCKOUT_SECONDS);
-    assert!(!pl.is_whiff_locked());
-    assert!(pl.is_showing_no_target());
-    pl.step(PHASELOCK_NO_TARGET_FEEDBACK_SECONDS);
-    assert!(!pl.is_showing_no_target());
-    assert_eq!(pl.hud_label(), "Phaselock READY");
+    // At t = 0.5 s into fizzle: still blocked, pool drained at 1.0 /s to 12.5 s of 13.0 s.
+    pl.step(0.5);
+    assert!(pl.is_fizzling() && pl.is_on_cooldown());
+    assert!((pl.cooldown_remaining - 12.5).abs() < 1e-4);
+    assert_eq!(pl.hud_label(), "Phaselock CD (12.5s)");
+    assert!(matches!(
+        pl.try_cast(eye, fwd, None, &[]),
+        PhaselockCastResult::Fizzling { remaining } if (remaining - 0.5).abs() < 1e-4
+    ));
 
-    // 3. Friendly NPC directly in crosshair -> NoTarget, NO orb, NO 13 s cooldown.
+    // At t >= 1.0 s (`EndSkill`): pool snaps IMMEDIATELY back to 0.0 (`on_cooldown == false`, ready)!
+    pl.step(0.5);
+    assert!(!pl.is_fizzling());
+    assert!(!pl.is_on_cooldown());
+    assert!(pl.is_ready());
+    assert_eq!(pl.cooldown_remaining, 0.0);
+    assert_eq!(pl.hud_label(), "Phaselock READY");
+    let hud_ready = pl.to_hud_state();
+    assert_eq!(hud_ready.state_name.as_deref(), Some("Ready"));
+    assert!(!hud_ready.lifted && !hud_ready.on_cooldown);
+    assert_eq!(hud_ready.cooldown_remaining, None);
+
+    // 3. Friendly NPC directly in crosshair -> NoTarget fizzle, NO orb, snaps back to ready at 1.0 s.
     let friendly = [PhaselockTargetCandidate::friendly([600.0, 0.0, 70.0], 42.0, true)];
     assert_eq!(pl.try_cast(eye, fwd, None, &friendly), PhaselockCastResult::NoTarget);
     assert_eq!(pl.orb_position, None);
-    assert_eq!(pl.cooldown_remaining, 0.0);
-    pl.step(PHASELOCK_NO_TARGET_FEEDBACK_SECONDS);
+    assert!(pl.is_fizzling() && pl.is_on_cooldown());
+    pl.step(PHASELOCK_RELEASE_BUFFER_SECONDS);
+    assert!(pl.is_ready() && pl.cooldown_remaining == 0.0);
 
-    // 4. Hostile enemy behind a solid wall (line_of_sight = false OR closer world_hit_point) -> NoTarget.
+    // 4. Hostile enemy behind a solid wall (line_of_sight = false OR closer world_hit_point) -> NoTarget fizzle.
     let blocked_los = [PhaselockTargetCandidate::enemy([1000.0, 0.0, 70.0], 42.0, true, false)];
     assert_eq!(pl.try_cast(eye, fwd, None, &blocked_los), PhaselockCastResult::NoTarget);
     assert_eq!(pl.orb_position, None);
-    assert_eq!(pl.cooldown_remaining, 0.0);
-    pl.step(PHASELOCK_NO_TARGET_FEEDBACK_SECONDS);
+    pl.step(PHASELOCK_RELEASE_BUFFER_SECONDS);
+    assert!(pl.is_ready());
 
     let behind_wall = [PhaselockTargetCandidate::enemy([1000.0, 0.0, 70.0], 42.0, true, true)];
     assert_eq!(
@@ -793,11 +812,11 @@ fn phaselock_empty_air_friendly_npc_blocked_los_and_whiff_lockout_never_spawn_or
         PhaselockCastResult::NoTarget
     );
     assert_eq!(pl.orb_position, None);
-    assert_eq!(pl.cooldown_remaining, 0.0);
-    pl.step(PHASELOCK_NO_TARGET_FEEDBACK_SECONDS);
+    pl.step(PHASELOCK_RELEASE_BUFFER_SECONDS);
+    assert!(pl.is_ready());
 
-    // 5. Off-crosshair hostile enemy inside BL2's magnetism cone locks, and cancel() starts cooldown immediately.
-    // At depth 1000 uu and 90 deg horiz FOV (tan(vfov/2) = 0.5625), rS ≈ 0.228 -> offset y = 100 uu gives s ≈ 0.178 <= rS.
+    // 5. Off-crosshair hostile enemy locks; pressing F during active lock or real 13.0 s cooldown must NOT clobber
+    //    state or snap the real cooldown to 0.0 after 1.0 s!
     let magnet_enemy = [PhaselockTargetCandidate::enemy([1000.0, 100.0, 70.0], 42.0, true, true)];
     assert_eq!(
         pl.try_cast(eye, fwd, None, &magnet_enemy),
@@ -806,10 +825,27 @@ fn phaselock_empty_air_friendly_npc_blocked_los_and_whiff_lockout_never_spawn_or
             orb_position: [1000.0, 100.0, 70.0 + PHASELOCK_LIFT_HEIGHT_UU],
         }
     );
+    assert_eq!(pl.try_cast(eye, fwd, None, &[]), PhaselockCastResult::AlreadyActive);
+    assert!(!pl.is_fizzling());
+    assert!(pl.is_active());
+
     pl.cancel();
-    assert!(!pl.is_active() && pl.is_on_cooldown());
+    assert!(!pl.is_active() && pl.is_on_cooldown() && !pl.is_fizzling());
     assert_eq!(pl.orb_position, None);
     assert!((pl.cooldown_remaining - PHASELOCK_COOLDOWN_SECONDS).abs() < 1e-4);
+
+    // Pressing F with empty targets during real 13.0 s cooldown returns OnCooldown and does NOT arm fizzle!
+    assert!(matches!(
+        pl.try_cast(eye, fwd, None, &[]),
+        PhaselockCastResult::OnCooldown { remaining } if (remaining - PHASELOCK_COOLDOWN_SECONDS).abs() < 1e-4
+    ));
+    assert!(!pl.is_fizzling());
+    pl.step(1.5);
+    assert!(
+        pl.is_on_cooldown() && (pl.cooldown_remaining - 11.5).abs() < 1e-4,
+        "real 13.0 s cooldown must NEVER snap to 0.0 after pressing F on empty air: got {}",
+        pl.cooldown_remaining
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------
