@@ -21,6 +21,7 @@ pub mod terrain_draw;
 pub mod vfx;
 pub mod hud_movie;
 pub mod inventory_movie;
+pub mod inventory_scene;
 pub mod inventory_thumbs;
 
 use std::fmt;
