@@ -39,9 +39,10 @@ pub const DUST_MOTE_FADE_OUT_DIST: f32 = 720.0;
 /// Outer radius (uu) beyond which camera-local dust motes fade completely to zero.
 pub const DUST_MOTE_MAX_DIST: f32 = 900.0;
 
-/// Toroidal world-space wrap box half-extents (uu) for parallax-accurate camera-local dust motes.
+/// Toroidal world-space wrap box spans (uu) for parallax-accurate camera-local dust motes
+/// (`>= 2.0 * DUST_MOTE_MAX_DIST` on every axis so wrapping always occurs where `far_fade == 0.0`).
 const DUST_BOX_XY: f64 = 1800.0;
-const DUST_BOX_Z: f64 = 1200.0;
+const DUST_BOX_Z: f64 = 1800.0;
 
 /// Maximum camera distance (uu) at which short-range emitters (steam, sparks, local dust) emit quads.
 const LOCAL_EMITTER_MAX_DIST: f64 = 3200.0;
@@ -546,7 +547,9 @@ fn read_emitter_export(pkg: &Package, level_name: &str, index: i32, path: &str) 
 
     let mut location = prop_vec3(&actor_tagged.entries, "Location").unwrap_or([0.0; 3]);
     let rotation = prop_rotator(&actor_tagged.entries, "Rotation").unwrap_or_default();
-    let mut scale = prop_float(&actor_tagged.entries, "DrawScale").unwrap_or(1.0);
+    let mut scale = prop_float(&actor_tagged.entries, "DrawScale")
+        .filter(|&v| v > 0.0)
+        .unwrap_or(1.0);
     if let Some(s3) = prop_vec3(&actor_tagged.entries, "DrawScale3D") {
         let avg = (s3[0].abs() + s3[1].abs() + s3[2].abs()) / 3.0;
         if avg.is_finite() && avg > 0.0 {
@@ -1232,7 +1235,10 @@ mod tests {
             assert!(pair[0].dist_sq >= pair[1].dist_sq);
         }
 
-        // Camera-local dust motes respect the 150..900 uu non-obstruction shell.
+        // Camera-local dust motes respect the 150..900 uu non-obstruction shell, and toroidal wrap spans
+        // stay >= 2 * DUST_MOTE_MAX_DIST on every axis so wraps occur strictly where far_fade == 0.
+        assert!(DUST_BOX_XY >= 2.0 * f64::from(DUST_MOTE_MAX_DIST));
+        assert!(DUST_BOX_Z >= 2.0 * f64::from(DUST_MOTE_MAX_DIST));
         let dust_only = AmbientVfxState::empty();
         let (d_alpha, d_add) = dust_only.collect_quads([100.0, -50.0, 70.0]);
         assert!(d_alpha.is_empty());
