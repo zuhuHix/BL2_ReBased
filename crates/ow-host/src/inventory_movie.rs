@@ -33,11 +33,18 @@ use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
 /// Clean-room verification records cited by this module.
 pub const INVENTORY_RECORD: &str = "docs/verification/INVENTORY_MOVIE_PROTOTYPE.md; tools/hud_overlay/inventory.js; tools/hud_overlay/item_card.js; tools/hud_overlay/menu3d.js";
 
-/// Reference stage width in pixels (`UI_StatusMenu.StatusMenu`).
+/// Reference stage width in pixels (`UI_StatusMenu.StatusMenu` composited `UiCompositor` space).
 pub const STATUS_MENU_STAGE_WIDTH: f64 = 1280.0;
 
-/// Reference stage height in pixels (`UI_StatusMenu.StatusMenu`).
+/// Reference stage height in pixels (`UI_StatusMenu.StatusMenu` composited `UiCompositor` space).
 pub const STATUS_MENU_STAGE_HEIGHT: f64 = 720.0;
+
+/// Native SWF header stage width of BL2's `UI_StatusMenu.StatusMenu` (`19800` twips = `990.0` px),
+/// stretched to `1280x720` by Ruffle's `UiScaleMode::ExactFit` before [`Menu3dTilt`] compositing.
+pub const STATUS_MENU_SWF_STAGE_WIDTH: f64 = 990.0;
+
+/// Native SWF header stage height of BL2's `UI_StatusMenu.StatusMenu` (`13300` twips = `665.0` px).
+pub const STATUS_MENU_SWF_STAGE_HEIGHT: f64 = 665.0;
 
 /// Opacity (`_alpha`) applied to `ring` so the live 3D Sanctuary scene stays subtly visible behind
 /// the curved ECHO glass (`tools/hud_overlay/inventory.js`; UNVERIFIED host choice).
@@ -378,6 +385,37 @@ fn is_backpack_focused(view: &InventoryOverlayView) -> bool {
     view.focus == InventoryPanelFocus::Backpack && !is_compare_mode(view)
 }
 
+/// Converts raw `_root` SWF movie bounds from BL2 `StatusMenu.swf`'s native `990x665` stage
+/// (stretched onto `1280x720` by Ruffle's `UiScaleMode::ExactFit`) into the exact `1280x720`
+/// tilted screen AABB matching `UiCompositor`'s `vs_tilted` (`UNVERIFIED` host approximation).
+pub fn project_status_menu_bounds(tilt: Menu3dTilt, bounds: ClipBounds) -> [f32; 4] {
+    let sx = STATUS_MENU_STAGE_WIDTH / STATUS_MENU_SWF_STAGE_WIDTH;
+    let sy = STATUS_MENU_STAGE_HEIGHT / STATUS_MENU_SWF_STAGE_HEIGHT;
+    let stage_bounds = ClipBounds {
+        x_min: bounds.x_min * sx,
+        y_min: bounds.y_min * sy,
+        x_max: bounds.x_max * sx,
+        y_max: bounds.y_max * sy,
+    };
+    tilt.project_rect_f32(stage_bounds)
+}
+
+/// Projects an `ItemCard.bkgd` rect to its opaque screen-space occluder AABB in `1280x720` stage
+/// coordinates: trims the outer translucent glow (~4.5% each side, matching `FRAME_INSET = 0.896`)
+/// so adjacent cells stay unclipped, and expands `y` slightly to cover the top `LEVEL REQUIREMENT`
+/// banner and bottom `$VALUE` plate (`UNVERIFIED` host tuning).
+pub fn project_card_occluder_to_stage(tilt: Menu3dTilt, bkgd: ClipBounds) -> [f32; 4] {
+    let rect = project_status_menu_bounds(tilt, bkgd);
+    let w = (rect[2] - rect[0]).max(0.0);
+    let glow_trim = w * 0.045;
+    [
+        rect[0] + glow_trim,
+        (rect[1] - 14.0).max(0.0),
+        (rect[2] - glow_trim).max(rect[0] + glow_trim),
+        (rect[3] + 14.0).min(STATUS_MENU_STAGE_HEIGHT as f32),
+    ]
+}
+
 // ------------------------------------------------------------------------------------------------ layout geometry structs
 
 #[derive(Debug, Clone, Copy)]
@@ -573,6 +611,9 @@ pub struct Bl2InventoryDriver {
     list_header_names: Vec<String>,
     row_generation: u32,
     active_row_names: Vec<String>,
+    active_backpack_cell_paths: Vec<String>,
+    last_backpack_list_top: f64,
+    last_backpack_clip_span: f64,
     list_overhang: f64,
     visual_layout: InventoryVisualLayout,
     avm_calls_total: u64,
@@ -616,6 +657,9 @@ impl Bl2InventoryDriver {
             list_header_names: Vec::new(),
             row_generation: 0,
             active_row_names: Vec::new(),
+            active_backpack_cell_paths: Vec::new(),
+            last_backpack_list_top: LIST_TOP,
+            last_backpack_clip_span: VISIBLE_ROWS * ROW_PITCH + PEEK_HEIGHT,
             list_overhang: 0.0,
             visual_layout: InventoryVisualLayout::default(),
             avm_calls_total: 0,
@@ -1327,22 +1371,23 @@ impl Bl2InventoryDriver {
         let mut hints: Vec<(&str, bool)> = Vec::with_capacity(6);
         let confirm_label = if pending_swap {
             if view.compare_card.is_some() {
-                "[E] Swap"
+                "[E/Enter] Swap"
             } else {
-                "[E] Equip"
+                "[E/Enter] Equip"
             }
-        } else if bp_focus {
-            "[E] Equip/Swap"
         } else {
-            "[E] Select/Swap"
+            "[E/Enter] Equip"
         };
         hints.push((confirm_label, has_item));
         hints.push(("[C] Compare", has_item && view.focus == InventoryPanelFocus::Backpack));
-        hints.push(("[Q] Drop", has_item && !pending_swap));
-        if bp_focus || (compare_on && view.focus == InventoryPanelFocus::Backpack) {
-            hints.push(("[PgUp/PgDn] Sort", !pending_swap));
-        }
-        hints.push(("[V] Fav  [T] Junk", has_item));
+        hints.push(("[G] Drop", has_item && !pending_swap));
+        let sort_label = if bp_focus || (compare_on && view.focus == InventoryPanelFocus::Backpack) {
+            "[Q/PgUp/PgDn] Sort"
+        } else {
+            "[Q/PgDn] Sort"
+        };
+        hints.push((sort_label, !pending_swap));
+        hints.push(("[V] Fav  [X] Junk", has_item));
         hints.push((if pending_swap { "[Esc] Cancel" } else { "[Esc] Close" }, true));
 
         let mut markup = String::new();
@@ -2022,10 +2067,14 @@ impl Bl2InventoryDriver {
 
         // Record projected backpack cell rects & clip rect for Lane VP-INV2 thumbnail compositing.
         self.visual_layout.backpack_cells.clear();
+        self.active_backpack_cell_paths.clear();
+        self.last_backpack_list_top = list_top;
+        self.last_backpack_clip_span = view_height + PEEK_HEIGHT;
         for rc in &rendered_cells {
             if let Some(b) = self.read_bounds_root(player, &format!("{}.hitTestClip", rc.path))? {
+                self.active_backpack_cell_paths.push(rc.path.clone());
                 self.visual_layout.backpack_cells.push(CellVisualSlot {
-                    screen_rect: self.visual_layout.tilt.project_rect_f32(b),
+                    screen_rect: self.project_movie_bounds_to_stage(b),
                     item_id: Some(rc.item.id),
                     is_weapon: rc.item.is_weapon,
                     weapon_family: rc.item.weapon_family,
@@ -2047,7 +2096,7 @@ impl Bl2InventoryDriver {
                 y_max: clip_bottom.min(panel_root.y_max),
             };
             self.visual_layout.backpack_clip_rect =
-                Some(self.visual_layout.tilt.project_rect_f32(clip_bounds));
+                Some(self.project_movie_bounds_to_stage(clip_bounds));
         } else {
             self.visual_layout.backpack_clip_rect = None;
         }
@@ -2469,7 +2518,7 @@ impl Bl2InventoryDriver {
         if !(text_height.is_finite() && text_height > 0.0 && dyn_height.is_finite()) {
             return Ok(());
         }
-        let extra = text_height - FUN_STATS_OVERLAP;
+        let extra = (text_height - FUN_STATS_OVERLAP).max(0.0);
         for child in ["manufacturer", "typeIcon", "elementalIcon"] {
             let cy = self.get_number(player, &format!("{card}.{child}._y"))?;
             if cy.is_finite() {
@@ -2614,12 +2663,17 @@ impl Bl2InventoryDriver {
 
     // -------------------------------------------------------------------------------------------- visual layout export
 
+    /// Converts raw `_root` SWF movie coordinates (`990x665` native stage stretched via `UiScaleMode::ExactFit`
+    /// onto `1280x720`) into the exact `1280x720` tilted screen AABB matching `UiCompositor`'s `vs_tilted`.
+    fn project_movie_bounds_to_stage(&self, bounds: ClipBounds) -> [f32; 4] {
+        project_status_menu_bounds(self.visual_layout.tilt, bounds)
+    }
+
     fn refresh_visual_layout(
         &mut self,
         player: &mut RuffleMoviePlayer,
         view: &InventoryOverlayView,
     ) -> Result<(), MovieError> {
-        let tilt = self.visual_layout.tilt;
         let selected_eq = (view.focus == InventoryPanelFocus::Equipped).then_some(view.equipped_cursor);
         for idx in 0..8 {
             let clip = format!("inventory.equippedPanel.cell{}.hitTestClip", idx + 1);
@@ -2629,41 +2683,72 @@ impl Bl2InventoryDriver {
                 view.equipped_gear[idx - 4].as_ref()
             };
             self.visual_layout.equipped_cells[idx] =
-                self.read_bounds_root(player, &clip)?.map(|b| match card {
-                    Some(c) => CellVisualSlot {
-                        screen_rect: tilt.project_rect_f32(b),
-                        item_id: Some(c.id),
-                        is_weapon: c.is_weapon,
-                        weapon_family: c.weapon_family,
-                        gear_slot: c.gear_slot,
-                        rarity_color: c.rarity_color,
-                        selected: selected_eq == Some(idx),
-                        empty: false,
-                    },
-                    None => CellVisualSlot {
-                        screen_rect: tilt.project_rect_f32(b),
-                        item_id: None,
-                        is_weapon: idx < 4,
-                        weapon_family: None,
-                        gear_slot: (idx >= 4).then(|| GearSlotKind::from_index(idx - 4)).flatten(),
-                        rarity_color: [0.0; 3],
-                        selected: selected_eq == Some(idx),
-                        empty: true,
-                    },
+                self.read_bounds_root(player, &clip)?.map(|b| {
+                    let screen_rect = self.project_movie_bounds_to_stage(b);
+                    match card {
+                        Some(c) => CellVisualSlot {
+                            screen_rect,
+                            item_id: Some(c.id),
+                            is_weapon: c.is_weapon,
+                            weapon_family: c.weapon_family,
+                            gear_slot: c.gear_slot,
+                            rarity_color: c.rarity_color,
+                            selected: selected_eq == Some(idx),
+                            empty: false,
+                        },
+                        None => CellVisualSlot {
+                            screen_rect,
+                            item_id: None,
+                            is_weapon: idx < 4,
+                            weapon_family: None,
+                            gear_slot: (idx >= 4).then(|| GearSlotKind::from_index(idx - 4)).flatten(),
+                            rarity_color: [0.0; 3],
+                            selected: selected_eq == Some(idx),
+                            empty: true,
+                        },
+                    }
                 });
+        }
+
+        if self.active_backpack_cell_paths.len() == self.visual_layout.backpack_cells.len() {
+            let paths = self.active_backpack_cell_paths.clone();
+            for (idx, cell_path) in paths.iter().enumerate() {
+                if let Some(b) = self.read_bounds_root(player, &format!("{cell_path}.hitTestClip"))? {
+                    self.visual_layout.backpack_cells[idx].screen_rect =
+                        self.project_movie_bounds_to_stage(b);
+                }
+            }
+        }
+        if let Some(panel_root) = self.read_bounds_root(player, "inventory.storagePanel.bkgd")? {
+            let pose = Self::panel_pose(view);
+            let scale_y = pose.scale_y * COMPOSITION_SCALE;
+            let clip_top = panel_root.y_min + self.last_backpack_list_top * scale_y;
+            let clip_bottom = clip_top + self.last_backpack_clip_span * scale_y;
+            let clip_bounds = ClipBounds {
+                x_min: panel_root.x_min,
+                y_min: clip_top,
+                x_max: panel_root.x_max,
+                y_max: clip_bottom.min(panel_root.y_max),
+            };
+            self.visual_layout.backpack_clip_rect =
+                Some(self.project_movie_bounds_to_stage(clip_bounds));
         }
 
         self.visual_layout.card_occluders.clear();
         if view.selected_card.is_some()
             && let Some(b) = self.read_bounds_root(player, "inventory.mainCard.bkgd")?
         {
-            self.visual_layout.card_occluders.push(tilt.project_rect_f32(b));
+            self.visual_layout
+                .card_occluders
+                .push(project_card_occluder_to_stage(self.visual_layout.tilt, b));
         }
         if is_compare_mode(view)
             && view.compare_card.is_some()
             && let Some(b) = self.read_bounds_root(player, "inventory.compareCard.bkgd")?
         {
-            self.visual_layout.card_occluders.push(tilt.project_rect_f32(b));
+            self.visual_layout
+                .card_occluders
+                .push(project_card_occluder_to_stage(self.visual_layout.tilt, b));
         }
         Ok(())
     }
@@ -3423,6 +3508,45 @@ mod tests {
     }
 
     #[test]
+    fn project_status_menu_bounds_maps_990x665_swf_stage_into_1280x720_and_tilts() {
+        let full_swf = ClipBounds {
+            x_min: 0.0,
+            y_min: 0.0,
+            x_max: STATUS_MENU_SWF_STAGE_WIDTH,
+            y_max: STATUS_MENU_SWF_STAGE_HEIGHT,
+        };
+        let flat = project_status_menu_bounds(Menu3dTilt::identity(), full_swf);
+        assert!((flat[0] - 0.0).abs() < 1e-3);
+        assert!((flat[1] - 0.0).abs() < 1e-3);
+        assert!((flat[2] - STATUS_MENU_STAGE_WIDTH as f32).abs() < 1e-2);
+        assert!((flat[3] - STATUS_MENU_STAGE_HEIGHT as f32).abs() < 1e-2);
+
+        let tilt = Menu3dTilt::from_movie_pose(11.0, 639.55, 360.75);
+        let raw_cell = ClipBounds {
+            x_min: 568.2,
+            y_min: 130.5,
+            x_max: 750.8,
+            y_max: 206.3,
+        };
+        let proj = project_status_menu_bounds(tilt, raw_cell);
+        assert!(proj[0] > 720.0 && proj[0] < 745.0, "expected cell1 x0 near 731, got {}", proj[0]);
+        assert!(proj[2] > 935.0 && proj[2] < 960.0, "expected cell1 x1 near 949, got {}", proj[2]);
+
+        let raw_card = ClipBounds {
+            x_min: 217.35,
+            y_min: 104.05,
+            x_max: 540.6,
+            y_max: 330.4,
+        };
+        let occ = project_card_occluder_to_stage(tilt, raw_card);
+        let unclipped = project_status_menu_bounds(tilt, raw_card);
+        assert!(occ[0] > unclipped[0], "card occluder must trim outer left glow");
+        assert!(occ[2] < unclipped[2], "card occluder must trim outer right glow");
+        assert!(occ[1] < unclipped[1], "card occluder must cover top level banner");
+        assert!(occ[3] > unclipped[3], "card occluder must cover bottom price plate");
+    }
+
+    #[test]
     fn driver_native_full_panels_pushes_slots_ammo_currency_tooltips_and_compare_cards() {
         let mut player = RuffleMoviePlayer::new_headless();
         let handle = player
@@ -3479,9 +3603,17 @@ mod tests {
             player.get_variable(handle, "inventory.equippedPanel.cell1.state").unwrap(),
             AsValue::String("normal".to_string())
         );
-        // Tooltips strip is populated with `$WillowBody` markup.
+        // Tooltips strip is populated with `$WillowBody` markup matching `play.rs`'s real keybinds.
         match player.get_variable(handle, "tooltips.tooltips.htmlText").unwrap() {
-            AsValue::String(s) => assert!(s.contains("$WillowBody") && s.contains("Close")),
+            AsValue::String(s) => {
+                assert!(s.contains("$WillowBody"), "expected $WillowBody font: {s}");
+                assert!(s.contains("[E/Enter] Equip"), "expected [E/Enter] Equip: {s}");
+                assert!(s.contains("[G] Drop"), "expected [G] Drop: {s}");
+                assert!(s.contains("[Q/PgUp/PgDn] Sort"), "expected [Q/PgUp/PgDn] Sort: {s}");
+                assert!(s.contains("[V] Fav"), "expected [V] Fav: {s}");
+                assert!(s.contains("[X] Junk"), "expected [X] Junk: {s}");
+                assert!(s.contains("[Esc] Close"), "expected [Esc] Close: {s}");
+            }
             other => panic!("expected tooltips htmlText string, got {other:?}"),
         }
 

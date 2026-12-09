@@ -63,6 +63,7 @@ use crate::inventory::{
     DEFAULT_STARTING_ERIDIUM, DroppedInventoryItem, InventoryAddResult, InventoryOverlayView,
     InventoryPanelFocus, InventoryState,
 };
+use crate::inventory_thumbs::InventoryThumbLayer;
 use crate::lighting::{DynamicLight, PostProcessSettings};
 use crate::loadout::{
     LoadoutSlot, MAX_LOADOUT_SLOTS, PhaselockCastResult, PhaselockPlayState, PhaselockTargetCandidate,
@@ -2440,7 +2441,9 @@ impl Simulation for PlayWorld {
             .as_ref()
             .and_then(|h| h.exp_level)
             .filter(|&lvl| lvl > 0)
-            .map_or(crate::loadout::DEFAULT_LOADOUT_LEVEL, |lvl| lvl as u32);
+            .map_or(crate::loadout::DEFAULT_LOADOUT_LEVEL, |lvl| {
+                (lvl as u32).max(crate::loadout::DEFAULT_LOADOUT_LEVEL)
+            });
         let inventory_ui = self.inventory.build_overlay_view(
             self.loadout.as_ref(),
             self.player_money,
@@ -2866,6 +2869,15 @@ pub struct PlayDrawer {
     vendor_ui: Option<VendorOverlayView>,
     /// Active interactive ECHO inventory & backpack overlay view, if open (lane INV3).
     inventory_ui: Option<InventoryOverlayView>,
+    /// Optional cooked package directory passed from `main.rs` for lazy 3D weapon thumbnail assembly
+    /// (`None` in headless/synthetic tests; lane VP-INV3).
+    cooked: Option<PathBuf>,
+    /// Lazy 3D weapon + 4x4 SDF gear thumbnail renderer, LRU cache, and occlusion-aware compositor.
+    /// Kept `None` until the first frame `inventory_ui.is_some()` AND `WindowedUiLayer::is_bl2_inventory_ready()`
+    /// so startup and normal gameplay pay zero GPU/CPU overhead (lane VP-INV3).
+    inventory_thumbs: Option<InventoryThumbLayer>,
+    /// Tracks previous open-inventory state so CPU base-mesh caches can be released once on close.
+    last_inventory_open: bool,
     /// Active interaction prompt banner drawn alongside `UI_HUD` (lane I1).
     interact_prompt: Option<String>,
     /// Horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
@@ -2930,6 +2942,9 @@ impl PlayDrawer {
             pending_active_slot: None,
             vendor_ui: None,
             inventory_ui: None,
+            cooked: None,
+            inventory_thumbs: None,
+            last_inventory_open: false,
             interact_prompt: None,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
             format: None,
@@ -3050,6 +3065,18 @@ impl PlayDrawer {
         self
     }
 
+    /// Configures the installed cooked package directory for lazy 3D inventory weapon thumbnail rendering
+    /// (`None` in headless/synthetic tests; lane VP-INV3).
+    pub fn with_cooked(mut self, cooked: Option<PathBuf>) -> PlayDrawer {
+        self.cooked = cooked;
+        self
+    }
+
+    /// True once [`InventoryThumbLayer`] has been lazily initialized on the first open native inventory frame.
+    pub fn has_inventory_thumbs(&self) -> bool {
+        self.inventory_thumbs.is_some()
+    }
+
     fn shoot(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &PathBuf) -> Result<PathBuf, String> {
         let (view, size) = (self.view.ok_or("no view yet")?, self.size.ok_or("no frame yet")?);
         let vp = view_projection_fov(&view, size.0, size.1, NEAR, self.fov_deg)
@@ -3080,7 +3107,21 @@ impl PlayDrawer {
         let lighting = self.lighting;
         let feel_offset = self.feel_offset;
         let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
-        let (arms, weapons, vfx_renderer, vfx_state, ambient_vfx, pawns, ui, hud, loadout_hud, inventory_ui) = (
+        let (
+            arms,
+            weapons,
+            vfx_renderer,
+            vfx_state,
+            ambient_vfx,
+            pawns,
+            ui,
+            hud,
+            loadout_hud,
+            inventory_ui,
+            cooked,
+            inventory_thumbs,
+            weapon_builder,
+        ) = (
             &mut self.arms,
             &mut self.weapons,
             &mut self.vfx_renderer,
@@ -3091,6 +3132,9 @@ impl PlayDrawer {
             self.hud.as_ref(),
             self.loadout_hud.as_ref(),
             self.inventory_ui.as_ref(),
+            &self.cooked,
+            &mut self.inventory_thumbs,
+            &mut self.weapon_builder,
         );
         let has_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_movies);
         let has_hud_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_hud_movies);
@@ -3141,6 +3185,24 @@ impl PlayDrawer {
                         bl2_inv_ready = !ui_snap.movies.is_empty()
                             && ui_snap.backend_wgpu
                             && ui_layer.is_bl2_inventory_ready();
+                    }
+                    if bl2_inv_ready
+                        && let Some(inv_view) = inventory_ui
+                        && let Some(layout) = ui.as_ref().and_then(WindowedUiLayer::inventory_visual_layout)
+                    {
+                        let thumbs = inventory_thumbs
+                            .get_or_insert_with(|| InventoryThumbLayer::new(device, format, cooked.clone()));
+                        thumbs.encode(
+                            device,
+                            queue,
+                            encoder,
+                            target,
+                            format,
+                            size,
+                            inv_view,
+                            layout,
+                            weapon_builder.as_deref_mut(),
+                        );
                     }
                     Ok(())
                 })?
@@ -3572,6 +3634,33 @@ impl Drawer for PlayDrawer {
                 bl2_inv_ready = ui_rendered && ui.is_bl2_inventory_ready();
                 self.report.borrow_mut().ui = Some(ui_snap);
             }
+        }
+        if let Some(inv_view) = self.inventory_ui.as_ref() {
+            if bl2_inv_ready
+                && let Some(format) = self.format
+                && let Some(layout) = self.ui.as_ref().and_then(WindowedUiLayer::inventory_visual_layout)
+            {
+                let thumbs = self
+                    .inventory_thumbs
+                    .get_or_insert_with(|| InventoryThumbLayer::new(device, format, self.cooked.clone()));
+                thumbs.encode(
+                    device,
+                    queue,
+                    encoder,
+                    target,
+                    format,
+                    size,
+                    inv_view,
+                    layout,
+                    self.weapon_builder.as_deref_mut(),
+                );
+            }
+            self.last_inventory_open = true;
+        } else if self.last_inventory_open {
+            if let Some(thumbs) = &mut self.inventory_thumbs {
+                thumbs.clear_base_mesh_cache();
+            }
+            self.last_inventory_open = false;
         }
         if let Some(overlay) = &self.overlay {
             let rects = if let Some(inv_view) = self.inventory_ui.as_ref() {
