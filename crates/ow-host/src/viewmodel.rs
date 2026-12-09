@@ -44,7 +44,9 @@ use crate::anim::arms::{
     Arms, ArmsAction, ArmsLayer, CAMERA_BONE, NativeFireClip, NativeHandsClips, NativeWeaponClips,
 };
 use crate::anim::gpu::{
-    DEFAULT_WEAPON_INK_STRENGTH, SKIN_COLOR, SkinnedMaterialInput, SkinnedMaterialSpec,
+    DEFAULT_SKINNED_INK_STRENGTH, DEFAULT_SKINNED_RIM_STRENGTH, DEFAULT_SKINNED_SPECULAR_INTENSITY,
+    DEFAULT_SKINNED_SPECULAR_POWER, DEFAULT_WEAPON_INK_STRENGTH, DEFAULT_WEAPON_RIM_STRENGTH,
+    DEFAULT_WEAPON_SPECULAR_INTENSITY, SKIN_COLOR, SkinnedMaterialInput, SkinnedMaterialSpec,
     SkinnedMesh, socket_world_affine,
 };
 use crate::anim::math::{Quat, conjugate, mul as quat_mul, normalize as quat_norm, rotate as quat_rotate};
@@ -195,10 +197,38 @@ fn detail_channel_for_family(family: WeaponFamily) -> u32 {
     }
 }
 
+/// Extracts optional specular intensity and power scalar overrides from a resolved `MIC` scalar list
+/// (`p_SpecularIntensity` / `p_SpecIntensity` / `p_SpecScale` and `p_SpecPower` / `p_SpecularPower` / `p_Gloss`;
+/// **UNVERIFIED** host approximation).
+fn extract_specular_scalars(scalars: &[(String, f32)]) -> (Option<f32>, Option<f32>) {
+    let find = |keys: &[&str], lo: f32, hi: f32| -> Option<f32> {
+        for &key in keys {
+            if let Some((_, v)) = scalars
+                .iter()
+                .rev()
+                .find(|(n, _)| n.eq_ignore_ascii_case(key))
+                && v.is_finite()
+                && *v >= 0.0
+            {
+                return Some(v.clamp(lo, hi));
+            }
+        }
+        None
+    };
+    let intensity = find(
+        &["p_specularintensity", "p_specintensity", "p_specscale", "p_specstrength"],
+        0.0,
+        2.0,
+    );
+    let power = find(&["p_specpower", "p_specularpower", "p_gloss"], 2.0, 128.0);
+    (intensity, power)
+}
+
 /// Pure helper assembling a live GPU [`SkinnedMaterialSpec`] from a resolved [`SkinnedMaterialResolved`] and its
 /// decoded texture slots, wiring `Master_Gun` GPU parameters (`p_WeapClassSelect` static component mask with
 /// `weapon_family` fallback for `detail_channel`), `p_Masks`, `p_Pattern`, `p_Decal`, `P_SimpleReflect`, installed
-/// texture address modes, tangent-space normal maps, and safe emissive clamping (**UNVERIFIED**).
+/// texture address modes, tangent-space normal maps, calibrated specular/Fresnel/rim parameters, and safe emissive
+/// clamping (**UNVERIFIED**).
 pub fn compose_skinned_material_spec(
     resolved: &SkinnedMaterialResolved,
     weapon_family: Option<WeaponFamily>,
@@ -276,17 +306,43 @@ pub fn compose_skinned_material_spec_full(
         alpha_clip: resolved.alpha_clip,
     };
 
-    if master_gun.is_some() {
+    let (spec_intensity_override, spec_power_override) = extract_specular_scalars(&resolved.scalars);
+    if let Some(mut mg) = master_gun {
+        // Metallic gun receivers/barrels gleam cleanly with Fresnel + Blinn-Phong driven by MIC params.
+        let spec_intensity = spec_intensity_override.unwrap_or(DEFAULT_WEAPON_SPECULAR_INTENSITY);
+        let spec_power = spec_power_override.unwrap_or(mg.spec_power);
+        mg.spec_power = spec_power;
+        let metallic = (0.45 + 0.40 * mg.reflect_color_scale).clamp(0.0, 1.0);
         base.with_masks(masks)
             .with_pattern(pattern)
             .with_decal(decal)
             .with_reflect(reflect)
             .with_pattern_address(resolved.pattern_address)
             .with_decal_address(resolved.decal_address)
-            .with_master_gun(master_gun)
+            .with_master_gun(Some(mg))
             .with_ink_strength(DEFAULT_WEAPON_INK_STRENGTH)
-    } else {
+            .with_specular_intensity(spec_intensity)
+            .with_specular_power(spec_power)
+            .with_metallic(metallic)
+            .with_rim_strength(DEFAULT_WEAPON_RIM_STRENGTH)
+    } else if weapon_family.is_some() {
+        // Non-Master_Gun weapon sections (scopes, sights, rail housings): crisp steel/optic sheen.
+        let spec_intensity = spec_intensity_override.unwrap_or(0.40);
+        let spec_power = spec_power_override.unwrap_or(34.0);
         base.into_spec()
+            .with_ink_strength(DEFAULT_WEAPON_INK_STRENGTH)
+            .with_specular_intensity(spec_intensity)
+            .with_specular_power(spec_power)
+            .with_metallic(0.50)
+            .with_rim_strength(DEFAULT_WEAPON_RIM_STRENGTH)
+    } else {
+        // Maya's Siren arms/gloves and organic NPC meshes: soft satin specular (never plastic) + BL2 comic rim.
+        base.into_spec()
+            .with_ink_strength(DEFAULT_SKINNED_INK_STRENGTH)
+            .with_specular_intensity(DEFAULT_SKINNED_SPECULAR_INTENSITY)
+            .with_specular_power(DEFAULT_SKINNED_SPECULAR_POWER)
+            .with_metallic(0.0)
+            .with_rim_strength(DEFAULT_SKINNED_RIM_STRENGTH)
     }
 }
 

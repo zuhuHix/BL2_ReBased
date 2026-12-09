@@ -876,3 +876,128 @@ fn real_install_verifies_pistol_and_weapon_fire_animations_stay_bounded() {
     let _ = arms.advance_steps(50, 1.0 / 60.0).expect("settle after rapid fire");
     assert_eq!(arms.action(), ArmsAction::Idle);
 }
+
+#[test]
+fn compose_skinned_material_spec_forwards_weapon_specular_metallic_and_satin_arms_defaults() {
+    use crate::anim::gpu::{
+        DEFAULT_SKINNED_INK_STRENGTH, DEFAULT_SKINNED_RIM_STRENGTH, DEFAULT_SKINNED_SPECULAR_INTENSITY,
+        DEFAULT_SKINNED_SPECULAR_POWER, DEFAULT_WEAPON_INK_STRENGTH, DEFAULT_WEAPON_RIM_STRENGTH,
+        DEFAULT_WEAPON_SPECULAR_INTENSITY,
+    };
+    use crate::material::{MasterGunGpuParams, SkinnedMaterialResolved, TexAddressMode};
+
+    let make_resolved = |mg: Option<MasterGunGpuParams>, scalars: Vec<(String, f32)>| SkinnedMaterialResolved {
+        base: Some("Common_Materials.Weapons.Master_Gun".to_string()),
+        diffuse: Vec::new(),
+        normal: Vec::new(),
+        emissive: Vec::new(),
+        diffuse_tint: [1.0, 1.0, 1.0],
+        emissive_color: [0.0, 0.0, 0.0],
+        constant_color: None,
+        alpha_clip: None,
+        named_textures: DetMap::new(),
+        scalars,
+        vectors: Vec::new(),
+        static_component_masks: Vec::new(),
+        normal_texture: None,
+        masks_texture: None,
+        pattern_texture: None,
+        decal_texture: None,
+        reflect_texture: None,
+        pattern_address: [TexAddressMode::Wrap; 2],
+        decal_address: [TexAddressMode::Wrap; 2],
+        master_gun_params: mg,
+    };
+
+    // 1. All 6 weapon families with Master_Gun get metallic Fresnel, calibrated specular, BL2 rim, and weapon ink.
+    let mg_default = MasterGunGpuParams {
+        enabled: true,
+        spec_power: 32.0,
+        reflect_color_scale: 1.0,
+        ..MasterGunGpuParams::default()
+    };
+    let resolved_default = make_resolved(Some(mg_default), Vec::new());
+    for family in [
+        WeaponFamily::Pistol,
+        WeaponFamily::Smg,
+        WeaponFamily::Shotgun,
+        WeaponFamily::AssaultRifle,
+        WeaponFamily::SniperRifle,
+        WeaponFamily::Launcher,
+    ] {
+        let spec = compose_skinned_material_spec(
+            &resolved_default,
+            Some(family),
+            WEAPON_FALLBACK_COLOR,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(spec.ink_strength, DEFAULT_WEAPON_INK_STRENGTH);
+        assert_eq!(spec.specular_intensity, DEFAULT_WEAPON_SPECULAR_INTENSITY);
+        assert_eq!(spec.specular_power, 32.0);
+        assert!(spec.metallic >= 0.80, "Master_Gun metallic should gleam for {family:?}: {}", spec.metallic);
+        assert_eq!(spec.rim_strength, DEFAULT_WEAPON_RIM_STRENGTH);
+    }
+
+    // 2. Explicit MIC scalar overrides (`p_SpecularIntensity`, `p_SpecPower`) propagate cleanly.
+    let resolved_override = make_resolved(
+        Some(mg_default),
+        vec![
+            ("p_SpecularIntensity".to_string(), 0.92),
+            ("p_SpecPower".to_string(), 64.0),
+        ],
+    );
+    let spec_ov = compose_skinned_material_spec(
+        &resolved_override,
+        Some(WeaponFamily::SniperRifle),
+        WEAPON_FALLBACK_COLOR,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!((spec_ov.specular_intensity - 0.92).abs() < 1e-6);
+    assert!((spec_ov.specular_power - 64.0).abs() < 1e-6);
+    assert!(
+        (spec_ov.master_gun.expect("master_gun present").spec_power - 64.0).abs() < 1e-6,
+        "p_SpecPower override must also update MasterGunGpuParams::spec_power for GPU shading"
+    );
+
+    // 3. Non-Master_Gun weapon sections (scopes/sights) receive crisp optic steel specular & weapon ink.
+    let resolved_scope = make_resolved(None, Vec::new());
+    let spec_scope = compose_skinned_material_spec(
+        &resolved_scope,
+        Some(WeaponFamily::AssaultRifle),
+        WEAPON_FALLBACK_COLOR,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(spec_scope.master_gun.is_none());
+    assert_eq!(spec_scope.ink_strength, DEFAULT_WEAPON_INK_STRENGTH);
+    assert!(spec_scope.metallic >= 0.45);
+    assert_eq!(spec_scope.rim_strength, DEFAULT_WEAPON_RIM_STRENGTH);
+
+    // 4. Maya's arms / character sections stay softly satin dielectric (metallic == 0.0, never plastic).
+    let spec_arms = compose_skinned_material_spec(
+        &resolved_scope,
+        None,
+        SKIN_COLOR,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(spec_arms.ink_strength, DEFAULT_SKINNED_INK_STRENGTH);
+    assert_eq!(spec_arms.specular_intensity, DEFAULT_SKINNED_SPECULAR_INTENSITY);
+    assert_eq!(spec_arms.specular_power, DEFAULT_SKINNED_SPECULAR_POWER);
+    assert_eq!(spec_arms.metallic, 0.0);
+    assert_eq!(spec_arms.rim_strength, DEFAULT_SKINNED_RIM_STRENGTH);
+}

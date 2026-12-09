@@ -1279,3 +1279,249 @@ fn master_gun_gpu_emissive_mask_view_space_reflect_and_hdr_chrome_calibration() 
     );
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }
+
+#[test]
+fn pack_material_uniform_packs_and_sanitizes_specular_metallic_and_rim_channels() {
+    let spec = SkinnedMaterialSpec::flat([0.4, 0.5, 0.6])
+        .with_specular_intensity(0.75)
+        .with_specular_power(42.0)
+        .with_metallic(0.8)
+        .with_rim_strength(0.30)
+        .with_ink_strength(DEFAULT_WEAPON_INK_STRENGTH);
+    assert_eq!(spec.specular_intensity, 0.75);
+    assert_eq!(spec.specular_power, 42.0);
+    assert_eq!(spec.metallic, 0.8);
+    assert_eq!(spec.rim_strength, 0.30);
+    assert_eq!(spec.ink_strength, DEFAULT_WEAPON_INK_STRENGTH);
+
+    let mg = MasterGunGpuParams {
+        enabled: true,
+        spec_power: 36.0,
+        ..MasterGunGpuParams::default()
+    };
+    // Calling `with_specular_power` on a spec carrying `master_gun` also updates `mg.spec_power`.
+    let mg_spec = SkinnedMaterialSpec::flat([0.4, 0.5, 0.6])
+        .with_master_gun(Some(mg))
+        .with_specular_power(64.0);
+    assert_eq!(mg_spec.specular_power, 64.0);
+    assert_eq!(mg_spec.master_gun.unwrap().spec_power, 64.0);
+    let bytes = pack_material_uniform(
+        [1.0, 1.0, 1.0],
+        [0.0, 0.0, 0.0],
+        -1.0,
+        [1.0, 1.0, 0.0, 0.0],
+        Some(mg),
+        true,
+        false,
+        false,
+        false,
+        DEFAULT_WEAPON_INK_STRENGTH,
+        0.75,
+        42.0,
+        0.8,
+        0.30,
+    );
+    assert_eq!(bytes.len(), MATERIAL_BYTES as usize);
+    let f = |slot: usize| f32::from_le_bytes(bytes[slot * 4..(slot + 1) * 4].try_into().unwrap());
+    // Row 4 (slots 16..20): mg_flags2 (z=specular_intensity, w=specular_power)
+    assert!((f(18) - 0.75).abs() < 1e-6);
+    assert!((f(19) - 42.0).abs() < 1e-6);
+    // Row 14 (slot 59): mg_sh_c.w = mg.spec_power
+    assert!((f(59) - 36.0).abs() < 1e-6);
+    // Row 18 (slot 75): mg_pattern_mask.w = metallic
+    assert!((f(75) - 0.8).abs() < 1e-6);
+    // Row 23 (slot 95): mg_reflect_color.w = ink_strength
+    assert!((f(95) - DEFAULT_WEAPON_INK_STRENGTH).abs() < 1e-6);
+    // Row 24 (slot 99): mg_reflect_ch_scale.w = rim_strength
+    assert!((f(99) - 0.30).abs() < 1e-6);
+
+    // Non-finite inputs sanitize cleanly to calibrated defaults.
+    let bad = pack_material_uniform(
+        [1.0; 3],
+        [0.0; 3],
+        -1.0,
+        [0.0; 4],
+        None,
+        false,
+        false,
+        false,
+        false,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NAN,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    );
+    let bf = |slot: usize| f32::from_le_bytes(bad[slot * 4..(slot + 1) * 4].try_into().unwrap());
+    assert_eq!(bf(18), DEFAULT_SKINNED_SPECULAR_INTENSITY);
+    assert_eq!(bf(19), DEFAULT_SKINNED_SPECULAR_POWER);
+    assert_eq!(bf(75), 0.0);
+    assert_eq!(bf(95), DEFAULT_SKINNED_INK_STRENGTH);
+    assert_eq!(bf(99), DEFAULT_SKINNED_RIM_STRENGTH);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn upgraded_skinned_shader_renders_blinn_phong_specular_rim_and_validates_inputs() {
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mesh = two_section_billboard();
+    let skeleton = Skeleton::new(&mesh).unwrap();
+    let palette: Vec<Mat4> = skin_matrices(&skeleton, &skeleton.bind_pose())
+        .iter()
+        .map(Affine::to_engine)
+        .collect();
+    let camera = crate::camera::FlyCamera::at([0.0; 3], Rotator::default());
+    let vp = camera.view_projection(64, 64).unwrap();
+
+    // Sun directly behind camera along -X so half-vector aligns with quad normal (-1, 0, 0) for peak Blinn-Phong!
+    let mut sun_lit = crate::render::Lighting::viewer();
+    sun_lit.sun_direction = [-1.0, 0.0, 0.0];
+    sun_lit.sun = [1.0, 0.95, 0.90];
+    sun_lit.sky_upper = [0.25, 0.45, 0.85];
+    sun_lit.sky_lower = [0.10, 0.12, 0.16];
+    sun_lit.exposure = 0.8;
+
+    let masks_tex = custom_texture(
+        2,
+        2,
+        &[
+            [220, 0, 0, 255],
+            [220, 0, 0, 255],
+            [255, 0, 0, 255],
+            [255, 0, 0, 255],
+        ],
+    );
+    let detail_tex = solid_texture([180, 180, 180, 255], 2);
+    let flat_nrm = solid_texture([128, 128, 255, 255], 2);
+    let mg = MasterGunGpuParams {
+        enabled: true,
+        d_color: [0.20, 0.24, 0.30],
+        midtone_a: [0.20, 0.24, 0.30],
+        hilight_a: [0.24, 0.28, 0.36],
+        shadow_a: [0.10, 0.12, 0.15],
+        spec_power: 24.0,
+        detail_channel: 0,
+        diffuse_scale: 0.50,
+        ..MasterGunGpuParams::default()
+    };
+
+    let spec_shiny = SkinnedMaterialInput::default()
+        .with_diffuse(Some(detail_tex.clone()))
+        .with_normal(Some(flat_nrm.clone()))
+        .with_masks(Some(masks_tex.clone()))
+        .with_master_gun(Some(mg))
+        .with_specular_intensity(1.2)
+        .with_metallic(0.85)
+        .with_rim_strength(0.0)
+        .with_ink_strength(0.0);
+    let spec_matte = spec_shiny.clone().with_specular_intensity(0.0);
+
+    let mut gpu =
+        SkinnedMesh::new_with_specs(&device, &queue, format, &mesh, None, &[spec_shiny, spec_matte])
+            .unwrap();
+
+    // Validation rejects out-of-range / non-finite specular, metallic, and rim values.
+    assert!(
+        gpu.set_section_material_specs(
+            &device,
+            &queue,
+            &[SkinnedMaterialSpec::default().with_specular_intensity(f32::NAN)],
+        )
+        .is_err()
+    );
+    assert!(
+        gpu.set_section_material_specs(
+            &device,
+            &queue,
+            &[SkinnedMaterialSpec::default().with_specular_power(0.5)],
+        )
+        .is_err()
+    );
+    assert!(
+        gpu.set_section_material_specs(
+            &device,
+            &queue,
+            &[SkinnedMaterialSpec::default().with_metallic(1.5)],
+        )
+        .is_err()
+    );
+    assert!(
+        gpu.set_section_material_specs(
+            &device,
+            &queue,
+            &[SkinnedMaterialSpec::default().with_rim_strength(-0.1)],
+        )
+        .is_err()
+    );
+
+    let render = |gpu: &mut SkinnedMesh, yaw: i32| -> Vec<u8> {
+        let place = Placement::new([50.0, 0.0, 0.0], Rotator::new(0, yaw, 0), 1.0, [1.0; 3])
+            .affine()
+            .unwrap()
+            .to_engine();
+        crate::anim::arms::capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
+            {
+                let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear spec"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+            gpu.skin(&queue, encoder, &palette, &place)?;
+            gpu.draw(&device, &queue, encoder, view, (64, 64), &vp, &sun_lit);
+            Ok(())
+        })
+        .unwrap()
+    };
+
+    // Section 0 (left, x=20) has Blinn-Phong metallic specular; Section 1 (right, x=44) has specular=0.
+    let rgba_spec = render(&mut gpu, 0);
+    let px = |buf: &[u8], x: usize, y: usize| {
+        let off = (y * 64 + x) * 4;
+        [buf[off], buf[off + 1], buf[off + 2]]
+    };
+    let shiny_px = px(&rgba_spec, 20, 32);
+    let matte_px = px(&rgba_spec, 44, 32);
+    assert!(
+        i32::from(shiny_px[0]) > i32::from(matte_px[0]) + 30
+            && i32::from(shiny_px[2]) > i32::from(matte_px[2]) + 30,
+        "Blinn-Phong metallic specular must noticeably brighten sun-aligned receiver: shiny={shiny_px:?} matte={matte_px:?}"
+    );
+
+    // Grazing yaw (~72 deg): rim_strength=0.90 visibly adds sky-tinted comic rim lighting vs rim_strength=0.0.
+    let dark_tex = solid_texture([40, 40, 45, 255], 2);
+    let rim_on = SkinnedMaterialInput::default()
+        .with_diffuse(Some(dark_tex.clone()))
+        .into_spec()
+        .with_specular_intensity(0.0)
+        .with_rim_strength(0.90)
+        .with_ink_strength(0.0);
+    let rim_off = SkinnedMaterialInput::default()
+        .with_diffuse(Some(dark_tex))
+        .into_spec()
+        .with_specular_intensity(0.0)
+        .with_rim_strength(0.0)
+        .with_ink_strength(0.0);
+    gpu.set_section_material_specs(&device, &queue, &[rim_on.clone(), rim_on]).unwrap();
+    let rgba_rim_on = render(&mut gpu, 13_000);
+    gpu.set_section_material_specs(&device, &queue, &[rim_off.clone(), rim_off]).unwrap();
+    let rgba_rim_off = render(&mut gpu, 13_000);
+    let p_rim_on = px(&rgba_rim_on, 32, 32);
+    let p_rim_off = px(&rgba_rim_off, 32, 32);
+    assert!(
+        i32::from(p_rim_on[2]) > i32::from(p_rim_off[2]) + 25,
+        "BL2 comic rim light must visibly lift grazing silhouette blue/sky channel: on={p_rim_on:?} off={p_rim_off:?}"
+    );
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}

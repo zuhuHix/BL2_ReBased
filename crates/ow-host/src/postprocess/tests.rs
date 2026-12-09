@@ -108,6 +108,23 @@ fn post_process_config_clamps_and_packs_uniform_bytes() {
     assert_eq!(read_f(4), 1.0); // hdr_enabled
     assert_eq!(read_f(5), 1.0); // use_lut
     assert!((read_f(13) - 0.25).abs() < 1e-6); // desaturation
+    // Row 7: ink_proj_weights (inv_fx, inv_fy, normal_weight, detail_weight)
+    assert!(read_f(28) > 0.0 && read_f(29) > 0.0, "default ink projection extents must be positive");
+    assert_eq!(read_f(30), crate::ink::DEFAULT_NORMAL_INK_WEIGHT);
+    assert_eq!(read_f(31), crate::ink::DEFAULT_DETAIL_INK_WEIGHT);
+
+    let proj = frame::perspective_reverse_z_infinite(60.0, 16.0 / 9.0, 12.0).unwrap();
+    let view = frame::view_matrix([10.0, -20.0, 30.0], Rotator::default()).unwrap();
+    let vp = proj.mul(&view);
+    let ink_p = InkParams::from_view_proj(1920, 1080, &vp, 10.0, 0.85);
+    let with_ink_bytes = pack_resolve_params_with_ink(ink_p, &hdr_cfg, false);
+    let read_i = |idx: usize| {
+        f32::from_le_bytes(with_ink_bytes[idx * 4..idx * 4 + 4].try_into().unwrap())
+    };
+    assert!((read_i(2) - 12.0).abs() < 1e-4, "near_plane from view_proj");
+    assert!((read_i(3) - 0.85).abs() < 1e-6, "ink_strength");
+    assert!((read_i(28) - ink_p.inv_fx).abs() < 1e-6, "inv_fx");
+    assert!((read_i(29) - ink_p.inv_fy).abs() < 1e-6, "inv_fy");
 }
 
 type Errors = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
