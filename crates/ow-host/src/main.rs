@@ -396,12 +396,31 @@ fn scene_window(
         None => println!("no player start: camera at the origin"),
     }
     let dynamic_lights = lights.dynamic_lights;
-    // The texture source owns the scene and the store, and decodes one texture at a time while the renderer uploads.
-    let source = Box::new(move |path: &str| {
-        if let Some(tex) = pillar_textures.get(path) {
-            return Ok(tex.clone());
+    // The texture sources share the scene and store via Rc, decoding one texture at a time while the renderer uploads:
+    // `gpu_source` preserves raw BC1/BC3 blocks for GPU-native upload; `source` serves RGBA8 for terrain & BSP.
+    let defs_rc = Rc::new(defs);
+    let scene_rc = Rc::new(scene);
+    let library_rc = Rc::new(library);
+    let baked_rc = Rc::new(baked);
+    let pillar_rc = Rc::new(pillar_textures);
+    let source = {
+        let defs = Rc::clone(&defs_rc);
+        let scene = Rc::clone(&scene_rc);
+        let library = Rc::clone(&library_rc);
+        let baked = Rc::clone(&baked_rc);
+        let pillar = Rc::clone(&pillar_rc);
+        Box::new(move |path: &str| {
+            if let Some(tex) = pillar.get(path) {
+                return Ok(tex.clone());
+            }
+            texture_or_lighting(&defs, &scene, &library, &baked, path)
+        })
+    };
+    let gpu_source = Box::new(move |path: &str| {
+        if let Some(tex) = pillar_rc.get(path) {
+            return Ok(ow_assets::texture::GpuTexture::Rgba(tex.clone()));
         }
-        texture_or_lighting(&defs, &scene, &library, &baked, path)
+        texture_or_lighting_for_gpu(&defs_rc, &scene_rc, &library_rc, &baked_rc, path)
     });
     let report = Rc::new(RefCell::new(DrawReport::default()));
     let drawer = SceneDrawer::new(
@@ -413,6 +432,7 @@ fn scene_window(
         screenshot.clone().map(|path| (u64::from(args::SCREENSHOT_FRAME), path)),
         Rc::clone(&report),
     )
+    .with_gpu_textures(gpu_source)
     .with_dynamic_lights(dynamic_lights)
     .with_terrain(terrains.meshes)
     .with_bsp(bsp.batches, bsp_materials);
@@ -486,6 +506,54 @@ fn texture_or_lighting(
     } else {
         decode_texture(defs, scene, library, path)
     }
+}
+
+/// GPU-native variant of [`texture_or_lighting`]: preserves raw validated BC1/BC3 blocks for `PF_DXT1` and `PF_DXT5`
+/// textures (including `LightMapTexture2D` / `ShadowMapTexture2D`), falling back to RGBA8 for `PF_A8R8G8B8` / `PF_G8`.
+fn texture_or_lighting_for_gpu(
+    defs: &ow_defs::DefStore,
+    scene: &ow_host::scene::Scene,
+    library: &MaterialLibrary,
+    baked: &SceneLighting,
+    path: &str,
+) -> Result<ow_assets::texture::GpuTexture, String> {
+    if path.starts_with(lightmap::KEY_PREFIX) {
+        let (_, holder) = baked
+            .textures
+            .get(path)
+            .ok_or_else(|| format!("{path} is not a lighting texture of the scene"))?;
+        return ow_assets::texture::read_lighting_texture_for_gpu(
+            defs.packages().get(holder.package),
+            holder.export,
+            ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+            &ow_package::props::NoArrayTypes,
+            &scene.assets.tfc_root,
+        )
+        .map_err(|e| e.to_string());
+    }
+    let texture = scene
+        .textures
+        .get(path)
+        .or_else(|| library.textures.get(path))
+        .ok_or_else(|| format!("texture {path} is in neither the scene nor the library"))?;
+    if !ow_assets::scene::TEXTURE_CLASSES.contains(&texture.class.as_str()) {
+        return Err(format!(
+            "{path} is a {}, which ow-assets does not read",
+            texture.class
+        ));
+    }
+    let holder = texture
+        .holder
+        .as_ref()
+        .ok_or_else(|| format!("no installed package holds {path}"))?;
+    ow_assets::texture::read_texture_for_gpu(
+        defs.packages().get(holder.package),
+        holder.export,
+        ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+        &ow_package::props::NoArrayTypes,
+        &scene.assets.tfc_root,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// The window part of a `--play` run.
@@ -1042,15 +1110,32 @@ fn play(
     let space_cell = Rc::new(RefCell::new(space));
     let scene_rc = Rc::new(scene);
     let library_cell = Rc::new(RefCell::new(library));
-    let tex_defs = Rc::clone(&defs_cell);
-    let tex_scene = Rc::clone(&scene_rc);
-    let tex_lib = Rc::clone(&library_cell);
-    let source = Box::new(move |path: &str| {
-        if let Some(tex) = pillar_textures.get(path) {
-            return Ok(tex.clone());
-        }
-        texture_or_lighting(&tex_defs.borrow(), &tex_scene, &tex_lib.borrow(), &baked, path)
-    });
+    let baked_rc = Rc::new(baked);
+    let pillar_rc = Rc::new(pillar_textures);
+    let source = {
+        let tex_defs = Rc::clone(&defs_cell);
+        let tex_scene = Rc::clone(&scene_rc);
+        let tex_lib = Rc::clone(&library_cell);
+        let tex_baked = Rc::clone(&baked_rc);
+        let tex_pillar = Rc::clone(&pillar_rc);
+        Box::new(move |path: &str| {
+            if let Some(tex) = tex_pillar.get(path) {
+                return Ok(tex.clone());
+            }
+            texture_or_lighting(&tex_defs.borrow(), &tex_scene, &tex_lib.borrow(), &tex_baked, path)
+        })
+    };
+    let gpu_source = {
+        let tex_defs = Rc::clone(&defs_cell);
+        let tex_scene = Rc::clone(&scene_rc);
+        let tex_lib = Rc::clone(&library_cell);
+        Box::new(move |path: &str| {
+            if let Some(tex) = pillar_rc.get(path) {
+                return Ok(ow_assets::texture::GpuTexture::Rgba(tex.clone()));
+            }
+            texture_or_lighting_for_gpu(&tex_defs.borrow(), &tex_scene, &tex_lib.borrow(), &baked_rc, path)
+        })
+    };
     let stats = Rc::new(RefCell::new(PlayStats::default()));
     let draw = Rc::new(RefCell::new(PlayDrawReport::default()));
     let end_shot = window.screenshot.as_ref().map(|p| {
@@ -1066,6 +1151,7 @@ fn play(
         end_shot,
         Rc::clone(&draw),
     )
+    .with_gpu_textures(gpu_source)
     .with_dynamic_lights(dynamic_lights)
     .with_terrain(terrains.meshes)
     .with_bsp(bsp.batches, bsp_materials)

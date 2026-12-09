@@ -14,9 +14,13 @@ use ow_core::units::Rotator;
 /// Validation errors the device reported, in order.
 type Errors = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
-/// A device with no window: the preferred adapter, else the software fallback. The error handler records instead of
-/// panicking, so a validation error fails the test with its text.
+/// A device with no window: the preferred adapter, else the software fallback, with BCn compression enabled when
+/// the adapter offers it (matching `crate::gpu::Gpu::new`).
 fn headless() -> Option<(wgpu::Device, wgpu::Queue, Errors)> {
+    headless_with_bc(true)
+}
+
+fn headless_with_bc(enable_bc: bool) -> Option<(wgpu::Device, wgpu::Queue, Errors)> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -31,8 +35,19 @@ fn headless() -> Option<(wgpu::Device, wgpu::Queue, Errors)> {
         }))
         .ok()
     })?;
-    let (device, queue) =
-        block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+    let mut required_features = wgpu::Features::empty();
+    if enable_bc
+        && adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    {
+        required_features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+    }
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features,
+        ..Default::default()
+    }))
+    .ok()?;
     let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = std::sync::Arc::clone(&errors);
     device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
@@ -1441,4 +1456,234 @@ fn update_placement_transform_moves_dynamic_instance_without_reallocating() {
         "moving dynamic instance must change rendered center pixel"
     );
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
+
+/// Builds a synthetic `PF_DXT1` or `PF_DXT5` package and reads it via `read_texture_for_gpu`.
+fn synthetic_bc_gpu_texture(
+    format: &str,
+    mips: &[(&[u8], u32, u32)],
+) -> Result<ow_assets::texture::GpuTexture, String> {
+    use ow_package::package::Package;
+    use ow_package::props::NoArrayTypes;
+    use ow_package::testkit::{PackageBuilder, words};
+
+    let mut b = PackageBuilder::new_empty();
+    b.names(["None"]);
+    let cls = b.add_import("Core", "Class", 0, "Texture2D");
+    let mut payload = words(&[0]);
+    let detail = b.fname("EPixelFormat", 0);
+    let value = b.fname(format, 0);
+    payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+    payload.extend(b.none());
+    payload.extend(vec![0u8; 16]);
+    payload.extend(words(&[mips.len() as u32]));
+    for &(data, w, h) in mips {
+        let len = data.len() as u32;
+        payload.extend(words(&[0, len, len, 0]));
+        payload.extend_from_slice(data);
+        payload.extend(words(&[w, h]));
+    }
+    b.add_export(cls, "Probe", payload);
+    let pkg = Package::from_decoded(Default::default(), "probe".into(), b.build()).unwrap();
+    ow_assets::texture::read_texture_for_gpu(&pkg, 1, 4, &NoArrayTypes, std::path::Path::new("."))
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn bc_mip_chain_validates_alignment_halving_and_byte_counts() {
+    let red_bc1: [u8; 8] = [0x00, 0xf8, 0, 0, 0, 0, 0, 0];
+    let m8 = red_bc1.repeat(4);
+    let GpuTexture::Compressed(full) = synthetic_bc_gpu_texture(
+        "PF_DXT1",
+        &[(&m8, 8, 8), (&red_bc1, 4, 4), (&red_bc1, 2, 2), (&red_bc1, 1, 1)],
+    )
+    .unwrap() else {
+        panic!("expected Compressed");
+    };
+    assert_eq!(bc_mip_chain(&full, 8192), vec![0, 1, 2, 3]);
+    assert_eq!(bc_mip_chain(&full, 4), vec![1, 2, 3]);
+    // When max_dimension skips down to 2x2 (non-4-aligned base), bc_mip_chain returns empty for RGBA fallback.
+    assert!(bc_mip_chain(&full, 2).is_empty());
+
+    // Non-4-aligned mip 0 (6x6 -> 3x3 -> 1x1) returns empty so upload falls back cleanly to RGBA8.
+    let m6 = red_bc1.repeat(4);
+    let GpuTexture::Compressed(unaligned) = synthetic_bc_gpu_texture(
+        "PF_DXT1",
+        &[(&m6, 6, 6), (&red_bc1, 3, 3), (&red_bc1, 1, 1)],
+    )
+    .unwrap() else {
+        panic!("expected Compressed");
+    };
+    assert!(bc_mip_chain(&unaligned, 8192).is_empty());
+
+    // 4-aligned non-power-of-two mip 0 (12x12 -> 6x6 -> 3x3 -> 1x1) is accepted across the full halving chain.
+    let m12 = red_bc1.repeat(9);
+    let GpuTexture::Compressed(npot) = synthetic_bc_gpu_texture(
+        "PF_DXT1",
+        &[(&m12, 12, 12), (&m6, 6, 6), (&red_bc1, 3, 3), (&red_bc1, 1, 1)],
+    )
+    .unwrap() else {
+        panic!("expected Compressed");
+    };
+    assert_eq!(bc_mip_chain(&npot, 8192), vec![0, 1, 2, 3]);
+
+    // Broken halving (8x8 followed by 8x8) stops cleanly at mip 0.
+    let GpuTexture::Compressed(broken) =
+        synthetic_bc_gpu_texture("PF_DXT1", &[(&m8, 8, 8), (&m8, 8, 8)]).unwrap()
+    else {
+        panic!("expected Compressed");
+    };
+    assert_eq!(bc_mip_chain(&broken, 8192), vec![0]);
+
+    // Corrupted tail mip byte count stops cleanly before the truncated mip.
+    let mut truncated = full.clone();
+    truncated.mips[2].data.pop();
+    assert_eq!(bc_mip_chain(&truncated, 8192), vec![0, 1]);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn bc1_and_bc3_compressed_textures_render_and_respect_alpha_and_fallback() {
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let camera = FlyCamera::at([0.0; 3], Rotator::default());
+    let vp = camera.view_projection(32, 32).unwrap();
+
+    // Solid red BC1 (8x8 -> 4x4 -> 2x2 -> 1x1 = 32 + 8 + 8 + 8 = 56 bytes compressed vs 340 bytes RGBA8).
+    let red_bc1: [u8; 8] = [0x00, 0xf8, 0, 0, 0, 0, 0, 0];
+    let red_bc1_8x8 = red_bc1.repeat(4);
+    let bc1_gpu = synthetic_bc_gpu_texture(
+        "PF_DXT1",
+        &[
+            (&red_bc1_8x8, 8, 8),
+            (&red_bc1, 4, 4),
+            (&red_bc1, 2, 2),
+            (&red_bc1, 1, 1),
+        ],
+    )
+    .unwrap();
+    let bc1_rgba = bc1_gpu.clone().to_rgba().unwrap();
+
+    // Semi-transparent green BC3 (alpha = 128 everywhere).
+    let mut green_bc3 = [0u8; 16];
+    green_bc3[0] = 128;
+    green_bc3[1] = 128;
+    green_bc3[8] = 0xe0;
+    green_bc3[9] = 0x07;
+    let green_bc3_8x8 = green_bc3.repeat(4);
+    let bc3_gpu = synthetic_bc_gpu_texture(
+        "PF_DXT5",
+        &[
+            (&green_bc3_8x8, 8, 8),
+            (&green_bc3, 4, 4),
+            (&green_bc3, 2, 2),
+            (&green_bc3, 1, 1),
+        ],
+    )
+    .unwrap();
+
+    // 1) Opaque BC1 diffuse render must match CPU-decoded RGBA8 output and upload compressed bytes.
+    let (mut p_opaque, _) = plan(uv_quad(-50.0, 50.0, -50.0, 50.0, false), [1.0; 3], true);
+    p_opaque.slots = vec![unlit(0, Blend::Opaque)];
+    p_opaque.batches[0].key.material = Some(0);
+
+    let mut gpu_src = |_: &str| Ok(bc1_gpu.clone());
+    let mut r_bc = SceneRenderer::new_with_gpu_textures(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &p_opaque,
+        Lighting::viewer(),
+        &mut gpu_src,
+    )
+    .unwrap();
+    r_bc.set_ink_outlines(false);
+
+    let mut rgba_src = |_: &str| Ok(bc1_rgba.clone());
+    let mut r_rgba = SceneRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &p_opaque,
+        Lighting::viewer(),
+        &mut rgba_src,
+    )
+    .unwrap();
+    r_rgba.set_ink_outlines(false);
+
+    if device
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    {
+        assert_eq!(r_bc.upload.texture_bytes, 56, "BC1 8x8..1x1 must upload 56 compressed bytes");
+    } else {
+        assert_eq!(r_bc.upload.texture_bytes, 340);
+    }
+    assert_eq!(r_rgba.upload.texture_bytes, 340, "RGBA8 8x8..1x1 must upload 340 bytes");
+
+    let img_bc = r_bc.capture(&device, &queue, (32, 32), &vp, [0.0; 3]).unwrap();
+    let img_rgba = r_rgba.capture(&device, &queue, (32, 32), &vp, [0.0; 3]).unwrap();
+    let center = (16 * 32 + 16) * 4;
+    assert_eq!(&img_bc[center..center + 4], &img_rgba[center..center + 4]);
+    assert_eq!(&img_bc[center..center + 4], &[255, 0, 0, 255]);
+
+    // 2) Translucent alpha check on compressed blocks: opaque BC1 is skipped, semi-transparent BC3 is kept.
+    let (mut p_trans, _) = plan(uv_quad(-50.0, 50.0, -50.0, 50.0, false), [1.0; 3], true);
+    p_trans.slots = vec![unlit(0, Blend::Translucent), unlit(1, Blend::Translucent)];
+    p_trans.batches[0].key.material = Some(0);
+    let mut trans_src = |path: &str| {
+        if path == "Tex.0" {
+            Ok(bc1_gpu.clone())
+        } else {
+            Ok(bc3_gpu.clone())
+        }
+    };
+    let r_trans = SceneRenderer::new_with_gpu_textures(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &p_trans,
+        Lighting::viewer(),
+        &mut trans_src,
+    )
+    .unwrap();
+    assert_eq!(r_trans.upload.translucent_without_alpha, 1);
+    assert_eq!(r_trans.upload.textures, 2);
+    if device
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    {
+        // BC1 (56 bytes) + BC3 (64 + 16 + 16 + 16 = 112 bytes) = 168 bytes.
+        assert_eq!(r_trans.upload.texture_bytes, 168);
+    }
+
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+
+    // 3) Fallback device without TEXTURE_COMPRESSION_BC decodes BC1 to RGBA8 cleanly with 0 validation errors.
+    let Some((fallback_dev, fallback_q, fallback_errors)) = headless_with_bc(false) else {
+        panic!("no fallback adapter");
+    };
+    assert!(
+        !fallback_dev
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    );
+    let mut fb_src = |_: &str| Ok(bc1_gpu.clone());
+    let mut r_fb = SceneRenderer::new_with_gpu_textures(
+        &fallback_dev,
+        &fallback_q,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &p_opaque,
+        Lighting::viewer(),
+        &mut fb_src,
+    )
+    .unwrap();
+    r_fb.set_ink_outlines(false);
+    assert_eq!(r_fb.upload.texture_bytes, 340);
+    let img_fb = r_fb
+        .capture(&fallback_dev, &fallback_q, (32, 32), &vp, [0.0; 3])
+        .unwrap();
+    assert_eq!(&img_fb[center..center + 4], &[255, 0, 0, 255]);
+    assert_eq!(fallback_errors.lock().unwrap().as_slice(), &[] as &[String]);
 }

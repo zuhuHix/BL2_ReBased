@@ -74,7 +74,7 @@ use std::time::{Duration, Instant};
 
 use ow_assets::bsp::BspSurfaceBatch;
 use ow_assets::terrain::TerrainMesh;
-use ow_assets::texture::TextureAsset;
+use ow_assets::texture::{CompressedFormat, CompressedTextureAsset, GpuTexture, TextureAsset};
 use ow_core::DetMap;
 use ow_core::num::{cos_f64, sqrt_f64};
 use wgpu::util::DeviceExt;
@@ -676,8 +676,44 @@ fn mip_chain(texture: &TextureAsset, max_dimension: u32) -> Vec<usize> {
     chain
 }
 
+/// The mips of a block-compressed texture the GPU can upload directly as BC1/BC3: starts at the first resident
+/// mip that fits `max_dimension` and is 4x4 block-aligned (`width >= 4`, `height >= 4`, both multiples of 4),
+/// and keeps every following mip that halves the previous dimensions (to at least 1) and matches the exact BC
+/// block byte count. Returns empty when the largest fitting mip is not 4x4-aligned (falling back to RGBA8).
+fn bc_mip_chain(texture: &CompressedTextureAsset, max_dimension: u32) -> Vec<usize> {
+    let mut chain = Vec::new();
+    let mut expect: Option<(u32, u32)> = None;
+    for (i, mip) in texture.mips.iter().enumerate() {
+        let size = (mip.width, mip.height);
+        match expect {
+            None if size.0 <= max_dimension && size.1 <= max_dimension => {
+                if size.0 < 4 || size.1 < 4 || size.0 % 4 != 0 || size.1 % 4 != 0 {
+                    return Vec::new();
+                }
+            }
+            None => continue,
+            Some(e) if e == size => {}
+            Some(_) => break,
+        }
+        if texture.format.expected_bytes(size.0, size.1) != Ok(mip.data.len()) {
+            if chain.is_empty() {
+                return Vec::new();
+            }
+            break;
+        }
+        chain.push(i);
+        if size == (1, 1) {
+            break;
+        }
+        expect = Some(((size.0 / 2).max(1), (size.1 / 2).max(1)));
+    }
+    chain
+}
+
 /// Where the renderer gets a decoded texture by object path.
 pub type TextureSource = Box<dyn FnMut(&str) -> Result<TextureAsset, String>>;
+/// Where the renderer gets a GPU-ready texture (native BC1/BC3 blocks or RGBA8) by object path.
+pub type GpuTextureSource = Box<dyn FnMut(&str) -> Result<GpuTexture, String>>;
 
 /// What the upload counted.
 #[non_exhaustive]
@@ -1133,6 +1169,20 @@ impl SceneRenderer {
         lighting: Lighting,
         textures: &mut dyn FnMut(&str) -> Result<TextureAsset, String>,
     ) -> Result<SceneRenderer, String> {
+        let mut wrapped = |path: &str| textures(path).map(GpuTexture::Rgba);
+        Self::new_with_gpu_textures(device, queue, format, plan, lighting, &mut wrapped)
+    }
+
+    /// Uploads `plan` like [`SceneRenderer::new`], accepting native BC1/BC3 [`GpuTexture`] payloads when the device
+    /// supports [`wgpu::Features::TEXTURE_COMPRESSION_BC`] and falling back to RGBA8 otherwise.
+    pub fn new_with_gpu_textures(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        plan: &DrawPlan,
+        lighting: Lighting,
+        textures: &mut dyn FnMut(&str) -> Result<GpuTexture, String>,
+    ) -> Result<SceneRenderer, String> {
         if capture_order(format).is_none() {
             return Err(format!(
                 "the renderer draws into 8-bit RGBA or BGRA targets, not {format:?}"
@@ -1426,6 +1476,9 @@ impl SceneRenderer {
             &material_bytes(None, Pass::Opaque, 0.0, [0.0; 3]),
         );
         let max_dimension = device.limits().max_texture_dimension_2d;
+        let supports_bc = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
         let mut uploaded: Uploaded = DetMap::new();
         // Decodes and uploads `path` once per colour space; `None` when it fails.
         let mut fetch = |path: &str,
@@ -1436,13 +1489,12 @@ impl SceneRenderer {
             if let Some(view) = uploaded.get(&key) {
                 return view.clone();
             }
-            let decoded = textures(path).ok();
-            let chain = decoded
-                .as_ref()
-                .map(|t| mip_chain(t, max_dimension))
-                .unwrap_or_default();
-            let view = match (&decoded, chain.is_empty()) {
-                (Some(t), false) => {
+            let upload_rgba_asset =
+                |t: &TextureAsset, upload: &mut UploadStats| -> Option<(wgpu::TextureView, bool)> {
+                    let chain = mip_chain(t, max_dimension);
+                    if chain.is_empty() {
+                        return None;
+                    }
                     let levels: Vec<(u32, u32, &[u8])> = chain
                         .iter()
                         .map(|&i| (t.mips[i].width, t.mips[i].height, t.mips[i].rgba.as_slice()))
@@ -1456,12 +1508,54 @@ impl SceneRenderer {
                         upload_rgba(device, queue, &levels, srgb).create_view(&Default::default()),
                         opaque,
                     ))
+                };
+            let view = match textures(path).ok() {
+                Some(GpuTexture::Compressed(compressed)) if supports_bc => {
+                    let chain = bc_mip_chain(&compressed, max_dimension);
+                    if !chain.is_empty()
+                        && let Some(wgpu_format) = wgpu_bc_format(compressed.format, srgb)
+                    {
+                        let levels: Vec<(u32, u32, &[u8])> = chain
+                            .iter()
+                            .map(|&i| {
+                                (
+                                    compressed.mips[i].width,
+                                    compressed.mips[i].height,
+                                    compressed.mips[i].data.as_slice(),
+                                )
+                            })
+                            .collect();
+                        let opaque = levels.first().is_some_and(|&(w, h, data)| {
+                            compressed
+                                .format
+                                .has_alpha_below_255(data, w, h)
+                                .is_ok_and(|has| !has)
+                        });
+                        upload.texture_bytes +=
+                            levels.iter().map(|l| l.2.len() as u64).sum::<u64>();
+                        upload.textures += 1;
+                        Some((
+                            upload_bc(device, queue, compressed.format, wgpu_format, &levels)
+                                .create_view(&Default::default()),
+                            opaque,
+                        ))
+                    } else {
+                        compressed
+                            .to_rgba()
+                            .ok()
+                            .and_then(|t| upload_rgba_asset(&t, upload))
+                    }
                 }
-                _ => {
-                    upload.textures_failed += 1;
-                    None
-                }
+                Some(GpuTexture::Rgba(t)) => upload_rgba_asset(&t, upload),
+                Some(other) => other
+                    .to_rgba()
+                    .ok()
+                    .and_then(|t| upload_rgba_asset(&t, upload)),
+                None => None,
             };
+            if view.is_none() {
+                upload.textures_failed += 1;
+            }
             uploaded.insert(key, view.clone());
             view
         };
@@ -2486,6 +2580,67 @@ fn upload_rgba(
     texture
 }
 
+fn wgpu_bc_format(format: CompressedFormat, srgb: bool) -> Option<wgpu::TextureFormat> {
+    match (format, srgb) {
+        (CompressedFormat::Bc1, true) => Some(wgpu::TextureFormat::Bc1RgbaUnormSrgb),
+        (CompressedFormat::Bc1, false) => Some(wgpu::TextureFormat::Bc1RgbaUnorm),
+        (CompressedFormat::Bc3, true) => Some(wgpu::TextureFormat::Bc3RgbaUnormSrgb),
+        (CompressedFormat::Bc3, false) => Some(wgpu::TextureFormat::Bc3RgbaUnorm),
+        _ => None,
+    }
+}
+
+/// A block-compressed BC1 or BC3 texture with the given mip levels (largest first, base dimensions 4x4-aligned),
+/// sRGB for colour or linear for normal/data/lightmap textures.
+fn upload_bc(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    format: CompressedFormat,
+    wgpu_format: wgpu::TextureFormat,
+    levels: &[(u32, u32, &[u8])],
+) -> wgpu::Texture {
+    let (width, height) = levels.first().map_or((4, 4), |l| (l.0, l.1));
+    let block_bytes = format.block_bytes() as u32;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("bc texture"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: u32::try_from(levels.len().max(1)).unwrap_or(1),
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu_format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (level, &(w, h, blocks)) in levels.iter().enumerate() {
+        let blocks_x = w.div_ceil(4);
+        let blocks_y = h.div_ceil(4);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: u32::try_from(level).unwrap_or(0),
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            blocks,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(blocks_x * block_bytes),
+                rows_per_image: Some(blocks_y),
+            },
+            wgpu::Extent3d {
+                width: blocks_x * 4,
+                height: blocks_y * 4,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    texture
+}
+
 // ----------------------------------------------------------------------------------------------- the window hook
 
 /// What a renderer plugged into the frame loop of [`crate::app`] does. The loop calls [`Drawer::attach`] once the
@@ -2569,6 +2724,7 @@ pub struct SceneDrawer {
     bsp_batches: Vec<BspSurfaceBatch>,
     bsp_materials: DetMap<String, BspMaterialPaths>,
     textures: TextureSource,
+    gpu_textures: Option<GpuTextureSource>,
     renderer: Option<SceneRenderer>,
     camera: FlyCamera,
     controls: Controls,
@@ -2600,6 +2756,7 @@ impl SceneDrawer {
             bsp_batches: Vec::new(),
             bsp_materials: DetMap::new(),
             textures,
+            gpu_textures: None,
             renderer: None,
             camera,
             controls: Controls::default(),
@@ -2610,6 +2767,12 @@ impl SceneDrawer {
             last_present: None,
             report,
         }
+    }
+
+    /// Provides a GPU-native texture source (BC1/BC3 compressed blocks or RGBA8) for [`SceneRenderer`] upload.
+    pub fn with_gpu_textures(mut self, gpu_textures: GpuTextureSource) -> SceneDrawer {
+        self.gpu_textures = Some(gpu_textures);
+        self
     }
 
     /// Uploads dynamic point and spot lights alongside the scene (lane V4).
@@ -2665,14 +2828,25 @@ impl Drawer for SceneDrawer {
     ) -> Result<(), String> {
         let started = Instant::now();
         let plan = self.plan.take().ok_or("the scene is attached already")?;
-        let mut renderer = SceneRenderer::new(
-            device,
-            queue,
-            format,
-            &plan,
-            self.lighting,
-            &mut self.textures,
-        )?;
+        let mut renderer = if let Some(gpu_textures) = &mut self.gpu_textures {
+            SceneRenderer::new_with_gpu_textures(
+                device,
+                queue,
+                format,
+                &plan,
+                self.lighting,
+                gpu_textures,
+            )?
+        } else {
+            SceneRenderer::new(
+                device,
+                queue,
+                format,
+                &plan,
+                self.lighting,
+                &mut self.textures,
+            )?
+        };
         if !self.dynamic_lights.is_empty() {
             renderer.set_dynamic_lights(queue, &self.dynamic_lights);
         }

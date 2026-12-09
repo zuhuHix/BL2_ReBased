@@ -74,7 +74,8 @@ use crate::play::script::{PlayScript, SegmentActions};
 use crate::play::ui_layer::{HeadlessUiHost, WindowedUiLayer};
 use crate::play::world_sync::{GameplayStep, GameplayStepRequest, PAWN_HIT_BRUSH_SENTINEL};
 use crate::render::{
-    DrawReport, Drawer, Lighting, SceneRenderer, TextureSource, resolve_bsp_material_input,
+    DrawReport, Drawer, GpuTextureSource, Lighting, SceneRenderer, TextureSource,
+    resolve_bsp_material_input,
 };
 use crate::sim::{
     GameplayStop, HostCommand, HudSnapshot, LoadoutHudView, PlayActions, PlayInput, ShotVfxEvent, ShotView,
@@ -2473,6 +2474,7 @@ pub struct PlayDrawer {
     bsp_batches: Vec<BspSurfaceBatch>,
     bsp_materials: DetMap<String, BspMaterialPaths>,
     textures: TextureSource,
+    gpu_textures: Option<GpuTextureSource>,
     renderer: Option<SceneRenderer>,
     /// The placeholder first-person overlay (lane H4-WEAPON) and the last shot it draws.
     overlay: Option<crate::overlay::Overlay>,
@@ -2552,6 +2554,7 @@ impl PlayDrawer {
             bsp_batches: Vec::new(),
             bsp_materials: DetMap::new(),
             textures,
+            gpu_textures: None,
             renderer: None,
             overlay: None,
             shot: None,
@@ -2602,6 +2605,12 @@ impl PlayDrawer {
     /// Active horizontal world field of view in degrees at 16:9.
     pub fn fov_deg(&self) -> f64 {
         self.fov_deg
+    }
+
+    /// Provides a GPU-native texture source (BC1/BC3 compressed blocks or RGBA8) for [`SceneRenderer`] upload.
+    pub fn with_gpu_textures(mut self, gpu_textures: GpuTextureSource) -> PlayDrawer {
+        self.gpu_textures = Some(gpu_textures);
+        self
     }
 
     /// Uploads dynamic point and spot lights into the scene renderer (lane V4).
@@ -2874,7 +2883,18 @@ impl Drawer for PlayDrawer {
     fn attach(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Result<(), String> {
         let started = Instant::now();
         let plan = self.plan.take().ok_or("the scene is attached already")?;
-        let mut renderer = SceneRenderer::new(device, queue, format, &plan, self.lighting, &mut self.textures)?;
+        let mut renderer = if let Some(gpu_textures) = &mut self.gpu_textures {
+            SceneRenderer::new_with_gpu_textures(
+                device,
+                queue,
+                format,
+                &plan,
+                self.lighting,
+                gpu_textures,
+            )?
+        } else {
+            SceneRenderer::new(device, queue, format, &plan, self.lighting, &mut self.textures)?
+        };
         if !self.dynamic_lights.is_empty() {
             renderer.set_dynamic_lights(queue, &self.dynamic_lights);
         }

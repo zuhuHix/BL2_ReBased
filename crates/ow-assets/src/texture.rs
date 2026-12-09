@@ -414,6 +414,155 @@ pub struct TextureAsset {
     pub mips: Vec<TextureMip>,
 }
 
+/// Block-compressed pixel formats that the host can upload directly to a BCn-capable GPU
+/// (`wgpu::Features::TEXTURE_COMPRESSION_BC`), skipping CPU decompression.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressedFormat {
+    /// `PF_DXT1`: 8 bytes per 4x4 block (`Bc1RgbaUnorm` / `Bc1RgbaUnormSrgb`).
+    Bc1,
+    /// `PF_DXT5`: 16 bytes per 4x4 block (`Bc3RgbaUnorm` / `Bc3RgbaUnormSrgb`).
+    Bc3,
+}
+
+impl CompressedFormat {
+    /// Bytes per 4x4 block: 8 for BC1 (`PF_DXT1`), 16 for BC3 (`PF_DXT5`).
+    pub fn block_bytes(self) -> usize {
+        match self {
+            CompressedFormat::Bc1 => 8,
+            CompressedFormat::Bc3 => 16,
+        }
+    }
+
+    /// Matching UE3 [`PixelFormat`].
+    pub fn pixel_format(self) -> PixelFormat {
+        match self {
+            CompressedFormat::Bc1 => PixelFormat::Dxt1,
+            CompressedFormat::Bc3 => PixelFormat::Dxt5,
+        }
+    }
+
+    /// Validates `(width, height)` against the importer's dimension limits and returns the exact raw BC block byte
+    /// count (`ceil(width / 4) * ceil(height / 4) * block_bytes`).
+    pub fn expected_bytes(self, width: u32, height: u32) -> Result<usize, AssetError> {
+        texture_dimensions(width, height)?;
+        Ok(width.div_ceil(4) as usize * height.div_ceil(4) as usize * self.block_bytes())
+    }
+
+    /// Decodes raw BC1/BC3 blocks to RGBA8 on the CPU, matching [`dxt`].
+    pub fn decode_rgba(
+        self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, AssetError> {
+        dxt(data, width, height, matches!(self, CompressedFormat::Bc3))
+    }
+
+    /// Returns whether any visible pixel `(x < width && y < height)` in `data` decodes to an alpha below `255`,
+    /// without allocating an RGBA8 buffer.
+    pub fn has_alpha_below_255(
+        self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<bool, AssetError> {
+        match self {
+            CompressedFormat::Bc1 => bc1_has_alpha_below_255(data, width, height),
+            CompressedFormat::Bc3 => bc3_has_alpha_below_255(data, width, height),
+        }
+    }
+}
+
+/// One resident mip holding raw block-compressed BC1 (`PF_DXT1`) or BC3 (`PF_DXT5`) blocks without CPU RGBA decode.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompressedMip {
+    /// The mip's position among the serialized records.
+    pub index: usize,
+    pub flags: u32,
+    pub decoded_bytes: u32,
+    pub stored_bytes: u32,
+    pub offset: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Raw BC1 (8 bytes/block) or BC3 (16 bytes/block) blocks, row-major 4x4 blocks top first.
+    pub data: Vec<u8>,
+}
+
+impl CompressedMip {
+    /// Whether the mip's bytes came from a TFC file.
+    pub fn streamed(&self) -> bool {
+        self.flags & BULK_STREAMED != 0
+    }
+}
+
+/// A `PF_DXT1` or `PF_DXT5` texture export with its resident mips kept in native BC1/BC3 block form.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompressedTextureAsset {
+    pub path: String,
+    pub format: CompressedFormat,
+    /// The `TextureFileCacheName` property (empty when absent).
+    pub cache_name: String,
+    pub serialized_mip_count: usize,
+    /// The mips with data, in serialized order (records flagged unused or with no decoded bytes are left out).
+    pub mips: Vec<CompressedMip>,
+}
+
+impl CompressedTextureAsset {
+    /// Decodes every resident mip to RGBA8 on the CPU (matching [`read_texture`] byte-for-byte) for GPUs or
+    /// non-block-aligned mip chains that cannot upload native BC1/BC3 directly.
+    pub fn to_rgba(self) -> Result<TextureAsset, AssetError> {
+        let mut mips = Vec::with_capacity(self.mips.len());
+        let mut total_decoded = 0usize;
+        for mip in self.mips {
+            let rgba = self.format.decode_rgba(&mip.data, mip.width, mip.height)?;
+            check(
+                rgba.len() <= 512 * MIB && total_decoded <= 512 * MIB - rgba.len(),
+                AssetError::DecodedLimit,
+            )?;
+            total_decoded += rgba.len();
+            mips.push(TextureMip {
+                index: mip.index,
+                flags: mip.flags,
+                decoded_bytes: mip.decoded_bytes,
+                stored_bytes: mip.stored_bytes,
+                offset: mip.offset,
+                width: mip.width,
+                height: mip.height,
+                rgba,
+            });
+        }
+        Ok(TextureAsset {
+            path: self.path,
+            format: self.format.pixel_format(),
+            cache_name: self.cache_name,
+            serialized_mip_count: self.serialized_mip_count,
+            mips,
+        })
+    }
+}
+
+/// Texture payload returned by [`read_texture_for_gpu`] and [`read_lighting_texture_for_gpu`]:
+/// native BC1/BC3 blocks for `PF_DXT1` / `PF_DXT5`, or decoded RGBA8 for `PF_A8R8G8B8` / `PF_G8`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuTexture {
+    Rgba(TextureAsset),
+    Compressed(CompressedTextureAsset),
+}
+
+impl GpuTexture {
+    /// Converts this texture to CPU-decoded RGBA8 (a zero-cost move for [`GpuTexture::Rgba`]).
+    pub fn to_rgba(self) -> Result<TextureAsset, AssetError> {
+        match self {
+            GpuTexture::Rgba(asset) => Ok(asset),
+            GpuTexture::Compressed(asset) => asset.to_rgba(),
+        }
+    }
+}
+
 /// A serialized mip record before its data is read.
 struct MipRecord {
     index: usize,
@@ -489,17 +638,77 @@ pub fn read_lighting_texture(
     )
 }
 
-/// The tags, mip records and resident mips of texture export `index` of class `class`; with `trailer`, the payload
-/// must end that many bytes after the records.
-fn read_mips(
+/// Reads texture export `index` for direct GPU upload: preserves raw validated BC1/BC3 blocks for `PF_DXT1` and
+/// `PF_DXT5` (skipping CPU RGBA decompression), and decodes `PF_A8R8G8B8` / `PF_G8` to RGBA8. Applies the exact
+/// same bounds, format, bulk-flag, LZO, and size checks as [`read_texture`].
+pub fn read_texture_for_gpu(
     package: &Package,
     index: i32,
     property_offset: usize,
     typer: &dyn ArrayTyper,
     tfc_root: &Path,
+) -> Result<GpuTexture, AssetError> {
+    let class = class_name(package, index)?;
+    check(
+        class == "Texture2D" || class == "TerrainWeightMapTexture",
+        AssetError::NotTexture,
+    )?;
+    read_mips_for_gpu(
+        package,
+        index,
+        property_offset,
+        typer,
+        tfc_root,
+        &class,
+        None,
+    )
+}
+
+/// Reads a `LightMapTexture2D` or `ShadowMapTexture2D` export for direct GPU upload: preserves raw validated
+/// BC1/BC3 blocks for `PF_DXT1` / `PF_DXT5` and decodes `PF_A8R8G8B8` / `PF_G8` to RGBA8, with the exact same
+/// class and trailer checks as [`read_lighting_texture`].
+pub fn read_lighting_texture_for_gpu(
+    package: &Package,
+    index: i32,
+    property_offset: usize,
+    typer: &dyn ArrayTyper,
+    tfc_root: &Path,
+) -> Result<GpuTexture, AssetError> {
+    let class = class_name(package, index)?;
+    let trailer = match class.as_str() {
+        "LightMapTexture2D" => LIGHTMAP_TRAILER,
+        "ShadowMapTexture2D" => TEXTURE_TRAILER,
+        _ => return Err(AssetError::NotLightingTexture),
+    };
+    read_mips_for_gpu(
+        package,
+        index,
+        property_offset,
+        typer,
+        tfc_root,
+        &class,
+        Some(trailer),
+    )
+}
+
+/// Parsed texture export header and serialized mip records, shared between CPU-decoded and GPU-native readers.
+struct ParsedTexture {
+    path: String,
+    format: PixelFormat,
+    cache_name: String,
+    serialized_mip_count: usize,
+    records: Vec<MipRecord>,
+    object_end: usize,
+}
+
+fn parse_texture_header(
+    package: &Package,
+    index: i32,
+    property_offset: usize,
+    typer: &dyn ArrayTyper,
     class: &str,
     trailer: Option<usize>,
-) -> Result<TextureAsset, AssetError> {
+) -> Result<ParsedTexture, AssetError> {
     let (native_at, object_end) = walk_properties(package, index, property_offset, typer)?;
     let mut r = package.reader();
     let (format, cache) = texture_properties(package, &mut r, index, property_offset, object_end)?;
@@ -546,38 +755,77 @@ fn read_mips(
         )?;
     }
 
-    let mut asset = TextureAsset {
+    Ok(ParsedTexture {
         path: package.path_of(index)?,
         format,
         cache_name: cache,
         serialized_mip_count: serialized,
+        records,
+        object_end,
+    })
+}
+
+fn read_mip_payload(
+    package: &Package,
+    tfc: &TfcStore,
+    cache_name: &str,
+    object_end: usize,
+    record: &MipRecord,
+) -> Result<Vec<u8>, AssetError> {
+    let mut payload = if record.flags & BULK_STREAMED != 0 {
+        tfc.read(cache_name, record.offset, record.stored_bytes)?
+    } else {
+        let stored = record.stored_bytes as usize;
+        check(
+            record.inline_at <= object_end && stored <= object_end - record.inline_at,
+            AssetError::InlineMipPastPayload,
+        )?;
+        package.data[record.inline_at..record.inline_at + stored].to_vec()
+    };
+    if record.flags & BULK_COMPRESSED != 0 {
+        payload = ow_container::decode_package(&payload)?;
+    }
+    check(
+        payload.len() == record.decoded_bytes as usize,
+        AssetError::DecodedSize,
+    )?;
+    check(payload.len() <= 256 * MIB, AssetError::CompressedLimit)?;
+    Ok(payload)
+}
+
+/// The tags, mip records and resident mips of texture export `index` of class `class`; with `trailer`, the payload
+/// must end that many bytes after the records.
+fn read_mips(
+    package: &Package,
+    index: i32,
+    property_offset: usize,
+    typer: &dyn ArrayTyper,
+    tfc_root: &Path,
+    class: &str,
+    trailer: Option<usize>,
+) -> Result<TextureAsset, AssetError> {
+    let parsed = parse_texture_header(package, index, property_offset, typer, class, trailer)?;
+    let mut asset = TextureAsset {
+        path: parsed.path,
+        format: parsed.format,
+        cache_name: parsed.cache_name,
+        serialized_mip_count: parsed.serialized_mip_count,
         mips: Vec::new(),
     };
     let tfc = TfcStore::new(tfc_root);
     let mut total_decoded = 0usize;
-    for record in &records {
+    for record in &parsed.records {
         if record.flags & BULK_UNUSED != 0 || record.decoded_bytes == 0 {
             continue;
         }
-        let mut payload = if record.flags & BULK_STREAMED != 0 {
-            tfc.read(&asset.cache_name, record.offset, record.stored_bytes)?
-        } else {
-            let stored = record.stored_bytes as usize;
-            check(
-                record.inline_at <= object_end && stored <= object_end - record.inline_at,
-                AssetError::InlineMipPastPayload,
-            )?;
-            package.data[record.inline_at..record.inline_at + stored].to_vec()
-        };
-        if record.flags & BULK_COMPRESSED != 0 {
-            payload = ow_container::decode_package(&payload)?;
-        }
-        check(
-            payload.len() == record.decoded_bytes as usize,
-            AssetError::DecodedSize,
+        let payload = read_mip_payload(
+            package,
+            &tfc,
+            &asset.cache_name,
+            parsed.object_end,
+            record,
         )?;
-        check(payload.len() <= 256 * MIB, AssetError::CompressedLimit)?;
-        let rgba = match format {
+        let rgba = match parsed.format {
             PixelFormat::G8 => grayscale(&payload, record.width, record.height)?,
             PixelFormat::A8R8G8B8 => argb(payload, record.width, record.height)?,
             PixelFormat::Dxt1 => dxt(&payload, record.width, record.height, false)?,
@@ -601,6 +849,110 @@ fn read_mips(
     }
     check(!asset.mips.is_empty(), AssetError::NoResidentMip)?;
     Ok(asset)
+}
+
+/// GPU-native variant of [`read_mips`]: keeps `PF_DXT1` / `PF_DXT5` mips as validated raw BC1/BC3 blocks without
+/// CPU decompression, while decoding `PF_G8` / `PF_A8R8G8B8` to RGBA8 as usual.
+fn read_mips_for_gpu(
+    package: &Package,
+    index: i32,
+    property_offset: usize,
+    typer: &dyn ArrayTyper,
+    tfc_root: &Path,
+    class: &str,
+    trailer: Option<usize>,
+) -> Result<GpuTexture, AssetError> {
+    let parsed = parse_texture_header(package, index, property_offset, typer, class, trailer)?;
+    let compressed_format = match parsed.format {
+        PixelFormat::Dxt1 => Some(CompressedFormat::Bc1),
+        PixelFormat::Dxt5 => Some(CompressedFormat::Bc3),
+        PixelFormat::A8R8G8B8 | PixelFormat::G8 => None,
+    };
+    let tfc = TfcStore::new(tfc_root);
+    let mut total_decoded = 0usize;
+    if let Some(format) = compressed_format {
+        let mut mips = Vec::new();
+        for record in &parsed.records {
+            if record.flags & BULK_UNUSED != 0 || record.decoded_bytes == 0 {
+                continue;
+            }
+            let payload = read_mip_payload(
+                package,
+                &tfc,
+                &parsed.cache_name,
+                parsed.object_end,
+                record,
+            )?;
+            let expected = format.expected_bytes(record.width, record.height)?;
+            check(payload.len() == expected, AssetError::DxtSize)?;
+            let decoded_rgba_len = record.width as usize * record.height as usize * 4;
+            check(
+                decoded_rgba_len <= 512 * MIB && total_decoded <= 512 * MIB - decoded_rgba_len,
+                AssetError::DecodedLimit,
+            )?;
+            total_decoded += decoded_rgba_len;
+            mips.push(CompressedMip {
+                index: record.index,
+                flags: record.flags,
+                decoded_bytes: record.decoded_bytes,
+                stored_bytes: record.stored_bytes,
+                offset: record.offset,
+                width: record.width,
+                height: record.height,
+                data: payload,
+            });
+        }
+        check(!mips.is_empty(), AssetError::NoResidentMip)?;
+        Ok(GpuTexture::Compressed(CompressedTextureAsset {
+            path: parsed.path,
+            format,
+            cache_name: parsed.cache_name,
+            serialized_mip_count: parsed.serialized_mip_count,
+            mips,
+        }))
+    } else {
+        let mut mips = Vec::new();
+        for record in &parsed.records {
+            if record.flags & BULK_UNUSED != 0 || record.decoded_bytes == 0 {
+                continue;
+            }
+            let payload = read_mip_payload(
+                package,
+                &tfc,
+                &parsed.cache_name,
+                parsed.object_end,
+                record,
+            )?;
+            let rgba = match parsed.format {
+                PixelFormat::G8 => grayscale(&payload, record.width, record.height)?,
+                PixelFormat::A8R8G8B8 => argb(payload, record.width, record.height)?,
+                PixelFormat::Dxt1 | PixelFormat::Dxt5 => unreachable!(),
+            };
+            check(
+                rgba.len() <= 512 * MIB && total_decoded <= 512 * MIB - rgba.len(),
+                AssetError::DecodedLimit,
+            )?;
+            total_decoded += rgba.len();
+            mips.push(TextureMip {
+                index: record.index,
+                flags: record.flags,
+                decoded_bytes: record.decoded_bytes,
+                stored_bytes: record.stored_bytes,
+                offset: record.offset,
+                width: record.width,
+                height: record.height,
+                rgba,
+            });
+        }
+        check(!mips.is_empty(), AssetError::NoResidentMip)?;
+        Ok(GpuTexture::Rgba(TextureAsset {
+            path: parsed.path,
+            format: parsed.format,
+            cache_name: parsed.cache_name,
+            serialized_mip_count: parsed.serialized_mip_count,
+            mips,
+        }))
+    }
 }
 
 /// Writes `mip` as an RGBA PNG (C++ `writeTexturePng`).
@@ -767,6 +1119,122 @@ pub fn dxt(data: &[u8], width: u32, height: u32, dxt5: bool) -> Result<Vec<u8>, 
         }
     }
     Ok(pixels)
+}
+
+/// Returns whether any visible pixel `(x < width && y < height)` in a raw BC1 (`PF_DXT1`) mip decodes to an alpha
+/// below `255` (1-bit transparent black), matching [`dxt`] without allocating RGBA pixels.
+pub fn bc1_has_alpha_below_255(
+    data: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<bool, AssetError> {
+    let expected = CompressedFormat::Bc1.expected_bytes(width, height)?;
+    check(data.len() == expected, AssetError::DxtSize)?;
+    let (w, h) = (width as usize, height as usize);
+    let mut blocks = data.chunks_exact(8);
+    for by in (0..h).step_by(4) {
+        let full_y = by + 4 <= h;
+        for bx in (0..w).step_by(4) {
+            let Some(block) = blocks.next() else {
+                return Err(AssetError::DxtSize);
+            };
+            let color0 = u16::from_le_bytes([block[0], block[1]]);
+            let color1 = u16::from_le_bytes([block[2], block[3]]);
+            // When color0 > color1, all four BC1 palette entries have alpha 255.
+            if color0 > color1 {
+                continue;
+            }
+            let bits = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+            if full_y && bx + 4 <= w {
+                // Any 2-bit index equal to 0b11 maps to transparent black (alpha = 0).
+                if ((bits & (bits >> 1)) & 0x5555_5555) != 0 {
+                    return Ok(true);
+                }
+            } else {
+                for i in 0..16usize {
+                    if ((bits >> (i * 2)) & 3) == 3 {
+                        let (x, y) = (bx + i % 4, by + i / 4);
+                        if x < w && y < h {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Returns whether any visible pixel `(x < width && y < height)` in a raw BC3 (`PF_DXT5`) mip decodes to an alpha
+/// below `255`, matching [`dxt`] without allocating RGBA pixels.
+pub fn bc3_has_alpha_below_255(
+    data: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<bool, AssetError> {
+    let expected = CompressedFormat::Bc3.expected_bytes(width, height)?;
+    check(data.len() == expected, AssetError::DxtSize)?;
+    let (w, h) = (width as usize, height as usize);
+    let mut blocks = data.chunks_exact(16);
+    for by in (0..h).step_by(4) {
+        let full_y = by + 4 <= h;
+        for bx in (0..w).step_by(4) {
+            let Some(block) = blocks.next() else {
+                return Err(AssetError::DxtSize);
+            };
+            let a0 = u32::from(block[0]);
+            let a1 = u32::from(block[1]);
+            let mut alpha_bits = 0u64;
+            for (i, &byte) in block[2..8].iter().enumerate() {
+                alpha_bits |= u64::from(byte) << (8 * i);
+            }
+            if a0 > a1 {
+                // All interpolated alphas (indices 1..=7) are strictly < a0 <= 255; only index 0 can be 255.
+                if a0 < 255 {
+                    return Ok(true);
+                }
+                if full_y && bx + 4 <= w {
+                    if alpha_bits != 0 {
+                        return Ok(true);
+                    }
+                } else {
+                    for i in 0..16usize {
+                        if ((alpha_bits >> (i * 3)) & 7) != 0 {
+                            let (x, y) = (bx + i % 4, by + i / 4);
+                            if x < w && y < h {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            } else {
+                if a0 == 255 && a1 == 255 && alpha_bits == 0 {
+                    continue;
+                }
+                let mut alpha = [0u32; 8];
+                alpha[0] = a0;
+                alpha[1] = a1;
+                for i in 1..=4u32 {
+                    alpha[i as usize + 1] = ((5 - i) * a0 + i * a1) / 5;
+                }
+                alpha[6] = 0;
+                alpha[7] = 255;
+                let full = full_y && bx + 4 <= w;
+                for i in 0..16usize {
+                    if alpha[((alpha_bits >> (i * 3)) & 7) as usize] < 255 {
+                        if full {
+                            return Ok(true);
+                        }
+                        let (x, y) = (bx + i % 4, by + i / 4);
+                        if x < w && y < h {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -987,5 +1455,192 @@ mod tests {
             count(&mut Reader::new(&data), 0),
             Err(AssetError::ZeroStride)
         );
+    }
+
+    fn read_for_gpu(package: &Package) -> Result<GpuTexture, AssetError> {
+        read_texture_for_gpu(package, 1, 4, &SchemaTyper::new_empty(), Path::new("."))
+    }
+
+    #[test]
+    fn read_texture_for_gpu_preserves_bc1_and_bc3_and_matches_cpu_decode() {
+        let red_bc1: [u8; 8] = [0x00, 0xf8, 0, 0, 0, 0, 0, 0];
+        let green_bc1: [u8; 8] = [0xe0, 0x07, 0, 0, 0, 0, 0, 0];
+        let m8_bc1 = red_bc1.repeat(4);
+        let bc1_pkg = texture_package(
+            "Texture2D",
+            "PF_DXT1",
+            &[
+                (&m8_bc1, 0, 8, 8),
+                (&green_bc1, 0, 4, 4),
+                (&red_bc1, 0, 2, 2),
+                (&green_bc1, 0, 1, 1),
+                (&red_bc1, BULK_UNUSED, 4, 4),
+            ],
+        );
+        let gpu_bc1 = read_for_gpu(&bc1_pkg).unwrap();
+        let cpu_bc1 = read(&bc1_pkg).unwrap();
+        match &gpu_bc1 {
+            GpuTexture::Compressed(c) => {
+                assert_eq!(c.format, CompressedFormat::Bc1);
+                assert_eq!(c.serialized_mip_count, 5);
+                assert_eq!(c.mips.len(), 4);
+                assert_eq!(
+                    c.mips.iter().map(|m| (m.width, m.height, m.data.len())).collect::<Vec<_>>(),
+                    vec![(8, 8, 32), (4, 4, 8), (2, 2, 8), (1, 1, 8)]
+                );
+                assert_eq!(c.mips[0].data, m8_bc1);
+                assert_eq!(c.mips[1].data, green_bc1);
+            }
+            other => panic!("expected Compressed Bc1, got {other:?}"),
+        }
+        assert_eq!(gpu_bc1.to_rgba().unwrap(), cpu_bc1);
+
+        let mut bc3_block = vec![200, 50, 0b010_000_00, 0, 0, 0, 0, 0];
+        bc3_block.extend_from_slice(&red_bc1);
+        let m8_bc3 = bc3_block.repeat(4);
+        let bc3_pkg = texture_package(
+            "Texture2D",
+            "PF_DXT5",
+            &[
+                (&m8_bc3, 0, 8, 8),
+                (&bc3_block, 0, 4, 4),
+                (&bc3_block, 0, 2, 2),
+                (&bc3_block, 0, 1, 1),
+            ],
+        );
+        let gpu_bc3 = read_for_gpu(&bc3_pkg).unwrap();
+        let cpu_bc3 = read(&bc3_pkg).unwrap();
+        match &gpu_bc3 {
+            GpuTexture::Compressed(c) => {
+                assert_eq!(c.format, CompressedFormat::Bc3);
+                assert_eq!(
+                    c.mips.iter().map(|m| (m.width, m.height, m.data.len())).collect::<Vec<_>>(),
+                    vec![(8, 8, 64), (4, 4, 16), (2, 2, 16), (1, 1, 16)]
+                );
+            }
+            other => panic!("expected Compressed Bc3, got {other:?}"),
+        }
+        assert_eq!(gpu_bc3.to_rgba().unwrap(), cpu_bc3);
+
+        // Uncompressed formats stay GpuTexture::Rgba and match read_texture.
+        let argb_pkg = texture_package("Texture2D", "PF_A8R8G8B8", &[(&[1, 2, 3, 255], 0, 1, 1)]);
+        assert_eq!(read_for_gpu(&argb_pkg).unwrap(), GpuTexture::Rgba(read(&argb_pkg).unwrap()));
+        let g8_pkg = texture_package("Texture2D", "PF_G8", &[(&[7, 9, 11, 13], 0, 2, 2)]);
+        assert_eq!(read_for_gpu(&g8_pkg).unwrap(), GpuTexture::Rgba(read(&g8_pkg).unwrap()));
+
+        // Lighting textures preserve BC1/BC3 and still enforce class trailer checks.
+        let lm_bc1 = texture_package_with(
+            "LightMapTexture2D",
+            "PF_DXT1",
+            &[(&m8_bc1, 0, 8, 8), (&green_bc1, 0, 4, 4)],
+            LIGHTMAP_TRAILER,
+        );
+        let gpu_lm = read_lighting_texture_for_gpu(
+            &lm_bc1,
+            1,
+            4,
+            &SchemaTyper::new_empty(),
+            Path::new("."),
+        )
+        .unwrap();
+        assert!(matches!(gpu_lm, GpuTexture::Compressed(_)));
+        assert_eq!(
+            gpu_lm.to_rgba().unwrap(),
+            read_lighting_texture(&lm_bc1, 1, 4, &SchemaTyper::new_empty(), Path::new(".")).unwrap()
+        );
+
+        // Bad DXT byte size is still refused with AssetError::DxtSize.
+        let bad_bc1 = texture_package("Texture2D", "PF_DXT1", &[(&red_bc1[..7], 0, 4, 4)]);
+        assert_eq!(read_for_gpu(&bad_bc1), Err(AssetError::DxtSize));
+    }
+
+    #[test]
+    fn bc1_alpha_check_matches_cpu_decode() {
+        let cases: &[([u8; 8], u32, u32, bool)] = &[
+            // color0 (0xf800) > color1 (0x0000): 4-colour opaque mode even with 0b11 everywhere.
+            ([0x00, 0xf8, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff], 4, 4, false),
+            // color0 <= color1 with only indices 0, 1, 2 (0b00, 0b01, 0b10 -> 0x99 = 10_01_10_01).
+            ([0x00, 0x00, 0xff, 0xff, 0x99, 0x99, 0x99, 0x99], 4, 4, false),
+            // color0 == color1 with a single 0b11 at pixel 15 (top two bits of byte 7).
+            ([0x12, 0x34, 0x12, 0x34, 0x00, 0x00, 0x00, 0xc0], 4, 4, true),
+            // color0 < color1 with 0b11 at pixel 0.
+            ([0x00, 0x00, 0x01, 0x00, 0x03, 0x00, 0x00, 0x00], 4, 4, true),
+            // Partial 2x3 block: pixel 3 = (x=3, y=0) is out of bounds -> opaque.
+            ([0x00, 0x00, 0x01, 0x00, 0xc0, 0x00, 0x00, 0x00], 2, 3, false),
+            // Partial 2x3 block: pixel 9 = (x=1, y=2) is in bounds -> transparent.
+            ([0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0c, 0x00], 2, 3, true),
+        ];
+        for &(block, w, h, expected) in cases {
+            let cpu_has_alpha = dxt(&block, w, h, false)
+                .unwrap()
+                .chunks_exact(4)
+                .any(|p| p[3] < 255);
+            assert_eq!(cpu_has_alpha, expected, "CPU decode expectation for {block:?} {w}x{h}");
+            assert_eq!(
+                bc1_has_alpha_below_255(&block, w, h),
+                Ok(expected),
+                "bc1_has_alpha_below_255 for {block:?} {w}x{h}"
+            );
+        }
+        assert_eq!(bc1_has_alpha_below_255(&[0u8; 7], 4, 4), Err(AssetError::DxtSize));
+    }
+
+    #[test]
+    fn bc3_alpha_check_matches_cpu_decode() {
+        let make = |a0: u8, a1: u8, alpha_bits: u64| -> [u8; 16] {
+            let mut out = [0u8; 16];
+            out[0] = a0;
+            out[1] = a1;
+            for i in 0..6 {
+                out[2 + i] = ((alpha_bits >> (8 * i)) & 0xff) as u8;
+            }
+            out[8] = 0x00;
+            out[9] = 0xf8;
+            out
+        };
+        let all_index = |idx: u64| -> u64 {
+            let mut bits = 0u64;
+            for i in 0..16 {
+                bits |= (idx & 7) << (i * 3);
+            }
+            bits
+        };
+        let cases: &[([u8; 16], u32, u32, bool)] = &[
+            // a0 == 255, a1 == 255, all index 0 -> opaque.
+            (make(255, 255, 0), 4, 4, false),
+            // a0 == 255, a1 == 255, all index 7 -> opaque.
+            (make(255, 255, all_index(7)), 4, 4, false),
+            // a0 == 255, a1 == 255, pixel 15 uses index 6 (alpha = 0) -> transparent.
+            (make(255, 255, 6u64 << (15 * 3)), 4, 4, true),
+            // a0 == 255 > a1 == 200, all index 0 -> alpha 255 everywhere.
+            (make(255, 200, 0), 4, 4, false),
+            // a0 == 255 > a1 == 200, one pixel uses index 2 -> interpolated < 255.
+            (make(255, 200, 2u64 << (5 * 3)), 4, 4, true),
+            // a0 == 254 > a1 == 100 -> every alpha entry < 255.
+            (make(254, 100, 0), 4, 4, true),
+            // a0 == 0 <= a1 == 0, all index 7 -> alpha[7] = 255 everywhere!
+            (make(0, 0, all_index(7)), 4, 4, false),
+            // a0 == 0 <= a1 == 255, indices alternate 1 (255) and 7 (255) -> opaque.
+            (make(0, 255, all_index(1)), 4, 4, false),
+            // a0 == 0 <= a1 == 255, one pixel uses index 2 (51) -> transparent.
+            (make(0, 255, (all_index(1) & !(7u64 << 9)) | (2u64 << 9)), 4, 4, true),
+            // Partial 3x2 block: transparent pixel at index 3 = (x=3, y=0) out of bounds -> opaque.
+            (make(255, 200, 1u64 << (3 * 3)), 3, 2, false),
+            // Partial 3x2 block: transparent pixel at index 6 = (x=2, y=1) in bounds -> transparent.
+            (make(255, 200, 1u64 << (6 * 3)), 3, 2, true),
+        ];
+        for &(block, w, h, expected) in cases {
+            let cpu_has_alpha = dxt(&block, w, h, true)
+                .unwrap()
+                .chunks_exact(4)
+                .any(|p| p[3] < 255);
+            assert_eq!(cpu_has_alpha, expected, "CPU decode expectation for {w}x{h}");
+            assert_eq!(
+                bc3_has_alpha_below_255(&block, w, h),
+                Ok(expected),
+                "bc3_has_alpha_below_255 for {w}x{h}"
+            );
+        }
+        assert_eq!(bc3_has_alpha_below_255(&[0u8; 15], 4, 4), Err(AssetError::DxtSize));
     }
 }
