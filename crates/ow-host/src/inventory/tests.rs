@@ -534,7 +534,7 @@ fn monotonic_revision_and_zero_clone_cached_view_arc() {
     assert_bumped(&inv, "toggle_compare");
     assert!(inv.cycle_mark(true, 1) || inv.hover_equipped(0));
     assert_bumped(&inv, "mark or hover");
-    assert!(inv.open_inspect());
+    assert!(inv.open_inspect(loadout.as_ref()));
     assert_bumped(&inv, "open_inspect");
     assert!(inv.orbit_inspect(15.0, 10.0));
     assert_bumped(&inv, "orbit_inspect");
@@ -749,7 +749,7 @@ fn selectable_trailing_empty_backpack_slot_hides_card() {
     assert!(view.selected_empty_backpack_slot);
     assert!(view.selected_card.is_none());
     assert!(view.compare_card.is_none());
-    assert!(!inv.open_inspect(), "empty slot cannot be inspected");
+    assert!(!inv.open_inspect(loadout.as_ref()), "empty slot cannot be inspected");
     assert!(inv.drop_selected(&mut loadout).is_none());
     assert!(!inv.cycle_mark(true, 1));
 
@@ -816,9 +816,29 @@ fn sort_parity_mission_weapons_and_brands_grade_level_title_tie_breaks() {
 #[test]
 fn inspect_mode_open_close_toggle_orbit_zoom_and_escape_cancel() {
     let mut inv = InventoryState::with_starter_items(8, Vec::new());
+    let loadout = PlayLoadout {
+        slots: vec![synth_weapon(
+            "Dart",
+            "Vladof",
+            WeaponFamily::Pistol,
+            "Rare",
+            8,
+            200,
+            70.0,
+            None,
+            0.12,
+            2.2,
+            20,
+        )],
+        active: 0,
+    };
     inv.open(Some(0));
     assert!(!inv.inspect_open);
-    assert!(inv.toggle_inspect());
+    // Empty unlocked weapon slot (slot 1 with only 1 equipped weapon) must not open Inspect.
+    inv.equipped_cursor = 1;
+    assert!(!inv.open_inspect(Some(&loadout)), "empty unlocked weapon slot cannot open Inspect");
+    inv.equipped_cursor = 0;
+    assert!(inv.toggle_inspect(Some(&loadout)));
     assert!(inv.inspect_open);
     assert_eq!(inv.inspect_zoom, INSPECT_ZOOM_DEFAULT);
 
@@ -970,4 +990,53 @@ fn mouse_hover_click_scroll_mark_by_id_and_drag_drop_transfers() {
     let eq_click = inv.click_backpack_row(0, true, &mut loadout);
     assert!(eq_click.loadout_changed);
     assert_eq!(loadout.as_ref().unwrap().len(), 2);
+}
+
+#[test]
+fn early_return_clears_compare_and_invalidates_cached_view() {
+    let mut inv = InventoryState::with_starter_items(8, Vec::new());
+    let mut loadout: Option<PlayLoadout> = None;
+    inv.open(Some(0));
+    inv.toggle_compare();
+    let v1 = inv
+        .build_overlay_view_arc(loadout.as_ref(), 100, 0, 8, &[0; 6], &[0; 6], 1)
+        .unwrap();
+    assert!(v1.compare_active);
+
+    // drop_selected early-returns on empty weapon loadout, but cleared compare_active must bump revision & drop cache.
+    assert!(inv.drop_selected(&mut loadout).is_none());
+    let v2 = inv
+        .build_overlay_view_arc(loadout.as_ref(), 100, 0, 8, &[0; 6], &[0; 6], 1)
+        .unwrap();
+    assert!(!v2.compare_active);
+    assert!(v2.revision > v1.revision);
+
+    // Same for unequip_selected and drag_drop_transfer on early returns.
+    inv.toggle_compare();
+    let v3 = inv
+        .build_overlay_view_arc(loadout.as_ref(), 100, 0, 8, &[0; 6], &[0; 6], 1)
+        .unwrap();
+    assert!(v3.compare_active);
+    let _ = inv.unequip_selected(&mut loadout);
+    let v4 = inv
+        .build_overlay_view_arc(loadout.as_ref(), 100, 0, 8, &[0; 6], &[0; 6], 1)
+        .unwrap();
+    assert!(!v4.compare_active);
+    assert!(v4.revision > v3.revision);
+
+    inv.toggle_compare();
+    let v5 = inv
+        .build_overlay_view_arc(loadout.as_ref(), 100, 0, 8, &[0; 6], &[0; 6], 1)
+        .unwrap();
+    assert!(v5.compare_active);
+    let _ = inv.drag_drop_transfer(
+        InventoryDragTarget::EquippedWeapon(0),
+        InventoryDragTarget::EquippedWeapon(1),
+        &mut loadout,
+    );
+    let v6 = inv
+        .build_overlay_view_arc(loadout.as_ref(), 100, 0, 8, &[0; 6], &[0; 6], 1)
+        .unwrap();
+    assert!(!v6.compare_active);
+    assert!(v6.revision > v5.revision);
 }

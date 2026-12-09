@@ -838,6 +838,18 @@ impl InventoryState {
         self.pending_equip_gear_slot = None;
     }
 
+    /// Clears pending transfer state and `compare_active`, bumping `revision` (invalidating `cached_view`)
+    /// whenever any of those visible fields actually changed.
+    fn clear_pending_and_compare(&mut self) -> bool {
+        let changed = self.is_transfer_active() || self.compare_active;
+        self.clear_pending_transfers();
+        self.compare_active = false;
+        if changed {
+            self.bump_revision();
+        }
+        changed
+    }
+
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -1376,8 +1388,7 @@ impl InventoryState {
             && self.equipped_cursor < unlocked
         {
             let target_slot = self.equipped_cursor;
-            self.pending_equip_source_id = None;
-            self.compare_active = false;
+            self.clear_pending_and_compare();
             return self.execute_weapon_swap(source_id, target_slot, loadout);
         }
 
@@ -1630,8 +1641,7 @@ impl InventoryState {
         if !self.open || self.inspect_open || self.focus != InventoryPanelFocus::Equipped {
             return InventoryActionOutcome::default();
         }
-        self.clear_pending_transfers();
-        self.compare_active = false;
+        self.clear_pending_and_compare();
         if self.equipped_cursor < MAX_LOADOUT_SLOTS {
             self.unequip_weapon_slot(self.equipped_cursor, loadout)
         } else if let Some(slot_kind) = GearSlotKind::from_index(self.equipped_cursor - MAX_LOADOUT_SLOTS) {
@@ -1799,18 +1809,23 @@ impl InventoryState {
     // -----------------------------------------------------------------------------------------------------------
 
     /// Opens full-screen 3D Inspect mode for the currently selected item (`false` if inventory is closed, inspect is
-    /// already open, or cursor sits on an empty slot).
-    pub fn open_inspect(&mut self) -> bool {
+    /// already open, or cursor sits on an empty/locked slot).
+    pub fn open_inspect(&mut self, loadout: Option<&PlayLoadout>) -> bool {
         if !self.open || self.inspect_open {
             return false;
         }
         let empty_selection = match self.focus {
             InventoryPanelFocus::Backpack => self.selected_backpack_raw_index().is_none(),
             InventoryPanelFocus::Equipped => {
-                if let Some(kind) = self.equipped_cursor.checked_sub(MAX_LOADOUT_SLOTS).and_then(GearSlotKind::from_index) {
+                if self.equipped_cursor < MAX_LOADOUT_SLOTS {
+                    self.slot_locked(self.equipped_cursor)
+                        || loadout.is_none_or(|lo| self.equipped_cursor >= lo.slots.len())
+                } else if let Some(kind) =
+                    GearSlotKind::from_index(self.equipped_cursor - MAX_LOADOUT_SLOTS)
+                {
                     self.equipped_gear[kind.index()].is_none()
                 } else {
-                    self.slot_locked(self.equipped_cursor)
+                    true
                 }
             }
         };
@@ -1836,12 +1851,12 @@ impl InventoryState {
     }
 
     /// Toggles Inspect mode on/off, returning whether Inspect mode is now open.
-    pub fn toggle_inspect(&mut self) -> bool {
+    pub fn toggle_inspect(&mut self, loadout: Option<&PlayLoadout>) -> bool {
         if self.inspect_open {
             self.close_inspect();
             false
         } else {
-            self.open_inspect()
+            self.open_inspect(loadout)
         }
     }
 
@@ -2049,8 +2064,7 @@ impl InventoryState {
         if !self.open || self.inspect_open || source == dest {
             return InventoryActionOutcome::default();
         }
-        self.clear_pending_transfers();
-        self.compare_active = false;
+        self.clear_pending_and_compare();
         let unlocked = self.unlocked_weapon_slots();
 
         match (source, dest) {
@@ -2195,15 +2209,10 @@ impl InventoryState {
         if !self.open || self.inspect_open {
             return None;
         }
-        let had_pending = self.is_transfer_active();
-        self.clear_pending_transfers();
-        self.compare_active = false;
+        self.clear_pending_and_compare();
         match self.focus {
             InventoryPanelFocus::Backpack => {
                 let Some(bp_idx) = self.selected_backpack_raw_index() else {
-                    if had_pending {
-                        self.bump_revision();
-                    }
                     return None;
                 };
                 let removed = self.backpack.remove(bp_idx);
@@ -2218,15 +2227,9 @@ impl InventoryState {
             InventoryPanelFocus::Equipped => {
                 if self.equipped_cursor < MAX_LOADOUT_SLOTS {
                     let Some(lo) = loadout.as_mut() else {
-                        if had_pending {
-                            self.bump_revision();
-                        }
                         return None;
                     };
                     if self.equipped_cursor >= lo.slots.len() {
-                        if had_pending {
-                            self.bump_revision();
-                        }
                         return None;
                     }
                     if lo.slots.len() <= 1 {
@@ -2247,18 +2250,12 @@ impl InventoryState {
                     Some((dropped, true))
                 } else if let Some(slot_kind) = GearSlotKind::from_index(self.equipped_cursor - MAX_LOADOUT_SLOTS) {
                     let Some(removed) = self.equipped_gear[slot_kind.index()].take() else {
-                        if had_pending {
-                            self.bump_revision();
-                        }
                         return None;
                     };
                     let dropped = DroppedInventoryItem::Gear(removed);
                     self.set_toast(format!("DROPPED {}", dropped.title()), false);
                     Some((dropped, false))
                 } else {
-                    if had_pending {
-                        self.bump_revision();
-                    }
                     None
                 }
             }
@@ -3343,6 +3340,7 @@ fn weapon_card_view(
         Some("fire") => Some((Some("Burn Damage / sec."), "Ignite Chance", "elementFire")),
         Some("shock") => Some((Some("Shock Damage / sec."), "Electrocute Chance", "elementShock")),
         Some("corrosive") => Some((Some("Corrode Damage / sec."), "Corrode Chance", "elementCorrosive")),
+        // Host label for Slag chance (UNVERIFIED in live game; `item_card.js` had no Slag capture).
         Some("slag") => Some((None, "Chance to Slag", "elementSlag")),
         _ => None,
     };
