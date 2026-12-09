@@ -35,7 +35,7 @@
 //! [`SkinnedMesh::draw_into_depth`]). The game's first-person depth handling is not read; drawing viewmodels in a
 //! dedicated cleared reverse-Z depth layer is a host choice, **UNVERIFIED**.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 use std::sync::{Arc, Mutex};
 
 use ow_assets::skeletal::SkeletalMesh;
@@ -1422,7 +1422,7 @@ pub struct SkinnedSharedPipelines {
     dummy_transparent_decal_tex: wgpu::Texture,
     dummy_transparent_decal: wgpu::TextureView,
     default_material_group: wgpu::BindGroup,
-    dummies_initialized: AtomicBool,
+    dummies_initialized: Once,
 }
 
 impl SkinnedSharedPipelines {
@@ -1644,7 +1644,7 @@ impl SkinnedSharedPipelines {
             dummy_transparent_decal_tex,
             dummy_transparent_decal,
             default_material_group,
-            dummies_initialized: AtomicBool::new(false),
+            dummies_initialized: Once::new(),
         }
     }
 
@@ -1655,13 +1655,13 @@ impl SkinnedSharedPipelines {
 
     /// Uploads the 5 canonical 1x1 fallback textures at most once per [`SkinnedSharedPipelines`] instance.
     pub fn ensure_dummy_textures_initialized(&self, queue: &wgpu::Queue) {
-        if !self.dummies_initialized.swap(true, Ordering::AcqRel) {
+        self.dummies_initialized.call_once(|| {
             write_1x1_rgba(queue, &self.dummy_srgb_tex, [0, 0, 0, 255]);
             write_1x1_rgba(queue, &self.dummy_flat_normal_tex, FLAT_NORMAL);
             write_1x1_rgba(queue, &self.dummy_zero_masks_tex, [0, 0, 0, 255]);
             write_1x1_rgba(queue, &self.dummy_identity_pattern_tex, [255, 255, 255, 255]);
             write_1x1_rgba(queue, &self.dummy_transparent_decal_tex, [0, 0, 0, 0]);
-        }
+        });
     }
 }
 

@@ -933,13 +933,14 @@ fn cap_compressed_mips(
 }
 
 /// Bounded deterministic LRU cache of CPU-decoded [`ow_assets::texture::TextureAsset`]s keyed by
-/// `(texture_path, max_mip_dim)`, preventing repeated `.upk`/`.tfc` reads and BCn decodes of shared `Master_Gun`
-/// textures (`p_Masks`, `p_Pattern`, `p_Diffuse`, `P_SimpleReflect`) across weapons.
+/// `(scope_id, texture_path, max_mip_dim)`, preventing repeated `.upk`/`.tfc` reads and BCn decodes of shared
+/// `Master_Gun` textures (`p_Masks`, `p_Pattern`, `p_Diffuse`, `P_SimpleReflect`) across weapons while preventing
+/// cross-`DefStore` / cross-`Scene` stale collisions.
 #[derive(Debug, Clone)]
 pub struct DecodedTextureCache {
     capacity: usize,
     tick: u64,
-    entries: BTreeMap<(String, Option<u32>), (ow_assets::texture::TextureAsset, u64)>,
+    entries: BTreeMap<(u64, String, Option<u32>), (ow_assets::texture::TextureAsset, u64)>,
     hits: u64,
     misses: u64,
     evictions: u64,
@@ -996,14 +997,26 @@ impl DecodedTextureCache {
         self.tick
     }
 
-    /// Looks up `(path, max_mip_dim)`, updating LRU recency on hit. When `max_mip_dim` is `Some(cap)` and the
-    /// full-resolution `(path, None)` entry is already cached, returns a mip-capped slice without re-reading disk.
+    /// Looks up `(path, max_mip_dim)` in the default scope (`0`), updating LRU recency on hit. When `max_mip_dim` is
+    /// `Some(cap)` and the full-resolution `(path, None)` entry is already cached, returns a mip-capped slice without
+    /// re-reading disk.
     pub fn get(
         &mut self,
         path: &str,
         max_mip_dim: Option<u32>,
     ) -> Option<ow_assets::texture::TextureAsset> {
-        let key = (path.to_string(), max_mip_dim);
+        self.get_scoped(0, path, max_mip_dim)
+    }
+
+    /// Scoped lookup keyed by `(scope, path, max_mip_dim)` so reusing a [`MaterialLibrary`] across distinct
+    /// `DefStore` / `Scene` / package holders never returns stale decoded pixels.
+    pub fn get_scoped(
+        &mut self,
+        scope: u64,
+        path: &str,
+        max_mip_dim: Option<u32>,
+    ) -> Option<ow_assets::texture::TextureAsset> {
+        let key = (scope, path.to_string(), max_mip_dim);
         if self.entries.contains_key(&key) {
             let now = self.next_tick();
             if let Some(entry) = self.entries.get_mut(&key) {
@@ -1013,7 +1026,7 @@ impl DecodedTextureCache {
             }
         }
         if let Some(cap) = max_mip_dim.filter(|&c| c > 0) {
-            let full_key = (path.to_string(), None);
+            let full_key = (scope, path.to_string(), None);
             if self.entries.contains_key(&full_key) {
                 let now = self.next_tick();
                 if let Some(entry) = self.entries.get_mut(&full_key) {
@@ -1036,7 +1049,17 @@ impl DecodedTextureCache {
         max_mip_dim: Option<u32>,
         asset: ow_assets::texture::TextureAsset,
     ) {
-        let key = (path, max_mip_dim);
+        self.insert_scoped(0, path, max_mip_dim, asset);
+    }
+
+    pub fn insert_scoped(
+        &mut self,
+        scope: u64,
+        path: String,
+        max_mip_dim: Option<u32>,
+        asset: ow_assets::texture::TextureAsset,
+    ) {
+        let key = (scope, path, max_mip_dim);
         if !self.entries.contains_key(&key) && self.entries.len() >= self.capacity {
             let oldest = self
                 .entries
@@ -1079,6 +1102,8 @@ impl fmt::Debug for SharedDecodedTextureCache {
 
 #[derive(Clone, Default)]
 struct LibraryLookupCache {
+    store_ptr: usize,
+    tfc_root: String,
     scene_name: String,
     level_count: usize,
     resolved_refs: ResolvedRefCache,
@@ -1087,15 +1112,51 @@ struct LibraryLookupCache {
 }
 
 impl LibraryLookupCache {
-    fn prepare_for_scene(&mut self, scene: &Scene) {
-        if self.scene_name != scene.map || self.level_count != scene.levels.len() {
+    fn prepare_for_scene(&mut self, defs: &DefStore, scene: &Scene) -> bool {
+        let store_ptr = defs as *const DefStore as usize;
+        let tfc_root = scene.assets.tfc_root.to_string_lossy();
+        if self.store_ptr != store_ptr
+            || self.scene_name != scene.map
+            || self.level_count != scene.levels.len()
+            || self.tfc_root.as_str() != tfc_root.as_ref()
+        {
+            self.store_ptr = store_ptr;
+            self.tfc_root = tfc_root.into_owned();
             self.scene_name = scene.map.clone();
             self.level_count = scene.levels.len();
             self.resolved_refs.clear();
             self.level_paths.clear();
             self.param_children.clear();
+            true
+        } else {
+            false
         }
     }
+}
+
+fn fnv1a_step(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+fn decode_texture_scope(defs: &DefStore, scene: &Scene, holder: Option<(PackageId, i32)>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = fnv1a_step(h, &(defs as *const DefStore as usize).to_le_bytes());
+    h = fnv1a_step(h, scene.map.as_bytes());
+    h = fnv1a_step(h, &[0xff]);
+    h = fnv1a_step(h, scene.assets.tfc_root.to_string_lossy().as_bytes());
+    h = fnv1a_step(h, &[0xfe]);
+    if let Some((package, export)) = holder {
+        let pkg = defs.packages().get(package);
+        h = fnv1a_step(h, &package.to_le_bytes());
+        h = fnv1a_step(h, &export.to_le_bytes());
+        h = fnv1a_step(h, &(pkg.exports.len() as u64).to_le_bytes());
+        h = fnv1a_step(h, &(pkg.names.len() as u64).to_le_bytes());
+    }
+    h
 }
 
 impl fmt::Debug for LibraryLookupCache {
@@ -1467,7 +1528,9 @@ impl MaterialLibrary {
                 &mut temp_mat,
                 &mut self.textures,
             );
-            self.lookup_cache.prepare_for_scene(scene);
+            if self.lookup_cache.prepare_for_scene(defs, scene) {
+                self.clear_decoded_texture_cache();
+            }
             let mut reader = Reader {
                 defs,
                 space,
@@ -1541,7 +1604,9 @@ impl MaterialLibrary {
                 &mut temp_mat,
                 &mut self.textures,
             );
-            self.lookup_cache.prepare_for_scene(scene);
+            if self.lookup_cache.prepare_for_scene(defs, scene) {
+                self.clear_decoded_texture_cache();
+            }
             let mut reader = Reader {
                 defs,
                 space,
@@ -2986,8 +3051,15 @@ pub fn decode_texture_capped(
     max_mip_dim: Option<u32>,
 ) -> Result<ow_assets::texture::TextureAsset, String> {
     let cap = max_mip_dim.filter(|&d| d > 0);
+    let holder_for_scope = scene
+        .textures
+        .get(path)
+        .or_else(|| library.textures.get(path))
+        .and_then(|t| t.holder.as_ref())
+        .map(|h| (h.package, h.export));
+    let scope = decode_texture_scope(defs, scene, holder_for_scope);
     if let Ok(mut cache) = library.decoded_cache.0.lock() {
-        if let Some(hit) = cache.get(path, cap) {
+        if let Some(hit) = cache.get_scoped(scope, path, cap) {
             return Ok(hit);
         }
         cache.record_miss();
@@ -3054,7 +3126,7 @@ pub fn decode_texture_capped(
     };
 
     if let Ok(mut cache) = library.decoded_cache.0.lock() {
-        cache.insert(path.to_string(), cap, decoded.clone());
+        cache.insert_scoped(scope, path.to_string(), cap, decoded.clone());
     }
     Ok(decoded)
 }

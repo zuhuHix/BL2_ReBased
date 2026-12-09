@@ -3960,10 +3960,11 @@ impl InventoryThumbLayer {
             .iter()
             .map(|&r| scale_stage_rect(r, viewport_size))
             .collect();
-        // Per `tools/hud_overlay/inventory.js:1195, 1208`: in single-card view (`!view.compare_active`),
-        // `mainCard` occludes equipped/gear cells only — NOT backpack cells — so card glow overhang never clips
-        // backpack thumbnails. In Compare view, both cards occlude overlapping cells as before.
-        let backpack_apply_occluders = view.compare_active;
+        // Per `tools/hud_overlay/inventory.js:1195, 1208, 1646`: in single-card view (neither explicit Compare nor
+        // an active swap/transfer), `mainCard` occludes equipped/gear cells only — NOT backpack cells — so card glow
+        // overhang never clips backpack thumbnails. Whenever compare/swap is active, `compareCard` is shown over the
+        // backpack area and both cards occlude overlapping cells.
+        let backpack_apply_occluders = view.compare_active || view.pending_swap_label.is_some();
 
         self.resolved_scratch.clear();
 
