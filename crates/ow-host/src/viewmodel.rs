@@ -694,11 +694,10 @@ pub fn build_native_hands_clips(
         if let Some(family) = weapon_family_for_anim_set(set_path) {
             let idle = bind_first_named(set, mesh, &["Idle"]);
             let equip = bind_first_named(set, mesh, &["Draw", "PickUp_Equip"]);
-            let fire = bind_first_named(set, mesh, &["Fire", "Fire_Pump"])
-                .map(NativeFireClip::Full)
+            let fire = bind_first_named(set, mesh, &["ADD_Fire_Recoil", "ADD_Fire_Revolver_Recoil"])
+                .map(NativeFireClip::Additive)
                 .or_else(|| {
-                    bind_first_named(set, mesh, &["ADD_Fire_Recoil", "ADD_Fire_Revolver_Recoil"])
-                        .map(NativeFireClip::Additive)
+                    bind_first_named(set, mesh, &["Fire", "Fire_Pump"]).map(NativeFireClip::Full)
                 });
             let reload = bind_first_named(set, mesh, reload_candidates_for_family(family)).or_else(|| {
                 set.sequences
