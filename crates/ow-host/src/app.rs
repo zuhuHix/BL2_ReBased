@@ -363,6 +363,29 @@ impl<D> CursorFallback<D> {
     }
 }
 
+/// Selects the winit [`ControlFlow`] for [`App::about_to_wait`].
+///
+/// When uncapped (`!vsync`) and actively presenting (`!backing_off`), returns [`ControlFlow::Poll`] so Windows
+/// does not stall between frames on low-priority `WM_PAINT` wakeups. When VSync is enabled or after a skipped
+/// frame (`backing_off`), sleeps until the earliest of the backoff retry (`now + SKIP_WAIT`) and any `--frames`
+/// `deadline` (or [`ControlFlow::Wait`] when neither is set).
+fn select_control_flow(
+    vsync: bool,
+    backing_off: bool,
+    now: Instant,
+    deadline: Option<Instant>,
+) -> ControlFlow {
+    if !vsync && !backing_off {
+        return ControlFlow::Poll;
+    }
+    let retry = backing_off.then(|| now + SKIP_WAIT);
+    let wake = match (retry, deadline) {
+        (Some(retry), Some(deadline)) => Some(retry.min(deadline)),
+        (retry, deadline) => retry.or(deadline),
+    };
+    wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
+}
+
 struct App<S> {
     options: RunOptions,
     sim: S,
@@ -676,16 +699,18 @@ impl<S: Simulation> ApplicationHandler for App<S> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if event_loop.exiting() {
+        if event_loop.exiting() || self.past_deadline(event_loop) {
             return;
         }
-        // Wake for the next try after a skipped frame, and in any case by the deadline.
-        let retry = self.backing_off.then(|| Instant::now() + SKIP_WAIT);
-        let wake = match (retry, self.deadline) {
-            (Some(retry), Some(deadline)) => Some(retry.min(deadline)),
-            (retry, deadline) => retry.or(deadline),
-        };
-        event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        // Poll immediately when uncapped (`--no-vsync`) and presenting so Windows never sleeps on
+        // low-priority `WM_PAINT` wakeups; otherwise wake for backoff retries and any `--frames` deadline.
+        let flow = select_control_flow(
+            self.options.vsync,
+            self.backing_off,
+            Instant::now(),
+            self.deadline,
+        );
+        event_loop.set_control_flow(flow);
         if !self.backing_off {
             if let Some(window) = &self.window {
                 window.request_redraw();
@@ -911,5 +936,42 @@ mod tests {
         // (> 128 px MAX_COALESCED_WARP_RADIUS_PX), so it must emit real delta (-195, 0), NOT inverted (+140, 0).
         let t1 = t0 + Duration::from_millis(16);
         assert_eq!(fb.on_cursor_moved(t1, (780.0, 360.0), win, true, true), (Some((-195.0, 0.0)), None));
+    }
+
+    #[test]
+    fn control_flow_polls_when_uncapped_and_not_backing_off() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(10);
+        assert_eq!(select_control_flow(false, false, now, None), ControlFlow::Poll);
+        assert_eq!(select_control_flow(false, false, now, Some(deadline)), ControlFlow::Poll);
+    }
+
+    #[test]
+    fn control_flow_waits_when_vsync_or_backing_off() {
+        let now = Instant::now();
+        let earlier = now + Duration::from_millis(2);
+        let later = now + Duration::from_secs(10);
+
+        // VSync on, presenting: preserve Wait / WaitUntil(deadline).
+        assert_eq!(select_control_flow(true, false, now, None), ControlFlow::Wait);
+        assert_eq!(select_control_flow(true, false, now, Some(later)), ControlFlow::WaitUntil(later));
+
+        // Backing off (whether VSync is on or off): wait until earliest of retry and deadline.
+        assert_eq!(
+            select_control_flow(true, true, now, None),
+            ControlFlow::WaitUntil(now + SKIP_WAIT)
+        );
+        assert_eq!(
+            select_control_flow(false, true, now, None),
+            ControlFlow::WaitUntil(now + SKIP_WAIT)
+        );
+        assert_eq!(
+            select_control_flow(false, true, now, Some(earlier)),
+            ControlFlow::WaitUntil(earlier)
+        );
+        assert_eq!(
+            select_control_flow(false, true, now, Some(later)),
+            ControlFlow::WaitUntil(now + SKIP_WAIT)
+        );
     }
 }
