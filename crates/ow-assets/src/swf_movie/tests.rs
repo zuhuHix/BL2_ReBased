@@ -786,6 +786,193 @@ fn hud_bundle_resolve_asset_handles_relative_and_package_urls() {
     assert_eq!(bundle.resolve_asset("nonexistent.swf"), None);
 }
 
+fn make_fws_with_frames(frames: u16, tags: &[Vec<u8>], append_end: bool) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(0x08); // RECT with 1-bit coords (matches tests/prepare_inventory_movie_test.py)
+    body.push(0x00);
+    body.extend_from_slice(&0x1800u16.to_le_bytes()); // 24.0 fps
+    body.extend_from_slice(&frames.to_le_bytes());
+    for t in tags {
+        body.extend_from_slice(t);
+    }
+    if append_end {
+        body.extend_from_slice(&make_tag(TAG_END, &[]));
+    }
+    let total_len = (8 + body.len()) as u32;
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(b"FWS\x09");
+    out.extend_from_slice(&total_len.to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+#[test]
+fn defer_library_imports_moves_imports_before_end_preserves_length_and_is_idempotent() {
+    let imp2 = make_tag(TAG_IMPORT_ASSETS2, b"../Shared/One.swf\0\x01\x00\x00\x00");
+    let imp1 = make_tag(TAG_IMPORT_ASSETS, b"../Shared/Two.swf\0\x00\x00");
+    // Also exercise a long-header tag (>= 63 bytes body) to confirm exact byte preservation.
+    let long_body = vec![0xABu8; 80];
+    let define = make_tag(TAG_DEFINE_SPRITE, &long_body);
+    let export = make_tag(TAG_EXPORT_ASSETS, &encode_export_assets(&[(1, "ItemCard")]));
+
+    let raw = make_fws_with_frames(
+        1,
+        &[imp2.clone(), define.clone(), imp1.clone(), export.clone()],
+        true,
+    );
+    let expected = make_fws_with_frames(1, &[define, export, imp2, imp1], true);
+
+    let (deferred, count) = defer_library_imports(&raw).expect("defer_library_imports");
+    assert_eq!(count, 2);
+    assert_eq!(deferred.len(), raw.len());
+    assert_eq!(deferred, expected);
+
+    // Calling defer_library_imports a second time is idempotent.
+    let (again, count2) = defer_library_imports(&deferred).expect("idempotent defer");
+    assert_eq!(count2, 2);
+    assert_eq!(again, deferred);
+    assert_eq!(
+        list_swf_import_urls(&deferred).expect("list_swf_import_urls"),
+        vec!["../Shared/One.swf".to_string(), "../Shared/Two.swf".to_string()]
+    );
+}
+
+#[test]
+fn defer_library_imports_rejects_multiframe_non_fws_and_malformed_inputs() {
+    let sprite = make_tag(TAG_DEFINE_SPRITE, b"abc");
+
+    // 1. Multi-frame movie (frame_count = 2) and zero-frame movie (frame_count = 0)
+    assert_eq!(
+        defer_library_imports(&make_fws_with_frames(2, &[], true)),
+        Err(SwfMovieError::UnsupportedFrameCount {
+            expected: 1,
+            actual: 2,
+        })
+    );
+    assert_eq!(
+        defer_library_imports(&make_fws_with_frames(0, &[], true)),
+        Err(SwfMovieError::UnsupportedFrameCount {
+            expected: 1,
+            actual: 0,
+        })
+    );
+
+    // 2. Non-FWS magic (compressed CWS / Scaleform GFX / empty) and header length mismatch
+    assert!(matches!(
+        defer_library_imports(b""),
+        Err(SwfMovieError::InvalidHeader(_))
+    ));
+    assert!(matches!(
+        defer_library_imports(&make_swf(b"CWS", 9, &[])),
+        Err(SwfMovieError::InvalidHeader(_))
+    ));
+    assert!(matches!(
+        defer_library_imports(&make_swf(b"GFX", 9, &[])),
+        Err(SwfMovieError::InvalidHeader(_))
+    ));
+    let mut bad_len = make_fws_with_frames(1, &[], true);
+    bad_len[4] = bad_len[4].wrapping_add(1);
+    assert!(matches!(
+        defer_library_imports(&bad_len),
+        Err(SwfMovieError::InvalidHeader(_))
+    ));
+
+    // 3. Truncated movie header (large RECT nbits claiming more bytes than present)
+    let mut trunc_hdr = vec![b'F', b'W', b'S', 9, 13, 0, 0, 0, 0xF8, 0, 0, 0, 0];
+    let trunc_len = trunc_hdr.len() as u32;
+    trunc_hdr[4..8].copy_from_slice(&trunc_len.to_le_bytes());
+    assert!(matches!(
+        defer_library_imports(&trunc_hdr),
+        Err(SwfMovieError::InvalidHeader(_))
+    ));
+
+    // 4. Missing End tag
+    assert!(matches!(
+        defer_library_imports(&make_fws_with_frames(1, &[sprite], false)),
+        Err(SwfMovieError::MalformedTag {
+            tag_code: TAG_END,
+            ..
+        })
+    ));
+
+    // 5. Truncated 2-byte tag header (1 dangling byte)
+    assert!(matches!(
+        defer_library_imports(&make_fws_with_frames(1, &[vec![0xAA]], false)),
+        Err(SwfMovieError::MalformedTag { .. })
+    ));
+
+    // 6. Truncated short tag body (claims 10 bytes, only 1 byte follows)
+    let mut trunc_body = ((TAG_DEFINE_SPRITE << 6) | 10).to_le_bytes().to_vec();
+    trunc_body.push(b'a');
+    assert!(matches!(
+        defer_library_imports(&make_fws_with_frames(1, &[trunc_body], false)),
+        Err(SwfMovieError::MalformedTag {
+            tag_code: TAG_DEFINE_SPRITE,
+            ..
+        })
+    ));
+
+    // 7. Truncated long tag header (short_len == 63, only 1 byte follows)
+    let mut trunc_long = ((TAG_DEFINE_SPRITE << 6) | 0x3F).to_le_bytes().to_vec();
+    trunc_long.push(b'a');
+    assert!(matches!(
+        defer_library_imports(&make_fws_with_frames(1, &[trunc_long], false)),
+        Err(SwfMovieError::MalformedTag {
+            tag_code: TAG_DEFINE_SPRITE,
+            ..
+        })
+    ));
+
+    // 8. Non-empty End tag and trailing bytes after End tag
+    let bad_end = make_tag(TAG_END, &[0x01]);
+    assert!(matches!(
+        defer_library_imports(&make_fws_with_frames(1, &[bad_end], false)),
+        Err(SwfMovieError::MalformedTag {
+            tag_code: TAG_END,
+            ..
+        })
+    ));
+    let mut trailing = make_tag(TAG_END, &[]);
+    trailing.extend_from_slice(b"extra");
+    assert!(matches!(
+        defer_library_imports(&make_fws_with_frames(1, &[trailing], false)),
+        Err(SwfMovieError::MalformedTag {
+            tag_code: TAG_END,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn status_menu_bundle_resolve_asset_handles_relative_backslash_and_case() {
+    let mut virtual_assets = BTreeMap::new();
+    virtual_assets.insert("gfxfontlib.swf".to_string(), b"FWS_FONT".to_vec());
+    virtual_assets.insert(
+        "SharedWillowInventory/SharedWillowInventory.swf".to_string(),
+        b"FWS_INV".to_vec(),
+    );
+    let bundle = StatusMenuSwfBundle {
+        status_menu_swf: b"FWS_STATUS".to_vec(),
+        virtual_assets,
+        movies: Vec::new(),
+        deferred_inventory_imports: 3,
+    };
+    assert_eq!(
+        bundle.resolve_asset("../SharedWillowInventory/SharedWillowInventory.swf"),
+        Some(&b"FWS_INV"[..])
+    );
+    assert_eq!(
+        bundle.resolve_asset("..\\SharedWillowInventory\\SharedWillowInventory.swf"),
+        Some(&b"FWS_INV"[..])
+    );
+    assert_eq!(
+        bundle.resolve_asset("SharedWillowInventory/SharedWillowInventory.swf"),
+        Some(&b"FWS_INV"[..])
+    );
+    assert_eq!(bundle.resolve_asset("..\\GFXFONTLIB.SWF"), Some(&b"FWS_FONT"[..]));
+    assert_eq!(bundle.resolve_asset("missing.swf"), None);
+}
+
 #[test]
 #[ignore = "needs installed Borderlands 2 packages (C:\\Program Files (x86)\\Steam\\steamapps\\common\\Borderlands 2 or OPENWILLOW_BL2)"]
 fn installed_bl2_convert_hud_bundle_converts_all_five_movies() {
@@ -885,4 +1072,186 @@ fn installed_bl2_convert_hud_bundle_converts_all_five_movies() {
     let aa_siren_r = &bundle.reports[4].report;
     assert_eq!(aa_siren_r.external_images.len(), 1);
     assert!(aa_siren_r.external_images[0].found);
+}
+
+#[test]
+#[ignore = "needs installed Borderlands 2 packages (OW_BL2_ROOT, OPENWILLOW_BL2, or C:\\Program Files (x86)\\Steam\\steamapps\\common\\Borderlands 2)"]
+fn convert_status_menu_bundle_real_install() {
+    let install_root = std::env::var_os("OW_BL2_ROOT")
+        .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+        });
+    let cooked = install::cooked_or_join(&install_root).expect("resolve CookedPCConsole");
+    assert!(
+        cooked.is_dir(),
+        "installed BL2 CookedPCConsole not found at {}",
+        cooked.display()
+    );
+
+    let bundle =
+        convert_status_menu_bundle(&cooked).expect("convert_status_menu_bundle must succeed on BL2");
+    assert_eq!(&bundle.status_menu_swf[0..3], b"FWS");
+    assert!(
+        bundle.deferred_inventory_imports > 0,
+        "expected SharedWillowInventory.swf to have deferred_inventory_imports > 0"
+    );
+
+    println!(
+        "StatusMenuSwfBundle: {} movies, {} virtual_assets entries, deferred_inventory_imports={}",
+        bundle.movies.len(),
+        bundle.virtual_assets.len(),
+        bundle.deferred_inventory_imports,
+    );
+
+    for (key, bytes) in &bundle.virtual_assets {
+        assert_eq!(&bytes[0..3], b"FWS", "{key} must be FWS");
+        let declared = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        assert_eq!(declared, bytes.len(), "{key} header length mismatch");
+        assert!(
+            !key.starts_with("../") && !key.starts_with("..\\"),
+            "virtual_assets key {key:?} must stay inside virtual root"
+        );
+        let (_v, body, hdr_end) = unpack_movie_body(bytes).unwrap();
+        let tags = read_tags(&body, hdr_end, body.len()).unwrap();
+        assert!(
+            tags.iter().all(|(c, _)| *c < 1000),
+            "{key} still contains Scaleform private tags"
+        );
+    }
+
+    for meta in &bundle.movies {
+        let r = &meta.report;
+        let found_imgs = r.external_images.iter().filter(|i| i.found).count();
+        let atlases = r.external_images.iter().filter(|i| i.is_atlas).count();
+        let total_glyphs: usize = r.fonts.iter().map(|f| f.glyph_count).sum();
+        let skipped_glyphs: usize = r.fonts.iter().map(|f| f.skipped_glyphs.len()).sum();
+        let swf_bytes = bundle
+            .virtual_assets
+            .get(&meta.virtual_path)
+            .unwrap_or_else(|| panic!("missing virtual_assets entry {}", meta.virtual_path));
+        let import_urls = list_swf_import_urls(swf_bytes).expect("list_swf_import_urls");
+        println!(
+            "{} ({} from {}): {} bytes, ver={}, ext_images={} (found={}, atlases={}), sub_images={}, fonts={} (glyphs={}, skipped={}), inlined_fonts={}, loc=(translated={}, untranslated={}, skipped={}), dropped={:?}, imports={:?}",
+            meta.virtual_path,
+            meta.export_path,
+            meta.source_package,
+            swf_bytes.len(),
+            r.swf_version,
+            r.external_images.len(),
+            found_imgs,
+            atlases,
+            r.sub_images,
+            r.fonts.len(),
+            total_glyphs,
+            skipped_glyphs,
+            r.inlined_fonts.len(),
+            r.localization.translated,
+            r.localization.untranslated,
+            r.localization.script_skipped,
+            r.dropped_scaleform_tags,
+            import_urls,
+        );
+
+        // Every ImportAssets / ImportAssets2 URL must have normalized forward slashes and resolve
+        // both via `bundle.resolve_asset` and relative to `meta.virtual_path`'s directory.
+        let base_dir: Vec<&str> = meta
+            .virtual_path
+            .rsplit_once('/')
+            .map(|(dir, _)| dir.split('/').collect())
+            .unwrap_or_default();
+        for url in &import_urls {
+            assert!(
+                !url.contains('\\'),
+                "unnormalized backslash in import URL {url:?} of {}",
+                meta.virtual_path
+            );
+            assert!(
+                bundle.resolve_asset(url).is_some(),
+                "import URL {url:?} from {} did not resolve via bundle.resolve_asset",
+                meta.virtual_path
+            );
+            let mut stack = base_dir.clone();
+            for seg in url.split('/') {
+                if seg.is_empty() || seg == "." {
+                    continue;
+                }
+                if seg == ".." {
+                    assert!(
+                        stack.pop().is_some(),
+                        "import URL {url:?} from {} escapes virtual root",
+                        meta.virtual_path
+                    );
+                } else {
+                    stack.push(seg);
+                }
+            }
+            let resolved = stack.join("/");
+            let matched = bundle
+                .virtual_assets
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(&resolved));
+            assert!(
+                matched,
+                "import URL {url:?} from {} resolved to {resolved:?}, which is missing from virtual_assets ({:?})",
+                meta.virtual_path,
+                bundle.virtual_assets.keys().collect::<Vec<_>>()
+            );
+            println!("  -> resolved import {url:?} => {resolved:?} (OK)");
+        }
+    }
+
+    // Verify SharedWillowInventory.swf's ImportAssets(2) tags sit immediately before End.
+    let inv_bytes = bundle
+        .virtual_assets
+        .get("SharedWillowInventory/SharedWillowInventory.swf")
+        .expect("SharedWillowInventory.swf present");
+    let (_v, inv_body, inv_hdr_end) = unpack_movie_body(inv_bytes).unwrap();
+    let inv_tags = read_tags(&inv_body, inv_hdr_end, inv_body.len()).unwrap();
+    assert_eq!(inv_tags.last().map(|(c, _)| *c), Some(TAG_END));
+    let before_end = &inv_tags[..inv_tags.len() - 1];
+    let trailing_imports = before_end
+        .iter()
+        .rev()
+        .take_while(|(c, _)| *c == TAG_IMPORT_ASSETS || *c == TAG_IMPORT_ASSETS2)
+        .count();
+    let total_imports = before_end
+        .iter()
+        .filter(|(c, _)| *c == TAG_IMPORT_ASSETS || *c == TAG_IMPORT_ASSETS2)
+        .count();
+    assert_eq!(trailing_imports, bundle.deferred_inventory_imports);
+    assert_eq!(total_imports, bundle.deferred_inventory_imports);
+
+    // Sanity-check observed BL2 StatusMenu + SharedWillowInventory counts:
+    assert_eq!(bundle.movies.len(), 5);
+    assert_eq!(bundle.virtual_assets.len(), 9);
+    assert_eq!(bundle.deferred_inventory_imports, 3);
+
+    let inv_r = &bundle.movies[3].report;
+    assert_eq!(inv_r.external_images.len(), 3);
+    assert!(inv_r.external_images.iter().all(|i| i.found));
+    assert_eq!(inv_r.sub_images, 26);
+    assert_eq!(inv_r.inlined_fonts.len(), 2);
+    assert_eq!(inv_r.localization.translated, 4);
+    assert_eq!(inv_r.localization.script_skipped, 0);
+
+    let status_r = &bundle.movies[4].report;
+    assert_eq!(status_r.external_images.len(), 54);
+    assert_eq!(status_r.external_images.iter().filter(|i| i.found).count(), 2);
+    assert!(
+        status_r
+            .external_images
+            .iter()
+            .filter(|i| !i.found)
+            .all(|i| i.export_name.contains("-nopack")),
+        "every unfound StatusMenu external image must be a runtime -nopack slot"
+    );
+    assert_eq!(status_r.sub_images, 48);
+    assert_eq!(status_r.fonts.len(), 1);
+    assert_eq!(status_r.fonts[0].glyph_count, 65);
+    assert_eq!(status_r.fonts[0].skipped_glyphs.len(), 0);
+    assert_eq!(status_r.inlined_fonts.len(), 2);
+    assert_eq!(status_r.localization.translated, 30);
+    assert_eq!(status_r.localization.script_skipped, 0);
 }
