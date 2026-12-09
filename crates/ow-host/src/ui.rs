@@ -43,7 +43,7 @@ use ruffle_core::external::{
 use ruffle_core::limits::ExecutionLimit;
 use ruffle_core::swf::read as swf_read;
 use ruffle_core::swf::write as swf_write;
-use ruffle_core::swf::{Compression, Header, TagCode};
+use ruffle_core::swf::{Compression, Header, Rectangle, TagCode, Twips};
 use ruffle_core::tag_utils::SwfMovieData;
 use ruffle_core::{FloatDuration, LoadBehavior, Player, PlayerBuilder, ViewportDimensions};
 use ruffle_render::backend::null::NullRenderer;
@@ -576,15 +576,29 @@ impl VirtualAssetTable {
     }
 }
 
+/// Deterministic FNV-1a 64-bit content hash for detecting identical staged virtual SWF assets.
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// Scoped RAII staging directory for [`NullNavigatorBackend::with_base_path`], deleted automatically
-/// when the last movie referencing it is unloaded or dropped.
+/// when the last movie referencing it is unloaded or dropped. Tracks already-written `(len, hash)`
+/// signatures so reopening movies or loading sibling SWFs that share libraries (`gfxfontlib.swf`,
+/// `SharedWillowComponents.swf`, `ConsoleComponents.swf`) performs zero redundant disk writes.
 #[derive(Debug)]
 struct VirtualAssetStage {
     root: PathBuf,
+    staged_files: Mutex<BTreeMap<String, (usize, u64)>>,
+    disk_writes: AtomicU64,
 }
 
 impl VirtualAssetStage {
-    fn materialize(table: &VirtualAssetTable, movie_virtual_rel: &str) -> Result<(Self, PathBuf), MovieError> {
+    fn create_empty() -> Result<Self, MovieError> {
         let pid = std::process::id();
         let mut root = None;
         for _ in 0..128 {
@@ -606,10 +620,41 @@ impl VirtualAssetStage {
         let root = root.ok_or_else(|| {
             MovieError::Backend("failed to allocate unique virtual UI staging dir".to_string())
         })?;
-        let stage = Self { root };
+        Ok(Self {
+            root,
+            staged_files: Mutex::new(BTreeMap::new()),
+            disk_writes: AtomicU64::new(0),
+        })
+    }
 
+    fn can_reuse_for(&self, table: &VirtualAssetTable) -> bool {
+        let Ok(staged) = self.staged_files.lock() else {
+            return false;
+        };
         for (rel_key, bytes) in table.entries().iter() {
-            let dest = stage.join_safe(rel_key)?;
+            if let Some(&(existing_len, existing_hash)) = staged.get(rel_key) {
+                if existing_len != bytes.len() || existing_hash != fnv1a_64(bytes) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn ensure_staged(
+        &self,
+        table: &VirtualAssetTable,
+        movie_virtual_rel: &str,
+    ) -> Result<PathBuf, MovieError> {
+        let mut staged = self.staged_files.lock().map_err(|_| {
+            MovieError::Backend("virtual UI staging map lock poisoned".to_string())
+        })?;
+        for (rel_key, bytes) in table.entries().iter() {
+            let sig = (bytes.len(), fnv1a_64(bytes));
+            let dest = self.join_safe(rel_key)?;
+            if staged.get(rel_key) == Some(&sig) && dest.is_file() {
+                continue;
+            }
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| {
                     MovieError::Backend(format!(
@@ -622,19 +667,25 @@ impl VirtualAssetStage {
                     "failed to stage virtual UI asset {rel_key}: {e}"
                 ))
             })?;
+            staged.insert(rel_key.clone(), sig);
+            self.disk_writes.fetch_add(1, Ordering::Relaxed);
         }
 
         // Ensure the movie's own directory exists inside the stage root so
         // `NullNavigatorBackend::with_base_path` resolves relative imports from it cleanly.
-        let movie_staged_path = stage.join_safe(movie_virtual_rel)?;
+        let movie_staged_path = self.join_safe(movie_virtual_rel)?;
         let movie_dir = movie_staged_path
             .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| stage.root.clone());
+            .unwrap_or_else(|| self.root.clone());
         std::fs::create_dir_all(&movie_dir).map_err(|e| {
             MovieError::Backend(format!("failed to create virtual UI movie dir: {e}"))
         })?;
-        Ok((stage, movie_dir))
+        Ok(movie_dir)
+    }
+
+    fn disk_writes(&self) -> u64 {
+        self.disk_writes.load(Ordering::Relaxed)
     }
 
     fn join_safe(&self, normalized_key: &str) -> Result<PathBuf, MovieError> {
@@ -700,6 +751,87 @@ pub struct NormalizedSwf {
     pub height_px: u32,
     /// Uncompressed `FWS` bytes (with the AVM1 host bridge injected for AVM1 movies).
     pub bytes: Vec<u8>,
+}
+
+/// Rewrites an SWF / Scaleform GFX payload's header `FrameSize` RECT to `0..width_px` x `0..height_px`
+/// (in twips: e.g. `1280x720` -> `0..25600` x `0..14400`, matching `tools/hud_harness_swf.py:157-169`)
+/// and returns uncompressed `FWS` bytes with all tags preserved verbatim.
+///
+/// Used so Borderlands 2's `StatusMenu.swf` (native `990x665` SWF RECT) runs directly on a native
+/// `1280x720` stage with `1:1` square pixels (`sx = 1.0, sy = 1.0`) and zero horizontal stretch.
+pub fn rewrite_swf_stage_rect(
+    raw: &[u8],
+    width_px: u32,
+    height_px: u32,
+) -> Result<Vec<u8>, MovieError> {
+    if width_px == 0 || height_px == 0 || width_px > 16384 || height_px > 16384 {
+        return Err(MovieError::InvalidArgument {
+            operation: "rewrite_swf_stage_rect",
+            reason: format!("target SWF stage {width_px}x{height_px} must be within 1..=16384"),
+        });
+    }
+    if raw.len() < 8 {
+        return Err(MovieError::Backend(format!(
+            "SWF/GFX payload too short ({} bytes, need at least 8)",
+            raw.len()
+        )));
+    }
+    let container = match &raw[0..3] {
+        b"FWS" => SwfContainerKind::Fws,
+        b"CWS" => SwfContainerKind::Cws,
+        b"GFX" => SwfContainerKind::Gfx,
+        b"CFX" => SwfContainerKind::Cfx,
+        other => {
+            return Err(MovieError::Backend(format!(
+                "unsupported SWF/GFX header signature {:02X} {:02X} {:02X}",
+                other[0], other[1], other[2]
+            )));
+        }
+    };
+    if raw[3] == 0 {
+        return Err(MovieError::Backend("invalid SWF/GFX version 0".to_string()));
+    }
+    let uncompressed_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    if uncompressed_len < 12 || uncompressed_len > MAX_UNCOMPRESSED_SWF_BYTES {
+        return Err(MovieError::Backend(format!(
+            "invalid SWF/GFX uncompressed length {uncompressed_len}"
+        )));
+    }
+    let is_compressed = matches!(container, SwfContainerKind::Cws | SwfContainerKind::Cfx);
+    if !is_compressed && raw.len() < uncompressed_len as usize {
+        return Err(MovieError::Backend(format!(
+            "truncated uncompressed SWF/GFX payload: have {} bytes, header claims {}",
+            raw.len(),
+            uncompressed_len
+        )));
+    }
+
+    let mut standard = raw.to_vec();
+    match container {
+        SwfContainerKind::Gfx => standard[0..3].copy_from_slice(b"FWS"),
+        SwfContainerKind::Cfx => standard[0..3].copy_from_slice(b"CWS"),
+        SwfContainerKind::Fws | SwfContainerKind::Cws => {}
+    }
+
+    let swf_buf = swf_read::decompress_swf(&standard[..]).map_err(|e| {
+        MovieError::Backend(format!("failed to decode SWF/GFX stream: {e}"))
+    })?;
+    let _ = validate_and_rewrite_tags(&swf_buf.data, None)?;
+
+    let mut header: Header = swf_buf.header.swf_header().clone();
+    header.compression = Compression::None;
+    header.stage_size = Rectangle {
+        x_min: Twips::ZERO,
+        x_max: Twips::from_pixels(f64::from(width_px)),
+        y_min: Twips::ZERO,
+        y_max: Twips::from_pixels(f64::from(height_px)),
+    };
+
+    let mut out = Vec::with_capacity(swf_buf.data.len() + 32);
+    swf_write::write_swf_raw_tags(&header, &swf_buf.data, &mut out).map_err(|e| {
+        MovieError::Backend(format!("failed to serialize stage-rewritten SWF: {e}"))
+    })?;
+    Ok(out)
 }
 
 /// Validates raw SWF / Scaleform GFX bytes and normalizes `GFX`/`CFX` headers in memory to standard
@@ -1991,10 +2123,19 @@ struct GpuTextureTarget {
     format: wgpu::TextureFormat,
     width: u32,
     height: u32,
+    generation: u64,
 }
 
 impl GpuTextureTarget {
     fn new(device: &wgpu::Device, size: (u32, u32)) -> Result<Self, MovieError> {
+        Self::with_generation(device, size, 1)
+    }
+
+    fn with_generation(
+        device: &wgpu::Device,
+        size: (u32, u32),
+        generation: u64,
+    ) -> Result<Self, MovieError> {
         let max_dim = device.limits().max_texture_dimension_2d;
         if size.0 == 0 || size.1 == 0 || size.0 > max_dim || size.1 > max_dim {
             return Err(MovieError::InvalidArgument {
@@ -2027,11 +2168,16 @@ impl GpuTextureTarget {
             format,
             width: size.0,
             height: size.1,
+            generation,
         })
     }
 
     fn texture(&self) -> wgpu::Texture {
         self.texture.clone()
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
     }
 }
 
@@ -2042,7 +2188,8 @@ impl RenderTarget for GpuTextureTarget {
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let w = width.clamp(1, max_dim);
         let h = height.clamp(1, max_dim);
-        if let Ok(rebuilt) = Self::new(device, (w, h)) {
+        let next_gen = self.generation.saturating_add(1);
+        if let Ok(rebuilt) = Self::with_generation(device, (w, h), next_gen) {
             *self = rebuilt;
         }
     }
@@ -2096,6 +2243,7 @@ struct LoadedMovie {
     frame_accumulator_secs: f64,
     frames_stepped: u64,
     viewport_size: (u32, u32),
+    stage_size: (u32, u32),
 }
 
 /// Embedded Ruffle 0.7.1 backend implementing [`ow_ui::movie::MoviePlayer`].
@@ -2109,6 +2257,7 @@ pub struct RuffleMoviePlayer {
     default_viewport: (u32, u32),
     default_scale_mode: UiScaleMode,
     virtual_assets: VirtualAssetTable,
+    shared_stage: Option<Arc<VirtualAssetStage>>,
     next_id: u64,
     movies: BTreeMap<MovieHandle, LoadedMovie>,
 }
@@ -2122,6 +2271,7 @@ impl RuffleMoviePlayer {
             default_viewport: DEFAULT_VIEWPORT_SIZE,
             default_scale_mode: UiScaleMode::ExactFit,
             virtual_assets: VirtualAssetTable::new(),
+            shared_stage: None,
             next_id: 1,
             movies: BTreeMap::new(),
         }
@@ -2140,6 +2290,7 @@ impl RuffleMoviePlayer {
             default_viewport: (width, height),
             default_scale_mode: UiScaleMode::ExactFit,
             virtual_assets: VirtualAssetTable::new(),
+            shared_stage: None,
             next_id: 1,
             movies: BTreeMap::new(),
         })
@@ -2174,6 +2325,7 @@ impl RuffleMoviePlayer {
             default_viewport: default_size,
             default_scale_mode: UiScaleMode::ExactFit,
             virtual_assets: VirtualAssetTable::new(),
+            shared_stage: None,
             next_id: 1,
             movies: BTreeMap::new(),
         })
@@ -2319,6 +2471,18 @@ impl RuffleMoviePlayer {
         self.movies.get(&movie).map(|m| m.frames_stepped)
     }
 
+    /// SWF header stage dimensions `(width_px, height_px)` of `movie`, or `None` if not loaded.
+    pub fn movie_stage_size(&self, movie: MovieHandle) -> Option<(u32, u32)> {
+        self.movies.get(&movie).map(|m| m.stage_size)
+    }
+
+    /// Total files written to the shared virtual asset staging directory (for cache-reuse diagnostics).
+    pub fn shared_stage_disk_writes(&self) -> u64 {
+        self.shared_stage
+            .as_ref()
+            .map_or(0, |s| s.disk_writes())
+    }
+
     /// Drains any queued ActionScript callbacks (`ExternalInterface`, `fscommand`, CLIK, sound) for
     /// `movie` without advancing its timeline.
     pub fn drain_callbacks(&mut self, movie: MovieHandle) -> Result<Vec<MovieCallback>, MovieError> {
@@ -2399,11 +2563,12 @@ impl RuffleMoviePlayer {
         Ok(())
     }
 
-    /// Renders `movie` into its offscreen `Rgba8Unorm` `wgpu::Texture` and returns a handle to that
-    /// texture ready to composite over the 3D scene via [`UiCompositor`].
-    ///
-    /// Fails cleanly on an unloaded handle or when the player was created in headless mode.
-    pub fn render_to_texture(&mut self, movie: MovieHandle) -> Result<wgpu::Texture, MovieError> {
+    /// Renders `movie` into its offscreen `Rgba8Unorm` `wgpu::Texture` and returns `(texture, generation)`
+    /// where `generation` increments only when the underlying `wgpu::Texture` is reallocated on resize.
+    pub fn render_to_texture_with_generation(
+        &mut self,
+        movie: MovieHandle,
+    ) -> Result<(wgpu::Texture, u64), MovieError> {
         let Some(entry) = self.movies.get(&movie) else {
             return Err(MovieError::InvalidMovie(movie));
         };
@@ -2422,7 +2587,15 @@ impl RuffleMoviePlayer {
         .ok_or_else(|| {
             MovieError::Backend("unexpected renderer backend inside wgpu movie".to_string())
         })?;
-        Ok(backend.target().texture())
+        Ok((backend.target().texture(), backend.target().generation()))
+    }
+
+    /// Renders `movie` into its offscreen `Rgba8Unorm` `wgpu::Texture` and returns a handle to that
+    /// texture ready to composite over the 3D scene via [`UiCompositor`].
+    ///
+    /// Fails cleanly on an unloaded handle or when the player was created in headless mode.
+    pub fn render_to_texture(&mut self, movie: MovieHandle) -> Result<wgpu::Texture, MovieError> {
+        self.render_to_texture_with_generation(movie).map(|(tex, _)| tex)
     }
 
     /// Returns a [`wgpu::TextureView`] of `movie`'s rendered offscreen texture (after rendering it).
@@ -2482,11 +2655,21 @@ impl RuffleMoviePlayer {
         let (stage, navigator) = if virtual_assets.is_empty() {
             (None, NullNavigatorBackend::new())
         } else {
-            let (staged, movie_dir) = VirtualAssetStage::materialize(&virtual_assets, &virtual_path)?;
+            let stage_arc = match self.shared_stage.as_ref() {
+                Some(existing) if existing.can_reuse_for(&virtual_assets) => Arc::clone(existing),
+                _ => {
+                    let fresh = Arc::new(VirtualAssetStage::create_empty()?);
+                    if self.shared_stage.is_none() {
+                        self.shared_stage = Some(Arc::clone(&fresh));
+                    }
+                    fresh
+                }
+            };
+            let movie_dir = stage_arc.ensure_staged(&virtual_assets, &virtual_path)?;
             let nav = NullNavigatorBackend::with_base_path(&movie_dir, &executor).map_err(|e| {
                 MovieError::Backend(format!("failed to initialize virtual navigator backend: {e}"))
             })?;
-            (Some(Arc::new(staged)), nav)
+            (Some(stage_arc), nav)
         };
 
         let url = format!("file:///{}", virtual_path.trim_start_matches('/'));
@@ -2580,6 +2763,7 @@ impl RuffleMoviePlayer {
                 frame_accumulator_secs: 0.0,
                 frames_stepped: 1,
                 viewport_size: (vp_w, vp_h),
+                stage_size: (normalized.width_px, normalized.height_px),
             },
         );
         Ok(handle)
@@ -2758,7 +2942,8 @@ const TILTED_COMPOSITOR_SHADER: &str = r#"
 struct TiltUniform {
     stage_size: vec2<f32>,
     origin: vec2<f32>,
-    sin_cos_focal: vec4<f32>,
+    // .x = sin(y_rot), .y = cos(y_rot), .z = focal_length, .w = right_fade_enabled (1.0 or 0.0)
+    sin_cos_focal_fade: vec4<f32>,
 };
 
 struct VertexOut {
@@ -2787,9 +2972,9 @@ fn vs_tilted(@builtin(vertex_index) idx: u32) -> VertexOut {
     let y = uv.y * stage_h;
     let dx = x - tilt.origin.x;
     let dy = y - tilt.origin.y;
-    let sin_a = tilt.sin_cos_focal.x;
-    let cos_a = tilt.sin_cos_focal.y;
-    let f = tilt.sin_cos_focal.z;
+    let sin_a = tilt.sin_cos_focal_fade.x;
+    let cos_a = tilt.sin_cos_focal_fade.y;
+    let f = tilt.sin_cos_focal_fade.z;
 
     let w_persp = max(0.05, 1.0 + (dx * sin_a) / f);
     let x_num = tilt.origin.x * w_persp + dx * cos_a;
@@ -2803,6 +2988,15 @@ fn vs_tilted(@builtin(vertex_index) idx: u32) -> VertexOut {
     return out;
 }
 
+fn right_edge_fade(uv_x: f32) -> f32 {
+    if (tilt.sin_cos_focal_fade.w < 0.5) {
+        return 1.0;
+    }
+    // Matches tools/hud_overlay/inventory.html:11-12 linear fade from 73% to 77% across the stage
+    // so 3rd-person Maya stands cleanly on the right in normal Inventory (disabled in Compare/Inspect).
+    return clamp((0.77 - uv_x) / (0.77 - 0.73), 0.0, 1.0);
+}
+
 fn srgb_channel_to_linear(c: f32) -> f32 {
     if (c <= 0.04045) {
         return c / 12.92;
@@ -2812,11 +3006,13 @@ fn srgb_channel_to_linear(c: f32) -> f32 {
 
 @fragment
 fn fs_srgb_target(in: VertexOut) -> @location(0) vec4<f32> {
-    return textureSample(ui_texture, ui_sampler, in.uv);
+    let fade = right_edge_fade(in.uv.x);
+    return textureSample(ui_texture, ui_sampler, in.uv) * fade;
 }
 
 @fragment
 fn fs_linear_target(in: VertexOut) -> @location(0) vec4<f32> {
+    let fade = right_edge_fade(in.uv.x);
     let tex = textureSample(ui_texture, ui_sampler, in.uv);
     let alpha = clamp(tex.a, 0.0, 1.0);
     if (alpha <= 0.0001) {
@@ -2825,7 +3021,7 @@ fn fs_linear_target(in: VertexOut) -> @location(0) vec4<f32> {
             srgb_channel_to_linear(max(tex.g, 0.0)),
             srgb_channel_to_linear(max(tex.b, 0.0)),
         );
-        return vec4<f32>(add_lin, 0.0);
+        return vec4<f32>(add_lin * fade, 0.0);
     }
     let base_srgb = min(max(tex.rgb, vec3<f32>(0.0)), vec3<f32>(alpha));
     let extra_srgb = max(tex.rgb - vec3<f32>(alpha), vec3<f32>(0.0));
@@ -2840,11 +3036,11 @@ fn fs_linear_target(in: VertexOut) -> @location(0) vec4<f32> {
         srgb_channel_to_linear(extra_srgb.g),
         srgb_channel_to_linear(extra_srgb.b),
     );
-    return vec4<f32>(lin_base + lin_extra, alpha);
+    return vec4<f32>((lin_base + lin_extra) * fade, alpha * fade);
 }
 "#;
 
-fn encode_tilt_uniform_bytes(tilt: Menu3dTilt) -> [u8; 32] {
+fn encode_tilt_uniform_bytes(tilt: Menu3dTilt, right_fade_enabled: bool) -> [u8; 32] {
     let rad = f64::from(tilt.y_rotation_deg).to_radians();
     let vals: [f32; 8] = [
         MENU_3D_STAGE_WIDTH,
@@ -2854,7 +3050,7 @@ fn encode_tilt_uniform_bytes(tilt: Menu3dTilt) -> [u8; 32] {
         sin_f64(rad) as f32,
         cos_f64(rad) as f32,
         tilt.focal_length,
-        0.0,
+        if right_fade_enabled { 1.0 } else { 0.0 },
     ];
     let mut out = [0u8; 32];
     for (i, v) in vals.iter().enumerate() {
@@ -2938,6 +3134,8 @@ pub struct UiCompositor {
     bind_group_layout: wgpu::BindGroupLayout,
     tilted_pipeline: wgpu::RenderPipeline,
     tilted_bind_group_layout: wgpu::BindGroupLayout,
+    tilt_uniform: wgpu::Buffer,
+    last_tilt_bytes: Option<[u8; 32]>,
     sampler: wgpu::Sampler,
     target_format: wgpu::TextureFormat,
 }
@@ -3035,7 +3233,7 @@ impl UiCompositor {
                     },
                     wgpu::BindGroupLayoutEntry {
                         binding: 2,
-                        visibility: wgpu::ShaderStages::VERTEX,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
@@ -3080,6 +3278,21 @@ impl UiCompositor {
             multiview_mask: None,
             cache: None,
         });
+        let initial_tilt = encode_tilt_uniform_bytes(Menu3dTilt::identity(), false);
+        let tilt_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ow-host ui menu3d tilt uniform"),
+            size: initial_tilt.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        {
+            let mut mapped = tilt_uniform
+                .slice(..)
+                .get_mapped_range_mut()
+                .expect("mapped_at_creation tilt uniform buffer must be writable");
+            mapped.copy_from_slice(&initial_tilt);
+        }
+        tilt_uniform.unmap();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ow-host ui compositor sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -3095,6 +3308,8 @@ impl UiCompositor {
             bind_group_layout,
             tilted_pipeline,
             tilted_bind_group_layout,
+            tilt_uniform,
+            last_tilt_bytes: Some(initial_tilt),
             sampler,
             target_format,
         }
@@ -3164,16 +3379,121 @@ impl UiCompositor {
         self.encode_bind_group(encoder, target, &bind_group);
     }
 
-    /// Creates a reusable bind group for one tilted movie layer with its [`Menu3dTilt`] uniform.
-    fn create_tilted_bind_group(
+    /// Creates a reusable bind group for one tilted movie layer bound to this compositor's
+    /// persistent `tilt_uniform` buffer (zero per-frame GPU buffer allocation).
+    pub fn create_tilted_bind_group(
+        &self,
+        device: &wgpu::Device,
+        movie_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ow-host ui movie tilted bind group (persistent)"),
+            layout: &self.tilted_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(movie_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.tilt_uniform.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    /// Updates the persistent `tilt_uniform` buffer via `queue.write_buffer` ONLY when `tilt` or
+    /// `right_fade_enabled` changed since the previous upload. Returns `true` if a GPU upload ran.
+    pub fn update_tilt_uniform(
+        &mut self,
+        queue: &wgpu::Queue,
+        tilt: Menu3dTilt,
+        right_fade_enabled: bool,
+    ) -> bool {
+        let bytes = encode_tilt_uniform_bytes(tilt, right_fade_enabled);
+        if self.last_tilt_bytes == Some(bytes) {
+            return false;
+        }
+        queue.write_buffer(&self.tilt_uniform, 0, &bytes);
+        self.last_tilt_bytes = Some(bytes);
+        true
+    }
+
+    /// Composites pre-built cached bind groups (`(bind_group, is_tilted)`) over `target` in one
+    /// render pass with zero GPU buffer or bind-group allocations.
+    pub fn encode_cached_layers(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        layers: &[(&wgpu::BindGroup, bool)],
+    ) {
+        if layers.is_empty() {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ow-host ui composite cached layers"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        for &(group, is_tilted) in layers {
+            if is_tilted {
+                pass.set_pipeline(&self.tilted_pipeline);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..6, 0..1);
+            } else {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+    }
+
+    /// Composites `movie_view` over `target` with `tilt` and optional right-edge fade mask
+    /// (`x = 0.73..0.77`), reusing the persistent `tilt_uniform` buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_tilt_and_fade(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        movie_view: &wgpu::TextureView,
+        tilt: Menu3dTilt,
+        right_fade_enabled: bool,
+    ) {
+        if !tilt.is_active() && !right_fade_enabled {
+            self.encode(device, encoder, target, movie_view);
+            return;
+        }
+        let _ = self.update_tilt_uniform(queue, tilt, right_fade_enabled);
+        let group = self.create_tilted_bind_group(device, movie_view);
+        self.encode_cached_layers(encoder, target, &[(&group, true)]);
+    }
+
+    /// Creates a one-off bind group for one tilted movie layer with its [`Menu3dTilt`] uniform
+    /// (used by legacy `&self` convenience helpers when no `&wgpu::Queue` is passed).
+    fn create_ephemeral_tilted_bind_group(
         &self,
         device: &wgpu::Device,
         movie_view: &wgpu::TextureView,
         tilt: Menu3dTilt,
+        right_fade_enabled: bool,
     ) -> wgpu::BindGroup {
-        let bytes = encode_tilt_uniform_bytes(tilt);
+        let bytes = encode_tilt_uniform_bytes(tilt, right_fade_enabled);
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ow-host ui menu3d tilt uniform"),
+            label: Some("ow-host ui menu3d tilt uniform (ephemeral)"),
             size: bytes.len() as u64,
             usage: wgpu::BufferUsages::UNIFORM,
             mapped_at_creation: true,
@@ -3220,23 +3540,8 @@ impl UiCompositor {
             self.encode(device, encoder, target, movie_view);
             return;
         }
-        let bind_group = self.create_tilted_bind_group(device, movie_view, tilt);
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("ow-host ui composite tilted"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        pass.set_pipeline(&self.tilted_pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..6, 0..1);
+        let bind_group = self.create_ephemeral_tilted_bind_group(device, movie_view, tilt, false);
+        self.encode_cached_layers(encoder, target, &[(&bind_group, true)]);
     }
 
     /// Composites several active movie layers over `target` in slice order (back to front) inside one
@@ -3254,34 +3559,18 @@ impl UiCompositor {
         let prepared: Vec<(bool, wgpu::BindGroup)> = layers
             .iter()
             .map(|(view, tilt)| match tilt.filter(Menu3dTilt::is_active) {
-                Some(active_tilt) => (true, self.create_tilted_bind_group(device, view, active_tilt)),
+                Some(active_tilt) => (
+                    true,
+                    self.create_ephemeral_tilted_bind_group(device, view, active_tilt, false),
+                ),
                 None => (false, self.create_bind_group(device, view)),
             })
             .collect();
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("ow-host ui composite tilted layers"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            ..Default::default()
-        });
-        for (is_tilted, group) in &prepared {
-            if *is_tilted {
-                pass.set_pipeline(&self.tilted_pipeline);
-                pass.set_bind_group(0, group, &[]);
-                pass.draw(0..6, 0..1);
-            } else {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, group, &[]);
-                pass.draw(0..3, 0..1);
-            }
-        }
+        let refs: Vec<(&wgpu::BindGroup, bool)> = prepared
+            .iter()
+            .map(|(is_tilted, group)| (group, *is_tilted))
+            .collect();
+        self.encode_cached_layers(encoder, target, &refs);
     }
 
     /// Composites several active movie layers over `target` in slice order (back to front) inside one
@@ -3323,3 +3612,261 @@ impl UiCompositor {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod stage_layout_tests {
+    use super::*;
+    use ruffle_core::swf::{self, FileAttributes, Fixed8, Tag};
+
+    fn build_swf_with_stage(width_px: f64, height_px: f64) -> Vec<u8> {
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(width_px),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(height_px),
+            },
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 1,
+        };
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::ShowFrame,
+        ];
+        let mut out = Vec::new();
+        swf::write_swf(&header, &tags, &mut out).expect("synthetic SWF must serialize");
+        out
+    }
+
+    #[test]
+    fn rewrite_swf_stage_rect_produces_exact_1280x720_twips_header() {
+        // Synthetic 990x665 Scaleform GFX payload (matching BL2 StatusMenu.swf original header).
+        let mut gfx = build_swf_with_stage(990.0, 665.0);
+        gfx[0..3].copy_from_slice(b"GFX");
+
+        let rewritten = rewrite_swf_stage_rect(&gfx, 1280, 720)
+            .expect("rewrite_swf_stage_rect must succeed on valid GFX");
+        assert_eq!(&rewritten[0..3], b"FWS");
+
+        let decoded = swf_read::decompress_swf(&rewritten[..]).expect("rewritten SWF must decode");
+        let rect = decoded.header.stage_size();
+        assert_eq!(rect.x_min.get(), 0);
+        assert_eq!(rect.x_max.get(), 25_600);
+        assert_eq!(rect.y_min.get(), 0);
+        assert_eq!(rect.y_max.get(), 14_400);
+
+        let normalized = normalize_swf_bytes(&rewritten).expect("normalized rewritten SWF");
+        assert_eq!(normalized.width_px, 1280);
+        assert_eq!(normalized.height_px, 720);
+
+        assert!(rewrite_swf_stage_rect(&gfx, 0, 720).is_err());
+        assert!(rewrite_swf_stage_rect(&gfx, 1280, 0).is_err());
+        assert!(rewrite_swf_stage_rect(b"BAD", 1280, 720).is_err());
+    }
+
+    #[test]
+    fn shared_virtual_asset_stage_skips_redundant_disk_writes_on_reload() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let swf = build_swf_with_stage(1280.0, 720.0);
+        let shared_lib = build_swf_with_stage(100.0, 100.0);
+        let mut assets = BTreeMap::new();
+        assets.insert("gfxfontlib.swf".to_string(), shared_lib.clone());
+        assets.insert(
+            "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+            shared_lib,
+        );
+
+        let h1 = player
+            .load_with_virtual_assets(
+                &MovieDescriptor::new("UI_HUD/HUD.swf", swf.clone()),
+                assets.clone(),
+            )
+            .expect("first movie load");
+        assert_eq!(player.shared_stage_disk_writes(), 2);
+        assert_eq!(player.movie_stage_size(h1), Some((1280, 720)));
+
+        // Second movie sharing identical virtual libraries must perform 0 redundant disk writes.
+        let _h2 = player
+            .load_with_virtual_assets(
+                &MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf),
+                assets,
+            )
+            .expect("second movie load");
+        assert_eq!(
+            player.shared_stage_disk_writes(),
+            2,
+            "unchanged virtual assets must not be re-written to temp disk"
+        );
+    }
+
+    #[test]
+    fn ui_compositor_tilted_bind_group_and_right_fade_uniform_render_cleanly() {
+        let tilt = Menu3dTilt::from_movie_pose(11.0, 640.0, 360.0);
+        let bytes_off = encode_tilt_uniform_bytes(tilt, false);
+        let bytes_on = encode_tilt_uniform_bytes(tilt, true);
+        assert_eq!(f32::from_le_bytes(bytes_off[28..32].try_into().unwrap()), 0.0);
+        assert_eq!(f32::from_le_bytes(bytes_on[28..32].try_into().unwrap()), 1.0);
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            crate::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("ui compositor tilt fade test"),
+                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                ..Default::default()
+            }))
+        else {
+            return;
+        };
+
+        let mut compositor = UiCompositor::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        assert!(
+            compositor.update_tilt_uniform(&queue, tilt, true),
+            "first non-identity tilt upload must write buffer"
+        );
+        assert!(
+            !compositor.update_tilt_uniform(&queue, tilt, true),
+            "identical tilt+fade upload must be skipped cleanly"
+        );
+        assert!(
+            compositor.update_tilt_uniform(&queue, tilt, false),
+            "toggling right_fade must update uniform buffer"
+        );
+
+        let (w, h) = (128u32, 64u32);
+        let src_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("solid white ui source"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let white = vec![255u8; (w * h * 4) as usize];
+        queue.write_texture(
+            src_tex.as_image_copy(),
+            &white,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let tilted_bg = compositor.create_tilted_bind_group(&device, &src_view);
+
+        let render_and_sample = |compositor: &mut UiCompositor, fade_on: bool| -> (u8, u8) {
+            let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ui fade target"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let dst_view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ui fade pass"),
+            });
+            {
+                let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear black"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &dst_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+            let _ = compositor.update_tilt_uniform(&queue, Menu3dTilt::identity(), fade_on);
+            compositor.encode_cached_layers(&mut encoder, &dst_view, &[(&tilted_bg, true)]);
+
+            let bpr = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+                * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ui fade readback"),
+                size: u64::from(bpr) * u64::from(h),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                dst_tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bpr),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([encoder.finish()]);
+            let slice = staging.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let data = slice.get_mapped_range().unwrap();
+            let row = (h as usize / 2) * bpr as usize;
+            let left_r = data[row + (w as usize / 2) * 4]; // uv.x = 0.50 (left of 0.73)
+            let right_r = data[row + (w as usize * 85 / 100) * 4]; // uv.x = 0.85 (right of 0.77)
+            drop(data);
+            staging.unmap();
+            (left_r, right_r)
+        };
+
+        let (left_faded, right_faded) = render_and_sample(&mut compositor, true);
+        assert!(left_faded > 240, "left of 0.73 must remain opaque white, got {left_faded}");
+        assert!(right_faded < 5, "right of 0.77 must fade to black/transparent, got {right_faded}");
+
+        let (left_full, right_full) = render_and_sample(&mut compositor, false);
+        assert!(left_full > 240, "fade disabled left must stay white, got {left_full}");
+        assert!(right_full > 240, "fade disabled right (Compare/Inspect) must stay white, got {right_full}");
+    }
+}

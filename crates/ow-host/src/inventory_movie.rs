@@ -39,11 +39,14 @@ pub const STATUS_MENU_STAGE_WIDTH: f64 = 1280.0;
 /// Reference stage height in pixels (`UI_StatusMenu.StatusMenu` composited `UiCompositor` space).
 pub const STATUS_MENU_STAGE_HEIGHT: f64 = 720.0;
 
-/// Native SWF header stage width of BL2's `UI_StatusMenu.StatusMenu` (`19800` twips = `990.0` px),
-/// stretched to `1280x720` by Ruffle's `UiScaleMode::ExactFit` before [`Menu3dTilt`] compositing.
+/// Original un-rewritten SWF header stage width of BL2's `UI_StatusMenu.StatusMenu`
+/// (`19800` twips = `990.0` px). Before loading into `RuffleMoviePlayer`, `ui::rewrite_swf_stage_rect`
+/// rewrites the header RECT to `1280x720` (`0..25600, 0..14400` twips) so `_root` runs at `1:1`
+/// square pixels matching `tools/hud_harness_swf.py:157-169`.
 pub const STATUS_MENU_SWF_STAGE_WIDTH: f64 = 990.0;
 
-/// Native SWF header stage height of BL2's `UI_StatusMenu.StatusMenu` (`13300` twips = `665.0` px).
+/// Original un-rewritten SWF header stage height of BL2's `UI_StatusMenu.StatusMenu`
+/// (`13300` twips = `665.0` px).
 pub const STATUS_MENU_SWF_STAGE_HEIGHT: f64 = 665.0;
 
 /// Opacity (`_alpha`) applied to `ring` so the live 3D Sanctuary scene stays subtly visible behind
@@ -70,7 +73,7 @@ const HINT_LIFT: f64 = 2.0;
 const HINT_SHIFT_X: f64 = -10.0;
 /// Maximum unturned movie-space `y_max` for `tooltips` so the hint text sits cleanly below
 /// `AMMO` and `currencyPanel` while staying completely inside `720p` under the 11-degree ECHO tilt (UNVERIFIED).
-const HINT_MAX_MOVIE_BOTTOM: f64 = 690.0;
+const HINT_MAX_MOVIE_BOTTOM: f64 = 700.0;
 const PLATE_LIFT: f64 = 3.0;
 const STORAGE_PLATE_SIZE: u32 = 24;
 
@@ -88,14 +91,14 @@ const FOCUS_EQUIPPED_SCALE: f64 = 0.645;
 const FOCUS_EQUIPPED_CENTRE_X: f64 = 387.0;
 const FOCUS_EQUIPPED_CENTRE_Y: f64 = 346.0;
 
-const COMPARE_BACKPACK_SCALE: f64 = 0.73;
+const COMPARE_BACKPACK_SCALE: f64 = 0.72;
 const COMPARE_BACKPACK_SCALE_Y: f64 = 0.79;
-const COMPARE_BACKPACK_LEFT: f64 = 781.0;
+const COMPARE_BACKPACK_LEFT: f64 = 844.0;
 const COMPARE_BACKPACK_TOP: f64 = 122.0;
 
-const COMPARE_EQUIPPED_SCALE: f64 = 0.83;
-const COMPARE_EQUIPPED_SCALE_Y: f64 = 0.95;
-const COMPARE_EQUIPPED_CENTRE_X: f64 = 542.0;
+const COMPARE_EQUIPPED_SCALE: f64 = 0.62;
+const COMPARE_EQUIPPED_SCALE_Y: f64 = 0.88;
+const COMPARE_EQUIPPED_CENTRE_X: f64 = 472.0;
 const COMPARE_EQUIPPED_CELL1_TOP: f64 = 158.0;
 const COMPARE_BAD_CELL_HEIGHT_RATIO: f64 = 59.0 / 47.0;
 
@@ -179,7 +182,8 @@ pub enum StatusMenuPresentation {
 // ------------------------------------------------------------------------------------------------ visual layout export
 
 /// Screen-space (`1280x720`) cell bounds and item metadata exported by [`Bl2InventoryDriver::visual_layout`]
-/// so downstream compositors (Lane VP-INV2) can render 3D weapon thumbnails and gear icons onto every cell.
+/// so downstream compositors (Lane VP-INV2) and mouse hit-testing can render thumbnails and handle clicks.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct CellVisualSlot {
     /// Projected `1280x720` screen-space AABB `[x0, y0, x1, y1]` of `cell.hitTestClip`.
@@ -198,9 +202,19 @@ pub struct CellVisualSlot {
     pub selected: bool,
     /// Whether this cell is empty.
     pub empty: bool,
+    /// Whether this equipped weapon slot is padlocked (`slot >= slots_unlocked`).
+    pub locked: bool,
+    /// Projected `1280x720` screen-space hitbox of `{cell}.favorite` when occupied.
+    pub favorite_rect: Option<[f32; 4]>,
+    /// Projected `1280x720` screen-space hitbox of `{cell}.trash` when occupied.
+    pub trash_rect: Option<[f32; 4]>,
 }
 
+/// Alias matching interactive hitbox consumers expecting `InventoryCellRect`.
+pub type InventoryCellRect = CellVisualSlot;
+
 /// Complete `1280x720` projected visual layout of the active native `UI_StatusMenu.StatusMenu` frame.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct InventoryVisualLayout {
     /// Exact stage-space 3D ECHO perspective tilt applied when compositing `StatusMenu.swf`.
@@ -214,6 +228,18 @@ pub struct InventoryVisualLayout {
     /// Projected `1280x720` rects of visible `mainCard.bkgd` and `compareCard.bkgd` so thumbnails
     /// underneath cards are occluded cleanly (`tools/hud_overlay/inventory.js` `applyCardOcclusion`).
     pub card_occluders: Vec<[f32; 4]>,
+    /// Projected `1280x720` hitbox of `inventory.storagePanel.moreUp` when scrollable upward.
+    pub scroll_up_rect: Option<[f32; 4]>,
+    /// Projected `1280x720` hitbox of `inventory.storagePanel.moreDown` when scrollable downward.
+    pub scroll_down_rect: Option<[f32; 4]>,
+    /// Projected `1280x720` hitbox of `inventory.storagePanel.pcSortButton`.
+    pub sort_button_rect: Option<[f32; 4]>,
+    /// Projected `1280x720` hitbox of `header.pcCloseButton`.
+    pub close_button_rect: Option<[f32; 4]>,
+    /// Projected `1280x720` hitboxes of `header.nav1..nav5` (Missions, Map, Inventory, Skills, Challenges).
+    pub nav_tab_rects: [Option<[f32; 4]>; 5],
+    /// True when Compare/Transfer or Inspect mode is active (disables the `0.73..0.77` right-edge fade mask).
+    pub is_compare_or_inspect: bool,
 }
 
 impl Default for InventoryVisualLayout {
@@ -224,8 +250,24 @@ impl Default for InventoryVisualLayout {
             backpack_cells: Vec::new(),
             backpack_clip_rect: None,
             card_occluders: Vec::new(),
+            scroll_up_rect: None,
+            scroll_down_rect: None,
+            sort_button_rect: None,
+            close_button_rect: None,
+            nav_tab_rects: [None; 5],
+            is_compare_or_inspect: false,
         }
     }
+}
+
+/// Optional Wave-2 item-card presentation fields (element icon + pre-formatted Flash HTML fun-stats
+/// markup) accepted by [`Bl2InventoryDriver::populate_item_card`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CardPresentationExtras<'a> {
+    /// Element icon name (`"fire"`, `"shock"`, `"corrosive"`, `"slag"`, `"explosive"`, or `None` / `"none"`).
+    pub element: Option<&'a str>,
+    /// Pre-formatted Flash `TextField.htmlText` passed directly to `SetFunStats` when `Some` and non-empty.
+    pub fun_stats_markup: Option<&'a str>,
 }
 
 // ------------------------------------------------------------------------------------------------ pure helpers
@@ -381,23 +423,56 @@ fn is_compare_mode(view: &InventoryOverlayView) -> bool {
     view.compare_active || view.pending_swap_label.is_some()
 }
 
+fn is_backpack_origin_transfer(view: &InventoryOverlayView) -> bool {
+    view.pending_swap_label.is_some() && view.focus == InventoryPanelFocus::Equipped
+}
+
+fn is_equipped_origin_transfer(view: &InventoryOverlayView) -> bool {
+    view.pending_swap_label.is_some() && view.focus == InventoryPanelFocus::Backpack
+}
+
 fn is_backpack_focused(view: &InventoryOverlayView) -> bool {
     view.focus == InventoryPanelFocus::Backpack && !is_compare_mode(view)
 }
 
-/// Converts raw `_root` SWF movie bounds from BL2 `StatusMenu.swf`'s native `990x665` stage
-/// (stretched onto `1280x720` by Ruffle's `UiScaleMode::ExactFit`) into the exact `1280x720`
-/// tilted screen AABB matching `UiCompositor`'s `vs_tilted` (`UNVERIFIED` host approximation).
+fn selected_empty_backpack_index(view: &InventoryOverlayView) -> Option<usize> {
+    if view.focus != InventoryPanelFocus::Backpack || is_compare_mode(view) {
+        return None;
+    }
+    if view.backpack_cursor >= view.backpack_rows.len() {
+        Some(view.backpack_cursor - view.backpack_rows.len())
+    } else {
+        None
+    }
+}
+
+fn list_peek_height(view: &InventoryOverlayView) -> f64 {
+    if selected_empty_backpack_index(view).is_some() {
+        if is_backpack_focused(view) { 42.0 } else { 24.0 }
+    } else {
+        PEEK_HEIGHT
+    }
+}
+
+fn infer_card_element(item: &InventoryItemCardView) -> &'static str {
+    for stat in &item.stats {
+        match stat.icon.as_str() {
+            "elementFire" => return "fire",
+            "elementShock" => return "shock",
+            "elementCorrosive" => return "corrosive",
+            "elementSlag" => return "slag",
+            "elementExplosive" => return "explosive",
+            _ => {}
+        }
+    }
+    "none"
+}
+
+/// Projects `_root` SWF movie bounds from the `1280x720` stage-rewritten `StatusMenu.swf`
+/// (`sx = 1.0, sy = 1.0`, zero aspect distortion) into tilted `1280x720` screen AABB coordinates
+/// matching `UiCompositor`'s `vs_tilted` (`UNVERIFIED` host approximation).
 pub fn project_status_menu_bounds(tilt: Menu3dTilt, bounds: ClipBounds) -> [f32; 4] {
-    let sx = STATUS_MENU_STAGE_WIDTH / STATUS_MENU_SWF_STAGE_WIDTH;
-    let sy = STATUS_MENU_STAGE_HEIGHT / STATUS_MENU_SWF_STAGE_HEIGHT;
-    let stage_bounds = ClipBounds {
-        x_min: bounds.x_min * sx,
-        y_min: bounds.y_min * sy,
-        x_max: bounds.x_max * sx,
-        y_max: bounds.y_max * sy,
-    };
-    tilt.project_rect_f32(stage_bounds)
+    tilt.project_rect_f32(bounds)
 }
 
 /// Projects an `ItemCard.bkgd` rect to its opaque screen-space occluder AABB in `1280x720` stage
@@ -469,8 +544,9 @@ const fn card_fit_target(visible: f64, left: f64, top: f64, height_scale: f64) -
 }
 
 const CARD_FIT_SINGLE: CardFitTarget = card_fit_target(309.0, 214.0, 86.0, 1.06);
-const CARD_FIT_LEFT: CardFitTarget = card_fit_target(276.0, 211.0, 90.0, 1.0);
-const CARD_FIT_RIGHT: CardFitTarget = card_fit_target(253.0, 600.0, 105.0, 1.06);
+const CARD_FIT_LEFT: CardFitTarget = card_fit_target(266.0, 108.0, 88.0, 1.04);
+const CARD_FIT_LEFT_FROM_EQUIPPED: CardFitTarget = card_fit_target(266.0, 108.0, 78.0, 1.05);
+const CARD_FIT_RIGHT: CardFitTarget = card_fit_target(258.0, 574.0, 96.0, 1.05);
 
 const FOCUS_CHROME_TARGETS: [(&str, ChromeTarget); 2] = [
     (
@@ -500,7 +576,9 @@ enum BackpackEntry<'a> {
         row_index: usize,
         item: &'a InventoryItemCardView,
     },
-    Empty,
+    Empty {
+        empty_index: usize,
+    },
 }
 
 struct RenderedListHeader {
@@ -516,11 +594,22 @@ struct RenderedBackpackCell<'a> {
     selected: bool,
 }
 
+#[derive(Debug, Clone)]
+struct ActiveRowSlot {
+    path: String,
+    y: f64,
+    item_id: Option<u64>,
+    empty_index: Option<usize>,
+    selected: bool,
+    has_green_frame: bool,
+}
+
 // ------------------------------------------------------------------------------------------------ diff cache
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AppliedSlotKey {
     occupied: bool,
+    locked: bool,
     color_hex: u32,
     mark_code: i32,
     selected: bool,
@@ -528,16 +617,22 @@ struct AppliedSlotKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct AppliedBackpackKey {
+struct AppliedBackpackWindowKey {
     rows: Vec<(u64, u32, i32, Option<String>)>,
     focus: InventoryPanelFocus,
     compare_mode: bool,
-    pending_swap: bool,
+    backpack_origin_transfer: bool,
     sort_mode: InventorySortMode,
-    backpack_cursor: usize,
-    backpack_scroll: usize,
+    first_entry: usize,
     backpack_capacity: usize,
+    peek_height_tenths: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedBackpackKey {
+    window: AppliedBackpackWindowKey,
     selected_id: Option<u64>,
+    selected_empty_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -598,6 +693,15 @@ pub struct Bl2InventoryDriver {
     inv_keys: BTreeSet<String>,
     last: AppliedInventoryCache,
     compare_layout_active: bool,
+    compare_started_from_left: bool,
+    slots_unlocked: usize,
+    inspect_mode: bool,
+    settle_frames_remaining: u8,
+    reassert_frames_remaining: u8,
+    hovered_cell_path: Option<String>,
+    hovered_nav_tab: Option<usize>,
+    more_up_visible: bool,
+    more_down_visible: bool,
     equipped_home: Option<ClipHome>,
     focus_chrome_homes: BTreeMap<String, ClipHome>,
     compare_gear_cell_home: BTreeMap<usize, GearCellHome>,
@@ -611,12 +715,18 @@ pub struct Bl2InventoryDriver {
     list_header_names: Vec<String>,
     row_generation: u32,
     active_row_names: Vec<String>,
+    active_visible_rows: Vec<ActiveRowSlot>,
     active_backpack_cell_paths: Vec<String>,
+    last_local_panel_bounds: Option<ClipBounds>,
+    last_row_width: f64,
+    last_row_pitch: f64,
+    last_panel_pose: Option<PanelPose>,
     last_backpack_list_top: f64,
     last_backpack_clip_span: f64,
     list_overhang: f64,
     visual_layout: InventoryVisualLayout,
     avm_calls_total: u64,
+    ow_row_rebuilds_total: u64,
 }
 
 impl Bl2InventoryDriver {
@@ -644,6 +754,15 @@ impl Bl2InventoryDriver {
             inv_keys: BTreeSet::new(),
             last: AppliedInventoryCache::default(),
             compare_layout_active: false,
+            compare_started_from_left: false,
+            slots_unlocked: 4,
+            inspect_mode: false,
+            settle_frames_remaining: 0,
+            reassert_frames_remaining: 0,
+            hovered_cell_path: None,
+            hovered_nav_tab: None,
+            more_up_visible: false,
+            more_down_visible: false,
             equipped_home: None,
             focus_chrome_homes: BTreeMap::new(),
             compare_gear_cell_home: BTreeMap::new(),
@@ -657,12 +776,18 @@ impl Bl2InventoryDriver {
             list_header_names: Vec::new(),
             row_generation: 0,
             active_row_names: Vec::new(),
+            active_visible_rows: Vec::new(),
             active_backpack_cell_paths: Vec::new(),
+            last_local_panel_bounds: None,
+            last_row_width: 0.0,
+            last_row_pitch: ROW_PITCH,
+            last_panel_pose: None,
             last_backpack_list_top: LIST_TOP,
             last_backpack_clip_span: VISIBLE_ROWS * ROW_PITCH + PEEK_HEIGHT,
             list_overhang: 0.0,
             visual_layout: InventoryVisualLayout::default(),
             avm_calls_total: 0,
+            ow_row_rebuilds_total: 0,
         }
     }
 
@@ -698,6 +823,104 @@ impl Bl2InventoryDriver {
         self.avm_calls_total
     }
 
+    /// Cumulative count of full `owRows` MovieClip tear-down/re-attach rebuilds (for in-place cursor tests).
+    pub fn ow_row_rebuilds_total(&self) -> u64 {
+        self.ow_row_rebuilds_total
+    }
+
+    /// True while the movie is still booting or settling internal Flash tweens (`1..=2` frames after a
+    /// state change). Once `false`, `WindowedUiLayer` reuses the cached GPU texture indefinitely on idle frames.
+    pub fn needs_settle_frames(&self) -> bool {
+        !self.booted || self.settle_frames_remaining > 0
+    }
+
+    /// True when Compare/Transfer or Inspect mode is currently active (used to disable the `0.73..0.77`
+    /// right-edge fade mask in `UiCompositor`).
+    pub fn is_compare_or_inspect(&self) -> bool {
+        self.visual_layout.is_compare_or_inspect
+    }
+
+    /// Configures how many equipped weapon slots (`1..=4`) are unlocked; locked slots show BL2's padlock frame.
+    pub fn set_slots_unlocked(&mut self, count: usize) {
+        let clamped = count.clamp(1, 4);
+        if self.slots_unlocked != clamped {
+            self.slots_unlocked = clamped;
+            self.last.slots = None;
+        }
+    }
+
+    /// Current unlocked equipped weapon slot count (`1..=4`).
+    pub fn slots_unlocked(&self) -> usize {
+        self.slots_unlocked
+    }
+
+    /// Updates Inspect-mode flag (disables the `0.73..0.77` right-edge fade mask when active).
+    pub fn set_inspect_mode(&mut self, inspect: bool) {
+        if self.inspect_mode != inspect {
+            self.inspect_mode = inspect;
+            self.visual_layout.is_compare_or_inspect =
+                inspect || self.last.compare_mode.unwrap_or(false);
+        }
+    }
+
+    /// Returns the AVM1 clip path for equipped cell `slot` (`0..8` -> `inventory.equippedPanel.cell1..8`).
+    pub fn equipped_cell_path(slot: usize) -> Option<String> {
+        (slot < 8).then(|| format!("inventory.equippedPanel.cell{}", slot + 1))
+    }
+
+    /// Returns the live AVM1 clip path for visible backpack cell `visible_index`.
+    pub fn backpack_cell_path(&self, visible_index: usize) -> Option<&str> {
+        self.active_backpack_cell_paths.get(visible_index).map(String::as_str)
+    }
+
+    /// Drives Flash `onRollOver` / `onRollOut` hover transitions on equipped or backpack cells so
+    /// Favorite / Trash hover icons reveal cleanly (`tools/hud_overlay/inventory.js:750-758`).
+    pub fn set_hovered_cell(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        cell_path: Option<&str>,
+    ) -> Result<(), MovieError> {
+        if !self.booted {
+            return Ok(());
+        }
+        let next = cell_path.filter(|p| !p.is_empty());
+        if self.hovered_cell_path.as_deref() == next {
+            return Ok(());
+        }
+        if let Some(prev) = self.hovered_cell_path.take() {
+            let _ = self.invoke_raw(player, &format!("{prev}.onRollOut"), &[]);
+        }
+        if let Some(path) = next {
+            let _ = self.invoke_raw(player, &format!("{path}.onRollOver"), &[]);
+            self.hovered_cell_path = Some(path.to_string());
+        }
+        Ok(())
+    }
+
+    /// Drives header tab hover frames (`header.nav1..nav5`, skipping current Inventory tab `2`;
+    /// `tools/hud_overlay/inventory.js:620-621`).
+    pub fn set_hovered_nav_tab(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        tab_index: Option<usize>,
+    ) -> Result<(), MovieError> {
+        if !self.booted {
+            return Ok(());
+        }
+        let next = tab_index.filter(|&i| i < 5 && i != 2);
+        if self.hovered_nav_tab == next {
+            return Ok(());
+        }
+        if let Some(prev) = self.hovered_nav_tab.take() {
+            let _ = self.goto_and_stop_label(player, Some(&format!("header.nav{}", prev + 1)), "up");
+        }
+        if let Some(idx) = next {
+            let _ = self.goto_and_stop_label(player, Some(&format!("header.nav{}", idx + 1)), "over");
+            self.hovered_nav_tab = Some(idx);
+        }
+        Ok(())
+    }
+
     /// Advances the `StatusMenu` movie by `delta_seconds`, completes boot if needed, and
     /// diff-pushes `view`. Returns `Ok(true)` once booted and synced.
     pub fn tick(
@@ -727,12 +950,21 @@ impl Bl2InventoryDriver {
         let frame_advanced = stepped != self.last_frames_stepped;
         self.last_frames_stepped = stepped;
 
-        let changed = self.sync_view_inner(player, view)?;
-        if self.presentation == StatusMenuPresentation::NativeFullPanels
+        let (changed, needs_odometer_settle) = self.sync_view_inner(player, view)?;
+        if changed {
+            self.reassert_frames_remaining = self.reassert_frames_remaining.max(2);
+            let target_settle = if needs_odometer_settle { 8 } else { 2 };
+            self.settle_frames_remaining = self.settle_frames_remaining.max(target_settle);
+        }
+        let run_reassert = self.presentation == StatusMenuPresentation::NativeFullPanels
             && self.has_real_layout
-            && (changed || frame_advanced)
-        {
+            && (changed || (frame_advanced && self.reassert_frames_remaining > 0));
+        if run_reassert {
             self.reassert_after_advance(player, view)?;
+        }
+        if !changed && frame_advanced {
+            self.reassert_frames_remaining = self.reassert_frames_remaining.saturating_sub(1);
+            self.settle_frames_remaining = self.settle_frames_remaining.saturating_sub(1);
         }
         Ok(true)
     }
@@ -878,6 +1110,12 @@ impl Bl2InventoryDriver {
         }
 
         self.invoke_raw(player, "inventory.ConfigureForPlayer", &[AsValue::Number(0.0)])?;
+        // Maya portrait path (`tools/hud_overlay/inventory.js:2102`); no-op if absent on mocks.
+        let _ = self.invoke_raw(
+            player,
+            "inventory.SetPortrait",
+            &[AsValue::String("/ package/UI_CharacterPortraits/Siren".to_string())],
+        );
         self.invoke_raw(
             player,
             "inventory.storagePanel.SetBackground",
@@ -999,16 +1237,33 @@ impl Bl2InventoryDriver {
             }
         }
 
-        // Nudge `tooltips` and `storageCount` (`inventory.js:2204-2206`), and clamp `tooltips`
-        // bottom inside `HINT_MAX_MOVIE_BOTTOM` so the 11-degree left-side perspective expansion
-        // never clips the bottom hint strip off the 720p viewport.
+        // Nudge `tooltips` and `storageCount` (`inventory.js:2204-2206`), positioning the bottom
+        // `tooltips.tooltips` text field cleanly below `currencyPanel` while staying inside
+        // `HINT_MAX_MOVIE_BOTTOM` (`690.0` in `1280x720` space) under the 11-degree ECHO tilt.
         let ty = self.get_number(player, "tooltips._y")?;
         if ty.is_finite() {
             let mut next_ty = ty - HINT_LIFT;
-            if let Some(tb) = self.read_bounds_root(player, "tooltips")?
-                && tb.y_max - HINT_LIFT > HINT_MAX_MOVIE_BOTTOM
-            {
-                next_ty -= (tb.y_max - HINT_LIFT) - HINT_MAX_MOVIE_BOTTOM;
+            let text_bounds = self
+                .read_bounds_root(player, "tooltips.tooltips")?
+                .or(self.read_bounds_root(player, "tooltips")?);
+            if let Some(tb) = text_bounds {
+                let mut cur_y_min = tb.y_min - HINT_LIFT;
+                let mut cur_y_max = tb.y_max - HINT_LIFT;
+                // Keep a clean vertical gap below `currencyPanel` (`$250 / E 8`).
+                if let Some(cb) = self.read_bounds_root(player, "inventory.currencyPanel")? {
+                    let min_top = cb.y_max + 10.0;
+                    if cur_y_min < min_top {
+                        let shift = min_top - cur_y_min;
+                        next_ty += shift;
+                        cur_y_min += shift;
+                        cur_y_max += shift;
+                    }
+                }
+                if cur_y_max > HINT_MAX_MOVIE_BOTTOM {
+                    let clamp_up = cur_y_max - HINT_MAX_MOVIE_BOTTOM;
+                    next_ty -= clamp_up;
+                    let _ = cur_y_min;
+                }
             }
             self.set_number(player, "tooltips._y", next_ty)?;
         }
@@ -1038,21 +1293,22 @@ impl Bl2InventoryDriver {
         &mut self,
         player: &mut RuffleMoviePlayer,
         view: &InventoryOverlayView,
-    ) -> Result<bool, MovieError> {
+    ) -> Result<(bool, bool), MovieError> {
         if !self.booted {
-            return Ok(false);
+            return Ok((false, false));
         }
 
         if self.presentation == StatusMenuPresentation::EchoChromeWithOverlay {
             if self.last.presentation != Some(self.presentation) {
                 self.apply_chrome_visibility(player)?;
                 self.last.presentation = Some(self.presentation);
-                return Ok(true);
+                return Ok((true, false));
             }
-            return Ok(false);
+            return Ok((false, false));
         }
 
         let mut any_change = false;
+        let mut odometer_changed = false;
         let compare_mode = is_compare_mode(view);
         let bp_focus = is_backpack_focused(view);
 
@@ -1151,6 +1407,7 @@ impl Bl2InventoryDriver {
             )?;
             self.last.money = Some(view.money);
             any_change = true;
+            odometer_changed = true;
         }
         if self.last.eridium != Some(view.eridium) {
             self.set_string(
@@ -1204,43 +1461,68 @@ impl Bl2InventoryDriver {
             self.apply_slot_numbers(player)?;
         }
 
-        // 6. Equipped cells 1..8 (4 weapons + 4 gear slots) with Compare `bad` outlines & gear cell fit.
-        let slot_keys = build_slot_keys(view);
+        // 6. Equipped cells 1..8 (4 weapons + 4 gear slots) with Compare `bad` outlines,
+        //    `slotsUnlocked` padlocks (`locked`/`lockedbad`), and `bTrashFavoritesEnabled`.
+        let slot_keys = build_slot_keys(view, self.slots_unlocked);
         if self.last.slots.as_ref() != Some(&slot_keys) {
             let cell_colors: Vec<AsValue> = slot_keys
                 .iter()
-                .map(|s| AsValue::Number(f64::from(s.color_hex)))
+                .map(|s| {
+                    AsValue::Number(if s.locked {
+                        0.0
+                    } else {
+                        f64::from(s.color_hex)
+                    })
+                })
                 .collect();
             self.invoke_raw(player, "inventory.equippedPanel.SetCellInfo", &cell_colors)?;
             for (idx, slot) in slot_keys.iter().enumerate() {
                 let cell = format!("inventory.equippedPanel.cell{}", idx + 1);
+                let shown_occupied = slot.occupied && !slot.locked;
                 self.invoke_raw(player, &format!("{cell}.SetSoldOut"), &[AsValue::Bool(false)])?;
                 self.invoke_raw(
                     player,
                     &format!("{cell}.SetEmptyCell"),
-                    &[AsValue::Bool(!slot.occupied)],
+                    &[AsValue::Bool(!shown_occupied)],
                 )?;
                 if self.has_real_layout {
                     self.place_compare_gear_cell(player, idx, slot.refused)?;
                 }
-                let state_str = if slot.refused { "bad" } else { "normal" };
+                let state_str = if slot.locked {
+                    if slot.refused { "lockedbad" } else { "locked" }
+                } else if slot.refused {
+                    "bad"
+                } else {
+                    "normal"
+                };
                 self.invoke_raw(
                     player,
                     &format!("{cell}.SetCellState"),
                     &[AsValue::String(state_str.to_string())],
                 )?;
                 if idx < 4 {
-                    self.set_bool(player, &format!("{cell}.emptyLabel._visible"), !slot.occupied)?;
+                    self.set_bool(
+                        player,
+                        &format!("{cell}.emptyLabel._visible"),
+                        !slot.locked && !shown_occupied,
+                    )?;
+                }
+                if shown_occupied {
+                    self.set_bool(player, &format!("{cell}.bTrashFavoritesEnabled"), true)?;
                 }
                 self.invoke_raw(
                     player,
                     &format!("{cell}.SetTrashFavoriteMark"),
-                    &[AsValue::Number(f64::from(slot.mark_code))],
+                    &[AsValue::Number(if shown_occupied {
+                        f64::from(slot.mark_code)
+                    } else {
+                        0.0
+                    })],
                 )?;
                 self.invoke_raw(
                     player,
                     &format!("{cell}.SetSelected"),
-                    &[AsValue::Bool(slot.selected)],
+                    &[AsValue::Bool(!slot.locked && slot.selected)],
                 )?;
             }
             self.last.slots = Some(slot_keys);
@@ -1248,11 +1530,28 @@ impl Bl2InventoryDriver {
         }
 
         // 7. Native backpack rows (`inventory.storagePanel.owRows`), sub-headers, selection band, scrollRect.
+        //    When the visible window is unchanged and only cursor selection moved, update `SetSelected` +
+        //    gold band in-place instead of tearing down and re-attaching all row MovieClips.
         let bp_key = build_backpack_key(view);
         let backpack_changed = self.last.backpack.as_ref() != Some(&bp_key);
         if backpack_changed {
+            let window_unchanged = self
+                .last
+                .backpack
+                .as_ref()
+                .is_some_and(|prev| prev.window == bp_key.window)
+                && !self.active_visible_rows.is_empty();
             if self.has_real_layout {
-                self.render_backpack_rows(player, view)?;
+                if window_unchanged {
+                    self.update_backpack_selection_in_place(
+                        player,
+                        view,
+                        bp_key.selected_id,
+                        bp_key.selected_empty_index,
+                    )?;
+                } else {
+                    self.render_backpack_rows(player, view)?;
+                }
             }
             self.last.backpack = Some(bp_key);
             any_change = true;
@@ -1269,23 +1568,40 @@ impl Bl2InventoryDriver {
             let cmp = compare_mode
                 .then_some(view.compare_card.as_ref())
                 .flatten();
-            self.configure_card(
+            let in_transfer = view.pending_swap_label.is_some();
+            let from_left = is_equipped_origin_transfer(view) && cmp.is_some();
+            // `tools/hud_overlay/inventory.js:875-878`: in a transfer, moved item gets green
+            // ("compare") and compared partner gets yellow ("highlight"); in non-transfer compare,
+            // main card is yellow ("highlight") and compared card is green ("compare").
+            let (moved_style, other_style) = if in_transfer {
+                ("compare", "highlight")
+            } else {
+                ("highlight", "compare")
+            };
+            let (main_item, main_against, other_item, other_against) = if from_left {
+                (cmp, view.selected_card.as_ref(), view.selected_card.as_ref(), cmp)
+            } else {
+                (view.selected_card.as_ref(), None, cmp, view.selected_card.as_ref())
+            };
+            self.populate_item_card(
                 player,
                 "inventory.mainCard",
-                view.selected_card.as_ref(),
-                None,
-                "highlight",
+                main_item,
+                main_against,
+                moved_style,
                 view.player_level,
+                CardPresentationExtras::default(),
             )?;
-            self.configure_card(
+            self.populate_item_card(
                 player,
                 "inventory.compareCard",
-                cmp,
-                view.selected_card.as_ref(),
-                "compare",
+                other_item,
+                other_against,
+                other_style,
                 view.player_level,
+                CardPresentationExtras::default(),
             )?;
-            self.set_compare_layout(player, cmp.is_some() || view.pending_swap_label.is_some())?;
+            self.set_compare_layout(player, cmp.is_some() || in_transfer, from_left)?;
             if self.has_real_layout {
                 self.fit_cards(player, view)?;
             }
@@ -1296,16 +1612,18 @@ impl Bl2InventoryDriver {
             self.last.pending_swap_label = Some(view.pending_swap_label.clone());
             self.last.player_level = Some(view.player_level);
             any_change = true;
+            odometer_changed = true;
         }
 
         if any_change {
+            self.visual_layout.is_compare_or_inspect = compare_mode || self.inspect_mode;
             self.apply_movie_visibility(player, view)?;
             if self.has_real_layout {
                 self.refresh_visual_layout(player, view)?;
             }
         }
 
-        Ok(any_change)
+        Ok((any_change, odometer_changed))
     }
 
     /// Re-asserts visibility, panel/card positions, and visual layout after Ruffle advances a frame
@@ -1363,32 +1681,32 @@ impl Bl2InventoryDriver {
         player: &mut RuffleMoviePlayer,
         view: &InventoryOverlayView,
     ) -> Result<(), MovieError> {
+        // Concise stock BL2 tooltip prompts matching `tools/hud_overlay/inventory.js:889-897`.
         let has_item = view.selected_card.is_some();
-        let pending_swap = view.pending_swap_label.is_some();
-        let bp_focus = is_backpack_focused(view);
-        let compare_on = is_compare_mode(view);
+        let in_transfer = view.pending_swap_label.is_some();
+        let from_left = is_equipped_origin_transfer(view);
+        let empty_selected = selected_empty_backpack_index(view).is_some();
+        let should_show_sort = (!in_transfer
+            && (view.focus == InventoryPanelFocus::Backpack || empty_selected))
+            || (in_transfer && from_left);
 
-        let mut hints: Vec<(&str, bool)> = Vec::with_capacity(6);
-        let confirm_label = if pending_swap {
+        let mut hints: Vec<(&str, bool)> = Vec::with_capacity(5);
+        let confirm_label = if in_transfer {
             if view.compare_card.is_some() {
-                "[E/Enter] Swap"
+                "[E] Swap"
             } else {
-                "[E/Enter] Equip"
+                "[E] Equip"
             }
         } else {
-            "[E/Enter] Equip"
+            "[E] Select/Compare"
         };
         hints.push((confirm_label, has_item));
-        hints.push(("[C] Compare", has_item && view.focus == InventoryPanelFocus::Backpack));
-        hints.push(("[G] Drop", has_item && !pending_swap));
-        let sort_label = if bp_focus || (compare_on && view.focus == InventoryPanelFocus::Backpack) {
-            "[Q/PgUp/PgDn] Sort"
-        } else {
-            "[Q/PgDn] Sort"
-        };
-        hints.push((sort_label, !pending_swap));
-        hints.push(("[V] Fav  [X] Junk", has_item));
-        hints.push((if pending_swap { "[Esc] Cancel" } else { "[Esc] Close" }, true));
+        hints.push(("[Q] Drop", has_item && !in_transfer));
+        if should_show_sort {
+            hints.push(("[PgUp/PgDn] Sort", !in_transfer));
+        }
+        hints.push(("[F] Inspect", has_item));
+        hints.push((if in_transfer { "[Esc] Cancel" } else { "[Esc] Close" }, true));
 
         let mut markup = String::new();
         for (idx, (label, enabled)) in hints.into_iter().enumerate() {
@@ -1743,11 +2061,93 @@ impl Bl2InventoryDriver {
 
     // -------------------------------------------------------------------------------------------- native backpack rows
 
+    /// Fast-path selection update when moving the cursor within the same visible `owRows` window:
+    /// updates `SetSelected`, optional lime `owFrame`, and the gold selection band in-place without
+    /// tearing down and re-attaching row MovieClips or sub-headers.
+    fn update_backpack_selection_in_place(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        view: &InventoryOverlayView,
+        selected_id: Option<u64>,
+        selected_empty_index: Option<usize>,
+    ) -> Result<(), MovieError> {
+        let row_group = "inventory.storagePanel.owRows";
+        let bp_focus = is_backpack_focused(view);
+        let bp_origin_transfer = is_backpack_origin_transfer(view);
+
+        let mut bands: Vec<f64> = Vec::new();
+        let mut updates: Vec<(usize, String, bool, bool, bool, bool)> = Vec::new();
+        for (idx, slot) in self.active_visible_rows.iter().enumerate() {
+            let new_selected = match (slot.item_id, slot.empty_index) {
+                (Some(id), _) => selected_id == Some(id),
+                (None, Some(ei)) => selected_empty_index == Some(ei),
+                _ => false,
+            };
+            let new_green_frame = new_selected && bp_origin_transfer && slot.item_id.is_some();
+            if new_selected && bp_focus {
+                bands.push(slot.y);
+            }
+            if new_selected != slot.selected || new_green_frame != slot.has_green_frame {
+                updates.push((
+                    idx,
+                    slot.path.clone(),
+                    new_selected,
+                    new_green_frame,
+                    slot.has_green_frame,
+                    slot.item_id.is_some(),
+                ));
+            }
+        }
+
+        for (idx, path, new_selected, new_green_frame, had_green_frame, _) in updates {
+            self.invoke_raw(
+                player,
+                &format!("{path}.SetSelected"),
+                &[AsValue::Bool(new_selected && !new_green_frame)],
+            )?;
+            if had_green_frame && !new_green_frame {
+                let _ = self.invoke_raw(player, &format!("{path}.owFrame.removeMovieClip"), &[]);
+            } else if new_green_frame && !had_green_frame {
+                self.draw_tile_frame(player, &path)?;
+            }
+            if let Some(slot) = self.active_visible_rows.get_mut(idx) {
+                slot.selected = new_selected;
+                slot.has_green_frame = new_green_frame;
+            }
+        }
+
+        // Redraw gold focus band for the newly selected row.
+        let prev_bands = std::mem::take(&mut self.band_names);
+        for name in prev_bands {
+            let _ = self.invoke_raw(player, &format!("{row_group}.{name}.removeMovieClip"), &[]);
+        }
+        if let (Some(local_panel_bounds), Some(pose)) =
+            (self.last_local_panel_bounds, self.last_panel_pose)
+        {
+            self.draw_selection_bands(
+                player,
+                row_group,
+                &bands,
+                local_panel_bounds,
+                self.last_row_width,
+                pose,
+                self.last_row_pitch,
+            )?;
+        }
+
+        // Keep `visual_layout.backpack_cells` selection flags synchronized in-place.
+        for cell in &mut self.visual_layout.backpack_cells {
+            cell.selected = cell.item_id.is_some() && cell.item_id == selected_id;
+        }
+        Ok(())
+    }
+
     fn render_backpack_rows(
         &mut self,
         player: &mut RuffleMoviePlayer,
         view: &InventoryOverlayView,
     ) -> Result<(), MovieError> {
+        self.ow_row_rebuilds_total = self.ow_row_rebuilds_total.saturating_add(1);
         let panel = "inventory.storagePanel";
         let row_group = "inventory.storagePanel.owRows";
         if !self.clip_ready(player, row_group)? {
@@ -1763,6 +2163,7 @@ impl Bl2InventoryDriver {
         for name in prev_rows {
             let _ = self.invoke_raw(player, &format!("{row_group}.{name}.removeMovieClip"), &[]);
         }
+        self.active_visible_rows.clear();
         let prev_headers = std::mem::take(&mut self.list_header_names);
         for name in prev_headers {
             let _ = self.invoke_raw(player, &format!("{row_group}.{name}.removeMovieClip"), &[]);
@@ -1782,41 +2183,22 @@ impl Bl2InventoryDriver {
 
         let bp_focus = is_backpack_focused(view);
         let compare_mode = is_compare_mode(view);
+        let bp_origin_transfer = is_backpack_origin_transfer(view);
         let pose = Self::panel_pose(view);
         let row_pitch = if bp_focus { ROW_PITCH_FOCUS } else { ROW_PITCH };
         let view_height =
             if bp_focus || compare_mode { VISIBLE_ROWS_FOCUS } else { VISIBLE_ROWS } * ROW_PITCH;
+        let peek_height = list_peek_height(view);
+        let selected_empty = selected_empty_backpack_index(view);
 
-        // Build entries (sub-headers + backpack rows + trailing empty slots up to capacity).
-        let mut entries: Vec<BackpackEntry<'_>> = Vec::with_capacity(
-            view.backpack_rows.len() + view.backpack_capacity.saturating_sub(view.backpack_rows.len()) + 6,
-        );
-        let mut last_header: Option<&str> = None;
-        for (row_index, item) in view.backpack_rows.iter().enumerate() {
-            if let Some(hdr) = item.category_header.as_deref()
-                && !hdr.is_empty()
-                && last_header != Some(hdr)
-            {
-                entries.push(BackpackEntry::Header(hdr));
-                last_header = Some(hdr);
-            }
-            entries.push(BackpackEntry::Item { row_index, item });
-        }
-        let empties = if view.backpack_capacity > 0 {
-            view.backpack_capacity.saturating_sub(view.backpack_rows.len())
-        } else {
-            (VISIBLE_ROWS as usize + 1).saturating_sub(view.backpack_rows.len())
-        };
-        for _ in 0..empties {
-            entries.push(BackpackEntry::Empty);
-        }
-
+        let entries = build_backpack_entries(view);
         let max_start = max_first_entry(&entries, view_height, row_pitch);
         let first_entry = compute_first_entry(
             &entries,
             view.backpack_scroll,
             view.backpack_cursor,
             view.focus == InventoryPanelFocus::Backpack,
+            selected_empty,
             view_height,
             row_pitch,
             max_start,
@@ -1849,7 +2231,7 @@ impl Bl2InventoryDriver {
         let mut rendered_cells: Vec<RenderedBackpackCell<'_>> = Vec::new();
 
         for entry in entries.iter().skip(first_entry) {
-            if y >= view_height + PEEK_HEIGHT || row_slot >= RENDERED_ROWS + 1 {
+            if y >= view_height + peek_height || row_slot >= RENDERED_ROWS + 1 {
                 break;
             }
             match entry {
@@ -1928,13 +2310,15 @@ impl Bl2InventoryDriver {
                         &format!("{cell_path}.SetRarityColor"),
                         &[AsValue::Number(f64::from(color_hex))],
                     )?;
+                    self.set_bool(player, &format!("{cell_path}.bTrashFavoritesEnabled"), true)?;
                     self.invoke_raw(
                         player,
                         &format!("{cell_path}.SetTrashFavoriteMark"),
                         &[AsValue::Number(f64::from(item_mark_code(item.mark)))],
                     )?;
                     let row_selected = selected_id == Some(item.id);
-                    let green_frame = row_selected && view.pending_swap_label.is_some();
+                    // Lime `owFrame` ONLY on Backpack-origin transfer (`inventory.js:1880`).
+                    let green_frame = row_selected && bp_origin_transfer;
                     self.invoke_raw(
                         player,
                         &format!("{cell_path}.SetSelected"),
@@ -1946,6 +2330,14 @@ impl Bl2InventoryDriver {
                     if row_selected && bp_focus {
                         bands.push(y);
                     }
+                    self.active_visible_rows.push(ActiveRowSlot {
+                        path: cell_path.clone(),
+                        y,
+                        item_id: Some(item.id),
+                        empty_index: None,
+                        selected: row_selected,
+                        has_green_frame: green_frame,
+                    });
                     rendered_cells.push(RenderedBackpackCell {
                         path: cell_path,
                         item,
@@ -1954,7 +2346,7 @@ impl Bl2InventoryDriver {
                     y += row_pitch;
                     row_slot += 1;
                 }
-                BackpackEntry::Empty => {
+                BackpackEntry::Empty { empty_index } => {
                     let cell_name = format!("owRow{}_{}", self.row_generation % 4, row_slot);
                     let cell_path = format!("{row_group}.{cell_name}");
                     let depth = (row_depth_base + row_slot as u32) as f64;
@@ -2027,11 +2419,23 @@ impl Bl2InventoryDriver {
                         &format!("{cell_path}.SetTrashFavoriteMark"),
                         &[AsValue::Number(0.0)],
                     )?;
+                    let empty_selected = selected_empty == Some(*empty_index);
                     self.invoke_raw(
                         player,
                         &format!("{cell_path}.SetSelected"),
-                        &[AsValue::Bool(false)],
+                        &[AsValue::Bool(empty_selected)],
                     )?;
+                    if empty_selected && bp_focus {
+                        bands.push(y);
+                    }
+                    self.active_visible_rows.push(ActiveRowSlot {
+                        path: cell_path,
+                        y,
+                        item_id: None,
+                        empty_index: Some(*empty_index),
+                        selected: empty_selected,
+                        has_green_frame: false,
+                    });
                     y += row_pitch;
                     row_slot += 1;
                 }
@@ -2040,9 +2444,13 @@ impl Bl2InventoryDriver {
 
         self.place_list_headers(player, &headers, row_width)?;
         self.draw_selection_bands(player, row_group, &bands, local_panel_bounds, row_width, pose, row_pitch)?;
+        self.last_local_panel_bounds = Some(local_panel_bounds);
+        self.last_row_width = row_width;
+        self.last_row_pitch = row_pitch;
+        self.last_panel_pose = Some(pose);
 
         if row_width > 0.0 {
-            let clip_h = view_height + PEEK_HEIGHT;
+            let clip_h = view_height + peek_height;
             let mut scroll_rect = OrderedMap::new();
             scroll_rect.insert("x".to_string(), AsValue::Number(0.0));
             scroll_rect.insert("y".to_string(), AsValue::Number(0.0));
@@ -2062,6 +2470,8 @@ impl Bl2InventoryDriver {
         // Scroll chevron visibility (`inventory.js:1939-1942`).
         let more_up = first_entry > 0;
         let more_down = first_entry < max_start;
+        self.more_up_visible = more_up;
+        self.more_down_visible = more_down;
         self.set_bool(player, "inventory.storagePanel.moreUp._visible", more_up)?;
         self.set_bool(player, "inventory.storagePanel.moreDown._visible", more_down)?;
 
@@ -2069,9 +2479,15 @@ impl Bl2InventoryDriver {
         self.visual_layout.backpack_cells.clear();
         self.active_backpack_cell_paths.clear();
         self.last_backpack_list_top = list_top;
-        self.last_backpack_clip_span = view_height + PEEK_HEIGHT;
+        self.last_backpack_clip_span = view_height + peek_height;
         for rc in &rendered_cells {
             if let Some(b) = self.read_bounds_root(player, &format!("{}.hitTestClip", rc.path))? {
+                let favorite_rect = self
+                    .read_bounds_root(player, &format!("{}.favorite", rc.path))?
+                    .map(|fb| self.project_movie_bounds_to_stage(fb));
+                let trash_rect = self
+                    .read_bounds_root(player, &format!("{}.trash", rc.path))?
+                    .map(|tb| self.project_movie_bounds_to_stage(tb));
                 self.active_backpack_cell_paths.push(rc.path.clone());
                 self.visual_layout.backpack_cells.push(CellVisualSlot {
                     screen_rect: self.project_movie_bounds_to_stage(b),
@@ -2082,13 +2498,16 @@ impl Bl2InventoryDriver {
                     rarity_color: rc.item.rarity_color,
                     selected: rc.selected,
                     empty: false,
+                    locked: false,
+                    favorite_rect,
+                    trash_rect,
                 });
             }
         }
         if let Some(panel_root) = self.read_bounds_root(player, "inventory.storagePanel.bkgd")? {
             let scale_y = pose.scale_y * COMPOSITION_SCALE;
             let clip_top = panel_root.y_min + list_top * scale_y;
-            let clip_bottom = clip_top + (view_height + PEEK_HEIGHT) * scale_y;
+            let clip_bottom = clip_top + (view_height + peek_height) * scale_y;
             let clip_bounds = ClipBounds {
                 x_min: panel_root.x_min,
                 y_min: clip_top,
@@ -2312,8 +2731,10 @@ impl Bl2InventoryDriver {
 
     // -------------------------------------------------------------------------------------------- item cards (item_card.js port)
 
+    /// Populates a Scaleform `ItemCard` clip (`inventory.mainCard` or `inventory.compareCard`) with
+    /// optional Wave-2 [`CardPresentationExtras`] (`element` icon + `funStatsMarkup` Flash HTML passthrough).
     #[allow(clippy::too_many_arguments)]
-    fn configure_card(
+    pub fn populate_item_card(
         &mut self,
         player: &mut RuffleMoviePlayer,
         card: &str,
@@ -2321,6 +2742,7 @@ impl Bl2InventoryDriver {
         compare_against: Option<&InventoryItemCardView>,
         style: &str,
         player_level: u32,
+        extras: CardPresentationExtras<'_>,
     ) -> Result<(), MovieError> {
         self.invoke_raw(
             player,
@@ -2337,6 +2759,11 @@ impl Bl2InventoryDriver {
             &[AsValue::String(style.to_string())],
         )?;
         let color_hex = linear_rgb_to_hex_u32(item.rarity_color);
+        let element_icon = extras
+            .element
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty() && e != "none")
+            .unwrap_or_else(|| infer_card_element(item).to_string());
         self.invoke_raw(
             player,
             &format!("{card}.SetTitle"),
@@ -2345,7 +2772,7 @@ impl Bl2InventoryDriver {
                 AsValue::String(escape_flash_html(&item.title)),
                 AsValue::Number(f64::from(color_hex)),
                 AsValue::String(item.movie_type_icon.clone()),
-                AsValue::String("none".to_string()),
+                AsValue::String(element_icon),
                 AsValue::Bool(item.equipped),
             ],
         )?;
@@ -2444,25 +2871,34 @@ impl Bl2InventoryDriver {
             }
         }
 
-        // Format fun stats (red first line for weapons, plain for gear; `item_card.js:212-218`).
-        let fun_lines: Vec<&str> = item
-            .flavor
-            .as_deref()
-            .map(|raw| raw.split(';').map(str::trim).filter(|s| !s.is_empty()).collect())
-            .unwrap_or_default();
-        let red_first = item.is_weapon;
-        let mut fun_html = String::new();
-        for (i, line) in fun_lines.iter().enumerate() {
-            let col = if red_first && i == 0 {
-                CARD_RED_TEXT_COLOUR
-            } else {
-                CARD_PLAIN_TEXT_COLOUR
-            };
-            fun_html.push_str(&format!(
-                "• <font color=\"#{col:06x}\">{}</font>\n",
-                escape_flash_html(line)
-            ));
-        }
+        // Format fun stats (preserving optional Flash `funStatsMarkup` passthrough when supplied;
+        // otherwise plain-text `;`-joined lines with red first line for weapons; `item_card.js:212-218`).
+        let (fun_html, has_fun_stats) = if let Some(markup) =
+            extras.fun_stats_markup.filter(|m| !m.is_empty())
+        {
+            (markup.to_string(), true)
+        } else {
+            let fun_lines: Vec<&str> = item
+                .flavor
+                .as_deref()
+                .map(|raw| raw.split(';').map(str::trim).filter(|s| !s.is_empty()).collect())
+                .unwrap_or_default();
+            let red_first = item.is_weapon;
+            let mut out_html = String::new();
+            for (i, line) in fun_lines.iter().enumerate() {
+                let col = if red_first && i == 0 {
+                    CARD_RED_TEXT_COLOUR
+                } else {
+                    CARD_PLAIN_TEXT_COLOUR
+                };
+                out_html.push_str(&format!(
+                    "• <font color=\"#{col:06x}\">{}</font>\n",
+                    escape_flash_html(line)
+                ));
+            }
+            let has = !fun_lines.is_empty();
+            (out_html, has)
+        };
         self.invoke_raw(
             player,
             &format!("{card}.SetFunStats"),
@@ -2500,7 +2936,7 @@ impl Bl2InventoryDriver {
         self.set_bool(player, &format!("{card}.valueClip._visible"), value_known)?;
         self.set_bool(player, &format!("{card}.eridiumCounter._visible"), false)?;
         self.invoke_raw(player, &format!("{card}.SetHeight"), &[])?;
-        self.fit_fun_stats(player, card, !fun_lines.is_empty())?;
+        self.fit_fun_stats(player, card, has_fun_stats)?;
         Ok(())
     }
 
@@ -2537,11 +2973,13 @@ impl Bl2InventoryDriver {
         &mut self,
         player: &mut RuffleMoviePlayer,
         active: bool,
+        from_left: bool,
     ) -> Result<(), MovieError> {
-        if self.compare_layout_active == active {
+        if self.compare_layout_active == active && self.compare_started_from_left == from_left {
             return Ok(());
         }
         self.compare_layout_active = active;
+        self.compare_started_from_left = from_left;
         self.invoke_raw(
             player,
             "inventory.TweenPanel",
@@ -2563,7 +3001,7 @@ impl Bl2InventoryDriver {
         self.invoke_raw(
             player,
             "inventory.TweenCards",
-            &[AsValue::Bool(active), AsValue::Bool(false)],
+            &[AsValue::Bool(active), AsValue::Bool(from_left)],
         )?;
         Ok(())
     }
@@ -2580,8 +3018,24 @@ impl Bl2InventoryDriver {
             }
             return Ok(());
         }
-        self.fit_card(player, "inventory.mainCard", CARD_FIT_LEFT)?;
-        self.fit_card(player, "inventory.compareCard", CARD_FIT_RIGHT)?;
+        let main_bounds = self.read_bounds_root(player, "inventory.mainCard.bkgd")?;
+        let other_bounds = self.read_bounds_root(player, "inventory.compareCard.bkgd")?;
+        let main_is_left = match (main_bounds, other_bounds) {
+            (Some(m), Some(o)) if (m.x_min - o.x_min).abs() > 1.0 => m.x_min < o.x_min,
+            _ => self.compare_started_from_left,
+        };
+        let left_target = if self.compare_started_from_left {
+            CARD_FIT_LEFT_FROM_EQUIPPED
+        } else {
+            CARD_FIT_LEFT
+        };
+        if main_is_left {
+            self.fit_card(player, "inventory.mainCard", left_target)?;
+            self.fit_card(player, "inventory.compareCard", CARD_FIT_RIGHT)?;
+        } else {
+            self.fit_card(player, "inventory.mainCard", CARD_FIT_RIGHT)?;
+            self.fit_card(player, "inventory.compareCard", left_target)?;
+        }
         Ok(())
     }
 
@@ -2663,8 +3117,8 @@ impl Bl2InventoryDriver {
 
     // -------------------------------------------------------------------------------------------- visual layout export
 
-    /// Converts raw `_root` SWF movie coordinates (`990x665` native stage stretched via `UiScaleMode::ExactFit`
-    /// onto `1280x720`) into the exact `1280x720` tilted screen AABB matching `UiCompositor`'s `vs_tilted`.
+    /// Projects `_root` SWF movie bounds from the `1280x720` stage-rewritten `StatusMenu.swf`
+    /// into tilted `1280x720` screen AABB coordinates matching `UiCompositor`'s `vs_tilted`.
     fn project_movie_bounds_to_stage(&self, bounds: ClipBounds) -> [f32; 4] {
         project_status_menu_bounds(self.visual_layout.tilt, bounds)
     }
@@ -2674,13 +3128,31 @@ impl Bl2InventoryDriver {
         player: &mut RuffleMoviePlayer,
         view: &InventoryOverlayView,
     ) -> Result<(), MovieError> {
-        let selected_eq = (view.focus == InventoryPanelFocus::Equipped).then_some(view.equipped_cursor);
+        let selected_eq = (view.focus == InventoryPanelFocus::Equipped
+            || is_equipped_origin_transfer(view))
+        .then_some(view.equipped_cursor);
         for idx in 0..8 {
-            let clip = format!("inventory.equippedPanel.cell{}.hitTestClip", idx + 1);
-            let card = if idx < 4 {
+            let cell = format!("inventory.equippedPanel.cell{}", idx + 1);
+            let clip = format!("{cell}.hitTestClip");
+            let locked = idx < 4 && idx >= self.slots_unlocked;
+            let card = if locked {
+                None
+            } else if idx < 4 {
                 view.equipped_weapons[idx].as_ref()
             } else {
                 view.equipped_gear[idx - 4].as_ref()
+            };
+            let favorite_rect = if card.is_some() {
+                self.read_bounds_root(player, &format!("{cell}.favorite"))?
+                    .map(|fb| self.project_movie_bounds_to_stage(fb))
+            } else {
+                None
+            };
+            let trash_rect = if card.is_some() {
+                self.read_bounds_root(player, &format!("{cell}.trash"))?
+                    .map(|tb| self.project_movie_bounds_to_stage(tb))
+            } else {
+                None
             };
             self.visual_layout.equipped_cells[idx] =
                 self.read_bounds_root(player, &clip)?.map(|b| {
@@ -2695,6 +3167,9 @@ impl Bl2InventoryDriver {
                             rarity_color: c.rarity_color,
                             selected: selected_eq == Some(idx),
                             empty: false,
+                            locked: false,
+                            favorite_rect,
+                            trash_rect,
                         },
                         None => CellVisualSlot {
                             screen_rect,
@@ -2703,8 +3178,11 @@ impl Bl2InventoryDriver {
                             weapon_family: None,
                             gear_slot: (idx >= 4).then(|| GearSlotKind::from_index(idx - 4)).flatten(),
                             rarity_color: [0.0; 3],
-                            selected: selected_eq == Some(idx),
+                            selected: !locked && selected_eq == Some(idx),
                             empty: true,
+                            locked,
+                            favorite_rect: None,
+                            trash_rect: None,
                         },
                     }
                 });
@@ -2717,6 +3195,12 @@ impl Bl2InventoryDriver {
                     self.visual_layout.backpack_cells[idx].screen_rect =
                         self.project_movie_bounds_to_stage(b);
                 }
+                self.visual_layout.backpack_cells[idx].favorite_rect = self
+                    .read_bounds_root(player, &format!("{cell_path}.favorite"))?
+                    .map(|fb| self.project_movie_bounds_to_stage(fb));
+                self.visual_layout.backpack_cells[idx].trash_rect = self
+                    .read_bounds_root(player, &format!("{cell_path}.trash"))?
+                    .map(|tb| self.project_movie_bounds_to_stage(tb));
             }
         }
         if let Some(panel_root) = self.read_bounds_root(player, "inventory.storagePanel.bkgd")? {
@@ -2733,6 +3217,32 @@ impl Bl2InventoryDriver {
             self.visual_layout.backpack_clip_rect =
                 Some(self.project_movie_bounds_to_stage(clip_bounds));
         }
+
+        // Export interactive chrome hitboxes (`scroll_up`, `scroll_down`, `sort`, `close`, `nav1..5`).
+        self.visual_layout.scroll_up_rect = if self.more_up_visible {
+            self.read_bounds_root(player, "inventory.storagePanel.moreUp")?
+                .map(|b| self.project_movie_bounds_to_stage(b))
+        } else {
+            None
+        };
+        self.visual_layout.scroll_down_rect = if self.more_down_visible {
+            self.read_bounds_root(player, "inventory.storagePanel.moreDown")?
+                .map(|b| self.project_movie_bounds_to_stage(b))
+        } else {
+            None
+        };
+        self.visual_layout.sort_button_rect = self
+            .read_bounds_root(player, "inventory.storagePanel.pcSortButton")?
+            .map(|b| self.project_movie_bounds_to_stage(b));
+        self.visual_layout.close_button_rect = self
+            .read_bounds_root(player, "header.pcCloseButton")?
+            .map(|b| self.project_movie_bounds_to_stage(b));
+        for idx in 0..5 {
+            self.visual_layout.nav_tab_rects[idx] = self
+                .read_bounds_root(player, &format!("header.nav{}", idx + 1))?
+                .map(|b| self.project_movie_bounds_to_stage(b));
+        }
+        self.visual_layout.is_compare_or_inspect = is_compare_mode(view) || self.inspect_mode;
 
         self.visual_layout.card_occluders.clear();
         if view.selected_card.is_some()
@@ -2854,10 +3364,38 @@ impl Bl2InventoryDriver {
     }
 }
 
+fn build_backpack_entries<'a>(view: &'a InventoryOverlayView) -> Vec<BackpackEntry<'a>> {
+    let mut entries: Vec<BackpackEntry<'a>> = Vec::with_capacity(
+        view.backpack_rows.len()
+            + view.backpack_capacity.saturating_sub(view.backpack_rows.len())
+            + 6,
+    );
+    let mut last_header: Option<&'a str> = None;
+    for (row_index, item) in view.backpack_rows.iter().enumerate() {
+        if let Some(hdr) = item.category_header.as_deref()
+            && !hdr.is_empty()
+            && last_header != Some(hdr)
+        {
+            entries.push(BackpackEntry::Header(hdr));
+            last_header = Some(hdr);
+        }
+        entries.push(BackpackEntry::Item { row_index, item });
+    }
+    let empties = if view.backpack_capacity > 0 {
+        view.backpack_capacity.saturating_sub(view.backpack_rows.len())
+    } else {
+        (VISIBLE_ROWS as usize + 1).saturating_sub(view.backpack_rows.len())
+    };
+    for empty_index in 0..empties {
+        entries.push(BackpackEntry::Empty { empty_index });
+    }
+    entries
+}
+
 fn entry_height(entry: &BackpackEntry<'_>, row_pitch: f64) -> f64 {
     match entry {
         BackpackEntry::Header(_) => HEADER_PITCH,
-        BackpackEntry::Item { .. } | BackpackEntry::Empty => row_pitch,
+        BackpackEntry::Item { .. } | BackpackEntry::Empty { .. } => row_pitch,
     }
 }
 
@@ -2875,11 +3413,13 @@ fn max_first_entry(entries: &[BackpackEntry<'_>], view_height: f64, row_pitch: f
     idx
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_first_entry(
     entries: &[BackpackEntry<'_>],
     backpack_scroll: usize,
     backpack_cursor: usize,
     cursor_in_backpack: bool,
+    selected_empty: Option<usize>,
     view_height: f64,
     row_pitch: f64,
     max_start: usize,
@@ -2895,10 +3435,16 @@ fn compute_first_entry(
     if !cursor_in_backpack {
         return start;
     }
-    let Some(sel_idx) = entries
-        .iter()
-        .position(|e| matches!(e, BackpackEntry::Item { row_index, .. } if *row_index == backpack_cursor))
-    else {
+    let sel_idx = if let Some(ei) = selected_empty {
+        entries
+            .iter()
+            .position(|e| matches!(e, BackpackEntry::Empty { empty_index } if *empty_index == ei))
+    } else {
+        entries
+            .iter()
+            .position(|e| matches!(e, BackpackEntry::Item { row_index, .. } if *row_index == backpack_cursor))
+    };
+    let Some(sel_idx) = sel_idx else {
         return start;
     };
     let top = if sel_idx > 0 && matches!(entries[sel_idx - 1], BackpackEntry::Header(_)) {
@@ -2909,6 +3455,7 @@ fn compute_first_entry(
     if top < start {
         return top.min(max_start);
     }
+    let orig_start = start;
     let mut height = 0.0;
     for e in &entries[start..=sel_idx] {
         height += entry_height(e, row_pitch);
@@ -2917,22 +3464,31 @@ fn compute_first_entry(
         height -= entry_height(&entries[start], row_pitch);
         start += 1;
     }
+    // `tools/hud_overlay/inventory.js:949`: retain one visible row above a newly scrolled empty cell.
+    if start > orig_start && selected_empty.is_some() {
+        start = start.saturating_sub(1);
+    }
     start.min(max_start)
 }
 
-fn build_slot_keys(view: &InventoryOverlayView) -> [AppliedSlotKey; 8] {
+fn build_slot_keys(view: &InventoryOverlayView, slots_unlocked: usize) -> [AppliedSlotKey; 8] {
     std::array::from_fn(|idx| {
-        let card = if idx < 4 {
+        let locked = idx < 4 && idx >= slots_unlocked;
+        let card = if locked {
+            None
+        } else if idx < 4 {
             view.equipped_weapons[idx].as_ref()
         } else {
             view.equipped_gear[idx - 4].as_ref()
         };
-        let selected =
-            view.focus == InventoryPanelFocus::Equipped && view.equipped_cursor == idx;
+        let selected = !locked
+            && (view.focus == InventoryPanelFocus::Equipped || is_equipped_origin_transfer(view))
+            && view.equipped_cursor == idx;
         let refused = compare_refuses_cell(view, idx);
         match card {
             Some(c) => AppliedSlotKey {
                 occupied: true,
+                locked: false,
                 color_hex: linear_rgb_to_hex_u32(c.rarity_color),
                 mark_code: item_mark_code(c.mark),
                 selected,
@@ -2940,6 +3496,7 @@ fn build_slot_keys(view: &InventoryOverlayView) -> [AppliedSlotKey; 8] {
             },
             None => AppliedSlotKey {
                 occupied: false,
+                locked,
                 color_hex: 0,
                 mark_code: 0,
                 selected,
@@ -2950,27 +3507,48 @@ fn build_slot_keys(view: &InventoryOverlayView) -> [AppliedSlotKey; 8] {
 }
 
 fn build_backpack_key(view: &InventoryOverlayView) -> AppliedBackpackKey {
+    let bp_focus = is_backpack_focused(view);
+    let compare_mode = is_compare_mode(view);
+    let row_pitch = if bp_focus { ROW_PITCH_FOCUS } else { ROW_PITCH };
+    let view_height =
+        if bp_focus || compare_mode { VISIBLE_ROWS_FOCUS } else { VISIBLE_ROWS } * ROW_PITCH;
+    let selected_empty = selected_empty_backpack_index(view);
+    let entries = build_backpack_entries(view);
+    let max_start = max_first_entry(&entries, view_height, row_pitch);
+    let first_entry = compute_first_entry(
+        &entries,
+        view.backpack_scroll,
+        view.backpack_cursor,
+        view.focus == InventoryPanelFocus::Backpack,
+        selected_empty,
+        view_height,
+        row_pitch,
+        max_start,
+    );
     AppliedBackpackKey {
-        rows: view
-            .backpack_rows
-            .iter()
-            .map(|r| {
-                (
-                    r.id,
-                    linear_rgb_to_hex_u32(r.rarity_color),
-                    item_mark_code(r.mark),
-                    r.category_header.clone(),
-                )
-            })
-            .collect(),
-        focus: view.focus,
-        compare_mode: is_compare_mode(view),
-        pending_swap: view.pending_swap_label.is_some(),
-        sort_mode: view.sort_mode,
-        backpack_cursor: view.backpack_cursor,
-        backpack_scroll: view.backpack_scroll,
-        backpack_capacity: view.backpack_capacity,
+        window: AppliedBackpackWindowKey {
+            rows: view
+                .backpack_rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.id,
+                        linear_rgb_to_hex_u32(r.rarity_color),
+                        item_mark_code(r.mark),
+                        r.category_header.clone(),
+                    )
+                })
+                .collect(),
+            focus: view.focus,
+            compare_mode,
+            backpack_origin_transfer: is_backpack_origin_transfer(view),
+            sort_mode: view.sort_mode,
+            first_entry,
+            backpack_capacity: view.backpack_capacity,
+            peek_height_tenths: (list_peek_height(view) * 10.0).round() as i32,
+        },
         selected_id: view.selected_card.as_ref().map(|c| c.id),
+        selected_empty_index: selected_empty,
     }
 }
 
@@ -3172,6 +3750,7 @@ mod tests {
         }
         a.init_child_obj(&["inventory", "storageCount"], "capacity");
         a.attach_recorder(&["inventory"], "ConfigureForPlayer", "playerIndex");
+        a.attach_recorder(&["inventory"], "SetPortrait", "portraitPath");
         a.attach_recorder(&["inventory"], "SetComparingTweenInfo", "compareTween");
         a.attach_recorder(&["inventory"], "SetFocusUnfocusedCompareTweenPositions", "panelTween");
         a.attach_recorder(&["inventory"], "TweenPanel", "tweenedPanel");
@@ -3210,6 +3789,8 @@ mod tests {
                 "mark",
             );
             a.attach_recorder(&["inventory", "equippedPanel", &cell], "SetSelected", "selected");
+            a.attach_recorder(&["inventory", "equippedPanel", &cell], "onRollOver", "rolledOver");
+            a.attach_recorder(&["inventory", "equippedPanel", &cell], "onRollOut", "rolledOut");
             a.init_child_obj(&["inventory", "equippedPanel", &cell], "emptyLabel");
         }
 
@@ -3508,35 +4089,37 @@ mod tests {
     }
 
     #[test]
-    fn project_status_menu_bounds_maps_990x665_swf_stage_into_1280x720_and_tilts() {
-        let full_swf = ClipBounds {
+    fn project_status_menu_bounds_operates_in_native_1280x720_stage_space() {
+        let full_stage = ClipBounds {
             x_min: 0.0,
             y_min: 0.0,
-            x_max: STATUS_MENU_SWF_STAGE_WIDTH,
-            y_max: STATUS_MENU_SWF_STAGE_HEIGHT,
+            x_max: STATUS_MENU_STAGE_WIDTH,
+            y_max: STATUS_MENU_STAGE_HEIGHT,
         };
-        let flat = project_status_menu_bounds(Menu3dTilt::identity(), full_swf);
+        let flat = project_status_menu_bounds(Menu3dTilt::identity(), full_stage);
         assert!((flat[0] - 0.0).abs() < 1e-3);
         assert!((flat[1] - 0.0).abs() < 1e-3);
         assert!((flat[2] - STATUS_MENU_STAGE_WIDTH as f32).abs() < 1e-2);
         assert!((flat[3] - STATUS_MENU_STAGE_HEIGHT as f32).abs() < 1e-2);
 
-        let tilt = Menu3dTilt::from_movie_pose(11.0, 639.55, 360.75);
-        let raw_cell = ClipBounds {
-            x_min: 568.2,
-            y_min: 130.5,
-            x_max: 750.8,
-            y_max: 206.3,
+        // Verify 1:1 square pixels (no 1.194x horizontal stretch distortion!).
+        let square = ClipBounds {
+            x_min: 590.0,
+            y_min: 310.0,
+            x_max: 690.0,
+            y_max: 410.0,
         };
-        let proj = project_status_menu_bounds(tilt, raw_cell);
-        assert!(proj[0] > 720.0 && proj[0] < 745.0, "expected cell1 x0 near 731, got {}", proj[0]);
-        assert!(proj[2] > 935.0 && proj[2] < 960.0, "expected cell1 x1 near 949, got {}", proj[2]);
+        let flat_sq = project_status_menu_bounds(Menu3dTilt::identity(), square);
+        let w = flat_sq[2] - flat_sq[0];
+        let h = flat_sq[3] - flat_sq[1];
+        assert!((w - 100.0).abs() < 1e-3 && (h - 100.0).abs() < 1e-3, "expected 100x100, got {w}x{h}");
 
+        let tilt = Menu3dTilt::from_movie_pose(11.0, 640.0, 360.0);
         let raw_card = ClipBounds {
-            x_min: 217.35,
-            y_min: 104.05,
-            x_max: 540.6,
-            y_max: 330.4,
+            x_min: 214.0,
+            y_min: 86.0,
+            x_max: 523.0,
+            y_max: 414.0,
         };
         let occ = project_card_occluder_to_stage(tilt, raw_card);
         let unclipped = project_status_menu_bounds(tilt, raw_card);
@@ -3560,6 +4143,10 @@ mod tests {
 
         assert!(driver.tick(&mut player, &view, 1.0 / 30.0).unwrap());
         assert!(driver.is_booted());
+        assert_eq!(
+            player.get_variable(handle, "inventory.portraitPath").unwrap(),
+            AsValue::String("/ package/UI_CharacterPortraits/Siren".to_string())
+        );
         assert_eq!(
             player.get_variable(handle, "header.nav3.frame").unwrap(),
             AsValue::String("selected".to_string())
@@ -3594,7 +4181,8 @@ mod tests {
             player.get_variable(handle, "inventory.compareCard.bgStyle").unwrap(),
             AsValue::String("compare".to_string())
         );
-        // Weapon compare marks gear slots 5..8 as "bad".
+        assert!(driver.is_compare_or_inspect());
+        // Weapon compare marks gear slots 5..8 as "bad" and enables bTrashFavoritesEnabled on occupied slots.
         assert_eq!(
             player.get_variable(handle, "inventory.equippedPanel.cell5.state").unwrap(),
             AsValue::String("bad".to_string())
@@ -3603,15 +4191,20 @@ mod tests {
             player.get_variable(handle, "inventory.equippedPanel.cell1.state").unwrap(),
             AsValue::String("normal".to_string())
         );
-        // Tooltips strip is populated with `$WillowBody` markup matching `play.rs`'s real keybinds.
+        assert_eq!(
+            player
+                .get_variable(handle, "inventory.equippedPanel.cell1.bTrashFavoritesEnabled")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        // Tooltips strip uses concise stock BL2 prompts matching `inventory.js:889-897`.
         match player.get_variable(handle, "tooltips.tooltips.htmlText").unwrap() {
             AsValue::String(s) => {
                 assert!(s.contains("$WillowBody"), "expected $WillowBody font: {s}");
-                assert!(s.contains("[E/Enter] Equip"), "expected [E/Enter] Equip: {s}");
-                assert!(s.contains("[G] Drop"), "expected [G] Drop: {s}");
-                assert!(s.contains("[Q/PgUp/PgDn] Sort"), "expected [Q/PgUp/PgDn] Sort: {s}");
-                assert!(s.contains("[V] Fav"), "expected [V] Fav: {s}");
-                assert!(s.contains("[X] Junk"), "expected [X] Junk: {s}");
+                assert!(s.contains("[E] Select/Compare"), "expected [E] Select/Compare: {s}");
+                assert!(s.contains("[Q] Drop"), "expected [Q] Drop: {s}");
+                assert!(s.contains("[PgUp/PgDn] Sort"), "expected [PgUp/PgDn] Sort: {s}");
+                assert!(s.contains("[F] Inspect"), "expected [F] Inspect: {s}");
                 assert!(s.contains("[Esc] Close"), "expected [Esc] Close: {s}");
             }
             other => panic!("expected tooltips htmlText string, got {other:?}"),
@@ -3623,6 +4216,81 @@ mod tests {
             driver.avm_calls_total(),
             calls_after_sync,
             "unchanged NativeFullPanels view must issue 0 AVM1 calls"
+        );
+
+        // Verify Equipped-origin transfer swaps mainCard/compareCard styles, keeps equipped slot highlighted,
+        // and sets concise Swap/Cancel tooltips.
+        let mut eq_transfer = view.clone();
+        eq_transfer.focus = InventoryPanelFocus::Backpack;
+        eq_transfer.equipped_cursor = 1;
+        eq_transfer.pending_swap_label = Some("SELECT WEAPON FOR SLOT 2".to_string());
+        driver.sync_view(&mut player, &eq_transfer).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "inventory.mainCard.bgStyle").unwrap(),
+            AsValue::String("compare".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "inventory.compareCard.bgStyle").unwrap(),
+            AsValue::String("highlight".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "inventory.equippedPanel.cell2.selected").unwrap(),
+            AsValue::Bool(true)
+        );
+        match player.get_variable(handle, "tooltips.tooltips.htmlText").unwrap() {
+            AsValue::String(s) => {
+                assert!(s.contains("[E] Swap"), "expected [E] Swap: {s}");
+                assert!(s.contains("[Esc] Cancel"), "expected [Esc] Cancel: {s}");
+            }
+            other => panic!("expected tooltips htmlText string, got {other:?}"),
+        }
+
+        // Verify slotsUnlocked padlocks lock slots 3..4 cleanly.
+        driver.set_slots_unlocked(2);
+        driver.sync_view(&mut player, &eq_transfer).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "inventory.equippedPanel.cell3.state").unwrap(),
+            AsValue::String("locked".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "inventory.equippedPanel.cell4.empty").unwrap(),
+            AsValue::Bool(true)
+        );
+
+        // Verify hover roll-over helpers and CardPresentationExtras passthrough.
+        driver
+            .set_hovered_cell(&mut player, Some("inventory.equippedPanel.cell1"))
+            .unwrap();
+        driver.set_hovered_nav_tab(&mut player, Some(3)).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "header.nav4.frame").unwrap(),
+            AsValue::String("over".to_string())
+        );
+        driver.set_hovered_nav_tab(&mut player, None).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "header.nav4.frame").unwrap(),
+            AsValue::String("up".to_string())
+        );
+
+        let sample_item = view.selected_card.as_ref().unwrap();
+        let custom_markup = "<font color=\"#ff4444\">Custom Markup</font>";
+        driver
+            .populate_item_card(
+                &mut player,
+                "inventory.mainCard",
+                Some(sample_item),
+                None,
+                "highlight",
+                8,
+                CardPresentationExtras {
+                    element: Some("fire"),
+                    fun_stats_markup: Some(custom_markup),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            player.get_variable(handle, "inventory.mainCard.funStats").unwrap(),
+            AsValue::String(custom_markup.to_string())
         );
     }
 
@@ -3863,16 +4531,40 @@ mod tests {
         assert!(ui_layer.is_bl2_inventory_ready(), "StatusMenu.swf must boot lazily on first open");
         assert_eq!(ui_layer.player().unwrap().movie_count(), 2);
 
+        let inv_handle = ui_layer.bl2_inventory_driver().unwrap().movie();
+        assert_eq!(
+            ui_layer.player().unwrap().movie_stage_size(inv_handle),
+            Some((1280, 720)),
+            "StatusMenu.swf must run on native 1280x720 stage with 1:1 square pixels"
+        );
+
         let layout_eq = ui_layer
             .inventory_visual_layout()
             .expect("visual layout must be populated")
             .clone();
         eprintln!(
-            "EQUIPPED tilt={:?}, eq_cells={}, bp_cells={}, occluders={:?}",
+            "EQUIPPED tilt={:?}, eq_cells={}, bp_cells={}, occluders={:?}, sort={:?}, close={:?}, tabs={:?}, cmp_or_insp={}",
             layout_eq.tilt,
             layout_eq.equipped_cells.iter().filter(|c| c.is_some()).count(),
             layout_eq.backpack_cells.len(),
-            layout_eq.card_occluders
+            layout_eq.card_occluders,
+            layout_eq.sort_button_rect,
+            layout_eq.close_button_rect,
+            layout_eq.nav_tab_rects,
+            layout_eq.is_compare_or_inspect,
+        );
+        assert!(!layout_eq.is_compare_or_inspect);
+        assert!(layout_eq.sort_button_rect.is_some(), "sort_button_rect must be exported");
+        assert!(layout_eq.close_button_rect.is_some(), "close_button_rect must be exported");
+        assert!(
+            layout_eq.nav_tab_rects.iter().all(|r| r.is_some()),
+            "all 5 nav_tab_rects must be exported"
+        );
+        assert!(
+            layout_eq.equipped_cells[0]
+                .as_ref()
+                .is_some_and(|c| c.favorite_rect.is_some() && c.trash_rect.is_some()),
+            "occupied equipped cell must export favorite_rect and trash_rect"
         );
         assert!(
             layout_eq.tilt.is_active(),
@@ -3889,7 +4581,70 @@ mod tests {
         );
         assert_eq!(layout_eq.card_occluders.len(), 1);
 
-        // 3. View 2: Backpack Focus view (step 8 frames so value odometer settles cleanly).
+        // Verify event-driven idle caching on real GPU StatusMenu: once settled, idle frames with
+        // dt = 50ms (> 16.67ms) MUST issue 0 Ruffle ticks and 0 AVM1 calls!
+        let _ = render_inventory_frame(
+            &device,
+            &queue,
+            &mut ui_layer,
+            &overlay,
+            w,
+            h,
+            Some(&equipped_view),
+            10,
+        );
+        assert!(
+            !ui_layer.bl2_inventory_driver().unwrap().needs_settle_frames(),
+            "Equipped view must settle within 10 frames"
+        );
+        let settled_steps = ui_layer.player().unwrap().frames_stepped(inv_handle).unwrap();
+        let settled_avm = ui_layer.bl2_inventory_driver().unwrap().avm_calls_total();
+        let idle_rgba = {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("idle cache check"),
+            });
+            let idle_target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("idle target"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let idle_view = idle_target.create_view(&wgpu::TextureViewDescriptor::default());
+            let bl2_state = crate::hud_movie::Bl2HudState::from_play_snapshots(None, None);
+            for _ in 0..5 {
+                let _ = ui_layer
+                    .encode_with_bl2_ui(
+                        &device,
+                        &mut encoder,
+                        &idle_view,
+                        (w, h),
+                        0.05,
+                        None,
+                        Some(&bl2_state),
+                        Some(&equipped_view),
+                    )
+                    .expect("idle encode must succeed");
+            }
+            queue.submit([encoder.finish()]);
+            read_texture_rgba(&device, &queue, &idle_target)
+        };
+        assert_eq!(
+            ui_layer.player().unwrap().frames_stepped(inv_handle).unwrap(),
+            settled_steps,
+            "idle settled inventory frames must execute 0 Ruffle ticks"
+        );
+        assert_eq!(
+            ui_layer.bl2_inventory_driver().unwrap().avm_calls_total(),
+            settled_avm,
+            "idle settled inventory frames must execute 0 AVM1 calls"
+        );
+        assert!(!idle_rgba.is_empty());
+
+        // 3. View 2: Backpack Focus view (step 10 frames so value odometer settles cleanly).
         let backpack_view = sample_inventory_view(true, false);
         let backpack_rgba = render_inventory_frame(
             &device,
@@ -3899,7 +4654,7 @@ mod tests {
             w,
             h,
             Some(&backpack_view),
-            8,
+            10,
         );
         let layout_bp = ui_layer.inventory_visual_layout().unwrap().clone();
         eprintln!(
@@ -3910,7 +4665,31 @@ mod tests {
             layout_bp.card_occluders
         );
 
-        // 4. View 3: Side-by-Side Compare view.
+        // Verify in-place `owRows` selection update: moving cursor within the same visible window
+        // must NOT tear down and re-attach row MovieClips (`ow_row_rebuilds_total` unchanged!).
+        let rebuilds_before_move = ui_layer.bl2_inventory_driver().unwrap().ow_row_rebuilds_total();
+        let mut backpack_moved = backpack_view.clone();
+        if backpack_moved.backpack_rows.len() > 1 {
+            backpack_moved.backpack_cursor = 1;
+            backpack_moved.selected_card = Some(backpack_moved.backpack_rows[1].clone());
+            let _ = render_inventory_frame(
+                &device,
+                &queue,
+                &mut ui_layer,
+                &overlay,
+                w,
+                h,
+                Some(&backpack_moved),
+                2,
+            );
+            assert_eq!(
+                ui_layer.bl2_inventory_driver().unwrap().ow_row_rebuilds_total(),
+                rebuilds_before_move,
+                "moving cursor within same visible window must update owRows in-place with 0 rebuilds"
+            );
+        }
+
+        // 4. View 3: Side-by-Side Compare view (step 10 frames so odometer settles cleanly).
         let compare_view = sample_inventory_view(true, true);
         let compare_rgba = render_inventory_frame(
             &device,
@@ -3920,16 +4699,45 @@ mod tests {
             w,
             h,
             Some(&compare_view),
-            8,
+            10,
         );
         let layout_cmp = ui_layer.inventory_visual_layout().unwrap().clone();
         eprintln!(
-            "COMPARE tilt={:?}, bp_cells={}, occluders={:?}",
+            "COMPARE tilt={:?}, eq0={:?}, bp_clip={:?}, occluders={:?}, cmp_or_insp={}",
             layout_cmp.tilt,
-            layout_cmp.backpack_cells.len(),
-            layout_cmp.card_occluders
+            layout_cmp.equipped_cells[0].as_ref().map(|c| c.screen_rect),
+            layout_cmp.backpack_clip_rect,
+            layout_cmp.card_occluders,
+            layout_cmp.is_compare_or_inspect,
         );
+        assert!(layout_cmp.is_compare_or_inspect);
         assert_eq!(layout_cmp.card_occluders.len(), 2);
+        // Verify zero card overlap on Equipped slot 1 and Backpack in Compare mode!
+        let eq0 = layout_cmp.equipped_cells[0].as_ref().unwrap().screen_rect;
+        let bp_clip = layout_cmp.backpack_clip_rect.unwrap();
+        let (left_card, right_card) = if layout_cmp.card_occluders[0][0] < layout_cmp.card_occluders[1][0] {
+            (layout_cmp.card_occluders[0], layout_cmp.card_occluders[1])
+        } else {
+            (layout_cmp.card_occluders[1], layout_cmp.card_occluders[0])
+        };
+        assert!(
+            left_card[2] <= eq0[0] + 2.0,
+            "left compare card right edge ({}) must not overlap Equipped slot 1 left ({})",
+            left_card[2],
+            eq0[0]
+        );
+        assert!(
+            right_card[0] >= eq0[2] - 2.0,
+            "right compare card left edge ({}) must not overlap Equipped slot 1 right ({})",
+            right_card[0],
+            eq0[2]
+        );
+        assert!(
+            right_card[2] <= bp_clip[0] + 18.0,
+            "right compare card right edge ({}) must not overlap Backpack panel ({})",
+            right_card[2],
+            bp_clip[0]
+        );
 
         let diff_eq_bp = equipped_rgba
             .chunks_exact(4)
@@ -3945,7 +4753,6 @@ mod tests {
         assert!(diff_eq_cmp > 20_000, "Compare must differ from Equipped ({diff_eq_cmp} px)");
 
         // 5. Close Inventory again: HUD resumes cleanly without advancing StatusMenu!
-        let inv_handle = ui_layer.bl2_inventory_driver().unwrap().movie();
         let inv_steps_before_close = ui_layer.player().unwrap().frames_stepped(inv_handle).unwrap();
         let _back_to_hud = render_inventory_frame(&device, &queue, &mut ui_layer, &overlay, w, h, None, 1);
         let inv_steps_after_close = ui_layer.player().unwrap().frames_stepped(inv_handle).unwrap();
