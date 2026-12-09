@@ -1277,7 +1277,7 @@ fn pbr_normals_tint_emissive_fog_dynamic_lights_and_terrain_bsp_co_render() {
         let terrain = TerrainRenderer::from_meshes(
             &device,
             &queue,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
+            r.scene_color_format(),
             &[terrain_mesh],
             &mut green_tex,
         )
@@ -1341,7 +1341,7 @@ fn pbr_normals_tint_emissive_fog_dynamic_lights_and_terrain_bsp_co_render() {
         let bsp = BspRenderer::from_batches(
             &device,
             &queue,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
+            r.scene_color_format(),
             &bsp_batches,
             |_| BspMaterialInput::new(solid_texture([255, 0, 0, 255]).ok(), None, [1.0, 1.0, 1.0]),
         )

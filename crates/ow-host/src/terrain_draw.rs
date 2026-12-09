@@ -23,7 +23,7 @@ use ow_core::num::{cos_f64, sin_f64};
 use wgpu::util::DeviceExt;
 
 use crate::frame::Mat4;
-use crate::render::{CLEAR, DEPTH_FORMAT, FRONT_FACE, Lighting, capture_order};
+use crate::render::{CLEAR, DEPTH_FORMAT, FRONT_FACE, Lighting, capture_order, supports_scene_target};
 
 /// Bytes per packed GPU terrain vertex:
 /// `position: vec3<f32>` (12) + `normal: vec3<f32>` (12) + `uv: vec2<f32>` (8)
@@ -570,7 +570,7 @@ impl TerrainRenderer {
         meshes: &[TerrainMesh],
         textures: &mut dyn FnMut(&str) -> Result<TextureAsset, String>,
     ) -> Result<Self, TerrainDrawError> {
-        if capture_order(format).is_none() {
+        if !supports_scene_target(format) {
             return Err(TerrainDrawError::UnsupportedTargetFormat(format));
         }
         let max_buffer = device.limits().max_buffer_size;

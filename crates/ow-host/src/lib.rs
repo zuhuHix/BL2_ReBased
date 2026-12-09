@@ -27,6 +27,7 @@ pub mod doors;
 pub mod loot;
 pub mod vendors;
 pub mod down;
+pub mod postprocess;
 pub mod render;
 pub mod camera;
 pub mod material;

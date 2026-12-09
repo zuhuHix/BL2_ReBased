@@ -255,6 +255,10 @@ pub fn run_windowed(
     library.prepare_terrain_textures(&mut defs, &mut space, &scene, &mut terrains.meshes);
     let bsp = scene.decode_bsp_batches(&defs, &ow_assets::bsp::BspBatchOptions::default());
     let bsp_materials = library.prepare_bsp_materials(&mut defs, &mut space, &scene, &bsp.batches);
+    let post_process = lights.post_process.clone();
+    let post_process_lut = post_process
+        .as_ref()
+        .and_then(|pp| crate::lighting::decode_color_grading_lut(&defs, &scene, pp).ok().flatten());
     let dynamic_lights = lights.dynamic_lights;
     let plan = DrawPlan::build_lit(&scene, Some(&library), Some(&baked));
     let textures = Box::new(move |path: &str| texture_or_lighting(&defs, &scene, &library, &baked, path));
@@ -269,6 +273,7 @@ pub fn run_windowed(
         None,
         Rc::clone(&draw_report),
     )
+    .with_post_process(post_process, post_process_lut)
     .with_dynamic_lights(dynamic_lights)
     .with_terrain(terrains.meshes)
     .with_bsp(bsp.batches, bsp_materials)

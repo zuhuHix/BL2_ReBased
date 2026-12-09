@@ -18,7 +18,7 @@ use wgpu::util::DeviceExt;
 
 use crate::frame::Mat4;
 use crate::loot::LootBeamVisual;
-use crate::render::{DEPTH_FORMAT, FRONT_FACE, capture_order};
+use crate::render::{DEPTH_FORMAT, FRONT_FACE, supports_scene_target};
 
 /// Hard cap on simultaneously rendered VFX quads so dynamic GPU vertex uploads stay strictly bounded.
 pub const MAX_VFX_QUADS: usize = 1024;
@@ -1269,9 +1269,9 @@ impl VfxRenderer {
     /// Creates both the quad VFX pipeline and the procedural 3D Phaselock vortex pipeline for `format`
     /// targets with reverse-Z `Depth32Float` depth testing (depth-write OFF, additive blending).
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Self, String> {
-        if capture_order(format).is_none() {
+        if !supports_scene_target(format) {
             return Err(format!(
-                "VFX renderer targets 8-bit RGBA or BGRA formats, not {format:?}"
+                "VFX renderer targets 8-bit RGBA/BGRA or HDR Rgba16Float formats, not {format:?}"
             ));
         }
 
