@@ -12,6 +12,7 @@
 //! public rendering maths, not confirmed against live `Borderlands2.exe` captures.
 
 use ow_assets::texture::TextureAsset;
+use ow_core::num::pow_f32;
 
 use crate::frame::Mat4;
 pub use crate::ink::DEFAULT_WORLD_INK_STRENGTH;
@@ -47,8 +48,16 @@ pub const MAX_EFFECTIVE_BLOOM_SCALE: f32 = 0.65;
 /// Minimum effective bloom luminance threshold (**UNVERIFIED** safety clamp so diffuse walls do not bloom).
 pub const MIN_EFFECTIVE_BLOOM_THRESHOLD: f32 = 0.90;
 
+/// Offscreen half-resolution reverse-Z SSAO target format (`Rg16Float`): stores `.r = ao in [0, 1]`
+/// and `.g = linear view-space depth in uu` (`0.0` sentinel for sky) so the resolve pass executes a
+/// fast 2x2 depth-aware bilateral upsample without bleeding across depth discontinuities.
+pub const SSAO_TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+
 /// Bytes of `BloomParams` uniform (`2 x vec4<f32>`).
 const BLOOM_PARAMS_BYTES: u64 = 32;
+
+/// Bytes of `SsaoParams` uniform (`2 x vec4<f32>`).
+const SSAO_PARAMS_BYTES: u64 = 32;
 
 /// Bytes of `ResolveParams` uniform (`8 x vec4<f32>`).
 const RESOLVE_PARAMS_BYTES: u64 = 128;
@@ -127,10 +136,125 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Final fullscreen HDR resolve shader prefix (uniforms, bindings, ACES filmic tone map, 256x16 LUT &
-/// procedural BL2 grading, and reverse-Z SSAO); composed with [`crate::ink::BL2_INK_HELPERS_WGSL`] and
-/// [`RESOLVE_SHADER_ENTRY`] so the unified resolve pass shares the exact BL2 2nd-order normal+depth comic ink
-/// algorithm from `crate::ink`.
+/// Half-resolution reverse-Z symmetric paired SSAO pass (`fs_ssao_half`): executes the 8-tap
+/// depth concavity kernel at 1/4 pixel count (`(w/2).max(1) x (h/2).max(1)`) and outputs
+/// `vec4(ao, linear_z, 0, 1)` to [`SSAO_TARGET_FORMAT`] for depth-aware bilateral upsampling in
+/// `fs_resolve` (**UNVERIFIED** host visual approximation).
+const SSAO_SHADER: &str = r#"
+struct SsaoParams {
+    // x = full_width, y = full_height, z = near_plane, w = ssao_strength
+    full_size_near_strength: vec4<f32>,
+    // x = half_width, y = half_height, z = unused, w = unused
+    half_size_unused: vec4<f32>,
+};
+
+@group(0) @binding(0) var scene_depth: texture_depth_2d;
+@group(0) @binding(1) var<uniform> ssao: SsaoParams;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_ssao(@builtin(vertex_index) idx: u32) -> VsOut {
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    var out: VsOut;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5);
+    return out;
+}
+
+fn load_full_depth(c: vec2<i32>, max_c: vec2<i32>) -> f32 {
+    return textureLoad(scene_depth, clamp(c, vec2<i32>(0, 0), max_c), 0);
+}
+
+// Fast 8-tap symmetric paired reverse-Z SSAO evaluated at half resolution (UNVERIFIED).
+// Reverse-Z depth (near / z) is strictly affine across flat 3D planes, so paired opposite taps
+// cancel identically on sloped floors/walls while grounding concave crevices under buildings,
+// curbs, crates, and doorways with smooth distance fade and sky-pixel bypass.
+@fragment
+fn fs_ssao_half(in: VsOut) -> @location(0) vec4<f32> {
+    let full_w = max(ssao.full_size_near_strength.x, 1.0);
+    let full_h = max(ssao.full_size_near_strength.y, 1.0);
+    let max_c = vec2<i32>(max(i32(full_w) - 1, 0), max(i32(full_h) - 1, 0));
+    let c = clamp(vec2<i32>(floor(in.uv * vec2<f32>(full_w, full_h))), vec2<i32>(0, 0), max_c);
+    let d_c = load_full_depth(c, max_c);
+    if (!(d_c > 1e-6)) {
+        // Sky sentinel: ao = 1.0, linear_z = 0.0 (rejected by bilateral upsample for world pixels).
+        return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+    }
+
+    let near_p = ssao.full_size_near_strength.z;
+    let z_c = min(near_p / d_c, 12000.0);
+    let ao_strength = ssao.full_size_near_strength.w;
+    let dist_fade = 1.0 - smoothstep(1400.0, 2800.0, z_c);
+    if (!(ao_strength > 1e-4) || dist_fade <= 1e-3) {
+        return vec4<f32>(1.0, z_c, 0.0, 1.0);
+    }
+
+    let scale_y = max(full_h, 64.0) / 720.0;
+    let radius_px = clamp((2800.0 * scale_y) / max(z_c, 60.0), 3.0, 22.0);
+    let range_uu = clamp(z_c * 0.28, 48.0, 160.0);
+    let bias_uu = max(2.5, z_c * 0.008);
+
+    // Deterministic per-pixel rotation (interleaved gradient noise) to eliminate radial banding.
+    let angle = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
+    let ca = cos(angle);
+    let sa = sin(angle);
+
+    // 4 opposing direction pairs (8 total taps) at staggered golden radii in full-res depth space.
+    var occ_sum = 0.0;
+    for (var i = 0; i < 4; i = i + 1) {
+        let fi = f32(i);
+        let theta = fi * 0.78539816 + 0.19634954;
+        let base_dir = vec2<f32>(cos(theta), sin(theta));
+        let rot_dir = vec2<f32>(
+            base_dir.x * ca - base_dir.y * sa,
+            base_dir.x * sa + base_dir.y * ca,
+        );
+        let r = radius_px * (0.42 + 0.19 * fi);
+        let off = vec2<i32>(round(rot_dir * r));
+        if (off.x == 0 && off.y == 0) {
+            continue;
+        }
+        let d_pos = load_full_depth(c + off, max_c);
+        let d_neg = load_full_depth(c - off, max_c);
+        if (!(d_pos > 1e-6) || !(d_neg > 1e-6)) {
+            continue;
+        }
+        let z_pos = min(near_p / d_pos, 12000.0);
+        let z_neg = min(near_p / d_neg, 12000.0);
+        let dz_pos = z_c - z_pos;
+        let dz_neg = z_c - z_neg;
+        // Reject silhouette foreground occluders much closer than `range_uu` to prevent dark halos.
+        let w_pos = 1.0 - smoothstep(range_uu * 0.55, range_uu, abs(dz_pos));
+        let w_neg = 1.0 - smoothstep(range_uu * 0.55, range_uu, abs(dz_neg));
+        let w_pair = min(w_pos, w_neg);
+        if (w_pair <= 1e-3) {
+            continue;
+        }
+        // Symmetric concavity in reverse-Z: strictly 0 on any flat plane at any grazing angle,
+        // positive in concave crevices where surrounding geometry sits closer than the plane.
+        let excess_d = 0.5 * (d_pos + d_neg) - d_c;
+        if (excess_d > 0.0) {
+            let z_avg = near_p / (d_c + excess_d);
+            let dz_concavity = z_c - z_avg;
+            let tap_occ = smoothstep(bias_uu, bias_uu + range_uu * 0.38, dz_concavity) * w_pair;
+            occ_sum = occ_sum + tap_occ;
+        }
+    }
+    let avg_occ = occ_sum * 0.25;
+    let darkening = clamp(avg_occ * ao_strength * dist_fade, 0.0, 0.38);
+    return vec4<f32>(1.0 - darkening, z_c, 0.0, 1.0);
+}
+"#;
+
+/// Final fullscreen HDR resolve shader prefix (uniforms, bindings, shadow-preserving ACES filmic
+/// tone map, 256x16 LUT & procedural BL2 grading, and 2x2 depth-aware bilateral SSAO upsample);
+/// composed with [`crate::ink::BL2_INK_HELPERS_WGSL`] and [`RESOLVE_SHADER_ENTRY`] so the unified
+/// resolve pass shares the exact BL2 2nd-order normal+depth comic ink algorithm from `crate::ink`.
 const RESOLVE_SHADER_PREFIX: &str = r#"
 struct ResolveParams {
     // x = width, y = height, z = near_plane, w = ink_strength
@@ -157,6 +281,7 @@ struct ResolveParams {
 @group(0) @binding(3) var lut_tex: texture_2d<f32>;
 @group(0) @binding(4) var linear_sampler: sampler;
 @group(0) @binding(5) var<uniform> pp: ResolveParams;
+@group(0) @binding(6) var ssao_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -181,13 +306,16 @@ fn load_depth(c: vec2<i32>, max_c: vec2<i32>) -> f32 {
     return textureLoad(scene_depth, clamp_coord(c, max_c), 0);
 }
 
-// Fitted ACES filmic tone curve (UNVERIFIED host visual approximation), normalized so crisp
-// sunlit whites reach near 1.0 while preserving highlight hue rolloff.
+// Shadow-preserving ACES filmic tone curve (UNVERIFIED host visual approximation): keeps Narkowicz
+// ACES midtone contrast and smooth highlight rolloff (> 1.0) while lifting the dark toe below 0.08
+// linear (~0.78x linear slope vs ACES's steep 0.214x crush) so dark shadows stay rich and legible.
 fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
     let v = max(x, vec3<f32>(0.0));
     let num = v * (2.51 * v + vec3<f32>(0.03));
     let den = v * (2.43 * v + vec3<f32>(0.59)) + vec3<f32>(0.14);
-    return clamp(num / max(den, vec3<f32>(1e-5)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let aces = clamp(num / max(den, vec3<f32>(1e-5)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let toe_t = smoothstep(vec3<f32>(0.0), vec3<f32>(0.08), v);
+    return mix(v * 0.78, aces, toe_t);
 }
 
 fn linear_to_srgb_approx(c: vec3<f32>) -> vec3<f32> {
@@ -215,14 +343,25 @@ fn sample_lut_256x16(linear_rgb: vec3<f32>) -> vec3<f32> {
     return srgb_to_linear_approx(graded_srgb);
 }
 
-// Applies decoded Scene_Shadows / Scene_MidTones / Scene_HighLights / Scene_Desaturation in
-// display-gamma (sRGB) space, matching UE3's post-tonemap grading semantics (UNVERIFIED).
+// Applies decoded Scene_Shadows / Scene_MidTones / Scene_HighLights / Scene_Desaturation (UNVERIFIED).
+// Scene_Shadows is applied in linear space through a smooth shadow-preserving toe (zero dead zone) so
+// small positive values like Sanctuary's 0.025 deepen shadow contrast smoothly without hard-clipping
+// dark shadow pixels to pure black.
 fn apply_procedural_grade(linear_rgb: vec3<f32>) -> vec3<f32> {
-    let srgb = linear_to_srgb_approx(linear_rgb);
-    let range = max(pp.high_lights.rgb - pp.shadows.rgb, vec3<f32>(0.08));
-    let lifted = clamp((srgb - pp.shadows.rgb) / range, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lin = clamp(linear_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let s = pp.shadows.rgb;
+    let hi = pp.high_lights.rgb;
+    let s_pos = max(s, vec3<f32>(0.0));
+    let s_neg = min(s, vec3<f32>(0.0));
+    let k = max(s_pos * 2.5, vec3<f32>(0.08));
+    let lin_toe = lin - s_pos * (lin / (lin + k)) - s_neg;
+    let s_top = s_pos / (vec3<f32>(1.0) + k) + s_neg;
+    let range = max(hi - s_top, vec3<f32>(0.08));
+    let graded_lin = clamp(lin_toe / range, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    let srgb = linear_to_srgb_approx(graded_lin);
     let inv_mid = 1.0 / clamp(pp.mid_tones.rgb, vec3<f32>(0.25), vec3<f32>(4.0));
-    var graded_srgb = pow(lifted, inv_mid);
+    var graded_srgb = pow(srgb, inv_mid);
     let desat = clamp(pp.grade_params.y, 0.0, 1.0);
     if (desat > 1e-4) {
         let luma = dot(graded_srgb, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -231,74 +370,42 @@ fn apply_procedural_grade(linear_rgb: vec3<f32>) -> vec3<f32> {
     return srgb_to_linear_approx(graded_srgb);
 }
 
-// Fast 8-tap symmetric paired reverse-Z screen-space ambient occlusion (UNVERIFIED).
-// Because reverse-Z depth (near / z) is affine across every flat 3D plane, paired opposite taps
-// cancel identically on sloped floors/walls while detecting concave crevices under buildings,
-// curbs, crates, and doorways with smooth distance fade and sky-pixel bypass.
-fn compute_reverse_z_ssao(c: vec2<i32>, max_c: vec2<i32>, d_c: f32, z_c: f32, pos_xy: vec2<f32>) -> f32 {
-    let ao_strength = pp.flags.z;
-    if (!(ao_strength > 1e-4)) {
+// Depth-aware 2x2 bilateral upsample of the half-resolution SSAO target (UNVERIFIED).
+// Rejects sky texels (z <= 1e-3) and weights each of the 4 half-res neighbors by spatial bilinear
+// proximity and linear-depth similarity so SSAO stays crisp inside crevices without silhouette bleeding.
+fn sample_ssao_bilateral(uv: vec2<f32>, z_c: f32) -> f32 {
+    let dim = vec2<i32>(textureDimensions(ssao_tex));
+    let max_h = max(dim - vec2<i32>(1, 1), vec2<i32>(0, 0));
+    let h_coord = uv * vec2<f32>(dim) - vec2<f32>(0.5);
+    let h0 = vec2<i32>(floor(h_coord));
+    let f = clamp(h_coord - vec2<f32>(h0), vec2<f32>(0.0), vec2<f32>(1.0));
+
+    let c00 = clamp(h0, vec2<i32>(0, 0), max_h);
+    let c10 = clamp(h0 + vec2<i32>(1, 0), vec2<i32>(0, 0), max_h);
+    let c01 = clamp(h0 + vec2<i32>(0, 1), vec2<i32>(0, 0), max_h);
+    let c11 = clamp(h0 + vec2<i32>(1, 1), vec2<i32>(0, 0), max_h);
+
+    let s00 = textureLoad(ssao_tex, c00, 0).rg;
+    let s10 = textureLoad(ssao_tex, c10, 0).rg;
+    let s01 = textureLoad(ssao_tex, c01, 0).rg;
+    let s11 = textureLoad(ssao_tex, c11, 0).rg;
+
+    let inv_z_tol = 1.0 / max(z_c * 0.05, 8.0);
+    let d00 = abs(z_c - s00.y) * inv_z_tol;
+    let d10 = abs(z_c - s10.y) * inv_z_tol;
+    let d01 = abs(z_c - s01.y) * inv_z_tol;
+    let d11 = abs(z_c - s11.y) * inv_z_tol;
+
+    let w00 = select(0.0, (1.0 - f.x) * (1.0 - f.y) / (1.0 + d00 * d00), s00.y > 1e-3);
+    let w10 = select(0.0, f.x * (1.0 - f.y) / (1.0 + d10 * d10), s10.y > 1e-3);
+    let w01 = select(0.0, (1.0 - f.x) * f.y / (1.0 + d01 * d01), s01.y > 1e-3);
+    let w11 = select(0.0, f.x * f.y / (1.0 + d11 * d11), s11.y > 1e-3);
+
+    let w_sum = w00 + w10 + w01 + w11;
+    if (w_sum <= 1e-5) {
         return 1.0;
     }
-    let dist_fade = 1.0 - smoothstep(1400.0, 2800.0, z_c);
-    if (dist_fade <= 1e-3) {
-        return 1.0;
-    }
-    let near_p = pp.size_near_ink.z;
-    let scale_y = max(pp.size_near_ink.y, 64.0) / 720.0;
-    let radius_px = clamp((2800.0 * scale_y) / max(z_c, 60.0), 3.0, 22.0);
-    let range_uu = clamp(z_c * 0.28, 48.0, 160.0);
-    let bias_uu = max(2.5, z_c * 0.008);
-
-    // Deterministic per-pixel rotation (interleaved gradient noise) to eliminate radial banding.
-    let angle = fract(52.9829189 * fract(dot(pos_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
-    let ca = cos(angle);
-    let sa = sin(angle);
-
-    // 4 opposing direction pairs (8 total taps) at staggered golden radii.
-    var occ_sum = 0.0;
-    for (var i = 0; i < 4; i = i + 1) {
-        let fi = f32(i);
-        let theta = fi * 0.78539816 + 0.19634954;
-        let base_dir = vec2<f32>(cos(theta), sin(theta));
-        let rot_dir = vec2<f32>(
-            base_dir.x * ca - base_dir.y * sa,
-            base_dir.x * sa + base_dir.y * ca,
-        );
-        let r = radius_px * (0.42 + 0.19 * fi);
-        let off = vec2<i32>(round(rot_dir * r));
-        if (off.x == 0 && off.y == 0) {
-            continue;
-        }
-        let d_pos = load_depth(c + off, max_c);
-        let d_neg = load_depth(c - off, max_c);
-        if (!(d_pos > 1e-6) || !(d_neg > 1e-6)) {
-            continue;
-        }
-        let z_pos = min(near_p / d_pos, 12000.0);
-        let z_neg = min(near_p / d_neg, 12000.0);
-        let dz_pos = z_c - z_pos;
-        let dz_neg = z_c - z_neg;
-        // Reject silhouette foreground occluders much closer than `range_uu` to prevent dark halos.
-        let w_pos = 1.0 - smoothstep(range_uu * 0.55, range_uu, abs(dz_pos));
-        let w_neg = 1.0 - smoothstep(range_uu * 0.55, range_uu, abs(dz_neg));
-        let w_pair = min(w_pos, w_neg);
-        if (w_pair <= 1e-3) {
-            continue;
-        }
-        // Symmetric concavity in reverse-Z: strictly 0 on any flat plane at any grazing angle,
-        // positive in concave crevices where surrounding geometry sits closer than the plane.
-        let excess_d = 0.5 * (d_pos + d_neg) - d_c;
-        if (excess_d > 0.0) {
-            let z_avg = near_p / (d_c + excess_d);
-            let dz_concavity = z_c - z_avg;
-            let tap_occ = smoothstep(bias_uu, bias_uu + range_uu * 0.38, dz_concavity) * w_pair;
-            occ_sum = occ_sum + tap_occ;
-        }
-    }
-    let avg_occ = occ_sum * 0.25;
-    let darkening = clamp(avg_occ * ao_strength * dist_fade, 0.0, 0.38);
-    return 1.0 - darkening;
+    return clamp((s00.x * w00 + s10.x * w10 + s01.x * w01 + s11.x * w11) / w_sum, 0.0, 1.0);
 }
 "#;
 
@@ -319,12 +426,20 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         var hdr = max(rgb, vec3<f32>(0.0));
         if (!is_sky) {
             let z_c = min(pp.size_near_ink.z / d_c, 12000.0);
-            let ao = compute_reverse_z_ssao(c, max_c, d_c, z_c, in.pos.xy);
+            var ao = 1.0;
+            if (pp.flags.z > 1e-4 && z_c < 2800.0) {
+                let ao_raw = sample_ssao_bilateral(in.uv, z_c);
+                // Attenuate SSAO gently on already-dark shadow pixels so recessed overhangs and
+                // doorways retain crisp contact shading without blacking out (UNVERIFIED).
+                let hdr_luma = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
+                let ao_luma_scale = mix(0.35, 1.0, smoothstep(0.002, 0.06, hdr_luma));
+                ao = 1.0 - (1.0 - ao_raw) * ao_luma_scale;
+            }
             hdr = hdr * ao * pp.bloom_tint_exp.w + bloom_rgb;
         } else {
             hdr = hdr * pp.grade_params.z + bloom_rgb * 0.65;
         }
-        // Filmic ACES tone mapping (with pre-exposure already incorporating Scene_TonemapperScale).
+        // Shadow-preserving filmic ACES tone mapping (pre-exposure incorporates Scene_TonemapperScale).
         rgb = aces_filmic(hdr);
         if (pp.flags.y > 0.5) {
             rgb = sample_lut_256x16(rgb);
@@ -466,6 +581,76 @@ pub fn extract_lut_256x16_rgba(tex: &TextureAsset) -> Option<&[u8]> {
     }
 }
 
+/// CPU mirror of the WGSL shadow-preserving ACES filmic tone curve + procedural BL2 colour grade
+/// (`aces_filmic` followed by `apply_procedural_grade`, including `effective_hdr_exposure` scaling)
+/// for deterministic unit verification (**UNVERIFIED** host visual approximation).
+pub fn eval_tonemap_and_grade_rgb(linear_rgb: [f32; 3], config: &PostProcessConfig) -> [f32; 3] {
+    let exp = config.effective_hdr_exposure();
+    let s = config.settings.sanitized();
+    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let mut graded_srgb = [0.0f32; 3];
+    for i in 0..3 {
+        let v = (linear_rgb[i] * exp).max(0.0);
+        let num = v * (2.51 * v + 0.03);
+        let den = v * (2.43 * v + 0.59) + 0.14;
+        let aces = (num / den.max(1e-5)).clamp(0.0, 1.0);
+        let toe_t = smoothstep(0.0, 0.08, v);
+        let lin = (v * 0.78) * (1.0 - toe_t) + aces * toe_t;
+
+        let s_pos = s.shadows[i].max(0.0);
+        let s_neg = s.shadows[i].min(0.0);
+        let k = (s_pos * 2.5).max(0.08);
+        let lin_toe = lin - s_pos * (lin / (lin + k)) - s_neg;
+        let s_top = s_pos / (1.0 + k) + s_neg;
+        let range = (s.high_lights[i] - s_top).max(0.08);
+        let graded_lin = (lin_toe / range).clamp(0.0, 1.0);
+
+        let srgb = pow_f32(graded_lin, 1.0 / 2.2);
+        let inv_mid = 1.0 / s.mid_tones[i].clamp(0.25, 4.0);
+        graded_srgb[i] = pow_f32(srgb, inv_mid);
+    }
+    let desat = s.desaturation.clamp(0.0, 1.0);
+    if desat > 1e-4 {
+        let luma = 0.2126 * graded_srgb[0] + 0.7152 * graded_srgb[1] + 0.0722 * graded_srgb[2];
+        for c in &mut graded_srgb {
+            *c = *c * (1.0 - desat) + luma * desat;
+        }
+    }
+    [
+        pow_f32(graded_srgb[0].clamp(0.0, 1.0), 2.2),
+        pow_f32(graded_srgb[1].clamp(0.0, 1.0), 2.2),
+        pow_f32(graded_srgb[2].clamp(0.0, 1.0), 2.2),
+    ]
+}
+
+/// Packs `SsaoParams` (`32` bytes) for the half-resolution reverse-Z SSAO pass (`fs_ssao_half`).
+pub fn pack_ssao_params(
+    full_size: (u32, u32),
+    half_size: (u32, u32),
+    near_plane: f32,
+    ssao_strength: f32,
+) -> [u8; SSAO_PARAMS_BYTES as usize] {
+    let finite = |v: f32, fb: f32| if v.is_finite() { v } else { fb };
+    let words = [
+        full_size.0.max(1) as f32,
+        full_size.1.max(1) as f32,
+        finite(near_plane, 10.0).clamp(1e-4, 10_000.0),
+        finite(ssao_strength, DEFAULT_SSAO_STRENGTH).clamp(0.0, 1.0),
+        half_size.0.max(1) as f32,
+        half_size.1.max(1) as f32,
+        0.0,
+        0.0,
+    ];
+    let mut out = [0u8; SSAO_PARAMS_BYTES as usize];
+    for (i, w) in words.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
 /// Packs `BloomParams` (`32` bytes) for Pass 1 (bright extract + downsample) or Passes 2 & 3 (blur).
 pub fn pack_bloom_params(
     src_size: (u32, u32),
@@ -582,18 +767,23 @@ struct Targets {
     height: u32,
     bloom_width: u32,
     bloom_height: u32,
+    ssao_width: u32,
+    ssao_height: u32,
     scene_color: wgpu::TextureView,
     scene_depth: wgpu::TextureView,
     bloom_a: wgpu::TextureView,
     bloom_b: wgpu::TextureView,
+    ssao_view: wgpu::TextureView,
     bright_group: wgpu::BindGroup,
     blur_h_group: wgpu::BindGroup,
     blur_v_group: wgpu::BindGroup,
+    ssao_group: wgpu::BindGroup,
     resolve_group: wgpu::BindGroup,
 }
 
 /// Fullscreen HDR post-processing pipeline (`Rgba16Float` scene target -> quarter-res separable
-/// Gaussian bloom -> reverse-Z SSAO + filmic tonemap + BL2 colour grading/LUT + comic ink -> swapchain).
+/// Gaussian bloom + half-res reverse-Z SSAO -> bilateral SSAO upsample + shadow-preserving filmic
+/// tonemap + BL2 colour grading/LUT + comic ink -> swapchain).
 pub struct PostProcessPass {
     output_format: wgpu::TextureFormat,
     config: PostProcessConfig,
@@ -601,13 +791,16 @@ pub struct PostProcessPass {
     linear_sampler: wgpu::Sampler,
     lut_view: wgpu::TextureView,
     bloom_layout: wgpu::BindGroupLayout,
+    ssao_layout: wgpu::BindGroupLayout,
     resolve_layout: wgpu::BindGroupLayout,
     bright_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
+    ssao_pipeline: wgpu::RenderPipeline,
     resolve_pipeline: wgpu::RenderPipeline,
     bright_params: wgpu::Buffer,
     blur_h_params: wgpu::Buffer,
     blur_v_params: wgpu::Buffer,
+    ssao_params: wgpu::Buffer,
     resolve_params: wgpu::Buffer,
     targets: Option<Targets>,
 }
@@ -640,6 +833,10 @@ impl PostProcessPass {
         let bloom_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("postprocess bloom shader"),
             source: wgpu::ShaderSource::Wgsl(BLOOM_SHADER.into()),
+        });
+        let ssao_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("postprocess ssao shader"),
+            source: wgpu::ShaderSource::Wgsl(SSAO_SHADER.into()),
         });
         let resolve_wgsl = resolve_shader_wgsl();
         let resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -718,6 +915,66 @@ impl PostProcessPass {
         let bright_pipeline = make_bloom_pipeline("postprocess bloom bright", "fs_bright_downsample");
         let blur_pipeline = make_bloom_pipeline("postprocess bloom blur", "fs_blur");
 
+        let ssao_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("postprocess ssao"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let ssao_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("postprocess ssao"),
+            bind_group_layouts: &[Some(&ssao_layout)],
+            immediate_size: 0,
+        });
+        let ssao_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("postprocess ssao half"),
+            layout: Some(&ssao_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &ssao_shader,
+                entry_point: Some("vs_ssao"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &ssao_shader,
+                entry_point: Some("fs_ssao_half"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SSAO_TARGET_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let resolve_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("postprocess resolve"),
             entries: &[
@@ -777,6 +1034,16 @@ impl PostProcessPass {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let resolve_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -825,6 +1092,7 @@ impl PostProcessPass {
         let bright_params = make_uniform("postprocess bloom bright params", BLOOM_PARAMS_BYTES);
         let blur_h_params = make_uniform("postprocess bloom blur h params", BLOOM_PARAMS_BYTES);
         let blur_v_params = make_uniform("postprocess bloom blur v params", BLOOM_PARAMS_BYTES);
+        let ssao_params = make_uniform("postprocess ssao params", SSAO_PARAMS_BYTES);
         let resolve_params = make_uniform("postprocess resolve params", RESOLVE_PARAMS_BYTES);
 
         Ok(Self {
@@ -834,13 +1102,16 @@ impl PostProcessPass {
             linear_sampler,
             lut_view,
             bloom_layout,
+            ssao_layout,
             resolve_layout,
             bright_pipeline,
             blur_pipeline,
+            ssao_pipeline,
             resolve_pipeline,
             bright_params,
             blur_h_params,
             blur_v_params,
+            ssao_params,
             resolve_params,
             targets: None,
         })
@@ -942,11 +1213,60 @@ impl PostProcessPass {
         let bloom_thresh = self.config.effective_bloom_threshold();
         let bloom_knee = bloom_thresh * 0.45;
         let hdr_exp = self.config.effective_hdr_exposure();
+        let ssao_strength = if self.config.hdr_enabled {
+            if self.config.ssao_strength.is_finite() {
+                self.config.ssao_strength.clamp(0.0, 1.0)
+            } else {
+                DEFAULT_SSAO_STRENGTH
+            }
+        } else {
+            0.0
+        };
+        let run_ssao = self.config.hdr_enabled && ssao_strength > 1e-4;
+        let ink_params = InkParams::from_view_proj(
+            size.0,
+            size.1,
+            view_proj,
+            near_plane,
+            self.config.ink_strength,
+        );
 
         self.ensure_targets(device, size.0, size.1);
         let t = self.targets.as_ref().expect("targets initialized");
         let bw = t.bloom_width;
         let bh = t.bloom_height;
+        let sw = t.ssao_width;
+        let sh = t.ssao_height;
+
+        if run_ssao {
+            let ssao_bytes = pack_ssao_params(size, (sw, sh), ink_params.near_plane, ssao_strength);
+            queue.write_buffer(&self.ssao_params, 0, &ssao_bytes);
+            // Half-resolution reverse-Z SSAO pass (scene_depth -> ssao_view at 1/4 pixel count)
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("postprocess ssao half"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &t.ssao_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 1.0,
+                                g: 0.0,
+                                b: 0.0,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.ssao_pipeline);
+                pass.set_bind_group(0, &t.ssao_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
 
         if run_bloom {
             let bright_bytes = pack_bloom_params(
@@ -1041,14 +1361,7 @@ impl PostProcessPass {
             }
         }
 
-        // Pass 4: Final fullscreen resolve (SSAO + Bloom composite + Filmic Tonemap + Grading/LUT + BL2 Ink -> target)
-        let ink_params = InkParams::from_view_proj(
-            size.0,
-            size.1,
-            view_proj,
-            near_plane,
-            self.config.ink_strength,
-        );
+        // Pass 4: Final fullscreen resolve (Bilateral SSAO upsample + Bloom + Filmic Tonemap + Grading/LUT + BL2 Ink -> target)
         let resolve_bytes = pack_resolve_params_with_ink(ink_params, &self.config, self.has_lut);
         queue.write_buffer(&self.resolve_params, 0, &resolve_bytes);
         {
@@ -1080,6 +1393,8 @@ impl PostProcessPass {
         if needs_rebuild {
             let bloom_width = (width / 4).max(1);
             let bloom_height = (height / 4).max(1);
+            let ssao_width = (width / 2).max(1);
+            let ssao_height = (height / 2).max(1);
 
             let make_hdr = |label: &str, w: u32, h: u32| {
                 let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -1103,6 +1418,23 @@ impl PostProcessPass {
             let scene_color = make_hdr("postprocess hdr scene color", width, height);
             let bloom_a = make_hdr("postprocess bloom a", bloom_width, bloom_height);
             let bloom_b = make_hdr("postprocess bloom b", bloom_width, bloom_height);
+
+            let ssao_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("postprocess ssao half"),
+                size: wgpu::Extent3d {
+                    width: ssao_width,
+                    height: ssao_height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SSAO_TARGET_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let ssao_view = ssao_tex.create_view(&Default::default());
 
             let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("postprocess scene depth"),
@@ -1150,6 +1482,21 @@ impl PostProcessPass {
             let blur_v_group =
                 make_bloom_group("postprocess blur v group", &bloom_b, &self.blur_v_params);
 
+            let ssao_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("postprocess ssao group"),
+                layout: &self.ssao_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&scene_depth),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.ssao_params.as_entire_binding(),
+                    },
+                ],
+            });
+
             let resolve_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("postprocess resolve group"),
                 layout: &self.resolve_layout,
@@ -1178,6 +1525,10 @@ impl PostProcessPass {
                         binding: 5,
                         resource: self.resolve_params.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(&ssao_view),
+                    },
                 ],
             });
 
@@ -1186,13 +1537,17 @@ impl PostProcessPass {
                 height,
                 bloom_width,
                 bloom_height,
+                ssao_width,
+                ssao_height,
                 scene_color,
                 scene_depth,
                 bloom_a,
                 bloom_b,
+                ssao_view,
                 bright_group,
                 blur_h_group,
                 blur_v_group,
+                ssao_group,
                 resolve_group,
             });
         }
