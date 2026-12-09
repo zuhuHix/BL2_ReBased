@@ -185,6 +185,7 @@ impl Simulation for SliceGateSimulation {
             loot_transform_updates: Vec::new(),
             loot_beams: Vec::new(),
             vendor_ui: None,
+            inventory_ui: None,
             loadout_revision: 0,
             loadout_slots_sync: None,
         })

@@ -895,3 +895,44 @@ fn play_drawer_steps_ambient_vfx_deterministically_without_touching_play_world_d
         "stall step must clamp dt to 0.25 s"
     );
 }
+
+#[test]
+fn input_collector_maps_all_inventory_keybinds_via_action_bridge() {
+    use winit::keyboard::KeyCode;
+
+    let bridge = ActionBridge::default();
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+
+    // KeyI opens/toggles inventory without toggling vendor tab.
+    input.key(KeyCode::KeyI, true, false, false);
+    let _ = input.take();
+    let a = bridge.take();
+    assert!(a.ui_inventory_toggle);
+    assert!(!a.ui_tab_toggle);
+
+    // Tab sets both ui_tab_toggle (Vendor Buy/Sell) and ui_inventory_toggle (Inventory toggle when vendor closed).
+    input.key(KeyCode::Tab, true, false, false);
+    let _ = input.take();
+    let a = bridge.take();
+    assert!(a.ui_inventory_toggle);
+    assert!(a.ui_tab_toggle);
+
+    // KeyA / KeyD / ArrowLeft / ArrowRight set ui_panel_switch (and ui_tab_toggle), never ui_inventory_toggle.
+    input.key(KeyCode::KeyA, true, false, false);
+    input.key(KeyCode::KeyC, true, false, false);
+    input.key(KeyCode::KeyQ, true, false, false);
+    input.key(KeyCode::PageDown, true, false, false);
+    input.key(KeyCode::PageUp, true, false, false);
+    input.key(KeyCode::KeyG, true, false, false);
+    input.key(KeyCode::KeyV, true, false, false);
+    input.key(KeyCode::KeyX, true, false, false);
+    let _ = input.take();
+    let a = bridge.take();
+    assert!(!a.ui_inventory_toggle);
+    assert!(a.ui_panel_switch);
+    assert!(a.ui_compare);
+    assert_eq!(a.ui_sort, 1, "Q (+1) + PageDown (+1) + PageUp (-1) = +1");
+    assert!(a.ui_drop);
+    assert!(a.ui_mark_fav);
+    assert!(a.ui_mark_junk);
+}

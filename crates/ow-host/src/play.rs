@@ -58,6 +58,9 @@ use crate::down::{DownConfig, DownConstraints, DownPhase};
 use crate::draw::DrawPlan;
 use crate::frame::{self, Mat4, Placement, rotator_axes};
 use crate::hud_movie::Bl2HudState;
+use crate::inventory::{
+    DEFAULT_STARTING_ERIDIUM, DroppedInventoryItem, InventoryAddResult, InventoryState,
+};
 use crate::lighting::{DynamicLight, PostProcessSettings};
 use crate::loadout::{
     LoadoutSlot, MAX_LOADOUT_SLOTS, PhaselockCastResult, PhaselockPlayState, PhaselockTargetCandidate,
@@ -214,6 +217,15 @@ impl ActionBridge {
             pending.ui_tab_toggle |= actions.ui_tab_toggle;
             pending.ui_confirm |= actions.ui_confirm;
             pending.ui_cancel |= actions.ui_cancel;
+            pending.ui_inventory_toggle |= actions.ui_inventory_toggle;
+            pending.ui_panel_switch |= actions.ui_panel_switch;
+            pending.ui_compare |= actions.ui_compare;
+            if actions.ui_sort != 0 {
+                pending.ui_sort = pending.ui_sort.saturating_add(actions.ui_sort);
+            }
+            pending.ui_drop |= actions.ui_drop;
+            pending.ui_mark_fav |= actions.ui_mark_fav;
+            pending.ui_mark_junk |= actions.ui_mark_junk;
         }
     }
 
@@ -260,6 +272,14 @@ pub struct InputCollector {
     ui_tab_toggle: bool,
     ui_confirm: bool,
     ui_cancel: bool,
+    /// Inventory overlay toggle/panel/compare/sort/drop/mark presses latched since the last message (lane INV2).
+    ui_inventory_toggle: bool,
+    ui_panel_switch: bool,
+    ui_compare: bool,
+    ui_sort: i32,
+    ui_drop: bool,
+    ui_mark_fav: bool,
+    ui_mark_junk: bool,
     /// Optional bridge delivering one-shot action presses to `PlayWorld` during `take()`.
     action_bridge: Option<ActionBridge>,
 }
@@ -290,6 +310,13 @@ impl InputCollector {
         actions.ui_tab_toggle = std::mem::take(&mut self.ui_tab_toggle);
         actions.ui_confirm = std::mem::take(&mut self.ui_confirm);
         actions.ui_cancel = std::mem::take(&mut self.ui_cancel);
+        actions.ui_inventory_toggle = std::mem::take(&mut self.ui_inventory_toggle);
+        actions.ui_panel_switch = std::mem::take(&mut self.ui_panel_switch);
+        actions.ui_compare = std::mem::take(&mut self.ui_compare);
+        actions.ui_sort = std::mem::take(&mut self.ui_sort);
+        actions.ui_drop = std::mem::take(&mut self.ui_drop);
+        actions.ui_mark_fav = std::mem::take(&mut self.ui_mark_fav);
+        actions.ui_mark_junk = std::mem::take(&mut self.ui_mark_junk);
         actions
     }
 
@@ -385,12 +412,14 @@ impl InputCollector {
                 self.held.left = down;
                 if press {
                     self.ui_tab_toggle = true;
+                    self.ui_panel_switch = true;
                 }
             }
             KeyCode::KeyD => {
                 self.held.right = down;
                 if press {
                     self.ui_tab_toggle = true;
+                    self.ui_panel_switch = true;
                 }
             }
             KeyCode::ArrowUp => {
@@ -409,15 +438,27 @@ impl InputCollector {
                 self.arrow_left = down;
                 if press {
                     self.ui_tab_toggle = true;
+                    self.ui_panel_switch = true;
                 }
             }
             KeyCode::ArrowRight => {
                 self.arrow_right = down;
                 if press {
                     self.ui_tab_toggle = true;
+                    self.ui_panel_switch = true;
                 }
             }
-            KeyCode::Tab if press => self.ui_tab_toggle = true,
+            KeyCode::Tab if press => {
+                self.ui_tab_toggle = true;
+                self.ui_inventory_toggle = true;
+            }
+            KeyCode::KeyI if press => self.ui_inventory_toggle = true,
+            KeyCode::KeyC if press => self.ui_compare = true,
+            KeyCode::PageDown if press => self.ui_sort = self.ui_sort.saturating_add(1),
+            KeyCode::PageUp if press => self.ui_sort = self.ui_sort.saturating_sub(1),
+            KeyCode::KeyG | KeyCode::Backspace | KeyCode::Delete if press => self.ui_drop = true,
+            KeyCode::KeyV if press => self.ui_mark_fav = true,
+            KeyCode::KeyX if press => self.ui_mark_junk = true,
             KeyCode::Enter | KeyCode::NumpadEnter if press => self.ui_confirm = true,
             KeyCode::KeyE => {
                 self.held.up = down;
@@ -425,7 +466,12 @@ impl InputCollector {
                     self.interact = true;
                 }
             }
-            KeyCode::KeyQ => self.held.down = down,
+            KeyCode::KeyQ => {
+                self.held.down = down;
+                if press {
+                    self.ui_sort = self.ui_sort.saturating_add(1);
+                }
+            }
             KeyCode::KeyR if press => self.reload = true,
             KeyCode::KeyF if press => self.phaselock = true,
             KeyCode::Digit1 if press => self.slot_select = Some(1),
@@ -491,6 +537,13 @@ impl InputCollector {
         self.ui_tab_toggle = false;
         self.ui_confirm = false;
         self.ui_cancel = false;
+        self.ui_inventory_toggle = false;
+        self.ui_panel_switch = false;
+        self.ui_compare = false;
+        self.ui_sort = 0;
+        self.ui_drop = false;
+        self.ui_mark_fav = false;
+        self.ui_mark_junk = false;
         self.want_grab = false;
     }
 
@@ -550,6 +603,13 @@ impl InputCollector {
             actions.ui_tab_toggle = std::mem::take(&mut self.ui_tab_toggle);
             actions.ui_confirm = std::mem::take(&mut self.ui_confirm);
             actions.ui_cancel = std::mem::take(&mut self.ui_cancel);
+            actions.ui_inventory_toggle = std::mem::take(&mut self.ui_inventory_toggle);
+            actions.ui_panel_switch = std::mem::take(&mut self.ui_panel_switch);
+            actions.ui_compare = std::mem::take(&mut self.ui_compare);
+            actions.ui_sort = std::mem::take(&mut self.ui_sort);
+            actions.ui_drop = std::mem::take(&mut self.ui_drop);
+            actions.ui_mark_fav = std::mem::take(&mut self.ui_mark_fav);
+            actions.ui_mark_junk = std::mem::take(&mut self.ui_mark_junk);
             bridge.push(actions);
         }
         out.toggle_fly = std::mem::take(&mut self.toggle_fly);
@@ -657,6 +717,13 @@ pub struct PlayWorld {
     ui_tab_toggle_latched: bool,
     ui_confirm_latched: bool,
     ui_cancel_latched: bool,
+    ui_inventory_toggle_latched: bool,
+    ui_panel_switch_latched: bool,
+    ui_compare_latched: bool,
+    ui_sort_latched: i32,
+    ui_drop_latched: bool,
+    ui_mark_fav_latched: bool,
+    ui_mark_junk_latched: bool,
     action_bridge: Option<ActionBridge>,
     /// Turn received and not yet stepped, rotator units (yaw, pitch).
     turn: (i32, i32),
@@ -701,8 +768,12 @@ pub struct PlayWorld {
     loot: LootWorldState,
     /// Interactive Sanctuary vending machines & shop overlay state (lane I2; UNVERIFIED host stand-in).
     vendors: VendorsState,
+    /// Maya's authoritative equipped gear & expandable backpack inventory state (lane INV2; UNVERIFIED host stand-in).
+    inventory: InventoryState,
     /// Player Credits wallet (`$` balance; lane I2, UNVERIFIED host stand-in).
     player_money: u32,
+    /// Player Eridium balance for Crazy Earl's Black Market SDUs (lane INV2, UNVERIFIED host stand-in).
+    player_eridium: u32,
     /// Host-tracked player HP & max HP for health vials and Dr. Zed's Health Now! (synced to `HudSnapshot`).
     host_health: f32,
     host_max_health: f32,
@@ -749,6 +820,13 @@ impl PlayWorld {
             ui_tab_toggle_latched: false,
             ui_confirm_latched: false,
             ui_cancel_latched: false,
+            ui_inventory_toggle_latched: false,
+            ui_panel_switch_latched: false,
+            ui_compare_latched: false,
+            ui_sort_latched: 0,
+            ui_drop_latched: false,
+            ui_mark_fav_latched: false,
+            ui_mark_junk_latched: false,
             action_bridge: None,
             turn: (0, 0),
             fly: None,
@@ -778,7 +856,9 @@ impl PlayWorld {
             pending_collision_toggles: Vec::new(),
             loot: LootWorldState::empty(),
             vendors: VendorsState::empty(),
+            inventory: InventoryState::new(),
             player_money: DEFAULT_STARTING_MONEY,
+            player_eridium: DEFAULT_STARTING_ERIDIUM,
             host_health: crate::hud_movie::PLAY_FALLBACK_HEALTH,
             host_max_health: crate::hud_movie::PLAY_FALLBACK_HEALTH,
             host_heal_bonus: 0.0,
@@ -853,6 +933,28 @@ impl PlayWorld {
     /// Current `$` Credits wallet balance.
     pub fn player_money(&self) -> u32 {
         self.player_money
+    }
+
+    /// Attaches Maya's equipped gear and expandable backpack inventory state (lane INV2; UNVERIFIED host stand-in).
+    pub fn with_inventory(mut self, inventory: InventoryState) -> PlayWorld {
+        self.inventory = inventory;
+        self
+    }
+
+    /// Read-only view of Maya's inventory and backpack state.
+    pub fn inventory(&self) -> &InventoryState {
+        &self.inventory
+    }
+
+    /// Overrides the starting Eridium balance (default [`DEFAULT_STARTING_ERIDIUM`] = `8`).
+    pub fn with_eridium(mut self, eridium: u32) -> PlayWorld {
+        self.player_eridium = eridium;
+        self
+    }
+
+    /// Current Eridium balance.
+    pub fn player_eridium(&self) -> u32 {
+        self.player_eridium
     }
 
     /// Overrides host-tracked player health / max health (useful for testing Health Vial / Dr. Zed healing).
@@ -1093,21 +1195,56 @@ impl PlayWorld {
             LootPickupKind::Weapon { slot } => {
                 let title = slot.formatted_title();
                 let rarity = slot.rarity_name.clone();
-                if let Some(loadout) = self.loadout.as_mut() {
-                    if loadout.slots.len() < MAX_LOADOUT_SLOTS {
-                        loadout.slots.push(*slot);
-                        let new_idx = loadout.slots.len() - 1;
-                        loadout.select_slot(new_idx);
-                    } else {
-                        let active = loadout.active_index().min(loadout.slots.len() - 1);
-                        loadout.slots[active] = *slot;
+                match self.inventory.add_weapon(*slot, &mut self.loadout) {
+                    Ok(InventoryAddResult::Equipped { .. }) => {
+                        self.sync_loadout_mutation(frame_arms_action);
+                        if self.echo {
+                            println!("loot: equipped [{rarity}] {title}");
+                        }
                     }
-                } else {
-                    self.loadout = Some(PlayLoadout::new(vec![*slot]));
+                    Ok(InventoryAddResult::Backpack { .. }) => {
+                        self.inventory.set_toast(format!("ADDED TO BACKPACK: {title}"), false);
+                        if self.echo {
+                            println!(
+                                "loot: added [{rarity}] {title} to backpack ({}/{})",
+                                self.inventory.used(),
+                                self.inventory.capacity()
+                            );
+                        }
+                    }
+                    Err(slot) => {
+                        // Defensive fallback if backpack became full before collection completed.
+                        let [fwd, _, _] = rotator_axes(self.mover.view);
+                        self.loot
+                            .spawn_dropped_weapon(slot, self.mover.eye(), fwd, &self.world);
+                        if self.echo {
+                            println!("loot: backpack full, could not pick up [{rarity}] {title}");
+                        }
+                    }
                 }
-                self.sync_loadout_mutation(frame_arms_action);
-                if self.echo {
-                    println!("loot: equipped [{rarity}] {title}");
+            }
+            LootPickupKind::Gear { item } => {
+                let title = item.title.clone();
+                let rarity = item.rarity_name.clone();
+                match self.inventory.add_gear_to_backpack(*item) {
+                    Ok(_) => {
+                        self.inventory.set_toast(format!("ADDED TO BACKPACK: {title}"), false);
+                        if self.echo {
+                            println!(
+                                "loot: added [{rarity}] {title} to backpack ({}/{})",
+                                self.inventory.used(),
+                                self.inventory.capacity()
+                            );
+                        }
+                    }
+                    Err(item) => {
+                        let [fwd, _, _] = rotator_axes(self.mover.view);
+                        self.loot
+                            .spawn_dropped_gear(item, self.mover.eye(), fwd, &self.world);
+                        if self.echo {
+                            println!("loot: backpack full, could not pick up [{rarity}] {title}");
+                        }
+                    }
                 }
             }
         }
@@ -1351,8 +1488,9 @@ impl PlayWorld {
                 None => Some(FlyCamera::at(self.view(1.0).eye, self.view(1.0).rotation)),
             };
         }
-        // Gate pawn inputs through active DownConstraints or open Vendor Overlay (debug FlyCamera bypasses).
-        let effective = if self.vendors.is_open() && self.fly.is_none() {
+        // Gate pawn inputs through active DownConstraints or open Vendor/Inventory Overlay (debug FlyCamera bypasses).
+        let modal_open = (self.vendors.is_open() || self.inventory.is_open()) && self.fly.is_none();
+        let effective = if modal_open {
             PlayInput::default()
         } else if self.down_constraints_active && self.fly.is_none() {
             self.down_constraints.gate_play_input(*input)
@@ -1362,7 +1500,7 @@ impl PlayWorld {
         self.held = effective;
         self.fire = effective.fire;
         self.fire_latched |= effective.fire;
-        if self.vendors.is_open() && self.fly.is_none() {
+        if modal_open {
             self.fire = false;
             self.fire_latched = false;
             self.jump = false;
@@ -1413,6 +1551,15 @@ impl PlayWorld {
         self.ui_tab_toggle_latched |= actions.ui_tab_toggle;
         self.ui_confirm_latched |= actions.ui_confirm;
         self.ui_cancel_latched |= actions.ui_cancel;
+        self.ui_inventory_toggle_latched |= actions.ui_inventory_toggle;
+        self.ui_panel_switch_latched |= actions.ui_panel_switch;
+        self.ui_compare_latched |= actions.ui_compare;
+        if actions.ui_sort != 0 {
+            self.ui_sort_latched = self.ui_sort_latched.saturating_add(actions.ui_sort);
+        }
+        self.ui_drop_latched |= actions.ui_drop;
+        self.ui_mark_fav_latched |= actions.ui_mark_fav;
+        self.ui_mark_junk_latched |= actions.ui_mark_junk;
     }
 
     /// The view at `alpha` (0: the step before the last, 1: the last) of the way between the last two steps.
@@ -1510,6 +1657,15 @@ impl Simulation for PlayWorld {
             let ui_tab_toggle = std::mem::take(&mut self.ui_tab_toggle_latched);
             let ui_confirm = std::mem::take(&mut self.ui_confirm_latched);
             let ui_cancel = std::mem::take(&mut self.ui_cancel_latched);
+            let ui_inventory_toggle = std::mem::take(&mut self.ui_inventory_toggle_latched);
+            let ui_panel_switch = std::mem::take(&mut self.ui_panel_switch_latched);
+            let ui_compare = std::mem::take(&mut self.ui_compare_latched);
+            let ui_sort = std::mem::take(&mut self.ui_sort_latched);
+            let ui_drop = std::mem::take(&mut self.ui_drop_latched);
+            let ui_mark_fav = std::mem::take(&mut self.ui_mark_fav_latched);
+            let ui_mark_junk = std::mem::take(&mut self.ui_mark_junk_latched);
+
+            self.inventory.step(DEFAULT_STEP_SECONDS);
 
             // Interaction priority #1: when the interactive vendor menu is open, pause movement/mouselook/firing
             // and consume W/S/Up/Down, Tab/A/D/Left/Right, Enter/E, and Esc exclusively for the shop!
@@ -1531,18 +1687,20 @@ impl Simulation for PlayWorld {
                         self.vendors.toggle_tab();
                     }
                     if ui_nav != 0 {
-                        let lo_len = self.loadout.as_ref().map_or(0, PlayLoadout::len);
-                        self.vendors.move_selection(ui_nav, lo_len);
+                        let sell_len = self.loadout.as_ref().map_or(0, PlayLoadout::len) + self.inventory.used();
+                        self.vendors.move_selection(ui_nav, sell_len);
                     }
                     if ui_confirm || actions.interact {
                         let hp_before = self.host_health;
                         let mut ctx = VendorTransactionContext {
                             player_money: &mut self.player_money,
+                            player_eridium: &mut self.player_eridium,
                             player_health: &mut self.host_health,
                             player_max_health: self.host_max_health,
                             ammo_reserves: &mut self.ammo_reserves,
                             ammo_caps: &self.ammo_caps,
                             loadout: self.loadout.as_mut(),
+                            inventory: Some(&mut self.inventory),
                         };
                         if let Some(outcome) = self.vendors.confirm(&mut ctx) {
                             frame_world_audio_cues.push(outcome.audio_cue);
@@ -1567,12 +1725,112 @@ impl Simulation for PlayWorld {
                                 }
                             }
                             if self.echo {
-                                println!("vendor: {} (wallet: ${})", outcome.toast, self.player_money);
+                                println!(
+                                    "vendor: {} (wallet: ${}, eridium: {})",
+                                    outcome.toast, self.player_money, self.player_eridium
+                                );
                             }
                         }
                     }
                 }
                 actions.interact = false;
+            }
+
+            // Interaction priority #1b: Inventory & Backpack ECHO menu (mutually exclusive with Vendor).
+            let mut inventory_was_open = false;
+            if !vendor_was_open && self.fly.is_none() {
+                let mut toggled_this_step = false;
+                if ui_inventory_toggle {
+                    toggled_this_step = true;
+                    let active_slot = self.loadout.as_ref().map(PlayLoadout::active_index);
+                    if let Some(cue) = self.inventory.toggle(active_slot) {
+                        frame_world_audio_cues.push(cue);
+                    }
+                    self.turn = (0, 0);
+                }
+                if self.inventory.is_open() {
+                    inventory_was_open = true;
+                    input = MoveInput::default();
+                    held = false;
+                    actions.reload = false;
+                    actions.phaselock = false;
+                    actions.slot_select = None;
+                    slot_cycle = 0;
+
+                    if !toggled_this_step {
+                        let lo_len = self.loadout.as_ref().map_or(0, PlayLoadout::len);
+                        if ui_cancel {
+                            if let Some(cue) = self.inventory.cancel_or_close() {
+                                frame_world_audio_cues.push(cue);
+                            }
+                        } else {
+                            if ui_panel_switch {
+                                self.inventory.switch_panel();
+                            }
+                            if ui_nav != 0 {
+                                self.inventory.move_selection(ui_nav, lo_len);
+                            }
+                            if ui_sort != 0 {
+                                self.inventory.cycle_sort(ui_sort);
+                            }
+                            if ui_compare {
+                                self.inventory.toggle_compare();
+                            }
+                            if ui_mark_fav {
+                                self.inventory.cycle_mark(true, lo_len);
+                            }
+                            if ui_mark_junk {
+                                self.inventory.cycle_mark(false, lo_len);
+                            }
+                            if ui_drop
+                                && let Some((dropped, loadout_changed)) =
+                                    self.inventory.drop_selected(&mut self.loadout)
+                            {
+                                let title = dropped.title();
+                                let [fwd, _, _] = rotator_axes(self.mover.view);
+                                let eye = self.mover.eye();
+                                match dropped {
+                                    DroppedInventoryItem::Weapon(slot) => {
+                                        self.loot.spawn_dropped_weapon(*slot, eye, fwd, &self.world);
+                                    }
+                                    DroppedInventoryItem::Gear(gear) => {
+                                        self.loot.spawn_dropped_gear(gear, eye, fwd, &self.world);
+                                    }
+                                }
+                                frame_world_audio_cues.push(WorldAudioCue::InventoryDrop);
+                                if loadout_changed {
+                                    self.sync_loadout_mutation(&mut frame_arms_action);
+                                }
+                                if self.echo {
+                                    println!("inventory: dropped {title} to ground");
+                                }
+                            }
+                            if ui_confirm || actions.interact {
+                                let outcome = self.inventory.confirm_action(&mut self.loadout);
+                                if let Some(cue) = outcome.audio_cue {
+                                    frame_world_audio_cues.push(cue);
+                                }
+                                if outcome.loadout_changed {
+                                    self.sync_loadout_mutation(&mut frame_arms_action);
+                                } else if outcome.active_slot_changed {
+                                    self.weapon_feel.kick_equip();
+                                    self.crosshair_bloom = 0.0;
+                                    if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
+                                        self.gun = slot.gun.clone();
+                                        self.pending_gun_swap = Some(slot.gun.clone());
+                                    }
+                                    frame_arms_action = Some(ArmsAction::Equip);
+                                }
+                                if self.echo
+                                    && let Some(toast) = outcome.toast
+                                {
+                                    println!("inventory: {toast}");
+                                }
+                            }
+                        }
+                    }
+                    actions.interact = false;
+                }
             }
 
             if self.down_constraints_active {
@@ -1951,8 +2209,9 @@ impl Simulation for PlayWorld {
                 self.vendors.step(DEFAULT_STEP_SECONDS);
             }
 
-            let mut interact_consumed = vendor_was_open || gameplay_interact_used;
-            if self.fly.is_none() && !vendor_was_open {
+            let modal_open = vendor_was_open || inventory_was_open;
+            let mut interact_consumed = modal_open || gameplay_interact_used;
+            if self.fly.is_none() && !modal_open {
                 let hud_has_target = self
                     .last_hud
                     .as_ref()
@@ -1974,17 +2233,32 @@ impl Simulation for PlayWorld {
                     };
 
                     if actions.interact && !interact_consumed {
-                        // Priority #3: live ground loot pickup.
-                        if matches!(loot_aim, Some(LootAimTarget::Pickup(_)))
-                            && let Some(collected) = self.loot.collect_aimed_pickup()
-                        {
-                            frame_world_audio_cues.push(collected.audio_cue);
-                            self.apply_collected_pickup(collected, &mut frame_arms_action);
-                            {
-                                let mut stats = self.stats.borrow_mut();
-                                stats.interact_uses = stats.interact_uses.saturating_add(1);
+                        // Priority #3: live ground loot pickup (checks backpack capacity before removing item!).
+                        if matches!(loot_aim, Some(LootAimTarget::Pickup(_))) {
+                            let blocked_by_full_backpack = self.loot.peek_aimed_pickup().is_some_and(|p| match &p.kind {
+                                LootPickupKind::Weapon { .. } => {
+                                    self.loadout.as_ref().map_or(0, PlayLoadout::len) >= MAX_LOADOUT_SLOTS
+                                        && self.inventory.is_full()
+                                }
+                                LootPickupKind::Gear { .. } => self.inventory.is_full(),
+                                _ => false,
+                            });
+                            if blocked_by_full_backpack {
+                                frame_world_audio_cues.push(WorldAudioCue::VendorDenied);
+                                self.inventory.set_toast("BACKPACK FULL", true);
+                                if self.echo {
+                                    println!("loot: BACKPACK FULL (cannot pick up item)");
+                                }
+                                interact_consumed = true;
+                            } else if let Some(collected) = self.loot.collect_aimed_pickup() {
+                                frame_world_audio_cues.push(collected.audio_cue);
+                                self.apply_collected_pickup(collected, &mut frame_arms_action);
+                                {
+                                    let mut stats = self.stats.borrow_mut();
+                                    stats.interact_uses = stats.interact_uses.saturating_add(1);
+                                }
+                                interact_consumed = true;
                             }
-                            interact_consumed = true;
                         }
                         // Priority #4: vending machine.
                         else if vendor_aim.is_some()
@@ -2120,8 +2394,27 @@ impl Simulation for PlayWorld {
             fly.advance(&controls, real_dt.as_secs_f32());
         }
         let view = self.view(self.accumulator / dt);
-        let vendor_ui = self.vendors.overlay_view(self.player_money, self.loadout.as_ref());
-        let interact_prompt = if vendor_ui.is_some() || self.fly.is_some() {
+        let vendor_ui = self.vendors.overlay_view_with_inventory(
+            self.player_money,
+            self.player_eridium,
+            self.loadout.as_ref(),
+            Some(&self.inventory),
+        );
+        let player_level = self
+            .last_hud
+            .as_ref()
+            .and_then(|h| h.exp_level)
+            .filter(|&lvl| lvl > 0)
+            .map_or(crate::loadout::DEFAULT_LOADOUT_LEVEL, |lvl| lvl as u32);
+        let inventory_ui = self.inventory.build_overlay_view(
+            self.loadout.as_ref(),
+            self.player_money,
+            self.player_eridium,
+            player_level,
+            &self.ammo_reserves,
+            &self.ammo_caps,
+        );
+        let interact_prompt = if vendor_ui.is_some() || inventory_ui.is_some() || self.fly.is_some() {
             None
         } else {
             let hud_prompt = self
@@ -2200,6 +2493,7 @@ impl Simulation for PlayWorld {
             loot_transform_updates: frame_loot_updates,
             loot_beams,
             vendor_ui,
+            inventory_ui,
             loadout_revision: self.loadout_revision,
             loadout_slots_sync,
         })

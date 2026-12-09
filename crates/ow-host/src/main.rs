@@ -1297,12 +1297,42 @@ fn play(
     );
     drawer = drawer.with_audio(audio);
     let action_bridge = ActionBridge::default();
+    let backpack_seed = ow_host::loadout::DEFAULT_LOADOUT_SEED ^ 0x4241_434B_5041_434B;
+    let rolled_pool = ow_host::loadout::roll_weapon_pool(
+        &install.cooked,
+        backpack_seed,
+        ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+        6,
+        &[],
+    );
+    let mut starter_backpack_weapons = Vec::with_capacity(3);
+    for wanted in [
+        ow_host::loadout::WeaponFamily::SniperRifle,
+        ow_host::loadout::WeaponFamily::Launcher,
+        ow_host::loadout::WeaponFamily::Pistol,
+    ] {
+        if let Some(slot) = rolled_pool.iter().find(|s| s.weapon_type == wanted) {
+            starter_backpack_weapons.push(slot.clone());
+        }
+    }
+    let inventory_state = ow_host::inventory::InventoryState::with_starter_items(
+        ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+        starter_backpack_weapons,
+    );
+    println!(
+        "inventory: {} equipped, {}/{} backpack ({} eridium)",
+        play_loadout.as_ref().map_or(0, ow_host::loadout::PlayLoadout::len),
+        inventory_state.used(),
+        inventory_state.capacity(),
+        ow_host::inventory::DEFAULT_STARTING_ERIDIUM,
+    );
     let mut sim = PlayWorld::new(collision.world, mover, None, Rc::clone(&stats))
         .with_gun(gun, labels, !scripted)
         .with_action_bridge(action_bridge.clone())
         .with_doors(doors)
         .with_loot(loot_state)
         .with_vendors(vendors_state)
+        .with_inventory(inventory_state)
         .with_fov_deg(window.fov_deg);
     if let Some(loadout) = play_loadout {
         sim = sim.with_loadout(loadout);

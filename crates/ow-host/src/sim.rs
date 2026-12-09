@@ -22,6 +22,7 @@ use crate::anim::arms::ArmsAction;
 use crate::anim::pawns::WorldPawnSnapshot;
 use crate::doors::{DoorAudioCue, DoorTransformUpdate};
 use crate::down::DownPhase;
+use crate::inventory::InventoryOverlayView;
 use crate::loadout::{LoadoutSlot, WeaponFamily};
 use crate::loot::{LootBeamVisual, LootTransformUpdate};
 use crate::vendors::VendorOverlayView;
@@ -59,6 +60,14 @@ pub enum WorldAudioCue {
     VendorClose,
     /// Maya pressed Phaselock (`F`) with no valid hostile enemy target in view (lane F2; UNVERIFIED).
     PhaselockMiss,
+    /// Inventory / ECHO StatusMenu opened (lane INV2; UNVERIFIED).
+    InventoryOpen,
+    /// Inventory / ECHO StatusMenu closed (lane INV2; UNVERIFIED).
+    InventoryClose,
+    /// Weapon or gear equipped / swapped in Inventory (lane INV2; UNVERIFIED).
+    InventoryEquip,
+    /// Item dropped from Inventory into the 3D world (lane INV2; UNVERIFIED).
+    InventoryDrop,
 }
 
 /// One-shot Wave-2 gameplay action presses gathered since the last step (lane H-PLAY-SYNC, extended by G4/I2).
@@ -83,6 +92,20 @@ pub struct PlayActions {
     pub ui_confirm: bool,
     /// Vendor/UI cancel/close press (`Escape`; lane I2).
     pub ui_cancel: bool,
+    /// Inventory toggle press (`I`, or `Tab` when vendor menu is not open; lane INV2).
+    pub ui_inventory_toggle: bool,
+    /// Inventory panel switch (`A`/`D` or `ArrowLeft`/`ArrowRight`; lane INV2).
+    pub ui_panel_switch: bool,
+    /// Inventory compare toggle (`C`; lane INV2).
+    pub ui_compare: bool,
+    /// Inventory backpack sort cycle (`Q`/`PageDown` -> `+1`, `PageUp` -> `-1`; lane INV2).
+    pub ui_sort: i32,
+    /// Inventory drop selected item (`G`/`Backspace`/`Delete`; lane INV2).
+    pub ui_drop: bool,
+    /// Inventory toggle Favorite mark (`V`; lane INV2).
+    pub ui_mark_fav: bool,
+    /// Inventory toggle Junk mark (`X`; lane INV2).
+    pub ui_mark_junk: bool,
 }
 
 impl PlayActions {
@@ -98,10 +121,17 @@ impl PlayActions {
             ui_tab_toggle: false,
             ui_confirm: false,
             ui_cancel: false,
+            ui_inventory_toggle: false,
+            ui_panel_switch: false,
+            ui_compare: false,
+            ui_sort: 0,
+            ui_drop: false,
+            ui_mark_fav: false,
+            ui_mark_junk: false,
         }
     }
 
-    /// True when any action press, weapon-slot change, or vendor UI press is set.
+    /// True when any action press, weapon-slot change, vendor UI, or inventory UI press is set.
     pub const fn any(&self) -> bool {
         self.interact
             || self.reload
@@ -112,6 +142,13 @@ impl PlayActions {
             || self.ui_tab_toggle
             || self.ui_confirm
             || self.ui_cancel
+            || self.ui_inventory_toggle
+            || self.ui_panel_switch
+            || self.ui_compare
+            || self.ui_sort != 0
+            || self.ui_drop
+            || self.ui_mark_fav
+            || self.ui_mark_junk
     }
 }
 
@@ -215,6 +252,9 @@ pub struct Snapshot {
     pub loot_beams: Vec<LootBeamVisual>,
     /// Active interactive vendor shop overlay view while shopping, or `None` during normal play (lane I2; UNVERIFIED).
     pub vendor_ui: Option<VendorOverlayView>,
+    /// Active interactive inventory & backpack overlay view while open, or `None` during normal play (lane INV2;
+    /// UNVERIFIED).
+    pub inventory_ui: Option<InventoryOverlayView>,
     /// Monotonic revision counter incremented whenever Maya's 4-slot loadout changes (pickup/buy/sell) so
     /// `PlayDrawer` rebuilds changed 3D Gestalt weapon slots seamlessly (lane I2; UNVERIFIED).
     pub loadout_revision: u64,
@@ -423,6 +463,7 @@ impl Simulation for StubWorld {
             loot_transform_updates: Vec::new(),
             loot_beams: Vec::new(),
             vendor_ui: None,
+            inventory_ui: None,
             loadout_revision: 0,
             loadout_slots_sync: None,
         })
@@ -446,6 +487,7 @@ const _: fn() = || {
     is_send::<LootBeamVisual>();
     is_send::<LootTransformUpdate>();
     is_send::<VendorOverlayView>();
+    is_send::<InventoryOverlayView>();
     is_send::<SimError>();
 };
 

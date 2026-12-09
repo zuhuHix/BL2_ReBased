@@ -94,6 +94,10 @@ pub enum PlayAudioCue {
     VendorSell,
     VendorDenied,
     VendorClose,
+    InventoryOpen,
+    InventoryClose,
+    InventoryEquip,
+    InventoryDrop,
     UiClick,
     SanctuaryAmbience,
 }
@@ -127,6 +131,10 @@ impl PlayAudioCue {
         PlayAudioCue::VendorSell,
         PlayAudioCue::VendorDenied,
         PlayAudioCue::VendorClose,
+        PlayAudioCue::InventoryOpen,
+        PlayAudioCue::InventoryClose,
+        PlayAudioCue::InventoryEquip,
+        PlayAudioCue::InventoryDrop,
         PlayAudioCue::UiClick,
         PlayAudioCue::SanctuaryAmbience,
     ];
@@ -172,6 +180,10 @@ impl PlayAudioCue {
             PlayAudioCue::VendorSell => "vendor_sell",
             PlayAudioCue::VendorDenied => "vendor_denied",
             PlayAudioCue::VendorClose => "vendor_close",
+            PlayAudioCue::InventoryOpen => "inventory_open",
+            PlayAudioCue::InventoryClose => "inventory_close",
+            PlayAudioCue::InventoryEquip => "inventory_equip",
+            PlayAudioCue::InventoryDrop => "inventory_drop",
             PlayAudioCue::UiClick => "ui_click",
             PlayAudioCue::SanctuaryAmbience => "sanctuary_ambience",
         }
@@ -316,6 +328,24 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_UI_BackMenu_Close_Main",
             "Ak_Play_UI_Generic_Back",
         ],
+        PlayAudioCue::InventoryOpen => &[
+            "Ak_Play_UI_BackMenu_Open_Main",
+            "Ak_Play_UI_Vending_Open",
+        ],
+        PlayAudioCue::InventoryClose => &[
+            "Ak_Play_UI_BackMenu_Close_Main",
+            "Ak_Play_UI_Generic_InGame_Close",
+            "Ak_Play_UI_Generic_Back",
+        ],
+        PlayAudioCue::InventoryEquip => &[
+            "Ak_Play_Obj_Pickup_Equip_Pistol",
+            "Ak_Play_Fol_Player_Weapon_Up",
+        ],
+        PlayAudioCue::InventoryDrop => &[
+            "Ak_Play_Obj_Drop_Ammo",
+            "Ak_Play_Obj_Pickup_Pistol",
+            "Ak_Play_UI_Generic_Back",
+        ],
         PlayAudioCue::UiClick => &[
             "Ak_Play_UI_Generic_InGame_Select",
             "Ak_Play_UI_Generic_Confirm",
@@ -362,6 +392,10 @@ pub const fn cue_default_gain(cue: PlayAudioCue) -> f32 {
         PlayAudioCue::VendorSell => 0.45,
         PlayAudioCue::VendorDenied => 0.45,
         PlayAudioCue::VendorClose => 0.42,
+        PlayAudioCue::InventoryOpen => 0.44,
+        PlayAudioCue::InventoryClose => 0.42,
+        PlayAudioCue::InventoryEquip => 0.45,
+        PlayAudioCue::InventoryDrop => 0.44,
         PlayAudioCue::UiClick => 0.40,
         PlayAudioCue::SanctuaryAmbience => 0.18,
     }
@@ -1055,6 +1089,10 @@ impl PlayAudioBridge {
                 WorldAudioCue::VendorDenied => PlayAudioCue::VendorDenied,
                 WorldAudioCue::VendorClose => PlayAudioCue::VendorClose,
                 WorldAudioCue::PhaselockMiss => PlayAudioCue::PhaselockMiss,
+                WorldAudioCue::InventoryOpen => PlayAudioCue::InventoryOpen,
+                WorldAudioCue::InventoryClose => PlayAudioCue::InventoryClose,
+                WorldAudioCue::InventoryEquip => PlayAudioCue::InventoryEquip,
+                WorldAudioCue::InventoryDrop => PlayAudioCue::InventoryDrop,
             };
             self.dispatch_frame_cue(cue);
         }
