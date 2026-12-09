@@ -3093,6 +3093,7 @@ impl PlayDrawer {
             self.inventory_ui.as_ref(),
         );
         let has_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_movies);
+        let has_hud_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_hud_movies);
         let bl2_state = ui
             .as_ref()
             .is_some_and(WindowedUiLayer::has_bl2_hud)
@@ -3158,7 +3159,7 @@ impl PlayDrawer {
                 self.hud.as_ref(),
                 self.loadout_hud.as_ref(),
                 has_3d_viewmodel,
-                !has_ui,
+                !has_hud_ui,
                 !bl2_hud_ready,
                 &vp,
             );
@@ -3548,7 +3549,7 @@ impl Drawer for PlayDrawer {
             self.ambient_vfx.as_ref(),
             &mut self.pawns,
         )?;
-        let mut ui_rendered = false;
+        let mut hud_ui_rendered = false;
         let mut bl2_hud_ready = false;
         let mut bl2_inv_ready = false;
         if let Some(ui) = &mut self.ui {
@@ -3565,8 +3566,9 @@ impl Drawer for PlayDrawer {
                 bl2_state.as_ref(),
                 self.inventory_ui.as_ref(),
             )? {
-                ui_rendered = !ui_snap.movies.is_empty() && ui_snap.backend_wgpu;
-                bl2_hud_ready = ui_rendered && ui.is_bl2_hud_ready();
+                let ui_rendered = !ui_snap.movies.is_empty() && ui_snap.backend_wgpu;
+                hud_ui_rendered = ui_snap.backend_wgpu && ui.has_active_hud_movies();
+                bl2_hud_ready = hud_ui_rendered && ui.is_bl2_hud_ready();
                 bl2_inv_ready = ui_rendered && ui.is_bl2_inventory_ready();
                 self.report.borrow_mut().ui = Some(ui_snap);
             }
@@ -3582,7 +3584,7 @@ impl Drawer for PlayDrawer {
                     self.hud.as_ref(),
                     self.loadout_hud.as_ref(),
                     has_3d_viewmodel,
-                    !ui_rendered,
+                    !hud_ui_rendered,
                     !bl2_hud_ready,
                     &vp,
                 );

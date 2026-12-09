@@ -26,6 +26,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use ow_core::num::{cos_f64, sin_f64};
 use ow_core::{NotYet, OrderedMap};
 use ow_ui::movie::{
     AdvanceReport, AsValue, GFX_BRIDGE_RECORD, MovieCallback, MovieDescriptor, MovieError,
@@ -102,7 +103,7 @@ impl UiScaleMode {
     }
 }
 
-/// Axis-aligned bounding box returned by AVM1 `MovieClip.getBounds()` in the clip's local space.
+/// Axis-aligned bounding box returned by AVM1 `MovieClip.getBounds()` in the clip's local or target space.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClipBounds {
     pub x_min: f64,
@@ -124,6 +125,169 @@ impl ClipBounds {
             && self.y_min.abs() < 1.0e6
             && self.x_max.abs() < 1.0e6
             && self.y_max.abs() < 1.0e6
+    }
+
+    /// Width of the bounding box (`x_max - x_min`).
+    pub fn width(&self) -> f64 {
+        self.x_max - self.x_min
+    }
+
+    /// Height of the bounding box (`y_max - y_min`).
+    pub fn height(&self) -> f64 {
+        self.y_max - self.y_min
+    }
+}
+
+/// Default perspective focal length on a `1280x720` stage for Scaleform's `_yrotation` 3D ECHO tilt
+/// (`640 / tan(27.5 deg) = 1229.0` px; `tools/hud_overlay/menu3d.js`; **UNVERIFIED** against Scaleform's internal FOV).
+pub const DEFAULT_MENU_3D_FOCAL_LENGTH: f32 = 1229.0;
+
+/// Reference stage width in pixels for [`Menu3dTilt`] perspective projection.
+pub const MENU_3D_STAGE_WIDTH: f32 = 1280.0;
+
+/// Reference stage height in pixels for [`Menu3dTilt`] perspective projection.
+pub const MENU_3D_STAGE_HEIGHT: f32 = 720.0;
+
+/// Optional 3D ECHO perspective tilt about the vertical axis (`_yrotation` in Scaleform `StatusMenu.swf`),
+/// matching `tools/hud_overlay/menu3d.js` (`FOCAL_LENGTH = 1229.0` on a `1280x720` stage; **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Menu3dTilt {
+    /// Rotation about the vertical Y axis in degrees (typically ~11.0 for `inventory`).
+    pub y_rotation_deg: f32,
+    /// Horizontal rotation origin in `1280x720` stage pixels (`inventory._x`).
+    pub origin_x: f32,
+    /// Vertical rotation origin in `1280x720` stage pixels (`inventory._y`).
+    pub origin_y: f32,
+    /// Perspective focal length in `1280x720` stage pixels (`1229.0`).
+    pub focal_length: f32,
+}
+
+impl Default for Menu3dTilt {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl Menu3dTilt {
+    /// Zero-rotation identity projection on a `1280x720` stage.
+    pub const fn identity() -> Self {
+        Self {
+            y_rotation_deg: 0.0,
+            origin_x: MENU_3D_STAGE_WIDTH * 0.5,
+            origin_y: MENU_3D_STAGE_HEIGHT * 0.5,
+            focal_length: DEFAULT_MENU_3D_FOCAL_LENGTH,
+        }
+    }
+
+    /// Constructs a [`Menu3dTilt`] from live movie `_yrotation`, `_x`, `_y` readings, falling back to
+    /// [`Self::identity`] if any coordinate is non-finite.
+    pub fn from_movie_pose(y_rotation_deg: f64, origin_x: f64, origin_y: f64) -> Self {
+        if !y_rotation_deg.is_finite() || !origin_x.is_finite() || !origin_y.is_finite() {
+            return Self::identity();
+        }
+        Self {
+            y_rotation_deg: y_rotation_deg as f32,
+            origin_x: origin_x as f32,
+            origin_y: origin_y as f32,
+            focal_length: DEFAULT_MENU_3D_FOCAL_LENGTH,
+        }
+    }
+
+    /// True when the tilt is well-formed, non-zero, and keeps all 4 stage corners safely in front of
+    /// the camera plane (`w > 0.05`).
+    pub fn is_active(&self) -> bool {
+        if !self.y_rotation_deg.is_finite()
+            || !self.origin_x.is_finite()
+            || !self.origin_y.is_finite()
+            || !self.focal_length.is_finite()
+            || self.focal_length <= 1.0
+            || self.y_rotation_deg.abs() <= 1.0e-4
+            || self.y_rotation_deg.abs() >= 80.0
+        {
+            return false;
+        }
+        let sin_a = sin_f64(f64::from(self.y_rotation_deg).to_radians());
+        let f = f64::from(self.focal_length);
+        let ox = f64::from(self.origin_x);
+        let w_left = 1.0 + ((0.0 - ox) * sin_a) / f;
+        let w_right = 1.0 + ((f64::from(MENU_3D_STAGE_WIDTH) - ox) * sin_a) / f;
+        w_left > 0.05 && w_right > 0.05
+    }
+
+    /// Forward projection from unturned `1280x720` movie coordinates to tilted `1280x720` screen coordinates
+    /// (`tools/hud_overlay/menu3d.js` `toScreen`).
+    pub fn to_screen(&self, x: f64, y: f64) -> (f64, f64) {
+        if !self.is_active() {
+            return (x, y);
+        }
+        let a = f64::from(self.y_rotation_deg).to_radians();
+        let sin_a = sin_f64(a);
+        let cos_a = cos_f64(a);
+        let ox = f64::from(self.origin_x);
+        let oy = f64::from(self.origin_y);
+        let f = f64::from(self.focal_length);
+        let dx = x - ox;
+        let dy = y - oy;
+        let denom = f + dx * sin_a;
+        if denom.abs() < 1.0e-6 {
+            return (x, y);
+        }
+        let k = f / denom;
+        (ox + dx * cos_a * k, oy + dy * k)
+    }
+
+    /// Inverse projection from tilted `1280x720` screen coordinates back to unturned movie coordinates
+    /// (`tools/hud_overlay/menu3d.js` `toMovie`).
+    pub fn to_movie(&self, xs: f64, ys: f64) -> (f64, f64) {
+        if !self.is_active() {
+            return (xs, ys);
+        }
+        let a = f64::from(self.y_rotation_deg).to_radians();
+        let sin_a = sin_f64(a);
+        let cos_a = cos_f64(a);
+        let ox = f64::from(self.origin_x);
+        let oy = f64::from(self.origin_y);
+        let f = f64::from(self.focal_length);
+        let ds = xs - ox;
+        let denom = cos_a * f - ds * sin_a;
+        if denom.abs() < 1.0e-6 {
+            return (xs, ys);
+        }
+        let d = (ds * f) / denom;
+        (ox + d, oy + ((ys - oy) * (f + d * sin_a)) / f)
+    }
+
+    /// Projects a `1280x720` movie-space [`ClipBounds`] rectangle to its screen-space AABB
+    /// (`tools/hud_overlay/menu3d.js` `projectBounds`).
+    pub fn project_bounds(&self, bounds: ClipBounds) -> ClipBounds {
+        let corners = [
+            self.to_screen(bounds.x_min, bounds.y_min),
+            self.to_screen(bounds.x_max, bounds.y_min),
+            self.to_screen(bounds.x_max, bounds.y_max),
+            self.to_screen(bounds.x_min, bounds.y_max),
+        ];
+        let mut x_min = f64::INFINITY;
+        let mut y_min = f64::INFINITY;
+        let mut x_max = f64::NEG_INFINITY;
+        let mut y_max = f64::NEG_INFINITY;
+        for (px, py) in corners {
+            x_min = x_min.min(px);
+            y_min = y_min.min(py);
+            x_max = x_max.max(px);
+            y_max = y_max.max(py);
+        }
+        ClipBounds {
+            x_min,
+            y_min,
+            x_max,
+            y_max,
+        }
+    }
+
+    /// Convenience helper returning `[x0, y0, x1, y1]` in `1280x720` screen pixels.
+    pub fn project_rect_f32(&self, bounds: ClipBounds) -> [f32; 4] {
+        let p = self.project_bounds(bounds);
+        [p.x_min as f32, p.y_min as f32, p.x_max as f32, p.y_max as f32]
     }
 }
 
@@ -1351,6 +1515,12 @@ fn build_bridge_fn_body() -> Vec<u8> {
     a.op(OP_EQUALS2);
     a.branch(OP_IF, "do_keys");
 
+    // if (op == "bounds") goto do_bounds (invokes r7.getBounds(targetClip) where targetClip is resolved from r3)
+    a.push_reg(1);
+    a.push_str("bounds");
+    a.op(OP_EQUALS2);
+    a.branch(OP_IF, "do_bounds");
+
     // "invoke": if (typeof(r7) != "function") return undefined
     a.push_reg(7);
     a.op(OP_TYPE_OF);
@@ -1521,6 +1691,72 @@ fn build_bridge_fn_body() -> Vec<u8> {
     a.label("keys_done");
     a.push_reg(8);
     a.op(OP_RETURN);
+
+    a.label("do_bounds");
+    // r7 is MovieClip A; r3 is Array of path segments for target coordinate space MovieClip B (empty => _root).
+    a.push_reg(7);
+    a.push_null();
+    a.op(OP_EQUALS2);
+    a.branch(OP_IF, "ret_undef");
+
+    // r8 = _root
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.store_reg(8);
+    a.op(OP_POP);
+
+    // r5 = 0; r6 = r3.length
+    a.push_i32(0);
+    a.store_reg(5);
+    a.op(OP_POP);
+    a.push_reg(3);
+    a.push_str("length");
+    a.op(OP_GET_MEMBER);
+    a.store_reg(6);
+    a.op(OP_POP);
+
+    a.label("bounds_walk");
+    a.push_reg(5);
+    a.push_reg(6);
+    a.op(OP_LESS2);
+    a.op(OP_NOT);
+    a.branch(OP_IF, "bounds_call");
+
+    a.push_reg(8);
+    a.push_null();
+    a.op(OP_EQUALS2);
+    a.branch(OP_IF, "ret_undef");
+
+    // r8 = r8[r3[r5]]
+    a.push_reg(8);
+    a.push_reg(3);
+    a.push_reg(5);
+    a.op(OP_GET_MEMBER);
+    a.op(OP_GET_MEMBER);
+    a.store_reg(8);
+    a.op(OP_POP);
+
+    a.push_reg(5);
+    a.op(OP_INCREMENT);
+    a.store_reg(5);
+    a.op(OP_POP);
+    a.branch(OP_JUMP, "bounds_walk");
+
+    a.label("bounds_call");
+    a.push_reg(8);
+    a.push_null();
+    a.op(OP_EQUALS2);
+    a.branch(OP_IF, "ret_undef");
+
+    // r7 = r7.getBounds(r8)
+    a.push_reg(8);
+    a.push_i32(1);
+    a.push_reg(7);
+    a.push_str("getBounds");
+    a.op(OP_CALL_METHOD);
+    a.store_reg(7);
+    a.op(OP_POP);
+    a.branch(OP_JUMP, "sanitize_and_return");
 
     a.label("ret_undef");
     a.push_undefined();
@@ -2014,7 +2250,7 @@ impl RuffleMoviePlayer {
     }
 
     /// Calls `getBounds()` on the MovieClip at `path`, returning `Ok(Some(bounds))` when the clip
-    /// exists and reports finite, non-sentinel coordinates.
+    /// exists and reports finite, non-sentinel coordinates in its own local space.
     pub fn get_bounds(
         &mut self,
         movie: MovieHandle,
@@ -2022,25 +2258,35 @@ impl RuffleMoviePlayer {
     ) -> Result<Option<ClipBounds>, MovieError> {
         let method = format!("{path}.getBounds");
         let val = self.invoke(movie, &method, &[])?;
-        let AsValue::Record(fields) = val else {
-            return Ok(None);
+        Ok(parse_clip_bounds(val))
+    }
+
+    /// Resolves `clip_path` to MovieClip A and `target_space_path` (`""` or `"_root"` -> `_root`,
+    /// otherwise dotted path from `_root`) to MovieClip B, invokes `A.getBounds(B)`, and returns
+    /// `Ok(Some(bounds))` when the coordinates are finite and non-sentinel.
+    pub fn get_bounds_in(
+        &mut self,
+        movie: MovieHandle,
+        clip_path: &str,
+        target_space_path: &str,
+    ) -> Result<Option<ClipBounds>, MovieError> {
+        let clip_segments = parse_dotted_path(clip_path, "RuffleMoviePlayer::get_bounds_in")?;
+        let target_segments = if target_space_path.is_empty() || target_space_path == "_root" {
+            Vec::new()
+        } else {
+            parse_dotted_path(target_space_path, "RuffleMoviePlayer::get_bounds_in")?
         };
-        let num = |k: &str| match fields.get(k) {
-            Some(AsValue::Number(n)) if n.is_finite() => Some(*n),
-            _ => None,
+        let Some(entry) = self.movies.get(&movie) else {
+            return Err(MovieError::InvalidMovie(movie));
         };
-        let (Some(x_min), Some(y_min), Some(x_max), Some(y_max)) =
-            (num("xMin"), num("yMin"), num("xMax"), num("yMax"))
-        else {
-            return Ok(None);
-        };
-        let bounds = ClipBounds {
-            x_min,
-            y_min,
-            x_max,
-            y_max,
-        };
-        Ok(bounds.is_valid().then_some(bounds))
+        let target_arg = ExternalValue::List(
+            target_segments
+                .into_iter()
+                .map(ExternalValue::String)
+                .collect(),
+        );
+        let val = Self::call_bridge(entry, "bounds", clip_segments, target_arg)?;
+        Ok(parse_clip_bounds(val))
     }
 
     /// Whether this player renders through a shared `wgpu::Device` (false when headless).
@@ -2486,6 +2732,137 @@ impl MoviePlayer for RuffleMoviePlayer {
 
 // ------------------------------------------------------------------------------------------------ WGSL UI compositor
 
+fn parse_clip_bounds(val: AsValue) -> Option<ClipBounds> {
+    let AsValue::Record(fields) = val else {
+        return None;
+    };
+    let num = |k: &str| match fields.get(k) {
+        Some(AsValue::Number(n)) if n.is_finite() => Some(*n),
+        _ => None,
+    };
+    let (Some(x_min), Some(y_min), Some(x_max), Some(y_max)) =
+        (num("xMin"), num("yMin"), num("xMax"), num("yMax"))
+    else {
+        return None;
+    };
+    let bounds = ClipBounds {
+        x_min,
+        y_min,
+        x_max,
+        y_max,
+    };
+    bounds.is_valid().then_some(bounds)
+}
+
+const TILTED_COMPOSITOR_SHADER: &str = r#"
+struct TiltUniform {
+    stage_size: vec2<f32>,
+    origin: vec2<f32>,
+    sin_cos_focal: vec4<f32>,
+};
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@group(0) @binding(0) var ui_texture: texture_2d<f32>;
+@group(0) @binding(1) var ui_sampler: sampler;
+@group(0) @binding(2) var<uniform> tilt: TiltUniform;
+
+@vertex
+fn vs_tilted(@builtin(vertex_index) idx: u32) -> VertexOut {
+    var uvs = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let uv = uvs[idx];
+    let stage_w = tilt.stage_size.x;
+    let stage_h = tilt.stage_size.y;
+    let x = uv.x * stage_w;
+    let y = uv.y * stage_h;
+    let dx = x - tilt.origin.x;
+    let dy = y - tilt.origin.y;
+    let sin_a = tilt.sin_cos_focal.x;
+    let cos_a = tilt.sin_cos_focal.y;
+    let f = tilt.sin_cos_focal.z;
+
+    let w_persp = max(0.05, 1.0 + (dx * sin_a) / f);
+    let x_num = tilt.origin.x * w_persp + dx * cos_a;
+    let y_num = tilt.origin.y * w_persp + dy;
+    let clip_x = (x_num / stage_w) * 2.0 - w_persp;
+    let clip_y = w_persp - (y_num / stage_h) * 2.0;
+
+    var out: VertexOut;
+    out.position = vec4<f32>(clip_x, clip_y, 0.0, w_persp);
+    out.uv = uv;
+    return out;
+}
+
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+@fragment
+fn fs_srgb_target(in: VertexOut) -> @location(0) vec4<f32> {
+    return textureSample(ui_texture, ui_sampler, in.uv);
+}
+
+@fragment
+fn fs_linear_target(in: VertexOut) -> @location(0) vec4<f32> {
+    let tex = textureSample(ui_texture, ui_sampler, in.uv);
+    let alpha = clamp(tex.a, 0.0, 1.0);
+    if (alpha <= 0.0001) {
+        let add_lin = vec3<f32>(
+            srgb_channel_to_linear(max(tex.r, 0.0)),
+            srgb_channel_to_linear(max(tex.g, 0.0)),
+            srgb_channel_to_linear(max(tex.b, 0.0)),
+        );
+        return vec4<f32>(add_lin, 0.0);
+    }
+    let base_srgb = min(max(tex.rgb, vec3<f32>(0.0)), vec3<f32>(alpha));
+    let extra_srgb = max(tex.rgb - vec3<f32>(alpha), vec3<f32>(0.0));
+    let straight = clamp(base_srgb / alpha, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lin_base = vec3<f32>(
+        srgb_channel_to_linear(straight.r),
+        srgb_channel_to_linear(straight.g),
+        srgb_channel_to_linear(straight.b),
+    ) * alpha;
+    let lin_extra = vec3<f32>(
+        srgb_channel_to_linear(extra_srgb.r),
+        srgb_channel_to_linear(extra_srgb.g),
+        srgb_channel_to_linear(extra_srgb.b),
+    );
+    return vec4<f32>(lin_base + lin_extra, alpha);
+}
+"#;
+
+fn encode_tilt_uniform_bytes(tilt: Menu3dTilt) -> [u8; 32] {
+    let rad = f64::from(tilt.y_rotation_deg).to_radians();
+    let vals: [f32; 8] = [
+        MENU_3D_STAGE_WIDTH,
+        MENU_3D_STAGE_HEIGHT,
+        tilt.origin_x,
+        tilt.origin_y,
+        sin_f64(rad) as f32,
+        cos_f64(rad) as f32,
+        tilt.focal_length,
+        0.0,
+    ];
+    let mut out = [0u8; 32];
+    for (i, v) in vals.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
 const COMPOSITOR_SHADER: &str = r#"
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -2553,9 +2930,14 @@ fn fs_linear_target(in: VertexOut) -> @location(0) vec4<f32> {
 
 /// Fullscreen premultiplied-alpha compositor for blitting Ruffle UI movie textures over `ow-host`'s
 /// 3D scene target in a single render pass (`LoadOp::Load`, no depth attachment).
+///
+/// Supports both flat fullscreen layers ([`Self::encode`], [`Self::encode_many`]) and optional
+/// 3D ECHO perspective-tilted menu planes ([`Self::encode_with_tilt`], [`Self::encode_many_with_tilts`]).
 pub struct UiCompositor {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
+    tilted_pipeline: wgpu::RenderPipeline,
+    tilted_bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     target_format: wgpu::TextureFormat,
 }
@@ -2627,6 +3009,77 @@ impl UiCompositor {
             multiview_mask: None,
             cache: None,
         });
+        let tilted_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ow-host ui compositor tilted shader"),
+            source: wgpu::ShaderSource::Wgsl(TILTED_COMPOSITOR_SHADER.into()),
+        });
+        let tilted_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ow-host ui compositor tilted layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: std::num::NonZeroU64::new(32),
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let tilted_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ow-host ui compositor tilted pipeline layout"),
+                bind_group_layouts: &[Some(&tilted_bind_group_layout)],
+                immediate_size: 0,
+            });
+        let tilted_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ow-host ui compositor tilted"),
+            layout: Some(&tilted_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &tilted_shader,
+                entry_point: Some("vs_tilted"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &tilted_shader,
+                entry_point: Some(fragment_entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ow-host ui compositor sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -2640,6 +3093,8 @@ impl UiCompositor {
         Self {
             pipeline,
             bind_group_layout,
+            tilted_pipeline,
+            tilted_bind_group_layout,
             sampler,
             target_format,
         }
@@ -2707,6 +3162,126 @@ impl UiCompositor {
     ) {
         let bind_group = self.create_bind_group(device, movie_view);
         self.encode_bind_group(encoder, target, &bind_group);
+    }
+
+    /// Creates a reusable bind group for one tilted movie layer with its [`Menu3dTilt`] uniform.
+    fn create_tilted_bind_group(
+        &self,
+        device: &wgpu::Device,
+        movie_view: &wgpu::TextureView,
+        tilt: Menu3dTilt,
+    ) -> wgpu::BindGroup {
+        let bytes = encode_tilt_uniform_bytes(tilt);
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ow-host ui menu3d tilt uniform"),
+            size: bytes.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: true,
+        });
+        {
+            let mut mapped = uniform
+                .slice(..)
+                .get_mapped_range_mut()
+                .expect("mapped_at_creation tilt uniform buffer must be writable");
+            mapped.copy_from_slice(&bytes);
+        }
+        uniform.unmap();
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ow-host ui movie tilted bind group"),
+            layout: &self.tilted_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(movie_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    /// Composites `movie_view` over `target` applying the optional 3D ECHO perspective [`Menu3dTilt`].
+    /// Falls back directly to [`Self::encode`] when `tilt` is inactive/identity.
+    pub fn encode_with_tilt(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        movie_view: &wgpu::TextureView,
+        tilt: Menu3dTilt,
+    ) {
+        if !tilt.is_active() {
+            self.encode(device, encoder, target, movie_view);
+            return;
+        }
+        let bind_group = self.create_tilted_bind_group(device, movie_view, tilt);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ow-host ui composite tilted"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.tilted_pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..6, 0..1);
+    }
+
+    /// Composites several active movie layers over `target` in slice order (back to front) inside one
+    /// render pass, applying an optional per-layer [`Menu3dTilt`]. No-op when `layers` is empty.
+    pub fn encode_many_with_tilts(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        layers: &[(&wgpu::TextureView, Option<Menu3dTilt>)],
+    ) {
+        if layers.is_empty() {
+            return;
+        }
+        let prepared: Vec<(bool, wgpu::BindGroup)> = layers
+            .iter()
+            .map(|(view, tilt)| match tilt.filter(Menu3dTilt::is_active) {
+                Some(active_tilt) => (true, self.create_tilted_bind_group(device, view, active_tilt)),
+                None => (false, self.create_bind_group(device, view)),
+            })
+            .collect();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ow-host ui composite tilted layers"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        for (is_tilted, group) in &prepared {
+            if *is_tilted {
+                pass.set_pipeline(&self.tilted_pipeline);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..6, 0..1);
+            } else {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
     }
 
     /// Composites several active movie layers over `target` in slice order (back to front) inside one
