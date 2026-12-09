@@ -19,11 +19,14 @@
 //!     accuracy presentation remap from `WeaponStats::spread_degrees`, and `InventoryOverlayView` payload layout.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use ow_core::fmt::fmt_f;
 use ow_core::num::f32r;
 
-use crate::loadout::{LoadoutSlot, MAX_LOADOUT_SLOTS, PlayLoadout, WeaponFamily, rarity_color_for_band};
+use crate::loadout::{
+    LoadoutSlot, MAX_LOADOUT_SLOTS, PlayLoadout, WeaponFamily, normalize_card_element, rarity_color_for_band,
+};
 use crate::sim::WorldAudioCue;
 use crate::vendors::bl2_non_weapon_monetary_value;
 use crate::weapon::DEFAULT_RELOAD_TIME;
@@ -52,6 +55,21 @@ pub const DEFAULT_TOAST_SECONDS: f32 = 3.0;
 /// Default starting grenades count and cap for the inventory ammo footer (**UNVERIFIED** host stand-in).
 pub const DEFAULT_GRENADE_COUNT: i32 = 3;
 pub const DEFAULT_GRENADE_CAP: i32 = 3;
+
+/// Minimum Inspect camera zoom multiplier (`tools/hud_overlay/inventory.js:1173`).
+pub const INSPECT_ZOOM_MIN: f32 = 0.6;
+
+/// Maximum Inspect camera zoom multiplier (`tools/hud_overlay/inventory.js:1173`).
+pub const INSPECT_ZOOM_MAX: f32 = 2.0;
+
+/// Default Inspect camera zoom multiplier.
+pub const INSPECT_ZOOM_DEFAULT: f32 = 1.0;
+
+/// Minimum Inspect turntable pitch angle in degrees.
+pub const INSPECT_PITCH_MIN_DEG: f32 = -70.0;
+
+/// Maximum Inspect turntable pitch angle in degrees.
+pub const INSPECT_PITCH_MAX_DEG: f32 = 70.0;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Gear & Backpack Item Model
@@ -225,6 +243,8 @@ pub struct GearItem {
     pub stats: Vec<GearStatRow>,
     pub flavor: Option<String>,
     pub mark: ItemMark,
+    /// Manufacturer grade index used by BL2's `BRANDS` sort comparator (`NATIVE_INVENTORY_SORT.md` §4.3).
+    pub grade_index: i32,
 }
 
 impl GearItem {
@@ -255,6 +275,7 @@ impl GearItem {
             stats,
             flavor,
             mark: ItemMark::None,
+            grade_index: 0,
         }
     }
 }
@@ -323,6 +344,17 @@ impl BackpackItem {
 
     pub fn is_weapon(&self) -> bool {
         matches!(self, BackpackItem::Weapon { .. })
+    }
+
+    pub fn is_mission_weapon(&self) -> bool {
+        matches!(self, BackpackItem::Weapon { slot, .. } if slot.mission_weapon)
+    }
+
+    pub fn grade_index(&self) -> i32 {
+        match self {
+            BackpackItem::Weapon { slot, .. } => slot.grade_index,
+            BackpackItem::Gear(g) => g.grade_index,
+        }
     }
 
     pub fn gear_slot(&self) -> Option<GearSlotKind> {
@@ -448,6 +480,29 @@ pub enum InventoryPanelFocus {
     Backpack,
 }
 
+/// Cardinal keyboard navigation direction in BL2's `UI_StatusMenu` inventory screen (`tools/hud_overlay/inventory.js`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InventoryNavDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Source or destination target for mouse drag-and-drop transfers (`tools/hud_overlay/inventory.js:440-461`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InventoryDragTarget {
+    /// Equipped weapon slot (`0..4`).
+    EquippedWeapon(usize),
+    /// Equipped gear slot (`Shield`, `GrenadeMod`, `ClassMod`, `Relic`).
+    EquippedGear(GearSlotKind),
+    /// Specific backpack item identified by its stable `item_id`.
+    BackpackItem(u64),
+    /// Backpack drop zone (unequips an equipped weapon or gear item into the backpack).
+    BackpackZone,
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Plain-data Snapshot View Types (`Send`, consumed by Lane INV3 Scaleform / ECHO UI)
 // ---------------------------------------------------------------------------------------------------------------
@@ -505,6 +560,10 @@ pub struct InventoryItemCardView {
     pub active_weapon: bool,
     pub stats: Vec<InventoryStatRowView>,
     pub flavor: Option<String>,
+    /// BL2 Scaleform SWF elemental frame name (`"fire"`, `"shock"`, `"corrosive"`, `"explosive"`, `"slag"`).
+    pub element: Option<String>,
+    /// Scaleform Flash `<font color>` HTML markup for `ItemCard.SetFunStats` (`item_card.js:218`; never browser HTML).
+    pub fun_stats_markup: Option<String>,
 }
 
 /// One ammo pool entry in the inventory footer (`Pistol`, `SMG`, `AR`, `Shotgun`, `Sniper`, `Launcher`, `Grenades`).
@@ -548,6 +607,22 @@ pub struct InventoryOverlayView {
     /// `GestaltParts`, skin material, and rarity color) for every equipped and backpack weapon.
     /// Populated only while inventory is open (`0.0 ms` overhead while closed; lane VP-INV3).
     pub weapon_slots: BTreeMap<u64, LoadoutSlot>,
+    /// Strictly monotonic revision counter (starts at `1`, incremented on every [`InventoryState`] mutation).
+    pub revision: u64,
+    /// True during an Equipped-origin transfer/compare (`tools/hud_overlay/inventory.js:110` `transferFromEquipped`).
+    pub transfer_from_equipped: bool,
+    /// Number of unlocked weapon slots (`1..=4`, default `4`; `tools/hud_overlay/inventory.js:232` `slotsUnlocked`).
+    pub slots_unlocked: usize,
+    /// True when full-screen 3D Inspect mode (`[F]`) is active.
+    pub inspect_open: bool,
+    /// Inspect turntable yaw angle in degrees (`0.0..360.0`).
+    pub inspect_yaw_deg: f32,
+    /// Inspect turntable pitch angle in degrees (clamped `-70.0..=70.0`).
+    pub inspect_pitch_deg: f32,
+    /// Inspect camera zoom multiplier (clamped `0.6..=2.0`, default `1.0`).
+    pub inspect_zoom: f32,
+    /// True when the Backpack cursor is resting on a trailing `(EMPTY)` backpack slot (`selected_card == None`).
+    pub selected_empty_backpack_slot: bool,
 }
 
 impl InventoryOverlayView {
@@ -603,6 +678,34 @@ pub struct InventoryActionOutcome {
 // InventoryState (Authoritative State Machine)
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Cache key guarding [`InventoryState::build_overlay_view_arc`] for `O(1)` idle-frame view reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedViewKey {
+    revision: u64,
+    money: u32,
+    eridium: u32,
+    player_level: u32,
+    active_slot: usize,
+    ammo_hash: u64,
+    loadout_revision: u64,
+}
+
+fn hash_ammo_and_loadout_len(reserves: &[i32; 6], caps: &[i32; 6], loadout_len: usize) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, loadout_len as u64);
+    for &r in reserves {
+        mix(&mut h, r as u32 as u64);
+    }
+    for &c in caps {
+        mix(&mut h, c as u32 as u64);
+    }
+    h
+}
+
 /// Authoritative inventory, equipped gear, and expandable backpack controller owned by [`crate::play::PlayWorld`].
 ///
 /// Host gameplay stand-in (**UNVERIFIED** in the running game).
@@ -620,12 +723,29 @@ pub struct InventoryState {
     pub pending_equip_source_id: Option<u64>,
     /// Equipped weapon slot (`0..4`) waiting for a replacement weapon chosen from the Backpack.
     pub pending_equip_target_slot: Option<usize>,
+    /// Equipped gear slot (`Shield`/`GrenadeMod`/`ClassMod`/`Relic`) waiting for a replacement gear item from Backpack.
+    pub pending_equip_gear_slot: Option<GearSlotKind>,
+    /// Number of unlocked weapon slots (`1..=4`, default `4`).
+    pub slots_unlocked: usize,
+    /// Strictly monotonic revision counter (starts at `1`, incremented on every state mutation).
+    pub revision: u64,
+    /// True while full-screen 3D Inspect mode (`[F]`) is active.
+    pub inspect_open: bool,
+    /// Inspect turntable yaw angle in degrees (`0.0..360.0`).
+    pub inspect_yaw_deg: f32,
+    /// Inspect turntable pitch angle in degrees (clamped `-70.0..=70.0`).
+    pub inspect_pitch_deg: f32,
+    /// Inspect camera zoom multiplier (clamped `0.6..=2.0`, default `1.0`).
+    pub inspect_zoom: f32,
     pub capacity: usize,
     pub backpack: Vec<BackpackItem>,
     pub equipped_gear: [Option<GearItem>; 4],
     pub equipped_weapon_marks: [ItemMark; 4],
     pub toast: Option<(String, f32, bool)>,
     pub next_item_id: u64,
+    last_active_weapon_slot: usize,
+    last_equipped_index: usize,
+    cached_view: Option<(CachedViewKey, Arc<InventoryOverlayView>)>,
 }
 
 impl Default for InventoryState {
@@ -647,12 +767,22 @@ impl InventoryState {
             compare_active: false,
             pending_equip_source_id: None,
             pending_equip_target_slot: None,
+            pending_equip_gear_slot: None,
+            slots_unlocked: MAX_LOADOUT_SLOTS,
+            revision: 1,
+            inspect_open: false,
+            inspect_yaw_deg: 0.0,
+            inspect_pitch_deg: 0.0,
+            inspect_zoom: INSPECT_ZOOM_DEFAULT,
             capacity: DEFAULT_BACKPACK_CAPACITY,
             backpack: Vec::new(),
             equipped_gear: [None, None, None, None],
             equipped_weapon_marks: [ItemMark::None; 4],
             toast: None,
             next_item_id: 100,
+            last_active_weapon_slot: 0,
+            last_equipped_index: 0,
+            cached_view: None,
         }
     }
 
@@ -697,6 +827,17 @@ impl InventoryState {
         id
     }
 
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1).max(1);
+        self.cached_view = None;
+    }
+
+    fn clear_pending_transfers(&mut self) {
+        self.pending_equip_source_id = None;
+        self.pending_equip_target_slot = None;
+        self.pending_equip_gear_slot = None;
+    }
+
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -713,17 +854,97 @@ impl InventoryState {
         self.backpack.len() >= self.capacity
     }
 
+    /// Returns the number of unlocked weapon slots (`1..=4`).
+    pub fn unlocked_weapon_slots(&self) -> usize {
+        self.slots_unlocked.clamp(1, MAX_LOADOUT_SLOTS)
+    }
+
+    /// Sets the number of unlocked weapon slots (`1..=4`, default `4`), bumping revision if changed.
+    pub fn set_slots_unlocked(&mut self, slots: usize) {
+        let clamped = slots.clamp(1, MAX_LOADOUT_SLOTS);
+        if self.slots_unlocked != clamped {
+            self.slots_unlocked = clamped;
+            if self.equipped_cursor < MAX_LOADOUT_SLOTS && self.equipped_cursor >= clamped {
+                self.equipped_cursor = clamped - 1;
+            }
+            if self.last_equipped_index < MAX_LOADOUT_SLOTS && self.last_equipped_index >= clamped {
+                self.last_equipped_index = clamped - 1;
+            }
+            self.bump_revision();
+        }
+    }
+
+    /// True if equipment cell `index` (`0..8`) is a locked weapon slot (`slots_unlocked..4`).
+    pub fn slot_locked(&self, index: usize) -> bool {
+        index >= self.unlocked_weapon_slots() && index < MAX_LOADOUT_SLOTS
+    }
+
+    fn last_unlocked_weapon_slot(&self) -> usize {
+        self.unlocked_weapon_slots().saturating_sub(1)
+    }
+
+    /// True while any two-step equip/swap transfer is active (either Backpack-origin or Equipped-origin).
+    pub fn is_transfer_active(&self) -> bool {
+        self.pending_equip_source_id.is_some()
+            || self.pending_equip_target_slot.is_some()
+            || self.pending_equip_gear_slot.is_some()
+    }
+
+    /// True during an Equipped-origin transfer/compare (`tools/hud_overlay/inventory.js:110` `transferFromEquipped`).
+    pub fn is_transfer_from_equipped(&self) -> bool {
+        self.pending_equip_target_slot.is_some() || self.pending_equip_gear_slot.is_some()
+    }
+
+    /// True when the trailing `(EMPTY)` backpack slot is selectable (`inventory.js:407-420`: outside a transfer and
+    /// when the backpack still has free capacity).
+    fn has_selectable_empty_slot(&self) -> bool {
+        !self.is_transfer_active() && self.backpack.len() < self.capacity
+    }
+
+    fn selectable_backpack_len(&self, visible_len: usize) -> usize {
+        if self.has_selectable_empty_slot() {
+            visible_len + 1
+        } else {
+            visible_len
+        }
+    }
+
+    /// Returns the Equipped panel cell index (`0..8`) corresponding to `item`'s equipped analogue
+    /// (`tools/hud_overlay/inventory.js:221-228, 1404` `equippedAnalogueIndexFor`).
+    pub fn equipped_analogue_index_for(
+        &self,
+        item: Option<&BackpackItem>,
+        active_weapon_slot: Option<usize>,
+    ) -> usize {
+        if let Some(BackpackItem::Gear(gear)) = item {
+            return MAX_LOADOUT_SLOTS + gear.slot.index();
+        }
+        let active = active_weapon_slot.unwrap_or(self.last_active_weapon_slot);
+        if active < MAX_LOADOUT_SLOTS && !self.slot_locked(active) {
+            return active;
+        }
+        if self.last_equipped_index < EQUIPPED_SLOT_COUNT && !self.slot_locked(self.last_equipped_index) {
+            return self.last_equipped_index;
+        }
+        0
+    }
+
     /// Expands backpack capacity by `delta`, clamped to [`MAX_BACKPACK_CAPACITY`] (`39`).
     /// Returns the actual number of slots gained (`0` if already at max).
     pub fn upgrade_capacity(&mut self, delta: usize) -> usize {
         let before = self.capacity;
         self.capacity = self.capacity.saturating_add(delta).min(MAX_BACKPACK_CAPACITY);
-        self.capacity.saturating_sub(before)
+        let gained = self.capacity.saturating_sub(before);
+        if gained > 0 {
+            self.bump_revision();
+        }
+        gained
     }
 
     /// Sets an ephemeral toast banner `(message, is_error)` for [`DEFAULT_TOAST_SECONDS`].
     pub fn set_toast(&mut self, message: impl Into<String>, is_error: bool) {
         self.toast = Some((message.into(), DEFAULT_TOAST_SECONDS, is_error));
+        self.bump_revision();
     }
 
     /// Advances toast lifetime by `dt` seconds.
@@ -735,6 +956,7 @@ impl InventoryState {
             *rem -= dt;
             if *rem <= 0.0 {
                 self.toast = None;
+                self.bump_revision();
             }
         }
     }
@@ -744,26 +966,36 @@ impl InventoryState {
         if self.open {
             return None;
         }
+        let slot = active_weapon_slot
+            .unwrap_or(0)
+            .min(self.last_unlocked_weapon_slot());
         self.open = true;
         self.focus = InventoryPanelFocus::Equipped;
-        self.equipped_cursor = active_weapon_slot.unwrap_or(0).min(3);
-        self.pending_equip_source_id = None;
-        self.pending_equip_target_slot = None;
+        self.equipped_cursor = slot;
+        self.last_active_weapon_slot = slot;
+        self.last_equipped_index = slot;
+        self.clear_pending_transfers();
         self.compare_active = false;
+        self.inspect_open = false;
+        self.inspect_yaw_deg = 0.0;
+        self.inspect_pitch_deg = 0.0;
+        self.inspect_zoom = INSPECT_ZOOM_DEFAULT;
         self.clamp_backpack_cursor();
+        self.bump_revision();
         Some(WorldAudioCue::InventoryOpen)
     }
 
-    /// Closes the inventory overlay and cancels any pending swap transfer.
+    /// Closes the inventory overlay and cancels any pending swap transfer or Inspect view.
     pub fn close(&mut self) -> Option<WorldAudioCue> {
         if !self.open {
             return None;
         }
         self.open = false;
-        self.pending_equip_source_id = None;
-        self.pending_equip_target_slot = None;
+        self.clear_pending_transfers();
         self.compare_active = false;
+        self.inspect_open = false;
         self.toast = None;
+        self.bump_revision();
         Some(WorldAudioCue::InventoryClose)
     }
 
@@ -776,9 +1008,15 @@ impl InventoryState {
         }
     }
 
-    /// Cancels an active two-step weapon swap if one is in progress (`true`), otherwise closes the menu (`false`).
+    /// Closes Inspect mode if open, else cancels an active two-step swap if one is in progress, otherwise closes
+    /// the menu.
     pub fn cancel_or_close(&mut self) -> Option<WorldAudioCue> {
         if !self.open {
+            return None;
+        }
+        if self.inspect_open {
+            self.inspect_open = false;
+            self.bump_revision();
             return None;
         }
         if self.pending_equip_source_id.take().is_some() {
@@ -789,7 +1027,16 @@ impl InventoryState {
         }
         if let Some(slot) = self.pending_equip_target_slot.take() {
             self.focus = InventoryPanelFocus::Equipped;
-            self.equipped_cursor = slot.min(3);
+            self.equipped_cursor = slot.min(self.last_unlocked_weapon_slot());
+            self.last_equipped_index = self.equipped_cursor;
+            self.compare_active = false;
+            self.set_toast("SWAP CANCELLED", false);
+            return None;
+        }
+        if let Some(slot_kind) = self.pending_equip_gear_slot.take() {
+            self.focus = InventoryPanelFocus::Equipped;
+            self.equipped_cursor = MAX_LOADOUT_SLOTS + slot_kind.index();
+            self.last_equipped_index = self.equipped_cursor;
             self.compare_active = false;
             self.set_toast("SWAP CANCELLED", false);
             return None;
@@ -797,57 +1044,216 @@ impl InventoryState {
         self.close()
     }
 
-    /// Moves the selection cursor vertically by `delta` (`-1` up, `+1` down) within the active panel.
+    /// Computes one step in BL2's 2×2 equipped equipment layout without wrap (`tools/hud_overlay/inventory.js:1350-1371`):
+    /// - `0..4`: weapon slots (respecting `slots_unlocked`)
+    /// - `4`: Shield (top-left), `5`: Grenade Mod (bottom-left), `6`: Class Mod (top-right), `7`: Relic (bottom-right).
+    fn equipped_vertical_step(&self, current: usize, up: bool) -> usize {
+        let last_weapon = self.last_unlocked_weapon_slot();
+        if self.pending_equip_source_id.is_some() {
+            let cur = current.min(last_weapon);
+            return if up {
+                cur.saturating_sub(1)
+            } else {
+                (cur + 1).min(last_weapon)
+            };
+        }
+        match (current, up) {
+            (0..=3, true) => current.saturating_sub(1),
+            (0..=3, false) => {
+                if current < last_weapon {
+                    current + 1
+                } else {
+                    4 // Last unlocked weapon -> Shield (top-left of 2x2 gear grid)
+                }
+            }
+            (4, true) => last_weapon,  // Shield -> last unlocked weapon
+            (4, false) => 5,           // Shield -> Grenade Mod
+            (5, true) => 4,            // Grenade Mod -> Shield
+            (5, false) => 5,           // Bottom-left clamps without wrap
+            (6, true) => last_weapon,  // Class Mod -> last unlocked weapon
+            (6, false) => 7,           // Class Mod -> Relic
+            (7, true) => 6,            // Relic -> Class Mod
+            (7, false) => 7,           // Bottom-right clamps without wrap
+            _ => last_weapon,
+        }
+    }
+
+    /// Moves the selection cursor vertically by `delta` (`-1` up, `+1` down) within the active panel without wrapping,
+    /// using BL2's exact 2×2 gear grid (`4`/`5` left column, `6`/`7` right column) and selectable trailing `(EMPTY)`
+    /// backpack slot (`tools/hud_overlay/inventory.js:1343-1371, 407-420`).
     pub fn move_selection(&mut self, delta: i32, _loadout_len: usize) {
-        if !self.open || delta == 0 {
+        if !self.open || self.inspect_open || delta == 0 {
             return;
         }
+        let steps = delta.unsigned_abs() as usize;
+        let up = delta < 0;
+        let mut changed = false;
         match self.focus {
             InventoryPanelFocus::Equipped => {
-                // While choosing a destination weapon slot for a backpack weapon, restrict cursor to weapon slots 0..4.
-                let count = if self.pending_equip_source_id.is_some() {
-                    MAX_LOADOUT_SLOTS
-                } else {
-                    EQUIPPED_SLOT_COUNT
-                };
-                let cur = self.equipped_cursor.min(count - 1) as i64;
-                let next = (cur + i64::from(delta)).rem_euclid(count as i64) as usize;
-                self.equipped_cursor = next;
+                for _ in 0..steps {
+                    let next = self.equipped_vertical_step(self.equipped_cursor, up);
+                    if next != self.equipped_cursor {
+                        self.equipped_cursor = next;
+                        self.last_equipped_index = next;
+                        changed = true;
+                    } else {
+                        break;
+                    }
+                }
             }
             InventoryPanelFocus::Backpack => {
                 let visible_len = self.visible_backpack_indices().len();
-                if visible_len == 0 {
-                    self.backpack_cursor = 0;
-                    self.backpack_scroll = 0;
-                    return;
+                let total_selectable = self.selectable_backpack_len(visible_len);
+                if total_selectable == 0 {
+                    if self.backpack_cursor != 0 || self.backpack_scroll != 0 {
+                        self.backpack_cursor = 0;
+                        self.backpack_scroll = 0;
+                        changed = true;
+                    }
+                } else {
+                    let cur = self.backpack_cursor.min(total_selectable - 1);
+                    let next = if up {
+                        cur.saturating_sub(steps)
+                    } else {
+                        cur.saturating_add(steps).min(total_selectable - 1)
+                    };
+                    let prev_scroll = self.backpack_scroll;
+                    if next != self.backpack_cursor {
+                        self.backpack_cursor = next;
+                        changed = true;
+                    }
+                    self.sync_backpack_scroll(total_selectable);
+                    if self.backpack_scroll != prev_scroll {
+                        changed = true;
+                    }
                 }
-                let cur = self.backpack_cursor.min(visible_len - 1) as i64;
-                let next = (cur + i64::from(delta)).rem_euclid(visible_len as i64) as usize;
-                self.backpack_cursor = next;
-                self.sync_backpack_scroll(visible_len);
+            }
+        }
+        if changed {
+            self.bump_revision();
+        }
+    }
+
+    /// Moves left in BL2's 2×2 spatial navigation (`tools/hud_overlay/inventory.js:1350-1409`):
+    /// - In Equipped: `6 (ClassMod) -> 4 (Shield)`, `7 (Relic) -> 5 (GrenadeMod)`; left column (`0..=5`) is a no-op.
+    /// - In Backpack: returns to Equipped focusing the selected item's equipped analogue (`equipped_analogue_index_for`).
+    /// - Ignored during Inspect mode or an active transfer.
+    pub fn move_left(&mut self, active_weapon_slot: Option<usize>) -> bool {
+        if !self.open || self.inspect_open || self.is_transfer_active() {
+            return false;
+        }
+        match self.focus {
+            InventoryPanelFocus::Equipped => {
+                let next = match self.equipped_cursor {
+                    6 => 4,
+                    7 => 5,
+                    _ => return false,
+                };
+                self.equipped_cursor = next;
+                self.last_equipped_index = next;
+                self.bump_revision();
+                true
+            }
+            InventoryPanelFocus::Backpack => {
+                let selected_item = self
+                    .selected_backpack_raw_index()
+                    .and_then(|idx| self.backpack.get(idx));
+                let target = self.equipped_analogue_index_for(selected_item, active_weapon_slot);
+                self.focus = InventoryPanelFocus::Equipped;
+                self.equipped_cursor = target;
+                self.last_equipped_index = target;
+                self.compare_active = false;
+                self.bump_revision();
+                true
             }
         }
     }
 
+    /// Moves right in BL2's 2×2 spatial navigation (`tools/hud_overlay/inventory.js:1350-1409`):
+    /// - In Equipped: `4 (Shield) -> 6 (ClassMod)`, `5 (GrenadeMod) -> 7 (Relic)`; `0..=3`, `6`, `7` enter Backpack.
+    /// - In Backpack: no-op.
+    /// - Ignored during Inspect mode or an active transfer.
+    pub fn move_right(&mut self) -> bool {
+        if !self.open || self.inspect_open || self.is_transfer_active() {
+            return false;
+        }
+        match self.focus {
+            InventoryPanelFocus::Equipped => match self.equipped_cursor {
+                4 => {
+                    self.equipped_cursor = 6;
+                    self.last_equipped_index = 6;
+                    self.bump_revision();
+                    true
+                }
+                5 => {
+                    self.equipped_cursor = 7;
+                    self.last_equipped_index = 7;
+                    self.bump_revision();
+                    true
+                }
+                0..=3 | 6 | 7 => {
+                    self.focus = InventoryPanelFocus::Backpack;
+                    self.clamp_backpack_cursor();
+                    self.bump_revision();
+                    true
+                }
+                _ => false,
+            },
+            InventoryPanelFocus::Backpack => false,
+        }
+    }
+
+    /// Dispatches a cardinal navigation input (`Up`, `Down`, `Left`, `Right`) using BL2's 2×2 spatial rules.
+    pub fn navigate(&mut self, dir: InventoryNavDir, active_weapon_slot: Option<usize>) -> bool {
+        let rev_before = self.revision;
+        match dir {
+            InventoryNavDir::Up => self.move_selection(-1, MAX_LOADOUT_SLOTS),
+            InventoryNavDir::Down => self.move_selection(1, MAX_LOADOUT_SLOTS),
+            InventoryNavDir::Left => {
+                return self.move_left(active_weapon_slot);
+            }
+            InventoryNavDir::Right => {
+                return self.move_right();
+            }
+        }
+        self.revision != rev_before
+    }
+
     /// Switches keyboard focus between `Equipped` and `Backpack`, cancelling any pending swap transfer cleanly.
+    /// When returning from `Backpack` to `Equipped`, focuses the selected backpack item's equipped analogue
+    /// (`equipped_analogue_index_for`, `tools/hud_overlay/inventory.js:1404`).
     pub fn switch_panel(&mut self) {
-        if !self.open {
+        if !self.open || self.inspect_open {
             return;
         }
-        self.pending_equip_source_id = None;
-        self.pending_equip_target_slot = None;
+        let selected_bp_item = if self.focus == InventoryPanelFocus::Backpack {
+            self.selected_backpack_raw_index()
+                .and_then(|idx| self.backpack.get(idx))
+                .cloned()
+        } else {
+            None
+        };
+        self.clear_pending_transfers();
+        self.compare_active = false;
         self.focus = match self.focus {
             InventoryPanelFocus::Equipped => {
                 self.clamp_backpack_cursor();
                 InventoryPanelFocus::Backpack
             }
-            InventoryPanelFocus::Backpack => InventoryPanelFocus::Equipped,
+            InventoryPanelFocus::Backpack => {
+                let target =
+                    self.equipped_analogue_index_for(selected_bp_item.as_ref(), Some(self.last_active_weapon_slot));
+                self.equipped_cursor = target;
+                self.last_equipped_index = target;
+                InventoryPanelFocus::Equipped
+            }
         };
+        self.bump_revision();
     }
 
     /// Cycles the backpack sort mode (`+1` `PageDown`/`Q`, `-1` `PageUp`), resetting backpack cursor & scroll to 0.
     pub fn cycle_sort(&mut self, delta: i32) {
-        if !self.open || delta == 0 {
+        if !self.open || self.inspect_open || self.is_transfer_active() || delta == 0 {
             return;
         }
         self.sort_mode = self.sort_mode.step(delta);
@@ -858,26 +1264,28 @@ impl InventoryState {
 
     /// Toggles side-by-side comparison mode (`C`).
     pub fn toggle_compare(&mut self) {
-        if !self.open {
+        if !self.open || self.inspect_open {
             return;
         }
         self.compare_active = !self.compare_active;
+        self.bump_revision();
     }
 
     /// Toggles `Favorite` (`mark_favorite == true`) or `Junk` (`mark_favorite == false`) on the selected item.
     pub fn cycle_mark(&mut self, mark_favorite: bool, loadout_len: usize) -> bool {
-        if !self.open {
+        if !self.open || self.inspect_open {
             return false;
         }
-        match self.focus {
+        let changed = match self.focus {
             InventoryPanelFocus::Equipped => {
                 if self.equipped_cursor < MAX_LOADOUT_SLOTS {
                     if self.equipped_cursor < loadout_len {
                         let next = self.equipped_weapon_marks[self.equipped_cursor].toggled(mark_favorite);
                         self.equipped_weapon_marks[self.equipped_cursor] = next;
-                        return true;
+                        true
+                    } else {
+                        false
                     }
-                    false
                 } else if let Some(slot_kind) = GearSlotKind::from_index(self.equipped_cursor - MAX_LOADOUT_SLOTS)
                     && let Some(gear) = self.equipped_gear[slot_kind.index()].as_mut()
                 {
@@ -899,31 +1307,73 @@ impl InventoryState {
                     false
                 }
             }
+        };
+        if changed {
+            self.bump_revision();
         }
+        changed
+    }
+
+    /// Toggles `Favorite` (`favorite == true`) or `Junk` (`favorite == false`) directly by `item_id`
+    /// (`1..=4` for equipped weapons, monotonic ID for equipped gear or backpack items).
+    pub fn toggle_mark_by_id(&mut self, item_id: u64, favorite: bool, loadout: Option<&PlayLoadout>) -> bool {
+        if !self.open || self.inspect_open {
+            return false;
+        }
+        if (1..=MAX_LOADOUT_SLOTS as u64).contains(&item_id) {
+            let slot_idx = (item_id - 1) as usize;
+            let lo_len = loadout.map_or(0, PlayLoadout::len);
+            if slot_idx < lo_len {
+                self.equipped_weapon_marks[slot_idx] = self.equipped_weapon_marks[slot_idx].toggled(favorite);
+                self.bump_revision();
+                return true;
+            }
+            return false;
+        }
+        for gear in self.equipped_gear.iter_mut().flatten() {
+            if gear.id == item_id {
+                gear.mark = gear.mark.toggled(favorite);
+                self.bump_revision();
+                return true;
+            }
+        }
+        for item in &mut self.backpack {
+            if item.id() == item_id {
+                let next = item.mark().toggled(favorite);
+                item.set_mark(next);
+                self.bump_revision();
+                return true;
+            }
+        }
+        false
     }
 
     /// Confirms the primary action (`Enter` / `E`) on the currently selected slot or backpack item:
-    /// - Pending backpack->equipped swap (`pending_equip_source_id` set, `Equipped` focus on `0..4`): swaps the
-    ///   staged backpack weapon into `loadout.slots[slot]` and moves the displaced weapon into the backpack.
-    /// - Pending equipped->backpack swap (`pending_equip_target_slot` set, `Backpack` focus on a weapon): swaps the
-    ///   selected backpack weapon into that equipped weapon slot.
-    /// - `Backpack` focus on a weapon: equips immediately if `loadout` has `< 4` slots; otherwise enters target-slot
-    ///   pick on `Equipped 0..4` (cursor set to the active weapon slot) with toast `"SELECT WEAPON SLOT 1-4 TO SWAP"`.
-    /// - `Backpack` focus on a gear item: immediately equips/swaps into its matching gear slot (`Shield`/`GrenadeMod`/
-    ///   `ClassMod`/`Relic`), moving any previously equipped gear into the backpack.
+    /// - Pending backpack->equipped swap (`pending_equip_source_id` set, `Equipped` focus on unlocked `0..4`): swaps
+    ///   the staged backpack weapon into `loadout.slots[slot]` and moves the displaced weapon into the backpack.
+    /// - Pending equipped->backpack weapon swap (`pending_equip_target_slot` set, `Backpack` focus on a weapon):
+    ///   swaps the selected backpack weapon into that equipped weapon slot.
+    /// - Pending equipped->backpack gear swap (`pending_equip_gear_slot` set, `Backpack` focus on compatible gear):
+    ///   swaps the selected backpack gear into that equipped gear slot (`tools/hud_overlay/inventory.js:563-582`).
+    /// - `Backpack` focus on a weapon: equips immediately if `loadout` has `< slots_unlocked` slots; otherwise enters
+    ///   target-slot pick on `Equipped 0..slots_unlocked` with toast `"SELECT WEAPON SLOT 1-4 TO SWAP"`.
+    /// - `Backpack` focus on a gear item: equips/swaps into its matching gear slot (`Shield`/`GrenadeMod`/`ClassMod`/
+    ///   `Relic`), moving any previously equipped gear into the backpack.
     /// - `Equipped` focus on a weapon slot `0..4`: selects that slot as Maya's active weapon if not already active; if
-    ///   already active and the backpack holds at least one weapon, jumps focus to `Backpack` in target-slot swap mode
-    ///   so the player can choose a replacement weapon directly.
-    /// - `Equipped` focus on a gear slot `4..8`: unequips the gear into the backpack if space is available.
+    ///   already active and the backpack holds at least one weapon, jumps focus to `Backpack` in target-slot swap mode.
+    /// - `Equipped` focus on a gear slot `4..8`: enters Equipped-origin transfer/compare targeting compatible backpack
+    ///   gear (`inventory.js:563-582`) if any compatible gear exists in the backpack, else announces
+    ///   `"NO COMPATIBLE BACKPACK ITEMS"` (use [`Self::unequip_selected`] for explicit unequip).
     pub fn confirm_action(&mut self, loadout: &mut Option<PlayLoadout>) -> InventoryActionOutcome {
-        if !self.open {
+        if !self.open || self.inspect_open {
             return InventoryActionOutcome::default();
         }
+        let unlocked = self.unlocked_weapon_slots();
 
         // Case 1: Completing a two-step Backpack -> Equipped weapon swap.
         if let Some(source_id) = self.pending_equip_source_id
             && self.focus == InventoryPanelFocus::Equipped
-            && self.equipped_cursor < MAX_LOADOUT_SLOTS
+            && self.equipped_cursor < unlocked
         {
             let target_slot = self.equipped_cursor;
             self.pending_equip_source_id = None;
@@ -937,6 +1387,8 @@ impl InventoryState {
         {
             let Some(bp_idx) = self.selected_backpack_raw_index() else {
                 self.pending_equip_target_slot = None;
+                self.compare_active = false;
+                self.bump_revision();
                 return InventoryActionOutcome::default();
             };
             let source_id = match self.backpack.get(bp_idx) {
@@ -956,8 +1408,57 @@ impl InventoryState {
             self.compare_active = false;
             let outcome = self.execute_weapon_swap(source_id, target_slot, loadout);
             self.focus = InventoryPanelFocus::Equipped;
-            self.equipped_cursor = target_slot.min(MAX_LOADOUT_SLOTS - 1);
+            self.equipped_cursor = target_slot.min(unlocked - 1);
+            self.last_equipped_index = self.equipped_cursor;
+            self.bump_revision();
             return outcome;
+        }
+
+        // Case 3: Completing a two-step Equipped -> Backpack gear swap (`inventory.js:563-582`).
+        if let Some(target_kind) = self.pending_equip_gear_slot
+            && self.focus == InventoryPanelFocus::Backpack
+        {
+            let Some(bp_idx) = self.selected_backpack_raw_index() else {
+                self.pending_equip_gear_slot = None;
+                self.compare_active = false;
+                self.bump_revision();
+                return InventoryActionOutcome::default();
+            };
+            if self.backpack.get(bp_idx).and_then(BackpackItem::gear_slot) != Some(target_kind) {
+                let msg = format!("SELECT A {} TO SWAP", target_kind.label().to_ascii_uppercase());
+                self.set_toast(&msg, true);
+                return InventoryActionOutcome {
+                    audio_cue: Some(WorldAudioCue::VendorDenied),
+                    toast: Some(msg),
+                    is_error: true,
+                    ..InventoryActionOutcome::default()
+                };
+            }
+            let BackpackItem::Gear(new_gear) = self.backpack.remove(bp_idx) else {
+                unreachable!();
+            };
+            let title = new_gear.title.clone();
+            let displaced = self.equipped_gear[target_kind.index()].replace(new_gear);
+            if let Some(old_gear) = displaced {
+                self.backpack
+                    .insert(bp_idx.min(self.backpack.len()), BackpackItem::Gear(old_gear));
+            }
+            self.pending_equip_gear_slot = None;
+            self.compare_active = false;
+            self.focus = InventoryPanelFocus::Equipped;
+            self.equipped_cursor = MAX_LOADOUT_SLOTS + target_kind.index();
+            self.last_equipped_index = self.equipped_cursor;
+            self.clamp_backpack_cursor();
+            let msg = format!("EQUIPPED {title}");
+            self.set_toast(&msg, false);
+            return InventoryActionOutcome {
+                loadout_changed: false,
+                active_slot_changed: false,
+                gear_changed: true,
+                audio_cue: Some(WorldAudioCue::InventoryEquip),
+                toast: Some(msg),
+                is_error: false,
+            };
         }
 
         match self.focus {
@@ -969,8 +1470,8 @@ impl InventoryState {
                     BackpackItem::Weapon { id, .. } => {
                         let source_id = *id;
                         let current_len = loadout.as_ref().map_or(0, PlayLoadout::len);
-                        if current_len < MAX_LOADOUT_SLOTS {
-                            // Equip directly into the next open weapon slot!
+                        if current_len < unlocked {
+                            // Equip directly into the next open unlocked weapon slot!
                             let BackpackItem::Weapon { slot, mark, .. } = self.backpack.remove(bp_idx) else {
                                 unreachable!();
                             };
@@ -982,6 +1483,7 @@ impl InventoryState {
                                 self.equipped_weapon_marks[new_idx] = mark;
                             }
                             lo.select_slot(new_idx);
+                            self.last_active_weapon_slot = new_idx;
                             self.clamp_backpack_cursor();
                             let msg = format!("EQUIPPED {title}");
                             self.set_toast(&msg, false);
@@ -994,11 +1496,15 @@ impl InventoryState {
                                 is_error: false,
                             }
                         } else {
-                            // All 4 weapon slots occupied -> stage two-step target slot pick on Equipped 0..4!
-                            let active = loadout.as_ref().map_or(0, PlayLoadout::active_index).min(3);
+                            // All unlocked weapon slots occupied -> stage two-step target slot pick on Equipped!
+                            let active = loadout
+                                .as_ref()
+                                .map_or(0, PlayLoadout::active_index)
+                                .min(unlocked - 1);
                             self.pending_equip_source_id = Some(source_id);
                             self.focus = InventoryPanelFocus::Equipped;
                             self.equipped_cursor = active;
+                            self.last_equipped_index = active;
                             self.compare_active = true;
                             let msg = "SELECT WEAPON SLOT 1-4 TO SWAP".to_string();
                             self.set_toast(&msg, false);
@@ -1016,7 +1522,8 @@ impl InventoryState {
                         let title = new_gear.title.clone();
                         let displaced = self.equipped_gear[slot_idx].replace(new_gear);
                         if let Some(old_gear) = displaced {
-                            self.backpack.insert(bp_idx.min(self.backpack.len()), BackpackItem::Gear(old_gear));
+                            self.backpack
+                                .insert(bp_idx.min(self.backpack.len()), BackpackItem::Gear(old_gear));
                         }
                         self.clamp_backpack_cursor();
                         let msg = format!("EQUIPPED {title}");
@@ -1035,6 +1542,9 @@ impl InventoryState {
             InventoryPanelFocus::Equipped => {
                 if self.equipped_cursor < MAX_LOADOUT_SLOTS {
                     let slot_idx = self.equipped_cursor;
+                    if self.slot_locked(slot_idx) {
+                        return InventoryActionOutcome::default();
+                    }
                     let Some(lo) = loadout.as_mut() else {
                         return InventoryActionOutcome::default();
                     };
@@ -1043,11 +1553,13 @@ impl InventoryState {
                         if self.backpack.iter().any(BackpackItem::is_weapon) {
                             self.focus = InventoryPanelFocus::Backpack;
                             self.clamp_backpack_cursor();
+                            self.bump_revision();
                         }
                         return InventoryActionOutcome::default();
                     }
                     if lo.active_index() != slot_idx {
                         let switched = lo.select_slot(slot_idx);
+                        self.last_active_weapon_slot = slot_idx;
                         let title = lo.slots[slot_idx].formatted_title();
                         let msg = format!("ACTIVE WEAPON [{}]: {title}", slot_idx + 1);
                         self.set_toast(&msg, false);
@@ -1076,61 +1588,143 @@ impl InventoryState {
                     }
                     // Otherwise if >1 weapon equipped and backpack has space, unequip it into the backpack.
                     if lo.slots.len() > 1 && !self.is_full() {
-                        let removed = lo.slots.remove(slot_idx);
-                        let mark = self.remove_equipped_weapon_mark(slot_idx);
-                        if lo.active >= lo.slots.len() {
-                            lo.active = lo.slots.len().saturating_sub(1);
-                        }
-                        let title = removed.formatted_title();
-                        let id = self.alloc_id();
-                        self.backpack.push(BackpackItem::Weapon {
-                            id,
-                            slot: Box::new(removed),
-                            mark,
-                        });
-                        let msg = format!("UNEQUIPPED {title}");
-                        self.set_toast(&msg, false);
-                        return InventoryActionOutcome {
-                            loadout_changed: true,
-                            active_slot_changed: true,
-                            gear_changed: false,
-                            audio_cue: Some(WorldAudioCue::InventoryEquip),
-                            toast: Some(msg),
-                            is_error: false,
-                        };
+                        return self.unequip_weapon_slot(slot_idx, loadout);
                     }
                     InventoryActionOutcome::default()
                 } else if let Some(slot_kind) = GearSlotKind::from_index(self.equipped_cursor - MAX_LOADOUT_SLOTS) {
-                    if self.equipped_gear[slot_kind.index()].is_none() {
-                        return InventoryActionOutcome::default();
-                    }
-                    if self.is_full() {
-                        let msg = "BACKPACK FULL".to_string();
-                        self.set_toast(&msg, true);
-                        return InventoryActionOutcome {
-                            audio_cue: Some(WorldAudioCue::VendorDenied),
+                    let has_compatible = self
+                        .backpack
+                        .iter()
+                        .any(|item| item.gear_slot() == Some(slot_kind));
+                    if has_compatible {
+                        self.pending_equip_gear_slot = Some(slot_kind);
+                        self.focus = InventoryPanelFocus::Backpack;
+                        self.backpack_cursor = 0;
+                        self.backpack_scroll = 0;
+                        self.compare_active = self.equipped_gear[slot_kind.index()].is_some();
+                        let msg = format!("SELECT BACKPACK {} TO SWAP", slot_kind.label().to_ascii_uppercase());
+                        self.set_toast(&msg, false);
+                        InventoryActionOutcome {
                             toast: Some(msg),
-                            is_error: true,
                             ..InventoryActionOutcome::default()
-                        };
-                    }
-                    let removed = self.equipped_gear[slot_kind.index()].take().unwrap();
-                    let title = removed.title.clone();
-                    self.backpack.push(BackpackItem::Gear(removed));
-                    let msg = format!("UNEQUIPPED {title}");
-                    self.set_toast(&msg, false);
-                    InventoryActionOutcome {
-                        loadout_changed: false,
-                        active_slot_changed: false,
-                        gear_changed: true,
-                        audio_cue: Some(WorldAudioCue::InventoryEquip),
-                        toast: Some(msg),
-                        is_error: false,
+                        }
+                    } else {
+                        let msg = "NO COMPATIBLE BACKPACK ITEMS".to_string();
+                        self.set_toast(&msg, false);
+                        InventoryActionOutcome {
+                            toast: Some(msg),
+                            ..InventoryActionOutcome::default()
+                        }
                     }
                 } else {
                     InventoryActionOutcome::default()
                 }
             }
+        }
+    }
+
+    /// Dedicated BL2 unequip action (`[U]` / `[Delete]` / `[Backspace]`; `tools/hud_overlay/inventory.js:514-525`).
+    /// Unequips the currently selected equipped weapon (if `loadout.len() > 1`) or equipped gear item into the
+    /// backpack when space permits. No-op when focused on the Backpack or an empty slot.
+    pub fn unequip_selected(&mut self, loadout: &mut Option<PlayLoadout>) -> InventoryActionOutcome {
+        if !self.open || self.inspect_open || self.focus != InventoryPanelFocus::Equipped {
+            return InventoryActionOutcome::default();
+        }
+        self.clear_pending_transfers();
+        self.compare_active = false;
+        if self.equipped_cursor < MAX_LOADOUT_SLOTS {
+            self.unequip_weapon_slot(self.equipped_cursor, loadout)
+        } else if let Some(slot_kind) = GearSlotKind::from_index(self.equipped_cursor - MAX_LOADOUT_SLOTS) {
+            self.unequip_gear_slot(slot_kind)
+        } else {
+            InventoryActionOutcome::default()
+        }
+    }
+
+    fn unequip_weapon_slot(
+        &mut self,
+        slot_idx: usize,
+        loadout: &mut Option<PlayLoadout>,
+    ) -> InventoryActionOutcome {
+        let Some(lo) = loadout.as_mut() else {
+            return InventoryActionOutcome::default();
+        };
+        if slot_idx >= lo.slots.len() {
+            return InventoryActionOutcome::default();
+        }
+        if lo.slots.len() <= 1 {
+            let msg = "CANNOT UNEQUIP LAST WEAPON".to_string();
+            self.set_toast(&msg, true);
+            return InventoryActionOutcome {
+                audio_cue: Some(WorldAudioCue::VendorDenied),
+                toast: Some(msg),
+                is_error: true,
+                ..InventoryActionOutcome::default()
+            };
+        }
+        if self.is_full() {
+            let msg = "BACKPACK FULL".to_string();
+            self.set_toast(&msg, true);
+            return InventoryActionOutcome {
+                audio_cue: Some(WorldAudioCue::VendorDenied),
+                toast: Some(msg),
+                is_error: true,
+                ..InventoryActionOutcome::default()
+            };
+        }
+        let removed = lo.slots.remove(slot_idx);
+        let mark = self.remove_equipped_weapon_mark(slot_idx);
+        if slot_idx < lo.active {
+            lo.active = lo.active.saturating_sub(1);
+        } else if lo.active >= lo.slots.len() {
+            lo.active = lo.slots.len().saturating_sub(1);
+        }
+        self.last_active_weapon_slot = lo.active;
+        let title = removed.formatted_title();
+        let id = self.alloc_id();
+        self.backpack.push(BackpackItem::Weapon {
+            id,
+            slot: Box::new(removed),
+            mark,
+        });
+        let msg = format!("UNEQUIPPED {title}");
+        self.set_toast(&msg, false);
+        InventoryActionOutcome {
+            loadout_changed: true,
+            active_slot_changed: true,
+            gear_changed: false,
+            audio_cue: Some(WorldAudioCue::InventoryEquip),
+            toast: Some(msg),
+            is_error: false,
+        }
+    }
+
+    fn unequip_gear_slot(&mut self, slot_kind: GearSlotKind) -> InventoryActionOutcome {
+        if self.equipped_gear[slot_kind.index()].is_none() {
+            return InventoryActionOutcome::default();
+        }
+        if self.is_full() {
+            let msg = "BACKPACK FULL".to_string();
+            self.set_toast(&msg, true);
+            return InventoryActionOutcome {
+                audio_cue: Some(WorldAudioCue::VendorDenied),
+                toast: Some(msg),
+                is_error: true,
+                ..InventoryActionOutcome::default()
+            };
+        }
+        let removed = self.equipped_gear[slot_kind.index()].take().unwrap();
+        let title = removed.title.clone();
+        self.backpack.push(BackpackItem::Gear(removed));
+        let msg = format!("UNEQUIPPED {title}");
+        self.set_toast(&msg, false);
+        InventoryActionOutcome {
+            loadout_changed: false,
+            active_slot_changed: false,
+            gear_changed: true,
+            audio_cue: Some(WorldAudioCue::InventoryEquip),
+            toast: Some(msg),
+            is_error: false,
         }
     }
 
@@ -1140,6 +1734,16 @@ impl InventoryState {
         target_slot: usize,
         loadout: &mut Option<PlayLoadout>,
     ) -> InventoryActionOutcome {
+        if self.slot_locked(target_slot) || target_slot >= MAX_LOADOUT_SLOTS {
+            let msg = "WEAPON SLOT LOCKED".to_string();
+            self.set_toast(&msg, true);
+            return InventoryActionOutcome {
+                audio_cue: Some(WorldAudioCue::VendorDenied),
+                toast: Some(msg),
+                is_error: true,
+                ..InventoryActionOutcome::default()
+            };
+        }
         let Some(bp_idx) = self.backpack.iter().position(|item| item.id() == source_id) else {
             return InventoryActionOutcome::default();
         };
@@ -1151,7 +1755,7 @@ impl InventoryState {
         };
         let title = incoming.formatted_title();
         let lo = loadout.get_or_insert_with(PlayLoadout::empty);
-        let slot_idx = target_slot.min(MAX_LOADOUT_SLOTS - 1);
+        let slot_idx = target_slot.min(self.unlocked_weapon_slots() - 1);
         let active_changed;
         if slot_idx < lo.slots.len() {
             let old_slot = std::mem::replace(&mut lo.slots[slot_idx], *incoming);
@@ -1166,6 +1770,7 @@ impl InventoryState {
                 },
             );
             active_changed = lo.select_slot(slot_idx) || lo.active_index() == slot_idx;
+            self.last_active_weapon_slot = lo.active_index();
         } else {
             let new_idx = lo.slots.len();
             lo.slots.push(*incoming);
@@ -1173,6 +1778,7 @@ impl InventoryState {
                 self.equipped_weapon_marks[new_idx] = incoming_mark;
             }
             lo.select_slot(new_idx);
+            self.last_active_weapon_slot = new_idx;
             active_changed = true;
         }
         self.clamp_backpack_cursor();
@@ -1188,17 +1794,418 @@ impl InventoryState {
         }
     }
 
+    // -----------------------------------------------------------------------------------------------------------
+    // Inspect Mode State (`[F]`, `tools/hud_overlay/inventory.js:1097-1177`)
+    // -----------------------------------------------------------------------------------------------------------
+
+    /// Opens full-screen 3D Inspect mode for the currently selected item (`false` if inventory is closed, inspect is
+    /// already open, or cursor sits on an empty slot).
+    pub fn open_inspect(&mut self) -> bool {
+        if !self.open || self.inspect_open {
+            return false;
+        }
+        let empty_selection = match self.focus {
+            InventoryPanelFocus::Backpack => self.selected_backpack_raw_index().is_none(),
+            InventoryPanelFocus::Equipped => {
+                if let Some(kind) = self.equipped_cursor.checked_sub(MAX_LOADOUT_SLOTS).and_then(GearSlotKind::from_index) {
+                    self.equipped_gear[kind.index()].is_none()
+                } else {
+                    self.slot_locked(self.equipped_cursor)
+                }
+            }
+        };
+        if empty_selection {
+            return false;
+        }
+        self.inspect_open = true;
+        self.inspect_yaw_deg = 0.0;
+        self.inspect_pitch_deg = 0.0;
+        self.inspect_zoom = INSPECT_ZOOM_DEFAULT;
+        self.bump_revision();
+        true
+    }
+
+    /// Closes Inspect mode if open (`true` if closed, `false` if already closed).
+    pub fn close_inspect(&mut self) -> bool {
+        if !self.inspect_open {
+            return false;
+        }
+        self.inspect_open = false;
+        self.bump_revision();
+        true
+    }
+
+    /// Toggles Inspect mode on/off, returning whether Inspect mode is now open.
+    pub fn toggle_inspect(&mut self) -> bool {
+        if self.inspect_open {
+            self.close_inspect();
+            false
+        } else {
+            self.open_inspect()
+        }
+    }
+
+    /// Rotates the Inspect turntable by `(delta_yaw_deg, delta_pitch_deg)`, wrapping yaw to `0.0..360.0` and clamping
+    /// pitch to `-70.0..=70.0`.
+    pub fn orbit_inspect(&mut self, delta_yaw_deg: f32, delta_pitch_deg: f32) -> bool {
+        if !self.open || !self.inspect_open {
+            return false;
+        }
+        let dyaw = if delta_yaw_deg.is_finite() { delta_yaw_deg } else { 0.0 };
+        let dpitch = if delta_pitch_deg.is_finite() { delta_pitch_deg } else { 0.0 };
+        let next_yaw = (self.inspect_yaw_deg + dyaw).rem_euclid(360.0);
+        let next_pitch = (self.inspect_pitch_deg + dpitch).clamp(INSPECT_PITCH_MIN_DEG, INSPECT_PITCH_MAX_DEG);
+        if (next_yaw - self.inspect_yaw_deg).abs() < 1e-6 && (next_pitch - self.inspect_pitch_deg).abs() < 1e-6 {
+            return false;
+        }
+        self.inspect_yaw_deg = next_yaw;
+        self.inspect_pitch_deg = next_pitch;
+        self.bump_revision();
+        true
+    }
+
+    /// Adjusts Inspect camera zoom by `delta_zoom`, clamping to `0.6..=2.0`.
+    pub fn zoom_inspect(&mut self, delta_zoom: f32) -> bool {
+        if !self.open || !self.inspect_open || !delta_zoom.is_finite() {
+            return false;
+        }
+        let next_zoom = (self.inspect_zoom + delta_zoom).clamp(INSPECT_ZOOM_MIN, INSPECT_ZOOM_MAX);
+        if (next_zoom - self.inspect_zoom).abs() < 1e-6 {
+            return false;
+        }
+        self.inspect_zoom = next_zoom;
+        self.bump_revision();
+        true
+    }
+
+    // -----------------------------------------------------------------------------------------------------------
+    // Mouse Hover, Click, Scroll & Drag-and-Drop State Methods
+    // -----------------------------------------------------------------------------------------------------------
+
+    /// Moves hover selection onto Equipped cell `slot` (`0..8`) without triggering confirm. Returns `true` if changed.
+    pub fn hover_equipped(&mut self, slot: usize) -> bool {
+        if !self.open || self.inspect_open || slot >= EQUIPPED_SLOT_COUNT || self.slot_locked(slot) {
+            return false;
+        }
+        if self.is_transfer_from_equipped() {
+            return false;
+        }
+        if self.pending_equip_source_id.is_some() && slot >= self.unlocked_weapon_slots() {
+            return false;
+        }
+        if self.focus == InventoryPanelFocus::Equipped && self.equipped_cursor == slot {
+            return false;
+        }
+        self.focus = InventoryPanelFocus::Equipped;
+        self.equipped_cursor = slot;
+        self.last_equipped_index = slot;
+        self.bump_revision();
+        true
+    }
+
+    /// Moves hover selection onto Backpack row `row_idx` (including trailing `(EMPTY)` slot when selectable) without
+    /// triggering confirm. Returns `true` if changed.
+    pub fn hover_backpack_row(&mut self, row_idx: usize) -> bool {
+        if !self.open || self.inspect_open || self.pending_equip_source_id.is_some() {
+            return false;
+        }
+        let visible_len = self.visible_backpack_indices().len();
+        let total_selectable = self.selectable_backpack_len(visible_len);
+        if row_idx >= total_selectable {
+            return false;
+        }
+        if self.focus == InventoryPanelFocus::Backpack && self.backpack_cursor == row_idx {
+            return false;
+        }
+        self.focus = InventoryPanelFocus::Backpack;
+        self.backpack_cursor = row_idx;
+        self.sync_backpack_scroll(total_selectable);
+        self.bump_revision();
+        true
+    }
+
+    /// Handles a mouse click (or double-click) on Equipped cell `slot` (`0..8`).
+    pub fn click_equipped(
+        &mut self,
+        slot: usize,
+        double_click: bool,
+        loadout: &mut Option<PlayLoadout>,
+    ) -> InventoryActionOutcome {
+        if !self.open || self.inspect_open || slot >= EQUIPPED_SLOT_COUNT || self.slot_locked(slot) {
+            return InventoryActionOutcome::default();
+        }
+        if self.pending_equip_source_id.is_some() {
+            if slot >= self.unlocked_weapon_slots() {
+                return InventoryActionOutcome::default();
+            }
+            self.focus = InventoryPanelFocus::Equipped;
+            self.equipped_cursor = slot;
+            self.last_equipped_index = slot;
+            return self.confirm_action(loadout);
+        }
+        if self.is_transfer_from_equipped() {
+            self.clear_pending_transfers();
+            self.compare_active = false;
+            self.focus = InventoryPanelFocus::Equipped;
+            self.equipped_cursor = slot;
+            self.last_equipped_index = slot;
+            self.bump_revision();
+            if double_click {
+                return self.confirm_action(loadout);
+            }
+            return InventoryActionOutcome::default();
+        }
+        let changed = self.focus != InventoryPanelFocus::Equipped || self.equipped_cursor != slot;
+        self.focus = InventoryPanelFocus::Equipped;
+        self.equipped_cursor = slot;
+        self.last_equipped_index = slot;
+        if changed {
+            self.bump_revision();
+        }
+        if double_click {
+            self.confirm_action(loadout)
+        } else {
+            InventoryActionOutcome::default()
+        }
+    }
+
+    /// Handles a mouse click (or double-click) on Backpack row `row_idx`.
+    pub fn click_backpack_row(
+        &mut self,
+        row_idx: usize,
+        double_click: bool,
+        loadout: &mut Option<PlayLoadout>,
+    ) -> InventoryActionOutcome {
+        if !self.open || self.inspect_open {
+            return InventoryActionOutcome::default();
+        }
+        if self.pending_equip_source_id.is_some() {
+            self.pending_equip_source_id = None;
+            self.compare_active = false;
+            let visible_len = self.visible_backpack_indices().len();
+            let total_selectable = self.selectable_backpack_len(visible_len);
+            if row_idx >= total_selectable {
+                self.bump_revision();
+                return InventoryActionOutcome::default();
+            }
+            self.focus = InventoryPanelFocus::Backpack;
+            self.backpack_cursor = row_idx;
+            self.sync_backpack_scroll(total_selectable);
+            self.bump_revision();
+            if double_click {
+                return self.confirm_action(loadout);
+            }
+            return InventoryActionOutcome::default();
+        }
+        let visible_len = self.visible_backpack_indices().len();
+        let total_selectable = self.selectable_backpack_len(visible_len);
+        if row_idx >= total_selectable {
+            return InventoryActionOutcome::default();
+        }
+        if self.is_transfer_from_equipped() {
+            self.focus = InventoryPanelFocus::Backpack;
+            self.backpack_cursor = row_idx;
+            self.sync_backpack_scroll(total_selectable);
+            return self.confirm_action(loadout);
+        }
+        let changed = self.focus != InventoryPanelFocus::Backpack || self.backpack_cursor != row_idx;
+        self.focus = InventoryPanelFocus::Backpack;
+        self.backpack_cursor = row_idx;
+        self.sync_backpack_scroll(total_selectable);
+        if changed {
+            self.bump_revision();
+        }
+        if double_click {
+            self.confirm_action(loadout)
+        } else {
+            InventoryActionOutcome::default()
+        }
+    }
+
+    /// Scrolls the Backpack viewport by `delta_rows` without moving selection (`tools/hud_overlay/inventory.js:964`).
+    pub fn scroll_backpack(&mut self, delta_rows: i32) -> bool {
+        if !self.open || self.inspect_open || delta_rows == 0 {
+            return false;
+        }
+        let visible_len = self.visible_backpack_indices().len();
+        let total_selectable = self.selectable_backpack_len(visible_len);
+        let max_scroll = total_selectable.saturating_sub(BACKPACK_VISIBLE_ROWS);
+        let next = (self.backpack_scroll as i64 + i64::from(delta_rows)).clamp(0, max_scroll as i64) as usize;
+        if next == self.backpack_scroll {
+            return false;
+        }
+        self.backpack_scroll = next;
+        self.bump_revision();
+        true
+    }
+
+    /// Executes a validated drag-and-drop transfer between Equipped slots and Backpack (`inventory.js:440-461`).
+    pub fn drag_drop_transfer(
+        &mut self,
+        source: InventoryDragTarget,
+        dest: InventoryDragTarget,
+        loadout: &mut Option<PlayLoadout>,
+    ) -> InventoryActionOutcome {
+        if !self.open || self.inspect_open || source == dest {
+            return InventoryActionOutcome::default();
+        }
+        self.clear_pending_transfers();
+        self.compare_active = false;
+        let unlocked = self.unlocked_weapon_slots();
+
+        match (source, dest) {
+            (InventoryDragTarget::EquippedWeapon(src), InventoryDragTarget::EquippedWeapon(dst)) => {
+                if src >= unlocked || dst >= unlocked {
+                    let msg = "WEAPON SLOT LOCKED".to_string();
+                    self.set_toast(&msg, true);
+                    return InventoryActionOutcome {
+                        audio_cue: Some(WorldAudioCue::VendorDenied),
+                        toast: Some(msg),
+                        is_error: true,
+                        ..InventoryActionOutcome::default()
+                    };
+                }
+                let Some(lo) = loadout.as_mut() else {
+                    return InventoryActionOutcome::default();
+                };
+                if src >= lo.slots.len() || dst >= lo.slots.len() {
+                    return InventoryActionOutcome::default();
+                }
+                lo.slots.swap(src, dst);
+                self.equipped_weapon_marks.swap(src, dst);
+                let active_changed = if lo.active == src {
+                    lo.active = dst;
+                    true
+                } else if lo.active == dst {
+                    lo.active = src;
+                    true
+                } else {
+                    false
+                };
+                self.last_active_weapon_slot = lo.active;
+                self.equipped_cursor = dst;
+                self.last_equipped_index = dst;
+                let msg = format!("SWAPPED WEAPON SLOTS {} <-> {}", src + 1, dst + 1);
+                self.set_toast(&msg, false);
+                InventoryActionOutcome {
+                    loadout_changed: true,
+                    active_slot_changed: active_changed,
+                    gear_changed: false,
+                    audio_cue: Some(WorldAudioCue::InventoryEquip),
+                    toast: Some(msg),
+                    is_error: false,
+                }
+            }
+            (InventoryDragTarget::BackpackItem(item_id), InventoryDragTarget::EquippedWeapon(dst)) => {
+                if dst >= unlocked {
+                    let msg = "WEAPON SLOT LOCKED".to_string();
+                    self.set_toast(&msg, true);
+                    return InventoryActionOutcome {
+                        audio_cue: Some(WorldAudioCue::VendorDenied),
+                        toast: Some(msg),
+                        is_error: true,
+                        ..InventoryActionOutcome::default()
+                    };
+                }
+                self.execute_weapon_swap(item_id, dst, loadout)
+            }
+            (InventoryDragTarget::EquippedWeapon(src), InventoryDragTarget::BackpackItem(bp_id)) => {
+                let bp_is_weapon = self
+                    .backpack
+                    .iter()
+                    .find(|i| i.id() == bp_id)
+                    .is_some_and(BackpackItem::is_weapon);
+                if bp_is_weapon {
+                    self.execute_weapon_swap(bp_id, src, loadout)
+                } else {
+                    self.unequip_weapon_slot(src, loadout)
+                }
+            }
+            (InventoryDragTarget::EquippedWeapon(src), InventoryDragTarget::BackpackZone) => {
+                self.unequip_weapon_slot(src, loadout)
+            }
+            (InventoryDragTarget::BackpackItem(item_id), InventoryDragTarget::EquippedGear(dst_kind)) => {
+                let Some(bp_idx) = self.backpack.iter().position(|item| item.id() == item_id) else {
+                    return InventoryActionOutcome::default();
+                };
+                if self.backpack[bp_idx].gear_slot() != Some(dst_kind) {
+                    return InventoryActionOutcome::default();
+                }
+                let BackpackItem::Gear(new_gear) = self.backpack.remove(bp_idx) else {
+                    unreachable!();
+                };
+                let title = new_gear.title.clone();
+                let displaced = self.equipped_gear[dst_kind.index()].replace(new_gear);
+                if let Some(old_gear) = displaced {
+                    self.backpack
+                        .insert(bp_idx.min(self.backpack.len()), BackpackItem::Gear(old_gear));
+                }
+                self.clamp_backpack_cursor();
+                let msg = format!("EQUIPPED {title}");
+                self.set_toast(&msg, false);
+                InventoryActionOutcome {
+                    loadout_changed: false,
+                    active_slot_changed: false,
+                    gear_changed: true,
+                    audio_cue: Some(WorldAudioCue::InventoryEquip),
+                    toast: Some(msg),
+                    is_error: false,
+                }
+            }
+            (InventoryDragTarget::EquippedGear(src_kind), InventoryDragTarget::BackpackItem(bp_id)) => {
+                let compat_idx = self
+                    .backpack
+                    .iter()
+                    .position(|i| i.id() == bp_id && i.gear_slot() == Some(src_kind));
+                if let Some(bp_idx) = compat_idx {
+                    let BackpackItem::Gear(new_gear) = self.backpack.remove(bp_idx) else {
+                        unreachable!();
+                    };
+                    let title = new_gear.title.clone();
+                    let displaced = self.equipped_gear[src_kind.index()].replace(new_gear);
+                    if let Some(old_gear) = displaced {
+                        self.backpack
+                            .insert(bp_idx.min(self.backpack.len()), BackpackItem::Gear(old_gear));
+                    }
+                    self.clamp_backpack_cursor();
+                    let msg = format!("EQUIPPED {title}");
+                    self.set_toast(&msg, false);
+                    InventoryActionOutcome {
+                        loadout_changed: false,
+                        active_slot_changed: false,
+                        gear_changed: true,
+                        audio_cue: Some(WorldAudioCue::InventoryEquip),
+                        toast: Some(msg),
+                        is_error: false,
+                    }
+                } else {
+                    self.unequip_gear_slot(src_kind)
+                }
+            }
+            (InventoryDragTarget::EquippedGear(src_kind), InventoryDragTarget::BackpackZone) => {
+                self.unequip_gear_slot(src_kind)
+            }
+            _ => InventoryActionOutcome::default(),
+        }
+    }
+
     /// Drops the currently selected Backpack item (or equipped weapon if `loadout.len() > 1`, or equipped gear)
     /// and returns it so `PlayWorld` can spawn it in 3D space in front of Maya.
     pub fn drop_selected(&mut self, loadout: &mut Option<PlayLoadout>) -> Option<(DroppedInventoryItem, bool)> {
-        if !self.open {
+        if !self.open || self.inspect_open {
             return None;
         }
-        self.pending_equip_source_id = None;
-        self.pending_equip_target_slot = None;
+        let had_pending = self.is_transfer_active();
+        self.clear_pending_transfers();
+        self.compare_active = false;
         match self.focus {
             InventoryPanelFocus::Backpack => {
-                let bp_idx = self.selected_backpack_raw_index()?;
+                let Some(bp_idx) = self.selected_backpack_raw_index() else {
+                    if had_pending {
+                        self.bump_revision();
+                    }
+                    return None;
+                };
                 let removed = self.backpack.remove(bp_idx);
                 self.clamp_backpack_cursor();
                 let dropped = match removed {
@@ -1210,8 +2217,16 @@ impl InventoryState {
             }
             InventoryPanelFocus::Equipped => {
                 if self.equipped_cursor < MAX_LOADOUT_SLOTS {
-                    let lo = loadout.as_mut()?;
+                    let Some(lo) = loadout.as_mut() else {
+                        if had_pending {
+                            self.bump_revision();
+                        }
+                        return None;
+                    };
                     if self.equipped_cursor >= lo.slots.len() {
+                        if had_pending {
+                            self.bump_revision();
+                        }
                         return None;
                     }
                     if lo.slots.len() <= 1 {
@@ -1226,15 +2241,24 @@ impl InventoryState {
                     } else if lo.active >= lo.slots.len() {
                         lo.active = lo.slots.len().saturating_sub(1);
                     }
+                    self.last_active_weapon_slot = lo.active;
                     let dropped = DroppedInventoryItem::Weapon(Box::new(removed));
                     self.set_toast(format!("DROPPED {}", dropped.title()), false);
                     Some((dropped, true))
                 } else if let Some(slot_kind) = GearSlotKind::from_index(self.equipped_cursor - MAX_LOADOUT_SLOTS) {
-                    let removed = self.equipped_gear[slot_kind.index()].take()?;
+                    let Some(removed) = self.equipped_gear[slot_kind.index()].take() else {
+                        if had_pending {
+                            self.bump_revision();
+                        }
+                        return None;
+                    };
                     let dropped = DroppedInventoryItem::Gear(removed);
                     self.set_toast(format!("DROPPED {}", dropped.title()), false);
                     Some((dropped, false))
                 } else {
+                    if had_pending {
+                        self.bump_revision();
+                    }
                     None
                 }
             }
@@ -1242,7 +2266,7 @@ impl InventoryState {
     }
 
     /// Adds a looted or purchased weapon into Maya's inventory:
-    /// - If `loadout` has `< 4` equipped weapon slots, appends and selects it (`Ok(InventoryAddResult::Equipped)`).
+    /// - If `loadout` has `< slots_unlocked` equipped weapon slots, appends and selects it (`Ok(InventoryAddResult::Equipped)`).
     /// - Else if `backpack.len() < capacity`, stores it in the backpack (`Ok(InventoryAddResult::Backpack)`).
     /// - Else returns `Err(slot)` with toast `"BACKPACK FULL"`.
     pub fn add_weapon(
@@ -1251,7 +2275,8 @@ impl InventoryState {
         loadout: &mut Option<PlayLoadout>,
     ) -> Result<InventoryAddResult, LoadoutSlot> {
         let current_len = loadout.as_ref().map_or(0, PlayLoadout::len);
-        if current_len < MAX_LOADOUT_SLOTS {
+        let unlocked = self.unlocked_weapon_slots();
+        if current_len < unlocked {
             let lo = loadout.get_or_insert_with(PlayLoadout::empty);
             let slot_index = lo.slots.len();
             lo.slots.push(slot);
@@ -1259,6 +2284,8 @@ impl InventoryState {
                 self.equipped_weapon_marks[slot_index] = ItemMark::None;
             }
             lo.select_slot(slot_index);
+            self.last_active_weapon_slot = slot_index;
+            self.bump_revision();
             Ok(InventoryAddResult::Equipped { slot_index })
         } else if self.backpack.len() < self.capacity {
             let id = self.alloc_id();
@@ -1267,6 +2294,7 @@ impl InventoryState {
                 slot: Box::new(slot),
                 mark: ItemMark::None,
             });
+            self.bump_revision();
             Ok(InventoryAddResult::Backpack { id })
         } else {
             self.set_toast("BACKPACK FULL", true);
@@ -1286,6 +2314,7 @@ impl InventoryState {
             slot: Box::new(slot),
             mark: ItemMark::None,
         });
+        self.bump_revision();
         Ok(id)
     }
 
@@ -1300,6 +2329,7 @@ impl InventoryState {
         }
         let id = item.id;
         self.backpack.push(BackpackItem::Gear(item));
+        self.bump_revision();
         Ok(id)
     }
 
@@ -1312,7 +2342,13 @@ impl InventoryState {
         if self.pending_equip_source_id == Some(removed.id()) {
             self.pending_equip_source_id = None;
         }
+        if let Some(kind) = self.pending_equip_gear_slot
+            && !self.backpack.iter().any(|i| i.gear_slot() == Some(kind))
+        {
+            self.pending_equip_gear_slot = None;
+        }
         self.clamp_backpack_cursor();
+        self.bump_revision();
         Some(removed)
     }
 
@@ -1326,11 +2362,12 @@ impl InventoryState {
             self.equipped_weapon_marks[i] = self.equipped_weapon_marks[i + 1];
         }
         self.equipped_weapon_marks[MAX_LOADOUT_SLOTS - 1] = ItemMark::None;
+        self.bump_revision();
         removed
     }
 
     /// Returns indices into `self.backpack` filtered and sorted deterministically according to the active
-    /// [`InventorySortMode`] (or compatible-weapons filter during an Equipped -> Backpack transfer).
+    /// [`InventorySortMode`] (or compatible-items filter during an Equipped -> Backpack transfer).
     pub fn visible_backpack_indices(&self) -> Vec<usize> {
         let mut indices: Vec<usize> = self
             .backpack
@@ -1340,6 +2377,9 @@ impl InventoryState {
                 if self.pending_equip_target_slot.is_some() {
                     return item.is_weapon().then_some(idx);
                 }
+                if let Some(gear_kind) = self.pending_equip_gear_slot {
+                    return (item.gear_slot() == Some(gear_kind)).then_some(idx);
+                }
                 match self.sort_mode {
                     InventorySortMode::Types => item.is_weapon().then_some(idx),
                     InventorySortMode::Items => (!item.is_weapon()).then_some(idx),
@@ -1348,7 +2388,7 @@ impl InventoryState {
             })
             .collect();
 
-        let effective_mode = if self.pending_equip_target_slot.is_some() {
+        let effective_mode = if self.is_transfer_from_equipped() {
             InventorySortMode::All
         } else {
             self.sort_mode
@@ -1365,26 +2405,23 @@ impl InventoryState {
 
     fn selected_backpack_raw_index(&self) -> Option<usize> {
         let visible = self.visible_backpack_indices();
-        if visible.is_empty() {
-            return None;
-        }
-        let cur = self.backpack_cursor.min(visible.len() - 1);
-        visible.get(cur).copied()
+        visible.get(self.backpack_cursor).copied()
     }
 
     fn clamp_backpack_cursor(&mut self) {
-        let len = self.visible_backpack_indices().len();
-        if len == 0 {
+        let visible_len = self.visible_backpack_indices().len();
+        if visible_len == 0 {
             self.backpack_cursor = 0;
             self.backpack_scroll = 0;
         } else {
-            self.backpack_cursor = self.backpack_cursor.min(len - 1);
-            self.sync_backpack_scroll(len);
+            self.backpack_cursor = self.backpack_cursor.min(visible_len - 1);
+            let total_selectable = self.selectable_backpack_len(visible_len);
+            self.sync_backpack_scroll(total_selectable);
         }
     }
 
-    fn sync_backpack_scroll(&mut self, visible_len: usize) {
-        if visible_len <= BACKPACK_VISIBLE_ROWS {
+    fn sync_backpack_scroll(&mut self, selectable_len: usize) {
+        if selectable_len <= BACKPACK_VISIBLE_ROWS {
             self.backpack_scroll = 0;
             return;
         }
@@ -1393,8 +2430,70 @@ impl InventoryState {
         } else if self.backpack_cursor >= self.backpack_scroll + BACKPACK_VISIBLE_ROWS {
             self.backpack_scroll = self.backpack_cursor + 1 - BACKPACK_VISIBLE_ROWS;
         }
-        let max_scroll = visible_len.saturating_sub(BACKPACK_VISIBLE_ROWS);
+        let max_scroll = selectable_len.saturating_sub(BACKPACK_VISIBLE_ROWS);
         self.backpack_scroll = self.backpack_scroll.min(max_scroll);
+    }
+
+    /// Returns a zero-clone cached `Arc<InventoryOverlayView>` (`O(1)` on idle frames when `revision`, currencies,
+    /// `player_level`, `active_slot`, `ammo`, and `loadout_revision` are unchanged).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_overlay_view_arc(
+        &mut self,
+        loadout: Option<&PlayLoadout>,
+        money: u32,
+        eridium: u32,
+        player_level: u32,
+        ammo_reserves: &[i32; 6],
+        ammo_caps: &[i32; 6],
+        loadout_revision: u64,
+    ) -> Option<Arc<InventoryOverlayView>> {
+        if !self.open {
+            self.cached_view = None;
+            return None;
+        }
+        let active_slot = loadout.map(PlayLoadout::active_index).unwrap_or(0);
+        let loadout_len = loadout.map_or(0, PlayLoadout::len);
+        let key = CachedViewKey {
+            revision: self.revision,
+            money,
+            eridium,
+            player_level,
+            active_slot,
+            ammo_hash: hash_ammo_and_loadout_len(ammo_reserves, ammo_caps, loadout_len),
+            loadout_revision,
+        };
+        if let Some((cached_key, cached_arc)) = &self.cached_view
+            && *cached_key == key
+        {
+            return Some(Arc::clone(cached_arc));
+        }
+        let view = self.build_overlay_view(loadout, money, eridium, player_level, ammo_reserves, ammo_caps)?;
+        let arc = Arc::new(view);
+        self.cached_view = Some((key, Arc::clone(&arc)));
+        Some(arc)
+    }
+
+    /// Alias for [`Self::build_overlay_view_arc`] for callers looking up the cached `Arc` view builder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_view_arc(
+        &mut self,
+        loadout: Option<&PlayLoadout>,
+        money: u32,
+        eridium: u32,
+        player_level: u32,
+        ammo_reserves: &[i32; 6],
+        ammo_caps: &[i32; 6],
+        loadout_revision: u64,
+    ) -> Option<Arc<InventoryOverlayView>> {
+        self.build_overlay_view_arc(
+            loadout,
+            money,
+            eridium,
+            player_level,
+            ammo_reserves,
+            ammo_caps,
+            loadout_revision,
+        )
     }
 
     /// Builds a complete plain-data [`InventoryOverlayView`] (`None` when closed so zero overhead during normal play).
@@ -1413,6 +2512,7 @@ impl InventoryState {
         }
 
         let active_slot_idx = loadout.map(PlayLoadout::active_index).unwrap_or(0);
+        let unlocked = self.unlocked_weapon_slots();
         let mut equipped_weapons: [Option<InventoryItemCardView>; 4] = [None, None, None, None];
         let mut weapon_slots: BTreeMap<u64, LoadoutSlot> = BTreeMap::new();
         if let Some(lo) = loadout {
@@ -1442,7 +2542,7 @@ impl InventoryState {
             }
         }
 
-        let effective_mode = if self.pending_equip_target_slot.is_some() {
+        let effective_mode = if self.is_transfer_from_equipped() {
             InventorySortMode::All
         } else {
             self.sort_mode
@@ -1462,16 +2562,31 @@ impl InventoryState {
             })
             .collect();
 
-        let backpack_cursor = if backpack_rows.is_empty() {
+        let total_selectable = self.selectable_backpack_len(backpack_rows.len());
+        let backpack_cursor = if total_selectable == 0 {
             0
         } else {
-            self.backpack_cursor.min(backpack_rows.len() - 1)
+            self.backpack_cursor.min(total_selectable - 1)
         };
-        let backpack_scroll = if backpack_rows.len() <= BACKPACK_VISIBLE_ROWS {
+        let backpack_scroll = if total_selectable <= BACKPACK_VISIBLE_ROWS {
             0
         } else {
             self.backpack_scroll
-                .min(backpack_rows.len().saturating_sub(BACKPACK_VISIBLE_ROWS))
+                .min(total_selectable.saturating_sub(BACKPACK_VISIBLE_ROWS))
+        };
+        let selected_empty_backpack_slot = self.focus == InventoryPanelFocus::Backpack
+            && self.has_selectable_empty_slot()
+            && backpack_cursor >= backpack_rows.len();
+
+        let equipped_analogue_for_card = |card: &InventoryItemCardView| -> Option<&InventoryItemCardView> {
+            if let Some(gear_slot) = card.gear_slot {
+                equipped_gear[gear_slot.index()].as_ref()
+            } else {
+                equipped_weapons
+                    .get(active_slot_idx)
+                    .and_then(Option::as_ref)
+                    .or_else(|| equipped_weapons.iter().find_map(Option::as_ref))
+            }
         };
 
         // Determine selected card and optional compare partner (with per-stat CompareArrow deltas).
@@ -1482,16 +2597,21 @@ impl InventoryState {
                 BackpackItem::Weapon { id, slot, mark } => weapon_card_view(*id, slot, *mark, false, false, None),
                 BackpackItem::Gear(gear) => gear_card_view(gear, false, None),
             });
-            let target_idx = self.equipped_cursor.min(3);
+            let target_idx = self.equipped_cursor.min(unlocked - 1);
             let target_card = equipped_weapons[target_idx].clone();
-            let label = source_card.as_ref().map(|c| {
-                format!("SWAP {} -> WEAPON SLOT {}", c.title, target_idx + 1)
-            });
+            let label = source_card
+                .as_ref()
+                .map(|c| format!("SWAP {} -> WEAPON SLOT {}", c.title, target_idx + 1));
             (source_card, target_card, label)
         } else if let Some(target_idx) = self.pending_equip_target_slot {
             let candidate = backpack_rows.get(backpack_cursor).cloned();
             let equipped = equipped_weapons.get(target_idx).and_then(Option::clone);
             let label = Some(format!("SELECT WEAPON FOR SLOT {}", target_idx + 1));
+            (candidate, equipped, label)
+        } else if let Some(gear_kind) = self.pending_equip_gear_slot {
+            let candidate = backpack_rows.get(backpack_cursor).cloned();
+            let equipped = equipped_gear[gear_kind.index()].clone();
+            let label = Some(format!("SELECT {} TO SWAP", gear_kind.label().to_ascii_uppercase()));
             (candidate, equipped, label)
         } else {
             match self.focus {
@@ -1506,28 +2626,32 @@ impl InventoryState {
                     (sel, None, None)
                 }
                 InventoryPanelFocus::Backpack => {
-                    let sel = backpack_rows.get(backpack_cursor).cloned();
-                    let cmp = if self.compare_active {
-                        sel.as_ref().and_then(|card| {
-                            if let Some(gear_slot) = card.gear_slot {
-                                equipped_gear[gear_slot.index()].clone()
-                            } else {
-                                equipped_weapons
-                                    .get(active_slot_idx)
-                                    .and_then(Option::clone)
-                                    .or_else(|| equipped_weapons.iter().find_map(Option::clone))
-                            }
-                        })
+                    if selected_empty_backpack_slot {
+                        (None, None, None)
                     } else {
-                        None
-                    };
-                    (sel, cmp, None)
+                        let sel = backpack_rows.get(backpack_cursor).cloned();
+                        let cmp = if self.compare_active {
+                            sel.as_ref().and_then(equipped_analogue_for_card).cloned()
+                        } else {
+                            None
+                        };
+                        (sel, cmp, None)
+                    }
                 }
             }
         };
 
-        if let (Some(sel), Some(cmp)) = (selected_card.as_mut(), compare_card.as_ref()) {
-            apply_stat_comparisons(sel, cmp);
+        // Single-card Backpack compare arrows (`tools/hud_overlay/inventory.js:874`): whenever focused on a backpack
+        // item, ALWAYS compute stat CompareArrow against its equipped analogue even when compare_active == false!
+        if let Some(sel) = selected_card.as_mut() {
+            if let Some(cmp) = compare_card.as_ref() {
+                apply_stat_comparisons(sel, cmp);
+            } else if self.focus == InventoryPanelFocus::Backpack
+                && !sel.equipped
+                && let Some(analogue) = equipped_analogue_for_card(sel)
+            {
+                apply_stat_comparisons(sel, analogue);
+            }
         }
 
         // Highlight the ammo pool matching the selected weapon (or active weapon).
@@ -1544,7 +2668,7 @@ impl InventoryState {
             backpack_cursor,
             backpack_scroll,
             sort_mode: self.sort_mode,
-            compare_active: self.compare_active || self.pending_equip_source_id.is_some() || self.pending_equip_target_slot.is_some(),
+            compare_active: self.compare_active || self.is_transfer_active(),
             pending_swap_label,
             backpack_used: self.backpack.len(),
             backpack_capacity: self.capacity,
@@ -1559,6 +2683,14 @@ impl InventoryState {
             compare_card,
             toast: self.toast.as_ref().map(|(msg, _, is_err)| (msg.clone(), *is_err)),
             weapon_slots,
+            revision: self.revision,
+            transfer_from_equipped: self.is_transfer_from_equipped(),
+            slots_unlocked: unlocked,
+            inspect_open: self.inspect_open,
+            inspect_yaw_deg: self.inspect_yaw_deg,
+            inspect_pitch_deg: self.inspect_pitch_deg,
+            inspect_zoom: self.inspect_zoom,
+            selected_empty_backpack_slot,
         })
     }
 }
@@ -1766,7 +2898,9 @@ fn make_starter_backup_shield(level: u32, id: u64) -> GearItem {
 
 fn make_starter_backup_grenade(level: u32, id: u64) -> GearItem {
     let lvl = level.clamp(1, 80);
-    let dmg = 110.0 + f32::from(lvl as u16) * 29.0;
+    // MIRV child-grenade per-detonation damage is lower than single-burst grenades, trading per-hit damage
+    // for 6 child splits, wider blast radius, and shorter fuse time (host stand-in, UNVERIFIED).
+    let dmg = 76.0 + f32::from(lvl as u16) * 21.0;
     GearItem::new(
         id,
         GearSlotKind::GrenadeMod,
@@ -1986,8 +3120,9 @@ pub fn compare_backpack_items(a: &BackpackItem, b: &BackpackItem, mode: Inventor
                 return if a.is_weapon() { Ordering::Less } else { Ordering::Greater };
             }
             if a.is_weapon() {
-                rarity_rank(b.rarity_name())
-                    .cmp(&rarity_rank(a.rarity_name()))
+                b.is_mission_weapon()
+                    .cmp(&a.is_mission_weapon())
+                    .then_with(|| rarity_rank(b.rarity_name()).cmp(&rarity_rank(a.rarity_name())))
                     .then_with(|| {
                         if a.category_key() == b.category_key() {
                             level_tie(a.level(), b.level())
@@ -2004,7 +3139,10 @@ pub fn compare_backpack_items(a: &BackpackItem, b: &BackpackItem, mode: Inventor
             if a.is_weapon() != b.is_weapon() {
                 return if a.is_weapon() { Ordering::Less } else { Ordering::Greater };
             }
-            cmp_ascii_ci(a.category_key(), b.category_key()).then_with(|| rarity_then_level(a, b))
+            b.is_mission_weapon()
+                .cmp(&a.is_mission_weapon())
+                .then_with(|| cmp_ascii_ci(a.category_key(), b.category_key()))
+                .then_with(|| rarity_then_level(a, b))
         }
         InventorySortMode::Brands => {
             let left = a.manufacturer().trim();
@@ -2012,10 +3150,16 @@ pub fn compare_backpack_items(a: &BackpackItem, b: &BackpackItem, mode: Inventor
             let left_present = !left.is_empty() && !left.eq_ignore_ascii_case("Unknown");
             let right_present = !right.is_empty() && !right.eq_ignore_ascii_case("Unknown");
             match (left_present, right_present) {
-                (false, false) => rarity_then_level(a, b),
+                (false, false) => rarity_then_level(a, b)
+                    .then_with(|| b.level().cmp(&a.level()))
+                    .then_with(|| cmp_ascii_ci(&a.title(), &b.title())),
                 (true, false) => Ordering::Less,
                 (false, true) => Ordering::Greater,
-                (true, true) => cmp_ascii_ci(left, right).then_with(|| rarity_then_level(a, b)),
+                (true, true) => cmp_ascii_ci(left, right)
+                    .then_with(|| a.grade_index().cmp(&b.grade_index()))
+                    .then_with(|| rarity_then_level(a, b))
+                    .then_with(|| b.level().cmp(&a.level()))
+                    .then_with(|| cmp_ascii_ci(&a.title(), &b.title())),
             }
         }
         InventorySortMode::Value => b.monetary_value().cmp(&a.monetary_value()),
@@ -2039,7 +3183,11 @@ pub fn backpack_header_for(item: &BackpackItem, mode: InventorySortMode) -> Opti
         InventorySortMode::Types => Some(item.category_label().to_string()),
         InventorySortMode::All | InventorySortMode::Items => {
             if item.is_weapon() {
-                Some("WEAPONS".to_string())
+                if item.is_mission_weapon() {
+                    Some("MISSION WEAPONS".to_string())
+                } else {
+                    Some("WEAPONS".to_string())
+                }
             } else {
                 Some(item.category_label().to_string())
             }
@@ -2116,7 +3264,11 @@ fn weapon_card_view(
         None => fmt_f(f64::from(dmg_rounded), 0),
     };
 
-    let acc_rounded = card_round_half_up(accuracy_from_spread(ws.spread_degrees), 1);
+    let acc_raw = slot
+        .card_accuracy
+        .filter(|v| v.is_finite())
+        .unwrap_or_else(|| accuracy_from_spread(ws.spread_degrees));
+    let acc_rounded = card_round_half_up(acc_raw, 1);
     let fire_rate_raw = if ws.fire_interval.is_finite() && ws.fire_interval > 1e-4 {
         (1.0 / ws.fire_interval) as f32
     } else {
@@ -2128,7 +3280,7 @@ fn weapon_card_view(
     let mag_raw = ws.clip_size.unwrap_or(0).max(0) as f32;
     let mag_rounded = card_round_floor(mag_raw);
 
-    let stats = vec![
+    let mut stats = vec![
         InventoryStatRowView {
             key: "damage".to_string(),
             label: "Damage".to_string(),
@@ -2186,6 +3338,47 @@ fn weapon_card_view(
         },
     ];
 
+    let element = slot.card_element.as_deref().and_then(normalize_card_element);
+    let status_meta: Option<(Option<&'static str>, &'static str, &'static str)> = match element.as_deref() {
+        Some("fire") => Some((Some("Burn Damage / sec."), "Ignite Chance", "elementFire")),
+        Some("shock") => Some((Some("Shock Damage / sec."), "Electrocute Chance", "elementShock")),
+        Some("corrosive") => Some((Some("Corrode Damage / sec."), "Corrode Chance", "elementCorrosive")),
+        Some("slag") => Some((None, "Chance to Slag", "elementSlag")),
+        _ => None,
+    };
+    if let Some((dps_label, chance_label, icon)) = status_meta {
+        if let (Some(label), Some(raw_dps)) = (dps_label, slot.card_status_dps.filter(|v| v.is_finite() && *v > 0.0)) {
+            let rounded = card_round_half_up(raw_dps, 1);
+            stats.push(InventoryStatRowView {
+                key: "statusdps".to_string(),
+                label: label.to_string(),
+                display: fmt_f(f64::from(rounded), 1),
+                value: rounded,
+                pellets: None,
+                decimals: 1,
+                higher_is_better: Some(true),
+                icon: icon.to_string(),
+                compare: CompareArrow::None,
+            });
+        }
+        if let Some(raw_chance) = slot.card_status_chance.filter(|v| v.is_finite() && *v > 0.0) {
+            let rounded = card_round_half_up(raw_chance, 1);
+            stats.push(InventoryStatRowView {
+                key: "statuschance".to_string(),
+                label: chance_label.to_string(),
+                display: format!("{}%", fmt_f(f64::from(rounded), 1)),
+                value: rounded,
+                pellets: None,
+                decimals: 1,
+                higher_is_better: Some(true),
+                icon: icon.to_string(),
+                compare: CompareArrow::None,
+            });
+        }
+    }
+
+    let flavor = (!slot.card_text_lines.is_empty()).then(|| slot.card_text_lines.join("; "));
+
     InventoryItemCardView {
         id,
         is_weapon: true,
@@ -2204,7 +3397,21 @@ fn weapon_card_view(
         equipped,
         active_weapon,
         stats,
-        flavor: None,
+        flavor,
+        element,
+        fun_stats_markup: slot.card_fun_stats_markup.clone(),
+    }
+}
+
+/// Maps a normalized gear stat key to its BL2 Scaleform `ItemCard` icon frame name (`tools/hud_overlay/item_card.js:43-47`).
+pub fn gear_stat_icon(norm_key: &str) -> &'static str {
+    match norm_key {
+        "capacity" => "shieldCapacity",
+        "rechargerate" => "shieldRechargeRate",
+        "rechargedelay" => "shieldRechargeDelay",
+        "damage" | "ampdamage" => "weaponDamage",
+        "ampshotdrain" => "impactshield",
+        _ => "none",
     }
 }
 
@@ -2219,13 +3426,7 @@ fn gear_card_view(
         .take(5)
         .map(|s| {
             let norm_key = normalize_stat_key(&s.key);
-            let icon = match norm_key.as_str() {
-                "capacity" => "shieldCapacity",
-                "rechargerate" => "shieldRechargeRate",
-                "rechargedelay" => "shieldRechargeDelay",
-                "damage" | "ampdamage" => "weaponDamage",
-                _ => "none",
-            };
+            let icon = gear_stat_icon(&norm_key);
             InventoryStatRowView {
                 key: norm_key,
                 label: s.label.clone(),
@@ -2259,6 +3460,8 @@ fn gear_card_view(
         active_weapon: false,
         stats,
         flavor: gear.flavor.clone(),
+        element: None,
+        fun_stats_markup: None,
     }
 }
 
