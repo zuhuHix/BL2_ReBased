@@ -31,8 +31,7 @@ use ow_mission::vendors::{
 use crate::doors::transform_aabb;
 use crate::frame::{Placement as FramePlacement, rotator_axes};
 use crate::inventory::{
-    BackpackItem, GearSlotKind, InventoryAddResult, InventoryState, ItemMark, MAX_BACKPACK_CAPACITY,
-    gear_item_from_vendor,
+    GearSlotKind, InventoryState, ItemMark, MAX_BACKPACK_CAPACITY, gear_item_from_vendor,
 };
 use crate::loadout::{LoadoutSlot, MAX_LOADOUT_SLOTS, WeaponFamily, rarity_color_for_band};
 use crate::loot::{facing_toward, is_occluded_by_wall, ray_aabb_distance, read_pv_location, read_pv_rotation};
@@ -654,8 +653,11 @@ impl VendorsState {
             }
             VendorItemKind::Weapon { .. } => {
                 if let Some(inv) = ctx.inventory.as_ref() {
-                    let lo_len = ctx.loadout.as_ref().map_or(0, |lo| lo.slots.len());
-                    if lo_len >= MAX_LOADOUT_SLOTS && inv.is_full() {
+                    let has_open_equipped_slot = ctx
+                        .loadout
+                        .as_ref()
+                        .is_some_and(|lo| lo.slots.len() < MAX_LOADOUT_SLOTS);
+                    if !has_open_equipped_slot && inv.is_full() {
                         let msg = "BACKPACK FULL".to_string();
                         self.set_toast(&msg, true);
                         return Some(VendorConfirmOutcome {
@@ -732,25 +734,19 @@ impl VendorsState {
                         if lo.slots.len() < MAX_LOADOUT_SLOTS {
                             let new_idx = lo.slots.len();
                             lo.slots.push(purchased);
+                            inv.equipped_weapon_marks[new_idx] = ItemMark::None;
                             lo.select_slot(new_idx);
                             loadout_changed = true;
                             false
                         } else {
                             // All 4 weapon slots occupied -> store in backpack without overwriting active gun!
-                            let id = inv.alloc_id();
-                            inv.backpack.push(BackpackItem::Weapon {
-                                id,
-                                slot: Box::new(purchased),
-                                mark: ItemMark::None,
-                            });
+                            let _ = inv.add_weapon_to_backpack(purchased);
                             true
                         }
                     } else {
-                        let mut temp_lo = None;
-                        match inv.add_weapon(purchased, &mut temp_lo) {
-                            Ok(InventoryAddResult::Backpack { .. }) => true,
-                            _ => false,
-                        }
+                        // No live loadout attached -> store directly in backpack!
+                        let _ = inv.add_weapon_to_backpack(purchased);
+                        true
                     }
                 } else {
                     if let Some(loadout) = ctx.loadout.as_mut() {

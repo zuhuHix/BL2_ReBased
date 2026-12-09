@@ -1297,7 +1297,6 @@ pub(crate) fn ray_aabb_distance(origin: V3, dir: V3, lo: V3, hi: V3, max_dist: f
 fn compute_drop_floor_position(eye: V3, forward: V3, world: &CollisionWorld) -> [f32; 3] {
     const DROP_DISTANCE_UU: f64 = 95.0;
     const DROP_WALL_MARGIN_UU: f64 = 16.0;
-    const DROP_MIN_DISTANCE_UU: f64 = 20.0;
     const FLOOR_TRACE_DEPTH_UU: f64 = 400.0;
     const RAY_SHAPE: Shape = Shape::Cylinder {
         radius: 0.0,
@@ -1318,7 +1317,7 @@ fn compute_drop_floor_position(eye: V3, forward: V3, world: &CollisionWorld) -> 
     let horiz_end = [ex + fx * DROP_DISTANCE_UU, ey + fy * DROP_DISTANCE_UU, ez];
     let wall_hit = world.trace(&RAY_SHAPE, [ex, ey, ez], horiz_end);
     let dist = if wall_hit.blocked() && wall_hit.fraction.is_finite() {
-        (wall_hit.fraction * DROP_DISTANCE_UU - DROP_WALL_MARGIN_UU).max(DROP_MIN_DISTANCE_UU)
+        (wall_hit.fraction * DROP_DISTANCE_UU - DROP_WALL_MARGIN_UU).max(0.0)
     } else {
         DROP_DISTANCE_UU
     };

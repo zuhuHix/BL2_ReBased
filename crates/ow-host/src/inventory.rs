@@ -1261,6 +1261,21 @@ impl InventoryState {
         }
     }
 
+    /// Stores a weapon directly in Maya's backpack without touching equipped weapon slots.
+    pub fn add_weapon_to_backpack(&mut self, slot: LoadoutSlot) -> Result<u64, LoadoutSlot> {
+        if self.backpack.len() >= self.capacity {
+            self.set_toast("BACKPACK FULL", true);
+            return Err(slot);
+        }
+        let id = self.alloc_id();
+        self.backpack.push(BackpackItem::Weapon {
+            id,
+            slot: Box::new(slot),
+            mark: ItemMark::None,
+        });
+        Ok(id)
+    }
+
     /// Stores a [`GearItem`] in the backpack if space permits (assigning a fresh monotonic ID if `item.id == 0`).
     pub fn add_gear_to_backpack(&mut self, mut item: GearItem) -> Result<u64, GearItem> {
         if self.backpack.len() >= self.capacity {

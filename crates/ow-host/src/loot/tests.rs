@@ -311,6 +311,36 @@ fn spawn_dropped_weapon_projects_to_floor_and_clamps_before_wall() {
         "drop must clamp cleanly before wall at x=60, got {:?}",
         dropped2.position
     );
+
+    // Very close wall at x=12 (< margin 16 uu) must clamp to x=0 rather than pushing through the wall!
+    let close_wall = Brush::from_hull(
+        &[
+            [12.0, -200.0, 0.0],
+            [22.0, -200.0, 0.0],
+            [22.0, 200.0, 0.0],
+            [12.0, 200.0, 0.0],
+            [12.0, -200.0, 200.0],
+            [22.0, -200.0, 200.0],
+            [22.0, 200.0, 200.0],
+            [12.0, 200.0, 200.0],
+        ],
+        &[],
+        3,
+    )
+    .expect("close wall brush");
+    let close_walled = CollisionWorld::new(vec![close_wall]);
+    let pid3 = state.spawn_dropped_weapon(
+        synthetic_weapon("Close Wall Gun", "Rare", WeaponFamily::Pistol),
+        [0.0, 0.0, 70.0],
+        [1.0, 0.0, 0.0],
+        &close_walled,
+    );
+    let dropped3 = state.pickups().iter().find(|p| p.id == pid3).expect("close-wall pickup");
+    assert!(
+        dropped3.position[0] >= 0.0 && dropped3.position[0] < 12.0,
+        "drop must never clip through a very close wall at x=12, got {:?}",
+        dropped3.position
+    );
 }
 
 #[test]

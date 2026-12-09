@@ -396,6 +396,85 @@ fn vendor_buy_routes_to_backpack_when_loadout_full_and_sell_tab_lists_backpack_p
 }
 
 #[test]
+fn vendor_buy_weapon_with_none_loadout_goes_to_backpack_and_refuses_when_full() {
+    let pool = vec![
+        synthetic_weapon("No-Loadout Iron", "Rare", WeaponFamily::Pistol, 30),
+        synthetic_weapon("Overflow Repeater", "Common", WeaponFamily::Pistol, 20),
+    ];
+    let machines = vec![synthetic_machine("V_Weapons", ShopKind::Weapons, [200.0, 0.0, 0.0], &pool)];
+    let mut vendors = VendorsState::from_machines(machines, 20.0, 8, pool);
+    assert_eq!(vendors.open_index(0), Some(WorldAudioCue::VendorOpen));
+
+    let mut inv = crate::inventory::InventoryState::new();
+    inv.capacity = 1;
+    let mut money = 1000u32;
+    let mut eridium = 8u32;
+    let mut health = 200.0f32;
+    let mut ammo = [100; 6];
+    let caps = [200; 6];
+
+    // With loadout: None, buying row 0 lands directly in inv.backpack!
+    let bought = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: None,
+            inventory: Some(&mut inv),
+        })
+        .expect("buy with None loadout");
+    assert!(bought.succeeded);
+    assert!(!bought.loadout_changed);
+    assert_eq!(bought.audio_cue, WorldAudioCue::VendorBuy);
+    assert_eq!(inv.used(), 1);
+    assert_eq!(inv.backpack[0].title(), "Jakobs No-Loadout Iron");
+    assert!(money < 1000);
+
+    // Backpack is now full (1/1): buying row 1 with loadout: None must refuse WITHOUT taking money!
+    let money_before = money;
+    vendors.move_selection(1, inv.used());
+    let denied = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: None,
+            inventory: Some(&mut inv),
+        })
+        .expect("backpack full with None loadout");
+    assert!(!denied.succeeded);
+    assert_eq!(denied.toast, "BACKPACK FULL");
+    assert_eq!(denied.audio_cue, WorldAudioCue::VendorDenied);
+    assert_eq!(money, money_before, "refused purchase must not deduct funds");
+    assert_eq!(inv.used(), 1);
+
+    // Also verify buying into an open equipped slot resets any stale mark on that slot.
+    let mut lo = PlayLoadout::new(vec![synthetic_weapon("Slot 1", "Common", WeaponFamily::Pistol, 10)]);
+    inv.equipped_weapon_marks[1] = crate::inventory::ItemMark::Favorite;
+    let bought_open = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: Some(&mut lo),
+            inventory: Some(&mut inv),
+        })
+        .expect("buy into open equipped slot");
+    assert!(bought_open.succeeded && bought_open.loadout_changed);
+    assert_eq!(lo.len(), 2);
+    assert_eq!(inv.equipped_weapon_marks[1], crate::inventory::ItemMark::None);
+}
+
+#[test]
 #[ignore = "reads the installed game (OW_BL2_ROOT or default Steam path)"]
 fn sanctuary_real_install_vendors_discover_stock_price_and_transact() {
     let root = std::env::var_os("OW_BL2_ROOT")
