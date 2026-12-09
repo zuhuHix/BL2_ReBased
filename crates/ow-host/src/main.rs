@@ -1207,7 +1207,8 @@ fn play(
     .with_weapons(weapon_visuals)
     .with_pawns(pawns)
     .with_ambient_vfx(ambient_vfx)
-    .with_fov_deg(window.fov_deg);
+    .with_fov_deg(window.fov_deg)
+    .with_cooked(Some(install.cooked.clone()));
     {
         let wb_defs = Rc::clone(&defs_cell);
         let wb_space = Rc::clone(&space_cell);

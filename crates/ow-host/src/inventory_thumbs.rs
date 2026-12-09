@@ -19,12 +19,14 @@
 //!   aspect-ratio fitting, scroll `clip_rect_px`, and up to 2 screen-space `card_occluders_px` (**UNVERIFIED**).
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use ow_assets::skeletal_lods::NativeSkeletalMesh;
-use ow_core::DetMap;
+use ow_core::{DetMap, ParityMode};
 use ow_core::num::{pow_f64, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::units::Rotator;
 use ow_defs::DefStore;
+use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::ObjectSpace;
 use wgpu::util::DeviceExt;
 
@@ -32,11 +34,14 @@ use crate::anim::gpu::SkinnedMesh;
 use crate::frame::{
     Affine, Mat4, Placement, ToEngine, perspective_reverse_z_infinite, rotator_axes, view_matrix,
 };
-use crate::inventory::GearSlotKind;
+use crate::inventory::{GearSlotKind, InventoryOverlayView};
+use crate::inventory_movie::{
+    CellVisualSlot, InventoryVisualLayout, STATUS_MENU_STAGE_HEIGHT, STATUS_MENU_STAGE_WIDTH,
+};
 use crate::loadout::{LoadoutSlot, WeaponFamily};
 use crate::material::MaterialLibrary;
 use crate::render::{DEPTH_FORMAT, Lighting};
-use crate::scene::Scene;
+use crate::scene::{Scene, SceneAssets};
 use crate::viewmodel::{
     WeaponVisualReport, WeaponVisualSlot, assemble_weapon_slot_visual,
     native_weapon_bone_alignment,
@@ -1409,6 +1414,8 @@ impl CachedThumb {
 }
 
 /// Uploads an sRGB RGBA8 byte buffer (`width * height * 4`) to a `THUMB_TEXTURE_FORMAT` `wgpu::Texture`.
+///
+/// Validates dimensions and buffer byte length at runtime so invalid inputs return `Err` cleanly without panicking.
 pub fn upload_rgba_thumb_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1416,8 +1423,17 @@ pub fn upload_rgba_thumb_texture(
     width: u32,
     height: u32,
     rgba: &[u8],
-) -> wgpu::Texture {
-    debug_assert_eq!(rgba.len(), (width as usize) * (height as usize) * 4);
+) -> Result<wgpu::Texture, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4));
+    if width == 0 || height == 0 || expected != Some(rgba.len()) {
+        return Err(format!(
+            "invalid RGBA thumbnail upload for {label}: {width}x{height} expects {:?} bytes, got {}",
+            expected,
+            rgba.len()
+        ));
+    }
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
@@ -1453,7 +1469,7 @@ pub fn upload_rgba_thumb_texture(
             depth_or_array_layers: 1,
         },
     );
-    texture
+    Ok(texture)
 }
 
 /// Bounded LRU cache of rendered inventory thumbnail textures (`BTreeMap` `O(log N)` lookup, zero GPU allocation
@@ -1559,6 +1575,12 @@ impl InventoryThumbCache {
         }
     }
 
+    /// Looks up a cached thumbnail immutably without updating LRU state (used when borrowing multiple views for
+    /// a single compositor pass right after [`Self::get`] / `get_or_render_*`).
+    pub fn peek(&self, key: &ThumbKey) -> Option<&CachedThumb> {
+        self.entries.get(key)
+    }
+
     /// Looks up a cached thumbnail in `O(log N)`, updating its LRU timestamp without touching the GPU.
     pub fn get(&mut self, key: &ThumbKey) -> Option<&CachedThumb> {
         let now = self.next_tick();
@@ -1614,9 +1636,9 @@ impl InventoryThumbCache {
         height: u32,
         rgba: &[u8],
         is_3d: bool,
-    ) -> &CachedThumb {
-        let tex = upload_rgba_thumb_texture(device, queue, "ow-host cached icon thumb", width, height, rgba);
-        self.insert_texture(key, tex, width, height, is_3d)
+    ) -> Result<&CachedThumb, String> {
+        let tex = upload_rgba_thumb_texture(device, queue, "ow-host cached icon thumb", width, height, rgba)?;
+        Ok(self.insert_texture(key, tex, width, height, is_3d))
     }
 
     /// Returns a cached gear icon texture, lazily rasterizing and uploading it once on miss.
@@ -1637,7 +1659,7 @@ impl InventoryThumbCache {
         self.misses = self.misses.saturating_add(1);
         self.renders_this_frame = self.renders_this_frame.saturating_add(1);
         let rgba = render_gear_icon_rgba(kind, rarity_color);
-        Some(self.insert_rgba(
+        self.insert_rgba(
             device,
             queue,
             key,
@@ -1645,7 +1667,8 @@ impl InventoryThumbCache {
             GEAR_ICON_HEIGHT,
             &rgba,
             false,
-        ))
+        )
+        .ok()
     }
 
     /// Returns a cached fallback 2D weapon icon texture, lazily rasterizing and uploading it once on miss.
@@ -1666,7 +1689,7 @@ impl InventoryThumbCache {
         self.misses = self.misses.saturating_add(1);
         self.renders_this_frame = self.renders_this_frame.saturating_add(1);
         let rgba = render_weapon_fallback_rgba(family, rarity_color);
-        Some(self.insert_rgba(
+        self.insert_rgba(
             device,
             queue,
             key,
@@ -1674,7 +1697,60 @@ impl InventoryThumbCache {
             WEAPON_THUMB_HEIGHT,
             &rgba,
             false,
-        ))
+        )
+        .ok()
+    }
+
+    /// Returns a cached 3D Gestalt weapon thumbnail for `(item_id, slot)`, lazily calling `render_3d` on cache
+    /// miss (within the per-frame render budget), or falling back cleanly to a 4x-supersampled silhouette when
+    /// `render_3d` returns `Err` or the weapon lacks Gestalt parts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_render_weapon_with<F>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        item_id: u64,
+        slot: &LoadoutSlot,
+        render_3d: F,
+    ) -> Option<&CachedThumb>
+    where
+        F: FnOnce(&LoadoutSlot) -> Result<wgpu::Texture, String>,
+    {
+        let key = ThumbKey::for_weapon(item_id, slot);
+        if self.entries.contains_key(&key) {
+            return self.get(&key);
+        }
+        if !self.can_render_more() {
+            return None;
+        }
+        self.misses = self.misses.saturating_add(1);
+        self.renders_this_frame = self.renders_this_frame.saturating_add(1);
+
+        if slot.gestalt_def_path.is_some()
+            && !slot.gestalt_fragments.is_empty()
+            && let Ok(tex) = render_3d(slot)
+        {
+            return Some(self.insert_texture(
+                key,
+                tex,
+                WEAPON_THUMB_WIDTH,
+                WEAPON_THUMB_HEIGHT,
+                true,
+            ));
+        }
+
+        // Graceful fallback when the weapon has no Gestalt parts (e.g. synthetic or minimal package tests).
+        let rgba = render_weapon_fallback_rgba(slot.weapon_type, slot.rarity_color);
+        self.insert_rgba(
+            device,
+            queue,
+            key,
+            WEAPON_THUMB_WIDTH,
+            WEAPON_THUMB_HEIGHT,
+            &rgba,
+            false,
+        )
+        .ok()
     }
 
     /// Returns a cached 3D Gestalt weapon thumbnail for `(item_id, slot)`, lazily assembling & rendering it on
@@ -1693,41 +1769,11 @@ impl InventoryThumbCache {
         scene: &Scene,
         library: &mut MaterialLibrary,
     ) -> Option<&CachedThumb> {
-        let key = ThumbKey::for_weapon(item_id, slot);
-        if self.entries.contains_key(&key) {
-            return self.get(&key);
-        }
-        if !self.can_render_more() {
-            return None;
-        }
-        self.misses = self.misses.saturating_add(1);
-        self.renders_this_frame = self.renders_this_frame.saturating_add(1);
-
-        if slot.gestalt_def_path.is_some()
-            && !slot.gestalt_fragments.is_empty()
-            && let Ok((tex, _report)) =
-                renderer.render_weapon_slot(device, queue, slot, defs, space, scene, library)
-        {
-            return Some(self.insert_texture(
-                key,
-                tex,
-                WEAPON_THUMB_WIDTH,
-                WEAPON_THUMB_HEIGHT,
-                true,
-            ));
-        }
-
-        // Graceful fallback when the weapon has no Gestalt parts (e.g. synthetic or minimal package tests).
-        let rgba = render_weapon_fallback_rgba(slot.weapon_type, slot.rarity_color);
-        Some(self.insert_rgba(
-            device,
-            queue,
-            key,
-            WEAPON_THUMB_WIDTH,
-            WEAPON_THUMB_HEIGHT,
-            &rgba,
-            false,
-        ))
+        self.get_or_render_weapon_with(device, queue, item_id, slot, |s| {
+            renderer
+                .render_weapon_slot(device, queue, s, defs, space, scene, library)
+                .map(|(tex, _report)| tex)
+        })
     }
 }
 
@@ -2207,6 +2253,352 @@ impl InventoryThumbCompositor {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Live Inventory Thumbnail Layer (`PlayDrawer` integration; lane VP-INV3, UNVERIFIED host presentation)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Maximum new thumbnails rendered on a single open-inventory frame (`8` equipped + up to `8` visible backpack
+/// rows = `16`, so the first open frame populates every visible cell immediately and subsequent frames cost `0`
+/// renders via LRU cache hits; `UNVERIFIED` host choice).
+pub const DEFAULT_MAX_THUMBS_PER_FRAME: usize = 16;
+
+/// Fractional inner cell insets clearing the left rarity bar, right Favorite/Junk mark, and cell border bevel
+/// (`UNVERIFIED` host tuning).
+pub const WEAPON_CELL_INSET_LEFT_FRAC: f32 = 0.08;
+pub const WEAPON_CELL_INSET_RIGHT_FRAC: f32 = 0.11;
+pub const WEAPON_CELL_INSET_VERT_FRAC: f32 = 0.10;
+pub const GEAR_CELL_INSET_HORIZ_FRAC: f32 = 0.11;
+pub const GEAR_CELL_INSET_VERT_FRAC: f32 = 0.12;
+
+/// Scales a `1280x720` projected `UI_StatusMenu.StatusMenu` stage rect `[x0, y0, x1, y1]` into live viewport
+/// pixels matching `UiScaleMode::ExactFit`.
+pub fn scale_stage_rect(rect: [f32; 4], viewport_size: (u32, u32)) -> [f32; 4] {
+    if !rect.iter().all(|c| c.is_finite()) || viewport_size.0 == 0 || viewport_size.1 == 0 {
+        return [0.0; 4];
+    }
+    let sx = viewport_size.0 as f32 / STATUS_MENU_STAGE_WIDTH as f32;
+    let sy = viewport_size.1 as f32 / STATUS_MENU_STAGE_HEIGHT as f32;
+    [rect[0] * sx, rect[1] * sy, rect[2] * sx, rect[3] * sy]
+}
+
+/// Insets a screen-space cell rectangle `[x0, y0, x1, y1]` by fractional margins so thumbnails stay clear of the
+/// cell rarity bar on the left, Favorite/Junk mark on the right, and top/bottom frame bevels.
+pub fn inset_cell_rect(
+    rect: [f32; 4],
+    left_frac: f32,
+    right_frac: f32,
+    top_frac: f32,
+    bottom_frac: f32,
+) -> [f32; 4] {
+    if !rect.iter().all(|c| c.is_finite()) {
+        return [0.0; 4];
+    }
+    let x0 = rect[0].min(rect[2]);
+    let y0 = rect[1].min(rect[3]);
+    let x1 = rect[0].max(rect[2]);
+    let y1 = rect[1].max(rect[3]);
+    let w = (x1 - x0).max(0.0);
+    let h = (y1 - y0).max(0.0);
+    let nx0 = x0 + w * left_frac.clamp(0.0, 0.45);
+    let nx1 = x1 - w * right_frac.clamp(0.0, 0.45);
+    let ny0 = y0 + h * top_frac.clamp(0.0, 0.45);
+    let ny1 = y1 - h * bottom_frac.clamp(0.0, 0.45);
+    [nx0, ny0, nx1.max(nx0), ny1.max(ny0)]
+}
+
+/// Shared lazily-opened package/material context used only when [`InventoryThumbLayer`] is given a `cooked`
+/// directory without a caller-provided `WeaponSlotBuilder`, avoiding re-opening `WillowGame.upk` per weapon.
+struct ThumbPackageContext {
+    defs: DefStore,
+    space: ObjectSpace,
+    scene: Scene,
+    library: MaterialLibrary,
+}
+
+impl ThumbPackageContext {
+    fn open(cooked: &PathBuf) -> Result<Self, String> {
+        let defs = DefStore::open(
+            cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .map_err(|e| format!("opening cooked packages for inventory thumbnails: {e}"))?;
+        let space = ObjectSpace::new();
+        let scene = Scene::empty("InventoryThumbs", SceneAssets::new(cooked.clone()));
+        let library = MaterialLibrary::default();
+        Ok(Self {
+            defs,
+            space,
+            scene,
+            library,
+        })
+    }
+}
+
+struct ResolvedThumbDraw {
+    key: ThumbKey,
+    dst_rect_px: [f32; 4],
+    clip_rect_px: Option<[f32; 4]>,
+}
+
+/// Callback type assembling a rolled [`LoadoutSlot`] into a [`WeaponVisualSlot`] using already-loaded Sanctuary
+/// packages/materials (matches [`crate::play::WeaponSlotBuilder`]).
+pub type ThumbWeaponAssembler<'a> = dyn FnMut(usize, &LoadoutSlot) -> Result<WeaponVisualSlot, String> + 'a;
+
+/// Lazy live-play inventory thumbnail layer owned by [`crate::play::PlayDrawer`].
+///
+/// Remains `None` on `PlayDrawer` until the first frame `Snapshot::inventory_ui.is_some()` AND
+/// `WindowedUiLayer::is_bl2_inventory_ready()`, guaranteeing zero GPU allocations at startup and zero CPU/GPU
+/// work while the inventory is closed (`UNVERIFIED` host presentation layer).
+pub struct InventoryThumbLayer {
+    renderer: WeaponThumbRenderer,
+    cache: InventoryThumbCache,
+    compositor: InventoryThumbCompositor,
+    cooked: Option<PathBuf>,
+    packages: Option<ThumbPackageContext>,
+    packages_failed: bool,
+    last_drawn_cells: usize,
+}
+
+impl InventoryThumbLayer {
+    /// Creates the offscreen 3D weapon renderer, bounded LRU cache, and occlusion-aware cell compositor.
+    /// Call lazily on the first frame native `StatusMenu` is open and ready.
+    pub fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        cooked: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            renderer: WeaponThumbRenderer::new(device),
+            cache: InventoryThumbCache::default(),
+            compositor: InventoryThumbCompositor::new(device, target_format),
+            cooked,
+            packages: None,
+            packages_failed: false,
+            last_drawn_cells: 0,
+        }
+    }
+
+    pub fn cache(&self) -> &InventoryThumbCache {
+        &self.cache
+    }
+
+    pub fn last_drawn_cells(&self) -> usize {
+        self.last_drawn_cells
+    }
+
+    /// Releases cached CPU base-Gestalt `NativeSkeletalMesh`es when inventory closes while retaining the bounded
+    /// GPU thumbnail LRU cache so re-opening inventory is instant.
+    pub fn clear_base_mesh_cache(&mut self) {
+        self.renderer.clear_base_mesh_cache();
+    }
+
+    /// Resolves every occupied Equipped & Backpack cell in `layout` through [`InventoryThumbCache`] (3D BL2
+    /// Gestalt weapon renders via `weapon_assembler` or lazily-opened `cooked`, falling back to 4x4 SDF weapon
+    /// silhouettes or rarity-tinted 4x4 SDF gear icons) and composites them in one pass right after
+    /// `WindowedUiLayer::encode_with_bl2_ui`, pixel-perfectly occluded behind `layout.card_occluders` and
+    /// clipped to `layout.backpack_clip_rect`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        viewport_size: (u32, u32),
+        view: &InventoryOverlayView,
+        layout: &InventoryVisualLayout,
+        mut weapon_assembler: Option<&mut ThumbWeaponAssembler<'_>>,
+    ) -> usize {
+        if viewport_size.0 == 0 || viewport_size.1 == 0 {
+            self.last_drawn_cells = 0;
+            return 0;
+        }
+        if self.compositor.target_format() != target_format {
+            self.compositor = InventoryThumbCompositor::new(device, target_format);
+        }
+
+        self.cache.begin_frame(DEFAULT_MAX_THUMBS_PER_FRAME);
+
+        let backpack_clip_px = layout
+            .backpack_clip_rect
+            .map(|r| scale_stage_rect(r, viewport_size));
+        let occluders_px: Vec<[f32; 4]> = layout
+            .card_occluders
+            .iter()
+            .map(|&r| scale_stage_rect(r, viewport_size))
+            .collect();
+
+        let mut resolved: Vec<ResolvedThumbDraw> =
+            Vec::with_capacity(8 + layout.backpack_cells.len());
+
+        // 1. Equipped slots 0..4 (weapons) and 4..8 (2x2 gear).
+        for (idx, cell_opt) in layout.equipped_cells.iter().enumerate() {
+            let Some(cell) = cell_opt.as_ref() else {
+                continue;
+            };
+            if cell.empty {
+                continue;
+            }
+            let scaled = scale_stage_rect(cell.screen_rect, viewport_size);
+            let dst_rect_px = if idx >= 4 {
+                inset_cell_rect(
+                    scaled,
+                    GEAR_CELL_INSET_HORIZ_FRAC,
+                    GEAR_CELL_INSET_HORIZ_FRAC,
+                    GEAR_CELL_INSET_VERT_FRAC,
+                    GEAR_CELL_INSET_VERT_FRAC,
+                )
+            } else {
+                inset_cell_rect(
+                    scaled,
+                    WEAPON_CELL_INSET_LEFT_FRAC,
+                    WEAPON_CELL_INSET_RIGHT_FRAC,
+                    WEAPON_CELL_INSET_VERT_FRAC,
+                    WEAPON_CELL_INSET_VERT_FRAC,
+                )
+            };
+            if let Some(key) = self.resolve_cell_thumb(
+                device,
+                queue,
+                cell,
+                view,
+                weapon_assembler.as_deref_mut(),
+            ) {
+                resolved.push(ResolvedThumbDraw {
+                    key,
+                    dst_rect_px,
+                    clip_rect_px: None,
+                });
+            }
+        }
+
+        // 2. Visible backpack rows clipped cleanly to `storagePanel`'s scroll viewport.
+        for cell in &layout.backpack_cells {
+            if cell.empty {
+                continue;
+            }
+            let scaled = scale_stage_rect(cell.screen_rect, viewport_size);
+            let dst_rect_px = inset_cell_rect(
+                scaled,
+                WEAPON_CELL_INSET_LEFT_FRAC,
+                WEAPON_CELL_INSET_RIGHT_FRAC,
+                WEAPON_CELL_INSET_VERT_FRAC,
+                WEAPON_CELL_INSET_VERT_FRAC,
+            );
+            if let Some(key) = self.resolve_cell_thumb(
+                device,
+                queue,
+                cell,
+                view,
+                weapon_assembler.as_deref_mut(),
+            ) {
+                resolved.push(ResolvedThumbDraw {
+                    key,
+                    dst_rect_px,
+                    clip_rect_px: backpack_clip_px,
+                });
+            }
+        }
+
+        let draw_items: Vec<ThumbDrawItem<'_>> = resolved
+            .iter()
+            .filter_map(|r| {
+                let cached = self.cache.peek(&r.key)?;
+                Some(ThumbDrawItem::from_cached(r.dst_rect_px, cached).with_clip(r.clip_rect_px))
+            })
+            .collect();
+
+        self.compositor.encode(
+            device,
+            queue,
+            encoder,
+            target,
+            viewport_size,
+            &draw_items,
+            &occluders_px,
+        );
+        self.last_drawn_cells = draw_items.len();
+        draw_items.len()
+    }
+
+    fn resolve_cell_thumb(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cell: &CellVisualSlot,
+        view: &InventoryOverlayView,
+        weapon_assembler: Option<&mut ThumbWeaponAssembler<'_>>,
+    ) -> Option<ThumbKey> {
+        if cell.is_weapon {
+            if let Some(item_id) = cell.item_id
+                && let Some(slot) = view.weapon_slot(item_id)
+            {
+                let key = ThumbKey::for_weapon(item_id, slot);
+                let renderer = &mut self.renderer;
+                let cooked = self.cooked.as_ref();
+                let packages = &mut self.packages;
+                let packages_failed = &mut self.packages_failed;
+                let cached = self.cache.get_or_render_weapon_with(
+                    device,
+                    queue,
+                    item_id,
+                    slot,
+                    |s| {
+                        if let Some(assembler) = weapon_assembler {
+                            let visual = assembler(0, s)?;
+                            return renderer.render_weapon_visual(device, queue, &visual);
+                        }
+                        if *packages_failed {
+                            return Err("cooked packages unavailable for 3D thumbnails".into());
+                        }
+                        let Some(cooked_dir) = cooked else {
+                            return Err("no cooked directory configured for 3D thumbnails".into());
+                        };
+                        if packages.is_none() {
+                            match ThumbPackageContext::open(cooked_dir) {
+                                Ok(ctx) => *packages = Some(ctx),
+                                Err(err) => {
+                                    *packages_failed = true;
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        let ctx = packages
+                            .as_mut()
+                            .ok_or_else(|| "thumbnail package context missing".to_string())?;
+                        renderer
+                            .render_weapon_slot(
+                                device,
+                                queue,
+                                s,
+                                &mut ctx.defs,
+                                &mut ctx.space,
+                                &ctx.scene,
+                                &mut ctx.library,
+                            )
+                            .map(|(tex, _)| tex)
+                    },
+                );
+                return cached.map(|_| key);
+            }
+            let family = cell.weapon_family.unwrap_or(WeaponFamily::Pistol);
+            let key = ThumbKey::for_weapon_fallback(family, cell.rarity_color);
+            return self
+                .cache
+                .get_or_render_weapon_fallback(device, queue, family, cell.rarity_color)
+                .map(|_| key);
+        }
+
+        let gear_kind = cell.gear_slot?;
+        let key = ThumbKey::for_gear(gear_kind, cell.rarity_color);
+        self.cache
+            .get_or_render_gear(device, queue, gear_kind, cell.rarity_color)
+            .map(|_| key)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Unit & GPU Tests
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -2581,10 +2973,25 @@ mod tests {
         assert!(!cache.contains(&k2));
         assert!(cache.contains(&k3));
 
-        // 2. Verify pixel-perfect clip_rect_px and card_occluders_px in InventoryThumbCompositor.
+        // 2. Verify runtime bounds guard in upload_rgba_thumb_texture (zero dims or mismatched len return Err).
+        assert!(
+            upload_rgba_thumb_texture(&device, &queue, "zero-w", 0, 16, &[]).is_err(),
+            "zero width must return Err cleanly"
+        );
+        assert!(
+            upload_rgba_thumb_texture(&device, &queue, "zero-h", 16, 0, &[]).is_err(),
+            "zero height must return Err cleanly"
+        );
+        assert!(
+            upload_rgba_thumb_texture(&device, &queue, "short-buf", 16, 16, &[0u8; 16]).is_err(),
+            "mismatched RGBA byte length must return Err cleanly"
+        );
+
+        // 3. Verify pixel-perfect clip_rect_px and card_occluders_px in InventoryThumbCompositor.
         let (w, h) = (256u32, 128u32);
         let solid_orange = vec![240u8, 140, 30, 255].repeat(16 * 16);
-        let solid_tex = upload_rgba_thumb_texture(&device, &queue, "solid", 16, 16, &solid_orange);
+        let solid_tex = upload_rgba_thumb_texture(&device, &queue, "solid", 16, 16, &solid_orange)
+            .expect("valid RGBA thumbnail upload");
         let solid_view = solid_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let target = device.create_texture(&wgpu::TextureDescriptor {

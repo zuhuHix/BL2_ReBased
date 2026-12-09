@@ -1024,3 +1024,131 @@ fn play_script_inventory_directives_drive_inventory_and_compare_deterministicall
     assert_eq!(inv_ui.sort_mode, InventorySortMode::Types);
     assert!(inv_ui.compare_active);
 }
+
+#[test]
+fn inventory_overlay_view_exposes_weapon_slots_only_while_open() {
+    use crate::loadout::{GestaltParts, LoadoutSlot, PlayLoadout, WeaponFamily};
+    use crate::weapon::WeaponStats;
+
+    let mut eq_parts = GestaltParts::default();
+    eq_parts.gestalt_def_path = Some("Weap_Pistol.GestaltDef_Pistol".to_string());
+    eq_parts.gestalt_fragments = vec!["Body_Vladof".to_string(), "Barrel_Vladof".to_string()];
+    eq_parts.skin_material_path = Some("Mat_Vladof_Epic".to_string());
+    let eq_slot = LoadoutSlot::new(
+        "Resolute Dart",
+        "Vladof",
+        WeaponFamily::Pistol,
+        "Epic",
+        8,
+        WeaponStats::new(42.0, 0.2, Some(1.0), Some(3200.0)),
+        eq_parts,
+    );
+
+    let mut bp_parts = GestaltParts::default();
+    bp_parts.gestalt_def_path = Some("Weap_Launcher.GestaltDef_Launcher".to_string());
+    bp_parts.gestalt_fragments = vec!["Body_Tediore".to_string()];
+    let bp_slot = LoadoutSlot::new(
+        "Rocket Speed Bunny",
+        "Tediore",
+        WeaponFamily::Launcher,
+        "Legendary",
+        8,
+        WeaponStats::new(920.0, 0.9, Some(1.0), Some(2400.0)),
+        bp_parts,
+    );
+
+    let lo = PlayLoadout::new(vec![eq_slot.clone()]);
+    let mut inv = InventoryState::with_starter_items(8, vec![bp_slot.clone()]);
+
+    // Closed inventory produces None (0.0 ms overhead while closed).
+    assert!(
+        inv.build_overlay_view(Some(&lo), 250, 8, 8, &[100; 6], &[200; 6])
+            .is_none()
+    );
+
+    // Open inventory populates deterministic `weapon_slots` for equipped and backpack weapons.
+    let _ = inv.open(Some(0));
+    let view = inv
+        .build_overlay_view(Some(&lo), 250, 8, 8, &[100; 6], &[200; 6])
+        .expect("open inventory must build overlay view");
+
+    let eq_card = view.equipped_weapons[0].as_ref().expect("equipped weapon slot 1");
+    let resolved_eq = view
+        .weapon_slot(eq_card.id)
+        .expect("equipped weapon LoadoutSlot must be exposed by card id");
+    assert_eq!(resolved_eq.gestalt_def_path, eq_slot.gestalt_def_path);
+    assert_eq!(resolved_eq.gestalt_fragments, eq_slot.gestalt_fragments);
+    assert_eq!(resolved_eq.skin_material_path, eq_slot.skin_material_path);
+
+    let bp_card = view
+        .backpack_rows
+        .iter()
+        .find(|c| c.is_weapon)
+        .expect("backpack weapon row");
+    let resolved_bp = view
+        .weapon_slot(bp_card.id)
+        .expect("backpack weapon LoadoutSlot must be exposed by card id");
+    assert_eq!(resolved_bp.gestalt_def_path, bp_slot.gestalt_def_path);
+    assert_eq!(resolved_bp.gestalt_fragments, bp_slot.gestalt_fragments);
+    assert_eq!(view.weapon_slots.len(), 2);
+}
+
+#[test]
+fn play_drawer_keeps_inventory_thumbs_lazy_and_scales_cell_rects_cleanly() {
+    use crate::draw::DrawPlan;
+    use crate::inventory_thumbs::{
+        GEAR_CELL_INSET_HORIZ_FRAC, GEAR_CELL_INSET_VERT_FRAC, WEAPON_CELL_INSET_LEFT_FRAC,
+        WEAPON_CELL_INSET_RIGHT_FRAC, WEAPON_CELL_INSET_VERT_FRAC, inset_cell_rect,
+        scale_stage_rect,
+    };
+    use crate::render::Lighting;
+
+    let report = Rc::new(RefCell::new(PlayDrawReport::default()));
+    let empty_scene = crate::scene::Scene::empty(
+        "synthetic",
+        crate::scene::SceneAssets::new(PathBuf::new()),
+    );
+    let drawer = PlayDrawer::new(
+        DrawPlan::build(&empty_scene),
+        Lighting::viewer(),
+        Box::new(|_| Err("no textures".into())),
+        Some((1280, 720)),
+        None,
+        None,
+        report,
+    )
+    .with_cooked(None);
+    assert!(
+        !drawer.has_inventory_thumbs(),
+        "InventoryThumbLayer must stay None at construction/startup"
+    );
+
+    // 1280x720 -> 1920x1080 exact 1.5x scale.
+    let scaled = scale_stage_rect([100.0, 200.0, 300.0, 280.0], (1920, 1080));
+    assert!((scaled[0] - 150.0).abs() < 1e-4);
+    assert!((scaled[1] - 300.0).abs() < 1e-4);
+    assert!((scaled[2] - 450.0).abs() < 1e-4);
+    assert!((scaled[3] - 420.0).abs() < 1e-4);
+
+    // Inner weapon cell inset clears left rarity bar and right mark icon.
+    let w_in = inset_cell_rect(
+        scaled,
+        WEAPON_CELL_INSET_LEFT_FRAC,
+        WEAPON_CELL_INSET_RIGHT_FRAC,
+        WEAPON_CELL_INSET_VERT_FRAC,
+        WEAPON_CELL_INSET_VERT_FRAC,
+    );
+    assert!(w_in[0] > scaled[0] && w_in[2] < scaled[2] && w_in[2] > w_in[0]);
+    assert!(w_in[1] > scaled[1] && w_in[3] < scaled[3] && w_in[3] > w_in[1]);
+
+    // Inner gear cell inset stays positive and symmetric horizontally.
+    let g_in = inset_cell_rect(
+        [0.0, 0.0, 100.0, 100.0],
+        GEAR_CELL_INSET_HORIZ_FRAC,
+        GEAR_CELL_INSET_HORIZ_FRAC,
+        GEAR_CELL_INSET_VERT_FRAC,
+        GEAR_CELL_INSET_VERT_FRAC,
+    );
+    assert!(((g_in[0] - 0.0) - (100.0 - g_in[2])).abs() < 1e-4);
+    assert!(g_in[2] > g_in[0] && g_in[3] > g_in[1]);
+}

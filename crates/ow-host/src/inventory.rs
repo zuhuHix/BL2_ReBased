@@ -18,6 +18,8 @@
 //!     expandable via SDU up to `39`), starter Eridium (`8`), keyboard controls, two-step swap state machine,
 //!     accuracy presentation remap from `WeaponStats::spread_degrees`, and `InventoryOverlayView` payload layout.
 
+use std::collections::BTreeMap;
+
 use ow_core::fmt::fmt_f;
 use ow_core::num::f32r;
 
@@ -542,6 +544,17 @@ pub struct InventoryOverlayView {
     pub selected_card: Option<InventoryItemCardView>,
     pub compare_card: Option<InventoryItemCardView>,
     pub toast: Option<(String, bool)>,
+    /// Deterministic map from [`InventoryItemCardView::id`] to the weapon's [`LoadoutSlot`] (carrying
+    /// `GestaltParts`, skin material, and rarity color) for every equipped and backpack weapon.
+    /// Populated only while inventory is open (`0.0 ms` overhead while closed; lane VP-INV3).
+    pub weapon_slots: BTreeMap<u64, LoadoutSlot>,
+}
+
+impl InventoryOverlayView {
+    /// Looks up the rolled [`LoadoutSlot`] for an equipped or backpack weapon card by `item_id`.
+    pub fn weapon_slot(&self, item_id: u64) -> Option<&LoadoutSlot> {
+        self.weapon_slots.get(&item_id)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1401,16 +1414,24 @@ impl InventoryState {
 
         let active_slot_idx = loadout.map(PlayLoadout::active_index).unwrap_or(0);
         let mut equipped_weapons: [Option<InventoryItemCardView>; 4] = [None, None, None, None];
+        let mut weapon_slots: BTreeMap<u64, LoadoutSlot> = BTreeMap::new();
         if let Some(lo) = loadout {
             for (i, slot) in lo.slots.iter().take(MAX_LOADOUT_SLOTS).enumerate() {
+                let id = (i + 1) as u64;
+                weapon_slots.insert(id, slot.clone());
                 equipped_weapons[i] = Some(weapon_card_view(
-                    (i + 1) as u64,
+                    id,
                     slot,
                     self.equipped_weapon_marks[i],
                     true,
                     i == active_slot_idx,
                     None,
                 ));
+            }
+        }
+        for item in &self.backpack {
+            if let BackpackItem::Weapon { id, slot, .. } = item {
+                weapon_slots.insert(*id, (**slot).clone());
             }
         }
 
@@ -1537,6 +1558,7 @@ impl InventoryState {
             selected_card,
             compare_card,
             toast: self.toast.as_ref().map(|(msg, _, is_err)| (msg.clone(), *is_err)),
+            weapon_slots,
         })
     }
 }
