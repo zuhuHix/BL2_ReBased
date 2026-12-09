@@ -57,7 +57,7 @@
 //! ambient light, and the baked light maps where read.
 
 use ow_assets::mesh::MeshLod;
-use ow_core::DetMap;
+use ow_core::{DetMap, DetSet};
 
 use crate::frame::{self, Affine, Mat4, ToEngine, Ue3Matrix};
 use crate::lightmap::{COEFFICIENTS, LightMap, SAMPLE_BYTES, SceneLighting};
@@ -516,6 +516,92 @@ impl MeshData {
     pub fn index_bytes(&self) -> Vec<u8> {
         self.indices.iter().flat_map(|i| i.to_le_bytes()).collect()
     }
+
+    /// Local-space axis-aligned bounding box `(min, max)` over all finite vertex positions, ignoring non-finite
+    /// vertices, or `None` if empty or no vertex position is finite.
+    pub fn local_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        let mut any = false;
+        for v in &self.vertices {
+            if !v.position.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            any = true;
+            for k in 0..3 {
+                min[k] = min[k].min(v.position[k]);
+                max[k] = max[k].max(v.position[k]);
+            }
+        }
+        if any && min.iter().all(|c| c.is_finite()) && max.iter().all(|c| c.is_finite()) {
+            Some((min, max))
+        } else {
+            None
+        }
+    }
+}
+
+/// Transforms a local-space AABB `(min, max)` through a 4x4 affine engine matrix `world` by transforming all 8
+/// corners and returning their enclosing world-space AABB, or `None` if any input or transformed coordinate is
+/// non-finite.
+pub fn transform_aabb(
+    local: ([f32; 3], [f32; 3]),
+    world: &Mat4,
+) -> Option<([f32; 3], [f32; 3])> {
+    let (lmin, lmax) = local;
+    if !lmin.iter().all(|c| c.is_finite())
+        || !lmax.iter().all(|c| c.is_finite())
+        || !world.is_finite()
+    {
+        return None;
+    }
+    let mut wmin = [f32::INFINITY; 3];
+    let mut wmax = [f32::NEG_INFINITY; 3];
+    for &x in &[lmin[0], lmax[0]] {
+        for &y in &[lmin[1], lmax[1]] {
+            for &z in &[lmin[2], lmax[2]] {
+                let p = world.apply([x, y, z, 1.0]);
+                if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                    return None;
+                }
+                for k in 0..3 {
+                    wmin[k] = wmin[k].min(p[k]);
+                    wmax[k] = wmax[k].max(p[k]);
+                }
+            }
+        }
+    }
+    if wmin.iter().all(|c| c.is_finite()) && wmax.iter().all(|c| c.is_finite()) {
+        Some((wmin, wmax))
+    } else {
+        None
+    }
+}
+
+/// Returns the component-wise union of two finite AABBs.
+pub fn union_aabb(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> ([f32; 3], [f32; 3]) {
+    (
+        [a.0[0].min(b.0[0]), a.0[1].min(b.0[1]), a.0[2].min(b.0[2])],
+        [a.1[0].max(b.1[0]), a.1[1].max(b.1[1]), a.1[2].max(b.1[2])],
+    )
+}
+
+/// Computes the enclosing world-space AABB for a slice of `instances` of a mesh with `local` bounds, or `None`
+/// if `local` is `None`, `instances` is empty, or any instance transform produces a non-finite corner.
+pub fn instances_world_bounds(
+    local: Option<([f32; 3], [f32; 3])>,
+    instances: &[Instance],
+) -> Option<([f32; 3], [f32; 3])> {
+    let local = local?;
+    let mut acc: Option<([f32; 3], [f32; 3])> = None;
+    for inst in instances {
+        let b = transform_aabb(local, &inst.world)?;
+        acc = Some(match acc {
+            Some(prev) => union_aabb(prev, b),
+            None => b,
+        });
+    }
+    acc
 }
 
 /// What one instanced draw shares.
@@ -637,6 +723,24 @@ pub struct LightingSlot {
 pub struct Batch {
     pub key: BatchKey,
     pub instances: Vec<Instance>,
+    /// World-space AABB `(min, max)` enclosing all transformed instances of this batch's mesh, or `None` when
+    /// uncullable (sky batches, batches containing dynamic placements, empty meshes, or non-finite coordinates).
+    pub bounds: Option<([f32; 3], [f32; 3])>,
+}
+
+impl Batch {
+    /// Creates a batch with explicit `bounds` (`None` marks it uncullable).
+    pub fn new(
+        key: BatchKey,
+        instances: Vec<Instance>,
+        bounds: Option<([f32; 3], [f32; 3])>,
+    ) -> Batch {
+        Batch {
+            key,
+            instances,
+            bounds,
+        }
+    }
 }
 
 /// What [`DrawPlan::build`] counted.
@@ -879,7 +983,7 @@ pub struct DrawPlan {
     pub slots: Vec<MaterialSlot>,
     /// The lighting the batches bind, first-use order.
     pub lightings: Vec<LightingSlot>,
-    /// Sorted by [`BatchKey`].
+    /// Sorted by render-state order `(two_sided, mirrored, blend, material, lighting, mesh, section)`.
     pub batches: Vec<Batch>,
     /// Instance locations for dynamic-capable placements (`Engine.InterpActor` and
     /// `WillowGame.WillowInteractiveObject`), keyed by placement [`ExportKey`].
@@ -969,6 +1073,7 @@ impl DrawPlan {
         let mut slot_ids: DetMap<String, u32> = DetMap::new();
         let mut batches: DetMap<BatchKey, Vec<Instance>> = DetMap::new();
         let mut dynamic_entries: DetMap<ExportKey, Vec<(BatchKey, usize)>> = DetMap::new();
+        let mut dynamic_batch_keys: DetSet<BatchKey> = DetSet::new();
         for (key, p) in scene.placements.iter() {
             stats.placements += 1;
             let level_name = scene.levels.get(key.level as usize).map(|l| l.name.as_str());
@@ -1169,6 +1274,7 @@ impl DrawPlan {
                 let instance_index = list.len();
                 list.push(instance);
                 if is_dynamic_owner_class(&p.owner_class) {
+                    dynamic_batch_keys.insert(batch);
                     dynamic_entries
                         .entry(*key)
                         .or_default()
@@ -1177,15 +1283,51 @@ impl DrawPlan {
                 stats.instances += 1;
             }
         }
-        let mut batch_indices: DetMap<BatchKey, usize> = DetMap::new();
-        let batch_vec: Vec<Batch> = batches
+        let mesh_bounds: Vec<Option<([f32; 3], [f32; 3])>> =
+            meshes.iter().map(MeshData::local_bounds).collect();
+        let mut batch_vec: Vec<Batch> = batches
             .into_iter()
-            .enumerate()
-            .map(|(idx, (key, instances))| {
-                batch_indices.insert(key, idx);
-                Batch { key, instances }
+            .map(|(key, instances)| {
+                let is_sky = key
+                    .material
+                    .and_then(|m| slots.get(m as usize))
+                    .is_some_and(|s| s.sky.is_some());
+                let is_dynamic = dynamic_batch_keys.contains(&key);
+                let bounds = if is_sky || is_dynamic {
+                    None
+                } else {
+                    let local = mesh_bounds.get(key.mesh as usize).copied().flatten();
+                    instances_world_bounds(local, &instances)
+                };
+                Batch {
+                    key,
+                    instances,
+                    bounds,
+                }
             })
             .collect();
+        // Group batches by render-state hierarchy (pipeline sidedness/mirroring, blend mode, material slot,
+        // lighting slot, mesh buffers, section) to minimize GPU state switches in the render pass.
+        batch_vec.sort_by_key(|b| {
+            let blend_rank = b
+                .key
+                .material
+                .and_then(|m| slots.get(m as usize))
+                .map_or(0usize, |s| blend_index(s.blend));
+            (
+                b.key.two_sided,
+                b.key.mirrored,
+                blend_rank,
+                b.key.material,
+                b.key.lighting,
+                b.key.mesh,
+                b.key.section,
+            )
+        });
+        let mut batch_indices: DetMap<BatchKey, usize> = DetMap::new();
+        for (idx, b) in batch_vec.iter().enumerate() {
+            batch_indices.insert(b.key, idx);
+        }
         let mut dynamic_placements: DetMap<ExportKey, Vec<DynamicInstanceRef>> = DetMap::new();
         for (export_key, refs) in dynamic_entries {
             let mapped: Vec<DynamicInstanceRef> = refs

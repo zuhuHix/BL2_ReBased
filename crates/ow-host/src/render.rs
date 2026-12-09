@@ -75,15 +75,15 @@ use std::time::{Duration, Instant};
 use ow_assets::bsp::BspSurfaceBatch;
 use ow_assets::terrain::TerrainMesh;
 use ow_assets::texture::{CompressedFormat, CompressedTextureAsset, GpuTexture, TextureAsset};
-use ow_core::DetMap;
+use ow_core::{DetMap, DetSet};
 use ow_core::num::{cos_f64, sqrt_f64};
 use wgpu::util::DeviceExt;
 
 use crate::bsp_draw::{BspCameraUniform, BspFogParams, BspLightingUniform, BspMaterialInput, BspRenderer, FLAT_NORMAL};
 use crate::camera::{Controls, FlyCamera};
 use crate::draw::{
-    BatchKey, DrawPlan, Instance, LightMode, MaterialSlot, ShadowMode, VERTEX_BYTES, back_to_front,
-    normal_matrix_from_cols, pick_from,
+    BatchKey, DrawPlan, Instance, LightMode, MaterialSlot, MeshData, ShadowMode, VERTEX_BYTES,
+    back_to_front, normal_matrix_from_cols, pick_from, transform_aabb,
 };
 use crate::frame::Mat4;
 use crate::scene::ExportKey;
@@ -1051,13 +1051,110 @@ fn material_bytes(
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
+/// Six clip-space frustum planes extracted via the Gribb-Hartmann method for `wgpu` clip space
+/// (`x in [-w, w]`, `y in [-w, w]`, `z in [0, w]`), supporting both reverse-Z infinite perspective
+/// ([`crate::frame::perspective_reverse_z_infinite`]) and finite reverse-Z perspective
+/// ([`crate::frame::perspective_reverse_z`]).
+///
+/// Each plane `(a, b, c, d)` defines the inside half-space `a * x + b * y + c * z + d >= 0`.
+/// Any non-finite matrix or AABB coordinate disables culling conservatively (returns `true`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frustum {
+    planes: [[f64; 4]; 6],
+    valid: bool,
+}
+
+impl Frustum {
+    /// Extracts the six clip-space frustum planes from a column-major `view_proj` matrix
+    /// (`Mat4::cols[col][row]`).
+    pub fn from_view_proj(view_proj: &Mat4) -> Frustum {
+        if !view_proj.is_finite() {
+            return Frustum {
+                planes: [[0.0; 4]; 6],
+                valid: false,
+            };
+        }
+        let row = |r: usize| -> [f64; 4] {
+            [
+                f64::from(view_proj.cols[0][r]),
+                f64::from(view_proj.cols[1][r]),
+                f64::from(view_proj.cols[2][r]),
+                f64::from(view_proj.cols[3][r]),
+            ]
+        };
+        let r0 = row(0);
+        let r1 = row(1);
+        let r2 = row(2);
+        let r3 = row(3);
+        let add = |a: [f64; 4], b: [f64; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+        let sub = |a: [f64; 4], b: [f64; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+        // wgpu clip space: -w <= x <= w, -w <= y <= w, 0 <= z <= w (reverse-Z: near is z = w, far is z = 0).
+        let planes = [
+            add(r3, r0), // Left:   w + x >= 0
+            sub(r3, r0), // Right:  w - x >= 0
+            add(r3, r1), // Bottom: w + y >= 0
+            sub(r3, r1), // Top:    w - y >= 0
+            sub(r3, r2), // Near:   w - z >= 0 (reverse-Z near plane)
+            r2,          // Far:    z >= 0 (no-op zero-normal plane for reverse-Z infinite)
+        ];
+        let valid = planes.iter().flatten().all(|v| v.is_finite());
+        Frustum { planes, valid }
+    }
+
+    /// Returns `true` if the world-space AABB `(min, max)` may intersect this frustum (or if any plane or
+    /// AABB coordinate is non-finite / unordered, in which case culling is conservatively skipped).
+    /// Returns `false` only when the AABB lies strictly outside at least one finite plane with non-zero normal.
+    pub fn intersects_aabb(&self, min: [f32; 3], max: [f32; 3]) -> bool {
+        if !self.valid
+            || !min.iter().all(|c| c.is_finite())
+            || !max.iter().all(|c| c.is_finite())
+            || min[0] > max[0]
+            || min[1] > max[1]
+            || min[2] > max[2]
+        {
+            return true;
+        }
+        let min = [f64::from(min[0]), f64::from(min[1]), f64::from(min[2])];
+        let max = [f64::from(max[0]), f64::from(max[1]), f64::from(max[2])];
+        for p in &self.planes {
+            let [a, b, c, d] = *p;
+            let norm_sq = a * a + b * b + c * c;
+            if !norm_sq.is_finite() || norm_sq <= 0.0 {
+                continue;
+            }
+            // Positive vertex (p-vertex): maximizes a*x + b*y + c*z + d over the AABB.
+            let px = if a >= 0.0 { max[0] } else { min[0] };
+            let py = if b >= 0.0 { max[1] } else { min[1] };
+            let pz = if c >= 0.0 { max[2] } else { min[2] };
+            let dist = a * px + b * py + c * pz + d;
+            if dist.is_finite() && dist < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// GPU render-pass state bind counts recorded during the most recent [`SceneRenderer::encode_with`] call.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StateBindStats {
+    pub pipeline_binds: usize,
+    pub material_binds: usize,
+    pub lighting_binds: usize,
+    pub vertex_light_binds: usize,
+    pub mesh_binds: usize,
+}
+
 /// What a frame's render pass has bound so far: a draw sets only what differs.
 #[derive(Default)]
 struct Bound {
     pipeline: Option<(Pass, bool, bool)>,
     material: Option<Option<u32>>,
     lighting: Option<Option<u32>>,
+    vertex_light: Option<Option<u32>>,
     mesh: Option<u32>,
+    stats: StateBindStats,
 }
 
 struct GpuMesh {
@@ -1074,8 +1171,14 @@ struct GpuBatch {
     instances: u32,
     /// Original index in [`DrawPlan::batches`], used to resolve dynamic instance slots after pass sorting.
     plan_batch_index: usize,
+    /// World-space AABB `(min, max)` enclosing all instances of this batch, or `None` when uncullable
+    /// (sky batches, dynamic placements, or non-finite coordinates).
+    bounds: Option<([f32; 3], [f32; 3])>,
     /// Each instance's origin, for the back-to-front order of blended batches.
     origins: Vec<[f32; 3]>,
+    /// Per-instance world-space AABB for blended batches (aligned with `origins` when `pass.blended()`,
+    /// empty for non-blended batches). A `None` entry is uncullable.
+    instance_bounds: Vec<Option<([f32; 3], [f32; 3])>>,
 }
 
 /// GPU location and template state for one section instance of a dynamic-capable placement.
@@ -1124,6 +1227,11 @@ pub struct SceneRenderer {
     ink_layout: wgpu::BindGroupLayout,
     ink_params: wgpu::Buffer,
     ink_targets: Option<InkTargets>,
+    last_visible_draws: usize,
+    last_culled_draws: usize,
+    last_visible_blended: usize,
+    last_culled_blended: usize,
+    last_state_binds: StateBindStats,
     pub upload: UploadStats,
 }
 
@@ -1814,6 +1922,14 @@ impl SceneRenderer {
         }
         upload.meshes = meshes.len();
 
+        let mesh_bounds: Vec<Option<([f32; 3], [f32; 3])>> =
+            plan.meshes.iter().map(MeshData::local_bounds).collect();
+        let mut dynamic_plan_batches: DetSet<usize> = DetSet::new();
+        for refs in plan.dynamic_placements.values() {
+            for r in refs {
+                dynamic_plan_batches.insert(r.batch);
+            }
+        }
         let mut instance_data = Vec::new();
         let mut batches = Vec::with_capacity(plan.batches.len());
         let mut batch_upload_info: DetMap<usize, (u64, bool, bool)> = DetMap::new();
@@ -1860,6 +1976,25 @@ impl SceneRenderer {
             for i in &b.instances {
                 instance_bytes(i, light_ok, shadow_ok, &mut instance_data);
             }
+            let is_dynamic = dynamic_plan_batches.contains(&plan_batch_index);
+            let bounds = if pass == Pass::Sky || is_dynamic {
+                None
+            } else {
+                b.bounds
+            };
+            let instance_bounds = if pass.blended() {
+                if is_dynamic {
+                    vec![None; b.instances.len()]
+                } else {
+                    let local = mesh_bounds.get(b.key.mesh as usize).copied().flatten();
+                    b.instances
+                        .iter()
+                        .map(|i| local.and_then(|lb| transform_aabb(lb, &i.world)))
+                        .collect()
+                }
+            } else {
+                Vec::new()
+            };
             batch_upload_info.insert(plan_batch_index, (instance_offset, light_ok, shadow_ok));
             batches.push(GpuBatch {
                 key: b.key,
@@ -1870,15 +2005,29 @@ impl SceneRenderer {
                 instances: u32::try_from(b.instances.len())
                     .map_err(|_| format!("a batch of {} instances", b.instances.len()))?,
                 plan_batch_index,
+                bounds,
                 origins: b
                     .instances
                     .iter()
                     .map(|i| [i.world.cols[3][0], i.world.cols[3][1], i.world.cols[3][2]])
                     .collect(),
+                instance_bounds,
             });
         }
-        // Frame order: sky, opaque (and masked), then the blended passes.
-        batches.sort_by_key(|b| b.pass);
+        // Frame order: sky, opaque (and masked), then the blended passes; within each pass, sort by
+        // pipeline state (two_sided, mirrored), material bind group, lighting bind group, mesh buffers,
+        // and section to minimize redundant GPU state switches during pass encoding.
+        batches.sort_by_key(|b| {
+            (
+                b.pass,
+                b.key.two_sided,
+                b.key.mirrored,
+                b.key.material,
+                b.key.lighting,
+                b.key.mesh,
+                b.key.section,
+            )
+        });
         let mut plan_to_gpu_batch: DetMap<usize, usize> = DetMap::new();
         for (gpu_idx, b) in batches.iter().enumerate() {
             plan_to_gpu_batch.insert(b.plan_batch_index, gpu_idx);
@@ -2015,6 +2164,11 @@ impl SceneRenderer {
             ink_layout,
             ink_params,
             ink_targets: None,
+            last_visible_draws: 0,
+            last_culled_draws: 0,
+            last_visible_blended: 0,
+            last_culled_blended: 0,
+            last_state_binds: StateBindStats::default(),
             upload,
         })
     }
@@ -2057,9 +2211,16 @@ impl SceneRenderer {
             queue.write_buffer(buffer, slot.byte_offset, &bytes);
             if let Some(batch_idx) = slot.gpu_batch
                 && let Some(batch) = self.batches.get_mut(batch_idx)
-                && let Some(o) = batch.origins.get_mut(slot.instance_index)
             {
-                *o = origin;
+                // Mark the mutated batch (and blended instance) uncullable so moving doors and loot
+                // containers are never falsely culled by stale initial bounds.
+                batch.bounds = None;
+                if let Some(o) = batch.origins.get_mut(slot.instance_index) {
+                    *o = origin;
+                }
+                if let Some(ib) = batch.instance_bounds.get_mut(slot.instance_index) {
+                    *ib = None;
+                }
             }
             updated += 1;
         }
@@ -2125,6 +2286,32 @@ impl SceneRenderer {
             .filter(|b| b.pass.blended())
             .map(|b| b.instances as usize)
             .sum()
+    }
+
+    /// Number of opaque, masked, and sky instanced batches actually submitted in the most recent frame
+    /// after frustum culling.
+    pub fn last_visible_draws(&self) -> usize {
+        self.last_visible_draws
+    }
+
+    /// Number of opaque and masked instanced batches culled by the camera frustum in the most recent frame.
+    pub fn last_culled_draws(&self) -> usize {
+        self.last_culled_draws
+    }
+
+    /// Number of blended instances actually submitted in the most recent frame after frustum culling.
+    pub fn last_visible_blended(&self) -> usize {
+        self.last_visible_blended
+    }
+
+    /// Number of blended instances culled by the camera frustum in the most recent frame.
+    pub fn last_culled_blended(&self) -> usize {
+        self.last_culled_blended
+    }
+
+    /// GPU render-pass state bind counts from the most recent frame.
+    pub fn last_state_binds(&self) -> StateBindStats {
+        self.last_state_binds
     }
 
     /// The depth buffer for a `width` x `height` target, made on first use and on a size change.
@@ -2271,8 +2458,14 @@ impl SceneRenderer {
             let _ = bsp.write_uniforms(&cam, &light);
         }
         if size.0 == 0 || size.1 == 0 {
+            self.last_visible_draws = 0;
+            self.last_culled_draws = 0;
+            self.last_visible_blended = 0;
+            self.last_culled_blended = 0;
+            self.last_state_binds = StateBindStats::default();
             return;
         }
+        let frustum = Frustum::from_view_proj(view_proj);
         let use_ink = self.ink_outlines;
         let (scene_color_view, depth, ink_group) = if use_ink {
             let (c, d, g) = self.ensure_ink_targets(device, size.0, size.1);
@@ -2281,6 +2474,11 @@ impl SceneRenderer {
             (None, self.depth_view(device, size.0, size.1), None)
         };
         let render_color_view = scene_color_view.as_ref().unwrap_or(target);
+        let mut visible_draws = 0usize;
+        let mut culled_draws = 0usize;
+        let mut visible_blended = 0usize;
+        let mut culled_blended = 0usize;
+        let mut state_binds = StateBindStats::default();
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
@@ -2322,33 +2520,50 @@ impl SceneRenderer {
                 if bound.pipeline != Some(pipeline_key) {
                     pass.set_pipeline(pipeline);
                     bound.pipeline = Some(pipeline_key);
+                    bound.stats.pipeline_binds += 1;
                 }
-                if bound.material != Some(b.key.material) {
-                    let group = b
-                        .key
-                        .material
+                let resolved_material = b
+                    .key
+                    .material
+                    .filter(|&m| (m as usize) < self.material_groups.len());
+                if bound.material != Some(resolved_material) {
+                    let group = resolved_material
                         .and_then(|m| self.material_groups.get(m as usize))
                         .unwrap_or(&self.default_group);
                     pass.set_bind_group(1, group, &[]);
-                    bound.material = Some(b.key.material);
+                    bound.material = Some(resolved_material);
+                    bound.stats.material_binds += 1;
                 }
-                if bound.lighting != Some(b.key.lighting) {
-                    let lighting = b.key.lighting.map(|l| l as usize);
-                    let light_group = lighting
-                        .and_then(|l| self.lighting_groups.get(l))
+                let resolved_lighting = b
+                    .key
+                    .lighting
+                    .filter(|&l| (l as usize) < self.lighting_groups.len());
+                if bound.lighting != Some(resolved_lighting) {
+                    let light_group = resolved_lighting
+                        .and_then(|l| self.lighting_groups.get(l as usize))
                         .unwrap_or(&self.default_lighting);
                     pass.set_bind_group(2, light_group, &[]);
-                    let vertex_light = lighting
-                        .and_then(|l| self.vertex_lights.get(l))
+                    bound.lighting = Some(resolved_lighting);
+                    bound.stats.lighting_binds += 1;
+                }
+                let resolved_vertex_light = b
+                    .key
+                    .lighting
+                    .filter(|&l| self.vertex_lights.get(l as usize).and_then(Option::as_ref).is_some());
+                if bound.vertex_light != Some(resolved_vertex_light) {
+                    let vertex_light = resolved_vertex_light
+                        .and_then(|l| self.vertex_lights.get(l as usize))
                         .and_then(Option::as_ref)
                         .unwrap_or(&self.zero_light);
                     pass.set_vertex_buffer(2, vertex_light.slice(..));
-                    bound.lighting = Some(b.key.lighting);
+                    bound.vertex_light = Some(resolved_vertex_light);
+                    bound.stats.vertex_light_binds += 1;
                 }
                 if bound.mesh != Some(b.key.mesh) {
                     pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                     pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
                     bound.mesh = Some(b.key.mesh);
+                    bound.stats.mesh_binds += 1;
                 }
                 let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) else {
                     return;
@@ -2363,20 +2578,46 @@ impl SceneRenderer {
             let mut blended = Vec::new();
             if let Some(instances) = &self.instances {
                 pass.set_bind_group(0, &self.globals_group, &[]);
-                // The instance buffer is bound once and each batch addressed by its first instance; the pipeline, bind
-                // groups and mesh buffers are set only when they change from the previous draw (batches are sorted by
-                // mesh, then material, then lighting, so consecutive draws often share them).
+                // The instance buffer is bound once and each batch addressed by its first instance; pipelines,
+                // bind groups, and vertex/index buffers are only bound when they change from the previous
+                // visible draw (batches are sorted by pass, pipeline state, material, lighting, and mesh).
                 pass.set_vertex_buffer(1, instances.slice(..));
                 let mut bound = Bound::default();
                 for (i, b) in self.batches.iter().enumerate() {
                     if b.pass.blended() {
+                        if let Some((min, max)) = b.bounds
+                            && !frustum.intersects_aabb(min, max)
+                        {
+                            culled_blended += b.origins.len();
+                            continue;
+                        }
                         for (k, origin) in b.origins.iter().enumerate() {
+                            if let Some((min, max)) =
+                                b.instance_bounds.get(k).copied().flatten()
+                                && !frustum.intersects_aabb(min, max)
+                            {
+                                culled_blended += 1;
+                                continue;
+                            }
                             blended.push((i, u32::try_from(k).unwrap_or(u32::MAX), *origin));
                         }
                     } else {
+                        if b.pass != Pass::Sky
+                            && let Some((min, max)) = b.bounds
+                            && !frustum.intersects_aabb(min, max)
+                        {
+                            culled_draws += 1;
+                            continue;
+                        }
                         draw(&mut pass, &mut bound, b, 0..b.instances);
+                        visible_draws += 1;
                     }
                 }
+                state_binds.pipeline_binds += bound.stats.pipeline_binds;
+                state_binds.material_binds += bound.stats.material_binds;
+                state_binds.lighting_binds += bound.stats.lighting_binds;
+                state_binds.vertex_light_binds += bound.stats.vertex_light_binds;
+                state_binds.mesh_binds += bound.stats.mesh_binds;
             }
             // Opaque terrain and BSP geometry share the reverse-Z depth buffer, camera, lighting, and distance fog.
             if let Some(terrain) = &self.terrain {
@@ -2397,10 +2638,21 @@ impl SceneRenderer {
                 for (i, k) in back_to_front(&blended, eye) {
                     if let Some(b) = self.batches.get(i) {
                         draw(&mut pass, &mut bound, b, k..k + 1);
+                        visible_blended += 1;
                     }
                 }
+                state_binds.pipeline_binds += bound.stats.pipeline_binds;
+                state_binds.material_binds += bound.stats.material_binds;
+                state_binds.lighting_binds += bound.stats.lighting_binds;
+                state_binds.vertex_light_binds += bound.stats.vertex_light_binds;
+                state_binds.mesh_binds += bound.stats.mesh_binds;
             }
         }
+        self.last_visible_draws = visible_draws;
+        self.last_culled_draws = culled_draws;
+        self.last_visible_blended = visible_blended;
+        self.last_culled_blended = culled_blended;
+        self.last_state_binds = state_binds;
         if let Some(ink_group) = ink_group {
             let mut ink_bytes = [0u8; INK_PARAMS_BYTES as usize];
             ink_bytes[0..4].copy_from_slice(&size.0.to_le_bytes());
