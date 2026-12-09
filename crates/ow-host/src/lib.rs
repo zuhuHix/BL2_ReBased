@@ -8,6 +8,7 @@
 //! refuses to start without it. [`find_install`] checks that the install's folders and code packages exist; it reads
 //! nothing from them. Only `--headless-probe`, a GPU diagnostic that opens no window and runs nothing, skips it.
 
+pub mod ambient_vfx;
 pub mod app;
 pub mod args;
 pub mod audio;

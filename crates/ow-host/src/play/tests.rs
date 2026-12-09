@@ -834,3 +834,64 @@ fn play_world_phaselock_locks_clear_los_enemy_and_blocks_enemy_behind_solid_wall
     assert_eq!(blocked_pl.state_name.as_deref(), Some("Fizzled"));
     assert!(blocked_pl.on_cooldown);
 }
+
+#[test]
+fn play_drawer_steps_ambient_vfx_deterministically_without_touching_play_world_digest() {
+    use crate::ambient_vfx::AmbientVfxState;
+    use crate::draw::{DrawPlan, PlanStats};
+
+    let empty_plan = DrawPlan {
+        meshes: Vec::new(),
+        slots: Vec::new(),
+        lightings: Vec::new(),
+        batches: Vec::new(),
+        dynamic_placements: DetMap::new(),
+        stats: PlanStats::default(),
+    };
+    let report = Rc::new(RefCell::new(PlayDrawReport::default()));
+    let mut drawer = PlayDrawer::new(
+        empty_plan,
+        Lighting::viewer(),
+        Box::new(|_| Err("unused".into())),
+        None,
+        None,
+        None,
+        report,
+    )
+    .with_ambient_vfx(AmbientVfxState::empty());
+
+    assert_eq!(drawer.ambient_vfx().unwrap().elapsed(), 0.0);
+
+    let facing_x = || Mover::spawn(MovementParams::maya(), [0.0, 0.0, 90.0], Rotator::default());
+    let floor = CollisionWorld::new(vec![cuboid([-1000.0, -1000.0, -20.0], [1000.0, 1000.0, 0.0], 0)]);
+    let stats_a = Rc::new(RefCell::new(PlayStats::default()));
+    let mut world_a = PlayWorld::new(floor.clone(), facing_x(), None, Rc::clone(&stats_a));
+    let stats_b = Rc::new(RefCell::new(PlayStats::default()));
+    let mut world_b = PlayWorld::new(floor, facing_x(), None, Rc::clone(&stats_b));
+
+    for _ in 0..6 {
+        let snap_a = world_a.step(&[], FRAME_60).unwrap();
+        let _snap_b = world_b.step(&[], FRAME_60).unwrap();
+        drawer.snapshot(&snap_a);
+    }
+    assert_eq!(
+        stats_a.borrow().digest,
+        stats_b.borrow().digest,
+        "render-side ambient VFX stepping must never perturb PlayWorld path digest"
+    );
+    assert!(
+        (drawer.ambient_vfx().unwrap().elapsed() - 0.1).abs() < 1e-3,
+        "elapsed={}",
+        drawer.ambient_vfx().unwrap().elapsed()
+    );
+
+    // Large frame stall is clamped to 0.25 s cleanly, matching self.vfx_state.step.
+    let mut stall_snap = world_a.step(&[], FRAME_60).unwrap();
+    stall_snap.sim_time = Duration::from_secs(5);
+    let before = drawer.ambient_vfx().unwrap().elapsed();
+    drawer.snapshot(&stall_snap);
+    assert!(
+        ((drawer.ambient_vfx().unwrap().elapsed() - before) - 0.25).abs() < 1e-5,
+        "stall step must clamp dt to 0.25 s"
+    );
+}

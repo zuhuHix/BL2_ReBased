@@ -1090,6 +1090,8 @@ fn play(
     };
     let doors = ow_host::doors::DoorsState::from_scene(&scene, &collision);
     println!("doors: {} interactive door(s) discovered", doors.len());
+    let ambient_vfx = ow_host::ambient_vfx::AmbientVfxState::from_scene_excluding(&defs, &scene, &excluded_levels);
+    println!("{}", ambient_vfx.summary());
     let interact_started = Instant::now();
     let level_names: Vec<&str> = scene.levels.iter().map(|l| l.name.as_str()).collect();
     let scoped_census = ow_host::loot::build_scoped_map_census(&install.cooked, &level_names);
@@ -1204,6 +1206,7 @@ fn play(
     .with_arms(arms)
     .with_weapons(weapon_visuals)
     .with_pawns(pawns)
+    .with_ambient_vfx(ambient_vfx)
     .with_fov_deg(window.fov_deg);
     {
         let wb_defs = Rc::clone(&defs_cell);
