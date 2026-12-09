@@ -254,7 +254,8 @@ const INSPECTED_SCENE_RECIPES: &[InspectedSceneRecipe] = &[
         diffuse: Some("Prop_CustomizationMachine.Textures.CM_MachineBanner"),
         emissive: Some("FX_Shared_Energy.Textures.EnergySwirls_Dif_Tex"),
         diffuse_tint: None,
-        emissive_color: Some([0.24, 2.16, 3.0]),
+        // HDR-calibrated cyan energy swirl glow (UNVERIFIED host calibration for Rgba16Float + bloom threshold 1.0).
+        emissive_color: Some([0.36, 3.20, 4.40]),
     },
     InspectedSceneRecipe {
         material: "Prop_Signs_02.Materials.Mat_SanctuaryMoxxis",
@@ -262,7 +263,8 @@ const INSPECTED_SCENE_RECIPES: &[InspectedSceneRecipe] = &[
         diffuse: None,
         emissive: Some("Prop_Signs_02.Textures.SanctuaryMoxxis_Mask"),
         diffuse_tint: None,
-        emissive_color: Some([2.2, 0.25, 0.45]),
+        // HDR-calibrated magenta-pink neon bloom over SanctuaryMoxxis_Mask (UNVERIFIED host calibration).
+        emissive_color: Some([4.20, 0.55, 1.35]),
     },
     InspectedSceneRecipe {
         material: "Prop_Carnival.Materials.Mati_LightStrips_01",
@@ -270,7 +272,8 @@ const INSPECTED_SCENE_RECIPES: &[InspectedSceneRecipe] = &[
         diffuse: Some("Prop_Carnival.LightStrip_Comp"),
         emissive: Some("Prop_Carnival.LightStrip_Comp"),
         diffuse_tint: None,
-        emissive_color: Some([2.0, 2.0, 2.0]),
+        // HDR-calibrated warm carnival strip glow balancing LightStrip_Comp's dark linear avg (UNVERIFIED).
+        emissive_color: Some([4.80, 3.80, 2.40]),
     },
     InspectedSceneRecipe {
         material: "Prop_Wiretech.MAT_WireXMasWhite",
@@ -278,16 +281,17 @@ const INSPECTED_SCENE_RECIPES: &[InspectedSceneRecipe] = &[
         diffuse: Some("Prop_Wiretech.XmasLightBulbs_Dif"),
         emissive: Some("Prop_Wiretech.XmasLightBulbs_Dif"),
         diffuse_tint: None,
-        // Warm amber bulb prominence calibrated to match Mati_LightStrips_01 without washing out (UNVERIFIED).
-        emissive_color: Some([2.0, 1.24, 0.56]),
+        // Warm amber string-light HDR glow (SANCTUARY_SCENE_IMPORT_GAPS.md round-4 4x warm tint; UNVERIFIED).
+        emissive_color: Some([4.00, 2.48, 1.12]),
     },
     InspectedSceneRecipe {
         material: "Prop_Electronics.Materials.Mat_WorldMap",
         base: "Prop_Electronics.Materials.Mat_WorldMap",
         diffuse: Some("Prop_Electronics.Textures.WorldMap_Comp"),
         emissive: Some("Prop_Electronics.Textures.WorldMap_Comp"),
-        diffuse_tint: Some([0.30, 0.72, 0.82]),
-        emissive_color: Some([0.30, 0.72, 0.82]),
+        // Crisp cyan-teal holographic map table compensating for WorldMap_Comp's R-heavy land channel (UNVERIFIED).
+        diffuse_tint: Some([0.28, 0.85, 0.95]),
+        emissive_color: Some([0.55, 2.40, 3.20]),
     },
 ];
 

@@ -390,13 +390,76 @@ fn the_scenes_lights_set_the_exposure() {
         lower_brightness: 0.5,
     });
     let l = Lighting::from_scene(&lights);
-    assert_eq!(
-        (l.sun, l.sky_upper, l.sky_lower),
-        ([4.0, 2.0, 2.0], [0.25, 0.5, 1.0], [0.5; 3])
-    );
-    // The brightest sum is red: 4 + 0.25.
+    assert_eq!(l.sun, [4.0, 2.0, 2.0]);
+    // Exposure still normalizes raw direct `sun + raw_upper` (red: 4 + 0.25) so lightmapped meshes stay calibrated.
     assert_eq!(l.exposure, 1.0 / 4.25);
     assert_eq!(l.sun_direction, [-1.0, 0.0, 0.0]);
+    // Unlightmapped sky/ground GI hemisphere is lifted to at least MIN_SKY_UPPER/LOWER_SUN_RATIO of sun luminance.
+    let sun_luma = linear_luma(l.sun);
+    assert!(
+        linear_luma(l.sky_upper) >= sun_luma * MIN_SKY_UPPER_SUN_RATIO - 1e-4,
+        "sky_upper {:?} below GI floor",
+        l.sky_upper
+    );
+    assert!(
+        linear_luma(l.sky_lower) >= sun_luma * MIN_SKY_LOWER_SUN_RATIO - 1e-4,
+        "sky_lower {:?} below GI floor",
+        l.sky_lower
+    );
+}
+
+#[test]
+fn outdoor_gi_hemisphere_lifts_weak_sky_preserves_bright_sky_and_zero_sun() {
+    use crate::lighting::{SceneLights, SkyLight, Sun};
+
+    // 1. Sanctuary-like strong sun (brightness 7) + weak direct sky (upper 1.0, lower 0.1):
+    //    raw sky*exp was ~0.02 (pitch black on InterpActor garage doors & BSP upper fascia);
+    //    calibrated sky*exp lifts shadowed vertical faces cleanly (~0.35-0.44) while keeping exposure exact.
+    let mut sanc = SceneLights::default();
+    sanc.sun = Some(Sun {
+        path: "Sun".into(),
+        level: "Sanctuary_Light".into(),
+        rotation: Rotator::new(-9342, 24073, 15386),
+        color: [1.0, 0.9658, 0.8277],
+        brightness: 7.0,
+        tags_at: 0,
+        light_guid: None,
+    });
+    sanc.sky = Some(SkyLight {
+        path: "Sky".into(),
+        level: "Sanctuary_Light".into(),
+        color: [0.0987, 0.2428, 0.5542],
+        brightness: 1.0,
+        lower_color: [0.6320, 0.5234, 0.4479],
+        lower_brightness: 0.1,
+    });
+    let l = Lighting::from_scene(&sanc);
+    let expected_exp = 1.0 / (7.0 + 0.0987);
+    assert!((l.exposure - expected_exp).abs() < 1e-5, "exp={}", l.exposure);
+    let vert_indirect = [0, 1, 2].map(|k| 0.5 * (l.sky_upper[k] + l.sky_lower[k]) * l.exposure);
+    let vert_luma = linear_luma(vert_indirect);
+    assert!(
+        (0.32..=0.45).contains(&vert_luma),
+        "expected shadowed vertical indirect luma in 0.32..=0.45, got {vert_luma} ({vert_indirect:?})"
+    );
+    // Preserves cool sky tint on upper hemisphere (B > R) and warm ground bounce on lower hemisphere (R > B).
+    assert!(l.sky_upper[2] > l.sky_upper[0], "upper should stay cool: {:?}", l.sky_upper);
+    assert!(l.sky_lower[0] > l.sky_lower[2], "lower should stay warm: {:?}", l.sky_lower);
+
+    // 2. Zero-sun (night/indoor) scene must not inject artificial ambient light.
+    let (u_zero, l_zero) = calibrate_outdoor_gi_hemisphere([0.0; 3], [0.02, 0.03, 0.05], [0.01; 3]);
+    assert_eq!(u_zero, [0.02, 0.03, 0.05]);
+    assert_eq!(l_zero, [0.01; 3]);
+
+    // 3. Already-bright sky above the GI floor stays bit-for-bit untouched.
+    let (u_hi, l_hi) = calibrate_outdoor_gi_hemisphere([1.0, 1.0, 1.0], [0.6, 0.7, 0.8], [0.5, 0.45, 0.4]);
+    assert_eq!(u_hi, [0.6, 0.7, 0.8]);
+    assert_eq!(l_hi, [0.5, 0.45, 0.4]);
+
+    // 4. Non-finite sun returns raw values safely without NaN.
+    let (u_nan, l_nan) = calibrate_outdoor_gi_hemisphere([f32::NAN, 1.0, 1.0], [0.1; 3], [0.1; 3]);
+    assert_eq!(u_nan, [0.1; 3]);
+    assert_eq!(l_nan, [0.1; 3]);
 }
 
 /// A 4 x 4 PF_A8R8G8B8 texture of one colour (`bgra` as stored) with its one mip, through the `ow-assets` reader.
@@ -2367,3 +2430,274 @@ fn bl2_normal_depth_ink_outlines_90_deg_corner_without_floor_banding_or_sky_halo
     }
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn dynamic_lights_illuminate_lightmapped_surfaces_at_scene_exposure() {
+    use crate::draw::{InstanceLight, LightMode, LightingSlot};
+    use crate::lighting::DynamicLight;
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let camera = FlyCamera::at([0.0; 3], Rotator::default());
+    let vp = camera.view_projection(48, 48).unwrap();
+    let sample_px = |rgba: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let off = (y * 48 + x) * 4;
+        [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+    };
+    // Sanctuary-like low exposure (0.14) with a dark baked lightmap on a white quad facing -X:
+    // an indoor teal practical point light (b = 8, r = 512) must clearly illuminate the lightmapped
+    // surface instead of being crushed to near-black by pre-exposure compression + 0.15 weight.
+    let low_exp = Lighting {
+        sun_direction: [1.0, 0.0, 0.0], // behind quad -> in shadow
+        sun: [7.0, 6.7, 5.8],
+        sky_upper: [0.0; 3],
+        sky_lower: [0.0; 3],
+        exposure: 0.14,
+        fog: FogParams::disabled(),
+    };
+    let (mut p, _) = plan(uv_quad(-80.0, 80.0, -80.0, 80.0, false), [1.0; 3], true);
+    p.slots = vec![slot_of("Tex.White")];
+    p.lightings = vec![LightingSlot {
+        textures: [Some("Tex.Black".into()), Some("Tex.Black".into())],
+        shadow: None,
+        samples: None,
+    }];
+    p.batches[0].key.material = Some(0);
+    p.batches[0].key.lighting = Some(0);
+    p.batches[0].instances[0].light = InstanceLight {
+        mode: LightMode::Texture,
+        lightmap_rect: [1.0, 1.0, 0.0, 0.0],
+        scales: [[1.0; 3], [1.0; 3]],
+        ..Default::default()
+    };
+    let mut src = |path: &str| {
+        if path == "Tex.White" {
+            solid_texture([255, 255, 255, 255])
+        } else {
+            solid_texture([0, 0, 0, 255])
+        }
+    };
+    let mut r = SceneRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &p,
+        low_exp,
+        &mut src,
+    )
+    .unwrap();
+    r.set_ink_outlines(false);
+    let before = sample_px(&r.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap(), 24, 24);
+    assert!(before[1] <= 2 && before[2] <= 2, "unlit dark lightmap should start dark: {before:?}");
+
+    r.set_dynamic_lights(
+        &queue,
+        &[DynamicLight::point(
+            "HQ.TealPractical",
+            [120.0, 0.0, 0.0],
+            [0.2, 0.85, 1.0],
+            8.0,
+            512.0,
+        )],
+    );
+    let after = sample_px(&r.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap(), 24, 24);
+    assert!(
+        after[2] > 120 && after[1] > 100 && after[2] > after[0] + 40,
+        "teal practical point light must visibly illuminate lightmapped interior wall at exposure 0.14: {after:?}"
+    );
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
+
+#[test]
+#[ignore = "reads the installed game (OW_BL2_ROOT) and verifies Scooter's garage lighting & Sanctuary emissives"]
+fn sanctuary_scooter_garage_lighting_and_emissives_verified() {
+    use crate::lighting::SceneLights;
+    use crate::scene::{Scene, SceneAssets};
+    use ow_core::fmt::fmt_f;
+    use ow_core::{PackageName, ParityMode};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let root = std::env::var_os("OW_BL2_ROOT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+        });
+    let install = crate::find_install(&root).expect("BL2 install");
+    let mut defs = DefStore::open(
+        install.cooked.clone(),
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .expect("DefStore");
+    let mut space = ObjectSpace::new();
+    let assets = SceneAssets::new(install.cooked.clone());
+    let name = PackageName::parse("Sanctuary_P").unwrap();
+    let scene = Scene::load(&mut defs, &mut space, &assets, &name).expect("scene");
+    let excluded = crate::movement::sanctuary::landed_excluded_levels("Sanctuary_P");
+    let mut library = crate::material::MaterialLibrary::read(&mut defs, &mut space, &scene);
+    let lights = SceneLights::read(&mut defs, &mut space, &scene);
+    let baked = crate::lightmap::SceneLighting::read(
+        &defs,
+        &scene,
+        lights.sun.as_ref().and_then(|s| s.light_guid),
+    );
+    let bsp_batches = scene.decode_bsp_batches_excluding(
+        &defs,
+        &ow_assets::bsp::BspBatchOptions::default(),
+        &excluded,
+    );
+    let bsp_materials =
+        library.prepare_bsp_materials(&mut defs, &mut space, &scene, &bsp_batches.batches);
+    let lighting = Lighting::from_scene(&lights);
+
+    // Exposure remains calibrated on raw `sun + raw_upper` while sky/ground GI hemisphere is lifted out of pitch black.
+    assert!(
+        (lighting.exposure - 0.14087108).abs() < 1e-4,
+        "unexpected Sanctuary exposure: {}",
+        lighting.exposure
+    );
+    let vert_indirect = [0, 1, 2].map(|k| 0.5 * (lighting.sky_upper[k] + lighting.sky_lower[k]) * lighting.exposure);
+    assert!(
+        linear_luma(vert_indirect) >= 0.32,
+        "vertical GI bounce too low: {vert_indirect:?}"
+    );
+
+    let mut plan = DrawPlan::build_lit_excluding(&scene, Some(&library), Some(&baked), &excluded);
+    let pillar_textures = match crate::sanctuary_pillar::load_if_sanctuary(&scene, &mut defs, &mut space) {
+        Ok(Some(pillar)) => {
+            pillar.append_to_draw_plan(&mut plan);
+            pillar.textures
+        }
+        _ => DetMap::new(),
+    };
+    let mut source = |path: &str| {
+        if let Some(tex) = pillar_textures.get(path) {
+            Ok(tex.clone())
+        } else if path.starts_with(crate::lightmap::KEY_PREFIX) {
+            baked.decode(&defs, &scene, path)
+        } else {
+            crate::material::decode_texture(&defs, &scene, &library, path)
+        }
+    };
+    let mut r = SceneRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &plan,
+        lighting,
+        &mut source,
+    )
+    .expect("SceneRenderer");
+    let mut bsp_tex = |path: &str| crate::material::decode_texture(&defs, &scene, &library, path);
+    let bsp_renderer = crate::bsp_draw::BspRenderer::from_batches(
+        &device,
+        &queue,
+        r.scene_color_format(),
+        &bsp_batches.batches,
+        |mat| {
+            let paths = mat.and_then(|m| bsp_materials.get(m));
+            resolve_bsp_material_input(paths, &mut bsp_tex)
+        },
+    )
+    .expect("BspRenderer");
+    r.set_bsp(Some(bsp_renderer));
+    r.set_dynamic_lights(&queue, &lights.dynamic_lights);
+    if let Some(pp) = &lights.post_process {
+        let lut = crate::lighting::decode_color_grading_lut(&defs, &scene, pp)
+            .ok()
+            .flatten();
+        r.set_post_process(&device, &queue, pp.clone(), lut.as_ref());
+    }
+
+    let start = scene.player_starts.values().next().expect("player start");
+    let [sx, sy, sz] = start.pose.location;
+    let eye = [sx, sy, sz + 70.0];
+    let view = crate::sim::ViewPose {
+        eye,
+        rotation: start.pose.rotation,
+        fly: false,
+    };
+    let vp = crate::play::view_projection_fov(&view, 1280, 720, crate::play::NEAR, 90.0).unwrap();
+    let rgba = r.capture(&device, &queue, (1280, 720), &vp, eye).unwrap();
+
+    let box_avg = |x0: usize, y0: usize, x1: usize, y1: usize| -> [f64; 3] {
+        let mut sum = [0u64; 3];
+        let mut cnt = 0u64;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let off = (y * 1280 + x) * 4;
+                sum[0] += u64::from(rgba[off]);
+                sum[1] += u64::from(rgba[off + 1]);
+                sum[2] += u64::from(rgba[off + 2]);
+                cnt += 1;
+            }
+        }
+        let n = cnt.max(1) as f64;
+        [sum[0] as f64 / n, sum[1] as f64 / n, sum[2] as f64 / n]
+    };
+    let fmt_rgb = |c: [f64; 3]| format!("[{}, {}, {}]", fmt_f(c[0], 1), fmt_f(c[1], 1), fmt_f(c[2], 1));
+
+    let left_door = box_avg(95, 280, 225, 365);
+    let right_door = box_avg(315, 290, 410, 365);
+    let bsp_upper = box_avg(65, 145, 95, 175);
+    let right_bldg = box_avg(1005, 205, 1035, 235);
+    println!(
+        "VP4 Sanctuary spawn: left_door={} right_door={} bsp_upper={} right_bldg={}",
+        fmt_rgb(left_door),
+        fmt_rgb(right_door),
+        fmt_rgb(bsp_upper),
+        fmt_rgb(right_bldg),
+    );
+
+    // Before VP4: left_door=[1.9,1.6,2.0], right_door=[7.4,5.7,5.7], bsp_upper=[1.1,1.1,1.8].
+    assert!(
+        left_door[0] >= 32.0 && left_door[1] >= 30.0 && left_door[2] >= 30.0,
+        "left_door too dark: {left_door:?}"
+    );
+    assert!(
+        right_door[0] >= 35.0 && right_door[1] >= 32.0 && right_door[2] >= 32.0,
+        "right_door too dark: {right_door:?}"
+    );
+    assert!(
+        bsp_upper[0] >= 20.0 && bsp_upper[1] >= 18.0 && bsp_upper[2] >= 18.0,
+        "bsp upper fascia too dark: {bsp_upper:?}"
+    );
+    assert!(
+        right_bldg[0] < 240.0 && right_bldg[0] > 170.0,
+        "sunlit right facade washed out or dark: {right_bldg:?}"
+    );
+
+    // Verify all Sanctuary landmark emissive materials resolve HDR drives >= 3.0 and non-empty emissive textures.
+    for mat_suffix in [
+        "Prop_Signs_02.Materials.Mat_SanctuaryMoxxis",
+        "Prop_Carnival.Materials.Mati_LightStrips_01",
+        "Prop_Wiretech.MAT_WireXMasWhite",
+        "Prop_Electronics.Materials.Mat_WorldMap",
+        "Prop_CustomizationMachine.Materials.Master_CharacterCustomization",
+        "Prop_CustomizationMachine.Materials.CM_Mat",
+    ] {
+        let found = library
+            .materials
+            .iter()
+            .find(|(p, _)| p.to_ascii_lowercase().ends_with(&mat_suffix.to_ascii_lowercase()))
+            .map(|(_, info)| info)
+            .unwrap_or_else(|| panic!("missing landmark material {mat_suffix}"));
+        let peak = found.emissive_color[0]
+            .max(found.emissive_color[1])
+            .max(found.emissive_color[2]);
+        assert!(
+            peak >= 3.0 && !found.emissive_candidates.is_empty(),
+            "landmark {mat_suffix} must have HDR emissive peak >= 3.0 and emissive texture: color={:?} cands={:?}",
+            found.emissive_color,
+            found.emissive_candidates
+        );
+    }
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
+
