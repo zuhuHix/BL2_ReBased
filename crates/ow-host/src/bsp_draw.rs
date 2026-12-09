@@ -25,8 +25,8 @@ use crate::render::{DEPTH_FORMAT, FRONT_FACE, GREY, Lighting, supports_scene_tar
 pub const BSP_VERTEX_BYTES: usize = 32;
 /// Bytes of the camera uniform buffer: `view_proj: mat4x4<f32>` (64) + `eye_pos: vec4<f32>` (16).
 pub const CAMERA_UNIFORM_BYTES: usize = 80;
-/// Bytes of the lighting + fog uniform buffer: six `vec4<f32>` registers.
-pub const LIGHTING_UNIFORM_BYTES: usize = 96;
+/// Bytes of the lighting + fog uniform buffer: seven `vec4<f32>` registers (112 bytes).
+pub const LIGHTING_UNIFORM_BYTES: usize = 112;
 /// Bytes of the per-material uniform buffer: `tint_and_strength: vec4<f32>`.
 pub const MATERIAL_UNIFORM_BYTES: usize = 16;
 /// Flat tangent-space normal texel `(0, 0, 1)` encoded as RGBA8 linear bytes.
@@ -43,10 +43,12 @@ struct LightingUniform {
     sun_color: vec4<f32>,
     sky_upper: vec4<f32>,
     sky_lower: vec4<f32>,
-    // xyz linear fog color, w max fog density (0..1)
+    // xyz linear fog color, w max fog opacity (0..1)
     fog_color_density: vec4<f32>,
-    // x exposure, y fog_start (uu), z fog_end (uu), w unused
+    // x exposure, y fog_start (uu), z fog_end (uu), w fog_height (world Z uu)
     params: vec4<f32>,
+    // x fog_height_falloff (1/uu), y fog_exp_density (1/uu; >0 enables UE3 height fog), z fog_inscatter_strength, w unused
+    fog_height_params: vec4<f32>,
 };
 
 struct MaterialUniform {
@@ -119,6 +121,69 @@ fn perturb_normal(
     return perturbed / p_len;
 }
 
+// Clean-room UE3 Exponential Height Fog + directional sun inscattering matching render.rs (UNVERIFIED).
+fn eval_height_fog_factor(
+    eye_z: f32,
+    frag_z: f32,
+    dist: f32,
+    fog_start: f32,
+    fog_end: f32,
+    fog_max: f32,
+    fog_height: f32,
+    fog_falloff: f32,
+    fog_density: f32,
+) -> f32 {
+    if (fog_max <= 0.0 || dist <= fog_start) {
+        return 0.0;
+    }
+    let d_eff = dist - fog_start;
+    if (fog_density <= 0.0) {
+        if (fog_end <= fog_start) {
+            return 0.0;
+        }
+        return clamp(d_eff / (fog_end - fog_start), 0.0, 1.0) * fog_max;
+    }
+    let ray_z = (frag_z - eye_z) / max(dist, 1e-4);
+    let start_z = eye_z + ray_z * fog_start;
+    let dz = frag_z - start_z;
+    let falloff = max(fog_falloff, 0.0);
+    let start_exp = clamp(falloff * (start_z - fog_height), -2.0, 20.0);
+    let start_density = fog_density * exp(-start_exp);
+    let x = clamp(falloff * dz, -20.0, 20.0);
+    var line_integral = 1.0;
+    if (abs(x) < 1e-4) {
+        line_integral = 1.0 - 0.5 * x + (x * x) / 6.0;
+    } else {
+        line_integral = (1.0 - exp(-x)) / x;
+    }
+    let optical_depth = max(start_density * d_eff * line_integral, 0.0);
+    let factor = 1.0 - exp(-min(optical_depth, 40.0));
+    return clamp(factor, 0.0, fog_max);
+}
+
+fn eval_fog_inscatter_color(
+    fog_color: vec3<f32>,
+    ray_dir: vec3<f32>,
+    sun_dir_raw: vec3<f32>,
+    sun_rgb: vec3<f32>,
+    exposure: f32,
+    inscatter_strength: f32,
+) -> vec3<f32> {
+    if (inscatter_strength <= 0.0) {
+        return fog_color;
+    }
+    let sun_len = length(sun_dir_raw);
+    if (sun_len <= 1e-6) {
+        return fog_color;
+    }
+    let sun_dir = sun_dir_raw / sun_len;
+    let cos_angle = max(dot(ray_dir, sun_dir), 0.0);
+    let scatter = pow(cos_angle, 6.0) * clamp(inscatter_strength, 0.0, 1.0);
+    let sun_lit = clamp(sun_rgb * exposure * vec3<f32>(1.15, 0.98, 0.78), vec3<f32>(0.0), vec3<f32>(1.2));
+    let inscatter_target = max(fog_color, sun_lit);
+    return mix(fog_color, inscatter_target, scatter);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Sample both textures in uniform control flow.
@@ -141,26 +206,87 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         shaded_n = perturb_normal(unit_n, in.world_pos, in.uv, normal_sample, normal_strength);
     }
 
+    let view_raw = camera.eye_pos.xyz - in.world_pos;
+    let view_len = length(view_raw);
+    var view_dir = vec3<f32>(0.0, 0.0, 1.0);
+    if (view_len > 1e-6) {
+        view_dir = view_raw / view_len;
+    }
+    let ndotv = clamp(dot(shaded_n, view_dir), 0.0, 1.0);
+    let one_minus_nv = 1.0 - ndotv;
+    let one_minus_nv2 = one_minus_nv * one_minus_nv;
+    let fresnel_schlick = 0.04 + 0.96 * (one_minus_nv2 * one_minus_nv2 * one_minus_nv);
+
     let sun_len = length(lighting.sun_dir.xyz);
     var sun_term = vec3<f32>(0.0, 0.0, 0.0);
+    var spec_term = vec3<f32>(0.0, 0.0, 0.0);
+    var sun_rim_weight = 0.0;
     if (sun_len > 1e-6) {
         let sun_unit = lighting.sun_dir.xyz / sun_len;
-        sun_term = lighting.sun_color.rgb * max(dot(shaded_n, sun_unit), 0.0);
+        let sun_ndotl = max(dot(shaded_n, sun_unit), 0.0);
+        sun_term = lighting.sun_color.rgb * sun_ndotl;
+        sun_rim_weight = clamp(dot(shaded_n, sun_unit) * 0.5 + 0.5, 0.0, 1.0);
+        // Subtle dielectric Blinn-Phong specular on BSP surfaces matching render.rs (UNVERIFIED).
+        if (sun_ndotl > 0.0) {
+            let half_raw = sun_unit + view_dir;
+            let half_len = length(half_raw);
+            if (half_len > 1e-6) {
+                let half_vec = half_raw / half_len;
+                let ndoth = max(dot(shaded_n, half_vec), 0.0);
+                let spec_lobe = pow(ndoth, 24.0);
+                let spec_norm = (24.0 + 8.0) / 25.1327412;
+                spec_term = lighting.sun_color.rgb * (0.12 * spec_lobe * spec_norm * fresnel_schlick);
+            }
+        }
     }
     let sky_term = mix(
         lighting.sky_lower.rgb,
         lighting.sky_upper.rgb,
         shaded_n.z * 0.5 + 0.5,
     );
-    let lit_rgb = diffuse.rgb * material.tint_and_strength.xyz * (sky_term + sun_term) * lighting.params.x;
+    let exposure = lighting.params.x;
+    let rim_pow = one_minus_nv2 * one_minus_nv;
+    let up_weight = clamp(shaded_n.z * 0.5 + 0.5, 0.0, 1.0);
+    let lit_luma = max(dot(sky_term + sun_term, vec3<f32>(0.299, 0.587, 0.114)), 0.0);
+    let ambient_gate = clamp(lit_luma * 2.0, 0.0, 1.0);
+    let rim_term = (lighting.sky_upper.rgb * (up_weight * 0.45)
+        + lighting.sun_color.rgb * (sun_rim_weight * 0.55))
+        * (rim_pow * 0.18 * ambient_gate * exposure);
+    let lit_rgb = diffuse.rgb * material.tint_and_strength.xyz * (sky_term + sun_term) * exposure
+        + spec_term * exposure
+        + rim_term;
 
-    let fog_density = clamp(lighting.fog_color_density.w, 0.0, 1.0);
+    let fog_max = clamp(lighting.fog_color_density.w, 0.0, 1.0);
     var final_rgb = lit_rgb;
-    if (fog_density > 0.0) {
-        let dist = length(in.world_pos - camera.eye_pos.xyz);
-        let fog_span = max(lighting.params.z - lighting.params.y, 1e-4);
-        let fog_t = clamp((dist - lighting.params.y) / fog_span, 0.0, 1.0) * fog_density;
-        final_rgb = mix(lit_rgb, lighting.fog_color_density.rgb, fog_t);
+    if (fog_max > 0.0) {
+        let to_frag = in.world_pos - camera.eye_pos.xyz;
+        let dist = length(to_frag);
+        let fog_t = eval_height_fog_factor(
+            camera.eye_pos.z,
+            in.world_pos.z,
+            dist,
+            lighting.params.y,
+            lighting.params.z,
+            fog_max,
+            lighting.params.w,
+            lighting.fog_height_params.x,
+            lighting.fog_height_params.y,
+        );
+        if (fog_t > 0.0) {
+            var ray_dir = vec3<f32>(1.0, 0.0, 0.0);
+            if (dist > 1e-4) {
+                ray_dir = to_frag / dist;
+            }
+            let fog_rgb = eval_fog_inscatter_color(
+                lighting.fog_color_density.rgb,
+                ray_dir,
+                lighting.sun_dir.xyz,
+                lighting.sun_color.rgb,
+                exposure,
+                lighting.fog_height_params.z,
+            );
+            final_rgb = mix(lit_rgb, fog_rgb, fog_t);
+        }
     }
     return vec4<f32>(final_rgb, 1.0);
 }
@@ -259,17 +385,25 @@ impl BspCameraUniform {
     }
 }
 
-/// Linear distance fog parameters for BSP shading (**UNVERIFIED** host approximation).
+/// Linear / UE3 Exponential Height Fog parameters for BSP shading (**UNVERIFIED** host approximation).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BspFogParams {
     /// Linear RGB fog color.
     pub color: [f32; 3],
     /// Distance in uu where fog starts.
     pub start: f32,
-    /// Distance in uu where fog reaches `density` (must satisfy `end >= start`).
+    /// Distance in uu where legacy linear fog reaches `density` (must satisfy `end >= start`).
     pub end: f32,
     /// Maximum fog blend factor in `0.0..=1.0` (`0.0` disables fog).
     pub density: f32,
+    /// Reference height-fog plane world Z in UE3 uu.
+    pub height: f32,
+    /// Exponential height-fog vertical falloff rate in `1/uu`.
+    pub height_falloff: f32,
+    /// Exponential fog density in `1/uu` (`0.0` selects linear `start..end`).
+    pub exp_density: f32,
+    /// Warm directional sun inscattering weight in `0.0..=1.0`.
+    pub inscatter_strength: f32,
 }
 
 impl BspFogParams {
@@ -280,6 +414,10 @@ impl BspFogParams {
             start: 4_000.0,
             end: 20_000.0,
             density: 0.0,
+            height: crate::render::DEFAULT_FOG_HEIGHT,
+            height_falloff: 0.0,
+            exp_density: 0.0,
+            inscatter_strength: 0.0,
         }
     }
 
@@ -290,7 +428,26 @@ impl BspFogParams {
             start,
             end,
             density,
+            height: crate::render::DEFAULT_FOG_HEIGHT,
+            height_falloff: 0.0,
+            exp_density: 0.0,
+            inscatter_strength: 0.0,
         }
+    }
+
+    /// Attaches UE3 Exponential Height Fog + directional sun inscattering parameters matching `render.rs`.
+    pub fn with_height_fog(
+        mut self,
+        height: f32,
+        height_falloff: f32,
+        exp_density: f32,
+        inscatter_strength: f32,
+    ) -> Self {
+        self.height = height;
+        self.height_falloff = height_falloff;
+        self.exp_density = exp_density;
+        self.inscatter_strength = inscatter_strength;
+        self
     }
 }
 
@@ -498,6 +655,10 @@ pub fn pack_lighting_uniform(
         || !fog.start.is_finite()
         || !fog.end.is_finite()
         || !fog.density.is_finite()
+        || !fog.height.is_finite()
+        || !fog.height_falloff.is_finite()
+        || !fog.exp_density.is_finite()
+        || !fog.inscatter_strength.is_finite()
     {
         return Err(BspDrawError::InvalidLighting("non-finite fog parameter"));
     }
@@ -521,7 +682,16 @@ pub fn pack_lighting_uniform(
     push_f32s(&mut out, &[0.0]);
     push_f32s(&mut out, &fog.color);
     push_f32s(&mut out, &[fog.density]);
-    push_f32s(&mut out, &[lighting.exposure, fog.start, fog.end, 0.0]);
+    push_f32s(&mut out, &[lighting.exposure, fog.start, fog.end, fog.height]);
+    push_f32s(
+        &mut out,
+        &[
+            fog.height_falloff.max(0.0),
+            fog.exp_density.max(0.0),
+            fog.inscatter_strength.clamp(0.0, 1.0),
+            0.0,
+        ],
+    );
 
     let mut fixed = [0u8; LIGHTING_UNIFORM_BYTES];
     fixed.copy_from_slice(&out);

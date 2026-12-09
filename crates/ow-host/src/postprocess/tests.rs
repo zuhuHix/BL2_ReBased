@@ -212,8 +212,11 @@ fn slot_emissive(emissive: [f32; 3], diffuse_tex: &str) -> MaterialSlot {
         sky: None,
         normal_candidates: Vec::new(),
         emissive_candidates: Vec::new(),
+        specular_candidates: Vec::new(),
         diffuse_tint: [1.0, 1.0, 1.0],
         emissive_color: emissive,
+        specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
+        specular_power: crate::material::DEFAULT_SPECULAR_POWER,
     }
 }
 

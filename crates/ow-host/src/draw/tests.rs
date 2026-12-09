@@ -1452,3 +1452,55 @@ fn draw_plan_sorts_batches_by_render_state_and_keeps_dynamic_indices_accurate() 
     assert_eq!(inst.world, world_affine(&dyn_p.pose).unwrap().to_engine());
     assert_eq!(plan.batches[refs[0].batch].bounds, None);
 }
+
+#[test]
+fn draw_plan_skips_disabled_daytime_aurora_and_keeps_nighttime_aurora() {
+    let mut s = Scene::empty("Test_P", SceneAssets::new("."));
+    s.meshes.insert("Meshes.Borealis".into(), mesh(1));
+    s.materials.insert(
+        "Mats.DayAurora".into(),
+        material(vec![texture("Tex.Caustic_Dif", Some("p_Diffuse"), 0)], Some(true)),
+    );
+    s.materials.insert(
+        "Mats.NightAurora".into(),
+        material(vec![texture("Tex.Caustic_Dif", Some("p_Diffuse"), 0)], Some(true)),
+    );
+    s.placements.insert(
+        ExportKey { level: 0, export: 1 },
+        placement(
+            "Meshes.Borealis",
+            attached([0.0, 0.0, 5000.0], [1.0; 3]),
+            false,
+            vec![Some("Mats.DayAurora".into())],
+        ),
+    );
+    s.placements.insert(
+        ExportKey { level: 0, export: 2 },
+        placement(
+            "Meshes.Borealis",
+            attached([0.0, 0.0, 6000.0], [1.0; 3]),
+            false,
+            vec![Some("Mats.NightAurora".into())],
+        ),
+    );
+
+    let mut lib = MaterialLibrary::default();
+    let mut day_info = crate::material::MaterialInfo::empty();
+    day_info.base = Some(crate::material::AURORA_MASTER.into());
+    day_info.blend = Blend::Additive;
+    day_info.lighting_model = Some("MLM_Unlit".into());
+    day_info.scalars.push(("p_EnableAurara".into(), 0.0));
+    lib.materials.insert("Mats.DayAurora".into(), day_info);
+
+    let mut night_info = crate::material::MaterialInfo::empty();
+    night_info.base = Some(crate::material::AURORA_MASTER.into());
+    night_info.blend = Blend::Additive;
+    night_info.lighting_model = Some("MLM_Unlit".into());
+    night_info.scalars.push(("p_EnableAurara".into(), 1.0));
+    lib.materials.insert("Mats.NightAurora".into(), night_info);
+
+    let plan = DrawPlan::build_with(&s, Some(&lib));
+    assert_eq!(plan.stats.blended_skipped, 1, "disabled daytime aurora must be skipped");
+    assert_eq!(plan.stats.instances, 1, "enabled nighttime aurora must still draw");
+    assert_eq!(plan.batches.len(), 1);
+}

@@ -61,7 +61,10 @@ use ow_core::{DetMap, DetSet};
 
 use crate::frame::{self, Affine, Mat4, ToEngine, Ue3Matrix};
 use crate::lightmap::{COEFFICIENTS, LightMap, SAMPLE_BYTES, SceneLighting};
-use crate::material::{Blend, DEFAULT_CLIP, DiffuseSource, MaterialLibrary, SkyInputs};
+use crate::material::{
+    Blend, DEFAULT_CLIP, DEFAULT_DIELECTRIC_SPECULAR_COLOR, DEFAULT_MAPPED_SPECULAR_COLOR,
+    DEFAULT_SPECULAR_POWER, DiffuseSource, MaterialLibrary, SkyInputs,
+};
 use crate::scene::{ExportKey, MeshStatus, Pose, Scene, SceneMaterial};
 
 /// A material channel the tool names (`prepare_level.py` `CHANNELS` values).
@@ -128,8 +131,10 @@ const CHANNEL_NAMES: &[(&str, Channel)] = &[
     ("normal_texture", Channel::Normal),
     ("p_spec", Channel::Specular),
     ("spec", Channel::Specular),
+    ("p_specularmap", Channel::Specular),
     ("specularmap", Channel::Specular),
     ("specular_map", Channel::Specular),
+    ("p_specular_map", Channel::Specular),
     ("p_emis", Channel::Emissive),
     ("emis", Channel::Emissive),
     ("emissivemap", Channel::Emissive),
@@ -305,7 +310,8 @@ pub fn parameter_priority(name: &str) -> i32 {
         | "p_nrm" | "nrm" | "p_norm" | "norm" | "normalmap" | "p_normalmap" | "normal_map"
         | "normal_a" | "normal_b" | "p_normal_a" | "p_normal_b" | "tex_nrm" | "tex_norm"
         | "p_emis" | "emis" | "emissive_gp" | "emissivemap" | "p_emissivemap"
-        | "emissive_map" | "tex_emissive" | "tex_emis" | "tex_spec" | "p_spec" | "spec" => 90,
+        | "emissive_map" | "tex_emissive" | "tex_emis" | "tex_spec" | "p_spec" | "spec"
+        | "p_specularmap" | "specularmap" | "specular_map" | "p_specular_map" => 90,
         "p_snowdiffuse" => 50,
         _ => 80,
     }
@@ -376,6 +382,11 @@ pub fn normal_candidates(material: &SceneMaterial) -> Vec<DiffuseCandidate> {
 /// The emissive-map candidates of `material` in the tool's order.
 pub fn emissive_candidates(material: &SceneMaterial) -> Vec<DiffuseCandidate> {
     channel_candidates(material, Channel::Emissive)
+}
+
+/// The specular-map candidates of `material` in the tool's order.
+pub fn specular_candidates(material: &SceneMaterial) -> Vec<DiffuseCandidate> {
+    channel_candidates(material, Channel::Specular)
 }
 
 /// The tool's channel loop over `candidates`, skipping those `usable` refuses (a texture that does not decode): the
@@ -842,10 +853,16 @@ pub struct MaterialSlot {
     pub normal_candidates: Vec<DiffuseCandidate>,
     /// Emissive-map candidates (`Channel::Emissive` parameters, inspected fallback, and cooked `_Emis`/`_Emi` fallbacks).
     pub emissive_candidates: Vec<DiffuseCandidate>,
+    /// Specular-map candidates (`Channel::Specular` parameters and cooked `_Spec`/`_SPC`/`_S` fallbacks; UNVERIFIED).
+    pub specular_candidates: Vec<DiffuseCandidate>,
     /// Linear RGB diffuse tint multiplier (default `[1.0, 1.0, 1.0]`; UNVERIFIED host approximation).
     pub diffuse_tint: [f32; 3],
     /// Linear RGB emissive colour / multiplier (default `[0.0, 0.0, 0.0]`; UNVERIFIED host approximation).
     pub emissive_color: [f32; 3],
+    /// Linear RGB specular colour (from `p_SpecColor_SpecPow` / `SpecularColor`, or dielectric default; UNVERIFIED).
+    pub specular_color: [f32; 3],
+    /// Blinn-Phong specular exponent clamped to `[4.0, 128.0]` (default `24.0`; UNVERIFIED).
+    pub specular_power: f32,
 }
 
 impl MaterialSlot {
@@ -858,6 +875,8 @@ impl MaterialSlot {
         let named = diffuse_candidates(material);
         let named_normal = normal_candidates(material);
         let named_emissive = emissive_candidates(material);
+        let named_specular = specular_candidates(material);
+        let has_named_spec = named_specular.iter().any(|c| !c.stub);
         let info = library.and_then(|l| l.materials.get(path));
         let mut slot = MaterialSlot {
             path: path.to_string(),
@@ -869,8 +888,15 @@ impl MaterialSlot {
             sky: None,
             normal_candidates: named_normal,
             emissive_candidates: named_emissive,
+            specular_candidates: named_specular,
             diffuse_tint: [1.0, 1.0, 1.0],
             emissive_color: [0.0, 0.0, 0.0],
+            specular_color: if has_named_spec {
+                DEFAULT_MAPPED_SPECULAR_COLOR
+            } else {
+                DEFAULT_DIELECTRIC_SPECULAR_COLOR
+            },
+            specular_power: DEFAULT_SPECULAR_POWER,
         };
         if let Some(info) = info {
             slot.blend = info.blend;
@@ -879,6 +905,8 @@ impl MaterialSlot {
             slot.sky = info.sky.clone();
             slot.diffuse_tint = info.diffuse_tint;
             slot.emissive_color = info.emissive_color;
+            slot.specular_color = info.specular_color;
+            slot.specular_power = info.specular_power;
             for nrm in &info.normal_candidates {
                 if !slot.normal_candidates.iter().any(|c| c.path == *nrm) {
                     slot.normal_candidates.push(DiffuseCandidate {
@@ -897,7 +925,19 @@ impl MaterialSlot {
                     });
                 }
             }
-            if let DiffuseSource::RegularFallback(t) = &info.diffuse {
+            for spec in &info.specular_candidates {
+                if !slot.specular_candidates.iter().any(|c| c.path == *spec) {
+                    slot.specular_candidates.push(DiffuseCandidate {
+                        path: spec.clone(),
+                        priority: 0,
+                        stub: is_stub(spec),
+                    });
+                }
+            }
+            if crate::material::is_disabled_aurora(info) {
+                slot.diffuse.clear();
+                slot.constant = None;
+            } else if let DiffuseSource::RegularFallback(t) = &info.diffuse {
                 slot.diffuse = vec![DiffuseCandidate {
                     path: t.clone(),
                     priority: 100,
