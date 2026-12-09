@@ -617,3 +617,262 @@ fn real_install_loads_phaselock_fail_clip_in_arms_layer() {
     let _end = layer.arms_mut().advance_steps(30, 1.0 / 60.0).expect("advance end");
     assert_eq!(layer.action(), ArmsAction::Idle);
 }
+
+#[test]
+fn build_native_hands_clips_prefers_additive_fire_recoil_with_full_fire_fallback() {
+    use ow_assets::animation::read_psa;
+
+    let mesh = synthetic_arms_mesh();
+    let track_bones: Vec<&str> = mesh.bones.iter().map(|b| b.name.as_str()).collect();
+
+    let fixed_str = |s: &str, len: usize| -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        let b = s.as_bytes();
+        buf[..b.len().min(len)].copy_from_slice(&b[..b.len().min(len)]);
+        buf
+    };
+    let push_chunk = |out: &mut Vec<u8>, tag: &str, ver: u32, rec_size: i32, count: i32, body: &[u8]| {
+        out.extend_from_slice(&fixed_str(tag, 20));
+        out.extend_from_slice(&ver.to_le_bytes());
+        out.extend_from_slice(&rec_size.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(body);
+    };
+    let make_psa = |seq_names: &[&str]| -> AnimSet {
+        let mut psa = Vec::new();
+        push_chunk(&mut psa, "ANIMHEAD", 20100422, 0, 0, &[]);
+        let mut bones_body = Vec::new();
+        for &bname in &track_bones {
+            bones_body.extend_from_slice(&fixed_str(bname, 64));
+            bones_body.extend_from_slice(&[0u8; 56]);
+        }
+        push_chunk(&mut psa, "BONENAMES", 0, 120, track_bones.len() as i32, &bones_body);
+
+        let frames = 2i32;
+        let nbones = track_bones.len() as i32;
+        let mut info_body = Vec::new();
+        for (i, &sname) in seq_names.iter().enumerate() {
+            info_body.extend_from_slice(&fixed_str(sname, 64));
+            info_body.extend_from_slice(&fixed_str("None", 64));
+            info_body.extend_from_slice(&nbones.to_le_bytes());
+            info_body.extend_from_slice(&0i32.to_le_bytes());
+            info_body.extend_from_slice(&0i32.to_le_bytes());
+            info_body.extend_from_slice(&(frames * nbones).to_le_bytes());
+            info_body.extend_from_slice(&0.0f32.to_le_bytes());
+            info_body.extend_from_slice(&(frames as f32).to_le_bytes());
+            info_body.extend_from_slice(&30.0f32.to_le_bytes());
+            info_body.extend_from_slice(&0i32.to_le_bytes());
+            info_body.extend_from_slice(&((i as i32) * frames).to_le_bytes());
+            info_body.extend_from_slice(&frames.to_le_bytes());
+        }
+        push_chunk(&mut psa, "ANIMINFO", 0, 168, seq_names.len() as i32, &info_body);
+
+        let total_keys = seq_names.len() * (frames as usize) * track_bones.len();
+        let mut keys_body = Vec::with_capacity(total_keys * 32);
+        for _ in 0..total_keys {
+            for f in [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0] {
+                keys_body.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        push_chunk(&mut psa, "ANIMKEYS", 0, 32, total_keys as i32, &keys_body);
+        push_chunk(&mut psa, "SCALEKEYS", 0, 16, 0, &[]);
+        read_psa(&psa).expect("valid synthetic psa")
+    };
+
+    // Shotgun set with BOTH `Fire` and `ADD_Fire_Recoil` must prefer `ADD_Fire_Recoil` (Additive).
+    let shotgun_set = make_psa(&["Idle", "Fire", "ADD_Fire_Recoil"]);
+    // Pistol set with only full `Fire` must fall back cleanly to `NativeFireClip::Full("Fire")`.
+    let pistol_full_only = make_psa(&["Idle", "Fire"]);
+
+    let clips = build_native_hands_clips(
+        &mesh,
+        &[
+            ("Anim_1st_Person.1st_Person_Shotgun".to_string(), shotgun_set),
+            ("Anim_1st_Person.1st_Person_Pistol".to_string(), pistol_full_only),
+        ],
+    );
+    match clips.fire_for(WeaponFamily::Shotgun) {
+        Some(NativeFireClip::Additive(c)) => assert_eq!(c.name, "ADD_Fire_Recoil"),
+        other => panic!("expected Additive ADD_Fire_Recoil for Shotgun, got {other:?}"),
+    }
+    match clips.fire_for(WeaponFamily::Pistol) {
+        Some(NativeFireClip::Full(c)) => assert_eq!(c.name, "Fire"),
+        other => panic!("expected Full Fire fallback for Pistol, got {other:?}"),
+    }
+}
+
+#[test]
+#[ignore = "requires local Borderlands 2 installation"]
+fn real_install_verifies_pistol_and_weapon_fire_animations_stay_bounded() {
+    use std::path::PathBuf;
+    use ow_assets::anim_seq::load_siren_hands_anim_sets;
+    use ow_assets::skeletal_lods::lod0_to_skeletal_mesh;
+    use ow_core::fmt::fmt_f;
+    use ow_core::num::atan2_f64;
+    use ow_package::package::Package;
+
+    let root = std::env::var_os("OPENWILLOW_BL2")
+        .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+    let cooked = ow_core::install::cooked_or_join(&root).expect("cooked dir");
+    let siren_upk = ow_core::install::resolve_or_join(&cooked, SIREN_STREAMING_PACKAGE).expect("siren upk");
+    let pkg = Package::load(&siren_upk).expect("load GD_Siren_Streaming_SF.upk");
+    let hands_idx = pkg
+        .find_export(SIREN_HANDS_PATH)
+        .expect("find_export")
+        .expect("Char_Siren.Hands_Siren export");
+    let native = lod0_to_skeletal_mesh(&pkg, hands_idx).expect("decode Hands_Siren");
+    let skeleton = Skeleton::new(&native.mesh).expect("skeleton");
+    let camera_bone = native.mesh.bone_index(CAMERA_BONE).expect("Camera bone");
+    let wb_idx = native.mesh.bone_index("R_Weapon_Bone").expect("R_Weapon_Bone");
+    let rh_idx = native.mesh.bone_index("R_Hand").expect("R_Hand");
+    let lh_idx = native.mesh.bone_index("L_Hand").expect("L_Hand");
+
+    let sets = load_siren_hands_anim_sets(&cooked).expect("load_siren_hands_anim_sets");
+    let clips = build_native_hands_clips(&native.mesh, &sets);
+
+    for fam in [
+        WeaponFamily::Pistol,
+        WeaponFamily::Smg,
+        WeaponFamily::AssaultRifle,
+        WeaponFamily::Shotgun,
+        WeaponFamily::SniperRifle,
+        WeaponFamily::Launcher,
+    ] {
+        match clips.fire_for(fam) {
+            Some(NativeFireClip::Additive(c)) => assert_eq!(c.name, "ADD_Fire_Recoil"),
+            other => panic!("expected Additive ADD_Fire_Recoil for {fam:?}, got {other:?}"),
+        }
+    }
+
+    let mut arms = Arms::from_native_clips(
+        native.mesh,
+        skeleton,
+        TreeDef::empty("GD_PlayerShared.Character.AnimTree_PlayerHands"),
+        ClipLibrary::new(),
+        native.normals,
+        camera_bone,
+        clips,
+    )
+    .expect("Arms::from_native_clips");
+
+    let view_rel = |p: &Pose, bidx: usize| {
+        let inv_cam = crate::anim::math::rigid_inverse(&p.model[camera_bone]);
+        p.model[bidx].then(&inv_cam)
+    };
+    let dist3 = |a: [f64; 3], b: [f64; 3]| {
+        let dx = a[0] - b[0];
+        let dy = a[1] - b[1];
+        let dz = a[2] - b[2];
+        sqrt_f64(dx * dx + dy * dy + dz * dz)
+    };
+    let yaw_deg_of = |fwd: [f64; 3]| atan2_f64(fwd[1], fwd[0]).to_degrees();
+    let pitch_deg_of = |fwd: [f64; 3]| {
+        let horiz = sqrt_f64(fwd[0] * fwd[0] + fwd[1] * fwd[1]);
+        atan2_f64(fwd[2], horiz).to_degrees()
+    };
+
+    let families = [
+        WeaponFamily::Pistol,
+        WeaponFamily::Smg,
+        WeaponFamily::AssaultRifle,
+        WeaponFamily::Shotgun,
+        WeaponFamily::SniperRifle,
+        WeaponFamily::Launcher,
+    ];
+    for fam in families {
+        arms.set_weapon_family(fam);
+        let idle = arms.advance_steps(30, 1.0 / 60.0).expect("settle idle");
+        let idle_wb = view_rel(&idle, wb_idx);
+        let idle_rh = view_rel(&idle, rh_idx);
+        let idle_lh = view_rel(&idle, lh_idx);
+        let idle_grip = dist3(idle_lh.translation, idle_rh.translation);
+        let idle_yaw = yaw_deg_of(idle_wb.rows[0]);
+        let idle_pitch = pitch_deg_of(idle_wb.rows[0]);
+
+        let active = arms.trigger_action(ArmsAction::Fire).expect("trigger Fire");
+        assert_eq!(active.action, ArmsAction::Fire);
+        assert_eq!(active.clip.as_deref(), Some("ADD_Fire_Recoil"));
+
+        let mut min_dwb_x = 0.0f64;
+        let mut max_dwb_mag = 0.0f64;
+        let mut max_drh_mag = 0.0f64;
+        let mut max_grip_err = 0.0f64;
+        let mut max_abs_yaw_delta = 0.0f64;
+        let mut max_pitch_delta = 0.0f64;
+
+        let max_ticks = if fam == WeaponFamily::Launcher { 220 } else { 60 };
+        for _ in 0..max_ticks {
+            let p = arms.advance_steps(1, 1.0 / 60.0).expect("step fire");
+            for m in &p.model {
+                assert!(m.is_finite(), "non-finite bone transform during {fam:?} Fire");
+            }
+            let wb = view_rel(&p, wb_idx);
+            let rh = view_rel(&p, rh_idx);
+            let lh = view_rel(&p, lh_idx);
+            let dwb_x = wb.translation[0] - idle_wb.translation[0];
+            let dwb_mag = dist3(wb.translation, idle_wb.translation);
+            let drh_mag = dist3(rh.translation, idle_rh.translation);
+            let grip_err = (dist3(lh.translation, rh.translation) - idle_grip).abs();
+            let yaw_delta = (yaw_deg_of(wb.rows[0]) - idle_yaw).abs();
+            let pitch_delta = pitch_deg_of(wb.rows[0]) - idle_pitch;
+
+            min_dwb_x = min_dwb_x.min(dwb_x);
+            max_dwb_mag = max_dwb_mag.max(dwb_mag);
+            max_drh_mag = max_drh_mag.max(drh_mag);
+            max_grip_err = max_grip_err.max(grip_err);
+            max_abs_yaw_delta = max_abs_yaw_delta.max(yaw_delta);
+            max_pitch_delta = max_pitch_delta.max(pitch_delta);
+        }
+
+        eprintln!(
+            "  [OK] {:?}: clip=ADD_Fire_Recoil min_dWB_x={}uu max_dWB={}uu max_dRH={}uu max_grip_err={}uu max_|dyaw|={}deg max_dpitch={}deg final={}",
+            fam,
+            fmt_f(min_dwb_x, 2),
+            fmt_f(max_dwb_mag, 2),
+            fmt_f(max_drh_mag, 2),
+            fmt_f(max_grip_err, 3),
+            fmt_f(max_abs_yaw_delta, 2),
+            fmt_f(max_pitch_delta, 2),
+            arms.action().label(),
+        );
+
+        assert_eq!(arms.action(), ArmsAction::Idle, "{fam:?} must return to Idle");
+        assert!(
+            min_dwb_x < -5.0,
+            "{fam:?} must exhibit genuine kickback recoil (-X), got min_dWB_x={min_dwb_x}"
+        );
+        assert!(
+            max_dwb_mag <= 35.0 && max_drh_mag <= 30.0,
+            "{fam:?} recoil displacement out of bounds: max_dWB={max_dwb_mag}, max_dRH={max_drh_mag}"
+        );
+        assert!(
+            max_grip_err <= 1.5,
+            "{fam:?} two-hand grip detached during Fire: max_grip_err={max_grip_err} uu"
+        );
+        assert!(
+            max_abs_yaw_delta <= 2.0,
+            "{fam:?} gun twisted sideways during Fire: max_|dyaw|={max_abs_yaw_delta} deg"
+        );
+    }
+
+    // Verify rapid re-trigger on Pistol stays smoothly bounded with zero grip detachment or idle pop.
+    arms.set_weapon_family(WeaponFamily::Pistol);
+    let idle = arms.advance_steps(30, 1.0 / 60.0).expect("settle pistol idle");
+    let idle_rh = view_rel(&idle, rh_idx);
+    let idle_lh = view_rel(&idle, lh_idx);
+    let idle_grip = dist3(idle_lh.translation, idle_rh.translation);
+    for _shot in 0..4 {
+        arms.trigger_action(ArmsAction::Fire).expect("rapid fire");
+        for _tick in 0..6 {
+            let p = arms.advance_steps(1, 1.0 / 60.0).expect("rapid step");
+            let rh = view_rel(&p, rh_idx);
+            let lh = view_rel(&p, lh_idx);
+            let grip_err = (dist3(lh.translation, rh.translation) - idle_grip).abs();
+            assert!(grip_err <= 1.5, "rapid pistol fire grip_err={grip_err}");
+        }
+    }
+    let _ = arms.advance_steps(50, 1.0 / 60.0).expect("settle after rapid fire");
+    assert_eq!(arms.action(), ArmsAction::Idle);
+}

@@ -477,3 +477,148 @@ fn arms_action_playback_is_deterministic_across_equal_runs() {
     assert_eq!(a, b);
     assert_eq!(a.last().unwrap().0, ArmsAction::Idle);
 }
+
+#[test]
+fn apply_additive_locals_uses_parent_frame_delta_for_child_and_shortest_arc() {
+    use ow_core::num::{cos_f64, sin_f64};
+
+    let mesh = synthetic_arms_mesh();
+    let skeleton = Skeleton::new(&mesh).unwrap();
+    // Base: root rotated 90 deg about Y, child rotated 90 deg about X.
+    let q_root_base = [0.0, sin_f64(std::f64::consts::FRAC_PI_4), 0.0, cos_f64(std::f64::consts::FRAC_PI_4)];
+    let q_child_base = [sin_f64(std::f64::consts::FRAC_PI_4), 0.0, 0.0, cos_f64(std::f64::consts::FRAC_PI_4)];
+    // Additive delta: +30 deg about Z, encoded with NEGATIVE w on child to verify shortest-arc hemisphere flip!
+    let half = std::f64::consts::FRAC_PI_6 * 0.5;
+    let q_delta_pos = [0.0, 0.0, sin_f64(half), cos_f64(half)];
+    let q_delta_neg = [-q_delta_pos[0], -q_delta_pos[1], -q_delta_pos[2], -q_delta_pos[3]];
+
+    let base = vec![
+        Local {
+            rotation: q_root_base,
+            translation: [1.0, 2.0, 3.0],
+        },
+        Local {
+            rotation: q_child_base,
+            translation: [10.0, 0.0, 0.0],
+        },
+    ];
+    let delta = vec![
+        Local {
+            rotation: q_delta_pos,
+            translation: [0.0, 4.0, 0.0],
+        },
+        Local {
+            rotation: q_delta_neg,
+            translation: [-6.0, 0.0, 2.0],
+        },
+    ];
+
+    // Half weight (0.5): child must compose `dw * b` (parent frame), root `b * dw`, with shortest-arc nlerp.
+    let out = apply_additive_locals(&skeleton, &base, &delta, 0.5);
+    let dw_expected = nlerp([0.0, 0.0, 0.0, 1.0], q_delta_pos, 0.5).unwrap();
+    let root_expected = quat_norm(quat_mul(q_root_base, dw_expected)).unwrap();
+    let child_expected = quat_norm(quat_mul(dw_expected, q_child_base)).unwrap();
+    let child_wrong = quat_norm(quat_mul(q_child_base, dw_expected)).unwrap();
+
+    let quat_dist = |a: [f64; 4], b: [f64; 4]| {
+        let d1 = (0..4).map(|k| (a[k] - b[k]).abs()).fold(0.0f64, f64::max);
+        let d2 = (0..4).map(|k| (a[k] + b[k]).abs()).fold(0.0f64, f64::max);
+        d1.min(d2)
+    };
+    assert!(
+        quat_dist(out[0].rotation, root_expected) < 1e-12,
+        "root rotation mismatch: got {:?}, expected {:?}",
+        out[0].rotation,
+        root_expected
+    );
+    assert!(
+        quat_dist(out[1].rotation, child_expected) < 1e-12,
+        "child rotation must compose dw * b (not b * dw): got {:?}, expected {:?}, wrong {:?}",
+        out[1].rotation,
+        child_expected,
+        child_wrong
+    );
+    assert!(
+        quat_dist(child_expected, child_wrong) > 0.1,
+        "test axes must distinguish dw * b from b * dw"
+    );
+    assert!((out[0].translation[1] - 4.0).abs() < 1e-12);
+    assert!((out[1].translation[0] - 7.0).abs() < 1e-12);
+    assert!((out[1].translation[2] - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn rapid_fire_retrigger_on_native_additive_clip_avoids_zero_step_idle_pop() {
+    use ow_assets::animation::BoundClip;
+    use ow_assets::skeletal::BoneTransform;
+
+    let mesh = synthetic_arms_mesh();
+    let skeleton = Skeleton::new(&mesh).unwrap();
+    let id = [0.0, 0.0, 0.0, 1.0];
+    let idle_clip = BoundClip::new(
+        "Idle",
+        30.0,
+        4,
+        vec![
+            Some(vec![BoneTransform::new(id, [0.0; 3]); 4]),
+            Some(vec![BoneTransform::new(id, [20.0, 0.0, 0.0]); 4]),
+        ],
+    );
+    // Additive fire clip: frame 0 is identity (like BL2 Pistol ADD_Fire_Recoil), frames 1..5 kick -8 uu on X.
+    let fire_clip = BoundClip::new(
+        "ADD_Fire_Recoil",
+        30.0,
+        6,
+        vec![
+            Some(vec![BoneTransform::new(id, [0.0; 3]); 6]),
+            Some(vec![
+                BoneTransform::new(id, [0.0, 0.0, 0.0]),
+                BoneTransform::new(id, [-8.0, 0.0, 0.0]),
+                BoneTransform::new(id, [-6.0, 0.0, 0.0]),
+                BoneTransform::new(id, [-4.0, 0.0, 0.0]),
+                BoneTransform::new(id, [-2.0, 0.0, 0.0]),
+                BoneTransform::new(id, [0.0, 0.0, 0.0]),
+            ]),
+        ],
+    );
+    let mut native = NativeHandsClips::default();
+    native.by_family.insert(
+        WeaponFamily::Pistol,
+        NativeWeaponClips {
+            idle: Some(idle_clip),
+            fire: Some(NativeFireClip::Additive(fire_clip)),
+            reload: None,
+            equip: None,
+        },
+    );
+    let mut arms = Arms::from_native_clips(
+        mesh,
+        skeleton,
+        TreeDef::empty("SynthTree"),
+        ClipLibrary::new(),
+        Vec::new(),
+        0,
+        native,
+    )
+    .unwrap();
+
+    // First shot kicks R_Hand from x=20 back toward x=12 at t=0.05s.
+    arms.trigger_action(ArmsAction::Fire).unwrap();
+    let mid = arms.advance_steps(3, 1.0 / 60.0).unwrap();
+    assert!(mid.model[1].translation[0] < 14.0, "got {}", mid.model[1].translation[0]);
+
+    // Rapid re-trigger on a 0-step render frame must NOT pop back to idle x=20.
+    arms.trigger_action(ArmsAction::Fire).unwrap();
+    let retriggered = arms.advance_steps(0, 1.0 / 60.0).unwrap();
+    assert!(
+        (retriggered.model[1].translation[0] - mid.model[1].translation[0]).abs() < 1e-6,
+        "rapid re-trigger at dt=0 must hold prior pose (got {}, expected {})",
+        retriggered.model[1].translation[0],
+        mid.model[1].translation[0]
+    );
+
+    // Advancing past the clip duration cleanly returns to Idle (x=20).
+    let after = arms.advance_steps(20, 1.0 / 60.0).unwrap();
+    assert_eq!(arms.action(), ArmsAction::Idle);
+    assert!((after.model[1].translation[0] - 20.0).abs() < 1e-6);
+}

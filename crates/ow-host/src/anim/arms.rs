@@ -435,10 +435,15 @@ fn apply_additive_locals(skeleton: &Skeleton, base: &[Local], delta: &[Local], w
         .enumerate()
         .map(|(bone, (b, d))| {
             let dw = nlerp([0.0, 0.0, 0.0, 1.0], d.rotation, w).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            // In our Hamilton BoneTransform convention (`p_parent = q p q* + t`), non-root bones store the
+            // conjugate of UE3's FQuat, so UE3's `Target = Base * Delta` becomes `dw * b` for child bones
+            // (`(B * D)* = D* * B*`) and `b * dw` for the unconjugated root bone (verified to <= 0.06 uu
+            // two-hand grip separation across all 6 weapon families' cooked `ADD_Fire_Recoil` clips;
+            // UNVERIFIED in the running game).
             let rotation = if skeleton.parents.get(bone).copied().flatten().is_some() {
-                quat_mul(b.rotation, dw)
-            } else {
                 quat_mul(dw, b.rotation)
+            } else {
+                quat_mul(b.rotation, dw)
             };
             let rotation = quat_norm(rotation).unwrap_or(b.rotation);
             let translation = [0, 1, 2].map(|k| b.translation[k] + w * d.translation[k]);
@@ -879,6 +884,15 @@ impl Arms {
                     action,
                     reason: format!("native clip {clip_name} has non-positive duration"),
                 });
+            }
+            if action == ArmsAction::Fire
+                && self.active_action == ArmsAction::Fire
+                && (self.native_transition_from.is_none() || self.native_transition_duration <= 0.03)
+                && let Some(prev) = self.native_last_locals.clone()
+            {
+                self.native_transition_from = Some(prev);
+                self.native_transition_elapsed = 0.0;
+                self.native_transition_duration = 0.025;
             }
             self.active_action = action;
             self.active_slot = Some(slot_label.to_string());
