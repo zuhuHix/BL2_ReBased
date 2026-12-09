@@ -30,8 +30,8 @@ use crate::render::{CLEAR, DEPTH_FORMAT, FRONT_FACE, Lighting, capture_order, su
 /// + `layer_weights: vec4<f32>` (16) + `layer_indices: vec4<u32>` (16) = 64 bytes.
 pub const TERRAIN_VERTEX_BYTES: usize = 64;
 
-/// Bytes of the per-frame terrain uniform buffer (`view_proj` + 6 `vec4<f32>` rows = 160 bytes).
-pub const TERRAIN_FRAME_UNIFORM_BYTES: usize = 160;
+/// Bytes of the per-frame terrain uniform buffer (`view_proj` + 7 `vec4<f32>` rows = 176 bytes).
+pub const TERRAIN_FRAME_UNIFORM_BYTES: usize = 176;
 
 /// Bytes of the per-mesh layer UV parameter uniform buffer (8 `vec4<f32>` rows = 128 bytes).
 pub const TERRAIN_LAYER_PARAMS_BYTES: usize = 128;
@@ -56,10 +56,12 @@ struct FrameUniforms {
     sun_color_fog_end: vec4<f32>,
     // xyz = sky upper hemisphere linear colour * brightness, w = fog_max_opacity
     sky_upper_fog_max: vec4<f32>,
-    // xyz = sky lower hemisphere linear colour * brightness, w = unused
+    // xyz = sky lower hemisphere linear colour * brightness, w = fog_height (world Z uu)
     sky_lower: vec4<f32>,
-    // xyz = fog linear colour, w = unused
+    // xyz = fog linear colour, w = fog_density (1/uu; >0 enables UE3 exponential height fog)
     fog_color: vec4<f32>,
+    // x = fog_height_falloff (1/uu), y = fog_inscatter_strength, z = unused, w = unused
+    fog_height_params: vec4<f32>,
 };
 
 struct LayerParams {
@@ -115,6 +117,69 @@ fn layer_uv(base_uv: vec2<f32>, slot: u32) -> vec2<f32> {
     return vec2<f32>(rx, ry) + sp.zw;
 }
 
+// Clean-room UE3 Exponential Height Fog + directional sun inscattering matching render.rs (UNVERIFIED).
+fn eval_height_fog_factor(
+    eye_z: f32,
+    frag_z: f32,
+    dist: f32,
+    fog_start: f32,
+    fog_end: f32,
+    fog_max: f32,
+    fog_height: f32,
+    fog_falloff: f32,
+    fog_density: f32,
+) -> f32 {
+    if (fog_max <= 0.0 || dist <= fog_start) {
+        return 0.0;
+    }
+    let d_eff = dist - fog_start;
+    if (fog_density <= 0.0) {
+        if (fog_end <= fog_start) {
+            return 0.0;
+        }
+        return clamp(d_eff / (fog_end - fog_start), 0.0, 1.0) * fog_max;
+    }
+    let ray_z = (frag_z - eye_z) / max(dist, 1e-4);
+    let start_z = eye_z + ray_z * fog_start;
+    let dz = frag_z - start_z;
+    let falloff = max(fog_falloff, 0.0);
+    let start_exp = clamp(falloff * (start_z - fog_height), -2.0, 20.0);
+    let start_density = fog_density * exp(-start_exp);
+    let x = clamp(falloff * dz, -20.0, 20.0);
+    var line_integral = 1.0;
+    if (abs(x) < 1e-4) {
+        line_integral = 1.0 - 0.5 * x + (x * x) / 6.0;
+    } else {
+        line_integral = (1.0 - exp(-x)) / x;
+    }
+    let optical_depth = max(start_density * d_eff * line_integral, 0.0);
+    let factor = 1.0 - exp(-min(optical_depth, 40.0));
+    return clamp(factor, 0.0, fog_max);
+}
+
+fn eval_fog_inscatter_color(
+    fog_color: vec3<f32>,
+    ray_dir: vec3<f32>,
+    sun_dir_raw: vec3<f32>,
+    sun_rgb: vec3<f32>,
+    exposure: f32,
+    inscatter_strength: f32,
+) -> vec3<f32> {
+    if (inscatter_strength <= 0.0) {
+        return fog_color;
+    }
+    let sun_len = length(sun_dir_raw);
+    if (sun_len <= 1e-6) {
+        return fog_color;
+    }
+    let sun_dir = sun_dir_raw / sun_len;
+    let cos_angle = max(dot(ray_dir, sun_dir), 0.0);
+    let scatter = pow(cos_angle, 6.0) * clamp(inscatter_strength, 0.0, 1.0);
+    let sun_lit = clamp(sun_rgb * exposure * vec3<f32>(1.15, 0.98, 0.78), vec3<f32>(0.0), vec3<f32>(1.2));
+    let inscatter_target = max(fog_color, sun_lit);
+    return mix(fog_color, inscatter_target, scatter);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Sample all four layer textures in uniform control flow for valid derivatives.
@@ -146,22 +211,87 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (n_len > 1e-6) {
         unit_n = n / n_len;
     }
+    let view_raw = frame.camera_pos_exposure.xyz - in.world_pos;
+    let view_len = length(view_raw);
+    var view_dir = vec3<f32>(0.0, 0.0, 1.0);
+    if (view_len > 1e-6) {
+        view_dir = view_raw / view_len;
+    }
+    let ndotv = clamp(dot(unit_n, view_dir), 0.0, 1.0);
+    let one_minus_nv = 1.0 - ndotv;
+    let one_minus_nv2 = one_minus_nv * one_minus_nv;
+    let fresnel_schlick = 0.04 + 0.96 * (one_minus_nv2 * one_minus_nv2 * one_minus_nv);
+
     let sun_len = length(frame.sun_dir_fog_start.xyz);
     var sun_term = vec3<f32>(0.0);
+    var spec_term = vec3<f32>(0.0);
+    var sun_rim_weight = 0.0;
     if (sun_len > 1e-6) {
         let sun_dir = frame.sun_dir_fog_start.xyz / sun_len;
-        sun_term = frame.sun_color_fog_end.rgb * max(dot(unit_n, sun_dir), 0.0);
+        let sun_ndotl = max(dot(unit_n, sun_dir), 0.0);
+        sun_term = frame.sun_color_fog_end.rgb * sun_ndotl;
+        sun_rim_weight = clamp(dot(unit_n, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
+        // Subtle matte dielectric Blinn-Phong specular on snow/rock terrain matching render.rs (UNVERIFIED).
+        if (sun_ndotl > 0.0) {
+            let half_raw = sun_dir + view_dir;
+            let half_len = length(half_raw);
+            if (half_len > 1e-6) {
+                let half_vec = half_raw / half_len;
+                let ndoth = max(dot(unit_n, half_vec), 0.0);
+                let spec_lobe = pow(ndoth, 16.0);
+                let spec_norm = (16.0 + 8.0) / 25.1327412;
+                spec_term = frame.sun_color_fog_end.rgb * (0.10 * spec_lobe * spec_norm * fresnel_schlick);
+            }
+        }
     }
     let sky_term = mix(frame.sky_lower.rgb, frame.sky_upper_fog_max.rgb, unit_n.z * 0.5 + 0.5);
-    var lit = albedo * (sky_term + sun_term) * frame.camera_pos_exposure.w;
+    let exposure = frame.camera_pos_exposure.w;
+    // Subtle BL2 comic rim matching render.rs, luminance-gated so dark areas stay natural (UNVERIFIED).
+    let rim_pow = one_minus_nv2 * one_minus_nv;
+    let up_weight = clamp(unit_n.z * 0.5 + 0.5, 0.0, 1.0);
+    let lit_luma = max(dot(sky_term + sun_term, vec3<f32>(0.299, 0.587, 0.114)), 0.0);
+    let ambient_gate = clamp(lit_luma * 2.0, 0.0, 1.0);
+    let rim_term = (frame.sky_upper_fog_max.rgb * (up_weight * 0.45)
+        + frame.sun_color_fog_end.rgb * (sun_rim_weight * 0.55))
+        * (rim_pow * 0.14 * ambient_gate * exposure);
+    var lit = albedo * (sky_term + sun_term) * exposure + spec_term * exposure + rim_term;
 
     let fog_start = frame.sun_dir_fog_start.w;
     let fog_end = frame.sun_color_fog_end.w;
     let fog_max = clamp(frame.sky_upper_fog_max.w, 0.0, 1.0);
-    if (fog_max > 0.0 && fog_end > fog_start) {
-        let dist = length(in.world_pos - frame.camera_pos_exposure.xyz);
-        let fog_factor = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0) * fog_max;
-        lit = mix(lit, frame.fog_color.rgb, fog_factor);
+    let fog_height = frame.sky_lower.w;
+    let fog_density = frame.fog_color.w;
+    let fog_falloff = frame.fog_height_params.x;
+    let fog_inscatter = frame.fog_height_params.y;
+    if (fog_max > 0.0) {
+        let to_frag = in.world_pos - frame.camera_pos_exposure.xyz;
+        let dist = length(to_frag);
+        let fog_factor = eval_height_fog_factor(
+            frame.camera_pos_exposure.z,
+            in.world_pos.z,
+            dist,
+            fog_start,
+            fog_end,
+            fog_max,
+            fog_height,
+            fog_falloff,
+            fog_density,
+        );
+        if (fog_factor > 0.0) {
+            var ray_dir = vec3<f32>(1.0, 0.0, 0.0);
+            if (dist > 1e-4) {
+                ray_dir = to_frag / dist;
+            }
+            let fog_rgb = eval_fog_inscatter_color(
+                frame.fog_color.rgb,
+                ray_dir,
+                frame.sun_dir_fog_start.xyz,
+                frame.sun_color_fog_end.rgb,
+                exposure,
+                fog_inscatter,
+            );
+            lit = mix(lit, fog_rgb, fog_factor);
+        }
     }
     return vec4<f32>(lit, 1.0);
 }
@@ -249,6 +379,14 @@ pub struct TerrainLightingUniform {
     pub fog_end: f32,
     /// Maximum fog blend factor in `0.0..=1.0`.
     pub fog_max_opacity: f32,
+    /// Reference height-fog plane world Z in UE3 uu.
+    pub fog_height: f32,
+    /// Exponential height-fog vertical falloff rate in `1/uu`.
+    pub fog_height_falloff: f32,
+    /// Exponential fog density in `1/uu` (`0.0` selects linear `fog_start..fog_end`).
+    pub fog_density: f32,
+    /// Warm directional sun inscattering weight in `0.0..=1.0`.
+    pub fog_inscatter_strength: f32,
 }
 
 impl TerrainLightingUniform {
@@ -264,6 +402,10 @@ impl TerrainLightingUniform {
             fog_start: 0.0,
             fog_end: 0.0,
             fog_max_opacity: 0.0,
+            fog_height: crate::render::DEFAULT_FOG_HEIGHT,
+            fog_height_falloff: 0.0,
+            fog_density: 0.0,
+            fog_inscatter_strength: 0.0,
         }
     }
 
@@ -284,6 +426,21 @@ impl TerrainLightingUniform {
         self.fog_start = fog_start;
         self.fog_end = fog_end;
         self.fog_max_opacity = fog_max_opacity;
+        self
+    }
+
+    /// Configures UE3 Exponential Height Fog + directional sun inscattering parameters matching `render.rs`.
+    pub fn with_height_fog(
+        mut self,
+        fog_height: f32,
+        fog_height_falloff: f32,
+        fog_density: f32,
+        fog_inscatter_strength: f32,
+    ) -> Self {
+        self.fog_height = fog_height;
+        self.fog_height_falloff = fog_height_falloff;
+        self.fog_density = fog_density;
+        self.fog_inscatter_strength = fog_inscatter_strength;
         self
     }
 }
@@ -370,6 +527,10 @@ pub fn pack_frame_uniforms(
         || !lighting.fog_start.is_finite()
         || !lighting.fog_end.is_finite()
         || !lighting.fog_max_opacity.is_finite()
+        || !lighting.fog_height.is_finite()
+        || !lighting.fog_height_falloff.is_finite()
+        || !lighting.fog_density.is_finite()
+        || !lighting.fog_inscatter_strength.is_finite()
     {
         return Err(TerrainDrawError::NonFiniteData("frame uniform"));
     }
@@ -407,11 +568,16 @@ pub fn pack_frame_uniforms(
     for &v in &lighting.sky_lower {
         push(v);
     }
-    push(0.0);
+    push(lighting.fog_height);
 
     for &v in &lighting.fog_color {
         push(v);
     }
+    push(lighting.fog_density.max(0.0));
+
+    push(lighting.fog_height_falloff.max(0.0));
+    push(lighting.fog_inscatter_strength.clamp(0.0, 1.0));
+    push(0.0);
     push(0.0);
 
     debug_assert_eq!(pos, TERRAIN_FRAME_UNIFORM_BYTES);

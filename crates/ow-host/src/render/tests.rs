@@ -135,8 +135,11 @@ fn slot(diffuse: Vec<DiffuseCandidate>) -> MaterialSlot {
         sky: None,
         normal_candidates: Vec::new(),
         emissive_candidates: Vec::new(),
+        specular_candidates: Vec::new(),
         diffuse_tint: [1.0, 1.0, 1.0],
         emissive_color: [0.0, 0.0, 0.0],
+        specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
+        specular_power: crate::material::DEFAULT_SPECULAR_POWER,
     }
 }
 
@@ -895,23 +898,104 @@ fn material_bytes_applies_diffuse_tint_without_double_tinting_constant() {
     };
     let mut textured = slot_of("Tex.0");
     textured.diffuse_tint = [0.25, 0.5, 0.75];
-    let tb = material_bytes(Some(&textured), Pass::Opaque, 1.0, [0.1, 0.2, 0.3]);
+    let tb = material_bytes(Some(&textured), Pass::Opaque, 1.0, [0.1, 0.2, 0.3], false);
     assert_eq!(tb.len(), MATERIAL_BYTES as usize);
     assert_eq!([read_f32(&tb, 0), read_f32(&tb, 1), read_f32(&tb, 2)], [0.25, 0.5, 0.75]);
     assert_eq!(read_f32(&tb, 14), 1.0);
+    assert_eq!(read_f32(&tb, 15), DEFAULT_RIM_STRENGTH);
     assert_eq!([read_f32(&tb, 16), read_f32(&tb, 17), read_f32(&tb, 18)], [0.1, 0.2, 0.3]);
+    assert_eq!(read_f32(&tb, 19), 0.0);
+    assert_eq!(
+        [read_f32(&tb, 20), read_f32(&tb, 21), read_f32(&tb, 22), read_f32(&tb, 23)],
+        [0.12, 0.12, 0.12, 24.0]
+    );
 
     // Constant slot uses constant colour directly without multiplying diffuse_tint twice.
     let mut constant = slot(Vec::new());
     constant.constant = Some([0.4, 0.6, 0.8]);
     constant.diffuse_tint = [0.4, 0.6, 0.8];
-    let cb = material_bytes(Some(&constant), Pass::Opaque, 0.0, [0.0; 3]);
+    let cb = material_bytes(Some(&constant), Pass::Opaque, 0.0, [0.0; 3], true);
     assert_eq!([read_f32(&cb, 0), read_f32(&cb, 1), read_f32(&cb, 2)], [0.4, 0.6, 0.8]);
+    assert_eq!(read_f32(&cb, 19), 1.0);
 
-    // Sky pass forces normal strength and emissive to zero.
-    let sb = material_bytes(Some(&textured), Pass::Sky, 1.0, [2.0, 2.0, 2.0]);
+    // Sky pass forces normal strength, rim strength, emissive, and specular to zero.
+    let sb = material_bytes(Some(&textured), Pass::Sky, 1.0, [2.0, 2.0, 2.0], true);
     assert_eq!(read_f32(&sb, 14), 0.0);
+    assert_eq!(read_f32(&sb, 15), 0.0);
     assert_eq!([read_f32(&sb, 16), read_f32(&sb, 17), read_f32(&sb, 18)], [0.0, 0.0, 0.0]);
+    assert_eq!(read_f32(&sb, 19), 0.0);
+    assert_eq!([read_f32(&sb, 20), read_f32(&sb, 21), read_f32(&sb, 22)], [0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn height_fog_math_handles_horizontal_upward_downward_and_non_finite_rays() {
+    let fog = FogParams::height_fog([0.3, 0.5, 0.7], 1_000.0, 0.000_2, 2_000.0, 0.000_4, 0.75, 0.45);
+    // Closer than StartDistance -> zero fog.
+    assert_eq!(fog.eval_height_fog_factor(2_000.0, 2_000.0, 500.0), 0.0);
+    assert_eq!(fog.eval_height_fog_factor(2_000.0, 2_000.0, 1_000.0), 0.0);
+
+    // Horizontal ray (dz == 0) must stay finite and match 1 - exp(-density * d_eff) at reference height.
+    let horiz = fog.eval_height_fog_factor(2_000.0, 2_000.0, 6_000.0);
+    let expected_horiz = (1.0 - ow_core::num::exp_f64(-0.000_2 * 5_000.0)) as f32;
+    assert!(horiz.is_finite() && (horiz - expected_horiz).abs() < 1e-4, "horiz={horiz} expected={expected_horiz}");
+
+    // Upward ray (higher Z, thinner air) has strictly less fog than horizontal; downward ray has strictly more.
+    let upward = fog.eval_height_fog_factor(2_000.0, 6_000.0, 6_000.0);
+    let downward = fog.eval_height_fog_factor(2_000.0, -1_000.0, 6_000.0);
+    assert!(upward > 0.0 && upward < horiz, "upward={upward} horiz={horiz}");
+    assert!(downward > horiz && downward <= fog.max_opacity, "downward={downward} horiz={horiz}");
+
+    // Extreme distance clamps cleanly to max_opacity.
+    let far = fog.eval_height_fog_factor(2_000.0, 2_000.0, 500_000.0);
+    assert!((far - fog.max_opacity).abs() < 1e-5, "far={far}");
+
+    // Non-finite inputs must never produce NaN or Inf.
+    assert_eq!(fog.eval_height_fog_factor(f32::NAN, 0.0, 5_000.0), 0.0);
+    assert_eq!(fog.eval_height_fog_factor(0.0, f32::INFINITY, 5_000.0), 0.0);
+    assert_eq!(fog.eval_height_fog_factor(0.0, 0.0, f32::NEG_INFINITY), 0.0);
+
+    // FogParams::from_scene propagates height fog fields to Terrain and BSP uniforms.
+    let mut lights = crate::lighting::SceneLights::default();
+    lights.sun = Some(crate::lighting::Sun {
+        path: "Sun".into(),
+        level: "L".into(),
+        rotation: Rotator::new(-8192, 0, 0),
+        color: [1.0, 0.95, 0.85],
+        brightness: 4.0,
+        tags_at: 0,
+        light_guid: None,
+    });
+    let scene_lighting = Lighting::from_scene(&lights);
+    assert!(scene_lighting.fog.density > 0.0);
+    assert!(scene_lighting.fog.inscatter_strength > 0.0);
+    let t = scene_lighting.to_terrain_uniform();
+    assert_eq!(t.fog_density, scene_lighting.fog.density);
+    assert_eq!(t.fog_height, scene_lighting.fog.height);
+    assert_eq!(t.fog_height_falloff, scene_lighting.fog.height_falloff);
+    assert_eq!(t.fog_inscatter_strength, scene_lighting.fog.inscatter_strength);
+    let b = scene_lighting.to_bsp_uniform();
+    assert_eq!(b.fog.exp_density, scene_lighting.fog.density);
+    assert_eq!(b.fog.height, scene_lighting.fog.height);
+    assert_eq!(b.fog.height_falloff, scene_lighting.fog.height_falloff);
+    assert_eq!(b.fog.inscatter_strength, scene_lighting.fog.inscatter_strength);
+
+    // Finite HeightFog.height from the level takes precedence over DEFAULT_FOG_HEIGHT; non-finite falls back.
+    lights.height_fog = Some(crate::lighting::HeightFog {
+        path: "HeightFog_0".into(),
+        level: "L".into(),
+        height: 4_321.25,
+        color: [0.4, 0.6, 0.9],
+        brightness: 0.5,
+        density: 7e-6,
+        start_distance: 5_000.0,
+        extinction_distance: 10_000_000.0,
+    });
+    let from_hf = FogParams::from_scene(&lights, 1.0);
+    assert_eq!(from_hf.height, 4_321.25);
+
+    lights.height_fog.as_mut().unwrap().height = f32::NAN;
+    let from_nan_hf = FogParams::from_scene(&lights, 1.0);
+    assert_eq!(from_nan_hf.height, DEFAULT_FOG_HEIGHT);
 }
 
 /// A 2-triangle quad in the local YZ plane facing -X with non-degenerate UVs so screen-space cotangent frames
@@ -1993,5 +2077,178 @@ fn sanctuary_spawn_frustum_culling_and_state_dedup_report() {
     assert_eq!(visible_batches + culled_batches, total_batches);
     assert_eq!(visible_blended + culled_blended, total_blended);
     assert!(culled_batches > 0, "expected frustum culling to cull off-screen Sanctuary batches");
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn specular_rim_and_height_fog_render_without_validation_errors() {
+    use crate::draw::{InstanceLight, LightMode, LightingSlot, ShadowMode};
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let camera = FlyCamera::at([0.0; 3], Rotator::default());
+    let vp = camera.view_projection(48, 48).unwrap();
+    let sample_px = |rgba: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let off = (y * 48 + x) * 4;
+        [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+    };
+
+    // BGRA: 0 = dark grey diffuse, 1 = white specular map, 2 = black shadow, 3 = white lit shadow, 4 = red sky strip.
+    let colours: [[u8; 4]; 5] = [
+        [30, 30, 30, 255],
+        [255, 255, 255, 255],
+        [0, 0, 0, 255],
+        [255, 255, 255, 255],
+        [0, 0, 255, 255],
+    ];
+    let make_src = || {
+        move |path: &str| -> Result<TextureAsset, String> {
+            let idx: usize = path
+                .trim_start_matches("Tex.")
+                .parse()
+                .map_err(|_| "unknown tex".to_string())?;
+            solid_texture(colours[idx])
+        }
+    };
+
+    // 1. Blinn-Phong specular highlight on a dark specular-mapped quad lit straight-on by sun (N = V = L = -X):
+    //    lit specular-mapped pixel must be noticeably brighter than the same quad in shadow (visible = 0) and
+    //    brighter than a matte quad with specular_color = [0, 0, 0].
+    let sunny = Lighting {
+        sun_direction: [-1.0, 0.0, 0.0],
+        sun: [1.0, 1.0, 1.0],
+        sky_upper: [0.05, 0.05, 0.05],
+        sky_lower: [0.05, 0.05, 0.05],
+        exposure: 1.0,
+        fog: FogParams::disabled(),
+    };
+    let render_spec = |with_spec: bool, shadow_tex: usize| -> ([u8; 4], usize) {
+        let (mut p, _) = plan(uv_quad(-80.0, 80.0, -80.0, 80.0, false), [1.0; 3], true);
+        let mut s = slot_of("Tex.0");
+        if with_spec {
+            s.specular_candidates = vec![DiffuseCandidate {
+                path: "Tex.1".into(),
+                priority: 100,
+                stub: false,
+            }];
+            s.specular_color = [1.0, 1.0, 1.0];
+            s.specular_power = 32.0;
+        } else {
+            s.specular_color = [0.0, 0.0, 0.0];
+        }
+        p.slots = vec![s];
+        p.lightings = vec![LightingSlot {
+            textures: [None, None],
+            shadow: Some(format!("Tex.{shadow_tex}")),
+            samples: None,
+        }];
+        p.batches[0].key.material = Some(0);
+        p.batches[0].key.lighting = Some(0);
+        p.batches[0].instances[0].light = InstanceLight {
+            mode: LightMode::None,
+            shadow: ShadowMode::Factor,
+            shadow_rect: [1.0, 1.0, 0.0, 0.0],
+            ..Default::default()
+        };
+        let mut src = make_src();
+        let mut r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &p,
+            sunny,
+            &mut src,
+        )
+        .unwrap();
+        r.set_ink_outlines(false);
+        let rgba = r.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap();
+        (sample_px(&rgba, 24, 24), r.upload.specular_maps)
+    };
+    let (lit_spec_px, spec_count) = render_spec(true, 3);
+    let (lit_matte_px, matte_count) = render_spec(false, 3);
+    let (shadow_spec_px, _) = render_spec(true, 2);
+    assert_eq!(spec_count, 1);
+    assert_eq!(matte_count, 0);
+    assert!(
+        lit_spec_px[0] > lit_matte_px[0].saturating_add(40),
+        "specular highlight should brighten lit surface: spec={lit_spec_px:?}, matte={lit_matte_px:?}"
+    );
+    assert!(
+        shadow_spec_px[0] + 40 < lit_spec_px[0],
+        "shadowed surface must not receive fake sun specular: shadow={shadow_spec_px:?}, lit={lit_spec_px:?}"
+    );
+
+    // 2. UE3 Exponential Height Fog: low-Z fragment receives stronger blue height fog than high-Z fragment at the
+    //    same distance, while Pass::Sky bypasses height fog completely.
+    let height_fog = FogParams::height_fog([0.1, 0.4, 0.9], 50.0, 0.008, 0.0, 0.015, 0.95, 0.35);
+    let foggy = Lighting {
+        sun_direction: [0.0, 0.0, 1.0],
+        sun: [0.0; 3],
+        sky_upper: [0.0; 3],
+        sky_lower: [0.0; 3],
+        exposure: 1.0,
+        fog: height_fog,
+    };
+    let render_at_z = |z: f32| -> [u8; 4] {
+        let mut mesh = uv_quad(-80.0, 80.0, -80.0, 80.0, false);
+        for v in &mut mesh.vertices {
+            v.position[2] += z;
+        }
+        let (mut p, _) = plan(mesh, [1.0; 3], true);
+        p.slots = vec![slot_of("Tex.2")];
+        p.batches[0].key.material = Some(0);
+        let mut src = make_src();
+        let mut r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &p,
+            foggy,
+            &mut src,
+        )
+        .unwrap();
+        r.set_ink_outlines(false);
+        let cam = FlyCamera::at([0.0, 0.0, z], Rotator::default());
+        let cam_vp = cam.view_projection(48, 48).unwrap();
+        let rgba = r.capture(&device, &queue, (48, 48), &cam_vp, [0.0, 0.0, z]).unwrap();
+        sample_px(&rgba, 24, 24)
+    };
+    let low_px = render_at_z(-100.0);
+    let high_px = render_at_z(400.0);
+    assert!(
+        low_px[2] > high_px[2].saturating_add(40),
+        "low-altitude fragment must have denser height fog than high-altitude fragment: low={low_px:?}, high={high_px:?}"
+    );
+
+    // Sky pass still bypasses exponential height fog completely.
+    {
+        let (mut p, _) = plan(uv_quad(-80.0, 80.0, -80.0, 80.0, false), [1.0; 3], true);
+        let mut sky_slot = unlit(4, Blend::Opaque);
+        sky_slot.sky = Some(SkyInputs {
+            strip: "Tex.4".into(),
+            clouds: "Tex.2".into(),
+            time_of_day: 0.0,
+            sky_brightness: 1.0,
+            cloud_brightness: 1.0,
+            cloud_cap_opacity: 1.0,
+        });
+        p.slots = vec![sky_slot];
+        p.batches[0].key.material = Some(0);
+        let mut src = make_src();
+        let mut r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &p,
+            foggy,
+            &mut src,
+        )
+        .unwrap();
+        r.set_ink_outlines(false);
+        let rgba = r.capture(&device, &queue, (48, 48), &vp, [0.0; 3]).unwrap();
+        assert_eq!(sample_px(&rgba, 24, 24), [255, 0, 0, 255]);
+    }
+
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }

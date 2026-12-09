@@ -91,7 +91,10 @@ use crate::lighting::{
     DynamicLight, DynamicLightKind, MAX_DYNAMIC_LIGHTS, PostProcessSettings, SceneLights,
     select_dynamic_lights,
 };
-use crate::material::{Blend, BspMaterialPaths, SKY_HORIZON_ROW};
+use crate::material::{
+    Blend, BspMaterialPaths, DEFAULT_DIELECTRIC_SPECULAR_COLOR, DEFAULT_SPECULAR_POWER,
+    MAX_SPECULAR_POWER, MIN_SPECULAR_POWER, SKY_HORIZON_ROW,
+};
 pub use crate::postprocess::{DEFAULT_WORLD_INK_STRENGTH, SCENE_HDR_FORMAT};
 use crate::postprocess::PostProcessPass;
 use crate::terrain_draw::{TerrainCameraUniform, TerrainLightingUniform, TerrainRenderer};
@@ -131,23 +134,32 @@ const GLOBALS_BYTES: u64 = 176;
 pub const GPU_LIGHT_BYTES: usize = 64;
 /// Bytes of the bounded GPU dynamic light uniform buffer: 16-byte header + `MAX_DYNAMIC_LIGHTS` entries.
 pub const LIGHTS_BUFFER_BYTES: u64 = (16 + MAX_DYNAMIC_LIGHTS * GPU_LIGHT_BYTES) as u64;
+/// Default Sanctuary `HeightFogComponent.Height` fallback (world Z in UE3 uu) when `HeightFog` is absent or its
+/// `height` is non-finite (`Sanctuary_Light:HeightFog_0.HeightFogComponent_0.Height = 8014.5215`; UNVERIFIED).
+pub const DEFAULT_FOG_HEIGHT: f32 = 8_014.5;
+/// Default exponential height-fog vertical falloff rate in `1/uu` (scale height ~6,667 uu; UNVERIFIED).
+pub const DEFAULT_FOG_HEIGHT_FALLOFF: f32 = 0.000_15;
+/// Default warm directional sun inscattering weight in height fog (`0.0..=1.0`; UNVERIFIED).
+pub const DEFAULT_FOG_INSCATTER_STRENGTH: f32 = 0.45;
+/// Default Borderlands 2 comic rim-lighting strength on lit non-sky geometry (UNVERIFIED host approximation).
+pub const DEFAULT_RIM_STRENGTH: f32 = 0.22;
 
 const SHADER: &str = r#"
 struct Globals {
     view_proj: mat4x4<f32>,
     // xyz = direction toward sun (Z-up), w = fog_start (uu)
     sun_dir: vec4<f32>,
-    // xyz = sun linear colour * brightness, w = fog_end (uu)
+    // xyz = sun linear colour * brightness, w = fog_end (uu; legacy linear fallback when fog_density == 0)
     sun: vec4<f32>,
     // xyz = sky upper hemisphere linear colour * brightness, w = fog_max_opacity (0..1)
     sky_upper: vec4<f32>,
-    // xyz = sky lower hemisphere linear colour * brightness, w = unused
+    // xyz = sky lower hemisphere linear colour * brightness, w = fog_height (world Z uu)
     sky_lower: vec4<f32>,
-    // x = exposure, y/z/w = unused
+    // x = exposure, y = fog_density (1/uu; >0 enables UE3 exponential height fog), z = fog_height_falloff (1/uu), w = fog_inscatter_strength
     params: vec4<f32>,
     // xyz = camera world eye position (uu), w = unused
     camera_pos: vec4<f32>,
-    // xyz = linear distance-fog colour, w = unused
+    // xyz = linear height-fog colour, w = unused
     fog_color: vec4<f32>,
 };
 
@@ -173,12 +185,14 @@ struct Material {
     color: vec4<f32>,
     // x clip, y unlit, z masked, w alpha mode (0 opaque, 1 translucent, 2 additive, 3 modulate)
     params: vec4<f32>,
-    // x strip column, y sky brightness, z cloud brightness, w cloud cap opacity
+    // x strip column, y sky brightness, z cloud brightness, w calibrated cloud cap opacity
     sky: vec4<f32>,
-    // x sky, y the strip row the clouds take their colour from, z normal map strength (0 disables), w unused
+    // x sky, y the strip row the clouds take their colour from, z normal map strength (0 disables), w rim_strength
     flags: vec4<f32>,
-    // xyz = linear emissive colour / multiplier, w = unused
+    // xyz = linear emissive colour / multiplier, w = has_specular_map (0.0 or 1.0)
     emissive: vec4<f32>,
+    // xyz = linear specular colour, w = specular_power (clamped 4..128)
+    specular: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -191,6 +205,7 @@ struct Material {
 @group(1) @binding(4) var strip_sampler: sampler;
 @group(1) @binding(5) var normal_map: texture_2d<f32>;
 @group(1) @binding(6) var emissive_map: texture_2d<f32>;
+@group(1) @binding(7) var specular_map: texture_2d<f32>;
 @group(2) @binding(0) var light_map_0: texture_2d<f32>;
 @group(2) @binding(1) var light_map_1: texture_2d<f32>;
 @group(2) @binding(2) var shadow_map: texture_2d<f32>;
@@ -285,6 +300,70 @@ fn perturb_normal(
     return perturbed / p_len;
 }
 
+// Clean-room UE3 Exponential Height Fog + directional sun inscattering (UNVERIFIED host approximation).
+// Falls back to linear start..end fog when fog_density <= 0.0 for legacy linear-fog callers.
+fn eval_height_fog_factor(
+    eye_z: f32,
+    frag_z: f32,
+    dist: f32,
+    fog_start: f32,
+    fog_end: f32,
+    fog_max: f32,
+    fog_height: f32,
+    fog_falloff: f32,
+    fog_density: f32,
+) -> f32 {
+    if (fog_max <= 0.0 || dist <= fog_start) {
+        return 0.0;
+    }
+    let d_eff = dist - fog_start;
+    if (fog_density <= 0.0) {
+        if (fog_end <= fog_start) {
+            return 0.0;
+        }
+        return clamp(d_eff / (fog_end - fog_start), 0.0, 1.0) * fog_max;
+    }
+    let ray_z = (frag_z - eye_z) / max(dist, 1e-4);
+    let start_z = eye_z + ray_z * fog_start;
+    let dz = frag_z - start_z;
+    let falloff = max(fog_falloff, 0.0);
+    let start_exp = clamp(falloff * (start_z - fog_height), -2.0, 20.0);
+    let start_density = fog_density * exp(-start_exp);
+    let x = clamp(falloff * dz, -20.0, 20.0);
+    var line_integral = 1.0;
+    if (abs(x) < 1e-4) {
+        line_integral = 1.0 - 0.5 * x + (x * x) / 6.0;
+    } else {
+        line_integral = (1.0 - exp(-x)) / x;
+    }
+    let optical_depth = max(start_density * d_eff * line_integral, 0.0);
+    let factor = 1.0 - exp(-min(optical_depth, 40.0));
+    return clamp(factor, 0.0, fog_max);
+}
+
+fn eval_fog_inscatter_color(
+    fog_color: vec3<f32>,
+    ray_dir: vec3<f32>,
+    sun_dir_raw: vec3<f32>,
+    sun_rgb: vec3<f32>,
+    exposure: f32,
+    inscatter_strength: f32,
+) -> vec3<f32> {
+    if (inscatter_strength <= 0.0) {
+        return fog_color;
+    }
+    let sun_len = length(sun_dir_raw);
+    if (sun_len <= 1e-6) {
+        return fog_color;
+    }
+    let sun_dir = sun_dir_raw / sun_len;
+    let cos_angle = max(dot(ray_dir, sun_dir), 0.0);
+    let scatter = pow(cos_angle, 6.0) * clamp(inscatter_strength, 0.0, 1.0);
+    let sun_lit = clamp(sun_rgb * exposure * vec3<f32>(1.15, 0.98, 0.78), vec3<f32>(0.0), vec3<f32>(1.2));
+    let inscatter_target = max(fog_color, sun_lit);
+    return mix(fog_color, inscatter_target, scatter);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Every texture sample and screen-space derivative first, in uniform control flow.
@@ -294,6 +373,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let cloud = textureSample(data, colour_sampler, in.uv).r;
     let normal_texel = textureSample(normal_map, colour_sampler, in.uv).xyz;
     let emissive_texel = textureSample(emissive_map, colour_sampler, in.uv).rgb;
+    let specular_texel = textureSample(specular_map, colour_sampler, in.uv).rgb;
     let coefficient_0 = textureSample(light_map_0, light_sampler, in.light_uv * in.l0.xy + in.l0.zw).rgb;
     let coefficient_1 = textureSample(light_map_1, light_sampler, in.light_uv * in.l0.xy + in.l0.zw).rgb;
     let shadow_texel = textureSample(shadow_map, light_sampler, in.light_uv * in.l1.xy + in.l1.zw).r;
@@ -303,7 +383,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let duv2 = dpdy(in.uv);
 
     if (material.flags.x > 0.5) {
-        // The sky record's formula (NATIVE_SKY_APPROXIMATION.md): bypassed by world lighting and distance fog.
+        // The sky record's formula (NATIVE_SKY_APPROXIMATION.md): bypassed by world lighting and height fog.
         let sky = strip_sky.rgb * material.sky.y;
         let cloud_colour = strip_cloud.rgb * material.sky.y * material.sky.z;
         let coverage = clamp(cloud * material.sky.w, 0.0, 1.0);
@@ -314,6 +394,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         discard;
     }
     var light = vec3<f32>(1.0, 1.0, 1.0);
+    var spec_out = vec3<f32>(0.0, 0.0, 0.0);
+    var rim_out = vec3<f32>(0.0, 0.0, 0.0);
     if (material.params.y < 0.5) {
         var n = in.normal;
         if (!front) {
@@ -328,11 +410,21 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         if (material.flags.z > 0.0) {
             shaded_n = perturb_normal(unit, dp1, dp2, duv1, duv2, normal_texel, material.flags.z);
         }
-        var sun = vec3<f32>(0.0, 0.0, 0.0);
-        let sun_len = length(globals.sun_dir.xyz);
-        if (sun_len > 1e-6) {
-            sun = globals.sun.rgb * max(dot(shaded_n, globals.sun_dir.xyz / sun_len), 0.0);
+        let view_raw = globals.camera_pos.xyz - in.world_pos;
+        let view_len = length(view_raw);
+        var view_dir = vec3<f32>(0.0, 0.0, 1.0);
+        if (view_len > 1e-6) {
+            view_dir = view_raw / view_len;
         }
+        let ndotv = clamp(dot(shaded_n, view_dir), 0.0, 1.0);
+        let one_minus_nv = 1.0 - ndotv;
+        let one_minus_nv2 = one_minus_nv * one_minus_nv;
+        let fresnel_schlick = 0.04 + 0.96 * (one_minus_nv2 * one_minus_nv2 * one_minus_nv);
+        let spec_albedo = max(specular_texel * material.specular.rgb, vec3<f32>(0.0));
+        let spec_power = clamp(material.specular.w, 4.0, 128.0);
+        let spec_norm = (spec_power + 8.0) / 25.1327412;
+        let fresnel_factor = mix(fresnel_schlick, 0.25 + 0.75 * fresnel_schlick, material.emissive.w);
+
         var indirect = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, shaded_n.z * 0.5 + 0.5);
         if (in.l2.w > 1.5) {
             indirect = coefficient_0 * in.l2.xyz + coefficient_1 * in.l3.xyz;
@@ -345,8 +437,31 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         } else if (in.l3.w > 0.5) {
             visible = shadow_texel;
         }
-        // Dynamic point and spot lights (clean-room smooth distance & spot cone attenuation; UNVERIFIED).
+
+        var sun = vec3<f32>(0.0, 0.0, 0.0);
+        var sun_spec = vec3<f32>(0.0, 0.0, 0.0);
+        var sun_rim_weight = 0.0;
+        let sun_len = length(globals.sun_dir.xyz);
+        if (sun_len > 1e-6) {
+            let sun_dir = globals.sun_dir.xyz / sun_len;
+            let sun_ndotl = max(dot(shaded_n, sun_dir), 0.0);
+            sun = globals.sun.rgb * sun_ndotl;
+            sun_rim_weight = clamp(dot(shaded_n, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
+            // Blinn-Phong sun specular gated by sun visibility so shadowed areas never get fake sun specular (UNVERIFIED).
+            if (sun_ndotl > 0.0 && visible > 0.0) {
+                let half_raw = sun_dir + view_dir;
+                let half_len = length(half_raw);
+                if (half_len > 1e-6) {
+                    let half_vec = half_raw / half_len;
+                    let ndoth = max(dot(shaded_n, half_vec), 0.0);
+                    let spec_lobe = pow(ndoth, spec_power);
+                    sun_spec = globals.sun.rgb * (spec_lobe * spec_norm * fresnel_factor * visible);
+                }
+            }
+        }
+        // Dynamic point and spot lights (clean-room smooth distance & spot cone attenuation + Blinn-Phong specular; UNVERIFIED).
         var dynamic_sum = vec3<f32>(0.0, 0.0, 0.0);
+        var dynamic_spec = vec3<f32>(0.0, 0.0, 0.0);
         let light_count = min(dynamic_lights.count.x, 128u);
         for (var i = 0u; i < light_count; i = i + 1u) {
             let dl = dynamic_lights.lights[i];
@@ -368,6 +483,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                         atten = atten * smoothstep(cos_outer, cos_inner, cos_theta);
                     }
                     dynamic_sum = dynamic_sum + dl.color_kind.rgb * (ndotl * atten);
+                    let half_raw = l_dir + view_dir;
+                    let half_len = length(half_raw);
+                    if (half_len > 1e-6) {
+                        let half_vec = half_raw / half_len;
+                        let ndoth = max(dot(shaded_n, half_vec), 0.0);
+                        let spec_lobe = pow(ndoth, spec_power);
+                        dynamic_spec = dynamic_spec + dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_factor * atten);
+                    }
                 }
             }
         }
@@ -376,25 +499,70 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let dyn_soft = dynamic_sum / (vec3<f32>(1.0) + dynamic_sum * 0.5);
         let dyn_weight = select(0.15, 0.85, in.l2.w < 0.5);
         light = (indirect + sun * visible + dyn_soft * dyn_weight) * globals.params.x;
+
+        let raw_spec = spec_albedo * (sun_spec + dynamic_spec * dyn_weight) * globals.params.x;
+        spec_out = raw_spec / (vec3<f32>(1.0) + raw_spec * 0.35);
+
+        // Borderlands 2 stylized comic rim lighting: grazing Fresnel weighted by upward/sunward orientation,
+        // sun visibility, and local luminance so dark interiors never glow artificially (UNVERIFIED).
+        if (material.flags.w > 0.0) {
+            let rim_pow = one_minus_nv2 * one_minus_nv;
+            let up_weight = clamp(shaded_n.z * 0.5 + 0.5, 0.0, 1.0);
+            let sky_rim = globals.sky_upper.rgb * (up_weight * 0.45);
+            let sun_rim = globals.sun.rgb * (sun_rim_weight * visible * 0.55);
+            let lit_luma = max(dot(indirect + sun * visible, vec3<f32>(0.299, 0.587, 0.114)), 0.0);
+            let ambient_gate = clamp(lit_luma * 2.0, 0.0, 1.0);
+            rim_out = (sky_rim + sun_rim) * (rim_pow * material.flags.w * ambient_gate * globals.params.x);
+        }
     }
     // Emissive glow with soft high-intensity roll-off so signs/bulbs pop without turning the frame white (UNVERIFIED).
     let raw_emissive = max(emissive_texel * material.emissive.rgb, vec3<f32>(0.0));
     let emissive_out = raw_emissive / (vec3<f32>(1.0) + raw_emissive * 0.25);
-    var rgb = base.rgb * light + emissive_out;
+    var rgb = base.rgb * light + spec_out + rim_out + emissive_out;
 
-    // Clean-room linear distance fog toward the sky horizon colour (matching terrain_draw.rs and bsp_draw.rs; UNVERIFIED).
+    // Clean-room UE3 Exponential Height Fog + warm directional sun inscattering (matching terrain_draw.rs and
+    // bsp_draw.rs; bypassed on Pass::Sky above; UNVERIFIED).
     let fog_start = globals.sun_dir.w;
     let fog_end = globals.sun.w;
     let fog_max = clamp(globals.sky_upper.w, 0.0, 1.0);
-    if (fog_max > 0.0 && fog_end > fog_start) {
-        let dist = length(in.world_pos - globals.camera_pos.xyz);
-        let fog_factor = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0) * fog_max;
-        if (material.params.w > 1.5 && material.params.w < 2.5) {
-            rgb = rgb * (1.0 - fog_factor);
-        } else if (material.params.w >= 2.5) {
-            rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), fog_factor);
-        } else {
-            rgb = mix(rgb, globals.fog_color.rgb, fog_factor);
+    let fog_height = globals.sky_lower.w;
+    let fog_density = globals.params.y;
+    let fog_falloff = globals.params.z;
+    let fog_inscatter = globals.params.w;
+    if (fog_max > 0.0) {
+        let to_frag = in.world_pos - globals.camera_pos.xyz;
+        let dist = length(to_frag);
+        let fog_factor = eval_height_fog_factor(
+            globals.camera_pos.z,
+            in.world_pos.z,
+            dist,
+            fog_start,
+            fog_end,
+            fog_max,
+            fog_height,
+            fog_falloff,
+            fog_density,
+        );
+        if (fog_factor > 0.0) {
+            if (material.params.w > 1.5 && material.params.w < 2.5) {
+                rgb = rgb * (1.0 - fog_factor);
+            } else if (material.params.w >= 2.5) {
+                rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), fog_factor);
+            } else {
+                var ray_dir = vec3<f32>(1.0, 0.0, 0.0);
+                if (dist > 1e-4) {
+                    ray_dir = to_frag / dist;
+                }
+                let fog_rgb = eval_fog_inscatter_color(
+                    globals.fog_color.rgb,
+                    ray_dir,
+                    globals.sun_dir.xyz,
+                    globals.sun.rgb,
+                    globals.params.x,
+                    fog_inscatter,
+                );
+                rgb = mix(rgb, fog_rgb, fog_factor);
+            }
         }
     }
     if (material.params.w > 0.5 && material.params.w < 1.5) {
@@ -483,8 +651,8 @@ fn globals_bytes(view_proj: &Mat4, eye: [f32; 3], lighting: &Lighting) -> Vec<u8
         [lighting.sun_direction[0], lighting.sun_direction[1], lighting.sun_direction[2], fog.start],
         [lighting.sun[0], lighting.sun[1], lighting.sun[2], fog.end],
         [lighting.sky_upper[0], lighting.sky_upper[1], lighting.sky_upper[2], fog.max_opacity],
-        [lighting.sky_lower[0], lighting.sky_lower[1], lighting.sky_lower[2], 0.0],
-        [lighting.exposure, 0.0, 0.0, 0.0],
+        [lighting.sky_lower[0], lighting.sky_lower[1], lighting.sky_lower[2], fog.height],
+        [lighting.exposure, fog.density, fog.height_falloff, fog.inscatter_strength],
         [eye[0], eye[1], eye[2], 0.0],
         [fog.color[0], fog.color[1], fog.color[2], 0.0],
     ];
@@ -644,6 +812,8 @@ pub struct UploadStats {
     pub normal_maps: usize,
     /// Material slots with a decoded emissive texture bound (lane V4).
     pub emissive_maps: usize,
+    /// Material slots with a decoded linear specular map bound (lane VP2).
+    pub specular_maps: usize,
     /// Sky batches drawn with both their textures (the strip and the clouds); a sky batch missing one is drawn
     /// with grey in its place and not counted.
     pub sky_batches: usize,
@@ -663,43 +833,83 @@ pub struct UploadStats {
     pub vertex_light_bytes: u64,
 }
 
-/// Clean-room linear distance fog parameters shared across static meshes, terrain, and BSP
-/// (**UNVERIFIED** host approximation; bypassed on sky dome geometry).
+/// Clean-room UE3 Exponential Height Fog (and legacy linear fog) parameters shared across static meshes, terrain,
+/// and BSP (**UNVERIFIED** host approximation; bypassed on sky dome geometry).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FogParams {
     /// Linear RGB fog colour (sky horizon tint).
     pub color: [f32; 3],
-    /// Distance in UE3 uu where fog begins.
+    /// Distance in UE3 uu where fog begins (`StartDistance`).
     pub start: f32,
-    /// Distance in UE3 uu where fog reaches `max_opacity`.
+    /// Distance in UE3 uu where legacy linear fog (`density == 0.0`) reaches `max_opacity`.
     pub end: f32,
     /// Maximum fog blend factor in `0.0..=1.0` (`0.0` disables fog).
     pub max_opacity: f32,
+    /// Reference fog plane height in world Z UE3 uu (`HeightFogComponent.Height` or Sanctuary horizon fallback).
+    pub height: f32,
+    /// Exponential vertical falloff rate in `1/uu` above `height`.
+    pub height_falloff: f32,
+    /// Exponential fog density in `1/uu` (`> 0.0` selects UE3 Exponential Height Fog; `0.0` uses linear `start..end`).
+    pub density: f32,
+    /// Warm directional sun inscattering blend weight in `0.0..=1.0`.
+    pub inscatter_strength: f32,
 }
 
 impl FogParams {
-    /// Distance fog disabled (`max_opacity = 0.0`).
+    /// Distance/height fog disabled (`max_opacity = 0.0`).
     pub fn disabled() -> Self {
         Self {
             color: [0.45, 0.58, 0.74],
             start: 4_000.0,
             end: 24_000.0,
             max_opacity: 0.0,
+            height: DEFAULT_FOG_HEIGHT,
+            height_falloff: DEFAULT_FOG_HEIGHT_FALLOFF,
+            density: 0.0,
+            inscatter_strength: 0.0,
         }
     }
 
-    /// Clean-room linear distance fog from `start` to `end` uu.
+    /// Clean-room linear distance fog from `start` to `end` uu (`density = 0.0`).
     pub fn linear(color: [f32; 3], start: f32, end: f32, max_opacity: f32) -> Self {
         Self {
             color,
             start,
             end,
             max_opacity,
+            height: DEFAULT_FOG_HEIGHT,
+            height_falloff: 0.0,
+            density: 0.0,
+            inscatter_strength: 0.0,
         }
     }
 
-    /// Derives Sanctuary-balanced horizon distance fog from `lights` and `exposure`
+    /// Clean-room UE3 Exponential Height Fog with reference plane `height` (world Z uu), vertical falloff
+    /// `height_falloff` (`1/uu`), base `density` (`1/uu`), and directional sun inscattering (`0..=1`; UNVERIFIED).
+    #[allow(clippy::too_many_arguments)]
+    pub fn height_fog(
+        color: [f32; 3],
+        start: f32,
+        density: f32,
+        height: f32,
+        height_falloff: f32,
+        max_opacity: f32,
+        inscatter_strength: f32,
+    ) -> Self {
+        Self {
+            color,
+            start,
+            end: start + 25_000.0,
+            max_opacity,
+            height,
+            height_falloff,
+            density,
+            inscatter_strength,
+        }
+    }
+
+    /// Derives Sanctuary-balanced UE3 Exponential Height Fog from `lights` and `exposure`
     /// (**UNVERIFIED** host approximation).
     pub fn from_scene(lights: &SceneLights, exposure: f32) -> Self {
         let exp = if exposure.is_finite() && exposure > 0.0 {
@@ -708,16 +918,29 @@ impl FogParams {
             1.0
         };
         if let Some(hf) = &lights.height_fog {
-            let scale = (hf.brightness * exp).clamp(0.18, 0.90);
+            let scale = hf.brightness.clamp(0.30, 0.90);
             let color = [
-                (hf.color[0] * scale).clamp(0.06, 0.85),
-                (hf.color[1] * scale).clamp(0.06, 0.85),
-                (hf.color[2] * scale).clamp(0.06, 0.85),
+                (hf.color[0] * scale).clamp(0.08, 0.85),
+                (hf.color[1] * scale).clamp(0.08, 0.85),
+                (hf.color[2] * scale).clamp(0.08, 0.85),
             ];
-            let start = hf.start_distance.max(1_800.0).min(12_000.0);
-            let end = hf.extinction_distance.max(start + 10_000.0).min(45_000.0);
-            let max_opacity = (hf.density * 8_000.0).clamp(0.25, 0.65);
-            return Self::linear(color, start, end, max_opacity);
+            let start = hf.start_distance.clamp(500.0, 12_000.0);
+            let density = hf.density.clamp(1e-6, 1e-3);
+            let height = if hf.height.is_finite() {
+                hf.height
+            } else {
+                DEFAULT_FOG_HEIGHT
+            };
+            let max_opacity = (hf.density * 80_000.0).clamp(0.35, 0.72);
+            return Self::height_fog(
+                color,
+                start,
+                density,
+                height,
+                DEFAULT_FOG_HEIGHT_FALLOFF,
+                max_opacity,
+                DEFAULT_FOG_INSCATTER_STRENGTH,
+            );
         }
         let color = match &lights.sky {
             Some(sky) => {
@@ -735,7 +958,15 @@ impl FogParams {
             }
             None => [0.45, 0.58, 0.74],
         };
-        Self::linear(color, 3_500.0, 28_000.0, 0.60)
+        Self::height_fog(
+            color,
+            3_500.0,
+            1.4e-5,
+            3_200.0,
+            DEFAULT_FOG_HEIGHT_FALLOFF,
+            0.60,
+            DEFAULT_FOG_INSCATTER_STRENGTH,
+        )
     }
 
     /// Clamps and replaces any non-finite field so GPU uniform packing never emits NaN or invalid bounds.
@@ -756,11 +987,77 @@ impl FogParams {
         } else {
             0.0
         };
+        let height = if self.height.is_finite() {
+            self.height
+        } else {
+            DEFAULT_FOG_HEIGHT
+        };
+        let height_falloff = if self.height_falloff.is_finite() {
+            self.height_falloff.clamp(0.0, 0.05)
+        } else {
+            0.0
+        };
+        let density = if self.density.is_finite() {
+            self.density.clamp(0.0, 0.05)
+        } else {
+            0.0
+        };
+        let inscatter_strength = if self.inscatter_strength.is_finite() {
+            self.inscatter_strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         Self {
             color,
             start,
             end,
             max_opacity,
+            height,
+            height_falloff,
+            density,
+            inscatter_strength,
+        }
+    }
+
+    /// Clean-room CPU mirror of the WGSL UE3 Exponential Height Fog factor (guarded against `dz == 0` and
+    /// non-finite inputs; UNVERIFIED host approximation).
+    pub fn eval_height_fog_factor(&self, eye_z: f32, frag_z: f32, dist: f32) -> f32 {
+        if !eye_z.is_finite() || !frag_z.is_finite() || !dist.is_finite() || dist <= 0.0 {
+            return 0.0;
+        }
+        let fog = self.sanitized();
+        if fog.max_opacity <= 0.0 {
+            return 0.0;
+        }
+        let d_eff = (dist - fog.start).max(0.0);
+        if d_eff <= 0.0 {
+            return 0.0;
+        }
+        if fog.density <= 0.0 {
+            if fog.end <= fog.start {
+                return 0.0;
+            }
+            return ((d_eff / (fog.end - fog.start)).clamp(0.0, 1.0) * fog.max_opacity)
+                .clamp(0.0, fog.max_opacity);
+        }
+        let ray_z = f64::from(frag_z - eye_z) / f64::from(dist).max(1e-4);
+        let start_z = f64::from(eye_z) + ray_z * f64::from(fog.start);
+        let dz = f64::from(frag_z) - start_z;
+        let falloff = f64::from(fog.height_falloff);
+        let start_exp = (falloff * (start_z - f64::from(fog.height))).clamp(-2.0, 20.0);
+        let start_density = f64::from(fog.density) * ow_core::num::exp_f64(-start_exp);
+        let x = (falloff * dz).clamp(-20.0, 20.0);
+        let line_integral = if x.abs() < 1e-4 {
+            1.0 - 0.5 * x + (x * x) / 6.0
+        } else {
+            (1.0 - ow_core::num::exp_f64(-x)) / x
+        };
+        let optical_depth = (start_density * f64::from(d_eff) * line_integral).max(0.0);
+        let factor = 1.0 - ow_core::num::exp_f64(-optical_depth.min(40.0));
+        if factor.is_finite() {
+            (factor as f32).clamp(0.0, fog.max_opacity)
+        } else {
+            0.0
         }
     }
 }
@@ -811,12 +1108,14 @@ impl Lighting {
     /// Converts this lighting + fog preset into [`TerrainLightingUniform`] so terrain matches static meshes.
     pub fn to_terrain_uniform(&self) -> TerrainLightingUniform {
         let fog = self.fog.sanitized();
-        TerrainLightingUniform::from_lighting(self).with_fog(
-            fog.color,
-            fog.start,
-            fog.end,
-            fog.max_opacity,
-        )
+        TerrainLightingUniform::from_lighting(self)
+            .with_fog(fog.color, fog.start, fog.end, fog.max_opacity)
+            .with_height_fog(
+                fog.height,
+                fog.height_falloff,
+                fog.density,
+                fog.inscatter_strength,
+            )
     }
 
     /// Converts this lighting + fog preset into [`BspLightingUniform`] so BSP matches static meshes.
@@ -824,7 +1123,12 @@ impl Lighting {
         let fog = self.fog.sanitized();
         BspLightingUniform::from_scene_lighting(
             self,
-            BspFogParams::linear(fog.color, fog.start, fog.end, fog.max_opacity),
+            BspFogParams::linear(fog.color, fog.start, fog.end, fog.max_opacity).with_height_fog(
+                fog.height,
+                fog.height_falloff,
+                fog.density,
+                fog.inscatter_strength,
+            ),
         )
     }
 
@@ -905,8 +1209,9 @@ impl Pass {
     }
 }
 
-/// Bytes of one material uniform: colour/tint, parameters, sky inputs, flags (incl. normal strength), emissive colour.
-const MATERIAL_BYTES: u64 = 80;
+/// Bytes of one material uniform: colour/tint, parameters, sky inputs, flags (incl. normal & rim strength),
+/// emissive colour (+ has_specular_map), and specular colour + power (6 x vec4 = 96 bytes, 16-byte aligned).
+const MATERIAL_BYTES: u64 = 96;
 
 /// A slot's uniform (the shader's `Material`).
 fn material_bytes(
@@ -914,6 +1219,7 @@ fn material_bytes(
     pass: Pass,
     normal_strength: f32,
     emissive_color: [f32; 3],
+    has_specular_map: bool,
 ) -> Vec<u8> {
     let mut v = [0f32; (MATERIAL_BYTES / 4) as usize];
     // Constant colour for untextured constant slots; otherwise diffuse_tint multiplier (avoiding double-tinting).
@@ -926,6 +1232,7 @@ fn material_bytes(
         });
     v[..3].copy_from_slice(&color);
     v[3] = 1.0;
+    let is_unlit = slot.is_some_and(|s| s.unlit || s.sky.is_some()) || pass == Pass::Sky;
     if let Some(s) = slot {
         v[4] = s.clip;
         v[5] = f32::from(u8::from(s.unlit || s.sky.is_some()));
@@ -935,7 +1242,7 @@ fn material_bytes(
             v[8] = sky.column();
             v[9] = sky.sky_brightness;
             v[10] = sky.cloud_brightness;
-            v[11] = sky.cloud_cap_opacity;
+            v[11] = sky.effective_cloud_cap_opacity();
             v[12] = 1.0;
             v[13] = SKY_HORIZON_ROW;
         }
@@ -945,6 +1252,7 @@ fn material_bytes(
             normal_strength.max(0.0)
         };
     }
+    v[15] = if is_unlit { 0.0 } else { DEFAULT_RIM_STRENGTH };
     let emis = if pass == Pass::Sky {
         [0.0; 3]
     } else {
@@ -953,7 +1261,26 @@ fn material_bytes(
     v[16] = emis[0];
     v[17] = emis[1];
     v[18] = emis[2];
-    v[19] = 0.0;
+    v[19] = if !is_unlit && has_specular_map { 1.0 } else { 0.0 };
+    let spec_color = if is_unlit {
+        [0.0; 3]
+    } else {
+        slot.map(|s| sanitize_rgb(s.specular_color, DEFAULT_DIELECTRIC_SPECULAR_COLOR))
+            .unwrap_or(DEFAULT_DIELECTRIC_SPECULAR_COLOR)
+    };
+    let spec_power = slot
+        .map(|s| {
+            if s.specular_power.is_finite() && s.specular_power > 0.0 {
+                s.specular_power.clamp(MIN_SPECULAR_POWER, MAX_SPECULAR_POWER)
+            } else {
+                DEFAULT_SPECULAR_POWER
+            }
+        })
+        .unwrap_or(DEFAULT_SPECULAR_POWER);
+    v[20] = spec_color[0];
+    v[21] = spec_color[1];
+    v[22] = spec_color[2];
+    v[23] = spec_power;
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
@@ -1250,6 +1577,7 @@ impl SceneRenderer {
                 },
                 texture_entry(5),
                 texture_entry(6),
+                texture_entry(7),
             ],
         });
         let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1418,6 +1746,7 @@ impl SceneRenderer {
                      data: &wgpu::TextureView,
                      normal: &wgpu::TextureView,
                      emissive: &wgpu::TextureView,
+                     specular: &wgpu::TextureView,
                      params: &[u8]| {
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("material"),
@@ -1456,6 +1785,10 @@ impl SceneRenderer {
                         binding: 6,
                         resource: wgpu::BindingResource::TextureView(emissive),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(specular),
+                    },
                 ],
             })
         };
@@ -1464,6 +1797,8 @@ impl SceneRenderer {
         let grey =
             upload_rgba(device, queue, &[(1, 1, &GREY[..])], true).create_view(&Default::default());
         let white = upload_rgba(device, queue, &[(1, 1, &[255, 255, 255, 255][..])], true)
+            .create_view(&Default::default());
+        let white_linear = upload_rgba(device, queue, &[(1, 1, &[255, 255, 255, 255][..])], false)
             .create_view(&Default::default());
         let black_srgb = upload_rgba(device, queue, &[(1, 1, &[0, 0, 0, 255][..])], true)
             .create_view(&Default::default());
@@ -1474,7 +1809,8 @@ impl SceneRenderer {
             &grey,
             &flat_normal,
             &black_srgb,
-            &material_bytes(None, Pass::Opaque, 0.0, [0.0; 3]),
+            &white_linear,
+            &material_bytes(None, Pass::Opaque, 0.0, [0.0; 3], false),
         );
         let max_dimension = device.limits().max_texture_dimension_2d;
         let supports_bc = device
@@ -1567,13 +1903,20 @@ impl SceneRenderer {
             let pass = Pass::of(Some(slot));
             if let Some(sky) = &slot.sky {
                 // The strip is colour (sRGB), the clouds are data (linear), as the sky record samples them.
-                let params = material_bytes(Some(slot), pass, 0.0, [0.0; 3]);
+                let params = material_bytes(Some(slot), pass, 0.0, [0.0; 3], false);
                 let strip = fetch(&sky.strip, true, &mut upload);
                 let clouds = fetch(&sky.clouds, false, &mut upload);
                 sky_complete.push(strip.is_some() && clouds.is_some());
                 let strip = strip.map_or_else(|| grey.clone(), |s| s.0);
                 let clouds = clouds.map_or_else(|| grey.clone(), |c| c.0);
-                material_groups.push(group(&strip, &clouds, &flat_normal, &black_srgb, &params));
+                material_groups.push(group(
+                    &strip,
+                    &clouds,
+                    &flat_normal,
+                    &black_srgb,
+                    &white_linear,
+                    &params,
+                ));
                 continue;
             }
             sky_complete.push(false);
@@ -1649,13 +1992,66 @@ impl SceneRenderer {
                 }
             };
 
-            let params = material_bytes(Some(slot), pass, normal_strength, effective_emissive_color);
+            // Resolve first usable non-stub linear specular map (Bc1RgbaUnorm/Bc3RgbaUnorm/Rgba8Unorm);
+            // 1x1 white_linear neutral fallback keeps `specular_map.rgb * material.specular.rgb` clean when absent.
+            let non_stub_spec: Vec<_> = slot
+                .specular_candidates
+                .iter()
+                .filter(|c| !c.stub)
+                .cloned()
+                .collect();
+            let (specular_view, has_specular_map) = if non_stub_spec.is_empty() {
+                (white_linear.clone(), false)
+            } else {
+                let mut failed_spec: Vec<String> = Vec::new();
+                let picked_spec = loop {
+                    let Some(pick) =
+                        pick_from(&non_stub_spec, &|p| !failed_spec.iter().any(|f| f == p))
+                    else {
+                        break None;
+                    };
+                    let path = pick.path.clone();
+                    match fetch(&path, false, &mut upload) {
+                        Some((view, _)) => break Some(view),
+                        None => failed_spec.push(path),
+                    }
+                };
+                match picked_spec {
+                    Some(view) => {
+                        upload.specular_maps += 1;
+                        (view, true)
+                    }
+                    None => (white_linear.clone(), false),
+                }
+            };
+
+            let params = material_bytes(
+                Some(slot),
+                pass,
+                normal_strength,
+                effective_emissive_color,
+                has_specular_map,
+            );
             if slot.constant.is_some() {
-                material_groups.push(group(&white, &grey, &normal_view, &emissive_view, &params));
+                material_groups.push(group(
+                    &white,
+                    &grey,
+                    &normal_view,
+                    &emissive_view,
+                    &specular_view,
+                    &params,
+                ));
                 continue;
             }
             if slot.diffuse.is_empty() {
-                material_groups.push(group(&grey, &grey, &normal_view, &emissive_view, &params));
+                material_groups.push(group(
+                    &grey,
+                    &grey,
+                    &normal_view,
+                    &emissive_view,
+                    &specular_view,
+                    &params,
+                ));
                 continue;
             }
             let best = pick_from(&slot.diffuse, &|_| true).map(|c| c.path.clone());
@@ -1682,7 +2078,14 @@ impl SceneRenderer {
                             *s = true;
                         }
                     }
-                    material_groups.push(group(&view, &grey, &normal_view, &emissive_view, &params));
+                    material_groups.push(group(
+                        &view,
+                        &grey,
+                        &normal_view,
+                        &emissive_view,
+                        &specular_view,
+                        &params,
+                    ));
                 }
                 None => {
                     upload.grey_materials += 1;
@@ -1692,7 +2095,14 @@ impl SceneRenderer {
                             *s = true;
                         }
                     }
-                    material_groups.push(group(&grey, &grey, &normal_view, &emissive_view, &params));
+                    material_groups.push(group(
+                        &grey,
+                        &grey,
+                        &normal_view,
+                        &emissive_view,
+                        &specular_view,
+                        &params,
+                    ));
                 }
             }
         }

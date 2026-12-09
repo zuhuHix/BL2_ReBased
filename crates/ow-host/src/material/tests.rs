@@ -1092,6 +1092,94 @@ fn master_gun_diffuse_scale_calibration_and_hdr_emissive_extraction() {
     assert_eq!(p.reflect_color, [1.896, 2.125, 2.351]);
 }
 
+#[test]
+fn specular_candidates_color_and_power_extract_from_params_and_cooked_textures() {
+    let planar = |_: &str| Some("Engine.Texture2D".to_string());
+
+    // 1. Named specular parameter beats stubs and cooked fallbacks; cooked _Spec/_SPC beats _S.
+    let sm = scene_material(vec![
+        texture("Common_Textures.Stub.StubWhite_Gray", Some("p_Specular"), 1),
+        texture("Prop_Metal.Textures.Pipe_Spec", Some("tex_spec"), 0),
+    ]);
+    let mut mi = info(
+        Blend::Opaque,
+        &[
+            "Prop_Metal.Textures.Pipe_S",
+            "Prop_Metal.Textures.Pipe_SPC",
+            "Prop_Metal.Textures.Detail_Spec",
+        ],
+    );
+    mi.specular_candidates = resolve_specular_candidates(&sm, &mi, &planar);
+    assert_eq!(
+        mi.specular_candidates,
+        vec![
+            "Prop_Metal.Textures.Pipe_Spec",
+            "Prop_Metal.Textures.Pipe_SPC",
+            "Prop_Metal.Textures.Pipe_S",
+            "Prop_Metal.Textures.Detail_Spec",
+        ]
+    );
+    // Mapped specular default colour [0.25, 0.25, 0.25], default power 24.0.
+    assert_eq!(resolve_specular_color(&mi), DEFAULT_MAPPED_SPECULAR_COLOR);
+    assert_eq!(resolve_specular_power(&mi), DEFAULT_SPECULAR_POWER);
+
+    // 2. Unmapped baseline dielectric [0.12, 0.12, 0.12].
+    let empty_mi = MaterialInfo::empty();
+    assert_eq!(resolve_specular_color(&empty_mi), DEFAULT_DIELECTRIC_SPECULAR_COLOR);
+    assert_eq!(resolve_specular_power(&empty_mi), DEFAULT_SPECULAR_POWER);
+
+    // 3. p_SpecColor_SpecPow extracts linear RGB and .w specular power clamped to [4.0, 128.0].
+    let mut mw = MaterialInfo::empty();
+    mw.vectors.push(("p_SpecColor_SpecPow".into(), [0.4, 0.5, 0.6, 15.0]));
+    assert_eq!(resolve_specular_color(&mw), [0.4, 0.5, 0.6]);
+    assert_eq!(resolve_specular_power(&mw), 15.0);
+
+    // Explicit scalar SpecularPower overrides p_SpecColor_SpecPow.w and clamps to [4.0, 128.0].
+    mw.scalars.push(("SpecularPower".into(), 256.0));
+    assert_eq!(resolve_specular_power(&mw), MAX_SPECULAR_POWER);
+    mw.scalars[0].1 = 1.0;
+    assert_eq!(resolve_specular_power(&mw), MIN_SPECULAR_POWER);
+}
+
+#[test]
+fn disabled_daytime_aurora_is_suppressed_and_sky_cloud_cap_is_calibrated() {
+    let planar = |_: &str| Some("Engine.Texture2D".to_string());
+    let sm = scene_material(vec![]);
+    let mut aurora = info(Blend::Additive, &["FX_ENV_Misc.Textures.Caustic_Dif"]);
+    aurora.base = Some(AURORA_MASTER.into());
+    aurora.lighting_model = Some("MLM_Unlit".into());
+    aurora.scalars.push(("p_EnableAurara".into(), 0.0));
+
+    // Daytime aurora (p_EnableAurara == 0.0) must be suppressed so it never draws a pale-cyan additive arc.
+    assert!(is_disabled_aurora(&aurora));
+    assert_eq!(
+        diffuse_source_for("Mat.DayAurora", &sm, &aurora, &planar),
+        DiffuseSource::None
+    );
+
+    // Nighttime aurora (p_EnableAurara > 0.0) keeps its diffuse texture cleanly.
+    aurora.scalars[0].1 = 1.0;
+    assert!(!is_disabled_aurora(&aurora));
+    assert_eq!(
+        diffuse_source_for("Mat.NightAurora", &sm, &aurora, &planar),
+        DiffuseSource::CookedDif("FX_ENV_Misc.Textures.Caustic_Dif".into())
+    );
+
+    // Sky cloud-cap opacity calibration scales raw 1.0 by SKY_CLOUD_CAP_SCALE (0.14) and guards non-finite.
+    let sky = SkyInputs {
+        strip: "T.Strip".into(),
+        clouds: "T.Clouds".into(),
+        time_of_day: 170.0,
+        sky_brightness: 1.0,
+        cloud_brightness: 1.0,
+        cloud_cap_opacity: 1.0,
+    };
+    assert!((sky.effective_cloud_cap_opacity() - SKY_CLOUD_CAP_SCALE).abs() < 1e-6);
+    let mut bad_sky = sky;
+    bad_sky.cloud_cap_opacity = f32::NAN;
+    assert_eq!(bad_sky.effective_cloud_cap_opacity(), 0.0);
+}
+
 // ------------------------------------------------------------------------------------------ installed driver
 
 /// Sanctuary's materials and lights on the installed game (`OW_BL2_ROOT`): counts by diffuse source, blend mode and

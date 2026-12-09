@@ -361,6 +361,10 @@ fn renders_blended_two_layer_terrain_offscreen_with_reverse_z_and_fog() {
         fog_start: 0.0,
         fog_end: 0.0,
         fog_max_opacity: 0.0,
+        fog_height: crate::render::DEFAULT_FOG_HEIGHT,
+        fog_height_falloff: 0.0,
+        fog_density: 0.0,
+        fog_inscatter_strength: 0.0,
     };
 
     let rgba = renderer

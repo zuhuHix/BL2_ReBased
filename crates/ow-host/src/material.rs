@@ -50,7 +50,7 @@ use ow_package::PackageId;
 
 use crate::draw::{
     Channel, DiffuseCandidate, channel_for_parameter, diffuse_candidates, emissive_candidates,
-    normal_candidates,
+    normal_candidates, specular_candidates,
 };
 use crate::scene::{
     self, Holder, Scene, SceneMaterial, SceneTexture, read, read_bool, read_float, read_object,
@@ -59,11 +59,28 @@ use crate::scene::{
 
 /// The stripped master graph the tool approximates as a time-of-day sky (`prepare_level.py` `NATIVE_SKY_MASTER`).
 pub const SKY_MASTER: &str = "Common_Materials.Sky.Mat_SkyTimeOfDay_Master";
+/// The stripped aurora borealis master graph placed on `Common_Materials.Sky.BorealisMesh` in `Sanctuary_Light`;
+/// controlled at runtime by `WillowSeqAct_DayNightCycle_0` via scalar `p_EnableAurara` (0.0 in daytime; UNVERIFIED).
+pub const AURORA_MASTER: &str = "Common_Materials.Sky.Master_ArauraBorealis";
 /// The strip's width: `Time_of_Day / 256` is the column (`prepare_level.py` `SKY_TIME_AXIS`; UNVERIFIED as the
 /// graph's mapping, which is stripped).
 pub const SKY_TIME_AXIS: f32 = 256.0;
 /// The strip row the clouds take their colour from (`prepare_level.py` `SKY_HORIZON_ROW`).
 pub const SKY_HORIZON_ROW: f32 = 0.95;
+/// Cloud-cap opacity host visual calibration from `docs/verification/SANCTUARY_SCENE_IMPORT_GAPS.md` (round 4;
+/// UNVERIFIED host approximation that softens `Clouds_01.R` over `Sky_Dome` when `cloud_cap_opacity = 1.0`).
+pub const SKY_CLOUD_CAP_SCALE: f32 = 0.14;
+/// Default subtle linear specular colour when a material carries a specular texture without an explicit vector
+/// parameter (UNVERIFIED host approximation).
+pub const DEFAULT_MAPPED_SPECULAR_COLOR: [f32; 3] = [0.25, 0.25, 0.25];
+/// Default subtle dielectric linear specular baseline when neither a specular texture nor a specular colour vector
+/// is present (UNVERIFIED host approximation).
+pub const DEFAULT_DIELECTRIC_SPECULAR_COLOR: [f32; 3] = [0.12, 0.12, 0.12];
+/// Default Blinn-Phong specular exponent (UNVERIFIED host approximation).
+pub const DEFAULT_SPECULAR_POWER: f32 = 24.0;
+/// Lower and upper clamps on Blinn-Phong specular exponent (UNVERIFIED host approximation).
+pub const MIN_SPECULAR_POWER: f32 = 4.0;
+pub const MAX_SPECULAR_POWER: f32 = 128.0;
 /// The opacity mask clip value of a base material that declares none (UE3's `Material` default, 1/3).
 pub const DEFAULT_CLIP: f32 = 0.3333;
 /// How many parents a chain may have.
@@ -367,6 +384,30 @@ const EMISSIVE_SCALAR_PARAMS: &[&str] = &[
     "emissivebrightness",
 ];
 
+/// Priority-ordered vector parameter names carrying specular RGB tint (`p_SpecColor_SpecPow` also packs specular
+/// power in its `.w` component on `Master_World`; UNVERIFIED host approximation).
+const SPECULAR_COLOR_PARAMS: &[&str] = &[
+    "p_speccolor_specpow",
+    "p_specularcolor",
+    "specularcolor",
+    "specular_color",
+    "p_speccolor",
+    "speccolor",
+    "spec_color",
+];
+
+/// Priority-ordered scalar parameter names carrying Blinn-Phong specular power (UNVERIFIED host approximation).
+const SPECULAR_POWER_PARAMS: &[&str] = &[
+    "specularpower",
+    "p_specularpower",
+    "p_specpower",
+    "p_specpow",
+    "specpower",
+    "specpow",
+    "specular_power",
+    "spec_power",
+];
+
 /// A material's blend mode, by its `EBlendMode` name.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -486,6 +527,16 @@ impl SkyInputs {
     /// The strip column the time of day selects (`Time_of_Day / 256`).
     pub fn column(&self) -> f32 {
         self.time_of_day / SKY_TIME_AXIS
+    }
+
+    /// Calibrated cloud-cap opacity for GPU sky shading (`cloud_cap_opacity * SKY_CLOUD_CAP_SCALE`, clamped to
+    /// `0.0..=1.0`, `docs/verification/SANCTUARY_SCENE_IMPORT_GAPS.md`; UNVERIFIED host calibration).
+    pub fn effective_cloud_cap_opacity(&self) -> f32 {
+        if self.cloud_cap_opacity.is_finite() {
+            (self.cloud_cap_opacity * SKY_CLOUD_CAP_SCALE).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
 }
 
@@ -736,10 +787,16 @@ pub struct MaterialInfo {
     pub normal_candidates: Vec<String>,
     /// Emissive-map texture paths (`Channel::Emissive` parameters, inspected fallbacks, and cooked `_Emis`/`_Emi` fallbacks).
     pub emissive_candidates: Vec<String>,
+    /// Specular-map texture paths (`Channel::Specular` parameters and cooked `_Spec`/`_SPC`/`_S` fallbacks; UNVERIFIED).
+    pub specular_candidates: Vec<String>,
     /// Linear RGB diffuse tint multiplier (default `[1.0, 1.0, 1.0]`; UNVERIFIED host approximation).
     pub diffuse_tint: [f32; 3],
     /// Linear RGB emissive colour / multiplier (default `[0.0, 0.0, 0.0]`; UNVERIFIED host approximation).
     pub emissive_color: [f32; 3],
+    /// Linear RGB specular colour (from `p_SpecColor_SpecPow` / `SpecularColor`, or dielectric default; UNVERIFIED).
+    pub specular_color: [f32; 3],
+    /// Blinn-Phong specular exponent clamped to `[4.0, 128.0]` (default `24.0`; UNVERIFIED).
+    pub specular_power: f32,
     pub sky: Option<SkyInputs>,
     /// Why part of the material could not be read; the rest keeps what was read.
     pub error: Option<String>,
@@ -763,8 +820,11 @@ impl MaterialInfo {
             diffuse: DiffuseSource::None,
             normal_candidates: Vec::new(),
             emissive_candidates: Vec::new(),
+            specular_candidates: Vec::new(),
             diffuse_tint: [1.0, 1.0, 1.0],
             emissive_color: [0.0, 0.0, 0.0],
+            specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
+            specular_power: DEFAULT_SPECULAR_POWER,
             sky: None,
             error: None,
         }
@@ -2156,8 +2216,13 @@ impl Reader<'_> {
         info.emissive_candidates = resolve_emissive_candidates(path, material, &info, &|t| {
             self.texture_class(t)
         });
+        info.specular_candidates = resolve_specular_candidates(material, &info, &|t| {
+            self.texture_class(t)
+        });
         info.diffuse_tint = resolve_diffuse_tint(path, &info);
         info.emissive_color = resolve_emissive_color(path, &info);
+        info.specular_color = resolve_specular_color(&info);
+        info.specular_power = resolve_specular_power(&info);
         if info.base.as_deref() == Some(SKY_MASTER) {
             info.sky = sky_inputs(material, &info);
         }
@@ -2842,6 +2907,34 @@ pub fn is_emissive_name(path: &str) -> bool {
     ends_with_suffix(path, &["_emis", "_emi", "_emissive", "_glow", "_illum"])
 }
 
+/// Explicit cooked specular-map naming suffix (`_spec`, `_spc`, `_specular`, optional `_<digits>`).
+pub fn is_explicit_specular_name(path: &str) -> bool {
+    ends_with_suffix(path, &["_spec", "_spc", "_specular"])
+}
+
+/// Cooked specular-map naming suffix (`_spec`, `_spc`, `_specular`, `_s`, optional `_<digits>`).
+pub fn is_specular_name(path: &str) -> bool {
+    ends_with_suffix(path, &["_spec", "_spc", "_specular", "_s"])
+}
+
+/// Whether `info` is an aurora borealis sky-ribbon material (`Common_Materials.Sky.Master_ArauraBorealis`)
+/// explicitly disabled for daytime (`p_EnableAurara <= 0.0`). In `Sanctuary_Light`, four `BorealisMesh` placements
+/// carry this `BLEND_Additive` master animated by `WillowSeqAct_DayNightCycle_0` with `p_EnableAurara = 0.0`;
+/// drawing their sole cooked `Caustic_Dif` texture un-gated paints a bright pale-cyan curved arc across the daytime
+/// sky (UNVERIFIED host visual policy).
+pub fn is_disabled_aurora(info: &MaterialInfo) -> bool {
+    let Some(base) = info.base.as_deref() else {
+        return false;
+    };
+    if !strip_package_prefix(base).eq_ignore_ascii_case(AURORA_MASTER) {
+        return false;
+    }
+    match info.scalar("p_EnableAurara") {
+        Some(v) => !v.is_finite() || v <= 0.0,
+        None => false,
+    }
+}
+
 /// Secondary overlay/FX/detail/stub texture names that should not beat a surface's own primary texture when a
 /// cooked material lists several `_Dif` or plain textures (UNVERIFIED host heuristic).
 fn is_secondary_overlay_name(path: &str) -> bool {
@@ -3202,6 +3295,88 @@ pub fn resolve_emissive_color(path: &str, info: &MaterialInfo) -> [f32; 3] {
     [capped, capped, capped]
 }
 
+/// Resolves specular-map texture candidates for `material`: non-stub named `Channel::Specular` parameters first
+/// (`p_specular`, `specular`, `tex_spec`, `Spec`, `SpecularMap`), then non-stub cooked `Engine.Texture2D` entries
+/// matching `_Spec`/`_SPC`/`_Specular` before `_S` (preferring non-secondary textures; UNVERIFIED host approximation).
+pub fn resolve_specular_candidates(
+    material: &SceneMaterial,
+    info: &MaterialInfo,
+    class_of: &dyn Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in specular_candidates(material) {
+        if !c.stub && !out.contains(&c.path) {
+            out.push(c.path);
+        }
+    }
+    let cooked_specs = dedup_preserve_order(
+        info.cooked_textures
+            .iter()
+            .map(String::as_str)
+            .filter(|t| {
+                class_of(t).as_deref() == Some("Engine.Texture2D")
+                    && is_specular_name(t)
+                    && !is_stub_texture(t)
+            }),
+    );
+    // Prefer explicit `_Spec`/`_SPC`/`_Specular` over `_S`, and non-secondary over secondary overlays.
+    for &t in cooked_specs
+        .iter()
+        .filter(|t| is_explicit_specular_name(t) && !is_secondary_overlay_name(t))
+        .chain(
+            cooked_specs
+                .iter()
+                .filter(|t| !is_explicit_specular_name(t) && !is_secondary_overlay_name(t)),
+        )
+        .chain(
+            cooked_specs
+                .iter()
+                .filter(|t| is_secondary_overlay_name(t)),
+        )
+    {
+        if !out.iter().any(|p| p == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// Resolves linear RGB specular colour from `p_SpecColor_SpecPow` / `SpecularColor` vector parameters, falling back
+/// to [`DEFAULT_MAPPED_SPECULAR_COLOR`] (`[0.25, 0.25, 0.25]`) when a non-stub specular texture candidate exists or
+/// [`DEFAULT_DIELECTRIC_SPECULAR_COLOR`] (`[0.12, 0.12, 0.12]`) otherwise (UNVERIFIED host approximation).
+pub fn resolve_specular_color(info: &MaterialInfo) -> [f32; 3] {
+    for &param in SPECULAR_COLOR_PARAMS {
+        if let Some(rgb) = info.vector(param).and_then(valid_rgb) {
+            return [rgb[0].min(2.0), rgb[1].min(2.0), rgb[2].min(2.0)];
+        }
+    }
+    if info.specular_candidates.iter().any(|t| !is_stub_texture(t)) {
+        DEFAULT_MAPPED_SPECULAR_COLOR
+    } else {
+        DEFAULT_DIELECTRIC_SPECULAR_COLOR
+    }
+}
+
+/// Resolves Blinn-Phong specular power from `SpecularPower` / `p_specpow` scalars or `p_SpecColor_SpecPow.w`,
+/// clamped to `[4.0, 128.0]` with default `24.0` (UNVERIFIED host approximation).
+pub fn resolve_specular_power(info: &MaterialInfo) -> f32 {
+    for &param in SPECULAR_POWER_PARAMS {
+        if let Some(v) = info.scalar(param)
+            && v.is_finite()
+            && v > 0.0
+        {
+            return v.clamp(MIN_SPECULAR_POWER, MAX_SPECULAR_POWER);
+        }
+    }
+    if let Some(vec4) = info.vector("p_speccolor_specpow")
+        && vec4[3].is_finite()
+        && vec4[3] > 0.0
+    {
+        return vec4[3].clamp(MIN_SPECULAR_POWER, MAX_SPECULAR_POWER);
+    }
+    DEFAULT_SPECULAR_POWER
+}
+
 /// `prepare_level.py` `AUXILIARY_TEXTURE`: a name that marks a normal, packed, mask, noise or utility map.
 pub fn is_auxiliary_name(path: &str) -> bool {
     ends_with_suffix(
@@ -3271,6 +3446,9 @@ pub fn diffuse_source_for(
     info: &MaterialInfo,
     class_of: &dyn Fn(&str) -> Option<String>,
 ) -> DiffuseSource {
+    if is_disabled_aurora(info) {
+        return DiffuseSource::None;
+    }
     if !diffuse_candidates(material).is_empty() {
         return DiffuseSource::Named;
     }
