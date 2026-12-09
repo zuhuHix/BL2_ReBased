@@ -16,6 +16,7 @@
 use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
 use wgpu::util::DeviceExt;
 
+use crate::ambient_vfx::{AmbientQuad, AmbientQuadShape, AmbientVfxState, MAX_AMBIENT_QUADS};
 use crate::frame::Mat4;
 use crate::loot::LootBeamVisual;
 use crate::render::{DEPTH_FORMAT, FRONT_FACE, supports_scene_target};
@@ -68,6 +69,11 @@ const SHAPE_MUZZLE: f32 = 1.0;
 const SHAPE_SPARK: f32 = 2.0;
 const SHAPE_LOOT_BEAM: f32 = 3.0;
 const SHAPE_LOOT_GEM: f32 = 4.0;
+const SHAPE_SMOKE_WISP: f32 = 5.0;
+const SHAPE_DUST_MOTE: f32 = 6.0;
+const SHAPE_HOLO_WISP: f32 = 7.0;
+
+const _: () = assert!(MAX_AMBIENT_QUADS <= MAX_VFX_QUADS);
 
 const PART_CORE_SPHERE: f32 = 0.0;
 const PART_RING_A: f32 = 1.0;
@@ -158,7 +164,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let shimmer = 0.86 + 0.14 * sin(t_h * 18.0 - phase * 4.5);
         mask = (core + halo + base_flare * halo) * top_fade * bottom_fade * shimmer;
         rgb = mix(in.color.rgb * 1.45, vec3<f32>(1.0, 0.99, 0.96) * 2.1, clamp(core * 0.58, 0.0, 1.0));
-    } else {
+    } else if (shape < 4.5) {
         // Floating 3D loot pickup core gem: crisp diamond energy core + soft pulsing halo (UNVERIFIED).
         if (r >= 1.0) {
             discard;
@@ -169,6 +175,41 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let pulse = 0.90 + 0.10 * sin(phase * 5.2);
         mask = clamp((core + halo) * pulse, 0.0, 1.0) * (1.0 - smoothstep(0.45, 1.0, r));
         rgb = mix(in.color.rgb * 1.5, vec3<f32>(1.0, 0.99, 0.95) * 2.2, clamp(core * 0.65, 0.0, 1.0));
+    } else if (shape < 5.5) {
+        // Soft volumetric atmospheric steam/smoke wisp with procedural billow noise and feathered edge (UNVERIFIED).
+        if (r >= 1.0) {
+            discard;
+        }
+        let radial = clamp(1.0 - smoothstep(0.12, 0.98, r), 0.0, 1.0);
+        let p = uv * 2.35;
+        let billow_a = 0.5 + 0.5 * sin(p.x * 2.1 + phase * 1.15) * cos(p.y * 2.3 - phase * 0.85);
+        let billow_b = 0.5 + 0.5 * sin((p.x - p.y) * 3.4 - phase * 1.65) * cos((p.x + p.y) * 2.9 + phase * 1.25);
+        let cloud = 0.52 + 0.32 * billow_a + 0.16 * billow_b;
+        let edge_soft = pow(radial, 1.55);
+        mask = clamp(edge_soft * cloud, 0.0, 1.0);
+        let top_light = 0.86 + 0.18 * clamp(uv.y * 0.5 + 0.5, 0.0, 1.0);
+        rgb = in.color.rgb * top_light;
+    } else if (shape < 6.5) {
+        // Sunlit Pandora dust mote: soft circular bokeh core + warm shimmer halo (UNVERIFIED).
+        if (r >= 1.0) {
+            discard;
+        }
+        let core = exp(-r * r * 7.5);
+        let halo = exp(-r * r * 2.6) * 0.35;
+        let shimmer = 0.88 + 0.12 * sin(phase * 2.4);
+        mask = clamp((core + halo) * shimmer, 0.0, 1.0) * (1.0 - smoothstep(0.35, 1.0, r));
+        rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.96, 0.84) * 1.6, clamp(core * 0.45, 0.0, 1.0));
+    } else {
+        // Hologram / shield projector shimmer wisp: vertical glowing band with scanline ripple (UNVERIFIED).
+        if (r >= 1.0) {
+            discard;
+        }
+        let x_fall = exp(-uv.x * uv.x * 5.2);
+        let y_fall = 1.0 - smoothstep(0.18, 0.98, abs(uv.y));
+        let scan = 0.72 + 0.28 * sin(uv.y * 14.0 - phase * 4.0);
+        let edge = 1.0 - smoothstep(0.45, 1.0, r);
+        mask = clamp(x_fall * y_fall * scan * edge, 0.0, 1.0);
+        rgb = mix(in.color.rgb, vec3<f32>(0.78, 0.96, 1.0) * 1.8, clamp(x_fall * 0.45, 0.0, 1.0));
     }
 
     let alpha = clamp(mask * in.color.a, 0.0, 1.0);
@@ -1212,6 +1253,72 @@ pub fn build_vfx_vertices(
     Ok((bytes, quads))
 }
 
+/// Deterministically builds little-endian GPU vertex bytes and quad counts for active ambient particles in
+/// `ambient` split into `(alpha_bytes, alpha_quads, additive_bytes, additive_quads)`, strictly bounded by
+/// [`MAX_AMBIENT_QUADS`].
+pub fn build_ambient_vfx_vertices(
+    camera_pos: [f32; 3],
+    camera_right: [f32; 3],
+    camera_up: [f32; 3],
+    ambient: &AmbientVfxState,
+) -> Result<(Vec<u8>, usize, Vec<u8>, usize), String> {
+    if !is_finite_3(camera_pos) || !is_finite_3(camera_right) || !is_finite_3(camera_up) {
+        return Err("ambient VFX camera vectors must be finite".into());
+    }
+    let right = normalize_f64([
+        f64::from(camera_right[0]),
+        f64::from(camera_right[1]),
+        f64::from(camera_right[2]),
+    ])
+    .ok_or_else(|| "ambient VFX camera_right must be non-zero".to_string())?;
+    let up = normalize_f64([
+        f64::from(camera_up[0]),
+        f64::from(camera_up[1]),
+        f64::from(camera_up[2]),
+    ])
+    .ok_or_else(|| "ambient VFX camera_up must be non-zero".to_string())?;
+
+    if ambient.is_empty() {
+        return Ok((Vec::new(), 0, Vec::new(), 0));
+    }
+
+    let (alpha_list, add_list) = ambient.collect_quads(camera_pos);
+    let shape_id = |s: AmbientQuadShape| -> f32 {
+        match s {
+            AmbientQuadShape::SmokeWisp => SHAPE_SMOKE_WISP,
+            AmbientQuadShape::Spark => SHAPE_SPARK,
+            AmbientQuadShape::DustMote => SHAPE_DUST_MOTE,
+            AmbientQuadShape::HoloWisp => SHAPE_HOLO_WISP,
+        }
+    };
+
+    let pack_list = |list: &[AmbientQuad], cap: usize| -> (Vec<u8>, usize) {
+        let take_n = list.len().min(cap);
+        let mut bytes = Vec::with_capacity(take_n * 4 * VFX_VERTEX_BYTES);
+        let mut count = 0usize;
+        for q in list.iter().take(take_n) {
+            push_billboard(
+                &mut bytes,
+                &mut count,
+                q.position,
+                q.half_size,
+                right,
+                up,
+                q.roll_rad,
+                q.color,
+                [shape_id(q.shape), q.phase],
+            );
+        }
+        (bytes, count)
+    };
+
+    let (alpha_bytes, alpha_quads) = pack_list(&alpha_list, MAX_AMBIENT_QUADS);
+    let add_cap = MAX_AMBIENT_QUADS.saturating_sub(alpha_quads);
+    let (add_bytes, add_quads) = pack_list(&add_list, add_cap);
+
+    Ok((alpha_bytes, alpha_quads, add_bytes, add_quads))
+}
+
 fn encode_phaselock_uniform(
     view_proj: &Mat4,
     camera_pos: [f32; 3],
@@ -1249,11 +1356,16 @@ fn encode_phaselock_uniform(
 /// (quad tracers/muzzle/sparks + procedural 3D Phaselock vortex mesh).
 pub struct VfxRenderer {
     quad_pipeline: wgpu::RenderPipeline,
+    alpha_quad_pipeline: wgpu::RenderPipeline,
     quad_globals: wgpu::Buffer,
     quad_globals_group: wgpu::BindGroup,
     quad_vertex_buffer: wgpu::Buffer,
     quad_index_buffer: wgpu::Buffer,
     active_quad_index_count: u32,
+    ambient_alpha_vertex_buffer: wgpu::Buffer,
+    ambient_add_vertex_buffer: wgpu::Buffer,
+    active_ambient_alpha_index_count: u32,
+    active_ambient_add_index_count: u32,
 
     phaselock_pipeline: wgpu::RenderPipeline,
     phaselock_uniform: wgpu::Buffer,
@@ -1376,9 +1488,82 @@ impl VfxRenderer {
             cache: None,
         });
 
+        let alpha_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+
+        let alpha_quad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("vfx alpha smoke quad pipeline"),
+            layout: Some(&quad_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &quad_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: VFX_VERTEX_BYTES as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3,
+                        1 => Float32x2,
+                        2 => Float32x4,
+                        3 => Float32x2
+                    ],
+                })],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: FRONT_FACE,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &quad_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(alpha_blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let quad_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vfx quad vertices"),
             size: (MAX_VFX_VERTICES * VFX_VERTEX_BYTES) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let ambient_buf_bytes = (MAX_AMBIENT_QUADS * 4 * VFX_VERTEX_BYTES) as u64;
+        let ambient_alpha_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vfx ambient alpha quad vertices"),
+            size: ambient_buf_bytes,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ambient_add_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vfx ambient additive quad vertices"),
+            size: ambient_buf_bytes,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1504,11 +1689,16 @@ impl VfxRenderer {
 
         Ok(Self {
             quad_pipeline,
+            alpha_quad_pipeline,
             quad_globals,
             quad_globals_group,
             quad_vertex_buffer,
             quad_index_buffer,
             active_quad_index_count: 0,
+            ambient_alpha_vertex_buffer,
+            ambient_add_vertex_buffer,
+            active_ambient_alpha_index_count: 0,
+            active_ambient_add_index_count: 0,
             phaselock_pipeline,
             phaselock_uniform,
             phaselock_group,
@@ -1523,6 +1713,16 @@ impl VfxRenderer {
     /// Number of active quad VFX (tracers, muzzle flashes, sparks) currently staged for [`Self::draw`].
     pub fn active_quad_count(&self) -> usize {
         (self.active_quad_index_count / 6) as usize
+    }
+
+    /// Number of active alpha-blended ambient steam/smoke quads currently staged for [`Self::draw`].
+    pub fn active_ambient_alpha_quad_count(&self) -> usize {
+        (self.active_ambient_alpha_index_count / 6) as usize
+    }
+
+    /// Number of active additive ambient quads (sparks, dust motes, hologram wisps) currently staged for [`Self::draw`].
+    pub fn active_ambient_additive_quad_count(&self) -> usize {
+        (self.active_ambient_add_index_count / 6) as usize
     }
 
     /// True when the 3D Phaselock vortex mesh is staged for [`Self::draw`].
@@ -1548,6 +1748,22 @@ impl VfxRenderer {
         camera_up: [f32; 3],
         state: &VfxState,
     ) -> Result<usize, String> {
+        self.update_with_ambient(queue, view_proj, camera_pos, camera_right, camera_up, state, None)
+    }
+
+    /// Like [`Self::update`], additionally staging bounded alpha-blended steam/smoke wisps and HDR additive
+    /// ambient particles from `ambient` with zero per-frame GPU buffer reallocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_ambient(
+        &mut self,
+        queue: &wgpu::Queue,
+        view_proj: &Mat4,
+        camera_pos: [f32; 3],
+        camera_right: [f32; 3],
+        camera_up: [f32; 3],
+        state: &VfxState,
+        ambient: Option<&AmbientVfxState>,
+    ) -> Result<usize, String> {
         if !view_proj.is_finite() {
             return Err("VFX view_proj matrix is not finite".into());
         }
@@ -1563,6 +1779,26 @@ impl VfxRenderer {
             queue.write_buffer(&self.quad_vertex_buffer, 0, &vertex_bytes);
         }
         self.active_quad_index_count = u32::try_from(quad_count * 6).unwrap_or(0);
+
+        let (ambient_alpha_quads, ambient_add_quads) = if let Some(amb) = ambient
+            && !amb.is_empty()
+        {
+            let (alpha_bytes, alpha_n, add_bytes, add_n) =
+                build_ambient_vfx_vertices(camera_pos, camera_right, camera_up, amb)?;
+            if !alpha_bytes.is_empty() {
+                queue.write_buffer(&self.ambient_alpha_vertex_buffer, 0, &alpha_bytes);
+            }
+            if !add_bytes.is_empty() {
+                queue.write_buffer(&self.ambient_add_vertex_buffer, 0, &add_bytes);
+            }
+            self.active_ambient_alpha_index_count = u32::try_from(alpha_n * 6).unwrap_or(0);
+            self.active_ambient_add_index_count = u32::try_from(add_n * 6).unwrap_or(0);
+            (alpha_n, add_n)
+        } else {
+            self.active_ambient_alpha_index_count = 0;
+            self.active_ambient_add_index_count = 0;
+            (0, 0)
+        };
 
         if let Some(orb) = &state.phaselock
             && orb.is_valid()
@@ -1584,12 +1820,25 @@ impl VfxRenderer {
             self.phaselock_active = false;
         }
 
-        Ok(quad_count + usize::from(self.phaselock_active))
+        Ok(quad_count
+            + usize::from(self.phaselock_active)
+            + ambient_alpha_quads
+            + ambient_add_quads)
     }
 
-    /// Draws all staged 3D Phaselock vortex geometry and quad VFX into an active scene render pass
-    /// (`Depth32Float`, reverse-Z). Safe no-op when nothing is staged.
+    /// Draws all staged ambient atmospheric wisps, 3D Phaselock vortex geometry, and additive quad VFX into an
+    /// active scene render pass (`Depth32Float`, reverse-Z). Safe no-op when nothing is staged.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.active_ambient_alpha_index_count > 0 {
+            pass.set_pipeline(&self.alpha_quad_pipeline);
+            pass.set_bind_group(0, &self.quad_globals_group, &[]);
+            pass.set_vertex_buffer(0, self.ambient_alpha_vertex_buffer.slice(..));
+            pass.set_index_buffer(
+                self.quad_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            pass.draw_indexed(0..self.active_ambient_alpha_index_count, 0, 0..1);
+        }
         if self.phaselock_active && self.phaselock_index_count > 0 {
             pass.set_pipeline(&self.phaselock_pipeline);
             pass.set_bind_group(0, &self.phaselock_group, &[]);
@@ -1599,6 +1848,16 @@ impl VfxRenderer {
                 wgpu::IndexFormat::Uint32,
             );
             pass.draw_indexed(0..self.phaselock_index_count, 0, 0..1);
+        }
+        if self.active_ambient_add_index_count > 0 {
+            pass.set_pipeline(&self.quad_pipeline);
+            pass.set_bind_group(0, &self.quad_globals_group, &[]);
+            pass.set_vertex_buffer(0, self.ambient_add_vertex_buffer.slice(..));
+            pass.set_index_buffer(
+                self.quad_index_buffer.slice(..),
+                wgpu::IndexFormat::Uint32,
+            );
+            pass.draw_indexed(0..self.active_ambient_add_index_count, 0, 0..1);
         }
         if self.active_quad_index_count > 0 {
             pass.set_pipeline(&self.quad_pipeline);

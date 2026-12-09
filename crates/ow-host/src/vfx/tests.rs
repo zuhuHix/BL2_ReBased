@@ -426,3 +426,227 @@ fn loot_beams_emit_deterministic_vertical_pillar_and_gem_quads_and_reject_invali
     assert_eq!(state.loot_beam_count(), 0);
     assert!(state.is_empty());
 }
+
+#[test]
+fn ambient_vfx_vertices_pack_alpha_and_additive_streams_deterministically() {
+    use crate::ambient_vfx::{AmbientEmitter, AmbientEmitterKind, AmbientVfxState, MAX_AMBIENT_QUADS};
+
+    let emitters = vec![
+        AmbientEmitter {
+            level: "Test".into(),
+            path: "TheWorld.PersistentLevel.Emitter_0".into(),
+            template: "FX_ENV_Smoke.Particles.Sanctuary.Part_SewerSteam".into(),
+            kind: AmbientEmitterKind::SteamVent,
+            location: [280.0, 0.0, 10.0],
+            rotation: Rotator::default(),
+            scale: 1.0,
+            seed: 42,
+        },
+        AmbientEmitter {
+            level: "Test".into(),
+            path: "TheWorld.PersistentLevel.Emitter_1".into(),
+            template: "FX_ENV_Sanctuary.Particles.Part_DomeTop".into(),
+            kind: AmbientEmitterKind::HologramBeam,
+            location: [320.0, 20.0, 30.0],
+            rotation: Rotator::default(),
+            scale: 1.0,
+            seed: 99,
+        },
+    ];
+    let mut ambient = AmbientVfxState::from_emitters(emitters, true);
+    ambient.step(0.35);
+
+    let (alpha_a, alpha_n_a, add_a, add_n_a) = build_ambient_vfx_vertices(
+        [0.0, 0.0, 40.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        &ambient,
+    )
+    .unwrap();
+    let (alpha_b, alpha_n_b, add_b, add_n_b) = build_ambient_vfx_vertices(
+        [0.0, 0.0, 40.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        &ambient,
+    )
+    .unwrap();
+
+    assert_eq!((alpha_n_a, add_n_a), (alpha_n_b, add_n_b));
+    assert_eq!(alpha_a, alpha_b);
+    assert_eq!(add_a, add_b);
+    assert!(alpha_n_a > 0, "expected steam wisps in alpha stream");
+    assert!(add_n_a > 0, "expected hologram wisps + dust motes in additive stream");
+    assert!(alpha_n_a + add_n_a <= MAX_AMBIENT_QUADS);
+    assert_eq!(alpha_a.len(), alpha_n_a * 4 * VFX_VERTEX_BYTES);
+    assert_eq!(add_a.len(), add_n_a * 4 * VFX_VERTEX_BYTES);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn offscreen_wgpu_vfx_renders_ambient_alpha_steam_and_hdr_additive_particles() {
+    use crate::ambient_vfx::{AmbientEmitter, AmbientEmitterKind, AmbientVfxState};
+    use crate::render::SCENE_HDR_FORMAT;
+
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+
+    // 1. Validate pipeline creation and draw on the real HDR Rgba16Float scene format with zero validation errors.
+    let mut hdr_renderer = VfxRenderer::new(&device, SCENE_HDR_FORMAT).unwrap();
+    let camera = FlyCamera::at([0.0, 0.0, 40.0], Rotator::default());
+    let vp = camera.view_projection(64, 64).unwrap();
+    let cam_pos = [0.0, 0.0, 40.0];
+    let cam_right = [0.0, 1.0, 0.0];
+    let cam_up = [0.0, 0.0, 1.0];
+
+    let emitters = vec![
+        AmbientEmitter {
+            level: "Test".into(),
+            path: "TheWorld.PersistentLevel.Emitter_Steam".into(),
+            template: "FX_ENV_Smoke.Particles.Sanctuary.Part_SewerSteam".into(),
+            kind: AmbientEmitterKind::SteamVent,
+            location: [260.0, 0.0, -10.0],
+            rotation: Rotator::default(),
+            scale: 1.5,
+            seed: 7,
+        },
+        AmbientEmitter {
+            level: "Test".into(),
+            path: "TheWorld.PersistentLevel.Emitter_Holo".into(),
+            template: "FX_ENV_Sanctuary.Particles.Part_DomeTop".into(),
+            kind: AmbientEmitterKind::HologramBeam,
+            location: [240.0, 18.0, 20.0],
+            rotation: Rotator::default(),
+            scale: 1.0,
+            seed: 13,
+        },
+    ];
+    let mut ambient = AmbientVfxState::from_emitters(emitters, true);
+    ambient.step(0.5);
+    let empty_combat = VfxState::new();
+
+    let hdr_staged = hdr_renderer
+        .update_with_ambient(&queue, &vp, cam_pos, cam_right, cam_up, &empty_combat, Some(&ambient))
+        .unwrap();
+    assert!(hdr_staged > 0);
+    assert!(hdr_renderer.active_ambient_alpha_quad_count() > 0);
+    assert!(hdr_renderer.active_ambient_additive_quad_count() > 0);
+
+    let hdr_color = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("ambient vfx hdr color"),
+            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SCENE_HDR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    let hdr_depth = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("ambient vfx hdr depth"),
+            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("ambient vfx hdr test"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ambient vfx hdr pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &hdr_color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &hdr_depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        hdr_renderer.draw(&mut pass);
+    }
+    queue.submit([encoder.finish()]);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+    // 2. Validate visible rendered pixels on capturable Rgba8UnormSrgb target + reverse-Z occlusion.
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = VfxRenderer::new(&device, format).unwrap();
+    renderer
+        .update_with_ambient(&queue, &vp, cam_pos, cam_right, cam_up, &empty_combat, Some(&ambient))
+        .unwrap();
+
+    let render_once = |depth_clear: f32| -> Vec<u8> {
+        let depth_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("ambient vfx depth"),
+                size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        capture_with(&device, &queue, format, (64, 64), &mut |enc, view| {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ambient vfx pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(depth_clear),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            renderer.draw(&mut pass);
+            Ok(())
+        })
+        .unwrap()
+    };
+
+    let lit = render_once(0.0);
+    let non_black = lit.chunks_exact(4).filter(|p| p[0] > 5 || p[1] > 5 || p[2] > 5).count();
+    assert!(
+        non_black > 40,
+        "expected visible soft steam/holo/dust pixels, found {non_black}"
+    );
+
+    // Reverse-Z occlusion: depth=0.95 (closer than 200+ uu emitters) occludes all ambient quads cleanly.
+    let occluded = render_once(0.95);
+    assert!(
+        occluded.chunks_exact(4).all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0),
+        "reverse-Z depth test must occlude ambient particles behind closer geometry"
+    );
+
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}

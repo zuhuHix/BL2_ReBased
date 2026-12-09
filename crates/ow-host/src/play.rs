@@ -47,6 +47,7 @@ use ow_core::rand::GameRng;
 use ow_core::sim::DEFAULT_STEP_SECONDS;
 use ow_core::units::Rotator;
 
+use crate::ambient_vfx::AmbientVfxState;
 use crate::anim::arms::ArmsAction;
 use crate::anim::pawns::{Pawn, PawnLayer, PawnPoseState, PawnRole, SyncReport, WorldPawnSnapshot, loot_marker_pawn};
 use crate::audio::cues::{AudioBridgeStats, PlayAudioBridge};
@@ -2500,6 +2501,8 @@ pub struct PlayDrawer {
     weapons: Option<LoadoutVisuals>,
     /// Live 3D VFX state & renderer (muzzle flashes, bullet tracers, impact sparks, Phaselock orb; lanes G2/G4).
     vfx_state: VfxState,
+    /// Ambient Sanctuary particle emitters + camera-local sunlit Pandora dust motes (lane VP5).
+    ambient_vfx: Option<AmbientVfxState>,
     vfx_renderer: Option<VfxRenderer>,
     vfx_sim_time: Duration,
     /// Camera-space first-person weapon/arms feel offset `(pos_uu, [pitch, yaw, roll]_rad)` from the latest snapshot.
@@ -2575,6 +2578,7 @@ impl PlayDrawer {
             arms: None,
             weapons: None,
             vfx_state: VfxState::new(),
+            ambient_vfx: None,
             vfx_renderer: None,
             vfx_sim_time: Duration::ZERO,
             feel_offset: ([0.0; 3], [0.0; 3]),
@@ -2693,6 +2697,17 @@ impl PlayDrawer {
         self
     }
 
+    /// Attaches ambient level particle emitters + sunlit dust motes rendered in the HDR VFX pass (lane VP5).
+    pub fn with_ambient_vfx(mut self, ambient_vfx: AmbientVfxState) -> PlayDrawer {
+        self.ambient_vfx = Some(ambient_vfx);
+        self
+    }
+
+    /// Attached ambient VFX state, if any (lane VP5).
+    pub fn ambient_vfx(&self) -> Option<&AmbientVfxState> {
+        self.ambient_vfx.as_ref()
+    }
+
     /// Attaches a live-play [`PlayAudioBridge`] driven from [`PlayDrawer::snapshot`] (lane A3).
     pub fn with_audio(mut self, audio: PlayAudioBridge) -> PlayDrawer {
         self.report.borrow_mut().audio = Some(audio.stats());
@@ -2730,11 +2745,12 @@ impl PlayDrawer {
         let lighting = self.lighting;
         let feel_offset = self.feel_offset;
         let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
-        let (arms, weapons, vfx_renderer, vfx_state, pawns, ui, hud, loadout_hud) = (
+        let (arms, weapons, vfx_renderer, vfx_state, ambient_vfx, pawns, ui, hud, loadout_hud) = (
             &mut self.arms,
             &mut self.weapons,
             &mut self.vfx_renderer,
             &self.vfx_state,
+            self.ambient_vfx.as_ref(),
             &mut self.pawns,
             &mut self.ui,
             self.hud.as_ref(),
@@ -2746,7 +2762,8 @@ impl PlayDrawer {
             .is_some_and(WindowedUiLayer::has_bl2_hud)
             .then(|| Bl2HudState::from_play_snapshots(hud, loadout_hud));
         let mut bl2_hud_ready = false;
-        let has_vfx = vfx_renderer.is_some() && !vfx_state.is_empty();
+        let has_vfx = vfx_renderer.is_some()
+            && (!vfx_state.is_empty() || ambient_vfx.is_some_and(|a| !a.is_empty()));
         let mut rgba = match self.format {
             Some(format) if arms.is_some() || weapons.is_some() || pawns.is_some() || has_vfx || has_ui => {
                 crate::anim::arms::capture_with(device, queue, format, size, &mut |encoder, target| {
@@ -2765,6 +2782,7 @@ impl PlayDrawer {
                         weapons,
                         vfx_renderer,
                         vfx_state,
+                        ambient_vfx,
                         pawns,
                     )?;
                     if let Some(ui_layer) = ui.as_mut()
@@ -2839,6 +2857,7 @@ fn draw_world(
     weapons: &mut Option<LoadoutVisuals>,
     vfx_renderer: &mut Option<VfxRenderer>,
     vfx_state: &VfxState,
+    ambient_vfx: Option<&AmbientVfxState>,
     pawns: &mut Option<PawnLayer>,
 ) -> Result<(), String> {
     let mut draw_vfx = false;
@@ -2846,7 +2865,7 @@ fn draw_world(
         let [_, right_d, up_d] = rotator_axes(view.rotation);
         let right = [right_d[0] as f32, right_d[1] as f32, right_d[2] as f32];
         let up = [up_d[0] as f32, up_d[1] as f32, up_d[2] as f32];
-        if let Ok(quads) = vfx.update(queue, vp, view.eye, right, up, vfx_state) {
+        if let Ok(quads) = vfx.update_with_ambient(queue, vp, view.eye, right, up, vfx_state, ambient_vfx) {
             draw_vfx = quads > 0;
         }
     }
@@ -3019,7 +3038,11 @@ impl Drawer for PlayDrawer {
         let vfx_dt = snapshot.sim_time.saturating_sub(self.vfx_sim_time).as_secs_f32();
         self.vfx_sim_time = snapshot.sim_time;
         if vfx_dt.is_finite() && vfx_dt > 0.0 {
-            self.vfx_state.step(vfx_dt.min(0.25));
+            let clamped = vfx_dt.min(0.25);
+            self.vfx_state.step(clamped);
+            if let Some(ambient) = &mut self.ambient_vfx {
+                ambient.step(clamped);
+            }
         }
         let audio_dt = match self.audio_sim_time.replace(snapshot.sim_time) {
             Some(prev) => {
@@ -3175,6 +3198,7 @@ impl Drawer for PlayDrawer {
             &mut self.weapons,
             &mut self.vfx_renderer,
             &self.vfx_state,
+            self.ambient_vfx.as_ref(),
             &mut self.pawns,
         )?;
         let mut ui_rendered = false;
