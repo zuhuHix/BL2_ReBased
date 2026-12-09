@@ -2252,3 +2252,118 @@ fn specular_rim_and_height_fog_render_without_validation_errors() {
 
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn bl2_normal_depth_ink_outlines_90_deg_corner_without_floor_banding_or_sky_halos() {
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let camera = FlyCamera::at([0.0; 3], Rotator::default());
+    let vp = camera.view_projection(96, 96).unwrap();
+
+    // Two unlit white walls meeting at a continuous-depth 90-degree vertical corner along Y = 0 (at X = 180):
+    // - Left wall runs from (X=240, Y=-60) to (X=180, Y=0)
+    // - Right wall runs from (X=180, Y=0) to (X=240, Y=60)
+    // Plus a flat horizontal floor at Z = -36 viewed at a grazing angle (X in [80..240], Y in [-120..120]).
+    // Because every surface is identical unlit white [255,255,255], luminance Sobel is strictly 0 everywhere:
+    // the 90-degree corner crease MUST be detected purely by reconstructed view-space normals!
+    let v = |pos: [f32; 3], normal: [f32; 3]| Vertex {
+        position: pos,
+        normal,
+        uv: [0.5, 0.5],
+        lightmap_uv: [0.0, 0.0],
+    };
+    let n_left = [-0.7071, -0.7071, 0.0];
+    let n_right = [-0.7071, 0.7071, 0.0];
+    let n_floor = [0.0, 0.0, 1.0];
+    let corner_mesh = MeshData {
+        path: "Meshes.CornerAndFloor".into(),
+        vertices: vec![
+            // Left wall
+            v([40.0, -60.0, -36.0], n_left),
+            v([-20.0, 0.0, -36.0], n_left),
+            v([-20.0, 0.0, 36.0], n_left),
+            v([40.0, -60.0, 36.0], n_left),
+            // Right wall
+            v([-20.0, 0.0, -36.0], n_right),
+            v([40.0, 60.0, -36.0], n_right),
+            v([40.0, 60.0, 36.0], n_right),
+            v([-20.0, 0.0, 36.0], n_right),
+            // Grazing flat floor at Z = -36 extending from world X = 15 (past bottom of screen) to X = 240
+            v([-185.0, -160.0, -36.0], n_floor),
+            v([-185.0, 160.0, -36.0], n_floor),
+            v([40.0, 160.0, -36.0], n_floor),
+            v([40.0, -160.0, -36.0], n_floor),
+        ],
+        indices: vec![
+            0, 1, 2, 0, 2, 3, // left wall
+            4, 5, 6, 4, 6, 7, // right wall
+            8, 9, 10, 8, 10, 11, // flat floor
+        ],
+        sections: vec![SectionRange {
+            first_index: 0,
+            index_count: 18,
+        }],
+        lightmap_uvs: true,
+    };
+    let (mut p, _) = plan(corner_mesh, [1.0; 3], true);
+    p.slots = vec![unlit(0, Blend::Opaque)];
+    p.batches[0].key.material = Some(0);
+    let mut src = |_: &str| solid_texture([255, 255, 255, 255]);
+    let mut r = SceneRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &p,
+        Lighting::viewer(),
+        &mut src,
+    )
+    .unwrap();
+
+    let with_ink = r.capture(&device, &queue, (96, 96), &vp, [0.0; 3]).unwrap();
+    r.set_ink_outlines(false);
+    let without_ink = r.capture(&device, &queue, (96, 96), &vp, [0.0; 3]).unwrap();
+
+    let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let off = (y * 96 + x) * 4;
+        [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+    };
+
+    // 1. Sky above the corner must have strictly zero ink halos (bit-for-bit identical).
+    assert_eq!(px(&with_ink, 48, 2), px(&without_ink, 48, 2), "sky top center must be untouched");
+    assert_eq!(px(&with_ink, 4, 4), px(&without_ink, 4, 4), "sky top left must be untouched");
+
+    // 2. Along the middle row (y = 48), the 90-degree vertical corner near center (x in 45..51) must be crisply inked!
+    let mut corner_inked = 0usize;
+    for x in 45..=51 {
+        let a = px(&with_ink, x, 48);
+        let b = px(&without_ink, x, 48);
+        if b[0] == 255 && i32::from(a[0]) + 40 < i32::from(b[0]) {
+            corner_inked += 1;
+        }
+    }
+    assert!(
+        corner_inked >= 1,
+        "expected crisp normal-angle comic ink line along the 90-degree corner seam, found {corner_inked}"
+    );
+
+    // 3. Flat wall interiors away from the corner (x = 34 and x = 62, y = 48) must stay pure un-inked white.
+    assert_eq!(px(&with_ink, 34, 48), [255, 255, 255, 255], "left flat wall interior must have zero false ink");
+    assert_eq!(px(&with_ink, 62, 48), [255, 255, 255, 255], "right flat wall interior must have zero false ink");
+
+    // 4. Flat grazing floor interior (y in 78..90, x in 32..64) must have zero false moire or banding lines.
+    for y in 78..90 {
+        for x in 32..64 {
+            let b = px(&without_ink, x, y);
+            if b == [255, 255, 255, 255] {
+                assert_eq!(
+                    px(&with_ink, x, y),
+                    [255, 255, 255, 255],
+                    "flat grazing floor at ({x}, {y}) must have zero false banding"
+                );
+            }
+        }
+    }
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}

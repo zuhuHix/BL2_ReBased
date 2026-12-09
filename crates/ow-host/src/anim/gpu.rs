@@ -68,6 +68,16 @@ pub const DEFAULT_SKINNED_INK_STRENGTH: f32 = 0.55;
 /// Lighter grazing-angle comic ink contour strength on `Master_Gun` weapons so thin curved parts keep crisp outlines
 /// without turning into solid black silhouettes (`UNVERIFIED` host stylized shading).
 pub const DEFAULT_WEAPON_INK_STRENGTH: f32 = 0.35;
+/// Default soft-satin Blinn-Phong specular intensity for character skin, gloves, and cloth (`UNVERIFIED`).
+pub const DEFAULT_SKINNED_SPECULAR_INTENSITY: f32 = 0.14;
+/// Default Blinn-Phong specular power for character skin, gloves, and cloth (`UNVERIFIED`).
+pub const DEFAULT_SKINNED_SPECULAR_POWER: f32 = 18.0;
+/// Default sky-tinted Borderlands 2 comic silhouette rim strength for character/NPC meshes (`UNVERIFIED`).
+pub const DEFAULT_SKINNED_RIM_STRENGTH: f32 = 0.22;
+/// Default Blinn-Phong metallic specular intensity for `Master_Gun` weapons (`UNVERIFIED`).
+pub const DEFAULT_WEAPON_SPECULAR_INTENSITY: f32 = 0.48;
+/// Default sky-tinted Borderlands 2 comic silhouette rim strength for first-person weapons (`UNVERIFIED`).
+pub const DEFAULT_WEAPON_RIM_STRENGTH: f32 = 0.24;
 
 const SHADER: &str = r#"
 struct Params {
@@ -134,7 +144,7 @@ struct SkinMaterial {
     flags: vec4<f32>,
     // 3: x = master_gun_enabled, y = use_masks_tex, z = use_pattern_tex, w = diffuse_scale
     mg_flags: vec4<f32>,
-    // 4: x = use_decal_tex, y = use_reflect_tex, z = unused, w = unused
+    // 4: x = use_decal_tex, y = use_reflect_tex, z = specular_intensity, w = specular_power (non-Master_Gun)
     mg_flags2: vec4<f32>,
     // 5: xyz = p_DColor, w = p_HighlightsIntensity
     mg_dcolor_hi: vec4<f32>,
@@ -156,7 +166,7 @@ struct SkinMaterial {
     mg_pattern_ch_scale: vec4<f32>,
     // 17: xy = pattern UV scale, zw = pattern UV offset
     mg_pattern_uv: vec4<f32>,
-    // 18: xyz = p_PatternChannel static component mask (0/1 RGB), w = unused
+    // 18: xyz = p_PatternChannel static component mask (0/1 RGB), w = metallic (0..1)
     mg_pattern_mask: vec4<f32>,
     // 19: xyz = p_DecalColor, w = p_DecalRotate
     mg_decal_color: vec4<f32>,
@@ -168,7 +178,7 @@ struct SkinMaterial {
     mg_decal_mask: vec4<f32>,
     // 23: xyz = p_ReflectColor, w = ink_strength (0..1)
     mg_reflect_color: vec4<f32>,
-    // 24: xyz = p_ReflectionChannelScale, w = unused
+    // 24: xyz = p_ReflectionChannelScale, w = rim_strength (0..1)
     mg_reflect_ch_scale: vec4<f32>,
 };
 
@@ -312,6 +322,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let dp2 = dpdy(in.world_pos);
     let duv1 = dpdx(in.uv);
     let duv2 = dpdy(in.uv);
+    let raw_n_len = max(length(in.normal), 1e-6);
+    let raw_n_u = in.normal / raw_n_len;
+    let dn_x = dpdx(raw_n_u);
+    let dn_y = dpdy(raw_n_u);
+    let norm_bevel_grad = length(dn_x) + length(dn_y);
     let mask_v = fract(in.uv.y);
     let mask_h = max(f32(textureDimensions(masks_tex).y), 2.0);
     let mask_pad = min(0.5 / mask_h, 0.24);
@@ -482,70 +497,142 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let sky = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, shaded_n.z * 0.5 + 0.5);
     let light = (sky + sun) * globals.params.x;
 
-    // Subtle specular glint, Fresnel rim, and comic ink edge contour.
+    // Crisp Blinn-Phong metallic specular + Fresnel, BL2 comic rim lighting, and bevel/silhouette ink contours (UNVERIFIED).
     var spec_rgb = vec3<f32>(0.0, 0.0, 0.0);
     var rim_rgb = vec3<f32>(0.0, 0.0, 0.0);
     var ink_alpha = 0.0;
     if (has_eye) {
+        let is_mg = material.mg_flags.x > 0.5;
+        let use_masks = is_mg && (material.mg_flags.y > 0.5);
+        let use_reflect = is_mg && (material.mg_flags2.y > 0.5);
         let ndotv_shaded = clamp(dot(shaded_n, v_dir), 0.0, 1.0);
         let ndotv_geom = clamp(dot(unit, v_dir), 0.0, 1.0);
+        let spec_intensity = clamp(material.mg_flags2.z, 0.0, 2.0);
+        let rim_strength = clamp(material.mg_reflect_ch_scale.w, 0.0, 1.0);
+        let low_mask = clamp(light_mask.g * material.mg_sh_a.w, 0.0, 1.0);
+        let ao_spec = select(1.0, clamp(1.0 - low_mask * 0.65, 0.25, 1.0), use_masks);
 
+        var sun_vis = 0.0;
+        var ndoth = 0.0;
         if (has_sun && material.flags.w <= 0.5) {
+            let sun_ndotl = max(dot(shaded_n, sun_u), 0.0);
+            sun_vis = smoothstep(0.0, 0.12, sun_ndotl);
             let half_raw = sun_u + v_dir;
             let half_len = length(half_raw);
             if (half_len > 1e-5) {
                 let h_dir = half_raw / half_len;
-                let ndoth = clamp(dot(shaded_n, h_dir), 0.0, 1.0);
-                if (ndoth > 0.0) {
-                    if (material.mg_flags.x > 0.5) {
-                        // Compiled Master_Gun light pass adds a subtle pow(R.L, 15) glint; primary shine is P_SimpleReflect.
-                        let glint_scale = select(0.14, 0.06, material.mg_flags2.y > 0.5);
-                        let spec_val = pow(ndoth, 18.0) * glint_scale;
-                        spec_rgb = globals.sun.rgb * globals.params.x * vec3<f32>(spec_val);
-                    } else if (material.flags.x > 0.5 || material.flags.y > 0.5) {
-                        let spec_val = pow(ndoth, 28.0) * 0.14;
-                        spec_rgb = globals.sun.rgb * globals.params.x * vec3<f32>(spec_val);
-                    }
-                }
+                ndoth = clamp(dot(shaded_n, h_dir), 0.0, 1.0);
             }
         }
 
         if (material.flags.w <= 0.5) {
-            let rim_scale = select(0.14, 0.08, material.mg_flags.x > 0.5);
-            let rim = pow(max(1.0 - ndotv_shaded, 0.0), 3.4) * rim_scale;
-            rim_rgb = (globals.sky_upper.rgb + globals.sun.rgb * 0.25) * globals.params.x * rim;
+            if (is_mg) {
+                let refl_w = select(
+                    0.55,
+                    squared_weight(zone_mask, material.mg_reflect_ch_scale.rgb),
+                    use_masks,
+                );
+                let metal_param = clamp(material.mg_pattern_mask.w, 0.0, 1.0);
+                let metal_w = select(
+                    clamp(metal_param, 0.25, 1.0),
+                    clamp(refl_w * 0.68 + light_mask.r * 0.34, 0.18, 1.0),
+                    use_masks,
+                );
+                let rcs_m = clamp(material.mg_pattern_ch_scale.w, 0.0, 1.0);
+                let f0 = mix(0.04, 0.68, metal_w * mix(0.45, 1.0, rcs_m));
+                let fresnel = f0 + (1.0 - f0) * pow(max(1.0 - ndotv_shaded, 0.0), 4.0);
+                let refl_tint = clamp(material.mg_reflect_color.rgb, vec3<f32>(0.35), vec3<f32>(1.5));
+                let metal_tint = clamp(base_rgb * 1.25 + vec3<f32>(0.16), vec3<f32>(0.25), vec3<f32>(1.6)) * refl_tint;
+                let spec_tint = mix(vec3<f32>(1.0), metal_tint, metal_w * rcs_m * 0.65);
+
+                let base_pow = clamp(material.mg_sh_c.w, 4.0, 96.0);
+                let spec_pow = select(base_pow, clamp(base_pow * (0.85 + 0.55 * light_mask.r), 6.0, 112.0), use_masks);
+                let refl_balance = select(0.90, 0.55, use_reflect);
+                let sun_spec = select(
+                    0.0,
+                    pow(ndoth, spec_pow) * sun_vis * spec_intensity * refl_balance * mix(0.65, 1.20, fresnel) * ao_spec,
+                    ndoth > 0.0 && sun_vis > 0.0,
+                );
+                let sky_refl_up = smoothstep(-0.05, 0.85, r_world.z);
+                let sky_sheen_scale = select(0.16, 0.09, use_reflect) * sky_refl_up * fresnel * metal_w * ao_spec;
+                spec_rgb = (globals.sun.rgb * sun_spec + globals.sky_upper.rgb * sky_sheen_scale)
+                    * globals.params.x
+                    * spec_tint;
+            } else if (material.flags.x > 0.5 || material.flags.y > 0.5) {
+                // Calibrated satin dielectric for Maya's arms/gloves & NPCs, or metallic steel for scopes/optics.
+                let metallic = clamp(material.mg_pattern_mask.w, 0.0, 1.0);
+                let f0 = mix(0.04, 0.60, metallic);
+                let fresnel = f0 + (1.0 - f0) * pow(max(1.0 - ndotv_shaded, 0.0), 4.0);
+                let spec_pow = clamp(material.mg_flags2.w, 4.0, 96.0);
+                let spec_tint = mix(vec3<f32>(1.0), clamp(base_rgb * 1.15 + vec3<f32>(0.12), vec3<f32>(0.2), vec3<f32>(1.5)), metallic * 0.75);
+                let sun_spec = select(
+                    0.0,
+                    pow(ndoth, spec_pow) * sun_vis * spec_intensity * mix(0.55, 1.25, fresnel),
+                    ndoth > 0.0 && sun_vis > 0.0,
+                );
+                let sky_refl_up = smoothstep(0.0, 0.90, r_world.z);
+                let sky_sheen = sky_refl_up * fresnel * metallic * 0.14;
+                spec_rgb = (globals.sun.rgb * sun_spec + globals.sky_upper.rgb * sky_sheen)
+                    * globals.params.x
+                    * spec_tint;
+            }
+
+            // Borderlands 2 sky-tinted comic rim lighting on weapon & character silhouettes.
+            if (rim_strength > 0.0) {
+                let rim_fresnel = pow(max(1.0 - ndotv_shaded, 0.0), 3.0);
+                let up_bias = clamp(shaded_n.z * 0.45 + 0.65, 0.25, 1.0);
+                let sun_bias = select(0.65, 0.55 + 0.45 * max(dot(shaded_n, sun_u), 0.0), has_sun);
+                let rim_color = globals.sky_upper.rgb * 0.85 + globals.sun.rgb * 0.30;
+                rim_rgb = rim_color * globals.params.x * (rim_fresnel * up_bias * sun_bias * rim_strength * ao_spec);
+            }
         }
 
-        // Crisp view-angle grazing comic ink contour (fades out past 2200 uu so distant pawns stay clean).
-        // Master_Gun weapons use a slightly tighter grazing band so thin curved alien fins stay legible.
+        // Clean viewmodel & NPC comic ink contours (grazing silhouette + crisp mechanical bevel creases).
         let ink_strength = clamp(material.mg_reflect_color.w, 0.0, 1.0);
         if (ink_strength > 0.0) {
-            let contour_n = mix(ndotv_geom, ndotv_shaded, 0.25);
-            let edge_lo = select(0.06, 0.03, material.mg_flags.x > 0.5);
-            let edge_hi = select(0.26, 0.19, material.mg_flags.x > 0.5);
+            let contour_n = mix(ndotv_geom, ndotv_shaded, 0.30);
+            let edge_lo = select(0.05, 0.03, is_mg);
+            let edge_hi = select(0.24, 0.17, is_mg);
             let grazing = 1.0 - smoothstep(edge_lo, edge_hi, contour_n);
+            let bevel_fade = 1.0 - smoothstep(180.0, 1200.0, eye_dist);
+            let bevel_weight = select(0.35, 0.62, is_mg);
+            let bevel_ink = smoothstep(0.42, 0.92, norm_bevel_grad) * bevel_weight * bevel_fade;
             let dist_fade = 1.0 - smoothstep(1400.0, 2400.0, eye_dist);
-            ink_alpha = clamp(grazing * ink_strength * dist_fade, 0.0, 0.65);
+            ink_alpha = clamp(max(grazing, bevel_ink) * ink_strength * dist_fade, 0.0, 0.68);
         }
     }
 
-    // Emissive glow: on Master_Gun without a separate emissive texture, p_NormalScopesEmissive.b masks p_EmissiveColor.
+    // Emissive glow: hue-preserving HDR boost (> 1.0 linear ready for bloom, crisp in SDR; UNVERIFIED).
+    // On Master_Gun without a separate emissive texture, p_NormalScopesEmissive.b masks p_EmissiveColor.
     var emis_rgb = vec3<f32>(0.0, 0.0, 0.0);
     if (material.flags.w <= 0.5) {
         if (material.mg_flags.x > 0.5 && material.flags.z <= 0.5) {
             if (material.flags.y > 0.5) {
-                emis_rgb = clamp(material.emissive_and_clip.rgb * norm_sample.b, vec3<f32>(0.0), vec3<f32>(4.0));
+                let raw_mg_emis = max(material.emissive_and_clip.rgb * norm_sample.b, vec3<f32>(0.0));
+                let boosted = raw_mg_emis * 1.25;
+                let peak_e = max(boosted.r, max(boosted.g, boosted.b));
+                if (peak_e > 1.8) {
+                    emis_rgb = boosted * ((1.8 + (peak_e - 1.8) * 0.35) / peak_e);
+                } else {
+                    emis_rgb = boosted;
+                }
             }
         } else {
             let emis_tex = select(vec3<f32>(1.0, 1.0, 1.0), emis_sample, material.flags.z > 0.5);
             let raw_emis = max(emis_tex * material.emissive_and_clip.rgb, vec3<f32>(0.0));
-            emis_rgb = raw_emis / (vec3<f32>(1.0) + raw_emis * 0.25);
+            let boosted = raw_emis * 1.15;
+            let peak_e = max(boosted.r, max(boosted.g, boosted.b));
+            if (peak_e > 1.4) {
+                emis_rgb = boosted * ((1.4 + (peak_e - 1.4) * 0.35) / peak_e);
+            } else {
+                emis_rgb = boosted;
+            }
         }
     }
 
     var out_rgb = base_rgb * light + spec_rgb + rim_rgb + emis_rgb;
     if (ink_alpha > 0.0) {
-        let ink_color = vec3<f32>(0.035, 0.035, 0.04);
+        let ink_color = vec3<f32>(0.025, 0.025, 0.032);
         out_rgb = mix(out_rgb, ink_color, ink_alpha);
     }
     return vec4<f32>(out_rgb, 1.0);
@@ -674,6 +761,14 @@ pub struct SkinnedMaterialSpec {
     pub master_gun: Option<MasterGunGpuParams>,
     /// Grazing-angle comic ink contour strength in `0.0..=1.0` (default [`DEFAULT_SKINNED_INK_STRENGTH`]).
     pub ink_strength: f32,
+    /// Blinn-Phong specular intensity multiplier in `0.0..=2.0` (default [`DEFAULT_SKINNED_SPECULAR_INTENSITY`]).
+    pub specular_intensity: f32,
+    /// Blinn-Phong specular exponent for non-`Master_Gun` sections in `2.0..=128.0` (default [`DEFAULT_SKINNED_SPECULAR_POWER`]).
+    pub specular_power: f32,
+    /// Metallic Fresnel weight in `0.0..=1.0` (`0.0` soft dielectric skin/cloth, higher for metallic gun receivers/scopes).
+    pub metallic: f32,
+    /// Sky-tinted Borderlands 2 comic silhouette rim strength in `0.0..=1.0` (default [`DEFAULT_SKINNED_RIM_STRENGTH`]).
+    pub rim_strength: f32,
 }
 
 impl Default for SkinnedMaterialSpec {
@@ -694,6 +789,10 @@ impl From<SkinnedMaterialInput> for SkinnedMaterialSpec {
             decal_address: [TexAddressMode::Wrap; 2],
             master_gun: None,
             ink_strength: DEFAULT_SKINNED_INK_STRENGTH,
+            specular_intensity: DEFAULT_SKINNED_SPECULAR_INTENSITY,
+            specular_power: DEFAULT_SKINNED_SPECULAR_POWER,
+            metallic: 0.0,
+            rim_strength: DEFAULT_SKINNED_RIM_STRENGTH,
         }
     }
 }
@@ -775,6 +874,29 @@ impl SkinnedMaterialSpec {
 
     pub fn with_ink_strength(mut self, ink_strength: f32) -> Self {
         self.ink_strength = ink_strength;
+        self
+    }
+
+    pub fn with_specular_intensity(mut self, specular_intensity: f32) -> Self {
+        self.specular_intensity = specular_intensity;
+        self
+    }
+
+    pub fn with_specular_power(mut self, specular_power: f32) -> Self {
+        self.specular_power = specular_power;
+        if let Some(mg) = self.master_gun.as_mut() {
+            mg.spec_power = specular_power;
+        }
+        self
+    }
+
+    pub fn with_metallic(mut self, metallic: f32) -> Self {
+        self.metallic = metallic;
+        self
+    }
+
+    pub fn with_rim_strength(mut self, rim_strength: f32) -> Self {
+        self.rim_strength = rim_strength;
         self
     }
 }
@@ -1039,6 +1161,10 @@ fn pack_material_uniform(
     use_decal: bool,
     use_reflect: bool,
     ink_strength: f32,
+    specular_intensity: f32,
+    specular_power: f32,
+    metallic: f32,
+    rim_strength: f32,
 ) -> [u8; MATERIAL_BYTES as usize] {
     let mg = master_gun.map(MasterGunGpuParams::sanitized).unwrap_or_default();
     let mg_enabled = if mg.enabled { 1.0f32 } else { 0.0 };
@@ -1051,6 +1177,26 @@ fn pack_material_uniform(
     } else {
         DEFAULT_SKINNED_INK_STRENGTH
     };
+    let spec_int = if specular_intensity.is_finite() {
+        specular_intensity.clamp(0.0, 2.0)
+    } else {
+        DEFAULT_SKINNED_SPECULAR_INTENSITY
+    };
+    let spec_pow = if specular_power.is_finite() {
+        specular_power.clamp(2.0, 128.0)
+    } else {
+        DEFAULT_SKINNED_SPECULAR_POWER
+    };
+    let metal = if metallic.is_finite() {
+        metallic.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let rim = if rim_strength.is_finite() {
+        rim_strength.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_SKINNED_RIM_STRENGTH
+    };
     let raw: [f32; (MATERIAL_BYTES / 4) as usize] = [
         // 0: diffuse_color (w = detail_channel)
         diffuse_color[0], diffuse_color[1], diffuse_color[2], mg.detail_channel as f32,
@@ -1060,8 +1206,8 @@ fn pack_material_uniform(
         flags[0], flags[1], flags[2], flags[3],
         // 3: mg_flags
         mg_enabled, masks_flag, pattern_flag, mg.diffuse_scale,
-        // 4: mg_flags2
-        decal_flag, reflect_flag, 0.0, 0.0,
+        // 4: mg_flags2 (z = specular_intensity, w = specular_power)
+        decal_flag, reflect_flag, spec_int, spec_pow,
         // 5: mg_dcolor_hi
         mg.d_color[0], mg.d_color[1], mg.d_color[2], mg.highlights_intensity,
         // 6-8: Zone A
@@ -1082,8 +1228,8 @@ fn pack_material_uniform(
         mg.pattern_channel_scale[0], mg.pattern_channel_scale[1], mg.pattern_channel_scale[2], mg.reflect_color_scale,
         // 17: mg_pattern_uv
         mg.pattern_scale_offset[0], mg.pattern_scale_offset[1], mg.pattern_scale_offset[2], mg.pattern_scale_offset[3],
-        // 18: mg_pattern_mask
-        mg.pattern_channels[0], mg.pattern_channels[1], mg.pattern_channels[2], 0.0,
+        // 18: mg_pattern_mask (w = metallic)
+        mg.pattern_channels[0], mg.pattern_channels[1], mg.pattern_channels[2], metal,
         // 19: mg_decal_color (w = decal_rotate)
         mg.decal_color[0], mg.decal_color[1], mg.decal_color[2], mg.decal_rotate,
         // 20: mg_decal_ch_scale (w = replace_decal)
@@ -1094,8 +1240,8 @@ fn pack_material_uniform(
         mg.decal_channels[0], mg.decal_channels[1], mg.decal_channels[2], mg.use_full_color_decal,
         // 23: mg_reflect_color (w = ink_strength)
         mg.reflect_color[0], mg.reflect_color[1], mg.reflect_color[2], ink,
-        // 24: mg_reflect_ch_scale
-        mg.reflect_channel_scale[0], mg.reflect_channel_scale[1], mg.reflect_channel_scale[2], 0.0,
+        // 24: mg_reflect_ch_scale (w = rim_strength)
+        mg.reflect_channel_scale[0], mg.reflect_channel_scale[1], mg.reflect_channel_scale[2], rim,
     ];
     let mut out = [0u8; MATERIAL_BYTES as usize];
     for (i, v) in raw.iter().enumerate() {
@@ -1613,6 +1759,10 @@ impl SkinnedMesh {
                 false,
                 false,
                 DEFAULT_SKINNED_INK_STRENGTH,
+                DEFAULT_SKINNED_SPECULAR_INTENSITY,
+                DEFAULT_SKINNED_SPECULAR_POWER,
+                0.0,
+                DEFAULT_SKINNED_RIM_STRENGTH,
             ),
         );
 
@@ -1793,6 +1943,26 @@ impl SkinnedMesh {
                     "material[{i}].ink_strength must be finite and in 0.0..=1.0"
                 ));
             }
+            if !(spec.specular_intensity.is_finite() && (0.0..=2.0).contains(&spec.specular_intensity)) {
+                return Err(format!(
+                    "material[{i}].specular_intensity must be finite and in 0.0..=2.0"
+                ));
+            }
+            if !(spec.specular_power.is_finite() && (2.0..=128.0).contains(&spec.specular_power)) {
+                return Err(format!(
+                    "material[{i}].specular_power must be finite and in 2.0..=128.0"
+                ));
+            }
+            if !(spec.metallic.is_finite() && (0.0..=1.0).contains(&spec.metallic)) {
+                return Err(format!(
+                    "material[{i}].metallic must be finite and in 0.0..=1.0"
+                ));
+            }
+            if !(spec.rim_strength.is_finite() && (0.0..=1.0).contains(&spec.rim_strength)) {
+                return Err(format!(
+                    "material[{i}].rim_strength must be finite and in 0.0..=1.0"
+                ));
+            }
         }
         // Populate canonical 1x1 fallback textures (flat normal [128,128,255,255], zero masks, identity pattern, transparent decal).
         write_1x1_rgba(queue, &self.dummy_srgb_tex, [0, 0, 0, 255]);
@@ -1861,6 +2031,10 @@ impl SkinnedMesh {
                 uploaded_decal.is_some(),
                 uploaded_reflect.is_some(),
                 spec.ink_strength,
+                spec.specular_intensity,
+                spec.specular_power,
+                spec.metallic,
+                spec.rim_strength,
             );
 
             let diff_view = uploaded_diff.as_ref().unwrap_or(&self.dummy_srgb);

@@ -2818,8 +2818,15 @@ impl SceneRenderer {
         self.last_visible_blended = visible_blended;
         self.last_culled_blended = culled_blended;
         self.last_state_binds = state_binds;
-        self.postprocess
-            .encode_resolve(device, queue, encoder, target, size, crate::camera::NEAR);
+        self.postprocess.encode_resolve(
+            device,
+            queue,
+            encoder,
+            target,
+            size,
+            view_proj,
+            crate::camera::NEAR,
+        );
     }
 
     /// Draws one frame into a texture of its own and reads it back: `width` x `height` RGBA bytes, rows top first.

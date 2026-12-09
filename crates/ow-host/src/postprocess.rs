@@ -13,6 +13,9 @@
 
 use ow_assets::texture::TextureAsset;
 
+use crate::frame::Mat4;
+pub use crate::ink::DEFAULT_WORLD_INK_STRENGTH;
+use crate::ink::{BL2_INK_HELPERS_WGSL, InkParams};
 use crate::lighting::PostProcessSettings;
 use crate::render::{CLEAR, DEPTH_FORMAT, capture_order};
 
@@ -23,9 +26,6 @@ pub const SCENE_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Flo
 /// Expected dimensions of a UE3 unwrapped 16x16x16 colour-grading lookup table (`ColorGrading_LookupTable`).
 pub const LUT_WIDTH: u32 = 256;
 pub const LUT_HEIGHT: u32 = 16;
-
-/// Default comic ink outline strength applied over world geometry (**UNVERIFIED** host stylized post-process).
-pub const DEFAULT_WORLD_INK_STRENGTH: f32 = 1.0;
 
 /// Default reverse-Z SSAO strength in `[0.0, 1.0]` (**UNVERIFIED** host approximation; capped to keep
 /// crevice darkening subtle at ~0.28-0.36 max without crushing shadows).
@@ -127,10 +127,11 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Final fullscreen HDR resolve shader: combines reverse-Z SSAO, quarter-res bloom composite,
-/// ACES filmic tone mapping, BL2 colour grading (256x16 3D LUT or Shadows/MidTones/HighLights/Desaturation),
-/// and the existing comic ink outline pass (preserving `INK_SHADER` behavior).
-const RESOLVE_SHADER: &str = r#"
+/// Final fullscreen HDR resolve shader prefix (uniforms, bindings, ACES filmic tone map, 256x16 LUT &
+/// procedural BL2 grading, and reverse-Z SSAO); composed with [`crate::ink::BL2_INK_HELPERS_WGSL`] and
+/// [`RESOLVE_SHADER_ENTRY`] so the unified resolve pass shares the exact BL2 2nd-order normal+depth comic ink
+/// algorithm from `crate::ink`.
+const RESOLVE_SHADER_PREFIX: &str = r#"
 struct ResolveParams {
     // x = width, y = height, z = near_plane, w = ink_strength
     size_near_ink: vec4<f32>,
@@ -146,8 +147,8 @@ struct ResolveParams {
     mid_tones: vec4<f32>,
     // xyz = Scene_HighLights, w = unused
     high_lights: vec4<f32>,
-    // reserved
-    reserved: vec4<f32>,
+    // x = inv_fx, y = inv_fy, z = normal_weight, w = detail_weight (from crate::ink::InkParams)
+    ink_proj_weights: vec4<f32>,
 };
 
 @group(0) @binding(0) var scene_color: texture_2d<f32>;
@@ -178,12 +179,6 @@ fn clamp_coord(c: vec2<i32>, max_c: vec2<i32>) -> vec2<i32> {
 
 fn load_depth(c: vec2<i32>, max_c: vec2<i32>) -> f32 {
     return textureLoad(scene_depth, clamp_coord(c, max_c), 0);
-}
-
-fn load_luma(c: vec2<i32>, max_c: vec2<i32>) -> f32 {
-    let rgb = textureLoad(scene_color, clamp_coord(c, max_c), 0).rgb;
-    let lin = max(dot(rgb, vec3<f32>(0.299, 0.587, 0.114)), 0.0);
-    return sqrt(lin);
 }
 
 // Fitted ACES filmic tone curve (UNVERIFIED host visual approximation), normalized so crisp
@@ -305,55 +300,9 @@ fn compute_reverse_z_ssao(c: vec2<i32>, max_c: vec2<i32>, d_c: f32, z_c: f32, po
     let darkening = clamp(avg_occ * ao_strength * dist_fade, 0.0, 0.38);
     return 1.0 - darkening;
 }
+"#;
 
-// Preserves INK_SHADER edge algorithm (clean-room reverse-Z depth Laplacian + luminance Sobel; UNVERIFIED).
-fn compute_ink_alpha(c: vec2<i32>, max_c: vec2<i32>, d_c: f32) -> f32 {
-    let ink_strength = pp.size_near_ink.w;
-    if (!(d_c > 1e-6) || !(ink_strength > 0.0)) {
-        return 0.0;
-    }
-    let z_c = min(pp.size_near_ink.z / d_c, 12000.0);
-    let depth_fade = 1.0 - smoothstep(2200.0, 5200.0, z_c);
-    if (depth_fade <= 1e-4) {
-        return 0.0;
-    }
-
-    let d_tl = load_depth(c + vec2<i32>(-1, -1), max_c);
-    let d_t  = load_depth(c + vec2<i32>( 0, -1), max_c);
-    let d_tr = load_depth(c + vec2<i32>( 1, -1), max_c);
-    let d_l  = load_depth(c + vec2<i32>(-1,  0), max_c);
-    let d_r  = load_depth(c + vec2<i32>( 1,  0), max_c);
-    let d_bl = load_depth(c + vec2<i32>(-1,  1), max_c);
-    let d_b  = load_depth(c + vec2<i32>( 0,  1), max_c);
-    let d_br = load_depth(c + vec2<i32>( 1,  1), max_c);
-
-    let lap_h = abs((d_l + d_r) - 2.0 * d_c);
-    let lap_v = abs((d_t + d_b) - 2.0 * d_c);
-    let lap_d1 = abs((d_tl + d_br) - 2.0 * d_c);
-    let lap_d2 = abs((d_tr + d_bl) - 2.0 * d_c);
-    let norm_lap = max(max(lap_h, lap_v), 0.7 * max(lap_d1, lap_d2)) / d_c;
-    let depth_edge = smoothstep(0.06, 0.24, norm_lap);
-
-    let luma_fade = 1.0 - smoothstep(900.0, 2600.0, z_c);
-    var luma_edge = 0.0;
-    if (luma_fade > 1e-4) {
-        let l_tl = load_luma(c + vec2<i32>(-1, -1), max_c);
-        let l_t  = load_luma(c + vec2<i32>( 0, -1), max_c);
-        let l_tr = load_luma(c + vec2<i32>( 1, -1), max_c);
-        let l_l  = load_luma(c + vec2<i32>(-1,  0), max_c);
-        let l_r  = load_luma(c + vec2<i32>( 1,  0), max_c);
-        let l_bl = load_luma(c + vec2<i32>(-1,  1), max_c);
-        let l_b  = load_luma(c + vec2<i32>( 0,  1), max_c);
-        let l_br = load_luma(c + vec2<i32>( 1,  1), max_c);
-        let gx = (l_tr + 2.0 * l_r + l_br) - (l_tl + 2.0 * l_l + l_bl);
-        let gy = (l_bl + 2.0 * l_b + l_br) - (l_tl + 2.0 * l_t + l_tr);
-        let grad = sqrt(gx * gx + gy * gy);
-        luma_edge = smoothstep(0.32, 0.78, grad) * 0.42 * luma_fade;
-    }
-
-    return clamp(max(depth_edge * depth_fade, luma_edge) * ink_strength, 0.0, 0.65);
-}
-
+const RESOLVE_SHADER_ENTRY: &str = r#"
 @fragment
 fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
     let max_c = vec2<i32>(max(i32(pp.size_near_ink.x) - 1, 0), max(i32(pp.size_near_ink.y) - 1, 0));
@@ -384,14 +333,29 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let ink_alpha = compute_ink_alpha(c, max_c, d_c);
-    if (ink_alpha > 1e-4) {
-        let ink_color = vec3<f32>(0.04, 0.04, 0.045);
-        rgb = mix(rgb, ink_color, ink_alpha);
-    }
+    let ink_alpha = compute_bl2_ink_alpha(
+        c,
+        max_c,
+        d_c,
+        pp.size_near_ink.x,
+        pp.size_near_ink.y,
+        pp.size_near_ink.z,
+        pp.size_near_ink.w,
+        pp.ink_proj_weights.x,
+        pp.ink_proj_weights.y,
+        pp.ink_proj_weights.z,
+        pp.ink_proj_weights.w,
+    );
+    rgb = apply_bl2_ink(rgb, ink_alpha);
     return vec4<f32>(rgb, center.a);
 }
 "#;
+
+/// Composes the unified HDR resolve WGSL shader (SSAO + Bloom + ACES + BL2 Grading/LUT + `crate::ink` 2nd-order
+/// normal+depth comic ink).
+fn resolve_shader_wgsl() -> String {
+    format!("{RESOLVE_SHADER_PREFIX}\n{BL2_INK_HELPERS_WGSL}\n{RESOLVE_SHADER_ENTRY}")
+}
 
 /// Runtime configuration for [`PostProcessPass`] (derived from decoded [`PostProcessSettings`] plus
 /// host toggles for HDR post-processing, SSAO, and comic ink outlines; **UNVERIFIED**).
@@ -531,14 +495,26 @@ pub fn pack_bloom_params(
     out
 }
 
-/// Packs `ResolveParams` (`128` bytes) for the final HDR resolve pass.
+/// Packs `ResolveParams` (`128` bytes) for the final HDR resolve pass using default-FOV [`InkParams`].
 pub fn pack_resolve_params(
     size: (u32, u32),
     near_plane: f32,
     config: &PostProcessConfig,
     has_lut: bool,
 ) -> [u8; RESOLVE_PARAMS_BYTES as usize] {
+    let ink = InkParams::with_default_fov(size.0, size.1, near_plane, config.ink_strength);
+    pack_resolve_params_with_ink(ink, config, has_lut)
+}
+
+/// Packs `ResolveParams` (`128` bytes) for the final HDR resolve pass with explicit [`InkParams`]
+/// (carrying exact view-projection half-extents `inv_fx`/`inv_fy`, `near_plane`, and comic ink weights).
+pub fn pack_resolve_params_with_ink(
+    ink: InkParams,
+    config: &PostProcessConfig,
+    has_lut: bool,
+) -> [u8; RESOLVE_PARAMS_BYTES as usize] {
     let s = config.settings.sanitized();
+    let ink = ink.sanitized();
     let finite = |v: f32, fb: f32| if v.is_finite() { v } else { fb };
     let hdr_flag = if config.hdr_enabled { 1.0 } else { 0.0 };
     let lut_flag = if config.hdr_enabled && has_lut { 1.0 } else { 0.0 };
@@ -548,16 +524,15 @@ pub fn pack_resolve_params(
         0.0
     };
     let bloom_scale = config.effective_bloom_scale();
-    let ink = finite(config.ink_strength, DEFAULT_WORLD_INK_STRENGTH).clamp(0.0, 2.0);
     let hdr_exp = config.effective_hdr_exposure();
     let sky_exp = finite(config.sky_exposure_gain, DEFAULT_SKY_EXPOSURE_GAIN).clamp(0.2, 4.0);
     let tm_scale = s.tonemapper_scale.clamp(0.5, 2.0);
     let words: [f32; 32] = [
         // Row 0: size_near_ink
-        size.0.max(1) as f32,
-        size.1.max(1) as f32,
-        finite(near_plane, crate::camera::NEAR).max(1e-3),
-        ink,
+        ink.width as f32,
+        ink.height as f32,
+        ink.near_plane,
+        ink.strength,
         // Row 1: flags
         hdr_flag,
         lut_flag,
@@ -588,11 +563,11 @@ pub fn pack_resolve_params(
         s.high_lights[1],
         s.high_lights[2],
         0.0,
-        // Row 7: reserved
-        0.0,
-        0.0,
-        0.0,
-        0.0,
+        // Row 7: ink_proj_weights (inv_fx, inv_fy, normal_weight, detail_weight)
+        ink.inv_fx,
+        ink.inv_fy,
+        ink.normal_weight,
+        ink.detail_weight,
     ];
     let mut out = [0u8; RESOLVE_PARAMS_BYTES as usize];
     for (i, w) in words.iter().enumerate() {
@@ -666,9 +641,10 @@ impl PostProcessPass {
             label: Some("postprocess bloom shader"),
             source: wgpu::ShaderSource::Wgsl(BLOOM_SHADER.into()),
         });
+        let resolve_wgsl = resolve_shader_wgsl();
         let resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("postprocess resolve shader"),
-            source: wgpu::ShaderSource::Wgsl(RESOLVE_SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(resolve_wgsl.into()),
         });
 
         let bloom_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -946,7 +922,8 @@ impl PostProcessPass {
     }
 
     /// Encodes the multi-pass bloom (when HDR & bloom are active) and the final fullscreen resolve
-    /// pass (SSAO + bloom composite + filmic tone map + colour grading/LUT + comic ink) into `target`.
+    /// pass (SSAO + bloom composite + filmic tone map + colour grading/LUT + BL2 normal+depth comic ink) into `target`.
+    #[allow(clippy::too_many_arguments)]
     pub fn encode_resolve(
         &mut self,
         device: &wgpu::Device,
@@ -954,6 +931,7 @@ impl PostProcessPass {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         size: (u32, u32),
+        view_proj: &Mat4,
         near_plane: f32,
     ) {
         if size.0 == 0 || size.1 == 0 {
@@ -1063,8 +1041,15 @@ impl PostProcessPass {
             }
         }
 
-        // Pass 4: Final fullscreen resolve (SSAO + Bloom composite + Filmic Tonemap + Grading/LUT + Ink -> target)
-        let resolve_bytes = pack_resolve_params(size, near_plane, &self.config, self.has_lut);
+        // Pass 4: Final fullscreen resolve (SSAO + Bloom composite + Filmic Tonemap + Grading/LUT + BL2 Ink -> target)
+        let ink_params = InkParams::from_view_proj(
+            size.0,
+            size.1,
+            view_proj,
+            near_plane,
+            self.config.ink_strength,
+        );
+        let resolve_bytes = pack_resolve_params_with_ink(ink_params, &self.config, self.has_lut);
         queue.write_buffer(&self.resolve_params, 0, &resolve_bytes);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
