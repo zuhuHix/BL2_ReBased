@@ -163,24 +163,89 @@ pub fn run_play<S: Simulation>(
 const RAW_MOTION_SUPPRESS: Duration = Duration::from_millis(100);
 /// Maximum pixel distance from the requested recenter target that counts as the synthetic warp-back event.
 const RECENTER_TOLERANCE_PX: f64 = 2.0;
+/// Maximum distance from the recenter target within which a post-warp `CursorMoved` can be classified as a
+/// Windows-coalesced warp-back instead of a real cursor move (guards against ignored `SetCursorPos` on remote
+/// desktops).
+const MAX_COALESCED_WARP_RADIUS_PX: f64 = 128.0;
 /// Maximum single-event cursor delta accepted by [`CursorFallback`], guarding against stale jumps.
 const MAX_CURSOR_JUMP_PX: f64 = 500.0;
 /// Minimum drawable width and height (physical pixels) required before edge-recentering activates.
 const MIN_RECENTER_WINDOW_PX: u32 = 64;
-
 /// How long a pending `set_cursor_position` recenter stays armed before expiring (in case a remote desktop ignores it).
 const RECENTER_TIMEOUT: Duration = Duration::from_millis(150);
+/// Maximum single-packet raw `DeviceEvent::MouseMotion` delta accepted as genuine relative mouse motion; larger
+/// spikes are rejected without suppressing the `CursorMoved` fallback.
+const MAX_RAW_MOUSE_DELTA_PX: f64 = 400.0;
+/// Non-negative raw motion threshold indicating Win32 `MOUSE_MOVE_ABSOLUTE` (`0..=65535` normalized desktop
+/// coordinates) misreported by `winit-0.30.13` as relative `DeviceEvent::MouseMotion`.
+const ABSOLUTE_RAW_DETECT_PX: f64 = 1000.0;
+/// Upper bound on distinct raw device IDs remembered as absolute-pointer devices so memory stays bounded.
+const MAX_IGNORED_RAW_DEVICES: usize = 32;
 
 /// Pure state machine converting absolute `WindowEvent::CursorMoved` positions into relative mouse-look deltas when
-/// the platform emits no raw `DeviceEvent::MouseMotion` (e.g. RDP, Virtual Desktop, Parsec, Sunshine/Moonlight).
-#[derive(Debug, Default)]
-struct CursorFallback {
+/// the platform emits no genuine relative `DeviceEvent::MouseMotion` (e.g. RDP, Virtual Desktop, Parsec,
+/// Sunshine/Moonlight), and filtering out Win32 `MOUSE_MOVE_ABSOLUTE` raw packets misclassified by `winit-0.30.13`.
+#[derive(Debug)]
+struct CursorFallback<D = DeviceId> {
     last_raw_motion: Option<Instant>,
     last_cursor: Option<(f64, f64)>,
     pending_recenter: Option<((f64, f64), Instant)>,
+    ignored_raw_devices: Vec<D>,
+    absolute_raw_logged: bool,
 }
 
-impl CursorFallback {
+impl<D> Default for CursorFallback<D> {
+    fn default() -> Self {
+        Self {
+            last_raw_motion: None,
+            last_cursor: None,
+            pending_recenter: None,
+            ignored_raw_devices: Vec::new(),
+            absolute_raw_logged: false,
+        }
+    }
+}
+
+impl<D: PartialEq> CursorFallback<D> {
+    /// Filters a raw `DeviceEvent::MouseMotion` packet, latching and ignoring devices that emit Win32
+    /// `MOUSE_MOVE_ABSOLUTE` coordinates (`0..=65535`) misreported as relative motion by `winit-0.30.13`, and
+    /// rejecting out-of-range spikes without suppressing the `CursorMoved` fallback.
+    fn on_raw_motion(&mut self, device: D, now: Instant, delta: (f64, f64)) -> Option<(f64, f64)> {
+        if !delta.0.is_finite() || !delta.1.is_finite() || (delta.0 == 0.0 && delta.1 == 0.0) {
+            return None;
+        }
+        if self.ignored_raw_devices.iter().any(|d| d == &device) {
+            return None;
+        }
+        if delta.0 >= 0.0
+            && delta.1 >= 0.0
+            && (delta.0 >= ABSOLUTE_RAW_DETECT_PX || delta.1 >= ABSOLUTE_RAW_DETECT_PX)
+        {
+            if self.ignored_raw_devices.len() < MAX_IGNORED_RAW_DEVICES {
+                self.ignored_raw_devices.push(device);
+            }
+            self.last_raw_motion = None;
+            return None;
+        }
+        if delta.0.abs() > MAX_RAW_MOUSE_DELTA_PX || delta.1.abs() > MAX_RAW_MOUSE_DELTA_PX {
+            return None;
+        }
+        self.note_raw_motion(now);
+        Some(delta)
+    }
+
+    /// Returns `true` once, the first time an absolute-raw device is latched, so callers can emit one diagnostic line.
+    fn take_absolute_raw_log(&mut self) -> bool {
+        if !self.ignored_raw_devices.is_empty() && !self.absolute_raw_logged {
+            self.absolute_raw_logged = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl<D> CursorFallback<D> {
     /// Notes that a non-zero raw `DeviceEvent::MouseMotion` arrived at `now`, suppressing cursor fallback deltas so
     /// physical mice never double-count.
     fn note_raw_motion(&mut self, now: Instant) {
@@ -241,7 +306,8 @@ impl CursorFallback {
                 let dp_x = pos.0 - prev.0;
                 let dp_y = pos.1 - prev.1;
                 let d_prev_sq = dp_x * dp_x + dp_y * dp_y;
-                d_target_sq < d_prev_sq
+                d_target_sq <= MAX_COALESCED_WARP_RADIUS_PX * MAX_COALESCED_WARP_RADIUS_PX
+                    && d_target_sq < d_prev_sq
             });
             if exact_hit || coalesced_warp {
                 self.pending_recenter = None;
@@ -592,16 +658,19 @@ impl<S: Simulation> ApplicationHandler for App<S> {
         }
     }
 
-    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event {
-            if delta.0.is_finite() && delta.1.is_finite() && (delta.0 != 0.0 || delta.1 != 0.0) {
-                self.cursor_fallback.note_raw_motion(Instant::now());
-            }
-            if let Some(drawer) = self.drawer.as_mut() {
-                drawer.mouse_motion(delta.0, delta.1);
-            }
-            if let Some(input) = self.input.as_mut() {
-                input.mouse_motion(delta.0, delta.1);
+            if let Some((dx, dy)) = self.cursor_fallback.on_raw_motion(id, Instant::now(), delta) {
+                if let Some(drawer) = self.drawer.as_mut() {
+                    drawer.mouse_motion(dx, dy);
+                }
+                if let Some(input) = self.input.as_mut() {
+                    input.mouse_motion(dx, dy);
+                }
+            } else if self.cursor_fallback.take_absolute_raw_log() {
+                eprintln!(
+                    "input: ignoring absolute raw mouse device (winit MOUSE_MOVE_ABSOLUTE); using CursorMoved fallback"
+                );
             }
         }
     }
@@ -667,7 +736,7 @@ mod tests {
 
     #[test]
     fn cursor_fallback_emits_deltas_without_raw_motion() {
-        let mut fb = CursorFallback::default();
+        let mut fb = CursorFallback::<u32>::default();
         let t0 = Instant::now();
         let win = (1280, 720);
 
@@ -691,7 +760,7 @@ mod tests {
 
     #[test]
     fn cursor_fallback_suppresses_deltas_during_raw_motion() {
-        let mut fb = CursorFallback::default();
+        let mut fb = CursorFallback::<u32>::default();
         let t0 = Instant::now();
         let win = (1280, 720);
 
@@ -711,7 +780,7 @@ mod tests {
 
     #[test]
     fn cursor_fallback_recenters_outside_central_box_and_handles_coalesced_warp() {
-        let mut fb = CursorFallback::default();
+        let mut fb = CursorFallback::<u32>::default();
         let t0 = Instant::now();
         let win = (1280, 720); // central 50% box: x in [320, 960], y in [180, 540], center (640, 360)
 
@@ -730,19 +799,19 @@ mod tests {
         assert_eq!(fb.on_cursor_moved(t0, (648.0, 362.0), win, true, true), (Some((8.0, 2.0)), None));
 
         // Visible ungrabbed RMB drag-look emits deltas without warping the visible cursor.
-        let mut drag = CursorFallback::default();
+        let mut drag = CursorFallback::<u32>::default();
         assert_eq!(drag.on_cursor_moved(t0, (1000.0, 360.0), win, true, false), (None, None));
         assert_eq!(drag.on_cursor_moved(t0, (1012.0, 356.0), win, true, false), (Some((12.0, -4.0)), None));
 
         // Tiny window (< 64 px) never requests recentering.
-        let mut small = CursorFallback::default();
+        let mut small = CursorFallback::<u32>::default();
         assert_eq!(small.on_cursor_moved(t0, (10.0, 10.0), (32, 32), true, true), (None, None));
         assert_eq!(small.on_cursor_moved(t0, (30.0, 10.0), (32, 32), true, true), (Some((20.0, 0.0)), None));
     }
 
     #[test]
     fn cursor_fallback_handles_ignored_recenter_and_timeout_without_eating_moves() {
-        let mut fb = CursorFallback::default();
+        let mut fb = CursorFallback::<u32>::default();
         let t0 = Instant::now();
         let win = (1280, 720);
 
@@ -757,7 +826,7 @@ mod tests {
 
     #[test]
     fn cursor_fallback_reset_prevents_snap_after_focus_loss_or_ungrab() {
-        let mut fb = CursorFallback::default();
+        let mut fb = CursorFallback::<u32>::default();
         let t0 = Instant::now();
         let win = (1280, 720);
 
@@ -768,5 +837,79 @@ mod tests {
         // Re-grabbing at a distant cursor position does not snap the camera.
         assert_eq!(fb.on_cursor_moved(t0, (800.0, 400.0), win, true, true), (None, None));
         assert_eq!(fb.on_cursor_moved(t0, (812.0, 396.0), win, true, true), (Some((12.0, -4.0)), None));
+    }
+
+    #[test]
+    fn absolute_raw_mouse_motion_is_ignored_and_allows_cursor_fallback() {
+        let mut fb = CursorFallback::<u32>::default();
+        let t0 = Instant::now();
+        let win = (1280, 720);
+
+        // Win32 MOUSE_MOVE_ABSOLUTE (0..=65535) packet is rejected and latches device 1.
+        assert_eq!(fb.on_raw_motion(1, t0, (32768.0, 32768.0)), None);
+        assert!(fb.take_absolute_raw_log());
+        assert!(!fb.take_absolute_raw_log());
+
+        // Subsequent small packets from the latched device stay rejected without suppressing fallback.
+        assert_eq!(fb.on_raw_motion(1, t0, (15.0, 20.0)), None);
+
+        // CursorMoved fallback immediately emits accurate deltas with zero suppression.
+        assert_eq!(fb.on_cursor_moved(t0, (640.0, 360.0), win, true, true), (None, None));
+        assert_eq!(fb.on_cursor_moved(t0, (658.0, 351.0), win, true, true), (Some((18.0, -9.0)), None));
+
+        // Even if a prior small packet armed raw-motion suppression, latching clears last_raw_motion immediately.
+        let mut fb2 = CursorFallback::<u32>::default();
+        assert_eq!(fb2.on_raw_motion(1, t0, (5.0, 5.0)), Some((5.0, 5.0)));
+        assert_eq!(fb2.on_raw_motion(1, t0, (32768.0, 32768.0)), None);
+        assert_eq!(fb2.on_cursor_moved(t0, (640.0, 360.0), win, true, true), (None, None));
+        assert_eq!(fb2.on_cursor_moved(t0, (650.0, 364.0), win, true, true), (Some((10.0, 4.0)), None));
+    }
+
+    #[test]
+    fn physical_mouse_device_still_works_alongside_ignored_absolute_device() {
+        let mut fb = CursorFallback::<u32>::default();
+        let t0 = Instant::now();
+        let win = (1280, 720);
+
+        // Latch device 1 as an absolute pointer.
+        assert_eq!(fb.on_raw_motion(1, t0, (32768.0, 32768.0)), None);
+        // Physical mouse (device 2) still passes through and suppresses CursorMoved for 100 ms.
+        assert_eq!(fb.on_raw_motion(2, t0, (-8.0, 5.0)), Some((-8.0, 5.0)));
+        // Further packets from ignored device 1 do not clear device 2's suppression.
+        assert_eq!(fb.on_raw_motion(1, t0 + Duration::from_millis(5), (32770.0, 32770.0)), None);
+        assert_eq!(fb.on_cursor_moved(t0 + Duration::from_millis(10), (640.0, 360.0), win, true, true), (None, None));
+        assert_eq!(fb.on_cursor_moved(t0 + Duration::from_millis(100), (660.0, 360.0), win, true, true), (None, None));
+    }
+
+    #[test]
+    fn raw_mouse_spike_above_cap_is_rejected_without_suppressing_fallback() {
+        let mut fb = CursorFallback::<u32>::default();
+        let t0 = Instant::now();
+        let win = (1280, 720);
+
+        // Non-finite and zero packets are rejected cleanly.
+        assert_eq!(fb.on_raw_motion(1, t0, (f64::NAN, 1.0)), None);
+        assert_eq!(fb.on_raw_motion(1, t0, (0.0, 0.0)), None);
+        // Negative-signed large spike > 400 px is rejected without latching device 1 or suppressing fallback.
+        assert_eq!(fb.on_raw_motion(1, t0, (-600.0, 600.0)), None);
+        assert!(!fb.take_absolute_raw_log());
+        assert_eq!(fb.on_cursor_moved(t0, (640.0, 360.0), win, true, true), (None, None));
+        assert_eq!(fb.on_cursor_moved(t0, (652.0, 354.0), win, true, true), (Some((12.0, -6.0)), None));
+        // Device 1 was not latched, so subsequent normal relative motion still succeeds.
+        assert_eq!(fb.on_raw_motion(1, t0, (10.0, -6.0)), Some((10.0, -6.0)));
+    }
+
+    #[test]
+    fn coalesced_warp_ignores_far_real_move_when_recenter_ignored() {
+        let mut fb = CursorFallback::<u32>::default();
+        let t0 = Instant::now();
+        let win = (1280, 720); // center (640, 360)
+
+        assert_eq!(fb.on_cursor_moved(t0, (960.0, 360.0), win, true, true), (None, None));
+        assert_eq!(fb.on_cursor_moved(t0, (975.0, 360.0), win, true, true), (Some((15.0, 0.0)), Some((640.0, 360.0))));
+        // Remote desktop ignored SetCursorPos; moving left from (975, 360) to (780, 360) is 140 px from center
+        // (> 128 px MAX_COALESCED_WARP_RADIUS_PX), so it must emit real delta (-195, 0), NOT inverted (+140, 0).
+        let t1 = t0 + Duration::from_millis(16);
+        assert_eq!(fb.on_cursor_moved(t1, (780.0, 360.0), win, true, true), (Some((-195.0, 0.0)), None));
     }
 }
