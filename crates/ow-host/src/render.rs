@@ -143,6 +143,17 @@ pub const DEFAULT_FOG_HEIGHT_FALLOFF: f32 = 0.000_15;
 pub const DEFAULT_FOG_INSCATTER_STRENGTH: f32 = 0.45;
 /// Default Borderlands 2 comic rim-lighting strength on lit non-sky geometry (UNVERIFIED host approximation).
 pub const DEFAULT_RIM_STRENGTH: f32 = 0.22;
+/// Minimum upper-hemisphere sky-bounce indirect luminance relative to direct sun luminance for unlightmapped
+/// surfaces (`LightMode::None` movers/doors, BSP, and Terrain; clean-room approximation of UE3's missing
+/// `DynamicLightEnvironmentComponent` / `IndirectLightingCache` multi-bounce sky GI; UNVERIFIED).
+pub const MIN_SKY_UPPER_SUN_RATIO: f32 = 0.46;
+/// Minimum lower-hemisphere ground-bounce indirect luminance relative to direct sun luminance for unlightmapped
+/// surfaces (clean-room approximation of UE3's sunlit ground bounce; UNVERIFIED).
+pub const MIN_SKY_LOWER_SUN_RATIO: f32 = 0.34;
+/// Default unit-luminance cool sky bounce tint used when a sunlit scene has no decoded `SkyLight` (UNVERIFIED).
+const DEFAULT_SKY_GI_TINT: [f32; 3] = [0.78, 0.96, 1.24];
+/// Default unit-luminance warm ground bounce tint used when a sunlit scene has no lower sky colour (UNVERIFIED).
+const DEFAULT_GROUND_GI_TINT: [f32; 3] = [1.08, 0.99, 0.87];
 
 const SHADER: &str = r#"
 struct Globals {
@@ -494,11 +505,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 }
             }
         }
-        // Soft-compress dynamic lights and attenuate on surfaces that already carry baked lightmaps so
-        // StaticLightCollectionActor lights do not double-count baked illumination (UNVERIFIED).
-        let dyn_soft = dynamic_sum / (vec3<f32>(1.0) + dynamic_sum * 0.5);
-        let dyn_weight = select(0.15, 0.85, in.l2.w < 0.5);
-        light = (indirect + sun * visible + dyn_soft * dyn_weight) * globals.params.x;
+        // Soft-compress post-exposure dynamic light radiance so strong overlapping StaticLightCollectionActor
+        // lights never blow out to white while indoor/alcove practicals (Scooter's garage bay lights, Roland HQ
+        // teal practicals, Moxxi's) stay clearly visible on both unlightmapped and lightmapped surfaces (UNVERIFIED).
+        let dyn_exposed = dynamic_sum * globals.params.x;
+        let dyn_soft = dyn_exposed / (vec3<f32>(1.0) + dyn_exposed * 0.35);
+        let dyn_weight = select(0.45, 1.0, in.l2.w < 0.5);
+        light = (indirect + sun * visible) * globals.params.x + dyn_soft * dyn_weight;
 
         let raw_spec = spec_albedo * (sun_spec + dynamic_spec * dyn_weight) * globals.params.x;
         spec_out = raw_spec / (vec3<f32>(1.0) + raw_spec * 0.35);
@@ -515,9 +528,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             rim_out = (sky_rim + sun_rim) * (rim_pow * material.flags.w * ambient_gate * globals.params.x);
         }
     }
-    // Emissive glow with soft high-intensity roll-off so signs/bulbs pop without turning the frame white (UNVERIFIED).
+    // Emissive glow with HDR-friendly soft roll-off (cap ~6.67 linear) so landmark neon signs, string bulbs,
+    // and holographic consoles cross the HDR bloom threshold cleanly without blowing out to white (UNVERIFIED).
     let raw_emissive = max(emissive_texel * material.emissive.rgb, vec3<f32>(0.0));
-    let emissive_out = raw_emissive / (vec3<f32>(1.0) + raw_emissive * 0.25);
+    let emissive_out = raw_emissive / (vec3<f32>(1.0) + raw_emissive * 0.15);
     var rgb = base.rgb * light + spec_out + rim_out + emissive_out;
 
     // Clean-room UE3 Exponential Height Fog + warm directional sun inscattering (matching terrain_draw.rs and
@@ -1133,16 +1147,18 @@ impl Lighting {
     }
 
     /// From the packages' lights: the sun's colour times brightness along its direction, the sky light's two
-    /// hemispheres, and clean-room horizon distance fog. The exposure maps the brightest sum (the sun at full
-    /// incidence plus the upper sky) to 1: a viewer choice, since how BL2 exposes and tonemaps them, and the
-    /// lightmaps that carry its indirect light, are not read. [`Lighting::viewer`] when the scene has no directional
-    /// light.
+    /// hemispheres (augmented with a sun-proportional outdoor sky/ground GI bounce floor so unlightmapped movable
+    /// `InterpActor`s, BSP walls, and terrain slopes stay legible in shadow rather than collapsing when
+    /// `Sun.Brightness >> SkyLight.Brightness`, matching UE3's missing `DynamicLightEnvironmentComponent` /
+    /// `IndirectLightingCache`; **UNVERIFIED**), and clean-room horizon distance fog. The exposure maps the brightest
+    /// raw direct sum (`sun + raw_upper`) to 1 so baked lightmaps stay calibrated. [`Lighting::viewer`] when the
+    /// scene has no directional light.
     pub fn from_scene(lights: &SceneLights) -> Lighting {
         let Some(sun) = &lights.sun else {
             return Lighting::viewer();
         };
         let scale = |c: [f32; 3], b: f32| c.map(|v| v * b);
-        let (upper, lower) = match &lights.sky {
+        let (raw_upper, raw_lower) = match &lights.sky {
             Some(s) => (
                 scale(s.color, s.brightness),
                 scale(s.lower_color, s.lower_brightness),
@@ -1151,22 +1167,102 @@ impl Lighting {
         };
         let sun_light = scale(sun.color, sun.brightness);
         let peak = (0..3)
-            .map(|k| sun_light[k] + upper[k])
+            .map(|k| sun_light[k] + raw_upper[k])
             .fold(0.0f32, f32::max);
         let exposure = if peak > 0.0 && peak.is_finite() {
             1.0 / peak
         } else {
             1.0
         };
+        let (sky_upper, sky_lower) =
+            calibrate_outdoor_gi_hemisphere(sun_light, raw_upper, raw_lower);
         Lighting {
             sun_direction: sun.toward(),
             sun: sun_light,
-            sky_upper: upper,
-            sky_lower: lower,
+            sky_upper,
+            sky_lower,
             exposure,
             fog: FogParams::from_scene(lights, exposure),
         }
     }
+}
+
+/// Linear Rec.601 luminance helper for sky/sun indirect hemisphere calibration.
+fn linear_luma(rgb: [f32; 3]) -> f32 {
+    0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+}
+
+/// Normalizes `rgb` to unit luminance with per-channel saturation guard (`[0.25, 2.2]`), or returns `fallback`.
+fn unit_luma_tint(rgb: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    if !rgb.iter().all(|c| c.is_finite() && *c >= 0.0) {
+        return fallback;
+    }
+    let luma = linear_luma(rgb);
+    if !luma.is_finite() || luma <= 1e-4 {
+        return fallback;
+    }
+    let clamped = rgb.map(|c| (c / luma).clamp(0.25, 2.2));
+    let clamped_luma = linear_luma(clamped);
+    if clamped_luma.is_finite() && clamped_luma > 1e-4 {
+        clamped.map(|c| c / clamped_luma)
+    } else {
+        fallback
+    }
+}
+
+/// Computes the unlightmapped sky/ground GI hemisphere (`(sky_upper, sky_lower)`) for a sunlit scene
+/// (**UNVERIFIED** clean-room approximation of UE3's `DynamicLightEnvironmentComponent` / `IndirectLightingCache`
+/// multi-bounce sun + sky irradiance).
+///
+/// When `sun` is strong relative to the decoded direct `SkyLightComponent` (e.g. Sanctuary: `Sun.Brightness = 7.0`,
+/// `SkyLight.Brightness = 1.0` default, `LowerBrightness = 0.1`), bare `SkyLight * exposure` collapses to ~2%
+/// ambient light on unlightmapped movable `InterpActor`s (Scooter's garage doors) and BSP walls (upper fascia),
+/// turning shadowed faces pitch black while adjacent lightmapped walls sit at 30–85% indirect radiance. Adding
+/// only the missing sun-proportional bounce deficit preserves dark/zero-sun maps and already-bright sky lights
+/// untouched while restoring cool Pandora sky fill + warm ground bounce on shadowed unlightmapped surfaces.
+fn calibrate_outdoor_gi_hemisphere(
+    sun: [f32; 3],
+    raw_upper: [f32; 3],
+    raw_lower: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    if !sun.iter().all(|c| c.is_finite() && *c >= 0.0) {
+        return (raw_upper, raw_lower);
+    }
+    let sun_luma = linear_luma(sun);
+    if !sun_luma.is_finite() || sun_luma <= 1e-4 {
+        return (raw_upper, raw_lower);
+    }
+    let sun_tint = unit_luma_tint(sun, [1.0, 1.0, 1.0]);
+
+    let raw_upper_luma = linear_luma(raw_upper).max(0.0);
+    let min_upper_luma = sun_luma * MIN_SKY_UPPER_SUN_RATIO;
+    let sky_upper = if raw_upper_luma < min_upper_luma {
+        let sky_tint = unit_luma_tint(raw_upper, DEFAULT_SKY_GI_TINT);
+        let bounce_tint = unit_luma_tint(
+            [0, 1, 2].map(|k| 0.35 * sky_tint[k] + 0.65 * sun_tint[k]),
+            DEFAULT_SKY_GI_TINT,
+        );
+        let deficit = min_upper_luma - raw_upper_luma;
+        [0, 1, 2].map(|k| raw_upper[k] + bounce_tint[k] * deficit)
+    } else {
+        raw_upper
+    };
+
+    let raw_lower_luma = linear_luma(raw_lower).max(0.0);
+    let min_lower_luma = sun_luma * MIN_SKY_LOWER_SUN_RATIO;
+    let sky_lower = if raw_lower_luma < min_lower_luma {
+        let ground_tint = unit_luma_tint(raw_lower, DEFAULT_GROUND_GI_TINT);
+        let bounce_tint = unit_luma_tint(
+            [0, 1, 2].map(|k| 0.60 * ground_tint[k] + 0.40 * sun_tint[k]),
+            DEFAULT_GROUND_GI_TINT,
+        );
+        let deficit = min_lower_luma - raw_lower_luma;
+        [0, 1, 2].map(|k| raw_lower[k] + bounce_tint[k] * deficit)
+    } else {
+        raw_lower
+    };
+
+    (sky_upper, sky_lower)
 }
 
 /// How a batch is drawn, in frame order: the sky first, then opaque and masked with depth writes, then the blended

@@ -1180,6 +1180,63 @@ fn disabled_daytime_aurora_is_suppressed_and_sky_cloud_cap_is_calibrated() {
     assert_eq!(bad_sky.effective_cloud_cap_opacity(), 0.0);
 }
 
+#[test]
+fn sanctuary_landmark_hdr_emissive_recipes_resolve_vibrant_hdr_drives() {
+    let planar = |_: &str| Some("Engine.Texture2D".to_string());
+    let none = scene_material(vec![]);
+
+    let cases: &[(&str, &str, &str, [f32; 3])] = &[
+        (
+            "Prop_Signs_02.Materials.Mat_SanctuaryMoxxis",
+            "Prop_Signs_02.Materials.Mat_SanctuaryMoxxis",
+            "Prop_Signs_02.Textures.SanctuaryMoxxis_Mask",
+            [4.20, 0.55, 1.35],
+        ),
+        (
+            "Prop_Carnival.Materials.Mati_LightStrips_01",
+            "Prop_Carnival.Materials.Mat_LightStrips_01",
+            "Prop_Carnival.LightStrip_Comp",
+            [4.80, 3.80, 2.40],
+        ),
+        (
+            "Prop_Wiretech.MAT_WireXMasWhite",
+            "Prop_Wiretech.MAT_WireXMasWhite",
+            "Prop_Wiretech.XmasLightBulbs_Dif",
+            [4.00, 2.48, 1.12],
+        ),
+        (
+            "Prop_Electronics.Materials.Mat_WorldMap",
+            "Prop_Electronics.Materials.Mat_WorldMap",
+            "Prop_Electronics.Textures.WorldMap_Comp",
+            [0.55, 2.40, 3.20],
+        ),
+        (
+            "Prop_CustomizationMachine.Materials.Master_CharacterCustomization",
+            "Prop_CustomizationMachine.Materials.Master_CharacterCustomization",
+            "FX_Shared_Energy.Textures.EnergySwirls_Dif_Tex",
+            [0.36, 3.20, 4.40],
+        ),
+    ];
+
+    for &(mat, base, emis_tex, expected_rgb) in cases {
+        let mut mi = info(Blend::Opaque, &[emis_tex]);
+        mi.base = Some(base.to_string());
+        let cands = resolve_emissive_candidates(mat, &none, &mi, &planar);
+        assert_eq!(cands, vec![emis_tex.to_string()], "{mat}");
+        let color = resolve_emissive_color(mat, &mi);
+        assert_eq!(color, expected_rgb, "{mat}");
+        let peak = color[0].max(color[1]).max(color[2]);
+        assert!(peak >= 3.0, "{mat} peak {peak} should drive HDR bloom cleanly");
+    }
+
+    // Roland's map table uses cyan-teal diffuse tint compensating for R-heavy WorldMap_Comp.
+    let mut map_info = info(Blend::Opaque, &["Prop_Electronics.Textures.WorldMap_Comp"]);
+    map_info.base = Some("Prop_Electronics.Materials.Mat_WorldMap".into());
+    let map_tint = resolve_diffuse_tint("Prop_Electronics.Materials.Mat_WorldMap", &map_info);
+    assert_eq!(map_tint, [0.28, 0.85, 0.95]);
+    assert!(map_tint[2] > map_tint[1] && map_tint[1] > map_tint[0]);
+}
+
 // ------------------------------------------------------------------------------------------ installed driver
 
 /// Sanctuary's materials and lights on the installed game (`OW_BL2_ROOT`): counts by diffuse source, blend mode and
