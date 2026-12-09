@@ -82,14 +82,22 @@ fn ink_view_pos(
     return vec3<f32>(ndc_x * inv_fx * z, ndc_y * inv_fy * z, z);
 }
 
-// Best-neighbor planar view-space normal reconstruction from reverse-Z depth: on any flat plane in perspective
-// projection, reverse-Z depth `d = near / z` is strictly affine, so the 2nd difference `|(d_r - d_c) - (d_rr - d_r)|`
-// vanishes on the coplanar side while spiking across both silhouette discontinuities AND continuous 90-degree corners
-// (1st-order linear-depth fallback near sky boundaries; UNVERIFIED).
-fn ink_reconstruct_normal(
+// Best-neighbor planar view-space normal reconstruction from pre-loaded reverse-Z depth stencil values:
+// on any flat plane in perspective projection, reverse-Z depth `d = near / z` is strictly affine, so the
+// 2nd difference `|(d_r - d_c) - (d_rr - d_r)|` vanishes on the coplanar side while spiking across both
+// silhouette discontinuities AND continuous 90-degree corners (1st-order linear-depth fallback near sky
+// boundaries; UNVERIFIED).
+fn ink_reconstruct_normal_from_depths(
     c: vec2<i32>,
-    max_c: vec2<i32>,
     d_c: f32,
+    d_l: f32,
+    d_r: f32,
+    d_ll: f32,
+    d_rr: f32,
+    d_t: f32,
+    d_b: f32,
+    d_tt: f32,
+    d_bb: f32,
     width: f32,
     height: f32,
     near_plane: f32,
@@ -99,10 +107,6 @@ fn ink_reconstruct_normal(
     if (!(d_c > 1e-6)) {
         return vec3<f32>(0.0, 0.0, -1.0);
     }
-    let d_l = ink_load_depth(c + vec2<i32>(-1,  0), max_c);
-    let d_r = ink_load_depth(c + vec2<i32>( 1,  0), max_c);
-    let d_t = ink_load_depth(c + vec2<i32>( 0, -1), max_c);
-    let d_b = ink_load_depth(c + vec2<i32>( 0,  1), max_c);
 
     let p_c = ink_view_pos(c, d_c, width, height, near_plane, inv_fx, inv_fy);
     let z_c = p_c.z;
@@ -112,8 +116,6 @@ fn ink_reconstruct_normal(
     var dx = vec3<f32>(1.0, 0.0, 0.0);
     var has_x = false;
     if (valid_l && valid_r) {
-        let d_ll = ink_load_depth(c + vec2<i32>(-2, 0), max_c);
-        let d_rr = ink_load_depth(c + vec2<i32>( 2, 0), max_c);
         var pick_r = false;
         if (d_ll > 1e-6 && d_rr > 1e-6) {
             let err_l = abs((d_c - d_l) - (d_l - d_ll));
@@ -143,8 +145,6 @@ fn ink_reconstruct_normal(
     var dy = vec3<f32>(0.0, -1.0, 0.0);
     var has_y = false;
     if (valid_t && valid_b) {
-        let d_tt = ink_load_depth(c + vec2<i32>(0, -2), max_c);
-        let d_bb = ink_load_depth(c + vec2<i32>(0,  2), max_c);
         var pick_b = false;
         if (d_tt > 1e-6 && d_bb > 1e-6) {
             let err_t = abs((d_c - d_t) - (d_t - d_tt));
@@ -180,6 +180,42 @@ fn ink_reconstruct_normal(
     return raw_n / n_len;
 }
 
+// Standalone single-pixel view-space normal reconstruction helper wrapping `ink_reconstruct_normal_from_depths`.
+fn ink_reconstruct_normal(
+    c: vec2<i32>,
+    max_c: vec2<i32>,
+    d_c: f32,
+    width: f32,
+    height: f32,
+    near_plane: f32,
+    inv_fx: f32,
+    inv_fy: f32,
+) -> vec3<f32> {
+    if (!(d_c > 1e-6)) {
+        return vec3<f32>(0.0, 0.0, -1.0);
+    }
+    let d_l = ink_load_depth(c + vec2<i32>(-1,  0), max_c);
+    let d_r = ink_load_depth(c + vec2<i32>( 1,  0), max_c);
+    let d_t = ink_load_depth(c + vec2<i32>( 0, -1), max_c);
+    let d_b = ink_load_depth(c + vec2<i32>( 0,  1), max_c);
+    var d_ll = 0.0;
+    var d_rr = 0.0;
+    if (d_l > 1e-6 && d_r > 1e-6) {
+        d_ll = ink_load_depth(c + vec2<i32>(-2, 0), max_c);
+        d_rr = ink_load_depth(c + vec2<i32>( 2, 0), max_c);
+    }
+    var d_tt = 0.0;
+    var d_bb = 0.0;
+    if (d_t > 1e-6 && d_b > 1e-6) {
+        d_tt = ink_load_depth(c + vec2<i32>(0, -2), max_c);
+        d_bb = ink_load_depth(c + vec2<i32>(0,  2), max_c);
+    }
+    return ink_reconstruct_normal_from_depths(
+        c, d_c, d_l, d_r, d_ll, d_rr, d_t, d_b, d_tt, d_bb,
+        width, height, near_plane, inv_fx, inv_fy,
+    );
+}
+
 fn ink_normal_crease(n_c: vec3<f32>, n_nb: vec3<f32>, d_nb: f32) -> f32 {
     if (!(d_nb > 1e-6)) {
         return 0.0;
@@ -188,6 +224,9 @@ fn ink_normal_crease(n_c: vec3<f32>, n_nb: vec3<f32>, d_nb: f32) -> f32 {
 }
 
 // Clean-room BL2 normal + reverse-Z depth Laplacian + close-range luminance Sobel comic ink pass (UNVERIFIED).
+// Shares a single pre-loaded local depth stencil across the 3x3 Laplacian and all 5 normal reconstructions so
+// overlapping coordinates ((0,0), (±1,0), (0,±1), (±2,0), (0,±2), (±1,±1)) are loaded at most once (max 24
+// depth loads vs 48 previously, with identical mathematical normal reconstruction).
 fn compute_bl2_ink_alpha(
     c: vec2<i32>,
     max_c: vec2<i32>,
@@ -201,7 +240,7 @@ fn compute_bl2_ink_alpha(
     normal_weight: f32,
     detail_weight: f32,
 ) -> f32 {
-    if (!(d_c > 1e-6) || !(strength > 0.0)) {
+    if (!(d_c > 1e-6) || strength <= 1e-4) {
         return 0.0;
     }
 
@@ -211,6 +250,7 @@ fn compute_bl2_ink_alpha(
         return 0.0;
     }
 
+    // Shared 3x3 depth ring (8 loads, reused by Laplacian, center normal, and all 4 cardinal neighbor normals).
     let d_tl = ink_load_depth(c + vec2<i32>(-1, -1), max_c);
     let d_t  = ink_load_depth(c + vec2<i32>( 0, -1), max_c);
     let d_tr = ink_load_depth(c + vec2<i32>( 1, -1), max_c);
@@ -220,7 +260,36 @@ fn compute_bl2_ink_alpha(
     let d_b  = ink_load_depth(c + vec2<i32>( 0,  1), max_c);
     let d_br = ink_load_depth(c + vec2<i32>( 1,  1), max_c);
 
-    let n_c = ink_reconstruct_normal(c, max_c, d_c, width, height, near_plane, inv_fx, inv_fy);
+    let valid_l = d_l > 1e-6;
+    let valid_r = d_r > 1e-6;
+    let valid_t = d_t > 1e-6;
+    let valid_b = d_b > 1e-6;
+
+    let normal_fade = 1.0 - smoothstep(1600.0, 3800.0, z_c);
+    let normal_active = normal_fade > 1e-4 && normal_weight > 1e-4;
+
+    // Shared 2nd-ring cardinal depths (up to 4 loads, reused by n_c and n_l / n_r / n_t / n_b).
+    var d_ll = 0.0;
+    if ((valid_l && valid_r) || (normal_active && valid_l)) {
+        d_ll = ink_load_depth(c + vec2<i32>(-2, 0), max_c);
+    }
+    var d_rr = 0.0;
+    if ((valid_l && valid_r) || (normal_active && valid_r)) {
+        d_rr = ink_load_depth(c + vec2<i32>( 2, 0), max_c);
+    }
+    var d_tt = 0.0;
+    if ((valid_t && valid_b) || (normal_active && valid_t)) {
+        d_tt = ink_load_depth(c + vec2<i32>( 0, -2), max_c);
+    }
+    var d_bb = 0.0;
+    if ((valid_t && valid_b) || (normal_active && valid_b)) {
+        d_bb = ink_load_depth(c + vec2<i32>( 0,  2), max_c);
+    }
+
+    let n_c = ink_reconstruct_normal_from_depths(
+        c, d_c, d_l, d_r, d_ll, d_rr, d_t, d_b, d_tt, d_bb,
+        width, height, near_plane, inv_fx, inv_fy,
+    );
 
     // Detector 1: Reverse-Z depth Laplacian silhouette edge with grazing-angle compensation.
     // Reverse-Z depth (near / z) is strictly affine on flat planes, so its 2nd derivative vanishes on flat roads/walls.
@@ -229,55 +298,148 @@ fn compute_bl2_ink_alpha(
     let lap_d1 = abs((d_tl + d_br) - 2.0 * d_c);
     let lap_d2 = abs((d_tr + d_bl) - 2.0 * d_c);
     let norm_lap = max(max(lap_h, lap_v), 0.7 * max(lap_d1, lap_d2)) / d_c;
-    let has_sky_nb = (d_l <= 1e-6) || (d_r <= 1e-6) || (d_t <= 1e-6) || (d_b <= 1e-6);
+    let has_sky_nb = (!valid_l) || (!valid_r) || (!valid_t) || (!valid_b);
     let ndotv = abs(n_c.z);
     let grazing_scale = select(mix(0.45, 1.0, smoothstep(0.08, 0.40, ndotv)), 1.0, has_sky_nb);
     let depth_edge = smoothstep(0.065, 0.22, norm_lap * grazing_scale);
+    let depth_contrib = depth_edge * depth_fade;
+    let max_alpha = mix(0.72, 0.38, smoothstep(800.0, 3200.0, z_c));
+
+    // Early out when the depth silhouette alone already saturates the final ink alpha.
+    if (depth_contrib * strength >= max_alpha) {
+        return max_alpha;
+    }
 
     // Detector 2: 4-neighborhood reconstructed view-space normal crease edge (90 deg corners, bevels, doors, crates).
-    let normal_fade = 1.0 - smoothstep(1600.0, 3800.0, z_c);
+    // Reuses all already-loaded 3x3 + 2nd-ring depths and loads only the 3 unique outer taps per active cardinal.
     var normal_edge = 0.0;
-    if (normal_fade > 1e-4 && normal_weight > 0.0) {
-        let n_l = ink_reconstruct_normal(c + vec2<i32>(-1,  0), max_c, d_l, width, height, near_plane, inv_fx, inv_fy);
-        let n_r = ink_reconstruct_normal(c + vec2<i32>( 1,  0), max_c, d_r, width, height, near_plane, inv_fx, inv_fy);
-        let n_t = ink_reconstruct_normal(c + vec2<i32>( 0, -1), max_c, d_t, width, height, near_plane, inv_fx, inv_fy);
-        let n_b = ink_reconstruct_normal(c + vec2<i32>( 0,  1), max_c, d_b, width, height, near_plane, inv_fx, inv_fy);
+    if (normal_active) {
+        var nd_r = 0.0;
+        if (valid_r) {
+            var d_rrr = 0.0;
+            if (d_rr > 1e-6) {
+                d_rrr = ink_load_depth(c + vec2<i32>(3, 0), max_c);
+            }
+            var d_tr_t = 0.0;
+            var d_br_b = 0.0;
+            if (d_tr > 1e-6 && d_br > 1e-6) {
+                d_tr_t = ink_load_depth(c + vec2<i32>(1, -2), max_c);
+                d_br_b = ink_load_depth(c + vec2<i32>(1,  2), max_c);
+            }
+            let n_r = ink_reconstruct_normal_from_depths(
+                c + vec2<i32>(1, 0), d_r, d_c, d_rr, d_l, d_rrr, d_tr, d_br, d_tr_t, d_br_b,
+                width, height, near_plane, inv_fx, inv_fy,
+            );
+            nd_r = ink_normal_crease(n_c, n_r, d_r);
+        }
 
-        let nd_r = ink_normal_crease(n_c, n_r, d_r);
-        let nd_b = ink_normal_crease(n_c, n_b, d_b);
-        let nd_l = ink_normal_crease(n_c, n_l, d_l);
-        let nd_t = ink_normal_crease(n_c, n_t, d_t);
+        var nd_b = 0.0;
+        if (valid_b) {
+            var d_bl_l = 0.0;
+            var d_br_r = 0.0;
+            if (d_bl > 1e-6 && d_br > 1e-6) {
+                d_bl_l = ink_load_depth(c + vec2<i32>(-2, 1), max_c);
+                d_br_r = ink_load_depth(c + vec2<i32>( 2, 1), max_c);
+            }
+            var d_bbb = 0.0;
+            if (d_bb > 1e-6) {
+                d_bbb = ink_load_depth(c + vec2<i32>(0, 3), max_c);
+            }
+            let n_b = ink_reconstruct_normal_from_depths(
+                c + vec2<i32>(0, 1), d_b, d_bl, d_br, d_bl_l, d_br_r, d_c, d_bb, d_t, d_bbb,
+                width, height, near_plane, inv_fx, inv_fy,
+            );
+            nd_b = ink_normal_crease(n_c, n_b, d_b);
+        }
 
         // Distance-adaptive line weight: razor-crisp 1px at mid-range via (+X/+Y) forward diffs,
         // reinforced to a subtle hand-inked comic stroke at close range via (-X/-Y) neighbors.
         let close_bold = 1.0 - smoothstep(350.0, 900.0, z_c);
+        let bwd_scale = mix(0.24, 0.78, close_bold);
         let max_fwd = max(nd_r, nd_b);
-        let max_bwd = max(nd_l, nd_t) * mix(0.24, 0.78, close_bold);
+        var max_bwd = 0.0;
+        // Skip backward normal reconstruction when forward creases already saturate smoothstep(0.22, 0.56).
+        if (max_fwd < 0.56 && 2.0 * bwd_scale > max_fwd) {
+            var nd_l = 0.0;
+            if (valid_l) {
+                var d_lll = 0.0;
+                if (d_ll > 1e-6) {
+                    d_lll = ink_load_depth(c + vec2<i32>(-3, 0), max_c);
+                }
+                var d_tl_t = 0.0;
+                var d_bl_b = 0.0;
+                if (d_tl > 1e-6 && d_bl > 1e-6) {
+                    d_tl_t = ink_load_depth(c + vec2<i32>(-1, -2), max_c);
+                    d_bl_b = ink_load_depth(c + vec2<i32>(-1,  2), max_c);
+                }
+                let n_l = ink_reconstruct_normal_from_depths(
+                    c + vec2<i32>(-1, 0), d_l, d_ll, d_c, d_lll, d_r, d_tl, d_bl, d_tl_t, d_bl_b,
+                    width, height, near_plane, inv_fx, inv_fy,
+                );
+                nd_l = ink_normal_crease(n_c, n_l, d_l);
+            }
+
+            var nd_t = 0.0;
+            if (valid_t) {
+                var d_tl_l = 0.0;
+                var d_tr_r = 0.0;
+                if (d_tl > 1e-6 && d_tr > 1e-6) {
+                    d_tl_l = ink_load_depth(c + vec2<i32>(-2, -1), max_c);
+                    d_tr_r = ink_load_depth(c + vec2<i32>( 2, -1), max_c);
+                }
+                var d_ttt = 0.0;
+                if (d_tt > 1e-6) {
+                    d_ttt = ink_load_depth(c + vec2<i32>(0, -3), max_c);
+                }
+                let n_t = ink_reconstruct_normal_from_depths(
+                    c + vec2<i32>(0, -1), d_t, d_tl, d_tr, d_tl_l, d_tr_r, d_tt, d_c, d_ttt, d_b,
+                    width, height, near_plane, inv_fx, inv_fy,
+                );
+                nd_t = ink_normal_crease(n_c, n_t, d_t);
+            }
+            max_bwd = max(nd_l, nd_t) * bwd_scale;
+        }
         let n_diff = max(max_fwd, max_bwd);
         normal_edge = smoothstep(0.22, 0.56, n_diff) * normal_weight * normal_fade;
     }
 
-    // Detector 3: Subtle close-range perceptual luminance Sobel (sky-guarded, suppressed past ~1800 uu).
-    let luma_fade = 1.0 - smoothstep(650.0, 1800.0, z_c);
+    // Detector 3: Subtle close-range perceptual luminance Sobel (sky-guarded, zero scene_color reads
+    // past ~1800 uu, when detail_weight <= 1e-4, or when depth/normal edges already dominate).
+    let base_edge = max(depth_contrib, normal_edge);
+    let detail_fade = 1.0 - smoothstep(650.0, 1800.0, z_c);
     var luma_edge = 0.0;
-    if (luma_fade > 1e-4 && detail_weight > 0.0) {
-        let l_c  = ink_load_luma(c, max_c);
-        let l_tl = select(l_c, ink_load_luma(c + vec2<i32>(-1, -1), max_c), d_tl > 1e-6);
-        let l_t  = select(l_c, ink_load_luma(c + vec2<i32>( 0, -1), max_c), d_t  > 1e-6);
-        let l_tr = select(l_c, ink_load_luma(c + vec2<i32>( 1, -1), max_c), d_tr > 1e-6);
-        let l_l  = select(l_c, ink_load_luma(c + vec2<i32>(-1,  0), max_c), d_l  > 1e-6);
-        let l_r  = select(l_c, ink_load_luma(c + vec2<i32>( 1,  0), max_c), d_r  > 1e-6);
-        let l_bl = select(l_c, ink_load_luma(c + vec2<i32>(-1,  1), max_c), d_bl > 1e-6);
-        let l_b  = select(l_c, ink_load_luma(c + vec2<i32>( 0,  1), max_c), d_b  > 1e-6);
-        let l_br = select(l_c, ink_load_luma(c + vec2<i32>( 1,  1), max_c), d_br > 1e-6);
+    let max_possible_detail = detail_weight * detail_fade;
+    if (detail_fade > 1e-3 && detail_weight > 1e-4 && base_edge < max_possible_detail && base_edge * strength < max_alpha) {
+        let all_valid_3x3 = (d_tl > 1e-6) && valid_t && (d_tr > 1e-6)
+            && valid_l && valid_r
+            && (d_bl > 1e-6) && valid_b && (d_br > 1e-6);
+        var l_c = 0.0;
+        if (!all_valid_3x3) {
+            l_c = ink_load_luma(c, max_c);
+        }
+        var l_tl = l_c;
+        if (d_tl > 1e-6) { l_tl = ink_load_luma(c + vec2<i32>(-1, -1), max_c); }
+        var l_t = l_c;
+        if (valid_t) { l_t = ink_load_luma(c + vec2<i32>( 0, -1), max_c); }
+        var l_tr = l_c;
+        if (d_tr > 1e-6) { l_tr = ink_load_luma(c + vec2<i32>( 1, -1), max_c); }
+        var l_l = l_c;
+        if (valid_l) { l_l = ink_load_luma(c + vec2<i32>(-1,  0), max_c); }
+        var l_r = l_c;
+        if (valid_r) { l_r = ink_load_luma(c + vec2<i32>( 1,  0), max_c); }
+        var l_bl = l_c;
+        if (d_bl > 1e-6) { l_bl = ink_load_luma(c + vec2<i32>(-1,  1), max_c); }
+        var l_b = l_c;
+        if (valid_b) { l_b = ink_load_luma(c + vec2<i32>( 0,  1), max_c); }
+        var l_br = l_c;
+        if (d_br > 1e-6) { l_br = ink_load_luma(c + vec2<i32>( 1,  1), max_c); }
         let gx = (l_tr + 2.0 * l_r + l_br) - (l_tl + 2.0 * l_l + l_bl);
         let gy = (l_bl + 2.0 * l_b + l_br) - (l_tl + 2.0 * l_t + l_tr);
         let grad = sqrt(gx * gx + gy * gy);
-        luma_edge = smoothstep(0.30, 0.76, grad) * detail_weight * luma_fade;
+        luma_edge = smoothstep(0.30, 0.76, grad) * max_possible_detail;
     }
 
-    let raw_ink = max(max(depth_edge * depth_fade, normal_edge), luma_edge);
-    let max_alpha = mix(0.72, 0.38, smoothstep(800.0, 3200.0, z_c));
+    let raw_ink = max(base_edge, luma_edge);
     return clamp(raw_ink * strength, 0.0, max_alpha);
 }
 
@@ -686,8 +848,74 @@ mod tests {
         assert!(standalone.contains("fn vs_ink"));
         assert!(standalone.contains("fn fs_ink"));
         assert!(standalone.contains("fn ink_reconstruct_normal"));
+        assert!(standalone.contains("fn ink_reconstruct_normal_from_depths"));
         assert!(standalone.contains("fn compute_bl2_ink_alpha"));
         assert!(standalone.contains("fn apply_bl2_ink"));
         assert!(standalone.contains("vec3<f32>(0.025, 0.025, 0.032)"));
+    }
+
+    #[test]
+    fn bl2_ink_shared_stencil_eliminates_duplicate_depth_loads_and_guards_color_sobel() {
+        let start = BL2_INK_HELPERS_WGSL
+            .find("fn compute_bl2_ink_alpha(")
+            .expect("compute_bl2_ink_alpha exists");
+        let end = BL2_INK_HELPERS_WGSL
+            .find("fn apply_bl2_ink(")
+            .expect("apply_bl2_ink exists");
+        let body = &BL2_INK_HELPERS_WGSL[start..end];
+
+        // Must never call the redundant 8-tap `ink_reconstruct_normal(` inside `compute_bl2_ink_alpha`.
+        assert!(
+            !body.contains("ink_reconstruct_normal("),
+            "compute_bl2_ink_alpha must use shared stencil ink_reconstruct_normal_from_depths"
+        );
+        // Every unique coordinate in the 5-normal + 3x3 stencil is loaded at most once:
+        // 8 (3x3) + 4 (2nd-ring cardinals) + 12 (3 outer taps x 4 cardinal neighbors) = 24 max (down from 48).
+        let depth_load_sites = body.matches("ink_load_depth(").count();
+        assert_eq!(
+            depth_load_sites, 24,
+            "expected exactly 24 unique ink_load_depth sites in compute_bl2_ink_alpha, found {depth_load_sites}"
+        );
+        // Clean early-out and close-range color Sobel guard.
+        assert!(body.contains("!(d_c > 1e-6) || strength <= 1e-4"));
+        assert!(body.contains("detail_fade > 1e-3 && detail_weight > 1e-4"));
+        // Must not use eager `select(..., ink_load_luma(...))` which always loads sky neighbors.
+        assert!(!body.contains("select(l_c, ink_load_luma("));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter or the software fallback"]
+    fn standalone_ink_pipeline_compiles_with_zero_wgpu_validation_errors() {
+        use crate::executor::block_on;
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })
+        .expect("GPU or software adapter available");
+        let (device, _queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            .expect("device created");
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&errors);
+        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let layout = ink_bind_group_layout(&device);
+        let _pipeline = create_ink_pipeline(&device, &layout, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }

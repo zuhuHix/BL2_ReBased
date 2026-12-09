@@ -397,3 +397,265 @@ fn hdr_bloom_ssao_tonemap_lut_and_resize_render_with_zero_wgpu_errors() {
 
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }
+
+#[test]
+fn sanctuary_dark_shadow_radiance_stays_visible_monotonic_and_hdr_rolls_off() {
+    let mut s = PostProcessSettings::default();
+    s.shadows = [0.025, 0.025, 0.025];
+    s.mid_tones = [1.1, 1.0, 1.0];
+    s.high_lights = [1.0, 1.0, 1.0];
+    s.tonemapper_scale = 1.5;
+    s.desaturation = 0.0;
+    let cfg = PostProcessConfig::hdr(s);
+
+    // Dark shadow linear radiances (including 0.005 and 0.015) must stay clearly visible (> 0.0)
+    // instead of clipping to pure black under Sanctuary's Scene_Shadows = 0.025.
+    let out_0005 = eval_tonemap_and_grade_rgb([0.0005; 3], &cfg);
+    let out_005 = eval_tonemap_and_grade_rgb([0.005; 3], &cfg);
+    let out_015 = eval_tonemap_and_grade_rgb([0.015; 3], &cfg);
+    let out_150 = eval_tonemap_and_grade_rgb([1.5; 3], &cfg);
+    let out_300 = eval_tonemap_and_grade_rgb([3.0; 3], &cfg);
+
+    for c in 0..3 {
+        assert!(
+            out_0005[c] > 0.0002,
+            "very dark shadow 0.0005 must remain > 0 on ch {c}: {out_0005:?}"
+        );
+        assert!(
+            out_005[c] > 0.003,
+            "dark shadow 0.005 must remain clearly visible on ch {c}: {out_005:?}"
+        );
+        assert!(
+            out_015[c] > out_005[c] * 2.0,
+            "shadow 0.015 must lift smoothly above 0.005 on ch {c}: {out_005:?} -> {out_015:?}"
+        );
+        assert!(
+            out_150[c] > 0.85 && out_150[c] < 1.0,
+            "sunlit HDR 1.5 must roll off smoothly below 1.0 on ch {c}: {out_150:?}"
+        );
+        assert!(
+            out_300[c] > out_150[c] && out_300[c] < 1.0,
+            "bright HDR 3.0 must stay strictly above 1.5 and below 1.0 on ch {c}: {out_300:?}"
+        );
+    }
+    // Sanctuary mid_tones = [1.1, 1.0, 1.0] preserves warm red lift on neutral inputs.
+    assert!(out_015[0] > out_015[1] && (out_015[1] - out_015[2]).abs() < 1e-6);
+
+    // Strict monotonicity across 0.0..=4.0 linear radiance on every channel.
+    let mut prev = eval_tonemap_and_grade_rgb([0.0; 3], &cfg);
+    assert_eq!(prev, [0.0; 3]);
+    for step in 1..=400 {
+        let x = if step <= 100 {
+            step as f32 * 0.0005 // dense sampling through the dark toe [0.0005..0.05]
+        } else {
+            0.05 + (step - 100) as f32 * (3.95 / 300.0)
+        };
+        let cur = eval_tonemap_and_grade_rgb([x; 3], &cfg);
+        for c in 0..3 {
+            assert!(
+                cur[c] > prev[c],
+                "curve must stay strictly monotonic at x={x} ch={c}: prev={} cur={}",
+                prev[c],
+                cur[c]
+            );
+        }
+        prev = cur;
+    }
+}
+
+#[test]
+fn pack_ssao_params_and_resolve_shader_use_half_res_bilateral_ssao() {
+    let bytes = pack_ssao_params((1920, 1080), (960, 540), 10.0, DEFAULT_SSAO_STRENGTH);
+    assert_eq!(bytes.len(), SSAO_PARAMS_BYTES as usize);
+    let read_f = |idx: usize| f32::from_le_bytes(bytes[idx * 4..idx * 4 + 4].try_into().unwrap());
+    assert_eq!(read_f(0), 1920.0);
+    assert_eq!(read_f(1), 1080.0);
+    assert_eq!(read_f(2), 10.0);
+    assert!((read_f(3) - DEFAULT_SSAO_STRENGTH).abs() < 1e-6);
+    assert_eq!(read_f(4), 960.0);
+    assert_eq!(read_f(5), 540.0);
+
+    // Non-finite / zero inputs sanitize cleanly.
+    let bad = pack_ssao_params((0, 0), (0, 0), f32::NAN, f32::INFINITY);
+    for chunk in bad.chunks_exact(4) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        assert!(v.is_finite(), "packed ssao uniform must stay finite: {v}");
+    }
+
+    assert!(SSAO_SHADER.contains("fn fs_ssao_half"));
+    let resolve = resolve_shader_wgsl();
+    assert!(resolve.contains("fn sample_ssao_bilateral"));
+    assert!(resolve.contains("var ssao_tex: texture_2d<f32>"));
+    assert!(
+        !resolve.contains("fn compute_reverse_z_ssao"),
+        "full-res inline SSAO must stay out of fs_resolve"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn sanctuary_shadow_lift_and_half_res_ssao_render_cleanly_across_sizes() {
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let camera = FlyCamera::at([0.0; 3], Rotator::default());
+    let dark = Lighting {
+        sun_direction: [-1.0, 0.0, 0.0],
+        sun: [0.0; 3],
+        sky_upper: [0.0; 3],
+        sky_lower: [0.0; 3],
+        exposure: 1.0,
+        fog: FogParams::disabled(),
+    };
+    let mut src = |_: &str| Ok(solid_rgba_texture([0, 0, 0, 255]));
+
+    // Sanctuary's decoded PostProcessSettings (Scene_Shadows = 0.025, mid_tones = [1.1, 1.0, 1.0],
+    // tonemapper_scale = 1.5, bloom disabled so radiance reads cleanly per quad).
+    let mut pp = PostProcessSettings::default();
+    pp.enable_bloom = false;
+    pp.shadows = [0.025, 0.025, 0.025];
+    pp.mid_tones = [1.1, 1.0, 1.0];
+    pp.high_lights = [1.0, 1.0, 1.0];
+    pp.tonemapper_scale = 1.5;
+    pp.desaturation = 0.0;
+
+    let (px_005, px_015, px_150, px_300) = {
+        let mut capture_center = |radiance: f32| -> [u8; 4] {
+            let plan = make_plan_with_meshes(vec![(
+                quad_mesh(200.0, -200.0, 200.0, -200.0, 200.0),
+                slot_emissive([radiance; 3], "Tex.Black"),
+            )]);
+            let mut r = SceneRenderer::new(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                &plan,
+                dark,
+                &mut src,
+            )
+            .unwrap();
+            r.set_ink_outlines(false);
+            r.set_post_process(&device, &queue, pp.clone(), None);
+            let vp = camera.view_projection(32, 32).unwrap();
+            let img = r.capture(&device, &queue, (32, 32), &vp, [0.0; 3]).unwrap();
+            let off = (16 * 32 + 16) * 4;
+            [img[off], img[off + 1], img[off + 2], img[off + 3]]
+        };
+        (
+            capture_center(0.005),
+            capture_center(0.015),
+            capture_center(1.5),
+            capture_center(3.0),
+        )
+    };
+
+    let px_005 = px_005;
+    let px_015 = px_015;
+    let px_150 = px_150;
+    let px_300 = px_300;
+    eprintln!(
+        "Sanctuary shadow-lift GPU readback (sRGB8): 0.005={px_005:?}, 0.015={px_015:?}, 1.5={px_150:?}, 3.0={px_300:?}"
+    );
+
+    // Hardware Rgba8UnormSrgb uses the exact piecewise sRGB transfer function; compare against the CPU mirror.
+    let linear_to_srgb_u8 = |l: f32| -> u8 {
+        let v = l.clamp(0.0, 1.0);
+        let s = if v <= 0.0031308 {
+            v * 12.92
+        } else {
+            1.055 * ow_core::num::pow_f32(v, 1.0 / 2.4) - 0.055
+        };
+        (s * 255.0 + 0.5) as u8
+    };
+    let cpu_cfg = PostProcessConfig::hdr(pp.clone());
+    for (label, raw_emissive, gpu_px) in [
+        ("0.005", 0.005f32, px_005),
+        ("0.015", 0.015, px_015),
+        ("1.5", 1.5, px_150),
+        ("3.0", 3.0, px_300),
+    ] {
+        // Account for SceneRenderer's soft emissive rolloff `raw / (1 + 0.25 * raw)` before HDR resolve.
+        let scene_lin = raw_emissive / (1.0 + raw_emissive * 0.25);
+        let cpu_lin = eval_tonemap_and_grade_rgb([scene_lin; 3], &cpu_cfg);
+        for ch in 0..3 {
+            let expected = linear_to_srgb_u8(cpu_lin[ch]);
+            assert!(
+                gpu_px[ch].abs_diff(expected) <= 2,
+                "GPU readback must match CPU shadow-lift mirror for {label} ch {ch}: gpu={} expected={expected}",
+                gpu_px[ch]
+            );
+        }
+    }
+
+    // Dark shadow pixels must remain clearly visible (> 0) and strictly monotonic on GPU!
+    for ch in 0..3 {
+        assert!(
+            px_005[ch] >= 10,
+            "GPU dark shadow 0.005 must stay clearly visible on ch {ch}: {px_005:?}"
+        );
+        assert!(
+            px_015[ch] > px_005[ch] + 8,
+            "GPU shadow 0.015 must stay cleanly above 0.005 on ch {ch}: {px_005:?} -> {px_015:?}"
+        );
+        assert!(
+            px_150[ch] > 220 && px_150[ch] < 255,
+            "GPU sunlit HDR 1.5 must tone-map smoothly below 255 on ch {ch}: {px_150:?}"
+        );
+        assert!(
+            px_300[ch] >= px_150[ch] && px_300[ch] <= 254,
+            "GPU bright HDR 3.0 must roll off smoothly below 1.0 on ch {ch}: {px_150:?} -> {px_300:?}"
+        );
+    }
+
+    // Exercise half-res SSAO + bilateral upsample + shared-stencil ink across extreme, odd, and HD sizes.
+    let resize_plan = make_plan_with_meshes(vec![
+        (quad_mesh(220.0, -140.0, 140.0, -140.0, 140.0), slot_emissive([0.005; 3], "Tex.Black")),
+        (quad_mesh(185.0, -140.0, -6.0, -140.0, 140.0), slot_emissive([0.005; 3], "Tex.Black")),
+        (quad_mesh(185.0, 6.0, 140.0, -140.0, 140.0), slot_emissive([0.005; 3], "Tex.Black")),
+    ]);
+    let mut r_sizes = SceneRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        &resize_plan,
+        dark,
+        &mut src,
+    )
+    .unwrap();
+    let mut full_pp = pp;
+    full_pp.enable_bloom = true;
+    r_sizes.set_ink_outlines(true);
+    r_sizes.set_post_process(&device, &queue, full_pp, None);
+
+    // Dark recessed crevice with full SSAO enabled (no ink) must NOT crush to black!
+    let vp64 = camera.view_projection(64, 64).unwrap();
+    r_sizes.set_ink_outlines(false);
+    let dark_crevice = r_sizes.capture(&device, &queue, (64, 64), &vp64, [0.0; 3]).unwrap();
+    let dc_off = (32 * 64 + 32) * 4;
+    let dc_px = [
+        dark_crevice[dc_off],
+        dark_crevice[dc_off + 1],
+        dark_crevice[dc_off + 2],
+    ];
+    eprintln!("Sanctuary dark recessed crevice (0.005 + SSAO, no ink) GPU readback: {dc_px:?}");
+    assert!(
+        dc_px[0] >= 12 && dc_px[1] >= 10 && dc_px[2] >= 10,
+        "dark recessed crevice with SSAO must stay legible, never pure black: {dc_px:?}"
+    );
+
+    // Re-enable ink for odd / degenerate / HD targets with zero wgpu validation errors.
+    r_sizes.set_ink_outlines(true);
+    for (w, h) in [(1u32, 1u32), (63, 65), (1280, 720), (1920, 1080)] {
+        let vp = camera.view_projection(w, h).unwrap();
+        let bytes = r_sizes.capture(&device, &queue, (w, h), &vp, [0.0; 3]).unwrap();
+        assert_eq!(bytes.len(), (w * h * 4) as usize);
+    }
+
+    // Also verify SSAO-skip path (`ssao_strength == 0.0` and `hdr_enabled == false`) has zero wgpu errors.
+    r_sizes.post_process_mut().config_mut().ssao_strength = 0.0;
+    let _ = r_sizes.capture(&device, &queue, (63, 65), &camera.view_projection(63, 65).unwrap(), [0.0; 3]).unwrap();
+    r_sizes.set_hdr_post_process(false);
+    let _ = r_sizes.capture(&device, &queue, (63, 65), &camera.view_projection(63, 65).unwrap(), [0.0; 3]).unwrap();
+
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
