@@ -10,8 +10,9 @@
 //! `DefineCompactedFont` (1005) decoding (`ui15`/`si15`, contours, shared edge lists, 16 edge
 //! types, kerning tail, empty fallback for unsupported edge-word bit 0), `DefineExternalImage2`
 //! (1009) and its `[0x09, 0x00]` packed-atlas marker, `DefineSubImage` (1008) atlas cropping,
-//! `$Alias = Font Name` export detection, font-only `ImportAssets`/`ImportAssets2` inlining, and
-//! `.int` `$File.Section.Key` substitution in `DefineEditText`/`DoAction`/`DoInitAction` — is
+//! `$Alias = Font Name` export detection, font-only `ImportAssets`/`ImportAssets2` inlining,
+//! single-frame library import deferral (`defer_library_imports`, local Ruffle 0.7.1 workaround),
+//! and `.int` `$File.Section.Key` substitution in `DefineEditText`/`DoAction`/`DoInitAction` — is
 //! **UNVERIFIED** in the running game.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,6 +105,12 @@ pub enum SwfMovieError {
     },
     /// `DefineCompactedFont` header or glyph table was truncated or malformed.
     MalformedCompactedFont(String),
+    /// SWF frame count did not match what the operation requires (e.g. `defer_library_imports`
+    /// requires a single-frame library with `frame_count == 1`).
+    UnsupportedFrameCount {
+        expected: u16,
+        actual: u16,
+    },
 }
 
 impl fmt::Display for SwfMovieError {
@@ -139,6 +146,12 @@ impl fmt::Display for SwfMovieError {
             ),
             SwfMovieError::MalformedCompactedFont(reason) => {
                 write!(f, "malformed DefineCompactedFont: {reason}")
+            }
+            SwfMovieError::UnsupportedFrameCount { expected, actual } => {
+                write!(
+                    f,
+                    "unsupported SWF frame count: expected {expected}, got {actual}"
+                )
             }
         }
     }
@@ -345,7 +358,7 @@ pub struct ConvertedSwf {
     pub report: ConvertReport,
 }
 
-/// Per-movie conversion summary inside [`HudSwfBundle`].
+/// Per-movie conversion summary inside [`HudSwfBundle`] and [`StatusMenuSwfBundle`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MovieConvertSummary {
@@ -353,6 +366,41 @@ pub struct MovieConvertSummary {
     pub export_path: String,
     pub source_package: String,
     pub report: ConvertReport,
+}
+
+/// Alias matching [`MovieConvertSummary`] for per-movie conversion metadata in
+/// [`StatusMenuSwfBundle`].
+pub type ConvertedMovieMeta = MovieConvertSummary;
+
+fn resolve_virtual_asset<'a>(
+    virtual_assets: &'a BTreeMap<String, Vec<u8>>,
+    url: &str,
+) -> Option<&'a [u8]> {
+    if let Some(bytes) = virtual_assets.get(url) {
+        return Some(bytes.as_slice());
+    }
+    let normalized = url.replace('\\', "/");
+    if let Some(bytes) = virtual_assets.get(&normalized) {
+        return Some(bytes.as_slice());
+    }
+    let mut stripped = normalized.as_str();
+    loop {
+        let next = stripped
+            .strip_prefix("./")
+            .or_else(|| stripped.strip_prefix("../"))
+            .or_else(|| stripped.strip_prefix('/'));
+        match next {
+            Some(rest) => stripped = rest,
+            None => break,
+        }
+    }
+    if let Some(bytes) = virtual_assets.get(stripped) {
+        return Some(bytes.as_slice());
+    }
+    virtual_assets
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(&normalized) || k.eq_ignore_ascii_case(stripped))
+        .map(|(_, v)| v.as_slice())
 }
 
 /// Complete converted Borderlands 2 HUD Flash movie bundle ready for in-memory Ruffle playback.
@@ -380,31 +428,37 @@ impl HudSwfBundle {
     /// Resolves a virtual URL or relative path (normalizing `\` -> `/` and stripping leading `./`
     /// or `../` prefixes when matching a bundled asset).
     pub fn resolve_asset(&self, url: &str) -> Option<&[u8]> {
-        if let Some(bytes) = self.virtual_assets.get(url) {
-            return Some(bytes.as_slice());
-        }
-        let normalized = url.replace('\\', "/");
-        if let Some(bytes) = self.virtual_assets.get(&normalized) {
-            return Some(bytes.as_slice());
-        }
-        let mut stripped = normalized.as_str();
-        loop {
-            let next = stripped
-                .strip_prefix("./")
-                .or_else(|| stripped.strip_prefix("../"))
-                .or_else(|| stripped.strip_prefix('/'));
-            match next {
-                Some(rest) => stripped = rest,
-                None => break,
-            }
-        }
-        if let Some(bytes) = self.virtual_assets.get(stripped) {
-            return Some(bytes.as_slice());
-        }
-        self.virtual_assets
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&normalized) || k.eq_ignore_ascii_case(stripped))
-            .map(|(_, v)| v.as_slice())
+        resolve_virtual_asset(&self.virtual_assets, url)
+    }
+}
+
+/// Complete converted Borderlands 2 ECHO StatusMenu / Inventory Flash movie bundle ready for
+/// in-memory Ruffle 0.7.1 playback.
+///
+/// **Status (AGENTS.md rule 7):** All Scaleform conversion rules and the Ruffle single-frame
+/// library import deferral applied to `SharedWillowInventory.swf` are **UNVERIFIED** in the
+/// running game.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusMenuSwfBundle {
+    /// Main converted `UI_StatusMenu/StatusMenu.swf` uncompressed `FWS` bytes.
+    pub status_menu_swf: Vec<u8>,
+    /// Virtual URL / relative path -> standard uncompressed `FWS` bytes (canonical virtual-root
+    /// keys compatible with `ow-host`'s `VirtualAssetTable`, plus `gfxfontlib.swf` per-folder
+    /// aliases).
+    pub virtual_assets: BTreeMap<String, Vec<u8>>,
+    /// Per-movie conversion metadata in conversion order.
+    pub movies: Vec<ConvertedMovieMeta>,
+    /// Number of `ImportAssets` / `ImportAssets2` tags deferred before `End` in
+    /// `SharedWillowInventory.swf` via [`defer_library_imports`].
+    pub deferred_inventory_imports: usize,
+}
+
+impl StatusMenuSwfBundle {
+    /// Resolves a virtual URL or relative path (normalizing `\` -> `/` and stripping leading `./`
+    /// or `../` prefixes when matching a bundled asset).
+    pub fn resolve_asset(&self, url: &str) -> Option<&[u8]> {
+        resolve_virtual_asset(&self.virtual_assets, url)
     }
 }
 
@@ -2837,6 +2891,320 @@ pub fn convert_hud_bundle(
         hud_swf: hud.bytes,
         virtual_assets,
         reports,
+    })
+}
+
+// ------------------------------------------------------------------------------------------------ 9. Library import deferral & StatusMenu bundle loader
+
+/// Moves all `ImportAssets` (57) and `ImportAssets2` (71) tags in a single-frame uncompressed
+/// `FWS` SWF library after all other tags and immediately before `End` (0), preserving every tag
+/// byte-for-byte and the exact file length.
+///
+/// Direct pure-Rust port of `tools/prepare_inventory_movie.py:defer_library_imports`. Required so
+/// Ruffle 0.7.1 finishes loading `SharedWillowInventory.swf`'s definitions (backpack, weapon cells,
+/// gear cells, `ItemCard`, ammo panel) instead of stopping preload at nested library imports
+/// (`docs/verification/INVENTORY_MOVIE_PROTOTYPE.md`).
+///
+/// Refuses compressed/non-`FWS` inputs, header length mismatches, multi-frame movies
+/// (`frame_count != 1`), truncated tags, non-empty `End` tags, trailing bytes after `End`, or a
+/// missing `End` tag.
+///
+/// **Status (AGENTS.md rule 7):** Local Ruffle 0.7.1 workaround, **UNVERIFIED** as general
+/// Scaleform equivalence. Use only on single-frame SWF libraries, not timeline movies.
+pub fn defer_library_imports(raw: &[u8]) -> Result<(Vec<u8>, usize), SwfMovieError> {
+    if raw.len() < 13 || &raw[0..3] != b"FWS" {
+        return Err(SwfMovieError::InvalidHeader(
+            "expected an uncompressed FWS SWF library (at least 13 bytes)".to_string(),
+        ));
+    }
+    let declared_len = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;
+    if declared_len != raw.len() {
+        return Err(SwfMovieError::InvalidHeader(format!(
+            "SWF length mismatch: header declares {declared_len}, got {} bytes",
+            raw.len()
+        )));
+    }
+    let nbits = usize::from(raw[8] >> 3);
+    let rect_bytes = (5 + 4 * nbits).div_ceil(8);
+    let start = 8usize + rect_bytes + 4;
+    if start > raw.len() {
+        return Err(SwfMovieError::InvalidHeader(format!(
+            "truncated SWF movie header (need {start} bytes, have {})",
+            raw.len()
+        )));
+    }
+    let frame_count = u16::from_le_bytes([raw[start - 2], raw[start - 1]]);
+    if frame_count != 1 {
+        return Err(SwfMovieError::UnsupportedFrameCount {
+            expected: 1,
+            actual: frame_count,
+        });
+    }
+
+    let mut imports: Vec<&[u8]> = Vec::new();
+    let mut other: Vec<&[u8]> = Vec::new();
+    let mut pos = start;
+    while pos < raw.len() {
+        let begin = pos;
+        if pos + 2 > raw.len() {
+            return Err(SwfMovieError::MalformedTag {
+                tag_code: 0,
+                reason: "truncated tag header".to_string(),
+            });
+        }
+        let tag_word = u16::from_le_bytes([raw[pos], raw[pos + 1]]);
+        pos += 2;
+        let code = tag_word >> 6;
+        let mut size = usize::from(tag_word & 0x3F);
+        if size == 0x3F {
+            if pos + 4 > raw.len() {
+                return Err(SwfMovieError::MalformedTag {
+                    tag_code: code,
+                    reason: "truncated long tag header".to_string(),
+                });
+            }
+            size = u32::from_le_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]])
+                as usize;
+            pos += 4;
+        }
+        let next = pos.checked_add(size).ok_or_else(|| SwfMovieError::MalformedTag {
+            tag_code: code,
+            reason: "tag length overflow".to_string(),
+        })?;
+        if next > raw.len() {
+            return Err(SwfMovieError::MalformedTag {
+                tag_code: code,
+                reason: format!(
+                    "truncated tag body (needs {size} bytes, only {} remain)",
+                    raw.len() - pos
+                ),
+            });
+        }
+        pos = next;
+        let record = &raw[begin..pos];
+        if code == TAG_END {
+            if size != 0 || pos != raw.len() {
+                return Err(SwfMovieError::MalformedTag {
+                    tag_code: TAG_END,
+                    reason: "invalid End tag or trailing bytes".to_string(),
+                });
+            }
+            let deferred_count = imports.len();
+            let mut out = Vec::with_capacity(raw.len());
+            out.extend_from_slice(&raw[..start]);
+            for rec in other {
+                out.extend_from_slice(rec);
+            }
+            for rec in imports {
+                out.extend_from_slice(rec);
+            }
+            out.extend_from_slice(record);
+            debug_assert_eq!(out.len(), raw.len());
+            return Ok((out, deferred_count));
+        }
+        if code == TAG_IMPORT_ASSETS || code == TAG_IMPORT_ASSETS2 {
+            imports.push(record);
+        } else {
+            other.push(record);
+        }
+    }
+
+    Err(SwfMovieError::MalformedTag {
+        tag_code: TAG_END,
+        reason: "missing End tag".to_string(),
+    })
+}
+
+/// Lists every `ImportAssets` (57) and `ImportAssets2` (71) URL declared in `swf_bytes`, in tag
+/// order.
+pub fn list_swf_import_urls(swf_bytes: &[u8]) -> Result<Vec<String>, SwfMovieError> {
+    let (_version, body, header_end) = unpack_movie_body(swf_bytes)?;
+    let tags = read_tags(&body, header_end, body.len())?;
+    let mut urls = Vec::new();
+    for (code, tag_body) in tags {
+        if code == TAG_IMPORT_ASSETS || code == TAG_IMPORT_ASSETS2 {
+            let (url_opt, _items) = parse_assets_tag(code, tag_body)?;
+            if let Some(url) = url_opt {
+                urls.push(url);
+            }
+        }
+    }
+    Ok(urls)
+}
+
+fn load_auto_localization(
+    cooked: &Path,
+    loc_dir: Option<&Path>,
+) -> Result<BTreeMap<String, String>, SwfMovieError> {
+    match loc_dir {
+        Some(dir) => load_localization(dir),
+        None => {
+            if let Some(parent) = cooked.parent()
+                && let Some(auto_int) = install::resolve(parent, "Localization/INT")?
+                && auto_int.is_dir()
+            {
+                load_localization(&auto_int)
+            } else {
+                Ok(BTreeMap::new())
+            }
+        }
+    }
+}
+
+/// Loads and converts Borderlands 2's native ECHO StatusMenu / Inventory Flash movie bundle
+/// directly from the player's installed `CookedPCConsole` packages (`Startup.upk` and
+/// `WillowGame.upk`) in memory, resolving `<install>/WillowGame/Localization/INT` automatically
+/// when present.
+///
+/// Converts:
+/// 1. `UI_FontsEn.FontsEn` (`Startup.upk`) -> `gfxfontlib.swf` (plus per-folder aliases)
+/// 2. `SharedWillowComponents.SharedWillowComponents` (`WillowGame.upk`) ->
+///    `SharedWillowComponents/SharedWillowComponents.swf` (fonts inlined)
+/// 3. `SharedComponents.ConsoleComponents` (`WillowGame.upk`) ->
+///    `SharedComponents/ConsoleComponents.swf` (fonts inlined)
+/// 4. `SharedWillowInventory.SharedWillowInventory` (`Startup.upk`) ->
+///    `SharedWillowInventory/SharedWillowInventory.swf` (textures + `.int` localization +
+///    [`defer_library_imports`] applied for Ruffle 0.7.1)
+/// 5. `UI_StatusMenu.StatusMenu` (`Startup.upk`) ->
+///    `UI_StatusMenu/StatusMenu.swf` (textures + fonts inlined + `.int` localization)
+///
+/// **Status (AGENTS.md rule 7):** Conversion rules and Ruffle nested-import deferral are
+/// **UNVERIFIED** in the running game.
+pub fn convert_status_menu_bundle(cooked: &Path) -> Result<StatusMenuSwfBundle, SwfMovieError> {
+    convert_status_menu_bundle_with_loc(cooked, None)
+}
+
+/// Like [`convert_status_menu_bundle`], with an optional explicit `.int` localization directory.
+pub fn convert_status_menu_bundle_with_loc(
+    cooked: &Path,
+    loc_dir: Option<&Path>,
+) -> Result<StatusMenuSwfBundle, SwfMovieError> {
+    let startup_path = install::resolve_or_join(cooked, "Startup.upk")?;
+    let willow_path = install::resolve_or_join(cooked, "WillowGame.upk")?;
+    let startup = Package::load(&startup_path)?;
+    let willow = Package::load(&willow_path)?;
+
+    let localization = load_auto_localization(cooked, loc_dir)?;
+    let loc_opt = (!localization.is_empty()).then_some(&localization);
+
+    // 1. Font library (`UI_FontsEn.FontsEn` in `Startup.upk`)
+    let fonts_swf = convert_package_movie(&startup, "UI_FontsEn.FontsEn", cooked, None, None)?;
+    let exported_fonts = extract_exported_fonts(&fonts_swf.bytes)?;
+    let mut font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+    font_libs.insert(FONT_LIBRARY_NAME.to_string(), exported_fonts);
+
+    // 2. SharedWillowComponents (`WillowGame.upk`), fonts inlined
+    let shared_willow = convert_package_movie(
+        &willow,
+        "SharedWillowComponents.SharedWillowComponents",
+        cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+
+    // 3. ConsoleComponents (`WillowGame.upk`), fonts inlined
+    let console_components = convert_package_movie(
+        &willow,
+        "SharedComponents.ConsoleComponents",
+        cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+
+    // 4. SharedWillowInventory (`Startup.upk`), textures + `.int` localization + fonts inlined +
+    //    `defer_library_imports` applied so Ruffle 0.7.1 loads all definitions before nested imports.
+    let shared_inventory_raw = convert_package_movie(
+        &startup,
+        "SharedWillowInventory.SharedWillowInventory",
+        cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+    let (shared_inventory_bytes, deferred_inventory_imports) =
+        defer_library_imports(&shared_inventory_raw.bytes)?;
+
+    // 5. StatusMenu (`Startup.upk`), textures + fonts inlined + `.int` localization
+    let status_menu = convert_package_movie(
+        &startup,
+        "UI_StatusMenu.StatusMenu",
+        cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+
+    let mut virtual_assets = BTreeMap::new();
+    virtual_assets.insert(FONT_LIBRARY_NAME.to_string(), fonts_swf.bytes.clone());
+    virtual_assets.insert(
+        format!("UI_StatusMenu/{FONT_LIBRARY_NAME}"),
+        fonts_swf.bytes.clone(),
+    );
+    virtual_assets.insert(
+        format!("SharedWillowInventory/{FONT_LIBRARY_NAME}"),
+        fonts_swf.bytes.clone(),
+    );
+    virtual_assets.insert(
+        format!("SharedWillowComponents/{FONT_LIBRARY_NAME}"),
+        fonts_swf.bytes.clone(),
+    );
+    virtual_assets.insert(
+        format!("SharedComponents/{FONT_LIBRARY_NAME}"),
+        fonts_swf.bytes,
+    );
+    virtual_assets.insert(
+        "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+        shared_willow.bytes,
+    );
+    virtual_assets.insert(
+        "SharedComponents/ConsoleComponents.swf".to_string(),
+        console_components.bytes,
+    );
+    virtual_assets.insert(
+        "SharedWillowInventory/SharedWillowInventory.swf".to_string(),
+        shared_inventory_bytes,
+    );
+    virtual_assets.insert(
+        "UI_StatusMenu/StatusMenu.swf".to_string(),
+        status_menu.bytes.clone(),
+    );
+
+    let movies = vec![
+        ConvertedMovieMeta {
+            virtual_path: FONT_LIBRARY_NAME.to_string(),
+            export_path: "UI_FontsEn.FontsEn".to_string(),
+            source_package: "Startup.upk".to_string(),
+            report: fonts_swf.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+            export_path: "SharedWillowComponents.SharedWillowComponents".to_string(),
+            source_package: "WillowGame.upk".to_string(),
+            report: shared_willow.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "SharedComponents/ConsoleComponents.swf".to_string(),
+            export_path: "SharedComponents.ConsoleComponents".to_string(),
+            source_package: "WillowGame.upk".to_string(),
+            report: console_components.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "SharedWillowInventory/SharedWillowInventory.swf".to_string(),
+            export_path: "SharedWillowInventory.SharedWillowInventory".to_string(),
+            source_package: "Startup.upk".to_string(),
+            report: shared_inventory_raw.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "UI_StatusMenu/StatusMenu.swf".to_string(),
+            export_path: "UI_StatusMenu.StatusMenu".to_string(),
+            source_package: "Startup.upk".to_string(),
+            report: status_menu.report,
+        },
+    ];
+
+    Ok(StatusMenuSwfBundle {
+        status_menu_swf: status_menu.bytes,
+        virtual_assets,
+        movies,
+        deferred_inventory_imports,
     })
 }
 
