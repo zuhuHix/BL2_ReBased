@@ -27,11 +27,12 @@ use std::path::Path;
 use ow_assets::anim_seq::load_siren_hands_anim_sets;
 use ow_assets::animation::AnimSet;
 use ow_assets::gestalt_mesh::{
-    AssembledGestaltMesh, GestaltMeshError, assemble_gestalt_weapon, decode_gestalt_def, filter_gestalt_mesh,
+    AssembledGestaltMesh, DecodedGestaltDef, GestaltMeshError, GestaltPartInfo,
+    GestaltSocketMapping, assemble_gestalt_weapon, decode_gestalt_def, filter_gestalt_mesh,
 };
 use ow_assets::skeletal::SkeletalMesh;
 use ow_assets::skeletal_lods::{NativeSkeletalMesh, lod0_to_skeletal_mesh};
-use ow_assets::texture::{TextureAsset, read_texture};
+use ow_assets::texture::{GpuTexture, TextureAsset, read_texture, read_texture_for_gpu};
 use ow_core::num::{acos_f64, cos_f64, sin_f64, sqrt_f64};
 use ow_core::units::Rotator;
 use ow_core::{DetMap, ObjectPath};
@@ -58,7 +59,8 @@ use crate::draw::pick_from;
 use crate::frame::{Affine, Mat4, Placement, ToEngine, rotator_axes};
 use crate::loadout::{LoadoutSlot, PlayLoadout, WeaponFamily};
 use crate::material::{
-    MaterialLibrary, SkinnedMaterialResolved, decode_texture, extract_master_gun_params_with_masks,
+    MaterialLibrary, SkinnedMaterialGpuResolved, SkinnedMaterialResolved, cap_gpu_texture_mips,
+    decode_gpu_texture_capped, decode_texture, extract_master_gun_params_with_masks,
 };
 use crate::render::Lighting;
 use crate::scene::Scene;
@@ -179,6 +181,88 @@ fn pick_decoded_texture(
         let pick = pick_from(&non_stub, &|p| !failed.iter().any(|f| f == p))?;
         let path = pick.path.clone();
         if let Some(tex) = decode_texture_with_pkg_fallback(defs, scene, library, &path, fallback_pkg) {
+            return Some(tex);
+        }
+        failed.push(path);
+    }
+}
+
+/// Decodes a `Texture2D` into native GPU-ready [`GpuTexture`] form (BC1/BC3 compressed blocks with zero CPU
+/// decompression, or RGBA8) either through `decode_gpu_texture_capped` (which automatically applies `DLC/Mancana`
+/// Ultra HD `Remaster_*` overlays and multi-root DLC TFC discovery) or directly from `fallback_pkg`.
+fn decode_gpu_texture_with_pkg_fallback(
+    defs: &DefStore,
+    scene: &Scene,
+    library: &MaterialLibrary,
+    path: &str,
+    fallback_pkg: Option<&Package>,
+    max_mip_dim: Option<u32>,
+) -> Option<GpuTexture> {
+    if is_stub_path(path) {
+        return None;
+    }
+    if let Ok(tex) = decode_gpu_texture_capped(defs, scene, library, path, max_mip_dim) {
+        return Some(tex);
+    }
+    let pkg = fallback_pkg?;
+    let short = path.rsplit_once(':').map_or(path, |(_, tail)| tail);
+    let leaf = short.rsplit('.').next().unwrap_or(short);
+    let mut leaf_fallback: Option<i32> = None;
+    let mut exact: Option<i32> = None;
+    for idx in 1..=pkg.exports.len() {
+        let Ok(exp) = i32::try_from(idx) else { break };
+        let Ok(obj) = pkg.object(exp) else { continue };
+        if obj.class == 0 {
+            continue;
+        }
+        let Ok(cls) = pkg.path_of(obj.class) else { continue };
+        if !cls.ends_with("Texture2D") {
+            continue;
+        }
+        let Ok(exp_path) = pkg.path_of(exp) else { continue };
+        if exp_path.eq_ignore_ascii_case(short) {
+            exact = Some(exp);
+            break;
+        }
+        let exp_leaf = exp_path.rsplit('.').next().unwrap_or(&exp_path);
+        if leaf_fallback.is_none() && exp_leaf.eq_ignore_ascii_case(leaf) {
+            leaf_fallback = Some(exp);
+        }
+    }
+    let exp = exact.or(leaf_fallback)?;
+    let tex = read_texture_for_gpu(pkg, exp, 4, &NoArrayTypes, &scene.assets.tfc_root).ok()?;
+    let capped = match max_mip_dim.filter(|&d| d > 0) {
+        Some(cap) => cap_gpu_texture_mips(tex, cap),
+        None => tex,
+    };
+    Some(capped)
+}
+
+/// Picks the first decodable non-stub native GPU [`GpuTexture`] from `candidates`.
+fn pick_decoded_gpu_texture(
+    candidates: &[crate::draw::DiffuseCandidate],
+    defs: &DefStore,
+    scene: &Scene,
+    library: &MaterialLibrary,
+    fallback_pkg: Option<&Package>,
+    max_mip_dim: Option<u32>,
+) -> Option<GpuTexture> {
+    let non_stub: Vec<_> = candidates.iter().filter(|c| !c.stub && !is_stub_path(&c.path)).cloned().collect();
+    if non_stub.is_empty() {
+        return None;
+    }
+    let mut failed: Vec<String> = Vec::new();
+    loop {
+        let pick = pick_from(&non_stub, &|p| !failed.iter().any(|f| f == p))?;
+        let path = pick.path.clone();
+        if let Some(tex) = decode_gpu_texture_with_pkg_fallback(
+            defs,
+            scene,
+            library,
+            &path,
+            fallback_pkg,
+            max_mip_dim,
+        ) {
             return Some(tex);
         }
         failed.push(path);
@@ -407,6 +491,160 @@ fn compose_skinned_material_spec_inner(
     }
 }
 
+/// Composes a live GPU [`SkinnedMaterialSpec`] using native GPU-ready [`GpuTexture`] slots (preserving raw
+/// BC1/BC3 blocks from base or `DLC/Mancana` Ultra HD textures with zero CPU decompression; **UNVERIFIED**).
+#[allow(clippy::too_many_arguments)]
+pub fn compose_skinned_material_spec_gpu(
+    resolved: &SkinnedMaterialResolved,
+    weapon_family: Option<WeaponFamily>,
+    fallback_color: [f32; 3],
+    diffuse: Option<GpuTexture>,
+    normal: Option<GpuTexture>,
+    emissive: Option<GpuTexture>,
+    masks: Option<GpuTexture>,
+    pattern: Option<GpuTexture>,
+    decal: Option<GpuTexture>,
+    reflect: Option<GpuTexture>,
+) -> SkinnedMaterialSpec {
+    compose_skinned_material_spec_gpu_inner(
+        resolved,
+        weapon_family,
+        false,
+        fallback_color,
+        diffuse,
+        normal,
+        emissive,
+        masks,
+        pattern,
+        decal,
+        reflect,
+    )
+}
+
+/// Composes a live GPU [`SkinnedMaterialSpec`] for a non-weapon gear material (`Master_ShieldGrenade`,
+/// `Master_ClassMod_02`, `Mat_ItemArtifact`, etc.) using native GPU-ready [`GpuTexture`] slots (**UNVERIFIED**).
+#[allow(clippy::too_many_arguments)]
+pub fn compose_gear_material_spec_gpu(
+    resolved: &SkinnedMaterialResolved,
+    fallback_color: [f32; 3],
+    diffuse: Option<GpuTexture>,
+    normal: Option<GpuTexture>,
+    emissive: Option<GpuTexture>,
+    masks: Option<GpuTexture>,
+    pattern: Option<GpuTexture>,
+    decal: Option<GpuTexture>,
+    reflect: Option<GpuTexture>,
+) -> SkinnedMaterialSpec {
+    compose_skinned_material_spec_gpu_inner(
+        resolved,
+        None,
+        true,
+        fallback_color,
+        diffuse,
+        normal,
+        emissive,
+        masks,
+        pattern,
+        decal,
+        reflect,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_skinned_material_spec_gpu_inner(
+    resolved: &SkinnedMaterialResolved,
+    weapon_family: Option<WeaponFamily>,
+    allow_non_weapon_master_gun: bool,
+    fallback_color: [f32; 3],
+    diffuse: Option<GpuTexture>,
+    normal: Option<GpuTexture>,
+    emissive: Option<GpuTexture>,
+    masks: Option<GpuTexture>,
+    pattern: Option<GpuTexture>,
+    decal: Option<GpuTexture>,
+    reflect: Option<GpuTexture>,
+) -> SkinnedMaterialSpec {
+    let master_gun = if let Some(fam) = weapon_family {
+        resolved.master_gun_params.map(|mut mg| {
+            // Honour decoded `p_WeapClassSelect` static component mask (0/1/2); fall back to family table only if absent.
+            if mg.detail_channel >= 3 {
+                mg.detail_channel = detail_channel_for_family(fam);
+            }
+            mg.sanitized()
+        })
+    } else if allow_non_weapon_master_gun {
+        resolved.master_gun_params.map(MasterGunGpuParams::sanitized)
+    } else {
+        None
+    };
+
+    let diffuse_tint = if master_gun.is_some() {
+        [1.0, 1.0, 1.0]
+    } else {
+        sanitize_rgb(resolved.diffuse_tint, [1.0, 1.0, 1.0])
+    };
+    let emissive_color = if emissive.is_some() {
+        sanitize_rgb(resolved.emissive_color, [0.0, 0.0, 0.0])
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    let color_fallback = resolved
+        .constant_color
+        .map(|c| sanitize_rgb(c, fallback_color))
+        .unwrap_or(fallback_color);
+
+    let base_spec = SkinnedMaterialInput {
+        diffuse: None,
+        normal: None,
+        emissive: None,
+        diffuse_tint,
+        emissive_color,
+        color_fallback,
+        alpha_clip: resolved.alpha_clip,
+    }
+    .into_spec()
+    .with_gpu_diffuse(diffuse)
+    .with_gpu_normal(normal)
+    .with_gpu_emissive(emissive);
+
+    let (spec_intensity_override, spec_power_override) = extract_specular_scalars(&resolved.scalars);
+    if let Some(mut mg) = master_gun {
+        let spec_intensity = spec_intensity_override.unwrap_or(DEFAULT_WEAPON_SPECULAR_INTENSITY);
+        let spec_power = spec_power_override.unwrap_or(mg.spec_power);
+        mg.spec_power = spec_power;
+        let metallic = (0.45 + 0.40 * mg.reflect_color_scale).clamp(0.0, 1.0);
+        base_spec
+            .with_gpu_masks(masks)
+            .with_gpu_pattern(pattern)
+            .with_gpu_decal(decal)
+            .with_gpu_reflect(reflect)
+            .with_pattern_address(resolved.pattern_address)
+            .with_decal_address(resolved.decal_address)
+            .with_master_gun(Some(mg))
+            .with_ink_strength(DEFAULT_WEAPON_INK_STRENGTH)
+            .with_specular_intensity(spec_intensity)
+            .with_specular_power(spec_power)
+            .with_metallic(metallic)
+            .with_rim_strength(DEFAULT_WEAPON_RIM_STRENGTH)
+    } else if weapon_family.is_some() || allow_non_weapon_master_gun {
+        let spec_intensity = spec_intensity_override.unwrap_or(0.40);
+        let spec_power = spec_power_override.unwrap_or(34.0);
+        base_spec
+            .with_ink_strength(DEFAULT_WEAPON_INK_STRENGTH)
+            .with_specular_intensity(spec_intensity)
+            .with_specular_power(spec_power)
+            .with_metallic(0.50)
+            .with_rim_strength(DEFAULT_WEAPON_RIM_STRENGTH)
+    } else {
+        base_spec
+            .with_ink_strength(DEFAULT_SKINNED_INK_STRENGTH)
+            .with_specular_intensity(DEFAULT_SKINNED_SPECULAR_INTENSITY)
+            .with_specular_power(DEFAULT_SKINNED_SPECULAR_POWER)
+            .with_metallic(0.0)
+            .with_rim_strength(DEFAULT_SKINNED_RIM_STRENGTH)
+    }
+}
+
 /// Applies per-part `MaterialVectorParameterValues` overrides (walked in `WEAPON_ALL_PARTS` order, later part
 /// wins, case-insensitive) onto `resolved.vectors` and re-extracts `resolved.master_gun_params` so elemental
 /// `p_EmissiveColor` and other part-level vector parameters flow into `MasterGunGpuParams`
@@ -468,7 +706,9 @@ pub fn should_apply_weapon_skin_to_section(
 }
 
 /// Builds a live GPU [`SkinnedMaterialSpec`] for one material path, strictly excluding `Common_Textures.Stub.*`,
-/// applying optional per-part `MaterialVectorParameterValues` overrides, and passing full `Master_Gun` GPU shader
+/// applying optional per-part `MaterialVectorParameterValues` overrides, resolving native GPU `BC1/BC3` textures
+/// (with automatic `DLC/Mancana` Ultra HD `Remaster_*` overlay via
+/// [`MaterialLibrary::resolve_skinned_material_gpu_with_mip_cap`]), and passing full `Master_Gun` GPU shader
 /// parameters + `p_Masks` + `p_Pattern` + `p_Decal` + `P_SimpleReflect` + `p_Diffuse` detail atlas + normal map
 /// directly to `SkinnedMesh::new_with_specs` (**UNVERIFIED**).
 #[allow(clippy::too_many_arguments)]
@@ -486,30 +726,12 @@ fn build_skinned_material_spec(
     if mat_path.is_empty() || mat_path.eq_ignore_ascii_case("None") {
         return SkinnedMaterialSpec::flat(fallback_color);
     }
-    let mut resolved = library.resolve_skinned_material(defs, space, scene, mat_path);
-    apply_part_vector_overrides(&mut resolved, part_vector_overrides);
-    build_skinned_material_spec_from_resolved(
+    let max_mip_dim = library.max_decode_mip_dim();
+    let mut resolved =
+        library.resolve_skinned_material_gpu_with_mip_cap(defs, space, scene, mat_path, max_mip_dim);
+    apply_part_vector_overrides(&mut resolved.material, part_vector_overrides);
+    build_skinned_material_spec_gpu_from_resolved_inner(
         &resolved,
-        weapon_family,
-        fallback_color,
-        defs,
-        scene,
-        library,
-        fallback_pkg,
-    )
-}
-
-fn build_skinned_material_spec_from_resolved(
-    resolved: &SkinnedMaterialResolved,
-    weapon_family: Option<WeaponFamily>,
-    fallback_color: [f32; 3],
-    defs: &DefStore,
-    scene: &Scene,
-    library: &MaterialLibrary,
-    fallback_pkg: Option<&Package>,
-) -> SkinnedMaterialSpec {
-    build_skinned_material_spec_from_resolved_inner(
-        resolved,
         weapon_family,
         false,
         fallback_color,
@@ -517,6 +739,226 @@ fn build_skinned_material_spec_from_resolved(
         scene,
         library,
         fallback_pkg,
+        max_mip_dim,
+    )
+}
+
+/// Builds a live GPU [`SkinnedMaterialSpec`] from an already-resolved native-GPU non-weapon gear material
+/// (`Master_ShieldGrenade`, `Master_ClassMod_02`, `Mat_ItemArtifact`, etc.), keeping BC1/BC3 textures native
+/// with zero CPU decompression and enabling [`MasterGunGpuParams`] without gating on [`WeaponFamily`]
+/// (**UNVERIFIED**).
+#[allow(clippy::too_many_arguments)]
+pub fn build_gear_skinned_material_spec_gpu_from_resolved(
+    resolved: &SkinnedMaterialGpuResolved,
+    fallback_color: [f32; 3],
+    defs: &DefStore,
+    scene: &Scene,
+    library: &MaterialLibrary,
+    fallback_pkg: Option<&Package>,
+    max_mip_dim: Option<u32>,
+) -> SkinnedMaterialSpec {
+    build_skinned_material_spec_gpu_from_resolved_inner(
+        resolved,
+        None,
+        true,
+        fallback_color,
+        defs,
+        scene,
+        library,
+        fallback_pkg,
+        max_mip_dim,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_skinned_material_spec_gpu_from_resolved_inner(
+    gpu_resolved: &SkinnedMaterialGpuResolved,
+    weapon_family: Option<WeaponFamily>,
+    allow_non_weapon_master_gun: bool,
+    fallback_color: [f32; 3],
+    defs: &DefStore,
+    scene: &Scene,
+    library: &MaterialLibrary,
+    fallback_pkg: Option<&Package>,
+    max_mip_dim: Option<u32>,
+) -> SkinnedMaterialSpec {
+    let resolved = &gpu_resolved.material;
+    let is_live_master_gun =
+        (weapon_family.is_some() || allow_non_weapon_master_gun) && resolved.master_gun_params.is_some();
+
+    let diffuse = if is_live_master_gun {
+        resolved
+            .named_texture("p_diffuse")
+            .and_then(|p| {
+                decode_gpu_texture_with_pkg_fallback(defs, scene, library, p, fallback_pkg, max_mip_dim)
+            })
+            .or_else(|| {
+                pick_decoded_gpu_texture(
+                    &resolved.diffuse,
+                    defs,
+                    scene,
+                    library,
+                    fallback_pkg,
+                    max_mip_dim,
+                )
+            })
+    } else {
+        pick_decoded_gpu_texture(
+            &resolved.diffuse,
+            defs,
+            scene,
+            library,
+            fallback_pkg,
+            max_mip_dim,
+        )
+    };
+
+    let normal = gpu_resolved
+        .normal_texture
+        .clone()
+        .or_else(|| {
+            pick_decoded_gpu_texture(
+                &resolved.normal,
+                defs,
+                scene,
+                library,
+                fallback_pkg,
+                max_mip_dim,
+            )
+        })
+        .or_else(|| {
+            for key in [
+                "p_normalscopesemissive",
+                "p_normal",
+                "p_normalmap",
+                "p_nrm",
+                "p_detailnormal",
+                "normal",
+            ] {
+                if let Some(p) = resolved.named_texture(key)
+                    && let Some(tex) = decode_gpu_texture_with_pkg_fallback(
+                        defs,
+                        scene,
+                        library,
+                        p,
+                        fallback_pkg,
+                        max_mip_dim,
+                    )
+                {
+                    return Some(tex);
+                }
+            }
+            None
+        });
+    let emissive = pick_decoded_gpu_texture(
+        &resolved.emissive,
+        defs,
+        scene,
+        library,
+        fallback_pkg,
+        max_mip_dim,
+    );
+
+    let masks = if is_live_master_gun {
+        gpu_resolved.masks_texture.clone().or_else(|| {
+            for key in ["p_masks", "masks", "p_mask", "mask_map"] {
+                if let Some(p) = resolved.named_texture(key)
+                    && let Some(tex) = decode_gpu_texture_with_pkg_fallback(
+                        defs,
+                        scene,
+                        library,
+                        p,
+                        fallback_pkg,
+                        max_mip_dim,
+                    )
+                {
+                    return Some(tex);
+                }
+            }
+            None
+        })
+    } else {
+        None
+    };
+
+    let pattern = if is_live_master_gun {
+        gpu_resolved.pattern_texture.clone().or_else(|| {
+            for key in ["p_pattern", "p_camo", "p_patterntex", "pattern", "camo"] {
+                if let Some(p) = resolved.named_texture(key)
+                    && let Some(tex) = decode_gpu_texture_with_pkg_fallback(
+                        defs,
+                        scene,
+                        library,
+                        p,
+                        fallback_pkg,
+                        max_mip_dim,
+                    )
+                {
+                    return Some(tex);
+                }
+            }
+            None
+        })
+    } else {
+        None
+    };
+
+    let decal = if is_live_master_gun {
+        gpu_resolved.decal_texture.clone().or_else(|| {
+            for key in ["p_decal", "decal"] {
+                if let Some(p) = resolved.named_texture(key)
+                    && let Some(tex) = decode_gpu_texture_with_pkg_fallback(
+                        defs,
+                        scene,
+                        library,
+                        p,
+                        fallback_pkg,
+                        max_mip_dim,
+                    )
+                {
+                    return Some(tex);
+                }
+            }
+            None
+        })
+    } else {
+        None
+    };
+
+    let reflect = if is_live_master_gun {
+        gpu_resolved.reflect_texture.clone().or_else(|| {
+            for key in ["p_simplereflect", "simplereflect"] {
+                if let Some(p) = resolved.named_texture(key)
+                    && let Some(tex) = decode_gpu_texture_with_pkg_fallback(
+                        defs,
+                        scene,
+                        library,
+                        p,
+                        fallback_pkg,
+                        max_mip_dim,
+                    )
+                {
+                    return Some(tex);
+                }
+            }
+            None
+        })
+    } else {
+        None
+    };
+
+    compose_skinned_material_spec_gpu_inner(
+        resolved,
+        weapon_family,
+        allow_non_weapon_master_gun,
+        fallback_color,
+        diffuse,
+        normal,
+        emissive,
+        masks,
+        pattern,
+        decal,
+        reflect,
     )
 }
 
@@ -664,9 +1106,10 @@ fn build_skinned_material_spec_from_resolved_inner(
     )
 }
 
-/// Resolves per-section [`SkinnedMaterialInput`]s for Maya's first-person arms mesh (`Hands_Siren`), using both
-/// `MaterialLibrary` and direct fallback to `GD_Siren_Streaming_SF.upk` when available.
-pub fn resolve_arms_materials(
+/// Resolves per-section native GPU [`SkinnedMaterialSpec`]s for Maya's first-person arms mesh (`Hands_Siren`),
+/// preserving raw GPU `BC1/BC3` textures with automatic `DLC/Mancana` Ultra HD `Remaster_*` upgrade and direct
+/// fallback to `GD_Siren_Streaming_SF.upk` when available (**UNVERIFIED**).
+pub fn resolve_arms_material_specs(
     cooked: &Path,
     material_paths: &[String],
     defs: &mut DefStore,
@@ -674,7 +1117,7 @@ pub fn resolve_arms_materials(
     scene: &Scene,
     library: &mut MaterialLibrary,
     siren_pkg: Option<&Package>,
-) -> Vec<SkinnedMaterialInput> {
+) -> Vec<SkinnedMaterialSpec> {
     let owned_pkg = if siren_pkg.is_none() {
         ow_core::install::resolve_or_join(cooked, SIREN_STREAMING_PACKAGE)
             .ok()
@@ -684,13 +1127,14 @@ pub fn resolve_arms_materials(
         None
     };
     let pkg = siren_pkg.or(owned_pkg.as_deref());
+    let max_mip_dim = library.max_decode_mip_dim();
 
     if material_paths.is_empty() {
-        return vec![SkinnedMaterialInput::flat(SKIN_COLOR)];
+        return vec![SkinnedMaterialSpec::flat(SKIN_COLOR)];
     }
     let mut out = Vec::with_capacity(material_paths.len());
     for mat_path in material_paths {
-        let mut mat = build_skinned_material_spec(
+        let mut spec = build_skinned_material_spec(
             mat_path,
             None,
             &[],
@@ -700,36 +1144,74 @@ pub fn resolve_arms_materials(
             scene,
             library,
             pkg,
-        )
-        .base;
-        // Direct Siren hands texture fallback when `Mati_Siren_Hands` wasn't indexed in DefStore yet.
-        if mat.diffuse.is_none()
+        );
+        // Direct Siren hands texture fallback when `Mati_Siren_Hands` wasn't indexed in DefStore yet
+        // (checks `DLC/Mancana` `Remaster_Char_Siren.Texture.SirenHands_*` first, then `GD_Siren_Streaming_SF.upk`).
+        if spec.gpu_diffuse.is_none()
+            && spec.base.diffuse.is_none()
             && mat_path.to_ascii_lowercase().contains("siren_hands")
-            && let Some(p) = pkg
         {
-            mat.diffuse = decode_texture_with_pkg_fallback(
+            spec = spec.with_gpu_diffuse(decode_gpu_texture_with_pkg_fallback(
                 defs,
                 scene,
                 library,
                 "Char_Siren.Texture.SirenHands_Dif",
-                Some(p),
-            );
+                pkg,
+                max_mip_dim,
+            ));
         }
-        if mat.normal.is_none()
+        if spec.gpu_normal.is_none()
+            && spec.base.normal.is_none()
             && mat_path.to_ascii_lowercase().contains("siren_hands")
-            && let Some(p) = pkg
         {
-            mat.normal = decode_texture_with_pkg_fallback(
+            spec = spec.with_gpu_normal(decode_gpu_texture_with_pkg_fallback(
                 defs,
                 scene,
                 library,
                 "Char_Siren.Texture.SirenHands_Nrm",
-                Some(p),
-            );
+                pkg,
+                max_mip_dim,
+            ));
         }
-        out.push(mat);
+        out.push(spec);
     }
     out
+}
+
+/// Resolves per-section [`SkinnedMaterialInput`]s for Maya's first-person arms mesh (`Hands_Siren`), using
+/// [`resolve_arms_material_specs`] (with automatic `DLC/Mancana` Ultra HD `Remaster_*` upgrade and direct fallback
+/// to `GD_Siren_Streaming_SF.upk`) so existing `ArmsLayer::with_materials` callers remain 100% compatible.
+pub fn resolve_arms_materials(
+    cooked: &Path,
+    material_paths: &[String],
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    scene: &Scene,
+    library: &mut MaterialLibrary,
+    siren_pkg: Option<&Package>,
+) -> Vec<SkinnedMaterialInput> {
+    resolve_arms_material_specs(cooked, material_paths, defs, space, scene, library, siren_pkg)
+        .into_iter()
+        .map(|spec| {
+            let mut base = spec.base;
+            if base.diffuse.is_none()
+                && let Some(gpu) = spec.gpu_diffuse
+            {
+                base.diffuse = gpu.to_rgba().ok();
+            }
+            if base.normal.is_none()
+                && let Some(gpu) = spec.gpu_normal
+            {
+                base.normal = gpu.to_rgba().ok();
+            }
+            if base.emissive.is_none()
+                && let Some(gpu) = spec.gpu_emissive
+            {
+                base.emissive = gpu.to_rgba().ok();
+            }
+            base
+        })
+        .collect()
 }
 
 fn weapon_family_for_anim_set(set_path: &str) -> Option<WeaponFamily> {
@@ -1388,6 +1870,7 @@ pub struct WeaponVisualKey {
     pub balance_path: Option<String>,
     pub gestalt_def_path: Option<String>,
     pub gestalt_fragments: Vec<String>,
+    pub nongestalt_meshes: Vec<String>,
     pub skin_material_path: Option<String>,
 }
 
@@ -1398,6 +1881,7 @@ impl WeaponVisualKey {
             balance_path: slot.balance_path.clone(),
             gestalt_def_path: slot.gestalt_def_path.clone(),
             gestalt_fragments: slot.gestalt_fragments.clone(),
+            nongestalt_meshes: slot.nongestalt_meshes.clone(),
             skin_material_path: slot.skin_material_path.clone(),
         }
     }
@@ -1808,6 +2292,146 @@ pub fn load_loadout_visuals(
     (LoadoutVisuals::new(slots), reports)
 }
 
+/// Converts a decoded non-Gestalt weapon [`NativeSkeletalMesh`] (e.g. DLC / unique `NongestaltSkeletalMesh`
+/// exports with `bIsGestaltMode == false`) into an [`AssembledGestaltMesh`], preserving every non-empty triangle
+/// section, normal, material slot, and skeletal socket (aliasing any `*muzzle` socket onto `"Muzzle"` when no
+/// exact `"Muzzle"` socket exists; **UNVERIFIED**).
+pub fn native_skeletal_weapon_to_assembled(
+    native: &NativeSkeletalMesh,
+) -> Result<AssembledGestaltMesh, String> {
+    let parts: Vec<GestaltPartInfo> = native
+        .mesh
+        .sections
+        .iter()
+        .filter(|s| s.triangle_count > 0)
+        .map(|s| GestaltPartInfo::new("Mesh", s.material, s.first_index, s.triangle_count))
+        .collect();
+    if parts.is_empty() {
+        return Err("non-Gestalt SkeletalMesh has no non-empty triangle sections".into());
+    }
+    let mut socket_mappings: Vec<GestaltSocketMapping> = native
+        .sockets
+        .iter()
+        .map(|s| GestaltSocketMapping::new("Mesh", s.socket_name.clone(), s.socket_name.clone()))
+        .collect();
+    if !native
+        .sockets
+        .iter()
+        .any(|s| s.socket_name.eq_ignore_ascii_case("Muzzle"))
+        && let Some(m) = native
+            .sockets
+            .iter()
+            .find(|s| s.socket_name.to_ascii_lowercase().ends_with("muzzle"))
+    {
+        socket_mappings.push(GestaltSocketMapping::new(
+            "Mesh",
+            "Muzzle",
+            m.socket_name.clone(),
+        ));
+    }
+    let def = DecodedGestaltDef::new(1, None, parts, Vec::new(), socket_mappings);
+    filter_gestalt_mesh(native, &def, &["Mesh"])
+        .map_err(|e| format!("converting non-Gestalt SkeletalMesh to AssembledGestaltMesh: {e}"))
+}
+
+fn load_cached_skeletal_mesh(
+    mesh_path: &str,
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    base_cache: &mut DetMap<String, NativeSkeletalMesh>,
+) -> Result<String, String> {
+    let cache_key = mesh_path.to_ascii_lowercase();
+    if base_cache.contains_key(&cache_key) {
+        return Ok(cache_key);
+    }
+    let parsed = ObjectPath::parse(mesh_path)
+        .map_err(|e| format!("bad SkeletalMesh path {mesh_path}: {e}"))?;
+    let mesh_obj = defs
+        .find(space, &parsed)
+        .map_err(|e| format!("resolving SkeletalMesh {mesh_path}: {e}"))?
+        .ok_or_else(|| format!("SkeletalMesh {mesh_path} not found in installed packages"))?;
+    let Origin::Export {
+        package: m_pkg_id,
+        index: m_idx,
+    } = space.heap.get(mesh_obj).map_err(|e| e.to_string())?.origin
+    else {
+        return Err(format!("SkeletalMesh {mesh_path} is not a package export"));
+    };
+    let decoded = lod0_to_skeletal_mesh(defs.packages().get(m_pkg_id), m_idx)
+        .map_err(|e| format!("decoding SkeletalMesh {mesh_path}: {e}"))?;
+    base_cache.insert(cache_key.clone(), decoded);
+    Ok(cache_key)
+}
+
+fn try_assemble_gestalt_slot(
+    slot: &LoadoutSlot,
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    base_cache: &mut DetMap<String, NativeSkeletalMesh>,
+) -> Result<AssembledGestaltMesh, String> {
+    let Some(def_path) = slot.gestalt_def_path.as_deref() else {
+        return Err("slot has no GestaltMesh definition path".into());
+    };
+    if slot.gestalt_fragments.is_empty() {
+        return Err("slot has no gestalt fragment names".into());
+    }
+    let def_obj_path =
+        ObjectPath::parse(def_path).map_err(|e| format!("bad GestaltMesh path {def_path}: {e}"))?;
+    let def_obj = defs
+        .find(space, &def_obj_path)
+        .map_err(|e| format!("resolving {def_path}: {e}"))?
+        .ok_or_else(|| format!("GestaltMesh {def_path} not found in installed packages"))?;
+    let Origin::Export {
+        package: def_pkg_id,
+        index: def_idx,
+    } = space.heap.get(def_obj).map_err(|e| e.to_string())?.origin
+    else {
+        return Err(format!("GestaltMesh {def_path} is not a package export"));
+    };
+
+    let frags: Vec<&str> = slot.gestalt_fragments.iter().map(String::as_str).collect();
+    let def_pkg = defs.packages().get(def_pkg_id);
+    match assemble_gestalt_weapon(def_pkg, def_idx, &frags) {
+        Ok(a) => Ok(a),
+        Err(GestaltMeshError::ExternalSkeletalMesh { path, .. }) => {
+            let def = decode_gestalt_def(def_pkg, def_idx).map_err(|e| e.to_string())?;
+            let cache_key = load_cached_skeletal_mesh(&path, defs, space, base_cache)?;
+            let base = base_cache
+                .get(&cache_key)
+                .ok_or_else(|| format!("cached mesh {path} missing"))?;
+            filter_gestalt_mesh(base, &def, &frags).map_err(|e| e.to_string())
+        }
+        Err(e) => Err(format!("assembling {def_path}: {e}")),
+    }
+}
+
+fn try_assemble_nongestalt_slot(
+    slot: &LoadoutSlot,
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    base_cache: &mut DetMap<String, NativeSkeletalMesh>,
+) -> Result<AssembledGestaltMesh, String> {
+    let mut last_err = String::from("slot has no non-Gestalt SkeletalMesh paths");
+    for mesh_path in &slot.nongestalt_meshes {
+        let trimmed = mesh_path.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("None") {
+            continue;
+        }
+        match load_cached_skeletal_mesh(trimmed, defs, space, base_cache) {
+            Ok(cache_key) => {
+                if let Some(native) = base_cache.get(&cache_key) {
+                    match native_skeletal_weapon_to_assembled(native) {
+                        Ok(assembled) => return Ok(assembled),
+                        Err(e) => last_err = e,
+                    }
+                }
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
 fn assemble_slot_visual(
     slot_index: usize,
     slot: &LoadoutSlot,
@@ -1817,62 +2441,20 @@ fn assemble_slot_visual(
     library: &mut MaterialLibrary,
     base_cache: &mut DetMap<String, NativeSkeletalMesh>,
 ) -> Result<(WeaponVisualSlot, WeaponVisualReport), String> {
-    let Some(def_path) = slot.gestalt_def_path.as_deref() else {
-        return Err("slot has no GestaltMesh definition path".into());
-    };
-    if slot.gestalt_fragments.is_empty() {
-        return Err("slot has no gestalt fragment names".into());
-    }
-    let def_obj_path = ObjectPath::parse(def_path).map_err(|e| format!("bad GestaltMesh path {def_path}: {e}"))?;
-    let def_obj = defs
-        .find(space, &def_obj_path)
-        .map_err(|e| format!("resolving {def_path}: {e}"))?
-        .ok_or_else(|| format!("GestaltMesh {def_path} not found in installed packages"))?;
-    let Origin::Export { package: def_pkg_id, index: def_idx } = space
-        .heap
-        .get(def_obj)
-        .map_err(|e| e.to_string())?
-        .origin
-    else {
-        return Err(format!("GestaltMesh {def_path} is not a package export"));
-    };
-
-    let frags: Vec<&str> = slot.gestalt_fragments.iter().map(String::as_str).collect();
-    let assembled = {
-        let def_pkg = defs.packages().get(def_pkg_id);
-        match assemble_gestalt_weapon(def_pkg, def_idx, &frags) {
-            Ok(a) => a,
-            Err(GestaltMeshError::ExternalSkeletalMesh { path, .. }) => {
-                let def = decode_gestalt_def(def_pkg, def_idx).map_err(|e| e.to_string())?;
-                if !base_cache.contains_key(&path) {
-                    let mesh_path = ObjectPath::parse(&path)
-                        .map_err(|e| format!("bad external GestaltSkeletalMesh path {path}: {e}"))?;
-                    let mesh_obj = defs
-                        .find(space, &mesh_path)
-                        .map_err(|e| format!("resolving external mesh {path}: {e}"))?
-                        .ok_or_else(|| format!("external GestaltSkeletalMesh {path} not found"))?;
-                    let Origin::Export { package: m_pkg_id, index: m_idx } = space
-                        .heap
-                        .get(mesh_obj)
-                        .map_err(|e| e.to_string())?
-                        .origin
-                    else {
-                        return Err(format!("external GestaltSkeletalMesh {path} is not a package export"));
-                    };
-                    let decoded = lod0_to_skeletal_mesh(defs.packages().get(m_pkg_id), m_idx)
-                        .map_err(|e| format!("decoding external mesh {path}: {e}"))?;
-                    base_cache.insert(path.clone(), decoded);
-                }
-                let base = base_cache.get(&path).ok_or_else(|| format!("cached mesh {path} missing"))?;
-                filter_gestalt_mesh(base, &def, &frags).map_err(|e| e.to_string())?
-            }
-            Err(e) => return Err(format!("assembling {def_path}: {e}")),
+    let assembled = match try_assemble_gestalt_slot(slot, defs, space, base_cache) {
+        Ok(a) => a,
+        Err(gestalt_err) if !slot.nongestalt_meshes.is_empty() => {
+            try_assemble_nongestalt_slot(slot, defs, space, base_cache).map_err(|ng_err| {
+                format!("{gestalt_err}; non-Gestalt fallback failed: {ng_err}")
+            })?
         }
+        Err(gestalt_err) => return Err(gestalt_err),
     };
 
-    // Resolve per-section materials: apply `slot.skin_material_path` to section 0, any `"None"` slot, and any
-    // secondary section whose default mesh material is itself a `Master_Gun` body/part material (while preserving
-    // glass, scope-lens, and sight materials on non-`Master_Gun` sections). Decode the rolled skin once per slot.
+    // Resolve per-section materials via native GPU BC1/BC3 + `DLC/Mancana` UHD remaster overlay:
+    // apply `slot.skin_material_path` to section 0, any `"None"` slot, and any secondary section whose
+    // default mesh material is itself a `Master_Gun` body/part material (while preserving glass,
+    // scope-lens, and sight materials on non-`Master_Gun` sections). Decode the rolled skin once per slot.
     let skin_spec = slot.skin_material_path.as_deref().map(|skin_path| {
         build_skinned_material_spec(
             skin_path,
@@ -1886,6 +2468,7 @@ fn assemble_slot_visual(
             None,
         )
     });
+    let max_mip_dim = library.max_decode_mip_dim();
     let mat_count = assembled.material_paths.len().max(1);
     let mut materials = Vec::with_capacity(mat_count);
     for m_idx in 0..mat_count {
@@ -1898,24 +2481,36 @@ fn assemble_slot_visual(
                 if lower.starts_with("common_gunmaterials.") || lower.contains("master_gun") {
                     skin.clone()
                 } else {
-                    let mut resolved = library.resolve_skinned_material(defs, space, scene, mesh_mat);
-                    let is_mg = resolved.master_gun_params.is_some()
-                        || resolved
+                    let mut gpu_resolved = library.resolve_skinned_material_gpu_with_mip_cap(
+                        defs,
+                        space,
+                        scene,
+                        mesh_mat,
+                        max_mip_dim,
+                    );
+                    let is_mg = gpu_resolved.material.master_gun_params.is_some()
+                        || gpu_resolved
+                            .material
                             .base
                             .as_deref()
                             .is_some_and(|b| b.to_ascii_lowercase().contains("master_gun"));
                     if should_apply_weapon_skin_to_section(m_idx, mesh_mat, is_mg) {
                         skin.clone()
                     } else {
-                        apply_part_vector_overrides(&mut resolved, &slot.part_vector_overrides);
-                        build_skinned_material_spec_from_resolved(
-                            &resolved,
+                        apply_part_vector_overrides(
+                            &mut gpu_resolved.material,
+                            &slot.part_vector_overrides,
+                        );
+                        build_skinned_material_spec_gpu_from_resolved_inner(
+                            &gpu_resolved,
                             Some(slot.weapon_type),
+                            false,
                             WEAPON_FALLBACK_COLOR,
                             defs,
                             scene,
                             library,
                             None,
+                            max_mip_dim,
                         )
                     }
                 }
@@ -1936,14 +2531,26 @@ fn assemble_slot_visual(
         materials.push(mat_spec);
     }
 
-    let diffuse_textures = materials.iter().filter(|m| m.base.diffuse.is_some()).count();
-    let normal_textures = materials.iter().filter(|m| m.base.normal.is_some()).count();
+    let diffuse_textures = materials
+        .iter()
+        .filter(|m| m.base.diffuse.is_some() || m.gpu_diffuse.is_some())
+        .count();
+    let normal_textures = materials
+        .iter()
+        .filter(|m| m.base.normal.is_some() || m.gpu_normal.is_some())
+        .count();
     let master_gun_sections = materials
         .iter()
         .filter(|m| m.master_gun.is_some_and(|p| p.enabled))
         .count();
-    let masks_textures = materials.iter().filter(|m| m.masks.is_some()).count();
-    let pattern_textures = materials.iter().filter(|m| m.pattern.is_some()).count();
+    let masks_textures = materials
+        .iter()
+        .filter(|m| m.masks.is_some() || m.gpu_masks.is_some())
+        .count();
+    let pattern_textures = materials
+        .iter()
+        .filter(|m| m.pattern.is_some() || m.gpu_pattern.is_some())
+        .count();
     let report = WeaponVisualReport {
         slot_index,
         title: slot.formatted_title(),
@@ -1985,3 +2592,206 @@ pub fn assemble_weapon_slot_visual(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod w2_tests {
+    use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkeletalMesh, SkinSection, SkinVertex};
+    use ow_assets::skeletal_lods::{NativeSkeletalMesh, SkeletalSocket};
+    use ow_assets::texture::GpuTexture;
+    use ow_core::ParityMode;
+    use ow_defs::identity::IdentityPolicy;
+
+    use super::*;
+    use crate::loadout::GestaltParts;
+    use crate::scene::SceneAssets;
+    use crate::weapon::WeaponStats;
+
+    fn synthetic_nongestalt_native_mesh() -> NativeSkeletalMesh {
+        let mesh = SkeletalMesh::new(
+            vec![Bone::new("Root", None, BoneTransform::IDENTITY)],
+            vec![
+                SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([2.0, -35.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([0.0, -35.0, 8.0], [0.0, 1.0], 2, vec![Influence::new(0, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["None".to_string()],
+        );
+        NativeSkeletalMesh::new(
+            mesh,
+            vec![[0.0, 0.0, 1.0]; 3],
+            vec!["None".to_string()],
+            vec![SkeletalSocket::new(
+                "Barrel_Muzzle",
+                "Root",
+                [0.0, -35.0, 4.0],
+                Rotator::default(),
+                [1.0, 1.0, 1.0],
+            )],
+            [0.0, -17.5, 4.0],
+            [2.0, 17.5, 4.0],
+        )
+    }
+
+    #[test]
+    fn nongestalt_weapon_fallback_assembles_when_gestalt_absent_or_missing() {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-host-nongestalt-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let mut defs = DefStore::open(
+            dir.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("empty DefStore");
+        let mut space = ObjectSpace::new();
+        let scene = Scene::empty("NonGestaltTest", SceneAssets::new(dir.clone()));
+        let mut library = MaterialLibrary::default();
+
+        let mesh_path = "DLC_Synth.Weapons.Skel_UniqueSmg";
+        let mut base_cache = DetMap::new();
+        base_cache.insert(
+            mesh_path.to_ascii_lowercase(),
+            synthetic_nongestalt_native_mesh(),
+        );
+
+        // Case 1: Pure non-Gestalt slot (`gestalt_def_path = None`, `nongestalt_meshes` populated).
+        let mut gp_pure = GestaltParts::default();
+        gp_pure.nongestalt_meshes = vec![mesh_path.to_string()];
+        let slot_pure = LoadoutSlot::new(
+            "Synthetic DLC SMG",
+            "Hyperion",
+            WeaponFamily::Smg,
+            "Legendary",
+            50,
+            WeaponStats::new(100.0, 0.1, Some(1.5), Some(8000.0)),
+            gp_pure,
+        );
+        let (vis1, rep1) = assemble_weapon_slot_visual(
+            0,
+            &slot_pure,
+            &mut defs,
+            &mut space,
+            &scene,
+            &mut library,
+            &mut base_cache,
+        )
+        .expect("pure non-Gestalt slot must assemble cleanly");
+        assert_eq!(vis1.assembled.vertex_count, 3);
+        assert_eq!(vis1.assembled.triangle_count, 1);
+        assert!(
+            rep1.has_muzzle_socket,
+            "Barrel_Muzzle must alias onto Muzzle for non-Gestalt weapons"
+        );
+        assert_eq!(
+            vis1.key.as_ref().map(|k| k.nongestalt_meshes.as_slice()),
+            Some(&[mesh_path.to_string()][..])
+        );
+
+        // Case 2: Missing Gestalt definition falls back to non-Gestalt mesh cleanly.
+        let mut gp_fallback = GestaltParts::default();
+        gp_fallback.gestalt_def_path = Some("MissingPkg.MissingGestaltDef".to_string());
+        gp_fallback.gestalt_fragments = vec!["Body_Missing".to_string()];
+        gp_fallback.nongestalt_meshes = vec![mesh_path.to_string()];
+        let slot_fallback = LoadoutSlot::new(
+            "Fallback DLC SMG",
+            "Maliwan",
+            WeaponFamily::Smg,
+            "Rare",
+            50,
+            WeaponStats::new(80.0, 0.1, Some(1.5), Some(8000.0)),
+            gp_fallback,
+        );
+        let (vis2, rep2) = assemble_weapon_slot_visual(
+            1,
+            &slot_fallback,
+            &mut defs,
+            &mut space,
+            &scene,
+            &mut library,
+            &mut base_cache,
+        )
+        .expect("failed Gestalt must fall back to non-Gestalt mesh");
+        assert_eq!(vis2.assembled.triangle_count, 1);
+        assert!(rep2.has_muzzle_socket);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compose_skinned_material_spec_gpu_preserves_native_bc1_without_cpu_decode() {
+        use ow_package::testkit::{PackageBuilder, words};
+
+        let make_bc1 = |name: &str| -> GpuTexture {
+            let mut b = PackageBuilder::new_empty();
+            b.names(["None"]);
+            let class = b.add_import("Core", "Class", 0, "Texture2D");
+            let mut payload = words(&[0]);
+            let detail = b.fname("EPixelFormat", 0);
+            let value = b.fname("PF_DXT1", 0);
+            payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+            payload.extend(b.none());
+            payload.extend(vec![0u8; 16]);
+            // 1 inline 4x4 BC1 mip (8 bytes).
+            payload.extend(words(&[1, 0, 8, 8, 0]));
+            payload.extend_from_slice(&[0u8; 8]);
+            payload.extend(words(&[4, 4]));
+            b.add_export(class, name, payload);
+            let pkg = Package::from_decoded(Default::default(), "synth".into(), b.build()).unwrap();
+            read_texture_for_gpu(&pkg, 1, 4, &NoArrayTypes, Path::new(".")).unwrap()
+        };
+
+        let mut mg = MasterGunGpuParams::default();
+        mg.enabled = true;
+        mg.detail_channel = 3;
+        let resolved = SkinnedMaterialResolved {
+            base: Some("Common_Materials.Weapons.Master_Gun".to_string()),
+            diffuse: Vec::new(),
+            normal: Vec::new(),
+            emissive: Vec::new(),
+            diffuse_tint: [1.0, 1.0, 1.0],
+            emissive_color: [0.0, 0.0, 0.0],
+            constant_color: None,
+            alpha_clip: None,
+            named_textures: DetMap::new(),
+            scalars: Vec::new(),
+            vectors: Vec::new(),
+            static_component_masks: Vec::new(),
+            normal_texture: None,
+            masks_texture: None,
+            pattern_texture: None,
+            decal_texture: None,
+            reflect_texture: None,
+            pattern_address: [crate::material::TexAddressMode::Wrap; 2],
+            decal_address: [crate::material::TexAddressMode::Clamp; 2],
+            master_gun_params: Some(mg),
+        };
+
+        let spec = compose_skinned_material_spec_gpu(
+            &resolved,
+            Some(WeaponFamily::SniperRifle),
+            WEAPON_FALLBACK_COLOR,
+            Some(make_bc1("Remaster_Common_GunMaterials.Diff")),
+            Some(make_bc1("Remaster_Common_GunMaterials.Nrm")),
+            None,
+            Some(make_bc1("Remaster_Common_GunMaterials.Msk")),
+            Some(make_bc1("Remaster_Common_GunMaterials.Pat")),
+            Some(make_bc1("Remaster_Common_GunMaterials.Dec")),
+            Some(make_bc1("Remaster_Common_GunMaterials.Refl")),
+        );
+        assert!(matches!(spec.gpu_diffuse, Some(GpuTexture::Compressed(_))));
+        assert!(matches!(spec.gpu_normal, Some(GpuTexture::Compressed(_))));
+        assert!(matches!(spec.gpu_masks, Some(GpuTexture::Compressed(_))));
+        assert!(matches!(spec.gpu_pattern, Some(GpuTexture::Compressed(_))));
+        assert!(matches!(spec.gpu_decal, Some(GpuTexture::Compressed(_))));
+        assert!(matches!(spec.gpu_reflect, Some(GpuTexture::Compressed(_))));
+        assert!(spec.base.diffuse.is_none());
+        assert!(spec.base.normal.is_none());
+        assert_eq!(spec.master_gun.unwrap().detail_channel, 2);
+    }
+}

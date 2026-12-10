@@ -15,8 +15,8 @@
 //! - Plain `SkeletalMesh` Class Mod decoding (`Item_ClassMods.Meshes.SirenClassmod01`) via
 //!   `ow_assets::skeletal_lods::lod0_to_skeletal_mesh`.
 //! - Live GPU material resolution (`Master_ShieldGrenade`, `Master_ClassMod_02`, `Mat_ItemArtifact`)
-//!   via `MaterialLibrary::resolve_skinned_material_with_mip_cap` and
-//!   [`crate::viewmodel::build_gear_skinned_material_spec_from_resolved`].
+//!   via `MaterialLibrary::resolve_skinned_material_gpu_with_mip_cap` and
+//!   [`crate::viewmodel::build_gear_skinned_material_spec_gpu_from_resolved`].
 
 use std::path::Path;
 use std::sync::Arc;
@@ -25,7 +25,7 @@ use ow_assets::gestalt_mesh::{
     AssembledGestaltMesh, DecodedGestaltDef, GestaltPartInfo, decode_gestalt_def, filter_gestalt_mesh,
 };
 use ow_assets::skeletal_lods::{NativeSkeletalMesh, lod0_to_skeletal_mesh};
-use ow_assets::texture::read_texture;
+use ow_assets::texture::{GpuTexture, read_texture};
 use ow_core::num::pow_f64;
 use ow_core::{DetMap, ObjectPath};
 use ow_defs::DefStore;
@@ -38,9 +38,12 @@ use crate::anim::gpu::{
 };
 use crate::inventory::GearSlotKind;
 use crate::loadout::WeaponFamily;
-use crate::material::{MaterialLibrary, SkinnedMaterialResolved, decode_texture_capped};
+use crate::material::{
+    MaterialLibrary, SkinnedMaterialGpuResolved, SkinnedMaterialResolved, cap_texture_asset_mips,
+    decode_texture_capped,
+};
 use crate::scene::Scene;
-use crate::viewmodel::{WeaponVisualSlot, build_gear_skinned_material_spec_from_resolved};
+use crate::viewmodel::{WeaponVisualSlot, build_gear_skinned_material_spec_gpu_from_resolved};
 
 /// Alias matching the lane contract for assembled 3D weapon/gear visuals consumed by
 /// `WeaponThumbRenderer` and `InspectWeaponPass`.
@@ -488,14 +491,14 @@ fn assemble_gestalt_gear_mesh(
     }
 }
 
-fn resolved_has_usable_shading(resolved: &SkinnedMaterialResolved) -> bool {
-    resolved.master_gun_params.is_some()
-        || !resolved.diffuse.is_empty()
+fn resolved_gpu_has_usable_shading(resolved: &SkinnedMaterialGpuResolved) -> bool {
+    resolved.material.master_gun_params.is_some()
+        || !resolved.material.diffuse.is_empty()
         || resolved.normal_texture.is_some()
         || resolved.masks_texture.is_some()
-        || resolved.constant_color.is_some()
-        || !resolved.emissive.is_empty()
-        || !resolved.vectors.is_empty()
+        || resolved.material.constant_color.is_some()
+        || !resolved.material.emissive.is_empty()
+        || !resolved.material.vectors.is_empty()
 }
 
 fn is_artifact_material(mat_path: &str, resolved: &SkinnedMaterialResolved) -> bool {
@@ -515,7 +518,8 @@ fn decode_artifact_comp_texture(
     fallback_pkg: Option<&Package>,
     max_mip_dim: Option<u32>,
 ) -> Option<ow_assets::texture::TextureAsset> {
-    if let Ok(tex) = decode_texture_capped(defs, scene, library, ARTIFACT_COMP_TEXTURE, max_mip_dim) {
+    let cap = max_mip_dim.filter(|&d| d > 0);
+    if let Ok(tex) = decode_texture_capped(defs, scene, library, ARTIFACT_COMP_TEXTURE, cap) {
         return Some(tex);
     }
     if let Ok(obj_path) = ObjectPath::parse(ARTIFACT_COMP_TEXTURE)
@@ -530,7 +534,10 @@ fn decode_artifact_comp_texture(
             &scene.assets.tfc_root,
         )
     {
-        return Some(tex);
+        return Some(match cap {
+            Some(c) => cap_texture_asset_mips(tex, c),
+            None => tex,
+        });
     }
     let owned_pkg = if fallback_pkg.is_none() {
         ow_core::install::resolve_or_join(cooked, STARTUP_PACKAGE)
@@ -542,7 +549,11 @@ fn decode_artifact_comp_texture(
     };
     let pkg = fallback_pkg.or(owned_pkg.as_deref())?;
     let exp = find_export_in_package(pkg, ARTIFACT_COMP_TEXTURE, "Texture2D")?;
-    read_texture(pkg, exp, 4, &NoArrayTypes, &scene.assets.tfc_root).ok()
+    let tex = read_texture(pkg, exp, 4, &NoArrayTypes, &scene.assets.tfc_root).ok()?;
+    Some(match cap {
+        Some(c) => cap_texture_asset_mips(tex, c),
+        None => tex,
+    })
 }
 
 /// Splits `Item_Artifacts.Textures.ItemArtifacts_Comp` (channel-packed: `R` = surface tone/AO, `G` = crystal
@@ -625,15 +636,17 @@ fn build_artifact_material_spec(
         (emissive_vec[2] * 1.45).clamp(0.0, 1.8),
     ];
     SkinnedMaterialInput {
-        diffuse,
+        diffuse: None,
         normal: None,
-        emissive,
+        emissive: None,
         diffuse_tint: [0.95, 0.98, 1.0],
         emissive_color,
         color_fallback: base_alloy,
         alpha_clip: None,
     }
     .into_spec()
+    .with_gpu_diffuse(diffuse.map(GpuTexture::Rgba))
+    .with_gpu_emissive(emissive.map(GpuTexture::Rgba))
     .with_ink_strength(DEFAULT_WEAPON_INK_STRENGTH)
     .with_specular_intensity(0.58)
     .with_specular_power(42.0)
@@ -663,14 +676,20 @@ fn resolve_gear_material_spec(
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("None") {
             return None;
         }
-        let resolved = library.resolve_skinned_material_with_mip_cap(defs, space, scene, trimmed, max_mip_dim);
-        if is_artifact_material(trimmed, &resolved)
-            && resolved.diffuse.is_empty()
-            && resolved.master_gun_params.is_none()
+        let resolved = library.resolve_skinned_material_gpu_with_mip_cap(
+            defs,
+            space,
+            scene,
+            trimmed,
+            max_mip_dim,
+        );
+        if is_artifact_material(trimmed, &resolved.material)
+            && resolved.material.diffuse.is_empty()
+            && resolved.material.master_gun_params.is_none()
         {
             return Some(build_artifact_material_spec(
                 cooked,
-                &resolved,
+                &resolved.material,
                 fallback_color,
                 defs,
                 space,
@@ -680,16 +699,17 @@ fn resolve_gear_material_spec(
                 max_mip_dim,
             ));
         }
-        if !resolved_has_usable_shading(&resolved) {
+        if !resolved_gpu_has_usable_shading(&resolved) {
             return None;
         }
-        Some(build_gear_skinned_material_spec_from_resolved(
+        Some(build_gear_skinned_material_spec_gpu_from_resolved(
             &resolved,
             fallback_color,
             defs,
             scene,
             library,
             fallback_pkg,
+            max_mip_dim,
         ))
     };
 
@@ -1040,14 +1060,26 @@ mod tests {
                 }
             }
             let ext = [mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]];
-            let has_diff = visual.materials.iter().any(|m| m.base.diffuse.is_some());
-            let has_nrm = visual.materials.iter().any(|m| m.base.normal.is_some());
+            let has_diff = visual
+                .materials
+                .iter()
+                .any(|m| m.base.diffuse.is_some() || m.gpu_diffuse.is_some());
+            let has_nrm = visual
+                .materials
+                .iter()
+                .any(|m| m.base.normal.is_some() || m.gpu_normal.is_some());
             let has_mg = visual
                 .materials
                 .iter()
                 .any(|m| m.master_gun.is_some_and(|p| p.enabled));
-            let has_masks = visual.materials.iter().any(|m| m.masks.is_some());
-            let has_pat = visual.materials.iter().any(|m| m.pattern.is_some());
+            let has_masks = visual
+                .materials
+                .iter()
+                .any(|m| m.masks.is_some() || m.gpu_masks.is_some());
+            let has_pat = visual
+                .materials
+                .iter()
+                .any(|m| m.pattern.is_some() || m.gpu_pattern.is_some());
             eprintln!(
                 "  [GEAR OK] {label}: verts={} tris={} secs={} mats={} diff={has_diff} nrm={has_nrm} mg={has_mg} masks={has_masks} pat={has_pat} aabb_ext=({}, {}, {}) missing_frags={:?}",
                 visual.assembled.vertex_count,
