@@ -1,4 +1,5 @@
-//! Owner: lane P4-SCENE-MAYA-GLASS (`lane/p4-inventory-maya-backdrop-glass`). Strictly lazy
+//! Owner: lane P4-SCENE-MAYA-GLASS (`lane/p4-inventory-maya-backdrop-glass`), extended by
+//! T1-MAYA-ECHO (`lane/t1-maya-echo-world-lighting-async`). Strictly lazy / async-prewarmable
 //! 3rd-person Maya ECHO display actor renderer for Borderlands 2's Inventory screen.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
@@ -9,28 +10,40 @@
 //! - Native `.upk` decoding of Maya's 3rd-person body (`Char_Siren.Mesh.Skel_SirenBody` from
 //!   `GD_Siren_Streaming_SF.upk`) and default head (`CD_Heads_Siren_MainGame.Skel_Siren000` from
 //!   `CD_Siren_Head_Default_SF.upk`) via `ow_assets::skeletal_lods::lod0_to_skeletal_mesh`.
+//! - Native `.upk` `StaticMesh` decoding of the held 3D ECHO communicator
+//!   (`prop_interactive.Meshes.Echo_Communicator` from `Sanctuary_Dynamic.upk`, falling back to
+//!   `prop_interactive.Meshes.DataRecorder_01_Active` from `Startup.upk`) via
+//!   `ow_assets::mesh::read_mesh`, converted to a 1-bone `SkeletalMesh` and attached to Maya's
+//!   posed hand bone with subtle cyan holographic glow (`UNVERIFIED`).
 //! - Native `.upk` `AnimSequence` pose decoding (`Anim_Siren.Base_Siren` -> `Idle_Inventory`, with
 //!   graceful fallback through `Anim_Siren.Rifle_Siren` -> `Idle_Inventory`, `Idle_var1`, and bind
 //!   pose) via `ow_assets::anim_seq::load_anim_set`, plus master-pose bone-name transfer onto
 //!   `Skel_Siren000`.
-//! - Native `Texture2D` diffuse + tangent-space normal-map decoding (`SirenBody_Dif`/`_Nrm` and
-//!   `SirenHead_Dif`/`_Nrm`) from the installed game's cooked packages and `CharTextures.tfc`.
-//! - Framing at `ScreenX = 0.86`, `HeadTopScreenY = 0.17`, `DistanceCm = 345.0`
-//!   (`docs/verification/INVENTORY_MOVIE_PROTOTYPE.md:254, 292-295`), dedicated reverse-Z depth
-//!   buffer via [`SkinnedMesh::draw`] + [`SkinnedMesh::draw_into_depth`], warm key + cyan ECHO
-//!   rim lighting, and BL2 comic silhouette ink contours (`UNVERIFIED`).
+//! - Native `Texture2D` diffuse + tangent-space normal-map decoding (`SirenBody_Dif`/`_Nrm`,
+//!   `SirenHead_Dif`/`_Nrm`, and `Echo_Communicator_DIF`/`_NRM`) from the installed game's cooked
+//!   packages and `CharTextures.tfc` / `Textures.tfc`.
+//! - Closer knees/thighs-up framing at `ScreenX = 0.865`, `HeadTopScreenY = 0.125`,
+//!   `DistanceCm = 220.0`, `YawDeg = 204.0` (`UNVERIFIED`), dedicated reverse-Z depth buffer via
+//!   [`SkinnedMesh::draw`] + [`SkinnedMesh::draw_into_depth`], Sanctuary-matched world lighting
+//!   blended with a cyan ECHO holographic key/rim (`echo_maya_lighting_with_world`), and BL2 comic
+//!   silhouette ink contours (`UNVERIFIED`).
 //!
-//! ## Zero-overhead guarantee
+//! ## Zero-overhead & zero-stall guarantee
 //! [`InventoryMayaStage::new`] allocates zero GPU buffers, zero textures, and reads zero package
-//! files. Calling [`InventoryMayaStage::encode`] or [`InventoryMayaStage::encode_into`] with
-//! `visible == false` (closed inventory, Compare mode, or Inspect mode) is a pure O(1) no-op.
+//! files. Calling [`InventoryMayaStage::encode`], [`InventoryMayaStage::encode_into`], or
+//! [`InventoryMayaStage::encode_into_with_lighting`] with `visible == false` (closed inventory,
+//! Compare mode, or Inspect mode) is a pure O(1) no-op. Heavy CPU `.upk`/TFC decoding and
+//! `Master_Player` skin baking run off-thread via [`PreparedMayaAssets::load_cpu`] (`Send`), and
+//! [`InventoryMayaStage::install_prepared`] uploads buffers into shared [`SkinnedSharedPipelines`]
+//! in a few milliseconds without recompiling the skinned WGSL shader.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ow_assets::anim_seq::load_anim_set;
 use ow_assets::animation::BoundClip;
-use ow_assets::skeletal::SkeletalMesh;
+use ow_assets::mesh::{MeshLod, read_mesh};
+use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex, SkeletalMesh};
 use ow_assets::skeletal_lods::lod0_to_skeletal_mesh;
 use ow_assets::texture::{TextureAsset, read_texture};
 use ow_core::install;
@@ -39,12 +52,15 @@ use ow_core::units::Rotator;
 use ow_package::package::Package;
 use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, NoArrayTypes, PropEntry, PropValue};
 
-use crate::anim::gpu::{SKIN_COLOR, SkinnedMaterialInput, SkinnedMaterialSpec, SkinnedMesh};
+use crate::anim::gpu::{
+    SKIN_COLOR, SkinnedMaterialInput, SkinnedMaterialSpec, SkinnedMesh, SkinnedSharedPipelines,
+    socket_world_affine,
+};
 use crate::anim::math::affine as local_affine;
 use crate::anim::pose::{Pose, Skeleton, Wrap};
 use crate::anim::skin::skin_matrices;
 use crate::frame::{Affine, Mat4, Placement, ToEngine, perspective_reverse_z_infinite, view_matrix};
-use crate::render::Lighting;
+use crate::render::{FogParams, Lighting};
 use crate::world::maya_preload::MAYA_MESH_PATH;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -57,6 +73,10 @@ pub const SIREN_STREAMING_PACKAGE: &str = "GD_Siren_Streaming_SF.upk";
 pub const SIREN_HEAD_DEFAULT_PACKAGE: &str = "CD_Siren_Head_Default_SF.upk";
 /// Installed cooked package holding Maya's default skin textures (fallback texture source).
 pub const SIREN_SKIN_DEFAULT_PACKAGE: &str = "CD_Siren_Skin_Default_SF.upk";
+/// Primary installed cooked package holding the 3D ECHO communicator static mesh (`Sanctuary_Dynamic.upk`).
+pub const ECHO_PRIMARY_PACKAGE: &str = "Sanctuary_Dynamic.upk";
+/// Universal fallback installed cooked package holding `DataRecorder_01_Active` on every map (`Startup.upk`).
+pub const ECHO_FALLBACK_PACKAGE: &str = "Startup.upk";
 
 /// Maya's 3rd-person skeletal body mesh export path (`"Char_Siren.Mesh.Skel_SirenBody"`).
 pub const MAYA_BODY_MESH_PATH: &str = MAYA_MESH_PATH;
@@ -66,6 +86,18 @@ pub const MAYA_HEAD_MESH_PATH: &str = "CD_Heads_Siren_MainGame.Skel_Siren000";
 pub const MAYA_DEFAULT_BODY_SKIN_PATH: &str = "CD_Skins_Siren_MainGame.Mati_Default_Body";
 /// Default head skin `MaterialInstanceConstant` inside `CD_Siren_Skin_Default_SF.upk`.
 pub const MAYA_DEFAULT_HEAD_SKIN_PATH: &str = "CD_Skins_Siren_MainGame.Mati_Default_Head";
+/// Primary 3D ECHO communicator `StaticMesh` export path inside `Sanctuary_Dynamic.upk`.
+pub const ECHO_PRIMARY_MESH_PATH: &str = "prop_interactive.Meshes.Echo_Communicator";
+/// Primary 3D ECHO communicator diffuse texture path (`Echo_Communicator_DIF`).
+pub const ECHO_PRIMARY_DIFFUSE_PATH: &str = "prop_interactive.Textures.Echo_Communicator_DIF";
+/// Primary 3D ECHO communicator normal map texture path (`Echo_Communicator_NRM`).
+pub const ECHO_PRIMARY_NORMAL_PATH: &str = "prop_interactive.Textures.Echo_Communicator_NRM";
+/// Universal fallback 3D ECHO data-recorder `StaticMesh` export path inside `Startup.upk`.
+pub const ECHO_FALLBACK_MESH_PATH: &str = "prop_interactive.Meshes.DataRecorder_01_Active";
+/// Universal fallback 3D ECHO data-recorder diffuse texture path (`DataRecorderStandard_Dif`).
+pub const ECHO_FALLBACK_DIFFUSE_PATH: &str = "prop_interactive.Textures.DataRecorderStandard_Dif";
+/// Universal fallback 3D ECHO data-recorder normal texture path (`DataRecorderStandard_Nrm`).
+pub const ECHO_FALLBACK_NORMAL_PATH: &str = "prop_interactive.Textures.DataRecorderStandard_Nrm";
 
 /// Candidate `(AnimSet path, SequenceName)` pairs tried in order for Maya's ECHO inventory idle pose.
 ///
@@ -79,20 +111,35 @@ pub const MAYA_INVENTORY_POSE_CANDIDATES: [(&str, &str); 4] = [
     ("Anim_Siren.Unarmed_Siren", "Idle_var1"),
 ];
 
-/// Verified normalized horizontal screen center for Maya in Inventory mode
-/// (`docs/verification/INVENTORY_MOVIE_PROTOTYPE.md:254`; tuned live in Sanctuary for right-side clearance).
-pub const DEFAULT_MAYA_SCREEN_X: f32 = 0.875;
-/// Verified normalized top-of-head vertical screen position (0 = top, 1 = bottom;
-/// `docs/verification/INVENTORY_MOVIE_PROTOTYPE.md:254`).
-pub const DEFAULT_MAYA_HEAD_TOP_SCREEN_Y: f32 = 0.14;
-/// Camera-to-Maya distance in cm / uu tuned live in Sanctuary so Maya frames at authentic BL2 Inventory
-/// head-to-knees/shins scale in the right ~25% without overlapping Backpack or clipping her elbow (`UNVERIFIED`).
-pub const DEFAULT_MAYA_DISTANCE_CM: f32 = 285.0;
+/// Candidate hand/weapon bones tried in priority order for attaching the held 3D ECHO device
+/// (**UNVERIFIED** host bone preference; matched ASCII case-insensitively on `Skel_SirenBody`).
+///
+/// In `Anim_Siren.Base_Siren:Idle_Inventory`, Maya rests her left hand (`L_Hand`) on her hip while
+/// her gloved right hand (`R_Weapon_Bone` / `R_Hand`) sits free on the viewer's left next to the
+/// ECHO panel, making `R_Weapon_Bone` the natural grip bone with zero hip/torso clipping.
+const ECHO_HAND_BONE_CANDIDATES: [&str; 6] = [
+    "R_Weapon_Bone",
+    "R_Hand",
+    "RightHand",
+    "L_Weapon_Bone",
+    "L_Hand",
+    "LeftHand",
+];
+
+/// Normalized horizontal screen center for Maya in Inventory mode, framing her cleanly in the right
+/// ~25% of the viewport with zero right-elbow clipping (`UNVERIFIED`).
+pub const DEFAULT_MAYA_SCREEN_X: f32 = 0.855;
+/// Normalized top-of-head vertical screen position (0 = top, 1 = bottom) for closer BL2 Inventory
+/// knees/thighs-up framing (`UNVERIFIED`).
+pub const DEFAULT_MAYA_HEAD_TOP_SCREEN_Y: f32 = 0.125;
+/// Camera-to-Maya distance in cm / uu tuned for closer BL2 Inventory knees/thighs-up framing in
+/// the right ~25% without overlapping the Backpack or clipping her right elbow (`UNVERIFIED`).
+pub const DEFAULT_MAYA_DISTANCE_CM: f32 = 200.0;
 /// Stage vertical FOV in degrees (matches BL2's stock 70 deg horizontal FOV at 16:9; `UNVERIFIED`).
 pub const DEFAULT_MAYA_VFOV_DEG: f32 = 43.0;
-/// Maya's yaw in degrees facing the camera (`180` faces `-X` directly toward the camera; `202` turns
+/// Maya's yaw in degrees facing the camera (`180` faces `-X` directly toward the camera; `204` turns
 /// her subtly toward the tilted ECHO inventory panel on the viewer's left; `UNVERIFIED`).
-pub const DEFAULT_MAYA_YAW_DEG: f32 = 202.0;
+pub const DEFAULT_MAYA_YAW_DEG: f32 = 204.0;
 /// Reverse-Z near plane for Maya's dedicated depth buffer (uu; `UNVERIFIED`).
 pub const MAYA_STAGE_NEAR_UU: f32 = 10.0;
 /// Default crown height (uu) fallback when no head/body vertices are available.
@@ -106,25 +153,56 @@ const MAYA_ECHO_RIM_STRENGTH: f32 = 0.45;
 const MAYA_ECHO_SPEC_INTENSITY: f32 = 0.16;
 /// Soft satin specular exponent (`UNVERIFIED`).
 const MAYA_ECHO_SPEC_POWER: f32 = 20.0;
+/// Weight of live world (Sanctuary) directional + hemisphere lighting in [`echo_maya_lighting_with_world`]
+/// (`UNVERIFIED`; remaining `1.0 - WORLD_LIGHT_BLEND` comes from the cyan ECHO holographic display).
+const WORLD_LIGHT_BLEND: f32 = 0.65;
+/// Subtle cyan holographic emissive glow applied through the ECHO screen/keypad mask (`UNVERIFIED`).
+const ECHO_DEVICE_EMISSIVE_COLOR: [f32; 3] = [0.06, 0.58, 0.88];
+/// Subtle fallback cyan emissive tint when no diffuse/emissive mask texture is available (`UNVERIFIED`).
+const ECHO_DEVICE_UNMASKED_EMISSIVE_COLOR: [f32; 3] = [0.015, 0.08, 0.12];
+/// Uniform handheld scale applied to the world-pickup `Echo_Communicator` mesh (`35.8 uu` raw ->
+/// `~20.8 uu` handheld palm size; `UNVERIFIED`).
+const ECHO_DEVICE_HANDHELD_SCALE: f32 = 0.58;
+/// Metallic Fresnel weight on the held 3D ECHO communicator casing (`UNVERIFIED`).
+const ECHO_DEVICE_METALLIC: f32 = 0.30;
+/// Specular intensity on the held 3D ECHO communicator (`UNVERIFIED`).
+const ECHO_DEVICE_SPEC_INTENSITY: f32 = 0.34;
+/// Specular power on the held 3D ECHO communicator (`UNVERIFIED`).
+const ECHO_DEVICE_SPEC_POWER: f32 = 28.0;
+/// Maximum uploaded texture dimension for Maya's 3rd-person body in the Inventory portrait
+/// (~220x550 px on 1280x720; `512` keeps crisp 1:1–2:1 texel density while keeping GPU upload
+/// well under a single frame budget; `UNVERIFIED`).
+const MAYA_BODY_MAX_MIP_DIM: u32 = 512;
+/// Maximum uploaded texture dimension for Maya's 3rd-person head (~90x110 px on 1280x720; `512`
+/// gives >4x texel supersampling on her face and hair; `UNVERIFIED`).
+const MAYA_HEAD_MAX_MIP_DIM: u32 = 512;
+/// Maximum uploaded texture dimension for the handheld 3D ECHO device (~45x60 px on 1280x720;
+/// `256` gives >4x texel supersampling; `UNVERIFIED`).
+const ECHO_DEVICE_MAX_MIP_DIM: u32 = 256;
+/// Fallback solid colour for the held 3D ECHO device if no diffuse texture decodes.
+const ECHO_DEVICE_FALLBACK_COLOR: [f32; 3] = [0.18, 0.24, 0.28];
 
 // ---------------------------------------------------------------------------------------------------------------
-// Configuration, framing math, and studio ECHO lighting
+// Configuration, framing math, and Sanctuary-matched ECHO lighting
 // ---------------------------------------------------------------------------------------------------------------
 
 /// Framing configuration for [`InventoryMayaStage`] (**UNVERIFIED** host visual approximation).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MayaStageConfig {
-    /// Normalized horizontal screen position (`0.0` = left edge, `1.0` = right edge; default `0.86`).
+    /// Normalized horizontal screen position (`0.0` = left edge, `1.0` = right edge; default
+    /// [`DEFAULT_MAYA_SCREEN_X`] = `0.855`).
     pub screen_x: f32,
     /// Normalized vertical screen position of the top of Maya's head (`0.0` = top, `1.0` = bottom;
-    /// default `0.17`).
+    /// default [`DEFAULT_MAYA_HEAD_TOP_SCREEN_Y`] = `0.125`).
     pub head_top_screen_y: f32,
-    /// Camera-to-Maya distance in cm / uu (default `345.0`).
+    /// Camera-to-Maya distance in cm / uu (default [`DEFAULT_MAYA_DISTANCE_CM`] = `200.0`).
     pub distance_cm: f32,
-    /// Vertical field of view of the dedicated Maya stage camera in degrees (default `43.0`).
+    /// Vertical field of view of the dedicated Maya stage camera in degrees (default
+    /// [`DEFAULT_MAYA_VFOV_DEG`] = `43.0`).
     pub vfov_deg: f32,
-    /// Yaw angle in degrees (`180.0` = facing directly toward camera; default `162.0`).
+    /// Yaw angle in degrees (`180.0` = facing directly toward camera; default
+    /// [`DEFAULT_MAYA_YAW_DEG`] = `204.0`).
     pub yaw_deg: f32,
     /// Grazing-angle BL2 comic ink outline strength in `0.0..=1.0`.
     pub ink_strength: f32,
@@ -190,6 +268,12 @@ pub struct MayaStageReport {
     pub head_has_normal: bool,
     pub head_skin_baked: bool,
     pub head_mapped_bones: usize,
+    pub echo_device_loaded: bool,
+    pub echo_device_source: String,
+    pub echo_device_vertices: usize,
+    pub echo_device_has_diffuse: bool,
+    pub echo_device_has_normal: bool,
+    pub echo_attach_bone: String,
     pub pose_source: String,
     pub pose_frames: usize,
 }
@@ -229,6 +313,92 @@ pub fn echo_maya_lighting() -> Lighting {
         sky_lower: [0.16, 0.22, 0.30],
         exposure: 1.04,
         ..Lighting::viewer()
+    }
+}
+
+/// Blends ~65% of the live world [`Lighting`] (e.g. Sanctuary's directional sun, sky upper, and
+/// ground bounce, exposure-normalized so world exposure scales never blow out Maya) with ~35% of
+/// the cyan ECHO holographic key/rim from screen-left (`[-0.74, -0.44, 0.51]`), so Maya looks
+/// physically lit by Sanctuary rather than an isolated studio (**UNVERIFIED** host approximation).
+///
+/// When `world` is `None`, returns [`echo_maya_lighting()`] verbatim.
+pub fn echo_maya_lighting_with_world(world: Option<&Lighting>) -> Lighting {
+    let echo = echo_maya_lighting();
+    let Some(w) = world else {
+        return echo;
+    };
+
+    let scale3 = |c: [f32; 3], s: f32| [c[0] * s, c[1] * s, c[2] * s];
+    let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| {
+        let inv = 1.0 - t;
+        [
+            a[0] * inv + b[0] * t,
+            a[1] * inv + b[1] * t,
+            a[2] * inv + b[2] * t,
+        ]
+    };
+
+    let e_exp = echo.exposure;
+    let e_sun = scale3(echo.sun, e_exp);
+    let e_up = scale3(echo.sky_upper, e_exp);
+    let e_lo = scale3(echo.sky_lower, e_exp);
+
+    let w_exp = if w.exposure.is_finite() && w.exposure > 0.0 {
+        w.exposure
+    } else {
+        1.0
+    };
+    let sanitize_eff = |c: [f32; 3], fb: [f32; 3], max_c: f32| -> [f32; 3] {
+        if c.iter().all(|v| v.is_finite() && *v >= 0.0) {
+            [
+                (c[0] * w_exp).clamp(0.0, max_c),
+                (c[1] * w_exp).clamp(0.0, max_c),
+                (c[2] * w_exp).clamp(0.0, max_c),
+            ]
+        } else {
+            fb
+        }
+    };
+
+    let w_sun = sanitize_eff(w.sun, e_sun, 2.2);
+    let w_up = sanitize_eff(w.sky_upper, e_up, 1.5);
+    let w_lo = sanitize_eff(w.sky_lower, e_lo, 1.2);
+
+    let w_dir_len_sq = if w.sun_direction.iter().all(|v| v.is_finite()) {
+        f64::from(w.sun_direction[0]) * f64::from(w.sun_direction[0])
+            + f64::from(w.sun_direction[1]) * f64::from(w.sun_direction[1])
+            + f64::from(w.sun_direction[2]) * f64::from(w.sun_direction[2])
+    } else {
+        0.0
+    };
+    let sun_direction = if w_dir_len_sq > 1e-8 && w_dir_len_sq.is_finite() {
+        let w_dir = normalize3_f32(w.sun_direction);
+        let blended = lerp3(echo.sun_direction, w_dir, WORLD_LIGHT_BLEND);
+        let b_len = sqrt_f64(
+            f64::from(blended[0]) * f64::from(blended[0])
+                + f64::from(blended[1]) * f64::from(blended[1])
+                + f64::from(blended[2]) * f64::from(blended[2]),
+        );
+        if b_len.is_finite() && b_len > 1e-4 {
+            [
+                (f64::from(blended[0]) / b_len) as f32,
+                (f64::from(blended[1]) / b_len) as f32,
+                (f64::from(blended[2]) / b_len) as f32,
+            ]
+        } else {
+            echo.sun_direction
+        }
+    } else {
+        echo.sun_direction
+    };
+
+    Lighting {
+        sun_direction,
+        sun: lerp3(e_sun, w_sun, WORLD_LIGHT_BLEND),
+        sky_upper: lerp3(e_up, w_up, WORLD_LIGHT_BLEND),
+        sky_lower: lerp3(e_lo, w_lo, WORLD_LIGHT_BLEND),
+        exposure: 1.0,
+        fog: FogParams::disabled(),
     }
 }
 
@@ -509,6 +679,31 @@ fn decode_texture_from_packages(
     None
 }
 
+fn cap_texture_mips(tex: &mut TextureAsset, max_dim: u32) {
+    if max_dim == 0 || tex.mips.len() <= 1 {
+        return;
+    }
+    if let Some(first_fit) = tex
+        .mips
+        .iter()
+        .position(|m| m.width <= max_dim && m.height <= max_dim)
+        && first_fit > 0
+    {
+        tex.mips.drain(..first_fit);
+    }
+}
+
+fn decode_texture_from_packages_capped(
+    packages: &[&Package],
+    cooked: &Path,
+    wanted_path: &str,
+    max_dim: u32,
+) -> Option<TextureAsset> {
+    let mut tex = decode_texture_from_packages(packages, cooked, wanted_path)?;
+    cap_texture_mips(&mut tex, max_dim);
+    Some(tex)
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Master_Player 3-zone default skin baker (reads VectorParameterValues from installed CD_Siren_Skin_Default_SF)
 // ---------------------------------------------------------------------------------------------------------------
@@ -679,11 +874,23 @@ fn bake_master_player_skin(
         else {
             continue;
         };
+        if d_mip.width == 0 || d_mip.height == 0 || m_mip.width == 0 || m_mip.height == 0 {
+            continue;
+        }
         let same_dim = m_mip.width == d_mip.width && m_mip.height == d_mip.height;
-        let dw = d_mip.width.max(1) as usize;
-        let dh = d_mip.height.max(1) as usize;
-        let mw = m_mip.width.max(1) as usize;
-        let mh = m_mip.height.max(1) as usize;
+        let dw = d_mip.width as usize;
+        let dh = d_mip.height as usize;
+        let mw = m_mip.width as usize;
+        let mh = m_mip.height as usize;
+        let Some(d_needed) = dw.checked_mul(dh).and_then(|n| n.checked_mul(4)) else {
+            continue;
+        };
+        let Some(m_needed) = mw.checked_mul(mh).and_then(|n| n.checked_mul(4)) else {
+            continue;
+        };
+        if d_mip.rgba.len() < d_needed || m_mip.rgba.len() < m_needed {
+            continue;
+        }
         let half_mw = (mw / 2).max(1);
         for y in 0..dh {
             let my = if same_dim { y } else { (y * mh) / dh };
@@ -752,6 +959,267 @@ fn build_maya_material_specs(
     specs
 }
 
+fn build_echo_material_specs(
+    section_count: usize,
+    diffuse: Option<TextureAsset>,
+    normal: Option<TextureAsset>,
+    emissive: Option<TextureAsset>,
+    config: &MayaStageConfig,
+) -> Vec<SkinnedMaterialSpec> {
+    let count = section_count.max(1);
+    let emissive_color = if emissive.is_some() {
+        ECHO_DEVICE_EMISSIVE_COLOR
+    } else {
+        ECHO_DEVICE_UNMASKED_EMISSIVE_COLOR
+    };
+    let mut specs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let base = SkinnedMaterialInput {
+            diffuse: diffuse.clone(),
+            normal: normal.clone(),
+            emissive: emissive.clone(),
+            diffuse_tint: [1.0, 1.0, 1.0],
+            emissive_color,
+            color_fallback: ECHO_DEVICE_FALLBACK_COLOR,
+            alpha_clip: None,
+        };
+        specs.push(
+            base.into_spec()
+                .with_ink_strength(config.ink_strength * 0.72)
+                .with_specular_intensity(ECHO_DEVICE_SPEC_INTENSITY)
+                .with_specular_power(ECHO_DEVICE_SPEC_POWER)
+                .with_metallic(ECHO_DEVICE_METALLIC)
+                .with_rim_strength(config.rim_strength),
+        );
+    }
+    specs
+}
+
+/// Derives a selective holographic screen/keypad emissive mask on CPU from the ECHO communicator's
+/// diffuse texture so bright screen/LED/button pixels emit cyan glow while the dark gunmetal casing
+/// keeps its crisp shaded silhouette (**UNVERIFIED** clean-room host approximation).
+fn derive_echo_emissive_mask(diffuse: &TextureAsset) -> TextureAsset {
+    let mut mask = diffuse.clone();
+    for mip in &mut mask.mips {
+        for px in mip.rgba.chunks_exact_mut(4) {
+            let r = f32::from(px[0]) / 255.0;
+            let g = f32::from(px[1]) / 255.0;
+            let b = f32::from(px[2]) / 255.0;
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            // Highlight bright keypad/screen pixels and cool blue/cyan indicator areas; keep dark
+            // metallic casing strictly unlit (0.0) so it does not wash out in flat cyan.
+            let cool_bias = ((b + g * 0.6) - r * 1.15).clamp(0.0, 1.0);
+            let bright_screen = ((luma - 0.52) / 0.35).clamp(0.0, 1.0);
+            let glow = (bright_screen * 0.85 + cool_bias * 0.95).clamp(0.0, 1.0);
+            let q = trunc_i32_f64(f64::from(glow) * 255.0 + 0.5).clamp(0, 255) as u8;
+            px[0] = q;
+            px[1] = q;
+            px[2] = q;
+            px[3] = 255;
+        }
+    }
+    mask
+}
+
+/// Converts a decoded static-mesh LOD into a 1-bone [`SkeletalMesh`] (plus per-vertex outward
+/// normals) so the held ECHO communicator draws directly through [`SkinnedMesh::draw_into_depth`]
+/// sharing Maya's reverse-Z depth buffer and [`SkinnedSharedPipelines`] with zero extra pipelines.
+fn static_mesh_lod_to_skeletal_mesh(lod: &MeshLod) -> Result<(SkeletalMesh, Vec<[f32; 3]>), String> {
+    if lod.vertices.is_empty() || lod.indices.is_empty() || !lod.indices.len().is_multiple_of(3) {
+        return Err("static mesh LOD has no valid triangles".into());
+    }
+    let vert_count = u32::try_from(lod.vertices.len()).map_err(|_| "static mesh vertex overflow")?;
+    if lod.indices.iter().any(|&i| i >= vert_count) {
+        return Err("static mesh index out of range".into());
+    }
+
+    let bones = vec![Bone::new("EchoRoot", None, BoneTransform::IDENTITY)];
+    let mut vertices = Vec::with_capacity(lod.vertices.len());
+    let mut normals = Vec::with_capacity(lod.vertices.len());
+    for (idx, v) in lod.vertices.iter().enumerate() {
+        if !v.position.iter().all(|c| c.is_finite()) {
+            return Err("static mesh vertex position is not finite".into());
+        }
+        let uv0 = v
+            .uvs
+            .first()
+            .copied()
+            .filter(|uv| uv[0].is_finite() && uv[1].is_finite())
+            .unwrap_or([0.0, 0.0]);
+        let uv1 = v
+            .uvs
+            .get(1)
+            .copied()
+            .filter(|uv| uv[0].is_finite() && uv[1].is_finite())
+            .unwrap_or(uv0);
+        vertices.push(
+            SkinVertex::new(v.position, uv0, idx, vec![Influence::new(0, 1.0)]).with_uv1(uv1),
+        );
+        let n = if v.normal.iter().all(|c| c.is_finite()) {
+            let len_sq = f64::from(v.normal[0]) * f64::from(v.normal[0])
+                + f64::from(v.normal[1]) * f64::from(v.normal[1])
+                + f64::from(v.normal[2]) * f64::from(v.normal[2]);
+            if len_sq > 1e-8 && len_sq.is_finite() {
+                normalize3_f32(v.normal)
+            } else {
+                [0.0, 0.0, 1.0]
+            }
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        normals.push(n);
+    }
+
+    let mut sections = Vec::new();
+    let mut materials = Vec::new();
+    for (sec_idx, sec) in lod.sections.iter().enumerate() {
+        let first = sec.first_index as usize;
+        let tris = sec.face_count as usize;
+        let Some(end) = tris.checked_mul(3).and_then(|n| first.checked_add(n)) else {
+            continue;
+        };
+        if tris > 0 && end <= lod.indices.len() {
+            sections.push(SkinSection::new(sec_idx, first, tris));
+            materials.push(sec.material_path.clone());
+        }
+    }
+    if sections.is_empty() {
+        sections.push(SkinSection::new(0, 0, lod.indices.len() / 3));
+        materials.push("EchoMaterial".to_string());
+    }
+
+    let mesh = SkeletalMesh::new(bones, vertices, lod.indices.clone(), sections, materials);
+    Ok((mesh, normals))
+}
+
+/// Selects the best posed hand/weapon grip bone on Maya's body skeleton for holding the 3D ECHO
+/// communicator (**UNVERIFIED** host bone selection: prefers `R_Weapon_Bone` / `R_Hand` because in
+/// `Anim_Siren.Base_Siren:Idle_Inventory` Maya rests her left hand on her hip while her gloved right
+/// hand hangs free facing the ECHO panel).
+fn select_echo_hand_bone(skeleton: &Skeleton) -> Option<String> {
+    for &cand in &ECHO_HAND_BONE_CANDIDATES {
+        if let Some(idx) = skeleton
+            .names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(cand))
+        {
+            return Some(skeleton.names[idx].clone());
+        }
+    }
+    None
+}
+
+/// Local palm offset, orientation, and handheld scale for the 3D ECHO communicator relative to
+/// Maya's hand/weapon grip bone (**UNVERIFIED** host attachment fit calibrated visually against
+/// `Anim_Siren.Base_Siren:Idle_Inventory`).
+fn default_echo_hand_offset(attach_bone: &str) -> Placement {
+    let s = ECHO_DEVICE_HANDHELD_SCALE;
+    if attach_bone.eq_ignore_ascii_case("R_Weapon_Bone") {
+        // R_Weapon_Bone sits at the center of Maya's gloved right palm (+X down fingers, +Y forward-out
+        // toward camera, +Z across palm toward torso). This placement rests the ECHO cleanly in her
+        // curled right fingers with its front keypad/screen (+Y) tilted forward-up toward the camera.
+        Placement::new(
+            [3.5, 2.8, 2.8],
+            Rotator::new(deg_to_ru(-45.0), deg_to_ru(117.0), deg_to_ru(-52.0)),
+            s,
+            [1.0, 1.0, 1.0],
+        )
+    } else if attach_bone.eq_ignore_ascii_case("R_Hand")
+        || attach_bone.eq_ignore_ascii_case("RightHand")
+    {
+        Placement::new(
+            [9.0, 2.5, 2.8],
+            Rotator::new(deg_to_ru(-45.0), deg_to_ru(117.0), deg_to_ru(-52.0)),
+            s,
+            [1.0, 1.0, 1.0],
+        )
+    } else {
+        Placement::new(
+            [6.5, -1.5, -1.0],
+            Rotator::new(deg_to_ru(0.0), deg_to_ru(-90.0), deg_to_ru(0.0)),
+            s,
+            [1.0, 1.0, 1.0],
+        )
+    }
+}
+
+/// Decodes the held 3D ECHO communicator static mesh on CPU (`Sanctuary_Dynamic.upk` primary ->
+/// `Startup.upk` universal fallback) and converts it into a 1-bone [`PreparedEchoDevice`]. Returns
+/// `None` cleanly if neither package/mesh is present (e.g. synthetic test directories).
+fn load_echo_communicator_cpu(
+    cooked: &Path,
+    body_skeleton: &Skeleton,
+) -> Option<PreparedEchoDevice> {
+    let attach_bone = select_echo_hand_bone(body_skeleton)?;
+    let local_offset = default_echo_hand_offset(&attach_bone);
+
+    let candidates = [
+        (
+            ECHO_PRIMARY_PACKAGE,
+            ECHO_PRIMARY_MESH_PATH,
+            ECHO_PRIMARY_DIFFUSE_PATH,
+            ECHO_PRIMARY_NORMAL_PATH,
+        ),
+        (
+            ECHO_FALLBACK_PACKAGE,
+            ECHO_FALLBACK_MESH_PATH,
+            ECHO_FALLBACK_DIFFUSE_PATH,
+            ECHO_FALLBACK_NORMAL_PATH,
+        ),
+    ];
+
+    for (pkg_name, mesh_path, dif_path, nrm_path) in candidates {
+        let Ok(pkg) = load_package_if_present(cooked, pkg_name) else {
+            continue;
+        };
+        let Some(exp) = find_export_by_class_and_path(&pkg, "StaticMesh", mesh_path) else {
+            continue;
+        };
+        let Ok(asset) = read_mesh(&pkg, exp, 4, &NoArrayTypes) else {
+            continue;
+        };
+        let Some(lod0) = asset.lods.first() else {
+            continue;
+        };
+        let Ok((mesh, normals)) = static_mesh_lod_to_skeletal_mesh(lod0) else {
+            continue;
+        };
+        let pkgs = [pkg.as_ref()];
+        let diffuse =
+            decode_texture_from_packages_capped(&pkgs, cooked, dif_path, ECHO_DEVICE_MAX_MIP_DIM);
+        let normal =
+            decode_texture_from_packages_capped(&pkgs, cooked, nrm_path, ECHO_DEVICE_MAX_MIP_DIM);
+        let emissive = decode_texture_from_packages_capped(
+            &pkgs,
+            cooked,
+            "Echo_Communicator_EMS",
+            ECHO_DEVICE_MAX_MIP_DIM,
+        )
+        .or_else(|| {
+            decode_texture_from_packages_capped(
+                &pkgs,
+                cooked,
+                "Echo_Communicator_Emis",
+                ECHO_DEVICE_MAX_MIP_DIM,
+            )
+        })
+        .or_else(|| diffuse.as_ref().map(derive_echo_emissive_mask));
+        let material_count = mesh.materials.len().max(1);
+        return Some(PreparedEchoDevice {
+            source: format!("{pkg_name}:{mesh_path}"),
+            mesh,
+            normals,
+            diffuse,
+            normal,
+            emissive,
+            material_count,
+            attach_bone,
+            local_offset,
+        });
+    }
+    None
+}
+
 fn load_best_inventory_clip(
     siren_pkg: &Package,
     body_mesh: &SkeletalMesh,
@@ -774,35 +1242,58 @@ fn load_best_inventory_clip(
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Lazy GPU Stage
+// Async CPU Pre-Warm Asset Bundle (`PreparedMayaAssets: Send`) + Shared-Pipeline GPU Stage
 // ---------------------------------------------------------------------------------------------------------------
 
-struct LoadedHead {
+struct PreparedHead {
+    mesh: SkeletalMesh,
+    normals: Vec<[f32; 3]>,
     skeleton: Skeleton,
     bone_map: Vec<Option<usize>>,
-    gpu: SkinnedMesh,
-    palette: Vec<Mat4>,
+    diffuse: Option<TextureAsset>,
+    normal: Option<TextureAsset>,
+    material_count: usize,
 }
 
-struct LoadedMayaStage {
+struct PreparedEchoDevice {
+    source: String,
+    mesh: SkeletalMesh,
+    normals: Vec<[f32; 3]>,
+    diffuse: Option<TextureAsset>,
+    normal: Option<TextureAsset>,
+    emissive: Option<TextureAsset>,
+    material_count: usize,
+    attach_bone: String,
+    local_offset: Placement,
+}
+
+/// Pure CPU-decoded Maya body, head, held ECHO communicator, idle animation clip, and skin-baked
+/// diffuse/normal textures.
+///
+/// Strictly `Send` (contains zero `wgpu` handles) so [`PreparedMayaAssets::load_cpu`] can run on a
+/// background thread during Sanctuary startup and hand off to
+/// [`InventoryMayaStage::install_prepared`] for a ~3–5 ms GPU upload using shared
+/// [`SkinnedSharedPipelines`].
+pub struct PreparedMayaAssets {
+    body_mesh: SkeletalMesh,
+    body_normals: Vec<[f32; 3]>,
     body_skeleton: Skeleton,
-    body_gpu: SkinnedMesh,
-    body_palette: Vec<Mat4>,
-    head: Option<LoadedHead>,
+    body_diffuse: Option<TextureAsset>,
+    body_normal: Option<TextureAsset>,
+    body_material_count: usize,
+    head: Option<PreparedHead>,
+    echo_device: Option<PreparedEchoDevice>,
     idle_clip: Option<BoundClip>,
     head_top_model_z: f32,
     anchor_model_xy: [f32; 2],
     report: MayaStageReport,
 }
 
-impl LoadedMayaStage {
-    fn load(
-        cooked: &Path,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        target_format: wgpu::TextureFormat,
-        config: &MayaStageConfig,
-    ) -> Result<Self, String> {
+impl PreparedMayaAssets {
+    /// Decodes Maya's 3rd-person body, default head, `Master_Player` 3-zone default skin textures,
+    /// `Idle_Inventory` clip, and optional held 3D ECHO communicator strictly on CPU (`Send`).
+    pub fn load_cpu(cooked: &Path, config: &MayaStageConfig) -> Result<Self, String> {
+        let _sanitized = config.sanitized();
         let siren_pkg = load_package_if_present(cooked, SIREN_STREAMING_PACKAGE)?;
         let body_exp = find_export_by_class_and_path(&siren_pkg, "SkeletalMesh", MAYA_BODY_MESH_PATH)
             .ok_or_else(|| {
@@ -820,10 +1311,18 @@ impl LoadedMayaStage {
         if let Some(sp) = skin_pkg.as_deref() {
             body_tex_pkgs.push(sp);
         }
-        let mut body_diffuse =
-            decode_texture_from_packages(&body_tex_pkgs, cooked, "Char_Siren.Texture.SirenBody_Dif");
-        let body_masks =
-            decode_texture_from_packages(&body_tex_pkgs, cooked, "Char_Siren.Texture.SirenBody_Msk");
+        let mut body_diffuse = decode_texture_from_packages_capped(
+            &body_tex_pkgs,
+            cooked,
+            "Char_Siren.Texture.SirenBody_Dif",
+            MAYA_BODY_MAX_MIP_DIM,
+        );
+        let body_masks = decode_texture_from_packages_capped(
+            &body_tex_pkgs,
+            cooked,
+            "Char_Siren.Texture.SirenBody_Msk",
+            MAYA_BODY_MAX_MIP_DIM,
+        );
         let mut body_skin_baked = false;
         if let (Some(diff), Some(msk), Some(sp)) =
             (body_diffuse.as_mut(), body_masks.as_ref(), skin_pkg.as_deref())
@@ -832,31 +1331,20 @@ impl LoadedMayaStage {
             bake_master_player_skin(diff, msk, &skin_params);
             body_skin_baked = true;
         }
-        let body_normal =
-            decode_texture_from_packages(&body_tex_pkgs, cooked, "Char_Siren.Texture.SirenBody_Nrm");
+        let body_normal = decode_texture_from_packages_capped(
+            &body_tex_pkgs,
+            cooked,
+            "Char_Siren.Texture.SirenBody_Nrm",
+            MAYA_BODY_MAX_MIP_DIM,
+        );
         let body_has_diffuse = body_diffuse.is_some();
         let body_has_normal = body_normal.is_some();
-        let body_specs = build_maya_material_specs(
-            body_native.material_paths.len(),
-            body_diffuse,
-            body_normal,
-            SKIN_COLOR,
-            config,
-        );
-        let body_gpu = SkinnedMesh::new_with_specs(
-            device,
-            queue,
-            target_format,
-            &body_native.mesh,
-            Some(&body_native.normals),
-            &body_specs,
-        )
-        .map_err(|e| format!("uploading Maya body mesh: {e}"))?;
+        let body_material_count = body_native.material_paths.len().max(1);
 
         let (idle_clip, pose_source, pose_frames) =
             load_best_inventory_clip(&siren_pkg, &body_native.mesh);
 
-        // Evaluate frame 0 pose once to compute exact crown height and horizontal anchor for framing.
+        // Evaluate frame 0 pose once to compute exact crown height, horizontal anchor, and raised hand.
         let initial_body_pose = idle_clip
             .as_ref()
             .and_then(|c| body_skeleton.sample(c, 0.0, Wrap::Loop).ok())
@@ -874,9 +1362,8 @@ impl LoadedMayaStage {
         let mut head_has_normal = false;
         let mut head_skin_baked = false;
         let mut head_mapped_bones = 0usize;
-        let mut head_mesh_for_bounds: Option<SkeletalMesh> = None;
         let mut initial_head_palette: Vec<Mat4> = Vec::new();
-        let mut head_out: Option<LoadedHead> = None;
+        let mut head_out: Option<PreparedHead> = None;
 
         if let Some(hp) = head_pkg.as_deref()
             && let Some(head_exp) =
@@ -888,15 +1375,17 @@ impl LoadedMayaStage {
             if let Some(sp) = skin_pkg.as_deref() {
                 head_tex_pkgs.push(sp);
             }
-            let mut head_diffuse = decode_texture_from_packages(
+            let mut head_diffuse = decode_texture_from_packages_capped(
                 &head_tex_pkgs,
                 cooked,
                 "Char_Siren.Texture.SirenHead_Dif",
+                MAYA_HEAD_MAX_MIP_DIM,
             );
-            let head_masks = decode_texture_from_packages(
+            let head_masks = decode_texture_from_packages_capped(
                 &head_tex_pkgs,
                 cooked,
                 "Char_Siren.Texture.SirenHead_Msk",
+                MAYA_HEAD_MAX_MIP_DIM,
             );
             if let (Some(diff), Some(msk), Some(sp)) =
                 (head_diffuse.as_mut(), head_masks.as_ref(), skin_pkg.as_deref())
@@ -906,53 +1395,63 @@ impl LoadedMayaStage {
                 bake_master_player_skin(diff, msk, &skin_params);
                 head_skin_baked = true;
             }
-            let head_normal = decode_texture_from_packages(
+            let head_normal = decode_texture_from_packages_capped(
                 &head_tex_pkgs,
                 cooked,
                 "Char_Siren.Texture.SirenHead_Nrm",
+                MAYA_HEAD_MAX_MIP_DIM,
             );
             head_has_diffuse = head_diffuse.is_some();
             head_has_normal = head_normal.is_some();
-            let head_specs = build_maya_material_specs(
-                head_native.material_paths.len(),
-                head_diffuse,
-                head_normal,
-                SKIN_COLOR,
-                config,
-            );
-            if let Ok(head_gpu) = SkinnedMesh::new_with_specs(
-                device,
-                queue,
-                target_format,
-                &head_native.mesh,
-                Some(&head_native.normals),
-                &head_specs,
-            ) {
-                let bone_map = build_master_pose_map(&body_skeleton, &head_skeleton);
-                head_mapped_bones = bone_map.iter().filter(|m| m.is_some()).count();
-                let initial_head_pose =
-                    evaluate_master_pose(&head_skeleton, &bone_map, &initial_body_pose);
-                initial_head_palette = skin_matrices(&head_skeleton, &initial_head_pose)
-                    .iter()
-                    .map(Affine::to_engine)
-                    .collect();
-                head_loaded = true;
-                head_bones = head_skeleton.bone_count();
-                head_vertices = head_native.mesh.vertices.len();
-                head_mesh_for_bounds = Some(head_native.mesh);
-                head_out = Some(LoadedHead {
-                    skeleton: head_skeleton,
-                    bone_map,
-                    gpu: head_gpu,
-                    palette: Vec::with_capacity(head_bones),
-                });
-            }
+            let bone_map = build_master_pose_map(&body_skeleton, &head_skeleton);
+            head_mapped_bones = bone_map.iter().filter(|m| m.is_some()).count();
+            let initial_head_pose =
+                evaluate_master_pose(&head_skeleton, &bone_map, &initial_body_pose);
+            initial_head_palette = skin_matrices(&head_skeleton, &initial_head_pose)
+                .iter()
+                .map(Affine::to_engine)
+                .collect();
+            head_loaded = true;
+            head_bones = head_skeleton.bone_count();
+            head_vertices = head_native.mesh.vertices.len();
+            let head_material_count = head_native.material_paths.len().max(1);
+            head_out = Some(PreparedHead {
+                mesh: head_native.mesh,
+                normals: head_native.normals,
+                skeleton: head_skeleton,
+                bone_map,
+                diffuse: head_diffuse,
+                normal: head_normal,
+                material_count: head_material_count,
+            });
         }
+
+        // Load held 3D ECHO communicator (gracefully None if packages/mesh are absent).
+        let echo_device = load_echo_communicator_cpu(cooked, &body_skeleton);
+        let echo_device_loaded = echo_device.is_some();
+        let echo_device_source = echo_device
+            .as_ref()
+            .map(|e| e.source.clone())
+            .unwrap_or_default();
+        let echo_device_vertices = echo_device
+            .as_ref()
+            .map(|e| e.mesh.vertices.len())
+            .unwrap_or(0);
+        let echo_device_has_diffuse = echo_device
+            .as_ref()
+            .is_some_and(|e| e.diffuse.is_some());
+        let echo_device_has_normal = echo_device
+            .as_ref()
+            .is_some_and(|e| e.normal.is_some());
+        let echo_attach_bone = echo_device
+            .as_ref()
+            .map(|e| e.attach_bone.clone())
+            .unwrap_or_default();
 
         let (head_top_model_z, anchor_model_xy) = measure_posed_bounds(
             &body_native.mesh,
             &initial_body_palette,
-            head_mesh_for_bounds.as_ref(),
+            head_out.as_ref().map(|h| &h.mesh),
             &initial_head_palette,
         );
 
@@ -971,18 +1470,171 @@ impl LoadedMayaStage {
             head_has_normal,
             head_skin_baked,
             head_mapped_bones,
+            echo_device_loaded,
+            echo_device_source,
+            echo_device_vertices,
+            echo_device_has_diffuse,
+            echo_device_has_normal,
+            echo_attach_bone,
             pose_source,
             pose_frames,
         };
 
         Ok(Self {
-            body_palette: Vec::with_capacity(body_skeleton.bone_count()),
+            body_mesh: body_native.mesh,
+            body_normals: body_native.normals,
             body_skeleton,
-            body_gpu,
+            body_diffuse,
+            body_normal,
+            body_material_count,
             head: head_out,
+            echo_device,
             idle_clip,
             head_top_model_z,
             anchor_model_xy,
+            report,
+        })
+    }
+
+    /// Diagnostic summary of the CPU-decoded Maya + ECHO assets.
+    pub fn report(&self) -> &MayaStageReport {
+        &self.report
+    }
+}
+
+struct LoadedHead {
+    skeleton: Skeleton,
+    bone_map: Vec<Option<usize>>,
+    gpu: SkinnedMesh,
+    palette: Vec<Mat4>,
+}
+
+struct LoadedEchoDevice {
+    gpu: SkinnedMesh,
+    attach_bone: String,
+    local_offset: Placement,
+}
+
+struct LoadedMayaStage {
+    body_skeleton: Skeleton,
+    body_gpu: SkinnedMesh,
+    body_palette: Vec<Mat4>,
+    head: Option<LoadedHead>,
+    echo_device: Option<LoadedEchoDevice>,
+    idle_clip: Option<BoundClip>,
+    head_top_model_z: f32,
+    anchor_model_xy: [f32; 2],
+    report: MayaStageReport,
+}
+
+impl LoadedMayaStage {
+    fn upload_prepared(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+        shared_pipelines: Option<Arc<SkinnedSharedPipelines>>,
+        prepared: PreparedMayaAssets,
+        config: &MayaStageConfig,
+    ) -> Result<Self, String> {
+        let shared = match shared_pipelines {
+            Some(sp) if sp.target_format() == target_format => sp,
+            _ => Arc::new(SkinnedSharedPipelines::new(device, target_format)),
+        };
+
+        let body_specs = build_maya_material_specs(
+            prepared.body_material_count,
+            prepared.body_diffuse,
+            prepared.body_normal,
+            SKIN_COLOR,
+            config,
+        );
+        let body_gpu = SkinnedMesh::new_with_shared_pipelines_and_mip_cap(
+            device,
+            queue,
+            Arc::clone(&shared),
+            &prepared.body_mesh,
+            Some(&prepared.body_normals),
+            &body_specs,
+            Some(MAYA_BODY_MAX_MIP_DIM),
+        )
+        .map_err(|e| format!("uploading Maya body mesh: {e}"))?;
+
+        let mut report = prepared.report;
+        let head = if let Some(ph) = prepared.head {
+            let head_specs = build_maya_material_specs(
+                ph.material_count,
+                ph.diffuse,
+                ph.normal,
+                SKIN_COLOR,
+                config,
+            );
+            match SkinnedMesh::new_with_shared_pipelines_and_mip_cap(
+                device,
+                queue,
+                Arc::clone(&shared),
+                &ph.mesh,
+                Some(&ph.normals),
+                &head_specs,
+                Some(MAYA_HEAD_MAX_MIP_DIM),
+            ) {
+                Ok(gpu) => {
+                    let head_bones = ph.skeleton.bone_count();
+                    Some(LoadedHead {
+                        skeleton: ph.skeleton,
+                        bone_map: ph.bone_map,
+                        gpu,
+                        palette: Vec::with_capacity(head_bones),
+                    })
+                }
+                Err(_) => {
+                    report.head_loaded = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let echo_device = if let Some(pe) = prepared.echo_device {
+            let echo_specs = build_echo_material_specs(
+                pe.material_count,
+                pe.diffuse,
+                pe.normal,
+                pe.emissive,
+                config,
+            );
+            match SkinnedMesh::new_with_shared_pipelines_and_mip_cap(
+                device,
+                queue,
+                shared,
+                &pe.mesh,
+                Some(&pe.normals),
+                &echo_specs,
+                Some(ECHO_DEVICE_MAX_MIP_DIM),
+            ) {
+                Ok(gpu) => Some(LoadedEchoDevice {
+                    gpu,
+                    attach_bone: pe.attach_bone,
+                    local_offset: pe.local_offset,
+                }),
+                Err(_) => {
+                    report.echo_device_loaded = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        Ok(Self {
+            body_palette: Vec::with_capacity(prepared.body_skeleton.bone_count()),
+            body_skeleton: prepared.body_skeleton,
+            body_gpu,
+            head,
+            echo_device,
+            idle_clip: prepared.idle_clip,
+            head_top_model_z: prepared.head_top_model_z,
+            anchor_model_xy: prepared.anchor_model_xy,
             report,
         })
     }
@@ -998,6 +1650,7 @@ impl LoadedMayaStage {
         height: u32,
         elapsed_secs: f32,
         config: &MayaStageConfig,
+        world_lighting: Option<&Lighting>,
     ) {
         let Ok(framing) = compute_maya_framing(
             config,
@@ -1036,7 +1689,7 @@ impl LoadedMayaStage {
             return;
         }
 
-        if let Some(head) = self.head.as_mut() {
+        let head_skinned_ok = if let Some(head) = self.head.as_mut() {
             let head_pose = evaluate_master_pose(&head.skeleton, &head.bone_map, &body_pose);
             head.palette.clear();
             head.palette.extend(
@@ -1044,10 +1697,29 @@ impl LoadedMayaStage {
                     .iter()
                     .map(Affine::to_engine),
             );
-            let _ = head.gpu.skin(queue, encoder, &head.palette, &place_mat);
-        }
+            head.gpu.skin(queue, encoder, &head.palette, &place_mat).is_ok()
+        } else {
+            false
+        };
 
-        let lighting = echo_maya_lighting();
+        let echo_skinned_ok = if let Some(echo) = self.echo_device.as_ref()
+            && let Some(echo_world) = socket_world_affine(
+                &self.body_skeleton,
+                &body_pose,
+                &framing.placement,
+                &echo.attach_bone,
+                &echo.local_offset,
+            )
+        {
+            let echo_place = echo_world.to_engine();
+            echo.gpu
+                .skin(queue, encoder, &[Mat4::IDENTITY], &echo_place)
+                .is_ok()
+        } else {
+            false
+        };
+
+        let lighting = echo_maya_lighting_with_world(world_lighting);
         // Dedicated cleared reverse-Z depth buffer (`SkinnedMesh::draw`) keeps target color via
         // `LoadOp::Load` so Maya renders crisp and un-dimmed over the post-processed world + glass
         // sheet, and world geometry never clips her.
@@ -1060,17 +1732,27 @@ impl LoadedMayaStage {
             &framing.view_proj,
             &lighting,
         );
-        if let Some(head) = self.head.as_ref()
-            && let Some(depth_view) = self.body_gpu.depth_texture_view()
-        {
-            head.gpu.draw_into_depth(
-                queue,
-                encoder,
-                target_view,
-                depth_view,
-                &framing.view_proj,
-                &lighting,
-            );
+        if let Some(depth_view) = self.body_gpu.depth_texture_view() {
+            if head_skinned_ok && let Some(head) = self.head.as_ref() {
+                head.gpu.draw_into_depth(
+                    queue,
+                    encoder,
+                    target_view,
+                    depth_view,
+                    &framing.view_proj,
+                    &lighting,
+                );
+            }
+            if echo_skinned_ok && let Some(echo) = self.echo_device.as_ref() {
+                echo.gpu.draw_into_depth(
+                    queue,
+                    encoder,
+                    target_view,
+                    depth_view,
+                    &framing.view_proj,
+                    &lighting,
+                );
+            }
         }
     }
 }
@@ -1081,12 +1763,15 @@ enum LazyStageState {
     Unavailable(String),
 }
 
-/// Strictly lazy 3rd-person Maya ECHO display actor stage for the Borderlands 2 Inventory screen.
+/// Strictly lazy / async-prewarmable 3rd-person Maya ECHO display actor stage for the Borderlands 2
+/// Inventory screen.
 ///
-/// Consumes 0 ms and 0 VRAM until [`Self::encode`] or [`Self::encode_into`] is first called with
-/// `visible == true`. When `visible == false` (closed inventory, Compare mode, or Inspect mode),
-/// encoding is an immediate O(1) no-op. If the installed BL2 game packages are unavailable (such as
-/// in synthetic tests), it logs one diagnostic and degrades cleanly to a no-op.
+/// Consumes 0 ms and 0 VRAM until [`Self::install_prepared`] is called with background-decoded
+/// [`PreparedMayaAssets`] or until [`Self::encode`] / [`Self::encode_into`] /
+/// [`Self::encode_into_with_lighting`] is first called with `visible == true`. When
+/// `visible == false` (closed inventory, Compare mode, or Inspect mode), encoding is an immediate
+/// O(1) no-op. If the installed BL2 game packages are unavailable (such as in synthetic tests), it
+/// logs one diagnostic and degrades cleanly to a no-op.
 pub struct InventoryMayaStage {
     cooked: Option<PathBuf>,
     target_format: wgpu::TextureFormat,
@@ -1096,7 +1781,7 @@ pub struct InventoryMayaStage {
 
 impl InventoryMayaStage {
     /// Creates a strictly uninitialized Maya stage targeting `target_format` and reading from
-    /// `cooked` (`WillowGame/CookedPCConsole`) on first visible draw.
+    /// `cooked` (`WillowGame/CookedPCConsole`) on first visible draw (or via [`Self::install_prepared`]).
     pub fn new(cooked: Option<PathBuf>, target_format: wgpu::TextureFormat) -> Self {
         Self {
             cooked,
@@ -1122,15 +1807,20 @@ impl InventoryMayaStage {
         &mut self.config
     }
 
-    /// Returns `true` once lazy initialization has been attempted (always `false` until the first
-    /// `visible == true` draw).
+    /// Returns `true` once lazy initialization or [`Self::install_prepared`] has been attempted
+    /// (always `false` until pre-warm install or the first `visible == true` draw).
     pub fn is_initialized(&self) -> bool {
         !matches!(self.state, LazyStageState::Uninitialized)
     }
 
+    /// Returns `true` if Maya's 3rd-person GPU meshes are loaded and ready to render (O(1) check).
+    pub fn is_loaded(&self) -> bool {
+        matches!(self.state, LazyStageState::Ready(_))
+    }
+
     /// Returns `true` if Maya's 3rd-person GPU meshes are loaded and ready to render.
     pub fn is_ready(&self) -> bool {
-        matches!(self.state, LazyStageState::Ready(_))
+        self.is_loaded()
     }
 
     /// Diagnostic load summary once initialized and ready.
@@ -1141,11 +1831,38 @@ impl InventoryMayaStage {
         }
     }
 
-    /// Diagnostic reason if lazy loading degraded to a no-op.
+    /// Diagnostic reason if lazy loading or GPU upload degraded to a no-op.
     pub fn unavailable_reason(&self) -> Option<&str> {
         match &self.state {
             LazyStageState::Unavailable(reason) => Some(reason.as_str()),
             _ => None,
+        }
+    }
+
+    /// Uploads CPU-prepared [`PreparedMayaAssets`] onto the GPU using optional precompiled
+    /// [`SkinnedSharedPipelines`] (eliminating redundant WGSL shader/PSO compilation).
+    pub fn install_prepared(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared_pipelines: Option<Arc<SkinnedSharedPipelines>>,
+        prepared: PreparedMayaAssets,
+    ) {
+        match LoadedMayaStage::upload_prepared(
+            device,
+            queue,
+            self.target_format,
+            shared_pipelines,
+            prepared,
+            &self.config,
+        ) {
+            Ok(loaded) => {
+                self.state = LazyStageState::Ready(Box::new(loaded));
+            }
+            Err(err) => {
+                eprintln!("inventory_scene: GPU upload unavailable ({err}); degrading cleanly to no-op");
+                self.state = LazyStageState::Unavailable(err);
+            }
         }
     }
 
@@ -1159,14 +1876,49 @@ impl InventoryMayaStage {
             self.state = LazyStageState::Unavailable(reason);
             return;
         };
-        match LoadedMayaStage::load(cooked, device, queue, self.target_format, &self.config) {
-            Ok(loaded) => {
-                self.state = LazyStageState::Ready(Box::new(loaded));
+        match PreparedMayaAssets::load_cpu(cooked, &self.config) {
+            Ok(prepared) => {
+                self.install_prepared(device, queue, None, prepared);
             }
             Err(err) => {
                 eprintln!("inventory_scene: unavailable ({err}); degrading cleanly to no-op");
                 self.state = LazyStageState::Unavailable(err);
             }
+        }
+    }
+
+    /// Records Maya's 3rd-person ECHO backdrop render pass into an existing `encoder` using live
+    /// world [`Lighting`] blended with the cyan ECHO display glow via
+    /// [`echo_maya_lighting_with_world`]. Pure O(1) no-op when `visible == false`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_into_with_lighting(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        elapsed_secs: f32,
+        visible: bool,
+        world_lighting: Option<&Lighting>,
+    ) {
+        if !visible || width == 0 || height == 0 {
+            return;
+        }
+        self.ensure_loaded(device, queue);
+        if let LazyStageState::Ready(loaded) = &mut self.state {
+            loaded.encode_into(
+                device,
+                queue,
+                encoder,
+                target_view,
+                width,
+                height,
+                elapsed_secs,
+                &self.config,
+                world_lighting,
+            );
         }
     }
 
@@ -1185,22 +1937,17 @@ impl InventoryMayaStage {
         elapsed_secs: f32,
         visible: bool,
     ) {
-        if !visible || width == 0 || height == 0 {
-            return;
-        }
-        self.ensure_loaded(device, queue);
-        if let LazyStageState::Ready(loaded) = &mut self.state {
-            loaded.encode_into(
-                device,
-                queue,
-                encoder,
-                target_view,
-                width,
-                height,
-                elapsed_secs,
-                &self.config,
-            );
-        }
+        self.encode_into_with_lighting(
+            device,
+            queue,
+            encoder,
+            target_view,
+            width,
+            height,
+            elapsed_secs,
+            visible,
+            None,
+        );
     }
 
     /// Renders Maya's 3rd-person ECHO backdrop actor directly onto `target_view` (creating and
@@ -1235,6 +1982,7 @@ impl InventoryMayaStage {
             height,
             elapsed_secs,
             &self.config,
+            None,
         );
         queue.submit([encoder.finish()]);
     }
@@ -1345,6 +2093,166 @@ mod tests {
         assert!((len - 1.0).abs() < 1e-5);
         assert!(l.sun[0] > l.sun[2], "warm key light should have R > B");
         assert!(l.sky_upper[2] > l.sky_upper[0], "cyan ECHO rim should have B > R");
+    }
+
+    #[test]
+    fn prepared_maya_assets_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<PreparedMayaAssets>();
+    }
+
+    #[test]
+    fn echo_maya_lighting_with_world_blends_world_and_echo_glow() {
+        // None returns exact echo_maya_lighting().
+        assert_eq!(echo_maya_lighting_with_world(None), echo_maya_lighting());
+
+        // Exposure-normalized Sanctuary-like lighting (sun brightness 7.0, exposure ~0.14).
+        let sanctuary = Lighting {
+            sun_direction: [-0.30, 0.55, 0.78],
+            sun: [7.0, 6.2, 4.9],
+            sky_upper: [2.8, 3.6, 4.5],
+            sky_lower: [2.2, 1.8, 1.4],
+            exposure: 0.14,
+            fog: FogParams::linear([0.4, 0.5, 0.6], 1000.0, 5000.0, 0.5),
+        };
+        let blended = echo_maya_lighting_with_world(Some(&sanctuary));
+        let d = blended.sun_direction;
+        let d_len = sqrt_f64(
+            f64::from(d[0]) * f64::from(d[0])
+                + f64::from(d[1]) * f64::from(d[1])
+                + f64::from(d[2]) * f64::from(d[2]),
+        );
+        assert!((d_len - 1.0).abs() < 1e-5, "blended sun_direction must be unit length");
+        assert!((blended.exposure - 1.0).abs() < 1e-6);
+        assert_eq!(blended.fog.max_opacity, 0.0, "Maya inventory stage must never apply world fog");
+
+        // Effective Sanctuary red sun = 7.0 * 0.14 = 0.98; echo red sun = 1.05 * 1.04 = 1.092.
+        let expected_sun_r = (1.05 * 1.04) * (1.0 - WORLD_LIGHT_BLEND) + (7.0 * 0.14) * WORLD_LIGHT_BLEND;
+        assert!(
+            (blended.sun[0] - expected_sun_r).abs() < 1e-4,
+            "sun.r mismatch: got {}, expected {expected_sun_r}",
+            blended.sun[0]
+        );
+        // Cyan ECHO upper hemisphere contribution keeps blue > red even with neutral world sky.
+        assert!(blended.sky_upper[2] > blended.sky_upper[0]);
+
+        // Non-finite / zero-direction world lighting degrades cleanly to finite values.
+        let bad_world = Lighting {
+            sun_direction: [f32::NAN, 0.0, 0.0],
+            sun: [f32::INFINITY, -1.0, 0.5],
+            sky_upper: [0.0; 3],
+            sky_lower: [f32::NAN; 3],
+            exposure: -2.0,
+            fog: FogParams::disabled(),
+        };
+        let safe = echo_maya_lighting_with_world(Some(&bad_world));
+        assert!(safe.sun_direction.iter().all(|v| v.is_finite()));
+        assert!(safe.sun.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(safe.sky_upper.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(safe.sky_lower.iter().all(|v| v.is_finite() && *v >= 0.0));
+    }
+
+    fn build_synthetic_rgba_tex(w: u32, h: u32, rgba: &[u8]) -> TextureAsset {
+        use ow_package::testkit::{PackageBuilder, words};
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let class = b.add_import("Core", "Class", 0, "Texture2D");
+        let mut payload = words(&[0]);
+        let detail = b.fname("EPixelFormat", 0);
+        let value = b.fname("PF_A8R8G8B8", 0);
+        payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+        payload.extend(b.none());
+        payload.extend(vec![0u8; 16]);
+        let byte_len = w * h * 4;
+        payload.extend(words(&[1, 0, byte_len, byte_len, 0]));
+        for px in rgba.chunks_exact(4) {
+            payload.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+        payload.extend(words(&[w, h]));
+        b.add_export(class, "SyntheticTex", payload);
+        let pkg = Package::from_decoded(Default::default(), "synthetic".into(), b.build()).unwrap();
+        read_texture(&pkg, 1, 4, &NoArrayTypes, Path::new(".")).unwrap()
+    }
+
+    #[test]
+    fn bake_master_player_skin_skips_malformed_mip_buffers_without_panicking() {
+        let params = MasterPlayerSkinParams {
+            zone_a: MasterPlayerZoneColors {
+                midtone: [0.2, 0.5, 0.9],
+                hilight: [0.4, 0.7, 1.0],
+                shadow: [0.1, 0.2, 0.4],
+            },
+            zone_b: MasterPlayerZoneColors {
+                midtone: [0.8, 0.6, 0.2],
+                hilight: [0.9, 0.8, 0.4],
+                shadow: [0.4, 0.3, 0.1],
+            },
+            zone_c: MasterPlayerZoneColors {
+                midtone: [0.3, 0.3, 0.3],
+                hilight: [0.5, 0.5, 0.5],
+                shadow: [0.1, 0.1, 0.1],
+            },
+            shadows_intensity: 1.0,
+            highlights_intensity: 1.0,
+        };
+
+        // Case 1: Truncated diffuse mip (claims 4x4 = 64 bytes, only 12 bytes present) + valid mask.
+        let mut diffuse = build_synthetic_rgba_tex(4, 4, &vec![200u8; 64]);
+        diffuse.mips[0].rgba.truncate(12);
+        let valid_masks = build_synthetic_rgba_tex(4, 4, &vec![255u8; 64]);
+        bake_master_player_skin(&mut diffuse, &valid_masks, &params);
+        assert_eq!(diffuse.mips[0].rgba, vec![200u8; 12]);
+
+        // Case 2: Zero-width diffuse mip.
+        let mut zero_diffuse = build_synthetic_rgba_tex(2, 2, &vec![180u8; 16]);
+        zero_diffuse.mips[0].width = 0;
+        bake_master_player_skin(&mut zero_diffuse, &valid_masks, &params);
+        assert_eq!(zero_diffuse.mips[0].rgba, vec![180u8; 16]);
+
+        // Case 3: Valid diffuse mip + truncated mask mip (claims 2x2 = 16 bytes, only 4 present).
+        let mut diffuse2 = build_synthetic_rgba_tex(2, 2, &vec![255u8; 16]);
+        let mut truncated_masks = build_synthetic_rgba_tex(2, 2, &vec![255u8; 16]);
+        truncated_masks.mips[0].rgba.truncate(4);
+        bake_master_player_skin(&mut diffuse2, &truncated_masks, &params);
+        assert_eq!(diffuse2.mips[0].rgba, vec![255u8; 16]);
+    }
+
+    #[test]
+    fn static_mesh_lod_to_skeletal_mesh_builds_single_bone_mesh() {
+        use ow_assets::mesh::{MeshSection, MeshVertex};
+
+        let make_vert = |pos: [f32; 3], uv: [f32; 2]| {
+            let mut v = MeshVertex::default();
+            v.position = pos;
+            v.normal = [0.0, 0.0, 1.0];
+            v.uvs = vec![uv];
+            v
+        };
+        let mut sec = MeshSection::default();
+        sec.material = 1;
+        sec.material_path = "prop_interactive.Materials.Echo_Communicator".into();
+        sec.first_index = 0;
+        sec.face_count = 1;
+        sec.min_vertex = 0;
+        sec.max_vertex = 2;
+
+        let mut lod = MeshLod::default();
+        lod.vertices = vec![
+            make_vert([0.0, 0.0, 0.0], [0.0, 0.0]),
+            make_vert([10.0, 0.0, 0.0], [1.0, 0.0]),
+            make_vert([0.0, 10.0, 0.0], [0.0, 1.0]),
+        ];
+        lod.indices = vec![0, 1, 2];
+        lod.sections = vec![sec];
+        lod.index_width = 2;
+        lod.uv_set_count = 1;
+
+        let (skel_mesh, normals) = static_mesh_lod_to_skeletal_mesh(&lod).unwrap();
+        assert_eq!(skel_mesh.bones.len(), 1);
+        assert_eq!(skel_mesh.vertices.len(), 3);
+        assert_eq!(normals.len(), 3);
+        assert_eq!(skel_mesh.sections.len(), 1);
+        assert_eq!(skel_mesh.vertices[0].influences, vec![Influence::new(0, 1.0)]);
     }
 
     #[test]
@@ -1568,12 +2476,73 @@ mod tests {
             !stage.is_initialized(),
             "visible == false must never initialize Maya stage"
         );
+        assert!(!stage.is_loaded());
 
-        // 3. Render 3rd-person Maya crisp (un-dimmed) at ScreenX=0.86, HeadTopScreenY=0.17, DistanceCm=345.
-        stage.encode(&device, &queue, &target_view, width, height, 1.5, true);
+        // 3. Measure async CPU decode (`PreparedMayaAssets::load_cpu`) vs shared-pipeline GPU upload
+        //    (`install_prepared`), and inspect posed hand bones + ECHO device bounds.
+        let t_cpu = std::time::Instant::now();
+        let prepared = PreparedMayaAssets::load_cpu(&installed.cooked, stage.config())
+            .expect("PreparedMayaAssets::load_cpu failed");
+        let load_cpu_ms = t_cpu.elapsed().as_secs_f64() * 1000.0;
+
+        // Print diagnostic posed bone positions and ECHO mesh AABB for visual alignment verification.
+        if let Some(clip) = prepared.idle_clip.as_ref()
+            && let Ok(pose) = prepared.body_skeleton.sample(clip, 1.5, Wrap::Loop)
+        {
+            use ow_core::fmt::fmt_f;
+            for (i, name) in prepared.body_skeleton.names.iter().enumerate() {
+                if name.contains("Hand")
+                    || name.contains("Weapon")
+                    || name.contains("Forearm")
+                    || name.contains("Knee")
+                    || name.contains("Pelvis")
+                    || name.contains("Head")
+                {
+                    let m = &pose.model[i];
+                    println!(
+                        "  bone[{i:2}] {name:<18} pos=[{}, {}, {}] x=[{},{},{}] y=[{},{},{}] z=[{},{},{}]",
+                        fmt_f(m.translation[0], 2), fmt_f(m.translation[1], 2), fmt_f(m.translation[2], 2),
+                        fmt_f(m.rows[0][0], 2), fmt_f(m.rows[0][1], 2), fmt_f(m.rows[0][2], 2),
+                        fmt_f(m.rows[1][0], 2), fmt_f(m.rows[1][1], 2), fmt_f(m.rows[1][2], 2),
+                        fmt_f(m.rows[2][0], 2), fmt_f(m.rows[2][1], 2), fmt_f(m.rows[2][2], 2),
+                    );
+                }
+            }
+        }
+        if let Some(echo) = prepared.echo_device.as_ref() {
+            let mut min = [f32::INFINITY; 3];
+            let mut max = [f32::NEG_INFINITY; 3];
+            for v in &echo.mesh.vertices {
+                for a in 0..3 {
+                    min[a] = min[a].min(v.position[a]);
+                    max[a] = max[a].max(v.position[a]);
+                }
+            }
+            println!(
+                "  ECHO mesh: {} verts={} tris={} mats={:?} aabb_min={:?} aabb_max={:?} attach={}",
+                echo.source,
+                echo.mesh.vertices.len(),
+                echo.mesh.triangle_count(),
+                echo.mesh.materials,
+                min,
+                max,
+                echo.attach_bone
+            );
+        }
+
+        // Pre-compile shared SkinnedSharedPipelines once (mirroring host startup / WeaponThumbRenderer).
+        let shared_pipelines = Arc::new(SkinnedSharedPipelines::new(&device, format));
+        let t_gpu = std::time::Instant::now();
+        stage.install_prepared(&device, &queue, Some(shared_pipelines), prepared);
+        let install_prepared_ms = t_gpu.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "TIMING: load_cpu={} ms | install_prepared(shared_pipelines)={} ms",
+            ow_core::fmt::fmt_f(load_cpu_ms, 2),
+            ow_core::fmt::fmt_f(install_prepared_ms, 2),
+        );
         assert!(
-            stage.is_ready(),
-            "Maya stage failed to load: {:?}",
+            stage.is_loaded(),
+            "Maya stage failed to install prepared assets: {:?}",
             stage.unavailable_reason()
         );
         let report = stage.report().unwrap().clone();
@@ -1582,6 +2551,32 @@ mod tests {
         assert!(report.body_has_diffuse, "Maya body diffuse texture missing");
         assert!(report.head_loaded, "Maya default head mesh did not load");
         assert!(report.head_has_diffuse, "Maya head diffuse texture missing");
+        assert!(report.echo_device_loaded, "3D ECHO communicator mesh did not load");
+
+        // 4. Render 3rd-person Maya + held 3D ECHO device with Sanctuary-matched warm world lighting.
+        let sanctuary_lighting = Lighting {
+            sun_direction: [-0.42, -0.58, 0.70],
+            sun: [7.0, 6.3, 5.1],
+            sky_upper: [2.7, 3.6, 4.7],
+            sky_lower: [2.4, 2.0, 1.5],
+            exposure: 0.145,
+            fog: FogParams::disabled(),
+        };
+        let mut maya_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("t1 maya echo world lighting"),
+        });
+        stage.encode_into_with_lighting(
+            &device,
+            &queue,
+            &mut maya_enc,
+            &target_view,
+            width,
+            height,
+            1.5,
+            true,
+            Some(&sanctuary_lighting),
+        );
+        queue.submit([maya_enc.finish()]);
 
         // 4. Read back 1280x720 RGBA and save under ignored local/inventory/.
         let row_bytes = width * 4;
@@ -1701,7 +2696,7 @@ mod tests {
             .unwrap();
         let out_dir = repo_root.join("local").join("inventory");
         std::fs::create_dir_all(&out_dir).unwrap();
-        let out_path = out_dir.join("p4_maya_glass_proof_1280x720.png");
+        let out_path = out_dir.join("t1_maya_echo_proof_1280x720.png");
         let png_bytes = ow_assets::png::encode(width, height, &rgba).unwrap();
         std::fs::write(&out_path, png_bytes).unwrap();
         println!("Visual proof written to {}", out_path.display());
