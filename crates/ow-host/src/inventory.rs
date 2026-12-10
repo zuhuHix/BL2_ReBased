@@ -1041,8 +1041,8 @@ impl InventoryState {
         }
     }
 
-    /// Closes Inspect mode if open, else cancels an active two-step swap if one is in progress, otherwise closes
-    /// the menu.
+    /// Closes Inspect mode if open, else cancels an active two-step swap or standalone Compare mode if active,
+    /// otherwise closes the menu.
     pub fn cancel_or_close(&mut self) -> Option<WorldAudioCue> {
         if !self.open {
             return None;
@@ -1072,6 +1072,11 @@ impl InventoryState {
             self.last_equipped_index = self.equipped_cursor;
             self.compare_active = false;
             self.set_toast("SWAP CANCELLED", false);
+            return None;
+        }
+        if self.compare_active {
+            self.compare_active = false;
+            self.bump_revision();
             return None;
         }
         self.close()

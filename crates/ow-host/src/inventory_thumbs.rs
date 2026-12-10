@@ -933,7 +933,7 @@ pub struct InspectViewParams {
     pub yaw_deg: f32,
     /// Vertical elevation offset in degrees (`0.0` = default `-7°` slight top-down angle; clamped to `-75..=75`).
     pub pitch_deg: f32,
-    /// Zoom multiplier (`1.0` = crisp full-frame fit; clamped to `0.5..=2.5`).
+    /// Zoom multiplier (`1.0` = crisp full-frame fit; clamped to `0.4..=2.5`).
     pub zoom: f32,
     /// Optional screen-space NDC center offset (`[0.0, 0.0]` centered; e.g. `[0.12, 0.0]` clears left ItemCard).
     pub center_offset_ndc: [f32; 2],
@@ -1505,7 +1505,7 @@ impl InspectWeaponPass {
             })
         .clamp(-78.0, 78.0);
         let zoom = if params.zoom.is_finite() {
-            f64::from(params.zoom).clamp(0.5, 2.5)
+            f64::from(params.zoom).clamp(0.4, 2.5)
         } else {
             1.0
         };

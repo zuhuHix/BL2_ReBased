@@ -1917,7 +1917,7 @@ impl Bl2InventoryDriver {
         }
         hints.push(("[F] Inspect", has_item));
         hints.push((
-            if in_transfer || view.compare_active {
+            if in_transfer || (view.compare_active && view.compare_card.is_some()) {
                 "[Esc] Cancel"
             } else {
                 "[Esc] Close"
@@ -3826,7 +3826,6 @@ fn compute_tooltips_y(
         if cur_y_max > HINT_MAX_MOVIE_BOTTOM {
             let clamp_up = cur_y_max - HINT_MAX_MOVIE_BOTTOM;
             next_ty -= clamp_up;
-            let _ = cur_y_min;
         }
     }
     next_ty
@@ -5092,15 +5091,30 @@ mod tests {
             other => panic!("expected tooltips htmlText string, got {other:?}"),
         }
 
-        // Compare mode (`compare_active == true`, `pending_swap_label == None`) shows `[Esc] Cancel`.
+        // Compare mode (`compare_active == true`, `compare_card.is_some()`, `pending_swap_label == None`)
+        // shows `[Esc] Cancel`.
         let compare_view = sample_inventory_view(true, true);
         assert!(compare_view.compare_active);
+        assert!(compare_view.compare_card.is_some());
         assert!(compare_view.pending_swap_label.is_none());
         driver.sync_view(&mut player, &compare_view).unwrap();
         match player.get_variable(handle, "tooltips.tooltips.htmlText").unwrap() {
             AsValue::String(s) => {
                 assert!(s.contains("[Esc] Cancel"), "expected [Esc] Cancel in compare mode: {s}");
                 assert!(!s.contains("[Esc] Close"), "unexpected [Esc] Close in compare mode: {s}");
+            }
+            other => panic!("expected tooltips htmlText string, got {other:?}"),
+        }
+
+        // Compare flag without a visible compare card (e.g. empty cell) keeps `[Esc] Close` (no phantom cancel).
+        let mut empty_compare_view = sample_inventory_view(true, true);
+        empty_compare_view.selected_card = None;
+        empty_compare_view.compare_card = None;
+        driver.sync_view(&mut player, &empty_compare_view).unwrap();
+        match player.get_variable(handle, "tooltips.tooltips.htmlText").unwrap() {
+            AsValue::String(s) => {
+                assert!(s.contains("[Esc] Close"), "expected [Esc] Close when compare_card is None: {s}");
+                assert!(!s.contains("[Esc] Cancel"), "unexpected phantom [Esc] Cancel when compare_card is None: {s}");
             }
             other => panic!("expected tooltips htmlText string, got {other:?}"),
         }
