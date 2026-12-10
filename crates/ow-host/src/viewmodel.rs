@@ -46,8 +46,8 @@ use crate::anim::arms::{
 use crate::anim::gpu::{
     DEFAULT_SKINNED_INK_STRENGTH, DEFAULT_SKINNED_RIM_STRENGTH, DEFAULT_SKINNED_SPECULAR_INTENSITY,
     DEFAULT_SKINNED_SPECULAR_POWER, DEFAULT_WEAPON_INK_STRENGTH, DEFAULT_WEAPON_RIM_STRENGTH,
-    DEFAULT_WEAPON_SPECULAR_INTENSITY, SKIN_COLOR, SkinnedMaterialInput, SkinnedMaterialSpec,
-    SkinnedMesh, socket_world_affine,
+    DEFAULT_WEAPON_SPECULAR_INTENSITY, MasterGunGpuParams, SKIN_COLOR, SkinnedMaterialInput,
+    SkinnedMaterialSpec, SkinnedMesh, socket_world_affine,
 };
 use crate::anim::math::{Quat, conjugate, mul as quat_mul, normalize as quat_norm, rotate as quat_rotate};
 use crate::anim::pose::{Local, Pose, Skeleton};
@@ -268,6 +268,65 @@ pub fn compose_skinned_material_spec_full(
     decal: Option<TextureAsset>,
     reflect: Option<TextureAsset>,
 ) -> SkinnedMaterialSpec {
+    compose_skinned_material_spec_inner(
+        resolved,
+        weapon_family,
+        false,
+        fallback_color,
+        diffuse,
+        normal,
+        emissive,
+        masks,
+        pattern,
+        decal,
+        reflect,
+    )
+}
+
+/// Composes a live GPU [`SkinnedMaterialSpec`] for a non-weapon gear material (`Master_ShieldGrenade`,
+/// `Master_ClassMod_02`, `Mat_ItemArtifact`, etc.), enabling [`MasterGunGpuParams`] when present without
+/// requiring a [`WeaponFamily`] (**UNVERIFIED**).
+#[allow(clippy::too_many_arguments)]
+pub fn compose_gear_material_spec_full(
+    resolved: &SkinnedMaterialResolved,
+    fallback_color: [f32; 3],
+    diffuse: Option<TextureAsset>,
+    normal: Option<TextureAsset>,
+    emissive: Option<TextureAsset>,
+    masks: Option<TextureAsset>,
+    pattern: Option<TextureAsset>,
+    decal: Option<TextureAsset>,
+    reflect: Option<TextureAsset>,
+) -> SkinnedMaterialSpec {
+    compose_skinned_material_spec_inner(
+        resolved,
+        None,
+        true,
+        fallback_color,
+        diffuse,
+        normal,
+        emissive,
+        masks,
+        pattern,
+        decal,
+        reflect,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_skinned_material_spec_inner(
+    resolved: &SkinnedMaterialResolved,
+    weapon_family: Option<WeaponFamily>,
+    allow_non_weapon_master_gun: bool,
+    fallback_color: [f32; 3],
+    diffuse: Option<TextureAsset>,
+    normal: Option<TextureAsset>,
+    emissive: Option<TextureAsset>,
+    masks: Option<TextureAsset>,
+    pattern: Option<TextureAsset>,
+    decal: Option<TextureAsset>,
+    reflect: Option<TextureAsset>,
+) -> SkinnedMaterialSpec {
     let master_gun = if let Some(fam) = weapon_family {
         resolved.master_gun_params.map(|mut mg| {
             // Honour decoded `p_WeapClassSelect` static component mask (0/1/2); fall back to family table only if absent.
@@ -276,6 +335,8 @@ pub fn compose_skinned_material_spec_full(
             }
             mg.sanitized()
         })
+    } else if allow_non_weapon_master_gun {
+        resolved.master_gun_params.map(MasterGunGpuParams::sanitized)
     } else {
         None
     };
@@ -308,7 +369,7 @@ pub fn compose_skinned_material_spec_full(
 
     let (spec_intensity_override, spec_power_override) = extract_specular_scalars(&resolved.scalars);
     if let Some(mut mg) = master_gun {
-        // Metallic gun receivers/barrels gleam cleanly with Fresnel + Blinn-Phong driven by MIC params.
+        // Metallic gun receivers/barrels and painted BL2 gear gleam cleanly with Fresnel + Blinn-Phong driven by MIC params.
         let spec_intensity = spec_intensity_override.unwrap_or(DEFAULT_WEAPON_SPECULAR_INTENSITY);
         let spec_power = spec_power_override.unwrap_or(mg.spec_power);
         mg.spec_power = spec_power;
@@ -325,8 +386,8 @@ pub fn compose_skinned_material_spec_full(
             .with_specular_power(spec_power)
             .with_metallic(metallic)
             .with_rim_strength(DEFAULT_WEAPON_RIM_STRENGTH)
-    } else if weapon_family.is_some() {
-        // Non-Master_Gun weapon sections (scopes, sights, rail housings): crisp steel/optic sheen.
+    } else if weapon_family.is_some() || allow_non_weapon_master_gun {
+        // Non-Master_Gun weapon sections (scopes, sights, rail housings) and non-MIC gear (Relics): crisp sheen.
         let spec_intensity = spec_intensity_override.unwrap_or(0.40);
         let spec_power = spec_power_override.unwrap_or(34.0);
         base.into_spec()
@@ -447,7 +508,54 @@ fn build_skinned_material_spec_from_resolved(
     library: &MaterialLibrary,
     fallback_pkg: Option<&Package>,
 ) -> SkinnedMaterialSpec {
-    let is_live_master_gun = weapon_family.is_some() && resolved.master_gun_params.is_some();
+    build_skinned_material_spec_from_resolved_inner(
+        resolved,
+        weapon_family,
+        false,
+        fallback_color,
+        defs,
+        scene,
+        library,
+        fallback_pkg,
+    )
+}
+
+/// Builds a live GPU [`SkinnedMaterialSpec`] from an already-resolved non-weapon gear material
+/// (`Master_ShieldGrenade`, `Master_ClassMod_02`, `Mat_ItemArtifact`, etc.), enabling [`MasterGunGpuParams`]
+/// when present without gating on [`WeaponFamily`] (**UNVERIFIED**).
+pub fn build_gear_skinned_material_spec_from_resolved(
+    resolved: &SkinnedMaterialResolved,
+    fallback_color: [f32; 3],
+    defs: &DefStore,
+    scene: &Scene,
+    library: &MaterialLibrary,
+    fallback_pkg: Option<&Package>,
+) -> SkinnedMaterialSpec {
+    build_skinned_material_spec_from_resolved_inner(
+        resolved,
+        None,
+        true,
+        fallback_color,
+        defs,
+        scene,
+        library,
+        fallback_pkg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_skinned_material_spec_from_resolved_inner(
+    resolved: &SkinnedMaterialResolved,
+    weapon_family: Option<WeaponFamily>,
+    allow_non_weapon_master_gun: bool,
+    fallback_color: [f32; 3],
+    defs: &DefStore,
+    scene: &Scene,
+    library: &MaterialLibrary,
+    fallback_pkg: Option<&Package>,
+) -> SkinnedMaterialSpec {
+    let is_live_master_gun =
+        (weapon_family.is_some() || allow_non_weapon_master_gun) && resolved.master_gun_params.is_some();
 
     let diffuse = if is_live_master_gun {
         resolved
@@ -541,9 +649,10 @@ fn build_skinned_material_spec_from_resolved(
         None
     };
 
-    compose_skinned_material_spec_full(
+    compose_skinned_material_spec_inner(
         resolved,
         weapon_family,
+        allow_non_weapon_master_gun,
         fallback_color,
         diffuse,
         normal,

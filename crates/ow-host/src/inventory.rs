@@ -24,6 +24,7 @@ use std::sync::Arc;
 use ow_core::fmt::fmt_f;
 use ow_core::num::f32r;
 
+use crate::gear_visuals::GearVisualSpec;
 use crate::loadout::{
     LoadoutSlot, MAX_LOADOUT_SLOTS, PlayLoadout, WeaponFamily, normalize_card_element, rarity_color_for_band,
 };
@@ -245,10 +246,12 @@ pub struct GearItem {
     pub mark: ItemMark,
     /// Manufacturer grade index used by BL2's `BRANDS` sort comparator (`NATIVE_INVENTORY_SORT.md` §4.3).
     pub grade_index: i32,
+    /// Installed BL2 3D Gestalt / `SkeletalMesh` visual recipe for 3D thumbnails and `[F]` Inspect.
+    pub visual: GearVisualSpec,
 }
 
 impl GearItem {
-    /// Builds a [`GearItem`] with automatic rarity display color lookup.
+    /// Builds a [`GearItem`] with automatic rarity display color lookup and default real-3D [`GearVisualSpec`].
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: u64,
@@ -261,13 +264,15 @@ impl GearItem {
         stats: Vec<GearStatRow>,
         flavor: Option<String>,
     ) -> Self {
+        let manufacturer = manufacturer.into();
         let rarity_name = rarity_name.into();
         let rarity_color = rarity_color_for_band(&rarity_name);
+        let visual = GearVisualSpec::default_for_gear(slot, &manufacturer, &rarity_name);
         Self {
             id,
             slot,
             title: title.into(),
-            manufacturer: manufacturer.into(),
+            manufacturer,
             rarity_name,
             rarity_color,
             level: level.clamp(1, 80),
@@ -276,7 +281,14 @@ impl GearItem {
             flavor,
             mark: ItemMark::None,
             grade_index: 0,
+            visual,
         }
+    }
+
+    /// Overrides this gear item's 3D visual recipe (`GearVisualSpec`).
+    pub fn with_visual(mut self, visual: GearVisualSpec) -> Self {
+        self.visual = visual;
+        self
     }
 }
 
@@ -607,6 +619,10 @@ pub struct InventoryOverlayView {
     /// `GestaltParts`, skin material, and rarity color) for every equipped and backpack weapon.
     /// Populated only while inventory is open (`0.0 ms` overhead while closed; lane VP-INV3).
     pub weapon_slots: BTreeMap<u64, LoadoutSlot>,
+    /// Deterministic map from [`InventoryItemCardView::id`] to the gear item's [`GearVisualSpec`] (carrying
+    /// `Startup.upk` Gestalt parts / `SkeletalMesh` and material path) for every equipped and backpack gear item.
+    /// Populated only while inventory is open (`0.0 ms` overhead while closed; lane T1-GEAR-INSPECT).
+    pub gear_visuals: BTreeMap<u64, GearVisualSpec>,
     /// Strictly monotonic revision counter (starts at `1`, incremented on every [`InventoryState`] mutation).
     pub revision: u64,
     /// True during an Equipped-origin transfer/compare (`tools/hud_overlay/inventory.js:110` `transferFromEquipped`).
@@ -629,6 +645,11 @@ impl InventoryOverlayView {
     /// Looks up the rolled [`LoadoutSlot`] for an equipped or backpack weapon card by `item_id`.
     pub fn weapon_slot(&self, item_id: u64) -> Option<&LoadoutSlot> {
         self.weapon_slots.get(&item_id)
+    }
+
+    /// Looks up the 3D [`GearVisualSpec`] for an equipped or backpack non-weapon gear card by `item_id`.
+    pub fn gear_visual(&self, item_id: u64) -> Option<&GearVisualSpec> {
+        self.gear_visuals.get(&item_id)
     }
 }
 
@@ -2533,9 +2554,16 @@ impl InventoryState {
         }
 
         let mut equipped_gear: [Option<InventoryItemCardView>; 4] = [None, None, None, None];
+        let mut gear_visuals: BTreeMap<u64, GearVisualSpec> = BTreeMap::new();
         for (i, gear_opt) in self.equipped_gear.iter().enumerate() {
             if let Some(gear) = gear_opt {
+                gear_visuals.insert(gear.id, gear.visual.clone());
                 equipped_gear[i] = Some(gear_card_view(gear, true, None));
+            }
+        }
+        for item in &self.backpack {
+            if let BackpackItem::Gear(gear) = item {
+                gear_visuals.insert(gear.id, gear.visual.clone());
             }
         }
 
@@ -2680,6 +2708,7 @@ impl InventoryState {
             compare_card,
             toast: self.toast.as_ref().map(|(msg, _, is_err)| (msg.clone(), *is_err)),
             weapon_slots,
+            gear_visuals,
             revision: self.revision,
             transfer_from_equipped: self.is_transfer_from_equipped(),
             slots_unlocked: unlocked,
@@ -2752,7 +2781,8 @@ pub fn starter_siren_gear(level: u32, next_id: &mut u64) -> [GearItem; 4] {
             ),
         ],
         Some("Grants elemental resistance to the last damage type taken.".to_string()),
-    );
+    )
+    .with_visual(GearVisualSpec::starter_anshin_shield());
 
     let gren_dmg = 92.0 + f32::from(lvl as u16) * 26.0;
     let grenade = GearItem::new(
@@ -2790,7 +2820,8 @@ pub fn starter_siren_gear(level: u32, next_id: &mut u64) -> [GearItem; 4] {
             ),
         ],
         Some("Releases a shock burst that strips shields.".to_string()),
-    );
+    )
+    .with_visual(GearVisualSpec::starter_maliwan_grenade());
 
     let class_mod = GearItem::new(
         alloc(),
@@ -2827,7 +2858,8 @@ pub fn starter_siren_gear(level: u32, next_id: &mut u64) -> [GearItem; 4] {
             ),
         ],
         Some("Siren Class Mod — boosts Phaselock uptime.".to_string()),
-    );
+    )
+    .with_visual(GearVisualSpec::starter_siren_class_mod());
 
     let relic = GearItem::new(
         alloc(),
@@ -2846,7 +2878,8 @@ pub fn starter_siren_gear(level: u32, next_id: &mut u64) -> [GearItem; 4] {
             Some(true),
         )],
         Some("Accelerates Siren Phaselock cooldown recovery.".to_string()),
-    );
+    )
+    .with_visual(GearVisualSpec::starter_proficiency_relic());
 
     [shield, grenade, class_mod, relic]
 }
@@ -2891,6 +2924,7 @@ fn make_starter_backup_shield(level: u32, id: u64) -> GearItem {
         ],
         Some("High shield capacity at the cost of reduced Max Health.".to_string()),
     )
+    .with_visual(GearVisualSpec::starter_pangolin_shield())
 }
 
 fn make_starter_backup_grenade(level: u32, id: u64) -> GearItem {
@@ -2934,6 +2968,7 @@ fn make_starter_backup_grenade(level: u32, id: u64) -> GearItem {
         ],
         Some("Teleports directly to target and splits into 6 child grenades.".to_string()),
     )
+    .with_visual(GearVisualSpec::starter_torgue_grenade())
 }
 
 /// Converts a purchased vendor gear item into a playable [`GearItem`] for Maya's backpack (**UNVERIFIED** stand-in).

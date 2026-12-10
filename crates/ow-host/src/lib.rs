@@ -13,6 +13,7 @@ pub mod app;
 pub mod args;
 pub mod audio;
 pub mod executor;
+pub mod gear_visuals;
 pub mod gpu;
 pub mod sim;
 pub mod stats;
