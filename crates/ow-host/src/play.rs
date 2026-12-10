@@ -1924,11 +1924,7 @@ impl Simulation for PlayWorld {
                 if ui_inventory_toggle {
                     toggled_this_step = true;
                     let active_slot = self.loadout.as_ref().map(PlayLoadout::active_index);
-                    let cue = if self.inventory.is_open() {
-                        self.inventory.cancel_or_close()
-                    } else {
-                        self.inventory.open(active_slot)
-                    };
+                    let cue = self.inventory.toggle(active_slot);
                     if let Some(cue) = cue {
                         frame_world_audio_cues.push(cue);
                     }
@@ -2018,7 +2014,7 @@ impl Simulation for PlayWorld {
                                     self.inventory.cycle_sort(delta);
                                 }
                                 InventoryMouseCommand::Close => {
-                                    if let Some(cue) = self.inventory.cancel_or_close() {
+                                    if let Some(cue) = self.inventory.close() {
                                         frame_world_audio_cues.push(cue);
                                     }
                                 }
