@@ -45,7 +45,10 @@ use ow_assets::animation::BoundClip;
 use ow_assets::mesh::{MeshLod, read_mesh};
 use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex, SkeletalMesh};
 use ow_assets::skeletal_lods::lod0_to_skeletal_mesh;
-use ow_assets::texture::{TextureAsset, read_texture};
+use ow_assets::tfc::TfcStore;
+use ow_assets::texture::{GpuTexture, TextureAsset, read_texture_for_gpu};
+#[cfg(test)]
+use ow_assets::texture::read_texture;
 use ow_core::install;
 use ow_core::num::{pow_f32, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::units::Rotator;
@@ -60,6 +63,7 @@ use crate::anim::math::affine as local_affine;
 use crate::anim::pose::{Pose, Skeleton, Wrap};
 use crate::anim::skin::skin_matrices;
 use crate::frame::{Affine, Mat4, Placement, ToEngine, perspective_reverse_z_infinite, view_matrix};
+use crate::material::{RemasterTextureIndex, cap_gpu_texture_mips};
 use crate::render::{FogParams, Lighting};
 use crate::world::maya_preload::MAYA_MESH_PATH;
 
@@ -170,16 +174,21 @@ const ECHO_DEVICE_METALLIC: f32 = 0.30;
 const ECHO_DEVICE_SPEC_INTENSITY: f32 = 0.34;
 /// Specular power on the held 3D ECHO communicator (`UNVERIFIED`).
 const ECHO_DEVICE_SPEC_POWER: f32 = 28.0;
-/// Maximum uploaded texture dimension for Maya's 3rd-person body in the Inventory portrait (`2048`
-/// preserves the full native `2048x2048` `SirenBody` suit/tattoo atlas decoded off-thread in
-/// [`PreparedMayaAssets`]; `UNVERIFIED`).
-const MAYA_BODY_MAX_MIP_DIM: u32 = 2048;
-/// Maximum uploaded texture dimension for Maya's 3rd-person head (`1024` preserves the full native
-/// `1024x1024` `SirenHead` face/eyes/hair texture; `UNVERIFIED`).
-const MAYA_HEAD_MAX_MIP_DIM: u32 = 1024;
-/// Maximum uploaded texture dimension for the handheld 3D ECHO device (`1024` preserves the full
-/// native `1024x1024` `Echo_Communicator_DIF` texture; `UNVERIFIED`).
-const ECHO_DEVICE_MAX_MIP_DIM: u32 = 1024;
+/// Maximum uploaded texture dimension for Maya's 3rd-person body in the Inventory portrait (`4096`
+/// preserves `DLC/Mancana` Ultra HD `4096x4096` `Remaster_Char_Siren.Texture.SirenBody_Dif`/`_Nrm`
+/// decoded off-thread in [`PreparedMayaAssets`], falling back cleanly to base `2048x2048`; `UNVERIFIED`).
+const MAYA_BODY_MAX_MIP_DIM: u32 = 4096;
+/// Maximum uploaded texture dimension for Maya's 3rd-person head (`2048` preserves `DLC/Mancana` Ultra HD
+/// `2048x2048` `Remaster_Char_Siren.Texture.SirenHead_Dif`/`_Nrm`, falling back cleanly to base `1024x1024`;
+/// `UNVERIFIED`).
+const MAYA_HEAD_MAX_MIP_DIM: u32 = 2048;
+/// Maximum uploaded texture dimension for the handheld 3D ECHO device (`2048` preserves UHD remaster
+/// `Echo_Communicator_DIF`/`_NRM` as native GPU BC1/BC3, falling back cleanly to base `1024x1024`; `UNVERIFIED`).
+const ECHO_DEVICE_MAX_MIP_DIM: u32 = 2048;
+/// Maximum mip dimension used when deriving the CPU cyan screen/keypad emissive mask from `Echo_Communicator_DIF`
+/// (keeps CPU emissive mask derivation sub-millisecond while the main diffuse & normal upload as native BC1/BC3;
+/// `UNVERIFIED`).
+const ECHO_EMISSIVE_DERIVE_MAX_DIM: u32 = 512;
 /// Fallback solid colour for the held 3D ECHO device if no diffuse texture decodes.
 const ECHO_DEVICE_FALLBACK_COLOR: [f32; 3] = [0.18, 0.24, 0.28];
 
@@ -262,12 +271,18 @@ pub struct MayaStageReport {
     pub body_has_diffuse: bool,
     pub body_has_normal: bool,
     pub body_skin_baked: bool,
+    pub body_uhd_remaster: bool,
+    pub body_diffuse_dims: [u32; 2],
+    pub body_normal_dims: [u32; 2],
     pub head_loaded: bool,
     pub head_bones: usize,
     pub head_vertices: usize,
     pub head_has_diffuse: bool,
     pub head_has_normal: bool,
     pub head_skin_baked: bool,
+    pub head_uhd_remaster: bool,
+    pub head_diffuse_dims: [u32; 2],
+    pub head_normal_dims: [u32; 2],
     pub head_mapped_bones: usize,
     pub echo_device_loaded: bool,
     pub echo_device_source: String,
@@ -666,21 +681,55 @@ fn find_export_by_class_and_path(pkg: &Package, class_suffix: &str, wanted_path:
     leaf_fallback
 }
 
-fn decode_texture_from_packages(
+/// Builds a multi-root [`TfcStore`] anchored at `cooked` with discovered sibling DLC texture roots
+/// (`ow_core::install::dlc_tfc_roots`, including `DLC/Mancana/Lic/Textures` and `Compat/Content/Patch`).
+fn build_maya_tfc_store(cooked: &Path) -> TfcStore {
+    TfcStore::new(cooked).with_extra_roots(install::dlc_tfc_roots(cooked))
+}
+
+fn gpu_texture_top_dims(tex: Option<&GpuTexture>) -> [u32; 2] {
+    match tex {
+        Some(GpuTexture::Compressed(c)) => c
+            .mips
+            .first()
+            .map(|m| [m.width, m.height])
+            .unwrap_or([0, 0]),
+        Some(GpuTexture::Rgba(a)) => a
+            .mips
+            .first()
+            .map(|m| [m.width, m.height])
+            .unwrap_or([0, 0]),
+        _ => [0, 0],
+    }
+}
+
+/// Decodes a `Texture2D` into native GPU-ready [`GpuTexture`] form (raw BC1/BC3 blocks with zero CPU
+/// decompression, or RGBA8), preferring `DLC/Mancana` Ultra HD (`Remaster_<wanted_path>`) via `remaster`
+/// when installed and falling back cleanly to base cooked `packages` (`GD_Siren_Streaming_SF.upk`,
+/// `CD_Siren_Head_Default_SF.upk`, `Startup.upk`, etc.). Returns `(texture, from_remaster)`.
+fn decode_gpu_texture_with_remaster(
+    remaster: &RemasterTextureIndex,
     packages: &[&Package],
     cooked: &Path,
     wanted_path: &str,
-) -> Option<TextureAsset> {
+    max_dim: u32,
+) -> Option<(GpuTexture, bool)> {
+    if let Some((pkg, exp)) = remaster.lookup(wanted_path)
+        && let Ok(tex) = read_texture_for_gpu(pkg.as_ref(), exp, 4, &NoArrayTypes, cooked)
+    {
+        return Some((cap_gpu_texture_mips(tex, max_dim), true));
+    }
     for &pkg in packages {
         if let Some(exp) = find_export_by_class_and_path(pkg, "Texture2D", wanted_path)
-            && let Ok(tex) = read_texture(pkg, exp, 4, &NoArrayTypes, cooked)
+            && let Ok(tex) = read_texture_for_gpu(pkg, exp, 4, &NoArrayTypes, cooked)
         {
-            return Some(tex);
+            return Some((cap_gpu_texture_mips(tex, max_dim), false));
         }
     }
     None
 }
 
+#[cfg(test)]
 fn cap_texture_mips(tex: &mut TextureAsset, max_dim: u32) {
     if max_dim == 0 || tex.mips.len() <= 1 {
         return;
@@ -693,17 +742,6 @@ fn cap_texture_mips(tex: &mut TextureAsset, max_dim: u32) {
     {
         tex.mips.drain(..first_fit);
     }
-}
-
-fn decode_texture_from_packages_capped(
-    packages: &[&Package],
-    cooked: &Path,
-    wanted_path: &str,
-    max_dim: u32,
-) -> Option<TextureAsset> {
-    let mut tex = decode_texture_from_packages(packages, cooked, wanted_path)?;
-    cap_texture_mips(&mut tex, max_dim);
-    Some(tex)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -859,6 +897,14 @@ fn bake_master_player_skin(
     params: &MasterPlayerSkinParams,
 ) {
     let srgb_to_linear: [f32; 256] = std::array::from_fn(|i| srgb_u8_to_linear(i as u8));
+    const LUT_STEPS: usize = 4096;
+    let linear_to_srgb_lut: Vec<u8> = (0..=LUT_STEPS)
+        .map(|i| linear_to_srgb_u8(i as f32 / LUT_STEPS as f32))
+        .collect();
+    let to_srgb = |v: f32| -> u8 {
+        let idx = (v.clamp(0.0, 1.0) * LUT_STEPS as f32 + 0.5) as usize;
+        linear_to_srgb_lut[idx.min(LUT_STEPS)]
+    };
     let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
         let inv = 1.0 - t;
         [a[0] * inv + b[0] * t, a[1] * inv + b[1] * t, a[2] * inv + b[2] * t]
@@ -923,9 +969,9 @@ fn bake_master_player_skin(
                 let dr = srgb_to_linear[usize::from(d_mip.rgba[d_off])] * paint[0];
                 let dg = srgb_to_linear[usize::from(d_mip.rgba[d_off + 1])] * paint[1];
                 let db = srgb_to_linear[usize::from(d_mip.rgba[d_off + 2])] * paint[2];
-                d_mip.rgba[d_off] = linear_to_srgb_u8(dr);
-                d_mip.rgba[d_off + 1] = linear_to_srgb_u8(dg);
-                d_mip.rgba[d_off + 2] = linear_to_srgb_u8(db);
+                d_mip.rgba[d_off] = to_srgb(dr);
+                d_mip.rgba[d_off + 1] = to_srgb(dg);
+                d_mip.rgba[d_off + 2] = to_srgb(db);
             }
         }
     }
@@ -933,8 +979,8 @@ fn bake_master_player_skin(
 
 fn build_maya_material_specs(
     section_count: usize,
-    diffuse: Option<TextureAsset>,
-    normal: Option<TextureAsset>,
+    diffuse: Option<GpuTexture>,
+    normal: Option<GpuTexture>,
     fallback_color: [f32; 3],
     config: &MayaStageConfig,
 ) -> Vec<SkinnedMaterialSpec> {
@@ -942,8 +988,8 @@ fn build_maya_material_specs(
     let mut specs = Vec::with_capacity(count);
     for _ in 0..count {
         let base = SkinnedMaterialInput {
-            diffuse: diffuse.clone(),
-            normal: normal.clone(),
+            diffuse: None,
+            normal: None,
             emissive: None,
             diffuse_tint: [1.0, 1.0, 1.0],
             emissive_color: [0.0, 0.0, 0.0],
@@ -952,6 +998,8 @@ fn build_maya_material_specs(
         };
         specs.push(
             base.into_spec()
+                .with_gpu_diffuse(diffuse.clone())
+                .with_gpu_normal(normal.clone())
                 .with_ink_strength(config.ink_strength)
                 .with_specular_intensity(MAYA_ECHO_SPEC_INTENSITY)
                 .with_specular_power(MAYA_ECHO_SPEC_POWER)
@@ -964,9 +1012,9 @@ fn build_maya_material_specs(
 
 fn build_echo_material_specs(
     section_count: usize,
-    diffuse: Option<TextureAsset>,
-    normal: Option<TextureAsset>,
-    emissive: Option<TextureAsset>,
+    diffuse: Option<GpuTexture>,
+    normal: Option<GpuTexture>,
+    emissive: Option<GpuTexture>,
     config: &MayaStageConfig,
 ) -> Vec<SkinnedMaterialSpec> {
     let count = section_count.max(1);
@@ -978,9 +1026,9 @@ fn build_echo_material_specs(
     let mut specs = Vec::with_capacity(count);
     for _ in 0..count {
         let base = SkinnedMaterialInput {
-            diffuse: diffuse.clone(),
-            normal: normal.clone(),
-            emissive: emissive.clone(),
+            diffuse: None,
+            normal: None,
+            emissive: None,
             diffuse_tint: [1.0, 1.0, 1.0],
             emissive_color,
             color_fallback: ECHO_DEVICE_FALLBACK_COLOR,
@@ -988,6 +1036,9 @@ fn build_echo_material_specs(
         };
         specs.push(
             base.into_spec()
+                .with_gpu_diffuse(diffuse.clone())
+                .with_gpu_normal(normal.clone())
+                .with_gpu_emissive(emissive.clone())
                 .with_ink_strength(config.ink_strength * 0.72)
                 .with_specular_intensity(ECHO_DEVICE_SPEC_INTENSITY)
                 .with_specular_power(ECHO_DEVICE_SPEC_POWER)
@@ -1151,6 +1202,7 @@ fn default_echo_hand_offset(attach_bone: &str) -> Placement {
 /// `None` cleanly if neither package/mesh is present (e.g. synthetic test directories).
 fn load_echo_communicator_cpu(
     cooked: &Path,
+    remaster: &RemasterTextureIndex,
     body_skeleton: &Skeleton,
 ) -> Option<PreparedEchoDevice> {
     let attach_bone = select_echo_hand_bone(body_skeleton)?;
@@ -1188,25 +1240,48 @@ fn load_echo_communicator_cpu(
             continue;
         };
         let pkgs = [pkg.as_ref()];
-        let diffuse =
-            decode_texture_from_packages_capped(&pkgs, cooked, dif_path, ECHO_DEVICE_MAX_MIP_DIM);
-        let normal =
-            decode_texture_from_packages_capped(&pkgs, cooked, nrm_path, ECHO_DEVICE_MAX_MIP_DIM);
-        let emissive = decode_texture_from_packages_capped(
+        let diffuse = decode_gpu_texture_with_remaster(
+            remaster,
+            &pkgs,
+            cooked,
+            dif_path,
+            ECHO_DEVICE_MAX_MIP_DIM,
+        )
+        .map(|(t, _)| t);
+        let normal = decode_gpu_texture_with_remaster(
+            remaster,
+            &pkgs,
+            cooked,
+            nrm_path,
+            ECHO_DEVICE_MAX_MIP_DIM,
+        )
+        .map(|(t, _)| t);
+        let emissive = decode_gpu_texture_with_remaster(
+            remaster,
             &pkgs,
             cooked,
             "Echo_Communicator_EMS",
             ECHO_DEVICE_MAX_MIP_DIM,
         )
+        .map(|(t, _)| t)
         .or_else(|| {
-            decode_texture_from_packages_capped(
+            decode_gpu_texture_with_remaster(
+                remaster,
                 &pkgs,
                 cooked,
                 "Echo_Communicator_Emis",
                 ECHO_DEVICE_MAX_MIP_DIM,
             )
+            .map(|(t, _)| t)
         })
-        .or_else(|| diffuse.as_ref().map(derive_echo_emissive_mask));
+        .or_else(|| {
+            diffuse.as_ref().and_then(|d| {
+                cap_gpu_texture_mips(d.clone(), ECHO_EMISSIVE_DERIVE_MAX_DIM)
+                    .to_rgba()
+                    .ok()
+                    .map(|rgba| GpuTexture::Rgba(derive_echo_emissive_mask(&rgba)))
+            })
+        });
         let material_count = mesh.materials.len().max(1);
         return Some(PreparedEchoDevice {
             source: format!("{pkg_name}:{mesh_path}"),
@@ -1253,8 +1328,8 @@ struct PreparedHead {
     normals: Vec<[f32; 3]>,
     skeleton: Skeleton,
     bone_map: Vec<Option<usize>>,
-    diffuse: Option<TextureAsset>,
-    normal: Option<TextureAsset>,
+    diffuse: Option<GpuTexture>,
+    normal: Option<GpuTexture>,
     material_count: usize,
 }
 
@@ -1262,16 +1337,16 @@ struct PreparedEchoDevice {
     source: String,
     mesh: SkeletalMesh,
     normals: Vec<[f32; 3]>,
-    diffuse: Option<TextureAsset>,
-    normal: Option<TextureAsset>,
-    emissive: Option<TextureAsset>,
+    diffuse: Option<GpuTexture>,
+    normal: Option<GpuTexture>,
+    emissive: Option<GpuTexture>,
     material_count: usize,
     attach_bone: String,
     local_offset: Placement,
 }
 
 /// Pure CPU-decoded Maya body, head, held ECHO communicator, idle animation clip, and skin-baked
-/// diffuse/normal textures.
+/// diffuse / native GPU `BC1/BC3` normal & ECHO textures (supporting `DLC/Mancana` Ultra HD remasters).
 ///
 /// Strictly `Send` (contains zero `wgpu` handles) so [`PreparedMayaAssets::load_cpu`] can run on a
 /// background thread during Sanctuary startup and hand off to
@@ -1281,8 +1356,8 @@ pub struct PreparedMayaAssets {
     body_mesh: SkeletalMesh,
     body_normals: Vec<[f32; 3]>,
     body_skeleton: Skeleton,
-    body_diffuse: Option<TextureAsset>,
-    body_normal: Option<TextureAsset>,
+    body_diffuse: Option<GpuTexture>,
+    body_normal: Option<GpuTexture>,
     body_material_count: usize,
     head: Option<PreparedHead>,
     echo_device: Option<PreparedEchoDevice>,
@@ -1293,10 +1368,14 @@ pub struct PreparedMayaAssets {
 }
 
 impl PreparedMayaAssets {
-    /// Decodes Maya's 3rd-person body, default head, `Master_Player` 3-zone default skin textures,
-    /// `Idle_Inventory` clip, and optional held 3D ECHO communicator strictly on CPU (`Send`).
+    /// Decodes Maya's 3rd-person body, default head, `Master_Player` 3-zone default skin textures
+    /// (upgrading automatically to `DLC/Mancana` Ultra HD `Remaster_*` textures when installed, with
+    /// native GPU `BC1/BC3` normals and ECHO maps), `Idle_Inventory` clip, and optional held 3D ECHO
+    /// communicator strictly on CPU (`Send`).
     pub fn load_cpu(cooked: &Path, config: &MayaStageConfig) -> Result<Self, String> {
         let _sanitized = config.sanitized();
+        let _tfc_store = build_maya_tfc_store(cooked);
+        let remaster = RemasterTextureIndex::load_for_cooked(cooked);
         let siren_pkg = load_package_if_present(cooked, SIREN_STREAMING_PACKAGE)?;
         let body_exp = find_export_by_class_and_path(&siren_pkg, "SkeletalMesh", MAYA_BODY_MESH_PATH)
             .ok_or_else(|| {
@@ -1314,34 +1393,52 @@ impl PreparedMayaAssets {
         if let Some(sp) = skin_pkg.as_deref() {
             body_tex_pkgs.push(sp);
         }
-        let mut body_diffuse = decode_texture_from_packages_capped(
+        let body_diffuse_res = decode_gpu_texture_with_remaster(
+            &remaster,
             &body_tex_pkgs,
             cooked,
             "Char_Siren.Texture.SirenBody_Dif",
             MAYA_BODY_MAX_MIP_DIM,
         );
-        let body_masks = decode_texture_from_packages_capped(
-            &body_tex_pkgs,
-            cooked,
-            "Char_Siren.Texture.SirenBody_Msk",
-            MAYA_BODY_MAX_MIP_DIM,
-        );
+        let mut body_uhd_remaster = body_diffuse_res.as_ref().is_some_and(|(_, rem)| *rem);
+        let mut body_diffuse = body_diffuse_res.map(|(t, _)| t);
         let mut body_skin_baked = false;
-        if let (Some(diff), Some(msk), Some(sp)) =
-            (body_diffuse.as_mut(), body_masks.as_ref(), skin_pkg.as_deref())
+        if let Some(sp) = skin_pkg.as_deref()
             && let Some(skin_params) = read_master_player_skin_params(sp, MAYA_DEFAULT_BODY_SKIN_PATH)
+            && let Some((body_masks_gpu, _)) = decode_gpu_texture_with_remaster(
+                &remaster,
+                &body_tex_pkgs,
+                cooked,
+                "Char_Siren.Texture.SirenBody_Msk",
+                MAYA_BODY_MAX_MIP_DIM,
+            )
+            && let Ok(body_masks) = body_masks_gpu.to_rgba()
+            && let Some(diff_gpu) = body_diffuse.take()
         {
-            bake_master_player_skin(diff, msk, &skin_params);
-            body_skin_baked = true;
+            match diff_gpu.to_rgba() {
+                Ok(mut diff_rgba) => {
+                    bake_master_player_skin(&mut diff_rgba, &body_masks, &skin_params);
+                    body_diffuse = Some(GpuTexture::Rgba(diff_rgba));
+                    body_skin_baked = true;
+                }
+                Err(_) => {
+                    body_diffuse = None;
+                }
+            }
         }
-        let body_normal = decode_texture_from_packages_capped(
+        let body_normal_res = decode_gpu_texture_with_remaster(
+            &remaster,
             &body_tex_pkgs,
             cooked,
             "Char_Siren.Texture.SirenBody_Nrm",
             MAYA_BODY_MAX_MIP_DIM,
         );
+        body_uhd_remaster |= body_normal_res.as_ref().is_some_and(|(_, rem)| *rem);
+        let body_normal = body_normal_res.map(|(t, _)| t);
         let body_has_diffuse = body_diffuse.is_some();
         let body_has_normal = body_normal.is_some();
+        let body_diffuse_dims = gpu_texture_top_dims(body_diffuse.as_ref());
+        let body_normal_dims = gpu_texture_top_dims(body_normal.as_ref());
         let body_material_count = body_native.material_paths.len().max(1);
 
         let (idle_clip, pose_source, pose_frames) =
@@ -1364,6 +1461,9 @@ impl PreparedMayaAssets {
         let mut head_has_diffuse = false;
         let mut head_has_normal = false;
         let mut head_skin_baked = false;
+        let mut head_uhd_remaster = false;
+        let mut head_diffuse_dims = [0u32; 2];
+        let mut head_normal_dims = [0u32; 2];
         let mut head_mapped_bones = 0usize;
         let mut initial_head_palette: Vec<Mat4> = Vec::new();
         let mut head_out: Option<PreparedHead> = None;
@@ -1378,34 +1478,52 @@ impl PreparedMayaAssets {
             if let Some(sp) = skin_pkg.as_deref() {
                 head_tex_pkgs.push(sp);
             }
-            let mut head_diffuse = decode_texture_from_packages_capped(
+            let head_diffuse_res = decode_gpu_texture_with_remaster(
+                &remaster,
                 &head_tex_pkgs,
                 cooked,
                 "Char_Siren.Texture.SirenHead_Dif",
                 MAYA_HEAD_MAX_MIP_DIM,
             );
-            let head_masks = decode_texture_from_packages_capped(
-                &head_tex_pkgs,
-                cooked,
-                "Char_Siren.Texture.SirenHead_Msk",
-                MAYA_HEAD_MAX_MIP_DIM,
-            );
-            if let (Some(diff), Some(msk), Some(sp)) =
-                (head_diffuse.as_mut(), head_masks.as_ref(), skin_pkg.as_deref())
+            head_uhd_remaster |= head_diffuse_res.as_ref().is_some_and(|(_, rem)| *rem);
+            let mut head_diffuse = head_diffuse_res.map(|(t, _)| t);
+            if let Some(sp) = skin_pkg.as_deref()
                 && let Some(skin_params) =
                     read_master_player_skin_params(sp, MAYA_DEFAULT_HEAD_SKIN_PATH)
+                && let Some((head_masks_gpu, _)) = decode_gpu_texture_with_remaster(
+                    &remaster,
+                    &head_tex_pkgs,
+                    cooked,
+                    "Char_Siren.Texture.SirenHead_Msk",
+                    MAYA_HEAD_MAX_MIP_DIM,
+                )
+                && let Ok(head_masks) = head_masks_gpu.to_rgba()
+                && let Some(diff_gpu) = head_diffuse.take()
             {
-                bake_master_player_skin(diff, msk, &skin_params);
-                head_skin_baked = true;
+                match diff_gpu.to_rgba() {
+                    Ok(mut diff_rgba) => {
+                        bake_master_player_skin(&mut diff_rgba, &head_masks, &skin_params);
+                        head_diffuse = Some(GpuTexture::Rgba(diff_rgba));
+                        head_skin_baked = true;
+                    }
+                    Err(_) => {
+                        head_diffuse = None;
+                    }
+                }
             }
-            let head_normal = decode_texture_from_packages_capped(
+            let head_normal_res = decode_gpu_texture_with_remaster(
+                &remaster,
                 &head_tex_pkgs,
                 cooked,
                 "Char_Siren.Texture.SirenHead_Nrm",
                 MAYA_HEAD_MAX_MIP_DIM,
             );
+            head_uhd_remaster |= head_normal_res.as_ref().is_some_and(|(_, rem)| *rem);
+            let head_normal = head_normal_res.map(|(t, _)| t);
             head_has_diffuse = head_diffuse.is_some();
             head_has_normal = head_normal.is_some();
+            head_diffuse_dims = gpu_texture_top_dims(head_diffuse.as_ref());
+            head_normal_dims = gpu_texture_top_dims(head_normal.as_ref());
             let bone_map = build_master_pose_map(&body_skeleton, &head_skeleton);
             head_mapped_bones = bone_map.iter().filter(|m| m.is_some()).count();
             let initial_head_pose =
@@ -1430,7 +1548,7 @@ impl PreparedMayaAssets {
         }
 
         // Load held 3D ECHO communicator (gracefully None if packages/mesh are absent).
-        let echo_device = load_echo_communicator_cpu(cooked, &body_skeleton);
+        let echo_device = load_echo_communicator_cpu(cooked, &remaster, &body_skeleton);
         let echo_device_loaded = echo_device.is_some();
         let echo_device_source = echo_device
             .as_ref()
@@ -1466,12 +1584,18 @@ impl PreparedMayaAssets {
             body_has_diffuse,
             body_has_normal,
             body_skin_baked,
+            body_uhd_remaster,
+            body_diffuse_dims,
+            body_normal_dims,
             head_loaded,
             head_bones,
             head_vertices,
             head_has_diffuse,
             head_has_normal,
             head_skin_baked,
+            head_uhd_remaster,
+            head_diffuse_dims,
+            head_normal_dims,
             head_mapped_bones,
             echo_device_loaded,
             echo_device_source,
@@ -2338,9 +2462,13 @@ mod tests {
             .ok()
         })
         .expect("no GPU adapter available");
-        let (device, queue) =
-            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .expect("device creation failed");
+        let required_features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features,
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .expect("device creation failed");
         let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let sink = std::sync::Arc::clone(&errors);
         device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
@@ -2749,14 +2877,62 @@ mod tests {
     }
 
     #[test]
+    fn maya_uhd_remaster_and_tfc_fallback_when_mancana_absent() {
+        use ow_package::testkit::{PackageBuilder, words};
+
+        let dir = std::env::temp_dir().join(format!(
+            "ow-host-maya-uhd-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cooked = dir.join("WillowGame").join("CookedPCConsole");
+        std::fs::create_dir_all(&cooked).expect("create synthetic cooked dir");
+
+        // No DLC/Mancana present -> empty remaster index and empty extra TFC roots, zero panic.
+        let remaster = RemasterTextureIndex::load_for_cooked(&cooked);
+        assert!(remaster.is_empty());
+        let tfc = build_maya_tfc_store(&cooked);
+        assert!(tfc.extra_roots().is_empty());
+
+        // Synthetic base Texture2D still decodes cleanly through `decode_gpu_texture_with_remaster`.
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let class = b.add_import("Core", "Class", 0, "Texture2D");
+        let mut payload = words(&[0]);
+        let detail = b.fname("EPixelFormat", 0);
+        let value = b.fname("PF_A8R8G8B8", 0);
+        payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+        payload.extend(b.none());
+        payload.extend(vec![0u8; 16]);
+        payload.extend(words(&[1, 0, 16, 16, 0]));
+        payload.extend_from_slice(&[128u8; 16]);
+        payload.extend(words(&[2, 2]));
+        b.add_export(class, "SirenBody_Nrm", payload);
+        let pkg = Package::from_decoded(Default::default(), "base".into(), b.build()).unwrap();
+
+        let (gpu_tex, from_remaster) = decode_gpu_texture_with_remaster(
+            &remaster,
+            &[&pkg],
+            &cooked,
+            "Char_Siren.Texture.SirenBody_Nrm",
+            MAYA_BODY_MAX_MIP_DIM,
+        )
+        .expect("fallback to base package must succeed");
+        assert!(!from_remaster);
+        assert_eq!(gpu_texture_top_dims(Some(&gpu_tex)), [2, 2]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn maya_and_echo_mip_caps_preserve_full_native_resolution() {
         assert!(
-            MAYA_BODY_MAX_MIP_DIM >= 2048,
-            "Maya body mip cap ({MAYA_BODY_MAX_MIP_DIM}) must be >= 2048 for native SirenBody"
+            MAYA_BODY_MAX_MIP_DIM >= 4096,
+            "Maya body mip cap ({MAYA_BODY_MAX_MIP_DIM}) must be >= 4096 for UHD SirenBody"
         );
         assert!(
-            MAYA_HEAD_MAX_MIP_DIM >= 1024,
-            "Maya head mip cap ({MAYA_HEAD_MAX_MIP_DIM}) must be >= 1024 for native SirenHead"
+            MAYA_HEAD_MAX_MIP_DIM >= 2048,
+            "Maya head mip cap ({MAYA_HEAD_MAX_MIP_DIM}) must be >= 2048 for UHD SirenHead"
         );
         assert!(
             ECHO_DEVICE_MAX_MIP_DIM >= 1024,

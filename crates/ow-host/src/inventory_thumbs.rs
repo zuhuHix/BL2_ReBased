@@ -90,14 +90,14 @@ pub const MAX_CARD_OCCLUDERS: usize = 2;
 /// rasterizers emit sRGB RGBA8 bytes (hardware decodes sRGB -> linear on sample in [`InventoryThumbCompositor`]).
 pub const THUMB_TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-/// Maximum texture mip dimension decoded/uploaded for `256x112` 3D weapon & gear thumbnails (`1024` preserves
-/// crisp multi-part Gestalt atlas detail while keeping amortized 1/frame & background prewarm; `UNVERIFIED` host
-/// tuning).
-pub const WEAPON_THUMB_MAX_MIP_DIM: u32 = 1024;
-/// Maximum texture mip dimension decoded/uploaded for large interactive 3D Inspect meshes (`4096` preserves full
-/// native resolution for `4096x4096` shared weapon comp atlases, `2048x2048` weapon textures, and `1024x1024`
-/// gear textures with zero artificial downscaling; `UNVERIFIED` host tuning).
-pub const WEAPON_INSPECT_MAX_MIP_DIM: u32 = 4096;
+/// Maximum texture mip dimension decoded/uploaded for `256x112` 3D weapon & gear thumbnails (`2048` preserves
+/// crisp multi-part Gestalt & UHD `Remaster_*` atlas detail with tiny native GPU BC1/BC3 uploads; `UNVERIFIED`
+/// host tuning).
+pub const WEAPON_THUMB_MAX_MIP_DIM: u32 = 2048;
+/// Maximum texture mip dimension decoded/uploaded for large interactive 3D Inspect meshes (`8192` unlocks full
+/// `8192x4096` `DLC/Mancana` `Remaster_Common_GunMaterials` native GPU BC1/BC3 atlases, `4096x4096` weapon
+/// textures, and `2048x2048` gear textures with zero artificial downscaling; `UNVERIFIED` host tuning).
+pub const WEAPON_INSPECT_MAX_MIP_DIM: u32 = 8192;
 
 /// Default vertical FOV in degrees for the 3D weapon thumbnail telephoto studio camera (`UNVERIFIED`).
 pub const WEAPON_THUMB_FOV_DEG: f32 = 26.0;
@@ -110,7 +110,7 @@ const WEAPON_THUMB_GEOM_MARGIN_PX: f64 = 5.5;
 /// Target fraction of thumbnail half-extents filled by the weapon along the shorter axis (`UNVERIFIED`).
 pub const WEAPON_THUMB_FILL_FRACTION: f64 =
     (WEAPON_THUMB_HEIGHT as f64 - 2.0 * WEAPON_THUMB_GEOM_MARGIN_PX) / WEAPON_THUMB_HEIGHT as f64;
-/// Level horizontal weapon profile matching real BL2 & `tools/render_weapon_previews.py` (`UNVERIFIED`).
+/// Default level horizontal weapon profile matching real BL2 & `tools/render_weapon_previews.py` (`UNVERIFIED`).
 const WEAPON_THUMB_NOSE_UP_DEG: f64 = 0.0;
 /// Side-3/4 horizontal camera yaw in degrees: base `+90°` places the camera on `-Y` looking toward `+Y` so the
 /// aligned `+X` barrel/muzzle faces **LEFT** (matching BL2 & `tools/render_weapon_previews.py` `side=-1`), and
@@ -119,6 +119,90 @@ const WEAPON_THUMB_CAM_YAW_DEG: f64 = 104.0;
 /// Slight downward camera pitch in degrees (`7°` matching `tools/render_weapon_previews.py:783`) so top rails,
 /// scopes, and receiver bevels read clearly (`UNVERIFIED`).
 const WEAPON_THUMB_CAM_PITCH_DEG: f64 = -7.0;
+
+/// Per-family Borderlands 2 inventory weapon thumbnail camera pose and framing calibration
+/// (**UNVERIFIED** clean-room host calibration).
+///
+/// Every family keeps BL2's iconic side-profile 3/4 silhouette facing **LEFT** (`+X` barrel -> left), with
+/// tailored yaw, slight top-down pitch (negative UE3 pitch), subtle upward nose tilt, and calibrated
+/// horizontal/vertical fill fractions so pistols stay compact, rifles/shotguns/launchers fill cleanly, and
+/// sniper rifles keep long thin barrels & scopes crisp without clipping dilated comic ink at cell edges.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeaponThumbPose {
+    /// Side-3/4 horizontal camera yaw in degrees (`> 90°` turns the left-facing muzzle gently toward camera).
+    pub cam_yaw_deg: f64,
+    /// Camera pitch in degrees (negative = slight top-down elevation showing top rails and scopes).
+    pub cam_pitch_deg: f64,
+    /// Subtle upward barrel nose-up tilt in degrees (`0.0` = level).
+    pub nose_up_deg: f64,
+    /// Target horizontal NDC half-extent fill fraction (clamped safely inside ink margin).
+    pub fill_x: f64,
+    /// Target vertical NDC half-extent fill fraction (clamped safely inside ink margin).
+    pub fill_y: f64,
+}
+
+impl WeaponThumbPose {
+    /// Returns the calibrated 1:1 per-family Borderlands 2 inventory thumbnail pose (**UNVERIFIED** host calibration).
+    pub const fn for_family(family: WeaponFamily) -> Self {
+        match family {
+            // Compact pistol silhouette: avoid vertical bloating while adding a dynamic +4° nose-up tilt.
+            WeaponFamily::Pistol => Self {
+                cam_yaw_deg: 106.0,
+                cam_pitch_deg: -8.0,
+                nose_up_deg: 4.0,
+                fill_x: 0.90,
+                fill_y: 0.78,
+            },
+            // Compact SMG: balanced vertical fill + gentle 2° nose-up energy.
+            WeaponFamily::Smg => Self {
+                cam_yaw_deg: 105.0,
+                cam_pitch_deg: -7.0,
+                nose_up_deg: 2.0,
+                fill_x: 0.91,
+                fill_y: 0.82,
+            },
+            // Assault rifle: crisp wide profile filling 92% width with subtle 1° nose-up.
+            WeaponFamily::AssaultRifle => Self {
+                cam_yaw_deg: 103.0,
+                cam_pitch_deg: -7.0,
+                nose_up_deg: 1.0,
+                fill_x: 0.92,
+                fill_y: 0.88,
+            },
+            // Shotgun: bold side-3/4 receiver & barrel filling 92% width.
+            WeaponFamily::Shotgun => Self {
+                cam_yaw_deg: 104.0,
+                cam_pitch_deg: -7.0,
+                nose_up_deg: 1.0,
+                fill_x: 0.92,
+                fill_y: 0.88,
+            },
+            // Sniper rifle: level & closer to pure side profile (101°) so long thin barrel + scope stay razor-crisp.
+            WeaponFamily::SniperRifle => Self {
+                cam_yaw_deg: 101.0,
+                cam_pitch_deg: -6.0,
+                nose_up_deg: 0.0,
+                fill_x: 0.95,
+                fill_y: 0.88,
+            },
+            // Rocket launcher: slightly elevated -8° pitch & +2° nose-up showing the tube + muzzle clearly.
+            WeaponFamily::Launcher => Self {
+                cam_yaw_deg: 104.0,
+                cam_pitch_deg: -8.0,
+                nose_up_deg: 2.0,
+                fill_x: 0.93,
+                fill_y: 0.88,
+            },
+        }
+    }
+
+    /// Computes camera-relative BL2 studio lighting matched to this pose's camera yaw & pitch (`UNVERIFIED`).
+    pub fn studio_lighting(self) -> Lighting {
+        let cam_rot = Rotator::new(deg_to_ru(self.cam_pitch_deg), deg_to_ru(self.cam_yaw_deg), 0);
+        let [cam_fwd, cam_right, cam_up] = rotator_axes(cam_rot);
+        studio_weapon_lighting_for_basis(cam_fwd, cam_right, cam_up)
+    }
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Deterministic thumbnail cache key
@@ -185,6 +269,11 @@ fn weapon_slot_fingerprint(slot: &LoadoutSlot) -> u64 {
         fnv1a_bytes(&mut hash, &[0xfe]);
         fnv1a_bytes(&mut hash, f.as_bytes());
     }
+    fnv1a_bytes(&mut hash, &(slot.nongestalt_meshes.len() as u64).to_le_bytes());
+    for m in &slot.nongestalt_meshes {
+        fnv1a_bytes(&mut hash, &[0xfd]);
+        fnv1a_bytes(&mut hash, m.as_bytes());
+    }
     if let Some(s) = slot.skin_material_path.as_deref() {
         fnv1a_bytes(&mut hash, &[1]);
         fnv1a_bytes(&mut hash, s.as_bytes());
@@ -242,6 +331,7 @@ pub enum ThumbKey {
         family: WeaponFamily,
         gestalt_def_path: Option<String>,
         gestalt_fragments: Vec<String>,
+        nongestalt_meshes: Vec<String>,
         skin_material_path: Option<String>,
         part_override_hash: u64,
         rarity_rgb: [u8; 3],
@@ -273,6 +363,7 @@ impl ThumbKey {
             family: slot.weapon_type,
             gestalt_def_path: slot.gestalt_def_path.clone(),
             gestalt_fragments: slot.gestalt_fragments.clone(),
+            nongestalt_meshes: slot.nongestalt_meshes.clone(),
             skin_material_path: slot.skin_material_path.clone(),
             part_override_hash: fnv1a_part_overrides(&slot.part_vector_overrides),
             rarity_rgb: quantize_rgb(slot.rarity_color),
@@ -457,19 +548,21 @@ fn bind_skinned_vertex_position(
     }
 }
 
-/// Computes the world-space placement (aligning BL2's `-Y` barrel onto `+X` and centering the rest-pose AABB at
-/// origin), centered vertex cloud, and centered AABB bounds for a [`WeaponVisualSlot`].
-fn compute_centered_weapon_geometry(
+/// Computes the world-space placement (aligning BL2's `-Y` barrel onto `+X`, applying an optional subtle
+/// `nose_up_deg` pitch, and centering the rest-pose AABB at origin), centered vertex cloud, and centered AABB
+/// bounds for a [`WeaponVisualSlot`].
+fn compute_centered_weapon_geometry_with_nose_up(
     visual: &WeaponVisualSlot,
+    nose_up_deg: f64,
 ) -> Result<(Affine, Vec<[f64; 3]>, [f32; 3], [f32; 3]), String> {
     if visual.assembled.mesh.vertices.is_empty() {
         return Err("weapon mesh has no vertices".into());
     }
     let align_axes = native_weapon_bone_alignment();
-    let base_rot = if WEAPON_THUMB_NOSE_UP_DEG.abs() > 1e-6 {
+    let base_rot = if nose_up_deg.is_finite() && nose_up_deg.abs() > 1e-6 {
         let nose_up = Placement::new(
             [0.0, 0.0, 0.0],
-            Rotator::new(deg_to_ru(WEAPON_THUMB_NOSE_UP_DEG), 0, 0),
+            Rotator::new(deg_to_ru(nose_up_deg), 0, 0),
             1.0,
             [1.0, 1.0, 1.0],
         )
@@ -537,10 +630,16 @@ fn compute_centered_weapon_geometry(
     Ok((placement, centered_pts, centered_min, centered_max))
 }
 
+fn compute_centered_weapon_geometry(
+    visual: &WeaponVisualSlot,
+) -> Result<(Affine, Vec<[f64; 3]>, [f32; 3], [f32; 3]), String> {
+    compute_centered_weapon_geometry_with_nose_up(visual, WEAPON_THUMB_NOSE_UP_DEG)
+}
+
 /// Solves a tight perspective `view_proj` + camera-relative [`Lighting`] framing `points` at arbitrary
-/// `(cam_yaw_deg, cam_pitch_deg, zoom)` with per-axis pixel margin `margin_px` and optional `center_offset_ndc`.
+/// `(cam_yaw_deg, cam_pitch_deg, zoom)` with explicit horizontal/vertical fill fractions and safe ink margins.
 #[allow(clippy::too_many_arguments)]
-fn compute_framing_for_points(
+fn compute_framing_for_points_with_fill(
     placement: Affine,
     points: &[[f64; 3]],
     centered_min: [f32; 3],
@@ -550,7 +649,8 @@ fn compute_framing_for_points(
     cam_yaw_deg: f64,
     cam_pitch_deg: f64,
     zoom: f64,
-    margin_px: f64,
+    fill_x: f64,
+    fill_y: f64,
     center_offset_ndc: [f64; 2],
 ) -> Result<(WeaponThumbFraming, Lighting), String> {
     if width == 0 || height == 0 {
@@ -567,8 +667,16 @@ fn compute_framing_for_points(
     let tan_y = tan_f64(half_fov_rad);
     let tan_x = tan_y * aspect;
 
-    let fill_x = ((f64::from(width) - 2.0 * margin_px) / f64::from(width)).clamp(0.40, 0.97);
-    let fill_y = ((f64::from(height) - 2.0 * margin_px) / f64::from(height)).clamp(0.40, 0.97);
+    let fill_x = if fill_x.is_finite() {
+        fill_x.clamp(0.40, 0.96)
+    } else {
+        0.92
+    };
+    let fill_y = if fill_y.is_finite() {
+        fill_y.clamp(0.40, 0.92)
+    } else {
+        0.88
+    };
 
     let mut target = [0.0f64; 3];
     let near = 1.0f32;
@@ -688,32 +796,88 @@ fn compute_framing_for_points(
     ))
 }
 
-/// Computes the world-space placement and tight perspective `view_proj` framing `visual` in Borderlands 2's
-/// authentic **left-facing** side-3/4 inventory profile (`-Y` local muzzle pointing **LEFT**, `+Z` scope/top
-/// pointing up, subtle 3/4 turn `yaw ≈ 14°`, `pitch ≈ 7°`, tightly framed with ~4 px transparent margin outside
-/// the dilated comic silhouette ink outline; matching `tools/render_weapon_previews.py:462-463, 784-785`,
-/// **UNVERIFIED**).
-pub fn compute_weapon_thumb_framing(
+/// Solves a tight perspective `view_proj` + camera-relative [`Lighting`] framing `points` at arbitrary
+/// `(cam_yaw_deg, cam_pitch_deg, zoom)` with per-axis pixel margin `margin_px` and optional `center_offset_ndc`.
+#[allow(clippy::too_many_arguments)]
+fn compute_framing_for_points(
+    placement: Affine,
+    points: &[[f64; 3]],
+    centered_min: [f32; 3],
+    centered_max: [f32; 3],
+    width: u32,
+    height: u32,
+    cam_yaw_deg: f64,
+    cam_pitch_deg: f64,
+    zoom: f64,
+    margin_px: f64,
+    center_offset_ndc: [f64; 2],
+) -> Result<(WeaponThumbFraming, Lighting), String> {
+    if width == 0 || height == 0 {
+        return Err("thumbnail dimensions must be non-zero".into());
+    }
+    let fill_x = ((f64::from(width) - 2.0 * margin_px) / f64::from(width)).clamp(0.40, 0.96);
+    let fill_y = ((f64::from(height) - 2.0 * margin_px) / f64::from(height)).clamp(0.40, 0.92);
+    compute_framing_for_points_with_fill(
+        placement,
+        points,
+        centered_min,
+        centered_max,
+        width,
+        height,
+        cam_yaw_deg,
+        cam_pitch_deg,
+        zoom,
+        fill_x,
+        fill_y,
+        center_offset_ndc,
+    )
+}
+
+/// Computes the per-family world-space placement, tight perspective `view_proj`, and camera-relative studio
+/// [`Lighting`] framing `visual` in Borderlands 2's authentic **left-facing** side-3/4 inventory profile
+/// using [`WeaponThumbPose::for_family`] (**UNVERIFIED** host calibration).
+pub fn compute_weapon_thumb_framing_with_lighting(
     visual: &WeaponVisualSlot,
     width: u32,
     height: u32,
-) -> Result<WeaponThumbFraming, String> {
+) -> Result<(WeaponThumbFraming, Lighting), String> {
+    if width == 0 || height == 0 {
+        return Err("thumbnail dimensions must be non-zero".into());
+    }
+    let pose = WeaponThumbPose::for_family(visual.family);
     let (placement, centered_pts, centered_min, centered_max) =
-        compute_centered_weapon_geometry(visual)?;
-    let (framing, _lighting) = compute_framing_for_points(
+        compute_centered_weapon_geometry_with_nose_up(visual, pose.nose_up_deg)?;
+    // Never exceed the safe pixel margin so dilated comic silhouette ink + drop shadow stay inside cell edges.
+    let safe_fill_x = ((f64::from(width) - 2.0 * WEAPON_THUMB_GEOM_MARGIN_PX) / f64::from(width))
+        .clamp(0.40, 0.96);
+    let safe_fill_y = ((f64::from(height) - 2.0 * WEAPON_THUMB_GEOM_MARGIN_PX) / f64::from(height))
+        .clamp(0.40, 0.92);
+    compute_framing_for_points_with_fill(
         placement,
         &centered_pts,
         centered_min,
         centered_max,
         width,
         height,
-        WEAPON_THUMB_CAM_YAW_DEG,
-        WEAPON_THUMB_CAM_PITCH_DEG,
+        pose.cam_yaw_deg,
+        pose.cam_pitch_deg,
         1.0,
-        WEAPON_THUMB_GEOM_MARGIN_PX,
+        pose.fill_x.min(safe_fill_x),
+        pose.fill_y.min(safe_fill_y),
         [0.0, 0.0],
-    )?;
-    Ok(framing)
+    )
+}
+
+/// Computes the world-space placement and tight perspective `view_proj` framing `visual` in Borderlands 2's
+/// authentic **left-facing** side-3/4 inventory profile using [`WeaponThumbPose::for_family`] (`-Y` local
+/// muzzle pointing **LEFT**, `+Z` scope/top pointing up, per-family 3/4 yaw/pitch/nose-up tilt and fill
+/// fractions keeping dilated comic silhouette ink inside cell bounds; **UNVERIFIED**).
+pub fn compute_weapon_thumb_framing(
+    visual: &WeaponVisualSlot,
+    width: u32,
+    height: u32,
+) -> Result<WeaponThumbFraming, String> {
+    compute_weapon_thumb_framing_with_lighting(visual, width, height).map(|(framing, _)| framing)
 }
 
 /// Per-category local alignment rotating raw `Startup.upk` gear meshes upright into studio space
@@ -1670,7 +1834,7 @@ pub struct WeaponThumbRenderer {
     gear_resolve_bind_group: wgpu::BindGroup,
     shared_pipelines: Arc<SkinnedSharedPipelines>,
     inspect_pass: Option<InspectWeaponPass>,
-    lighting: Lighting,
+    lighting: Option<Lighting>,
     base_cache: DetMap<String, NativeSkeletalMesh>,
 }
 
@@ -1826,7 +1990,7 @@ impl WeaponThumbRenderer {
             gear_resolve_bind_group,
             shared_pipelines,
             inspect_pass: None,
-            lighting: studio_weapon_lighting(),
+            lighting: None,
             base_cache: DetMap::new(),
         }
     }
@@ -1844,7 +2008,7 @@ impl WeaponThumbRenderer {
 
     /// Overrides the studio lighting used for subsequent weapon thumbnail renders.
     pub fn with_lighting(mut self, lighting: Lighting) -> Self {
-        self.lighting = lighting;
+        self.lighting = Some(lighting);
         self
     }
 
@@ -1859,14 +2023,17 @@ impl WeaponThumbRenderer {
 
     /// Renders an already-assembled [`WeaponVisualSlot`] into a fresh transparent left-facing `256x112`
     /// `Rgba8UnormSrgb` `wgpu::Texture` (2x SSAA with GPU comic silhouette ink + subtle drop shadow, reverse-Z
-    /// depth, shared `SkinnedSharedPipelines`, `1024px` mip cap, full `Master_Gun` + normal maps).
+    /// depth, shared `SkinnedSharedPipelines`, [`WEAPON_THUMB_MAX_MIP_DIM`] native GPU BC1/BC3 mip cap,
+    /// per-family [`WeaponThumbPose`] framing & studio lighting, and full `Master_Gun` + normal maps).
     pub fn render_weapon_visual(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         visual: &WeaponVisualSlot,
     ) -> Result<wgpu::Texture, String> {
-        let framing = compute_weapon_thumb_framing(visual, WEAPON_THUMB_WIDTH, WEAPON_THUMB_HEIGHT)?;
+        let (framing, pose_lighting) =
+            compute_weapon_thumb_framing_with_lighting(visual, WEAPON_THUMB_WIDTH, WEAPON_THUMB_HEIGHT)?;
+        let lighting = self.lighting.as_ref().unwrap_or(&pose_lighting);
         let skinned = SkinnedMesh::new_with_shared_pipelines_and_mip_cap(
             device,
             queue,
@@ -1905,7 +2072,7 @@ impl WeaponThumbRenderer {
             &visual.bind_palette,
             &framing.placement.to_engine(),
         )?;
-        skinned.set_view(queue, &framing.view_proj, &self.lighting);
+        skinned.set_view(queue, &framing.view_proj, lighting);
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3556,8 +3723,9 @@ impl InventoryThumbCache {
         self.misses = self.misses.saturating_add(1);
         self.renders_this_frame = self.renders_this_frame.saturating_add(1);
 
-        if slot.gestalt_def_path.is_some()
-            && !slot.gestalt_fragments.is_empty()
+        let has_3d_weapon = (slot.gestalt_def_path.is_some() && !slot.gestalt_fragments.is_empty())
+            || !slot.nongestalt_meshes.is_empty();
+        if has_3d_weapon
             && let Ok(tex) = render_3d(slot)
         {
             return Some(self.insert_texture_inner(
@@ -4502,16 +4670,36 @@ pub struct ThumbPackageContext {
 }
 
 impl ThumbPackageContext {
-    /// Opens the cooked package store and empty scene/material library for 3D inventory thumbnails.
+    /// Opens the package store and empty scene/material library for 3D inventory thumbnails.
+    ///
+    /// When installed DLC content folders (`ow_core::install::dlc_content_roots`) exist alongside `cooked`,
+    /// `DefStore` opens on the install content root so both base `WillowGame/CookedPCConsole` AND DLC weapon
+    /// packages (`DLC/*/{Compat,Lic}/Content`) resolve seamlessly, while `SceneAssets` stays anchored at `cooked`
+    /// so `TfcStore` discovers base + `dlc_tfc_roots` and `MaterialLibrary` loads `DLC/Mancana` `RemasterTextureIndex`.
     pub fn open(cooked: &Path) -> Result<Self, String> {
+        let cooked_dir = ow_core::install::cooked_folder(cooked)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| cooked.to_path_buf());
+        let has_dlc = !ow_core::install::dlc_content_roots(&cooked_dir).is_empty();
+        let store_root = if has_dlc {
+            cooked_dir
+                .parent()
+                .and_then(Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| cooked_dir.clone())
+        } else {
+            cooked_dir.clone()
+        };
         let defs = DefStore::open(
-            cooked.to_path_buf(),
+            store_root,
             IdentityPolicy::FirstInScanOrder,
             ParityMode::Off,
         )
         .map_err(|e| format!("opening cooked packages for inventory thumbnails: {e}"))?;
         let space = ObjectSpace::new();
-        let scene = Scene::empty("InventoryThumbs", SceneAssets::new(cooked.to_path_buf()));
+        let scene = Scene::empty("InventoryThumbs", SceneAssets::new(cooked_dir));
         let mut library = MaterialLibrary::default();
         library.set_max_decode_mip_dim(Some(WEAPON_THUMB_MAX_MIP_DIM));
         Ok(Self {
@@ -5530,12 +5718,19 @@ mod tests {
                 "{fam:?} Y NDC out of margin: {:?}",
                 (framing.ndc_min[1], framing.ndc_max[1])
             );
-            // Tight fill: at least one axis fills >= 86% of the frame.
+            // Tight per-family fill matching `WeaponThumbPose::for_family(fam)`.
+            let pose = WeaponThumbPose::for_family(fam);
             let span_x = framing.ndc_max[0] - framing.ndc_min[0];
             let span_y = framing.ndc_max[1] - framing.ndc_min[1];
+            let min_expected_span = (2.0 * pose.fill_x.min(pose.fill_y) * 0.90) as f32;
             assert!(
-                span_x.max(span_y) >= 1.72,
-                "{fam:?} under-filled frame: span=({span_x}, {span_y})"
+                span_x.max(span_y) >= min_expected_span,
+                "{fam:?} under-filled frame: span=({span_x}, {span_y}), min_expected={min_expected_span}"
+            );
+            assert!(
+                span_y <= (2.0 * pose.fill_y + 0.04) as f32,
+                "{fam:?} exceeded calibrated vertical fill {}: span_y={span_y}",
+                pose.fill_y
             );
             // BL2 orientation: muzzle (-Y local) projects to LEFT (-X NDC) of stock (+Y local),
             // and scope (+Z local) projects ABOVE (+Y NDC) grip (-Z local).
@@ -5720,7 +5915,9 @@ mod tests {
             }))
             .ok()
         })?;
+        let required_features = adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC;
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features,
             required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
             ..Default::default()
         }))
@@ -6948,13 +7145,369 @@ mod tests {
     #[test]
     fn texture_mip_caps_preserve_hires_thumbnails_and_full_native_inspect() {
         assert!(
-            WEAPON_THUMB_MAX_MIP_DIM >= 1024,
-            "3D weapon/gear thumbnail mip cap ({WEAPON_THUMB_MAX_MIP_DIM}) must be >= 1024 for crisp Gestalt atlases"
+            WEAPON_THUMB_MAX_MIP_DIM >= 2048,
+            "3D weapon/gear thumbnail mip cap ({WEAPON_THUMB_MAX_MIP_DIM}) must be >= 2048 for UHD BC1/BC3 Gestalt atlases"
         );
         assert!(
-            WEAPON_INSPECT_MAX_MIP_DIM >= 4096,
-            "3D Inspect mip cap ({WEAPON_INSPECT_MAX_MIP_DIM}) must be >= 4096 for full native 4096x4096 weapon atlases"
+            WEAPON_INSPECT_MAX_MIP_DIM >= 8192,
+            "3D Inspect mip cap ({WEAPON_INSPECT_MAX_MIP_DIM}) must be >= 8192 for full 8192x4096 Mancana Remaster atlases"
         );
         assert!(WEAPON_INSPECT_MAX_MIP_DIM >= WEAPON_THUMB_MAX_MIP_DIM);
+    }
+
+    #[test]
+    fn weapon_thumb_poses_are_tailored_finite_and_safe_for_all_six_families() {
+        let families = [
+            WeaponFamily::Pistol,
+            WeaponFamily::Smg,
+            WeaponFamily::AssaultRifle,
+            WeaponFamily::Shotgun,
+            WeaponFamily::SniperRifle,
+            WeaponFamily::Launcher,
+        ];
+        let mut poses = Vec::new();
+        for fam in families {
+            let p = WeaponThumbPose::for_family(fam);
+            assert!(p.cam_yaw_deg.is_finite() && (95.0..=115.0).contains(&p.cam_yaw_deg));
+            assert!(p.cam_pitch_deg.is_finite() && (-14.0..=-2.0).contains(&p.cam_pitch_deg));
+            assert!(p.nose_up_deg.is_finite() && (-2.0..=8.0).contains(&p.nose_up_deg));
+            assert!(p.fill_x.is_finite() && (0.75..=0.96).contains(&p.fill_x));
+            assert!(p.fill_y.is_finite() && (0.70..=0.92).contains(&p.fill_y));
+
+            let light = p.studio_lighting();
+            assert!(light.sun_direction.iter().all(|c| c.is_finite()));
+            assert!(light.sun[0] > light.sun[2], "{fam:?} studio key must stay warm");
+            assert!(light.sky_upper[2] > light.sky_upper[0], "{fam:?} studio sky rim must stay cool");
+            poses.push(p);
+        }
+
+        // Pistols stay vertically compact relative to rifles/shotguns; Snipers stay widest & level.
+        let pistol = WeaponThumbPose::for_family(WeaponFamily::Pistol);
+        let smg = WeaponThumbPose::for_family(WeaponFamily::Smg);
+        let ar = WeaponThumbPose::for_family(WeaponFamily::AssaultRifle);
+        let sniper = WeaponThumbPose::for_family(WeaponFamily::SniperRifle);
+        let launcher = WeaponThumbPose::for_family(WeaponFamily::Launcher);
+        assert!(pistol.fill_y < smg.fill_y && smg.fill_y < ar.fill_y);
+        assert!(pistol.nose_up_deg > smg.nose_up_deg && sniper.nose_up_deg.abs() < 1e-6);
+        assert!(sniper.fill_x > ar.fill_x && sniper.cam_yaw_deg < pistol.cam_yaw_deg);
+        assert!(launcher.cam_pitch_deg < ar.cam_pitch_deg);
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 Base + DLC + Mancana packages and GPU"]
+    fn real_install_w2_uhd_bc_and_1to1_thumbs_visual_proof() {
+        use std::time::Instant;
+
+        use ow_assets::texture::GpuTexture;
+
+        use crate::loadout::{WeaponRegistryScope, list_weapon_balances, roll_weapon_balance};
+
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let install = crate::find_install(&root)
+            .unwrap_or_else(|e| panic!("BL2 install not found at {}: {e}", root.display()));
+        let (device, queue, errors) = headless_gpu().expect("headless GPU adapter required");
+        let bc_enabled = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let uhd_upks = ow_core::install::uhd_remaster_startup_upks(&install.cooked);
+        let dlc_tfcs = ow_core::install::dlc_tfc_roots(&install.cooked);
+        eprintln!(
+            "[W2 PROOF] adapter_bc={bc_enabled} max_tex_2d={} uhd_upks={} dlc_tfc_roots={}",
+            device.limits().max_texture_dimension_2d,
+            uhd_upks.len(),
+            dlc_tfcs.len(),
+        );
+
+        // Roll 1 base weapon from each of the 6 families via the fast Startup.upk path,
+        // plus 1 installed DLC weapon via BaseAndDlc if DLC packages are present.
+        let t_cat = Instant::now();
+        let base_catalog = list_weapon_balances(&install.cooked, WeaponRegistryScope::BaseStartupOnly)
+            .expect("list Base Startup weapon balances");
+        eprintln!(
+            "[W2 PROOF] base_catalog={} balances discovered in {} ms",
+            base_catalog.len(),
+            ow_core::fmt::fmt_f(t_cat.elapsed().as_secs_f64() * 1000.0, 1)
+        );
+        assert!(!base_catalog.is_empty(), "expected non-empty base weapon balance catalog");
+
+        let families = [
+            WeaponFamily::Pistol,
+            WeaponFamily::Smg,
+            WeaponFamily::AssaultRifle,
+            WeaponFamily::Shotgun,
+            WeaponFamily::SniperRifle,
+            WeaponFamily::Launcher,
+        ];
+
+        let mut selected: Vec<(String, LoadoutSlot)> = Vec::new();
+        for (idx, fam) in families.iter().enumerate() {
+            let entry = base_catalog
+                .iter()
+                .find(|e| e.family == *fam)
+                .unwrap_or_else(|| panic!("no base balance found for {fam:?}"));
+            let slot = roll_weapon_balance(
+                &install.cooked,
+                WeaponRegistryScope::BaseStartupOnly,
+                &entry.balance_path,
+                50,
+                DEFAULT_LOADOUT_SEED + idx as u64 * 17,
+            )
+            .unwrap_or_else(|e| panic!("roll {} failed: {e}", entry.balance_path));
+            selected.push((fam.label().to_string(), slot));
+        }
+
+        if !ow_core::install::dlc_content_roots(&install.cooked).is_empty() {
+            let t_dlc = Instant::now();
+            if let Ok(full_catalog) =
+                list_weapon_balances(&install.cooked, WeaponRegistryScope::BaseAndDlc)
+                && let Some(dlc_entry) = full_catalog.iter().find(|e| {
+                    let p = e.source_package.to_string_lossy().to_ascii_lowercase();
+                    p.contains("\\dlc\\") || p.contains("/dlc/")
+                })
+                && let Ok(dlc_slot) = roll_weapon_balance(
+                    &install.cooked,
+                    WeaponRegistryScope::BaseAndDlc,
+                    &dlc_entry.balance_path,
+                    50,
+                    DEFAULT_LOADOUT_SEED + 777,
+                )
+            {
+                eprintln!(
+                    "[W2 PROOF] selected DLC weapon ({} ms): {} ({:?}) from {}",
+                    ow_core::fmt::fmt_f(t_dlc.elapsed().as_secs_f64() * 1000.0, 1),
+                    dlc_slot.formatted_title(),
+                    dlc_slot.weapon_type,
+                    dlc_entry.source_package.display()
+                );
+                selected.push((format!("DLC_{}", dlc_slot.weapon_type.label()), dlc_slot));
+            }
+        }
+
+        let t_ctx = Instant::now();
+        let mut ctx = ThumbPackageContext::open(&install.cooked).expect("ThumbPackageContext::open");
+        let mut renderer = WeaponThumbRenderer::new(&device);
+        eprintln!(
+            "[W2 PROOF] ThumbPackageContext + WeaponThumbRenderer ready in {} ms",
+            ow_core::fmt::fmt_f(t_ctx.elapsed().as_secs_f64() * 1000.0, 1)
+        );
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap();
+        let out_dir = repo_root.join("local").join("w2_visual_proof");
+        std::fs::create_dir_all(&out_dir).expect("create local/w2_visual_proof");
+
+        let tex_info = |g: Option<&GpuTexture>| -> String {
+            match g {
+                Some(GpuTexture::Compressed(c)) => {
+                    let (w, h) = c.mips.first().map(|m| (m.width, m.height)).unwrap_or((0, 0));
+                    format!("{:?}({w}x{h},mips={})", c.format, c.mips.len())
+                }
+                Some(GpuTexture::Rgba(a)) => {
+                    let (w, h) = a.mips.first().map(|m| (m.width, m.height)).unwrap_or((0, 0));
+                    format!("Rgba({w}x{h},mips={})", a.mips.len())
+                }
+                _ => "None".to_string(),
+            }
+        };
+
+        let mut thumbs: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut inspect_target: Option<LoadoutSlot> = None;
+        let mut compressed_count = 0usize;
+
+        for (i, (tag, slot)) in selected.iter().enumerate() {
+            let t0 = Instant::now();
+            let prev_cap = ctx
+                .library
+                .set_max_decode_mip_dim(Some(WEAPON_THUMB_MAX_MIP_DIM));
+            let (visual, report) = assemble_weapon_slot_visual(
+                i,
+                slot,
+                &mut ctx.defs,
+                &mut ctx.space,
+                &ctx.scene,
+                &mut ctx.library,
+                &mut renderer.base_cache,
+            )
+            .unwrap_or_else(|e| panic!("assemble {tag} ({}) failed: {e}", slot.formatted_title()));
+            ctx.library.set_max_decode_mip_dim(prev_cap);
+
+            let mat0 = visual.materials.first();
+            if mat0.is_some_and(|m| matches!(m.gpu_diffuse, Some(GpuTexture::Compressed(_)))) {
+                compressed_count += 1;
+            }
+            let tex = renderer
+                .render_weapon_visual(&device, &queue, &visual)
+                .unwrap_or_else(|e| panic!("render thumb {tag} failed: {e}"));
+            let rgba = readback_rgba_texture(
+                &device,
+                &queue,
+                &tex,
+                WEAPON_THUMB_WIDTH,
+                WEAPON_THUMB_HEIGHT,
+            );
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let opaque = rgba.chunks_exact(4).filter(|p| p[3] >= 200).count();
+            let total = (WEAPON_THUMB_WIDTH * WEAPON_THUMB_HEIGHT) as usize;
+            let fill_pct = (opaque as f64 / total as f64) * 100.0;
+            let pose = WeaponThumbPose::for_family(slot.weapon_type);
+            eprintln!(
+                "  [THUMB {:02}] {:<18} '{}' | verts={} tris={} | pose=(yaw={},pitch={},nose={}) | diff={} nrm={} msk={} | opaque={opaque} ({}%) | {} ms",
+                i,
+                tag,
+                slot.formatted_title(),
+                report.vertices,
+                report.triangles,
+                pose.cam_yaw_deg,
+                pose.cam_pitch_deg,
+                pose.nose_up_deg,
+                tex_info(mat0.and_then(|m| m.gpu_diffuse.as_ref())),
+                tex_info(mat0.and_then(|m| m.gpu_normal.as_ref())),
+                tex_info(mat0.and_then(|m| m.gpu_masks.as_ref())),
+                ow_core::fmt::fmt_f(fill_pct, 1),
+                ow_core::fmt::fmt_f(ms, 1),
+            );
+            assert!(
+                opaque > 1200,
+                "{tag} rendered nearly empty silhouette ({opaque} opaque px)"
+            );
+
+            let slug = tag.to_ascii_lowercase().replace(' ', "_");
+            let single_png = out_dir.join(format!("w2_thumb_{i:02}_{slug}.png"));
+            std::fs::write(
+                &single_png,
+                ow_assets::png::encode(WEAPON_THUMB_WIDTH, WEAPON_THUMB_HEIGHT, &rgba)
+                    .expect("encode thumb png"),
+            )
+            .expect("write thumb png");
+            thumbs.push((tag.clone(), rgba));
+            if inspect_target.is_none() && slot.weapon_type == WeaponFamily::AssaultRifle {
+                inspect_target = Some(slot.clone());
+            }
+        }
+
+        // Compose combined contact sheet PNG (2 columns, dark BL2 ECHO cell panels with subtle border).
+        let cols = 2u32;
+        let rows = (thumbs.len() as u32).div_ceil(cols);
+        let pad = 16u32;
+        let cell_w = WEAPON_THUMB_WIDTH + 24;
+        let cell_h = WEAPON_THUMB_HEIGHT + 24;
+        let sheet_w = cols * cell_w + (cols + 1) * pad;
+        let sheet_h = rows * cell_h + (rows + 1) * pad;
+        let mut sheet = vec![0u8; (sheet_w * sheet_h * 4) as usize];
+        for px in sheet.chunks_exact_mut(4) {
+            px.copy_from_slice(&[14, 22, 34, 255]);
+        }
+        for (idx, (_tag, rgba)) in thumbs.iter().enumerate() {
+            let c = (idx as u32) % cols;
+            let r = (idx as u32) / cols;
+            let cx0 = pad + c * (cell_w + pad);
+            let cy0 = pad + r * (cell_h + pad);
+            // Draw dark steel BL2 cell box + 1px cyan border.
+            for y in 0..cell_h {
+                for x in 0..cell_w {
+                    let is_border = x == 0 || y == 0 || x + 1 == cell_w || y + 1 == cell_h;
+                    let off = (((cy0 + y) * sheet_w + (cx0 + x)) * 4) as usize;
+                    if is_border {
+                        sheet[off..off + 4].copy_from_slice(&[54, 108, 152, 255]);
+                    } else {
+                        sheet[off..off + 4].copy_from_slice(&[24, 38, 56, 255]);
+                    }
+                }
+            }
+            // Alpha-blend thumbnail centered inside the cell.
+            let tx0 = cx0 + 12;
+            let ty0 = cy0 + 12;
+            for y in 0..WEAPON_THUMB_HEIGHT {
+                for x in 0..WEAPON_THUMB_WIDTH {
+                    let src_off = ((y * WEAPON_THUMB_WIDTH + x) * 4) as usize;
+                    let a = f32::from(rgba[src_off + 3]) / 255.0;
+                    if a <= 0.001 {
+                        continue;
+                    }
+                    let dst_off = (((ty0 + y) * sheet_w + (tx0 + x)) * 4) as usize;
+                    for ch in 0..3 {
+                        let s = f32::from(rgba[src_off + ch]);
+                        let d = f32::from(sheet[dst_off + ch]);
+                        sheet[dst_off + ch] = (s * a + d * (1.0 - a)).clamp(0.0, 255.0) as u8;
+                    }
+                    sheet[dst_off + 3] = 255;
+                }
+            }
+        }
+        let sheet_path = out_dir.join("w2_weapon_thumbs_contact_sheet.png");
+        std::fs::write(
+            &sheet_path,
+            ow_assets::png::encode(sheet_w, sheet_h, &sheet).expect("encode contact sheet"),
+        )
+        .expect("write contact sheet");
+        eprintln!("[W2 PROOF] wrote contact sheet: {}", sheet_path.display());
+
+        // Render 1 full-resolution UHD (up to 8192) 1280x720 Inspect PNG!
+        let inspect_slot = inspect_target.unwrap_or_else(|| selected[0].1.clone());
+        let t_insp = Instant::now();
+        let prev_cap = ctx
+            .library
+            .set_max_decode_mip_dim(Some(WEAPON_INSPECT_MAX_MIP_DIM));
+        let (insp_visual, _insp_rep) = assemble_weapon_slot_visual(
+            0,
+            &inspect_slot,
+            &mut ctx.defs,
+            &mut ctx.space,
+            &ctx.scene,
+            &mut ctx.library,
+            &mut renderer.base_cache,
+        )
+        .expect("assemble UHD inspect weapon");
+        ctx.library.set_max_decode_mip_dim(prev_cap);
+        let insp_mat0 = insp_visual.materials.first();
+        eprintln!(
+            "[W2 PROOF] UHD Inspect '{}' textures (cap={WEAPON_INSPECT_MAX_MIP_DIM}): diff={} nrm={} msk={} pat={}",
+            inspect_slot.formatted_title(),
+            tex_info(insp_mat0.and_then(|m| m.gpu_diffuse.as_ref())),
+            tex_info(insp_mat0.and_then(|m| m.gpu_normal.as_ref())),
+            tex_info(insp_mat0.and_then(|m| m.gpu_masks.as_ref())),
+            tex_info(insp_mat0.and_then(|m| m.gpu_pattern.as_ref())),
+        );
+        let (insp_w, insp_h) = (1280u32, 720u32);
+        let (insp_tex, _framing) = renderer
+            .render_inspect_weapon_visual(
+                &device,
+                &queue,
+                THUMB_TEXTURE_FORMAT,
+                9001,
+                ThumbKey::for_weapon(9001, &inspect_slot),
+                &insp_visual,
+                (insp_w, insp_h),
+                InspectViewParams::default(),
+            )
+            .expect("render UHD inspect weapon");
+        let insp_rgba = readback_rgba_texture(&device, &queue, &insp_tex, insp_w, insp_h);
+        let insp_path = out_dir.join("w2_uhd_inspect_1280x720.png");
+        std::fs::write(
+            &insp_path,
+            ow_assets::png::encode(insp_w, insp_h, &insp_rgba).expect("encode inspect png"),
+        )
+        .expect("write inspect png");
+        eprintln!(
+            "[W2 PROOF] wrote UHD inspect ({} ms): {} | native_bc_weapons={compressed_count}/{}",
+            ow_core::fmt::fmt_f(t_insp.elapsed().as_secs_f64() * 1000.0, 1),
+            insp_path.display(),
+            selected.len()
+        );
+
+        let errs = errors.lock().unwrap();
+        assert!(errs.is_empty(), "wgpu errors during W2 visual proof: {errs:?}");
+        assert!(
+            compressed_count > 0,
+            "expected native BC1/BC3 compressed weapon textures"
+        );
     }
 }
