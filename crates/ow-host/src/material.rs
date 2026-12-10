@@ -105,7 +105,9 @@ fn strip_package_prefix(path: &str) -> &str {
 pub fn strip_remaster_prefix(path: &str) -> Option<&str> {
     const PREFIX: &str = "Remaster_";
     let short = strip_package_prefix(path);
-    if short.len() > PREFIX.len() && short[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+    if short.len() > PREFIX.len()
+        && short.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes())
+    {
         Some(&short[PREFIX.len()..])
     } else {
         None
@@ -1127,7 +1129,8 @@ impl DecodedGpuTextureCache {
         path: &str,
         max_mip_dim: Option<u32>,
     ) -> Option<ow_assets::texture::GpuTexture> {
-        let key = (scope, path.to_string(), max_mip_dim);
+        let norm_cap = max_mip_dim.filter(|&c| c > 0);
+        let key = (scope, path.to_string(), norm_cap);
         if self.entries.contains_key(&key) {
             let now = self.next_tick();
             if let Some(entry) = self.entries.get_mut(&key) {
@@ -1135,7 +1138,7 @@ impl DecodedGpuTextureCache {
                 return Some(entry.0.clone());
             }
         }
-        if let Some(cap) = max_mip_dim.filter(|&c| c > 0) {
+        if let Some(cap) = norm_cap {
             let full_key = (scope, path.to_string(), None);
             if self.entries.contains_key(&full_key) {
                 let now = self.next_tick();
@@ -1155,7 +1158,8 @@ impl DecodedGpuTextureCache {
         max_mip_dim: Option<u32>,
         asset: ow_assets::texture::GpuTexture,
     ) {
-        let key = (scope, path, max_mip_dim);
+        let norm_cap = max_mip_dim.filter(|&c| c > 0);
+        let key = (scope, path, norm_cap);
         if !self.entries.contains_key(&key) && self.entries.len() >= self.capacity {
             let oldest = self
                 .entries
@@ -4650,6 +4654,9 @@ mod decoded_cache_tests {
         );
         assert_eq!(strip_remaster_prefix("Char_Siren.Textures.SirenBody_Dif"), None);
         assert_eq!(strip_remaster_prefix("Remaster_"), None);
+        // Multi-byte UTF-8 where byte index 9 falls inside a code point must never panic.
+        assert_eq!(strip_remaster_prefix("ééééé"), None);
+        assert_eq!(strip_remaster_prefix("Remaster_éé"), Some("éé"));
     }
 
     #[test]
@@ -4764,5 +4771,53 @@ mod decoded_cache_tests {
         let fallback = cap_compressed_mips(bc3, 4);
         let fb_dims: Vec<(u32, u32)> = fallback.mips.iter().map(|m| (m.width, m.height)).collect();
         assert_eq!(fb_dims, vec![(8, 4)]);
+    }
+
+    #[test]
+    fn decoded_gpu_texture_cache_enforces_scope_cap_zero_normalization_and_lru() {
+        let mut cache = DecodedGpuTextureCache {
+            capacity: 2,
+            ..Default::default()
+        };
+        let tex_a = ow_assets::texture::GpuTexture::Compressed(synthetic_compressed_asset(
+            "TexA",
+            "PF_DXT1",
+            8,
+            &[(32, 32), (16, 16), (8, 8), (4, 4)],
+        ));
+        let tex_b = ow_assets::texture::GpuTexture::Compressed(synthetic_compressed_asset(
+            "TexB",
+            "PF_DXT1",
+            8,
+            &[(16, 16), (8, 8), (4, 4)],
+        ));
+        let tex_c = ow_assets::texture::GpuTexture::Compressed(synthetic_compressed_asset(
+            "TexC",
+            "PF_DXT1",
+            8,
+            &[(8, 8), (4, 4)],
+        ));
+
+        // Some(0) normalizes to None (uncapped); capped queries safely slice full-res cached entries.
+        cache.insert_scoped(1, "Tex.A".into(), Some(0), tex_a);
+        assert!(cache.get_scoped(1, "Tex.A", None).is_some());
+        assert!(cache.get_scoped(2, "Tex.A", None).is_none(), "different scope must miss");
+        match cache.get_scoped(1, "Tex.A", Some(16)).unwrap() {
+            ow_assets::texture::GpuTexture::Compressed(c) => assert_eq!(c.mips[0].width, 16),
+            other => panic!("expected Compressed sliced entry, got {other:?}"),
+        }
+
+        // Capped entry must NOT satisfy an uncapped None query.
+        cache.insert_scoped(1, "Tex.B".into(), Some(8), tex_b);
+        assert!(cache.get_scoped(1, "Tex.B", None).is_none());
+        assert!(cache.get_scoped(1, "Tex.B", Some(8)).is_some());
+
+        // Touch Tex.A so Tex.B is LRU, then insert Tex.C -> Tex.B is evicted.
+        assert!(cache.get_scoped(1, "Tex.A", None).is_some());
+        cache.insert_scoped(1, "Tex.C".into(), Some(8), tex_c);
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.get_scoped(1, "Tex.B", Some(8)).is_none());
+        assert!(cache.get_scoped(1, "Tex.A", None).is_some());
+        assert!(cache.get_scoped(1, "Tex.C", Some(8)).is_some());
     }
 }

@@ -88,10 +88,10 @@ impl TfcStore {
         };
 
         for dir in fallbacks {
-            if let Ok(Some(path)) = ow_core::install::resolve_child(dir, filename)
-                && let Ok(file) = std::fs::File::open(path)
-            {
-                return Ok(file);
+            match ow_core::install::resolve_child(dir, filename) {
+                Ok(Some(path)) => return std::fs::File::open(path).map_err(|_| AssetError::TfcOpen),
+                Ok(None) => {}
+                Err(_) => return Err(AssetError::TfcOpen),
             }
         }
         Err(AssetError::TfcOpen)
@@ -179,9 +179,10 @@ mod tests {
         std::fs::create_dir_all(&mancana_tex).unwrap();
         std::fs::create_dir_all(&mancana_patch).unwrap();
 
-        // Shared cache present in both primary cooked and DLC: primary MUST win.
+        // Shared cache present in both primary cooked (4 bytes) and DLC (8 bytes): primary MUST win and an
+        // out-of-range offset on the primary file must return TfcRange rather than falling through to DLC.
         std::fs::write(cooked.join("Shared.tfc"), [10u8, 11, 12, 13]).unwrap();
-        std::fs::write(mancana_tex.join("Shared.tfc"), [90u8, 91, 92, 93]).unwrap();
+        std::fs::write(mancana_tex.join("Shared.tfc"), [90u8, 91, 92, 93, 94, 95, 96, 97]).unwrap();
 
         // UHD Mancana caches present only under DLC/Mancana.
         std::fs::write(mancana_tex.join("Textures0_mancana.tfc"), [1u8, 2, 3, 4, 5, 6]).unwrap();
@@ -189,6 +190,7 @@ mod tests {
 
         let store = TfcStore::new(&cooked);
         assert_eq!(store.read("Shared", 0, 4), Ok(vec![10, 11, 12, 13]));
+        assert_eq!(store.read("Shared", 4, 4), Err(AssetError::TfcRange));
         assert_eq!(store.read("Textures0_mancana", 2, 3), Ok(vec![3, 4, 5]));
         assert_eq!(store.read("Startup_Patch0_mancana", 1, 2), Ok(vec![43, 44]));
 

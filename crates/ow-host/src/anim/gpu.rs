@@ -1580,7 +1580,13 @@ pub fn upload_gpu_texture(
             {
                 return Some(view);
             }
-            let rgba = compressed.clone().to_rgba().ok()?;
+            let device_max = device.limits().max_texture_dimension_2d;
+            let max_dim = match max_mip_dim {
+                Some(cap) if cap > 0 => device_max.min(cap),
+                _ => device_max,
+            };
+            let capped = crate::material::cap_compressed_mips(compressed.clone(), max_dim);
+            let rgba = capped.to_rgba().ok()?;
             upload_texture_asset(device, queue, label, &rgba, srgb, max_mip_dim)
         }
         other => {
