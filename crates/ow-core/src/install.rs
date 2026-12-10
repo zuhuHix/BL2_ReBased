@@ -139,6 +139,134 @@ pub fn localization_roots(cooked: &Path) -> Result<Vec<PathBuf>, PathCaseError> 
     ["Engine", "Gearbox", "WillowGame"].iter().map(|n| resolve_or_join(game, &format!("{n}/Localization"))).collect()
 }
 
+/// The content root two levels above `cooked` (`<root>` for Windows `<root>/WillowGame/CookedPCConsole`,
+/// `<root>/steamassets` for Aspyr's Linux build), or `None` when `cooked` has no such ancestor.
+fn content_root_from_cooked(cooked: &Path) -> Option<PathBuf> {
+    let parent = cooked.parent()?.parent()?;
+    if parent.as_os_str().is_empty() {
+        Some(PathBuf::from("."))
+    } else {
+        Some(parent.to_path_buf())
+    }
+}
+
+/// Sort key for deterministic cross-platform path ordering (ASCII-case-folded primary key, exact tie-breaker).
+fn path_sort_key(path: &Path) -> (String, String) {
+    let exact = path.to_string_lossy().into_owned();
+    (exact.to_ascii_lowercase(), exact)
+}
+
+/// Immediate subdirectories of `<content_root>/DLC` (resolved ignoring ASCII case), in deterministic sorted order.
+/// Returns an empty `Vec` when `cooked` has no content root or `DLC/` is absent or unreadable.
+fn dlc_subdirs(cooked: &Path) -> Vec<PathBuf> {
+    let Some(root) = content_root_from_cooked(cooked) else {
+        return Vec::new();
+    };
+    let Ok(Some(dlc_dir)) = resolve_child(&root, "DLC") else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dlc_dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort_by_key(|p| path_sort_key(p));
+    dirs
+}
+
+/// Case-insensitive discovery of optional DLC content folders under `<content_root>/DLC/*/{Compat,Lic}/Content`
+/// (plus `Content/Patch` and `Content/Remaster` subfolders when present), in deterministic sorted order.
+///
+/// Returns an empty `Vec` when `DLC/` is absent — never errors on missing optional DLCs.
+pub fn dlc_content_roots(cooked: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for dlc in dlc_subdirs(cooked) {
+        for branch in ["Compat", "Lic"] {
+            let Ok(Some(branch_dir)) = resolve_child(&dlc, branch) else {
+                continue;
+            };
+            if !branch_dir.is_dir() {
+                continue;
+            }
+            let Ok(Some(content_dir)) = resolve_child(&branch_dir, "Content") else {
+                continue;
+            };
+            if !content_dir.is_dir() {
+                continue;
+            }
+            roots.push(content_dir.clone());
+            for sub in ["Patch", "Remaster"] {
+                if let Ok(Some(sub_dir)) = resolve_child(&content_dir, sub)
+                    && sub_dir.is_dir()
+                {
+                    roots.push(sub_dir);
+                }
+            }
+        }
+    }
+    roots.sort_by_key(|p| path_sort_key(p));
+    roots.dedup();
+    roots
+}
+
+/// Case-insensitive discovery of optional DLC texture-cache folders under `<content_root>/DLC/*/{Compat,Lic}/Textures`
+/// (plus `Compat/Content/Patch` where `Startup_Patch0_mancana.tfc` lives), in deterministic sorted order.
+///
+/// Returns an empty `Vec` when `DLC/` is absent — never errors on missing optional DLCs.
+pub fn dlc_tfc_roots(cooked: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for dlc in dlc_subdirs(cooked) {
+        for branch in ["Compat", "Lic"] {
+            let Ok(Some(branch_dir)) = resolve_child(&dlc, branch) else {
+                continue;
+            };
+            if !branch_dir.is_dir() {
+                continue;
+            }
+            if let Ok(Some(tex_dir)) = resolve_child(&branch_dir, "Textures")
+                && tex_dir.is_dir()
+            {
+                roots.push(tex_dir);
+            }
+            if branch == "Compat"
+                && let Ok(Some(patch_dir)) = resolve(&branch_dir, "Content/Patch")
+                && patch_dir.is_dir()
+            {
+                roots.push(patch_dir);
+            }
+        }
+    }
+    roots.sort_by_key(|p| path_sort_key(p));
+    roots.dedup();
+    roots
+}
+
+/// Locates the Ultra HD Texture Pack (`DLC/Mancana`) remaster startup `.upk` packages relative to `cooked`,
+/// returning `Mancana_StartupRemaster_Patch0.upk` first (when present, so patch overrides base) followed by
+/// `Mancana_StartupRemaster.upk` (when present).
+///
+/// Returns an empty `Vec` when the optional Ultra HD Texture Pack is not installed.
+pub fn uhd_remaster_startup_upks(cooked: &Path) -> Vec<PathBuf> {
+    let Some(root) = content_root_from_cooked(cooked) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for rel in [
+        "DLC/Mancana/Compat/Content/Patch/Mancana_StartupRemaster_Patch0.upk",
+        "DLC/Mancana/Lic/Content/Remaster/Mancana_StartupRemaster.upk",
+    ] {
+        if let Ok(Some(path)) = resolve(&root, rel)
+            && path.is_file()
+        {
+            out.push(path);
+        }
+    }
+    out
+}
+
 /// The one of `paths` that ends with `rel` (review r2 of #675): exact trailing components first; when none matches
 /// exactly, the one that matches ignoring ASCII case ([`ends_with`]). `Ok(None)` when none matches; two or more at
 /// the deciding step is [`PathCaseError::Ambiguous`].
@@ -293,5 +421,95 @@ mod tests {
         assert!(!ends_with(p, "WillowGame/CookedPCConsole/Other.upk"));
         assert!(!ends_with(Path::new("startup.upk"), "CookedPCConsole/Startup.upk"));
         assert!(ends_with(Path::new("/a/WillowGame/CookedPCConsole/Startup.upk"), "WillowGame/CookedPCConsole/Startup.upk"));
+    }
+
+    #[test]
+    fn dlc_discovery_returns_empty_when_dlc_folder_is_absent() {
+        let t = Tree::new("dlc-missing", &["WillowGame/CookedPCConsole/Startup.upk"]);
+        let cooked = cooked_folder(&t.0).unwrap().unwrap();
+        assert!(dlc_content_roots(&cooked).is_empty());
+        assert!(dlc_tfc_roots(&cooked).is_empty());
+        assert!(uhd_remaster_startup_upks(&cooked).is_empty());
+    }
+
+    #[test]
+    fn dlc_discovery_finds_windows_mixed_case_roots_in_deterministic_sorted_order() {
+        let t = Tree::new(
+            "dlc-win",
+            &[
+                "WillowGame/CookedPCConsole/Startup.upk",
+                "DLC/Orchid/Lic/Content/Orchid_Startup.upk",
+                "DLC/Orchid/Lic/Textures/Textures_orchid.tfc",
+                "DLC/Aster/Compat/Content/Aster_Compat.upk",
+                "DLC/Aster/Compat/Textures/CharTextures_aster.tfc",
+                "DLC/Mancana/Compat/Content/Patch/Mancana_StartupRemaster_Patch0.upk",
+                "DLC/Mancana/Compat/Content/Patch/Startup_Patch0_mancana.tfc",
+                "DLC/Mancana/Lic/Content/Remaster/Mancana_StartupRemaster.upk",
+                "DLC/Mancana/Lic/Textures/Textures0_mancana.tfc",
+            ],
+        );
+        let sensitive = case_sensitive(&t.0);
+        let cooked = cooked_folder(&t.0).unwrap().unwrap();
+
+        let content = dlc_content_roots(&cooked);
+        let expected_content = [
+            "DLC/Aster/Compat/Content",
+            "DLC/Mancana/Compat/Content",
+            "DLC/Mancana/Compat/Content/Patch",
+            "DLC/Mancana/Lic/Content",
+            "DLC/Mancana/Lic/Content/Remaster",
+            "DLC/Orchid/Lic/Content",
+        ];
+        assert_eq!(content.len(), expected_content.len(), "{content:?}");
+        for (got, want) in content.iter().zip(expected_content) {
+            names(got, want, sensitive);
+        }
+
+        let tfcs = dlc_tfc_roots(&cooked);
+        let expected_tfcs = [
+            "DLC/Aster/Compat/Textures",
+            "DLC/Mancana/Compat/Content/Patch",
+            "DLC/Mancana/Lic/Textures",
+            "DLC/Orchid/Lic/Textures",
+        ];
+        assert_eq!(tfcs.len(), expected_tfcs.len(), "{tfcs:?}");
+        for (got, want) in tfcs.iter().zip(expected_tfcs) {
+            names(got, want, sensitive);
+        }
+
+        let upks = uhd_remaster_startup_upks(&cooked);
+        assert_eq!(upks.len(), 2, "{upks:?}");
+        // Patch MUST precede base so patch overrides base.
+        names(&upks[0], "DLC/Mancana/Compat/Content/Patch/Mancana_StartupRemaster_Patch0.upk", sensitive);
+        names(&upks[1], "DLC/Mancana/Lic/Content/Remaster/Mancana_StartupRemaster.upk", sensitive);
+    }
+
+    #[test]
+    fn dlc_discovery_finds_linux_lowercase_steamassets_roots() {
+        let t = Tree::new(
+            "dlc-linux",
+            &[
+                "steamassets/willowgame/cookedpcconsole/startup.upk",
+                "steamassets/dlc/anemone/lic/textures/textures_anemone.tfc",
+                "steamassets/dlc/mancana/lic/content/remaster/mancana_startupremaster.upk",
+                "steamassets/dlc/mancana/lic/textures/textures0_mancana.tfc",
+            ],
+        );
+        let sensitive = case_sensitive(&t.0);
+        let cooked = cooked_folder(&t.0).unwrap().unwrap();
+
+        let content = dlc_content_roots(&cooked);
+        assert_eq!(content.len(), 2, "{content:?}");
+        names(&content[0], "steamassets/dlc/mancana/lic/content", sensitive);
+        names(&content[1], "steamassets/dlc/mancana/lic/content/remaster", sensitive);
+
+        let tfcs = dlc_tfc_roots(&cooked);
+        assert_eq!(tfcs.len(), 2, "{tfcs:?}");
+        names(&tfcs[0], "steamassets/dlc/anemone/lic/textures", sensitive);
+        names(&tfcs[1], "steamassets/dlc/mancana/lic/textures", sensitive);
+
+        let upks = uhd_remaster_startup_upks(&cooked);
+        assert_eq!(upks.len(), 1, "{upks:?}");
+        names(&upks[0], "steamassets/dlc/mancana/lic/content/remaster/mancana_startupremaster.upk", sensitive);
     }
 }

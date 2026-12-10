@@ -39,7 +39,7 @@ use std::sync::Once;
 use std::sync::{Arc, Mutex};
 
 use ow_assets::skeletal::SkeletalMesh;
-use ow_assets::texture::TextureAsset;
+use ow_assets::texture::{CompressedFormat, CompressedTextureAsset, GpuTexture, TextureAsset};
 use wgpu::util::DeviceExt;
 
 use crate::anim::pose::{Pose, Skeleton};
@@ -757,6 +757,21 @@ pub struct SkinnedMaterialSpec {
     pub decal: Option<TextureAsset>,
     /// Optional sRGB `P_SimpleReflect` environment reflection texture (`Rgba8UnormSrgb`).
     pub reflect: Option<TextureAsset>,
+    /// Optional native GPU-ready (`GpuTexture`: BC1/BC3 compressed or RGBA8) diffuse texture; takes precedence over
+    /// `base.diffuse` when present.
+    pub gpu_diffuse: Option<GpuTexture>,
+    /// Optional native GPU-ready linear tangent-space normal map; takes precedence over `base.normal` when present.
+    pub gpu_normal: Option<GpuTexture>,
+    /// Optional native GPU-ready sRGB emissive texture; takes precedence over `base.emissive` when present.
+    pub gpu_emissive: Option<GpuTexture>,
+    /// Optional native GPU-ready linear `p_Masks` texture; takes precedence over `masks` when present.
+    pub gpu_masks: Option<GpuTexture>,
+    /// Optional native GPU-ready sRGB `p_Pattern`/`p_Camo` texture; takes precedence over `pattern` when present.
+    pub gpu_pattern: Option<GpuTexture>,
+    /// Optional native GPU-ready sRGB `p_Decal` texture; takes precedence over `decal` when present.
+    pub gpu_decal: Option<GpuTexture>,
+    /// Optional native GPU-ready sRGB `P_SimpleReflect` texture; takes precedence over `reflect` when present.
+    pub gpu_reflect: Option<GpuTexture>,
     /// Installed `[AddressX, AddressY]` for `p_Pattern` (`Wrap` default).
     pub pattern_address: [TexAddressMode; 2],
     /// Installed `[AddressX, AddressY]` for `p_Decal` (`Wrap` default; logos use `Clamp`).
@@ -789,6 +804,13 @@ impl From<SkinnedMaterialInput> for SkinnedMaterialSpec {
             pattern: None,
             decal: None,
             reflect: None,
+            gpu_diffuse: None,
+            gpu_normal: None,
+            gpu_emissive: None,
+            gpu_masks: None,
+            gpu_pattern: None,
+            gpu_decal: None,
+            gpu_reflect: None,
             pattern_address: [TexAddressMode::Wrap; 2],
             decal_address: [TexAddressMode::Wrap; 2],
             master_gun: None,
@@ -808,16 +830,19 @@ impl SkinnedMaterialSpec {
 
     pub fn with_diffuse(mut self, diffuse: Option<TextureAsset>) -> Self {
         self.base.diffuse = diffuse;
+        self.gpu_diffuse = None;
         self
     }
 
     pub fn with_normal(mut self, normal: Option<TextureAsset>) -> Self {
         self.base.normal = normal;
+        self.gpu_normal = None;
         self
     }
 
     pub fn with_emissive(mut self, emissive: Option<TextureAsset>) -> Self {
         self.base.emissive = emissive;
+        self.gpu_emissive = None;
         self
     }
 
@@ -843,22 +868,96 @@ impl SkinnedMaterialSpec {
 
     pub fn with_masks(mut self, masks: Option<TextureAsset>) -> Self {
         self.masks = masks;
+        self.gpu_masks = None;
         self
     }
 
     pub fn with_pattern(mut self, pattern: Option<TextureAsset>) -> Self {
         self.pattern = pattern;
+        self.gpu_pattern = None;
         self
     }
 
     pub fn with_decal(mut self, decal: Option<TextureAsset>) -> Self {
         self.decal = decal;
+        self.gpu_decal = None;
         self
     }
 
     pub fn with_reflect(mut self, reflect: Option<TextureAsset>) -> Self {
         self.reflect = reflect;
+        self.gpu_reflect = None;
         self
+    }
+
+    pub fn with_gpu_diffuse(mut self, diffuse: Option<GpuTexture>) -> Self {
+        self.gpu_diffuse = diffuse;
+        self.base.diffuse = None;
+        self
+    }
+
+    pub fn with_gpu_normal(mut self, normal: Option<GpuTexture>) -> Self {
+        self.gpu_normal = normal;
+        self.base.normal = None;
+        self
+    }
+
+    pub fn with_gpu_emissive(mut self, emissive: Option<GpuTexture>) -> Self {
+        self.gpu_emissive = emissive;
+        self.base.emissive = None;
+        self
+    }
+
+    pub fn with_gpu_masks(mut self, masks: Option<GpuTexture>) -> Self {
+        self.gpu_masks = masks;
+        self.masks = None;
+        self
+    }
+
+    pub fn with_gpu_pattern(mut self, pattern: Option<GpuTexture>) -> Self {
+        self.gpu_pattern = pattern;
+        self.pattern = None;
+        self
+    }
+
+    pub fn with_gpu_decal(mut self, decal: Option<GpuTexture>) -> Self {
+        self.gpu_decal = decal;
+        self.decal = None;
+        self
+    }
+
+    pub fn with_gpu_reflect(mut self, reflect: Option<GpuTexture>) -> Self {
+        self.gpu_reflect = reflect;
+        self.reflect = None;
+        self
+    }
+
+    pub fn with_compressed_diffuse(self, diffuse: Option<CompressedTextureAsset>) -> Self {
+        self.with_gpu_diffuse(diffuse.map(GpuTexture::Compressed))
+    }
+
+    pub fn with_compressed_normal(self, normal: Option<CompressedTextureAsset>) -> Self {
+        self.with_gpu_normal(normal.map(GpuTexture::Compressed))
+    }
+
+    pub fn with_compressed_emissive(self, emissive: Option<CompressedTextureAsset>) -> Self {
+        self.with_gpu_emissive(emissive.map(GpuTexture::Compressed))
+    }
+
+    pub fn with_compressed_masks(self, masks: Option<CompressedTextureAsset>) -> Self {
+        self.with_gpu_masks(masks.map(GpuTexture::Compressed))
+    }
+
+    pub fn with_compressed_pattern(self, pattern: Option<CompressedTextureAsset>) -> Self {
+        self.with_gpu_pattern(pattern.map(GpuTexture::Compressed))
+    }
+
+    pub fn with_compressed_decal(self, decal: Option<CompressedTextureAsset>) -> Self {
+        self.with_gpu_decal(decal.map(GpuTexture::Compressed))
+    }
+
+    pub fn with_compressed_reflect(self, reflect: Option<CompressedTextureAsset>) -> Self {
+        self.with_gpu_reflect(reflect.map(GpuTexture::Compressed))
     }
 
     pub fn with_pattern_address(mut self, address: [TexAddressMode; 2]) -> Self {
@@ -1336,6 +1435,159 @@ fn write_1x1_rgba(queue: &wgpu::Queue, texture: &wgpu::Texture, rgba: [u8; 4]) {
             depth_or_array_layers: 1,
         },
     );
+}
+
+/// Maps a block-compressed [`CompressedFormat`] + colour-space flag to the matching `wgpu` BCn texture format.
+pub fn wgpu_bc_format(format: CompressedFormat, srgb: bool) -> Option<wgpu::TextureFormat> {
+    match (format, srgb) {
+        (CompressedFormat::Bc1, true) => Some(wgpu::TextureFormat::Bc1RgbaUnormSrgb),
+        (CompressedFormat::Bc1, false) => Some(wgpu::TextureFormat::Bc1RgbaUnorm),
+        (CompressedFormat::Bc3, true) => Some(wgpu::TextureFormat::Bc3RgbaUnormSrgb),
+        (CompressedFormat::Bc3, false) => Some(wgpu::TextureFormat::Bc3RgbaUnorm),
+        _ => None,
+    }
+}
+
+/// Selects the portable 4x4-block-aligned mip chain of a BC1/BC3 texture fitting within `max_dim`:
+/// starts at the first resident mip with `width <= max_dim && height <= max_dim`, requires every uploaded mip to have
+/// `width >= 4 && height >= 4 && width % 4 == 0 && height % 4 == 0` with exact expected BC block byte count, and stops
+/// cleanly before any lower mip whose halved dimensions would drop below 4x4 or lose 4x4 alignment.
+///
+/// Stopping at 4x4-aligned mips guarantees valid `wgpu` BC1/BC3 uploads across DX12, Vulkan, and Metal without
+/// sub-block copy-size validation quirks. Returns empty when mip 0 is not 4x4-aligned so callers fall back cleanly to
+/// RGBA8.
+pub fn bc_usable_mip_chain(asset: &CompressedTextureAsset, max_dim: u32) -> Vec<usize> {
+    let mut chain = Vec::new();
+    let mut expect: Option<(u32, u32)> = None;
+    for (i, mip) in asset.mips.iter().enumerate() {
+        let size = (mip.width, mip.height);
+        match expect {
+            None if size.0 <= max_dim && size.1 <= max_dim => {
+                if size.0 < 4 || size.1 < 4 || size.0 % 4 != 0 || size.1 % 4 != 0 {
+                    return Vec::new();
+                }
+            }
+            None => continue,
+            Some(e) if e == size => {}
+            Some(_) => break,
+        }
+        if asset.format.expected_bytes(size.0, size.1) != Ok(mip.data.len()) {
+            if chain.is_empty() {
+                return Vec::new();
+            }
+            break;
+        }
+        chain.push(i);
+        let next_w = size.0 / 2;
+        let next_h = size.1 / 2;
+        if next_w < 4 || next_h < 4 || next_w % 4 != 0 || next_h % 4 != 0 {
+            break;
+        }
+        expect = Some((next_w, next_h));
+    }
+    chain
+}
+
+fn upload_compressed_texture_asset(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    asset: &CompressedTextureAsset,
+    srgb: bool,
+    max_mip_dim: Option<u32>,
+) -> Option<wgpu::TextureView> {
+    if !device
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    {
+        return None;
+    }
+    let wgpu_format = wgpu_bc_format(asset.format, srgb)?;
+    let device_max = device.limits().max_texture_dimension_2d;
+    let max_dim = match max_mip_dim {
+        Some(cap) if cap > 0 => device_max.min(cap),
+        _ => device_max,
+    };
+    let mut chain = bc_usable_mip_chain(asset, max_dim);
+    if chain.is_empty() && max_dim < device_max {
+        // Never drop a texture whose only resident 4x4-aligned mip exceeds `max_mip_dim`: pick its smallest aligned mip.
+        let full = bc_usable_mip_chain(asset, device_max);
+        if let Some(&last) = full.last() {
+            chain.push(last);
+        }
+    }
+    let &first = chain.first()?;
+    let width = asset.mips[first].width;
+    let height = asset.mips[first].height;
+    let block_bytes = asset.format.block_bytes() as u32;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: u32::try_from(chain.len()).ok()?,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu_format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (level, &mip_idx) in chain.iter().enumerate() {
+        let mip = &asset.mips[mip_idx];
+        let blocks_x = mip.width / 4;
+        let blocks_y = mip.height / 4;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: u32::try_from(level).unwrap_or(0),
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &mip.data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(blocks_x * block_bytes),
+                rows_per_image: Some(blocks_y),
+            },
+            wgpu::Extent3d {
+                width: mip.width,
+                height: mip.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    Some(texture.create_view(&Default::default()))
+}
+
+/// Uploads a [`GpuTexture`] to `device`: uses native GPU `BC1`/`BC3` (`PF_DXT1`/`PF_DXT5`) when `device` enables
+/// [`wgpu::Features::TEXTURE_COMPRESSION_BC`] and mip 0 is 4x4-aligned, falling back cleanly to CPU RGBA8 decode and
+/// upload otherwise.
+pub fn upload_gpu_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    asset: &GpuTexture,
+    srgb: bool,
+    max_mip_dim: Option<u32>,
+) -> Option<wgpu::TextureView> {
+    match asset {
+        GpuTexture::Rgba(rgba) => upload_texture_asset(device, queue, label, rgba, srgb, max_mip_dim),
+        GpuTexture::Compressed(compressed) => {
+            if let Some(view) =
+                upload_compressed_texture_asset(device, queue, label, compressed, srgb, max_mip_dim)
+            {
+                return Some(view);
+            }
+            let rgba = compressed.clone().to_rgba().ok()?;
+            upload_texture_asset(device, queue, label, &rgba, srgb, max_mip_dim)
+        }
+        other => {
+            let rgba = other.clone().to_rgba().ok()?;
+            upload_texture_asset(device, queue, label, &rgba, srgb, max_mip_dim)
+        }
+    }
 }
 
 fn upload_texture_asset(
@@ -2095,27 +2347,60 @@ impl SkinnedMesh {
         let mut groups = Vec::with_capacity(materials.len());
         for (i, spec) in materials.iter().enumerate() {
             let mat = &spec.base;
-            let uploaded_diff = mat.diffuse.as_ref().and_then(|t| {
-                upload_texture_asset(device, queue, &format!("skin diff[{i}]"), t, true, max_mip_dim)
-            });
-            let uploaded_norm = mat.normal.as_ref().and_then(|t| {
-                upload_texture_asset(device, queue, &format!("skin norm[{i}]"), t, false, max_mip_dim)
-            });
-            let uploaded_emis = mat.emissive.as_ref().and_then(|t| {
-                upload_texture_asset(device, queue, &format!("skin emis[{i}]"), t, true, max_mip_dim)
-            });
-            let uploaded_masks = spec.masks.as_ref().and_then(|t| {
-                upload_texture_asset(device, queue, &format!("skin masks[{i}]"), t, false, max_mip_dim)
-            });
-            let uploaded_pattern = spec.pattern.as_ref().and_then(|t| {
-                upload_texture_asset(device, queue, &format!("skin pattern[{i}]"), t, true, max_mip_dim)
-            });
-            let uploaded_decal = spec.decal.as_ref().and_then(|t| {
-                upload_texture_asset(device, queue, &format!("skin decal[{i}]"), t, true, max_mip_dim)
-            });
-            let uploaded_reflect = spec.reflect.as_ref().and_then(|t| {
-                upload_texture_asset(device, queue, &format!("skin reflect[{i}]"), t, true, max_mip_dim)
-            });
+            let upload_slot = |gpu: Option<&GpuTexture>,
+                               rgba: Option<&TextureAsset>,
+                               label: String,
+                               srgb: bool|
+             -> Option<wgpu::TextureView> {
+                gpu.and_then(|t| upload_gpu_texture(device, queue, &label, t, srgb, max_mip_dim))
+                    .or_else(|| {
+                        rgba.and_then(|t| {
+                            upload_texture_asset(device, queue, &label, t, srgb, max_mip_dim)
+                        })
+                    })
+            };
+            let uploaded_diff = upload_slot(
+                spec.gpu_diffuse.as_ref(),
+                mat.diffuse.as_ref(),
+                format!("skin diff[{i}]"),
+                true,
+            );
+            let uploaded_norm = upload_slot(
+                spec.gpu_normal.as_ref(),
+                mat.normal.as_ref(),
+                format!("skin norm[{i}]"),
+                false,
+            );
+            let uploaded_emis = upload_slot(
+                spec.gpu_emissive.as_ref(),
+                mat.emissive.as_ref(),
+                format!("skin emis[{i}]"),
+                true,
+            );
+            let uploaded_masks = upload_slot(
+                spec.gpu_masks.as_ref(),
+                spec.masks.as_ref(),
+                format!("skin masks[{i}]"),
+                false,
+            );
+            let uploaded_pattern = upload_slot(
+                spec.gpu_pattern.as_ref(),
+                spec.pattern.as_ref(),
+                format!("skin pattern[{i}]"),
+                true,
+            );
+            let uploaded_decal = upload_slot(
+                spec.gpu_decal.as_ref(),
+                spec.decal.as_ref(),
+                format!("skin decal[{i}]"),
+                true,
+            );
+            let uploaded_reflect = upload_slot(
+                spec.gpu_reflect.as_ref(),
+                spec.reflect.as_ref(),
+                format!("skin reflect[{i}]"),
+                true,
+            );
 
             let use_diff = if uploaded_diff.is_some() { 1.0 } else { 0.0 };
             let use_norm = if uploaded_norm.is_some() { 1.0 } else { 0.0 };
@@ -2131,7 +2416,8 @@ impl SkinnedMesh {
                     mat.color_fallback[2] * mat.diffuse_tint[2],
                 ]
             };
-            let emissive_color = if mat.emissive.is_some() && uploaded_emis.is_none() {
+            let has_emissive_input = spec.gpu_emissive.is_some() || mat.emissive.is_some();
+            let emissive_color = if has_emissive_input && uploaded_emis.is_none() {
                 [0.0, 0.0, 0.0]
             } else if mat.emissive_color.iter().any(|&c| c > 0.0) {
                 mat.emissive_color
@@ -2554,5 +2840,267 @@ mod sampler_tests {
                 assert_eq!(desc.mipmap_filter, wgpu::MipmapFilterMode::Linear);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bc_upload_tests {
+    use super::*;
+    use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkeletalMesh, SkinSection, SkinVertex};
+    use ow_package::package::Package;
+    use ow_package::props::NoArrayTypes;
+    use ow_package::testkit::{PackageBuilder, words};
+
+    fn synthetic_bc_texture(
+        name: &str,
+        pixel_format: &str,
+        block_bytes: u32,
+        sizes: &[(u32, u32)],
+    ) -> CompressedTextureAsset {
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let class = b.add_import("Core", "Class", 0, "Texture2D");
+        let mut payload = words(&[0]);
+        let detail = b.fname("EPixelFormat", 0);
+        let value = b.fname(pixel_format, 0);
+        payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+        payload.extend(b.none());
+        payload.extend(vec![0u8; 16]);
+        payload.extend(words(&[sizes.len() as u32]));
+        for &(w, h) in sizes {
+            let bytes = w.div_ceil(4) * h.div_ceil(4) * block_bytes;
+            payload.extend(words(&[0, bytes, bytes, 0]));
+            // Valid BC1/BC3 block bytes (opaque white blocks).
+            payload.extend(std::iter::repeat_n(0xffu8, bytes as usize));
+            payload.extend(words(&[w, h]));
+        }
+        b.add_export(class, name, payload);
+        let pkg = Package::from_decoded(Default::default(), "synth".into(), b.build()).unwrap();
+        match ow_assets::texture::read_texture_for_gpu(&pkg, 1, 4, &NoArrayTypes, std::path::Path::new("."))
+            .unwrap()
+        {
+            GpuTexture::Compressed(c) => c,
+            other => panic!("expected CompressedTextureAsset, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wgpu_bc_format_maps_bc1_and_bc3_for_srgb_and_linear() {
+        assert_eq!(
+            wgpu_bc_format(CompressedFormat::Bc1, true),
+            Some(wgpu::TextureFormat::Bc1RgbaUnormSrgb)
+        );
+        assert_eq!(
+            wgpu_bc_format(CompressedFormat::Bc1, false),
+            Some(wgpu::TextureFormat::Bc1RgbaUnorm)
+        );
+        assert_eq!(
+            wgpu_bc_format(CompressedFormat::Bc3, true),
+            Some(wgpu::TextureFormat::Bc3RgbaUnormSrgb)
+        );
+        assert_eq!(
+            wgpu_bc_format(CompressedFormat::Bc3, false),
+            Some(wgpu::TextureFormat::Bc3RgbaUnorm)
+        );
+    }
+
+    #[test]
+    fn bc_usable_mip_chain_stops_at_4x4_aligned_mips_and_rejects_unaligned_top_mip() {
+        let sq = synthetic_bc_texture(
+            "SquareBc1",
+            "PF_DXT1",
+            8,
+            &[(32, 32), (16, 16), (8, 8), (4, 4), (2, 2), (1, 1)],
+        );
+        // Full chain keeps 32, 16, 8, 4 and stops before 2x2 / 1x1.
+        let chain = bc_usable_mip_chain(&sq, 4096);
+        let dims: Vec<(u32, u32)> = chain.iter().map(|&i| (sq.mips[i].width, sq.mips[i].height)).collect();
+        assert_eq!(dims, vec![(32, 32), (16, 16), (8, 8), (4, 4)]);
+
+        // Capped at 16 skips 32x32 and keeps 16, 8, 4.
+        let capped = bc_usable_mip_chain(&sq, 16);
+        let capped_dims: Vec<(u32, u32)> = capped.iter().map(|&i| (sq.mips[i].width, sq.mips[i].height)).collect();
+        assert_eq!(capped_dims, vec![(16, 16), (8, 8), (4, 4)]);
+
+        // Rectangular 2:1 chain (like 8192x4096 UHD weapon atlas) stops at 8x4 before 4x2.
+        let rect = synthetic_bc_texture(
+            "RectBc3",
+            "PF_DXT5",
+            16,
+            &[(64, 32), (32, 16), (16, 8), (8, 4), (4, 2), (2, 1)],
+        );
+        let rchain = bc_usable_mip_chain(&rect, 4096);
+        let rdims: Vec<(u32, u32)> = rchain.iter().map(|&i| (rect.mips[i].width, rect.mips[i].height)).collect();
+        assert_eq!(rdims, vec![(64, 32), (32, 16), (16, 8), (8, 4)]);
+
+        // Unaligned top mip returns empty so upload_gpu_texture falls back cleanly to RGBA8.
+        let unaligned = synthetic_bc_texture("Unaligned", "PF_DXT1", 8, &[(10, 10), (5, 5)]);
+        assert!(bc_usable_mip_chain(&unaligned, 4096).is_empty());
+    }
+
+    fn headless_device(request_bc: bool) -> Option<(wgpu::Device, wgpu::Queue, Arc<Mutex<Vec<String>>>)> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })?;
+        let mut required_features = wgpu::Features::empty();
+        if request_bc && adapter.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
+            required_features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+        }
+        let (device, queue) = crate::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features,
+            ..Default::default()
+        }))
+        .ok()?;
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+        Some((device, queue, errors))
+    }
+
+    fn simple_quad_mesh() -> SkeletalMesh {
+        let bones = vec![Bone::new("Root", None, BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0; 3]))];
+        let vertices = vec![
+            SkinVertex::new([-10.0, 0.0, -10.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+            SkinVertex::new([10.0, 0.0, -10.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+            SkinVertex::new([10.0, 0.0, 10.0], [1.0, 1.0], 2, vec![Influence::new(0, 1.0)]),
+            SkinVertex::new([-10.0, 0.0, 10.0], [0.0, 1.0], 3, vec![Influence::new(0, 1.0)]),
+        ];
+        SkeletalMesh::new(
+            bones,
+            vertices,
+            vec![0, 1, 2, 0, 2, 3],
+            vec![SkinSection::new(0, 0, 2)],
+            vec!["Mat0".into()],
+        )
+    }
+
+    /// Headless GPU proof: native BC1/BC3 upload (`srgb = true` & `srgb = false`, mip chains down to 4x4 with
+    /// trailing 2x2/1x1 truncated cleanly), `SkinnedMesh` draw with compressed materials, and no-BC RGBA8 fallback
+    /// all succeed with 0 `wgpu` validation errors.
+    #[test]
+    #[ignore]
+    fn bc1_and_bc3_native_upload_and_draw_have_zero_validation_errors() {
+        let Some((device, queue, errors)) = headless_device(true) else {
+            panic!("no headless GPU adapter available");
+        };
+        let bc1_diff = synthetic_bc_texture(
+            "Bc1Diff",
+            "PF_DXT1",
+            8,
+            &[(64, 32), (32, 16), (16, 8), (8, 4), (4, 2), (2, 1), (1, 1)],
+        );
+        let bc1_norm = synthetic_bc_texture(
+            "Bc1Norm",
+            "PF_DXT1",
+            8,
+            &[(32, 32), (16, 16), (8, 8), (4, 4), (2, 2), (1, 1)],
+        );
+        let bc3_emis = synthetic_bc_texture(
+            "Bc3Emis",
+            "PF_DXT5",
+            16,
+            &[(32, 32), (16, 16), (8, 8), (4, 4), (2, 2), (1, 1)],
+        );
+        let bc3_masks = synthetic_bc_texture(
+            "Bc3Masks",
+            "PF_DXT5",
+            16,
+            &[(32, 32), (16, 16), (8, 8), (4, 4)],
+        );
+        let unaligned_bc1 = synthetic_bc_texture("UnalignedBc1", "PF_DXT1", 8, &[(6, 6), (3, 3)]);
+
+        assert!(
+            device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+            "expected adapter on this runner to support TEXTURE_COMPRESSION_BC"
+        );
+
+        // Direct upload_gpu_texture checks for BC1/BC3 in both sRGB and linear, plus unaligned fallback.
+        assert!(upload_gpu_texture(&device, &queue, "bc1 srgb", &GpuTexture::Compressed(bc1_diff.clone()), true, None).is_some());
+        assert!(upload_gpu_texture(&device, &queue, "bc1 lin", &GpuTexture::Compressed(bc1_norm.clone()), false, None).is_some());
+        assert!(upload_gpu_texture(&device, &queue, "bc3 srgb", &GpuTexture::Compressed(bc3_emis.clone()), true, None).is_some());
+        assert!(upload_gpu_texture(&device, &queue, "bc3 lin", &GpuTexture::Compressed(bc3_masks.clone()), false, None).is_some());
+        assert!(upload_gpu_texture(&device, &queue, "unaligned fb", &GpuTexture::Compressed(unaligned_bc1), true, None).is_some());
+
+        // Full SkinnedMesh upload + skin + draw with compressed BC1/BC3 materials.
+        let mesh = simple_quad_mesh();
+        let spec = SkinnedMaterialSpec::flat([0.5, 0.5, 0.5])
+            .with_compressed_diffuse(Some(bc1_diff.clone()))
+            .with_compressed_normal(Some(bc1_norm))
+            .with_compressed_emissive(Some(bc3_emis))
+            .with_compressed_masks(Some(bc3_masks));
+        let mut skinned = SkinnedMesh::new_with_specs(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &mesh,
+            None,
+            &[spec],
+        )
+        .expect("SkinnedMesh with BC1/BC3 specs");
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bc skin target"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("bc skin draw"),
+        });
+        skinned
+            .skin(&queue, &mut encoder, &[Mat4::IDENTITY], &Mat4::IDENTITY)
+            .unwrap();
+        skinned.draw(
+            &device,
+            &queue,
+            &mut encoder,
+            &view,
+            (64, 64),
+            &Mat4::IDENTITY,
+            &Lighting::viewer(),
+        );
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let recorded = errors.lock().unwrap();
+        assert!(
+            recorded.is_empty(),
+            "unexpected wgpu validation errors during BC1/BC3 upload/draw: {recorded:?}"
+        );
+
+        // Also verify fallback on a device created WITHOUT TEXTURE_COMPRESSION_BC.
+        let (fb_device, fb_queue, fb_errors) = headless_device(false).expect("fallback device");
+        assert!(!fb_device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC));
+        assert!(upload_gpu_texture(&fb_device, &fb_queue, "no-bc fallback", &GpuTexture::Compressed(bc1_diff), true, None).is_some());
+        fb_queue.submit([]);
+        fb_device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let fb_recorded = fb_errors.lock().unwrap();
+        assert!(
+            fb_recorded.is_empty(),
+            "unexpected wgpu validation errors during no-BC fallback: {fb_recorded:?}"
+        );
     }
 }
