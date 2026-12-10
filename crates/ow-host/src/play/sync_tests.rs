@@ -47,7 +47,7 @@ use crate::play::script::{PlayScript, parse_play_script};
 use crate::play::ui_layer::{HeadlessUiHost, install_headless_movie_service};
 use crate::play::world_sync::{
     AUTHORITATIVE_TELEPORT_EPSILON, GameplayStep, GameplayStepReply, GameplayStepRequest, GameplayWorld,
-    GameplayWorldLink, PAWN_HIT_BRUSH_SENTINEL,
+    GameplayWorldLink, HostProjectileDamage, PAWN_HIT_BRUSH_SENTINEL,
 };
 use crate::sim::{HostCommand, HudSnapshot, PlayActions, PlayInput, Simulation};
 use crate::weapon::{Gun, WeaponStats};
@@ -1307,10 +1307,40 @@ fn non_finite_gameplay_request_is_refused_write_free_and_threaded_link_runs_scri
         fly_active: false,
         swap_gun: None,
         collision_toggles: Vec::new(),
+        host_projectile_hits: Vec::new(),
     };
     let reply = gw.step_gameplay(&bad_req);
     assert_eq!(reply.world_frame.ticks, 0, "non-finite input must be refused write-free");
     assert!(!reply.diagnostics.is_empty());
+
+    // Non-finite host_projectile_hits damage must also be refused write-free.
+    let bad_proj_req = GameplayStepRequest {
+        step: 1,
+        dt: DEFAULT_STEP_SECONDS,
+        mover_location: [0.0, 0.0, 82.0],
+        mover_rotation: rot_zero(),
+        mover_velocity: ZERO,
+        eye: [0.0, 0.0, 152.0],
+        fire_held: false,
+        reload_pressed: false,
+        interact_pressed: false,
+        phaselock_pressed: false,
+        fly_active: false,
+        swap_gun: None,
+        collision_toggles: Vec::new(),
+        host_projectile_hits: vec![HostProjectileDamage {
+            target_path: "Bandit_0".to_string(),
+            damage: f64::NAN,
+            is_crit: false,
+            element: crate::weapon_firing_data::DamageElement::Fire,
+        }],
+    };
+    let bad_proj_reply = gw.step_gameplay(&bad_proj_req);
+    assert_eq!(
+        bad_proj_reply.world_frame.ticks, 0,
+        "non-finite host_projectile_hits must be refused write-free"
+    );
+    assert!(!bad_proj_reply.diagnostics.is_empty());
 
     // Threaded GameplayWorldLink round-trips an extended PlayScript cleanly across the Send boundary.
     let (link, _summary): (GameplayWorldLink, LoadSummary) = GameplayWorldLink::spawn(Box::new(move || {
@@ -2628,4 +2658,388 @@ fn play_world_inventory_open_swap_drop_and_reloot_end_to_end() {
         "when 4 slots are full, picked-up gun goes to backpack without overwriting active weapon"
     );
     assert_eq!(sim.inventory().used(), 3);
+}
+
+/// Installs a synthetic `ow_combat::hit::Pack` + `WillowDamagePipeline` (backed by a synthetic in-temp `WillowGame.upk`
+/// CDO, zero game bytes) + `WillowPawn.{GetHealth,GetMaxHealth,TakeDamage}` onto a synthetic `World` so
+/// `dispatch_pawn_hit` / `ow_combat::hit::hit_with` mutates real VM `HealthPool`s, sets `bIsDead = true`, increments
+/// `kill_counter`, and triggers Second Wind on an injured `player_pawn`.
+struct SyntheticCombatPkgDir(std::path::PathBuf);
+
+impl Drop for SyntheticCombatPkgDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn install_synthetic_vm_combat_pipeline(
+    world: &mut World,
+    kill_counter: Rc<RefCell<u32>>,
+    second_wind_player: Option<ObjRef>,
+) -> SyntheticCombatPkgDir {
+    use ow_package::testkit::ints;
+    use ow_package::testkit::reflect::{ClassBodySpec, class_body, toy_struct};
+    use ow_package::testkit::script::ScriptToy;
+
+    if world.vm.service::<ow_combat::hit::CombatState>().is_none() {
+        world.vm.add_service(ow_combat::hit::CombatState::default()).unwrap();
+    }
+
+    let add_pkg_class = |t: &mut ScriptToy, name: &str, super_ref: i32, within: i32| -> i32 {
+        let class_ref = t.p.next_export();
+        let default_ref = class_ref + 1;
+        let mut spec = ClassBodySpec::new(super_ref, within, default_ref);
+        spec.flags = 2;
+        let body = class_body(&mut t.p, &spec);
+        let mut exp = ow_package::testkit::Export::new(0, name, body);
+        exp.super_ = super_ref;
+        let actual = t.p.add_export_with(exp);
+        assert_eq!(actual, class_ref);
+        let mut def_body = ints(&[0]);
+        def_body.extend_from_slice(&t.none);
+        let def_actual = t.p.add_export(class_ref, &format!("Default__{name}"), def_body);
+        assert_eq!(def_actual, default_ref);
+        class_ref
+    };
+
+    let willow_bytes = {
+        let mut t = ScriptToy::with_imports(&[
+            "Class",
+            "ScriptStruct",
+            "BoolProperty",
+            "FloatProperty",
+            "ObjectProperty",
+            "StructProperty",
+        ]);
+        let pipeline = add_pkg_class(&mut t, "WillowDamagePipeline", 0, 1);
+        let summary = toy_struct(&mut t, pipeline, "DamageEventSummary", None);
+        t.prop("Float", summary, "FinalDamage", 0, 0);
+        t.prop("Float", summary, "DamageDealtToShields", 0, 0);
+        t.prop("Object", pipeline, "DamageTypeDef", 0, pipeline);
+        t.prop("Object", pipeline, "ImpactDefinition", 0, pipeline);
+        t.prop("Bool", pipeline, "bCanHitFriendly", 0, 0);
+        t.prop("Object", pipeline, "DirectHitObject", 0, pipeline);
+        t.prop("Struct", pipeline, "DamageSummary", 0, summary);
+        t.p.build()
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow_host_sync_combat_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("WillowGame.upk"), willow_bytes).unwrap();
+    world.vm.defs = DefStore::open(
+        dir.clone(),
+        ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let _ = world.vm.find_class("WillowGame.WillowDamagePipeline").unwrap();
+
+    let obj_cls = world.vm.space.classes.by_path("Core.Object").unwrap();
+    let any_obj = PropKind::Object { class: obj_cls };
+    let willow_pawn_cls = world.vm.space.classes.by_path("WillowGame.WillowPawn").unwrap();
+
+    let read_hp_pool_obj = |vm: &Vm, pawn: ObjRef| -> Option<ObjRef> {
+        let cls = vm.space.heap.get(pawn).ok()?.class;
+        let p = vm.space.prop(cls, "HealthPool")?;
+        let val = vm.space.read(pawn, PropAddr::scalar(p)).ok()?;
+        let r = ow_world::pools::read_ref(&vm.space, val).ok()?;
+        ow_world::pools::resolve(&vm.space, r).ok()?.1
+    };
+
+    // GetHealth() -> float
+    {
+        let key = "WillowGame.WillowPawn.GetHealth".to_string();
+        let mut decl = FunctionDecl::script(ObjectPath::parse(&key).unwrap());
+        decl.owner = Some(willow_pawn_cls);
+        decl.native_key = Some(key.clone());
+        let fid = world.vm.declare_function(decl).unwrap();
+        world.vm.declare_method(willow_pawn_cls, "GetHealth", None, fid).unwrap();
+        world
+            .vm
+            .register_native(
+                &key,
+                Rc::new(move |c: &mut NativeCall<'_>| {
+                    let me = c.this.unwrap();
+                    let cur = read_hp_pool_obj(c.vm, me)
+                        .and_then(|pool| {
+                            let cls = c.vm.space.heap.get(pool).ok()?.class;
+                            let p = c.vm.space.prop(cls, "CurrentValue")?;
+                            match c.vm.space.read(pool, PropAddr::scalar(p)).ok()? {
+                                Value::Float(f) => Some(*f),
+                                _ => None,
+                            }
+                        })
+                        .unwrap_or(0.0);
+                    Ok(Value::Float(cur))
+                }),
+            )
+            .unwrap();
+    }
+
+    // GetMaxHealth() -> float
+    {
+        let key = "WillowGame.WillowPawn.GetMaxHealth".to_string();
+        let mut decl = FunctionDecl::script(ObjectPath::parse(&key).unwrap());
+        decl.owner = Some(willow_pawn_cls);
+        decl.native_key = Some(key.clone());
+        let fid = world.vm.declare_function(decl).unwrap();
+        world.vm.declare_method(willow_pawn_cls, "GetMaxHealth", None, fid).unwrap();
+        world
+            .vm
+            .register_native(
+                &key,
+                Rc::new(move |c: &mut NativeCall<'_>| {
+                    let me = c.this.unwrap();
+                    let max = read_hp_pool_obj(c.vm, me)
+                        .and_then(|pool| {
+                            let cls = c.vm.space.heap.get(pool).ok()?.class;
+                            let p = c.vm.space.prop(cls, "MaxValue")?;
+                            match c.vm.space.read(pool, PropAddr::scalar(p)).ok()? {
+                                Value::Float(f) => Some(*f),
+                                _ => None,
+                            }
+                        })
+                        .unwrap_or(0.0);
+                    Ok(Value::Float(max))
+                }),
+            )
+            .unwrap();
+    }
+
+    // TakeDamage(Damage, InstigatedBy, Pipeline)
+    {
+        let key = "WillowGame.WillowPawn.TakeDamage".to_string();
+        let mut decl = FunctionDecl::script(ObjectPath::parse(&key).unwrap());
+        decl.owner = Some(willow_pawn_cls);
+        decl.native_key = Some(key.clone());
+        let p_dmg = world.vm.space.names.intern("Damage");
+        let p_inst = world.vm.space.names.intern("InstigatedBy");
+        let p_pipe = world.vm.space.names.intern("Pipeline");
+        decl.params.push(PropertyDecl::new(p_dmg, PropKind::Float));
+        decl.params.push(PropertyDecl::new(p_inst, any_obj.clone()));
+        decl.params.push(PropertyDecl::new(p_pipe, any_obj));
+        let fid = world.vm.declare_function(decl).unwrap();
+        world.vm.declare_method(willow_pawn_cls, "TakeDamage", None, fid).unwrap();
+        world
+            .vm
+            .register_native(
+                &key,
+                Rc::new(move |c: &mut NativeCall<'_>| {
+                    let me = c.this.unwrap();
+                    let incoming = match c.arg(0)? {
+                        Value::Float(f) => *f,
+                        _ => 0.0,
+                    };
+                    let pipeline = match c.arg(2)? {
+                        Value::Object(o) => *o,
+                        _ => None,
+                    };
+                    let Some(pool) = read_hp_pool_obj(c.vm, me) else {
+                        return Ok(Value::None);
+                    };
+                    let pool_cls = c.vm.space.heap.get(pool)?.class;
+                    let p_cur = c.vm.space.prop(pool_cls, "CurrentValue").unwrap();
+                    let before = match c.vm.space.read(pool, PropAddr::scalar(p_cur))? {
+                        Value::Float(f) => *f,
+                        _ => 0.0,
+                    };
+                    let applied = if before > 0.0 { incoming.max(0.0) } else { 0.0 };
+                    let after = (before - applied).max(0.0);
+                    c.vm.space.write(pool, PropAddr::scalar(p_cur), Value::Float(after))?;
+
+                    if let Some(pipe) = pipeline {
+                        let pipe_cls = c.vm.space.heap.get(pipe)?.class;
+                        if let Some(sp) = c.vm.space.prop(pipe_cls, "DamageSummary") {
+                            let mut sum = c.vm.space.read(pipe, PropAddr::scalar(sp))?.clone();
+                            if let Some(s) = sum.struct_mut()
+                                && let Some(layout) = c.vm.space.classes.struct_layout(s.ty)
+                                && let Some(id) = c.vm.space.names.find("FinalDamage")
+                                && let Some((idx, _)) = layout.field(id)
+                            {
+                                s.fields[idx as usize] = Value::Float(applied);
+                            }
+                            c.vm.space.write(pipe, PropAddr::scalar(sp), sum)?;
+                        }
+                    }
+
+                    if before > 0.0 && after <= 0.0 {
+                        let me_cls = c.vm.space.heap.get(me)?.class;
+                        if let Some(p_dead) = c.vm.space.prop(me_cls, "bIsDead") {
+                            c.vm.space.write(me, PropAddr::scalar(p_dead), Value::Bool(true))?;
+                        }
+                        *kill_counter.borrow_mut() += 1;
+                        // Simulate Second Wind recovery when player is in FFYL (`bIsInjured == true`).
+                        if let Some(player) = second_wind_player {
+                            let pl_cls = c.vm.space.heap.get(player)?.class;
+                            if let Some(p_inj) = c.vm.space.prop(pl_cls, "bIsInjured")
+                                && matches!(c.vm.space.read(player, PropAddr::scalar(p_inj))?, Value::Bool(true))
+                            {
+                                c.vm.space.write(player, PropAddr::scalar(p_inj), Value::Bool(false))?;
+                                if let Some(pl_pool) = read_hp_pool_obj(c.vm, player) {
+                                    let pl_pool_cls = c.vm.space.heap.get(pl_pool)?.class;
+                                    if let Some(pl_cur) = c.vm.space.prop(pl_pool_cls, "CurrentValue") {
+                                        c.vm.space.write(pl_pool, PropAddr::scalar(pl_cur), Value::Float(60.0))?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+    }
+    SyntheticCombatPkgDir(dir)
+}
+
+#[test]
+fn a3_host_projectile_hits_kill_vm_enemy_trigger_second_wind_and_never_revive() {
+    use crate::weapon_firing_data::{DamageElement, SplashSpec, StatusEffectSpec, WeaponFireKind, WeaponFiringProfile};
+
+    let (mut world, ids) = build_synthetic_world(ParityMode::Off);
+    let _wi = alloc_world_info(&mut world, &ids);
+    let ctrl = alloc_actor(&mut world, ids.controller_cls, "WillowPC_0", [0.0; 3], rot_zero(), &ids);
+    let maya = alloc_actor(&mut world, ids.player_pawn_cls, "MayaPawn_0", [0.0, 0.0, 82.0], rot_zero(), &ids);
+    let enemy = alloc_actor(&mut world, ids.enemy_pawn_cls, "Bandit_0", [220.0, 0.0, 82.0], rot_zero(), &ids);
+    let mgr = alloc_actor(&mut world, ids.pool_mgr_cls, "PoolMgr_0", [0.0; 3], rot_zero(), &ids);
+
+    write_prop(&mut world, ctrl, "ResourcePoolManager", Value::Object(Some(mgr)));
+    write_prop(&mut world, ctrl, "Pawn", Value::Object(Some(maya)));
+    write_prop(&mut world, maya, "Controller", Value::Object(Some(ctrl)));
+    // Start Maya in FFYL (`bIsInjured = true`) so killing Bandit_0 via projectile bridge triggers Second Wind!
+    write_prop(&mut world, maya, "bIsInjured", Value::Bool(true));
+    let _maya_hp = attach_pool(&mut world, mgr, 0, 1, maya, "HealthPool", ids.health_pool_cls, 15.0, 120.0, &ids);
+    // Give Bandit_0 180 HP (distinct from HostTargetRegistry's 100 HP stand-in) to prove real VM HP is authoritative.
+    let enemy_hp_pool = attach_pool(&mut world, mgr, 1, 2, enemy, "HealthPool", ids.health_pool_cls, 180.0, 180.0, &ids);
+
+    let vm_kills = Rc::new(RefCell::new(0u32));
+    let _pkg_dir = install_synthetic_vm_combat_pipeline(&mut world, Rc::clone(&vm_kills), Some(maya));
+
+    // Fire LightBullet + splash + guaranteed Burn DOT gun (100% status chance).
+    let mut ws = WeaponStats::new(30.0, 0.2, Some(1.0), Some(3000.0));
+    ws.clip_size = Some(10);
+    ws.initial_clip = Some(10);
+    ws.initial_total_ammo = Some(60);
+    let mut prof = WeaponFiringProfile::default_hitscan();
+    prof.fire_kind = WeaponFireKind::LightBullet;
+    prof.speed_uu_s = 2400.0;
+    prof.element = DamageElement::Fire;
+    prof.impact_splash = Some(SplashSpec {
+        radius: 150.0,
+        damage_scale: 0.5,
+        element: DamageElement::Fire,
+        full_damage: true,
+        ..SplashSpec::default()
+    });
+    prof.status = Some(StatusEffectSpec {
+        element: DamageElement::Fire,
+        base_chance: 1.0,
+        dps: 45.0,
+        duration_s: 3.0,
+    });
+    ws.firing_profile = prof;
+
+    let gw = GameplayWorld::new(
+        world,
+        flat_arena(),
+        empty_nav(),
+        Gun::new(Ok(ws.clone())),
+        true,
+    )
+    .unwrap()
+    .with_player_handles(Some(ctrl), Some(maya));
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 82.0], rot_zero()),
+        None,
+        Rc::clone(&stats),
+    )
+    .with_gun(Gun::new(Ok(ws)), Vec::new(), false)
+    .with_gameplay_world(Box::new(gw));
+
+    // Tick 1: syncs Bandit_0 (180 HP) and spawns Fire LightBullet.
+    let fire = PlayInput { fire: true, ..PlayInput::default() };
+    let _ = sim.step(&[HostCommand::Play(fire)], FRAME_60).unwrap();
+
+    // Step until direct hit + splash hit + Fire DOT tick have all landed and been delivered to GameplayWorld,
+    // then fire a second shot to finish off Bandit_0 (180 HP -> 0 HP).
+    for _ in 0..35 {
+        let _ = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    }
+    assert!(
+        sim.projectile_damage_log()
+            .iter()
+            .any(|e| e.kind == ProjectileDamageKind::Direct),
+        "expected Direct hit event in projectile_damage_log"
+    );
+    assert!(
+        sim.projectile_damage_log()
+            .iter()
+            .any(|e| e.kind == ProjectileDamageKind::Splash),
+        "expected Splash hit event in projectile_damage_log"
+    );
+    assert!(
+        sim.projectile_damage_log()
+            .iter()
+            .any(|e| e.kind == ProjectileDamageKind::StatusDot),
+        "expected StatusDot hit event in projectile_damage_log"
+    );
+    // After 1 shot (30*1.75 direct + 15*1.75 splash = 78.75) + 1 Burn tick (~26.25) = ~105 dmg:
+    // Bandit_0 has 180 HP in the VM, so it MUST still be Alive (proving 100-HP stand-in did not fake-kill it!).
+    assert_eq!(
+        *vm_kills.borrow(),
+        0,
+        "180-HP VM enemy must survive ~105 damage (no fake 100-HP stand-in kill)"
+    );
+
+    // Fire 2 more shots to kill Bandit_0 in the real VM.
+    for _ in 0..45 {
+        let _ = sim.step(&[HostCommand::Play(fire)], FRAME_60).unwrap();
+    }
+    assert!(
+        !stats
+            .borrow()
+            .gameplay_stops
+            .iter()
+            .any(|s| s.subsystem == "combat_projectile_hit"),
+        "unexpected combat_projectile_hit stops: {:?}",
+        stats.borrow().gameplay_stops
+    );
+    assert_eq!(*vm_kills.borrow(), 1, "Bandit_0 must die exactly once in GameplayWorld VM");
+    assert_eq!(stats.borrow().combat_kills, 1, "PlayStats combat_kills must match VM kill count (no double count)");
+
+    // Step 12 more ticks with no input: Bandit_0 must remain Dead in snapshots and Maya must be Alive (Second Wind).
+    let mut last_snap = None;
+    for _ in 0..12 {
+        last_snap = Some(sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap());
+    }
+    let final_snap = last_snap.unwrap();
+    let bandit_snap = final_snap
+        .pawn_snapshots
+        .as_ref()
+        .and_then(|s| s.iter().find(|p| p.actor.path == "Bandit_0"))
+        .expect("Bandit_0 snapshot present");
+    assert_eq!(
+        bandit_snap.pose_state,
+        PawnPoseState::Dead,
+        "killed VM enemy must stay Dead and never snap back to Alive on subsequent ticks"
+    );
+    assert_eq!(
+        final_snap.hud.as_ref().map(|h| h.down_phase),
+        Some(DownPhase::Alive),
+        "killing VM enemy via projectile bridge must trigger Second Wind recovery from FFYL"
+    );
+    assert_eq!(
+        final_snap.hud.as_ref().and_then(|h| h.health),
+        Some(60.0),
+        "Second Wind health restore must propagate back into HUD"
+    );
+    assert_eq!(*vm_kills.borrow(), 1, "dead VM enemy must never be killed again on later ticks");
+    let _ = enemy_hp_pool;
 }
