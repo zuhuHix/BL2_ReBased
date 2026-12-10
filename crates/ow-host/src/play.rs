@@ -4382,8 +4382,10 @@ impl PlayDrawer {
             return;
         }
 
-        // Slice K+: Once `StatusMenu.swf` is booted, warm `owRows` + `ItemCard` glyphs + Vulkan texture once.
+        // Slice K+: Once `StatusMenu.swf` is booted, warm `owRows` + `ItemCard` glyphs + Vulkan texture once
+        // (skipped if the player already opened Inventory early so stale startup state is never re-synced).
         if !self.prewarm_ui_synced
+            && !self.recorded_first_open
             && let (Some(ui), Some(view)) = (self.ui.as_mut(), self.prewarm_inventory_view.as_ref())
             && ui.is_bl2_inventory_ready()
         {
@@ -5307,7 +5309,7 @@ impl Drawer for PlayDrawer {
         let mut bl2_hud_ready = false;
         let mut bl2_inv_ready = false;
         if let Some(ui) = &mut self.ui {
-            if self.inventory_ui.is_some() {
+            if self.inventory_ui.is_some() || self.inv_presentation.is_closing_fade(false) {
                 ui.set_inventory_presentation(
                     self.inv_presentation.sway_yaw_deg(),
                     self.inv_presentation.sway_pitch_deg(),

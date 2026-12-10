@@ -25,7 +25,7 @@ use crate::hud_movie::{
     Bl2HudDriver, Bl2HudState, HUD_PREWARM_FRAMES, MissionTrackerState, UsePromptState,
     bar_frame_down, xp_frame,
 };
-use crate::inventory::{InventoryAmmoView, InventoryOverlayView};
+use crate::inventory::{InventoryAmmoView, InventoryOverlayView, InventoryPanelFocus};
 use crate::inventory_movie::{
     Bl2InventoryDriver, INVENTORY_PREWARM_FRAMES, InventoryVisualLayout,
     STATUS_MENU_STAGE_HEIGHT, STATUS_MENU_STAGE_WIDTH,
@@ -464,11 +464,14 @@ fn hash_ammo_pools(pools: &[InventoryAmmoView]) -> u64 {
 }
 
 /// Zero-allocation O(1) discrete Inventory cache key backed by `InventoryOverlayView::revision`
-/// plus external scalar inputs (`money`, `eridium`, `player_level`, `ammo_hash`, `inspect_open`,
-/// `compare_active`, and `hover_gen`).
+/// plus external scalar & selection inputs (`focus`, `equipped_cursor`, `selected_card_id`, `money`,
+/// `eridium`, `player_level`, `ammo_hash`, `inspect_open`, `compare_active`, and `hover_gen`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DiscreteInventoryKey {
     revision: u64,
+    focus: InventoryPanelFocus,
+    equipped_cursor: usize,
+    selected_card_id: Option<u64>,
     money: u32,
     eridium: u32,
     player_level: u32,
@@ -482,6 +485,9 @@ impl DiscreteInventoryKey {
     fn from_view(view: &InventoryOverlayView, hover_gen: u64) -> Self {
         Self {
             revision: view.revision,
+            focus: view.focus,
+            equipped_cursor: view.equipped_cursor,
+            selected_card_id: view.selected_card.as_ref().map(|c| c.id),
             money: view.money,
             eridium: view.eridium,
             player_level: view.player_level,
@@ -2411,6 +2417,28 @@ mod tests {
         assert!(
             validation_err.is_none(),
             "expected 0 wgpu validation errors, got {validation_err:?}"
+        );
+    }
+
+    #[test]
+    fn discrete_inventory_key_distinguishes_pre_open_weapon_slot_switch() {
+        let mut prewarm_inv = crate::inventory::InventoryState::with_starter_items(8, Vec::new());
+        prewarm_inv.open(Some(0));
+        let prewarm_view = prewarm_inv
+            .build_overlay_view(None, 250, 8, 8, &[0; 6], &[0; 6])
+            .expect("slot-0 prewarm view");
+
+        let mut live_inv = crate::inventory::InventoryState::with_starter_items(8, Vec::new());
+        live_inv.open(Some(1));
+        let live_view = live_inv
+            .build_overlay_view(None, 250, 8, 8, &[0; 6], &[0; 6])
+            .expect("slot-1 live view");
+
+        assert_eq!(prewarm_view.revision, live_view.revision);
+        assert_ne!(
+            DiscreteInventoryKey::from_view(&prewarm_view, 0),
+            DiscreteInventoryKey::from_view(&live_view, 0),
+            "switching active weapon before first open must miss prewarmed cache key"
         );
     }
 }
