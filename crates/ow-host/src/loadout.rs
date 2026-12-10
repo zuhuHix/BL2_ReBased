@@ -15,12 +15,21 @@
 //!   [`crate::weapon::evaluate`] (with `ow_items::stats::weapon_attributes` fallback when an install lacks full
 //!   `WillowGame.upk` reflection). The starter-family selection order and deterministic seed mixing are host choices
 //!   (**UNVERIFIED**).
+//! - **Base + DLC weapon registry discovery & arbitrary balance rolling (`WeaponRegistryScope`,
+//!   `discover_weapon_packages`, `list_weapon_balances`, `roll_weapon_balance`, `roll_all_weapon_balances_census`)**:
+//!   extends the `Startup.upk`-only starter fast path (`WeaponRegistryScope::BaseStartupOnly`) with an opt-in
+//!   `WeaponRegistryScope::BaseAndDlc` scan over `Startup.upk` plus installed `DLC/*/{Compat,Lic}/Content/**/*.upk`
+//!   packages (package census reference: `docs/verification/WEAPON_PARTS_CATALOG.md`, 369 weapon balances / 908 weapon
+//!   parts across base + 9 weapon DLCs: Anemone, Aster, Orchid, Sage, Iris, Gladiolus, Lobelia, Lilac, Allium). Host
+//!   package discovery, query resolution, family classification fallback, and census helpers are **UNVERIFIED** in the
+//!   running game.
 //! - **Gestalt fragment and skin material extraction (`extract_gestalt_parts_from_data`,
 //!   `extract_gestalt_parts_from_package`)**: reads `WeaponTypeDefinition.GestaltMesh`, walks the 9 weapon part slots
 //!   in `WEAPON_ALL_PARTS` order (matching `ow_inventory::gestalt` and `tools/weapon_assembly_oracle.py`), honours
 //!   `bIsGestaltMode` (class default `true` when untagged, **UNVERIFIED**), `GestaltModeSkeletalMeshName`,
 //!   `NongestaltSkeletalMesh` (when `bIsGestaltMode == false`), and `AdditionalGestaltModeSkeletalMeshNames`, and
-//!   reads `MaterialPartDefinition`'s `GestaltModeMaterial` (falling back to `Material`).
+//!   reads `MaterialPartDefinition`'s `GestaltModeMaterial` (falling back to `Material`). Multi-package rolling resolves
+//!   each weapon type and part through its owning `.upk` in `PathHolders` rather than assuming `Startup.upk`.
 //! - **Rarity display colours (`rarity_color_for_band`)**: host stand-in RGB palette (**UNVERIFIED**; the game's
 //!   `GlobalsDefinition.RarityLevelColors` RGBA bytes are not shipped in the repository).
 //! - **First-person weapon feel (`WeaponFeel`)**: deterministic critically-damped springs for fire kickback, equip
@@ -30,6 +39,7 @@
 //!   BL2's `ow_skills::phaselock` auto-aim magnetism cone with BL2's `1.0 s` `ReleaseBufferTime` `FizzleOut`
 //!   cooldown-pool drain/snap lifecycle and no fake mid-air orb; host stand-in, **UNVERIFIED**).
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -142,6 +152,16 @@ pub enum WeaponFamily {
 }
 
 impl WeaponFamily {
+    /// All 6 Borderlands 2 weapon archetype families in canonical order.
+    pub const ALL: [WeaponFamily; 6] = [
+        WeaponFamily::Pistol,
+        WeaponFamily::Smg,
+        WeaponFamily::AssaultRifle,
+        WeaponFamily::Shotgun,
+        WeaponFamily::SniperRifle,
+        WeaponFamily::Launcher,
+    ];
+
     /// Human-readable weapon family label.
     pub const fn label(self) -> &'static str {
         match self {
@@ -154,22 +174,124 @@ impl WeaponFamily {
         }
     }
 
-    /// Infers a weapon family from a UE3 balance or weapon-type object path (host heuristic, UNVERIFIED).
-    pub fn infer_from_path(path: &str) -> WeaponFamily {
-        let lower = path.to_ascii_lowercase();
-        if lower.contains("smg") || lower.contains("submachine") {
-            WeaponFamily::Smg
-        } else if lower.contains("shotgun") || lower.contains("_sg_") || lower.contains("weap_sg") {
-            WeaponFamily::Shotgun
-        } else if lower.contains("sniper") || lower.contains("_sr_") {
-            WeaponFamily::SniperRifle
-        } else if lower.contains("launcher") || lower.contains("rocket") || lower.contains("_rl_") {
-            WeaponFamily::Launcher
-        } else if lower.contains("assault") || lower.contains("rifle") || lower.contains("_ar_") {
-            WeaponFamily::AssaultRifle
-        } else {
-            WeaponFamily::Pistol
+    /// Decodes a `WeaponTypeDefinition.WeaponType` (`EWeaponType`) enum tag (`WT_*` name or byte index `0..=5`) into a
+    /// [`WeaponFamily`] (`ow_combat::second_wind` / `WillowGame.WeaponTypeDefinition`, **UNVERIFIED** in game).
+    pub fn from_weapon_type_tag(value: &Pv) -> Option<WeaponFamily> {
+        match value {
+            Pv::Str(s) => {
+                let norm = s.trim().rsplit('.').next().unwrap_or(s.trim()).to_ascii_lowercase();
+                match norm.as_str() {
+                    "wt_pistol" | "pistol" => Some(WeaponFamily::Pistol),
+                    "wt_shotgun" | "shotgun" => Some(WeaponFamily::Shotgun),
+                    "wt_smg" | "smg" => Some(WeaponFamily::Smg),
+                    "wt_sniperrifle" | "sniperrifle" | "sniper" => Some(WeaponFamily::SniperRifle),
+                    "wt_assaultrifle" | "assaultrifle" | "assault" => Some(WeaponFamily::AssaultRifle),
+                    "wt_rocketlauncher" | "rocketlauncher" | "launcher" => Some(WeaponFamily::Launcher),
+                    _ => None,
+                }
+            }
+            Pv::Int(i) => match *i {
+                0 => Some(WeaponFamily::Pistol),
+                1 => Some(WeaponFamily::Shotgun),
+                2 => Some(WeaponFamily::Smg),
+                3 => Some(WeaponFamily::SniperRifle),
+                4 => Some(WeaponFamily::AssaultRifle),
+                5 => Some(WeaponFamily::Launcher),
+                _ => None,
+            },
+            _ => None,
         }
+    }
+
+    /// Attempts to infer a weapon family from a UE3 balance, weapon-type, or gestalt-mesh object path across base and
+    /// DLC naming conventions (`GD_Weap_*`, `GD_Anemone_*`, `GD_Aster_*`, `GD_Orchid_*`, `GD_Sage_*`, `GD_Iris_*`,
+    /// `GD_Gladiolus_*`, `GD_Lobelia_*`, `GD_Lilac_*`, `GD_Allium_*`), returning `None` when no family token matches
+    /// (host heuristic, **UNVERIFIED**).
+    pub fn try_infer_from_path(path: &str) -> Option<WeaponFamily> {
+        let lower = path.to_ascii_lowercase();
+        let has_token = |tok: &str| {
+            lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|part| part == tok)
+        };
+        if lower.contains("smg") || lower.contains("submachine") {
+            Some(WeaponFamily::Smg)
+        } else if lower.contains("shotgun")
+            || lower.contains("_sg_")
+            || lower.contains("weap_sg")
+            || has_token("sg")
+        {
+            Some(WeaponFamily::Shotgun)
+        } else if lower.contains("sniper")
+            || lower.contains("_sr_")
+            || lower.contains("weap_sr")
+            || has_token("sr")
+        {
+            Some(WeaponFamily::SniperRifle)
+        } else if lower.contains("launcher")
+            || lower.contains("rocket")
+            || lower.contains("_rl_")
+            || lower.contains("weap_rl")
+            || has_token("rl")
+        {
+            Some(WeaponFamily::Launcher)
+        } else if lower.contains("assault")
+            || lower.contains("rifle")
+            || lower.contains("_ar_")
+            || lower.contains("weap_ar")
+            || has_token("ar")
+        {
+            Some(WeaponFamily::AssaultRifle)
+        } else if lower.contains("pistol")
+            || lower.contains("revolver")
+            || lower.contains("repeater")
+            || lower.contains("_pi_")
+            || lower.contains("weap_pi")
+            || has_token("pi")
+        {
+            Some(WeaponFamily::Pistol)
+        } else {
+            None
+        }
+    }
+
+    /// Infers a weapon family from a UE3 balance or weapon-type object path, defaulting to [`WeaponFamily::Pistol`]
+    /// when no family token matches (host heuristic, **UNVERIFIED**).
+    pub fn infer_from_path(path: &str) -> WeaponFamily {
+        Self::try_infer_from_path(path).unwrap_or(WeaponFamily::Pistol)
+    }
+
+    /// Classifies a weapon's family from its decoded `WeaponTypeDefinition` (`WeaponType` enum tag and `GestaltMesh`
+    /// path) plus its `WeaponTypeDefinition` and `WeaponBalanceDefinition` object paths (host heuristic, **UNVERIFIED**).
+    pub fn classify(
+        data: Option<&RollData>,
+        balance_path: Option<&str>,
+        weapon_type_path: Option<&str>,
+    ) -> WeaponFamily {
+        if let (Some(d), Some(wt)) = (data, weapon_type_path.filter(|s| !s.is_empty()))
+            && let Some(props) = d.get(wt)
+            && let Some(fam) = Self::from_weapon_type_tag(props.at("WeaponType"))
+        {
+            return fam;
+        }
+        if let Some(wt) = weapon_type_path.filter(|s| !s.is_empty())
+            && let Some(fam) = Self::try_infer_from_path(wt)
+        {
+            return fam;
+        }
+        if let Some(bal) = balance_path.filter(|s| !s.is_empty())
+            && let Some(fam) = Self::try_infer_from_path(bal)
+        {
+            return fam;
+        }
+        if let (Some(d), Some(wt)) = (data, weapon_type_path.filter(|s| !s.is_empty()))
+            && let Some(props) = d.get(wt)
+            && let Some(gestalt) = props.at("GestaltMesh").as_str()
+            && let Some(fam) = Self::try_infer_from_path(gestalt)
+        {
+            return fam;
+        }
+        WeaponFamily::Pistol
     }
 }
 
@@ -240,8 +362,9 @@ pub fn rarity_color_for_band(rarity_name: &str) -> [f32; 3] {
 // Gestalt part & skin material extraction
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Extracted gestalt mesh definition path, part fragment names, manufacturer skin material path, and per-part
-/// `MaterialVectorParameterValues` overrides (walked in `WEAPON_ALL_PARTS` order, later part wins) for one weapon.
+/// Extracted gestalt mesh definition path, part fragment names, non-gestalt skeletal mesh paths, manufacturer skin
+/// material path, and per-part `MaterialVectorParameterValues` overrides (walked in `WEAPON_ALL_PARTS` order, later
+/// part wins) for one weapon.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GestaltParts {
@@ -249,6 +372,9 @@ pub struct GestaltParts {
     pub gestalt_def_path: Option<String>,
     /// Gestalt fragment names walked in `WEAPON_ALL_PARTS` order (9 weapon part slots, unique, non-`"None"`).
     pub gestalt_fragments: Vec<String>,
+    /// Full UE3 object paths of `NongestaltSkeletalMesh` references on parts with `bIsGestaltMode == false`
+    /// (walked in `WEAPON_ALL_PARTS` order, unique, non-`"None"`).
+    pub nongestalt_meshes: Vec<String>,
     /// Skin material path from `MaterialPartDefinition` (`GestaltModeMaterial` preferred, else `Material`).
     pub skin_material_path: Option<String>,
     /// Linear RGBA vector parameter overrides from `WillowInventoryPartDefinition.MaterialVectorParameterValues`
@@ -367,24 +493,227 @@ fn collect_part_vector_overrides_from_entries(
     }
 }
 
-fn part_vector_typer() -> SchemaTyper {
+/// Bounded LRU cache of loaded [`Package`]s keyed by file path, used when reading part properties (such as
+/// `MaterialVectorParameterValues`, dynamic-array `AdditionalGestaltModeSkeletalMeshNames`, or case-folded DLC
+/// fallbacks) from each export's owning base or DLC `.upk` without pinning hundreds of packages in memory at once.
+struct PackageCache {
+    entries: Vec<(PathBuf, Arc<Package>)>,
+    capacity: usize,
+}
+
+impl PackageCache {
+    fn new(capacity: usize) -> Self {
+        Self { entries: Vec::with_capacity(capacity.min(64)), capacity: capacity.max(1) }
+    }
+
+    fn insert(&mut self, path: PathBuf, pkg: Arc<Package>) {
+        if let Some(pos) = self.entries.iter().position(|(p, _)| p == &path) {
+            self.entries.remove(pos);
+        }
+        self.entries.insert(0, (path, pkg));
+        if self.entries.len() > self.capacity {
+            self.entries.truncate(self.capacity);
+        }
+    }
+
+    fn get_or_load(&mut self, path: &Path) -> Option<Arc<Package>> {
+        if let Some(pos) = self.entries.iter().position(|(p, _)| p == path) {
+            let entry = self.entries.remove(pos);
+            let pkg = Arc::clone(&entry.1);
+            self.entries.insert(0, entry);
+            return Some(pkg);
+        }
+        let pkg = Package::load(path).ok()?;
+        self.insert(path.to_path_buf(), Arc::clone(&pkg));
+        Some(pkg)
+    }
+}
+
+fn gestalt_and_vector_typer() -> SchemaTyper {
     let mut typer = SchemaTyper::new_empty();
-    let _ = typer.add_text("MaterialVectorParameterValues=StructProperty:VectorParameterValue\n");
+    let _ = typer.add_text(
+        "AdditionalGestaltModeSkeletalMeshNames=NameProperty\n\
+         MaterialVectorParameterValues=StructProperty:VectorParameterValue\n",
+    );
     typer
 }
 
-/// Walks `parts` in `WEAPON_ALL_PARTS` order and reads each part's `MaterialVectorParameterValues` directly from the
-/// scanned `.upk` packages (linear RGBA, later part wins; `docs/verification/NATIVE_WEAPON_VISUALS.md`, **UNVERIFIED**).
-fn extract_part_vector_overrides_from_holders(
-    holders: &DetMap<String, (PathBuf, i32)>,
-    packages: &DetMap<PathBuf, Arc<Package>>,
-    parts: &[(WeaponSlot, String)],
-) -> Vec<(String, [f32; 4])> {
-    if holders.is_empty() || packages.is_empty() || parts.is_empty() {
-        return Vec::new();
+fn gestalt_fallback_typer() -> SchemaTyper {
+    let mut typer = SchemaTyper::new_empty();
+    let _ = typer.add_text("AdditionalGestaltModeSkeletalMeshNames=NameProperty\n");
+    typer
+}
+
+fn lookup_holder<'a>(
+    holders: &'a DetMap<String, (PathBuf, i32)>,
+    object_path: &str,
+) -> Option<&'a (PathBuf, i32)> {
+    let lower = object_path.to_ascii_lowercase();
+    if let Some(hit) = holders.get(&lower) {
+        return Some(hit);
     }
-    let typer = part_vector_typer();
-    let mut out = Vec::new();
+    if lower.contains(':') {
+        let dotted = lower.replace(':', ".");
+        if let Some(hit) = holders.get(&dotted) {
+            return Some(hit);
+        }
+        if let Some((_, tail)) = lower.rsplit_once(':')
+            && let Some(hit) = holders.get(tail)
+        {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn build_holder_index(census_input: &CensusInput) -> DetMap<String, (PathBuf, i32)> {
+    let mut holders: DetMap<String, (PathBuf, i32)> = DetMap::new();
+    for entry in &census_input.paths {
+        if let Some(holder) = entry.holders.first() {
+            holders
+                .entry(entry.path.to_ascii_lowercase())
+                .or_insert_with(|| (holder.file.clone(), holder.export));
+        }
+    }
+    holders
+}
+
+fn extract_gestalt_from_package_export(
+    pkg: &Package,
+    export_idx: i32,
+    slot: WeaponSlot,
+    typer: &SchemaTyper,
+    fallback_typer: &SchemaTyper,
+    out: &mut GestaltParts,
+) {
+    let Ok(tagged) = props::read_tagged(pkg, export_idx, 4, typer)
+        .or_else(|_| props::read_tagged(pkg, export_idx, 4, fallback_typer))
+    else {
+        return;
+    };
+
+    let mut is_gestalt_mode = true;
+    let mut gestalt_name: Option<String> = None;
+    let mut nongestalt_path: Option<String> = None;
+    let mut nongestalt_name: Option<String> = None;
+    let mut additional_indexed: Vec<(i32, String)> = Vec::new();
+    let mut gestalt_mode_material: Option<String> = None;
+    let mut fallback_material: Option<String> = None;
+
+    for entry in &tagged.entries {
+        match (entry.name.as_str(), &entry.value) {
+            ("bIsGestaltMode", PropValue::Bool(b)) => is_gestalt_mode = *b,
+            ("GestaltModeSkeletalMeshName", PropValue::Name(n) | PropValue::Str(n)) => {
+                gestalt_name = clean_fragment_name(n);
+            }
+            ("NongestaltSkeletalMesh", PropValue::Object(r)) if *r != 0 => {
+                if let Ok(path) = pkg.path_of(*r)
+                    && !path.is_empty()
+                {
+                    nongestalt_name = clean_fragment_name(short_name(&path));
+                    nongestalt_path = Some(path);
+                }
+            }
+            ("AdditionalGestaltModeSkeletalMeshNames", PropValue::Name(n) | PropValue::Str(n)) => {
+                if let Some(cleaned) = clean_fragment_name(n) {
+                    additional_indexed.push((entry.index, cleaned));
+                }
+            }
+            ("AdditionalGestaltModeSkeletalMeshNames", PropValue::Array(items)) => {
+                for (sub_i, item) in items.iter().enumerate() {
+                    if let PropValue::Name(n) | PropValue::Str(n) = item
+                        && let Some(cleaned) = clean_fragment_name(n)
+                    {
+                        let idx = i32::try_from(sub_i).unwrap_or(i32::MAX);
+                        additional_indexed.push((idx, cleaned));
+                    }
+                }
+            }
+            ("GestaltModeMaterial", PropValue::Object(r)) if *r != 0 => {
+                if let Ok(path) = pkg.path_of(*r)
+                    && !path.is_empty()
+                {
+                    gestalt_mode_material = Some(path);
+                }
+            }
+            ("Material", PropValue::Object(r)) if *r != 0 => {
+                if let Ok(path) = pkg.path_of(*r)
+                    && !path.is_empty()
+                {
+                    fallback_material = Some(path);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    collect_part_vector_overrides_from_entries(&tagged.entries, &mut out.part_vector_overrides);
+
+    if !is_gestalt_mode
+        && let Some(ng_path) = nongestalt_path
+        && !out.nongestalt_meshes.iter().any(|existing| existing == &ng_path)
+    {
+        out.nongestalt_meshes.push(ng_path);
+    }
+
+    let primary = if is_gestalt_mode { gestalt_name } else { nongestalt_name };
+    if let Some(primary_name) = primary {
+        push_unique_fragment(&mut out.gestalt_fragments, Some(primary_name));
+        additional_indexed.sort_by_key(|(idx, _)| *idx);
+        for (_, extra) in additional_indexed {
+            push_unique_fragment(&mut out.gestalt_fragments, Some(extra));
+        }
+    }
+
+    if slot == WeaponSlot::Material
+        && let Some(m) = gestalt_mode_material.or(fallback_material)
+    {
+        out.skin_material_path = Some(m);
+    }
+}
+
+/// Extracts [`GestaltParts`] (including `NongestaltSkeletalMesh` full paths, dynamic-array
+/// `AdditionalGestaltModeSkeletalMeshNames`, `MaterialPartDefinition` skin materials, and per-part
+/// `MaterialVectorParameterValues` overrides) across multi-package Base + DLC registries by resolving each
+/// `WeaponTypeDefinition` and part export through its owning `.upk` in `holders` (with [`RollData`] as fallback).
+fn extract_gestalt_parts_from_holders_and_data(
+    data: Option<&RollData>,
+    holders: &DetMap<String, (PathBuf, i32)>,
+    packages: &mut PackageCache,
+    weapon_type: &str,
+    parts: &[(WeaponSlot, String)],
+) -> GestaltParts {
+    let typer = gestalt_and_vector_typer();
+    let fallback_typer = gestalt_fallback_typer();
+    let mut out = GestaltParts::default();
+
+    if !weapon_type.is_empty() {
+        if let Some(d) = data
+            && let Some(wt_props) = d.get(weapon_type)
+            && let Some(g) = wt_props.at("GestaltMesh").as_str()
+            && !g.is_empty()
+        {
+            out.gestalt_def_path = Some(g.to_string());
+        }
+        if out.gestalt_def_path.is_none()
+            && let Some((file, export_idx)) = lookup_holder(holders, weapon_type)
+            && let Some(pkg) = packages.get_or_load(file)
+            && let Ok(tagged) = props::read_tagged(&pkg, *export_idx, 4, &typer)
+                .or_else(|_| props::read_tagged(&pkg, *export_idx, 4, &fallback_typer))
+        {
+            for entry in &tagged.entries {
+                if entry.name == "GestaltMesh"
+                    && let PropValue::Object(r) = entry.value
+                    && r != 0
+                    && let Ok(path) = pkg.path_of(r)
+                    && !path.is_empty()
+                {
+                    out.gestalt_def_path = Some(path);
+                }
+            }
+        }
+    }
+
     for &(slot, _field_name) in &GESTALT_WALK_SLOTS {
         let Some((_, part_path)) = parts.iter().find(|(s, _)| *s == slot) else {
             continue;
@@ -392,19 +721,29 @@ fn extract_part_vector_overrides_from_holders(
         if part_path.is_empty() || part_is_none_placeholder(part_path) {
             continue;
         }
-        let lower = part_path.to_ascii_lowercase();
-        let found = holders.get(&lower).or_else(|| {
-            lower
-                .rsplit_once(':')
-                .and_then(|(_, tail)| holders.get(tail))
-        });
-        if let Some((file, export_idx)) = found
-            && let Some(pkg) = packages.get(file)
-            && let Ok(tagged) = props::read_tagged(pkg, *export_idx, 4, &typer)
+        if let Some((file, export_idx)) = lookup_holder(holders, part_path)
+            && let Some(pkg) = packages.get_or_load(file)
         {
-            collect_part_vector_overrides_from_entries(&tagged.entries, &mut out);
+            extract_gestalt_from_package_export(&pkg, *export_idx, slot, &typer, &fallback_typer, &mut out);
+        } else if let Some(d) = data {
+            // Fallback to RollData if the part wasn't present in the holder index.
+            let single = extract_gestalt_parts_from_data(d, "", &[(slot, part_path.clone())]);
+            for frag in single.gestalt_fragments {
+                push_unique_fragment(&mut out.gestalt_fragments, Some(frag));
+            }
+            for ng in single.nongestalt_meshes {
+                if !out.nongestalt_meshes.iter().any(|existing| existing == &ng) {
+                    out.nongestalt_meshes.push(ng);
+                }
+            }
+            if slot == WeaponSlot::Material
+                && let Some(m) = single.skin_material_path
+            {
+                out.skin_material_path = Some(m);
+            }
         }
     }
+
     out
 }
 
@@ -459,6 +798,11 @@ pub fn extract_gestalt_parts_from_data(
                 .as_str()
                 .and_then(clean_fragment_name)
         } else {
+            if let Some(ng_path) = props.at("NongestaltSkeletalMesh").as_str().filter(|s| !s.is_empty())
+                && !out.nongestalt_meshes.iter().any(|existing| existing == ng_path)
+            {
+                out.nongestalt_meshes.push(ng_path.to_string());
+            }
             props
                 .at("NongestaltSkeletalMesh")
                 .as_str()
@@ -527,18 +871,14 @@ pub fn extract_gestalt_parts_from_package(
     weapon_type: &str,
     parts: &[(WeaponSlot, String)],
 ) -> GestaltParts {
-    let mut typer = SchemaTyper::new_empty();
-    let _ = typer.add_text(
-        "AdditionalGestaltModeSkeletalMeshNames=NameProperty\n\
-         MaterialVectorParameterValues=StructProperty:VectorParameterValue\n",
-    );
-    let mut fallback_typer = SchemaTyper::new_empty();
-    let _ = fallback_typer.add_text("AdditionalGestaltModeSkeletalMeshNames=NameProperty\n");
+    let typer = gestalt_and_vector_typer();
+    let fallback_typer = gestalt_fallback_typer();
 
     let mut out = GestaltParts::default();
     if !weapon_type.is_empty()
         && let Some(export_idx) = find_export_in_package(pkg, weapon_type)
         && let Ok(tagged) = props::read_tagged(pkg, export_idx, 4, &typer)
+            .or_else(|_| props::read_tagged(pkg, export_idx, 4, &fallback_typer))
     {
         for entry in &tagged.entries {
             if entry.name == "GestaltMesh"
@@ -562,79 +902,7 @@ pub fn extract_gestalt_parts_from_package(
         let Some(export_idx) = find_export_in_package(pkg, part_path) else {
             continue;
         };
-        let Ok(tagged) = props::read_tagged(pkg, export_idx, 4, &typer)
-            .or_else(|_| props::read_tagged(pkg, export_idx, 4, &fallback_typer))
-        else {
-            continue;
-        };
-
-        let mut is_gestalt_mode = true;
-        let mut gestalt_name: Option<String> = None;
-        let mut nongestalt_name: Option<String> = None;
-        let mut additional_indexed: Vec<(i32, String)> = Vec::new();
-        let mut gestalt_mode_material: Option<String> = None;
-        let mut fallback_material: Option<String> = None;
-
-        for entry in &tagged.entries {
-            match (entry.name.as_str(), &entry.value) {
-                ("bIsGestaltMode", PropValue::Bool(b)) => is_gestalt_mode = *b,
-                ("GestaltModeSkeletalMeshName", PropValue::Name(n) | PropValue::Str(n)) => {
-                    gestalt_name = clean_fragment_name(n);
-                }
-                ("NongestaltSkeletalMesh", PropValue::Object(r)) if *r != 0 => {
-                    if let Ok(path) = pkg.path_of(*r) {
-                        nongestalt_name = clean_fragment_name(short_name(&path));
-                    }
-                }
-                ("AdditionalGestaltModeSkeletalMeshNames", PropValue::Name(n) | PropValue::Str(n)) => {
-                    if let Some(cleaned) = clean_fragment_name(n) {
-                        additional_indexed.push((entry.index, cleaned));
-                    }
-                }
-                ("AdditionalGestaltModeSkeletalMeshNames", PropValue::Array(items)) => {
-                    for (sub_i, item) in items.iter().enumerate() {
-                        if let PropValue::Name(n) | PropValue::Str(n) = item
-                            && let Some(cleaned) = clean_fragment_name(n)
-                        {
-                            let idx = i32::try_from(sub_i).unwrap_or(i32::MAX);
-                            additional_indexed.push((idx, cleaned));
-                        }
-                    }
-                }
-                ("GestaltModeMaterial", PropValue::Object(r)) if *r != 0 => {
-                    if let Ok(path) = pkg.path_of(*r)
-                        && !path.is_empty()
-                    {
-                        gestalt_mode_material = Some(path);
-                    }
-                }
-                ("Material", PropValue::Object(r)) if *r != 0 => {
-                    if let Ok(path) = pkg.path_of(*r)
-                        && !path.is_empty()
-                    {
-                        fallback_material = Some(path);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        collect_part_vector_overrides_from_entries(&tagged.entries, &mut out.part_vector_overrides);
-
-        let primary = if is_gestalt_mode { gestalt_name } else { nongestalt_name };
-        if let Some(primary_name) = primary {
-            push_unique_fragment(&mut out.gestalt_fragments, Some(primary_name));
-            additional_indexed.sort_by_key(|(idx, _)| *idx);
-            for (_, extra) in additional_indexed {
-                push_unique_fragment(&mut out.gestalt_fragments, Some(extra));
-            }
-        }
-
-        if slot == WeaponSlot::Material {
-            if let Some(m) = gestalt_mode_material.or(fallback_material) {
-                out.skin_material_path = Some(m);
-            }
-        }
+        extract_gestalt_from_package_export(pkg, export_idx, slot, &typer, &fallback_typer, &mut out);
     }
 
     out
@@ -666,6 +934,9 @@ pub struct LoadoutSlot {
     pub gestalt_def_path: Option<String>,
     /// Gestalt fragment names walked in `WEAPON_ALL_PARTS` order.
     pub gestalt_fragments: Vec<String>,
+    /// Full UE3 object paths of `NongestaltSkeletalMesh` references on parts with `bIsGestaltMode == false`
+    /// (walked in `WEAPON_ALL_PARTS` order).
+    pub nongestalt_meshes: Vec<String>,
     /// Manufacturer skin material object path from `MaterialPartDefinition` (`GestaltModeMaterial` / `Material`).
     pub skin_material_path: Option<String>,
     /// Linear RGBA vector parameter overrides from each part's `MaterialVectorParameterValues` (walked in
@@ -726,6 +997,7 @@ impl LoadoutSlot {
             stats,
             gestalt_def_path: gestalt.gestalt_def_path,
             gestalt_fragments: gestalt.gestalt_fragments,
+            nongestalt_meshes: gestalt.nongestalt_meshes,
             skin_material_path: gestalt.skin_material_path,
             part_vector_overrides: gestalt.part_vector_overrides,
             gun,
@@ -983,11 +1255,74 @@ impl AttrWorld for RollAttrWorld {
     }
 }
 
-fn resolve_cooked_dir(path: &Path) -> PathBuf {
-    if let Ok(Some(found)) = ow_core::install::cooked_folder(path) {
-        return found;
+/// UE3 cooked package magic tag (`0x9E2A83C1`, little-endian `[0xC1, 0x83, 0x2A, 0x9E]`; matches
+/// `ow_container::chunks::PACKAGE_TAG`).
+const UE3_PACKAGE_MAGIC_LE: [u8; 4] = [0xC1, 0x83, 0x2A, 0x9E];
+
+/// Maximum number of per-balance failure summaries retained in [`WeaponCensusReport::failures`].
+pub const MAX_CENSUS_FAILURE_SUMMARIES: usize = 64;
+
+/// Scope of installed `.upk` packages scanned by weapon-registry discovery (host scope selector, **UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum WeaponRegistryScope {
+    /// Fast path: `Startup.upk` only (or `.upk` files directly inside a synthetic test folder), keeping Sanctuary
+    /// startup time unchanged.
+    #[default]
+    BaseStartupOnly,
+    /// Full Base + DLC scan: `Startup.upk` plus installed `DLC/*/{Compat,Lic}/Content/**/*.upk` packages with valid
+    /// UE3 package magic (skipping non-UPK / invalid-magic files such as `Mancana_Textures_Meta.upk`).
+    /// Package census reference: `docs/verification/WEAPON_PARTS_CATALOG.md` (369 balances / 908 parts across base +
+    /// Anemone, Aster, Orchid, Sage, Iris, Gladiolus, Lobelia, Lilac, Allium).
+    BaseAndDlc,
+}
+
+/// One discovered weapon balance entry returned by [`list_weapon_balances`] (host catalog entry, **UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeaponCatalogEntry {
+    pub balance_path: String,
+    pub family: WeaponFamily,
+    pub source_package: PathBuf,
+}
+
+/// One bounded failure summary recorded by [`roll_all_weapon_balances_census`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeaponCensusFailure {
+    pub balance_path: String,
+    pub family: WeaponFamily,
+    pub reason: String,
+}
+
+/// Aggregate roll and visual-extraction coverage summary returned by [`roll_all_weapon_balances_census`]
+/// (host diagnostic census, **UNVERIFIED**; package census reference: `docs/verification/WEAPON_PARTS_CATALOG.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeaponCensusReport {
+    pub scope: WeaponRegistryScope,
+    pub packages_scanned: usize,
+    pub total_balances: usize,
+    pub rolled_ok: usize,
+    pub with_gestalt_or_mesh: usize,
+    pub with_material: usize,
+    pub per_family_counts: DetMap<WeaponFamily, usize>,
+    pub per_family_rolled_ok: DetMap<WeaponFamily, usize>,
+    pub failures: Vec<WeaponCensusFailure>,
+    pub total_failures: usize,
+}
+
+fn resolve_cooked_and_content_root(path: &Path) -> (PathBuf, PathBuf) {
+    if let Ok(Some(cooked)) = ow_core::install::cooked_folder(path) {
+        let content = ow_core::install::content_root(path)
+            .unwrap_or_else(|_| path.to_path_buf());
+        return (cooked, content);
     }
-    path.to_path_buf()
+    if ow_core::install::ends_with(path, "WillowGame/CookedPCConsole")
+        && let Some(content) = path.parent().and_then(Path::parent)
+    {
+        return (path.to_path_buf(), content.to_path_buf());
+    }
+    let content = ow_core::install::content_root(path)
+        .unwrap_or_else(|_| path.to_path_buf());
+    (path.to_path_buf(), content)
 }
 
 fn is_upk_file(path: &Path) -> bool {
@@ -998,75 +1333,259 @@ fn is_upk_file(path: &Path) -> bool {
             .is_some_and(|e| e.eq_ignore_ascii_case("upk"))
 }
 
-/// Scans `Startup.upk` (fast path on a real Borderlands 2 install, which holds all base-game weapon balances, parts,
-/// name parts, manufacturers, and `GD_Globals.General.Globals`) or all `.upk` files directly inside `cooked`
-/// (synthetic test directories) into a [`CensusInput`] and retains the loaded [`Package`]s for direct part-property
-/// reads such as `MaterialVectorParameterValues`.
-fn build_fast_weapon_census_with_packages(
-    cooked: &Path,
-) -> (CensusInput, DetMap<PathBuf, Arc<Package>>, Vec<String>) {
-    let mut diagnostics = Vec::new();
+/// Checks whether `path` begins with the 4-byte UE3 package tag (`0x9E2A83C1`), cleanly rejecting non-UPK / bad-magic
+/// files (e.g. `Mancana_Textures_Meta.upk` and `Mancana_Textures_Data.upk`) without reading or decompressing them.
+fn has_valid_upk_magic(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && magic == UE3_PACKAGE_MAGIC_LE
+}
+
+fn is_non_weapon_dlc_package_name(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return true;
+    };
+    let lower = stem.to_ascii_lowercase();
+    lower.starts_with("guidcache") || lower.starts_with("cd_")
+}
+
+fn collect_valid_upks_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .map(|e| {
+            let p = e.path();
+            let key = e.file_name().to_string_lossy().to_ascii_lowercase();
+            (key, p)
+        })
+        .collect();
+    children.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (_, p) in children {
+        if p.is_dir() {
+            collect_valid_upks_recursive(&p, out);
+        } else if is_upk_file(&p) && !is_non_weapon_dlc_package_name(&p) && has_valid_upk_magic(&p) {
+            out.push(p);
+        }
+    }
+}
+
+/// Discovers installed weapon-data `.upk` packages under `cooked_or_install` for `scope`, skipping non-UPK and
+/// invalid-magic files cleanly (host discovery helper, **UNVERIFIED**).
+///
+/// Supports both Windows mixed-case (`WillowGame/CookedPCConsole` + `DLC/`) and Linux lowercase
+/// (`steamassets/willowgame/cookedpcconsole` + `steamassets/dlc/`) install layouts via `ow_core::install`, accepts
+/// either the install root or the cooked folder directly, and gracefully tolerates installs with no `DLC/` directory.
+pub fn discover_weapon_packages(cooked_or_install: &Path, scope: WeaponRegistryScope) -> Vec<PathBuf> {
+    let (cooked, content_root) = resolve_cooked_and_content_root(cooked_or_install);
     let mut files: Vec<PathBuf> = Vec::new();
 
-    if let Ok(startup) = ow_core::install::resolve_or_join(cooked, "Startup.upk")
-        && startup.is_file()
+    if let Ok(Some(startup)) = ow_core::install::resolve_child(&cooked, "Startup.upk")
+        && is_upk_file(&startup)
+        && has_valid_upk_magic(&startup)
     {
         files.push(startup);
-    } else if let Ok(entries) = std::fs::read_dir(cooked) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if is_upk_file(&p) {
-                files.push(p);
-            }
-        }
-        files.sort();
+    } else if let Ok(entries) = std::fs::read_dir(&cooked) {
+        let mut base_upks: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let p = entry.path();
+                if is_upk_file(&p) && has_valid_upk_magic(&p) {
+                    let key = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    Some((key, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        base_upks.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        files.extend(base_upks.into_iter().map(|(_, p)| p));
     }
 
-    let root = cooked.to_path_buf();
-    let mut input = CensusInput::new(root);
+    if scope == WeaponRegistryScope::BaseAndDlc
+        && let Ok(Some(dlc_root)) = ow_core::install::resolve_child(&content_root, "DLC")
+        && dlc_root.is_dir()
+        && let Ok(dlc_entries) = std::fs::read_dir(&dlc_root)
+    {
+        let mut dlc_dirs: Vec<(String, PathBuf)> = dlc_entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.is_dir() {
+                    let key = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    Some((key, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        dlc_dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        for (_, dlc_dir) in dlc_dirs {
+            for branch in ["Compat", "Lic"] {
+                if let Ok(Some(branch_dir)) = ow_core::install::resolve_child(&dlc_dir, branch)
+                    && branch_dir.is_dir()
+                    && let Ok(Some(content_dir)) = ow_core::install::resolve_child(&branch_dir, "Content")
+                    && content_dir.is_dir()
+                {
+                    collect_valid_upks_recursive(&content_dir, &mut files);
+                }
+            }
+        }
+    }
+
+    files
+}
+
+fn is_weapon_registry_class(class: &str) -> bool {
+    let short = class.rsplit('.').next().unwrap_or(class);
+    short.ends_with("WeaponBalanceDefinition")
+        || short.ends_with("WeaponTypeDefinition")
+        || matches!(
+            short,
+            "WeaponPartDefinition"
+                | "WeaponPartListCollectionDefinition"
+                | "WeaponPartListDefinition"
+                | "WeaponNamePartDefinition"
+                | "ManufacturerDefinition"
+                | "GestaltSkeletalMeshDefinition"
+        )
+}
+
+struct ScannedPackageExports {
+    file: PathBuf,
+    pkg: Option<Arc<Package>>,
+    defaults: Vec<(String, String)>,
+    exports: Vec<(String, String, i32)>,
+    load_error: Option<String>,
+}
+
+fn scan_one_package_exports(file: &Path, retain_if_weapon: bool) -> ScannedPackageExports {
+    let pkg = match Package::load(file) {
+        Ok(p) => p,
+        Err(e) => {
+            return ScannedPackageExports {
+                file: file.to_path_buf(),
+                pkg: None,
+                defaults: Vec::new(),
+                exports: Vec::new(),
+                load_error: Some(format!("ow-package: {e}")),
+            };
+        }
+    };
+    let mut defaults = Vec::new();
+    let mut exports = Vec::new();
+    let mut has_weapon_exports = false;
+    for idx in 1..=pkg.exports.len() {
+        let Ok(export_i32) = i32::try_from(idx) else {
+            break;
+        };
+        let Ok(path) = pkg.path_of(export_i32) else {
+            continue;
+        };
+        let class_ref = pkg.exports[idx - 1].class;
+        let class = if class_ref == 0 {
+            "Class".to_string()
+        } else {
+            pkg.path_of(class_ref).unwrap_or_default()
+        };
+        if path.split('.').any(|seg| seg.starts_with("Default__")) {
+            defaults.push((path, class));
+            continue;
+        }
+        if !has_weapon_exports && is_weapon_registry_class(&class) {
+            has_weapon_exports = true;
+        }
+        exports.push((path, class, export_i32));
+    }
+    ScannedPackageExports {
+        file: file.to_path_buf(),
+        pkg: if retain_if_weapon && has_weapon_exports { Some(pkg) } else { None },
+        defaults,
+        exports,
+        load_error: None,
+    }
+}
+
+/// Scans discovered weapon `.upk` packages for `scope` into a deterministic [`CensusInput`] and bounded
+/// [`PackageCache`] (preserving the fast single-file `Startup.upk` path for `BaseStartupOnly` and scanning DLC
+/// packages in parallel with deterministic merge order for `BaseAndDlc`).
+fn build_weapon_census_with_packages(
+    cooked_or_install: &Path,
+    scope: WeaponRegistryScope,
+) -> (CensusInput, PackageCache, Vec<String>) {
+    let (cooked, content_root) = resolve_cooked_and_content_root(cooked_or_install);
+    let files = discover_weapon_packages(cooked_or_install, scope);
+    let mut diagnostics = Vec::new();
+
+    let census_root = match scope {
+        WeaponRegistryScope::BaseStartupOnly => cooked,
+        WeaponRegistryScope::BaseAndDlc => content_root,
+    };
+    let mut input = CensusInput::new(census_root);
     input.files = files.clone();
+
+    let scanned: Vec<ScannedPackageExports> = if files.len() <= 2 {
+        files.iter().map(|f| scan_one_package_exports(f, true)).collect()
+    } else {
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(files.len());
+        let chunk_size = files.len().div_ceil(worker_count);
+        let mut per_chunk: Vec<Vec<ScannedPackageExports>> = std::thread::scope(|s| {
+            let handles: Vec<_> = files
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|f| scan_one_package_exports(f, false))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        let mut flat = Vec::with_capacity(files.len());
+        for chunk in per_chunk.drain(..) {
+            flat.extend(chunk);
+        }
+        flat
+    };
 
     let mut holders_by_path: DetMap<String, Vec<Holder>> = DetMap::new();
     let mut path_order: Vec<String> = Vec::new();
     let mut seen_paths: DetSet<String> = DetSet::new();
-    let mut loaded_packages: DetMap<PathBuf, Arc<Package>> = DetMap::new();
+    let mut pkg_cache = PackageCache::new(24);
 
-    for file in &files {
-        let pkg = match Package::load(file) {
-            Ok(p) => p,
-            Err(e) => {
-                let msg = format!("ow-package: {e}");
-                diagnostics.push(format!("skipping {}: {msg}", file.display()));
-                input.load_failures.push((file.clone(), msg));
-                continue;
-            }
-        };
-        for idx in 1..=pkg.exports.len() {
-            let Ok(export_i32) = i32::try_from(idx) else {
-                break;
-            };
-            let Ok(path) = pkg.path_of(export_i32) else {
-                continue;
-            };
-            let class_ref = pkg.exports[idx - 1].class;
-            let class = if class_ref == 0 {
-                "Class".to_string()
-            } else {
-                pkg.path_of(class_ref).unwrap_or_default()
-            };
-            if path.split('.').any(|seg| seg.starts_with("Default__")) {
-                input.defaults.push((path, class));
-                continue;
-            }
+    for item in scanned {
+        if let Some(msg) = item.load_error {
+            diagnostics.push(format!("skipping {}: {msg}", item.file.display()));
+            input.load_failures.push((item.file, msg));
+            continue;
+        }
+        input.defaults.extend(item.defaults);
+        for (path, class, export_i32) in item.exports {
             if seen_paths.insert(path.clone()) {
                 path_order.push(path.clone());
             }
             holders_by_path
                 .entry(path)
                 .or_default()
-                .push(Holder::new(file.clone(), class, export_i32));
+                .push(Holder::new(item.file.clone(), class, export_i32));
         }
-        loaded_packages.insert(file.clone(), pkg);
+        if let Some(pkg) = item.pkg {
+            pkg_cache.insert(item.file, pkg);
+        }
     }
 
     input.paths = path_order
@@ -1074,12 +1593,13 @@ fn build_fast_weapon_census_with_packages(
         .filter_map(|p| holders_by_path.remove(&p).map(|h| PathHolders::new(p, h)))
         .collect();
 
-    (input, loaded_packages, diagnostics)
+    (input, pkg_cache, diagnostics)
 }
 
 #[cfg(test)]
 fn build_fast_weapon_census(cooked: &Path) -> (CensusInput, Vec<String>) {
-    let (input, _packages, diagnostics) = build_fast_weapon_census_with_packages(cooked);
+    let (input, _packages, diagnostics) =
+        build_weapon_census_with_packages(cooked, WeaponRegistryScope::BaseStartupOnly);
     (input, diagnostics)
 }
 
@@ -1279,7 +1799,7 @@ fn is_preferred_starter_balance(path: &str, record: &Pv) -> bool {
 
 /// Groups rollable weapon balance paths from `reg` by [`WeaponFamily`], placing preferred regular player weapon
 /// balances ahead of fallback weapon balances in deterministic sorted order.
-fn weapon_balances_by_family(reg: &Registry) -> DetMap<WeaponFamily, Vec<String>> {
+fn weapon_balances_by_family(reg: &Registry, data: Option<&RollData>) -> DetMap<WeaponFamily, Vec<String>> {
     let mut preferred: DetMap<WeaponFamily, Vec<String>> = DetMap::new();
     let mut fallback: DetMap<WeaponFamily, Vec<String>> = DetMap::new();
     if let Pv::Map(balances) = reg.tree().at("balances") {
@@ -1287,12 +1807,8 @@ fn weapon_balances_by_family(reg: &Registry) -> DetMap<WeaponFamily, Vec<String>
             if record.at("kind").as_str() != Some("weapon") {
                 continue;
             }
-            let def_path = record.at("inventory_definition").as_str().unwrap_or("");
-            let family = if path.to_ascii_lowercase().contains("weap") || def_path.is_empty() {
-                WeaponFamily::infer_from_path(path)
-            } else {
-                WeaponFamily::infer_from_path(def_path)
-            };
+            let def_path = record.at("inventory_definition").as_str();
+            let family = WeaponFamily::classify(data, Some(path), def_path);
             if is_preferred_starter_balance(path, record) {
                 preferred.entry(family).or_default().push(path.clone());
             } else {
@@ -1301,14 +1817,7 @@ fn weapon_balances_by_family(reg: &Registry) -> DetMap<WeaponFamily, Vec<String>
         }
     }
     let mut merged: DetMap<WeaponFamily, Vec<String>> = DetMap::new();
-    for family in [
-        WeaponFamily::Pistol,
-        WeaponFamily::Smg,
-        WeaponFamily::AssaultRifle,
-        WeaponFamily::Shotgun,
-        WeaponFamily::SniperRifle,
-        WeaponFamily::Launcher,
-    ] {
+    for family in WeaponFamily::ALL {
         let mut list = preferred.remove(&family).unwrap_or_default();
         list.sort();
         let mut extra = fallback.remove(&family).unwrap_or_default();
@@ -1321,12 +1830,57 @@ fn weapon_balances_by_family(reg: &Registry) -> DetMap<WeaponFamily, Vec<String>
     merged
 }
 
+/// Shared slot assembly helper used by starter loadout rolling, pool rolling, arbitrary balance rolling, and census.
+#[allow(clippy::too_many_arguments)]
+fn build_rolled_slot(
+    rolled: Rolled,
+    data: &RollData,
+    evaluator: &mut Option<WeaponEvaluator>,
+    part_holders: &DetMap<String, (PathBuf, i32)>,
+    packages: &mut PackageCache,
+) -> Result<LoadoutSlot, String> {
+    let spec = weapon_spec_from_rolled(&rolled);
+    let recipe = WeaponRecipe::from_rolled(&rolled);
+    let Some(stats) = evaluate_with_fallback(evaluator, &spec, Some(data), Some(&recipe)) else {
+        return Err(format!(
+            "weapon stat evaluation failed for {} (definition {})",
+            rolled.balance, rolled.definition
+        ));
+    };
+    let family = WeaponFamily::classify(Some(data), Some(&rolled.balance), Some(&rolled.definition));
+    let typed_parts = typed_parts_from_pairs(&spec.parts);
+    let gestalt = extract_gestalt_parts_from_holders_and_data(
+        Some(data),
+        part_holders,
+        packages,
+        &rolled.definition,
+        &typed_parts,
+    );
+    let maker = clean_manufacturer_name(data, rolled.manufacturer.as_deref());
+    let display_name = build_display_name(
+        data,
+        rolled.prefix.as_deref(),
+        rolled.title.as_deref(),
+        &rolled.definition,
+        Some(&rolled.balance),
+        family,
+    );
+    let rarity_name = normalize_rarity_name(rolled.rarity.band.as_deref());
+    let item_level = u32::try_from(rolled.level.clamp(1, 80)).unwrap_or(1);
+    let mut slot = LoadoutSlot::new(display_name, maker, family, rarity_name, item_level, stats, gestalt);
+    populate_weapon_card_fields(&mut slot, data, &recipe, i64::from(item_level));
+    slot.grade_index = rolled.grade.map_or(0, |g| i32::try_from(g).unwrap_or(i32::MAX));
+    slot.balance_path = Some(rolled.balance);
+    slot.weapon_type_path = Some(rolled.definition);
+    Ok(slot)
+}
+
 fn build_override_slot(
     evaluator: &mut Option<WeaponEvaluator>,
     spec: &WeaponSpec,
     data: Option<&RollData>,
     part_holders: &DetMap<String, (PathBuf, i32)>,
-    packages: &DetMap<PathBuf, Arc<Package>>,
+    packages: &mut PackageCache,
 ) -> Option<LoadoutSlot> {
     let recipe = {
         let mut r = WeaponRecipe::new(&spec.definition);
@@ -1343,11 +1897,17 @@ fn build_override_slot(
         r
     };
     let stats = evaluate_with_fallback(evaluator, spec, data, Some(&recipe))?;
-    let family = WeaponFamily::infer_from_path(&spec.definition);
+    let family = WeaponFamily::classify(data, spec.balance.as_deref(), Some(&spec.definition));
     let typed_parts = typed_parts_from_pairs(&spec.parts);
-    let (display_name, manufacturer, rarity_name, mut gestalt) = match data {
+    let gestalt = extract_gestalt_parts_from_holders_and_data(
+        data,
+        part_holders,
+        packages,
+        &spec.definition,
+        &typed_parts,
+    );
+    let (display_name, manufacturer, rarity_name) = match data {
         Some(d) => {
-            let gestalt = extract_gestalt_parts_from_data(d, &spec.definition, &typed_parts);
             let maker = clean_manufacturer_name(d, spec.manufacturer.as_deref());
             let name = build_display_name(
                 d,
@@ -1364,7 +1924,7 @@ fn build_override_slot(
             })
             .ok()
             .and_then(|r| r.band);
-            (name, maker, normalize_rarity_name(band.as_deref()), gestalt)
+            (name, maker, normalize_rarity_name(band.as_deref()))
         }
         None => {
             let maker = spec
@@ -1373,11 +1933,9 @@ fn build_override_slot(
                 .map(|m| short_name(m).to_string())
                 .unwrap_or_else(|| "Unknown".to_string());
             let name = short_name(&spec.definition).replace('_', " ");
-            (name, maker, "Common".to_string(), GestaltParts::default())
+            (name, maker, "Common".to_string())
         }
     };
-    gestalt.part_vector_overrides =
-        extract_part_vector_overrides_from_holders(part_holders, packages, &typed_parts);
     let level = u32::try_from(spec.level.clamp(1, 80)).unwrap_or(1);
     let mut slot = LoadoutSlot::new(display_name, manufacturer, family, rarity_name, level, stats, gestalt);
     if let Some(d) = data {
@@ -1458,17 +2016,10 @@ pub fn roll_starter_loadout_with_report(
     config: &LoadoutConfig,
     weapon_override: Option<&WeaponSpec>,
 ) -> (PlayLoadout, Vec<String>) {
-    let cooked = resolve_cooked_dir(cooked_or_install);
-    let (census_input, loaded_packages, mut notes) = build_fast_weapon_census_with_packages(&cooked);
-    let mut part_holders: DetMap<String, (PathBuf, i32)> = DetMap::new();
-    for entry in &census_input.paths {
-        if let Some(holder) = entry.holders.first() {
-            part_holders.insert(
-                entry.path.to_ascii_lowercase(),
-                (holder.file.clone(), holder.export),
-            );
-        }
-    }
+    let (cooked, _) = resolve_cooked_and_content_root(cooked_or_install);
+    let (census_input, mut loaded_packages, mut notes) =
+        build_weapon_census_with_packages(cooked_or_install, WeaponRegistryScope::BaseStartupOnly);
+    let part_holders = build_holder_index(&census_input);
     let max_slots = config.max_slots.clamp(1, MAX_LOADOUT_SLOTS);
     let level_i32 = i32::try_from(config.level).unwrap_or(DEFAULT_LOADOUT_LEVEL as i32).clamp(1, 80);
 
@@ -1485,7 +2036,7 @@ pub fn roll_starter_loadout_with_report(
             override_spec,
             roll_data.as_ref(),
             &part_holders,
-            &loaded_packages,
+            &mut loaded_packages,
         ) {
             Some(slot) => {
                 used_families.insert(slot.weapon_type);
@@ -1515,7 +2066,7 @@ pub fn roll_starter_loadout_with_report(
     }
 
     let reg = build_from_census(census_input, &python_path_text(&cooked.to_string_lossy()));
-    let by_family = weapon_balances_by_family(&reg);
+    let by_family = weapon_balances_by_family(&reg, Some(&data));
     let Ok(snap) = balance_snapshot(level_i32) else {
         notes.push(format!("invalid balance snapshot for level {level_i32}"));
         return (PlayLoadout::new(slots), notes);
@@ -1533,14 +2084,7 @@ pub fn roll_starter_loadout_with_report(
         .copied()
         .filter(|f| !used_families.contains(f))
         .collect();
-    for extra in [
-        WeaponFamily::Pistol,
-        WeaponFamily::Smg,
-        WeaponFamily::AssaultRifle,
-        WeaponFamily::Shotgun,
-        WeaponFamily::SniperRifle,
-        WeaponFamily::Launcher,
-    ] {
+    for extra in WeaponFamily::ALL {
         if !used_families.contains(&extra) && !target_families.contains(&extra) {
             target_families.push(extra);
         }
@@ -1573,37 +2117,15 @@ pub fn roll_starter_loadout_with_report(
             let mut rw = RollWorld::new(&mut attr_world, &mut rng, false);
             let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Reference);
             let rolled = match roll(&reg, &obj_path, &mut cx) {
-                Ok(RollResult::Item(item)) if item.kind == "weapon" => item,
+                Ok(RollResult::Item(item)) if item.kind == "weapon" => *item,
                 _ => continue,
             };
 
-            let spec = weapon_spec_from_rolled(&rolled);
-            let recipe = WeaponRecipe::from_rolled(&rolled);
-            let Some(stats) = evaluate_with_fallback(&mut evaluator, &spec, Some(&data), Some(&recipe)) else {
+            let Ok(mut slot) = build_rolled_slot(rolled, &data, &mut evaluator, &part_holders, &mut loaded_packages)
+            else {
                 continue;
             };
-
-            let typed_parts = typed_parts_from_pairs(&spec.parts);
-            let mut gestalt = extract_gestalt_parts_from_data(&data, &rolled.definition, &typed_parts);
-            gestalt.part_vector_overrides =
-                extract_part_vector_overrides_from_holders(&part_holders, &loaded_packages, &typed_parts);
-            let maker = clean_manufacturer_name(&data, rolled.manufacturer.as_deref());
-            let display_name = build_display_name(
-                &data,
-                rolled.prefix.as_deref(),
-                rolled.title.as_deref(),
-                &rolled.definition,
-                Some(&rolled.balance),
-                family,
-            );
-            let rarity_name = normalize_rarity_name(rolled.rarity.band.as_deref());
-            let level = u32::try_from(rolled.level.clamp(1, 80)).unwrap_or(1);
-
-            let mut slot = LoadoutSlot::new(display_name, maker, family, rarity_name, level, stats, gestalt);
-            populate_weapon_card_fields(&mut slot, &data, &recipe, i64::from(level));
-            slot.grade_index = rolled.grade.map_or(0, |g| i32::try_from(g).unwrap_or(i32::MAX));
-            slot.balance_path = Some(rolled.balance);
-            slot.weapon_type_path = Some(rolled.definition);
+            slot.weapon_type = family;
             rolled_slot = Some(slot);
             break;
         }
@@ -1648,26 +2170,19 @@ pub fn roll_weapon_pool(
     if count == 0 {
         return Vec::new();
     }
-    let cooked = resolve_cooked_dir(cooked_or_install);
-    let (census_input, loaded_packages, _) = build_fast_weapon_census_with_packages(&cooked);
+    let (cooked, _) = resolve_cooked_and_content_root(cooked_or_install);
+    let (census_input, mut loaded_packages, _) =
+        build_weapon_census_with_packages(cooked_or_install, WeaponRegistryScope::BaseStartupOnly);
     if census_input.paths.is_empty() {
         return Vec::new();
     }
-    let mut part_holders: DetMap<String, (PathBuf, i32)> = DetMap::new();
-    for entry in &census_input.paths {
-        if let Some(holder) = entry.holders.first() {
-            part_holders.insert(
-                entry.path.to_ascii_lowercase(),
-                (holder.file.clone(), holder.export),
-            );
-        }
-    }
+    let part_holders = build_holder_index(&census_input);
     let Ok(data) = RollData::new(&census_input) else {
         return Vec::new();
     };
     let mut evaluator = WeaponEvaluator::open(&cooked).ok();
     let reg = build_from_census(census_input, &python_path_text(&cooked.to_string_lossy()));
-    let by_family = weapon_balances_by_family(&reg);
+    let by_family = weapon_balances_by_family(&reg, Some(&data));
     let level_i32 = i32::try_from(level.clamp(1, 80)).unwrap_or(DEFAULT_LOADOUT_LEVEL as i32);
     let Ok(snap) = balance_snapshot(level_i32) else {
         return Vec::new();
@@ -1677,14 +2192,6 @@ pub fn roll_weapon_pool(
     };
     let mut attr_world = RollAttrWorld::new();
 
-    let all_families = [
-        WeaponFamily::Pistol,
-        WeaponFamily::Smg,
-        WeaponFamily::AssaultRifle,
-        WeaponFamily::Shotgun,
-        WeaponFamily::SniperRifle,
-        WeaponFamily::Launcher,
-    ];
     let mut out = Vec::with_capacity(count);
     for idx in 0..count {
         let mut rolled_slot: Option<LoadoutSlot> = None;
@@ -1695,7 +2202,7 @@ pub fn roll_weapon_pool(
                 .map(|a| preferred_balances[(start + a) % preferred_balances.len()].as_str())
                 .collect()
         } else {
-            let fam = all_families[idx % all_families.len()];
+            let fam = WeaponFamily::ALL[idx % WeaponFamily::ALL.len()];
             match by_family.get(&fam) {
                 Some(list) if !list.is_empty() => {
                     let start = (mix_u64(seed ^ (idx as u64).wrapping_mul(0x9E37_79B9)) as usize)
@@ -1717,43 +2224,351 @@ pub fn roll_weapon_pool(
             let mut rw = RollWorld::new(&mut attr_world, &mut rng, false);
             let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Reference);
             let rolled = match roll(&reg, &obj_path, &mut cx) {
-                Ok(RollResult::Item(item)) if item.kind == "weapon" => item,
+                Ok(RollResult::Item(item)) if item.kind == "weapon" => *item,
                 _ => continue,
             };
-            let family = WeaponFamily::infer_from_path(&rolled.definition);
-            let spec = weapon_spec_from_rolled(&rolled);
-            let recipe = WeaponRecipe::from_rolled(&rolled);
-            let Some(stats) = evaluate_with_fallback(&mut evaluator, &spec, Some(&data), Some(&recipe)) else {
-                continue;
-            };
-            let typed_parts = typed_parts_from_pairs(&spec.parts);
-            let mut gestalt = extract_gestalt_parts_from_data(&data, &rolled.definition, &typed_parts);
-            gestalt.part_vector_overrides =
-                extract_part_vector_overrides_from_holders(&part_holders, &loaded_packages, &typed_parts);
-            let maker = clean_manufacturer_name(&data, rolled.manufacturer.as_deref());
-            let display_name = build_display_name(
-                &data,
-                rolled.prefix.as_deref(),
-                rolled.title.as_deref(),
-                &rolled.definition,
-                Some(&rolled.balance),
-                family,
-            );
-            let rarity_name = normalize_rarity_name(rolled.rarity.band.as_deref());
-            let item_level = u32::try_from(rolled.level.clamp(1, 80)).unwrap_or(1);
-            let mut slot = LoadoutSlot::new(display_name, maker, family, rarity_name, item_level, stats, gestalt);
-            populate_weapon_card_fields(&mut slot, &data, &recipe, i64::from(item_level));
-            slot.grade_index = rolled.grade.map_or(0, |g| i32::try_from(g).unwrap_or(i32::MAX));
-            slot.balance_path = Some(rolled.balance);
-            slot.weapon_type_path = Some(rolled.definition);
-            rolled_slot = Some(slot);
-            break;
+            if let Ok(slot) = build_rolled_slot(rolled, &data, &mut evaluator, &part_holders, &mut loaded_packages) {
+                rolled_slot = Some(slot);
+                break;
+            }
         }
         if let Some(slot) = rolled_slot {
             out.push(slot);
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Base + DLC Weapon Registry Catalog, Arbitrary Balance Rolling & Coverage Census (W1-ALL-GUNS-REGISTRY)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn collect_weapon_catalog_entries(
+    reg: &Registry,
+    data: &RollData,
+    part_holders: &DetMap<String, (PathBuf, i32)>,
+) -> Vec<WeaponCatalogEntry> {
+    let mut entries = Vec::new();
+    if let Pv::Map(balances) = reg.tree().at("balances") {
+        for (path, record) in balances {
+            if record.at("kind").as_str() != Some("weapon") {
+                continue;
+            }
+            let def_path = record.at("inventory_definition").as_str();
+            let family = WeaponFamily::classify(Some(data), Some(path), def_path);
+            let source_package = lookup_holder(part_holders, path)
+                .map(|(file, _)| file.clone())
+                .unwrap_or_default();
+            entries.push(WeaponCatalogEntry {
+                balance_path: path.clone(),
+                family,
+                source_package,
+            });
+        }
+    }
+    entries.sort_by(|a, b| a.balance_path.cmp(&b.balance_path));
+    entries
+}
+
+/// Resolves a user/caller balance query against sorted `catalog` entries:
+/// 1. Exact case-sensitive `balance_path` match.
+/// 2. Exact case-insensitive `balance_path` match.
+/// 3. Exact case-insensitive short-name (last `.` segment) match (deterministic first match in sorted order).
+/// 4. Case-insensitive substring match against `balance_path` (unique match, else deterministic first match in sorted
+///    order).
+///
+/// Returns `Err` when `query` is empty or matches zero balances (host query helper, **UNVERIFIED**).
+fn resolve_balance_query<'a>(
+    catalog: &'a [WeaponCatalogEntry],
+    query: &str,
+) -> Result<&'a WeaponCatalogEntry, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err("weapon balance query is empty".to_string());
+    }
+    if catalog.is_empty() {
+        return Err(format!("no weapon balances discovered; cannot match query {trimmed:?}"));
+    }
+
+    if let Some(exact) = catalog.iter().find(|e| e.balance_path == trimmed) {
+        return Ok(exact);
+    }
+    if let Some(exact_ci) = catalog
+        .iter()
+        .find(|e| e.balance_path.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(exact_ci);
+    }
+    if let Some(short_ci) = catalog
+        .iter()
+        .find(|e| short_name(&e.balance_path).eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(short_ci);
+    }
+
+    let needle = trimmed.to_ascii_lowercase();
+    let matches: Vec<&WeaponCatalogEntry> = catalog
+        .iter()
+        .filter(|e| e.balance_path.to_ascii_lowercase().contains(&needle))
+        .collect();
+    match matches.as_slice() {
+        [] => Err(format!(
+            "no weapon balance matched query {trimmed:?} (searched {} balances)",
+            catalog.len()
+        )),
+        [single] => Ok(*single),
+        many => Ok(many[0]),
+    }
+}
+
+/// Lists all discovered weapon balances (with classified 6-family [`WeaponFamily`] and owning `.upk` package path)
+/// under `cooked` for `scope` (host catalog helper, **UNVERIFIED**; package census reference:
+/// `docs/verification/WEAPON_PARTS_CATALOG.md`).
+pub fn list_weapon_balances(
+    cooked: &Path,
+    scope: WeaponRegistryScope,
+) -> Result<Vec<WeaponCatalogEntry>, String> {
+    if !cooked.exists() {
+        return Err(format!("cooked/install path does not exist: {}", cooked.display()));
+    }
+    let (census_input, _packages, _notes) = build_weapon_census_with_packages(cooked, scope);
+    if census_input.paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let part_holders = build_holder_index(&census_input);
+    let data = RollData::new(&census_input)
+        .map_err(|e| format!("failed to initialize RollData for weapon catalog: {e}"))?;
+    let root_text = python_path_text(&census_input.root.to_string_lossy());
+    let reg = build_from_census(census_input, &root_text);
+    Ok(collect_weapon_catalog_entries(&reg, &data, &part_holders))
+}
+
+fn evaluator_root_for_scope(cooked_or_install: &Path, scope: WeaponRegistryScope) -> PathBuf {
+    let (cooked, content_root) = resolve_cooked_and_content_root(cooked_or_install);
+    match scope {
+        WeaponRegistryScope::BaseStartupOnly => cooked,
+        WeaponRegistryScope::BaseAndDlc => content_root,
+    }
+}
+
+/// Rolls any single weapon balance matching `balance_query` (exact balance path or case-insensitive
+/// unique/deterministic substring match) at `level` (`1..=80`) and `seed` from the packages discovered for `scope`.
+///
+/// Extracts full [`GestaltParts`] (`gestalt_def_path`, `gestalt_fragments`, `nongestalt_meshes`,
+/// `skin_material_path`, `part_vector_overrides`), evaluated [`WeaponStats`], and full [`WeaponCard`] metadata
+/// (host rolling API, **UNVERIFIED** in the running game).
+pub fn roll_weapon_balance(
+    cooked: &Path,
+    scope: WeaponRegistryScope,
+    balance_query: &str,
+    level: u32,
+    seed: u64,
+) -> Result<LoadoutSlot, String> {
+    if balance_query.trim().is_empty() {
+        return Err("weapon balance query is empty".to_string());
+    }
+    if !cooked.exists() {
+        return Err(format!("cooked/install path does not exist: {}", cooked.display()));
+    }
+    let (census_input, mut loaded_packages, _notes) = build_weapon_census_with_packages(cooked, scope);
+    if census_input.paths.is_empty() {
+        return Err(format!("no .upk weapon exports found under {}", cooked.display()));
+    }
+    let part_holders = build_holder_index(&census_input);
+    let data = RollData::new(&census_input)
+        .map_err(|e| format!("failed to initialize RollData: {e}"))?;
+    let root_text = python_path_text(&census_input.root.to_string_lossy());
+    let reg = build_from_census(census_input, &root_text);
+    let catalog = collect_weapon_catalog_entries(&reg, &data, &part_holders);
+    let entry = resolve_balance_query(&catalog, balance_query)?;
+
+    let level_i32 = i32::try_from(level.clamp(1, 80)).unwrap_or(DEFAULT_LOADOUT_LEVEL as i32);
+    let snap = balance_snapshot(level_i32)
+        .map_err(|e| format!("invalid balance snapshot for level {level_i32}: {e}"))?;
+    let sys = AttributeSystem::standard()
+        .map_err(|e| format!("could not initialize AttributeSystem: {e}"))?;
+    let mut attr_world = RollAttrWorld::new();
+    let obj_path = ObjectPath::parse(&entry.balance_path)
+        .map_err(|e| format!("invalid balance object path {}: {e}", entry.balance_path))?;
+
+    let seed_u32 = slot_seed(seed, 0, 0);
+    let mut rng = CrtRand::new(seed_u32);
+    let mut rw = RollWorld::new(&mut attr_world, &mut rng, false);
+    let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Reference);
+    let rolled = match roll(&reg, &obj_path, &mut cx) {
+        Ok(RollResult::Item(item)) if item.kind == "weapon" => *item,
+        Ok(RollResult::Item(item)) => {
+            return Err(format!(
+                "balance {} rolled non-weapon kind {:?}",
+                entry.balance_path, item.kind
+            ));
+        }
+        Ok(RollResult::NotRollable(nr)) => {
+            return Err(format!(
+                "balance {} is not rollable at level {level_i32}: {} ({})",
+                entry.balance_path, nr.reason, nr.detail
+            ));
+        }
+        Ok(other) => {
+            return Err(format!("balance {} returned unsupported roll outcome: {other:?}", entry.balance_path));
+        }
+        Err(e) => {
+            return Err(format!("rolling balance {} failed: {e}", entry.balance_path));
+        }
+    };
+
+    let eval_root = evaluator_root_for_scope(cooked, scope);
+    let mut evaluator = WeaponEvaluator::open(&eval_root).ok();
+    build_rolled_slot(rolled, &data, &mut evaluator, &part_holders, &mut loaded_packages)
+}
+
+/// Rolls every discovered weapon balance once in a single shared [`Registry`] + [`WeaponEvaluator`] pass, recording
+/// per-family balance counts, successful roll counts, gestalt/non-gestalt mesh coverage, skin material coverage, and
+/// bounded failure summaries (host diagnostic census, **UNVERIFIED**; package census reference:
+/// `docs/verification/WEAPON_PARTS_CATALOG.md`).
+pub fn roll_all_weapon_balances_census(
+    cooked: &Path,
+    scope: WeaponRegistryScope,
+    level: u32,
+    seed: u64,
+) -> Result<WeaponCensusReport, String> {
+    if !cooked.exists() {
+        return Err(format!("cooked/install path does not exist: {}", cooked.display()));
+    }
+    let (census_input, mut loaded_packages, _notes) = build_weapon_census_with_packages(cooked, scope);
+    let packages_scanned = census_input.files.len();
+    let mut per_family_counts: DetMap<WeaponFamily, usize> = DetMap::new();
+    let mut per_family_rolled_ok: DetMap<WeaponFamily, usize> = DetMap::new();
+    for fam in WeaponFamily::ALL {
+        per_family_counts.insert(fam, 0);
+        per_family_rolled_ok.insert(fam, 0);
+    }
+
+    if census_input.paths.is_empty() {
+        return Ok(WeaponCensusReport {
+            scope,
+            packages_scanned,
+            total_balances: 0,
+            rolled_ok: 0,
+            with_gestalt_or_mesh: 0,
+            with_material: 0,
+            per_family_counts,
+            per_family_rolled_ok,
+            failures: Vec::new(),
+            total_failures: 0,
+        });
+    }
+
+    let part_holders = build_holder_index(&census_input);
+    let data = RollData::new(&census_input)
+        .map_err(|e| format!("failed to initialize RollData: {e}"))?;
+    let root_text = python_path_text(&census_input.root.to_string_lossy());
+    let reg = build_from_census(census_input, &root_text);
+    let catalog = collect_weapon_catalog_entries(&reg, &data, &part_holders);
+
+    let level_i32 = i32::try_from(level.clamp(1, 80)).unwrap_or(DEFAULT_LOADOUT_LEVEL as i32);
+    let snap = balance_snapshot(level_i32)
+        .map_err(|e| format!("invalid balance snapshot for level {level_i32}: {e}"))?;
+    let sys = AttributeSystem::standard()
+        .map_err(|e| format!("could not initialize AttributeSystem: {e}"))?;
+    let mut attr_world = RollAttrWorld::new();
+    let eval_root = evaluator_root_for_scope(cooked, scope);
+    let mut evaluator = WeaponEvaluator::open(&eval_root).ok();
+
+    let mut rolled_ok = 0usize;
+    let mut with_gestalt_or_mesh = 0usize;
+    let mut with_material = 0usize;
+    let mut failures = Vec::new();
+    let mut total_failures = 0usize;
+
+    for (idx, entry) in catalog.iter().enumerate() {
+        *per_family_counts.entry(entry.family).or_insert(0) += 1;
+
+        let record_failure = |failures: &mut Vec<WeaponCensusFailure>,
+                              total_failures: &mut usize,
+                              reason: String| {
+            *total_failures += 1;
+            if failures.len() < MAX_CENSUS_FAILURE_SUMMARIES {
+                failures.push(WeaponCensusFailure {
+                    balance_path: entry.balance_path.clone(),
+                    family: entry.family,
+                    reason,
+                });
+            }
+        };
+
+        let obj_path = match ObjectPath::parse(&entry.balance_path) {
+            Ok(p) => p,
+            Err(e) => {
+                record_failure(&mut failures, &mut total_failures, format!("invalid path: {e}"));
+                continue;
+            }
+        };
+
+        let seed_u32 = slot_seed(seed, idx, 0);
+        let mut rng = CrtRand::new(seed_u32);
+        let mut rw = RollWorld::new(&mut attr_world, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Reference);
+        let rolled = match roll(&reg, &obj_path, &mut cx) {
+            Ok(RollResult::Item(item)) if item.kind == "weapon" => *item,
+            Ok(RollResult::Item(item)) => {
+                record_failure(
+                    &mut failures,
+                    &mut total_failures,
+                    format!("unexpected kind {:?}", item.kind),
+                );
+                continue;
+            }
+            Ok(RollResult::NotRollable(nr)) => {
+                record_failure(
+                    &mut failures,
+                    &mut total_failures,
+                    format!("not_rollable({}): {}", nr.reason, nr.detail),
+                );
+                continue;
+            }
+            Ok(other) => {
+                record_failure(&mut failures, &mut total_failures, format!("unsupported roll outcome: {other:?}"));
+                continue;
+            }
+            Err(e) => {
+                record_failure(&mut failures, &mut total_failures, format!("roll error: {e}"));
+                continue;
+            }
+        };
+
+        match build_rolled_slot(rolled, &data, &mut evaluator, &part_holders, &mut loaded_packages) {
+            Ok(slot) => {
+                rolled_ok += 1;
+                *per_family_rolled_ok.entry(entry.family).or_insert(0) += 1;
+                if slot.gestalt_def_path.is_some()
+                    || !slot.gestalt_fragments.is_empty()
+                    || !slot.nongestalt_meshes.is_empty()
+                {
+                    with_gestalt_or_mesh += 1;
+                }
+                if slot.skin_material_path.is_some() {
+                    with_material += 1;
+                }
+            }
+            Err(reason) => {
+                record_failure(&mut failures, &mut total_failures, reason);
+            }
+        }
+    }
+
+    Ok(WeaponCensusReport {
+        scope,
+        packages_scanned,
+        total_balances: catalog.len(),
+        rolled_ok,
+        with_gestalt_or_mesh,
+        with_material,
+        per_family_counts,
+        per_family_rolled_ok,
+        failures,
+        total_failures,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
