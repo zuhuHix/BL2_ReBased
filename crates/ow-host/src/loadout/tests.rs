@@ -28,6 +28,9 @@ impl TempDir {
 
     fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
         let path = self.0.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
         std::fs::write(&path, bytes).unwrap();
         path
     }
@@ -1307,4 +1310,535 @@ fn rollout_retains_full_weapon_card_element_status_accuracy_text_and_mission_fla
     assert_eq!(cloned.card_fun_stats_markup, slot.card_fun_stats_markup);
     assert_eq!(cloned.mission_weapon, slot.mission_weapon);
     assert_eq!(cloned.grade_index, slot.grade_index);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 6. Base + DLC weapon package discovery, 6-family classification & arbitrary balance rolling (W1-ALL-GUNS-REGISTRY)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn weapon_family_classification_covers_all_six_families_for_base_and_synthetic_dlc_paths() {
+    // EWeaponType tag decoding (both enum names and numeric byte indices 0..=5).
+    assert_eq!(WeaponFamily::from_weapon_type_tag(&Pv::Str("WT_Pistol".into())), Some(WeaponFamily::Pistol));
+    assert_eq!(WeaponFamily::from_weapon_type_tag(&Pv::Str("WT_Shotgun".into())), Some(WeaponFamily::Shotgun));
+    assert_eq!(WeaponFamily::from_weapon_type_tag(&Pv::Str("WT_SMG".into())), Some(WeaponFamily::Smg));
+    assert_eq!(
+        WeaponFamily::from_weapon_type_tag(&Pv::Str("WT_SniperRifle".into())),
+        Some(WeaponFamily::SniperRifle)
+    );
+    assert_eq!(
+        WeaponFamily::from_weapon_type_tag(&Pv::Str("WT_AssaultRifle".into())),
+        Some(WeaponFamily::AssaultRifle)
+    );
+    assert_eq!(
+        WeaponFamily::from_weapon_type_tag(&Pv::Str("WT_RocketLauncher".into())),
+        Some(WeaponFamily::Launcher)
+    );
+    assert_eq!(WeaponFamily::from_weapon_type_tag(&Pv::Int(0)), Some(WeaponFamily::Pistol));
+    assert_eq!(WeaponFamily::from_weapon_type_tag(&Pv::Int(1)), Some(WeaponFamily::Shotgun));
+    assert_eq!(WeaponFamily::from_weapon_type_tag(&Pv::Int(2)), Some(WeaponFamily::Smg));
+    assert_eq!(WeaponFamily::from_weapon_type_tag(&Pv::Int(3)), Some(WeaponFamily::SniperRifle));
+    assert_eq!(WeaponFamily::from_weapon_type_tag(&Pv::Int(4)), Some(WeaponFamily::AssaultRifle));
+    assert_eq!(WeaponFamily::from_weapon_type_tag(&Pv::Int(5)), Some(WeaponFamily::Launcher));
+    assert_eq!(WeaponFamily::from_weapon_type_tag(&Pv::Int(99)), None);
+
+    // Synthetic DLC-prefixed paths across all 9 DLC prefixes and all 6 weapon families.
+    let cases = [
+        ("GD_Anemone_Weapons.Shotgun.SynBal_Alpha", WeaponFamily::Shotgun),
+        ("GD_Aster_Weapons.Pistols.SynBal_Beta", WeaponFamily::Pistol),
+        ("GD_Orchid_Weapons.SMG.SynBal_Gamma", WeaponFamily::Smg),
+        ("GD_Sage_Weapons.AssaultRifle.SynBal_Delta", WeaponFamily::AssaultRifle),
+        ("GD_Iris_Weapons.SniperRifle.SynBal_Epsilon", WeaponFamily::SniperRifle),
+        ("GD_Gladiolus_Weapons.Launchers.SynBal_Zeta", WeaponFamily::Launcher),
+        ("GD_Lobelia_Weapons.Weap_SG.SynBal_Eta", WeaponFamily::Shotgun),
+        ("GD_Lilac_Weapons.Weap_AR.SynBal_Theta", WeaponFamily::AssaultRifle),
+        ("GD_Allium_Weapons.Weap_RL.SynBal_Iota", WeaponFamily::Launcher),
+        ("GD_SynDlc_Weapons.SR.SynBal_Kappa", WeaponFamily::SniperRifle),
+    ];
+    for (path, expected) in cases {
+        assert_eq!(
+            WeaponFamily::try_infer_from_path(path),
+            Some(expected),
+            "path {path} should classify as {expected:?}"
+        );
+        assert_eq!(WeaponFamily::classify(None, Some(path), None), expected);
+    }
+
+    // When a DLC balance path has no family keyword (only lore/unique name), weapon_type_path decides the family!
+    assert_eq!(
+        WeaponFamily::classify(
+            None,
+            Some("GD_Orchid_Weapons.Uniques.SynBal_Mystery"),
+            Some("GD_Weap_Shotgun.A_Weapons.SynType_Shotgun"),
+        ),
+        WeaponFamily::Shotgun
+    );
+    assert_eq!(
+        WeaponFamily::classify(
+            None,
+            Some("GD_Anemone_Weapons.Uniques.SynBal_Mystery"),
+            Some("GD_Weap_Launchers.A_Weapons.SynType_Rocket"),
+        ),
+        WeaponFamily::Launcher
+    );
+}
+
+#[test]
+fn discover_weapon_packages_handles_windows_linux_layouts_missing_dlc_and_bad_magic() {
+    let valid_bytes = build_synthetic_rollable_weapons_package();
+
+    let assert_tails = |got: &[PathBuf], expected_tails: &[&str]| {
+        assert_eq!(got.len(), expected_tails.len(), "got={got:?}, expected={expected_tails:?}");
+        for (p, tail) in got.iter().zip(expected_tails) {
+            assert!(
+                ow_core::install::ends_with(p, tail),
+                "expected path ending with {tail:?}, got {p:?}"
+            );
+            assert!(p.is_file(), "discovered path must exist on disk: {p:?}");
+        }
+    };
+
+    // 1. Windows mixed-case layout with valid DLC UPKs, a corrupt bad-magic UPK, and non-weapon CD_/GuidCache UPKs.
+    let win = TempDir::new("discover_win");
+    let _win_startup = win.write("WillowGame/CookedPCConsole/Startup.upk", &valid_bytes);
+    let _win_dlc_a = win.write("DLC/SynAlpha/Compat/Content/SynAlpha_Startup_SF.upk", &valid_bytes);
+    let _win_dlc_b = win.write("DLC/SynBeta/Lic/Content/Remaster/SynBeta_StartupRemaster.upk", &valid_bytes);
+    let _bad_magic = win.write("DLC/SynBeta/Lic/Content/Remaster/Bad_Textures_Meta.upk", b"NOPE12345678");
+    let _empty_bad = win.write("DLC/SynBeta/Compat/Content/Truncated.upk", b"AB");
+    let _guid_cache = win.write("DLC/SynAlpha/Compat/Content/GuidCache_synalpha.upk", &valid_bytes);
+    let _cosmetic = win.write("DLC/SynAlpha/Compat/Content/CD_Siren_Head_Syn_SF.upk", &valid_bytes);
+    let _non_upk = win.write("DLC/SynAlpha/Compat/Content/Notes.txt", &valid_bytes);
+
+    let win_expected_all = [
+        "WillowGame/CookedPCConsole/Startup.upk",
+        "DLC/SynAlpha/Compat/Content/SynAlpha_Startup_SF.upk",
+        "DLC/SynBeta/Lic/Content/Remaster/SynBeta_StartupRemaster.upk",
+    ];
+    assert_tails(
+        &discover_weapon_packages(&win.0, WeaponRegistryScope::BaseStartupOnly),
+        &["WillowGame/CookedPCConsole/Startup.upk"],
+    );
+    assert_tails(
+        &discover_weapon_packages(&win.0, WeaponRegistryScope::BaseAndDlc),
+        &win_expected_all,
+    );
+
+    // Passing the CookedPCConsole folder directly resolves the same DLC tree via its install parent.
+    let win_cooked = win.0.join("WillowGame").join("CookedPCConsole");
+    assert_tails(
+        &discover_weapon_packages(&win_cooked, WeaponRegistryScope::BaseAndDlc),
+        &win_expected_all,
+    );
+
+    // 2. Aspyr Linux lowercase layout (`steamassets/willowgame/cookedpcconsole` + `steamassets/dlc`).
+    let lin = TempDir::new("discover_linux");
+    let _lin_startup = lin.write("steamassets/willowgame/cookedpcconsole/startup.upk", &valid_bytes);
+    let _lin_dlc = lin.write("steamassets/dlc/syngamma/compat/content/syngamma_startup_sf.upk", &valid_bytes);
+    let _lin_bad = lin.write("steamassets/dlc/syngamma/lic/content/bad_meta.upk", b"\x00\x00\x00\x00");
+
+    let lin_expected_all = [
+        "steamassets/willowgame/cookedpcconsole/startup.upk",
+        "steamassets/dlc/syngamma/compat/content/syngamma_startup_sf.upk",
+    ];
+    assert_tails(
+        &discover_weapon_packages(&lin.0, WeaponRegistryScope::BaseStartupOnly),
+        &["steamassets/willowgame/cookedpcconsole/startup.upk"],
+    );
+    assert_tails(
+        &discover_weapon_packages(&lin.0, WeaponRegistryScope::BaseAndDlc),
+        &lin_expected_all,
+    );
+    let lin_cooked = lin.0.join("steamassets").join("willowgame").join("cookedpcconsole");
+    assert_tails(
+        &discover_weapon_packages(&lin_cooked, WeaponRegistryScope::BaseAndDlc),
+        &lin_expected_all,
+    );
+
+    // 3. Install with zero DLC folders tolerates BaseAndDlc cleanly.
+    let no_dlc = TempDir::new("discover_no_dlc");
+    let _solo_startup = no_dlc.write("WillowGame/CookedPCConsole/Startup.upk", &valid_bytes);
+    assert_tails(
+        &discover_weapon_packages(&no_dlc.0, WeaponRegistryScope::BaseAndDlc),
+        &["WillowGame/CookedPCConsole/Startup.upk"],
+    );
+}
+
+fn build_synthetic_dlc_launcher_package() -> Vec<u8> {
+    let mut p = PackageBuilder::new_empty();
+    let core_pkg = p.add_import("Core", "Package", 0, "Core");
+    let willow_pkg = p.add_import("Core", "Package", 0, "WillowGame");
+    let engine_pkg = p.add_import("Core", "Package", 0, "Engine");
+
+    let cls_package = p.add_import("Core", "Class", core_pkg, "Package");
+    let cls_wbal = p.add_import("Core", "Class", willow_pkg, "WeaponBalanceDefinition");
+    let cls_wcoll = p.add_import("Core", "Class", willow_pkg, "WeaponPartListCollectionDefinition");
+    let cls_wtype = p.add_import("Core", "Class", willow_pkg, "WeaponTypeDefinition");
+    let cls_wpart = p.add_import("Core", "Class", willow_pkg, "WeaponPartDefinition");
+    let cls_wname = p.add_import("Core", "Class", willow_pkg, "WeaponNamePartDefinition");
+    let cls_mfg = p.add_import("Core", "Class", willow_pkg, "ManufacturerDefinition");
+    let cls_gestalt = p.add_import("Core", "Class", willow_pkg, "GestaltSkeletalMeshDefinition");
+    let cls_skel = p.add_import("Core", "Class", engine_pkg, "SkeletalMesh");
+    let cls_mic = p.add_import("Core", "Class", engine_pkg, "MaterialInstanceConstant");
+
+    let empty = tagged_payload(&mut p, &[]);
+    let root = p.add_export(cls_package, "GD_SynDelta_Weapons", empty.clone());
+
+    let mfg_tags = [p.str_tag("ManufacturerName", "DeltaWorks")];
+    let mfg_payload = tagged_payload(&mut p, &mfg_tags);
+    let mfg = add_child_export(&mut p, cls_mfg, root, "Mfg_DeltaWorks", mfg_payload);
+
+    let title_tags = [p.str_tag("PartName", "Comet")];
+    let title_payload = tagged_payload(&mut p, &title_tags);
+    let title = add_child_export(&mut p, cls_wname, root, "Title_Comet", title_payload);
+
+    let gestalt_rl = add_child_export(&mut p, cls_gestalt, root, "GestaltDef_SynLauncher", empty.clone());
+    let nongestalt_tube = add_child_export(&mut p, cls_skel, root, "SK_SynLauncher_TubeNG", empty.clone());
+    let mic_rl = add_child_export(&mut p, cls_mic, root, "MIC_SynLauncher_Skin", empty);
+
+    let body_tags = [
+        p.name_tag("GestaltModeSkeletalMeshName", "SynLauncher_Body"),
+        vector_param_array_tag(&mut p, &[("p_EmissiveColor", [0.4, 2.5, 4.0, 1.0])]),
+    ];
+    let body_payload = tagged_payload(&mut p, &body_tags);
+    let body = add_child_export(&mut p, cls_wpart, root, "Part_SynLauncher_Body", body_payload);
+
+    let barrel_tags = [
+        p.bool_tag("bIsGestaltMode", false),
+        p.object_tag("NongestaltSkeletalMesh", nongestalt_tube),
+    ];
+    let barrel_payload = tagged_payload(&mut p, &barrel_tags);
+    let barrel = add_child_export(&mut p, cls_wpart, root, "Part_SynLauncher_BarrelNG", barrel_payload);
+
+    let mat_tags = [p.object_tag("GestaltModeMaterial", mic_rl)];
+    let mat_payload = tagged_payload(&mut p, &mat_tags);
+    let mat = add_child_export(&mut p, cls_wpart, root, "Part_SynLauncher_Mat", mat_payload);
+
+    let make_part_data = |p: &mut PackageBuilder, slot_prop: &str, part_ref: i32| -> Vec<u8> {
+        let mut wp = Vec::new();
+        wp.extend_from_slice(&p.object_tag("Part", part_ref));
+        wp.extend_from_slice(&p.none());
+        let weighted_arr = p.array_tag("WeightedParts", 1, &wp);
+        let mut list_body = Vec::new();
+        list_body.extend_from_slice(&p.bool_tag("bEnabled", true));
+        list_body.extend_from_slice(&weighted_arr);
+        list_body.extend_from_slice(&p.none());
+        p.struct_tag(slot_prop, "WeaponPartListData", &list_body)
+    };
+
+    let mut grade = Vec::new();
+    grade.extend_from_slice(&p.int_tag("MinGameStage", 1));
+    grade.extend_from_slice(&p.int_tag("MaxGameStage", 100));
+    grade.extend_from_slice(&p.int_tag("ExpLevel", 1));
+    grade.extend_from_slice(&p.none());
+    let grades_arr = p.array_tag("Grades", 1, &grade);
+    let mut mfg_entry = Vec::new();
+    mfg_entry.extend_from_slice(&p.object_tag("Manufacturer", mfg));
+    mfg_entry.extend_from_slice(&grades_arr);
+    mfg_entry.extend_from_slice(&p.none());
+    let mfgs_arr = p.array_tag("Manufacturers", 1, &mfg_entry);
+
+    let title_arr = p.array_tag("TitleList", 1, &title.to_le_bytes());
+    let wt_tags = [
+        p.enum_tag("WeaponType", "EWeaponType", "WT_RocketLauncher"),
+        p.object_tag("GestaltMesh", gestalt_rl),
+        p.float_tag("InstantHitDamage", 220.0),
+        p.float_tag("FireRate", 1.25),
+        p.int_tag("ClipSize", 4),
+        p.float_tag("ReloadTime", 3.4),
+        p.float_tag("WeaponRange", 5000.0),
+        title_arr,
+    ];
+    let wt_payload = tagged_payload(&mut p, &wt_tags);
+    let wt = add_child_export(&mut p, cls_wtype, root, "SynType_SpecialUnique", wt_payload);
+
+    let coll_tags = [
+        make_part_data(&mut p, "BodyPartData", body),
+        make_part_data(&mut p, "BarrelPartData", barrel),
+        make_part_data(&mut p, "MaterialPartData", mat),
+    ];
+    let coll_payload = tagged_payload(&mut p, &coll_tags);
+    let coll = add_child_export(&mut p, cls_wcoll, root, "SynColl_SpecialUnique", coll_payload);
+
+    let bal_tags = [
+        p.object_tag("InventoryDefinition", wt),
+        mfgs_arr,
+        p.object_tag("WeaponPartListCollection", coll),
+    ];
+    let bal_payload = tagged_payload(&mut p, &bal_tags);
+    // Balance path intentionally has NO "Launcher" keyword to verify WeaponTypeDefinition.WeaponType classification!
+    let _bal = add_child_export(&mut p, cls_wbal, root, "SynBal_CometUnique", bal_payload);
+
+    p.build()
+}
+
+#[test]
+fn roll_weapon_balance_and_census_work_across_base_and_dlc_packages_with_query_matching() {
+    let tmp = TempDir::new("base_and_dlc_roll");
+    let base_pkg = tmp.write(
+        "WillowGame/CookedPCConsole/Startup.upk",
+        &build_synthetic_rollable_weapons_package(),
+    );
+    let dlc_pkg = tmp.write(
+        "DLC/SynDelta/Compat/Content/SynDelta_Startup_SF.upk",
+        &build_synthetic_dlc_launcher_package(),
+    );
+    // Add a corrupt bad-magic UPK alongside the DLC package to verify census/rolling stays clean.
+    let _bad_pkg = tmp.write("DLC/SynDelta/Lic/Content/Remaster/Bad_Textures_Meta.upk", b"BAD!");
+
+    // BaseStartupOnly lists only the 2 base balances.
+    let base_list = list_weapon_balances(&tmp.0, WeaponRegistryScope::BaseStartupOnly).unwrap();
+    assert_eq!(base_list.len(), 2);
+    assert!(base_list.iter().all(|e| e.source_package == base_pkg));
+
+    // BaseAndDlc lists all 3 balances (Pistol + SMG in Startup.upk, Launcher in DLC UPK).
+    let full_list = list_weapon_balances(&tmp.0, WeaponRegistryScope::BaseAndDlc).unwrap();
+    assert_eq!(full_list.len(), 3);
+    let dlc_entry = full_list
+        .iter()
+        .find(|e| e.balance_path == "GD_SynDelta_Weapons.SynBal_CometUnique")
+        .expect("DLC balance should be discovered");
+    assert_eq!(dlc_entry.family, WeaponFamily::Launcher);
+    assert_eq!(dlc_entry.source_package, dlc_pkg);
+
+    // Exact balance path query rolls the DLC Launcher with full gestalt + nongestalt + material + vector overrides.
+    let exact = roll_weapon_balance(
+        &tmp.0,
+        WeaponRegistryScope::BaseAndDlc,
+        "GD_SynDelta_Weapons.SynBal_CometUnique",
+        15,
+        1234,
+    )
+    .unwrap();
+    assert_eq!(exact.weapon_type, WeaponFamily::Launcher);
+    assert_eq!(exact.display_name, "Comet");
+    assert_eq!(exact.manufacturer, "DeltaWorks");
+    assert_eq!(exact.level, 15);
+    assert_eq!(exact.gestalt_def_path.as_deref(), Some("GD_SynDelta_Weapons.GestaltDef_SynLauncher"));
+    assert_eq!(exact.gestalt_fragments, vec!["SynLauncher_Body", "SK_SynLauncher_TubeNG"]);
+    assert_eq!(exact.nongestalt_meshes, vec!["GD_SynDelta_Weapons.SK_SynLauncher_TubeNG"]);
+    assert_eq!(exact.skin_material_path.as_deref(), Some("GD_SynDelta_Weapons.MIC_SynLauncher_Skin"));
+    assert_eq!(
+        exact.part_vector_overrides,
+        vec![("p_EmissiveColor".to_string(), [0.4, 2.5, 4.0, 1.0])]
+    );
+    assert_eq!(exact.stats.clip_size, Some(4));
+
+    // Case-insensitive unique substring query resolves the exact same DLC weapon deterministically.
+    let sub = roll_weapon_balance(&tmp.0, WeaponRegistryScope::BaseAndDlc, "cometunique", 15, 1234).unwrap();
+    assert_eq!(sub, exact);
+
+    // Multi-match substring ("weap_") resolves deterministically to the first sorted matching balance.
+    let multi_a = roll_weapon_balance(&tmp.0, WeaponRegistryScope::BaseAndDlc, "weap_", 8, 77).unwrap();
+    let multi_b = roll_weapon_balance(&tmp.0, WeaponRegistryScope::BaseAndDlc, "WEAP_", 8, 77).unwrap();
+    assert_eq!(multi_a, multi_b);
+    assert_eq!(multi_a.balance_path.as_deref(), Some("SynRoll.Weap_Pistol_Bal"));
+
+    // Error handling: empty query, unmatched query, missing root directory, and DLC query under BaseStartupOnly.
+    assert!(roll_weapon_balance(&tmp.0, WeaponRegistryScope::BaseAndDlc, "   ", 8, 1).is_err());
+    assert!(roll_weapon_balance(&tmp.0, WeaponRegistryScope::BaseAndDlc, "NoSuchWeaponXYZ", 8, 1).is_err());
+    assert!(roll_weapon_balance(&tmp.0, WeaponRegistryScope::BaseStartupOnly, "cometunique", 8, 1).is_err());
+    assert!(roll_weapon_balance(&tmp.0.join("does_not_exist"), WeaponRegistryScope::BaseAndDlc, "weap_", 8, 1).is_err());
+
+    // Shared-pass census across BaseAndDlc rolls all 3 balances with 0 failures.
+    let report = roll_all_weapon_balances_census(&tmp.0, WeaponRegistryScope::BaseAndDlc, 12, 99).unwrap();
+    assert_eq!(report.scope, WeaponRegistryScope::BaseAndDlc);
+    assert_eq!(report.packages_scanned, 2);
+    assert_eq!(report.total_balances, 3);
+    assert_eq!(report.rolled_ok, 3);
+    assert_eq!(report.with_gestalt_or_mesh, 3);
+    assert_eq!(report.with_material, 3);
+    assert_eq!(report.total_failures, 0);
+    assert!(report.failures.is_empty());
+    assert_eq!(report.per_family_counts.get(&WeaponFamily::Pistol), Some(&1));
+    assert_eq!(report.per_family_counts.get(&WeaponFamily::Smg), Some(&1));
+    assert_eq!(report.per_family_counts.get(&WeaponFamily::Launcher), Some(&1));
+}
+
+#[test]
+fn infer_from_path_prioritizes_full_family_keywords_over_secondary_nouns() {
+    assert_eq!(
+        WeaponFamily::try_infer_from_path("GD_Weap_Pistol.Balance.WeaponBalance_Torgue_RocketPistol"),
+        Some(WeaponFamily::Pistol),
+        "full keyword 'pistol' must beat secondary noun 'rocket'"
+    );
+    assert_eq!(
+        WeaponFamily::try_infer_from_path("GD_Weap_Shotgun.Balance.WeaponBalance_RifleSlug"),
+        Some(WeaponFamily::Shotgun),
+        "full keyword 'shotgun' must beat secondary noun 'rifle'"
+    );
+    assert_eq!(
+        WeaponFamily::try_infer_from_path("GD_Aster_Weapons.Balance.Weap_RL_Cannon"),
+        Some(WeaponFamily::Launcher)
+    );
+}
+
+#[test]
+fn package_cache_evicts_least_recently_used_entry() {
+    let dir = TempDir::new("pkg_cache_lru");
+    let make_pkg = |name: &str| {
+        let mut p = PackageBuilder::new_empty();
+        let core_pkg = p.add_import("Core", "Package", 0, "Core");
+        let cls_pkg = p.add_import("Core", "Class", core_pkg, "Package");
+        let empty = tagged_payload(&mut p, &[]);
+        p.add_export(cls_pkg, name, empty);
+        dir.write(&format!("{name}.upk"), &p.build())
+    };
+    let a = make_pkg("CacheA");
+    let b = make_pkg("CacheB");
+    let c = make_pkg("CacheC");
+
+    let mut cache = PackageCache::new(2);
+    assert!(cache.get_or_load(&a).is_some());
+    assert!(cache.get_or_load(&b).is_some());
+    assert_eq!(cache.entries.len(), 2);
+
+    // Touch `a` so `b` becomes least-recently-used.
+    assert!(cache.get_or_load(&a).is_some());
+    assert!(cache.get_or_load(&c).is_some());
+    assert_eq!(cache.entries.len(), 2);
+    assert!(cache.entries.iter().any(|(p, _)| p == &a), "recently touched 'a' must remain cached");
+    assert!(cache.entries.iter().any(|(p, _)| p == &c), "newly inserted 'c' must be cached");
+    assert!(!cache.entries.iter().any(|(p, _)| p == &b), "LRU entry 'b' must be evicted");
+}
+
+#[test]
+fn build_holder_index_prefers_last_export_within_owning_file() {
+    let startup = PathBuf::from("Startup.upk");
+    let dlc = PathBuf::from("DLC_Pack.upk");
+    let mut input = CensusInput::new(PathBuf::from("."));
+    input.paths.push(PathHolders::new(
+        "GD_Test.WeaponPart_Dup".to_string(),
+        vec![
+            Holder::new(startup.clone(), "WeaponPartDefinition".to_string(), 10),
+            Holder::new(dlc, "WeaponPartDefinition".to_string(), 99),
+            Holder::new(startup.clone(), "WeaponPartDefinition".to_string(), 42),
+        ],
+    ));
+    let index = build_holder_index(&input);
+    assert_eq!(
+        index.get("gd_test.weaponpart_dup"),
+        Some(&(startup, 42)),
+        "should keep first owning file (Startup.upk) while taking its last holder export"
+    );
+}
+
+fn find_installed_bl2_root() -> Option<PathBuf> {
+    let candidates = [
+        std::env::var_os("OW_BL2_ROOT").map(PathBuf::from),
+        std::env::var_os("OPENWILLOW_BL2").map(PathBuf::from),
+        Some(PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        if ow_core::install::cooked_folder(&cand).ok().flatten().is_some() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[test]
+#[ignore = "reads the installed Borderlands 2 Base + DLC packages"]
+fn installed_all_base_and_dlc_balances_roll_and_extract_parts() {
+    let root = find_installed_bl2_root()
+        .expect("installed Borderlands 2 folder not found (set OW_BL2_ROOT or OPENWILLOW_BL2)");
+
+    let t0 = std::time::Instant::now();
+    let base_report = roll_all_weapon_balances_census(
+        &root,
+        WeaponRegistryScope::BaseStartupOnly,
+        50,
+        DEFAULT_LOADOUT_SEED,
+    )
+    .expect("BaseStartupOnly census failed");
+    let base_elapsed = t0.elapsed();
+
+    let t1 = std::time::Instant::now();
+    let full_report = roll_all_weapon_balances_census(
+        &root,
+        WeaponRegistryScope::BaseAndDlc,
+        50,
+        DEFAULT_LOADOUT_SEED,
+    )
+    .expect("BaseAndDlc census failed");
+    let full_elapsed = t1.elapsed();
+
+    // Counts-only diagnostic summary (no game object paths/names logged into tracked files).
+    println!(
+        "[BaseStartupOnly] elapsed={}s packages={} total_balances={} rolled_ok={} with_gestalt_or_mesh={} with_material={} failures={}",
+        fmt_f(base_elapsed.as_secs_f64(), 2),
+        base_report.packages_scanned,
+        base_report.total_balances,
+        base_report.rolled_ok,
+        base_report.with_gestalt_or_mesh,
+        base_report.with_material,
+        base_report.total_failures,
+    );
+    for fam in WeaponFamily::ALL {
+        println!(
+            "  base {:<13}: discovered={} rolled_ok={}",
+            fam.label(),
+            base_report.per_family_counts.get(&fam).copied().unwrap_or(0),
+            base_report.per_family_rolled_ok.get(&fam).copied().unwrap_or(0),
+        );
+    }
+
+    println!(
+        "[BaseAndDlc] elapsed={}s packages={} total_balances={} rolled_ok={} with_gestalt_or_mesh={} with_material={} failures={}",
+        fmt_f(full_elapsed.as_secs_f64(), 2),
+        full_report.packages_scanned,
+        full_report.total_balances,
+        full_report.rolled_ok,
+        full_report.with_gestalt_or_mesh,
+        full_report.with_material,
+        full_report.total_failures,
+    );
+    for fam in WeaponFamily::ALL {
+        println!(
+            "  full {:<13}: discovered={} rolled_ok={}",
+            fam.label(),
+            full_report.per_family_counts.get(&fam).copied().unwrap_or(0),
+            full_report.per_family_rolled_ok.get(&fam).copied().unwrap_or(0),
+        );
+    }
+
+    // Aggregate failure reasons by category (counts only, no object paths).
+    let mut reason_counts: DetMap<&'static str, usize> = DetMap::new();
+    for f in &full_report.failures {
+        let bucket = if f.reason.starts_with("not_rollable") {
+            "not_rollable"
+        } else if f.reason.starts_with("weapon stat evaluation failed") {
+            "stat_eval_failed"
+        } else if f.reason.starts_with("roll error") {
+            "roll_error"
+        } else if f.reason.starts_with("invalid path") {
+            "invalid_path"
+        } else {
+            "other"
+        };
+        *reason_counts.entry(bucket).or_insert(0) += 1;
+    }
+    if !reason_counts.is_empty() {
+        println!("  failure_buckets (first {}): {:?}", full_report.failures.len(), reason_counts);
+    }
+
+    assert!(
+        base_report.total_balances >= 249,
+        "expected >= 249 base Startup balances, got {}",
+        base_report.total_balances
+    );
+    assert!(
+        full_report.total_balances > base_report.total_balances,
+        "BaseAndDlc ({}) must discover DLC balances beyond BaseStartupOnly ({})",
+        full_report.total_balances,
+        base_report.total_balances
+    );
+    assert!(
+        full_report.rolled_ok >= 300,
+        "expected >= 300 rolled weapons across Base + DLC, got {}",
+        full_report.rolled_ok
+    );
+    for fam in WeaponFamily::ALL {
+        let count = full_report.per_family_rolled_ok.get(&fam).copied().unwrap_or(0);
+        assert!(count > 0, "expected rolled weapons in family {:?}", fam);
+    }
 }
