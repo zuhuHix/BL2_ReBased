@@ -112,8 +112,10 @@ pub mod movement;
 pub mod nav;
 pub mod overlay;
 pub mod play;
+pub mod projectiles;
 pub mod slice_gate;
 pub mod weapon;
+pub mod weapon_firing_data;
 pub mod world;
 
 /// The scene loader moved to `ow_assets::scene` (lane LINK-2-HEADLESS-MOVER, decision 2026-11-19-66), so the

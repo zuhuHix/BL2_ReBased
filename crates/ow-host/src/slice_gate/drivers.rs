@@ -751,6 +751,7 @@ fn run_combat_links(
                             initial_clip: Some(30),
                             initial_total_ammo: Some(120),
                             weapon_object: None,
+                            firing_profile: crate::weapon_firing_data::WeaponFiringProfile::default_hitscan(),
                         }));
                         let mut rng = GameRng::from_world_seed(1, ParityMode::Off);
                         let empty_col = CollisionWorld::new(Vec::new());
@@ -1345,6 +1346,7 @@ fn run_equip_link(
                                     initial_clip: in_clip,
                                     initial_total_ammo: None,
                                     weapon_object: Some(weapon),
+                                    firing_profile: crate::weapon_firing_data::WeaponFiringProfile::default_hitscan(),
                                 }),
                                 _ => Err(crate::weapon::equipped_weapon()),
                             };
