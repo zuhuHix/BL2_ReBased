@@ -2711,6 +2711,26 @@ impl SceneRenderer {
         eye: [f32; 3],
         world: &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
     ) {
+        let backdrop = self.postprocess.inventory_backdrop();
+        self.encode_with_backdrop(device, queue, encoder, target, size, view_proj, eye, backdrop, world);
+    }
+
+    /// [`SceneRenderer::encode_with`] with an explicit per-frame [`crate::postprocess::InventoryBackdropParams`]
+    /// forwarded into [`PostProcessPass::encode_resolve_with_backdrop`] (zero cost when
+    /// `InventoryBackdropParams::disabled()`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_backdrop(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        view_proj: &Mat4,
+        eye: [f32; 3],
+        backdrop: crate::postprocess::InventoryBackdropParams,
+        world: &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
+    ) {
         queue.write_buffer(&self.globals, 0, &globals_bytes(view_proj, eye, &self.lighting));
         if let Some(terrain) = &self.terrain
             && terrain.mesh_count() > 0
@@ -2914,7 +2934,7 @@ impl SceneRenderer {
         self.last_visible_blended = visible_blended;
         self.last_culled_blended = culled_blended;
         self.last_state_binds = state_binds;
-        self.postprocess.encode_resolve(
+        self.postprocess.encode_resolve_with_backdrop(
             device,
             queue,
             encoder,
@@ -2922,6 +2942,7 @@ impl SceneRenderer {
             size,
             view_proj,
             crate::camera::NEAR,
+            backdrop,
         );
     }
 

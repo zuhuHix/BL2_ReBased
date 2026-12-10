@@ -1469,6 +1469,11 @@ impl LoadoutVisuals {
         self.slots.get(self.active).and_then(Option::as_ref)
     }
 
+    /// Returns the assembled 3D weapon visual for equipped slot `index` (`0..4`), if loaded.
+    pub fn slot(&self, index: usize) -> Option<&WeaponVisualSlot> {
+        self.slots.get(index).and_then(Option::as_ref)
+    }
+
     pub fn active_family(&self) -> WeaponFamily {
         self.active_slot()
             .map(|s| s.family)

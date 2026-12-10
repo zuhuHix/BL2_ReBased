@@ -80,14 +80,14 @@ pub const MAYA_INVENTORY_POSE_CANDIDATES: [(&str, &str); 4] = [
 ];
 
 /// Verified normalized horizontal screen center for Maya in Inventory mode
-/// (`docs/verification/INVENTORY_MOVIE_PROTOTYPE.md:254`).
-pub const DEFAULT_MAYA_SCREEN_X: f32 = 0.86;
+/// (`docs/verification/INVENTORY_MOVIE_PROTOTYPE.md:254`; tuned live in Sanctuary for right-side clearance).
+pub const DEFAULT_MAYA_SCREEN_X: f32 = 0.875;
 /// Verified normalized top-of-head vertical screen position (0 = top, 1 = bottom;
 /// `docs/verification/INVENTORY_MOVIE_PROTOTYPE.md:254`).
-pub const DEFAULT_MAYA_HEAD_TOP_SCREEN_Y: f32 = 0.17;
-/// Verified camera-to-Maya distance in cm / uu so head, torso, arms, and outline fit cleanly with
-/// zero right-elbow clipping (`docs/verification/INVENTORY_MOVIE_PROTOTYPE.md:292-293`).
-pub const DEFAULT_MAYA_DISTANCE_CM: f32 = 345.0;
+pub const DEFAULT_MAYA_HEAD_TOP_SCREEN_Y: f32 = 0.14;
+/// Camera-to-Maya distance in cm / uu tuned live in Sanctuary so Maya frames at authentic BL2 Inventory
+/// head-to-knees/shins scale in the right ~25% without overlapping Backpack or clipping her elbow (`UNVERIFIED`).
+pub const DEFAULT_MAYA_DISTANCE_CM: f32 = 285.0;
 /// Stage vertical FOV in degrees (matches BL2's stock 70 deg horizontal FOV at 16:9; `UNVERIFIED`).
 pub const DEFAULT_MAYA_VFOV_DEG: f32 = 43.0;
 /// Maya's yaw in degrees facing the camera (`180` faces `-X` directly toward the camera; `202` turns

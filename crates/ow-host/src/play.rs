@@ -60,11 +60,16 @@ use crate::draw::DrawPlan;
 use crate::frame::{self, Mat4, Placement, rotator_axes};
 use crate::hud_movie::Bl2HudState;
 use crate::inventory::{
-    DEFAULT_STARTING_ERIDIUM, DroppedInventoryItem, InventoryAddResult, InventoryOverlayView,
-    InventoryPanelFocus, InventoryState,
+    DEFAULT_STARTING_ERIDIUM, DroppedInventoryItem, GearSlotKind, InventoryActionOutcome,
+    InventoryAddResult, InventoryDragTarget, InventoryNavDir, InventoryOverlayView, InventoryState,
 };
-use crate::inventory_thumbs::InventoryThumbLayer;
+use crate::inventory_movie::{
+    Bl2InventoryDriver, InventoryVisualLayout, STATUS_MENU_STAGE_HEIGHT, STATUS_MENU_STAGE_WIDTH,
+};
+use crate::inventory_scene::{InventoryMayaStage, MayaStageConfig};
+use crate::inventory_thumbs::{InspectViewParams, InventoryThumbLayer};
 use crate::lighting::{DynamicLight, PostProcessSettings};
+use crate::postprocess::InventoryBackdropParams;
 use crate::loadout::{
     LoadoutSlot, MAX_LOADOUT_SLOTS, PhaselockCastResult, PhaselockPlayState, PhaselockTargetCandidate,
     PlayLoadout, WeaponFamily, WeaponFeel,
@@ -85,8 +90,9 @@ use crate::render::{
     resolve_bsp_material_input,
 };
 use crate::sim::{
-    GameplayStop, HostCommand, HudSnapshot, LoadoutHudView, PlayActions, PlayInput, ShotVfxEvent, ShotView,
-    SimError, Simulation, Snapshot, UiSnapshot, ViewPose, WorldAudioCue,
+    GameplayStop, HostCommand, HudSnapshot, InventoryMouseCommand, LoadoutHudView, PlayActions,
+    PlayInput, ShotVfxEvent, ShotView, SimError, Simulation, Snapshot, UiSnapshot, ViewPose,
+    WorldAudioCue,
 };
 use crate::terrain_draw::TerrainRenderer;
 use crate::vendors::{VendorOverlayView, VendorTransactionContext, VendorsState, family_index};
@@ -193,11 +199,12 @@ pub fn view_projection_fov(
 // ------------------------------------------------------------------------------------------------------ input
 
 /// Bridge carrying one-shot `E`/`R`/`F`, `1`..`4` slot selection, mouse-wheel slot cycle presses,
-/// and modal-menu cursor release state between [`InputCollector`] and [`PlayWorld::step`] without
-/// altering `PlayInput` or `app.rs` (lanes H-PLAY-SYNC, G4, INV3).
+/// modal-menu cursor release state, and Inventory mouse commands between [`InputCollector`], [`PlayDrawer`],
+/// and [`PlayWorld::step`] without altering `PlayInput` or `app.rs` (lanes H-PLAY-SYNC, G4, INV3, P5).
 #[derive(Debug, Clone, Default)]
 pub struct ActionBridge {
     pending: Arc<Mutex<PlayActions>>,
+    pending_inv_mouse: Arc<Mutex<Vec<InventoryMouseCommand>>>,
     modal_open: Arc<AtomicBool>,
 }
 
@@ -232,6 +239,9 @@ impl ActionBridge {
             if actions.ui_nav != 0 {
                 pending.ui_nav = pending.ui_nav.saturating_add(actions.ui_nav);
             }
+            if actions.ui_nav_x != 0 {
+                pending.ui_nav_x = pending.ui_nav_x.saturating_add(actions.ui_nav_x);
+            }
             pending.ui_tab_toggle |= actions.ui_tab_toggle;
             pending.ui_confirm |= actions.ui_confirm;
             pending.ui_cancel |= actions.ui_cancel;
@@ -242,6 +252,11 @@ impl ActionBridge {
                 pending.ui_sort = pending.ui_sort.saturating_add(actions.ui_sort);
             }
             pending.ui_drop |= actions.ui_drop;
+            pending.ui_unequip |= actions.ui_unequip;
+            pending.ui_inspect |= actions.ui_inspect;
+            if actions.ui_zoom != 0 {
+                pending.ui_zoom = pending.ui_zoom.saturating_add(actions.ui_zoom);
+            }
             pending.ui_mark_fav |= actions.ui_mark_fav;
             pending.ui_mark_junk |= actions.ui_mark_junk;
         }
@@ -252,6 +267,49 @@ impl ActionBridge {
         match self.pending.lock() {
             Ok(mut pending) => std::mem::take(&mut *pending),
             Err(_) => PlayActions::default(),
+        }
+    }
+
+    /// Queues one typed Inventory mouse interaction command from [`PlayDrawer`] for [`PlayWorld::step`].
+    pub fn push_inventory_mouse(&self, cmd: InventoryMouseCommand) {
+        if let Ok(mut queue) = self.pending_inv_mouse.lock() {
+            // Coalesce consecutive InspectOrbit or Hover commands so rapid pointer motion stays O(1).
+            match (queue.last_mut(), cmd) {
+                (
+                    Some(InventoryMouseCommand::InspectOrbit {
+                        dyaw_tenths: py,
+                        dpitch_tenths: pp,
+                    }),
+                    InventoryMouseCommand::InspectOrbit {
+                        dyaw_tenths,
+                        dpitch_tenths,
+                    },
+                ) => {
+                    *py = py.saturating_add(dyaw_tenths);
+                    *pp = pp.saturating_add(dpitch_tenths);
+                }
+                (
+                    Some(InventoryMouseCommand::HoverEquipped(prev)),
+                    InventoryMouseCommand::HoverEquipped(next),
+                ) => {
+                    *prev = next;
+                }
+                (
+                    Some(InventoryMouseCommand::HoverBackpackRow(prev)),
+                    InventoryMouseCommand::HoverBackpackRow(next),
+                ) => {
+                    *prev = next;
+                }
+                _ => queue.push(cmd),
+            }
+        }
+    }
+
+    /// Drains all queued Inventory mouse interaction commands in FIFO order.
+    pub fn take_inventory_mouse(&self) -> Vec<InventoryMouseCommand> {
+        match self.pending_inv_mouse.lock() {
+            Ok(mut queue) => std::mem::take(&mut *queue),
+            Err(_) => Vec::new(),
         }
     }
 }
@@ -285,17 +343,21 @@ pub struct InputCollector {
     /// Direct 1-based weapon slot press (`1`..`4`) and mouse-wheel scroll cycle delta latched since last message (G4).
     slot_select: Option<u8>,
     slot_cycle: i32,
-    /// Vendor overlay navigation/confirm/cancel presses latched since the last message (lane I2).
+    /// Vendor/Inventory overlay navigation/confirm/cancel presses latched since the last message (lanes I2/P5).
     ui_nav: i32,
+    ui_nav_x: i32,
     ui_tab_toggle: bool,
     ui_confirm: bool,
     ui_cancel: bool,
-    /// Inventory overlay toggle/panel/compare/sort/drop/mark presses latched since the last message (lane INV2).
+    /// Inventory overlay toggle/panel/compare/sort/drop/unequip/inspect/zoom/mark presses latched since last message.
     ui_inventory_toggle: bool,
     ui_panel_switch: bool,
     ui_compare: bool,
     ui_sort: i32,
     ui_drop: bool,
+    ui_unequip: bool,
+    ui_inspect: bool,
+    ui_zoom: i32,
     ui_mark_fav: bool,
     ui_mark_junk: bool,
     /// Optional bridge delivering one-shot action presses to `PlayWorld` during `take()`.
@@ -325,6 +387,7 @@ impl InputCollector {
         actions.slot_select = self.slot_select.take();
         actions.slot_cycle = std::mem::take(&mut self.slot_cycle);
         actions.ui_nav = std::mem::take(&mut self.ui_nav);
+        actions.ui_nav_x = std::mem::take(&mut self.ui_nav_x);
         actions.ui_tab_toggle = std::mem::take(&mut self.ui_tab_toggle);
         actions.ui_confirm = std::mem::take(&mut self.ui_confirm);
         actions.ui_cancel = std::mem::take(&mut self.ui_cancel);
@@ -333,6 +396,9 @@ impl InputCollector {
         actions.ui_compare = std::mem::take(&mut self.ui_compare);
         actions.ui_sort = std::mem::take(&mut self.ui_sort);
         actions.ui_drop = std::mem::take(&mut self.ui_drop);
+        actions.ui_unequip = std::mem::take(&mut self.ui_unequip);
+        actions.ui_inspect = std::mem::take(&mut self.ui_inspect);
+        actions.ui_zoom = std::mem::take(&mut self.ui_zoom);
         actions.ui_mark_fav = std::mem::take(&mut self.ui_mark_fav);
         actions.ui_mark_junk = std::mem::take(&mut self.ui_mark_junk);
         actions
@@ -410,6 +476,7 @@ impl InputCollector {
             return;
         }
         let press = down && !repeat;
+        let nav_fire = press || (self.wants_cursor_released() && down && repeat);
         match code {
             KeyCode::Escape if press => {
                 if !self.wants_cursor_released() {
@@ -423,52 +490,56 @@ impl InputCollector {
             _ if !self.interactive => {}
             KeyCode::KeyW => {
                 self.held.forward = down;
-                if press {
+                if nav_fire {
                     self.ui_nav = self.ui_nav.saturating_sub(1);
                 }
             }
             KeyCode::KeyS => {
                 self.held.back = down;
-                if press {
+                if nav_fire {
                     self.ui_nav = self.ui_nav.saturating_add(1);
                 }
             }
             KeyCode::KeyA => {
                 self.held.left = down;
-                if press {
+                if nav_fire {
+                    self.ui_nav_x = self.ui_nav_x.saturating_sub(1);
                     self.ui_tab_toggle = true;
                     self.ui_panel_switch = true;
                 }
             }
             KeyCode::KeyD => {
                 self.held.right = down;
-                if press {
+                if nav_fire {
+                    self.ui_nav_x = self.ui_nav_x.saturating_add(1);
                     self.ui_tab_toggle = true;
                     self.ui_panel_switch = true;
                 }
             }
             KeyCode::ArrowUp => {
                 self.arrow_up = down;
-                if press {
+                if nav_fire {
                     self.ui_nav = self.ui_nav.saturating_sub(1);
                 }
             }
             KeyCode::ArrowDown => {
                 self.arrow_down = down;
-                if press {
+                if nav_fire {
                     self.ui_nav = self.ui_nav.saturating_add(1);
                 }
             }
             KeyCode::ArrowLeft => {
                 self.arrow_left = down;
-                if press {
+                if nav_fire {
+                    self.ui_nav_x = self.ui_nav_x.saturating_sub(1);
                     self.ui_tab_toggle = true;
                     self.ui_panel_switch = true;
                 }
             }
             KeyCode::ArrowRight => {
                 self.arrow_right = down;
-                if press {
+                if nav_fire {
+                    self.ui_nav_x = self.ui_nav_x.saturating_add(1);
                     self.ui_tab_toggle = true;
                     self.ui_panel_switch = true;
                 }
@@ -481,9 +552,16 @@ impl InputCollector {
             KeyCode::KeyC if press => self.ui_compare = true,
             KeyCode::PageDown if press => self.ui_sort = self.ui_sort.saturating_add(1),
             KeyCode::PageUp if press => self.ui_sort = self.ui_sort.saturating_sub(1),
-            KeyCode::KeyG | KeyCode::Backspace | KeyCode::Delete if press => self.ui_drop = true,
+            KeyCode::KeyG if press => self.ui_drop = true,
+            KeyCode::KeyU | KeyCode::Backspace | KeyCode::Delete if press => self.ui_unequip = true,
             KeyCode::KeyV if press => self.ui_mark_fav = true,
-            KeyCode::KeyX if press => self.ui_mark_junk = true,
+            KeyCode::KeyT | KeyCode::KeyX if press => self.ui_mark_junk = true,
+            KeyCode::Equal | KeyCode::NumpadAdd if nav_fire => {
+                self.ui_zoom = self.ui_zoom.saturating_add(1);
+            }
+            KeyCode::Minus | KeyCode::NumpadSubtract if nav_fire => {
+                self.ui_zoom = self.ui_zoom.saturating_sub(1);
+            }
             KeyCode::Enter | KeyCode::NumpadEnter if press => self.ui_confirm = true,
             KeyCode::KeyE => {
                 self.held.up = down;
@@ -494,11 +572,14 @@ impl InputCollector {
             KeyCode::KeyQ => {
                 self.held.down = down;
                 if press {
-                    self.ui_sort = self.ui_sort.saturating_add(1);
+                    self.ui_drop = true;
                 }
             }
             KeyCode::KeyR if press => self.reload = true,
-            KeyCode::KeyF if press => self.phaselock = true,
+            KeyCode::KeyF if press => {
+                self.phaselock = true;
+                self.ui_inspect = true;
+            }
             KeyCode::Digit1 if press => self.slot_select = Some(1),
             KeyCode::Digit2 if press => self.slot_select = Some(2),
             KeyCode::Digit3 if press => self.slot_select = Some(3),
@@ -520,6 +601,10 @@ impl InputCollector {
     pub fn left_button(&mut self, down: bool) {
         if !down {
             self.held.fire = false;
+        } else if self.wants_cursor_released() {
+            // Modal menu (Inventory / Vendor) is open: pointer clicks are routed to UI hit-testing, never weapon fire.
+            self.held.fire = false;
+            self.fire_press = false;
         } else if self.look && self.interactive {
             self.held.fire = true;
             self.fire_press = true;
@@ -559,6 +644,7 @@ impl InputCollector {
         self.slot_select = None;
         self.slot_cycle = 0;
         self.ui_nav = 0;
+        self.ui_nav_x = 0;
         self.ui_tab_toggle = false;
         self.ui_confirm = false;
         self.ui_cancel = false;
@@ -567,6 +653,9 @@ impl InputCollector {
         self.ui_compare = false;
         self.ui_sort = 0;
         self.ui_drop = false;
+        self.ui_unequip = false;
+        self.ui_inspect = false;
+        self.ui_zoom = 0;
         self.ui_mark_fav = false;
         self.ui_mark_junk = false;
         self.want_grab = false;
@@ -625,6 +714,7 @@ impl InputCollector {
             actions.slot_select = self.slot_select.take();
             actions.slot_cycle = std::mem::take(&mut self.slot_cycle);
             actions.ui_nav = std::mem::take(&mut self.ui_nav);
+            actions.ui_nav_x = std::mem::take(&mut self.ui_nav_x);
             actions.ui_tab_toggle = std::mem::take(&mut self.ui_tab_toggle);
             actions.ui_confirm = std::mem::take(&mut self.ui_confirm);
             actions.ui_cancel = std::mem::take(&mut self.ui_cancel);
@@ -633,6 +723,9 @@ impl InputCollector {
             actions.ui_compare = std::mem::take(&mut self.ui_compare);
             actions.ui_sort = std::mem::take(&mut self.ui_sort);
             actions.ui_drop = std::mem::take(&mut self.ui_drop);
+            actions.ui_unequip = std::mem::take(&mut self.ui_unequip);
+            actions.ui_inspect = std::mem::take(&mut self.ui_inspect);
+            actions.ui_zoom = std::mem::take(&mut self.ui_zoom);
             actions.ui_mark_fav = std::mem::take(&mut self.ui_mark_fav);
             actions.ui_mark_junk = std::mem::take(&mut self.ui_mark_junk);
             bridge.push(actions);
@@ -739,6 +832,7 @@ pub struct PlayWorld {
     slot_select_latched: Option<u8>,
     slot_cycle_latched: i32,
     ui_nav_latched: i32,
+    ui_nav_x_latched: i32,
     ui_tab_toggle_latched: bool,
     ui_confirm_latched: bool,
     ui_cancel_latched: bool,
@@ -747,8 +841,12 @@ pub struct PlayWorld {
     ui_compare_latched: bool,
     ui_sort_latched: i32,
     ui_drop_latched: bool,
+    ui_unequip_latched: bool,
+    ui_inspect_latched: bool,
+    ui_zoom_latched: i32,
     ui_mark_fav_latched: bool,
     ui_mark_junk_latched: bool,
+    pending_inv_mouse: Vec<InventoryMouseCommand>,
     action_bridge: Option<ActionBridge>,
     /// Turn received and not yet stepped, rotator units (yaw, pitch).
     turn: (i32, i32),
@@ -842,6 +940,7 @@ impl PlayWorld {
             slot_select_latched: None,
             slot_cycle_latched: 0,
             ui_nav_latched: 0,
+            ui_nav_x_latched: 0,
             ui_tab_toggle_latched: false,
             ui_confirm_latched: false,
             ui_cancel_latched: false,
@@ -850,8 +949,12 @@ impl PlayWorld {
             ui_compare_latched: false,
             ui_sort_latched: 0,
             ui_drop_latched: false,
+            ui_unequip_latched: false,
+            ui_inspect_latched: false,
+            ui_zoom_latched: 0,
             ui_mark_fav_latched: false,
             ui_mark_junk_latched: false,
+            pending_inv_mouse: Vec::new(),
             action_bridge: None,
             turn: (0, 0),
             fly: None,
@@ -1548,6 +1651,39 @@ impl PlayWorld {
         }
     }
 
+    /// Queues one typed Inventory mouse command directly (for host tests without a window).
+    pub fn push_inventory_mouse(&mut self, cmd: InventoryMouseCommand) {
+        self.pending_inv_mouse.push(cmd);
+    }
+
+    /// Applies an [`InventoryActionOutcome`] onto loadout, arms feel, audio cues, and echo log.
+    fn apply_inventory_outcome(
+        &mut self,
+        outcome: InventoryActionOutcome,
+        frame_world_audio_cues: &mut Vec<WorldAudioCue>,
+        frame_arms_action: &mut Option<ArmsAction>,
+    ) {
+        if let Some(cue) = outcome.audio_cue {
+            frame_world_audio_cues.push(cue);
+        }
+        if outcome.loadout_changed {
+            self.sync_loadout_mutation(frame_arms_action);
+        } else if outcome.active_slot_changed {
+            self.weapon_feel.kick_equip();
+            self.crosshair_bloom = 0.0;
+            if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
+                self.gun = slot.gun.clone();
+                self.pending_gun_swap = Some(slot.gun.clone());
+            }
+            *frame_arms_action = Some(ArmsAction::Equip);
+        }
+        if self.echo
+            && let Some(toast) = outcome.toast
+        {
+            println!("inventory: {toast}");
+        }
+    }
+
     fn hear_actions(&mut self, mut actions: PlayActions) {
         if self.fly.is_some() || self.script.is_some() {
             return;
@@ -1574,6 +1710,9 @@ impl PlayWorld {
         if actions.ui_nav != 0 {
             self.ui_nav_latched = self.ui_nav_latched.saturating_add(actions.ui_nav);
         }
+        if actions.ui_nav_x != 0 {
+            self.ui_nav_x_latched = self.ui_nav_x_latched.saturating_add(actions.ui_nav_x);
+        }
         self.ui_tab_toggle_latched |= actions.ui_tab_toggle;
         self.ui_confirm_latched |= actions.ui_confirm;
         self.ui_cancel_latched |= actions.ui_cancel;
@@ -1584,6 +1723,11 @@ impl PlayWorld {
             self.ui_sort_latched = self.ui_sort_latched.saturating_add(actions.ui_sort);
         }
         self.ui_drop_latched |= actions.ui_drop;
+        self.ui_unequip_latched |= actions.ui_unequip;
+        self.ui_inspect_latched |= actions.ui_inspect;
+        if actions.ui_zoom != 0 {
+            self.ui_zoom_latched = self.ui_zoom_latched.saturating_add(actions.ui_zoom);
+        }
         self.ui_mark_fav_latched |= actions.ui_mark_fav;
         self.ui_mark_junk_latched |= actions.ui_mark_junk;
     }
@@ -1655,8 +1799,12 @@ impl Simulation for PlayWorld {
         }
         if let Some(bridge) = self.action_bridge.as_ref() {
             let bridged = bridge.take();
+            let mouse_cmds = bridge.take_inventory_mouse();
             if bridged.any() {
                 self.hear_actions(bridged);
+            }
+            if !mouse_cmds.is_empty() && self.fly.is_none() && self.script.is_none() {
+                self.pending_inv_mouse.extend(mouse_cmds);
             }
         }
         let dt = step_seconds();
@@ -1680,6 +1828,7 @@ impl Simulation for PlayWorld {
             let (mut actions, mut slot_cycle) = self.step_actions(segment);
             let mut held = self.trigger(segment);
             let ui_nav = std::mem::take(&mut self.ui_nav_latched).saturating_add(actions.inv_nav);
+            let ui_nav_x = std::mem::take(&mut self.ui_nav_x_latched);
             let ui_tab_toggle = std::mem::take(&mut self.ui_tab_toggle_latched);
             let ui_confirm = std::mem::take(&mut self.ui_confirm_latched) || actions.inv_equip;
             let ui_cancel = std::mem::take(&mut self.ui_cancel_latched);
@@ -1690,8 +1839,12 @@ impl Simulation for PlayWorld {
             let ui_compare = std::mem::take(&mut self.ui_compare_latched) || actions.inv_compare;
             let ui_sort = std::mem::take(&mut self.ui_sort_latched).saturating_add(actions.inv_sort);
             let ui_drop = std::mem::take(&mut self.ui_drop_latched);
+            let ui_unequip = std::mem::take(&mut self.ui_unequip_latched) || actions.inv_unequip;
+            let ui_inspect = std::mem::take(&mut self.ui_inspect_latched) || actions.inv_inspect;
+            let ui_zoom = std::mem::take(&mut self.ui_zoom_latched);
             let ui_mark_fav = std::mem::take(&mut self.ui_mark_fav_latched);
             let ui_mark_junk = std::mem::take(&mut self.ui_mark_junk_latched);
+            let inv_mouse_cmds = std::mem::take(&mut self.pending_inv_mouse);
 
             self.inventory.step(DEFAULT_STEP_SECONDS);
 
@@ -1771,96 +1924,232 @@ impl Simulation for PlayWorld {
                 if ui_inventory_toggle {
                     toggled_this_step = true;
                     let active_slot = self.loadout.as_ref().map(PlayLoadout::active_index);
-                    if let Some(cue) = self.inventory.toggle(active_slot) {
+                    let cue = if self.inventory.is_open() {
+                        self.inventory.cancel_or_close()
+                    } else {
+                        self.inventory.open(active_slot)
+                    };
+                    if let Some(cue) = cue {
                         frame_world_audio_cues.push(cue);
                     }
+                    self.fire = false;
+                    self.fire_latched = false;
                     self.turn = (0, 0);
                 }
                 if self.inventory.is_open() {
                     inventory_was_open = true;
                     input = MoveInput::default();
                     held = false;
+                    self.fire = false;
+                    self.fire_latched = false;
                     actions.reload = false;
+                    let inspect_pressed = ui_inspect || actions.phaselock;
                     actions.phaselock = false;
                     actions.slot_select = None;
                     slot_cycle = 0;
 
                     if !toggled_this_step {
-                        let lo_len = self.loadout.as_ref().map_or(0, PlayLoadout::len);
-                        if ui_cancel {
-                            if let Some(cue) = self.inventory.cancel_or_close() {
-                                frame_world_audio_cues.push(cue);
+                        // Process typed mouse interaction commands first (hover, click, drag-drop, scroll, inspect).
+                        for cmd in inv_mouse_cmds {
+                            if !self.inventory.is_open() {
+                                break;
                             }
-                        } else {
-                            if ui_panel_dir < 0 {
-                                if self.inventory.focus != InventoryPanelFocus::Equipped {
-                                    self.inventory.switch_panel();
+                            match cmd {
+                                InventoryMouseCommand::HoverEquipped(slot) => {
+                                    self.inventory.hover_equipped(slot);
                                 }
-                            } else if ui_panel_dir > 0 {
-                                if self.inventory.focus != InventoryPanelFocus::Backpack {
-                                    self.inventory.switch_panel();
+                                InventoryMouseCommand::HoverBackpackRow(row) => {
+                                    self.inventory.hover_backpack_row(row);
                                 }
-                            } else if ui_panel_switch {
-                                self.inventory.switch_panel();
-                            }
-                            if ui_nav != 0 {
-                                self.inventory.move_selection(ui_nav, lo_len);
-                            }
-                            if ui_sort != 0 {
-                                self.inventory.cycle_sort(ui_sort);
-                            }
-                            if ui_compare {
-                                self.inventory.toggle_compare();
-                            }
-                            if ui_mark_fav {
-                                self.inventory.cycle_mark(true, lo_len);
-                            }
-                            if ui_mark_junk {
-                                self.inventory.cycle_mark(false, lo_len);
-                            }
-                            if ui_drop
-                                && let Some((dropped, loadout_changed)) =
-                                    self.inventory.drop_selected(&mut self.loadout)
-                            {
-                                let title = dropped.title();
-                                let [fwd, _, _] = rotator_axes(self.mover.view);
-                                let eye = self.mover.eye();
-                                match dropped {
-                                    DroppedInventoryItem::Weapon(slot) => {
-                                        self.loot.spawn_dropped_weapon(*slot, eye, fwd, &self.world);
+                                InventoryMouseCommand::ClickEquipped { slot, double_click } => {
+                                    let outcome = self.inventory.click_equipped(
+                                        slot,
+                                        double_click,
+                                        &mut self.loadout,
+                                    );
+                                    self.apply_inventory_outcome(
+                                        outcome,
+                                        &mut frame_world_audio_cues,
+                                        &mut frame_arms_action,
+                                    );
+                                }
+                                InventoryMouseCommand::ClickBackpackRow { row_idx, double_click } => {
+                                    let outcome = self.inventory.click_backpack_row(
+                                        row_idx,
+                                        double_click,
+                                        &mut self.loadout,
+                                    );
+                                    self.apply_inventory_outcome(
+                                        outcome,
+                                        &mut frame_world_audio_cues,
+                                        &mut frame_arms_action,
+                                    );
+                                }
+                                InventoryMouseCommand::ToggleFavorite(item_id) => {
+                                    self.inventory.toggle_mark_by_id(
+                                        item_id,
+                                        true,
+                                        self.loadout.as_ref(),
+                                    );
+                                }
+                                InventoryMouseCommand::ToggleJunk(item_id) => {
+                                    self.inventory.toggle_mark_by_id(
+                                        item_id,
+                                        false,
+                                        self.loadout.as_ref(),
+                                    );
+                                }
+                                InventoryMouseCommand::DragDrop { source, dest } => {
+                                    let outcome = self.inventory.drag_drop_transfer(
+                                        source,
+                                        dest,
+                                        &mut self.loadout,
+                                    );
+                                    self.apply_inventory_outcome(
+                                        outcome,
+                                        &mut frame_world_audio_cues,
+                                        &mut frame_arms_action,
+                                    );
+                                }
+                                InventoryMouseCommand::ScrollBackpack(delta) => {
+                                    self.inventory.scroll_backpack(delta);
+                                }
+                                InventoryMouseCommand::SortCycle(delta) => {
+                                    self.inventory.cycle_sort(delta);
+                                }
+                                InventoryMouseCommand::Close => {
+                                    if let Some(cue) = self.inventory.cancel_or_close() {
+                                        frame_world_audio_cues.push(cue);
                                     }
-                                    DroppedInventoryItem::Gear(gear) => {
-                                        self.loot.spawn_dropped_gear(gear, eye, fwd, &self.world);
+                                }
+                                InventoryMouseCommand::RightClick => {
+                                    if self.inventory.is_transfer_active() {
+                                        if let Some(cue) = self.inventory.cancel_or_close() {
+                                            frame_world_audio_cues.push(cue);
+                                        }
+                                    } else {
+                                        self.inventory.toggle_compare();
                                     }
                                 }
-                                frame_world_audio_cues.push(WorldAudioCue::InventoryDrop);
-                                if loadout_changed {
-                                    self.sync_loadout_mutation(&mut frame_arms_action);
+                                InventoryMouseCommand::InspectOrbit {
+                                    dyaw_tenths,
+                                    dpitch_tenths,
+                                } => {
+                                    self.inventory.orbit_inspect(
+                                        dyaw_tenths as f32 * 0.1,
+                                        dpitch_tenths as f32 * 0.1,
+                                    );
                                 }
-                                if self.echo {
-                                    println!("inventory: dropped {title} to ground");
+                                InventoryMouseCommand::InspectZoom { delta_thousandths } => {
+                                    self.inventory
+                                        .zoom_inspect(delta_thousandths as f32 * 0.001);
                                 }
                             }
-                            if ui_confirm || actions.interact {
-                                let outcome = self.inventory.confirm_action(&mut self.loadout);
-                                if let Some(cue) = outcome.audio_cue {
+                        }
+
+                        if self.inventory.is_open() {
+                            let lo_len = self.loadout.as_ref().map_or(0, PlayLoadout::len);
+                            let active_slot = self.loadout.as_ref().map(PlayLoadout::active_index);
+                            if ui_cancel {
+                                if let Some(cue) = self.inventory.cancel_or_close() {
                                     frame_world_audio_cues.push(cue);
                                 }
-                                if outcome.loadout_changed {
-                                    self.sync_loadout_mutation(&mut frame_arms_action);
-                                } else if outcome.active_slot_changed {
-                                    self.weapon_feel.kick_equip();
-                                    self.crosshair_bloom = 0.0;
-                                    if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
-                                        self.gun = slot.gun.clone();
-                                        self.pending_gun_swap = Some(slot.gun.clone());
-                                    }
-                                    frame_arms_action = Some(ArmsAction::Equip);
-                                }
-                                if self.echo
-                                    && let Some(toast) = outcome.toast
+                            } else if inspect_pressed {
+                                self.inventory.toggle_inspect(self.loadout.as_ref());
+                            } else if self.inventory.inspect_open {
+                                // Interactive 3D Inspect mode keyboard orbit (WASD / Arrows) + zoom (+/-) + scripted orbit.
+                                let script_yaw = actions.inv_orbit_yaw_deg as f32;
+                                let script_pitch = actions.inv_orbit_pitch_deg as f32;
+                                let key_yaw = ui_nav_x as f32 * 12.0;
+                                let key_pitch = ui_nav as f32 * 10.0;
+                                if (script_yaw + key_yaw).abs() > 1e-4
+                                    || (script_pitch + key_pitch).abs() > 1e-4
                                 {
-                                    println!("inventory: {toast}");
+                                    self.inventory
+                                        .orbit_inspect(script_yaw + key_yaw, script_pitch + key_pitch);
+                                }
+                                if ui_zoom != 0 {
+                                    self.inventory.zoom_inspect(ui_zoom as f32 * 0.15);
+                                }
+                            } else {
+                                let horiz = if ui_panel_dir != 0 { ui_panel_dir } else { ui_nav_x };
+                                if horiz < 0 {
+                                    for _ in 0..horiz.unsigned_abs() {
+                                        self.inventory.navigate(InventoryNavDir::Left, active_slot);
+                                    }
+                                } else if horiz > 0 {
+                                    for _ in 0..horiz.unsigned_abs() {
+                                        self.inventory.navigate(InventoryNavDir::Right, active_slot);
+                                    }
+                                } else if ui_panel_switch {
+                                    self.inventory.switch_panel();
+                                }
+                                if ui_nav != 0 {
+                                    let dir = if ui_nav < 0 {
+                                        InventoryNavDir::Up
+                                    } else {
+                                        InventoryNavDir::Down
+                                    };
+                                    for _ in 0..ui_nav.unsigned_abs() {
+                                        self.inventory.navigate(dir, active_slot);
+                                    }
+                                }
+                                if ui_sort != 0 {
+                                    self.inventory.cycle_sort(ui_sort);
+                                }
+                                if ui_compare {
+                                    if self.inventory.is_transfer_active() {
+                                        if let Some(cue) = self.inventory.cancel_or_close() {
+                                            frame_world_audio_cues.push(cue);
+                                        }
+                                    } else {
+                                        self.inventory.toggle_compare();
+                                    }
+                                }
+                                if ui_mark_fav {
+                                    self.inventory.cycle_mark(true, lo_len);
+                                }
+                                if ui_mark_junk {
+                                    self.inventory.cycle_mark(false, lo_len);
+                                }
+                                if ui_unequip {
+                                    let outcome = self.inventory.unequip_selected(&mut self.loadout);
+                                    self.apply_inventory_outcome(
+                                        outcome,
+                                        &mut frame_world_audio_cues,
+                                        &mut frame_arms_action,
+                                    );
+                                }
+                                if ui_drop
+                                    && let Some((dropped, loadout_changed)) =
+                                        self.inventory.drop_selected(&mut self.loadout)
+                                {
+                                    let title = dropped.title();
+                                    let [fwd, _, _] = rotator_axes(self.mover.view);
+                                    let eye = self.mover.eye();
+                                    match dropped {
+                                        DroppedInventoryItem::Weapon(slot) => {
+                                            self.loot.spawn_dropped_weapon(*slot, eye, fwd, &self.world);
+                                        }
+                                        DroppedInventoryItem::Gear(gear) => {
+                                            self.loot.spawn_dropped_gear(gear, eye, fwd, &self.world);
+                                        }
+                                    }
+                                    frame_world_audio_cues.push(WorldAudioCue::InventoryDrop);
+                                    if loadout_changed {
+                                        self.sync_loadout_mutation(&mut frame_arms_action);
+                                    }
+                                    if self.echo {
+                                        println!("inventory: dropped {title} to ground");
+                                    }
+                                }
+                                if ui_confirm || actions.interact {
+                                    let outcome = self.inventory.confirm_action(&mut self.loadout);
+                                    self.apply_inventory_outcome(
+                                        outcome,
+                                        &mut frame_world_audio_cues,
+                                        &mut frame_arms_action,
+                                    );
                                 }
                             }
                         }
@@ -2444,13 +2733,14 @@ impl Simulation for PlayWorld {
             .map_or(crate::loadout::DEFAULT_LOADOUT_LEVEL, |lvl| {
                 (lvl as u32).max(crate::loadout::DEFAULT_LOADOUT_LEVEL)
             });
-        let inventory_ui = self.inventory.build_overlay_view(
+        let inventory_ui = self.inventory.build_overlay_view_arc(
             self.loadout.as_ref(),
             self.player_money,
             self.player_eridium,
             player_level,
             &self.ammo_reserves,
             &self.ammo_caps,
+            self.loadout_revision,
         );
         if let Some(bridge) = self.action_bridge.as_ref() {
             bridge.set_modal_open((self.vendors.is_open() || self.inventory.is_open()) && self.fly.is_none());
@@ -2801,6 +3091,520 @@ pub fn start_shot_due(frame: u64, presented: u64, finished: bool) -> bool {
     presented >= frame || finished
 }
 
+/// Selects the [`InventoryBackdropParams`] for [`crate::postprocess::PostProcessPass::encode_resolve_with_backdrop`]
+/// based on the active [`InventoryOverlayView`] state (`disabled()` = 0 cost when closed).
+pub fn inventory_backdrop_for_view(view: Option<&InventoryOverlayView>) -> InventoryBackdropParams {
+    match view {
+        None => InventoryBackdropParams::disabled(),
+        Some(v) if v.inspect_open => InventoryBackdropParams::inspect(),
+        Some(v) if v.compare_active || v.pending_swap_label.is_some() => {
+            InventoryBackdropParams::compare()
+        }
+        Some(_) => InventoryBackdropParams::inventory(),
+    }
+}
+
+/// Double-click window for Inventory mouse clicks (`<= 350 ms`; lane P5, **UNVERIFIED**).
+pub const INVENTORY_DOUBLE_CLICK_MS: u64 = 350;
+/// Pointer drag distance threshold in `1280x720` stage pixels before a press becomes a drag-and-drop.
+const INVENTORY_DRAG_THRESHOLD_PX: f32 = 8.0;
+/// Centered horizontal/vertical NDC offset for the 3D Inspect weapon so it clears the top-left `mainCard`.
+const INSPECT_WEAPON_CENTER_OFFSET_NDC: [f32; 2] = [0.22, -0.02];
+/// Base zoom scale applied to Inspect mode so long rifles/pistols frame cleanly clear of `mainCard` at `zoom = 1.0`.
+const INSPECT_WEAPON_BASE_ZOOM: f32 = 0.84;
+
+/// Normalizes physical window pointer coordinates `(px, py)` into `1280x720` `StatusMenu` stage coordinates.
+pub fn normalize_pointer_to_stage(pos: (f64, f64), viewport: (u32, u32)) -> Option<(f32, f32)> {
+    if viewport.0 == 0 || viewport.1 == 0 || !pos.0.is_finite() || !pos.1.is_finite() {
+        return None;
+    }
+    let sx = (pos.0 as f32 / viewport.0 as f32) * STATUS_MENU_STAGE_WIDTH as f32;
+    let sy = (pos.1 as f32 / viewport.1 as f32) * STATUS_MENU_STAGE_HEIGHT as f32;
+    if sx.is_finite() && sy.is_finite() {
+        Some((sx, sy))
+    } else {
+        None
+    }
+}
+
+fn point_in_rect(x: f32, y: f32, rect: [f32; 4]) -> bool {
+    if !rect.iter().all(|c| c.is_finite()) {
+        return false;
+    }
+    let x0 = rect[0].min(rect[2]);
+    let y0 = rect[1].min(rect[3]);
+    let x1 = rect[0].max(rect[2]);
+    let y1 = rect[1].max(rect[3]);
+    x >= x0 && x <= x1 && y >= y0 && y <= y1
+}
+
+/// Result of hit-testing normalized `1280x720` stage coordinates against [`InventoryVisualLayout`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InventoryHit {
+    CloseButton,
+    NavTab(usize),
+    SortButton,
+    ScrollUp,
+    ScrollDown,
+    EquippedFavorite { slot: usize, item_id: u64 },
+    EquippedTrash { slot: usize, item_id: u64 },
+    EquippedCell { slot: usize, item_id: Option<u64>, locked: bool },
+    BackpackFavorite { visible_idx: usize, row_idx: usize, item_id: u64 },
+    BackpackTrash { visible_idx: usize, row_idx: usize, item_id: u64 },
+    BackpackCell { visible_idx: usize, row_idx: usize, item_id: Option<u64> },
+    BackpackZone,
+}
+
+impl InventoryHit {
+    fn as_drag_source(self) -> Option<InventoryDragTarget> {
+        match self {
+            InventoryHit::EquippedCell {
+                slot,
+                item_id: Some(_),
+                locked: false,
+            } => {
+                if slot < MAX_LOADOUT_SLOTS {
+                    Some(InventoryDragTarget::EquippedWeapon(slot))
+                } else {
+                    GearSlotKind::from_index(slot - MAX_LOADOUT_SLOTS)
+                        .map(InventoryDragTarget::EquippedGear)
+                }
+            }
+            InventoryHit::BackpackCell {
+                item_id: Some(id), ..
+            } => Some(InventoryDragTarget::BackpackItem(id)),
+            _ => None,
+        }
+    }
+
+    fn as_drag_dest(self) -> Option<InventoryDragTarget> {
+        match self {
+            InventoryHit::EquippedCell {
+                slot,
+                locked: false,
+                ..
+            }
+            | InventoryHit::EquippedFavorite { slot, .. }
+            | InventoryHit::EquippedTrash { slot, .. } => {
+                if slot < MAX_LOADOUT_SLOTS {
+                    Some(InventoryDragTarget::EquippedWeapon(slot))
+                } else {
+                    GearSlotKind::from_index(slot - MAX_LOADOUT_SLOTS)
+                        .map(InventoryDragTarget::EquippedGear)
+                }
+            }
+            InventoryHit::BackpackCell {
+                item_id: Some(id), ..
+            }
+            | InventoryHit::BackpackFavorite { item_id: id, .. }
+            | InventoryHit::BackpackTrash { item_id: id, .. } => {
+                Some(InventoryDragTarget::BackpackItem(id))
+            }
+            InventoryHit::BackpackZone | InventoryHit::BackpackCell { item_id: None, .. } => {
+                Some(InventoryDragTarget::BackpackZone)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Hit-tests `1280x720` stage coordinates `(sx, sy)` against all exported [`InventoryVisualLayout`] hitboxes.
+pub fn hit_test_inventory(
+    sx: f32,
+    sy: f32,
+    layout: &InventoryVisualLayout,
+    view: &InventoryOverlayView,
+) -> Option<InventoryHit> {
+    if !sx.is_finite() || !sy.is_finite() || view.inspect_open {
+        return None;
+    }
+    if layout
+        .close_button_rect
+        .is_some_and(|r| point_in_rect(sx, sy, r))
+    {
+        return Some(InventoryHit::CloseButton);
+    }
+    for (idx, rect_opt) in layout.nav_tab_rects.iter().enumerate() {
+        if rect_opt.is_some_and(|r| point_in_rect(sx, sy, r)) {
+            return Some(InventoryHit::NavTab(idx));
+        }
+    }
+    if layout
+        .sort_button_rect
+        .is_some_and(|r| point_in_rect(sx, sy, r))
+    {
+        return Some(InventoryHit::SortButton);
+    }
+    if layout
+        .scroll_up_rect
+        .is_some_and(|r| point_in_rect(sx, sy, r))
+    {
+        return Some(InventoryHit::ScrollUp);
+    }
+    if layout
+        .scroll_down_rect
+        .is_some_and(|r| point_in_rect(sx, sy, r))
+    {
+        return Some(InventoryHit::ScrollDown);
+    }
+
+    let occluded_by_card = layout
+        .card_occluders
+        .iter()
+        .any(|&r| point_in_rect(sx, sy, r));
+
+    if !occluded_by_card {
+        for (slot, cell_opt) in layout.equipped_cells.iter().enumerate() {
+            let Some(cell) = cell_opt.as_ref() else {
+                continue;
+            };
+            if let Some(item_id) = cell.item_id
+                && !cell.locked
+            {
+                if cell
+                    .favorite_rect
+                    .is_some_and(|r| point_in_rect(sx, sy, r))
+                {
+                    return Some(InventoryHit::EquippedFavorite { slot, item_id });
+                }
+                if cell.trash_rect.is_some_and(|r| point_in_rect(sx, sy, r)) {
+                    return Some(InventoryHit::EquippedTrash { slot, item_id });
+                }
+            }
+            if point_in_rect(sx, sy, cell.screen_rect) {
+                return Some(InventoryHit::EquippedCell {
+                    slot,
+                    item_id: cell.item_id,
+                    locked: cell.locked,
+                });
+            }
+        }
+    }
+
+    let in_backpack_clip = layout
+        .backpack_clip_rect
+        .is_none_or(|r| point_in_rect(sx, sy, r));
+    let compare_or_swap = view.compare_active || view.pending_swap_label.is_some();
+    if in_backpack_clip && !(compare_or_swap && occluded_by_card) {
+        for (visible_idx, cell) in layout.backpack_cells.iter().enumerate() {
+            let row_idx = cell
+                .item_id
+                .and_then(|id| view.backpack_rows.iter().position(|r| r.id == id))
+                .unwrap_or_else(|| view.backpack_scroll.saturating_add(visible_idx));
+            if let Some(item_id) = cell.item_id {
+                if cell
+                    .favorite_rect
+                    .is_some_and(|r| point_in_rect(sx, sy, r))
+                {
+                    return Some(InventoryHit::BackpackFavorite {
+                        visible_idx,
+                        row_idx,
+                        item_id,
+                    });
+                }
+                if cell.trash_rect.is_some_and(|r| point_in_rect(sx, sy, r)) {
+                    return Some(InventoryHit::BackpackTrash {
+                        visible_idx,
+                        row_idx,
+                        item_id,
+                    });
+                }
+            }
+            if point_in_rect(sx, sy, cell.screen_rect) {
+                return Some(InventoryHit::BackpackCell {
+                    visible_idx,
+                    row_idx,
+                    item_id: cell.item_id,
+                });
+            }
+        }
+    }
+
+    if layout
+        .backpack_clip_rect
+        .is_some_and(|r| point_in_rect(sx, sy, r))
+    {
+        return Some(InventoryHit::BackpackZone);
+    }
+    None
+}
+
+/// Output produced by [`InventoryPointerState`] for one pointer event.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InventoryPointerOutput {
+    pub commands: Vec<InventoryMouseCommand>,
+    /// Desired Flash hovered cell target (`None` = clear hover) when hover should be updated.
+    pub hover_update: Option<(Option<InventoryHoverTarget>, Option<usize>)>,
+}
+
+/// Identifies which Flash clip should receive `onRollOver` / `onRollOut` hover feedback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InventoryHoverTarget {
+    EquippedCell(usize),
+    BackpackVisible(usize),
+}
+
+/// Pure pointer state machine tracking hover, LMB click/double-click (`<= 350ms`), LMB drag-and-drop,
+/// RMB compare/cancel, mouse-wheel scroll, and Inspect LMB drag-orbit / wheel-zoom (lane P5; **UNVERIFIED**).
+#[derive(Debug, Default)]
+pub struct InventoryPointerState {
+    last_pos_stage: Option<(f32, f32)>,
+    lmb_down: bool,
+    lmb_press_pos_stage: Option<(f32, f32)>,
+    lmb_press_hit: Option<InventoryHit>,
+    dragging: bool,
+    last_click: Option<(InventoryHit, Instant)>,
+}
+
+impl InventoryPointerState {
+    pub fn reset(&mut self) {
+        self.lmb_down = false;
+        self.lmb_press_pos_stage = None;
+        self.lmb_press_hit = None;
+        self.dragging = false;
+        self.last_click = None;
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    pub fn on_cursor_moved(
+        &mut self,
+        stage_pos: (f32, f32),
+        layout: Option<&InventoryVisualLayout>,
+        view: &InventoryOverlayView,
+    ) -> InventoryPointerOutput {
+        let mut out = InventoryPointerOutput::default();
+        let prev = self.last_pos_stage.replace(stage_pos);
+
+        if view.inspect_open {
+            if self.lmb_down
+                && let Some((px, py)) = prev
+            {
+                let dx = stage_pos.0 - px;
+                let dy = stage_pos.1 - py;
+                let dyaw_tenths = (dx * 5.0).round() as i32;
+                let dpitch_tenths = (dy * 4.0).round() as i32;
+                if dyaw_tenths != 0 || dpitch_tenths != 0 {
+                    out.commands.push(InventoryMouseCommand::InspectOrbit {
+                        dyaw_tenths,
+                        dpitch_tenths,
+                    });
+                }
+            }
+            out.hover_update = Some((None, None));
+            return out;
+        }
+
+        if self.lmb_down
+            && !self.dragging
+            && let (Some((px, py)), Some(press_hit)) = (self.lmb_press_pos_stage, self.lmb_press_hit)
+            && press_hit.as_drag_source().is_some()
+        {
+            let dx = stage_pos.0 - px;
+            let dy = stage_pos.1 - py;
+            if dx * dx + dy * dy >= INVENTORY_DRAG_THRESHOLD_PX * INVENTORY_DRAG_THRESHOLD_PX {
+                self.dragging = true;
+            }
+        }
+
+        let Some(layout) = layout else {
+            return out;
+        };
+        let hit = hit_test_inventory(stage_pos.0, stage_pos.1, layout, view);
+        if !self.dragging {
+            let mut hover_cell = None;
+            let mut hover_tab = None;
+            match hit {
+                Some(
+                    InventoryHit::EquippedCell {
+                        slot,
+                        locked: false,
+                        ..
+                    }
+                    | InventoryHit::EquippedFavorite { slot, .. }
+                    | InventoryHit::EquippedTrash { slot, .. },
+                ) => {
+                    hover_cell = Some(InventoryHoverTarget::EquippedCell(slot));
+                    out.commands.push(InventoryMouseCommand::HoverEquipped(slot));
+                }
+                Some(
+                    InventoryHit::BackpackCell {
+                        visible_idx,
+                        row_idx,
+                        ..
+                    }
+                    | InventoryHit::BackpackFavorite {
+                        visible_idx,
+                        row_idx,
+                        ..
+                    }
+                    | InventoryHit::BackpackTrash {
+                        visible_idx,
+                        row_idx,
+                        ..
+                    },
+                ) => {
+                    hover_cell = Some(InventoryHoverTarget::BackpackVisible(visible_idx));
+                    out.commands.push(InventoryMouseCommand::HoverBackpackRow(row_idx));
+                }
+                Some(InventoryHit::NavTab(idx)) => {
+                    hover_tab = Some(idx);
+                }
+                _ => {}
+            }
+            out.hover_update = Some((hover_cell, hover_tab));
+        }
+        out
+    }
+
+    pub fn on_left_button(
+        &mut self,
+        down: bool,
+        now: Instant,
+        layout: Option<&InventoryVisualLayout>,
+        view: &InventoryOverlayView,
+    ) -> InventoryPointerOutput {
+        let mut out = InventoryPointerOutput::default();
+        if view.inspect_open {
+            self.lmb_down = down;
+            self.dragging = false;
+            self.lmb_press_hit = None;
+            self.lmb_press_pos_stage = None;
+            return out;
+        }
+        let hit = self
+            .last_pos_stage
+            .and_then(|(sx, sy)| layout.and_then(|l| hit_test_inventory(sx, sy, l, view)));
+
+        if down {
+            self.lmb_down = true;
+            self.dragging = false;
+            self.lmb_press_pos_stage = self.last_pos_stage;
+            self.lmb_press_hit = hit;
+            match hit {
+                Some(InventoryHit::CloseButton) => {
+                    out.commands.push(InventoryMouseCommand::Close);
+                    self.lmb_press_hit = None;
+                }
+                Some(InventoryHit::SortButton) => {
+                    out.commands.push(InventoryMouseCommand::SortCycle(1));
+                    self.lmb_press_hit = None;
+                }
+                Some(InventoryHit::ScrollUp) => {
+                    out.commands.push(InventoryMouseCommand::ScrollBackpack(-1));
+                    self.lmb_press_hit = None;
+                }
+                Some(InventoryHit::ScrollDown) => {
+                    out.commands.push(InventoryMouseCommand::ScrollBackpack(1));
+                    self.lmb_press_hit = None;
+                }
+                Some(
+                    InventoryHit::EquippedFavorite { item_id, .. }
+                    | InventoryHit::BackpackFavorite { item_id, .. },
+                ) => {
+                    out.commands
+                        .push(InventoryMouseCommand::ToggleFavorite(item_id));
+                    self.lmb_press_hit = None;
+                }
+                Some(
+                    InventoryHit::EquippedTrash { item_id, .. }
+                    | InventoryHit::BackpackTrash { item_id, .. },
+                ) => {
+                    out.commands
+                        .push(InventoryMouseCommand::ToggleJunk(item_id));
+                    self.lmb_press_hit = None;
+                }
+                _ => {}
+            }
+            return out;
+        }
+
+        let was_dragging = self.dragging;
+        let press_hit = self.lmb_press_hit.take();
+        self.lmb_down = false;
+        self.dragging = false;
+        self.lmb_press_pos_stage = None;
+
+        if was_dragging {
+            if let (Some(src), Some(dst)) = (
+                press_hit.and_then(InventoryHit::as_drag_source),
+                hit.and_then(InventoryHit::as_drag_dest),
+            ) && src != dst
+            {
+                out.commands
+                    .push(InventoryMouseCommand::DragDrop { source: src, dest: dst });
+            }
+            self.last_click = None;
+            return out;
+        }
+
+        if let Some(target_hit) = hit.filter(|h| press_hit == Some(*h)) {
+            let double_click = self.last_click.is_some_and(|(prev, prev_t)| {
+                prev == target_hit
+                    && now.saturating_duration_since(prev_t)
+                        <= Duration::from_millis(INVENTORY_DOUBLE_CLICK_MS)
+            });
+            self.last_click = if double_click {
+                None
+            } else {
+                Some((target_hit, now))
+            };
+            match target_hit {
+                InventoryHit::EquippedCell {
+                    slot,
+                    locked: false,
+                    ..
+                } => {
+                    out.commands.push(InventoryMouseCommand::ClickEquipped {
+                        slot,
+                        double_click,
+                    });
+                }
+                InventoryHit::BackpackCell { row_idx, .. } => {
+                    out.commands.push(InventoryMouseCommand::ClickBackpackRow {
+                        row_idx,
+                        double_click,
+                    });
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub fn on_right_button(
+        &mut self,
+        down: bool,
+        view: &InventoryOverlayView,
+    ) -> InventoryPointerOutput {
+        let mut out = InventoryPointerOutput::default();
+        if down && !view.inspect_open {
+            out.commands.push(InventoryMouseCommand::RightClick);
+        }
+        out
+    }
+
+    pub fn on_wheel(&mut self, delta_y: f64, view: &InventoryOverlayView) -> InventoryPointerOutput {
+        let mut out = InventoryPointerOutput::default();
+        if !delta_y.is_finite() || delta_y.abs() <= 1e-4 {
+            return out;
+        }
+        if view.inspect_open {
+            let delta_thousandths = if delta_y > 0.0 { 120 } else { -120 };
+            out.commands
+                .push(InventoryMouseCommand::InspectZoom { delta_thousandths });
+        } else {
+            let delta_rows = if delta_y > 0.0 { -1 } else { 1 };
+            out.commands
+                .push(InventoryMouseCommand::ScrollBackpack(delta_rows));
+        }
+        out
+    }
+}
+
 /// H2's scene renderer seen from the snapshot's view.
 pub struct PlayDrawer {
     plan: Option<DrawPlan>,
@@ -2867,15 +3671,25 @@ pub struct PlayDrawer {
     pending_active_slot: Option<usize>,
     /// Active interactive vendor shop overlay view, if open (lane I2).
     vendor_ui: Option<VendorOverlayView>,
-    /// Active interactive ECHO inventory & backpack overlay view, if open (lane INV3).
-    inventory_ui: Option<InventoryOverlayView>,
-    /// Optional cooked package directory passed from `main.rs` for lazy 3D weapon thumbnail assembly
+    /// Active interactive ECHO inventory & backpack overlay view, if open (zero-clone `Arc`; lanes INV3/P5).
+    inventory_ui: Option<Arc<InventoryOverlayView>>,
+    /// Optional cooked package directory passed from `main.rs` for lazy 3D weapon thumbnail & Maya assembly
     /// (`None` in headless/synthetic tests; lane VP-INV3).
     cooked: Option<PathBuf>,
     /// Lazy 3D weapon + 4x4 SDF gear thumbnail renderer, LRU cache, and occlusion-aware compositor.
     /// Kept `None` until the first frame `inventory_ui.is_some()` AND `WindowedUiLayer::is_bl2_inventory_ready()`
-    /// so startup and normal gameplay pay zero GPU/CPU overhead (lane VP-INV3).
+    /// (or Inspect mode opens) so startup and normal gameplay pay zero GPU/CPU overhead (lanes VP-INV3/P3/P5).
     inventory_thumbs: Option<InventoryThumbLayer>,
+    /// Strictly lazy 3rd-person Maya ECHO display actor stage (initialized ONLY on the first visible
+    /// non-compare, non-inspect open-inventory frame; 0 VRAM/cost when closed; lanes P4/P5).
+    inventory_maya: Option<InventoryMayaStage>,
+    /// Framing/shading preset for [`Self::inventory_maya`].
+    maya_stage_config: MayaStageConfig,
+    /// Optional shared [`ActionBridge`] used by [`PlayDrawer::window_event`] to deliver typed Inventory mouse
+    /// commands back to [`PlayWorld::step`] (lane P5).
+    action_bridge: Option<ActionBridge>,
+    /// Pure Inventory pointer state machine for hover, click/double-click, drag-and-drop, and Inspect orbit/zoom.
+    inventory_pointer: InventoryPointerState,
     /// Tracks previous open-inventory state so CPU base-mesh caches can be released once on close.
     last_inventory_open: bool,
     /// Active interaction prompt banner drawn alongside `UI_HUD` (lane I1).
@@ -2944,6 +3758,10 @@ impl PlayDrawer {
             inventory_ui: None,
             cooked: None,
             inventory_thumbs: None,
+            inventory_maya: None,
+            maya_stage_config: MayaStageConfig::default(),
+            action_bridge: None,
+            inventory_pointer: InventoryPointerState::default(),
             last_inventory_open: false,
             interact_prompt: None,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
@@ -3072,9 +3890,106 @@ impl PlayDrawer {
         self
     }
 
+    /// Connects the shared [`ActionBridge`] so [`PlayDrawer::window_event`] routes Inventory mouse hover,
+    /// clicks, drag-and-drop, wheel scroll, and Inspect orbit/zoom back to [`PlayWorld`] (lane P5).
+    pub fn with_action_bridge(mut self, bridge: ActionBridge) -> PlayDrawer {
+        self.action_bridge = Some(bridge);
+        self
+    }
+
+    /// Overrides the default 3rd-person Maya ECHO stage framing preset (lane P5).
+    pub fn with_maya_stage_config(mut self, config: MayaStageConfig) -> PlayDrawer {
+        self.maya_stage_config = config.sanitized();
+        if let Some(maya) = self.inventory_maya.as_mut() {
+            *maya.config_mut() = self.maya_stage_config;
+        }
+        self
+    }
+
+    /// True once [`InventoryMayaStage`] has been lazily initialized on the first visible Inventory frame.
+    pub fn has_inventory_maya(&self) -> bool {
+        self.inventory_maya.is_some()
+    }
+
     /// True once [`InventoryThumbLayer`] has been lazily initialized on the first open native inventory frame.
     pub fn has_inventory_thumbs(&self) -> bool {
         self.inventory_thumbs.is_some()
+    }
+
+    /// Routes pointer events through [`InventoryPointerState`] when Inventory is open, updating Flash hover
+    /// state immediately on [`WindowedUiLayer`] and forwarding typed commands via [`ActionBridge`].
+    fn handle_inventory_window_event(&mut self, event: &winit::event::WindowEvent) {
+        use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+        let Some(inv_view) = self.inventory_ui.as_deref() else {
+            return;
+        };
+        let viewport = self.size.or(self.window).unwrap_or((1280, 720));
+        let layout = self
+            .ui
+            .as_ref()
+            .and_then(WindowedUiLayer::inventory_visual_layout);
+        let output = match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let Some(stage_pos) = normalize_pointer_to_stage((position.x, position.y), viewport) else {
+                    return;
+                };
+                self.inventory_pointer
+                    .on_cursor_moved(stage_pos, layout, inv_view)
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => self.inventory_pointer.on_left_button(
+                *state == ElementState::Pressed,
+                Instant::now(),
+                layout,
+                inv_view,
+            ),
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Right,
+                ..
+            } => self
+                .inventory_pointer
+                .on_right_button(*state == ElementState::Pressed, inv_view),
+            WindowEvent::MouseWheel { delta, .. } => {
+                let y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => f64::from(*y),
+                    MouseScrollDelta::PixelDelta(pos) => pos.y,
+                };
+                self.inventory_pointer.on_wheel(y, inv_view)
+            }
+            WindowEvent::Focused(false) => {
+                self.inventory_pointer.reset();
+                InventoryPointerOutput {
+                    commands: Vec::new(),
+                    hover_update: Some((None, None)),
+                }
+            }
+            _ => return,
+        };
+
+        if let Some((hover_target, nav_tab)) = output.hover_update
+            && let Some(ui) = self.ui.as_mut()
+        {
+            let cell_path = match hover_target {
+                Some(InventoryHoverTarget::EquippedCell(slot)) => {
+                    Bl2InventoryDriver::equipped_cell_path(slot)
+                }
+                Some(InventoryHoverTarget::BackpackVisible(vis_idx)) => ui
+                    .inventory_backpack_cell_path(vis_idx)
+                    .map(str::to_string),
+                None => None,
+            };
+            ui.set_inventory_hover(cell_path.as_deref(), nav_tab);
+        }
+
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            for cmd in output.commands {
+                bridge.push_inventory_mouse(cmd);
+            }
+        }
     }
 
     fn shoot(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &PathBuf) -> Result<PathBuf, String> {
@@ -3107,6 +4022,8 @@ impl PlayDrawer {
         let lighting = self.lighting;
         let feel_offset = self.feel_offset;
         let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
+        let maya_elapsed_secs = self.vfx_sim_time.as_secs_f32();
+        let maya_stage_config = self.maya_stage_config;
         let (
             arms,
             weapons,
@@ -3120,6 +4037,7 @@ impl PlayDrawer {
             inventory_ui,
             cooked,
             inventory_thumbs,
+            inventory_maya,
             weapon_builder,
         ) = (
             &mut self.arms,
@@ -3131,9 +4049,10 @@ impl PlayDrawer {
             &mut self.ui,
             self.hud.as_ref(),
             self.loadout_hud.as_ref(),
-            self.inventory_ui.as_ref(),
+            self.inventory_ui.as_deref(),
             &self.cooked,
             &mut self.inventory_thumbs,
+            &mut self.inventory_maya,
             &mut self.weapon_builder,
         );
         let has_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_movies);
@@ -3146,8 +4065,17 @@ impl PlayDrawer {
         let mut bl2_inv_ready = false;
         let has_vfx = vfx_renderer.is_some()
             && (!vfx_state.is_empty() || ambient_vfx.is_some_and(|a| !a.is_empty()));
+        let backdrop = inventory_backdrop_for_view(inventory_ui);
+        let hide_viewmodel = inventory_ui.is_some();
         let mut rgba = match self.format {
-            Some(format) if arms.is_some() || weapons.is_some() || pawns.is_some() || has_vfx || has_ui => {
+            Some(format)
+                if arms.is_some()
+                    || weapons.is_some()
+                    || pawns.is_some()
+                    || has_vfx
+                    || has_ui
+                    || inventory_ui.is_some() =>
+            {
                 crate::anim::arms::capture_with(device, queue, format, size, &mut |encoder, target| {
                     draw_world(
                         device,
@@ -3159,6 +4087,8 @@ impl PlayDrawer {
                         &view,
                         &lighting,
                         feel_offset,
+                        backdrop,
+                        hide_viewmodel,
                         renderer,
                         arms,
                         weapons,
@@ -3167,6 +4097,38 @@ impl PlayDrawer {
                         ambient_vfx,
                         pawns,
                     )?;
+                    if let Some(inv_view) = inventory_ui {
+                        if inv_view.inspect_open {
+                            render_inspect_weapon_layer(
+                                device,
+                                queue,
+                                encoder,
+                                target,
+                                format,
+                                size,
+                                inv_view,
+                                cooked,
+                                inventory_thumbs,
+                                weapons.as_ref(),
+                                weapon_builder.as_deref_mut(),
+                            );
+                        } else if !inv_view.compare_active && inv_view.pending_swap_label.is_none() {
+                            let maya = inventory_maya.get_or_insert_with(|| {
+                                InventoryMayaStage::new(cooked.clone(), format)
+                                    .with_config(maya_stage_config)
+                            });
+                            maya.encode_into(
+                                device,
+                                queue,
+                                encoder,
+                                target,
+                                size.0,
+                                size.1,
+                                maya_elapsed_secs,
+                                true,
+                            );
+                        }
+                    }
                     if let Some(ui_layer) = ui.as_mut()
                         && let Some(ui_snap) = ui_layer.encode_with_bl2_ui(
                             device,
@@ -3188,10 +4150,12 @@ impl PlayDrawer {
                     }
                     if bl2_inv_ready
                         && let Some(inv_view) = inventory_ui
+                        && !inv_view.inspect_open
                         && let Some(layout) = ui.as_ref().and_then(WindowedUiLayer::inventory_visual_layout)
                     {
                         let thumbs = inventory_thumbs
                             .get_or_insert_with(|| InventoryThumbLayer::new(device, format, cooked.clone()));
+                        prime_equipped_weapon_thumbs(device, queue, thumbs, inv_view, weapons.as_ref());
                         thumbs.encode(
                             device,
                             queue,
@@ -3211,7 +4175,7 @@ impl PlayDrawer {
         };
         // The capture draws the scene (with pawns, VFX, arms, 3D weapon, and Ruffle UI): when Inventory is open,
         // paint the ECHO Inventory overlay (layered over native StatusMenu if ready, or standalone otherwise).
-        let rects = if let Some(inv_view) = self.inventory_ui.as_ref() {
+        let rects = if let Some(inv_view) = self.inventory_ui.as_deref() {
             crate::overlay::rects_inventory_overlay(size.0, size.1, inv_view, bl2_inv_ready)
         } else {
             let mut r = crate::overlay::rects_first_person_gated(
@@ -3248,8 +4212,88 @@ impl PlayDrawer {
     }
 }
 
+/// Primes equipped 3D weapon thumbnails directly from already-loaded [`LoadoutVisuals`] (zero `.upk` re-decode).
+fn prime_equipped_weapon_thumbs(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    thumbs: &mut InventoryThumbLayer,
+    view: &InventoryOverlayView,
+    weapons: Option<&LoadoutVisuals>,
+) {
+    let Some(weapons) = weapons else {
+        return;
+    };
+    let refs: [Option<&WeaponVisualSlot>; MAX_LOADOUT_SLOTS] =
+        std::array::from_fn(|idx| weapons.slot(idx));
+    thumbs.prime_from_loadout_visuals(device, queue, view, &refs);
+}
+
+/// Renders the inspected 3D weapon large & centered over the dark Vault-ring Inspect backdrop before
+/// `WindowedUiLayer` overlays the plain blue `mainCard` and Inspect tooltip strip.
+#[allow(clippy::too_many_arguments)]
+fn render_inspect_weapon_layer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    size: (u32, u32),
+    view: &InventoryOverlayView,
+    cooked: &Option<PathBuf>,
+    inventory_thumbs: &mut Option<InventoryThumbLayer>,
+    weapons: Option<&LoadoutVisuals>,
+    weapon_builder: Option<&mut crate::inventory_thumbs::ThumbWeaponAssembler<'_>>,
+) {
+    let Some(card) = view.selected_card.as_ref() else {
+        return;
+    };
+    if !card.is_weapon {
+        return;
+    }
+    let Some(slot) = view.weapon_slot(card.id) else {
+        return;
+    };
+    let thumbs = inventory_thumbs
+        .get_or_insert_with(|| InventoryThumbLayer::new(device, format, cooked.clone()));
+    let params = InspectViewParams::new(
+        view.inspect_yaw_deg,
+        view.inspect_pitch_deg,
+        view.inspect_zoom * INSPECT_WEAPON_BASE_ZOOM,
+    )
+    .with_center_offset_ndc(INSPECT_WEAPON_CENTER_OFFSET_NDC);
+
+    // Zero-decode fast path: if the inspected weapon is currently in Maya's equipped 4-slot loadout,
+    // reuse its already-assembled `WeaponVisualSlot` directly!
+    if let Some(weapons) = weapons
+        && let Some(eq_idx) = view
+            .equipped_weapons
+            .iter()
+            .position(|c| c.as_ref().is_some_and(|w| w.id == card.id))
+        && let Some(visual) = weapons.slot(eq_idx)
+    {
+        let _ = thumbs.render_inspect_weapon_from_visual(
+            device, queue, encoder, target, format, size, card.id, slot, visual, params,
+        );
+        return;
+    }
+
+    let _ = thumbs.render_inspect_weapon(
+        device,
+        queue,
+        encoder,
+        target,
+        format,
+        size,
+        card.id,
+        slot,
+        params,
+        weapon_builder,
+    );
+}
+
 /// The scene with pawns and glowing 3D VFX drawn inside its reverse-Z pass, followed by Maya's first-person arms and
 /// attached 3D Gestalt weapon sharing Maya's cleared first-person reverse-Z depth buffer (lanes H6-SKIN, H-PAWNS, G4).
+/// When `hide_viewmodel` is true (e.g. Inventory open), first-person arms and weapon are suppressed cleanly.
 #[allow(clippy::too_many_arguments)]
 fn draw_world(
     device: &wgpu::Device,
@@ -3261,6 +4305,8 @@ fn draw_world(
     view: &ViewPose,
     lighting: &crate::render::Lighting,
     feel_offset: ([f32; 3], [f32; 3]),
+    backdrop: InventoryBackdropParams,
+    hide_viewmodel: bool,
     renderer: &mut SceneRenderer,
     arms: &mut Option<crate::anim::arms::ArmsLayer>,
     weapons: &mut Option<LoadoutVisuals>,
@@ -3283,37 +4329,59 @@ fn draw_world(
     }
     if pawns.is_some() || draw_vfx {
         let vfx_ref = vfx_renderer.as_ref();
-        renderer.encode_with(device, queue, encoder, target, size, vp, view.eye, &mut |pass| {
-            if let Some(p) = pawns.as_ref() {
-                p.draw(pass);
-            }
-            if draw_vfx && let Some(vfx) = vfx_ref {
-                vfx.draw(pass);
-            }
-        });
-    } else {
-        renderer.encode(device, queue, encoder, target, size, vp, view.eye);
-    }
-    if let Some(arms) = arms.as_mut() {
-        arms.encode(device, queue, encoder, target, size, lighting)?;
-    }
-    if let Some(weapons) = weapons.as_mut() {
-        let bone = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::weapon_attachment);
-        let native_arms = arms.as_ref().is_some_and(crate::anim::arms::ArmsLayer::has_native_clips);
-        let depth = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::depth_texture_view);
-        weapons.encode_with_arms_mode(
+        renderer.encode_with_backdrop(
             device,
             queue,
             encoder,
             target,
             size,
-            view,
-            lighting,
-            bone.as_ref(),
-            native_arms,
-            depth,
-            feel_offset,
-        )?;
+            vp,
+            view.eye,
+            backdrop,
+            &mut |pass| {
+                if let Some(p) = pawns.as_ref() {
+                    p.draw(pass);
+                }
+                if draw_vfx && let Some(vfx) = vfx_ref {
+                    vfx.draw(pass);
+                }
+            },
+        );
+    } else {
+        renderer.encode_with_backdrop(
+            device,
+            queue,
+            encoder,
+            target,
+            size,
+            vp,
+            view.eye,
+            backdrop,
+            &mut |_| {},
+        );
+    }
+    if !hide_viewmodel {
+        if let Some(arms) = arms.as_mut() {
+            arms.encode(device, queue, encoder, target, size, lighting)?;
+        }
+        if let Some(weapons) = weapons.as_mut() {
+            let bone = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::weapon_attachment);
+            let native_arms = arms.as_ref().is_some_and(crate::anim::arms::ArmsLayer::has_native_clips);
+            let depth = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::depth_texture_view);
+            weapons.encode_with_arms_mode(
+                device,
+                queue,
+                encoder,
+                target,
+                size,
+                view,
+                lighting,
+                bone.as_ref(),
+                native_arms,
+                depth,
+                feel_offset,
+            )?;
+        }
     }
     Ok(())
 }
@@ -3418,8 +4486,12 @@ impl Drawer for PlayDrawer {
         Ok(())
     }
 
-    /// Input goes to the [`InputCollector`], not here.
-    fn window_event(&mut self, _event: &winit::event::WindowEvent) {}
+    /// Routes pointer events into the Inventory UI hit-tester while Inventory is open (zero cost when closed).
+    fn window_event(&mut self, event: &winit::event::WindowEvent) {
+        if self.inventory_ui.is_some() {
+            self.handle_inventory_window_event(event);
+        }
+    }
 
     fn snapshot(&mut self, snapshot: &Snapshot) {
         if snapshot.view.is_some() {
@@ -3593,6 +4665,8 @@ impl Drawer for PlayDrawer {
         let lighting = self.lighting;
         let feel_offset = self.feel_offset;
         let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
+        let backdrop = inventory_backdrop_for_view(self.inventory_ui.as_deref());
+        let hide_viewmodel = self.inventory_ui.is_some();
         draw_world(
             device,
             queue,
@@ -3603,6 +4677,8 @@ impl Drawer for PlayDrawer {
             &view,
             &lighting,
             feel_offset,
+            backdrop,
+            hide_viewmodel,
             renderer,
             &mut self.arms,
             &mut self.weapons,
@@ -3611,6 +4687,40 @@ impl Drawer for PlayDrawer {
             self.ambient_vfx.as_ref(),
             &mut self.pawns,
         )?;
+        if let Some(inv_view) = self.inventory_ui.as_deref()
+            && let Some(format) = self.format
+        {
+            if inv_view.inspect_open {
+                render_inspect_weapon_layer(
+                    device,
+                    queue,
+                    encoder,
+                    target,
+                    format,
+                    size,
+                    inv_view,
+                    &self.cooked,
+                    &mut self.inventory_thumbs,
+                    self.weapons.as_ref(),
+                    self.weapon_builder.as_deref_mut(),
+                );
+            } else if !inv_view.compare_active && inv_view.pending_swap_label.is_none() {
+                let maya = self.inventory_maya.get_or_insert_with(|| {
+                    InventoryMayaStage::new(self.cooked.clone(), format)
+                        .with_config(self.maya_stage_config)
+                });
+                maya.encode_into(
+                    device,
+                    queue,
+                    encoder,
+                    target,
+                    size.0,
+                    size.1,
+                    self.vfx_sim_time.as_secs_f32(),
+                    true,
+                );
+            }
+        }
         let mut hud_ui_rendered = false;
         let mut bl2_hud_ready = false;
         let mut bl2_inv_ready = false;
@@ -3626,7 +4736,7 @@ impl Drawer for PlayDrawer {
                 dt.as_secs_f32(),
                 self.hud.as_ref(),
                 bl2_state.as_ref(),
-                self.inventory_ui.as_ref(),
+                self.inventory_ui.as_deref(),
             )? {
                 let ui_rendered = !ui_snap.movies.is_empty() && ui_snap.backend_wgpu;
                 hud_ui_rendered = ui_snap.backend_wgpu && ui.has_active_hud_movies();
@@ -3635,14 +4745,16 @@ impl Drawer for PlayDrawer {
                 self.report.borrow_mut().ui = Some(ui_snap);
             }
         }
-        if let Some(inv_view) = self.inventory_ui.as_ref() {
+        if let Some(inv_view) = self.inventory_ui.as_deref() {
             if bl2_inv_ready
+                && !inv_view.inspect_open
                 && let Some(format) = self.format
                 && let Some(layout) = self.ui.as_ref().and_then(WindowedUiLayer::inventory_visual_layout)
             {
                 let thumbs = self
                     .inventory_thumbs
                     .get_or_insert_with(|| InventoryThumbLayer::new(device, format, self.cooked.clone()));
+                prime_equipped_weapon_thumbs(device, queue, thumbs, inv_view, self.weapons.as_ref());
                 thumbs.encode(
                     device,
                     queue,
@@ -3660,10 +4772,14 @@ impl Drawer for PlayDrawer {
             if let Some(thumbs) = &mut self.inventory_thumbs {
                 thumbs.clear_base_mesh_cache();
             }
+            if let Some(ui) = self.ui.as_mut() {
+                ui.set_inventory_hover(None, None);
+            }
+            self.inventory_pointer.reset();
             self.last_inventory_open = false;
         }
         if let Some(overlay) = &self.overlay {
-            let rects = if let Some(inv_view) = self.inventory_ui.as_ref() {
+            let rects = if let Some(inv_view) = self.inventory_ui.as_deref() {
                 crate::overlay::rects_inventory_overlay(size.0, size.1, inv_view, bl2_inv_ready)
             } else {
                 let mut r = crate::overlay::rects_first_person_gated(
