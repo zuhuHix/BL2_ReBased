@@ -42,6 +42,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ow_core::{DetMap, ObjectPath, OrderedMap};
@@ -96,6 +97,21 @@ const MAX_COLOR_COMPONENT: f32 = 64.0;
 /// Strips an optional `<Package>:` prefix from a material or texture identity.
 fn strip_package_prefix(path: &str) -> &str {
     path.rsplit_once(':').map_or(path, |(_, tail)| tail)
+}
+
+/// Strips a leading `"Remaster_"` prefix (ignoring ASCII case, after any `<Package>:` prefix) from a `DLC/Mancana`
+/// remastered texture export path, returning the underlying original object path. Returns `None` when the prefix is
+/// absent or has nothing after it.
+pub fn strip_remaster_prefix(path: &str) -> Option<&str> {
+    const PREFIX: &str = "Remaster_";
+    let short = strip_package_prefix(path);
+    if short.len() > PREFIX.len()
+        && short.as_bytes()[..PREFIX.len()].eq_ignore_ascii_case(PREFIX.as_bytes())
+    {
+        Some(&short[PREFIX.len()..])
+    } else {
+        None
+    }
 }
 
 /// Same-package regular diffuse replacement for an inspected HLS master instance whose luminosity atlas would
@@ -904,14 +920,38 @@ pub fn cap_texture_asset_mips(
     asset
 }
 
-fn cap_compressed_mips(
+fn is_bc_4x4_aligned(width: u32, height: u32) -> bool {
+    width >= 4 && height >= 4 && width % 4 == 0 && height % 4 == 0
+}
+
+/// Retains mips of a block-compressed BC1/BC3 texture fitting within `max_mip_dim x max_mip_dim` while preserving
+/// `4x4`-aligned BC mip chains. When no `4x4`-aligned mip fits `max_mip_dim`, keeps the single smallest `4x4`-aligned
+/// mip (or the smallest mip overall if the texture has no `4x4`-aligned mips) so no texture is ever dropped.
+pub fn cap_compressed_mips(
     mut asset: ow_assets::texture::CompressedTextureAsset,
     max_mip_dim: u32,
 ) -> ow_assets::texture::CompressedTextureAsset {
     if max_mip_dim == 0 || asset.mips.is_empty() {
         return asset;
     }
-    if asset
+    let has_aligned_fit = asset.mips.iter().any(|m| {
+        m.width <= max_mip_dim && m.height <= max_mip_dim && is_bc_4x4_aligned(m.width, m.height)
+    });
+    if has_aligned_fit {
+        asset
+            .mips
+            .retain(|m| m.width <= max_mip_dim && m.height <= max_mip_dim);
+    } else if let Some((best_idx, _)) = asset
+        .mips
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| is_bc_4x4_aligned(m.width, m.height))
+        .min_by_key(|(_, m)| (m.width.max(m.height), m.index))
+    {
+        let smallest = asset.mips.swap_remove(best_idx);
+        asset.mips.clear();
+        asset.mips.push(smallest);
+    } else if asset
         .mips
         .iter()
         .any(|m| m.width <= max_mip_dim && m.height <= max_mip_dim)
@@ -930,6 +970,225 @@ fn cap_compressed_mips(
         asset.mips.push(smallest);
     }
     asset
+}
+
+/// Caps the resident mip chain of a [`ow_assets::texture::GpuTexture`] (BC1/BC3 compressed or RGBA8) to
+/// `max_mip_dim x max_mip_dim`.
+pub fn cap_gpu_texture_mips(
+    tex: ow_assets::texture::GpuTexture,
+    max_mip_dim: u32,
+) -> ow_assets::texture::GpuTexture {
+    if max_mip_dim == 0 {
+        return tex;
+    }
+    match tex {
+        ow_assets::texture::GpuTexture::Compressed(c) => {
+            ow_assets::texture::GpuTexture::Compressed(cap_compressed_mips(c, max_mip_dim))
+        }
+        ow_assets::texture::GpuTexture::Rgba(a) => {
+            ow_assets::texture::GpuTexture::Rgba(cap_texture_asset_mips(a, max_mip_dim))
+        }
+        other => other,
+    }
+}
+
+/// Strictly lazy index of Ultra HD Texture Pack (`DLC/Mancana`) `Remaster_*` `Texture2D` exports, keyed by lowercase
+/// `<original_object_path>` (with the leading `"Remaster_"` prefix removed).
+///
+/// When the optional Ultra HD Texture Pack is absent, loading does no allocations and returns an empty index.
+/// Unreadable or non-standard `.upk` files are skipped cleanly without panicking.
+#[derive(Clone, Default)]
+pub struct RemasterTextureIndex {
+    entries: DetMap<String, (Arc<ow_package::package::Package>, i32)>,
+}
+
+impl fmt::Debug for RemasterTextureIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemasterTextureIndex")
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+
+impl RemasterTextureIndex {
+    /// Loads `DLC/Mancana` remaster startup `.upk` packages relative to `cooked` (`Mancana_StartupRemaster_Patch0.upk`
+    /// first so patch overrides `Mancana_StartupRemaster.upk`). Returns an empty index immediately when absent.
+    pub fn load_for_cooked(cooked: &Path) -> Self {
+        let upks = ow_core::install::uhd_remaster_startup_upks(cooked);
+        if upks.is_empty() {
+            return Self::default();
+        }
+        let mut entries: DetMap<String, (Arc<ow_package::package::Package>, i32)> = DetMap::new();
+        for upk_path in upks {
+            let Ok(pkg) = ow_package::package::Package::load(&upk_path) else {
+                continue;
+            };
+            Self::index_package(&pkg, &mut entries);
+        }
+        Self { entries }
+    }
+
+    fn index_package(
+        pkg: &Arc<ow_package::package::Package>,
+        entries: &mut DetMap<String, (Arc<ow_package::package::Package>, i32)>,
+    ) {
+        let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+        for exp in 1..=count {
+            let Ok(obj) = pkg.object(exp) else { continue };
+            if obj.class == 0 {
+                continue;
+            }
+            let Ok(cls) = pkg.object(obj.class) else {
+                continue;
+            };
+            if !cls.name.eq_ignore_ascii_case("Texture2D") {
+                continue;
+            }
+            let Ok(export_path) = pkg.path_of(exp) else {
+                continue;
+            };
+            if let Some(original) = strip_remaster_prefix(&export_path) {
+                entries
+                    .entry(original.to_ascii_lowercase())
+                    .or_insert_with(|| (Arc::clone(pkg), exp));
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Looks up the remastered `(Package, export_index)` for original texture `path` (ignoring optional `<Package>:`
+    /// prefix and ASCII case).
+    pub fn lookup(&self, path: &str) -> Option<(Arc<ow_package::package::Package>, i32)> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let key = strip_package_prefix(path).to_ascii_lowercase();
+        self.entries.get(&key).map(|(p, exp)| (Arc::clone(p), *exp))
+    }
+}
+
+#[derive(Clone, Default)]
+struct SharedRemasterIndexCache(Arc<Mutex<Option<(PathBuf, Arc<RemasterTextureIndex>)>>>);
+
+impl fmt::Debug for SharedRemasterIndexCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Ok(guard) = self.0.lock() {
+            match guard.as_ref() {
+                Some((root, idx)) => f
+                    .debug_struct("RemasterIndexCache")
+                    .field("root", root)
+                    .field("entries", &idx.len())
+                    .finish(),
+                None => f.write_str("RemasterIndexCache(unloaded)"),
+            }
+        } else {
+            f.write_str("RemasterIndexCache(<locked>)")
+        }
+    }
+}
+
+/// Bounded deterministic LRU cache of native GPU-ready [`ow_assets::texture::GpuTexture`] payloads (keeping BC1/BC3
+/// compressed blocks in memory without CPU RGBA expansion).
+#[derive(Debug, Clone)]
+struct DecodedGpuTextureCache {
+    capacity: usize,
+    tick: u64,
+    entries: BTreeMap<(u64, String, Option<u32>), (ow_assets::texture::GpuTexture, u64)>,
+}
+
+impl Default for DecodedGpuTextureCache {
+    fn default() -> Self {
+        Self {
+            capacity: DEFAULT_DECODED_TEXTURE_CACHE_CAPACITY.max(1),
+            tick: 0,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+impl DecodedGpuTextureCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.saturating_add(1);
+        self.tick
+    }
+
+    fn get_scoped(
+        &mut self,
+        scope: u64,
+        path: &str,
+        max_mip_dim: Option<u32>,
+    ) -> Option<ow_assets::texture::GpuTexture> {
+        let norm_cap = max_mip_dim.filter(|&c| c > 0);
+        let key = (scope, path.to_string(), norm_cap);
+        if self.entries.contains_key(&key) {
+            let now = self.next_tick();
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.1 = now;
+                return Some(entry.0.clone());
+            }
+        }
+        if let Some(cap) = norm_cap {
+            let full_key = (scope, path.to_string(), None);
+            if self.entries.contains_key(&full_key) {
+                let now = self.next_tick();
+                if let Some(entry) = self.entries.get_mut(&full_key) {
+                    entry.1 = now;
+                    return Some(cap_gpu_texture_mips(entry.0.clone(), cap));
+                }
+            }
+        }
+        None
+    }
+
+    fn insert_scoped(
+        &mut self,
+        scope: u64,
+        path: String,
+        max_mip_dim: Option<u32>,
+        asset: ow_assets::texture::GpuTexture,
+    ) {
+        let norm_cap = max_mip_dim.filter(|&c| c > 0);
+        let key = (scope, path, norm_cap);
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.capacity {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone());
+            if let Some(evict) = oldest {
+                self.entries.remove(&evict);
+            }
+        }
+        let now = self.next_tick();
+        self.entries.insert(key, (asset, now));
+    }
+}
+
+#[derive(Clone, Default)]
+struct SharedDecodedGpuTextureCache(Arc<Mutex<DecodedGpuTextureCache>>);
+
+impl fmt::Debug for SharedDecodedGpuTextureCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Ok(guard) = self.0.lock() {
+            f.debug_struct("DecodedGpuTextureCache")
+                .field("len", &guard.entries.len())
+                .field("capacity", &guard.capacity)
+                .finish()
+        } else {
+            f.write_str("DecodedGpuTextureCache(<locked>)")
+        }
+    }
 }
 
 /// Bounded deterministic LRU cache of CPU-decoded [`ow_assets::texture::TextureAsset`]s keyed by
@@ -1179,6 +1438,10 @@ pub struct MaterialLibrary {
     pub textures: OrderedMap<String, SceneTexture>,
     /// Bounded LRU cache of decoded textures (transparent to `PartialEq`).
     decoded_cache: SharedDecodedTextureCache,
+    /// Bounded LRU cache of native GPU-ready (`GpuTexture`) payloads (transparent to `PartialEq`).
+    gpu_cache: SharedDecodedGpuTextureCache,
+    /// Strictly lazy per-`tfc_root` `DLC/Mancana` Ultra HD remaster index (transparent to `PartialEq`).
+    remaster_cache: SharedRemasterIndexCache,
     /// Optional default maximum mip dimension used by [`decode_texture`] and [`Self::resolve_skinned_material`].
     max_decode_mip_dim: Option<u32>,
     /// Persistent package/level lookup caches reused across `resolve_skinned_material` calls on the same scene.
@@ -1257,11 +1520,37 @@ impl MaterialLibrary {
         std::mem::replace(&mut self.max_decode_mip_dim, max_mip_dim.filter(|&d| d > 0))
     }
 
-    /// Clears the bounded decoded-texture LRU cache.
+    /// Clears the bounded decoded-texture LRU caches (RGBA8 and native GPU BC1/BC3).
     pub fn clear_decoded_texture_cache(&self) {
         if let Ok(mut cache) = self.decoded_cache.0.lock() {
             cache.clear();
         }
+        if let Ok(mut cache) = self.gpu_cache.0.lock() {
+            cache.clear();
+        }
+    }
+
+    /// Returns the strictly lazy `DLC/Mancana` Ultra HD remaster index for `tfc_root` (cached per `tfc_root`;
+    /// 0-allocation no-op when the Ultra HD Texture Pack is not installed).
+    pub fn remaster_index(&self, tfc_root: &Path) -> Arc<RemasterTextureIndex> {
+        if let Ok(mut guard) = self.remaster_cache.0.lock() {
+            if let Some((cached_root, idx)) = guard.as_ref()
+                && cached_root == tfc_root
+            {
+                return Arc::clone(idx);
+            }
+            let idx = Arc::new(RemasterTextureIndex::load_for_cooked(tfc_root));
+            *guard = Some((tfc_root.to_path_buf(), Arc::clone(&idx)));
+            idx
+        } else {
+            Arc::new(RemasterTextureIndex::load_for_cooked(tfc_root))
+        }
+    }
+
+    /// Number of indexed `DLC/Mancana` `Remaster_*` `Texture2D` entries available for `tfc_root` (`0` when the
+    /// optional Ultra HD Texture Pack is not installed).
+    pub fn remaster_texture_count(&self, tfc_root: &Path) -> usize {
+        self.remaster_index(tfc_root).len()
     }
 
     /// Returns `(cached_len, hits, misses, evictions)` for the bounded decoded-texture LRU cache.
@@ -1582,6 +1871,91 @@ impl MaterialLibrary {
         mat_path: &str,
         max_mip_dim: Option<u32>,
     ) -> SkinnedMaterialResolved {
+        let mut resolved = self.resolve_skinned_material_meta(defs, space, scene, mat_path);
+        // Decode primary non-stub normal, `p_Masks`, `p_Pattern`/`p_Camo`, `p_Decal`, and `P_SimpleReflect` textures
+        // through the bounded decoded-texture LRU cache and optional mip cap.
+        resolved.normal_texture = resolved
+            .normal
+            .iter()
+            .filter(|c| !c.stub && !is_stub_texture(&c.path))
+            .find_map(|c| decode_texture_capped(defs, scene, self, &c.path, max_mip_dim).ok());
+        resolved.masks_texture = SKINNED_MASKS_PARAMS
+            .iter()
+            .find_map(|key| resolved.named_textures.get(*key))
+            .filter(|p| !is_stub_texture(p))
+            .and_then(|p| decode_texture_capped(defs, scene, self, p, max_mip_dim).ok());
+        resolved.pattern_texture = SKINNED_PATTERN_PARAMS
+            .iter()
+            .find_map(|key| resolved.named_textures.get(*key))
+            .filter(|p| !is_stub_texture(p))
+            .and_then(|p| decode_texture_capped(defs, scene, self, p, max_mip_dim).ok());
+        resolved.decal_texture = SKINNED_DECAL_PARAMS
+            .iter()
+            .find_map(|key| resolved.named_textures.get(*key))
+            .filter(|p| !is_stub_texture(p))
+            .and_then(|p| decode_texture_capped(defs, scene, self, p, max_mip_dim).ok());
+        resolved.reflect_texture = SKINNED_REFLECT_PARAMS
+            .iter()
+            .find_map(|key| resolved.named_textures.get(*key))
+            .filter(|p| !is_stub_texture(p))
+            .and_then(|p| decode_texture_capped(defs, scene, self, p, max_mip_dim).ok());
+        resolved
+    }
+
+    /// Resolves a skinned material chain like [`Self::resolve_skinned_material_with_mip_cap`], keeping auxiliary
+    /// textures in native GPU-ready [`ow_assets::texture::GpuTexture`] form (BC1/BC3 compressed or RGBA8) with
+    /// automatic `DLC/Mancana` Ultra HD remaster overlay and zero CPU BCn decompression.
+    pub fn resolve_skinned_material_gpu_with_mip_cap(
+        &mut self,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        scene: &Scene,
+        mat_path: &str,
+        max_mip_dim: Option<u32>,
+    ) -> SkinnedMaterialGpuResolved {
+        let material = self.resolve_skinned_material_meta(defs, space, scene, mat_path);
+        let normal_texture = material
+            .normal
+            .iter()
+            .filter(|c| !c.stub && !is_stub_texture(&c.path))
+            .find_map(|c| decode_gpu_texture_capped(defs, scene, self, &c.path, max_mip_dim).ok());
+        let masks_texture = SKINNED_MASKS_PARAMS
+            .iter()
+            .find_map(|key| material.named_textures.get(*key))
+            .filter(|p| !is_stub_texture(p))
+            .and_then(|p| decode_gpu_texture_capped(defs, scene, self, p, max_mip_dim).ok());
+        let pattern_texture = SKINNED_PATTERN_PARAMS
+            .iter()
+            .find_map(|key| material.named_textures.get(*key))
+            .filter(|p| !is_stub_texture(p))
+            .and_then(|p| decode_gpu_texture_capped(defs, scene, self, p, max_mip_dim).ok());
+        let decal_texture = SKINNED_DECAL_PARAMS
+            .iter()
+            .find_map(|key| material.named_textures.get(*key))
+            .filter(|p| !is_stub_texture(p))
+            .and_then(|p| decode_gpu_texture_capped(defs, scene, self, p, max_mip_dim).ok());
+        let reflect_texture = SKINNED_REFLECT_PARAMS
+            .iter()
+            .find_map(|key| material.named_textures.get(*key))
+            .filter(|p| !is_stub_texture(p))
+            .and_then(|p| decode_gpu_texture_capped(defs, scene, self, p, max_mip_dim).ok());
+        SkinnedMaterialGpuResolved {
+            material,
+            normal_texture,
+            masks_texture,
+            pattern_texture,
+            decal_texture,
+            reflect_texture,
+        }
+    }
+
+    fn resolve_skinned_material_meta(
+        &mut self,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        scene: &Scene,
+        mat_path: &str,
+    ) -> SkinnedMaterialResolved {
         let want_short = strip_package_prefix(mat_path);
         let mut temp_mat = SceneMaterial {
             class: String::new(),
@@ -1709,17 +2083,6 @@ impl MaterialLibrary {
             }
         }
 
-        // Decode primary non-stub normal, `p_Masks`, `p_Pattern`/`p_Camo`, `p_Decal`, and `P_SimpleReflect` textures
-        // through the bounded decoded-texture LRU cache and optional mip cap.
-        let normal_texture = normal
-            .iter()
-            .filter(|c| !c.stub && !is_stub_texture(&c.path))
-            .find_map(|c| decode_texture_capped(defs, scene, self, &c.path, max_mip_dim).ok());
-        let masks_texture = SKINNED_MASKS_PARAMS
-            .iter()
-            .find_map(|key| named_textures.get(*key))
-            .filter(|p| !is_stub_texture(p))
-            .and_then(|p| decode_texture_capped(defs, scene, self, p, max_mip_dim).ok());
         let pattern_path = SKINNED_PATTERN_PARAMS
             .iter()
             .find_map(|key| named_textures.get(*key))
@@ -1729,9 +2092,6 @@ impl MaterialLibrary {
             .as_deref()
             .map(|p| texture_address_modes(defs, scene, self, p))
             .unwrap_or([TexAddressMode::Wrap; 2]);
-        let pattern_texture = pattern_path
-            .as_deref()
-            .and_then(|p| decode_texture_capped(defs, scene, self, p, max_mip_dim).ok());
         let decal_path = SKINNED_DECAL_PARAMS
             .iter()
             .find_map(|key| named_textures.get(*key))
@@ -1741,14 +2101,6 @@ impl MaterialLibrary {
             .as_deref()
             .map(|p| texture_address_modes(defs, scene, self, p))
             .unwrap_or([TexAddressMode::Wrap; 2]);
-        let decal_texture = decal_path
-            .as_deref()
-            .and_then(|p| decode_texture_capped(defs, scene, self, p, max_mip_dim).ok());
-        let reflect_texture = SKINNED_REFLECT_PARAMS
-            .iter()
-            .find_map(|key| named_textures.get(*key))
-            .filter(|p| !is_stub_texture(p))
-            .and_then(|p| decode_texture_capped(defs, scene, self, p, max_mip_dim).ok());
 
         // Keep emissive strictly zeroed unless an actual non-stub emissive texture exists (prevents white blowout).
         let emissive_color = if !emissive.is_empty()
@@ -1785,11 +2137,11 @@ impl MaterialLibrary {
             scalars: info.scalars,
             vectors: info.vectors,
             static_component_masks: info.static_component_masks,
-            normal_texture,
-            masks_texture,
-            pattern_texture,
-            decal_texture,
-            reflect_texture,
+            normal_texture: None,
+            masks_texture: None,
+            pattern_texture: None,
+            decal_texture: None,
+            reflect_texture: None,
             pattern_address,
             decal_address,
             master_gun_params,
@@ -2307,6 +2659,25 @@ impl SkinnedMaterialResolved {
             .get(&name.to_ascii_lowercase())
             .map(String::as_str)
     }
+}
+
+/// Resolved skinned character or weapon material carrying native GPU-ready ([`ow_assets::texture::GpuTexture`]:
+/// BC1/BC3 compressed or RGBA8) textures so callers can upload 4K/8K UHD textures directly without CPU BCn decode.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkinnedMaterialGpuResolved {
+    /// Material metadata, candidates, parameters, and addressing modes (its CPU `*_texture` fields remain `None`).
+    pub material: SkinnedMaterialResolved,
+    /// Native GPU-ready tangent-space normal map.
+    pub normal_texture: Option<ow_assets::texture::GpuTexture>,
+    /// Native GPU-ready `Master_Gun` stacked light/zone mask texture (`p_Masks`).
+    pub masks_texture: Option<ow_assets::texture::GpuTexture>,
+    /// Native GPU-ready `Master_Gun` pattern/camo texture (`p_Pattern`, `p_Camo`).
+    pub pattern_texture: Option<ow_assets::texture::GpuTexture>,
+    /// Native GPU-ready `Master_Gun` decal/logo/metal-pattern texture (`p_Decal`).
+    pub decal_texture: Option<ow_assets::texture::GpuTexture>,
+    /// Native GPU-ready `Master_Gun` reflection environment map (`P_SimpleReflect`).
+    pub reflect_texture: Option<ow_assets::texture::GpuTexture>,
 }
 
 /// Resolved texture candidates and linear tint for one BSP (or terrain) material (UNVERIFIED host approximation).
@@ -3040,9 +3411,85 @@ pub fn decode_texture(
     decode_texture_capped(defs, scene, library, path, library.max_decode_mip_dim())
 }
 
+/// Decodes texture `path` for direct GPU upload (preserving raw BC1/BC3 blocks for `PF_DXT1` / `PF_DXT5`,
+/// or RGBA8 for `PF_A8R8G8B8` / `PF_G8`), automatically upgrading to `DLC/Mancana` Ultra HD (`Remaster_<path>`)
+/// exports when installed, capping resident mips to `max_mip_dim`, and caching results in `library`'s bounded GPU
+/// texture LRU cache.
+pub fn decode_gpu_texture_capped(
+    defs: &DefStore,
+    scene: &Scene,
+    library: &MaterialLibrary,
+    path: &str,
+    max_mip_dim: Option<u32>,
+) -> Result<ow_assets::texture::GpuTexture, String> {
+    let cap = max_mip_dim.filter(|&d| d > 0);
+    let texture = scene.textures.get(path).or_else(|| library.textures.get(path));
+    if let Some(tex) = texture
+        && !scene::TEXTURE_CLASSES.contains(&tex.class.as_str())
+    {
+        return Err(format!(
+            "{path} is a {}, which ow-assets does not read",
+            tex.class
+        ));
+    }
+    let holder_for_scope = texture
+        .and_then(|t| t.holder.as_ref())
+        .map(|h| (h.package, h.export));
+    let scope = decode_texture_scope(defs, scene, holder_for_scope);
+    if let Ok(mut cache) = library.gpu_cache.0.lock()
+        && let Some(hit) = cache.get_scoped(scope, path, cap)
+    {
+        return Ok(hit);
+    }
+
+    let remaster_tex = library
+        .remaster_index(&scene.assets.tfc_root)
+        .lookup(path)
+        .and_then(|(pkg, exp)| {
+            ow_assets::texture::read_texture_for_gpu(
+                pkg.as_ref(),
+                exp,
+                ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                &ow_package::props::NoArrayTypes,
+                &scene.assets.tfc_root,
+            )
+            .ok()
+        });
+
+    let gpu_tex = if let Some(remastered) = remaster_tex {
+        remastered
+    } else {
+        let texture = texture
+            .ok_or_else(|| format!("texture {path} is in neither the scene nor the library"))?;
+        let holder = texture
+            .holder
+            .as_ref()
+            .ok_or_else(|| format!("no installed package holds {path}"))?;
+        ow_assets::texture::read_texture_for_gpu(
+            defs.packages().get(holder.package),
+            holder.export,
+            ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+            &ow_package::props::NoArrayTypes,
+            &scene.assets.tfc_root,
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    let capped = match cap {
+        Some(max_dim) => cap_gpu_texture_mips(gpu_tex, max_dim),
+        None => gpu_tex,
+    };
+
+    if let Ok(mut cache) = library.gpu_cache.0.lock() {
+        cache.insert_scoped(scope, path.to_string(), cap, capped.clone());
+    }
+    Ok(capped)
+}
+
 /// Decodes texture `path` with an optional maximum mip dimension cap (`max_mip_dim`, e.g. `Some(256)` for small
-/// thumbnails), skipping CPU BC1/BC3 decompression of skipped high-resolution mips via
-/// `ow_assets::texture::read_texture_for_gpu` and caching decoded results inside `library`'s bounded LRU cache.
+/// thumbnails), upgrading automatically to `DLC/Mancana` Ultra HD (`Remaster_<path>`) exports when installed,
+/// skipping CPU BC1/BC3 decompression of skipped high-resolution mips via `ow_assets::texture::read_texture_for_gpu`,
+/// and caching decoded results inside `library`'s bounded LRU cache.
 pub fn decode_texture_capped(
     defs: &DefStore,
     scene: &Scene,
@@ -3051,10 +3498,8 @@ pub fn decode_texture_capped(
     max_mip_dim: Option<u32>,
 ) -> Result<ow_assets::texture::TextureAsset, String> {
     let cap = max_mip_dim.filter(|&d| d > 0);
-    let holder_for_scope = scene
-        .textures
-        .get(path)
-        .or_else(|| library.textures.get(path))
+    let texture = scene.textures.get(path).or_else(|| library.textures.get(path));
+    let holder_for_scope = texture
         .and_then(|t| t.holder.as_ref())
         .map(|h| (h.package, h.export));
     let scope = decode_texture_scope(defs, scene, holder_for_scope);
@@ -3065,11 +3510,34 @@ pub fn decode_texture_capped(
         cache.record_miss();
     }
 
-    let decoded = if let Some(max_dim) = cap {
-        let texture = scene
-            .textures
-            .get(path)
-            .or_else(|| library.textures.get(path))
+    let class_ok = texture.is_none_or(|t| scene::TEXTURE_CLASSES.contains(&t.class.as_str()));
+    let remaster_decoded = if class_ok {
+        library
+            .remaster_index(&scene.assets.tfc_root)
+            .lookup(path)
+            .and_then(|(pkg, exp)| {
+                let gpu_tex = ow_assets::texture::read_texture_for_gpu(
+                    pkg.as_ref(),
+                    exp,
+                    ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+                    &ow_package::props::NoArrayTypes,
+                    &scene.assets.tfc_root,
+                )
+                .ok()?;
+                let capped = match cap {
+                    Some(max_dim) => cap_gpu_texture_mips(gpu_tex, max_dim),
+                    None => gpu_tex,
+                };
+                capped.to_rgba().ok()
+            })
+    } else {
+        None
+    };
+
+    let decoded = if let Some(remastered) = remaster_decoded {
+        remastered
+    } else if let Some(max_dim) = cap {
+        let texture = texture
             .ok_or_else(|| format!("texture {path} is in neither the scene nor the library"))?;
         if !scene::TEXTURE_CLASSES.contains(&texture.class.as_str()) {
             return Err(format!(
@@ -4097,5 +4565,259 @@ mod decoded_cache_tests {
         assert!(cache.get("Tex.B", Some(32)).is_none());
         assert!(cache.get("Tex.A", None).is_some());
         assert!(cache.get("Tex.C", Some(16)).is_some());
+    }
+
+    fn synthetic_compressed_asset(
+        name: &str,
+        pixel_format: &str,
+        block_bytes: u32,
+        sizes: &[(u32, u32)],
+    ) -> ow_assets::texture::CompressedTextureAsset {
+        use ow_package::package::Package;
+        use ow_package::props::NoArrayTypes;
+        use ow_package::testkit::{PackageBuilder, words};
+
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let class = b.add_import("Core", "Class", 0, "Texture2D");
+        let mut payload = words(&[0]);
+        let detail = b.fname("EPixelFormat", 0);
+        let value = b.fname(pixel_format, 0);
+        payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+        payload.extend(b.none());
+        payload.extend(vec![0u8; 16]);
+        payload.extend(words(&[sizes.len() as u32]));
+        for &(w, h) in sizes {
+            let bytes = w.div_ceil(4) * h.div_ceil(4) * block_bytes;
+            payload.extend(words(&[0, bytes, bytes, 0]));
+            payload.extend(std::iter::repeat_n(0xffu8, bytes as usize));
+            payload.extend(words(&[w, h]));
+        }
+        b.add_export(class, name, payload);
+        let pkg = Package::from_decoded(Default::default(), "synth".into(), b.build()).unwrap();
+        match ow_assets::texture::read_texture_for_gpu(&pkg, 1, 4, &NoArrayTypes, Path::new(".")).unwrap() {
+            ow_assets::texture::GpuTexture::Compressed(c) => c,
+            other => panic!("expected CompressedTextureAsset, got {other:?}"),
+        }
+    }
+
+    fn build_streamed_remaster_upk(
+        outer_pkg: &str,
+        tex_name: &str,
+        cache_name: &str,
+        tfc_offset: u32,
+        sizes: &[(u32, u32)],
+    ) -> Vec<u8> {
+        use ow_package::testkit::{PackageBuilder, words};
+
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let pkg_class = b.add_import("Core", "Class", 0, "Package");
+        let tex_class = b.add_import("Core", "Class", 0, "Texture2D");
+        let outer_exp = b.add_export(pkg_class, outer_pkg, Vec::new());
+
+        let mut payload = words(&[0]);
+        let detail = b.fname("EPixelFormat", 0);
+        let value = b.fname("PF_DXT1", 0);
+        payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+        let tfc_val = b.fname(cache_name, 0);
+        payload.extend(b.tag("TextureFileCacheName", "NameProperty", &tfc_val));
+        payload.extend(b.none());
+        payload.extend(vec![0u8; 16]);
+        payload.extend(words(&[sizes.len() as u32]));
+        let mut cursor = tfc_offset;
+        for &(w, h) in sizes {
+            let bytes = w.div_ceil(4) * h.div_ceil(4) * 8;
+            // BULK_STREAMED = 1
+            payload.extend(words(&[1, bytes, bytes, cursor]));
+            payload.extend(words(&[w, h]));
+            cursor += bytes;
+        }
+        let tex_exp = b.add_export(tex_class, tex_name, payload);
+        b.set_outer(tex_exp, outer_exp);
+        b.build()
+    }
+
+    #[test]
+    fn strip_remaster_prefix_handles_case_and_package_prefixes() {
+        assert_eq!(
+            strip_remaster_prefix("Remaster_Char_Siren.Textures.SirenBody_Dif"),
+            Some("Char_Siren.Textures.SirenBody_Dif")
+        );
+        assert_eq!(
+            strip_remaster_prefix("remaster_Weap_LauncherShotgunPistol_Comp"),
+            Some("Weap_LauncherShotgunPistol_Comp")
+        );
+        assert_eq!(
+            strip_remaster_prefix("Mancana_StartupRemaster:Remaster_Pkg.Tex"),
+            Some("Pkg.Tex")
+        );
+        assert_eq!(strip_remaster_prefix("Char_Siren.Textures.SirenBody_Dif"), None);
+        assert_eq!(strip_remaster_prefix("Remaster_"), None);
+        // Multi-byte UTF-8 where byte index 9 falls inside a code point must never panic.
+        assert_eq!(strip_remaster_prefix("ééééé"), None);
+        assert_eq!(strip_remaster_prefix("Remaster_éé"), Some("éé"));
+    }
+
+    #[test]
+    fn remaster_index_is_graceful_noop_when_mancana_missing_or_corrupt() {
+        let dir = std::env::temp_dir().join(format!("ow-host-remaster-noop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cooked = dir.join("WillowGame").join("CookedPCConsole");
+        std::fs::create_dir_all(&cooked).unwrap();
+
+        // Missing DLC/Mancana: 0-allocation empty index.
+        let lib = MaterialLibrary::default();
+        assert_eq!(lib.remaster_texture_count(&cooked), 0);
+        assert!(lib.remaster_index(&cooked).is_empty());
+
+        // Non-UPK / bad magic Mancana_StartupRemaster.upk is skipped cleanly without panicking.
+        let remaster_dir = dir.join("DLC").join("Mancana").join("Lic").join("Content").join("Remaster");
+        std::fs::create_dir_all(&remaster_dir).unwrap();
+        std::fs::write(remaster_dir.join("Mancana_StartupRemaster.upk"), b"NOT_A_VALID_UPK").unwrap();
+        let idx = RemasterTextureIndex::load_for_cooked(&cooked);
+        assert!(idx.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remaster_index_prefers_patch_over_base_and_decodes_from_mancana_tfc() {
+        let dir = std::env::temp_dir().join(format!("ow-host-remaster-uhd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cooked = dir.join("WillowGame").join("CookedPCConsole");
+        let remaster_dir = dir.join("DLC").join("Mancana").join("Lic").join("Content").join("Remaster");
+        let patch_dir = dir.join("DLC").join("Mancana").join("Compat").join("Content").join("Patch");
+        let mancana_tex = dir.join("DLC").join("Mancana").join("Lic").join("Textures");
+        std::fs::create_dir_all(&cooked).unwrap();
+        std::fs::create_dir_all(&remaster_dir).unwrap();
+        std::fs::create_dir_all(&patch_dir).unwrap();
+        std::fs::create_dir_all(&mancana_tex).unwrap();
+
+        // Write a synthetic Textures0_mancana.tfc with distinct payloads for base (16x16 + 8x8 + 4x4) and patch (32x32 + 16x16 + 8x8 + 4x4).
+        let base_bytes = (16 / 4) * (16 / 4) * 8 + (8 / 4) * (8 / 4) * 8 + 8;
+        let patch_bytes = (32 / 4) * (32 / 4) * 8 + base_bytes;
+        let mut tfc_data = vec![0xffu8; base_bytes as usize];
+        tfc_data.extend(std::iter::repeat_n(0x00u8, patch_bytes as usize));
+        std::fs::write(mancana_tex.join("Textures0_mancana.tfc"), &tfc_data).unwrap();
+
+        let base_upk = build_streamed_remaster_upk(
+            "Remaster_Char_Siren",
+            "SirenBody_Dif",
+            "Textures0_mancana",
+            0,
+            &[(16, 16), (8, 8), (4, 4)],
+        );
+        let patch_upk = build_streamed_remaster_upk(
+            "Remaster_Char_Siren",
+            "SirenBody_Dif",
+            "Textures0_mancana",
+            base_bytes,
+            &[(32, 32), (16, 16), (8, 8), (4, 4)],
+        );
+        std::fs::write(remaster_dir.join("Mancana_StartupRemaster.upk"), base_upk).unwrap();
+        std::fs::write(patch_dir.join("Mancana_StartupRemaster_Patch0.upk"), patch_upk).unwrap();
+
+        let idx = RemasterTextureIndex::load_for_cooked(&cooked);
+        assert_eq!(idx.len(), 1);
+        let (pkg, exp) = idx
+            .lookup("Char_Siren.SirenBody_Dif")
+            .expect("remaster entry matched case-insensitively");
+        assert_eq!(pkg.name, "Mancana_StartupRemaster_Patch0", "patch must override base");
+
+        let gpu_tex = ow_assets::texture::read_texture_for_gpu(
+            pkg.as_ref(),
+            exp,
+            ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+            &ow_package::props::NoArrayTypes,
+            &cooked,
+        )
+        .expect("read_texture_for_gpu automatically reads Textures0_mancana.tfc via TfcStore");
+        match gpu_tex {
+            ow_assets::texture::GpuTexture::Compressed(c) => {
+                assert_eq!(c.mips[0].width, 32);
+                assert_eq!(c.mips[0].height, 32);
+                let capped = cap_compressed_mips(c, 16);
+                let dims: Vec<(u32, u32)> = capped.mips.iter().map(|m| (m.width, m.height)).collect();
+                assert_eq!(dims, vec![(16, 16), (8, 8), (4, 4)]);
+            }
+            other => panic!("expected Compressed BC1 remaster texture, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cap_compressed_mips_preserves_4x4_aligned_bc_chains() {
+        // Square BC1 chain down to 1x1: capping at 16 keeps 16x16..4x4 (and trailing mips), mip 0 is 4x4-aligned.
+        let bc1 = synthetic_compressed_asset(
+            "Bc1Square",
+            "PF_DXT1",
+            8,
+            &[(64, 64), (32, 32), (16, 16), (8, 8), (4, 4), (2, 2), (1, 1)],
+        );
+        let capped = cap_compressed_mips(bc1.clone(), 16);
+        assert_eq!(capped.mips[0].width, 16);
+        assert_eq!(capped.mips[0].height, 16);
+        assert!(is_bc_4x4_aligned(capped.mips[0].width, capped.mips[0].height));
+
+        // Capping below 4x4 still preserves the smallest 4x4-aligned mip (4x4) rather than breaking BC alignment.
+        let tiny_cap = cap_compressed_mips(bc1, 2);
+        let tiny_dims: Vec<(u32, u32)> = tiny_cap.mips.iter().map(|m| (m.width, m.height)).collect();
+        assert_eq!(tiny_dims, vec![(4, 4)]);
+
+        // Rectangular 2:1 BC3 chain where all aligned mips exceed cap keeps smallest 4x4-aligned mip (8x4).
+        let bc3 = synthetic_compressed_asset("Bc3Rect", "PF_DXT5", 16, &[(64, 32), (32, 16), (16, 8), (8, 4)]);
+        let fallback = cap_compressed_mips(bc3, 4);
+        let fb_dims: Vec<(u32, u32)> = fallback.mips.iter().map(|m| (m.width, m.height)).collect();
+        assert_eq!(fb_dims, vec![(8, 4)]);
+    }
+
+    #[test]
+    fn decoded_gpu_texture_cache_enforces_scope_cap_zero_normalization_and_lru() {
+        let mut cache = DecodedGpuTextureCache {
+            capacity: 2,
+            ..Default::default()
+        };
+        let tex_a = ow_assets::texture::GpuTexture::Compressed(synthetic_compressed_asset(
+            "TexA",
+            "PF_DXT1",
+            8,
+            &[(32, 32), (16, 16), (8, 8), (4, 4)],
+        ));
+        let tex_b = ow_assets::texture::GpuTexture::Compressed(synthetic_compressed_asset(
+            "TexB",
+            "PF_DXT1",
+            8,
+            &[(16, 16), (8, 8), (4, 4)],
+        ));
+        let tex_c = ow_assets::texture::GpuTexture::Compressed(synthetic_compressed_asset(
+            "TexC",
+            "PF_DXT1",
+            8,
+            &[(8, 8), (4, 4)],
+        ));
+
+        // Some(0) normalizes to None (uncapped); capped queries safely slice full-res cached entries.
+        cache.insert_scoped(1, "Tex.A".into(), Some(0), tex_a);
+        assert!(cache.get_scoped(1, "Tex.A", None).is_some());
+        assert!(cache.get_scoped(2, "Tex.A", None).is_none(), "different scope must miss");
+        match cache.get_scoped(1, "Tex.A", Some(16)).unwrap() {
+            ow_assets::texture::GpuTexture::Compressed(c) => assert_eq!(c.mips[0].width, 16),
+            other => panic!("expected Compressed sliced entry, got {other:?}"),
+        }
+
+        // Capped entry must NOT satisfy an uncapped None query.
+        cache.insert_scoped(1, "Tex.B".into(), Some(8), tex_b);
+        assert!(cache.get_scoped(1, "Tex.B", None).is_none());
+        assert!(cache.get_scoped(1, "Tex.B", Some(8)).is_some());
+
+        // Touch Tex.A so Tex.B is LRU, then insert Tex.C -> Tex.B is evicted.
+        assert!(cache.get_scoped(1, "Tex.A", None).is_some());
+        cache.insert_scoped(1, "Tex.C".into(), Some(8), tex_c);
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.get_scoped(1, "Tex.B", Some(8)).is_none());
+        assert!(cache.get_scoped(1, "Tex.A", None).is_some());
+        assert!(cache.get_scoped(1, "Tex.C", Some(8)).is_some());
     }
 }
