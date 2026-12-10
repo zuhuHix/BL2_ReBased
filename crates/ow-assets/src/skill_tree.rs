@@ -127,14 +127,18 @@ pub struct SkillTreeBundle {
 
 impl SkillTreeBundle {
     /// Resolves a virtual asset path or Scaleform `"/ package/<Owner>/<Name>"` movie URL against
-    /// `self.virtual_assets`.
+    /// `self.virtual_assets`, rejecting `..` traversal segments after `"/ package/"`.
     pub fn resolve_asset(&self, url: &str) -> Option<&[u8]> {
-        if let Some(bytes) = resolve_virtual_asset(&self.virtual_assets, url) {
-            return Some(bytes);
-        }
         let normalized = url.replace('\\', "/");
-        if let Some(rest) = normalized.strip_prefix("/ package/") {
-            let trimmed = rest.trim_start_matches('/');
+        if normalized
+            .as_bytes()
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"/ package/"))
+        {
+            let trimmed = normalized[10..].trim_start_matches('/');
+            if trimmed.is_empty() || trimmed.split('/').any(|seg| seg == "..") {
+                return None;
+            }
             if let Some(bytes) = resolve_virtual_asset(&self.virtual_assets, trimmed) {
                 return Some(bytes);
             }
@@ -144,8 +148,9 @@ impl SkillTreeBundle {
                     return Some(bytes);
                 }
             }
+            return None;
         }
-        None
+        resolve_virtual_asset(&self.virtual_assets, url)
     }
 }
 
@@ -424,7 +429,11 @@ impl IntTable {
     }
 
     fn insert_bytes(&mut self, raw_stem: &str, raw: &[u8]) {
-        let stem = if raw_stem.len() >= 7 && raw_stem[..7].eq_ignore_ascii_case("patched") {
+        let stem = if raw_stem
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"patched"))
+        {
             &raw_stem[7..]
         } else {
             raw_stem
@@ -584,7 +593,7 @@ fn expand_strings_tokens(input: &str, ints: &IntTable) -> String {
         if let Some(end) = after_prefix.find('>') {
             let inner = &after_prefix[..end];
             let mut segs = inner.split('.');
-            let resolved = match (segs.next(), segs.next(), segs.next(), segs.next()) {
+            let valid = match (segs.next(), segs.next(), segs.next(), segs.next()) {
                 (Some(file), Some(sec), Some(key), None)
                     if !file.is_empty()
                         && !sec.is_empty()
@@ -593,16 +602,23 @@ fn expand_strings_tokens(input: &str, ints: &IntTable) -> String {
                         && sec.bytes().all(is_word_char)
                         && key.bytes().all(is_word_char) =>
                 {
-                    ints.get(file, sec, key)
+                    Some((file, sec, key))
                 }
                 _ => None,
             };
-            if let Some(value) = resolved {
-                out.push_str(value);
+            if let Some((file, sec, key)) = valid {
+                if let Some(value) = ints.get(file, sec, key) {
+                    out.push_str(value);
+                } else {
+                    out.push_str(&rest[start..start + "<Strings:".len() + end + 1]);
+                }
+                rest = &after_prefix[end + 1..];
             } else {
-                out.push_str(&rest[start..start + "<Strings:".len() + end + 1]);
+                // Malformed `<Strings:` prefix (e.g. followed by another `<Strings:...>`):
+                // emit the prefix verbatim and continue scanning immediately after it.
+                out.push_str("<Strings:");
+                rest = after_prefix;
             }
-            rest = &after_prefix[end + 1..];
         } else {
             out.push_str(&rest[start..]);
             return out;
@@ -811,8 +827,17 @@ impl<'a> Resolver<'a> {
         let Some(base) = base else {
             return Ok(None);
         };
+        if !base.is_finite() {
+            return Ok(None);
+        }
         let scale = init.get_f64("BaseValueScaleConstant").unwrap_or(1.0);
+        if !scale.is_finite() {
+            return Ok(None);
+        }
         let mut value = f32r(base * scale);
+        if !value.is_finite() {
+            return Ok(None);
+        }
 
         let Some((def_pkg, def_props)) = def_lookup else {
             return Ok(Some(value));
@@ -839,7 +864,11 @@ impl<'a> Resolver<'a> {
             .get_str("RoundingMode")
             .and_then(RoundingMode::from_name)
             .unwrap_or(RoundingMode::Float);
-        Ok(Some(f64::from(round_mode(value as f32, rounding))))
+        let final_val = f64::from(round_mode(value as f32, rounding));
+        if !final_val.is_finite() {
+            return Ok(None);
+        }
+        Ok(Some(final_val))
     }
 }
 
@@ -860,19 +889,30 @@ fn effect_value(
     per: Option<f64>,
 ) -> Option<f64> {
     let base = base?;
-    if grade < start {
+    if !base.is_finite() || grade < start {
         return None;
     }
-    let interval = interval.max(1);
-    let steps = (grade - start) / interval;
-    Some(base + per.unwrap_or(0.0) * f64::from(steps))
+    let per_val = per.unwrap_or(0.0);
+    if !per_val.is_finite() {
+        return None;
+    }
+    let interval = i64::from(interval.max(1));
+    let steps = (i64::from(grade) - i64::from(start)) / interval;
+    let computed = base + per_val * (steps as f64);
+    computed.is_finite().then_some(computed)
 }
 
 /// Formats one evaluated skill stat value according to an `AttributePresentationDefinition`'s
-/// display flags (`tools/skill_stats.py:format_number`; UNVERIFIED).
-fn format_stat_number(value: f64, flags: &PropMap) -> String {
+/// display flags (`tools/skill_stats.py:format_number`; UNVERIFIED). Returns `None` for non-finite values.
+fn format_stat_number(value: f64, flags: &PropMap) -> Option<String> {
+    if !value.is_finite() {
+        return None;
+    }
     let percent = flags.get_bool("bDisplayAsPercentage").unwrap_or(true);
     let shown = value.abs() * if percent { 100.0 } else { 1.0 };
+    if !shown.is_finite() {
+        return None;
+    }
     let keep_float = flags.get_str("RoundingMode") == Some("ATTRROUNDING_Float")
         || flags.get_bool("bDisplayPercentAsFloat").unwrap_or(false);
 
@@ -905,7 +945,7 @@ fn format_stat_number(value: f64, flags: &PropMap) -> String {
         sign = "";
     }
     let suffix = if percent { "%" } else { "" };
-    format!("{sign}{text}{suffix}")
+    Some(format!("{sign}{text}{suffix}"))
 }
 
 fn compute_skill_lines(
@@ -983,7 +1023,10 @@ fn compute_skill_lines(
                 let Some(val) = effect_value(start_grade, interval, grade_i32, base, per) else {
                     continue;
                 };
-                format_stat_number(val, &flags)
+                let Some(formatted) = format_stat_number(val, &flags) else {
+                    continue;
+                };
+                formatted
             };
 
             let (before, after) = if custom_placement {
@@ -2310,6 +2353,115 @@ mod tests {
             "expected unresolved attribute note, got {:?}",
             bundle.unresolved_notes
         );
+    }
+
+    #[test]
+    fn synthetic_defensive_edge_cases_utf8_cycles_nan_overflow_and_traversal() {
+        // 1. `Patched*.int` override precedence and non-ASCII `.int` filename safety (Medium #2).
+        let mut ints = IntTable::default();
+        ints.insert_bytes("SynthLoc", "[Sec]\nKey=BaseVal\n".as_bytes());
+        ints.insert_bytes("PatchedSynthLoc", "[Sec]\nKey=PatchedVal\n".as_bytes());
+        // Multi-byte UTF-8 character straddling byte index 7 must never panic.
+        ints.insert_bytes("patché_loc", "[Sec]\nKey=Utf8Val\n".as_bytes());
+        assert_eq!(ints.get("SynthLoc", "Sec", "Key"), Some("PatchedVal"));
+        assert_eq!(ints.get("patché_loc", "Sec", "Key"), Some("Utf8Val"));
+
+        // 2. Malformed `<Strings:` before valid `<Strings:...>` still expands the valid token (Low #4).
+        ints.insert_bytes("WillowGame", "[InputNames]\nEnterKey=Enter\n".as_bytes());
+        let expanded = expand_strings_tokens(
+            "<Strings:bad <Strings:WillowGame.InputNames.EnterKey>",
+            &ints,
+        );
+        assert_eq!(expanded, "<Strings:bad Enter");
+
+        // 3. Cyclic `<StringAliasMap:...>` terminates, unclosed `[skill]` and non-ASCII stay intact.
+        let mut aliases = BTreeMap::new();
+        aliases.insert("A".to_string(), "<StringAliasMap:B>".to_string());
+        aliases.insert("B".to_string(), "<StringAliasMap:A>".to_string());
+        let desc = format_description_html("Café <StringAliasMap:A> [skill]Unclosed", &aliases);
+        assert!(desc.contains("Café "));
+        assert!(desc.contains("[skill]Unclosed"));
+
+        // 4. `tier_columns` handles 0 and > 3 safely without panicking.
+        assert_eq!(tier_columns(0), Vec::<u8>::new());
+        assert_eq!(tier_columns(4), vec![0, 1, 2, 2]);
+
+        // 5. `effect_value` handles `interval <= 0`, `i32::MIN` start without overflow, and rejects `NaN`/`Inf` (Medium #1 & #3).
+        assert_eq!(effect_value(1, 0, 3, Some(0.1), Some(0.05)), Some(0.2));
+        assert!(effect_value(i32::MIN, 1, 1, Some(1.0), Some(0.5)).is_some());
+        assert_eq!(effect_value(1, 1, 1, Some(f64::NAN), Some(0.1)), None);
+        assert_eq!(effect_value(1, 1, 1, Some(0.1), Some(f64::INFINITY)), None);
+        assert_eq!(effect_value(1, 1, 2, Some(f64::MAX), Some(f64::MAX)), None);
+        let empty_flags = PropMap::default();
+        assert_eq!(format_stat_number(f64::NAN, &empty_flags), None);
+        assert_eq!(format_stat_number(f64::INFINITY, &empty_flags), None);
+        assert_eq!(format_stat_number(f64::MAX, &empty_flags), None);
+
+        // 6. `SkillTreeBundle::resolve_asset` rejects `..` traversal after `"/ package/"` (Low #5).
+        let mut virtual_assets = BTreeMap::new();
+        virtual_assets.insert("IconsHero/IconSpark.swf".to_string(), b"FWS\x09\x08\0\0\0".to_vec());
+        let bundle = SkillTreeBundle {
+            class_name: String::new(),
+            points_title: String::new(),
+            portrait_url: String::new(),
+            action_skill: SkillTreeAssetNode {
+                id: String::new(),
+                name: String::new(),
+                description_html: String::new(),
+                max_grade: 1,
+                kill_skill: false,
+                icon_url: String::new(),
+                cell: 0,
+                stats_by_grade: Vec::new(),
+            },
+            action_skill_points: 1,
+            branches: Vec::new(),
+            strings: SkillTreeStrings::default(),
+            virtual_assets,
+            movies: Vec::new(),
+            unresolved_notes: Vec::new(),
+        };
+        assert!(bundle.resolve_asset("/ package/IconsHero/IconSpark").is_some());
+        assert!(bundle.resolve_asset("/ PACKAGE/IconsHero/IconSpark").is_some());
+        assert!(bundle.resolve_asset("/ package/../../IconsHero/IconSpark").is_none());
+        assert!(bundle.resolve_asset("/ package/IconsHero/../IconsHero/IconSpark").is_none());
+
+        // 7. Cyclic `DesignerAttributeDefinition` (A -> B -> A) terminates cleanly as unresolved (`None`).
+        let mut p = PackageBuilder::new_empty();
+        let imp_core = p.add_import("Core", "Package", 0, "Core");
+        let imp_willow = p.add_import("Core", "Package", 0, "WillowGame");
+        let cls_pkg = p.add_import("Core", "Class", imp_core, "Package");
+        let cls_des = p.add_import("Core", "Class", imp_willow, "DesignerAttributeDefinition");
+        let root_pkg = p.add_export(cls_pkg, "CyclicPkg", Vec::new());
+        let attr_a_idx = 2i32;
+        let attr_b_idx = 3i32;
+        let init_a_tags = [p.object_tag("BaseValueAttribute", attr_b_idx)];
+        let init_b_tags = [p.object_tag("BaseValueAttribute", attr_a_idx)];
+        let init_a = struct_body(&init_a_tags, &mut p);
+        let init_b = struct_body(&init_b_tags, &mut p);
+        let payload_a = net_index_payload(
+            &[p.struct_tag("BaseValue", "AttributeInitializationData", &init_a)],
+            &mut p,
+        );
+        let payload_b = net_index_payload(
+            &[p.struct_tag("BaseValue", "AttributeInitializationData", &init_b)],
+            &mut p,
+        );
+        let got_a = p.add_export_with(Export {
+            outer: root_pkg,
+            ..Export::new(cls_des, "AttrCycleA", payload_a)
+        });
+        let got_b = p.add_export_with(Export {
+            outer: root_pkg,
+            ..Export::new(cls_des, "AttrCycleB", payload_b)
+        });
+        assert_eq!(got_a, attr_a_idx);
+        assert_eq!(got_b, attr_b_idx);
+        let raw = p.build();
+        let pkg = Package::from_bytes(PathBuf::from("CyclicPkg.upk"), "CyclicPkg".to_string(), &raw).unwrap();
+        let mut resolver = Resolver::new(vec![IndexedPackage::new(&pkg).unwrap()]);
+        assert_eq!(resolver.resolve_attribute("CyclicPkg.AttrCycleA").unwrap(), None);
+        assert!(resolver.unresolved.contains("CyclicPkg.AttrCycleA"));
     }
 
     #[test]
