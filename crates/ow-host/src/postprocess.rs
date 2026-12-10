@@ -68,12 +68,18 @@ pub const DEFAULT_INVENTORY_WORLD_GAIN: f32 = 0.60;
 pub const DEFAULT_INVENTORY_DESATURATION: f32 = 0.30;
 /// Default soft radial vignette darkness while the Inventory / Compare overlay is open (`UNVERIFIED`).
 pub const DEFAULT_INVENTORY_VIGNETTE: f32 = 0.38;
+/// Default quarter-res world DOF blur strength while the Inventory / Compare overlay is open (`UNVERIFIED`).
+pub const DEFAULT_INVENTORY_BLUR: f32 = 1.0;
 /// Default post-tonemap world brightness gain in BL2 Inspect mode (`UNVERIFIED`).
 pub const DEFAULT_INSPECT_WORLD_GAIN: f32 = 0.28;
 /// Default post-tonemap world desaturation in BL2 Inspect mode (`UNVERIFIED`).
 pub const DEFAULT_INSPECT_DESATURATION: f32 = 0.55;
 /// Default deep dark radial vignette strength in BL2 Inspect mode (`UNVERIFIED`).
 pub const DEFAULT_INSPECT_VIGNETTE: f32 = 0.78;
+/// Default quarter-res world DOF blur strength in BL2 Inspect mode (`UNVERIFIED`).
+pub const DEFAULT_INSPECT_BLUR: f32 = 0.65;
+/// Quarter-res Gaussian step multiplier for inventory world DOF blur (~1.6x wider kernel than bloom; `UNVERIFIED`).
+const DOF_BLUR_STEP_SCALE: f32 = 1.6;
 
 /// Multi-pass bloom shader: Pass 1 extracts bright HDR radiance above the soft-knee threshold while
 /// box-downsampling to quarter resolution; Passes 2 & 3 run separable 9-tap Gaussian blur (5 bilinear taps).
@@ -132,6 +138,18 @@ fn fs_bright_downsample(in: VsOut) -> @location(0) vec4<f32> {
     let exposed = avg * params.dir_exp_clamp.z;
     let bright = soft_threshold(exposed, params.texel_thresh.z, params.texel_thresh.w);
     return vec4<f32>(min(bright, vec3<f32>(params.dir_exp_clamp.w)), 1.0);
+}
+
+// DOF Pass 1: 4-tap bilinear box downsample from full-res HDR to quarter-res with zero bright-pass threshold (UNVERIFIED).
+@fragment
+fn fs_copy_downsample(in: VsOut) -> @location(0) vec4<f32> {
+    let d = params.texel_thresh.xy;
+    let s0 = textureSampleLevel(src_tex, linear_sampler, in.uv + vec2<f32>(-d.x, -d.y), 0.0).rgb;
+    let s1 = textureSampleLevel(src_tex, linear_sampler, in.uv + vec2<f32>( d.x, -d.y), 0.0).rgb;
+    let s2 = textureSampleLevel(src_tex, linear_sampler, in.uv + vec2<f32>(-d.x,  d.y), 0.0).rgb;
+    let s3 = textureSampleLevel(src_tex, linear_sampler, in.uv + vec2<f32>( d.x,  d.y), 0.0).rgb;
+    let avg = (sanitize_hdr(s0) + sanitize_hdr(s1) + sanitize_hdr(s2) + sanitize_hdr(s3)) * 0.25;
+    return vec4<f32>(avg, 1.0);
 }
 
 // Passes 2 & 3: Separable 9-tap Gaussian blur using 5 hardware-bilinear taps (UNVERIFIED).
@@ -286,9 +304,9 @@ struct ResolveParams {
     high_lights: vec4<f32>,
     // x = inv_fx, y = inv_fy, z = normal_weight, w = detail_weight (from crate::ink::InkParams)
     ink_proj_weights: vec4<f32>,
-    // x = backdrop_enabled (0/1), y = glass_enabled (0/1), z = inspect_mode (0/1), w = glass_opacity
+    // x = backdrop_enabled (0/1), y = glass_alpha (0..1), z = inspect_mode (0/1), w = glass_opacity (0..1.5)
     backdrop_flags: vec4<f32>,
-    // x = world_gain, y = desaturation, z = vignette_strength, w = unused
+    // x = world_gain, y = desaturation, z = vignette_strength, w = blur_strength
     backdrop_grade: vec4<f32>,
 };
 
@@ -299,6 +317,7 @@ struct ResolveParams {
 @group(0) @binding(4) var linear_sampler: sampler;
 @group(0) @binding(5) var<uniform> pp: ResolveParams;
 @group(0) @binding(6) var ssao_tex: texture_2d<f32>;
+@group(0) @binding(7) var dof_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -473,8 +492,10 @@ fn apply_inventory_backdrop(linear_rgb: vec3<f32>, uv: vec2<f32>, frag_xy: vec2<
     if (inspect) {
         let vig_mul = 1.0 - vig * smoothstep(0.05, 0.54, r2);
         srgb = srgb * vig_mul;
-        // Subtle cool-slate center studio lift so dark gunmetal reads cleanly in Inspect mode.
-        let center_lift = (1.0 - smoothstep(0.0, 0.42, r2)) * 0.045;
+        // Subtle cool-slate center studio lift so dark gunmetal reads cleanly in Inspect mode
+        // (scaled smoothly with vignette so open/close transitions ramp without pop).
+        let lift_ramp = clamp(vig / 0.78, 0.0, 1.0);
+        let center_lift = (1.0 - smoothstep(0.0, 0.42, r2)) * 0.045 * lift_ramp;
         srgb = srgb + vec3<f32>(0.70, 0.85, 1.0) * center_lift;
     } else if (vig > 1e-4) {
         let vig_mul = 1.0 - vig * smoothstep(0.12, 0.65, r2);
@@ -482,14 +503,22 @@ fn apply_inventory_backdrop(linear_rgb: vec3<f32>, uv: vec2<f32>, frag_xy: vec2<
     }
 
     // 3. Curved translucent cyan ECHO glass sheet (Inventory / Compare only; suppressed in Inspect).
-    let glass_op = clamp(pp.backdrop_flags.w, 0.0, 1.5);
-    if (!inspect && pp.backdrop_flags.y > 0.5 && glass_op > 1e-4) {
+    // backdrop_flags.y carries continuous glass_alpha in [0, 1] for smooth open/close transition
+    // ramping without binary pop; backdrop_flags.w carries full glass_opacity in [0, 1.5].
+    let glass_alpha = clamp(pp.backdrop_flags.y, 0.0, 1.0);
+    let glass_op = select(0.0, max(glass_alpha, clamp(pp.backdrop_flags.w, 0.0, 1.5)), glass_alpha > 1e-4);
+    if (!inspect && glass_op > 1e-4) {
+        // Subtle horizontal right-side feathering near Maya (uv.x ~ 0.73..0.84) so the holographic
+        // glass merges organically around the 3rd-person character without a harsh vertical seam.
+        let right_feather = 1.0 - 0.35 * smoothstep(0.73, 0.84, uv.x);
+        let bezel_right_fade = 1.0 - 0.45 * smoothstep(0.73, 0.85, uv.x);
+
         // Full-viewport subtle cyan/blue vertical wash gradient (glass_sheet.js:40-46).
         let v = clamp(uv.y, 0.0, 1.0);
-        let c0 = vec4<f32>(28.0 / 255.0, 122.0 / 255.0, 204.0 / 255.0, 0.15);
-        let c1 = vec4<f32>(20.0 / 255.0, 103.0 / 255.0, 188.0 / 255.0, 0.11);
-        let c2 = vec4<f32>(17.0 / 255.0,  99.0 / 255.0, 188.0 / 255.0, 0.11);
-        let c3 = vec4<f32>(33.0 / 255.0, 135.0 / 255.0, 211.0 / 255.0, 0.16);
+        let c0 = vec4<f32>(28.0 / 255.0, 122.0 / 255.0, 204.0 / 255.0, 0.14);
+        let c1 = vec4<f32>(20.0 / 255.0, 103.0 / 255.0, 188.0 / 255.0, 0.10);
+        let c2 = vec4<f32>(17.0 / 255.0,  99.0 / 255.0, 188.0 / 255.0, 0.10);
+        let c3 = vec4<f32>(33.0 / 255.0, 135.0 / 255.0, 211.0 / 255.0, 0.15);
         var wash = c0;
         if (v < 0.20) {
             wash = mix(c0, c1, v / 0.20);
@@ -498,7 +527,7 @@ fn apply_inventory_backdrop(linear_rgb: vec3<f32>, uv: vec2<f32>, frag_xy: vec2<
         } else {
             wash = mix(c2, c3, (v - 0.78) / 0.22);
         }
-        srgb = mix(srgb, wash.rgb, clamp(wash.a * glass_op, 0.0, 0.45));
+        srgb = mix(srgb, wash.rgb, clamp(wash.a * right_feather * glass_op, 0.0, 0.42));
 
         // Virtual 1280x720 coordinates matching glass_sheet.js cubic Bezier control points.
         let px = uv.x * 1280.0;
@@ -549,11 +578,11 @@ fn apply_inventory_backdrop(linear_rgb: vec3<f32>, uv: vec2<f32>, frag_xy: vec2<
         let d_bezel = min(min(dist_top, dist_bot), min(dist_left, dist_right));
 
         // Translucent cyan glass sheet body fill + soft cyan inner rim sheen near curved borders.
-        let edge_sheen = exp(-d_bezel * 0.045) * 0.055;
-        let body_a = clamp((0.045 + edge_sheen) * inside * glass_op, 0.0, 0.35);
+        let edge_sheen = exp(-d_bezel * 0.035) * 0.045;
+        let body_a = clamp((0.040 + edge_sheen) * inside * right_feather * glass_op, 0.0, 0.30);
         srgb = mix(srgb, vec3<f32>(44.0 / 255.0, 146.0 / 255.0, 208.0 / 255.0), body_a);
 
-        // Crisp 6 px dual-tone horizontal ECHO scanlines inside the glass sheet (glass_sheet.js:59-62).
+        // Subtle 6 px dual-tone horizontal ECHO scanlines inside the glass sheet (glass_sheet.js:59-62).
         if (inside > 1e-3) {
             let y_px = floor(frag_xy.y);
             let scan_row = y_px - 6.0 * floor(y_px / 6.0);
@@ -561,21 +590,21 @@ fn apply_inventory_backdrop(linear_rgb: vec3<f32>, uv: vec2<f32>, frag_xy: vec2<
                 srgb = mix(
                     srgb,
                     vec3<f32>(3.0 / 255.0, 22.0 / 255.0, 54.0 / 255.0),
-                    clamp(0.10 * inside * glass_op, 0.0, 0.35),
+                    clamp(0.055 * inside * right_feather * glass_op, 0.0, 0.25),
                 );
             } else if (scan_row >= 2.0 && scan_row < 3.0) {
                 srgb = mix(
                     srgb,
                     vec3<f32>(125.0 / 255.0, 220.0 / 255.0, 244.0 / 255.0),
-                    clamp(0.035 * inside * glass_op, 0.0, 0.25),
+                    clamp(0.020 * inside * right_feather * glass_op, 0.0, 0.18),
                 );
             }
         }
 
-        // Softly glowing curved cyan bezel edge strokes (glass_sheet.js:67-81).
-        let glow_a = clamp(exp(-(d_bezel * d_bezel) / 14.0) * 0.32 * glass_op, 0.0, 0.55);
+        // Soft holographic curved cyan bezel glow & gentle edge stroke (authentic BL2 translucent feel).
+        let glow_a = clamp(exp(-(d_bezel * d_bezel) / 38.0) * 0.20 * bezel_right_fade * glass_op, 0.0, 0.40);
         srgb = mix(srgb, vec3<f32>(70.0 / 255.0, 213.0 / 255.0, 242.0 / 255.0), glow_a);
-        let stroke_a = clamp((1.0 - smoothstep(0.45, 1.35, d_bezel)) * 0.38 * glass_op, 0.0, 0.75);
+        let stroke_a = clamp((1.0 - smoothstep(0.6, 2.4, d_bezel)) * 0.18 * bezel_right_fade * glass_op, 0.0, 0.45);
         srgb = mix(srgb, vec3<f32>(105.0 / 255.0, 226.0 / 255.0, 246.0 / 255.0), stroke_a);
     }
 
@@ -592,6 +621,15 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
     let d_c = load_depth(c, max_c);
 
     var rgb = center.rgb;
+    let dof_blur = select(
+        0.0,
+        clamp(pp.backdrop_grade.w, 0.0, 1.0),
+        pp.backdrop_flags.x > 0.5 && pp.backdrop_grade.w > 1e-4,
+    );
+    if (dof_blur > 1e-4) {
+        let dof_rgb = textureSampleLevel(dof_tex, linear_sampler, in.uv, 0.0).rgb;
+        rgb = mix(max(rgb, vec3<f32>(0.0)), max(dof_rgb, vec3<f32>(0.0)), dof_blur);
+    }
     if (pp.flags.x > 0.5) {
         let is_sky = !(d_c > 1e-6);
         let bloom_rgb = textureSampleLevel(bloom_tex, linear_sampler, in.uv, 0.0).rgb
@@ -622,7 +660,7 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let ink_alpha = compute_bl2_ink_alpha(
+    var ink_alpha = compute_bl2_ink_alpha(
         c,
         max_c,
         d_c,
@@ -635,6 +673,9 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         pp.ink_proj_weights.z,
         pp.ink_proj_weights.w,
     );
+    if (dof_blur > 1e-4) {
+        ink_alpha = ink_alpha * (1.0 - dof_blur * 0.85);
+    }
     rgb = apply_bl2_ink(rgb, ink_alpha);
     if (pp.backdrop_flags.x > 0.5) {
         rgb = apply_inventory_backdrop(rgb, in.uv, in.pos.xy);
@@ -674,6 +715,8 @@ pub struct InventoryBackdropParams {
     pub vignette_strength: f32,
     /// Curved glass sheet, scanline, and bezel glow opacity scale in `0.0..=1.5`.
     pub glass_opacity: f32,
+    /// Quarter-resolution world DOF blur blend strength in `0.0..=1.0` (`0.0` skips all DOF passes).
+    pub blur_strength: f32,
 }
 
 impl Default for InventoryBackdropParams {
@@ -683,7 +726,7 @@ impl Default for InventoryBackdropParams {
 }
 
 impl InventoryBackdropParams {
-    /// Completely disabled backdrop (closed inventory; zero shader cost).
+    /// Completely disabled backdrop (closed inventory; zero shader cost and zero DOF passes).
     pub const fn disabled() -> Self {
         Self {
             enabled: false,
@@ -693,11 +736,13 @@ impl InventoryBackdropParams {
             desaturation: 0.0,
             vignette_strength: 0.0,
             glass_opacity: 0.0,
+            blur_strength: 0.0,
         }
     }
 
-    /// Standard Borderlands 2 Inventory backdrop: subtle world dim + mild desaturation + soft
-    /// radial vignette + curved translucent cyan ECHO glass sheet with 6 px scanlines and glowing bezels.
+    /// Standard Borderlands 2 Inventory backdrop: quarter-res world DOF blur + subtle world dim +
+    /// mild desaturation + soft radial vignette + curved translucent cyan ECHO glass sheet with
+    /// subtle 6 px scanlines and soft holographic bezels.
     pub const fn inventory() -> Self {
         Self {
             enabled: true,
@@ -707,16 +752,17 @@ impl InventoryBackdropParams {
             desaturation: DEFAULT_INVENTORY_DESATURATION,
             vignette_strength: DEFAULT_INVENTORY_VIGNETTE,
             glass_opacity: 1.0,
+            blur_strength: DEFAULT_INVENTORY_BLUR,
         }
     }
 
-    /// Side-by-side Compare mode backdrop (same curved ECHO glass sheet over the dimmed world).
+    /// Side-by-side Compare mode backdrop (same curved ECHO glass sheet & DOF blur over the dimmed world).
     pub const fn compare() -> Self {
         Self::inventory()
     }
 
     /// BL2 Inspect mode backdrop: hides the curved glass sheet and applies a deeper dark radial
-    /// vignette so the inspected 3D weapon pops cleanly.
+    /// vignette with medium world DOF blur so the inspected 3D weapon pops cleanly.
     pub const fn inspect() -> Self {
         Self {
             enabled: true,
@@ -726,6 +772,42 @@ impl InventoryBackdropParams {
             desaturation: DEFAULT_INSPECT_DESATURATION,
             vignette_strength: DEFAULT_INSPECT_VIGNETTE,
             glass_opacity: 0.0,
+            blur_strength: DEFAULT_INSPECT_BLUR,
+        }
+    }
+
+    /// Smoothly interpolates from [`Self::disabled`] (`t = 0.0`) to `self` (`t = 1.0`) for
+    /// open/close inventory transitions with zero visual pop (`t` clamped to `0.0..=1.0`).
+    ///
+    /// - At `t <= 0.001` (or non-finite / disabled `self`): returns [`Self::disabled`] so closed
+    ///   inventory executes zero DOF passes and skips the backdrop branch.
+    /// - At `t >= 0.999`: returns `self`.
+    pub fn with_transition(self, t: f32) -> Self {
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if !self.enabled || t <= 0.001 {
+            return Self::disabled();
+        }
+        if t >= 0.999 {
+            return self;
+        }
+        let target = self.sanitized();
+        Self {
+            enabled: true,
+            glass_enabled: target.glass_enabled,
+            inspect_mode: target.inspect_mode,
+            world_gain: 1.0 + (target.world_gain - 1.0) * t,
+            desaturation: target.desaturation * t,
+            vignette_strength: target.vignette_strength * t,
+            glass_opacity: if target.glass_enabled {
+                target.glass_opacity * t
+            } else {
+                0.0
+            },
+            blur_strength: target.blur_strength * t,
         }
     }
 
@@ -751,6 +833,11 @@ impl InventoryBackdropParams {
         } else {
             DEFAULT_INVENTORY_VIGNETTE
         };
+        let default_blur = if self.inspect_mode {
+            DEFAULT_INSPECT_BLUR
+        } else {
+            DEFAULT_INVENTORY_BLUR
+        };
         Self {
             enabled: true,
             glass_enabled,
@@ -763,6 +850,7 @@ impl InventoryBackdropParams {
             } else {
                 0.0
             },
+            blur_strength: finite(self.blur_strength, default_blur).clamp(0.0, 1.0),
         }
     }
 }
@@ -1014,7 +1102,11 @@ pub fn pack_resolve_params_with_ink(
     let sky_exp = finite(config.sky_exposure_gain, DEFAULT_SKY_EXPOSURE_GAIN).clamp(0.2, 4.0);
     let tm_scale = s.tonemapper_scale.clamp(0.5, 2.0);
     let bd_enabled = if bd.enabled { 1.0 } else { 0.0 };
-    let bd_glass = if bd.glass_enabled { 1.0 } else { 0.0 };
+    let bd_glass_alpha = if bd.glass_enabled {
+        bd.glass_opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let bd_inspect = if bd.inspect_mode { 1.0 } else { 0.0 };
     let words: [f32; 40] = [
         // Row 0: size_near_ink
@@ -1057,16 +1149,16 @@ pub fn pack_resolve_params_with_ink(
         ink.inv_fy,
         ink.normal_weight,
         ink.detail_weight,
-        // Row 8: backdrop_flags (enabled, glass_enabled, inspect_mode, glass_opacity)
+        // Row 8: backdrop_flags (enabled, glass_alpha, inspect_mode, glass_opacity)
         bd_enabled,
-        bd_glass,
+        bd_glass_alpha,
         bd_inspect,
         bd.glass_opacity,
-        // Row 9: backdrop_grade (world_gain, desaturation, vignette_strength, unused)
+        // Row 9: backdrop_grade (world_gain, desaturation, vignette_strength, blur_strength)
         bd.world_gain,
         bd.desaturation,
         bd.vignette_strength,
-        0.0,
+        bd.blur_strength,
     ];
     let mut out = [0u8; RESOLVE_PARAMS_BYTES as usize];
     for (i, w) in words.iter().enumerate() {
@@ -1087,17 +1179,22 @@ struct Targets {
     scene_depth: wgpu::TextureView,
     bloom_a: wgpu::TextureView,
     bloom_b: wgpu::TextureView,
+    dof_a: wgpu::TextureView,
+    dof_b: wgpu::TextureView,
     ssao_view: wgpu::TextureView,
     bright_group: wgpu::BindGroup,
     blur_h_group: wgpu::BindGroup,
     blur_v_group: wgpu::BindGroup,
+    dof_down_group: wgpu::BindGroup,
+    dof_blur_h_group: wgpu::BindGroup,
+    dof_blur_v_group: wgpu::BindGroup,
     ssao_group: wgpu::BindGroup,
     resolve_group: wgpu::BindGroup,
 }
 
 /// Fullscreen HDR post-processing pipeline (`Rgba16Float` scene target -> quarter-res separable
-/// Gaussian bloom + half-res reverse-Z SSAO -> bilateral SSAO upsample + shadow-preserving filmic
-/// tonemap + BL2 colour grading/LUT + comic ink -> swapchain).
+/// Gaussian bloom + optional quarter-res inventory DOF blur + half-res reverse-Z SSAO -> bilateral
+/// SSAO upsample + shadow-preserving filmic tonemap + BL2 colour grading/LUT + comic ink -> swapchain).
 pub struct PostProcessPass {
     output_format: wgpu::TextureFormat,
     config: PostProcessConfig,
@@ -1108,14 +1205,19 @@ pub struct PostProcessPass {
     ssao_layout: wgpu::BindGroupLayout,
     resolve_layout: wgpu::BindGroupLayout,
     bright_pipeline: wgpu::RenderPipeline,
+    dof_downsample_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
     ssao_pipeline: wgpu::RenderPipeline,
     resolve_pipeline: wgpu::RenderPipeline,
     bright_params: wgpu::Buffer,
     blur_h_params: wgpu::Buffer,
     blur_v_params: wgpu::Buffer,
+    dof_down_params: wgpu::Buffer,
+    dof_blur_h_params: wgpu::Buffer,
+    dof_blur_v_params: wgpu::Buffer,
     ssao_params: wgpu::Buffer,
     resolve_params: wgpu::Buffer,
+    last_dof_pass_count: u32,
     targets: Option<Targets>,
 }
 
@@ -1227,6 +1329,8 @@ impl PostProcessPass {
             })
         };
         let bright_pipeline = make_bloom_pipeline("postprocess bloom bright", "fs_bright_downsample");
+        let dof_downsample_pipeline =
+            make_bloom_pipeline("postprocess dof downsample", "fs_copy_downsample");
         let blur_pipeline = make_bloom_pipeline("postprocess bloom blur", "fs_blur");
 
         let ssao_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1358,6 +1462,16 @@ impl PostProcessPass {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let resolve_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1406,6 +1520,9 @@ impl PostProcessPass {
         let bright_params = make_uniform("postprocess bloom bright params", BLOOM_PARAMS_BYTES);
         let blur_h_params = make_uniform("postprocess bloom blur h params", BLOOM_PARAMS_BYTES);
         let blur_v_params = make_uniform("postprocess bloom blur v params", BLOOM_PARAMS_BYTES);
+        let dof_down_params = make_uniform("postprocess dof downsample params", BLOOM_PARAMS_BYTES);
+        let dof_blur_h_params = make_uniform("postprocess dof blur h params", BLOOM_PARAMS_BYTES);
+        let dof_blur_v_params = make_uniform("postprocess dof blur v params", BLOOM_PARAMS_BYTES);
         let ssao_params = make_uniform("postprocess ssao params", SSAO_PARAMS_BYTES);
         let resolve_params = make_uniform("postprocess resolve params", RESOLVE_PARAMS_BYTES);
 
@@ -1419,14 +1536,19 @@ impl PostProcessPass {
             ssao_layout,
             resolve_layout,
             bright_pipeline,
+            dof_downsample_pipeline,
             blur_pipeline,
             ssao_pipeline,
             resolve_pipeline,
             bright_params,
             blur_h_params,
             blur_v_params,
+            dof_down_params,
+            dof_blur_h_params,
+            dof_blur_v_params,
             ssao_params,
             resolve_params,
+            last_dof_pass_count: 0,
             targets: None,
         })
     }
@@ -1452,9 +1574,14 @@ impl PostProcessPass {
     }
 
     /// Updates the Inventory / Compare / Inspect backdrop configuration (`InventoryBackdropParams::disabled()`
-    /// incurs zero cost in `fs_resolve` while the inventory is closed).
+    /// incurs zero cost in `fs_resolve` and executes zero DOF passes while the inventory is closed).
     pub fn set_inventory_backdrop(&mut self, backdrop: InventoryBackdropParams) {
         self.config.inventory_backdrop = backdrop.sanitized();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_dof_pass_count(&self) -> u32 {
+        self.last_dof_pass_count
     }
 
     /// Whether a decoded 256x16 colour-grading LUT texture is currently active.
@@ -1569,6 +1696,9 @@ impl PostProcessPass {
             0.0
         };
         let run_ssao = self.config.hdr_enabled && ssao_strength > 1e-4;
+        let bd = self.config.inventory_backdrop.sanitized();
+        let run_dof = bd.enabled && bd.blur_strength > 1e-4;
+        self.last_dof_pass_count = 0;
         let ink_params = InkParams::from_view_proj(
             size.0,
             size.1,
@@ -1707,7 +1837,97 @@ impl PostProcessPass {
             }
         }
 
-        // Pass 4: Final fullscreen resolve (Bilateral SSAO upsample + Bloom + Filmic Tonemap + Grading/LUT + BL2 Ink -> target)
+        // Quarter-res world DOF blur (strictly gated on active inventory backdrop + blur_strength > 1e-4;
+        // zero passes and 0.00 ms GPU overhead while inventory is closed).
+        if run_dof {
+            let dof_down_bytes = pack_bloom_params(size, 0.1, 0.01, [0.0, 0.0], 1.0, 64.0);
+            let dof_blur_h_bytes = pack_bloom_params(
+                (bw, bh),
+                0.1,
+                0.01,
+                [DOF_BLUR_STEP_SCALE / bw.max(1) as f32, 0.0],
+                1.0,
+                64.0,
+            );
+            let dof_blur_v_bytes = pack_bloom_params(
+                (bw, bh),
+                0.1,
+                0.01,
+                [0.0, DOF_BLUR_STEP_SCALE / bh.max(1) as f32],
+                1.0,
+                64.0,
+            );
+            queue.write_buffer(&self.dof_down_params, 0, &dof_down_bytes);
+            queue.write_buffer(&self.dof_blur_h_params, 0, &dof_blur_h_bytes);
+            queue.write_buffer(&self.dof_blur_v_params, 0, &dof_blur_v_bytes);
+
+            // DOF Pass 1: 4x bilinear box downsample with zero bright-pass threshold (scene_color -> dof_a)
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("postprocess dof downsample"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &t.dof_a,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.dof_downsample_pipeline);
+                pass.set_bind_group(0, &t.dof_down_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+
+            // DOF Pass 2: Separable Gaussian blur horizontal at ~1.6x step (dof_a -> dof_b)
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("postprocess dof blur h"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &t.dof_b,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.blur_pipeline);
+                pass.set_bind_group(0, &t.dof_blur_h_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+
+            // DOF Pass 3: Separable Gaussian blur vertical at ~1.6x step (dof_b -> dof_a)
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("postprocess dof blur v"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &t.dof_a,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.blur_pipeline);
+                pass.set_bind_group(0, &t.dof_blur_v_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+
+            self.last_dof_pass_count = 3;
+        }
+
+        // Pass 4: Final fullscreen resolve (Bilateral SSAO upsample + Bloom + DOF + Filmic Tonemap + Grading/LUT + BL2 Ink -> target)
         let resolve_bytes = pack_resolve_params_with_ink(ink_params, &self.config, self.has_lut);
         queue.write_buffer(&self.resolve_params, 0, &resolve_bytes);
         {
@@ -1764,6 +1984,8 @@ impl PostProcessPass {
             let scene_color = make_hdr("postprocess hdr scene color", width, height);
             let bloom_a = make_hdr("postprocess bloom a", bloom_width, bloom_height);
             let bloom_b = make_hdr("postprocess bloom b", bloom_width, bloom_height);
+            let dof_a = make_hdr("postprocess dof a", bloom_width, bloom_height);
+            let dof_b = make_hdr("postprocess dof b", bloom_width, bloom_height);
 
             let ssao_tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("postprocess ssao half"),
@@ -1827,6 +2049,12 @@ impl PostProcessPass {
                 make_bloom_group("postprocess blur h group", &bloom_a, &self.blur_h_params);
             let blur_v_group =
                 make_bloom_group("postprocess blur v group", &bloom_b, &self.blur_v_params);
+            let dof_down_group =
+                make_bloom_group("postprocess dof down group", &scene_color, &self.dof_down_params);
+            let dof_blur_h_group =
+                make_bloom_group("postprocess dof blur h group", &dof_a, &self.dof_blur_h_params);
+            let dof_blur_v_group =
+                make_bloom_group("postprocess dof blur v group", &dof_b, &self.dof_blur_v_params);
 
             let ssao_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("postprocess ssao group"),
@@ -1875,6 +2103,10 @@ impl PostProcessPass {
                         binding: 6,
                         resource: wgpu::BindingResource::TextureView(&ssao_view),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(&dof_a),
+                    },
                 ],
             });
 
@@ -1889,10 +2121,15 @@ impl PostProcessPass {
                 scene_depth,
                 bloom_a,
                 bloom_b,
+                dof_a,
+                dof_b,
                 ssao_view,
                 bright_group,
                 blur_h_group,
                 blur_v_group,
+                dof_down_group,
+                dof_blur_h_group,
+                dof_blur_v_group,
                 ssao_group,
                 resolve_group,
             });
@@ -1961,6 +2198,7 @@ mod backdrop_tests {
         assert!(!bd.enabled);
         assert!(!bd.glass_enabled);
         assert!(!bd.inspect_mode);
+        assert_eq!(bd.blur_strength, 0.0);
 
         let cfg = PostProcessConfig::default();
         assert_eq!(cfg.inventory_backdrop, InventoryBackdropParams::disabled());
@@ -1972,10 +2210,11 @@ mod backdrop_tests {
         assert_eq!(read_word(&bytes, 33), 0.0);
         assert_eq!(read_word(&bytes, 34), 0.0);
         assert_eq!(read_word(&bytes, 35), 0.0);
-        // Row 9: backdrop_grade = (1.0, 0.0, 0.0, 0.0) -> neutral identity.
+        // Row 9: backdrop_grade = (1.0, 0.0, 0.0, 0.0) -> neutral identity + zero DOF blur.
         assert_eq!(read_word(&bytes, 36), 1.0);
         assert_eq!(read_word(&bytes, 37), 0.0);
         assert_eq!(read_word(&bytes, 38), 0.0);
+        assert_eq!(read_word(&bytes, 39), 0.0);
     }
 
     #[test]
@@ -1984,12 +2223,14 @@ mod backdrop_tests {
         cfg.inventory_backdrop = InventoryBackdropParams::inventory();
         let inv_bytes = pack_resolve_params((1280, 720), 10.0, &cfg, false);
         assert_eq!(read_word(&inv_bytes, 32), 1.0); // enabled
-        assert_eq!(read_word(&inv_bytes, 33), 1.0); // glass_enabled
+        assert_eq!(read_word(&inv_bytes, 33), 1.0); // glass_alpha
         assert_eq!(read_word(&inv_bytes, 34), 0.0); // inspect_mode
         assert!((read_word(&inv_bytes, 35) - 1.0).abs() < 1e-6); // glass_opacity
         assert!((0.55..=0.65).contains(&read_word(&inv_bytes, 36))); // world_gain
         assert!((read_word(&inv_bytes, 37) - DEFAULT_INVENTORY_DESATURATION).abs() < 1e-6);
         assert!((read_word(&inv_bytes, 38) - DEFAULT_INVENTORY_VIGNETTE).abs() < 1e-6);
+        assert!((read_word(&inv_bytes, 39) - DEFAULT_INVENTORY_BLUR).abs() < 1e-6);
+        assert!((0.85..=1.0).contains(&read_word(&inv_bytes, 39)));
 
         // Inspect mode suppresses glass sheet even if glass_enabled was left true, and darkens further.
         let mut noisy = InventoryBackdropParams::inspect();
@@ -1997,6 +2238,7 @@ mod backdrop_tests {
         noisy.world_gain = f32::NAN;
         noisy.desaturation = 5.0;
         noisy.vignette_strength = f32::INFINITY;
+        noisy.blur_strength = f32::NAN;
         cfg.inventory_backdrop = noisy;
         let insp_bytes = pack_resolve_params((1280, 720), 10.0, &cfg, false);
         assert_eq!(read_word(&insp_bytes, 32), 1.0); // enabled
@@ -2006,16 +2248,77 @@ mod backdrop_tests {
         assert!((read_word(&insp_bytes, 36) - DEFAULT_INSPECT_WORLD_GAIN).abs() < 1e-6);
         assert_eq!(read_word(&insp_bytes, 37), 1.0);
         assert!((read_word(&insp_bytes, 38) - DEFAULT_INSPECT_VIGNETTE).abs() < 1e-6);
+        assert!((read_word(&insp_bytes, 39) - DEFAULT_INSPECT_BLUR).abs() < 1e-6);
+    }
+
+    #[test]
+    fn inventory_backdrop_with_transition_lerps_smoothly_and_packs_glass_alpha() {
+        let inv = InventoryBackdropParams::inventory();
+        assert_eq!(inv.with_transition(0.0), InventoryBackdropParams::disabled());
+        assert_eq!(inv.with_transition(-0.5), InventoryBackdropParams::disabled());
+        assert_eq!(inv.with_transition(0.0005), InventoryBackdropParams::disabled());
+        assert_eq!(inv.with_transition(f32::NAN), InventoryBackdropParams::disabled());
+        assert_eq!(inv.with_transition(1.0), inv);
+        assert_eq!(inv.with_transition(0.9995), inv);
+        assert_eq!(inv.with_transition(2.5), inv);
+        assert_eq!(
+            InventoryBackdropParams::disabled().with_transition(0.5),
+            InventoryBackdropParams::disabled()
+        );
+
+        let mid = inv.with_transition(0.5);
+        assert!(mid.enabled);
+        assert!(mid.glass_enabled);
+        assert!(!mid.inspect_mode);
+        assert!((mid.world_gain - (1.0 + (inv.world_gain - 1.0) * 0.5)).abs() < 1e-6);
+        assert!((mid.desaturation - inv.desaturation * 0.5).abs() < 1e-6);
+        assert!((mid.vignette_strength - inv.vignette_strength * 0.5).abs() < 1e-6);
+        assert!((mid.blur_strength - inv.blur_strength * 0.5).abs() < 1e-6);
+        assert!((mid.glass_opacity - 0.5).abs() < 1e-6);
+
+        // Verify continuous glass_alpha in backdrop_flags.y and blur_strength in backdrop_grade.w.
+        let mut cfg = PostProcessConfig::default();
+        cfg.inventory_backdrop = mid;
+        let bytes = pack_resolve_params((1280, 720), 10.0, &cfg, false);
+        assert_eq!(bytes.len(), RESOLVE_PARAMS_BYTES as usize);
+        assert_eq!(read_word(&bytes, 32), 1.0); // enabled
+        assert!((read_word(&bytes, 33) - 0.5).abs() < 1e-6); // continuous glass_alpha
+        assert_eq!(read_word(&bytes, 34), 0.0); // inspect_mode
+        assert!((read_word(&bytes, 35) - 0.5).abs() < 1e-6); // glass_opacity
+        assert!((read_word(&bytes, 36) - mid.world_gain).abs() < 1e-6);
+        assert!((read_word(&bytes, 37) - mid.desaturation).abs() < 1e-6);
+        assert!((read_word(&bytes, 38) - mid.vignette_strength).abs() < 1e-6);
+        assert!((read_word(&bytes, 39) - mid.blur_strength).abs() < 1e-6);
+
+        // Inspect transition ramps gain/desat/vignette/blur while keeping glass off.
+        let insp = InventoryBackdropParams::inspect();
+        assert_eq!(insp.with_transition(0.0), InventoryBackdropParams::disabled());
+        assert_eq!(insp.with_transition(1.0), insp);
+        let insp_mid = insp.with_transition(0.5);
+        assert!(insp_mid.enabled);
+        assert!(!insp_mid.glass_enabled);
+        assert!(insp_mid.inspect_mode);
+        assert_eq!(insp_mid.glass_opacity, 0.0);
+        assert!((insp_mid.world_gain - (1.0 + (insp.world_gain - 1.0) * 0.5)).abs() < 1e-6);
+        assert!((insp_mid.blur_strength - insp.blur_strength * 0.5).abs() < 1e-6);
+        cfg.inventory_backdrop = insp_mid;
+        let insp_mid_bytes = pack_resolve_params((1280, 720), 10.0, &cfg, false);
+        assert_eq!(read_word(&insp_mid_bytes, 33), 0.0);
+        assert!((read_word(&insp_mid_bytes, 39) - insp.blur_strength * 0.5).abs() < 1e-6);
     }
 
     #[test]
     fn resolve_shader_wgsl_includes_inventory_backdrop_and_glass_helpers() {
         let wgsl = resolve_shader_wgsl();
+        assert!(BLOOM_SHADER.contains("fn fs_copy_downsample("));
+        assert!(wgsl.contains("@group(0) @binding(7) var dof_tex: texture_2d<f32>;"));
         assert!(wgsl.contains("backdrop_flags: vec4<f32>"));
         assert!(wgsl.contains("backdrop_grade: vec4<f32>"));
         assert!(wgsl.contains("fn cubic_bezier_solve_t("));
         assert!(wgsl.contains("fn apply_inventory_backdrop("));
         assert!(wgsl.contains("if (pp.backdrop_flags.x > 0.5)"));
+        assert!(wgsl.contains("1.0 - dof_blur * 0.85"));
+        assert!(wgsl.contains("right_feather"));
     }
 
     #[test]
@@ -2058,7 +2361,8 @@ mod backdrop_tests {
         pass.set_inventory_backdrop(InventoryBackdropParams::disabled());
         assert_eq!(pass.inventory_backdrop(), InventoryBackdropParams::disabled());
 
-        // Render a solid mid-gray HDR clear and verify disabled vs inventory vs inspect execute cleanly.
+        // Render a solid mid-gray HDR clear and verify disabled vs inventory vs inspect execute cleanly,
+        // and strictly assert 0 DOF passes when disabled vs 3 DOF passes when blur is active.
         let (w, h) = (64u32, 64u32);
         let out_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("backdrop test out"),
@@ -2077,10 +2381,16 @@ mod backdrop_tests {
         let out_view = out_tex.create_view(&Default::default());
         let vp = Mat4::IDENTITY;
 
-        for mode in [
-            InventoryBackdropParams::disabled(),
-            InventoryBackdropParams::inventory(),
-            InventoryBackdropParams::inspect(),
+        let mut no_blur_inv = InventoryBackdropParams::inventory();
+        no_blur_inv.blur_strength = 0.0;
+
+        for (mode, expected_dof_passes) in [
+            (InventoryBackdropParams::disabled(), 0u32),
+            (InventoryBackdropParams::inventory(), 3u32),
+            (InventoryBackdropParams::inventory().with_transition(0.5), 3u32),
+            (InventoryBackdropParams::inspect(), 3u32),
+            (no_blur_inv, 0u32),
+            (InventoryBackdropParams::disabled(), 0u32),
         ] {
             let (hdr_color, hdr_depth) = pass.begin_scene(&device, w, h);
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2115,10 +2425,353 @@ mod backdrop_tests {
                 });
             }
             pass.encode_resolve_with_backdrop(&device, &queue, &mut enc, &out_view, (w, h), &vp, 10.0, mode);
+            assert_eq!(
+                pass.last_dof_pass_count(),
+                expected_dof_passes,
+                "unexpected DOF pass count for backdrop {mode:?}"
+            );
             queue.submit([enc.finish()]);
         }
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let errs = errors.lock().unwrap();
         assert!(errs.is_empty(), "unexpected wgpu errors: {errs:?}");
+    }
+
+    fn readback_rgba8(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        w: u32,
+        h: u32,
+    ) -> Vec<u8> {
+        let unpadded = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = unpadded.div_ceil(align) * align;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dof test readback"),
+            size: (padded * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("dof test copy"),
+        });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            let src_off = y * padded as usize;
+            let dst_off = y * unpadded as usize;
+            out[dst_off..dst_off + unpadded as usize]
+                .copy_from_slice(&data[src_off..src_off + unpadded as usize]);
+        }
+        drop(data);
+        buf.unmap();
+        out
+    }
+
+    fn interior_edge_energy(rgba: &[u8], w: usize, h: usize) -> f64 {
+        let luma = |x: usize, y: usize| -> f64 {
+            let o = (y * w + x) * 4;
+            0.2126 * rgba[o] as f64 + 0.7152 * rgba[o + 1] as f64 + 0.0722 * rgba[o + 2] as f64
+        };
+        let x0 = w / 6;
+        let x1 = (w * 5) / 6;
+        let y0 = h / 4;
+        let y1 = (h * 3) / 4;
+        let mut sum = 0.0;
+        let mut count = 0u64;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let c = luma(x, y);
+                let dx = (luma(x + 1, y) - c).abs();
+                let dy = (luma(x, y + 1) - c).abs();
+                sum += dx + dy;
+                count += 1;
+            }
+        }
+        sum / count.max(1) as f64
+    }
+
+    #[test]
+    fn postprocess_dof_blurs_high_contrast_checkerboard_and_writes_visual_proof() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&errors);
+        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        // Synthetic high-contrast checkerboard HDR + depth-step generator targeting SCENE_HDR_FORMAT + DEPTH_FORMAT.
+        const CHECKER_WGSL: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    var out: VsOut;
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5);
+    return out;
+}
+struct FsOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+@fragment
+fn fs_main(in: VsOut) -> FsOut {
+    var out: FsOut;
+    // Crisp 8x8 px high-contrast warm/dark checkerboard over a blue-sky upper band so both
+    // world DOF blur and depth-edge BL2 comic ink attenuation are clearly visible.
+    let cell = vec2<i32>(floor(in.pos.xy / 8.0));
+    let odd = ((cell.x + cell.y) & 1) != 0;
+    if (in.uv.y < 0.18) {
+        out.color = vec4<f32>(0.25, 0.52, 0.95, 1.0);
+        out.depth = 0.0; // sky
+        return out;
+    }
+    let hi = vec3<f32>(0.95, 0.78, 0.52);
+    let lo = vec3<f32>(0.04, 0.05, 0.07);
+    // Add a foreground pillar silhouette on the left-center to exercise BL2 comic ink outlines.
+    let in_pillar = in.uv.x > 0.28 && in.uv.x < 0.40 && in.uv.y > 0.24 && in.uv.y < 0.82;
+    let base = select(lo, hi, odd);
+    out.color = vec4<f32>(select(base, mix(base, vec3<f32>(0.85, 0.42, 0.18), 0.45), in_pillar), 1.0);
+    out.depth = select(0.02, 0.14, in_pillar);
+    return out;
+}
+"#;
+        let checker_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("dof test checkerboard shader"),
+            source: wgpu::ShaderSource::Wgsl(CHECKER_WGSL.into()),
+        });
+        let checker_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("dof test checkerboard layout"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let checker_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("dof test checkerboard pipeline"),
+            layout: Some(&checker_layout),
+            vertex: wgpu::VertexState {
+                module: &checker_mod,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &checker_mod,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let (w, h) = (640u32, 360u32);
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dof test out"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&Default::default());
+
+        let mut pass =
+            PostProcessPass::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        let mut settings = PostProcessSettings::default();
+        settings.enable_bloom = false;
+        *pass.config_mut() = PostProcessConfig::hdr(settings);
+        pass.config_mut().ssao_strength = 0.0;
+        pass.config_mut().ink_strength = DEFAULT_WORLD_INK_STRENGTH;
+
+        let vp = crate::frame::perspective_reverse_z_infinite(60.0, w as f32 / h as f32, 10.0)
+            .unwrap();
+
+        let render_mode = |pass: &mut PostProcessPass, mode: InventoryBackdropParams| -> (Vec<u8>, u32) {
+            let (hdr_color, hdr_depth) = pass.begin_scene(&device, w, h);
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("dof checkerboard test"),
+            });
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("render hdr checkerboard"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_color,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &hdr_depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                rp.set_pipeline(&checker_pipeline);
+                rp.draw(0..3, 0..1);
+            }
+            pass.encode_resolve_with_backdrop(&device, &queue, &mut enc, &out_view, (w, h), &vp, 10.0, mode);
+            let dof_passes = pass.last_dof_pass_count();
+            queue.submit([enc.finish()]);
+            let rgba = readback_rgba8(&device, &queue, &out_tex, w, h);
+            (rgba, dof_passes)
+        };
+
+        let (rgba_disabled, disabled_passes) =
+            render_mode(&mut pass, InventoryBackdropParams::disabled());
+        assert_eq!(disabled_passes, 0, "disabled inventory must execute 0 DOF passes");
+
+        // Pure-blur isolation: no dimming/desat/vignette/glass so edge energy reduction proves GPU DOF blur.
+        let mut pure_blur = InventoryBackdropParams::inventory();
+        pure_blur.glass_enabled = false;
+        pure_blur.glass_opacity = 0.0;
+        pure_blur.world_gain = 1.0;
+        pure_blur.desaturation = 0.0;
+        pure_blur.vignette_strength = 0.0;
+        let (rgba_pure_blur, pure_blur_passes) = render_mode(&mut pass, pure_blur);
+        assert_eq!(pure_blur_passes, 3, "active DOF blur must execute 3 quarter-res passes");
+
+        let (rgba_inventory, inv_passes) =
+            render_mode(&mut pass, InventoryBackdropParams::inventory());
+        assert_eq!(inv_passes, 3, "inventory() must execute 3 quarter-res DOF passes");
+
+        let sharp_edges = interior_edge_energy(&rgba_disabled, w as usize, h as usize);
+        let pure_blur_edges = interior_edge_energy(&rgba_pure_blur, w as usize, h as usize);
+        let inv_edges = interior_edge_energy(&rgba_inventory, w as usize, h as usize);
+
+        assert!(
+            sharp_edges > 25.0,
+            "sharp checkerboard baseline must have high edge contrast, got {sharp_edges:?}"
+        );
+        assert!(
+            pure_blur_edges < sharp_edges * 0.40,
+            "quarter-res DOF blur alone must reduce checkerboard edge contrast by >60%: sharp={sharp_edges:?}, pure_blur={pure_blur_edges:?}"
+        );
+        assert!(
+            inv_edges < sharp_edges * 0.30,
+            "InventoryBackdropParams::inventory() must strongly blur checkerboard edges: sharp={sharp_edges:?}, inv={inv_edges:?}"
+        );
+
+        let errs = errors.lock().unwrap();
+        assert!(errs.is_empty(), "unexpected wgpu errors: {errs:?}");
+
+        // Compose side-by-side 1280x360 visual proof PNG (left = disabled sharp, right = inventory DOF + soft ECHO glass).
+        let out_w = w * 2;
+        let out_h = h;
+        let mut combined = vec![0u8; (out_w * out_h * 4) as usize];
+        for y in 0..h as usize {
+            let row_bytes = (w as usize) * 4;
+            let src_off = y * row_bytes;
+            let dst_left = (y * out_w as usize) * 4;
+            let dst_right = dst_left + row_bytes;
+            combined[dst_left..dst_left + row_bytes]
+                .copy_from_slice(&rgba_disabled[src_off..src_off + row_bytes]);
+            combined[dst_right..dst_right + row_bytes]
+                .copy_from_slice(&rgba_inventory[src_off..src_off + row_bytes]);
+            // Crisp 2 px cyan divider between disabled (left) and inventory (right).
+            for dx in [w as usize - 1, w as usize] {
+                let d = (y * out_w as usize + dx) * 4;
+                combined[d] = 90;
+                combined[d + 1] = 210;
+                combined[d + 2] = 240;
+                combined[d + 3] = 255;
+            }
+        }
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap();
+        let out_dir = repo_root.join("local");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let out_path = out_dir.join("t1_dof_proof.png");
+        let png_bytes = ow_assets::png::encode(out_w, out_h, &combined).unwrap();
+        std::fs::write(&out_path, png_bytes).unwrap();
     }
 }
