@@ -79,6 +79,9 @@ pub const DEFAULT_SKINNED_RIM_STRENGTH: f32 = 0.22;
 pub const DEFAULT_WEAPON_SPECULAR_INTENSITY: f32 = 0.48;
 /// Default sky-tinted Borderlands 2 comic silhouette rim strength for first-person weapons (`UNVERIFIED`).
 pub const DEFAULT_WEAPON_RIM_STRENGTH: f32 = 0.24;
+/// Maximum anisotropic filtering ratio for skinned mesh texture samplers (`UNVERIFIED` host choice;
+/// WebGPU/wgpu clamps this internally to the adapter's supported limit and requires `Linear` mag/min/mipmap filters).
+pub const SKINNED_SAMPLER_ANISOTROPY_CLAMP: u16 = 16;
 
 const SHADER: &str = r#"
 struct Params {
@@ -1267,20 +1270,25 @@ fn wgpu_address_mode(mode: TexAddressMode) -> wgpu::AddressMode {
     }
 }
 
+fn address_sampler_descriptor(u: TexAddressMode, v: TexAddressMode) -> wgpu::SamplerDescriptor<'static> {
+    wgpu::SamplerDescriptor {
+        label: Some("skin sampler"),
+        address_mode_u: wgpu_address_mode(u),
+        address_mode_v: wgpu_address_mode(v),
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        anisotropy_clamp: SKINNED_SAMPLER_ANISOTROPY_CLAMP,
+        ..Default::default()
+    }
+}
+
 fn create_address_samplers(device: &wgpu::Device) -> [[wgpu::Sampler; 3]; 3] {
     let modes = [TexAddressMode::Wrap, TexAddressMode::Clamp, TexAddressMode::Mirror];
     std::array::from_fn(|u| {
         std::array::from_fn(|v| {
-            device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("skin sampler"),
-                address_mode_u: wgpu_address_mode(modes[u]),
-                address_mode_v: wgpu_address_mode(modes[v]),
-                address_mode_w: wgpu::AddressMode::Repeat,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                mipmap_filter: wgpu::MipmapFilterMode::Linear,
-                ..Default::default()
-            })
+            device.create_sampler(&address_sampler_descriptor(modes[u], modes[v]))
         })
     })
 }
@@ -2527,3 +2535,24 @@ impl SkinnedMesh {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod sampler_tests {
+    use super::*;
+
+    #[test]
+    fn skinned_address_samplers_enable_16x_anisotropic_filtering_with_linear_mips() {
+        assert_eq!(SKINNED_SAMPLER_ANISOTROPY_CLAMP, 16);
+        assert!(SKINNED_SAMPLER_ANISOTROPY_CLAMP > 1);
+        let modes = [TexAddressMode::Wrap, TexAddressMode::Clamp, TexAddressMode::Mirror];
+        for u in modes {
+            for v in modes {
+                let desc = address_sampler_descriptor(u, v);
+                assert_eq!(desc.anisotropy_clamp, SKINNED_SAMPLER_ANISOTROPY_CLAMP);
+                assert_eq!(desc.mag_filter, wgpu::FilterMode::Linear);
+                assert_eq!(desc.min_filter, wgpu::FilterMode::Linear);
+                assert_eq!(desc.mipmap_filter, wgpu::MipmapFilterMode::Linear);
+            }
+        }
+    }
+}
