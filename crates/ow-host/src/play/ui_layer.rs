@@ -617,7 +617,8 @@ impl HudCadence {
     }
 }
 
-/// Cached GPU bind groups and tilt/fade parameters for one composited UI movie handle.
+/// Cached GPU bind groups and base tilt/fade parameters for one composited UI movie handle.
+#[derive(Clone)]
 struct CachedLayerEntry {
     handle: MovieHandle,
     texture_gen: u64,
@@ -628,15 +629,36 @@ struct CachedLayerEntry {
 }
 
 impl CachedLayerEntry {
-    fn uses_tilted_pipeline(&self) -> bool {
-        self.tilt.is_some_and(|t| t.is_active()) || self.right_fade
+    fn resolve_tilt(&self, override_tilt: Option<Menu3dTilt>) -> (Option<Menu3dTilt>, bool) {
+        let effective = override_tilt.or(self.tilt).filter(Menu3dTilt::is_active);
+        let use_tilted = effective.is_some() || self.right_fade;
+        (effective, use_tilted)
     }
 
-    fn active_bind_group(&self) -> (&wgpu::BindGroup, bool) {
-        if self.uses_tilted_pipeline() {
+    fn bind_group_for(&self, use_tilted: bool) -> (&wgpu::BindGroup, bool) {
+        if use_tilted {
             (&self.tilted_bind_group, true)
         } else {
             (&self.flat_bind_group, false)
+        }
+    }
+}
+
+/// GPU-only mouse-parallax sway and open/close transition state applied on top of `StatusMenu`'s
+/// base [`Menu3dTilt`] at composite time without invalidating [`HudCadence`] or re-rendering Ruffle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct InventoryPresentation {
+    sway_yaw_deg: f32,
+    sway_pitch_deg: f32,
+    transition_t: f32,
+}
+
+impl Default for InventoryPresentation {
+    fn default() -> Self {
+        Self {
+            sway_yaw_deg: 0.0,
+            sway_pitch_deg: 0.0,
+            transition_t: 1.0,
         }
     }
 }
@@ -689,6 +711,9 @@ pub struct WindowedUiLayer {
     bl2_inventory: Option<Bl2InventoryDriver>,
     inventory_movie: Option<MovieHandle>,
     inventory_boot_failed: bool,
+    inventory_prewarm_ticks: u32,
+    inventory_presentation: InventoryPresentation,
+    cached_inventory_layer: Option<CachedLayerEntry>,
     last_inventory_open: bool,
     inventory_hover_gen: u64,
     hud_movie: Option<MovieHandle>,
@@ -698,6 +723,7 @@ pub struct WindowedUiLayer {
     last_step_callbacks: u64,
     post_widget_init_due: bool,
     last_error: Option<String>,
+    ruffle_renders_total: u64,
     hud_cache: HudTextureCache,
 }
 
@@ -720,6 +746,9 @@ impl WindowedUiLayer {
             bl2_inventory: None,
             inventory_movie: None,
             inventory_boot_failed: false,
+            inventory_prewarm_ticks: 0,
+            inventory_presentation: InventoryPresentation::default(),
+            cached_inventory_layer: None,
             last_inventory_open: false,
             inventory_hover_gen: 0,
             hud_movie: None,
@@ -729,6 +758,7 @@ impl WindowedUiLayer {
             last_step_callbacks: 0,
             post_widget_init_due: false,
             last_error: None,
+            ruffle_renders_total: 0,
             hud_cache: HudTextureCache::default(),
         }
     }
@@ -790,6 +820,7 @@ impl WindowedUiLayer {
     ) {
         self.pending_bl2_inventory = Some(PendingBl2Inventory { descriptor, virtual_assets });
         self.inventory_boot_failed = false;
+        self.inventory_prewarm_ticks = 0;
     }
 
     /// Creates a windowed UI layer around a caller-constructed [`RuffleMoviePlayer`] (e.g. from tests or
@@ -814,6 +845,7 @@ impl WindowedUiLayer {
     pub fn player_mut(&mut self) -> Option<&mut RuffleMoviePlayer> {
         // Direct mutation (load/close/resize) may replace underlying movie textures, so drop cached views first.
         self.hud_cache.invalidate();
+        self.cached_inventory_layer = None;
         self.player.as_mut()
     }
 
@@ -903,6 +935,160 @@ impl WindowedUiLayer {
             })
     }
 
+    /// True when `StatusMenu.swf` is loaded in `player`, booted (`driver.is_booted()`), and settled
+    /// (`!driver.needs_settle_frames()`), ready for an instant `< 1 ms` Inventory open.
+    pub fn is_inventory_prewarmed(&self) -> bool {
+        self.bl2_inventory
+            .as_ref()
+            .is_some_and(|d| d.is_booted() && !d.needs_settle_frames())
+            && self
+                .inventory_movie
+                .is_some_and(|h| self.player.as_ref().is_some_and(|p| p.is_loaded(h)))
+    }
+
+    /// Updates the GPU-only Inventory presentation transform (mouse-parallax sway + open/close
+    /// transition progress `transition_t` in `0.0..=1.0`, default `(0.0, 0.0, 1.0)`).
+    ///
+    /// Applied on BOTH the `ReuseCache` fast path and the `Render` path via
+    /// [`Menu3dTilt::with_sway_and_transition`] without invalidating [`HudCadence`] or triggering
+    /// any Ruffle advance/re-render (0.0 ms Ruffle cost).
+    pub fn set_inventory_presentation(
+        &mut self,
+        sway_yaw_deg: f32,
+        sway_pitch_deg: f32,
+        transition_t: f32,
+    ) {
+        self.inventory_presentation = InventoryPresentation {
+            sway_yaw_deg: if sway_yaw_deg.is_finite() { sway_yaw_deg } else { 0.0 },
+            sway_pitch_deg: if sway_pitch_deg.is_finite() { sway_pitch_deg } else { 0.0 },
+            transition_t: if transition_t.is_finite() {
+                transition_t.clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+        };
+    }
+
+    fn compose_inventory_tilt(&self, base_tilt: Menu3dTilt) -> Menu3dTilt {
+        base_tilt.with_sway_and_transition(
+            self.inventory_presentation.sway_yaw_deg,
+            self.inventory_presentation.sway_pitch_deg,
+            self.inventory_presentation.transition_t,
+        )
+    }
+
+    /// Returns the final composed [`Menu3dTilt`] (base `StatusMenu` movie tilt + mouse sway +
+    /// open/close transition tween) when `Bl2InventoryDriver` is booted, so `PlayDrawer` can pass
+    /// the exact same tilt to `InventoryThumbCompositor`.
+    pub fn active_inventory_tilt(&self) -> Option<Menu3dTilt> {
+        let driver = self.bl2_inventory.as_ref().filter(|d| d.is_booted())?;
+        Some(self.compose_inventory_tilt(driver.menu_tilt()))
+    }
+
+    /// Cumulative number of Ruffle `render_to_texture_with_generation` rasterizations executed by
+    /// this layer (diagnostics / cache-hit verification).
+    pub fn ruffle_renders_total(&self) -> u64 {
+        self.ruffle_renders_total
+    }
+
+    /// Incrementally loads and boots `StatusMenu.swf` across idle gameplay frames without blocking:
+    /// - First call (when `inventory_movie` is `None`): rewrites the SWF stage rect to `1280x720`,
+    ///   calls `player.load_with_virtual_assets`, and creates `Bl2InventoryDriver::new` with zero
+    ///   blocking boot ticks, returning `false`.
+    /// - Subsequent calls: advances `inventory_movie` by at most `max_ticks.max(1)` frames calling
+    ///   `driver.try_boot` until booted and settled, while keeping `inventory_movie` excluded from
+    ///   gameplay `active_handles` (0.0 ms closed gameplay overhead once warmed).
+    /// - Returns `true` once loaded, booted, and settled (`self.is_inventory_prewarmed()`).
+    pub fn prewarm_inventory_step(&mut self, viewport_size: (u32, u32), max_ticks: usize) -> bool {
+        if self.is_inventory_prewarmed() {
+            return true;
+        }
+        if self.inventory_boot_failed || self.player.is_none() {
+            return false;
+        }
+        let target_size = if viewport_size.0 > 0 && viewport_size.1 > 0 {
+            viewport_size
+        } else {
+            self.last_size
+        };
+        if self.inventory_movie.is_none() {
+            let _ = self.load_inventory_movie_only(target_size);
+            return false;
+        }
+        let (Some(player), Some(driver)) = (self.player.as_mut(), self.bl2_inventory.as_mut()) else {
+            return false;
+        };
+        let handle = driver.movie();
+        if !player.is_loaded(handle) {
+            return false;
+        }
+        if target_size.0 > 0 && target_size.1 > 0 {
+            let _ = player.resize(handle, target_size.0, target_size.1);
+        }
+        if driver.is_booted() {
+            return !driver.needs_settle_frames();
+        }
+        let ticks = max_ticks.max(1);
+        for _ in 0..ticks {
+            if self.inventory_prewarm_ticks >= INVENTORY_PREWARM_FRAMES {
+                break;
+            }
+            if let Err(e) = player.advance(handle, 1.0 / 30.0) {
+                self.last_error = Some(format!("prewarming native BL2 StatusMenu: {e}"));
+                break;
+            }
+            self.inventory_prewarm_ticks = self.inventory_prewarm_ticks.saturating_add(1);
+            match driver.try_boot(player) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(e) => {
+                    self.last_error = Some(format!("booting native BL2 StatusMenu: {e}"));
+                    break;
+                }
+            }
+        }
+        driver.is_booted() && !driver.needs_settle_frames()
+    }
+
+    /// Composites the cached `StatusMenu` GPU texture during a close fade-out (`transition_t`
+    /// sweeping from `1.0` toward `0.0` over ~140 ms) at 0.0 ms Ruffle cost so player control and
+    /// gameplay HUD rendering resume immediately.
+    ///
+    /// Returns `true` when a fade frame was encoded, or `false` if `transition_t <= 0.0`,
+    /// dimensions are zero, or no cached `StatusMenu` texture is available.
+    pub fn encode_inventory_closing_fade(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        transition_t: f32,
+    ) -> bool {
+        if width == 0 || height == 0 || !transition_t.is_finite() || transition_t <= 0.0 {
+            return false;
+        }
+        let (Some(compositor), Some(queue), Some(entry)) = (
+            self.compositor.as_mut(),
+            self.queue.as_ref(),
+            self.cached_inventory_layer.as_ref(),
+        ) else {
+            return false;
+        };
+        let t = transition_t.clamp(0.0, 1.0);
+        let base_tilt = entry.tilt.unwrap_or_else(Menu3dTilt::identity);
+        let composed = base_tilt.with_sway_and_transition(
+            self.inventory_presentation.sway_yaw_deg,
+            self.inventory_presentation.sway_pitch_deg,
+            t,
+        );
+        if composed.alpha <= 1.0e-4 {
+            return false;
+        }
+        let _ = compositor.update_tilt_uniform(queue, composed, entry.right_fade);
+        compositor.encode_cached_layers(encoder, target_view, &[(&entry.tilted_bind_group, true)]);
+        true
+    }
+
     /// True when any gameplay HUD / non-inventory UI movie is loaded or queued (ignoring a dormant
     /// or loaded `StatusMenu` inventory movie so fallback HUD status bars are never suppressed when
     /// `UI_HUD` is absent).
@@ -943,6 +1129,7 @@ impl WindowedUiLayer {
         initial_size: (u32, u32),
     ) -> Result<(), String> {
         self.hud_cache.reset();
+        self.cached_inventory_layer = None;
         self.compositor = Some(UiCompositor::new(device, format));
         self.queue = Some(queue.clone());
         let size = (initial_size.0.max(1), initial_size.1.max(1));
@@ -1043,18 +1230,21 @@ impl WindowedUiLayer {
         self.encode_with_bl2_ui(device, encoder, target, size, dt, hud, bl2_state, None)
     }
 
-    /// Lazily loads and boots `pending_bl2_inventory` on the first open frame (never called while
-    /// Inventory is closed, so normal gameplay pays zero memory/CPU/GPU overhead).
-    fn ensure_inventory_loaded(
-        &mut self,
-        view: &InventoryOverlayView,
-        size: (u32, u32),
-    ) {
-        if self.bl2_inventory.is_some() || self.inventory_boot_failed {
-            return;
+    /// Loads `pending_bl2_inventory` into `self.player` (rewriting its stage rect to `1280x720`)
+    /// and initializes [`Bl2InventoryDriver`] without stepping any boot ticks. Shared by both
+    /// incremental [`Self::prewarm_inventory_step`] and on-open [`Self::ensure_inventory_loaded`]
+    /// so `StatusMenu.swf` is never loaded twice.
+    fn load_inventory_movie_only(&mut self, size: (u32, u32)) -> bool {
+        if self.inventory_movie.is_some() && self.bl2_inventory.is_some() {
+            return true;
         }
-        let (Some(player), Some(mut pending)) = (self.player.as_mut(), self.pending_bl2_inventory.take()) else {
-            return;
+        if self.inventory_boot_failed {
+            return false;
+        }
+        let (Some(player), Some(mut pending)) =
+            (self.player.as_mut(), self.pending_bl2_inventory.take())
+        else {
+            return false;
         };
         // Rewrite BL2's `990x665` StatusMenu SWF header stage RECT to native `1280x720`
         // (`0..25600, 0..14400` twips, matching `tools/hud_harness_swf.py:157-169`) so `_root`
@@ -1072,18 +1262,10 @@ impl WindowedUiLayer {
                 if size.0 > 0 && size.1 > 0 {
                     let _ = player.resize(handle, size.0, size.1);
                 }
-                let mut driver = Bl2InventoryDriver::new(handle);
-                for _ in 0..INVENTORY_PREWARM_FRAMES {
-                    if driver.tick(player, view, 1.0 / 30.0).is_err() {
-                        break;
-                    }
-                    if driver.is_booted() && !driver.needs_settle_frames() {
-                        break;
-                    }
-                }
                 self.inventory_movie = Some(handle);
-                self.bl2_inventory = Some(driver);
-                self.hud_cache.invalidate();
+                self.bl2_inventory = Some(Bl2InventoryDriver::new(handle));
+                self.inventory_prewarm_ticks = 0;
+                true
             }
             Err(e) => {
                 self.inventory_boot_failed = true;
@@ -1091,7 +1273,47 @@ impl WindowedUiLayer {
                     "loading native BL2 StatusMenu {}: {e}",
                     pending.descriptor.path
                 ));
+                false
             }
+        }
+    }
+
+    /// Ensures `pending_bl2_inventory` is loaded and booted on open. If incremental
+    /// [`Self::prewarm_inventory_step`] already loaded or partially booted the movie, reuses the
+    /// existing handle with zero duplicate load and runs ONLY the remaining ticks needed.
+    fn ensure_inventory_loaded(
+        &mut self,
+        view: &InventoryOverlayView,
+        size: (u32, u32),
+    ) {
+        if self.inventory_boot_failed {
+            return;
+        }
+        let freshly_loaded = self.inventory_movie.is_none() && self.bl2_inventory.is_none();
+        if freshly_loaded && !self.load_inventory_movie_only(size) {
+            return;
+        }
+        let (Some(player), Some(driver)) = (self.player.as_mut(), self.bl2_inventory.as_mut()) else {
+            return;
+        };
+        let handle = driver.movie();
+        if size.0 > 0 && size.1 > 0 {
+            let _ = player.resize(handle, size.0, size.1);
+        }
+        if !driver.is_booted() {
+            let remaining = INVENTORY_PREWARM_FRAMES.saturating_sub(self.inventory_prewarm_ticks);
+            for _ in 0..remaining.max(1) {
+                if driver.tick(player, view, 1.0 / 30.0).is_err() {
+                    break;
+                }
+                self.inventory_prewarm_ticks = self.inventory_prewarm_ticks.saturating_add(1);
+                if driver.is_booted() && !driver.needs_settle_frames() {
+                    break;
+                }
+            }
+            self.hud_cache.invalidate();
+        } else if freshly_loaded {
+            self.hud_cache.invalidate();
         }
     }
 
@@ -1144,6 +1366,7 @@ impl WindowedUiLayer {
         if size_changed {
             // Release cached TextureViews BEFORE resizing Ruffle's offscreen targets.
             self.hud_cache.invalidate();
+            self.cached_inventory_layer = None;
             if let Err(e) = player.resize_all(size.0, size.1) {
                 resize_error = Some(e.to_string());
             } else {
@@ -1207,6 +1430,22 @@ impl WindowedUiLayer {
             ))
         };
 
+        let inventory_movie = self.inventory_movie;
+        let presentation = self.inventory_presentation;
+        let resolve_entry = |entry: &CachedLayerEntry| -> (Option<Menu3dTilt>, bool) {
+            let override_tilt = if Some(entry.handle) == inventory_movie {
+                let base = entry.tilt.unwrap_or_else(Menu3dTilt::identity);
+                Some(base.with_sway_and_transition(
+                    presentation.sway_yaw_deg,
+                    presentation.sway_pitch_deg,
+                    presentation.transition_t,
+                ))
+            } else {
+                None
+            };
+            entry.resolve_tilt(override_tilt)
+        };
+
         let advance_dt = match self.hud_cache.cadence.decide(
             dt,
             cadence_mode,
@@ -1215,22 +1454,17 @@ impl WindowedUiLayer {
             discrete_key,
         ) {
             HudFrameAction::ReuseCache => {
-                if let Some(q) = queue
-                    && let Some(tilted_entry) = self
-                        .hud_cache
-                        .entries
-                        .iter()
-                        .find(|e| e.uses_tilted_pipeline())
-                {
-                    let tilt = tilted_entry.tilt.unwrap_or_else(Menu3dTilt::identity);
-                    let _ = compositor.update_tilt_uniform(q, tilt, tilted_entry.right_fade);
+                let mut uniform_updated = false;
+                let mut cached_refs = Vec::with_capacity(self.hud_cache.entries.len());
+                for entry in &self.hud_cache.entries {
+                    let (effective_tilt, use_tilted) = resolve_entry(entry);
+                    if use_tilted && !uniform_updated && let Some(q) = queue {
+                        let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
+                        let _ = compositor.update_tilt_uniform(q, tilt, entry.right_fade);
+                        uniform_updated = true;
+                    }
+                    cached_refs.push(entry.bind_group_for(use_tilted));
                 }
-                let cached_refs: Vec<(&wgpu::BindGroup, bool)> = self
-                    .hud_cache
-                    .entries
-                    .iter()
-                    .map(CachedLayerEntry::active_bind_group)
-                    .collect();
                 compositor.encode_cached_layers(encoder, target, &cached_refs);
                 return Ok(self.hud_cache.last_snapshot.clone());
             }
@@ -1277,10 +1511,7 @@ impl WindowedUiLayer {
                         self.last_error.get_or_insert_with(|| e.to_string());
                     }
                     if driver.is_booted() {
-                        let tilt = driver.menu_tilt();
-                        if tilt.is_active() {
-                            layer_tilt = Some(tilt);
-                        }
+                        layer_tilt = Some(driver.menu_tilt());
                         // Normal Inventory fades out cleanly across `x = 0.73..0.77` (`inventory.html:10-13`)
                         // to reveal 3rd-person Maya on the right; Compare/Inspect disables the fade.
                         layer_right_fade = !driver.is_compare_or_inspect();
@@ -1295,6 +1526,7 @@ impl WindowedUiLayer {
             }
             match player.render_to_texture_with_generation(handle) {
                 Ok((texture, texture_gen)) => {
+                    self.ruffle_renders_total = self.ruffle_renders_total.saturating_add(1);
                     let entry = match prev_by_handle.remove(&handle) {
                         Some(mut existing) if existing.texture_gen == texture_gen => {
                             existing.tilt = layer_tilt;
@@ -1315,6 +1547,9 @@ impl WindowedUiLayer {
                             }
                         }
                     };
+                    if Some(handle) == inventory_movie {
+                        self.cached_inventory_layer = Some(entry.clone());
+                    }
                     next_entries.push(entry);
                 }
                 Err(e) => {
@@ -1327,16 +1562,17 @@ impl WindowedUiLayer {
         self.post_widget_init_due = widget_init;
 
         if !next_entries.is_empty() {
-            if let Some(q) = queue
-                && let Some(tilted_entry) = next_entries.iter().find(|e| e.uses_tilted_pipeline())
-            {
-                let tilt = tilted_entry.tilt.unwrap_or_else(Menu3dTilt::identity);
-                let _ = compositor.update_tilt_uniform(q, tilt, tilted_entry.right_fade);
+            let mut uniform_updated = false;
+            let mut layer_refs = Vec::with_capacity(next_entries.len());
+            for entry in &next_entries {
+                let (effective_tilt, use_tilted) = resolve_entry(entry);
+                if use_tilted && !uniform_updated && let Some(q) = queue {
+                    let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
+                    let _ = compositor.update_tilt_uniform(q, tilt, entry.right_fade);
+                    uniform_updated = true;
+                }
+                layer_refs.push(entry.bind_group_for(use_tilted));
             }
-            let layer_refs: Vec<(&wgpu::BindGroup, bool)> = next_entries
-                .iter()
-                .map(CachedLayerEntry::active_bind_group)
-                .collect();
             compositor.encode_cached_layers(encoder, target, &layer_refs);
         }
 
@@ -1702,6 +1938,391 @@ mod tests {
         assert_eq!(
             cadence.decide(0.002, CadenceMode::EveryFrame, true, false, None),
             HudFrameAction::Render { advance_dt: 0.002 }
+        );
+    }
+
+    /// Minimal synthetic multi-frame SWF (AGENTS.md rule 9) modeling BL2 `StatusMenu.swf`'s
+    /// `"inventory"` frame label and multi-frame child `inventory` sprite (`ready_frame` frames)
+    /// so incremental [`WindowedUiLayer::prewarm_inventory_step`] and
+    /// [`WindowedUiLayer::set_inventory_presentation`] are verified without any game SWF bytes.
+    fn build_synthetic_status_menu_swf(ready_frame: u16) -> Vec<u8> {
+        use ruffle_core::swf::{
+            self, Compression, FileAttributes, Fixed8, FrameLabel, Header, PlaceObject,
+            PlaceObjectAction, Rectangle, Sprite, SwfStr, Tag, Twips,
+        };
+
+        const OP_END: u8 = 0x00;
+        const OP_STOP: u8 = 0x07;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_INIT_OBJECT: u8 = 0x43;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_PUSH: u8 = 0x96;
+
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            let mut p = Vec::with_capacity(s.len() + 2);
+            p.push(0);
+            p.extend_from_slice(s.as_bytes());
+            p.push(0);
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&(p.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&p);
+        };
+        let push_i32 = |buf: &mut Vec<u8>, v: i32| {
+            let mut p = [0u8; 5];
+            p[0] = 7;
+            p[1..5].copy_from_slice(&v.to_le_bytes());
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&5u16.to_le_bytes());
+            buf.extend_from_slice(&p);
+        };
+        let init_child = |buf: &mut Vec<u8>, root_var: &str, parent: &[&str], name: &str| {
+            push_str(buf, root_var);
+            buf.push(OP_GET_VAR);
+            for seg in parent {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, name);
+            push_i32(buf, 0);
+            buf.push(OP_INIT_OBJECT);
+            buf.push(OP_SET_MEMBER);
+        };
+
+        let set_num = |buf: &mut Vec<u8>, root_var: &str, parent: &[&str], field: &str, val: i32| {
+            push_str(buf, root_var);
+            buf.push(OP_GET_VAR);
+            for seg in parent {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, field);
+            push_i32(buf, val);
+            buf.push(OP_SET_MEMBER);
+        };
+
+        let mut root_asm = Vec::new();
+        init_child(&mut root_asm, "_root", &[], "ring");
+        init_child(&mut root_asm, "_root", &[], "scanlines");
+        init_child(&mut root_asm, "_root", &[], "header");
+        init_child(&mut root_asm, "_root", &[], "tooltips");
+        root_asm.push(OP_STOP);
+        root_asm.push(OP_END);
+
+        let mut inv_asm = Vec::new();
+        init_child(&mut inv_asm, "this", &[], "storagePanel");
+        set_num(&mut inv_asm, "this", &["storagePanel"], "_totalframes", 1);
+        init_child(&mut inv_asm, "this", &[], "equippedPanel");
+        init_child(&mut inv_asm, "this", &["equippedPanel"], "cell1");
+        set_num(&mut inv_asm, "this", &["equippedPanel", "cell1"], "_totalframes", 1);
+        init_child(&mut inv_asm, "this", &[], "mainCard");
+        set_num(&mut inv_asm, "this", &["mainCard"], "_totalframes", 1);
+        init_child(&mut inv_asm, "this", &[], "compareCard");
+        set_num(&mut inv_asm, "this", &["compareCard"], "_totalframes", 1);
+        init_child(&mut inv_asm, "this", &[], "ammo");
+        set_num(&mut inv_asm, "this", &["ammo"], "_totalframes", 1);
+        init_child(&mut inv_asm, "this", &[], "storageCount");
+        set_num(&mut inv_asm, "this", &["storageCount"], "_totalframes", 1);
+        init_child(&mut inv_asm, "this", &[], "currencyPanel");
+        set_num(&mut inv_asm, "this", &["currencyPanel"], "_totalframes", 1);
+        inv_asm.push(OP_STOP);
+        inv_asm.push(OP_END);
+
+        let inv_frames = ready_frame.max(1);
+        let mut sprite_tags = Vec::new();
+        for frame in 1..=inv_frames {
+            if frame == inv_frames {
+                sprite_tags.push(Tag::DoAction(&inv_asm));
+            }
+            sprite_tags.push(Tag::ShowFrame);
+        }
+
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(990.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(665.0),
+            },
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 2,
+        };
+        let inv_label = SwfStr::from_utf8_str("inventory");
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::DefineSprite(Sprite {
+                id: 1,
+                num_frames: inv_frames,
+                tags: sprite_tags,
+            }),
+            // Frame 1: pre-inventory placeholder frame.
+            Tag::ShowFrame,
+            // Frame 2: `"inventory"` label placing the multi-frame child sprite.
+            Tag::FrameLabel(FrameLabel {
+                label: inv_label,
+                is_anchor: false,
+            }),
+            Tag::PlaceObject(Box::new(PlaceObject {
+                version: 2,
+                action: PlaceObjectAction::Place(1),
+                depth: 1,
+                matrix: None,
+                color_transform: None,
+                ratio: None,
+                name: Some(inv_label),
+                clip_depth: None,
+                class_name: None,
+                filters: None,
+                background_color: None,
+                blend_mode: None,
+                clip_actions: None,
+                has_image: false,
+                is_bitmap_cached: None,
+                is_visible: None,
+                amf_data: None,
+            })),
+            Tag::DoAction(&root_asm),
+            Tag::ShowFrame,
+        ];
+        let mut out = Vec::new();
+        swf::write_swf(&header, &tags, &mut out).expect("synthetic StatusMenu SWF must serialize");
+        out
+    }
+
+    #[test]
+    fn prewarm_inventory_step_loads_and_boots_incrementally_without_duplicate_handles() {
+        use crate::inventory::InventoryState;
+
+        let swf = build_synthetic_status_menu_swf(4);
+        let mut inv = InventoryState::with_starter_items(8, Vec::new());
+        let _ = inv.open(Some(0));
+        let view = inv
+            .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
+            .expect("open inventory overlay view");
+
+        // 1. Full incremental pre-warm across idle frames.
+        let mut layer = WindowedUiLayer::with_player(RuffleMoviePlayer::new_headless());
+        layer.set_bl2_inventory_movie(
+            MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf.clone()),
+            BTreeMap::new(),
+        );
+        assert!(!layer.is_inventory_prewarmed());
+        assert_eq!(layer.player().unwrap().movie_count(), 0);
+
+        // First call performs ONLY load + driver init (zero blocking ticks) and returns false.
+        assert!(!layer.prewarm_inventory_step((1280, 720), 2));
+        assert!(!layer.is_inventory_prewarmed());
+        assert!(!layer.has_active_hud_movies());
+        assert_eq!(layer.player().unwrap().movie_count(), 1);
+        let inv_handle = layer.inventory_movie.expect("inventory handle must exist after step 1");
+        assert_eq!(
+            layer.player().unwrap().frames_stepped(inv_handle),
+            Some(1),
+            "first prewarm call must not advance extra frames"
+        );
+        assert_eq!(
+            layer.player().unwrap().movie_stage_size(inv_handle),
+            Some((1280, 720)),
+            "prewarm load must rewrite 990x665 stage rect to 1280x720"
+        );
+
+        // Second call advances by at most 2 ticks (frames 1 -> 3), still before frame 4.
+        assert!(!layer.prewarm_inventory_step((1280, 720), 2));
+        assert!(!layer.is_inventory_prewarmed());
+        assert_eq!(layer.player().unwrap().frames_stepped(inv_handle), Some(3));
+
+        // Third call reaches frame 4, boots cleanly, and returns true.
+        assert!(layer.prewarm_inventory_step((1280, 720), 2));
+        assert!(layer.is_inventory_prewarmed());
+        let frames_warmed = layer.player().unwrap().frames_stepped(inv_handle).unwrap();
+
+        // Subsequent prewarm calls are 0-cost no-ops.
+        assert!(layer.prewarm_inventory_step((1280, 720), 2));
+        assert_eq!(
+            layer.player().unwrap().frames_stepped(inv_handle),
+            Some(frames_warmed)
+        );
+
+        // Opening Inventory later via ensure_inventory_loaded reuses the warmed handle with 0 ticks.
+        layer.ensure_inventory_loaded(&view, (1280, 720));
+        assert_eq!(layer.player().unwrap().movie_count(), 1);
+        assert_eq!(layer.inventory_movie, Some(inv_handle));
+        assert_eq!(
+            layer.player().unwrap().frames_stepped(inv_handle),
+            Some(frames_warmed)
+        );
+
+        // 2. Partial pre-warm followed by early open finishes ONLY the remaining ticks with 0 duplicate loads.
+        let mut partial = WindowedUiLayer::with_player(RuffleMoviePlayer::new_headless());
+        partial.set_bl2_inventory_movie(
+            MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf),
+            BTreeMap::new(),
+        );
+        assert!(!partial.prewarm_inventory_step((1280, 720), 1)); // load only
+        let partial_handle = partial.inventory_movie.expect("handle loaded on step 1");
+        assert!(!partial.prewarm_inventory_step((1280, 720), 1)); // 1 tick -> frame 2
+        assert!(!partial.is_inventory_prewarmed());
+        partial.ensure_inventory_loaded(&view, (1280, 720));
+        assert_eq!(partial.player().unwrap().movie_count(), 1);
+        assert_eq!(partial.inventory_movie, Some(partial_handle));
+        assert!(partial.bl2_inventory_driver().unwrap().is_booted());
+    }
+
+    #[test]
+    fn inventory_presentation_and_closing_fade_reuse_cache_with_zero_ruffle_renders() {
+        use crate::inventory::InventoryState;
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ui_layer presentation reuse test"),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let (w, h) = (128u32, 72u32);
+        let swf = build_synthetic_status_menu_swf(2);
+        let mut layer = WindowedUiLayer::new().with_bl2_inventory_movie(
+            MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf),
+            BTreeMap::new(),
+        );
+        layer
+            .attach(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, (w, h))
+            .expect("attach windowed UI layer");
+
+        // Pre-warm incrementally on the GPU player before Inventory opens.
+        assert!(!layer.prewarm_inventory_step((w, h), 2));
+        assert!(layer.prewarm_inventory_step((w, h), 2));
+        assert!(layer.is_inventory_prewarmed());
+
+        let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ui_layer presentation target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let dst_view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut inv = InventoryState::with_starter_items(8, Vec::new());
+        let _ = inv.open(Some(0));
+        let view = inv
+            .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
+            .expect("open inventory overlay view");
+
+        // Prime and settle Inventory frames (up to 8 odometer settle frames on first money sync)
+        // until EventDriven enters ReuseCache.
+        for _ in 0..12 {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("prime inventory pass"),
+            });
+            layer
+                .encode_with_bl2_ui(&device, &mut encoder, &dst_view, (w, h), 1.0 / 30.0, None, None, Some(&view))
+                .expect("encode open inventory");
+            queue.submit([encoder.finish()]);
+            if !layer.bl2_inventory_driver().unwrap().needs_settle_frames() {
+                break;
+            }
+        }
+        assert!(
+            !layer.bl2_inventory_driver().unwrap().needs_settle_frames(),
+            "inventory must settle cleanly"
+        );
+        let inv_handle = layer.inventory_movie.expect("inventory movie handle");
+        let base_tilt = layer.bl2_inventory_driver().unwrap().menu_tilt();
+        let renders_before = layer.ruffle_renders_total();
+        let frames_before = layer.player().unwrap().frames_stepped(inv_handle).unwrap();
+        assert!(renders_before >= 1);
+
+        // Sweep mouse sway and open tween across 10 ReuseCache frames: 0 Ruffle renders/advances!
+        for step in 0..10 {
+            let t = (step as f32 + 1.0) / 10.0;
+            let yaw = -1.5 + 0.3 * (step as f32);
+            let pitch = 1.2 - 0.25 * (step as f32);
+            layer.set_inventory_presentation(yaw, pitch, t);
+            let expected_tilt = base_tilt.with_sway_and_transition(yaw, pitch, t);
+            assert_eq!(
+                layer.active_inventory_tilt(),
+                Some(expected_tilt),
+                "active_inventory_tilt must match composed sway+transition on step {step}"
+            );
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("reuse cache sway pass"),
+            });
+            layer
+                .encode_with_bl2_ui(&device, &mut encoder, &dst_view, (w, h), 0.016, None, None, Some(&view))
+                .expect("encode ReuseCache inventory frame");
+            queue.submit([encoder.finish()]);
+        }
+        assert_eq!(
+            layer.ruffle_renders_total(),
+            renders_before,
+            "set_inventory_presentation on ReuseCache path must trigger 0 Ruffle renders"
+        );
+        assert_eq!(
+            layer.player().unwrap().frames_stepped(inv_handle),
+            Some(frames_before),
+            "set_inventory_presentation on ReuseCache path must trigger 0 Ruffle advances"
+        );
+
+        // Close Inventory and encode closing fade-out at 0.0 ms Ruffle cost.
+        let mut close_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("close fade pass"),
+        });
+        layer
+            .encode_with_bl2_ui(&device, &mut close_encoder, &dst_view, (w, h), 0.016, None, None, None)
+            .expect("encode closed inventory frame");
+        assert!(
+            layer.encode_inventory_closing_fade(&mut close_encoder, &dst_view, w, h, 0.5),
+            "closing fade with transition_t=0.5 must draw cached StatusMenu texture"
+        );
+        assert!(
+            !layer.encode_inventory_closing_fade(&mut close_encoder, &dst_view, w, h, 0.0),
+            "closing fade with transition_t=0.0 must be a no-op"
+        );
+        assert!(
+            !layer.encode_inventory_closing_fade(&mut close_encoder, &dst_view, 0, h, 0.5),
+            "closing fade with zero width must be a no-op"
+        );
+        queue.submit([close_encoder.finish()]);
+        assert_eq!(
+            layer.ruffle_renders_total(),
+            renders_before,
+            "closing fade-out must trigger 0 Ruffle renders"
+        );
+
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let validation_err = block_on(validation_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "expected 0 wgpu validation errors, got {validation_err:?}"
         );
     }
 }

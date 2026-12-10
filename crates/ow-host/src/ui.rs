@@ -148,18 +148,27 @@ pub const MENU_3D_STAGE_WIDTH: f32 = 1280.0;
 /// Reference stage height in pixels for [`Menu3dTilt`] perspective projection.
 pub const MENU_3D_STAGE_HEIGHT: f32 = 720.0;
 
-/// Optional 3D ECHO perspective tilt about the vertical axis (`_yrotation` in Scaleform `StatusMenu.swf`),
-/// matching `tools/hud_overlay/menu3d.js` (`FOCAL_LENGTH = 1229.0` on a `1280x720` stage; **UNVERIFIED**).
+/// Optional 3D ECHO perspective tilt about the vertical and horizontal axes (`_yrotation` in
+/// Scaleform `StatusMenu.swf` plus mouse-parallax pitch/yaw sway and open/close GPU scale/alpha
+/// tween), matching `tools/hud_overlay/menu3d.js` (`FOCAL_LENGTH = 1229.0` on a `1280x720` stage;
+/// **UNVERIFIED**).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Menu3dTilt {
     /// Rotation about the vertical Y axis in degrees (typically ~11.0 for `inventory`).
     pub y_rotation_deg: f32,
+    /// Rotation about the horizontal X axis in degrees (vertical pitch around `origin_y` for
+    /// subtle mouse-parallax sway; default `0.0`).
+    pub x_rotation_deg: f32,
     /// Horizontal rotation origin in `1280x720` stage pixels (`inventory._x`).
     pub origin_x: f32,
     /// Vertical rotation origin in `1280x720` stage pixels (`inventory._y`).
     pub origin_y: f32,
     /// Perspective focal length in `1280x720` stage pixels (`1229.0`).
     pub focal_length: f32,
+    /// Uniform scale about `(origin_x, origin_y)` for open/close holographic pop-in (default `1.0`).
+    pub scale: f32,
+    /// Overall opacity multiplier (`0.0..=1.0`) for smooth open/close fade (default `1.0`).
+    pub alpha: f32,
 }
 
 impl Default for Menu3dTilt {
@@ -173,9 +182,12 @@ impl Menu3dTilt {
     pub const fn identity() -> Self {
         Self {
             y_rotation_deg: 0.0,
+            x_rotation_deg: 0.0,
             origin_x: MENU_3D_STAGE_WIDTH * 0.5,
             origin_y: MENU_3D_STAGE_HEIGHT * 0.5,
             focal_length: DEFAULT_MENU_3D_FOCAL_LENGTH,
+            scale: 1.0,
+            alpha: 1.0,
         }
     }
 
@@ -187,74 +199,232 @@ impl Menu3dTilt {
         }
         Self {
             y_rotation_deg: y_rotation_deg as f32,
+            x_rotation_deg: 0.0,
             origin_x: origin_x as f32,
             origin_y: origin_y as f32,
             focal_length: DEFAULT_MENU_3D_FOCAL_LENGTH,
+            scale: 1.0,
+            alpha: 1.0,
         }
     }
 
-    /// True when the tilt is well-formed, non-zero, and keeps all 4 stage corners safely in front of
-    /// the camera plane (`w > 0.05`).
+    /// Composes subtle mouse-parallax sway (`sway_yaw_deg` clamped to `[-3.0, 3.0]`,
+    /// `sway_pitch_deg` clamped to `[-2.0, 2.0]`) and a smooth cubic ease-out (`1 - (1 - t)^3`)
+    /// open/close GPU transition (`transition_t` in `0.0..=1.0`) on top of `self`.
+    ///
+    /// At `transition_t = 0.0` the menu is swept `+12.0 deg` in yaw, scaled to `0.94`, and faded
+    /// to `alpha = 0.0`; at `transition_t = 1.0` it reaches full base pose + mouse sway (`scale = 1.0`,
+    /// `alpha = 1.0`). Host presentation polish (**UNVERIFIED** in the running game).
+    pub fn with_sway_and_transition(
+        self,
+        sway_yaw_deg: f32,
+        sway_pitch_deg: f32,
+        transition_t: f32,
+    ) -> Self {
+        let t = if transition_t.is_finite() {
+            transition_t.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let inv = 1.0 - t;
+        let ease = 1.0 - inv * inv * inv;
+        let yaw_sway = if sway_yaw_deg.is_finite() {
+            sway_yaw_deg.clamp(-3.0, 3.0)
+        } else {
+            0.0
+        };
+        let pitch_sway = if sway_pitch_deg.is_finite() {
+            sway_pitch_deg.clamp(-2.0, 2.0)
+        } else {
+            0.0
+        };
+        let base_y = if self.y_rotation_deg.is_finite() {
+            self.y_rotation_deg
+        } else {
+            0.0
+        };
+        let base_x = if self.x_rotation_deg.is_finite() {
+            self.x_rotation_deg
+        } else {
+            0.0
+        };
+        let base_scale = if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        };
+        let base_alpha = if self.alpha.is_finite() {
+            self.alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        Self {
+            y_rotation_deg: base_y + (1.0 - ease) * 12.0 + yaw_sway * ease,
+            x_rotation_deg: base_x + pitch_sway * ease,
+            origin_x: self.origin_x,
+            origin_y: self.origin_y,
+            focal_length: self.focal_length,
+            scale: base_scale * (0.94 + 0.06 * ease),
+            alpha: (base_alpha * ease).clamp(0.0, 1.0),
+        }
+    }
+
+    /// True when the tilt is well-formed, has a non-trivial rotation, scale, or alpha, and keeps
+    /// all 4 stage corners safely in front of the camera plane (`w > 0.05`).
     pub fn is_active(&self) -> bool {
         if !self.y_rotation_deg.is_finite()
+            || !self.x_rotation_deg.is_finite()
             || !self.origin_x.is_finite()
             || !self.origin_y.is_finite()
             || !self.focal_length.is_finite()
+            || !self.scale.is_finite()
+            || !self.alpha.is_finite()
             || self.focal_length <= 1.0
-            || self.y_rotation_deg.abs() <= 1.0e-4
+            || self.scale <= 1.0e-4
             || self.y_rotation_deg.abs() >= 80.0
+            || self.x_rotation_deg.abs() >= 80.0
         {
             return false;
         }
-        let sin_a = sin_f64(f64::from(self.y_rotation_deg).to_radians());
+        let non_trivial = self.y_rotation_deg.abs() > 1.0e-4
+            || self.x_rotation_deg.abs() > 1.0e-4
+            || (self.scale - 1.0).abs() > 1.0e-4
+            || (self.alpha - 1.0).abs() > 1.0e-4;
+        if !non_trivial {
+            return false;
+        }
+        let sin_y = sin_f64(f64::from(self.y_rotation_deg).to_radians());
+        let sin_x = sin_f64(f64::from(self.x_rotation_deg).to_radians());
+        let cos_x = cos_f64(f64::from(self.x_rotation_deg).to_radians());
         let f = f64::from(self.focal_length);
         let ox = f64::from(self.origin_x);
-        let w_left = 1.0 + ((0.0 - ox) * sin_a) / f;
-        let w_right = 1.0 + ((f64::from(MENU_3D_STAGE_WIDTH) - ox) * sin_a) / f;
-        w_left > 0.05 && w_right > 0.05
+        let oy = f64::from(self.origin_y);
+        let s = f64::from(self.scale);
+        let corners = [
+            (0.0, 0.0),
+            (f64::from(MENU_3D_STAGE_WIDTH), 0.0),
+            (f64::from(MENU_3D_STAGE_WIDTH), f64::from(MENU_3D_STAGE_HEIGHT)),
+            (0.0, f64::from(MENU_3D_STAGE_HEIGHT)),
+        ];
+        corners.into_iter().all(|(cx, cy)| {
+            let dx = (cx - ox) * s;
+            let dy = (cy - oy) * s;
+            let pz = dy * sin_x + (dx * sin_y) * cos_x;
+            1.0 + pz / f > 0.05
+        })
+    }
+
+    /// Projects one unturned `1280x720` stage coordinate `(x, y)` into homogeneous clip coordinates
+    /// `[clip_x * w, clip_y * w, w]` matching `TILTED_COMPOSITOR_SHADER::vs_tilted` bit-for-bit
+    /// (scale about `(origin_x, origin_y)`, yaw `y_rotation_deg` around Y, pitch `x_rotation_deg`
+    /// around X, then perspective projection with `focal_length`).
+    pub fn project_stage_to_clip(&self, x: f32, y: f32) -> [f32; 3] {
+        let stage_w = MENU_3D_STAGE_WIDTH;
+        let stage_h = MENU_3D_STAGE_HEIGHT;
+        if !self.is_active() {
+            let clip_x = (x / stage_w) * 2.0 - 1.0;
+            let clip_y = 1.0 - (y / stage_h) * 2.0;
+            return [clip_x, clip_y, 1.0];
+        }
+        let ox = self.origin_x;
+        let oy = self.origin_y;
+        let scale = self.scale;
+        let dx = (x - ox) * scale;
+        let dy = (y - oy) * scale;
+
+        let rad_y = f64::from(self.y_rotation_deg).to_radians();
+        let rad_x = f64::from(self.x_rotation_deg).to_radians();
+        let sin_y = sin_f64(rad_y) as f32;
+        let cos_y = cos_f64(rad_y) as f32;
+        let f = self.focal_length;
+        let sin_x = sin_f64(rad_x) as f32;
+        let cos_x = cos_f64(rad_x) as f32;
+
+        let rx = dx * cos_y;
+        let rz = dx * sin_y;
+        let px = rx;
+        let py = dy * cos_x - rz * sin_x;
+        let pz = dy * sin_x + rz * cos_x;
+
+        let w_persp = (1.0 + pz / f).max(0.05);
+        let x_num = ox * w_persp + px;
+        let y_num = oy * w_persp + py;
+        let clip_x = (x_num / stage_w) * 2.0 - w_persp;
+        let clip_y = w_persp - (y_num / stage_h) * 2.0;
+        [clip_x, clip_y, w_persp]
     }
 
     /// Forward projection from unturned `1280x720` movie coordinates to tilted `1280x720` screen coordinates
-    /// (`tools/hud_overlay/menu3d.js` `toScreen`).
+    /// (`tools/hud_overlay/menu3d.js` `toScreen`, extended with uniform `scale` and X-axis pitch).
     pub fn to_screen(&self, x: f64, y: f64) -> (f64, f64) {
         if !self.is_active() {
             return (x, y);
         }
-        let a = f64::from(self.y_rotation_deg).to_radians();
-        let sin_a = sin_f64(a);
-        let cos_a = cos_f64(a);
+        let ay = f64::from(self.y_rotation_deg).to_radians();
+        let ax = f64::from(self.x_rotation_deg).to_radians();
+        let sin_y = sin_f64(ay);
+        let cos_y = cos_f64(ay);
+        let sin_x = sin_f64(ax);
+        let cos_x = cos_f64(ax);
         let ox = f64::from(self.origin_x);
         let oy = f64::from(self.origin_y);
         let f = f64::from(self.focal_length);
-        let dx = x - ox;
-        let dy = y - oy;
-        let denom = f + dx * sin_a;
+        let s = f64::from(self.scale);
+        let dx = (x - ox) * s;
+        let dy = (y - oy) * s;
+        let rx = dx * cos_y;
+        let rz = dx * sin_y;
+        let px = rx;
+        let py = dy * cos_x - rz * sin_x;
+        let pz = dy * sin_x + rz * cos_x;
+        let denom = f + pz;
         if denom.abs() < 1.0e-6 {
             return (x, y);
         }
         let k = f / denom;
-        (ox + dx * cos_a * k, oy + dy * k)
+        (ox + px * k, oy + py * k)
     }
 
     /// Inverse projection from tilted `1280x720` screen coordinates back to unturned movie coordinates
-    /// (`tools/hud_overlay/menu3d.js` `toMovie`).
+    /// (`tools/hud_overlay/menu3d.js` `toMovie`, exact inverse for any `scale`, Y-yaw, and X-pitch).
     pub fn to_movie(&self, xs: f64, ys: f64) -> (f64, f64) {
         if !self.is_active() {
             return (xs, ys);
         }
-        let a = f64::from(self.y_rotation_deg).to_radians();
-        let sin_a = sin_f64(a);
-        let cos_a = cos_f64(a);
+        let ay = f64::from(self.y_rotation_deg).to_radians();
+        let ax = f64::from(self.x_rotation_deg).to_radians();
+        let sin_y = sin_f64(ay);
+        let cos_y = cos_f64(ay);
+        let sin_x = sin_f64(ax);
+        let cos_x = cos_f64(ax);
         let ox = f64::from(self.origin_x);
         let oy = f64::from(self.origin_y);
         let f = f64::from(self.focal_length);
-        let ds = xs - ox;
-        let denom = cos_a * f - ds * sin_a;
-        if denom.abs() < 1.0e-6 {
+        let s = f64::from(self.scale);
+        if s.abs() < 1.0e-6 {
             return (xs, ys);
         }
-        let d = (ds * f) / denom;
-        (ox + d, oy + ((ys - oy) * (f + d * sin_a)) / f)
+        let sx = xs - ox;
+        let sy = ys - oy;
+        let m00 = cos_y;
+        let m10 = -sin_y * sin_x;
+        let m11 = cos_x;
+        let m20 = sin_y * cos_x;
+        let m21 = sin_x;
+
+        let a00 = f * m00 - sx * m20;
+        let a01 = -sx * m21;
+        let a10 = f * m10 - sy * m20;
+        let a11 = f * m11 - sy * m21;
+        let det = a00 * a11 - a01 * a10;
+        if det.abs() < 1.0e-9 {
+            return (xs, ys);
+        }
+        let b0 = sx * f;
+        let b1 = sy * f;
+        let dx = (b0 * a11 - a01 * b1) / det;
+        let dy = (a00 * b1 - b0 * a10) / det;
+        (ox + dx / s, oy + dy / s)
     }
 
     /// Projects a `1280x720` movie-space [`ClipBounds`] rectangle to its screen-space AABB
@@ -2940,10 +3110,12 @@ fn parse_clip_bounds(val: AsValue) -> Option<ClipBounds> {
 
 const TILTED_COMPOSITOR_SHADER: &str = r#"
 struct TiltUniform {
-    stage_size: vec2<f32>,
-    origin: vec2<f32>,
+    // .x = origin_x, .y = origin_y, .z = stage_w, .w = stage_h
+    origin_stage: vec4<f32>,
     // .x = sin(y_rot), .y = cos(y_rot), .z = focal_length, .w = right_fade_enabled (1.0 or 0.0)
-    sin_cos_focal_fade: vec4<f32>,
+    rot_focal: vec4<f32>,
+    // .x = sin(x_rot), .y = cos(x_rot), .z = scale, .w = alpha (0.0..=1.0)
+    pitch_scale_alpha: vec4<f32>,
 };
 
 struct VertexOut {
@@ -2966,19 +3138,31 @@ fn vs_tilted(@builtin(vertex_index) idx: u32) -> VertexOut {
         vec2<f32>(0.0, 1.0),
     );
     let uv = uvs[idx];
-    let stage_w = tilt.stage_size.x;
-    let stage_h = tilt.stage_size.y;
+    let ox = tilt.origin_stage.x;
+    let oy = tilt.origin_stage.y;
+    let stage_w = tilt.origin_stage.z;
+    let stage_h = tilt.origin_stage.w;
     let x = uv.x * stage_w;
     let y = uv.y * stage_h;
-    let dx = x - tilt.origin.x;
-    let dy = y - tilt.origin.y;
-    let sin_a = tilt.sin_cos_focal_fade.x;
-    let cos_a = tilt.sin_cos_focal_fade.y;
-    let f = tilt.sin_cos_focal_fade.z;
+    let scale = tilt.pitch_scale_alpha.z;
+    let dx = (x - ox) * scale;
+    let dy = (y - oy) * scale;
 
-    let w_persp = max(0.05, 1.0 + (dx * sin_a) / f);
-    let x_num = tilt.origin.x * w_persp + dx * cos_a;
-    let y_num = tilt.origin.y * w_persp + dy;
+    let sin_y = tilt.rot_focal.x;
+    let cos_y = tilt.rot_focal.y;
+    let f = tilt.rot_focal.z;
+    let sin_x = tilt.pitch_scale_alpha.x;
+    let cos_x = tilt.pitch_scale_alpha.y;
+
+    let rx = dx * cos_y;
+    let rz = dx * sin_y;
+    let px = rx;
+    let py = dy * cos_x - rz * sin_x;
+    let pz = dy * sin_x + rz * cos_x;
+
+    let w_persp = max(0.05, 1.0 + pz / f);
+    let x_num = ox * w_persp + px;
+    let y_num = oy * w_persp + py;
     let clip_x = (x_num / stage_w) * 2.0 - w_persp;
     let clip_y = w_persp - (y_num / stage_h) * 2.0;
 
@@ -2989,7 +3173,7 @@ fn vs_tilted(@builtin(vertex_index) idx: u32) -> VertexOut {
 }
 
 fn right_edge_fade(uv_x: f32) -> f32 {
-    if (tilt.sin_cos_focal_fade.w < 0.5) {
+    if (tilt.rot_focal.w < 0.5) {
         return 1.0;
     }
     // Matches tools/hud_overlay/inventory.html:11-12 linear fade from 73% to 77% across the stage
@@ -3006,13 +3190,13 @@ fn srgb_channel_to_linear(c: f32) -> f32 {
 
 @fragment
 fn fs_srgb_target(in: VertexOut) -> @location(0) vec4<f32> {
-    let fade = right_edge_fade(in.uv.x);
-    return textureSample(ui_texture, ui_sampler, in.uv) * fade;
+    let opacity = clamp(tilt.pitch_scale_alpha.w, 0.0, 1.0) * right_edge_fade(in.uv.x);
+    return textureSample(ui_texture, ui_sampler, in.uv) * opacity;
 }
 
 @fragment
 fn fs_linear_target(in: VertexOut) -> @location(0) vec4<f32> {
-    let fade = right_edge_fade(in.uv.x);
+    let opacity = clamp(tilt.pitch_scale_alpha.w, 0.0, 1.0) * right_edge_fade(in.uv.x);
     let tex = textureSample(ui_texture, ui_sampler, in.uv);
     let alpha = clamp(tex.a, 0.0, 1.0);
     if (alpha <= 0.0001) {
@@ -3021,7 +3205,7 @@ fn fs_linear_target(in: VertexOut) -> @location(0) vec4<f32> {
             srgb_channel_to_linear(max(tex.g, 0.0)),
             srgb_channel_to_linear(max(tex.b, 0.0)),
         );
-        return vec4<f32>(add_lin * fade, 0.0);
+        return vec4<f32>(add_lin * opacity, 0.0);
     }
     let base_srgb = min(max(tex.rgb, vec3<f32>(0.0)), vec3<f32>(alpha));
     let extra_srgb = max(tex.rgb - vec3<f32>(alpha), vec3<f32>(0.0));
@@ -3036,23 +3220,63 @@ fn fs_linear_target(in: VertexOut) -> @location(0) vec4<f32> {
         srgb_channel_to_linear(extra_srgb.g),
         srgb_channel_to_linear(extra_srgb.b),
     );
-    return vec4<f32>((lin_base + lin_extra) * fade, alpha * fade);
+    return vec4<f32>((lin_base + lin_extra) * opacity, alpha * opacity);
 }
 "#;
 
-fn encode_tilt_uniform_bytes(tilt: Menu3dTilt, right_fade_enabled: bool) -> [u8; 32] {
-    let rad = f64::from(tilt.y_rotation_deg).to_radians();
-    let vals: [f32; 8] = [
+fn encode_tilt_uniform_bytes(tilt: Menu3dTilt, right_fade_enabled: bool) -> [u8; 48] {
+    let y_deg = if tilt.y_rotation_deg.is_finite() {
+        tilt.y_rotation_deg
+    } else {
+        0.0
+    };
+    let x_deg = if tilt.x_rotation_deg.is_finite() {
+        tilt.x_rotation_deg
+    } else {
+        0.0
+    };
+    let ox = if tilt.origin_x.is_finite() {
+        tilt.origin_x
+    } else {
+        MENU_3D_STAGE_WIDTH * 0.5
+    };
+    let oy = if tilt.origin_y.is_finite() {
+        tilt.origin_y
+    } else {
+        MENU_3D_STAGE_HEIGHT * 0.5
+    };
+    let focal = if tilt.focal_length.is_finite() && tilt.focal_length > 1.0 {
+        tilt.focal_length
+    } else {
+        DEFAULT_MENU_3D_FOCAL_LENGTH
+    };
+    let scale = if tilt.scale.is_finite() && tilt.scale > 0.0 {
+        tilt.scale
+    } else {
+        1.0
+    };
+    let alpha = if tilt.alpha.is_finite() {
+        tilt.alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let rad_y = f64::from(y_deg).to_radians();
+    let rad_x = f64::from(x_deg).to_radians();
+    let vals: [f32; 12] = [
+        ox,
+        oy,
         MENU_3D_STAGE_WIDTH,
         MENU_3D_STAGE_HEIGHT,
-        tilt.origin_x,
-        tilt.origin_y,
-        sin_f64(rad) as f32,
-        cos_f64(rad) as f32,
-        tilt.focal_length,
+        sin_f64(rad_y) as f32,
+        cos_f64(rad_y) as f32,
+        focal,
         if right_fade_enabled { 1.0 } else { 0.0 },
+        sin_f64(rad_x) as f32,
+        cos_f64(rad_x) as f32,
+        scale,
+        alpha,
     ];
-    let mut out = [0u8; 32];
+    let mut out = [0u8; 48];
     for (i, v) in vals.iter().enumerate() {
         out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
@@ -3135,7 +3359,7 @@ pub struct UiCompositor {
     tilted_pipeline: wgpu::RenderPipeline,
     tilted_bind_group_layout: wgpu::BindGroupLayout,
     tilt_uniform: wgpu::Buffer,
-    last_tilt_bytes: Option<[u8; 32]>,
+    last_tilt_bytes: Option<[u8; 48]>,
     sampler: wgpu::Sampler,
     target_format: wgpu::TextureFormat,
 }
@@ -3237,7 +3461,7 @@ impl UiCompositor {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
-                            min_binding_size: std::num::NonZeroU64::new(32),
+                            min_binding_size: std::num::NonZeroU64::new(48),
                         },
                         count: None,
                     },
@@ -3702,12 +3926,129 @@ mod stage_layout_tests {
     }
 
     #[test]
+    fn menu_3d_tilt_project_stage_to_clip_matches_to_screen_and_inverse_across_yaw_pitch_scale() {
+        // Identity is inactive and maps stage coordinates directly to flat NDC.
+        let id = Menu3dTilt::identity();
+        assert!(!id.is_active());
+        assert_eq!(id.x_rotation_deg, 0.0);
+        assert_eq!(id.scale, 1.0);
+        assert_eq!(id.alpha, 1.0);
+        assert_eq!(id.project_stage_to_clip(0.0, 0.0), [-1.0, 1.0, 1.0]);
+        assert_eq!(id.project_stage_to_clip(640.0, 360.0), [0.0, 0.0, 1.0]);
+        assert_eq!(id.project_stage_to_clip(1280.0, 720.0), [1.0, -1.0, 1.0]);
+        assert_eq!(id.to_screen(320.0, 180.0), (320.0, 180.0));
+        assert_eq!(id.to_movie(320.0, 180.0), (320.0, 180.0));
+
+        // Pitch-only, scale-only, and alpha-only tilts all activate is_active().
+        let mut pitch_only = Menu3dTilt::identity();
+        pitch_only.x_rotation_deg = 1.5;
+        assert!(pitch_only.is_active());
+
+        let mut scale_only = Menu3dTilt::identity();
+        scale_only.scale = 0.94;
+        assert!(scale_only.is_active());
+
+        let mut alpha_only = Menu3dTilt::identity();
+        alpha_only.alpha = 0.5;
+        assert!(alpha_only.is_active());
+
+        // Extreme angle / tiny focal length that would put a corner behind w <= 0.05 is rejected.
+        let mut unsafe_focal = Menu3dTilt::from_movie_pose(45.0, 640.0, 360.0);
+        unsafe_focal.focal_length = 200.0;
+        assert!(!unsafe_focal.is_active());
+
+        let base = Menu3dTilt::from_movie_pose(11.0, 640.0, 360.0);
+        // Check cubic ease-out and sway clamping across transition_t in [0.0, 1.0].
+        let t0 = base.with_sway_and_transition(10.0, -10.0, 0.0);
+        assert!((t0.y_rotation_deg - 23.0).abs() < 1e-5);
+        assert!((t0.x_rotation_deg - 0.0).abs() < 1e-5);
+        assert!((t0.scale - 0.94).abs() < 1e-5);
+        assert!((t0.alpha - 0.0).abs() < 1e-5);
+        assert!(t0.is_active());
+
+        let t_mid = base.with_sway_and_transition(10.0, -10.0, 0.5);
+        let ease_mid = 1.0 - (0.5_f32 * 0.5_f32 * 0.5_f32); // 0.875
+        assert!((t_mid.y_rotation_deg - (11.0 + (1.0 - ease_mid) * 12.0 + 3.0 * ease_mid)).abs() < 1e-4);
+        assert!((t_mid.x_rotation_deg - (-2.0 * ease_mid)).abs() < 1e-4);
+        assert!((t_mid.scale - (0.94 + 0.06 * ease_mid)).abs() < 1e-5);
+        assert!((t_mid.alpha - ease_mid).abs() < 1e-5);
+
+        let t1 = base.with_sway_and_transition(1.5, -1.25, 1.0);
+        assert!((t1.y_rotation_deg - 12.5).abs() < 1e-5);
+        assert!((t1.x_rotation_deg - (-1.25)).abs() < 1e-5);
+        assert!((t1.scale - 1.0).abs() < 1e-5);
+        assert!((t1.alpha - 1.0).abs() < 1e-5);
+
+        // Non-finite inputs sanitize cleanly.
+        let t_nan = base.with_sway_and_transition(f32::NAN, f32::INFINITY, f32::NAN);
+        assert_eq!(t_nan, base);
+
+        // Verify project_stage_to_clip matches to_screen and to_movie inverts to_screen across poses.
+        let poses = [
+            base,
+            t0,
+            t_mid,
+            t1,
+            base.with_sway_and_transition(-1.5, 1.5, 0.35),
+            Menu3dTilt::from_movie_pose(11.0, 520.0, 340.0).with_sway_and_transition(2.0, -1.5, 0.6),
+            pitch_only,
+            scale_only,
+            alpha_only,
+        ];
+        let sample_points: [(f32, f32); 8] = [
+            (0.0, 0.0),
+            (1280.0, 0.0),
+            (1280.0, 720.0),
+            (0.0, 720.0),
+            (640.0, 360.0),
+            (250.0, 180.0),
+            (980.0, 520.0),
+            (512.5, 610.25),
+        ];
+        for tilt in poses {
+            assert!(tilt.is_active(), "pose {tilt:?} must be active");
+            for (x, y) in sample_points {
+                let [cx, cy, w] = tilt.project_stage_to_clip(x, y);
+                assert!(w > 0.05, "corner ({x}, {y}) w={w} must stay safely in front of camera");
+                let sx_clip = (f64::from(cx / w) + 1.0) * 0.5 * f64::from(MENU_3D_STAGE_WIDTH);
+                let sy_clip = (1.0 - f64::from(cy / w)) * 0.5 * f64::from(MENU_3D_STAGE_HEIGHT);
+                let (sx, sy) = tilt.to_screen(f64::from(x), f64::from(y));
+                assert!(
+                    (sx_clip - sx).abs() < 1e-3 && (sy_clip - sy).abs() < 1e-3,
+                    "project_stage_to_clip ({sx_clip}, {sy_clip}) != to_screen ({sx}, {sy}) for {tilt:?} at ({x}, {y})"
+                );
+                let (rx, ry) = tilt.to_movie(sx, sy);
+                assert!(
+                    (rx - f64::from(x)).abs() < 1e-5 && (ry - f64::from(y)).abs() < 1e-5,
+                    "to_movie roundtrip ({rx}, {ry}) != ({x}, {y}) for {tilt:?}"
+                );
+            }
+            let rect = ClipBounds {
+                x_min: 100.0,
+                y_min: 80.0,
+                x_max: 600.0,
+                y_max: 420.0,
+            };
+            let proj = tilt.project_rect_f32(rect);
+            assert!(proj[0] < proj[2] && proj[1] < proj[3]);
+        }
+    }
+
+    #[test]
     fn ui_compositor_tilted_bind_group_and_right_fade_uniform_render_cleanly() {
-        let tilt = Menu3dTilt::from_movie_pose(11.0, 640.0, 360.0);
+        let tilt = Menu3dTilt::from_movie_pose(11.0, 640.0, 360.0)
+            .with_sway_and_transition(1.5, -1.0, 0.5);
         let bytes_off = encode_tilt_uniform_bytes(tilt, false);
         let bytes_on = encode_tilt_uniform_bytes(tilt, true);
+        assert_eq!(bytes_off.len(), 48);
+        assert_eq!(f32::from_le_bytes(bytes_off[0..4].try_into().unwrap()), 640.0);
+        assert_eq!(f32::from_le_bytes(bytes_off[4..8].try_into().unwrap()), 360.0);
+        assert_eq!(f32::from_le_bytes(bytes_off[8..12].try_into().unwrap()), 1280.0);
+        assert_eq!(f32::from_le_bytes(bytes_off[12..16].try_into().unwrap()), 720.0);
         assert_eq!(f32::from_le_bytes(bytes_off[28..32].try_into().unwrap()), 0.0);
         assert_eq!(f32::from_le_bytes(bytes_on[28..32].try_into().unwrap()), 1.0);
+        assert!((f32::from_le_bytes(bytes_off[40..44].try_into().unwrap()) - tilt.scale).abs() < 1e-6);
+        assert!((f32::from_le_bytes(bytes_off[44..48].try_into().unwrap()) - tilt.alpha).abs() < 1e-6);
 
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -3736,6 +4077,7 @@ mod stage_layout_tests {
             return;
         };
 
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut compositor = UiCompositor::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
         assert!(
             compositor.update_tilt_uniform(&queue, tilt, true),
@@ -3748,6 +4090,24 @@ mod stage_layout_tests {
         assert!(
             compositor.update_tilt_uniform(&queue, tilt, false),
             "toggling right_fade must update uniform buffer"
+        );
+        let mut pitch_changed = tilt;
+        pitch_changed.x_rotation_deg += 0.5;
+        assert!(
+            compositor.update_tilt_uniform(&queue, pitch_changed, false),
+            "changing x_rotation_deg must update uniform buffer"
+        );
+        let mut scale_changed = pitch_changed;
+        scale_changed.scale = 0.96;
+        assert!(
+            compositor.update_tilt_uniform(&queue, scale_changed, false),
+            "changing scale must update uniform buffer"
+        );
+        let mut alpha_changed = scale_changed;
+        alpha_changed.alpha = 0.5;
+        assert!(
+            compositor.update_tilt_uniform(&queue, alpha_changed, false),
+            "changing alpha must update uniform buffer"
         );
 
         let (w, h) = (128u32, 64u32);
@@ -3783,7 +4143,8 @@ mod stage_layout_tests {
         let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let tilted_bg = compositor.create_tilted_bind_group(&device, &src_view);
 
-        let render_and_sample = |compositor: &mut UiCompositor, fade_on: bool| -> (u8, u8) {
+        let render_and_sample =
+            |compositor: &mut UiCompositor, pose: Menu3dTilt, fade_on: bool| -> (u8, u8) {
             let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("ui fade target"),
                 size: wgpu::Extent3d {
@@ -3817,7 +4178,7 @@ mod stage_layout_tests {
                     ..Default::default()
                 });
             }
-            let _ = compositor.update_tilt_uniform(&queue, Menu3dTilt::identity(), fade_on);
+            let _ = compositor.update_tilt_uniform(&queue, pose, fade_on);
             compositor.encode_cached_layers(&mut encoder, &dst_view, &[(&tilted_bg, true)]);
 
             let bpr = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
@@ -3861,12 +4222,37 @@ mod stage_layout_tests {
             (left_r, right_r)
         };
 
-        let (left_faded, right_faded) = render_and_sample(&mut compositor, true);
+        let (left_faded, right_faded) = render_and_sample(&mut compositor, Menu3dTilt::identity(), true);
         assert!(left_faded > 240, "left of 0.73 must remain opaque white, got {left_faded}");
         assert!(right_faded < 5, "right of 0.77 must fade to black/transparent, got {right_faded}");
 
-        let (left_full, right_full) = render_and_sample(&mut compositor, false);
+        let (left_full, right_full) = render_and_sample(&mut compositor, Menu3dTilt::identity(), false);
         assert!(left_full > 240, "fade disabled left must stay white, got {left_full}");
         assert!(right_full > 240, "fade disabled right (Compare/Inspect) must stay white, got {right_full}");
+
+        // Combined yaw + pitch + scale + half-alpha must attenuate output cleanly on sRGB target
+        // (linear 0.5 encodes to sRGB ~188, well below 240 and well above 0).
+        let (left_half, right_half) = render_and_sample(&mut compositor, alpha_changed, true);
+        assert!(
+            (150..215).contains(&left_half),
+            "half-alpha tilted center pixel should be attenuated (~188 sRGB), got {left_half}"
+        );
+        assert!(
+            right_half < 5,
+            "half-alpha right edge with right_fade must stay faded to black, got {right_half}"
+        );
+
+        // Zero-alpha tween start must leave the target completely untouched (black).
+        let mut zero_alpha = tilt;
+        zero_alpha.alpha = 0.0;
+        let (left_zero, right_zero) = render_and_sample(&mut compositor, zero_alpha, false);
+        assert_eq!(left_zero, 0, "zero-alpha must draw transparent");
+        assert_eq!(right_zero, 0, "zero-alpha must draw transparent");
+
+        let validation_err = crate::executor::block_on(validation_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "expected 0 wgpu validation errors, got {validation_err:?}"
+        );
     }
 }
