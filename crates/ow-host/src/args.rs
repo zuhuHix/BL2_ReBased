@@ -28,6 +28,11 @@
 //! - `--weapon FILE` (with `--play` or `--play-script`, lane H4-WEAPON): the weapon the left mouse button (or a script
 //!   segment with the `f` action) fires, named by a file (`weapon::parse_spec`); without it the weapon is the
 //!   player's equipped one, which is `NotYet`, and a shot still traces its ray but has no damage number.
+//! - `--roll-gun QUERY` (with `--play` or `--play-script`, repeatable up to 4 slots, lane W2B): rolls one or more
+//!   installed Base + DLC Borderlands 2 weapon balances matching `QUERY` (comma-separated entries supported, e.g.
+//!   `--roll-gun UnkemptHarold --roll-gun SandHawk` or `--roll-gun Norfleet,ConferenceCall`) via
+//!   `loadout::roll_weapon_balance` and places them into the front slots of Maya's loadout (after `--weapon FILE`
+//!   if both are supplied, capped at 4 slots).
 //! - `ow-host --game <install> --map NAME --play-script FILE` (no `--play`): the same script through the same
 //!   simulation with no window, at uneven frame times (`play::HEADLESS_FRAMES`), printing the path digests.
 //! - The play mode (window or headless) runs on the map loaded as a world (lane H-WORLD, `crate::world`): its placed
@@ -46,8 +51,8 @@ use std::path::PathBuf;
 pub const USAGE: &str = "usage: ow-host --game <Borderlands 2 install folder> [--window | --frames N [--time-limit S]] [--no-vsync]\n       \
                          [--map NAME [--size WxH] [--screenshot PATH]]\n       \
                          ow-host --game <Borderlands 2 install folder> --walk\n       \
-                         ow-host --game <Borderlands 2 install folder> --map NAME --play [--play-script FILE] [--weapon FILE] [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-ui] [--no-world] [--fov DEG] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
-                         ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE] [--ui-swf FILE]... [--no-world]\n       \
+                         ow-host --game <Borderlands 2 install folder> --map NAME --play [--play-script FILE] [--weapon FILE] [--roll-gun QUERY]... [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-ui] [--no-world] [--fov DEG] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
+                         ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE] [--roll-gun QUERY]... [--ui-swf FILE]... [--no-world]\n       \
                          ow-host --slice-gate [--cooked DIR | --game DIR] [--windowed [--size WxH] [--no-vsync]] [--past-errors] [--ui-swf FILE]...\n       \
                          ow-host --headless-probe";
 
@@ -94,6 +99,8 @@ pub enum Command {
         size: Option<(u32, u32)>,
         screenshot: Option<PathBuf>,
         weapon: Option<PathBuf>,
+        /// Repeatable Base + DLC weapon balance queries rolled into Maya's front loadout slots (lane W2B).
+        roll_guns: Vec<String>,
         /// A UModel export folder to draw the first-person arms from (lane H6-SKIN).
         arms: Option<PathBuf>,
         /// Third-person pawns to draw (lane H-PAWNS), in the order given.
@@ -115,6 +122,8 @@ pub enum Command {
         map: String,
         script: PathBuf,
         weapon: Option<PathBuf>,
+        /// Repeatable Base + DLC weapon balance queries rolled into Maya's front loadout slots (lane W2B).
+        roll_guns: Vec<String>,
         world: bool,
         ui_swfs: Vec<PathBuf>,
     },
@@ -153,6 +162,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     let mut play = false;
     let mut play_script: Option<PathBuf> = None;
     let mut weapon: Option<PathBuf> = None;
+    let mut roll_guns: Vec<String> = Vec::new();
     let mut arms: Option<PathBuf> = None;
     let mut pawns: Vec<PawnArg> = Vec::new();
     let mut no_world = false;
@@ -220,6 +230,22 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                 let path = it.next().ok_or("--weapon needs a file")?;
                 if weapon.replace(PathBuf::from(path)).is_some() {
                     return Err("--weapon given twice".into());
+                }
+            }
+            "--roll-gun" => {
+                let raw = it.next().ok_or("--roll-gun needs a weapon balance query")?;
+                let text = raw
+                    .to_str()
+                    .ok_or("--roll-gun query must be valid UTF-8")?;
+                if text.trim().is_empty() {
+                    return Err("--roll-gun query must not be empty".into());
+                }
+                for entry in text.split(',') {
+                    let trimmed = entry.trim();
+                    if trimmed.is_empty() {
+                        return Err("--roll-gun contains an empty query".into());
+                    }
+                    roll_guns.push(trimmed.to_string());
                 }
             }
             "--pawn" => {
@@ -295,6 +321,9 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     if weapon.is_some() && !(play || play_script.is_some()) {
         return Err("--weapon needs --play or --play-script".into());
     }
+    if !roll_guns.is_empty() && !(play || play_script.is_some()) {
+        return Err("--roll-gun needs --play or --play-script".into());
+    }
     if (arms.is_some() || !pawns.is_empty()) && !play {
         return Err("--arms and --pawn need --play".into());
     }
@@ -333,6 +362,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             || map.is_some()
             || play
             || play_script.is_some()
+            || !roll_guns.is_empty()
             || slice_gate
             || windowed
             || past_errors
@@ -351,6 +381,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             || play
             || play_script.is_some()
             || weapon.is_some()
+            || !roll_guns.is_empty()
             || arms.is_some()
             || !pawns.is_empty()
             || no_world
@@ -397,6 +428,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                 size,
                 screenshot,
                 weapon,
+                roll_guns,
                 arms,
                 pawns,
                 world: !no_world,
@@ -410,7 +442,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             return Err("--play-script without --play opens no window: no --no-vsync, --size or --screenshot".into());
         }
         let script = play_script.ok_or("--play-script needs a file")?;
-        return Ok(Command::PlayHeadless { game, map, script, weapon, world: !no_world, ui_swfs });
+        return Ok(Command::PlayHeadless { game, map, script, weapon, roll_guns, world: !no_world, ui_swfs });
     }
     if window && frames.is_some() {
         return Err("--window and --frames exclude each other".into());
@@ -538,6 +570,7 @@ mod tests {
                 size: None,
                 screenshot: None,
                 weapon: None,
+                roll_guns: Vec::new(),
                 arms: None,
                 pawns: Vec::new(),
                 world: true,
@@ -557,6 +590,7 @@ mod tests {
                 size: Some((1280, 720)),
                 screenshot: Some("a.png".into()),
                 weapon: None,
+                roll_guns: Vec::new(),
                 arms: None,
                 pawns: Vec::new(),
                 world: true,
@@ -576,6 +610,7 @@ mod tests {
                 size: None,
                 screenshot: None,
                 weapon: None,
+                roll_guns: Vec::new(),
                 arms: Some("exports".into()),
                 pawns: Vec::new(),
                 world: true,
@@ -592,6 +627,7 @@ mod tests {
                 map: "S".into(),
                 script: "w.txt".into(),
                 weapon: None,
+                roll_guns: Vec::new(),
                 world: true,
                 ui_swfs: Vec::new(),
             })
@@ -603,6 +639,7 @@ mod tests {
                 map: "S".into(),
                 script: "w.txt".into(),
                 weapon: Some("gun.txt".into()),
+                roll_guns: Vec::new(),
                 world: true,
                 ui_swfs: vec!["hud.swf".into()],
             })
@@ -632,6 +669,7 @@ mod tests {
                 size: None,
                 screenshot: None,
                 weapon: None,
+                roll_guns: Vec::new(),
                 arms: None,
                 pawns: vec![
                     PawnArg { kind: "bullymong".into(), dir: "d".into(), location: [1.0, -2.0, 3.5], yaw_degrees: 225.0 },
@@ -723,6 +761,53 @@ mod tests {
             &["--game", "X", "--map", "S", "--play", "--pawn", "maya", "e", "0", "0", "0"],
             &["--game", "X", "--map", "S", "--play", "--pawn", "maya", "e", "0", "nan", "0", "0"],
             &["--game", "X", "--map", "S", "--play", "--pawn", "maya", "e", "0", "0", "1e9", "0"],
+        ] {
+            assert!(p(bad).is_err(), "{bad:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn roll_gun_parses_single_repeatable_comma_separated_and_rejects_empty() {
+        assert!(matches!(
+            p(&["--game", "X", "--map", "Sanctuary", "--play", "--roll-gun", "SynthAlpha"]),
+            Ok(Command::Play { ref roll_guns, .. }) if roll_guns == &["SynthAlpha"]
+        ));
+        assert!(matches!(
+            p(&[
+                "--game", "X", "--map", "Sanctuary", "--play",
+                "--roll-gun", "SynthAlpha",
+                "--roll-gun", "SynthBeta",
+                "--roll-gun", "SynthGamma",
+                "--roll-gun", "SynthDelta",
+            ]),
+            Ok(Command::Play { ref roll_guns, .. })
+                if roll_guns == &["SynthAlpha", "SynthBeta", "SynthGamma", "SynthDelta"]
+        ));
+        assert!(matches!(
+            p(&["--game", "X", "--map", "Sanctuary", "--play", "--roll-gun", " SynthAlpha , SynthBeta "]),
+            Ok(Command::Play { ref roll_guns, .. }) if roll_guns == &["SynthAlpha", "SynthBeta"]
+        ));
+        assert!(matches!(
+            p(&[
+                "--game", "X", "--map", "S", "--play-script", "w.txt",
+                "--weapon", "gun.txt",
+                "--roll-gun", "SynthGamma,SynthDelta",
+            ]),
+            Ok(Command::PlayHeadless { weapon: Some(_), ref roll_guns, .. })
+                if roll_guns == &["SynthGamma", "SynthDelta"]
+        ));
+        for bad in [
+            &["--game", "X", "--map", "S", "--play", "--roll-gun"][..],
+            &["--game", "X", "--map", "S", "--play", "--roll-gun", ""],
+            &["--game", "X", "--map", "S", "--play", "--roll-gun", "   "],
+            &["--game", "X", "--map", "S", "--play", "--roll-gun", "SynthAlpha,"],
+            &["--game", "X", "--map", "S", "--play", "--roll-gun", ",SynthBeta"],
+            &["--game", "X", "--map", "S", "--play", "--roll-gun", "SynthAlpha,,SynthBeta"],
+            &["--game", "X", "--roll-gun", "SynthAlpha"],
+            &["--game", "X", "--map", "S", "--window", "--roll-gun", "SynthAlpha"],
+            &["--game", "X", "--walk", "--roll-gun", "SynthAlpha"],
+            &["--slice-gate", "--roll-gun", "SynthAlpha"],
+            &["--headless-probe", "--roll-gun", "SynthAlpha"],
         ] {
             assert!(p(bad).is_err(), "{bad:?} was accepted");
         }

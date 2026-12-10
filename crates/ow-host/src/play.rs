@@ -44,11 +44,15 @@ use ow_assets::bsp::BspSurfaceBatch;
 use ow_assets::skeletal_lods::NativeSkeletalMesh;
 use ow_assets::terrain::TerrainMesh;
 use ow_core::DetMap;
-use ow_core::num::{atan_f64, exp_f64, sqrt_f64, tan_f64, trunc_i32_f64};
+use ow_core::num::{atan_f64, cos_f64, exp_f64, sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::rand::GameRng;
 use ow_core::sim::DEFAULT_STEP_SECONDS;
 use ow_core::units::Rotator;
+use ow_object::heap::{ObjectSpace, Origin};
+use ow_object::ids::{ClassId, ObjRef};
 use ow_package::package::Package;
+use ow_package::props::{self, PropEntry, PropValue};
+use ow_package::schema::SchemaTyper;
 
 use crate::ambient_vfx::AmbientVfxState;
 use crate::anim::arms::ArmsAction;
@@ -78,19 +82,24 @@ use crate::lighting::{DynamicLight, PostProcessSettings};
 use crate::postprocess::InventoryBackdropParams;
 use crate::loadout::{
     LoadoutSlot, MAX_LOADOUT_SLOTS, PhaselockCastResult, PhaselockPlayState, PhaselockTargetCandidate,
-    PlayLoadout, WeaponFamily, WeaponFeel,
+    PlayLoadout, WeaponFamily, WeaponFeel, WeaponRegistryScope,
 };
 use crate::loot::{
     DEFAULT_STARTING_MONEY, LootAimTarget, LootPickupKind, LootTransformUpdate, LootWorldState,
 };
 use crate::material::BspMaterialPaths;
 use crate::movement::collide::{CollisionWorld, Shape};
-use crate::movement::geom::{V3, ZERO, floor_index};
+use crate::movement::geom::{V3, ZERO, floor_index, length, normalize};
 use crate::movement::mover::{MoveInput, MovementParams, Mover, Physics};
 use crate::movement::walk::{PathDigest, ScriptCursor, Segment};
 use crate::play::script::{PlayScript, SegmentActions};
 use crate::play::ui_layer::{HeadlessUiHost, WindowedUiLayer};
 use crate::play::world_sync::{GameplayStep, GameplayStepRequest, PAWN_HIT_BRUSH_SENTINEL};
+use crate::projectiles::{
+    DirectHitEvent, ExplosionVfxEvent, ProjectileKind, ProjectileRenderSample, ProjectileWorld,
+    SLAG_DEFAULT_DURATION_S, SplashHitEvent, StatusTickEvent, TargetStatusTracker, TargetSurface,
+    element_surface_multiplier,
+};
 use crate::render::{
     DrawReport, Drawer, GpuTextureSource, Lighting, SceneRenderer, TextureSource,
     resolve_bsp_material_input,
@@ -104,7 +113,11 @@ use crate::terrain_draw::TerrainRenderer;
 use crate::vendors::{VendorOverlayView, VendorTransactionContext, VendorsState, family_index};
 use crate::vfx::{PhaselockOrb, VfxRenderer, VfxState};
 use crate::viewmodel::{LoadoutVisuals, WeaponVisualSlot};
-use crate::weapon::{Gun, RangeSource, Shot, TraceTarget};
+use crate::weapon::{Gun, PawnTarget, RangeSource, Shot, ShotHit, WeaponSpec, WeaponStats};
+use crate::weapon_firing_data::{
+    DamageElement, ManufacturerQuirks, StatusEffectSpec, WeaponFireKind, WeaponFiringProfile,
+    WeaponPackageQuery, extract_firing_profile_from_package_objects,
+};
 use crate::world::{WorldFrame, WorldTick};
 
 pub mod script;
@@ -202,16 +215,816 @@ pub fn view_projection_fov(
     Some(projection.mul(&frame::view_matrix(view.eye, view.rotation)?))
 }
 
+// ------------------------------------------------------------------------------- firing profile & projectile helpers
+
+/// Human-readable label for [`WeaponFireKind`] used in CLI diagnostics and logs.
+pub const fn fire_kind_label(kind: WeaponFireKind) -> &'static str {
+    match kind {
+        WeaponFireKind::InstantHit => "InstantHit",
+        WeaponFireKind::LightBullet => "LightBullet",
+        WeaponFireKind::RocketProjectile => "RocketProjectile",
+        WeaponFireKind::Beam => "Beam",
+    }
+}
+
+/// Default elemental status effect duration (seconds) used when a rolled weapon card carries status DPS/chance
+/// without an explicit cooked `StatusEffectDefinition.BaseDuration` (Slag `8.0 s` live-observed in
+/// `WEAPON_PROJECTILES.md` §4; Fire/Shock/Corrosive defaults are **UNVERIFIED** host stand-ins).
+pub const fn default_status_duration_s(element: DamageElement) -> f64 {
+    match element {
+        DamageElement::Fire => 5.0,
+        DamageElement::Shock => 2.0,
+        DamageElement::Corrosive => 8.0,
+        DamageElement::Slag => SLAG_DEFAULT_DURATION_S,
+        DamageElement::Normal | DamageElement::Explosive => 0.0,
+    }
+}
+
+/// Builds a clean fallback [`WeaponFiringProfile`] from a [`LoadoutSlot`]'s manufacturer and card metadata when no
+/// cooked `.upk` packages are available (e.g. synthetic tests; manufacturer quirks & default durations **UNVERIFIED**).
+pub fn fallback_firing_profile_for_slot(slot: &LoadoutSlot) -> WeaponFiringProfile {
+    let mut profile = WeaponFiringProfile::default_hitscan();
+    let mfr_hint = if !slot.manufacturer.trim().is_empty() && !slot.manufacturer.eq_ignore_ascii_case("Unknown") {
+        slot.manufacturer.as_str()
+    } else {
+        slot.weapon_type_path.as_deref().unwrap_or("")
+    };
+    profile.quirks = ManufacturerQuirks::for_manufacturer_name(mfr_hint);
+    if let Some(elem) = slot.card_element.as_deref().map(DamageElement::from_str_lossy) {
+        profile.element = elem;
+    }
+    let status_dps = slot.card_status_dps.map(f64::from).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+    let status_chance = slot
+        .card_status_chance
+        .map(|c| (f64::from(c) / 100.0).clamp(0.0, 1.0))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+    if profile.element.has_status_effect() && (status_chance > 0.0 || status_dps > 0.0) {
+        let duration_s = default_status_duration_s(profile.element);
+        if duration_s > 0.0 {
+            profile.status = Some(StatusEffectSpec {
+                element: profile.element,
+                dps: status_dps,
+                duration_s,
+                base_chance: status_chance,
+            });
+        }
+    }
+    profile
+}
+
+/// Attaches `profile` to `slot.stats` and rebuilds `slot.gun` while preserving any current magazine/reserve ammo.
+pub fn attach_firing_profile_to_slot(slot: &mut LoadoutSlot, profile: WeaponFiringProfile) {
+    let prev_ammo = slot.gun.ammo();
+    slot.stats.firing_profile = profile;
+    let mut gun = Gun::new(Ok(slot.stats.clone()));
+    if let Some(a) = prev_ammo {
+        gun.sync_ammo(a.in_clip, a.total_ammo);
+    }
+    slot.gun = gun;
+}
+
+fn part_list_typer() -> SchemaTyper {
+    let mut typer = SchemaTyper::new_empty();
+    let _ = typer.add_text("WeightedParts=StructProperty:WeightedPart\n");
+    typer
+}
+
+fn find_export_ci(pkg: &Package, object_path: &str) -> Option<i32> {
+    if object_path.is_empty() {
+        return None;
+    }
+    for idx in 1..=pkg.exports.len() {
+        let Ok(export_i32) = i32::try_from(idx) else {
+            break;
+        };
+        if let Ok(p) = pkg.path_of(export_i32)
+            && p.eq_ignore_ascii_case(object_path)
+        {
+            return Some(export_i32);
+        }
+    }
+    pkg.find_export(object_path).ok().flatten()
+}
+
+fn export_class_short_name(pkg: &Package, export_idx: i32) -> String {
+    let Ok(obj) = pkg.object(export_idx) else {
+        return String::new();
+    };
+    if obj.class == 0 {
+        return String::new();
+    }
+    pkg.object(obj.class).map(|c| c.name.clone()).unwrap_or_default()
+}
+
+fn read_entries_with_typer(pkg: &Package, export_idx: i32, typer: &SchemaTyper) -> Option<Vec<PropEntry>> {
+    props::read_tagged(pkg, export_idx, 4, typer)
+        .or_else(|_| props::read_tagged(pkg, export_idx, 4, &props::NoArrayTypes))
+        .ok()
+        .map(|t| t.entries)
+}
+
+fn collect_weighted_part_paths(pkg: &Package, entries: &[PropEntry], field_name: &str, out: &mut Vec<String>) {
+    let Some(PropValue::Struct { fields, .. }) = entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(field_name))
+        .map(|e| &e.value)
+    else {
+        return;
+    };
+    let Some(PropValue::Array(items)) = fields
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case("WeightedParts"))
+        .map(|e| &e.value)
+    else {
+        return;
+    };
+    for item in items {
+        let PropValue::Struct { fields: wf, .. } = item else {
+            continue;
+        };
+        if let Some(PropValue::Object(r)) = wf
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case("Part"))
+            .map(|e| &e.value)
+            && *r != 0
+            && let Ok(path) = pkg.path_of(*r)
+            && !path.is_empty()
+            && !path.rsplit('.').next().unwrap_or(&path).to_ascii_lowercase().ends_with("_none")
+            && !out.iter().any(|existing| existing.eq_ignore_ascii_case(&path))
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn export_matches_slot_fragments(pkg: &Package, idx: i32, slot: &LoadoutSlot) -> bool {
+    let Ok(tagged) = props::read_tagged(pkg, idx, 4, &props::NoArrayTypes) else {
+        return false;
+    };
+    let entries = tagged.entries;
+    for e in &entries {
+        match (e.name.as_str(), &e.value) {
+            ("GestaltModeSkeletalMeshName", PropValue::Name(n) | PropValue::Str(n)) => {
+                if slot.gestalt_fragments.iter().any(|f| f.eq_ignore_ascii_case(n.trim())) {
+                    return true;
+                }
+            }
+            ("NongestaltSkeletalMesh", PropValue::Object(r)) if *r != 0 => {
+                if let Ok(ng_path) = pkg.path_of(*r) {
+                    let short = ng_path.rsplit('.').next().unwrap_or(&ng_path);
+                    if slot.nongestalt_meshes.iter().any(|m| m.eq_ignore_ascii_case(&ng_path))
+                        || slot.gestalt_fragments.iter().any(|f| f.eq_ignore_ascii_case(short))
+                    {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn part_matches_slot_fragments(pkg: &Package, part_path: &str, slot: &LoadoutSlot) -> bool {
+    let Some(idx) = find_export_ci(pkg, part_path) else {
+        return false;
+    };
+    export_matches_slot_fragments(pkg, idx, slot)
+}
+
+/// Resolves a rolled [`LoadoutSlot`]'s `(barrel_part, elemental_part)` UE3 object paths from `pkg` using the
+/// balance's `WeaponPartListCollection` / `RuntimePartListCollection` (`BarrelPartData` / `ElementalPartData`)
+/// and matching against `slot.gestalt_fragments` / `slot.nongestalt_meshes` / `slot.card_element` (**UNVERIFIED**
+/// host lookup helper; zero hardcoded per-gun names).
+pub fn resolve_slot_parts_from_package(pkg: &Package, slot: &LoadoutSlot) -> (Option<String>, Option<String>) {
+    let typer = part_list_typer();
+    let mut barrel_candidates: Vec<String> = Vec::new();
+    let mut elem_candidates: Vec<String> = Vec::new();
+
+    // 1. Walk WeaponBalanceDefinition -> BaseDefinition chain (up to 4 hops) collecting BarrelPartData / ElementalPartData.
+    // Child balances own their overridden part lists: never let a BaseDefinition clobber an already-populated slot list.
+    if let Some(mut cur_path) = slot.balance_path.clone() {
+        for _ in 0..4 {
+            let Some(bal_idx) = find_export_ci(pkg, &cur_path) else {
+                break;
+            };
+            let Some(bal_entries) = read_entries_with_typer(pkg, bal_idx, &typer) else {
+                break;
+            };
+            let mut level_barrels: Vec<String> = Vec::new();
+            let mut level_elems: Vec<String> = Vec::new();
+            // Inline RuntimePartListCollection (if present on balance).
+            if let Some(PropValue::Struct { fields, .. }) = bal_entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("RuntimePartListCollection"))
+                .map(|e| &e.value)
+            {
+                if barrel_candidates.is_empty() {
+                    collect_weighted_part_paths(pkg, fields, "BarrelPartData", &mut level_barrels);
+                }
+                if elem_candidates.is_empty() {
+                    collect_weighted_part_paths(pkg, fields, "ElementalPartData", &mut level_elems);
+                }
+            }
+            // Referenced WeaponPartListCollection object.
+            if let Some(PropValue::Object(r)) = bal_entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("WeaponPartListCollection"))
+                .map(|e| &e.value)
+                && *r != 0
+                && let Ok(coll_path) = pkg.path_of(*r)
+                && let Some(coll_idx) = find_export_ci(pkg, &coll_path)
+                && let Some(coll_entries) = read_entries_with_typer(pkg, coll_idx, &typer)
+            {
+                if barrel_candidates.is_empty() {
+                    collect_weighted_part_paths(pkg, &coll_entries, "BarrelPartData", &mut level_barrels);
+                }
+                if elem_candidates.is_empty() {
+                    collect_weighted_part_paths(pkg, &coll_entries, "ElementalPartData", &mut level_elems);
+                }
+            }
+            if barrel_candidates.is_empty() {
+                barrel_candidates = level_barrels;
+            }
+            if elem_candidates.is_empty() {
+                elem_candidates = level_elems;
+            }
+            if !barrel_candidates.is_empty() && !elem_candidates.is_empty() {
+                break;
+            }
+            let next_base = bal_entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("BaseDefinition"))
+                .and_then(|e| match e.value {
+                    PropValue::Object(r) if r != 0 => pkg.path_of(r).ok(),
+                    _ => None,
+                });
+            match next_base {
+                Some(b) if !b.eq_ignore_ascii_case(&cur_path) => cur_path = b,
+                _ => break,
+            }
+        }
+    }
+
+    let barrel = if barrel_candidates.len() == 1 {
+        Some(barrel_candidates.remove(0))
+    } else if !barrel_candidates.is_empty() {
+        barrel_candidates
+            .iter()
+            .find(|p| part_matches_slot_fragments(pkg, p, slot))
+            .cloned()
+            .or_else(|| barrel_candidates.into_iter().next())
+    } else {
+        None
+    };
+
+    let elem_hint = slot.card_element.as_deref().map(DamageElement::from_str_lossy);
+    let wants_element = elem_hint.is_some_and(|e| e != DamageElement::Normal);
+    let elemental = if elem_candidates.is_empty() {
+        None
+    } else if wants_element {
+        if elem_candidates.len() == 1 {
+            Some(elem_candidates.remove(0))
+        } else {
+            elem_candidates
+                .iter()
+                .find(|p| {
+                    elem_hint
+                        .is_some_and(|want| want != DamageElement::Normal && DamageElement::from_str_lossy(p) == want)
+                })
+                .or_else(|| elem_candidates.iter().find(|p| part_matches_slot_fragments(pkg, p, slot)))
+                .cloned()
+        }
+    } else {
+        // Non-elemental card: only bind an elemental part if the rolled weapon explicitly carries its mesh fragment.
+        elem_candidates
+            .iter()
+            .find(|p| part_matches_slot_fragments(pkg, p, slot))
+            .cloned()
+    };
+
+    if barrel.is_some() && (elemental.is_some() || !wants_element) {
+        return (barrel, elemental);
+    }
+
+    // 2. Fallback: match WeaponPartDefinition exports in `pkg` against `slot.gestalt_fragments` / `nongestalt_meshes`.
+    let mut found_barrel = barrel;
+    let mut found_elem = elemental;
+    if !slot.gestalt_fragments.is_empty() || !slot.nongestalt_meshes.is_empty() {
+        for idx in 1..=pkg.exports.len() {
+            if found_barrel.is_some() && (found_elem.is_some() || !wants_element) {
+                break;
+            }
+            let Ok(export_i32) = i32::try_from(idx) else {
+                break;
+            };
+            if !export_class_short_name(pkg, export_i32).eq_ignore_ascii_case("WeaponPartDefinition") {
+                continue;
+            }
+            let Ok(path) = pkg.path_of(export_i32) else {
+                continue;
+            };
+            let lower = path.to_ascii_lowercase();
+            let looks_barrel = lower.contains("barrel") && found_barrel.is_none();
+            let looks_elem = lower.contains("elemental") && found_elem.is_none() && wants_element;
+            if !looks_barrel && !looks_elem {
+                continue;
+            }
+            if export_matches_slot_fragments(pkg, export_i32, slot) {
+                if looks_barrel {
+                    found_barrel = Some(path);
+                } else if looks_elem {
+                    found_elem = Some(path);
+                }
+            }
+        }
+    }
+
+    (found_barrel, found_elem)
+}
+
+fn slot_query<'a>(
+    slot: &'a LoadoutSlot,
+    barrel_part: Option<&'a str>,
+    elemental_part: Option<&'a str>,
+) -> WeaponPackageQuery<'a> {
+    let elem_hint = slot.card_element.as_deref().map(DamageElement::from_str_lossy);
+    let status_dps = slot
+        .card_status_dps
+        .map(f64::from)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+    let status_chance = slot
+        .card_status_chance
+        .map(|c| (f64::from(c) / 100.0).clamp(0.0, 1.0))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+    let status_duration_s = if status_dps > 0.0 || status_chance > 0.0 {
+        elem_hint.map_or(0.0, default_status_duration_s)
+    } else {
+        0.0
+    };
+    let mut q = WeaponPackageQuery::new(slot.weapon_type_path.as_deref().unwrap_or(""));
+    q.barrel_part = barrel_part;
+    q.elemental_part = elemental_part;
+    q.manufacturer = Some(slot.manufacturer.as_str());
+    q.element_hint = elem_hint;
+    q.card_damage = slot.stats.damage;
+    q.status_dps = status_dps;
+    q.status_duration_s = status_duration_s;
+    q.status_chance = status_chance;
+    q
+}
+
+/// Extracts a generic, part-driven [`WeaponFiringProfile`] for `slot` from its owning package `primary_pkg` and
+/// optional base `startup_pkg` (used for `Default__<Class>` defaults and cross-package base `WeaponTypeDefinition`
+/// inheritance on DLC weapons).
+pub fn extract_slot_firing_profile_from_packages(
+    slot: &LoadoutSlot,
+    primary_pkg: &Package,
+    startup_pkg: Option<&Package>,
+    explicit_parts: Option<&[(String, String)]>,
+) -> WeaponFiringProfile {
+    let (explicit_barrel, explicit_elem) = match explicit_parts {
+        Some(parts) => (
+            parts
+                .iter()
+                .find(|(s, _)| s.eq_ignore_ascii_case("Barrel"))
+                .map(|(_, p)| p.clone()),
+            parts
+                .iter()
+                .find(|(s, _)| s.eq_ignore_ascii_case("Elemental"))
+                .map(|(_, p)| p.clone()),
+        ),
+        None => (None, None),
+    };
+
+    let (mut barrel, mut elem) = (explicit_barrel, explicit_elem);
+    if barrel.is_none() || (elem.is_none() && slot.card_element.is_some()) {
+        let (b, e) = resolve_slot_parts_from_package(primary_pkg, slot);
+        if barrel.is_none() {
+            barrel = b;
+        }
+        if elem.is_none() {
+            elem = e;
+        }
+        if (barrel.is_none() || (elem.is_none() && slot.card_element.is_some()))
+            && let Some(sp) = startup_pkg
+            && !std::ptr::eq(primary_pkg, sp)
+        {
+            let (sb, se) = resolve_slot_parts_from_package(sp, slot);
+            if barrel.is_none() {
+                barrel = sb;
+            }
+            if elem.is_none() {
+                elem = se;
+            }
+        }
+    }
+
+    let query = slot_query(slot, barrel.as_deref(), elem.as_deref());
+    let defaults = startup_pkg.or(Some(primary_pkg));
+    let mut profile = extract_firing_profile_from_package_objects(primary_pkg, defaults, &query);
+
+    // Cross-package DLC weapon: WeaponTypeDefinition often lives in Startup.upk while the unique barrel/firing mode
+    // lives in the DLC package. Merge WeaponType defaults from Startup.upk without overriding DLC barrel firing mode.
+    if let Some(sp) = startup_pkg
+        && !std::ptr::eq(primary_pkg, sp)
+    {
+        let wt_in_primary = slot
+            .weapon_type_path
+            .as_deref()
+            .is_some_and(|wt| find_export_ci(primary_pkg, wt).is_some());
+        if !wt_in_primary {
+            let base = extract_firing_profile_from_package_objects(sp, Some(sp), &query);
+            let default_hitscan = WeaponFiringProfile::default_hitscan();
+            if (profile.max_range_uu - default_hitscan.max_range_uu).abs() < 1e-6 {
+                profile.max_range_uu = base.max_range_uu;
+            }
+            if profile.quirks.dahl_ads_burst_count == 0 {
+                profile.quirks.dahl_ads_burst_count = base.quirks.dahl_ads_burst_count;
+            }
+            profile.quirks.hyperion_reverse_recoil |= base.quirks.hyperion_reverse_recoil;
+            profile.quirks.jakobs_semi_auto |= base.quirks.jakobs_semi_auto;
+            if !profile.quirks.tediore_reload_throw.enabled && base.quirks.tediore_reload_throw.enabled {
+                profile.quirks.tediore_reload_throw = base.quirks.tediore_reload_throw;
+            }
+            if !profile.spin_up.spins_up_to_full_rate && base.spin_up.spins_up_to_full_rate {
+                profile.spin_up = base.spin_up;
+            }
+            let primary_had_custom_fm = profile.fire_kind != WeaponFireKind::InstantHit
+                || profile.impact_splash.is_some()
+                || !profile.pattern.lines.is_empty()
+                || profile.trace_extent_uu > 0.0
+                || profile.air_friction != 0.0
+                || profile.max_bounces > 0;
+            if !primary_had_custom_fm {
+                profile.fire_kind = base.fire_kind;
+                profile.speed_uu_s = base.speed_uu_s;
+                profile.air_friction = base.air_friction;
+                profile.gravity_scale = base.gravity_scale;
+                profile.trace_extent_uu = base.trace_extent_uu;
+                profile.max_lifetime_s = base.max_lifetime_s;
+                profile.pattern = base.pattern;
+                profile.impact_splash = base.impact_splash;
+                profile.max_bounces = base.max_bounces;
+            }
+            if profile.element == DamageElement::Normal && base.element != DamageElement::Normal {
+                profile.element = base.element;
+            }
+            if profile.status.is_none() && base.status.is_some() {
+                profile.status = base.status;
+            }
+        }
+    }
+
+    profile
+}
+
+/// Extracts and attaches a generic part-driven [`WeaponFiringProfile`] onto every slot in `loadout` from the
+/// installed cooked `.upk` packages (using `Startup.upk` only when `scope == BaseStartupOnly`, and also loading the
+/// owning DLC `.upk` for any DLC balance when `scope == BaseAndDlc`). Falls back cleanly to
+/// [`fallback_firing_profile_for_slot`] when packages are absent (e.g. synthetic tests).
+pub fn populate_loadout_firing_profiles(
+    loadout: &mut PlayLoadout,
+    cooked_or_install: &std::path::Path,
+    scope: WeaponRegistryScope,
+    weapon_override_spec: Option<&WeaponSpec>,
+) {
+    let startup_path = crate::loadout::discover_weapon_packages(cooked_or_install, WeaponRegistryScope::BaseStartupOnly)
+        .into_iter()
+        .next();
+    let startup_pkg = startup_path.as_deref().and_then(|p| Package::load(p).ok());
+
+    let mut balance_to_pkg_path: DetMap<String, PathBuf> = DetMap::new();
+    let needs_dlc_catalog = scope == WeaponRegistryScope::BaseAndDlc
+        && loadout.slots.iter().any(|slot| {
+            slot.balance_path.as_deref().is_some_and(|bp| {
+                startup_pkg
+                    .as_deref()
+                    .is_none_or(|sp| find_export_ci(sp, bp).is_none())
+            })
+        });
+    if needs_dlc_catalog
+        && let Ok(catalog) = crate::loadout::list_weapon_balances(cooked_or_install, WeaponRegistryScope::BaseAndDlc)
+    {
+        for entry in catalog {
+            if !entry.source_package.as_os_str().is_empty() {
+                balance_to_pkg_path.insert(entry.balance_path.to_ascii_lowercase(), entry.source_package);
+            }
+        }
+    }
+    let mut extra_pkgs: DetMap<PathBuf, Arc<Package>> = DetMap::new();
+
+    for (idx, slot) in loadout.slots.iter_mut().enumerate() {
+        let explicit_parts = if idx == 0 {
+            weapon_override_spec.map(|s| s.parts.as_slice())
+        } else {
+            None
+        };
+        let owner_path = slot
+            .balance_path
+            .as_deref()
+            .and_then(|bp| balance_to_pkg_path.get(&bp.to_ascii_lowercase()))
+            .cloned();
+        let owner_pkg = owner_path.and_then(|p| {
+            if startup_path.as_ref() == Some(&p) {
+                startup_pkg.clone()
+            } else if let Some(cached) = extra_pkgs.get(&p) {
+                Some(Arc::clone(cached))
+            } else {
+                let loaded = Package::load(&p).ok()?;
+                extra_pkgs.insert(p, Arc::clone(&loaded));
+                Some(loaded)
+            }
+        });
+        let primary = owner_pkg.as_deref().or(startup_pkg.as_deref());
+        let profile = match primary {
+            Some(pkg) => extract_slot_firing_profile_from_packages(
+                slot,
+                pkg,
+                startup_pkg.as_deref(),
+                explicit_parts,
+            ),
+            None => fallback_firing_profile_for_slot(slot),
+        };
+        attach_firing_profile_to_slot(slot, profile);
+    }
+}
+
+/// Extracts a [`WeaponFiringProfile`] for a standalone `--weapon FILE` [`WeaponSpec`] from `Startup.upk` (falling back
+/// cleanly to manufacturer quirks + hitscan when packages are absent).
+pub fn extract_weapon_spec_firing_profile(
+    cooked_or_install: &std::path::Path,
+    spec: &WeaponSpec,
+    stats: &WeaponStats,
+) -> WeaponFiringProfile {
+    let barrel = spec
+        .parts
+        .iter()
+        .find(|(s, _)| s.eq_ignore_ascii_case("Barrel"))
+        .map(|(_, p)| p.as_str());
+    let elem = spec
+        .parts
+        .iter()
+        .find(|(s, _)| s.eq_ignore_ascii_case("Elemental"))
+        .map(|(_, p)| p.as_str());
+    let mut query = WeaponPackageQuery::new(&spec.definition);
+    query.barrel_part = barrel;
+    query.elemental_part = elem;
+    query.manufacturer = spec.manufacturer.as_deref();
+    query.card_damage = stats.damage;
+    if let Some(startup_path) =
+        crate::loadout::discover_weapon_packages(cooked_or_install, WeaponRegistryScope::BaseStartupOnly)
+            .into_iter()
+            .next()
+        && let Ok(pkg) = Package::load(&startup_path)
+    {
+        return extract_firing_profile_from_package_objects(&pkg, Some(&pkg), &query);
+    }
+    let mut fallback = WeaponFiringProfile::default_hitscan();
+    if let Some(mfr) = spec.manufacturer.as_deref() {
+        fallback.quirks = ManufacturerQuirks::for_manufacturer_name(mfr);
+    } else {
+        fallback.quirks = ManufacturerQuirks::for_manufacturer_name(&spec.definition);
+    }
+    fallback
+}
+
+/// Per-frame live projectile & explosion visual samples published from [`PlayWorld`] to [`PlayDrawer`] over
+/// [`ActionBridge`] (zero overhead when no projectiles or explosions are active; lane W2B, **UNVERIFIED**).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProjectileVisualFrame {
+    pub samples: Vec<ProjectileRenderSample>,
+    pub explosions: Vec<ExplosionVfxEvent>,
+    pub impacts: Vec<([f32; 3], [f32; 3], DamageElement)>,
+    pub elemental_tracers: Vec<([f32; 3], [f32; 3], DamageElement)>,
+}
+
+impl ProjectileVisualFrame {
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+            && self.explosions.is_empty()
+            && self.impacts.is_empty()
+            && self.elemental_tracers.is_empty()
+    }
+}
+
+/// Source channel of a host-side projectile or elemental status damage event (lane W2B; **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectileDamageKind {
+    Direct,
+    Splash,
+    StatusDot,
+}
+
+/// One live damage event applied to a host target by [`ProjectileWorld`] or [`TargetStatusTracker`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectileDamageEvent {
+    pub step: u64,
+    pub target: ObjRef,
+    pub target_name: String,
+    pub kind: ProjectileDamageKind,
+    pub element: DamageElement,
+    pub damage: f64,
+    pub is_crit: bool,
+    pub killed: bool,
+}
+
+/// Hard cap on retained [`ProjectileDamageEvent`] log entries in [`PlayWorld`] so long runs stay bounded.
+const MAX_PROJECTILE_DAMAGE_LOG: usize = 512;
+
+/// Host-side combat target registry mapping live enemy snapshots and synthetic test targets to deterministic
+/// [`ObjRef`] handles for [`ProjectileWorld`] and [`TargetStatusTracker`] (host stand-in, **UNVERIFIED**).
+struct HostCombatTarget {
+    obj: ObjRef,
+    name: String,
+    location: V3,
+    shape: Shape,
+    hp: f64,
+    max_hp: f64,
+    surface: TargetSurface,
+    alive: bool,
+    present: bool,
+    from_snapshot: bool,
+}
+
+struct HostTargetRegistry {
+    space: ObjectSpace,
+    dummy_cls: ClassId,
+    targets: Vec<HostCombatTarget>,
+}
+
+impl HostTargetRegistry {
+    fn new() -> Self {
+        let mut space = ObjectSpace::new();
+        let dummy_cls = space
+            .classes
+            .define("OpenWillow.HostCombatTarget", None, Vec::new())
+            .expect("synthetic HostCombatTarget class");
+        Self { space, dummy_cls, targets: Vec::new() }
+    }
+
+    fn register(
+        &mut self,
+        name: impl Into<String>,
+        location: V3,
+        shape: Shape,
+        max_hp: f64,
+        surface: TargetSurface,
+        from_snapshot: bool,
+    ) -> ObjRef {
+        let name = name.into();
+        let hp = if max_hp.is_finite() && max_hp > 0.0 { max_hp } else { 100.0 };
+        let idx = self.targets.len();
+        let obj = self
+            .space
+            .alloc(self.dummy_cls, &format!("Target_{idx}"), None, Origin::Runtime)
+            .expect("allocate HostCombatTarget");
+        self.targets.push(HostCombatTarget {
+            obj,
+            name,
+            location,
+            shape,
+            hp,
+            max_hp: hp,
+            surface,
+            alive: true,
+            present: true,
+            from_snapshot,
+        });
+        obj
+    }
+
+    /// Synchronizes snapshot-backed targets from `snaps`, pruning any despawned/hidden snapshot enemies so they never
+    /// leave ghost hitboxes and re-applying locally killed dead pose state back onto `snaps` so killed enemies do not
+    /// snap back to `Alive` on the next `GameplayWorld` tick (host stand-in, **UNVERIFIED**).
+    fn sync_from_pawn_snapshots(&mut self, snaps: &mut [WorldPawnSnapshot]) {
+        for target in &mut self.targets {
+            if target.from_snapshot {
+                target.present = false;
+            }
+        }
+        for snap in snaps.iter_mut() {
+            if snap.role != PawnRole::Enemy
+                || !snap.visible.unwrap_or(true)
+                || world_sync::is_friendly_npc_hint(&snap.actor.path, snap.actor.archetype.as_deref())
+            {
+                continue;
+            }
+            let loc_f = snap.actor.location;
+            if !loc_f.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let loc = [f64::from(loc_f[0]), f64::from(loc_f[1]), f64::from(loc_f[2])];
+            if let Some(existing) = self.targets.iter_mut().find(|t| t.from_snapshot && t.name == snap.actor.path) {
+                existing.location = loc;
+                existing.present = true;
+                if snap.pose_state == PawnPoseState::Dead {
+                    existing.alive = false;
+                } else if !existing.alive {
+                    // Preserve local projectile/splash/DOT kill across GameplayWorld snapshot refreshes.
+                    snap.pose_state = PawnPoseState::Dead;
+                }
+            } else if snap.pose_state == PawnPoseState::Alive {
+                self.register(
+                    snap.actor.path.clone(),
+                    loc,
+                    crate::play::world_sync::FALLBACK_ENEMY_SHAPE,
+                    100.0,
+                    TargetSurface::Flesh,
+                    true,
+                );
+            }
+        }
+    }
+
+    fn collect_pawn_targets(&self) -> Vec<PawnTarget> {
+        self.targets
+            .iter()
+            .filter(|t| t.alive && t.present)
+            .map(|t| match t.shape {
+                Shape::Capsule { radius, half_height } => PawnTarget::capsule(t.obj, t.location, radius, half_height),
+                Shape::Cylinder { radius, half_height } => PawnTarget::cylinder(t.obj, t.location, radius, half_height),
+                _ => PawnTarget::cylinder(t.obj, t.location, 42.0, 82.0),
+            })
+            .collect()
+    }
+
+    fn target_surface(&self, target: ObjRef) -> TargetSurface {
+        self.targets
+            .iter()
+            .find(|t| t.obj == target)
+            .map_or(TargetSurface::Flesh, |t| t.surface)
+    }
+
+    fn target_health(&self, target: ObjRef) -> Option<f64> {
+        self.targets.iter().find(|t| t.obj == target).map(|t| t.hp)
+    }
+
+    fn apply_damage(&mut self, target: ObjRef, damage: f64) -> Option<(String, f64, f64, bool)> {
+        if !(damage.is_finite() && damage >= 0.0) {
+            return None;
+        }
+        let entry = self.targets.iter_mut().find(|t| t.obj == target && t.alive)?;
+        let before = entry.hp;
+        entry.hp = (entry.hp - damage).max(0.0);
+        let killed = before > 0.0 && entry.hp <= 0.0;
+        if killed {
+            entry.alive = false;
+        }
+        Some((entry.name.clone(), entry.hp, entry.max_hp, killed))
+    }
+}
+
+/// Linear HDR RGB glow color for each Borderlands 2 damage element (clean-room host approximation, **UNVERIFIED**).
+pub const fn element_vfx_color(element: DamageElement) -> [f32; 3] {
+    match element {
+        DamageElement::Normal => [2.4, 1.75, 0.65],
+        DamageElement::Fire => [3.4, 1.05, 0.20],
+        DamageElement::Shock => [0.45, 1.95, 3.80],
+        DamageElement::Corrosive => [0.85, 3.30, 0.30],
+        DamageElement::Slag => [2.45, 0.45, 3.60],
+        DamageElement::Explosive => [3.60, 1.85, 0.32],
+    }
+}
+
+/// True when `gun` carries any Wave-1 part-driven firing profile feature (in-flight bullets/rockets, splash, status,
+/// pattern lines, wide trace extent, bounces/splits, spin-up, or Dahl/Hyperion/Jakobs/Tediore manufacturer quirks).
+fn gun_uses_projectile_pipeline(gun: &Gun) -> bool {
+    let Ok(ws) = gun.stats() else {
+        return false;
+    };
+    let p = &ws.firing_profile;
+    p.fire_kind != WeaponFireKind::InstantHit
+        || p.impact_splash.is_some()
+        || p.status.is_some()
+        || p.quirks.tediore_reload_throw.enabled
+        || p.quirks.dahl_ads_burst_count > 0
+        || p.quirks.hyperion_reverse_recoil
+        || p.quirks.jakobs_semi_auto
+        || p.spin_up.spins_up_to_full_rate
+        || !p.pattern.lines.is_empty()
+        || p.trace_extent_uu > 0.0
+        || p.max_bounces > 0
+        || p.split_after_s.is_some()
+        || p.element != DamageElement::Normal
+}
+
 // ------------------------------------------------------------------------------------------------------ input
 
 /// Bridge carrying one-shot `E`/`R`/`F`, `1`..`4` slot selection, mouse-wheel slot cycle presses,
-/// modal-menu cursor release state, and Inventory mouse commands between [`InputCollector`], [`PlayDrawer`],
-/// and [`PlayWorld::step`] without altering `PlayInput` or `app.rs` (lanes H-PLAY-SYNC, G4, INV3, P5).
+/// modal-menu cursor release state, ADS hold state, live projectile visuals, and Inventory mouse commands between
+/// [`InputCollector`], [`PlayDrawer`], and [`PlayWorld::step`] without altering `PlayInput` or `app.rs`
+/// (lanes H-PLAY-SYNC, G4, INV3, P5, W2B).
 #[derive(Debug, Clone, Default)]
 pub struct ActionBridge {
     pending: Arc<Mutex<PlayActions>>,
     pending_inv_mouse: Arc<Mutex<Vec<InventoryMouseCommand>>>,
     modal_open: Arc<AtomicBool>,
+    ads_held: Arc<AtomicBool>,
+    projectile_visuals: Arc<Mutex<ProjectileVisualFrame>>,
 }
 
 impl ActionBridge {
@@ -224,6 +1037,52 @@ impl ActionBridge {
     /// True when a modal overlay (Vendor or Inventory) is open and wants the cursor released.
     pub fn is_modal_open(&self) -> bool {
         self.modal_open.load(Ordering::Relaxed)
+    }
+
+    /// Publishes whether the player is currently holding right mouse button to aim down sights (lane W2B).
+    pub fn set_ads_held(&self, held: bool) {
+        self.ads_held.store(held, Ordering::Relaxed);
+    }
+
+    /// True while right mouse button ADS is held during interactive play.
+    pub fn is_ads_held(&self) -> bool {
+        self.ads_held.load(Ordering::Relaxed)
+    }
+
+    /// Publishes this frame's active projectile samples, explosions, and elemental tracers for [`PlayDrawer`].
+    ///
+    /// Always replaces `samples` (so expired projectiles clear immediately rather than lingering stale) and caps
+    /// transient event queues so skipped/minimized frames never grow unbounded.
+    pub fn push_projectile_visuals(&self, frame: ProjectileVisualFrame) {
+        const MAX_QUEUED_EXPLOSIONS: usize = 64;
+        const MAX_QUEUED_IMPACTS: usize = 256;
+        const MAX_QUEUED_TRACERS: usize = 256;
+        fn extend_capped<T>(dst: &mut Vec<T>, src: Vec<T>, cap: usize) {
+            if src.is_empty() {
+                return;
+            }
+            dst.extend(src);
+            if dst.len() > cap {
+                let drop = dst.len() - cap;
+                dst.drain(0..drop);
+            }
+        }
+        if let Ok(mut slot) = self.projectile_visuals.lock() {
+            slot.samples = frame.samples;
+            extend_capped(&mut slot.explosions, frame.explosions, MAX_QUEUED_EXPLOSIONS);
+            extend_capped(&mut slot.impacts, frame.impacts, MAX_QUEUED_IMPACTS);
+            extend_capped(&mut slot.elemental_tracers, frame.elemental_tracers, MAX_QUEUED_TRACERS);
+        }
+    }
+
+    /// Drains any pending projectile/explosion visual frame queued by [`PlayWorld`].
+    pub fn take_projectile_visuals(&self) -> Option<ProjectileVisualFrame> {
+        let mut slot = self.projectile_visuals.lock().ok()?;
+        if slot.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut *slot))
+        }
     }
 
     /// Records any pressed flags and slot-selection changes from `actions`.
@@ -335,6 +1194,8 @@ pub struct InputCollector {
     look: bool,
     /// Temporary drag-look while holding right mouse button with the cursor ungrabbed (`!self.look`).
     drag_look: bool,
+    /// Aim-down-sights held (right mouse button while cursor is grabbed in interactive play; lane W2B).
+    ads_held: bool,
     /// Held arrow keys for keyboard look backup (yaw left/right, pitch up/down).
     arrow_left: bool,
     arrow_right: bool,
@@ -424,6 +1285,11 @@ impl InputCollector {
         self.drag_look
     }
 
+    /// Whether right-mouse Aim Down Sights (ADS) is currently held while cursor-grabbed (lane W2B).
+    pub fn is_ads_held(&self) -> bool {
+        self.ads_held
+    }
+
     /// The host says whether mouse motion should turn the view (the cursor is grabbed, or grabbing was refused and
     /// the raw motion is used with a visible cursor).
     /// With the cursor let go (Escape, focus lost, a refused grab with no fallback) the trigger is let go too, so a
@@ -438,6 +1304,10 @@ impl InputCollector {
             }
             self.held.fire = false;
             self.fire_press = false;
+            self.ads_held = false;
+            if let Some(bridge) = &self.action_bridge {
+                bridge.set_ads_held(false);
+            }
         }
     }
 
@@ -619,18 +1489,35 @@ impl InputCollector {
         }
     }
 
-    /// The right mouse button: while the cursor is ungrabbed (`!self.look`), holding it temporarily enables
+    /// The right mouse button: while grabbed (`self.look`), holding it engages Aim Down Sights (ADS, driving Dahl
+    /// burst mode and tightened weapon bob; lane W2B). While ungrabbed (`!self.look`), holding it temporarily enables
     /// drag-look without needing cursor grab or confinement.
     pub fn right_button(&mut self, down: bool) {
         if !down {
+            self.ads_held = false;
+            if let Some(bridge) = &self.action_bridge {
+                bridge.set_ads_held(false);
+            }
             if self.drag_look {
                 self.drag_look = false;
                 if !self.look {
                     self.turn = [0.0; 2];
                 }
             }
-        } else if self.interactive && !self.look && !self.wants_cursor_released() {
-            self.drag_look = true;
+        } else if self.wants_cursor_released() {
+            self.ads_held = false;
+            if let Some(bridge) = &self.action_bridge {
+                bridge.set_ads_held(false);
+            }
+        } else if self.interactive {
+            if self.look {
+                self.ads_held = true;
+                if let Some(bridge) = &self.action_bridge {
+                    bridge.set_ads_held(true);
+                }
+            } else {
+                self.drag_look = true;
+            }
         }
     }
 
@@ -643,6 +1530,10 @@ impl InputCollector {
         self.arrow_up = false;
         self.arrow_down = false;
         self.drag_look = false;
+        self.ads_held = false;
+        if let Some(bridge) = &self.action_bridge {
+            bridge.set_ads_held(false);
+        }
         self.turn = [0.0; 2];
         self.interact = false;
         self.reload = false;
@@ -712,6 +1603,10 @@ impl InputCollector {
         out.fire = self.held.fire || pressed;
         out.jump = std::mem::take(&mut self.jump);
         if let Some(bridge) = &self.action_bridge {
+            if self.wants_cursor_released() {
+                self.ads_held = false;
+            }
+            bridge.set_ads_held(self.ads_held);
             let mut actions = PlayActions::new(
                 std::mem::take(&mut self.interact),
                 std::mem::take(&mut self.reload),
@@ -918,6 +1813,26 @@ pub struct PlayWorld {
     fov_deg: f64,
     /// Host-side lifted enemy snapshot `(actor.path, original_z)` when `phaselock_play` locked an enemy without VM lift.
     locked_phaselock_enemy: Option<(String, f32)>,
+    /// True while Aim Down Sights (right mouse button) is held (drives Dahl ADS burst & bob tightening; lane W2B).
+    ads_held: bool,
+    /// Deterministic Wave-1 projectile world (light bullets, gyrojets, rockets, Tediore throws, bounces/splits; lane W2B).
+    projectile_world: ProjectileWorld,
+    /// Deterministic Wave-1 per-target elemental DOT (`0.33 s` clock) & Slag `2x` tracker (lane W2B).
+    status_tracker: TargetStatusTracker,
+    /// `FiringPatternLines` cursor advanced per pellet by [`ProjectileWorld::spawn_shot`] (reset on weapon switch).
+    projectile_pattern_index: i32,
+    /// Cached empty collision world used when gating trigger/burst/spin-up through [`Gun::step_combat`].
+    empty_collision: CollisionWorld,
+    /// Dedicated deterministic RNG stream for trigger gating so `loadout_rng` stays deterministic for projectile patterns/procs.
+    trigger_rng: GameRng,
+    /// Host-side combat target registry for projectile direct/splash/DOT hit resolution (host stand-in, **UNVERIFIED**).
+    target_registry: HostTargetRegistry,
+    /// Bounded log of recent projectile direct, splash, and elemental DOT damage events (lane W2B).
+    projectile_damage_log: Vec<ProjectileDamageEvent>,
+    /// Most recent tick's active projectile render samples (accessible headlessly and published to [`PlayDrawer`]).
+    last_projectile_samples: Vec<ProjectileRenderSample>,
+    /// Most recent frame's projectile explosion VFX events (accessible headlessly and published to [`PlayDrawer`]).
+    last_projectile_explosions: Vec<ExplosionVfxEvent>,
 }
 
 impl PlayWorld {
@@ -1002,6 +1917,16 @@ impl PlayWorld {
             last_emitted_loadout_revision: 0,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
             locked_phaselock_enemy: None,
+            ads_held: false,
+            projectile_world: ProjectileWorld::new(),
+            status_tracker: TargetStatusTracker::new(),
+            projectile_pattern_index: 0,
+            empty_collision: CollisionWorld::new(Vec::new()),
+            trigger_rng: GameRng::from_world_seed(0x5349_5246, ow_core::ParityMode::Off),
+            target_registry: HostTargetRegistry::new(),
+            projectile_damage_log: Vec::new(),
+            last_projectile_samples: Vec::new(),
+            last_projectile_explosions: Vec::new(),
         }
     }
 
@@ -1139,6 +2064,66 @@ impl PlayWorld {
     /// Current monotonic loadout revision counter.
     pub fn loadout_revision(&self) -> u64 {
         self.loadout_revision
+    }
+
+    /// Explicitly sets Aim Down Sights (ADS) hold state (for headless/scripted tests without a window; lane W2B).
+    pub fn set_ads_held(&mut self, ads: bool) {
+        self.ads_held = ads;
+        self.gun.set_aiming_down_sights(ads);
+    }
+
+    /// True while Aim Down Sights (ADS) is held.
+    pub fn ads_held(&self) -> bool {
+        self.ads_held
+    }
+
+    /// Read-only view of the active held [`Gun`].
+    pub fn gun(&self) -> &Gun {
+        &self.gun
+    }
+
+    /// Read-only view of the live [`ProjectileWorld`] simulation.
+    pub fn projectile_world(&self) -> &ProjectileWorld {
+        &self.projectile_world
+    }
+
+    /// Read-only view of the live elemental [`TargetStatusTracker`].
+    pub fn status_tracker(&self) -> &TargetStatusTracker {
+        &self.status_tracker
+    }
+
+    /// Registers a targetable host enemy/dummy in [`PlayWorld`]'s projectile target registry and returns its
+    /// deterministic [`ObjRef`] handle (host stand-in for testing & non-VM combat targets, **UNVERIFIED**).
+    pub fn register_projectile_target(
+        &mut self,
+        name: impl Into<String>,
+        location: V3,
+        shape: Shape,
+        max_hp: f64,
+        surface: TargetSurface,
+    ) -> ObjRef {
+        self.target_registry
+            .register(name, location, shape, max_hp, surface, false)
+    }
+
+    /// Current HP of a registered projectile combat target, if present.
+    pub fn target_health(&self, target: ObjRef) -> Option<f64> {
+        self.target_registry.target_health(target)
+    }
+
+    /// Bounded log of projectile direct, splash, and elemental DOT damage events recorded during this run.
+    pub fn projectile_damage_log(&self) -> &[ProjectileDamageEvent] {
+        &self.projectile_damage_log
+    }
+
+    /// Active projectile render samples from the latest simulation frame.
+    pub fn last_projectile_samples(&self) -> &[ProjectileRenderSample] {
+        &self.last_projectile_samples
+    }
+
+    /// Explosion VFX events emitted during the latest simulation frame.
+    pub fn last_projectile_explosions(&self) -> &[ExplosionVfxEvent] {
+        &self.last_projectile_explosions
     }
 
     /// Connects an [`ActionBridge`] populated by [`InputCollector::take`] so interactive `E`/`R`/`F` presses reach
@@ -1289,6 +2274,7 @@ impl PlayWorld {
             }
             self.gun = updated_gun.clone();
             self.pending_gun_swap = Some(updated_gun);
+            self.projectile_pattern_index = 0;
             *frame_arms_action = Some(ArmsAction::Equip);
         }
     }
@@ -1697,6 +2683,7 @@ impl PlayWorld {
             if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
                 self.gun = slot.gun.clone();
                 self.pending_gun_swap = Some(slot.gun.clone());
+                self.projectile_pattern_index = 0;
             }
             *frame_arms_action = Some(ArmsAction::Equip);
         }
@@ -1808,6 +2795,405 @@ impl PlayWorld {
         }
         stats.shots.push((shot, label));
     }
+
+    fn active_weapon_source_id(&self) -> Option<u32> {
+        self.loadout
+            .as_ref()
+            .map(|l| u32::try_from(l.active_index() + 1).unwrap_or(1))
+    }
+
+    fn push_damage_event(&mut self, evt: ProjectileDamageEvent) {
+        if self.projectile_damage_log.len() >= MAX_PROJECTILE_DAMAGE_LOG {
+            self.projectile_damage_log.remove(0);
+        }
+        self.projectile_damage_log.push(evt);
+    }
+
+    fn mark_snapshot_dead_if_needed(&mut self, target_name: &str) {
+        if let Some(snaps) = self.last_pawn_snapshots.as_mut() {
+            for snap in snaps.iter_mut() {
+                if snap.actor.path == target_name {
+                    snap.pose_state = PawnPoseState::Dead;
+                }
+            }
+        }
+    }
+
+    fn apply_direct_hit(
+        &mut self,
+        step: u64,
+        hit: &DirectHitEvent,
+        source_weapon_id: Option<u32>,
+        frame_impacts: &mut Vec<([f32; 3], [f32; 3], DamageElement)>,
+    ) {
+        frame_impacts.push((
+            [hit.point[0] as f32, hit.point[1] as f32, hit.point[2] as f32],
+            [hit.normal[0] as f32, hit.normal[1] as f32, hit.normal[2] as f32],
+            hit.element,
+        ));
+        let Some(target) = hit.target else {
+            return;
+        };
+        let surface = self.target_registry.target_surface(target);
+        let slag_mult = self.status_tracker.slag_damage_multiplier(target, hit.element);
+        let surf_mult = element_surface_multiplier(hit.element, surface);
+        let crit_mult = if hit.is_crit { 2.0 } else { 1.0 }; // host stand-in crit multiplier (UNVERIFIED)
+        let final_dmg = hit.damage * slag_mult * surf_mult * crit_mult;
+        if let Some((name, hp_after, max_hp, killed)) = self.target_registry.apply_damage(target, final_dmg) {
+            {
+                let mut stats = self.stats.borrow_mut();
+                stats.combat_hits = stats.combat_hits.saturating_add(1);
+                if killed {
+                    stats.combat_kills = stats.combat_kills.saturating_add(1);
+                }
+            }
+            if killed {
+                self.status_tracker.clear_target(target);
+                self.mark_snapshot_dead_if_needed(&name);
+            } else if let Some(spec) = hit.status {
+                self.status_tracker
+                    .roll_and_apply(target, spec, 1.0, 1.0, source_weapon_id, &mut self.loadout_rng);
+            }
+            if self.echo {
+                let crit_tag = if hit.is_crit { " CRIT" } else { "" };
+                let kill_tag = if killed { " [KILLED]" } else { "" };
+                println!(
+                    "hit [{}]{crit_tag} {} dmg on {name} (HP {}/{}){kill_tag}",
+                    hit.element.label(),
+                    ow_core::fmt::fmt_f(final_dmg, 1),
+                    ow_core::fmt::fmt_f(hp_after, 1),
+                    ow_core::fmt::fmt_f(max_hp, 1),
+                );
+            }
+            self.push_damage_event(ProjectileDamageEvent {
+                step,
+                target,
+                target_name: name,
+                kind: ProjectileDamageKind::Direct,
+                element: hit.element,
+                damage: final_dmg,
+                is_crit: hit.is_crit,
+                killed,
+            });
+        }
+    }
+
+    fn apply_splash_hit(&mut self, step: u64, hit: &SplashHitEvent, source_weapon_id: Option<u32>) {
+        let surface = self.target_registry.target_surface(hit.target);
+        let slag_mult = self.status_tracker.slag_damage_multiplier(hit.target, hit.element);
+        let surf_mult = element_surface_multiplier(hit.element, surface);
+        let final_dmg = hit.damage * slag_mult * surf_mult;
+        if let Some((name, hp_after, max_hp, killed)) = self.target_registry.apply_damage(hit.target, final_dmg) {
+            {
+                let mut stats = self.stats.borrow_mut();
+                stats.combat_hits = stats.combat_hits.saturating_add(1);
+                if killed {
+                    stats.combat_kills = stats.combat_kills.saturating_add(1);
+                }
+            }
+            if killed {
+                self.status_tracker.clear_target(hit.target);
+                self.mark_snapshot_dead_if_needed(&name);
+            } else if let Some(spec) = hit.status {
+                self.status_tracker.roll_and_apply(
+                    hit.target,
+                    spec,
+                    1.0,
+                    hit.status_radius_scale,
+                    source_weapon_id,
+                    &mut self.loadout_rng,
+                );
+            }
+            if self.echo {
+                let kill_tag = if killed { " [KILLED]" } else { "" };
+                println!(
+                    "splash [{}] {} dmg on {name} (HP {}/{}){kill_tag}",
+                    hit.element.label(),
+                    ow_core::fmt::fmt_f(final_dmg, 1),
+                    ow_core::fmt::fmt_f(hp_after, 1),
+                    ow_core::fmt::fmt_f(max_hp, 1),
+                );
+            }
+            self.push_damage_event(ProjectileDamageEvent {
+                step,
+                target: hit.target,
+                target_name: name,
+                kind: ProjectileDamageKind::Splash,
+                element: hit.element,
+                damage: final_dmg,
+                is_crit: false,
+                killed,
+            });
+        }
+    }
+
+    fn apply_status_tick(&mut self, step: u64, tick: &StatusTickEvent) {
+        let surface = self.target_registry.target_surface(tick.target);
+        let slag_mult = self.status_tracker.slag_damage_multiplier(tick.target, tick.element);
+        let surf_mult = element_surface_multiplier(tick.element, surface);
+        let final_dmg = tick.damage * slag_mult * surf_mult;
+        if let Some((name, hp_after, max_hp, killed)) = self.target_registry.apply_damage(tick.target, final_dmg) {
+            {
+                let mut stats = self.stats.borrow_mut();
+                stats.combat_hits = stats.combat_hits.saturating_add(1);
+                if killed {
+                    stats.combat_kills = stats.combat_kills.saturating_add(1);
+                }
+            }
+            if killed {
+                self.status_tracker.clear_target(tick.target);
+                self.mark_snapshot_dead_if_needed(&name);
+            }
+            if self.echo {
+                let kill_tag = if killed { " [KILLED]" } else { "" };
+                println!(
+                    "dot [{}] {} dmg on {name} (HP {}/{}){kill_tag}",
+                    tick.element.label(),
+                    ow_core::fmt::fmt_f(final_dmg, 1),
+                    ow_core::fmt::fmt_f(hp_after, 1),
+                    ow_core::fmt::fmt_f(max_hp, 1),
+                );
+            }
+            self.push_damage_event(ProjectileDamageEvent {
+                step,
+                target: tick.target,
+                target_name: name,
+                kind: ProjectileDamageKind::StatusDot,
+                element: tick.element,
+                damage: final_dmg,
+                is_crit: false,
+                killed,
+            });
+        }
+    }
+
+    fn spawn_tediore_throw_if_pending(&mut self, throw_req: Option<crate::weapon::TedioreThrowRequest>) {
+        let Some(req) = throw_req else {
+            return;
+        };
+        let eye = self.mover.eye();
+        let [fwd, _, _] = rotator_axes(self.mover.view);
+        if let Some(proj_id) = self.projectile_world.spawn_tediore_throw(
+            &req.spec,
+            eye,
+            fwd,
+            req.card_damage,
+            req.rounds_left,
+            req.element,
+            req.status,
+            None,
+        ) && self.echo
+        {
+            println!(
+                "tediore throw #{proj_id}: {} rounds left, total dmg {} ({})",
+                req.rounds_left,
+                ow_core::fmt::fmt_f(req.card_damage * f64::from(req.rounds_left), 1),
+                req.element.label(),
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_local_gun_and_spawn_projectiles(
+        &mut self,
+        step: u64,
+        dt: f64,
+        held: bool,
+        reload_pressed: bool,
+        pawn_targets: &[PawnTarget],
+        frame_arms_action: &mut Option<ArmsAction>,
+        frame_shot_vfx: &mut Vec<ShotVfxEvent>,
+        frame_visuals: &mut ProjectileVisualFrame,
+    ) {
+        self.gun.set_aiming_down_sights(self.ads_held);
+        if reload_pressed {
+            let (started, throw_req) = self.gun.begin_reload_with_throw();
+            if started {
+                *frame_arms_action = Some(ArmsAction::Reload);
+            }
+            self.spawn_tediore_throw_if_pending(throw_req);
+        }
+        let was_reloading = self.gun.is_reloading();
+        let eye = self.mover.eye();
+        let view = self.mover.view;
+        let fired = self.gun.step_combat(
+            &self.empty_collision,
+            &[],
+            &mut self.trigger_rng,
+            held,
+            eye,
+            view,
+            dt,
+            step,
+        );
+        if let Some(throw_req) = self.gun.take_pending_tediore_throw() {
+            self.spawn_tediore_throw_if_pending(Some(throw_req));
+        }
+        if !was_reloading && self.gun.is_reloading() {
+            frame_arms_action.get_or_insert(ArmsAction::Reload);
+        }
+        if let Some(combat_shot) = fired {
+            *frame_arms_action = Some(ArmsAction::Fire);
+            let family = self.active_weapon_family();
+            if self.loadout.is_some() {
+                self.weapon_feel.kick_fire(family);
+                self.kick_crosshair_bloom(family);
+            }
+            let profile = self
+                .gun
+                .stats()
+                .as_ref()
+                .map(|s| s.firing_profile.clone())
+                .unwrap_or_else(|_| WeaponFiringProfile::default_hitscan());
+            let spread_deg = self.gun.effective_spread_degrees();
+            let pellet_count = combat_shot.pellets.len().max(1);
+            let damage_val = combat_shot.damage.as_ref().copied().unwrap_or(0.0);
+            let source_id = self.active_weapon_source_id();
+            let spawn_rep = self.projectile_world.spawn_shot(
+                &profile,
+                eye,
+                view,
+                pellet_count,
+                spread_deg,
+                damage_val,
+                None,
+                &mut self.projectile_pattern_index,
+                &mut self.loadout_rng,
+                &self.world,
+                pawn_targets,
+            );
+            if !spawn_rep.instant_hits.is_empty() {
+                let mut primary_hit: Option<ShotHit> = None;
+                let mut primary_label: Option<String> = None;
+                let mut best_dist = f64::INFINITY;
+                let eye_f = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+                let is_elemental = profile.element != DamageElement::Normal;
+                for (idx, ih) in spawn_rep.instant_hits.iter().enumerate() {
+                    let end_f = [ih.end_point[0] as f32, ih.end_point[1] as f32, ih.end_point[2] as f32];
+                    let mut hit_normal = None;
+                    if let Some(dh) = &ih.direct_hit {
+                        hit_normal = Some([dh.normal[0] as f32, dh.normal[1] as f32, dh.normal[2] as f32]);
+                        // Normal instant-hit spawns its impact sparks via `frame_shot_vfx`; only elemental instant-hit
+                        // routes impact sparks through `frame_visuals.impacts` to avoid duplicate impact bursts.
+                        let mut discarded_impacts = Vec::new();
+                        let impact_sink = if is_elemental {
+                            &mut frame_visuals.impacts
+                        } else {
+                            &mut discarded_impacts
+                        };
+                        self.apply_direct_hit(step, dh, source_id, impact_sink);
+                        let dx = dh.point[0] - eye[0];
+                        let dy = dh.point[1] - eye[1];
+                        let dz = dh.point[2] - eye[2];
+                        let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                        if dist < best_dist {
+                            best_dist = dist;
+                            let brush = if dh.target.is_some() {
+                                PAWN_HIT_BRUSH_SENTINEL
+                            } else {
+                                let ext = profile.trace_extent_uu.max(0.0);
+                                self.world
+                                    .trace(
+                                        &Shape::Cylinder { radius: ext, half_height: ext },
+                                        eye,
+                                        add_v(eye, ih.direction, dist + 1.0),
+                                    )
+                                    .brush
+                                    .unwrap_or(0)
+                            };
+                            primary_hit = Some(ShotHit {
+                                point: dh.point,
+                                normal: dh.normal,
+                                brush,
+                                distance: dist,
+                            });
+                            primary_label = dh.target.map(|_| "pawn".to_string());
+                        }
+                    }
+                    for sh in &ih.splash_hits {
+                        self.apply_splash_hit(step, sh, source_id);
+                    }
+                    if let Some(exp) = ih.explosion_vfx {
+                        frame_visuals.explosions.push(exp);
+                    }
+                    if is_elemental {
+                        frame_visuals.elemental_tracers.push((eye_f, end_f, profile.element));
+                    } else {
+                        frame_shot_vfx.push(ShotVfxEvent {
+                            end_point: end_f,
+                            hit_normal,
+                            weapon_family: family,
+                            primary_pellet: idx == 0,
+                        });
+                    }
+                }
+                let shot = Shot {
+                    step: combat_shot.step,
+                    origin: combat_shot.origin,
+                    direction: combat_shot.aim_direction,
+                    range: combat_shot.range,
+                    range_source: combat_shot.range_source,
+                    hit: primary_hit,
+                    damage: combat_shot.damage,
+                    projectiles: Some(pellet_count as f64),
+                };
+                self.record_shot(shot, primary_label);
+            } else {
+                // LightBullet / RocketProjectile launched into ProjectileWorld: emit muzzle-exit flash VFX & log shot.
+                let muzzle_end = add_v(eye, combat_shot.aim_direction, 75.0);
+                frame_shot_vfx.push(ShotVfxEvent {
+                    end_point: [muzzle_end[0] as f32, muzzle_end[1] as f32, muzzle_end[2] as f32],
+                    hit_normal: None,
+                    weapon_family: family,
+                    primary_pellet: true,
+                });
+                let shot = Shot {
+                    step: combat_shot.step,
+                    origin: combat_shot.origin,
+                    direction: combat_shot.aim_direction,
+                    range: combat_shot.range,
+                    range_source: combat_shot.range_source,
+                    hit: None,
+                    damage: combat_shot.damage,
+                    projectiles: Some(pellet_count as f64),
+                };
+                self.record_shot(shot, None);
+            }
+        }
+        self.sync_active_slot_ammo(
+            self.gun.ammo().map(|a| a.in_clip),
+            self.gun.ammo().and_then(|a| a.total_ammo),
+        );
+    }
+
+    fn step_projectiles_and_statuses(
+        &mut self,
+        step: u64,
+        dt: f64,
+        pawn_targets: &[PawnTarget],
+        frame_visuals: &mut ProjectileVisualFrame,
+    ) {
+        let source_id = self.active_weapon_source_id();
+        if !self.projectile_world.is_empty() {
+            let rep = self
+                .projectile_world
+                .step(dt, &self.world, pawn_targets, &mut self.loadout_rng);
+            for dh in &rep.direct_hits {
+                self.apply_direct_hit(step, dh, source_id, &mut frame_visuals.impacts);
+            }
+            for sh in &rep.splash_hits {
+                self.apply_splash_hit(step, sh, source_id);
+            }
+            frame_visuals.explosions.extend(rep.explosions);
+            frame_visuals.samples = rep.render_samples;
+        } else {
+            frame_visuals.samples.clear();
+        }
+        let dot_ticks = self.status_tracker.step(dt);
+        for tick in &dot_ticks {
+            self.apply_status_tick(step, tick);
+        }
+    }
 }
 
 impl Simulation for PlayWorld {
@@ -1823,6 +3209,9 @@ impl Simulation for PlayWorld {
         if let Some(bridge) = self.action_bridge.as_ref() {
             let bridged = bridge.take();
             let mouse_cmds = bridge.take_inventory_mouse();
+            if self.fly.is_none() && self.script.is_none() {
+                self.ads_held = bridge.is_ads_held();
+            }
             if bridged.any() {
                 self.hear_actions(bridged);
             }
@@ -1838,6 +3227,7 @@ impl Simulation for PlayWorld {
         let mut frame_arms_action: Option<ArmsAction> = None;
         let mut frame_diagnostics: Vec<GameplayStop> = Vec::new();
         let mut frame_shot_vfx: Vec<ShotVfxEvent> = Vec::new();
+        let mut frame_projectile_visuals = ProjectileVisualFrame::default();
         let mut frame_door_updates: Vec<DoorTransformUpdate> = Vec::new();
         let mut frame_door_audio_cues: Vec<DoorAudioCue> = Vec::new();
         let mut frame_world_audio_cues: Vec<WorldAudioCue> = Vec::new();
@@ -2232,6 +3622,7 @@ impl Simulation for PlayWorld {
                 if switched {
                     self.weapon_feel.kick_equip();
                     self.crosshair_bloom = 0.0;
+                    self.projectile_pattern_index = 0;
                     if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
                         self.gun = slot.gun.clone();
                         self.pending_gun_swap = Some(slot.gun.clone());
@@ -2249,6 +3640,15 @@ impl Simulation for PlayWorld {
                 }
             }
 
+            let step_modal_open = vendor_was_open || inventory_was_open;
+            if step_modal_open
+                || self.fly.is_some()
+                || (self.down_constraints_active && !self.down_constraints.allow_fire)
+            {
+                self.ads_held = false;
+            }
+
+            let handle_gun_locally = self.gameplay.is_none() || gun_uses_projectile_pipeline(&self.gun);
             let mut gameplay_interact_used = false;
             if let Some(mut gameplay) = self.gameplay.take() {
                 let req = GameplayStepRequest {
@@ -2258,8 +3658,8 @@ impl Simulation for PlayWorld {
                     mover_rotation: self.mover.view,
                     mover_velocity: self.mover.velocity,
                     eye: self.mover.eye(),
-                    fire_held: held,
-                    reload_pressed: actions.reload,
+                    fire_held: if handle_gun_locally { false } else { held },
+                    reload_pressed: if handle_gun_locally { false } else { actions.reload },
                     interact_pressed: actions.interact,
                     phaselock_pressed: actions.phaselock,
                     fly_active: self.fly.is_some(),
@@ -2349,15 +3749,50 @@ impl Simulation for PlayWorld {
                     self.host_max_health = vm_max;
                     hud.health = Some(effective_hp);
                 }
-                self.sync_active_slot_ammo(hud.ammo_in_clip, hud.ammo_total);
                 self.last_pawn_snapshots = Some(reply.pawn_snapshots);
+                if let Some(snaps) = self.last_pawn_snapshots.as_deref_mut() {
+                    self.target_registry.sync_from_pawn_snapshots(snaps);
+                }
+                let pawn_targets = self.target_registry.collect_pawn_targets();
+                if handle_gun_locally {
+                    self.step_local_gun_and_spawn_projectiles(
+                        step,
+                        dt,
+                        held,
+                        actions.reload,
+                        &pawn_targets,
+                        &mut frame_arms_action,
+                        &mut frame_shot_vfx,
+                        &mut frame_projectile_visuals,
+                    );
+                    if let Some(ammo) = self.gun.ammo() {
+                        hud.ammo_in_clip = Some(ammo.in_clip);
+                        hud.ammo_clip_size = Some(ammo.clip_size);
+                        hud.ammo_total = ammo.total_ammo;
+                    }
+                    hud.reloading = self.gun.is_reloading();
+                } else {
+                    self.sync_active_slot_ammo(hud.ammo_in_clip, hud.ammo_total);
+                }
+                self.step_projectiles_and_statuses(step, dt, &pawn_targets, &mut frame_projectile_visuals);
                 let vm_lifted = hud.phaselock.as_ref().is_some_and(|p| p.lifted);
                 let vm_busy = vm_lifted
                     || hud.phaselock.as_ref().is_some_and(|p| {
                         p.on_cooldown && p.state_name.as_deref() != Some("Fizzled")
                     });
                 if self.loadout.is_some() {
-                    self.weapon_feel.set_reload_progress(reply.reload_progress);
+                    let rel_progress = if handle_gun_locally {
+                        self.gun.reload_state().map(|r| {
+                            if r.duration > 0.0 && r.elapsed.is_finite() {
+                                (r.elapsed / r.duration).clamp(0.0, 1.0) as f32
+                            } else {
+                                0.0
+                            }
+                        })
+                    } else {
+                        reply.reload_progress
+                    };
+                    self.weapon_feel.set_reload_progress(rel_progress);
                     self.phaselock_play.step(DEFAULT_STEP_SECONDS);
                     let mut host_pl_cast = false;
                     if actions.phaselock && self.fly.is_none() && !vm_busy {
@@ -2420,78 +3855,39 @@ impl Simulation for PlayWorld {
                         w.record(step, frame);
                     }
                 }
-                if actions.reload && self.gun.begin_reload() {
-                    frame_arms_action = Some(ArmsAction::Reload);
+                if let Some(snaps) = self.last_pawn_snapshots.as_deref_mut() {
+                    self.target_registry.sync_from_pawn_snapshots(snaps);
                 }
-                let was_reloading = self.gun.is_reloading();
-                if self.loadout.is_some() {
-                    if let Some(combat_shot) = self.gun.step_combat(
-                        &self.world,
-                        &[],
-                        &mut self.loadout_rng,
-                        held,
-                        self.mover.eye(),
-                        self.mover.view,
-                        dt,
+                let pawn_targets = self.target_registry.collect_pawn_targets();
+                if self.loadout.is_some() || gun_uses_projectile_pipeline(&self.gun) {
+                    self.step_local_gun_and_spawn_projectiles(
                         step,
-                    ) {
+                        dt,
+                        held,
+                        actions.reload,
+                        &pawn_targets,
+                        &mut frame_arms_action,
+                        &mut frame_shot_vfx,
+                        &mut frame_projectile_visuals,
+                    );
+                } else {
+                    if actions.reload && self.gun.begin_reload() {
+                        frame_arms_action = Some(ArmsAction::Reload);
+                    }
+                    let was_reloading = self.gun.is_reloading();
+                    if let Some(shot) = self.gun.step(&self.world, held, self.mover.eye(), self.mover.view, dt, step) {
                         frame_arms_action = Some(ArmsAction::Fire);
-                        let family = self.active_weapon_family();
-                        self.weapon_feel.kick_fire(family);
-                        self.kick_crosshair_bloom(family);
-                        let mut primary_hit = None;
-                        let mut best_dist = f64::INFINITY;
-                        for (idx, pellet) in combat_shot.pellets.iter().enumerate() {
-                            let (end_point, hit_normal) = match &pellet.target {
-                                Some(TraceTarget::World(wh)) => {
-                                    if wh.distance < best_dist {
-                                        best_dist = wh.distance;
-                                        primary_hit = Some(*wh);
-                                    }
-                                    (
-                                        [wh.point[0] as f32, wh.point[1] as f32, wh.point[2] as f32],
-                                        Some([wh.normal[0] as f32, wh.normal[1] as f32, wh.normal[2] as f32]),
-                                    )
-                                }
-                                Some(TraceTarget::Pawn(ph)) => (
-                                    [ph.point[0] as f32, ph.point[1] as f32, ph.point[2] as f32],
-                                    Some([ph.normal[0] as f32, ph.normal[1] as f32, ph.normal[2] as f32]),
-                                ),
-                                None => {
-                                    let end = add_v(combat_shot.origin, pellet.direction, combat_shot.range);
-                                    ([end[0] as f32, end[1] as f32, end[2] as f32], None)
-                                }
-                            };
-                            frame_shot_vfx.push(ShotVfxEvent {
-                                end_point,
-                                hit_normal,
-                                weapon_family: family,
-                                primary_pellet: idx == 0,
-                            });
-                        }
-                        let shot = Shot {
-                            step: combat_shot.step,
-                            origin: combat_shot.origin,
-                            direction: combat_shot.aim_direction,
-                            range: combat_shot.range,
-                            range_source: combat_shot.range_source,
-                            hit: primary_hit,
-                            damage: combat_shot.damage,
-                            projectiles: Some(combat_shot.pellets.len() as f64),
-                        };
                         self.record_shot(shot, None);
                     }
-                } else if let Some(shot) = self.gun.step(&self.world, held, self.mover.eye(), self.mover.view, dt, step) {
-                    frame_arms_action = Some(ArmsAction::Fire);
-                    self.record_shot(shot, None);
+                    if !was_reloading && self.gun.is_reloading() {
+                        frame_arms_action.get_or_insert(ArmsAction::Reload);
+                    }
+                    self.sync_active_slot_ammo(
+                        self.gun.ammo().map(|a| a.in_clip),
+                        self.gun.ammo().and_then(|a| a.total_ammo),
+                    );
                 }
-                if !was_reloading && self.gun.is_reloading() {
-                    frame_arms_action.get_or_insert(ArmsAction::Reload);
-                }
-                self.sync_active_slot_ammo(
-                    self.gun.ammo().map(|a| a.in_clip),
-                    self.gun.ammo().and_then(|a| a.total_ammo),
-                );
+                self.step_projectiles_and_statuses(step, dt, &pawn_targets, &mut frame_projectile_visuals);
                 if self.loadout.is_some() {
                     let rel = self.gun.reload_state().map(|r| {
                         if r.duration > 0.0 && r.elapsed.is_finite() {
@@ -2538,7 +3934,7 @@ impl Simulation for PlayWorld {
                 let vy = self.mover.velocity[1];
                 let speed = sqrt_f64(vx * vx + vy * vy) as f32;
                 let grounded = self.mover.physics == Physics::Walking;
-                self.weapon_feel.step(DEFAULT_STEP_SECONDS, speed, grounded, false);
+                self.weapon_feel.step(DEFAULT_STEP_SECONDS, speed, grounded, self.ads_held);
                 self.crosshair_bloom = (self.crosshair_bloom - 2.8 * DEFAULT_STEP_SECONDS).max(0.0);
             }
 
@@ -2763,7 +4159,12 @@ impl Simulation for PlayWorld {
         );
         if let Some(bridge) = self.action_bridge.as_ref() {
             bridge.set_modal_open((self.vendors.is_open() || self.inventory.is_open()) && self.fly.is_none());
+            if !frame_projectile_visuals.is_empty() || !self.last_projectile_samples.is_empty() {
+                bridge.push_projectile_visuals(frame_projectile_visuals.clone());
+            }
         }
+        self.last_projectile_samples = frame_projectile_visuals.samples;
+        self.last_projectile_explosions = frame_projectile_visuals.explosions;
         let interact_prompt = if vendor_ui.is_some() || inventory_ui.is_some() || self.fly.is_some() {
             None
         } else {
@@ -2912,10 +4313,30 @@ pub fn run_headless_gameplay(
     gameplay: Option<Box<dyn GameplayStep>>,
     headless_ui: Option<HeadlessUiHost>,
 ) -> Result<PlayStats, SimError> {
+    run_headless_gameplay_with_loadout(world, mover, script, frames, gun, None, labels, gameplay, headless_ui)
+}
+
+/// Like [`run_headless_gameplay`], attaching an optional rolled [`PlayLoadout`] (used by `--play-script --roll-gun`;
+/// lane W2B).
+#[allow(clippy::too_many_arguments)]
+pub fn run_headless_gameplay_with_loadout(
+    world: CollisionWorld,
+    mover: Mover,
+    script: PlayScript,
+    frames: &[Duration],
+    gun: Gun,
+    loadout: Option<PlayLoadout>,
+    labels: Vec<String>,
+    gameplay: Option<Box<dyn GameplayStep>>,
+    headless_ui: Option<HeadlessUiHost>,
+) -> Result<PlayStats, SimError> {
     let stats = Rc::new(RefCell::new(PlayStats::default()));
     let mut sim = PlayWorld::new(world, mover, None, Rc::clone(&stats))
         .with_play_script(script)
         .with_gun(gun, labels, false);
+    if let Some(lo) = loadout {
+        sim = sim.with_loadout(lo);
+    }
     if let Some(g) = gameplay {
         sim = sim.with_gameplay_world(g);
     }
@@ -4699,6 +6120,162 @@ impl PlayDrawer {
     }
 }
 
+/// Feeds live [`ProjectileWorld`] render samples (glowing elemental/normal bullets, rockets, spinning Tediore
+/// throws) and [`ExplosionVfxEvent`] flash bursts into [`VfxState`]'s existing 3D quad/billboard VFX pipeline
+/// (zero overhead when empty; clean-room host visual approximation, **UNVERIFIED**).
+pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisualFrame) {
+    if frame.is_empty() {
+        return;
+    }
+    for sample in &frame.samples {
+        let pos = [sample.pos[0] as f32, sample.pos[1] as f32, sample.pos[2] as f32];
+        if !pos.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let color = element_vfx_color(sample.element);
+        let delta = [
+            sample.pos[0] - sample.prev_pos[0],
+            sample.pos[1] - sample.prev_pos[1],
+            sample.pos[2] - sample.prev_pos[2],
+        ];
+        let step_len = length(delta);
+        let dir = normalize(sample.vel)
+            .or_else(|| normalize(delta))
+            .unwrap_or([1.0, 0.0, 0.0]);
+        match sample.kind {
+            ProjectileKind::LightBullet | ProjectileKind::SplitChild => {
+                let tail_len = step_len.clamp(36.0, 140.0);
+                let tail = [
+                    (sample.pos[0] - dir[0] * tail_len) as f32,
+                    (sample.pos[1] - dir[1] * tail_len) as f32,
+                    (sample.pos[2] - dir[2] * tail_len) as f32,
+                ];
+                vfx.spawn_tracer(tail, pos, color);
+            }
+            ProjectileKind::Rocket => {
+                let tail_len = step_len.clamp(72.0, 210.0);
+                let tail = [
+                    (sample.pos[0] - dir[0] * tail_len) as f32,
+                    (sample.pos[1] - dir[1] * tail_len) as f32,
+                    (sample.pos[2] - dir[2] * tail_len) as f32,
+                ];
+                vfx.spawn_tracer(tail, pos, color);
+                vfx.spawn_muzzle_flash(pos, 10.5);
+            }
+            ProjectileKind::ThrownWeapon => {
+                let tail_len = step_len.clamp(28.0, 72.0);
+                let tail = [
+                    (sample.pos[0] - dir[0] * tail_len) as f32,
+                    (sample.pos[1] - dir[1] * tail_len) as f32,
+                    (sample.pos[2] - dir[2] * tail_len) as f32,
+                ];
+                vfx.spawn_tracer(tail, pos, color);
+                // Spinning cross-beams perpendicular to flight axis representing the tumbling thrown Tediore gun.
+                let ref_up = if dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                let u = normalize([
+                    ref_up[1] * dir[2] - ref_up[2] * dir[1],
+                    ref_up[2] * dir[0] - ref_up[0] * dir[2],
+                    ref_up[0] * dir[1] - ref_up[1] * dir[0],
+                ])
+                .unwrap_or([0.0, 1.0, 0.0]);
+                let v = [
+                    dir[1] * u[2] - dir[2] * u[1],
+                    dir[2] * u[0] - dir[0] * u[2],
+                    dir[0] * u[1] - dir[1] * u[0],
+                ];
+                let ang = sample.age_s * 18.0;
+                let (sa, ca) = (sin_f64(ang), cos_f64(ang));
+                let arm = 18.0;
+                let ax = [
+                    (u[0] * ca + v[0] * sa) * arm,
+                    (u[1] * ca + v[1] * sa) * arm,
+                    (u[2] * ca + v[2] * sa) * arm,
+                ];
+                let bx = [
+                    (-u[0] * sa + v[0] * ca) * arm,
+                    (-u[1] * sa + v[1] * ca) * arm,
+                    (-u[2] * sa + v[2] * ca) * arm,
+                ];
+                let a0 = [(sample.pos[0] - ax[0]) as f32, (sample.pos[1] - ax[1]) as f32, (sample.pos[2] - ax[2]) as f32];
+                let a1 = [(sample.pos[0] + ax[0]) as f32, (sample.pos[1] + ax[1]) as f32, (sample.pos[2] + ax[2]) as f32];
+                let b0 = [(sample.pos[0] - bx[0]) as f32, (sample.pos[1] - bx[1]) as f32, (sample.pos[2] - bx[2]) as f32];
+                let b1 = [(sample.pos[0] + bx[0]) as f32, (sample.pos[1] + bx[1]) as f32, (sample.pos[2] + bx[2]) as f32];
+                vfx.spawn_tracer(a0, a1, color);
+                vfx.spawn_tracer(b0, b1, color);
+                vfx.spawn_muzzle_flash(pos, 7.5);
+            }
+        }
+    }
+    for exp in &frame.explosions {
+        let origin = [exp.origin[0] as f32, exp.origin[1] as f32, exp.origin[2] as f32];
+        let normal = [exp.normal[0] as f32, exp.normal[1] as f32, exp.normal[2] as f32];
+        if !origin.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let color = element_vfx_color(exp.element);
+        let flash_size = if exp.radius.is_finite() && exp.radius > 0.0 {
+            (exp.radius as f32 * 0.35).clamp(18.0, 96.0)
+        } else {
+            32.0
+        };
+        vfx.spawn_muzzle_flash(origin, flash_size);
+        let ray_len = if exp.radius.is_finite() && exp.radius > 0.0 {
+            (exp.radius * 0.45).clamp(24.0, 120.0)
+        } else {
+            48.0
+        };
+        const SPOKES: [[f64; 3]; 8] = [
+            [1.0, 0.0, 0.25],
+            [-1.0, 0.0, 0.25],
+            [0.0, 1.0, 0.25],
+            [0.0, -1.0, 0.25],
+            [0.707, 0.707, 0.45],
+            [-0.707, 0.707, 0.45],
+            [0.707, -0.707, 0.45],
+            [-0.707, -0.707, 0.45],
+        ];
+        for spoke in SPOKES {
+            if let Some(dir) = normalize(spoke) {
+                let tip = [
+                    (exp.origin[0] + dir[0] * ray_len) as f32,
+                    (exp.origin[1] + dir[1] * ray_len) as f32,
+                    (exp.origin[2] + dir[2] * ray_len) as f32,
+                ];
+                vfx.spawn_tracer(origin, tip, color);
+            }
+        }
+        vfx.spawn_impact(origin, normal);
+    }
+    for &(pos, normal, _) in &frame.impacts {
+        vfx.spawn_impact(pos, normal);
+    }
+    for &(start, end, elem) in &frame.elemental_tracers {
+        vfx.spawn_tracer(start, end, element_vfx_color(elem));
+    }
+}
+
+fn render_projectile_visual_frame_with_muzzle(
+    vfx: &mut VfxState,
+    frame: &ProjectileVisualFrame,
+    muzzle: Option<[f32; 3]>,
+) {
+    if frame.is_empty() {
+        return;
+    }
+    if !frame.elemental_tracers.is_empty()
+        && let Some(m) = muzzle
+    {
+        vfx.spawn_muzzle_flash(m, 10.5);
+    }
+    let mut adjusted = frame.clone();
+    if let Some(m) = muzzle {
+        for (start, _, _) in &mut adjusted.elemental_tracers {
+            *start = m;
+        }
+    }
+    render_projectile_visual_frame(vfx, &adjusted);
+}
+
 /// Primes equipped 3D weapon thumbnails directly from already-loaded [`LoadoutVisuals`] (zero `.upk` re-decode).
 fn prime_equipped_weapon_thumbs(
     device: &wgpu::Device,
@@ -5091,10 +6668,8 @@ impl Drawer for PlayDrawer {
         }
         self.vfx_state.set_phaselock_orb(snapshot.phaselock_orb);
         self.vfx_state.set_loot_beams(&snapshot.loot_beams);
-        if !snapshot.shot_vfx.is_empty()
-            && let Some(view) = self.view
-        {
-            let muzzle = self.weapons.as_ref().map_or_else(
+        let active_muzzle = self.view.map(|view| {
+            self.weapons.as_ref().map_or_else(
                 || {
                     let [fwd, right, up] = rotator_axes(view.rotation);
                     [
@@ -5104,7 +6679,11 @@ impl Drawer for PlayDrawer {
                     ]
                 },
                 |w| w.active_muzzle_world(&view),
-            );
+            )
+        });
+        if !snapshot.shot_vfx.is_empty()
+            && let Some(muzzle) = active_muzzle
+        {
             for ev in &snapshot.shot_vfx {
                 if ev.primary_pellet {
                     let flash_scale = match ev.weapon_family {
@@ -5119,6 +6698,9 @@ impl Drawer for PlayDrawer {
                     self.vfx_state.spawn_impact(ev.end_point, normal);
                 }
             }
+        }
+        if let Some(pvf) = self.action_bridge.as_ref().and_then(ActionBridge::take_projectile_visuals) {
+            render_projectile_visual_frame_with_muzzle(&mut self.vfx_state, &pvf, active_muzzle);
         }
         self.loadout_hud = snapshot.loadout_hud.clone();
         if let Some(snaps) = &snapshot.pawn_snapshots {
@@ -5533,5 +7115,666 @@ mod inspect_calibration_tests {
             right_px < width - 60.0,
             "3D weapon right edge ({right_px}) must sit cleanly clear of 1280 px viewport right edge"
         );
+    }
+}
+
+#[cfg(test)]
+mod projectile_play_tests {
+    use super::*;
+    use crate::loadout::GestaltParts;
+    use crate::movement::collide::Brush;
+    use crate::projectiles::EXPLOSIVE_FALLOFF;
+    use crate::weapon_firing_data::{SplashSpec, SpinUpSpec, TedioreThrowSpec};
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    const FRAME_60: Duration = Duration::from_micros(16_667);
+
+    fn cuboid(lo: V3, hi: V3, source: u32) -> Brush {
+        let mut pts = Vec::new();
+        for i in 0..8 {
+            pts.push([
+                if i & 4 == 0 { lo[0] } else { hi[0] },
+                if i & 2 == 0 { lo[1] } else { hi[1] },
+                if i & 1 == 0 { lo[2] } else { hi[2] },
+            ]);
+        }
+        Brush::from_hull(&pts, &[], source).expect("synthetic brush")
+    }
+
+    fn test_arena() -> CollisionWorld {
+        CollisionWorld::new(vec![
+            cuboid([-2000.0, -2000.0, -50.0], [2000.0, 2000.0, 0.0], 0),
+            cuboid([600.0, -500.0, 0.0], [660.0, 500.0, 400.0], 1),
+        ])
+    }
+
+    fn facing_x_mover() -> Mover {
+        Mover::spawn(MovementParams::maya(), [0.0, 0.0, 82.0], Rotator::default())
+    }
+
+    fn slot_with_profile(name: &str, mfr: &str, family: WeaponFamily, mut ws: WeaponStats, profile: WeaponFiringProfile) -> LoadoutSlot {
+        ws.firing_profile = profile;
+        LoadoutSlot::new(name, mfr, family, "Legendary", 8, ws, GestaltParts::default())
+    }
+
+    #[test]
+    fn play_world_steps_light_bullet_hit_and_publishes_vfx_samples() {
+        let mut profile = WeaponFiringProfile::default_hitscan();
+        profile.fire_kind = WeaponFireKind::LightBullet;
+        profile.speed_uu_s = 3_000.0;
+        profile.element = DamageElement::Fire;
+
+        let mut ws = WeaponStats::new(30.0, 0.25, Some(1.0), Some(4000.0));
+        ws.clip_size = Some(10);
+        ws.initial_clip = Some(10);
+
+        let bridge = ActionBridge::default();
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(test_arena(), facing_x_mover(), None, Rc::clone(&stats))
+            .with_action_bridge(bridge.clone())
+            .with_loadout(PlayLoadout::new(vec![slot_with_profile(
+                "Synth Gyro",
+                "Torgue",
+                WeaponFamily::Pistol,
+                ws,
+                profile,
+            )]));
+
+        // Register a Flesh dummy directly downrange at x = 400 (eye z = 152, target center z = 110..190).
+        let dummy = sim.register_projectile_target(
+            "TargetDummy_0",
+            [400.0, 0.0, 140.0],
+            Shape::Cylinder { radius: 24.0, half_height: 60.0 },
+            200.0,
+            TargetSurface::Flesh,
+        );
+
+        // Fire one shot: projectile launches into ProjectileWorld and emits render samples over ActionBridge.
+        let fire = PlayInput { fire: true, ..PlayInput::default() };
+        sim.step(&[HostCommand::Play(fire)], FRAME_60).unwrap();
+        assert_eq!(sim.projectile_world().len(), 1, "light bullet must be in flight after launch step");
+        assert_eq!(sim.last_projectile_samples().len(), 1);
+        let pvf = bridge.take_projectile_visuals().expect("bridge must carry live projectile samples");
+        assert_eq!(pvf.samples.len(), 1);
+        let mut vfx = VfxState::new();
+        render_projectile_visual_frame(&mut vfx, &pvf);
+        assert!(vfx.tracer_count() >= 1, "in-flight light bullet must emit tracer VFX");
+
+        // Advance simulation until bullet strikes target (~400 / 3000 = 0.133 s ~ 8 steps).
+        for _ in 0..12 {
+            sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+        }
+        assert!(sim.projectile_world().is_empty(), "bullet should have impacted and been removed");
+        // Fire vs Flesh = 1.5x -> 30.0 * 1.5 = 45.0 damage (or 90.0 if crit head zone).
+        let hp_after = sim.target_health(dummy).unwrap();
+        assert!(hp_after < 200.0, "target must take projectile damage, got hp={hp_after}");
+        assert!(stats.borrow().combat_hits >= 1);
+        assert!(
+            sim.projectile_damage_log()
+                .iter()
+                .any(|e| e.target == dummy && e.kind == ProjectileDamageKind::Direct && e.element == DamageElement::Fire)
+        );
+    }
+
+    #[test]
+    fn play_world_rocket_splash_explosion_and_elemental_dot_plus_slag_multiplier() {
+        let mut profile = WeaponFiringProfile::default_hitscan();
+        profile.fire_kind = WeaponFireKind::RocketProjectile;
+        profile.speed_uu_s = 3_600.0;
+        profile.element = DamageElement::Fire;
+        profile.impact_splash = Some(SplashSpec {
+            radius: 250.0,
+            damage_scale: 1.0,
+            full_damage: true,
+            falloff: EXPLOSIVE_FALLOFF,
+            momentum: 1_000.0,
+            element: DamageElement::Fire,
+        });
+        profile.status = Some(StatusEffectSpec {
+            element: DamageElement::Fire,
+            dps: 60.0,
+            duration_s: 2.0,
+            base_chance: 1.0,
+        });
+
+        let mut ws = WeaponStats::new(50.0, 0.8, Some(1.0), Some(4000.0));
+        ws.clip_size = Some(4);
+        ws.initial_clip = Some(4);
+
+        let bridge = ActionBridge::default();
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(test_arena(), facing_x_mover(), None, Rc::clone(&stats))
+            .with_action_bridge(bridge.clone())
+            .with_loadout(PlayLoadout::new(vec![slot_with_profile(
+                "Synth Launcher",
+                "Maliwan",
+                WeaponFamily::Launcher,
+                ws,
+                profile,
+            )]));
+
+        // Place target beside the wall at x=590, y=80 so rocket hits wall at x=600 and splashes target!
+        let bystander = sim.register_projectile_target(
+            "SplashTarget_0",
+            [590.0, 80.0, 140.0],
+            Shape::Cylinder { radius: 20.0, half_height: 60.0 },
+            500.0,
+            TargetSurface::Flesh,
+        );
+        // Pre-apply Slag to verify 2.0x multiplier on both splash and subsequent Fire DOT ticks!
+        sim.status_tracker.apply(
+            bystander,
+            StatusEffectSpec {
+                element: DamageElement::Slag,
+                dps: 0.0,
+                duration_s: 8.0,
+                base_chance: 1.0,
+            },
+            Some(1),
+        );
+        assert!(sim.status_tracker().is_slagged(bystander));
+
+        let fire = PlayInput { fire: true, ..PlayInput::default() };
+        sim.step(&[HostCommand::Play(fire)], FRAME_60).unwrap();
+
+        let mut saw_explosion = false;
+        let mut vfx = VfxState::new();
+        for _ in 0..20 {
+            sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+            if !sim.last_projectile_explosions().is_empty() {
+                saw_explosion = true;
+            }
+            if let Some(pvf) = bridge.take_projectile_visuals() {
+                render_projectile_visual_frame(&mut vfx, &pvf);
+            }
+        }
+        assert!(saw_explosion, "rocket wall impact must emit ExplosionVfxEvent");
+        assert!(vfx.muzzle_flash_count() > 0 && vfx.spark_count() > 0, "explosion must spawn flash + sparks in VfxState");
+
+        // Splash damage = 50.0 * 1.5 (Fire vs Flesh) * 2.0 (Slag) = 150.0 -> HP <= 350.0.
+        let hp_after_splash = sim.target_health(bystander).unwrap();
+        assert!(
+            hp_after_splash <= 350.0 + 1e-3,
+            "slagged flesh splash should deal >= 150 dmg, remaining HP={hp_after_splash}"
+        );
+        assert!(
+            sim.projectile_damage_log()
+                .iter()
+                .any(|e| e.target == bystander && e.kind == ProjectileDamageKind::Splash)
+        );
+
+        // Advance another 0.5 s (> 0.33 s DOT clock) -> Fire DOT tick must fire and further reduce HP!
+        for _ in 0..30 {
+            sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+        }
+        let hp_after_dot = sim.target_health(bystander).unwrap();
+        assert!(
+            hp_after_dot < hp_after_splash,
+            "0.33 s Fire DOT tick must reduce HP further: {hp_after_splash} -> {hp_after_dot}"
+        );
+        assert!(
+            sim.projectile_damage_log()
+                .iter()
+                .any(|e| e.target == bystander && e.kind == ProjectileDamageKind::StatusDot)
+        );
+    }
+
+    #[test]
+    fn play_world_tediore_reload_spawns_parabolic_spinning_throw_and_damages_target() {
+        let mut profile = WeaponFiringProfile::default_hitscan();
+        profile.quirks.tediore_reload_throw = TedioreThrowSpec::default_enabled();
+
+        let mut ws = WeaponStats::new(25.0, 0.1, Some(1.0), Some(3000.0));
+        ws.clip_size = Some(12);
+        ws.initial_clip = Some(10);
+        ws.initial_total_ammo = Some(60);
+        ws.reload_time = Some(1.0);
+
+        let bridge = ActionBridge::default();
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(test_arena(), facing_x_mover(), None, Rc::clone(&stats))
+            .with_action_bridge(bridge.clone())
+            .with_loadout(PlayLoadout::new(vec![slot_with_profile(
+                "Synth Tediore",
+                "Tediore",
+                WeaponFamily::Smg,
+                ws,
+                profile,
+            )]));
+
+        let target = sim.register_projectile_target(
+            "TedioreVictim",
+            [240.0, 0.0, 120.0],
+            Shape::Cylinder { radius: 28.0, half_height: 70.0 },
+            500.0,
+            TargetSurface::Flesh,
+        );
+
+        // Press R -> throws weapon with 10 rounds left (total 250 dmg: 125 direct + 125 splash).
+        sim.step(
+            &[HostCommand::PlayActions(PlayActions::new(false, true, false))],
+            FRAME_60,
+        )
+        .unwrap();
+        assert_eq!(sim.projectile_world().len(), 1);
+        assert_eq!(sim.projectile_world().active()[0].kind, ProjectileKind::ThrownWeapon);
+        assert!(sim.gun().is_reloading());
+
+        let pvf = bridge.take_projectile_visuals().expect("thrown weapon visual sample");
+        let mut vfx = VfxState::new();
+        render_projectile_visual_frame(&mut vfx, &pvf);
+        assert!(vfx.tracer_count() >= 3, "spinning Tediore throw renders trail + cross-beams");
+
+        // Step forward until the thrown gun hits the target.
+        for _ in 0..25 {
+            sim.step(&[], FRAME_60).unwrap();
+        }
+        let hp_after = sim.target_health(target).unwrap();
+        assert!(
+            hp_after < 300.0,
+            "Tediore throw direct + splash must deal ~250 dmg (HP 500 -> ~250), got {hp_after}"
+        );
+    }
+
+    #[test]
+    fn play_world_dahl_ads_burst_via_right_mouse_action_bridge_and_spinup() {
+        let mut profile = WeaponFiringProfile::default_hitscan();
+        profile.quirks.dahl_ads_burst_count = 3;
+
+        let mut ws = WeaponStats::new(15.0, 0.1, Some(1.0), Some(3000.0));
+        ws.burst_interval = 0.3;
+
+        let bridge = ActionBridge::default();
+        let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+        input.set_look(true);
+
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(test_arena(), facing_x_mover(), None, Rc::clone(&stats))
+            .with_action_bridge(bridge.clone())
+            .with_loadout(PlayLoadout::new(vec![slot_with_profile(
+                "Synth Dahl",
+                "Dahl",
+                WeaponFamily::Smg,
+                ws,
+                profile,
+            )]));
+
+        // Engage right mouse ADS while grabbed -> ActionBridge sets ads_held = true.
+        input.right_button(true);
+        assert!(input.is_ads_held());
+        assert!(bridge.is_ads_held());
+        input.left_button(true);
+        let first_in = input.take();
+        sim.step(&[HostCommand::Play(first_in)], FRAME_60).unwrap();
+        assert!(sim.ads_held());
+        assert_eq!(sim.gun().effective_burst_count(), 3);
+
+        // Release LMB immediately (single tap) while holding RMB ADS -> completes all 3 burst rounds!
+        input.left_button(false);
+        for _ in 0..30 {
+            let next_in = input.take();
+            sim.step(&[HostCommand::Play(next_in)], FRAME_60).unwrap();
+        }
+        assert_eq!(stats.borrow().shots.len(), 3, "Dahl ADS single tap must fire exactly 3-round burst");
+
+        // Release RMB ADS -> hip-fire reverts to full-auto (burst count 0).
+        input.right_button(false);
+        let rel_in = input.take();
+        sim.step(&[HostCommand::Play(rel_in)], FRAME_60).unwrap();
+        assert!(!sim.ads_held());
+        assert_eq!(sim.gun().effective_burst_count(), 0);
+
+        // Spin-up profile sanity check inside PlayWorld.
+        let mut spin_prof = WeaponFiringProfile::default_hitscan();
+        spin_prof.spin_up = SpinUpSpec {
+            spins_up_to_full_rate: true,
+            start_multiplier: 3.0,
+            spin_up_duration: 0.5,
+            spin_down_duration: 0.5,
+        };
+        let spin_stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut spin_sim = PlayWorld::new(test_arena(), facing_x_mover(), None, Rc::clone(&spin_stats))
+            .with_loadout(PlayLoadout::new(vec![slot_with_profile(
+                "Synth Vladof",
+                "Vladof",
+                WeaponFamily::AssaultRifle,
+                WeaponStats::new(12.0, 0.1, Some(1.0), Some(3000.0)),
+                spin_prof,
+            )]));
+        let hold_fire = PlayInput { fire: true, ..PlayInput::default() };
+        for _ in 0..45 {
+            spin_sim.step(&[HostCommand::Play(hold_fire)], FRAME_60).unwrap();
+        }
+        assert!(spin_sim.gun().spin_percent() > 0.9, "Vladof barrel must spin up while trigger is held");
+        assert!(spin_stats.borrow().shots.len() >= 4);
+    }
+
+    #[test]
+    fn extract_slot_firing_profile_resolves_unique_barrel_from_balance_collection() {
+        let mut b = PackageBuilder::new_empty();
+        let cls_wt = b.add_import("Core", "Class", 0, "WeaponTypeDefinition");
+        let cls_part = b.add_import("Core", "Class", 0, "WeaponPartDefinition");
+        let cls_fm = b.add_import("Core", "Class", 0, "FiringModeDefinition");
+        let cls_coll = b.add_import("Core", "Class", 0, "WeaponPartListCollectionDefinition");
+        let cls_bal = b.add_import("Core", "Class", 0, "WeaponBalanceDefinition");
+
+        let export_payload = |b: &mut PackageBuilder, tags: &[u8]| {
+            let mut p = vec![0u8; 4];
+            p.extend_from_slice(tags);
+            p.extend_from_slice(&b.none());
+            p
+        };
+        let tagged_struct = |b: &mut PackageBuilder, fields: &[u8]| {
+            let mut out = fields.to_vec();
+            out.extend_from_slice(&b.none());
+            out
+        };
+
+        let mut fm_tags = Vec::new();
+        fm_tags.extend_from_slice(&b.enum_tag("FireType", "EWillowWeaponFireType", "EWWFT_Bullet"));
+        fm_tags.extend_from_slice(&b.float_tag("Speed", 950.0));
+        fm_tags.extend_from_slice(&b.float_tag("AirFriction", -10.0));
+        let fm_payload = export_payload(&mut b, &fm_tags);
+        let fm_ref = b.add_export_with(Export::new(cls_fm, "SynthUniqueGyroMode", fm_payload));
+
+        let mut barrel_tags = Vec::new();
+        barrel_tags.extend_from_slice(&b.object_tag("CustomFiringModeDefinition", fm_ref));
+        let barrel_payload = export_payload(&mut b, &barrel_tags);
+        let barrel_ref = b.add_export_with(Export::new(cls_part, "SynthUniqueBarrel", barrel_payload));
+
+        let wt_tags = b.float_tag("Range", 9000.0);
+        let wt_payload = export_payload(&mut b, &wt_tags);
+        b.add_export_with(Export::new(cls_wt, "SynthPistolType", wt_payload));
+
+        // Build WeaponPartListCollectionDefinition -> BarrelPartData -> WeightedParts[0].Part = barrel_ref.
+        let wp_inner = b.object_tag("Part", barrel_ref);
+        let wp_body = tagged_struct(&mut b, &wp_inner);
+        let bpd_inner = b.array_tag("WeightedParts", 1, &wp_body);
+        let bpd_body = tagged_struct(&mut b, &bpd_inner);
+        let coll_tags = b.struct_tag("BarrelPartData", "WeaponPartListData", &bpd_body);
+        let coll_payload = export_payload(&mut b, &coll_tags);
+        let coll_ref = b.add_export_with(Export::new(cls_coll, "SynthPartColl", coll_payload));
+
+        let bal_tags = b.object_tag("WeaponPartListCollection", coll_ref);
+        let bal_payload = export_payload(&mut b, &bal_tags);
+        b.add_export_with(Export::new(cls_bal, "SynthUniqueBalance", bal_payload));
+
+        let raw = b.build();
+        let pkg = Package::from_bytes(PathBuf::from("SynthUniq.upk"), "SynthUniq".to_string(), &raw).unwrap();
+
+        let mut slot = LoadoutSlot::new(
+            "Synth Unique",
+            "Torgue",
+            WeaponFamily::Pistol,
+            "Legendary",
+            8,
+            WeaponStats::new(40.0, 0.25, Some(1.0), None),
+            GestaltParts::default(),
+        );
+        slot.weapon_type_path = Some("SynthUniq.SynthPistolType".to_string());
+        slot.balance_path = Some("SynthUniq.SynthUniqueBalance".to_string());
+
+        let (resolved_barrel, _) = resolve_slot_parts_from_package(&pkg, &slot);
+        assert_eq!(resolved_barrel.as_deref(), Some("SynthUniqueBarrel"));
+
+        let prof = extract_slot_firing_profile_from_packages(&slot, &pkg, Some(&pkg), None);
+        assert_eq!(prof.fire_kind, WeaponFireKind::LightBullet);
+        assert!((prof.speed_uu_s - 950.0).abs() < 1e-6);
+        assert!((prof.air_friction - (-10.0)).abs() < 1e-6);
+        assert!((prof.max_range_uu - 9000.0).abs() < 1e-6);
+
+        // Fallback profile works cleanly with no packages present.
+        let mut elem_slot = LoadoutSlot::new(
+            "Synth Slag",
+            "Dahl",
+            WeaponFamily::Smg,
+            "Rare",
+            8,
+            WeaponStats::new(20.0, 0.1, Some(1.0), None),
+            GestaltParts::default(),
+        );
+        elem_slot.card_element = Some("slag".to_string());
+        elem_slot.card_status_chance = Some(25.0);
+        let fb = fallback_firing_profile_for_slot(&elem_slot);
+        assert_eq!(fb.quirks.dahl_ads_burst_count, crate::weapon_firing_data::DEFAULT_DAHL_ADS_BURST_COUNT);
+        assert_eq!(fb.element, DamageElement::Slag);
+        let st = fb.status.expect("slag status spec");
+        assert!((st.base_chance - 0.25).abs() < 1e-6);
+        assert!((st.duration_s - SLAG_DEFAULT_DURATION_S).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolve_slot_parts_base_inheritance_and_non_elemental_safety() {
+        let mut b = PackageBuilder::new_empty();
+        let willow = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_part = b.add_import("Core", "Class", willow, "WeaponPartDefinition");
+        let cls_coll = b.add_import("Core", "Class", willow, "WeaponPartListCollectionDefinition");
+        let cls_bal = b.add_import("Core", "Class", willow, "WeaponBalanceDefinition");
+
+        let export_payload = |b: &mut PackageBuilder, tags: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(4 + tags.len() + 8);
+            out.extend_from_slice(&0i32.to_le_bytes());
+            out.extend_from_slice(tags);
+            out.extend_from_slice(&b.none());
+            out
+        };
+        let tagged_struct = |b: &mut PackageBuilder, inner: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(inner.len() + 8);
+            out.extend_from_slice(inner);
+            out.extend_from_slice(&b.none());
+            out
+        };
+
+        let uniq_tag = b.name_tag("GestaltModeSkeletalMeshName", "Frag_UniqueBarrel");
+        let uniq_payload = export_payload(&mut b, &uniq_tag);
+        let uniq_barrel = b.add_export_with(Export::new(cls_part, "Barrel_UniqueChild", uniq_payload));
+
+        let gen_tag = b.name_tag("GestaltModeSkeletalMeshName", "Frag_GenericBarrel");
+        let gen_payload = export_payload(&mut b, &gen_tag);
+        let generic_barrel = b.add_export_with(Export::new(cls_part, "Barrel_BaseGeneric", gen_payload));
+
+        let fire_tag = b.name_tag("GestaltModeSkeletalMeshName", "Frag_ElemFire");
+        let fire_payload = export_payload(&mut b, &fire_tag);
+        let fire_elem = b.add_export_with(Export::new(cls_part, "Elemental_Fire", fire_payload));
+
+        let none_payload = export_payload(&mut b, &[]);
+        let none_elem = b.add_export_with(Export::new(cls_part, "Elemental_None", none_payload));
+
+        // Base balance has generic barrel + [Elemental_None, Elemental_Fire].
+        let make_wp = |b: &mut PackageBuilder, part_ref: i32| {
+            let inner = b.object_tag("Part", part_ref);
+            tagged_struct(b, &inner)
+        };
+        let base_b_wp = make_wp(&mut b, generic_barrel);
+        let base_b_arr = b.array_tag("WeightedParts", 1, &base_b_wp);
+        let mut base_e_items = make_wp(&mut b, none_elem);
+        base_e_items.extend_from_slice(&make_wp(&mut b, fire_elem));
+        let base_e_arr = b.array_tag("WeightedParts", 2, &base_e_items);
+        let base_b_body = tagged_struct(&mut b, &base_b_arr);
+        let base_e_body = tagged_struct(&mut b, &base_e_arr);
+        let mut base_coll_tags = b.struct_tag("BarrelPartData", "WeaponPartListData", &base_b_body);
+        base_coll_tags.extend_from_slice(&b.struct_tag("ElementalPartData", "WeaponPartListData", &base_e_body));
+        let base_coll_payload = export_payload(&mut b, &base_coll_tags);
+        let base_coll = b.add_export_with(Export::new(cls_coll, "BaseColl", base_coll_payload));
+        let base_bal_tag = b.object_tag("WeaponPartListCollection", base_coll);
+        let base_bal_payload = export_payload(&mut b, &base_bal_tag);
+        let base_bal = b.add_export_with(Export::new(cls_bal, "BaseBalance", base_bal_payload));
+
+        // Child unique balance overrides ONLY BarrelPartData with Barrel_UniqueChild and inherits BaseDefinition.
+        let child_b_wp = make_wp(&mut b, uniq_barrel);
+        let child_b_arr = b.array_tag("WeightedParts", 1, &child_b_wp);
+        let child_b_body = tagged_struct(&mut b, &child_b_arr);
+        let child_coll_tags = b.struct_tag("BarrelPartData", "WeaponPartListData", &child_b_body);
+        let child_coll_payload = export_payload(&mut b, &child_coll_tags);
+        let child_coll = b.add_export_with(Export::new(cls_coll, "ChildColl", child_coll_payload));
+        let mut child_bal_tags = b.object_tag("WeaponPartListCollection", child_coll);
+        child_bal_tags.extend_from_slice(&b.object_tag("BaseDefinition", base_bal));
+        let child_bal_payload = export_payload(&mut b, &child_bal_tags);
+        b.add_export_with(Export::new(cls_bal, "ChildUniqueBalance", child_bal_payload));
+
+        let raw = b.build();
+        let pkg = Package::from_bytes(PathBuf::from("SynthInherit.upk"), "SynthInherit".to_string(), &raw).unwrap();
+
+        // Non-elemental roll (`card_element = None`): must keep Barrel_UniqueChild (not clobbered by BaseBalance)
+        // AND must NOT falsely pick Elemental_Fire just because Elemental_None was stripped.
+        let mut non_elem_slot = LoadoutSlot::new(
+            "NonElem Unique",
+            "Jakobs",
+            WeaponFamily::Pistol,
+            "Legendary",
+            8,
+            WeaponStats::new(50.0, 0.2, Some(1.0), None),
+            GestaltParts::default(),
+        );
+        non_elem_slot.balance_path = Some("SynthInherit.ChildUniqueBalance".to_string());
+        let (b1, e1) = resolve_slot_parts_from_package(&pkg, &non_elem_slot);
+        assert_eq!(b1.as_deref(), Some("Barrel_UniqueChild"), "BaseDefinition must not clobber child BarrelPartData");
+        assert_eq!(e1, None, "non-elemental weapon must not be falsely assigned Elemental_Fire");
+
+        // Elemental roll (`card_element = Some("fire")`): keeps Barrel_UniqueChild AND inherits Elemental_Fire.
+        let mut fire_slot = non_elem_slot.clone();
+        fire_slot.card_element = Some("fire".to_string());
+        let (b2, e2) = resolve_slot_parts_from_package(&pkg, &fire_slot);
+        assert_eq!(b2.as_deref(), Some("Barrel_UniqueChild"));
+        assert_eq!(e2.as_deref(), Some("Elemental_Fire"));
+    }
+
+    #[test]
+    fn host_target_registry_preserves_local_deaths_and_prunes_despawned_enemies() {
+        let mut reg = HostTargetRegistry::new();
+        let make_snap = |path: &str, x: f32, pose: PawnPoseState, visible: bool| WorldPawnSnapshot {
+            actor: crate::world::PawnActor {
+                path: path.to_string(),
+                class: "WillowAIPawn".to_string(),
+                location: [x, 0.0, 0.0],
+                rotation: Rotator::default(),
+                archetype: Some("Bandit_Marauder".to_string()),
+            },
+            role: PawnRole::Enemy,
+            visible: Some(visible),
+            pose_state: pose,
+        };
+
+        let mut snaps = vec![
+            make_snap("EnemyA", 200.0, PawnPoseState::Alive, true),
+            make_snap("EnemyB", 400.0, PawnPoseState::Alive, true),
+        ];
+        reg.sync_from_pawn_snapshots(&mut snaps);
+        let live = reg.collect_pawn_targets();
+        assert_eq!(live.len(), 2);
+
+        // Kill EnemyA locally via projectile damage.
+        let enemy_a_obj = reg.targets.iter().find(|t| t.name == "EnemyA").unwrap().obj;
+        let (_, _, _, killed) = reg.apply_damage(enemy_a_obj, 150.0).unwrap();
+        assert!(killed);
+
+        // Next GameplayWorld tick reports EnemyA still Alive and EnemyB despawned (absent).
+        let mut next_snaps = vec![make_snap("EnemyA", 200.0, PawnPoseState::Alive, true)];
+        reg.sync_from_pawn_snapshots(&mut next_snaps);
+        assert_eq!(
+            next_snaps[0].pose_state,
+            PawnPoseState::Dead,
+            "locally killed enemy must remain Dead across GameplayWorld snapshot refreshes"
+        );
+        assert!(
+            reg.collect_pawn_targets().is_empty(),
+            "killed EnemyA and despawned EnemyB must both be excluded from active hitboxes"
+        );
+    }
+
+    #[test]
+    fn action_bridge_projectile_visuals_caps_queues_and_clears_stale_samples() {
+        let bridge = ActionBridge::default();
+        for i in 0..300usize {
+            let mut f = ProjectileVisualFrame::default();
+            f.samples.push(crate::projectiles::ProjectileRenderSample {
+                id: i as u64,
+                kind: ProjectileKind::LightBullet,
+                pos: [i as f64, 0.0, 0.0],
+                prev_pos: [0.0, 0.0, 0.0],
+                vel: [1000.0, 0.0, 0.0],
+                element: DamageElement::Fire,
+                age_s: 0.05,
+                trace_extent_uu: 4.0,
+            });
+            f.impacts.push(([i as f32, 0.0, 0.0], [0.0, 0.0, 1.0], DamageElement::Fire));
+            f.elemental_tracers.push(([0.0, 0.0, 0.0], [i as f32, 0.0, 0.0], DamageElement::Shock));
+            bridge.push_projectile_visuals(f);
+        }
+        // Pushing an empty frame clears stale active samples while retaining capped transient events.
+        bridge.push_projectile_visuals(ProjectileVisualFrame::default());
+        let drained = bridge.take_projectile_visuals().expect("capped events retained");
+        assert!(drained.samples.is_empty(), "empty push must clear stale samples");
+        assert_eq!(drained.impacts.len(), 256, "impacts queue must be bounded");
+        assert_eq!(drained.elemental_tracers.len(), 256, "elemental tracers queue must be bounded");
+    }
+
+    #[test]
+    fn slot_switch_and_ads_modal_suppression_work_cleanly() {
+        // Slot 0: fast LightBullet; Slot 1: Dahl ADS burst hitscan.
+        let mut p0 = WeaponFiringProfile::default_hitscan();
+        p0.fire_kind = WeaponFireKind::LightBullet;
+        p0.speed_uu_s = 1200.0;
+        let s0 = slot_with_profile(
+            "Gyro",
+            "Torgue",
+            WeaponFamily::Pistol,
+            WeaponStats::new(30.0, 0.15, Some(1.0), Some(3000.0)),
+            p0,
+        );
+
+        let mut p1 = WeaponFiringProfile::default_hitscan();
+        p1.quirks.dahl_ads_burst_count = 3;
+        let s1 = slot_with_profile(
+            "Burst",
+            "Dahl",
+            WeaponFamily::Smg,
+            WeaponStats::new(15.0, 0.10, Some(1.0), Some(3000.0)),
+            p1,
+        );
+
+        let loadout = PlayLoadout::new(vec![s0, s1]);
+        let bridge = ActionBridge::default();
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(test_arena(), facing_x_mover(), None, Rc::clone(&stats))
+            .with_action_bridge(bridge.clone())
+            .with_loadout(loadout);
+
+        // Fire slot 0 to spawn an in-flight LightBullet, then swap to slot 1:
+        // in-flight projectile must keep stepping while active profile switches to Dahl.
+        sim.step(&[HostCommand::Play(PlayInput { fire: true, ..PlayInput::default() })], FRAME_60).unwrap();
+        assert_eq!(sim.projectile_world().len(), 1);
+
+        bridge.push(PlayActions { slot_select: Some(2), ..PlayActions::default() });
+        bridge.set_ads_held(true);
+        sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+        assert_eq!(sim.loadout.as_ref().unwrap().active_index(), 1);
+        assert_eq!(sim.projectile_world().len(), 1, "in-flight projectile must survive weapon swap");
+        assert!(sim.ads_held, "ADS should stay active during normal play");
+
+        // Opening Inventory modal must immediately clear ads_held.
+        bridge.push(PlayActions { ui_inventory_toggle: true, ..PlayActions::default() });
+        sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+        assert!(!sim.ads_held, "ADS must be suppressed when Inventory modal opens");
+
+        // While Inventory modal is open (`bridge.is_modal_open()`), RMB must NOT engage ADS.
+        let mut collector = InputCollector::new(true).with_action_bridge(bridge.clone());
+        collector.set_look(true);
+        collector.right_button(true);
+        assert!(!bridge.is_ads_held(), "RMB while Inventory modal is open must not engage ADS");
+        collector.right_button(false);
+
+        // Close modal and verify ungrabbed RMB drag-look (`!look`) vs grabbed RMB ADS (`look`).
+        bridge.set_modal_open(false);
+        collector.set_look(false);
+        bridge.set_ads_held(false);
+        collector.right_button(true);
+        assert!(!bridge.is_ads_held(), "ungrabbed RMB drag-look must not engage ADS");
+        collector.right_button(false);
+        collector.set_look(true);
+        collector.right_button(true);
+        assert!(bridge.is_ads_held(), "grabbed RMB must engage ADS");
+        collector.focus_lost();
+        assert!(!bridge.is_ads_held(), "focus loss must clear ADS");
     }
 }
