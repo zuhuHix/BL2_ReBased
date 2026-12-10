@@ -711,16 +711,29 @@ fn play(
         let roll_started = Instant::now();
         let mut slots: Vec<ow_host::loadout::LoadoutSlot> = Vec::with_capacity(ow_host::loadout::MAX_LOADOUT_SLOTS);
         // Deterministic ordering: --weapon FILE occupies slot 0 when combined with --roll-gun.
+        let mut weapon_override_applied = false;
         if let Some(spec) = parsed_weapon_spec.as_ref() {
             let mut single_cfg = ow_host::loadout::LoadoutConfig::default();
             single_cfg.max_slots = 1;
-            let (override_lo, _notes) = ow_host::loadout::roll_starter_loadout_with_report(
+            let (override_lo, notes) = ow_host::loadout::roll_starter_loadout_with_report(
                 &install.cooked,
                 &single_cfg,
                 Some(spec),
             );
-            if let Some(first) = override_lo.slots.into_iter().next() {
+            let override_failed = notes.iter().any(|n| n.contains("weapon override"));
+            let matched_slot = if override_failed {
+                None
+            } else {
+                override_lo.slots.into_iter().next().filter(|first| {
+                    first
+                        .weapon_type_path
+                        .as_deref()
+                        .is_some_and(|wt| wt.eq_ignore_ascii_case(&spec.definition))
+                })
+            };
+            if let Some(first) = matched_slot {
                 slots.push(first);
+                weapon_override_applied = true;
             } else {
                 match ow_host::weapon::evaluate(&install.cooked, spec) {
                     Ok(stats) => {
@@ -738,6 +751,7 @@ fn play(
                         slot.balance_path = spec.balance.clone();
                         slot.weapon_type_path = Some(spec.definition.clone());
                         slots.push(slot);
+                        weapon_override_applied = true;
                     }
                     Err(e) => {
                         eprintln!("ow-host: the weapon {}: {e}", spec.definition);
@@ -765,7 +779,10 @@ fn play(
                 seed,
             ) {
                 Ok(slot) => slot,
-                Err(_) => {
+                Err(base_err)
+                    if base_err.contains("no weapon balance matched")
+                        || base_err.contains("no weapon balances discovered") =>
+                {
                     used_dlc_scope = true;
                     match ow_host::loadout::roll_weapon_balance(
                         &install.cooked,
@@ -780,6 +797,10 @@ fn play(
                             return ExitCode::from(1);
                         }
                     }
+                }
+                Err(base_err) => {
+                    eprintln!("ow-host: --roll-gun {query:?}: {base_err}");
+                    return ExitCode::from(1);
                 }
             };
             slots.push(rolled_slot);
@@ -815,7 +836,7 @@ fn play(
             &mut rolled_loadout,
             &install.cooked,
             profile_scope,
-            parsed_weapon_spec.as_ref(),
+            if weapon_override_applied { parsed_weapon_spec.as_ref() } else { None },
         );
         println!(
             "loadout (--roll-gun): assembled {} weapon slot(s) in {} ms (scope {:?}, level {})",
@@ -838,11 +859,17 @@ fn play(
             parsed_weapon_spec.as_ref(),
         );
         if !rolled_loadout.is_empty() {
+            let override_matched = parsed_weapon_spec.as_ref().filter(|spec| {
+                !roll_report.iter().any(|n| n.contains("weapon override"))
+                    && rolled_loadout.slots.first().and_then(|s| s.weapon_type_path.as_deref()).is_some_and(
+                        |wt| wt.eq_ignore_ascii_case(&spec.definition),
+                    )
+            });
             play::populate_loadout_firing_profiles(
                 &mut rolled_loadout,
                 &install.cooked,
                 ow_host::loadout::WeaponRegistryScope::BaseStartupOnly,
-                parsed_weapon_spec.as_ref(),
+                override_matched,
             );
             println!(
                 "loadout: rolled {} starter weapons in {} ms (seed 0x{:x}, level {})",

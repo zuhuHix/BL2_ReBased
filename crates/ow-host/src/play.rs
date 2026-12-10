@@ -358,10 +358,7 @@ fn collect_weighted_part_paths(pkg: &Package, entries: &[PropEntry], field_name:
     }
 }
 
-fn part_matches_slot_fragments(pkg: &Package, part_path: &str, slot: &LoadoutSlot) -> bool {
-    let Some(idx) = find_export_ci(pkg, part_path) else {
-        return false;
-    };
+fn export_matches_slot_fragments(pkg: &Package, idx: i32, slot: &LoadoutSlot) -> bool {
     let Ok(tagged) = props::read_tagged(pkg, idx, 4, &props::NoArrayTypes) else {
         return false;
     };
@@ -389,6 +386,13 @@ fn part_matches_slot_fragments(pkg: &Package, part_path: &str, slot: &LoadoutSlo
     false
 }
 
+fn part_matches_slot_fragments(pkg: &Package, part_path: &str, slot: &LoadoutSlot) -> bool {
+    let Some(idx) = find_export_ci(pkg, part_path) else {
+        return false;
+    };
+    export_matches_slot_fragments(pkg, idx, slot)
+}
+
 /// Resolves a rolled [`LoadoutSlot`]'s `(barrel_part, elemental_part)` UE3 object paths from `pkg` using the
 /// balance's `WeaponPartListCollection` / `RuntimePartListCollection` (`BarrelPartData` / `ElementalPartData`)
 /// and matching against `slot.gestalt_fragments` / `slot.nongestalt_meshes` / `slot.card_element` (**UNVERIFIED**
@@ -399,6 +403,7 @@ pub fn resolve_slot_parts_from_package(pkg: &Package, slot: &LoadoutSlot) -> (Op
     let mut elem_candidates: Vec<String> = Vec::new();
 
     // 1. Walk WeaponBalanceDefinition -> BaseDefinition chain (up to 4 hops) collecting BarrelPartData / ElementalPartData.
+    // Child balances own their overridden part lists: never let a BaseDefinition clobber an already-populated slot list.
     if let Some(mut cur_path) = slot.balance_path.clone() {
         for _ in 0..4 {
             let Some(bal_idx) = find_export_ci(pkg, &cur_path) else {
@@ -407,14 +412,20 @@ pub fn resolve_slot_parts_from_package(pkg: &Package, slot: &LoadoutSlot) -> (Op
             let Some(bal_entries) = read_entries_with_typer(pkg, bal_idx, &typer) else {
                 break;
             };
+            let mut level_barrels: Vec<String> = Vec::new();
+            let mut level_elems: Vec<String> = Vec::new();
             // Inline RuntimePartListCollection (if present on balance).
             if let Some(PropValue::Struct { fields, .. }) = bal_entries
                 .iter()
                 .find(|e| e.name.eq_ignore_ascii_case("RuntimePartListCollection"))
                 .map(|e| &e.value)
             {
-                collect_weighted_part_paths(pkg, fields, "BarrelPartData", &mut barrel_candidates);
-                collect_weighted_part_paths(pkg, fields, "ElementalPartData", &mut elem_candidates);
+                if barrel_candidates.is_empty() {
+                    collect_weighted_part_paths(pkg, fields, "BarrelPartData", &mut level_barrels);
+                }
+                if elem_candidates.is_empty() {
+                    collect_weighted_part_paths(pkg, fields, "ElementalPartData", &mut level_elems);
+                }
             }
             // Referenced WeaponPartListCollection object.
             if let Some(PropValue::Object(r)) = bal_entries
@@ -426,8 +437,18 @@ pub fn resolve_slot_parts_from_package(pkg: &Package, slot: &LoadoutSlot) -> (Op
                 && let Some(coll_idx) = find_export_ci(pkg, &coll_path)
                 && let Some(coll_entries) = read_entries_with_typer(pkg, coll_idx, &typer)
             {
-                collect_weighted_part_paths(pkg, &coll_entries, "BarrelPartData", &mut barrel_candidates);
-                collect_weighted_part_paths(pkg, &coll_entries, "ElementalPartData", &mut elem_candidates);
+                if barrel_candidates.is_empty() {
+                    collect_weighted_part_paths(pkg, &coll_entries, "BarrelPartData", &mut level_barrels);
+                }
+                if elem_candidates.is_empty() {
+                    collect_weighted_part_paths(pkg, &coll_entries, "ElementalPartData", &mut level_elems);
+                }
+            }
+            if barrel_candidates.is_empty() {
+                barrel_candidates = level_barrels;
+            }
+            if elem_candidates.is_empty() {
+                elem_candidates = level_elems;
             }
             if !barrel_candidates.is_empty() && !elem_candidates.is_empty() {
                 break;
@@ -459,21 +480,31 @@ pub fn resolve_slot_parts_from_package(pkg: &Package, slot: &LoadoutSlot) -> (Op
     };
 
     let elem_hint = slot.card_element.as_deref().map(DamageElement::from_str_lossy);
-    let elemental = if elem_candidates.len() == 1 {
-        Some(elem_candidates.remove(0))
-    } else if !elem_candidates.is_empty() {
+    let wants_element = elem_hint.is_some_and(|e| e != DamageElement::Normal);
+    let elemental = if elem_candidates.is_empty() {
+        None
+    } else if wants_element {
+        if elem_candidates.len() == 1 {
+            Some(elem_candidates.remove(0))
+        } else {
+            elem_candidates
+                .iter()
+                .find(|p| {
+                    elem_hint
+                        .is_some_and(|want| want != DamageElement::Normal && DamageElement::from_str_lossy(p) == want)
+                })
+                .or_else(|| elem_candidates.iter().find(|p| part_matches_slot_fragments(pkg, p, slot)))
+                .cloned()
+        }
+    } else {
+        // Non-elemental card: only bind an elemental part if the rolled weapon explicitly carries its mesh fragment.
         elem_candidates
             .iter()
-            .find(|p| {
-                elem_hint.is_some_and(|want| want != DamageElement::Normal && DamageElement::from_str_lossy(p) == want)
-            })
-            .or_else(|| elem_candidates.iter().find(|p| part_matches_slot_fragments(pkg, p, slot)))
+            .find(|p| part_matches_slot_fragments(pkg, p, slot))
             .cloned()
-    } else {
-        None
     };
 
-    if barrel.is_some() && (elemental.is_some() || slot.card_element.is_none()) {
+    if barrel.is_some() && (elemental.is_some() || !wants_element) {
         return (barrel, elemental);
     }
 
@@ -482,7 +513,7 @@ pub fn resolve_slot_parts_from_package(pkg: &Package, slot: &LoadoutSlot) -> (Op
     let mut found_elem = elemental;
     if !slot.gestalt_fragments.is_empty() || !slot.nongestalt_meshes.is_empty() {
         for idx in 1..=pkg.exports.len() {
-            if found_barrel.is_some() && (found_elem.is_some() || slot.card_element.is_none()) {
+            if found_barrel.is_some() && (found_elem.is_some() || !wants_element) {
                 break;
             }
             let Ok(export_i32) = i32::try_from(idx) else {
@@ -495,15 +526,15 @@ pub fn resolve_slot_parts_from_package(pkg: &Package, slot: &LoadoutSlot) -> (Op
                 continue;
             };
             let lower = path.to_ascii_lowercase();
-            let looks_barrel = lower.contains("barrel");
-            let looks_elem = lower.contains("elemental");
+            let looks_barrel = lower.contains("barrel") && found_barrel.is_none();
+            let looks_elem = lower.contains("elemental") && found_elem.is_none() && wants_element;
             if !looks_barrel && !looks_elem {
                 continue;
             }
-            if part_matches_slot_fragments(pkg, &path, slot) {
-                if looks_barrel && found_barrel.is_none() {
+            if export_matches_slot_fragments(pkg, export_i32, slot) {
+                if looks_barrel {
                     found_barrel = Some(path);
-                } else if looks_elem && found_elem.is_none() {
+                } else if looks_elem {
                     found_elem = Some(path);
                 }
             }
@@ -667,7 +698,15 @@ pub fn populate_loadout_firing_profiles(
     let startup_pkg = startup_path.as_deref().and_then(|p| Package::load(p).ok());
 
     let mut balance_to_pkg_path: DetMap<String, PathBuf> = DetMap::new();
-    if scope == WeaponRegistryScope::BaseAndDlc
+    let needs_dlc_catalog = scope == WeaponRegistryScope::BaseAndDlc
+        && loadout.slots.iter().any(|slot| {
+            slot.balance_path.as_deref().is_some_and(|bp| {
+                startup_pkg
+                    .as_deref()
+                    .is_none_or(|sp| find_export_ci(sp, bp).is_none())
+            })
+        });
+    if needs_dlc_catalog
         && let Ok(catalog) = crate::loadout::list_weapon_balances(cooked_or_install, WeaponRegistryScope::BaseAndDlc)
     {
         for entry in catalog {
@@ -807,6 +846,7 @@ struct HostCombatTarget {
     max_hp: f64,
     surface: TargetSurface,
     alive: bool,
+    present: bool,
     from_snapshot: bool,
 }
 
@@ -851,13 +891,22 @@ impl HostTargetRegistry {
             max_hp: hp,
             surface,
             alive: true,
+            present: true,
             from_snapshot,
         });
         obj
     }
 
-    fn sync_from_pawn_snapshots(&mut self, snaps: &[WorldPawnSnapshot]) {
-        for snap in snaps {
+    /// Synchronizes snapshot-backed targets from `snaps`, pruning any despawned/hidden snapshot enemies so they never
+    /// leave ghost hitboxes and re-applying locally killed dead pose state back onto `snaps` so killed enemies do not
+    /// snap back to `Alive` on the next `GameplayWorld` tick (host stand-in, **UNVERIFIED**).
+    fn sync_from_pawn_snapshots(&mut self, snaps: &mut [WorldPawnSnapshot]) {
+        for target in &mut self.targets {
+            if target.from_snapshot {
+                target.present = false;
+            }
+        }
+        for snap in snaps.iter_mut() {
             if snap.role != PawnRole::Enemy
                 || !snap.visible.unwrap_or(true)
                 || world_sync::is_friendly_npc_hint(&snap.actor.path, snap.actor.archetype.as_deref())
@@ -871,8 +920,12 @@ impl HostTargetRegistry {
             let loc = [f64::from(loc_f[0]), f64::from(loc_f[1]), f64::from(loc_f[2])];
             if let Some(existing) = self.targets.iter_mut().find(|t| t.from_snapshot && t.name == snap.actor.path) {
                 existing.location = loc;
+                existing.present = true;
                 if snap.pose_state == PawnPoseState::Dead {
                     existing.alive = false;
+                } else if !existing.alive {
+                    // Preserve local projectile/splash/DOT kill across GameplayWorld snapshot refreshes.
+                    snap.pose_state = PawnPoseState::Dead;
                 }
             } else if snap.pose_state == PawnPoseState::Alive {
                 self.register(
@@ -890,7 +943,7 @@ impl HostTargetRegistry {
     fn collect_pawn_targets(&self) -> Vec<PawnTarget> {
         self.targets
             .iter()
-            .filter(|t| t.alive)
+            .filter(|t| t.alive && t.present)
             .map(|t| match t.shape {
                 Shape::Capsule { radius, half_height } => PawnTarget::capsule(t.obj, t.location, radius, half_height),
                 Shape::Cylinder { radius, half_height } => PawnTarget::cylinder(t.obj, t.location, radius, half_height),
@@ -997,15 +1050,28 @@ impl ActionBridge {
     }
 
     /// Publishes this frame's active projectile samples, explosions, and elemental tracers for [`PlayDrawer`].
+    ///
+    /// Always replaces `samples` (so expired projectiles clear immediately rather than lingering stale) and caps
+    /// transient event queues so skipped/minimized frames never grow unbounded.
     pub fn push_projectile_visuals(&self, frame: ProjectileVisualFrame) {
-        if frame.is_empty() {
-            return;
+        const MAX_QUEUED_EXPLOSIONS: usize = 64;
+        const MAX_QUEUED_IMPACTS: usize = 256;
+        const MAX_QUEUED_TRACERS: usize = 256;
+        fn extend_capped<T>(dst: &mut Vec<T>, src: Vec<T>, cap: usize) {
+            if src.is_empty() {
+                return;
+            }
+            dst.extend(src);
+            if dst.len() > cap {
+                let drop = dst.len() - cap;
+                dst.drain(0..drop);
+            }
         }
         if let Ok(mut slot) = self.projectile_visuals.lock() {
             slot.samples = frame.samples;
-            slot.explosions.extend(frame.explosions);
-            slot.impacts.extend(frame.impacts);
-            slot.elemental_tracers.extend(frame.elemental_tracers);
+            extend_capped(&mut slot.explosions, frame.explosions, MAX_QUEUED_EXPLOSIONS);
+            extend_capped(&mut slot.impacts, frame.impacts, MAX_QUEUED_IMPACTS);
+            extend_capped(&mut slot.elemental_tracers, frame.elemental_tracers, MAX_QUEUED_TRACERS);
         }
     }
 
@@ -1438,7 +1504,12 @@ impl InputCollector {
                     self.turn = [0.0; 2];
                 }
             }
-        } else if self.interactive && !self.wants_cursor_released() {
+        } else if self.wants_cursor_released() {
+            self.ads_held = false;
+            if let Some(bridge) = &self.action_bridge {
+                bridge.set_ads_held(false);
+            }
+        } else if self.interactive {
             if self.look {
                 self.ads_held = true;
                 if let Some(bridge) = &self.action_bridge {
@@ -2996,12 +3067,21 @@ impl PlayWorld {
                 let mut primary_label: Option<String> = None;
                 let mut best_dist = f64::INFINITY;
                 let eye_f = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+                let is_elemental = profile.element != DamageElement::Normal;
                 for (idx, ih) in spawn_rep.instant_hits.iter().enumerate() {
                     let end_f = [ih.end_point[0] as f32, ih.end_point[1] as f32, ih.end_point[2] as f32];
                     let mut hit_normal = None;
                     if let Some(dh) = &ih.direct_hit {
                         hit_normal = Some([dh.normal[0] as f32, dh.normal[1] as f32, dh.normal[2] as f32]);
-                        self.apply_direct_hit(step, dh, source_id, &mut frame_visuals.impacts);
+                        // Normal instant-hit spawns its impact sparks via `frame_shot_vfx`; only elemental instant-hit
+                        // routes impact sparks through `frame_visuals.impacts` to avoid duplicate impact bursts.
+                        let mut discarded_impacts = Vec::new();
+                        let impact_sink = if is_elemental {
+                            &mut frame_visuals.impacts
+                        } else {
+                            &mut discarded_impacts
+                        };
+                        self.apply_direct_hit(step, dh, source_id, impact_sink);
                         let dx = dh.point[0] - eye[0];
                         let dy = dh.point[1] - eye[1];
                         let dz = dh.point[2] - eye[2];
@@ -3011,9 +3091,10 @@ impl PlayWorld {
                             let brush = if dh.target.is_some() {
                                 PAWN_HIT_BRUSH_SENTINEL
                             } else {
+                                let ext = profile.trace_extent_uu.max(0.0);
                                 self.world
                                     .trace(
-                                        &Shape::Cylinder { radius: 0.0, half_height: 0.0 },
+                                        &Shape::Cylinder { radius: ext, half_height: ext },
                                         eye,
                                         add_v(eye, ih.direction, dist + 1.0),
                                     )
@@ -3035,14 +3116,15 @@ impl PlayWorld {
                     if let Some(exp) = ih.explosion_vfx {
                         frame_visuals.explosions.push(exp);
                     }
-                    frame_shot_vfx.push(ShotVfxEvent {
-                        end_point: end_f,
-                        hit_normal,
-                        weapon_family: family,
-                        primary_pellet: idx == 0,
-                    });
-                    if profile.element != DamageElement::Normal {
+                    if is_elemental {
                         frame_visuals.elemental_tracers.push((eye_f, end_f, profile.element));
+                    } else {
+                        frame_shot_vfx.push(ShotVfxEvent {
+                            end_point: end_f,
+                            hit_normal,
+                            weapon_family: family,
+                            primary_pellet: idx == 0,
+                        });
                     }
                 }
                 let shot = Shot {
@@ -3668,7 +3750,7 @@ impl Simulation for PlayWorld {
                     hud.health = Some(effective_hp);
                 }
                 self.last_pawn_snapshots = Some(reply.pawn_snapshots);
-                if let Some(snaps) = self.last_pawn_snapshots.as_deref() {
+                if let Some(snaps) = self.last_pawn_snapshots.as_deref_mut() {
                     self.target_registry.sync_from_pawn_snapshots(snaps);
                 }
                 let pawn_targets = self.target_registry.collect_pawn_targets();
@@ -3773,7 +3855,7 @@ impl Simulation for PlayWorld {
                         w.record(step, frame);
                     }
                 }
-                if let Some(snaps) = self.last_pawn_snapshots.as_deref() {
+                if let Some(snaps) = self.last_pawn_snapshots.as_deref_mut() {
                     self.target_registry.sync_from_pawn_snapshots(snaps);
                 }
                 let pawn_targets = self.target_registry.collect_pawn_targets();
@@ -4077,7 +4159,7 @@ impl Simulation for PlayWorld {
         );
         if let Some(bridge) = self.action_bridge.as_ref() {
             bridge.set_modal_open((self.vendors.is_open() || self.inventory.is_open()) && self.fly.is_none());
-            if !frame_projectile_visuals.is_empty() {
+            if !frame_projectile_visuals.is_empty() || !self.last_projectile_samples.is_empty() {
                 bridge.push_projectile_visuals(frame_projectile_visuals.clone());
             }
         }
@@ -6172,6 +6254,28 @@ pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisu
     }
 }
 
+fn render_projectile_visual_frame_with_muzzle(
+    vfx: &mut VfxState,
+    frame: &ProjectileVisualFrame,
+    muzzle: Option<[f32; 3]>,
+) {
+    if frame.is_empty() {
+        return;
+    }
+    if !frame.elemental_tracers.is_empty()
+        && let Some(m) = muzzle
+    {
+        vfx.spawn_muzzle_flash(m, 10.5);
+    }
+    let mut adjusted = frame.clone();
+    if let Some(m) = muzzle {
+        for (start, _, _) in &mut adjusted.elemental_tracers {
+            *start = m;
+        }
+    }
+    render_projectile_visual_frame(vfx, &adjusted);
+}
+
 /// Primes equipped 3D weapon thumbnails directly from already-loaded [`LoadoutVisuals`] (zero `.upk` re-decode).
 fn prime_equipped_weapon_thumbs(
     device: &wgpu::Device,
@@ -6564,10 +6668,8 @@ impl Drawer for PlayDrawer {
         }
         self.vfx_state.set_phaselock_orb(snapshot.phaselock_orb);
         self.vfx_state.set_loot_beams(&snapshot.loot_beams);
-        if !snapshot.shot_vfx.is_empty()
-            && let Some(view) = self.view
-        {
-            let muzzle = self.weapons.as_ref().map_or_else(
+        let active_muzzle = self.view.map(|view| {
+            self.weapons.as_ref().map_or_else(
                 || {
                     let [fwd, right, up] = rotator_axes(view.rotation);
                     [
@@ -6577,7 +6679,11 @@ impl Drawer for PlayDrawer {
                     ]
                 },
                 |w| w.active_muzzle_world(&view),
-            );
+            )
+        });
+        if !snapshot.shot_vfx.is_empty()
+            && let Some(muzzle) = active_muzzle
+        {
             for ev in &snapshot.shot_vfx {
                 if ev.primary_pellet {
                     let flash_scale = match ev.weapon_family {
@@ -6594,7 +6700,7 @@ impl Drawer for PlayDrawer {
             }
         }
         if let Some(pvf) = self.action_bridge.as_ref().and_then(ActionBridge::take_projectile_visuals) {
-            render_projectile_visual_frame(&mut self.vfx_state, &pvf);
+            render_projectile_visual_frame_with_muzzle(&mut self.vfx_state, &pvf, active_muzzle);
         }
         self.loadout_hud = snapshot.loadout_hud.clone();
         if let Some(snaps) = &snapshot.pawn_snapshots {
@@ -7435,5 +7541,240 @@ mod projectile_play_tests {
         let st = fb.status.expect("slag status spec");
         assert!((st.base_chance - 0.25).abs() < 1e-6);
         assert!((st.duration_s - SLAG_DEFAULT_DURATION_S).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolve_slot_parts_base_inheritance_and_non_elemental_safety() {
+        let mut b = PackageBuilder::new_empty();
+        let willow = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_part = b.add_import("Core", "Class", willow, "WeaponPartDefinition");
+        let cls_coll = b.add_import("Core", "Class", willow, "WeaponPartListCollectionDefinition");
+        let cls_bal = b.add_import("Core", "Class", willow, "WeaponBalanceDefinition");
+
+        let export_payload = |b: &mut PackageBuilder, tags: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(4 + tags.len() + 8);
+            out.extend_from_slice(&0i32.to_le_bytes());
+            out.extend_from_slice(tags);
+            out.extend_from_slice(&b.none());
+            out
+        };
+        let tagged_struct = |b: &mut PackageBuilder, inner: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(inner.len() + 8);
+            out.extend_from_slice(inner);
+            out.extend_from_slice(&b.none());
+            out
+        };
+
+        let uniq_tag = b.name_tag("GestaltModeSkeletalMeshName", "Frag_UniqueBarrel");
+        let uniq_payload = export_payload(&mut b, &uniq_tag);
+        let uniq_barrel = b.add_export_with(Export::new(cls_part, "Barrel_UniqueChild", uniq_payload));
+
+        let gen_tag = b.name_tag("GestaltModeSkeletalMeshName", "Frag_GenericBarrel");
+        let gen_payload = export_payload(&mut b, &gen_tag);
+        let generic_barrel = b.add_export_with(Export::new(cls_part, "Barrel_BaseGeneric", gen_payload));
+
+        let fire_tag = b.name_tag("GestaltModeSkeletalMeshName", "Frag_ElemFire");
+        let fire_payload = export_payload(&mut b, &fire_tag);
+        let fire_elem = b.add_export_with(Export::new(cls_part, "Elemental_Fire", fire_payload));
+
+        let none_payload = export_payload(&mut b, &[]);
+        let none_elem = b.add_export_with(Export::new(cls_part, "Elemental_None", none_payload));
+
+        // Base balance has generic barrel + [Elemental_None, Elemental_Fire].
+        let make_wp = |b: &mut PackageBuilder, part_ref: i32| {
+            let inner = b.object_tag("Part", part_ref);
+            tagged_struct(b, &inner)
+        };
+        let base_b_wp = make_wp(&mut b, generic_barrel);
+        let base_b_arr = b.array_tag("WeightedParts", 1, &base_b_wp);
+        let mut base_e_items = make_wp(&mut b, none_elem);
+        base_e_items.extend_from_slice(&make_wp(&mut b, fire_elem));
+        let base_e_arr = b.array_tag("WeightedParts", 2, &base_e_items);
+        let base_b_body = tagged_struct(&mut b, &base_b_arr);
+        let base_e_body = tagged_struct(&mut b, &base_e_arr);
+        let mut base_coll_tags = b.struct_tag("BarrelPartData", "WeaponPartListData", &base_b_body);
+        base_coll_tags.extend_from_slice(&b.struct_tag("ElementalPartData", "WeaponPartListData", &base_e_body));
+        let base_coll_payload = export_payload(&mut b, &base_coll_tags);
+        let base_coll = b.add_export_with(Export::new(cls_coll, "BaseColl", base_coll_payload));
+        let base_bal_tag = b.object_tag("WeaponPartListCollection", base_coll);
+        let base_bal_payload = export_payload(&mut b, &base_bal_tag);
+        let base_bal = b.add_export_with(Export::new(cls_bal, "BaseBalance", base_bal_payload));
+
+        // Child unique balance overrides ONLY BarrelPartData with Barrel_UniqueChild and inherits BaseDefinition.
+        let child_b_wp = make_wp(&mut b, uniq_barrel);
+        let child_b_arr = b.array_tag("WeightedParts", 1, &child_b_wp);
+        let child_b_body = tagged_struct(&mut b, &child_b_arr);
+        let child_coll_tags = b.struct_tag("BarrelPartData", "WeaponPartListData", &child_b_body);
+        let child_coll_payload = export_payload(&mut b, &child_coll_tags);
+        let child_coll = b.add_export_with(Export::new(cls_coll, "ChildColl", child_coll_payload));
+        let mut child_bal_tags = b.object_tag("WeaponPartListCollection", child_coll);
+        child_bal_tags.extend_from_slice(&b.object_tag("BaseDefinition", base_bal));
+        let child_bal_payload = export_payload(&mut b, &child_bal_tags);
+        b.add_export_with(Export::new(cls_bal, "ChildUniqueBalance", child_bal_payload));
+
+        let raw = b.build();
+        let pkg = Package::from_bytes(PathBuf::from("SynthInherit.upk"), "SynthInherit".to_string(), &raw).unwrap();
+
+        // Non-elemental roll (`card_element = None`): must keep Barrel_UniqueChild (not clobbered by BaseBalance)
+        // AND must NOT falsely pick Elemental_Fire just because Elemental_None was stripped.
+        let mut non_elem_slot = LoadoutSlot::new(
+            "NonElem Unique",
+            "Jakobs",
+            WeaponFamily::Pistol,
+            "Legendary",
+            8,
+            WeaponStats::new(50.0, 0.2, Some(1.0), None),
+            GestaltParts::default(),
+        );
+        non_elem_slot.balance_path = Some("SynthInherit.ChildUniqueBalance".to_string());
+        let (b1, e1) = resolve_slot_parts_from_package(&pkg, &non_elem_slot);
+        assert_eq!(b1.as_deref(), Some("Barrel_UniqueChild"), "BaseDefinition must not clobber child BarrelPartData");
+        assert_eq!(e1, None, "non-elemental weapon must not be falsely assigned Elemental_Fire");
+
+        // Elemental roll (`card_element = Some("fire")`): keeps Barrel_UniqueChild AND inherits Elemental_Fire.
+        let mut fire_slot = non_elem_slot.clone();
+        fire_slot.card_element = Some("fire".to_string());
+        let (b2, e2) = resolve_slot_parts_from_package(&pkg, &fire_slot);
+        assert_eq!(b2.as_deref(), Some("Barrel_UniqueChild"));
+        assert_eq!(e2.as_deref(), Some("Elemental_Fire"));
+    }
+
+    #[test]
+    fn host_target_registry_preserves_local_deaths_and_prunes_despawned_enemies() {
+        let mut reg = HostTargetRegistry::new();
+        let make_snap = |path: &str, x: f32, pose: PawnPoseState, visible: bool| WorldPawnSnapshot {
+            actor: crate::world::PawnActor {
+                path: path.to_string(),
+                class: "WillowAIPawn".to_string(),
+                location: [x, 0.0, 0.0],
+                rotation: Rotator::default(),
+                archetype: Some("Bandit_Marauder".to_string()),
+            },
+            role: PawnRole::Enemy,
+            visible: Some(visible),
+            pose_state: pose,
+        };
+
+        let mut snaps = vec![
+            make_snap("EnemyA", 200.0, PawnPoseState::Alive, true),
+            make_snap("EnemyB", 400.0, PawnPoseState::Alive, true),
+        ];
+        reg.sync_from_pawn_snapshots(&mut snaps);
+        let live = reg.collect_pawn_targets();
+        assert_eq!(live.len(), 2);
+
+        // Kill EnemyA locally via projectile damage.
+        let enemy_a_obj = reg.targets.iter().find(|t| t.name == "EnemyA").unwrap().obj;
+        let (_, _, _, killed) = reg.apply_damage(enemy_a_obj, 150.0).unwrap();
+        assert!(killed);
+
+        // Next GameplayWorld tick reports EnemyA still Alive and EnemyB despawned (absent).
+        let mut next_snaps = vec![make_snap("EnemyA", 200.0, PawnPoseState::Alive, true)];
+        reg.sync_from_pawn_snapshots(&mut next_snaps);
+        assert_eq!(
+            next_snaps[0].pose_state,
+            PawnPoseState::Dead,
+            "locally killed enemy must remain Dead across GameplayWorld snapshot refreshes"
+        );
+        assert!(
+            reg.collect_pawn_targets().is_empty(),
+            "killed EnemyA and despawned EnemyB must both be excluded from active hitboxes"
+        );
+    }
+
+    #[test]
+    fn action_bridge_projectile_visuals_caps_queues_and_clears_stale_samples() {
+        let bridge = ActionBridge::default();
+        for i in 0..300usize {
+            let mut f = ProjectileVisualFrame::default();
+            f.samples.push(crate::projectiles::ProjectileRenderSample {
+                id: i as u64,
+                kind: ProjectileKind::LightBullet,
+                pos: [i as f64, 0.0, 0.0],
+                prev_pos: [0.0, 0.0, 0.0],
+                vel: [1000.0, 0.0, 0.0],
+                element: DamageElement::Fire,
+                age_s: 0.05,
+                trace_extent_uu: 4.0,
+            });
+            f.impacts.push(([i as f32, 0.0, 0.0], [0.0, 0.0, 1.0], DamageElement::Fire));
+            f.elemental_tracers.push(([0.0, 0.0, 0.0], [i as f32, 0.0, 0.0], DamageElement::Shock));
+            bridge.push_projectile_visuals(f);
+        }
+        // Pushing an empty frame clears stale active samples while retaining capped transient events.
+        bridge.push_projectile_visuals(ProjectileVisualFrame::default());
+        let drained = bridge.take_projectile_visuals().expect("capped events retained");
+        assert!(drained.samples.is_empty(), "empty push must clear stale samples");
+        assert_eq!(drained.impacts.len(), 256, "impacts queue must be bounded");
+        assert_eq!(drained.elemental_tracers.len(), 256, "elemental tracers queue must be bounded");
+    }
+
+    #[test]
+    fn slot_switch_and_ads_modal_suppression_work_cleanly() {
+        // Slot 0: fast LightBullet; Slot 1: Dahl ADS burst hitscan.
+        let mut p0 = WeaponFiringProfile::default_hitscan();
+        p0.fire_kind = WeaponFireKind::LightBullet;
+        p0.speed_uu_s = 1200.0;
+        let s0 = slot_with_profile(
+            "Gyro",
+            "Torgue",
+            WeaponFamily::Pistol,
+            WeaponStats::new(30.0, 0.15, Some(1.0), Some(3000.0)),
+            p0,
+        );
+
+        let mut p1 = WeaponFiringProfile::default_hitscan();
+        p1.quirks.dahl_ads_burst_count = 3;
+        let s1 = slot_with_profile(
+            "Burst",
+            "Dahl",
+            WeaponFamily::Smg,
+            WeaponStats::new(15.0, 0.10, Some(1.0), Some(3000.0)),
+            p1,
+        );
+
+        let loadout = PlayLoadout::new(vec![s0, s1]);
+        let bridge = ActionBridge::default();
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(test_arena(), facing_x_mover(), None, Rc::clone(&stats))
+            .with_action_bridge(bridge.clone())
+            .with_loadout(loadout);
+
+        // Fire slot 0 to spawn an in-flight LightBullet, then swap to slot 1:
+        // in-flight projectile must keep stepping while active profile switches to Dahl.
+        sim.step(&[HostCommand::Play(PlayInput { fire: true, ..PlayInput::default() })], FRAME_60).unwrap();
+        assert_eq!(sim.projectile_world().len(), 1);
+
+        bridge.push(PlayActions { slot_select: Some(2), ..PlayActions::default() });
+        bridge.set_ads_held(true);
+        sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+        assert_eq!(sim.loadout.as_ref().unwrap().active_index(), 1);
+        assert_eq!(sim.projectile_world().len(), 1, "in-flight projectile must survive weapon swap");
+        assert!(sim.ads_held, "ADS should stay active during normal play");
+
+        // Opening Inventory modal must immediately clear ads_held.
+        bridge.push(PlayActions { ui_inventory_toggle: true, ..PlayActions::default() });
+        sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+        assert!(!sim.ads_held, "ADS must be suppressed when Inventory modal opens");
+
+        // While Inventory modal is open (`bridge.is_modal_open()`), RMB must NOT engage ADS.
+        let mut collector = InputCollector::new(true).with_action_bridge(bridge.clone());
+        collector.set_look(true);
+        collector.right_button(true);
+        assert!(!bridge.is_ads_held(), "RMB while Inventory modal is open must not engage ADS");
+        collector.right_button(false);
+
+        // Close modal and verify ungrabbed RMB drag-look (`!look`) vs grabbed RMB ADS (`look`).
+        bridge.set_modal_open(false);
+        collector.set_look(false);
+        bridge.set_ads_held(false);
+        collector.right_button(true);
+        assert!(!bridge.is_ads_held(), "ungrabbed RMB drag-look must not engage ADS");
+        collector.right_button(false);
+        collector.set_look(true);
+        collector.right_button(true);
+        assert!(bridge.is_ads_held(), "grabbed RMB must engage ADS");
+        collector.focus_lost();
+        assert!(!bridge.is_ads_held(), "focus loss must clear ADS");
     }
 }
