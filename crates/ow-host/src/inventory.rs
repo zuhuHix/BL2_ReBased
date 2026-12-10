@@ -25,6 +25,10 @@ use ow_core::fmt::fmt_f;
 use ow_core::num::f32r;
 
 use crate::gear_visuals::GearVisualSpec;
+pub use crate::gear_visuals::{
+    GearCatalogEntry, GearRegistryScope, list_gear_balances, roll_gear_balance,
+    roll_starter_gear_loadout,
+};
 use crate::loadout::{
     LoadoutSlot, MAX_LOADOUT_SLOTS, PlayLoadout, WeaponFamily, normalize_card_element, rarity_color_for_band,
 };
@@ -248,6 +252,57 @@ pub struct GearItem {
     pub grade_index: i32,
     /// Installed BL2 3D Gestalt / `SkeletalMesh` visual recipe for 3D thumbnails and `[F]` Inspect.
     pub visual: GearVisualSpec,
+    /// Optional BL2 Scaleform SWF elemental frame name (`"fire"`, `"shock"`, `"corrosive"`, `"explosive"`, `"slag"`).
+    pub element: Option<String>,
+    /// Optional Scaleform Flash `<font color>` HTML markup for `ItemCard.SetFunStats` (never browser HTML).
+    pub fun_stats_markup: Option<String>,
+    /// Optional source UE3 balance path when rolled from installed `.upk` packages.
+    pub balance_path: Option<String>,
+    /// Optional source UE3 inventory definition path when rolled from installed `.upk` packages.
+    pub definition_path: Option<String>,
+}
+
+/// Alias matching the non-weapon gear rolling contract (`GearCardData` == [`GearItem`]).
+pub type GearCardData = GearItem;
+
+/// Package-rolled non-weapon gear set for Maya: 4 equipped slots (`[Shield, GrenadeMod, ClassMod, Relic]`)
+/// plus optional spare backup backpack gear items, falling back gracefully to starter presets when a category
+/// cannot roll or packages are absent (host stand-in, **UNVERIFIED** in the running game).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct RolledStarterGear {
+    /// Equipped gear in [`GearSlotKind::ALL`] order (`[Shield, GrenadeMod, ClassMod, Relic]`).
+    pub equipped: [GearItem; 4],
+    /// Optional spare backup gear items placed into Maya's backpack.
+    pub backpack: Vec<GearItem>,
+}
+
+impl RolledStarterGear {
+    /// Creates a [`RolledStarterGear`] bundle from 4 equipped slots and optional backup backpack gear.
+    pub fn new(equipped: [GearItem; 4], backpack: Vec<GearItem>) -> Self {
+        Self { equipped, backpack }
+    }
+
+    /// Returns the equipped gear item for `kind`.
+    pub fn equipped_slot(&self, kind: GearSlotKind) -> &GearItem {
+        &self.equipped[kind.index()]
+    }
+
+    /// Builds the fallback starter gear set matching [`InventoryState::with_starter_items`]
+    /// (4 equipped starter Siren items + 2 backup gear items with `id = 0` so
+    /// [`InventoryState::apply_rolled_gear`] assigns fresh monotonic IDs).
+    pub fn fallback_starter(level: u32) -> Self {
+        let mut dummy_id = 0u64;
+        let mut equipped = starter_siren_gear(level, &mut dummy_id);
+        for item in &mut equipped {
+            item.id = 0;
+        }
+        let backpack = vec![
+            make_starter_backup_shield(level, 0),
+            make_starter_backup_grenade(level, 0),
+        ];
+        Self { equipped, backpack }
+    }
 }
 
 impl GearItem {
@@ -282,12 +337,47 @@ impl GearItem {
             mark: ItemMark::None,
             grade_index: 0,
             visual,
+            element: None,
+            fun_stats_markup: None,
+            balance_path: None,
+            definition_path: None,
         }
     }
 
     /// Overrides this gear item's 3D visual recipe (`GearVisualSpec`).
     pub fn with_visual(mut self, visual: GearVisualSpec) -> Self {
         self.visual = visual;
+        self
+    }
+
+    /// Attaches an optional BL2 Scaleform SWF elemental frame name (`"fire"`, `"shock"`, `"corrosive"`,
+    /// `"explosive"`, `"slag"`).
+    pub fn with_element(mut self, element: Option<String>) -> Self {
+        self.element = element;
+        self
+    }
+
+    /// Attaches optional Scaleform Flash `<font color>` HTML markup for `ItemCard.SetFunStats`.
+    pub fn with_fun_stats_markup(mut self, markup: Option<String>) -> Self {
+        self.fun_stats_markup = markup;
+        self
+    }
+
+    /// Attaches the source UE3 balance path this item was rolled from.
+    pub fn with_balance_path(mut self, path: Option<String>) -> Self {
+        self.balance_path = path;
+        self
+    }
+
+    /// Attaches the source UE3 inventory definition path this item was rolled from.
+    pub fn with_definition_path(mut self, path: Option<String>) -> Self {
+        self.definition_path = path;
+        self
+    }
+
+    /// Overrides the manufacturer grade index (`BRANDS` sort comparator).
+    pub fn with_grade_index(mut self, grade_index: i32) -> Self {
+        self.grade_index = grade_index;
         self
     }
 }
@@ -839,6 +929,42 @@ impl InventoryState {
     /// Alias for [`Self::with_starter_items`] matching the task brief's `with_starter_backpack` name.
     pub fn with_starter_backpack(level: u32, extra_weapons: Vec<LoadoutSlot>) -> Self {
         Self::with_starter_items(level, extra_weapons)
+    }
+
+    /// Applies a package-rolled [`RolledStarterGear`] set onto Maya's equipped gear slots (and replaces any
+    /// existing non-weapon gear in the backpack when `rolled.backpack` is non-empty, preserving all weapons
+    /// already in the backpack). Assigns fresh monotonic IDs to any item with `id == 0` or a colliding ID,
+    /// clamps backpack cursors, and bumps `revision` so the overlay view and 3D thumbnails refresh cleanly.
+    pub fn apply_rolled_gear(&mut self, rolled: RolledStarterGear) {
+        self.pending_equip_gear_slot = None;
+        self.compare_active = false;
+        self.equipped_gear = [None, None, None, None];
+        if !rolled.backpack.is_empty() {
+            self.backpack.retain(BackpackItem::is_weapon);
+        }
+        let assign_id = |item: &mut GearItem, state: &mut InventoryState| {
+            let collides = state.equipped_gear.iter().flatten().any(|g| g.id == item.id)
+                || state.backpack.iter().any(|b| b.id() == item.id);
+            if item.id == 0 || collides {
+                item.id = state.alloc_id();
+            } else if item.id >= state.next_item_id {
+                state.next_item_id = item.id.saturating_add(1);
+            }
+        };
+        for mut item in rolled.equipped {
+            assign_id(&mut item, self);
+            let idx = item.slot.index();
+            self.equipped_gear[idx] = Some(item);
+        }
+        for mut item in rolled.backpack {
+            if self.backpack.len() >= self.capacity {
+                break;
+            }
+            assign_id(&mut item, self);
+            self.backpack.push(BackpackItem::Gear(item));
+        }
+        self.clamp_backpack_cursor();
+        self.bump_revision();
     }
 
     /// Allocates a strictly monotonic deterministic item ID.
@@ -2889,7 +3015,7 @@ pub fn starter_siren_gear(level: u32, next_id: &mut u64) -> [GearItem; 4] {
     [shield, grenade, class_mod, relic]
 }
 
-fn make_starter_backup_shield(level: u32, id: u64) -> GearItem {
+pub(crate) fn make_starter_backup_shield(level: u32, id: u64) -> GearItem {
     let lvl = level.clamp(1, 80);
     let cap = 195.0 + f32::from(lvl as u16) * 28.0;
     let rate = 19.0 + f32::from(lvl as u16) * 3.0;
@@ -2932,7 +3058,7 @@ fn make_starter_backup_shield(level: u32, id: u64) -> GearItem {
     .with_visual(GearVisualSpec::starter_pangolin_shield())
 }
 
-fn make_starter_backup_grenade(level: u32, id: u64) -> GearItem {
+pub(crate) fn make_starter_backup_grenade(level: u32, id: u64) -> GearItem {
     let lvl = level.clamp(1, 80);
     // MIRV child-grenade per-detonation damage is lower than single-burst grenades, trading per-hit damage
     // for 6 child splits, wider blast radius, and shorter fuse time (host stand-in, UNVERIFIED).
@@ -3498,8 +3624,8 @@ fn gear_card_view(
         active_weapon: false,
         stats,
         flavor: gear.flavor.clone(),
-        element: None,
-        fun_stats_markup: None,
+        element: gear.element.clone(),
+        fun_stats_markup: gear.fun_stats_markup.clone(),
     }
 }
 

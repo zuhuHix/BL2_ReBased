@@ -1,13 +1,23 @@
-//! Owner: lane T1-GEAR-INSPECT (`lane/t1-3d-gear-and-vault-inspect`). Real 3D Borderlands 2
-//! non-weapon gear visual loader for Shields, Grenade Mods, Class Mods, and Relics directly from
-//! the player's installed `Startup.upk` (no shipped assets, `AGENTS.md` rule 11).
+//! Owner: lane T1-GEAR-INSPECT (`lane/t1-3d-gear-and-vault-inspect`) + lane A4-ROLL-NONWEAPON-GEAR-BALANCES
+//! (`lane/a4-roll-nonweapon-gear-balances`). Real 3D Borderlands 2 non-weapon gear visual loader AND
+//! package-driven non-weapon gear discovery & rolling for Shields, Grenade Mods, Class Mods, and Relics
+//! directly from the player's installed `.upk` packages (`Startup.upk` fast path + opt-in `BaseAndDlc`,
+//! no shipped assets, `AGENTS.md` rule 11).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
 //! ## Verification status (`AGENTS.md` rule 7)
-//! Every gear mesh assembly, material-resolution, and fallback rule in this module is a clean-room
-//! host approximation and remains **UNVERIFIED** in the running game (no live `bl-sdk` session was
-//! run on this lane):
+//! Every gear rolling, stat-formatting, visual-extraction, mesh-assembly, material-resolution, and fallback
+//! rule in this module is a clean-room host approximation and remains **UNVERIFIED** in the running game
+//! (no live `bl-sdk` session was run on this lane):
+//! - Non-weapon balance discovery (`GearRegistryScope`, `list_gear_balances`) and deterministic rolling
+//!   (`roll_gear_balance`, `roll_starter_gear_loadout`) via `ow_items::registry::build_from_census`,
+//!   `ow_items::merge::RollData`, `ow_items::roll::roll` (`ParityMode::Reference`), `ow_items::stats::item_stats`,
+//!   `ow_items::stats::price_init`, `ow_items::value::part_value_total`, and `ow_items::cards::presentation_line`.
+//! - Part-driven 3D `GearVisualSpec` extraction reading `GestaltMesh`, `bIsGestaltMode`,
+//!   `GestaltModeSkeletalMeshName`, `AdditionalGestaltModeSkeletalMeshNames`, `NongestaltSkeletalMesh`,
+//!   `GestaltModeMaterial`, and `Material` from each rolled part's owning `.upk` (falling back to the category's
+//!   `Startup.upk` Gestalt def/mesh/material only when omitted by parts).
 //! - Gestalt gear (`Shield`, `GrenadeMod`, `Relic`) decoding via `ow_assets::gestalt_mesh`
 //!   (`decode_gestalt_def`, `filter_gestalt_mesh`) and `ow_assets::skeletal_lods::lod0_to_skeletal_mesh`
 //!   against installed `Startup.upk` exports (`GestaltDef_Shields`, `GestaltDef_Grenades`,
@@ -18,7 +28,8 @@
 //!   via `MaterialLibrary::resolve_skinned_material_gpu_with_mip_cap` and
 //!   [`crate::viewmodel::build_gear_skinned_material_spec_gpu_from_resolved`].
 
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ow_assets::gestalt_mesh::{
@@ -26,23 +37,48 @@ use ow_assets::gestalt_mesh::{
 };
 use ow_assets::skeletal_lods::{NativeSkeletalMesh, lod0_to_skeletal_mesh};
 use ow_assets::texture::{GpuTexture, read_texture};
-use ow_core::num::pow_f64;
-use ow_core::{DetMap, ObjectPath};
+use ow_attr::AttributeSystem;
+use ow_attr::api::{AttrError, AttrWorld, EvalCx, GlobalSlots, NumForms, WorldParts};
+use ow_balance::types::{
+    AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
+};
+use ow_core::fmt::fmt_f;
+use ow_core::num::{f32r, pow_f64};
+use ow_core::rand::{CrtRand, CrtStream, Rand15};
+use ow_core::{DetMap, DetSet, NotYet, ObjectPath, ParityMode};
 use ow_defs::DefStore;
+use ow_items::cards::{CURRENCIES, CardText, TextLine, fun_stats_markup, presentation_line};
+use ow_items::merge::RollData;
+use ow_items::registry::{
+    CensusInput, Holder, ITEM_SLOTS, PathHolders, Pv, Registry, build_from_census, python_path_text,
+};
+use ow_items::roll::{RollCx, RollResult, RollWorld, Rolled, roll};
+use ow_items::stats::{
+    MAX_SLOTS_DEFAULT, SHIELD_POOL_BASE, SHIELD_STATS, Stacks, StatsData, item_stats, price_init, slot_grade,
+    slot_value,
+};
+use ow_items::value::{part_value_total, sale_value_cap};
 use ow_object::heap::{ObjectSpace, Origin};
+use ow_object::ids::{ObjRef, PropId};
 use ow_package::package::Package;
-use ow_package::props::NoArrayTypes;
+use ow_package::props::{self, NoArrayTypes, PropValue};
+use ow_package::schema::SchemaTyper;
 
 use crate::anim::gpu::{
     DEFAULT_WEAPON_INK_STRENGTH, DEFAULT_WEAPON_RIM_STRENGTH, SkinnedMaterialInput, SkinnedMaterialSpec,
 };
-use crate::inventory::GearSlotKind;
-use crate::loadout::WeaponFamily;
+pub use crate::inventory::{GearCardData, GearItem, GearSlotKind, GearStatRow, RolledStarterGear};
+use crate::inventory::{
+    card_round_ceil, card_round_half_up, make_starter_backup_grenade, make_starter_backup_shield,
+    starter_siren_gear,
+};
+use crate::loadout::{WeaponFamily, normalize_card_element, normalize_rarity_name};
 use crate::material::{
     MaterialLibrary, SkinnedMaterialGpuResolved, SkinnedMaterialResolved, cap_texture_asset_mips,
     decode_texture_capped,
 };
 use crate::scene::Scene;
+use crate::vendors::bl2_non_weapon_monetary_value;
 use crate::viewmodel::{WeaponVisualSlot, build_gear_skinned_material_spec_gpu_from_resolved};
 
 /// Alias matching the lane contract for assembled 3D weapon/gear visuals consumed by
@@ -897,6 +933,2485 @@ pub fn assemble_gear_visual_with_cache(
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Package-Driven Non-Weapon Gear Discovery & Rolling (Lane A4-ROLL-NONWEAPON-GEAR-BALANCES)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Record cited by `NotYet` / diagnostic notes for offline non-weapon gear rolls.
+const GEAR_ROLL_RECORD: &str = "lane A4-ROLL-NONWEAPON-GEAR-BALANCES (ow-host::gear_visuals)";
+
+/// UE3 cooked package magic tag (`0x9E2A83C1`, little-endian `[0xC1, 0x83, 0x2A, 0x9E]`; matches
+/// `ow_container::chunks::PACKAGE_TAG`).
+const UE3_PACKAGE_MAGIC_LE: [u8; 4] = [0xC1, 0x83, 0x2A, 0x9E];
+
+/// Default deterministic seed for [`roll_starter_gear_loadout`] (host choice, **UNVERIFIED**).
+pub const DEFAULT_GEAR_SEED: u64 = 0x5349_5245_4E47;
+
+/// Default item level for starter non-weapon gear rolls (Sanctuary arrival level 8; host choice, **UNVERIFIED**).
+pub const DEFAULT_GEAR_LEVEL: u32 = 8;
+
+/// Grenade attribute package prefix (`tools/grenade_mod.py`).
+const GRENADE_ATTR_PREFIX: &str = "D_Attributes.GrenadeMod.";
+const GRENADE_FUSE_ATTR: &str = "D_Attributes.GrenadeMod.FuseTime";
+const GRENADE_RADIUS_ATTR: &str = "D_Attributes.GrenadeMod.BlastRadius";
+const GRENADE_DAMAGE_ATTR: &str = "D_Attributes.GrenadeMod.GrenadeDamage";
+const GRENADE_CHILDREN_ATTR: &str = "D_Attributes.GrenadeMod.NumberOfChildProjectiles";
+const PROJECTILE_LEVEL_ATTR: &str = "D_Attributes.Projectile.ProjectileLevel";
+const PART_PRICE_TOTAL_PROP: &str = "MonetaryValueModifierTotal";
+const LEVEL_PROPERTY: &str = "ExpLevel";
+
+/// Scope of installed `.upk` packages scanned by non-weapon gear discovery (mirrors
+/// [`crate::loadout::WeaponRegistryScope`] without modifying `loadout.rs`; host scope selector, **UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum GearRegistryScope {
+    /// Fast path: `Startup.upk` only (or `.upk` files directly inside a synthetic test folder), keeping Sanctuary
+    /// startup time fast.
+    #[default]
+    BaseStartupOnly,
+    /// Full Base + DLC scan: `Startup.upk` plus installed `DLC/*/{Compat,Lic}/Content/**/*.upk` packages with valid
+    /// UE3 package magic (skipping non-UPK / invalid-magic files such as `Mancana_Textures_Meta.upk`).
+    BaseAndDlc,
+}
+
+/// One discovered non-weapon gear balance entry returned by [`list_gear_balances`] (host catalog entry, **UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GearCatalogEntry {
+    pub balance_path: String,
+    pub kind: GearSlotKind,
+    pub source_package: PathBuf,
+}
+
+/// Minimal offline `AttrWorld` backed by an empty `ObjectSpace`, used when rolling non-weapon gear in
+/// `ParityMode::Reference` (Reference rolls read tag streams from `RollData`).
+struct GearRollAttrWorld {
+    space: ObjectSpace,
+    slots: GlobalSlots,
+}
+
+impl GearRollAttrWorld {
+    fn new() -> Self {
+        Self {
+            space: ObjectSpace::new(),
+            slots: GlobalSlots::default(),
+        }
+    }
+}
+
+impl AttrWorld for GearRollAttrWorld {
+    fn parts(&mut self) -> WorldParts<'_> {
+        WorldParts::new(&mut self.space, None)
+    }
+
+    fn globals(&mut self) -> Result<ObjRef, AttrError> {
+        Err(NotYet::layer_absent("engine globals during offline gear roll", "ow-world", GEAR_ROLL_RECORD).into())
+    }
+
+    fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+        Ok(None)
+    }
+
+    fn global_slots(&mut self) -> &mut GlobalSlots {
+        &mut self.slots
+    }
+
+    fn attribute_changed(&mut self, _: ObjRef, _: PropId, _: NumForms) -> Result<(), AttrError> {
+        Err(
+            NotYet::layer_absent("attribute change notification during offline gear roll", "ow-world", GEAR_ROLL_RECORD)
+                .into(),
+        )
+    }
+
+    fn rng(&mut self, s: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+        Err(NotYet::layer_absent(format!("random source for {s:?}"), "ow-world", GEAR_ROLL_RECORD).into())
+    }
+}
+
+/// Bounded LRU cache of loaded [`Package`]s keyed by file path for multi-package gear part property reads.
+struct GearPackageCache {
+    entries: Vec<(PathBuf, Arc<Package>)>,
+    capacity: usize,
+}
+
+impl GearPackageCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity.min(64)),
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn insert(&mut self, path: PathBuf, pkg: Arc<Package>) {
+        if let Some(pos) = self.entries.iter().position(|(p, _)| p == &path) {
+            self.entries.remove(pos);
+        }
+        self.entries.insert(0, (path, pkg));
+        if self.entries.len() > self.capacity {
+            self.entries.truncate(self.capacity);
+        }
+    }
+
+    fn get_or_load(&mut self, path: &Path) -> Option<Arc<Package>> {
+        if let Some(pos) = self.entries.iter().position(|(p, _)| p == path) {
+            let entry = self.entries.remove(pos);
+            let pkg = Arc::clone(&entry.1);
+            self.entries.insert(0, entry);
+            return Some(pkg);
+        }
+        let pkg = Package::load(path).ok()?;
+        self.insert(path.to_path_buf(), Arc::clone(&pkg));
+        Some(pkg)
+    }
+}
+
+fn mix_u64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn gear_roll_seed(base_seed: u64, slot_index: usize, attempt: usize) -> u32 {
+    let mixed = mix_u64(
+        base_seed
+            ^ ((slot_index as u64).wrapping_mul(0x517C_C1B7_2722_0A95))
+            ^ ((attempt as u64).wrapping_mul(0x2545_F491_4F6C_DD1D)),
+    );
+    (mixed as u32) | 1
+}
+
+fn short_obj_name(path: &str) -> &str {
+    path.rsplit('.').next().unwrap_or(path)
+}
+
+fn clean_frag_name(name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("None") {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn push_unique_str(out: &mut Vec<String>, candidate: Option<String>) {
+    if let Some(val) = candidate
+        && !out.iter().any(|existing| existing.eq_ignore_ascii_case(&val))
+    {
+        out.push(val);
+    }
+}
+
+fn is_none_part_placeholder(path: &str) -> bool {
+    short_obj_name(path).to_ascii_lowercase().ends_with("_none")
+}
+
+fn resolve_gear_cooked_and_content_root(path: &Path) -> (PathBuf, PathBuf) {
+    if let Ok(Some(cooked)) = ow_core::install::cooked_folder(path) {
+        let content = ow_core::install::content_root(path).unwrap_or_else(|_| path.to_path_buf());
+        return (cooked, content);
+    }
+    if ow_core::install::ends_with(path, "WillowGame/CookedPCConsole")
+        && let Some(content) = path.parent().and_then(Path::parent)
+    {
+        return (path.to_path_buf(), content.to_path_buf());
+    }
+    let content = ow_core::install::content_root(path).unwrap_or_else(|_| path.to_path_buf());
+    (path.to_path_buf(), content)
+}
+
+fn is_upk_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("upk"))
+}
+
+fn has_valid_upk_magic(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).is_ok() && magic == UE3_PACKAGE_MAGIC_LE
+}
+
+fn is_non_gear_dlc_package_name(path: &Path) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return true;
+    };
+    let lower = stem.to_ascii_lowercase();
+    lower.starts_with("guidcache") || lower.starts_with("cd_")
+}
+
+fn collect_valid_gear_upks_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<(String, PathBuf, bool)> = entries
+        .flatten()
+        .map(|e| {
+            let p = e.path();
+            let key = e.file_name().to_string_lossy().to_ascii_lowercase();
+            // DirEntry::file_type uses lstat so symlinked directories are not traversed recursively.
+            let is_real_dir = e.file_type().is_ok_and(|t| t.is_dir());
+            (key, p, is_real_dir)
+        })
+        .collect();
+    children.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (_, p, is_real_dir) in children {
+        if is_real_dir {
+            collect_valid_gear_upks_recursive(&p, out);
+        } else if is_upk_file(&p) && !is_non_gear_dlc_package_name(&p) && has_valid_upk_magic(&p) {
+            out.push(p);
+        }
+    }
+}
+
+/// Discovers installed non-weapon gear `.upk` packages under `cooked_or_install` for `scope`, skipping non-UPK
+/// and invalid-magic files cleanly (host discovery helper, **UNVERIFIED**).
+pub fn discover_gear_packages(cooked_or_install: &Path, scope: GearRegistryScope) -> Vec<PathBuf> {
+    let (cooked, content_root) = resolve_gear_cooked_and_content_root(cooked_or_install);
+    let mut files: Vec<PathBuf> = Vec::new();
+
+    if let Ok(Some(startup)) = ow_core::install::resolve_child(&cooked, STARTUP_PACKAGE)
+        && is_upk_file(&startup)
+        && has_valid_upk_magic(&startup)
+    {
+        files.push(startup);
+    } else if let Ok(entries) = std::fs::read_dir(&cooked) {
+        let mut base_upks: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let p = entry.path();
+                if is_upk_file(&p) && has_valid_upk_magic(&p) {
+                    let key = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    Some((key, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        base_upks.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        files.extend(base_upks.into_iter().map(|(_, p)| p));
+    }
+
+    if scope == GearRegistryScope::BaseAndDlc
+        && let Ok(Some(dlc_root)) = ow_core::install::resolve_child(&content_root, "DLC")
+        && dlc_root.is_dir()
+        && let Ok(dlc_entries) = std::fs::read_dir(&dlc_root)
+    {
+        let mut dlc_dirs: Vec<(String, PathBuf)> = dlc_entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.is_dir() {
+                    let key = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    Some((key, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        dlc_dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        for (_, dlc_dir) in dlc_dirs {
+            for branch in ["Compat", "Lic"] {
+                if let Ok(Some(branch_dir)) = ow_core::install::resolve_child(&dlc_dir, branch)
+                    && branch_dir.is_dir()
+                    && let Ok(Some(content_dir)) = ow_core::install::resolve_child(&branch_dir, "Content")
+                    && content_dir.is_dir()
+                {
+                    collect_valid_gear_upks_recursive(&content_dir, &mut files);
+                }
+            }
+        }
+    }
+
+    files
+}
+
+fn is_gear_registry_class(class: &str) -> bool {
+    let short = short_obj_name(class);
+    matches!(
+        short,
+        "InventoryBalanceDefinition"
+            | "ClassModBalanceDefinition"
+            | "ItemBalanceDefinition"
+            | "ShieldDefinition"
+            | "GrenadeModDefinition"
+            | "ClassModDefinition"
+            | "CrossDLCClassModDefinition"
+            | "ArtifactDefinition"
+            | "ShieldPartDefinition"
+            | "GrenadeModPartDefinition"
+            | "ClassModPartDefinition"
+            | "ArtifactPartDefinition"
+            | "ItemPartDefinition"
+            | "ItemPartListDefinition"
+            | "ItemPartListCollectionDefinition"
+            | "ItemNamePartDefinition"
+            | "ManufacturerDefinition"
+            | "GestaltSkeletalMeshDefinition"
+    )
+}
+
+struct ScannedGearPackageExports {
+    file: PathBuf,
+    pkg: Option<Arc<Package>>,
+    defaults: Vec<(String, String)>,
+    exports: Vec<(String, String, i32)>,
+    load_error: Option<String>,
+}
+
+fn scan_one_gear_package_exports(file: &Path, retain_if_gear: bool) -> ScannedGearPackageExports {
+    let pkg = match Package::load(file) {
+        Ok(p) => p,
+        Err(e) => {
+            return ScannedGearPackageExports {
+                file: file.to_path_buf(),
+                pkg: None,
+                defaults: Vec::new(),
+                exports: Vec::new(),
+                load_error: Some(format!("ow-package: {e}")),
+            };
+        }
+    };
+    let mut defaults = Vec::new();
+    let mut exports = Vec::new();
+    let mut has_gear_exports = false;
+    for idx in 1..=pkg.exports.len() {
+        let Ok(export_i32) = i32::try_from(idx) else {
+            break;
+        };
+        let Ok(path) = pkg.path_of(export_i32) else {
+            continue;
+        };
+        let class_ref = pkg.exports[idx - 1].class;
+        let class = if class_ref == 0 {
+            "Class".to_string()
+        } else {
+            pkg.path_of(class_ref).unwrap_or_default()
+        };
+        if path.split('.').any(|seg| seg.starts_with("Default__")) {
+            defaults.push((path, class));
+            continue;
+        }
+        if !has_gear_exports && is_gear_registry_class(&class) {
+            has_gear_exports = true;
+        }
+        exports.push((path, class, export_i32));
+    }
+    ScannedGearPackageExports {
+        file: file.to_path_buf(),
+        pkg: if retain_if_gear && has_gear_exports { Some(pkg) } else { None },
+        defaults,
+        exports,
+        load_error: None,
+    }
+}
+
+fn build_gear_census_with_packages(
+    cooked_or_install: &Path,
+    scope: GearRegistryScope,
+) -> (CensusInput, GearPackageCache, Vec<String>) {
+    let (cooked, content_root) = resolve_gear_cooked_and_content_root(cooked_or_install);
+    let files = discover_gear_packages(cooked_or_install, scope);
+    let mut diagnostics = Vec::new();
+
+    let census_root = match scope {
+        GearRegistryScope::BaseStartupOnly => cooked,
+        GearRegistryScope::BaseAndDlc => content_root,
+    };
+    let mut input = CensusInput::new(census_root);
+    input.files = files.clone();
+
+    let scanned: Vec<ScannedGearPackageExports> = if files.len() <= 2 {
+        files.iter().map(|f| scan_one_gear_package_exports(f, true)).collect()
+    } else {
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(files.len());
+        let chunk_size = files.len().div_ceil(worker_count);
+        let mut per_chunk: Vec<Vec<ScannedGearPackageExports>> = std::thread::scope(|s| {
+            let handles: Vec<_> = files
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|f| scan_one_gear_package_exports(f, false))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        let mut flat = Vec::with_capacity(files.len());
+        for chunk in per_chunk.drain(..) {
+            flat.extend(chunk);
+        }
+        flat
+    };
+
+    let mut holders_by_path: DetMap<String, Vec<Holder>> = DetMap::new();
+    let mut path_order: Vec<String> = Vec::new();
+    let mut seen_paths: DetSet<String> = DetSet::new();
+    let mut pkg_cache = GearPackageCache::new(24);
+
+    for item in scanned {
+        if let Some(msg) = item.load_error {
+            diagnostics.push(format!("skipping {}: {msg}", item.file.display()));
+            input.load_failures.push((item.file, msg));
+            continue;
+        }
+        input.defaults.extend(item.defaults);
+        for (path, class, export_i32) in item.exports {
+            if seen_paths.insert(path.clone()) {
+                path_order.push(path.clone());
+            }
+            holders_by_path
+                .entry(path)
+                .or_default()
+                .push(Holder::new(item.file.clone(), class, export_i32));
+        }
+        if let Some(pkg) = item.pkg {
+            pkg_cache.insert(item.file, pkg);
+        }
+    }
+
+    input.paths = path_order
+        .into_iter()
+        .filter_map(|p| holders_by_path.remove(&p).map(|h| PathHolders::new(p, h)))
+        .collect();
+
+    (input, pkg_cache, diagnostics)
+}
+
+fn build_gear_holder_index(census_input: &CensusInput) -> DetMap<String, (PathBuf, i32)> {
+    let mut holders: DetMap<String, (PathBuf, i32)> = DetMap::new();
+    for entry in &census_input.paths {
+        if let Some(first) = entry.holders.first() {
+            let chosen = entry
+                .holders
+                .iter()
+                .rev()
+                .find(|h| h.file == first.file)
+                .unwrap_or(first);
+            holders
+                .entry(entry.path.to_ascii_lowercase())
+                .or_insert_with(|| (chosen.file.clone(), chosen.export));
+        }
+    }
+    holders
+}
+
+fn lookup_gear_holder<'a>(
+    holders: &'a DetMap<String, (PathBuf, i32)>,
+    object_path: &str,
+) -> Option<&'a (PathBuf, i32)> {
+    let lower = object_path.to_ascii_lowercase();
+    if let Some(hit) = holders.get(&lower) {
+        return Some(hit);
+    }
+    if lower.contains(':') {
+        let dotted = lower.replace(':', ".");
+        if let Some(hit) = holders.get(&dotted) {
+            return Some(hit);
+        }
+        if let Some((_, tail)) = lower.rsplit_once(':')
+            && let Some(hit) = holders.get(tail)
+        {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn gear_slot_kind_from_registry_kind(kind: &str) -> Option<GearSlotKind> {
+    match kind {
+        "shield" => Some(GearSlotKind::Shield),
+        "grenade_mod" => Some(GearSlotKind::GrenadeMod),
+        "class_mod" => Some(GearSlotKind::ClassMod),
+        "relic" => Some(GearSlotKind::Relic),
+        _ => None,
+    }
+}
+
+fn collect_gear_catalog_entries(
+    reg: &Registry,
+    holders: &DetMap<String, (PathBuf, i32)>,
+) -> Vec<GearCatalogEntry> {
+    let mut entries = Vec::new();
+    if let Pv::Map(balances) = reg.tree().at("balances") {
+        for (path, record) in balances {
+            let Some(kind) = record
+                .at("kind")
+                .as_str()
+                .and_then(gear_slot_kind_from_registry_kind)
+            else {
+                continue;
+            };
+            let source_package = lookup_gear_holder(holders, path)
+                .map(|(file, _)| file.clone())
+                .unwrap_or_default();
+            entries.push(GearCatalogEntry {
+                balance_path: path.clone(),
+                kind,
+                source_package,
+            });
+        }
+    }
+    entries.sort_by(|a, b| a.balance_path.cmp(&b.balance_path));
+    entries
+}
+
+fn resolve_gear_balance_query<'a>(
+    catalog: &'a [GearCatalogEntry],
+    query: &str,
+) -> Result<&'a GearCatalogEntry, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err("gear balance query is empty".to_string());
+    }
+    if catalog.is_empty() {
+        return Err(format!("no gear balances discovered; cannot match query {trimmed:?}"));
+    }
+    if let Some(exact) = catalog.iter().find(|e| e.balance_path == trimmed) {
+        return Ok(exact);
+    }
+    if let Some(exact_ci) = catalog
+        .iter()
+        .find(|e| e.balance_path.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(exact_ci);
+    }
+    if let Some(short_ci) = catalog
+        .iter()
+        .find(|e| short_obj_name(&e.balance_path).eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(short_ci);
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    let matches: Vec<&GearCatalogEntry> = catalog
+        .iter()
+        .filter(|e| e.balance_path.to_ascii_lowercase().contains(&needle))
+        .collect();
+    match matches.as_slice() {
+        [] => Err(format!(
+            "no gear balance matched query {trimmed:?} (searched {} balances)",
+            catalog.len()
+        )),
+        [single] => Ok(*single),
+        many => Ok(many[0]),
+    }
+}
+
+fn gear_balance_snapshot(level: i32) -> Result<BalanceSnapshot, ow_items::ItemError> {
+    Ok(BalanceSnapshot::new(
+        Playthrough::NORMAL,
+        OpLevel::new(0)?,
+        PlayerCount::SINGLE,
+        ExpLevel::new(level.clamp(1, 80)),
+        GameStage(level.clamp(1, 80)),
+        AwesomeLevel::new(0),
+        LevelCapUpgrades::ALL,
+    )?)
+}
+
+fn gear_part_visual_typer() -> SchemaTyper {
+    let mut typer = SchemaTyper::new_empty();
+    let _ = typer.add_text("AdditionalGestaltModeSkeletalMeshNames=NameProperty\n");
+    typer
+}
+
+/// Walks the rolled `ItemPartDefinition`s and inventory definition to extract a real 3D [`GearVisualSpec`]
+/// (`GestaltMesh`, `GestaltModeSkeletalMeshName`, `AdditionalGestaltModeSkeletalMeshNames`,
+/// `NongestaltSkeletalMesh`, `GestaltModeMaterial`, `Material`), falling back to the category's verified
+/// `Startup.upk` Gestalt def/mesh/material only when omitted by parts (**UNVERIFIED**).
+fn extract_gear_visual_spec(
+    kind: GearSlotKind,
+    rolled: &Rolled,
+    maker: &str,
+    rarity_name: &str,
+    data: &RollData,
+    holders: &DetMap<String, (PathBuf, i32)>,
+    packages: &mut GearPackageCache,
+) -> GearVisualSpec {
+    let typer = gear_part_visual_typer();
+    let mut gestalt_def_path: Option<String> = None;
+    let mut gestalt_fragments: Vec<String> = Vec::new();
+    let mut skeletal_mesh_path: Option<String> = None;
+    let mut material_slot_path: Option<String> = None;
+    let mut any_part_material_path: Option<String> = None;
+    let mut def_material_path: Option<String> = None;
+
+    // 1. Definition-level GestaltMesh / SkeletalMesh / Material hints.
+    if !rolled.definition.is_empty() {
+        if let Some(def_props) = data.get(&rolled.definition) {
+            if let Some(g) = def_props
+                .at("GestaltMesh")
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("None"))
+            {
+                gestalt_def_path = Some(g.to_string());
+            }
+            if let Some(sk) = def_props
+                .at("SkeletalMesh")
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("None"))
+            {
+                skeletal_mesh_path = Some(sk.to_string());
+            }
+            if let Some(m) = def_props
+                .at("GestaltModeMaterial")
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("None"))
+                .or_else(|| {
+                    def_props
+                        .at("Material")
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("None"))
+                })
+            {
+                def_material_path = Some(m.to_string());
+            }
+        }
+        if (gestalt_def_path.is_none() || skeletal_mesh_path.is_none())
+            && let Some((file, export_idx)) = lookup_gear_holder(holders, &rolled.definition)
+            && let Some(pkg) = packages.get_or_load(file)
+            && let Ok(tagged) = props::read_tagged(&pkg, *export_idx, 4, &typer)
+        {
+            for entry in &tagged.entries {
+                match (entry.name.as_str(), &entry.value) {
+                    ("GestaltMesh", PropValue::Object(r)) if *r != 0 && gestalt_def_path.is_none() => {
+                        if let Ok(path) = pkg.path_of(*r)
+                            && !path.is_empty()
+                        {
+                            gestalt_def_path = Some(path);
+                        }
+                    }
+                    ("SkeletalMesh", PropValue::Object(r)) if *r != 0 && skeletal_mesh_path.is_none() => {
+                        if let Ok(path) = pkg.path_of(*r)
+                            && !path.is_empty()
+                        {
+                            skeletal_mesh_path = Some(path);
+                        }
+                    }
+                    ("GestaltModeMaterial" | "Material", PropValue::Object(r))
+                        if *r != 0 && def_material_path.is_none() =>
+                    {
+                        if let Ok(path) = pkg.path_of(*r)
+                            && !path.is_empty()
+                        {
+                            def_material_path = Some(path);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // 2. Walk rolled parts in canonical ITEM_SLOTS order (Alpha..Theta, Material).
+    for slot_name in ITEM_SLOTS {
+        let Some(pick) = rolled.slots.iter().find(|s| s.slot == slot_name) else {
+            continue;
+        };
+        let part_path = pick.part.as_str();
+        if part_path.is_empty() || is_none_part_placeholder(part_path) {
+            continue;
+        }
+
+        let mut is_gestalt_mode: Option<bool> = None;
+        let mut gestalt_name: Option<String> = None;
+        let mut nongestalt_path: Option<String> = None;
+        let mut additional_indexed: Vec<(i32, String)> = Vec::new();
+        let mut gestalt_mode_material: Option<String> = None;
+        let mut fallback_material: Option<String> = None;
+
+        let mut read_from_pkg = false;
+        if let Some((file, export_idx)) = lookup_gear_holder(holders, part_path)
+            && let Some(pkg) = packages.get_or_load(file)
+            && let Ok(tagged) = props::read_tagged(&pkg, *export_idx, 4, &typer)
+        {
+            read_from_pkg = true;
+            for entry in &tagged.entries {
+                match (entry.name.as_str(), &entry.value) {
+                    ("bIsGestaltMode", PropValue::Bool(b)) => is_gestalt_mode = Some(*b),
+                    ("GestaltModeSkeletalMeshName", PropValue::Name(n) | PropValue::Str(n)) => {
+                        gestalt_name = clean_frag_name(n);
+                    }
+                    ("NongestaltSkeletalMesh" | "SkeletalMesh", PropValue::Object(r)) if *r != 0 => {
+                        if let Ok(path) = pkg.path_of(*r)
+                            && !path.is_empty()
+                            && !is_none_part_placeholder(&path)
+                        {
+                            nongestalt_path = Some(path);
+                        }
+                    }
+                    ("AdditionalGestaltModeSkeletalMeshNames", PropValue::Name(n) | PropValue::Str(n)) => {
+                        if let Some(cleaned) = clean_frag_name(n) {
+                            additional_indexed.push((entry.index, cleaned));
+                        }
+                    }
+                    ("AdditionalGestaltModeSkeletalMeshNames", PropValue::Array(items)) => {
+                        for (sub_i, item) in items.iter().enumerate() {
+                            if let PropValue::Name(n) | PropValue::Str(n) = item
+                                && let Some(cleaned) = clean_frag_name(n)
+                            {
+                                additional_indexed.push((i32::try_from(sub_i).unwrap_or(i32::MAX), cleaned));
+                            }
+                        }
+                    }
+                    ("GestaltModeMaterial", PropValue::Object(r)) if *r != 0 => {
+                        if let Ok(path) = pkg.path_of(*r)
+                            && !path.is_empty()
+                        {
+                            gestalt_mode_material = Some(path);
+                        }
+                    }
+                    ("Material", PropValue::Object(r)) if *r != 0 => {
+                        if let Ok(path) = pkg.path_of(*r)
+                            && !path.is_empty()
+                        {
+                            fallback_material = Some(path);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !read_from_pkg && let Some(p) = data.get(part_path) {
+            is_gestalt_mode = match p.at("bIsGestaltMode") {
+                Pv::Bool(b) => Some(*b),
+                Pv::Int(i) => Some(*i != 0),
+                _ => None,
+            };
+            gestalt_name = p
+                .at("GestaltModeSkeletalMeshName")
+                .as_str()
+                .and_then(clean_frag_name);
+            nongestalt_path = p
+                .at("NongestaltSkeletalMesh")
+                .as_str()
+                .or_else(|| p.at("SkeletalMesh").as_str())
+                .filter(|s| !s.is_empty() && !is_none_part_placeholder(s))
+                .map(str::to_string);
+            let statics = p.statics("AdditionalGestaltModeSkeletalMeshNames");
+            if !statics.is_empty() {
+                for (i, entry) in statics.iter().enumerate() {
+                    if let Some(cleaned) = entry.as_str().and_then(clean_frag_name) {
+                        additional_indexed.push((i32::try_from(i).unwrap_or(i32::MAX), cleaned));
+                    }
+                }
+            } else {
+                for (i, entry) in p.at("AdditionalGestaltModeSkeletalMeshNames").items().iter().enumerate() {
+                    if let Some(cleaned) = entry.as_str().and_then(clean_frag_name) {
+                        additional_indexed.push((i32::try_from(i).unwrap_or(i32::MAX), cleaned));
+                    }
+                }
+            }
+            gestalt_mode_material = p
+                .at("GestaltModeMaterial")
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            fallback_material = p
+                .at("Material")
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+
+        let use_nongestalt = match is_gestalt_mode {
+            Some(false) => true,
+            Some(true) => false,
+            None => gestalt_name.is_none() && nongestalt_path.is_some(),
+        };
+
+        if use_nongestalt {
+            if let Some(ng) = nongestalt_path {
+                if skeletal_mesh_path.is_none() {
+                    skeletal_mesh_path = Some(ng);
+                }
+            }
+        } else if let Some(primary) = gestalt_name {
+            push_unique_str(&mut gestalt_fragments, Some(primary));
+            additional_indexed.sort_by_key(|(idx, _)| *idx);
+            for (_, extra) in additional_indexed {
+                push_unique_str(&mut gestalt_fragments, Some(extra));
+            }
+        }
+
+        if let Some(mat) = gestalt_mode_material.or(fallback_material) {
+            if slot_name == "Material" {
+                material_slot_path = Some(mat);
+            } else {
+                any_part_material_path = Some(mat);
+            }
+        }
+    }
+
+    let chosen_material = material_slot_path
+        .or(any_part_material_path)
+        .or(def_material_path);
+    let default_spec = GearVisualSpec::default_for_gear(kind, maker, rarity_name);
+
+    // 3. Assemble final GearVisualSpec with category-safe fallbacks only for omitted fields.
+    match kind {
+        GearSlotKind::ClassMod => {
+            if !gestalt_fragments.is_empty() && gestalt_def_path.is_some() && skeletal_mesh_path.is_none() {
+                GearVisualSpec {
+                    gestalt_def_path,
+                    gestalt_mesh_path: None,
+                    gestalt_fragments,
+                    skeletal_mesh_path: None,
+                    material_path: chosen_material.or(default_spec.material_path),
+                }
+            } else {
+                GearVisualSpec {
+                    gestalt_def_path: None,
+                    gestalt_mesh_path: None,
+                    gestalt_fragments: Vec::new(),
+                    skeletal_mesh_path: skeletal_mesh_path.or(default_spec.skeletal_mesh_path),
+                    material_path: chosen_material.or(default_spec.material_path),
+                }
+            }
+        }
+        GearSlotKind::Shield | GearSlotKind::GrenadeMod | GearSlotKind::Relic => {
+            if gestalt_def_path.is_none() && gestalt_fragments.is_empty() && skeletal_mesh_path.is_some() {
+                GearVisualSpec {
+                    gestalt_def_path: None,
+                    gestalt_mesh_path: None,
+                    gestalt_fragments: Vec::new(),
+                    skeletal_mesh_path,
+                    material_path: chosen_material.or(default_spec.material_path),
+                }
+            } else {
+                let def_path = gestalt_def_path.or(default_spec.gestalt_def_path);
+                let mesh_hint = def_path.as_deref().and_then(|d| {
+                    if d.eq_ignore_ascii_case(SHIELD_GESTALT_DEF) {
+                        Some(SHIELD_GESTALT_MESH.to_string())
+                    } else if d.eq_ignore_ascii_case(GRENADE_GESTALT_DEF) {
+                        Some(GRENADE_GESTALT_MESH.to_string())
+                    } else if d.eq_ignore_ascii_case(ARTIFACT_GESTALT_DEF) {
+                        Some(ARTIFACT_GESTALT_MESH.to_string())
+                    } else {
+                        None
+                    }
+                });
+                let frags = if gestalt_fragments.is_empty() {
+                    default_spec.gestalt_fragments
+                } else {
+                    gestalt_fragments
+                };
+                GearVisualSpec {
+                    gestalt_def_path: def_path,
+                    gestalt_mesh_path: mesh_hint,
+                    gestalt_fragments: frags,
+                    skeletal_mesh_path: None,
+                    material_path: chosen_material.or(default_spec.material_path),
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Non-Weapon Gear Stat, Title, Monetary Value & Card Text Decoding (UNVERIFIED)
+// ---------------------------------------------------------------------------------------------------------------
+
+fn clean_gear_manufacturer_name(kind: GearSlotKind, data: &RollData, path: Option<&str>, def_path: &str) -> String {
+    let from_path = |p: &str| -> Option<String> {
+        if let Some(props) = data.get(p)
+            && let Some(name) = props.at("ManufacturerName").as_str()
+            && !name.trim().is_empty()
+        {
+            return Some(name.trim().to_string());
+        }
+        let tail = short_obj_name(p);
+        for prefix in ["Manufacturer_", "Mfg_", "MFG_"] {
+            if let Some(rest) = tail.strip_prefix(prefix)
+                && !rest.is_empty()
+            {
+                return Some(rest.to_string());
+            }
+        }
+        (!tail.is_empty()).then(|| tail.to_string())
+    };
+
+    if let Some(p) = path.filter(|s| !s.trim().is_empty())
+        && let Some(name) = from_path(p)
+    {
+        return name;
+    }
+    if let Some(def_props) = data.get(def_path)
+        && let Some(ov) = def_props.at("ManufacturerOverride").as_str().filter(|s| !s.is_empty())
+        && let Some(name) = from_path(ov)
+    {
+        return name;
+    }
+    if kind == GearSlotKind::Relic {
+        return "Eridian".to_string();
+    }
+    "Unknown".to_string()
+}
+
+fn rarity_name_from_rolled(rolled: &Rolled) -> String {
+    if rolled.rarity.band.is_some() {
+        let norm = normalize_rarity_name(rolled.rarity.band.as_deref());
+        if !norm.eq_ignore_ascii_case("Unknown") && !norm.is_empty() {
+            return norm;
+        }
+    }
+    // UNVERIFIED host fallback when `GD_Globals.General.Globals.RarityLevelColors` is absent (e.g. synthetic fixtures).
+    match rolled.rarity.level {
+        i64::MIN..=1 => "Common".to_string(),
+        2 => "Uncommon".to_string(),
+        3 => "Rare".to_string(),
+        4 => "Epic".to_string(),
+        5..=10 => "Legendary".to_string(),
+        501 => "Seraph".to_string(),
+        _ => "Legendary".to_string(),
+    }
+}
+
+fn build_gear_title(kind: GearSlotKind, data: &RollData, rolled: &Rolled) -> String {
+    let part_text = |p: Option<&str>| -> Option<String> {
+        let p = p.filter(|s| !s.is_empty())?;
+        data.get(p)
+            .and_then(|d| d.at("PartName").as_str().map(str::trim).map(str::to_string))
+            .filter(|s| !s.is_empty())
+    };
+    let prefix = part_text(rolled.prefix.as_deref());
+    let title = part_text(rolled.title.as_deref());
+    let def_item_name = data
+        .get(&rolled.definition)
+        .and_then(|d| d.at("ItemName").as_str().map(str::trim).map(str::to_string))
+        .filter(|s| !s.is_empty());
+
+    let mut pieces: Vec<String> = Vec::new();
+    if let Some(p) = prefix {
+        pieces.push(p);
+    }
+    if let Some(t) = title {
+        if !pieces.iter().any(|existing| existing.eq_ignore_ascii_case(&t)) {
+            pieces.push(t);
+        }
+    }
+    if let Some(item_name) = def_item_name {
+        let joined_lower = pieces.join(" ").to_ascii_lowercase();
+        if pieces.is_empty()
+            || (!joined_lower.contains(&item_name.to_ascii_lowercase())
+                && matches!(kind, GearSlotKind::ClassMod | GearSlotKind::Relic))
+        {
+            pieces.push(item_name);
+        }
+    }
+    if !pieces.is_empty() {
+        return pieces.join(" ");
+    }
+    if !rolled.definition.is_empty() {
+        return short_obj_name(&rolled.definition).replace('_', " ");
+    }
+    if !rolled.balance.is_empty() {
+        return short_obj_name(&rolled.balance).replace('_', " ");
+    }
+    kind.label().to_string()
+}
+
+fn collect_init_attributes(stats: &StatsData<'_>, init: &Pv, depth: u32, out: &mut Vec<String>) {
+    if depth > 64 || !matches!(init, Pv::Map(_)) {
+        return;
+    }
+    if let Some(a) = init.at("BaseValueAttribute").as_str().filter(|s| !s.is_empty())
+        && !out.iter().any(|existing| existing == a)
+    {
+        out.push(a.to_string());
+    }
+    if let Some(d) = init.at("InitializationDefinition").as_str().filter(|s| !s.is_empty())
+        && let Ok(Some(props)) = stats.optional(d)
+    {
+        let formula = props.at("ValueFormula");
+        for key in ["Multiplier", "Level", "Power", "Offset"] {
+            collect_init_attributes(stats, formula.at(key), depth + 1, out);
+        }
+        let clamp = props.at("RangeRestriction");
+        for key in ["MinValue", "MaxValue"] {
+            collect_init_attributes(stats, clamp.at(key), depth + 1, out);
+        }
+    }
+}
+
+fn attribute_object_property(stats: &StatsData<'_>, attribute: &str) -> Option<String> {
+    let chain = stats
+        .optional(attribute)
+        .ok()
+        .flatten()
+        .map(|p| p.at("ValueResolverChain").items().to_vec())
+        .unwrap_or_default();
+    let resolvers: Vec<String> = if !chain.is_empty() {
+        chain.iter().filter_map(|r| r.as_str().map(str::to_string)).collect()
+    } else {
+        stats
+            .data()
+            .below_of_class(attribute, "")
+            .into_iter()
+            .filter(|p| stats.data().class_of(p).contains("ValueResolver"))
+            .collect()
+    };
+    for r in resolvers {
+        if stats
+            .data()
+            .class_of(&r)
+            .ends_with("ObjectPropertyAttributeValueResolver")
+            && let Ok(Some(props)) = stats.optional(&r)
+            && let Some(prop_name) = props.at("PropertyName").as_str()
+        {
+            return Some(prop_name.to_string());
+        }
+    }
+    None
+}
+
+fn evaluate_init_at_level(stats: &StatsData<'_>, init: &Pv, level: i64, extra_known: &[(String, f64)]) -> Option<f64> {
+    if !matches!(init, Pv::Map(_)) {
+        return if init.truthy() { init.number() } else { Some(0.0) };
+    }
+    let mut attrs = Vec::new();
+    collect_init_attributes(stats, init, 0, &mut attrs);
+    let mut known: Vec<(String, f64)> = extra_known.to_vec();
+    for attr in attrs {
+        if known.iter().any(|(k, _)| k == &attr) {
+            continue;
+        }
+        let val = if attr == PROJECTILE_LEVEL_ATTR
+            || attribute_object_property(stats, &attr).as_deref() == Some(LEVEL_PROPERTY)
+        {
+            Some(level as f64)
+        } else {
+            stats
+                .resolver_constant(&attr)
+                .ok()
+                .flatten()
+                .and_then(|c| c.number())
+        };
+        if let Some(v) = val {
+            known.push((attr, v));
+        }
+    }
+    stats.data().attribute_value(init, &known).ok().flatten()
+}
+
+fn evaluate_item_monetary_value(
+    kind: GearSlotKind,
+    stats: &StatsData<'_>,
+    rolled: &Rolled,
+    rarity_name: &str,
+    level: u32,
+) -> i32 {
+    let base_cost = match kind {
+        GearSlotKind::Shield => 28.0,
+        GearSlotKind::GrenadeMod => 25.0,
+        GearSlotKind::ClassMod => 30.0,
+        GearSlotKind::Relic => 32.0,
+    };
+
+    let part_refs: Vec<&str> = rolled.slots.iter().map(|s| s.part.as_str()).collect();
+    let mut sources: Vec<&str> = part_refs.clone();
+    if let Some(p) = rolled.prefix.as_deref() {
+        sources.push(p);
+    }
+    if let Some(t) = rolled.title.as_deref() {
+        sources.push(t);
+    }
+    let computed_part_total = rolled
+        .value_total
+        .or_else(|| part_value_total(stats.data(), &rolled.definition, &sources))
+        .map(f64::from);
+
+    if let Ok(def_props) = stats.props(&rolled.definition) {
+        let init = def_props.at("MonetaryValue");
+        if matches!(init, Pv::Map(_)) {
+            let mut attrs = Vec::new();
+            collect_init_attributes(stats, init, 0, &mut attrs);
+            let mut known: Vec<(String, f64)> = Vec::new();
+            let part_total_val = computed_part_total.filter(|v| *v > 0.0).unwrap_or(1.0);
+            for attr in attrs {
+                let prop = attribute_object_property(stats, &attr);
+                if prop.as_deref() == Some(LEVEL_PROPERTY) {
+                    known.push((attr, f64::from(level)));
+                } else if prop.as_deref() == Some(PART_PRICE_TOTAL_PROP)
+                    || attr == ow_items::stats::PART_PRICE_TOTAL
+                {
+                    known.push((attr, part_total_val));
+                }
+            }
+            let mut unresolved = DetSet::new();
+            if let Ok(Some(raw)) = price_init(stats, init, &known, &mut unresolved, 0)
+                && raw.is_finite()
+                && raw > 0.0
+            {
+                let currency = def_props.at("FormOfCurrency").as_str().filter(|s| !s.is_empty());
+                let cap = sale_value_cap(Some(currency.unwrap_or("CURRENCY_Credits")), &CURRENCIES);
+                let capped = (raw.trunc() as i64).min(cap).clamp(1, i64::from(i32::MAX));
+                return capped as i32;
+            }
+        }
+    }
+
+    if let Some(pt) = computed_part_total.filter(|v| v.is_finite() && *v > 0.0) {
+        return bl2_non_weapon_monetary_value(level as i32, base_cost, pt);
+    }
+
+    // UNVERIFIED host fallback curve when neither `MonetaryValue` nor `MonetaryValueMod` resolves.
+    let rarity_mult = match rarity_name.to_ascii_lowercase().as_str() {
+        "uncommon" | "green" => 1.6,
+        "rare" | "blue" => 2.4,
+        "epic" | "veryrare" | "very_rare" | "purple" => 3.4,
+        "legendary" | "orange" | "seraph" | "pearlescent" => 5.0,
+        _ => 1.0,
+    };
+    bl2_non_weapon_monetary_value(level as i32, base_cost, rarity_mult)
+}
+
+#[derive(Default)]
+struct EvaluatedGearEffects {
+    external: Stacks,
+    internal: Stacks,
+    /// `(slot_name, attribute, modifier_type, amount, is_external, is_skill)` for activated slots.
+    activated_effects: Vec<(String, String, String, f64, bool, bool)>,
+    /// Activated slot names with computed grades.
+    activated_slots: Vec<(String, f64)>,
+    /// External effect tuples `(attribute, modifier_type, amount)` in evaluation order.
+    external_rows: Vec<(String, String, f64)>,
+}
+
+/// Evaluates `ExternalAttributeEffects`, `AttributeSlotUpgrades`, and `AttributeSlotEffects` (both external and
+/// internal, plus skill-run slots) tolerantly so a single unresolved runtime attribute never aborts a rolled item's
+/// card (reuses `ow_items::stats::slot_grade`, `slot_value`, and `Stacks`; **UNVERIFIED**).
+fn evaluate_gear_effects_tolerant(stats: &StatsData<'_>, rolled: &Rolled, level: i64) -> EvaluatedGearEffects {
+    let mut out = EvaluatedGearEffects::default();
+    let Ok(def_props) = stats.props(&rolled.definition) else {
+        return out;
+    };
+
+    let mut holders: Vec<Pv> = vec![(*def_props).clone()];
+    for slot in &rolled.slots {
+        if !slot.part.is_empty()
+            && let Ok(p) = stats.props(&slot.part)
+        {
+            holders.push((*p).clone());
+        }
+    }
+    for name in [rolled.prefix.as_deref(), rolled.title.as_deref()].into_iter().flatten() {
+        if !name.is_empty()
+            && let Ok(p) = stats.props(name)
+        {
+            holders.push((*p).clone());
+        }
+    }
+
+    for holder in &holders {
+        for effect in holder.at("ExternalAttributeEffects").items() {
+            let attr = effect.at("AttributeToModify").as_str().unwrap_or("");
+            if attr.is_empty() {
+                continue;
+            }
+            let kind = effect
+                .at("ModifierType")
+                .as_str()
+                .filter(|k| !k.is_empty())
+                .unwrap_or("MT_Scale");
+            if let Some(amount) = evaluate_init_at_level(stats, effect.at("BaseModifierValue"), level, &[])
+                && amount.is_finite()
+            {
+                out.external.add(attr, kind, amount);
+                out.external_rows.push((attr.to_string(), kind.to_string(), amount));
+            }
+        }
+    }
+
+    let base_grade = match def_props.get("AttributeSlotBaseGrade") {
+        Some(g) if g.truthy() => evaluate_init_at_level(stats, g, level, &[]).unwrap_or(1.0),
+        _ => 1.0,
+    };
+    let limit = match def_props.get("AttributeSlotMaxActivated") {
+        Some(Pv::Int(n)) if (1..=19).contains(n) => *n as usize,
+        _ => MAX_SLOTS_DEFAULT as usize,
+    };
+
+    let mut increases: DetMap<String, f64> = DetMap::new();
+    let mut active: Vec<String> = Vec::new();
+    for holder in &holders {
+        for upgrade in holder.at("AttributeSlotUpgrades").items() {
+            let name = upgrade.at("SlotName").as_str().unwrap_or("").to_string();
+            if name.is_empty() || name.eq_ignore_ascii_case("None") {
+                continue;
+            }
+            let inc = upgrade.at("GradeIncrease").number().unwrap_or(0.0);
+            *increases.entry(name.clone()).or_insert(0.0) += inc;
+            if upgrade.at("bActivateSlot").truthy() && !active.contains(&name) && active.len() < limit {
+                active.push(name);
+            }
+        }
+    }
+
+    for effect in def_props.at("AttributeSlotEffects").items() {
+        let name = effect.at("SlotName").as_str().unwrap_or("").to_string();
+        if !active.contains(&name) {
+            continue;
+        }
+        let grade = slot_grade(Some(base_grade), increases.get(&name).copied().unwrap_or(0.0), effect);
+        if !out.activated_slots.iter().any(|(n, _)| n == &name) {
+            out.activated_slots.push((name.clone(), grade));
+        }
+        let attr = effect.at("AttributeToModify").as_str().unwrap_or("");
+        if attr.is_empty() {
+            continue;
+        }
+        let kind = effect
+            .at("ModifierType")
+            .as_str()
+            .filter(|k| !k.is_empty())
+            .unwrap_or("MT_Scale");
+        let is_ext = effect.at("bExternalSlot").truthy();
+        let is_skill = effect.at("bRunEffectsAsSkill").truthy();
+        let Some(base_mod) = evaluate_init_at_level(stats, effect.at("BaseModifierValue"), level, &[]) else {
+            continue;
+        };
+        let Some(per_grade) = evaluate_init_at_level(stats, effect.at("PerGradeUpgrade"), level, &[]) else {
+            continue;
+        };
+        let amount = slot_value(grade, base_mod, per_grade);
+        if !amount.is_finite() {
+            continue;
+        }
+        if is_ext && !is_skill {
+            out.external.add(attr, kind, amount);
+        } else if !is_ext {
+            out.internal.add(attr, kind, amount);
+        }
+        out.activated_effects.push((
+            name,
+            attr.to_string(),
+            kind.to_string(),
+            amount,
+            is_ext,
+            is_skill,
+        ));
+    }
+
+    out
+}
+
+fn extract_item_card_text_lines(stats: &StatsData<'_>, rolled: &Rolled) -> Vec<TextLine> {
+    let mut sources: Vec<&str> = Vec::new();
+    for p in [
+        Some(rolled.balance.as_str()),
+        Some(rolled.definition.as_str()),
+        rolled.prefix.as_deref(),
+        rolled.title.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(rolled.slots.iter().map(|s| s.part.as_str()))
+    {
+        if !p.is_empty() && !sources.contains(&p) {
+            sources.push(p);
+        }
+    }
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<TextLine> = Vec::new();
+    let card_text = CardText::default();
+
+    for src in sources {
+        let Ok(Some(props)) = stats.optional(src) else {
+            continue;
+        };
+        for key in ["CustomPresentations", "ItemCardPresentations", "UIStatModifiers"] {
+            for entry in props.at(key).items() {
+                let Some(path) = entry.as_str().filter(|p| !p.is_empty()) else {
+                    continue;
+                };
+                if let Ok(Some(line)) = presentation_line(stats, path, &card_text)
+                    && !line.text.is_empty()
+                    && !seen.iter().any(|s| s.eq_ignore_ascii_case(&line.text))
+                {
+                    seen.push(line.text.clone());
+                    out.push(line);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn humanize_identifier(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let base = trimmed
+        .strip_prefix("Skill_")
+        .or_else(|| trimmed.strip_prefix("Attr_"))
+        .or_else(|| trimmed.strip_prefix("Att_"))
+        .or_else(|| trimmed.strip_prefix("Weapon"))
+        .unwrap_or(trimmed);
+    let mut out = String::with_capacity(base.len() + 8);
+    let mut prev_lower = false;
+    for ch in base.chars() {
+        if ch == '_' {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_lower = false;
+            continue;
+        }
+        if ch.is_ascii_uppercase() && prev_lower && !out.ends_with(' ') {
+            out.push(' ');
+        }
+        out.push(ch);
+        prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+    }
+    let s = out.trim();
+    if s.is_empty() {
+        "Bonus".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn friendly_attribute_label(attr_path: &str) -> (String, String, bool, Option<bool>) {
+    let leaf = short_obj_name(attr_path);
+    let lower = attr_path.to_ascii_lowercase();
+    if lower.contains("healthmaxvalue") || lower.contains("maxhealth") {
+        return ("maxhealth".into(), "Max Health".into(), false, Some(true));
+    }
+    if lower.contains("healthonidleregenerationrate") || lower.contains("healthregen") {
+        return ("healthregen".into(), "Health Regen".into(), false, Some(true));
+    }
+    if lower.contains("shieldmaxvalue") {
+        return ("capacity".into(), "Shield Capacity".into(), false, Some(true));
+    }
+    if lower.contains("shieldonidleregenerationrate") {
+        return ("rechargerate".into(), "Recharge Rate".into(), false, Some(true));
+    }
+    if lower.contains("shieldonidleregenerationdelay") {
+        return ("rechargedelay".into(), "Recharge Delay".into(), false, Some(false));
+    }
+    if lower.contains("skillcooldown") || lower.contains("cooldownrate") || lower.contains("actionskill") {
+        return ("cooldownrate".into(), "Cooldown Rate".into(), true, Some(true));
+    }
+    if lower.contains("weapondamage") {
+        return ("weapondamage".into(), "Gun Damage".into(), true, Some(true));
+    }
+    if lower.contains("weaponfirerate") || lower.contains("fireinterval") {
+        return ("firerate".into(), "Fire Rate".into(), true, Some(true));
+    }
+    if lower.contains("weaponreload") || lower.contains("reloadspeed") {
+        return ("reloadspeed".into(), "Reload Speed".into(), true, Some(true));
+    }
+    if lower.contains("weaponclipsize") || lower.contains("magazinesize") {
+        return ("magazinesize".into(), "Magazine Size".into(), true, Some(true));
+    }
+    if lower.contains("weaponaccuracy") || lower.contains("spread") {
+        return ("accuracy".into(), "Gun Accuracy".into(), true, Some(true));
+    }
+    if lower.contains("criticalhit") {
+        return ("critdamage".into(), "Critical Damage".into(), true, Some(true));
+    }
+    if lower.contains("meleedamage") {
+        return ("meleedamage".into(), "Melee Damage".into(), true, Some(true));
+    }
+    if lower.contains("grenadedamage") {
+        return ("grenadedamage".into(), "Grenade Damage".into(), true, Some(true));
+    }
+    if lower.contains("elementaleffect") || lower.contains("statuseffect") {
+        return ("elemental".into(), "Elemental Chance".into(), true, Some(true));
+    }
+    if lower.contains("damage_type_fire") || lower.contains("incendiary") || lower.contains("burn") {
+        return ("firedamage".into(), "Incendiary Bonus".into(), true, Some(true));
+    }
+    if lower.contains("shock") {
+        return ("shockdamage".into(), "Shock Bonus".into(), true, Some(true));
+    }
+    if lower.contains("corrosive") {
+        return ("corrosivedamage".into(), "Corrosive Bonus".into(), true, Some(true));
+    }
+    if lower.contains("explosive") {
+        return ("explosivedamage".into(), "Explosive Bonus".into(), true, Some(true));
+    }
+    if lower.contains("fightforyourlife") || lower.contains("ffyl") || lower.contains("injured") {
+        return ("ffyl".into(), "FFYL Time".into(), true, Some(true));
+    }
+    if lower.contains("resistance") || lower.contains("damagetaken") {
+        return ("resistance".into(), "Damage Resistance".into(), true, Some(true));
+    }
+    if lower.contains("ammo") {
+        return ("maxammo".into(), "Max Ammo".into(), true, Some(true));
+    }
+    if lower.contains("experience") || lower.contains("xp") {
+        return ("xpbonus".into(), "Combat XP".into(), true, Some(true));
+    }
+    let label = humanize_identifier(leaf);
+    let key: String = label
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    (if key.is_empty() { "bonus".into() } else { key }, label, false, Some(true))
+}
+
+fn format_modifier_stat_row(
+    attr_path: &str,
+    mod_kind: &str,
+    amount: f64,
+    label_override: Option<&str>,
+) -> Option<GearStatRow> {
+    if !amount.is_finite() || amount.abs() < 1e-6 {
+        return None;
+    }
+    let (key, default_label, default_pct, hib) = friendly_attribute_label(attr_path);
+    let label = label_override.unwrap_or(&default_label).to_string();
+    let is_scale = mod_kind == "MT_Scale" || (default_pct && amount.abs() <= 2.5);
+    if is_scale {
+        let pct = card_round_half_up((amount * 100.0) as f32, 1);
+        if pct.abs() < 0.05 {
+            return None;
+        }
+        let sign = if pct >= 0.0 { "+" } else { "" };
+        let display = if (pct - pct.round()).abs() < 1e-3 {
+            format!("{sign}{}%", fmt_f(f64::from(pct.round()), 0))
+        } else {
+            format!("{sign}{}%", fmt_f(f64::from(pct), 1))
+        };
+        Some(GearStatRow::new(key, label, pct, display, 1, hib))
+    } else {
+        let val = amount as f32;
+        let is_int_like = val.abs() >= 10.0 || (val - val.round()).abs() < 1e-3;
+        if is_int_like {
+            let r = val.round();
+            let sign = if r >= 0.0 { "+" } else { "" };
+            Some(GearStatRow::new(
+                key,
+                label,
+                r,
+                format!("{sign}{}", fmt_f(f64::from(r), 0)),
+                0,
+                hib,
+            ))
+        } else {
+            let r = card_round_half_up(val, 1);
+            let sign = if r >= 0.0 { "+" } else { "" };
+            Some(GearStatRow::new(
+                key,
+                label,
+                r,
+                format!("{sign}{}", fmt_f(f64::from(r), 1)),
+                1,
+                hib,
+            ))
+        }
+    }
+}
+
+fn build_shield_stats_and_element(
+    stats: &StatsData<'_>,
+    rolled: &Rolled,
+    eval: &EvaluatedGearEffects,
+    rarity_name: &str,
+    level: u32,
+) -> (Vec<GearStatRow>, Option<String>) {
+    let part_refs: Vec<&str> = rolled.slots.iter().map(|s| s.part.as_str()).collect();
+    let name_refs: Vec<&str> = [rolled.prefix.as_deref(), rolled.title.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+
+    // Primary path: exact `ow_items::stats::item_stats` (`prepare_stock_shield.py` rules).
+    let (mut cap, mut rate, mut delay) =
+        if let Ok(strict) = item_stats(stats, &rolled.definition, &part_refs, &name_refs, rolled.level) {
+            let vals = strict.shield();
+            (
+                vals.first().map(|(_, v)| *v).unwrap_or(0.0),
+                vals.get(1).map(|(_, v)| *v).unwrap_or(0.0),
+                vals.get(2).map(|(_, v)| *v).unwrap_or(0.0),
+            )
+        } else {
+            (
+                eval.external.fold(SHIELD_STATS[0].1, f64::from(SHIELD_POOL_BASE), false),
+                eval.external.fold(SHIELD_STATS[1].1, f64::from(SHIELD_POOL_BASE), false),
+                eval.external.fold(SHIELD_STATS[2].1, f64::from(SHIELD_POOL_BASE), false),
+            )
+        };
+
+    // UNVERIFIED fallback when a synthetic/enemy shield balance lacks ShieldPool external effects.
+    let rarity_mult = match rarity_name.to_ascii_lowercase().as_str() {
+        "uncommon" | "green" => 1.12,
+        "rare" | "blue" => 1.24,
+        "epic" | "veryrare" | "very_rare" | "purple" => 1.38,
+        "legendary" | "orange" | "seraph" | "pearlescent" => 1.55,
+        _ => 1.0,
+    };
+    if !cap.is_finite() || cap <= 0.0 {
+        cap = (120.0 + f64::from(level) * 24.0) * rarity_mult;
+    }
+    if !rate.is_finite() || rate <= 0.0 {
+        rate = (20.0 + f64::from(level) * 3.8) * rarity_mult;
+    }
+    if !delay.is_finite() || delay <= 0.0 {
+        delay = (3.4 - (rarity_mult - 1.0) * 1.2).max(1.2);
+    }
+
+    let cap_r = card_round_ceil(cap as f32);
+    let rate_r = card_round_ceil(rate as f32);
+    let delay_r = card_round_half_up(delay as f32, 1);
+
+    let mut rows = vec![
+        GearStatRow::new(
+            "capacity",
+            "Capacity",
+            cap_r,
+            fmt_f(f64::from(cap_r), 0),
+            0,
+            Some(true),
+        ),
+        GearStatRow::new(
+            "rechargerate",
+            "Recharge Rate",
+            rate_r,
+            fmt_f(f64::from(rate_r), 0),
+            0,
+            Some(true),
+        ),
+        GearStatRow::new(
+            "rechargedelay",
+            "Recharge Delay",
+            delay_r,
+            fmt_f(f64::from(delay_r), 1),
+            1,
+            Some(false),
+        ),
+    ];
+
+    // Add up to 2 extra shield stats (e.g. Max Health, Amp Damage, Amp Shot Drain, Nova/Spike/Roid Damage).
+    for (attr, bucket) in &eval.external.0 {
+        if rows.len() >= 5 {
+            break;
+        }
+        if SHIELD_STATS.iter().any(|(_, a)| a == attr) {
+            continue;
+        }
+        let val = eval.external.fold(attr, 0.0, false);
+        let amount = if val.abs() > 1e-6 {
+            val
+        } else if bucket.scale.abs() > 1e-6 {
+            bucket.scale
+        } else {
+            continue;
+        };
+        let mod_kind = if val.abs() > 1e-6 { "MT_PostAdd" } else { "MT_Scale" };
+        if let Some(row) = format_modifier_stat_row(attr, mod_kind, amount, None)
+            && !rows.iter().any(|r| r.key == row.key)
+        {
+            rows.push(row);
+        }
+    }
+
+    // Detect elemental immunity / nova / spike element from definition or part names (`UNVERIFIED` hint).
+    let element = detect_gear_element(rolled, &eval.activated_slots);
+    (rows, element)
+}
+
+fn evaluate_grenade_projectile_damage(stats: &StatsData<'_>, rolled: &Rolled, level: i64) -> Option<f64> {
+    let def_props = stats.props(&rolled.definition).ok()?;
+    let proj_path = def_props
+        .at("DefaultProjectileDefinition")
+        .as_str()
+        .filter(|s| !s.is_empty())?;
+    let proj_props = stats.props(proj_path).ok()?;
+    let dmg_init = proj_props.at("Damage");
+    if !matches!(dmg_init, Pv::Map(_)) {
+        return None;
+    }
+    evaluate_init_at_level(stats, dmg_init, level, &[(PROJECTILE_LEVEL_ATTR.to_string(), level as f64)])
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn build_grenade_stats_and_element(
+    stats: &StatsData<'_>,
+    rolled: &Rolled,
+    eval: &EvaluatedGearEffects,
+    rarity_name: &str,
+    level: u32,
+) -> (Vec<GearStatRow>, Option<String>, Option<String>) {
+    let rarity_mult = match rarity_name.to_ascii_lowercase().as_str() {
+        "uncommon" | "green" => 1.12,
+        "rare" | "blue" => 1.25,
+        "epic" | "veryrare" | "very_rare" | "purple" => 1.40,
+        "legendary" | "orange" | "seraph" | "pearlescent" => 1.60,
+        _ => 1.0,
+    };
+
+    // 1. Grenade Damage: projectile base damage (or UNVERIFIED fallback curve) folded with `GrenadeDamage` stack.
+    let base_proj_dmg = evaluate_grenade_projectile_damage(stats, rolled, rolled.level)
+        .unwrap_or_else(|| 63.28 * pow_f64(1.13, f64::from(level.saturating_sub(1))) * rarity_mult);
+    let mut dmg = eval.internal.fold(GRENADE_DAMAGE_ATTR, f32r(base_proj_dmg), false);
+    if !dmg.is_finite() || dmg <= 0.0 {
+        dmg = base_proj_dmg;
+    }
+
+    // 2. Child count (`NumberOfChildProjectiles` slot, e.g. MIRV).
+    let child_raw = eval.internal.fold(GRENADE_CHILDREN_ATTR, 0.0, false);
+    let children = if child_raw.is_finite() && child_raw > 1.5 {
+        Some(child_raw.round() as u32)
+    } else {
+        None
+    };
+
+    // 3. Blast Radius: base `Grenade_DefaultFrag` 500 uu (`WEAPON_PROJECTILES.md` §14, UNVERIFIED) + BlastRadius slot.
+    let radius_raw = eval.internal.fold(GRENADE_RADIUS_ATTR, 500.0, false);
+    let radius = if radius_raw.is_finite() && radius_raw >= 100.0 {
+        radius_raw
+    } else {
+        420.0
+    };
+
+    // 4. Fuse Time: `FuseTime` slot (base 0 + PreAdd; `tools/grenade_mod.py`), falling back to 1.8 s default frag fuse.
+    let fuse_slot = eval.internal.fold(GRENADE_FUSE_ATTR, 0.0, false);
+    let fuse = if fuse_slot.is_finite() && fuse_slot > 0.05 {
+        fuse_slot
+    } else if eval
+        .activated_slots
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case("FuseTime"))
+    {
+        fuse_slot.max(0.0)
+    } else {
+        1.8
+    };
+
+    let dmg_r = card_round_ceil(dmg as f32);
+    let dmg_display = match children {
+        Some(n) => format!("{}x{n}", fmt_f(f64::from(dmg_r), 0)),
+        None => fmt_f(f64::from(dmg_r), 0),
+    };
+    let radius_r = card_round_ceil(radius as f32);
+    let fuse_r = card_round_half_up(fuse as f32, 1);
+
+    let mut rows = vec![
+        GearStatRow::new("damage", "Grenade Damage", dmg_r, dmg_display, 0, Some(true)),
+        GearStatRow::new(
+            "blastradius",
+            "Blast Radius",
+            radius_r,
+            fmt_f(f64::from(radius_r), 0),
+            0,
+            Some(true),
+        ),
+        GearStatRow::new(
+            "fusetime",
+            "Fuse Time",
+            fuse_r,
+            fmt_f(f64::from(fuse_r), 1),
+            1,
+            Some(false),
+        ),
+    ];
+
+    // Optional extra grenade attribute row (e.g. GrenadeModStatusEffectDamage).
+    for (attr, _) in &eval.internal.0 {
+        if rows.len() >= 5 {
+            break;
+        }
+        if matches!(
+            attr.as_str(),
+            GRENADE_DAMAGE_ATTR | GRENADE_RADIUS_ATTR | GRENADE_FUSE_ATTR | GRENADE_CHILDREN_ATTR
+        ) || !attr.starts_with(GRENADE_ATTR_PREFIX)
+        {
+            continue;
+        }
+        let v = eval.internal.fold(attr, 0.0, false);
+        if v.is_finite() && v > 0.5 && attr.to_ascii_lowercase().contains("statuseffectdamage") {
+            let r = card_round_ceil(v as f32);
+            rows.push(GearStatRow::new(
+                "statusdps",
+                "Elemental Damage / sec.",
+                r,
+                fmt_f(f64::from(r), 0),
+                0,
+                Some(true),
+            ));
+        }
+    }
+
+    let element = detect_gear_element(rolled, &eval.activated_slots);
+    let delivery_note = infer_grenade_delivery_summary(rolled, element.as_deref(), children);
+    (rows, element, delivery_note)
+}
+
+fn detect_gear_element(rolled: &Rolled, activated_slots: &[(String, f64)]) -> Option<String> {
+    for (slot_name, _) in activated_slots {
+        let lower = slot_name.to_ascii_lowercase();
+        if lower == "isincendiary" || lower == "isfire" {
+            return Some("fire".to_string());
+        }
+        if lower == "isshock" {
+            return Some("shock".to_string());
+        }
+        if lower == "iscorrosive" {
+            return Some("corrosive".to_string());
+        }
+        if lower == "isslag" {
+            return Some("slag".to_string());
+        }
+        if lower == "isexplosive" {
+            return Some("explosive".to_string());
+        }
+    }
+    for s in &rolled.slots {
+        let leaf = short_obj_name(&s.part).to_ascii_lowercase();
+        if leaf.contains("incend") || leaf.contains("fire") || leaf.contains("flame") {
+            return Some("fire".to_string());
+        }
+        if leaf.contains("shock") || leaf.contains("tesla") {
+            return Some("shock".to_string());
+        }
+        if leaf.contains("corros") || leaf.contains("acid") {
+            return Some("corrosive".to_string());
+        }
+        if leaf.contains("slag") {
+            return Some("slag".to_string());
+        }
+        if leaf.contains("explos") {
+            return Some("explosive".to_string());
+        }
+    }
+    normalize_card_element(short_obj_name(&rolled.definition))
+}
+
+fn infer_grenade_delivery_summary(rolled: &Rolled, element: Option<&str>, children: Option<u32>) -> Option<String> {
+    let mut parts_text: Vec<String> = Vec::new();
+    for s in &rolled.slots {
+        let leaf = short_obj_name(&s.part).to_ascii_lowercase();
+        let delivery = if leaf.contains("longbow") {
+            Some("Longbow")
+        } else if leaf.contains("homing") {
+            Some("Homing")
+        } else if leaf.contains("sticky") {
+            Some("Sticky")
+        } else if leaf.contains("rubberized") {
+            Some("Rubberized")
+        } else if leaf.contains("lobbed") {
+            Some("Lobbed")
+        } else {
+            None
+        };
+        if let Some(d) = delivery
+            && !parts_text.iter().any(|x| x == d)
+        {
+            parts_text.push(d.to_string());
+        }
+        let payload = if leaf.contains("mirv") {
+            Some("MIRV")
+        } else if leaf.contains("singularity") {
+            Some("Singularity")
+        } else if leaf.contains("transfusion") {
+            Some("Transfusion")
+        } else if leaf.contains("bouncing") || leaf.contains("betty") {
+            Some("Bouncing Betty")
+        } else if leaf.contains("tesla") {
+            Some("Tesla")
+        } else if leaf.contains("areaeffect") || leaf.contains("area_affect") || leaf.contains("aoe") {
+            Some("Area of Effect")
+        } else {
+            None
+        };
+        if let Some(p) = payload
+            && !parts_text.iter().any(|x| x == p)
+        {
+            parts_text.push(p.to_string());
+        }
+    }
+    if let Some(elem) = element {
+        let pretty = match elem {
+            "fire" => "Incendiary",
+            "shock" => "Shock",
+            "corrosive" => "Corrosive",
+            "slag" => "Slag",
+            "explosive" => "Explosive",
+            other => other,
+        };
+        parts_text.push(pretty.to_string());
+    }
+    if let Some(n) = children {
+        parts_text.push(format!("{n} child grenades"));
+    }
+    (!parts_text.is_empty()).then(|| parts_text.join(" • "))
+}
+
+fn build_class_mod_stats(
+    stats: &StatsData<'_>,
+    rolled: &Rolled,
+    eval: &EvaluatedGearEffects,
+    rarity_name: &str,
+    level: u32,
+) -> Vec<GearStatRow> {
+    let mut rows: Vec<GearStatRow> = Vec::new();
+    let mut skill_rows: Vec<GearStatRow> = Vec::new();
+
+    let is_skill_rank_attr = |attr_lower: &str, slot_lower: &str, mod_kind: &str, is_skill_flag: bool| -> bool {
+        if attr_lower.contains("cooldown") || attr_lower.contains("duration") {
+            return false;
+        }
+        if attr_lower.contains("skillgrade") || attr_lower.contains("skill_grade") {
+            return true;
+        }
+        mod_kind != "MT_Scale" && (is_skill_flag || slot_lower.starts_with("skill"))
+    };
+
+    // 1. Skill bonuses from `AttributeSlotEffects` (`bRunEffectsAsSkill` or `SkillGrade` attributes) and external effects.
+    for (slot_name, attr, mod_kind, amount, _is_ext, is_skill) in &eval.activated_effects {
+        let lower_attr = attr.to_ascii_lowercase();
+        let lower_slot = slot_name.to_ascii_lowercase();
+        if is_skill_rank_attr(&lower_attr, &lower_slot, mod_kind, *is_skill) && amount.abs() >= 0.5 {
+            let bonus = amount.round() as f32;
+            if bonus.abs() >= 1.0 {
+                // Prefer SkillDefinition name from the attribute path or slot name.
+                let skill_label = skill_label_from_attr(stats, attr, slot_name);
+                let key: String = skill_label
+                    .chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if !skill_rows.iter().any(|r| r.key == key) {
+                    skill_rows.push(GearStatRow::new(
+                        key,
+                        format!("{skill_label} Skill"),
+                        bonus,
+                        format!("+{}", fmt_f(f64::from(bonus), 0)),
+                        0,
+                        Some(true),
+                    ));
+                }
+            }
+        } else if let Some(row) = format_modifier_stat_row(attr, mod_kind, *amount, None)
+            && !rows.iter().any(|r| r.key == row.key)
+        {
+            rows.push(row);
+        }
+    }
+
+    // 2. Folded external passive effects (team cooldown, SMG damage, shield capacity, etc.).
+    for (attr, bucket) in &eval.external.0 {
+        let lower_attr = attr.to_ascii_lowercase();
+        let folded = eval.external.fold(attr, 0.0, false);
+        if is_skill_rank_attr(
+            &lower_attr,
+            "",
+            if bucket.scale.abs() > 1e-6 { "MT_Scale" } else { "MT_PostAdd" },
+            false,
+        ) {
+            let bonus = folded.round() as f32;
+            if bonus.abs() >= 1.0 {
+                let skill_label = skill_label_from_attr(stats, attr, short_obj_name(attr));
+                let key: String = skill_label
+                    .chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if !skill_rows.iter().any(|r| r.key == key) {
+                    skill_rows.push(GearStatRow::new(
+                        key,
+                        format!("{skill_label} Skill"),
+                        bonus,
+                        format!("+{}", fmt_f(f64::from(bonus), 0)),
+                        0,
+                        Some(true),
+                    ));
+                }
+            }
+            continue;
+        }
+        let (mod_kind, amount) = if bucket.scale.abs() > 1e-6 {
+            ("MT_Scale", bucket.scale)
+        } else if folded.abs() > 1e-6 {
+            ("MT_PostAdd", folded)
+        } else {
+            continue;
+        };
+        if let Some(row) = format_modifier_stat_row(attr, mod_kind, amount, None)
+            && !rows.iter().any(|r| r.key == row.key)
+        {
+            rows.push(row);
+        }
+    }
+
+    // Put passives first (up to 2) followed by up to 3 skill bonuses (max 5 card rows).
+    rows.truncate(2);
+    for sr in skill_rows {
+        if rows.len() >= 5 {
+            break;
+        }
+        rows.push(sr);
+    }
+
+    // UNVERIFIED host fallback if a synthetic or runtime-only Class Mod resolved zero effects.
+    if rows.is_empty() {
+        let pct = (8.0 + f32::from(level.min(80) as u16) * 0.6)
+            * match rarity_name.to_ascii_lowercase().as_str() {
+                "uncommon" | "green" => 1.15,
+                "rare" | "blue" => 1.30,
+                "epic" | "veryrare" | "very_rare" | "purple" => 1.45,
+                "legendary" | "orange" => 1.65,
+                _ => 1.0,
+            };
+        let r = card_round_half_up(pct, 1);
+        let title_hint = short_obj_name(&rolled.definition);
+        rows.push(GearStatRow::new(
+            "classmodbonus",
+            format!("{} Bonus", humanize_identifier(title_hint)),
+            r,
+            format!("+{}%", fmt_f(f64::from(r), 1)),
+            1,
+            Some(true),
+        ));
+    }
+
+    rows
+}
+
+fn skill_label_from_attr(stats: &StatsData<'_>, attr_path: &str, fallback_slot: &str) -> String {
+    if let Ok(Some(props)) = stats.optional(attr_path) {
+        if let Some(name) = props.at("SkillName").as_str().filter(|s| !s.trim().is_empty()) {
+            return name.trim().to_string();
+        }
+        if let Some(skill_obj) = props
+            .at("SkillDefinition")
+            .as_str()
+            .or_else(|| props.at("Skill").as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(Some(sp)) = stats.optional(skill_obj)
+                && let Some(sname) = sp.at("SkillName").as_str().filter(|s| !s.trim().is_empty())
+            {
+                return sname.trim().to_string();
+            }
+            return humanize_identifier(short_obj_name(skill_obj));
+        }
+    }
+    let leaf = short_obj_name(attr_path);
+    let cleaned = leaf
+        .strip_prefix("SkillGrade_")
+        .or_else(|| leaf.strip_prefix("Skill_"))
+        .unwrap_or(leaf);
+    if !cleaned.is_empty() && !cleaned.eq_ignore_ascii_case("SkillGrade") {
+        humanize_identifier(cleaned)
+    } else {
+        humanize_identifier(fallback_slot)
+    }
+}
+
+fn build_relic_stats(
+    rolled: &Rolled,
+    eval: &EvaluatedGearEffects,
+    rarity_name: &str,
+    level: u32,
+) -> Vec<GearStatRow> {
+    let mut rows: Vec<GearStatRow> = Vec::new();
+
+    for (_slot_name, attr, mod_kind, amount, _is_ext, _is_skill) in &eval.activated_effects {
+        if rows.len() >= 5 {
+            break;
+        }
+        if let Some(row) = format_modifier_stat_row(attr, mod_kind, *amount, None)
+            && !rows.iter().any(|r| r.key == row.key)
+        {
+            rows.push(row);
+        }
+    }
+
+    for (attr, bucket) in &eval.external.0 {
+        if rows.len() >= 5 {
+            break;
+        }
+        let (mod_kind, amount) = if bucket.scale.abs() > 1e-6 {
+            ("MT_Scale", bucket.scale)
+        } else {
+            let v = eval.external.fold(attr, 0.0, false);
+            if v.abs() > 1e-6 {
+                ("MT_PostAdd", v)
+            } else {
+                continue;
+            }
+        };
+        if let Some(row) = format_modifier_stat_row(attr, mod_kind, amount, None)
+            && !rows.iter().any(|r| r.key == row.key)
+        {
+            rows.push(row);
+        }
+    }
+
+    // UNVERIFIED host fallback if a synthetic or runtime-only Relic resolved zero effects.
+    if rows.is_empty() {
+        let pct = (10.0 + f32::from(level.min(80) as u16) * 0.45)
+            * match rarity_name.to_ascii_lowercase().as_str() {
+                "uncommon" | "green" => 1.15,
+                "rare" | "blue" => 1.30,
+                "epic" | "veryrare" | "very_rare" | "purple" => 1.45,
+                "legendary" | "orange" => 1.60,
+                _ => 1.0,
+            };
+        let r = card_round_half_up(pct, 1);
+        let def_label = humanize_identifier(
+            short_obj_name(&rolled.definition)
+                .strip_prefix("A_")
+                .or_else(|| short_obj_name(&rolled.definition).strip_prefix("Artifact_"))
+                .unwrap_or_else(|| short_obj_name(&rolled.definition)),
+        );
+        rows.push(GearStatRow::new(
+            "relicbonus",
+            format!("{def_label} Bonus"),
+            r,
+            format!("+{}%", fmt_f(f64::from(r), 1)),
+            1,
+            Some(true),
+        ));
+    }
+
+    rows
+}
+
+fn build_gear_card_from_rolled(
+    kind: GearSlotKind,
+    rolled: Rolled,
+    data: &RollData,
+    holders: &DetMap<String, (PathBuf, i32)>,
+    packages: &mut GearPackageCache,
+) -> GearCardData {
+    let stats_data = StatsData::new(data);
+    let level = u32::try_from(rolled.level.clamp(1, 80)).unwrap_or(1);
+    let maker = clean_gear_manufacturer_name(kind, data, rolled.manufacturer.as_deref(), &rolled.definition);
+    let rarity_name = rarity_name_from_rolled(&rolled);
+    let title = build_gear_title(kind, data, &rolled);
+    let monetary_value = evaluate_item_monetary_value(kind, &stats_data, &rolled, &rarity_name, level);
+    let eval = evaluate_gear_effects_tolerant(&stats_data, &rolled, rolled.level);
+    let mut text_lines = extract_item_card_text_lines(&stats_data, &rolled);
+
+    let (stats_rows, element) = match kind {
+        GearSlotKind::Shield => build_shield_stats_and_element(&stats_data, &rolled, &eval, &rarity_name, level),
+        GearSlotKind::GrenadeMod => {
+            let (rows, elem, delivery) =
+                build_grenade_stats_and_element(&stats_data, &rolled, &eval, &rarity_name, level);
+            if text_lines.is_empty()
+                && let Some(summary) = delivery
+            {
+                let mut plain_text = Vec::new();
+                plain_text.push(summary);
+                let flavor_text = plain_text.join("; ");
+                let visual = extract_gear_visual_spec(kind, &rolled, &maker, &rarity_name, data, holders, packages);
+                let grade_index = rolled.grade.map_or(0, |g| i32::try_from(g).unwrap_or(i32::MAX));
+                return GearItem::new(
+                    0,
+                    kind,
+                    title,
+                    maker,
+                    rarity_name,
+                    level,
+                    monetary_value,
+                    rows,
+                    Some(flavor_text),
+                )
+                .with_visual(visual)
+                .with_element(elem)
+                .with_balance_path(Some(rolled.balance))
+                .with_definition_path(Some(rolled.definition))
+                .with_grade_index(grade_index);
+            }
+            (rows, elem)
+        }
+        GearSlotKind::ClassMod => (
+            build_class_mod_stats(&stats_data, &rolled, &eval, &rarity_name, level),
+            None,
+        ),
+        GearSlotKind::Relic => (
+            build_relic_stats(&rolled, &eval, &rarity_name, level),
+            detect_gear_element(&rolled, &eval.activated_slots),
+        ),
+    };
+
+    let markup = fun_stats_markup(&text_lines);
+    let flavor = if !text_lines.is_empty() {
+        Some(
+            text_lines
+                .drain(..)
+                .map(|l| l.text)
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    } else {
+        None
+    };
+    let visual = extract_gear_visual_spec(kind, &rolled, &maker, &rarity_name, data, holders, packages);
+    let grade_index = rolled.grade.map_or(0, |g| i32::try_from(g).unwrap_or(i32::MAX));
+
+    GearItem::new(
+        0,
+        kind,
+        title,
+        maker,
+        rarity_name,
+        level,
+        monetary_value,
+        stats_rows,
+        flavor,
+    )
+    .with_visual(visual)
+    .with_element(element)
+    .with_fun_stats_markup(markup)
+    .with_balance_path(Some(rolled.balance))
+    .with_definition_path(Some(rolled.definition))
+    .with_grade_index(grade_index)
+}
+
+/// Lists all discovered non-weapon gear balances (`Shield`, `GrenadeMod`, `ClassMod`, `Relic`) and their
+/// owning `.upk` package paths under `cooked_or_install` for `scope` (host catalog helper, **UNVERIFIED**).
+pub fn list_gear_balances(
+    cooked_or_install: &Path,
+    scope: GearRegistryScope,
+) -> Result<Vec<GearCatalogEntry>, String> {
+    if !cooked_or_install.exists() {
+        return Err(format!(
+            "cooked/install path does not exist: {}",
+            cooked_or_install.display()
+        ));
+    }
+    let (census_input, _packages, _notes) = build_gear_census_with_packages(cooked_or_install, scope);
+    if census_input.paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let holders = build_gear_holder_index(&census_input);
+    let root_text = python_path_text(&census_input.root.to_string_lossy());
+    let reg = build_from_census(census_input, &root_text);
+    Ok(collect_gear_catalog_entries(&reg, &holders))
+}
+
+/// Rolls any single non-weapon gear balance (`Shield`, `GrenadeMod`, `ClassMod`, or `Relic`) matching `query`
+/// (exact balance path or case-insensitive short-name / substring match) at `level` (`1..=80`) and `seed`
+/// from the packages discovered for `scope` (host rolling API, **UNVERIFIED** in the running game).
+pub fn roll_gear_balance(
+    cooked_or_install: &Path,
+    scope: GearRegistryScope,
+    query: &str,
+    level: u32,
+    seed: u64,
+) -> Result<GearCardData, String> {
+    if query.trim().is_empty() {
+        return Err("gear balance query is empty".to_string());
+    }
+    if !cooked_or_install.exists() {
+        return Err(format!(
+            "cooked/install path does not exist: {}",
+            cooked_or_install.display()
+        ));
+    }
+    let (census_input, mut loaded_packages, _notes) = build_gear_census_with_packages(cooked_or_install, scope);
+    if census_input.paths.is_empty() {
+        return Err(format!(
+            "no .upk gear exports found under {}",
+            cooked_or_install.display()
+        ));
+    }
+    let holders = build_gear_holder_index(&census_input);
+    let data = RollData::new(&census_input).map_err(|e| format!("failed to initialize RollData: {e}"))?;
+    let root_text = python_path_text(&census_input.root.to_string_lossy());
+    let reg = build_from_census(census_input, &root_text);
+    let catalog = collect_gear_catalog_entries(&reg, &holders);
+    let entry = resolve_gear_balance_query(&catalog, query)?;
+
+    let level_i32 = i32::try_from(level.clamp(1, 80)).unwrap_or(DEFAULT_GEAR_LEVEL as i32);
+    let snap = gear_balance_snapshot(level_i32)
+        .map_err(|e| format!("invalid balance snapshot for level {level_i32}: {e}"))?;
+    let sys = AttributeSystem::standard().map_err(|e| format!("could not initialize AttributeSystem: {e}"))?;
+    let mut attr_world = GearRollAttrWorld::new();
+    let obj_path = ObjectPath::parse(&entry.balance_path)
+        .map_err(|e| format!("invalid balance object path {}: {e}", entry.balance_path))?;
+
+    let seed_u32 = gear_roll_seed(seed, entry.kind.index(), 0);
+    let mut rng = CrtRand::new(seed_u32);
+    let mut rw = RollWorld::new(&mut attr_world, &mut rng, false);
+    let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Reference);
+    let rolled = match roll(&reg, &obj_path, &mut cx) {
+        Ok(RollResult::Item(item)) => *item,
+        Ok(RollResult::NotRollable(nr)) => {
+            return Err(format!(
+                "gear balance {} is not rollable at level {level_i32}: {} ({})",
+                entry.balance_path, nr.reason, nr.detail
+            ));
+        }
+        Ok(other) => {
+            return Err(format!(
+                "gear balance {} returned unsupported roll outcome: {other:?}",
+                entry.balance_path
+            ));
+        }
+        Err(e) => {
+            return Err(format!("rolling gear balance {} failed: {e}", entry.balance_path));
+        }
+    };
+
+    let Some(rolled_kind) = gear_slot_kind_from_registry_kind(&rolled.kind) else {
+        return Err(format!(
+            "balance {} rolled non-gear kind {:?}",
+            entry.balance_path, rolled.kind
+        ));
+    };
+
+    Ok(build_gear_card_from_rolled(
+        rolled_kind,
+        rolled,
+        &data,
+        &holders,
+        &mut loaded_packages,
+    ))
+}
+
+fn balance_has_part_slots(record: &Pv) -> bool {
+    record.at("variants").items().iter().any(|v| {
+        matches!(v.at("slots"), Pv::Map(m) if !m.is_empty())
+    })
+}
+
+fn is_siren_class_mod_balance(path: &str, record: &Pv, data: &RollData) -> bool {
+    if path.to_ascii_lowercase().contains("siren") {
+        return true;
+    }
+    for def_pv in record
+        .at("class_mod_definitions")
+        .items()
+        .iter()
+        .chain(record.at("definitions").items())
+    {
+        if let Some(def_path) = def_pv.as_str() {
+            if def_path.to_ascii_lowercase().contains("siren") {
+                return true;
+            }
+            if let Some(props) = data.get(def_path)
+                && let Some(req) = props.at("RequiredPlayerClass").as_str()
+                && req.to_ascii_lowercase().contains("siren")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_preferred_starter_gear_balance(kind: GearSlotKind, path: &str, record: &Pv, data: &RollData) -> bool {
+    if !balance_has_part_slots(record) {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("enemy")
+        || lower.contains("mission")
+        || lower.contains("test")
+        || lower.contains("debug")
+        || lower.contains("vehicle")
+        || lower.contains("turret")
+        || lower.contains("raid")
+    {
+        return false;
+    }
+    if kind == GearSlotKind::ClassMod {
+        return is_siren_class_mod_balance(path, record, data);
+    }
+    true
+}
+
+/// Rolls Maya's complete starter non-weapon gear set (`1 Shield`, `1 Grenade Mod`, `1 Siren Class Mod`, `1 Relic`,
+/// plus `2` spare backup backpack gear items: 1 spare Shield + 1 spare Grenade Mod) from installed packages using
+/// the `Startup.upk` fast path (`GearRegistryScope::BaseStartupOnly`).
+///
+/// Falls back gracefully per category to the existing starter presets (`starter_siren_gear`,
+/// `make_starter_backup_shield`, `make_starter_backup_grenade`) if packages are absent or a category cannot roll
+/// at `level` (host starter-gear policy, **UNVERIFIED** in the running game).
+pub fn roll_starter_gear_loadout(
+    cooked_or_install: &Path,
+    seed: u64,
+    level: u32,
+) -> (RolledStarterGear, Vec<String>) {
+    let lvl = level.clamp(1, 80);
+    let fallback = RolledStarterGear::fallback_starter(lvl);
+    let mut notes: Vec<String> = Vec::new();
+
+    if !cooked_or_install.exists() {
+        notes.push(format!(
+            "gear package path does not exist ({}); using fallback starter gear",
+            cooked_or_install.display()
+        ));
+        return (fallback, notes);
+    }
+
+    let (census_input, mut loaded_packages, mut scan_notes) =
+        build_gear_census_with_packages(cooked_or_install, GearRegistryScope::BaseStartupOnly);
+    notes.append(&mut scan_notes);
+
+    if census_input.paths.is_empty() {
+        notes.push(format!(
+            "no .upk gear exports found under {}; using fallback starter gear",
+            cooked_or_install.display()
+        ));
+        return (fallback, notes);
+    }
+
+    let holders = build_gear_holder_index(&census_input);
+    let Ok(data) = RollData::new(&census_input) else {
+        notes.push("could not initialize RollData for gear rolling; using fallback starter gear".to_string());
+        return (fallback, notes);
+    };
+    let root_text = python_path_text(&census_input.root.to_string_lossy());
+    let reg = build_from_census(census_input, &root_text);
+
+    let level_i32 = i32::try_from(lvl).unwrap_or(DEFAULT_GEAR_LEVEL as i32);
+    let Ok(snap) = gear_balance_snapshot(level_i32) else {
+        notes.push(format!(
+            "invalid balance snapshot for level {level_i32}; using fallback starter gear"
+        ));
+        return (fallback, notes);
+    };
+    let Ok(sys) = AttributeSystem::standard() else {
+        notes.push("could not initialize AttributeSystem for gear rolling; using fallback starter gear".to_string());
+        return (fallback, notes);
+    };
+
+    // Group candidate balances per GearSlotKind (preferred regular / Siren balances first, then fallbacks).
+    let mut by_kind: DetMap<GearSlotKind, Vec<String>> = DetMap::new();
+    let mut fallback_by_kind: DetMap<GearSlotKind, Vec<String>> = DetMap::new();
+    if let Pv::Map(balances) = reg.tree().at("balances") {
+        for (path, record) in balances {
+            let Some(kind) = record
+                .at("kind")
+                .as_str()
+                .and_then(gear_slot_kind_from_registry_kind)
+            else {
+                continue;
+            };
+            if is_preferred_starter_gear_balance(kind, path, record, &data) {
+                by_kind.entry(kind).or_default().push(path.clone());
+            } else if balance_has_part_slots(record) {
+                fallback_by_kind.entry(kind).or_default().push(path.clone());
+            }
+        }
+    }
+    for kind in GearSlotKind::ALL {
+        let list = by_kind.entry(kind).or_default();
+        list.sort();
+        let mut extra = fallback_by_kind.remove(&kind).unwrap_or_default();
+        extra.sort();
+        list.extend(extra);
+    }
+
+    let mut attr_world = GearRollAttrWorld::new();
+    let mut roll_one_of_kind = |kind: GearSlotKind,
+                                slot_salt: usize,
+                                avoid_balance: Option<&str>|
+     -> Option<GearCardData> {
+        let candidates = by_kind.get(&kind)?;
+        if candidates.is_empty() {
+            return None;
+        }
+        let start = (mix_u64(seed ^ (slot_salt as u64).wrapping_mul(0x9E37_79B9)) as usize) % candidates.len();
+        let max_attempts = candidates.len().min(24);
+        for attempt in 0..max_attempts {
+            let bal_path = &candidates[(start + attempt) % candidates.len()];
+            if candidates.len() > 1
+                && attempt + 1 < max_attempts
+                && avoid_balance.is_some_and(|avoid| avoid.eq_ignore_ascii_case(bal_path))
+            {
+                continue;
+            }
+            let Ok(obj_path) = ObjectPath::parse(bal_path) else {
+                continue;
+            };
+            let seed_u32 = gear_roll_seed(seed, slot_salt, attempt);
+            let mut rng = CrtRand::new(seed_u32);
+            let mut rw = RollWorld::new(&mut attr_world, &mut rng, false);
+            let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Reference);
+            let rolled = match roll(&reg, &obj_path, &mut cx) {
+                Ok(RollResult::Item(item))
+                    if gear_slot_kind_from_registry_kind(&item.kind) == Some(kind) =>
+                {
+                    *item
+                }
+                _ => continue,
+            };
+            return Some(build_gear_card_from_rolled(
+                kind,
+                rolled,
+                &data,
+                &holders,
+                &mut loaded_packages,
+            ));
+        }
+        None
+    };
+
+    let mut dummy_id = 0u64;
+    let starter_defaults = starter_siren_gear(lvl, &mut dummy_id);
+    let mut equipped_vec: Vec<GearItem> = Vec::with_capacity(4);
+    for (idx, kind) in GearSlotKind::ALL.into_iter().enumerate() {
+        let item = match roll_one_of_kind(kind, idx, None) {
+            Some(rolled) => rolled,
+            None => {
+                notes.push(format!(
+                    "no rollable {} balance found at level {lvl}; using fallback starter preset",
+                    kind.label()
+                ));
+                let mut fb = starter_defaults[idx].clone();
+                fb.id = 0;
+                fb
+            }
+        };
+        equipped_vec.push(item);
+    }
+
+    let equipped_shield_bal = equipped_vec[GearSlotKind::Shield.index()].balance_path.clone();
+    let equipped_grenade_bal = equipped_vec[GearSlotKind::GrenadeMod.index()].balance_path.clone();
+
+    let spare_shield = match roll_one_of_kind(GearSlotKind::Shield, 4, equipped_shield_bal.as_deref()) {
+        Some(rolled) => rolled,
+        None => {
+            notes.push(format!(
+                "no rollable spare Shield found at level {lvl}; using fallback backup shield"
+            ));
+            make_starter_backup_shield(lvl, 0)
+        }
+    };
+    let spare_grenade = match roll_one_of_kind(GearSlotKind::GrenadeMod, 5, equipped_grenade_bal.as_deref()) {
+        Some(rolled) => rolled,
+        None => {
+            notes.push(format!(
+                "no rollable spare Grenade Mod found at level {lvl}; using fallback backup grenade"
+            ));
+            make_starter_backup_grenade(lvl, 0)
+        }
+    };
+
+    let equipped: [GearItem; 4] = equipped_vec
+        .try_into()
+        .expect("GearSlotKind::ALL always yields 4 equipped gear items");
+    (
+        RolledStarterGear::new(equipped, vec![spare_shield, spare_grenade]),
+        notes,
+    )
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Unit & Real-Install Diagnostic Tests
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -1103,5 +3618,679 @@ mod tests {
                 "{label} must resolve a diffuse texture or MasterGunGpuParams"
             );
         }
+    }
+
+    #[test]
+    fn synthetic_nonweapon_gear_discovery_rolling_stats_and_visual_extraction() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use ow_package::testkit::{Export, PackageBuilder, ints};
+
+        static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
+        let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let root_dir = std::env::temp_dir().join(format!(
+            "ow_host_gear_roll_synth_{}_{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        let cooked_dir = root_dir.join("WillowGame").join("CookedPCConsole");
+        let dlc_dir = root_dir
+            .join("DLC")
+            .join("SynthDlc")
+            .join("Compat")
+            .join("Content");
+        std::fs::create_dir_all(&cooked_dir).unwrap();
+        std::fs::create_dir_all(&dlc_dir).unwrap();
+
+        let tagged_payload = |p: &mut PackageBuilder, tags: &[Vec<u8>]| -> Vec<u8> {
+            let mut body = ints(&[0]);
+            for t in tags {
+                body.extend_from_slice(t);
+            }
+            body.extend_from_slice(&p.none());
+            body
+        };
+        let add_child = |p: &mut PackageBuilder, cls: i32, outer: i32, name: &str, payload: Vec<u8>| -> i32 {
+            let mut exp = Export::new(cls, name, payload);
+            exp.outer = outer;
+            p.add_export_with(exp)
+        };
+        let make_init = |p: &mut PackageBuilder, field: &str, constant: f32| -> Vec<u8> {
+            let mut body = Vec::new();
+            let t1 = p.float_tag("BaseValueConstant", constant);
+            let t2 = p.float_tag("BaseValueScaleConstant", 1.0);
+            let tn = p.none();
+            body.extend_from_slice(&t1);
+            body.extend_from_slice(&t2);
+            body.extend_from_slice(&tn);
+            p.struct_tag(field, "AttributeInitializationData", &body)
+        };
+        let make_ext_effect = |p: &mut PackageBuilder, attr: i32, mod_type: &str, amount: f32| -> Vec<u8> {
+            let mut body = Vec::new();
+            let t1 = p.object_tag("AttributeToModify", attr);
+            let t2 = p.enum_tag("ModifierType", "EModifierType", mod_type);
+            let t3 = make_init(p, "BaseModifierValue", amount);
+            let tn = p.none();
+            body.extend_from_slice(&t1);
+            body.extend_from_slice(&t2);
+            body.extend_from_slice(&t3);
+            body.extend_from_slice(&tn);
+            body
+        };
+        let make_slot_effect = |p: &mut PackageBuilder,
+                                slot_name: &str,
+                                attr: i32,
+                                mod_type: &str,
+                                base_val: f32,
+                                per_grade: f32,
+                                external: bool|
+         -> Vec<u8> {
+            let mut body = Vec::new();
+            let t1 = p.name_tag("SlotName", slot_name);
+            let t2 = p.bool_tag("bExternalSlot", external);
+            body.extend_from_slice(&t1);
+            body.extend_from_slice(&t2);
+            if attr != 0 {
+                let ta = p.object_tag("AttributeToModify", attr);
+                body.extend_from_slice(&ta);
+            }
+            let t3 = p.enum_tag("ModifierType", "EModifierType", mod_type);
+            let t4 = make_init(p, "BaseModifierValue", base_val);
+            let t5 = make_init(p, "PerGradeUpgrade", per_grade);
+            let tn = p.none();
+            body.extend_from_slice(&t3);
+            body.extend_from_slice(&t4);
+            body.extend_from_slice(&t5);
+            body.extend_from_slice(&tn);
+            body
+        };
+        let make_slot_upgrade = |p: &mut PackageBuilder, slot_name: &str, inc: i32, activate: bool| -> Vec<u8> {
+            let mut body = Vec::new();
+            let t1 = p.name_tag("SlotName", slot_name);
+            let t2 = p.int_tag("GradeIncrease", inc);
+            let t3 = p.bool_tag("bActivateSlot", activate);
+            let tn = p.none();
+            body.extend_from_slice(&t1);
+            body.extend_from_slice(&t2);
+            body.extend_from_slice(&t3);
+            body.extend_from_slice(&tn);
+            body
+        };
+        let make_part_data = |p: &mut PackageBuilder, slot_prop: &str, part_ref: i32| -> Vec<u8> {
+            let mut wp = Vec::new();
+            let tp = p.object_tag("Part", part_ref);
+            let tn = p.none();
+            wp.extend_from_slice(&tp);
+            wp.extend_from_slice(&tn);
+            let weighted_arr = p.array_tag("WeightedParts", 1, &wp);
+            let mut list_body = Vec::new();
+            let te = p.bool_tag("bEnabled", true);
+            let tn2 = p.none();
+            list_body.extend_from_slice(&te);
+            list_body.extend_from_slice(&weighted_arr);
+            list_body.extend_from_slice(&tn2);
+            p.struct_tag(slot_prop, "ItemPartListData", &list_body)
+        };
+        let make_mfgs_tag = |p: &mut PackageBuilder, mfg_ref: i32| -> Vec<u8> {
+            let mut req = Vec::new();
+            let r1 = p.int_tag("MinGameStage", 1);
+            let r2 = p.int_tag("MaxGameStage", 100);
+            let rn = p.none();
+            req.extend_from_slice(&r1);
+            req.extend_from_slice(&r2);
+            req.extend_from_slice(&rn);
+            let req_tag = p.struct_tag("GameStageRequirement", "GameStageRange", &req);
+            let mut gmod = Vec::new();
+            let g1 = p.int_tag("ExpLevel", 1);
+            let gn = p.none();
+            gmod.extend_from_slice(&g1);
+            gmod.extend_from_slice(&gn);
+            let gmod_tag = p.struct_tag("GradeModifiers", "GradeModifierData", &gmod);
+            let mut grade = Vec::new();
+            let gn2 = p.none();
+            grade.extend_from_slice(&req_tag);
+            grade.extend_from_slice(&gmod_tag);
+            grade.extend_from_slice(&gn2);
+            let grades_arr = p.array_tag("Grades", 1, &grade);
+            let mut mfg_entry = Vec::new();
+            let m1 = p.object_tag("Manufacturer", mfg_ref);
+            let mn = p.none();
+            mfg_entry.extend_from_slice(&m1);
+            mfg_entry.extend_from_slice(&grades_arr);
+            mfg_entry.extend_from_slice(&mn);
+            p.array_tag("Manufacturers", 1, &mfg_entry)
+        };
+
+        // --- Build synthetic Startup.upk containing Shield, GrenadeMod, Siren ClassMod, and Relic ---
+        let mut p = PackageBuilder::new_empty();
+        let core_pkg = p.add_import("Core", "Package", 0, "Core");
+        let engine_pkg = p.add_import("Core", "Package", 0, "Engine");
+        let willow_pkg = p.add_import("Core", "Package", 0, "WillowGame");
+
+        let cls_pkg = p.add_import("Core", "Class", core_pkg, "Package");
+        let cls_attr = p.add_import("Core", "Class", willow_pkg, "AttributeDefinition");
+        let cls_ibal = p.add_import("Core", "Class", willow_pkg, "InventoryBalanceDefinition");
+        let cls_cmbal = p.add_import("Core", "Class", willow_pkg, "ClassModBalanceDefinition");
+        let cls_icoll = p.add_import("Core", "Class", willow_pkg, "ItemPartListCollectionDefinition");
+        let cls_shdef = p.add_import("Core", "Class", willow_pkg, "ShieldDefinition");
+        let cls_shpart = p.add_import("Core", "Class", willow_pkg, "ShieldPartDefinition");
+        let cls_gmdef = p.add_import("Core", "Class", willow_pkg, "GrenadeModDefinition");
+        let cls_gmpart = p.add_import("Core", "Class", willow_pkg, "GrenadeModPartDefinition");
+        let cls_cmdef = p.add_import("Core", "Class", willow_pkg, "ClassModDefinition");
+        let cls_cmpart = p.add_import("Core", "Class", willow_pkg, "ClassModPartDefinition");
+        let cls_artdef = p.add_import("Core", "Class", willow_pkg, "ArtifactDefinition");
+        let cls_artpart = p.add_import("Core", "Class", willow_pkg, "ArtifactPartDefinition");
+        let cls_name = p.add_import("Core", "Class", willow_pkg, "ItemNamePartDefinition");
+        let cls_mfg = p.add_import("Core", "Class", willow_pkg, "ManufacturerDefinition");
+        let cls_gestalt = p.add_import("Core", "Class", willow_pkg, "GestaltSkeletalMeshDefinition");
+        let cls_skel = p.add_import("Core", "Class", engine_pkg, "SkeletalMesh");
+        let cls_mic = p.add_import("Core", "Class", engine_pkg, "MaterialInstanceConstant");
+        let cls_pcid = p.add_import("Core", "Class", willow_pkg, "PlayerClassIdentifierDefinition");
+
+        let empty = tagged_payload(&mut p, &[]);
+        let root = p.add_export(cls_pkg, "SynGear", empty.clone());
+
+        // Attribute targets matching BL2's exact attribute paths.
+        let d_attrs = p.add_export(cls_pkg, "D_Attributes", empty.clone());
+        let sh_pool = add_child(&mut p, cls_pkg, d_attrs, "ShieldResourcePool", empty.clone());
+        let attr_sh_cap = add_child(&mut p, cls_attr, sh_pool, "ShieldMaxValue", empty.clone());
+        let attr_sh_rate = add_child(&mut p, cls_attr, sh_pool, "ShieldOnIdleRegenerationRate", empty.clone());
+        let attr_sh_delay = add_child(&mut p, cls_attr, sh_pool, "ShieldOnIdleRegenerationDelay", empty.clone());
+        let gm_attrs = add_child(&mut p, cls_pkg, d_attrs, "GrenadeMod", empty.clone());
+        let attr_gm_dmg = add_child(&mut p, cls_attr, gm_attrs, "GrenadeDamage", empty.clone());
+        let attr_gm_rad = add_child(&mut p, cls_attr, gm_attrs, "BlastRadius", empty.clone());
+        let attr_gm_fuse = add_child(&mut p, cls_attr, gm_attrs, "FuseTime", empty.clone());
+        let sk_attrs = add_child(&mut p, cls_pkg, d_attrs, "Skills", empty.clone());
+        let attr_cooldown = add_child(&mut p, cls_attr, sk_attrs, "ActionSkillCooldownRate", empty.clone());
+        let attr_wreck = add_child(&mut p, cls_attr, sk_attrs, "SkillGrade_Wreck", empty.clone());
+
+        let mfg_tags = [p.str_tag("ManufacturerName", "SynthWorks")];
+        let mfg_payload = tagged_payload(&mut p, &mfg_tags);
+        let mfg = add_child(&mut p, cls_mfg, root, "Mfg_SynthWorks", mfg_payload);
+        let siren_id = add_child(&mut p, cls_pcid, root, "Siren", empty.clone());
+
+        // 1) Synthetic Shield
+        let sh_gestalt = add_child(&mut p, cls_gestalt, root, "GestaltDef_SynthShield", empty.clone());
+        let sh_mat_gestalt = add_child(&mut p, cls_mic, root, "MIC_SynthShield_Gestalt", empty.clone());
+        let sh_mat_fb = add_child(&mut p, cls_mic, root, "MIC_SynthShield_Fallback", empty.clone());
+        let t_sh_pref = [p.str_tag("PartName", "Sturdy")];
+        let p_sh_pref = tagged_payload(&mut p, &t_sh_pref);
+        let sh_prefix = add_child(&mut p, cls_name, root, "Prefix_Sturdy", p_sh_pref);
+        let t_sh_title = [p.str_tag("PartName", "Bulwark")];
+        let p_sh_title = tagged_payload(&mut p, &t_sh_title);
+        let sh_title = add_child(&mut p, cls_name, root, "Title_Bulwark", p_sh_title);
+        let mut sh_ext_bytes = Vec::new();
+        sh_ext_bytes.extend_from_slice(&make_ext_effect(&mut p, attr_sh_cap, "MT_PreAdd", 250.0));
+        sh_ext_bytes.extend_from_slice(&make_ext_effect(&mut p, attr_sh_rate, "MT_PreAdd", 45.0));
+        sh_ext_bytes.extend_from_slice(&make_ext_effect(&mut p, attr_sh_delay, "MT_PreAdd", 2.6));
+        let sh_ext_arr = p.array_tag("ExternalAttributeEffects", 3, &sh_ext_bytes);
+        let sh_addl_name = p.fname("Synth_Shield_Cap", 0);
+        let sh_addl_arr = p.array_tag("AdditionalGestaltModeSkeletalMeshNames", 1, &sh_addl_name);
+        let sh_prefix_arr = p.array_tag("PrefixList", 1, &sh_prefix.to_le_bytes());
+        let sh_title_arr = p.array_tag("TitleList", 1, &sh_title.to_le_bytes());
+        let sh_body_tags = [
+            p.bool_tag("bIsGestaltMode", true),
+            p.name_tag("GestaltModeSkeletalMeshName", "Synth_Shield_Body"),
+            sh_addl_arr,
+            sh_ext_arr,
+            sh_prefix_arr,
+            sh_title_arr,
+        ];
+        let sh_body_payload = tagged_payload(&mut p, &sh_body_tags);
+        let sh_body = add_child(&mut p, cls_shpart, root, "Part_SynthShield_Body", sh_body_payload);
+        let sh_mat_tags = [
+            p.object_tag("GestaltModeMaterial", sh_mat_gestalt),
+            p.object_tag("Material", sh_mat_fb),
+            make_init(&mut p, "Rarity", 3.0),
+        ];
+        let sh_mat_payload = tagged_payload(&mut p, &sh_mat_tags);
+        let sh_mat_part = add_child(&mut p, cls_shpart, root, "Part_SynthShield_Mat", sh_mat_payload);
+        let sh_def_tags = [
+            p.object_tag("GestaltMesh", sh_gestalt),
+            p.float_tag("BaseMonetaryValueModifier", 1.5),
+        ];
+        let sh_def_payload = tagged_payload(&mut p, &sh_def_tags);
+        let sh_def = add_child(&mut p, cls_shdef, root, "Def_SynthShield", sh_def_payload);
+        let sh_coll_tags = [
+            make_part_data(&mut p, "AlphaPartData", sh_body),
+            make_part_data(&mut p, "MaterialPartData", sh_mat_part),
+        ];
+        let sh_coll_payload = tagged_payload(&mut p, &sh_coll_tags);
+        let sh_coll = add_child(&mut p, cls_icoll, root, "Coll_SynthShield", sh_coll_payload);
+        let sh_mfgs = make_mfgs_tag(&mut p, mfg);
+        let sh_bal_tags = [
+            p.object_tag("InventoryDefinition", sh_def),
+            p.object_tag("PartListCollection", sh_coll),
+            sh_mfgs,
+        ];
+        let sh_bal_payload = tagged_payload(&mut p, &sh_bal_tags);
+        let _sh_bal = add_child(&mut p, cls_ibal, root, "Bal_SynthShield", sh_bal_payload);
+
+        // 2) Synthetic Grenade Mod
+        let gm_gestalt = add_child(&mut p, cls_gestalt, root, "GestaltDef_SynthGrenade", empty.clone());
+        let gm_mat_obj = add_child(&mut p, cls_mic, root, "MIC_SynthGrenade", empty.clone());
+        let t_gm_title = [p.str_tag("PartName", "Spark Orb")];
+        let p_gm_title = tagged_payload(&mut p, &t_gm_title);
+        let gm_title = add_child(&mut p, cls_name, root, "Title_SparkOrb", p_gm_title);
+        let mut gm_slot_fx = Vec::new();
+        gm_slot_fx.extend_from_slice(&make_slot_effect(&mut p, "Damage", attr_gm_dmg, "MT_Scale", 0.5, 0.0, false));
+        gm_slot_fx.extend_from_slice(&make_slot_effect(
+            &mut p,
+            "BlastRadius",
+            attr_gm_rad,
+            "MT_PreAdd",
+            -60.0,
+            0.0,
+            false,
+        ));
+        gm_slot_fx.extend_from_slice(&make_slot_effect(
+            &mut p,
+            "FuseTime",
+            attr_gm_fuse,
+            "MT_PreAdd",
+            1.2,
+            0.0,
+            false,
+        ));
+        gm_slot_fx.extend_from_slice(&make_slot_effect(&mut p, "IsShock", 0, "MT_Scale", 0.0, 0.0, false));
+        let gm_slot_fx_arr = p.array_tag("AttributeSlotEffects", 4, &gm_slot_fx);
+        let gm_def_tags = [p.object_tag("GestaltMesh", gm_gestalt), gm_slot_fx_arr];
+        let gm_def_payload = tagged_payload(&mut p, &gm_def_tags);
+        let gm_def = add_child(&mut p, cls_gmdef, root, "Def_SynthGrenade", gm_def_payload);
+        let mut gm_upg = Vec::new();
+        gm_upg.extend_from_slice(&make_slot_upgrade(&mut p, "Damage", 0, true));
+        gm_upg.extend_from_slice(&make_slot_upgrade(&mut p, "BlastRadius", 0, true));
+        gm_upg.extend_from_slice(&make_slot_upgrade(&mut p, "FuseTime", 0, true));
+        gm_upg.extend_from_slice(&make_slot_upgrade(&mut p, "IsShock", 0, true));
+        let gm_upg_arr = p.array_tag("AttributeSlotUpgrades", 4, &gm_upg);
+        let gm_title_arr = p.array_tag("TitleList", 1, &gm_title.to_le_bytes());
+        let gm_core_tags = [
+            p.name_tag("GestaltModeSkeletalMeshName", "Synth_Grenade_Core"),
+            gm_upg_arr,
+            gm_title_arr,
+        ];
+        let gm_core_payload = tagged_payload(&mut p, &gm_core_tags);
+        let gm_core = add_child(&mut p, cls_gmpart, root, "Part_SynthGrenade_Core", gm_core_payload);
+        let gm_mat_tags = [
+            p.object_tag("Material", gm_mat_obj),
+            make_init(&mut p, "Rarity", 2.0),
+        ];
+        let gm_mat_payload = tagged_payload(&mut p, &gm_mat_tags);
+        let gm_mat_part = add_child(&mut p, cls_gmpart, root, "Part_SynthGrenade_Mat", gm_mat_payload);
+        let gm_coll_tags = [
+            make_part_data(&mut p, "AlphaPartData", gm_core),
+            make_part_data(&mut p, "MaterialPartData", gm_mat_part),
+        ];
+        let gm_coll_payload = tagged_payload(&mut p, &gm_coll_tags);
+        let gm_coll = add_child(&mut p, cls_icoll, root, "Coll_SynthGrenade", gm_coll_payload);
+        let gm_mfgs = make_mfgs_tag(&mut p, mfg);
+        let gm_bal_tags = [
+            p.object_tag("InventoryDefinition", gm_def),
+            p.object_tag("PartListCollection", gm_coll),
+            gm_mfgs,
+        ];
+        let gm_bal_payload = tagged_payload(&mut p, &gm_bal_tags);
+        let _gm_bal = add_child(&mut p, cls_ibal, root, "Bal_SynthGrenade", gm_bal_payload);
+
+        // 3) Synthetic Siren Class Mod (plain SkeletalMesh via NongestaltSkeletalMesh)
+        let cm_mesh = add_child(&mut p, cls_skel, root, "Synth_Siren_ComMesh", empty.clone());
+        let cm_mat_obj = add_child(&mut p, cls_mic, root, "MIC_SynthSirenCom", empty.clone());
+        let t_cm_pref = [p.str_tag("PartName", "Swift")];
+        let p_cm_pref = tagged_payload(&mut p, &t_cm_pref);
+        let cm_prefix = add_child(&mut p, cls_name, root, "Prefix_Swift", p_cm_pref);
+        let t_cm_title = [p.str_tag("PartName", "Adept")];
+        let p_cm_title = tagged_payload(&mut p, &t_cm_title);
+        let cm_title = add_child(&mut p, cls_name, root, "Title_Adept", p_cm_title);
+        let mut cm_ext = Vec::new();
+        cm_ext.extend_from_slice(&make_ext_effect(&mut p, attr_cooldown, "MT_Scale", 0.22));
+        cm_ext.extend_from_slice(&make_ext_effect(&mut p, attr_wreck, "MT_PostAdd", 2.0));
+        let cm_ext_arr = p.array_tag("ExternalAttributeEffects", 2, &cm_ext);
+        let cm_def_tags = [
+            p.str_tag("ItemName", "Class Mod"),
+            p.object_tag("RequiredPlayerClass", siren_id),
+            cm_ext_arr,
+        ];
+        let cm_def_payload = tagged_payload(&mut p, &cm_def_tags);
+        let cm_def = add_child(&mut p, cls_cmdef, root, "Def_SynthClassMod_Siren", cm_def_payload);
+        let cm_prefix_arr = p.array_tag("PrefixList", 1, &cm_prefix.to_le_bytes());
+        let cm_title_arr = p.array_tag("TitleList", 1, &cm_title.to_le_bytes());
+        let cm_part_tags = [
+            p.bool_tag("bIsGestaltMode", false),
+            p.object_tag("NongestaltSkeletalMesh", cm_mesh),
+            p.object_tag("Material", cm_mat_obj),
+            make_init(&mut p, "Rarity", 3.0),
+            cm_prefix_arr,
+            cm_title_arr,
+        ];
+        let cm_part_payload = tagged_payload(&mut p, &cm_part_tags);
+        let cm_part = add_child(&mut p, cls_cmpart, root, "Part_SynthClassMod_Body", cm_part_payload);
+        let cm_coll_tags = [make_part_data(&mut p, "AlphaPartData", cm_part)];
+        let cm_coll_payload = tagged_payload(&mut p, &cm_coll_tags);
+        let cm_coll = add_child(&mut p, cls_icoll, root, "Coll_SynthClassMod", cm_coll_payload);
+        let cm_defs_arr = p.array_tag("ClassModDefinitions", 1, &cm_def.to_le_bytes());
+        let cm_mfgs = make_mfgs_tag(&mut p, mfg);
+        let cm_bal_tags = [cm_defs_arr, p.object_tag("PartListCollection", cm_coll), cm_mfgs];
+        let cm_bal_payload = tagged_payload(&mut p, &cm_bal_tags);
+        let _cm_bal = add_child(&mut p, cls_cmbal, root, "Bal_SynthClassMod_Siren", cm_bal_payload);
+
+        // 4) Synthetic Relic (ArtifactDefinition, material omitted -> verified fallback material)
+        let art_gestalt = add_child(&mut p, cls_gestalt, root, "GestaltDef_SynthRelic", empty.clone());
+        let t_art_title = [p.str_tag("PartName", "Focus")];
+        let p_art_title = tagged_payload(&mut p, &t_art_title);
+        let art_title = add_child(&mut p, cls_name, root, "Title_Focus", p_art_title);
+        let art_fx = make_slot_effect(&mut p, "Effect1", attr_cooldown, "MT_Scale", 0.15, 0.02, true);
+        let art_fx_arr = p.array_tag("AttributeSlotEffects", 1, &art_fx);
+        let art_def_tags = [
+            p.object_tag("GestaltMesh", art_gestalt),
+            p.str_tag("ItemName", "Relic"),
+            art_fx_arr,
+        ];
+        let art_def_payload = tagged_payload(&mut p, &art_def_tags);
+        let art_def = add_child(&mut p, cls_artdef, root, "Def_SynthRelic", art_def_payload);
+        let art_upg = make_slot_upgrade(&mut p, "Effect1", 2, true);
+        let art_upg_arr = p.array_tag("AttributeSlotUpgrades", 1, &art_upg);
+        let art_addl_name = p.fname("Synth_Relic_Ring", 0);
+        let art_addl_arr = p.array_tag("AdditionalGestaltModeSkeletalMeshNames", 1, &art_addl_name);
+        let art_title_arr = p.array_tag("TitleList", 1, &art_title.to_le_bytes());
+        let art_part_tags = [
+            p.name_tag("GestaltModeSkeletalMeshName", "Synth_Relic_Core"),
+            art_addl_arr,
+            art_upg_arr,
+            art_title_arr,
+            make_init(&mut p, "Rarity", 2.0),
+        ];
+        let art_part_payload = tagged_payload(&mut p, &art_part_tags);
+        let art_part = add_child(&mut p, cls_artpart, root, "Part_SynthRelic_Body", art_part_payload);
+        let art_coll_tags = [make_part_data(&mut p, "AlphaPartData", art_part)];
+        let art_coll_payload = tagged_payload(&mut p, &art_coll_tags);
+        let art_coll = add_child(&mut p, cls_icoll, root, "Coll_SynthRelic", art_coll_payload);
+        let art_bal_tags = [
+            p.object_tag("InventoryDefinition", art_def),
+            p.object_tag("PartListCollection", art_coll),
+        ];
+        let art_bal_payload = tagged_payload(&mut p, &art_bal_tags);
+        let _art_bal = add_child(&mut p, cls_ibal, root, "Bal_SynthRelic", art_bal_payload);
+
+        std::fs::write(cooked_dir.join("Startup.upk"), p.build()).unwrap();
+
+        // Extra DLC package + corrupt bad-magic file (must be skipped cleanly).
+        let mut dp = PackageBuilder::new_empty();
+        let d_core = dp.add_import("Core", "Package", 0, "Core");
+        let d_willow = dp.add_import("Core", "Package", 0, "WillowGame");
+        let d_cls_pkg = dp.add_import("Core", "Class", d_core, "Package");
+        let d_cls_ibal = dp.add_import("Core", "Class", d_willow, "InventoryBalanceDefinition");
+        let d_cls_shdef = dp.add_import("Core", "Class", d_willow, "ShieldDefinition");
+        let d_empty = tagged_payload(&mut dp, &[]);
+        let d_root = dp.add_export(d_cls_pkg, "SynDlcGear", d_empty.clone());
+        let d_sh_def = add_child(&mut dp, d_cls_shdef, d_root, "Def_DlcShield", d_empty);
+        let d_bal_tags = [dp.object_tag("InventoryDefinition", d_sh_def)];
+        let d_bal_payload = tagged_payload(&mut dp, &d_bal_tags);
+        let _d_sh_bal = add_child(&mut dp, d_cls_ibal, d_root, "Bal_DlcShield", d_bal_payload);
+        std::fs::write(dlc_dir.join("SynthDlc_Gear.upk"), dp.build()).unwrap();
+        std::fs::write(dlc_dir.join("BadMagic_Meta.upk"), b"NOT_A_UPK_FILE").unwrap();
+
+        // 1. Discovery scope check (`BaseStartupOnly` = 4, `BaseAndDlc` = 5).
+        let base_cat = list_gear_balances(&root_dir, GearRegistryScope::BaseStartupOnly).unwrap();
+        assert_eq!(base_cat.len(), 4);
+        assert!(base_cat.iter().any(|e| e.kind == GearSlotKind::Shield));
+        assert!(base_cat.iter().any(|e| e.kind == GearSlotKind::GrenadeMod));
+        assert!(base_cat.iter().any(|e| e.kind == GearSlotKind::ClassMod));
+        assert!(base_cat.iter().any(|e| e.kind == GearSlotKind::Relic));
+
+        let dlc_cat = list_gear_balances(&root_dir, GearRegistryScope::BaseAndDlc).unwrap();
+        assert_eq!(dlc_cat.len(), 5, "DLC shield must appear in BaseAndDlc and bad magic skipped");
+
+        // 2. Deterministic rolling + stats + visual extraction for all 4 categories.
+        let shield_a = roll_gear_balance(&root_dir, GearRegistryScope::BaseStartupOnly, "Bal_SynthShield", 8, 42).unwrap();
+        let shield_b = roll_gear_balance(&root_dir, GearRegistryScope::BaseStartupOnly, "Bal_SynthShield", 8, 42).unwrap();
+        assert_eq!(shield_a, shield_b);
+        assert_eq!(shield_a.slot, GearSlotKind::Shield);
+        assert_eq!(shield_a.title, "Sturdy Bulwark");
+        assert_eq!(shield_a.manufacturer, "SynthWorks");
+        assert_eq!(shield_a.rarity_name, "Rare");
+        assert_eq!(shield_a.level, 8);
+        assert!(shield_a.monetary_value > 0);
+        assert_eq!(shield_a.stats[0].display, "250");
+        assert_eq!(shield_a.stats[1].display, "45");
+        assert_eq!(shield_a.stats[2].display, "2.6");
+        assert_eq!(
+            shield_a.visual.gestalt_def_path.as_deref(),
+            Some("SynGear.GestaltDef_SynthShield")
+        );
+        assert_eq!(
+            shield_a.visual.gestalt_fragments,
+            vec!["Synth_Shield_Body", "Synth_Shield_Cap"]
+        );
+        assert_eq!(
+            shield_a.visual.material_path.as_deref(),
+            Some("SynGear.MIC_SynthShield_Gestalt")
+        );
+
+        let grenade = roll_gear_balance(&root_dir, GearRegistryScope::BaseStartupOnly, "Bal_SynthGrenade", 8, 42).unwrap();
+        assert_eq!(grenade.slot, GearSlotKind::GrenadeMod);
+        assert_eq!(grenade.title, "Spark Orb");
+        assert_eq!(grenade.element.as_deref(), Some("shock"));
+        assert_eq!(grenade.stats[1].display, "440");
+        assert_eq!(grenade.stats[2].display, "1.2");
+        assert_eq!(
+            grenade.visual.gestalt_def_path.as_deref(),
+            Some("SynGear.GestaltDef_SynthGrenade")
+        );
+        assert_eq!(grenade.visual.gestalt_fragments, vec!["Synth_Grenade_Core"]);
+        assert_eq!(grenade.visual.material_path.as_deref(), Some("SynGear.MIC_SynthGrenade"));
+
+        let class_mod =
+            roll_gear_balance(&root_dir, GearRegistryScope::BaseStartupOnly, "Bal_SynthClassMod_Siren", 8, 42).unwrap();
+        assert_eq!(class_mod.slot, GearSlotKind::ClassMod);
+        assert_eq!(class_mod.title, "Swift Adept Class Mod");
+        assert!(class_mod.visual.is_skeletal() && !class_mod.visual.is_gestalt());
+        assert_eq!(
+            class_mod.visual.skeletal_mesh_path.as_deref(),
+            Some("SynGear.Synth_Siren_ComMesh")
+        );
+        assert_eq!(
+            class_mod.visual.material_path.as_deref(),
+            Some("SynGear.MIC_SynthSirenCom")
+        );
+        assert!(
+            class_mod.stats.iter().any(|s| s.display == "+22%"),
+            "ClassMod must decode passive cooldown bonus: {:?}",
+            class_mod.stats
+        );
+        assert!(
+            class_mod
+                .stats
+                .iter()
+                .any(|s| s.label.contains("Wreck") && s.display == "+2"),
+            "ClassMod must decode Siren skill bonus: {:?}",
+            class_mod.stats
+        );
+
+        let relic = roll_gear_balance(&root_dir, GearRegistryScope::BaseStartupOnly, "Bal_SynthRelic", 8, 42).unwrap();
+        assert_eq!(relic.slot, GearSlotKind::Relic);
+        assert_eq!(relic.title, "Focus Relic");
+        assert_eq!(relic.manufacturer, "Eridian");
+        assert!(
+            relic.stats.iter().any(|s| s.display == "+19%"),
+            "Relic Effect1 at grade 1+2=3 must give 0.15 + 2*0.02 = +19%: {:?}",
+            relic.stats
+        );
+        assert_eq!(
+            relic.visual.gestalt_fragments,
+            vec!["Synth_Relic_Core", "Synth_Relic_Ring"]
+        );
+        assert_eq!(
+            relic.visual.material_path.as_deref(),
+            Some(ARTIFACT_FALLBACK_MATERIAL)
+        );
+
+        // 3. Starter loadout rolls all 4 equipped + 2 backup with 0 fallback notes on synthetic packages,
+        //    and falls back gracefully when packages are absent.
+        let (starter, notes) = roll_starter_gear_loadout(&root_dir, DEFAULT_GEAR_SEED, 8);
+        assert!(notes.is_empty(), "expected 0 fallback notes on complete synthetic dir: {notes:?}");
+        assert_eq!(starter.equipped_slot(GearSlotKind::Shield).title, "Sturdy Bulwark");
+        assert_eq!(starter.equipped_slot(GearSlotKind::GrenadeMod).title, "Spark Orb");
+        assert_eq!(
+            starter.equipped_slot(GearSlotKind::ClassMod).title,
+            "Swift Adept Class Mod"
+        );
+        assert_eq!(starter.equipped_slot(GearSlotKind::Relic).title, "Focus Relic");
+        assert_eq!(starter.backpack.len(), 2);
+
+        let missing_dir = root_dir.join("does_not_exist");
+        let (fb, fb_notes) = roll_starter_gear_loadout(&missing_dir, DEFAULT_GEAR_SEED, 8);
+        assert!(!fb_notes.is_empty());
+        assert_eq!(fb.equipped.len(), 4);
+        assert_eq!(fb.backpack.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 packages"]
+    fn real_install_rolls_and_assembles_nonweapon_gear_census() {
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let install = crate::find_install(&root).expect("find BL2 install");
+
+        // 1. Catalog counts: Startup.upk fast path and full BaseAndDlc scan.
+        let startup_catalog = list_gear_balances(&install.cooked, GearRegistryScope::BaseStartupOnly)
+            .expect("list_gear_balances(BaseStartupOnly)");
+        let mut startup_by_kind: DetMap<GearSlotKind, usize> = DetMap::new();
+        for entry in &startup_catalog {
+            *startup_by_kind.entry(entry.kind).or_insert(0) += 1;
+        }
+        eprintln!(
+            "  [GEAR CENSUS Startup.upk] total={} shields={} grenades={} classmods={} relics={}",
+            startup_catalog.len(),
+            startup_by_kind.get(&GearSlotKind::Shield).copied().unwrap_or(0),
+            startup_by_kind.get(&GearSlotKind::GrenadeMod).copied().unwrap_or(0),
+            startup_by_kind.get(&GearSlotKind::ClassMod).copied().unwrap_or(0),
+            startup_by_kind.get(&GearSlotKind::Relic).copied().unwrap_or(0),
+        );
+        for kind in GearSlotKind::ALL {
+            assert!(
+                startup_by_kind.get(&kind).copied().unwrap_or(0) > 0,
+                "Startup.upk must contain at least one {kind:?} balance"
+            );
+        }
+
+        let dlc_catalog = list_gear_balances(&install.root, GearRegistryScope::BaseAndDlc)
+            .expect("list_gear_balances(BaseAndDlc)");
+        let mut dlc_by_kind: DetMap<GearSlotKind, usize> = DetMap::new();
+        for entry in &dlc_catalog {
+            *dlc_by_kind.entry(entry.kind).or_insert(0) += 1;
+        }
+        eprintln!(
+            "  [GEAR CENSUS BaseAndDlc] total={} shields={} grenades={} classmods={} relics={}",
+            dlc_catalog.len(),
+            dlc_by_kind.get(&GearSlotKind::Shield).copied().unwrap_or(0),
+            dlc_by_kind.get(&GearSlotKind::GrenadeMod).copied().unwrap_or(0),
+            dlc_by_kind.get(&GearSlotKind::ClassMod).copied().unwrap_or(0),
+            dlc_by_kind.get(&GearSlotKind::Relic).copied().unwrap_or(0),
+        );
+        assert!(
+            dlc_catalog.len() >= startup_catalog.len(),
+            "BaseAndDlc catalog must be >= BaseStartupOnly catalog"
+        );
+
+        // 2. Roll starter gear loadout from Startup.upk and verify every equipped + backpack item
+        //    carries non-zero stats, valid metadata, and assembles cleanly into a 3D AssembledWeaponVisual.
+        let (starter, notes) = roll_starter_gear_loadout(&install.cooked, DEFAULT_GEAR_SEED, DEFAULT_GEAR_LEVEL);
+        eprintln!("  [STARTER GEAR NOTES] count={}", notes.len());
+        assert!(notes.is_empty(), "starter gear roll should have 0 fallback notes on full install: {notes:?}");
+        assert_eq!(starter.equipped.len(), 4);
+        assert_eq!(starter.backpack.len(), 2);
+
+        // 3. Also roll explicit balances per category via roll_gear_balance and verify deterministic repeatability.
+        let mut rolled_items: Vec<GearCardData> = starter.equipped.to_vec();
+        rolled_items.extend(starter.backpack.iter().cloned());
+        for kind in GearSlotKind::ALL {
+            let query_entry = startup_catalog
+                .iter()
+                .find(|e| {
+                    e.kind == kind
+                        && !e.balance_path.to_ascii_lowercase().contains("enemy")
+                        && (kind != GearSlotKind::ClassMod
+                            || e.balance_path.to_ascii_lowercase().contains("siren"))
+                })
+                .expect("category sample entry");
+            let a = roll_gear_balance(
+                &install.cooked,
+                GearRegistryScope::BaseStartupOnly,
+                &query_entry.balance_path,
+                15,
+                0xBEEF_1234,
+            )
+            .expect("roll_gear_balance first");
+            let b = roll_gear_balance(
+                &install.cooked,
+                GearRegistryScope::BaseStartupOnly,
+                &query_entry.balance_path,
+                15,
+                0xBEEF_1234,
+            )
+            .expect("roll_gear_balance deterministic repeat");
+            assert_eq!(a, b, "roll_gear_balance must be deterministic for same seed");
+            rolled_items.push(a);
+        }
+
+        let mut defs = DefStore::open(
+            install.cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("DefStore::open");
+        let mut space = ObjectSpace::new();
+        let scene = Scene::empty("GearCensusTest", SceneAssets::new(install.cooked.clone()));
+        let mut library = MaterialLibrary::default();
+        let mut base_cache = DetMap::new();
+
+        let mut assembled_ok = 0usize;
+        let mut fallback_stat_count = 0usize;
+        for item in &rolled_items {
+            assert!(!item.title.trim().is_empty(), "rolled {:?} title empty", item.slot);
+            assert!(item.level >= 1 && item.level <= 80, "rolled {:?} level out of range", item.slot);
+            assert!(item.monetary_value > 0, "rolled {:?} monetary_value <= 0", item.slot);
+            assert!(!item.stats.is_empty(), "rolled {:?} has no stats", item.slot);
+            assert!(
+                item.stats.iter().any(|s| s.value.is_finite() && s.value.abs() > 0.0),
+                "rolled {:?} must have at least one non-zero stat",
+                item.slot
+            );
+            if item
+                .stats
+                .iter()
+                .any(|s| s.key == "classmodbonus" || s.key == "relicbonus")
+            {
+                fallback_stat_count += 1;
+            }
+            assert!(item.visual.has_3d_asset(), "rolled {:?} must carry a 3D visual spec", item.slot);
+
+            let visual = assemble_gear_visual_with_cache(
+                &install.cooked,
+                &mut defs,
+                &mut space,
+                &scene,
+                &mut library,
+                &item.visual,
+                item.rarity_color,
+                Some(256),
+                None,
+                &mut base_cache,
+            )
+            .unwrap_or_else(|e| panic!("assemble rolled {:?} visual failed: {e}", item.slot));
+            assert!(visual.assembled.vertex_count > 20, "rolled {:?} mesh too few verts", item.slot);
+            assert!(visual.assembled.triangle_count > 20, "rolled {:?} mesh too few tris", item.slot);
+            assembled_ok += 1;
+        }
+        eprintln!(
+            "  [GEAR CENSUS ASSEMBLED] ok={assembled_ok}/{} fallback_stat_items={fallback_stat_count} (counts only; no game payloads logged)",
+            rolled_items.len()
+        );
+        assert_eq!(assembled_ok, rolled_items.len());
     }
 }
