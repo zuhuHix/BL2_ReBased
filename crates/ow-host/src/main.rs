@@ -1224,8 +1224,9 @@ fn play(
                 && loadout
                     .slots
                     .iter()
+                    .enumerate()
                     .zip(base_reports.iter())
-                    .any(|(slot, rep)| slot_needs_dlc_fallback(slot, rep));
+                    .any(|((idx, slot), rep)| slot_needs_dlc_fallback(slot, base_visuals.slot(idx), rep));
             if needs_dlc_fallback {
                 match DlcWeaponContext::open(&install.cooked) {
                     Ok(mut ctx) => {
@@ -1462,6 +1463,20 @@ fn play(
         let wb_dlc_failed = Rc::clone(&dlc_weapon_failed);
         let mut base_cache = ow_core::DetMap::new();
         drawer = drawer.with_weapon_builder(Box::new(move |slot_idx, slot| {
+            // If `DlcWeaponContext` is already open (e.g. from `--roll-gun` or a prior DLC weapon),
+            // assemble against it directly so multi-section DLC weapons never pay a redundant base decode.
+            if wb_dlc_ctx.borrow().is_some()
+                && let Some(visual) = try_assemble_dlc_weapon_slot(
+                    &wb_cooked,
+                    &wb_dlc_ctx,
+                    &wb_dlc_failed,
+                    slot_idx,
+                    slot,
+                    None,
+                )
+            {
+                return Ok(visual);
+            }
             let base_res = ow_host::viewmodel::assemble_weapon_slot_visual(
                 slot_idx,
                 slot,
@@ -1472,7 +1487,7 @@ fn play(
                 &mut base_cache,
             );
             let needs_dlc = match &base_res {
-                Ok((_, rep)) => slot_needs_dlc_fallback(slot, rep),
+                Ok((visual, rep)) => slot_needs_dlc_fallback(slot, Some(visual), rep),
                 Err(_) => true,
             };
             if needs_dlc
@@ -1502,6 +1517,18 @@ fn play(
         let mut base_cache = ow_core::DetMap::new();
         drawer = drawer.with_thumb_weapon_builder(Box::new(move |slot_idx, slot| {
             let max_mip = Some(ow_host::inventory_thumbs::WEAPON_THUMB_MAX_MIP_DIM);
+            if tb_dlc_ctx.borrow().is_some()
+                && let Some(visual) = try_assemble_dlc_weapon_slot(
+                    &tb_cooked,
+                    &tb_dlc_ctx,
+                    &tb_dlc_failed,
+                    slot_idx,
+                    slot,
+                    max_mip,
+                )
+            {
+                return Ok(visual);
+            }
             let mut lib = tb_lib.borrow_mut();
             let prev_cap = lib.set_max_decode_mip_dim(max_mip);
             let base_res = ow_host::viewmodel::assemble_weapon_slot_visual(
@@ -1516,7 +1543,7 @@ fn play(
             lib.set_max_decode_mip_dim(prev_cap);
             drop(lib);
             let needs_dlc = match &base_res {
-                Ok((_, rep)) => slot_needs_dlc_fallback(slot, rep),
+                Ok((visual, rep)) => slot_needs_dlc_fallback(slot, Some(visual), rep),
                 Err(_) => true,
             };
             if needs_dlc
@@ -1849,13 +1876,19 @@ impl DlcWeaponContext {
     }
 }
 
-/// True when a weapon slot assembled on `install.cooked` is missing its mesh or rolled skin textures and should
-/// retry through [`DlcWeaponContext`] (lane A1).
+/// True when a weapon slot assembled on `install.cooked` is missing its mesh or primary skin
+/// diffuse texture (section 0) and should retry through [`DlcWeaponContext`] (lane A1).
 fn slot_needs_dlc_fallback(
     slot: &ow_host::loadout::LoadoutSlot,
+    visual: Option<&ow_host::viewmodel::WeaponVisualSlot>,
     rep: &ow_host::viewmodel::WeaponVisualReport,
 ) -> bool {
-    (rep.vertices > 0 && rep.diffuse_textures == 0 && slot.skin_material_path.is_some())
+    let body_missing_diffuse = visual
+        .and_then(|v| v.materials.first())
+        .is_some_and(|m| m.base.diffuse.is_none() && m.gpu_diffuse.is_none());
+    (rep.vertices > 0
+        && slot.skin_material_path.is_some()
+        && (rep.diffuse_textures == 0 || body_missing_diffuse))
         || (rep.vertices == 0 && (slot.gestalt_def_path.is_some() || !slot.nongestalt_meshes.is_empty()))
 }
 

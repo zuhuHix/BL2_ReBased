@@ -1313,34 +1313,80 @@ fn non_finite_gameplay_request_is_refused_write_free_and_threaded_link_runs_scri
     assert_eq!(reply.world_frame.ticks, 0, "non-finite input must be refused write-free");
     assert!(!reply.diagnostics.is_empty());
 
-    // Non-finite host_projectile_hits damage must also be refused write-free.
-    let bad_proj_req = GameplayStepRequest {
-        step: 1,
-        dt: DEFAULT_STEP_SECONDS,
-        mover_location: [0.0, 0.0, 82.0],
-        mover_rotation: rot_zero(),
-        mover_velocity: ZERO,
-        eye: [0.0, 0.0, 152.0],
-        fire_held: false,
-        reload_pressed: false,
-        interact_pressed: false,
-        phaselock_pressed: false,
-        fly_active: false,
-        swap_gun: None,
-        collision_toggles: Vec::new(),
-        host_projectile_hits: vec![HostProjectileDamage {
-            target_path: "Bandit_0".to_string(),
-            damage: f64::NAN,
-            is_crit: false,
-            element: crate::weapon_firing_data::DamageElement::Fire,
-        }],
-    };
-    let bad_proj_reply = gw.step_gameplay(&bad_proj_req);
-    assert_eq!(
-        bad_proj_reply.world_frame.ticks, 0,
-        "non-finite host_projectile_hits must be refused write-free"
-    );
-    assert!(!bad_proj_reply.diagnostics.is_empty());
+    // Non-finite, negative, f32-overflowing, or empty-path host_projectile_hits must all be refused write-free.
+    for (label, bad_hit) in [
+        (
+            "NaN damage",
+            HostProjectileDamage {
+                target_path: "Bandit_0".to_string(),
+                damage: f64::NAN,
+                is_crit: false,
+                element: crate::weapon_firing_data::DamageElement::Fire,
+            },
+        ),
+        (
+            "infinite damage",
+            HostProjectileDamage {
+                target_path: "Bandit_0".to_string(),
+                damage: f64::INFINITY,
+                is_crit: false,
+                element: crate::weapon_firing_data::DamageElement::Normal,
+            },
+        ),
+        (
+            "negative damage",
+            HostProjectileDamage {
+                target_path: "Bandit_0".to_string(),
+                damage: -5.0,
+                is_crit: false,
+                element: crate::weapon_firing_data::DamageElement::Shock,
+            },
+        ),
+        (
+            "f32-overflowing damage",
+            HostProjectileDamage {
+                target_path: "Bandit_0".to_string(),
+                damage: 1.0e300,
+                is_crit: false,
+                element: crate::weapon_firing_data::DamageElement::Explosive,
+            },
+        ),
+        (
+            "empty target_path",
+            HostProjectileDamage {
+                target_path: "   ".to_string(),
+                damage: 25.0,
+                is_crit: false,
+                element: crate::weapon_firing_data::DamageElement::Normal,
+            },
+        ),
+    ] {
+        let bad_proj_req = GameplayStepRequest {
+            step: 1,
+            dt: DEFAULT_STEP_SECONDS,
+            mover_location: [0.0, 0.0, 82.0],
+            mover_rotation: rot_zero(),
+            mover_velocity: ZERO,
+            eye: [0.0, 0.0, 152.0],
+            fire_held: false,
+            reload_pressed: false,
+            interact_pressed: false,
+            phaselock_pressed: false,
+            fly_active: false,
+            swap_gun: None,
+            collision_toggles: Vec::new(),
+            host_projectile_hits: vec![bad_hit],
+        };
+        let bad_proj_reply = gw.step_gameplay(&bad_proj_req);
+        assert_eq!(
+            bad_proj_reply.world_frame.ticks, 0,
+            "{label} in host_projectile_hits must be refused write-free"
+        );
+        assert!(
+            !bad_proj_reply.diagnostics.is_empty(),
+            "{label} in host_projectile_hits must emit preflight diagnostic"
+        );
+    }
 
     // Threaded GameplayWorldLink round-trips an extended PlayScript cleanly across the Send boundary.
     let (link, _summary): (GameplayWorldLink, LoadSummary) = GameplayWorldLink::spawn(Box::new(move || {
@@ -2723,9 +2769,12 @@ fn install_synthetic_vm_combat_pipeline(
         t.p.build()
     };
 
+    static NEXT_COMBAT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT_COMBAT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "ow_host_sync_combat_{}",
-        std::process::id()
+        "ow_host_sync_combat_{}_{}",
+        std::process::id(),
+        seq
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -3042,4 +3091,115 @@ fn a3_host_projectile_hits_kill_vm_enemy_trigger_second_wind_and_never_revive() 
     );
     assert_eq!(*vm_kills.borrow(), 1, "dead VM enemy must never be killed again on later ticks");
     let _ = enemy_hp_pool;
+}
+
+#[test]
+fn a3_direct_gameplay_step_handles_case_insensitive_missing_and_already_dead_targets() {
+    use crate::weapon_firing_data::DamageElement;
+
+    let (mut world, ids) = build_synthetic_world(ParityMode::Off);
+    let _wi = alloc_world_info(&mut world, &ids);
+    let ctrl = alloc_actor(&mut world, ids.controller_cls, "WillowPC_0", [0.0; 3], rot_zero(), &ids);
+    let maya = alloc_actor(&mut world, ids.player_pawn_cls, "MayaPawn_0", [0.0, 0.0, 82.0], rot_zero(), &ids);
+    let bandit = alloc_actor(&mut world, ids.enemy_pawn_cls, "Bandit_0", [200.0, 0.0, 82.0], rot_zero(), &ids);
+    let mgr = alloc_actor(&mut world, ids.pool_mgr_cls, "PoolMgr_0", [0.0; 3], rot_zero(), &ids);
+
+    write_prop(&mut world, ctrl, "ResourcePoolManager", Value::Object(Some(mgr)));
+    write_prop(&mut world, ctrl, "Pawn", Value::Object(Some(maya)));
+    write_prop(&mut world, maya, "Controller", Value::Object(Some(ctrl)));
+    let _maya_hp = attach_pool(&mut world, mgr, 0, 1, maya, "HealthPool", ids.health_pool_cls, 100.0, 100.0, &ids);
+    let _enemy_hp = attach_pool(&mut world, mgr, 1, 2, bandit, "HealthPool", ids.health_pool_cls, 50.0, 50.0, &ids);
+
+    let vm_kills = Rc::new(RefCell::new(0u32));
+    let _tmp_dir = install_synthetic_vm_combat_pipeline(&mut world, Rc::clone(&vm_kills), Some(maya));
+
+    let ws = WeaponStats::new(10.0, 0.2, Some(1.0), Some(3000.0));
+    let mut gw = GameplayWorld::new(
+        world,
+        flat_arena(),
+        empty_nav(),
+        Gun::new(Ok(ws)),
+        true,
+    )
+    .unwrap()
+    .with_player_handles(Some(ctrl), Some(maya));
+
+    let make_req = |step: u64, hits: Vec<HostProjectileDamage>| GameplayStepRequest {
+        step,
+        dt: DEFAULT_STEP_SECONDS,
+        mover_location: [0.0, 0.0, 82.0],
+        mover_rotation: rot_zero(),
+        mover_velocity: ZERO,
+        eye: [0.0, 0.0, 152.0],
+        fire_held: false,
+        reload_pressed: false,
+        interact_pressed: false,
+        phaselock_pressed: false,
+        fly_active: false,
+        swap_gun: None,
+        collision_toggles: Vec::new(),
+        host_projectile_hits: hits,
+    };
+
+    // 1. Missing target path is cleanly ignored with 0 kills and 0 projectile/preflight stops.
+    let rep1 = gw.step_gameplay(&make_req(
+        1,
+        vec![HostProjectileDamage {
+            target_path: "MissingPawn_99".to_string(),
+            damage: 40.0,
+            is_crit: false,
+            element: DamageElement::Normal,
+        }],
+    ));
+    assert!(
+        !rep1
+            .diagnostics
+            .iter()
+            .any(|s| s.subsystem == "combat_projectile_hit" || s.subsystem == "preflight"),
+        "unexpected projectile/preflight diagnostics on missing target: {:?}",
+        rep1.diagnostics
+    );
+    assert_eq!(*vm_kills.borrow(), 0);
+
+    // 2. Case-insensitive target path (`"bandit_0"`) matches `"Bandit_0"` and kills it (50 HP -> 0 HP).
+    let rep2 = gw.step_gameplay(&make_req(
+        2,
+        vec![HostProjectileDamage {
+            target_path: "bandit_0".to_string(),
+            damage: 80.0,
+            is_crit: false,
+            element: DamageElement::Fire,
+        }],
+    ));
+    assert!(
+        !rep2
+            .diagnostics
+            .iter()
+            .any(|s| s.subsystem == "combat_projectile_hit" || s.subsystem == "preflight"),
+        "unexpected projectile/preflight diagnostics on live target: {:?}",
+        rep2.diagnostics
+    );
+    assert_eq!(*vm_kills.borrow(), 1);
+    assert_eq!(rep2.combat_kills, 1);
+
+    // 3. Direct hit against the already-dead VM pawn is ignored cleanly with 0 extra kills.
+    let rep3 = gw.step_gameplay(&make_req(
+        3,
+        vec![HostProjectileDamage {
+            target_path: "Bandit_0".to_string(),
+            damage: 80.0,
+            is_crit: true,
+            element: DamageElement::Explosive,
+        }],
+    ));
+    assert!(
+        !rep3
+            .diagnostics
+            .iter()
+            .any(|s| s.subsystem == "combat_projectile_hit" || s.subsystem == "preflight"),
+        "unexpected projectile/preflight diagnostics on already-dead target: {:?}",
+        rep3.diagnostics
+    );
+    assert_eq!(*vm_kills.borrow(), 1);
+    assert_eq!(rep3.combat_kills, 0);
 }

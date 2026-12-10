@@ -597,15 +597,20 @@ impl GameplayWorld {
             {
                 continue;
             }
-            let Ok((path, _)) = object_path_and_archetype(vm, o) else {
+            let Ok(Ok(actor)) = pawn_actor_of(vm, o) else {
                 continue;
             };
-            if path != target_path {
+            if !actor.path.eq_ignore_ascii_case(target_path) {
                 continue;
             }
-            let loc = read_scalar_prop(&vm.space, o, "Location")
-                .and_then(|(_, v)| vector_of(&vm.space, &v))
-                .map_or([0.0; 3], |l| [f64::from(l[0]), f64::from(l[1]), f64::from(l[2])]);
+            if !is_hostile_pawn_to_player(vm, exclude, o, &actor) {
+                continue;
+            }
+            let loc = [
+                f64::from(actor.location[0]),
+                f64::from(actor.location[1]),
+                f64::from(actor.location[2]),
+            ];
             return Some((o, loc));
         }
         None
@@ -849,10 +854,12 @@ impl GameplayWorld {
             || !req.mover_location.iter().all(|&c| (c as f32).is_finite())
             || !req.mover_velocity.iter().all(|&c| (c as f32).is_finite())
             || !req.eye.iter().all(|&c| (c as f32).is_finite())
-            || req
-                .host_projectile_hits
-                .iter()
-                .any(|h| !h.damage.is_finite() || h.damage < 0.0)
+            || req.host_projectile_hits.iter().any(|h| {
+                h.target_path.trim().is_empty()
+                    || !h.damage.is_finite()
+                    || h.damage < 0.0
+                    || !(h.damage as f32).is_finite()
+            })
         {
             diagnostics.push(GameplayStop {
                 step: req.step,

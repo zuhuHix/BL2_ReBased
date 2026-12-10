@@ -2943,9 +2943,7 @@ impl PlayWorld {
                 });
                 let hp_after = (hp_before - final_dmg).max(0.0);
                 let predicted_killed = hp_before > 0.0 && hp_after <= 0.0;
-                if !predicted_killed
-                    && let Some(spec) = hit.status
-                {
+                if let Some(spec) = hit.status {
                     self.status_tracker
                         .roll_and_apply(target, spec, 1.0, 1.0, source_weapon_id, &mut self.loadout_rng);
                 }
@@ -3031,9 +3029,7 @@ impl PlayWorld {
                 });
                 let hp_after = (hp_before - final_dmg).max(0.0);
                 let predicted_killed = hp_before > 0.0 && hp_after <= 0.0;
-                if !predicted_killed
-                    && let Some(spec) = hit.status
-                {
+                if let Some(spec) = hit.status {
                     self.status_tracker.roll_and_apply(
                         hit.target,
                         spec,
