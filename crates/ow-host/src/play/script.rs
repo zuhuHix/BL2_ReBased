@@ -19,6 +19,7 @@
 
 use std::borrow::Cow;
 
+use crate::inventory_movie::StatusMenuTab;
 use crate::movement::walk::Segment;
 use crate::play::step_seconds;
 
@@ -52,6 +53,16 @@ pub struct SegmentActions {
     pub inv_orbit_pitch_deg: i32,
     /// Non-destructive unequip (`[U]`/`[Del]`) on first tick (lane P5).
     pub inv_unequip: bool,
+    /// Open StatusMenu (if closed) and switch to an explicit tab on first tick (lane A6; UNVERIFIED).
+    pub status_tab: Option<StatusMenuTab>,
+    /// Allocate 1 skill point on the selected skill (or unlock Phaselock) on first tick (lane A6; UNVERIFIED).
+    pub skill_spend: bool,
+    /// Refund all invested skill points on first tick (lane A6; UNVERIFIED).
+    pub skill_respec: bool,
+    /// Select an explicit Maya skill tree (`0` = Motion, `1` = Harmony, `2` = Cataclysm) on first tick (lane A6; UNVERIFIED).
+    pub skill_tree: Option<u8>,
+    /// Move Maya skill tree cursor by `delta` (`-1` up, `+1` down) on first tick (lane A6; UNVERIFIED).
+    pub skill_cursor: i32,
 }
 
 impl SegmentActions {
@@ -71,6 +82,11 @@ impl SegmentActions {
             inv_orbit_yaw_deg: 0,
             inv_orbit_pitch_deg: 0,
             inv_unequip: false,
+            status_tab: None,
+            skill_spend: false,
+            skill_respec: false,
+            skill_tree: None,
+            skill_cursor: 0,
         }
     }
 
@@ -89,6 +105,11 @@ impl SegmentActions {
             || self.inv_orbit_yaw_deg != 0
             || self.inv_orbit_pitch_deg != 0
             || self.inv_unequip
+            || self.status_tab.is_some()
+            || self.skill_spend
+            || self.skill_respec
+            || self.skill_tree.is_some()
+            || self.skill_cursor != 0
     }
 }
 
@@ -150,6 +171,8 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 | "inv_inspect"
                 | "inv_orbit"
                 | "inv_unequip"
+                | "skill_spend"
+                | "skill_respec"
         )
     {
         let mut jump = false;
@@ -178,9 +201,11 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 "inv_inspect" => extra.inv_inspect = true,
                 "inv_orbit" => extra.inv_orbit_yaw_deg = extra.inv_orbit_yaw_deg.saturating_add(30),
                 "inv_unequip" => extra.inv_unequip = true,
+                "skill_spend" => extra.skill_spend = true,
+                "skill_respec" => extra.skill_respec = true,
                 other => {
                     return Err(format!(
-                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, or wait)"
+                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, or wait)"
                     ));
                 }
             }
@@ -248,6 +273,120 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             seg,
             SegmentActions {
                 slot_select: Some(slot_num),
+                ..SegmentActions::none()
+            },
+        )));
+    }
+    if head == "status_tab" {
+        let rest: Vec<&str> = words.collect();
+        let Some(tab_word) = rest.first() else {
+            return Some(Err(bad(
+                "status_tab requires a tab name (mission, map, inventory, skills, badass)",
+            )));
+        };
+        let tab = match tab_word.to_ascii_lowercase().as_str() {
+            "mission" | "missionlog" | "mission_log" => StatusMenuTab::MissionLog,
+            "map" => StatusMenuTab::Map,
+            "inventory" | "inv" => StatusMenuTab::Inventory,
+            "skills" | "skill" => StatusMenuTab::Skills,
+            "badass" | "badassrank" | "badass_rank" | "challenges" => StatusMenuTab::BadassRank,
+            _ => {
+                return Some(Err(bad(
+                    "status_tab must be one of mission, map, inventory, skills, badass",
+                )));
+            }
+        };
+        let (seconds, name_words) = if let Some(sec_word) = rest.get(1)
+            && let Ok(secs) = sec_word.parse::<f64>()
+        {
+            if !(secs.is_finite() && secs >= 0.0) {
+                return Some(Err(bad("seconds must be finite and >= 0")));
+            }
+            (secs, &rest[2..])
+        } else {
+            (step_seconds(), &rest[1..])
+        };
+        let name = if name_words.is_empty() {
+            format!("status_tab {}", tab_word.to_ascii_lowercase())
+        } else {
+            name_words.join(" ")
+        };
+        let mut seg = Segment::new("", seconds, 0.0, 0.0, false, 0);
+        seg.name = Cow::Owned(name);
+        return Some(Ok((
+            seg,
+            SegmentActions {
+                status_tab: Some(tab),
+                ..SegmentActions::none()
+            },
+        )));
+    }
+    if head == "skill_tree" {
+        let rest: Vec<&str> = words.collect();
+        let Some(tree_word) = rest.first() else {
+            return Some(Err(bad("skill_tree requires a tree index 0..2")));
+        };
+        let Ok(tree_idx) = tree_word.parse::<u8>() else {
+            return Some(Err(bad("skill_tree index must be 0, 1, or 2")));
+        };
+        if tree_idx > 2 {
+            return Some(Err(bad("skill_tree index must be 0, 1, or 2")));
+        }
+        let (seconds, name_words) = if let Some(sec_word) = rest.get(1)
+            && let Ok(secs) = sec_word.parse::<f64>()
+        {
+            if !(secs.is_finite() && secs >= 0.0) {
+                return Some(Err(bad("seconds must be finite and >= 0")));
+            }
+            (secs, &rest[2..])
+        } else {
+            (step_seconds(), &rest[1..])
+        };
+        let name = if name_words.is_empty() {
+            format!("skill_tree {tree_idx}")
+        } else {
+            name_words.join(" ")
+        };
+        let mut seg = Segment::new("", seconds, 0.0, 0.0, false, 0);
+        seg.name = Cow::Owned(name);
+        return Some(Ok((
+            seg,
+            SegmentActions {
+                skill_tree: Some(tree_idx),
+                ..SegmentActions::none()
+            },
+        )));
+    }
+    if head == "skill_cursor" {
+        let rest: Vec<&str> = words.collect();
+        let Some(delta_word) = rest.first() else {
+            return Some(Err(bad("skill_cursor requires an integer delta")));
+        };
+        let Ok(delta) = delta_word.parse::<i32>() else {
+            return Some(Err(bad("skill_cursor delta must be a whole number")));
+        };
+        let delta = delta.clamp(-127, 127);
+        let (seconds, name_words) = if let Some(sec_word) = rest.get(1)
+            && let Ok(secs) = sec_word.parse::<f64>()
+        {
+            if !(secs.is_finite() && secs >= 0.0) {
+                return Some(Err(bad("seconds must be finite and >= 0")));
+            }
+            (secs, &rest[2..])
+        } else {
+            (step_seconds(), &rest[1..])
+        };
+        let name = if name_words.is_empty() {
+            format!("skill_cursor {delta}")
+        } else {
+            name_words.join(" ")
+        };
+        let mut seg = Segment::new("", seconds, 0.0, 0.0, false, 0);
+        seg.name = Cow::Owned(name);
+        return Some(Ok((
+            seg,
+            SegmentActions {
+                skill_cursor: delta,
                 ..SegmentActions::none()
             },
         )));
@@ -427,6 +566,26 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             "inv_unequip",
             SegmentActions {
                 inv_unequip: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "skill_spend" => (
+            "skill_spend",
+            SegmentActions {
+                skill_spend: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "skill_respec" => (
+            "skill_respec",
+            SegmentActions {
+                skill_respec: true,
                 ..SegmentActions::none()
             },
             false,

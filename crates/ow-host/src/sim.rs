@@ -24,6 +24,7 @@ use crate::anim::pawns::WorldPawnSnapshot;
 use crate::doors::{DoorAudioCue, DoorTransformUpdate};
 use crate::down::DownPhase;
 use crate::inventory::{InventoryDragTarget, InventoryOverlayView};
+use crate::inventory_movie::StatusMenuTab;
 use crate::loadout::{LoadoutSlot, WeaponFamily};
 use crate::loot::{LootBeamVisual, LootTransformUpdate};
 use crate::vendors::VendorOverlayView;
@@ -108,6 +109,27 @@ pub enum InventoryMouseCommand {
     },
     /// Mouse wheel zoom delta while 3D Inspect mode is active (in thousandths of zoom multiplier).
     InspectZoom { delta_thousandths: i32 },
+    /// Mouse click on one of the 5 StatusMenu top-bar tabs (`Mission|Map|Inventory|Skills|Badass`; lane A6, UNVERIFIED).
+    SelectStatusTab(StatusMenuTab),
+}
+
+/// Typed `UI_StatusMenu` multi-tab and Maya Skills Tree actions emitted across the `Send`
+/// simulation/host boundary (lane A6; **UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusMenuAction {
+    /// Switch the active `UI_StatusMenu` tab (`MissionLog`, `Map`, `Inventory`, `Skills`, `BadassRank`).
+    SetTab(StatusMenuTab),
+    /// Cycle Maya's active skill tree (`-1` left, `+1` right) while on the `Skills` tab.
+    SkillCycleTree(i8),
+    /// Select an explicit Maya skill tree (`0` = Motion, `1` = Harmony, `2` = Cataclysm).
+    SkillSelectTree(u8),
+    /// Move the Maya Skills Tree cursor vertically (`-1` up toward Phaselock, `+1` down).
+    SkillMoveCursor(i8),
+    /// Allocate 1 skill point on the selected skill (or unlock Phaselock).
+    SkillSpend,
+    /// Refund all invested skill points (`R` / `skill_respec`).
+    SkillRespec,
 }
 
 /// One-shot Wave-2 gameplay action presses gathered since the last step (lane H-PLAY-SYNC, extended by G4/I2/P5).
@@ -154,6 +176,12 @@ pub struct PlayActions {
     pub ui_mark_fav: bool,
     /// Inventory toggle Junk mark (`T` / `X`; lane INV2/P5).
     pub ui_mark_junk: bool,
+    /// Direct StatusMenu tab hotkey (`KeyK`=Skills, `KeyM`=Map, `KeyL`=MissionLog, `KeyB`=BadassRank; lane A6, UNVERIFIED).
+    pub ui_status_tab_hotkey: Option<StatusMenuTab>,
+    /// StatusMenu tab cycle delta (`[`/`,`: `-1`, `]`/`.`: `+1`; lane A6, UNVERIFIED).
+    pub ui_status_tab_cycle: i32,
+    /// Spacebar confirm for Skills tab allocation without affecting Inventory/Vendor (lane A6, UNVERIFIED).
+    pub ui_skill_confirm: bool,
 }
 
 impl PlayActions {
@@ -180,10 +208,13 @@ impl PlayActions {
             ui_zoom: 0,
             ui_mark_fav: false,
             ui_mark_junk: false,
+            ui_status_tab_hotkey: None,
+            ui_status_tab_cycle: 0,
+            ui_skill_confirm: false,
         }
     }
 
-    /// True when any action press, weapon-slot change, vendor UI, or inventory UI press is set.
+    /// True when any action press, weapon-slot change, vendor UI, inventory UI, or StatusMenu press is set.
     pub const fn any(&self) -> bool {
         self.interact
             || self.reload
@@ -205,6 +236,9 @@ impl PlayActions {
             || self.ui_zoom != 0
             || self.ui_mark_fav
             || self.ui_mark_junk
+            || self.ui_status_tab_hotkey.is_some()
+            || self.ui_status_tab_cycle != 0
+            || self.ui_skill_confirm
     }
 }
 
@@ -545,6 +579,8 @@ const _: fn() = || {
     is_send::<VendorOverlayView>();
     is_send::<InventoryOverlayView>();
     is_send::<InventoryMouseCommand>();
+    is_send::<StatusMenuTab>();
+    is_send::<StatusMenuAction>();
     is_send::<SimError>();
 };
 

@@ -1686,3 +1686,517 @@ fn inventory_presentation_controller_tweens_200ms_open_140ms_close_and_damps_swa
     assert!(!ctrl.is_closing_fade(false));
     assert_eq!(ctrl.backdrop(None), InventoryBackdropParams::disabled());
 }
+
+#[test]
+fn status_menu_hotkeys_open_switch_toggle_and_bracket_cycle() {
+    use crate::inventory_movie::StatusMenuTab;
+    use crate::play::ui_layer::WindowedUiLayer;
+    use winit::keyboard::KeyCode;
+
+    let bridge = ActionBridge::default();
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_action_bridge(bridge.clone())
+        .with_loadout(phaselock_test_loadout())
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()));
+    let mut ui = WindowedUiLayer::new();
+
+    let step_key = |input: &mut InputCollector, sim: &mut PlayWorld, ui: &mut WindowedUiLayer, code: KeyCode| {
+        input.key(code, true, false, false);
+        let snap = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+        let actions = bridge.take_status_menu_actions();
+        apply_status_menu_actions(ui, &actions);
+        snap
+    };
+
+    // KeyK opens StatusMenu directly on Skills (`wants_inventory_3d_overlay() == false`).
+    let s1 = step_key(&mut input, &mut sim, &mut ui, KeyCode::KeyK);
+    assert!(s1.inventory_ui.is_some());
+    assert_eq!(sim.active_status_tab(), StatusMenuTab::Skills);
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::Skills);
+    assert!(!ui.wants_inventory_3d_overlay());
+
+    // KeyM while open on Skills switches to Map without closing StatusMenu.
+    let s2 = step_key(&mut input, &mut sim, &mut ui, KeyCode::KeyM);
+    assert!(s2.inventory_ui.is_some());
+    assert_eq!(sim.active_status_tab(), StatusMenuTab::Map);
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::Map);
+    assert!(!ui.wants_inventory_3d_overlay());
+
+    // KeyL switches to MissionLog; KeyB switches to BadassRank.
+    let s3 = step_key(&mut input, &mut sim, &mut ui, KeyCode::KeyL);
+    assert!(s3.inventory_ui.is_some());
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::MissionLog);
+    assert!(!ui.wants_inventory_3d_overlay());
+
+    let s4 = step_key(&mut input, &mut sim, &mut ui, KeyCode::KeyB);
+    assert!(s4.inventory_ui.is_some());
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::BadassRank);
+    assert!(!ui.wants_inventory_3d_overlay());
+
+    // Pressing KeyB again while already on BadassRank closes StatusMenu.
+    let s5 = step_key(&mut input, &mut sim, &mut ui, KeyCode::KeyB);
+    assert!(s5.inventory_ui.is_none());
+
+    // Opening via KeyI / Tab from closed resets active tab back to Inventory.
+    let s6 = step_key(&mut input, &mut sim, &mut ui, KeyCode::KeyI);
+    assert!(s6.inventory_ui.is_some());
+    assert_eq!(sim.active_status_tab(), StatusMenuTab::Inventory);
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::Inventory);
+    assert!(ui.wants_inventory_3d_overlay());
+
+    // `[` / `,` cycle backward and `]` / `.` cycle forward across all 5 tabs with wrap-around.
+    let _ = step_key(&mut input, &mut sim, &mut ui, KeyCode::BracketLeft);
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::Map);
+    let _ = step_key(&mut input, &mut sim, &mut ui, KeyCode::Comma);
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::MissionLog);
+    let _ = step_key(&mut input, &mut sim, &mut ui, KeyCode::BracketLeft);
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::BadassRank);
+    let _ = step_key(&mut input, &mut sim, &mut ui, KeyCode::BracketRight);
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::MissionLog);
+    let _ = step_key(&mut input, &mut sim, &mut ui, KeyCode::Period);
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::Map);
+    let _ = step_key(&mut input, &mut sim, &mut ui, KeyCode::BracketRight);
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::Inventory);
+    assert!(ui.wants_inventory_3d_overlay());
+
+    // Pressing Tab while open closes StatusMenu (preserving existing toggle behavior).
+    let s_closed = step_key(&mut input, &mut sim, &mut ui, KeyCode::Tab);
+    assert!(s_closed.inventory_ui.is_none());
+}
+
+#[test]
+fn status_menu_skills_tab_keyboard_nav_spend_respec_without_mutating_inventory() {
+    use crate::inventory_movie::StatusMenuTab;
+    use crate::play::ui_layer::WindowedUiLayer;
+    use winit::keyboard::KeyCode;
+
+    let bridge = ActionBridge::default();
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_action_bridge(bridge.clone())
+        .with_loadout(phaselock_test_loadout())
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()));
+    let mut ui = WindowedUiLayer::new();
+    let mut seeded_level = None;
+
+    // Open Inventory first and capture baseline Inventory state.
+    input.key(KeyCode::KeyI, true, false, false);
+    let open_snap = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    let inv_before = open_snap.inventory_ui.as_ref().unwrap().clone();
+
+    // Switch to Skills via KeyK and seed preview skill points (level 1 < 5 -> 6 preview points).
+    input.key(KeyCode::KeyK, true, false, false);
+    let skills_snap = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    let hud_lv1 = HudSnapshot {
+        exp_level: Some(1),
+        ..HudSnapshot::default()
+    };
+    sync_status_menu_views(
+        &mut ui,
+        &mut seeded_level,
+        "Sanctuary",
+        skills_snap.view,
+        Some(&hud_lv1),
+        skills_snap.inventory_ui.as_ref().unwrap(),
+    );
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::Skills);
+    assert_eq!(ui.skill_tree().available_points(), HOST_PREVIEW_MIN_SKILL_POINTS);
+    assert!(!ui.skill_tree().action_skill_unlocked());
+
+    // Space unlocks Phaselock (selected by default).
+    input.key(KeyCode::Space, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    assert!(ui.skill_tree().action_skill_unlocked());
+    assert_eq!(ui.skill_tree().available_points(), HOST_PREVIEW_MIN_SKILL_POINTS - 1);
+
+    // ArrowDown moves off Phaselock onto Tier 0 node 0; ArrowRight cycles Motion (0) -> Harmony (1).
+    input.key(KeyCode::ArrowDown, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    assert!(!ui.skill_tree().is_action_skill_selected());
+    assert_eq!(ui.skill_tree().selected_tree(), 0);
+    assert_eq!(ui.skill_tree().cursor_index(), 0);
+
+    input.key(KeyCode::ArrowRight, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    assert_eq!(ui.skill_tree().selected_tree(), 1);
+
+    // Enter spends 1 skill point on Harmony Tier 0 node 0.
+    input.key(KeyCode::Enter, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    assert_eq!(ui.skill_tree().points_in_tree(1), 1);
+    assert_eq!(ui.skill_tree().available_points(), HOST_PREVIEW_MIN_SKILL_POINTS - 2);
+
+    // Inventory-specific keys (Q drop, U unequip, C compare, F inspect, V fav, T junk, PageDown sort)
+    // must NOT mutate Inventory state while on the Skills tab!
+    for code in [
+        KeyCode::KeyQ,
+        KeyCode::KeyU,
+        KeyCode::KeyC,
+        KeyCode::KeyF,
+        KeyCode::KeyV,
+        KeyCode::KeyT,
+        KeyCode::PageDown,
+    ] {
+        input.key(code, true, false, false);
+    }
+    let after_keys = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    let inv_after = after_keys.inventory_ui.as_ref().unwrap();
+    assert_eq!(inv_after.focus, inv_before.focus);
+    assert_eq!(inv_after.equipped_cursor, inv_before.equipped_cursor);
+    assert_eq!(inv_after.backpack_used, inv_before.backpack_used);
+    assert_eq!(inv_after.sort_mode, inv_before.sort_mode);
+    assert!(!inv_after.compare_active);
+    assert!(!inv_after.inspect_open);
+    assert!(after_keys.loot_beams.is_empty());
+
+    // KeyR refunds all allocated skill points.
+    input.key(KeyCode::KeyR, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    assert_eq!(ui.skill_tree().total_points_spent(), 0);
+    assert_eq!(ui.skill_tree().available_points(), HOST_PREVIEW_MIN_SKILL_POINTS);
+    assert!(!ui.skill_tree().action_skill_unlocked());
+
+    // Escape closes StatusMenu from the Skills tab cleanly.
+    input.key(KeyCode::Escape, true, false, false);
+    let closed = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(closed.inventory_ui.is_none());
+}
+
+#[test]
+fn status_menu_3d_overlay_gating_mouse_routing_and_idle_view_stability() {
+    use crate::draw::DrawPlan;
+    use crate::inventory_movie::{StatusMenuTab, status_tabs};
+    use crate::play::ui_layer::WindowedUiLayer;
+    use crate::postprocess::InventoryBackdropParams;
+    use crate::render::{Drawer, Lighting};
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{ElementState, MouseButton, WindowEvent};
+
+    let bridge = ActionBridge::default();
+    let report = Rc::new(RefCell::new(PlayDrawReport::default()));
+    let empty_scene = crate::scene::Scene::empty(
+        "synthetic",
+        crate::scene::SceneAssets::new(PathBuf::new()),
+    );
+    let mut drawer = PlayDrawer::new(
+        DrawPlan::build(&empty_scene),
+        Lighting::viewer(),
+        Box::new(|_| Err("no textures".into())),
+        Some((1280, 720)),
+        None,
+        None,
+        Rc::clone(&report),
+    )
+    .with_map_name("Sanctuary")
+    .with_action_bridge(bridge.clone())
+    .with_ui(WindowedUiLayer::new());
+
+    let mut inv = InventoryState::with_starter_items(8, Vec::new());
+    inv.open(Some(0));
+    let inv_view = inv
+        .build_overlay_view_arc(None, 500, 12, 8, &[0; 6], &[100; 6], 0)
+        .expect("open inventory view");
+    let mut inspect_view = (*inv_view).clone();
+    inspect_view.inspect_open = true;
+
+    // Post-process backdrop: curved ECHO glass stays enabled on non-Inventory tabs without Inspect lingering.
+    assert_eq!(
+        inventory_backdrop_for_tab(Some(&inspect_view), true),
+        InventoryBackdropParams::inspect()
+    );
+    assert_eq!(
+        inventory_backdrop_for_tab(Some(&inspect_view), false),
+        InventoryBackdropParams::inventory()
+    );
+    assert_eq!(
+        inventory_backdrop_for_tab(None, false),
+        InventoryBackdropParams::disabled()
+    );
+
+    // Feed an open Snapshot with live HudSnapshot mission + level + view pose.
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())));
+    let mut snap = sim.step(&[], FRAME_60).unwrap();
+    snap.inventory_ui = Some(Arc::clone(&inv_view));
+    snap.hud = Some(HudSnapshot {
+        exp_level: Some(1),
+        mission_status: Some("Synthetic Mission: Inspect ECHO".to_string()),
+        ..HudSnapshot::default()
+    });
+    drawer.snapshot(&snap);
+
+    assert!(drawer.wants_inventory_3d_overlay());
+    {
+        let ui = drawer.ui().unwrap();
+        assert_eq!(ui.status_tabs().map().map_name, "Sanctuary");
+        assert_eq!(ui.status_tabs().mission_log().active_mission_title, "Synthetic Mission");
+        assert_eq!(ui.status_tabs().mission_log().objectives.len(), 1);
+        assert_eq!(ui.status_tabs().mission_log().objectives[0].label, "Inspect ECHO");
+        assert_eq!(ui.skill_tree().available_points(), HOST_PREVIEW_MIN_SKILL_POINTS);
+    }
+
+    // 0-render idle stability: repeated identical paused snapshots must not bump StatusMenu revisions.
+    let rev_before = drawer.ui().unwrap().status_tabs().combined_revision();
+    for _ in 0..5 {
+        drawer.snapshot(&snap);
+    }
+    assert_eq!(
+        drawer.ui().unwrap().status_tabs().combined_revision(),
+        rev_before,
+        "identical paused StatusMenu snapshots must never churn status_tabs or skills revisions"
+    );
+
+    // Mouse click on top-bar `Skills` tab consumes click, flips `wants_inventory_3d_overlay()` to false,
+    // and notifies PlayWorld via `InventoryMouseCommand::SelectStatusTab(Skills)` without Inventory cell commands.
+    let skills_rect = status_tabs::default_nav_tab_rect(StatusMenuTab::Skills);
+    let sx = 0.5 * (skills_rect[0] + skills_rect[2]);
+    let sy = 0.5 * (skills_rect[1] + skills_rect[3]);
+    #[allow(deprecated)]
+    let move_ev = WindowEvent::CursorMoved {
+        device_id: winit::event::DeviceId::dummy(),
+        position: PhysicalPosition::new(f64::from(sx), f64::from(sy)),
+    };
+    #[allow(deprecated)]
+    let click_ev = WindowEvent::MouseInput {
+        device_id: winit::event::DeviceId::dummy(),
+        state: ElementState::Pressed,
+        button: MouseButton::Left,
+    };
+    drawer.window_event(&move_ev);
+    let _ = bridge.take_inventory_mouse();
+    drawer.window_event(&click_ev);
+    assert_eq!(drawer.ui().unwrap().active_status_tab(), StatusMenuTab::Skills);
+    assert!(!drawer.wants_inventory_3d_overlay());
+    assert_eq!(
+        bridge.take_inventory_mouse(),
+        vec![InventoryMouseCommand::SelectStatusTab(StatusMenuTab::Skills)]
+    );
+
+    // Moving cursor on Skills tab skips Inventory cell hit-testing/hover completely.
+    #[allow(deprecated)]
+    let inv_area_move = WindowEvent::CursorMoved {
+        device_id: winit::event::DeviceId::dummy(),
+        position: PhysicalPosition::new(220.0, 320.0),
+    };
+    drawer.window_event(&inv_area_move);
+    assert!(
+        bridge.take_inventory_mouse().is_empty(),
+        "non-Inventory tab cursor movement must never emit Inventory cell hover commands"
+    );
+
+    // Clicking Phaselock plate on Skills tab unlocks Phaselock and consumes click cleanly.
+    let action_rect = status_tabs::action_skill_movie_rect();
+    let ax = 0.5 * (action_rect[0] + action_rect[2]);
+    let ay = 0.5 * (action_rect[1] + action_rect[3]);
+    #[allow(deprecated)]
+    let move_action = WindowEvent::CursorMoved {
+        device_id: winit::event::DeviceId::dummy(),
+        position: PhysicalPosition::new(f64::from(ax), f64::from(ay)),
+    };
+    drawer.window_event(&move_action);
+    drawer.window_event(&click_ev);
+    assert!(drawer.ui().unwrap().skill_tree().action_skill_unlocked());
+    assert!(bridge.take_inventory_mouse().is_empty());
+
+    // Checking `wants_inventory_3d_overlay()` across all 5 tabs.
+    for tab in StatusMenuTab::ALL {
+        let _ = drawer.ui_mut().unwrap().set_status_tab(tab);
+        assert_eq!(drawer.wants_inventory_3d_overlay(), tab == StatusMenuTab::Inventory);
+    }
+}
+
+#[test]
+fn play_script_status_tab_and_skills_directives_parse_and_step() {
+    use crate::inventory_movie::StatusMenuTab;
+    use crate::play::script::parse_play_script;
+    use crate::play::ui_layer::WindowedUiLayer;
+
+    let script_text = "\
+        status_tab mission 0.05 open mission\n\
+        status_tab map 0.05 open map\n\
+        status_tab inventory 0.05 open inventory\n\
+        status_tab skills 0.05 open skills\n\
+        skill_spend 0.05 unlock phaselock\n\
+        skill_tree 2 0.05 select cataclysm\n\
+        skill_cursor 0 0.05 keep cursor\n\
+        skill_spend 0.05 spend cataclysm\n\
+        skill_cursor 1 0.05 move cursor down\n\
+        skill_respec 0.05 respec all\n\
+        status_tab badass 0.05 open badass\n";
+    let parsed = parse_play_script(script_text).expect("status_tab and skill_* directives must parse");
+    assert_eq!(parsed.segments.len(), 11);
+    assert_eq!(parsed.actions[0].status_tab, Some(StatusMenuTab::MissionLog));
+    assert_eq!(parsed.actions[1].status_tab, Some(StatusMenuTab::Map));
+    assert_eq!(parsed.actions[2].status_tab, Some(StatusMenuTab::Inventory));
+    assert_eq!(parsed.actions[3].status_tab, Some(StatusMenuTab::Skills));
+    assert!(parsed.actions[4].skill_spend);
+    assert_eq!(parsed.actions[5].skill_tree, Some(2));
+    assert_eq!(parsed.actions[6].skill_cursor, 0);
+    assert!(parsed.actions[7].skill_spend);
+    assert_eq!(parsed.actions[8].skill_cursor, 1);
+    assert!(parsed.actions[9].skill_respec);
+    assert_eq!(parsed.actions[10].status_tab, Some(StatusMenuTab::BadassRank));
+
+    // Invalid script directives are rejected cleanly.
+    assert!(parse_play_script("status_tab unknown").is_err());
+    assert!(parse_play_script("skill_tree 3").is_err());
+    assert!(parse_play_script("skill_cursor nope").is_err());
+
+    // Step an end-to-end scripted sequence: open Skills -> unlock Phaselock -> select Cataclysm -> spend -> respec -> BadassRank.
+    let run_script = parse_play_script(
+        "status_tab skills 0.05\nskill_spend 0.05\nskill_tree 2 0.05\nskill_spend 0.05\n",
+    )
+    .unwrap();
+    let bridge = ActionBridge::default();
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_action_bridge(bridge.clone())
+        .with_loadout(phaselock_test_loadout())
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()))
+        .with_play_script(run_script);
+
+    let mut ui = WindowedUiLayer::new();
+    let mut seeded_level = None;
+    let mut last = sim.step(&[], FRAME_60).unwrap();
+    for _ in 0..40 {
+        if let Some(inv_view) = last.inventory_ui.as_deref() {
+            sync_status_menu_views(&mut ui, &mut seeded_level, "Sanctuary", last.view, last.hud.as_ref(), inv_view);
+        }
+        apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+        if last.finished {
+            break;
+        }
+        last = sim.step(&[], FRAME_60).unwrap();
+    }
+    assert!(last.finished);
+    assert!(last.inventory_ui.is_some());
+    assert_eq!(sim.active_status_tab(), StatusMenuTab::Skills);
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::Skills);
+    assert!(!ui.wants_inventory_3d_overlay());
+    assert!(ui.skill_tree().action_skill_unlocked());
+    assert_eq!(ui.skill_tree().selected_tree(), 2);
+    assert_eq!(ui.skill_tree().points_in_tree(2), 1);
+
+    // Now run a respec + switch to BadassRank script.
+    let respec_script = parse_play_script("skill_respec 0.05\nstatus_tab badass 0.05\n").unwrap();
+    sim = sim.with_play_script(respec_script);
+    let mut last2 = sim.step(&[], FRAME_60).unwrap();
+    for _ in 0..20 {
+        apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+        if last2.finished {
+            break;
+        }
+        last2 = sim.step(&[], FRAME_60).unwrap();
+    }
+    assert!(last2.finished);
+    assert_eq!(ui.skill_tree().total_points_spent(), 0);
+    assert!(!ui.skill_tree().action_skill_unlocked());
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::BadassRank);
+    assert!(!ui.wants_inventory_3d_overlay());
+}
+
+#[test]
+fn a6_r1_regressions_skill_level_sync_inspect_clear_and_keyboard_tab_pointer_reset() {
+    use crate::draw::DrawPlan;
+    use crate::inventory_movie::status_tabs::StatusMenuTab;
+    use crate::render::Lighting;
+
+    // 1. `sync_status_menu_views` after spending skill points preserves spent points at the same level
+    //    and grants additional earned points on level-up (8 -> 12) without resetting spent points.
+    let mut ui = WindowedUiLayer::new();
+    let mut seeded = None;
+    let mut inv_state = InventoryState::with_starter_items(8, Vec::new());
+    let _ = inv_state.open(Some(0));
+    let inv_view = inv_state
+        .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
+        .unwrap();
+    let mut hud = HudSnapshot {
+        exp_level: Some(8),
+        ..HudSnapshot::default()
+    };
+
+    sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", None, Some(&hud), &inv_view);
+    assert_eq!(ui.skill_tree().available_points(), 4, "Lv 8 earns 4 skill points (8 - 4)");
+
+    // Spend 2 points (Phaselock + 1 Motion node).
+    assert_eq!(ui.skill_tree_mut().allocate_action_skill(), Ok(1));
+    assert_eq!(ui.skill_tree_mut().allocate_node(0, 0), Ok(1));
+    assert_eq!(ui.skill_tree().total_points_spent(), 2);
+    assert_eq!(ui.skill_tree().available_points(), 2);
+
+    // Re-syncing at the same level (8) must NOT overwrite spent or available points.
+    sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", None, Some(&hud), &inv_view);
+    assert_eq!(ui.skill_tree().total_points_spent(), 2);
+    assert_eq!(ui.skill_tree().available_points(), 2);
+
+    // Leveling up to 12 (earns 8 pts total) keeps the 2 spent points and sets available to 6.
+    hud.exp_level = Some(12);
+    sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", None, Some(&hud), &inv_view);
+    assert_eq!(ui.skill_tree().total_points_spent(), 2);
+    assert_eq!(ui.skill_tree().available_points(), 6);
+
+    // 2. Switching directly from Inventory `[F]` Inspect to Skills via `KeyK` clears `inspect_open`.
+    let bridge = ActionBridge::default();
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_action_bridge(bridge.clone())
+        .with_loadout(phaselock_test_loadout())
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()));
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+
+    input.key(KeyCode::KeyI, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    input.key(KeyCode::KeyF, true, false, false);
+    let snap_inspect = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(
+        snap_inspect.inventory_ui.as_deref().is_some_and(|v| v.inspect_open),
+        "pressing F on Inventory must open Inspect"
+    );
+
+    input.key(KeyCode::KeyK, true, false, false);
+    let snap_skills = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert_eq!(sim.active_status_tab(), StatusMenuTab::Skills);
+    assert!(
+        snap_skills.inventory_ui.as_deref().is_some_and(|v| !v.inspect_open),
+        "switching directly from Inspect to Skills via KeyK must clear inspect_open"
+    );
+
+    // 3. Leaving Inventory via keyboard/script `StatusMenuAction::SetTab` in `PlayDrawer::snapshot`
+    //    resets `inventory_pointer` press/drag interaction state (r1 Medium #1).
+    let report = Rc::new(RefCell::new(PlayDrawReport::default()));
+    let empty_scene = crate::scene::Scene::empty(
+        "synthetic",
+        crate::scene::SceneAssets::new(PathBuf::new()),
+    );
+    let mut drawer = PlayDrawer::new(
+        DrawPlan::build(&empty_scene),
+        Lighting::viewer(),
+        Box::new(|_| Err("no textures".into())),
+        Some((1280, 720)),
+        None,
+        None,
+        Rc::clone(&report),
+    )
+    .with_action_bridge(bridge.clone())
+    .with_ui(WindowedUiLayer::new());
+    drawer.inventory_pointer.lmb_down = true;
+    drawer.inventory_pointer.dragging = true;
+    drawer.active_status_tab = StatusMenuTab::Inventory;
+    bridge.push_status_menu_actions(vec![StatusMenuAction::SetTab(StatusMenuTab::Skills)]);
+    drawer.snapshot(&snap_skills);
+    assert_eq!(drawer.active_status_tab, StatusMenuTab::Skills);
+    assert!(
+        !drawer.inventory_pointer.lmb_down && !drawer.inventory_pointer.dragging,
+        "keyboard/script tab switch out of Inventory must reset inventory_pointer interaction state"
+    );
+}
