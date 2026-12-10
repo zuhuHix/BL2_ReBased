@@ -30,6 +30,15 @@ use crate::inventory::{
 use crate::loadout::WeaponFamily;
 use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
 
+pub mod status_tabs;
+
+pub use status_tabs::{
+    ACTION_SKILL_TREE_INDEX, BadassRankTabView, BadassStatBonusView, MAYA_TREE_COUNT,
+    MapLandmarkView, MapTabView, MayaSkillTreeState, MissionEntryView, MissionLogTabView,
+    MissionObjectiveView, POINTS_PER_TIER, SKILL_TRAINING_LEVEL, SkillBranchDesc, SkillNodeDesc,
+    SkillSpendError, StatusMenuTab, StatusMenuTabState,
+};
+
 /// Clean-room verification records cited by this module.
 pub const INVENTORY_RECORD: &str = "docs/verification/INVENTORY_MOVIE_PROTOTYPE.md; tools/hud_overlay/inventory.js; tools/hud_overlay/item_card.js; tools/hud_overlay/menu3d.js";
 
@@ -698,6 +707,11 @@ const CHROME_HIDDEN_ROOT_CLIPS: &[&str] = &["tooltips"];
 pub struct Bl2InventoryDriver {
     movie: MovieHandle,
     presentation: StatusMenuPresentation,
+    active_tab: StatusMenuTab,
+    applied_tab: Option<StatusMenuTab>,
+    applied_tab_revision: Option<(u64, u64)>,
+    tab_panel_visible: bool,
+    cached_skill_hit_rects: Vec<(usize, usize, [f32; 4])>,
     booted: bool,
     entered_inventory: bool,
     movie_configured: bool,
@@ -764,6 +778,11 @@ impl Bl2InventoryDriver {
         Self {
             movie,
             presentation,
+            active_tab: StatusMenuTab::Inventory,
+            applied_tab: None,
+            applied_tab_revision: None,
+            tab_panel_visible: false,
+            cached_skill_hit_rects: Vec::new(),
             booted: false,
             entered_inventory: false,
             movie_configured: false,
@@ -827,6 +846,78 @@ impl Bl2InventoryDriver {
     /// Active presentation mode.
     pub fn presentation(&self) -> StatusMenuPresentation {
         self.presentation
+    }
+
+    /// Currently active `UI_StatusMenu.StatusMenu` top-bar tab (`Inventory` by default).
+    pub const fn active_tab(&self) -> StatusMenuTab {
+        self.active_tab
+    }
+
+    /// Selects `tab` as the active StatusMenu tab. Returns `true` when the active tab changed.
+    pub fn set_active_tab(&mut self, tab: StatusMenuTab) -> bool {
+        if self.active_tab == tab {
+            return false;
+        }
+        self.active_tab = tab;
+        if self.hovered_nav_tab == Some(tab.index()) {
+            self.hovered_nav_tab = None;
+        }
+        if tab.is_inventory() {
+            self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        }
+        true
+    }
+
+    /// Cycles the active StatusMenu tab by `delta` with wrap-around across all 5 tabs.
+    pub fn cycle_tab(&mut self, delta: isize) -> StatusMenuTab {
+        let next = self.active_tab.cycle(delta);
+        let _ = self.set_active_tab(next);
+        next
+    }
+
+    /// True when the active tab is `Inventory` and downstream 3D weapon thumbnails / Maya backdrop
+    /// should composite over `StatusMenu.swf` (`false` on `Skills`, `MissionLog`, `Map`, `BadassRank`).
+    pub const fn wants_inventory_3d_overlay(&self) -> bool {
+        self.active_tab.is_inventory()
+    }
+
+    /// Hit-tests `1280x720` stage coordinates `(stage_x, stage_y)` against the 5 top-bar tabs
+    /// (`header.nav1..nav5`, falling back to deterministic stage rects when live bounds are absent;
+    /// **UNVERIFIED** fallback geometry).
+    pub fn hit_test_tab_bar(&self, stage_x: f32, stage_y: f32) -> Option<StatusMenuTab> {
+        if !stage_x.is_finite() || !stage_y.is_finite() {
+            return None;
+        }
+        for tab in StatusMenuTab::ALL {
+            let rect = self.visual_layout.nav_tab_rects[tab.index()]
+                .unwrap_or_else(|| status_tabs::default_nav_tab_rect(tab));
+            if status_tabs::point_in_rect(stage_x, stage_y, rect) {
+                return Some(tab);
+            }
+        }
+        None
+    }
+
+    /// Hit-tests `1280x720` stage coordinates `(stage_x, stage_y)` against the Maya Skills Tree
+    /// nodes (`Some((tree_idx, node_idx))` where `tree_idx` is `0..3` for Motion/Harmony/Cataclysm
+    /// or [`ACTION_SKILL_TREE_INDEX`] for Phaselock). Returns `None` outside the `Skills` tab.
+    pub fn hit_test_skill_node(&self, stage_x: f32, stage_y: f32) -> Option<(usize, usize)> {
+        if self.active_tab != StatusMenuTab::Skills || !stage_x.is_finite() || !stage_y.is_finite() {
+            return None;
+        }
+        if !self.cached_skill_hit_rects.is_empty() {
+            for &(tree_idx, node_idx, rect) in &self.cached_skill_hit_rects {
+                if status_tabs::point_in_rect(stage_x, stage_y, rect) {
+                    return Some((tree_idx, node_idx));
+                }
+            }
+            return None;
+        }
+        MayaSkillTreeState::default().hit_test_skill_node_with_tilt(
+            stage_x,
+            stage_y,
+            self.visual_layout.tilt,
+        )
     }
 
     /// True once `_framesloaded >= _totalframes`, `_root` has entered `"inventory"`, the
@@ -941,7 +1032,7 @@ impl Bl2InventoryDriver {
         Ok(())
     }
 
-    /// Drives header tab hover frames (`header.nav1..nav5`, skipping current Inventory tab `2`;
+    /// Drives header tab hover frames (`header.nav1..nav5`, skipping the currently active tab;
     /// `tools/hud_overlay/inventory.js:620-621`).
     pub fn set_hovered_nav_tab(
         &mut self,
@@ -951,7 +1042,7 @@ impl Bl2InventoryDriver {
         if !self.booted {
             return Ok(());
         }
-        let next = tab_index.filter(|&i| i < 5 && i != 2);
+        let next = tab_index.filter(|&i| i < 5 && i != self.active_tab.index());
         if self.hovered_nav_tab == next {
             return Ok(());
         }
@@ -1110,6 +1201,7 @@ impl Bl2InventoryDriver {
             self.apply_chrome_visibility(player)?;
         }
         self.last.presentation = Some(self.presentation);
+        self.applied_tab = Some(StatusMenuTab::Inventory);
         self.last_frames_stepped = player.frames_stepped(self.movie).unwrap_or(0);
         self.booted = true;
         Ok(true)
@@ -1123,6 +1215,860 @@ impl Bl2InventoryDriver {
         view: &InventoryOverlayView,
     ) -> Result<(), MovieError> {
         let _ = self.sync_view_inner(player, view)?;
+        Ok(())
+    }
+
+    /// Completes boot if needed and drives whichever [`StatusMenuTab`] is active in `tabs`:
+    /// - On [`StatusMenuTab::Inventory`]: preserves 100% of [`Self::sync_after_advance`] behavior
+    ///   with zero extra AVM1 calls once already on Inventory.
+    /// - On `Skills`, `MissionLog`, `Map`, and `BadassRank`: hides Inventory panels cleanly, updates
+    ///   `header.nav1..nav5` + `_root.activeTab`, and pushes the active tab projection & variables
+    ///   only when `(active_tab, tabs.combined_revision())` changes (**UNVERIFIED** host projection).
+    pub fn sync_after_advance_with_tabs(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        view: &InventoryOverlayView,
+        tabs: &StatusMenuTabState,
+    ) -> Result<bool, MovieError> {
+        if !self.booted {
+            self.try_boot(player)?;
+        }
+        if !self.booted {
+            return Ok(false);
+        }
+        if tabs.active_tab().is_inventory() {
+            if self.applied_tab != Some(StatusMenuTab::Inventory) || self.tab_panel_visible {
+                let _ = self.sync_tab_view(player, tabs)?;
+            } else {
+                self.active_tab = StatusMenuTab::Inventory;
+            }
+            return self.sync_after_advance(player, view);
+        }
+
+        let stepped = player
+            .frames_stepped(self.movie)
+            .unwrap_or(self.last_frames_stepped);
+        self.last_frames_stepped = stepped;
+
+        let _changed = self.sync_tab_view(player, tabs)?;
+        // Non-Inventory tab projections (`_root.owTabPanel` + `header.nav1..5`) apply synchronously
+        // before rasterization, so zero extra settle frames are needed: 1 render on change, then
+        // 0 Ruffle renders/frame while idle.
+        self.settle_frames_remaining = 0;
+        self.reassert_frames_remaining = 0;
+        Ok(true)
+    }
+
+    /// Synchronizes `UI_StatusMenu.StatusMenu` header highlight, panel visibility, and Scaleform
+    /// projection for `tabs.active_tab()` (**UNVERIFIED** host projection for non-Inventory tabs).
+    ///
+    /// Returns `Ok(true)` when AVM1 state was updated, or `Ok(false)` when already up-to-date
+    /// (zero AVM1 calls on idle frames).
+    pub fn sync_tab_view(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        tabs: &StatusMenuTabState,
+    ) -> Result<bool, MovieError> {
+        let tab = tabs.active_tab();
+        self.active_tab = tab;
+        if !self.booted {
+            return Ok(false);
+        }
+        let rev = tabs.combined_revision();
+        if self.applied_tab == Some(tab)
+            && (tab.is_inventory() || self.applied_tab_revision == Some(rev))
+        {
+            return Ok(false);
+        }
+
+        // Update top-bar `header.nav1..nav5` active highlight and `_root.activeTab`.
+        self.apply_header_tab_selection(player, tab)?;
+
+        if tab.is_inventory() {
+            if self.tab_panel_visible {
+                let _ = self.set_bool(player, "owTabPanel._visible", false);
+                self.tab_panel_visible = false;
+            }
+            self.cached_skill_hit_rects.clear();
+            // Force the next Inventory sync to restore `inventory.*` visibility, cards, and tooltips cleanly.
+            self.last.presentation = None;
+            self.last.selected_card = None;
+            self.applied_tab = Some(StatusMenuTab::Inventory);
+            self.applied_tab_revision = Some(rev);
+            return Ok(true);
+        }
+
+        // Hide Inventory panels cleanly so equipped/backpack/cards/ammo never bleed behind other tabs.
+        self.hide_inventory_panels_for_tab(player)?;
+
+        // Restore ECHO chrome visibility in case Inspect mode previously hid header/ring/scanlines.
+        self.set_bool(player, "header._visible", true)?;
+        self.set_bool(player, "ring._visible", true)?;
+        self.set_bool(player, "scanlines._visible", true)?;
+        self.set_bool(player, "tooltips._visible", true)?;
+
+        // Push structured `ow_status_tab.*` AVM1 variables and draw the ECHO tab panel projection.
+        self.set_string(player, "ow_status_tab.active_tab", tab.frame_label())?;
+        self.set_string(player, "ow_status_tab.title", tab.title())?;
+        self.set_number(player, "ow_status_tab.tab_index", tab.index() as f64)?;
+
+        match tab {
+            StatusMenuTab::Inventory => {}
+            StatusMenuTab::Skills => {
+                self.sync_skills_tab_projection(player, &tabs.skills)?;
+            }
+            StatusMenuTab::MissionLog => {
+                self.cached_skill_hit_rects.clear();
+                self.sync_mission_log_tab_projection(player, &tabs.mission_log)?;
+            }
+            StatusMenuTab::Map => {
+                self.cached_skill_hit_rects.clear();
+                self.sync_map_tab_projection(player, &tabs.map)?;
+            }
+            StatusMenuTab::BadassRank => {
+                self.cached_skill_hit_rects.clear();
+                self.sync_badass_rank_tab_projection(player, &tabs.badass_rank)?;
+            }
+        }
+
+        if self.has_real_layout {
+            self.visual_layout.close_button_rect = self
+                .read_bounds_root(player, "header.pcCloseButton")?
+                .map(|b| self.project_movie_bounds_to_stage(b));
+            for idx in 0..5 {
+                self.visual_layout.nav_tab_rects[idx] = self
+                    .read_bounds_root(player, &format!("header.nav{}", idx + 1))?
+                    .map(|b| self.project_movie_bounds_to_stage(b));
+            }
+        }
+
+        self.applied_tab = Some(tab);
+        self.applied_tab_revision = Some(rev);
+        Ok(true)
+    }
+
+    fn apply_header_tab_selection(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        tab: StatusMenuTab,
+    ) -> Result<(), MovieError> {
+        if self.hovered_nav_tab == Some(tab.index()) {
+            self.hovered_nav_tab = None;
+        }
+        for candidate in StatusMenuTab::ALL {
+            let frame = if candidate == tab {
+                "selected"
+            } else if self.hovered_nav_tab == Some(candidate.index()) {
+                "over"
+            } else {
+                "up"
+            };
+            let clip = format!("header.{}", candidate.nav_clip_name());
+            let _ = self.goto_and_stop_label(player, Some(&clip), frame);
+        }
+        self.set_string(player, "activeTab", tab.frame_label())?;
+        Ok(())
+    }
+
+    fn hide_inventory_panels_for_tab(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<(), MovieError> {
+        self.set_bool(player, "inventory._visible", false)?;
+        for clip in CHROME_HIDDEN_INVENTORY_CLIPS {
+            if self.inv_keys.is_empty() || self.inv_keys.contains(*clip) {
+                self.set_bool(player, &format!("inventory.{clip}._visible"), false)?;
+            }
+        }
+        self.invoke_raw(player, "inventory.mainCard.SetVisible_", &[AsValue::Bool(false)])?;
+        self.invoke_raw(player, "inventory.compareCard.SetVisible_", &[AsValue::Bool(false)])?;
+        Ok(())
+    }
+
+    /// Rebuilds the clean Scaleform `_root.owTabPanel` container (`UNVERIFIED` host projection).
+    fn reset_tab_panel_clip(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        if self.tab_panel_visible {
+            let _ = self.invoke_raw(player, "owTabPanel.removeMovieClip", &[]);
+        }
+        self.invoke_raw(
+            player,
+            "createEmptyMovieClip",
+            &[AsValue::String("owTabPanel".to_string()), AsValue::Number(5500.0)],
+        )?;
+        self.set_bool(player, "owTabPanel._visible", true)?;
+        self.tab_panel_visible = true;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_panel_box(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip_name: &str,
+        depth: u32,
+        rect: [f32; 4],
+        fill_rgb: u32,
+        fill_alpha: f64,
+        border_rgb: u32,
+        border_thickness: f64,
+    ) -> Result<(), MovieError> {
+        let path = format!("owTabPanel.{clip_name}");
+        self.invoke_raw(
+            player,
+            "owTabPanel.createEmptyMovieClip",
+            &[
+                AsValue::String(clip_name.to_string()),
+                AsValue::Number(f64::from(depth)),
+            ],
+        )?;
+        let (x0, y0, x1, y1) = (
+            f64::from(rect[0]),
+            f64::from(rect[1]),
+            f64::from(rect[2]),
+            f64::from(rect[3]),
+        );
+        self.invoke_raw(
+            player,
+            &format!("{path}.lineStyle"),
+            &[
+                AsValue::Number(border_thickness),
+                AsValue::Number(f64::from(border_rgb)),
+                AsValue::Number(92.0),
+            ],
+        )?;
+        self.invoke_raw(
+            player,
+            &format!("{path}.beginFill"),
+            &[AsValue::Number(f64::from(fill_rgb)), AsValue::Number(fill_alpha)],
+        )?;
+        self.invoke_raw(player, &format!("{path}.moveTo"), &[AsValue::Number(x0), AsValue::Number(y0)])?;
+        self.invoke_raw(player, &format!("{path}.lineTo"), &[AsValue::Number(x1), AsValue::Number(y0)])?;
+        self.invoke_raw(player, &format!("{path}.lineTo"), &[AsValue::Number(x1), AsValue::Number(y1)])?;
+        self.invoke_raw(player, &format!("{path}.lineTo"), &[AsValue::Number(x0), AsValue::Number(y1)])?;
+        self.invoke_raw(player, &format!("{path}.lineTo"), &[AsValue::Number(x0), AsValue::Number(y0)])?;
+        self.invoke_raw(player, &format!("{path}.endFill"), &[])?;
+        Ok(())
+    }
+
+    fn draw_panel_text(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        field_name: &str,
+        depth: u32,
+        rect: [f32; 4],
+        html: &str,
+    ) -> Result<(), MovieError> {
+        let path = format!("owTabPanel.{field_name}");
+        self.invoke_raw(
+            player,
+            "owTabPanel.createTextField",
+            &[
+                AsValue::String(field_name.to_string()),
+                AsValue::Number(f64::from(depth)),
+                AsValue::Number(f64::from(rect[0])),
+                AsValue::Number(f64::from(rect[1])),
+                AsValue::Number(f64::from((rect[2] - rect[0]).max(1.0))),
+                AsValue::Number(f64::from((rect[3] - rect[1]).max(1.0))),
+            ],
+        )?;
+        self.set_bool(player, &format!("{path}.embedFonts"), true)?;
+        self.set_bool(player, &format!("{path}.html"), true)?;
+        self.set_bool(player, &format!("{path}.multiline"), true)?;
+        self.set_bool(player, &format!("{path}.wordWrap"), true)?;
+        self.set_bool(player, &format!("{path}.selectable"), false)?;
+        self.set_string(player, &format!("{path}.htmlText"), html)?;
+        Ok(())
+    }
+
+    fn set_tab_footer_hints(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        hints: &[&str],
+    ) -> Result<(), MovieError> {
+        let mut markup = String::new();
+        for (idx, label) in hints.iter().enumerate() {
+            if idx > 0 {
+                markup.push_str("   ");
+            }
+            markup.push_str(&format!(
+                "<font color=\"#{CARD_TEXT_COLOUR:06x}\">{}</font>",
+                escape_flash_html(label)
+            ));
+        }
+        let html = format!(
+            "<p align=\"center\"><font face=\"$WillowBody\" size=\"15\">{markup}</font></p>"
+        );
+        self.set_bool(player, "tooltips._visible", true)?;
+        self.set_string(player, "tooltips.tooltips.htmlText", &html)?;
+        Ok(())
+    }
+
+    /// Drives the interactive Maya Skills Tree projection (`Motion`, `Harmony`, `Cataclysm` +
+    /// `Phaselock`) inside `_root.owTabPanel` and exports `ow_status_tab.skills.*` + projected
+    /// skill node hitboxes (`UNVERIFIED` host projection).
+    fn sync_skills_tab_projection(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        skills: &MayaSkillTreeState,
+    ) -> Result<(), MovieError> {
+        // Export deterministic AVM1 variables for runtime observers and headless tests.
+        self.set_number(
+            player,
+            "ow_status_tab.skills.available_points",
+            f64::from(skills.available_points()),
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.skills.total_spent",
+            f64::from(skills.total_points_spent()),
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.skills.player_level",
+            f64::from(skills.player_level()),
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.skills.action_skill_rank",
+            f64::from(skills.action_skill().rank),
+        )?;
+        self.set_bool(
+            player,
+            "ow_status_tab.skills.action_skill_unlocked",
+            skills.action_skill_unlocked(),
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.skills.selected_tree",
+            skills.selected_tree() as f64,
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.skills.cursor_index",
+            skills.cursor_index() as f64,
+        )?;
+        self.set_bool(
+            player,
+            "ow_status_tab.skills.action_skill_selected",
+            skills.is_action_skill_selected(),
+        )?;
+        self.set_bool(
+            player,
+            "ow_status_tab.skills.overview_mode",
+            skills.overview_mode(),
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.skills.revision",
+            skills.revision() as f64,
+        )?;
+        for (idx, branch) in skills.branches().iter().enumerate() {
+            self.set_string(
+                player,
+                &format!("ow_status_tab.skills.branch{idx}_name"),
+                &branch.name,
+            )?;
+            self.set_number(
+                player,
+                &format!("ow_status_tab.skills.branch{idx}_points"),
+                f64::from(branch.points_spent()),
+            )?;
+        }
+        if let Some(sel) = skills.selected_skill_desc() {
+            self.set_string(player, "ow_status_tab.skills.selected_name", &sel.name)?;
+            self.set_number(
+                player,
+                "ow_status_tab.skills.selected_rank",
+                f64::from(sel.rank),
+            )?;
+            self.set_number(
+                player,
+                "ow_status_tab.skills.selected_max_rank",
+                f64::from(sel.max_rank),
+            )?;
+        }
+
+        // Rebuild projected hitboxes (even on synthetic mocks without getBounds geometry).
+        let tilt = self.visual_layout.tilt;
+        self.cached_skill_hit_rects.clear();
+        let action_movie = status_tabs::action_skill_movie_rect();
+        self.cached_skill_hit_rects.push((
+            ACTION_SKILL_TREE_INDEX,
+            0,
+            status_tabs::project_movie_rect(tilt, action_movie),
+        ));
+        for (tree_idx, branch) in skills.branches().iter().enumerate() {
+            for (node_idx, node) in branch.nodes.iter().enumerate() {
+                let movie_rect =
+                    status_tabs::skill_node_movie_rect(tree_idx, node.tier, node.column);
+                self.cached_skill_hit_rects.push((
+                    tree_idx,
+                    node_idx,
+                    status_tabs::project_movie_rect(tilt, movie_rect),
+                ));
+            }
+        }
+
+        // Draw clean ECHO Scaleform projection clips inside `_root.owTabPanel` (UNVERIFIED).
+        self.reset_tab_panel_clip(player)?;
+        let mut depth = 10u32;
+
+        // 1. Top Phaselock Action Skill plate.
+        let action = skills.action_skill();
+        let action_border = if skills.is_action_skill_selected() {
+            BAND_COLOUR
+        } else if skills.action_skill_unlocked() {
+            0x4ED47A
+        } else if skills.available_points() > 0 {
+            0x48B8E8
+        } else {
+            0x445668
+        };
+        let action_fill = if skills.action_skill_unlocked() {
+            0x183850
+        } else {
+            0x101C28
+        };
+        self.draw_panel_box(
+            player,
+            "actionBg",
+            depth,
+            action_movie,
+            action_fill,
+            84.0,
+            action_border,
+            if skills.is_action_skill_selected() { 3.0 } else { 1.5 },
+        )?;
+        depth += 1;
+        let action_html = format_flash_font(
+            &format!(
+                "<b>{}</b>  ({}/{})",
+                escape_flash_html(&action.name),
+                action.rank,
+                action.max_rank
+            ),
+            18,
+            if skills.action_skill_unlocked() {
+                0x8EF0B0
+            } else {
+                CARD_TEXT_COLOUR
+            },
+            Some("center"),
+        );
+        self.draw_panel_text(
+            player,
+            "actionLbl",
+            depth,
+            [
+                action_movie[0] + 8.0,
+                action_movie[1] + 12.0,
+                action_movie[2] - 8.0,
+                action_movie[3] - 6.0,
+            ],
+            &action_html,
+        )?;
+        depth += 1;
+
+        // 2. Left Skill Info Box (selected skill, lock status, available points).
+        let info_rect = status_tabs::skill_info_box_movie_rect();
+        self.draw_panel_box(player, "infoBg", depth, info_rect, 0x0D1A28, 86.0, 0x3A88B8, 2.0)?;
+        depth += 1;
+        let info_body = if let Some(sel) = skills.selected_skill_desc() {
+            let status_line = if !sel.is_action_skill && !skills.action_skill_unlocked() {
+                "<font color=\"#e84848\">Unlock Phaselock first (1 pt)</font>".to_string()
+            } else if let Some((cur, req)) = skills.selected_tier_lock() {
+                format!(
+                    "<font color=\"#e84848\">Tier locked: {cur}/{req} pts in tree</font>"
+                )
+            } else if sel.rank >= sel.max_rank {
+                "<font color=\"#d8a828\">MAX RANK</font>".to_string()
+            } else if skills.available_points() > 0 {
+                "<font color=\"#70e038\">Ready to allocate (+1 pt)</font>".to_string()
+            } else {
+                "<font color=\"#788896\">No skill points available</font>".to_string()
+            };
+            format!(
+                "<b>SIREN — LV {}</b>\nSKILL POINTS: <b>{}</b>  (SPENT: {})\n\n<b>{}</b>\nRank: {}/{}\n{}\n\n{}",
+                skills.player_level(),
+                skills.available_points(),
+                skills.total_points_spent(),
+                escape_flash_html(&sel.name),
+                sel.rank,
+                sel.max_rank,
+                status_line,
+                escape_flash_html(&sel.summary),
+            )
+        } else {
+            format!(
+                "<b>SIREN — LV {}</b>\nSKILL POINTS: <b>{}</b>",
+                skills.player_level(),
+                skills.available_points(),
+            )
+        };
+        let info_html = format_flash_font(&info_body, 15, CARD_TEXT_COLOUR, Some("left"));
+        self.draw_panel_text(
+            player,
+            "infoTxt",
+            depth,
+            [
+                info_rect[0] + 14.0,
+                info_rect[1] + 14.0,
+                info_rect[2] - 14.0,
+                info_rect[3] - 14.0,
+            ],
+            &info_html,
+        )?;
+        depth += 1;
+
+        // 3. Three Maya skill trees (`Motion`, `Harmony`, `Cataclysm`).
+        for (tree_idx, branch) in skills.branches().iter().enumerate() {
+            let panel = status_tabs::skill_tree_panel_movie_rect(tree_idx);
+            let is_active_tree =
+                !skills.is_action_skill_selected() && skills.selected_tree() == tree_idx;
+            self.draw_panel_box(
+                player,
+                &format!("treeBg{tree_idx}"),
+                depth,
+                panel,
+                0x0C1724,
+                if is_active_tree || skills.overview_mode() {
+                    84.0
+                } else {
+                    68.0
+                },
+                if is_active_tree {
+                    branch.accent_rgb
+                } else {
+                    0x2D4B66
+                },
+                if is_active_tree { 2.5 } else { 1.2 },
+            )?;
+            depth += 1;
+
+            let hdr_html = format_flash_font(
+                &format!(
+                    "<b>{}</b>  ({})",
+                    escape_flash_html(&branch.name.to_uppercase()),
+                    branch.points_spent()
+                ),
+                16,
+                branch.accent_rgb,
+                Some("center"),
+            );
+            self.draw_panel_text(
+                player,
+                &format!("treeHdr{tree_idx}"),
+                depth,
+                [panel[0] + 6.0, panel[1] + 8.0, panel[2] - 6.0, panel[1] + 36.0],
+                &hdr_html,
+            )?;
+            depth += 1;
+
+            for (node_idx, node) in branch.nodes.iter().enumerate() {
+                let rect = status_tabs::skill_node_movie_rect(tree_idx, node.tier, node.column);
+                let unlocked = skills.is_tier_unlocked(tree_idx, node.tier);
+                let selected = is_active_tree && skills.cursor_index() == node_idx;
+                let maxed = node.rank >= node.max_rank;
+                let (fill, border, text_col) = if selected {
+                    (0x284A68, BAND_COLOUR, 0xFFFFFF)
+                } else if maxed {
+                    (0x2A3B1E, 0xD8A828, 0xF8E898)
+                } else if node.rank > 0 {
+                    (0x193B4E, branch.accent_rgb, 0xE6F6FF)
+                } else if unlocked {
+                    (0x142636, 0x4E7898, CARD_TEXT_COLOUR)
+                } else {
+                    (0x0B121A, 0x283542, HINT_DISABLED_COLOUR)
+                };
+                self.draw_panel_box(
+                    player,
+                    &format!("n_{tree_idx}_{node_idx}"),
+                    depth,
+                    rect,
+                    fill,
+                    if unlocked { 86.0 } else { 58.0 },
+                    border,
+                    if selected { 2.5 } else { 1.2 },
+                )?;
+                depth += 1;
+
+                let cell_html = format_flash_font(
+                    &format!("{}/{}", node.rank, node.max_rank),
+                    13,
+                    text_col,
+                    Some("center"),
+                );
+                self.draw_panel_text(
+                    player,
+                    &format!("t_{tree_idx}_{node_idx}"),
+                    depth,
+                    [rect[0] + 2.0, rect[1] + 18.0, rect[2] - 2.0, rect[3] - 4.0],
+                    &cell_html,
+                )?;
+                depth += 1;
+            }
+        }
+
+        self.set_tab_footer_hints(
+            player,
+            &[
+                "[Click / Enter] Spend Point",
+                "[Arrows] Navigate",
+                "[Q] Overview",
+                "[R] Respec",
+                "[Esc] Close",
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn sync_mission_log_tab_projection(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        view: &MissionLogTabView,
+    ) -> Result<(), MovieError> {
+        let completed_obj = view.objectives.iter().filter(|o| o.completed).count();
+        self.set_string(
+            player,
+            "ow_status_tab.mission_log.title",
+            &view.active_mission_title,
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.mission_log.level",
+            f64::from(view.active_mission_level),
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.mission_log.objective_count",
+            view.objectives.len() as f64,
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.mission_log.completed_objectives",
+            completed_obj as f64,
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.mission_log.player_level",
+            f64::from(view.player_level),
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.mission_log.xp_percent",
+            f64::from(view.xp_percent),
+        )?;
+
+        self.reset_tab_panel_clip(player)?;
+        let panel = [140.0f32, 118.0, 1140.0, 616.0];
+        self.draw_panel_box(player, "missionBg", 10, panel, 0x0C1826, 86.0, 0x3A88B8, 2.0)?;
+
+        let title = if view.active_mission_title.is_empty() {
+            "No Active Mission"
+        } else {
+            &view.active_mission_title
+        };
+        let mut body = format!(
+            "<b>MISSION LOG</b>   (LV {} — XP {}%)\n\n<b>{}</b>",
+            view.player_level.max(1),
+            view.xp_percent.min(100),
+            escape_flash_html(title),
+        );
+        if view.active_mission_level > 0 {
+            body.push_str(&format!("  [Mission Lv {}]", view.active_mission_level));
+        }
+        if !view.active_mission_summary.is_empty() {
+            body.push_str(&format!("\n{}\n", escape_flash_html(&view.active_mission_summary)));
+        }
+        if !view.objectives.is_empty() {
+            body.push_str("\n<b>OBJECTIVES</b>\n");
+            for obj in &view.objectives {
+                let mark = if obj.completed { "[x]" } else { "[ ]" };
+                let prog = match obj.progress {
+                    Some((cur, max)) if max > 0 => format!(" ({cur}/{max})"),
+                    _ => String::new(),
+                };
+                let opt = if obj.optional { " [Optional]" } else { "" };
+                body.push_str(&format!(
+                    "  {mark} {}{prog}{opt}\n",
+                    escape_flash_html(&obj.label)
+                ));
+            }
+        }
+        let html = format_flash_font(&body, 16, CARD_TEXT_COLOUR, Some("left"));
+        self.draw_panel_text(
+            player,
+            "missionTxt",
+            11,
+            [panel[0] + 22.0, panel[1] + 20.0, panel[2] - 22.0, panel[3] - 20.0],
+            &html,
+        )?;
+        self.set_tab_footer_hints(player, &["[1-5 / , .] Switch Tab", "[Esc] Close"])?;
+        Ok(())
+    }
+
+    fn sync_map_tab_projection(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        view: &MapTabView,
+    ) -> Result<(), MovieError> {
+        let cardinal = status_tabs::compass_cardinal(view.compass_heading_deg);
+        self.set_string(player, "ow_status_tab.map.map_name", &view.map_name)?;
+        self.set_number(
+            player,
+            "ow_status_tab.map.player_x",
+            f64::from(view.player_position[0]),
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.map.player_y",
+            f64::from(view.player_position[1]),
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.map.player_z",
+            f64::from(view.player_position[2]),
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.map.compass_heading_deg",
+            f64::from(view.compass_heading_deg),
+        )?;
+        self.set_string(player, "ow_status_tab.map.compass_cardinal", cardinal)?;
+        self.set_number(
+            player,
+            "ow_status_tab.map.zoom_percent",
+            f64::from(view.zoom_percent),
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.map.landmark_count",
+            view.landmarks.len() as f64,
+        )?;
+
+        self.reset_tab_panel_clip(player)?;
+        let panel = [140.0f32, 118.0, 1140.0, 616.0];
+        self.draw_panel_box(player, "mapBg", 10, panel, 0x0B1A26, 86.0, 0x3AA8D8, 2.0)?;
+
+        let map_label = if view.map_name.is_empty() {
+            "Unknown Zone"
+        } else {
+            &view.map_name
+        };
+        let round_i64 = |v: f32| -> i64 {
+            if v.is_finite() {
+                v.round() as i64
+            } else {
+                0
+            }
+        };
+        let mut body = format!(
+            "<b>TACTICAL MAP — {}</b>\n\nPosition: X={}  Y={}  Z={}\nHeading: {} deg ({cardinal})   Zoom: {}%\n",
+            escape_flash_html(map_label),
+            round_i64(view.player_position[0]),
+            round_i64(view.player_position[1]),
+            round_i64(view.player_position[2]),
+            round_i64(view.compass_heading_deg.rem_euclid(360.0)),
+            round_i64(view.zoom_percent),
+        );
+        if !view.landmarks.is_empty() {
+            body.push_str("\n<b>LANDMARKS</b>\n");
+            for lm in view.landmarks.iter().take(10) {
+                body.push_str(&format!(
+                    "  • {} [{}] ({}, {})\n",
+                    escape_flash_html(&lm.label),
+                    escape_flash_html(&lm.kind),
+                    round_i64(lm.position[0]),
+                    round_i64(lm.position[1]),
+                ));
+            }
+        }
+        let html = format_flash_font(&body, 16, CARD_TEXT_COLOUR, Some("left"));
+        self.draw_panel_text(
+            player,
+            "mapTxt",
+            11,
+            [panel[0] + 22.0, panel[1] + 20.0, panel[2] - 22.0, panel[3] - 20.0],
+            &html,
+        )?;
+        self.set_tab_footer_hints(player, &["[1-5 / , .] Switch Tab", "[Esc] Close"])?;
+        Ok(())
+    }
+
+    fn sync_badass_rank_tab_projection(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        view: &BadassRankTabView,
+    ) -> Result<(), MovieError> {
+        self.set_number(
+            player,
+            "ow_status_tab.badass_rank.rank",
+            f64::from(view.badass_rank),
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.badass_rank.tokens",
+            f64::from(view.badass_tokens),
+        )?;
+        self.set_bool(
+            player,
+            "ow_status_tab.badass_rank.bonus_stats_enabled",
+            view.bonus_stats_enabled,
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.badass_rank.stat_bonus_count",
+            view.stat_bonuses.len() as f64,
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.badass_rank.challenges_completed",
+            f64::from(view.challenges_completed),
+        )?;
+        self.set_number(
+            player,
+            "ow_status_tab.badass_rank.challenges_total",
+            f64::from(view.challenges_total),
+        )?;
+
+        self.reset_tab_panel_clip(player)?;
+        let panel = [140.0f32, 118.0, 1140.0, 616.0];
+        self.draw_panel_box(player, "badassBg", 10, panel, 0x121826, 86.0, 0xD8A828, 2.0)?;
+
+        let status_lbl = if view.bonus_stats_enabled {
+            "ENABLED"
+        } else {
+            "DISABLED"
+        };
+        let mut body = format!(
+            "<b>BADASS RANK &amp; CHALLENGES</b>\n\nBadass Rank: <b>{}</b>   Tokens: <b>{}</b>   Bonus Stats: <b>{status_lbl}</b>\nChallenges: {}/{}\n",
+            view.badass_rank,
+            view.badass_tokens,
+            view.challenges_completed,
+            view.challenges_total,
+        );
+        if !view.stat_bonuses.is_empty() {
+            body.push_str("\n<b>BONUS STATS</b>\n");
+            for stat in &view.stat_bonuses {
+                let sign = if stat.bonus_percent_tenths >= 0 { "+" } else { "-" };
+                let abs_t = stat.bonus_percent_tenths.unsigned_abs();
+                body.push_str(&format!(
+                    "  • {}: {sign}{}.{}%\n",
+                    escape_flash_html(&stat.stat_name),
+                    abs_t / 10,
+                    abs_t % 10,
+                ));
+            }
+        }
+        let html = format_flash_font(&body, 16, CARD_TEXT_COLOUR, Some("left"));
+        self.draw_panel_text(
+            player,
+            "badassTxt",
+            11,
+            [panel[0] + 22.0, panel[1] + 20.0, panel[2] - 22.0, panel[3] - 20.0],
+            &html,
+        )?;
+        self.set_tab_footer_hints(player, &["[1-5 / , .] Switch Tab", "[Esc] Close"])?;
         Ok(())
     }
 
@@ -3613,6 +4559,9 @@ impl Bl2InventoryDriver {
     }
 }
 
+/// Alias for [`Bl2InventoryDriver`] reflecting multi-tab `UI_StatusMenu.StatusMenu` ownership.
+pub type StatusMenuMovieDriver = Bl2InventoryDriver;
+
 fn build_backpack_entries<'a>(view: &'a InventoryOverlayView) -> Vec<BackpackEntry<'a>> {
     let mut entries: Vec<BackpackEntry<'a>> = Vec::with_capacity(
         view.backpack_rows.len()
@@ -5161,5 +6110,365 @@ mod tests {
                 "tilted tooltip glyph bottom at x={sample_x} ({sy}) must stay cleanly inside 720p"
             );
         }
+    }
+
+    #[test]
+    fn status_menu_tabs_cycle_and_hit_test_cover_all_five_tabs() {
+        // Verify exact BL2 5-tab top-bar order (header.nav1..nav5).
+        assert_eq!(
+            StatusMenuTab::ALL,
+            [
+                StatusMenuTab::MissionLog,
+                StatusMenuTab::Map,
+                StatusMenuTab::Inventory,
+                StatusMenuTab::Skills,
+                StatusMenuTab::BadassRank,
+            ]
+        );
+        for (idx, tab) in StatusMenuTab::ALL.iter().enumerate() {
+            assert_eq!(tab.index(), idx);
+            assert_eq!(StatusMenuTab::from_index(idx), Some(*tab));
+            assert_eq!(tab.nav_clip_name(), format!("nav{}", idx + 1));
+        }
+        assert_eq!(StatusMenuTab::from_index(5), None);
+
+        // Positive & negative wrap-around cycling.
+        let mut t = StatusMenuTab::Inventory;
+        t = t.cycle(1);
+        assert_eq!(t, StatusMenuTab::Skills);
+        t = t.cycle(1);
+        assert_eq!(t, StatusMenuTab::BadassRank);
+        t = t.cycle(1);
+        assert_eq!(t, StatusMenuTab::MissionLog);
+        t = t.cycle(-1);
+        assert_eq!(t, StatusMenuTab::BadassRank);
+        assert_eq!(StatusMenuTab::MissionLog.cycle(-6), StatusMenuTab::BadassRank);
+        assert_eq!(StatusMenuTab::Map.cycle(10), StatusMenuTab::Map);
+
+        // Fallback top-bar hit-testing covers all 5 tabs cleanly and misses outside / NaN.
+        for tab in StatusMenuTab::ALL {
+            let r = status_tabs::default_nav_tab_rect(tab);
+            let cx = (r[0] + r[2]) * 0.5;
+            let cy = (r[1] + r[3]) * 0.5;
+            assert_eq!(
+                status_tabs::hit_test_default_tab_bar(cx, cy),
+                Some(tab),
+                "center of default rect for {tab:?} must hit-test back to {tab:?}"
+            );
+        }
+        assert_eq!(status_tabs::hit_test_default_tab_bar(10.0, 10.0), None);
+        assert_eq!(status_tabs::hit_test_default_tab_bar(f32::NAN, 40.0), None);
+    }
+
+    #[test]
+    fn maya_skill_tree_enforces_phaselock_tier_unlocks_max_rank_respec_and_revisions() {
+        // Level 1..4: 0 earned points; Level 5: 1 earned point (TRAINING_LEVEL = 5).
+        let lv4 = MayaSkillTreeState::new_maya_fallback(4);
+        assert_eq!(lv4.available_points(), 0);
+        assert!(!lv4.action_skill_unlocked());
+        assert!(!lv4.is_tier_unlocked(0, 0));
+
+        let mut tree = MayaSkillTreeState::new_maya_fallback(12);
+        assert_eq!(tree.available_points(), 8); // Lv 12 -> 12 - 4 = 8 points
+        assert_eq!(tree.branches()[0].name, "Motion");
+        assert_eq!(tree.branches()[1].name, "Harmony");
+        assert_eq!(tree.branches()[2].name, "Cataclysm");
+        assert_eq!(tree.action_skill().name, "Phaselock");
+
+        let mut prev_rev = tree.revision();
+
+        // Attempting to spend on a tree node before unlocking Phaselock is refused with no revision bump.
+        assert!(tree.select_node(0, 0));
+        assert_ne!(tree.revision(), prev_rev);
+        prev_rev = tree.revision();
+        assert_eq!(tree.allocate_selected(), Err(SkillSpendError::ActionSkillLocked));
+        assert_eq!(tree.revision(), prev_rev);
+
+        // Unlock Phaselock (1st point): opens Tier 0 ONLY across all 3 trees, Tier 1 stays locked.
+        assert!(tree.select_action_skill());
+        assert_ne!(tree.revision(), prev_rev);
+        prev_rev = tree.revision();
+        assert_eq!(tree.allocate_selected(), Ok(1));
+        assert_ne!(tree.revision(), prev_rev);
+        prev_rev = tree.revision();
+        assert!(tree.action_skill_unlocked());
+        assert_eq!(tree.available_points(), 7);
+        assert_eq!(tree.total_points_spent(), 1);
+        for b in 0..3 {
+            assert!(tree.is_tier_unlocked(b, 0), "tier 0 must be unlocked at 0 pts in branch {b}");
+            assert!(!tree.is_tier_unlocked(b, 1), "tier 1 must stay locked at 0 pts in branch {b}");
+        }
+        // Duplicate Phaselock spend is refused (max rank = 1).
+        assert_eq!(
+            tree.allocate_selected(),
+            Err(SkillSpendError::AlreadyMaxRank { max_rank: 1 })
+        );
+        assert_eq!(tree.revision(), prev_rev);
+
+        // Tier 1 node in Motion (index 2) is locked before 5 points are invested in Motion.
+        assert_eq!(tree.branches()[0].nodes[2].tier, 1);
+        assert!(tree.select_node(0, 2));
+        prev_rev = tree.revision();
+        assert_eq!(
+            tree.allocate_selected(),
+            Err(SkillSpendError::TierLocked {
+                required_points: 5,
+                current_points: 0,
+            })
+        );
+        assert_eq!(tree.revision(), prev_rev);
+
+        // Spend 5 points on Tier 0 Motion node 0 -> hits max rank (5/5) AND unlocks Tier 1!
+        assert!(tree.select_node(0, 0));
+        for expected_rank in 1..=5u8 {
+            let r_before = tree.revision();
+            assert_eq!(tree.allocate_selected(), Ok(expected_rank));
+            assert_eq!(tree.revision(), r_before.wrapping_add(1));
+        }
+        assert_eq!(tree.points_in_tree(0), 5);
+        assert_eq!(tree.available_points(), 2);
+        assert!(tree.is_tier_unlocked(0, 1), "5 pts in Motion must unlock tier 1");
+        assert!(!tree.is_tier_unlocked(0, 2), "tier 2 requires 10 pts in Motion");
+        assert!(!tree.is_tier_unlocked(1, 1), "Harmony tier 1 must remain locked at 0 pts");
+
+        // 6th spend on maxed 5/5 node is refused with AlreadyMaxRank.
+        let r_max = tree.revision();
+        assert_eq!(
+            tree.allocate_selected(),
+            Err(SkillSpendError::AlreadyMaxRank { max_rank: 5 })
+        );
+        assert_eq!(tree.revision(), r_max);
+
+        // Spend 1 point in newly unlocked Tier 1 node (index 2).
+        assert!(tree.select_node(0, 2));
+        assert_eq!(tree.allocate_selected(), Ok(1));
+        assert_eq!(tree.points_in_tree(0), 6);
+        assert_eq!(tree.available_points(), 1);
+        assert_eq!(tree.total_points_spent(), 7);
+
+        // Respec (`refund_all`) refunds all 7 spent points, resets all ranks & tier locks, and bumps revision.
+        let r_before_respec = tree.revision();
+        let refunded = tree.refund_all();
+        assert_eq!(refunded, 7);
+        assert_ne!(tree.revision(), r_before_respec);
+        assert_eq!(tree.available_points(), 8);
+        assert_eq!(tree.total_points_spent(), 0);
+        assert_eq!(tree.points_in_tree(0), 0);
+        assert!(!tree.action_skill_unlocked());
+        assert!(!tree.is_tier_unlocked(0, 0));
+        assert!(!tree.is_tier_unlocked(0, 1));
+
+        // Second respec is a 0-refund no-op that does not bump revision.
+        let r_after_respec = tree.revision();
+        assert_eq!(tree.refund_all(), 0);
+        assert_eq!(tree.revision(), r_after_respec);
+    }
+
+    #[test]
+    fn driver_switches_all_five_tabs_drives_skills_and_diff_skips_idle_frames() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_StatusMenu/StatusMenu.swf",
+                build_synthetic_mock_status_menu_swf(),
+            ))
+            .unwrap();
+        let mut driver: StatusMenuMovieDriver = Bl2InventoryDriver::new(handle);
+        let inv_view = sample_inventory_view(false, false);
+
+        // Boot on default Inventory tab.
+        assert!(driver.tick(&mut player, &inv_view, 1.0 / 30.0).unwrap());
+        assert_eq!(driver.active_tab(), StatusMenuTab::Inventory);
+        assert!(driver.wants_inventory_3d_overlay());
+        assert_eq!(
+            driver.hit_test_skill_node(620.0, 120.0),
+            None,
+            "skill node hit-testing must be inactive on Inventory tab"
+        );
+
+        let mut tabs = StatusMenuTabState::default();
+        tabs.skills = MayaSkillTreeState::with_points(6);
+        tabs.set_mission_log(MissionLogTabView {
+            active_mission_title: "Synthetic Mission Alpha".to_string(),
+            active_mission_summary: "Inspect the plaza.".to_string(),
+            active_mission_level: 8,
+            objectives: vec![
+                MissionObjectiveView {
+                    label: "Reach the gate".to_string(),
+                    completed: true,
+                    optional: false,
+                    progress: Some((1, 1)),
+                },
+                MissionObjectiveView {
+                    label: "Check the console".to_string(),
+                    completed: false,
+                    optional: false,
+                    progress: Some((0, 1)),
+                },
+            ],
+            tracked_missions: Vec::new(),
+            player_level: 10,
+            xp_percent: 45,
+        });
+        tabs.set_map(MapTabView {
+            map_name: "Sanctuary".to_string(),
+            player_position: [120.0, -340.0, 64.0],
+            compass_heading_deg: 90.0,
+            zoom_percent: 160.0,
+            landmarks: vec![MapLandmarkView {
+                label: "Plaza".to_string(),
+                kind: "fasttravel".to_string(),
+                position: [0.0, 0.0, 0.0],
+            }],
+        });
+        tabs.set_badass_rank(BadassRankTabView {
+            badass_rank: 420,
+            badass_tokens: 3,
+            bonus_stats_enabled: true,
+            stat_bonuses: vec![BadassStatBonusView {
+                stat_name: "Maximum Health".to_string(),
+                bonus_percent_tenths: 25,
+            }],
+            challenges_completed: 7,
+            challenges_total: 40,
+        });
+
+        // 1. Switch to Skills tab: hides Inventory panels, highlights header.nav4, pushes ow_status_tab.skills.
+        tabs.set_active_tab(StatusMenuTab::Skills);
+        assert!(driver.sync_tab_view(&mut player, &tabs).unwrap());
+        assert_eq!(driver.active_tab(), StatusMenuTab::Skills);
+        assert!(!driver.wants_inventory_3d_overlay());
+        assert_eq!(
+            player.get_variable(handle, "header.nav4.frame").unwrap(),
+            AsValue::String("selected".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "header.nav3.frame").unwrap(),
+            AsValue::String("up".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "activeTab").unwrap(),
+            AsValue::String("skills".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "inventory._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "ow_status_tab.skills.available_points").unwrap(),
+            AsValue::Number(6.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "ow_status_tab.skills.action_skill_unlocked").unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // Identical Skills frame issues 0 AVM1 calls!
+        let calls_after_skills = driver.avm_calls_total();
+        assert!(!driver.sync_tab_view(&mut player, &tabs).unwrap());
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls_after_skills,
+            "unchanged Skills tab must issue 0 AVM1 calls"
+        );
+
+        // Hit-test Phaselock and Motion Tier-0 node on Skills tab.
+        let action_r = status_tabs::action_skill_movie_rect();
+        assert_eq!(
+            driver.hit_test_skill_node((action_r[0] + action_r[2]) * 0.5, (action_r[1] + action_r[3]) * 0.5),
+            Some((ACTION_SKILL_TREE_INDEX, 0))
+        );
+        let node0_r = status_tabs::skill_node_movie_rect(0, 0, 0);
+        assert_eq!(
+            driver.hit_test_skill_node((node0_r[0] + node0_r[2]) * 0.5, (node0_r[1] + node0_r[3]) * 0.5),
+            Some((0, 0))
+        );
+
+        // Spend Phaselock + 1 point in Motion -> sync updates movie variables cleanly.
+        assert_eq!(tabs.skills.allocate_action_skill(), Ok(1));
+        assert_eq!(tabs.skills.allocate_node(0, 0), Ok(1));
+        assert!(driver.sync_tab_view(&mut player, &tabs).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "ow_status_tab.skills.action_skill_unlocked").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "ow_status_tab.skills.branch0_points").unwrap(),
+            AsValue::Number(1.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "ow_status_tab.skills.available_points").unwrap(),
+            AsValue::Number(4.0)
+        );
+
+        // 2. Mission Log tab.
+        tabs.set_active_tab(StatusMenuTab::MissionLog);
+        assert!(driver.sync_tab_view(&mut player, &tabs).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "header.nav1.frame").unwrap(),
+            AsValue::String("selected".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "ow_status_tab.mission_log.title").unwrap(),
+            AsValue::String("Synthetic Mission Alpha".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "ow_status_tab.mission_log.completed_objectives").unwrap(),
+            AsValue::Number(1.0)
+        );
+
+        // 3. Map tab.
+        tabs.set_active_tab(StatusMenuTab::Map);
+        assert!(driver.sync_tab_view(&mut player, &tabs).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "header.nav2.frame").unwrap(),
+            AsValue::String("selected".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "ow_status_tab.map.map_name").unwrap(),
+            AsValue::String("Sanctuary".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "ow_status_tab.map.compass_cardinal").unwrap(),
+            AsValue::String("E".to_string())
+        );
+
+        // 4. Badass Rank tab.
+        tabs.set_active_tab(StatusMenuTab::BadassRank);
+        assert!(driver.sync_tab_view(&mut player, &tabs).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "header.nav5.frame").unwrap(),
+            AsValue::String("selected".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "ow_status_tab.badass_rank.rank").unwrap(),
+            AsValue::Number(420.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "ow_status_tab.badass_rank.tokens").unwrap(),
+            AsValue::Number(3.0)
+        );
+
+        // 5. Return to Inventory tab: restores header.nav3 + inventory._visible cleanly!
+        tabs.set_active_tab(StatusMenuTab::Inventory);
+        assert!(
+            driver
+                .sync_after_advance_with_tabs(&mut player, &inv_view, &tabs)
+                .unwrap()
+        );
+        assert_eq!(driver.active_tab(), StatusMenuTab::Inventory);
+        assert!(driver.wants_inventory_3d_overlay());
+        assert_eq!(
+            player.get_variable(handle, "header.nav3.frame").unwrap(),
+            AsValue::String("selected".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "inventory._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "owTabPanel._visible").unwrap(),
+            AsValue::Bool(false)
+        );
     }
 }
