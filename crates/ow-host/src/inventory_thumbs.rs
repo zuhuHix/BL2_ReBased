@@ -19,20 +19,25 @@
 //!   aspect-ratio fitting, scroll `clip_rect_px`, and up to 2 screen-space `card_occluders_px` (**UNVERIFIED**).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ow_assets::skeletal_lods::NativeSkeletalMesh;
-use ow_core::{DetMap, ParityMode};
+use ow_assets::skeletal_lods::{NativeSkeletalMesh, lod0_to_skeletal_mesh};
+use ow_core::{DetMap, ObjectPath, ParityMode};
 use ow_core::num::{cos_f64, pow_f64, sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::units::Rotator;
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::ObjectSpace;
+use ow_package::package::Package;
 
 use crate::anim::gpu::{SkinnedMesh, SkinnedSharedPipelines};
 use crate::frame::{
     Affine, Mat4, Placement, ToEngine, perspective_reverse_z_infinite, rotator_axes, view_matrix,
+};
+use crate::gear_visuals::{
+    ARTIFACT_GESTALT_MESH, GRENADE_GESTALT_MESH, GearVisualSpec, SHIELD_GESTALT_DEF,
+    SHIELD_GESTALT_MESH, SIREN_CLASSMOD_MESH, STARTUP_PACKAGE, assemble_gear_visual_with_cache,
 };
 use crate::inventory::{GearSlotKind, InventoryOverlayView};
 use crate::inventory_movie::{
@@ -65,6 +70,12 @@ const WEAPON_SSAA_HEIGHT: u32 = WEAPON_THUMB_HEIGHT * 2;
 pub const GEAR_ICON_WIDTH: u32 = 160;
 /// Cached gear icon height in texels (`UNVERIFIED`).
 pub const GEAR_ICON_HEIGHT: u32 = 120;
+/// Internal 2x SSAA render target width for anti-aliased 3D gear thumbnails (`320x240 -> 160x120`; `UNVERIFIED`).
+const GEAR_SSAA_WIDTH: u32 = GEAR_ICON_WIDTH * 2;
+/// Internal 2x SSAA render target height for anti-aliased 3D gear thumbnails (`UNVERIFIED`).
+const GEAR_SSAA_HEIGHT: u32 = GEAR_ICON_HEIGHT * 2;
+/// Geometry margin in output pixels around 3D gear silhouettes leaving room for dilated comic ink + drop shadow.
+const GEAR_THUMB_GEOM_MARGIN_PX: f64 = 7.0;
 
 /// Default bounded cache capacity (~64 textures, <= ~7 MiB VRAM; `UNVERIFIED` host choice).
 pub const DEFAULT_THUMB_CACHE_CAPACITY: usize = 64;
@@ -181,6 +192,43 @@ fn weapon_slot_fingerprint(slot: &LoadoutSlot) -> u64 {
     hash
 }
 
+/// Zero-allocation deterministic visual fingerprint of a 3D gear item used by [`InventoryThumbCache`]'s fast
+/// `item_id -> ThumbKey` table to validate cache hits without cloning `String`s or `Vec<String>`.
+fn gear_visual_fingerprint(
+    kind: GearSlotKind,
+    spec: &GearVisualSpec,
+    rarity_color: [f32; 3],
+) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let kind_byte = match kind {
+        GearSlotKind::Shield => 1u8,
+        GearSlotKind::GrenadeMod => 2,
+        GearSlotKind::ClassMod => 3,
+        GearSlotKind::Relic => 4,
+    };
+    fnv1a_bytes(&mut hash, &[kind_byte]);
+    for opt in [
+        spec.gestalt_def_path.as_deref(),
+        spec.gestalt_mesh_path.as_deref(),
+        spec.skeletal_mesh_path.as_deref(),
+        spec.material_path.as_deref(),
+    ] {
+        if let Some(s) = opt {
+            fnv1a_bytes(&mut hash, &[1]);
+            fnv1a_bytes(&mut hash, s.as_bytes());
+        } else {
+            fnv1a_bytes(&mut hash, &[0]);
+        }
+    }
+    fnv1a_bytes(&mut hash, &(spec.gestalt_fragments.len() as u64).to_le_bytes());
+    for f in &spec.gestalt_fragments {
+        fnv1a_bytes(&mut hash, &[0xfe]);
+        fnv1a_bytes(&mut hash, f.as_bytes());
+    }
+    fnv1a_bytes(&mut hash, &quantize_rgb(rarity_color));
+    hash
+}
+
 /// Deterministic cache key identifying an inventory thumbnail texture (`O(log N)` lookup via `BTreeMap`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ThumbKey {
@@ -199,7 +247,14 @@ pub enum ThumbKey {
         family: WeaponFamily,
         rarity_rgb: [u8; 3],
     },
-    /// Anti-aliased gear icon (shared across identical gear slot kind + rarity).
+    /// Real 3D BL2 gear item (Shield, Grenade Mod, Class Mod, or Relic) keyed by item id + visual recipe.
+    Gear3d {
+        item_id: u64,
+        kind: GearSlotKind,
+        spec: GearVisualSpec,
+        rarity_rgb: [u8; 3],
+    },
+    /// Anti-aliased 2D SDF gear fallback icon (shared across identical gear slot kind + rarity).
     Gear {
         kind: GearSlotKind,
         rarity_rgb: [u8; 3],
@@ -228,7 +283,22 @@ impl ThumbKey {
         }
     }
 
-    /// Builds the deterministic [`ThumbKey`] for a non-weapon gear slot icon.
+    /// Builds the deterministic [`ThumbKey`] for a 3D BL2 non-weapon gear item.
+    pub fn for_gear_3d(
+        item_id: u64,
+        kind: GearSlotKind,
+        spec: &GearVisualSpec,
+        rarity_color: [f32; 3],
+    ) -> Self {
+        Self::Gear3d {
+            item_id,
+            kind,
+            spec: spec.clone(),
+            rarity_rgb: quantize_rgb(rarity_color),
+        }
+    }
+
+    /// Builds the deterministic [`ThumbKey`] for a non-weapon 2D fallback gear slot icon.
     pub fn for_gear(kind: GearSlotKind, rarity_color: [f32; 3]) -> Self {
         Self::Gear {
             kind,
@@ -615,6 +685,137 @@ pub fn compute_weapon_thumb_framing(
     Ok(framing)
 }
 
+/// Per-category local alignment rotating raw `Startup.upk` gear meshes upright into studio space
+/// (`+X` primary display face, `+Z` up; **UNVERIFIED** host tuning measured against installed `Startup.upk` AABBs):
+/// - `Shield`: thin along X (`7-10 uu`), wide Y (`37-40 uu`), tall Z (`26-39 uu`) -> upright already.
+/// - `GrenadeMod`: upright along Z (`27-36 uu`) -> upright already.
+/// - `ClassMod`: `SirenClassmod01` lies flat on XY (`21.4 x 19.1 x 6.0 uu`) -> pitched `-68°` so its sculpted
+///   top cover stands heroically upright facing `+X`.
+/// - `Relic`: roughly cubic Eridian double-ring emblem (`29 x 30 x 31 uu`) -> upright already.
+fn gear_thumb_alignment(kind: GearSlotKind) -> Affine {
+    match kind {
+        GearSlotKind::ClassMod => Placement::new(
+            [0.0, 0.0, 0.0],
+            Rotator::new(deg_to_ru(-68.0), 0, 0),
+            1.0,
+            [1.0, 1.0, 1.0],
+        )
+        .affine()
+        .unwrap_or(Affine::IDENTITY),
+        GearSlotKind::Shield | GearSlotKind::GrenadeMod | GearSlotKind::Relic => Affine::IDENTITY,
+    }
+}
+
+/// Heroic 3/4 studio camera `(cam_yaw_deg, cam_pitch_deg)` tailored per [`GearSlotKind`] so Shields, Grenade
+/// Mods, Class Mods, and Relics each present their detailed front silhouette cleanly without edge-on flattening
+/// (**UNVERIFIED** host tuning).
+fn gear_thumb_camera_angles(kind: GearSlotKind) -> (f64, f64) {
+    match kind {
+        // Camera sits near +X looking toward -X with a 22° 3/4 turn & slight 10° elevation over the shield face.
+        GearSlotKind::Shield => (158.0, -10.0),
+        // 30° 3/4 turn & 14° downward pitch showcasing grenade body, spoon/cap, and payload modules.
+        GearSlotKind::GrenadeMod => (150.0, -14.0),
+        // Slight 20° 3/4 turn over the pitched-up Siren Class Mod cover.
+        GearSlotKind::ClassMod => (160.0, -10.0),
+        // Floating 3/4 isometric-ish showcase of the Eridian Relic rings & inner core.
+        GearSlotKind::Relic => (148.0, -16.0),
+    }
+}
+
+/// Computes the centered studio placement, vertex cloud, and AABB bounds for a 3D gear visual (`Shield`,
+/// `GrenadeMod`, `ClassMod`, or `Relic`).
+fn compute_centered_gear_geometry(
+    kind: GearSlotKind,
+    visual: &WeaponVisualSlot,
+) -> Result<(Affine, Vec<[f64; 3]>, [f32; 3], [f32; 3]), String> {
+    if visual.assembled.mesh.vertices.is_empty() {
+        return Err("gear mesh has no vertices".into());
+    }
+    let base_rot = gear_thumb_alignment(kind);
+
+    let mut rotated_pts: Vec<[f64; 3]> = Vec::with_capacity(visual.assembled.mesh.vertices.len());
+    let mut aabb_min = [f64::INFINITY; 3];
+    let mut aabb_max = [f64::NEG_INFINITY; 3];
+    for v in &visual.assembled.mesh.vertices {
+        let sp = bind_skinned_vertex_position(v, &visual.bind_palette);
+        let rp = base_rot.point(sp);
+        if !rp.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        for k in 0..3 {
+            if rp[k] < aabb_min[k] {
+                aabb_min[k] = rp[k];
+            }
+            if rp[k] > aabb_max[k] {
+                aabb_max[k] = rp[k];
+            }
+        }
+        rotated_pts.push(rp);
+    }
+    if rotated_pts.is_empty()
+        || !aabb_min.iter().all(|c| c.is_finite())
+        || !aabb_max.iter().all(|c| c.is_finite())
+    {
+        return Err("gear mesh has no finite vertices".into());
+    }
+
+    let center = [
+        0.5 * (aabb_min[0] + aabb_max[0]),
+        0.5 * (aabb_min[1] + aabb_max[1]),
+        0.5 * (aabb_min[2] + aabb_max[2]),
+    ];
+    let recenter = Affine {
+        rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        translation: [-center[0], -center[1], -center[2]],
+    };
+    let placement = base_rot.then(&recenter);
+    if !placement.is_finite() {
+        return Err("computed gear thumbnail placement is not finite".into());
+    }
+
+    let centered_pts: Vec<[f64; 3]> = rotated_pts
+        .iter()
+        .map(|p| [p[0] - center[0], p[1] - center[1], p[2] - center[2]])
+        .collect();
+    let centered_min = [
+        (aabb_min[0] - center[0]) as f32,
+        (aabb_min[1] - center[1]) as f32,
+        (aabb_min[2] - center[2]) as f32,
+    ];
+    let centered_max = [
+        (aabb_max[0] - center[0]) as f32,
+        (aabb_max[1] - center[1]) as f32,
+        (aabb_max[2] - center[2]) as f32,
+    ];
+    Ok((placement, centered_pts, centered_min, centered_max))
+}
+
+/// Computes the heroic 3/4 framing and camera-relative studio [`Lighting`] for a 3D non-weapon gear thumbnail
+/// (`Shield`, `GrenadeMod`, `ClassMod`, or `Relic`; **UNVERIFIED**).
+pub fn compute_gear_thumb_framing(
+    kind: GearSlotKind,
+    visual: &WeaponVisualSlot,
+    width: u32,
+    height: u32,
+) -> Result<(WeaponThumbFraming, Lighting), String> {
+    let (placement, centered_pts, centered_min, centered_max) =
+        compute_centered_gear_geometry(kind, visual)?;
+    let (cam_yaw_deg, cam_pitch_deg) = gear_thumb_camera_angles(kind);
+    compute_framing_for_points(
+        placement,
+        &centered_pts,
+        centered_min,
+        centered_max,
+        width,
+        height,
+        cam_yaw_deg,
+        cam_pitch_deg,
+        1.0,
+        GEAR_THUMB_GEOM_MARGIN_PX,
+        [0.0, 0.0],
+    )
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // 2x SSAA Alpha-Weighted Resolve + Dilated Comic Silhouette Ink & Drop Shadow Shader + WeaponThumbRenderer
 // ---------------------------------------------------------------------------------------------------------------
@@ -765,15 +966,70 @@ fn linear_channel_to_srgb(c: f32) -> f32 {
     return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
 }
 
-// Dark BL2 Inspect radial-gradient + technical 6px grid + faint concentric rings + abstract Vault chevron stand-in
-// (`tools/hud_overlay/inventory.html:47-54`, UNVERIFIED host backdrop approximation).
+fn sd_tapered_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, r0: f32, r1: f32) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let denom = max(dot(ba, ba), 1e-8);
+    let h = clamp(dot(pa, ba) / denom, 0.0, 1.0);
+    let r = mix(r0, r1, h);
+    return length(pa - ba * h) - r;
+}
+
+fn smin_cubic(a: f32, b: f32, k: f32) -> f32 {
+    let h = max(k - abs(a - b), 0.0) / max(k, 1e-6);
+    return min(a, b) - h * h * h * k * (1.0 / 6.0);
+}
+
+fn vault_arch_pt(t: f32, r: f32) -> vec2<f32> {
+    // Quadratic Bezier leg from pointed apex at top inner ring -> flared foot at lower-right ring junction.
+    let a = vec2<f32>(0.0, -0.96) * r;
+    let b = vec2<f32>(0.18, -0.10) * r;
+    let c = vec2<f32>(0.65, 0.77) * r;
+    let u = 1.0 - t;
+    return u * u * a + 2.0 * u * t * b + t * t * c;
+}
+
+fn vault_arch_radius(t: f32, r: f32) -> f32 {
+    // Bold tapered Vault arch leg: sleek apex flaring gracefully into the lower ring junction.
+    return r * mix(0.088, 0.132, pow(clamp(t, 0.0, 1.0), 0.72));
+}
+
+// Resolution-independent Borderlands 2 Vault Symbol SDF: bold circular outer Vault ring unioned with the
+// iconic symmetric curved inverted-V Vault arch (clean apex meeting the upper ring, curved flaring legs
+// joining the lower-left and lower-right ring junctions; UNVERIFIED procedural clean-room SDF).
+fn sd_bl2_vault_symbol(p: vec2<f32>, r: f32) -> f32 {
+    let dist_center = length(p);
+    let ring_half_thick = r * 0.095;
+    let d_ring = abs(dist_center - r) - ring_half_thick;
+
+    // Evaluate symmetric right half (q.x >= 0) along 8 quadratic Bezier segments for smooth curved legs.
+    let q = vec2<f32>(abs(p.x), p.y);
+    var d_arch = 1e6;
+    var p0 = vault_arch_pt(0.0, r);
+    var w0 = vault_arch_radius(0.0, r);
+    for (var i = 1; i <= 8; i = i + 1) {
+        let t1 = f32(i) * 0.125;
+        let p1 = vault_arch_pt(t1, r);
+        let w1 = vault_arch_radius(t1, r);
+        d_arch = min(d_arch, sd_tapered_segment(q, p0, p1, w0, w1));
+        p0 = p1;
+        w0 = w1;
+    }
+
+    // Clip arch legs cleanly inside the outer ring midline and fillet-union with the ring.
+    let d_arch_clipped = max(d_arch, dist_center - r);
+    return smin_cubic(d_ring, d_arch_clipped, r * 0.030);
+}
+
+// Dark BL2 Inspect radial slate backdrop + faint 6px ECHO technical grid + concentric pulse rings +
+// authentic beveled procedural Borderlands 2 Vault Arch SDF (resolution-independent at 720p/1080p/4K; UNVERIFIED).
 fn inspect_backdrop_linear(px: vec2<f32>) -> vec3<f32> {
     let uv = px * params.viewport.zw;
-    // Radial slate-charcoal gradient: #50515a at (50%, 5%) -> #35363b at 50% -> #0b0c12 at edges.
-    let g_delta = vec2<f32>((uv.x - 0.50) / 0.85, (uv.y - 0.05) / 1.10);
+    // Soft dark slate radial gradient: #4c4e57 at (50%, 6%) -> #2e3037 at mid -> #0b0c12 at edges.
+    let g_delta = vec2<f32>((uv.x - 0.50) / 0.85, (uv.y - 0.06) / 1.12);
     let g_r = clamp(length(g_delta), 0.0, 1.0);
-    let top_col = vec3<f32>(0.314, 0.318, 0.353);
-    let mid_col = vec3<f32>(0.208, 0.212, 0.231);
+    let top_col = vec3<f32>(0.298, 0.306, 0.341);
+    let mid_col = vec3<f32>(0.180, 0.188, 0.216);
     let bot_col = vec3<f32>(0.043, 0.047, 0.071);
     var bg_srgb = mix(top_col, mid_col, smoothstep(0.0, 0.52, g_r));
     bg_srgb = mix(bg_srgb, bot_col, smoothstep(0.45, 1.0, g_r));
@@ -781,35 +1037,54 @@ fn inspect_backdrop_linear(px: vec2<f32>) -> vec3<f32> {
     // Faint 6x6 px ECHO technical grid.
     let gx = px.x - floor(px.x / 6.0) * 6.0;
     let gy = px.y - floor(px.y / 6.0) * 6.0;
-    let grid = select(0.0, 0.018, gx < 1.0 || gy < 1.0);
+    let grid = select(0.0, 0.015, gx < 1.0 || gy < 1.0);
 
-    // Three faint concentric rings + soft radial ripple around (52.7%, 48%).
+    // Subtle concentric pulse rings + soft radial ripple around the Vault emblem center.
     let aspect = params.viewport.x * params.viewport.w;
-    let center = vec2<f32>(0.527, 0.48);
+    let center = vec2<f32>(0.520, 0.495);
     let d_emblem = vec2<f32>((uv.x - center.x) * aspect, uv.y - center.y);
     let r_emblem = length(d_emblem);
-    let ring1 = exp(-pow((r_emblem - 0.42) * 140.0, 2.0)) * 0.050;
-    let ring2 = exp(-pow((r_emblem - 0.30) * 150.0, 2.0)) * 0.042;
-    let ring3 = exp(-pow((r_emblem - 0.165) * 160.0, 2.0)) * 0.036;
-    let wave = (0.5 + 0.5 * cos(r_emblem * 48.0)) * 0.014 * (1.0 - smoothstep(0.2, 0.85, r_emblem));
+    let ring1 = exp(-pow((r_emblem - 0.475) * 145.0, 2.0)) * 0.042;
+    let ring2 = exp(-pow((r_emblem - 0.415) * 155.0, 2.0)) * 0.032;
+    let ring3 = exp(-pow((r_emblem - 0.215) * 165.0, 2.0)) * 0.022;
+    let wave = (0.5 + 0.5 * cos(r_emblem * 46.0)) * 0.011 * (1.0 - smoothstep(0.28, 0.90, r_emblem));
 
-    // Faint abstract geometric Vault-style arch & V chevron inside the inner ring (own-drawn stand-in).
-    var emblem = 0.0;
-    if (r_emblem < 0.168) {
-        let ax = abs(d_emblem.x);
-        // Slanted chevron legs meeting near top of inner ring: y ≈ -0.14 + ax * 1.85.
-        let leg_dist = abs(d_emblem.y - (-0.135 + ax * 1.80));
-        let leg_line = (1.0 - smoothstep(0.008, 0.016, leg_dist))
-            * step(-0.14, d_emblem.y)
-            * step(d_emblem.y, 0.125);
-        // Short lower crossbar notch.
-        let bar_dist = abs(d_emblem.y - 0.045);
-        let bar_line = (1.0 - smoothstep(0.006, 0.013, bar_dist)) * step(ax, 0.068);
-        emblem = max(leg_line, bar_line * 0.75) * 0.040;
+    let base_add = grid + ring1 + ring2 + ring3 + wave;
+    var srgb = bg_srgb + vec3<f32>(base_add * 0.92, base_add * 0.96, base_add * 1.06);
+
+    // Authentic beveled Borderlands 2 Vault Symbol SDF (resolution-independent AA via 1/viewport_height).
+    let vault_r = 0.345;
+    let aa = max(params.viewport.w * 1.35, 0.00075);
+    let d_vault = sd_bl2_vault_symbol(d_emblem, vault_r);
+
+    // Soft recessed drop shadow behind the Vault symbol so it reads crisply against the slate gradient.
+    let d_shadow = sd_bl2_vault_symbol(d_emblem - vec2<f32>(0.007, 0.010), vault_r);
+    let shadow_mask = (1.0 - smoothstep(-0.005, 0.026, d_shadow)) * smoothstep(-aa, aa * 2.0, d_vault);
+    srgb = srgb - vec3<f32>(0.042, 0.045, 0.054) * shadow_mask;
+
+    // Subtle metallic Vault fill with upper-left bevel highlight and lower-right engraved bevel shadow.
+    let fill = 1.0 - smoothstep(-aa, aa, d_vault);
+    if (fill > 0.001) {
+        let eps = vault_r * 0.018;
+        let d_tl = sd_bl2_vault_symbol(d_emblem + vec2<f32>(-eps, -eps), vault_r);
+        let d_br = sd_bl2_vault_symbol(d_emblem + vec2<f32>(eps, eps), vault_r);
+        let bevel = clamp((d_br - d_tl) / (2.0 * eps), -1.0, 1.0);
+
+        // Edge bevel band strongest near the Vault rim, flattening smoothly across the broad interior stroke.
+        let rim_band = 1.0 - smoothstep(0.0, vault_r * 0.058, -d_vault);
+        let hi = max(bevel, 0.0) * rim_band * 0.088;
+        let lo = max(-bevel, 0.0) * rim_band * 0.056;
+        // Subtle vertical brushed sheen across the emblem face.
+        let sheen = (0.5 - clamp(d_emblem.y / (vault_r * 2.2), -0.5, 0.5)) * 0.028;
+        let body_lift = 0.068 + sheen + hi - lo;
+        srgb = srgb + vec3<f32>(body_lift * 0.94, body_lift * 0.98, body_lift * 1.08) * fill;
     }
 
-    let add = grid + ring1 + ring2 + ring3 + wave + emblem;
-    return srgb_to_linear_rgb(bg_srgb + vec3<f32>(add * 0.92, add * 0.96, add * 1.05));
+    // Crisp hairline specular rim just along the outer Vault border.
+    let edge_line = exp(-pow(d_vault / (aa * 1.55), 2.0)) * 0.036;
+    srgb = srgb + vec3<f32>(edge_line * 0.90, edge_line * 0.96, edge_line * 1.08);
+
+    return srgb_to_linear_rgb(srgb);
 }
 
 fn shade_inspect_linear(px: vec2<f32>) -> vec3<f32> {
@@ -882,6 +1157,8 @@ struct CachedInspectMesh {
     centered_pts: Vec<[f64; 3]>,
     aabb_min: [f32; 3],
     aabb_max: [f32; 3],
+    base_yaw_deg: f64,
+    base_pitch_deg: f64,
     skinned_once: bool,
 }
 
@@ -1051,6 +1328,55 @@ impl InspectWeaponPass {
             centered_pts,
             aabb_min,
             aabb_max,
+            base_yaw_deg: WEAPON_THUMB_CAM_YAW_DEG,
+            base_pitch_deg: WEAPON_THUMB_CAM_PITCH_DEG,
+            skinned_once: false,
+        });
+        Ok(true)
+    }
+
+    /// Uploads and caches a 3D non-weapon gear visual (`Shield`, `GrenadeMod`, `ClassMod`, or `Relic`) under
+    /// `(item_id, key)` using its tailored heroic 3/4 alignment and camera orientation. Subsequent calls for
+    /// the same `(item_id, key)` are an `O(1)` no-op so interactive orbiting/zooming rebuilds nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_gear_from_visual(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        item_id: u64,
+        key: ThumbKey,
+        kind: GearSlotKind,
+        visual: &WeaponVisualSlot,
+    ) -> Result<bool, String> {
+        if let Some(existing) = self.cached_mesh.as_ref()
+            && existing.item_id == item_id
+            && existing.key == key
+        {
+            return Ok(false);
+        }
+        let (placement, centered_pts, aabb_min, aabb_max) =
+            compute_centered_gear_geometry(kind, visual)?;
+        let (base_yaw_deg, base_pitch_deg) = gear_thumb_camera_angles(kind);
+        let skinned = SkinnedMesh::new_with_shared_pipelines_and_mip_cap(
+            device,
+            queue,
+            Arc::clone(&self.shared_skinned),
+            &visual.assembled.mesh,
+            Some(&visual.assembled.normals),
+            &visual.materials,
+            Some(WEAPON_INSPECT_MAX_MIP_DIM),
+        )?;
+        self.cached_mesh = Some(CachedInspectMesh {
+            item_id,
+            key,
+            skinned,
+            bind_palette: visual.bind_palette.clone(),
+            placement,
+            centered_pts,
+            aabb_min,
+            aabb_max,
+            base_yaw_deg,
+            base_pitch_deg,
             skinned_once: false,
         });
         Ok(true)
@@ -1135,13 +1461,13 @@ impl InspectWeaponPass {
             .as_mut()
             .ok_or_else(|| "no weapon loaded into InspectWeaponPass".to_string())?;
 
-        let yaw_deg = WEAPON_THUMB_CAM_YAW_DEG
+        let yaw_deg = mesh.base_yaw_deg
             + if params.yaw_deg.is_finite() {
                 f64::from(params.yaw_deg)
             } else {
                 0.0
             };
-        let pitch_deg = (WEAPON_THUMB_CAM_PITCH_DEG
+        let pitch_deg = (mesh.base_pitch_deg
             + if params.pitch_deg.is_finite() {
                 f64::from(params.pitch_deg)
             } else {
@@ -1299,8 +1625,13 @@ pub struct WeaponThumbRenderer {
     ssaa_color_view: wgpu::TextureView,
     _ssaa_depth: wgpu::Texture,
     ssaa_depth_view: wgpu::TextureView,
+    _gear_ssaa_color: wgpu::Texture,
+    gear_ssaa_color_view: wgpu::TextureView,
+    _gear_ssaa_depth: wgpu::Texture,
+    gear_ssaa_depth_view: wgpu::TextureView,
     resolve_pipeline: wgpu::RenderPipeline,
     resolve_bind_group: wgpu::BindGroup,
+    gear_resolve_bind_group: wgpu::BindGroup,
     shared_pipelines: Arc<SkinnedSharedPipelines>,
     inspect_pass: Option<InspectWeaponPass>,
     lighting: Lighting,
@@ -1343,6 +1674,38 @@ impl WeaponThumbRenderer {
         });
         let ssaa_depth_view = ssaa_depth.create_view(&wgpu::TextureViewDescriptor::default());
 
+        let gear_ssaa_color = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ow-host gear thumb ssaa color"),
+            size: wgpu::Extent3d {
+                width: GEAR_SSAA_WIDTH,
+                height: GEAR_SSAA_HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: THUMB_TEXTURE_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let gear_ssaa_color_view = gear_ssaa_color.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let gear_ssaa_depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ow-host gear thumb ssaa depth"),
+            size: wgpu::Extent3d {
+                width: GEAR_SSAA_WIDTH,
+                height: GEAR_SSAA_HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let gear_ssaa_depth_view = gear_ssaa_depth.create_view(&wgpu::TextureViewDescriptor::default());
+
         let resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ow-host weapon thumb ssaa resolve shader"),
             source: wgpu::ShaderSource::Wgsl(SSAA_RESOLVE_SHADER.into()),
@@ -1366,6 +1729,14 @@ impl WeaponThumbRenderer {
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::TextureView(&ssaa_color_view),
+            }],
+        });
+        let gear_resolve_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ow-host gear thumb resolve bind group"),
+            layout: &resolve_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&gear_ssaa_color_view),
             }],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1410,8 +1781,13 @@ impl WeaponThumbRenderer {
             ssaa_color_view,
             _ssaa_depth: ssaa_depth,
             ssaa_depth_view,
+            _gear_ssaa_color: gear_ssaa_color,
+            gear_ssaa_color_view,
+            _gear_ssaa_depth: gear_ssaa_depth,
+            gear_ssaa_depth_view,
             resolve_pipeline,
             resolve_bind_group,
+            gear_resolve_bind_group,
             shared_pipelines,
             inspect_pass: None,
             lighting: studio_weapon_lighting(),
@@ -1421,6 +1797,12 @@ impl WeaponThumbRenderer {
 
     /// Returns the shared [`SkinnedSharedPipelines`] bundle compiled once for `THUMB_TEXTURE_FORMAT`.
     pub fn shared_pipelines(&self) -> Arc<SkinnedSharedPipelines> {
+        Arc::clone(&self.shared_pipelines)
+    }
+
+    /// Alias for [`Self::shared_pipelines`] so callers (e.g. `InventoryMayaStage` / Wave 2) can reuse ONE
+    /// compiled [`SkinnedSharedPipelines`] bundle across weapons, gear, inspect, and Maya's ECHO stage.
+    pub fn shared_skinned_pipelines(&self) -> Arc<SkinnedSharedPipelines> {
         Arc::clone(&self.shared_pipelines)
     }
 
@@ -1652,6 +2034,190 @@ impl WeaponThumbRenderer {
             let (visual, _report) = assembled?;
             let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
             pass.set_weapon_from_visual(device, queue, item_id, key, &visual)?;
+        }
+        let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+        pass.render_to_texture(device, queue, size, params)
+    }
+
+    /// Renders an already-assembled 3D non-weapon gear visual (`Shield`, `GrenadeMod`, `ClassMod`, or `Relic`)
+    /// into a fresh transparent `160x120` `Rgba8UnormSrgb` `wgpu::Texture` (`2x SSAA 320x240 -> 160x120` with
+    /// the same GPU dilated comic silhouette ink + subtle drop shadow and heroic 3/4 framing; **UNVERIFIED**).
+    pub fn render_gear_visual(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        kind: GearSlotKind,
+        visual: &WeaponVisualSlot,
+    ) -> Result<wgpu::Texture, String> {
+        let (framing, lighting) =
+            compute_gear_thumb_framing(kind, visual, GEAR_ICON_WIDTH, GEAR_ICON_HEIGHT)?;
+        let skinned = SkinnedMesh::new_with_shared_pipelines_and_mip_cap(
+            device,
+            queue,
+            Arc::clone(&self.shared_pipelines),
+            &visual.assembled.mesh,
+            Some(&visual.assembled.normals),
+            &visual.materials,
+            Some(WEAPON_THUMB_MAX_MIP_DIM),
+        )?;
+
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ow-host gear thumb 160x120"),
+            size: wgpu::Extent3d {
+                width: GEAR_ICON_WIDTH,
+                height: GEAR_ICON_HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: THUMB_TEXTURE_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ow-host gear thumb encode"),
+        });
+
+        skinned.skin(
+            queue,
+            &mut encoder,
+            &visual.bind_palette,
+            &framing.placement.to_engine(),
+        )?;
+        skinned.set_view(queue, &framing.view_proj, &lighting);
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ow-host gear thumb ssaa pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.gear_ssaa_color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.gear_ssaa_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            skinned.draw_in(&mut pass);
+        }
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ow-host gear thumb resolve pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &out_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.resolve_pipeline);
+            pass.set_bind_group(0, &self.gear_resolve_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        queue.submit([encoder.finish()]);
+        Ok(out_tex)
+    }
+
+    /// Assembles a real 3D BL2 gear item (`Shield`, `GrenadeMod`, `ClassMod`, or `Relic`) from `Startup.upk`
+    /// via [`assemble_gear_visual_with_cache`] and renders its `160x120` 2x SSAA inked 3D thumbnail texture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_gear_spec(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        kind: GearSlotKind,
+        spec: &GearVisualSpec,
+        rarity_color: [f32; 3],
+        cooked: &Path,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        scene: &Scene,
+        library: &mut MaterialLibrary,
+    ) -> Result<wgpu::Texture, String> {
+        let visual = assemble_gear_visual_with_cache(
+            cooked,
+            defs,
+            space,
+            scene,
+            library,
+            spec,
+            rarity_color,
+            Some(WEAPON_THUMB_MAX_MIP_DIM),
+            &mut self.base_cache,
+        )?;
+        self.render_gear_visual(device, queue, kind, &visual)
+    }
+
+    /// Assembles (only on cache miss for `item_id`) and renders a 3D BL2 non-weapon gear item into an offscreen
+    /// `target_format` Inspect texture over the procedural BL2 Vault Arch SDF backdrop at interactive
+    /// `(yaw_deg, pitch_deg, zoom)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_inspect_gear(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+        item_id: u64,
+        kind: GearSlotKind,
+        spec: &GearVisualSpec,
+        rarity_color: [f32; 3],
+        size: (u32, u32),
+        params: InspectViewParams,
+        cooked: &Path,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        scene: &Scene,
+        library: &mut MaterialLibrary,
+    ) -> Result<(wgpu::Texture, WeaponThumbFraming), String> {
+        let key = ThumbKey::for_gear_3d(item_id, kind, spec, rarity_color);
+        let shared = Arc::clone(&self.shared_pipelines);
+        let needs_new = self
+            .inspect_pass
+            .as_ref()
+            .is_none_or(|p| p.target_format() != target_format);
+        if needs_new {
+            self.inspect_pass = Some(InspectWeaponPass::new(device, target_format, shared));
+        }
+        let already_cached = self
+            .inspect_pass
+            .as_ref()
+            .and_then(|p| p.cached_mesh.as_ref())
+            .is_some_and(|m| m.item_id == item_id && m.key == key);
+        if !already_cached {
+            let visual = assemble_gear_visual_with_cache(
+                cooked,
+                defs,
+                space,
+                scene,
+                library,
+                spec,
+                rarity_color,
+                Some(WEAPON_INSPECT_MAX_MIP_DIM),
+                &mut self.base_cache,
+            )?;
+            let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+            pass.set_gear_from_visual(device, queue, item_id, key, kind, &visual)?;
         }
         let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
         pass.render_to_texture(device, queue, size, params)
@@ -2441,6 +3007,8 @@ pub struct InventoryThumbCache {
     /// Fast `item_id -> (slot_fingerprint, ThumbKey)` table so weapon cache hits never construct
     /// `ThumbKey::for_weapon` or clone `Vec<String>`.
     weapon_id_index: BTreeMap<u64, (u64, ThumbKey)>,
+    /// Fast `item_id -> (gear_fingerprint, ThumbKey)` table so 3D gear cache hits never clone `GearVisualSpec`.
+    gear_id_index: BTreeMap<u64, (u64, ThumbKey)>,
     item_bindings: Option<Arc<ThumbItemBindings>>,
     renders_this_frame: usize,
     max_renders_per_frame: usize,
@@ -2463,6 +3031,7 @@ impl InventoryThumbCache {
             tick: 0,
             entries: BTreeMap::new(),
             weapon_id_index: BTreeMap::new(),
+            gear_id_index: BTreeMap::new(),
             item_bindings: None,
             renders_this_frame: 0,
             max_renders_per_frame: usize::MAX,
@@ -2527,6 +3096,7 @@ impl InventoryThumbCache {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.weapon_id_index.clear();
+        self.gear_id_index.clear();
     }
 
     pub fn contains(&self, key: &ThumbKey) -> bool {
@@ -2558,6 +3128,14 @@ impl InventoryThumbCache {
             {
                 self.weapon_id_index.remove(item_id);
             }
+            if let ThumbKey::Gear3d { item_id, .. } = &evict_key
+                && self
+                    .gear_id_index
+                    .get(item_id)
+                    .is_some_and(|(_, indexed_key)| indexed_key == &evict_key)
+            {
+                self.gear_id_index.remove(item_id);
+            }
             self.evictions = self.evictions.saturating_add(1);
         }
     }
@@ -2574,10 +3152,30 @@ impl InventoryThumbCache {
         self.entries.get(key)
     }
 
+    /// Fast zero-allocation immutable lookup of a cached 3D gear thumbnail by `item_id`.
+    pub fn peek_gear_by_id(&self, item_id: u64) -> Option<&CachedThumb> {
+        let (_, key) = self.gear_id_index.get(&item_id)?;
+        self.entries.get(key)
+    }
+
     /// Fast zero-allocation immutable lookup validating `(item_id, slot)` via `weapon_slot_fingerprint`.
     pub fn contains_weapon_by_id(&self, item_id: u64, slot: &LoadoutSlot) -> bool {
         let fp = weapon_slot_fingerprint(slot);
         self.weapon_id_index
+            .get(&item_id)
+            .is_some_and(|(cached_fp, key)| *cached_fp == fp && self.entries.contains_key(key))
+    }
+
+    /// Fast zero-allocation immutable lookup validating `(item_id, kind, spec, rarity_color)`.
+    pub fn contains_gear_by_id(
+        &self,
+        item_id: u64,
+        kind: GearSlotKind,
+        spec: &GearVisualSpec,
+        rarity_color: [f32; 3],
+    ) -> bool {
+        let fp = gear_visual_fingerprint(kind, spec, rarity_color);
+        self.gear_id_index
             .get(&item_id)
             .is_some_and(|(cached_fp, key)| *cached_fp == fp && self.entries.contains_key(key))
     }
@@ -2614,6 +3212,32 @@ impl InventoryThumbCache {
         self.entries.get(key)
     }
 
+    /// Fast zero-allocation lookup of a cached 3D gear thumbnail by `(item_id, kind, spec, rarity_color)`.
+    pub fn get_gear_by_id(
+        &mut self,
+        item_id: u64,
+        kind: GearSlotKind,
+        spec: &GearVisualSpec,
+        rarity_color: [f32; 3],
+    ) -> Option<&CachedThumb> {
+        let fp = gear_visual_fingerprint(kind, spec, rarity_color);
+        let matches = self
+            .gear_id_index
+            .get(&item_id)
+            .is_some_and(|(cached_fp, key)| *cached_fp == fp && self.entries.contains_key(key));
+        if !matches {
+            return None;
+        }
+        let now = self.next_tick();
+        let (_, key) = self.gear_id_index.get(&item_id)?;
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.last_used_tick = now;
+            self.hits = self.hits.saturating_add(1);
+        }
+        let (_, key) = self.gear_id_index.get(&item_id)?;
+        self.entries.get(key)
+    }
+
     /// Convenience helper returning just the cached `&wgpu::TextureView`.
     pub fn get_view(&mut self, key: &ThumbKey) -> Option<&wgpu::TextureView> {
         self.get(key).map(|entry| &entry.view)
@@ -2639,6 +3263,9 @@ impl InventoryThumbCache {
         };
         if let (ThumbKey::Weapon3d { item_id, .. }, Some(fp)) = (&key, weapon_fp) {
             self.weapon_id_index.insert(*item_id, (fp, key.clone()));
+        }
+        if let (ThumbKey::Gear3d { item_id, .. }, Some(fp)) = (&key, weapon_fp) {
+            self.gear_id_index.insert(*item_id, (fp, key.clone()));
         }
         self.entries.insert(
             key.clone(),
@@ -2916,6 +3543,115 @@ impl InventoryThumbCache {
             renderer
                 .render_weapon_slot(device, queue, s, defs, space, scene, library)
                 .map(|(tex, _report)| tex)
+        })
+    }
+
+    /// Returns a cached 3D gear thumbnail for `(item_id, kind, spec, rarity_color)`, using the fast `u64`
+    /// `item_id` lookup table on cache hits (zero `GearVisualSpec` clones!), lazily calling `render_3d` on
+    /// cache miss (within the per-frame render budget), or falling back cleanly to the crisp 2D SDF gear icon
+    /// when `render_3d` returns `Err` or `spec` has no 3D asset.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_render_gear_3d_with<F>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        item_id: u64,
+        kind: GearSlotKind,
+        spec: &GearVisualSpec,
+        rarity_color: [f32; 3],
+        render_3d: F,
+    ) -> Option<&CachedThumb>
+    where
+        F: FnOnce(&GearVisualSpec) -> Result<wgpu::Texture, String>,
+    {
+        let fp = gear_visual_fingerprint(kind, spec, rarity_color);
+        let indexed_hit = self
+            .gear_id_index
+            .get(&item_id)
+            .is_some_and(|(cached_fp, key)| *cached_fp == fp && self.entries.contains_key(key));
+        if indexed_hit {
+            return self.get_gear_by_id(item_id, kind, spec, rarity_color);
+        }
+
+        let key = ThumbKey::for_gear_3d(item_id, kind, spec, rarity_color);
+        if self.entries.contains_key(&key) {
+            self.gear_id_index.insert(item_id, (fp, key.clone()));
+            return self.get(&key);
+        }
+        if !self.can_render_more() {
+            return None;
+        }
+        self.misses = self.misses.saturating_add(1);
+        self.renders_this_frame = self.renders_this_frame.saturating_add(1);
+
+        if spec.has_3d_asset()
+            && let Ok(tex) = render_3d(spec)
+        {
+            return Some(self.insert_texture_inner(
+                Some(device),
+                key,
+                tex,
+                GEAR_ICON_WIDTH,
+                GEAR_ICON_HEIGHT,
+                true,
+                Some(fp),
+            ));
+        }
+
+        // Graceful fallback to crisp 2x2-SSAA SDF gear icon when Startup.upk or 3D gear asset is unavailable.
+        let rgba = render_gear_icon_rgba(kind, rarity_color);
+        let tex = upload_rgba_thumb_texture(
+            device,
+            queue,
+            "ow-host cached gear fallback thumb",
+            GEAR_ICON_WIDTH,
+            GEAR_ICON_HEIGHT,
+            &rgba,
+        )
+        .ok()?;
+        Some(self.insert_texture_inner(
+            Some(device),
+            key,
+            tex,
+            GEAR_ICON_WIDTH,
+            GEAR_ICON_HEIGHT,
+            false,
+            Some(fp),
+        ))
+    }
+
+    /// Returns a cached 3D BL2 gear thumbnail for `(item_id, kind, spec, rarity_color)`, lazily assembling &
+    /// rendering it from `Startup.upk` on miss (within the per-frame render budget), or falling back cleanly to
+    /// the 2D SDF gear icon.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_render_gear_3d(
+        &mut self,
+        renderer: &mut WeaponThumbRenderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        item_id: u64,
+        kind: GearSlotKind,
+        spec: &GearVisualSpec,
+        rarity_color: [f32; 3],
+        cooked: &Path,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        scene: &Scene,
+        library: &mut MaterialLibrary,
+    ) -> Option<&CachedThumb> {
+        self.get_or_render_gear_3d_with(device, queue, item_id, kind, spec, rarity_color, |s| {
+            renderer.render_gear_spec(
+                device,
+                queue,
+                kind,
+                s,
+                rarity_color,
+                cooked,
+                defs,
+                space,
+                scene,
+                library,
+            )
         })
     }
 }
@@ -3628,9 +4364,58 @@ pub fn inset_cell_rect(
     [nx0, ny0, nx1.max(nx0), ny1.max(ny0)]
 }
 
-/// Shared lazily-opened package/material context used only when [`InventoryThumbLayer`] is given a `cooked`
-/// directory without a caller-provided `WeaponSlotBuilder`, avoiding re-opening `WillowGame.upk` per weapon.
-struct ThumbPackageContext {
+/// Strictly `Send` pre-warmed `Startup.upk` package and pre-decoded base gear `NativeSkeletalMesh`es
+/// prepared on a background thread so Wave 2 can eliminate first-open `Startup.upk` parse & mesh-decode
+/// latency without blocking the render thread.
+pub struct PrewarmedStartupContext {
+    /// Pre-parsed `Startup.upk` package (`Arc<Package>` is `Send + Sync`).
+    pub startup_package: Arc<Package>,
+    /// Pre-decoded base gear meshes (`GestaltDef_Shields`, `GestaltDef_Grenades`, `GestaltDef_Artifact`,
+    /// `SirenClassmod01`) keyed by lowercase object path, ready to merge into `WeaponThumbRenderer::base_cache`.
+    pub base_meshes: DetMap<String, NativeSkeletalMesh>,
+}
+
+impl PrewarmedStartupContext {
+    /// Loads `Startup.upk` and pre-decodes the 4 shared base gear skeletal meshes off-thread (`Send`).
+    pub fn open_startup(cooked: &Path) -> Result<Self, String> {
+        let upk_path = ow_core::install::resolve_or_join(cooked, STARTUP_PACKAGE)
+            .map_err(|e| format!("locating {STARTUP_PACKAGE}: {e}"))?;
+        if !upk_path.is_file() {
+            return Err(format!("missing {}", upk_path.display()));
+        }
+        let startup_package = Package::load(&upk_path)
+            .map_err(|e| format!("loading {STARTUP_PACKAGE}: {e}"))?;
+        let mut base_meshes = DetMap::new();
+        for mesh_path in [
+            SHIELD_GESTALT_MESH,
+            GRENADE_GESTALT_MESH,
+            ARTIFACT_GESTALT_MESH,
+            SIREN_CLASSMOD_MESH,
+        ] {
+            let short = mesh_path.rsplit_once(':').map_or(mesh_path, |(_, tail)| tail);
+            for idx in 1..=startup_package.exports.len() {
+                let Ok(exp) = i32::try_from(idx) else { break };
+                if startup_package
+                    .path_of(exp)
+                    .is_ok_and(|p| p.eq_ignore_ascii_case(short))
+                    && let Ok(decoded) = lod0_to_skeletal_mesh(&startup_package, exp)
+                {
+                    base_meshes.insert(mesh_path.to_ascii_lowercase(), decoded);
+                    break;
+                }
+            }
+        }
+        Ok(Self {
+            startup_package,
+            base_meshes,
+        })
+    }
+}
+
+/// Shared lazily-opened (or same-thread pre-warmed) package/material context used by [`InventoryThumbLayer`]
+/// for 3D weapon & gear thumbnails and `[F]` Inspect, avoiding re-opening `Startup.upk` / `WillowGame.upk`
+/// per item. (For background-thread `Send` pre-warming, see [`PrewarmedStartupContext`].)
+pub struct ThumbPackageContext {
     defs: DefStore,
     space: ObjectSpace,
     scene: Scene,
@@ -3638,15 +4423,16 @@ struct ThumbPackageContext {
 }
 
 impl ThumbPackageContext {
-    fn open(cooked: &PathBuf) -> Result<Self, String> {
+    /// Opens the cooked package store and empty scene/material library for 3D inventory thumbnails.
+    pub fn open(cooked: &Path) -> Result<Self, String> {
         let defs = DefStore::open(
-            cooked.clone(),
+            cooked.to_path_buf(),
             IdentityPolicy::FirstInScanOrder,
             ParityMode::Off,
         )
         .map_err(|e| format!("opening cooked packages for inventory thumbnails: {e}"))?;
         let space = ObjectSpace::new();
-        let scene = Scene::empty("InventoryThumbs", SceneAssets::new(cooked.clone()));
+        let scene = Scene::empty("InventoryThumbs", SceneAssets::new(cooked.to_path_buf()));
         let mut library = MaterialLibrary::default();
         library.set_max_decode_mip_dim(Some(WEAPON_THUMB_MAX_MIP_DIM));
         Ok(Self {
@@ -3656,6 +4442,16 @@ impl ThumbPackageContext {
             library,
         })
     }
+
+    /// Opens the cooked package store AND eagerly parses `Startup.upk` (ideal for background-thread pre-warming
+    /// so the first inventory open incurs zero `Startup.upk` parse hitch).
+    pub fn open_and_preload_startup(cooked: &Path) -> Result<Self, String> {
+        let mut ctx = Self::open(cooked)?;
+        if let Ok(path) = ObjectPath::parse(SHIELD_GESTALT_DEF) {
+            let _ = ctx.defs.find(&mut ctx.space, &path);
+        }
+        Ok(ctx)
+    }
 }
 
 /// Zero-allocation handle pointing to a cached entry inside [`InventoryThumbCache`] for one composited cell.
@@ -3663,6 +4459,7 @@ impl ThumbPackageContext {
 enum ResolvedKey {
     WeaponId(u64),
     WeaponFallback(WeaponFamily, [u8; 3]),
+    GearId(u64),
     Gear(GearSlotKind, [u8; 3]),
 }
 
@@ -3691,6 +4488,7 @@ pub struct InventoryThumbLayer {
     inspect_pass: Option<InspectWeaponPass>,
     cooked: Option<PathBuf>,
     packages: Option<ThumbPackageContext>,
+    prewarmed_startup: Option<Arc<Package>>,
     packages_failed: bool,
     last_drawn_cells: usize,
     resolved_scratch: Vec<ResolvedThumbDraw>,
@@ -3714,6 +4512,7 @@ impl InventoryThumbLayer {
             inspect_pass: None,
             cooked,
             packages: None,
+            prewarmed_startup: None,
             packages_failed: false,
             last_drawn_cells: 0,
             resolved_scratch: Vec::with_capacity(24),
@@ -3730,6 +4529,53 @@ impl InventoryThumbLayer {
 
     pub fn last_drawn_cells(&self) -> usize {
         self.last_drawn_cells
+    }
+
+    /// Exposes the single compiled [`SkinnedSharedPipelines`] bundle so Wave 2 can share ONE WGSL PSO
+    /// compilation with `InventoryMayaStage` (eliminating duplicate 560-line shader compilation on first open!).
+    pub fn shared_skinned_pipelines(&self) -> Arc<SkinnedSharedPipelines> {
+        self.renderer.shared_skinned_pipelines()
+    }
+
+    /// Installs a pre-opened (off-thread prepared) [`ThumbPackageContext`] at construction time.
+    pub fn with_package_context(mut self, ctx: ThumbPackageContext) -> Self {
+        self.packages = Some(ctx);
+        self.packages_failed = false;
+        self
+    }
+
+    /// Installs or replaces a pre-opened (off-thread prepared) [`ThumbPackageContext`] so first-open 3D
+    /// weapon/gear thumbnails and `[F]` Inspect incur zero `Startup.upk` parse latency.
+    pub fn install_package_context(&mut self, ctx: ThumbPackageContext) {
+        self.packages = Some(ctx);
+        self.packages_failed = false;
+    }
+
+    /// Installs a background-thread pre-warmed [`PrewarmedStartupContext`] (`Send`) at construction time,
+    /// seeding `WeaponThumbRenderer`'s base gear mesh cache and retaining the pre-parsed `Startup.upk`.
+    pub fn with_prewarmed_startup(mut self, prewarmed: PrewarmedStartupContext) -> Self {
+        self.install_prewarmed_startup(prewarmed);
+        self
+    }
+
+    /// Installs a background-thread pre-warmed [`PrewarmedStartupContext`] (`Send`), seeding
+    /// `WeaponThumbRenderer`'s base gear mesh cache so first-open gear rendering skips `Startup.upk` LOD0 decode.
+    pub fn install_prewarmed_startup(&mut self, prewarmed: PrewarmedStartupContext) {
+        for (k, v) in prewarmed.base_meshes {
+            self.renderer.base_cache.insert(k, v);
+        }
+        self.prewarmed_startup = Some(prewarmed.startup_package);
+        self.packages_failed = false;
+    }
+
+    /// Returns the pre-warmed `Startup.upk` handle if installed via [`Self::install_prewarmed_startup`].
+    pub fn prewarmed_startup_package(&self) -> Option<&Arc<Package>> {
+        self.prewarmed_startup.as_ref()
+    }
+
+    /// True if a [`ThumbPackageContext`] is already installed or lazily opened.
+    pub fn has_package_context(&self) -> bool {
+        self.packages.is_some()
     }
 
     /// Releases cached CPU base-Gestalt `NativeSkeletalMesh`es and cached Inspect mesh when inventory closes while
@@ -3922,6 +4768,117 @@ impl InventoryThumbLayer {
         pass.encode_into_target(device, queue, encoder, target, viewport_size, params)
     }
 
+    /// Renders an already-assembled 3D non-weapon gear item (`Shield`, `GrenadeMod`, `ClassMod`, or `Relic`)
+    /// directly into `target` over the procedural BL2 Vault Arch SDF backdrop with dilated comic silhouette ink
+    /// at interactive `(yaw_deg, pitch_deg, zoom)`. Reuses [`WeaponThumbRenderer`]'s shared
+    /// `SkinnedSharedPipelines` and caches the uploaded `SkinnedMesh` by `(item_id, kind, spec, rarity_color)`
+    /// so orbiting/zooming costs `< 0.2 ms/frame` with zero rebuild.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_inspect_gear_from_visual(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        viewport_size: (u32, u32),
+        item_id: u64,
+        kind: GearSlotKind,
+        spec: &GearVisualSpec,
+        rarity_color: [f32; 3],
+        visual: &WeaponVisualSlot,
+        params: InspectViewParams,
+    ) -> Result<WeaponThumbFraming, String> {
+        let needs_new = self
+            .inspect_pass
+            .as_ref()
+            .is_none_or(|p| p.target_format() != target_format);
+        if needs_new {
+            self.inspect_pass = Some(InspectWeaponPass::new(
+                device,
+                target_format,
+                self.renderer.shared_pipelines(),
+            ));
+        }
+        let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+        let key = ThumbKey::for_gear_3d(item_id, kind, spec, rarity_color);
+        pass.set_gear_from_visual(device, queue, item_id, key, kind, visual)?;
+        pass.encode_into_target(device, queue, encoder, target, viewport_size, params)
+    }
+
+    /// Assembles (only on cache miss for `item_id`) and renders an inspected 3D gear item (`Shield`,
+    /// `GrenadeMod`, `ClassMod`, or `Relic`) directly into `target` over the procedural BL2 Vault Arch SDF
+    /// backdrop at interactive `(yaw_deg, pitch_deg, zoom)` (`< 0.2 ms/frame` warm orbit).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_inspect_gear(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        viewport_size: (u32, u32),
+        item_id: u64,
+        kind: GearSlotKind,
+        spec: &GearVisualSpec,
+        rarity_color: [f32; 3],
+        params: InspectViewParams,
+    ) -> Result<WeaponThumbFraming, String> {
+        let needs_new = self
+            .inspect_pass
+            .as_ref()
+            .is_none_or(|p| p.target_format() != target_format);
+        if needs_new {
+            self.inspect_pass = Some(InspectWeaponPass::new(
+                device,
+                target_format,
+                self.renderer.shared_pipelines(),
+            ));
+        }
+        let key = ThumbKey::for_gear_3d(item_id, kind, spec, rarity_color);
+        let already_cached = self
+            .inspect_pass
+            .as_ref()
+            .and_then(|p| p.cached_mesh.as_ref())
+            .is_some_and(|m| m.item_id == item_id && m.key == key);
+        if !already_cached {
+            if self.packages_failed {
+                return Err("cooked packages unavailable for 3D gear inspect".into());
+            }
+            let Some(cooked_dir) = self.cooked.as_ref() else {
+                return Err("no cooked directory configured for 3D gear inspect".into());
+            };
+            if self.packages.is_none() {
+                match ThumbPackageContext::open(cooked_dir) {
+                    Ok(ctx) => self.packages = Some(ctx),
+                    Err(err) => {
+                        self.packages_failed = true;
+                        return Err(err);
+                    }
+                }
+            }
+            let ctx = self
+                .packages
+                .as_mut()
+                .ok_or_else(|| "inspect package context missing".to_string())?;
+            let visual = assemble_gear_visual_with_cache(
+                cooked_dir,
+                &mut ctx.defs,
+                &mut ctx.space,
+                &ctx.scene,
+                &mut ctx.library,
+                spec,
+                rarity_color,
+                Some(WEAPON_INSPECT_MAX_MIP_DIM),
+                &mut self.renderer.base_cache,
+            )?;
+            let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+            pass.set_gear_from_visual(device, queue, item_id, key, kind, &visual)?;
+        }
+        let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+        pass.encode_into_target(device, queue, encoder, target, viewport_size, params)
+    }
+
     /// Resolves every occupied Equipped & Backpack cell in `layout` through [`InventoryThumbCache`] (amortized
     /// left-facing 3D BL2 Gestalt weapon renders at `1/frame` with instant crisp left-facing 2x2-SSAA fallbacks
     /// while streaming in, plus instant 2x2-SSAA rarity-tinted gear icons) and composites them in one pass right
@@ -4048,6 +5005,7 @@ impl InventoryThumbLayer {
                     ResolvedKey::WeaponFallback(family, rarity_rgb) => {
                         self.cache.peek(&ThumbKey::WeaponFallback { family, rarity_rgb })?
                     }
+                    ResolvedKey::GearId(id) => self.cache.peek_gear_by_id(id)?,
                     ResolvedKey::Gear(kind, rarity_rgb) => {
                         self.cache.peek(&ThumbKey::Gear { kind, rarity_rgb })?
                     }
@@ -4156,6 +5114,63 @@ impl InventoryThumbLayer {
         }
 
         let gear_kind = cell.gear_slot?;
+        if let Some(item_id) = cell.item_id
+            && let Some(spec) = view.gear_visual(item_id)
+            && spec.has_3d_asset()
+            && !self.packages_failed
+            && self.cooked.is_some()
+        {
+            let renderer = &mut self.renderer;
+            let cooked = self.cooked.as_ref();
+            let packages = &mut self.packages;
+            let packages_failed = &mut self.packages_failed;
+            let cached = self.cache.get_or_render_gear_3d_with(
+                device,
+                queue,
+                item_id,
+                gear_kind,
+                spec,
+                cell.rarity_color,
+                |s| {
+                    if *packages_failed {
+                        return Err("cooked packages unavailable for 3D gear thumbnails".into());
+                    }
+                    let Some(cooked_dir) = cooked else {
+                        return Err("no cooked directory configured for 3D gear thumbnails".into());
+                    };
+                    if packages.is_none() {
+                        match ThumbPackageContext::open(cooked_dir) {
+                            Ok(ctx) => *packages = Some(ctx),
+                            Err(err) => {
+                                *packages_failed = true;
+                                return Err(err);
+                            }
+                        }
+                    }
+                    let ctx = packages
+                        .as_mut()
+                        .ok_or_else(|| "thumbnail package context missing".to_string())?;
+                    renderer.render_gear_spec(
+                        device,
+                        queue,
+                        gear_kind,
+                        s,
+                        cell.rarity_color,
+                        cooked_dir,
+                        &mut ctx.defs,
+                        &mut ctx.space,
+                        &ctx.scene,
+                        &mut ctx.library,
+                    )
+                },
+            );
+            if cached.is_some() {
+                return Some(ResolvedKey::GearId(item_id));
+            }
+            // Per-frame 3D render budget spent: show instant crisp 2x2-SSAA SDF gear icon until the 3D gear
+            // render streams in smoothly on the next frame!
+        }
+
         let rgb = quantize_rgb(cell.rarity_color);
         self.cache
             .get_or_render_gear_instant(device, queue, gear_kind, cell.rarity_color)
@@ -5190,6 +6205,452 @@ mod tests {
             "Saved P3 3D Inspect render (1280x720, {} bytes) to {}",
             inspect_png.len(),
             inspect_path.display()
+        );
+
+        let errs = errors.lock().expect("errors");
+        assert!(errs.is_empty(), "wgpu validation errors: {:?}", *errs);
+    }
+
+    #[test]
+    fn prewarmed_startup_context_is_send_for_off_thread_prewarm() {
+        fn assert_send<T: Send>() {}
+        assert_send::<PrewarmedStartupContext>();
+    }
+
+    #[test]
+    fn gear_thumb_framing_fits_all_four_gear_archetypes_cleanly() {
+        let cases = [
+            (GearSlotKind::Shield, 10.0, 38.0, 28.0),
+            (GearSlotKind::GrenadeMod, 14.0, 20.0, 30.0),
+            (GearSlotKind::ClassMod, 21.4, 19.1, 6.0),
+            (GearSlotKind::Relic, 29.0, 30.0, 31.0),
+        ];
+        for (kind, ext_x, ext_y, ext_z) in cases {
+            // Reuse synthetic_weapon_visual (len_y = ext_y, width_x = ext_x, height_z = ext_z).
+            let visual = synthetic_weapon_visual(WeaponFamily::Pistol, ext_y, ext_x, ext_z);
+            let (framing, lighting) =
+                compute_gear_thumb_framing(kind, &visual, GEAR_ICON_WIDTH, GEAR_ICON_HEIGHT)
+                    .expect("gear framing");
+            assert!(framing.view_proj.is_finite());
+            assert!(lighting.sun_direction.iter().all(|c| c.is_finite()));
+            assert!(
+                framing.ndc_min[0] >= -0.96 && framing.ndc_max[0] <= 0.96,
+                "{kind:?} X NDC out of margin: {:?}",
+                (framing.ndc_min[0], framing.ndc_max[0])
+            );
+            assert!(
+                framing.ndc_min[1] >= -0.95 && framing.ndc_max[1] <= 0.95,
+                "{kind:?} Y NDC out of margin: {:?}",
+                (framing.ndc_min[1], framing.ndc_max[1])
+            );
+            let span_x = framing.ndc_max[0] - framing.ndc_min[0];
+            let span_y = framing.ndc_max[1] - framing.ndc_min[1];
+            assert!(
+                span_x.max(span_y) >= 1.55,
+                "{kind:?} under-filled 160x120 cell: span=({span_x}, {span_y})"
+            );
+        }
+    }
+
+    #[test]
+    fn gear_3d_thumb_key_and_fingerprint_are_deterministic() {
+        let a = GearVisualSpec::starter_anshin_shield();
+        let b = GearVisualSpec::starter_pangolin_shield();
+        let col = rarity_color_for_band("Uncommon");
+        assert_eq!(
+            ThumbKey::for_gear_3d(100, GearSlotKind::Shield, &a, col),
+            ThumbKey::for_gear_3d(100, GearSlotKind::Shield, &a, col)
+        );
+        assert_ne!(
+            ThumbKey::for_gear_3d(100, GearSlotKind::Shield, &a, col),
+            ThumbKey::for_gear_3d(100, GearSlotKind::Shield, &b, col)
+        );
+        assert_ne!(
+            gear_visual_fingerprint(GearSlotKind::Shield, &a, col),
+            gear_visual_fingerprint(GearSlotKind::Shield, &b, col)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation and GPU adapter"]
+    fn real_install_renders_3d_gear_contact_sheet_and_shield_inspect() {
+        use crate::inventory::InventoryState;
+
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let install = crate::find_install(&root).expect("find BL2 install");
+        let (device, queue, errors) = headless_gpu().expect("GPU adapter required");
+
+        // 1. Starter 4 equipped weapons + 2 extra backpack weapons + all 6 starter gear items via InventoryState!
+        let loadout = roll_starter_loadout(
+            &install.cooked,
+            DEFAULT_LOADOUT_SEED,
+            DEFAULT_LOADOUT_LEVEL,
+            None,
+        );
+        assert_eq!(loadout.len(), 4);
+        let backpack_seed = DEFAULT_LOADOUT_SEED ^ 0x4241_434B_5041_434B;
+        let rolled_pool = roll_weapon_pool(&install.cooked, backpack_seed, DEFAULT_LOADOUT_LEVEL, 6, &[]);
+        let mut extra_weapons = Vec::new();
+        for wanted in [WeaponFamily::SniperRifle, WeaponFamily::Launcher] {
+            if let Some(slot) = rolled_pool.iter().find(|s| s.weapon_type == wanted) {
+                extra_weapons.push(slot.clone());
+            }
+        }
+
+        let mut inv = InventoryState::with_starter_items(DEFAULT_LOADOUT_LEVEL, extra_weapons.clone());
+        let _ = inv.open(Some(0));
+        let view = inv
+            .build_overlay_view(Some(&loadout), 1500, 8, DEFAULT_LOADOUT_LEVEL, &[100; 6], &[200; 6])
+            .expect("open inventory overlay view");
+        assert_eq!(
+            view.gear_visuals.len(),
+            6,
+            "all 6 starter gear items (4 equipped + 2 backpack) must publish GearVisualSpec"
+        );
+
+        let mut starter_gear: Vec<(u64, String, GearSlotKind, GearVisualSpec, [f32; 3])> = Vec::new();
+        for card in view.equipped_gear.iter().flatten() {
+            let kind = card.gear_slot.expect("equipped gear slot");
+            let spec = view.gear_visual(card.id).expect("equipped gear visual").clone();
+            starter_gear.push((card.id, card.title.clone(), kind, spec, card.rarity_color));
+        }
+        for card in &view.backpack_rows {
+            if let Some(kind) = card.gear_slot {
+                let spec = view.gear_visual(card.id).expect("backpack gear visual").clone();
+                starter_gear.push((card.id, card.title.clone(), kind, spec, card.rarity_color));
+            }
+        }
+        assert_eq!(starter_gear.len(), 6, "expected 6 starter gear items");
+
+        let mut all_weapons: Vec<LoadoutSlot> = loadout.slots.clone();
+        all_weapons.extend(extra_weapons);
+        assert_eq!(all_weapons.len(), 6);
+
+        // 2. Pre-open ThumbPackageContext (verifying off-thread-compatible Startup.upk context).
+        let mut ctx = ThumbPackageContext::open_and_preload_startup(&install.cooked)
+            .expect("open ThumbPackageContext");
+        let mut compositor = InventoryThumbCompositor::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let mut renderer = WeaponThumbRenderer::new(&device);
+        let mut cache = InventoryThumbCache::default().with_item_bindings(compositor.item_bindings());
+        cache.begin_frame(32);
+
+        // 3. Render all 6 real 3D starter Gear thumbnails (2x SSAA 320x240 -> 160x120).
+        let mut gear_keys: Vec<(ThumbKey, [f32; 3])> = Vec::with_capacity(6);
+        for (item_id, title, kind, spec, rarity_color) in &starter_gear {
+            let t0 = std::time::Instant::now();
+            let key = ThumbKey::for_gear_3d(*item_id, *kind, spec, *rarity_color);
+            let cached = cache
+                .get_or_render_gear_3d(
+                    &mut renderer,
+                    &device,
+                    &queue,
+                    *item_id,
+                    *kind,
+                    spec,
+                    *rarity_color,
+                    &install.cooked,
+                    &mut ctx.defs,
+                    &mut ctx.space,
+                    &ctx.scene,
+                    &mut ctx.library,
+                )
+                .expect("render 3D gear thumb");
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(
+                cached.is_3d,
+                "gear item {title} ({kind:?}) must render real 3D BL2 mesh, not 2D fallback"
+            );
+            assert!(cached.bind_group.is_some());
+            let px = readback_rgba_texture(
+                &device,
+                &queue,
+                &cached.texture,
+                GEAR_ICON_WIDTH,
+                GEAR_ICON_HEIGHT,
+            );
+            let covered = px.chunks_exact(4).filter(|p| p[3] >= 128).count();
+            assert!(
+                covered > 1800,
+                "3D gear thumb {title} ({kind:?}) too sparse: only {covered} covered px"
+            );
+            eprintln!(
+                "  [3D GEAR OK] {title} ({kind:?}) -> {covered} covered px ({} ms)",
+                ow_core::fmt::fmt_f(ms, 1)
+            );
+            gear_keys.push((key, *rarity_color));
+        }
+
+        // Verify fast O(log N) u64 item_id cache hit for 3D gear incurs 0 new renders.
+        let hits_before = cache.hits();
+        let renders_before = cache.renders_this_frame();
+        assert!(
+            cache
+                .get_gear_by_id(
+                    starter_gear[0].0,
+                    starter_gear[0].2,
+                    &starter_gear[0].3,
+                    starter_gear[0].4,
+                )
+                .is_some()
+        );
+        assert_eq!(cache.hits(), hits_before + 1);
+        assert_eq!(cache.renders_this_frame(), renders_before);
+
+        // 4. Render all 6 real 3D Weapons alongside the 6 3D Gear items.
+        let mut weapon_keys: Vec<(ThumbKey, [f32; 3])> = Vec::with_capacity(6);
+        for (idx, slot) in all_weapons.iter().enumerate() {
+            let item_id = (idx + 1) as u64;
+            let key = ThumbKey::for_weapon(item_id, slot);
+            let cached = cache
+                .get_or_render_weapon(
+                    &mut renderer,
+                    &device,
+                    &queue,
+                    item_id,
+                    slot,
+                    &mut ctx.defs,
+                    &mut ctx.space,
+                    &ctx.scene,
+                    &mut ctx.library,
+                )
+                .expect("render 3D weapon thumb");
+            assert!(cached.is_3d, "weapon {} should render 3D", slot.formatted_title());
+            weapon_keys.push((key, slot.rarity_color));
+        }
+
+        // 5. Composite 4x3 contact sheet (1280x720):
+        //    Row 0: 4 equipped 3D weapons
+        //    Row 1: Anshin Shield, Pangolin Shield, Maliwan Grenade, Torgue Grenade
+        //    Row 2: Chrono Binder Class Mod, Proficiency Relic, Backpack Sniper, Backpack Launcher
+        let find_gear = |needle: &str| -> (ThumbKey, [f32; 3]) {
+            let idx = starter_gear
+                .iter()
+                .position(|(_, title, _, _, _)| title.contains(needle))
+                .unwrap_or_else(|| panic!("missing starter gear matching {needle}"));
+            gear_keys[idx].clone()
+        };
+        let ordered_tiles: Vec<(ThumbKey, [f32; 3])> = vec![
+            weapon_keys[0].clone(),
+            weapon_keys[1].clone(),
+            weapon_keys[2].clone(),
+            weapon_keys[3].clone(),
+            find_gear("Anshin"),
+            find_gear("Pangolin"),
+            find_gear("Lobbed"),
+            find_gear("Longbow"),
+            find_gear("Chrono Binder"),
+            find_gear("Proficiency Relic"),
+            weapon_keys[4].clone(),
+            weapon_keys[5].clone(),
+        ];
+
+        let (sheet_w, sheet_h) = (1280u32, 720u32);
+        let cols = 4usize;
+        let rows = 3usize;
+        let margin_x = 32.0f32;
+        let margin_y = 28.0f32;
+        let gap_x = 18.0f32;
+        let gap_y = 20.0f32;
+        let cell_w = ((sheet_w as f32) - margin_x * 2.0 - gap_x * (cols as f32 - 1.0)) / cols as f32;
+        let cell_h = ((sheet_h as f32) - margin_y * 2.0 - gap_y * (rows as f32 - 1.0)) / rows as f32;
+
+        let mut cell_rects: Vec<([f32; 4], [f32; 3])> = Vec::with_capacity(12);
+        for (i, (_, col)) in ordered_tiles.iter().enumerate() {
+            let r = i / cols;
+            let c = i % cols;
+            let x0 = margin_x + c as f32 * (cell_w + gap_x);
+            let y0 = margin_y + r as f32 * (cell_h + gap_y);
+            cell_rects.push(([x0, y0, x0 + cell_w, y0 + cell_h], *col));
+        }
+
+        let backdrop = build_contact_sheet_backdrop(sheet_w, sheet_h, &cell_rects, [0.0, 0.0, 0.0, 0.0]);
+        let sheet_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("t1 3d gear contact sheet"),
+            size: wgpu::Extent3d {
+                width: sheet_w,
+                height: sheet_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &sheet_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &backdrop,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(sheet_w * 4),
+                rows_per_image: Some(sheet_h),
+            },
+            wgpu::Extent3d {
+                width: sheet_w,
+                height: sheet_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let sheet_view = sheet_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let draw_items: Vec<ThumbDrawItem<'_>> = ordered_tiles
+            .iter()
+            .enumerate()
+            .map(|(i, (key, _))| {
+                let entry = cache.entries.get(key).expect("cached thumb");
+                let c = cell_rects[i].0;
+                let inset = [c[0] + 14.0, c[1] + 8.0, c[2] - 8.0, c[3] - 8.0];
+                ThumbDrawItem::from_cached(inset, entry)
+            })
+            .collect();
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("t1 gear sheet composite"),
+        });
+        compositor.encode(
+            &device,
+            &queue,
+            &mut enc,
+            &sheet_view,
+            (sheet_w, sheet_h),
+            &draw_items,
+            &[],
+        );
+        queue.submit([enc.finish()]);
+
+        let final_rgba = readback_rgba_texture(&device, &queue, &sheet_tex, sheet_w, sheet_h);
+        let png_bytes =
+            ow_assets::png::encode(sheet_w, sheet_h, &final_rgba).expect("encode gear sheet PNG");
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let sheet_path = std::env::var_os("OW_T1_GEAR_SHEET_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                repo_root.join("local/p2/t1-3d-gear-and-vault-inspect/t1-gear-and-weapons-sheet.png")
+            });
+        if let Some(parent) = sheet_path.parent() {
+            std::fs::create_dir_all(parent).expect("create sheet dir");
+        }
+        std::fs::write(&sheet_path, &png_bytes).expect("write gear contact sheet PNG");
+        eprintln!(
+            "Saved T1 3D Gear + Weapons contact sheet ({}x{}, {} bytes) to {}",
+            sheet_w,
+            sheet_h,
+            png_bytes.len(),
+            sheet_path.display()
+        );
+
+        // 6. Render 1280x720 3D Shield Inspect (Anshin Adaptive Shield over new procedural BL2 Vault Arch SDF)
+        //    via InventoryThumbLayer::render_inspect_gear + warm orbit benchmark!
+        let mut layer =
+            InventoryThumbLayer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb, Some(install.cooked.clone()))
+                .with_package_context(ctx);
+        assert!(layer.has_package_context());
+        let _shared = layer.shared_skinned_pipelines();
+
+        let inspect_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("t1 shield inspect output"),
+            size: wgpu::Extent3d {
+                width: 1280,
+                height: 720,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let inspect_view = inspect_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let (shield_id, ref shield_title, shield_kind, ref shield_spec, shield_rarity) = starter_gear[0];
+        let cold_t0 = std::time::Instant::now();
+        {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("t1 shield inspect cold"),
+            });
+            layer
+                .render_inspect_gear(
+                    &device,
+                    &queue,
+                    &mut enc,
+                    &inspect_view,
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                    (1280, 720),
+                    shield_id,
+                    shield_kind,
+                    shield_spec,
+                    shield_rarity,
+                    InspectViewParams::new(10.0, -4.0, 0.90).with_center_offset_ndc([0.04, 0.0]),
+                )
+                .expect("render 3D shield inspect");
+            queue.submit([enc.finish()]);
+        }
+        let cold_ms = cold_t0.elapsed().as_secs_f64() * 1000.0;
+
+        let inspect_rgba = readback_rgba_texture(&device, &queue, &inspect_tex, 1280, 720);
+        let inspect_png =
+            ow_assets::png::encode(1280, 720, &inspect_rgba).expect("encode shield inspect PNG");
+        let inspect_path = std::env::var_os("OW_T1_SHIELD_INSPECT_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                repo_root.join("local/p2/t1-3d-gear-and-vault-inspect/t1-shield-inspect-vault.png")
+            });
+        if let Some(parent) = inspect_path.parent() {
+            std::fs::create_dir_all(parent).expect("create inspect dir");
+        }
+        std::fs::write(&inspect_path, &inspect_png).expect("write shield inspect PNG");
+        eprintln!(
+            "Saved T1 3D Shield Inspect + Vault Arch SDF (1280x720, {} bytes) to {}",
+            inspect_png.len(),
+            inspect_path.display()
+        );
+
+        // Warm 10-frame orbit benchmark (verifies cached SkinnedMesh reuse with zero rebuild).
+        let orbit_t0 = std::time::Instant::now();
+        for step in 0..10 {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("t1 shield inspect warm orbit"),
+            });
+            layer
+                .render_inspect_gear(
+                    &device,
+                    &queue,
+                    &mut enc,
+                    &inspect_view,
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                    (1280, 720),
+                    shield_id,
+                    shield_kind,
+                    shield_spec,
+                    shield_rarity,
+                    InspectViewParams::new(step as f32 * 22.0, -6.0 + step as f32 * 1.5, 1.12),
+                )
+                .expect("warm orbit gear inspect");
+            queue.submit([enc.finish()]);
+        }
+        let orbit_avg_ms = (orbit_t0.elapsed().as_secs_f64() * 1000.0) / 10.0;
+        eprintln!(
+            "  [GEAR INSPECT PERF] {shield_title} cold load+render: {} ms | 10-frame warm orbit encode avg: {} ms/frame",
+            ow_core::fmt::fmt_f(cold_ms, 1),
+            ow_core::fmt::fmt_f(orbit_avg_ms, 3)
         );
 
         let errs = errors.lock().expect("errors");
