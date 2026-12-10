@@ -917,24 +917,45 @@ fn input_collector_maps_all_inventory_keybinds_via_action_bridge() {
     assert!(a.ui_inventory_toggle);
     assert!(a.ui_tab_toggle);
 
-    // KeyA / KeyD / ArrowLeft / ArrowRight set ui_panel_switch (and ui_tab_toggle), never ui_inventory_toggle.
+    // KeyA / KeyD / ArrowLeft / ArrowRight set ui_nav_x and ui_panel_switch (and ui_tab_toggle),
+    // never ui_inventory_toggle. BL2 keybindings: Q/G = Drop, U/Del/Backspace = Unequip,
+    // PageUp/PageDown = Sort, F = Inspect, V = Favorite, T/X = Junk, +/- = Inspect Zoom.
     input.key(KeyCode::KeyA, true, false, false);
     input.key(KeyCode::KeyC, true, false, false);
     input.key(KeyCode::KeyQ, true, false, false);
     input.key(KeyCode::PageDown, true, false, false);
+    input.key(KeyCode::PageDown, true, false, false);
     input.key(KeyCode::PageUp, true, false, false);
-    input.key(KeyCode::KeyG, true, false, false);
+    input.key(KeyCode::KeyU, true, false, false);
+    input.key(KeyCode::KeyF, true, false, false);
     input.key(KeyCode::KeyV, true, false, false);
-    input.key(KeyCode::KeyX, true, false, false);
+    input.key(KeyCode::KeyT, true, false, false);
+    input.key(KeyCode::Equal, true, false, false);
     let _ = input.take();
     let a = bridge.take();
     assert!(!a.ui_inventory_toggle);
+    assert_eq!(a.ui_nav_x, -1);
     assert!(a.ui_panel_switch);
     assert!(a.ui_compare);
-    assert_eq!(a.ui_sort, 1, "Q (+1) + PageDown (+1) + PageUp (-1) = +1");
-    assert!(a.ui_drop);
+    assert_eq!(a.ui_sort, 1, "PageDown (+2) + PageUp (-1) = +1 (Q is Drop, not Sort)");
+    assert!(a.ui_drop, "Q maps to Drop");
+    assert!(a.ui_unequip, "U maps to non-destructive Unequip");
+    assert!(a.ui_inspect, "F maps to 3D Inspect toggle");
+    assert_eq!(a.ui_zoom, 1, "+ maps to Inspect zoom in");
     assert!(a.ui_mark_fav);
-    assert!(a.ui_mark_junk);
+    assert!(a.ui_mark_junk, "T maps to Junk mark");
+
+    // Secondary aliases: G = Drop, Delete/Backspace = Unequip, X = Junk, Minus = Zoom out.
+    input.key(KeyCode::KeyG, true, false, false);
+    input.key(KeyCode::Delete, true, false, false);
+    input.key(KeyCode::KeyX, true, false, false);
+    input.key(KeyCode::Minus, true, false, false);
+    let _ = input.take();
+    let b = bridge.take();
+    assert!(b.ui_drop, "G remains secondary Drop alias");
+    assert!(b.ui_unequip, "Delete maps to non-destructive Unequip");
+    assert!(b.ui_mark_junk, "X remains secondary Junk alias");
+    assert_eq!(b.ui_zoom, -1, "- maps to Inspect zoom out");
 }
 
 #[test]
@@ -1151,4 +1172,454 @@ fn play_drawer_keeps_inventory_thumbs_lazy_and_scales_cell_rects_cleanly() {
     );
     assert!(((g_in[0] - 0.0) - (100.0 - g_in[2])).abs() < 1e-4);
     assert!(g_in[2] > g_in[0] && g_in[3] > g_in[1]);
+}
+
+#[test]
+fn inventory_backdrop_selection_and_lazy_maya_stage_zero_cost_when_closed() {
+    use crate::render::Lighting;
+
+    let report = Rc::new(RefCell::new(PlayDrawReport::default()));
+    let empty_scene = crate::scene::Scene::empty(
+        "synthetic",
+        crate::scene::SceneAssets::new(PathBuf::new()),
+    );
+    let drawer = PlayDrawer::new(
+        DrawPlan::build(&empty_scene),
+        Lighting::viewer(),
+        Box::new(|_| Err("no textures".into())),
+        Some((1280, 720)),
+        None,
+        None,
+        report,
+    )
+    .with_cooked(None);
+    assert!(
+        !drawer.has_inventory_maya(),
+        "InventoryMayaStage must remain strictly uninitialized until first visible Inventory frame"
+    );
+
+    // Closed inventory -> disabled (0 cost).
+    assert_eq!(
+        inventory_backdrop_for_view(None),
+        InventoryBackdropParams::disabled()
+    );
+
+    let mut inv = InventoryState::with_starter_items(8, Vec::new());
+    let lo = phaselock_test_loadout();
+    let _ = inv.open(Some(0));
+    let normal_view = inv
+        .build_overlay_view(Some(&lo), 250, 8, 8, &[100; 6], &[200; 6])
+        .unwrap();
+    assert_eq!(
+        inventory_backdrop_for_view(Some(&normal_view)),
+        InventoryBackdropParams::inventory()
+    );
+
+    inv.toggle_compare();
+    let cmp_view = inv
+        .build_overlay_view(Some(&lo), 250, 8, 8, &[100; 6], &[200; 6])
+        .unwrap();
+    assert_eq!(
+        inventory_backdrop_for_view(Some(&cmp_view)),
+        InventoryBackdropParams::compare()
+    );
+
+    inv.toggle_compare();
+    assert!(inv.open_inspect(Some(&lo)));
+    let insp_view = inv
+        .build_overlay_view(Some(&lo), 250, 8, 8, &[100; 6], &[200; 6])
+        .unwrap();
+    assert_eq!(
+        inventory_backdrop_for_view(Some(&insp_view)),
+        InventoryBackdropParams::inspect()
+    );
+}
+
+#[test]
+fn inventory_open_blocks_weapon_firing_and_shares_zero_clone_arc_view() {
+    use winit::keyboard::KeyCode;
+
+    let bridge = ActionBridge::default();
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_action_bridge(bridge.clone())
+        .with_loadout(phaselock_test_loadout())
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()));
+
+    // Open inventory.
+    input.key(KeyCode::KeyI, true, false, false);
+    let snap1 = sim
+        .step(&[HostCommand::Play(input.take())], FRAME_60)
+        .unwrap();
+    let arc1 = snap1.inventory_ui.as_ref().expect("inventory open").clone();
+    let shots_before = stats.borrow().shots.len();
+
+    // Hold LMB fire trigger and click while inventory is open -> ZERO shots fired!
+    input.set_look(true);
+    input.left_button(true);
+    let mut fire_in = input.take();
+    fire_in.fire = true;
+    let snap2 = sim
+        .step(&[HostCommand::Play(fire_in)], FRAME_60)
+        .unwrap();
+    assert_eq!(
+        stats.borrow().shots.len(),
+        shots_before,
+        "weapon firing must be strictly blocked while Inventory is open"
+    );
+
+    // Consecutive idle open-inventory frames share the EXACT same Arc<InventoryOverlayView> (zero clone!).
+    let arc2 = snap2.inventory_ui.as_ref().expect("still open").clone();
+    assert!(
+        Arc::ptr_eq(&arc1, &arc2),
+        "idle Inventory frames must reuse cached Arc<InventoryOverlayView> without deep cloning"
+    );
+
+    // Release trigger and close inventory -> no stale latched shot fires on close!
+    input.left_button(false);
+    input.key(KeyCode::Escape, true, false, false);
+    let snap3 = sim
+        .step(&[HostCommand::Play(input.take())], FRAME_60)
+        .unwrap();
+    assert!(snap3.inventory_ui.is_none());
+    assert_eq!(
+        stats.borrow().shots.len(),
+        shots_before,
+        "trigger pressed while Inventory was open must not fire on close"
+    );
+}
+
+#[test]
+fn inventory_inspect_toggle_orbit_zoom_escape_priority_and_script_directives() {
+    use crate::play::script::parse_play_script;
+    use winit::keyboard::KeyCode;
+
+    // 1. Interactive [F] Inspect toggle, keyboard WASD orbit, +/- zoom, and [Esc] priority!
+    let bridge = ActionBridge::default();
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_action_bridge(bridge.clone())
+        .with_loadout(phaselock_test_loadout())
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()));
+
+    // Open inventory.
+    input.key(KeyCode::KeyI, true, false, false);
+    let s_open = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(!s_open.inventory_ui.as_ref().unwrap().inspect_open);
+
+    // Press [F] -> opens 3D Inspect mode without casting Phaselock!
+    input.key(KeyCode::KeyF, true, false, false);
+    let s_insp = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    let v_insp = s_insp.inventory_ui.as_ref().unwrap();
+    assert!(v_insp.inspect_open, "[F] must open 3D Inspect mode while Inventory is open");
+    assert_eq!(stats.borrow().phaselock_casts, 0, "[F] in Inventory must not cast Phaselock");
+
+    // Keyboard orbit (D + W) and zoom (+) update turntable angles and zoom.
+    input.key(KeyCode::KeyD, true, false, false);
+    input.key(KeyCode::KeyW, true, false, false);
+    input.key(KeyCode::Equal, true, false, false);
+    let s_orb = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    let v_orb = s_orb.inventory_ui.as_ref().unwrap();
+    assert!(v_orb.inspect_yaw_deg > 0.0, "D must orbit inspect yaw");
+    assert!(v_orb.inspect_pitch_deg < 0.0, "W must orbit inspect pitch");
+    assert!(v_orb.inspect_zoom > 1.0, "+ must zoom inspect camera in");
+
+    // Mouse LMB drag orbit + wheel zoom through ActionBridge also work in Inspect mode.
+    bridge.push_inventory_mouse(InventoryMouseCommand::InspectOrbit {
+        dyaw_tenths: 250,
+        dpitch_tenths: 100,
+    });
+    bridge.push_inventory_mouse(InventoryMouseCommand::InspectZoom {
+        delta_thousandths: -120,
+    });
+    let s_morb = sim.step(&[], FRAME_60).unwrap();
+    let v_morb = s_morb.inventory_ui.as_ref().unwrap();
+    assert!((v_morb.inspect_yaw_deg - (v_orb.inspect_yaw_deg + 25.0)).abs() < 0.2);
+    assert!(v_morb.inspect_zoom < v_orb.inspect_zoom);
+
+    // First [Esc] closes Inspect ONLY (Inventory stays open!).
+    input.key(KeyCode::Escape, true, false, false);
+    let s_esc1 = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    let v_esc1 = s_esc1
+        .inventory_ui
+        .as_ref()
+        .expect("first Esc in Inspect must return to Inventory, not close menu");
+    assert!(!v_esc1.inspect_open);
+
+    // Second [Esc] closes Inventory.
+    input.key(KeyCode::Escape, true, false, false);
+    let s_esc2 = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(s_esc2.inventory_ui.is_none());
+
+    // 2. Scripted `inv_inspect`, `inv_orbit`, and `inv_unequip` directives.
+    let script = parse_play_script(
+        "inventory 0.05\ninv_inspect 0.05\ninv_orbit 42 -12 0.05\ninv_inspect 0.05\ninv_unequip 0.05\n",
+    )
+    .expect("new P5 script directives must parse");
+    assert!(script.actions[1].inv_inspect);
+    assert_eq!(script.actions[2].inv_orbit_yaw_deg, 42);
+    assert_eq!(script.actions[2].inv_orbit_pitch_deg, -12);
+    assert!(script.actions[4].inv_unequip);
+
+    let inspect_script = parse_play_script("inventory 0.05\ninv_inspect 0.05\ninv_orbit 45 -10 0.05\n").unwrap();
+    let stats2 = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim2 = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats2))
+        .with_loadout(phaselock_test_loadout())
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()))
+        .with_play_script(inspect_script);
+    let mut last = sim2.step(&[], FRAME_60).unwrap();
+    for _ in 0..30 {
+        if last.finished {
+            break;
+        }
+        last = sim2.step(&[], FRAME_60).unwrap();
+    }
+    let v_script = last.inventory_ui.as_ref().expect("scripted inspect open");
+    assert!(v_script.inspect_open);
+    assert!((v_script.inspect_yaw_deg - 45.0).abs() < 0.1);
+    assert!((v_script.inspect_pitch_deg - (-10.0)).abs() < 0.1);
+}
+
+#[test]
+fn inventory_mouse_hover_click_double_click_scroll_favorite_trash_and_drag_drop() {
+    use crate::inventory::{InventoryPanelFocus, ItemMark};
+    use crate::inventory_movie::{CellVisualSlot, InventoryVisualLayout};
+    use crate::loadout::{GestaltParts, LoadoutSlot, PlayLoadout, WeaponFamily};
+    use crate::weapon::WeaponStats;
+
+    let make_gun = |name: &str, fam: WeaponFamily| {
+        LoadoutSlot::new(
+            name,
+            "Vladof",
+            fam,
+            "Rare",
+            8,
+            WeaponStats::new(30.0, 0.2, Some(1.0), Some(2000.0)),
+            GestaltParts::default(),
+        )
+    };
+    let lo = PlayLoadout::new(vec![
+        make_gun("Alpha Pistol", WeaponFamily::Pistol),
+        make_gun("Beta SMG", WeaponFamily::Smg),
+    ]);
+    let bp_weapon = make_gun("Gamma Sniper", WeaponFamily::SniperRifle);
+
+    let bridge = ActionBridge::default();
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_action_bridge(bridge.clone())
+        .with_loadout(lo)
+        .with_inventory(InventoryState::with_starter_items(8, vec![bp_weapon]));
+
+    let mut open_act = PlayActions::default();
+    open_act.ui_inventory_toggle = true;
+    let s0 = sim.step(&[HostCommand::PlayActions(open_act)], FRAME_60).unwrap();
+    let v0 = s0.inventory_ui.as_ref().expect("inventory open");
+    let eq0_id = v0.equipped_weapons[0].as_ref().unwrap().id;
+    let bp0_id = v0.backpack_rows[0].id;
+
+    // Build a synthetic InventoryVisualLayout with known hitboxes.
+    let mut layout = InventoryVisualLayout::default();
+    layout.close_button_rect = Some([1200.0, 20.0, 1250.0, 60.0]);
+    layout.sort_button_rect = Some([800.0, 80.0, 900.0, 110.0]);
+    layout.scroll_down_rect = Some([820.0, 620.0, 880.0, 650.0]);
+    layout.backpack_clip_rect = Some([720.0, 120.0, 980.0, 610.0]);
+    layout.nav_tab_rects[3] = Some([650.0, 20.0, 740.0, 60.0]);
+    layout.equipped_cells[0] = Some(CellVisualSlot {
+        screen_rect: [80.0, 140.0, 280.0, 210.0],
+        item_id: Some(eq0_id),
+        is_weapon: true,
+        weapon_family: Some(WeaponFamily::Pistol),
+        gear_slot: None,
+        rarity_color: [0.2, 0.5, 1.0],
+        selected: true,
+        empty: false,
+        locked: false,
+        favorite_rect: Some([245.0, 145.0, 275.0, 175.0]),
+        trash_rect: Some([245.0, 178.0, 275.0, 206.0]),
+    });
+    layout.equipped_cells[1] = Some(CellVisualSlot {
+        screen_rect: [80.0, 220.0, 280.0, 290.0],
+        item_id: v0.equipped_weapons[1].as_ref().map(|c| c.id),
+        is_weapon: true,
+        weapon_family: Some(WeaponFamily::Smg),
+        gear_slot: None,
+        rarity_color: [0.2, 0.5, 1.0],
+        selected: false,
+        empty: false,
+        locked: false,
+        favorite_rect: None,
+        trash_rect: None,
+    });
+    layout.backpack_cells.push(CellVisualSlot {
+        screen_rect: [740.0, 150.0, 950.0, 210.0],
+        item_id: Some(bp0_id),
+        is_weapon: true,
+        weapon_family: Some(WeaponFamily::SniperRifle),
+        gear_slot: None,
+        rarity_color: [0.2, 0.5, 1.0],
+        selected: false,
+        empty: false,
+        locked: false,
+        favorite_rect: Some([915.0, 155.0, 945.0, 180.0]),
+        trash_rect: Some([915.0, 182.0, 945.0, 206.0]),
+    });
+
+    // 1. Hover over backpack row emits HoverBackpackRow + hover_update.
+    let mut ptr = InventoryPointerState::default();
+    let t0 = Instant::now();
+    let hover_out = ptr.on_cursor_moved((820.0, 180.0), Some(&layout), v0);
+    assert_eq!(
+        hover_out.commands,
+        vec![InventoryMouseCommand::HoverBackpackRow(0)]
+    );
+    assert_eq!(
+        hover_out.hover_update,
+        Some((Some(InventoryHoverTarget::BackpackVisible(0)), None))
+    );
+    for c in hover_out.commands {
+        bridge.push_inventory_mouse(c);
+    }
+    let s1 = sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(s1.inventory_ui.as_ref().unwrap().focus, InventoryPanelFocus::Backpack);
+
+    // 2. Click Favorite star on equipped weapon 0 marks it Favorite!
+    let _ = ptr.on_cursor_moved((260.0, 160.0), Some(&layout), s1.inventory_ui.as_ref().unwrap());
+    let fav_out = ptr.on_left_button(true, t0, Some(&layout), s1.inventory_ui.as_ref().unwrap());
+    assert_eq!(fav_out.commands, vec![InventoryMouseCommand::ToggleFavorite(eq0_id)]);
+    let _ = ptr.on_left_button(false, t0 + Duration::from_millis(20), Some(&layout), s1.inventory_ui.as_ref().unwrap());
+    for c in fav_out.commands {
+        bridge.push_inventory_mouse(c);
+    }
+    let s2 = sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(
+        s2.inventory_ui.as_ref().unwrap().equipped_weapons[0]
+            .as_ref()
+            .unwrap()
+            .mark,
+        ItemMark::Favorite
+    );
+
+    // 3. Double-click (<= 350ms) on equipped slot 1 activates it cleanly.
+    let v2 = s2.inventory_ui.as_ref().unwrap();
+    let _ = ptr.on_cursor_moved((150.0, 250.0), Some(&layout), v2);
+    let _ = ptr.on_left_button(true, t0 + Duration::from_millis(40), Some(&layout), v2);
+    let c1 = ptr.on_left_button(false, t0 + Duration::from_millis(60), Some(&layout), v2);
+    assert_eq!(
+        c1.commands,
+        vec![InventoryMouseCommand::ClickEquipped {
+            slot: 1,
+            double_click: false
+        }]
+    );
+    let _ = ptr.on_left_button(true, t0 + Duration::from_millis(120), Some(&layout), v2);
+    let c2 = ptr.on_left_button(false, t0 + Duration::from_millis(150), Some(&layout), v2);
+    assert_eq!(
+        c2.commands,
+        vec![InventoryMouseCommand::ClickEquipped {
+            slot: 1,
+            double_click: true
+        }]
+    );
+
+    // 4. LMB Drag-and-drop from Backpack weapon (bp0_id) -> Equipped weapon slot 0 swaps them!
+    let _ = ptr.on_cursor_moved((820.0, 180.0), Some(&layout), v2);
+    let _ = ptr.on_left_button(true, t0 + Duration::from_millis(600), Some(&layout), v2);
+    let _ = ptr.on_cursor_moved((150.0, 175.0), Some(&layout), v2);
+    assert!(ptr.is_dragging());
+    let drop_out = ptr.on_left_button(false, t0 + Duration::from_millis(700), Some(&layout), v2);
+    assert_eq!(
+        drop_out.commands,
+        vec![InventoryMouseCommand::DragDrop {
+            source: InventoryDragTarget::BackpackItem(bp0_id),
+            dest: InventoryDragTarget::EquippedWeapon(0),
+        }]
+    );
+    for c in drop_out.commands {
+        bridge.push_inventory_mouse(c);
+    }
+    let s3 = sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(
+        s3.inventory_ui.as_ref().unwrap().equipped_weapons[0]
+            .as_ref()
+            .unwrap()
+            .title,
+        "Vladof Gamma Sniper"
+    );
+
+    // 5. RMB toggles Compare; Close X button closes Inventory.
+    let rmb = ptr.on_right_button(true, s3.inventory_ui.as_ref().unwrap());
+    assert_eq!(rmb.commands, vec![InventoryMouseCommand::RightClick]);
+    for c in rmb.commands {
+        bridge.push_inventory_mouse(c);
+    }
+    let s4 = sim.step(&[], FRAME_60).unwrap();
+    assert!(s4.inventory_ui.as_ref().unwrap().compare_active);
+
+    let _ = ptr.on_cursor_moved((1225.0, 40.0), Some(&layout), s4.inventory_ui.as_ref().unwrap());
+    let close_out = ptr.on_left_button(true, t0 + Duration::from_millis(900), Some(&layout), s4.inventory_ui.as_ref().unwrap());
+    assert_eq!(close_out.commands, vec![InventoryMouseCommand::Close]);
+    for c in close_out.commands {
+        bridge.push_inventory_mouse(c);
+    }
+    let s5 = sim.step(&[], FRAME_60).unwrap();
+    assert!(s5.inventory_ui.is_none());
+}
+
+#[test]
+fn inventory_bl2_2x2_spatial_nav_and_non_destructive_unequip() {
+    use crate::inventory::InventoryPanelFocus;
+    use winit::keyboard::KeyCode;
+
+    let bridge = ActionBridge::default();
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_action_bridge(bridge.clone())
+        .with_loadout(phaselock_test_loadout())
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()));
+
+    // Open inventory (starts at Equipped weapon slot 0).
+    input.key(KeyCode::KeyI, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+
+    // Navigate down 4 times: 0 -> 1 -> 2 -> 3 -> 4 (Shield, top-left of 2x2 gear grid).
+    for _ in 0..4 {
+        input.key(KeyCode::KeyS, true, false, false);
+    }
+    let s_shield = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert_eq!(s_shield.inventory_ui.as_ref().unwrap().equipped_cursor, 4);
+
+    // Press D (Right): Shield (4) -> ClassMod (6) inside 2x2 gear grid (does NOT jump to Backpack yet!).
+    input.key(KeyCode::KeyD, true, false, false);
+    let s_comm = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    let v_comm = s_comm.inventory_ui.as_ref().unwrap();
+    assert_eq!(v_comm.focus, InventoryPanelFocus::Equipped);
+    assert_eq!(v_comm.equipped_cursor, 6);
+
+    // Press D again: ClassMod (6) -> enters Backpack!
+    input.key(KeyCode::KeyD, true, false, false);
+    let s_bp = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert_eq!(s_bp.inventory_ui.as_ref().unwrap().focus, InventoryPanelFocus::Backpack);
+
+    // Press A (Left): returns to Equipped!
+    input.key(KeyCode::KeyA, true, false, false);
+    let s_back = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert_eq!(s_back.inventory_ui.as_ref().unwrap().focus, InventoryPanelFocus::Equipped);
+
+    // Press U (non-destructive Unequip) on an equipped gear/weapon slot -> moves item to Backpack without dropping!
+    let bp_used_before = s_back.inventory_ui.as_ref().unwrap().backpack_used;
+    input.key(KeyCode::KeyU, true, false, false);
+    let s_uneq = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert_eq!(
+        s_uneq.inventory_ui.as_ref().unwrap().backpack_used,
+        bp_used_before + 1,
+        "U must unequip non-destructively into Backpack"
+    );
+    assert!(
+        s_uneq.loot_beams.is_empty(),
+        "non-destructive Unequip must never drop the item on the ground"
+    );
 }

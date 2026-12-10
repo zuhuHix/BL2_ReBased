@@ -1321,8 +1321,10 @@ fn play(
         audio_stats.prewarmed_clips,
         if audio_stats.ambience_active { "on" } else { "off" },
     );
-    drawer = drawer.with_audio(audio);
     let action_bridge = ActionBridge::default();
+    drawer = drawer
+        .with_audio(audio)
+        .with_action_bridge(action_bridge.clone());
     let backpack_seed = ow_host::loadout::DEFAULT_LOADOUT_SEED ^ 0x4241_434B_5041_434B;
     let rolled_pool = ow_host::loadout::roll_weapon_pool(
         &install.cooked,

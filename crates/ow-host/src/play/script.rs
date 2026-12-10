@@ -44,6 +44,14 @@ pub struct SegmentActions {
     pub inv_sort: i32,
     /// Inventory confirm / equip / swap action on first tick (lane INV3).
     pub inv_equip: bool,
+    /// Toggle 3D Inspect mode (`[F]`) on first tick (lane P5).
+    pub inv_inspect: bool,
+    /// Orbit inspected 3D weapon yaw delta in whole degrees on first tick (lane P5).
+    pub inv_orbit_yaw_deg: i32,
+    /// Orbit inspected 3D weapon pitch delta in whole degrees on first tick (lane P5).
+    pub inv_orbit_pitch_deg: i32,
+    /// Non-destructive unequip (`[U]`/`[Del]`) on first tick (lane P5).
+    pub inv_unequip: bool,
 }
 
 impl SegmentActions {
@@ -59,6 +67,10 @@ impl SegmentActions {
             inv_panel_dir: 0,
             inv_sort: 0,
             inv_equip: false,
+            inv_inspect: false,
+            inv_orbit_yaw_deg: 0,
+            inv_orbit_pitch_deg: 0,
+            inv_unequip: false,
         }
     }
 
@@ -73,6 +85,10 @@ impl SegmentActions {
             || self.inv_panel_dir != 0
             || self.inv_sort != 0
             || self.inv_equip
+            || self.inv_inspect
+            || self.inv_orbit_yaw_deg != 0
+            || self.inv_orbit_pitch_deg != 0
+            || self.inv_unequip
     }
 }
 
@@ -131,6 +147,9 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 | "inv_right"
                 | "inv_sort"
                 | "inv_equip"
+                | "inv_inspect"
+                | "inv_orbit"
+                | "inv_unequip"
         )
     {
         let mut jump = false;
@@ -156,6 +175,9 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 "inv_right" => extra.inv_panel_dir = 1,
                 "inv_sort" => extra.inv_sort = extra.inv_sort.saturating_add(1),
                 "inv_equip" => extra.inv_equip = true,
+                "inv_inspect" => extra.inv_inspect = true,
+                "inv_orbit" => extra.inv_orbit_yaw_deg = extra.inv_orbit_yaw_deg.saturating_add(30),
+                "inv_unequip" => extra.inv_unequip = true,
                 other => {
                     return Err(format!(
                         "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, or wait)"
@@ -226,6 +248,54 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             seg,
             SegmentActions {
                 slot_select: Some(slot_num),
+                ..SegmentActions::none()
+            },
+        )));
+    }
+    if head == "inv_orbit" {
+        let rest: Vec<&str> = words.collect();
+        let Some(yaw_word) = rest.first() else {
+            return Some(Err(bad("inv_orbit requires yaw_deg (and optional pitch_deg, seconds)")));
+        };
+        let Ok(yaw_f) = yaw_word.parse::<f64>() else {
+            return Some(Err(bad("inv_orbit yaw_deg is not a number")));
+        };
+        if !yaw_f.is_finite() {
+            return Some(Err(bad("inv_orbit yaw_deg must be finite")));
+        }
+        let yaw_deg = yaw_f.round().clamp(-3600.0, 3600.0) as i32;
+        let (pitch_deg, next_idx) = if let Some(p_word) = rest.get(1)
+            && let Ok(p_f) = p_word.parse::<f64>()
+        {
+            if !p_f.is_finite() {
+                return Some(Err(bad("inv_orbit pitch_deg must be finite")));
+            }
+            (p_f.round().clamp(-360.0, 360.0) as i32, 2usize)
+        } else {
+            (0i32, 1usize)
+        };
+        let (seconds, name_words) = if let Some(sec_word) = rest.get(next_idx)
+            && let Ok(secs) = sec_word.parse::<f64>()
+        {
+            if !(secs.is_finite() && secs >= 0.0) {
+                return Some(Err(bad("seconds must be finite and >= 0")));
+            }
+            (secs, &rest[next_idx + 1..])
+        } else {
+            (step_seconds(), &rest[next_idx..])
+        };
+        let name = if name_words.is_empty() {
+            format!("inv_orbit {yaw_deg} {pitch_deg}")
+        } else {
+            name_words.join(" ")
+        };
+        let mut seg = Segment::new("", seconds, 0.0, 0.0, false, 0);
+        seg.name = Cow::Owned(name);
+        return Some(Ok((
+            seg,
+            SegmentActions {
+                inv_orbit_yaw_deg: yaw_deg,
+                inv_orbit_pitch_deg: pitch_deg,
                 ..SegmentActions::none()
             },
         )));
@@ -337,6 +407,26 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             "inv_equip",
             SegmentActions {
                 inv_equip: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "inv_inspect" => (
+            "inv_inspect",
+            SegmentActions {
+                inv_inspect: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "inv_unequip" => (
+            "inv_unequip",
+            SegmentActions {
+                inv_unequip: true,
                 ..SegmentActions::none()
             },
             false,

@@ -12,6 +12,7 @@
 //! colour. Scene loading (H2) replaces it with a `World`-backed implementation of [`Simulation`].
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ow_core::DetMap;
@@ -22,7 +23,7 @@ use crate::anim::arms::ArmsAction;
 use crate::anim::pawns::WorldPawnSnapshot;
 use crate::doors::{DoorAudioCue, DoorTransformUpdate};
 use crate::down::DownPhase;
-use crate::inventory::InventoryOverlayView;
+use crate::inventory::{InventoryDragTarget, InventoryOverlayView};
 use crate::loadout::{LoadoutSlot, WeaponFamily};
 use crate::loot::{LootBeamVisual, LootTransformUpdate};
 use crate::vendors::VendorOverlayView;
@@ -70,7 +71,46 @@ pub enum WorldAudioCue {
     InventoryDrop,
 }
 
-/// One-shot Wave-2 gameplay action presses gathered since the last step (lane H-PLAY-SYNC, extended by G4/I2).
+/// Typed mouse interaction command emitted by `PlayDrawer`'s hit-tester and delivered to `PlayWorld`
+/// via `ActionBridge` while the Inventory / Inspect overlay is open (lane P5; **UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InventoryMouseCommand {
+    /// Hover over Equipped cell `0..8`.
+    HoverEquipped(usize),
+    /// Hover over Backpack row `row_idx`.
+    HoverBackpackRow(usize),
+    /// Click or double-click (`<= 350ms`) on Equipped cell `0..8`.
+    ClickEquipped { slot: usize, double_click: bool },
+    /// Click or double-click (`<= 350ms`) on Backpack row `row_idx`.
+    ClickBackpackRow { row_idx: usize, double_click: bool },
+    /// Click on a cell's Favorite star hitbox (`item_id`).
+    ToggleFavorite(u64),
+    /// Click on a cell's Trash/Junk X hitbox (`item_id`).
+    ToggleJunk(u64),
+    /// Completed LMB drag-and-drop transfer between Equipped slots and Backpack.
+    DragDrop {
+        source: InventoryDragTarget,
+        dest: InventoryDragTarget,
+    },
+    /// Scroll the backpack list by `delta_rows` (`-1` up, `+1` down) via mouse wheel or scroll buttons.
+    ScrollBackpack(i32),
+    /// Click on the Backpack `SORT` button (`+1` forward, `-1` backward).
+    SortCycle(i32),
+    /// Click on the header Close `X` button.
+    Close,
+    /// Right-click while Inventory is open: cancels an active transfer or toggles Compare mode.
+    RightClick,
+    /// LMB drag delta while 3D Inspect mode is active (in tenths of a degree).
+    InspectOrbit {
+        dyaw_tenths: i32,
+        dpitch_tenths: i32,
+    },
+    /// Mouse wheel zoom delta while 3D Inspect mode is active (in thousandths of zoom multiplier).
+    InspectZoom { delta_thousandths: i32 },
+}
+
+/// One-shot Wave-2 gameplay action presses gathered since the last step (lane H-PLAY-SYNC, extended by G4/I2/P5).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PlayActions {
@@ -78,7 +118,7 @@ pub struct PlayActions {
     pub interact: bool,
     /// Reload (`R`) was pressed since the last step.
     pub reload: bool,
-    /// Action skill / Phaselock (`F`) was pressed since the last step.
+    /// Action skill / Phaselock (`F`) was pressed since the last step (also toggles 3D Inspect in Inventory).
     pub phaselock: bool,
     /// Direct 1-based weapon slot selection (`1`..=`4`) pressed since the last step (lane G4).
     pub slot_select: Option<u8>,
@@ -86,6 +126,8 @@ pub struct PlayActions {
     pub slot_cycle: i32,
     /// Vendor/UI vertical selection delta (`-1` up via `W`/`ArrowUp`, `+1` down via `S`/`ArrowDown`; lane I2).
     pub ui_nav: i32,
+    /// Inventory horizontal 2×2 spatial navigation delta (`-1` left via `A`/`ArrowLeft`, `+1` right via `D`/`ArrowRight`; lane P5).
+    pub ui_nav_x: i32,
     /// Vendor/UI tab toggle (`Tab`, `A`/`D`, or `ArrowLeft`/`ArrowRight`; lane I2).
     pub ui_tab_toggle: bool,
     /// Vendor/UI confirm press (`Enter`; lane I2).
@@ -94,17 +136,23 @@ pub struct PlayActions {
     pub ui_cancel: bool,
     /// Inventory toggle press (`I`, or `Tab` when vendor menu is not open; lane INV2).
     pub ui_inventory_toggle: bool,
-    /// Inventory panel switch (`A`/`D` or `ArrowLeft`/`ArrowRight`; lane INV2).
+    /// Inventory panel switch (`A`/`D` or `ArrowLeft`/`ArrowRight`; legacy toggle fallback when `ui_nav_x == 0`; lane INV2).
     pub ui_panel_switch: bool,
     /// Inventory compare toggle (`C`; lane INV2).
     pub ui_compare: bool,
-    /// Inventory backpack sort cycle (`Q`/`PageDown` -> `+1`, `PageUp` -> `-1`; lane INV2).
+    /// Inventory backpack sort cycle (`PageDown` -> `+1`, `PageUp` -> `-1`; lane INV2/P5).
     pub ui_sort: i32,
-    /// Inventory drop selected item (`G`/`Backspace`/`Delete`; lane INV2).
+    /// Inventory drop selected item (`Q` / `G`; lane INV2/P5).
     pub ui_drop: bool,
+    /// Inventory non-destructive unequip (`U` / `Delete` / `Backspace`; lane P5).
+    pub ui_unequip: bool,
+    /// Inventory 3D Inspect mode toggle (`F`; lane P5).
+    pub ui_inspect: bool,
+    /// Inventory 3D Inspect keyboard zoom delta (`+` -> `+1`, `-` -> `-1`; lane P5).
+    pub ui_zoom: i32,
     /// Inventory toggle Favorite mark (`V`; lane INV2).
     pub ui_mark_fav: bool,
-    /// Inventory toggle Junk mark (`X`; lane INV2).
+    /// Inventory toggle Junk mark (`T` / `X`; lane INV2/P5).
     pub ui_mark_junk: bool,
 }
 
@@ -118,6 +166,7 @@ impl PlayActions {
             slot_select: None,
             slot_cycle: 0,
             ui_nav: 0,
+            ui_nav_x: 0,
             ui_tab_toggle: false,
             ui_confirm: false,
             ui_cancel: false,
@@ -126,6 +175,9 @@ impl PlayActions {
             ui_compare: false,
             ui_sort: 0,
             ui_drop: false,
+            ui_unequip: false,
+            ui_inspect: false,
+            ui_zoom: 0,
             ui_mark_fav: false,
             ui_mark_junk: false,
         }
@@ -139,6 +191,7 @@ impl PlayActions {
             || self.slot_select.is_some()
             || self.slot_cycle != 0
             || self.ui_nav != 0
+            || self.ui_nav_x != 0
             || self.ui_tab_toggle
             || self.ui_confirm
             || self.ui_cancel
@@ -147,6 +200,9 @@ impl PlayActions {
             || self.ui_compare
             || self.ui_sort != 0
             || self.ui_drop
+            || self.ui_unequip
+            || self.ui_inspect
+            || self.ui_zoom != 0
             || self.ui_mark_fav
             || self.ui_mark_junk
     }
@@ -252,9 +308,9 @@ pub struct Snapshot {
     pub loot_beams: Vec<LootBeamVisual>,
     /// Active interactive vendor shop overlay view while shopping, or `None` during normal play (lane I2; UNVERIFIED).
     pub vendor_ui: Option<VendorOverlayView>,
-    /// Active interactive inventory & backpack overlay view while open, or `None` during normal play (lane INV2;
-    /// UNVERIFIED).
-    pub inventory_ui: Option<InventoryOverlayView>,
+    /// Active interactive inventory & backpack overlay view while open, or `None` during normal play (zero-clone
+    /// `Arc` cached by `InventoryState::revision`; lanes INV2/P2/P5, UNVERIFIED).
+    pub inventory_ui: Option<Arc<InventoryOverlayView>>,
     /// Monotonic revision counter incremented whenever Maya's 4-slot loadout changes (pickup/buy/sell) so
     /// `PlayDrawer` rebuilds changed 3D Gestalt weapon slots seamlessly (lane I2; UNVERIFIED).
     pub loadout_revision: u64,
@@ -488,6 +544,7 @@ const _: fn() = || {
     is_send::<LootTransformUpdate>();
     is_send::<VendorOverlayView>();
     is_send::<InventoryOverlayView>();
+    is_send::<InventoryMouseCommand>();
     is_send::<SimError>();
 };
 

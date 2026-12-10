@@ -25,10 +25,7 @@ use crate::hud_movie::{
     Bl2HudDriver, Bl2HudState, HUD_PREWARM_FRAMES, MissionTrackerState, UsePromptState,
     bar_frame_down, xp_frame,
 };
-use crate::inventory::{
-    CompareArrow, InventoryAmmoView, InventoryItemCardView, InventoryOverlayView,
-    InventoryPanelFocus, InventorySortMode, ItemMark,
-};
+use crate::inventory::{InventoryAmmoView, InventoryOverlayView};
 use crate::inventory_movie::{
     Bl2InventoryDriver, INVENTORY_PREWARM_FRAMES, InventoryVisualLayout,
     STATUS_MENU_STAGE_HEIGHT, STATUS_MENU_STAGE_WIDTH,
@@ -443,140 +440,55 @@ impl DiscreteHudKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DiscreteSlotKey {
-    id: u64,
-    title: String,
-    color_bits: [u32; 3],
-    mark: ItemMark,
-    category_header: Option<String>,
-}
-
-impl DiscreteSlotKey {
-    fn from_card(c: &InventoryItemCardView) -> Self {
-        Self {
-            id: c.id,
-            title: c.title.clone(),
-            color_bits: [
-                c.rarity_color[0].to_bits(),
-                c.rarity_color[1].to_bits(),
-                c.rarity_color[2].to_bits(),
-            ],
-            mark: c.mark,
-            category_header: c.category_header.clone(),
+/// Deterministic FNV-1a 64-bit hash over `ammo_pools` (`O(7)` zero-allocation) for [`DiscreteInventoryKey`].
+fn hash_ammo_pools(pools: &[InventoryAmmoView]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, byte: u8| {
+        *h ^= u64::from(byte);
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for pool in pools {
+        for &b in pool.key.as_bytes() {
+            mix(&mut h, b);
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DiscreteStatKey {
-    key: String,
-    label: String,
-    display: String,
-    compare: CompareArrow,
-    icon: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DiscreteCardKey {
-    id: u64,
-    title: String,
-    manufacturer: String,
-    movie_type_icon: String,
-    color_bits: [u32; 3],
-    level: u32,
-    monetary_value: i32,
-    mark: ItemMark,
-    equipped: bool,
-    flavor: Option<String>,
-    stats: Vec<DiscreteStatKey>,
-}
-
-impl DiscreteCardKey {
-    fn from_card(c: &InventoryItemCardView) -> Self {
-        Self {
-            id: c.id,
-            title: c.title.clone(),
-            manufacturer: c.manufacturer.clone(),
-            movie_type_icon: c.movie_type_icon.clone(),
-            color_bits: [
-                c.rarity_color[0].to_bits(),
-                c.rarity_color[1].to_bits(),
-                c.rarity_color[2].to_bits(),
-            ],
-            level: c.level,
-            monetary_value: c.monetary_value,
-            mark: c.mark,
-            equipped: c.equipped,
-            flavor: c.flavor.clone(),
-            stats: c
-                .stats
-                .iter()
-                .map(|s| DiscreteStatKey {
-                    key: s.key.clone(),
-                    label: s.label.clone(),
-                    display: s.display.clone(),
-                    compare: s.compare,
-                    icon: s.icon.clone(),
-                })
-                .collect(),
+        mix(&mut h, 0xff);
+        for b in pool.current.to_le_bytes() {
+            mix(&mut h, b);
         }
+        for b in pool.max.to_le_bytes() {
+            mix(&mut h, b);
+        }
+        mix(&mut h, u8::from(pool.active));
     }
+    h
 }
 
-/// Quantized discrete Inventory fields whose change triggers an immediate Ruffle `StatusMenu`
-/// re-render instead of waiting for the next [`HUD_STEP_INTERVAL_SECS`] tick.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Zero-allocation O(1) discrete Inventory cache key backed by `InventoryOverlayView::revision`
+/// plus external scalar inputs (`money`, `eridium`, `player_level`, `ammo_hash`, `inspect_open`,
+/// `compare_active`, and `hover_gen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DiscreteInventoryKey {
-    focus: InventoryPanelFocus,
-    equipped_cursor: usize,
-    backpack_cursor: usize,
-    backpack_scroll: usize,
-    sort_mode: InventorySortMode,
-    compare_active: bool,
-    pending_swap_label: Option<String>,
-    backpack_used: usize,
-    backpack_capacity: usize,
+    revision: u64,
     money: u32,
     eridium: u32,
     player_level: u32,
-    selected_card: Option<DiscreteCardKey>,
-    compare_card: Option<DiscreteCardKey>,
-    equipped_weapons: [Option<DiscreteSlotKey>; 4],
-    equipped_gear: [Option<DiscreteSlotKey>; 4],
-    backpack_rows: Vec<DiscreteSlotKey>,
-    ammo_pools: Vec<InventoryAmmoView>,
+    ammo_hash: u64,
+    inspect_open: bool,
+    compare_active: bool,
+    hover_gen: u64,
 }
 
 impl DiscreteInventoryKey {
-    fn from_view(view: &InventoryOverlayView) -> Self {
+    fn from_view(view: &InventoryOverlayView, hover_gen: u64) -> Self {
         Self {
-            focus: view.focus,
-            equipped_cursor: view.equipped_cursor,
-            backpack_cursor: view.backpack_cursor,
-            backpack_scroll: view.backpack_scroll,
-            sort_mode: view.sort_mode,
-            compare_active: view.compare_active,
-            pending_swap_label: view.pending_swap_label.clone(),
-            backpack_used: view.backpack_used,
-            backpack_capacity: view.backpack_capacity,
+            revision: view.revision,
             money: view.money,
             eridium: view.eridium,
             player_level: view.player_level,
-            selected_card: view.selected_card.as_ref().map(DiscreteCardKey::from_card),
-            compare_card: view.compare_card.as_ref().map(DiscreteCardKey::from_card),
-            equipped_weapons: std::array::from_fn(|i| {
-                view.equipped_weapons[i].as_ref().map(DiscreteSlotKey::from_card)
-            }),
-            equipped_gear: std::array::from_fn(|i| {
-                view.equipped_gear[i].as_ref().map(DiscreteSlotKey::from_card)
-            }),
-            backpack_rows: view
-                .backpack_rows
-                .iter()
-                .map(DiscreteSlotKey::from_card)
-                .collect(),
-            ammo_pools: view.ammo_pools.clone(),
+            ammo_hash: hash_ammo_pools(&view.ammo_pools),
+            inspect_open: view.inspect_open,
+            compare_active: view.compare_active,
+            hover_gen,
         }
     }
 }
@@ -778,6 +690,7 @@ pub struct WindowedUiLayer {
     inventory_movie: Option<MovieHandle>,
     inventory_boot_failed: bool,
     last_inventory_open: bool,
+    inventory_hover_gen: u64,
     hud_movie: Option<MovieHandle>,
     watched_vars: Vec<(MovieHandle, String)>,
     last_size: (u32, u32),
@@ -808,6 +721,7 @@ impl WindowedUiLayer {
             inventory_movie: None,
             inventory_boot_failed: false,
             last_inventory_open: false,
+            inventory_hover_gen: 0,
             hud_movie: None,
             watched_vars: Vec::new(),
             last_size: DEFAULT_VIEWPORT_SIZE,
@@ -922,6 +836,42 @@ impl WindowedUiLayer {
             .as_ref()
             .filter(|d| d.is_booted())
             .map(Bl2InventoryDriver::visual_layout)
+    }
+
+    /// Returns the live AVM1 clip path for visible backpack cell `visible_index` when booted.
+    pub fn inventory_backpack_cell_path(&self, visible_index: usize) -> Option<&str> {
+        self.bl2_inventory
+            .as_ref()
+            .filter(|d| d.is_booted())
+            .and_then(|d| d.backpack_cell_path(visible_index))
+    }
+
+    /// Drives Flash hover feedback (`onRollOver`/`onRollOut` on cells and `over`/`up` on header nav tabs)
+    /// and marks the `EventDriven` `StatusMenu` cache dirty immediately whenever hover state changes
+    /// (Review P1 Low #2). Returns `true` when hover state changed.
+    pub fn set_inventory_hover(
+        &mut self,
+        cell_path: Option<&str>,
+        nav_tab: Option<usize>,
+    ) -> bool {
+        let (Some(player), Some(driver)) = (self.player.as_mut(), self.bl2_inventory.as_mut()) else {
+            return false;
+        };
+        if !driver.is_booted() {
+            return false;
+        }
+        let prev_cell = driver.hovered_cell_path().map(str::to_string);
+        let prev_tab = driver.hovered_nav_tab();
+        let _ = driver.set_hovered_cell(player, cell_path);
+        let _ = driver.set_hovered_nav_tab(player, nav_tab);
+        let changed =
+            driver.hovered_cell_path() != prev_cell.as_deref() || driver.hovered_nav_tab() != prev_tab;
+        if changed {
+            self.inventory_hover_gen = self.inventory_hover_gen.wrapping_add(1);
+            self.hud_cache.cadence.invalidate();
+            driver.bump_settle_frames(2);
+        }
+        changed
     }
 
     /// True when this UI layer owns a queued or attached [`Bl2HudDriver`].
@@ -1247,7 +1197,10 @@ impl WindowedUiLayer {
         let discrete_key = if !cache_enabled {
             None
         } else if let Some(inv_view) = inventory_ui {
-            Some(DiscreteUiKey::Inventory(DiscreteInventoryKey::from_view(inv_view)))
+            Some(DiscreteUiKey::Inventory(DiscreteInventoryKey::from_view(
+                inv_view,
+                self.inventory_hover_gen,
+            )))
         } else {
             Some(DiscreteUiKey::Hud(
                 bl2_state.map(|state| DiscreteHudKey::from_state(state, hud)),
@@ -1599,7 +1552,9 @@ mod tests {
         let view_a = inv
             .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
             .unwrap();
-        let inv_k_a = Some(DiscreteUiKey::Inventory(DiscreteInventoryKey::from_view(&view_a)));
+        let inv_k_a = Some(DiscreteUiKey::Inventory(DiscreteInventoryKey::from_view(
+            &view_a, 0,
+        )));
 
         // Prime HUD frame, then verify cached reuse.
         assert_eq!(
@@ -1654,7 +1609,9 @@ mod tests {
         let view_b = inv
             .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
             .unwrap();
-        let inv_k_b = Some(DiscreteUiKey::Inventory(DiscreteInventoryKey::from_view(&view_b)));
+        let inv_k_b = Some(DiscreteUiKey::Inventory(DiscreteInventoryKey::from_view(
+            &view_b, 0,
+        )));
         assert!(matches!(
             cadence.decide(
                 0.002,
@@ -1674,7 +1631,7 @@ mod tests {
     }
 
     #[test]
-    fn discrete_inventory_key_invalidates_on_backpack_rows_titles_colors_and_stat_deltas() {
+    fn discrete_inventory_key_invalidates_on_revision_scalars_inspect_compare_and_hover() {
         use crate::inventory::InventoryState;
 
         let mut inv = InventoryState::with_starter_items(8, Vec::new());
@@ -1684,24 +1641,39 @@ mod tests {
             .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
             .unwrap();
         assert!(base.selected_card.is_some());
-        let k0 = DiscreteInventoryKey::from_view(&base);
+        let k0 = DiscreteInventoryKey::from_view(&base, 0);
 
-        // Mutating a backpack row title invalidates key.
-        let mut mod_bp = base.clone();
-        mod_bp.backpack_rows[0].title.push_str(" Mk2");
-        assert_ne!(k0, DiscreteInventoryKey::from_view(&mod_bp));
+        // Revision bump invalidates key immediately (O(1)).
+        let mut mod_rev = base.clone();
+        mod_rev.revision += 1;
+        assert_ne!(k0, DiscreteInventoryKey::from_view(&mod_rev, 0));
 
-        // Mutating a card stat compare arrow invalidates key.
-        let mut mod_stat = base.clone();
-        mod_stat
-            .selected_card
-            .as_mut()
-            .unwrap()
-            .stats
-            .first_mut()
-            .unwrap()
-            .compare = CompareArrow::Better;
-        assert_ne!(k0, DiscreteInventoryKey::from_view(&mod_stat));
+        // External scalar changes (money, eridium, player_level, ammo, inspect, compare, hover_gen) invalidate key.
+        let mut mod_money = base.clone();
+        mod_money.money += 50;
+        assert_ne!(k0, DiscreteInventoryKey::from_view(&mod_money, 0));
+
+        let mut mod_eridium = base.clone();
+        mod_eridium.eridium += 2;
+        assert_ne!(k0, DiscreteInventoryKey::from_view(&mod_eridium, 0));
+
+        let mut mod_lvl = base.clone();
+        mod_lvl.player_level += 1;
+        assert_ne!(k0, DiscreteInventoryKey::from_view(&mod_lvl, 0));
+
+        let mut mod_ammo = base.clone();
+        mod_ammo.ammo_pools[0].current -= 1;
+        assert_ne!(k0, DiscreteInventoryKey::from_view(&mod_ammo, 0));
+
+        let mut mod_inspect = base.clone();
+        mod_inspect.inspect_open = true;
+        assert_ne!(k0, DiscreteInventoryKey::from_view(&mod_inspect, 0));
+
+        let mut mod_cmp = base.clone();
+        mod_cmp.compare_active = true;
+        assert_ne!(k0, DiscreteInventoryKey::from_view(&mod_cmp, 0));
+
+        assert_ne!(k0, DiscreteInventoryKey::from_view(&base, 1));
 
         // WindowedUiLayer with only StatusMenu queued must NOT report active gameplay HUD movies.
         let mut layer = WindowedUiLayer::new();
