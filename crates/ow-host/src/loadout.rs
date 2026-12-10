@@ -214,38 +214,31 @@ impl WeaponFamily {
                 .split(|c: char| !c.is_ascii_alphanumeric())
                 .any(|part| part == tok)
         };
+        // Pass 1: explicit full family keywords take precedence over secondary nouns
+        // (e.g., `Pistols.*Rocket` must classify as Pistol rather than Launcher).
         if lower.contains("smg") || lower.contains("submachine") {
             Some(WeaponFamily::Smg)
-        } else if lower.contains("shotgun")
-            || lower.contains("_sg_")
-            || lower.contains("weap_sg")
-            || has_token("sg")
-        {
+        } else if lower.contains("shotgun") {
             Some(WeaponFamily::Shotgun)
-        } else if lower.contains("sniper")
-            || lower.contains("_sr_")
-            || lower.contains("weap_sr")
-            || has_token("sr")
-        {
+        } else if lower.contains("sniper") {
             Some(WeaponFamily::SniperRifle)
-        } else if lower.contains("launcher")
-            || lower.contains("rocket")
-            || lower.contains("_rl_")
-            || lower.contains("weap_rl")
-            || has_token("rl")
-        {
+        } else if lower.contains("launcher") {
             Some(WeaponFamily::Launcher)
-        } else if lower.contains("assault")
-            || lower.contains("rifle")
-            || lower.contains("_ar_")
-            || lower.contains("weap_ar")
-            || has_token("ar")
-        {
+        } else if lower.contains("assault") {
             Some(WeaponFamily::AssaultRifle)
-        } else if lower.contains("pistol")
-            || lower.contains("revolver")
+        } else if lower.contains("pistol") {
+            Some(WeaponFamily::Pistol)
+        // Pass 2: secondary family nouns and two-letter abbreviations (matched as whole tokens or `weap_<abbr>`).
+        } else if lower.contains("weap_sg") || has_token("sg") {
+            Some(WeaponFamily::Shotgun)
+        } else if lower.contains("weap_sr") || has_token("sr") {
+            Some(WeaponFamily::SniperRifle)
+        } else if lower.contains("rocket") || lower.contains("weap_rl") || has_token("rl") {
+            Some(WeaponFamily::Launcher)
+        } else if lower.contains("rifle") || lower.contains("weap_ar") || has_token("ar") {
+            Some(WeaponFamily::AssaultRifle)
+        } else if lower.contains("revolver")
             || lower.contains("repeater")
-            || lower.contains("_pi_")
             || lower.contains("weap_pi")
             || has_token("pi")
         {
@@ -569,10 +562,18 @@ fn lookup_holder<'a>(
 fn build_holder_index(census_input: &CensusInput) -> DetMap<String, (PathBuf, i32)> {
     let mut holders: DetMap<String, (PathBuf, i32)> = DetMap::new();
     for entry in &census_input.paths {
-        if let Some(holder) = entry.holders.first() {
+        if let Some(first) = entry.holders.first() {
+            // Keep the first owning package (`Startup.upk` precedence), and within that owning file take the last
+            // holder export to match `ow_items::registry::Census::add` overwrite order.
+            let chosen = entry
+                .holders
+                .iter()
+                .rev()
+                .find(|h| h.file == first.file)
+                .unwrap_or(first);
             holders
                 .entry(entry.path.to_ascii_lowercase())
-                .or_insert_with(|| (holder.file.clone(), holder.export));
+                .or_insert_with(|| (chosen.file.clone(), chosen.export));
         }
     }
     holders
@@ -585,11 +586,11 @@ fn extract_gestalt_from_package_export(
     typer: &SchemaTyper,
     fallback_typer: &SchemaTyper,
     out: &mut GestaltParts,
-) {
+) -> bool {
     let Ok(tagged) = props::read_tagged(pkg, export_idx, 4, typer)
         .or_else(|_| props::read_tagged(pkg, export_idx, 4, fallback_typer))
     else {
-        return;
+        return false;
     };
 
     let mut is_gestalt_mode = true;
@@ -670,6 +671,7 @@ fn extract_gestalt_from_package_export(
     {
         out.skin_material_path = Some(m);
     }
+    true
 }
 
 /// Extracts [`GestaltParts`] (including `NongestaltSkeletalMesh` full paths, dynamic-array
@@ -721,12 +723,15 @@ fn extract_gestalt_parts_from_holders_and_data(
         if part_path.is_empty() || part_is_none_placeholder(part_path) {
             continue;
         }
-        if let Some((file, export_idx)) = lookup_holder(holders, part_path)
+        let extracted_from_pkg = if let Some((file, export_idx)) = lookup_holder(holders, part_path)
             && let Some(pkg) = packages.get_or_load(file)
         {
-            extract_gestalt_from_package_export(&pkg, *export_idx, slot, &typer, &fallback_typer, &mut out);
-        } else if let Some(d) = data {
-            // Fallback to RollData if the part wasn't present in the holder index.
+            extract_gestalt_from_package_export(&pkg, *export_idx, slot, &typer, &fallback_typer, &mut out)
+        } else {
+            false
+        };
+        if !extracted_from_pkg && let Some(d) = data {
+            // Fallback to RollData if the part wasn't present in the holder index or its package tags failed to decode.
             let single = extract_gestalt_parts_from_data(d, "", &[(slot, part_path.clone())]);
             for frag in single.gestalt_fragments {
                 push_unique_fragment(&mut out.gestalt_fragments, Some(frag));
@@ -798,7 +803,10 @@ pub fn extract_gestalt_parts_from_data(
                 .as_str()
                 .and_then(clean_fragment_name)
         } else {
-            if let Some(ng_path) = props.at("NongestaltSkeletalMesh").as_str().filter(|s| !s.is_empty())
+            if let Some(ng_path) = props
+                .at("NongestaltSkeletalMesh")
+                .as_str()
+                .filter(|s| !s.is_empty() && !part_is_none_placeholder(s))
                 && !out.nongestalt_meshes.iter().any(|existing| existing == ng_path)
             {
                 out.nongestalt_meshes.push(ng_path.to_string());
@@ -1355,18 +1363,20 @@ fn collect_valid_upks_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut children: Vec<(String, PathBuf)> = entries
+    let mut children: Vec<(String, PathBuf, bool)> = entries
         .flatten()
         .map(|e| {
             let p = e.path();
             let key = e.file_name().to_string_lossy().to_ascii_lowercase();
-            (key, p)
+            // Use DirEntry::file_type (lstat) so symlinked directories are not followed recursively.
+            let is_real_dir = e.file_type().is_ok_and(|t| t.is_dir());
+            (key, p, is_real_dir)
         })
         .collect();
     children.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    for (_, p) in children {
-        if p.is_dir() {
+    for (_, p, is_real_dir) in children {
+        if is_real_dir {
             collect_valid_upks_recursive(&p, out);
         } else if is_upk_file(&p) && !is_non_weapon_dlc_package_name(&p) && has_valid_upk_magic(&p) {
             out.push(p);
@@ -1807,7 +1817,10 @@ fn weapon_balances_by_family(reg: &Registry, data: Option<&RollData>) -> DetMap<
             if record.at("kind").as_str() != Some("weapon") {
                 continue;
             }
-            let def_path = record.at("inventory_definition").as_str();
+            let def_path = record
+                .at("inventory_definition")
+                .as_str()
+                .or_else(|| record.at("definitions").items().first().and_then(Pv::as_str));
             let family = WeaponFamily::classify(data, Some(path), def_path);
             if is_preferred_starter_balance(path, record) {
                 preferred.entry(family).or_default().push(path.clone());
@@ -2254,7 +2267,10 @@ fn collect_weapon_catalog_entries(
             if record.at("kind").as_str() != Some("weapon") {
                 continue;
             }
-            let def_path = record.at("inventory_definition").as_str();
+            let def_path = record
+                .at("inventory_definition")
+                .as_str()
+                .or_else(|| record.at("definitions").items().first().and_then(Pv::as_str));
             let family = WeaponFamily::classify(Some(data), Some(path), def_path);
             let source_package = lookup_holder(part_holders, path)
                 .map(|(file, _)| file.clone())
@@ -2343,6 +2359,12 @@ pub fn list_weapon_balances(
     Ok(collect_weapon_catalog_entries(&reg, &data, &part_holders))
 }
 
+/// Selects the root passed to [`WeaponEvaluator::open`] (`DefStore::open`) for `scope` (**UNVERIFIED**).
+///
+/// For `BaseStartupOnly`, `DefStore` scans only `WillowGame/CookedPCConsole`. For `BaseAndDlc`, `DefStore` opens the
+/// content root so DLC packages are visible; note that `ow_package::PackageStore::scan` walks subdirectories in
+/// lexicographical order (`DLC/` before `WillowGame/CookedPCConsole/`), and `roll_weapon_balance` opens a fresh store
+/// per call (one-shot / CLI helper; batch callers should prefer `roll_all_weapon_balances_census`).
 fn evaluator_root_for_scope(cooked_or_install: &Path, scope: WeaponRegistryScope) -> PathBuf {
     let (cooked, content_root) = resolve_cooked_and_content_root(cooked_or_install);
     match scope {
@@ -2356,7 +2378,8 @@ fn evaluator_root_for_scope(cooked_or_install: &Path, scope: WeaponRegistryScope
 ///
 /// Extracts full [`GestaltParts`] (`gestalt_def_path`, `gestalt_fragments`, `nongestalt_meshes`,
 /// `skin_material_path`, `part_vector_overrides`), evaluated [`WeaponStats`], and full [`WeaponCard`] metadata
-/// (host rolling API, **UNVERIFIED** in the running game).
+/// (host rolling API, **UNVERIFIED** in the running game). Note: for `BaseAndDlc`, this one-shot helper scans the
+/// install root via `DefStore::open` (`DLC/` visited before `WillowGame/` lexicographically) on each call.
 pub fn roll_weapon_balance(
     cooked: &Path,
     scope: WeaponRegistryScope,

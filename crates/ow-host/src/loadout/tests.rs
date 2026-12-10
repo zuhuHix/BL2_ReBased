@@ -1654,6 +1654,74 @@ fn roll_weapon_balance_and_census_work_across_base_and_dlc_packages_with_query_m
     assert_eq!(report.per_family_counts.get(&WeaponFamily::Launcher), Some(&1));
 }
 
+#[test]
+fn infer_from_path_prioritizes_full_family_keywords_over_secondary_nouns() {
+    assert_eq!(
+        WeaponFamily::try_infer_from_path("GD_Weap_Pistol.Balance.WeaponBalance_Torgue_RocketPistol"),
+        Some(WeaponFamily::Pistol),
+        "full keyword 'pistol' must beat secondary noun 'rocket'"
+    );
+    assert_eq!(
+        WeaponFamily::try_infer_from_path("GD_Weap_Shotgun.Balance.WeaponBalance_RifleSlug"),
+        Some(WeaponFamily::Shotgun),
+        "full keyword 'shotgun' must beat secondary noun 'rifle'"
+    );
+    assert_eq!(
+        WeaponFamily::try_infer_from_path("GD_Aster_Weapons.Balance.Weap_RL_Cannon"),
+        Some(WeaponFamily::Launcher)
+    );
+}
+
+#[test]
+fn package_cache_evicts_least_recently_used_entry() {
+    let dir = TempDir::new("pkg_cache_lru");
+    let make_pkg = |name: &str| {
+        let mut p = PackageBuilder::new_empty();
+        let core_pkg = p.add_import("Core", "Package", 0, "Core");
+        let cls_pkg = p.add_import("Core", "Class", core_pkg, "Package");
+        let empty = tagged_payload(&mut p, &[]);
+        p.add_export(cls_pkg, name, empty);
+        dir.write(&format!("{name}.upk"), &p.build())
+    };
+    let a = make_pkg("CacheA");
+    let b = make_pkg("CacheB");
+    let c = make_pkg("CacheC");
+
+    let mut cache = PackageCache::new(2);
+    assert!(cache.get_or_load(&a).is_some());
+    assert!(cache.get_or_load(&b).is_some());
+    assert_eq!(cache.entries.len(), 2);
+
+    // Touch `a` so `b` becomes least-recently-used.
+    assert!(cache.get_or_load(&a).is_some());
+    assert!(cache.get_or_load(&c).is_some());
+    assert_eq!(cache.entries.len(), 2);
+    assert!(cache.entries.iter().any(|(p, _)| p == &a), "recently touched 'a' must remain cached");
+    assert!(cache.entries.iter().any(|(p, _)| p == &c), "newly inserted 'c' must be cached");
+    assert!(!cache.entries.iter().any(|(p, _)| p == &b), "LRU entry 'b' must be evicted");
+}
+
+#[test]
+fn build_holder_index_prefers_last_export_within_owning_file() {
+    let startup = PathBuf::from("Startup.upk");
+    let dlc = PathBuf::from("DLC_Pack.upk");
+    let mut input = CensusInput::new(PathBuf::from("."));
+    input.paths.push(PathHolders::new(
+        "GD_Test.WeaponPart_Dup".to_string(),
+        vec![
+            Holder::new(startup.clone(), "WeaponPartDefinition".to_string(), 10),
+            Holder::new(dlc, "WeaponPartDefinition".to_string(), 99),
+            Holder::new(startup.clone(), "WeaponPartDefinition".to_string(), 42),
+        ],
+    ));
+    let index = build_holder_index(&input);
+    assert_eq!(
+        index.get("gd_test.weaponpart_dup"),
+        Some(&(startup, 42)),
+        "should keep first owning file (Startup.upk) while taking its last holder export"
+    );
+}
+
 fn find_installed_bl2_root() -> Option<PathBuf> {
     let candidates = [
         std::env::var_os("OW_BL2_ROOT").map(PathBuf::from),
