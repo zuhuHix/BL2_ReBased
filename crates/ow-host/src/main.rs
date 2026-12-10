@@ -74,6 +74,7 @@ fn main() -> ExitCode {
             size,
             screenshot,
             weapon,
+            roll_guns,
             arms,
             pawns,
             world,
@@ -87,14 +88,15 @@ fn main() -> ExitCode {
                 &map,
                 script.as_deref(),
                 weapon.as_deref(),
+                &roll_guns,
                 world,
                 &ui_swfs,
                 Some(PlayWindow { vsync, size, screenshot, arms, pawns, world_pawns, no_ui, fov_deg }),
             ),
             Err(code) => code,
         },
-        Command::PlayHeadless { game, map, script, weapon, world, ui_swfs } => match check(&game) {
-            Ok(()) => play(&game, &map, Some(&script), weapon.as_deref(), world, &ui_swfs, None),
+        Command::PlayHeadless { game, map, script, weapon, roll_guns, world, ui_swfs } => match check(&game) {
+            Ok(()) => play(&game, &map, Some(&script), weapon.as_deref(), &roll_guns, world, &ui_swfs, None),
             Err(code) => code,
         },
         Command::SliceGate { game, cooked, windowed, past_errors, ui_swfs, vsync, size } => {
@@ -598,11 +600,13 @@ struct PlayWindow {
 
 /// `--play` (with `window`) or a headless `--play-script` (lane H4-PLAY), on the map loaded as a world unless
 /// `on_world` is off (lane H-WORLD / H-PLAY-SYNC).
+#[allow(clippy::too_many_arguments)]
 fn play(
     game: &Path,
     map: &str,
     script: Option<&Path>,
     weapon: Option<&Path>,
+    roll_guns: &[String],
     on_world: bool,
     ui_swfs: &[PathBuf],
     window: Option<PlayWindow>,
@@ -676,14 +680,170 @@ fn play(
         },
         None => None,
     };
-    let (play_loadout, gun, weapon_override) = if window.is_some() {
+    let print_loadout_slots = |loadout: &ow_host::loadout::PlayLoadout| {
+        for (i, slot) in loadout.slots.iter().enumerate() {
+            let stats_desc = match slot.gun.stats() {
+                Ok(ws) => {
+                    let fk = play::fire_kind_label(ws.firing_profile.fire_kind);
+                    let elem = ws.firing_profile.element.label();
+                    let splash = if ws.firing_profile.impact_splash.is_some() { ", splash" } else { "" };
+                    format!(
+                        "Lv {}, {fk}/{elem}{splash}, dmg {}, rate {} s, clip {}",
+                        slot.level,
+                        ow_core::fmt::fmt_f(ws.damage, 1),
+                        ow_core::fmt::fmt_f(ws.fire_interval, 3),
+                        ws.clip_size.map_or_else(|| "--".to_string(), |c| c.to_string()),
+                    )
+                }
+                Err(e) => format!("Lv {}, stats: {e}", slot.level),
+            };
+            println!(
+                "  [{}] {} ({} {}, {}, {stats_desc})",
+                i + 1,
+                slot.formatted_title(),
+                slot.manufacturer,
+                slot.weapon_type.label(),
+                slot.rarity_name,
+            );
+        }
+    };
+    let (play_loadout, gun, weapon_override) = if !roll_guns.is_empty() {
         let roll_started = Instant::now();
-        let (rolled_loadout, roll_report) = ow_host::loadout::roll_starter_loadout_with_report(
+        let mut slots: Vec<ow_host::loadout::LoadoutSlot> = Vec::with_capacity(ow_host::loadout::MAX_LOADOUT_SLOTS);
+        // Deterministic ordering: --weapon FILE occupies slot 0 when combined with --roll-gun.
+        if let Some(spec) = parsed_weapon_spec.as_ref() {
+            let mut single_cfg = ow_host::loadout::LoadoutConfig::default();
+            single_cfg.max_slots = 1;
+            let (override_lo, _notes) = ow_host::loadout::roll_starter_loadout_with_report(
+                &install.cooked,
+                &single_cfg,
+                Some(spec),
+            );
+            if let Some(first) = override_lo.slots.into_iter().next() {
+                slots.push(first);
+            } else {
+                match ow_host::weapon::evaluate(&install.cooked, spec) {
+                    Ok(stats) => {
+                        let fam = ow_host::loadout::WeaponFamily::infer_from_path(&spec.definition);
+                        let mfr = spec.manufacturer.clone().unwrap_or_else(|| "Unknown".to_string());
+                        let mut slot = ow_host::loadout::LoadoutSlot::new(
+                            spec.definition.clone(),
+                            mfr,
+                            fam,
+                            "Common",
+                            u32::try_from(spec.level.clamp(1, 80)).unwrap_or(1),
+                            stats,
+                            ow_host::loadout::GestaltParts::default(),
+                        );
+                        slot.balance_path = spec.balance.clone();
+                        slot.weapon_type_path = Some(spec.definition.clone());
+                        slots.push(slot);
+                    }
+                    Err(e) => {
+                        eprintln!("ow-host: the weapon {}: {e}", spec.definition);
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+        }
+        let mut used_dlc_scope = false;
+        for (idx, query) in roll_guns.iter().enumerate() {
+            if slots.len() >= ow_host::loadout::MAX_LOADOUT_SLOTS {
+                println!(
+                    "loadout: ignoring extra --roll-gun {query:?} ({}-slot cap reached)",
+                    ow_host::loadout::MAX_LOADOUT_SLOTS
+                );
+                break;
+            }
+            let seed = ow_host::loadout::DEFAULT_LOADOUT_SEED
+                ^ ((idx as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let rolled_slot = match ow_host::loadout::roll_weapon_balance(
+                &install.cooked,
+                ow_host::loadout::WeaponRegistryScope::BaseStartupOnly,
+                query,
+                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                seed,
+            ) {
+                Ok(slot) => slot,
+                Err(_) => {
+                    used_dlc_scope = true;
+                    match ow_host::loadout::roll_weapon_balance(
+                        &install.cooked,
+                        ow_host::loadout::WeaponRegistryScope::BaseAndDlc,
+                        query,
+                        ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                        seed,
+                    ) {
+                        Ok(slot) => slot,
+                        Err(e) => {
+                            eprintln!("ow-host: --roll-gun {query:?}: {e}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+            };
+            slots.push(rolled_slot);
+        }
+        // In windowed --play, top up any remaining slots up to 4 from the fast starter rollout.
+        if window.is_some() && slots.len() < ow_host::loadout::MAX_LOADOUT_SLOTS {
+            let (starter_lo, _) = ow_host::loadout::roll_starter_loadout_with_report(
+                &install.cooked,
+                &ow_host::loadout::LoadoutConfig::default(),
+                None,
+            );
+            for filler in starter_lo.slots {
+                if slots.len() >= ow_host::loadout::MAX_LOADOUT_SLOTS {
+                    break;
+                }
+                let dup = filler.balance_path.as_deref().is_some_and(|bp| {
+                    slots
+                        .iter()
+                        .any(|s| s.balance_path.as_deref().is_some_and(|eb| eb.eq_ignore_ascii_case(bp)))
+                });
+                if !dup {
+                    slots.push(filler);
+                }
+            }
+        }
+        let mut rolled_loadout = ow_host::loadout::PlayLoadout::new(slots);
+        let profile_scope = if used_dlc_scope {
+            ow_host::loadout::WeaponRegistryScope::BaseAndDlc
+        } else {
+            ow_host::loadout::WeaponRegistryScope::BaseStartupOnly
+        };
+        play::populate_loadout_firing_profiles(
+            &mut rolled_loadout,
+            &install.cooked,
+            profile_scope,
+            parsed_weapon_spec.as_ref(),
+        );
+        println!(
+            "loadout (--roll-gun): assembled {} weapon slot(s) in {} ms (scope {:?}, level {})",
+            rolled_loadout.len(),
+            millis(roll_started.elapsed()),
+            profile_scope,
+            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+        );
+        print_loadout_slots(&rolled_loadout);
+        let initial_gun = rolled_loadout
+            .active_slot()
+            .map(|s| s.gun.clone())
+            .unwrap_or_else(|| ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())));
+        (Some(rolled_loadout), initial_gun, true)
+    } else if window.is_some() {
+        let roll_started = Instant::now();
+        let (mut rolled_loadout, roll_report) = ow_host::loadout::roll_starter_loadout_with_report(
             &install.cooked,
             &ow_host::loadout::LoadoutConfig::default(),
             parsed_weapon_spec.as_ref(),
         );
         if !rolled_loadout.is_empty() {
+            play::populate_loadout_firing_profiles(
+                &mut rolled_loadout,
+                &install.cooked,
+                ow_host::loadout::WeaponRegistryScope::BaseStartupOnly,
+                parsed_weapon_spec.as_ref(),
+            );
             println!(
                 "loadout: rolled {} starter weapons in {} ms (seed 0x{:x}, level {})",
                 rolled_loadout.len(),
@@ -691,25 +851,7 @@ fn play(
                 ow_host::loadout::DEFAULT_LOADOUT_SEED,
                 ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
             );
-            for (i, slot) in rolled_loadout.slots.iter().enumerate() {
-                let stats_desc = match slot.gun.stats() {
-                    Ok(ws) => format!(
-                        "dmg {}, rate {} s, clip {}",
-                        ow_core::fmt::fmt_f(ws.damage, 1),
-                        ow_core::fmt::fmt_f(ws.fire_interval, 3),
-                        ws.clip_size.map_or_else(|| "--".to_string(), |c| c.to_string()),
-                    ),
-                    Err(e) => format!("stats: {e}"),
-                };
-                println!(
-                    "  [{}] {} ({} {}, {}, {stats_desc})",
-                    i + 1,
-                    slot.formatted_title(),
-                    slot.manufacturer,
-                    slot.weapon_type.label(),
-                    slot.rarity_name,
-                );
-            }
+            print_loadout_slots(&rolled_loadout);
             let initial_gun = rolled_loadout
                 .active_slot()
                 .map(|s| s.gun.clone())
@@ -721,7 +863,11 @@ fn play(
             }
             let fallback_gun = match parsed_weapon_spec.as_ref() {
                 Some(spec) => match ow_host::weapon::evaluate(&install.cooked, spec) {
-                    Ok(stats) => ow_host::weapon::Gun::new(Ok(stats)),
+                    Ok(mut stats) => {
+                        stats.firing_profile =
+                            play::extract_weapon_spec_firing_profile(&install.cooked, spec, &stats);
+                        ow_host::weapon::Gun::new(Ok(stats))
+                    }
                     Err(e) => {
                         eprintln!("ow-host: the weapon {}: {e}", spec.definition);
                         return ExitCode::from(1);
@@ -741,11 +887,14 @@ fn play(
             Some(spec) => {
                 let started = Instant::now();
                 match ow_host::weapon::evaluate(&install.cooked, spec) {
-                    Ok(stats) => {
+                    Ok(mut stats) => {
+                        stats.firing_profile =
+                            play::extract_weapon_spec_firing_profile(&install.cooked, spec, &stats);
                         println!(
-                            "weapon {} (level {}): damage {}, fire interval {} s, projectiles {}, range {}; {} (evaluated in {} ms)",
+                            "weapon {} (level {}, {}): damage {}, fire interval {} s, projectiles {}, range {}; {} (evaluated in {} ms)",
                             spec.definition,
                             spec.level,
+                            play::fire_kind_label(stats.firing_profile.fire_kind),
                             ow_core::fmt::fmt_f(stats.damage, 2),
                             ow_core::fmt::fmt_f(stats.fire_interval, 4),
                             stats.projectiles.map_or_else(|| "unresolved".to_string(), |p| ow_core::fmt::fmt_f(p, 0)),
@@ -861,12 +1010,13 @@ fn play(
             None
         };
         let started = Instant::now();
-        return match play::run_headless_gameplay(
+        return match play::run_headless_gameplay_with_loadout(
             collision.world,
             mover,
             script,
             &play::HEADLESS_FRAMES,
             gun,
+            play_loadout,
             labels,
             gameplay.map(|(link, _)| link),
             standalone_ui,
