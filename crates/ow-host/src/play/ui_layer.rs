@@ -27,8 +27,9 @@ use crate::hud_movie::{
 };
 use crate::inventory::{InventoryAmmoView, InventoryOverlayView, InventoryPanelFocus};
 use crate::inventory_movie::{
-    Bl2InventoryDriver, INVENTORY_PREWARM_FRAMES, InventoryVisualLayout,
-    STATUS_MENU_STAGE_HEIGHT, STATUS_MENU_STAGE_WIDTH,
+    BadassRankTabView, Bl2InventoryDriver, INVENTORY_PREWARM_FRAMES, InventoryVisualLayout,
+    MapTabView, MayaSkillTreeState, MissionLogTabView, STATUS_MENU_STAGE_HEIGHT,
+    STATUS_MENU_STAGE_WIDTH, StatusMenuTab, StatusMenuTabState, status_tabs,
 };
 use crate::loadout::WeaponFamily;
 use crate::sim::{HudSnapshot, MovieStatus, UiSnapshot};
@@ -463,9 +464,11 @@ fn hash_ammo_pools(pools: &[InventoryAmmoView]) -> u64 {
     h
 }
 
-/// Zero-allocation O(1) discrete Inventory cache key backed by `InventoryOverlayView::revision`
-/// plus external scalar & selection inputs (`focus`, `equipped_cursor`, `selected_card_id`, `money`,
-/// `eridium`, `player_level`, `ammo_hash`, `inspect_open`, `compare_active`, and `hover_gen`).
+/// Zero-allocation O(1) discrete StatusMenu/Inventory cache key backed by
+/// `InventoryOverlayView::revision`, active [`StatusMenuTab`], `StatusMenuTabState` revisions
+/// (`status_tabs_revision` + `skills_revision`), and external scalar & selection inputs (`focus`,
+/// `equipped_cursor`, `selected_card_id`, `money`, `eridium`, `player_level`, `ammo_hash`,
+/// `inspect_open`, `compare_active`, and `hover_gen`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DiscreteInventoryKey {
     revision: u64,
@@ -479,10 +482,33 @@ struct DiscreteInventoryKey {
     inspect_open: bool,
     compare_active: bool,
     hover_gen: u64,
+    active_tab: StatusMenuTab,
+    status_tabs_revision: u64,
+    skills_revision: u64,
 }
 
 impl DiscreteInventoryKey {
+    #[cfg(test)]
     fn from_view(view: &InventoryOverlayView, hover_gen: u64) -> Self {
+        Self::from_parts(view, hover_gen, StatusMenuTab::Inventory, 1, 1)
+    }
+
+    fn from_view_and_tabs(
+        view: &InventoryOverlayView,
+        hover_gen: u64,
+        tabs: &StatusMenuTabState,
+    ) -> Self {
+        let (tabs_rev, skills_rev) = tabs.combined_revision();
+        Self::from_parts(view, hover_gen, tabs.active_tab(), tabs_rev, skills_rev)
+    }
+
+    fn from_parts(
+        view: &InventoryOverlayView,
+        hover_gen: u64,
+        active_tab: StatusMenuTab,
+        status_tabs_revision: u64,
+        skills_revision: u64,
+    ) -> Self {
         Self {
             revision: view.revision,
             focus: view.focus,
@@ -495,6 +521,9 @@ impl DiscreteInventoryKey {
             inspect_open: view.inspect_open,
             compare_active: view.compare_active,
             hover_gen,
+            active_tab,
+            status_tabs_revision,
+            skills_revision,
         }
     }
 }
@@ -729,6 +758,7 @@ pub struct WindowedUiLayer {
     cached_inventory_layer: Option<CachedLayerEntry>,
     last_inventory_open: bool,
     inventory_hover_gen: u64,
+    status_tabs: StatusMenuTabState,
     hud_movie: Option<MovieHandle>,
     watched_vars: Vec<(MovieHandle, String)>,
     last_size: (u32, u32),
@@ -765,6 +795,7 @@ impl WindowedUiLayer {
             cached_inventory_layer: None,
             last_inventory_open: false,
             inventory_hover_gen: 0,
+            status_tabs: StatusMenuTabState::default(),
             hud_movie: None,
             watched_vars: Vec::new(),
             last_size: DEFAULT_VIEWPORT_SIZE,
@@ -893,6 +924,134 @@ impl WindowedUiLayer {
             .and_then(|d| d.backpack_cell_path(visible_index))
     }
 
+    /// Currently active `UI_StatusMenu.StatusMenu` tab (`Inventory` by default).
+    pub const fn active_status_tab(&self) -> StatusMenuTab {
+        self.status_tabs.active_tab()
+    }
+
+    /// Switches the active `UI_StatusMenu.StatusMenu` tab. Invalidates the event-driven cache so
+    /// the next open frame re-renders once, then returns to 0 Ruffle renders/frame while idle.
+    /// Returns `true` when the active tab changed.
+    pub fn set_status_tab(&mut self, tab: StatusMenuTab) -> bool {
+        if !self.status_tabs.set_active_tab(tab) {
+            return false;
+        }
+        self.prewarm_inventory_key = None;
+        self.hud_cache.cadence.invalidate();
+        if let Some(driver) = self.bl2_inventory.as_mut() {
+            let _ = driver.set_active_tab(tab);
+        }
+        true
+    }
+
+    /// Cycles the active `UI_StatusMenu.StatusMenu` tab by `delta` with wrap-around across all 5 tabs.
+    pub fn cycle_status_tab(&mut self, delta: isize) -> StatusMenuTab {
+        let next = self.status_tabs.active_tab().cycle(delta);
+        let _ = self.set_status_tab(next);
+        next
+    }
+
+    /// Read-only access to the full multi-tab StatusMenu state (Skills, Mission Log, Map, Badass Rank).
+    pub fn status_tabs(&self) -> &StatusMenuTabState {
+        &self.status_tabs
+    }
+
+    /// Mutable access to the full multi-tab StatusMenu state. Any revision bump invalidates
+    /// [`DiscreteInventoryKey`] automatically on the next frame.
+    pub fn status_tabs_mut(&mut self) -> &mut StatusMenuTabState {
+        &mut self.status_tabs
+    }
+
+    /// Read-only access to the interactive Maya Skills Tree state.
+    pub fn skill_tree(&self) -> &MayaSkillTreeState {
+        &self.status_tabs.skills
+    }
+
+    /// Mutable access to the interactive Maya Skills Tree state (`Motion`, `Harmony`, `Cataclysm` +
+    /// `Phaselock`). Every state mutation bumps `skills.revision()`, automatically triggering one
+    /// Ruffle re-render on the next frame while keeping idle frames at 0 renders/frame.
+    pub fn skill_tree_mut(&mut self) -> &mut MayaSkillTreeState {
+        &mut self.status_tabs.skills
+    }
+
+    /// Updates the read-only Mission Log tab view snapshot. Returns `true` if changed.
+    pub fn set_mission_log_view(&mut self, view: MissionLogTabView) -> bool {
+        self.status_tabs.set_mission_log(view)
+    }
+
+    /// Updates the read-only Tactical Map tab view snapshot. Returns `true` if changed.
+    pub fn set_map_view(&mut self, view: MapTabView) -> bool {
+        self.status_tabs.set_map(view)
+    }
+
+    /// Updates the read-only Badass Rank tab view snapshot. Returns `true` if changed.
+    pub fn set_badass_rank_view(&mut self, view: BadassRankTabView) -> bool {
+        self.status_tabs.set_badass_rank(view)
+    }
+
+    /// True when the active tab is [`StatusMenuTab::Inventory`] and downstream 3D weapon thumbnails
+    /// and Maya backdrop should composite over `StatusMenu.swf` (`false` on `Skills`, `MissionLog`,
+    /// `Map`, and `BadassRank` so Inventory 3D overlays never bleed over non-Inventory screens).
+    pub const fn wants_inventory_3d_overlay(&self) -> bool {
+        self.status_tabs.active_tab().is_inventory()
+    }
+
+    /// Hit-tests physical pointer coordinates `(px, py)` inside `viewport` against the 5 top-bar
+    /// `UI_StatusMenu` tab buttons (`MissionLog`, `Map`, `Inventory`, `Skills`, `BadassRank`).
+    pub fn hit_test_status_tab(
+        &self,
+        px: f32,
+        py: f32,
+        viewport: (u32, u32),
+    ) -> Option<StatusMenuTab> {
+        let (sx, sy) = status_tabs::viewport_to_stage(px, py, viewport)?;
+        if let Some(driver) = self.bl2_inventory.as_ref() {
+            driver.hit_test_tab_bar(sx, sy)
+        } else {
+            status_tabs::hit_test_default_tab_bar(sx, sy)
+        }
+    }
+
+    /// Handles a left-click at physical pointer coordinates `(px, py)` in `viewport`:
+    /// 1. If the click lands on one of the 5 top-bar tabs, switches to that tab and returns `true`.
+    /// 2. Otherwise, when on the `Skills` tab, hit-tests the Maya Skills Tree nodes (including
+    ///    `Phaselock`), selects the clicked node, attempts to allocate 1 skill point, and returns `true`.
+    /// 3. Returns `false` if the click did not hit any tab button or skill node.
+    pub fn handle_status_tab_click(
+        &mut self,
+        px: f32,
+        py: f32,
+        viewport: (u32, u32),
+    ) -> bool {
+        if let Some(tab) = self.hit_test_status_tab(px, py, viewport) {
+            let _ = self.set_status_tab(tab);
+            return true;
+        }
+        if self.status_tabs.active_tab() != StatusMenuTab::Skills {
+            return false;
+        }
+        let Some((sx, sy)) = status_tabs::viewport_to_stage(px, py, viewport) else {
+            return false;
+        };
+        let hit = if let Some(driver) = self.bl2_inventory.as_ref() {
+            driver.hit_test_skill_node_for(&self.status_tabs.skills, sx, sy)
+        } else {
+            self.status_tabs
+                .skills
+                .hit_test_skill_node_with_tilt(sx, sy, Menu3dTilt::identity())
+        };
+        let Some((tree_idx, node_idx)) = hit else {
+            return false;
+        };
+        let rev_before = self.status_tabs.skills.revision();
+        let _ = self.status_tabs.skills.select_node(tree_idx, node_idx);
+        let _ = self.status_tabs.skills.allocate_selected();
+        if self.status_tabs.skills.revision() != rev_before {
+            self.hud_cache.cadence.invalidate();
+        }
+        true
+    }
+
     /// Drives Flash hover feedback (`onRollOver`/`onRollOut` on cells and `over`/`up` on header nav tabs)
     /// and marks the `EventDriven` `StatusMenu` cache dirty immediately whenever hover state changes
     /// (Review P1 Low #2). Returns `true` when hover state changed.
@@ -986,7 +1145,7 @@ impl WindowedUiLayer {
             return true;
         }
         let _ = player.advance(handle, 1.0 / 30.0);
-        let _ = driver.sync_after_advance(player, view);
+        let _ = driver.sync_after_advance_with_tabs(player, view, &self.status_tabs);
         let settled = !driver.needs_settle_frames();
         if settled && player.is_wgpu() {
             if let Ok((texture, texture_gen)) = player.render_to_texture_with_generation(handle) {
@@ -1000,10 +1159,14 @@ impl WindowedUiLayer {
                         flat_bind_group,
                         tilted_bind_group,
                         tilt: Some(driver.menu_tilt()),
-                        right_fade: !driver.is_compare_or_inspect(),
+                        right_fade: self.status_tabs.active_tab().is_inventory()
+                            && !driver.is_compare_or_inspect(),
                     });
-                    self.prewarm_inventory_key =
-                        Some(DiscreteInventoryKey::from_view(view, self.inventory_hover_gen));
+                    self.prewarm_inventory_key = Some(DiscreteInventoryKey::from_view_and_tabs(
+                        view,
+                        self.inventory_hover_gen,
+                        &self.status_tabs,
+                    ));
                 }
             }
         }
@@ -1328,7 +1491,9 @@ impl WindowedUiLayer {
                     let _ = player.resize(handle, size.0, size.1);
                 }
                 self.inventory_movie = Some(handle);
-                self.bl2_inventory = Some(Bl2InventoryDriver::new(handle));
+                let mut driver = Bl2InventoryDriver::new(handle);
+                driver.set_active_tab(self.status_tabs.active_tab());
+                self.bl2_inventory = Some(driver);
                 self.inventory_prewarm_ticks = 0;
                 true
             }
@@ -1407,7 +1572,11 @@ impl WindowedUiLayer {
             let seeded_from_prewarm = if let Some(inv_view) = inventory_ui
                 && size == self.last_size
                 && let Some(prewarm_key) = self.prewarm_inventory_key
-                && DiscreteInventoryKey::from_view(inv_view, self.inventory_hover_gen) == prewarm_key
+                && DiscreteInventoryKey::from_view_and_tabs(
+                    inv_view,
+                    self.inventory_hover_gen,
+                    &self.status_tabs,
+                ) == prewarm_key
                 && let Some(cached_entry) = self.cached_inventory_layer.clone()
                 && self.inventory_movie == Some(cached_entry.handle)
                 && self.bl2_inventory.as_ref().is_some_and(|d| d.is_booted() && !d.needs_settle_frames())
@@ -1514,10 +1683,13 @@ impl WindowedUiLayer {
         let discrete_key = if !cache_enabled {
             None
         } else if let Some(inv_view) = inventory_ui {
-            Some(DiscreteUiKey::Inventory(DiscreteInventoryKey::from_view(
-                inv_view,
-                self.inventory_hover_gen,
-            )))
+            Some(DiscreteUiKey::Inventory(
+                DiscreteInventoryKey::from_view_and_tabs(
+                    inv_view,
+                    self.inventory_hover_gen,
+                    &self.status_tabs,
+                ),
+            ))
         } else {
             Some(DiscreteUiKey::Hud(
                 bl2_state.map(|state| DiscreteHudKey::from_state(state, hud)),
@@ -1601,14 +1773,18 @@ impl WindowedUiLayer {
                 if let (Some(driver), Some(inv_view)) = (self.bl2_inventory.as_mut(), inventory_ui)
                     && driver.movie() == handle
                 {
-                    if let Err(e) = driver.sync_after_advance(player, inv_view) {
+                    if let Err(e) =
+                        driver.sync_after_advance_with_tabs(player, inv_view, &self.status_tabs)
+                    {
                         self.last_error.get_or_insert_with(|| e.to_string());
                     }
                     if driver.is_booted() {
                         layer_tilt = Some(driver.menu_tilt());
                         // Normal Inventory fades out cleanly across `x = 0.73..0.77` (`inventory.html:10-13`)
-                        // to reveal 3rd-person Maya on the right; Compare/Inspect disables the fade.
-                        layer_right_fade = !driver.is_compare_or_inspect();
+                        // to reveal 3rd-person Maya on the right; Compare/Inspect and non-Inventory
+                        // tabs (`Skills`, `MissionLog`, `Map`, `BadassRank`) disable the right fade.
+                        layer_right_fade = self.status_tabs.active_tab().is_inventory()
+                            && !driver.is_compare_or_inspect();
                     }
                 }
             } else if let Some(driver) = self.bl2_hud.as_mut()
@@ -1693,6 +1869,9 @@ impl WindowedUiLayer {
         Ok(Some(snapshot))
     }
 }
+
+/// Alias for [`WindowedUiLayer`] used by callers referencing `PlayUiLayer`.
+pub type PlayUiLayer = WindowedUiLayer;
 
 #[cfg(test)]
 mod tests {
@@ -2439,6 +2618,241 @@ mod tests {
             DiscreteInventoryKey::from_view(&prewarm_view, 0),
             DiscreteInventoryKey::from_view(&live_view, 0),
             "switching active weapon before first open must miss prewarmed cache key"
+        );
+    }
+
+    #[test]
+    fn play_ui_layer_status_tabs_click_routing_and_3d_overlay_flag() {
+        let mut layer: PlayUiLayer = WindowedUiLayer::new();
+        assert_eq!(layer.active_status_tab(), StatusMenuTab::Inventory);
+        assert!(layer.wants_inventory_3d_overlay());
+
+        // Cycle through all 5 tabs and check wants_inventory_3d_overlay().
+        assert_eq!(layer.cycle_status_tab(1), StatusMenuTab::Skills);
+        assert!(!layer.wants_inventory_3d_overlay());
+        assert_eq!(layer.cycle_status_tab(1), StatusMenuTab::BadassRank);
+        assert!(!layer.wants_inventory_3d_overlay());
+        assert_eq!(layer.cycle_status_tab(1), StatusMenuTab::MissionLog);
+        assert!(!layer.wants_inventory_3d_overlay());
+        assert_eq!(layer.cycle_status_tab(1), StatusMenuTab::Map);
+        assert!(!layer.wants_inventory_3d_overlay());
+        assert_eq!(layer.cycle_status_tab(1), StatusMenuTab::Inventory);
+        assert!(layer.wants_inventory_3d_overlay());
+
+        // Clicking top-bar Skills tab at 1920x1080 scales cleanly to 1280x720 stage coordinates.
+        let skills_rect = status_tabs::default_nav_tab_rect(StatusMenuTab::Skills);
+        let sx = (skills_rect[0] + skills_rect[2]) * 0.5;
+        let sy = (skills_rect[1] + skills_rect[3]) * 0.5;
+        let px_1080 = sx * (1920.0 / 1280.0);
+        let py_1080 = sy * (1080.0 / 720.0);
+        assert_eq!(
+            layer.hit_test_status_tab(px_1080, py_1080, (1920, 1080)),
+            Some(StatusMenuTab::Skills)
+        );
+        assert!(layer.handle_status_tab_click(px_1080, py_1080, (1920, 1080)));
+        assert_eq!(layer.active_status_tab(), StatusMenuTab::Skills);
+        assert!(!layer.wants_inventory_3d_overlay());
+
+        // Grant 6 skill points and click Phaselock + Motion Tier-0 node via handle_status_tab_click.
+        layer.skill_tree_mut().set_available_points(6);
+        let action_r = status_tabs::action_skill_movie_rect();
+        assert!(layer.handle_status_tab_click(
+            (action_r[0] + action_r[2]) * 0.5,
+            (action_r[1] + action_r[3]) * 0.5,
+            (1280, 720),
+        ));
+        assert!(layer.skill_tree().action_skill_unlocked());
+        assert_eq!(layer.skill_tree().available_points(), 5);
+
+        let motion0_r = status_tabs::skill_node_movie_rect(0, 0, 0);
+        assert!(layer.handle_status_tab_click(
+            (motion0_r[0] + motion0_r[2]) * 0.5,
+            (motion0_r[1] + motion0_r[3]) * 0.5,
+            (1280, 720),
+        ));
+        assert_eq!(layer.skill_tree().points_in_tree(0), 1);
+        assert_eq!(layer.skill_tree().available_points(), 4);
+
+        // Clicking empty space returns false without mutating state.
+        let rev_before_miss = layer.skill_tree().revision();
+        assert!(!layer.handle_status_tab_click(8.0, 8.0, (1280, 720)));
+        assert_eq!(layer.skill_tree().revision(), rev_before_miss);
+    }
+
+    #[test]
+    fn skills_tab_rerenders_once_on_switch_and_spend_then_zero_on_idle_frames() {
+        use crate::inventory::InventoryState;
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ui_layer skills tab caching test"),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let (w, h) = (128u32, 72u32);
+        let swf = build_synthetic_status_menu_swf(2);
+        let mut layer = WindowedUiLayer::new().with_bl2_inventory_movie(
+            MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf),
+            BTreeMap::new(),
+        );
+        layer
+            .attach(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, (w, h))
+            .expect("attach windowed UI layer");
+
+        let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ui_layer skills cache target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let dst_view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut inv = InventoryState::with_starter_items(8, Vec::new());
+        let _ = inv.open(Some(0));
+        let view = inv
+            .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
+            .expect("open inventory overlay view");
+
+        let encode_one = |layer: &mut WindowedUiLayer, dt: f32| {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("skills tab frame"),
+            });
+            layer
+                .encode_with_bl2_ui(&device, &mut encoder, &dst_view, (w, h), dt, None, None, Some(&view))
+                .expect("encode_with_bl2_ui");
+            queue.submit([encoder.finish()]);
+        };
+
+        // Prime on Inventory tab first.
+        for _ in 0..10 {
+            encode_one(&mut layer, 1.0 / 30.0);
+            if !layer.bl2_inventory_driver().unwrap().needs_settle_frames() {
+                break;
+            }
+        }
+        let inv_handle = layer.inventory_movie.expect("inventory handle");
+        layer.skill_tree_mut().set_available_points(6);
+
+        // 1. Switch to Skills tab -> renders ONCE, then 0 Ruffle renders/advances across 10 idle frames (dt=50ms).
+        let renders_before_switch = layer.ruffle_renders_total();
+        assert!(layer.set_status_tab(StatusMenuTab::Skills));
+        assert!(!layer.wants_inventory_3d_overlay());
+        encode_one(&mut layer, 0.016);
+        assert_eq!(
+            layer.ruffle_renders_total(),
+            renders_before_switch + 1,
+            "switching to Skills tab must trigger exactly 1 Ruffle render"
+        );
+        assert_eq!(
+            layer.cached_inventory_layer.as_ref().map(|e| e.right_fade),
+            Some(false),
+            "Skills tab must disable the Inventory right-edge fade mask"
+        );
+        let renders_idle_base = layer.ruffle_renders_total();
+        let steps_idle_base = layer.player().unwrap().frames_stepped(inv_handle).unwrap();
+
+        for step in 0..10 {
+            encode_one(&mut layer, 0.050);
+            assert_eq!(
+                layer.ruffle_renders_total(),
+                renders_idle_base,
+                "idle Skills frame {step} (dt=50ms) must trigger 0 Ruffle renders"
+            );
+            assert_eq!(
+                layer.player().unwrap().frames_stepped(inv_handle),
+                Some(steps_idle_base),
+                "idle Skills frame {step} must trigger 0 Ruffle advances"
+            );
+        }
+
+        // 2. Spend a skill point (unlock Phaselock) -> immediate single re-render, then 0 renders while idle!
+        assert_eq!(layer.skill_tree_mut().allocate_selected(), Ok(1));
+        encode_one(&mut layer, 0.016);
+        assert_eq!(
+            layer.ruffle_renders_total(),
+            renders_idle_base + 1,
+            "spending a skill point must trigger exactly 1 immediate Ruffle re-render"
+        );
+        let renders_after_spend = layer.ruffle_renders_total();
+        let steps_after_spend = layer.player().unwrap().frames_stepped(inv_handle).unwrap();
+
+        // Clicking an already-selected maxed Phaselock plate is a no-op and must not invalidate cache.
+        let action_r = status_tabs::action_skill_movie_rect();
+        let action_px = ((action_r[0] + action_r[2]) * 0.5) * (w as f32 / 1280.0);
+        let action_py = ((action_r[1] + action_r[3]) * 0.5) * (h as f32 / 720.0);
+        assert!(layer.handle_status_tab_click(action_px, action_py, (w, h)));
+        for step in 0..10 {
+            encode_one(&mut layer, 0.050);
+            assert_eq!(
+                layer.ruffle_renders_total(),
+                renders_after_spend,
+                "post-spend idle Skills frame {step} must trigger 0 Ruffle renders"
+            );
+            assert_eq!(
+                layer.player().unwrap().frames_stepped(inv_handle),
+                Some(steps_after_spend),
+                "post-spend idle Skills frame {step} must trigger 0 Ruffle advances"
+            );
+        }
+
+        // Prewarm step while on Skills tab keeps Skills active and `right_fade == false`.
+        let _ = layer.prewarm_inventory_sync_step(&device, &view);
+        assert_eq!(
+            layer.bl2_inventory_driver().unwrap().active_tab(),
+            StatusMenuTab::Skills
+        );
+        assert_eq!(
+            layer.cached_inventory_layer.as_ref().map(|e| e.right_fade),
+            Some(false),
+            "prewarm_inventory_sync_step on Skills tab must keep right_fade disabled"
+        );
+
+        // 3. Switch to Map tab and back to Inventory -> each transition renders cleanly.
+        assert!(layer.set_status_tab(StatusMenuTab::Map));
+        encode_one(&mut layer, 0.016);
+        assert_eq!(layer.ruffle_renders_total(), renders_after_spend + 1);
+        let renders_on_map = layer.ruffle_renders_total();
+        encode_one(&mut layer, 0.050);
+        assert_eq!(layer.ruffle_renders_total(), renders_on_map, "idle Map frame must reuse cache");
+
+        assert!(layer.set_status_tab(StatusMenuTab::Inventory));
+        assert!(layer.wants_inventory_3d_overlay());
+        encode_one(&mut layer, 0.016);
+        assert!(layer.ruffle_renders_total() > renders_on_map);
+
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let validation_err = block_on(validation_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "expected 0 wgpu validation errors, got {validation_err:?}"
         );
     }
 }
