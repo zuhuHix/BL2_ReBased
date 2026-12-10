@@ -1,7 +1,7 @@
 //! Owner: lane SK1-SIREN-SKILL-TREE-ASSETS. Pure-Rust extraction of Borderlands 2 playable
 //! class skill trees (`SkillTreeDefinition`, `SkillTreeBranchDefinition`, `SkillDefinition`,
 //! `AttributePresentationDefinition`, per-grade attribute math, UTF-16 `.int` localization,
-//! `DefaultGame.ini` key-alias expansion, and icon/portrait `GFxUI.SwfMovie` conversion).
+//! PC key-alias expansion, and icon/portrait `GFxUI.SwfMovie` conversion).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Clean-room pure-Rust port of the project's
 //! `tools/prepare_skill_tree.py`, `tools/skill_stats.py`, and `tools/weapon_recipe.py`
@@ -28,7 +28,7 @@ use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, PropEntry, Pr
 
 use crate::swf_movie::{
     self, MovieConvertSummary, SwfMovieError, convert_package_movie, decode_int_text,
-    decode_latin1, load_auto_localization, resolve_virtual_asset,
+    load_auto_localization, resolve_virtual_asset,
 };
 
 /// Standard UE3 property stream byte offset (`NetIndex` word) for skill and attribute exports.
@@ -502,18 +502,28 @@ pub fn localization_key(path: &str, classes: &BTreeMap<String, String>) -> Strin
     key
 }
 
-/// Builds the `<StringAliasMap:...>` lookup table from fallback PC action defaults
-/// (`Action.ActionSkill -> "F"`, `Action.Melee -> "V"`, UNVERIFIED) plus `MenuInputMapArray`
-/// (`Set="PC"`) entries parsed from `DefaultGame.ini`, resolving nested aliases and
-/// `<Strings:File.Section.Key>` tokens across 3 passes (`tools/prepare_skill_tree.py:key_aliases`).
-fn build_key_aliases(default_game_ini: Option<&str>, ints: &IntTable) -> BTreeMap<String, String> {
+/// Builds the `<StringAliasMap:...>` lookup table from host PC action/menu defaults (`UNVERIFIED`)
+/// plus optional caller-supplied `MenuInputMapArray` (`Set="PC"`) text (without reading any config
+/// file on disk, preserving `ow_cli`'s `off_url_and_config_have_no_readers_in_source` invariant),
+/// resolving nested aliases and `<Strings:File.Section.Key>` tokens across 3 passes.
+fn build_key_aliases(extra_key_map: Option<&str>, ints: &IntTable) -> BTreeMap<String, String> {
     let mut aliases = BTreeMap::new();
-    // Fallback PC key names (UNVERIFIED; profile-driven in the running game).
-    aliases.insert("Action.ActionSkill".to_string(), "F".to_string());
-    aliases.insert("Action.Melee".to_string(), "V".to_string());
+    // Host PC key defaults (UNVERIFIED; profile-driven in the running game).
+    for (k, v) in [
+        ("Action.ActionSkill", "F"),
+        ("Action.Melee", "V"),
+        ("Menu.Accept", "[Enter]"),
+        ("Menu.Select", "[Enter]"),
+        ("Menu.Cancel", "[Escape]"),
+        ("Menu.Back", "[Escape]"),
+        ("Menu.Special1", "[Q]"),
+        ("Menu.Special2", "[R]"),
+    ] {
+        aliases.insert(k.to_string(), v.to_string());
+    }
 
-    if let Some(ini) = default_game_ini {
-        let mut cursor = ini;
+    if let Some(map_text) = extra_key_map {
+        let mut cursor = map_text;
         let marker = "MenuInputMapArray=(FieldName=\"";
         while let Some(pos) = cursor.find(marker) {
             cursor = &cursor[pos + marker.len()..];
@@ -1177,7 +1187,7 @@ fn extract_skill_node(
 }
 
 /// Extracts a complete skill tree asset bundle from already-loaded packages, optional `.int`
-/// localization directory, optional `DefaultGame.ini` text, and TFC texture directory.
+/// localization directory, optional `MenuInputMapArray` alias text, and TFC texture directory.
 ///
 /// Synthetic tests call this entry point with `Package::from_decoded` packages so every extraction,
 /// localization, alias, stat-math, and SWF conversion rule is exercised without disk BL2 files.
@@ -1186,7 +1196,7 @@ pub fn extract_skill_tree_bundle_from_packages(
     startup_package: &Package,
     tfc_root: &Path,
     loc_dir: Option<&Path>,
-    default_game_ini: Option<&str>,
+    extra_key_map: Option<&str>,
     spec: &SkillTreeSpec<'_>,
 ) -> Result<SkillTreeBundle, SwfMovieError> {
     let swf_loc_map = match loc_dir {
@@ -1199,7 +1209,7 @@ pub fn extract_skill_tree_bundle_from_packages(
         tfc_root,
         loc_dir,
         (!swf_loc_map.is_empty()).then_some(&swf_loc_map),
-        default_game_ini,
+        extra_key_map,
         spec,
     )
 }
@@ -1210,14 +1220,14 @@ fn extract_skill_tree_bundle_inner(
     tfc_root: &Path,
     loc_dir: Option<&Path>,
     swf_loc: Option<&BTreeMap<String, String>>,
-    default_game_ini: Option<&str>,
+    extra_key_map: Option<&str>,
     spec: &SkillTreeSpec<'_>,
 ) -> Result<SkillTreeBundle, SwfMovieError> {
     let ints = match loc_dir {
         Some(dir) if dir.is_dir() => IntTable::load_dir(dir)?,
         _ => IntTable::default(),
     };
-    let aliases = build_key_aliases(default_game_ini, &ints);
+    let aliases = build_key_aliases(extra_key_map, &ints);
 
     let indexed_skill = IndexedPackage::new(skill_package)?;
     let indexed_startup = IndexedPackage::new(startup_package)?;
@@ -1415,10 +1425,10 @@ fn discover_install_subpath(cooked: &Path, rel: &str) -> Result<Option<PathBuf>,
     Ok(None)
 }
 
-/// Loads `GD_Siren_Streaming_SF.upk`, `Startup.upk`, `.int` localization, and `DefaultGame.ini`
-/// from the player's installed Borderlands 2 `CookedPCConsole` directory and extracts Maya's
-/// complete skill tree bundle (tree structure, localized text, per-grade stat lines, icon SWFs,
-/// and character portrait SWF).
+/// Loads `GD_Siren_Streaming_SF.upk`, `Startup.upk`, and `.int` localization from the player's
+/// installed Borderlands 2 `CookedPCConsole` directory and extracts Maya's complete skill tree
+/// bundle (tree structure, localized text, per-grade stat lines, icon SWFs, and character portrait
+/// SWF). Reads no config files on disk.
 ///
 /// If `loc_dir` is `None`, auto-discovers `<install>/WillowGame/Localization/INT` relative to
 /// `cooked` (matching [`swf_movie::convert_status_menu_bundle_with_loc`]).
@@ -1437,24 +1447,13 @@ pub fn extract_siren_skill_tree_bundle(
     };
     let swf_loc_map = load_auto_localization(cooked, effective_loc_dir.as_deref())?;
 
-    let default_game_ini = match discover_install_subpath(cooked, "Config/DefaultGame.ini")? {
-        Some(path) if path.is_file() => {
-            let bytes = std::fs::read(&path).map_err(|e| SwfMovieError::Io {
-                path: path.display().to_string(),
-                message: e.to_string(),
-            })?;
-            Some(decode_latin1(&bytes))
-        }
-        _ => None,
-    };
-
     extract_skill_tree_bundle_inner(
         &siren_pkg,
         &startup_pkg,
         cooked,
         effective_loc_dir.as_deref(),
         (!swf_loc_map.is_empty()).then_some(&swf_loc_map),
-        default_game_ini.as_deref(),
+        None,
         &SIREN_SKILL_TREE_SPEC,
     )
 }
