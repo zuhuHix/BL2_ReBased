@@ -1211,4 +1211,62 @@ fn apply_rolled_gear_replaces_slots_preserves_weapons_assigns_ids_and_publishes_
         eq_gren.fun_stats_markup.as_deref(),
         Some("\u{2022} <font color=\"#FFFFFF\">Shock burst.</font>")
     );
+
+    // r1 Finding #2: reserved weapon IDs (`1..=4`) and existing backpack weapon IDs must be reassigned,
+    // and active pending transfers + Inspect state must be cleared cleanly.
+    let existing_weapon_id = inv
+        .backpack
+        .iter()
+        .find(|i| i.is_weapon())
+        .expect("preserved backpack weapon")
+        .id();
+    inv.pending_equip_source_id = Some(existing_weapon_id);
+    inv.pending_equip_target_slot = Some(0);
+    inv.pending_equip_gear_slot = Some(GearSlotKind::Shield);
+    inv.compare_active = true;
+    inv.inspect_open = true;
+    inv.inspect_yaw_deg = 42.0;
+    inv.inspect_pitch_deg = -12.0;
+    inv.inspect_zoom = 1.5;
+
+    let colliding = RolledStarterGear::new(
+        [
+            GearCardData::new(1, GearSlotKind::Shield, "S1", "Anshin", "Common", 5, 100, vec![], None),
+            GearCardData::new(2, GearSlotKind::GrenadeMod, "G2", "Vladof", "Common", 5, 100, vec![], None),
+            GearCardData::new(3, GearSlotKind::ClassMod, "C3", "Maliwan", "Common", 5, 100, vec![], None),
+            GearCardData::new(4, GearSlotKind::Relic, "R4", "Eridian", "Common", 5, 100, vec![], None),
+        ],
+        vec![GearCardData::new(
+            existing_weapon_id,
+            GearSlotKind::Shield,
+            "CollideWithWeapon",
+            "Pangolin",
+            "Common",
+            5,
+            100,
+            vec![],
+            None,
+        )],
+    );
+    inv.apply_rolled_gear(colliding);
+
+    assert_eq!(inv.pending_equip_source_id, None);
+    assert_eq!(inv.pending_equip_target_slot, None);
+    assert_eq!(inv.pending_equip_gear_slot, None);
+    assert!(!inv.compare_active);
+    assert!(!inv.inspect_open);
+    assert_eq!(inv.inspect_yaw_deg, 0.0);
+    assert_eq!(inv.inspect_pitch_deg, 0.0);
+    assert_eq!(inv.inspect_zoom, INSPECT_ZOOM_DEFAULT);
+
+    let mut all_ids = std::collections::BTreeSet::new();
+    for kind in GearSlotKind::ALL {
+        let g = inv.equipped_gear[kind.index()].as_ref().unwrap();
+        assert!(g.id > MAX_LOADOUT_SLOTS as u64, "equipped gear id {} collided with reserved weapon IDs", g.id);
+        assert!(all_ids.insert(g.id), "duplicate equipped gear id {}", g.id);
+    }
+    for item in &inv.backpack {
+        assert!(item.id() > MAX_LOADOUT_SLOTS as u64, "backpack id {} collided with reserved weapon IDs", item.id());
+        assert!(all_ids.insert(item.id()), "duplicate backpack id {}", item.id());
+    }
 }

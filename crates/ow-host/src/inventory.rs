@@ -936,17 +936,30 @@ impl InventoryState {
     /// already in the backpack). Assigns fresh monotonic IDs to any item with `id == 0` or a colliding ID,
     /// clamps backpack cursors, and bumps `revision` so the overlay view and 3D thumbnails refresh cleanly.
     pub fn apply_rolled_gear(&mut self, rolled: RolledStarterGear) {
-        self.pending_equip_gear_slot = None;
+        self.clear_pending_transfers();
         self.compare_active = false;
+        self.inspect_open = false;
+        self.inspect_yaw_deg = 0.0;
+        self.inspect_pitch_deg = 0.0;
+        self.inspect_zoom = INSPECT_ZOOM_DEFAULT;
         self.equipped_gear = [None, None, None, None];
         if !rolled.backpack.is_empty() {
             self.backpack.retain(BackpackItem::is_weapon);
         }
+        let id_occupied = |state: &InventoryState, id: u64| -> bool {
+            id <= MAX_LOADOUT_SLOTS as u64
+                || state.equipped_gear.iter().flatten().any(|g| g.id == id)
+                || state.backpack.iter().any(|b| b.id() == id)
+        };
         let assign_id = |item: &mut GearItem, state: &mut InventoryState| {
-            let collides = state.equipped_gear.iter().flatten().any(|g| g.id == item.id)
-                || state.backpack.iter().any(|b| b.id() == item.id);
-            if item.id == 0 || collides {
-                item.id = state.alloc_id();
+            if id_occupied(state, item.id) {
+                loop {
+                    let fresh = state.alloc_id();
+                    if !id_occupied(state, fresh) {
+                        item.id = fresh;
+                        break;
+                    }
+                }
             } else if item.id >= state.next_item_id {
                 state.next_item_id = item.id.saturating_add(1);
             }

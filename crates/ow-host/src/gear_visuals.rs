@@ -1204,7 +1204,7 @@ pub fn discover_gear_packages(cooked_or_install: &Path, scope: GearRegistryScope
             .flatten()
             .filter_map(|e| {
                 let p = e.path();
-                if p.is_dir() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
                     let key = e.file_name().to_string_lossy().to_ascii_lowercase();
                     Some((key, p))
                 } else {
@@ -1741,15 +1741,22 @@ fn extract_gear_visual_spec(
                     skeletal_mesh_path = Some(ng);
                 }
             }
-        } else if let Some(primary) = gestalt_name {
-            push_unique_str(&mut gestalt_fragments, Some(primary));
+        } else {
+            if let Some(primary) = gestalt_name {
+                push_unique_str(&mut gestalt_fragments, Some(primary));
+            }
             additional_indexed.sort_by_key(|(idx, _)| *idx);
             for (_, extra) in additional_indexed {
                 push_unique_str(&mut gestalt_fragments, Some(extra));
             }
         }
 
-        if let Some(mat) = gestalt_mode_material.or(fallback_material) {
+        let picked_mat = if use_nongestalt {
+            fallback_material.or(gestalt_mode_material)
+        } else {
+            gestalt_mode_material.or(fallback_material)
+        };
+        if let Some(mat) = picked_mat {
             if slot_name == "Material" {
                 material_slot_path = Some(mat);
             } else {
@@ -1785,7 +1792,7 @@ fn extract_gear_visual_spec(
             }
         }
         GearSlotKind::Shield | GearSlotKind::GrenadeMod | GearSlotKind::Relic => {
-            if gestalt_def_path.is_none() && gestalt_fragments.is_empty() && skeletal_mesh_path.is_some() {
+            if gestalt_fragments.is_empty() && skeletal_mesh_path.is_some() {
                 GearVisualSpec {
                     gestalt_def_path: None,
                     gestalt_mesh_path: None,
@@ -1794,7 +1801,11 @@ fn extract_gear_visual_spec(
                     material_path: chosen_material.or(default_spec.material_path),
                 }
             } else {
-                let def_path = gestalt_def_path.or(default_spec.gestalt_def_path);
+                let (def_path, frags) = if gestalt_fragments.is_empty() {
+                    (default_spec.gestalt_def_path, default_spec.gestalt_fragments)
+                } else {
+                    (gestalt_def_path.or(default_spec.gestalt_def_path), gestalt_fragments)
+                };
                 let mesh_hint = def_path.as_deref().and_then(|d| {
                     if d.eq_ignore_ascii_case(SHIELD_GESTALT_DEF) {
                         Some(SHIELD_GESTALT_MESH.to_string())
@@ -1806,11 +1817,6 @@ fn extract_gear_visual_spec(
                         None
                     }
                 });
-                let frags = if gestalt_fragments.is_empty() {
-                    default_spec.gestalt_fragments
-                } else {
-                    gestalt_fragments
-                };
                 GearVisualSpec {
                     gestalt_def_path: def_path,
                     gestalt_mesh_path: mesh_hint,
@@ -2243,10 +2249,22 @@ fn extract_item_card_text_lines(stats: &StatsData<'_>, rolled: &Rolled) -> Vec<T
                 };
                 if let Ok(Some(line)) = presentation_line(stats, path, &card_text)
                     && !line.text.is_empty()
-                    && !seen.iter().any(|s| s.eq_ignore_ascii_case(&line.text))
                 {
-                    seen.push(line.text.clone());
-                    out.push(line);
+                    let is_red_flavor = ["R", "G", "B"].iter().zip(card_text.red).all(|(k, v)| {
+                        line.source_color
+                            .get(k)
+                            .is_some_and(|c| c.number() == Some(f64::from(v)))
+                    });
+                    let is_text_only = is_red_flavor
+                        || stats
+                            .optional(path)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|p| p.at("bDontDisplayNumber").truthy());
+                    if is_text_only && !seen.iter().any(|s| s.eq_ignore_ascii_case(&line.text)) {
+                        seen.push(line.text.clone());
+                        out.push(line);
+                    }
                 }
             }
         }
@@ -2393,6 +2411,9 @@ fn format_modifier_stat_row(
         Some(GearStatRow::new(key, label, pct, display, 1, hib))
     } else {
         let val = amount as f32;
+        if !val.is_finite() {
+            return None;
+        }
         let is_int_like = val.abs() >= 10.0 || (val - val.round()).abs() < 1e-3;
         if is_int_like {
             let r = val.round();
@@ -2586,10 +2607,11 @@ fn build_grenade_stats_and_element(
     let fuse_slot = eval.internal.fold(GRENADE_FUSE_ATTR, 0.0, false);
     let fuse = if fuse_slot.is_finite() && fuse_slot > 0.05 {
         fuse_slot
-    } else if eval
-        .activated_slots
-        .iter()
-        .any(|(n, _)| n.eq_ignore_ascii_case("FuseTime"))
+    } else if fuse_slot.is_finite()
+        && eval
+            .activated_slots
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("FuseTime"))
     {
         fuse_slot.max(0.0)
     } else {
@@ -2775,13 +2797,64 @@ fn build_class_mod_stats(
         mod_kind != "MT_Scale" && (is_skill_flag || slot_lower.starts_with("skill"))
     };
 
-    // 1. Skill bonuses from `AttributeSlotEffects` (`bRunEffectsAsSkill` or `SkillGrade` attributes) and external effects.
-    for (slot_name, attr, mod_kind, amount, _is_ext, is_skill) in &eval.activated_effects {
+    // 1. Folded external passive effects (team cooldown, SMG damage, shield capacity, etc.) first so
+    //    multi-part / multi-slot external modifiers are always rendered from their combined folded total.
+    for (attr, bucket) in &eval.external.0 {
+        let lower_attr = attr.to_ascii_lowercase();
+        let folded = eval.external.fold(attr, 0.0, false);
+        if !folded.is_finite() {
+            continue;
+        }
+        if is_skill_rank_attr(
+            &lower_attr,
+            "",
+            if bucket.scale.abs() > 1e-6 { "MT_Scale" } else { "MT_PostAdd" },
+            false,
+        ) {
+            let bonus = folded.round() as f32;
+            if bonus.is_finite() && bonus.abs() >= 1.0 {
+                let skill_label = skill_label_from_attr(stats, attr, short_obj_name(attr));
+                let key: String = skill_label
+                    .chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                if !skill_rows.iter().any(|r| r.key == key) {
+                    let sign = if bonus >= 0.0 { "+" } else { "" };
+                    skill_rows.push(GearStatRow::new(
+                        key,
+                        format!("{skill_label} Skill"),
+                        bonus,
+                        format!("{sign}{}", fmt_f(f64::from(bonus), 0)),
+                        0,
+                        Some(true),
+                    ));
+                }
+            }
+            continue;
+        }
+        let (mod_kind, amount) = if bucket.scale.is_finite() && bucket.scale.abs() > 1e-6 {
+            ("MT_Scale", bucket.scale)
+        } else if folded.abs() > 1e-6 {
+            ("MT_PostAdd", folded)
+        } else {
+            continue;
+        };
+        if let Some(row) = format_modifier_stat_row(attr, mod_kind, amount, None)
+            && !rows.iter().any(|r| r.key == row.key)
+        {
+            rows.push(row);
+        }
+    }
+
+    // 2. Skill bonuses & non-external activated slot effects from `AttributeSlotEffects`
+    //    (skipping `is_ext && !is_skill` entries already folded above).
+    for (slot_name, attr, mod_kind, amount, is_ext, is_skill) in &eval.activated_effects {
         let lower_attr = attr.to_ascii_lowercase();
         let lower_slot = slot_name.to_ascii_lowercase();
         if is_skill_rank_attr(&lower_attr, &lower_slot, mod_kind, *is_skill) && amount.abs() >= 0.5 {
             let bonus = amount.round() as f32;
-            if bonus.abs() >= 1.0 {
+            if bonus.is_finite() && bonus.abs() >= 1.0 {
                 // Prefer SkillDefinition name from the attribute path or slot name.
                 let skill_label = skill_label_from_attr(stats, attr, slot_name);
                 let key: String = skill_label
@@ -2790,62 +2863,19 @@ fn build_class_mod_stats(
                     .map(|c| c.to_ascii_lowercase())
                     .collect();
                 if !skill_rows.iter().any(|r| r.key == key) {
+                    let sign = if bonus >= 0.0 { "+" } else { "" };
                     skill_rows.push(GearStatRow::new(
                         key,
                         format!("{skill_label} Skill"),
                         bonus,
-                        format!("+{}", fmt_f(f64::from(bonus), 0)),
+                        format!("{sign}{}", fmt_f(f64::from(bonus), 0)),
                         0,
                         Some(true),
                     ));
                 }
             }
-        } else if let Some(row) = format_modifier_stat_row(attr, mod_kind, *amount, None)
-            && !rows.iter().any(|r| r.key == row.key)
-        {
-            rows.push(row);
-        }
-    }
-
-    // 2. Folded external passive effects (team cooldown, SMG damage, shield capacity, etc.).
-    for (attr, bucket) in &eval.external.0 {
-        let lower_attr = attr.to_ascii_lowercase();
-        let folded = eval.external.fold(attr, 0.0, false);
-        if is_skill_rank_attr(
-            &lower_attr,
-            "",
-            if bucket.scale.abs() > 1e-6 { "MT_Scale" } else { "MT_PostAdd" },
-            false,
-        ) {
-            let bonus = folded.round() as f32;
-            if bonus.abs() >= 1.0 {
-                let skill_label = skill_label_from_attr(stats, attr, short_obj_name(attr));
-                let key: String = skill_label
-                    .chars()
-                    .filter(char::is_ascii_alphanumeric)
-                    .map(|c| c.to_ascii_lowercase())
-                    .collect();
-                if !skill_rows.iter().any(|r| r.key == key) {
-                    skill_rows.push(GearStatRow::new(
-                        key,
-                        format!("{skill_label} Skill"),
-                        bonus,
-                        format!("+{}", fmt_f(f64::from(bonus), 0)),
-                        0,
-                        Some(true),
-                    ));
-                }
-            }
-            continue;
-        }
-        let (mod_kind, amount) = if bucket.scale.abs() > 1e-6 {
-            ("MT_Scale", bucket.scale)
-        } else if folded.abs() > 1e-6 {
-            ("MT_PostAdd", folded)
-        } else {
-            continue;
-        };
-        if let Some(row) = format_modifier_stat_row(attr, mod_kind, amount, None)
+        } else if !(*is_ext && !*is_skill)
+            && let Some(row) = format_modifier_stat_row(attr, mod_kind, *amount, None)
             && !rows.iter().any(|r| r.key == row.key)
         {
             rows.push(row);
@@ -2925,32 +2955,37 @@ fn build_relic_stats(
 ) -> Vec<GearStatRow> {
     let mut rows: Vec<GearStatRow> = Vec::new();
 
-    for (_slot_name, attr, mod_kind, amount, _is_ext, _is_skill) in &eval.activated_effects {
-        if rows.len() >= 5 {
-            break;
-        }
-        if let Some(row) = format_modifier_stat_row(attr, mod_kind, *amount, None)
-            && !rows.iter().any(|r| r.key == row.key)
-        {
-            rows.push(row);
-        }
-    }
-
+    // Folded external effects first so multiple external slots / ExternalAttributeEffects targeting
+    // the same attribute emit their combined total rather than a single un-summed slot.
     for (attr, bucket) in &eval.external.0 {
         if rows.len() >= 5 {
             break;
         }
-        let (mod_kind, amount) = if bucket.scale.abs() > 1e-6 {
+        let (mod_kind, amount) = if bucket.scale.is_finite() && bucket.scale.abs() > 1e-6 {
             ("MT_Scale", bucket.scale)
         } else {
             let v = eval.external.fold(attr, 0.0, false);
-            if v.abs() > 1e-6 {
+            if v.is_finite() && v.abs() > 1e-6 {
                 ("MT_PostAdd", v)
             } else {
                 continue;
             }
         };
         if let Some(row) = format_modifier_stat_row(attr, mod_kind, amount, None)
+            && !rows.iter().any(|r| r.key == row.key)
+        {
+            rows.push(row);
+        }
+    }
+
+    for (_slot_name, attr, mod_kind, amount, is_ext, is_skill) in &eval.activated_effects {
+        if rows.len() >= 5 {
+            break;
+        }
+        if *is_ext && !*is_skill {
+            continue;
+        }
+        if let Some(row) = format_modifier_stat_row(attr, mod_kind, *amount, None)
             && !rows.iter().any(|r| r.key == row.key)
         {
             rows.push(row);
@@ -3187,6 +3222,19 @@ fn balance_has_part_slots(record: &Pv) -> bool {
     })
 }
 
+fn is_siren_class_mod_definition(def_path: &str, data: &RollData) -> bool {
+    if def_path.to_ascii_lowercase().contains("siren") {
+        return true;
+    }
+    if let Some(props) = data.get(def_path)
+        && let Some(req) = props.at("RequiredPlayerClass").as_str()
+        && req.to_ascii_lowercase().contains("siren")
+    {
+        return true;
+    }
+    false
+}
+
 fn is_siren_class_mod_balance(path: &str, record: &Pv, data: &RollData) -> bool {
     if path.to_ascii_lowercase().contains("siren") {
         return true;
@@ -3197,16 +3245,10 @@ fn is_siren_class_mod_balance(path: &str, record: &Pv, data: &RollData) -> bool 
         .iter()
         .chain(record.at("definitions").items())
     {
-        if let Some(def_path) = def_pv.as_str() {
-            if def_path.to_ascii_lowercase().contains("siren") {
-                return true;
-            }
-            if let Some(props) = data.get(def_path)
-                && let Some(req) = props.at("RequiredPlayerClass").as_str()
-                && req.to_ascii_lowercase().contains("siren")
-            {
-                return true;
-            }
+        if let Some(def_path) = def_pv.as_str()
+            && is_siren_class_mod_definition(def_path, data)
+        {
+            return true;
         }
     }
     false
@@ -3289,8 +3331,10 @@ pub fn roll_starter_gear_loadout(
         return (fallback, notes);
     };
 
-    // Group candidate balances per GearSlotKind (preferred regular / Siren balances first, then fallbacks).
-    let mut by_kind: DetMap<GearSlotKind, Vec<String>> = DetMap::new();
+    // Group candidate balances per GearSlotKind, keeping preferred regular / Siren balances strictly
+    // separate from fallbacks so non-Siren or enemy/mission balances are only tried if no preferred
+    // balance rolls cleanly.
+    let mut preferred_by_kind: DetMap<GearSlotKind, Vec<String>> = DetMap::new();
     let mut fallback_by_kind: DetMap<GearSlotKind, Vec<String>> = DetMap::new();
     if let Pv::Map(balances) = reg.tree().at("balances") {
         for (path, record) in balances {
@@ -3302,18 +3346,15 @@ pub fn roll_starter_gear_loadout(
                 continue;
             };
             if is_preferred_starter_gear_balance(kind, path, record, &data) {
-                by_kind.entry(kind).or_default().push(path.clone());
+                preferred_by_kind.entry(kind).or_default().push(path.clone());
             } else if balance_has_part_slots(record) {
                 fallback_by_kind.entry(kind).or_default().push(path.clone());
             }
         }
     }
     for kind in GearSlotKind::ALL {
-        let list = by_kind.entry(kind).or_default();
-        list.sort();
-        let mut extra = fallback_by_kind.remove(&kind).unwrap_or_default();
-        extra.sort();
-        list.extend(extra);
+        preferred_by_kind.entry(kind).or_default().sort();
+        fallback_by_kind.entry(kind).or_default().sort();
     }
 
     let mut attr_world = GearRollAttrWorld::new();
@@ -3321,42 +3362,59 @@ pub fn roll_starter_gear_loadout(
                                 slot_salt: usize,
                                 avoid_balance: Option<&str>|
      -> Option<GearCardData> {
-        let candidates = by_kind.get(&kind)?;
-        if candidates.is_empty() {
-            return None;
-        }
-        let start = (mix_u64(seed ^ (slot_salt as u64).wrapping_mul(0x9E37_79B9)) as usize) % candidates.len();
-        let max_attempts = candidates.len().min(24);
-        for attempt in 0..max_attempts {
-            let bal_path = &candidates[(start + attempt) % candidates.len()];
-            if candidates.len() > 1
-                && attempt + 1 < max_attempts
-                && avoid_balance.is_some_and(|avoid| avoid.eq_ignore_ascii_case(bal_path))
-            {
+        let preferred = preferred_by_kind.get(&kind).map(Vec::as_slice).unwrap_or(&[]);
+        let fallback = fallback_by_kind.get(&kind).map(Vec::as_slice).unwrap_or(&[]);
+
+        for (pass_idx, (candidates, require_siren_def)) in [
+            (preferred, kind == GearSlotKind::ClassMod),
+            (fallback, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if candidates.is_empty() {
                 continue;
             }
-            let Ok(obj_path) = ObjectPath::parse(bal_path) else {
-                continue;
-            };
-            let seed_u32 = gear_roll_seed(seed, slot_salt, attempt);
-            let mut rng = CrtRand::new(seed_u32);
-            let mut rw = RollWorld::new(&mut attr_world, &mut rng, false);
-            let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Reference);
-            let rolled = match roll(&reg, &obj_path, &mut cx) {
-                Ok(RollResult::Item(item))
-                    if gear_slot_kind_from_registry_kind(&item.kind) == Some(kind) =>
+            let start = (mix_u64(
+                seed ^ ((slot_salt as u64).wrapping_mul(0x9E37_79B9)) ^ ((pass_idx as u64) << 32),
+            ) as usize)
+                % candidates.len();
+            let max_attempts = candidates.len().min(24);
+            for attempt in 0..max_attempts {
+                let bal_path = &candidates[(start + attempt) % candidates.len()];
+                if candidates.len() > 1
+                    && attempt + 1 < max_attempts
+                    && avoid_balance.is_some_and(|avoid| avoid.eq_ignore_ascii_case(bal_path))
                 {
-                    *item
+                    continue;
                 }
-                _ => continue,
-            };
-            return Some(build_gear_card_from_rolled(
-                kind,
-                rolled,
-                &data,
-                &holders,
-                &mut loaded_packages,
-            ));
+                let Ok(obj_path) = ObjectPath::parse(bal_path) else {
+                    continue;
+                };
+                let seed_u32 = gear_roll_seed(seed, slot_salt, attempt + pass_idx * 64);
+                let mut rng = CrtRand::new(seed_u32);
+                let mut rw = RollWorld::new(&mut attr_world, &mut rng, false);
+                let mut cx =
+                    RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Reference);
+                let rolled = match roll(&reg, &obj_path, &mut cx) {
+                    Ok(RollResult::Item(item))
+                        if gear_slot_kind_from_registry_kind(&item.kind) == Some(kind) =>
+                    {
+                        *item
+                    }
+                    _ => continue,
+                };
+                if require_siren_def && !is_siren_class_mod_definition(&rolled.definition, &data) {
+                    continue;
+                }
+                return Some(build_gear_card_from_rolled(
+                    kind,
+                    rolled,
+                    &data,
+                    &holders,
+                    &mut loaded_packages,
+                ));
+            }
         }
         None
     };
@@ -4010,6 +4068,34 @@ mod tests {
         let art_bal_payload = tagged_payload(&mut p, &art_bal_tags);
         let _art_bal = add_child(&mut p, cls_ibal, root, "Bal_SynthRelic", art_bal_payload);
 
+        // 5) Enemy Shield + non-Siren Soldier Class Mod (must be excluded in favor of preferred player/Siren balances).
+        let enemy_sh_bal_tags = [
+            p.object_tag("InventoryDefinition", sh_def),
+            p.object_tag("PartListCollection", sh_coll),
+        ];
+        let enemy_sh_bal_payload = tagged_payload(&mut p, &enemy_sh_bal_tags);
+        let _enemy_sh_bal = add_child(&mut p, cls_ibal, root, "Bal_Enemy_SynthShield", enemy_sh_bal_payload);
+
+        let soldier_cm_def_tags = [
+            p.str_tag("ItemName", "Soldier Class Mod"),
+            p.object_tag("Material", cm_mat_obj),
+        ];
+        let soldier_cm_def_payload = tagged_payload(&mut p, &soldier_cm_def_tags);
+        let soldier_cm_def = add_child(&mut p, cls_cmdef, root, "Def_Soldier_Com", soldier_cm_def_payload);
+        let soldier_cm_defs_arr = p.array_tag("ClassModDefinitions", 1, &soldier_cm_def.to_le_bytes());
+        let soldier_cm_bal_tags = [
+            soldier_cm_defs_arr,
+            p.object_tag("PartListCollection", cm_coll),
+        ];
+        let soldier_cm_bal_payload = tagged_payload(&mut p, &soldier_cm_bal_tags);
+        let _soldier_cm_bal = add_child(
+            &mut p,
+            cls_cmbal,
+            root,
+            "Bal_SynthClassMod_Soldier",
+            soldier_cm_bal_payload,
+        );
+
         std::fs::write(cooked_dir.join("Startup.upk"), p.build()).unwrap();
 
         // Extra DLC package + corrupt bad-magic file (must be skipped cleanly).
@@ -4028,16 +4114,16 @@ mod tests {
         std::fs::write(dlc_dir.join("SynthDlc_Gear.upk"), dp.build()).unwrap();
         std::fs::write(dlc_dir.join("BadMagic_Meta.upk"), b"NOT_A_UPK_FILE").unwrap();
 
-        // 1. Discovery scope check (`BaseStartupOnly` = 4, `BaseAndDlc` = 5).
+        // 1. Discovery scope check (`BaseStartupOnly` = 6 including enemy shield + soldier COM, `BaseAndDlc` = 7).
         let base_cat = list_gear_balances(&root_dir, GearRegistryScope::BaseStartupOnly).unwrap();
-        assert_eq!(base_cat.len(), 4);
+        assert_eq!(base_cat.len(), 6);
         assert!(base_cat.iter().any(|e| e.kind == GearSlotKind::Shield));
         assert!(base_cat.iter().any(|e| e.kind == GearSlotKind::GrenadeMod));
         assert!(base_cat.iter().any(|e| e.kind == GearSlotKind::ClassMod));
         assert!(base_cat.iter().any(|e| e.kind == GearSlotKind::Relic));
 
         let dlc_cat = list_gear_balances(&root_dir, GearRegistryScope::BaseAndDlc).unwrap();
-        assert_eq!(dlc_cat.len(), 5, "DLC shield must appear in BaseAndDlc and bad magic skipped");
+        assert_eq!(dlc_cat.len(), 7, "DLC shield must appear in BaseAndDlc and bad magic skipped");
 
         // 2. Deterministic rolling + stats + visual extraction for all 4 categories.
         let shield_a = roll_gear_balance(&root_dir, GearRegistryScope::BaseStartupOnly, "Bal_SynthShield", 8, 42).unwrap();
@@ -4124,17 +4210,20 @@ mod tests {
         );
 
         // 3. Starter loadout rolls all 4 equipped + 2 backup with 0 fallback notes on synthetic packages,
-        //    and falls back gracefully when packages are absent.
-        let (starter, notes) = roll_starter_gear_loadout(&root_dir, DEFAULT_GEAR_SEED, 8);
-        assert!(notes.is_empty(), "expected 0 fallback notes on complete synthetic dir: {notes:?}");
-        assert_eq!(starter.equipped_slot(GearSlotKind::Shield).title, "Sturdy Bulwark");
-        assert_eq!(starter.equipped_slot(GearSlotKind::GrenadeMod).title, "Spark Orb");
-        assert_eq!(
-            starter.equipped_slot(GearSlotKind::ClassMod).title,
-            "Swift Adept Class Mod"
-        );
-        assert_eq!(starter.equipped_slot(GearSlotKind::Relic).title, "Focus Relic");
-        assert_eq!(starter.backpack.len(), 2);
+        //    strictly preferring Siren Class Mod and regular player Shield across many seeds (r1 Finding #1).
+        for seed in 0..12u64 {
+            let (starter, notes) = roll_starter_gear_loadout(&root_dir, DEFAULT_GEAR_SEED ^ seed, 8);
+            assert!(notes.is_empty(), "expected 0 fallback notes on complete synthetic dir (seed={seed}): {notes:?}");
+            assert_eq!(starter.equipped_slot(GearSlotKind::Shield).title, "Sturdy Bulwark");
+            assert_eq!(starter.equipped_slot(GearSlotKind::GrenadeMod).title, "Spark Orb");
+            assert_eq!(
+                starter.equipped_slot(GearSlotKind::ClassMod).title,
+                "Swift Adept Class Mod",
+                "seed={seed} must never pick Soldier Class Mod when Siren Class Mod exists"
+            );
+            assert_eq!(starter.equipped_slot(GearSlotKind::Relic).title, "Focus Relic");
+            assert_eq!(starter.backpack.len(), 2);
+        }
 
         let missing_dir = root_dir.join("does_not_exist");
         let (fb, fb_notes) = roll_starter_gear_loadout(&missing_dir, DEFAULT_GEAR_SEED, 8);
@@ -4206,6 +4295,18 @@ mod tests {
         assert_eq!(starter.backpack.len(), 2);
 
         // 3. Also roll explicit balances per category via roll_gear_balance and verify deterministic repeatability.
+        // Verify starter Class Mod is actually a Siren Class Mod (r1 Finding #1).
+        let starter_cm_mesh = starter
+            .equipped_slot(GearSlotKind::ClassMod)
+            .visual
+            .skeletal_mesh_path
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        assert!(
+            starter_cm_mesh.contains("siren") || starter_cm_mesh.contains("com_"),
+            "starter Class Mod visual must be Siren-compatible: {starter_cm_mesh}"
+        );
         let mut rolled_items: Vec<GearCardData> = starter.equipped.to_vec();
         rolled_items.extend(starter.backpack.iter().cloned());
         for kind in GearSlotKind::ALL {
