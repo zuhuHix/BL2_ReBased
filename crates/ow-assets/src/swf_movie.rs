@@ -372,7 +372,7 @@ pub struct MovieConvertSummary {
 /// [`StatusMenuSwfBundle`].
 pub type ConvertedMovieMeta = MovieConvertSummary;
 
-fn resolve_virtual_asset<'a>(
+pub(crate) fn resolve_virtual_asset<'a>(
     virtual_assets: &'a BTreeMap<String, Vec<u8>>,
     url: &str,
 ) -> Option<&'a [u8]> {
@@ -1216,7 +1216,7 @@ fn write_tag(out: &mut Vec<u8>, code: u16, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
-fn decode_latin1(bytes: &[u8]) -> String {
+pub(crate) fn decode_latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| char::from(b)).collect()
 }
 
@@ -2073,7 +2073,7 @@ pub fn load_localization(dir: &Path) -> Result<BTreeMap<String, String>, SwfMovi
     Ok(table)
 }
 
-fn decode_int_text(raw: &[u8]) -> String {
+pub(crate) fn decode_int_text(raw: &[u8]) -> String {
     if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
         let units: Vec<u16> = raw[2..]
             .chunks_exact(2)
@@ -3032,7 +3032,7 @@ pub fn list_swf_import_urls(swf_bytes: &[u8]) -> Result<Vec<String>, SwfMovieErr
     Ok(urls)
 }
 
-fn load_auto_localization(
+pub(crate) fn load_auto_localization(
     cooked: &Path,
     loc_dir: Option<&Path>,
 ) -> Result<BTreeMap<String, String>, SwfMovieError> {
