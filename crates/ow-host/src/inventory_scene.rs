@@ -154,12 +154,13 @@ const MAYA_ECHO_SPEC_INTENSITY: f32 = 0.16;
 /// Soft satin specular exponent (`UNVERIFIED`).
 const MAYA_ECHO_SPEC_POWER: f32 = 20.0;
 /// Weight of live world (Sanctuary) directional + hemisphere lighting in [`echo_maya_lighting_with_world`]
-/// (`UNVERIFIED`; remaining `1.0 - WORLD_LIGHT_BLEND` comes from the cyan ECHO holographic display).
-const WORLD_LIGHT_BLEND: f32 = 0.65;
-/// Subtle cyan holographic emissive glow applied through the ECHO screen/keypad mask (`UNVERIFIED`).
-const ECHO_DEVICE_EMISSIVE_COLOR: [f32; 3] = [0.06, 0.58, 0.88];
-/// Subtle fallback cyan emissive tint when no diffuse/emissive mask texture is available (`UNVERIFIED`).
-const ECHO_DEVICE_UNMASKED_EMISSIVE_COLOR: [f32; 3] = [0.015, 0.08, 0.12];
+/// (`UNVERIFIED`; remaining `1.0 - WORLD_LIGHT_BLEND` comes from the cyan ECHO holographic display so
+/// Sanctuary tints Maya naturally while keeping her golden Siren vest bright and readable).
+const WORLD_LIGHT_BLEND: f32 = 0.55;
+/// Cyan holographic emissive glow applied through the ECHO screen/keypad mask (`UNVERIFIED`).
+const ECHO_DEVICE_EMISSIVE_COLOR: [f32; 3] = [0.14, 0.96, 1.40];
+/// Fallback cyan emissive tint when no diffuse/emissive mask texture is available (`UNVERIFIED`).
+const ECHO_DEVICE_UNMASKED_EMISSIVE_COLOR: [f32; 3] = [0.03, 0.14, 0.20];
 /// Uniform handheld scale applied to the world-pickup `Echo_Communicator` mesh (`35.8 uu` raw ->
 /// `~20.8 uu` handheld palm size; `UNVERIFIED`).
 const ECHO_DEVICE_HANDHELD_SCALE: f32 = 0.58;
@@ -306,20 +307,21 @@ pub fn echo_maya_lighting() -> Lighting {
     Lighting {
         // Warm key shining from front-upper-left (from the ECHO holographic display onto Maya).
         sun_direction: normalize3_f32([-0.74, -0.44, 0.51]),
-        sun: [1.05, 0.98, 0.88],
+        sun: [1.18, 1.12, 1.02],
         // Cool cyan ECHO upper hemisphere -> drives SkinnedMesh's BL2 comic rim along silhouette.
-        sky_upper: [0.30, 0.66, 0.86],
+        sky_upper: [0.38, 0.74, 0.94],
         // Grounded dark slate-blue lower bounce so Maya's dark pants/boots retain clear form.
-        sky_lower: [0.16, 0.22, 0.30],
-        exposure: 1.04,
+        sky_lower: [0.20, 0.26, 0.34],
+        exposure: 1.10,
         ..Lighting::viewer()
     }
 }
 
-/// Blends ~65% of the live world [`Lighting`] (e.g. Sanctuary's directional sun, sky upper, and
-/// ground bounce, exposure-normalized so world exposure scales never blow out Maya) with ~35% of
+/// Blends ~55% of the live world [`Lighting`] (e.g. Sanctuary's directional sun, sky upper, and
+/// ground bounce, exposure-normalized so world exposure scales never blow out Maya) with ~45% of
 /// the cyan ECHO holographic key/rim from screen-left (`[-0.74, -0.44, 0.51]`), so Maya looks
-/// physically lit by Sanctuary rather than an isolated studio (**UNVERIFIED** host approximation).
+/// physically lit by Sanctuary while keeping her golden Siren vest bright and readable (**UNVERIFIED**
+/// host approximation).
 ///
 /// When `world` is `None`, returns [`echo_maya_lighting()`] verbatim.
 pub fn echo_maya_lighting_with_world(world: Option<&Lighting>) -> Lighting {
@@ -2104,6 +2106,26 @@ mod tests {
         assert!((len - 1.0).abs() < 1e-5);
         assert!(l.sun[0] > l.sun[2], "warm key light should have R > B");
         assert!(l.sky_upper[2] > l.sky_upper[0], "cyan ECHO rim should have B > R");
+        assert!((l.exposure - 1.10).abs() < 1e-6);
+        assert!((WORLD_LIGHT_BLEND - 0.55).abs() < 1e-6);
+
+        // Handheld ECHO communicator screen emits a bright holographic cyan glow (B > G > R).
+        assert!(ECHO_DEVICE_EMISSIVE_COLOR.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(
+            ECHO_DEVICE_EMISSIVE_COLOR[2] > ECHO_DEVICE_EMISSIVE_COLOR[1]
+                && ECHO_DEVICE_EMISSIVE_COLOR[1] > ECHO_DEVICE_EMISSIVE_COLOR[0],
+            "ECHO screen emissive must be bright cyan (B > G > R): {:?}",
+            ECHO_DEVICE_EMISSIVE_COLOR
+        );
+        assert!(
+            ECHO_DEVICE_EMISSIVE_COLOR[2] >= 1.2,
+            "ECHO screen emissive blue channel should glow visibly in Maya's hand"
+        );
+        assert!(
+            ECHO_DEVICE_UNMASKED_EMISSIVE_COLOR[2] > ECHO_DEVICE_UNMASKED_EMISSIVE_COLOR[0]
+                && ECHO_DEVICE_UNMASKED_EMISSIVE_COLOR[2] < ECHO_DEVICE_EMISSIVE_COLOR[2],
+            "unmasked fallback emissive must stay subtle cyan relative to masked screen glow"
+        );
     }
 
     #[test]
@@ -2137,8 +2159,10 @@ mod tests {
         assert!((blended.exposure - 1.0).abs() < 1e-6);
         assert_eq!(blended.fog.max_opacity, 0.0, "Maya inventory stage must never apply world fog");
 
-        // Effective Sanctuary red sun = 7.0 * 0.14 = 0.98; echo red sun = 1.05 * 1.04 = 1.092.
-        let expected_sun_r = (1.05 * 1.04) * (1.0 - WORLD_LIGHT_BLEND) + (7.0 * 0.14) * WORLD_LIGHT_BLEND;
+        // Effective Sanctuary red sun = 7.0 * 0.14 = 0.98; echo red sun = 1.18 * 1.10 = 1.298.
+        let echo = echo_maya_lighting();
+        let expected_sun_r =
+            (echo.sun[0] * echo.exposure) * (1.0 - WORLD_LIGHT_BLEND) + (7.0 * 0.14) * WORLD_LIGHT_BLEND;
         assert!(
             (blended.sun[0] - expected_sun_r).abs() < 1e-4,
             "sun.r mismatch: got {}, expected {expected_sun_r}",

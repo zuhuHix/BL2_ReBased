@@ -74,8 +74,9 @@ pub const GEAR_ICON_HEIGHT: u32 = 120;
 const GEAR_SSAA_WIDTH: u32 = GEAR_ICON_WIDTH * 2;
 /// Internal 2x SSAA render target height for anti-aliased 3D gear thumbnails (`UNVERIFIED`).
 const GEAR_SSAA_HEIGHT: u32 = GEAR_ICON_HEIGHT * 2;
-/// Geometry margin in output pixels around 3D gear silhouettes leaving room for dilated comic ink + drop shadow.
-const GEAR_THUMB_GEOM_MARGIN_PX: f64 = 7.0;
+/// Geometry margin in output pixels around 3D gear silhouettes leaving room for dilated comic ink + drop shadow
+/// without grazing square cell borders (`UNVERIFIED` host calibration).
+const GEAR_THUMB_GEOM_MARGIN_PX: f64 = 12.0;
 
 /// Default bounded cache capacity (~64 textures, <= ~7 MiB VRAM; `UNVERIFIED` host choice).
 pub const DEFAULT_THUMB_CACHE_CAPACITY: usize = 64;
@@ -368,6 +369,33 @@ pub fn studio_weapon_lighting_for_basis(
         sky_upper: [0.58, 0.72, 0.90],
         sky_lower: [0.30, 0.33, 0.40],
         exposure: 1.18,
+        ..Lighting::viewer()
+    }
+}
+
+/// Camera-relative balanced studio lighting preset for full-screen `1280x720` 3D Inspect mode
+/// (`UNVERIFIED` host approximation).
+///
+/// Uses lower key intensity and exposure than [`studio_weapon_lighting_for_basis`] so glossy metallic
+/// weapons and gear retain crisp material detail instead of blowing out to clipped white at full-screen
+/// Inspect scale, while leaving small `256x112` / `160x120` thumbnail lighting unchanged.
+pub fn studio_inspect_lighting_for_basis(
+    cam_fwd: [f64; 3],
+    cam_right: [f64; 3],
+    cam_up: [f64; 3],
+) -> Lighting {
+    let eye_dir = [-cam_fwd[0], -cam_fwd[1], -cam_fwd[2]];
+    let key = [
+        (-0.45 * cam_right[0] + 0.65 * cam_up[0] + 0.72 * eye_dir[0]) as f32,
+        (-0.45 * cam_right[1] + 0.65 * cam_up[1] + 0.72 * eye_dir[1]) as f32,
+        (-0.45 * cam_right[2] + 0.65 * cam_up[2] + 0.72 * eye_dir[2]) as f32,
+    ];
+    Lighting {
+        sun_direction: normalize3_f32(key),
+        sun: [1.06, 1.01, 0.94],
+        sky_upper: [0.36, 0.46, 0.60],
+        sky_lower: [0.15, 0.17, 0.22],
+        exposure: 0.98,
         ..Lighting::viewer()
     }
 }
@@ -905,7 +933,7 @@ pub struct InspectViewParams {
     pub yaw_deg: f32,
     /// Vertical elevation offset in degrees (`0.0` = default `-7°` slight top-down angle; clamped to `-75..=75`).
     pub pitch_deg: f32,
-    /// Zoom multiplier (`1.0` = crisp full-frame fit; clamped to `0.5..=2.5`).
+    /// Zoom multiplier (`1.0` = crisp full-frame fit; clamped to `0.4..=2.5`).
     pub zoom: f32,
     /// Optional screen-space NDC center offset (`[0.0, 0.0]` centered; e.g. `[0.12, 0.0]` clears left ItemCard).
     pub center_offset_ndc: [f32; 2],
@@ -1025,12 +1053,13 @@ fn sd_bl2_vault_symbol(p: vec2<f32>, r: f32) -> f32 {
 // authentic beveled procedural Borderlands 2 Vault Arch SDF (resolution-independent at 720p/1080p/4K; UNVERIFIED).
 fn inspect_backdrop_linear(px: vec2<f32>) -> vec3<f32> {
     let uv = px * params.viewport.zw;
-    // Soft dark slate radial gradient: #4c4e57 at (50%, 6%) -> #2e3037 at mid -> #0b0c12 at edges.
+    // Soft dark slate radial gradient dialed toward Round 19 real-game Inspect grey samples
+    // (`docs/verification/INVENTORY_MOVIE_PROTOTYPE.md:1244`: top center ~84, top corners ~55, bottom corners ~30; UNVERIFIED).
     let g_delta = vec2<f32>((uv.x - 0.50) / 0.85, (uv.y - 0.06) / 1.12);
     let g_r = clamp(length(g_delta), 0.0, 1.0);
-    let top_col = vec3<f32>(0.298, 0.306, 0.341);
-    let mid_col = vec3<f32>(0.180, 0.188, 0.216);
-    let bot_col = vec3<f32>(0.043, 0.047, 0.071);
+    let top_col = vec3<f32>(0.325, 0.333, 0.365);
+    let mid_col = vec3<f32>(0.205, 0.214, 0.242);
+    let bot_col = vec3<f32>(0.095, 0.102, 0.125);
     var bg_srgb = mix(top_col, mid_col, smoothstep(0.0, 0.52, g_r));
     bg_srgb = mix(bg_srgb, bot_col, smoothstep(0.45, 1.0, g_r));
 
@@ -1039,9 +1068,10 @@ fn inspect_backdrop_linear(px: vec2<f32>) -> vec3<f32> {
     let gy = px.y - floor(px.y / 6.0) * 6.0;
     let grid = select(0.0, 0.015, gx < 1.0 || gy < 1.0);
 
-    // Subtle concentric pulse rings + soft radial ripple around the Vault emblem center.
+    // Subtle concentric pulse rings + soft radial ripple around the Vault emblem center, shifted slightly right
+    // to frame heroically behind the card-cleared 3D item (`center_offset_ndc.x = +0.24` -> screen `x = 0.62`; UNVERIFIED).
     let aspect = params.viewport.x * params.viewport.w;
-    let center = vec2<f32>(0.520, 0.495);
+    let center = vec2<f32>(0.575, 0.490);
     let d_emblem = vec2<f32>((uv.x - center.x) * aspect, uv.y - center.y);
     let r_emblem = length(d_emblem);
     let ring1 = exp(-pow((r_emblem - 0.475) * 145.0, 2.0)) * 0.042;
@@ -1057,10 +1087,10 @@ fn inspect_backdrop_linear(px: vec2<f32>) -> vec3<f32> {
     let aa = max(params.viewport.w * 1.35, 0.00075);
     let d_vault = sd_bl2_vault_symbol(d_emblem, vault_r);
 
-    // Soft recessed drop shadow behind the Vault symbol so it reads crisply against the slate gradient.
+    // Soft recessed drop shadow behind the Vault symbol so it reads as a recessed slate watermark.
     let d_shadow = sd_bl2_vault_symbol(d_emblem - vec2<f32>(0.007, 0.010), vault_r);
     let shadow_mask = (1.0 - smoothstep(-0.005, 0.026, d_shadow)) * smoothstep(-aa, aa * 2.0, d_vault);
-    srgb = srgb - vec3<f32>(0.042, 0.045, 0.054) * shadow_mask;
+    srgb = srgb - vec3<f32>(0.93, 1.00, 1.20) * (0.036 * shadow_mask);
 
     // Subtle metallic Vault fill with upper-left bevel highlight and lower-right engraved bevel shadow.
     let fill = 1.0 - smoothstep(-aa, aa, d_vault);
@@ -1072,16 +1102,16 @@ fn inspect_backdrop_linear(px: vec2<f32>) -> vec3<f32> {
 
         // Edge bevel band strongest near the Vault rim, flattening smoothly across the broad interior stroke.
         let rim_band = 1.0 - smoothstep(0.0, vault_r * 0.058, -d_vault);
-        let hi = max(bevel, 0.0) * rim_band * 0.088;
+        let hi = max(bevel, 0.0) * rim_band * 0.072;
         let lo = max(-bevel, 0.0) * rim_band * 0.056;
         // Subtle vertical brushed sheen across the emblem face.
         let sheen = (0.5 - clamp(d_emblem.y / (vault_r * 2.2), -0.5, 0.5)) * 0.028;
-        let body_lift = 0.068 + sheen + hi - lo;
+        let body_lift = 0.052 + sheen + hi - lo;
         srgb = srgb + vec3<f32>(body_lift * 0.94, body_lift * 0.98, body_lift * 1.08) * fill;
     }
 
     // Crisp hairline specular rim just along the outer Vault border.
-    let edge_line = exp(-pow(d_vault / (aa * 1.55), 2.0)) * 0.036;
+    let edge_line = exp(-pow(d_vault / (aa * 1.55), 2.0)) * 0.026;
     srgb = srgb + vec3<f32>(edge_line * 0.90, edge_line * 0.96, edge_line * 1.08);
 
     return srgb_to_linear_rgb(srgb);
@@ -1475,12 +1505,12 @@ impl InspectWeaponPass {
             })
         .clamp(-78.0, 78.0);
         let zoom = if params.zoom.is_finite() {
-            f64::from(params.zoom).clamp(0.5, 2.5)
+            f64::from(params.zoom).clamp(0.4, 2.5)
         } else {
             1.0
         };
         let margin_px = (f64::from(viewport_size.0.min(viewport_size.1)) * 0.14).max(24.0);
-        let (framing, lighting) = compute_framing_for_points(
+        let (framing, _thumb_lighting) = compute_framing_for_points(
             mesh.placement,
             &mesh.centered_pts,
             mesh.aabb_min,
@@ -1496,6 +1526,9 @@ impl InspectWeaponPass {
                 f64::from(params.center_offset_ndc[1]),
             ],
         )?;
+        let cam_rot = Rotator::new(deg_to_ru(pitch_deg), deg_to_ru(yaw_deg), 0);
+        let [cam_fwd, cam_right, cam_up] = rotator_axes(cam_rot);
+        let lighting = studio_inspect_lighting_for_basis(cam_fwd, cam_right, cam_up);
 
         if !mesh.skinned_once {
             mesh.skinned.skin(
@@ -6857,5 +6890,55 @@ mod tests {
                 "project_stage_corner_to_clip must match Menu3dTilt::project_stage_to_clip bit-for-bit"
             );
         }
+    }
+
+    #[test]
+    fn studio_inspect_lighting_is_balanced_and_lower_peak_than_thumbnail_lighting() {
+        let cam_rot = Rotator::new(
+            deg_to_ru(WEAPON_THUMB_CAM_PITCH_DEG),
+            deg_to_ru(WEAPON_THUMB_CAM_YAW_DEG),
+            0,
+        );
+        let [cam_fwd, cam_right, cam_up] = rotator_axes(cam_rot);
+        let thumb = studio_weapon_lighting_for_basis(cam_fwd, cam_right, cam_up);
+        let inspect = studio_inspect_lighting_for_basis(cam_fwd, cam_right, cam_up);
+
+        assert!(inspect.exposure.is_finite() && inspect.exposure <= 1.05);
+        assert!(inspect.sun.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(inspect.sky_upper.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(inspect.sky_lower.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(inspect.sun_direction.iter().all(|v| v.is_finite()));
+        let dx = f64::from(inspect.sun_direction[0]);
+        let dy = f64::from(inspect.sun_direction[1]);
+        let dz = f64::from(inspect.sun_direction[2]);
+        let dir_len = sqrt_f64(dx * dx + dy * dy + dz * dz);
+        assert!((dir_len - 1.0).abs() < 1e-5, "inspect sun_direction must be unit length");
+
+        // Warm key (R > B), cool ECHO sky rim (B > R), and strictly lower effective key peak than thumbnails
+        // so glossy metallic weapons do not blow out to white at full-screen Inspect scale.
+        assert!(inspect.sun[0] > inspect.sun[2], "warm studio key should have R > B");
+        assert!(inspect.sky_upper[2] > inspect.sky_upper[0], "cool ECHO sky rim should have B > R");
+        let inspect_peak = inspect.sun[0] * inspect.exposure;
+        let thumb_peak = thumb.sun[0] * thumb.exposure;
+        assert!(
+            inspect_peak < thumb_peak,
+            "inspect effective key ({inspect_peak}) must be lower than thumbnail effective key ({thumb_peak})"
+        );
+        assert!(
+            inspect_peak <= 1.10,
+            "inspect effective key ({inspect_peak}) must stay below blowout range"
+        );
+    }
+
+    #[test]
+    fn gear_thumb_margin_and_inspect_backdrop_calibration_hold() {
+        assert!(
+            GEAR_THUMB_GEOM_MARGIN_PX >= 11.0,
+            "3D gear thumbnail margin ({GEAR_THUMB_GEOM_MARGIN_PX}) must give clear cell padding"
+        );
+        assert!(INSPECT_COMPOSITE_SHADER.contains("vec2<f32>(0.575, 0.490)"));
+        assert!(INSPECT_COMPOSITE_SHADER.contains("vec3<f32>(0.325, 0.333, 0.365)"));
+        assert!(INSPECT_COMPOSITE_SHADER.contains("vec3<f32>(0.205, 0.214, 0.242)"));
+        assert!(INSPECT_COMPOSITE_SHADER.contains("vec3<f32>(0.095, 0.102, 0.125)"));
     }
 }

@@ -3157,10 +3157,15 @@ const INVENTORY_SWAY_DAMP_RATE: f32 = 12.0;
 const INVENTORY_PREWARM_START_FRAME: u64 = 5;
 /// Pointer drag distance threshold in `1280x720` stage pixels before a press becomes a drag-and-drop.
 const INVENTORY_DRAG_THRESHOLD_PX: f32 = 8.0;
-/// Centered horizontal/vertical NDC offset for the 3D Inspect weapon so it clears the top-left `mainCard`.
-const INSPECT_WEAPON_CENTER_OFFSET_NDC: [f32; 2] = [0.22, -0.02];
-/// Base zoom scale applied to Inspect mode so long rifles/pistols frame cleanly clear of `mainCard` at `zoom = 1.0`.
-const INSPECT_WEAPON_BASE_ZOOM: f32 = 0.84;
+/// Centered horizontal/vertical NDC offset for the 3D Inspect item so it clears the top-left `mainCard`
+/// (`x <= 362` at `1280x720`) and nudges slightly up away from the bottom hint strip (`UNVERIFIED` host fit).
+const INSPECT_WEAPON_CENTER_OFFSET_NDC: [f32; 2] = [0.24, 0.01];
+/// Base zoom scale applied to 3D weapons in Inspect mode so long rifles/pistols frame cleanly clear of `mainCard`
+/// (`x ≈ 410..1185` at `1280x720`) at `zoom = 1.0` (`UNVERIFIED` host fit).
+const INSPECT_WEAPON_BASE_ZOOM: f32 = 0.72;
+/// Base zoom scale applied to non-weapon 3D gear (`Shield`, `GrenadeMod`, `ClassMod`, `Relic`) in Inspect mode
+/// so tall items sit centered with generous vertical margin above the bottom hint strip (`UNVERIFIED` host fit).
+const INSPECT_GEAR_BASE_ZOOM: f32 = 0.74;
 
 /// Pure GPU-presentation state machine driving the 200 ms open / 140 ms close holographic tween and
 /// smoothly damped `±1.5°` yaw / `±0.9°` pitch mouse-parallax sway on [`PlayDrawer`] (lane T1-WIRE; **UNVERIFIED**).
@@ -4710,6 +4715,23 @@ fn prime_equipped_weapon_thumbs(
     thumbs.prime_from_loadout_visuals(device, queue, view, &refs);
 }
 
+/// Builds [`InspectViewParams`] for a weapon or non-weapon gear item in Inspect mode, preserving user
+/// `inspect_zoom` scaling on top of the calibrated base zoom and card-clearing NDC center offset (`UNVERIFIED`).
+fn inspect_view_params_for_item(
+    yaw_deg: f32,
+    pitch_deg: f32,
+    inspect_zoom: f32,
+    is_weapon: bool,
+) -> InspectViewParams {
+    let base_zoom = if is_weapon {
+        INSPECT_WEAPON_BASE_ZOOM
+    } else {
+        INSPECT_GEAR_BASE_ZOOM
+    };
+    InspectViewParams::new(yaw_deg, pitch_deg, inspect_zoom * base_zoom)
+        .with_center_offset_ndc(INSPECT_WEAPON_CENTER_OFFSET_NDC)
+}
+
 /// Renders the inspected 3D weapon or 3D gear item (`Shield`, `GrenadeMod`, `ClassMod`, `Relic`) large &
 /// centered over the procedural BL2 Vault Arch SDF backdrop before `WindowedUiLayer` overlays the plain blue
 /// `mainCard` and Inspect tooltip strip.
@@ -4731,12 +4753,12 @@ fn render_inspect_weapon_layer(
     let Some(card) = view.selected_card.as_ref() else {
         return;
     };
-    let params = InspectViewParams::new(
+    let params = inspect_view_params_for_item(
         view.inspect_yaw_deg,
         view.inspect_pitch_deg,
-        view.inspect_zoom * INSPECT_WEAPON_BASE_ZOOM,
-    )
-    .with_center_offset_ndc(INSPECT_WEAPON_CENTER_OFFSET_NDC);
+        view.inspect_zoom,
+        card.is_weapon,
+    );
 
     if !card.is_weapon {
         let (Some(gear_kind), Some(spec)) = (card.gear_slot, view.gear_visual(card.id)) else {
@@ -5468,3 +5490,48 @@ impl Drawer for PlayDrawer {
 mod sync_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod inspect_calibration_tests {
+    use super::*;
+
+    #[test]
+    fn inspect_weapon_and_gear_framing_clears_main_card_and_preserves_zoom() {
+        assert_eq!(INSPECT_WEAPON_CENTER_OFFSET_NDC, [0.24, 0.01]);
+        assert!((INSPECT_WEAPON_BASE_ZOOM - 0.72).abs() < 1e-6);
+        assert!((INSPECT_GEAR_BASE_ZOOM - 0.74).abs() < 1e-6);
+
+        let w_params = inspect_view_params_for_item(12.0, -4.0, 1.0, true);
+        assert!((w_params.zoom - 0.72).abs() < 1e-6);
+        assert_eq!(w_params.center_offset_ndc, [0.24, 0.01]);
+
+        let g_params = inspect_view_params_for_item(12.0, -4.0, 1.0, false);
+        assert!((g_params.zoom - 0.74).abs() < 1e-6);
+        assert_eq!(g_params.center_offset_ndc, [0.24, 0.01]);
+
+        // User zoom multiplier (`Wheel` / `+/-`) scales linearly from the calibrated base zoom.
+        let zoomed_weapon = inspect_view_params_for_item(0.0, 0.0, 1.5, true);
+        assert!((zoomed_weapon.zoom - 1.5 * INSPECT_WEAPON_BASE_ZOOM).abs() < 1e-6);
+        let zoomed_gear = inspect_view_params_for_item(0.0, 0.0, 1.5, false);
+        assert!((zoomed_gear.zoom - 1.5 * INSPECT_GEAR_BASE_ZOOM).abs() < 1e-6);
+
+        // At 1280x720 with Inspect's 14% viewport margin (`margin_px = 720 * 0.14 = 100.8`,
+        // `fill_x = (1280 - 2 * 100.8) / 1280 = 0.8425`), a wide weapon at user zoom 1.0 frames
+        // cleanly clear of `mainCard`'s right edge (`x = 362`) and the right screen edge (`1280`).
+        let width = 1280.0f32;
+        let height = 720.0f32;
+        let margin_px = (width.min(height) * 0.14).max(24.0);
+        let fill_x = (width - 2.0 * margin_px) / width;
+        let half_ndc_x = fill_x * INSPECT_WEAPON_BASE_ZOOM;
+        let left_px = (0.5 + 0.5 * (INSPECT_WEAPON_CENTER_OFFSET_NDC[0] - half_ndc_x)) * width;
+        let right_px = (0.5 + 0.5 * (INSPECT_WEAPON_CENTER_OFFSET_NDC[0] + half_ndc_x)) * width;
+        assert!(
+            left_px > 362.0 + 30.0,
+            "3D weapon left edge ({left_px}) must sit cleanly clear of mainCard right edge (362 px)"
+        );
+        assert!(
+            right_px < width - 60.0,
+            "3D weapon right edge ({right_px}) must sit cleanly clear of 1280 px viewport right edge"
+        );
+    }
+}

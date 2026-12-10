@@ -1040,3 +1040,28 @@ fn early_return_clears_compare_and_invalidates_cached_view() {
     assert!(!v6.compare_active);
     assert!(v6.revision > v5.revision);
 }
+
+#[test]
+fn cancel_or_close_clears_standalone_compare_before_closing() {
+    let mut inv = InventoryState::with_starter_items(8, Vec::new());
+    let loadout: Option<PlayLoadout> = None;
+    inv.open(Some(0));
+    inv.toggle_compare();
+    let v1 = inv
+        .build_overlay_view_arc(loadout.as_ref(), 100, 0, 8, &[0; 6], &[0; 6], 1)
+        .unwrap();
+    assert!(v1.compare_active);
+
+    // First Esc cancels standalone Compare mode without closing Inventory.
+    assert!(inv.cancel_or_close().is_none());
+    assert!(inv.is_open());
+    let v2 = inv
+        .build_overlay_view_arc(loadout.as_ref(), 100, 0, 8, &[0; 6], &[0; 6], 1)
+        .unwrap();
+    assert!(!v2.compare_active);
+    assert!(v2.revision > v1.revision);
+
+    // Second Esc closes Inventory and emits the close cue.
+    assert!(inv.cancel_or_close().is_some());
+    assert!(!inv.is_open());
+}
