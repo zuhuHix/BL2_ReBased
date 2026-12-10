@@ -45,6 +45,7 @@ use ow_assets::animation::BoundClip;
 use ow_assets::mesh::{MeshLod, read_mesh};
 use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex, SkeletalMesh};
 use ow_assets::skeletal_lods::lod0_to_skeletal_mesh;
+#[cfg(test)]
 use ow_assets::tfc::TfcStore;
 use ow_assets::texture::{GpuTexture, TextureAsset, read_texture_for_gpu};
 #[cfg(test)]
@@ -683,8 +684,22 @@ fn find_export_by_class_and_path(pkg: &Package, class_suffix: &str, wanted_path:
 
 /// Builds a multi-root [`TfcStore`] anchored at `cooked` with discovered sibling DLC texture roots
 /// (`ow_core::install::dlc_tfc_roots`, including `DLC/Mancana/Lic/Textures` and `Compat/Content/Patch`).
+#[cfg(test)]
 fn build_maya_tfc_store(cooked: &Path) -> TfcStore {
     TfcStore::new(cooked).with_extra_roots(install::dlc_tfc_roots(cooked))
+}
+
+/// Extracts RGBA pixels for `Master_Player` skin baking without discarding an already-decoded compressed
+/// `GpuTexture` if `to_rgba()` fails (preserves unbaked diffuse fallback instead of dropping to `None`).
+fn take_or_decode_rgba_for_bake(tex: &mut Option<GpuTexture>) -> Option<TextureAsset> {
+    match tex {
+        Some(GpuTexture::Rgba(_)) => match tex.take() {
+            Some(GpuTexture::Rgba(rgba)) => Some(rgba),
+            _ => None,
+        },
+        Some(other) => other.clone().to_rgba().ok(),
+        None => None,
+    }
 }
 
 fn gpu_texture_top_dims(tex: Option<&GpuTexture>) -> [u32; 2] {
@@ -1374,7 +1389,6 @@ impl PreparedMayaAssets {
     /// communicator strictly on CPU (`Send`).
     pub fn load_cpu(cooked: &Path, config: &MayaStageConfig) -> Result<Self, String> {
         let _sanitized = config.sanitized();
-        let _tfc_store = build_maya_tfc_store(cooked);
         let remaster = RemasterTextureIndex::load_for_cooked(cooked);
         let siren_pkg = load_package_if_present(cooked, SIREN_STREAMING_PACKAGE)?;
         let body_exp = find_export_by_class_and_path(&siren_pkg, "SkeletalMesh", MAYA_BODY_MESH_PATH)
@@ -1413,18 +1427,11 @@ impl PreparedMayaAssets {
                 MAYA_BODY_MAX_MIP_DIM,
             )
             && let Ok(body_masks) = body_masks_gpu.to_rgba()
-            && let Some(diff_gpu) = body_diffuse.take()
+            && let Some(mut diff_rgba) = take_or_decode_rgba_for_bake(&mut body_diffuse)
         {
-            match diff_gpu.to_rgba() {
-                Ok(mut diff_rgba) => {
-                    bake_master_player_skin(&mut diff_rgba, &body_masks, &skin_params);
-                    body_diffuse = Some(GpuTexture::Rgba(diff_rgba));
-                    body_skin_baked = true;
-                }
-                Err(_) => {
-                    body_diffuse = None;
-                }
-            }
+            bake_master_player_skin(&mut diff_rgba, &body_masks, &skin_params);
+            body_diffuse = Some(GpuTexture::Rgba(diff_rgba));
+            body_skin_baked = true;
         }
         let body_normal_res = decode_gpu_texture_with_remaster(
             &remaster,
@@ -1498,18 +1505,11 @@ impl PreparedMayaAssets {
                     MAYA_HEAD_MAX_MIP_DIM,
                 )
                 && let Ok(head_masks) = head_masks_gpu.to_rgba()
-                && let Some(diff_gpu) = head_diffuse.take()
+                && let Some(mut diff_rgba) = take_or_decode_rgba_for_bake(&mut head_diffuse)
             {
-                match diff_gpu.to_rgba() {
-                    Ok(mut diff_rgba) => {
-                        bake_master_player_skin(&mut diff_rgba, &head_masks, &skin_params);
-                        head_diffuse = Some(GpuTexture::Rgba(diff_rgba));
-                        head_skin_baked = true;
-                    }
-                    Err(_) => {
-                        head_diffuse = None;
-                    }
-                }
+                bake_master_player_skin(&mut diff_rgba, &head_masks, &skin_params);
+                head_diffuse = Some(GpuTexture::Rgba(diff_rgba));
+                head_skin_baked = true;
             }
             let head_normal_res = decode_gpu_texture_with_remaster(
                 &remaster,

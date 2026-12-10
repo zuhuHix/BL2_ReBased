@@ -4686,8 +4686,13 @@ impl ThumbPackageContext {
             cooked_dir
                 .parent()
                 .and_then(Path::parent)
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
+                .map(|p| {
+                    if p.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        p.to_path_buf()
+                    }
+                })
                 .unwrap_or_else(|| cooked_dir.clone())
         } else {
             cooked_dir.clone()
@@ -5002,14 +5007,28 @@ impl InventoryThumbLayer {
             .and_then(|p| p.cached_mesh.as_ref())
             .is_some_and(|m| m.item_id == item_id && m.key == key);
         if !already_cached {
-            let visual = if let Some(assembler) = weapon_assembler {
-                assembler(0, slot)?
+            let mut assembler_err: Option<String> = None;
+            let visual_from_assembler = if let Some(assembler) = weapon_assembler {
+                match assembler(0, slot) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        assembler_err = Some(e);
+                        None
+                    }
+                }
             } else {
+                None
+            };
+            let visual = if let Some(v) = visual_from_assembler {
+                v
+            } else {
+                // Fall back to `ThumbPackageContext` (opened on install content root when DLC is present) so
+                // DLC weapons still render even if `weapon_assembler` was backed by a cooked-only `DefStore`.
                 if self.packages_failed {
-                    return Err("cooked packages unavailable for 3D inspect".into());
+                    return Err(assembler_err.unwrap_or_else(|| "cooked packages unavailable for 3D inspect".into()));
                 }
                 let Some(cooked_dir) = self.cooked.as_ref() else {
-                    return Err("no cooked directory configured for 3D inspect".into());
+                    return Err(assembler_err.unwrap_or_else(|| "no cooked directory configured for 3D inspect".into()));
                 };
                 if self.packages.is_none() {
                     match ThumbPackageContext::open(cooked_dir) {
@@ -5430,15 +5449,22 @@ impl InventoryThumbLayer {
                     item_id,
                     slot,
                     |s| {
+                        let mut assembler_err: Option<String> = None;
                         if let Some(assembler) = weapon_assembler {
-                            let visual = assembler(0, s)?;
-                            return renderer.render_weapon_visual(device, queue, &visual);
+                            match assembler(0, s) {
+                                Ok(visual) => return renderer.render_weapon_visual(device, queue, &visual),
+                                Err(e) => assembler_err = Some(e),
+                            }
                         }
                         if *packages_failed {
-                            return Err("cooked packages unavailable for 3D thumbnails".into());
+                            return Err(
+                                assembler_err.unwrap_or_else(|| "cooked packages unavailable for 3D thumbnails".into()),
+                            );
                         }
                         let Some(cooked_dir) = cooked else {
-                            return Err("no cooked directory configured for 3D thumbnails".into());
+                            return Err(
+                                assembler_err.unwrap_or_else(|| "no cooked directory configured for 3D thumbnails".into()),
+                            );
                         };
                         if packages.is_none() {
                             match ThumbPackageContext::open(cooked_dir) {

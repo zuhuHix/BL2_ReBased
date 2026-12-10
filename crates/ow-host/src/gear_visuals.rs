@@ -15,8 +15,8 @@
 //! - Plain `SkeletalMesh` Class Mod decoding (`Item_ClassMods.Meshes.SirenClassmod01`) via
 //!   `ow_assets::skeletal_lods::lod0_to_skeletal_mesh`.
 //! - Live GPU material resolution (`Master_ShieldGrenade`, `Master_ClassMod_02`, `Mat_ItemArtifact`)
-//!   via `MaterialLibrary::resolve_skinned_material_with_mip_cap` and
-//!   [`crate::viewmodel::build_gear_skinned_material_spec_from_resolved`].
+//!   via `MaterialLibrary::resolve_skinned_material_gpu_with_mip_cap` and
+//!   [`crate::viewmodel::build_gear_skinned_material_spec_gpu_from_resolved`].
 
 use std::path::Path;
 use std::sync::Arc;
