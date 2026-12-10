@@ -90,11 +90,14 @@ pub const MAX_CARD_OCCLUDERS: usize = 2;
 /// rasterizers emit sRGB RGBA8 bytes (hardware decodes sRGB -> linear on sample in [`InventoryThumbCompositor`]).
 pub const THUMB_TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-/// Maximum texture mip dimension decoded/uploaded for `256x112` 3D weapon thumbnails (skips 512²/1024²/2048²
-/// BCn decode and VRAM upload for 16x-64x faster cold builds; `UNVERIFIED` host tuning).
-pub const WEAPON_THUMB_MAX_MIP_DIM: u32 = 256;
-/// Maximum texture mip dimension uploaded for large interactive 3D Inspect meshes (`UNVERIFIED` host tuning).
-pub const WEAPON_INSPECT_MAX_MIP_DIM: u32 = 512;
+/// Maximum texture mip dimension decoded/uploaded for `256x112` 3D weapon & gear thumbnails (`1024` preserves
+/// crisp multi-part Gestalt atlas detail while keeping amortized 1/frame & background prewarm; `UNVERIFIED` host
+/// tuning).
+pub const WEAPON_THUMB_MAX_MIP_DIM: u32 = 1024;
+/// Maximum texture mip dimension decoded/uploaded for large interactive 3D Inspect meshes (`4096` preserves full
+/// native resolution for `4096x4096` shared weapon comp atlases, `2048x2048` weapon textures, and `1024x1024`
+/// gear textures with zero artificial downscaling; `UNVERIFIED` host tuning).
+pub const WEAPON_INSPECT_MAX_MIP_DIM: u32 = 4096;
 
 /// Default vertical FOV in degrees for the 3D weapon thumbnail telephoto studio camera (`UNVERIFIED`).
 pub const WEAPON_THUMB_FOV_DEG: f32 = 26.0;
@@ -1652,7 +1655,7 @@ impl InspectWeaponPass {
 /// Reuses `crate::viewmodel::assemble_weapon_slot_visual` and a single shared [`SkinnedSharedPipelines`] bundle
 /// (`Master_Gun` multi-region paint shading, tangent-space normal maps, comic ink contours), a shared reusable
 /// scratch color + reverse-Z depth target, GPU-only dilated comic silhouette ink + subtle drop shadow resolve,
-/// `256px` mip-capped texture upload, and a cached base-Gestalt `NativeSkeletalMesh` map.
+/// [`WEAPON_THUMB_MAX_MIP_DIM`]-capped (`1024px`) texture upload, and a cached base-Gestalt `NativeSkeletalMesh` map.
 pub struct WeaponThumbRenderer {
     _ssaa_color: wgpu::Texture,
     ssaa_color_view: wgpu::TextureView,
@@ -1856,7 +1859,7 @@ impl WeaponThumbRenderer {
 
     /// Renders an already-assembled [`WeaponVisualSlot`] into a fresh transparent left-facing `256x112`
     /// `Rgba8UnormSrgb` `wgpu::Texture` (2x SSAA with GPU comic silhouette ink + subtle drop shadow, reverse-Z
-    /// depth, shared `SkinnedSharedPipelines`, `256px` mip cap, full `Master_Gun` + normal maps).
+    /// depth, shared `SkinnedSharedPipelines`, `1024px` mip cap, full `Master_Gun` + normal maps).
     pub fn render_weapon_visual(
         &self,
         device: &wgpu::Device,
@@ -1963,7 +1966,7 @@ impl WeaponThumbRenderer {
         self.render_weapon_visual(device, queue, visual)
     }
 
-    /// Assembles a rolled [`LoadoutSlot`] via [`assemble_weapon_slot_visual`] with `256px` mip-capped texture
+    /// Assembles a rolled [`LoadoutSlot`] via [`assemble_weapon_slot_visual`] with `1024px` mip-capped texture
     /// decoding + shared `MaterialLibrary` decoded-texture caching, and renders its left-facing `256x112` 3D
     /// thumbnail texture.
     #[allow(clippy::too_many_arguments)]
@@ -6940,5 +6943,18 @@ mod tests {
         assert!(INSPECT_COMPOSITE_SHADER.contains("vec3<f32>(0.325, 0.333, 0.365)"));
         assert!(INSPECT_COMPOSITE_SHADER.contains("vec3<f32>(0.205, 0.214, 0.242)"));
         assert!(INSPECT_COMPOSITE_SHADER.contains("vec3<f32>(0.095, 0.102, 0.125)"));
+    }
+
+    #[test]
+    fn texture_mip_caps_preserve_hires_thumbnails_and_full_native_inspect() {
+        assert!(
+            WEAPON_THUMB_MAX_MIP_DIM >= 1024,
+            "3D weapon/gear thumbnail mip cap ({WEAPON_THUMB_MAX_MIP_DIM}) must be >= 1024 for crisp Gestalt atlases"
+        );
+        assert!(
+            WEAPON_INSPECT_MAX_MIP_DIM >= 4096,
+            "3D Inspect mip cap ({WEAPON_INSPECT_MAX_MIP_DIM}) must be >= 4096 for full native 4096x4096 weapon atlases"
+        );
+        assert!(WEAPON_INSPECT_MAX_MIP_DIM >= WEAPON_THUMB_MAX_MIP_DIM);
     }
 }

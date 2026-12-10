@@ -170,16 +170,16 @@ const ECHO_DEVICE_METALLIC: f32 = 0.30;
 const ECHO_DEVICE_SPEC_INTENSITY: f32 = 0.34;
 /// Specular power on the held 3D ECHO communicator (`UNVERIFIED`).
 const ECHO_DEVICE_SPEC_POWER: f32 = 28.0;
-/// Maximum uploaded texture dimension for Maya's 3rd-person body in the Inventory portrait
-/// (~220x550 px on 1280x720; `512` keeps crisp 1:1–2:1 texel density while keeping GPU upload
-/// well under a single frame budget; `UNVERIFIED`).
-const MAYA_BODY_MAX_MIP_DIM: u32 = 512;
-/// Maximum uploaded texture dimension for Maya's 3rd-person head (~90x110 px on 1280x720; `512`
-/// gives >4x texel supersampling on her face and hair; `UNVERIFIED`).
-const MAYA_HEAD_MAX_MIP_DIM: u32 = 512;
-/// Maximum uploaded texture dimension for the handheld 3D ECHO device (~45x60 px on 1280x720;
-/// `256` gives >4x texel supersampling; `UNVERIFIED`).
-const ECHO_DEVICE_MAX_MIP_DIM: u32 = 256;
+/// Maximum uploaded texture dimension for Maya's 3rd-person body in the Inventory portrait (`2048`
+/// preserves the full native `2048x2048` `SirenBody` suit/tattoo atlas decoded off-thread in
+/// [`PreparedMayaAssets`]; `UNVERIFIED`).
+const MAYA_BODY_MAX_MIP_DIM: u32 = 2048;
+/// Maximum uploaded texture dimension for Maya's 3rd-person head (`1024` preserves the full native
+/// `1024x1024` `SirenHead` face/eyes/hair texture; `UNVERIFIED`).
+const MAYA_HEAD_MAX_MIP_DIM: u32 = 1024;
+/// Maximum uploaded texture dimension for the handheld 3D ECHO device (`1024` preserves the full
+/// native `1024x1024` `Echo_Communicator_DIF` texture; `UNVERIFIED`).
+const ECHO_DEVICE_MAX_MIP_DIM: u32 = 1024;
 /// Fallback solid colour for the held 3D ECHO device if no diffuse texture decodes.
 const ECHO_DEVICE_FALLBACK_COLOR: [f32; 3] = [0.18, 0.24, 0.28];
 
@@ -858,6 +858,7 @@ fn bake_master_player_skin(
     masks: &TextureAsset,
     params: &MasterPlayerSkinParams,
 ) {
+    let srgb_to_linear: [f32; 256] = std::array::from_fn(|i| srgb_u8_to_linear(i as u8));
     let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
         let inv = 1.0 - t;
         [a[0] * inv + b[0] * t, a[1] * inv + b[1] * t, a[2] * inv + b[2] * t]
@@ -919,9 +920,9 @@ fn bake_master_player_skin(
                 paint = lerp3(paint, eval_zone(&params.zone_c, high, low), zc_w);
 
                 let d_off = (y * dw + x) * 4;
-                let dr = srgb_u8_to_linear(d_mip.rgba[d_off]) * paint[0];
-                let dg = srgb_u8_to_linear(d_mip.rgba[d_off + 1]) * paint[1];
-                let db = srgb_u8_to_linear(d_mip.rgba[d_off + 2]) * paint[2];
+                let dr = srgb_to_linear[usize::from(d_mip.rgba[d_off])] * paint[0];
+                let dg = srgb_to_linear[usize::from(d_mip.rgba[d_off + 1])] * paint[1];
+                let db = srgb_to_linear[usize::from(d_mip.rgba[d_off + 2])] * paint[2];
                 d_mip.rgba[d_off] = linear_to_srgb_u8(dr);
                 d_mip.rgba[d_off + 1] = linear_to_srgb_u8(dg);
                 d_mip.rgba[d_off + 2] = linear_to_srgb_u8(db);
@@ -2745,5 +2746,47 @@ mod tests {
         let png_bytes = ow_assets::png::encode(width, height, &rgba).unwrap();
         std::fs::write(&out_path, png_bytes).unwrap();
         println!("Visual proof written to {}", out_path.display());
+    }
+
+    #[test]
+    fn maya_and_echo_mip_caps_preserve_full_native_resolution() {
+        assert!(
+            MAYA_BODY_MAX_MIP_DIM >= 2048,
+            "Maya body mip cap ({MAYA_BODY_MAX_MIP_DIM}) must be >= 2048 for native SirenBody"
+        );
+        assert!(
+            MAYA_HEAD_MAX_MIP_DIM >= 1024,
+            "Maya head mip cap ({MAYA_HEAD_MAX_MIP_DIM}) must be >= 1024 for native SirenHead"
+        );
+        assert!(
+            ECHO_DEVICE_MAX_MIP_DIM >= 1024,
+            "ECHO device mip cap ({ECHO_DEVICE_MAX_MIP_DIM}) must be >= 1024 for native Echo_Communicator_DIF"
+        );
+
+        let base_mip = build_synthetic_rgba_tex(1, 1, &[255, 255, 255, 255]).mips.remove(0);
+        let make_mip = |w: u32, h: u32| {
+            let mut m = base_mip.clone();
+            m.width = w;
+            m.height = h;
+            m
+        };
+
+        let mut body_chain = build_synthetic_rgba_tex(1, 1, &[255, 255, 255, 255]);
+        body_chain.mips = vec![make_mip(2048, 2048), make_mip(1024, 1024), make_mip(512, 512)];
+        cap_texture_mips(&mut body_chain, MAYA_BODY_MAX_MIP_DIM);
+        assert_eq!(body_chain.mips.len(), 3);
+        assert_eq!((body_chain.mips[0].width, body_chain.mips[0].height), (2048, 2048));
+
+        let mut head_chain = build_synthetic_rgba_tex(1, 1, &[255, 255, 255, 255]);
+        head_chain.mips = vec![make_mip(1024, 1024), make_mip(512, 512)];
+        cap_texture_mips(&mut head_chain, MAYA_HEAD_MAX_MIP_DIM);
+        assert_eq!(head_chain.mips.len(), 2);
+        assert_eq!((head_chain.mips[0].width, head_chain.mips[0].height), (1024, 1024));
+
+        let mut echo_chain = build_synthetic_rgba_tex(1, 1, &[255, 255, 255, 255]);
+        echo_chain.mips = vec![make_mip(1024, 1024), make_mip(512, 512), make_mip(256, 256)];
+        cap_texture_mips(&mut echo_chain, ECHO_DEVICE_MAX_MIP_DIM);
+        assert_eq!(echo_chain.mips.len(), 3);
+        assert_eq!((echo_chain.mips[0].width, echo_chain.mips[0].height), (1024, 1024));
     }
 }
