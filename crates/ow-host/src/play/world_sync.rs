@@ -49,7 +49,8 @@ use crate::nav::NavMap;
 use crate::play::ui_layer::{HeadlessUiHost, install_headless_movie_service};
 use crate::sim::{GameplayStop, HudSnapshot, PhaselockHudState, UiSnapshot};
 use crate::weapon::{
-    CombatHitContext, Gun, PawnTarget, Shot, ShotHit, TraceTarget, dispatch_combat_shot, resolve_equipped_weapon,
+    CombatHitContext, Gun, PawnShotHit, PawnTarget, Shot, ShotHit, TraceTarget, dispatch_combat_shot,
+    dispatch_pawn_hit, resolve_equipped_weapon,
 };
 use crate::world::{Halt, LoadSummary, PAWN_CLASS, PawnActor, WorldFrame, build_installed, read_player};
 
@@ -68,6 +69,21 @@ pub const FALLBACK_ENEMY_SHAPE: Shape = Shape::Cylinder {
 
 /// Sentinel `ShotHit::brush` value when the primary combat pellet struck a world pawn rather than a map brush.
 pub const PAWN_HIT_BRUSH_SENTINEL: u32 = u32::MAX;
+
+/// One host-resolved projectile, splash, Tediore throw, or elemental DOT damage event bridged from
+/// [`crate::play::PlayWorld`] into [`GameplayWorld`] so live VM enemy pawns take real damage, die, trigger
+/// Second Wind recovery, drop loot, and advance Fire Mission kill counters (lane A1/A3; **UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostProjectileDamage {
+    /// Target actor path matching [`WorldPawnSnapshot::actor.path`].
+    pub target_path: String,
+    /// Pre-scaled finite positive damage (element surface mult, Slag 2x, crit mult already applied).
+    pub damage: f64,
+    /// True when the impact struck a critical hit zone.
+    pub is_crit: bool,
+    /// Damage element carried by the projectile, splash, Tediore throw, or elemental DOT tick.
+    pub element: crate::weapon_firing_data::DamageElement,
+}
 
 /// Per-fixed-tick request sent from `PlayWorld` to [`GameplayStep`] (strictly `Send`).
 #[non_exhaustive]
@@ -89,6 +105,9 @@ pub struct GameplayStepRequest {
     pub swap_gun: Option<Gun>,
     /// Pending dynamic collision-source enable/disable toggles from host doors (`(source, enabled)`, lane I1).
     pub collision_toggles: Vec<(u32, bool)>,
+    /// Pending host-resolved projectile, splash, Tediore throw, and elemental DOT hits targeting live VM pawns
+    /// (lane A1/A3; UNVERIFIED).
+    pub host_projectile_hits: Vec<HostProjectileDamage>,
 }
 
 /// Per-fixed-tick reply returned from [`GameplayStep`] to `PlayWorld` (strictly `Send`).
@@ -97,6 +116,9 @@ pub struct GameplayStepRequest {
 pub struct GameplayStepReply {
     pub world_frame: WorldFrame,
     pub pawn_snapshots: Vec<WorldPawnSnapshot>,
+    /// Live `(actor.path, current_health, max_health)` read from VM enemy `HealthPool`s so `PlayWorld`'s
+    /// `HostTargetRegistry` mirrors real VM enemy health instead of a fixed 100-HP stand-in (lane A1/A3).
+    pub pawn_health: Vec<(String, f32, f32)>,
     pub down_state: HostDownState,
     pub down_constraints: DownConstraints,
     pub respawn_handoff: Option<RespawnHandoff>,
@@ -122,6 +144,7 @@ impl Default for GameplayStepReply {
         Self {
             world_frame: WorldFrame::default(),
             pawn_snapshots: Vec::new(),
+            pawn_health: Vec::new(),
             down_state: HostDownState::default(),
             down_constraints: DownConstraints::for_phase(DownPhase::Alive, &DownConfig::default(), false),
             respawn_handoff: None,
@@ -145,6 +168,7 @@ impl Default for GameplayStepReply {
 // Cross-thread request/reply boundary must remain `Send` (decision D18).
 const _: fn() = || {
     fn is_send<T: Send>() {}
+    is_send::<HostProjectileDamage>();
     is_send::<GameplayStepRequest>();
     is_send::<GameplayStepReply>();
 };
@@ -451,14 +475,18 @@ impl GameplayWorld {
     }
 
     /// Collects rich [`WorldPawnSnapshot`]s (pawns with Alive/Downed/Dead pose state + live `WillowPickup`
-    /// loot markers) for `PawnLayer::sync_snapshots`.
-    fn collect_pawn_snapshots(&self, player_pawn: Option<ObjRef>) -> Vec<WorldPawnSnapshot> {
+    /// loot markers) together with `(actor.path, current_health, max_health)` read from VM pawn `HealthPool`s
+    /// for `PawnLayer::sync_snapshots` and `PlayWorld`'s `HostTargetRegistry`.
+    fn collect_pawn_snapshots_and_health(
+        &self,
+        player_pawn: Option<ObjRef>,
+    ) -> (Vec<WorldPawnSnapshot>, Vec<(String, f32, f32)>) {
         let vm = &self.world.vm;
         let Ok(actors) = ow_world::actors::actors_of(vm) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let Ok(guard) = actors.try_borrow() else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let list = guard.list().to_vec();
         drop(guard);
@@ -466,6 +494,7 @@ impl GameplayWorld {
         let pawn_class = vm.space.classes.by_path(PAWN_CLASS);
         let pickup_class = vm.space.classes.by_path(WILLOW_PICKUP_CLASS);
         let mut out = Vec::new();
+        let mut health_out = Vec::new();
 
         for o in list {
             let Ok(obj) = vm.space.heap.get(o) else {
@@ -497,9 +526,10 @@ impl GameplayWorld {
                 continue;
             }
 
+            let pool_hp = read_pawn_health_pool(&vm.space, o);
             let is_dead = read_scalar_bool(&vm.space, o, "bDeleteMe").unwrap_or(false)
                 || read_scalar_bool(&vm.space, o, "bIsDead").unwrap_or(false)
-                || read_pawn_health_value(&vm.space, o).is_some_and(|hp| hp <= 0.0);
+                || pool_hp.is_some_and(|(hp, _)| hp <= 0.0);
             let is_injured = read_scalar_bool(&vm.space, o, "bIsInjured").unwrap_or(false);
             let pose_state = if is_dead {
                 PawnPoseState::Dead
@@ -520,6 +550,12 @@ impl GameplayWorld {
                     classified
                 }
             };
+            if Some(o) != player_pawn
+                && let Some((cur, max)) = pool_hp
+            {
+                let reported_cur = if is_dead { 0.0 } else { cur.max(0.0) };
+                health_out.push((actor.path.clone(), reported_cur, max));
+            }
             let mut snap = WorldPawnSnapshot::from_actor(actor)
                 .with_role(role)
                 .with_pose_state(pose_state);
@@ -529,7 +565,55 @@ impl GameplayWorld {
             }
             out.push(snap);
         }
-        out
+        (out, health_out)
+    }
+
+    /// Collects rich [`WorldPawnSnapshot`]s (pawns with Alive/Downed/Dead pose state + live `WillowPickup`
+    /// loot markers) for `PawnLayer::sync_snapshots`.
+    fn collect_pawn_snapshots(&self, player_pawn: Option<ObjRef>) -> Vec<WorldPawnSnapshot> {
+        self.collect_pawn_snapshots_and_health(player_pawn).0
+    }
+
+    /// Looks up a live non-player VM pawn by its `WorldPawnSnapshot.actor.path`, skipping destroyed, deleting,
+    /// or dead pawns so corpses never absorb bridged projectile/splash/DOT damage (lane A1/A3).
+    fn find_live_pawn_by_path(&self, target_path: &str, exclude: Option<ObjRef>) -> Option<(ObjRef, V3)> {
+        let vm = &self.world.vm;
+        let pawn_class = vm.space.classes.by_path(PAWN_CLASS)?;
+        let actors = ow_world::actors::actors_of(vm).ok()?;
+        let guard = actors.try_borrow().ok()?;
+        for &o in guard.list() {
+            if Some(o) == exclude {
+                continue;
+            }
+            let Ok(obj) = vm.space.heap.get(o) else {
+                continue;
+            };
+            if obj.destroyed || !vm.space.classes.is_child_of(obj.class, pawn_class) {
+                continue;
+            }
+            if read_scalar_bool(&vm.space, o, "bDeleteMe").unwrap_or(false)
+                || read_scalar_bool(&vm.space, o, "bIsDead").unwrap_or(false)
+                || read_pawn_health_value(&vm.space, o).is_some_and(|hp| hp <= 0.0)
+            {
+                continue;
+            }
+            let Ok(Ok(actor)) = pawn_actor_of(vm, o) else {
+                continue;
+            };
+            if !actor.path.eq_ignore_ascii_case(target_path) {
+                continue;
+            }
+            if !is_hostile_pawn_to_player(vm, exclude, o, &actor) {
+                continue;
+            }
+            let loc = [
+                f64::from(actor.location[0]),
+                f64::from(actor.location[1]),
+                f64::from(actor.location[2]),
+            ];
+            return Some((o, loc));
+        }
+        None
     }
 
     fn collect_live_pickups(&self) -> Vec<ObjRef> {
@@ -770,6 +854,12 @@ impl GameplayWorld {
             || !req.mover_location.iter().all(|&c| (c as f32).is_finite())
             || !req.mover_velocity.iter().all(|&c| (c as f32).is_finite())
             || !req.eye.iter().all(|&c| (c as f32).is_finite())
+            || req.host_projectile_hits.iter().any(|h| {
+                h.target_path.trim().is_empty()
+                    || !h.damage.is_finite()
+                    || h.damage < 0.0
+                    || !(h.damage as f32).is_finite()
+            })
         {
             diagnostics.push(GameplayStop {
                 step: req.step,
@@ -1005,6 +1095,56 @@ impl GameplayWorld {
         }
         if !was_reloading && self.gun.is_reloading() {
             arms_trigger.get_or_insert(ArmsAction::Reload);
+        }
+
+        // 4b. Bridge host-resolved projectile, splash, Tediore throw, and elemental DOT hits into the live VM
+        // combat/damage/death pipeline (`dispatch_pawn_hit` -> `ow_combat::hit::hit_with` -> `WillowPawn.TakeDamage`
+        // -> `Died`, Second Wind, Fire Mission kill credit, XP, and loot drop; lane A1/A3, UNVERIFIED).
+        for proj_hit in &req.host_projectile_hits {
+            if !(proj_hit.damage.is_finite() && proj_hit.damage > 0.0) {
+                continue;
+            }
+            let Some((victim, victim_loc)) =
+                self.find_live_pawn_by_path(&proj_hit.target_path, player_pawn)
+            else {
+                continue;
+            };
+            let pawn_hit = PawnShotHit {
+                pawn: victim,
+                point: victim_loc,
+                normal: [0.0, 0.0, 1.0],
+                distance: 0.0,
+                is_crit: proj_hit.is_crit,
+                bone_name: None,
+            };
+            let mut ctx = self.combat_ctx.clone();
+            if ctx.instigator.is_none() {
+                ctx.instigator = player_ctrl;
+            }
+            if ctx.shooter_pawn.is_none() {
+                ctx.shooter_pawn = player_pawn;
+            }
+            // Route pre-scaled projectile/splash/Tediore/DOT damage directly through `ow_combat::hit::hit_with`
+            // rather than `plan_shot` / `process_instant_hit_bullet` (which only applies to instant-hit bullets
+            // and would overwrite or suppress `proj_hit.damage` when `firing_mode == None`).
+            ctx.firing_mode = None;
+            if ctx.damage_source.is_none() {
+                ctx.weapon = None;
+            }
+            match dispatch_pawn_hit(&mut self.world, &pawn_hit, proj_hit.damage, &ctx) {
+                Ok(dispatch) => {
+                    combat_hits = combat_hits.saturating_add(1);
+                    if dispatch.killed {
+                        combat_kills = combat_kills.saturating_add(1);
+                    }
+                }
+                Err(e) => diagnostics.push(vm_stop(req.step, "combat_projectile_hit", &e)),
+            }
+        }
+        if combat_kills > 0
+            && let Some(slice) = self.fire_mission.as_ref()
+        {
+            self.last_mission_status = Some(format!("{:?}", slice.mission().status()));
         }
 
         // 5. Interactions (aimed pickup, interactive object, Fire mission, Phaselock cast & cooldown drain).
@@ -1359,7 +1499,7 @@ impl GameplayWorld {
         if let Err(e) = self.read_back_world_frame() {
             diagnostics.push(vm_stop(req.step, "world_readback", &e));
         }
-        let pawn_snapshots = self.collect_pawn_snapshots(player_pawn);
+        let (pawn_snapshots, pawn_health) = self.collect_pawn_snapshots_and_health(player_pawn);
         if arms_trigger.is_some() {
             self.last_arms_action = arms_trigger;
         }
@@ -1381,6 +1521,7 @@ impl GameplayWorld {
         GameplayStepReply {
             world_frame: self.world_frame.clone(),
             pawn_snapshots,
+            pawn_health,
             down_state: self.down.state().clone(),
             down_constraints: self.down.constraints(),
             respawn_handoff,
@@ -1853,13 +1994,19 @@ fn read_player_exp_level(space: &ObjectSpace, ctrl: Option<ObjRef>, pawn: Option
     read_scalar_int_or_float(space, pri, "ExpLevel")
 }
 
-fn read_pawn_health_value(space: &ObjectSpace, o: ObjRef) -> Option<f32> {
+fn read_pawn_health_pool(space: &ObjectSpace, o: ObjRef) -> Option<(f32, f32)> {
     let (_, val) = read_scalar_prop(space, o, "HealthPool")?;
     let r = ow_world::pools::read_ref(space, &val).ok()?;
     let (_, Some(pool)) = ow_world::pools::resolve(space, r).ok()? else {
         return None;
     };
-    read_finite_float(space, pool, "CurrentValue")
+    let cur = read_finite_float(space, pool, "CurrentValue")?;
+    let max = read_finite_float(space, pool, "MaxValue").unwrap_or(cur).max(0.0);
+    Some((cur, max))
+}
+
+fn read_pawn_health_value(space: &ObjectSpace, o: ObjRef) -> Option<f32> {
+    read_pawn_health_pool(space, o).map(|(cur, _)| cur)
 }
 
 fn field_with_decl<'v>(

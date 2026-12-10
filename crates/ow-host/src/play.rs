@@ -94,7 +94,9 @@ use crate::movement::mover::{MoveInput, MovementParams, Mover, Physics};
 use crate::movement::walk::{PathDigest, ScriptCursor, Segment};
 use crate::play::script::{PlayScript, SegmentActions};
 use crate::play::ui_layer::{HeadlessUiHost, WindowedUiLayer};
-use crate::play::world_sync::{GameplayStep, GameplayStepRequest, PAWN_HIT_BRUSH_SENTINEL};
+use crate::play::world_sync::{
+    GameplayStep, GameplayStepRequest, HostProjectileDamage, PAWN_HIT_BRUSH_SENTINEL,
+};
 use crate::projectiles::{
     DirectHitEvent, ExplosionVfxEvent, ProjectileKind, ProjectileRenderSample, ProjectileWorld,
     SLAG_DEFAULT_DURATION_S, SplashHitEvent, StatusTickEvent, TargetStatusTracker, TargetSurface,
@@ -938,6 +940,90 @@ impl HostTargetRegistry {
                 );
             }
         }
+    }
+
+    /// Synchronizes snapshot-backed targets from authoritative `GameplayWorld` snapshots + live VM health pools
+    /// (lane A1/A3; **UNVERIFIED**). Dead or despawned VM enemies are marked `!alive` and cleared from
+    /// `status_tracker`, while live VM enemies mirror their real VM `HealthPool` instead of a fixed 100-HP stand-in.
+    fn sync_from_vm_snapshots(
+        &mut self,
+        snaps: &[WorldPawnSnapshot],
+        pawn_health: &[(String, f32, f32)],
+        status_tracker: &mut TargetStatusTracker,
+    ) {
+        for target in &mut self.targets {
+            if target.from_snapshot {
+                target.present = false;
+            }
+        }
+        for snap in snaps {
+            if snap.role != PawnRole::Enemy
+                || !snap.visible.unwrap_or(true)
+                || world_sync::is_friendly_npc_hint(&snap.actor.path, snap.actor.archetype.as_deref())
+            {
+                continue;
+            }
+            let loc_f = snap.actor.location;
+            if !loc_f.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let loc = [f64::from(loc_f[0]), f64::from(loc_f[1]), f64::from(loc_f[2])];
+            let vm_hp = pawn_health
+                .iter()
+                .find(|(path, _, _)| path == &snap.actor.path)
+                .map(|(_, cur, max)| (f64::from(*cur).max(0.0), f64::from(*max).max(0.0)));
+            let vm_alive = snap.pose_state != PawnPoseState::Dead;
+            if let Some(existing) = self.targets.iter_mut().find(|t| t.from_snapshot && t.name == snap.actor.path) {
+                existing.location = loc;
+                existing.present = true;
+                if let Some((cur, max)) = vm_hp {
+                    existing.hp = cur;
+                    if max > 0.0 {
+                        existing.max_hp = max;
+                    }
+                }
+                if !vm_alive {
+                    existing.alive = false;
+                    existing.hp = 0.0;
+                    status_tracker.clear_target(existing.obj);
+                } else {
+                    existing.alive = true;
+                }
+            } else if snap.pose_state == PawnPoseState::Alive {
+                let max_hp = vm_hp.map(|(_, m)| m).filter(|&m| m > 0.0).unwrap_or(100.0);
+                let obj = self.register(
+                    snap.actor.path.clone(),
+                    loc,
+                    crate::play::world_sync::FALLBACK_ENEMY_SHAPE,
+                    max_hp,
+                    TargetSurface::Flesh,
+                    true,
+                );
+                if let Some((cur, _)) = vm_hp
+                    && let Some(added) = self.targets.iter_mut().find(|t| t.obj == obj)
+                {
+                    added.hp = cur;
+                }
+            }
+        }
+        for target in &mut self.targets {
+            if target.from_snapshot && !target.present {
+                target.alive = false;
+                status_tracker.clear_target(target.obj);
+            }
+        }
+    }
+
+    fn is_from_snapshot(&self, target: ObjRef) -> bool {
+        self.targets
+            .iter()
+            .find(|t| t.obj == target)
+            .is_some_and(|t| t.from_snapshot)
+    }
+
+    fn alive_target_info(&self, target: ObjRef) -> Option<(String, f64, f64)> {
+        let entry = self.targets.iter().find(|t| t.obj == target && t.alive)?;
+        Some((entry.name.clone(), entry.hp, entry.max_hp))
     }
 
     fn collect_pawn_targets(&self) -> Vec<PawnTarget> {
@@ -1827,6 +1913,9 @@ pub struct PlayWorld {
     trigger_rng: GameRng,
     /// Host-side combat target registry for projectile direct/splash/DOT hit resolution (host stand-in, **UNVERIFIED**).
     target_registry: HostTargetRegistry,
+    /// Queued projectile, splash, Tediore throw, and elemental DOT hits targeting live VM snapshot pawns,
+    /// drained into the next [`GameplayStepRequest::host_projectile_hits`] (lane A1/A3; **UNVERIFIED**).
+    pending_vm_projectile_hits: Vec<HostProjectileDamage>,
     /// Bounded log of recent projectile direct, splash, and elemental DOT damage events (lane W2B).
     projectile_damage_log: Vec<ProjectileDamageEvent>,
     /// Most recent tick's active projectile render samples (accessible headlessly and published to [`PlayDrawer`]).
@@ -1924,6 +2013,7 @@ impl PlayWorld {
             empty_collision: CollisionWorld::new(Vec::new()),
             trigger_rng: GameRng::from_world_seed(0x5349_5246, ow_core::ParityMode::Off),
             target_registry: HostTargetRegistry::new(),
+            pending_vm_projectile_hits: Vec::new(),
             projectile_damage_log: Vec::new(),
             last_projectile_samples: Vec::new(),
             last_projectile_explosions: Vec::new(),
@@ -2839,6 +2929,48 @@ impl PlayWorld {
         let surf_mult = element_surface_multiplier(hit.element, surface);
         let crit_mult = if hit.is_crit { 2.0 } else { 1.0 }; // host stand-in crit multiplier (UNVERIFIED)
         let final_dmg = hit.damage * slag_mult * surf_mult * crit_mult;
+        let vm_backed = self.gameplay.is_some() && self.target_registry.is_from_snapshot(target);
+        if vm_backed {
+            if !(final_dmg.is_finite() && final_dmg > 0.0) {
+                return;
+            }
+            if let Some((name, hp_before, max_hp)) = self.target_registry.alive_target_info(target) {
+                self.pending_vm_projectile_hits.push(HostProjectileDamage {
+                    target_path: name.clone(),
+                    damage: final_dmg,
+                    is_crit: hit.is_crit,
+                    element: hit.element,
+                });
+                let hp_after = (hp_before - final_dmg).max(0.0);
+                let predicted_killed = hp_before > 0.0 && hp_after <= 0.0;
+                if let Some(spec) = hit.status {
+                    self.status_tracker
+                        .roll_and_apply(target, spec, 1.0, 1.0, source_weapon_id, &mut self.loadout_rng);
+                }
+                if self.echo {
+                    let crit_tag = if hit.is_crit { " CRIT" } else { "" };
+                    let kill_tag = if predicted_killed { " [KILLED]" } else { "" };
+                    println!(
+                        "hit [{}]{crit_tag} {} dmg on {name} (HP {}/{}){kill_tag}",
+                        hit.element.label(),
+                        ow_core::fmt::fmt_f(final_dmg, 1),
+                        ow_core::fmt::fmt_f(hp_after, 1),
+                        ow_core::fmt::fmt_f(max_hp, 1),
+                    );
+                }
+                self.push_damage_event(ProjectileDamageEvent {
+                    step,
+                    target,
+                    target_name: name,
+                    kind: ProjectileDamageKind::Direct,
+                    element: hit.element,
+                    damage: final_dmg,
+                    is_crit: hit.is_crit,
+                    killed: predicted_killed,
+                });
+            }
+            return;
+        }
         if let Some((name, hp_after, max_hp, killed)) = self.target_registry.apply_damage(target, final_dmg) {
             {
                 let mut stats = self.stats.borrow_mut();
@@ -2883,6 +3015,53 @@ impl PlayWorld {
         let slag_mult = self.status_tracker.slag_damage_multiplier(hit.target, hit.element);
         let surf_mult = element_surface_multiplier(hit.element, surface);
         let final_dmg = hit.damage * slag_mult * surf_mult;
+        let vm_backed = self.gameplay.is_some() && self.target_registry.is_from_snapshot(hit.target);
+        if vm_backed {
+            if !(final_dmg.is_finite() && final_dmg > 0.0) {
+                return;
+            }
+            if let Some((name, hp_before, max_hp)) = self.target_registry.alive_target_info(hit.target) {
+                self.pending_vm_projectile_hits.push(HostProjectileDamage {
+                    target_path: name.clone(),
+                    damage: final_dmg,
+                    is_crit: false,
+                    element: hit.element,
+                });
+                let hp_after = (hp_before - final_dmg).max(0.0);
+                let predicted_killed = hp_before > 0.0 && hp_after <= 0.0;
+                if let Some(spec) = hit.status {
+                    self.status_tracker.roll_and_apply(
+                        hit.target,
+                        spec,
+                        1.0,
+                        hit.status_radius_scale,
+                        source_weapon_id,
+                        &mut self.loadout_rng,
+                    );
+                }
+                if self.echo {
+                    let kill_tag = if predicted_killed { " [KILLED]" } else { "" };
+                    println!(
+                        "splash [{}] {} dmg on {name} (HP {}/{}){kill_tag}",
+                        hit.element.label(),
+                        ow_core::fmt::fmt_f(final_dmg, 1),
+                        ow_core::fmt::fmt_f(hp_after, 1),
+                        ow_core::fmt::fmt_f(max_hp, 1),
+                    );
+                }
+                self.push_damage_event(ProjectileDamageEvent {
+                    step,
+                    target: hit.target,
+                    target_name: name,
+                    kind: ProjectileDamageKind::Splash,
+                    element: hit.element,
+                    damage: final_dmg,
+                    is_crit: false,
+                    killed: predicted_killed,
+                });
+            }
+            return;
+        }
         if let Some((name, hp_after, max_hp, killed)) = self.target_registry.apply_damage(hit.target, final_dmg) {
             {
                 let mut stats = self.stats.borrow_mut();
@@ -2932,6 +3111,43 @@ impl PlayWorld {
         let slag_mult = self.status_tracker.slag_damage_multiplier(tick.target, tick.element);
         let surf_mult = element_surface_multiplier(tick.element, surface);
         let final_dmg = tick.damage * slag_mult * surf_mult;
+        let vm_backed = self.gameplay.is_some() && self.target_registry.is_from_snapshot(tick.target);
+        if vm_backed {
+            if !(final_dmg.is_finite() && final_dmg > 0.0) {
+                return;
+            }
+            if let Some((name, hp_before, max_hp)) = self.target_registry.alive_target_info(tick.target) {
+                self.pending_vm_projectile_hits.push(HostProjectileDamage {
+                    target_path: name.clone(),
+                    damage: final_dmg,
+                    is_crit: false,
+                    element: tick.element,
+                });
+                let hp_after = (hp_before - final_dmg).max(0.0);
+                let predicted_killed = hp_before > 0.0 && hp_after <= 0.0;
+                if self.echo {
+                    let kill_tag = if predicted_killed { " [KILLED]" } else { "" };
+                    println!(
+                        "dot [{}] {} dmg on {name} (HP {}/{}){kill_tag}",
+                        tick.element.label(),
+                        ow_core::fmt::fmt_f(final_dmg, 1),
+                        ow_core::fmt::fmt_f(hp_after, 1),
+                        ow_core::fmt::fmt_f(max_hp, 1),
+                    );
+                }
+                self.push_damage_event(ProjectileDamageEvent {
+                    step,
+                    target: tick.target,
+                    target_name: name,
+                    kind: ProjectileDamageKind::StatusDot,
+                    element: tick.element,
+                    damage: final_dmg,
+                    is_crit: false,
+                    killed: predicted_killed,
+                });
+            }
+            return;
+        }
         if let Some((name, hp_after, max_hp, killed)) = self.target_registry.apply_damage(tick.target, final_dmg) {
             {
                 let mut stats = self.stats.borrow_mut();
@@ -3665,6 +3881,7 @@ impl Simulation for PlayWorld {
                     fly_active: self.fly.is_some(),
                     swap_gun: self.pending_gun_swap.take(),
                     collision_toggles: std::mem::take(&mut self.pending_collision_toggles),
+                    host_projectile_hits: std::mem::take(&mut self.pending_vm_projectile_hits),
                 };
                 let reply = gameplay.step_gameplay(&req);
                 gameplay_interact_used = reply.interact_used;
@@ -3750,8 +3967,12 @@ impl Simulation for PlayWorld {
                     hud.health = Some(effective_hp);
                 }
                 self.last_pawn_snapshots = Some(reply.pawn_snapshots);
-                if let Some(snaps) = self.last_pawn_snapshots.as_deref_mut() {
-                    self.target_registry.sync_from_pawn_snapshots(snaps);
+                if let Some(snaps) = self.last_pawn_snapshots.as_deref() {
+                    self.target_registry.sync_from_vm_snapshots(
+                        snaps,
+                        &reply.pawn_health,
+                        &mut self.status_tracker,
+                    );
                 }
                 let pawn_targets = self.target_registry.collect_pawn_targets();
                 if handle_gun_locally {
@@ -7776,5 +7997,242 @@ mod projectile_play_tests {
         assert!(bridge.is_ads_held(), "grabbed RMB must engage ADS");
         collector.focus_lost();
         assert!(!bridge.is_ads_held(), "focus loss must clear ADS");
+    }
+
+    #[test]
+    fn projectile_direct_splash_tediore_and_dot_bridge_into_gameplay_step() {
+        use crate::anim::pawns::{PawnPoseState, PawnRole, WorldPawnSnapshot};
+        use crate::down::{DownConfig, DownConstraints, DownPhase};
+        use crate::play::world_sync::{GameplayStep, GameplayStepReply, GameplayStepRequest, HostProjectileDamage};
+        use crate::sim::{HudSnapshot, UiSnapshot};
+        use crate::world::{PawnActor, WorldFrame};
+
+        struct RecordingGameplayStep {
+            enemy_hp: f32,
+            enemy_max_hp: f32,
+            received_hits: Rc<RefCell<Vec<HostProjectileDamage>>>,
+        }
+
+        impl RecordingGameplayStep {
+            fn enemy_snapshot(&self) -> WorldPawnSnapshot {
+                let pose = if self.enemy_hp <= 0.0 {
+                    PawnPoseState::Dead
+                } else {
+                    PawnPoseState::Alive
+                };
+                WorldPawnSnapshot::from_actor(PawnActor {
+                    path: "TestMap.Bandit_Bridge_0".to_string(),
+                    class: "WillowGame.WillowAIPawn".to_string(),
+                    archetype: None,
+                    location: [220.0, 0.0, 82.0],
+                    rotation: Rotator::new(0, 0, 0),
+                })
+                .with_role(PawnRole::Enemy)
+                .with_pose_state(pose)
+            }
+        }
+
+        impl GameplayStep for RecordingGameplayStep {
+            fn step_gameplay(&mut self, req: &GameplayStepRequest) -> GameplayStepReply {
+                let mut hits = 0u64;
+                let mut kills = 0u64;
+                for h in &req.host_projectile_hits {
+                    if h.target_path == "TestMap.Bandit_Bridge_0" && self.enemy_hp > 0.0 {
+                        self.received_hits.borrow_mut().push(h.clone());
+                        let before = self.enemy_hp;
+                        self.enemy_hp = (self.enemy_hp - h.damage as f32).max(0.0);
+                        hits += 1;
+                        if before > 0.0 && self.enemy_hp <= 0.0 {
+                            kills += 1;
+                        }
+                    }
+                }
+                GameplayStepReply {
+                    pawn_snapshots: vec![self.enemy_snapshot()],
+                    pawn_health: vec![(
+                        "TestMap.Bandit_Bridge_0".to_string(),
+                        self.enemy_hp,
+                        self.enemy_max_hp,
+                    )],
+                    combat_hits: hits,
+                    combat_kills: kills,
+                    ..GameplayStepReply::default()
+                }
+            }
+            fn initial_frame(&self) -> WorldFrame {
+                WorldFrame::default()
+            }
+            fn initial_pawn_snapshots(&self) -> Vec<WorldPawnSnapshot> {
+                vec![self.enemy_snapshot()]
+            }
+            fn initial_down_constraints(&self) -> DownConstraints {
+                DownConstraints::for_phase(DownPhase::Alive, &DownConfig::default(), false)
+            }
+            fn initial_hud(&self) -> HudSnapshot {
+                HudSnapshot::default()
+            }
+            fn initial_ui(&self) -> Option<UiSnapshot> {
+                None
+            }
+        }
+
+        // Slot 0: Fire LightBullet with 100% Burn DOT.
+        let mut p_fire = WeaponFiringProfile::default_hitscan();
+        p_fire.fire_kind = WeaponFireKind::LightBullet;
+        p_fire.speed_uu_s = 2400.0;
+        p_fire.element = DamageElement::Fire;
+        p_fire.status = Some(StatusEffectSpec {
+            element: DamageElement::Fire,
+            base_chance: 1.0,
+            dps: 30.0,
+            duration_s: 3.0,
+        });
+        let s_fire = slot_with_profile(
+            "Burner",
+            "Maliwan",
+            WeaponFamily::Pistol,
+            WeaponStats::new(20.0, 0.2, Some(1.0), Some(3000.0)),
+            p_fire,
+        );
+
+        // Slot 1: Explosive Rocket with Splash.
+        let mut p_rocket = WeaponFiringProfile::default_hitscan();
+        p_rocket.fire_kind = WeaponFireKind::RocketProjectile;
+        p_rocket.speed_uu_s = 2400.0;
+        p_rocket.element = DamageElement::Explosive;
+        p_rocket.impact_splash = Some(SplashSpec {
+            radius: 200.0,
+            damage_scale: 0.75,
+            element: DamageElement::Explosive,
+            full_damage: true,
+            ..SplashSpec::default()
+        });
+        let s_rocket = slot_with_profile(
+            "Boomer",
+            "Torgue",
+            WeaponFamily::Launcher,
+            WeaponStats::new(40.0, 0.5, Some(1.0), Some(3000.0)),
+            p_rocket,
+        );
+
+        // Slot 2: Tediore reload-throw Pistol (10 rounds * 30 dmg = 300 dmg -> finishes 400-HP Bandit!).
+        let mut ws_tediore = WeaponStats::new(30.0, 0.2, Some(1.0), Some(3000.0));
+        ws_tediore.clip_size = Some(12);
+        ws_tediore.initial_clip = Some(10);
+        ws_tediore.initial_total_ammo = Some(60);
+        ws_tediore.reload_time = Some(1.0);
+        let mut p_tediore = WeaponFiringProfile::default_hitscan();
+        p_tediore.element = DamageElement::Shock;
+        p_tediore.quirks.tediore_reload_throw = TedioreThrowSpec::default_enabled();
+        let s_tediore = slot_with_profile(
+            "Toss",
+            "Tediore",
+            WeaponFamily::Pistol,
+            ws_tediore,
+            p_tediore,
+        );
+
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let rec_step = RecordingGameplayStep {
+            enemy_hp: 400.0,
+            enemy_max_hp: 400.0,
+            received_hits: Rc::clone(&received),
+        };
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(test_arena(), facing_x_mover(), None, Rc::clone(&stats))
+            .with_loadout(PlayLoadout::new(vec![s_fire, s_rocket, s_tediore]))
+            .with_gameplay_world(Box::new(rec_step));
+
+        // 1. Fire Slot 0 -> Direct Fire hit + Burn DOT tick delivered into GameplayStep!
+        sim.step(&[HostCommand::Play(PlayInput { fire: true, ..PlayInput::default() })], FRAME_60)
+            .unwrap();
+        for _ in 0..32 {
+            sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+        }
+        let fire_hits: Vec<_> = received
+            .borrow()
+            .iter()
+            .filter(|h| h.element == DamageElement::Fire)
+            .cloned()
+            .collect();
+        assert!(
+            fire_hits.len() >= 2,
+            "expected Fire direct hit + at least 1 Fire DOT tick in GameplayStep, got {fire_hits:?}"
+        );
+
+        // 2. Switch to Slot 1 (Rocket) & fire -> Direct + Splash Explosive hits delivered into GameplayStep!
+        sim.step(
+            &[HostCommand::PlayActions(PlayActions {
+                slot_select: Some(2),
+                ..PlayActions::default()
+            })],
+            FRAME_60,
+        )
+        .unwrap();
+        sim.step(&[HostCommand::Play(PlayInput { fire: true, ..PlayInput::default() })], FRAME_60)
+            .unwrap();
+        for _ in 0..15 {
+            sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+        }
+        let explosive_hits: Vec<_> = received
+            .borrow()
+            .iter()
+            .filter(|h| h.element == DamageElement::Explosive)
+            .cloned()
+            .collect();
+        assert!(
+            !explosive_hits.is_empty() && (explosive_hits[0].damage - 30.0).abs() < 1e-6,
+            "expected Explosive rocket splash hit (30.0 dmg) in GameplayStep, got {explosive_hits:?}"
+        );
+        assert!(
+            sim.projectile_damage_log()
+                .iter()
+                .any(|e| e.kind == ProjectileDamageKind::Splash && e.element == DamageElement::Explosive),
+            "expected Splash event in projectile_damage_log"
+        );
+
+        // 3. Switch to Slot 2 (Tediore) & reload -> Tediore throw delivered into GameplayStep and kills Bandit!
+        sim.step(
+            &[HostCommand::PlayActions(PlayActions {
+                slot_select: Some(3),
+                ..PlayActions::default()
+            })],
+            FRAME_60,
+        )
+        .unwrap();
+        sim.step(
+            &[HostCommand::PlayActions(PlayActions::new(false, true, false))],
+            FRAME_60,
+        )
+        .unwrap();
+        let mut last_snap = None;
+        for _ in 0..35 {
+            last_snap = Some(sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap());
+        }
+        assert!(
+            received.borrow().iter().any(|h| h.element == DamageElement::Shock),
+            "expected Shock Tediore throw hit delivered to GameplayStep"
+        );
+        assert_eq!(stats.borrow().combat_kills, 1, "Bandit must be killed exactly once");
+        let final_snap = last_snap.unwrap();
+        let bandit = final_snap
+            .pawn_snapshots
+            .as_ref()
+            .and_then(|s| s.iter().find(|p| p.actor.path == "TestMap.Bandit_Bridge_0"))
+            .expect("Bandit snapshot present");
+        assert_eq!(bandit.pose_state, PawnPoseState::Dead, "Bandit must stay Dead after kill");
+
+        // Subsequent ticks must not revive Bandit or deliver extra hits.
+        let hits_at_death = received.borrow().len();
+        for _ in 0..15 {
+            let s = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+            let b = s
+                .pawn_snapshots
+                .as_ref()
+                .and_then(|v| v.iter().find(|p| p.actor.path == "TestMap.Bandit_Bridge_0"))
+                .unwrap();
+            assert_eq!(b.pose_state, PawnPoseState::Dead);
+        }
+        assert_eq!(received.borrow().len(), hits_at_death, "no hits delivered to dead VM enemy");
     }
 }

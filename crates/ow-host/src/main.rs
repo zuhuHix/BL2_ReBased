@@ -707,7 +707,7 @@ fn play(
             );
         }
     };
-    let (play_loadout, gun, weapon_override) = if !roll_guns.is_empty() {
+    let (play_loadout, gun, weapon_override, loadout_used_dlc_scope) = if !roll_guns.is_empty() {
         let roll_started = Instant::now();
         let mut slots: Vec<ow_host::loadout::LoadoutSlot> = Vec::with_capacity(ow_host::loadout::MAX_LOADOUT_SLOTS);
         // Deterministic ordering: --weapon FILE occupies slot 0 when combined with --roll-gun.
@@ -850,7 +850,7 @@ fn play(
             .active_slot()
             .map(|s| s.gun.clone())
             .unwrap_or_else(|| ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())));
-        (Some(rolled_loadout), initial_gun, true)
+        (Some(rolled_loadout), initial_gun, true, used_dlc_scope)
     } else if window.is_some() {
         let roll_started = Instant::now();
         let (mut rolled_loadout, roll_report) = ow_host::loadout::roll_starter_loadout_with_report(
@@ -883,7 +883,7 @@ fn play(
                 .active_slot()
                 .map(|s| s.gun.clone())
                 .unwrap_or_else(|| ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())));
-            (Some(rolled_loadout), initial_gun, true)
+            (Some(rolled_loadout), initial_gun, true, false)
         } else {
             for diag in &roll_report {
                 println!("loadout: {diag}");
@@ -906,7 +906,7 @@ fn play(
                     ow_host::weapon::Gun::new(Err(not_yet))
                 }
             };
-            (None, fallback_gun, parsed_weapon_spec.is_some())
+            (None, fallback_gun, parsed_weapon_spec.is_some(), false)
         }
     } else {
         let weapon_override = parsed_weapon_spec.is_some();
@@ -943,7 +943,7 @@ fn play(
                 Err(not_yet)
             }
         };
-        (None, ow_host::weapon::Gun::new(stats), weapon_override)
+        (None, ow_host::weapon::Gun::new(stats), weapon_override, false)
     };
     // Each brush's placement (plus BSP/terrain sources), by `Brush::source`, for the shot log.
     let mut labels: Vec<String> = loaded.collision.source_labels(&loaded.scene);
@@ -1177,16 +1177,79 @@ fn play(
             }
         }
     };
-    // Assemble 3D Gestalt weapons for Maya's rolled loadout (lane G4).
+    // Assemble 3D Gestalt weapons for Maya's rolled loadout (lane G4 / A1).
+    // Default `--play` (Startup-only, no DLC weapons) stays on Sanctuary's `install.cooked` `DefStore` so
+    // startup time never regresses; when DLC weapons are present (or a slot with a skin material resolves to
+    // 0 diffuse textures on `install.cooked`), lazily open a dedicated `content_root` `DefStore` +
+    // `SceneAssets(install.cooked)` context (matching `inventory_thumbs.rs`).
+    let has_dlc_roots = !ow_core::install::dlc_content_roots(&install.cooked).is_empty();
+    let dlc_weapon_ctx: Rc<RefCell<Option<Box<DlcWeaponContext>>>> = Rc::new(RefCell::new(None));
+    let dlc_weapon_failed: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let weapon_visuals = play_loadout.as_ref().map(|loadout| {
         let weap_started = Instant::now();
-        let (visuals, reports) = ow_host::viewmodel::load_loadout_visuals(
-            loadout,
-            &mut defs,
-            &mut space,
-            &scene,
-            &mut library,
-        );
+        let (visuals, reports) = if loadout_used_dlc_scope && has_dlc_roots {
+            match DlcWeaponContext::open(&install.cooked) {
+                Ok(mut ctx) => {
+                    let res = ow_host::viewmodel::load_loadout_visuals(
+                        loadout,
+                        &mut ctx.defs,
+                        &mut ctx.space,
+                        &ctx.scene,
+                        &mut ctx.library,
+                    );
+                    *dlc_weapon_ctx.borrow_mut() = Some(ctx);
+                    res
+                }
+                Err(e) => {
+                    println!("weapons (DLC DefStore fallback unavailable): {e}");
+                    *dlc_weapon_failed.borrow_mut() = true;
+                    ow_host::viewmodel::load_loadout_visuals(
+                        loadout,
+                        &mut defs,
+                        &mut space,
+                        &scene,
+                        &mut library,
+                    )
+                }
+            }
+        } else {
+            let (base_visuals, base_reports) = ow_host::viewmodel::load_loadout_visuals(
+                loadout,
+                &mut defs,
+                &mut space,
+                &scene,
+                &mut library,
+            );
+            let needs_dlc_fallback = has_dlc_roots
+                && loadout
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .zip(base_reports.iter())
+                    .any(|((idx, slot), rep)| slot_needs_dlc_fallback(slot, base_visuals.slot(idx), rep));
+            if needs_dlc_fallback {
+                match DlcWeaponContext::open(&install.cooked) {
+                    Ok(mut ctx) => {
+                        let res = ow_host::viewmodel::load_loadout_visuals(
+                            loadout,
+                            &mut ctx.defs,
+                            &mut ctx.space,
+                            &ctx.scene,
+                            &mut ctx.library,
+                        );
+                        *dlc_weapon_ctx.borrow_mut() = Some(ctx);
+                        res
+                    }
+                    Err(e) => {
+                        println!("weapons (DLC DefStore fallback unavailable): {e}");
+                        *dlc_weapon_failed.borrow_mut() = true;
+                        (base_visuals, base_reports)
+                    }
+                }
+            } else {
+                (base_visuals, base_reports)
+            }
+        };
         println!(
             "weapons (3D Gestalt): assembled {}/{} slots in {} ms",
             visuals.assembled_count(),
@@ -1395,9 +1458,26 @@ fn play(
         let wb_space = Rc::clone(&space_cell);
         let wb_scene = Rc::clone(&scene_rc);
         let wb_lib = Rc::clone(&library_cell);
+        let wb_cooked = install.cooked.clone();
+        let wb_dlc_ctx = Rc::clone(&dlc_weapon_ctx);
+        let wb_dlc_failed = Rc::clone(&dlc_weapon_failed);
         let mut base_cache = ow_core::DetMap::new();
         drawer = drawer.with_weapon_builder(Box::new(move |slot_idx, slot| {
-            let (visual, _rep) = ow_host::viewmodel::assemble_weapon_slot_visual(
+            // If `DlcWeaponContext` is already open (e.g. from `--roll-gun` or a prior DLC weapon),
+            // assemble against it directly so multi-section DLC weapons never pay a redundant base decode.
+            if wb_dlc_ctx.borrow().is_some()
+                && let Some(visual) = try_assemble_dlc_weapon_slot(
+                    &wb_cooked,
+                    &wb_dlc_ctx,
+                    &wb_dlc_failed,
+                    slot_idx,
+                    slot,
+                    None,
+                )
+            {
+                return Ok(visual);
+            }
+            let base_res = ow_host::viewmodel::assemble_weapon_slot_visual(
                 slot_idx,
                 slot,
                 &mut wb_defs.borrow_mut(),
@@ -1405,8 +1485,25 @@ fn play(
                 &wb_scene,
                 &mut wb_lib.borrow_mut(),
                 &mut base_cache,
-            )?;
-            Ok(visual)
+            );
+            let needs_dlc = match &base_res {
+                Ok((visual, rep)) => slot_needs_dlc_fallback(slot, Some(visual), rep),
+                Err(_) => true,
+            };
+            if needs_dlc
+                && has_dlc_roots
+                && let Some(visual) = try_assemble_dlc_weapon_slot(
+                    &wb_cooked,
+                    &wb_dlc_ctx,
+                    &wb_dlc_failed,
+                    slot_idx,
+                    slot,
+                    None,
+                )
+            {
+                return Ok(visual);
+            }
+            base_res.map(|(visual, _)| visual)
         }));
     }
     {
@@ -1414,11 +1511,27 @@ fn play(
         let tb_space = Rc::clone(&space_cell);
         let tb_scene = Rc::clone(&scene_rc);
         let tb_lib = Rc::clone(&library_cell);
+        let tb_cooked = install.cooked.clone();
+        let tb_dlc_ctx = Rc::clone(&dlc_weapon_ctx);
+        let tb_dlc_failed = Rc::clone(&dlc_weapon_failed);
         let mut base_cache = ow_core::DetMap::new();
         drawer = drawer.with_thumb_weapon_builder(Box::new(move |slot_idx, slot| {
+            let max_mip = Some(ow_host::inventory_thumbs::WEAPON_THUMB_MAX_MIP_DIM);
+            if tb_dlc_ctx.borrow().is_some()
+                && let Some(visual) = try_assemble_dlc_weapon_slot(
+                    &tb_cooked,
+                    &tb_dlc_ctx,
+                    &tb_dlc_failed,
+                    slot_idx,
+                    slot,
+                    max_mip,
+                )
+            {
+                return Ok(visual);
+            }
             let mut lib = tb_lib.borrow_mut();
-            let prev_cap = lib.set_max_decode_mip_dim(Some(ow_host::inventory_thumbs::WEAPON_THUMB_MAX_MIP_DIM));
-            let res = ow_host::viewmodel::assemble_weapon_slot_visual(
+            let prev_cap = lib.set_max_decode_mip_dim(max_mip);
+            let base_res = ow_host::viewmodel::assemble_weapon_slot_visual(
                 slot_idx,
                 slot,
                 &mut tb_defs.borrow_mut(),
@@ -1428,8 +1541,25 @@ fn play(
                 &mut base_cache,
             );
             lib.set_max_decode_mip_dim(prev_cap);
-            let (visual, _rep) = res?;
-            Ok(visual)
+            drop(lib);
+            let needs_dlc = match &base_res {
+                Ok((visual, rep)) => slot_needs_dlc_fallback(slot, Some(visual), rep),
+                Err(_) => true,
+            };
+            if needs_dlc
+                && has_dlc_roots
+                && let Some(visual) = try_assemble_dlc_weapon_slot(
+                    &tb_cooked,
+                    &tb_dlc_ctx,
+                    &tb_dlc_failed,
+                    slot_idx,
+                    slot,
+                    max_mip,
+                )
+            {
+                return Ok(visual);
+            }
+            base_res.map(|(visual, _)| visual)
         }));
     }
     {
@@ -1686,6 +1816,105 @@ fn play(
         failed = true;
     }
     if failed { ExitCode::from(1) } else { code }
+}
+
+/// Lazily opened `content_root` `DefStore` + `SceneAssets(cooked)` context for assembling DLC weapon meshes
+/// and skin materials without slowing down default `install.cooked`-only Sanctuary startup (lane A1; `UNVERIFIED`).
+struct DlcWeaponContext {
+    defs: DefStore,
+    space: ow_object::heap::ObjectSpace,
+    scene: Scene,
+    library: MaterialLibrary,
+    base_cache: ow_core::DetMap<String, ow_assets::skeletal_lods::NativeSkeletalMesh>,
+}
+
+impl DlcWeaponContext {
+    fn open(cooked: &Path) -> Result<Box<Self>, String> {
+        let content_root = cooked
+            .parent()
+            .and_then(Path::parent)
+            .map(|p| {
+                if p.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    p.to_path_buf()
+                }
+            })
+            .unwrap_or_else(|| cooked.to_path_buf());
+        let defs = DefStore::open(content_root, IdentityPolicy::FirstInScanOrder, ParityMode::Off)
+            .map_err(|e| format!("opening DLC weapon DefStore: {e}"))?;
+        let space = ow_object::heap::ObjectSpace::new();
+        let scene = Scene::empty("DlcWeaponVisuals", SceneAssets::new(cooked.to_path_buf()));
+        let library = MaterialLibrary::default();
+        Ok(Box::new(Self {
+            defs,
+            space,
+            scene,
+            library,
+            base_cache: ow_core::DetMap::new(),
+        }))
+    }
+
+    fn assemble_slot(
+        &mut self,
+        slot_index: usize,
+        slot: &ow_host::loadout::LoadoutSlot,
+        max_mip_dim: Option<u32>,
+    ) -> Result<(ow_host::viewmodel::WeaponVisualSlot, ow_host::viewmodel::WeaponVisualReport), String> {
+        let prev_cap = self.library.set_max_decode_mip_dim(max_mip_dim);
+        let res = ow_host::viewmodel::assemble_weapon_slot_visual(
+            slot_index,
+            slot,
+            &mut self.defs,
+            &mut self.space,
+            &self.scene,
+            &mut self.library,
+            &mut self.base_cache,
+        );
+        self.library.set_max_decode_mip_dim(prev_cap);
+        res
+    }
+}
+
+/// True when a weapon slot assembled on `install.cooked` is missing its mesh or primary skin
+/// diffuse texture (section 0) and should retry through [`DlcWeaponContext`] (lane A1).
+fn slot_needs_dlc_fallback(
+    slot: &ow_host::loadout::LoadoutSlot,
+    visual: Option<&ow_host::viewmodel::WeaponVisualSlot>,
+    rep: &ow_host::viewmodel::WeaponVisualReport,
+) -> bool {
+    let body_missing_diffuse = visual
+        .and_then(|v| v.materials.first())
+        .is_some_and(|m| m.base.diffuse.is_none() && m.gpu_diffuse.is_none());
+    (rep.vertices > 0
+        && slot.skin_material_path.is_some()
+        && (rep.diffuse_textures == 0 || body_missing_diffuse))
+        || (rep.vertices == 0 && (slot.gestalt_def_path.is_some() || !slot.nongestalt_meshes.is_empty()))
+}
+
+fn try_assemble_dlc_weapon_slot(
+    cooked: &Path,
+    dlc_ctx: &Rc<RefCell<Option<Box<DlcWeaponContext>>>>,
+    dlc_failed: &Rc<RefCell<bool>>,
+    slot_index: usize,
+    slot: &ow_host::loadout::LoadoutSlot,
+    max_mip_dim: Option<u32>,
+) -> Option<ow_host::viewmodel::WeaponVisualSlot> {
+    if *dlc_failed.borrow() {
+        return None;
+    }
+    let mut ctx_guard = dlc_ctx.borrow_mut();
+    if ctx_guard.is_none() {
+        match DlcWeaponContext::open(cooked) {
+            Ok(ctx) => *ctx_guard = Some(ctx),
+            Err(_) => {
+                *dlc_failed.borrow_mut() = true;
+                return None;
+            }
+        }
+    }
+    let ctx = ctx_guard.as_deref_mut()?;
+    ctx.assemble_slot(slot_index, slot, max_mip_dim).ok().map(|(v, _)| v)
 }
 
 fn window(options: RunOptions) -> ExitCode {
