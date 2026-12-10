@@ -40,6 +40,10 @@
 //! Status: UNVERIFIED as the game's look; the rules are host visual approximations ported from `tools/prepare_level.py`,
 //! not confirmed against the running game.
 
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
 use ow_core::{DetMap, ObjectPath, OrderedMap};
 use ow_defs::DefStore;
 use ow_object::heap::{ObjectSpace, Origin};
@@ -867,13 +871,324 @@ impl MaterialInfo {
     }
 }
 
+/// Default bounded capacity of [`DecodedTextureCache`] inside [`MaterialLibrary`] (`UNVERIFIED` host tuning).
+pub const DEFAULT_DECODED_TEXTURE_CACHE_CAPACITY: usize = 96;
+
+/// Retains only mips of `asset` whose dimensions fit within `max_mip_dim x max_mip_dim`. If every resident mip
+/// exceeds `max_mip_dim`, retains only the single smallest mip so no texture is ever dropped.
+pub fn cap_texture_asset_mips(
+    mut asset: ow_assets::texture::TextureAsset,
+    max_mip_dim: u32,
+) -> ow_assets::texture::TextureAsset {
+    if max_mip_dim == 0 || asset.mips.is_empty() {
+        return asset;
+    }
+    if asset
+        .mips
+        .iter()
+        .any(|m| m.width <= max_mip_dim && m.height <= max_mip_dim)
+    {
+        asset
+            .mips
+            .retain(|m| m.width <= max_mip_dim && m.height <= max_mip_dim);
+    } else if let Some((best_idx, _)) = asset
+        .mips
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, m)| (m.width.max(m.height), m.index))
+    {
+        let smallest = asset.mips.swap_remove(best_idx);
+        asset.mips.clear();
+        asset.mips.push(smallest);
+    }
+    asset
+}
+
+fn cap_compressed_mips(
+    mut asset: ow_assets::texture::CompressedTextureAsset,
+    max_mip_dim: u32,
+) -> ow_assets::texture::CompressedTextureAsset {
+    if max_mip_dim == 0 || asset.mips.is_empty() {
+        return asset;
+    }
+    if asset
+        .mips
+        .iter()
+        .any(|m| m.width <= max_mip_dim && m.height <= max_mip_dim)
+    {
+        asset
+            .mips
+            .retain(|m| m.width <= max_mip_dim && m.height <= max_mip_dim);
+    } else if let Some((best_idx, _)) = asset
+        .mips
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, m)| (m.width.max(m.height), m.index))
+    {
+        let smallest = asset.mips.swap_remove(best_idx);
+        asset.mips.clear();
+        asset.mips.push(smallest);
+    }
+    asset
+}
+
+/// Bounded deterministic LRU cache of CPU-decoded [`ow_assets::texture::TextureAsset`]s keyed by
+/// `(scope_id, texture_path, max_mip_dim)`, preventing repeated `.upk`/`.tfc` reads and BCn decodes of shared
+/// `Master_Gun` textures (`p_Masks`, `p_Pattern`, `p_Diffuse`, `P_SimpleReflect`) across weapons while preventing
+/// cross-`DefStore` / cross-`Scene` stale collisions.
+#[derive(Debug, Clone)]
+pub struct DecodedTextureCache {
+    capacity: usize,
+    tick: u64,
+    entries: BTreeMap<(u64, String, Option<u32>), (ow_assets::texture::TextureAsset, u64)>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl Default for DecodedTextureCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_DECODED_TEXTURE_CACHE_CAPACITY)
+    }
+}
+
+impl DecodedTextureCache {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            tick: 0,
+            entries: BTreeMap::new(),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    pub fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.saturating_add(1);
+        self.tick
+    }
+
+    /// Looks up `(path, max_mip_dim)` in the default scope (`0`), updating LRU recency on hit. When `max_mip_dim` is
+    /// `Some(cap)` and the full-resolution `(path, None)` entry is already cached, returns a mip-capped slice without
+    /// re-reading disk.
+    pub fn get(
+        &mut self,
+        path: &str,
+        max_mip_dim: Option<u32>,
+    ) -> Option<ow_assets::texture::TextureAsset> {
+        self.get_scoped(0, path, max_mip_dim)
+    }
+
+    /// Scoped lookup keyed by `(scope, path, max_mip_dim)` so reusing a [`MaterialLibrary`] across distinct
+    /// `DefStore` / `Scene` / package holders never returns stale decoded pixels.
+    pub fn get_scoped(
+        &mut self,
+        scope: u64,
+        path: &str,
+        max_mip_dim: Option<u32>,
+    ) -> Option<ow_assets::texture::TextureAsset> {
+        let key = (scope, path.to_string(), max_mip_dim);
+        if self.entries.contains_key(&key) {
+            let now = self.next_tick();
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.1 = now;
+                self.hits = self.hits.saturating_add(1);
+                return Some(entry.0.clone());
+            }
+        }
+        if let Some(cap) = max_mip_dim.filter(|&c| c > 0) {
+            let full_key = (scope, path.to_string(), None);
+            if self.entries.contains_key(&full_key) {
+                let now = self.next_tick();
+                if let Some(entry) = self.entries.get_mut(&full_key) {
+                    entry.1 = now;
+                    self.hits = self.hits.saturating_add(1);
+                    return Some(cap_texture_asset_mips(entry.0.clone(), cap));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn record_miss(&mut self) {
+        self.misses = self.misses.saturating_add(1);
+    }
+
+    pub fn insert(
+        &mut self,
+        path: String,
+        max_mip_dim: Option<u32>,
+        asset: ow_assets::texture::TextureAsset,
+    ) {
+        self.insert_scoped(0, path, max_mip_dim, asset);
+    }
+
+    pub fn insert_scoped(
+        &mut self,
+        scope: u64,
+        path: String,
+        max_mip_dim: Option<u32>,
+        asset: ow_assets::texture::TextureAsset,
+    ) {
+        let key = (scope, path, max_mip_dim);
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.capacity {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone());
+            if let Some(evict) = oldest {
+                self.entries.remove(&evict);
+                self.evictions = self.evictions.saturating_add(1);
+            }
+        }
+        let now = self.next_tick();
+        self.entries.insert(key, (asset, now));
+    }
+}
+
+#[derive(Clone)]
+struct SharedDecodedTextureCache(Arc<Mutex<DecodedTextureCache>>);
+
+impl Default for SharedDecodedTextureCache {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(DecodedTextureCache::default())))
+    }
+}
+
+impl fmt::Debug for SharedDecodedTextureCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Ok(guard) = self.0.lock() {
+            f.debug_struct("DecodedTextureCache")
+                .field("len", &guard.len())
+                .field("capacity", &guard.capacity())
+                .field("hits", &guard.hits())
+                .field("misses", &guard.misses())
+                .finish()
+        } else {
+            f.write_str("DecodedTextureCache(<locked>)")
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct LibraryLookupCache {
+    store_ptr: usize,
+    tfc_root: String,
+    scene_name: String,
+    level_count: usize,
+    resolved_refs: ResolvedRefCache,
+    level_paths: LevelPathCache,
+    param_children: BaseParamChildCache,
+}
+
+impl LibraryLookupCache {
+    fn prepare_for_scene(&mut self, defs: &DefStore, scene: &Scene) -> bool {
+        let store_ptr = defs as *const DefStore as usize;
+        let tfc_root = scene.assets.tfc_root.to_string_lossy();
+        if self.store_ptr != store_ptr
+            || self.scene_name != scene.map
+            || self.level_count != scene.levels.len()
+            || self.tfc_root.as_str() != tfc_root.as_ref()
+        {
+            self.store_ptr = store_ptr;
+            self.tfc_root = tfc_root.into_owned();
+            self.scene_name = scene.map.clone();
+            self.level_count = scene.levels.len();
+            self.resolved_refs.clear();
+            self.level_paths.clear();
+            self.param_children.clear();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn fnv1a_step(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+fn decode_texture_scope(defs: &DefStore, scene: &Scene, holder: Option<(PackageId, i32)>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    h = fnv1a_step(h, &(defs as *const DefStore as usize).to_le_bytes());
+    h = fnv1a_step(h, scene.map.as_bytes());
+    h = fnv1a_step(h, &[0xff]);
+    h = fnv1a_step(h, scene.assets.tfc_root.to_string_lossy().as_bytes());
+    h = fnv1a_step(h, &[0xfe]);
+    if let Some((package, export)) = holder {
+        let pkg = defs.packages().get(package);
+        h = fnv1a_step(h, &package.to_le_bytes());
+        h = fnv1a_step(h, &export.to_le_bytes());
+        h = fnv1a_step(h, &(pkg.exports.len() as u64).to_le_bytes());
+        h = fnv1a_step(h, &(pkg.names.len() as u64).to_le_bytes());
+    }
+    h
+}
+
+impl fmt::Debug for LibraryLookupCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LibraryLookupCache")
+            .field("scene_name", &self.scene_name)
+            .field("resolved_refs", &self.resolved_refs.len())
+            .field("level_paths", &self.level_paths.len())
+            .field("param_children", &self.param_children.len())
+            .finish()
+    }
+}
+
 /// Every scene material's [`MaterialInfo`], and the textures the fallback rules name that the scene does not hold.
 #[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct MaterialLibrary {
     pub materials: OrderedMap<String, MaterialInfo>,
     /// Textures named only by a cooked list, by object path.
     pub textures: OrderedMap<String, SceneTexture>,
+    /// Bounded LRU cache of decoded textures (transparent to `PartialEq`).
+    decoded_cache: SharedDecodedTextureCache,
+    /// Optional default maximum mip dimension used by [`decode_texture`] and [`Self::resolve_skinned_material`].
+    max_decode_mip_dim: Option<u32>,
+    /// Persistent package/level lookup caches reused across `resolve_skinned_material` calls on the same scene.
+    lookup_cache: LibraryLookupCache,
+}
+
+impl PartialEq for MaterialLibrary {
+    fn eq(&self, other: &Self) -> bool {
+        self.materials == other.materials && self.textures == other.textures
+    }
 }
 
 impl MaterialLibrary {
@@ -928,6 +1243,34 @@ impl MaterialLibrary {
             .get(path)
             .or_else(|| self.textures.get(path))
             .cloned()
+    }
+
+    /// Current optional maximum decoded mip dimension (`None` decodes all resident mips).
+    pub fn max_decode_mip_dim(&self) -> Option<u32> {
+        self.max_decode_mip_dim
+    }
+
+    /// Sets the default maximum decoded mip dimension for [`decode_texture`] and [`Self::resolve_skinned_material`],
+    /// returning the previous value. Setting `Some(256)` skips CPU BCn decompression on 512²/1024²/2048² mips for
+    /// small thumbnail renders.
+    pub fn set_max_decode_mip_dim(&mut self, max_mip_dim: Option<u32>) -> Option<u32> {
+        std::mem::replace(&mut self.max_decode_mip_dim, max_mip_dim.filter(|&d| d > 0))
+    }
+
+    /// Clears the bounded decoded-texture LRU cache.
+    pub fn clear_decoded_texture_cache(&self) {
+        if let Ok(mut cache) = self.decoded_cache.0.lock() {
+            cache.clear();
+        }
+    }
+
+    /// Returns `(cached_len, hits, misses, evictions)` for the bounded decoded-texture LRU cache.
+    pub fn decoded_texture_cache_stats(&self) -> (usize, u64, u64, u64) {
+        if let Ok(cache) = self.decoded_cache.0.lock() {
+            (cache.len(), cache.hits(), cache.misses(), cache.evictions())
+        } else {
+            (0, 0, 0, 0)
+        }
     }
 
     /// Ensures every terrain layer's diffuse texture path is registered in `scene.textures` or `self.textures`
@@ -1185,9 +1528,9 @@ impl MaterialLibrary {
                 &mut temp_mat,
                 &mut self.textures,
             );
-            let mut resolved_refs: ResolvedRefCache = DetMap::new();
-            let mut level_paths: LevelPathCache = DetMap::new();
-            let mut param_children: BaseParamChildCache = DetMap::new();
+            if self.lookup_cache.prepare_for_scene(defs, scene) {
+                self.clear_decoded_texture_cache();
+            }
             let mut reader = Reader {
                 defs,
                 space,
@@ -1195,9 +1538,9 @@ impl MaterialLibrary {
                 instance,
                 base,
                 extra: &mut self.textures,
-                resolved_refs: &mut resolved_refs,
-                level_paths: &mut level_paths,
-                param_children: &mut param_children,
+                resolved_refs: &mut self.lookup_cache.resolved_refs,
+                level_paths: &mut self.lookup_cache.level_paths,
+                param_children: &mut self.lookup_cache.param_children,
             };
             reader.material(want_short, &temp_mat)
         } else {
@@ -1218,6 +1561,26 @@ impl MaterialLibrary {
         space: &mut ObjectSpace,
         scene: &Scene,
         mat_path: &str,
+    ) -> SkinnedMaterialResolved {
+        self.resolve_skinned_material_with_mip_cap(
+            defs,
+            space,
+            scene,
+            mat_path,
+            self.max_decode_mip_dim,
+        )
+    }
+
+    /// [`Self::resolve_skinned_material`] with an explicit optional `max_mip_dim` cap (e.g. `Some(256)` for
+    /// thumbnail rendering so shared `Master_Gun` textures skip 512²/1024²/2048² BCn CPU decodes and hit the
+    /// bounded decoded-texture LRU cache).
+    pub fn resolve_skinned_material_with_mip_cap(
+        &mut self,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        scene: &Scene,
+        mat_path: &str,
+        max_mip_dim: Option<u32>,
     ) -> SkinnedMaterialResolved {
         let want_short = strip_package_prefix(mat_path);
         let mut temp_mat = SceneMaterial {
@@ -1241,9 +1604,9 @@ impl MaterialLibrary {
                 &mut temp_mat,
                 &mut self.textures,
             );
-            let mut resolved_refs: ResolvedRefCache = DetMap::new();
-            let mut level_paths: LevelPathCache = DetMap::new();
-            let mut param_children: BaseParamChildCache = DetMap::new();
+            if self.lookup_cache.prepare_for_scene(defs, scene) {
+                self.clear_decoded_texture_cache();
+            }
             let mut reader = Reader {
                 defs,
                 space,
@@ -1251,9 +1614,9 @@ impl MaterialLibrary {
                 instance,
                 base,
                 extra: &mut self.textures,
-                resolved_refs: &mut resolved_refs,
-                level_paths: &mut level_paths,
-                param_children: &mut param_children,
+                resolved_refs: &mut self.lookup_cache.resolved_refs,
+                level_paths: &mut self.lookup_cache.level_paths,
+                param_children: &mut self.lookup_cache.param_children,
             };
             reader.material(want_short, &temp_mat)
         } else {
@@ -1346,16 +1709,17 @@ impl MaterialLibrary {
             }
         }
 
-        // Decode primary non-stub normal, `p_Masks`, `p_Pattern`/`p_Camo`, `p_Decal`, and `P_SimpleReflect` textures.
+        // Decode primary non-stub normal, `p_Masks`, `p_Pattern`/`p_Camo`, `p_Decal`, and `P_SimpleReflect` textures
+        // through the bounded decoded-texture LRU cache and optional mip cap.
         let normal_texture = normal
             .iter()
             .filter(|c| !c.stub && !is_stub_texture(&c.path))
-            .find_map(|c| decode_texture(defs, scene, self, &c.path).ok());
+            .find_map(|c| decode_texture_capped(defs, scene, self, &c.path, max_mip_dim).ok());
         let masks_texture = SKINNED_MASKS_PARAMS
             .iter()
             .find_map(|key| named_textures.get(*key))
             .filter(|p| !is_stub_texture(p))
-            .and_then(|p| decode_texture(defs, scene, self, p).ok());
+            .and_then(|p| decode_texture_capped(defs, scene, self, p, max_mip_dim).ok());
         let pattern_path = SKINNED_PATTERN_PARAMS
             .iter()
             .find_map(|key| named_textures.get(*key))
@@ -1367,7 +1731,7 @@ impl MaterialLibrary {
             .unwrap_or([TexAddressMode::Wrap; 2]);
         let pattern_texture = pattern_path
             .as_deref()
-            .and_then(|p| decode_texture(defs, scene, self, p).ok());
+            .and_then(|p| decode_texture_capped(defs, scene, self, p, max_mip_dim).ok());
         let decal_path = SKINNED_DECAL_PARAMS
             .iter()
             .find_map(|key| named_textures.get(*key))
@@ -1379,12 +1743,12 @@ impl MaterialLibrary {
             .unwrap_or([TexAddressMode::Wrap; 2]);
         let decal_texture = decal_path
             .as_deref()
-            .and_then(|p| decode_texture(defs, scene, self, p).ok());
+            .and_then(|p| decode_texture_capped(defs, scene, self, p, max_mip_dim).ok());
         let reflect_texture = SKINNED_REFLECT_PARAMS
             .iter()
             .find_map(|key| named_textures.get(*key))
             .filter(|p| !is_stub_texture(p))
-            .and_then(|p| decode_texture(defs, scene, self, p).ok());
+            .and_then(|p| decode_texture_capped(defs, scene, self, p, max_mip_dim).ok());
 
         // Keep emissive strictly zeroed unless an actual non-stub emissive texture exists (prevents white blowout).
         let emissive_color = if !emissive.is_empty()
@@ -2665,38 +3029,106 @@ impl Reader<'_> {
 }
 
 /// Decodes texture `path` for the renderer: through [`Scene::decode_texture`] when the scene holds it, else through
-/// the holder a cooked list gave ([`MaterialLibrary::textures`]) with the same reader and checks.
+/// the holder a cooked list gave ([`MaterialLibrary::textures`]) with the same reader and checks. Uses
+/// [`MaterialLibrary`]'s bounded decoded-texture LRU cache and optional [`MaterialLibrary::max_decode_mip_dim`] cap.
 pub fn decode_texture(
     defs: &DefStore,
     scene: &Scene,
     library: &MaterialLibrary,
     path: &str,
 ) -> Result<ow_assets::texture::TextureAsset, String> {
-    if scene.textures.contains_key(path) {
-        return scene.decode_texture(defs, path).map_err(|e| e.to_string());
-    }
-    let texture = library
+    decode_texture_capped(defs, scene, library, path, library.max_decode_mip_dim())
+}
+
+/// Decodes texture `path` with an optional maximum mip dimension cap (`max_mip_dim`, e.g. `Some(256)` for small
+/// thumbnails), skipping CPU BC1/BC3 decompression of skipped high-resolution mips via
+/// `ow_assets::texture::read_texture_for_gpu` and caching decoded results inside `library`'s bounded LRU cache.
+pub fn decode_texture_capped(
+    defs: &DefStore,
+    scene: &Scene,
+    library: &MaterialLibrary,
+    path: &str,
+    max_mip_dim: Option<u32>,
+) -> Result<ow_assets::texture::TextureAsset, String> {
+    let cap = max_mip_dim.filter(|&d| d > 0);
+    let holder_for_scope = scene
         .textures
         .get(path)
-        .ok_or_else(|| format!("texture {path} is in neither the scene nor the library"))?;
-    if !scene::TEXTURE_CLASSES.contains(&texture.class.as_str()) {
-        return Err(format!(
-            "{path} is a {}, which ow-assets does not read",
-            texture.class
-        ));
+        .or_else(|| library.textures.get(path))
+        .and_then(|t| t.holder.as_ref())
+        .map(|h| (h.package, h.export));
+    let scope = decode_texture_scope(defs, scene, holder_for_scope);
+    if let Ok(mut cache) = library.decoded_cache.0.lock() {
+        if let Some(hit) = cache.get_scoped(scope, path, cap) {
+            return Ok(hit);
+        }
+        cache.record_miss();
     }
-    let holder = texture
-        .holder
-        .as_ref()
-        .ok_or_else(|| format!("no installed package holds {path}"))?;
-    ow_assets::texture::read_texture(
-        defs.packages().get(holder.package),
-        holder.export,
-        ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
-        &ow_package::props::NoArrayTypes,
-        &scene.assets.tfc_root,
-    )
-    .map_err(|e| e.to_string())
+
+    let decoded = if let Some(max_dim) = cap {
+        let texture = scene
+            .textures
+            .get(path)
+            .or_else(|| library.textures.get(path))
+            .ok_or_else(|| format!("texture {path} is in neither the scene nor the library"))?;
+        if !scene::TEXTURE_CLASSES.contains(&texture.class.as_str()) {
+            return Err(format!(
+                "{path} is a {}, which ow-assets does not read",
+                texture.class
+            ));
+        }
+        let holder = texture
+            .holder
+            .as_ref()
+            .ok_or_else(|| format!("no installed package holds {path}"))?;
+        let gpu_tex = ow_assets::texture::read_texture_for_gpu(
+            defs.packages().get(holder.package),
+            holder.export,
+            ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+            &ow_package::props::NoArrayTypes,
+            &scene.assets.tfc_root,
+        )
+        .map_err(|e| e.to_string())?;
+        match gpu_tex {
+            ow_assets::texture::GpuTexture::Compressed(c) => {
+                cap_compressed_mips(c, max_dim)
+                    .to_rgba()
+                    .map_err(|e| e.to_string())?
+            }
+            ow_assets::texture::GpuTexture::Rgba(a) => cap_texture_asset_mips(a, max_dim),
+            other => cap_texture_asset_mips(other.to_rgba().map_err(|e| e.to_string())?, max_dim),
+        }
+    } else if scene.textures.contains_key(path) {
+        scene.decode_texture(defs, path).map_err(|e| e.to_string())?
+    } else {
+        let texture = library
+            .textures
+            .get(path)
+            .ok_or_else(|| format!("texture {path} is in neither the scene nor the library"))?;
+        if !scene::TEXTURE_CLASSES.contains(&texture.class.as_str()) {
+            return Err(format!(
+                "{path} is a {}, which ow-assets does not read",
+                texture.class
+            ));
+        }
+        let holder = texture
+            .holder
+            .as_ref()
+            .ok_or_else(|| format!("no installed package holds {path}"))?;
+        ow_assets::texture::read_texture(
+            defs.packages().get(holder.package),
+            holder.export,
+            ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
+            &ow_package::props::NoArrayTypes,
+            &scene.assets.tfc_root,
+        )
+        .map_err(|e| e.to_string())?
+    };
+
+    if let Ok(mut cache) = library.decoded_cache.0.lock() {
+        cache.insert_scoped(scope, path.to_string(), cap, decoded.clone());
+    }
+    Ok(decoded)
 }
 
 /// The name of enum property `name` of `o` (the value's name in the enum the property is declared with); `None`
@@ -3594,3 +4026,76 @@ fn sky_inputs(material: &SceneMaterial, info: &MaterialInfo) -> Option<SkyInputs
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod decoded_cache_tests {
+    use super::*;
+    use ow_assets::texture::TextureAsset;
+
+    fn synthetic_mipmapped_asset(name: &str, sizes: &[(u32, u32)]) -> TextureAsset {
+        use ow_package::package::Package;
+        use ow_package::props::NoArrayTypes;
+        use ow_package::testkit::{PackageBuilder, words};
+
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let class = b.add_import("Core", "Class", 0, "Texture2D");
+        let mut payload = words(&[0]);
+        let detail = b.fname("EPixelFormat", 0);
+        let value = b.fname("PF_A8R8G8B8", 0);
+        payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+        payload.extend(b.none());
+        payload.extend(vec![0u8; 16]);
+        payload.extend(words(&[sizes.len() as u32]));
+        for (i, &(w, h)) in sizes.iter().enumerate() {
+            let bytes = w * h * 4;
+            payload.extend(words(&[0, bytes, bytes, 0]));
+            let fill = (i as u8).saturating_add(10);
+            payload.extend(std::iter::repeat_n(fill, bytes as usize));
+            payload.extend(words(&[w, h]));
+        }
+        b.add_export(class, name, payload);
+        let package = Package::from_decoded(Default::default(), "synth".into(), b.build()).unwrap();
+        ow_assets::texture::read_texture(&package, 1, 4, &NoArrayTypes, std::path::Path::new("."))
+            .unwrap()
+    }
+
+    #[test]
+    fn cap_texture_asset_mips_drops_large_mips_and_preserves_smallest_fallback() {
+        let full = synthetic_mipmapped_asset("GunDiffuse", &[(64, 64), (32, 32), (16, 16), (8, 8)]);
+        let capped = cap_texture_asset_mips(full, 16);
+        let dims: Vec<(u32, u32)> = capped.mips.iter().map(|m| (m.width, m.height)).collect();
+        assert_eq!(dims, vec![(16, 16), (8, 8)]);
+
+        // When all mips exceed cap, keep the single smallest mip rather than dropping the texture.
+        let large_only = synthetic_mipmapped_asset("GunLarge", &[(64, 64), (32, 32)]);
+        let fallback = cap_texture_asset_mips(large_only, 16);
+        let fb_dims: Vec<(u32, u32)> = fallback.mips.iter().map(|m| (m.width, m.height)).collect();
+        assert_eq!(fb_dims, vec![(32, 32)]);
+    }
+
+    #[test]
+    fn decoded_texture_cache_enforces_lru_and_slices_full_res_hits() {
+        let mut cache = DecodedTextureCache::new(2);
+        let a = synthetic_mipmapped_asset("TexA", &[(64, 64), (32, 32), (16, 16)]);
+        let b = synthetic_mipmapped_asset("TexB", &[(32, 32), (16, 16)]);
+        let c = synthetic_mipmapped_asset("TexC", &[(16, 16)]);
+
+        cache.insert("Tex.A".into(), None, a);
+        cache.insert("Tex.B".into(), Some(32), b);
+        assert_eq!(cache.len(), 2);
+
+        // Requesting capped Tex.A hits the cached full-res entry and slices to <= 32 without a miss.
+        let sliced = cache.get("Tex.A", Some(32)).expect("sliced hit from full-res");
+        assert_eq!(sliced.mips.first().map(|m| (m.width, m.height)), Some((32, 32)));
+        assert_eq!(cache.hits(), 1);
+
+        // Inserting Tex.C evicts Tex.B (LRU) because Tex.A was just touched.
+        cache.insert("Tex.C".into(), Some(16), c);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.evictions(), 1);
+        assert!(cache.get("Tex.B", Some(32)).is_none());
+        assert!(cache.get("Tex.A", None).is_some());
+        assert!(cache.get("Tex.C", Some(16)).is_some());
+    }
+}

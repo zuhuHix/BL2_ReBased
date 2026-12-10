@@ -20,17 +20,17 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use ow_assets::skeletal_lods::NativeSkeletalMesh;
 use ow_core::{DetMap, ParityMode};
-use ow_core::num::{pow_f64, sqrt_f64, tan_f64, trunc_i32_f64};
+use ow_core::num::{cos_f64, pow_f64, sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::units::Rotator;
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
 use ow_object::heap::ObjectSpace;
-use wgpu::util::DeviceExt;
 
-use crate::anim::gpu::SkinnedMesh;
+use crate::anim::gpu::{SkinnedMesh, SkinnedSharedPipelines};
 use crate::frame::{
     Affine, Mat4, Placement, ToEngine, perspective_reverse_z_infinite, rotator_axes, view_matrix,
 };
@@ -42,6 +42,7 @@ use crate::loadout::{LoadoutSlot, WeaponFamily};
 use crate::material::MaterialLibrary;
 use crate::render::{DEPTH_FORMAT, Lighting};
 use crate::scene::{Scene, SceneAssets};
+use crate::ui::{MENU_3D_STAGE_HEIGHT, MENU_3D_STAGE_WIDTH, Menu3dTilt};
 use crate::viewmodel::{
     WeaponVisualReport, WeaponVisualSlot, assemble_weapon_slot_visual,
     native_weapon_bone_alignment,
@@ -77,17 +78,32 @@ pub const MAX_CARD_OCCLUDERS: usize = 2;
 /// rasterizers emit sRGB RGBA8 bytes (hardware decodes sRGB -> linear on sample in [`InventoryThumbCompositor`]).
 pub const THUMB_TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
+/// Maximum texture mip dimension decoded/uploaded for `256x112` 3D weapon thumbnails (skips 512²/1024²/2048²
+/// BCn decode and VRAM upload for 16x-64x faster cold builds; `UNVERIFIED` host tuning).
+pub const WEAPON_THUMB_MAX_MIP_DIM: u32 = 256;
+/// Maximum texture mip dimension uploaded for large interactive 3D Inspect meshes (`UNVERIFIED` host tuning).
+pub const WEAPON_INSPECT_MAX_MIP_DIM: u32 = 512;
+
 /// Default vertical FOV in degrees for the 3D weapon thumbnail telephoto studio camera (`UNVERIFIED`).
 pub const WEAPON_THUMB_FOV_DEG: f32 = 26.0;
-/// Target fraction of thumbnail half-extents filled by the weapon (0.90 = ~10% total margin; `UNVERIFIED`).
-pub const WEAPON_THUMB_FILL_FRACTION: f64 = 0.90;
-/// Subtle upward nose-tilt applied to weapons in thumbnail profile (degrees; `UNVERIFIED`).
-const WEAPON_THUMB_NOSE_UP_DEG: f64 = 6.0;
-/// Side-3/4 horizontal camera yaw in degrees (base `-90°` looks from `+Y` toward `-Y` so `+X` barrel points right;
-/// `-102°` adds a `12°` 3/4 perspective reveal of barrel/receiver depth; `UNVERIFIED`).
-const WEAPON_THUMB_CAM_YAW_DEG: f64 = -102.0;
-/// Slight downward camera pitch in degrees so top rails, scopes, and receiver bevels read clearly (`UNVERIFIED`).
-const WEAPON_THUMB_CAM_PITCH_DEG: f64 = -8.0;
+/// Target transparent margin in output pixels around the inked 3D weapon silhouette (`tools/render_weapon_previews.py`
+/// `final_margin = 4`; `UNVERIFIED`).
+pub const WEAPON_THUMB_MARGIN_PX: f64 = 4.0;
+/// Geometry margin in output pixels leaving ~4 px transparent border outside the ~1.5 px dilated comic ink outline
+/// and subtle drop shadow (`UNVERIFIED`).
+const WEAPON_THUMB_GEOM_MARGIN_PX: f64 = 5.5;
+/// Target fraction of thumbnail half-extents filled by the weapon along the shorter axis (`UNVERIFIED`).
+pub const WEAPON_THUMB_FILL_FRACTION: f64 =
+    (WEAPON_THUMB_HEIGHT as f64 - 2.0 * WEAPON_THUMB_GEOM_MARGIN_PX) / WEAPON_THUMB_HEIGHT as f64;
+/// Level horizontal weapon profile matching real BL2 & `tools/render_weapon_previews.py` (`UNVERIFIED`).
+const WEAPON_THUMB_NOSE_UP_DEG: f64 = 0.0;
+/// Side-3/4 horizontal camera yaw in degrees: base `+90°` places the camera on `-Y` looking toward `+Y` so the
+/// aligned `+X` barrel/muzzle faces **LEFT** (matching BL2 & `tools/render_weapon_previews.py` `side=-1`), and
+/// `+14°` (`+104°` total) turns the muzzle gently toward the camera for crisp 3/4 depth (`UNVERIFIED`).
+const WEAPON_THUMB_CAM_YAW_DEG: f64 = 104.0;
+/// Slight downward camera pitch in degrees (`7°` matching `tools/render_weapon_previews.py:783`) so top rails,
+/// scopes, and receiver bevels read clearly (`UNVERIFIED`).
+const WEAPON_THUMB_CAM_PITCH_DEG: f64 = -7.0;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Deterministic thumbnail cache key
@@ -104,28 +120,64 @@ fn quantize_rgb(rgb: [f32; 3]) -> [u8; 3] {
     [q(rgb[0]), q(rgb[1]), q(rgb[2])]
 }
 
+fn fnv1a_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
 fn fnv1a_part_overrides(overrides: &[(String, [f32; 4])]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix_bytes = |h: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *h ^= u64::from(b);
-            *h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-    };
     for (name, val) in overrides {
         for b in name.bytes() {
-            mix_bytes(&mut hash, &[b.to_ascii_lowercase()]);
+            fnv1a_bytes(&mut hash, &[b.to_ascii_lowercase()]);
         }
-        mix_bytes(&mut hash, &[0xff]);
+        fnv1a_bytes(&mut hash, &[0xff]);
         for &c in val {
             let bits = if c.is_finite() {
                 if c == 0.0 { 0u32 } else { c.to_bits() }
             } else {
                 0x7fc0_0000
             };
-            mix_bytes(&mut hash, &bits.to_le_bytes());
+            fnv1a_bytes(&mut hash, &bits.to_le_bytes());
         }
     }
+    hash
+}
+
+/// Zero-allocation deterministic visual fingerprint of a [`LoadoutSlot`] used by [`InventoryThumbCache`]'s fast
+/// `item_id -> ThumbKey` table to validate cache hits without cloning `String`s or `Vec<String>`.
+fn weapon_slot_fingerprint(slot: &LoadoutSlot) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let fam_byte = match slot.weapon_type {
+        WeaponFamily::Pistol => 1u8,
+        WeaponFamily::Smg => 2,
+        WeaponFamily::AssaultRifle => 3,
+        WeaponFamily::Shotgun => 4,
+        WeaponFamily::SniperRifle => 5,
+        WeaponFamily::Launcher => 6,
+    };
+    fnv1a_bytes(&mut hash, &[fam_byte]);
+    if let Some(p) = slot.gestalt_def_path.as_deref() {
+        fnv1a_bytes(&mut hash, &[1]);
+        fnv1a_bytes(&mut hash, p.as_bytes());
+    } else {
+        fnv1a_bytes(&mut hash, &[0]);
+    }
+    fnv1a_bytes(&mut hash, &(slot.gestalt_fragments.len() as u64).to_le_bytes());
+    for f in &slot.gestalt_fragments {
+        fnv1a_bytes(&mut hash, &[0xfe]);
+        fnv1a_bytes(&mut hash, f.as_bytes());
+    }
+    if let Some(s) = slot.skin_material_path.as_deref() {
+        fnv1a_bytes(&mut hash, &[1]);
+        fnv1a_bytes(&mut hash, s.as_bytes());
+    } else {
+        fnv1a_bytes(&mut hash, &[0]);
+    }
+    fnv1a_bytes(&mut hash, &fnv1a_part_overrides(&slot.part_vector_overrides).to_le_bytes());
+    fnv1a_bytes(&mut hash, &quantize_rgb(slot.rarity_color));
     hash
 }
 
@@ -226,19 +278,43 @@ fn normalize3_f32(v: [f32; 3]) -> [f32; 3] {
     }
 }
 
-/// Crisp studio lighting preset for 3D weapon inventory thumbnails (`UNVERIFIED` host approximation).
-///
-/// Uses a bright warm key shining from upper-front-left onto the weapon's `+Y` profile face, a cool ECHO sky rim
-/// on top bevels, and a lifted underside fill so dark gunmetal pops clearly against BL2's dark blue-steel cells.
-pub fn studio_weapon_lighting() -> Lighting {
+/// Camera-relative studio lighting preset so the camera-facing side of the weapon always receives a bright warm
+/// key from upper-front-left (matching `tools/render_weapon_previews.py:523`), a cool ECHO sky rim on top bevels,
+/// and a lifted underside fill (`UNVERIFIED` host approximation).
+pub fn studio_weapon_lighting_for_basis(
+    cam_fwd: [f64; 3],
+    cam_right: [f64; 3],
+    cam_up: [f64; 3],
+) -> Lighting {
+    let eye_dir = [-cam_fwd[0], -cam_fwd[1], -cam_fwd[2]];
+    let key = [
+        (-0.45 * cam_right[0] + 0.65 * cam_up[0] + 0.72 * eye_dir[0]) as f32,
+        (-0.45 * cam_right[1] + 0.65 * cam_up[1] + 0.72 * eye_dir[1]) as f32,
+        (-0.45 * cam_right[2] + 0.65 * cam_up[2] + 0.72 * eye_dir[2]) as f32,
+    ];
     Lighting {
-        sun_direction: normalize3_f32([-0.34, 0.72, 0.60]),
-        sun: [1.30, 1.22, 1.10],
+        sun_direction: normalize3_f32(key),
+        sun: [1.34, 1.26, 1.14],
         sky_upper: [0.58, 0.72, 0.90],
         sky_lower: [0.30, 0.33, 0.40],
-        exposure: 1.16,
+        exposure: 1.18,
         ..Lighting::viewer()
     }
+}
+
+/// Crisp studio lighting preset for left-facing 3D weapon inventory thumbnails (`UNVERIFIED` host approximation).
+///
+/// Uses a bright warm key shining from upper-front-left onto the weapon's camera-facing `-Y` profile face, a cool
+/// ECHO sky rim on top bevels, and a lifted underside fill so dark gunmetal pops clearly against BL2's dark
+/// blue-steel cells.
+pub fn studio_weapon_lighting() -> Lighting {
+    let cam_rot = Rotator::new(
+        deg_to_ru(WEAPON_THUMB_CAM_PITCH_DEG),
+        deg_to_ru(WEAPON_THUMB_CAM_YAW_DEG),
+        0,
+    );
+    let [cam_fwd, cam_right, cam_up] = rotator_axes(cam_rot);
+    studio_weapon_lighting_for_basis(cam_fwd, cam_right, cam_up)
 }
 
 /// Evaluates the exact rest-pose skinned position of vertex `v` in model space, matching `anim/gpu.rs` `cs_main`.
@@ -280,35 +356,29 @@ fn bind_skinned_vertex_position(
     }
 }
 
-/// Computes the world-space placement and tight perspective `view_proj` framing `visual` in Borderlands 2's
-/// classic side-3/4 inventory profile (`+X` barrel pointing right, `+Z` scope/top pointing up, slight upward nose
-/// tilt and 3/4 depth angle, tightly fit around every rest-pose vertex with ~10% margin; **UNVERIFIED**).
-pub fn compute_weapon_thumb_framing(
+/// Computes the world-space placement (aligning BL2's `-Y` barrel onto `+X` and centering the rest-pose AABB at
+/// origin), centered vertex cloud, and centered AABB bounds for a [`WeaponVisualSlot`].
+fn compute_centered_weapon_geometry(
     visual: &WeaponVisualSlot,
-    width: u32,
-    height: u32,
-) -> Result<WeaponThumbFraming, String> {
-    if width == 0 || height == 0 {
-        return Err("thumbnail dimensions must be non-zero".into());
-    }
+) -> Result<(Affine, Vec<[f64; 3]>, [f32; 3], [f32; 3]), String> {
     if visual.assembled.mesh.vertices.is_empty() {
         return Err("weapon mesh has no vertices".into());
     }
-
-    // 1. Align BL2 local weapon axes (-Y barrel forward, +X right, +Z up) to (+X barrel right, +Y toward camera,
-    //    +Z up), then apply a gentle nose-up pitch tilt around +Y so the silhouette looks dynamic in rectangular cells.
     let align_axes = native_weapon_bone_alignment();
-    let nose_up = Placement::new(
-        [0.0, 0.0, 0.0],
-        Rotator::new(deg_to_ru(WEAPON_THUMB_NOSE_UP_DEG), 0, 0),
-        1.0,
-        [1.0, 1.0, 1.0],
-    )
-    .affine()
-    .ok_or_else(|| "invalid nose-up placement".to_string())?;
-    let base_rot = align_axes.then(&nose_up);
+    let base_rot = if WEAPON_THUMB_NOSE_UP_DEG.abs() > 1e-6 {
+        let nose_up = Placement::new(
+            [0.0, 0.0, 0.0],
+            Rotator::new(deg_to_ru(WEAPON_THUMB_NOSE_UP_DEG), 0, 0),
+            1.0,
+            [1.0, 1.0, 1.0],
+        )
+        .affine()
+        .ok_or_else(|| "invalid nose-up placement".to_string())?;
+        align_axes.then(&nose_up)
+    } else {
+        align_axes
+    };
 
-    // 2. Transform all rest-pose skinned vertices through `base_rot` and compute tight AABB.
     let mut rotated_pts: Vec<[f64; 3]> = Vec::with_capacity(visual.assembled.mesh.vertices.len());
     let mut aabb_min = [f64::INFINITY; 3];
     let mut aabb_max = [f64::NEG_INFINITY; 3];
@@ -335,7 +405,6 @@ pub fn compute_weapon_thumb_framing(
         return Err("weapon mesh has no finite vertices".into());
     }
 
-    // 3. Center the weapon's AABB midpoint at world origin so lighting & camera stay near origin.
     let center = [
         0.5 * (aabb_min[0] + aabb_max[0]),
         0.5 * (aabb_min[1] + aabb_max[1]),
@@ -364,47 +433,64 @@ pub fn compute_weapon_thumb_framing(
         (aabb_max[1] - center[1]) as f32,
         (aabb_max[2] - center[2]) as f32,
     ];
+    Ok((placement, centered_pts, centered_min, centered_max))
+}
 
-    // 4. Camera basis: side-3/4 view looking from +Y (slightly front-right and elevated) toward origin.
-    let cam_rot = Rotator::new(
-        deg_to_ru(WEAPON_THUMB_CAM_PITCH_DEG),
-        deg_to_ru(WEAPON_THUMB_CAM_YAW_DEG),
-        0,
-    );
+/// Solves a tight perspective `view_proj` + camera-relative [`Lighting`] framing `points` at arbitrary
+/// `(cam_yaw_deg, cam_pitch_deg, zoom)` with per-axis pixel margin `margin_px` and optional `center_offset_ndc`.
+#[allow(clippy::too_many_arguments)]
+fn compute_framing_for_points(
+    placement: Affine,
+    points: &[[f64; 3]],
+    centered_min: [f32; 3],
+    centered_max: [f32; 3],
+    width: u32,
+    height: u32,
+    cam_yaw_deg: f64,
+    cam_pitch_deg: f64,
+    zoom: f64,
+    margin_px: f64,
+    center_offset_ndc: [f64; 2],
+) -> Result<(WeaponThumbFraming, Lighting), String> {
+    if width == 0 || height == 0 {
+        return Err("thumbnail dimensions must be non-zero".into());
+    }
+    if points.is_empty() {
+        return Err("weapon mesh has no finite vertices".into());
+    }
+    let cam_rot = Rotator::new(deg_to_ru(cam_pitch_deg), deg_to_ru(cam_yaw_deg), 0);
     let [cam_fwd, cam_right, cam_up] = rotator_axes(cam_rot);
 
     let aspect = f64::from(width) / f64::from(height);
     let half_fov_rad = f64::from(WEAPON_THUMB_FOV_DEG) * (std::f64::consts::PI / 360.0);
     let tan_y = tan_f64(half_fov_rad);
     let tan_x = tan_y * aspect;
-    let fill = WEAPON_THUMB_FILL_FRACTION;
 
-    // 5. Solve exact perspective distance so EVERY vertex projects inside [-fill, +fill] NDC,
-    //    then perform 2 optical recentering iterations in camera right/up space to balance perspective foreshortening.
+    let fill_x = ((f64::from(width) - 2.0 * margin_px) / f64::from(width)).clamp(0.40, 0.97);
+    let fill_y = ((f64::from(height) - 2.0 * margin_px) / f64::from(height)).clamp(0.40, 0.97);
+
     let mut target = [0.0f64; 3];
     let near = 1.0f32;
 
     for _iter in 0..3 {
         let mut req_dist = 10.0f64;
-        for p in &centered_pts {
+        for p in points {
             let rel = [p[0] - target[0], p[1] - target[1], p[2] - target[2]];
             let vr = dot3(rel, cam_right);
             let vu = dot3(rel, cam_up);
             let vf = dot3(rel, cam_fwd);
-            // View depth z = dist + vf must keep |vr|/(z*tan_x) <= fill, |vu|/(z*tan_y) <= fill, and z >= near * 4.
-            let d_x = vr.abs() / (fill * tan_x) - vf;
-            let d_y = vu.abs() / (fill * tan_y) - vf;
+            let d_x = vr.abs() / (fill_x * tan_x) - vf;
+            let d_y = vu.abs() / (fill_y * tan_y) - vf;
             let d_near = f64::from(near) * 4.0 - vf;
             req_dist = req_dist.max(d_x).max(d_y).max(d_near);
         }
         let dist = req_dist;
 
-        // Measure actual perspective NDC bounds from this eye and shift target so NDC midpoint sits at (0, 0).
         let mut ndc_x_min = f64::INFINITY;
         let mut ndc_x_max = f64::NEG_INFINITY;
         let mut ndc_y_min = f64::INFINITY;
         let mut ndc_y_max = f64::NEG_INFINITY;
-        for p in &centered_pts {
+        for p in points {
             let rel = [p[0] - target[0], p[1] - target[1], p[2] - target[2]];
             let vr = dot3(rel, cam_right);
             let vu = dot3(rel, cam_up);
@@ -425,17 +511,38 @@ pub fn compute_weapon_thumb_framing(
         target[2] += cam_right[2] * shift_r + cam_up[2] * shift_u;
     }
 
-    // Final safety distance pass at settled optical target so nothing clips after recentering.
-    let mut final_dist = 10.0f64;
-    for p in &centered_pts {
+    let mut base_dist = 10.0f64;
+    for p in points {
         let rel = [p[0] - target[0], p[1] - target[1], p[2] - target[2]];
         let vr = dot3(rel, cam_right);
         let vu = dot3(rel, cam_up);
         let vf = dot3(rel, cam_fwd);
-        let d_x = vr.abs() / (fill * tan_x) - vf;
-        let d_y = vu.abs() / (fill * tan_y) - vf;
+        let d_x = vr.abs() / (fill_x * tan_x) - vf;
+        let d_y = vu.abs() / (fill_y * tan_y) - vf;
         let d_near = f64::from(near) * 4.0 - vf;
-        final_dist = final_dist.max(d_x).max(d_y).max(d_near);
+        base_dist = base_dist.max(d_x).max(d_y).max(d_near);
+    }
+
+    let safe_zoom = if zoom.is_finite() { zoom.clamp(0.4, 3.0) } else { 1.0 };
+    let final_dist = (base_dist / safe_zoom).max(f64::from(near) * 4.0);
+
+    // Optional screen-space NDC shift (e.g. Inspect shifting the weapon slightly right of the left ItemCard).
+    let off_x = if center_offset_ndc[0].is_finite() {
+        center_offset_ndc[0].clamp(-0.6, 0.6)
+    } else {
+        0.0
+    };
+    let off_y = if center_offset_ndc[1].is_finite() {
+        center_offset_ndc[1].clamp(-0.6, 0.6)
+    } else {
+        0.0
+    };
+    if off_x.abs() > 1e-6 || off_y.abs() > 1e-6 {
+        let shift_r = -off_x * final_dist * tan_x;
+        let shift_u = -off_y * final_dist * tan_y;
+        target[0] += cam_right[0] * shift_r + cam_up[0] * shift_u;
+        target[1] += cam_right[1] * shift_r + cam_up[1] * shift_u;
+        target[2] += cam_right[2] * shift_r + cam_up[2] * shift_u;
     }
 
     let eye = [
@@ -451,10 +558,9 @@ pub fn compute_weapon_thumb_framing(
         return Err("thumbnail view_proj is not finite".into());
     }
 
-    // Record exact final NDC bounds for verification/tests.
     let mut ndc_min = [f32::INFINITY; 2];
     let mut ndc_max = [f32::NEG_INFINITY; 2];
-    for p in &centered_pts {
+    for p in points {
         let clip = view_proj.apply([p[0] as f32, p[1] as f32, p[2] as f32, 1.0]);
         if clip[3].abs() > 1e-6 {
             let nx = clip[0] / clip[3];
@@ -466,19 +572,51 @@ pub fn compute_weapon_thumb_framing(
         }
     }
 
-    Ok(WeaponThumbFraming {
+    let lighting = studio_weapon_lighting_for_basis(cam_fwd, cam_right, cam_up);
+    Ok((
+        WeaponThumbFraming {
+            placement,
+            view_proj,
+            eye,
+            aabb_min: centered_min,
+            aabb_max: centered_max,
+            ndc_min,
+            ndc_max,
+        },
+        lighting,
+    ))
+}
+
+/// Computes the world-space placement and tight perspective `view_proj` framing `visual` in Borderlands 2's
+/// authentic **left-facing** side-3/4 inventory profile (`-Y` local muzzle pointing **LEFT**, `+Z` scope/top
+/// pointing up, subtle 3/4 turn `yaw ≈ 14°`, `pitch ≈ 7°`, tightly framed with ~4 px transparent margin outside
+/// the dilated comic silhouette ink outline; matching `tools/render_weapon_previews.py:462-463, 784-785`,
+/// **UNVERIFIED**).
+pub fn compute_weapon_thumb_framing(
+    visual: &WeaponVisualSlot,
+    width: u32,
+    height: u32,
+) -> Result<WeaponThumbFraming, String> {
+    let (placement, centered_pts, centered_min, centered_max) =
+        compute_centered_weapon_geometry(visual)?;
+    let (framing, _lighting) = compute_framing_for_points(
         placement,
-        view_proj,
-        eye,
-        aabb_min: centered_min,
-        aabb_max: centered_max,
-        ndc_min,
-        ndc_max,
-    })
+        &centered_pts,
+        centered_min,
+        centered_max,
+        width,
+        height,
+        WEAPON_THUMB_CAM_YAW_DEG,
+        WEAPON_THUMB_CAM_PITCH_DEG,
+        1.0,
+        WEAPON_THUMB_GEOM_MARGIN_PX,
+        [0.0, 0.0],
+    )?;
+    Ok(framing)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// 2x SSAA Alpha-Weighted Resolve Shader + WeaponThumbRenderer
+// 2x SSAA Alpha-Weighted Resolve + Dilated Comic Silhouette Ink & Drop Shadow Shader + WeaponThumbRenderer
 // ---------------------------------------------------------------------------------------------------------------
 
 const SSAA_RESOLVE_SHADER: &str = r#"
@@ -493,27 +631,669 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    // Alpha-weighted 2x2 downsample from 512x224 -> 256x112 with zero dark-halo edge bleeding.
+    // Alpha-weighted 2x2 downsample from 512x224 -> 256x112 with zero dark-halo edge bleeding,
+    // plus GPU-only dilated dark comic silhouette ink outline (~1.5 px) and subtle cell drop shadow
+    // matching `tools/render_weapon_previews.py:658-671` and `tools/hud_overlay/inventory.html:24`.
+    let dims = vec2<i32>(textureDimensions(ssaa_tex));
+    let lo = vec2<i32>(0, 0);
+    let hi = max(dims - vec2<i32>(1, 1), lo);
     let base = vec2<i32>(i32(pos.x) * 2, i32(pos.y) * 2);
-    let s0 = textureLoad(ssaa_tex, base + vec2<i32>(0, 0), 0);
-    let s1 = textureLoad(ssaa_tex, base + vec2<i32>(1, 0), 0);
-    let s2 = textureLoad(ssaa_tex, base + vec2<i32>(0, 1), 0);
-    let s3 = textureLoad(ssaa_tex, base + vec2<i32>(1, 1), 0);
+
+    let s0 = textureLoad(ssaa_tex, clamp(base + vec2<i32>(0, 0), lo, hi), 0);
+    let s1 = textureLoad(ssaa_tex, clamp(base + vec2<i32>(1, 0), lo, hi), 0);
+    let s2 = textureLoad(ssaa_tex, clamp(base + vec2<i32>(0, 1), lo, hi), 0);
+    let s3 = textureLoad(ssaa_tex, clamp(base + vec2<i32>(1, 1), lo, hi), 0);
     let a_sum = s0.a + s1.a + s2.a + s3.a;
-    if (a_sum <= 0.0001) {
+    let weapon_a = a_sum * 0.25;
+    var weapon_rgb = vec3<f32>(0.0, 0.0, 0.0);
+    if (a_sum > 0.0001) {
+        weapon_rgb = (s0.rgb * s0.a + s1.rgb * s1.a + s2.rgb * s2.a + s3.rgb * s3.a) / a_sum;
+    }
+    if (weapon_a >= 0.999) {
+        return vec4<f32>(weapon_rgb, 1.0);
+    }
+
+    // Dilated circular comic ink silhouette around the weapon alpha boundary (~1.5 output px = 3 SSAA texels).
+    var ink_a = 0.0;
+    for (var dy = -3; dy <= 4; dy = dy + 1) {
+        let fy = f32(dy) - 0.5;
+        for (var dx = -3; dx <= 4; dx = dx + 1) {
+            let fx = f32(dx) - 0.5;
+            let r2 = fx * fx + fy * fy;
+            if (r2 <= 11.25) {
+                let sa = textureLoad(ssaa_tex, clamp(base + vec2<i32>(dx, dy), lo, hi), 0).a;
+                if (sa > 0.001) {
+                    let r = sqrt(r2);
+                    let w = 1.0 - smoothstep(1.9, 3.35, r);
+                    ink_a = max(ink_a, sa * w);
+                }
+            }
+        }
+    }
+
+    // Subtle dark drop shadow cast (+1.0 px right, +1.5 px down) behind the inked silhouette.
+    let sh_center = base + vec2<i32>(-2, -3);
+    let sh0 = textureLoad(ssaa_tex, clamp(sh_center, lo, hi), 0).a;
+    let sh1 = textureLoad(ssaa_tex, clamp(sh_center + vec2<i32>(-2, 0), lo, hi), 0).a;
+    let sh2 = textureLoad(ssaa_tex, clamp(sh_center + vec2<i32>(2, 0), lo, hi), 0).a;
+    let sh3 = textureLoad(ssaa_tex, clamp(sh_center + vec2<i32>(0, -2), lo, hi), 0).a;
+    let sh4 = textureLoad(ssaa_tex, clamp(sh_center + vec2<i32>(0, 2), lo, hi), 0).a;
+    let shadow_a = (sh0 * 0.36 + (sh1 + sh2 + sh3 + sh4) * 0.16) * 0.52;
+
+    // Linear RGB equivalents of comic ink sRGB (10, 10, 16) and drop shadow #07111a.
+    let ink_col = vec3<f32>(0.003, 0.003, 0.006);
+    let shadow_col = vec3<f32>(0.002, 0.006, 0.011);
+
+    // Porter-Duff composite: weapon over ink over drop shadow.
+    let sh_pm = shadow_col * shadow_a;
+    let ink_pm = ink_col * ink_a + sh_pm * (1.0 - ink_a);
+    let ink_out_a = ink_a + shadow_a * (1.0 - ink_a);
+    let out_pm = weapon_rgb * weapon_a + ink_pm * (1.0 - weapon_a);
+    let out_a = weapon_a + ink_out_a * (1.0 - weapon_a);
+    if (out_a <= 0.0005) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
-    let rgb = (s0.rgb * s0.a + s1.rgb * s1.a + s2.rgb * s2.a + s3.rgb * s3.a) / a_sum;
-    return vec4<f32>(rgb, a_sum * 0.25);
+    return vec4<f32>(out_pm / out_a, clamp(out_a, 0.0, 1.0));
 }
 "#;
 
+/// Interactive camera parameters for [`InspectWeaponPass`] / `render_inspect_weapon` (`UNVERIFIED` host choice).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InspectViewParams {
+    /// Horizontal orbit offset in degrees relative to the default left-facing 3/4 view (`0.0` = default BL2 view).
+    pub yaw_deg: f32,
+    /// Vertical elevation offset in degrees (`0.0` = default `-7°` slight top-down angle; clamped to `-75..=75`).
+    pub pitch_deg: f32,
+    /// Zoom multiplier (`1.0` = crisp full-frame fit; clamped to `0.5..=2.5`).
+    pub zoom: f32,
+    /// Optional screen-space NDC center offset (`[0.0, 0.0]` centered; e.g. `[0.12, 0.0]` clears left ItemCard).
+    pub center_offset_ndc: [f32; 2],
+}
+
+impl Default for InspectViewParams {
+    fn default() -> Self {
+        Self {
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            zoom: 1.0,
+            center_offset_ndc: [0.0, 0.0],
+        }
+    }
+}
+
+impl InspectViewParams {
+    pub fn new(yaw_deg: f32, pitch_deg: f32, zoom: f32) -> Self {
+        Self {
+            yaw_deg,
+            pitch_deg,
+            zoom,
+            center_offset_ndc: [0.0, 0.0],
+        }
+    }
+
+    pub fn with_center_offset_ndc(mut self, offset: [f32; 2]) -> Self {
+        self.center_offset_ndc = offset;
+        self
+    }
+}
+
+const INSPECT_COMPOSITE_SHADER: &str = r#"
+struct InspectUniform {
+    // xy = viewport width/height, zw = 1/width, 1/height
+    viewport: vec4<f32>,
+};
+
+@group(0) @binding(0) var weapon_tex: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> params: InspectUniform;
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((idx << 1u) & 2u);
+    let y = f32(idx & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+fn srgb_to_linear_rgb(c: vec3<f32>) -> vec3<f32> {
+    return pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+}
+
+fn linear_channel_to_srgb(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+// Dark BL2 Inspect radial-gradient + technical 6px grid + faint concentric rings + abstract Vault chevron stand-in
+// (`tools/hud_overlay/inventory.html:47-54`, UNVERIFIED host backdrop approximation).
+fn inspect_backdrop_linear(px: vec2<f32>) -> vec3<f32> {
+    let uv = px * params.viewport.zw;
+    // Radial slate-charcoal gradient: #50515a at (50%, 5%) -> #35363b at 50% -> #0b0c12 at edges.
+    let g_delta = vec2<f32>((uv.x - 0.50) / 0.85, (uv.y - 0.05) / 1.10);
+    let g_r = clamp(length(g_delta), 0.0, 1.0);
+    let top_col = vec3<f32>(0.314, 0.318, 0.353);
+    let mid_col = vec3<f32>(0.208, 0.212, 0.231);
+    let bot_col = vec3<f32>(0.043, 0.047, 0.071);
+    var bg_srgb = mix(top_col, mid_col, smoothstep(0.0, 0.52, g_r));
+    bg_srgb = mix(bg_srgb, bot_col, smoothstep(0.45, 1.0, g_r));
+
+    // Faint 6x6 px ECHO technical grid.
+    let gx = px.x - floor(px.x / 6.0) * 6.0;
+    let gy = px.y - floor(px.y / 6.0) * 6.0;
+    let grid = select(0.0, 0.018, gx < 1.0 || gy < 1.0);
+
+    // Three faint concentric rings + soft radial ripple around (52.7%, 48%).
+    let aspect = params.viewport.x * params.viewport.w;
+    let center = vec2<f32>(0.527, 0.48);
+    let d_emblem = vec2<f32>((uv.x - center.x) * aspect, uv.y - center.y);
+    let r_emblem = length(d_emblem);
+    let ring1 = exp(-pow((r_emblem - 0.42) * 140.0, 2.0)) * 0.050;
+    let ring2 = exp(-pow((r_emblem - 0.30) * 150.0, 2.0)) * 0.042;
+    let ring3 = exp(-pow((r_emblem - 0.165) * 160.0, 2.0)) * 0.036;
+    let wave = (0.5 + 0.5 * cos(r_emblem * 48.0)) * 0.014 * (1.0 - smoothstep(0.2, 0.85, r_emblem));
+
+    // Faint abstract geometric Vault-style arch & V chevron inside the inner ring (own-drawn stand-in).
+    var emblem = 0.0;
+    if (r_emblem < 0.168) {
+        let ax = abs(d_emblem.x);
+        // Slanted chevron legs meeting near top of inner ring: y ≈ -0.14 + ax * 1.85.
+        let leg_dist = abs(d_emblem.y - (-0.135 + ax * 1.80));
+        let leg_line = (1.0 - smoothstep(0.008, 0.016, leg_dist))
+            * step(-0.14, d_emblem.y)
+            * step(d_emblem.y, 0.125);
+        // Short lower crossbar notch.
+        let bar_dist = abs(d_emblem.y - 0.045);
+        let bar_line = (1.0 - smoothstep(0.006, 0.013, bar_dist)) * step(ax, 0.068);
+        emblem = max(leg_line, bar_line * 0.75) * 0.040;
+    }
+
+    let add = grid + ring1 + ring2 + ring3 + wave + emblem;
+    return srgb_to_linear_rgb(bg_srgb + vec3<f32>(add * 0.92, add * 0.96, add * 1.05));
+}
+
+fn shade_inspect_linear(px: vec2<f32>) -> vec3<f32> {
+    let dims = vec2<i32>(textureDimensions(weapon_tex));
+    let lo = vec2<i32>(0, 0);
+    let hi = max(dims - vec2<i32>(1, 1), lo);
+    let p = clamp(vec2<i32>(i32(px.x), i32(px.y)), lo, hi);
+
+    let bg = inspect_backdrop_linear(px);
+    let center = textureLoad(weapon_tex, p, 0);
+    let weapon_a = center.a;
+    if (weapon_a >= 0.999) {
+        return center.rgb;
+    }
+
+    // Crisp ~2 px dilated comic silhouette ink outline around the inspected weapon.
+    var ink_a = 0.0;
+    for (var dy = -2; dy <= 2; dy = dy + 1) {
+        for (var dx = -2; dx <= 2; dx = dx + 1) {
+            let r2 = f32(dx * dx + dy * dy);
+            if (r2 <= 5.25) {
+                let sa = textureLoad(weapon_tex, clamp(p + vec2<i32>(dx, dy), lo, hi), 0).a;
+                if (sa > 0.001) {
+                    let w = 1.0 - smoothstep(1.35, 2.30, sqrt(r2));
+                    ink_a = max(ink_a, sa * w);
+                }
+            }
+        }
+    }
+
+    // Soft studio drop shadow cast below-right behind the inspected weapon.
+    let sc = p + vec2<i32>(-5, -8);
+    let sh0 = textureLoad(weapon_tex, clamp(sc, lo, hi), 0).a;
+    let sh1 = textureLoad(weapon_tex, clamp(sc + vec2<i32>(-4, 0), lo, hi), 0).a;
+    let sh2 = textureLoad(weapon_tex, clamp(sc + vec2<i32>(4, 0), lo, hi), 0).a;
+    let sh3 = textureLoad(weapon_tex, clamp(sc + vec2<i32>(0, -4), lo, hi), 0).a;
+    let sh4 = textureLoad(weapon_tex, clamp(sc + vec2<i32>(0, 4), lo, hi), 0).a;
+    let shadow_a = (sh0 * 0.36 + (sh1 + sh2 + sh3 + sh4) * 0.16) * 0.42;
+
+    let ink_col = vec3<f32>(0.003, 0.003, 0.006);
+    var col = mix(bg, bg * 0.25, shadow_a);
+    col = mix(col, ink_col, ink_a);
+    col = mix(col, center.rgb, weapon_a);
+    return col;
+}
+
+@fragment
+fn fs_linear_target(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(shade_inspect_linear(pos.xy), 1.0);
+}
+
+@fragment
+fn fs_srgb_target(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let lin = shade_inspect_linear(pos.xy);
+    return vec4<f32>(
+        linear_channel_to_srgb(lin.r),
+        linear_channel_to_srgb(lin.g),
+        linear_channel_to_srgb(lin.b),
+        1.0,
+    );
+}
+"#;
+
+struct CachedInspectMesh {
+    item_id: u64,
+    key: ThumbKey,
+    skinned: SkinnedMesh,
+    bind_palette: Vec<Mat4>,
+    placement: Affine,
+    centered_pts: Vec<[f64; 3]>,
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+    skinned_once: bool,
+}
+
+/// Interactive full-screen / offscreen 3D weapon Inspect renderer (`UNVERIFIED` host approximation).
+///
+/// Reuses [`WeaponThumbRenderer`]'s shared [`SkinnedSharedPipelines`] and caches the inspected weapon's
+/// [`SkinnedMesh`] + rest-pose skinned output by `(item_id, ThumbKey)` so orbiting/zooming at 60-160 FPS costs
+/// `< 0.2 ms/frame` with zero mesh or shader rebuilds.
+pub struct InspectWeaponPass {
+    shared_skinned: Arc<SkinnedSharedPipelines>,
+    target_format: wgpu::TextureFormat,
+    composite_pipeline: wgpu::RenderPipeline,
+    composite_layout: wgpu::BindGroupLayout,
+    uniform_buffer: wgpu::Buffer,
+    weapon_size: (u32, u32),
+    weapon_color: Option<wgpu::Texture>,
+    weapon_color_view: Option<wgpu::TextureView>,
+    weapon_depth: Option<wgpu::Texture>,
+    weapon_depth_view: Option<wgpu::TextureView>,
+    composite_bind_group: Option<wgpu::BindGroup>,
+    cached_mesh: Option<CachedInspectMesh>,
+}
+
+impl InspectWeaponPass {
+    /// Compiles the lightweight Inspect backdrop + comic-ink composite pipeline targeting `target_format`, sharing
+    /// `shared_skinned` for zero redundant `SkinnedMesh` PSO compilation.
+    pub fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        shared_skinned: Arc<SkinnedSharedPipelines>,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ow-host inspect weapon composite shader"),
+            source: wgpu::ShaderSource::Wgsl(INSPECT_COMPOSITE_SHADER.into()),
+        });
+        let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ow-host inspect weapon composite layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ow-host inspect weapon composite pipeline layout"),
+            bind_group_layouts: &[Some(&composite_layout)],
+            immediate_size: 0,
+        });
+        let fragment_entry = if target_format.is_srgb() {
+            "fs_linear_target"
+        } else {
+            "fs_srgb_target"
+        };
+        let composite_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ow-host inspect weapon composite pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some(fragment_entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ow-host inspect weapon uniform"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            shared_skinned,
+            target_format,
+            composite_pipeline,
+            composite_layout,
+            uniform_buffer,
+            weapon_size: (0, 0),
+            weapon_color: None,
+            weapon_color_view: None,
+            weapon_depth: None,
+            weapon_depth_view: None,
+            composite_bind_group: None,
+            cached_mesh: None,
+        }
+    }
+
+    pub fn target_format(&self) -> wgpu::TextureFormat {
+        self.target_format
+    }
+
+    pub fn cached_item_id(&self) -> Option<u64> {
+        self.cached_mesh.as_ref().map(|m| m.item_id)
+    }
+
+    pub fn clear_cached_weapon(&mut self) {
+        self.cached_mesh = None;
+    }
+
+    /// Uploads and caches `visual` under `(item_id, key)`. Subsequent calls for the same `(item_id, key)` are an
+    /// `O(1)` no-op so interactive orbiting/zooming rebuilds nothing.
+    pub fn set_weapon_from_visual(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        item_id: u64,
+        key: ThumbKey,
+        visual: &WeaponVisualSlot,
+    ) -> Result<bool, String> {
+        if let Some(existing) = self.cached_mesh.as_ref()
+            && existing.item_id == item_id
+            && existing.key == key
+        {
+            return Ok(false);
+        }
+        let (placement, centered_pts, aabb_min, aabb_max) =
+            compute_centered_weapon_geometry(visual)?;
+        let skinned = SkinnedMesh::new_with_shared_pipelines_and_mip_cap(
+            device,
+            queue,
+            Arc::clone(&self.shared_skinned),
+            &visual.assembled.mesh,
+            Some(&visual.assembled.normals),
+            &visual.materials,
+            Some(WEAPON_INSPECT_MAX_MIP_DIM),
+        )?;
+        self.cached_mesh = Some(CachedInspectMesh {
+            item_id,
+            key,
+            skinned,
+            bind_palette: visual.bind_palette.clone(),
+            placement,
+            centered_pts,
+            aabb_min,
+            aabb_max,
+            skinned_once: false,
+        });
+        Ok(true)
+    }
+
+    fn ensure_offscreen_targets(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        if self.weapon_size == size && self.composite_bind_group.is_some() {
+            return;
+        }
+        let color = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ow-host inspect weapon color"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: THUMB_TEXTURE_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ow-host inspect weapon depth"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ow-host inspect weapon composite bind group"),
+            layout: &self.composite_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.uniform_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.weapon_size = size;
+        self.weapon_color = Some(color);
+        self.weapon_color_view = Some(color_view);
+        self.weapon_depth = Some(depth);
+        self.weapon_depth_view = Some(depth_view);
+        self.composite_bind_group = Some(bg);
+    }
+
+    /// Renders the currently cached weapon into `target` over the dark BL2 Inspect backdrop with dilated comic
+    /// silhouette ink at interactive `(yaw_deg, pitch_deg, zoom)`. Runs compute skinning once per cached weapon,
+    /// then updates only camera uniforms on subsequent orbit/zoom frames (`< 0.2 ms/frame`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_into_target(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        viewport_size: (u32, u32),
+        params: InspectViewParams,
+    ) -> Result<WeaponThumbFraming, String> {
+        if viewport_size.0 == 0 || viewport_size.1 == 0 {
+            return Err("inspect viewport size must be non-zero".into());
+        }
+        self.ensure_offscreen_targets(device, viewport_size);
+
+        let mesh = self
+            .cached_mesh
+            .as_mut()
+            .ok_or_else(|| "no weapon loaded into InspectWeaponPass".to_string())?;
+
+        let yaw_deg = WEAPON_THUMB_CAM_YAW_DEG
+            + if params.yaw_deg.is_finite() {
+                f64::from(params.yaw_deg)
+            } else {
+                0.0
+            };
+        let pitch_deg = (WEAPON_THUMB_CAM_PITCH_DEG
+            + if params.pitch_deg.is_finite() {
+                f64::from(params.pitch_deg)
+            } else {
+                0.0
+            })
+        .clamp(-78.0, 78.0);
+        let zoom = if params.zoom.is_finite() {
+            f64::from(params.zoom).clamp(0.5, 2.5)
+        } else {
+            1.0
+        };
+        let margin_px = (f64::from(viewport_size.0.min(viewport_size.1)) * 0.14).max(24.0);
+        let (framing, lighting) = compute_framing_for_points(
+            mesh.placement,
+            &mesh.centered_pts,
+            mesh.aabb_min,
+            mesh.aabb_max,
+            viewport_size.0,
+            viewport_size.1,
+            yaw_deg,
+            pitch_deg,
+            zoom,
+            margin_px,
+            [
+                f64::from(params.center_offset_ndc[0]),
+                f64::from(params.center_offset_ndc[1]),
+            ],
+        )?;
+
+        if !mesh.skinned_once {
+            mesh.skinned.skin(
+                queue,
+                encoder,
+                &mesh.bind_palette,
+                &framing.placement.to_engine(),
+            )?;
+            mesh.skinned_once = true;
+        }
+        mesh.skinned.set_view(queue, &framing.view_proj, &lighting);
+
+        let vp_w = viewport_size.0 as f32;
+        let vp_h = viewport_size.1 as f32;
+        let mut uniform_bytes = [0u8; 16];
+        for (i, v) in [vp_w, vp_h, 1.0 / vp_w, 1.0 / vp_h].iter().enumerate() {
+            uniform_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        queue.write_buffer(&self.uniform_buffer, 0, &uniform_bytes);
+
+        let weapon_color_view = self
+            .weapon_color_view
+            .as_ref()
+            .expect("inspect offscreen color view allocated");
+        let weapon_depth_view = self
+            .weapon_depth_view
+            .as_ref()
+            .expect("inspect offscreen depth view allocated");
+        let composite_bg = self
+            .composite_bind_group
+            .as_ref()
+            .expect("inspect composite bind group allocated");
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ow-host inspect weapon 3d pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: weapon_color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: weapon_depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            mesh.skinned.draw_in(&mut pass);
+        }
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ow-host inspect backdrop and ink pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.composite_pipeline);
+            pass.set_bind_group(0, composite_bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        Ok(framing)
+    }
+
+    /// Renders the currently cached weapon into a fresh offscreen `target_format` texture (ready for PNG export or
+    /// UI compositing).
+    pub fn render_to_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: (u32, u32),
+        params: InspectViewParams,
+    ) -> Result<(wgpu::Texture, WeaponThumbFraming), String> {
+        if size.0 == 0 || size.1 == 0 {
+            return Err("inspect output texture size must be non-zero".into());
+        }
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ow-host inspect weapon output"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ow-host inspect weapon offscreen encode"),
+        });
+        let framing = self.encode_into_target(device, queue, &mut encoder, &out_view, size, params)?;
+        queue.submit([encoder.finish()]);
+        Ok((out_tex, framing))
+    }
+}
+
 /// Offscreen 3D BL2 Gestalt weapon thumbnail renderer (`512x224` 2x SSAA -> `256x112` `Rgba8UnormSrgb`).
 ///
-/// Reuses `crate::viewmodel::assemble_weapon_slot_visual` and `crate::anim::gpu::SkinnedMesh` (`Master_Gun`
-/// multi-region paint shading, tangent-space normal maps, comic ink contours) with a shared reusable scratch color
-/// + reverse-Z depth target and a cached base-Gestalt `NativeSkeletalMesh` map so rendering multiple weapons of the
-/// same family decodes each base `.upk` skeletal mesh only once.
+/// Reuses `crate::viewmodel::assemble_weapon_slot_visual` and a single shared [`SkinnedSharedPipelines`] bundle
+/// (`Master_Gun` multi-region paint shading, tangent-space normal maps, comic ink contours), a shared reusable
+/// scratch color + reverse-Z depth target, GPU-only dilated comic silhouette ink + subtle drop shadow resolve,
+/// `256px` mip-capped texture upload, and a cached base-Gestalt `NativeSkeletalMesh` map.
 pub struct WeaponThumbRenderer {
     _ssaa_color: wgpu::Texture,
     ssaa_color_view: wgpu::TextureView,
@@ -521,13 +1301,15 @@ pub struct WeaponThumbRenderer {
     ssaa_depth_view: wgpu::TextureView,
     resolve_pipeline: wgpu::RenderPipeline,
     resolve_bind_group: wgpu::BindGroup,
+    shared_pipelines: Arc<SkinnedSharedPipelines>,
+    inspect_pass: Option<InspectWeaponPass>,
     lighting: Lighting,
     base_cache: DetMap<String, NativeSkeletalMesh>,
 }
 
 impl WeaponThumbRenderer {
     /// Creates the offscreen 3D weapon thumbnail renderer (call lazily when the inventory opens for zero overhead
-    /// while closed).
+    /// while closed). Compiles the shared [`SkinnedSharedPipelines`] ONCE for all weapon thumbnails and Inspect.
     pub fn new(device: &wgpu::Device) -> Self {
         let ssaa_color = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("ow-host weapon thumb ssaa color"),
@@ -621,6 +1403,8 @@ impl WeaponThumbRenderer {
             cache: None,
         });
 
+        let shared_pipelines = Arc::new(SkinnedSharedPipelines::new(device, THUMB_TEXTURE_FORMAT));
+
         Self {
             _ssaa_color: ssaa_color,
             ssaa_color_view,
@@ -628,9 +1412,16 @@ impl WeaponThumbRenderer {
             ssaa_depth_view,
             resolve_pipeline,
             resolve_bind_group,
+            shared_pipelines,
+            inspect_pass: None,
             lighting: studio_weapon_lighting(),
             base_cache: DetMap::new(),
         }
+    }
+
+    /// Returns the shared [`SkinnedSharedPipelines`] bundle compiled once for `THUMB_TEXTURE_FORMAT`.
+    pub fn shared_pipelines(&self) -> Arc<SkinnedSharedPipelines> {
+        Arc::clone(&self.shared_pipelines)
     }
 
     /// Overrides the studio lighting used for subsequent weapon thumbnail renders.
@@ -639,14 +1430,18 @@ impl WeaponThumbRenderer {
         self
     }
 
-    /// Clears cached base Gestalt `NativeSkeletalMesh`es to free CPU memory when inventory closes.
+    /// Clears cached base Gestalt `NativeSkeletalMesh`es and any cached Inspect mesh to free memory when
+    /// inventory closes.
     pub fn clear_base_mesh_cache(&mut self) {
         self.base_cache.clear();
+        if let Some(inspect) = self.inspect_pass.as_mut() {
+            inspect.clear_cached_weapon();
+        }
     }
 
-    /// Renders an already-assembled [`WeaponVisualSlot`] into a fresh transparent `256x112` `Rgba8UnormSrgb`
-    /// `wgpu::Texture` (2x SSAA with alpha-weighted resolve, reverse-Z depth, full `Master_Gun` + normal maps +
-    /// comic ink contours).
+    /// Renders an already-assembled [`WeaponVisualSlot`] into a fresh transparent left-facing `256x112`
+    /// `Rgba8UnormSrgb` `wgpu::Texture` (2x SSAA with GPU comic silhouette ink + subtle drop shadow, reverse-Z
+    /// depth, shared `SkinnedSharedPipelines`, `256px` mip cap, full `Master_Gun` + normal maps).
     pub fn render_weapon_visual(
         &self,
         device: &wgpu::Device,
@@ -654,13 +1449,14 @@ impl WeaponThumbRenderer {
         visual: &WeaponVisualSlot,
     ) -> Result<wgpu::Texture, String> {
         let framing = compute_weapon_thumb_framing(visual, WEAPON_THUMB_WIDTH, WEAPON_THUMB_HEIGHT)?;
-        let skinned = SkinnedMesh::new_with_specs(
+        let skinned = SkinnedMesh::new_with_shared_pipelines_and_mip_cap(
             device,
             queue,
-            THUMB_TEXTURE_FORMAT,
+            Arc::clone(&self.shared_pipelines),
             &visual.assembled.mesh,
             Some(&visual.assembled.normals),
             &visual.materials,
+            Some(WEAPON_THUMB_MAX_MIP_DIM),
         )?;
 
         let out_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -741,8 +1537,20 @@ impl WeaponThumbRenderer {
         Ok(out_tex)
     }
 
-    /// Assembles a rolled [`LoadoutSlot`] via [`assemble_weapon_slot_visual`] and renders its transparent `256x112`
-    /// 3D thumbnail texture.
+    /// Alias for [`Self::render_weapon_visual`] allowing callers (e.g. `LoadoutVisuals`) to render an already
+    /// assembled equipped [`WeaponVisualSlot`] directly with zero `.upk` re-decode.
+    pub fn render_from_existing_visual(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        visual: &WeaponVisualSlot,
+    ) -> Result<wgpu::Texture, String> {
+        self.render_weapon_visual(device, queue, visual)
+    }
+
+    /// Assembles a rolled [`LoadoutSlot`] via [`assemble_weapon_slot_visual`] with `256px` mip-capped texture
+    /// decoding + shared `MaterialLibrary` decoded-texture caching, and renders its left-facing `256x112` 3D
+    /// thumbnail texture.
     #[allow(clippy::too_many_arguments)]
     pub fn render_weapon_slot(
         &mut self,
@@ -754,7 +1562,8 @@ impl WeaponThumbRenderer {
         scene: &Scene,
         library: &mut MaterialLibrary,
     ) -> Result<(wgpu::Texture, WeaponVisualReport), String> {
-        let (visual, report) = assemble_weapon_slot_visual(
+        let prev_cap = library.set_max_decode_mip_dim(Some(WEAPON_THUMB_MAX_MIP_DIM));
+        let assembled = assemble_weapon_slot_visual(
             0,
             slot,
             defs,
@@ -762,9 +1571,90 @@ impl WeaponThumbRenderer {
             scene,
             library,
             &mut self.base_cache,
-        )?;
+        );
+        library.set_max_decode_mip_dim(prev_cap);
+        let (visual, report) = assembled?;
         let tex = self.render_weapon_visual(device, queue, &visual)?;
         Ok((tex, report))
+    }
+
+    /// Renders an inspected [`WeaponVisualSlot`] into a fresh offscreen `target_format` texture at interactive
+    /// `(yaw_deg, pitch_deg, zoom)` over the dark BL2 Inspect backdrop with comic silhouette ink, reusing the
+    /// shared [`SkinnedSharedPipelines`] and caching the uploaded `SkinnedMesh` by `(item_id, key)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_inspect_weapon_visual(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+        item_id: u64,
+        key: ThumbKey,
+        visual: &WeaponVisualSlot,
+        size: (u32, u32),
+        params: InspectViewParams,
+    ) -> Result<(wgpu::Texture, WeaponThumbFraming), String> {
+        let shared = Arc::clone(&self.shared_pipelines);
+        let needs_new = self
+            .inspect_pass
+            .as_ref()
+            .is_none_or(|p| p.target_format() != target_format);
+        if needs_new {
+            self.inspect_pass = Some(InspectWeaponPass::new(device, target_format, shared));
+        }
+        let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+        pass.set_weapon_from_visual(device, queue, item_id, key, visual)?;
+        pass.render_to_texture(device, queue, size, params)
+    }
+
+    /// Assembles (only on cache miss for `item_id`) and renders a rolled [`LoadoutSlot`] into an offscreen
+    /// `target_format` Inspect texture at interactive `(yaw_deg, pitch_deg, zoom)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_inspect_weapon_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+        item_id: u64,
+        slot: &LoadoutSlot,
+        size: (u32, u32),
+        params: InspectViewParams,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        scene: &Scene,
+        library: &mut MaterialLibrary,
+    ) -> Result<(wgpu::Texture, WeaponThumbFraming), String> {
+        let key = ThumbKey::for_weapon(item_id, slot);
+        let shared = Arc::clone(&self.shared_pipelines);
+        let needs_new = self
+            .inspect_pass
+            .as_ref()
+            .is_none_or(|p| p.target_format() != target_format);
+        if needs_new {
+            self.inspect_pass = Some(InspectWeaponPass::new(device, target_format, shared));
+        }
+        let already_cached = self
+            .inspect_pass
+            .as_ref()
+            .and_then(|p| p.cached_mesh.as_ref())
+            .is_some_and(|m| m.item_id == item_id && m.key == key);
+        if !already_cached {
+            let prev_cap = library.set_max_decode_mip_dim(Some(WEAPON_INSPECT_MAX_MIP_DIM));
+            let assembled = assemble_weapon_slot_visual(
+                0,
+                slot,
+                defs,
+                space,
+                scene,
+                library,
+                &mut self.base_cache,
+            );
+            library.set_max_decode_mip_dim(prev_cap);
+            let (visual, _report) = assembled?;
+            let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+            pass.set_weapon_from_visual(device, queue, item_id, key, &visual)?;
+        }
+        let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+        pass.render_to_texture(device, queue, size, params)
     }
 }
 
@@ -1033,8 +1923,13 @@ fn shade_icon_sample(
     [rarity[0], rarity[1], rarity[2], alpha]
 }
 
-/// Generic 4x4-supersampled SDF rasterizer producing straight sRGB RGBA8 (`width * height * 4` bytes).
-fn rasterize_icon_4x4<F>(
+/// Generic 2x2-supersampled SDF rasterizer producing straight sRGB RGBA8 (`width * height * 4` bytes).
+///
+/// Uses 4 stratified subpixel samples/pixel (`4x` faster than 4x4 SSAA while staying crisp at inventory cell size).
+/// When `mirror_x` is `true`, evaluates `eval_sdf(vb_w - vx, vy)` so right-pointing polygon coordinates render facing
+/// **LEFT** while preserving natural top-left metallic bevel lighting (`nx`, `ny`).
+#[derive(Clone, Copy)]
+struct IconRasterSpec {
     width: u32,
     height: u32,
     vb_w: f64,
@@ -1043,20 +1938,22 @@ fn rasterize_icon_4x4<F>(
     ink_width: f64,
     rim_width: f64,
     line_half_width: f64,
-    eval_sdf: F,
-) -> Vec<u8>
+    mirror_x: bool,
+}
+
+fn rasterize_icon_2x2<F>(spec: IconRasterSpec, eval_sdf: F) -> Vec<u8>
 where
     F: Fn(f64, f64) -> (f64, f64),
 {
-    let rarity = sanitize_rarity_srgb(rarity_color);
-    let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
-    let inv_w = 1.0 / f64::from(width);
-    let inv_h = 1.0 / f64::from(height);
-    // 4x4 uniform stratified subpixel offsets (16 samples/pixel = razor-sharp anti-aliasing).
-    const OFFSETS: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
+    let rarity = sanitize_rarity_srgb(spec.rarity_color);
+    let mut out = vec![0u8; (spec.width as usize) * (spec.height as usize) * 4];
+    let inv_w = 1.0 / f64::from(spec.width);
+    let inv_h = 1.0 / f64::from(spec.height);
+    // 2x2 uniform stratified subpixel offsets (4 samples/pixel).
+    const OFFSETS: [f64; 2] = [0.25, 0.75];
 
-    for py in 0..height {
-        for px in 0..width {
+    for py in 0..spec.height {
+        for px in 0..spec.width {
             let mut r_acc = 0.0f64;
             let mut g_acc = 0.0f64;
             let mut b_acc = 0.0f64;
@@ -1064,10 +1961,10 @@ where
 
             for &oy in &OFFSETS {
                 let ny = (f64::from(py) + oy) * inv_h;
-                let vy = ny * vb_h;
+                let vy = ny * spec.vb_h;
                 for &ox in &OFFSETS {
                     let nx = (f64::from(px) + ox) * inv_w;
-                    let vx = nx * vb_w;
+                    let vx = if spec.mirror_x { (1.0 - nx) * spec.vb_w } else { nx * spec.vb_w };
                     let (d_fill, d_line) = eval_sdf(vx, vy);
                     let s = shade_icon_sample(
                         d_fill,
@@ -1075,9 +1972,9 @@ where
                         nx,
                         ny,
                         rarity,
-                        ink_width,
-                        rim_width,
-                        line_half_width,
+                        spec.ink_width,
+                        spec.rim_width,
+                        spec.line_half_width,
                     );
                     if s[3] > 0.0 {
                         r_acc += s[0] * s[3];
@@ -1088,20 +1985,20 @@ where
                 }
             }
 
-            let idx = ((py as usize) * (width as usize) + (px as usize)) * 4;
+            let idx = ((py as usize) * (spec.width as usize) + (px as usize)) * 4;
             if a_acc > 1e-5 {
                 let inv_a = 1.0 / a_acc;
                 out[idx] = to_u8_srgb(r_acc * inv_a);
                 out[idx + 1] = to_u8_srgb(g_acc * inv_a);
                 out[idx + 2] = to_u8_srgb(b_acc * inv_a);
-                out[idx + 3] = to_u8_srgb(a_acc / 16.0);
+                out[idx + 3] = to_u8_srgb(a_acc * 0.25);
             }
         }
     }
     out
 }
 
-/// Renders a crisp 4x4-supersampled anti-aliased `160x120` RGBA8 sRGB icon for a Borderlands 2 non-weapon gear item
+/// Renders a crisp 2x2-supersampled anti-aliased `160x120` RGBA8 sRGB icon for a Borderlands 2 non-weapon gear item
 /// (`Shield`, `GrenadeMod`, `ClassMod`, or `Relic`), tinted with `rarity_color` (`UNVERIFIED` placeholder art
 /// matching `tools/hud_overlay/inventory.js` `gearIconShapes`).
 pub fn render_gear_icon_rgba(kind: GearSlotKind, rarity_color: [f32; 3]) -> Vec<u8> {
@@ -1109,15 +2006,18 @@ pub fn render_gear_icon_rgba(kind: GearSlotKind, rarity_color: [f32; 3]) -> Vec<
         GearSlotKind::Shield => {
             let body = shield_outline_polygon();
             let inner = shield_inner_crest();
-            rasterize_icon_4x4(
-                GEAR_ICON_WIDTH,
-                GEAR_ICON_HEIGHT,
-                64.0,
-                48.0,
-                rarity_color,
-                1.45,
-                2.2,
-                0.95,
+            rasterize_icon_2x2(
+                IconRasterSpec {
+                    width: GEAR_ICON_WIDTH,
+                    height: GEAR_ICON_HEIGHT,
+                    vb_w: 64.0,
+                    vb_h: 48.0,
+                    rarity_color,
+                    ink_width: 1.45,
+                    rim_width: 2.2,
+                    line_half_width: 0.95,
+                    mirror_x: false,
+                },
                 |x, y| {
                     let d_fill = sd_polygon(x, y, &body);
                     let d_crest = sd_polyline(x, y, &inner);
@@ -1129,15 +2029,18 @@ pub fn render_gear_icon_rgba(kind: GearSlotKind, rarity_color: [f32; 3]) -> Vec<
         GearSlotKind::GrenadeMod => {
             let spoon = grenade_spoon_curve();
             let arc = grenade_specular_arc();
-            rasterize_icon_4x4(
-                GEAR_ICON_WIDTH,
-                GEAR_ICON_HEIGHT,
-                64.0,
-                48.0,
-                rarity_color,
-                1.45,
-                2.1,
-                1.05,
+            rasterize_icon_2x2(
+                IconRasterSpec {
+                    width: GEAR_ICON_WIDTH,
+                    height: GEAR_ICON_HEIGHT,
+                    vb_w: 64.0,
+                    vb_h: 48.0,
+                    rarity_color,
+                    ink_width: 1.45,
+                    rim_width: 2.1,
+                    line_half_width: 1.05,
+                    mirror_x: false,
+                },
                 |x, y| {
                     let d_body = sd_circle(x, y, 32.0, 29.5, 14.5);
                     let d_cap = sd_rounded_box(x, y, 27.5, 9.5, 36.5, 18.5, 1.8);
@@ -1150,15 +2053,18 @@ pub fn render_gear_icon_rgba(kind: GearSlotKind, rarity_color: [f32; 3]) -> Vec<
                 },
             )
         }
-        GearSlotKind::ClassMod => rasterize_icon_4x4(
-            GEAR_ICON_WIDTH,
-            GEAR_ICON_HEIGHT,
-            64.0,
-            48.0,
-            rarity_color,
-            1.40,
-            2.1,
-            1.10,
+        GearSlotKind::ClassMod => rasterize_icon_2x2(
+            IconRasterSpec {
+                width: GEAR_ICON_WIDTH,
+                height: GEAR_ICON_HEIGHT,
+                vb_w: 64.0,
+                vb_h: 48.0,
+                rarity_color,
+                ink_width: 1.40,
+                rim_width: 2.1,
+                line_half_width: 1.10,
+                mirror_x: false,
+            },
             |x, y| {
                 let d_fill = sd_rounded_box(x, y, 15.0, 10.0, 49.0, 38.0, 4.0);
                 // 3 IC pins on left, 3 on right, and central processor die rectangle.
@@ -1174,15 +2080,18 @@ pub fn render_gear_icon_rgba(kind: GearSlotKind, rarity_color: [f32; 3]) -> Vec<
         ),
         GearSlotKind::Relic => {
             let diamond = [(32.0, 3.0), (52.0, 19.0), (32.0, 45.0), (12.0, 19.0)];
-            rasterize_icon_4x4(
-                GEAR_ICON_WIDTH,
-                GEAR_ICON_HEIGHT,
-                64.0,
-                48.0,
-                rarity_color,
-                1.40,
-                2.0,
-                0.95,
+            rasterize_icon_2x2(
+                IconRasterSpec {
+                    width: GEAR_ICON_WIDTH,
+                    height: GEAR_ICON_HEIGHT,
+                    vb_w: 64.0,
+                    vb_h: 48.0,
+                    rarity_color,
+                    ink_width: 1.40,
+                    rim_width: 2.0,
+                    line_half_width: 0.95,
+                    mirror_x: false,
+                },
                 |x, y| {
                     let d_fill = sd_polygon(x, y, &diamond);
                     let mut d_line = sd_segment(x, y, 12.0, 19.0, 52.0, 19.0);
@@ -1197,33 +2106,30 @@ pub fn render_gear_icon_rgba(kind: GearSlotKind, rarity_color: [f32; 3]) -> Vec<
     }
 }
 
-/// Renders a crisp 4x4-supersampled anti-aliased `256x112` RGBA8 sRGB fallback weapon silhouette pointing right,
-/// tinted with `rarity_color` (`UNVERIFIED` placeholder art derived from `tools/hud_overlay/inventory.js`
-/// `weaponIconShapes`, used when a weapon lacks Gestalt parts).
+/// Renders a crisp 2x2-supersampled anti-aliased `256x112` RGBA8 sRGB fallback weapon silhouette pointing **LEFT**
+/// (matching Borderlands 2's inventory orientation & `tools/render_weapon_previews.py`), tinted with `rarity_color`
+/// (`UNVERIFIED` placeholder art derived from `tools/hud_overlay/inventory.js` `weaponIconShapes`, used when a
+/// weapon lacks Gestalt parts or while its 3D thumbnail streams in on the next amortized frame).
 pub fn render_weapon_fallback_rgba(family: WeaponFamily, rarity_color: [f32; 3]) -> Vec<u8> {
     match family {
         WeaponFamily::Pistol => {
-            // Barrel pointing right: slide on top, angled grip on left-rear, muzzle detail on right.
+            // Mirrored horizontally via `mirror_x = true`: muzzle points LEFT, angled grip on lower-right.
             let body = [
-                (16.0, 10.0),
-                (72.0, 10.0),
-                (72.0, 22.0),
-                (44.0, 22.0),
-                (40.0, 27.0),
-                (37.0, 38.0),
-                (26.0, 38.0),
-                (30.0, 22.0),
-                (16.0, 22.0),
+                (16.0, 10.0), (72.0, 10.0), (72.0, 22.0), (44.0, 22.0), (40.0, 27.0),
+                (37.0, 38.0), (26.0, 38.0), (30.0, 22.0), (16.0, 22.0),
             ];
-            rasterize_icon_4x4(
-                WEAPON_THUMB_WIDTH,
-                WEAPON_THUMB_HEIGHT,
-                96.0,
-                44.0,
-                rarity_color,
-                1.35,
-                2.0,
-                0.95,
+            rasterize_icon_2x2(
+                IconRasterSpec {
+                    width: WEAPON_THUMB_WIDTH,
+                    height: WEAPON_THUMB_HEIGHT,
+                    vb_w: 96.0,
+                    vb_h: 44.0,
+                    rarity_color,
+                    ink_width: 1.35,
+                    rim_width: 2.0,
+                    line_half_width: 0.95,
+                    mirror_x: true,
+                },
                 |x, y| {
                     let d_fill = sd_polygon(x, y, &body);
                     let mut d_line = sd_segment(x, y, 72.0, 13.5, 83.0, 13.5);
@@ -1234,29 +2140,24 @@ pub fn render_weapon_fallback_rgba(family: WeaponFamily, rarity_color: [f32; 3])
             )
         }
         WeaponFamily::Smg => {
-            // Stock on left, compact receiver + angled mag, barrel shroud pointing right.
             let body = [
-                (14.0, 11.0),
-                (66.0, 11.0),
-                (66.0, 22.0),
-                (52.0, 22.0),
-                (49.0, 26.0),
-                (51.0, 38.0),
-                (41.0, 38.0),
-                (38.0, 22.0),
-                (14.0, 22.0),
+                (14.0, 11.0), (66.0, 11.0), (66.0, 22.0), (52.0, 22.0), (49.0, 26.0),
+                (51.0, 38.0), (41.0, 38.0), (38.0, 22.0), (14.0, 22.0),
             ];
             let shroud = [(66.0, 12.0), (76.0, 12.0), (76.0, 20.0), (66.0, 20.0)];
             let muzzle = [(76.0, 13.0), (84.0, 13.0), (84.0, 19.0), (76.0, 19.0)];
-            rasterize_icon_4x4(
-                WEAPON_THUMB_WIDTH,
-                WEAPON_THUMB_HEIGHT,
-                96.0,
-                44.0,
-                rarity_color,
-                1.30,
-                1.9,
-                0.95,
+            rasterize_icon_2x2(
+                IconRasterSpec {
+                    width: WEAPON_THUMB_WIDTH,
+                    height: WEAPON_THUMB_HEIGHT,
+                    vb_w: 96.0,
+                    vb_h: 44.0,
+                    rarity_color,
+                    ink_width: 1.30,
+                    rim_width: 1.9,
+                    line_half_width: 0.95,
+                    mirror_x: true,
+                },
                 |x, y| {
                     let d_fill = sd_polygon(x, y, &body)
                         .min(sd_polygon(x, y, &shroud))
@@ -1269,29 +2170,23 @@ pub fn render_weapon_fallback_rgba(family: WeaponFamily, rarity_color: [f32; 3])
         }
         WeaponFamily::AssaultRifle => {
             let body = [
-                (12.0, 12.0),
-                (68.0, 12.0),
-                (74.0, 16.0),
-                (90.0, 18.0),
-                (90.0, 27.0),
-                (72.0, 27.0),
-                (67.0, 31.0),
-                (60.0, 31.0),
-                (60.0, 40.0),
-                (51.0, 40.0),
-                (48.0, 31.0),
-                (12.0, 31.0),
+                (12.0, 12.0), (68.0, 12.0), (74.0, 16.0), (90.0, 18.0),
+                (90.0, 27.0), (72.0, 27.0), (67.0, 31.0), (60.0, 31.0),
+                (60.0, 40.0), (51.0, 40.0), (48.0, 31.0), (12.0, 31.0),
             ];
             let optic = [(40.0, 6.0), (56.0, 6.0), (56.0, 12.0), (40.0, 12.0)];
-            rasterize_icon_4x4(
-                WEAPON_THUMB_WIDTH,
-                WEAPON_THUMB_HEIGHT,
-                96.0,
-                44.0,
-                rarity_color,
-                1.25,
-                1.8,
-                0.90,
+            rasterize_icon_2x2(
+                IconRasterSpec {
+                    width: WEAPON_THUMB_WIDTH,
+                    height: WEAPON_THUMB_HEIGHT,
+                    vb_w: 96.0,
+                    vb_h: 44.0,
+                    rarity_color,
+                    ink_width: 1.25,
+                    rim_width: 1.8,
+                    line_half_width: 0.90,
+                    mirror_x: true,
+                },
                 |x, y| {
                     let d_fill = sd_polygon(x, y, &body).min(sd_polygon(x, y, &optic));
                     let d_line = sd_segment(x, y, 12.0, 15.5, 60.0, 15.5)
@@ -1303,26 +2198,21 @@ pub fn render_weapon_fallback_rgba(family: WeaponFamily, rarity_color: [f32; 3])
         }
         WeaponFamily::Shotgun => {
             let body = [
-                (6.0, 14.0),
-                (60.0, 14.0),
-                (68.0, 17.0),
-                (86.0, 19.0),
-                (86.0, 27.0),
-                (70.0, 27.0),
-                (62.0, 31.0),
-                (60.0, 31.0),
-                (52.0, 34.0),
-                (6.0, 34.0),
+                (6.0, 14.0), (60.0, 14.0), (68.0, 17.0), (86.0, 19.0), (86.0, 27.0),
+                (70.0, 27.0), (62.0, 31.0), (60.0, 31.0), (52.0, 34.0), (6.0, 34.0),
             ];
-            rasterize_icon_4x4(
-                WEAPON_THUMB_WIDTH,
-                WEAPON_THUMB_HEIGHT,
-                96.0,
-                44.0,
-                rarity_color,
-                1.30,
-                1.9,
-                0.95,
+            rasterize_icon_2x2(
+                IconRasterSpec {
+                    width: WEAPON_THUMB_WIDTH,
+                    height: WEAPON_THUMB_HEIGHT,
+                    vb_w: 96.0,
+                    vb_h: 44.0,
+                    rarity_color,
+                    ink_width: 1.30,
+                    rim_width: 1.9,
+                    line_half_width: 0.95,
+                    mirror_x: true,
+                },
                 |x, y| {
                     let d_fill = sd_polygon(x, y, &body);
                     let d_line = sd_segment(x, y, 6.0, 17.5, 56.0, 17.5)
@@ -1333,29 +2223,23 @@ pub fn render_weapon_fallback_rgba(family: WeaponFamily, rarity_color: [f32; 3])
         }
         WeaponFamily::SniperRifle => {
             let body = [
-                (4.0, 15.0),
-                (64.0, 15.0),
-                (72.0, 17.0),
-                (92.0, 20.0),
-                (92.0, 27.0),
-                (70.0, 27.0),
-                (64.0, 30.0),
-                (52.0, 30.0),
-                (52.0, 36.0),
-                (42.0, 36.0),
-                (40.0, 30.0),
-                (4.0, 30.0),
+                (4.0, 15.0), (64.0, 15.0), (72.0, 17.0), (92.0, 20.0),
+                (92.0, 27.0), (70.0, 27.0), (64.0, 30.0), (52.0, 30.0),
+                (52.0, 36.0), (42.0, 36.0), (40.0, 30.0), (4.0, 30.0),
             ];
             let scope = [(30.0, 6.0), (56.0, 6.0), (56.0, 13.0), (30.0, 13.0)];
-            rasterize_icon_4x4(
-                WEAPON_THUMB_WIDTH,
-                WEAPON_THUMB_HEIGHT,
-                96.0,
-                44.0,
-                rarity_color,
-                1.25,
-                1.8,
-                0.90,
+            rasterize_icon_2x2(
+                IconRasterSpec {
+                    width: WEAPON_THUMB_WIDTH,
+                    height: WEAPON_THUMB_HEIGHT,
+                    vb_w: 96.0,
+                    vb_h: 44.0,
+                    rarity_color,
+                    ink_width: 1.25,
+                    rim_width: 1.8,
+                    line_half_width: 0.90,
+                    mirror_x: true,
+                },
                 |x, y| {
                     let d_fill = sd_polygon(x, y, &body).min(sd_polygon(x, y, &scope));
                     let d_line = sd_segment(x, y, 4.0, 18.5, 60.0, 18.5)
@@ -1368,15 +2252,18 @@ pub fn render_weapon_fallback_rgba(family: WeaponFamily, rarity_color: [f32; 3])
             let tube = [(10.0, 9.0), (60.0, 9.0), (60.0, 25.0), (10.0, 25.0)];
             let muzzle = [(60.0, 12.0), (74.0, 12.0), (74.0, 22.0), (60.0, 22.0)];
             let grip = [(46.0, 25.0), (56.0, 25.0), (58.0, 37.0), (44.0, 37.0)];
-            rasterize_icon_4x4(
-                WEAPON_THUMB_WIDTH,
-                WEAPON_THUMB_HEIGHT,
-                96.0,
-                44.0,
-                rarity_color,
-                1.30,
-                2.0,
-                0.95,
+            rasterize_icon_2x2(
+                IconRasterSpec {
+                    width: WEAPON_THUMB_WIDTH,
+                    height: WEAPON_THUMB_HEIGHT,
+                    vb_w: 96.0,
+                    vb_h: 44.0,
+                    rarity_color,
+                    ink_width: 1.30,
+                    rim_width: 2.0,
+                    line_half_width: 0.95,
+                    mirror_x: true,
+                },
                 |x, y| {
                     let d_fill = sd_polygon(x, y, &tube)
                         .min(sd_polygon(x, y, &muzzle))
@@ -1392,13 +2279,85 @@ pub fn render_weapon_fallback_rgba(family: WeaponFamily, rarity_color: [f32; 3])
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Bounded Lazy LRU Thumbnail Cache (0 GPU overhead when closed, O(log N) cached lookup)
+// Bounded Lazy LRU Thumbnail Cache (0 GPU overhead when closed, O(log N) cached lookup, 0 per-frame allocations)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// One cached thumbnail texture + view stored in [`InventoryThumbCache`].
+/// Shared format-independent compositor item bind-group layout and sampler allowing [`InventoryThumbCache`] to
+/// pre-build and store each thumbnail's `wgpu::BindGroup` ONCE at insert time (zero per-frame `create_bind_group`!).
+pub struct ThumbItemBindings {
+    pub item_layout: wgpu::BindGroupLayout,
+    pub sampler: wgpu::Sampler,
+}
+
+impl ThumbItemBindings {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let item_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ow-host inventory thumb item layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ow-host inventory thumb sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        Self {
+            item_layout,
+            sampler,
+        }
+    }
+
+    pub fn create_bind_group(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ow-host inventory thumb item bind group"),
+            layout: &self.item_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+}
+
+/// One cached thumbnail texture, view, and optional prebuilt compositor `BindGroup` stored in
+/// [`InventoryThumbCache`].
 pub struct CachedThumb {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
+    /// Prebuilt compositor bind group created at insert time when item bindings are attached (zero per-frame
+    /// `device.create_bind_group` churn!).
+    pub bind_group: Option<wgpu::BindGroup>,
     pub width: u32,
     pub height: u32,
     /// `true` for a live 3D BL2 Gestalt render, `false` for a 2D anti-aliased gear or fallback icon.
@@ -1472,12 +2431,17 @@ pub fn upload_rgba_thumb_texture(
     Ok(texture)
 }
 
-/// Bounded LRU cache of rendered inventory thumbnail textures (`BTreeMap` `O(log N)` lookup, zero GPU allocation
-/// when constructed or while the inventory is closed, per-frame render budget throttling).
+/// Bounded LRU cache of rendered inventory thumbnail textures (`BTreeMap` `O(log N)` lookup, fast `u64`
+/// `item_id` lookup avoiding `ThumbKey` clones on cache hits, zero GPU allocation when constructed or while the
+/// inventory is closed, per-frame render budget throttling, and prebuilt compositor `BindGroup` caching).
 pub struct InventoryThumbCache {
     capacity: usize,
     tick: u64,
     entries: BTreeMap<ThumbKey, CachedThumb>,
+    /// Fast `item_id -> (slot_fingerprint, ThumbKey)` table so weapon cache hits never construct
+    /// `ThumbKey::for_weapon` or clone `Vec<String>`.
+    weapon_id_index: BTreeMap<u64, (u64, ThumbKey)>,
+    item_bindings: Option<Arc<ThumbItemBindings>>,
     renders_this_frame: usize,
     max_renders_per_frame: usize,
     hits: u64,
@@ -1498,12 +2462,26 @@ impl InventoryThumbCache {
             capacity: capacity.max(1),
             tick: 0,
             entries: BTreeMap::new(),
+            weapon_id_index: BTreeMap::new(),
+            item_bindings: None,
             renders_this_frame: 0,
             max_renders_per_frame: usize::MAX,
             hits: 0,
             misses: 0,
             evictions: 0,
         }
+    }
+
+    /// Attaches shared compositor item bindings so every newly inserted thumbnail builds and stores its
+    /// `wgpu::BindGroup` ONCE at insert time (zero per-frame `device.create_bind_group` churn).
+    pub fn with_item_bindings(mut self, bindings: Arc<ThumbItemBindings>) -> Self {
+        self.item_bindings = Some(bindings);
+        self
+    }
+
+    /// Attaches or replaces shared compositor item bindings for subsequent inserts.
+    pub fn set_item_bindings(&mut self, bindings: Arc<ThumbItemBindings>) {
+        self.item_bindings = Some(bindings);
     }
 
     /// Resets the per-frame render budget (`max_renders_per_frame` controls how many cache misses may render per
@@ -1548,6 +2526,7 @@ impl InventoryThumbCache {
     /// Releases all cached GPU textures.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.weapon_id_index.clear();
     }
 
     pub fn contains(&self, key: &ThumbKey) -> bool {
@@ -1571,6 +2550,14 @@ impl InventoryThumbCache {
             .map(|(k, _)| k.clone());
         if let Some(evict_key) = oldest {
             self.entries.remove(&evict_key);
+            if let ThumbKey::Weapon3d { item_id, .. } = &evict_key
+                && self
+                    .weapon_id_index
+                    .get(item_id)
+                    .is_some_and(|(_, indexed_key)| indexed_key == &evict_key)
+            {
+                self.weapon_id_index.remove(item_id);
+            }
             self.evictions = self.evictions.saturating_add(1);
         }
     }
@@ -1579,6 +2566,20 @@ impl InventoryThumbCache {
     /// a single compositor pass right after [`Self::get`] / `get_or_render_*`).
     pub fn peek(&self, key: &ThumbKey) -> Option<&CachedThumb> {
         self.entries.get(key)
+    }
+
+    /// Fast zero-allocation immutable lookup of a cached weapon thumbnail by `item_id`.
+    pub fn peek_weapon_by_id(&self, item_id: u64) -> Option<&CachedThumb> {
+        let (_, key) = self.weapon_id_index.get(&item_id)?;
+        self.entries.get(key)
+    }
+
+    /// Fast zero-allocation immutable lookup validating `(item_id, slot)` via `weapon_slot_fingerprint`.
+    pub fn contains_weapon_by_id(&self, item_id: u64, slot: &LoadoutSlot) -> bool {
+        let fp = weapon_slot_fingerprint(slot);
+        self.weapon_id_index
+            .get(&item_id)
+            .is_some_and(|(cached_fp, key)| *cached_fp == fp && self.entries.contains_key(key))
     }
 
     /// Looks up a cached thumbnail in `O(log N)`, updating its LRU timestamp without touching the GPU.
@@ -1592,9 +2593,68 @@ impl InventoryThumbCache {
         None
     }
 
+    /// Fast zero-allocation lookup of a cached weapon thumbnail by `(item_id, slot)`, validating its visual
+    /// fingerprint without constructing `ThumbKey::for_weapon` or cloning `Vec<String>`.
+    pub fn get_weapon_by_id(&mut self, item_id: u64, slot: &LoadoutSlot) -> Option<&CachedThumb> {
+        let fp = weapon_slot_fingerprint(slot);
+        let matches = self
+            .weapon_id_index
+            .get(&item_id)
+            .is_some_and(|(cached_fp, key)| *cached_fp == fp && self.entries.contains_key(key));
+        if !matches {
+            return None;
+        }
+        let now = self.next_tick();
+        let (_, key) = self.weapon_id_index.get(&item_id)?;
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.last_used_tick = now;
+            self.hits = self.hits.saturating_add(1);
+        }
+        let (_, key) = self.weapon_id_index.get(&item_id)?;
+        self.entries.get(key)
+    }
+
     /// Convenience helper returning just the cached `&wgpu::TextureView`.
     pub fn get_view(&mut self, key: &ThumbKey) -> Option<&wgpu::TextureView> {
         self.get(key).map(|entry| &entry.view)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_texture_inner(
+        &mut self,
+        device: Option<&wgpu::Device>,
+        key: ThumbKey,
+        texture: wgpu::Texture,
+        width: u32,
+        height: u32,
+        is_3d: bool,
+        weapon_fp: Option<u64>,
+    ) -> &CachedThumb {
+        self.evict_if_full(&key);
+        let now = self.next_tick();
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = match (device, self.item_bindings.as_ref()) {
+            (Some(dev), Some(bindings)) => Some(bindings.create_bind_group(dev, &view)),
+            _ => None,
+        };
+        if let (ThumbKey::Weapon3d { item_id, .. }, Some(fp)) = (&key, weapon_fp) {
+            self.weapon_id_index.insert(*item_id, (fp, key.clone()));
+        }
+        self.entries.insert(
+            key.clone(),
+            CachedThumb {
+                texture,
+                view,
+                bind_group,
+                width,
+                height,
+                is_3d,
+                last_used_tick: now,
+            },
+        );
+        self.entries
+            .get(&key)
+            .expect("inserted thumbnail entry must exist")
     }
 
     /// Inserts an already-rendered `wgpu::Texture` into the cache, evicting the LRU entry if at capacity.
@@ -1606,23 +2666,31 @@ impl InventoryThumbCache {
         height: u32,
         is_3d: bool,
     ) -> &CachedThumb {
-        self.evict_if_full(&key);
-        let now = self.next_tick();
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.entries.insert(
-            key.clone(),
-            CachedThumb {
-                texture,
-                view,
-                width,
-                height,
-                is_3d,
-                last_used_tick: now,
-            },
-        );
-        self.entries
-            .get(&key)
-            .expect("inserted thumbnail entry must exist")
+        self.insert_texture_inner(None, key, texture, width, height, is_3d, None)
+    }
+
+    /// Inserts an already-rendered `wgpu::Texture` and builds its cached compositor `BindGroup` immediately when
+    /// shared [`ThumbItemBindings`] are attached.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_texture_with_bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        key: ThumbKey,
+        texture: wgpu::Texture,
+        width: u32,
+        height: u32,
+        is_3d: bool,
+        weapon_fingerprint: Option<u64>,
+    ) -> &CachedThumb {
+        self.insert_texture_inner(
+            Some(device),
+            key,
+            texture,
+            width,
+            height,
+            is_3d,
+            weapon_fingerprint,
+        )
     }
 
     /// Uploads an sRGB RGBA8 buffer and inserts it into the cache.
@@ -1638,10 +2706,10 @@ impl InventoryThumbCache {
         is_3d: bool,
     ) -> Result<&CachedThumb, String> {
         let tex = upload_rgba_thumb_texture(device, queue, "ow-host cached icon thumb", width, height, rgba)?;
-        Ok(self.insert_texture(key, tex, width, height, is_3d))
+        Ok(self.insert_texture_inner(Some(device), key, tex, width, height, is_3d, None))
     }
 
-    /// Returns a cached gear icon texture, lazily rasterizing and uploading it once on miss.
+    /// Returns a cached gear icon texture, lazily rasterizing and uploading it once on miss (respects frame budget).
     pub fn get_or_render_gear(
         &mut self,
         device: &wgpu::Device,
@@ -1658,6 +2726,32 @@ impl InventoryThumbCache {
         }
         self.misses = self.misses.saturating_add(1);
         self.renders_this_frame = self.renders_this_frame.saturating_add(1);
+        let rgba = render_gear_icon_rgba(kind, rarity_color);
+        self.insert_rgba(
+            device,
+            queue,
+            key,
+            GEAR_ICON_WIDTH,
+            GEAR_ICON_HEIGHT,
+            &rgba,
+            false,
+        )
+        .ok()
+    }
+
+    /// Returns a cached 2x2-SSAA gear icon immediately without consuming the heavy 3D weapon budget.
+    pub fn get_or_render_gear_instant(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        kind: GearSlotKind,
+        rarity_color: [f32; 3],
+    ) -> Option<&CachedThumb> {
+        let key = ThumbKey::for_gear(kind, rarity_color);
+        if self.entries.contains_key(&key) {
+            return self.get(&key);
+        }
+        self.misses = self.misses.saturating_add(1);
         let rgba = render_gear_icon_rgba(kind, rarity_color);
         self.insert_rgba(
             device,
@@ -1701,8 +2795,36 @@ impl InventoryThumbCache {
         .ok()
     }
 
-    /// Returns a cached 3D Gestalt weapon thumbnail for `(item_id, slot)`, lazily calling `render_3d` on cache
-    /// miss (within the per-frame render budget), or falling back cleanly to a 4x-supersampled silhouette when
+    /// Returns a cached 2x2-SSAA left-facing fallback weapon silhouette immediately without consuming the 3D weapon
+    /// budget (shown instantly on frame 1 while amortized 3D Gestalt renders stream in smoothly at 1 weapon/frame).
+    pub fn get_or_render_weapon_fallback_instant(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        family: WeaponFamily,
+        rarity_color: [f32; 3],
+    ) -> Option<&CachedThumb> {
+        let key = ThumbKey::for_weapon_fallback(family, rarity_color);
+        if self.entries.contains_key(&key) {
+            return self.get(&key);
+        }
+        self.misses = self.misses.saturating_add(1);
+        let rgba = render_weapon_fallback_rgba(family, rarity_color);
+        self.insert_rgba(
+            device,
+            queue,
+            key,
+            WEAPON_THUMB_WIDTH,
+            WEAPON_THUMB_HEIGHT,
+            &rgba,
+            false,
+        )
+        .ok()
+    }
+
+    /// Returns a cached 3D Gestalt weapon thumbnail for `(item_id, slot)`, using the fast `u64` `item_id` lookup
+    /// table on cache hits (zero `ThumbKey` / `Vec<String>` allocations!), lazily calling `render_3d` on cache
+    /// miss (within the per-frame render budget), or falling back cleanly to a 2x2-SSAA left-facing silhouette when
     /// `render_3d` returns `Err` or the weapon lacks Gestalt parts.
     #[allow(clippy::too_many_arguments)]
     pub fn get_or_render_weapon_with<F>(
@@ -1716,8 +2838,19 @@ impl InventoryThumbCache {
     where
         F: FnOnce(&LoadoutSlot) -> Result<wgpu::Texture, String>,
     {
+        let fp = weapon_slot_fingerprint(slot);
+        let indexed_hit = self
+            .weapon_id_index
+            .get(&item_id)
+            .is_some_and(|(cached_fp, key)| *cached_fp == fp && self.entries.contains_key(key));
+        if indexed_hit {
+            return self.get_weapon_by_id(item_id, slot);
+        }
+
+        // Secondary fallback in case an entry was inserted via `insert_texture` without the id index.
         let key = ThumbKey::for_weapon(item_id, slot);
         if self.entries.contains_key(&key) {
+            self.weapon_id_index.insert(item_id, (fp, key.clone()));
             return self.get(&key);
         }
         if !self.can_render_more() {
@@ -1730,32 +2863,42 @@ impl InventoryThumbCache {
             && !slot.gestalt_fragments.is_empty()
             && let Ok(tex) = render_3d(slot)
         {
-            return Some(self.insert_texture(
+            return Some(self.insert_texture_inner(
+                Some(device),
                 key,
                 tex,
                 WEAPON_THUMB_WIDTH,
                 WEAPON_THUMB_HEIGHT,
                 true,
+                Some(fp),
             ));
         }
 
         // Graceful fallback when the weapon has no Gestalt parts (e.g. synthetic or minimal package tests).
         let rgba = render_weapon_fallback_rgba(slot.weapon_type, slot.rarity_color);
-        self.insert_rgba(
+        let tex = upload_rgba_thumb_texture(
             device,
             queue,
-            key,
+            "ow-host cached weapon fallback thumb",
             WEAPON_THUMB_WIDTH,
             WEAPON_THUMB_HEIGHT,
             &rgba,
-            false,
         )
-        .ok()
+        .ok()?;
+        Some(self.insert_texture_inner(
+            Some(device),
+            key,
+            tex,
+            WEAPON_THUMB_WIDTH,
+            WEAPON_THUMB_HEIGHT,
+            false,
+            Some(fp),
+        ))
     }
 
     /// Returns a cached 3D Gestalt weapon thumbnail for `(item_id, slot)`, lazily assembling & rendering it on
-    /// cache miss (within the per-frame render budget), or falling back cleanly to a 4x-supersampled silhouette
-    /// if the weapon lacks Gestalt parts or fails assembly.
+    /// cache miss (within the per-frame render budget), or falling back cleanly to a 2x2-SSAA silhouette if the
+    /// weapon lacks Gestalt parts or fails assembly.
     #[allow(clippy::too_many_arguments)]
     pub fn get_or_render_weapon(
         &mut self,
@@ -1778,7 +2921,7 @@ impl InventoryThumbCache {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Aspect-Ratio `contain` Fitting & Occlusion-Aware GPU Cell Compositor
+// Aspect-Ratio `contain` Fitting, Perspective `Menu3dTilt` Projection & Occlusion-Aware GPU Cell Compositor
 // ---------------------------------------------------------------------------------------------------------------
 
 /// Fits an intrinsic `thumb_size` (`width`, `height`) inside `cell_px` (`[x0, y0, x1, y1]`) preserving aspect
@@ -1800,6 +2943,73 @@ pub fn contain_fit_rect(cell_px: [f32; 4], thumb_size: (u32, u32)) -> [f32; 4] {
     let fx0 = cell_px[0] + 0.5 * (cw - fit_w);
     let fy0 = cell_px[1] + 0.5 * (ch - fit_h);
     [fx0, fy0, fx0 + fit_w, fy0 + fit_h]
+}
+
+/// Exact inverse of [`Menu3dTilt::project_rect_f32`]: recovers the unturned `1280x720` stage rectangle
+/// `[xm0, ym0, xm1, ym1]` whose forward perspective projection produced the tilted screen-space AABB `screen_rect`.
+///
+/// Allows [`InventoryThumbLayer`] to inset & `contain`-fit thumbnails in unturned movie space and then project the
+/// 4 quad corners with exact hardware perspective-correct UV interpolation matching `UiCompositor::vs_tilted`.
+pub fn unproject_tilted_stage_rect(tilt: Menu3dTilt, screen_rect: [f32; 4]) -> [f32; 4] {
+    if !screen_rect.iter().all(|c| c.is_finite()) || !tilt.is_active() {
+        return screen_rect;
+    }
+    let x0 = f64::from(screen_rect[0].min(screen_rect[2]));
+    let x1 = f64::from(screen_rect[0].max(screen_rect[2]));
+    let y0 = f64::from(screen_rect[1].min(screen_rect[3]));
+    let y1 = f64::from(screen_rect[1].max(screen_rect[3]));
+    let ox = f64::from(tilt.origin_x);
+    let oy = f64::from(tilt.origin_y);
+    let f = f64::from(tilt.focal_length);
+    let sin_a = sin_f64(f64::from(tilt.y_rotation_deg).to_radians());
+
+    let (xm0, _) = tilt.to_movie(x0, oy);
+    let (xm1, _) = tilt.to_movie(x1, oy);
+    let denom_l = (f + (xm0 - ox) * sin_a).max(1e-6);
+    let denom_r = (f + (xm1 - ox) * sin_a).max(1e-6);
+    let k_l = f / denom_l;
+    let k_r = f / denom_r;
+    let k_min = k_l.min(k_r);
+    let k_max = k_l.max(k_r);
+
+    // Points above `oy` expand upward by `k_max` at the nearer edge (and compress by `k_min` at the farther edge);
+    // symmetrically for points below `oy`.
+    let k_top = if y0 < oy { k_max } else { k_min };
+    let k_bot = if y1 > oy { k_max } else { k_min };
+    let ym0 = oy + (y0 - oy) / k_top;
+    let ym1 = oy + (y1 - oy) / k_bot;
+
+    let out = [xm0.min(xm1) as f32, ym0.min(ym1) as f32, xm0.max(xm1) as f32, ym0.max(ym1) as f32];
+    if out.iter().all(|c| c.is_finite()) {
+        out
+    } else {
+        screen_rect
+    }
+}
+
+/// Projects one unturned `1280x720` stage corner `(x, y)` into homogeneous clip coordinates `(clip_x, clip_y, w_persp)`
+/// matching `UiCompositor`'s `vs_tilted` (`crates/ow-host/src/ui.rs:2784-2802`) bit-for-bit so the GPU performs
+/// exact perspective-correct UV interpolation across tilted inventory cells.
+fn project_stage_corner_to_clip(tilt: Menu3dTilt, x: f32, y: f32) -> [f32; 3] {
+    let stage_w = MENU_3D_STAGE_WIDTH;
+    let stage_h = MENU_3D_STAGE_HEIGHT;
+    if !tilt.is_active() {
+        let clip_x = (x / stage_w) * 2.0 - 1.0;
+        let clip_y = 1.0 - (y / stage_h) * 2.0;
+        return [clip_x, clip_y, 1.0];
+    }
+    let rad = f64::from(tilt.y_rotation_deg).to_radians();
+    let sin_a = sin_f64(rad) as f32;
+    let cos_a = cos_f64(rad) as f32;
+    let f = tilt.focal_length;
+    let dx = x - tilt.origin_x;
+    let dy = y - tilt.origin_y;
+    let w_persp = (1.0 + (dx * sin_a) / f).max(0.05);
+    let x_num = tilt.origin_x * w_persp + dx * cos_a;
+    let y_num = tilt.origin_y * w_persp + dy;
+    let clip_x = (x_num / stage_w) * 2.0 - w_persp;
+    let clip_y = w_persp - (y_num / stage_h) * 2.0;
+    [clip_x, clip_y, w_persp]
 }
 
 /// Sanitizes up to [`MAX_CARD_OCCLUDERS`] screen-space card occlusion rectangles (`[x0, y0, x1, y1]` in pixels).
@@ -1826,22 +3036,29 @@ pub fn normalize_card_occluders(raw: &[[f32; 4]]) -> (u32, [[f32; 4]; MAX_CARD_O
     (count as u32, out)
 }
 
-/// One thumbnail draw call submitted to [`InventoryThumbCompositor::encode`].
+/// One thumbnail draw call submitted to [`InventoryThumbCompositor::encode`] or
+/// [`InventoryThumbCompositor::encode_with_tilt`].
 pub struct ThumbDrawItem<'a> {
-    /// Destination cell rectangle `[x0, y0, x1, y1]` in viewport pixels (origin top-left).
+    /// Destination cell rectangle `[x0, y0, x1, y1]`: in viewport pixels for [`InventoryThumbCompositor::encode`],
+    /// or in unturned `1280x720` stage coordinates for [`InventoryThumbCompositor::encode_with_tilt`] with `Some(tilt)`.
     pub dst_rect_px: [f32; 4],
     /// Optional scroll viewport clip rectangle `[x0, y0, x1, y1]` in viewport pixels (e.g. `storagePanel` list).
     pub clip_rect_px: Option<[f32; 4]>,
     /// Cached thumbnail texture view (`THUMB_TEXTURE_FORMAT`).
     pub texture_view: &'a wgpu::TextureView,
+    /// Optional prebuilt bind group from [`CachedThumb::bind_group`] (eliminates per-frame `create_bind_group`).
+    pub bind_group: Option<&'a wgpu::BindGroup>,
     /// Intrinsic thumbnail `(width, height)` for `contain` aspect-ratio fitting (`(0, 0)` fills `dst_rect_px`).
     pub thumb_size: (u32, u32),
     /// Opacity multiplier in `0.0..=1.0`.
     pub alpha: f32,
+    /// When `true` (default), fragments covered by `card_occluders_px` are discarded. Set to `false` on backpack
+    /// cells in single-card view so `mainCard` glow overhang never clips backpack thumbnails (`inventory.js:1195, 1208`).
+    pub apply_occluders: bool,
 }
 
 impl<'a> ThumbDrawItem<'a> {
-    /// Convenience constructor with default `alpha = 1.0` and no scroll clip.
+    /// Convenience constructor with default `alpha = 1.0`, `apply_occluders = true`, and no scroll clip.
     pub fn new(
         dst_rect_px: [f32; 4],
         texture_view: &'a wgpu::TextureView,
@@ -1851,13 +3068,23 @@ impl<'a> ThumbDrawItem<'a> {
             dst_rect_px,
             clip_rect_px: None,
             texture_view,
+            bind_group: None,
             thumb_size,
             alpha: 1.0,
+            apply_occluders: true,
         }
     }
 
     pub fn from_cached(dst_rect_px: [f32; 4], cached: &'a CachedThumb) -> Self {
-        Self::new(dst_rect_px, &cached.view, cached.size())
+        Self {
+            dst_rect_px,
+            clip_rect_px: None,
+            texture_view: &cached.view,
+            bind_group: cached.bind_group.as_ref(),
+            thumb_size: cached.size(),
+            alpha: 1.0,
+            apply_occluders: true,
+        }
     }
 
     pub fn with_clip(mut self, clip_rect_px: Option<[f32; 4]>) -> Self {
@@ -1867,6 +3094,11 @@ impl<'a> ThumbDrawItem<'a> {
 
     pub fn with_alpha(mut self, alpha: f32) -> Self {
         self.alpha = alpha;
+        self
+    }
+
+    pub fn with_occluders(mut self, apply_occluders: bool) -> Self {
+        self.apply_occluders = apply_occluders;
         self
     }
 }
@@ -1886,28 +3118,28 @@ struct Globals {
 @group(1) @binding(1) var thumb_sampler: sampler;
 
 struct VertexIn {
-    @location(0) pos_px: vec2<f32>,
+    // Homogeneous clip coordinates (clip_x, clip_y, w_persp) for hardware perspective-correct UV interpolation.
+    @location(0) clip_xyw: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) clip_rect: vec4<f32>,
-    @location(3) alpha: f32,
+    // x = alpha, y = apply_occluders (> 0.5 tests card occluders; <= 0.5 exempts single-card backpack cells)
+    @location(3) alpha_and_occ: vec2<f32>,
 };
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) clip_rect: vec4<f32>,
-    @location(2) alpha: f32,
+    @location(2) alpha_and_occ: vec2<f32>,
 };
 
 @vertex
 fn vs_main(v: VertexIn) -> VertexOut {
-    let ndc_x = (v.pos_px.x * globals.viewport.z) * 2.0 - 1.0;
-    let ndc_y = 1.0 - (v.pos_px.y * globals.viewport.w) * 2.0;
     var out: VertexOut;
-    out.position = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out.position = vec4<f32>(v.clip_xyw.x, v.clip_xyw.y, 0.0, v.clip_xyw.z);
     out.uv = v.uv;
     out.clip_rect = v.clip_rect;
-    out.alpha = v.alpha;
+    out.alpha_and_occ = v.alpha_and_occ;
     return out;
 }
 
@@ -1923,15 +3155,17 @@ fn linear_channel_to_srgb(c: f32) -> f32 {
     return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
 }
 
-fn should_discard(px: vec2<f32>, clip_rect: vec4<f32>) -> bool {
+fn should_discard(px: vec2<f32>, clip_rect: vec4<f32>, apply_occ: f32) -> bool {
     if (!in_rect(px, clip_rect)) {
         return true;
     }
-    if (globals.occluder_meta.x > 0.5 && in_rect(px, globals.occluder0)) {
-        return true;
-    }
-    if (globals.occluder_meta.x > 1.5 && in_rect(px, globals.occluder1)) {
-        return true;
+    if (apply_occ > 0.5) {
+        if (globals.occluder_meta.x > 0.5 && in_rect(px, globals.occluder0)) {
+            return true;
+        }
+        if (globals.occluder_meta.x > 1.5 && in_rect(px, globals.occluder1)) {
+            return true;
+        }
     }
     return false;
 }
@@ -1940,10 +3174,10 @@ fn should_discard(px: vec2<f32>, clip_rect: vec4<f32>) -> bool {
 fn fs_linear_target(in: VertexOut) -> @location(0) vec4<f32> {
     // Sample in uniform control flow before discarding.
     let tex = textureSample(thumb_tex, thumb_sampler, in.uv);
-    if (should_discard(in.position.xy, in.clip_rect)) {
+    if (should_discard(in.position.xy, in.clip_rect, in.alpha_and_occ.y)) {
         discard;
     }
-    let a = clamp(tex.a * in.alpha, 0.0, 1.0);
+    let a = clamp(tex.a * in.alpha_and_occ.x, 0.0, 1.0);
     if (a <= 0.001) {
         discard;
     }
@@ -1954,10 +3188,10 @@ fn fs_linear_target(in: VertexOut) -> @location(0) vec4<f32> {
 fn fs_srgb_target(in: VertexOut) -> @location(0) vec4<f32> {
     // Sample in uniform control flow before discarding.
     let tex = textureSample(thumb_tex, thumb_sampler, in.uv);
-    if (should_discard(in.position.xy, in.clip_rect)) {
+    if (should_discard(in.position.xy, in.clip_rect, in.alpha_and_occ.y)) {
         discard;
     }
-    let a = clamp(tex.a * in.alpha, 0.0, 1.0);
+    let a = clamp(tex.a * in.alpha_and_occ.x, 0.0, 1.0);
     if (a <= 0.001) {
         discard;
     }
@@ -1971,22 +3205,44 @@ fn fs_srgb_target(in: VertexOut) -> @location(0) vec4<f32> {
 "#;
 
 const COMPOSITOR_GLOBALS_BYTES: u64 = 64;
-const COMPOSITOR_VERTEX_STRIDE: u64 = 36; // 9 f32s: pos(2) + uv(2) + clip_rect(4) + alpha(1)
+const COMPOSITOR_VERTEX_STRIDE: u64 = 44; // 11 f32s: clip_xyw(3) + uv(2) + clip_rect(4) + alpha_and_occ(2)
+const COMPOSITOR_MIN_QUAD_CAPACITY: usize = 32;
 
 /// Lightweight occlusion-aware GPU cell compositor (`LoadOp::Load`, straight alpha blending, no depth, handling
-/// both sRGB and linear target formats, scroll clip rectangles, and up to 2 screen-space ItemCard occluders).
+/// both sRGB and linear target formats, optional 3D `Menu3dTilt` perspective-correct quads, scroll clip rectangles,
+/// per-item card occluder exemption, cached item `BindGroup` reuse, and a persistent reusable vertex buffer with
+/// zero per-frame GPU allocation churn).
 pub struct InventoryThumbCompositor {
     pipeline: wgpu::RenderPipeline,
     globals_buffer: wgpu::Buffer,
     globals_group: wgpu::BindGroup,
-    item_layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
+    bindings: Arc<ThumbItemBindings>,
     target_format: wgpu::TextureFormat,
+    vertex_buffer: Option<wgpu::Buffer>,
+    vertex_buffer_capacity: u64,
+    scratch_vertices: Vec<u8>,
+    last_vertex_bytes: Vec<u8>,
+    last_globals_bytes: [u8; COMPOSITOR_GLOBALS_BYTES as usize],
+    has_uploaded_globals: bool,
+    vertex_buffer_allocations: u64,
+    vertex_buffer_uploads: u64,
+    transient_bind_groups: u64,
 }
 
 impl InventoryThumbCompositor {
     /// Compiles the single compositor pipeline targeting `target_format` (handles both sRGB and non-sRGB targets).
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let bindings = Arc::new(ThumbItemBindings::new(device));
+        Self::new_with_bindings(device, target_format, bindings)
+    }
+
+    /// Compiles the compositor pipeline targeting `target_format` while reusing existing format-independent
+    /// [`ThumbItemBindings`] so every cached [`CachedThumb::bind_group`] stays valid across swapchain format changes.
+    pub fn new_with_bindings(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        bindings: Arc<ThumbItemBindings>,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ow-host inventory thumb compositor shader"),
             source: wgpu::ShaderSource::Wgsl(THUMB_COMPOSITOR_SHADER.into()),
@@ -2020,31 +3276,9 @@ impl InventoryThumbCompositor {
             }],
         });
 
-        let item_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("ow-host inventory thumb item layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("ow-host inventory thumb compositor pipeline layout"),
-            bind_group_layouts: &[Some(&globals_layout), Some(&item_layout)],
+            bind_group_layouts: &[Some(&globals_layout), Some(&bindings.item_layout)],
             immediate_size: 0,
         });
 
@@ -2065,10 +3299,10 @@ impl InventoryThumbCompositor {
                     array_stride: COMPOSITOR_VERTEX_STRIDE,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x2,
+                        0 => Float32x3,
                         1 => Float32x2,
                         2 => Float32x4,
-                        3 => Float32
+                        3 => Float32x2
                     ],
                 })],
             },
@@ -2093,24 +3327,21 @@ impl InventoryThumbCompositor {
             cache: None,
         });
 
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("ow-host inventory thumb sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            ..Default::default()
-        });
-
         Self {
             pipeline,
             globals_buffer,
             globals_group,
-            item_layout,
-            sampler,
+            bindings,
             target_format,
+            vertex_buffer: None,
+            vertex_buffer_capacity: 0,
+            scratch_vertices: Vec::with_capacity(COMPOSITOR_MIN_QUAD_CAPACITY * 6 * COMPOSITOR_VERTEX_STRIDE as usize),
+            last_vertex_bytes: Vec::new(),
+            last_globals_bytes: [0u8; COMPOSITOR_GLOBALS_BYTES as usize],
+            has_uploaded_globals: false,
+            vertex_buffer_allocations: 0,
+            vertex_buffer_uploads: 0,
+            transient_bind_groups: 0,
         }
     }
 
@@ -2118,14 +3349,29 @@ impl InventoryThumbCompositor {
         self.target_format
     }
 
-    /// Composites every [`ThumbDrawItem`] in `items` over `target` (`LoadOp::Load`) inside one render pass,
-    /// preserving aspect ratio (`contain`), clipping to each item's `clip_rect_px`, and pixel-perfectly discarding
-    /// any fragment covered by up to `2` screen-space `card_occluders_px`.
-    ///
-    /// No-op when `items` is empty or `viewport_size` has a zero dimension.
+    /// Returns the shared format-independent item bind-group layout + sampler for [`InventoryThumbCache`].
+    pub fn item_bindings(&self) -> Arc<ThumbItemBindings> {
+        Arc::clone(&self.bindings)
+    }
+
+    /// Diagnostic counters for tests verifying zero steady-state per-frame GPU allocation churn.
+    pub fn vertex_buffer_allocations(&self) -> u64 {
+        self.vertex_buffer_allocations
+    }
+
+    pub fn vertex_buffer_uploads(&self) -> u64 {
+        self.vertex_buffer_uploads
+    }
+
+    pub fn transient_bind_groups(&self) -> u64 {
+        self.transient_bind_groups
+    }
+
+    /// Composites every [`ThumbDrawItem`] in `items` over `target` (`LoadOp::Load`) inside one render pass
+    /// without 3D tilt (`dst_rect_px` in viewport pixels).
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
@@ -2134,18 +3380,51 @@ impl InventoryThumbCompositor {
         items: &[ThumbDrawItem<'_>],
         card_occluders_px: &[[f32; 4]],
     ) {
+        self.encode_with_tilt(
+            device,
+            queue,
+            encoder,
+            target,
+            viewport_size,
+            items,
+            card_occluders_px,
+            None,
+        );
+    }
+
+    /// Composites every [`ThumbDrawItem`] in `items` over `target` (`LoadOp::Load`) inside one render pass,
+    /// optionally projecting each quad through `tilt` (`Menu3dTilt`, with hardware perspective-correct UV
+    /// interpolation matching `UiCompositor`'s `vs_tilted`), preserving aspect ratio (`contain`), clipping to each
+    /// item's `clip_rect_px`, and pixel-perfectly discarding any fragment covered by up to `2` screen-space
+    /// `card_occluders_px` when `item.apply_occluders` is `true`.
+    ///
+    /// No-op when `items` is empty or `viewport_size` has a zero dimension.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_tilt(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        viewport_size: (u32, u32),
+        items: &[ThumbDrawItem<'_>],
+        card_occluders_px: &[[f32; 4]],
+        tilt: Option<Menu3dTilt>,
+    ) {
         if items.is_empty() || viewport_size.0 == 0 || viewport_size.1 == 0 {
             return;
         }
         let vp_w = viewport_size.0 as f32;
         let vp_h = viewport_size.1 as f32;
+        let inv_vp_w = 1.0 / vp_w;
+        let inv_vp_h = 1.0 / vp_h;
 
         let (occ_count, occ) = normalize_card_occluders(card_occluders_px);
         let globals_f32: [f32; 16] = [
             vp_w,
             vp_h,
-            1.0 / vp_w,
-            1.0 / vp_h,
+            inv_vp_w,
+            inv_vp_h,
             occ_count as f32,
             0.0,
             0.0,
@@ -2163,10 +3442,19 @@ impl InventoryThumbCompositor {
         for (i, v) in globals_f32.iter().enumerate() {
             globals_bytes[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
         }
-        queue.write_buffer(&self.globals_buffer, 0, &globals_bytes);
+        if !self.has_uploaded_globals || globals_bytes != self.last_globals_bytes {
+            queue.write_buffer(&self.globals_buffer, 0, &globals_bytes);
+            self.last_globals_bytes = globals_bytes;
+            self.has_uploaded_globals = true;
+        }
 
-        let mut vertices: Vec<f32> = Vec::with_capacity(items.len() * 6 * 9);
-        let mut bind_groups: Vec<wgpu::BindGroup> = Vec::with_capacity(items.len());
+        enum BoundGroup<'a> {
+            Cached(&'a wgpu::BindGroup),
+            Transient(wgpu::BindGroup),
+        }
+
+        self.scratch_vertices.clear();
+        let mut bound_groups: Vec<BoundGroup<'_>> = Vec::with_capacity(items.len());
 
         for item in items {
             let alpha = if item.alpha.is_finite() {
@@ -2190,43 +3478,74 @@ impl InventoryThumbCompositor {
                 ],
                 _ => [0.0, 0.0, vp_w, vp_h],
             };
-            let push_v = |buf: &mut Vec<f32>, x: f32, y: f32, u: f32, v: f32| {
-                buf.extend_from_slice(&[x, y, u, v, clip[0], clip[1], clip[2], clip[3], alpha]);
+            let occ_flag = if item.apply_occluders { 1.0f32 } else { 0.0f32 };
+
+            let to_clip = |x: f32, y: f32| -> [f32; 3] {
+                if let Some(t) = tilt {
+                    project_stage_corner_to_clip(t, x, y)
+                } else {
+                    [(x * inv_vp_w) * 2.0 - 1.0, 1.0 - (y * inv_vp_h) * 2.0, 1.0]
+                }
+            };
+            let tl = to_clip(fit[0], fit[1]);
+            let bl = to_clip(fit[0], fit[3]);
+            let tr = to_clip(fit[2], fit[1]);
+            let br = to_clip(fit[2], fit[3]);
+
+            let push_v = |buf: &mut Vec<u8>, c: [f32; 3], u: f32, v: f32| {
+                let vals = [c[0], c[1], c[2], u, v, clip[0], clip[1], clip[2], clip[3], alpha, occ_flag];
+                for f in vals {
+                    buf.extend_from_slice(&f.to_le_bytes());
+                }
             };
             // Two triangles forming the quad (TL, BL, TR) and (TR, BL, BR).
-            push_v(&mut vertices, fit[0], fit[1], 0.0, 0.0);
-            push_v(&mut vertices, fit[0], fit[3], 0.0, 1.0);
-            push_v(&mut vertices, fit[2], fit[1], 1.0, 0.0);
-            push_v(&mut vertices, fit[2], fit[1], 1.0, 0.0);
-            push_v(&mut vertices, fit[0], fit[3], 0.0, 1.0);
-            push_v(&mut vertices, fit[2], fit[3], 1.0, 1.0);
+            push_v(&mut self.scratch_vertices, tl, 0.0, 0.0);
+            push_v(&mut self.scratch_vertices, bl, 0.0, 1.0);
+            push_v(&mut self.scratch_vertices, tr, 1.0, 0.0);
+            push_v(&mut self.scratch_vertices, tr, 1.0, 0.0);
+            push_v(&mut self.scratch_vertices, bl, 0.0, 1.0);
+            push_v(&mut self.scratch_vertices, br, 1.0, 1.0);
 
-            bind_groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ow-host inventory thumb item bind group"),
-                layout: &self.item_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(item.texture_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                ],
-            }));
+            if let Some(bg) = item.bind_group {
+                bound_groups.push(BoundGroup::Cached(bg));
+            } else {
+                self.transient_bind_groups = self.transient_bind_groups.saturating_add(1);
+                bound_groups.push(BoundGroup::Transient(
+                    self.bindings.create_bind_group(device, item.texture_view),
+                ));
+            }
         }
 
-        if bind_groups.is_empty() {
+        if bound_groups.is_empty() {
             return;
         }
 
-        let vert_bytes: Vec<u8> = vertices.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("ow-host inventory thumb quads"),
-            contents: &vert_bytes,
-            usage: wgpu::BufferUsages::VERTEX,
-        });
+        let needed_bytes = self.scratch_vertices.len() as u64;
+        if self.vertex_buffer.is_none() || needed_bytes > self.vertex_buffer_capacity {
+            let min_bytes = (COMPOSITOR_MIN_QUAD_CAPACITY as u64) * 6 * COMPOSITOR_VERTEX_STRIDE;
+            let mut new_cap = self.vertex_buffer_capacity.max(min_bytes);
+            while new_cap < needed_bytes {
+                new_cap = new_cap.saturating_mul(2);
+            }
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ow-host inventory thumb quads persistent"),
+                size: new_cap,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.vertex_buffer = Some(buf);
+            self.vertex_buffer_capacity = new_cap;
+            self.last_vertex_bytes.clear();
+            self.vertex_buffer_allocations = self.vertex_buffer_allocations.saturating_add(1);
+        }
+
+        let vertex_buffer = self.vertex_buffer.as_ref().expect("persistent vertex buffer");
+        if self.scratch_vertices != self.last_vertex_bytes {
+            queue.write_buffer(vertex_buffer, 0, &self.scratch_vertices);
+            self.last_vertex_bytes.clear();
+            self.last_vertex_bytes.extend_from_slice(&self.scratch_vertices);
+            self.vertex_buffer_uploads = self.vertex_buffer_uploads.saturating_add(1);
+        }
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ow-host inventory thumb composite pass"),
@@ -2243,23 +3562,27 @@ impl InventoryThumbCompositor {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.globals_group, &[]);
-        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-        for (i, group) in bind_groups.iter().enumerate() {
+        pass.set_vertex_buffer(0, vertex_buffer.slice(0..needed_bytes));
+        for (i, group) in bound_groups.iter().enumerate() {
             let start = (i as u32) * 6;
-            pass.set_bind_group(1, group, &[]);
+            let bg = match group {
+                BoundGroup::Cached(g) => *g,
+                BoundGroup::Transient(g) => g,
+            };
+            pass.set_bind_group(1, bg, &[]);
             pass.draw(start..(start + 6), 0..1);
         }
     }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Live Inventory Thumbnail Layer (`PlayDrawer` integration; lane VP-INV3, UNVERIFIED host presentation)
+// Live Inventory Thumbnail Layer (`PlayDrawer` integration; lane VP-INV3 / P3-THUMBS-PERF, UNVERIFIED)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Maximum new thumbnails rendered on a single open-inventory frame (`8` equipped + up to `8` visible backpack
-/// rows = `16`, so the first open frame populates every visible cell immediately and subsequent frames cost `0`
-/// renders via LRU cache hits; `UNVERIFIED` host choice).
-pub const DEFAULT_MAX_THUMBS_PER_FRAME: usize = 16;
+/// Maximum new 3D weapon thumbnails rendered on a single open-inventory frame (`1` weapon/frame = ~10-25 ms/frame
+/// smooth amortized build with zero multi-second opening hitch; unrendered weapons display an instant crisp
+/// left-facing 2x2-SSAA silhouette until their 3D Gestalt render arrives on the next frame; `UNVERIFIED`).
+pub const DEFAULT_MAX_THUMBS_PER_FRAME: usize = 1;
 
 /// Fractional inner cell insets clearing the left rarity bar, right Favorite/Junk mark, and cell border bevel
 /// (`UNVERIFIED` host tuning).
@@ -2324,7 +3647,8 @@ impl ThumbPackageContext {
         .map_err(|e| format!("opening cooked packages for inventory thumbnails: {e}"))?;
         let space = ObjectSpace::new();
         let scene = Scene::empty("InventoryThumbs", SceneAssets::new(cooked.clone()));
-        let library = MaterialLibrary::default();
+        let mut library = MaterialLibrary::default();
+        library.set_max_decode_mip_dim(Some(WEAPON_THUMB_MAX_MIP_DIM));
         Ok(Self {
             defs,
             space,
@@ -2334,17 +3658,28 @@ impl ThumbPackageContext {
     }
 }
 
+/// Zero-allocation handle pointing to a cached entry inside [`InventoryThumbCache`] for one composited cell.
+#[derive(Debug, Clone, Copy)]
+enum ResolvedKey {
+    WeaponId(u64),
+    WeaponFallback(WeaponFamily, [u8; 3]),
+    Gear(GearSlotKind, [u8; 3]),
+}
+
+#[derive(Debug, Clone, Copy)]
 struct ResolvedThumbDraw {
-    key: ThumbKey,
-    dst_rect_px: [f32; 4],
+    key: ResolvedKey,
+    /// Unturned `1280x720` stage rect (projected via `layout.tilt` on GPU for exact perspective-correct tilt).
+    dst_stage_rect: [f32; 4],
     clip_rect_px: Option<[f32; 4]>,
+    apply_occluders: bool,
 }
 
 /// Callback type assembling a rolled [`LoadoutSlot`] into a [`WeaponVisualSlot`] using already-loaded Sanctuary
 /// packages/materials (matches [`crate::play::WeaponSlotBuilder`]).
 pub type ThumbWeaponAssembler<'a> = dyn FnMut(usize, &LoadoutSlot) -> Result<WeaponVisualSlot, String> + 'a;
 
-/// Lazy live-play inventory thumbnail layer owned by [`crate::play::PlayDrawer`].
+/// Lazy live-play inventory thumbnail & 3D Inspect layer owned by [`crate::play::PlayDrawer`].
 ///
 /// Remains `None` on `PlayDrawer` until the first frame `Snapshot::inventory_ui.is_some()` AND
 /// `WindowedUiLayer::is_bl2_inventory_ready()`, guaranteeing zero GPU allocations at startup and zero CPU/GPU
@@ -2353,28 +3688,35 @@ pub struct InventoryThumbLayer {
     renderer: WeaponThumbRenderer,
     cache: InventoryThumbCache,
     compositor: InventoryThumbCompositor,
+    inspect_pass: Option<InspectWeaponPass>,
     cooked: Option<PathBuf>,
     packages: Option<ThumbPackageContext>,
     packages_failed: bool,
     last_drawn_cells: usize,
+    resolved_scratch: Vec<ResolvedThumbDraw>,
 }
 
 impl InventoryThumbLayer {
-    /// Creates the offscreen 3D weapon renderer, bounded LRU cache, and occlusion-aware cell compositor.
+    /// Creates the offscreen 3D weapon renderer (compiling one shared `SkinnedSharedPipelines`), bounded LRU cache
+    /// with prebuilt compositor bind-group support, and persistent-buffer tilted cell compositor.
     /// Call lazily on the first frame native `StatusMenu` is open and ready.
     pub fn new(
         device: &wgpu::Device,
         target_format: wgpu::TextureFormat,
         cooked: Option<PathBuf>,
     ) -> Self {
+        let compositor = InventoryThumbCompositor::new(device, target_format);
+        let cache = InventoryThumbCache::default().with_item_bindings(compositor.item_bindings());
         Self {
             renderer: WeaponThumbRenderer::new(device),
-            cache: InventoryThumbCache::default(),
-            compositor: InventoryThumbCompositor::new(device, target_format),
+            cache,
+            compositor,
+            inspect_pass: None,
             cooked,
             packages: None,
             packages_failed: false,
             last_drawn_cells: 0,
+            resolved_scratch: Vec::with_capacity(24),
         }
     }
 
@@ -2382,21 +3724,210 @@ impl InventoryThumbLayer {
         &self.cache
     }
 
+    pub fn compositor(&self) -> &InventoryThumbCompositor {
+        &self.compositor
+    }
+
     pub fn last_drawn_cells(&self) -> usize {
         self.last_drawn_cells
     }
 
-    /// Releases cached CPU base-Gestalt `NativeSkeletalMesh`es when inventory closes while retaining the bounded
-    /// GPU thumbnail LRU cache so re-opening inventory is instant.
+    /// Releases cached CPU base-Gestalt `NativeSkeletalMesh`es and cached Inspect mesh when inventory closes while
+    /// retaining the bounded GPU thumbnail LRU cache so re-opening inventory is instant.
     pub fn clear_base_mesh_cache(&mut self) {
         self.renderer.clear_base_mesh_cache();
+        if let Some(inspect) = self.inspect_pass.as_mut() {
+            inspect.clear_cached_weapon();
+        }
     }
 
-    /// Resolves every occupied Equipped & Backpack cell in `layout` through [`InventoryThumbCache`] (3D BL2
-    /// Gestalt weapon renders via `weapon_assembler` or lazily-opened `cooked`, falling back to 4x4 SDF weapon
-    /// silhouettes or rarity-tinted 4x4 SDF gear icons) and composites them in one pass right after
-    /// `WindowedUiLayer::encode_with_bl2_ui`, pixel-perfectly occluded behind `layout.card_occluders` and
-    /// clipped to `layout.backpack_clip_rect`.
+    /// Releases any cached 3D Inspect mesh without touching the thumbnail cache.
+    pub fn clear_inspect_cache(&mut self) {
+        if let Some(inspect) = self.inspect_pass.as_mut() {
+            inspect.clear_cached_weapon();
+        }
+    }
+
+    /// Primes the thumbnail cache directly from an already-assembled equipped [`WeaponVisualSlot`] (e.g. from
+    /// `LoadoutVisuals`) with ZERO `.upk` re-decode and ZERO material re-resolution.
+    ///
+    /// Returns `Ok(true)` if newly rendered and cached, or `Ok(false)` if `(item_id, slot)` is already cached.
+    pub fn prime_from_visual_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        item_id: u64,
+        slot: &LoadoutSlot,
+        visual: &WeaponVisualSlot,
+    ) -> Result<bool, String> {
+        if self.cache.contains_weapon_by_id(item_id, slot) {
+            return Ok(false);
+        }
+        let tex = self.renderer.render_from_existing_visual(device, queue, visual)?;
+        let key = ThumbKey::for_weapon(item_id, slot);
+        let fp = weapon_slot_fingerprint(slot);
+        self.cache.insert_texture_with_bind_group(
+            device,
+            key,
+            tex,
+            WEAPON_THUMB_WIDTH,
+            WEAPON_THUMB_HEIGHT,
+            true,
+            Some(fp),
+        );
+        Ok(true)
+    }
+
+    /// Primes all already-assembled equipped weapon visuals from `visuals` (`0..4`) matching `view.equipped_weapons`
+    /// with ZERO `.upk` re-decode. Returns the number of newly primed 3D thumbnails.
+    pub fn prime_from_loadout_visuals(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &InventoryOverlayView,
+        visuals: &[Option<&WeaponVisualSlot>],
+    ) -> usize {
+        let mut primed = 0usize;
+        for (idx, card_opt) in view.equipped_weapons.iter().enumerate() {
+            let Some(card) = card_opt.as_ref() else {
+                continue;
+            };
+            let Some(visual) = visuals.get(idx).and_then(|v| *v) else {
+                continue;
+            };
+            let Some(slot) = view.weapon_slot(card.id) else {
+                continue;
+            };
+            if self
+                .prime_from_visual_slot(device, queue, card.id, slot, visual)
+                .is_ok_and(|inserted| inserted)
+            {
+                primed += 1;
+            }
+        }
+        primed
+    }
+
+    /// Renders the inspected weapon large & centered directly into `target` over the dark BL2 Inspect backdrop with
+    /// comic silhouette ink at interactive `(yaw_deg, pitch_deg, zoom)`. Reuses [`WeaponThumbRenderer`]'s shared
+    /// `SkinnedSharedPipelines` and caches the uploaded `SkinnedMesh` by `(item_id, slot)` so orbiting/zooming
+    /// costs `< 0.2 ms/frame` with zero rebuild.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_inspect_weapon_from_visual(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        viewport_size: (u32, u32),
+        item_id: u64,
+        slot: &LoadoutSlot,
+        visual: &WeaponVisualSlot,
+        params: InspectViewParams,
+    ) -> Result<WeaponThumbFraming, String> {
+        let needs_new = self
+            .inspect_pass
+            .as_ref()
+            .is_none_or(|p| p.target_format() != target_format);
+        if needs_new {
+            self.inspect_pass = Some(InspectWeaponPass::new(
+                device,
+                target_format,
+                self.renderer.shared_pipelines(),
+            ));
+        }
+        let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+        let key = ThumbKey::for_weapon(item_id, slot);
+        pass.set_weapon_from_visual(device, queue, item_id, key, visual)?;
+        pass.encode_into_target(device, queue, encoder, target, viewport_size, params)
+    }
+
+    /// Assembles (only on cache miss for `item_id`) and renders the inspected weapon directly into `target` over
+    /// the dark BL2 Inspect backdrop at interactive `(yaw_deg, pitch_deg, zoom)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_inspect_weapon(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        viewport_size: (u32, u32),
+        item_id: u64,
+        slot: &LoadoutSlot,
+        params: InspectViewParams,
+        weapon_assembler: Option<&mut ThumbWeaponAssembler<'_>>,
+    ) -> Result<WeaponThumbFraming, String> {
+        let needs_new = self
+            .inspect_pass
+            .as_ref()
+            .is_none_or(|p| p.target_format() != target_format);
+        if needs_new {
+            self.inspect_pass = Some(InspectWeaponPass::new(
+                device,
+                target_format,
+                self.renderer.shared_pipelines(),
+            ));
+        }
+        let key = ThumbKey::for_weapon(item_id, slot);
+        let already_cached = self
+            .inspect_pass
+            .as_ref()
+            .and_then(|p| p.cached_mesh.as_ref())
+            .is_some_and(|m| m.item_id == item_id && m.key == key);
+        if !already_cached {
+            let visual = if let Some(assembler) = weapon_assembler {
+                assembler(0, slot)?
+            } else {
+                if self.packages_failed {
+                    return Err("cooked packages unavailable for 3D inspect".into());
+                }
+                let Some(cooked_dir) = self.cooked.as_ref() else {
+                    return Err("no cooked directory configured for 3D inspect".into());
+                };
+                if self.packages.is_none() {
+                    match ThumbPackageContext::open(cooked_dir) {
+                        Ok(ctx) => self.packages = Some(ctx),
+                        Err(err) => {
+                            self.packages_failed = true;
+                            return Err(err);
+                        }
+                    }
+                }
+                let ctx = self
+                    .packages
+                    .as_mut()
+                    .ok_or_else(|| "inspect package context missing".to_string())?;
+                let prev_cap = ctx
+                    .library
+                    .set_max_decode_mip_dim(Some(WEAPON_INSPECT_MAX_MIP_DIM));
+                let assembled = assemble_weapon_slot_visual(
+                    0,
+                    slot,
+                    &mut ctx.defs,
+                    &mut ctx.space,
+                    &ctx.scene,
+                    &mut ctx.library,
+                    &mut self.renderer.base_cache,
+                );
+                ctx.library.set_max_decode_mip_dim(prev_cap);
+                let (v, _) = assembled?;
+                v
+            };
+            let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+            pass.set_weapon_from_visual(device, queue, item_id, key, &visual)?;
+        }
+        let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
+        pass.encode_into_target(device, queue, encoder, target, viewport_size, params)
+    }
+
+    /// Resolves every occupied Equipped & Backpack cell in `layout` through [`InventoryThumbCache`] (amortized
+    /// left-facing 3D BL2 Gestalt weapon renders at `1/frame` with instant crisp left-facing 2x2-SSAA fallbacks
+    /// while streaming in, plus instant 2x2-SSAA rarity-tinted gear icons) and composites them in one pass right
+    /// after `WindowedUiLayer::encode_with_bl2_ui` as perspective-tilted quads matching `layout.tilt`, clipping
+    /// backpack rows to `layout.backpack_clip_rect` and exempting backpack cells from single-card `mainCard`
+    /// occlusion (`inventory.js:1195, 1208`).
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -2415,7 +3946,8 @@ impl InventoryThumbLayer {
             return 0;
         }
         if self.compositor.target_format() != target_format {
-            self.compositor = InventoryThumbCompositor::new(device, target_format);
+            let bindings = self.compositor.item_bindings();
+            self.compositor = InventoryThumbCompositor::new_with_bindings(device, target_format, bindings);
         }
 
         self.cache.begin_frame(DEFAULT_MAX_THUMBS_PER_FRAME);
@@ -2428,9 +3960,13 @@ impl InventoryThumbLayer {
             .iter()
             .map(|&r| scale_stage_rect(r, viewport_size))
             .collect();
+        // Per `tools/hud_overlay/inventory.js:1195, 1208, 1646`: in single-card view (neither explicit Compare nor
+        // an active swap/transfer), `mainCard` occludes equipped/gear cells only — NOT backpack cells — so card glow
+        // overhang never clips backpack thumbnails. Whenever compare/swap is active, `compareCard` is shown over the
+        // backpack area and both cards occlude overlapping cells.
+        let backpack_apply_occluders = view.compare_active || view.pending_swap_label.is_some();
 
-        let mut resolved: Vec<ResolvedThumbDraw> =
-            Vec::with_capacity(8 + layout.backpack_cells.len());
+        self.resolved_scratch.clear();
 
         // 1. Equipped slots 0..4 (weapons) and 4..8 (2x2 gear).
         for (idx, cell_opt) in layout.equipped_cells.iter().enumerate() {
@@ -2440,10 +3976,10 @@ impl InventoryThumbLayer {
             if cell.empty {
                 continue;
             }
-            let scaled = scale_stage_rect(cell.screen_rect, viewport_size);
-            let dst_rect_px = if idx >= 4 {
+            let unturned_stage = unproject_tilted_stage_rect(layout.tilt, cell.screen_rect);
+            let dst_stage_rect = if idx >= 4 {
                 inset_cell_rect(
-                    scaled,
+                    unturned_stage,
                     GEAR_CELL_INSET_HORIZ_FRAC,
                     GEAR_CELL_INSET_HORIZ_FRAC,
                     GEAR_CELL_INSET_VERT_FRAC,
@@ -2451,7 +3987,7 @@ impl InventoryThumbLayer {
                 )
             } else {
                 inset_cell_rect(
-                    scaled,
+                    unturned_stage,
                     WEAPON_CELL_INSET_LEFT_FRAC,
                     WEAPON_CELL_INSET_RIGHT_FRAC,
                     WEAPON_CELL_INSET_VERT_FRAC,
@@ -2465,10 +4001,11 @@ impl InventoryThumbLayer {
                 view,
                 weapon_assembler.as_deref_mut(),
             ) {
-                resolved.push(ResolvedThumbDraw {
+                self.resolved_scratch.push(ResolvedThumbDraw {
                     key,
-                    dst_rect_px,
+                    dst_stage_rect,
                     clip_rect_px: None,
+                    apply_occluders: true,
                 });
             }
         }
@@ -2478,9 +4015,9 @@ impl InventoryThumbLayer {
             if cell.empty {
                 continue;
             }
-            let scaled = scale_stage_rect(cell.screen_rect, viewport_size);
-            let dst_rect_px = inset_cell_rect(
-                scaled,
+            let unturned_stage = unproject_tilted_stage_rect(layout.tilt, cell.screen_rect);
+            let dst_stage_rect = inset_cell_rect(
+                unturned_stage,
                 WEAPON_CELL_INSET_LEFT_FRAC,
                 WEAPON_CELL_INSET_RIGHT_FRAC,
                 WEAPON_CELL_INSET_VERT_FRAC,
@@ -2493,23 +4030,37 @@ impl InventoryThumbLayer {
                 view,
                 weapon_assembler.as_deref_mut(),
             ) {
-                resolved.push(ResolvedThumbDraw {
+                self.resolved_scratch.push(ResolvedThumbDraw {
                     key,
-                    dst_rect_px,
+                    dst_stage_rect,
                     clip_rect_px: backpack_clip_px,
+                    apply_occluders: backpack_apply_occluders,
                 });
             }
         }
 
-        let draw_items: Vec<ThumbDrawItem<'_>> = resolved
+        let draw_items: Vec<ThumbDrawItem<'_>> = self
+            .resolved_scratch
             .iter()
             .filter_map(|r| {
-                let cached = self.cache.peek(&r.key)?;
-                Some(ThumbDrawItem::from_cached(r.dst_rect_px, cached).with_clip(r.clip_rect_px))
+                let cached = match r.key {
+                    ResolvedKey::WeaponId(id) => self.cache.peek_weapon_by_id(id)?,
+                    ResolvedKey::WeaponFallback(family, rarity_rgb) => {
+                        self.cache.peek(&ThumbKey::WeaponFallback { family, rarity_rgb })?
+                    }
+                    ResolvedKey::Gear(kind, rarity_rgb) => {
+                        self.cache.peek(&ThumbKey::Gear { kind, rarity_rgb })?
+                    }
+                };
+                Some(
+                    ThumbDrawItem::from_cached(r.dst_stage_rect, cached)
+                        .with_clip(r.clip_rect_px)
+                        .with_occluders(r.apply_occluders),
+                )
             })
             .collect();
 
-        self.compositor.encode(
+        self.compositor.encode_with_tilt(
             device,
             queue,
             encoder,
@@ -2517,6 +4068,7 @@ impl InventoryThumbLayer {
             viewport_size,
             &draw_items,
             &occluders_px,
+            Some(layout.tilt),
         );
         self.last_drawn_cells = draw_items.len();
         draw_items.len()
@@ -2529,12 +4081,11 @@ impl InventoryThumbLayer {
         cell: &CellVisualSlot,
         view: &InventoryOverlayView,
         weapon_assembler: Option<&mut ThumbWeaponAssembler<'_>>,
-    ) -> Option<ThumbKey> {
+    ) -> Option<ResolvedKey> {
         if cell.is_weapon {
             if let Some(item_id) = cell.item_id
                 && let Some(slot) = view.weapon_slot(item_id)
             {
-                let key = ThumbKey::for_weapon(item_id, slot);
                 let renderer = &mut self.renderer;
                 let cooked = self.cooked.as_ref();
                 let packages = &mut self.packages;
@@ -2580,21 +4131,35 @@ impl InventoryThumbLayer {
                             .map(|(tex, _)| tex)
                     },
                 );
-                return cached.map(|_| key);
+                if cached.is_some() {
+                    return Some(ResolvedKey::WeaponId(item_id));
+                }
+                // Per-frame 3D render budget spent: show instant crisp left-facing 2x2-SSAA fallback until the
+                // weapon's 3D Gestalt render arrives on a subsequent frame!
+                let rgb = quantize_rgb(slot.rarity_color);
+                return self
+                    .cache
+                    .get_or_render_weapon_fallback_instant(
+                        device,
+                        queue,
+                        slot.weapon_type,
+                        slot.rarity_color,
+                    )
+                    .map(|_| ResolvedKey::WeaponFallback(slot.weapon_type, rgb));
             }
             let family = cell.weapon_family.unwrap_or(WeaponFamily::Pistol);
-            let key = ThumbKey::for_weapon_fallback(family, cell.rarity_color);
+            let rgb = quantize_rgb(cell.rarity_color);
             return self
                 .cache
-                .get_or_render_weapon_fallback(device, queue, family, cell.rarity_color)
-                .map(|_| key);
+                .get_or_render_weapon_fallback_instant(device, queue, family, cell.rarity_color)
+                .map(|_| ResolvedKey::WeaponFallback(family, rgb));
         }
 
         let gear_kind = cell.gear_slot?;
-        let key = ThumbKey::for_gear(gear_kind, cell.rarity_color);
+        let rgb = quantize_rgb(cell.rarity_color);
         self.cache
-            .get_or_render_gear(device, queue, gear_kind, cell.rarity_color)
-            .map(|_| key)
+            .get_or_render_gear_instant(device, queue, gear_kind, cell.rarity_color)
+            .map(|_| ResolvedKey::Gear(gear_kind, rgb))
     }
 }
 
@@ -2703,7 +4268,7 @@ mod tests {
     }
 
     #[test]
-    fn weapon_thumb_framing_fits_all_archetypes_right_facing_and_upright_without_clipping() {
+    fn weapon_thumb_framing_fits_all_archetypes_left_facing_and_upright_without_clipping() {
         let cases = [
             (WeaponFamily::Pistol, 26.0, 6.0, 18.0),
             (WeaponFamily::Smg, 46.0, 8.0, 22.0),
@@ -2718,25 +4283,25 @@ mod tests {
                 compute_weapon_thumb_framing(&visual, WEAPON_THUMB_WIDTH, WEAPON_THUMB_HEIGHT)
                     .expect("framing");
             assert!(framing.view_proj.is_finite());
-            // Zero clipping: all vertices stay within [-0.92, +0.92] NDC (~10% margin).
+            // Zero clipping with tight ~4-5.5 px margin so dilated comic ink stays inside bounds.
             assert!(
-                framing.ndc_min[0] >= -0.92 && framing.ndc_max[0] <= 0.92,
+                framing.ndc_min[0] >= -0.97 && framing.ndc_max[0] <= 0.97,
                 "{fam:?} X NDC out of margin: {:?}",
                 (framing.ndc_min[0], framing.ndc_max[0])
             );
             assert!(
-                framing.ndc_min[1] >= -0.92 && framing.ndc_max[1] <= 0.92,
+                framing.ndc_min[1] >= -0.93 && framing.ndc_max[1] <= 0.93,
                 "{fam:?} Y NDC out of margin: {:?}",
                 (framing.ndc_min[1], framing.ndc_max[1])
             );
-            // Tight fill: at least one axis fills >= 82% of the frame.
+            // Tight fill: at least one axis fills >= 86% of the frame.
             let span_x = framing.ndc_max[0] - framing.ndc_min[0];
             let span_y = framing.ndc_max[1] - framing.ndc_min[1];
             assert!(
-                span_x.max(span_y) >= 1.64,
+                span_x.max(span_y) >= 1.72,
                 "{fam:?} under-filled frame: span=({span_x}, {span_y})"
             );
-            // Orientation: muzzle (-Y local) projects to RIGHT (+X NDC) of stock (+Y local),
+            // BL2 orientation: muzzle (-Y local) projects to LEFT (-X NDC) of stock (+Y local),
             // and scope (+Z local) projects ABOVE (+Y NDC) grip (-Z local).
             let proj_pt = |local: [f64; 3]| -> [f32; 2] {
                 let w = framing.placement.point(local);
@@ -2746,8 +4311,8 @@ mod tests {
             let muzzle = proj_pt([0.0, -f64::from(len_y * 0.5), 0.0]);
             let stock = proj_pt([0.0, f64::from(len_y * 0.5), 0.0]);
             assert!(
-                muzzle[0] > stock[0] + 0.5,
-                "{fam:?} barrel must point right: muzzle={muzzle:?}, stock={stock:?}"
+                muzzle[0] < stock[0] - 0.5,
+                "{fam:?} barrel must point LEFT: muzzle={muzzle:?}, stock={stock:?}"
             );
             let scope = proj_pt([0.0, 0.0, f64::from(height_z * 0.5)]);
             let grip = proj_pt([0.0, 0.0, -f64::from(height_z * 0.5)]);
@@ -2756,6 +4321,39 @@ mod tests {
                 "{fam:?} weapon must be right-side-up: scope={scope:?}, grip={grip:?}"
             );
         }
+    }
+
+    #[test]
+    fn unproject_tilted_stage_rect_round_trips_menu3d_tilt_all_quadrants() {
+        use crate::ui::ClipBounds;
+
+        let tilt = Menu3dTilt::from_movie_pose(11.0, 640.0, 360.0);
+        assert!(tilt.is_active());
+        let cases = [
+            [80.0f32, 90.0, 340.0, 210.0],    // top-left
+            [780.0, 110.0, 1140.0, 240.0],    // top-right
+            [100.0, 420.0, 360.0, 610.0],     // bottom-left
+            [760.0, 440.0, 1120.0, 640.0],    // bottom-right
+            [480.0, 280.0, 820.0, 460.0],     // straddling horizon & origin
+        ];
+        for r in cases {
+            let projected = tilt.project_rect_f32(ClipBounds {
+                x_min: f64::from(r[0]),
+                y_min: f64::from(r[1]),
+                x_max: f64::from(r[2]),
+                y_max: f64::from(r[3]),
+            });
+            let recovered = unproject_tilted_stage_rect(tilt, projected);
+            for k in 0..4 {
+                assert!(
+                    (recovered[k] - r[k]).abs() < 1e-2,
+                    "round-trip mismatch for {r:?}: projected={projected:?}, recovered={recovered:?}"
+                );
+            }
+        }
+        // Identity tilt returns input unchanged.
+        let flat = unproject_tilted_stage_rect(Menu3dTilt::identity(), [10.0, 20.0, 300.0, 140.0]);
+        assert_eq!(flat, [10.0, 20.0, 300.0, 140.0]);
     }
 
     #[test]
@@ -2798,6 +4396,28 @@ mod tests {
             let partial = rgba.chunks_exact(4).filter(|p| p[3] > 10 && p[3] < 240).count();
             assert!(opaque > 1500, "{family:?} fallback icon too sparse: {opaque}");
             assert!(partial > 150, "{family:?} fallback icon lacks anti-aliased edges: {partial}");
+
+            // Confirm left-facing orientation on Pistol: lower grip pixels (bottom 30%) sit to the RIGHT of center.
+            if family == WeaponFamily::Pistol {
+                let mut sum_x = 0.0f64;
+                let mut cnt = 0usize;
+                for y in (WEAPON_THUMB_HEIGHT * 70 / 100)..WEAPON_THUMB_HEIGHT {
+                    for x in 0..WEAPON_THUMB_WIDTH {
+                        let a = rgba[((y * WEAPON_THUMB_WIDTH + x) * 4 + 3) as usize];
+                        if a >= 200 {
+                            sum_x += f64::from(x);
+                            cnt += 1;
+                        }
+                    }
+                }
+                assert!(cnt > 50, "pistol grip should have solid pixels");
+                let grip_mean_x = sum_x / cnt as f64;
+                assert!(
+                    grip_mean_x > f64::from(WEAPON_THUMB_WIDTH) * 0.55,
+                    "left-facing pistol grip must sit on the right half (mean_x={})",
+                    ow_core::fmt::fmt_f(grip_mean_x, 1)
+                );
+            }
         }
     }
 
@@ -3010,7 +4630,7 @@ mod tests {
         });
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let compositor = InventoryThumbCompositor::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let mut compositor = InventoryThumbCompositor::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let _clear = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3032,14 +4652,22 @@ mod tests {
                 ..Default::default()
             });
         }
+        // Top half (y=16..60): occluded item (`apply_occluders = true`); bottom half (y=68..112):
+        // backpack-exempt item (`apply_occluders = false`, matching single-card mode `inventory.js:1195, 1208`).
         compositor.encode(
             &device,
             &queue,
             &mut enc,
             &target_view,
             (w, h),
-            &[ThumbDrawItem::new([16.0, 16.0, 240.0, 112.0], &solid_view, (0, 0))
-                .with_clip(Some([16.0, 16.0, 180.0, 112.0]))],
+            &[
+                ThumbDrawItem::new([16.0, 16.0, 240.0, 60.0], &solid_view, (0, 0))
+                    .with_clip(Some([16.0, 16.0, 180.0, 112.0]))
+                    .with_occluders(true),
+                ThumbDrawItem::new([16.0, 68.0, 240.0, 112.0], &solid_view, (0, 0))
+                    .with_clip(Some([16.0, 16.0, 180.0, 112.0]))
+                    .with_occluders(false),
+            ],
             &[[80.0, 0.0, 130.0, 128.0]],
         );
         queue.submit([enc.finish()]);
@@ -3049,14 +4677,71 @@ mod tests {
             let i = ((y * w + x) * 4) as usize;
             [px[i], px[i + 1], px[i + 2], px[i + 3]]
         };
-        // Visible left strip (x=40): orange!
-        assert!(sample(40, 64)[0] > 200, "visible pixel should be orange: {:?}", sample(40, 64));
-        // Card-occluded middle strip (x=105): background dark blue!
-        assert!(sample(105, 64)[0] < 45, "occluded pixel must be discarded: {:?}", sample(105, 64));
-        // Visible strip right of occluder, inside clip (x=155): orange!
-        assert!(sample(155, 64)[0] > 200, "unoccluded pixel should be orange: {:?}", sample(155, 64));
-        // Clipped strip outside clip_rect x=180..240 (x=210): background dark blue!
-        assert!(sample(210, 64)[0] < 45, "clipped pixel must be discarded: {:?}", sample(210, 64));
+        // Visible left strip (x=40, y=38): orange!
+        assert!(sample(40, 38)[0] > 200, "visible pixel should be orange: {:?}", sample(40, 38));
+        // Card-occluded middle strip on top item (x=105, y=38): background dark blue!
+        assert!(sample(105, 38)[0] < 45, "occluded pixel must be discarded: {:?}", sample(105, 38));
+        // Single-card backpack-exempt bottom item inside occluder X range (x=105, y=90): stays orange!
+        assert!(
+            sample(105, 90)[0] > 200,
+            "single-card exempt backpack cell must NOT be occluded: {:?}",
+            sample(105, 90)
+        );
+        // Visible strip right of occluder, inside clip (x=155, y=38): orange!
+        assert!(sample(155, 38)[0] > 200, "unoccluded pixel should be orange: {:?}", sample(155, 38));
+        // Clipped strip outside clip_rect x=180..240 (x=210, y=38): background dark blue!
+        assert!(sample(210, 38)[0] < 45, "clipped pixel must be discarded: {:?}", sample(210, 38));
+
+        // 4. Verify zero steady-state per-frame GPU allocation/upload churn when using cached bind groups +
+        //    persistent vertex buffer across repeated identical frames (and with 11-deg Menu3dTilt).
+        let mut cached_compositor = InventoryThumbCompositor::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let mut bound_cache = InventoryThumbCache::new(4).with_item_bindings(cached_compositor.item_bindings());
+        bound_cache.begin_frame(4);
+        let shield_key = ThumbKey::for_gear(GearSlotKind::Shield, [0.2, 0.6, 1.0]);
+        assert!(bound_cache.get_or_render_gear(&device, &queue, GearSlotKind::Shield, [0.2, 0.6, 1.0]).is_some());
+        let cached_entry = bound_cache.peek(&shield_key).expect("cached shield");
+        assert!(cached_entry.bind_group.is_some(), "cached entry must prebuild bind_group");
+        let tilt = Menu3dTilt::from_movie_pose(11.0, 640.0, 360.0);
+        for _ in 0..3 {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            cached_compositor.encode_with_tilt(
+                &device,
+                &queue,
+                &mut enc,
+                &target_view,
+                (w, h),
+                &[ThumbDrawItem::from_cached([100.0, 100.0, 400.0, 300.0], cached_entry)],
+                &[],
+                Some(tilt),
+            );
+            queue.submit([enc.finish()]);
+        }
+        assert_eq!(cached_compositor.vertex_buffer_allocations(), 1, "persistent vertex buffer allocates once");
+        assert_eq!(cached_compositor.vertex_buffer_uploads(), 1, "unchanged frames skip vertex upload");
+        assert_eq!(cached_compositor.transient_bind_groups(), 0, "cached bind groups eliminate per-frame creation");
+
+        // 5. Verify InspectWeaponPass renders a synthetic 3D weapon cleanly and caches mesh across orbit/zoom frames.
+        let renderer = WeaponThumbRenderer::new(&device);
+        let mut inspect = InspectWeaponPass::new(
+            &device,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            renderer.shared_pipelines(),
+        );
+        let synth = synthetic_weapon_visual(WeaponFamily::AssaultRifle, 82.0, 9.0, 26.0);
+        let synth_key = ThumbKey::WeaponFallback {
+            family: WeaponFamily::AssaultRifle,
+            rarity_rgb: [255, 160, 30],
+        };
+        assert!(inspect.set_weapon_from_visual(&device, &queue, 42, synth_key.clone(), &synth).expect("load inspect"));
+        assert!(!inspect.set_weapon_from_visual(&device, &queue, 42, synth_key, &synth).expect("cached hit"));
+        let (insp_tex, _) = inspect
+            .render_to_texture(&device, &queue, (320, 180), InspectViewParams::new(25.0, -5.0, 1.15))
+            .expect("inspect render");
+        let insp_px = readback_rgba_texture(&device, &queue, &insp_tex, 320, 180);
+        assert!(
+            insp_px.chunks_exact(4).any(|p| p[0] > 40 || p[1] > 40 || p[2] > 40),
+            "inspect render should produce visible lit weapon + backdrop pixels"
+        );
 
         let errs = errors.lock().expect("errors");
         assert!(errs.is_empty(), "wgpu validation errors: {:?}", *errs);
@@ -3174,12 +4859,15 @@ mod tests {
         let scene = crate::scene::Scene::load(&mut defs, &mut space, &assets, &map).expect("Scene::load Sanctuary");
         let mut library = MaterialLibrary::read(&mut defs, &mut space, &scene);
 
+        let mut compositor = InventoryThumbCompositor::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
         let mut renderer = WeaponThumbRenderer::new(&device);
-        let mut cache = InventoryThumbCache::default();
+        let mut cache = InventoryThumbCache::default().with_item_bindings(compositor.item_bindings());
         cache.begin_frame(32);
 
+        let cold_start = std::time::Instant::now();
         let mut weapon_keys: Vec<ThumbKey> = Vec::with_capacity(all_weapons.len());
         for (idx, slot) in all_weapons.iter().enumerate() {
+            let w_start = std::time::Instant::now();
             let item_id = (idx + 1) as u64;
             let key = ThumbKey::for_weapon(item_id, slot);
             let cached = cache
@@ -3195,12 +4883,18 @@ mod tests {
                     &mut library,
                 )
                 .expect("render 3D weapon thumb");
+            let w_ms = w_start.elapsed().as_secs_f64() * 1000.0;
             assert!(
                 cached.is_3d,
                 "weapon [{}] {} ({:?}) should render 3D Gestalt mesh, not fallback",
                 idx + 1,
                 slot.formatted_title(),
                 slot.weapon_type
+            );
+            assert!(
+                cached.bind_group.is_some(),
+                "weapon [{}] cached entry should carry prebuilt bind_group",
+                idx + 1
             );
             // Verify non-empty rendered alpha on the individual 256x112 thumbnail.
             let thumb_px = readback_rgba_texture(
@@ -3218,20 +4912,33 @@ mod tests {
                 slot.formatted_title()
             );
             eprintln!(
-                "  [3D OK] #{}: {} ({:?}, {}) -> {} covered px",
+                "  [3D OK] #{}: {} ({:?}, {}) -> {} covered px ({} ms)",
                 idx + 1,
                 slot.formatted_title(),
                 slot.weapon_type,
                 slot.rarity_name,
-                covered
+                covered,
+                ow_core::fmt::fmt_f(w_ms, 1)
             );
             weapon_keys.push(key);
         }
+        let cold_total_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+        let (tex_len, tex_hits, tex_misses, tex_evict) = library.decoded_texture_cache_stats();
+        eprintln!(
+            "  [PERF] 7x 3D weapons cold build (incl. readback): {} ms total ({} ms/weapon) | DecodedTextureCache: len={}, hits={}, misses={}, evictions={}",
+            ow_core::fmt::fmt_f(cold_total_ms, 1),
+            ow_core::fmt::fmt_f(cold_total_ms / all_weapons.len() as f64, 1),
+            tex_len,
+            tex_hits,
+            tex_misses,
+            tex_evict
+        );
+        assert!(tex_hits > 0, "shared Master_Gun textures must hit DecodedTextureCache across 7 weapons");
 
-        // Verify cache hit on second lookup incurs 0 new renders.
+        // Verify fast u64 item_id cache hit on second lookup incurs 0 new renders.
         let hits_before = cache.hits();
         let renders_before = cache.renders_this_frame();
-        assert!(cache.get(&weapon_keys[0]).is_some());
+        assert!(cache.get_weapon_by_id(1, &all_weapons[0]).is_some());
         assert_eq!(cache.hits(), hits_before + 1);
         assert_eq!(cache.renders_this_frame(), renders_before);
 
@@ -3347,7 +5054,6 @@ mod tests {
         );
         let sheet_view = sheet_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let compositor = InventoryThumbCompositor::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
         let draw_items: Vec<ThumbDrawItem<'_>> = tile_keys
             .iter()
             .enumerate()
@@ -3373,6 +5079,11 @@ mod tests {
             &[occluder_rect],
         );
         queue.submit([enc.finish()]);
+        assert_eq!(
+            compositor.transient_bind_groups(),
+            0,
+            "all cached thumbnails must reuse prebuilt bind_groups with 0 per-frame creation"
+        );
 
         let final_rgba = readback_rgba_texture(&device, &queue, &sheet_tex, sheet_w, sheet_h);
 
@@ -3396,11 +5107,89 @@ mod tests {
         }
         std::fs::write(&out_path, &png_bytes).expect("write contact sheet PNG");
         eprintln!(
-            "Saved VP-INV2 contact sheet ({}x{}, {} bytes) to {}",
+            "Saved P3 left-facing contact sheet ({}x{}, {} bytes) to {}",
             sheet_w,
             sheet_h,
             png_bytes.len(),
             out_path.display()
+        );
+
+        // 5. Real-install 3D Inspect capture + warm orbit benchmark (reusing shared SkinnedSharedPipelines).
+        let inspect_slot = &all_weapons[0];
+        let inspect_first_start = std::time::Instant::now();
+        let (inspect_tex, _inspect_framing) = renderer
+            .render_inspect_weapon_slot(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                1,
+                inspect_slot,
+                (1280, 720),
+                InspectViewParams::new(10.0, -4.0, 1.10),
+                &mut defs,
+                &mut space,
+                &scene,
+                &mut library,
+            )
+            .expect("render 3D inspect weapon");
+        let inspect_first_ms = inspect_first_start.elapsed().as_secs_f64() * 1000.0;
+
+        // Warm orbit benchmark: 10 frames orbiting yaw/pitch with zero mesh rebuild.
+        let orbit_target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("inspect orbit bench target"),
+            size: wgpu::Extent3d {
+                width: 1280,
+                height: 720,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let orbit_view = orbit_target.create_view(&wgpu::TextureViewDescriptor::default());
+        let orbit_start = std::time::Instant::now();
+        for step in 0..10 {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            renderer
+                .inspect_pass
+                .as_mut()
+                .expect("inspect pass cached")
+                .encode_into_target(
+                    &device,
+                    &queue,
+                    &mut enc,
+                    &orbit_view,
+                    (1280, 720),
+                    InspectViewParams::new(step as f32 * 18.0, -4.0 + step as f32 * 1.5, 1.15),
+                )
+                .expect("orbit frame");
+            queue.submit([enc.finish()]);
+        }
+        let orbit_avg_ms = (orbit_start.elapsed().as_secs_f64() * 1000.0) / 10.0;
+        eprintln!(
+            "  [INSPECT PERF] {} cold load+render: {} ms | 10-frame warm orbit encode avg: {} ms/frame",
+            inspect_slot.formatted_title(),
+            ow_core::fmt::fmt_f(inspect_first_ms, 1),
+            ow_core::fmt::fmt_f(orbit_avg_ms, 3)
+        );
+
+        let inspect_rgba = readback_rgba_texture(&device, &queue, &inspect_tex, 1280, 720);
+        let inspect_png =
+            ow_assets::png::encode(1280, 720, &inspect_rgba).expect("encode inspect PNG");
+        let inspect_path = std::env::var_os("OW_P3_INSPECT_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("ow-host-p3-inspect-weapon.png"));
+        if let Some(parent) = inspect_path.parent() {
+            std::fs::create_dir_all(parent).expect("create inspect dir");
+        }
+        std::fs::write(&inspect_path, &inspect_png).expect("write inspect PNG");
+        eprintln!(
+            "Saved P3 3D Inspect render (1280x720, {} bytes) to {}",
+            inspect_png.len(),
+            inspect_path.display()
         );
 
         let errs = errors.lock().expect("errors");

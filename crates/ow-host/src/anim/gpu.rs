@@ -35,6 +35,7 @@
 //! [`SkinnedMesh::draw_into_depth`]). The game's first-person depth handling is not read; drawing viewmodels in a
 //! dedicated cleared reverse-Z depth layer is a host choice, **UNVERIFIED**.
 
+use std::sync::Once;
 use std::sync::{Arc, Mutex};
 
 use ow_assets::skeletal::SkeletalMesh;
@@ -1335,9 +1336,21 @@ fn upload_texture_asset(
     label: &str,
     asset: &TextureAsset,
     srgb: bool,
+    max_mip_dim: Option<u32>,
 ) -> Option<wgpu::TextureView> {
-    let max_dim = device.limits().max_texture_dimension_2d;
-    let chain = usable_mip_chain(asset, max_dim);
+    let device_max = device.limits().max_texture_dimension_2d;
+    let max_dim = match max_mip_dim {
+        Some(cap) if cap > 0 => device_max.min(cap),
+        _ => device_max,
+    };
+    let mut chain = usable_mip_chain(asset, max_dim);
+    if chain.is_empty() && max_dim < device_max {
+        // Never drop a texture whose only resident mip exceeds `max_mip_dim`: pick its smallest valid mip instead.
+        let full = usable_mip_chain(asset, device_max);
+        if let Some(&last) = full.last() {
+            chain.push(last);
+        }
+    }
     let &first = chain.first()?;
     let width = asset.mips[first].width;
     let height = asset.mips[first].height;
@@ -1384,31 +1397,19 @@ fn upload_texture_asset(
     Some(texture.create_view(&Default::default()))
 }
 
-#[derive(Debug, Clone, Copy)]
-struct DrawSection {
-    material: usize,
-    index_start: u32,
-    index_end: u32,
-}
-
-/// A skeletal mesh on the GPU: its bind vertices, static UVs, bone palette, skinned output, per-section material
-/// bind groups, and the compute + render pipelines.
-pub struct SkinnedMesh {
-    vertex_count: u32,
-    bone_count: usize,
-    palette: wgpu::Buffer,
-    out: wgpu::Buffer,
-    uvs: wgpu::Buffer,
-    indices: wgpu::Buffer,
-    sections: Vec<DrawSection>,
-    /// Kept with the mesh; the compute bind group reads it.
-    params: wgpu::Buffer,
+/// Shared compiled GPU pipelines, bind group layouts, address samplers, and 1x1 canonical fallback textures reused
+/// across multiple [`SkinnedMesh`] instances targeting `target_format`.
+///
+/// Compiling the skinned compute + `Master_Gun` render pipelines once and sharing them via `Arc` eliminates
+/// redundant WGSL shader/PSO compilations when rendering weapon thumbnails and 3D Inspect meshes.
+pub struct SkinnedSharedPipelines {
+    target_format: wgpu::TextureFormat,
+    _shader: wgpu::ShaderModule,
+    compute_layout: wgpu::BindGroupLayout,
     compute: wgpu::ComputePipeline,
-    compute_group: wgpu::BindGroup,
-    draw: wgpu::RenderPipeline,
-    globals: wgpu::Buffer,
-    globals_group: wgpu::BindGroup,
+    globals_layout: wgpu::BindGroupLayout,
     material_layout: wgpu::BindGroupLayout,
+    draw: wgpu::RenderPipeline,
     samplers: [[wgpu::Sampler; 3]; 3],
     dummy_srgb_tex: wgpu::Texture,
     dummy_srgb: wgpu::TextureView,
@@ -1421,6 +1422,272 @@ pub struct SkinnedMesh {
     dummy_transparent_decal_tex: wgpu::Texture,
     dummy_transparent_decal: wgpu::TextureView,
     default_material_group: wgpu::BindGroup,
+    dummies_initialized: Once,
+}
+
+impl SkinnedSharedPipelines {
+    /// Compiles the skinned compute & render pipelines and allocates shared samplers + 1x1 dummy textures once
+    /// for `format`.
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("skin shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("skin compute"),
+            entries: &[
+                storage(0, true),
+                storage(1, true),
+                storage(2, true),
+                storage(3, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let compute_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("skin compute"),
+                bind_group_layouts: &[Some(&compute_layout)],
+                immediate_size: 0,
+            });
+        let compute = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("skin compute"),
+            layout: Some(&compute_pipeline_layout),
+            module: &shader,
+            entry_point: Some("cs_main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("skin globals"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let samp_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("skin material"),
+            entries: &[
+                tex_entry(0),
+                tex_entry(1),
+                tex_entry(2),
+                tex_entry(3),
+                tex_entry(4),
+                tex_entry(5),
+                tex_entry(6),
+                samp_entry(7),
+                samp_entry(8),
+                samp_entry(9),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let samplers = create_address_samplers(device);
+        let repeat_sampler = &samplers[0][0];
+        let (dummy_srgb_tex, dummy_srgb) = create_dummy_texture(device, "skin dummy srgb", true);
+        let (dummy_flat_normal_tex, dummy_flat_normal) =
+            create_dummy_texture(device, "skin dummy flat normal", false);
+        let (dummy_zero_masks_tex, dummy_zero_masks) =
+            create_dummy_texture(device, "skin dummy zero masks", false);
+        let (dummy_identity_pattern_tex, dummy_identity_pattern) =
+            create_dummy_texture(device, "skin dummy identity pattern", true);
+        let (dummy_transparent_decal_tex, dummy_transparent_decal) =
+            create_dummy_texture(device, "skin dummy transparent decal", true);
+        let default_material_group = SkinnedMesh::make_material_group(
+            device,
+            &material_layout,
+            repeat_sampler,
+            repeat_sampler,
+            repeat_sampler,
+            &dummy_srgb,
+            &dummy_flat_normal,
+            &dummy_srgb,
+            &dummy_zero_masks,
+            &dummy_identity_pattern,
+            &dummy_transparent_decal,
+            &dummy_srgb,
+            &pack_material_uniform(
+                SKIN_COLOR,
+                [0.0; 3],
+                -1.0,
+                [0.0, 0.0, 0.0, 1.0],
+                None,
+                false,
+                false,
+                false,
+                false,
+                DEFAULT_SKINNED_INK_STRENGTH,
+                DEFAULT_SKINNED_SPECULAR_INTENSITY,
+                DEFAULT_SKINNED_SPECULAR_POWER,
+                0.0,
+                DEFAULT_SKINNED_RIM_STRENGTH,
+            ),
+        );
+        let draw_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("skin draw"),
+            bind_group_layouts: &[Some(&globals_layout), Some(&material_layout)],
+            immediate_size: 0,
+        });
+        let draw = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("skin draw"),
+            layout: Some(&draw_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: OUT_VERTEX_BYTES,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: UV_VERTEX_BYTES,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![3 => Float32x2, 4 => Float32x2],
+                    }),
+                ],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: crate::render::FRONT_FACE,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        Self {
+            target_format: format,
+            _shader: shader,
+            compute_layout,
+            compute,
+            globals_layout,
+            material_layout,
+            draw,
+            samplers,
+            dummy_srgb_tex,
+            dummy_srgb,
+            dummy_flat_normal_tex,
+            dummy_flat_normal,
+            dummy_zero_masks_tex,
+            dummy_zero_masks,
+            dummy_identity_pattern_tex,
+            dummy_identity_pattern,
+            dummy_transparent_decal_tex,
+            dummy_transparent_decal,
+            default_material_group,
+            dummies_initialized: Once::new(),
+        }
+    }
+
+    /// Target colour attachment format this shared pipeline set was compiled for.
+    pub fn target_format(&self) -> wgpu::TextureFormat {
+        self.target_format
+    }
+
+    /// Uploads the 5 canonical 1x1 fallback textures at most once per [`SkinnedSharedPipelines`] instance.
+    pub fn ensure_dummy_textures_initialized(&self, queue: &wgpu::Queue) {
+        self.dummies_initialized.call_once(|| {
+            write_1x1_rgba(queue, &self.dummy_srgb_tex, [0, 0, 0, 255]);
+            write_1x1_rgba(queue, &self.dummy_flat_normal_tex, FLAT_NORMAL);
+            write_1x1_rgba(queue, &self.dummy_zero_masks_tex, [0, 0, 0, 255]);
+            write_1x1_rgba(queue, &self.dummy_identity_pattern_tex, [255, 255, 255, 255]);
+            write_1x1_rgba(queue, &self.dummy_transparent_decal_tex, [0, 0, 0, 0]);
+        });
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DrawSection {
+    material: usize,
+    index_start: u32,
+    index_end: u32,
+}
+
+/// A skeletal mesh on the GPU: its bind vertices, static UVs, bone palette, skinned output, per-section material
+/// bind groups, and shared compute + render pipelines.
+pub struct SkinnedMesh {
+    vertex_count: u32,
+    bone_count: usize,
+    palette: wgpu::Buffer,
+    out: wgpu::Buffer,
+    uvs: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    sections: Vec<DrawSection>,
+    /// Kept with the mesh; the compute bind group reads it.
+    params: wgpu::Buffer,
+    compute_group: wgpu::BindGroup,
+    globals: wgpu::Buffer,
+    globals_group: wgpu::BindGroup,
+    shared: Arc<SkinnedSharedPipelines>,
     material_groups: Vec<wgpu::BindGroup>,
     depth: Option<(wgpu::TextureView, u32, u32)>,
     color: [f32; 3],
@@ -1434,6 +1701,17 @@ impl SkinnedMesh {
     pub fn new(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
+        mesh: &SkeletalMesh,
+        normals: &[[f32; 3]],
+    ) -> Result<SkinnedMesh, String> {
+        let shared = Arc::new(SkinnedSharedPipelines::new(device, format));
+        Self::new_with_shared_flat(device, shared, mesh, normals)
+    }
+
+    /// Uploads `mesh` (with its bind `normals`) in flat colour mode reusing precompiled [`SkinnedSharedPipelines`].
+    pub fn new_with_shared_flat(
+        device: &wgpu::Device,
+        shared: Arc<SkinnedSharedPipelines>,
         mesh: &SkeletalMesh,
         normals: &[[f32; 3]],
     ) -> Result<SkinnedMesh, String> {
@@ -1583,42 +1861,9 @@ impl SkinnedMesh {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("skin shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
-        let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("skin compute"),
-            entries: &[
-                storage(0, true),
-                storage(1, true),
-                storage(2, true),
-                storage(3, false),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
         let compute_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("skin compute"),
-            layout: &compute_layout,
+            layout: &shared.compute_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -1642,182 +1887,21 @@ impl SkinnedMesh {
                 },
             ],
         });
-        let compute_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("skin compute"),
-                bind_group_layouts: &[Some(&compute_layout)],
-                immediate_size: 0,
-            });
-        let compute = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("skin compute"),
-            layout: Some(&compute_pipeline_layout),
-            module: &shader,
-            entry_point: Some("cs_main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("skin globals"),
             size: GLOBALS_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("skin globals"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
         let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("skin globals"),
-            layout: &globals_layout,
+            layout: &shared.globals_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: globals.as_entire_binding(),
             }],
         });
-        let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let samp_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-            count: None,
-        };
-        let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("skin material"),
-            entries: &[
-                tex_entry(0),
-                tex_entry(1),
-                tex_entry(2),
-                tex_entry(3),
-                tex_entry(4),
-                tex_entry(5),
-                tex_entry(6),
-                samp_entry(7),
-                samp_entry(8),
-                samp_entry(9),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 10,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let samplers = create_address_samplers(device);
-        let repeat_sampler = &samplers[0][0];
-        let (dummy_srgb_tex, dummy_srgb) = create_dummy_texture(device, "skin dummy srgb", true);
-        let (dummy_flat_normal_tex, dummy_flat_normal) =
-            create_dummy_texture(device, "skin dummy flat normal", false);
-        let (dummy_zero_masks_tex, dummy_zero_masks) =
-            create_dummy_texture(device, "skin dummy zero masks", false);
-        let (dummy_identity_pattern_tex, dummy_identity_pattern) =
-            create_dummy_texture(device, "skin dummy identity pattern", true);
-        let (dummy_transparent_decal_tex, dummy_transparent_decal) =
-            create_dummy_texture(device, "skin dummy transparent decal", true);
-        let default_material_group = Self::make_material_group(
-            device,
-            &material_layout,
-            repeat_sampler,
-            repeat_sampler,
-            repeat_sampler,
-            &dummy_srgb,
-            &dummy_flat_normal,
-            &dummy_srgb,
-            &dummy_zero_masks,
-            &dummy_identity_pattern,
-            &dummy_transparent_decal,
-            &dummy_srgb,
-            &pack_material_uniform(
-                SKIN_COLOR,
-                [0.0; 3],
-                -1.0,
-                [0.0, 0.0, 0.0, 1.0],
-                None,
-                false,
-                false,
-                false,
-                false,
-                DEFAULT_SKINNED_INK_STRENGTH,
-                DEFAULT_SKINNED_SPECULAR_INTENSITY,
-                DEFAULT_SKINNED_SPECULAR_POWER,
-                0.0,
-                DEFAULT_SKINNED_RIM_STRENGTH,
-            ),
-        );
 
-        let draw_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("skin draw"),
-            bind_group_layouts: &[Some(&globals_layout), Some(&material_layout)],
-            immediate_size: 0,
-        });
-        let draw = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("skin draw"),
-            layout: Some(&draw_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: OUT_VERTEX_BYTES,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: UV_VERTEX_BYTES,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![3 => Float32x2, 4 => Float32x2],
-                    }),
-                ],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: crate::render::FRONT_FACE,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
         Ok(SkinnedMesh {
             vertex_count,
             bone_count,
@@ -1827,24 +1911,10 @@ impl SkinnedMesh {
             indices,
             sections,
             params,
-            compute,
             compute_group,
-            draw,
             globals,
             globals_group,
-            material_layout,
-            samplers,
-            dummy_srgb_tex,
-            dummy_srgb,
-            dummy_flat_normal_tex,
-            dummy_flat_normal,
-            dummy_zero_masks_tex,
-            dummy_zero_masks,
-            dummy_identity_pattern_tex,
-            dummy_identity_pattern,
-            dummy_transparent_decal_tex,
-            dummy_transparent_decal,
-            default_material_group,
+            shared,
             material_groups: Vec::new(),
             depth: None,
             color: SKIN_COLOR,
@@ -1892,6 +1962,36 @@ impl SkinnedMesh {
         normals: Option<&[[f32; 3]]>,
         materials: &[SkinnedMaterialSpec],
     ) -> Result<SkinnedMesh, String> {
+        let shared = Arc::new(SkinnedSharedPipelines::new(device, format));
+        Self::new_with_shared_pipelines(device, queue, shared, mesh, normals, materials)
+    }
+
+    /// Uploads `mesh` with extended per-section [`SkinnedMaterialSpec`]s reusing precompiled
+    /// [`SkinnedSharedPipelines`] (zero shader/PSO recompilation).
+    pub fn new_with_shared_pipelines(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: Arc<SkinnedSharedPipelines>,
+        mesh: &SkeletalMesh,
+        normals: Option<&[[f32; 3]]>,
+        materials: &[SkinnedMaterialSpec],
+    ) -> Result<SkinnedMesh, String> {
+        Self::new_with_shared_pipelines_and_mip_cap(device, queue, shared, mesh, normals, materials, None)
+    }
+
+    /// Uploads `mesh` with extended per-section [`SkinnedMaterialSpec`]s reusing precompiled
+    /// [`SkinnedSharedPipelines`] and capping uploaded texture mip dimensions to `max_mip_dim` (e.g. `Some(256)`
+    /// for `256x112` thumbnails to skip uploading 1024²/2048² mips).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_shared_pipelines_and_mip_cap(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: Arc<SkinnedSharedPipelines>,
+        mesh: &SkeletalMesh,
+        normals: Option<&[[f32; 3]]>,
+        materials: &[SkinnedMaterialSpec],
+        max_mip_dim: Option<u32>,
+    ) -> Result<SkinnedMesh, String> {
         let computed;
         let normals = match normals {
             Some(n) => n,
@@ -1900,9 +2000,14 @@ impl SkinnedMesh {
                 &computed
             }
         };
-        let mut gpu = Self::new(device, format, mesh, normals)?;
-        gpu.set_section_material_specs(device, queue, materials)?;
+        let mut gpu = Self::new_with_shared_flat(device, shared, mesh, normals)?;
+        gpu.set_section_material_specs_with_mip_cap(device, queue, materials, max_mip_dim)?;
         Ok(gpu)
+    }
+
+    /// Returns the shared pipeline bundle backing this mesh.
+    pub fn shared_pipelines(&self) -> &Arc<SkinnedSharedPipelines> {
+        &self.shared
     }
 
     /// Replaces the per-section material bind groups (indexed by `SkinSection::material`). Passing an empty slice
@@ -1924,6 +2029,18 @@ impl SkinnedMesh {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         materials: &[SkinnedMaterialSpec],
+    ) -> Result<(), String> {
+        self.set_section_material_specs_with_mip_cap(device, queue, materials, None)
+    }
+
+    /// Replaces the per-section material bind groups using extended [`SkinnedMaterialSpec`] inputs with an optional
+    /// maximum uploaded mip dimension (`max_mip_dim`, e.g. `Some(256)` for small thumbnails).
+    pub fn set_section_material_specs_with_mip_cap(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        materials: &[SkinnedMaterialSpec],
+        max_mip_dim: Option<u32>,
     ) -> Result<(), String> {
         // Validate every material input upfront before mutating GPU bind groups.
         for (i, spec) in materials.iter().enumerate() {
@@ -1964,36 +2081,32 @@ impl SkinnedMesh {
                 ));
             }
         }
-        // Populate canonical 1x1 fallback textures (flat normal [128,128,255,255], zero masks, identity pattern, transparent decal).
-        write_1x1_rgba(queue, &self.dummy_srgb_tex, [0, 0, 0, 255]);
-        write_1x1_rgba(queue, &self.dummy_flat_normal_tex, FLAT_NORMAL);
-        write_1x1_rgba(queue, &self.dummy_zero_masks_tex, [0, 0, 0, 255]);
-        write_1x1_rgba(queue, &self.dummy_identity_pattern_tex, [255, 255, 255, 255]);
-        write_1x1_rgba(queue, &self.dummy_transparent_decal_tex, [0, 0, 0, 0]);
+        // Populate canonical 1x1 fallback textures once per shared pipeline set.
+        self.shared.ensure_dummy_textures_initialized(queue);
 
         let mut groups = Vec::with_capacity(materials.len());
         for (i, spec) in materials.iter().enumerate() {
             let mat = &spec.base;
             let uploaded_diff = mat.diffuse.as_ref().and_then(|t| {
-                upload_texture_asset(device, queue, &format!("skin diff[{i}]"), t, true)
+                upload_texture_asset(device, queue, &format!("skin diff[{i}]"), t, true, max_mip_dim)
             });
             let uploaded_norm = mat.normal.as_ref().and_then(|t| {
-                upload_texture_asset(device, queue, &format!("skin norm[{i}]"), t, false)
+                upload_texture_asset(device, queue, &format!("skin norm[{i}]"), t, false, max_mip_dim)
             });
             let uploaded_emis = mat.emissive.as_ref().and_then(|t| {
-                upload_texture_asset(device, queue, &format!("skin emis[{i}]"), t, true)
+                upload_texture_asset(device, queue, &format!("skin emis[{i}]"), t, true, max_mip_dim)
             });
             let uploaded_masks = spec.masks.as_ref().and_then(|t| {
-                upload_texture_asset(device, queue, &format!("skin masks[{i}]"), t, false)
+                upload_texture_asset(device, queue, &format!("skin masks[{i}]"), t, false, max_mip_dim)
             });
             let uploaded_pattern = spec.pattern.as_ref().and_then(|t| {
-                upload_texture_asset(device, queue, &format!("skin pattern[{i}]"), t, true)
+                upload_texture_asset(device, queue, &format!("skin pattern[{i}]"), t, true, max_mip_dim)
             });
             let uploaded_decal = spec.decal.as_ref().and_then(|t| {
-                upload_texture_asset(device, queue, &format!("skin decal[{i}]"), t, true)
+                upload_texture_asset(device, queue, &format!("skin decal[{i}]"), t, true, max_mip_dim)
             });
             let uploaded_reflect = spec.reflect.as_ref().and_then(|t| {
-                upload_texture_asset(device, queue, &format!("skin reflect[{i}]"), t, true)
+                upload_texture_asset(device, queue, &format!("skin reflect[{i}]"), t, true, max_mip_dim)
             });
 
             let use_diff = if uploaded_diff.is_some() { 1.0 } else { 0.0 };
@@ -2037,21 +2150,21 @@ impl SkinnedMesh {
                 spec.rim_strength,
             );
 
-            let diff_view = uploaded_diff.as_ref().unwrap_or(&self.dummy_srgb);
-            let norm_view = uploaded_norm.as_ref().unwrap_or(&self.dummy_flat_normal);
-            let emis_view = uploaded_emis.as_ref().unwrap_or(&self.dummy_srgb);
-            let masks_view = uploaded_masks.as_ref().unwrap_or(&self.dummy_zero_masks);
-            let pat_view = uploaded_pattern.as_ref().unwrap_or(&self.dummy_identity_pattern);
-            let dec_view = uploaded_decal.as_ref().unwrap_or(&self.dummy_transparent_decal);
-            let refl_view = uploaded_reflect.as_ref().unwrap_or(&self.dummy_srgb);
-            let pat_samp = &self.samplers[address_mode_index(spec.pattern_address[0])]
+            let diff_view = uploaded_diff.as_ref().unwrap_or(&self.shared.dummy_srgb);
+            let norm_view = uploaded_norm.as_ref().unwrap_or(&self.shared.dummy_flat_normal);
+            let emis_view = uploaded_emis.as_ref().unwrap_or(&self.shared.dummy_srgb);
+            let masks_view = uploaded_masks.as_ref().unwrap_or(&self.shared.dummy_zero_masks);
+            let pat_view = uploaded_pattern.as_ref().unwrap_or(&self.shared.dummy_identity_pattern);
+            let dec_view = uploaded_decal.as_ref().unwrap_or(&self.shared.dummy_transparent_decal);
+            let refl_view = uploaded_reflect.as_ref().unwrap_or(&self.shared.dummy_srgb);
+            let pat_samp = &self.shared.samplers[address_mode_index(spec.pattern_address[0])]
                 [address_mode_index(spec.pattern_address[1])];
-            let dec_samp = &self.samplers[address_mode_index(spec.decal_address[0])]
+            let dec_samp = &self.shared.samplers[address_mode_index(spec.decal_address[0])]
                 [address_mode_index(spec.decal_address[1])];
             groups.push(Self::make_material_group(
                 device,
-                &self.material_layout,
-                &self.samplers[0][0],
+                &self.shared.material_layout,
+                &self.shared.samplers[0][0],
                 pat_samp,
                 dec_samp,
                 diff_view,
@@ -2189,7 +2302,7 @@ impl SkinnedMesh {
             label: Some("skin"),
             timestamp_writes: None,
         });
-        pass.set_pipeline(&self.compute);
+        pass.set_pipeline(&self.shared.compute);
         pass.set_bind_group(0, &self.compute_group, &[]);
         pass.dispatch_workgroups(self.vertex_count.div_ceil(WORKGROUP), 1, 1);
         Ok(())
@@ -2340,7 +2453,7 @@ impl SkinnedMesh {
         if self.sections.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.draw);
+        pass.set_pipeline(&self.shared.draw);
         pass.set_bind_group(0, &self.globals_group, &[]);
         pass.set_vertex_buffer(0, self.out.slice(..));
         pass.set_vertex_buffer(1, self.uvs.slice(..));
@@ -2349,7 +2462,7 @@ impl SkinnedMesh {
             let mat_group = self
                 .material_groups
                 .get(sec.material)
-                .unwrap_or(&self.default_material_group);
+                .unwrap_or(&self.shared.default_material_group);
             pass.set_bind_group(1, mat_group, &[]);
             pass.draw_indexed(sec.index_start..sec.index_end, 0, 0..1);
         }
