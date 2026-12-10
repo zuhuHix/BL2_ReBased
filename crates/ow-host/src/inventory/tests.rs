@@ -1065,3 +1065,208 @@ fn cancel_or_close_clears_standalone_compare_before_closing() {
     assert!(inv.cancel_or_close().is_some());
     assert!(!inv.is_open());
 }
+
+#[test]
+fn apply_rolled_gear_replaces_slots_preserves_weapons_assigns_ids_and_publishes_views() {
+    let extra_gun = synth_weapon(
+        "Repeater",
+        "Vladof",
+        WeaponFamily::Pistol,
+        "Rare",
+        8,
+        140,
+        36.0,
+        None,
+        0.15,
+        1.9,
+        18,
+    );
+    let mut inv = InventoryState::with_starter_items(8, vec![extra_gun]);
+    inv.open(Some(0));
+    let rev_before = inv.revision;
+
+    let shield = GearCardData::new(
+        0,
+        GearSlotKind::Shield,
+        "Rolled Synth Ward",
+        "Anshin",
+        "Epic",
+        8,
+        340,
+        vec![
+            GearStatRow::new("capacity", "Capacity", 412.0, "412", 0, Some(true)),
+            GearStatRow::new("rechargerate", "Recharge Rate", 62.0, "62", 0, Some(true)),
+            GearStatRow::new("rechargedelay", "Recharge Delay", 2.1, "2.1", 1, Some(false)),
+        ],
+        Some("Rolled shield note.".to_string()),
+    )
+    .with_visual(GearVisualSpec {
+        gestalt_def_path: Some("Syn.GestaltDef_Shields".to_string()),
+        gestalt_mesh_path: None,
+        gestalt_fragments: vec!["Body_Synth".to_string(), "Battery_Synth".to_string()],
+        skeletal_mesh_path: None,
+        material_path: Some("Syn.Mati_ShieldSynth".to_string()),
+    });
+
+    let grenade = GearCardData::new(
+        0,
+        GearSlotKind::GrenadeMod,
+        "Rolled Arc Burst",
+        "Maliwan",
+        "Rare",
+        8,
+        290,
+        vec![
+            GearStatRow::new("damage", "Grenade Damage", 310.0, "310", 0, Some(true)),
+            GearStatRow::new("blastradius", "Blast Radius", 440.0, "440", 0, Some(true)),
+            GearStatRow::new("fusetime", "Fuse Time", 1.1, "1.1", 1, Some(false)),
+        ],
+        Some("Shock burst.".to_string()),
+    )
+    .with_element(Some("shock".to_string()))
+    .with_fun_stats_markup(Some("\u{2022} <font color=\"#FFFFFF\">Shock burst.</font>".to_string()));
+
+    let class_mod = GearCardData::new(
+        0,
+        GearSlotKind::ClassMod,
+        "Rolled Swift Binder Class Mod",
+        "Maliwan",
+        "Rare",
+        8,
+        310,
+        vec![
+            GearStatRow::new("cooldownrate", "Cooldown Rate", 22.0, "+22%", 0, Some(true)),
+            GearStatRow::new("wreck", "Wreck Skill", 2.0, "+2", 0, Some(true)),
+        ],
+        None,
+    );
+
+    let relic = GearCardData::new(
+        0,
+        GearSlotKind::Relic,
+        "Rolled Focus Relic",
+        "Eridian",
+        "Uncommon",
+        8,
+        215,
+        vec![GearStatRow::new(
+            "cooldownrate",
+            "Cooldown Rate",
+            19.0,
+            "+19%",
+            0,
+            Some(true),
+        )],
+        None,
+    );
+
+    let backup_shield = GearCardData::new(
+        0,
+        GearSlotKind::Shield,
+        "Rolled Backup Turtle",
+        "Pangolin",
+        "Rare",
+        8,
+        380,
+        vec![GearStatRow::new("capacity", "Capacity", 520.0, "520", 0, Some(true))],
+        None,
+    );
+
+    let rolled = RolledStarterGear::new([shield, grenade, class_mod, relic], vec![backup_shield]);
+    inv.apply_rolled_gear(rolled);
+
+    assert!(inv.revision > rev_before, "apply_rolled_gear must bump revision");
+    assert_eq!(inv.used(), 2, "1 preserved backpack weapon + 1 rolled backup shield");
+    assert!(
+        inv.backpack.iter().any(|i| i.is_weapon() && i.title() == "Vladof Repeater"),
+        "existing backpack weapon must be preserved"
+    );
+    assert!(
+        inv.backpack.iter().any(|i| !i.is_weapon() && i.title() == "Rolled Backup Turtle"),
+        "rolled backup gear must replace old hardcoded starter backup gear"
+    );
+
+    // Every equipped and backpack gear item must have a distinct non-zero ID.
+    let mut ids = std::collections::BTreeSet::new();
+    for kind in GearSlotKind::ALL {
+        let g = inv.equipped_gear[kind.index()].as_ref().expect("equipped slot");
+        assert!(g.id > 0);
+        assert!(ids.insert(g.id), "duplicate gear id {}", g.id);
+    }
+    for item in &inv.backpack {
+        assert!(item.id() > 0);
+        assert!(ids.insert(item.id()), "duplicate backpack id {}", item.id());
+    }
+
+    // Overlay view surfaces element, fun_stats_markup, and custom part-driven GearVisualSpec.
+    let view = inv.build_overlay_view(None, 500, 8, 8, &[100; 6], &[200; 6]).unwrap();
+    let eq_shield = view.equipped_gear[GearSlotKind::Shield.index()].as_ref().unwrap();
+    assert_eq!(eq_shield.title, "Rolled Synth Ward");
+    let vis = view.gear_visual(eq_shield.id).expect("shield visual spec");
+    assert_eq!(vis.gestalt_fragments, vec!["Body_Synth", "Battery_Synth"]);
+
+    let eq_gren = view.equipped_gear[GearSlotKind::GrenadeMod.index()].as_ref().unwrap();
+    assert_eq!(eq_gren.element.as_deref(), Some("shock"));
+    assert_eq!(
+        eq_gren.fun_stats_markup.as_deref(),
+        Some("\u{2022} <font color=\"#FFFFFF\">Shock burst.</font>")
+    );
+
+    // r1 Finding #2: reserved weapon IDs (`1..=4`) and existing backpack weapon IDs must be reassigned,
+    // and active pending transfers + Inspect state must be cleared cleanly.
+    let existing_weapon_id = inv
+        .backpack
+        .iter()
+        .find(|i| i.is_weapon())
+        .expect("preserved backpack weapon")
+        .id();
+    inv.pending_equip_source_id = Some(existing_weapon_id);
+    inv.pending_equip_target_slot = Some(0);
+    inv.pending_equip_gear_slot = Some(GearSlotKind::Shield);
+    inv.compare_active = true;
+    inv.inspect_open = true;
+    inv.inspect_yaw_deg = 42.0;
+    inv.inspect_pitch_deg = -12.0;
+    inv.inspect_zoom = 1.5;
+
+    let colliding = RolledStarterGear::new(
+        [
+            GearCardData::new(1, GearSlotKind::Shield, "S1", "Anshin", "Common", 5, 100, vec![], None),
+            GearCardData::new(2, GearSlotKind::GrenadeMod, "G2", "Vladof", "Common", 5, 100, vec![], None),
+            GearCardData::new(3, GearSlotKind::ClassMod, "C3", "Maliwan", "Common", 5, 100, vec![], None),
+            GearCardData::new(4, GearSlotKind::Relic, "R4", "Eridian", "Common", 5, 100, vec![], None),
+        ],
+        vec![GearCardData::new(
+            existing_weapon_id,
+            GearSlotKind::Shield,
+            "CollideWithWeapon",
+            "Pangolin",
+            "Common",
+            5,
+            100,
+            vec![],
+            None,
+        )],
+    );
+    inv.apply_rolled_gear(colliding);
+
+    assert_eq!(inv.pending_equip_source_id, None);
+    assert_eq!(inv.pending_equip_target_slot, None);
+    assert_eq!(inv.pending_equip_gear_slot, None);
+    assert!(!inv.compare_active);
+    assert!(!inv.inspect_open);
+    assert_eq!(inv.inspect_yaw_deg, 0.0);
+    assert_eq!(inv.inspect_pitch_deg, 0.0);
+    assert_eq!(inv.inspect_zoom, INSPECT_ZOOM_DEFAULT);
+
+    let mut all_ids = std::collections::BTreeSet::new();
+    for kind in GearSlotKind::ALL {
+        let g = inv.equipped_gear[kind.index()].as_ref().unwrap();
+        assert!(g.id > MAX_LOADOUT_SLOTS as u64, "equipped gear id {} collided with reserved weapon IDs", g.id);
+        assert!(all_ids.insert(g.id), "duplicate equipped gear id {}", g.id);
+    }
+    for item in &inv.backpack {
+        assert!(item.id() > MAX_LOADOUT_SLOTS as u64, "backpack id {} collided with reserved weapon IDs", item.id());
+        assert!(all_ids.insert(item.id()), "duplicate backpack id {}", item.id());
+    }
+}
