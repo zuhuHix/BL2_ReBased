@@ -121,13 +121,16 @@ impl DamageElement {
     /// Infers a [`DamageElement`] from a card element name, `EDamageType` enum text, or `DamageTypeDefinition` path.
     pub fn from_str_lossy(raw: &str) -> DamageElement {
         let lower = raw.trim().to_ascii_lowercase();
+        let has_amp_token = lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "amp");
         if lower.contains("explosive") {
             DamageElement::Explosive
         } else if lower.contains("corrosive") || lower.contains("acid") {
             DamageElement::Corrosive
         } else if lower.contains("shock") || lower.contains("electric") {
             DamageElement::Shock
-        } else if lower.contains("slag") || lower.contains("amp") {
+        } else if lower.contains("slag") || has_amp_token {
             DamageElement::Slag
         } else if lower.contains("fire") || lower.contains("incendiary") || lower.contains("ignite") {
             DamageElement::Fire
@@ -542,8 +545,12 @@ fn eval_init_struct_constant(value: &PropValue) -> Option<(f64, f64, bool)> {
     };
     let base_const = prop_f64(fields, "BaseValueConstant").unwrap_or(0.0);
     let scale_const = prop_f64(fields, "BaseValueScaleConstant").unwrap_or(1.0);
+    let product = base_const * scale_const;
+    if !product.is_finite() {
+        return None;
+    }
     let has_attr = matches!(find_prop(fields, "BaseValueAttribute"), Some(PropValue::Object(r)) if *r != 0);
-    Some((base_const * scale_const, scale_const, has_attr))
+    Some((product, scale_const, has_attr))
 }
 
 fn prop_init_constant(entries: &[PropEntry], name: &str) -> Option<f64> {
@@ -658,10 +665,6 @@ fn read_falloff_and_element(
     let Some(dt_path) = damage_type_path else {
         return (falloff, element);
     };
-    let inferred = DamageElement::from_str_lossy(dt_path);
-    if inferred != DamageElement::Normal {
-        element = inferred;
-    }
     let dt_fields = read_fields_with_defaults(pkg, defaults_pkg, dt_path, typer);
     if let Some(v) = prop_f64(&dt_fields, "MaxDamageRadius") {
         falloff.max_damage_radius = v;
@@ -672,10 +675,13 @@ fn read_falloff_and_element(
     if let Some(v) = prop_f64(&dt_fields, "MinDamagePercent") {
         falloff.min_damage_percent = v;
     }
+    // Check explicit DamageType enum before path-name heuristics so `DAMAGE_TYPE_Normal` wins over incidental path text.
     if let Some(dt_enum) = prop_text(&dt_fields, "DamageType") {
-        let e = DamageElement::from_str_lossy(dt_enum);
-        if e != DamageElement::Normal {
-            element = e;
+        element = DamageElement::from_str_lossy(dt_enum);
+    } else {
+        let inferred = DamageElement::from_str_lossy(dt_path);
+        if inferred != DamageElement::Normal {
+            element = inferred;
         }
     }
     (falloff, element)
@@ -736,10 +742,14 @@ fn extract_splash_from_explode_behavior(
     typer: &SchemaTyper,
 ) -> SplashSpec {
     let fields = read_fields_with_defaults(pkg, defaults_pkg, behavior_path, typer);
-    let raw_radius = prop_init_constant(&fields, "DamageRadiusFormula").unwrap_or(0.0);
+    let raw_radius = prop_init_constant(&fields, "DamageRadiusFormula")
+        .filter(|&r| r.is_finite() && r >= 0.0)
+        .unwrap_or(0.0);
     let radius = explosion_radius(raw_radius);
     let full_damage = prop_bool(&fields, "bDisableRadiusDamageFalloff").unwrap_or(false);
-    let momentum = prop_init_constant(&fields, "MomentumFormula").unwrap_or(0.0);
+    let momentum = prop_init_constant(&fields, "MomentumFormula")
+        .filter(|&m| m.is_finite())
+        .unwrap_or(0.0);
 
     // DamageFormula: attribute-backed formulas (e.g. WeaponDamage * 0.8) carry the scale in BaseValueScaleConstant;
     // pure constants convert to a ratio against card_damage when positive, else default to 1.0.
@@ -747,8 +757,9 @@ fn extract_splash_from_explode_behavior(
         Some((const_val, scale_const, has_attr)) => {
             if has_attr {
                 if scale_const.is_finite() && scale_const > 0.0 { scale_const } else { 1.0 }
-            } else if const_val > 0.0 && card_damage.is_finite() && card_damage > 0.0 {
-                const_val / card_damage
+            } else if const_val.is_finite() && const_val > 0.0 && card_damage.is_finite() && card_damage > 0.0 {
+                let ratio = const_val / card_damage;
+                if ratio.is_finite() && ratio > 0.0 { ratio } else { 1.0 }
             } else if scale_const.is_finite() && scale_const > 0.0 {
                 scale_const
             } else {
@@ -828,12 +839,10 @@ pub fn extract_firing_profile_from_package_objects(
     if prop_bool(&wt_fields, "bAlternativeKickEnabled").unwrap_or(false) {
         profile.quirks.hyperion_reverse_recoil = true;
     }
-    if let Some(burst) = prop_i32(&wt_fields, "AutomaticBurstCount") {
-        if burst == 1 {
-            profile.quirks.jakobs_semi_auto = true;
-        } else if burst > 1 && profile.quirks.dahl_ads_burst_count <= 0 {
-            profile.quirks.dahl_ads_burst_count = burst;
-        }
+    if let Some(burst) = prop_i32(&wt_fields, "AutomaticBurstCount")
+        && burst == 1
+    {
+        profile.quirks.jakobs_semi_auto = true;
     }
     if let Some(zoom_burst) = prop_i32(&wt_fields, "ZoomedAutomaticBurstCount")
         && zoom_burst > 1
@@ -993,13 +1002,21 @@ pub fn extract_firing_profile_from_package_objects(
             }
         } else {
             // Light bullet / hitscan / beam speed (`WEAPON_PROJECTILES.md:58`).
-            let raw_speed = prop_f64(&fm_fields, "Speed").unwrap_or_else(|| match profile.fire_kind {
+            let default_speed = match profile.fire_kind {
                 WeaponFireKind::LightBullet => DEFAULT_LIGHT_BULLET_SPEED_UU_S,
                 WeaponFireKind::RocketProjectile => DEFAULT_ROCKET_SPEED_UU_S,
                 WeaponFireKind::InstantHit | WeaponFireKind::Beam => 0.0,
-            });
+            };
+            let raw_speed = prop_f64(&fm_fields, "Speed")
+                .filter(|&s| s.is_finite() && s > 0.0)
+                .unwrap_or(default_speed);
             if matches!(profile.fire_kind, WeaponFireKind::LightBullet | WeaponFireKind::RocketProjectile) {
-                profile.speed_uu_s = raw_speed * speed_mult;
+                let scaled = raw_speed * speed_mult;
+                profile.speed_uu_s = if scaled.is_finite() && scaled > 0.0 {
+                    scaled
+                } else {
+                    default_speed
+                };
             }
             // Light bullets do not fall (`WEAPON_PROJECTILES.md:58`).
             profile.gravity_scale = 0.0;
@@ -1125,9 +1142,17 @@ fn space_struct_i32(space: &ObjectSpace, val: &Value, name: &str) -> Option<i32>
 }
 
 fn space_struct_init_const(space: &ObjectSpace, val: &Value) -> Option<f64> {
-    let base = space_struct_f64(space, val, "BaseValueConstant").unwrap_or(0.0);
-    let scale = space_struct_f64(space, val, "BaseValueScaleConstant").unwrap_or(1.0);
-    Some(base * scale)
+    if val.as_struct().is_some() {
+        let base = space_struct_f64(space, val, "BaseValueConstant").unwrap_or(0.0);
+        let scale = space_struct_f64(space, val, "BaseValueScaleConstant").unwrap_or(1.0);
+        let prod = base * scale;
+        return prod.is_finite().then_some(prod);
+    }
+    match val {
+        Value::Float(f) if f.is_finite() => Some(f64::from(*f)),
+        Value::Int(i) => Some(f64::from(*i)),
+        _ => None,
+    }
 }
 
 fn space_load_opt(defs: &mut DefStore, space: &mut ObjectSpace, path: Option<&str>) -> Option<ObjRef> {
@@ -1138,6 +1163,12 @@ fn space_load_opt(defs: &mut DefStore, space: &mut ObjectSpace, path: Option<&st
 
 /// Extracts a [`WeaponFiringProfile`] from loaded objects in a [`DefStore`] + [`ObjectSpace`], falling back cleanly to
 /// [`WeaponFiringProfile::default_hitscan()`] when any object or optional property is absent or fails to load.
+///
+/// Scope note: reads `WeaponTypeDefinition`, barrel spin-up, `FiringModeDefinition` (`FireType`, `Speed`,
+/// `AirFriction`, `Lifetime`, `TraceExtent`, `FiringPatternLines`, `NumRicochets`), `ProjectileDefinition`
+/// (`SpeedFormula`, `MaxLifespan`), and `ZoomedAutomaticBurstCount`. Child-export `Behavior_Explode` splash,
+/// `ExplosionOverrideDefinition`, `ProjectileBehavior_Bounce`, and Tediore throw behaviors are extracted by
+/// [`extract_firing_profile_from_package_objects`].
 pub fn extract_firing_profile_from_defs(
     defs: &mut DefStore,
     space: &mut ObjectSpace,
@@ -1166,12 +1197,15 @@ pub fn extract_firing_profile_from_defs(
         if space_read_bool(space, wt, "bAlternativeKickEnabled").unwrap_or(false) {
             profile.quirks.hyperion_reverse_recoil = true;
         }
-        if let Some(burst) = space_read_i32(space, wt, "AutomaticBurstCount") {
-            if burst == 1 {
-                profile.quirks.jakobs_semi_auto = true;
-            } else if burst > 1 && profile.quirks.dahl_ads_burst_count <= 0 {
-                profile.quirks.dahl_ads_burst_count = burst;
-            }
+        if let Some(burst) = space_read_i32(space, wt, "AutomaticBurstCount")
+            && burst == 1
+        {
+            profile.quirks.jakobs_semi_auto = true;
+        }
+        if let Some(zoom_burst) = space_read_i32(space, wt, "ZoomedAutomaticBurstCount")
+            && zoom_burst > 1
+        {
+            profile.quirks.dahl_ads_burst_count = zoom_burst;
         }
     }
 
@@ -1302,8 +1336,19 @@ pub fn extract_firing_profile_from_defs(
                 profile.max_lifetime_s = life;
             }
         } else if matches!(profile.fire_kind, WeaponFireKind::LightBullet | WeaponFireKind::RocketProjectile) {
-            let raw_speed = space_read_f64(space, fm, "Speed").unwrap_or(DEFAULT_LIGHT_BULLET_SPEED_UU_S);
-            profile.speed_uu_s = raw_speed * speed_mult;
+            let default_speed = match profile.fire_kind {
+                WeaponFireKind::RocketProjectile => DEFAULT_ROCKET_SPEED_UU_S,
+                _ => DEFAULT_LIGHT_BULLET_SPEED_UU_S,
+            };
+            let raw_speed = space_read_f64(space, fm, "Speed")
+                .filter(|&s| s.is_finite() && s > 0.0)
+                .unwrap_or(default_speed);
+            let scaled = raw_speed * speed_mult;
+            profile.speed_uu_s = if scaled.is_finite() && scaled > 0.0 {
+                scaled
+            } else {
+                default_speed
+            };
         }
     }
 
@@ -1678,5 +1723,27 @@ mod tests {
         assert!((st.dps - 18.5).abs() < 1e-6);
         assert!((st.duration_s - 2.0).abs() < 1e-6);
         assert!((st.base_chance - 0.117).abs() < 1e-6);
+    }
+
+    #[test]
+    fn damage_element_amp_matches_token_only_and_defs_fallback_is_safe() {
+        assert_eq!(DamageElement::from_str_lossy("DamageType_Amp"), DamageElement::Slag);
+        assert_eq!(DamageElement::from_str_lossy("GD_Swamp_Camp_Sample"), DamageElement::Normal);
+        assert_eq!(DamageElement::from_str_lossy("DAMAGE_TYPE_Normal"), DamageElement::Normal);
+
+        // DefStore extractor falls back cleanly on missing objects while preserving manufacturer quirks & hints.
+        let mut defs = DefStore::new(
+            ow_package::PackageStore::default(),
+            ow_defs::identity::IdentityPolicy::default(),
+            ow_core::ParityMode::Off,
+        );
+        let mut space = ObjectSpace::new();
+        let mut q = WeaponPackageQuery::new("Missing.WeaponType");
+        q.manufacturer = Some("Dahl");
+        q.element_hint = Some(DamageElement::Corrosive);
+        let prof = extract_firing_profile_from_defs(&mut defs, &mut space, &q);
+        assert_eq!(prof.fire_kind, WeaponFireKind::InstantHit);
+        assert_eq!(prof.element, DamageElement::Corrosive);
+        assert_eq!(prof.quirks.dahl_ads_burst_count, 3);
     }
 }

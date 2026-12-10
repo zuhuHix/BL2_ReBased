@@ -1291,8 +1291,9 @@ pub fn apply_spread_to_aim(view: Rotator, offset: Offset) -> V3 {
 }
 
 /// Request emitted when a Tediore weapon begins reloading with rounds remaining in the magazine
-/// (`WEAPON_PROJECTILES.md:73-74`: damage = `card_damage * rounds_left`, `50%` direct + `50%` splash; thrown rounds
-/// leave with the gun so reload draws a full fresh magazine).
+/// (`WEAPON_PROJECTILES.md:73` confirmed live: damage = `card_damage * rounds_left`, `50%` direct + `50%` splash;
+/// `WEAPON_PROJECTILES.md:74` UNVERIFIED host rule: thrown rounds leave with the gun so reload draws a full fresh
+/// magazine).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TedioreThrowRequest {
@@ -1435,19 +1436,15 @@ impl Gun {
         self.hyperion_sustained_shots
     }
 
-    /// Effective burst count for the current stance (Dahl uses `dahl_ads_burst_count` when ADS and full-auto `0` when
-    /// hip-firing; Jakobs uses semi-auto `1`; otherwise `WeaponStats::automatic_burst_count`).
+    /// Effective burst count for the current stance (Dahl uses `dahl_ads_burst_count` when ADS and falls back to its
+    /// non-ADS burst count when hip-firing; Jakobs uses semi-auto `1`; otherwise `WeaponStats::automatic_burst_count`).
     pub fn effective_burst_count(&self) -> i32 {
         let Ok(stats) = &self.stats else {
             return 0;
         };
         let quirks = &stats.firing_profile.quirks;
-        if quirks.dahl_ads_burst_count > 0 {
-            if self.aiming_down_sights {
-                quirks.dahl_ads_burst_count
-            } else {
-                0
-            }
+        if quirks.dahl_ads_burst_count > 0 && self.aiming_down_sights {
+            quirks.dahl_ads_burst_count
         } else if quirks.jakobs_semi_auto && stats.automatic_burst_count == 0 {
             1
         } else {
@@ -1490,7 +1487,8 @@ impl Gun {
     }
 
     /// Starts a manual reload on a Tediore weapon and returns the [`TedioreThrowRequest`] when rounds remain in the
-    /// magazine (emptying the magazine so reload draws a full fresh clip; `WEAPON_PROJECTILES.md:73-74`).
+    /// magazine (emptying the magazine so reload draws a full fresh clip; damage split confirmed live at
+    /// `WEAPON_PROJECTILES.md:73`, ammo-deduction refill rule UNVERIFIED at `WEAPON_PROJECTILES.md:74`).
     pub fn tediore_throw_on_reload(&mut self) -> Option<TedioreThrowRequest> {
         self.begin_reload_with_throw().1
     }
@@ -1501,8 +1499,10 @@ impl Gun {
     }
 
     /// Cancels an active reload (`StopReloading`, NATIVE_WEAPON_TRIGGER_AMMO.md section 7). If `AmmoReloaded` has not
-    /// yet fired (`!refilled`), the magazine stays unrefilled; otherwise the refilled magazine is kept.
+    /// yet fired (`!refilled`), the magazine stays unrefilled; otherwise the refilled magazine is kept. Also clears any
+    /// unconsumed pending Tediore throw request.
     pub fn abort_reload(&mut self) -> bool {
+        self.pending_tediore_throw = None;
         if self.reloading.take().is_some() {
             self.auto_reload_pending = false;
             true
@@ -1525,8 +1525,10 @@ impl Gun {
             return false;
         }
 
-        // Tediore reload throw (`WEAPON_PROJECTILES.md:73-74`): rounds left leave with the thrown weapon so reload
-        // refills a full fresh magazine from reserve.
+        // Clear any unconsumed previous throw request before evaluating this reload.
+        self.pending_tediore_throw = None;
+        // Tediore reload throw (`WEAPON_PROJECTILES.md:73` damage split confirmed live; `:74` refill ammo rule
+        // UNVERIFIED): rounds left leave with the thrown weapon so reload refills a full fresh magazine from reserve.
         let tediore = stats.firing_profile.quirks.tediore_reload_throw;
         if tediore.enabled && ammo.in_clip > 0 {
             let rounds_left = ammo.in_clip;
@@ -1577,13 +1579,24 @@ impl Gun {
             if spin.spins_up_to_full_rate {
                 let ammo_ok = self.ammo.is_none_or(|a| a.has_active_ammo() && a.has_ammo());
                 let spinning = self.reloading.is_none() && ammo_ok && self.burst.wants_fire(held);
-                self.spin_percent = ow_combat::firing::tick_spin(
-                    self.spin_percent,
+                let up_dur = if spin.spin_up_duration.is_finite() && spin.spin_up_duration >= 0.0 {
+                    spin.spin_up_duration
+                } else {
+                    0.0
+                };
+                let down_dur = if spin.spin_down_duration.is_finite() && spin.spin_down_duration >= 0.0 {
+                    spin.spin_down_duration
+                } else {
+                    0.0
+                };
+                let next_spin = ow_combat::firing::tick_spin(
+                    if self.spin_percent.is_finite() { self.spin_percent } else { 0.0 },
                     dt,
                     spinning,
-                    spin.spin_up_duration,
-                    spin.spin_down_duration,
+                    up_dur,
+                    down_dur,
                 );
+                self.spin_percent = if next_spin.is_finite() { next_spin.clamp(0.0, 1.0) } else { 0.0 };
             }
             // Decay Hyperion reverse-recoil counter when trigger is released or reloading (UNVERIFIED host model).
             if stats.firing_profile.quirks.hyperion_reverse_recoil
@@ -1615,6 +1628,7 @@ impl Gun {
             }
             if reload.elapsed + READY >= reload.duration {
                 self.reloading = None;
+                self.pending_tediore_throw = None;
                 self.cooldown = 0.0;
             }
             return None;
@@ -1651,15 +1665,31 @@ impl Gun {
         let burst_count = self.effective_burst_count();
         if let Ok(stats) = &self.stats {
             let spin = stats.firing_profile.spin_up;
-            let cur_interval = ow_combat::firing::fire_interval(
+            let start_mult = if spin.start_multiplier.is_finite() && spin.start_multiplier >= 1.0 {
+                spin.start_multiplier
+            } else {
+                1.0
+            };
+            let spin_pct = if self.spin_percent.is_finite() {
+                self.spin_percent.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let raw_interval = ow_combat::firing::fire_interval(
                 stats.fire_interval,
                 spin.spins_up_to_full_rate,
-                spin.start_multiplier,
-                self.spin_percent,
+                start_mult,
+                spin_pct,
             );
+            let cur_interval = if raw_interval.is_finite() && raw_interval >= 0.0 {
+                raw_interval
+            } else {
+                stats.fire_interval.max(0.0)
+            };
             let ended_multi_burst = self.burst.shot(burst_count);
-            let next_delay = if ended_multi_burst && stats.burst_interval > 0.0 {
-                ow_combat::firing::burst_interval(stats.burst_interval, cur_interval, stats.fire_interval)
+            let next_delay = if ended_multi_burst && stats.burst_interval.is_finite() && stats.burst_interval > 0.0 {
+                let bi = ow_combat::firing::burst_interval(stats.burst_interval, cur_interval, stats.fire_interval);
+                if bi.is_finite() && bi >= 0.0 { bi } else { cur_interval }
             } else {
                 cur_interval
             };
@@ -2245,5 +2275,49 @@ mod firing_profile_tests {
         }
         // 0.25 s = 15 steps at 60 Hz -> fires at steps 1, 16, 31, 46.
         assert_eq!(steps_fired, vec![1, 16, 31, 46]);
+    }
+
+    #[test]
+    fn tediore_pending_throw_is_cleared_on_abort_and_empty_reload() {
+        let mut ws = WeaponStats::new(40.0, 0.1, Some(1.0), Some(3000.0));
+        ws.clip_size = Some(10);
+        ws.initial_clip = Some(6);
+        ws.initial_total_ammo = Some(50);
+        ws.reload_time = Some(1.0);
+        ws.firing_profile.quirks.tediore_reload_throw = TedioreThrowSpec::default_enabled();
+        let mut gun = Gun::new(Ok(ws));
+
+        // Start reload without draining pending_tediore_throw, then abort while clip is now 0.
+        assert!(gun.begin_reload());
+        assert_eq!(gun.ammo().unwrap().in_clip, 0);
+        assert!(gun.abort_reload());
+        assert!(gun.take_pending_tediore_throw().is_none(), "abort_reload must clear stale throw");
+
+        // Subsequent reload on empty clip must NOT emit a stale TedioreThrowRequest.
+        let (started, req) = gun.begin_reload_with_throw();
+        assert!(started);
+        assert!(req.is_none(), "empty-mag reload must not emit a Tediore throw");
+    }
+
+    #[test]
+    fn dahl_semi_auto_hipfire_respects_automatic_burst_count_and_nan_spinup_is_safe() {
+        let mut ws = WeaponStats::new(20.0, 0.2, Some(1.0), Some(3000.0));
+        ws.automatic_burst_count = 1;
+        ws.firing_profile.quirks.dahl_ads_burst_count = 3;
+        ws.firing_profile.spin_up = SpinUpSpec {
+            spins_up_to_full_rate: true,
+            start_multiplier: f64::NAN,
+            spin_up_duration: f64::NAN,
+            spin_down_duration: f64::NAN,
+        };
+        let mut gun = Gun::new(Ok(ws));
+        assert_eq!(gun.effective_burst_count(), 1, "hip-fire Dahl semi-auto must stay semi-auto (1)");
+        gun.set_aiming_down_sights(true);
+        assert_eq!(gun.effective_burst_count(), 3, "ADS Dahl uses ADS burst count (3)");
+
+        let col = CollisionWorld::new(Vec::new());
+        let mut rng = GameRng::from_world_seed(99, ParityMode::Off);
+        assert!(gun.step_combat(&col, &[], &mut rng, true, [0.0; 3], Rotator::default(), DT, 1).is_some());
+        assert!(gun.spin_percent().is_finite());
     }
 }

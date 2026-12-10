@@ -116,6 +116,8 @@ pub struct ActiveProjectile {
     /// Optional explicit splash base damage (used by Tediore throws so `splash_fraction` is independent of
     /// `direct_fraction`; `None` computes `damage * splash.damage_scale`).
     splash_damage_override: Option<f64>,
+    /// True when impact delivers damage solely via explosion splash (rockets and rocket split children).
+    splash_only: bool,
 }
 
 /// A direct impact from a projectile or instant-hit pellet against a pawn or world brush.
@@ -634,6 +636,7 @@ impl ProjectileWorld {
                         split_after_s: profile.split_after_s,
                         owner_pawn,
                         splash_damage_override: None,
+                        splash_only: kind == ProjectileKind::Rocket && profile.impact_splash.is_some(),
                     };
                     report.spawned_ids.push(self.push_bounded(proj));
                 }
@@ -721,6 +724,7 @@ impl ProjectileWorld {
             split_after_s: None,
             owner_pawn,
             splash_damage_override: Some(splash_damage),
+            splash_only: false,
         };
         Some(self.push_bounded(proj))
     }
@@ -749,7 +753,9 @@ impl ProjectileWorld {
             p.prev_pos = p.pos;
 
             // 1. AirFriction (`WEAPON_PROJECTILES.md:59`, confirmed live): vel *= (1 - F * dt), clamped to finite cap.
-            let drag = 1.0 - p.air_friction * dt;
+            // Positive drag clamps at 0.0 so a large dt hitch never reverses projectile direction.
+            let raw_drag = 1.0 - p.air_friction * dt;
+            let drag = if p.air_friction > 0.0 { raw_drag.max(0.0) } else { raw_drag };
             if drag.is_finite() {
                 p.vel = scale(p.vel, drag);
             }
@@ -767,63 +773,14 @@ impl ProjectileWorld {
             }
 
             let next_pos = add(p.prev_pos, scale(p.vel, dt));
-            p.age_s += dt;
-
-            // 3. Mid-flight split primitive (UNVERIFIED host model).
-            if let Some((delay_s, child_count, spread_deg)) = p.split_after_s
-                && child_count > 0
-                && p.age_s >= delay_s
-            {
-                let speed_now = length(p.vel).max(1.0);
-                let (fwd, right, up) = basis_from_forward(p.vel);
-                let half_rad = (spread_deg.max(0.0) * 0.5).to_radians();
-                let n = usize::from(child_count);
-                for i in 0..n {
-                    let frac = if n > 1 {
-                        (i as f64) / ((n - 1) as f64) * 2.0 - 1.0
-                    } else {
-                        0.0
-                    };
-                    let yaw_angle = frac * half_rad;
-                    // Small deterministic pitch jitter when spread_deg > 0 via GameRng.
-                    let jitter = if spread_deg > 0.0 {
-                        let r = f64::from(frand_f32(rng.crt(CrtStream::FiringSpread))) - 0.5;
-                        r * half_rad * 0.25
-                    } else {
-                        0.0
-                    };
-                    let (sy, cy) = (ow_core::num::sin_f64(yaw_angle), ow_core::num::cos_f64(yaw_angle));
-                    let (sp, cp) = (ow_core::num::sin_f64(jitter), ow_core::num::cos_f64(jitter));
-                    let raw_dir = add(add(scale(fwd, cp * cy), scale(right, cp * sy)), scale(up, sp));
-                    let child_dir = normalize(raw_dir).unwrap_or(fwd);
-                    let cid = self.alloc_id();
-                    spawned_children.push(ActiveProjectile {
-                        id: cid,
-                        kind: ProjectileKind::SplitChild,
-                        pos: next_pos,
-                        prev_pos: next_pos,
-                        vel: scale(child_dir, speed_now),
-                        air_friction: p.air_friction,
-                        gravity_uu_s2: p.gravity_uu_s2,
-                        trace_extent_uu: p.trace_extent_uu,
-                        damage: p.damage,
-                        element: p.element,
-                        splash: p.splash,
-                        status: p.status,
-                        max_bounces: p.max_bounces.saturating_sub(p.bounces_done),
-                        bounces_done: 0,
-                        age_s: 0.0,
-                        max_lifetime_s: (p.max_lifetime_s - p.age_s).max(0.5),
-                        split_after_s: None,
-                        owner_pawn: p.owner_pawn,
-                        splash_damage_override: p.splash_damage_override,
-                    });
-                }
-                report.split_parent_ids.push(p.id);
+            if !is_finite(next_pos) {
+                report.expired_ids.push(p.id);
                 continue;
             }
+            p.age_s += dt;
 
-            // 4. Segment sweep against CollisionWorld + PawnTarget slice.
+            // 3. Segment sweep against CollisionWorld + PawnTarget slice BEFORE split checks so impacts take
+            // precedence and projectiles cannot tunnel through walls/pawns on their split tick.
             let seg = sub(next_pos, p.prev_pos);
             let seg_len = length(seg);
             let hit = if seg_len > 1e-9 {
@@ -853,12 +810,11 @@ impl ProjectileWorld {
                         p.pos = add(wh.point, scale(n, 0.5));
                         p.bounces_done = p.bounces_done.saturating_add(1);
                         report.bounced_ids.push(p.id);
-                        report.render_samples.push(render_sample_of(&p));
                         survivors.push(p);
                         continue;
                     }
                     TraceTarget::World(wh) => {
-                        if p.kind != ProjectileKind::Rocket || p.splash.is_none() {
+                        if !p.splash_only {
                             report.direct_hits.push(DirectHitEvent {
                                 projectile_id: p.id,
                                 kind: p.kind,
@@ -898,9 +854,9 @@ impl ProjectileWorld {
                         continue;
                     }
                     TraceTarget::Pawn(ph) => {
-                        // Rockets deliver damage through their explosion splash (`WEAPON_PROJECTILES.md:147,304`);
-                        // light bullets, thrown weapons, and split children deliver direct hit + optional splash.
-                        if p.kind != ProjectileKind::Rocket || p.splash.is_none() {
+                        // Rockets (and rocket split children) deliver damage through their explosion splash
+                        // (`WEAPON_PROJECTILES.md:147,304`); light bullets and thrown weapons deliver direct + splash.
+                        if !p.splash_only {
                             report.direct_hits.push(DirectHitEvent {
                                 projectile_id: p.id,
                                 kind: p.kind,
@@ -942,6 +898,61 @@ impl ProjectileWorld {
                 }
             }
 
+            // 4. Mid-flight split primitive (UNVERIFIED host model), bounded by MAX_ACTIVE_PROJECTILES per tick.
+            if let Some((delay_s, child_count, spread_deg)) = p.split_after_s
+                && child_count > 0
+                && p.age_s >= delay_s
+            {
+                let remaining_budget = MAX_ACTIVE_PROJECTILES.saturating_sub(spawned_children.len());
+                let n = usize::from(child_count).min(remaining_budget);
+                let speed_now = length(p.vel).max(1.0);
+                let (fwd, right, up) = basis_from_forward(p.vel);
+                let half_rad = (spread_deg.max(0.0) * 0.5).to_radians();
+                for i in 0..n {
+                    let frac = if n > 1 {
+                        (i as f64) / ((n - 1) as f64) * 2.0 - 1.0
+                    } else {
+                        0.0
+                    };
+                    let yaw_angle = frac * half_rad;
+                    let jitter = if spread_deg > 0.0 {
+                        let r = f64::from(frand_f32(rng.crt(CrtStream::FiringSpread))) - 0.5;
+                        r * half_rad * 0.25
+                    } else {
+                        0.0
+                    };
+                    let (sy, cy) = (ow_core::num::sin_f64(yaw_angle), ow_core::num::cos_f64(yaw_angle));
+                    let (sp, cp) = (ow_core::num::sin_f64(jitter), ow_core::num::cos_f64(jitter));
+                    let raw_dir = add(add(scale(fwd, cp * cy), scale(right, cp * sy)), scale(up, sp));
+                    let child_dir = normalize(raw_dir).unwrap_or(fwd);
+                    let cid = self.alloc_id();
+                    spawned_children.push(ActiveProjectile {
+                        id: cid,
+                        kind: ProjectileKind::SplitChild,
+                        pos: next_pos,
+                        prev_pos: next_pos,
+                        vel: scale(child_dir, speed_now),
+                        air_friction: p.air_friction,
+                        gravity_uu_s2: p.gravity_uu_s2,
+                        trace_extent_uu: p.trace_extent_uu,
+                        damage: p.damage,
+                        element: p.element,
+                        splash: p.splash,
+                        status: p.status,
+                        max_bounces: p.max_bounces.saturating_sub(p.bounces_done),
+                        bounces_done: 0,
+                        age_s: 0.0,
+                        max_lifetime_s: (p.max_lifetime_s - p.age_s).max(0.5),
+                        split_after_s: None,
+                        owner_pawn: p.owner_pawn,
+                        splash_damage_override: p.splash_damage_override,
+                        splash_only: p.splash_only,
+                    });
+                }
+                report.split_parent_ids.push(p.id);
+                continue;
+            }
+
             // 5. Lifetime expiry.
             if p.age_s >= p.max_lifetime_s {
                 report.expired_ids.push(p.id);
@@ -949,15 +960,16 @@ impl ProjectileWorld {
             }
 
             p.pos = next_pos;
-            report.render_samples.push(render_sample_of(&p));
             survivors.push(p);
         }
 
         self.projectiles = survivors;
         for child in spawned_children {
-            let sample = render_sample_of(&child);
             self.push_bounded(child);
-            report.render_samples.push(sample);
+        }
+        report.render_samples.reserve(self.projectiles.len());
+        for p in &self.projectiles {
+            report.render_samples.push(render_sample_of(p));
         }
         report
     }
@@ -1170,14 +1182,21 @@ impl TargetStatusTracker {
                 eff.remaining_s -= step_dt;
 
                 if eff.dps > 0.0 && step_dt > 0.0 {
-                    let tick_dmg = dot_advance(&mut eff.clock_s, step_dt, eff.dps, DOT_PERIOD);
-                    if tick_dmg > 0.0 {
-                        ticks.push(StatusTickEvent {
-                            target,
-                            element: eff.element,
-                            damage: tick_dmg,
-                            source_weapon_id: eff.source_weapon_id,
-                        });
+                    // Substep coarse dt chunks (<= DOT_PERIOD) so dot_advance never leaves excess accumulated time;
+                    // bit-identical to a single call at normal 60 Hz steps (dt = 1/60 s < 0.33 s).
+                    let mut rem = step_dt;
+                    while rem > 0.0 {
+                        let chunk = rem.min(DOT_PERIOD);
+                        rem -= chunk;
+                        let tick_dmg = dot_advance(&mut eff.clock_s, chunk, eff.dps, DOT_PERIOD);
+                        if tick_dmg > 0.0 {
+                            ticks.push(StatusTickEvent {
+                                target,
+                                element: eff.element,
+                                damage: tick_dmg,
+                                source_weapon_id: eff.source_weapon_id,
+                            });
+                        }
                     }
                 }
 
@@ -1601,5 +1620,73 @@ mod tests {
         assert!((element_surface_multiplier(DamageElement::Fire, TargetSurface::Flesh) - 1.5).abs() < 1e-9);
         assert!((element_surface_multiplier(DamageElement::Corrosive, TargetSurface::Flesh) - 0.9).abs() < 1e-9);
         assert!((element_surface_multiplier(DamageElement::Shock, TargetSurface::Shield) - 2.0).abs() < 1e-9);
+
+        // Coarse dt >= 2 * DOT_PERIOD must not double-pay total DOT damage.
+        let mut coarse_tracker = TargetStatusTracker::new();
+        coarse_tracker.apply(
+            target,
+            StatusEffectSpec { element: DamageElement::Fire, dps: 100.0, duration_s: 1.0, base_chance: 1.0 },
+            Some(9),
+        );
+        let coarse_ticks = coarse_tracker.step(1.0);
+        let total_dmg: f64 = coarse_ticks.iter().map(|t| t.damage).sum();
+        assert!((total_dmg - 100.0).abs() < 1e-6, "coarse 1.0s DOT should total ~100, got {total_dmg}");
+    }
+
+    #[test]
+    fn split_projectile_hits_wall_on_split_tick_and_positive_drag_never_reverses() {
+        // Wall at x = 50..100 directly along the projectile path on its split tick (t = 0.05 -> x = 100).
+        let wall = wall_brush_at_x(50.0, 1);
+        let col = CollisionWorld::new(vec![wall]);
+        let mut world = ProjectileWorld::new();
+        let mut rng = GameRng::from_world_seed(77, ParityMode::Off);
+
+        let mut prof = WeaponFiringProfile::default_hitscan();
+        prof.fire_kind = WeaponFireKind::LightBullet;
+        prof.speed_uu_s = 2_000.0;
+        prof.split_after_s = Some((0.04, 3, 20.0));
+        let mut pattern_idx = 0;
+        world.spawn_shot(
+            &prof,
+            [0.0, 0.0, 0.0],
+            Rotator::default(),
+            1,
+            0.0,
+            25.0,
+            None,
+            &mut pattern_idx,
+            &mut rng,
+            &col,
+            &[],
+        );
+
+        // Step dt = 0.05 (past split_after_s = 0.04 and through wall at x = 50): must hit wall, NOT tunnel & split.
+        let rep = world.step(0.05, &col, &[], &mut rng);
+        assert_eq!(rep.direct_hits.len(), 1, "projectile must hit wall on split tick instead of tunneling");
+        assert!(rep.split_parent_ids.is_empty(), "impacted projectile must not split behind wall");
+        assert_eq!(world.len(), 0);
+
+        // Positive drag with air_friction * dt > 1.0 must stop velocity at 0, never reverse it.
+        let mut drag_prof = WeaponFiringProfile::default_hitscan();
+        drag_prof.fire_kind = WeaponFireKind::LightBullet;
+        drag_prof.speed_uu_s = 1_000.0;
+        drag_prof.air_friction = 100.0;
+        let empty = CollisionWorld::new(Vec::new());
+        world.spawn_shot(
+            &drag_prof,
+            [0.0, 0.0, 0.0],
+            Rotator::default(),
+            1,
+            0.0,
+            10.0,
+            None,
+            &mut pattern_idx,
+            &mut rng,
+            &empty,
+            &[],
+        );
+        let drag_rep = world.step(0.05, &empty, &[], &mut rng);
+        assert_eq!(drag_rep.render_samples.len(), 1);
+        assert!(drag_rep.render_samples[0].vel[0] >= 0.0, "positive air friction must not reverse velocity");
     }
 }
