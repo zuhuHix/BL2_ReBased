@@ -1448,6 +1448,7 @@ fn play(
     .with_pawns(pawns)
     .with_ambient_vfx(ambient_vfx)
     .with_fov_deg(window.fov_deg)
+    .with_map_name(map.clone())
     .with_cooked(Some(install.cooked.clone()))
     .with_inventory_prewarm(true);
     if let Some(loadout) = play_loadout.as_ref() {
@@ -1700,9 +1701,21 @@ fn play(
             starter_backpack_weapons.push(slot.clone());
         }
     }
-    let inventory_state = ow_host::inventory::InventoryState::with_starter_items(
+    let (rolled_gear, gear_notes) = ow_host::gear_visuals::roll_starter_gear_loadout(
+        &install.cooked,
+        ow_host::gear_visuals::DEFAULT_GEAR_SEED,
+        ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+    );
+    let gear_equipped_count = rolled_gear.equipped.len();
+    let gear_backup_count = rolled_gear.backpack.len();
+    let mut inventory_state = ow_host::inventory::InventoryState::with_starter_items(
         ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
         starter_backpack_weapons,
+    );
+    inventory_state.apply_rolled_gear(rolled_gear);
+    println!(
+        "starter gear (BaseStartupOnly): {gear_equipped_count} equipped, {gear_backup_count} backup ({} fallback notes)",
+        gear_notes.len(),
     );
     println!(
         "inventory: {} equipped, {}/{} backpack ({} eridium)",

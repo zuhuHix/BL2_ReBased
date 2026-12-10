@@ -71,7 +71,9 @@ use crate::inventory::{
     InventoryAddResult, InventoryDragTarget, InventoryNavDir, InventoryOverlayView, InventoryState,
 };
 use crate::inventory_movie::{
-    Bl2InventoryDriver, InventoryVisualLayout, STATUS_MENU_STAGE_HEIGHT, STATUS_MENU_STAGE_WIDTH,
+    BadassRankTabView, Bl2InventoryDriver, InventoryVisualLayout, MapTabView, MissionEntryView,
+    MissionLogTabView, MissionObjectiveView, SKILL_TRAINING_LEVEL, STATUS_MENU_STAGE_HEIGHT,
+    STATUS_MENU_STAGE_WIDTH, StatusMenuTab, status_tabs::earned_points_for_level,
 };
 use crate::inventory_scene::{InventoryMayaStage, MayaStageConfig, PreparedMayaAssets};
 use crate::inventory_thumbs::{
@@ -108,8 +110,8 @@ use crate::render::{
 };
 use crate::sim::{
     GameplayStop, HostCommand, HudSnapshot, InventoryMouseCommand, LoadoutHudView, PlayActions,
-    PlayInput, ShotVfxEvent, ShotView, SimError, Simulation, Snapshot, UiSnapshot, ViewPose,
-    WorldAudioCue,
+    PlayInput, ShotVfxEvent, ShotView, SimError, Simulation, Snapshot, StatusMenuAction, UiSnapshot,
+    ViewPose, WorldAudioCue,
 };
 use crate::terrain_draw::TerrainRenderer;
 use crate::vendors::{VendorOverlayView, VendorTransactionContext, VendorsState, family_index};
@@ -1108,6 +1110,7 @@ fn gun_uses_projectile_pipeline(gun: &Gun) -> bool {
 pub struct ActionBridge {
     pending: Arc<Mutex<PlayActions>>,
     pending_inv_mouse: Arc<Mutex<Vec<InventoryMouseCommand>>>,
+    pending_status_actions: Arc<Mutex<Vec<StatusMenuAction>>>,
     modal_open: Arc<AtomicBool>,
     ads_held: Arc<AtomicBool>,
     projectile_visuals: Arc<Mutex<ProjectileVisualFrame>>,
@@ -1210,6 +1213,15 @@ impl ActionBridge {
             }
             pending.ui_mark_fav |= actions.ui_mark_fav;
             pending.ui_mark_junk |= actions.ui_mark_junk;
+            if let Some(tab) = actions.ui_status_tab_hotkey {
+                pending.ui_status_tab_hotkey = Some(tab);
+            }
+            if actions.ui_status_tab_cycle != 0 {
+                pending.ui_status_tab_cycle = pending
+                    .ui_status_tab_cycle
+                    .saturating_add(actions.ui_status_tab_cycle);
+            }
+            pending.ui_skill_confirm |= actions.ui_skill_confirm;
         }
     }
 
@@ -1259,6 +1271,30 @@ impl ActionBridge {
     /// Drains all queued Inventory mouse interaction commands in FIFO order.
     pub fn take_inventory_mouse(&self) -> Vec<InventoryMouseCommand> {
         match self.pending_inv_mouse.lock() {
+            Ok(mut queue) => std::mem::take(&mut *queue),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Publishes ordered [`StatusMenuAction`] commands emitted by [`PlayWorld`] for [`PlayDrawer`]
+    /// (capped at 256 queued commands so minimized frames never grow unbounded; lane A6).
+    pub fn push_status_menu_actions(&self, actions: Vec<StatusMenuAction>) {
+        const MAX_QUEUED_STATUS_ACTIONS: usize = 256;
+        if actions.is_empty() {
+            return;
+        }
+        if let Ok(mut queue) = self.pending_status_actions.lock() {
+            queue.extend(actions);
+            if queue.len() > MAX_QUEUED_STATUS_ACTIONS {
+                let drop = queue.len() - MAX_QUEUED_STATUS_ACTIONS;
+                queue.drain(0..drop);
+            }
+        }
+    }
+
+    /// Drains all queued [`StatusMenuAction`] commands in FIFO order for [`WindowedUiLayer`].
+    pub fn take_status_menu_actions(&self) -> Vec<StatusMenuAction> {
+        match self.pending_status_actions.lock() {
             Ok(mut queue) => std::mem::take(&mut *queue),
             Err(_) => Vec::new(),
         }
@@ -1313,6 +1349,10 @@ pub struct InputCollector {
     ui_zoom: i32,
     ui_mark_fav: bool,
     ui_mark_junk: bool,
+    /// Direct StatusMenu tab hotkeys (`K`/`M`/`L`/`B`), tab cycling (`[`/`]`, `,`/`.`), and Skills Space confirm (lane A6).
+    ui_status_tab_hotkey: Option<StatusMenuTab>,
+    ui_status_tab_cycle: i32,
+    ui_skill_confirm: bool,
     /// Optional bridge delivering one-shot action presses to `PlayWorld` during `take()`.
     action_bridge: Option<ActionBridge>,
 }
@@ -1354,6 +1394,9 @@ impl InputCollector {
         actions.ui_zoom = std::mem::take(&mut self.ui_zoom);
         actions.ui_mark_fav = std::mem::take(&mut self.ui_mark_fav);
         actions.ui_mark_junk = std::mem::take(&mut self.ui_mark_junk);
+        actions.ui_status_tab_hotkey = self.ui_status_tab_hotkey.take();
+        actions.ui_status_tab_cycle = std::mem::take(&mut self.ui_status_tab_cycle);
+        actions.ui_skill_confirm = std::mem::take(&mut self.ui_skill_confirm);
         actions
     }
 
@@ -1511,6 +1554,16 @@ impl InputCollector {
                 self.ui_inventory_toggle = true;
             }
             KeyCode::KeyI if press => self.ui_inventory_toggle = true,
+            KeyCode::KeyK if press => self.ui_status_tab_hotkey = Some(StatusMenuTab::Skills),
+            KeyCode::KeyM if press => self.ui_status_tab_hotkey = Some(StatusMenuTab::Map),
+            KeyCode::KeyL if press => self.ui_status_tab_hotkey = Some(StatusMenuTab::MissionLog),
+            KeyCode::KeyB if press => self.ui_status_tab_hotkey = Some(StatusMenuTab::BadassRank),
+            KeyCode::BracketLeft | KeyCode::Comma if press => {
+                self.ui_status_tab_cycle = self.ui_status_tab_cycle.saturating_sub(1);
+            }
+            KeyCode::BracketRight | KeyCode::Period if press => {
+                self.ui_status_tab_cycle = self.ui_status_tab_cycle.saturating_add(1);
+            }
             KeyCode::KeyC if press => self.ui_compare = true,
             KeyCode::PageDown if press => self.ui_sort = self.ui_sort.saturating_add(1),
             KeyCode::PageUp if press => self.ui_sort = self.ui_sort.saturating_sub(1),
@@ -1547,7 +1600,10 @@ impl InputCollector {
             KeyCode::Digit3 if press => self.slot_select = Some(3),
             KeyCode::Digit4 if press => self.slot_select = Some(4),
             KeyCode::ShiftLeft | KeyCode::ShiftRight => self.held.fast = down,
-            KeyCode::Space if press => self.jump = true,
+            KeyCode::Space if press => {
+                self.jump = true;
+                self.ui_skill_confirm = true;
+            }
             _ => {}
         }
     }
@@ -1641,6 +1697,9 @@ impl InputCollector {
         self.ui_zoom = 0;
         self.ui_mark_fav = false;
         self.ui_mark_junk = false;
+        self.ui_status_tab_hotkey = None;
+        self.ui_status_tab_cycle = 0;
+        self.ui_skill_confirm = false;
         self.want_grab = false;
     }
 
@@ -1715,6 +1774,9 @@ impl InputCollector {
             actions.ui_zoom = std::mem::take(&mut self.ui_zoom);
             actions.ui_mark_fav = std::mem::take(&mut self.ui_mark_fav);
             actions.ui_mark_junk = std::mem::take(&mut self.ui_mark_junk);
+            actions.ui_status_tab_hotkey = self.ui_status_tab_hotkey.take();
+            actions.ui_status_tab_cycle = std::mem::take(&mut self.ui_status_tab_cycle);
+            actions.ui_skill_confirm = std::mem::take(&mut self.ui_skill_confirm);
             bridge.push(actions);
         }
         out.toggle_fly = std::mem::take(&mut self.toggle_fly);
@@ -1833,6 +1895,13 @@ pub struct PlayWorld {
     ui_zoom_latched: i32,
     ui_mark_fav_latched: bool,
     ui_mark_junk_latched: bool,
+    ui_status_tab_hotkey_latched: Option<StatusMenuTab>,
+    ui_status_tab_cycle_latched: i32,
+    ui_skill_confirm_latched: bool,
+    /// Active `UI_StatusMenu` tab (`Inventory` by default; synced with `WindowedUiLayer` via `ActionBridge`; lane A6).
+    active_status_tab: StatusMenuTab,
+    /// Ordered `StatusMenuAction`s emitted on the most recent simulation frame (lane A6; also pushed to `ActionBridge`).
+    last_status_menu_actions: Vec<StatusMenuAction>,
     pending_inv_mouse: Vec<InventoryMouseCommand>,
     action_bridge: Option<ActionBridge>,
     /// Turn received and not yet stepped, rotator units (yaw, pitch).
@@ -1964,6 +2033,11 @@ impl PlayWorld {
             ui_zoom_latched: 0,
             ui_mark_fav_latched: false,
             ui_mark_junk_latched: false,
+            ui_status_tab_hotkey_latched: None,
+            ui_status_tab_cycle_latched: 0,
+            ui_skill_confirm_latched: false,
+            active_status_tab: StatusMenuTab::Inventory,
+            last_status_menu_actions: Vec::new(),
             pending_inv_mouse: Vec::new(),
             action_bridge: None,
             turn: (0, 0),
@@ -2110,6 +2184,16 @@ impl PlayWorld {
     /// Read-only view of Maya's inventory and backpack state.
     pub fn inventory(&self) -> &InventoryState {
         &self.inventory
+    }
+
+    /// Currently active `UI_StatusMenu` tab (`Inventory` by default; lane A6, **UNVERIFIED**).
+    pub const fn active_status_tab(&self) -> StatusMenuTab {
+        self.active_status_tab
+    }
+
+    /// Ordered [`StatusMenuAction`] commands emitted during the most recent simulation frame (lane A6).
+    pub fn last_status_menu_actions(&self) -> &[StatusMenuAction] {
+        &self.last_status_menu_actions
     }
 
     /// Overrides the starting Eridium balance (default [`DEFAULT_STARTING_ERIDIUM`] = `8`).
@@ -2830,6 +2914,15 @@ impl PlayWorld {
         }
         self.ui_mark_fav_latched |= actions.ui_mark_fav;
         self.ui_mark_junk_latched |= actions.ui_mark_junk;
+        if let Some(tab) = actions.ui_status_tab_hotkey {
+            self.ui_status_tab_hotkey_latched = Some(tab);
+        }
+        if actions.ui_status_tab_cycle != 0 {
+            self.ui_status_tab_cycle_latched = self
+                .ui_status_tab_cycle_latched
+                .saturating_add(actions.ui_status_tab_cycle);
+        }
+        self.ui_skill_confirm_latched |= actions.ui_skill_confirm;
     }
 
     /// The view at `alpha` (0: the step before the last, 1: the last) of the way between the last two steps.
@@ -3448,6 +3541,7 @@ impl Simulation for PlayWorld {
         let mut frame_door_audio_cues: Vec<DoorAudioCue> = Vec::new();
         let mut frame_world_audio_cues: Vec<WorldAudioCue> = Vec::new();
         let mut frame_loot_updates: Vec<LootTransformUpdate> = Vec::new();
+        let mut frame_status_menu_actions: Vec<StatusMenuAction> = Vec::new();
         while self.accumulator >= dt && taken < MAX_STEPS_PER_FRAME && !self.finished() {
             let Some((segment, mut input)) = self.next_input() else { break };
             // Segments the cursor passed without a tick end where the previous one did.
@@ -3473,6 +3567,14 @@ impl Simulation for PlayWorld {
             let ui_zoom = std::mem::take(&mut self.ui_zoom_latched);
             let ui_mark_fav = std::mem::take(&mut self.ui_mark_fav_latched);
             let ui_mark_junk = std::mem::take(&mut self.ui_mark_junk_latched);
+            let ui_status_tab_hotkey = self.ui_status_tab_hotkey_latched.take();
+            let ui_status_tab_cycle = std::mem::take(&mut self.ui_status_tab_cycle_latched);
+            let ui_skill_confirm = std::mem::take(&mut self.ui_skill_confirm_latched);
+            let script_status_tab = actions.status_tab;
+            let script_skill_spend = actions.skill_spend;
+            let script_skill_respec = actions.skill_respec;
+            let script_skill_tree = actions.skill_tree;
+            let script_skill_cursor = actions.skill_cursor;
             let inv_mouse_cmds = std::mem::take(&mut self.pending_inv_mouse);
 
             self.inventory.step(DEFAULT_STEP_SECONDS);
@@ -3546,27 +3648,77 @@ impl Simulation for PlayWorld {
                 actions.interact = false;
             }
 
-            // Interaction priority #1b: Inventory & Backpack ECHO menu (mutually exclusive with Vendor).
+            // Interaction priority #1b: StatusMenu multi-tab & Inventory ECHO menu (mutually exclusive with Vendor).
             let mut inventory_was_open = false;
             if !vendor_was_open && self.fly.is_none() {
                 let mut toggled_this_step = false;
-                if ui_inventory_toggle {
+                if let Some(target_tab) = script_status_tab {
+                    if !self.inventory.is_open() {
+                        toggled_this_step = true;
+                        let active_slot = self.loadout.as_ref().map(PlayLoadout::active_index);
+                        if let Some(cue) = self.inventory.open(active_slot) {
+                            frame_world_audio_cues.push(cue);
+                        }
+                        self.fire = false;
+                        self.fire_latched = false;
+                        self.turn = (0, 0);
+                    }
+                    if !target_tab.is_inventory() {
+                        self.inventory.close_inspect();
+                    }
+                    self.active_status_tab = target_tab;
+                    frame_status_menu_actions.push(StatusMenuAction::SetTab(target_tab));
+                } else if ui_inventory_toggle {
                     toggled_this_step = true;
                     let active_slot = self.loadout.as_ref().map(PlayLoadout::active_index);
+                    let was_open = self.inventory.is_open();
                     let cue = self.inventory.toggle(active_slot);
                     if let Some(cue) = cue {
                         frame_world_audio_cues.push(cue);
+                    }
+                    if !was_open && self.inventory.is_open() {
+                        // Opening from closed via Tab/I always resets active tab to Inventory.
+                        self.active_status_tab = StatusMenuTab::Inventory;
+                        frame_status_menu_actions.push(StatusMenuAction::SetTab(StatusMenuTab::Inventory));
+                    }
+                    self.fire = false;
+                    self.fire_latched = false;
+                    self.turn = (0, 0);
+                } else if let Some(target_tab) = ui_status_tab_hotkey {
+                    toggled_this_step = true;
+                    let active_slot = self.loadout.as_ref().map(PlayLoadout::active_index);
+                    if !self.inventory.is_open() {
+                        if let Some(cue) = self.inventory.open(active_slot) {
+                            frame_world_audio_cues.push(cue);
+                        }
+                        if !target_tab.is_inventory() {
+                            self.inventory.close_inspect();
+                        }
+                        self.active_status_tab = target_tab;
+                        frame_status_menu_actions.push(StatusMenuAction::SetTab(target_tab));
+                    } else if self.active_status_tab == target_tab {
+                        if let Some(cue) = self.inventory.close() {
+                            frame_world_audio_cues.push(cue);
+                        }
+                    } else {
+                        if !target_tab.is_inventory() {
+                            self.inventory.close_inspect();
+                        }
+                        self.active_status_tab = target_tab;
+                        frame_status_menu_actions.push(StatusMenuAction::SetTab(target_tab));
                     }
                     self.fire = false;
                     self.fire_latched = false;
                     self.turn = (0, 0);
                 }
+
                 if self.inventory.is_open() {
                     inventory_was_open = true;
                     input = MoveInput::default();
                     held = false;
                     self.fire = false;
                     self.fire_latched = false;
+                    let reload_pressed = actions.reload;
                     actions.reload = false;
                     let inspect_pressed = ui_inspect || actions.phaselock;
                     actions.phaselock = false;
@@ -3574,12 +3726,26 @@ impl Simulation for PlayWorld {
                     slot_cycle = 0;
 
                     if !toggled_this_step {
-                        // Process typed mouse interaction commands first (hover, click, drag-drop, scroll, inspect).
+                        // Process typed mouse interaction commands first (top-bar tab clicks & close work on any tab;
+                        // Inventory cell hover/click/drag-drop/scroll/inspect run ONLY while on StatusMenuTab::Inventory).
                         for cmd in inv_mouse_cmds {
                             if !self.inventory.is_open() {
                                 break;
                             }
                             match cmd {
+                                InventoryMouseCommand::SelectStatusTab(tab) => {
+                                    if !tab.is_inventory() {
+                                        self.inventory.close_inspect();
+                                    }
+                                    self.active_status_tab = tab;
+                                    frame_status_menu_actions.push(StatusMenuAction::SetTab(tab));
+                                }
+                                InventoryMouseCommand::Close => {
+                                    if let Some(cue) = self.inventory.close() {
+                                        frame_world_audio_cues.push(cue);
+                                    }
+                                }
+                                _ if !self.active_status_tab.is_inventory() => {}
                                 InventoryMouseCommand::HoverEquipped(slot) => {
                                     self.inventory.hover_equipped(slot);
                                 }
@@ -3642,11 +3808,6 @@ impl Simulation for PlayWorld {
                                 InventoryMouseCommand::SortCycle(delta) => {
                                     self.inventory.cycle_sort(delta);
                                 }
-                                InventoryMouseCommand::Close => {
-                                    if let Some(cue) = self.inventory.close() {
-                                        frame_world_audio_cues.push(cue);
-                                    }
-                                }
                                 InventoryMouseCommand::RightClick => {
                                     if self.inventory.is_transfer_active() {
                                         if let Some(cue) = self.inventory.cancel_or_close() {
@@ -3672,114 +3833,166 @@ impl Simulation for PlayWorld {
                             }
                         }
 
+                        if self.inventory.is_open() && ui_status_tab_cycle != 0 {
+                            let next_tab = self.active_status_tab.cycle(ui_status_tab_cycle as isize);
+                            if next_tab != self.active_status_tab {
+                                if !next_tab.is_inventory() {
+                                    self.inventory.close_inspect();
+                                }
+                                self.active_status_tab = next_tab;
+                                frame_status_menu_actions.push(StatusMenuAction::SetTab(next_tab));
+                            }
+                        }
+
                         if self.inventory.is_open() {
-                            let lo_len = self.loadout.as_ref().map_or(0, PlayLoadout::len);
-                            let active_slot = self.loadout.as_ref().map(PlayLoadout::active_index);
                             if ui_cancel {
-                                if let Some(cue) = self.inventory.cancel_or_close() {
+                                let cue = if self.active_status_tab.is_inventory() {
+                                    self.inventory.cancel_or_close()
+                                } else {
+                                    self.inventory.close()
+                                };
+                                if let Some(cue) = cue {
                                     frame_world_audio_cues.push(cue);
                                 }
-                            } else if inspect_pressed {
-                                self.inventory.toggle_inspect(self.loadout.as_ref());
-                            } else if self.inventory.inspect_open {
-                                // Interactive 3D Inspect mode keyboard orbit (WASD / Arrows) + zoom (+/-) + scripted orbit.
-                                let script_yaw = actions.inv_orbit_yaw_deg as f32;
-                                let script_pitch = actions.inv_orbit_pitch_deg as f32;
-                                let key_yaw = ui_nav_x as f32 * 12.0;
-                                let key_pitch = ui_nav as f32 * 10.0;
-                                if (script_yaw + key_yaw).abs() > 1e-4
-                                    || (script_pitch + key_pitch).abs() > 1e-4
-                                {
-                                    self.inventory
-                                        .orbit_inspect(script_yaw + key_yaw, script_pitch + key_pitch);
-                                }
-                                if ui_zoom != 0 {
-                                    self.inventory.zoom_inspect(ui_zoom as f32 * 0.15);
-                                }
-                            } else {
-                                let horiz = if ui_panel_dir != 0 { ui_panel_dir } else { ui_nav_x };
-                                if horiz < 0 {
-                                    for _ in 0..horiz.unsigned_abs() {
-                                        self.inventory.navigate(InventoryNavDir::Left, active_slot);
+                            } else if self.active_status_tab.is_inventory() {
+                                let lo_len = self.loadout.as_ref().map_or(0, PlayLoadout::len);
+                                let active_slot = self.loadout.as_ref().map(PlayLoadout::active_index);
+                                if inspect_pressed {
+                                    self.inventory.toggle_inspect(self.loadout.as_ref());
+                                } else if self.inventory.inspect_open {
+                                    // Interactive 3D Inspect mode keyboard orbit (WASD / Arrows) + zoom (+/-) + scripted orbit.
+                                    let script_yaw = actions.inv_orbit_yaw_deg as f32;
+                                    let script_pitch = actions.inv_orbit_pitch_deg as f32;
+                                    let key_yaw = ui_nav_x as f32 * 12.0;
+                                    let key_pitch = ui_nav as f32 * 10.0;
+                                    if (script_yaw + key_yaw).abs() > 1e-4
+                                        || (script_pitch + key_pitch).abs() > 1e-4
+                                    {
+                                        self.inventory
+                                            .orbit_inspect(script_yaw + key_yaw, script_pitch + key_pitch);
                                     }
-                                } else if horiz > 0 {
-                                    for _ in 0..horiz.unsigned_abs() {
-                                        self.inventory.navigate(InventoryNavDir::Right, active_slot);
+                                    if ui_zoom != 0 {
+                                        self.inventory.zoom_inspect(ui_zoom as f32 * 0.15);
                                     }
-                                } else if ui_panel_switch {
-                                    self.inventory.switch_panel();
+                                } else {
+                                    let horiz = if ui_panel_dir != 0 { ui_panel_dir } else { ui_nav_x };
+                                    if horiz < 0 {
+                                        for _ in 0..horiz.unsigned_abs() {
+                                            self.inventory.navigate(InventoryNavDir::Left, active_slot);
+                                        }
+                                    } else if horiz > 0 {
+                                        for _ in 0..horiz.unsigned_abs() {
+                                            self.inventory.navigate(InventoryNavDir::Right, active_slot);
+                                        }
+                                    } else if ui_panel_switch {
+                                        self.inventory.switch_panel();
+                                    }
+                                    if ui_nav != 0 {
+                                        let dir = if ui_nav < 0 {
+                                            InventoryNavDir::Up
+                                        } else {
+                                            InventoryNavDir::Down
+                                        };
+                                        for _ in 0..ui_nav.unsigned_abs() {
+                                            self.inventory.navigate(dir, active_slot);
+                                        }
+                                    }
+                                    if ui_sort != 0 {
+                                        self.inventory.cycle_sort(ui_sort);
+                                    }
+                                    if ui_compare {
+                                        if self.inventory.is_transfer_active() {
+                                            if let Some(cue) = self.inventory.cancel_or_close() {
+                                                frame_world_audio_cues.push(cue);
+                                            }
+                                        } else {
+                                            self.inventory.toggle_compare();
+                                        }
+                                    }
+                                    if ui_mark_fav {
+                                        self.inventory.cycle_mark(true, lo_len);
+                                    }
+                                    if ui_mark_junk {
+                                        self.inventory.cycle_mark(false, lo_len);
+                                    }
+                                    if ui_unequip {
+                                        let outcome = self.inventory.unequip_selected(&mut self.loadout);
+                                        self.apply_inventory_outcome(
+                                            outcome,
+                                            &mut frame_world_audio_cues,
+                                            &mut frame_arms_action,
+                                        );
+                                    }
+                                    if ui_drop
+                                        && let Some((dropped, loadout_changed)) =
+                                            self.inventory.drop_selected(&mut self.loadout)
+                                    {
+                                        let title = dropped.title();
+                                        let [fwd, _, _] = rotator_axes(self.mover.view);
+                                        let eye = self.mover.eye();
+                                        match dropped {
+                                            DroppedInventoryItem::Weapon(slot) => {
+                                                self.loot.spawn_dropped_weapon(*slot, eye, fwd, &self.world);
+                                            }
+                                            DroppedInventoryItem::Gear(gear) => {
+                                                self.loot.spawn_dropped_gear(gear, eye, fwd, &self.world);
+                                            }
+                                        }
+                                        frame_world_audio_cues.push(WorldAudioCue::InventoryDrop);
+                                        if loadout_changed {
+                                            self.sync_loadout_mutation(&mut frame_arms_action);
+                                        }
+                                        if self.echo {
+                                            println!("inventory: dropped {title} to ground");
+                                        }
+                                    }
+                                    if ui_confirm || actions.interact {
+                                        let outcome = self.inventory.confirm_action(&mut self.loadout);
+                                        self.apply_inventory_outcome(
+                                            outcome,
+                                            &mut frame_world_audio_cues,
+                                            &mut frame_arms_action,
+                                        );
+                                    }
+                                }
+                            } else if self.active_status_tab == StatusMenuTab::Skills {
+                                // Maya Skills Tree keyboard navigation, allocation, and respec (never touches Inventory!).
+                                if ui_nav_x != 0 {
+                                    frame_status_menu_actions.push(StatusMenuAction::SkillCycleTree(
+                                        ui_nav_x.clamp(-127, 127) as i8,
+                                    ));
                                 }
                                 if ui_nav != 0 {
-                                    let dir = if ui_nav < 0 {
-                                        InventoryNavDir::Up
-                                    } else {
-                                        InventoryNavDir::Down
-                                    };
-                                    for _ in 0..ui_nav.unsigned_abs() {
-                                        self.inventory.navigate(dir, active_slot);
-                                    }
+                                    frame_status_menu_actions.push(StatusMenuAction::SkillMoveCursor(
+                                        ui_nav.clamp(-127, 127) as i8,
+                                    ));
                                 }
-                                if ui_sort != 0 {
-                                    self.inventory.cycle_sort(ui_sort);
+                                if ui_confirm || ui_skill_confirm {
+                                    frame_status_menu_actions.push(StatusMenuAction::SkillSpend);
                                 }
-                                if ui_compare {
-                                    if self.inventory.is_transfer_active() {
-                                        if let Some(cue) = self.inventory.cancel_or_close() {
-                                            frame_world_audio_cues.push(cue);
-                                        }
-                                    } else {
-                                        self.inventory.toggle_compare();
-                                    }
-                                }
-                                if ui_mark_fav {
-                                    self.inventory.cycle_mark(true, lo_len);
-                                }
-                                if ui_mark_junk {
-                                    self.inventory.cycle_mark(false, lo_len);
-                                }
-                                if ui_unequip {
-                                    let outcome = self.inventory.unequip_selected(&mut self.loadout);
-                                    self.apply_inventory_outcome(
-                                        outcome,
-                                        &mut frame_world_audio_cues,
-                                        &mut frame_arms_action,
-                                    );
-                                }
-                                if ui_drop
-                                    && let Some((dropped, loadout_changed)) =
-                                        self.inventory.drop_selected(&mut self.loadout)
-                                {
-                                    let title = dropped.title();
-                                    let [fwd, _, _] = rotator_axes(self.mover.view);
-                                    let eye = self.mover.eye();
-                                    match dropped {
-                                        DroppedInventoryItem::Weapon(slot) => {
-                                            self.loot.spawn_dropped_weapon(*slot, eye, fwd, &self.world);
-                                        }
-                                        DroppedInventoryItem::Gear(gear) => {
-                                            self.loot.spawn_dropped_gear(gear, eye, fwd, &self.world);
-                                        }
-                                    }
-                                    frame_world_audio_cues.push(WorldAudioCue::InventoryDrop);
-                                    if loadout_changed {
-                                        self.sync_loadout_mutation(&mut frame_arms_action);
-                                    }
-                                    if self.echo {
-                                        println!("inventory: dropped {title} to ground");
-                                    }
-                                }
-                                if ui_confirm || actions.interact {
-                                    let outcome = self.inventory.confirm_action(&mut self.loadout);
-                                    self.apply_inventory_outcome(
-                                        outcome,
-                                        &mut frame_world_audio_cues,
-                                        &mut frame_arms_action,
-                                    );
+                                if reload_pressed {
+                                    frame_status_menu_actions.push(StatusMenuAction::SkillRespec);
                                 }
                             }
                         }
                     }
                     actions.interact = false;
+                }
+
+                // Explicit `--play-script` Skills Tree directives (`skill_tree`, `skill_cursor`, `skill_spend`, `skill_respec`).
+                if let Some(tree_idx) = script_skill_tree {
+                    frame_status_menu_actions.push(StatusMenuAction::SkillSelectTree(tree_idx));
+                }
+                if script_skill_cursor != 0 {
+                    frame_status_menu_actions.push(StatusMenuAction::SkillMoveCursor(
+                        script_skill_cursor.clamp(-127, 127) as i8,
+                    ));
+                }
+                if script_skill_spend {
+                    frame_status_menu_actions.push(StatusMenuAction::SkillSpend);
+                }
+                if script_skill_respec {
+                    frame_status_menu_actions.push(StatusMenuAction::SkillRespec);
                 }
             }
 
@@ -4383,7 +4596,11 @@ impl Simulation for PlayWorld {
             if !frame_projectile_visuals.is_empty() || !self.last_projectile_samples.is_empty() {
                 bridge.push_projectile_visuals(frame_projectile_visuals.clone());
             }
+            if !frame_status_menu_actions.is_empty() {
+                bridge.push_status_menu_actions(frame_status_menu_actions.clone());
+            }
         }
+        self.last_status_menu_actions = frame_status_menu_actions;
         self.last_projectile_samples = frame_projectile_visuals.samples;
         self.last_projectile_explosions = frame_projectile_visuals.explosions;
         let interact_prompt = if vendor_ui.is_some() || inventory_ui.is_some() || self.fly.is_some() {
@@ -4783,6 +5000,190 @@ pub fn inventory_backdrop_for_view(view: Option<&InventoryOverlayView>) -> Inven
     }
 }
 
+/// Tab-aware variant of [`inventory_backdrop_for_view`]: keeps curved ECHO glass + dim/DOF enabled
+/// across all 5 `UI_StatusMenu` tabs while open, forcing [`InventoryBackdropParams::inventory()`]
+/// on non-Inventory tabs (`Skills`, `Map`, `MissionLog`, `BadassRank`) so Inspect never lingers
+/// (lane A6; **UNVERIFIED**).
+pub fn inventory_backdrop_for_tab(
+    view: Option<&InventoryOverlayView>,
+    wants_inventory_3d_overlay: bool,
+) -> InventoryBackdropParams {
+    match view {
+        None => InventoryBackdropParams::disabled(),
+        Some(_) if !wants_inventory_3d_overlay => InventoryBackdropParams::inventory(),
+        Some(v) => inventory_backdrop_for_view(Some(v)),
+    }
+}
+
+/// Host preview minimum skill points granted when `player_level < SKILL_TRAINING_LEVEL` (level 5)
+/// so opening `K` / `Skills` immediately lets the player unlock Phaselock and invest points across
+/// `Motion`, `Harmony`, and `Cataclysm` (**UNVERIFIED** host preview default; lane A6).
+pub const HOST_PREVIEW_MIN_SKILL_POINTS: u32 = 6;
+
+/// Applies ordered [`StatusMenuAction`] commands emitted by [`PlayWorld`] onto [`WindowedUiLayer`]
+/// (tab switching plus Maya Skills Tree navigation, allocation, and respec; lane A6, **UNVERIFIED**).
+pub fn apply_status_menu_actions(ui: &mut WindowedUiLayer, actions: &[StatusMenuAction]) {
+    for &action in actions {
+        match action {
+            StatusMenuAction::SetTab(tab) => {
+                let _ = ui.set_status_tab(tab);
+            }
+            StatusMenuAction::SkillCycleTree(delta) => {
+                if delta != 0 {
+                    let _ = ui.skill_tree_mut().cycle_tree(delta as isize);
+                }
+            }
+            StatusMenuAction::SkillSelectTree(tree_idx) => {
+                let _ = ui.skill_tree_mut().select_tree(usize::from(tree_idx));
+            }
+            StatusMenuAction::SkillMoveCursor(delta) => {
+                if delta != 0 {
+                    let _ = ui.skill_tree_mut().move_cursor(delta as isize);
+                }
+            }
+            StatusMenuAction::SkillSpend => {
+                let _ = ui.skill_tree_mut().allocate_selected();
+            }
+            StatusMenuAction::SkillRespec => {
+                let _ = ui.skill_tree_mut().refund_all();
+            }
+        }
+    }
+}
+
+/// Synchronizes live read-only `MapTabView`, `MissionLogTabView`, and `BadassRankTabView` snapshots
+/// plus initial level-based `MayaSkillTreeState` points into `ui.status_tabs_mut()` ONLY while
+/// StatusMenu is open, preserving 0-render idle stability via revision-guarded setters (lane A6;
+/// **UNVERIFIED**).
+pub fn sync_status_menu_views(
+    ui: &mut WindowedUiLayer,
+    seeded_skill_level: &mut Option<u32>,
+    map_name: &str,
+    view: Option<ViewPose>,
+    hud: Option<&HudSnapshot>,
+    inv_view: &InventoryOverlayView,
+) {
+    // 1. Seed MayaSkillTreeState available points once per player level change without clobbering
+    //    spent points or pre-configured pools.
+    let raw_level = hud
+        .and_then(|h| h.exp_level)
+        .filter(|&lvl| lvl > 0)
+        .map_or(inv_view.player_level.max(1), |lvl| lvl as u32);
+    if *seeded_skill_level != Some(raw_level) {
+        let earned = earned_points_for_level(raw_level);
+        // UNVERIFIED host preview default: grant at least 6 preview points when level < 5 so
+        // Phaselock and Maya's 3 trees are immediately interactive on early-level saves/sessions.
+        let target_total = if raw_level < SKILL_TRAINING_LEVEL {
+            earned.max(HOST_PREVIEW_MIN_SKILL_POINTS)
+        } else {
+            earned
+        };
+        let skills = ui.skill_tree_mut();
+        let spent = skills.total_points_spent();
+        let current_total = spent.saturating_add(skills.available_points());
+        if raw_level >= SKILL_TRAINING_LEVEL {
+            if current_total <= target_total || seeded_skill_level.is_some() {
+                skills.set_player_level(raw_level);
+            }
+        } else {
+            if skills.player_level() != raw_level
+                && (current_total <= target_total || seeded_skill_level.is_some())
+            {
+                skills.set_player_level(raw_level);
+            }
+            if current_total < target_total || seeded_skill_level.is_some() {
+                skills.set_available_points(target_total.saturating_sub(spent));
+            }
+        }
+        *seeded_skill_level = Some(raw_level);
+    }
+
+    // 2. MapTabView (quantized finite coordinates & heading so paused StatusMenu frames never churn).
+    let quantize_pos = |v: f32| {
+        if v.is_finite() {
+            (v * 10.0).round() * 0.1
+        } else {
+            0.0
+        }
+    };
+    let (player_position, compass_heading_deg) = match view {
+        Some(v) => {
+            let pos = [
+                quantize_pos(v.eye[0]),
+                quantize_pos(v.eye[1]),
+                quantize_pos(v.eye[2]),
+            ];
+            let raw_deg = (v.rotation.yaw as f32 * (360.0 / 65536.0)).rem_euclid(360.0);
+            let heading = if raw_deg.is_finite() {
+                (raw_deg * 2.0).round() * 0.5
+            } else {
+                0.0
+            };
+            (pos, heading)
+        }
+        None => ([0.0; 3], 0.0),
+    };
+    let map_label = if map_name.trim().is_empty() {
+        "Sanctuary".to_string()
+    } else {
+        map_name.trim().to_string()
+    };
+    let _ = ui.status_tabs_mut().set_map(MapTabView {
+        map_name: map_label,
+        player_position,
+        compass_heading_deg,
+        zoom_percent: 135.0,
+        landmarks: Vec::new(),
+    });
+
+    // 3. MissionLogTabView (derived from live HudSnapshot mission title/objectives & player level).
+    let mission_text = hud
+        .and_then(|h| h.mission_status.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (active_mission_title, objectives, tracked_missions) = match mission_text {
+        Some(text) => {
+            let (title, obj_label) = match text.split_once(':') {
+                Some((t, rest)) if !t.trim().is_empty() && !rest.trim().is_empty() => {
+                    (t.trim().to_string(), Some(rest.trim().to_string()))
+                }
+                _ => (text.to_string(), None),
+            };
+            let objectives = obj_label
+                .into_iter()
+                .map(|label| MissionObjectiveView {
+                    label,
+                    completed: false,
+                    optional: false,
+                    progress: None,
+                })
+                .collect();
+            let tracked = vec![MissionEntryView {
+                title: title.clone(),
+                level: raw_level,
+                completed: false,
+                tracked: true,
+            }];
+            (title, objectives, tracked)
+        }
+        None => (String::new(), Vec::new(), Vec::new()),
+    };
+    let _ = ui.status_tabs_mut().set_mission_log(MissionLogTabView {
+        active_mission_title,
+        active_mission_summary: String::new(),
+        active_mission_level: raw_level,
+        objectives,
+        tracked_missions,
+        player_level: raw_level,
+        xp_percent: 0,
+    });
+
+    // 4. BadassRankTabView (revision-guarded read-only baseline; 0 churn once set).
+    let _ = ui
+        .status_tabs_mut()
+        .set_badass_rank(BadassRankTabView::default());
+}
+
 /// Double-click window for Inventory mouse clicks (`<= 350 ms`; lane P5, **UNVERIFIED**).
 pub const INVENTORY_DOUBLE_CLICK_MS: u64 = 350;
 /// Holographic Inventory open tween duration in seconds (`0.0 -> 1.0` over 200 ms; lane T1-WIRE, **UNVERIFIED**).
@@ -4859,6 +5260,19 @@ impl InventoryPresentationController {
         view: Option<&InventoryOverlayView>,
         cursor_stage_pos: Option<(f32, f32)>,
     ) {
+        self.step_with_tab(dt_secs, view, true, cursor_stage_pos);
+    }
+
+    /// Tab-aware variant of [`Self::step`]: uses [`inventory_backdrop_for_tab`] so non-Inventory
+    /// tabs (`Skills`, `Map`, `MissionLog`, `BadassRank`) keep curved ECHO glass + dim/DOF without
+    /// Inspect backdrop lingering (lane A6).
+    pub fn step_with_tab(
+        &mut self,
+        dt_secs: f32,
+        view: Option<&InventoryOverlayView>,
+        wants_inventory_3d_overlay: bool,
+        cursor_stage_pos: Option<(f32, f32)>,
+    ) {
         let step_dt = if dt_secs.is_finite() && dt_secs > 0.0 {
             dt_secs.min(0.05)
         } else {
@@ -4866,11 +5280,12 @@ impl InventoryPresentationController {
         };
 
         let (target_yaw, target_pitch) = if let Some(inv) = view {
-            self.last_backdrop = inventory_backdrop_for_view(Some(inv));
+            self.last_backdrop = inventory_backdrop_for_tab(Some(inv), wants_inventory_3d_overlay);
             if step_dt > 0.0 {
                 self.transition_t = (self.transition_t + step_dt / INVENTORY_OPEN_TWEEN_SECS).min(1.0);
             }
-            if !inv.inspect_open
+            let inspect_active = wants_inventory_3d_overlay && inv.inspect_open;
+            if !inspect_active
                 && let Some((sx, sy)) = cursor_stage_pos
                 && sx.is_finite()
                 && sy.is_finite()
@@ -4912,8 +5327,19 @@ impl InventoryPresentationController {
 
     /// Computes the live [`InventoryBackdropParams`] smoothly ramped by `transition_t` (`disabled()` at `t <= 0.001`).
     pub fn backdrop(&self, view: Option<&InventoryOverlayView>) -> InventoryBackdropParams {
+        self.backdrop_for_tab(view, true)
+    }
+
+    /// Tab-aware variant of [`Self::backdrop`] keeping curved ECHO glass + dim/DOF across all 5 tabs
+    /// and forcing [`InventoryBackdropParams::inventory()`] on non-Inventory tabs.
+    pub fn backdrop_for_tab(
+        &self,
+        view: Option<&InventoryOverlayView>,
+        wants_inventory_3d_overlay: bool,
+    ) -> InventoryBackdropParams {
         if let Some(inv) = view {
-            inventory_backdrop_for_view(Some(inv)).with_transition(self.transition_t)
+            inventory_backdrop_for_tab(Some(inv), wants_inventory_3d_overlay)
+                .with_transition(self.transition_t)
         } else if self.transition_t > 0.001 {
             self.last_backdrop.with_transition(self.transition_t)
         } else {
@@ -5178,6 +5604,20 @@ impl InventoryPointerState {
 
     pub fn last_pos_stage(&self) -> Option<(f32, f32)> {
         self.last_pos_stage
+    }
+
+    /// Updates cached stage pointer coordinates without running Inventory cell hit-testing (for non-Inventory tabs).
+    pub fn set_last_pos_stage(&mut self, stage_pos: (f32, f32)) {
+        self.last_pos_stage = Some(stage_pos);
+    }
+
+    /// Clears active drag/press/double-click state while keeping `last_pos_stage` intact for smooth ECHO sway.
+    pub fn reset_interaction(&mut self) {
+        self.lmb_down = false;
+        self.lmb_press_pos_stage = None;
+        self.lmb_press_hit = None;
+        self.dragging = false;
+        self.last_click = None;
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -5508,6 +5948,14 @@ pub struct PlayDrawer {
     action_bridge: Option<ActionBridge>,
     /// Pure Inventory pointer state machine for hover, click/double-click, drag-and-drop, and Inspect orbit/zoom.
     inventory_pointer: InventoryPointerState,
+    /// Loaded map display name synced into `StatusMenuTabState::map` while StatusMenu is open (lane A6).
+    map_name: String,
+    /// Last synchronized `UI_StatusMenu` tab (mirrors `ui.active_status_tab()` when attached; lane A6).
+    active_status_tab: StatusMenuTab,
+    /// Last player level used to seed `MayaSkillTreeState` points (prevents per-frame revision churn; lane A6).
+    seeded_skill_level: Option<u32>,
+    /// Latest physical window pointer coordinates `(px, py)` for `WindowedUiLayer::handle_status_tab_click`.
+    last_cursor_physical_pos: Option<(f32, f32)>,
     /// Smooth 200 ms open / 140 ms close tween + mouse-parallax sway presentation controller (lane T1-WIRE).
     inv_presentation: InventoryPresentationController,
     /// Opt-in zero-stall background Inventory pre-warm (enabled for windowed `--play`, disabled in unit tests).
@@ -5607,6 +6055,10 @@ impl PlayDrawer {
             maya_stage_config: MayaStageConfig::default(),
             action_bridge: None,
             inventory_pointer: InventoryPointerState::default(),
+            map_name: String::new(),
+            active_status_tab: StatusMenuTab::Inventory,
+            seeded_skill_level: None,
+            last_cursor_physical_pos: None,
             inv_presentation: InventoryPresentationController::default(),
             inventory_prewarm_enabled: false,
             inventory_prewarm_done: false,
@@ -5774,10 +6226,37 @@ impl PlayDrawer {
         self
     }
 
+    /// Configures the active map display name pushed into `MapTabView` when StatusMenu is open (lane A6).
+    pub fn with_map_name(mut self, map_name: impl Into<String>) -> PlayDrawer {
+        self.map_name = map_name.into();
+        self
+    }
+
     /// Attaches a windowed Ruffle [`WindowedUiLayer`] (`UiCompositor` over the 3D scene; lane H-PLAY-SYNC).
     pub fn with_ui(mut self, ui: WindowedUiLayer) -> PlayDrawer {
+        self.active_status_tab = ui.active_status_tab();
         self.ui = Some(ui);
         self
+    }
+
+    /// Read-only access to the attached [`WindowedUiLayer`], if any.
+    pub fn ui(&self) -> Option<&WindowedUiLayer> {
+        self.ui.as_ref()
+    }
+
+    /// Mutable access to the attached [`WindowedUiLayer`], if any.
+    pub fn ui_mut(&mut self) -> Option<&mut WindowedUiLayer> {
+        self.ui.as_mut()
+    }
+
+    /// True when the active `UI_StatusMenu` tab is `Inventory` and 3D weapon thumbnails, `[F]` Inspect,
+    /// and the 3rd-person Maya backdrop are allowed to render (`false` on `Skills`, `Map`, `MissionLog`,
+    /// `BadassRank`; lane A6).
+    pub fn wants_inventory_3d_overlay(&self) -> bool {
+        self.ui.as_ref().map_or(
+            self.active_status_tab.is_inventory(),
+            WindowedUiLayer::wants_inventory_3d_overlay,
+        )
     }
 
     /// Attaches ambient level particle emitters + sunlit dust motes rendered in the HDR VFX pass (lane VP5).
@@ -5831,14 +6310,93 @@ impl PlayDrawer {
         self.inventory_thumbs.is_some()
     }
 
-    /// Routes pointer events through [`InventoryPointerState`] when Inventory is open, updating Flash hover
-    /// state immediately on [`WindowedUiLayer`] and forwarding typed commands via [`ActionBridge`].
+    /// Routes pointer events through `WindowedUiLayer::handle_status_tab_click` first (top-bar tabs and
+    /// Maya Skills Tree nodes), then through [`InventoryPointerState`] ONLY while on `StatusMenuTab::Inventory`
+    /// (`wants_inventory_3d_overlay() == true`).
     fn handle_inventory_window_event(&mut self, event: &winit::event::WindowEvent) {
         use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
         let Some(inv_view) = self.inventory_ui.as_deref() else {
             return;
         };
         let viewport = self.size.or(self.window).unwrap_or((1280, 720));
+
+        if let WindowEvent::CursorMoved { position, .. } = event {
+            if position.x.is_finite() && position.y.is_finite() {
+                self.last_cursor_physical_pos = Some((position.x as f32, position.y as f32));
+            }
+        } else if matches!(event, WindowEvent::Focused(false)) {
+            self.last_cursor_physical_pos = None;
+        }
+
+        // Route left-clicks FIRST through `WindowedUiLayer::handle_status_tab_click` (top-bar tabs
+        // `Mission|Map|Inventory|Skills|Badass` and Maya Skills Tree nodes/Phaselock).
+        if let WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+            ..
+        } = event
+            && let Some((px, py)) = self.last_cursor_physical_pos
+            && let Some(ui) = self.ui.as_mut()
+        {
+            let prev_tab = ui.active_status_tab();
+            if ui.handle_status_tab_click(px, py, viewport) {
+                let next_tab = ui.active_status_tab();
+                self.active_status_tab = next_tab;
+                if next_tab != prev_tab {
+                    self.inventory_pointer.reset_interaction();
+                    if let Some(bridge) = self.action_bridge.as_ref() {
+                        bridge.push_inventory_mouse(InventoryMouseCommand::SelectStatusTab(next_tab));
+                    }
+                }
+                return;
+            }
+        }
+
+        // Skip Inventory cell hit-testing/hover whenever on a non-Inventory tab (`!wants_inventory_3d_overlay()`).
+        if !self.wants_inventory_3d_overlay() {
+            match event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(stage_pos) = normalize_pointer_to_stage((position.x, position.y), viewport) {
+                        self.inventory_pointer.set_last_pos_stage(stage_pos);
+                    }
+                    if let (Some((px, py)), Some(ui)) =
+                        (self.last_cursor_physical_pos, self.ui.as_mut())
+                    {
+                        let nav_tab = ui
+                            .hit_test_status_tab(px, py, viewport)
+                            .map(StatusMenuTab::index);
+                        ui.set_inventory_hover(None, nav_tab);
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let close_hit = self.inventory_pointer.last_pos_stage().is_some_and(|(sx, sy)| {
+                        self.ui
+                            .as_ref()
+                            .and_then(WindowedUiLayer::inventory_visual_layout)
+                            .and_then(|l| l.close_button_rect)
+                            .is_some_and(|r| point_in_rect(sx, sy, r))
+                    });
+                    if close_hit
+                        && let Some(bridge) = self.action_bridge.as_ref()
+                    {
+                        bridge.push_inventory_mouse(InventoryMouseCommand::Close);
+                    }
+                }
+                WindowEvent::Focused(false) => {
+                    self.inventory_pointer.reset();
+                    if let Some(ui) = self.ui.as_mut() {
+                        ui.set_inventory_hover(None, None);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
         let layout = self
             .ui
             .as_ref()
@@ -6145,6 +6703,10 @@ impl PlayDrawer {
         );
         let has_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_movies);
         let has_hud_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_hud_movies);
+        let wants_inv_3d = ui.as_ref().map_or(
+            self.active_status_tab.is_inventory(),
+            WindowedUiLayer::wants_inventory_3d_overlay,
+        );
         let bl2_state = ui
             .as_ref()
             .is_some_and(WindowedUiLayer::has_bl2_hud)
@@ -6159,9 +6721,9 @@ impl PlayDrawer {
             self.inv_presentation.transition_t()
         };
         let backdrop = if let Some(inv_view) = inventory_ui {
-            inventory_backdrop_for_view(Some(inv_view)).with_transition(shot_transition_t)
+            inventory_backdrop_for_tab(Some(inv_view), wants_inv_3d).with_transition(shot_transition_t)
         } else {
-            self.inv_presentation.backdrop(None)
+            self.inv_presentation.backdrop_for_tab(None, true)
         };
         let hide_viewmodel = inventory_ui.is_some();
         let shot_sway_yaw = self.inv_presentation.sway_yaw_deg();
@@ -6196,7 +6758,7 @@ impl PlayDrawer {
                         ambient_vfx,
                         pawns,
                     )?;
-                    if let Some(inv_view) = inventory_ui {
+                    if wants_inv_3d && let Some(inv_view) = inventory_ui {
                         if inv_view.inspect_open {
                             render_inspect_weapon_layer(
                                 device,
@@ -6271,7 +6833,8 @@ impl PlayDrawer {
                             );
                         }
                     }
-                    if bl2_inv_ready
+                    if wants_inv_3d
+                        && bl2_inv_ready
                         && let Some(inv_view) = inventory_ui
                         && !inv_view.inspect_open
                         && let Some(layout) = ui.as_ref().and_then(WindowedUiLayer::inventory_visual_layout)
@@ -6979,6 +7542,34 @@ impl Drawer for PlayDrawer {
         self.hud = snapshot.hud.clone();
         self.finished = snapshot.finished;
         self.shot = snapshot.shot;
+
+        let status_actions = self
+            .action_bridge
+            .as_ref()
+            .map(ActionBridge::take_status_menu_actions)
+            .unwrap_or_default();
+        if let Some(ui) = self.ui.as_mut() {
+            if let Some(inv_view) = self.inventory_ui.as_deref() {
+                sync_status_menu_views(
+                    ui,
+                    &mut self.seeded_skill_level,
+                    &self.map_name,
+                    self.view,
+                    self.hud.as_ref(),
+                    inv_view,
+                );
+            }
+            if !status_actions.is_empty() {
+                apply_status_menu_actions(ui, &status_actions);
+            }
+            self.active_status_tab = ui.active_status_tab();
+        } else {
+            for action in &status_actions {
+                if let StatusMenuAction::SetTab(tab) = *action {
+                    self.active_status_tab = tab;
+                }
+            }
+        }
     }
 
     fn mouse_motion(&mut self, _dx: f64, _dy: f64) {}
@@ -7023,10 +7614,12 @@ impl Drawer for PlayDrawer {
         let feel_offset = self.feel_offset;
         let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
 
+        let wants_inv_3d = self.wants_inventory_3d_overlay();
         // Advance smooth 200 ms open / 140 ms close holographic tween + mouse-parallax sway.
-        self.inv_presentation.step(
+        self.inv_presentation.step_with_tab(
             dt.as_secs_f32(),
             self.inventory_ui.as_deref(),
+            wants_inv_3d,
             self.inventory_pointer.last_pos_stage(),
         );
         let is_first_open_frame = self.inventory_ui.is_some() && !self.recorded_first_open;
@@ -7055,7 +7648,9 @@ impl Drawer for PlayDrawer {
             self.step_inventory_prewarm_slice(device, queue, format, size);
         }
 
-        let backdrop = self.inv_presentation.backdrop(self.inventory_ui.as_deref());
+        let backdrop = self
+            .inv_presentation
+            .backdrop_for_tab(self.inventory_ui.as_deref(), wants_inv_3d);
         let hide_viewmodel = self.inventory_ui.is_some();
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         draw_world(
@@ -7078,7 +7673,8 @@ impl Drawer for PlayDrawer {
             self.ambient_vfx.as_ref(),
             &mut self.pawns,
         )?;
-        if let Some(inv_view) = self.inventory_ui.as_deref()
+        if wants_inv_3d
+            && let Some(inv_view) = self.inventory_ui.as_deref()
             && let Some(format) = self.format
         {
             if inv_view.inspect_open {
@@ -7171,7 +7767,8 @@ impl Drawer for PlayDrawer {
             }
         }
         if let Some(inv_view) = self.inventory_ui.as_deref() {
-            if bl2_inv_ready
+            if wants_inv_3d
+                && bl2_inv_ready
                 && !inv_view.inspect_open
                 && let Some(format) = self.format
                 && let Some(layout) = self.ui.as_ref().and_then(WindowedUiLayer::inventory_visual_layout)
@@ -7212,6 +7809,7 @@ impl Drawer for PlayDrawer {
                 ui.set_inventory_hover(None, None);
             }
             self.inventory_pointer.reset();
+            self.last_cursor_physical_pos = None;
             self.last_inventory_open = false;
         }
         if let Some(overlay) = &self.overlay {
