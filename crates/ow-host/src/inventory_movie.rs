@@ -902,6 +902,18 @@ impl Bl2InventoryDriver {
     /// nodes (`Some((tree_idx, node_idx))` where `tree_idx` is `0..3` for Motion/Harmony/Cataclysm
     /// or [`ACTION_SKILL_TREE_INDEX`] for Phaselock). Returns `None` outside the `Skills` tab.
     pub fn hit_test_skill_node(&self, stage_x: f32, stage_y: f32) -> Option<(usize, usize)> {
+        self.hit_test_skill_node_for(&MayaSkillTreeState::default(), stage_x, stage_y)
+    }
+
+    /// Hit-tests `1280x720` stage coordinates `(stage_x, stage_y)` against the active Maya Skills
+    /// Tree, using `cached_skill_hit_rects` once synced or falling back to `skills` projected
+    /// through the driver's live 3D ECHO tilt when hit rects have not been cached yet.
+    pub fn hit_test_skill_node_for(
+        &self,
+        skills: &MayaSkillTreeState,
+        stage_x: f32,
+        stage_y: f32,
+    ) -> Option<(usize, usize)> {
         if self.active_tab != StatusMenuTab::Skills || !stage_x.is_finite() || !stage_y.is_finite() {
             return None;
         }
@@ -913,11 +925,7 @@ impl Bl2InventoryDriver {
             }
             return None;
         }
-        MayaSkillTreeState::default().hit_test_skill_node_with_tilt(
-            stage_x,
-            stage_y,
-            self.visual_layout.tilt,
-        )
+        skills.hit_test_skill_node_with_tilt(stage_x, stage_y, self.visual_layout.tilt)
     }
 
     /// True once `_framesloaded >= _totalframes`, `_root` has entered `"inventory"`, the
@@ -1301,11 +1309,24 @@ impl Bl2InventoryDriver {
         // Hide Inventory panels cleanly so equipped/backpack/cards/ammo never bleed behind other tabs.
         self.hide_inventory_panels_for_tab(player)?;
 
-        // Restore ECHO chrome visibility in case Inspect mode previously hid header/ring/scanlines.
+        // Restore ECHO chrome visibility (and any Inspect tooltip/sway offsets) in case Inspect
+        // mode previously hid header/ring/scanlines or shifted the footer tooltip bar.
         self.set_bool(player, "header._visible", true)?;
         self.set_bool(player, "ring._visible", true)?;
         self.set_bool(player, "scanlines._visible", true)?;
         self.set_bool(player, "tooltips._visible", true)?;
+        if self.inspect_applied {
+            self.inspect_applied = false;
+            self.set_bool(player, "tooltips.scanlines._visible", true)?;
+            if self.root_keys.contains("sway") {
+                self.set_bool(player, "sway._visible", true)?;
+            }
+            if let Some((tx, fx, fw)) = self.inspect_tooltips_home.take() {
+                self.set_number(player, "tooltips._x", tx)?;
+                self.set_number(player, "tooltips.tooltips._x", fx)?;
+                self.set_number(player, "tooltips.tooltips._width", fw)?;
+            }
+        }
 
         // Push structured `ow_status_tab.*` AVM1 variables and draw the ECHO tab panel projection.
         self.set_string(player, "ow_status_tab.active_tab", tab.frame_label())?;
@@ -1319,15 +1340,15 @@ impl Bl2InventoryDriver {
             }
             StatusMenuTab::MissionLog => {
                 self.cached_skill_hit_rects.clear();
-                self.sync_mission_log_tab_projection(player, &tabs.mission_log)?;
+                self.sync_mission_log_tab_projection(player, tabs.mission_log())?;
             }
             StatusMenuTab::Map => {
                 self.cached_skill_hit_rects.clear();
-                self.sync_map_tab_projection(player, &tabs.map)?;
+                self.sync_map_tab_projection(player, tabs.map())?;
             }
             StatusMenuTab::BadassRank => {
                 self.cached_skill_hit_rects.clear();
-                self.sync_badass_rank_tab_projection(player, &tabs.badass_rank)?;
+                self.sync_badass_rank_tab_projection(player, tabs.badass_rank())?;
             }
         }
 
@@ -1912,34 +1933,24 @@ impl Bl2InventoryDriver {
         player: &mut RuffleMoviePlayer,
         view: &MapTabView,
     ) -> Result<(), MovieError> {
-        let cardinal = status_tabs::compass_cardinal(view.compass_heading_deg);
+        let finite_or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        let px = finite_or(view.player_position[0], 0.0);
+        let py = finite_or(view.player_position[1], 0.0);
+        let pz = finite_or(view.player_position[2], 0.0);
+        let heading = finite_or(view.compass_heading_deg, 0.0);
+        let zoom = finite_or(view.zoom_percent, 135.0);
+        let cardinal = status_tabs::compass_cardinal(heading);
         self.set_string(player, "ow_status_tab.map.map_name", &view.map_name)?;
-        self.set_number(
-            player,
-            "ow_status_tab.map.player_x",
-            f64::from(view.player_position[0]),
-        )?;
-        self.set_number(
-            player,
-            "ow_status_tab.map.player_y",
-            f64::from(view.player_position[1]),
-        )?;
-        self.set_number(
-            player,
-            "ow_status_tab.map.player_z",
-            f64::from(view.player_position[2]),
-        )?;
+        self.set_number(player, "ow_status_tab.map.player_x", f64::from(px))?;
+        self.set_number(player, "ow_status_tab.map.player_y", f64::from(py))?;
+        self.set_number(player, "ow_status_tab.map.player_z", f64::from(pz))?;
         self.set_number(
             player,
             "ow_status_tab.map.compass_heading_deg",
-            f64::from(view.compass_heading_deg),
+            f64::from(heading),
         )?;
         self.set_string(player, "ow_status_tab.map.compass_cardinal", cardinal)?;
-        self.set_number(
-            player,
-            "ow_status_tab.map.zoom_percent",
-            f64::from(view.zoom_percent),
-        )?;
+        self.set_number(player, "ow_status_tab.map.zoom_percent", f64::from(zoom))?;
         self.set_number(
             player,
             "ow_status_tab.map.landmark_count",
@@ -6470,5 +6481,277 @@ mod tests {
             player.get_variable(handle, "owTabPanel._visible").unwrap(),
             AsValue::Bool(false)
         );
+    }
+
+    #[test]
+    fn status_tabs_edge_cases_extreme_deltas_nan_maps_and_inspect_restore() {
+        // Extreme `isize::MAX` / `isize::MIN` deltas never overflow in cycle/cycle_tree/move_cursor.
+        let _ = StatusMenuTab::BadassRank.cycle(isize::MAX);
+        let _ = StatusMenuTab::MissionLog.cycle(isize::MIN);
+        let mut tree = MayaSkillTreeState::with_points(5);
+        assert!(tree.cycle_tree(isize::MAX) < status_tabs::MAYA_TREE_COUNT);
+        assert!(tree.cycle_tree(isize::MIN) < status_tabs::MAYA_TREE_COUNT);
+        assert!(tree.select_node(0, 1));
+        assert!(tree.move_cursor(isize::MAX));
+        assert!(tree.move_cursor(isize::MIN));
+        assert!(tree.is_action_skill_selected());
+
+        // `viewport_to_stage` rejects zero viewport, non-finite inputs, and scaling overflow.
+        assert_eq!(status_tabs::viewport_to_stage(10.0, 10.0, (0, 720)), None);
+        assert_eq!(status_tabs::viewport_to_stage(10.0, 10.0, (1280, 0)), None);
+        assert_eq!(status_tabs::viewport_to_stage(f32::INFINITY, 10.0, (1280, 720)), None);
+        assert_eq!(status_tabs::viewport_to_stage(f32::MAX, 10.0, (1, 1)), None);
+
+        // `tier_required_points` saturates safely on huge `tier` or huge `tier_unlock_steps`.
+        assert_eq!(tree.tier_required_points(0, usize::MAX), u32::MAX);
+        assert_eq!(tree.tier_required_points(99, usize::MAX), u32::MAX);
+
+        // `set_map` sanitizes NaN/Inf so repeated identical NaN payloads do not churn revisions.
+        let mut tabs = StatusMenuTabState::default();
+        let nan_map = MapTabView {
+            map_name: "TestZone".to_string(),
+            player_position: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            compass_heading_deg: f32::NAN,
+            zoom_percent: f32::NAN,
+            landmarks: vec![MapLandmarkView {
+                label: "Pin".to_string(),
+                kind: "poi".to_string(),
+                position: [f32::NAN, 1.0, 2.0],
+            }],
+        };
+        assert!(tabs.set_map(nan_map.clone()));
+        assert_eq!(tabs.map().player_position, [0.0, 0.0, 0.0]);
+        assert_eq!(tabs.map().compass_heading_deg, 0.0);
+        assert_eq!(tabs.map().zoom_percent, 135.0);
+        assert_eq!(tabs.map().landmarks[0].position, [0.0, 1.0, 2.0]);
+        let rev_after_first = tabs.revision();
+        assert!(!tabs.set_map(nan_map), "repeated NaN map must not churn revision");
+        assert_eq!(tabs.revision(), rev_after_first);
+
+        // Switching directly from Inspect mode to Skills tab restores Inspect tooltip offset cleanly.
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_StatusMenu/StatusMenu.swf",
+                build_synthetic_mock_status_menu_swf(),
+            ))
+            .unwrap();
+        let mut driver = Bl2InventoryDriver::new(handle);
+        let inv_view = sample_inventory_view(false, false);
+        assert!(driver.tick(&mut player, &inv_view, 1.0 / 30.0).unwrap());
+        player.set_variable(handle, "tooltips._x", AsValue::Number(100.0)).unwrap();
+        player
+            .set_variable(handle, "tooltips.tooltips._x", AsValue::Number(20.0))
+            .unwrap();
+        player
+            .set_variable(handle, "tooltips.tooltips._width", AsValue::Number(500.0))
+            .unwrap();
+        let home_tx = player.get_variable(handle, "tooltips._x").unwrap();
+        assert_eq!(home_tx, AsValue::Number(100.0));
+
+        driver.set_inspect_mode(true);
+        let _ = driver.sync_after_advance(&mut player, &inv_view).unwrap();
+        assert!(driver.inspect_applied);
+        assert_ne!(player.get_variable(handle, "tooltips._x").unwrap(), home_tx);
+
+        tabs.set_active_tab(StatusMenuTab::Skills);
+        assert!(driver.sync_tab_view(&mut player, &tabs).unwrap());
+        assert!(!driver.inspect_applied);
+        assert_eq!(
+            player.get_variable(handle, "tooltips._x").unwrap(),
+            home_tx,
+            "switching directly from Inspect to Skills must restore tooltips._x"
+        );
+    }
+
+    #[test]
+    fn maya_skill_tree_from_ow_skill_tree_handles_empty_and_synthetic_populated_trees() {
+        use ow_attr::api::{AttrError, AttrWorld, EvalCx, GlobalSlots, NumForms, WorldParts};
+        use ow_core::NotYet;
+        use ow_core::rand::{CrtStream, Rand15};
+        use ow_object::heap::{ObjectSpace, Origin};
+        use ow_object::ids::{ObjRef, PropAddr, PropId};
+        use ow_object::layout::{PropKind, PropertyDecl};
+        use ow_object::value::Value;
+        use ow_skills::tree::{BranchDef, SkillTree, TierDef, TreeDef};
+
+        struct MiniSkillWorld {
+            space: ObjectSpace,
+            slots: GlobalSlots,
+        }
+        impl AttrWorld for MiniSkillWorld {
+            fn parts(&mut self) -> WorldParts<'_> {
+                WorldParts::new(&mut self.space, None)
+            }
+            fn globals(&mut self) -> Result<ObjRef, AttrError> {
+                Err(NotYet::layer_absent("globals", "ow-world", "synthetic skill test").into())
+            }
+            fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+                Ok(None)
+            }
+            fn global_slots(&mut self) -> &mut GlobalSlots {
+                &mut self.slots
+            }
+            fn attribute_changed(
+                &mut self,
+                _owner: ObjRef,
+                _prop: PropId,
+                _forms: NumForms,
+            ) -> Result<(), AttrError> {
+                Ok(())
+            }
+            fn rng(&mut self, _s: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+                Err(NotYet::layer_absent("rng", "ow-world", "synthetic skill test").into())
+            }
+        }
+
+        let mut world = MiniSkillWorld {
+            space: ObjectSpace::new(),
+            slots: GlobalSlots::default(),
+        };
+
+        // 1. Empty TreeDef falls back cleanly to the 3 synthetic branches and level-derived points.
+        let empty_tree = {
+            let mut cx = EvalCx::new(&mut world);
+            SkillTree::initialize(&mut cx, TreeDef::empty(), None).expect("empty SkillTree")
+        };
+        let from_empty = MayaSkillTreeState::from_ow_skill_tree(&empty_tree, &world.space, 8);
+        assert_eq!(from_empty.branches().len(), 3);
+        assert_eq!(from_empty.available_points(), 4);
+        assert_eq!(from_empty.action_skill().name, "Phaselock");
+
+        // 2. Populated synthetic TreeDef reads SkillName, SkillDescription, BranchName, MaxGrade, SkillType::Kill.
+        let obj_class = world
+            .space
+            .classes
+            .define("Core.Object", None, vec![])
+            .unwrap();
+        let skill_type_enum_names = [
+            "SKILL_TYPE_Passive",
+            "SKILL_TYPE_Action",
+            "SKILL_TYPE_ActionAugment",
+            "SKILL_TYPE_Kill",
+            "SKILL_TYPE_Proficiency",
+        ]
+        .iter()
+        .map(|n| world.space.names.intern(n))
+        .collect();
+        let skill_type_enum = world
+            .space
+            .classes
+            .define_enum("WillowGame.SkillDefinition.ESkillType", skill_type_enum_names)
+            .unwrap();
+        let decl = |sp: &mut ObjectSpace, n: &str, k: PropKind| {
+            PropertyDecl::new(sp.names.intern(n), k)
+        };
+        let skill_decls = vec![
+            decl(&mut world.space, "SkillName", PropKind::Str),
+            decl(&mut world.space, "SkillDescription", PropKind::Str),
+            decl(
+                &mut world.space,
+                "SkillType",
+                PropKind::Byte {
+                    enum_: Some(skill_type_enum),
+                },
+            ),
+            decl(&mut world.space, "MaxGrade", PropKind::Int),
+            decl(&mut world.space, "DefaultStartingGrade", PropKind::Int),
+        ];
+        let skill_class = world
+            .space
+            .classes
+            .define("WillowGame.SkillDefinition", Some(obj_class), skill_decls)
+            .unwrap();
+        let branch_decls = vec![decl(&mut world.space, "BranchName", PropKind::Str)];
+        let branch_class = world
+            .space
+            .classes
+            .define(
+                "WillowGame.SkillTreeBranchDefinition",
+                Some(obj_class),
+                branch_decls,
+            )
+            .unwrap();
+
+        let set_prop = |sp: &mut ObjectSpace, o: ObjRef, name: &str, val: Value| {
+            let cls = sp.heap.get(o).unwrap().class;
+            let pid = sp.prop(cls, name).unwrap();
+            sp.write(o, PropAddr::scalar(pid), val).unwrap();
+        };
+        let make_skill = |sp: &mut ObjectSpace, name: &str, desc: &str, stype: u8, max_g: i32, start_g: i32| {
+            let r = sp.alloc(skill_class, name, None, Origin::Runtime).unwrap();
+            set_prop(sp, r, "SkillName", Value::Str(name.into()));
+            set_prop(sp, r, "SkillDescription", Value::Str(desc.into()));
+            set_prop(sp, r, "SkillType", Value::Byte(stype));
+            set_prop(sp, r, "MaxGrade", Value::Int(max_g));
+            set_prop(sp, r, "DefaultStartingGrade", Value::Int(start_g));
+            r
+        };
+
+        let root_branch = world
+            .space
+            .alloc(branch_class, "RootBranch", None, Origin::Runtime)
+            .unwrap();
+        let child_branch = world
+            .space
+            .alloc(branch_class, "SynthBranchObj", None, Origin::Runtime)
+            .unwrap();
+        set_prop(
+            &mut world.space,
+            child_branch,
+            "BranchName",
+            Value::Str("Synthetic Motion".into()),
+        );
+
+        // ESkillType indices: 1 = SKILL_TYPE_Action, 3 = SKILL_TYPE_Kill.
+        let action_ref = make_skill(&mut world.space, "SynthLock", "Action desc", 1, 1, 1);
+        let kill_ref = make_skill(&mut world.space, "SynthKill", "Kill desc", 3, 5, 2);
+
+        let def = TreeDef {
+            object: None,
+            branches: vec![
+                BranchDef {
+                    object: root_branch,
+                    parent: None,
+                    children: vec![1],
+                    tiers: vec![TierDef {
+                        skills: vec![action_ref],
+                        points_to_unlock_next: 1,
+                        cumulative: 0,
+                        cells: 1,
+                    }],
+                    unlock_total: 1,
+                },
+                BranchDef {
+                    object: child_branch,
+                    parent: Some(0),
+                    children: vec![],
+                    tiers: vec![TierDef {
+                        skills: vec![kill_ref],
+                        points_to_unlock_next: 5,
+                        cumulative: 0,
+                        cells: 1,
+                    }],
+                    unlock_total: 5,
+                },
+            ],
+        };
+        let pop_tree = {
+            let mut cx = EvalCx::new(&mut world);
+            SkillTree::initialize(&mut cx, def, None).expect("populated SkillTree")
+        };
+        let state = MayaSkillTreeState::from_ow_skill_tree(&pop_tree, &world.space, 10);
+        assert_eq!(state.action_skill().name, "SynthLock");
+        assert_eq!(state.action_skill().summary, "Action desc");
+        assert_eq!(state.action_skill().rank, 1);
+        assert_eq!(state.branches()[0].name, "Synthetic Motion");
+        assert_eq!(state.branches()[0].nodes.len(), 1);
+        assert_eq!(state.branches()[0].nodes[0].name, "SynthKill");
+        assert_eq!(state.branches()[0].nodes[0].summary, "Kill desc");
+        assert_eq!(state.branches()[0].nodes[0].rank, 2);
+        assert_eq!(state.branches()[0].nodes[0].max_rank, 5);
+        assert!(state.branches()[0].nodes[0].is_kill_skill);
+        // Level 10 earns 6 points, minus 3 spent (1 action + 2 kill) = 3 available.
+        assert_eq!(state.available_points(), 3);
     }
 }

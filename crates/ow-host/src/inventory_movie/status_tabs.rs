@@ -129,7 +129,8 @@ impl StatusMenuTab {
     /// Cycles cleanly across all 5 tabs with wrap-around for any positive or negative `delta`.
     pub const fn cycle(self, delta: isize) -> Self {
         let len = Self::ALL.len() as isize;
-        let next = (self.index() as isize + delta).rem_euclid(len) as usize;
+        let step = delta.rem_euclid(len);
+        let next = (self.index() as isize + step).rem_euclid(len) as usize;
         Self::ALL[next]
     }
 
@@ -239,9 +240,14 @@ impl SkillBranchDesc {
             return 0;
         }
         if self.tier_unlock_steps.len() >= tier {
-            self.tier_unlock_steps[..tier].iter().copied().sum()
+            self.tier_unlock_steps[..tier]
+                .iter()
+                .copied()
+                .fold(0u32, u32::saturating_add)
         } else {
-            (tier as u32).saturating_mul(POINTS_PER_TIER)
+            u32::try_from(tier)
+                .unwrap_or(u32::MAX)
+                .saturating_mul(POINTS_PER_TIER)
         }
     }
 
@@ -332,6 +338,7 @@ impl MayaSkillTreeState {
             let (max_rank, rank) = tree
                 .skills()
                 .iter()
+                .rev()
                 .find(|s| s.definition == action_ref)
                 .map(|s| (clamp_u8(s.max_grade.max(1)), clamp_u8(s.grade.max(0))))
                 .unwrap_or((1, 0));
@@ -374,7 +381,11 @@ impl MayaSkillTreeState {
                             let summary = read_string_prop(space, skill_ref, "SkillDescription")
                                 .filter(|s| !s.is_empty())
                                 .unwrap_or_else(|| "Installed skill definition.".to_string());
-                            let ts = tree.skills().iter().find(|s| s.definition == skill_ref);
+                            let ts = tree
+                                .skills()
+                                .iter()
+                                .rev()
+                                .find(|s| s.definition == skill_ref);
                             let max_rank = ts
                                 .map(|s| clamp_u8(s.max_grade.max(1)))
                                 .unwrap_or(5);
@@ -553,7 +564,8 @@ impl MayaSkillTreeState {
     /// Cycles the selected tree across `0..3` with wrap-around.
     pub fn cycle_tree(&mut self, delta: isize) -> usize {
         let len = MAYA_TREE_COUNT as isize;
-        let next = (self.selected_tree as isize + delta).rem_euclid(len) as usize;
+        let step = delta.rem_euclid(len);
+        let next = (self.selected_tree as isize + step).rem_euclid(len) as usize;
         let _ = self.select_tree(next);
         self.selected_tree
     }
@@ -621,7 +633,7 @@ impl MayaSkillTreeState {
             }
             return false;
         }
-        let next = self.cursor_index as isize + delta;
+        let next = (self.cursor_index as isize).saturating_add(delta);
         if next < 0 {
             self.select_action_skill()
         } else {
@@ -635,7 +647,11 @@ impl MayaSkillTreeState {
         self.branches
             .get(tree_idx)
             .map(|b| b.tier_required_points(tier))
-            .unwrap_or_else(|| (tier as u32).saturating_mul(POINTS_PER_TIER))
+            .unwrap_or_else(|| {
+                u32::try_from(tier)
+                    .unwrap_or(u32::MAX)
+                    .saturating_mul(POINTS_PER_TIER)
+            })
     }
 
     /// True when `tier` of `tree_idx` is currently unlocked:
@@ -958,6 +974,26 @@ pub struct MapTabView {
     pub landmarks: Vec<MapLandmarkView>,
 }
 
+impl MapTabView {
+    /// Replaces any non-finite (`NaN`/`Inf`) floating-point coordinates, heading, or zoom with
+    /// deterministic finite defaults so equality checks and `EventDriven` UI caching never churn
+    /// on `NaN != NaN`.
+    pub fn sanitized(mut self) -> Self {
+        let finite_or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        for c in &mut self.player_position {
+            *c = finite_or(*c, 0.0);
+        }
+        self.compass_heading_deg = finite_or(self.compass_heading_deg, 0.0);
+        self.zoom_percent = finite_or(self.zoom_percent, 135.0);
+        for lm in &mut self.landmarks {
+            for c in &mut lm.position {
+                *c = finite_or(*c, 0.0);
+            }
+        }
+        self
+    }
+}
+
 impl Default for MapTabView {
     fn default() -> Self {
         Self {
@@ -1009,9 +1045,9 @@ impl Default for BadassRankTabView {
 pub struct StatusMenuTabState {
     active_tab: StatusMenuTab,
     pub skills: MayaSkillTreeState,
-    pub mission_log: MissionLogTabView,
-    pub map: MapTabView,
-    pub badass_rank: BadassRankTabView,
+    mission_log: MissionLogTabView,
+    map: MapTabView,
+    badass_rank: BadassRankTabView,
     revision: u64,
 }
 
@@ -1051,6 +1087,11 @@ impl StatusMenuTabState {
         next
     }
 
+    /// Read-only snapshot of the Mission Log tab (`header.nav1`).
+    pub fn mission_log(&self) -> &MissionLogTabView {
+        &self.mission_log
+    }
+
     /// Replaces the Mission Log tab snapshot, bumping `revision` only when it differs.
     pub fn set_mission_log(&mut self, view: MissionLogTabView) -> bool {
         if self.mission_log == view {
@@ -1061,14 +1102,26 @@ impl StatusMenuTabState {
         true
     }
 
-    /// Replaces the Map tab snapshot, bumping `revision` only when it differs.
+    /// Read-only snapshot of the Tactical Map tab (`header.nav2`).
+    pub fn map(&self) -> &MapTabView {
+        &self.map
+    }
+
+    /// Replaces the Map tab snapshot (sanitizing any non-finite floats first), bumping `revision`
+    /// only when it differs.
     pub fn set_map(&mut self, view: MapTabView) -> bool {
+        let view = view.sanitized();
         if self.map == view {
             return false;
         }
         self.map = view;
         self.revision = self.revision.wrapping_add(1);
         true
+    }
+
+    /// Read-only snapshot of the Badass Rank tab (`header.nav5`).
+    pub fn badass_rank(&self) -> &BadassRankTabView {
+        &self.badass_rank
     }
 
     /// Replaces the Badass Rank tab snapshot, bumping `revision` only when it differs.
@@ -1182,6 +1235,9 @@ pub fn viewport_to_stage(px: f32, py: f32, viewport: (u32, u32)) -> Option<(f32,
     }
     let sx = px * (crate::inventory_movie::STATUS_MENU_STAGE_WIDTH as f32 / viewport.0 as f32);
     let sy = py * (crate::inventory_movie::STATUS_MENU_STAGE_HEIGHT as f32 / viewport.1 as f32);
+    if !sx.is_finite() || !sy.is_finite() {
+        return None;
+    }
     Some((sx, sy))
 }
 

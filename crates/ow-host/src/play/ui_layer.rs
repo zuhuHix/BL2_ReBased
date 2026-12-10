@@ -1034,7 +1034,7 @@ impl WindowedUiLayer {
             return false;
         };
         let hit = if let Some(driver) = self.bl2_inventory.as_ref() {
-            driver.hit_test_skill_node(sx, sy)
+            driver.hit_test_skill_node_for(&self.status_tabs.skills, sx, sy)
         } else {
             self.status_tabs
                 .skills
@@ -1043,9 +1043,12 @@ impl WindowedUiLayer {
         let Some((tree_idx, node_idx)) = hit else {
             return false;
         };
+        let rev_before = self.status_tabs.skills.revision();
         let _ = self.status_tabs.skills.select_node(tree_idx, node_idx);
         let _ = self.status_tabs.skills.allocate_selected();
-        self.hud_cache.cadence.invalidate();
+        if self.status_tabs.skills.revision() != rev_before {
+            self.hud_cache.cadence.invalidate();
+        }
         true
     }
 
@@ -1142,7 +1145,7 @@ impl WindowedUiLayer {
             return true;
         }
         let _ = player.advance(handle, 1.0 / 30.0);
-        let _ = driver.sync_after_advance(player, view);
+        let _ = driver.sync_after_advance_with_tabs(player, view, &self.status_tabs);
         let settled = !driver.needs_settle_frames();
         if settled && player.is_wgpu() {
             if let Ok((texture, texture_gen)) = player.render_to_texture_with_generation(handle) {
@@ -1156,7 +1159,8 @@ impl WindowedUiLayer {
                         flat_bind_group,
                         tilted_bind_group,
                         tilt: Some(driver.menu_tilt()),
-                        right_fade: !driver.is_compare_or_inspect(),
+                        right_fade: self.status_tabs.active_tab().is_inventory()
+                            && !driver.is_compare_or_inspect(),
                     });
                     self.prewarm_inventory_key = Some(DiscreteInventoryKey::from_view_and_tabs(
                         view,
@@ -1487,7 +1491,9 @@ impl WindowedUiLayer {
                     let _ = player.resize(handle, size.0, size.1);
                 }
                 self.inventory_movie = Some(handle);
-                self.bl2_inventory = Some(Bl2InventoryDriver::new(handle));
+                let mut driver = Bl2InventoryDriver::new(handle);
+                driver.set_active_tab(self.status_tabs.active_tab());
+                self.bl2_inventory = Some(driver);
                 self.inventory_prewarm_ticks = 0;
                 true
             }
@@ -2765,6 +2771,11 @@ mod tests {
             renders_before_switch + 1,
             "switching to Skills tab must trigger exactly 1 Ruffle render"
         );
+        assert_eq!(
+            layer.cached_inventory_layer.as_ref().map(|e| e.right_fade),
+            Some(false),
+            "Skills tab must disable the Inventory right-edge fade mask"
+        );
         let renders_idle_base = layer.ruffle_renders_total();
         let steps_idle_base = layer.player().unwrap().frames_stepped(inv_handle).unwrap();
 
@@ -2792,6 +2803,12 @@ mod tests {
         );
         let renders_after_spend = layer.ruffle_renders_total();
         let steps_after_spend = layer.player().unwrap().frames_stepped(inv_handle).unwrap();
+
+        // Clicking an already-selected maxed Phaselock plate is a no-op and must not invalidate cache.
+        let action_r = status_tabs::action_skill_movie_rect();
+        let action_px = ((action_r[0] + action_r[2]) * 0.5) * (w as f32 / 1280.0);
+        let action_py = ((action_r[1] + action_r[3]) * 0.5) * (h as f32 / 720.0);
+        assert!(layer.handle_status_tab_click(action_px, action_py, (w, h)));
         for step in 0..10 {
             encode_one(&mut layer, 0.050);
             assert_eq!(
@@ -2805,6 +2822,18 @@ mod tests {
                 "post-spend idle Skills frame {step} must trigger 0 Ruffle advances"
             );
         }
+
+        // Prewarm step while on Skills tab keeps Skills active and `right_fade == false`.
+        let _ = layer.prewarm_inventory_sync_step(&device, &view);
+        assert_eq!(
+            layer.bl2_inventory_driver().unwrap().active_tab(),
+            StatusMenuTab::Skills
+        );
+        assert_eq!(
+            layer.cached_inventory_layer.as_ref().map(|e| e.right_fade),
+            Some(false),
+            "prewarm_inventory_sync_step on Skills tab must keep right_fade disabled"
+        );
 
         // 3. Switch to Map tab and back to Inventory -> each transition renders cleanly.
         assert!(layer.set_status_tab(StatusMenuTab::Map));
