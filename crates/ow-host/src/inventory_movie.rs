@@ -3811,7 +3811,7 @@ fn compute_tooltips_y(
 ) -> f64 {
     let mut next_ty = ty - HINT_LIFT;
     if let Some(tb) = text_bounds {
-        let mut cur_y_min = tb.y_min - HINT_LIFT;
+        let cur_y_min = tb.y_min - HINT_LIFT;
         let mut cur_y_max = tb.y_max - HINT_LIFT;
         // Keep a clean vertical gap below `currencyPanel` (`$250 / E 8`).
         if let Some(cb) = currency_bounds {
@@ -3819,7 +3819,6 @@ fn compute_tooltips_y(
             if cur_y_min < min_top {
                 let shift = min_top - cur_y_min;
                 next_ty += shift;
-                cur_y_min += shift;
                 cur_y_max += shift;
             }
         }
