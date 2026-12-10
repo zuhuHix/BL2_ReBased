@@ -21,6 +21,7 @@ pub mod png;
 pub mod scene;
 pub mod skeletal;
 pub mod skeletal_lods;
+pub mod skill_tree;
 pub mod terrain;
 pub mod texture;
 pub mod tfc;
