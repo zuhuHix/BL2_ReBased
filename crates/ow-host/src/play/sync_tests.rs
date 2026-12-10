@@ -478,6 +478,7 @@ fn synthetic_gun_stats() -> WeaponStats {
         initial_clip: Some(4),
         initial_total_ammo: Some(40),
         weapon_object: None,
+        firing_profile: crate::weapon_firing_data::WeaponFiringProfile::default_hitscan(),
     }
 }
 
