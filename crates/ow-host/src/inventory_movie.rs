@@ -71,9 +71,14 @@ const HEADER_SHRINK: f64 = 0.93;
 const HEADER_SHIFT_X: f64 = 15.0;
 const HINT_LIFT: f64 = 2.0;
 const HINT_SHIFT_X: f64 = -10.0;
-/// Maximum unturned movie-space `y_max` for `tooltips` so the hint text sits cleanly below
-/// `AMMO` and `currencyPanel` while staying completely inside `720p` under the 11-degree ECHO tilt (UNVERIFIED).
-const HINT_MAX_MOVIE_BOTTOM: f64 = 700.0;
+/// Maximum unturned movie-space `y_max` for `tooltips` so the single-line hint text sits cleanly below
+/// `AMMO` and `currencyPanel` (whose `tooltips.tooltips` box carries internal trailing height below its
+/// single line of text) while keeping visible glyphs well above `y = 710` inside `720p` under the 11-degree
+/// ECHO tilt (`docs/verification/INVENTORY_MOVIE_PROTOTYPE.md:1248`; UNVERIFIED host calibration).
+const HINT_MAX_MOVIE_BOTTOM: f64 = 714.0;
+/// Minimum vertical gap in movie-space pixels between `inventory.currencyPanel.y_max` and `tooltips.tooltips.y_min`
+/// so the bottom hint line never grazes the `$250 | E8` currency panel outline (UNVERIFIED).
+const HINT_CURRENCY_MIN_GAP: f64 = 14.0;
 const PLATE_LIFT: f64 = 3.0;
 const STORAGE_PLATE_SIZE: u32 = 24;
 
@@ -1308,33 +1313,16 @@ impl Bl2InventoryDriver {
         }
 
         // Nudge `tooltips` and `storageCount` (`inventory.js:2204-2206`), positioning the bottom
-        // `tooltips.tooltips` text field cleanly below `currencyPanel` while staying inside
-        // `HINT_MAX_MOVIE_BOTTOM` (`690.0` in `1280x720` space) under the 11-degree ECHO tilt.
+        // `tooltips.tooltips` text field cleanly below `currencyPanel` (`+HINT_CURRENCY_MIN_GAP`) while
+        // keeping its box inside `HINT_MAX_MOVIE_BOTTOM` (`714.0` in `1280x720` space, keeping visible
+        // single-line glyphs cleanly above `y = 710` under the 11-degree ECHO tilt; UNVERIFIED).
         let ty = self.get_number(player, "tooltips._y")?;
         if ty.is_finite() {
-            let mut next_ty = ty - HINT_LIFT;
             let text_bounds = self
                 .read_bounds_root(player, "tooltips.tooltips")?
                 .or(self.read_bounds_root(player, "tooltips")?);
-            if let Some(tb) = text_bounds {
-                let mut cur_y_min = tb.y_min - HINT_LIFT;
-                let mut cur_y_max = tb.y_max - HINT_LIFT;
-                // Keep a clean vertical gap below `currencyPanel` (`$250 / E 8`).
-                if let Some(cb) = self.read_bounds_root(player, "inventory.currencyPanel")? {
-                    let min_top = cb.y_max + 10.0;
-                    if cur_y_min < min_top {
-                        let shift = min_top - cur_y_min;
-                        next_ty += shift;
-                        cur_y_min += shift;
-                        cur_y_max += shift;
-                    }
-                }
-                if cur_y_max > HINT_MAX_MOVIE_BOTTOM {
-                    let clamp_up = cur_y_max - HINT_MAX_MOVIE_BOTTOM;
-                    next_ty -= clamp_up;
-                    let _ = cur_y_min;
-                }
-            }
+            let currency_bounds = self.read_bounds_root(player, "inventory.currencyPanel")?;
+            let next_ty = compute_tooltips_y(ty, text_bounds, currency_bounds);
             self.set_number(player, "tooltips._y", next_ty)?;
         }
         let tx = self.get_number(player, "tooltips._x")?;
@@ -1928,7 +1916,14 @@ impl Bl2InventoryDriver {
             hints.push(("[PgUp/PgDn] Sort", !in_transfer));
         }
         hints.push(("[F] Inspect", has_item));
-        hints.push((if in_transfer { "[Esc] Cancel" } else { "[Esc] Close" }, true));
+        hints.push((
+            if in_transfer || view.compare_active {
+                "[Esc] Cancel"
+            } else {
+                "[Esc] Close"
+            },
+            true,
+        ));
 
         let mut markup = String::new();
         for (idx, (label, enabled)) in hints.into_iter().enumerate() {
@@ -3806,6 +3801,37 @@ fn build_backpack_key(view: &InventoryOverlayView) -> AppliedBackpackKey {
     }
 }
 
+/// Computes the calibrated movie-space `tooltips._y` position that preserves at least
+/// [`HINT_CURRENCY_MIN_GAP`] pixels below `inventory.currencyPanel` while keeping the `tooltips.tooltips`
+/// text box bottom within [`HINT_MAX_MOVIE_BOTTOM`] (`UNVERIFIED` host layout calibration).
+fn compute_tooltips_y(
+    ty: f64,
+    text_bounds: Option<ClipBounds>,
+    currency_bounds: Option<ClipBounds>,
+) -> f64 {
+    let mut next_ty = ty - HINT_LIFT;
+    if let Some(tb) = text_bounds {
+        let mut cur_y_min = tb.y_min - HINT_LIFT;
+        let mut cur_y_max = tb.y_max - HINT_LIFT;
+        // Keep a clean vertical gap below `currencyPanel` (`$250 / E 8`).
+        if let Some(cb) = currency_bounds {
+            let min_top = cb.y_max + HINT_CURRENCY_MIN_GAP;
+            if cur_y_min < min_top {
+                let shift = min_top - cur_y_min;
+                next_ty += shift;
+                cur_y_min += shift;
+                cur_y_max += shift;
+            }
+        }
+        if cur_y_max > HINT_MAX_MOVIE_BOTTOM {
+            let clamp_up = cur_y_max - HINT_MAX_MOVIE_BOTTOM;
+            next_ty -= clamp_up;
+            let _ = cur_y_min;
+        }
+    }
+    next_ty
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4452,6 +4478,7 @@ mod tests {
             AsValue::Bool(true)
         );
         // Tooltips strip uses concise stock BL2 prompts matching `inventory.js:889-897`.
+        // Since `view` has `compare_active == true`, `[Esc]` cancels Compare mode first (`[Esc] Cancel`).
         match player.get_variable(handle, "tooltips.tooltips.htmlText").unwrap() {
             AsValue::String(s) => {
                 assert!(s.contains("$WillowBody"), "expected $WillowBody font: {s}");
@@ -4459,7 +4486,7 @@ mod tests {
                 assert!(s.contains("[Q] Drop"), "expected [Q] Drop: {s}");
                 assert!(s.contains("[PgUp/PgDn] Sort"), "expected [PgUp/PgDn] Sort: {s}");
                 assert!(s.contains("[F] Inspect"), "expected [F] Inspect: {s}");
-                assert!(s.contains("[Esc] Close"), "expected [Esc] Close: {s}");
+                assert!(s.contains("[Esc] Cancel"), "expected [Esc] Cancel in compare mode: {s}");
             }
             other => panic!("expected tooltips htmlText string, got {other:?}"),
         }
@@ -5039,5 +5066,87 @@ mod tests {
             "unexpected wgpu validation errors: {:?}",
             errors.lock().unwrap()
         );
+    }
+
+    #[test]
+    fn compare_mode_displays_esc_cancel_and_normal_mode_displays_esc_close() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_StatusMenu/StatusMenu.swf",
+                build_synthetic_mock_status_menu_swf(),
+            ))
+            .unwrap();
+        let mut driver = Bl2InventoryDriver::new(handle);
+
+        // Normal (non-compare, non-transfer) mode shows `[Esc] Close`.
+        let normal_view = sample_inventory_view(false, false);
+        assert!(!normal_view.compare_active);
+        assert!(normal_view.pending_swap_label.is_none());
+        driver.tick(&mut player, &normal_view, 1.0 / 30.0).unwrap();
+        match player.get_variable(handle, "tooltips.tooltips.htmlText").unwrap() {
+            AsValue::String(s) => {
+                assert!(s.contains("[Esc] Close"), "expected [Esc] Close in normal view: {s}");
+                assert!(!s.contains("[Esc] Cancel"), "unexpected [Esc] Cancel in normal view: {s}");
+            }
+            other => panic!("expected tooltips htmlText string, got {other:?}"),
+        }
+
+        // Compare mode (`compare_active == true`, `pending_swap_label == None`) shows `[Esc] Cancel`.
+        let compare_view = sample_inventory_view(true, true);
+        assert!(compare_view.compare_active);
+        assert!(compare_view.pending_swap_label.is_none());
+        driver.sync_view(&mut player, &compare_view).unwrap();
+        match player.get_variable(handle, "tooltips.tooltips.htmlText").unwrap() {
+            AsValue::String(s) => {
+                assert!(s.contains("[Esc] Cancel"), "expected [Esc] Cancel in compare mode: {s}");
+                assert!(!s.contains("[Esc] Close"), "unexpected [Esc] Close in compare mode: {s}");
+            }
+            other => panic!("expected tooltips htmlText string, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tooltips_y_clears_currency_panel_without_clipping_720p_under_echo_tilt() {
+        // Representative measured bounds: currencyPanel ends around y = 650 (digits at y = 644),
+        // tooltips.tooltips single-line TextField has generous ~50 px internal box height (644..694).
+        let currency_bounds = ClipBounds {
+            x_min: 180.0,
+            x_max: 420.0,
+            y_min: 616.0,
+            y_max: 650.0,
+        };
+        let text_bounds = ClipBounds {
+            x_min: 120.0,
+            x_max: 1160.0,
+            y_min: 644.0,
+            y_max: 694.0,
+        };
+        let initial_ty = 644.0;
+        let next_ty = compute_tooltips_y(initial_ty, Some(text_bounds), Some(currency_bounds));
+        let dy = next_ty - initial_ty;
+        let final_y_min = text_bounds.y_min + dy;
+        let final_y_max = text_bounds.y_max + dy;
+
+        assert!(
+            final_y_min >= currency_bounds.y_max + HINT_CURRENCY_MIN_GAP - 1e-6,
+            "tooltip top ({final_y_min}) must sit at least {HINT_CURRENCY_MIN_GAP} px below currencyPanel ({})",
+            currency_bounds.y_max
+        );
+        assert!(
+            final_y_max <= HINT_MAX_MOVIE_BOTTOM + 1e-6,
+            "tooltip box bottom ({final_y_max}) must stay within HINT_MAX_MOVIE_BOTTOM ({HINT_MAX_MOVIE_BOTTOM})"
+        );
+        // Single-line glyph band (~22 px tall at 15 pt) stays well inside 720p under the 11-deg ECHO tilt.
+        let tilt = Menu3dTilt::from_movie_pose(11.0, 520.0, 360.0);
+        let glyph_bottom_movie = (final_y_min + 22.0) as f32;
+        for sample_x in [180.0f32, 520.0, 960.0] {
+            let [_, clip_y, w] = tilt.project_stage_to_clip(sample_x, glyph_bottom_movie);
+            let sy = (1.0 - clip_y / w) * 0.5 * 720.0;
+            assert!(
+                sy < 710.0,
+                "tilted tooltip glyph bottom at x={sample_x} ({sy}) must stay cleanly inside 720p"
+            );
+        }
     }
 }

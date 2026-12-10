@@ -508,10 +508,11 @@ fn apply_inventory_backdrop(linear_rgb: vec3<f32>, uv: vec2<f32>, frag_xy: vec2<
     let glass_alpha = clamp(pp.backdrop_flags.y, 0.0, 1.0);
     let glass_op = select(0.0, max(glass_alpha, clamp(pp.backdrop_flags.w, 0.0, 1.5)), glass_alpha > 1e-4);
     if (!inspect && glass_op > 1e-4) {
-        // Subtle horizontal right-side feathering near Maya (uv.x ~ 0.73..0.84) so the holographic
-        // glass merges organically around the 3rd-person character without a harsh vertical seam.
-        let right_feather = 1.0 - 0.35 * smoothstep(0.73, 0.84, uv.x);
-        let bezel_right_fade = 1.0 - 0.45 * smoothstep(0.73, 0.85, uv.x);
+        // Smooth horizontal right-side feathering behind Maya (uv.x ~ 0.70..0.86) so the vertical right
+        // curved cyan bezel dissolves organically behind the 3rd-person character instead of slicing a
+        // sharp line behind her elbow/hip while keeping top/left/bottom holographic bezels crisp (UNVERIFIED).
+        let right_feather = 1.0 - 0.48 * smoothstep(0.72, 0.86, uv.x);
+        let bezel_right_fade = 1.0 - 0.78 * smoothstep(0.70, 0.86, uv.x);
 
         // Full-viewport subtle cyan/blue vertical wash gradient (glass_sheet.js:40-46).
         let v = clamp(uv.y, 0.0, 1.0);
@@ -2318,7 +2319,8 @@ mod backdrop_tests {
         assert!(wgsl.contains("fn apply_inventory_backdrop("));
         assert!(wgsl.contains("if (pp.backdrop_flags.x > 0.5)"));
         assert!(wgsl.contains("1.0 - dof_blur * 0.85"));
-        assert!(wgsl.contains("right_feather"));
+        assert!(wgsl.contains("1.0 - 0.48 * smoothstep(0.72, 0.86, uv.x)"));
+        assert!(wgsl.contains("1.0 - 0.78 * smoothstep(0.70, 0.86, uv.x)"));
     }
 
     #[test]
