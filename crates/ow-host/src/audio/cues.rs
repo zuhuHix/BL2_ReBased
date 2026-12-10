@@ -780,6 +780,8 @@ const CORE_PREWARM_CUES: &[(PlayAudioCue, usize)] = &[
     (PlayAudioCue::PickupHealth, 1),
     (PlayAudioCue::PickupWeapon, 1),
     (PlayAudioCue::UiClick, 1),
+    (PlayAudioCue::InventoryOpen, 8),
+    (PlayAudioCue::InventoryClose, 8),
 ];
 
 /// Starter-loadout specific weapon events prewarmed in addition to [`CORE_PREWARM_CUES`] so Maya's 4 rolled starter

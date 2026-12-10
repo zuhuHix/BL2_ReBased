@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use ow_assets::skeletal_lods::{NativeSkeletalMesh, lod0_to_skeletal_mesh};
 use ow_core::{DetMap, ObjectPath, ParityMode};
-use ow_core::num::{cos_f64, pow_f64, sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
+use ow_core::num::{pow_f64, sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::units::Rotator;
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
@@ -47,7 +47,7 @@ use crate::loadout::{LoadoutSlot, WeaponFamily};
 use crate::material::MaterialLibrary;
 use crate::render::{DEPTH_FORMAT, Lighting};
 use crate::scene::{Scene, SceneAssets};
-use crate::ui::{MENU_3D_STAGE_HEIGHT, MENU_3D_STAGE_WIDTH, Menu3dTilt};
+use crate::ui::{ClipBounds, Menu3dTilt};
 use crate::viewmodel::{
     WeaponVisualReport, WeaponVisualSlot, assemble_weapon_slot_visual,
     native_weapon_bone_alignment,
@@ -2155,6 +2155,38 @@ impl WeaponThumbRenderer {
         scene: &Scene,
         library: &mut MaterialLibrary,
     ) -> Result<wgpu::Texture, String> {
+        self.render_gear_spec_with_startup(
+            device,
+            queue,
+            kind,
+            spec,
+            rarity_color,
+            cooked,
+            defs,
+            space,
+            scene,
+            library,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::render_gear_spec`] forwarding an optional pre-opened `Startup.upk` package so
+    /// gear assembly never re-reads `Startup.upk` from disk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_gear_spec_with_startup(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        kind: GearSlotKind,
+        spec: &GearVisualSpec,
+        rarity_color: [f32; 3],
+        cooked: &Path,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        scene: &Scene,
+        library: &mut MaterialLibrary,
+        prewarmed_startup: Option<&Package>,
+    ) -> Result<wgpu::Texture, String> {
         let visual = assemble_gear_visual_with_cache(
             cooked,
             defs,
@@ -2164,6 +2196,7 @@ impl WeaponThumbRenderer {
             spec,
             rarity_color,
             Some(WEAPON_THUMB_MAX_MIP_DIM),
+            prewarmed_startup,
             &mut self.base_cache,
         )?;
         self.render_gear_visual(device, queue, kind, &visual)
@@ -2214,6 +2247,7 @@ impl WeaponThumbRenderer {
                 spec,
                 rarity_color,
                 Some(WEAPON_INSPECT_MAX_MIP_DIM),
+                None,
                 &mut self.base_cache,
             )?;
             let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
@@ -3724,28 +3758,30 @@ pub fn unproject_tilted_stage_rect(tilt: Menu3dTilt, screen_rect: [f32; 4]) -> [
 }
 
 /// Projects one unturned `1280x720` stage corner `(x, y)` into homogeneous clip coordinates `(clip_x, clip_y, w_persp)`
-/// matching `UiCompositor`'s `vs_tilted` (`crates/ow-host/src/ui.rs:2784-2802`) bit-for-bit so the GPU performs
-/// exact perspective-correct UV interpolation across tilted inventory cells.
+/// matching `UiCompositor`'s `vs_tilted` (full yaw + pitch + scale + focal length) bit-for-bit so the GPU performs
+/// exact perspective-correct UV interpolation across tilted & swaying inventory cells.
 fn project_stage_corner_to_clip(tilt: Menu3dTilt, x: f32, y: f32) -> [f32; 3] {
-    let stage_w = MENU_3D_STAGE_WIDTH;
-    let stage_h = MENU_3D_STAGE_HEIGHT;
-    if !tilt.is_active() {
-        let clip_x = (x / stage_w) * 2.0 - 1.0;
-        let clip_y = 1.0 - (y / stage_h) * 2.0;
-        return [clip_x, clip_y, 1.0];
+    tilt.project_stage_to_clip(x, y)
+}
+
+/// Reprojects a `1280x720` stage rectangle projected under `base_tilt` into `active_tilt` so scroll
+/// clip rects and card occluders stay pixel-locked during mouse sway and open/close transitions.
+fn reproject_stage_rect(base_tilt: Menu3dTilt, active_tilt: Menu3dTilt, rect: [f32; 4]) -> [f32; 4] {
+    if base_tilt == active_tilt || !rect.iter().all(|c| c.is_finite()) {
+        return rect;
     }
-    let rad = f64::from(tilt.y_rotation_deg).to_radians();
-    let sin_a = sin_f64(rad) as f32;
-    let cos_a = cos_f64(rad) as f32;
-    let f = tilt.focal_length;
-    let dx = x - tilt.origin_x;
-    let dy = y - tilt.origin_y;
-    let w_persp = (1.0 + (dx * sin_a) / f).max(0.05);
-    let x_num = tilt.origin_x * w_persp + dx * cos_a;
-    let y_num = tilt.origin_y * w_persp + dy;
-    let clip_x = (x_num / stage_w) * 2.0 - w_persp;
-    let clip_y = w_persp - (y_num / stage_h) * 2.0;
-    [clip_x, clip_y, w_persp]
+    let unturned = unproject_tilted_stage_rect(base_tilt, rect);
+    let projected = active_tilt.project_rect_f32(ClipBounds {
+        x_min: f64::from(unturned[0]),
+        y_min: f64::from(unturned[1]),
+        x_max: f64::from(unturned[2]),
+        y_max: f64::from(unturned[3]),
+    });
+    if projected.iter().all(|c| c.is_finite()) {
+        projected
+    } else {
+        rect
+    }
 }
 
 /// Sanitizes up to [`MAX_CARD_OCCLUDERS`] screen-space card occlusion rectangles (`[x0, y0, x1, y1]` in pixels).
@@ -4192,9 +4228,16 @@ impl InventoryThumbCompositor {
         self.scratch_vertices.clear();
         let mut bound_groups: Vec<BoundGroup<'_>> = Vec::with_capacity(items.len());
 
+        let tilt_alpha = tilt
+            .map(|t| if t.alpha.is_finite() { t.alpha.clamp(0.0, 1.0) } else { 1.0 })
+            .unwrap_or(1.0);
+        if tilt_alpha <= 0.0 {
+            return;
+        }
+
         for item in items {
             let alpha = if item.alpha.is_finite() {
-                item.alpha.clamp(0.0, 1.0)
+                (item.alpha * tilt_alpha).clamp(0.0, 1.0)
             } else {
                 0.0
             };
@@ -4475,6 +4518,18 @@ struct ResolvedThumbDraw {
 /// Callback type assembling a rolled [`LoadoutSlot`] into a [`WeaponVisualSlot`] using already-loaded Sanctuary
 /// packages/materials (matches [`crate::play::WeaponSlotBuilder`]).
 pub type ThumbWeaponAssembler<'a> = dyn FnMut(usize, &LoadoutSlot) -> Result<WeaponVisualSlot, String> + 'a;
+
+/// Callback type assembling a non-weapon [`GearVisualSpec`] into a [`WeaponVisualSlot`] using already-loaded
+/// Sanctuary packages/materials and `InventoryThumbLayer`'s prewarmed `Startup.upk` + base gear mesh cache
+/// (avoids opening a second `DefStore` on live `--play` first open!).
+pub type ThumbGearAssembler<'a> = dyn FnMut(
+        &GearVisualSpec,
+        [f32; 3],
+        Option<u32>,
+        Option<&Package>,
+        &mut DetMap<String, NativeSkeletalMesh>,
+    ) -> Result<WeaponVisualSlot, String>
+    + 'a;
 
 /// Lazy live-play inventory thumbnail & 3D Inspect layer owned by [`crate::play::PlayDrawer`].
 ///
@@ -4824,6 +4879,40 @@ impl InventoryThumbLayer {
         rarity_color: [f32; 3],
         params: InspectViewParams,
     ) -> Result<WeaponThumbFraming, String> {
+        self.render_inspect_gear_with_assembler(
+            device,
+            queue,
+            encoder,
+            target,
+            target_format,
+            viewport_size,
+            item_id,
+            kind,
+            spec,
+            rarity_color,
+            params,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::render_inspect_gear`] allowing an optional live-play [`ThumbGearAssembler`] that
+    /// reuses already-loaded Sanctuary packages/materials before falling back to [`ThumbPackageContext`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_inspect_gear_with_assembler(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        viewport_size: (u32, u32),
+        item_id: u64,
+        kind: GearSlotKind,
+        spec: &GearVisualSpec,
+        rarity_color: [f32; 3],
+        params: InspectViewParams,
+        gear_assembler: Option<&mut ThumbGearAssembler<'_>>,
+    ) -> Result<WeaponThumbFraming, String> {
         let needs_new = self
             .inspect_pass
             .as_ref()
@@ -4842,36 +4931,47 @@ impl InventoryThumbLayer {
             .and_then(|p| p.cached_mesh.as_ref())
             .is_some_and(|m| m.item_id == item_id && m.key == key);
         if !already_cached {
-            if self.packages_failed {
-                return Err("cooked packages unavailable for 3D gear inspect".into());
-            }
-            let Some(cooked_dir) = self.cooked.as_ref() else {
-                return Err("no cooked directory configured for 3D gear inspect".into());
-            };
-            if self.packages.is_none() {
-                match ThumbPackageContext::open(cooked_dir) {
-                    Ok(ctx) => self.packages = Some(ctx),
-                    Err(err) => {
-                        self.packages_failed = true;
-                        return Err(err);
+            let visual = if let Some(assembler) = gear_assembler {
+                assembler(
+                    spec,
+                    rarity_color,
+                    Some(WEAPON_INSPECT_MAX_MIP_DIM),
+                    self.prewarmed_startup.as_deref(),
+                    &mut self.renderer.base_cache,
+                )?
+            } else {
+                if self.packages_failed {
+                    return Err("cooked packages unavailable for 3D gear inspect".into());
+                }
+                let Some(cooked_dir) = self.cooked.as_ref() else {
+                    return Err("no cooked directory configured for 3D gear inspect".into());
+                };
+                if self.packages.is_none() {
+                    match ThumbPackageContext::open(cooked_dir) {
+                        Ok(ctx) => self.packages = Some(ctx),
+                        Err(err) => {
+                            self.packages_failed = true;
+                            return Err(err);
+                        }
                     }
                 }
-            }
-            let ctx = self
-                .packages
-                .as_mut()
-                .ok_or_else(|| "inspect package context missing".to_string())?;
-            let visual = assemble_gear_visual_with_cache(
-                cooked_dir,
-                &mut ctx.defs,
-                &mut ctx.space,
-                &ctx.scene,
-                &mut ctx.library,
-                spec,
-                rarity_color,
-                Some(WEAPON_INSPECT_MAX_MIP_DIM),
-                &mut self.renderer.base_cache,
-            )?;
+                let ctx = self
+                    .packages
+                    .as_mut()
+                    .ok_or_else(|| "inspect package context missing".to_string())?;
+                assemble_gear_visual_with_cache(
+                    cooked_dir,
+                    &mut ctx.defs,
+                    &mut ctx.space,
+                    &ctx.scene,
+                    &mut ctx.library,
+                    spec,
+                    rarity_color,
+                    Some(WEAPON_INSPECT_MAX_MIP_DIM),
+                    self.prewarmed_startup.as_deref(),
+                    &mut self.renderer.base_cache,
+                )?
+            };
             let pass = self.inspect_pass.as_mut().expect("inspect pass initialized");
             pass.set_gear_from_visual(device, queue, item_id, key, kind, &visual)?;
         }
@@ -4896,7 +4996,45 @@ impl InventoryThumbLayer {
         viewport_size: (u32, u32),
         view: &InventoryOverlayView,
         layout: &InventoryVisualLayout,
+        weapon_assembler: Option<&mut ThumbWeaponAssembler<'_>>,
+    ) -> usize {
+        self.encode_with_tilt(
+            device,
+            queue,
+            encoder,
+            target,
+            target_format,
+            viewport_size,
+            view,
+            layout,
+            None,
+            DEFAULT_MAX_THUMBS_PER_FRAME,
+            weapon_assembler,
+            None,
+        )
+    }
+
+    /// Full-presentation variant of [`Self::encode`] projecting thumbnails, scroll clip rect, and card
+    /// occluders through `active_tilt` (when provided from `WindowedUiLayer::active_inventory_tilt()`, carrying
+    /// mouse sway + open/close scale/yaw/alpha tween) while unprojecting `layout`'s cached cell rectangles using
+    /// `layout.tilt`, with an explicit `max_new_thumbs` per-frame budget (`0` on the very first open frame keeps
+    /// first-open under `< 16 ms` while pre-warmed equipped 3D weapons draw immediately and remaining items stream
+    /// in on subsequent frames!), and optionally reusing Sanctuary's already-loaded packages via `gear_assembler`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_tilt(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        viewport_size: (u32, u32),
+        view: &InventoryOverlayView,
+        layout: &InventoryVisualLayout,
+        active_tilt: Option<Menu3dTilt>,
+        max_new_thumbs: usize,
         mut weapon_assembler: Option<&mut ThumbWeaponAssembler<'_>>,
+        mut gear_assembler: Option<&mut ThumbGearAssembler<'_>>,
     ) -> usize {
         if viewport_size.0 == 0 || viewport_size.1 == 0 {
             self.last_drawn_cells = 0;
@@ -4907,15 +5045,23 @@ impl InventoryThumbLayer {
             self.compositor = InventoryThumbCompositor::new_with_bindings(device, target_format, bindings);
         }
 
-        self.cache.begin_frame(DEFAULT_MAX_THUMBS_PER_FRAME);
+        let effective_tilt = active_tilt.unwrap_or(layout.tilt);
 
-        let backpack_clip_px = layout
-            .backpack_clip_rect
-            .map(|r| scale_stage_rect(r, viewport_size));
+        let allow_cpu_fallback = max_new_thumbs > 0;
+        self.cache.begin_frame(max_new_thumbs);
+
+        let backpack_clip_px = layout.backpack_clip_rect.map(|r| {
+            scale_stage_rect(reproject_stage_rect(layout.tilt, effective_tilt, r), viewport_size)
+        });
         let occluders_px: Vec<[f32; 4]> = layout
             .card_occluders
             .iter()
-            .map(|&r| scale_stage_rect(r, viewport_size))
+            .map(|&r| {
+                scale_stage_rect(
+                    reproject_stage_rect(layout.tilt, effective_tilt, r),
+                    viewport_size,
+                )
+            })
             .collect();
         // Per `tools/hud_overlay/inventory.js:1195, 1208, 1646`: in single-card view (neither explicit Compare nor
         // an active swap/transfer), `mainCard` occludes equipped/gear cells only — NOT backpack cells — so card glow
@@ -4956,7 +5102,9 @@ impl InventoryThumbLayer {
                 queue,
                 cell,
                 view,
+                allow_cpu_fallback,
                 weapon_assembler.as_deref_mut(),
+                gear_assembler.as_deref_mut(),
             ) {
                 self.resolved_scratch.push(ResolvedThumbDraw {
                     key,
@@ -4985,7 +5133,9 @@ impl InventoryThumbLayer {
                 queue,
                 cell,
                 view,
+                allow_cpu_fallback,
                 weapon_assembler.as_deref_mut(),
+                gear_assembler.as_deref_mut(),
             ) {
                 self.resolved_scratch.push(ResolvedThumbDraw {
                     key,
@@ -5026,7 +5176,7 @@ impl InventoryThumbLayer {
             viewport_size,
             &draw_items,
             &occluders_px,
-            Some(layout.tilt),
+            Some(effective_tilt),
         );
         self.last_drawn_cells = draw_items.len();
         draw_items.len()
@@ -5038,7 +5188,9 @@ impl InventoryThumbLayer {
         queue: &wgpu::Queue,
         cell: &CellVisualSlot,
         view: &InventoryOverlayView,
+        allow_cpu_fallback: bool,
         weapon_assembler: Option<&mut ThumbWeaponAssembler<'_>>,
+        gear_assembler: Option<&mut ThumbGearAssembler<'_>>,
     ) -> Option<ResolvedKey> {
         if cell.is_weapon {
             if let Some(item_id) = cell.item_id
@@ -5092,6 +5244,16 @@ impl InventoryThumbLayer {
                 if cached.is_some() {
                     return Some(ResolvedKey::WeaponId(item_id));
                 }
+                if !allow_cpu_fallback {
+                    let rgb = quantize_rgb(slot.rarity_color);
+                    return self
+                        .cache
+                        .peek(&ThumbKey::WeaponFallback {
+                            family: slot.weapon_type,
+                            rarity_rgb: rgb,
+                        })
+                        .map(|_| ResolvedKey::WeaponFallback(slot.weapon_type, rgb));
+                }
                 // Per-frame 3D render budget spent: show instant crisp left-facing 2x2-SSAA fallback until the
                 // weapon's 3D Gestalt render arrives on a subsequent frame!
                 let rgb = quantize_rgb(slot.rarity_color);
@@ -5107,6 +5269,12 @@ impl InventoryThumbLayer {
             }
             let family = cell.weapon_family.unwrap_or(WeaponFamily::Pistol);
             let rgb = quantize_rgb(cell.rarity_color);
+            if !allow_cpu_fallback {
+                return self
+                    .cache
+                    .peek(&ThumbKey::WeaponFallback { family, rarity_rgb: rgb })
+                    .map(|_| ResolvedKey::WeaponFallback(family, rgb));
+            }
             return self
                 .cache
                 .get_or_render_weapon_fallback_instant(device, queue, family, cell.rarity_color)
@@ -5117,13 +5285,13 @@ impl InventoryThumbLayer {
         if let Some(item_id) = cell.item_id
             && let Some(spec) = view.gear_visual(item_id)
             && spec.has_3d_asset()
-            && !self.packages_failed
-            && self.cooked.is_some()
+            && (gear_assembler.is_some() || (!self.packages_failed && self.cooked.is_some()))
         {
             let renderer = &mut self.renderer;
             let cooked = self.cooked.as_ref();
             let packages = &mut self.packages;
             let packages_failed = &mut self.packages_failed;
+            let prewarmed_startup = self.prewarmed_startup.as_deref();
             let cached = self.cache.get_or_render_gear_3d_with(
                 device,
                 queue,
@@ -5132,6 +5300,16 @@ impl InventoryThumbLayer {
                 spec,
                 cell.rarity_color,
                 |s| {
+                    if let Some(assembler) = gear_assembler {
+                        let visual = assembler(
+                            s,
+                            cell.rarity_color,
+                            Some(WEAPON_THUMB_MAX_MIP_DIM),
+                            prewarmed_startup,
+                            &mut renderer.base_cache,
+                        )?;
+                        return renderer.render_gear_visual(device, queue, gear_kind, &visual);
+                    }
                     if *packages_failed {
                         return Err("cooked packages unavailable for 3D gear thumbnails".into());
                     }
@@ -5150,7 +5328,7 @@ impl InventoryThumbLayer {
                     let ctx = packages
                         .as_mut()
                         .ok_or_else(|| "thumbnail package context missing".to_string())?;
-                    renderer.render_gear_spec(
+                    renderer.render_gear_spec_with_startup(
                         device,
                         queue,
                         gear_kind,
@@ -5161,6 +5339,7 @@ impl InventoryThumbLayer {
                         &mut ctx.space,
                         &ctx.scene,
                         &mut ctx.library,
+                        prewarmed_startup,
                     )
                 },
             );
@@ -5172,6 +5351,12 @@ impl InventoryThumbLayer {
         }
 
         let rgb = quantize_rgb(cell.rarity_color);
+        if !allow_cpu_fallback {
+            return self
+                .cache
+                .peek(&ThumbKey::Gear { kind: gear_kind, rarity_rgb: rgb })
+                .map(|_| ResolvedKey::Gear(gear_kind, rgb));
+        }
         self.cache
             .get_or_render_gear_instant(device, queue, gear_kind, cell.rarity_color)
             .map(|_| ResolvedKey::Gear(gear_kind, rgb))
@@ -6655,5 +6840,22 @@ mod tests {
 
         let errs = errors.lock().expect("errors");
         assert!(errs.is_empty(), "wgpu validation errors: {:?}", *errs);
+    }
+
+    #[test]
+    fn project_stage_corner_delegates_to_full_menu3d_tilt_with_pitch_scale_and_alpha() {
+        let base = Menu3dTilt::from_movie_pose(11.0, 520.0, 360.0);
+        let animated = base.with_sway_and_transition(1.5, -0.9, 0.55);
+        assert!(animated.x_rotation_deg.abs() > 0.1, "pitch sway must be active");
+        assert!(animated.scale < 0.999, "mid-tween scale must be < 1.0");
+        assert!(animated.alpha > 0.1 && animated.alpha < 0.99, "mid-tween alpha must be fractional");
+
+        for (x, y) in [(120.0, 140.0), (520.0, 360.0), (960.0, 540.0)] {
+            assert_eq!(
+                project_stage_corner_to_clip(animated, x, y),
+                animated.project_stage_to_clip(x, y),
+                "project_stage_corner_to_clip must match Menu3dTilt::project_stage_to_clip bit-for-bit"
+            );
+        }
     }
 }

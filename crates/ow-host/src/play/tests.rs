@@ -1623,3 +1623,66 @@ fn inventory_bl2_2x2_spatial_nav_and_non_destructive_unequip() {
         "non-destructive Unequip must never drop the item on the ground"
     );
 }
+
+#[test]
+fn inventory_presentation_controller_tweens_200ms_open_140ms_close_and_damps_sway() {
+    use crate::inventory::InventoryState;
+    use crate::postprocess::InventoryBackdropParams;
+
+    let mut inv = InventoryState::with_starter_items(8, Vec::new());
+    inv.open(None);
+    let open_view = inv
+        .build_overlay_view(None, 500, 12, 8, &[0; 6], &[100; 6])
+        .expect("open inventory view");
+    let mut inspect_view = open_view.clone();
+    inspect_view.inspect_open = true;
+
+    let mut ctrl = InventoryPresentationController::default();
+    assert_eq!(ctrl.transition_t(), 0.0);
+    assert_eq!(ctrl.backdrop(None), InventoryBackdropParams::disabled());
+
+    // Open over 12 frames at 60 Hz (= 0.20 s) with pointer at right-top edge -> reaches t=1.0 and smooth sway.
+    let dt60 = 1.0 / 60.0;
+    for _ in 0..6 {
+        ctrl.step(dt60, Some(&open_view), Some((1280.0, 0.0)));
+    }
+    assert!(
+        (ctrl.transition_t() - 0.5).abs() < 0.02,
+        "halfway through 200 ms open tween should be ~0.5, got {}",
+        ctrl.transition_t()
+    );
+    assert!(ctrl.sway_yaw_deg() > 0.2 && ctrl.sway_yaw_deg() <= INVENTORY_SWAY_MAX_YAW_DEG);
+    assert!(ctrl.sway_pitch_deg() > 0.1 && ctrl.sway_pitch_deg() <= INVENTORY_SWAY_MAX_PITCH_DEG);
+
+    for _ in 0..6 {
+        ctrl.step(dt60, Some(&open_view), Some((1280.0, 0.0)));
+    }
+    assert!(
+        (ctrl.transition_t() - 1.0).abs() < 1e-4,
+        "after 12 frames (0.20 s) open tween must settle at 1.0, got {}",
+        ctrl.transition_t()
+    );
+    assert_eq!(ctrl.backdrop(Some(&open_view)), InventoryBackdropParams::inventory());
+
+    // Entering Inspect decays sway cleanly back toward 0.0.
+    for _ in 0..30 {
+        ctrl.step(dt60, Some(&inspect_view), Some((1280.0, 0.0)));
+    }
+    assert!(
+        ctrl.sway_yaw_deg().abs() < 0.05 && ctrl.sway_pitch_deg().abs() < 0.05,
+        "Inspect mode must decay mouse sway toward 0: ({}, {})",
+        ctrl.sway_yaw_deg(),
+        ctrl.sway_pitch_deg()
+    );
+
+    // Closing ramps smoothly 1.0 -> 0.0 over 140 ms (~8.4 frames at 60 Hz) while is_closing_fade is true mid-fade.
+    ctrl.step(0.07, None, None); // capped at 0.05 s -> ~0.64 remaining
+    assert!(ctrl.is_closing_fade(false));
+    assert!(ctrl.backdrop(None).enabled);
+    for _ in 0..10 {
+        ctrl.step(dt60, None, None);
+    }
+    assert_eq!(ctrl.transition_t(), 0.0);
+    assert!(!ctrl.is_closing_fade(false));
+    assert_eq!(ctrl.backdrop(None), InventoryBackdropParams::disabled());
+}
