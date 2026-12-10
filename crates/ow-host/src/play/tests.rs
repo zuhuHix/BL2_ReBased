@@ -2104,3 +2104,99 @@ fn play_script_status_tab_and_skills_directives_parse_and_step() {
     assert_eq!(ui.active_status_tab(), StatusMenuTab::BadassRank);
     assert!(!ui.wants_inventory_3d_overlay());
 }
+
+#[test]
+fn a6_r1_regressions_skill_level_sync_inspect_clear_and_keyboard_tab_pointer_reset() {
+    use crate::draw::DrawPlan;
+    use crate::inventory_movie::status_tabs::StatusMenuTab;
+    use crate::render::Lighting;
+
+    // 1. `sync_status_menu_views` after spending skill points preserves spent points at the same level
+    //    and grants additional earned points on level-up (8 -> 12) without resetting spent points.
+    let mut ui = WindowedUiLayer::new();
+    let mut seeded = None;
+    let mut inv_state = InventoryState::with_starter_items(8, Vec::new());
+    let _ = inv_state.open(Some(0));
+    let inv_view = inv_state
+        .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
+        .unwrap();
+    let mut hud = HudSnapshot {
+        exp_level: Some(8),
+        ..HudSnapshot::default()
+    };
+
+    sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", None, Some(&hud), &inv_view);
+    assert_eq!(ui.skill_tree().available_points(), 4, "Lv 8 earns 4 skill points (8 - 4)");
+
+    // Spend 2 points (Phaselock + 1 Motion node).
+    assert_eq!(ui.skill_tree_mut().allocate_action_skill(), Ok(1));
+    assert_eq!(ui.skill_tree_mut().allocate_node(0, 0), Ok(1));
+    assert_eq!(ui.skill_tree().total_points_spent(), 2);
+    assert_eq!(ui.skill_tree().available_points(), 2);
+
+    // Re-syncing at the same level (8) must NOT overwrite spent or available points.
+    sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", None, Some(&hud), &inv_view);
+    assert_eq!(ui.skill_tree().total_points_spent(), 2);
+    assert_eq!(ui.skill_tree().available_points(), 2);
+
+    // Leveling up to 12 (earns 8 pts total) keeps the 2 spent points and sets available to 6.
+    hud.exp_level = Some(12);
+    sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", None, Some(&hud), &inv_view);
+    assert_eq!(ui.skill_tree().total_points_spent(), 2);
+    assert_eq!(ui.skill_tree().available_points(), 6);
+
+    // 2. Switching directly from Inventory `[F]` Inspect to Skills via `KeyK` clears `inspect_open`.
+    let bridge = ActionBridge::default();
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_action_bridge(bridge.clone())
+        .with_loadout(phaselock_test_loadout())
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()));
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+
+    input.key(KeyCode::KeyI, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    input.key(KeyCode::KeyF, true, false, false);
+    let snap_inspect = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(
+        snap_inspect.inventory_ui.as_deref().is_some_and(|v| v.inspect_open),
+        "pressing F on Inventory must open Inspect"
+    );
+
+    input.key(KeyCode::KeyK, true, false, false);
+    let snap_skills = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert_eq!(sim.active_status_tab(), StatusMenuTab::Skills);
+    assert!(
+        snap_skills.inventory_ui.as_deref().is_some_and(|v| !v.inspect_open),
+        "switching directly from Inspect to Skills via KeyK must clear inspect_open"
+    );
+
+    // 3. Leaving Inventory via keyboard/script `StatusMenuAction::SetTab` in `PlayDrawer::snapshot`
+    //    resets `inventory_pointer` press/drag interaction state (r1 Medium #1).
+    let report = Rc::new(RefCell::new(PlayDrawReport::default()));
+    let empty_scene = crate::scene::Scene::empty(
+        "synthetic",
+        crate::scene::SceneAssets::new(PathBuf::new()),
+    );
+    let mut drawer = PlayDrawer::new(
+        DrawPlan::build(&empty_scene),
+        Lighting::viewer(),
+        Box::new(|_| Err("no textures".into())),
+        Some((1280, 720)),
+        None,
+        None,
+        Rc::clone(&report),
+    )
+    .with_action_bridge(bridge.clone())
+    .with_ui(WindowedUiLayer::new());
+    drawer.inventory_pointer.lmb_down = true;
+    drawer.inventory_pointer.dragging = true;
+    drawer.active_status_tab = StatusMenuTab::Inventory;
+    bridge.push_status_menu_actions(vec![StatusMenuAction::SetTab(StatusMenuTab::Skills)]);
+    drawer.snapshot(&snap_skills);
+    assert_eq!(drawer.active_status_tab, StatusMenuTab::Skills);
+    assert!(
+        !drawer.inventory_pointer.lmb_down && !drawer.inventory_pointer.dragging,
+        "keyboard/script tab switch out of Inventory must reset inventory_pointer interaction state"
+    );
+}

@@ -6344,6 +6344,9 @@ impl PlayDrawer {
                 self.active_status_tab = next_tab;
                 if next_tab != prev_tab {
                     self.inventory_pointer.reset_interaction();
+                    if !next_tab.is_inventory() {
+                        let _ = ui.set_inventory_hover(None, None);
+                    }
                     if let Some(bridge) = self.action_bridge.as_ref() {
                         bridge.push_inventory_mouse(InventoryMouseCommand::SelectStatusTab(next_tab));
                     }
@@ -7543,6 +7546,7 @@ impl Drawer for PlayDrawer {
         self.finished = snapshot.finished;
         self.shot = snapshot.shot;
 
+        let prev_tab = self.active_status_tab;
         let status_actions = self
             .action_bridge
             .as_ref()
@@ -7563,11 +7567,20 @@ impl Drawer for PlayDrawer {
                 apply_status_menu_actions(ui, &status_actions);
             }
             self.active_status_tab = ui.active_status_tab();
+            if self.active_status_tab != prev_tab {
+                self.inventory_pointer.reset_interaction();
+                if !self.active_status_tab.is_inventory() {
+                    let _ = ui.set_inventory_hover(None, None);
+                }
+            }
         } else {
             for action in &status_actions {
                 if let StatusMenuAction::SetTab(tab) = *action {
                     self.active_status_tab = tab;
                 }
+            }
+            if self.active_status_tab != prev_tab {
+                self.inventory_pointer.reset_interaction();
             }
         }
     }
