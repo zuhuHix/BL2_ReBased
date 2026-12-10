@@ -1208,7 +1208,11 @@ fn play(
     .with_pawns(pawns)
     .with_ambient_vfx(ambient_vfx)
     .with_fov_deg(window.fov_deg)
-    .with_cooked(Some(install.cooked.clone()));
+    .with_cooked(Some(install.cooked.clone()))
+    .with_inventory_prewarm(true);
+    if let Some(loadout) = play_loadout.as_ref() {
+        drawer = drawer.with_prewarm_loadout_slots(loadout.slots.clone());
+    }
     {
         let wb_defs = Rc::clone(&defs_cell);
         let wb_space = Rc::clone(&space_cell);
@@ -1227,6 +1231,52 @@ fn play(
             )?;
             Ok(visual)
         }));
+    }
+    {
+        let tb_defs = Rc::clone(&defs_cell);
+        let tb_space = Rc::clone(&space_cell);
+        let tb_scene = Rc::clone(&scene_rc);
+        let tb_lib = Rc::clone(&library_cell);
+        let mut base_cache = ow_core::DetMap::new();
+        drawer = drawer.with_thumb_weapon_builder(Box::new(move |slot_idx, slot| {
+            let mut lib = tb_lib.borrow_mut();
+            let prev_cap = lib.set_max_decode_mip_dim(Some(ow_host::inventory_thumbs::WEAPON_THUMB_MAX_MIP_DIM));
+            let res = ow_host::viewmodel::assemble_weapon_slot_visual(
+                slot_idx,
+                slot,
+                &mut tb_defs.borrow_mut(),
+                &mut tb_space.borrow_mut(),
+                &tb_scene,
+                &mut lib,
+                &mut base_cache,
+            );
+            lib.set_max_decode_mip_dim(prev_cap);
+            let (visual, _rep) = res?;
+            Ok(visual)
+        }));
+    }
+    {
+        let gb_cooked = install.cooked.clone();
+        let gb_defs = Rc::clone(&defs_cell);
+        let gb_space = Rc::clone(&space_cell);
+        let gb_scene = Rc::clone(&scene_rc);
+        let gb_lib = Rc::clone(&library_cell);
+        drawer = drawer.with_gear_builder(Box::new(
+            move |spec, rarity_color, max_mip_dim, prewarmed_startup, base_cache| {
+                ow_host::gear_visuals::assemble_gear_visual_with_cache(
+                    &gb_cooked,
+                    &mut gb_defs.borrow_mut(),
+                    &mut gb_space.borrow_mut(),
+                    &gb_scene,
+                    &mut gb_lib.borrow_mut(),
+                    spec,
+                    rarity_color,
+                    max_mip_dim,
+                    prewarmed_startup,
+                    base_cache,
+                )
+            },
+        ));
     }
     if !window.world_pawns.is_empty() {
         let roots = window.world_pawns.clone();
@@ -1365,6 +1415,9 @@ fn play(
     if let Some(loadout) = play_loadout {
         sim = sim.with_loadout(loadout);
     }
+    if let Some(prewarm_view) = sim.build_prewarm_inventory_view() {
+        drawer = drawer.with_prewarm_inventory_view(prewarm_view);
+    }
     if let Some(script) = script {
         sim = sim.with_play_script(script);
     }
@@ -1400,6 +1453,37 @@ fn play(
             millis(median),
             millis(p95),
             millis(max)
+        );
+    }
+    if d.first_inventory_open_ms.is_some() || d.inventory_prewarm_done_frame.is_some() {
+        let prewarm_str = d
+            .inventory_prewarm_done_frame
+            .map_or_else(|| "pending".to_string(), |f| format!("done@frame {f}"));
+        let first_open_str = d
+            .first_inventory_open_ms
+            .map_or_else(|| "n/a".to_string(), |ms| format!("{} ms", ow_core::fmt::fmt_f(ms, 2)));
+        let steady_str = if d.inventory_open_intervals.is_empty() {
+            "n/a".to_string()
+        } else {
+            let mut sorted = d.inventory_open_intervals.clone();
+            sorted.sort();
+            let med = sorted[sorted.len() / 2];
+            let p95 = sorted[((sorted.len() * 95) / 100).min(sorted.len() - 1)];
+            let fps = if med.as_secs_f64() > 0.0 {
+                1.0 / med.as_secs_f64()
+            } else {
+                0.0
+            };
+            format!(
+                "median {} ms ({} FPS), p95 {} ms over {} frames",
+                millis(med),
+                ow_core::fmt::fmt_f(fps, 1),
+                millis(p95),
+                sorted.len()
+            )
+        };
+        println!(
+            "inventory perf: prewarm={prewarm_str}, first_open={first_open_str}, steady_open={steady_str}"
         );
     }
     let mut failed = false;

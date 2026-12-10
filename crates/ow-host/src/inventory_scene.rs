@@ -1072,14 +1072,14 @@ fn static_mesh_lod_to_skeletal_mesh(lod: &MeshLod) -> Result<(SkeletalMesh, Vec<
 
     let mut sections = Vec::new();
     let mut materials = Vec::new();
-    for (sec_idx, sec) in lod.sections.iter().enumerate() {
+    for sec in &lod.sections {
         let first = sec.first_index as usize;
         let tris = sec.face_count as usize;
         let Some(end) = tris.checked_mul(3).and_then(|n| first.checked_add(n)) else {
             continue;
         };
         if tris > 0 && end <= lod.indices.len() {
-            sections.push(SkinSection::new(sec_idx, first, tris));
+            sections.push(SkinSection::new(materials.len(), first, tris));
             materials.push(sec.material_path.clone());
         }
     }
@@ -1866,7 +1866,14 @@ impl InventoryMayaStage {
         }
     }
 
-    fn ensure_loaded(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    /// Lazily loads and uploads Maya on demand using optional precompiled [`SkinnedSharedPipelines`]
+    /// so cold-open rendering never compiles a duplicate skinned WGSL PSO. No-op once initialized.
+    pub fn ensure_loaded_with_pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared_pipelines: Option<Arc<SkinnedSharedPipelines>>,
+    ) {
         if !matches!(self.state, LazyStageState::Uninitialized) {
             return;
         }
@@ -1878,13 +1885,17 @@ impl InventoryMayaStage {
         };
         match PreparedMayaAssets::load_cpu(cooked, &self.config) {
             Ok(prepared) => {
-                self.install_prepared(device, queue, None, prepared);
+                self.install_prepared(device, queue, shared_pipelines, prepared);
             }
             Err(err) => {
                 eprintln!("inventory_scene: unavailable ({err}); degrading cleanly to no-op");
                 self.state = LazyStageState::Unavailable(err);
             }
         }
+    }
+
+    fn ensure_loaded(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.ensure_loaded_with_pipelines(device, queue, None);
     }
 
     /// Records Maya's 3rd-person ECHO backdrop render pass into an existing `encoder` using live
@@ -2243,7 +2254,12 @@ mod tests {
             make_vert([0.0, 10.0, 0.0], [0.0, 1.0]),
         ];
         lod.indices = vec![0, 1, 2];
-        lod.sections = vec![sec];
+        let mut empty_sec = MeshSection::default();
+        empty_sec.material = 0;
+        empty_sec.material_path = "prop_interactive.Materials.UnusedEmpty".into();
+        empty_sec.first_index = 0;
+        empty_sec.face_count = 0;
+        lod.sections = vec![empty_sec, sec];
         lod.index_width = 2;
         lod.uv_set_count = 1;
 
@@ -2252,6 +2268,11 @@ mod tests {
         assert_eq!(skel_mesh.vertices.len(), 3);
         assert_eq!(normals.len(), 3);
         assert_eq!(skel_mesh.sections.len(), 1);
+        assert_eq!(
+            skel_mesh.sections[0].material, 0,
+            "skipped empty section must not shift material index out of bounds"
+        );
+        assert_eq!(skel_mesh.materials.len(), 1);
         assert_eq!(skel_mesh.vertices[0].influences, vec![Influence::new(0, 1.0)]);
     }
 

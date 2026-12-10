@@ -551,8 +551,17 @@ fn decode_artifact_comp_texture(
 fn split_artifact_comp_textures(
     comp: &ow_assets::texture::TextureAsset,
 ) -> (ow_assets::texture::TextureAsset, ow_assets::texture::TextureAsset) {
+    let is_valid_mip = |mip: &ow_assets::texture::TextureMip| -> bool {
+        mip.width > 0
+            && mip.height > 0
+            && (mip.width as usize)
+                .checked_mul(mip.height as usize)
+                .and_then(|px| px.checked_mul(4))
+                == Some(mip.rgba.len())
+    };
     let mut diffuse_tex = comp.clone();
-    let mut emissive_tex = comp.clone();
+    diffuse_tex.mips.retain(is_valid_mip);
+    let mut emissive_tex = diffuse_tex.clone();
     for mip in &mut diffuse_tex.mips {
         for px in mip.rgba.chunks_exact_mut(4) {
             let shade = f32::from(px[0]) / 255.0;
@@ -734,12 +743,14 @@ pub fn assemble_gear_visual(
         spec,
         rarity_color,
         max_mip_dim,
+        None,
         &mut local_cache,
     )
 }
 
-/// Cached variant of [`assemble_gear_visual`] reusing decoded base Gestalt `NativeSkeletalMesh`es across
-/// multiple shields, grenades, class mods, and relics (**UNVERIFIED**).
+/// Cached variant of [`assemble_gear_visual`] reusing decoded base Gestalt `NativeSkeletalMesh`es and an
+/// optional pre-opened `Startup.upk` (`prewarmed_startup`) across multiple shields, grenades, class mods,
+/// and relics without re-reading disk (**UNVERIFIED**).
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_gear_visual_with_cache(
     cooked: &Path,
@@ -750,13 +761,15 @@ pub fn assemble_gear_visual_with_cache(
     spec: &GearVisualSpec,
     rarity_color: [f32; 3],
     max_mip_dim: Option<u32>,
+    prewarmed_startup: Option<&Package>,
     base_cache: &mut DetMap<String, NativeSkeletalMesh>,
 ) -> Result<AssembledWeaponVisual, String> {
     if !spec.has_3d_asset() {
         return Err("GearVisualSpec specifies neither Gestalt parts nor a SkeletalMesh path".into());
     }
 
-    // Only load Startup.upk manually if DefStore didn't resolve a path (most paths resolve directly via DefStore).
+    // Reuse caller's pre-opened `Startup.upk` when available; only load from disk if both `DefStore`
+    // and `prewarmed_startup` cannot resolve a path.
     let mut startup_pkg: Option<Arc<Package>> = None;
     let load_startup = || -> Option<Arc<Package>> {
         ow_core::install::resolve_or_join(cooked, STARTUP_PACKAGE)
@@ -766,8 +779,9 @@ pub fn assemble_gear_visual_with_cache(
     };
 
     let assembled = if spec.is_gestalt() {
-        match assemble_gestalt_gear_mesh(spec, defs, space, None, base_cache) {
+        match assemble_gestalt_gear_mesh(spec, defs, space, prewarmed_startup, base_cache) {
             Ok(a) => a,
+            Err(first_err) if prewarmed_startup.is_some() => return Err(first_err),
             Err(_) => {
                 startup_pkg = load_startup();
                 assemble_gestalt_gear_mesh(spec, defs, space, startup_pkg.as_deref(), base_cache)?
@@ -778,8 +792,9 @@ pub fn assemble_gear_visual_with_cache(
             .skeletal_mesh_path
             .as_deref()
             .ok_or_else(|| "gear spec has no skeletal_mesh_path".to_string())?;
-        let native = match load_native_mesh_cached(mesh_path, defs, space, None, base_cache) {
+        let native = match load_native_mesh_cached(mesh_path, defs, space, prewarmed_startup, base_cache) {
             Ok(n) => n,
+            Err(first_err) if prewarmed_startup.is_some() => return Err(first_err),
             Err(_) => {
                 startup_pkg = load_startup();
                 load_native_mesh_cached(mesh_path, defs, space, startup_pkg.as_deref(), base_cache)?
@@ -788,6 +803,7 @@ pub fn assemble_gear_visual_with_cache(
         native_skeletal_to_assembled(&native)?
     };
 
+    let effective_startup = prewarmed_startup.or(startup_pkg.as_deref());
     let prev_cap = library.set_max_decode_mip_dim(max_mip_dim);
     let fallback_col = fallback_linear_color(rarity_color);
     let fallback_mat = spec.fallback_material_path();
@@ -802,7 +818,7 @@ pub fn assemble_gear_visual_with_cache(
             space,
             scene,
             library,
-            startup_pkg.as_deref(),
+            effective_startup,
             max_mip_dim,
         )
     });
@@ -828,7 +844,7 @@ pub fn assemble_gear_visual_with_cache(
                     space,
                     scene,
                     library,
-                    startup_pkg.as_deref(),
+                    effective_startup,
                     max_mip_dim,
                 )
             }
@@ -842,7 +858,7 @@ pub fn assemble_gear_visual_with_cache(
                 space,
                 scene,
                 library,
-                startup_pkg.as_deref(),
+                effective_startup,
                 max_mip_dim,
             )
         };
@@ -931,6 +947,46 @@ mod tests {
     }
 
     #[test]
+    fn split_artifact_comp_textures_filters_invalid_mips_and_splits_channels() {
+        use ow_package::testkit::{PackageBuilder, words};
+
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let class = b.add_import("Core", "Class", 0, "Texture2D");
+        let mut payload = words(&[0]);
+        let detail = b.fname("EPixelFormat", 0);
+        let value = b.fname("PF_A8R8G8B8", 0);
+        payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+        payload.extend(b.none());
+        payload.extend(vec![0u8; 16]);
+        // 1x1 BGRA pixel -> RGBA [200, 120, 240, 255].
+        payload.extend(words(&[1, 0, 4, 4, 0]));
+        payload.extend_from_slice(&[240, 120, 200, 255]);
+        payload.extend(words(&[1, 1]));
+        let exp = b.add_export(class, "ItemArtifacts_Comp", payload);
+        let pkg = Package::from_decoded(Default::default(), "synthetic".into(), b.build())
+            .expect("synthetic texture package");
+        let mut comp = read_texture(&pkg, exp, 4, &NoArrayTypes, Path::new(".")).expect("read_texture");
+        assert_eq!(comp.mips.len(), 1);
+
+        let mut zero_w = comp.mips[0].clone();
+        zero_w.width = 0;
+        zero_w.rgba.clear();
+        let mut truncated = comp.mips[0].clone();
+        truncated.width = 2;
+        truncated.height = 2;
+        // Claims 2x2 = 16 bytes, only 4 bytes present.
+        comp.mips.insert(0, truncated);
+        comp.mips.insert(0, zero_w);
+
+        let (diff, emis) = split_artifact_comp_textures(&comp);
+        assert_eq!(diff.mips.len(), 1, "only valid mip must survive");
+        assert_eq!(emis.mips.len(), 1, "only valid mip must survive");
+        assert_eq!(emis.mips[0].rgba, vec![240, 240, 240, 255]);
+        assert_eq!(diff.mips[0].rgba[3], 255);
+    }
+
+    #[test]
     #[ignore = "requires local Borderlands 2 installation"]
     fn real_install_assembles_all_6_starter_gear_visuals_from_startup_upk() {
         let root = std::env::var_os("OW_BL2_ROOT")
@@ -970,6 +1026,7 @@ mod tests {
                 &spec,
                 rarity_color_for_band(rarity),
                 Some(256),
+                None,
                 &mut base_cache,
             )
             .unwrap_or_else(|e| panic!("assemble {label} failed: {e}"));

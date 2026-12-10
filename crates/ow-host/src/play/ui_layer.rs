@@ -25,7 +25,7 @@ use crate::hud_movie::{
     Bl2HudDriver, Bl2HudState, HUD_PREWARM_FRAMES, MissionTrackerState, UsePromptState,
     bar_frame_down, xp_frame,
 };
-use crate::inventory::{InventoryAmmoView, InventoryOverlayView};
+use crate::inventory::{InventoryAmmoView, InventoryOverlayView, InventoryPanelFocus};
 use crate::inventory_movie::{
     Bl2InventoryDriver, INVENTORY_PREWARM_FRAMES, InventoryVisualLayout,
     STATUS_MENU_STAGE_HEIGHT, STATUS_MENU_STAGE_WIDTH,
@@ -464,11 +464,14 @@ fn hash_ammo_pools(pools: &[InventoryAmmoView]) -> u64 {
 }
 
 /// Zero-allocation O(1) discrete Inventory cache key backed by `InventoryOverlayView::revision`
-/// plus external scalar inputs (`money`, `eridium`, `player_level`, `ammo_hash`, `inspect_open`,
-/// `compare_active`, and `hover_gen`).
+/// plus external scalar & selection inputs (`focus`, `equipped_cursor`, `selected_card_id`, `money`,
+/// `eridium`, `player_level`, `ammo_hash`, `inspect_open`, `compare_active`, and `hover_gen`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DiscreteInventoryKey {
     revision: u64,
+    focus: InventoryPanelFocus,
+    equipped_cursor: usize,
+    selected_card_id: Option<u64>,
     money: u32,
     eridium: u32,
     player_level: u32,
@@ -482,6 +485,9 @@ impl DiscreteInventoryKey {
     fn from_view(view: &InventoryOverlayView, hover_gen: u64) -> Self {
         Self {
             revision: view.revision,
+            focus: view.focus,
+            equipped_cursor: view.equipped_cursor,
+            selected_card_id: view.selected_card.as_ref().map(|c| c.id),
             money: view.money,
             eridium: view.eridium,
             player_level: view.player_level,
@@ -548,6 +554,12 @@ impl HudCadence {
 
     fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    fn seed_clean(&mut self, key: DiscreteUiKey) {
+        self.dt_accum = 0.0;
+        self.dirty = false;
+        self.last_discrete_key = Some(key);
     }
 
     fn decide(
@@ -712,6 +724,7 @@ pub struct WindowedUiLayer {
     inventory_movie: Option<MovieHandle>,
     inventory_boot_failed: bool,
     inventory_prewarm_ticks: u32,
+    prewarm_inventory_key: Option<DiscreteInventoryKey>,
     inventory_presentation: InventoryPresentation,
     cached_inventory_layer: Option<CachedLayerEntry>,
     last_inventory_open: bool,
@@ -747,6 +760,7 @@ impl WindowedUiLayer {
             inventory_movie: None,
             inventory_boot_failed: false,
             inventory_prewarm_ticks: 0,
+            prewarm_inventory_key: None,
             inventory_presentation: InventoryPresentation::default(),
             cached_inventory_layer: None,
             last_inventory_open: false,
@@ -821,6 +835,7 @@ impl WindowedUiLayer {
         self.pending_bl2_inventory = Some(PendingBl2Inventory { descriptor, virtual_assets });
         self.inventory_boot_failed = false;
         self.inventory_prewarm_ticks = 0;
+        self.prewarm_inventory_key = None;
     }
 
     /// Creates a windowed UI layer around a caller-constructed [`RuffleMoviePlayer`] (e.g. from tests or
@@ -936,7 +951,7 @@ impl WindowedUiLayer {
     }
 
     /// True when `StatusMenu.swf` is loaded in `player`, booted (`driver.is_booted()`), and settled
-    /// (`!driver.needs_settle_frames()`), ready for an instant `< 1 ms` Inventory open.
+    /// (`!driver.needs_settle_frames()`) so opening Inventory skips loading and boot ticks.
     pub fn is_inventory_prewarmed(&self) -> bool {
         self.bl2_inventory
             .as_ref()
@@ -944,6 +959,55 @@ impl WindowedUiLayer {
             && self
                 .inventory_movie
                 .is_some_and(|h| self.player.as_ref().is_some_and(|p| p.is_loaded(h)))
+    }
+
+    /// True if loading or booting `StatusMenu.swf` permanently failed (prevents idle pre-warm retries).
+    pub fn is_inventory_boot_failed(&self) -> bool {
+        self.inventory_boot_failed
+    }
+
+    /// Pre-syncs `StatusMenu.swf` with an initial `InventoryOverlayView` during closed-inventory idle
+    /// frames (1 lightweight step per call) so `owRows` MovieClips, `ItemCard` glyphs, and Ruffle's
+    /// Vulkan shape/text caches are warm before the player ever presses `Tab`/`I` (lane T1-WIRE).
+    /// Returns `true` once synced and settled (`!driver.needs_settle_frames()`).
+    pub fn prewarm_inventory_sync_step(
+        &mut self,
+        device: &wgpu::Device,
+        view: &InventoryOverlayView,
+    ) -> bool {
+        let (Some(player), Some(driver)) = (self.player.as_mut(), self.bl2_inventory.as_mut()) else {
+            return true;
+        };
+        if !driver.is_booted() {
+            return false;
+        }
+        let handle = driver.movie();
+        if !player.is_loaded(handle) {
+            return true;
+        }
+        let _ = player.advance(handle, 1.0 / 30.0);
+        let _ = driver.sync_after_advance(player, view);
+        let settled = !driver.needs_settle_frames();
+        if settled && player.is_wgpu() {
+            if let Ok((texture, texture_gen)) = player.render_to_texture_with_generation(handle) {
+                if let Some(compositor) = self.compositor.as_ref() {
+                    let tv = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    let flat_bind_group = compositor.create_bind_group(device, &tv);
+                    let tilted_bind_group = compositor.create_tilted_bind_group(device, &tv);
+                    self.cached_inventory_layer = Some(CachedLayerEntry {
+                        handle,
+                        texture_gen,
+                        flat_bind_group,
+                        tilted_bind_group,
+                        tilt: Some(driver.menu_tilt()),
+                        right_fade: !driver.is_compare_or_inspect(),
+                    });
+                    self.prewarm_inventory_key =
+                        Some(DiscreteInventoryKey::from_view(view, self.inventory_hover_gen));
+                }
+            }
+        }
+        settled
     }
 
     /// Updates the GPU-only Inventory presentation transform (mouse-parallax sway + open/close
@@ -1130,6 +1194,7 @@ impl WindowedUiLayer {
     ) -> Result<(), String> {
         self.hud_cache.reset();
         self.cached_inventory_layer = None;
+        self.prewarm_inventory_key = None;
         self.compositor = Some(UiCompositor::new(device, format));
         self.queue = Some(queue.clone());
         let size = (initial_size.0.max(1), initial_size.1.max(1));
@@ -1338,8 +1403,36 @@ impl WindowedUiLayer {
     ) -> Result<Option<UiSnapshot>, String> {
         let inventory_open = inventory_ui.is_some();
         if inventory_open != self.last_inventory_open {
-            self.hud_cache.invalidate();
             self.last_inventory_open = inventory_open;
+            let seeded_from_prewarm = if let Some(inv_view) = inventory_ui
+                && size == self.last_size
+                && let Some(prewarm_key) = self.prewarm_inventory_key
+                && DiscreteInventoryKey::from_view(inv_view, self.inventory_hover_gen) == prewarm_key
+                && let Some(cached_entry) = self.cached_inventory_layer.clone()
+                && self.inventory_movie == Some(cached_entry.handle)
+                && self.bl2_inventory.as_ref().is_some_and(|d| d.is_booted() && !d.needs_settle_frames())
+                && let Some(player) = self.player.as_mut()
+                && player.is_wgpu()
+                && player.is_loaded(cached_entry.handle)
+            {
+                let snap = collect_ui_snapshot(
+                    player,
+                    &self.watched_vars,
+                    self.total_callbacks,
+                    self.last_step_callbacks,
+                    self.post_widget_init_due,
+                    self.last_error.clone(),
+                );
+                self.hud_cache.entries = vec![cached_entry];
+                self.hud_cache.last_snapshot = Some(snap);
+                self.hud_cache.cadence.seed_clean(DiscreteUiKey::Inventory(prewarm_key));
+                true
+            } else {
+                false
+            };
+            if !seeded_from_prewarm {
+                self.hud_cache.invalidate();
+            }
         }
         if let Some(inv_view) = inventory_ui {
             self.ensure_inventory_loaded(inv_view, size);
@@ -1367,6 +1460,7 @@ impl WindowedUiLayer {
             // Release cached TextureViews BEFORE resizing Ruffle's offscreen targets.
             self.hud_cache.invalidate();
             self.cached_inventory_layer = None;
+            self.prewarm_inventory_key = None;
             if let Err(e) = player.resize_all(size.0, size.1) {
                 resize_error = Some(e.to_string());
             } else {
@@ -2323,6 +2417,28 @@ mod tests {
         assert!(
             validation_err.is_none(),
             "expected 0 wgpu validation errors, got {validation_err:?}"
+        );
+    }
+
+    #[test]
+    fn discrete_inventory_key_distinguishes_pre_open_weapon_slot_switch() {
+        let mut prewarm_inv = crate::inventory::InventoryState::with_starter_items(8, Vec::new());
+        prewarm_inv.open(Some(0));
+        let prewarm_view = prewarm_inv
+            .build_overlay_view(None, 250, 8, 8, &[0; 6], &[0; 6])
+            .expect("slot-0 prewarm view");
+
+        let mut live_inv = crate::inventory::InventoryState::with_starter_items(8, Vec::new());
+        live_inv.open(Some(1));
+        let live_view = live_inv
+            .build_overlay_view(None, 250, 8, 8, &[0; 6], &[0; 6])
+            .expect("slot-1 live view");
+
+        assert_eq!(prewarm_view.revision, live_view.revision);
+        assert_ne!(
+            DiscreteInventoryKey::from_view(&prewarm_view, 0),
+            DiscreteInventoryKey::from_view(&live_view, 0),
+            "switching active weapon before first open must miss prewarmed cache key"
         );
     }
 }

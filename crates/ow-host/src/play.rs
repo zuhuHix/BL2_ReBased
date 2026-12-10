@@ -37,16 +37,18 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use ow_assets::bsp::BspSurfaceBatch;
+use ow_assets::skeletal_lods::NativeSkeletalMesh;
 use ow_assets::terrain::TerrainMesh;
 use ow_core::DetMap;
-use ow_core::num::{atan_f64, sqrt_f64, tan_f64, trunc_i32_f64};
+use ow_core::num::{atan_f64, exp_f64, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::rand::GameRng;
 use ow_core::sim::DEFAULT_STEP_SECONDS;
 use ow_core::units::Rotator;
+use ow_package::package::Package;
 
 use crate::ambient_vfx::AmbientVfxState;
 use crate::anim::arms::ArmsAction;
@@ -58,6 +60,7 @@ use crate::doors::{DoorAudioCue, DoorTransformUpdate, DoorsState};
 use crate::down::{DownConfig, DownConstraints, DownPhase};
 use crate::draw::DrawPlan;
 use crate::frame::{self, Mat4, Placement, rotator_axes};
+use crate::gear_visuals::GearVisualSpec;
 use crate::hud_movie::Bl2HudState;
 use crate::inventory::{
     DEFAULT_STARTING_ERIDIUM, DroppedInventoryItem, GearSlotKind, InventoryActionOutcome,
@@ -66,8 +69,11 @@ use crate::inventory::{
 use crate::inventory_movie::{
     Bl2InventoryDriver, InventoryVisualLayout, STATUS_MENU_STAGE_HEIGHT, STATUS_MENU_STAGE_WIDTH,
 };
-use crate::inventory_scene::{InventoryMayaStage, MayaStageConfig};
-use crate::inventory_thumbs::{InspectViewParams, InventoryThumbLayer};
+use crate::inventory_scene::{InventoryMayaStage, MayaStageConfig, PreparedMayaAssets};
+use crate::inventory_thumbs::{
+    DEFAULT_MAX_THUMBS_PER_FRAME, InspectViewParams, InventoryThumbLayer, PrewarmedStartupContext,
+    ThumbGearAssembler,
+};
 use crate::lighting::{DynamicLight, PostProcessSettings};
 use crate::postprocess::InventoryBackdropParams;
 use crate::loadout::{
@@ -1064,6 +1070,23 @@ impl PlayWorld {
     }
 
     /// Attaches Maya's equipped gear and expandable backpack inventory state (lane INV2; UNVERIFIED host stand-in).
+    /// Builds a one-off initial [`InventoryOverlayView`] matching [`PlayWorld::step`]'s starting loadout,
+    /// wallet, eridium, and ammo pools so `PlayDrawer`'s idle pre-warm can warm `StatusMenu.swf` before
+    /// the player ever presses `Tab`/`I` with zero diff on first open (lane T1-WIRE).
+    pub fn build_prewarm_inventory_view(&self) -> Option<InventoryOverlayView> {
+        let mut inv = self.inventory.clone();
+        let active_slot = self.loadout.as_ref().map(PlayLoadout::active_index);
+        let _ = inv.open(active_slot);
+        inv.build_overlay_view(
+            self.loadout.as_ref(),
+            self.player_money,
+            self.player_eridium,
+            crate::loadout::DEFAULT_LOADOUT_LEVEL,
+            &self.ammo_reserves,
+            &self.ammo_caps,
+        )
+    }
+
     pub fn with_inventory(mut self, inventory: InventoryState) -> PlayWorld {
         self.inventory = inventory;
         self
@@ -3063,6 +3086,18 @@ pub type PawnSpawner = Box<dyn FnMut(&WorldPawnSnapshot, Placement) -> Result<Pa
 /// Dynamic 3D Gestalt weapon slot builder invoked by [`PlayDrawer`] when a looted/bought weapon changes a slot.
 pub type WeaponSlotBuilder = Box<dyn FnMut(usize, &LoadoutSlot) -> Result<WeaponVisualSlot, String>>;
 
+/// Dynamic 3D non-weapon gear builder invoked by [`PlayDrawer`] so 3D Shield/Grenade/ClassMod/Relic thumbnails
+/// and `[F]` Inspect reuse Sanctuary's already-loaded packages & materials instead of opening a second `DefStore`.
+pub type GearSlotBuilder = Box<
+    dyn FnMut(
+        &GearVisualSpec,
+        [f32; 3],
+        Option<u32>,
+        Option<&Package>,
+        &mut DetMap<String, NativeSkeletalMesh>,
+    ) -> Result<WeaponVisualSlot, String>,
+>;
+
 /// Where the play drawer's screenshots went, or why they did not.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default)]
@@ -3078,6 +3113,12 @@ pub struct PlayDrawReport {
     pub ui: Option<UiSnapshot>,
     /// Live-play audio bridge diagnostics, when attached (lane A3).
     pub audio: Option<AudioBridgeStats>,
+    /// Wall-clock encode+present interval (ms) of the very first frame Inventory opened (lane T1-WIRE).
+    pub first_inventory_open_ms: Option<f64>,
+    /// Steady-state frame intervals recorded while Inventory was open (excluding the first-open frame; lane T1-WIRE).
+    pub inventory_open_intervals: Vec<Duration>,
+    /// Presented frame index on which background inventory pre-warm finished (`None` if disabled/unfinished).
+    pub inventory_prewarm_done_frame: Option<u64>,
 }
 
 /// Whether the start screenshot (asked for at presented frame `frame`) is due at presented frame `presented`: at
@@ -3102,12 +3143,137 @@ pub fn inventory_backdrop_for_view(view: Option<&InventoryOverlayView>) -> Inven
 
 /// Double-click window for Inventory mouse clicks (`<= 350 ms`; lane P5, **UNVERIFIED**).
 pub const INVENTORY_DOUBLE_CLICK_MS: u64 = 350;
+/// Holographic Inventory open tween duration in seconds (`0.0 -> 1.0` over 200 ms; lane T1-WIRE, **UNVERIFIED**).
+pub const INVENTORY_OPEN_TWEEN_SECS: f32 = 0.20;
+/// Holographic Inventory close tween duration in seconds (`1.0 -> 0.0` over 140 ms; lane T1-WIRE, **UNVERIFIED**).
+pub const INVENTORY_CLOSE_TWEEN_SECS: f32 = 0.14;
+/// Maximum horizontal mouse-parallax yaw sway in degrees (`±1.5°`; lane T1-WIRE, **UNVERIFIED**).
+pub const INVENTORY_SWAY_MAX_YAW_DEG: f32 = 1.5;
+/// Maximum vertical mouse-parallax pitch sway in degrees (`±0.9°`; lane T1-WIRE, **UNVERIFIED**).
+pub const INVENTORY_SWAY_MAX_PITCH_DEG: f32 = 0.9;
+/// Exponential smoothing rate (1/s) for mouse-parallax sway damping (~83 ms time constant; **UNVERIFIED**).
+const INVENTORY_SWAY_DAMP_RATE: f32 = 12.0;
+/// Minimum closed-inventory presented frames before idle background pre-warm slices begin.
+const INVENTORY_PREWARM_START_FRAME: u64 = 5;
 /// Pointer drag distance threshold in `1280x720` stage pixels before a press becomes a drag-and-drop.
 const INVENTORY_DRAG_THRESHOLD_PX: f32 = 8.0;
 /// Centered horizontal/vertical NDC offset for the 3D Inspect weapon so it clears the top-left `mainCard`.
 const INSPECT_WEAPON_CENTER_OFFSET_NDC: [f32; 2] = [0.22, -0.02];
 /// Base zoom scale applied to Inspect mode so long rifles/pistols frame cleanly clear of `mainCard` at `zoom = 1.0`.
 const INSPECT_WEAPON_BASE_ZOOM: f32 = 0.84;
+
+/// Pure GPU-presentation state machine driving the 200 ms open / 140 ms close holographic tween and
+/// smoothly damped `±1.5°` yaw / `±0.9°` pitch mouse-parallax sway on [`PlayDrawer`] (lane T1-WIRE; **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InventoryPresentationController {
+    transition_t: f32,
+    sway_yaw_deg: f32,
+    sway_pitch_deg: f32,
+    last_backdrop: InventoryBackdropParams,
+}
+
+impl Default for InventoryPresentationController {
+    fn default() -> Self {
+        Self {
+            transition_t: 0.0,
+            sway_yaw_deg: 0.0,
+            sway_pitch_deg: 0.0,
+            last_backdrop: InventoryBackdropParams::inventory(),
+        }
+    }
+}
+
+impl InventoryPresentationController {
+    /// Current open/close holographic transition progress in `0.0..=1.0`.
+    pub fn transition_t(&self) -> f32 {
+        self.transition_t
+    }
+
+    /// Current damped horizontal mouse-parallax sway in degrees (`[-1.5, +1.5]`).
+    pub fn sway_yaw_deg(&self) -> f32 {
+        self.sway_yaw_deg
+    }
+
+    /// Current damped vertical mouse-parallax sway in degrees (`[-0.9, +0.9]`).
+    pub fn sway_pitch_deg(&self) -> f32 {
+        self.sway_pitch_deg
+    }
+
+    /// True while a closing fade-out (`inventory_ui.is_none() && transition_t > 0.001`) is active.
+    pub fn is_closing_fade(&self, open: bool) -> bool {
+        !open && self.transition_t > 0.001
+    }
+
+    /// Advances `transition_t` (`0.20 s` open / `0.14 s` close) and exponentially damps mouse sway
+    /// toward the normalized cursor offset `(nx, ny) ∈ [-1, 1]` (or `0.0` in Inspect / closed / no cursor).
+    pub fn step(
+        &mut self,
+        dt_secs: f32,
+        view: Option<&InventoryOverlayView>,
+        cursor_stage_pos: Option<(f32, f32)>,
+    ) {
+        let step_dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+            dt_secs.min(0.05)
+        } else {
+            0.0
+        };
+
+        let (target_yaw, target_pitch) = if let Some(inv) = view {
+            self.last_backdrop = inventory_backdrop_for_view(Some(inv));
+            if step_dt > 0.0 {
+                self.transition_t = (self.transition_t + step_dt / INVENTORY_OPEN_TWEEN_SECS).min(1.0);
+            }
+            if !inv.inspect_open
+                && let Some((sx, sy)) = cursor_stage_pos
+                && sx.is_finite()
+                && sy.is_finite()
+            {
+                let nx = ((sx / STATUS_MENU_STAGE_WIDTH as f32) * 2.0 - 1.0).clamp(-1.0, 1.0);
+                let ny = ((sy / STATUS_MENU_STAGE_HEIGHT as f32) * 2.0 - 1.0).clamp(-1.0, 1.0);
+                (
+                    nx * INVENTORY_SWAY_MAX_YAW_DEG,
+                    -ny * INVENTORY_SWAY_MAX_PITCH_DEG,
+                )
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            if step_dt > 0.0 && self.transition_t > 0.0 {
+                self.transition_t = (self.transition_t - step_dt / INVENTORY_CLOSE_TWEEN_SECS).max(0.0);
+            }
+            (0.0, 0.0)
+        };
+
+        if step_dt > 0.0 {
+            let alpha = (1.0 - exp_f64(-f64::from(INVENTORY_SWAY_DAMP_RATE) * f64::from(step_dt))) as f32;
+            self.sway_yaw_deg += (target_yaw - self.sway_yaw_deg) * alpha;
+            self.sway_pitch_deg += (target_pitch - self.sway_pitch_deg) * alpha;
+            if self.sway_yaw_deg.abs() < 1.0e-4 && target_yaw == 0.0 {
+                self.sway_yaw_deg = 0.0;
+            }
+            if self.sway_pitch_deg.abs() < 1.0e-4 && target_pitch == 0.0 {
+                self.sway_pitch_deg = 0.0;
+            }
+        }
+        self.sway_yaw_deg = self
+            .sway_yaw_deg
+            .clamp(-INVENTORY_SWAY_MAX_YAW_DEG, INVENTORY_SWAY_MAX_YAW_DEG);
+        self.sway_pitch_deg = self
+            .sway_pitch_deg
+            .clamp(-INVENTORY_SWAY_MAX_PITCH_DEG, INVENTORY_SWAY_MAX_PITCH_DEG);
+    }
+
+    /// Computes the live [`InventoryBackdropParams`] smoothly ramped by `transition_t` (`disabled()` at `t <= 0.001`).
+    pub fn backdrop(&self, view: Option<&InventoryOverlayView>) -> InventoryBackdropParams {
+        if let Some(inv) = view {
+            inventory_backdrop_for_view(Some(inv)).with_transition(self.transition_t)
+        } else if self.transition_t > 0.001 {
+            self.last_backdrop.with_transition(self.transition_t)
+        } else {
+            InventoryBackdropParams::disabled()
+        }
+    }
+}
 
 /// Normalizes physical window pointer coordinates `(px, py)` into `1280x720` `StatusMenu` stage coordinates.
 pub fn normalize_pointer_to_stage(pos: (f64, f64), viewport: (u32, u32)) -> Option<(f32, f32)> {
@@ -3355,11 +3521,16 @@ pub struct InventoryPointerState {
 
 impl InventoryPointerState {
     pub fn reset(&mut self) {
+        self.last_pos_stage = None;
         self.lmb_down = false;
         self.lmb_press_pos_stage = None;
         self.lmb_press_hit = None;
         self.dragging = false;
         self.last_click = None;
+    }
+
+    pub fn last_pos_stage(&self) -> Option<(f32, f32)> {
+        self.last_pos_stage
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -3660,6 +3831,10 @@ pub struct PlayDrawer {
     pending_loot_updates: Vec<LootTransformUpdate>,
     /// Optional 3D Gestalt weapon slot builder for rebuilding changed loadout slots on loot/vendor buy (lane I2).
     weapon_builder: Option<WeaponSlotBuilder>,
+    /// Optional 256px mip-capped 3D weapon thumbnail builder avoiding full 2048² BCn CPU decode for backpack thumbs.
+    thumb_weapon_builder: Option<WeaponSlotBuilder>,
+    /// Optional 3D non-weapon gear builder reusing Sanctuary's loaded packages/materials (lane T1-WIRE).
+    gear_builder: Option<GearSlotBuilder>,
     /// Last synced loadout revision and pending updated slots waiting for GPU upload in `encode()`.
     last_loadout_revision: u64,
     pending_loadout_sync: Option<Vec<LoadoutSlot>>,
@@ -3674,10 +3849,10 @@ pub struct PlayDrawer {
     cooked: Option<PathBuf>,
     /// Lazy 3D weapon + 4x4 SDF gear thumbnail renderer, LRU cache, and occlusion-aware compositor.
     /// Kept `None` until the first frame `inventory_ui.is_some()` AND `WindowedUiLayer::is_bl2_inventory_ready()`
-    /// (or Inspect mode opens) so startup and normal gameplay pay zero GPU/CPU overhead (lanes VP-INV3/P3/P5).
+    /// (or Inspect mode opens) unless opt-in background pre-warm is enabled (lanes VP-INV3/P3/P5/T1-WIRE).
     inventory_thumbs: Option<InventoryThumbLayer>,
     /// Strictly lazy 3rd-person Maya ECHO display actor stage (initialized ONLY on the first visible
-    /// non-compare, non-inspect open-inventory frame; 0 VRAM/cost when closed; lanes P4/P5).
+    /// non-compare, non-inspect open-inventory frame or via opt-in background pre-warm; lanes P4/P5/T1-WIRE).
     inventory_maya: Option<InventoryMayaStage>,
     /// Framing/shading preset for [`Self::inventory_maya`].
     maya_stage_config: MayaStageConfig,
@@ -3686,8 +3861,33 @@ pub struct PlayDrawer {
     action_bridge: Option<ActionBridge>,
     /// Pure Inventory pointer state machine for hover, click/double-click, drag-and-drop, and Inspect orbit/zoom.
     inventory_pointer: InventoryPointerState,
+    /// Smooth 200 ms open / 140 ms close tween + mouse-parallax sway presentation controller (lane T1-WIRE).
+    inv_presentation: InventoryPresentationController,
+    /// Opt-in zero-stall background Inventory pre-warm (enabled for windowed `--play`, disabled in unit tests).
+    inventory_prewarm_enabled: bool,
+    /// Set once all background pre-warm slices finish so closed gameplay runs 0 ns / 0 GPU pre-warm work.
+    inventory_prewarm_done: bool,
+    /// Non-blocking receiver delivering off-thread decoded Maya CPU assets (`PreparedMayaAssets`).
+    prewarm_maya_rx: Option<mpsc::Receiver<Result<PreparedMayaAssets, String>>>,
+    /// Non-blocking receiver delivering off-thread pre-parsed `Startup.upk` + 4 base gear meshes.
+    prewarm_startup_rx: Option<mpsc::Receiver<Result<PrewarmedStartupContext, String>>>,
+    /// Equipped weapon `LoadoutSlot`s primed 1-per-idle-frame from `self.weapons` before first Inventory open.
+    prewarm_loadout_slots: Vec<LoadoutSlot>,
+    /// Next equipped weapon slot index (`0..4`) to prime during idle closed-inventory frames.
+    prewarm_primed_weapons: usize,
+    /// Optional starter `InventoryOverlayView` pre-synced once during idle pre-warm so `owRows` + `$WillowBody`
+    /// glyphs + Vulkan pipelines are hot before the player ever presses `Tab`/`I` (lane T1-WIRE).
+    prewarm_inventory_view: Option<InventoryOverlayView>,
+    /// Set once `prewarm_inventory_view` has synced & settled into `StatusMenu.swf`.
+    prewarm_ui_synced: bool,
     /// Tracks previous open-inventory state so CPU base-mesh caches can be released once on close.
     last_inventory_open: bool,
+    /// True on the very first frame Inventory ever opens so `presented()` records `first_inventory_open_ms`.
+    measuring_first_open: bool,
+    /// True after the first-open frame has been measured once in this session.
+    recorded_first_open: bool,
+    /// Encode start instant for measuring exact first-open frame latency even on frame 1.
+    first_open_encode_start: Option<Instant>,
     /// Active interaction prompt banner drawn alongside `UI_HUD` (lane I1).
     interact_prompt: Option<String>,
     /// Horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
@@ -3747,6 +3947,8 @@ impl PlayDrawer {
             pending_door_updates: Vec::new(),
             pending_loot_updates: Vec::new(),
             weapon_builder: None,
+            thumb_weapon_builder: None,
+            gear_builder: None,
             last_loadout_revision: 0,
             pending_loadout_sync: None,
             pending_active_slot: None,
@@ -3758,7 +3960,19 @@ impl PlayDrawer {
             maya_stage_config: MayaStageConfig::default(),
             action_bridge: None,
             inventory_pointer: InventoryPointerState::default(),
+            inv_presentation: InventoryPresentationController::default(),
+            inventory_prewarm_enabled: false,
+            inventory_prewarm_done: false,
+            prewarm_maya_rx: None,
+            prewarm_startup_rx: None,
+            prewarm_loadout_slots: Vec::new(),
+            prewarm_primed_weapons: 0,
+            prewarm_inventory_view: None,
+            prewarm_ui_synced: false,
             last_inventory_open: false,
+            measuring_first_open: false,
+            recorded_first_open: false,
+            first_open_encode_start: None,
             interact_prompt: None,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
             format: None,
@@ -3844,6 +4058,64 @@ impl PlayDrawer {
     pub fn with_weapon_builder(mut self, builder: WeaponSlotBuilder) -> PlayDrawer {
         self.weapon_builder = Some(builder);
         self
+    }
+
+    /// Installs a 256px mip-capped weapon builder used specifically for `256x112` backpack 3D thumbnails so
+    /// inventory streaming skips 2048² CPU BCn texture decompression (lane T1-WIRE).
+    pub fn with_thumb_weapon_builder(mut self, builder: WeaponSlotBuilder) -> PlayDrawer {
+        self.thumb_weapon_builder = Some(builder);
+        self
+    }
+
+    /// Installs a dynamic 3D non-weapon gear builder reusing Sanctuary's loaded packages/materials so 3D
+    /// Shield/Grenade/ClassMod/Relic thumbnails and `[F]` Inspect avoid opening a second `DefStore` (lane T1-WIRE).
+    pub fn with_gear_builder(mut self, builder: GearSlotBuilder) -> PlayDrawer {
+        self.gear_builder = Some(builder);
+        self
+    }
+
+    /// Enables or disables opt-in zero-stall background Inventory pre-warming (Maya CPU decode + `Startup.upk`
+    /// base gear decode on a background thread, followed by 1 lightweight GPU/Ruffle slice per closed idle frame;
+    /// enabled for windowed `--play` in `main.rs`, disabled by default so unit tests remain strictly lazy).
+    pub fn enable_inventory_prewarm(&mut self, enabled: bool) {
+        self.inventory_prewarm_enabled = enabled;
+        if !enabled {
+            self.inventory_prewarm_done = false;
+            self.prewarm_maya_rx = None;
+            self.prewarm_startup_rx = None;
+        }
+    }
+
+    /// Builder variant of [`Self::enable_inventory_prewarm`].
+    pub fn with_inventory_prewarm(mut self, enabled: bool) -> PlayDrawer {
+        self.enable_inventory_prewarm(enabled);
+        self
+    }
+
+    /// Seeds initial equipped weapon [`LoadoutSlot`]s so idle pre-warm can prime all 4 equipped weapon thumbnails
+    /// (`1` per closed idle frame) directly from `self.weapons` before the first Inventory open.
+    pub fn with_prewarm_loadout_slots(mut self, slots: Vec<LoadoutSlot>) -> PlayDrawer {
+        self.prewarm_loadout_slots = slots;
+        self.prewarm_primed_weapons = 0;
+        self
+    }
+
+    /// Seeds an initial [`InventoryOverlayView`] so idle pre-warm can warm `StatusMenu.swf`'s `owRows`,
+    /// `ItemCard`, and `$WillowBody` GPU glyph caches before the player first opens Inventory (lane T1-WIRE).
+    pub fn with_prewarm_inventory_view(mut self, view: InventoryOverlayView) -> PlayDrawer {
+        self.prewarm_inventory_view = Some(view);
+        self.prewarm_ui_synced = false;
+        self
+    }
+
+    /// True once opt-in background Inventory pre-warm has completed every slice (0 ns closed-frame cost afterwards).
+    pub fn is_inventory_prewarm_done(&self) -> bool {
+        self.inventory_prewarm_done
+    }
+
+    /// Read-only access to the active smooth Inventory presentation controller (open/close tween & mouse sway).
+    pub fn inventory_presentation(&self) -> &InventoryPresentationController {
+        &self.inv_presentation
     }
 
     /// Installs a dynamic pawn spawner for `PawnLayer::sync_snapshots` (lane H-PLAY-SYNC).
@@ -3988,6 +4260,175 @@ impl PlayDrawer {
         }
     }
 
+    /// Polls non-blocking background pre-warm receivers and installs any already-completed off-thread results
+    /// immediately (used on early Inventory open so background work is never duplicated).
+    fn poll_ready_prewarm_receivers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+    ) {
+        if let Some(rx) = self.prewarm_maya_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.prewarm_maya_rx = None;
+                    if let Ok(prepared) = res
+                        && self.inventory_maya.as_ref().is_none_or(|m| !m.is_initialized())
+                    {
+                        let shared = self
+                            .inventory_thumbs
+                            .as_ref()
+                            .map(InventoryThumbLayer::shared_skinned_pipelines);
+                        let maya = self.inventory_maya.get_or_insert_with(|| {
+                            InventoryMayaStage::new(self.cooked.clone(), format)
+                                .with_config(self.maya_stage_config)
+                        });
+                        maya.install_prepared(device, queue, shared, prepared);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.prewarm_maya_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = self.prewarm_startup_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.prewarm_startup_rx = None;
+                    if let Ok(ctx) = res {
+                        let thumbs = self.inventory_thumbs.get_or_insert_with(|| {
+                            InventoryThumbLayer::new(device, format, self.cooked.clone())
+                        });
+                        thumbs.install_prewarmed_startup(ctx);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.prewarm_startup_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    /// Executes AT MOST ONE lightweight Inventory pre-warm slice on a closed gameplay idle frame so closed FPS
+    /// stays smooth while eliminating the first-open hitch (`1,330 ms -> < 16 ms`; lane T1-WIRE).
+    fn step_inventory_prewarm_slice(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        viewport_size: (u32, u32),
+    ) {
+        // Slice A: Construct `InventoryThumbLayer` (compiles ONE shared `Arc<SkinnedSharedPipelines>`).
+        if self.inventory_thumbs.is_none() {
+            self.inventory_thumbs = Some(InventoryThumbLayer::new(device, format, self.cooked.clone()));
+            return;
+        }
+
+        // Slice B: Once off-thread `PreparedMayaAssets` arrives, upload onto GPU with shared pipelines (~3.8 ms).
+        if let Some(rx) = self.prewarm_maya_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.prewarm_maya_rx = None;
+                    if let Ok(prepared) = res
+                        && self.inventory_maya.as_ref().is_none_or(|m| !m.is_initialized())
+                    {
+                        let shared = self
+                            .inventory_thumbs
+                            .as_ref()
+                            .map(InventoryThumbLayer::shared_skinned_pipelines);
+                        let maya = self.inventory_maya.get_or_insert_with(|| {
+                            InventoryMayaStage::new(self.cooked.clone(), format)
+                                .with_config(self.maya_stage_config)
+                        });
+                        maya.install_prepared(device, queue, shared, prepared);
+                    }
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.prewarm_maya_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Slice C: Once off-thread `PrewarmedStartupContext` arrives, seed base gear meshes + `Startup.upk`.
+        if let Some(rx) = self.prewarm_startup_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.prewarm_startup_rx = None;
+                    if let Ok(ctx) = res
+                        && let Some(thumbs) = self.inventory_thumbs.as_mut()
+                    {
+                        thumbs.install_prewarmed_startup(ctx);
+                    }
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.prewarm_startup_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Slices D..K: Incrementally load & boot `StatusMenu.swf` at 2 ticks/frame until booted.
+        if let Some(ui) = self.ui.as_mut()
+            && ui.has_bl2_inventory()
+            && !ui.is_bl2_inventory_ready()
+            && !ui.is_inventory_boot_failed()
+        {
+            let _ = ui.prewarm_inventory_step(viewport_size, 2);
+            return;
+        }
+
+        // Slice K+: Once `StatusMenu.swf` is booted, warm `owRows` + `ItemCard` glyphs + Vulkan texture once
+        // (skipped if the player already opened Inventory early so stale startup state is never re-synced).
+        if !self.prewarm_ui_synced
+            && !self.recorded_first_open
+            && let (Some(ui), Some(view)) = (self.ui.as_mut(), self.prewarm_inventory_view.as_ref())
+            && ui.is_bl2_inventory_ready()
+        {
+            if ui.prewarm_inventory_sync_step(device, view) {
+                self.prewarm_ui_synced = true;
+            }
+            return;
+        }
+
+        // Slices L..L+3: Prime 1 equipped weapon thumbnail per idle frame directly from `self.weapons`.
+        let max_slots = self.prewarm_loadout_slots.len().min(MAX_LOADOUT_SLOTS);
+        while self.prewarm_primed_weapons < max_slots {
+            let idx = self.prewarm_primed_weapons;
+            self.prewarm_primed_weapons += 1;
+            if let (Some(thumbs), Some(weapons)) = (self.inventory_thumbs.as_mut(), self.weapons.as_ref())
+                && let Some(visual) = weapons.slot(idx)
+                && let Some(slot) = self.prewarm_loadout_slots.get(idx)
+                && thumbs
+                    .prime_from_visual_slot(device, queue, (idx + 1) as u64, slot, visual)
+                    .is_ok_and(|inserted| inserted)
+            {
+                return;
+            }
+        }
+
+        // Mark pre-warm complete only once both background receivers have drained and all slices finished.
+        let ui_ready = self.ui.as_ref().is_none_or(|u| {
+            !u.has_bl2_inventory() || u.is_inventory_prewarmed() || u.is_inventory_boot_failed()
+        });
+        let ui_sync_ready = self.prewarm_inventory_view.is_none()
+            || self.prewarm_ui_synced
+            || self.ui.as_ref().is_none_or(|u| !u.has_bl2_inventory() || u.is_inventory_boot_failed());
+        if self.prewarm_maya_rx.is_none()
+            && self.prewarm_startup_rx.is_none()
+            && ui_ready
+            && ui_sync_ready
+            && self.prewarm_primed_weapons >= max_slots
+        {
+            self.inventory_prewarm_done = true;
+            self.report.borrow_mut().inventory_prewarm_done_frame = Some(self.presented);
+        }
+    }
+
     fn shoot(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &PathBuf) -> Result<PathBuf, String> {
         let (view, size) = (self.view.ok_or("no view yet")?, self.size.ok_or("no frame yet")?);
         let vp = view_projection_fov(&view, size.0, size.1, NEAR, self.fov_deg)
@@ -4035,6 +4476,8 @@ impl PlayDrawer {
             inventory_thumbs,
             inventory_maya,
             weapon_builder,
+            thumb_weapon_builder,
+            gear_builder,
         ) = (
             &mut self.arms,
             &mut self.weapons,
@@ -4050,6 +4493,8 @@ impl PlayDrawer {
             &mut self.inventory_thumbs,
             &mut self.inventory_maya,
             &mut self.weapon_builder,
+            &mut self.thumb_weapon_builder,
+            &mut self.gear_builder,
         );
         let has_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_movies);
         let has_hud_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_hud_movies);
@@ -4061,8 +4506,19 @@ impl PlayDrawer {
         let mut bl2_inv_ready = false;
         let has_vfx = vfx_renderer.is_some()
             && (!vfx_state.is_empty() || ambient_vfx.is_some_and(|a| !a.is_empty()));
-        let backdrop = inventory_backdrop_for_view(inventory_ui);
+        let shot_transition_t = if inventory_ui.is_some() && self.inv_presentation.transition_t() <= 0.001 {
+            1.0
+        } else {
+            self.inv_presentation.transition_t()
+        };
+        let backdrop = if let Some(inv_view) = inventory_ui {
+            inventory_backdrop_for_view(Some(inv_view)).with_transition(shot_transition_t)
+        } else {
+            self.inv_presentation.backdrop(None)
+        };
         let hide_viewmodel = inventory_ui.is_some();
+        let shot_sway_yaw = self.inv_presentation.sway_yaw_deg();
+        let shot_sway_pitch = self.inv_presentation.sway_pitch_deg();
         let mut rgba = match self.format {
             Some(format)
                 if arms.is_some()
@@ -4107,13 +4563,20 @@ impl PlayDrawer {
                                 inventory_thumbs,
                                 weapons.as_ref(),
                                 weapon_builder.as_deref_mut(),
+                                gear_builder.as_deref_mut(),
                             );
                         } else if !inv_view.compare_active && inv_view.pending_swap_label.is_none() {
                             let maya = inventory_maya.get_or_insert_with(|| {
                                 InventoryMayaStage::new(cooked.clone(), format)
                                     .with_config(maya_stage_config)
                             });
-                            maya.encode_into(
+                            if !maya.is_initialized() {
+                                let shared = inventory_thumbs
+                                    .as_ref()
+                                    .map(InventoryThumbLayer::shared_skinned_pipelines);
+                                maya.ensure_loaded_with_pipelines(device, queue, shared);
+                            }
+                            maya.encode_into_with_lighting(
                                 device,
                                 queue,
                                 encoder,
@@ -4122,11 +4585,19 @@ impl PlayDrawer {
                                 size.1,
                                 maya_elapsed_secs,
                                 true,
+                                Some(&lighting),
                             );
                         }
                     }
-                    if let Some(ui_layer) = ui.as_mut()
-                        && let Some(ui_snap) = ui_layer.encode_with_bl2_ui(
+                    if let Some(ui_layer) = ui.as_mut() {
+                        if inventory_ui.is_some() {
+                            ui_layer.set_inventory_presentation(
+                                shot_sway_yaw,
+                                shot_sway_pitch,
+                                shot_transition_t,
+                            );
+                        }
+                        if let Some(ui_snap) = ui_layer.encode_with_bl2_ui(
                             device,
                             encoder,
                             target,
@@ -4135,24 +4606,34 @@ impl PlayDrawer {
                             hud,
                             bl2_state.as_ref(),
                             inventory_ui,
-                        )?
-                    {
-                        bl2_hud_ready = !ui_snap.movies.is_empty()
-                            && ui_snap.backend_wgpu
-                            && ui_layer.is_bl2_hud_ready();
-                        bl2_inv_ready = !ui_snap.movies.is_empty()
-                            && ui_snap.backend_wgpu
-                            && ui_layer.is_bl2_inventory_ready();
+                        )? {
+                            bl2_hud_ready = !ui_snap.movies.is_empty()
+                                && ui_snap.backend_wgpu
+                                && ui_layer.is_bl2_hud_ready();
+                            bl2_inv_ready = !ui_snap.movies.is_empty()
+                                && ui_snap.backend_wgpu
+                                && ui_layer.is_bl2_inventory_ready();
+                        }
+                        if inventory_ui.is_none() && shot_transition_t > 0.001 {
+                            ui_layer.encode_inventory_closing_fade(
+                                encoder,
+                                target,
+                                size.0,
+                                size.1,
+                                shot_transition_t,
+                            );
+                        }
                     }
                     if bl2_inv_ready
                         && let Some(inv_view) = inventory_ui
                         && !inv_view.inspect_open
                         && let Some(layout) = ui.as_ref().and_then(WindowedUiLayer::inventory_visual_layout)
                     {
+                        let active_tilt = ui.as_ref().and_then(WindowedUiLayer::active_inventory_tilt);
                         let thumbs = inventory_thumbs
                             .get_or_insert_with(|| InventoryThumbLayer::new(device, format, cooked.clone()));
                         prime_equipped_weapon_thumbs(device, queue, thumbs, inv_view, weapons.as_ref());
-                        thumbs.encode(
+                        thumbs.encode_with_tilt(
                             device,
                             queue,
                             encoder,
@@ -4161,7 +4642,12 @@ impl PlayDrawer {
                             size,
                             inv_view,
                             layout,
-                            weapon_builder.as_deref_mut(),
+                            active_tilt,
+                            DEFAULT_MAX_THUMBS_PER_FRAME,
+                            thumb_weapon_builder
+                                .as_deref_mut()
+                                .or_else(|| weapon_builder.as_deref_mut()),
+                            gear_builder.as_deref_mut(),
                         );
                     }
                     Ok(())
@@ -4224,8 +4710,9 @@ fn prime_equipped_weapon_thumbs(
     thumbs.prime_from_loadout_visuals(device, queue, view, &refs);
 }
 
-/// Renders the inspected 3D weapon large & centered over the dark Vault-ring Inspect backdrop before
-/// `WindowedUiLayer` overlays the plain blue `mainCard` and Inspect tooltip strip.
+/// Renders the inspected 3D weapon or 3D gear item (`Shield`, `GrenadeMod`, `ClassMod`, `Relic`) large &
+/// centered over the procedural BL2 Vault Arch SDF backdrop before `WindowedUiLayer` overlays the plain blue
+/// `mainCard` and Inspect tooltip strip.
 #[allow(clippy::too_many_arguments)]
 fn render_inspect_weapon_layer(
     device: &wgpu::Device,
@@ -4239,24 +4726,49 @@ fn render_inspect_weapon_layer(
     inventory_thumbs: &mut Option<InventoryThumbLayer>,
     weapons: Option<&LoadoutVisuals>,
     weapon_builder: Option<&mut crate::inventory_thumbs::ThumbWeaponAssembler<'_>>,
+    gear_builder: Option<&mut ThumbGearAssembler<'_>>,
 ) {
     let Some(card) = view.selected_card.as_ref() else {
         return;
     };
-    if !card.is_weapon {
-        return;
-    }
-    let Some(slot) = view.weapon_slot(card.id) else {
-        return;
-    };
-    let thumbs = inventory_thumbs
-        .get_or_insert_with(|| InventoryThumbLayer::new(device, format, cooked.clone()));
     let params = InspectViewParams::new(
         view.inspect_yaw_deg,
         view.inspect_pitch_deg,
         view.inspect_zoom * INSPECT_WEAPON_BASE_ZOOM,
     )
     .with_center_offset_ndc(INSPECT_WEAPON_CENTER_OFFSET_NDC);
+
+    if !card.is_weapon {
+        let (Some(gear_kind), Some(spec)) = (card.gear_slot, view.gear_visual(card.id)) else {
+            return;
+        };
+        if !spec.has_3d_asset() {
+            return;
+        }
+        let thumbs = inventory_thumbs
+            .get_or_insert_with(|| InventoryThumbLayer::new(device, format, cooked.clone()));
+        let _ = thumbs.render_inspect_gear_with_assembler(
+            device,
+            queue,
+            encoder,
+            target,
+            format,
+            size,
+            card.id,
+            gear_kind,
+            spec,
+            card.rarity_color,
+            params,
+            gear_builder,
+        );
+        return;
+    }
+
+    let Some(slot) = view.weapon_slot(card.id) else {
+        return;
+    };
+    let thumbs = inventory_thumbs
+        .get_or_insert_with(|| InventoryThumbLayer::new(device, format, cooked.clone()));
 
     // Zero-decode fast path: if the inspected weapon is currently in Maya's equipped 4-slot loadout,
     // reuse its already-assembled `WeaponVisualSlot` directly!
@@ -4479,6 +4991,29 @@ impl Drawer for PlayDrawer {
         report.draw.dynamic_lights = renderer.dynamic_light_count();
         self.renderer = Some(renderer);
         self.overlay = Some(crate::overlay::Overlay::new(device, format));
+        if self.inventory_prewarm_enabled
+            && self.prewarm_maya_rx.is_none()
+            && self.prewarm_startup_rx.is_none()
+            && let Some(cooked_dir) = self.cooked.clone()
+        {
+            let maya_cfg = self.maya_stage_config;
+            let (maya_tx, maya_rx) = mpsc::channel();
+            let (startup_tx, startup_rx) = mpsc::channel();
+            match std::thread::Builder::new()
+                .name("ow-inv-prewarm".to_string())
+                .spawn(move || {
+                    let _ = maya_tx.send(PreparedMayaAssets::load_cpu(&cooked_dir, &maya_cfg));
+                    let _ = startup_tx.send(PrewarmedStartupContext::open_startup(&cooked_dir));
+                }) {
+                Ok(_) => {
+                    self.prewarm_maya_rx = Some(maya_rx);
+                    self.prewarm_startup_rx = Some(startup_rx);
+                }
+                Err(err) => {
+                    eprintln!("play: failed to spawn ow-inv-prewarm thread ({err}); using lazy inventory load");
+                }
+            }
+        }
         Ok(())
     }
 
@@ -4610,6 +5145,7 @@ impl Drawer for PlayDrawer {
             self.last_loadout_revision = snapshot.loadout_revision;
             if let Some(slots) = &snapshot.loadout_slots_sync {
                 self.pending_loadout_sync = Some(slots.clone());
+                self.prewarm_loadout_slots = slots.clone();
             }
         }
         self.vendor_ui = snapshot.vendor_ui.clone();
@@ -4661,8 +5197,42 @@ impl Drawer for PlayDrawer {
         let lighting = self.lighting;
         let feel_offset = self.feel_offset;
         let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
-        let backdrop = inventory_backdrop_for_view(self.inventory_ui.as_deref());
+
+        // Advance smooth 200 ms open / 140 ms close holographic tween + mouse-parallax sway.
+        self.inv_presentation.step(
+            dt.as_secs_f32(),
+            self.inventory_ui.as_deref(),
+            self.inventory_pointer.last_pos_stage(),
+        );
+        let is_first_open_frame = self.inventory_ui.is_some() && !self.recorded_first_open;
+        if is_first_open_frame {
+            self.measuring_first_open = true;
+            self.first_open_encode_start = Some(Instant::now());
+        } else {
+            self.measuring_first_open = false;
+        }
+
+        // If the player opened Inventory before idle pre-warm finished, claim any ready off-thread results now.
+        if self.inventory_ui.is_some()
+            && let Some(format) = self.format
+        {
+            self.poll_ready_prewarm_receivers(device, queue, format);
+        }
+
+        // Zero-stall background pre-warm: run AT MOST ONE lightweight slice per closed idle frame once settled.
+        if self.inventory_ui.is_none()
+            && self.presented >= INVENTORY_PREWARM_START_FRAME
+            && self.inventory_prewarm_enabled
+            && !self.inventory_prewarm_done
+            && !self.inv_presentation.is_closing_fade(false)
+            && let Some(format) = self.format
+        {
+            self.step_inventory_prewarm_slice(device, queue, format, size);
+        }
+
+        let backdrop = self.inv_presentation.backdrop(self.inventory_ui.as_deref());
         let hide_viewmodel = self.inventory_ui.is_some();
+        let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         draw_world(
             device,
             queue,
@@ -4699,13 +5269,30 @@ impl Drawer for PlayDrawer {
                     &mut self.inventory_thumbs,
                     self.weapons.as_ref(),
                     self.weapon_builder.as_deref_mut(),
+                    self.gear_builder.as_deref_mut(),
                 );
             } else if !inv_view.compare_active && inv_view.pending_swap_label.is_none() {
+                // Share ONE compiled `SkinnedSharedPipelines` with `InventoryThumbLayer` whenever available
+                // (or create `InventoryThumbLayer` right before lazy Maya load when native StatusMenu is active)
+                // so the skinned WGSL shader is never compiled twice on cold open.
+                let shared_pipelines = if let Some(thumbs) = self.inventory_thumbs.as_ref() {
+                    Some(thumbs.shared_skinned_pipelines())
+                } else if self.ui.as_ref().is_some_and(WindowedUiLayer::has_bl2_inventory) {
+                    let thumbs = self.inventory_thumbs.get_or_insert_with(|| {
+                        InventoryThumbLayer::new(device, format, self.cooked.clone())
+                    });
+                    Some(thumbs.shared_skinned_pipelines())
+                } else {
+                    None
+                };
                 let maya = self.inventory_maya.get_or_insert_with(|| {
                     InventoryMayaStage::new(self.cooked.clone(), format)
                         .with_config(self.maya_stage_config)
                 });
-                maya.encode_into(
+                if !maya.is_initialized() {
+                    maya.ensure_loaded_with_pipelines(device, queue, shared_pipelines);
+                }
+                maya.encode_into_with_lighting(
                     device,
                     queue,
                     encoder,
@@ -4714,6 +5301,7 @@ impl Drawer for PlayDrawer {
                     size.1,
                     self.vfx_sim_time.as_secs_f32(),
                     true,
+                    Some(&lighting),
                 );
             }
         }
@@ -4721,6 +5309,13 @@ impl Drawer for PlayDrawer {
         let mut bl2_hud_ready = false;
         let mut bl2_inv_ready = false;
         if let Some(ui) = &mut self.ui {
+            if self.inventory_ui.is_some() || self.inv_presentation.is_closing_fade(false) {
+                ui.set_inventory_presentation(
+                    self.inv_presentation.sway_yaw_deg(),
+                    self.inv_presentation.sway_pitch_deg(),
+                    self.inv_presentation.transition_t(),
+                );
+            }
             let bl2_state = ui
                 .has_bl2_hud()
                 .then(|| Bl2HudState::from_play_snapshots(self.hud.as_ref(), self.loadout_hud.as_ref()));
@@ -4740,6 +5335,15 @@ impl Drawer for PlayDrawer {
                 bl2_inv_ready = ui_rendered && ui.is_bl2_inventory_ready();
                 self.report.borrow_mut().ui = Some(ui_snap);
             }
+            if self.inv_presentation.is_closing_fade(self.inventory_ui.is_some()) {
+                ui.encode_inventory_closing_fade(
+                    encoder,
+                    target,
+                    size.0,
+                    size.1,
+                    self.inv_presentation.transition_t(),
+                );
+            }
         }
         if let Some(inv_view) = self.inventory_ui.as_deref() {
             if bl2_inv_ready
@@ -4747,11 +5351,17 @@ impl Drawer for PlayDrawer {
                 && let Some(format) = self.format
                 && let Some(layout) = self.ui.as_ref().and_then(WindowedUiLayer::inventory_visual_layout)
             {
+                let active_tilt = self.ui.as_ref().and_then(WindowedUiLayer::active_inventory_tilt);
                 let thumbs = self
                     .inventory_thumbs
                     .get_or_insert_with(|| InventoryThumbLayer::new(device, format, self.cooked.clone()));
                 prime_equipped_weapon_thumbs(device, queue, thumbs, inv_view, self.weapons.as_ref());
-                thumbs.encode(
+                let thumb_budget = if is_first_open_frame {
+                    0
+                } else {
+                    DEFAULT_MAX_THUMBS_PER_FRAME
+                };
+                thumbs.encode_with_tilt(
                     device,
                     queue,
                     encoder,
@@ -4760,7 +5370,12 @@ impl Drawer for PlayDrawer {
                     size,
                     inv_view,
                     layout,
-                    self.weapon_builder.as_deref_mut(),
+                    active_tilt,
+                    thumb_budget,
+                    self.thumb_weapon_builder
+                        .as_deref_mut()
+                        .or_else(|| self.weapon_builder.as_deref_mut()),
+                    self.gear_builder.as_deref_mut(),
                 );
             }
             self.last_inventory_open = true;
@@ -4812,8 +5427,22 @@ impl Drawer for PlayDrawer {
         self.presented += 1;
         {
             let mut report = self.report.borrow_mut();
-            if let Some(last) = self.last_present {
-                report.draw.intervals.push(now.duration_since(last));
+            let interval = self.last_present.map(|last| now.duration_since(last));
+            if let Some(iv) = interval {
+                report.draw.intervals.push(iv);
+            }
+            if self.measuring_first_open && !self.recorded_first_open {
+                let open_dur = interval.unwrap_or_else(|| {
+                    self.first_open_encode_start
+                        .map_or(Duration::ZERO, |s| now.saturating_duration_since(s))
+                });
+                report.first_inventory_open_ms = Some(open_dur.as_secs_f64() * 1000.0);
+                self.recorded_first_open = true;
+                self.measuring_first_open = false;
+            } else if self.inventory_ui.is_some()
+                && let Some(iv) = interval
+            {
+                report.inventory_open_intervals.push(iv);
             }
             report.draw.size = self.size;
         }
