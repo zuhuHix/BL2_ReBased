@@ -83,8 +83,9 @@ use crate::inventory_thumbs::{
 use crate::lighting::{DynamicLight, PostProcessSettings};
 use crate::postprocess::InventoryBackdropParams;
 use crate::loadout::{
-    LoadoutSlot, MAX_LOADOUT_SLOTS, PhaselockCastResult, PhaselockPlayState, PhaselockTargetCandidate,
-    PlayLoadout, WeaponFamily, WeaponFeel, WeaponRegistryScope,
+    LoadoutSlot, MAX_LOADOUT_SLOTS, PHASELOCK_COOLDOWN_SECONDS, PHASELOCK_DURATION_SECONDS,
+    PhaselockCastResult, PhaselockPlayState, PhaselockTargetCandidate, PlayLoadout, WeaponFamily,
+    WeaponFeel, WeaponRegistryScope,
 };
 use crate::loot::{
     DEFAULT_STARTING_MONEY, LootAimTarget, LootPickupKind, LootTransformUpdate, LootWorldState,
@@ -113,6 +114,7 @@ use crate::sim::{
     PlayInput, ShotVfxEvent, ShotView, SimError, Simulation, Snapshot, StatusMenuAction, UiSnapshot,
     ViewPose, WorldAudioCue,
 };
+use crate::skill_effects::LiveMayaSkillModifiers;
 use crate::terrain_draw::TerrainRenderer;
 use crate::vendors::{VendorOverlayView, VendorTransactionContext, VendorsState, family_index};
 use crate::vfx::{PhaselockOrb, VfxRenderer, VfxState};
@@ -1051,6 +1053,13 @@ impl HostTargetRegistry {
         self.targets.iter().find(|t| t.obj == target).map(|t| t.hp)
     }
 
+    fn find_by_name(&self, name: &str) -> Option<ObjRef> {
+        self.targets
+            .iter()
+            .find(|t| t.alive && t.name == name)
+            .map(|t| t.obj)
+    }
+
     fn apply_damage(&mut self, target: ObjRef, damage: f64) -> Option<(String, f64, f64, bool)> {
         if !(damage.is_finite() && damage >= 0.0) {
             return None;
@@ -1111,6 +1120,7 @@ pub struct ActionBridge {
     pending: Arc<Mutex<PlayActions>>,
     pending_inv_mouse: Arc<Mutex<Vec<InventoryMouseCommand>>>,
     pending_status_actions: Arc<Mutex<Vec<StatusMenuAction>>>,
+    pending_skill_modifiers: Arc<Mutex<Option<LiveMayaSkillModifiers>>>,
     modal_open: Arc<AtomicBool>,
     ads_held: Arc<AtomicBool>,
     projectile_visuals: Arc<Mutex<ProjectileVisualFrame>>,
@@ -1299,6 +1309,19 @@ impl ActionBridge {
             Ok(mut queue) => std::mem::take(&mut *queue),
             Err(_) => Vec::new(),
         }
+    }
+
+    /// Publishes updated [`LiveMayaSkillModifiers`] from [`PlayDrawer`] whenever
+    /// `MayaSkillTreeState::revision()` changes (O(1) event-driven, 0 idle work; lane SM2).
+    pub fn push_skill_modifiers(&self, mods: LiveMayaSkillModifiers) {
+        if let Ok(mut slot) = self.pending_skill_modifiers.lock() {
+            *slot = Some(mods);
+        }
+    }
+
+    /// Drains the latest published [`LiveMayaSkillModifiers`] for [`PlayWorld::step`], if updated.
+    pub fn take_skill_modifiers(&self) -> Option<LiveMayaSkillModifiers> {
+        self.pending_skill_modifiers.lock().ok()?.take()
     }
 }
 
@@ -1965,6 +1988,21 @@ pub struct PlayWorld {
     host_max_health: f32,
     /// Cumulative host-side healing bonus applied on top of VM pawn health (clamped to `max_health`, lane I2).
     host_heal_bonus: f32,
+    /// Host-tracked player shield pool & recharge parameters driven by equipped Shield + live Maya skills
+    /// (lane SM2-SKILLS-LIVE-AND-POLISH; **UNVERIFIED** host gameplay stand-in).
+    host_shield: f32,
+    host_base_max_shield: f32,
+    host_max_shield: f32,
+    host_base_shield_delay: f32,
+    host_shield_recharge_delay: f32,
+    host_base_shield_rate: f32,
+    host_shield_recharge_rate: f32,
+    host_shield_delay_timer: f32,
+    last_equipped_shield_id: Option<u64>,
+    /// Live data-driven Maya skill modifiers bridged from `WindowedUiLayer::skill_tree()` (lane SM2; **UNVERIFIED**).
+    live_skill_mods: LiveMayaSkillModifiers,
+    /// Tracks `phaselock_play.is_active()` edge transitions so Wreck activates/deactivates dynamically.
+    last_phaselock_active_for_skills: bool,
     /// Per-family reserve ammo pools `[Pistol, SMG, AR, Shotgun, Sniper, Launcher]` and max caps (lane I2).
     ammo_reserves: [i32; 6],
     ammo_caps: [i32; 6],
@@ -2082,6 +2120,17 @@ impl PlayWorld {
             host_health: crate::hud_movie::PLAY_FALLBACK_HEALTH,
             host_max_health: crate::hud_movie::PLAY_FALLBACK_HEALTH,
             host_heal_bonus: 0.0,
+            host_shield: crate::hud_movie::PLAY_FALLBACK_SHIELD,
+            host_base_max_shield: crate::hud_movie::PLAY_FALLBACK_SHIELD,
+            host_max_shield: crate::hud_movie::PLAY_FALLBACK_SHIELD,
+            host_base_shield_delay: 2.8,
+            host_shield_recharge_delay: 2.8,
+            host_base_shield_rate: 35.0,
+            host_shield_recharge_rate: 35.0,
+            host_shield_delay_timer: 0.0,
+            last_equipped_shield_id: None,
+            live_skill_mods: LiveMayaSkillModifiers::default(),
+            last_phaselock_active_for_skills: false,
             ammo_reserves: [156, 270, 210, 60, 54, 9],
             ammo_caps: [210, 360, 280, 80, 72, 12],
             loadout_revision: 0,
@@ -2186,6 +2235,7 @@ impl PlayWorld {
 
     pub fn with_inventory(mut self, inventory: InventoryState) -> PlayWorld {
         self.inventory = inventory;
+        self.sync_equipped_shield_base_stats(true);
         self
     }
 
@@ -2231,6 +2281,338 @@ impl PlayWorld {
     /// Current host-tracked player health.
     pub fn host_health(&self) -> f32 {
         self.host_health
+    }
+
+    /// Overrides host-tracked player shield pool & recharge parameters (useful for Ward / Fleet tests; **UNVERIFIED**).
+    pub fn with_host_shield(
+        mut self,
+        shield: f32,
+        max_shield: f32,
+        recharge_delay: f32,
+        recharge_rate: f32,
+    ) -> PlayWorld {
+        if max_shield.is_finite() && max_shield > 0.0 {
+            self.host_base_max_shield = max_shield;
+            let eff_max = (max_shield * self.live_skill_mods.shield_capacity_multiplier()).max(1.0);
+            self.host_max_shield = eff_max;
+            self.host_shield = if shield.is_finite() {
+                shield.clamp(0.0, eff_max)
+            } else {
+                eff_max
+            };
+        }
+        if recharge_delay.is_finite() && recharge_delay > 0.0 {
+            self.host_base_shield_delay = recharge_delay;
+            self.host_shield_recharge_delay =
+                (recharge_delay * self.live_skill_mods.shield_recharge_delay_multiplier()).max(0.1);
+        }
+        if recharge_rate.is_finite() && recharge_rate > 0.0 {
+            self.host_base_shield_rate = recharge_rate;
+            self.host_shield_recharge_rate =
+                (recharge_rate * self.live_skill_mods.shield_recharge_rate_multiplier()).max(1.0);
+        }
+        self
+    }
+
+    /// Current host-tracked player shield charge.
+    pub fn host_shield(&self) -> f32 {
+        self.host_shield
+    }
+
+    /// Current host-tracked player maximum shield capacity (after live skill multipliers).
+    pub fn host_max_shield(&self) -> f32 {
+        self.host_max_shield
+    }
+
+    /// Current host-tracked player shield recharge delay in seconds (after live skill multipliers).
+    pub fn host_shield_recharge_delay(&self) -> f32 {
+        self.host_shield_recharge_delay
+    }
+
+    /// Current host-tracked player shield recharge rate per second (after live skill multipliers).
+    pub fn host_shield_recharge_rate(&self) -> f32 {
+        self.host_shield_recharge_rate
+    }
+
+    /// Applies host-side shield damage and resets the shield recharge delay timer (**UNVERIFIED** host stand-in).
+    pub fn damage_host_shield(&mut self, amount: f32) {
+        if amount.is_finite() && amount > 0.0 {
+            self.host_shield = (self.host_shield - amount).max(0.0);
+            self.host_shield_delay_timer = self.host_shield_recharge_delay;
+        }
+    }
+
+    /// Currently active [`LiveMayaSkillModifiers`] applied to this play simulation.
+    pub fn live_skill_modifiers(&self) -> LiveMayaSkillModifiers {
+        self.live_skill_mods
+    }
+
+    /// Read-only view of Maya's host Phaselock play controller.
+    pub fn phaselock_play(&self) -> &PhaselockPlayState {
+        &self.phaselock_play
+    }
+
+    /// Read-only view of Maya's active held [`Gun`].
+    pub fn active_gun(&self) -> &Gun {
+        &self.gun
+    }
+
+    /// Applies updated [`LiveMayaSkillModifiers`] onto Phaselock duration/cooldown, active weapon modifiers
+    /// (including Phaselock-active Wreck gating), and host shield capacity/delay/rate while preserving shield ratio
+    /// cleanly across invest/respec transitions (lane SM2-SKILLS-LIVE-AND-POLISH; **UNVERIFIED**).
+    pub fn apply_skill_modifiers(&mut self, mods: LiveMayaSkillModifiers) {
+        let prev_max = self.host_max_shield.max(1.0);
+        let ratio = if self.host_shield.is_finite() {
+            (self.host_shield / prev_max).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.live_skill_mods = mods;
+        self.sync_equipped_shield_base_stats(false);
+        let next_max = (self.host_base_max_shield * mods.shield_capacity_multiplier()).max(1.0);
+        self.host_max_shield = next_max;
+        self.host_shield = (next_max * ratio).clamp(0.0, next_max);
+        self.host_shield_recharge_delay =
+            (self.host_base_shield_delay * mods.shield_recharge_delay_multiplier()).max(0.1);
+        self.host_shield_recharge_rate =
+            (self.host_base_shield_rate * mods.shield_recharge_rate_multiplier()).max(1.0);
+        if self.host_shield_delay_timer > self.host_shield_recharge_delay {
+            self.host_shield_delay_timer = self.host_shield_recharge_delay;
+        }
+
+        let pl_duration = mods.phaselock_duration(PHASELOCK_DURATION_SECONDS);
+        let pl_cooldown = mods.phaselock_cooldown(PHASELOCK_COOLDOWN_SECONDS);
+        self.phaselock_play.apply_skill_tuning(pl_duration, pl_cooldown);
+        self.sync_active_weapon_skill_modifiers();
+        self.sync_fleet_move_speed();
+    }
+
+    /// Reads equipped Shield card stats into `host_base_*` whenever the equipped shield item changes.
+    fn sync_equipped_shield_base_stats(&mut self, preserve_ratio_now: bool) {
+        let shield_item = self.inventory.equipped_gear[GearSlotKind::Shield.index()].as_ref();
+        let next_id = shield_item.map(|g| g.id);
+        if next_id == self.last_equipped_shield_id {
+            return;
+        }
+        self.last_equipped_shield_id = next_id;
+        let Some(item) = shield_item else {
+            return;
+        };
+        let prev_max = self.host_max_shield.max(1.0);
+        let ratio = if self.host_shield.is_finite() {
+            (self.host_shield / prev_max).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        for stat in &item.stats {
+            if !stat.value.is_finite() || stat.value <= 0.0 {
+                continue;
+            }
+            let key = stat.key.to_ascii_lowercase();
+            if key == "capacity" {
+                self.host_base_max_shield = stat.value;
+            } else if key == "rechargedelay" {
+                self.host_base_shield_delay = stat.value;
+            } else if key == "rechargerate" {
+                self.host_base_shield_rate = stat.value;
+            }
+        }
+        if preserve_ratio_now {
+            let next_max =
+                (self.host_base_max_shield * self.live_skill_mods.shield_capacity_multiplier()).max(1.0);
+            self.host_max_shield = next_max;
+            self.host_shield = (next_max * ratio).clamp(0.0, next_max);
+            self.host_shield_recharge_delay = (self.host_base_shield_delay
+                * self.live_skill_mods.shield_recharge_delay_multiplier())
+            .max(0.1);
+            self.host_shield_recharge_rate = (self.host_base_shield_rate
+                * self.live_skill_mods.shield_recharge_rate_multiplier())
+            .max(1.0);
+        }
+    }
+
+    /// Synchronizes current [`WeaponSkillModifiers`] (including dynamic Phaselock-active Wreck bonus) onto
+    /// `self.gun`, every slot in `self.loadout`, and any queued `pending_gun_swap`.
+    fn sync_active_weapon_skill_modifiers(&mut self) {
+        let pl_active = self.phaselock_play.is_active();
+        let wmods = self.live_skill_mods.to_weapon_modifiers(pl_active);
+        self.last_phaselock_active_for_skills = pl_active;
+        self.gun.set_skill_modifiers(wmods);
+        if let Some(loadout) = self.loadout.as_mut() {
+            for slot in &mut loadout.slots {
+                slot.gun.set_skill_modifiers(wmods);
+            }
+        }
+        if let Some(swap) = self.pending_gun_swap.as_mut() {
+            swap.set_skill_modifiers(wmods);
+        }
+        if let (Some(hud), Some(ammo)) = (self.last_hud.as_mut(), self.gun.ammo()) {
+            hud.ammo_clip_size = Some(ammo.clip_size);
+            if hud.ammo_in_clip.is_some_and(|c| c > ammo.clip_size) {
+                hud.ammo_in_clip = Some(ammo.in_clip);
+            }
+        }
+    }
+
+    fn heal_host_player(&mut self, amount: f32) {
+        if !(amount.is_finite() && amount > 0.0) {
+            return;
+        }
+        let before = self.host_health;
+        self.host_health = (self.host_health + amount).min(self.host_max_health);
+        let gained = (self.host_health - before).max(0.0);
+        if gained > 0.0 {
+            self.host_heal_bonus = (self.host_heal_bonus + gained).min(self.host_max_health);
+            if let Some(hud) = self.last_hud.as_mut() {
+                hud.health = Some(self.host_health);
+                hud.max_health = Some(self.host_max_health);
+            }
+        }
+    }
+
+    fn is_locked_phaselock_target(&self, target_name: &str) -> bool {
+        self.phaselock_play.is_active()
+            && self
+                .locked_phaselock_enemy
+                .as_ref()
+                .is_some_and(|(path, _)| path == target_name)
+    }
+
+    /// Triggers Maya's Sweet Release burst heal when a Phaselocked enemy is killed (**UNVERIFIED** host stand-in).
+    fn maybe_trigger_sweet_release_heal(&mut self, killed_target_name: &str) {
+        let pct = self.live_skill_mods.phaselock_kill_heal_pct;
+        if pct.is_finite() && pct > 0.0 && self.is_locked_phaselock_target(killed_target_name) {
+            let heal = self.host_max_health * pct;
+            self.heal_host_player(heal);
+        }
+    }
+
+    /// Applies Fleet movement speed bonus while Maya's shield is depleted (restores `standing_params.ground_speed`
+    /// cleanly when shield recharges or on respec; **UNVERIFIED** host stand-in).
+    fn sync_fleet_move_speed(&mut self) {
+        if self.down_constraints_active {
+            return;
+        }
+        let bonus = self.live_skill_mods.move_speed_bonus;
+        let mult = if bonus.is_finite() && bonus > 0.0 && self.host_shield <= 0.0 {
+            f64::from((1.0 + bonus).clamp(0.5, 3.0))
+        } else {
+            1.0
+        };
+        let target_speed = self.standing_params.ground_speed * mult;
+        if target_speed.is_finite() && target_speed > 0.0 {
+            self.mover.params.ground_speed = target_speed;
+        }
+    }
+
+    /// Steps host shield recharge delay/recovery, Elated/passive health regeneration, and Fleet move speed.
+    fn step_host_shield_and_skill_regen(&mut self, dt: f32) {
+        if !(dt.is_finite() && dt > 0.0) {
+            return;
+        }
+        if self.host_shield < self.host_max_shield {
+            if self.host_shield_delay_timer > 0.0 {
+                self.host_shield_delay_timer = (self.host_shield_delay_timer - dt).max(0.0);
+            } else {
+                self.host_shield = (self.host_shield + self.host_shield_recharge_rate * dt).min(self.host_max_shield);
+            }
+        }
+        let shield_skill_active = self.live_skill_mods.shield_capacity_bonus.abs() > 1e-6
+            || self.live_skill_mods.shield_recharge_delay_bonus.abs() > 1e-6
+            || self.live_skill_mods.shield_recharge_rate_bonus.abs() > 1e-6
+            || self.host_shield < self.host_max_shield;
+        if shield_skill_active
+            && let Some(hud) = self.last_hud.as_mut()
+        {
+            hud.shield = Some(self.host_shield);
+            hud.max_shield = Some(self.host_max_shield);
+        }
+
+        let regen_pct = self.live_skill_mods.passive_health_regen_pct
+            + if self.phaselock_play.is_active() {
+                self.live_skill_mods.phaselock_health_regen_pct
+            } else {
+                0.0
+            };
+        if regen_pct.is_finite() && regen_pct > 0.0 && self.host_health < self.host_max_health {
+            self.heal_host_player(self.host_max_health * regen_pct * dt);
+        }
+        self.sync_fleet_move_speed();
+    }
+
+    /// Triggers bounded Helios (`Fire`) and Ruin (`Slag` / `Shock` / `Corrosive`) elemental lock bursts when
+    /// `trigger_host_phaselock` locks an enemy (**UNVERIFIED** host gameplay stand-in).
+    fn trigger_phaselock_elemental_burst(&mut self, step: u64, target_path: &str, orb_position: [f32; 3]) {
+        let helios_rank = self.live_skill_mods.helios_rank;
+        let ruin_rank = self.live_skill_mods.ruin_rank;
+        if helios_rank == 0 && ruin_rank == 0 {
+            return;
+        }
+        let Some(target) = self.target_registry.find_by_name(target_path) else {
+            return;
+        };
+        let point = [
+            f64::from(orb_position[0]),
+            f64::from(orb_position[1]),
+            f64::from(orb_position[2]),
+        ];
+        let mut discarded_impacts = Vec::new();
+        if helios_rank > 0 {
+            let rank = f64::from(helios_rank);
+            let burst = DirectHitEvent {
+                projectile_id: 0,
+                kind: ProjectileKind::LightBullet,
+                target: Some(target),
+                point,
+                normal: [0.0, 0.0, 1.0],
+                direction: [1.0, 0.0, 0.0],
+                damage: 25.0 * rank,
+                is_crit: false,
+                bone_name: None,
+                element: DamageElement::Fire,
+                status: Some(StatusEffectSpec {
+                    element: DamageElement::Fire,
+                    dps: 12.0 * rank,
+                    duration_s: default_status_duration_s(DamageElement::Fire),
+                    base_chance: 1.0,
+                }),
+                owner_pawn: None,
+            };
+            self.apply_direct_hit(step, &burst, None, &mut discarded_impacts);
+        }
+        if ruin_rank > 0 {
+            let rank = f64::from(ruin_rank);
+            // Apply Slag, Shock, and Corrosive status effects plus a bounded Slag lock burst (UNVERIFIED stand-in).
+            for (elem, dps) in [
+                (DamageElement::Slag, 0.0),
+                (DamageElement::Shock, 10.0 * rank),
+                (DamageElement::Corrosive, 10.0 * rank),
+            ] {
+                let spec = StatusEffectSpec {
+                    element: elem,
+                    dps,
+                    duration_s: default_status_duration_s(elem),
+                    base_chance: 1.0,
+                };
+                self.status_tracker
+                    .roll_and_apply(target, spec, 1.0, 1.0, None, &mut self.loadout_rng);
+            }
+            let burst = DirectHitEvent {
+                projectile_id: 0,
+                kind: ProjectileKind::LightBullet,
+                target: Some(target),
+                point,
+                normal: [0.0, 0.0, 1.0],
+                direction: [1.0, 0.0, 0.0],
+                damage: 20.0 * rank,
+                is_crit: false,
+                bone_name: None,
+                element: DamageElement::Slag,
+                status: None,
+                owner_pawn: None,
+            };
+            self.apply_direct_hit(step, &burst, None, &mut discarded_impacts);
+        }
     }
 
     /// Current per-family reserve ammo pool for `family`.
@@ -2384,6 +2766,7 @@ impl PlayWorld {
             self.pending_gun_swap = Some(slot.gun.clone());
         }
         self.loadout = Some(loadout);
+        self.sync_active_weapon_skill_modifiers();
         self
     }
 
@@ -2456,6 +2839,7 @@ impl PlayWorld {
             }
             self.gun = updated_gun.clone();
             self.pending_gun_swap = Some(updated_gun);
+            self.sync_active_weapon_skill_modifiers();
             self.projectile_pattern_index = 0;
             *frame_arms_action = Some(ArmsAction::Equip);
         }
@@ -2633,7 +3017,7 @@ impl PlayWorld {
         Some(orb)
     }
 
-    fn trigger_host_phaselock(&mut self) -> PhaselockCastResult {
+    fn trigger_host_phaselock(&mut self, step: u64) -> PhaselockCastResult {
         let eye = self.mover.eye();
         let axes = rotator_axes(self.mover.view);
         const RAY_SHAPE: Shape = Shape::Cylinder { radius: 0.0, half_height: 0.0 };
@@ -2673,15 +3057,21 @@ impl PlayWorld {
         let result = self
             .phaselock_play
             .try_cast_with_view(eye_f, axes, vfov, None, &candidates);
+        let mut locked_path: Option<(String, [f32; 3])> = None;
         if let PhaselockCastResult::LockedEnemy { target_index, orb_position } = result
             && let Some(&snap_idx) = candidate_snap_indices.get(target_index)
             && let Some(snaps) = self.last_pawn_snapshots.as_mut()
             && let Some(snap) = snaps.get_mut(snap_idx)
         {
             self.locked_phaselock_enemy = Some((snap.actor.path.clone(), snap.actor.location[2]));
+            locked_path = Some((snap.actor.path.clone(), orb_position));
             if self.gameplay.is_none() {
                 snap.actor.location[2] = orb_position[2];
             }
+        }
+        if let Some((path, orb_position)) = locked_path {
+            self.sync_active_weapon_skill_modifiers();
+            self.trigger_phaselock_elemental_burst(step, &path, orb_position);
         }
         result
     }
@@ -2865,10 +3255,12 @@ impl PlayWorld {
             if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
                 self.gun = slot.gun.clone();
                 self.pending_gun_swap = Some(slot.gun.clone());
+                self.sync_active_weapon_skill_modifiers();
                 self.projectile_pattern_index = 0;
             }
             *frame_arms_action = Some(ArmsAction::Equip);
         }
+        self.sync_equipped_shield_base_stats(true);
         if self.echo
             && let Some(toast) = outcome.toast
         {
@@ -3029,8 +3421,16 @@ impl PlayWorld {
         let surface = self.target_registry.target_surface(target);
         let slag_mult = self.status_tracker.slag_damage_multiplier(target, hit.element);
         let surf_mult = element_surface_multiplier(hit.element, surface);
-        let crit_mult = if hit.is_crit { 2.0 } else { 1.0 }; // host stand-in crit multiplier (UNVERIFIED)
+        let crit_skill_mult = f64::from(self.gun.skill_modifiers().crit_damage_mult);
+        let crit_mult = if hit.is_crit { 2.0 * crit_skill_mult } else { 1.0 }; // host stand-in crit multiplier (UNVERIFIED)
         let final_dmg = hit.damage * slag_mult * surf_mult * crit_mult;
+        let elem_chance_mult = f64::from(self.gun.skill_modifiers().elemental_chance_mult);
+        let scaled_status = hit.status.map(|mut spec| {
+            if (elem_chance_mult - 1.0).abs() > 1e-6 {
+                spec.base_chance = (spec.base_chance * elem_chance_mult).clamp(0.0, 1.0);
+            }
+            spec
+        });
         let vm_backed = self.gameplay.is_some() && self.target_registry.is_from_snapshot(target);
         if vm_backed {
             if !(final_dmg.is_finite() && final_dmg > 0.0) {
@@ -3045,7 +3445,10 @@ impl PlayWorld {
                 });
                 let hp_after = (hp_before - final_dmg).max(0.0);
                 let predicted_killed = hp_before > 0.0 && hp_after <= 0.0;
-                if let Some(spec) = hit.status {
+                if predicted_killed {
+                    self.maybe_trigger_sweet_release_heal(&name);
+                }
+                if let Some(spec) = scaled_status {
                     self.status_tracker
                         .roll_and_apply(target, spec, 1.0, 1.0, source_weapon_id, &mut self.loadout_rng);
                 }
@@ -3084,7 +3487,8 @@ impl PlayWorld {
             if killed {
                 self.status_tracker.clear_target(target);
                 self.mark_snapshot_dead_if_needed(&name);
-            } else if let Some(spec) = hit.status {
+                self.maybe_trigger_sweet_release_heal(&name);
+            } else if let Some(spec) = scaled_status {
                 self.status_tracker
                     .roll_and_apply(target, spec, 1.0, 1.0, source_weapon_id, &mut self.loadout_rng);
             }
@@ -3117,6 +3521,13 @@ impl PlayWorld {
         let slag_mult = self.status_tracker.slag_damage_multiplier(hit.target, hit.element);
         let surf_mult = element_surface_multiplier(hit.element, surface);
         let final_dmg = hit.damage * slag_mult * surf_mult;
+        let elem_chance_mult = f64::from(self.gun.skill_modifiers().elemental_chance_mult);
+        let scaled_status = hit.status.map(|mut spec| {
+            if (elem_chance_mult - 1.0).abs() > 1e-6 {
+                spec.base_chance = (spec.base_chance * elem_chance_mult).clamp(0.0, 1.0);
+            }
+            spec
+        });
         let vm_backed = self.gameplay.is_some() && self.target_registry.is_from_snapshot(hit.target);
         if vm_backed {
             if !(final_dmg.is_finite() && final_dmg > 0.0) {
@@ -3131,7 +3542,10 @@ impl PlayWorld {
                 });
                 let hp_after = (hp_before - final_dmg).max(0.0);
                 let predicted_killed = hp_before > 0.0 && hp_after <= 0.0;
-                if let Some(spec) = hit.status {
+                if predicted_killed {
+                    self.maybe_trigger_sweet_release_heal(&name);
+                }
+                if let Some(spec) = scaled_status {
                     self.status_tracker.roll_and_apply(
                         hit.target,
                         spec,
@@ -3175,7 +3589,8 @@ impl PlayWorld {
             if killed {
                 self.status_tracker.clear_target(hit.target);
                 self.mark_snapshot_dead_if_needed(&name);
-            } else if let Some(spec) = hit.status {
+                self.maybe_trigger_sweet_release_heal(&name);
+            } else if let Some(spec) = scaled_status {
                 self.status_tracker.roll_and_apply(
                     hit.target,
                     spec,
@@ -3227,6 +3642,9 @@ impl PlayWorld {
                 });
                 let hp_after = (hp_before - final_dmg).max(0.0);
                 let predicted_killed = hp_before > 0.0 && hp_after <= 0.0;
+                if predicted_killed {
+                    self.maybe_trigger_sweet_release_heal(&name);
+                }
                 if self.echo {
                     let kill_tag = if predicted_killed { " [KILLED]" } else { "" };
                     println!(
@@ -3261,6 +3679,7 @@ impl PlayWorld {
             if killed {
                 self.status_tracker.clear_target(tick.target);
                 self.mark_snapshot_dead_if_needed(&name);
+                self.maybe_trigger_sweet_release_heal(&name);
             }
             if self.echo {
                 let kill_tag = if killed { " [KILLED]" } else { "" };
@@ -3353,16 +3772,15 @@ impl PlayWorld {
         if let Some(combat_shot) = fired {
             *frame_arms_action = Some(ArmsAction::Fire);
             let family = self.active_weapon_family();
+            if self.phaselock_play.is_active() != self.last_phaselock_active_for_skills {
+                self.sync_active_weapon_skill_modifiers();
+            }
+            self.step_host_shield_and_skill_regen(DEFAULT_STEP_SECONDS);
             if self.loadout.is_some() {
                 self.weapon_feel.kick_fire(family);
                 self.kick_crosshair_bloom(family);
             }
-            let profile = self
-                .gun
-                .stats()
-                .as_ref()
-                .map(|s| s.firing_profile.clone())
-                .unwrap_or_else(|_| WeaponFiringProfile::default_hitscan());
+            let profile = self.gun.effective_firing_profile();
             let spread_deg = self.gun.effective_spread_degrees();
             let pellet_count = combat_shot.pellets.len().max(1);
             let damage_val = combat_shot.damage.as_ref().copied().unwrap_or(0.0);
@@ -3527,6 +3945,7 @@ impl Simulation for PlayWorld {
         if let Some(bridge) = self.action_bridge.as_ref() {
             let bridged = bridge.take();
             let mouse_cmds = bridge.take_inventory_mouse();
+            let skill_mods = bridge.take_skill_modifiers();
             if self.fly.is_none() && self.script.is_none() {
                 self.ads_held = bridge.is_ads_held();
             }
@@ -3535,6 +3954,9 @@ impl Simulation for PlayWorld {
             }
             if !mouse_cmds.is_empty() && self.fly.is_none() && self.script.is_none() {
                 self.pending_inv_mouse.extend(mouse_cmds);
+            }
+            if let Some(mods) = skill_mods {
+                self.apply_skill_modifiers(mods);
             }
         }
         let dt = step_seconds();
@@ -4081,6 +4503,7 @@ impl Simulation for PlayWorld {
                                 slot.weapon_type.label()
                             );
                         }
+                        self.sync_active_weapon_skill_modifiers();
                     }
                     frame_arms_action = Some(ArmsAction::Equip);
                 }
@@ -4152,7 +4575,11 @@ impl Simulation for PlayWorld {
 
                 if let Some(shot) = reply.shot {
                     let family = self.active_weapon_family();
-                    if self.loadout.is_some() {
+                    if self.phaselock_play.is_active() != self.last_phaselock_active_for_skills {
+                self.sync_active_weapon_skill_modifiers();
+            }
+            self.step_host_shield_and_skill_regen(DEFAULT_STEP_SECONDS);
+            if self.loadout.is_some() {
                         self.weapon_feel.kick_fire(family);
                         self.kick_crosshair_bloom(family);
                     }
@@ -4231,7 +4658,11 @@ impl Simulation for PlayWorld {
                     || hud.phaselock.as_ref().is_some_and(|p| {
                         p.on_cooldown && p.state_name.as_deref() != Some("Fizzled")
                     });
-                if self.loadout.is_some() {
+                if self.phaselock_play.is_active() != self.last_phaselock_active_for_skills {
+                self.sync_active_weapon_skill_modifiers();
+            }
+            self.step_host_shield_and_skill_regen(DEFAULT_STEP_SECONDS);
+            if self.loadout.is_some() {
                     let rel_progress = if handle_gun_locally {
                         self.gun.reload_state().map(|r| {
                             if r.duration > 0.0 && r.elapsed.is_finite() {
@@ -4247,7 +4678,7 @@ impl Simulation for PlayWorld {
                     self.phaselock_play.step(DEFAULT_STEP_SECONDS);
                     let mut host_pl_cast = false;
                     if actions.phaselock && self.fly.is_none() && !vm_busy {
-                        match self.trigger_host_phaselock() {
+                        match self.trigger_host_phaselock(step) {
                             PhaselockCastResult::LockedEnemy { .. } => {
                                 host_pl_cast = true;
                                 frame_arms_action = Some(ArmsAction::PhaselockCast);
@@ -4339,7 +4770,11 @@ impl Simulation for PlayWorld {
                     );
                 }
                 self.step_projectiles_and_statuses(step, dt, &pawn_targets, &mut frame_projectile_visuals);
-                if self.loadout.is_some() {
+                if self.phaselock_play.is_active() != self.last_phaselock_active_for_skills {
+                self.sync_active_weapon_skill_modifiers();
+            }
+            self.step_host_shield_and_skill_regen(DEFAULT_STEP_SECONDS);
+            if self.loadout.is_some() {
                     let rel = self.gun.reload_state().map(|r| {
                         if r.duration > 0.0 && r.elapsed.is_finite() {
                             (r.elapsed / r.duration).clamp(0.0, 1.0) as f32
@@ -4350,7 +4785,7 @@ impl Simulation for PlayWorld {
                     self.weapon_feel.set_reload_progress(rel);
                     self.phaselock_play.step(DEFAULT_STEP_SECONDS);
                     if actions.phaselock && self.fly.is_none() {
-                        match self.trigger_host_phaselock() {
+                        match self.trigger_host_phaselock(step) {
                             PhaselockCastResult::LockedEnemy { .. } => {
                                 frame_arms_action = Some(ArmsAction::PhaselockCast);
                                 let mut stats = self.stats.borrow_mut();
@@ -4380,6 +4815,10 @@ impl Simulation for PlayWorld {
                     self.last_ui = Some(ui_snap);
                 }
             }
+            if self.phaselock_play.is_active() != self.last_phaselock_active_for_skills {
+                self.sync_active_weapon_skill_modifiers();
+            }
+            self.step_host_shield_and_skill_regen(DEFAULT_STEP_SECONDS);
             if self.loadout.is_some() {
                 let vx = self.mover.velocity[0];
                 let vy = self.mover.velocity[1];
@@ -5981,6 +6420,8 @@ pub struct PlayDrawer {
     active_status_tab: StatusMenuTab,
     /// Last player level used to seed `MayaSkillTreeState` points (prevents per-frame revision churn; lane A6).
     seeded_skill_level: Option<u32>,
+    /// Last `MayaSkillTreeState::revision()` published over `ActionBridge` to `PlayWorld` (0 idle work; lane SM2).
+    last_published_skill_revision: u64,
     /// Latest physical window pointer coordinates `(px, py)` for `WindowedUiLayer::handle_status_tab_click`.
     last_cursor_physical_pos: Option<(f32, f32)>,
     /// Smooth 200 ms open / 140 ms close tween + mouse-parallax sway presentation controller (lane T1-WIRE).
@@ -6085,6 +6526,7 @@ impl PlayDrawer {
             map_name: String::new(),
             active_status_tab: StatusMenuTab::Inventory,
             seeded_skill_level: None,
+            last_published_skill_revision: 0,
             last_cursor_physical_pos: None,
             inv_presentation: InventoryPresentationController::default(),
             inventory_prewarm_enabled: false,
@@ -6332,6 +6774,23 @@ impl PlayDrawer {
         self.inventory_maya.is_some()
     }
 
+    /// Publishes [`LiveMayaSkillModifiers`] from `WindowedUiLayer::skill_tree()` into `ActionBridge` ONLY when
+    /// `MayaSkillTreeState::revision()` advances (0 idle work per frame; lane SM2-SKILLS-LIVE-AND-POLISH).
+    fn publish_skill_modifiers_if_changed(&mut self) {
+        let Some(bridge) = self.action_bridge.as_ref() else {
+            return;
+        };
+        let Some(ui) = self.ui.as_ref() else {
+            return;
+        };
+        let rev = ui.skill_tree().revision();
+        if rev != self.last_published_skill_revision {
+            let mods = LiveMayaSkillModifiers::from_skill_tree(ui.skill_tree());
+            bridge.push_skill_modifiers(mods);
+            self.last_published_skill_revision = rev;
+        }
+    }
+
     /// True once [`InventoryThumbLayer`] has been lazily initialized on the first open native inventory frame.
     pub fn has_inventory_thumbs(&self) -> bool {
         self.inventory_thumbs.is_some()
@@ -6392,6 +6851,7 @@ impl PlayDrawer {
                             bridge.push_inventory_mouse(InventoryMouseCommand::SelectStatusTab(next_tab));
                         }
                     }
+                    self.publish_skill_modifiers_if_changed();
                     return;
                 }
                 ui_layer::StatusTabClickOutcome::Ignored => {}
@@ -7636,6 +8096,7 @@ impl Drawer for PlayDrawer {
                     let _ = ui.clear_skills_hover();
                 }
             }
+            self.publish_skill_modifiers_if_changed();
         } else {
             for action in &status_actions {
                 if let StatusMenuAction::SetTab(tab) = *action {

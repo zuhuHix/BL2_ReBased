@@ -2445,3 +2445,330 @@ fn skills_r1_regressions_overview_blocks_edits_and_first_cursor_move_preserves_s
         "Focused(false) must clear last_cursor_physical_pos"
     );
 }
+
+fn synthetic_skill_stat(before: &str, number: &str, after: &str) -> ow_assets::skill_tree::SkillStatLine {
+    ow_assets::skill_tree::SkillStatLine {
+        before: before.to_string(),
+        number: number.to_string(),
+        after: after.to_string(),
+    }
+}
+
+fn synthetic_hostile_enemy_snapshot(path: &str, location: [f32; 3]) -> WorldPawnSnapshot {
+    synthetic_pawn_snapshot(path, "WillowAIPawn", PawnRole::Enemy, location)
+}
+
+fn synthetic_test_slot(damage: f64, fire_interval: f64, clip_size: i32, reload_time: f64) -> LoadoutSlot {
+    let mut ws = WeaponStats::new(damage, fire_interval, Some(1.0), Some(3000.0));
+    ws.clip_size = Some(clip_size);
+    ws.initial_clip = Some(clip_size);
+    ws.initial_total_ammo = Some(200);
+    ws.reload_time = Some(reload_time);
+    ws.firing_profile.speed_uu_s = 12_000.0;
+    LoadoutSlot::new(
+        "Test Sidearm",
+        "Dahl",
+        WeaponFamily::Pistol,
+        "Rare",
+        8,
+        ws,
+        crate::loadout::GestaltParts::default(),
+    )
+}
+
+#[test]
+fn live_maya_skills_bridge_updates_phaselock_weapon_shield_and_respec_restores_base() {
+    use std::collections::BTreeMap;
+    use crate::inventory_movie::status_tabs::MayaSkillTreeState;
+    use crate::skill_effects::LiveMayaSkillModifiers;
+
+    let bridge = ActionBridge::default();
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 120.0], Rotator::new(0, 0, 0));
+    let mut sim = PlayWorld::new(world(), mover, None, Rc::clone(&stats))
+        .with_action_bridge(bridge.clone())
+        .with_loadout(PlayLoadout::new(vec![synthetic_test_slot(40.0, 0.25, 10, 2.0)]))
+        .with_host_shield(200.0, 200.0, 4.0, 50.0);
+    // Take 100 shield damage so shield is at 50% (100/200) and waiting on its 4.0 s recharge delay.
+    sim.damage_host_shield(100.0);
+
+    // Baseline check before any skills are invested.
+    assert!((sim.phaselock_play().duration - PHASELOCK_DURATION_SECONDS).abs() < 1e-5);
+    assert!((sim.phaselock_play().cooldown - PHASELOCK_COOLDOWN_SECONDS).abs() < 1e-5);
+    assert_eq!(sim.active_gun().ammo().unwrap().clip_size, 10);
+    assert!((sim.host_max_shield() - 200.0).abs() < 1e-4);
+    assert!((sim.host_shield() - 100.0).abs() < 1e-4);
+    assert!((sim.host_shield_recharge_delay() - 4.0).abs() < 1e-4);
+
+    // Populate synthetic stats_by_grade on a MayaSkillTreeState (invented test values only, AGENTS.md rule 9).
+    let mut tree = MayaSkillTreeState::with_points(20);
+    assert_eq!(tree.allocate_action_skill(), Ok(1));
+    let configure_node = |t: &mut MayaSkillTreeState,
+                          branch: usize,
+                          node_idx: usize,
+                          id: &str,
+                          rank: u8,
+                          lines: Vec<ow_assets::skill_tree::SkillStatLine>| {
+        let node = &mut t.branches_mut()[branch].nodes[node_idx];
+        node.id = id.to_string();
+        node.stats_by_grade = vec![vec![], lines.clone(), lines];
+        node.rank = rank;
+    };
+    configure_node(
+        &mut tree,
+        0,
+        0,
+        "ward",
+        1,
+        vec![
+            synthetic_skill_stat("Shield Capacity: ", "+25%", ""),
+            synthetic_skill_stat("Shield Recharge Delay: ", "-40%", ""),
+        ],
+    );
+    configure_node(
+        &mut tree,
+        0,
+        1,
+        "accelerate",
+        1,
+        vec![
+            synthetic_skill_stat("Gun Damage: ", "+15%", ""),
+            synthetic_skill_stat("Bullet Speed: ", "+20%", ""),
+        ],
+    );
+    configure_node(
+        &mut tree,
+        0,
+        2,
+        "suspension",
+        1,
+        vec![synthetic_skill_stat("Phaselock Duration: ", "+2.0", " seconds")],
+    );
+    configure_node(
+        &mut tree,
+        0,
+        3,
+        "quicken",
+        1,
+        vec![synthetic_skill_stat("Cooldown Rate: ", "+30%", "")],
+    );
+    configure_node(
+        &mut tree,
+        2,
+        0,
+        "foresight",
+        1,
+        vec![
+            synthetic_skill_stat("Magazine Size: ", "+20%", ""),
+            synthetic_skill_stat("Reload Speed: ", "+25%", ""),
+        ],
+    );
+
+    // Class Mod adding +1 to Ward (effective grade 2).
+    let mut cm_bonuses = BTreeMap::new();
+    cm_bonuses.insert("ward".to_string(), 1);
+    assert!(tree.set_class_mod_context("Synthetic Test Mod", cm_bonuses));
+
+    // Publish via ActionBridge and step PlayWorld once.
+    bridge.push_skill_modifiers(LiveMayaSkillModifiers::from_skill_tree(&tree));
+    sim.step(&[], FRAME_60).unwrap();
+
+    // Verify Phaselock duration (5.0 + 2.0 = 7.0) and cooldown (13.0 / 1.3 = 10.0).
+    assert!((sim.phaselock_play().duration - 7.0).abs() < 1e-4);
+    assert!((sim.phaselock_play().cooldown - 10.0).abs() < 1e-4);
+
+    // Verify weapon modifiers applied cleanly (mag 10 -> 12, damage 40 * 1.15 = 46, speed 12000 * 1.2 = 14400).
+    assert_eq!(sim.active_gun().ammo().unwrap().clip_size, 12);
+    assert!((sim.active_gun().effective_damage().unwrap() - 46.0).abs() < 1e-5);
+    assert!((sim.active_gun().effective_firing_profile().speed_uu_s - 14_400.0).abs() < 1e-2);
+    assert!((sim.active_gun().skill_modifiers().reload_speed_mult - 1.25).abs() < 1e-5);
+
+    // Verify shield capacity scaled 200 -> 250 while preserving 50% ratio (100 -> 125) and delay 4.0 -> 2.4 s.
+    assert!((sim.host_max_shield() - 250.0).abs() < 1e-3);
+    assert!((sim.host_shield() - 125.0).abs() < 1e-2);
+    assert!((sim.host_shield_recharge_delay() - 2.4).abs() < 1e-4);
+
+    // Verify faster shield recharge delay works in live ticks (damage shield, wait 2.5 s -> already recharging!).
+    sim.damage_host_shield(25.0);
+    let after_hit = sim.host_shield();
+    for _ in 0..155 {
+        sim.step(&[], FRAME_60).unwrap();
+    }
+    assert!(
+        sim.host_shield() > after_hit,
+        "with -40% delay (2.4 s), shield must begin recharging before 2.6 s (after_hit={after_hit}, now={})",
+        sim.host_shield()
+    );
+
+    // Respec clears all ranks back to neutral and restores base Phaselock, weapon, and shield values cleanly.
+    assert!(tree.refund_all() > 0);
+    bridge.push_skill_modifiers(LiveMayaSkillModifiers::from_skill_tree(&tree));
+    sim.step(&[], FRAME_60).unwrap();
+
+    assert!((sim.phaselock_play().duration - PHASELOCK_DURATION_SECONDS).abs() < 1e-5);
+    assert!((sim.phaselock_play().cooldown - PHASELOCK_COOLDOWN_SECONDS).abs() < 1e-5);
+    assert_eq!(sim.active_gun().ammo().unwrap().clip_size, 10);
+    assert!(sim.active_gun().ammo().unwrap().in_clip <= 10);
+    assert!((sim.active_gun().effective_damage().unwrap() - 40.0).abs() < 1e-5);
+    assert!((sim.host_max_shield() - 200.0).abs() < 1e-3);
+    assert!((sim.host_shield_recharge_delay() - 4.0).abs() < 1e-4);
+}
+
+#[test]
+fn wreck_activates_only_during_phaselock_and_drops_on_expiry() {
+    use crate::skill_effects::LiveMayaSkillModifiers;
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 120.0], Rotator::new(0, 0, 0));
+    let enemy = synthetic_hostile_enemy_snapshot("Test.Bandit_0", [500.0, 0.0, 82.0]);
+    let mut sim = PlayWorld::new(world(), mover, None, Rc::clone(&stats))
+        .with_loadout(PlayLoadout::new(vec![synthetic_test_slot(50.0, 0.2, 20, 2.0)]))
+        .with_pawn_snapshots(vec![enemy]);
+
+    // Configure Wreck (+50% fire rate, +30% gun damage during Phaselock) with a short 0.5 s Phaselock for fast test.
+    sim.apply_skill_modifiers(LiveMayaSkillModifiers {
+        wreck_fire_rate_bonus: 0.50,
+        wreck_gun_damage_bonus: 0.30,
+        phaselock_duration_add_sec: -4.5, // 5.0 - 4.5 = 0.5 s
+        phaselock_unlocked: true,
+        revision: 2,
+        ..LiveMayaSkillModifiers::default()
+    });
+
+    // Before Phaselock: Wreck MUST NOT apply.
+    assert!(!sim.phaselock_play().is_active());
+    assert!((sim.active_gun().skill_modifiers().fire_rate_mult - 1.0).abs() < 1e-5);
+    assert!((sim.active_gun().skill_modifiers().gun_damage_mult - 1.0).abs() < 1e-5);
+
+    // Cast Phaselock (F) onto hostile bandit -> Wreck immediately activates!
+    let mut cast = PlayActions::default();
+    cast.phaselock = true;
+    sim.step(&[HostCommand::PlayActions(cast)], FRAME_60).unwrap();
+    assert!(sim.phaselock_play().is_active(), "Phaselock must lock the hostile enemy");
+    assert!((sim.active_gun().skill_modifiers().fire_rate_mult - 1.50).abs() < 1e-5);
+    assert!((sim.active_gun().skill_modifiers().gun_damage_mult - 1.30).abs() < 1e-5);
+    assert!((sim.active_gun().effective_damage().unwrap() - 65.0).abs() < 1e-5);
+
+    // Advance past 0.5 s lock duration -> Phaselock ends and Wreck drops cleanly back to 1.0x!
+    for _ in 0..40 {
+        sim.step(&[], FRAME_60).unwrap();
+    }
+    assert!(!sim.phaselock_play().is_active(), "Phaselock must finish after 0.5 s");
+    assert!((sim.active_gun().skill_modifiers().fire_rate_mult - 1.0).abs() < 1e-5);
+    assert!((sim.active_gun().skill_modifiers().gun_damage_mult - 1.0).abs() < 1e-5);
+    assert!((sim.active_gun().effective_damage().unwrap() - 50.0).abs() < 1e-5);
+}
+
+#[test]
+fn elated_sweet_release_helios_and_ruin_fire_cleanly_on_phaselock() {
+    use crate::skill_effects::LiveMayaSkillModifiers;
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 120.0], Rotator::new(0, 0, 0));
+    let enemy = synthetic_hostile_enemy_snapshot("Test.Bandit_Elemental", [500.0, 0.0, 82.0]);
+    let mut sim = PlayWorld::new(world(), mover, None, Rc::clone(&stats))
+        .with_loadout(PlayLoadout::new(vec![synthetic_test_slot(120.0, 0.2, 20, 2.0)]))
+        .with_pawn_snapshots(vec![enemy])
+        .with_host_health(100.0, 200.0);
+
+    // Register the snapshot in target_registry on tick 1 before casting Phaselock.
+    sim.step(&[], FRAME_60).unwrap();
+
+    // Apply Elated (5%/s heal during Phaselock), Sweet Release (20% max HP burst on Phaselock kill),
+    // Helios (rank 1 Fire burst), and Ruin (rank 1 Slag/Shock/Corrosive burst).
+    sim.apply_skill_modifiers(LiveMayaSkillModifiers {
+        phaselock_health_regen_pct: 0.05,
+        phaselock_kill_heal_pct: 0.20,
+        helios_rank: 1,
+        ruin_rank: 1,
+        phaselock_unlocked: true,
+        revision: 3,
+        ..LiveMayaSkillModifiers::default()
+    });
+
+    // Cast Phaselock -> triggers Helios (Fire) + Ruin (Slag/Shock/Corrosive) bursts on the locked enemy!
+    let mut cast = PlayActions::default();
+    cast.phaselock = true;
+    sim.step(&[HostCommand::PlayActions(cast)], FRAME_60).unwrap();
+    assert!(sim.phaselock_play().is_active());
+    let dmg_log = sim.projectile_damage_log();
+    assert!(
+        dmg_log.iter().any(|e| e.element == DamageElement::Fire),
+        "Helios must deal Fire lock burst damage"
+    );
+    assert!(
+        dmg_log.iter().any(|e| e.element == DamageElement::Slag),
+        "Ruin must deal Slag lock burst damage"
+    );
+
+    // Step 30 ticks (~0.5 s) while Phaselock is active -> Elated regenerates Maya's health (~5 HP).
+    let hp_after_cast = sim.host_health();
+    for _ in 0..30 {
+        sim.step(&[], FRAME_60).unwrap();
+    }
+    assert!(
+        sim.host_health() > hp_after_cast + 2.0,
+        "Elated must regenerate Maya health while Phaselock is active ({hp_after_cast} -> {})",
+        sim.host_health()
+    );
+
+    // Kill the Phaselocked enemy via direct weapon fire -> Sweet Release triggers +20% max HP (+40 HP) burst heal!
+    let hp_before_kill = sim.host_health();
+    let mut fire = PlayInput::default();
+    fire.fire = true;
+    for _ in 0..10 {
+        sim.step(&[HostCommand::Play(fire)], FRAME_60).unwrap();
+        if sim.projectile_damage_log().iter().any(|e| e.killed) {
+            break;
+        }
+    }
+    assert!(
+        sim.projectile_damage_log().iter().any(|e| e.killed),
+        "enemy must die under fire to test Sweet Release"
+    );
+    assert!(
+        sim.host_health() >= (hp_before_kill + 35.0).min(200.0),
+        "Sweet Release must restore ~20% max HP on Phaselocked enemy kill ({hp_before_kill} -> {})",
+        sim.host_health()
+    );
+}
+
+#[test]
+fn play_drawer_publishes_skill_modifiers_only_when_skill_tree_revision_changes() {
+    let bridge = ActionBridge::default();
+    let report = Rc::new(RefCell::new(PlayDrawReport::default()));
+    let empty_scene = crate::scene::Scene::empty(
+        "synthetic",
+        crate::scene::SceneAssets::new(PathBuf::new()),
+    );
+    let ui_drawer = WindowedUiLayer::new();
+    let mut drawer = PlayDrawer::new(
+        DrawPlan::build(&empty_scene),
+        Lighting::viewer(),
+        Box::new(|_| Err("no textures".into())),
+        Some((1280, 720)),
+        None,
+        None,
+        Rc::clone(&report),
+    )
+    .with_action_bridge(bridge.clone())
+    .with_ui(ui_drawer);
+
+    // First publish emits initial revision, second idle call publishes nothing (0 idle churn).
+    drawer.publish_skill_modifiers_if_changed();
+    let first = bridge.take_skill_modifiers().expect("initial publish expected");
+    assert!(!first.phaselock_unlocked);
+    drawer.publish_skill_modifiers_if_changed();
+    assert!(bridge.take_skill_modifiers().is_none(), "idle revision must not republish");
+
+    // Spending a skill point bumps revision -> next publish emits updated modifiers with phaselock_unlocked = true.
+    {
+        let ui = drawer.ui.as_mut().unwrap();
+        ui.skill_tree_mut().set_available_points(5);
+        assert_eq!(ui.skill_tree_mut().allocate_action_skill(), Ok(1));
+    }
+    drawer.publish_skill_modifiers_if_changed();
+    let second = bridge.take_skill_modifiers().expect("revision bump must republish");
+    assert!(second.phaselock_unlocked);
+    assert!(second.revision > first.revision);
+}

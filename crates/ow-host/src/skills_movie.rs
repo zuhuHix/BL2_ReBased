@@ -81,6 +81,10 @@ const CARD_BOUNDS_SHARE: f64 = 0.867;
 const CARD_INSET_LEFT: f64 = 0.0685;
 const CARD_INSET_TOP: f64 = 0.0106;
 const CARD_Y_STRETCH: f64 = 1.045;
+/// Minimum vertical scale ratio (`1.0` = full authored `DescriptionBkgd._yscale`; **UNVERIFIED** visual polish)
+/// enforced on `infoWrapper.DescriptionBkgd._yscale` so multi-line descriptions like `Ward` sit cleanly
+/// inside the bottom yellow border with breathing room without stretching text or overlapping the Siren portrait.
+const CARD_BKGD_MIN_Y_RATIO: f64 = 1.0;
 const PLATE_UP: f64 = 22.0;
 
 const PLATE_HOME_X: f64 = 15.85;
@@ -440,6 +444,7 @@ pub struct Bl2SkillsDriver {
     has_real_layout: bool,
     tilt: Menu3dTilt,
     wrapper_home_y: Option<f64>,
+    bkgd_home_yscale: Option<f64>,
     last_sync_key: Option<(u64, u64)>,
     last_class_mod_title: Option<String>,
     last_points: Option<u32>,
@@ -476,6 +481,7 @@ impl Bl2SkillsDriver {
             has_real_layout: false,
             tilt: Menu3dTilt::from_movie_pose(DEFAULT_SKILLS_Y_ROTATION_DEG, 640.0, 360.0),
             wrapper_home_y: None,
+            bkgd_home_yscale: None,
             last_sync_key: None,
             last_class_mod_title: None,
             last_points: None,
@@ -921,6 +927,21 @@ impl Bl2SkillsDriver {
             let unit = iy * sx;
             if unit.is_finite() && unit.abs() > 1.0e-3 {
                 self.set_number(player, &format!("{wrapper}._y"), home_y + PLATE_UP / unit)?;
+            }
+        }
+
+        // Keep `DescriptionBkgd._yscale` at least at its authored home scale (UNVERIFIED visual polish)
+        // so 6+ line descriptions like `Ward` sit cleanly inside the bottom yellow border with breathing
+        // room without distorting font glyphs or shifting the Siren portrait plate below into the footer.
+        let bkgd_ys_path = format!("{bkgd}._yscale");
+        let cur_bkgd_ys = self.get_number(player, &bkgd_ys_path)?;
+        if self.bkgd_home_yscale.is_none() && cur_bkgd_ys.is_finite() && cur_bkgd_ys > 1.0 {
+            self.bkgd_home_yscale = Some(cur_bkgd_ys);
+        }
+        if let Some(home_ys) = self.bkgd_home_yscale {
+            let min_ys = home_ys * CARD_BKGD_MIN_Y_RATIO;
+            if !cur_bkgd_ys.is_finite() || cur_bkgd_ys + 0.5 < min_ys {
+                self.set_number(player, &bkgd_ys_path, min_ys)?;
             }
         }
 
