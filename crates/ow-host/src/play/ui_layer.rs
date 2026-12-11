@@ -116,7 +116,15 @@ pub fn build_bl2_hud_state_from_snapshot(
     } else if state.down_phase == DownPhase::Alive {
         state.ffyl_remaining_ratio = None;
     }
+    if matches!(state.down_phase, DownPhase::Downed | DownPhase::BleedingOut) && state.injured_title.is_none() {
+        // Populate `p1.dying1.fight` explicitly so Scaleform `HUDMovie` does not display
+        // its author-time placeholder text on frame `"fight"` (UNVERIFIED host stand-in).
+        state.injured_title = Some("FIGHT FOR YOUR LIFE!".to_string());
+    }
     state.second_wind_active = second_wind_active;
+    if (second_wind_active || state.second_wind_count > 0) && state.second_wind_text.is_none() {
+        state.second_wind_text = Some("SECOND WIND!".to_string());
+    }
     state.status_toast = status_toast
         .map(str::trim)
         .filter(|s| !s.is_empty())
