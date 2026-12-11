@@ -1652,7 +1652,10 @@ fn play(
                     None => WindowedUiLayer::new().with_bl2_inventory(inv_bundle),
                 };
                 let skills_started = Instant::now();
-                match ow_assets::skill_tree::extract_siren_skill_tree_bundle(&install.cooked, None) {
+                match ow_assets::skill_tree::extract_siren_skill_tree_bundle(
+                    &install.cooked,
+                    loc_dir.as_deref(),
+                ) {
                     Ok(skill_bundle) => {
                         let branch_count = skill_bundle.branches.len();
                         let skill_count: usize = skill_bundle

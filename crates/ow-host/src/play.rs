@@ -5046,20 +5046,24 @@ pub fn apply_status_menu_actions(ui: &mut WindowedUiLayer, actions: &[StatusMenu
                 let _ = ui.set_status_tab(tab);
             }
             StatusMenuAction::SkillCycleTree(delta) => {
-                if delta != 0 {
+                if delta != 0 && !ui.skill_tree().is_overview_mode() {
                     let _ = ui.skill_tree_mut().cycle_tree(delta as isize);
                 }
             }
             StatusMenuAction::SkillSelectTree(tree_idx) => {
-                let _ = ui.skill_tree_mut().select_tree(usize::from(tree_idx));
+                if !ui.skill_tree().is_overview_mode() {
+                    let _ = ui.skill_tree_mut().select_tree(usize::from(tree_idx));
+                }
             }
             StatusMenuAction::SkillMoveCursor(delta) => {
-                if delta != 0 {
+                if delta != 0 && !ui.skill_tree().is_overview_mode() {
                     let _ = ui.skill_tree_mut().move_cursor(delta as isize);
                 }
             }
             StatusMenuAction::SkillSpend => {
-                let _ = ui.skill_tree_mut().allocate_selected();
+                if !ui.skill_tree().is_overview_mode() {
+                    let _ = ui.skill_tree_mut().allocate_selected();
+                }
             }
             StatusMenuAction::SkillRespec => {
                 let _ = ui.skill_tree_mut().refund_all();
@@ -6348,7 +6352,7 @@ impl PlayDrawer {
         if let WindowEvent::CursorMoved { position, .. } = event {
             if position.x.is_finite() && position.y.is_finite() {
                 let next = (position.x as f32, position.y as f32);
-                pointer_moved = prev_cursor_pos != Some(next);
+                pointer_moved = prev_cursor_pos.is_some_and(|prev| prev != next);
                 self.last_cursor_physical_pos = Some(next);
             }
         } else if matches!(event, WindowEvent::Focused(false)) {
@@ -6380,6 +6384,9 @@ impl PlayDrawer {
                         self.inventory_pointer.reset_interaction();
                         if !next_tab.is_inventory() {
                             let _ = ui.set_inventory_hover(None, None);
+                        }
+                        if prev_tab == StatusMenuTab::Skills && next_tab != StatusMenuTab::Skills {
+                            let _ = ui.clear_skills_hover();
                         }
                         if let Some(bridge) = self.action_bridge.as_ref() {
                             bridge.push_inventory_mouse(InventoryMouseCommand::SelectStatusTab(next_tab));
@@ -6420,13 +6427,17 @@ impl PlayDrawer {
                     button: MouseButton::Left,
                     ..
                 } => {
-                    let close_hit = self.inventory_pointer.last_pos_stage().is_some_and(|(sx, sy)| {
-                        self.ui
-                            .as_ref()
-                            .and_then(WindowedUiLayer::inventory_visual_layout)
-                            .and_then(|l| l.close_button_rect)
-                            .is_some_and(|r| point_in_rect(sx, sy, r))
+                    let native_skills_active = self.ui.as_ref().is_some_and(|u| {
+                        u.active_status_tab() == StatusMenuTab::Skills && u.is_bl2_skills_ready()
                     });
+                    let close_hit = !native_skills_active
+                        && self.inventory_pointer.last_pos_stage().is_some_and(|(sx, sy)| {
+                            self.ui
+                                .as_ref()
+                                .and_then(WindowedUiLayer::inventory_visual_layout)
+                                .and_then(|l| l.close_button_rect)
+                                .is_some_and(|r| point_in_rect(sx, sy, r))
+                        });
                     if close_hit
                         && let Some(bridge) = self.action_bridge.as_ref()
                     {
@@ -6437,6 +6448,7 @@ impl PlayDrawer {
                     self.inventory_pointer.reset();
                     if let Some(ui) = self.ui.as_mut() {
                         ui.set_inventory_hover(None, None);
+                        let _ = ui.clear_skills_hover();
                     }
                 }
                 _ => {}
@@ -7618,6 +7630,11 @@ impl Drawer for PlayDrawer {
                 if !self.active_status_tab.is_inventory() {
                     let _ = ui.set_inventory_hover(None, None);
                 }
+                if prev_tab == StatusMenuTab::Skills
+                    && self.active_status_tab != StatusMenuTab::Skills
+                {
+                    let _ = ui.clear_skills_hover();
+                }
             }
         } else {
             for action in &status_actions {
@@ -7869,6 +7886,7 @@ impl Drawer for PlayDrawer {
             }
             if let Some(ui) = self.ui.as_mut() {
                 ui.set_inventory_hover(None, None);
+                let _ = ui.clear_skills_hover();
             }
             self.inventory_pointer.reset();
             self.last_cursor_physical_pos = None;

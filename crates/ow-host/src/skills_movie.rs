@@ -273,7 +273,9 @@ pub fn skill_info_html(
                 .map(|line| {
                     format!(
                         "{}<font color='{colour}'>{}</font>{}",
-                        line.before, line.number, line.after
+                        escape_flash_html(&line.before),
+                        escape_flash_html(&line.number),
+                        escape_flash_html(&line.after),
                     )
                 })
                 .collect();
@@ -289,9 +291,10 @@ pub fn skill_info_html(
                 .iter()
                 .map(|line| {
                     let combined = format!("{}{}{}", line.before, line.number, line.after);
-                    combined
+                    let trimmed = combined
                         .strip_prefix(' ')
-                        .map_or(combined.clone(), str::to_string)
+                        .unwrap_or(combined.as_str());
+                    escape_flash_html(trimmed)
                 })
                 .collect();
             let colour = if locked {
@@ -305,19 +308,20 @@ pub fn skill_info_html(
                 strings.next_level.as_str()
             };
             blocks.push(format!(
-                "<font size=\"15\" color=\"{colour}\"><i>{next_label}\n{}</i></font>",
+                "<font size=\"15\" color=\"{colour}\"><i>{}\n{}</i></font>",
+                escape_flash_html(next_label),
                 text.join("\n")
             ));
         }
     }
 
     let desc = if !skill.description_html.is_empty() {
-        skill.description_html.as_str()
+        skill.description_html.clone()
     } else {
-        skill.summary.as_str()
+        escape_flash_html(&skill.summary)
     };
     let mut parts = Vec::with_capacity(1 + blocks.len());
-    parts.push(desc.to_string());
+    parts.push(desc);
     parts.extend(blocks);
     let mut html = parts.join("\n\n");
 
@@ -355,7 +359,8 @@ pub fn skill_info_html(
             note.push_str(untrained);
         }
         html.push_str(&format!(
-            "\n\n<font color='{SKILL_COLOR_CLASS_MOD}'>{note}</font>"
+            "\n\n<font color='{SKILL_COLOR_CLASS_MOD}'>{}</font>",
+            escape_flash_html(&note)
         ));
     }
 
@@ -671,7 +676,13 @@ impl Bl2SkillsDriver {
         let total = self.get_number(player, "_totalframes")?;
         let loaded = self.get_number(player, "_framesloaded")?;
         if !total.is_finite() || total <= 0.0 || !loaded.is_finite() || loaded < total {
-            return Ok(false);
+            if self.boot_ticks < SKILLS_PREWARM_FRAMES {
+                return Ok(false);
+            }
+            return Err(MovieError::Backend(
+                "StatusMenu skills movie did not finish loading frames within boot budget"
+                    .to_string(),
+            ));
         }
 
         if !self.entered_skills {
@@ -924,19 +935,23 @@ impl Bl2SkillsDriver {
         let (ml_x, _) = self.tilt.to_movie(CARD_LEFT, CARD_TOP);
         let movie_width = mr_x - ml_x;
         let bounds_width = movie_width / CARD_BOUNDS_SHARE;
+        if !bounds_width.is_finite() || bounds_width <= 0.0 {
+            return Ok(());
+        }
         if (b.width() - bounds_width).abs() > 1.5 {
             let factor = bounds_width / b.width();
-            if factor > 0.3 && factor < 4.0 {
-                let cur_xs = self.get_number(player, &format!("{info}._xscale"))?;
-                let cur_ys = self.get_number(player, &format!("{info}._yscale"))?;
-                if cur_xs.is_finite() && cur_ys.is_finite() {
-                    self.set_number(player, &format!("{info}._xscale"), cur_xs * factor)?;
-                    self.set_number(
-                        player,
-                        &format!("{info}._yscale"),
-                        cur_ys * factor * CARD_Y_STRETCH,
-                    )?;
-                }
+            if !(factor > 0.3 && factor < 4.0) {
+                return Ok(());
+            }
+            let cur_xs = self.get_number(player, &format!("{info}._xscale"))?;
+            let cur_ys = self.get_number(player, &format!("{info}._yscale"))?;
+            if cur_xs.is_finite() && cur_ys.is_finite() {
+                self.set_number(player, &format!("{info}._xscale"), cur_xs * factor)?;
+                self.set_number(
+                    player,
+                    &format!("{info}._yscale"),
+                    cur_ys * factor * CARD_Y_STRETCH,
+                )?;
             }
         }
         let Some(f) = self.read_bounds_root(player, bkgd)? else {
@@ -945,7 +960,7 @@ impl Bl2SkillsDriver {
         let (tl_x, tl_y) = self.tilt.to_movie(CARD_LEFT, CARD_TOP);
         let dx = tl_x - CARD_INSET_LEFT * bounds_width - f.x_min;
         let dy = tl_y - CARD_INSET_TOP * bounds_width - f.y_min;
-        if dx.abs() > 1.0 || dy.abs() > 1.0 {
+        if dx.is_finite() && dy.is_finite() && (dx.abs() > 1.0 || dy.abs() > 1.0) {
             self.move_clip(player, info, Some("skills"), dx, dy)?;
         }
         Ok(())
@@ -1401,9 +1416,10 @@ impl Bl2SkillsDriver {
         }
         tips.push(close_label.as_str());
 
+        let escaped_tips: Vec<String> = tips.into_iter().map(escape_flash_html).collect();
         let html = format!(
             "<font face=\"$WillowBody\" size=\"15\" color=\"{SKILL_TOOLTIP_HEX}\">{}</font>",
-            tips.join("   ")
+            escaped_tips.join("   ")
         );
         self.set_string(player, "tooltips.tooltips.htmlText", &html)
     }
@@ -2133,6 +2149,107 @@ mod tests {
                 .unwrap(),
             AsValue::Bool(true)
         );
+    }
+
+    #[test]
+    fn skills_r1_regressions_html_escaping_and_unloaded_boot_budget() {
+        // 1. Low #4: `skill_info_html` escapes `<`, `>`, and `&` in stat lines, next_label,
+        //    fallback summary, and Class Mod notes.
+        let node = SkillNodeDesc {
+            id: "Synth.Escape".to_string(),
+            name: "Escape".to_string(),
+            summary: "Shields < 50% & rising > 0".to_string(),
+            description_html: String::new(),
+            icon_url: String::new(),
+            stats_by_grade: vec![
+                Vec::new(),
+                vec![SkillStatLine {
+                    before: "Grade1 ".to_string(),
+                    number: "+5%".to_string(),
+                    after: "".to_string(),
+                }],
+                vec![SkillStatLine {
+                    before: "A < B & ".to_string(),
+                    number: "+10%".to_string(),
+                    after: " > C".to_string(),
+                }],
+                vec![SkillStatLine {
+                    before: "Next < ".to_string(),
+                    number: "+20%".to_string(),
+                    after: " & >".to_string(),
+                }],
+            ],
+            tier: 0,
+            column: 0,
+            max_rank: 5,
+            rank: 1,
+            is_kill_skill: false,
+            is_action_skill: false,
+        };
+        let mut strings = SkillTreeStrings::default();
+        strings.next_level = "Next <Level> & Up".to_string();
+        strings.class_mod_bonus = "+%n %s <CM & Co>".to_string();
+        strings.point_singular = "pt".to_string();
+        strings.point_plural = "pts".to_string();
+        // rank 1 + bonus 1 -> current uses grade 2 ("A < B & "), next uses grade 3 ("Next < ").
+        let html = skill_info_html(&node, false, 1, &strings);
+        assert!(html.contains("Shields &lt; 50% &amp; rising &gt; 0"));
+        assert!(html.contains("A &lt; B &amp; "));
+        assert!(html.contains(" &gt; C"));
+        assert!(html.contains("Next &lt;Level&gt; &amp; Up"));
+        assert!(html.contains("Next &lt; +20% &amp; &gt;"));
+        assert!(html.contains("+1 pt &lt;CM &amp; Co&gt;"));
+
+        // 2. Medium #2: `try_boot` enforces `SKILLS_PREWARM_FRAMES` when a broken movie never
+        //    finishes loading frames (`frame_count == 0` -> `_totalframes <= 0`) or lacks `skills.Tree1`.
+        let swf_zero_frames = build_minimal_empty_swf_for_boot_budget_test(0);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_StatusMenu/ZeroFrames.swf",
+                swf_zero_frames,
+            ))
+            .expect("load 0-frame minimal SWF");
+        let mut driver = Bl2SkillsDriver::from_metadata(handle, SkillsMovieMetadata::default());
+        let skills = MayaSkillTreeState::with_points(5);
+        let mut saw_err = false;
+        for _ in 0..=SKILLS_PREWARM_FRAMES + 2 {
+            match driver.tick(&mut player, &skills, 1.0 / 30.0) {
+                Ok(false) => {}
+                Ok(true) => panic!("0-frame SWF must not boot"),
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_err,
+            "driver must fail cleanly after SKILLS_PREWARM_FRAMES when _totalframes == 0"
+        );
+        assert!(!driver.is_booted());
+    }
+
+    fn build_minimal_empty_swf_for_boot_budget_test(frame_count: u16) -> Vec<u8> {
+        let mut body = Vec::new();
+        // RECT: 1-bit signed coords (0,0,0,0) => 1 byte.
+        body.push(0x00);
+        // Frame rate 30.0 fps (8.8 fixed point), frame count.
+        body.extend_from_slice(&[0x00, 30]);
+        body.extend_from_slice(&frame_count.to_le_bytes());
+        // ShowFrame (tag 1, len 0) + End (tag 0, len 0).
+        if frame_count > 0 {
+            body.extend_from_slice(&((1u16 << 6)).to_le_bytes());
+        }
+        body.extend_from_slice(&0u16.to_le_bytes());
+
+        let total_len = (8 + body.len()) as u32;
+        let mut swf = Vec::with_capacity(total_len as usize);
+        swf.extend_from_slice(b"FWS");
+        swf.push(8);
+        swf.extend_from_slice(&total_len.to_le_bytes());
+        swf.extend_from_slice(&body);
+        swf
     }
 
     /// Real-install GPU visual proof: boots Borderlands 2's real `UI_StatusMenu.StatusMenu`

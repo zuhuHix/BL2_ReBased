@@ -1156,7 +1156,9 @@ impl WindowedUiLayer {
             let _ = self.set_status_tab(tab);
             return StatusTabClickOutcome::Consumed;
         }
-        if self.status_tabs.active_tab() != StatusMenuTab::Skills {
+        if self.status_tabs.active_tab() != StatusMenuTab::Skills
+            || self.status_tabs.skills.is_overview_mode()
+        {
             return StatusTabClickOutcome::Ignored;
         }
         let Some((sx, sy)) = status_tabs::viewport_to_stage(px, py, viewport) else {
@@ -1246,6 +1248,23 @@ impl WindowedUiLayer {
             }
         }
         if changed {
+            self.hud_cache.cadence.invalidate();
+        }
+        changed
+    }
+
+    /// Clears any hovered top-bar tab highlight on the native `Bl2SkillsDriver` when leaving the
+    /// `Skills` tab, closing StatusMenu, or losing window focus. Returns `true` if hover changed.
+    pub fn clear_skills_hover(&mut self) -> bool {
+        let (Some(player), Some(driver)) = (self.player.as_mut(), self.bl2_skills.as_mut()) else {
+            return false;
+        };
+        if !driver.is_booted() {
+            return false;
+        }
+        let changed = driver.set_hovered_nav_tab(player, None).unwrap_or(false);
+        if changed {
+            self.skills_hover_gen = self.skills_hover_gen.wrapping_add(1);
             self.hud_cache.cadence.invalidate();
         }
         changed
@@ -1828,6 +1847,12 @@ impl WindowedUiLayer {
                         break;
                     }
                 }
+            }
+            if !driver.is_booted() && !self.skills_boot_failed {
+                self.skills_boot_failed = true;
+                self.last_error = Some(
+                    "booting native BL2 Skills StatusMenu exceeded prewarm budget".to_string(),
+                );
             }
             self.hud_cache.invalidate();
         } else if freshly_loaded {
