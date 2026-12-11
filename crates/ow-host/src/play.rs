@@ -5709,7 +5709,12 @@ impl Simulation for PlayWorld {
         self.last_projectile_explosions = frame_projectile_visuals.explosions;
         self.sync_sanctuary_range_snapshots();
         if self.loadout.is_some() {
-            self.sync_host_phaselock_lift(self.gameplay.is_some());
+            let vm_lifted = self
+                .last_hud
+                .as_ref()
+                .and_then(|h| h.phaselock.as_ref())
+                .is_some_and(|p| p.lifted);
+            self.sync_host_phaselock_lift(vm_lifted);
         }
         let interact_prompt = if vendor_ui.is_some()
             || inventory_ui.is_some()
