@@ -1144,7 +1144,7 @@ impl Bl2HudDriver {
                 }
                 self.goto_and_play_label(player, Some("p1.secondwind"), "go")?;
             }
-            self.last.second_wind_count = state.second_wind_count;
+            self.last.second_wind_count = self.last.second_wind_count.max(state.second_wind_count);
         }
         self.last.second_wind_active = state.second_wind_active;
 

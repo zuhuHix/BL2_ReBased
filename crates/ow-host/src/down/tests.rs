@@ -2244,7 +2244,8 @@ fn host_play_down_constraints_match_down_config_for_every_phase() {
     // Respawning
     let _ = rt.step(HOST_PLAY_BLEED_OUT_ANIM_SEC);
     assert_eq!(rt.phase(), DownPhase::Respawning);
-    assert_eq!(rt.constraints(), DownConstraints::for_phase(DownPhase::Respawning, &down_cfg, false));
+    assert_eq!(rt.constraints(), DownConstraints::for_phase(DownPhase::Respawning, &down_cfg, true));
+    assert!(rt.constraints().pawn_hidden);
     assert!(!rt.constraints().allow_move && !rt.constraints().allow_fire);
 }
 
@@ -2313,4 +2314,40 @@ fn host_play_down_sanitizes_nan_inf_and_negative_inputs() {
     assert!(rt_clamped.force_down(&mut hp2).entered_ffyl);
     let _ = rt_clamped.step(2.5);
     assert!((rt_clamped.ffyl_remaining_ratio().unwrap() - 0.5).abs() < 1e-4);
+}
+
+#[test]
+fn host_play_down_large_dt_and_zero_duration_phases_carry_overshoot_cleanly() {
+    // 1. Single large dt (20.0s) traverses Downed (12.0s) -> BleedingOut (1.2s) -> Respawning (3.0s) -> Alive.
+    let mut cfg = HostPlayDownConfig::default();
+    cfg.respawn_station_location = [420.0, -180.0, 90.0];
+    let mut rt = HostPlayDownRuntime::new(cfg);
+    let mut hp = 100.0;
+    assert!(rt.force_down(&mut hp).entered_ffyl);
+    let ev = rt.step(20.0);
+    assert!(ev.bled_out);
+    assert!(ev.respawn_handoff.is_some());
+    assert_eq!(
+        ev.respawn_restore_fractions,
+        Some((RESPAWN_HEALTH_FRACTION, RESPAWN_SHIELD_FRACTION))
+    );
+    assert_eq!(rt.phase(), DownPhase::Alive);
+    assert_eq!(rt.respawn_count(), 1);
+
+    // 2. Zero-duration BleedingOut and Respawning complete on the exact tick FFYL expires.
+    let zero_cfg = HostPlayDownConfig {
+        base_ffyl_duration_sec: 4.0,
+        min_ffyl_duration_sec: 4.0,
+        bleed_out_anim_sec: 0.0,
+        respawn_hold_sec: 0.0,
+        ..HostPlayDownConfig::default()
+    };
+    let mut rt_zero = HostPlayDownRuntime::new(zero_cfg);
+    let mut hp_z = 50.0;
+    assert!(rt_zero.force_down(&mut hp_z).entered_ffyl);
+    let ev_z = rt_zero.step(4.0);
+    assert!(ev_z.bled_out);
+    assert!(ev_z.respawn_handoff.is_some());
+    assert_eq!(rt_zero.phase(), DownPhase::Alive);
+    assert_eq!(rt_zero.respawn_count(), 1);
 }

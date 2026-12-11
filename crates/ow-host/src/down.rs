@@ -662,8 +662,17 @@ pub struct HostPlayDownEvent {
     pub second_wind: Option<(f32, f32)>,
     /// True on the tick that expired FFYL and transitioned `Downed -> BleedingOut`.
     pub bled_out: bool,
-    /// Populated when New-U reconstruction completes (`Respawning -> Alive`), with full health & shield restore.
+    /// Populated when New-U reconstruction completes (`Respawning -> Alive`).
+    ///
+    /// Note: unlike the VM-backed [`DownController`], [`HostPlayDownRuntime`] has no live `World`
+    /// heap or absolute pool values; therefore `handoff.restored_health` / `handoff.restored_shield`
+    /// carry normalized fractions (`0.0..=1.0` over `max_* = Some(1.0)`) and `teleport_dest` /
+    /// `exit_point` are detached stand-in [`ObjRef`]s. Callers applying host health/shield pools
+    /// should multiply by their max pools using [`Self::respawn_restore_fractions`].
     pub respawn_handoff: Option<RespawnHandoff>,
+    /// `Some((health_fraction, shield_fraction))` = `Some((respawn_health_fraction, respawn_shield_fraction))`
+    /// when New-U reconstruction completes (`Respawning -> Alive`), matching [`Self::second_wind`].
+    pub respawn_restore_fractions: Option<(f32, f32)>,
 }
 
 fn sanitize_positive_f32(v: f32, fallback: f32) -> f32 {
@@ -774,9 +783,14 @@ impl HostPlayDownRuntime {
         self.phase
     }
 
-    /// Movement, camera, and input constraints for the current phase (delegates to [`DownConstraints::for_phase`]).
+    /// Movement, camera, and input constraints for the current phase (delegates to [`DownConstraints::for_phase`],
+    /// setting `pawn_hidden = true` during [`DownPhase::Respawning`] to match [`HostDownState::constraints`]).
     pub fn constraints(&self) -> DownConstraints {
-        DownConstraints::for_phase(self.phase, &self.config.down_config, false)
+        DownConstraints::for_phase(
+            self.phase,
+            &self.config.down_config,
+            self.phase == DownPhase::Respawning,
+        )
     }
 
     /// Remaining FFYL bleed-out fraction in `0.0..=1.0` while `DownPhase::Downed`, or `None` in all other phases.
@@ -858,6 +872,9 @@ impl HostPlayDownRuntime {
     }
 
     /// Advances FFYL bleed-out, Second Wind flash decay, consecutive-down decay reset, and New-U respawn timers.
+    ///
+    /// Carries unused `dt` across phase boundaries (`Downed -> BleedingOut -> Respawning -> Alive`) in a
+    /// bounded loop so large ticks, frame hitches, and zero-duration phases advance cleanly without losing time.
     pub fn step(&mut self, dt: f32) -> HostPlayDownEvent {
         if !dt.is_finite() || dt <= 0.0 {
             return HostPlayDownEvent::default();
@@ -866,43 +883,64 @@ impl HostPlayDownRuntime {
         self.second_wind_flash_sec = (self.second_wind_flash_sec - dt).max(0.0);
 
         let mut event = HostPlayDownEvent::default();
-        match self.phase {
-            DownPhase::Alive => {
-                if self.recent_downs > 0 {
-                    self.time_since_last_down_sec =
-                        (self.time_since_last_down_sec + dt).min(self.config.ffyl_decay_reset_sec);
-                    if self.time_since_last_down_sec >= self.config.ffyl_decay_reset_sec {
-                        self.recent_downs = 0;
-                        self.time_since_last_down_sec = 0.0;
+        let mut remaining_dt = dt;
+        // At most 4 transitions are possible in one step: Downed -> BleedingOut -> Respawning -> Alive.
+        for _ in 0..4 {
+            match self.phase {
+                DownPhase::Alive => {
+                    if self.recent_downs > 0 && remaining_dt > 0.0 {
+                        self.time_since_last_down_sec = (self.time_since_last_down_sec + remaining_dt)
+                            .min(self.config.ffyl_decay_reset_sec);
+                        if self.time_since_last_down_sec >= self.config.ffyl_decay_reset_sec {
+                            self.recent_downs = 0;
+                            self.time_since_last_down_sec = 0.0;
+                        }
+                    }
+                    break;
+                }
+                DownPhase::Downed => {
+                    if remaining_dt >= self.ffyl_remaining_sec {
+                        remaining_dt = (remaining_dt - self.ffyl_remaining_sec).max(0.0);
+                        self.ffyl_remaining_sec = 0.0;
+                        self.phase = DownPhase::BleedingOut;
+                        self.phase_elapsed_sec = 0.0;
+                        event.bled_out = true;
+                    } else {
+                        self.ffyl_remaining_sec = (self.ffyl_remaining_sec - remaining_dt).max(0.0);
+                        break;
                     }
                 }
-            }
-            DownPhase::Downed => {
-                self.ffyl_remaining_sec = (self.ffyl_remaining_sec - dt).max(0.0);
-                if self.ffyl_remaining_sec <= 0.0 {
-                    self.phase = DownPhase::BleedingOut;
-                    self.phase_elapsed_sec = 0.0;
-                    event.bled_out = true;
+                DownPhase::BleedingOut => {
+                    let needed = (self.config.bleed_out_anim_sec - self.phase_elapsed_sec).max(0.0);
+                    if remaining_dt >= needed {
+                        remaining_dt = (remaining_dt - needed).max(0.0);
+                        self.phase = DownPhase::Respawning;
+                        self.phase_elapsed_sec = 0.0;
+                    } else {
+                        self.phase_elapsed_sec += remaining_dt;
+                        break;
+                    }
                 }
-            }
-            DownPhase::BleedingOut => {
-                self.phase_elapsed_sec += dt;
-                if self.phase_elapsed_sec >= self.config.bleed_out_anim_sec {
-                    self.phase = DownPhase::Respawning;
-                    self.phase_elapsed_sec = 0.0;
-                }
-            }
-            DownPhase::Respawning => {
-                self.phase_elapsed_sec += dt;
-                if self.phase_elapsed_sec >= self.config.respawn_hold_sec {
-                    self.phase = DownPhase::Alive;
-                    self.phase_elapsed_sec = 0.0;
-                    self.ffyl_remaining_sec = 0.0;
-                    self.ffyl_total_sec = 0.0;
-                    self.recent_downs = 0;
-                    self.time_since_last_down_sec = 0.0;
-                    self.respawn_count = self.respawn_count.saturating_add(1);
-                    event.respawn_handoff = Some(self.build_respawn_handoff());
+                DownPhase::Respawning => {
+                    let needed = (self.config.respawn_hold_sec - self.phase_elapsed_sec).max(0.0);
+                    if remaining_dt >= needed {
+                        remaining_dt = (remaining_dt - needed).max(0.0);
+                        self.phase = DownPhase::Alive;
+                        self.phase_elapsed_sec = 0.0;
+                        self.ffyl_remaining_sec = 0.0;
+                        self.ffyl_total_sec = 0.0;
+                        self.recent_downs = 0;
+                        self.time_since_last_down_sec = 0.0;
+                        self.respawn_count = self.respawn_count.saturating_add(1);
+                        event.respawn_handoff = Some(self.build_respawn_handoff());
+                        event.respawn_restore_fractions = Some((
+                            self.config.down_config.respawn_health_fraction,
+                            self.config.down_config.respawn_shield_fraction,
+                        ));
+                    } else {
+                        self.phase_elapsed_sec += remaining_dt;
+                        break;
+                    }
                 }
             }
         }
