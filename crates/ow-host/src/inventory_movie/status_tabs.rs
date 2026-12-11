@@ -1482,14 +1482,16 @@ impl StatusMenuTabState {
         changed
     }
 
-    /// Queues a description scroll delta (in lines; negative = PageUp, positive = PageDown) and
-    /// bumps `revision` so `Bl2MissionsDriver` updates `missions.missionSummary.description.scroll`.
+    /// Queues a description scroll delta (in lines; negative = PageUp, positive = PageDown),
+    /// accumulating into the cumulative scroll counter so multi-tick wheel bursts within one frame
+    /// coalesce without dropping ticks, and bumps `revision` so `Bl2MissionsDriver` updates
+    /// `missions.missionSummary.description.scroll`.
     pub fn scroll_mission_description(&mut self, lines: i32) -> bool {
         if lines == 0 {
             return false;
         }
         self.mission_scroll_seq = self.mission_scroll_seq.wrapping_add(1);
-        self.mission_scroll_delta = lines;
+        self.mission_scroll_delta = self.mission_scroll_delta.saturating_add(lines);
         self.revision = self.revision.wrapping_add(1);
         true
     }

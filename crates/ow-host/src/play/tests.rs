@@ -2998,15 +2998,32 @@ fn sm3_apply_status_menu_actions_sync_preservation_and_wheel_routing() {
     assert!(!ui.status_tabs().badass_rank().bonus_stats_enabled);
     assert_eq!(ui.status_tabs().challenges_panel(), ChallengesSubPanel::Challenges);
 
-    // `sync_status_menu_views` updates live player pose while preserving Map zoom, Badass [Q] toggle,
-    // and multi-mission list when live HUD has no mission string — with 0 churn on repeated identical calls!
+    // On a non-Map tab (`BadassRank`), `sync_status_menu_views` with a changing player pose MUST NOT
+    // churn `status_tabs` revision or trigger spurious non-Map Ruffle re-renders!
     let mut seeded = None;
     let pose = ViewPose {
         eye: [512.0, -256.0, 120.0],
         rotation: Rotator::new(0, 16384, 0),
         fly: false,
     };
+    let pose_moved = ViewPose {
+        eye: [768.0, 128.0, 120.0],
+        rotation: Rotator::new(0, 32768, 0),
+        fly: false,
+    };
     let zoom_saved = ui.status_tabs().map().zoom_percent;
+    sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", Some(pose), None, &inv_view);
+    let rev_on_badass = ui.status_tabs().combined_revision();
+    sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", Some(pose_moved), None, &inv_view);
+    assert_eq!(
+        ui.status_tabs().combined_revision(),
+        rev_on_badass,
+        "player pose changes while NOT on Map tab must produce 0 revision churn"
+    );
+
+    // Switching to `StatusMenuTab::Map` updates live player pose while preserving Map zoom, Badass [Q] toggle,
+    // and multi-mission list when live HUD has no mission string — with 0 churn on repeated identical calls!
+    apply_status_menu_actions(&mut ui, &[StatusMenuAction::SetTab(StatusMenuTab::Map)]);
     sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", Some(pose), None, &inv_view);
     assert!((ui.status_tabs().map().zoom_percent - zoom_saved).abs() < 1e-3);
     assert!(!ui.status_tabs().badass_rank().bonus_stats_enabled);
@@ -3018,6 +3035,6 @@ fn sm3_apply_status_menu_actions_sync_preservation_and_wheel_routing() {
     assert_eq!(
         ui.status_tabs().combined_revision(),
         rev_settled,
-        "repeated sync_status_menu_views with unchanged pose must cause 0 revision churn"
+        "repeated sync_status_menu_views with unchanged pose on Map tab must cause 0 revision churn"
     );
 }

@@ -5612,6 +5612,43 @@ pub fn apply_status_menu_actions(ui: &mut WindowedUiLayer, actions: &[StatusMenu
     }
 }
 
+/// Pushes quantized finite player position & compass heading into `MapTabView` (preserving
+/// zoom/pan/legend/landmarks cleanly).
+fn sync_map_live_pose(ui: &mut WindowedUiLayer, map_name: &str, view: Option<ViewPose>) {
+    let quantize_pos = |v: f32| {
+        if v.is_finite() {
+            (v * 10.0).round() * 0.1
+        } else {
+            0.0
+        }
+    };
+    let (player_position, compass_heading_deg) = match view {
+        Some(v) => {
+            let pos = [
+                quantize_pos(v.eye[0]),
+                quantize_pos(v.eye[1]),
+                quantize_pos(v.eye[2]),
+            ];
+            let raw_deg = (v.rotation.yaw as f32 * (360.0 / 65536.0)).rem_euclid(360.0);
+            let heading = if raw_deg.is_finite() {
+                (raw_deg * 2.0).round() * 0.5
+            } else {
+                0.0
+            };
+            (pos, heading)
+        }
+        None => ([0.0; 3], 0.0),
+    };
+    let map_label = if map_name.trim().is_empty() {
+        "Sanctuary".to_string()
+    } else {
+        map_name.trim().to_string()
+    };
+    let _ = ui
+        .status_tabs_mut()
+        .set_map_live_pose(map_label, player_position, compass_heading_deg);
+}
+
 /// Synchronizes live read-only `MapTabView`, `MissionLogTabView`, and `BadassRankTabView` snapshots
 /// plus initial level-based `MayaSkillTreeState` points into `ui.status_tabs_mut()` ONLY while
 /// StatusMenu is open, preserving 0-render idle stability via revision-guarded setters (lane A6;
@@ -5662,39 +5699,12 @@ pub fn sync_status_menu_views(
     // 1b. Sync equipped Siren Class Mod title & `+N` skill bonuses into MayaSkillTreeState (revision-guarded, 0 idle churn).
     let _ = ui.skill_tree_mut().sync_class_mod_from_inventory(inv_view);
 
-    // 2. MapTabView (quantized finite coordinates & heading so paused StatusMenu frames never churn).
-    let quantize_pos = |v: f32| {
-        if v.is_finite() {
-            (v * 10.0).round() * 0.1
-        } else {
-            0.0
-        }
-    };
-    let (player_position, compass_heading_deg) = match view {
-        Some(v) => {
-            let pos = [
-                quantize_pos(v.eye[0]),
-                quantize_pos(v.eye[1]),
-                quantize_pos(v.eye[2]),
-            ];
-            let raw_deg = (v.rotation.yaw as f32 * (360.0 / 65536.0)).rem_euclid(360.0);
-            let heading = if raw_deg.is_finite() {
-                (raw_deg * 2.0).round() * 0.5
-            } else {
-                0.0
-            };
-            (pos, heading)
-        }
-        None => ([0.0; 3], 0.0),
-    };
-    let map_label = if map_name.trim().is_empty() {
-        "Sanctuary".to_string()
-    } else {
-        map_name.trim().to_string()
-    };
-    let _ = ui
-        .status_tabs_mut()
-        .set_map_live_pose(map_label, player_position, compass_heading_deg);
+    // 2. MapTabView (quantized finite coordinates & heading — seeded once on first open, then
+    //    updated ONLY while on the Map tab so player pose changes never churn `status_tabs.revision`
+    //    or force Ruffle re-renders on other tabs).
+    if ui.active_status_tab() == StatusMenuTab::Map || ui.status_tabs().map().map_name.is_empty() {
+        sync_map_live_pose(ui, map_name, view);
+    }
 
     // 3. MissionLogTabView (derived from live HudSnapshot mission title/objectives & player level).
     let mission_text = hud
@@ -6942,8 +6952,9 @@ impl PlayDrawer {
                         if !next_tab.is_inventory() {
                             let _ = ui.set_inventory_hover(None, None);
                         }
-                        if prev_tab != next_tab {
-                            let _ = ui.clear_non_inventory_hover();
+                        let _ = ui.clear_non_inventory_hover();
+                        if next_tab == StatusMenuTab::Map {
+                            sync_map_live_pose(ui, &self.map_name, self.view);
                         }
                         if let Some(bridge) = self.action_bridge.as_ref() {
                             bridge.push_inventory_mouse(InventoryMouseCommand::SelectStatusTab(next_tab));
@@ -8197,6 +8208,9 @@ impl Drawer for PlayDrawer {
                     let _ = ui.set_inventory_hover(None, None);
                 }
                 let _ = ui.clear_non_inventory_hover();
+                if self.active_status_tab == StatusMenuTab::Map {
+                    sync_map_live_pose(ui, &self.map_name, self.view);
+                }
             }
             self.publish_skill_modifiers_if_changed();
         } else {

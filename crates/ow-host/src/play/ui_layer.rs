@@ -2345,6 +2345,12 @@ impl WindowedUiLayer {
                     "booting native BL2 Skills StatusMenu exceeded prewarm budget".to_string(),
                 );
             }
+            if self.skills_boot_failed {
+                let _ = player.close(handle, true);
+                self.skills_movie = None;
+                self.bl2_skills = None;
+                self.cached_skills_layer = None;
+            }
             self.hud_cache.invalidate();
         } else if freshly_loaded {
             self.hud_cache.invalidate();
@@ -2414,6 +2420,12 @@ impl WindowedUiLayer {
                 self.last_error = Some(
                     "booting native BL2 Map StatusMenu exceeded prewarm budget".to_string(),
                 );
+            }
+            if self.map_boot_failed {
+                let _ = player.close(handle, true);
+                self.map_movie = None;
+                self.bl2_map = None;
+                self.cached_map_layer = None;
             }
             self.hud_cache.invalidate();
         } else if freshly_loaded {
@@ -2486,6 +2498,12 @@ impl WindowedUiLayer {
                     "booting native BL2 MissionLog StatusMenu exceeded prewarm budget".to_string(),
                 );
             }
+            if self.missions_boot_failed {
+                let _ = player.close(handle, true);
+                self.missions_movie = None;
+                self.bl2_missions = None;
+                self.cached_missions_layer = None;
+            }
             self.hud_cache.invalidate();
         } else if freshly_loaded {
             self.hud_cache.invalidate();
@@ -2557,6 +2575,12 @@ impl WindowedUiLayer {
                 self.last_error = Some(
                     "booting native BL2 Challenges StatusMenu exceeded prewarm budget".to_string(),
                 );
+            }
+            if self.challenges_boot_failed {
+                let _ = player.close(handle, true);
+                self.challenges_movie = None;
+                self.bl2_challenges = None;
+                self.cached_challenges_layer = None;
             }
             self.hud_cache.invalidate();
         } else if freshly_loaded {
@@ -4099,17 +4123,23 @@ mod tests {
         assert!(!layer.is_bl2_challenges_ready());
         assert!(!layer.is_active_native_non_inventory_ready());
 
-        // Broken SWFs fail cleanly within prewarm budget without panicking, marking boot_failed.
+        // Broken SWFs fail cleanly within prewarm budget without panicking or leaking movie handles.
         layer.ensure_map_loaded((1280, 720));
         assert!(layer.map_boot_failed);
         assert!(!layer.is_bl2_map_ready());
+        assert!(!layer.has_bl2_map());
+        assert_eq!(layer.player().unwrap().movie_count(), 0);
 
         layer.ensure_missions_loaded((1280, 720));
         assert!(layer.missions_boot_failed);
         assert!(!layer.is_bl2_missions_ready());
+        assert!(!layer.has_bl2_missions());
+        assert_eq!(layer.player().unwrap().movie_count(), 0);
 
         layer.ensure_challenges_loaded((1280, 720));
         assert!(layer.challenges_boot_failed);
         assert!(!layer.is_bl2_challenges_ready());
+        assert!(!layer.has_bl2_challenges());
+        assert_eq!(layer.player().unwrap().movie_count(), 0);
     }
 }

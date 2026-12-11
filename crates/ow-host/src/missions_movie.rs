@@ -547,13 +547,20 @@ fn parse_hint_format(html: &str) -> (String, u32) {
     (color, size)
 }
 
+/// Returns the 1-based Scaleform row clip path (`<container>.selection{slot + 1}`) corresponding to
+/// 0-based visible window index `slot` (matching `SetTextEntry(container, slot + 1, ...)` and
+/// `NATIVE_MISSION_TEXT_LIST.md`).
+pub fn mission_row_clip_path(container: &str, slot_zero_based: usize) -> String {
+    format!("{container}.selection{}", slot_zero_based.saturating_add(1))
+}
+
 // ------------------------------------------------------------------------------------------------ hit-testing types
 
 /// Interactive hit-test targets sampled via `getBounds(_root)` on the native `"missionlog"` frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissionsHitTarget {
-    /// Visible mission entry in `missions.selections.selection{slot}` mapped to its index in
-    /// `MissionLogTabView::tracked_missions`.
+    /// Visible mission entry in 1-based `missions.selections.selection{slot + 1}` mapped to its
+    /// index in `MissionLogTabView::tracked_missions`.
     MissionEntry { source_index: usize },
     /// Top-bar ECHO navigation tab (`header.nav1..nav5`).
     NavTab(StatusMenuTab),
@@ -623,6 +630,7 @@ pub struct Bl2MissionsDriver {
     list_top: usize,
     can_scroll: bool,
     last_scroll_seq: u64,
+    last_scroll_total: i32,
     hovered_nav_tab: Option<usize>,
     hit_rects: Vec<MissionsHitRect>,
     last_sync_key: Option<MissionsSyncKey>,
@@ -648,7 +656,8 @@ impl Bl2MissionsDriver {
             list_top: 0,
             can_scroll: false,
             last_scroll_seq: 0,
-            hovered_nav_tab: None,
+            last_scroll_total: 0,
+            hovered_nav_tab: Option::None,
             hit_rects: Vec::new(),
             last_sync_key: None,
             settle_frames_remaining: 0,
@@ -770,7 +779,7 @@ impl Bl2MissionsDriver {
             return Ok(false);
         }
 
-        let (scroll_seq, scroll_delta) = tabs.mission_description_scroll();
+        let (scroll_seq, scroll_total) = tabs.mission_description_scroll();
         let sync_key = MissionsSyncKey {
             view_hash: hash_mission_view(tabs.mission_log()),
             selected_index: tabs.mission_selected_index(),
@@ -795,12 +804,17 @@ impl Bl2MissionsDriver {
                     && prev.scroll_seq != sync_key.scroll_seq
             });
             if only_scroll && scroll_seq != self.last_scroll_seq {
-                self.scroll_description(player, scroll_delta)?;
+                let delta = scroll_total.saturating_sub(self.last_scroll_total);
+                if delta != 0 {
+                    self.scroll_description(player, delta)?;
+                }
                 self.last_scroll_seq = scroll_seq;
+                self.last_scroll_total = scroll_total;
             } else {
                 let records = mission_records_from_tab_view(tabs.mission_log());
                 self.sync_records(player, &records, tabs.mission_log(), tabs.mission_selected_index())?;
                 self.last_scroll_seq = scroll_seq;
+                self.last_scroll_total = scroll_total;
                 self.refresh_hit_targets(player)?;
             }
             self.last_sync_key = Some(sync_key);
@@ -1238,7 +1252,8 @@ impl Bl2MissionsDriver {
 
     // -------------------------------------------------------------------------------------------- getBounds hit-testing
 
-    /// Samples live `getBounds(_root)` for visible mission rows (`missions.selections.selection{slot}`),
+    /// Samples live `getBounds(_root)` for visible mission rows (1-based
+    /// `missions.selections.selection{slot + 1}` matching `SetTextEntry(container, slot + 1, ...)`),
     /// header navigation tabs (`header.nav1..nav5`), and `header.pcCloseButton`.
     pub fn refresh_hit_targets(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
         self.hit_rects.clear();
@@ -1249,7 +1264,7 @@ impl Bl2MissionsDriver {
             let Some(source_index) = self.rows[self.list_top + slot].source_index() else {
                 continue;
             };
-            let path = format!("{}.selection{slot}", self.bundle.list.container);
+            let path = mission_row_clip_path(&self.bundle.list.container, slot);
             if let Some(b) = self.read_bounds_root(player, &path)? {
                 self.hit_rects.push(MissionsHitRect {
                     target: MissionsHitTarget::MissionEntry { source_index },
@@ -1866,6 +1881,18 @@ mod tests {
             AsValue::Number(4.0)
         );
 
+        // Multi-tick scroll coalescing (e.g. two PageDown/wheel ticks in one frame) applies the sum cleanly.
+        assert!(tabs.scroll_mission_description(1));
+        assert!(tabs.scroll_mission_description(1));
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "missions.missionSummary.description.scroll")
+                .unwrap(),
+            AsValue::Number(6.0),
+            "two +1 scroll ticks before a single render must coalesce to +2 (4 -> 6)"
+        );
+
         // Select second mission and track it.
         assert!(tabs.move_mission_selection(1));
         assert!(tabs.track_selected_mission());
@@ -1874,6 +1901,12 @@ mod tests {
             player.get_variable(handle, "rec_active_slot").unwrap(),
             AsValue::Number(3.0)
         );
+
+        // Verify 1-based row clip paths align with SetTextEntry's 1-based slots:
+        // slot 0 = category divider -> selection1, slot 1 = first mission -> selection2, slot 2 = second -> selection3.
+        assert_eq!(mission_row_clip_path("missions.selections", 0), "missions.selections.selection1");
+        assert_eq!(mission_row_clip_path("missions.selections", 1), "missions.selections.selection2");
+        assert_eq!(mission_row_clip_path("missions.selections", 2), "missions.selections.selection3");
     }
 
     #[test]
