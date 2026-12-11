@@ -194,6 +194,7 @@ impl Simulation for SliceGateSimulation {
             ffyl_remaining_ratio: None,
             second_wind_active: false,
             status_toast: None,
+            ..Snapshot::default()
         })
     }
 }

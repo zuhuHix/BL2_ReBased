@@ -22,6 +22,7 @@ use std::borrow::Cow;
 use crate::inventory_movie::StatusMenuTab;
 use crate::movement::walk::Segment;
 use crate::play::step_seconds;
+use crate::vendor_movie::VendorMovieTab;
 
 /// Per-segment gameplay action triggers beyond `Segment::jump` and `Segment::fire` (fired on the
 /// segment's first simulation tick, matching `Segment::jump`).
@@ -79,6 +80,18 @@ pub struct SegmentActions {
     pub second_wind: bool,
     /// Spawn Sanctuary firing-range target dummy and hostile skirmisher on first tick (lane SL3; UNVERIFIED).
     pub spawn_range_targets: bool,
+    /// Trigger immediate FFYL Give Up (`Downed -> BleedingOut`) on first tick (Wave 2, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); UNVERIFIED).
+    pub give_up: bool,
+    /// Open the nearest Sanctuary vending machine regardless of distance on first tick (Wave 2,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+    pub vendor_open: bool,
+    /// Switch the open vending machine tab (`buy`, `buyback`, `sell`) on first tick (Wave 2,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+    pub vendor_tab: Option<VendorMovieTab>,
+    /// Toggle the Pause Menu open/closed on first tick (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// UNVERIFIED).
+    pub pause_toggle: bool,
 }
 
 impl SegmentActions {
@@ -111,6 +124,10 @@ impl SegmentActions {
             force_down: false,
             second_wind: false,
             spawn_range_targets: false,
+            give_up: false,
+            vendor_open: false,
+            vendor_tab: None,
+            pause_toggle: false,
         }
     }
 
@@ -142,6 +159,10 @@ impl SegmentActions {
             || self.force_down
             || self.second_wind
             || self.spawn_range_targets
+            || self.give_up
+            || self.vendor_open
+            || self.vendor_tab.is_some()
+            || self.pause_toggle
     }
 }
 
@@ -213,6 +234,9 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 | "force_down"
                 | "second_wind"
                 | "spawn_range_targets"
+                | "give_up"
+                | "vendor_open"
+                | "pause"
         )
     {
         let mut jump = false;
@@ -251,9 +275,12 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 "force_down" => extra.force_down = true,
                 "second_wind" => extra.second_wind = true,
                 "spawn_range_targets" => extra.spawn_range_targets = true,
+                "give_up" => extra.give_up = true,
+                "vendor_open" => extra.vendor_open = true,
+                "pause" => extra.pause_toggle = true,
                 other => {
                     return Err(format!(
-                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, mission_*, force_down, second_wind, spawn_range_targets, or wait)"
+                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, mission_*, force_down, second_wind, spawn_range_targets, give_up, vendor_open, pause, or wait)"
                     ));
                 }
             }
@@ -435,6 +462,44 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             seg,
             SegmentActions {
                 skill_cursor: delta,
+                ..SegmentActions::none()
+            },
+        )));
+    }
+    if head == "vendor_tab" {
+        let rest: Vec<&str> = words.collect();
+        let Some(tab_word) = rest.first() else {
+            return Some(Err(bad("vendor_tab requires a tab name (buy, buyback, sell)")));
+        };
+        let tab = match tab_word.to_ascii_lowercase().as_str() {
+            "buy" => VendorMovieTab::Buy,
+            "buyback" | "buy_back" => VendorMovieTab::BuyBack,
+            "sell" => VendorMovieTab::Sell,
+            _ => {
+                return Some(Err(bad("vendor_tab must be one of buy, buyback, sell")));
+            }
+        };
+        let (seconds, name_words) = if let Some(sec_word) = rest.get(1)
+            && let Ok(secs) = sec_word.parse::<f64>()
+        {
+            if !(secs.is_finite() && secs >= 0.0) {
+                return Some(Err(bad("seconds must be finite and >= 0")));
+            }
+            (secs, &rest[2..])
+        } else {
+            (step_seconds(), &rest[1..])
+        };
+        let name = if name_words.is_empty() {
+            format!("vendor_tab {}", tab_word.to_ascii_lowercase())
+        } else {
+            name_words.join(" ")
+        };
+        let mut seg = Segment::new("", seconds, 0.0, 0.0, false, 0);
+        seg.name = Cow::Owned(name);
+        return Some(Ok((
+            seg,
+            SegmentActions {
+                vendor_tab: Some(tab),
                 ..SegmentActions::none()
             },
         )));
@@ -714,6 +779,36 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             "spawn_range_targets",
             SegmentActions {
                 spawn_range_targets: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "give_up" => (
+            "give_up",
+            SegmentActions {
+                give_up: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "vendor_open" => (
+            "vendor_open",
+            SegmentActions {
+                vendor_open: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "pause" => (
+            "pause",
+            SegmentActions {
+                pause_toggle: true,
                 ..SegmentActions::none()
             },
             false,

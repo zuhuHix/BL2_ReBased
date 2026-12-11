@@ -1759,6 +1759,66 @@ fn play(
                 );
             }
         }
+        let map_upk = map_file.clone().or_else(|| {
+            ow_core::install::resolve(&install.cooked, &format!("{map}.upk"))
+                .ok()
+                .flatten()
+        });
+        let vendor_started = Instant::now();
+        match ow_assets::swf_movie::prepare_vending_machine_swf_bundle(
+            &install.root,
+            map_upk.as_deref(),
+        ) {
+            Ok(vendor_bundle) => {
+                println!(
+                    "vendor ui: queued native BL2 UI_VendingMachine ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
+                    vendor_bundle.movies.len(),
+                    vendor_bundle.virtual_assets.len(),
+                    vendor_bundle.vending_swf.len() / 1024,
+                    millis(vendor_started.elapsed()),
+                );
+                let mut layer = ui_layer.unwrap_or_else(WindowedUiLayer::new);
+                layer.queue_bl2_vendor_movie(
+                    ow_ui::movie::MovieDescriptor::new(
+                        "UI_VendingMachine/VendingMachineInterface.swf",
+                        vendor_bundle.vending_swf,
+                    ),
+                    vendor_bundle.virtual_assets,
+                );
+                ui_layer = Some(layer);
+            }
+            Err(e) => {
+                println!(
+                    "vendor ui: native BL2 UI_VendingMachine unavailable ({e}); using fallback overlay"
+                );
+            }
+        }
+        let pause_started = Instant::now();
+        match ow_assets::swf_movie::prepare_pause_menu_swf_bundle(&install.root) {
+            Ok(pause_bundle) => {
+                println!(
+                    "pause ui: queued native BL2 TitleMenusClik ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
+                    pause_bundle.movies.len(),
+                    pause_bundle.virtual_assets.len(),
+                    pause_bundle.pause_swf.len() / 1024,
+                    millis(pause_started.elapsed()),
+                );
+                let mut layer = ui_layer.unwrap_or_else(WindowedUiLayer::new);
+                layer.queue_bl2_pause_movie(
+                    ow_ui::movie::MovieDescriptor::new(
+                        "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
+                        pause_bundle.pause_swf,
+                    ),
+                    pause_bundle.virtual_assets,
+                );
+                ui_layer = Some(layer);
+            }
+            Err(e) => {
+                println!(
+                    "pause ui: native BL2 TitleMenusClik unavailable ({e}); using fallback overlay"
+                );
+            }
+        }
         if let Some(layer) = ui_layer {
             drawer = drawer.with_ui(layer);
         }
@@ -1896,10 +1956,10 @@ fn play(
         let down_runtime = ow_host::down::HostPlayDownRuntime::new(ow_host::down::HostPlayDownConfig {
             respawn_station_location: spawn_location,
             respawn_station_rotation: spawn_rotation,
-            ..ow_host::down::HostPlayDownConfig::default()
+            ..ow_host::down::HostPlayDownConfig::bl2_live_timings()
         });
         println!(
-            "sanctuary slice: Fire Mission {:?} (extracted={}) wired at {} + New-U respawn at spawn",
+            "sanctuary slice: Fire Mission {:?} (extracted={}) wired at {} + New-U respawn at spawn (BL2 live timings)",
             mission.mission_title(),
             mission.definition().is_some(),
             marcus_source,
@@ -1908,6 +1968,21 @@ fn play(
     } else {
         None
     };
+    let extracted_challenges = match ow_assets::challenges::extract_challenges_from_cooked(&install.cooked) {
+        Ok(defs) => {
+            println!(
+                "challenges: extracted {} ChallengeDefinition entries from Startup.upk",
+                defs.len()
+            );
+            defs
+        }
+        Err(e) => {
+            println!(
+                "challenges: Startup.upk challenge extraction unavailable ({e}); using empty fallback"
+            );
+            Vec::new()
+        }
+    };
     let mut sim = PlayWorld::new(collision.world, mover, None, Rc::clone(&stats))
         .with_gun(gun, labels, !scripted)
         .with_action_bridge(action_bridge.clone())
@@ -1915,7 +1990,11 @@ fn play(
         .with_loot(loot_state)
         .with_vendors(vendors_state)
         .with_inventory(inventory_state)
+        .with_map_name(map.clone())
         .with_fov_deg(window.fov_deg);
+    if !extracted_challenges.is_empty() {
+        sim = sim.with_extracted_challenges(&extracted_challenges);
+    }
     if let Some((sanctuary_mission, host_down_runtime)) = sanctuary_slice_wiring {
         sim = sim
             .with_sanctuary_mission(sanctuary_mission)

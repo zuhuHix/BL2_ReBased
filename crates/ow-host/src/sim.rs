@@ -22,12 +22,14 @@ use ow_ui::movie::AsValue;
 use crate::anim::arms::ArmsAction;
 use crate::anim::pawns::WorldPawnSnapshot;
 use crate::doors::{DoorAudioCue, DoorTransformUpdate};
-use crate::down::DownPhase;
+use crate::down::{DownCameraOverlay, DownPhase, STANDING_EYE_HEIGHT};
 use crate::hud_movie::MissionTrackerState;
 use crate::inventory::{InventoryDragTarget, InventoryOverlayView};
-use crate::inventory_movie::{MissionLogTabView, StatusMenuTab};
+use crate::inventory_movie::{BadassRankTabView, MissionLogTabView, StatusMenuTab};
 use crate::loadout::{LoadoutSlot, WeaponFamily};
 use crate::loot::{LootBeamVisual, LootTransformUpdate};
+use crate::pause_movie::PauseMenuState;
+use crate::postprocess::DownPostProcessParams;
 use crate::vendors::VendorOverlayView;
 use crate::vfx::PhaselockOrb;
 
@@ -149,6 +151,8 @@ pub enum StatusMenuAction {
     BadassToggleBonusStats,
     /// Switch active sub-panel on the Challenges / Badass Rank screen (`Left`/`Right`; lane SM3; UNVERIFIED).
     ChallengesTogglePanel,
+    /// Move Challenges list selection cursor (`-1` up, `+1` down, page jumps; Wave 2; UNVERIFIED).
+    ChallengesMoveSelection(i8),
 }
 
 /// One-shot Wave-2 gameplay action presses gathered since the last step (lane H-PLAY-SYNC, extended by G4/I2/P5).
@@ -391,6 +395,32 @@ pub struct Snapshot {
     /// Optional top-center transient status toast text (mission accepted/completed, FFYL, Second Wind, New-U;
     /// lane SL3; **UNVERIFIED**).
     pub status_toast: Option<String>,
+    /// Optional FFYL sub-prompt override (e.g. `"HOLD [E] TO GIVE UP"` with progress bar while holding Give Up;
+    /// `None` preserves native Scaleform `"Get a Kill to Revive!"`; Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED**).
+    pub injured_tip: Option<String>,
+    /// Progressive GPU post-process parameters for FFYL / Bleed-Out / Death Cam / New-U / Second Wind
+    /// (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub down_post_process: DownPostProcessParams,
+    /// Camera eye-height, Dutch roll, and 3rd-person death camera pull-back overlay for the current down phase
+    /// (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub down_camera: DownCameraOverlay,
+    /// Active interactive Pause Menu state when open, or `None` during normal play (Wave 2, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub pause_menu: Option<PauseMenuState>,
+    /// Updated Badass Rank / Challenges tab view populated from extracted `Startup.upk` `ChallengeDefinition`
+    /// exports (`Some` only when revision advances; Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub badass_rank_view: Option<BadassRankTabView>,
+}
+
+fn default_down_camera() -> DownCameraOverlay {
+    DownCameraOverlay {
+        eye_height_uu: STANDING_EYE_HEIGHT,
+        roll_radians: 0.0,
+        pull_back_uu: 0.0,
+        pull_up_uu: 0.0,
+        orbit_yaw_radians: 0.0,
+    }
 }
 
 impl Default for Snapshot {
@@ -430,6 +460,11 @@ impl Default for Snapshot {
             ffyl_remaining_ratio: None,
             second_wind_active: false,
             status_toast: None,
+            injured_tip: None,
+            down_post_process: DownPostProcessParams::default(),
+            down_camera: default_down_camera(),
+            pause_menu: None,
+            badass_rank_view: None,
         }
     }
 }
@@ -643,6 +678,11 @@ impl Simulation for StubWorld {
             ffyl_remaining_ratio: None,
             second_wind_active: false,
             status_toast: None,
+            injured_tip: None,
+            down_post_process: DownPostProcessParams::default(),
+            down_camera: default_down_camera(),
+            pause_menu: None,
+            badass_rank_view: None,
         })
     }
 }
@@ -670,6 +710,10 @@ const _: fn() = || {
     is_send::<StatusMenuAction>();
     is_send::<MissionLogTabView>();
     is_send::<MissionTrackerState>();
+    is_send::<BadassRankTabView>();
+    is_send::<DownPostProcessParams>();
+    is_send::<DownCameraOverlay>();
+    is_send::<PauseMenuState>();
     is_send::<SimError>();
 };
 

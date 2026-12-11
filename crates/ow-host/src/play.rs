@@ -61,7 +61,10 @@ use crate::audio::cues::{AudioBridgeStats, PlayAudioBridge};
 use crate::bsp_draw::BspRenderer;
 use crate::camera::{Controls, FlyCamera, PITCH_LIMIT};
 use crate::doors::{DoorAudioCue, DoorTransformUpdate, DoorsState};
-use crate::down::{DownConfig, DownConstraints, DownPhase, HostPlayDownRuntime};
+use crate::down::{
+    DownCameraOverlay, DownConfig, DownConstraints, DownPhase, HOST_PLAY_GIVE_UP_HOLD_SEC,
+    HostPlayDownRuntime, compute_new_u_fee,
+};
 use crate::draw::DrawPlan;
 use crate::frame::{self, Mat4, Placement, rotator_axes};
 use crate::gear_visuals::GearVisualSpec;
@@ -71,9 +74,9 @@ use crate::inventory::{
     InventoryAddResult, InventoryDragTarget, InventoryNavDir, InventoryOverlayView, InventoryState,
 };
 use crate::inventory_movie::{
-    Bl2InventoryDriver, InventoryVisualLayout, MissionEntryView,
+    BadassRankTabView, Bl2InventoryDriver, InventoryVisualLayout, MissionEntryView,
     MissionLogTabView, MissionObjectiveView, SKILL_TRAINING_LEVEL, STATUS_MENU_STAGE_HEIGHT,
-    STATUS_MENU_STAGE_WIDTH, StatusMenuTab, status_tabs::earned_points_for_level,
+    STATUS_MENU_STAGE_WIDTH, StatusMenuTab, status_tabs::{ChallengesSubPanel, earned_points_for_level},
 };
 use crate::inventory_scene::{InventoryMayaStage, MayaStageConfig, PreparedMayaAssets};
 use crate::inventory_thumbs::{
@@ -81,7 +84,8 @@ use crate::inventory_thumbs::{
     ThumbGearAssembler,
 };
 use crate::lighting::{DynamicLight, PostProcessSettings};
-use crate::postprocess::InventoryBackdropParams;
+use crate::pause_movie::{PauseMenuAction, PauseMenuState};
+use crate::postprocess::{DownPostProcessParams, InventoryBackdropParams};
 use crate::loadout::{
     LoadoutSlot, MAX_LOADOUT_SLOTS, PHASELOCK_COOLDOWN_SECONDS, PHASELOCK_DURATION_SECONDS,
     PhaselockCastResult, PhaselockPlayState, PhaselockTargetCandidate, PlayLoadout, WeaponFamily,
@@ -122,7 +126,10 @@ use crate::sim::{
 };
 use crate::skill_effects::LiveMayaSkillModifiers;
 use crate::terrain_draw::TerrainRenderer;
-use crate::vendors::{VendorOverlayView, VendorTransactionContext, VendorsState, family_index};
+use crate::vendor_movie::{VendorClickAction, VendorMovieTab};
+use crate::vendors::{
+    VendorOverlayView, VendorTab, VendorTransactionContext, VendorsState, family_index,
+};
 use crate::vfx::{PhaselockOrb, VfxRenderer, VfxState};
 use crate::viewmodel::{LoadoutVisuals, WeaponVisualSlot};
 use crate::weapon::{Gun, PawnTarget, RangeSource, Shot, ShotHit, WeaponSpec, WeaponStats};
@@ -1149,21 +1156,89 @@ pub struct ActionBridge {
     pending_inv_mouse: Arc<Mutex<Vec<InventoryMouseCommand>>>,
     pending_status_actions: Arc<Mutex<Vec<StatusMenuAction>>>,
     pending_skill_modifiers: Arc<Mutex<Option<LiveMayaSkillModifiers>>>,
+    pending_vendor_clicks: Arc<Mutex<Vec<VendorClickAction>>>,
+    pending_pause_clicks: Arc<Mutex<Vec<usize>>>,
     modal_open: Arc<AtomicBool>,
     ads_held: Arc<AtomicBool>,
+    interact_held: Arc<AtomicBool>,
+    restore_grab_requested: Arc<AtomicBool>,
     projectile_visuals: Arc<Mutex<ProjectileVisualFrame>>,
 }
 
 impl ActionBridge {
-    /// Records whether a modal overlay (Vendor or Inventory) is currently open so [`InputCollector`]
-    /// releases cursor grab smoothly while the menu is open and restores play on close.
+    /// Records whether a modal overlay (Vendor, Inventory, or Pause Menu) is currently open so
+    /// [`InputCollector`] releases cursor grab smoothly while the menu is open and restores play on close.
     pub fn set_modal_open(&self, open: bool) {
         self.modal_open.store(open, Ordering::Relaxed);
     }
 
-    /// True when a modal overlay (Vendor or Inventory) is open and wants the cursor released.
+    /// True when a modal overlay (Vendor, Inventory, or Pause Menu) is open and wants the cursor released.
     pub fn is_modal_open(&self) -> bool {
         self.modal_open.load(Ordering::Relaxed)
+    }
+
+    /// Requests that [`InputCollector`] re-capture the cursor once modal menus close (e.g. Pause -> Resume).
+    pub fn request_grab_restore(&self) {
+        self.restore_grab_requested.store(true, Ordering::Relaxed);
+    }
+
+    /// True if a cursor grab restore was requested by a resumed modal menu.
+    pub fn is_grab_restore_requested(&self) -> bool {
+        self.restore_grab_requested.load(Ordering::Relaxed)
+    }
+
+    /// Consumes a pending cursor grab restore request.
+    pub fn take_grab_restore(&self) -> bool {
+        self.restore_grab_requested.swap(false, Ordering::Relaxed)
+    }
+
+    /// Clears any pending cursor grab restore request (e.g. on focus loss).
+    pub fn clear_grab_restore(&self) {
+        self.restore_grab_requested.store(false, Ordering::Relaxed);
+    }
+
+    /// Publishes whether the interact key (`[E]`) is currently held (used for FFYL Give Up hold).
+    pub fn set_interact_held(&self, held: bool) {
+        self.interact_held.store(held, Ordering::Relaxed);
+    }
+
+    /// True while the interact key (`[E]`) is held.
+    pub fn is_interact_held(&self) -> bool {
+        self.interact_held.load(Ordering::Relaxed)
+    }
+
+    /// Queues a native Scaleform Vending Machine mouse click action for [`PlayWorld::step`].
+    pub fn push_vendor_click(&self, action: VendorClickAction) {
+        if let Ok(mut queue) = self.pending_vendor_clicks.lock()
+            && queue.len() < 64
+        {
+            queue.push(action);
+        }
+    }
+
+    /// Drains queued native Scaleform Vending Machine mouse click actions.
+    pub fn take_vendor_clicks(&self) -> Vec<VendorClickAction> {
+        match self.pending_vendor_clicks.lock() {
+            Ok(mut queue) => std::mem::take(&mut *queue),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Queues a Pause Menu entry index click for [`PlayWorld::step`].
+    pub fn push_pause_click(&self, index: usize) {
+        if let Ok(mut queue) = self.pending_pause_clicks.lock()
+            && queue.len() < 64
+        {
+            queue.push(index);
+        }
+    }
+
+    /// Drains queued Pause Menu entry index clicks.
+    pub fn take_pause_clicks(&self) -> Vec<usize> {
+        match self.pending_pause_clicks.lock() {
+            Ok(mut queue) => std::mem::take(&mut *queue),
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Publishes whether the player is currently holding right mouse button to aim down sights (lane W2B).
@@ -1377,6 +1452,8 @@ pub struct InputCollector {
     arrow_down: bool,
     /// The trigger was pressed since the last message (a click shorter than a frame still counts).
     fire_press: bool,
+    /// Interact (`E`) held state for FFYL Give Up hold progression (Wave 2).
+    interact_held: bool,
     /// Interact (`E`), reload (`R`), and Phaselock (`F`) presses latched since the last message (lane H-PLAY-SYNC).
     interact: bool,
     reload: bool,
@@ -1454,13 +1531,19 @@ impl InputCollector {
         actions
     }
 
-    /// True when an open modal menu (Inventory or Vendor) wants cursor grab released (lane INV3).
+    /// True when an open modal menu (Inventory, Vendor, or Pause Menu) wants cursor grab released (lanes INV3/Wave 2).
     pub fn wants_cursor_released(&self) -> bool {
         self.action_bridge.as_ref().is_some_and(ActionBridge::is_modal_open)
     }
 
     pub fn wants_grab(&self) -> bool {
-        self.want_grab && !self.wants_cursor_released()
+        let want = self.want_grab
+            || (self.interactive
+                && self
+                    .action_bridge
+                    .as_ref()
+                    .is_some_and(ActionBridge::is_grab_restore_requested));
+        want && !self.wants_cursor_released()
     }
 
     /// Whether temporary right-click drag-look is active while the cursor is ungrabbed.
@@ -1634,6 +1717,10 @@ impl InputCollector {
             KeyCode::Enter | KeyCode::NumpadEnter if press => self.ui_confirm = true,
             KeyCode::KeyE => {
                 self.held.up = down;
+                self.interact_held = down;
+                if let Some(bridge) = &self.action_bridge {
+                    bridge.set_interact_held(down);
+                }
                 if press {
                     self.interact = true;
                 }
@@ -1728,8 +1815,11 @@ impl InputCollector {
         self.arrow_down = false;
         self.drag_look = false;
         self.ads_held = false;
+        self.interact_held = false;
         if let Some(bridge) = &self.action_bridge {
             bridge.set_ads_held(false);
+            bridge.set_interact_held(false);
+            bridge.clear_grab_restore();
         }
         self.turn = [0.0; 2];
         self.interact = false;
@@ -1804,10 +1894,14 @@ impl InputCollector {
         out.fire = self.held.fire || pressed;
         out.jump = std::mem::take(&mut self.jump);
         if let Some(bridge) = &self.action_bridge {
+            if bridge.take_grab_restore() && self.interactive {
+                self.want_grab = true;
+            }
             if self.wants_cursor_released() {
                 self.ads_held = false;
             }
             bridge.set_ads_held(self.ads_held);
+            bridge.set_interact_held(self.interact_held);
             let mut actions = PlayActions::new(
                 std::mem::take(&mut self.interact),
                 std::mem::take(&mut self.reload),
@@ -2081,12 +2175,37 @@ pub struct PlayWorld {
     host_down_owns_constraints: bool,
     /// Transient top-center status toast `(text, remaining_seconds)` (lane SL3; **UNVERIFIED** host stand-in).
     status_toast: Option<(String, f32)>,
+    /// Previous step's pawn center location for smooth FFYL / Death Camera interpolation (Wave 2).
+    prev_location: V3,
+    /// Initial map spawn location/rotation used by Pause Menu -> Return to Sanctuary (Wave 2).
+    spawn_location: V3,
+    spawn_rotation: Rotator,
+    /// Active map display label shown in Pause Menu header (Wave 2).
+    map_label: String,
+    /// Fixed-step accumulated gameplay simulation time in seconds for FFYL post-process & camera curves (Wave 2).
+    sim_time_sec: f32,
+    /// Whether interact (`[E]`) is currently held for FFYL Give Up progression (Wave 2).
+    interact_held: bool,
+    /// Interactive Pause Menu state (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pause_menu: PauseMenuState,
+    /// True once Pause Menu -> Quit to Desktop was confirmed (sets `Snapshot::finished = true`; Wave 2).
+    quit_requested: bool,
+    /// Extracted `Startup.upk` `ChallengeDefinition` Badass Rank view + revision tracking (Wave 2; **UNVERIFIED**).
+    badass_rank_view: Option<BadassRankTabView>,
+    badass_rank_revision: u64,
+    badass_rank_synced_rev: u64,
+    /// Queued mouse clicks from native Scaleform Vending Machine and Pause Menu drivers (Wave 2).
+    pending_vendor_clicks: Vec<VendorClickAction>,
+    pending_pause_clicks: Vec<usize>,
 }
 
 impl PlayWorld {
     /// The pawn `mover` in `world`; driven by `script` when given, else by [`HostCommand::Play`] messages.
     pub fn new(world: CollisionWorld, mover: Mover, script: Option<Vec<Segment>>, stats: Rc<RefCell<PlayStats>>) -> PlayWorld {
         let prev_eye = mover.eye();
+        let prev_location = mover.location;
+        let spawn_location = mover.location;
+        let spawn_rotation = mover.view;
         let standing_params = mover.params;
         let down_constraints = DownConstraints::for_phase(DownPhase::Alive, &DownConfig::default(), false);
         stats.borrow_mut().end = mover.location;
@@ -2201,7 +2320,77 @@ impl PlayWorld {
             host_down_health_override: false,
             host_down_owns_constraints: false,
             status_toast: None,
+            prev_location,
+            spawn_location,
+            spawn_rotation,
+            map_label: "Sanctuary".to_string(),
+            sim_time_sec: 0.0,
+            interact_held: false,
+            pause_menu: PauseMenuState::default(),
+            quit_requested: false,
+            badass_rank_view: None,
+            badass_rank_revision: 0,
+            badass_rank_synced_rev: 0,
+            pending_vendor_clicks: Vec::new(),
+            pending_pause_clicks: Vec::new(),
         }
+    }
+
+    /// Configures the map display label surfaced in the Pause Menu header (Wave 2).
+    pub fn with_map_name(mut self, name: impl Into<String>) -> Self {
+        let trimmed = name.into();
+        if !trimmed.trim().is_empty() {
+            self.map_label = trimmed.trim().to_string();
+        }
+        self
+    }
+
+    /// Populates `PlayWorld`'s Badass Rank / Challenges tab state from extracted `Startup.upk`
+    /// `ChallengeDefinition` records via [`BadassRankTabView::with_extracted_challenges`]
+    /// (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn with_extracted_challenges(
+        mut self,
+        defs: &[ow_assets::challenges::ExtractedChallengeDef],
+    ) -> Self {
+        self.set_extracted_challenges(defs);
+        self
+    }
+
+    /// Updates `PlayWorld`'s Badass Rank / Challenges tab state from extracted `Startup.upk`
+    /// `ChallengeDefinition` records and schedules a one-shot snapshot sync (Wave 2; **UNVERIFIED**).
+    pub fn set_extracted_challenges(
+        &mut self,
+        defs: &[ow_assets::challenges::ExtractedChallengeDef],
+    ) {
+        let mut view = self.badass_rank_view.take().unwrap_or_default();
+        view.with_extracted_challenges(defs);
+        self.badass_rank_view = Some(view);
+        self.badass_rank_revision = self.badass_rank_revision.wrapping_add(1);
+    }
+
+    /// Read-only view of the extracted Badass Rank / Challenges tab data, if populated.
+    pub fn badass_rank_view(&self) -> Option<&BadassRankTabView> {
+        self.badass_rank_view.as_ref()
+    }
+
+    /// Read-only view of the interactive Pause Menu state (Wave 2).
+    pub fn pause_menu(&self) -> &PauseMenuState {
+        &self.pause_menu
+    }
+
+    /// Queues a native Scaleform Vending Machine click directly (for host tests without a window).
+    pub fn push_vendor_click(&mut self, action: VendorClickAction) {
+        self.pending_vendor_clicks.push(action);
+    }
+
+    /// Queues a Pause Menu entry click directly (for host tests without a window).
+    pub fn push_pause_click(&mut self, index: usize) {
+        self.pending_pause_clicks.push(index);
+    }
+
+    /// Sets player credits balance directly (for synthetic host tests).
+    pub fn set_player_money(&mut self, money: u32) {
+        self.player_money = money;
     }
 
     /// Attaches the interactive Sanctuary Fire Mission controller (lane SL3; **UNVERIFIED** host stand-in).
@@ -2920,6 +3109,12 @@ impl PlayWorld {
                 self.set_status_toast("FIGHT FOR YOUR LIFE!");
             }
         }
+        if actions.give_up && self.host_down.phase() == DownPhase::Downed {
+            let ev = self.host_down.update_give_up(true, HOST_PLAY_GIVE_UP_HOLD_SEC);
+            if ev.bled_out {
+                self.set_status_toast("NEW-U RECONSTRUCTION...");
+            }
+        }
         if actions.second_wind && self.host_down.phase() == DownPhase::Downed {
             let victim_id = self
                 .sanctuary_range
@@ -3625,8 +3820,10 @@ impl PlayWorld {
                 None => Some(FlyCamera::at(self.view(1.0).eye, self.view(1.0).rotation)),
             };
         }
-        // Gate pawn inputs through active DownConstraints or open Vendor/Inventory Overlay (debug FlyCamera bypasses).
-        let modal_open = (self.vendors.is_open() || self.inventory.is_open()) && self.fly.is_none();
+        // Gate pawn inputs through active DownConstraints or open Vendor/Inventory/Pause Overlay (debug FlyCamera bypasses).
+        let modal_open = (self.vendors.is_open() || self.inventory.is_open() || self.pause_menu.open)
+            && self.fly.is_none();
+        self.interact_held = input.up && !modal_open && self.fly.is_none();
         let effective = if modal_open {
             PlayInput::default()
         } else if self.down_constraints_active && self.fly.is_none() {
@@ -3760,7 +3957,8 @@ impl PlayWorld {
         }
         let eye = self.mover.eye();
         let a = alpha.clamp(0.0, 1.0);
-        let lerp = |i: usize| (self.prev_eye[i] + (eye[i] - self.prev_eye[i]) * a) as f32;
+        let lerp_eye = |i: usize| (self.prev_eye[i] + (eye[i] - self.prev_eye[i]) * a) as f32;
+        let lerp_loc = |i: usize| self.prev_location[i] + (self.mover.location[i] - self.prev_location[i]) * a;
         let (min_pitch, max_pitch) = if self.down_constraints_active {
             (
                 self.down_constraints.pitch_min.max(self.mover.params.view_pitch_min),
@@ -3776,11 +3974,222 @@ impl PlayWorld {
         };
         let pitch = self.mover.view.pitch.saturating_add(turn_pitch).clamp(min_pitch, max_pitch);
         let yaw = frame::normalize_axis(self.mover.view.yaw.wrapping_add(turn_yaw));
-        ViewPose { eye: [lerp(0), lerp(1), lerp(2)], rotation: Rotator::new(pitch, yaw, 0), fly: false }
+
+        // Apply progressive FFYL knock-down eye drop + Dutch roll and 3rd-person Bleed-Out death
+        // camera pull-back/orbit (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+        let down_camera = self.host_down.camera_overlay(self.sim_time_sec);
+        let roll = (f64::from(down_camera.roll_radians) * (65536.0 / std::f64::consts::TAU))
+            .round() as i32;
+        match self.host_down.phase() {
+            DownPhase::Downed => {
+                // Compute eye Z from `mover.location[2] + down_camera.eye_height_uu` so the knock-down
+                // eye drop eases smoothly from 70 -> 28 uu over 0.35 s with zero single-frame snap.
+                let loc = [lerp_loc(0), lerp_loc(1), lerp_loc(2)];
+                let eye_z = loc[2] + down_camera.eye_height_uu;
+                ViewPose {
+                    eye: [loc[0] as f32, loc[1] as f32, eye_z as f32],
+                    rotation: Rotator::new(pitch, yaw, roll),
+                    fly: false,
+                }
+            }
+            DownPhase::BleedingOut => {
+                // Smooth 3rd-person pull-back along -forward, +Z lift, and slow yaw orbit looking
+                // back toward Maya's downed body (clamped to collision walls to prevent clipping).
+                let loc = [lerp_loc(0), lerp_loc(1), lerp_loc(2)];
+                let target = [loc[0], loc[1], loc[2] + down_camera.eye_height_uu];
+                let orbit_units =
+                    (f64::from(down_camera.orbit_yaw_radians) * (65536.0 / std::f64::consts::TAU))
+                        .round() as i32;
+                let orbited_yaw = frame::normalize_axis(yaw.wrapping_add(orbit_units));
+                let [fwd, _, _] = rotator_axes(Rotator::new(0, orbited_yaw, 0));
+                let raw_cam = [
+                    target[0] - fwd[0] * down_camera.pull_back_uu,
+                    target[1] - fwd[1] * down_camera.pull_back_uu,
+                    target[2] + down_camera.pull_up_uu,
+                ];
+                let hit = self.world.trace(
+                    &Shape::Cylinder { radius: 8.0, half_height: 8.0 },
+                    target,
+                    raw_cam,
+                );
+                let frac = if hit.fraction.is_finite() && hit.fraction < 1.0 {
+                    (hit.fraction * 0.9).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let cam_eye = [
+                    target[0] + (raw_cam[0] - target[0]) * frac,
+                    target[1] + (raw_cam[1] - target[1]) * frac,
+                    target[2] + (raw_cam[2] - target[2]) * frac,
+                ];
+                let to_target = [
+                    target[0] - cam_eye[0],
+                    target[1] - cam_eye[1],
+                    target[2] - cam_eye[2],
+                ];
+                let dist = sqrt_f64(
+                    to_target[0] * to_target[0]
+                        + to_target[1] * to_target[1]
+                        + to_target[2] * to_target[2],
+                );
+                let (out_pitch, out_yaw) = if dist > 1e-3 {
+                    let look = frame::direction_to_rotator([
+                        to_target[0] as f32,
+                        to_target[1] as f32,
+                        to_target[2] as f32,
+                    ]);
+                    let blend = (dist / 40.0).clamp(0.0, 1.0);
+                    let blended_pitch =
+                        (f64::from(pitch) + f64::from(look.pitch - pitch) * blend).round() as i32;
+                    (blended_pitch, look.yaw)
+                } else {
+                    (pitch, orbited_yaw)
+                };
+                ViewPose {
+                    eye: [cam_eye[0] as f32, cam_eye[1] as f32, cam_eye[2] as f32],
+                    rotation: Rotator::new(out_pitch, out_yaw, roll),
+                    fly: false,
+                }
+            }
+            DownPhase::Alive | DownPhase::Respawning => ViewPose {
+                eye: [lerp_eye(0), lerp_eye(1), lerp_eye(2)],
+                rotation: Rotator::new(pitch, yaw, 0),
+                fly: false,
+            },
+        }
     }
 
     fn finished(&self) -> bool {
-        self.script.as_ref().is_some_and(ScriptCursor::done)
+        self.quit_requested || self.script.as_ref().is_some_and(ScriptCursor::done)
+    }
+
+    /// Applies a confirmed [`PauseMenuAction`] (`Resume`, `Options`, `ReturnToSanctuary`, `QuitToDesktop`)
+    /// (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    fn execute_pause_action(&mut self, action: PauseMenuAction) {
+        match action {
+            PauseMenuAction::Resume => {
+                self.pause_menu.open = false;
+                self.pause_menu.status_note = None;
+                if let Some(bridge) = self.action_bridge.as_ref() {
+                    bridge.request_grab_restore();
+                }
+            }
+            PauseMenuAction::ToggleOptionsHint => {
+                if self.pause_menu.status_note.is_some() {
+                    self.pause_menu.status_note = None;
+                } else {
+                    let (w, h) = if self.viewport.0 > 0 && self.viewport.1 > 0 {
+                        self.viewport
+                    } else {
+                        (1280, 720)
+                    };
+                    let fov_int = self.fov_deg.round() as i32;
+                    self.pause_menu.status_note = Some(format!(
+                        "RES {w}x{h}  |  FOV {fov_int}  |  [WASD] Move  [Tab] ECHO  [F] Phaselock  [E] Use"
+                    ));
+                }
+            }
+            PauseMenuAction::ReturnToSanctuary => {
+                self.mover.params = self.standing_params;
+                self.mover.location = self.spawn_location;
+                self.mover.velocity = ZERO;
+                self.mover.physics = Physics::Falling;
+                self.mover.view = Rotator::new(0, frame::normalize_axis(self.spawn_rotation.yaw), 0);
+                self.mover.lift_out_of_solid(&self.world);
+                self.prev_location = self.mover.location;
+                self.prev_eye = self.mover.eye();
+                self.stats.borrow_mut().end = self.mover.location;
+                self.pause_menu.open = false;
+                self.pause_menu.status_note = None;
+                if let Some(bridge) = self.action_bridge.as_ref() {
+                    bridge.request_grab_restore();
+                }
+                self.set_status_toast("Returned to Sanctuary Spawn");
+            }
+            PauseMenuAction::QuitToDesktop => {
+                self.pause_menu.open = false;
+                self.pause_menu.status_note = None;
+                self.quit_requested = true;
+            }
+        }
+    }
+
+    /// Executes one vendor buy/sell confirmation and syncs loadout, ammo, and health side effects.
+    fn confirm_open_vendor(
+        &mut self,
+        frame_world_audio_cues: &mut Vec<WorldAudioCue>,
+        frame_arms_action: &mut Option<ArmsAction>,
+    ) {
+        let hp_before = self.host_health;
+        let mut ctx = VendorTransactionContext {
+            player_money: &mut self.player_money,
+            player_eridium: &mut self.player_eridium,
+            player_health: &mut self.host_health,
+            player_max_health: self.host_max_health,
+            ammo_reserves: &mut self.ammo_reserves,
+            ammo_caps: &self.ammo_caps,
+            loadout: self.loadout.as_mut(),
+            inventory: Some(&mut self.inventory),
+        };
+        if let Some(outcome) = self.vendors.confirm(&mut ctx) {
+            frame_world_audio_cues.push(outcome.audio_cue);
+            if outcome.succeeded {
+                let mut stats = self.stats.borrow_mut();
+                stats.interact_uses = stats.interact_uses.saturating_add(1);
+            }
+            if outcome.loadout_changed {
+                self.sync_loadout_mutation(frame_arms_action);
+            }
+            if let Some(fam) = outcome.ammo_family_refilled {
+                self.apply_ammo_reserve_to_loadout(fam);
+            }
+            if outcome.health_changed {
+                let gained = (self.host_health - hp_before).max(0.0);
+                self.host_heal_bonus = (self.host_heal_bonus + gained).min(self.host_max_health);
+                let hp = self.host_health;
+                let max_hp = self.host_max_health;
+                if let Some(hud) = self.last_hud.as_mut() {
+                    hud.health = Some(hp);
+                    hud.max_health = Some(max_hp);
+                }
+            }
+            if self.echo {
+                println!(
+                    "vendor: {} (wallet: ${}, eridium: {})",
+                    outcome.toast, self.player_money, self.player_eridium
+                );
+            }
+        }
+    }
+
+    /// Opens the nearest vending machine to Maya regardless of distance (used by `vendor_open` play scripts).
+    fn open_nearest_vendor(&mut self, frame_world_audio_cues: &mut Vec<WorldAudioCue>) {
+        if self.vendors.is_empty() {
+            return;
+        }
+        let loc = self.mover.location;
+        let dist_sq = |p: [f32; 3]| {
+            let dx = f64::from(p[0]) - loc[0];
+            let dy = f64::from(p[1]) - loc[1];
+            let dz = f64::from(p[2]) - loc[2];
+            dx * dx + dy * dy + dz * dz
+        };
+        let nearest = self
+            .vendors
+            .machines()
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| dist_sq(a.location).total_cmp(&dist_sq(b.location)))
+            .map(|(idx, _)| idx);
+        if let Some(idx) = nearest {
+            if self.inventory.is_open() {
+                let _ = self.inventory.close();
+            }
+            self.pause_menu.open = false;
+            if let Some(cue) = self.vendors.open_index(idx) {
+                frame_world_audio_cues.push(cue);
+            }
+        }
     }
 
     fn record_shot(&mut self, shot: Shot, label_override: Option<String>) {
@@ -4392,15 +4801,24 @@ impl Simulation for PlayWorld {
         if let Some(bridge) = self.action_bridge.as_ref() {
             let bridged = bridge.take();
             let mouse_cmds = bridge.take_inventory_mouse();
+            let vendor_clicks = bridge.take_vendor_clicks();
+            let pause_clicks = bridge.take_pause_clicks();
             let skill_mods = bridge.take_skill_modifiers();
             if self.fly.is_none() && self.script.is_none() {
                 self.ads_held = bridge.is_ads_held();
+                self.interact_held = self.interact_held || bridge.is_interact_held();
             }
             if bridged.any() {
                 self.hear_actions(bridged);
             }
             if !mouse_cmds.is_empty() && self.fly.is_none() && self.script.is_none() {
                 self.pending_inv_mouse.extend(mouse_cmds);
+            }
+            if !vendor_clicks.is_empty() && self.fly.is_none() {
+                self.pending_vendor_clicks.extend(vendor_clicks);
+            }
+            if !pause_clicks.is_empty() && self.fly.is_none() {
+                self.pending_pause_clicks.extend(pause_clicks);
             }
             if let Some(mods) = skill_mods {
                 self.apply_skill_modifiers(mods);
@@ -4456,6 +4874,61 @@ impl Simulation for PlayWorld {
             let script_skill_tree = actions.skill_tree;
             let script_skill_cursor = actions.skill_cursor;
             let inv_mouse_cmds = std::mem::take(&mut self.pending_inv_mouse);
+            let vendor_clicks = std::mem::take(&mut self.pending_vendor_clicks);
+            let pause_clicks = std::mem::take(&mut self.pending_pause_clicks);
+
+            // Interaction priority #0: Pause Menu pauses combat, movement, and FFYL stepping cleanly
+            // while still consuming Escape/W/S/Up/Down/Enter/Space/clicks and scripted `pause` toggles.
+            if self.pause_menu.open && self.fly.is_none() {
+                self.fire = false;
+                self.fire_latched = false;
+                self.turn = (0, 0);
+                self.ads_held = false;
+                if ui_cancel || actions.pause_toggle {
+                    self.execute_pause_action(PauseMenuAction::Resume);
+                } else {
+                    if ui_nav != 0 {
+                        self.pause_menu.move_selection(ui_nav);
+                    }
+                    let mut clicked_action = None;
+                    for idx in pause_clicks {
+                        if idx < self.pause_menu.entries.len() {
+                            self.pause_menu.selected = idx;
+                            clicked_action = self.pause_menu.activate_selected();
+                        }
+                    }
+                    if let Some(act) = clicked_action {
+                        self.execute_pause_action(act);
+                    } else if (ui_confirm || ui_skill_confirm)
+                        && let Some(act) = self.pause_menu.activate_selected()
+                    {
+                        self.execute_pause_action(act);
+                    }
+                }
+                self.accumulator -= dt;
+                taken += 1;
+                if let (Some(segment), Some(cursor)) = (segment, &self.script)
+                    && cursor.at_segment_end()
+                {
+                    self.report_segments_before(segment.saturating_add(1));
+                }
+                continue;
+            }
+
+            if actions.vendor_open && self.fly.is_none() {
+                self.open_nearest_vendor(&mut frame_world_audio_cues);
+            }
+            if let Some(vtab) = actions.vendor_tab
+                && self.vendors.is_open()
+            {
+                let target = match vtab {
+                    VendorMovieTab::Buy | VendorMovieTab::BuyBack => VendorTab::Buy,
+                    VendorMovieTab::Sell => VendorTab::Sell,
+                };
+                if self.vendors.tab() != target {
+                    self.vendors.toggle_tab();
+                }
+            }
 
             if let Some((_, rem)) = self.status_toast.as_mut() {
                 *rem -= DEFAULT_STEP_SECONDS;
@@ -4467,7 +4940,7 @@ impl Simulation for PlayWorld {
             self.inventory.step(DEFAULT_STEP_SECONDS);
 
             // Interaction priority #1: when the interactive vendor menu is open, pause movement/mouselook/firing
-            // and consume W/S/Up/Down, Tab/A/D/Left/Right, Enter/E, and Esc exclusively for the shop!
+            // and consume W/S/Up/Down, Tab/A/D/Left/Right, Enter/E, mouse clicks, and Esc exclusively for the shop!
             let vendor_was_open = self.vendors.is_open() && self.fly.is_none();
             if vendor_was_open {
                 input = MoveInput::default();
@@ -4482,53 +4955,73 @@ impl Simulation for PlayWorld {
                         frame_world_audio_cues.push(cue);
                     }
                 } else {
-                    if ui_tab_toggle {
-                        self.vendors.toggle_tab();
-                    }
-                    if ui_nav != 0 {
-                        let sell_len = self.loadout.as_ref().map_or(0, PlayLoadout::len) + self.inventory.used();
-                        self.vendors.move_selection(ui_nav, sell_len);
-                    }
-                    if ui_confirm || actions.interact {
-                        let hp_before = self.host_health;
-                        let mut ctx = VendorTransactionContext {
-                            player_money: &mut self.player_money,
-                            player_eridium: &mut self.player_eridium,
-                            player_health: &mut self.host_health,
-                            player_max_health: self.host_max_health,
-                            ammo_reserves: &mut self.ammo_reserves,
-                            ammo_caps: &self.ammo_caps,
-                            loadout: self.loadout.as_mut(),
-                            inventory: Some(&mut self.inventory),
-                        };
-                        if let Some(outcome) = self.vendors.confirm(&mut ctx) {
-                            frame_world_audio_cues.push(outcome.audio_cue);
-                            if outcome.succeeded {
-                                let mut stats = self.stats.borrow_mut();
-                                stats.interact_uses = stats.interact_uses.saturating_add(1);
-                            }
-                            if outcome.loadout_changed {
-                                self.sync_loadout_mutation(&mut frame_arms_action);
-                            }
-                            if let Some(fam) = outcome.ammo_family_refilled {
-                                self.apply_ammo_reserve_to_loadout(fam);
-                            }
-                            if outcome.health_changed {
-                                let gained = (self.host_health - hp_before).max(0.0);
-                                self.host_heal_bonus = (self.host_heal_bonus + gained).min(self.host_max_health);
-                                let hp = self.host_health;
-                                let max_hp = self.host_max_health;
-                                if let Some(hud) = self.last_hud.as_mut() {
-                                    hud.health = Some(hp);
-                                    hud.max_health = Some(max_hp);
+                    let sell_len = self.loadout.as_ref().map_or(0, PlayLoadout::len) + self.inventory.used();
+                    for click in vendor_clicks {
+                        if !self.vendors.is_open() {
+                            break;
+                        }
+                        match click {
+                            VendorClickAction::Close => {
+                                if let Some(cue) = self.vendors.close() {
+                                    frame_world_audio_cues.push(cue);
                                 }
                             }
-                            if self.echo {
-                                println!(
-                                    "vendor: {} (wallet: ${}, eridium: {})",
-                                    outcome.toast, self.player_money, self.player_eridium
-                                );
+                            VendorClickAction::SelectTab(tab) => {
+                                let target = match tab {
+                                    VendorMovieTab::Buy | VendorMovieTab::BuyBack => VendorTab::Buy,
+                                    VendorMovieTab::Sell => VendorTab::Sell,
+                                };
+                                if self.vendors.tab() != target {
+                                    self.vendors.toggle_tab();
+                                }
                             }
+                            VendorClickAction::SelectRow(row_idx) => {
+                                if self.vendors.selected_index() == row_idx {
+                                    self.confirm_open_vendor(
+                                        &mut frame_world_audio_cues,
+                                        &mut frame_arms_action,
+                                    );
+                                } else {
+                                    let delta = (row_idx as i32)
+                                        .saturating_sub(self.vendors.selected_index() as i32);
+                                    self.vendors.move_selection(delta, sell_len);
+                                }
+                            }
+                            VendorClickAction::SelectFeatured => {
+                                if self.vendors.tab() != VendorTab::Buy {
+                                    self.vendors.toggle_tab();
+                                }
+                                let feat_idx = self
+                                    .vendors
+                                    .open_machine_index()
+                                    .and_then(|mi| self.vendors.machines().get(mi))
+                                    .and_then(|m| m.stock.iter().position(|it| it.featured))
+                                    .unwrap_or(0);
+                                if self.vendors.selected_index() == feat_idx {
+                                    self.confirm_open_vendor(
+                                        &mut frame_world_audio_cues,
+                                        &mut frame_arms_action,
+                                    );
+                                } else {
+                                    let delta = (feat_idx as i32)
+                                        .saturating_sub(self.vendors.selected_index() as i32);
+                                    self.vendors.move_selection(delta, sell_len);
+                                }
+                            }
+                        }
+                    }
+                    if self.vendors.is_open() {
+                        if ui_tab_toggle {
+                            self.vendors.toggle_tab();
+                        }
+                        if ui_nav != 0 {
+                            self.vendors.move_selection(ui_nav, sell_len);
+                        }
+                        if ui_confirm || actions.interact {
+                            self.confirm_open_vendor(
+                                &mut frame_world_audio_cues,
+                                &mut frame_arms_action,
+                            );
                         }
                     }
                 }
@@ -4903,12 +5396,24 @@ impl Simulation for PlayWorld {
                                     );
                                 }
                             } else if self.active_status_tab == StatusMenuTab::BadassRank {
-                                // Badass Rank `[Q]` bonus-stats toggle and Left/Right sub-panel focus toggle.
+                                // Badass Rank `[Q]` bonus-stats toggle, Left/Right sub-panel focus toggle,
+                                // and Up/Down/PageUp/PageDown Challenges list selection (Wave 2).
                                 if ui_skill_overview {
                                     frame_status_menu_actions.push(StatusMenuAction::BadassToggleBonusStats);
                                 }
                                 if ui_nav_x != 0 {
                                     frame_status_menu_actions.push(StatusMenuAction::ChallengesTogglePanel);
+                                }
+                                if ui_nav != 0 {
+                                    frame_status_menu_actions.push(StatusMenuAction::ChallengesMoveSelection(
+                                        ui_nav.clamp(-127, 127) as i8,
+                                    ));
+                                }
+                                if ui_sort != 0 {
+                                    let page_delta = ui_sort.saturating_mul(8).clamp(-127, 127) as i8;
+                                    frame_status_menu_actions.push(StatusMenuAction::ChallengesMoveSelection(
+                                        page_delta,
+                                    ));
                                 }
                             }
                         }
@@ -4936,6 +5441,30 @@ impl Simulation for PlayWorld {
                 }
             }
 
+            // Interaction priority #1c: Escape (when neither Vendor nor Inventory/StatusMenu is open)
+            // or scripted `pause` opens the Pause Menu cleanly and pauses this step!
+            if !vendor_was_open
+                && !inventory_was_open
+                && self.fly.is_none()
+                && (ui_cancel || actions.pause_toggle)
+            {
+                self.pause_menu.open = true;
+                self.pause_menu.selected = 0;
+                self.pause_menu.status_note = None;
+                self.fire = false;
+                self.fire_latched = false;
+                self.turn = (0, 0);
+                self.ads_held = false;
+                self.accumulator -= dt;
+                taken += 1;
+                if let (Some(segment), Some(cursor)) = (segment, &self.script)
+                    && cursor.at_segment_end()
+                {
+                    self.report_segments_before(segment.saturating_add(1));
+                }
+                continue;
+            }
+
             // Deterministic `--play-script` directives for Sanctuary Fire Mission, range targets, and HostPlayDownRuntime.
             self.apply_sanctuary_slice_script_directives(&actions);
             self.sync_host_down_constraints();
@@ -4955,8 +5484,10 @@ impl Simulation for PlayWorld {
                     actions.phaselock = false;
                 }
             }
+            self.prev_location = self.mover.location;
             self.prev_eye = self.mover.eye();
             self.mover.tick(&self.world, &input, dt);
+            self.sim_time_sec += DEFAULT_STEP_SECONDS;
             self.accumulator -= dt;
             taken += 1;
             let mut stats = self.stats.borrow_mut();
@@ -5056,6 +5587,7 @@ impl Simulation for PlayWorld {
                         .apply_to_mover(&mut self.mover, self.standing_params)
                         .map_err(|e| SimError { message: e.to_string() })?;
                     self.mover.lift_out_of_solid(&self.world);
+                    self.prev_location = self.mover.location;
                     self.prev_eye = self.mover.eye();
                     let mut stats = self.stats.borrow_mut();
                     stats.respawns = stats.respawns.saturating_add(1);
@@ -5078,6 +5610,7 @@ impl Simulation for PlayWorld {
                         .clamp(self.mover.params.view_pitch_min, self.mover.params.view_pitch_max);
                     let yaw = frame::normalize_axis(rot.yaw);
                     self.mover.view = Rotator::new(pitch, yaw, 0);
+                    self.prev_location = self.mover.location;
                     self.prev_eye = self.mover.eye();
                     self.stats.borrow_mut().end = self.mover.location;
                 }
@@ -5385,7 +5918,17 @@ impl Simulation for PlayWorld {
                 }
             }
 
-            // Step standalone interactive FFYL / Second Wind / New-U Respawn timers (lane SL3; UNVERIFIED).
+            // Step standalone interactive FFYL Give Up (`[E]` hold) and FFYL / Second Wind / New-U timers.
+            if self.host_down.phase() == DownPhase::Downed
+                && !vendor_was_open
+                && !inventory_was_open
+                && self.fly.is_none()
+            {
+                let give_up_ev = self.host_down.update_give_up(self.interact_held, DEFAULT_STEP_SECONDS);
+                if give_up_ev.bled_out {
+                    self.set_status_toast("NEW-U RECONSTRUCTION...");
+                }
+            }
             let down_ev = self.host_down.step(DEFAULT_STEP_SECONDS);
             if down_ev.bled_out {
                 self.set_status_toast("NEW-U RECONSTRUCTION...");
@@ -5395,6 +5938,7 @@ impl Simulation for PlayWorld {
                     .apply_to_mover(&mut self.mover, self.standing_params)
                     .map_err(|e| SimError { message: e.to_string() })?;
                 self.mover.lift_out_of_solid(&self.world);
+                self.prev_location = self.mover.location;
                 self.prev_eye = self.mover.eye();
                 {
                     let mut stats = self.stats.borrow_mut();
@@ -5416,7 +5960,14 @@ impl Simulation for PlayWorld {
                     hud.down_phase = DownPhase::Alive;
                     hud.bleedout_remaining = 0.0;
                 }
-                self.set_status_toast("New-U Reconstruction Complete");
+                // Live-confirmed 7% New-U cash reconstruction fee (`COMBAT_DOWN_RESPAWN.md`, `down.fee.k`).
+                let fee = compute_new_u_fee(self.player_money);
+                self.player_money = self.player_money.saturating_sub(fee);
+                if fee > 0 {
+                    self.set_status_toast(format!("New-U Reconstruction Complete (-${fee})"));
+                } else {
+                    self.set_status_toast("New-U Reconstruction Complete");
+                }
             }
             self.sync_host_down_constraints();
 
@@ -5696,7 +6247,10 @@ impl Simulation for PlayWorld {
             self.loadout_revision,
         );
         if let Some(bridge) = self.action_bridge.as_ref() {
-            bridge.set_modal_open((self.vendors.is_open() || self.inventory.is_open()) && self.fly.is_none());
+            bridge.set_modal_open(
+                (self.vendors.is_open() || self.inventory.is_open() || self.pause_menu.open)
+                    && self.fly.is_none(),
+            );
             if !frame_projectile_visuals.is_empty() || !self.last_projectile_samples.is_empty() {
                 bridge.push_projectile_visuals(frame_projectile_visuals.clone());
             }
@@ -5704,6 +6258,20 @@ impl Simulation for PlayWorld {
                 bridge.push_status_menu_actions(frame_status_menu_actions.clone());
             }
         }
+        if self.pause_menu.open {
+            self.pause_menu.map_label = self.map_label.clone();
+            self.pause_menu.player_summary = format!(
+                "Maya  |  Lv {player_level}  |  ${}  |  {} Eridium",
+                self.player_money, self.player_eridium
+            );
+        }
+        let pause_menu = self.pause_menu.open.then(|| self.pause_menu.clone());
+        let badass_rank_view = if self.badass_rank_revision != self.badass_rank_synced_rev {
+            self.badass_rank_synced_rev = self.badass_rank_revision;
+            self.badass_rank_view.clone()
+        } else {
+            None
+        };
         self.last_status_menu_actions = frame_status_menu_actions;
         self.last_projectile_samples = frame_projectile_visuals.samples;
         self.last_projectile_explosions = frame_projectile_visuals.explosions;
@@ -5718,6 +6286,7 @@ impl Simulation for PlayWorld {
         }
         let interact_prompt = if vendor_ui.is_some()
             || inventory_ui.is_some()
+            || pause_menu.is_some()
             || self.fly.is_some()
             || self.host_down.phase() != DownPhase::Alive
             || self.down_constraints.phase != DownPhase::Alive
@@ -5788,6 +6357,17 @@ impl Simulation for PlayWorld {
         };
         let second_wind_active = self.host_down.second_wind_flash_sec() > 0.0;
         let status_toast = self.status_toast.as_ref().map(|(text, _)| text.clone());
+        let give_up_progress = self.host_down.give_up_progress();
+        let injured_tip = if self.host_down.phase() == DownPhase::Downed && give_up_progress > 0.0 {
+            let pct = (give_up_progress * 100.0).round().clamp(0.0, 100.0) as u32;
+            let filled = ((give_up_progress * 10.0).round() as usize).min(10);
+            let bar: String = (0..10).map(|i| if i < filled { '#' } else { '-' }).collect();
+            Some(format!("HOLD [E] TO GIVE UP [{bar}] {pct}%"))
+        } else {
+            None
+        };
+        let down_post_process = self.host_down.down_post_process_params(self.sim_time_sec);
+        let down_camera = self.host_down.camera_overlay(self.sim_time_sec);
         let loadout_slots_sync = if self.loadout_revision != self.last_emitted_loadout_revision {
             self.last_emitted_loadout_revision = self.loadout_revision;
             self.loadout.as_ref().map(|lo| lo.slots.clone())
@@ -5843,6 +6423,11 @@ impl Simulation for PlayWorld {
             ffyl_remaining_ratio,
             second_wind_active,
             status_toast,
+            injured_tip,
+            down_post_process,
+            down_camera,
+            pause_menu,
+            badass_rank_view,
         })
     }
 }
@@ -6173,6 +6758,22 @@ pub fn inventory_backdrop_for_tab(
     }
 }
 
+/// Dimmed & blurred world backdrop (without cyan ECHO glass) applied behind native Scaleform
+/// Vending Machine and Pause Menu screens (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host presentation).
+pub const fn modal_menu_backdrop() -> InventoryBackdropParams {
+    InventoryBackdropParams {
+        enabled: true,
+        glass_enabled: false,
+        inspect_mode: false,
+        world_gain: 0.48,
+        desaturation: 0.35,
+        vignette_strength: 0.50,
+        glass_opacity: 0.0,
+        blur_strength: 0.85,
+    }
+}
+
 /// Host preview minimum skill points granted when `player_level < SKILL_TRAINING_LEVEL` (level 5)
 /// so opening `K` / `Skills` immediately lets the player unlock Phaselock and invest points across
 /// `Motion`, `Harmony`, and `Cataclysm` (**UNVERIFIED** host preview default; lane A6).
@@ -6235,6 +6836,11 @@ pub fn apply_status_menu_actions(ui: &mut WindowedUiLayer, actions: &[StatusMenu
             }
             StatusMenuAction::ChallengesTogglePanel => {
                 let _ = ui.status_tabs_mut().toggle_challenges_panel();
+            }
+            StatusMenuAction::ChallengesMoveSelection(delta) => {
+                if ui.status_tabs().challenges_panel() == ChallengesSubPanel::Challenges {
+                    let _ = ui.status_tabs_mut().move_challenge_selection(delta as isize);
+                }
             }
         }
     }
@@ -7218,6 +7824,16 @@ pub struct PlayDrawer {
     second_wind_active: bool,
     /// Optional top-center status toast text from `Snapshot::status_toast` (lane SL3).
     status_toast: Option<String>,
+    /// Optional FFYL sub-prompt override (e.g. Give Up hold progress; Wave 2).
+    injured_tip: Option<String>,
+    /// Progressive FFYL / Bleed-Out / Death Cam / New-U / Second Wind GPU post-process params (Wave 2).
+    down_post_process: DownPostProcessParams,
+    /// Camera eye-height / roll / pull-back overlay from `Snapshot::down_camera` (Wave 2).
+    down_camera: DownCameraOverlay,
+    /// Active interactive Pause Menu state when open (Wave 2).
+    pause_menu: Option<PauseMenuState>,
+    /// Extracted `Startup.upk` Badass Rank / Challenges view cached for `WindowedUiLayer` sync (Wave 2).
+    extracted_badass_rank_view: Option<BadassRankTabView>,
     /// Horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
     /// [`PLAY_DEFAULT_FOV_DEG`]; first-person arms and 3D held weapon stay at [`DEFAULT_FOV_DEG`] = 70 deg; lane F2).
     fov_deg: f64,
@@ -7313,6 +7929,17 @@ impl PlayDrawer {
             ffyl_remaining_ratio: None,
             second_wind_active: false,
             status_toast: None,
+            injured_tip: None,
+            down_post_process: DownPostProcessParams::default(),
+            down_camera: DownCameraOverlay {
+                eye_height_uu: crate::down::STANDING_EYE_HEIGHT,
+                roll_radians: 0.0,
+                pull_back_uu: 0.0,
+                pull_up_uu: 0.0,
+                orbit_yaw_radians: 0.0,
+            },
+            pause_menu: None,
+            extracted_badass_rank_view: None,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
             format: None,
         }
@@ -7473,7 +8100,10 @@ impl PlayDrawer {
     }
 
     /// Attaches a windowed Ruffle [`WindowedUiLayer`] (`UiCompositor` over the 3D scene; lane H-PLAY-SYNC).
-    pub fn with_ui(mut self, ui: WindowedUiLayer) -> PlayDrawer {
+    pub fn with_ui(mut self, mut ui: WindowedUiLayer) -> PlayDrawer {
+        if let Some(view) = self.extracted_badass_rank_view.clone() {
+            let _ = ui.set_badass_rank_view(view);
+        }
         self.active_status_tab = ui.active_status_tab();
         self.ui = Some(ui);
         self
@@ -8018,10 +8648,15 @@ impl PlayDrawer {
                     self.ffyl_remaining_ratio,
                     self.second_wind_active,
                     self.status_toast.as_deref(),
+                    self.injured_tip.as_deref(),
                 )
             });
+        let vendor_ui = self.vendor_ui.as_ref();
+        let pause_menu = self.pause_menu.as_ref();
         let mut bl2_hud_ready = false;
         let mut bl2_inv_ready = false;
+        let mut bl2_vendor_ready = false;
+        let mut bl2_pause_ready = false;
         let has_vfx = vfx_renderer.is_some()
             && (!vfx_state.is_empty() || ambient_vfx.is_some_and(|a| !a.is_empty()));
         let shot_transition_t = if inventory_ui.is_some() && self.inv_presentation.transition_t() <= 0.001 {
@@ -8031,12 +8666,20 @@ impl PlayDrawer {
         };
         let backdrop = if let Some(inv_view) = inventory_ui {
             inventory_backdrop_for_tab(Some(inv_view), wants_inv_3d).with_transition(shot_transition_t)
+        } else if pause_menu.is_some() || vendor_ui.is_some() {
+            modal_menu_backdrop()
         } else {
             self.inv_presentation.backdrop_for_tab(None, true)
         };
-        let hide_viewmodel = inventory_ui.is_some();
+        let hide_viewmodel = inventory_ui.is_some()
+            || vendor_ui.is_some()
+            || pause_menu.is_some()
+            || matches!(self.down_phase, DownPhase::BleedingOut | DownPhase::Respawning);
         let shot_sway_yaw = self.inv_presentation.sway_yaw_deg();
         let shot_sway_pitch = self.inv_presentation.sway_pitch_deg();
+        renderer
+            .post_process_mut()
+            .set_down_post_process(self.down_post_process);
         let mut rgba = match self.format {
             Some(format)
                 if arms.is_some()
@@ -8044,7 +8687,9 @@ impl PlayDrawer {
                     || pawns.is_some()
                     || has_vfx
                     || has_ui
-                    || inventory_ui.is_some() =>
+                    || inventory_ui.is_some()
+                    || vendor_ui.is_some()
+                    || pause_menu.is_some() =>
             {
                 crate::anim::arms::capture_with(device, queue, format, size, &mut |encoder, target| {
                     draw_world(
@@ -8108,40 +8753,59 @@ impl PlayDrawer {
                         }
                     }
                     if let Some(ui_layer) = ui.as_mut() {
-                        if inventory_ui.is_some() {
-                            ui_layer.set_inventory_presentation(
-                                shot_sway_yaw,
-                                shot_sway_pitch,
-                                shot_transition_t,
-                            );
-                        }
-                        if let Some(ui_snap) = ui_layer.encode_with_bl2_ui(
-                            device,
-                            encoder,
-                            target,
-                            size,
-                            0.0,
-                            hud,
-                            bl2_state.as_ref(),
-                            inventory_ui,
-                        )? {
-                            bl2_hud_ready = !ui_snap.movies.is_empty()
-                                && ui_snap.backend_wgpu
-                                && ui_layer.is_bl2_hud_ready();
-                            bl2_inv_ready = !ui_snap.movies.is_empty()
-                                && ui_snap.backend_wgpu
-                                && (ui_layer.is_bl2_inventory_ready()
-                                    || (ui_layer.active_status_tab() == StatusMenuTab::Skills
-                                        && ui_layer.is_bl2_skills_ready()));
-                        }
-                        if inventory_ui.is_none() && shot_transition_t > 0.001 {
-                            ui_layer.encode_inventory_closing_fade(
+                        if let Some(pause_state) = pause_menu {
+                            bl2_pause_ready = ui_layer.encode_pause(
+                                device,
+                                queue,
                                 encoder,
                                 target,
-                                size.0,
-                                size.1,
-                                shot_transition_t,
-                            );
+                                size,
+                                pause_state,
+                            )?;
+                        } else if let Some(v_view) = vendor_ui {
+                            bl2_vendor_ready = ui_layer.encode_vendor(
+                                device,
+                                queue,
+                                encoder,
+                                target,
+                                size,
+                                v_view,
+                            )?;
+                        } else {
+                            if inventory_ui.is_some() {
+                                ui_layer.set_inventory_presentation(
+                                    shot_sway_yaw,
+                                    shot_sway_pitch,
+                                    shot_transition_t,
+                                );
+                            }
+                            if let Some(ui_snap) = ui_layer.encode_with_bl2_ui(
+                                device,
+                                encoder,
+                                target,
+                                size,
+                                0.0,
+                                hud,
+                                bl2_state.as_ref(),
+                                inventory_ui,
+                            )? {
+                                bl2_hud_ready = !ui_snap.movies.is_empty()
+                                    && ui_snap.backend_wgpu
+                                    && ui_layer.is_bl2_hud_ready();
+                                bl2_inv_ready = !ui_snap.movies.is_empty()
+                                    && ui_snap.backend_wgpu
+                                    && (ui_layer.is_bl2_inventory_ready()
+                                        || ui_layer.is_active_native_non_inventory_ready());
+                            }
+                            if inventory_ui.is_none() && shot_transition_t > 0.001 {
+                                ui_layer.encode_inventory_closing_fade(
+                                    encoder,
+                                    target,
+                                    size.0,
+                                    size.1,
+                                    shot_transition_t,
+                                );
+                            }
                         }
                     }
                     if wants_inv_3d
@@ -8176,10 +8840,22 @@ impl PlayDrawer {
             }
             _ => renderer.capture(device, queue, size, &vp, view.eye)?,
         };
-        // The capture draws the scene (with pawns, VFX, arms, 3D weapon, and Ruffle UI): when Inventory is open,
-        // paint the ECHO Inventory overlay (layered over native StatusMenu if ready, or standalone otherwise).
-        let rects = if let Some(inv_view) = self.inventory_ui.as_deref() {
+        // The capture draws the scene (with pawns, VFX, arms, 3D weapon, and Ruffle UI): paint fallback overlays
+        // only where the corresponding native Scaleform movie is not active.
+        let rects = if let Some(pause_state) = self.pause_menu.as_ref() {
+            if bl2_pause_ready {
+                Vec::new()
+            } else {
+                crate::overlay::rects_pause_menu_overlay(size.0, size.1, pause_state)
+            }
+        } else if let Some(inv_view) = self.inventory_ui.as_deref() {
             crate::overlay::rects_inventory_overlay(size.0, size.1, inv_view, bl2_inv_ready)
+        } else if let Some(vendor_view) = self.vendor_ui.as_ref() {
+            if bl2_vendor_ready {
+                Vec::new()
+            } else {
+                crate::overlay::rects_vendor_overlay(size.0, size.1, vendor_view)
+            }
         } else {
             let mut r = crate::overlay::rects_first_person_gated(
                 size.0,
@@ -8192,27 +8868,23 @@ impl PlayDrawer {
                 !bl2_hud_ready,
                 &vp,
             );
-            if let Some(vendor_view) = self.vendor_ui.as_ref() {
-                r.extend(crate::overlay::rects_vendor_overlay(size.0, size.1, vendor_view));
-            } else {
-                if let Some(prompt) = self.interact_prompt.as_deref() {
-                    let shown_by_scaleform =
-                        bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
-                    if !shown_by_scaleform {
-                        r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
-                    }
+            if let Some(prompt) = self.interact_prompt.as_deref() {
+                let shown_by_scaleform =
+                    bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
+                if !shown_by_scaleform {
+                    r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
                 }
-                append_down_and_toast_overlay_rects(
-                    &mut r,
-                    size.0,
-                    size.1,
-                    self.down_phase,
-                    self.ffyl_remaining_ratio,
-                    self.second_wind_active,
-                    self.status_toast.as_deref(),
-                    bl2_hud_ready,
-                );
             }
+            append_down_and_toast_overlay_rects(
+                &mut r,
+                size.0,
+                size.1,
+                self.down_phase,
+                self.ffyl_remaining_ratio,
+                self.second_wind_active,
+                self.status_toast.as_deref(),
+                bl2_hud_ready,
+            );
             r
         };
         if !rects.is_empty() {
@@ -8771,8 +9443,66 @@ impl Drawer for PlayDrawer {
         Ok(())
     }
 
-    /// Routes pointer events into the Inventory UI hit-tester while Inventory is open (zero cost when closed).
+    /// Routes pointer events into Pause Menu, Vending Machine, or Inventory UI hit-testers while open
+    /// (zero cost during closed gameplay; Wave 2, AI-assisted (Antigravity / Gemini 4 Neon)).
     fn window_event(&mut self, event: &winit::event::WindowEvent) {
+        use winit::event::{ElementState, MouseButton, WindowEvent};
+        if self.pause_menu.is_some() || self.vendor_ui.is_some() {
+            match event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    if position.x.is_finite() && position.y.is_finite() {
+                        self.last_cursor_physical_pos = Some((position.x as f32, position.y as f32));
+                    }
+                }
+                WindowEvent::Focused(false) => {
+                    self.last_cursor_physical_pos = None;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let viewport = self.size.or(self.window).unwrap_or((1280, 720));
+                    if viewport.0 > 0
+                        && viewport.1 > 0
+                        && let Some((px, py)) = self.last_cursor_physical_pos
+                        && let Some(bridge) = self.action_bridge.as_ref()
+                    {
+                        let norm_x = (px / viewport.0 as f32).clamp(0.0, 1.0);
+                        let norm_y = (py / viewport.1 as f32).clamp(0.0, 1.0);
+                        if let Some(ref pause_state) = self.pause_menu {
+                            let hit = self
+                                .ui
+                                .as_ref()
+                                .filter(|u| u.is_bl2_pause_ready())
+                                .and_then(|u| u.handle_pause_click(norm_x, norm_y, pause_state))
+                                .or_else(|| {
+                                    crate::overlay::hit_test_pause_menu_overlay(
+                                        viewport.0,
+                                        viewport.1,
+                                        px,
+                                        py,
+                                        pause_state,
+                                    )
+                                });
+                            if let Some(idx) = hit {
+                                bridge.push_pause_click(idx);
+                            }
+                        } else if self.vendor_ui.is_some()
+                            && let Some(action) = self
+                                .ui
+                                .as_ref()
+                                .filter(|u| u.is_bl2_vendor_ready())
+                                .and_then(|u| u.handle_vendor_click(norm_x, norm_y))
+                        {
+                            bridge.push_vendor_click(action);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.inventory_ui.is_some() {
             self.handle_inventory_window_event(event);
         }
@@ -8915,6 +9645,16 @@ impl Drawer for PlayDrawer {
         self.ffyl_remaining_ratio = snapshot.ffyl_remaining_ratio;
         self.second_wind_active = snapshot.second_wind_active;
         self.status_toast = snapshot.status_toast.clone();
+        self.injured_tip = snapshot.injured_tip.clone();
+        self.down_post_process = snapshot.down_post_process;
+        self.down_camera = snapshot.down_camera;
+        self.pause_menu = snapshot.pause_menu.clone();
+        if let Some(view) = snapshot.badass_rank_view.clone() {
+            self.extracted_badass_rank_view = Some(view.clone());
+            if let Some(ui) = self.ui.as_mut() {
+                let _ = ui.set_badass_rank_view(view);
+            }
+        }
         if let Some(view) = snapshot.mission_log_view.clone() {
             self.sanctuary_mission_log_view = Some(view.clone());
             if let Some(ui) = self.ui.as_mut() {
@@ -9046,11 +9786,22 @@ impl Drawer for PlayDrawer {
             self.step_inventory_prewarm_slice(device, queue, format, size);
         }
 
-        let backdrop = self
-            .inv_presentation
-            .backdrop_for_tab(self.inventory_ui.as_deref(), wants_inv_3d);
-        let hide_viewmodel = self.inventory_ui.is_some();
+        let backdrop = if self.inventory_ui.is_some() {
+            self.inv_presentation
+                .backdrop_for_tab(self.inventory_ui.as_deref(), wants_inv_3d)
+        } else if self.pause_menu.is_some() || self.vendor_ui.is_some() {
+            modal_menu_backdrop()
+        } else {
+            self.inv_presentation.backdrop_for_tab(None, wants_inv_3d)
+        };
+        let hide_viewmodel = self.inventory_ui.is_some()
+            || self.vendor_ui.is_some()
+            || self.pause_menu.is_some()
+            || matches!(self.down_phase, DownPhase::BleedingOut | DownPhase::Respawning);
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
+        renderer
+            .post_process_mut()
+            .set_down_post_process(self.down_post_process);
         draw_world(
             device,
             queue,
@@ -9127,52 +9878,63 @@ impl Drawer for PlayDrawer {
         let mut hud_ui_rendered = false;
         let mut bl2_hud_ready = false;
         let mut bl2_inv_ready = false;
+        let mut bl2_vendor_ready = false;
+        let mut bl2_pause_ready = false;
         if let Some(ui) = &mut self.ui {
-            if self.inventory_ui.is_some() || self.inv_presentation.is_closing_fade(false) {
-                ui.set_inventory_presentation(
-                    self.inv_presentation.sway_yaw_deg(),
-                    self.inv_presentation.sway_pitch_deg(),
-                    self.inv_presentation.transition_t(),
-                );
-            }
-            let bl2_state = ui
-                .has_bl2_hud()
-                .then(|| {
-                    build_bl2_hud_state_from_snapshot(
-                        self.hud.as_ref(),
-                        self.loadout_hud.as_ref(),
-                        self.mission_tracker.as_ref(),
-                        self.down_phase,
-                        self.ffyl_remaining_ratio,
-                        self.second_wind_active,
-                        self.status_toast.as_deref(),
-                    )
-                });
-            if let Some(ui_snap) = ui.encode_with_bl2_ui(
-                device,
-                encoder,
-                target,
-                size,
-                dt.as_secs_f32(),
-                self.hud.as_ref(),
-                bl2_state.as_ref(),
-                self.inventory_ui.as_deref(),
-            )? {
-                let ui_rendered = !ui_snap.movies.is_empty() && ui_snap.backend_wgpu;
-                hud_ui_rendered = ui_snap.backend_wgpu && ui.has_active_hud_movies();
-                bl2_hud_ready = hud_ui_rendered && ui.is_bl2_hud_ready();
-                bl2_inv_ready = ui_rendered
-                    && (ui.is_bl2_inventory_ready() || ui.is_active_native_non_inventory_ready());
-                self.report.borrow_mut().ui = Some(ui_snap);
-            }
-            if self.inv_presentation.is_closing_fade(self.inventory_ui.is_some()) {
-                ui.encode_inventory_closing_fade(
+            if let Some(ref pause_state) = self.pause_menu {
+                bl2_pause_ready =
+                    ui.encode_pause(device, queue, encoder, target, size, pause_state)?;
+            } else if let Some(ref vendor_view) = self.vendor_ui {
+                bl2_vendor_ready =
+                    ui.encode_vendor(device, queue, encoder, target, size, vendor_view)?;
+            } else {
+                if self.inventory_ui.is_some() || self.inv_presentation.is_closing_fade(false) {
+                    ui.set_inventory_presentation(
+                        self.inv_presentation.sway_yaw_deg(),
+                        self.inv_presentation.sway_pitch_deg(),
+                        self.inv_presentation.transition_t(),
+                    );
+                }
+                let bl2_state = ui
+                    .has_bl2_hud()
+                    .then(|| {
+                        build_bl2_hud_state_from_snapshot(
+                            self.hud.as_ref(),
+                            self.loadout_hud.as_ref(),
+                            self.mission_tracker.as_ref(),
+                            self.down_phase,
+                            self.ffyl_remaining_ratio,
+                            self.second_wind_active,
+                            self.status_toast.as_deref(),
+                            self.injured_tip.as_deref(),
+                        )
+                    });
+                if let Some(ui_snap) = ui.encode_with_bl2_ui(
+                    device,
                     encoder,
                     target,
-                    size.0,
-                    size.1,
-                    self.inv_presentation.transition_t(),
-                );
+                    size,
+                    dt.as_secs_f32(),
+                    self.hud.as_ref(),
+                    bl2_state.as_ref(),
+                    self.inventory_ui.as_deref(),
+                )? {
+                    let ui_rendered = !ui_snap.movies.is_empty() && ui_snap.backend_wgpu;
+                    hud_ui_rendered = ui_snap.backend_wgpu && ui.has_active_hud_movies();
+                    bl2_hud_ready = hud_ui_rendered && ui.is_bl2_hud_ready();
+                    bl2_inv_ready = ui_rendered
+                        && (ui.is_bl2_inventory_ready() || ui.is_active_native_non_inventory_ready());
+                    self.report.borrow_mut().ui = Some(ui_snap);
+                }
+                if self.inv_presentation.is_closing_fade(self.inventory_ui.is_some()) {
+                    ui.encode_inventory_closing_fade(
+                        encoder,
+                        target,
+                        size.0,
+                        size.1,
+                        self.inv_presentation.transition_t(),
+                    );
+                }
             }
         }
         if let Some(inv_view) = self.inventory_ui.as_deref() {
@@ -9223,8 +9985,20 @@ impl Drawer for PlayDrawer {
             self.last_inventory_open = false;
         }
         if let Some(overlay) = &self.overlay {
-            let rects = if let Some(inv_view) = self.inventory_ui.as_deref() {
+            let rects = if let Some(pause_state) = self.pause_menu.as_ref() {
+                if bl2_pause_ready {
+                    Vec::new()
+                } else {
+                    crate::overlay::rects_pause_menu_overlay(size.0, size.1, pause_state)
+                }
+            } else if let Some(inv_view) = self.inventory_ui.as_deref() {
                 crate::overlay::rects_inventory_overlay(size.0, size.1, inv_view, bl2_inv_ready)
+            } else if let Some(vendor_view) = self.vendor_ui.as_ref() {
+                if bl2_vendor_ready {
+                    Vec::new()
+                } else {
+                    crate::overlay::rects_vendor_overlay(size.0, size.1, vendor_view)
+                }
             } else {
                 let mut r = crate::overlay::rects_first_person_gated(
                     size.0,
@@ -9237,27 +10011,23 @@ impl Drawer for PlayDrawer {
                     !bl2_hud_ready,
                     &vp,
                 );
-                if let Some(vendor_view) = self.vendor_ui.as_ref() {
-                    r.extend(crate::overlay::rects_vendor_overlay(size.0, size.1, vendor_view));
-                } else {
-                    if let Some(prompt) = self.interact_prompt.as_deref() {
-                        let shown_by_scaleform =
-                            bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
-                        if !shown_by_scaleform {
-                            r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
-                        }
+                if let Some(prompt) = self.interact_prompt.as_deref() {
+                    let shown_by_scaleform =
+                        bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
+                    if !shown_by_scaleform {
+                        r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
                     }
-                    append_down_and_toast_overlay_rects(
-                        &mut r,
-                        size.0,
-                        size.1,
-                        self.down_phase,
-                        self.ffyl_remaining_ratio,
-                        self.second_wind_active,
-                        self.status_toast.as_deref(),
-                        bl2_hud_ready,
-                    );
                 }
+                append_down_and_toast_overlay_rects(
+                    &mut r,
+                    size.0,
+                    size.1,
+                    self.down_phase,
+                    self.ffyl_remaining_ratio,
+                    self.second_wind_active,
+                    self.status_toast.as_deref(),
+                    bl2_hud_ready,
+                );
                 r
             };
             if !rects.is_empty() {
