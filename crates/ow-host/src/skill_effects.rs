@@ -414,7 +414,9 @@ fn classify_and_accumulate(
         out.phaselock_duration_add_sec += raw_value;
     } else if label.contains("cooldown rate") {
         out.cooldown_rate_bonus += frac;
-    } else if label.contains("health regeneration") || label.contains("regenerate") {
+    } else if label.contains("health regeneration")
+        || (label.contains("regenerate") && !label.contains("shield"))
+    {
         if is_elated || label.contains("phaselock") {
             out.phaselock_health_regen_pct += frac.abs();
         } else {
@@ -753,5 +755,25 @@ mod tests {
         let pw = poison.to_weapon_modifiers(true);
         assert_eq!(pw.gun_damage_mult, 1.0);
         assert_eq!(pw.fire_rate_mult, 1.0);
+    }
+
+    #[test]
+    fn shield_regeneration_stat_line_does_not_classify_as_passive_health_regen() {
+        let mut tree = MayaSkillTreeState::with_points(5);
+        configure_node(
+            &mut tree,
+            0,
+            2,
+            "inertia",
+            "Inertia",
+            1,
+            vec![
+                vec![],
+                vec![stat("Regenerate ", "4%", " Shield per second")],
+            ],
+        );
+        let mods = LiveMayaSkillModifiers::from_skill_tree(&tree);
+        assert_eq!(mods.passive_health_regen_pct, 0.0);
+        assert_eq!(mods.phaselock_health_regen_pct, 0.0);
     }
 }

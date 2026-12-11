@@ -2588,10 +2588,19 @@ fn live_maya_skills_bridge_updates_phaselock_weapon_shield_and_respec_restores_b
     assert!((sim.host_shield() - 125.0).abs() < 1e-2);
     assert!((sim.host_shield_recharge_delay() - 2.4).abs() < 1e-4);
 
-    // Verify faster shield recharge delay works in live ticks (damage shield, wait 2.5 s -> already recharging!).
+    // Verify faster shield recharge delay works at 1x real time (damage shield -> still waiting at 2.0 s,
+    // then recharging by 2.6 s for a 2.4 s delay; catches any 2x-3x double-stepping regressions).
     sim.damage_host_shield(25.0);
     let after_hit = sim.host_shield();
-    for _ in 0..155 {
+    for _ in 0..120 {
+        sim.step(&[], FRAME_60).unwrap();
+    }
+    assert!(
+        (sim.host_shield() - after_hit).abs() < 1e-4,
+        "at 2.0 s (< 2.4 s delay), shield must NOT have started recharging yet (after_hit={after_hit}, now={})",
+        sim.host_shield()
+    );
+    for _ in 0..35 {
         sim.step(&[], FRAME_60).unwrap();
     }
     assert!(
@@ -2701,14 +2710,16 @@ fn elated_sweet_release_helios_and_ruin_fire_cleanly_on_phaselock() {
         "Ruin must deal Slag lock burst damage"
     );
 
-    // Step 30 ticks (~0.5 s) while Phaselock is active -> Elated regenerates Maya's health (~5 HP).
+    // Step 30 ticks (~0.5 s) while Phaselock is active -> Elated regenerates Maya's health (~5.0 HP at 1x rate,
+    // NOT ~10.0 HP from double-stepping).
     let hp_after_cast = sim.host_health();
     for _ in 0..30 {
         sim.step(&[], FRAME_60).unwrap();
     }
+    let gained = sim.host_health() - hp_after_cast;
     assert!(
-        sim.host_health() > hp_after_cast + 2.0,
-        "Elated must regenerate Maya health while Phaselock is active ({hp_after_cast} -> {})",
+        gained > 3.5 && gained < 6.5,
+        "Elated must regenerate ~5 HP over 0.5 s at 1x tick rate, got +{gained} ({hp_after_cast} -> {})",
         sim.host_health()
     );
 
@@ -2771,4 +2782,71 @@ fn play_drawer_publishes_skill_modifiers_only_when_skill_tree_revision_changes()
     let second = bridge.take_skill_modifiers().expect("revision bump must republish");
     assert!(second.phaselock_unlocked);
     assert!(second.revision > first.revision);
+}
+
+#[test]
+fn sm2_r1_regressions_fleet_alive_sweet_release_once_and_shield_unequip() {
+    use crate::down::DownPhase;
+    use crate::inventory::GearSlotKind;
+    use crate::skill_effects::LiveMayaSkillModifiers;
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 120.0], Rotator::new(0, 0, 0));
+    let enemy = synthetic_hostile_enemy_snapshot("Test.Bandit_SingleSweet", [500.0, 0.0, 82.0]);
+    let mut sim = PlayWorld::new(world(), mover, None, Rc::clone(&stats))
+        .with_loadout(PlayLoadout::new(vec![synthetic_test_slot(40.0, 0.25, 10, 2.0)]))
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()))
+        .with_pawn_snapshots(vec![enemy])
+        .with_host_health(80.0, 200.0);
+
+    // 1. Sync equipped starter Shield, then unequip it -> host_max_shield & host_shield drop to 0.0.
+    sim.apply_skill_modifiers(LiveMayaSkillModifiers {
+        move_speed_bonus: 0.30,
+        phaselock_kill_heal_pct: 0.20,
+        phaselock_unlocked: true,
+        revision: 2,
+        ..LiveMayaSkillModifiers::default()
+    });
+    assert!(sim.host_max_shield() > 0.0, "starter shield must populate host_max_shield");
+    let base_speed = sim.standing_params.ground_speed;
+
+    // Simulate `GameplayWorld` attached (`down_constraints_active = true`, `DownPhase::Alive`).
+    sim.down_constraints_active = true;
+    sim.down_constraints.phase = DownPhase::Alive;
+    sim.inventory.equipped_gear[GearSlotKind::Shield.index()] = None;
+    sim.sync_equipped_shield_base_stats(true);
+    assert_eq!(sim.host_max_shield(), 0.0, "unequipping Shield must zero host_max_shield");
+    assert_eq!(sim.host_shield(), 0.0, "unequipping Shield must zero host_shield");
+
+    // 2. Fleet activates while `down_constraints_active && DownPhase::Alive` with no shield, and stays off while FFYL.
+    assert!(
+        (sim.mover.params.ground_speed - base_speed * 1.30).abs() < 1e-3,
+        "Fleet must apply when Alive with GameplayWorld attached and shield depleted"
+    );
+    sim.down_constraints.phase = DownPhase::Downed;
+    sim.mover.params.ground_speed = base_speed * 0.4;
+    sim.sync_fleet_move_speed();
+    assert!(
+        (sim.mover.params.ground_speed - base_speed * 0.4).abs() < 1e-3,
+        "Fleet must not override movement speed while downed in FFYL"
+    );
+
+    // 3. Sweet Release triggers at most once per Phaselock cast even if invoked repeatedly on the same lock.
+    sim.down_constraints.phase = DownPhase::Alive;
+    let mut cast = PlayActions::default();
+    cast.phaselock = true;
+    sim.step(&[HostCommand::PlayActions(cast)], FRAME_60).unwrap();
+    assert!(sim.phaselock_play().is_active());
+    let hp_before = sim.host_health();
+    sim.maybe_trigger_sweet_release_heal("Test.Bandit_SingleSweet");
+    let hp_after_first = sim.host_health();
+    sim.maybe_trigger_sweet_release_heal("Test.Bandit_SingleSweet");
+    assert!(
+        (hp_after_first - (hp_before + 40.0)).abs() < 1e-3,
+        "first Sweet Release trigger must heal +20% max HP"
+    );
+    assert!(
+        (sim.host_health() - hp_after_first).abs() < 1e-4,
+        "second Sweet Release call on the same Phaselock cast must not double-heal"
+    );
 }
