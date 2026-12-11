@@ -59,8 +59,9 @@ const BLOOM_PARAMS_BYTES: u64 = 32;
 /// Bytes of `SsaoParams` uniform (`2 x vec4<f32>`).
 const SSAO_PARAMS_BYTES: u64 = 32;
 
-/// Bytes of `ResolveParams` uniform (`10 x vec4<f32>`: 8 HDR/grade/ink rows + 2 inventory backdrop rows).
-const RESOLVE_PARAMS_BYTES: u64 = 160;
+/// Bytes of `ResolveParams` uniform (`13 x vec4<f32>`: 8 HDR/grade/ink rows + 2 inventory backdrop
+/// rows + 3 FFYL/bleed-out/New-U down post-process rows).
+const RESOLVE_PARAMS_BYTES: u64 = 208;
 
 /// Default post-tonemap world brightness gain while the Inventory / Compare overlay is open (`UNVERIFIED`).
 pub const DEFAULT_INVENTORY_WORLD_GAIN: f32 = 0.60;
@@ -308,6 +309,12 @@ struct ResolveParams {
     backdrop_flags: vec4<f32>,
     // x = world_gain, y = desaturation, z = vignette_strength, w = blur_strength
     backdrop_grade: vec4<f32>,
+    // x = world_gain, y = desaturation, z = tunnel_vignette, w = blur_strength (UNVERIFIED)
+    down_grade: vec4<f32>,
+    // xyz = edge_tint_rgb, w = edge_tint_strength (UNVERIFIED)
+    down_edge: vec4<f32>,
+    // xyz = flash_rgb, w = flash_alpha (UNVERIFIED)
+    down_flash: vec4<f32>,
 };
 
 @group(0) @binding(0) var scene_color: texture_2d<f32>;
@@ -611,6 +618,60 @@ fn apply_inventory_backdrop(linear_rgb: vec3<f32>, uv: vec2<f32>, frag_xy: vec2<
 
     return srgb_to_linear_approx(clamp(srgb, vec3<f32>(0.0), vec3<f32>(1.0)));
 }
+
+// Post-tonemap Fight-For-Your-Life (FFYL), bleed-out death-cam, Second Wind, and New-U
+// reconstruction grading, progressive radial tunnel vignette, outer rim pulse tint, and
+// full-screen fade/flash overlay (UNVERIFIED host visual approximation; AI-assisted
+// (Antigravity / Gemini 4 Neon)). Only invoked when down post-process is active (zero pixel
+// cost while healthy).
+fn apply_down_post_process(linear_rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    // 1. Convert linear -> sRGB approx (matching apply_inventory_backdrop).
+    var srgb = linear_to_srgb_approx(linear_rgb);
+
+    // 2. Apply greyscale desaturation.
+    let desat = clamp(pp.down_grade.y, 0.0, 1.0);
+    if (desat > 1e-4) {
+        let luma = dot(srgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        srgb = mix(srgb, vec3<f32>(luma), desat);
+    }
+
+    // 3. Apply world_gain brightness dimming.
+    let gain = clamp(pp.down_grade.x, 0.0, 1.0);
+    srgb = srgb * gain;
+
+    // 4. Progressive radial tunnel-vision vignette: as tunnel_vignette increases 0 -> 1,
+    // smoothly shrink the inner clear radius and darken outer edges toward pitch black
+    // around the crosshair (UNVERIFIED).
+    let dv = (uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(1.25, 1.0);
+    let r2 = dot(dv, dv);
+    let tunnel = clamp(pp.down_grade.z, 0.0, 1.0);
+    if (tunnel > 1e-4) {
+        let inner_r = mix(0.26, 0.02, tunnel);
+        let outer_r = mix(0.78, 0.24, tunnel);
+        let tunnel_mask = smoothstep(inner_r, outer_r, r2);
+        // Scale smoothly from 0.0 as tunnel enters 0..0.25 so frame 1 of knock-down never pops.
+        let dark_strength = smoothstep(0.0, 0.25, tunnel) * mix(0.35, 0.99, tunnel);
+        srgb = srgb * (1.0 - dark_strength * tunnel_mask);
+    }
+
+    // 5. Outer rim tint (pulsing dark crimson during low FFYL or cyan during New-U reconstruction).
+    let edge_str = clamp(pp.down_edge.w, 0.0, 1.0);
+    if (edge_str > 1e-4) {
+        let rim_factor = smoothstep(0.10, 0.58, r2);
+        let edge_rgb = clamp(pp.down_edge.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        srgb = mix(srgb, edge_rgb, rim_factor * edge_str);
+    }
+
+    // 6. Full-screen flash / fade mix (death-cam black fade, Second Wind burst, New-U flash).
+    let flash_a = clamp(pp.down_flash.w, 0.0, 1.0);
+    if (flash_a > 1e-4) {
+        let flash_rgb = clamp(pp.down_flash.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        srgb = mix(srgb, flash_rgb, flash_a);
+    }
+
+    // 7. Convert back sRGB -> linear approx (matching apply_inventory_backdrop).
+    return srgb_to_linear_approx(clamp(srgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+}
 "#;
 
 const RESOLVE_SHADER_ENTRY: &str = r#"
@@ -622,11 +683,17 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
     let d_c = load_depth(c, max_c);
 
     var rgb = center.rgb;
-    let dof_blur = select(
+    let inv_blur = select(
         0.0,
         clamp(pp.backdrop_grade.w, 0.0, 1.0),
         pp.backdrop_flags.x > 0.5 && pp.backdrop_grade.w > 1e-4,
     );
+    let down_blur = select(
+        0.0,
+        clamp(pp.down_grade.w, 0.0, 1.0),
+        pp.down_grade.w > 1e-4,
+    );
+    let dof_blur = max(inv_blur, down_blur);
     if (dof_blur > 1e-4) {
         let dof_rgb = textureSampleLevel(dof_tex, linear_sampler, in.uv, 0.0).rgb;
         rgb = mix(max(rgb, vec3<f32>(0.0)), max(dof_rgb, vec3<f32>(0.0)), dof_blur);
@@ -678,6 +745,14 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         ink_alpha = ink_alpha * (1.0 - dof_blur * 0.85);
     }
     rgb = apply_bl2_ink(rgb, ink_alpha);
+    let down_active = (1.0 - pp.down_grade.x) > 1e-4
+        || pp.down_grade.y > 1e-4
+        || pp.down_grade.z > 1e-4
+        || pp.down_edge.w > 1e-4
+        || pp.down_flash.w > 1e-4;
+    if (down_active) {
+        rgb = apply_down_post_process(rgb, in.uv);
+    }
     if (pp.backdrop_flags.x > 0.5) {
         rgb = apply_inventory_backdrop(rgb, in.uv, in.pos.xy);
     }
@@ -856,9 +931,143 @@ impl InventoryBackdropParams {
     }
 }
 
+/// Post-tonemap Fight-For-Your-Life (FFYL), bleed-out death-cam, Second Wind, and New-U
+/// reconstruction GPU post-process parameters (**UNVERIFIED** host visual approximation;
+/// AI-assisted (Antigravity / Gemini 4 Neon)).
+///
+/// [`Default`] is completely neutral / inactive (`world_gain = 1.0`, all strengths/alphas `0.0`),
+/// taking a single skipped uniform branch in `fs_resolve` with zero pixel cost and zero DOF
+/// passes while the player is healthy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DownPostProcessParams {
+    /// Greyscale desaturation amount in `0.0..=1.0` (`0.0` = unchanged, `1.0` = full greyscale).
+    pub desaturation: f32,
+    /// Post-tonemap world brightness gain in `0.0..=1.0` (`1.0` = unchanged, `0.0` = pitch black).
+    pub world_gain: f32,
+    /// Progressive radial tunnel-vision vignette strength in `0.0..=1.0` (`0.0` = off, `1.0` = tight dark tunnel).
+    pub tunnel_vignette: f32,
+    /// Quarter-resolution world DOF blur blend strength in `0.0..=1.0` (`0.0` skips DOF passes when inventory blur is also off).
+    pub blur_strength: f32,
+    /// Outer-rim pulse tint colour in sRGB `0.0..=1.0` (e.g. crimson in low FFYL, cyan in New-U).
+    pub edge_tint_rgb: [f32; 3],
+    /// Outer-rim pulse tint strength in `0.0..=1.0`.
+    pub edge_tint_strength: f32,
+    /// Full-screen flash / fade overlay colour in sRGB `0.0..=1.0`.
+    pub flash_rgb: [f32; 3],
+    /// Full-screen flash / fade overlay alpha in `0.0..=1.0`.
+    pub flash_alpha: f32,
+}
+
+impl Default for DownPostProcessParams {
+    fn default() -> Self {
+        Self {
+            desaturation: 0.0,
+            world_gain: 1.0,
+            tunnel_vignette: 0.0,
+            blur_strength: 0.0,
+            edge_tint_rgb: [0.0, 0.0, 0.0],
+            edge_tint_strength: 0.0,
+            flash_rgb: [0.0, 0.0, 0.0],
+            flash_alpha: 0.0,
+        }
+    }
+}
+
+impl DownPostProcessParams {
+    /// Returns a clamped, finite copy safe for GPU uniform packing (replaces non-finite inputs
+    /// with their neutral default and clamps every channel/strength to `0.0..=1.0`).
+    pub fn sanitized(self) -> Self {
+        let clamp01 = |v: f32, fb: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { fb };
+        Self {
+            desaturation: clamp01(self.desaturation, 0.0),
+            world_gain: clamp01(self.world_gain, 1.0),
+            tunnel_vignette: clamp01(self.tunnel_vignette, 0.0),
+            blur_strength: clamp01(self.blur_strength, 0.0),
+            edge_tint_rgb: [
+                clamp01(self.edge_tint_rgb[0], 0.0),
+                clamp01(self.edge_tint_rgb[1], 0.0),
+                clamp01(self.edge_tint_rgb[2], 0.0),
+            ],
+            edge_tint_strength: clamp01(self.edge_tint_strength, 0.0),
+            flash_rgb: [
+                clamp01(self.flash_rgb[0], 0.0),
+                clamp01(self.flash_rgb[1], 0.0),
+                clamp01(self.flash_rgb[2], 0.0),
+            ],
+            flash_alpha: clamp01(self.flash_alpha, 0.0),
+        }
+    }
+
+    /// Returns `true` when any down post-process effect (grading, vignette, blur, rim tint, or
+    /// full-screen flash) is active above the shader cutoff (`1e-4`).
+    pub fn is_active(&self) -> bool {
+        let s = self.sanitized();
+        (1.0 - s.world_gain) > 1e-4
+            || s.desaturation > 1e-4
+            || s.tunnel_vignette > 1e-4
+            || s.blur_strength > 1e-4
+            || s.edge_tint_strength > 1e-4
+            || s.flash_alpha > 1e-4
+    }
+}
+
+/// GPU uniform layout for the final HDR resolve pass (`13 x vec4<f32>` = 208 bytes), matching
+/// `struct ResolveParams` in WGSL (**UNVERIFIED** host visual approximation; AI-assisted
+/// (Antigravity / Gemini 4 Neon)).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolveParams {
+    pub size_near_ink: [f32; 4],
+    pub flags: [f32; 4],
+    pub bloom_tint_exp: [f32; 4],
+    pub grade_params: [f32; 4],
+    pub shadows: [f32; 4],
+    pub mid_tones: [f32; 4],
+    pub high_lights: [f32; 4],
+    pub ink_proj_weights: [f32; 4],
+    pub backdrop_flags: [f32; 4],
+    pub backdrop_grade: [f32; 4],
+    /// `[world_gain, desaturation, tunnel_vignette, blur_strength]` (FFYL / bleed-out / New-U).
+    pub down_grade: [f32; 4],
+    /// `[edge_r, edge_g, edge_b, edge_strength]` (outer rim pulse tint).
+    pub down_edge: [f32; 4],
+    /// `[flash_r, flash_g, flash_b, flash_alpha]` (full-screen fade / flash).
+    pub down_flash: [f32; 4],
+}
+
+impl ResolveParams {
+    /// Serializes this `#[repr(C)]` uniform block into little-endian GPU buffer bytes (`208` bytes).
+    pub fn to_le_bytes(&self) -> [u8; RESOLVE_PARAMS_BYTES as usize] {
+        let rows = [
+            self.size_near_ink,
+            self.flags,
+            self.bloom_tint_exp,
+            self.grade_params,
+            self.shadows,
+            self.mid_tones,
+            self.high_lights,
+            self.ink_proj_weights,
+            self.backdrop_flags,
+            self.backdrop_grade,
+            self.down_grade,
+            self.down_edge,
+            self.down_flash,
+        ];
+        let mut out = [0u8; RESOLVE_PARAMS_BYTES as usize];
+        let mut idx = 0usize;
+        for row in rows {
+            for w in row {
+                out[idx * 4..idx * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                idx += 1;
+            }
+        }
+        out
+    }
+}
+
 /// Runtime configuration for [`PostProcessPass`] (derived from decoded [`PostProcessSettings`] plus
-/// host toggles for HDR post-processing, SSAO, comic ink outlines, and optional Inventory ECHO
-/// backdrop; **UNVERIFIED**).
+/// host toggles for HDR post-processing, SSAO, comic ink outlines, optional Inventory ECHO
+/// backdrop, and FFYL/bleed-out/New-U screen effects; **UNVERIFIED**).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PostProcessConfig {
@@ -877,6 +1086,8 @@ pub struct PostProcessConfig {
     pub sky_exposure_gain: f32,
     /// Optional Inventory / Compare / Inspect world dim, vignette, and curved ECHO glass sheet.
     pub inventory_backdrop: InventoryBackdropParams,
+    /// Optional FFYL / bleed-out / Second Wind / New-U screen post-process parameters.
+    pub down_post_process: DownPostProcessParams,
 }
 
 impl Default for PostProcessConfig {
@@ -889,6 +1100,7 @@ impl Default for PostProcessConfig {
             hdr_exposure_gain: DEFAULT_HDR_EXPOSURE_GAIN,
             sky_exposure_gain: DEFAULT_SKY_EXPOSURE_GAIN,
             inventory_backdrop: InventoryBackdropParams::disabled(),
+            down_post_process: DownPostProcessParams::default(),
         }
     }
 }
@@ -1068,7 +1280,7 @@ pub fn pack_bloom_params(
     out
 }
 
-/// Packs `ResolveParams` (`160` bytes) for the final HDR resolve pass using default-FOV [`InkParams`].
+/// Packs `ResolveParams` (`208` bytes) for the final HDR resolve pass using default-FOV [`InkParams`].
 pub fn pack_resolve_params(
     size: (u32, u32),
     near_plane: f32,
@@ -1079,9 +1291,9 @@ pub fn pack_resolve_params(
     pack_resolve_params_with_ink(ink, config, has_lut)
 }
 
-/// Packs `ResolveParams` (`160` bytes) for the final HDR resolve pass with explicit [`InkParams`]
+/// Packs `ResolveParams` (`208` bytes) for the final HDR resolve pass with explicit [`InkParams`]
 /// (carrying exact view-projection half-extents `inv_fx`/`inv_fy`, `near_plane`, comic ink weights,
-/// and optional [`InventoryBackdropParams`]).
+/// optional [`InventoryBackdropParams`], and optional [`DownPostProcessParams`]).
 pub fn pack_resolve_params_with_ink(
     ink: InkParams,
     config: &PostProcessConfig,
@@ -1090,6 +1302,7 @@ pub fn pack_resolve_params_with_ink(
     let s = config.settings.sanitized();
     let ink = ink.sanitized();
     let bd = config.inventory_backdrop.sanitized();
+    let down = config.down_post_process.sanitized();
     let finite = |v: f32, fb: f32| if v.is_finite() { v } else { fb };
     let hdr_flag = if config.hdr_enabled { 1.0 } else { 0.0 };
     let lut_flag = if config.hdr_enabled && has_lut { 1.0 } else { 0.0 };
@@ -1109,63 +1322,37 @@ pub fn pack_resolve_params_with_ink(
         0.0
     };
     let bd_inspect = if bd.inspect_mode { 1.0 } else { 0.0 };
-    let words: [f32; 40] = [
-        // Row 0: size_near_ink
-        ink.width as f32,
-        ink.height as f32,
-        ink.near_plane,
-        ink.strength,
-        // Row 1: flags
-        hdr_flag,
-        lut_flag,
-        ssao,
-        bloom_scale,
-        // Row 2: bloom_tint_exp
-        s.bloom_tint[0],
-        s.bloom_tint[1],
-        s.bloom_tint[2],
-        hdr_exp,
-        // Row 3: grade_params
-        tm_scale,
-        s.desaturation,
-        sky_exp,
-        0.0,
-        // Row 4: shadows
-        s.shadows[0],
-        s.shadows[1],
-        s.shadows[2],
-        0.0,
-        // Row 5: mid_tones
-        s.mid_tones[0],
-        s.mid_tones[1],
-        s.mid_tones[2],
-        0.0,
-        // Row 6: high_lights
-        s.high_lights[0],
-        s.high_lights[1],
-        s.high_lights[2],
-        0.0,
-        // Row 7: ink_proj_weights (inv_fx, inv_fy, normal_weight, detail_weight)
-        ink.inv_fx,
-        ink.inv_fy,
-        ink.normal_weight,
-        ink.detail_weight,
-        // Row 8: backdrop_flags (enabled, glass_alpha, inspect_mode, glass_opacity)
-        bd_enabled,
-        bd_glass_alpha,
-        bd_inspect,
-        bd.glass_opacity,
-        // Row 9: backdrop_grade (world_gain, desaturation, vignette_strength, blur_strength)
-        bd.world_gain,
-        bd.desaturation,
-        bd.vignette_strength,
-        bd.blur_strength,
-    ];
-    let mut out = [0u8; RESOLVE_PARAMS_BYTES as usize];
-    for (i, w) in words.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-    }
-    out
+    let params = ResolveParams {
+        size_near_ink: [ink.width as f32, ink.height as f32, ink.near_plane, ink.strength],
+        flags: [hdr_flag, lut_flag, ssao, bloom_scale],
+        bloom_tint_exp: [s.bloom_tint[0], s.bloom_tint[1], s.bloom_tint[2], hdr_exp],
+        grade_params: [tm_scale, s.desaturation, sky_exp, 0.0],
+        shadows: [s.shadows[0], s.shadows[1], s.shadows[2], 0.0],
+        mid_tones: [s.mid_tones[0], s.mid_tones[1], s.mid_tones[2], 0.0],
+        high_lights: [s.high_lights[0], s.high_lights[1], s.high_lights[2], 0.0],
+        ink_proj_weights: [ink.inv_fx, ink.inv_fy, ink.normal_weight, ink.detail_weight],
+        backdrop_flags: [bd_enabled, bd_glass_alpha, bd_inspect, bd.glass_opacity],
+        backdrop_grade: [bd.world_gain, bd.desaturation, bd.vignette_strength, bd.blur_strength],
+        down_grade: [
+            down.world_gain,
+            down.desaturation,
+            down.tunnel_vignette,
+            down.blur_strength,
+        ],
+        down_edge: [
+            down.edge_tint_rgb[0],
+            down.edge_tint_rgb[1],
+            down.edge_tint_rgb[2],
+            down.edge_tint_strength,
+        ],
+        down_flash: [
+            down.flash_rgb[0],
+            down.flash_rgb[1],
+            down.flash_rgb[2],
+            down.flash_alpha,
+        ],
+    };
+    params.to_le_bytes()
 }
 
 /// Resolution-dependent offscreen textures and bind groups owned by [`PostProcessPass`].
@@ -1580,6 +1767,18 @@ impl PostProcessPass {
         self.config.inventory_backdrop = backdrop.sanitized();
     }
 
+    /// Current FFYL / bleed-out / Second Wind / New-U GPU post-process parameters.
+    pub fn down_post_process(&self) -> DownPostProcessParams {
+        self.config.down_post_process
+    }
+
+    /// Updates the FFYL / bleed-out / Second Wind / New-U GPU post-process parameters
+    /// (`DownPostProcessParams::default()` incurs zero pixel cost in `fs_resolve` and executes
+    /// zero DOF passes while healthy).
+    pub fn set_down_post_process(&mut self, params: DownPostProcessParams) {
+        self.config.down_post_process = params.sanitized();
+    }
+
     #[cfg(test)]
     pub(crate) fn last_dof_pass_count(&self) -> u32 {
         self.last_dof_pass_count
@@ -1698,7 +1897,8 @@ impl PostProcessPass {
         };
         let run_ssao = self.config.hdr_enabled && ssao_strength > 1e-4;
         let bd = self.config.inventory_backdrop.sanitized();
-        let run_dof = bd.enabled && bd.blur_strength > 1e-4;
+        let down = self.config.down_post_process.sanitized();
+        let run_dof = (bd.enabled && bd.blur_strength > 1e-4) || down.blur_strength > 1e-4;
         self.last_dof_pass_count = 0;
         let ink_params = InkParams::from_view_proj(
             size.0,
@@ -1838,8 +2038,8 @@ impl PostProcessPass {
             }
         }
 
-        // Quarter-res world DOF blur (strictly gated on active inventory backdrop + blur_strength > 1e-4;
-        // zero passes and 0.00 ms GPU overhead while inventory is closed).
+        // Quarter-res world DOF blur (strictly gated on active inventory backdrop blur or down-state
+        // blur > 1e-4; zero passes and 0.00 ms GPU overhead when both are inactive).
         if run_dof {
             let dof_down_bytes = pack_bloom_params(size, 0.1, 0.01, [0.0, 0.0], 1.0, 64.0);
             let dof_blur_h_bytes = pack_bloom_params(
@@ -2775,5 +2975,276 @@ fn fs_main(in: VsOut) -> FsOut {
         let out_path = out_dir.join("t1_dof_proof.png");
         let png_bytes = ow_assets::png::encode(out_w, out_h, &combined).unwrap();
         std::fs::write(&out_path, png_bytes).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod down_post_process_tests {
+    use super::*;
+    use crate::executor::block_on;
+
+    fn read_word(bytes: &[u8], idx: usize) -> f32 {
+        f32::from_le_bytes(bytes[idx * 4..idx * 4 + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn down_post_process_default_is_inactive_and_sanitizes_non_finite_and_out_of_range() {
+        let neutral = DownPostProcessParams::default();
+        assert_eq!(neutral.desaturation, 0.0);
+        assert_eq!(neutral.world_gain, 1.0);
+        assert_eq!(neutral.tunnel_vignette, 0.0);
+        assert_eq!(neutral.blur_strength, 0.0);
+        assert_eq!(neutral.edge_tint_rgb, [0.0, 0.0, 0.0]);
+        assert_eq!(neutral.edge_tint_strength, 0.0);
+        assert_eq!(neutral.flash_rgb, [0.0, 0.0, 0.0]);
+        assert_eq!(neutral.flash_alpha, 0.0);
+        assert!(!neutral.is_active());
+
+        let dirty = DownPostProcessParams {
+            desaturation: f32::NAN,
+            world_gain: f32::INFINITY,
+            tunnel_vignette: -2.0,
+            blur_strength: 3.5,
+            edge_tint_rgb: [-0.5, f32::NAN, 4.0],
+            edge_tint_strength: f32::NEG_INFINITY,
+            flash_rgb: [f32::INFINITY, 0.5, -1.0],
+            flash_alpha: 1.75,
+        };
+        let clean = dirty.sanitized();
+        assert_eq!(clean.desaturation, 0.0);
+        assert_eq!(clean.world_gain, 1.0);
+        assert_eq!(clean.tunnel_vignette, 0.0);
+        assert_eq!(clean.blur_strength, 1.0);
+        assert_eq!(clean.edge_tint_rgb, [0.0, 0.0, 1.0]);
+        assert_eq!(clean.edge_tint_strength, 0.0);
+        assert_eq!(clean.flash_rgb, [0.0, 0.5, 0.0]);
+        assert_eq!(clean.flash_alpha, 1.0);
+        assert!(clean.is_active());
+
+        // All non-finite fields sanitize back to neutral inactive defaults.
+        let all_nan = DownPostProcessParams {
+            desaturation: f32::NAN,
+            world_gain: f32::NAN,
+            tunnel_vignette: f32::NAN,
+            blur_strength: f32::NAN,
+            edge_tint_rgb: [f32::NAN; 3],
+            edge_tint_strength: f32::NAN,
+            flash_rgb: [f32::NAN; 3],
+            flash_alpha: f32::NAN,
+        };
+        assert_eq!(all_nan.sanitized(), DownPostProcessParams::default());
+        assert!(!all_nan.is_active());
+    }
+
+    #[test]
+    fn down_post_process_is_active_tracks_each_effect_channel() {
+        // Color-only tint/flash with zero strength/alpha stays inactive.
+        let mut p = DownPostProcessParams::default();
+        p.edge_tint_rgb = [0.8, 0.1, 0.1];
+        p.flash_rgb = [0.2, 0.8, 1.0];
+        assert!(!p.is_active());
+
+        let mut p_desat = DownPostProcessParams::default();
+        p_desat.desaturation = 0.25;
+        assert!(p_desat.is_active());
+
+        let mut p_gain = DownPostProcessParams::default();
+        p_gain.world_gain = 0.85;
+        assert!(p_gain.is_active());
+
+        let mut p_tunnel = DownPostProcessParams::default();
+        p_tunnel.tunnel_vignette = 0.4;
+        assert!(p_tunnel.is_active());
+
+        let mut p_blur = DownPostProcessParams::default();
+        p_blur.blur_strength = 0.2;
+        assert!(p_blur.is_active());
+
+        let mut p_edge = DownPostProcessParams::default();
+        p_edge.edge_tint_strength = 0.3;
+        assert!(p_edge.is_active());
+
+        let mut p_flash = DownPostProcessParams::default();
+        p_flash.flash_alpha = 0.5;
+        assert!(p_flash.is_active());
+    }
+
+    #[test]
+    fn resolve_params_size_and_down_uniform_packing() {
+        assert_eq!(
+            std::mem::size_of::<ResolveParams>(),
+            RESOLVE_PARAMS_BYTES as usize,
+            "Rust #[repr(C)] ResolveParams must exactly match RESOLVE_PARAMS_BYTES (208)"
+        );
+        assert_eq!(RESOLVE_PARAMS_BYTES, 208);
+
+        let mut cfg = PostProcessConfig::default();
+        assert_eq!(cfg.down_post_process, DownPostProcessParams::default());
+        let neutral_bytes = pack_resolve_params((1280, 720), 10.0, &cfg, false);
+        assert_eq!(neutral_bytes.len(), RESOLVE_PARAMS_BYTES as usize);
+        // Row 10: down_grade = [1.0, 0.0, 0.0, 0.0]
+        assert_eq!(read_word(&neutral_bytes, 40), 1.0);
+        assert_eq!(read_word(&neutral_bytes, 41), 0.0);
+        assert_eq!(read_word(&neutral_bytes, 42), 0.0);
+        assert_eq!(read_word(&neutral_bytes, 43), 0.0);
+        // Row 11: down_edge = [0.0, 0.0, 0.0, 0.0]
+        for idx in 44..48 {
+            assert_eq!(read_word(&neutral_bytes, idx), 0.0);
+        }
+        // Row 12: down_flash = [0.0, 0.0, 0.0, 0.0]
+        for idx in 48..52 {
+            assert_eq!(read_word(&neutral_bytes, idx), 0.0);
+        }
+
+        // Pack active FFYL parameters alongside inventory backdrop and verify both stay intact.
+        cfg.inventory_backdrop = InventoryBackdropParams::inventory();
+        cfg.down_post_process = DownPostProcessParams {
+            desaturation: 0.85,
+            world_gain: 0.42,
+            tunnel_vignette: 0.74,
+            blur_strength: 0.28,
+            edge_tint_rgb: [0.55, 0.04, 0.04],
+            edge_tint_strength: 0.52,
+            flash_rgb: [0.12, 0.70, 1.0],
+            flash_alpha: 0.35,
+        };
+        let active_bytes = pack_resolve_params((1280, 720), 10.0, &cfg, false);
+        assert_eq!(active_bytes.len(), RESOLVE_PARAMS_BYTES as usize);
+        // Inventory rows 8-9 preserved.
+        assert_eq!(read_word(&active_bytes, 32), 1.0);
+        assert!((read_word(&active_bytes, 39) - DEFAULT_INVENTORY_BLUR).abs() < 1e-6);
+        // Row 10: down_grade = [world_gain, desaturation, tunnel_vignette, blur_strength]
+        assert!((read_word(&active_bytes, 40) - 0.42).abs() < 1e-6);
+        assert!((read_word(&active_bytes, 41) - 0.85).abs() < 1e-6);
+        assert!((read_word(&active_bytes, 42) - 0.74).abs() < 1e-6);
+        assert!((read_word(&active_bytes, 43) - 0.28).abs() < 1e-6);
+        // Row 11: down_edge = [edge_r, edge_g, edge_b, edge_strength]
+        assert!((read_word(&active_bytes, 44) - 0.55).abs() < 1e-6);
+        assert!((read_word(&active_bytes, 45) - 0.04).abs() < 1e-6);
+        assert!((read_word(&active_bytes, 46) - 0.04).abs() < 1e-6);
+        assert!((read_word(&active_bytes, 47) - 0.52).abs() < 1e-6);
+        // Row 12: down_flash = [flash_r, flash_g, flash_b, flash_alpha]
+        assert!((read_word(&active_bytes, 48) - 0.12).abs() < 1e-6);
+        assert!((read_word(&active_bytes, 49) - 0.70).abs() < 1e-6);
+        assert!((read_word(&active_bytes, 50) - 1.0).abs() < 1e-6);
+        assert!((read_word(&active_bytes, 51) - 0.35).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolve_shader_wgsl_includes_down_post_process_and_compiles() {
+        let wgsl = resolve_shader_wgsl();
+        assert!(wgsl.contains("down_grade: vec4<f32>"));
+        assert!(wgsl.contains("down_edge: vec4<f32>"));
+        assert!(wgsl.contains("down_flash: vec4<f32>"));
+        assert!(wgsl.contains("fn apply_down_post_process("));
+        assert!(wgsl.contains("let dof_blur = max(inv_blur, down_blur);"));
+
+        let down_call = wgsl
+            .find("apply_down_post_process(rgb, in.uv)")
+            .expect("fs_resolve must invoke apply_down_post_process");
+        let inv_call = wgsl
+            .find("apply_inventory_backdrop(rgb, in.uv, in.pos.xy)")
+            .expect("fs_resolve must invoke apply_inventory_backdrop");
+        assert!(
+            down_call < inv_call,
+            "apply_down_post_process must run immediately before apply_inventory_backdrop"
+        );
+
+        // Compile and run through wgpu when an adapter (hardware or software fallback) is present.
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&errors);
+        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let mut pass =
+            PostProcessPass::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        assert_eq!(pass.down_post_process(), DownPostProcessParams::default());
+
+        let ffyl_params = DownPostProcessParams {
+            desaturation: 0.85,
+            world_gain: 0.45,
+            tunnel_vignette: 0.72,
+            blur_strength: 0.25,
+            edge_tint_rgb: [0.55, 0.04, 0.04],
+            edge_tint_strength: 0.45,
+            flash_rgb: [0.0, 0.0, 0.0],
+            flash_alpha: 0.0,
+        };
+        pass.set_down_post_process(ffyl_params);
+        assert_eq!(pass.down_post_process(), ffyl_params);
+
+        let (w, h) = (64u32, 64u32);
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("down postprocess test out"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&Default::default());
+        let vp = Mat4::IDENTITY;
+
+        // Active down blur executes 3 quarter-res DOF passes even when inventory backdrop is disabled.
+        for (params, expected_dof_passes) in [
+            (DownPostProcessParams::default(), 0u32),
+            (ffyl_params, 3u32),
+            (
+                DownPostProcessParams {
+                    desaturation: 1.0,
+                    world_gain: 0.08,
+                    tunnel_vignette: 0.92,
+                    blur_strength: 0.0,
+                    edge_tint_rgb: [0.12, 0.70, 1.0],
+                    edge_tint_strength: 0.5,
+                    flash_rgb: [0.4, 0.85, 1.0],
+                    flash_alpha: 0.4,
+                },
+                0u32,
+            ),
+        ] {
+            pass.set_down_post_process(params);
+            let (_hdr_color, _hdr_depth) = pass.begin_scene(&device, w, h);
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("down postprocess test"),
+            });
+            pass.encode_resolve(&device, &queue, &mut enc, &out_view, (w, h), &vp, 10.0);
+            assert_eq!(pass.last_dof_pass_count(), expected_dof_passes);
+            queue.submit([enc.finish()]);
+        }
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errs = errors.lock().unwrap();
+        assert!(errs.is_empty(), "unexpected wgpu errors: {errs:?}");
     }
 }
