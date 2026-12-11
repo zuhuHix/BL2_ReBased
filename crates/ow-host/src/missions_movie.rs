@@ -45,11 +45,13 @@ pub const MISSIONS_SETTLE_FRAMES: u8 = 4;
 /// Default Y-axis 3D tilt in degrees when a synthetic mock omits `missions._yrotation` (`UNVERIFIED`).
 pub const DEFAULT_MISSIONS_Y_ROTATION_DEG: f64 = 7.24;
 
-/// Default tooltip colour when `tooltips.tooltips.htmlText` has no readable `COLOR` attribute (`UNVERIFIED`).
-const DEFAULT_HINT_COLOR: &str = "#FFFFFF";
+/// Default tooltip colour when `tooltips.tooltips.htmlText` has no readable `COLOR` attribute
+/// (confirmed `#A4E8F3` in live `Borderlands2.exe` `StatusMenuExGFxMovie` Frame 4, 2026-12-11).
+const DEFAULT_HINT_COLOR: &str = "#A4E8F3";
 
-/// Default tooltip font size when `tooltips.tooltips.htmlText` has no readable `SIZE` attribute (`UNVERIFIED`).
-const DEFAULT_HINT_SIZE: u32 = 12;
+/// Default tooltip font size when `tooltips.tooltips.htmlText` has no readable `SIZE` attribute
+/// (confirmed `SIZE="15"` in live `Borderlands2.exe` `StatusMenuExGFxMovie` Frame 4, 2026-12-11).
+const DEFAULT_HINT_SIZE: u32 = 15;
 
 /// Stage centering offset moving BL2's authored `990x665` StatusMenu stage cleanly into `1280x720`
 /// (`UNVERIFIED` host placement).

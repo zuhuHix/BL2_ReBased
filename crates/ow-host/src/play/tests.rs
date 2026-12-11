@@ -2583,29 +2583,31 @@ fn live_maya_skills_bridge_updates_phaselock_weapon_shield_and_respec_restores_b
     assert!((sim.active_gun().effective_firing_profile().speed_uu_s - 14_400.0).abs() < 1e-2);
     assert!((sim.active_gun().skill_modifiers().reload_speed_mult - 1.25).abs() < 1e-5);
 
-    // Verify shield capacity scaled 200 -> 250 while preserving 50% ratio (100 -> 125) and delay 4.0 -> 2.4 s.
+    // Verify shield capacity scaled 200 -> 250 while preserving 50% ratio (100 -> 125) and delay
+    // scaled reciprocally 4.0 / (1.0 + 0.40) = 2.8571 s (confirmed in live Borderlands2.exe).
+    let expected_delay = 4.0 / 1.40;
     assert!((sim.host_max_shield() - 250.0).abs() < 1e-3);
     assert!((sim.host_shield() - 125.0).abs() < 1e-2);
-    assert!((sim.host_shield_recharge_delay() - 2.4).abs() < 1e-4);
+    assert!((sim.host_shield_recharge_delay() - expected_delay).abs() < 1e-4);
 
-    // Verify faster shield recharge delay works at 1x real time (damage shield -> still waiting at 2.0 s,
-    // then recharging by 2.6 s for a 2.4 s delay; catches any 2x-3x double-stepping regressions).
+    // Verify faster shield recharge delay works at 1x real time (damage shield -> still waiting at 2.5 s,
+    // then recharging by 3.0 s for a 2.857 s delay; catches any 2x-3x double-stepping regressions).
     sim.damage_host_shield(25.0);
     let after_hit = sim.host_shield();
-    for _ in 0..120 {
+    for _ in 0..150 {
         sim.step(&[], FRAME_60).unwrap();
     }
     assert!(
         (sim.host_shield() - after_hit).abs() < 1e-4,
-        "at 2.0 s (< 2.4 s delay), shield must NOT have started recharging yet (after_hit={after_hit}, now={})",
+        "at 2.5 s (< 2.857 s delay), shield must NOT have started recharging yet (after_hit={after_hit}, now={})",
         sim.host_shield()
     );
-    for _ in 0..35 {
+    for _ in 0..30 {
         sim.step(&[], FRAME_60).unwrap();
     }
     assert!(
         sim.host_shield() > after_hit,
-        "with -40% delay (2.4 s), shield must begin recharging before 2.6 s (after_hit={after_hit}, now={})",
+        "with -40% reciprocal delay (2.857 s), shield must begin recharging by 3.0 s (after_hit={after_hit}, now={})",
         sim.host_shield()
     );
 
