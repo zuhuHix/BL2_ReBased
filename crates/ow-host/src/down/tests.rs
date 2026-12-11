@@ -2256,6 +2256,7 @@ fn host_play_down_sanitizes_nan_inf_and_negative_inputs() {
         min_ffyl_duration_sec: -5.0,
         ffyl_decay_per_down_sec: f32::INFINITY,
         ffyl_decay_reset_sec: -10.0,
+        ffyl_grace_downs: 0,
         bleed_out_anim_sec: f32::NEG_INFINITY,
         respawn_hold_sec: f32::NAN,
         second_wind_flash_sec: -1.0,
@@ -2383,22 +2384,24 @@ fn bl2_live_timings_preset_preserves_default_and_runs_live_windows() {
     assert_eq!(def.min_ffyl_duration_sec, HOST_PLAY_MIN_FFYL_DURATION_SEC);
     assert_eq!(def.ffyl_decay_per_down_sec, HOST_PLAY_FFYL_DECAY_PER_DOWN_SEC);
     assert_eq!(def.ffyl_decay_reset_sec, HOST_PLAY_FFYL_DECAY_RESET_SEC);
+    assert_eq!(def.ffyl_grace_downs, 0);
     assert_eq!(def.bleed_out_anim_sec, HOST_PLAY_BLEED_OUT_ANIM_SEC);
     assert_eq!(def.second_wind_flash_sec, HOST_PLAY_SECOND_WIND_FLASH_SEC);
 
-    // Live-measured preset from COMBAT_DOWN_RESPAWN.md.
+    // Live-measured preset from COMBAT_DOWN_RESPAWN.md (`12/12/8` live + `4/1` UNVERIFIED floor).
     let live = HostPlayDownConfig::bl2_live_timings();
     assert_eq!(live.base_ffyl_duration_sec, 12.0);
     assert_eq!(live.min_ffyl_duration_sec, 1.0);
     assert_eq!(live.ffyl_decay_per_down_sec, 4.0);
     assert_eq!(live.ffyl_decay_reset_sec, 30.0);
+    assert_eq!(live.ffyl_grace_downs, 1);
     assert_eq!(live.bleed_out_anim_sec, HOST_PLAY_DEATH_CAM_SEC);
     assert!((HOST_PLAY_DEATH_CAM_SEC - 5.76).abs() < 1e-6);
     assert_eq!(live.respawn_hold_sec, RESPAWN_HOLD_DURATION as f32);
 
     let mut rt = HostPlayDownRuntime::new(live);
     let mut hp = 100.0;
-    for expected in [12.0_f32, 8.0, 4.0, 1.0, 1.0] {
+    for expected in [12.0_f32, 12.0, 8.0, 4.0, 1.0, 1.0] {
         assert!(rt.force_down(&mut hp).entered_ffyl);
         assert!((rt.ffyl_total_sec() - expected).abs() < 1e-5);
         assert!((rt.ffyl_remaining_sec() - expected).abs() < 1e-5);
@@ -2414,12 +2417,12 @@ fn bl2_live_timings_preset_preserves_default_and_runs_live_windows() {
     assert_eq!(rt.phase(), DownPhase::BleedingOut);
     let _ = rt.step(5.70);
     assert_eq!(rt.phase(), DownPhase::BleedingOut);
-    let _ = rt.step(0.07);
+    let _ = rt.step(0.07); // 0.01s overshoot carried into Respawning
     assert_eq!(rt.phase(), DownPhase::Respawning);
-    let ev = rt.step(RESPAWN_HOLD_DURATION as f32);
+    let ev = rt.step(RESPAWN_HOLD_DURATION as f32); // 0.01s overshoot carried into respawn_flash_sec
     assert_eq!(rt.phase(), DownPhase::Alive);
     assert!(ev.respawn_handoff.is_some());
-    assert!((rt.respawn_flash_sec() - HOST_PLAY_RESPAWN_FLASH_SEC).abs() < 1e-5);
+    assert!((rt.respawn_flash_sec() - (HOST_PLAY_RESPAWN_FLASH_SEC - 0.01)).abs() < 1e-4);
 }
 
 #[test]
@@ -2574,8 +2577,8 @@ fn host_play_down_post_process_params_cover_every_phase_and_sanitize() {
     let rez_late = rt.down_post_process_params(2.5);
     assert!(rez_late.flash_alpha > 0.65 && rez_late.flash_alpha <= 0.78);
 
-    // 6. Alive right after Respawn: decaying cyan-blue digistruct flash.
-    let rez_ev = rt.step(RESPAWN_HOLD_DURATION as f32 * 0.10);
+    // 6. Alive right after Respawn: decaying cyan-blue digistruct flash (exact step avoids large overshoot).
+    let rez_ev = rt.step(RESPAWN_HOLD_DURATION as f32 * 0.05 + 0.005);
     assert!(rez_ev.respawn_handoff.is_some());
     assert_eq!(rt.phase(), DownPhase::Alive);
     let post_rez_0 = rt.down_post_process_params(3.0);
@@ -2590,9 +2593,20 @@ fn host_play_down_post_process_params_cover_every_phase_and_sanitize() {
     assert_eq!(rt.respawn_flash_sec(), 0.0);
     assert_eq!(rt.down_post_process_params(5.0), DownPostProcessParams::default());
 
-    // 7. Non-finite sim_time_sec stays completely finite and clamped.
+    // 7. Large single-tick overshoot across Respawning -> Alive also decays respawn_flash_sec cleanly.
     assert!(rt.force_down(&mut hp).entered_ffyl);
-    let _ = rt.step(1.0);
+    let big_ev = rt.step(100.0);
+    assert!(big_ev.respawn_handoff.is_some());
+    assert_eq!(rt.phase(), DownPhase::Alive);
+    assert_eq!(rt.respawn_flash_sec(), 0.0);
+
+    // 8. Monotonic heartbeat phase stays independent of large session sim_time_sec (no FM strobing)
+    //    and non-finite sim_time_sec stays completely finite and clamped.
+    assert!(rt.force_down(&mut hp).entered_ffyl);
+    let _ = rt.step(9.5); // deep inside urgency window (< 0.35 remaining)
+    let hb_t0 = rt.down_post_process_params(0.0);
+    let hb_t300 = rt.down_post_process_params(300.0);
+    assert!((hb_t0.edge_tint_strength - hb_t300.edge_tint_strength).abs() < 1e-6);
     let nan_pp = rt.down_post_process_params(f32::NAN);
     assert!(nan_pp.desaturation.is_finite() && (0.0..=1.0).contains(&nan_pp.desaturation));
     assert!(nan_pp.edge_tint_strength.is_finite() && (0.0..=1.0).contains(&nan_pp.edge_tint_strength));

@@ -657,6 +657,10 @@ pub struct HostPlayDownConfig {
     pub ffyl_decay_per_down_sec: f32,
     /// Upright survival time in seconds before consecutive-down FFYL decay resets (default `45.0`, **UNVERIFIED**).
     pub ffyl_decay_reset_sec: f32,
+    /// Number of initial consecutive downs exempt from FFYL decay (`0` in [`Default`] for backward
+    /// compatibility; `1` in [`Self::bl2_live_timings`] to reproduce the live `12/12/8` s curve from
+    /// `docs/verification/COMBAT_DOWN_RESPAWN.md`).
+    pub ffyl_grace_downs: u32,
     /// Bleed-out animation duration before transitioning to `Respawning`, seconds (default `1.2`, **UNVERIFIED**).
     pub bleed_out_anim_sec: f32,
     /// New-U reconstruction hold duration before completing respawn, seconds (default `RESPAWN_HOLD_DURATION as f32`).
@@ -678,6 +682,7 @@ impl Default for HostPlayDownConfig {
             min_ffyl_duration_sec: HOST_PLAY_MIN_FFYL_DURATION_SEC,
             ffyl_decay_per_down_sec: HOST_PLAY_FFYL_DECAY_PER_DOWN_SEC,
             ffyl_decay_reset_sec: HOST_PLAY_FFYL_DECAY_RESET_SEC,
+            ffyl_grace_downs: 0,
             bleed_out_anim_sec: HOST_PLAY_BLEED_OUT_ANIM_SEC,
             respawn_hold_sec: RESPAWN_HOLD_DURATION as f32,
             second_wind_flash_sec: HOST_PLAY_SECOND_WIND_FLASH_SEC,
@@ -690,16 +695,18 @@ impl Default for HostPlayDownConfig {
 
 impl HostPlayDownConfig {
     /// Returns a configuration using the live-measured Borderlands 2 timings from
-    /// `docs/verification/COMBAT_DOWN_RESPAWN.md` (`12/12/8` s bleed-out / `4.0` s decay /
-    /// `1.0` s floor / `30.0` s recovery window, `5.76` s death camera, `3.0` s holding cell;
-    /// `0.25`/`0.90` Second Wind and `1.0`/`1.0` Respawn restore fractions; host visual curves
-    /// and runtime wiring remain **UNVERIFIED**; AI-assisted (Antigravity / Gemini 4 Neon)).
+    /// `docs/verification/COMBAT_DOWN_RESPAWN.md` (`12/12/8` s bleed-out via `ffyl_grace_downs = 1`
+    /// and `4.0` s decay per subsequent down, `5.76` s death camera, `3.0` s holding cell; `0.25`/`0.90`
+    /// Second Wind and `1.0`/`1.0` Respawn restore fractions). The `1.0` s floor (not observed live),
+    /// upright-only `30.0` s decay reset timer, host visual curves, and runtime wiring remain
+    /// **UNVERIFIED** (AI-assisted (Antigravity / Gemini 4 Neon)).
     pub fn bl2_live_timings() -> Self {
         Self {
             base_ffyl_duration_sec: 12.0,
             min_ffyl_duration_sec: 1.0,
             ffyl_decay_per_down_sec: 4.0,
             ffyl_decay_reset_sec: 30.0,
+            ffyl_grace_downs: 1,
             bleed_out_anim_sec: HOST_PLAY_DEATH_CAM_SEC,
             respawn_hold_sec: RESPAWN_HOLD_DURATION as f32,
             ..Self::default()
@@ -772,6 +779,7 @@ pub struct HostPlayDownRuntime {
     second_wind_flash_sec: f32,
     give_up_hold_sec: f32,
     respawn_flash_sec: f32,
+    heartbeat_phase_rad: f64,
     respawn_count: u64,
     config: HostPlayDownConfig,
 }
@@ -823,6 +831,7 @@ impl HostPlayDownRuntime {
             second_wind_flash_sec: 0.0,
             give_up_hold_sec: 0.0,
             respawn_flash_sec: 0.0,
+            heartbeat_phase_rad: 0.0,
             respawn_count: 0,
             config,
         }
@@ -1050,16 +1059,14 @@ impl HostPlayDownRuntime {
                 let blur_strength = target_blur * intro;
 
                 // Accelerating deep crimson heartbeat pulse when remaining < 0.35 (UNVERIFIED).
+                // Phase is integrated monotonically in `step(dt)` so instantaneous frequency stays
+                // strictly within 1.2..3.2 Hz regardless of total session `sim_time_sec`.
                 let urgency = if remaining < 0.35 {
                     ((0.35 - remaining) / 0.35).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
-                let pulse_hz = 1.2 + urgency * 2.0;
-                let wave = 0.5
-                    + 0.5
-                        * (ow_core::num::sin_f64(f64::from(t) * std::f64::consts::TAU * f64::from(pulse_hz))
-                            as f32);
+                let wave = 0.5 + 0.5 * (ow_core::num::sin_f64(self.heartbeat_phase_rad) as f32);
                 let heartbeat = wave * wave;
                 let base_edge = lerp(0.16, 0.42, progress)
                     + urgency * 0.24 * heartbeat
@@ -1222,6 +1229,7 @@ impl HostPlayDownRuntime {
         self.phase_elapsed_sec = 0.0;
         self.give_up_hold_sec = 0.0;
         self.respawn_flash_sec = 0.0;
+        self.heartbeat_phase_rad = 0.0;
         self.second_wind_flash_sec = self.config.second_wind_flash_sec;
         HostPlayDownEvent {
             second_wind: Some((SECOND_WIND_HEALTH_FRACTION, SECOND_WIND_SHIELD_FRACTION)),
@@ -1239,7 +1247,6 @@ impl HostPlayDownRuntime {
         }
 
         self.second_wind_flash_sec = (self.second_wind_flash_sec - dt).max(0.0);
-        self.respawn_flash_sec = (self.respawn_flash_sec - dt).max(0.0);
 
         let mut event = HostPlayDownEvent::default();
         let mut remaining_dt = dt;
@@ -1247,6 +1254,9 @@ impl HostPlayDownRuntime {
         for _ in 0..4 {
             match self.phase {
                 DownPhase::Alive => {
+                    if remaining_dt > 0.0 {
+                        self.respawn_flash_sec = (self.respawn_flash_sec - remaining_dt).max(0.0);
+                    }
                     if self.recent_downs > 0 && remaining_dt > 0.0 {
                         self.time_since_last_down_sec = (self.time_since_last_down_sec + remaining_dt)
                             .min(self.config.ffyl_decay_reset_sec);
@@ -1264,8 +1274,19 @@ impl HostPlayDownRuntime {
                         self.phase = DownPhase::BleedingOut;
                         self.phase_elapsed_sec = 0.0;
                         self.give_up_hold_sec = 0.0;
+                        self.heartbeat_phase_rad = 0.0;
                         event.bled_out = true;
                     } else {
+                        let remaining_ratio = self.ffyl_remaining_ratio().unwrap_or(0.0);
+                        let urgency = if remaining_ratio < 0.35 {
+                            ((0.35 - remaining_ratio) / 0.35).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let pulse_hz = 1.2 + urgency * 2.0;
+                        self.heartbeat_phase_rad = (self.heartbeat_phase_rad
+                            + f64::from(remaining_dt) * std::f64::consts::TAU * f64::from(pulse_hz))
+                            .rem_euclid(std::f64::consts::TAU);
                         self.ffyl_remaining_sec = (self.ffyl_remaining_sec - remaining_dt).max(0.0);
                         self.phase_elapsed_sec += remaining_dt;
                         break;
@@ -1320,7 +1341,8 @@ impl HostPlayDownRuntime {
     }
 
     fn enter_ffyl(&mut self) -> HostPlayDownEvent {
-        let decay = f64::from(self.recent_downs) * f64::from(self.config.ffyl_decay_per_down_sec);
+        let penalized_downs = self.recent_downs.saturating_sub(self.config.ffyl_grace_downs);
+        let decay = f64::from(penalized_downs) * f64::from(self.config.ffyl_decay_per_down_sec);
         let duration = (f64::from(self.config.base_ffyl_duration_sec) - decay)
             .max(f64::from(self.config.min_ffyl_duration_sec)) as f32;
         self.phase = DownPhase::Downed;
@@ -1332,6 +1354,7 @@ impl HostPlayDownRuntime {
         self.second_wind_flash_sec = 0.0;
         self.give_up_hold_sec = 0.0;
         self.respawn_flash_sec = 0.0;
+        self.heartbeat_phase_rad = 0.0;
         HostPlayDownEvent {
             entered_ffyl: true,
             ..HostPlayDownEvent::default()

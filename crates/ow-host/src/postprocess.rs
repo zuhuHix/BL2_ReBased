@@ -649,7 +649,8 @@ fn apply_down_post_process(linear_rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
         let inner_r = mix(0.26, 0.02, tunnel);
         let outer_r = mix(0.78, 0.24, tunnel);
         let tunnel_mask = smoothstep(inner_r, outer_r, r2);
-        let dark_strength = mix(0.35, 0.99, tunnel);
+        // Scale smoothly from 0.0 as tunnel enters 0..0.25 so frame 1 of knock-down never pops.
+        let dark_strength = smoothstep(0.0, 0.25, tunnel) * mix(0.35, 0.99, tunnel);
         srgb = srgb * (1.0 - dark_strength * tunnel_mask);
     }
 
@@ -2037,8 +2038,8 @@ impl PostProcessPass {
             }
         }
 
-        // Quarter-res world DOF blur (strictly gated on active inventory backdrop + blur_strength > 1e-4;
-        // zero passes and 0.00 ms GPU overhead while inventory is closed).
+        // Quarter-res world DOF blur (strictly gated on active inventory backdrop blur or down-state
+        // blur > 1e-4; zero passes and 0.00 ms GPU overhead when both are inactive).
         if run_dof {
             let dof_down_bytes = pack_bloom_params(size, 0.1, 0.01, [0.0, 0.0], 1.0, 64.0);
             let dof_blur_h_bytes = pack_bloom_params(
