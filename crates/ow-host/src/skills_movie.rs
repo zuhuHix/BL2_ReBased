@@ -774,6 +774,15 @@ impl Bl2SkillsDriver {
         ] {
             let _ = self.invoke_raw(player, &format!("{clip}.tweenEnd"), &[AsValue::Bool(true)]);
         }
+        if let Some(selected) = self.selected_clip.clone()
+            && selected.cell_path != "skills.ActiveAbility"
+        {
+            let _ = self.invoke_raw(
+                player,
+                &format!("{}.tweenEnd", selected.cell_path),
+                &[AsValue::Bool(true)],
+            );
+        }
     }
 
     // -------------------------------------------------------------------------------------------- populate & layout
@@ -2635,6 +2644,10 @@ mod tests {
             }
         }
         assert!(driver.is_booted());
+        assert!(
+            !driver.needs_settle_frames(),
+            "Skills driver must finish settling within SKILLS_PREWARM_FRAMES"
+        );
         let ab = player
             .get_bounds_in(handle, "skills.ActiveAbility", "_root")
             .unwrap()

@@ -278,7 +278,13 @@ pub fn vendor_row_icon_frame(row: &VendorRowView, theme: VendorShopTheme) -> Opt
         Some("Shield")
     } else if hay.contains("grenade") {
         Some("Grenade")
-    } else if hay.contains("health") || hay.contains("med") || hay.contains("vial") || hay.contains("insta") {
+    } else if hay.contains("health")
+        || hay.contains("medkit")
+        || hay.contains("medical")
+        || hay.contains("medicine")
+        || hay.contains("vial")
+        || hay.contains("insta")
+    {
         Some("health")
     } else {
         match theme {
@@ -641,22 +647,6 @@ impl Bl2VendorMovieDriver {
             {
                 tpi_prefix = Some("owTPI.main".to_string());
             }
-            if tpi_prefix.as_deref() == Some("owTPI.main") {
-                for clip in [
-                    "owTPI",
-                    "owTPI.main",
-                    "owTPI.main.storagePanel",
-                    "owTPI.main.mainCard",
-                    "vendingMachine",
-                    "vendingMachine.iotd",
-                ] {
-                    let _ = self.invoke_raw(
-                        player,
-                        &format!("{clip}.tweenEnd"),
-                        &[AsValue::Bool(true)],
-                    );
-                }
-            }
             if tpi_prefix.is_none() {
                 // Synthetic mock without external `TwoPanelInterface.swf`: restore placed clip.
                 let _ = self.invoke_raw(player, "owTPI.removeMovieClip", &[]);
@@ -667,6 +657,25 @@ impl Bl2VendorMovieDriver {
                 {
                     tpi_prefix = Some("twoPanelInterface".to_string());
                 }
+            }
+        }
+
+        // Guarantee CLIK intro tweens on `owTPI.main` and `vendingMachine` finish before bounds
+        // or icon placement (covers both freshly loaded and pre-existing `owTPI.main`).
+        if tpi_prefix.as_deref() == Some("owTPI.main") {
+            for clip in [
+                "owTPI",
+                "owTPI.main",
+                "owTPI.main.storagePanel",
+                "owTPI.main.mainCard",
+                "vendingMachine",
+                "vendingMachine.iotd",
+            ] {
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{clip}.tweenEnd"),
+                    &[AsValue::Bool(true)],
+                );
             }
         }
 
@@ -706,6 +715,9 @@ impl Bl2VendorMovieDriver {
                     break;
                 }
                 let _ = self.invoke_raw(player, "owIcons.owProbe.removeMovieClip", &[]);
+            }
+            if !self.icons_ready {
+                let _ = self.invoke_raw(player, "owIcons.removeMovieClip", &[]);
             }
         }
 
@@ -1253,7 +1265,7 @@ impl Bl2VendorMovieDriver {
             visible_cap,
         );
 
-        let end = (self.list_top + visible_cap).min(view.rows.len());
+        let end = self.list_top.saturating_add(visible_cap).min(view.rows.len());
         let has_more_up = self.list_top > 0;
         let has_more_down = end < view.rows.len();
         if self.clip_exists(player, &format!("{panel}.moreUp"))? {
@@ -1374,7 +1386,7 @@ impl Bl2VendorMovieDriver {
         row: &VendorRowView,
         theme: VendorShopTheme,
     ) -> Result<(), MovieError> {
-        if !self.icons_ready {
+        if !self.icons_ready || row.sold_out {
             return Ok(());
         }
         let Some(frame) = vendor_row_icon_frame(row, theme) else {
@@ -1399,7 +1411,6 @@ impl Bl2VendorMovieDriver {
                 AsValue::Number(depth),
             ],
         );
-        self.drawn_icon_clips.push(name);
         let color_hex = rgb_f32_to_hex_u32(row.rarity_color);
         let _ = self.invoke_raw(
             player,
@@ -1411,25 +1422,32 @@ impl Bl2VendorMovieDriver {
         );
         let own = player.get_bounds_in(self.movie, &icon_path, &icon_path)?;
         self.avm_calls_total += 1;
-        let Some(own) = own else {
+        let Some(own) = own.filter(|b| b.width() > 1.0 && b.height() > 1.0) else {
+            let _ = self.invoke_raw(player, &format!("{icon_path}.removeMovieClip"), &[]);
             return Ok(());
         };
-        if own.width() <= 1.0 || own.height() <= 1.0 {
-            return Ok(());
-        }
         let sx = (box_bounds.width() * 0.80) / own.width();
         let sy = (box_bounds.height() * VENDOR_ICON_FILL) / own.height();
         let scale = sx.min(sy);
-        if scale.is_finite() && scale > 0.01 {
-            let _ = self.set_number(player, &format!("{icon_path}._xscale"), scale * 100.0);
-            let _ = self.set_number(player, &format!("{icon_path}._yscale"), scale * 100.0);
-            let cx = 0.5 * (box_bounds.x_min + box_bounds.x_max)
-                - 0.5 * (own.x_min + own.x_max) * scale;
-            let cy = 0.5 * (box_bounds.y_min + box_bounds.y_max)
-                - 0.5 * (own.y_min + own.y_max) * scale;
-            let _ = self.set_number(player, &format!("{icon_path}._x"), cx);
-            let _ = self.set_number(player, &format!("{icon_path}._y"), cy);
+        if !(scale.is_finite() && scale > 0.01) {
+            let _ = self.invoke_raw(player, &format!("{icon_path}.removeMovieClip"), &[]);
+            return Ok(());
         }
+        let _ = self.set_number(player, &format!("{icon_path}._xscale"), scale * 100.0);
+        let _ = self.set_number(player, &format!("{icon_path}._yscale"), scale * 100.0);
+        let cx =
+            0.5 * (box_bounds.x_min + box_bounds.x_max) - 0.5 * (own.x_min + own.x_max) * scale;
+        let cy =
+            0.5 * (box_bounds.y_min + box_bounds.y_max) - 0.5 * (own.y_min + own.y_max) * scale;
+        let _ = self.set_number(player, &format!("{icon_path}._x"), cx);
+        let _ = self.set_number(player, &format!("{icon_path}._y"), cy);
+        let alpha = if row.affordable {
+            100.0
+        } else {
+            UNAFFORDABLE_ROW_ALPHA
+        };
+        let _ = self.set_number(player, &format!("{icon_path}._alpha"), alpha);
+        self.drawn_icon_clips.push(name);
         Ok(())
     }
 
@@ -1481,6 +1499,18 @@ impl Bl2VendorMovieDriver {
             &[AsValue::String("highlight".to_string())],
         );
         let icon_frame = vendor_row_icon_frame(item, theme);
+        let _ = self.invoke_raw(
+            player,
+            &format!("{card}.SetTitle"),
+            &[
+                AsValue::String(String::new()),
+                AsValue::String(escape_flash_html(&item.title)),
+                AsValue::Number(f64::from(color_hex)),
+                AsValue::String(icon_frame.unwrap_or("none").to_string()),
+                AsValue::String("none".to_string()),
+                AsValue::Bool(false),
+            ],
+        );
         if self.clip_exists(player, &format!("{card}.typeIcon"))? {
             let _ = self.set_bool(
                 player,
@@ -1498,18 +1528,6 @@ impl Bl2VendorMovieDriver {
                 );
             }
         }
-        let _ = self.invoke_raw(
-            player,
-            &format!("{card}.SetTitle"),
-            &[
-                AsValue::String(String::new()),
-                AsValue::String(escape_flash_html(&item.title)),
-                AsValue::Number(f64::from(color_hex)),
-                AsValue::String("none".to_string()),
-                AsValue::String("none".to_string()),
-                AsValue::Bool(false),
-            ],
-        );
         let _ = self.invoke_raw(player, &format!("{card}.TurnOffAllTopStats"), &[]);
 
         let price_label = match active_tab {
