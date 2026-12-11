@@ -8201,18 +8201,16 @@ impl PlayDrawer {
                         r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
                     }
                 }
-                if self.down_phase != DownPhase::Alive || self.second_wind_active {
-                    r.extend(crate::overlay::rects_down_state_overlay(
-                        size.0,
-                        size.1,
-                        self.down_phase,
-                        self.ffyl_remaining_ratio,
-                        self.second_wind_active,
-                    ));
-                }
-                if let Some(toast) = self.status_toast.as_deref() {
-                    r.extend(crate::overlay::rects_status_toast(size.0, size.1, toast));
-                }
+                append_down_and_toast_overlay_rects(
+                    &mut r,
+                    size.0,
+                    size.1,
+                    self.down_phase,
+                    self.ffyl_remaining_ratio,
+                    self.second_wind_active,
+                    self.status_toast.as_deref(),
+                    bl2_hud_ready,
+                );
             }
             r
         };
@@ -8225,6 +8223,54 @@ impl PlayDrawer {
         }
         std::fs::write(path, png).map_err(|e| e.to_string())?;
         Ok(path.clone())
+    }
+}
+
+/// Appends down-state fallback banners and non-redundant status toasts for interactive `--play`
+/// (shared by live draw and PNG capture; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**
+/// host presentation gating).
+///
+/// When native Scaleform `HUDMovie` (`bl2_hud_ready`) is active, `p1.dying1` renders BL2's authentic
+/// Fight For Your Life skull + bleed-out bar across `Downed | BleedingOut` and `p1.secondwind`
+/// renders BL2's animated Second Wind banner, so we restrict the fallback overlay banner to
+/// `DownPhase::Respawning` ("NEW-U RECONSTRUCTION...", where `p1.dying1` is `"off"`) and suppress
+/// redundant FFYL / Second Wind / New-U toasts while preserving distinct mission/loot status toasts.
+fn append_down_and_toast_overlay_rects(
+    rects: &mut Vec<crate::overlay::Rect>,
+    width: u32,
+    height: u32,
+    down_phase: DownPhase,
+    ffyl_remaining_ratio: Option<f32>,
+    second_wind_active: bool,
+    status_toast: Option<&str>,
+    bl2_hud_ready: bool,
+) {
+    let draw_down_fallback = if bl2_hud_ready {
+        down_phase == DownPhase::Respawning
+    } else {
+        down_phase != DownPhase::Alive || second_wind_active
+    };
+    if draw_down_fallback {
+        rects.extend(crate::overlay::rects_down_state_overlay(
+            width,
+            height,
+            down_phase,
+            ffyl_remaining_ratio,
+            second_wind_active,
+        ));
+    }
+    if let Some(toast) = status_toast.map(str::trim).filter(|s| !s.is_empty()) {
+        // Always suppress the plain `"SECOND WIND!"` toast box (the dedicated Second Wind banner
+        // owns it and outlasts/precedes the 3.5 s toast timer without a stray 1 s pop-in).
+        let is_redundant_down_toast = toast.eq_ignore_ascii_case("SECOND WIND!")
+            || (matches!(down_phase, DownPhase::Downed | DownPhase::BleedingOut)
+                && toast.eq_ignore_ascii_case("FIGHT FOR YOUR LIFE!"))
+            || (draw_down_fallback
+                && matches!(down_phase, DownPhase::BleedingOut | DownPhase::Respawning)
+                && toast.eq_ignore_ascii_case("NEW-U RECONSTRUCTION..."));
+        if !is_redundant_down_toast {
+            rects.extend(crate::overlay::rects_status_toast(width, height, toast));
+        }
     }
 }
 
@@ -9200,18 +9246,16 @@ impl Drawer for PlayDrawer {
                             r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
                         }
                     }
-                    if self.down_phase != DownPhase::Alive || self.second_wind_active {
-                        r.extend(crate::overlay::rects_down_state_overlay(
-                            size.0,
-                            size.1,
-                            self.down_phase,
-                            self.ffyl_remaining_ratio,
-                            self.second_wind_active,
-                        ));
-                    }
-                    if let Some(toast) = self.status_toast.as_deref() {
-                        r.extend(crate::overlay::rects_status_toast(size.0, size.1, toast));
-                    }
+                    append_down_and_toast_overlay_rects(
+                        &mut r,
+                        size.0,
+                        size.1,
+                        self.down_phase,
+                        self.ffyl_remaining_ratio,
+                        self.second_wind_active,
+                        self.status_toast.as_deref(),
+                        bl2_hud_ready,
+                    );
                 }
                 r
             };

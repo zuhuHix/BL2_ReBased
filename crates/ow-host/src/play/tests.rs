@@ -3576,3 +3576,264 @@ second_wind 0.05
     assert_eq!(sim.host_down().phase(), DownPhase::Alive);
     assert!(!sim.loot().pickups().is_empty(), "mission_kill_target must spawn loot");
 }
+
+#[test]
+fn ffyl_and_second_wind_hud_state_and_overlay_gating_avoid_duplicate_banners() {
+    // 1. `build_bl2_hud_state_from_snapshot` supplies explicit FFYL / Second Wind titles for
+    //    Scaleform `p1.dying1.fight` and `p1.secondwind.inner.text1/2` so SWF placeholder text
+    //    is never left onscreen, while leaving Alive state untouched.
+    let alive = build_bl2_hud_state_from_snapshot(None, None, None, DownPhase::Alive, None, false, None);
+    assert_eq!(alive.injured_title, None);
+    assert_eq!(alive.second_wind_text, None);
+
+    let downed = build_bl2_hud_state_from_snapshot(
+        None,
+        None,
+        None,
+        DownPhase::Downed,
+        Some(0.75),
+        false,
+        Some("FIGHT FOR YOUR LIFE!"),
+    );
+    assert_eq!(downed.injured_title.as_deref(), Some("FIGHT FOR YOUR LIFE!"));
+    assert_eq!(downed.ffyl_remaining_ratio, Some(0.75));
+    assert_eq!(downed.second_wind_text, None);
+
+    let sw = build_bl2_hud_state_from_snapshot(
+        None,
+        None,
+        None,
+        DownPhase::Alive,
+        None,
+        true,
+        Some("Mission Complete: Synth (+17 XP)"),
+    );
+    assert_eq!(sw.injured_title, None);
+    assert_eq!(sw.second_wind_text.as_deref(), Some("SECOND WIND!"));
+
+    // BleedingOut and VM-driven `HudSnapshot.down_phase == Downed` (while host down_phase == Alive)
+    // also supply the explicit FFYL title so `p1.dying1.fight` never shows placeholder text.
+    let bleeding = build_bl2_hud_state_from_snapshot(
+        None,
+        None,
+        None,
+        DownPhase::BleedingOut,
+        Some(0.0),
+        false,
+        Some("NEW-U RECONSTRUCTION..."),
+    );
+    assert_eq!(bleeding.injured_title.as_deref(), Some("FIGHT FOR YOUR LIFE!"));
+
+    let vm_down_hud = HudSnapshot {
+        down_phase: DownPhase::Downed,
+        bleedout_remaining: 0.4,
+        ..HudSnapshot::default()
+    };
+    let vm_down = build_bl2_hud_state_from_snapshot(
+        Some(&vm_down_hud),
+        None,
+        None,
+        DownPhase::Alive,
+        None,
+        false,
+        None,
+    );
+    assert_eq!(vm_down.down_phase, DownPhase::Downed);
+    assert_eq!(vm_down.injured_title.as_deref(), Some("FIGHT FOR YOUR LIFE!"));
+
+    // 2. When Scaleform `bl2_hud_ready` is true during `Downed` (even with `second_wind_active`
+    //    or whitespace/case variants), suppress BOTH the fallback FFYL banner and redundant toasts,
+    //    while still showing distinct mission toasts and ignoring blank toasts.
+    let mut r_native_ffyl = Vec::new();
+    append_down_and_toast_overlay_rects(
+        &mut r_native_ffyl,
+        1280,
+        720,
+        DownPhase::Downed,
+        Some(0.6),
+        false,
+        Some("  fight for your life!  "),
+        true,
+    );
+    assert!(
+        r_native_ffyl.is_empty(),
+        "native BL2 HUD owns FFYL banner and should not stack fallback bar or duplicate toast"
+    );
+
+    let mut r_native_downed_sw = Vec::new();
+    append_down_and_toast_overlay_rects(
+        &mut r_native_downed_sw,
+        1280,
+        720,
+        DownPhase::Downed,
+        Some(0.6),
+        true,
+        Some("   "),
+        true,
+    );
+    assert!(
+        r_native_downed_sw.is_empty(),
+        "native BL2 HUD suppresses fallback banner even when Downed + second_wind_active and ignores blank toast"
+    );
+
+    let mut r_native_ffyl_mission = Vec::new();
+    append_down_and_toast_overlay_rects(
+        &mut r_native_ffyl_mission,
+        1280,
+        720,
+        DownPhase::Downed,
+        Some(0.6),
+        false,
+        Some("Firing Range Reached"),
+        true,
+    );
+    assert!(
+        !r_native_ffyl_mission.is_empty(),
+        "non-duplicate mission toast must still render during FFYL"
+    );
+
+    // 3. When Scaleform HUD is NOT ready, fallback FFYL bar still renders (without duplicating the toast),
+    //    including when Downed + second_wind_active are simultaneously true.
+    let mut r_fallback_ffyl = Vec::new();
+    append_down_and_toast_overlay_rects(
+        &mut r_fallback_ffyl,
+        1280,
+        720,
+        DownPhase::Downed,
+        Some(0.6),
+        true,
+        Some("  FIGHT FOR YOUR LIFE! "),
+        false,
+    );
+    let expected_ffyl_only =
+        crate::overlay::rects_down_state_overlay(1280, 720, DownPhase::Downed, Some(0.6), true);
+    assert_eq!(r_fallback_ffyl.len(), expected_ffyl_only.len());
+
+    // 4. BleedingOut is single-owner: when `bl2_hud_ready == true`, native `p1.dying1` stays active so
+    //    no fallback New-U box stacks on top (allowing the "NEW-U RECONSTRUCTION..." toast instead,
+    //    while still suppressing "FIGHT FOR YOUR LIFE!"); when `bl2_hud_ready == false`, the fallback
+    //    New-U banner renders and suppresses the duplicate "NEW-U RECONSTRUCTION..." toast.
+    let mut r_bleed_native = Vec::new();
+    append_down_and_toast_overlay_rects(
+        &mut r_bleed_native,
+        1280,
+        720,
+        DownPhase::BleedingOut,
+        Some(0.0),
+        false,
+        Some("NEW-U RECONSTRUCTION..."),
+        true,
+    );
+    let expected_newu_toast = crate::overlay::rects_status_toast(1280, 720, "NEW-U RECONSTRUCTION...");
+    assert_eq!(r_bleed_native.len(), expected_newu_toast.len());
+
+    let mut r_bleed_native_ffyl_toast = Vec::new();
+    append_down_and_toast_overlay_rects(
+        &mut r_bleed_native_ffyl_toast,
+        1280,
+        720,
+        DownPhase::BleedingOut,
+        Some(0.0),
+        false,
+        Some("FIGHT FOR YOUR LIFE!"),
+        true,
+    );
+    assert!(r_bleed_native_ffyl_toast.is_empty());
+
+    let mut r_bleed_fallback = Vec::new();
+    append_down_and_toast_overlay_rects(
+        &mut r_bleed_fallback,
+        1280,
+        720,
+        DownPhase::BleedingOut,
+        Some(0.0),
+        false,
+        Some("  new-u reconstruction... "),
+        false,
+    );
+    let expected_bleed_fallback =
+        crate::overlay::rects_down_state_overlay(1280, 720, DownPhase::BleedingOut, Some(0.0), false);
+    assert_eq!(r_bleed_fallback.len(), expected_bleed_fallback.len());
+
+    // 5. Respawning ("NEW-U RECONSTRUCTION...") renders even with `bl2_hud_ready == true`
+    //    (`p1.dying1` is `"off"`), suppressing its duplicate toast (case/whitespace-insensitive).
+    let mut r_respawn = Vec::new();
+    append_down_and_toast_overlay_rects(
+        &mut r_respawn,
+        1280,
+        720,
+        DownPhase::Respawning,
+        None,
+        false,
+        Some("  new-u reconstruction... "),
+        true,
+    );
+    let expected_respawn =
+        crate::overlay::rects_down_state_overlay(1280, 720, DownPhase::Respawning, None, false);
+    assert_eq!(r_respawn.len(), expected_respawn.len());
+
+    // 6. Second Wind: when `bl2_hud_ready == true`, native `p1.secondwind` owns the banner so both
+    //    the fallback gold box and redundant "SECOND WIND!" toast are suppressed (including after
+    //    `second_wind_active` expires while the 3.5 s toast timer is still ticking), while a distinct
+    //    mission toast still renders; when `bl2_hud_ready == false`, the fallback gold banner renders.
+    let mut r_sw_native_dup = Vec::new();
+    append_down_and_toast_overlay_rects(
+        &mut r_sw_native_dup,
+        1280,
+        720,
+        DownPhase::Alive,
+        None,
+        true,
+        Some("Second Wind!"),
+        true,
+    );
+    assert!(
+        r_sw_native_dup.is_empty(),
+        "native BL2 HUD `p1.secondwind` owns Second Wind banner without fallback box or duplicate toast"
+    );
+
+    let mut r_sw_post_flash = Vec::new();
+    append_down_and_toast_overlay_rects(
+        &mut r_sw_post_flash,
+        1280,
+        720,
+        DownPhase::Alive,
+        None,
+        false,
+        Some("  Second Wind!  "),
+        true,
+    );
+    assert!(
+        r_sw_post_flash.is_empty(),
+        "lingering SECOND WIND! status_toast must not pop in after second_wind_active expires"
+    );
+
+    let mut r_sw_native_mission = Vec::new();
+    append_down_and_toast_overlay_rects(
+        &mut r_sw_native_mission,
+        1280,
+        720,
+        DownPhase::Alive,
+        None,
+        true,
+        Some("Mission Complete: Synth (+17 XP)"),
+        true,
+    );
+    let expected_mission_toast =
+        crate::overlay::rects_status_toast(1280, 720, "Mission Complete: Synth (+17 XP)");
+    assert_eq!(r_sw_native_mission.len(), expected_mission_toast.len());
+
+    let mut r_sw_fallback = Vec::new();
+    append_down_and_toast_overlay_rects(
+        &mut r_sw_fallback,
+        1280,
+        720,
+        DownPhase::Alive,
+        None,
+        true,
+        Some("SECOND WIND!"),
+        false,
+    );
+    let expected_sw = crate::overlay::rects_down_state_overlay(1280, 720, DownPhase::Alive, None, true);
+    assert_eq!(r_sw_fallback.len(), expected_sw.len());
+}
