@@ -71,7 +71,7 @@ use crate::inventory::{
     InventoryAddResult, InventoryDragTarget, InventoryNavDir, InventoryOverlayView, InventoryState,
 };
 use crate::inventory_movie::{
-    BadassRankTabView, Bl2InventoryDriver, InventoryVisualLayout, MapTabView, MissionEntryView,
+    Bl2InventoryDriver, InventoryVisualLayout, MissionEntryView,
     MissionLogTabView, MissionObjectiveView, SKILL_TRAINING_LEVEL, STATUS_MENU_STAGE_HEIGHT,
     STATUS_MENU_STAGE_WIDTH, StatusMenuTab, status_tabs::earned_points_for_level,
 };
@@ -4448,6 +4448,53 @@ impl Simulation for PlayWorld {
                                 if ui_skill_overview {
                                     frame_status_menu_actions.push(StatusMenuAction::SkillToggleOverview);
                                 }
+                            } else if self.active_status_tab == StatusMenuTab::Map {
+                                // Tactical Map keyboard pan, zoom (`+/-`/`PageUp`/`PageDown`), and `[Q]` legend toggle
+                                // (completely isolated from Inventory & Skills).
+                                if ui_nav_x != 0 || ui_nav != 0 {
+                                    frame_status_menu_actions.push(StatusMenuAction::MapPan {
+                                        dx: ui_nav_x.clamp(-127, 127) as i8,
+                                        dy: ui_nav.clamp(-127, 127) as i8,
+                                    });
+                                }
+                                // `+/-` (`ui_zoom`) and `PageDown`/`PageUp` (`ui_sort`) zoom Map (`map.js:124-125`).
+                                let zoom_steps = ui_zoom.saturating_add(ui_sort);
+                                if zoom_steps != 0 {
+                                    frame_status_menu_actions.push(StatusMenuAction::MapZoom(
+                                        zoom_steps.clamp(-127, 127) as i8,
+                                    ));
+                                }
+                                if ui_skill_overview {
+                                    frame_status_menu_actions.push(StatusMenuAction::MapToggleLegend);
+                                }
+                            } else if self.active_status_tab == StatusMenuTab::MissionLog {
+                                // Mission Log Up/Down selection, Enter tracking, and PageUp/PageDown description scroll.
+                                if ui_nav != 0 {
+                                    frame_status_menu_actions.push(StatusMenuAction::MissionMoveSelection(
+                                        ui_nav.clamp(-127, 127) as i8,
+                                    ));
+                                }
+                                if ui_confirm {
+                                    frame_status_menu_actions.push(StatusMenuAction::MissionTrackSelected);
+                                }
+                                if ui_sort != 0 {
+                                    let lines = ui_sort.saturating_mul(
+                                        crate::missions_movie::MISSION_DESC_SCROLL_STEP,
+                                    );
+                                    frame_status_menu_actions.push(
+                                        StatusMenuAction::MissionScrollDescription(
+                                            lines.clamp(-127, 127) as i8,
+                                        ),
+                                    );
+                                }
+                            } else if self.active_status_tab == StatusMenuTab::BadassRank {
+                                // Badass Rank `[Q]` bonus-stats toggle and Left/Right sub-panel focus toggle.
+                                if ui_skill_overview {
+                                    frame_status_menu_actions.push(StatusMenuAction::BadassToggleBonusStats);
+                                }
+                                if ui_nav_x != 0 {
+                                    frame_status_menu_actions.push(StatusMenuAction::ChallengesTogglePanel);
+                                }
                             }
                         }
                     }
@@ -5537,6 +5584,30 @@ pub fn apply_status_menu_actions(ui: &mut WindowedUiLayer, actions: &[StatusMenu
             StatusMenuAction::SkillToggleOverview => {
                 let _ = ui.skill_tree_mut().toggle_overview();
             }
+            StatusMenuAction::MapPan { dx, dy } => {
+                let _ = ui.status_tabs_mut().pan_map_steps(i32::from(dx), i32::from(dy));
+            }
+            StatusMenuAction::MapZoom(steps) => {
+                let _ = ui.status_tabs_mut().zoom_map_steps(i32::from(steps));
+            }
+            StatusMenuAction::MapToggleLegend => {
+                let _ = ui.status_tabs_mut().toggle_map_legend();
+            }
+            StatusMenuAction::MissionMoveSelection(delta) => {
+                let _ = ui.status_tabs_mut().move_mission_selection(delta as isize);
+            }
+            StatusMenuAction::MissionTrackSelected => {
+                let _ = ui.status_tabs_mut().track_selected_mission();
+            }
+            StatusMenuAction::MissionScrollDescription(lines) => {
+                let _ = ui.status_tabs_mut().scroll_mission_description(i32::from(lines));
+            }
+            StatusMenuAction::BadassToggleBonusStats => {
+                let _ = ui.status_tabs_mut().toggle_badass_bonus_stats();
+            }
+            StatusMenuAction::ChallengesTogglePanel => {
+                let _ = ui.status_tabs_mut().toggle_challenges_panel();
+            }
         }
     }
 }
@@ -5621,13 +5692,9 @@ pub fn sync_status_menu_views(
     } else {
         map_name.trim().to_string()
     };
-    let _ = ui.status_tabs_mut().set_map(MapTabView {
-        map_name: map_label,
-        player_position,
-        compass_heading_deg,
-        zoom_percent: 135.0,
-        landmarks: Vec::new(),
-    });
+    let _ = ui
+        .status_tabs_mut()
+        .set_map_live_pose(map_label, player_position, compass_heading_deg);
 
     // 3. MissionLogTabView (derived from live HudSnapshot mission title/objectives & player level).
     let mission_text = hud
@@ -5661,20 +5728,24 @@ pub fn sync_status_menu_views(
         }
         None => (String::new(), Vec::new(), Vec::new()),
     };
-    let _ = ui.status_tabs_mut().set_mission_log(MissionLogTabView {
-        active_mission_title,
-        active_mission_summary: String::new(),
-        active_mission_level: raw_level,
-        objectives,
-        tracked_missions,
-        player_level: raw_level,
-        xp_percent: 0,
-    });
+    // Preserve custom multi-mission views populated by tests or scripts when live HUD has no mission string.
+    let preserve_existing_missions =
+        mission_text.is_none() && !ui.status_tabs().mission_log().tracked_missions.is_empty();
+    if !preserve_existing_missions {
+        let _ = ui.status_tabs_mut().set_mission_log(MissionLogTabView {
+            active_mission_title,
+            active_mission_summary: String::new(),
+            active_mission_level: raw_level,
+            objectives,
+            tracked_missions,
+            player_level: raw_level,
+            xp_percent: 0,
+        });
+    }
 
-    // 4. BadassRankTabView (revision-guarded read-only baseline; 0 churn once set).
-    let _ = ui
-        .status_tabs_mut()
-        .set_badass_rank(BadassRankTabView::default());
+    // 4. BadassRankTabView: preserve user `[Q]` bonus-stats toggle and populated stats across frames
+    //    (StatusMenuTabState initializes with BadassRankTabView::default(); 0 churn when unchanged).
+    let _ = ui.status_tabs().badass_rank();
 }
 
 /// Double-click window for Inventory mouse clicks (`<= 350 ms`; lane P5, **UNVERIFIED**).
@@ -6871,8 +6942,8 @@ impl PlayDrawer {
                         if !next_tab.is_inventory() {
                             let _ = ui.set_inventory_hover(None, None);
                         }
-                        if prev_tab == StatusMenuTab::Skills && next_tab != StatusMenuTab::Skills {
-                            let _ = ui.clear_skills_hover();
+                        if prev_tab != next_tab {
+                            let _ = ui.clear_non_inventory_hover();
                         }
                         if let Some(bridge) = self.action_bridge.as_ref() {
                             bridge.push_inventory_mouse(InventoryMouseCommand::SelectStatusTab(next_tab));
@@ -6895,9 +6966,7 @@ impl PlayDrawer {
                     if let (Some((px, py)), Some(ui)) =
                         (self.last_cursor_physical_pos, self.ui.as_mut())
                     {
-                        if ui.active_status_tab() == StatusMenuTab::Skills
-                            && ui.is_bl2_skills_ready()
-                        {
+                        if ui.is_active_native_non_inventory_ready() {
                             if pointer_moved {
                                 let _ = ui.handle_status_tab_hover(px, py, viewport);
                             }
@@ -6909,15 +6978,25 @@ impl PlayDrawer {
                         }
                     }
                 }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let y = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => f64::from(*y),
+                        MouseScrollDelta::PixelDelta(pos) => pos.y,
+                    };
+                    if let Some(ui) = self.ui.as_mut() {
+                        let _ = ui.handle_status_tab_wheel(y);
+                    }
+                }
                 WindowEvent::MouseInput {
                     state: ElementState::Pressed,
                     button: MouseButton::Left,
                     ..
                 } => {
-                    let native_skills_active = self.ui.as_ref().is_some_and(|u| {
-                        u.active_status_tab() == StatusMenuTab::Skills && u.is_bl2_skills_ready()
-                    });
-                    let close_hit = !native_skills_active
+                    let native_tab_active = self
+                        .ui
+                        .as_ref()
+                        .is_some_and(WindowedUiLayer::is_active_native_non_inventory_ready);
+                    let close_hit = !native_tab_active
                         && self.inventory_pointer.last_pos_stage().is_some_and(|(sx, sy)| {
                             self.ui
                                 .as_ref()
@@ -6935,7 +7014,7 @@ impl PlayDrawer {
                     self.inventory_pointer.reset();
                     if let Some(ui) = self.ui.as_mut() {
                         ui.set_inventory_hover(None, None);
-                        let _ = ui.clear_skills_hover();
+                        let _ = ui.clear_non_inventory_hover();
                     }
                 }
                 _ => {}
@@ -8117,11 +8196,7 @@ impl Drawer for PlayDrawer {
                 if !self.active_status_tab.is_inventory() {
                     let _ = ui.set_inventory_hover(None, None);
                 }
-                if prev_tab == StatusMenuTab::Skills
-                    && self.active_status_tab != StatusMenuTab::Skills
-                {
-                    let _ = ui.clear_skills_hover();
-                }
+                let _ = ui.clear_non_inventory_hover();
             }
             self.publish_skill_modifiers_if_changed();
         } else {
@@ -8318,9 +8393,7 @@ impl Drawer for PlayDrawer {
                 hud_ui_rendered = ui_snap.backend_wgpu && ui.has_active_hud_movies();
                 bl2_hud_ready = hud_ui_rendered && ui.is_bl2_hud_ready();
                 bl2_inv_ready = ui_rendered
-                    && (ui.is_bl2_inventory_ready()
-                        || (ui.active_status_tab() == StatusMenuTab::Skills
-                            && ui.is_bl2_skills_ready()));
+                    && (ui.is_bl2_inventory_ready() || ui.is_active_native_non_inventory_ready());
                 self.report.borrow_mut().ui = Some(ui_snap);
             }
             if self.inv_presentation.is_closing_fade(self.inventory_ui.is_some()) {
@@ -8374,7 +8447,7 @@ impl Drawer for PlayDrawer {
             }
             if let Some(ui) = self.ui.as_mut() {
                 ui.set_inventory_hover(None, None);
-                let _ = ui.clear_skills_hover();
+                let _ = ui.clear_non_inventory_hover();
             }
             self.inventory_pointer.reset();
             self.last_cursor_physical_pos = None;

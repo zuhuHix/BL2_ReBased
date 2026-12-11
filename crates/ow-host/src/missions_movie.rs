@@ -1,0 +1,2145 @@
+//! Owner: lane SM3-NATIVE-STATUS-TABS (`lane/sm3-native-map-missions-and-challenges-tabs`).
+//! Native Borderlands 2 Scaleform `UI_StatusMenu.StatusMenu` `"missionlog"` frame driver for
+//! `ow-host --play` over embedded Ruffle 0.7.1 (`crate::ui::RuffleMoviePlayer`) using
+//! `ow_assets::mission_log::MissionLogBundle`.
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon). Clean-room Rust port built from:
+//! - `tools/hud_overlay/missions.js` (`gotoNoMissions`, `gotoRegularMissions`, frame-1 reset +
+//!   `missions.selections.init()`, `ClearAllEntries`, `SetTextEntry`, `MoveHighlightBar`,
+//!   `SetMoreBars`, `setActiveMission`, `missionSummary.header`, `rewardPanel.OptionalRequired`,
+//!   `SetRewardsTotalCredits`, `SetRewardsXP`, `SetLevelAndDifficulty`, `SetPlayerLevel`,
+//!   `SetPlayerXP`, `SetScrollArrows`, `$WillowBody` refacing, and tooltips bar)
+//! - `tools/hud_overlay/mission_log.js` (status presentations, header frames, difficulty
+//!   thresholds, XP bar math, category grouping, scroll window, HTML description builder)
+//! - `docs/verification/MENUS_PARITY.md`
+//!
+//! **Verification status (`AGENTS.md` rule 7):**
+//! - Category row grouping (`TURN IN`, `IN PROGRESS`, `COMPLETED`, `FAILED`), scroll windowing,
+//!   host credit/item reward omission, track gating, fallback 3D tilt (`7.24 deg`), and default
+//!   tooltip colour/size fallbacks are **UNVERIFIED** in the running game.
+//! - Per `AGENTS.md` rule 1, no game-derived mission prose, colour tables, or localization strings
+//!   are embedded in this file; presentation data and localized strings come at runtime from the
+//!   player's installed Borderlands 2 packages via `ow_assets::mission_log`.
+
+use ow_assets::mission_log::{MissionLogBundle, MissionPresentation};
+use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
+
+use crate::inventory_movie::escape_flash_html;
+use crate::inventory_movie::status_tabs::{
+    MissionLogTabView, StatusMenuTab, StatusMenuTabState, point_in_rect,
+};
+use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
+
+/// Clean-room verification records cited by this module.
+pub const MISSIONS_MOVIE_RECORD: &str =
+    "tools/hud_overlay/missions.js; tools/hud_overlay/mission_log.js; docs/verification/MENUS_PARITY.md";
+
+/// Maximum pre-warm frames stepped at 30 fps while booting `StatusMenu.swf` into `"missionlog"`
+/// (`UNVERIFIED` host bound).
+pub const MISSIONS_PREWARM_FRAMES: u32 = 32;
+
+/// Default settle frames stepped after boot or state changes before returning to 0-render idle
+/// caching (`UNVERIFIED` host choice).
+pub const MISSIONS_SETTLE_FRAMES: u8 = 4;
+
+/// Default Y-axis 3D tilt in degrees when a synthetic mock omits `missions._yrotation` (`UNVERIFIED`).
+pub const DEFAULT_MISSIONS_Y_ROTATION_DEG: f64 = 7.24;
+
+/// Default tooltip colour when `tooltips.tooltips.htmlText` has no readable `COLOR` attribute (`UNVERIFIED`).
+const DEFAULT_HINT_COLOR: &str = "#FFFFFF";
+
+/// Default tooltip font size when `tooltips.tooltips.htmlText` has no readable `SIZE` attribute (`UNVERIFIED`).
+const DEFAULT_HINT_SIZE: u32 = 12;
+
+/// Stage centering offset moving BL2's authored `990x665` StatusMenu stage cleanly into `1280x720`
+/// (`UNVERIFIED` host placement).
+const STAGE_CENTER_DX: f64 = 145.0;
+const STAGE_CENTER_DY: f64 = 24.0;
+
+/// Number of description lines scrolled per PageUp / PageDown press (`tools/hud_overlay/missions.js:216-217`; `UNVERIFIED`).
+pub const MISSION_DESC_SCROLL_STEP: i32 = 3;
+
+// ------------------------------------------------------------------------------------------------ pure mission-log rules
+
+/// Mission lifecycle status matching `tools/hud_overlay/mission_log.js`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MissionStatus {
+    NotStarted,
+    Active,
+    RequiredDone,
+    TurnIn,
+    Complete,
+    Failed,
+}
+
+/// One objective inside a [`MissionRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MissionObjectiveRecord {
+    pub text: String,
+    pub progress: u32,
+    pub count: u32,
+    pub done: bool,
+    pub optional: bool,
+}
+
+/// Structured mission entry consumed by [`Bl2MissionsDriver`] and pure rule helpers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionRecord {
+    pub id: String,
+    pub source_index: usize,
+    pub name: String,
+    pub status: MissionStatus,
+    pub plot: bool,
+    pub summary: String,
+    pub description: String,
+    pub turn_in_description: Option<String>,
+    pub teaser: Option<String>,
+    pub turn_in: String,
+    pub level: u32,
+    pub xp: u32,
+    pub credits: u32,
+    pub tracked: bool,
+    pub has_sets: bool,
+    pub objectives: Vec<MissionObjectiveRecord>,
+}
+
+/// One visual row in the Mission Log list (either a category divider or a selectable mission).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MissionRow {
+    Category {
+        key: &'static str,
+        text: String,
+        icon_frame: String,
+    },
+    Mission {
+        id: String,
+        source_index: usize,
+        name: String,
+        color_hex: String,
+        icon_frame: String,
+    },
+}
+
+impl MissionRow {
+    /// Icon frame label passed as the 4th argument to `_root.SetTextEntry`.
+    pub fn icon_frame(&self) -> &str {
+        match self {
+            MissionRow::Category { icon_frame, .. } | MissionRow::Mission { icon_frame, .. } => {
+                icon_frame.as_str()
+            }
+        }
+    }
+
+    /// True if this row is a selectable mission entry (not a category divider).
+    pub const fn is_mission(&self) -> bool {
+        matches!(self, MissionRow::Mission { .. })
+    }
+
+    /// Source index inside `MissionLogTabView::tracked_missions` when this row is a mission.
+    pub const fn source_index(&self) -> Option<usize> {
+        match self {
+            MissionRow::Mission { source_index, .. } => Some(*source_index),
+            MissionRow::Category { .. } => None,
+        }
+    }
+}
+
+/// XP bar readout computed by [`mission_xp_bar`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionXpBar {
+    pub level: u32,
+    pub text: String,
+    pub percent: u32,
+}
+
+/// Selects the status presentation row from `bundle.presentation` (`tools/hud_overlay/mission_log.js::presentationKey`).
+pub fn presentation_for_status(
+    bundle: &MissionLogBundle,
+    status: MissionStatus,
+    plot: bool,
+) -> &MissionPresentation {
+    match status {
+        MissionStatus::Active | MissionStatus::RequiredDone => {
+            if plot {
+                &bundle.presentation.active_plot
+            } else {
+                &bundle.presentation.active
+            }
+        }
+        MissionStatus::TurnIn => &bundle.presentation.turn_in,
+        MissionStatus::NotStarted => &bundle.presentation.not_started,
+        MissionStatus::Complete => &bundle.presentation.complete,
+        MissionStatus::Failed => &bundle.presentation.failed,
+    }
+}
+
+/// Returns the `missions.missionSummary.header` frame label (`tools/hud_overlay/mission_log.js::headerFrame`).
+pub const fn mission_header_frame(status: MissionStatus, plot: bool) -> &'static str {
+    match status {
+        MissionStatus::Active | MissionStatus::RequiredDone => {
+            if plot {
+                "inprogressMission"
+            } else {
+                "inprogress"
+            }
+        }
+        MissionStatus::NotStarted => "new",
+        MissionStatus::TurnIn => "turnin",
+        MissionStatus::Complete => "complete",
+        MissionStatus::Failed => "none",
+    }
+}
+
+/// Computes the XP bar text and `1..=100` bar frame (`tools/hud_overlay/mission_log.js::xpBar`).
+pub fn mission_xp_bar(
+    mut level: u32,
+    xp: u32,
+    max_level: u32,
+    mut required: impl FnMut(u32) -> u32,
+) -> MissionXpBar {
+    let max_lvl = max_level.max(1);
+    if level >= max_lvl {
+        return MissionXpBar {
+            level,
+            text: xp.to_string(),
+            percent: 100,
+        };
+    }
+    let mut start = required(level);
+    let mut next = required(level.saturating_add(1));
+    while next > start && xp >= next && level < max_lvl {
+        level = level.saturating_add(1);
+        if level >= max_lvl {
+            return MissionXpBar {
+                level,
+                text: xp.to_string(),
+                percent: 100,
+            };
+        }
+        start = required(level);
+        next = required(level.saturating_add(1));
+    }
+    let span = next.saturating_sub(start).max(1);
+    let clamped_xp = xp.saturating_sub(start).min(span);
+    let pct = ((u64::from(clamped_xp) * 100) / u64::from(span)) as u32 + 1;
+    MissionXpBar {
+        level,
+        text: format!("{xp} / {next}"),
+        percent: pct.clamp(1, 100),
+    }
+}
+
+/// Formats `missions.selections.missionHeaderText` (`tools/hud_overlay/mission_log.js::listHeader`).
+pub fn mission_list_header(bundle: &MissionLogBundle) -> String {
+    format!(
+        "{} {}{}{}",
+        escape_flash_html(&bundle.strings.my_missions.to_uppercase()),
+        bundle.markup.header_sort_open,
+        escape_flash_html(&bundle.strings.sort_all),
+        bundle.markup.header_sort_close,
+    )
+}
+
+/// Groups missions by category (`TURN IN`, `IN PROGRESS`, `COMPLETED`, `FAILED`), skipping
+/// `NotStarted` (`tools/hud_overlay/mission_log.js::listRows`; `UNVERIFIED` host ordering).
+pub fn build_mission_rows(missions: &[MissionRecord], bundle: &MissionLogBundle) -> Vec<MissionRow> {
+    let categories: [(&'static str, &str, &[MissionStatus]); 4] = [
+        ("turnin", &bundle.strings.divider_turn_in, &[MissionStatus::TurnIn]),
+        (
+            "inprogress",
+            &bundle.strings.divider_in_progress,
+            &[MissionStatus::Active, MissionStatus::RequiredDone],
+        ),
+        ("completed", &bundle.strings.divider_completed, &[MissionStatus::Complete]),
+        ("failed", &bundle.strings.divider_failed, &[MissionStatus::Failed]),
+    ];
+
+    let mut rows = Vec::new();
+    for (key, divider_label, statuses) in categories {
+        let mut any = false;
+        for m in missions {
+            if statuses.contains(&m.status) {
+                if !any {
+                    any = true;
+                    rows.push(MissionRow::Category {
+                        key,
+                        text: format!(
+                            "{}{}{}",
+                            bundle.list.category_prefix,
+                            escape_flash_html(divider_label),
+                            bundle.list.category_postfix
+                        ),
+                        icon_frame: bundle.list.category_icon.clone(),
+                    });
+                }
+                let pres = presentation_for_status(bundle, m.status, m.plot);
+                rows.push(MissionRow::Mission {
+                    id: m.id.clone(),
+                    source_index: m.source_index,
+                    name: m.name.clone(),
+                    color_hex: pres.color_hex.clone(),
+                    icon_frame: pres.frame.clone(),
+                });
+            }
+        }
+    }
+    rows
+}
+
+/// Formats one list row's inner HTML (`tools/hud_overlay/mission_log.js::rowText`).
+pub fn mission_row_text(row: &MissionRow, highlighted: bool, bundle: &MissionLogBundle) -> String {
+    match row {
+        MissionRow::Category { text, .. } => text.clone(),
+        MissionRow::Mission { name, color_hex, .. } => {
+            let color = if highlighted {
+                bundle.list.highlight_color.as_str()
+            } else {
+                color_hex.as_str()
+            };
+            format!("<font color='{color}'>{}</font>", escape_flash_html(name))
+        }
+    }
+}
+
+/// Computes the top row index of a scrolling window of `entries` rows keeping `selected` visible
+/// (`tools/hud_overlay/mission_log.js::windowTop`; `UNVERIFIED`).
+pub fn mission_window_top(
+    row_count: usize,
+    selected: usize,
+    previous_top: usize,
+    entries: usize,
+) -> usize {
+    if entries == 0 || row_count == 0 {
+        return 0;
+    }
+    let max_top = row_count.saturating_sub(entries);
+    let mut top = previous_top.min(max_top);
+    if selected < top {
+        top = selected;
+    } else if selected >= top.saturating_add(entries) {
+        top = selected.saturating_add(1).saturating_sub(entries);
+    }
+    top
+}
+
+/// Moves selection in `rows` by `step` (`-1` or `+1`), skipping category divider rows and staying
+/// put at list boundaries (`tools/hud_overlay/mission_log.js::moveSelection`).
+pub fn move_mission_row_selection(rows: &[MissionRow], from: usize, step: isize) -> usize {
+    if rows.is_empty() || step == 0 {
+        return from;
+    }
+    let mut idx = from as isize + step;
+    while idx >= 0 && (idx as usize) < rows.len() {
+        if rows[idx as usize].is_mission() {
+            return idx as usize;
+        }
+        idx += step;
+    }
+    from
+}
+
+/// Builds Scaleform HTML for `missions.missionSummary.description.htmlText`
+/// (`tools/hud_overlay/mission_log.js::descriptionHtml`). Every text field is escaped via
+/// `escape_flash_html`.
+pub fn mission_description_html(mission: &MissionRecord, bundle: &MissionLogBundle) -> String {
+    let s = &bundle.strings;
+    let m = &bundle.markup;
+    if mission.status == MissionStatus::NotStarted {
+        return escape_flash_html(mission.teaser.as_deref().unwrap_or(""));
+    }
+
+    let mut out = String::new();
+    out.push_str(&escape_flash_html(&mission.summary));
+    out.push_str("\n\n");
+
+    if !matches!(
+        mission.status,
+        MissionStatus::Failed | MissionStatus::Complete | MissionStatus::TurnIn
+    ) {
+        for obj in &mission.objectives {
+            if obj.optional {
+                out.push_str(&m.optional_objective_open);
+            }
+            out.push_str("    ");
+            out.push_str(&escape_flash_html(&obj.text));
+            let count = obj.count.max(1);
+            let progress = if obj.done { count } else { obj.progress.min(count) };
+            if count > 1 {
+                out.push_str(&escape_flash_html(&s.colon_and_space));
+                out.push_str(&format!("{progress}/{count}\n"));
+            } else if progress >= 1 {
+                out.push_str(&escape_flash_html(&format!(
+                    "{}{}",
+                    s.colon_and_space, s.objective_complete
+                )));
+                out.push('\n');
+            } else {
+                out.push_str(" \n");
+            }
+            if obj.optional {
+                out.push_str("</font>");
+            }
+        }
+    }
+
+    if mission.has_sets && mission.status == MissionStatus::TurnIn {
+        out.push_str("    ");
+        out.push_str(&escape_flash_html(&s.turn_in_hud));
+        out.push_str("!\n");
+    }
+
+    let body = if mission.status == MissionStatus::TurnIn {
+        mission
+            .turn_in_description
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&mission.description)
+    } else {
+        mission.description.as_str()
+    };
+    out.push('\n');
+    out.push_str(&m.description_open);
+    out.push_str(&escape_flash_html(body));
+    out.push_str("</font>");
+
+    if matches!(mission.status, MissionStatus::Complete | MissionStatus::TurnIn)
+        && !mission.turn_in.is_empty()
+    {
+        out.push_str("\n\n");
+        out.push_str(&escape_flash_html(&format!(
+            "{}: {}",
+            s.briefing_turn_in, mission.turn_in
+        )));
+    }
+    out
+}
+
+/// Builds the footer tooltip bar string (`tools/hud_overlay/mission_log.js::tooltipBar`; `UNVERIFIED`).
+pub fn mission_tooltip_bar(
+    bundle: &MissionLogBundle,
+    can_track: bool,
+    can_scroll: bool,
+) -> String {
+    let mut bar = bundle.strings.tooltip_cancel.clone();
+    bar = format!("{}     {bar}", bundle.strings.tooltip_sort);
+    if can_track {
+        bar = format!("{}     {bar}", bundle.strings.tooltip_track);
+    }
+    if can_scroll {
+        bar = format!("{}     {bar}", bundle.strings.tooltip_scroll);
+    }
+    bar
+}
+
+/// Converts a live [`MissionLogTabView`] snapshot into [`MissionRecord`] rows for [`Bl2MissionsDriver`].
+pub fn mission_records_from_tab_view(view: &MissionLogTabView) -> Vec<MissionRecord> {
+    let build_objectives = || -> Vec<MissionObjectiveRecord> {
+        view.objectives
+            .iter()
+            .map(|o| {
+                let (progress, count) = match o.progress {
+                    Some((cur, total)) => (cur, total.max(1)),
+                    None => (u32::from(o.completed), 1),
+                };
+                MissionObjectiveRecord {
+                    text: o.label.clone(),
+                    progress,
+                    count,
+                    done: o.completed,
+                    optional: o.optional,
+                }
+            })
+            .collect()
+    };
+
+    if view.tracked_missions.is_empty() {
+        let title = view.active_mission_title.trim();
+        if title.is_empty() {
+            return Vec::new();
+        }
+        return vec![MissionRecord {
+            id: "active.0".to_string(),
+            source_index: 0,
+            name: title.to_string(),
+            status: MissionStatus::Active,
+            plot: false,
+            summary: view.active_mission_summary.clone(),
+            description: view.active_mission_summary.clone(),
+            turn_in_description: None,
+            teaser: None,
+            turn_in: String::new(),
+            level: view.active_mission_level.max(1),
+            xp: 0,
+            credits: 0,
+            tracked: true,
+            has_sets: true,
+            objectives: build_objectives(),
+        }];
+    }
+
+    let mut out = Vec::with_capacity(view.tracked_missions.len());
+    for (idx, entry) in view.tracked_missions.iter().enumerate() {
+        let matches_active = !view.active_mission_title.is_empty()
+            && entry.title.eq_ignore_ascii_case(&view.active_mission_title);
+        let attach_details = matches_active || (idx == 0 && view.tracked_missions.len() == 1);
+        out.push(MissionRecord {
+            id: format!("mission.{idx}"),
+            source_index: idx,
+            name: entry.title.clone(),
+            status: if entry.completed {
+                MissionStatus::Complete
+            } else {
+                MissionStatus::Active
+            },
+            plot: false,
+            summary: if attach_details {
+                view.active_mission_summary.clone()
+            } else {
+                String::new()
+            },
+            description: if attach_details {
+                view.active_mission_summary.clone()
+            } else {
+                String::new()
+            },
+            turn_in_description: None,
+            teaser: None,
+            turn_in: String::new(),
+            level: entry.level.max(1),
+            xp: 0,
+            credits: 0,
+            tracked: entry.tracked,
+            has_sets: true,
+            objectives: if attach_details {
+                build_objectives()
+            } else {
+                Vec::new()
+            },
+        });
+    }
+    out
+}
+
+/// Extracts `(color_hex, size)` from a Flash `<FONT COLOR="#RRGGBB" SIZE="NN">` tag without regex.
+fn parse_hint_format(html: &str) -> (String, u32) {
+    let upper = html.to_ascii_uppercase();
+    let color = upper
+        .find("COLOR=\"#")
+        .and_then(|pos| {
+            let start = pos + "COLOR=\"".len();
+            let slice = html.get(start..start + 7)?;
+            if slice.starts_with('#') && slice[1..].bytes().all(|b| b.is_ascii_hexdigit()) {
+                Some(slice.to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| DEFAULT_HINT_COLOR.to_string());
+    let size = upper
+        .find("SIZE=\"")
+        .and_then(|pos| {
+            let start = pos + "SIZE=\"".len();
+            let rest = html.get(start..)?;
+            let end = rest.find('"')?;
+            rest[..end].parse::<u32>().ok().filter(|&n| (6..=48).contains(&n))
+        })
+        .unwrap_or(DEFAULT_HINT_SIZE);
+    (color, size)
+}
+
+// ------------------------------------------------------------------------------------------------ hit-testing types
+
+/// Interactive hit-test targets sampled via `getBounds(_root)` on the native `"missionlog"` frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissionsHitTarget {
+    /// Visible mission entry in `missions.selections.selection{slot}` mapped to its index in
+    /// `MissionLogTabView::tracked_missions`.
+    MissionEntry { source_index: usize },
+    /// Top-bar ECHO navigation tab (`header.nav1..nav5`).
+    NavTab(StatusMenuTab),
+    /// Header close button (`header.pcCloseButton`).
+    CloseButton,
+}
+
+/// One projected `1280x720` stage-space hitbox sampled from the live `StatusMenu` `"missionlog"` frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MissionsHitRect {
+    pub target: MissionsHitTarget,
+    pub screen_rect: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MissionsSyncKey {
+    view_hash: u64,
+    selected_index: usize,
+    scroll_seq: u64,
+}
+
+fn hash_mission_view(view: &MissionLogTabView) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&mut h, view.active_mission_title.as_bytes());
+    mix(&mut h, &[0xff]);
+    mix(&mut h, view.active_mission_summary.as_bytes());
+    mix(&mut h, &[0xff]);
+    mix(&mut h, &view.active_mission_level.to_le_bytes());
+    mix(&mut h, &view.player_level.to_le_bytes());
+    mix(&mut h, &[view.xp_percent]);
+    for o in &view.objectives {
+        mix(&mut h, o.label.as_bytes());
+        mix(&mut h, &[u8::from(o.completed), u8::from(o.optional)]);
+        if let Some((a, b)) = o.progress {
+            mix(&mut h, &a.to_le_bytes());
+            mix(&mut h, &b.to_le_bytes());
+        }
+    }
+    for m in &view.tracked_missions {
+        mix(&mut h, m.title.as_bytes());
+        mix(&mut h, &m.level.to_le_bytes());
+        mix(&mut h, &[u8::from(m.completed), u8::from(m.tracked)]);
+    }
+    h
+}
+
+// ------------------------------------------------------------------------------------------------ Bl2MissionsDriver
+
+/// Stateful diff-pushing Scaleform driver for Borderlands 2's native `UI_StatusMenu.StatusMenu`
+/// `"missionlog"` frame running inside [`RuffleMoviePlayer`].
+pub struct Bl2MissionsDriver {
+    movie: MovieHandle,
+    bundle: MissionLogBundle,
+    booted: bool,
+    entered_missions: bool,
+    boot_ticks: u32,
+    tilt: Menu3dTilt,
+    hint_color: String,
+    hint_size: u32,
+    rows: Vec<MissionRow>,
+    list_top: usize,
+    can_scroll: bool,
+    last_scroll_seq: u64,
+    hovered_nav_tab: Option<usize>,
+    hit_rects: Vec<MissionsHitRect>,
+    last_sync_key: Option<MissionsSyncKey>,
+    settle_frames_remaining: u8,
+    last_frames_stepped: u64,
+    avm_calls_total: u64,
+}
+
+impl Bl2MissionsDriver {
+    /// Creates a new driver bound to a loaded `UI_StatusMenu/StatusMenu.swf` [`MovieHandle`] and
+    /// extracted [`MissionLogBundle`].
+    pub fn new(movie: MovieHandle, bundle: MissionLogBundle) -> Self {
+        Self {
+            movie,
+            bundle,
+            booted: false,
+            entered_missions: false,
+            boot_ticks: 0,
+            tilt: Menu3dTilt::from_movie_pose(DEFAULT_MISSIONS_Y_ROTATION_DEG, 640.0, 360.0),
+            hint_color: DEFAULT_HINT_COLOR.to_string(),
+            hint_size: DEFAULT_HINT_SIZE,
+            rows: Vec::new(),
+            list_top: 0,
+            can_scroll: false,
+            last_scroll_seq: 0,
+            hovered_nav_tab: None,
+            hit_rects: Vec::new(),
+            last_sync_key: None,
+            settle_frames_remaining: 0,
+            last_frames_stepped: 0,
+            avm_calls_total: 0,
+        }
+    }
+
+    /// Underlying [`MovieHandle`] driven by this Missions driver.
+    pub const fn movie(&self) -> MovieHandle {
+        self.movie
+    }
+
+    /// True once `_root.gotoAndStop("missionlog")` has initialized `missions`.
+    pub const fn is_booted(&self) -> bool {
+        self.booted
+    }
+
+    /// Current stage-space 3D ECHO perspective tilt (`missions._yrotation`, `_x`, `_y`).
+    pub const fn menu_tilt(&self) -> Menu3dTilt {
+        self.tilt
+    }
+
+    /// Cumulative AVM1 bridge calls issued by this driver (used by diff-skip unit tests).
+    pub const fn avm_calls_total(&self) -> u64 {
+        self.avm_calls_total
+    }
+
+    /// True while booting or settling before returning to 0-render idle caching.
+    pub const fn needs_settle_frames(&self) -> bool {
+        !self.booted || self.settle_frames_remaining > 0
+    }
+
+    /// Forces at least `frames` additional settle renders (e.g. after header hover change).
+    pub fn bump_settle_frames(&mut self, frames: u8) {
+        self.settle_frames_remaining = self.settle_frames_remaining.max(frames);
+    }
+
+    /// Currently rendered visual list rows (category dividers + mission entries).
+    pub fn rows(&self) -> &[MissionRow] {
+        &self.rows
+    }
+
+    /// Currently projected `1280x720` stage-space hit targets sampled from `getBounds(_root)`.
+    pub fn hit_rects(&self) -> &[MissionsHitRect] {
+        &self.hit_rects
+    }
+
+    /// Currently hovered header navigation tab index (`0..5`), if any.
+    pub const fn hovered_nav_tab(&self) -> Option<usize> {
+        self.hovered_nav_tab
+    }
+
+    /// Hit-tests `1280x720` stage coordinates `(stage_x, stage_y)` against live projected `getBounds`
+    /// targets (`header.pcCloseButton`, `header.nav1..nav5`, and visible mission list rows).
+    pub fn hit_test(&self, stage_x: f32, stage_y: f32) -> Option<MissionsHitTarget> {
+        if !stage_x.is_finite() || !stage_y.is_finite() {
+            return None;
+        }
+        for hit in self.hit_rects.iter().rev() {
+            if point_in_rect(stage_x, stage_y, hit.screen_rect) {
+                return Some(hit.target);
+            }
+        }
+        None
+    }
+
+    /// Drives header tab hover frames (`header.nav1..nav5`, skipping `MissionLog` = `nav1` which
+    /// stays `"selected"`). Returns `true` if hover state changed.
+    pub fn set_hovered_nav_tab(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        tab_index: Option<usize>,
+    ) -> Result<bool, MovieError> {
+        if !self.booted {
+            return Ok(false);
+        }
+        let next = tab_index.filter(|&i| i < 5 && i != StatusMenuTab::MissionLog.index());
+        if self.hovered_nav_tab == next {
+            return Ok(false);
+        }
+        if let Some(prev) = self.hovered_nav_tab.take() {
+            let _ = self.goto_and_stop_label(player, Some(&format!("header.nav{}", prev + 1)), "up");
+        }
+        if let Some(idx) = next {
+            let _ = self.goto_and_stop_label(player, Some(&format!("header.nav{}", idx + 1)), "over");
+            self.hovered_nav_tab = Some(idx);
+        }
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        Ok(true)
+    }
+
+    /// Advances the `StatusMenu` movie by `delta_seconds`, completes boot if needed, and diff-pushes
+    /// `tabs`. Returns `Ok(true)` once booted and synced.
+    pub fn tick(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        tabs: &StatusMenuTabState,
+        delta_seconds: f32,
+    ) -> Result<bool, MovieError> {
+        let _ = player.advance(self.movie, delta_seconds)?;
+        self.sync_after_advance(player, tabs)
+    }
+
+    /// Completes boot if needed and diff-pushes `tabs` after the caller has already advanced the
+    /// movie once (used by [`crate::play::ui_layer::WindowedUiLayer`]).
+    ///
+    /// When already booted, settled (`settle_frames_remaining == 0`), and the mission view hash,
+    /// selected index, and scroll sequence are unchanged, issues **0 AVM1 calls**.
+    pub fn sync_after_advance(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        tabs: &StatusMenuTabState,
+    ) -> Result<bool, MovieError> {
+        if !self.booted {
+            self.try_boot(player)?;
+        }
+        if !self.booted {
+            return Ok(false);
+        }
+
+        let (scroll_seq, scroll_delta) = tabs.mission_description_scroll();
+        let sync_key = MissionsSyncKey {
+            view_hash: hash_mission_view(tabs.mission_log()),
+            selected_index: tabs.mission_selected_index(),
+            scroll_seq,
+        };
+
+        let state_changed = self.last_sync_key != Some(sync_key);
+        if !state_changed && self.settle_frames_remaining == 0 {
+            return Ok(true);
+        }
+
+        let stepped = player
+            .frames_stepped(self.movie)
+            .unwrap_or(self.last_frames_stepped);
+        let frame_advanced = stepped != self.last_frames_stepped;
+        self.last_frames_stepped = stepped;
+
+        if state_changed {
+            let only_scroll = self.last_sync_key.is_some_and(|prev| {
+                prev.view_hash == sync_key.view_hash
+                    && prev.selected_index == sync_key.selected_index
+                    && prev.scroll_seq != sync_key.scroll_seq
+            });
+            if only_scroll && scroll_seq != self.last_scroll_seq {
+                self.scroll_description(player, scroll_delta)?;
+                self.last_scroll_seq = scroll_seq;
+            } else {
+                let records = mission_records_from_tab_view(tabs.mission_log());
+                self.sync_records(player, &records, tabs.mission_log(), tabs.mission_selected_index())?;
+                self.last_scroll_seq = scroll_seq;
+                self.refresh_hit_targets(player)?;
+            }
+            self.last_sync_key = Some(sync_key);
+            self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+            return Ok(true);
+        }
+
+        if frame_advanced {
+            self.settle_frames_remaining = self.settle_frames_remaining.saturating_sub(1);
+            if self.settle_frames_remaining == 0 {
+                self.finish_missions_tweens(player);
+                self.update_3d_tilt(player)?;
+                self.refresh_hit_targets(player)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Runs the bounded boot sequence for `UI_StatusMenu.StatusMenu` `"missionlog"` frame
+    /// (enforcing [`MISSIONS_PREWARM_FRAMES`] so broken movies fail cleanly).
+    pub fn try_boot(&mut self, player: &mut RuffleMoviePlayer) -> Result<bool, MovieError> {
+        if self.booted {
+            return Ok(true);
+        }
+        self.boot_ticks = self.boot_ticks.saturating_add(1);
+
+        let total = self.get_number(player, "_totalframes")?;
+        let loaded = self.get_number(player, "_framesloaded")?;
+        if !total.is_finite() || total <= 0.0 || !loaded.is_finite() || loaded < total {
+            if self.boot_ticks < MISSIONS_PREWARM_FRAMES {
+                return Ok(false);
+            }
+            return Err(MovieError::Backend(
+                "StatusMenu missionlog movie did not finish loading frames within boot budget"
+                    .to_string(),
+            ));
+        }
+
+        if !self.entered_missions {
+            self.goto_and_stop_label(player, None, "missionlog")?;
+            self.entered_missions = true;
+            // Wait 1 frame so Frame 4 DoAction (`SetTextEntry`, `SetPlayerLevel`, `SetPlayerXP`)
+            // and `MissionListPanel.onLoad` finish initializing before boot populates the screen.
+            if self.boot_ticks < MISSIONS_PREWARM_FRAMES {
+                return Ok(false);
+            }
+        }
+
+        let m_tf = self.get_number(player, "missions._totalframes")?;
+        if !m_tf.is_finite() || m_tf <= 0.0 {
+            if self.boot_ticks < MISSIONS_PREWARM_FRAMES {
+                return Ok(false);
+            }
+            return Err(MovieError::Backend(
+                "StatusMenu missionlog frame did not initialize missions clip within boot budget"
+                    .to_string(),
+            ));
+        }
+
+        // Wait 1 extra frame after `missions` appears so `missions` F1 `tweenFrom` and `selections.init()`
+        // finish queueing before `tweenEnd(true)` snaps every child panel to 100% opacity and final pose.
+        if self.boot_ticks < 3 {
+            return Ok(false);
+        }
+
+        // Hide ring, highlight header.nav1 (`MissionLog`), center stage, read tooltip hint format & 3D tilt.
+        self.set_bool(player, "ring._visible", false)?;
+        for candidate in StatusMenuTab::ALL {
+            let frame = if candidate == StatusMenuTab::MissionLog {
+                "selected"
+            } else {
+                "up"
+            };
+            let clip = format!("header.{}", candidate.nav_clip_name());
+            let _ = self.goto_and_stop_label(player, Some(&clip), frame);
+        }
+        let _ = self.set_string(player, "activeTab", StatusMenuTab::MissionLog.frame_label());
+
+        if self.read_bounds_root(player, "header")?.is_some() {
+            for clip in ["header", "missions", "tooltips"] {
+                let x = self.get_number(player, &format!("{clip}._x"))?;
+                let y = self.get_number(player, &format!("{clip}._y"))?;
+                if x.is_finite() {
+                    self.set_number(player, &format!("{clip}._x"), x + STAGE_CENTER_DX)?;
+                }
+                if y.is_finite() {
+                    self.set_number(player, &format!("{clip}._y"), y + STAGE_CENTER_DY)?;
+                }
+            }
+        }
+
+        let tip_html = self
+            .get_string_opt(player, "tooltips.tooltips.htmlText")?
+            .unwrap_or_default();
+        let (c, sz) = parse_hint_format(&tip_html);
+        self.hint_color = c;
+        self.hint_size = sz;
+
+        self.finish_missions_tweens(player);
+        let _ = self.invoke_raw(player, "missions.selections.init", &[]);
+        self.update_3d_tilt(player)?;
+        self.refresh_hit_targets(player)?;
+        self.settle_frames_remaining = MISSIONS_SETTLE_FRAMES;
+        self.booted = true;
+        Ok(true)
+    }
+
+    fn finish_missions_tweens(&mut self, player: &mut RuffleMoviePlayer) {
+        for clip in [
+            "missions",
+            "missions.selections",
+            "missions.missionSummary",
+            "missions.levelPanel",
+            "missions.rewardPanel",
+            "missions.listbkgd",
+            "missions.infopanelbkgd",
+            "missions.rewardpanelbkgd",
+        ] {
+            let _ = self.invoke_raw(player, &format!("{clip}.tweenEnd"), &[AsValue::Bool(true)]);
+        }
+    }
+
+    // -------------------------------------------------------------------------------------------- render & sync
+
+    fn sync_records(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        all_missions: &[MissionRecord],
+        view: &MissionLogTabView,
+        selected_source_index: usize,
+    ) -> Result<(), MovieError> {
+        let listed: Vec<&MissionRecord> = all_missions
+            .iter()
+            .filter(|m| m.status != MissionStatus::NotStarted)
+            .collect();
+
+        if listed.is_empty() {
+            self.invoke_raw(player, "gotoNoMissions", &[])?;
+            self.rows.clear();
+            self.list_top = 0;
+            self.can_scroll = false;
+            self.render_general(player, view)?;
+            let cancel_html = format!(
+                "<p align=\"center\"><font face=\"$WillowBody\" size=\"{}\" color=\"{}\">{}</font></p>",
+                self.hint_size,
+                self.hint_color,
+                escape_flash_html(&self.bundle.strings.tooltip_cancel)
+            );
+            self.set_html_text(player, "tooltips.tooltips", &cancel_html)?;
+            return Ok(());
+        }
+
+        self.invoke_raw(player, "gotoRegularMissions", &[])?;
+        let cur_frame = self.get_number(player, "missions._currentframe")?;
+        if cur_frame.is_finite() && (cur_frame - 1.0).abs() > 0.5 {
+            self.invoke_raw(player, "missions.gotoAndStop", &[AsValue::Number(1.0)])?;
+            let _ = self.invoke_raw(player, "missions.selections.init", &[]);
+        }
+
+        let header_html = mission_list_header(&self.bundle);
+        self.set_html_text(player, "missions.selections.missionHeaderText", &header_html)?;
+
+        let listed_owned: Vec<MissionRecord> = listed.into_iter().cloned().collect();
+        self.rows = build_mission_rows(&listed_owned, &self.bundle);
+
+        // Locate selected row matching `selected_source_index`, falling back to tracked or first mission.
+        let selected_row = self
+            .rows
+            .iter()
+            .position(|r| r.source_index() == Some(selected_source_index))
+            .or_else(|| {
+                self.rows.iter().position(|r| {
+                    r.source_index()
+                        .and_then(|si| listed_owned.iter().find(|m| m.source_index == si))
+                        .is_some_and(|m| m.tracked)
+                })
+            })
+            .or_else(|| self.rows.iter().position(MissionRow::is_mission));
+
+        self.render_list(player, &listed_owned, selected_row)?;
+
+        let selected_mission = selected_row
+            .and_then(|row_idx| self.rows.get(row_idx))
+            .and_then(MissionRow::source_index)
+            .and_then(|si| listed_owned.iter().find(|m| m.source_index == si));
+        if let Some(mission) = selected_mission {
+            self.render_details(player, mission, view)?;
+        }
+        self.render_general(player, view)?;
+        self.render_tooltips(player, selected_mission)?;
+        Ok(())
+    }
+
+    fn render_list(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        missions: &[MissionRecord],
+        selected_row: Option<usize>,
+    ) -> Result<(), MovieError> {
+        let entries = self.bundle.list.entries.max(1);
+        let container = self.bundle.list.container.clone();
+        self.invoke_raw(
+            player,
+            "ClearAllEntries",
+            &[AsValue::String(container.clone())],
+        )?;
+
+        let sel = selected_row.unwrap_or(0);
+        self.list_top = mission_window_top(self.rows.len(), sel, self.list_top, entries);
+
+        let visible_count = entries.min(self.rows.len().saturating_sub(self.list_top));
+        for slot in 0..visible_count {
+            let row_idx = self.list_top + slot;
+            let row = &self.rows[row_idx];
+            let highlighted = selected_row == Some(row_idx);
+            let inner = mission_row_text(row, highlighted, &self.bundle);
+            let html = format!("<font face=\"$WillowBody\">{inner}</font>");
+            let icon = row.icon_frame().to_string();
+            self.invoke_raw(
+                player,
+                "SetTextEntry",
+                &[
+                    AsValue::String(container.clone()),
+                    AsValue::Number((slot + 1) as f64),
+                    AsValue::String(html),
+                    AsValue::String(icon),
+                ],
+            )?;
+        }
+
+        if let Some(sel_idx) = selected_row {
+            let rel_slot = sel_idx.saturating_sub(self.list_top) + 1;
+            self.invoke_raw(
+                player,
+                "MoveHighlightBar",
+                &[
+                    AsValue::String(container.clone()),
+                    AsValue::Number(rel_slot as f64),
+                ],
+            )?;
+        }
+
+        let more_up_path = format!("{container}.{}", self.bundle.list.more_up);
+        let more_down_path = format!("{container}.{}", self.bundle.list.more_down);
+        self.invoke_raw(
+            player,
+            "SetMoreBars",
+            &[
+                AsValue::String(more_up_path),
+                AsValue::Bool(self.list_top > 0),
+                AsValue::String(more_down_path),
+                AsValue::Bool(self.list_top + entries < self.rows.len()),
+            ],
+        )?;
+
+        let tracked_row = self.rows.iter().position(|r| {
+            r.source_index()
+                .and_then(|si| missions.iter().find(|m| m.source_index == si))
+                .is_some_and(|m| m.tracked)
+        });
+        let active_slot = match tracked_row {
+            Some(idx) if idx >= self.list_top && idx < self.list_top + entries => {
+                (idx - self.list_top + 1) as f64
+            }
+            _ => 0.0,
+        };
+        self.invoke_raw(player, "setActiveMission", &[AsValue::Number(active_slot)])?;
+        Ok(())
+    }
+
+    fn render_details(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        mission: &MissionRecord,
+        view: &MissionLogTabView,
+    ) -> Result<(), MovieError> {
+        let header_frame = mission_header_frame(mission.status, mission.plot);
+        let _ = self.goto_and_stop_label(
+            player,
+            Some("missions.missionSummary.header"),
+            header_frame,
+        );
+        self.set_string(
+            player,
+            "missions.missionSummary.header.description.text",
+            &mission.name,
+        )?;
+        self.reface_text(player, "missions.missionSummary.header.description")?;
+
+        let opt_frame = if mission.plot { "required" } else { "optional" };
+        let opt_label = if mission.plot {
+            self.bundle.strings.story_mission.clone()
+        } else {
+            self.bundle.strings.optional_mission.clone()
+        };
+        let _ = self.goto_and_stop_label(
+            player,
+            Some("missions.rewardPanel.OptionalRequired"),
+            opt_frame,
+        );
+        let opt_html = format!(
+            "<font face=\"$WillowBody\">{}</font>",
+            escape_flash_html(&opt_label)
+        );
+        self.set_html_text(player, "missions.rewardPanel.OptionalRequired.textField", &opt_html)?;
+
+        self.invoke_raw(
+            player,
+            "SetRewardsTotalCredits",
+            &[AsValue::Number(f64::from(mission.credits))],
+        )?;
+        let xp_str = self
+            .bundle
+            .strings
+            .xp_rewards
+            .replace("%d", &mission.xp.to_string());
+        self.invoke_raw(player, "SetRewardsXP", &[AsValue::String(xp_str)])?;
+
+        let player_level = view.player_level.max(1) as i32;
+        let mission_level = mission.level as i32;
+        let lvl_str = self
+            .bundle
+            .strings
+            .mission_level
+            .replace("%d", &mission.level.to_string());
+        let diff_frame = self
+            .bundle
+            .difficulty
+            .difficulty_frame(mission_level, player_level);
+        self.invoke_raw(
+            player,
+            "SetLevelAndDifficulty",
+            &[
+                AsValue::String(lvl_str),
+                AsValue::String(diff_frame.to_string()),
+            ],
+        )?;
+        self.reface_text(player, "missions.missionSummary.difficultybar.level")?;
+
+        self.set_bool(player, "missions.rewardPanel.reward_weap._visible", false)?;
+
+        let desc_html = format!(
+            "<font face=\"$WillowBody\">{}</font>",
+            mission_description_html(mission, &self.bundle)
+        );
+        self.set_html_text(player, "missions.missionSummary.description", &desc_html)?;
+        self.set_number(player, "missions.missionSummary.description.scroll", 1.0)?;
+        let max_scroll = self.get_number(player, "missions.missionSummary.description.maxscroll")?;
+        self.can_scroll = max_scroll.is_finite() && max_scroll > 1.0;
+        Ok(())
+    }
+
+    fn render_general(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        view: &MissionLogTabView,
+    ) -> Result<(), MovieError> {
+        let level = view.player_level.max(1);
+        let pct = u32::from(view.xp_percent).clamp(1, 100);
+        let lvl_text = format!("{}{level}", self.bundle.strings.level_string);
+        self.invoke_raw(player, "SetPlayerLevel", &[AsValue::String(lvl_text)])?;
+        self.invoke_raw(
+            player,
+            "SetPlayerXP",
+            &[
+                AsValue::String(format!("{}%", view.xp_percent.min(100))),
+                AsValue::Number(f64::from(pct)),
+            ],
+        )?;
+        self.reface_text(player, "missions.levelPanel.level")?;
+        self.reface_text(player, "missions.levelPanel.xp")?;
+        let _ = self.invoke_raw(player, "SetScrollArrows", &[]);
+        Ok(())
+    }
+
+    fn render_tooltips(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        selected_mission: Option<&MissionRecord>,
+    ) -> Result<(), MovieError> {
+        let can_track = selected_mission.is_some_and(|m| {
+            !m.tracked
+                && matches!(
+                    m.status,
+                    MissionStatus::Active | MissionStatus::RequiredDone | MissionStatus::TurnIn
+                )
+        });
+        let bar = mission_tooltip_bar(&self.bundle, can_track, self.can_scroll);
+        let html = format!(
+            "<p align=\"center\"><font face=\"$WillowBody\" size=\"{}\" color=\"{}\">{}</font></p>",
+            self.hint_size,
+            self.hint_color,
+            escape_flash_html(&bar)
+        );
+        self.set_html_text(player, "tooltips.tooltips", &html)
+    }
+
+    fn scroll_description(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        step: i32,
+    ) -> Result<(), MovieError> {
+        let cur = self.get_number(player, "missions.missionSummary.description.scroll")?;
+        let max = self.get_number(player, "missions.missionSummary.description.maxscroll")?;
+        let cur_i = if cur.is_finite() { cur.round() as i32 } else { 1 };
+        let max_i = if max.is_finite() && max >= 1.0 {
+            max.round() as i32
+        } else {
+            1
+        };
+        let next = cur_i.saturating_add(step).clamp(1, max_i);
+        self.set_number(
+            player,
+            "missions.missionSummary.description.scroll",
+            f64::from(next),
+        )?;
+        let _ = self.invoke_raw(player, "SetScrollArrows", &[]);
+        Ok(())
+    }
+
+    fn update_3d_tilt(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        let yrot = self.get_number(player, "missions._yrotation")?;
+        let ox = self.get_number(player, "missions._x")?;
+        let oy = self.get_number(player, "missions._y")?;
+        let deg = if yrot.is_finite() && yrot.abs() > 0.01 {
+            yrot
+        } else {
+            DEFAULT_MISSIONS_Y_ROTATION_DEG
+        };
+        let x = if ox.is_finite() { ox } else { 640.0 };
+        let y = if oy.is_finite() { oy } else { 360.0 };
+        self.tilt = Menu3dTilt::from_movie_pose(deg, x, y);
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------------------------- getBounds hit-testing
+
+    /// Samples live `getBounds(_root)` for visible mission rows (`missions.selections.selection{slot}`),
+    /// header navigation tabs (`header.nav1..nav5`), and `header.pcCloseButton`.
+    pub fn refresh_hit_targets(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        self.hit_rects.clear();
+
+        let entries = self.bundle.list.entries.max(1);
+        let visible_count = entries.min(self.rows.len().saturating_sub(self.list_top));
+        for slot in 0..visible_count {
+            let Some(source_index) = self.rows[self.list_top + slot].source_index() else {
+                continue;
+            };
+            let path = format!("{}.selection{slot}", self.bundle.list.container);
+            if let Some(b) = self.read_bounds_root(player, &path)? {
+                self.hit_rects.push(MissionsHitRect {
+                    target: MissionsHitTarget::MissionEntry { source_index },
+                    screen_rect: self.tilt.project_rect_f32(b),
+                });
+            }
+        }
+
+        for tab in StatusMenuTab::ALL {
+            let path = format!("header.{}", tab.nav_clip_name());
+            if let Some(b) = self.read_bounds_root(player, &path)? {
+                self.hit_rects.push(MissionsHitRect {
+                    target: MissionsHitTarget::NavTab(tab),
+                    screen_rect: self.tilt.project_rect_f32(b),
+                });
+            }
+        }
+        if let Some(b) = self.read_bounds_root(player, "header.pcCloseButton")? {
+            self.hit_rects.push(MissionsHitRect {
+                target: MissionsHitTarget::CloseButton,
+                screen_rect: self.tilt.project_rect_f32(b),
+            });
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------------------------- AVM1 helpers
+
+    fn set_html_text(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        html: &str,
+    ) -> Result<(), MovieError> {
+        self.set_bool(player, &format!("{path}.html"), true)?;
+        self.set_string(player, &format!("{path}.htmlText"), html)
+    }
+
+    fn reface_text(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+    ) -> Result<(), MovieError> {
+        if let Some(text) = self.get_string_opt(player, &format!("{path}.text"))? {
+            let html = format!("<font face=\"$WillowBody\">{}</font>", escape_flash_html(&text));
+            self.set_html_text(player, path, &html)?;
+        }
+        Ok(())
+    }
+
+    fn read_bounds_root(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip_path: &str,
+    ) -> Result<Option<ClipBounds>, MovieError> {
+        let b = player.get_bounds_in(self.movie, clip_path, "_root")?;
+        self.avm_calls_total += 1;
+        Ok(b)
+    }
+
+    fn goto_and_stop_label(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip: Option<&str>,
+        label: &str,
+    ) -> Result<(), MovieError> {
+        let method = match clip {
+            Some(c) => format!("{c}.gotoAndStop"),
+            None => "gotoAndStop".to_string(),
+        };
+        self.invoke_raw(player, &method, &[AsValue::String(label.to_string())])
+    }
+
+    fn invoke_raw(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        method: &str,
+        args: &[AsValue],
+    ) -> Result<(), MovieError> {
+        let _ = player.invoke(self.movie, method, args)?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_string(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: &str,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::String(value.to_string()))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_bool(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: bool,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::Bool(value))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_number(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: f64,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::Number(value))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn get_number(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+    ) -> Result<f64, MovieError> {
+        let val = player.get_variable(self.movie, path)?;
+        self.avm_calls_total += 1;
+        Ok(match val {
+            AsValue::Number(n) => n,
+            _ => f64::NAN,
+        })
+    }
+
+    fn get_string_opt(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+    ) -> Result<Option<String>, MovieError> {
+        let val = player.get_variable(self.movie, path)?;
+        self.avm_calls_total += 1;
+        Ok(match val {
+            AsValue::String(s) => Some(s),
+            _ => None,
+        })
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ unit tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inventory_movie::status_tabs::{MissionEntryView, MissionObjectiveView};
+    use ow_ui::movie::MovieDescriptor;
+
+    fn sample_bundle() -> MissionLogBundle {
+        MissionLogBundle {
+            presentation: ow_assets::mission_log::MissionPresentationTable::default(),
+            list: ow_assets::mission_log::MissionListConfig::default(),
+            difficulty: ow_assets::mission_log::MissionDifficultyThresholds::default(),
+            strings: ow_assets::mission_log::MissionLogStrings::default(),
+            markup: ow_assets::mission_log::MissionLogMarkup::default(),
+        }
+    }
+
+    fn build_synthetic_missions_status_menu_swf() -> Vec<u8> {
+        use ruffle_core::swf::{
+            self, Compression, FileAttributes, Fixed8, FrameLabel, Header, Rectangle, SwfStr, Tag,
+            Twips,
+        };
+
+        const OP_END: u8 = 0x00;
+        const OP_STOP: u8 = 0x07;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_INIT_OBJECT: u8 = 0x43;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_DEFINE_FUNCTION: u8 = 0x9B;
+        const OP_PUSH: u8 = 0x96;
+
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            let mut p = Vec::with_capacity(s.len() + 2);
+            p.push(0);
+            p.extend_from_slice(s.as_bytes());
+            p.push(0);
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&(p.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&p);
+        };
+        let push_i32 = |buf: &mut Vec<u8>, v: i32| {
+            let mut p = [0u8; 5];
+            p[0] = 7;
+            p[1..5].copy_from_slice(&v.to_le_bytes());
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&5u16.to_le_bytes());
+            buf.extend_from_slice(&p);
+        };
+        let init_child = |buf: &mut Vec<u8>, parent: &[&str], name: &str| {
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in parent {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, name);
+            push_i32(buf, 0);
+            buf.push(OP_INIT_OBJECT);
+            buf.push(OP_SET_MEMBER);
+        };
+        let set_num = |buf: &mut Vec<u8>, parent: &[&str], field: &str, val: i32| {
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in parent {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, field);
+            push_i32(buf, val);
+            buf.push(OP_SET_MEMBER);
+        };
+        let set_str = |buf: &mut Vec<u8>, parent: &[&str], field: &str, val: &str| {
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in parent {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, field);
+            push_str(buf, val);
+            buf.push(OP_SET_MEMBER);
+        };
+        let define_setter_fn = |buf: &mut Vec<u8>,
+                                parent: &[&str],
+                                method_name: &str,
+                                params: &[&str],
+                                store_pairs: &[(&str, &str)]| {
+            let mut body = Vec::new();
+            for &(dst_field, param_name) in store_pairs {
+                push_str(&mut body, "_root");
+                body.push(OP_GET_VAR);
+                push_str(&mut body, dst_field);
+                push_str(&mut body, param_name);
+                body.push(OP_GET_VAR);
+                body.push(OP_SET_MEMBER);
+            }
+            body.push(OP_END);
+
+            let mut header_payload = Vec::new();
+            header_payload.push(0);
+            header_payload.extend_from_slice(&(params.len() as u16).to_le_bytes());
+            for p in params {
+                header_payload.extend_from_slice(p.as_bytes());
+                header_payload.push(0);
+            }
+            header_payload.extend_from_slice(&(body.len() as u16).to_le_bytes());
+
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in parent {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, method_name);
+            buf.push(OP_DEFINE_FUNCTION);
+            buf.extend_from_slice(&(header_payload.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&header_payload);
+            buf.extend_from_slice(&body);
+            buf.push(OP_SET_MEMBER);
+        };
+
+        let frame1_asm = vec![OP_STOP, OP_END];
+        let mut ml_asm = Vec::new();
+        init_child(&mut ml_asm, &[], "ring");
+        init_child(&mut ml_asm, &[], "header");
+        for nav in ["nav1", "nav2", "nav3", "nav4", "nav5", "pcCloseButton"] {
+            init_child(&mut ml_asm, &["header"], nav);
+        }
+        init_child(&mut ml_asm, &[], "tooltips");
+        init_child(&mut ml_asm, &["tooltips"], "tooltips");
+        set_str(
+            &mut ml_asm,
+            &["tooltips", "tooltips"],
+            "htmlText",
+            "<FONT COLOR=\"#CCDDFF\" SIZE=\"14\">Hint</FONT>",
+        );
+        init_child(&mut ml_asm, &[], "missions");
+        set_num(&mut ml_asm, &["missions"], "_totalframes", 2);
+        set_num(&mut ml_asm, &["missions"], "_currentframe", 1);
+        set_num(&mut ml_asm, &["missions"], "_x", 640);
+        set_num(&mut ml_asm, &["missions"], "_y", 360);
+        init_child(&mut ml_asm, &["missions"], "selections");
+        init_child(&mut ml_asm, &["missions", "selections"], "missionHeaderText");
+        init_child(&mut ml_asm, &["missions"], "missionSummary");
+        init_child(&mut ml_asm, &["missions", "missionSummary"], "header");
+        init_child(
+            &mut ml_asm,
+            &["missions", "missionSummary", "header"],
+            "description",
+        );
+        init_child(&mut ml_asm, &["missions", "missionSummary"], "difficultybar");
+        init_child(
+            &mut ml_asm,
+            &["missions", "missionSummary", "difficultybar"],
+            "level",
+        );
+        init_child(&mut ml_asm, &["missions", "missionSummary"], "description");
+        set_num(
+            &mut ml_asm,
+            &["missions", "missionSummary", "description"],
+            "maxscroll",
+            6,
+        );
+        set_num(
+            &mut ml_asm,
+            &["missions", "missionSummary", "description"],
+            "scroll",
+            1,
+        );
+        init_child(&mut ml_asm, &["missions"], "rewardPanel");
+        init_child(&mut ml_asm, &["missions", "rewardPanel"], "OptionalRequired");
+        init_child(
+            &mut ml_asm,
+            &["missions", "rewardPanel", "OptionalRequired"],
+            "textField",
+        );
+        init_child(&mut ml_asm, &["missions", "rewardPanel"], "reward_weap");
+        init_child(&mut ml_asm, &["missions"], "levelPanel");
+        init_child(&mut ml_asm, &["missions", "levelPanel"], "level");
+        init_child(&mut ml_asm, &["missions", "levelPanel"], "xp");
+
+        define_setter_fn(&mut ml_asm, &[], "gotoNoMissions", &[], &[]);
+        define_setter_fn(&mut ml_asm, &[], "gotoRegularMissions", &[], &[]);
+        define_setter_fn(&mut ml_asm, &[], "ClearAllEntries", &["c"], &[("rec_clear", "c")]);
+        define_setter_fn(
+            &mut ml_asm,
+            &[],
+            "SetTextEntry",
+            &["c", "slot", "txt", "ty"],
+            &[("rec_last_slot", "slot"), ("rec_last_txt", "txt")],
+        );
+        define_setter_fn(
+            &mut ml_asm,
+            &[],
+            "MoveHighlightBar",
+            &["c", "slot"],
+            &[("rec_hl_slot", "slot")],
+        );
+        define_setter_fn(&mut ml_asm, &[], "SetMoreBars", &["u", "bu", "d", "bd"], &[]);
+        define_setter_fn(
+            &mut ml_asm,
+            &[],
+            "setActiveMission",
+            &["slot"],
+            &[("rec_active_slot", "slot")],
+        );
+        define_setter_fn(
+            &mut ml_asm,
+            &[],
+            "SetLevelAndDifficulty",
+            &["lvl", "diff"],
+            &[("rec_lvl", "lvl"), ("rec_diff", "diff")],
+        );
+        define_setter_fn(&mut ml_asm, &[], "SetPlayerLevel", &["lvl"], &[("rec_plvl", "lvl")]);
+        define_setter_fn(&mut ml_asm, &[], "SetPlayerXP", &["txt", "pct"], &[("rec_pxp", "pct")]);
+        define_setter_fn(&mut ml_asm, &[], "SetRewardsTotalCredits", &["c"], &[]);
+        define_setter_fn(&mut ml_asm, &[], "SetRewardsXP", &["s"], &[]);
+        define_setter_fn(&mut ml_asm, &[], "SetScrollArrows", &[], &[]);
+
+        ml_asm.push(OP_STOP);
+        ml_asm.push(OP_END);
+
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(1280.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(720.0),
+            },
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 2,
+        };
+        let lbl = SwfStr::from_utf8_str("missionlog");
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::DoAction(&frame1_asm),
+            Tag::ShowFrame,
+            Tag::FrameLabel(FrameLabel {
+                label: lbl,
+                is_anchor: false,
+            }),
+            Tag::DoAction(&ml_asm),
+            Tag::ShowFrame,
+        ];
+        let mut out = Vec::new();
+        swf::write_swf(&header, &tags, &mut out).expect("synthetic missionlog SWF must serialize");
+        out
+    }
+
+    fn build_minimal_empty_swf(frame_count: u16) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.push(0x00);
+        body.extend_from_slice(&[0x00, 30]);
+        body.extend_from_slice(&frame_count.to_le_bytes());
+        if frame_count > 0 {
+            body.extend_from_slice(&((1u16 << 6)).to_le_bytes());
+        }
+        body.extend_from_slice(&0u16.to_le_bytes());
+        let total_len = (8 + body.len()) as u32;
+        let mut swf = Vec::with_capacity(total_len as usize);
+        swf.extend_from_slice(b"FWS");
+        swf.push(8);
+        swf.extend_from_slice(&total_len.to_le_bytes());
+        swf.extend_from_slice(&body);
+        swf
+    }
+
+    #[test]
+    fn mission_log_pure_rules_rows_window_difficulty_xp_and_escaping() {
+        let bundle = sample_bundle();
+        let missions = vec![
+            MissionRecord {
+                id: "m0".to_string(),
+                source_index: 0,
+                name: "Synth <Active> & Go".to_string(),
+                status: MissionStatus::Active,
+                plot: true,
+                summary: "Check <A & B>".to_string(),
+                description: "Longer desc > 0".to_string(),
+                turn_in_description: None,
+                teaser: None,
+                turn_in: String::new(),
+                level: 10,
+                xp: 250,
+                credits: 0,
+                tracked: true,
+                has_sets: true,
+                objectives: vec![
+                    MissionObjectiveRecord {
+                        text: "Collect cells".to_string(),
+                        progress: 2,
+                        count: 5,
+                        done: false,
+                        optional: false,
+                    },
+                    MissionObjectiveRecord {
+                        text: "Bonus scan".to_string(),
+                        progress: 1,
+                        count: 1,
+                        done: true,
+                        optional: true,
+                    },
+                ],
+            },
+            MissionRecord {
+                id: "m1".to_string(),
+                source_index: 1,
+                name: "Synth Ready".to_string(),
+                status: MissionStatus::TurnIn,
+                plot: false,
+                summary: "Return now".to_string(),
+                description: "Base".to_string(),
+                turn_in_description: Some("Speak to NPC".to_string()),
+                teaser: None,
+                turn_in: "Guide".to_string(),
+                level: 7,
+                xp: 100,
+                credits: 50,
+                tracked: false,
+                has_sets: true,
+                objectives: Vec::new(),
+            },
+            MissionRecord {
+                id: "m2".to_string(),
+                source_index: 2,
+                name: "Hidden".to_string(),
+                status: MissionStatus::NotStarted,
+                plot: false,
+                summary: String::new(),
+                description: String::new(),
+                turn_in_description: None,
+                teaser: None,
+                turn_in: String::new(),
+                level: 1,
+                xp: 0,
+                credits: 0,
+                tracked: false,
+                has_sets: true,
+                objectives: Vec::new(),
+            },
+        ];
+
+        // TURN IN comes before IN PROGRESS; NotStarted is excluded.
+        let rows = build_mission_rows(&missions, &bundle);
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(rows[0], MissionRow::Category { key: "turnin", .. }));
+        assert!(matches!(rows[1], MissionRow::Mission { source_index: 1, .. }));
+        assert!(matches!(rows[2], MissionRow::Category { key: "inprogress", .. }));
+        assert!(matches!(rows[3], MissionRow::Mission { source_index: 0, .. }));
+
+        // Skipping category divider rows cleanly.
+        assert_eq!(move_mission_row_selection(&rows, 1, 1), 3);
+        assert_eq!(move_mission_row_selection(&rows, 3, -1), 1);
+        assert_eq!(move_mission_row_selection(&rows, 1, -1), 1);
+
+        // Window clamping keeps selected row visible.
+        assert_eq!(mission_window_top(20, 12, 0, 10), 3);
+        assert_eq!(mission_window_top(20, 2, 5, 10), 2);
+
+        // Description escaping & objective formatting.
+        let desc = mission_description_html(&missions[0], &bundle);
+        assert!(desc.contains("Check &lt;A &amp; B&gt;"));
+        assert!(desc.contains("Collect cells: 2/5"));
+        assert!(desc.contains("Bonus scan: Done"));
+        assert!(desc.contains("Longer desc &gt; 0"));
+
+        // XP bar math.
+        let bar = mission_xp_bar(5, 150, 50, |lvl| lvl * 20);
+        assert_eq!(bar.level, 7);
+        assert_eq!(bar.text, "150 / 160");
+        assert_eq!(bar.percent, 51);
+        let maxed = mission_xp_bar(50, 9999, 50, |lvl| lvl * 20);
+        assert_eq!(maxed.percent, 100);
+        assert_eq!(maxed.text, "9999");
+
+        // Header frame mapping.
+        assert_eq!(mission_header_frame(MissionStatus::Active, true), "inprogressMission");
+        assert_eq!(mission_header_frame(MissionStatus::Active, false), "inprogress");
+        assert_eq!(mission_header_frame(MissionStatus::TurnIn, false), "turnin");
+        assert_eq!(mission_header_frame(MissionStatus::Complete, false), "complete");
+    }
+
+    #[test]
+    fn synthetic_missions_driver_boots_syncs_scrolls_and_diff_skips() {
+        let swf = build_synthetic_missions_status_menu_swf();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf))
+            .expect("load synthetic missionlog SWF");
+
+        let mut driver = Bl2MissionsDriver::new(handle, sample_bundle());
+        let mut tabs = StatusMenuTabState::default();
+        tabs.set_active_tab(StatusMenuTab::MissionLog);
+        tabs.set_mission_log(MissionLogTabView {
+            active_mission_title: "Synth Alpha".to_string(),
+            active_mission_summary: "Inspect the testing range.".to_string(),
+            active_mission_level: 8,
+            objectives: vec![MissionObjectiveView {
+                label: "Reach the marker".to_string(),
+                completed: false,
+                optional: false,
+                progress: Some((1, 3)),
+            }],
+            tracked_missions: vec![
+                MissionEntryView {
+                    title: "Synth Alpha".to_string(),
+                    level: 8,
+                    completed: false,
+                    tracked: true,
+                },
+                MissionEntryView {
+                    title: "Synth Beta".to_string(),
+                    level: 10,
+                    completed: false,
+                    tracked: false,
+                },
+            ],
+            player_level: 8,
+            xp_percent: 45,
+        });
+
+        let mut booted = false;
+        for _ in 0..8 {
+            if driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap() {
+                booted = true;
+                break;
+            }
+        }
+        assert!(booted && driver.is_booted());
+        assert_eq!(
+            player.get_variable(handle, "ring._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_active_slot").unwrap(),
+            AsValue::Number(2.0),
+            "slot 1 is category divider, slot 2 is tracked Synth Alpha"
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_diff").unwrap(),
+            AsValue::String("normal".to_string())
+        );
+
+        // Settle and verify 0 AVM1 calls while idle!
+        for _ in 0..usize::from(MISSIONS_SETTLE_FRAMES) + 2 {
+            let _ = driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap();
+        }
+        assert!(!driver.needs_settle_frames());
+        let calls_settled = driver.avm_calls_total();
+        for _ in 0..5 {
+            assert!(driver.sync_after_advance(&mut player, &tabs).unwrap());
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls_settled,
+            "idle settled missionlog frame must issue 0 AVM1 calls"
+        );
+
+        // PageDown scroll updates description.scroll cleanly without full re-render.
+        assert!(tabs.scroll_mission_description(MISSION_DESC_SCROLL_STEP));
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "missions.missionSummary.description.scroll")
+                .unwrap(),
+            AsValue::Number(4.0)
+        );
+
+        // Select second mission and track it.
+        assert!(tabs.move_mission_selection(1));
+        assert!(tabs.track_selected_mission());
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "rec_active_slot").unwrap(),
+            AsValue::Number(3.0)
+        );
+    }
+
+    #[test]
+    fn missions_driver_enforces_boot_budget_on_broken_movie() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_StatusMenu/ZeroMissions.swf",
+                build_minimal_empty_swf(0),
+            ))
+            .expect("load empty swf");
+        let mut driver = Bl2MissionsDriver::new(handle, sample_bundle());
+        let tabs = StatusMenuTabState::default();
+        let mut saw_err = false;
+        for _ in 0..=MISSIONS_PREWARM_FRAMES + 2 {
+            match driver.tick(&mut player, &tabs, 1.0 / 30.0) {
+                Ok(false) => {}
+                Ok(true) => panic!("0-frame SWF must not boot"),
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_err, "missions driver must fail cleanly after MISSIONS_PREWARM_FRAMES");
+        assert!(!driver.is_booted());
+    }
+
+    /// Real-install GPU visual proof: boots Borderlands 2's real `UI_StatusMenu.StatusMenu`
+    /// `"missionlog"` frame + real `extract_mission_log_bundle(&cooked, loc_dir)` on `wgpu`,
+    /// populates a synthetic mission list (AGENTS.md rule 1: no hardcoded game prose), renders
+    /// `local/p1/status_tabs_proof/02_missions_log.png`, and asserts 0 `wgpu` validation errors,
+    /// rich rendered pixels, and live `getBounds` hit targets.
+    #[test]
+    #[ignore = "reads installed Borderlands 2 packages and renders offscreen on GPU"]
+    fn real_install_bl2_missions_movie_visual_proof() {
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+
+        let cooked = std::env::var_os("BL2_COOKED")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(
+                        r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole",
+                    ),
+                    PathBuf::from(
+                        r"D:\SteamLibrary\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole",
+                    ),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+            .expect("BL2 CookedPCConsole directory not found (set BL2_COOKED)");
+        let loc_dir = cooked
+            .parent()
+            .and_then(|parent| ow_core::install::resolve(parent, "Localization/INT").ok().flatten())
+            .filter(|dir| dir.is_dir());
+
+        let status_bundle =
+            ow_assets::swf_movie::convert_status_menu_bundle_with_loc(&cooked, loc_dir.as_deref())
+                .expect("convert_status_menu_bundle_with_loc must succeed");
+        let mission_bundle =
+            ow_assets::mission_log::extract_mission_log_bundle(&cooked, loc_dir.as_deref())
+                .expect("extract_mission_log_bundle must succeed");
+
+        let rewritten = crate::ui::rewrite_swf_stage_rect(
+            &status_bundle.status_menu_swf,
+            crate::inventory_movie::STATUS_MENU_STAGE_WIDTH as u32,
+            crate::inventory_movie::STATUS_MENU_STAGE_HEIGHT as u32,
+        )
+        .expect("rewrite_swf_stage_rect must succeed");
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })
+        .expect("no GPU or fallback adapter available");
+
+        let (device, queue) = crate::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ow-host real missions visual proof"),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .expect("failed to request wgpu device");
+
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let (w, h) = (1280u32, 720u32);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut compositor = crate::ui::UiCompositor::new(&device, format);
+        let mut player = RuffleMoviePlayer::new_wgpu(
+            instance,
+            adapter,
+            device.clone(),
+            queue.clone(),
+            (w, h),
+        )
+        .expect("RuffleMoviePlayer::new_wgpu must succeed");
+
+        let handle = player
+            .load_with_virtual_assets(
+                &MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", rewritten),
+                status_bundle.virtual_assets,
+            )
+            .expect("load StatusMenu.swf for missionlog");
+        let _ = player.set_scale_mode(handle, crate::ui::UiScaleMode::ExactFit);
+
+        let mut driver = Bl2MissionsDriver::new(handle, mission_bundle);
+        let mut tabs = StatusMenuTabState::default();
+        tabs.set_active_tab(StatusMenuTab::MissionLog);
+        tabs.set_mission_log(MissionLogTabView {
+            active_mission_title: "Sanctuary Range Check".to_string(),
+            active_mission_summary: "Verify target calibration in the testing courtyard.".to_string(),
+            active_mission_level: 8,
+            objectives: vec![
+                MissionObjectiveView {
+                    label: "Visit the courtyard console".to_string(),
+                    completed: true,
+                    optional: false,
+                    progress: Some((1, 1)),
+                },
+                MissionObjectiveView {
+                    label: "Hit calibration targets".to_string(),
+                    completed: false,
+                    optional: false,
+                    progress: Some((2, 5)),
+                },
+                MissionObjectiveView {
+                    label: "Inspect optional supply crate".to_string(),
+                    completed: false,
+                    optional: true,
+                    progress: None,
+                },
+            ],
+            tracked_missions: vec![
+                MissionEntryView {
+                    title: "Sanctuary Range Check".to_string(),
+                    level: 8,
+                    completed: false,
+                    tracked: true,
+                },
+                MissionEntryView {
+                    title: "Courtyard Patrol".to_string(),
+                    level: 9,
+                    completed: false,
+                    tracked: false,
+                },
+                MissionEntryView {
+                    title: "Arrival Calibration".to_string(),
+                    level: 5,
+                    completed: true,
+                    tracked: false,
+                },
+            ],
+            player_level: 8,
+            xp_percent: 62,
+        });
+
+        for _ in 0..MISSIONS_PREWARM_FRAMES {
+            if driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap() && !driver.needs_settle_frames() {
+                break;
+            }
+        }
+        assert!(driver.is_booted(), "real StatusMenu missionlog frame must boot");
+        let hits = driver.hit_rects().len();
+        eprintln!(
+            "MISSIONS_PROOF: tilt={:?}, rows={}, hit_targets={}, avm_calls={}",
+            driver.menu_tilt(),
+            driver.rows().len(),
+            hits,
+            driver.avm_calls_total(),
+        );
+        assert!(hits >= 5, "expected >= 5 live hit targets, got {hits}");
+
+        let tex = player
+            .render_to_texture(handle)
+            .expect("render_to_texture must succeed");
+        let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let rgba = crate::anim::arms::capture_with(&device, &queue, format, (w, h), &mut |encoder, target| {
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("missions-proof-clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.04,
+                                g: 0.07,
+                                b: 0.11,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            compositor.encode_with_tilt_and_fade(
+                &device,
+                &queue,
+                encoder,
+                target,
+                &tex_view,
+                driver.menu_tilt(),
+                false,
+            );
+            Ok(())
+        })
+        .expect("capture_with must succeed");
+
+        let non_bg_pixels = rgba
+            .chunks_exact(4)
+            .filter(|px| px[0] > 70 || px[1] > 90 || px[2] > 110)
+            .count();
+        assert!(
+            non_bg_pixels > 20_000,
+            "expected rich rendered Mission Log pixels (>20000), got {non_bg_pixels}"
+        );
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let out_path = repo_root
+            .join("local")
+            .join("p1")
+            .join("status_tabs_proof")
+            .join("02_missions_log.png");
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let encoded = ow_assets::png::encode(w, h, &rgba).expect("png::encode must succeed");
+        std::fs::write(&out_path, encoded).expect("write PNG must succeed");
+        eprintln!("wrote {} ({non_bg_pixels} bright pixels)", out_path.display());
+
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        let gpu_errors = errors.lock().unwrap();
+        assert!(
+            gpu_errors.is_empty(),
+            "expected 0 wgpu validation errors, got {:?}",
+            *gpu_errors
+        );
+    }
+}
