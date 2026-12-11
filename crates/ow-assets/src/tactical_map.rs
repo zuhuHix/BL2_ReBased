@@ -379,6 +379,46 @@ fn prop_vector3(entries: &[PropEntry], name: &str) -> [f32; 3] {
     ]
 }
 
+fn validate_strict_float_axis(
+    axis_val: Option<&PropValue>,
+    name: &str,
+    axis: &str,
+    volume_path: &str,
+) -> Result<f32, TacticalMapError> {
+    match axis_val {
+        None => Ok(0.0),
+        Some(PropValue::Float(v)) if v.is_finite() => Ok(*v),
+        Some(_) => Err(TacticalMapError::VolumeMissingBrush {
+            volume_path: volume_path.to_string(),
+            reason: format!("{name}.{axis} is non-finite or not a float"),
+        }),
+    }
+}
+
+/// Reads an optional `Vector` property, returning `Err` if any present `X`/`Y`/`Z` axis is
+/// non-finite (`NaN`/`Inf`) or of a non-float type (unlike [`prop_vector3`], never masks bad
+/// coordinates as `0.0`).
+fn prop_vector3_strict(
+    entries: &[PropEntry],
+    name: &str,
+    volume_path: &str,
+) -> Result<[f32; 3], TacticalMapError> {
+    let Some(val) = find_prop(entries, name) else {
+        return Ok([0.0, 0.0, 0.0]);
+    };
+    let PropValue::Struct { fields, .. } = val else {
+        return Err(TacticalMapError::VolumeMissingBrush {
+            volume_path: volume_path.to_string(),
+            reason: format!("{name} is not a Vector struct"),
+        });
+    };
+    Ok([
+        validate_strict_float_axis(find_prop(fields, "X"), name, "X", volume_path)?,
+        validate_strict_float_axis(find_prop(fields, "Y"), name, "Y", volume_path)?,
+        validate_strict_float_axis(find_prop(fields, "Z"), name, "Z", volume_path)?,
+    ])
+}
+
 fn struct_f32(fields: &[PropEntry], axis: &str) -> Option<f32> {
     match find_prop(fields, axis)? {
         PropValue::Float(v) if v.is_finite() => Some(*v),
@@ -667,26 +707,38 @@ pub fn parse_fog_blobs(swf_bytes: &[u8]) -> Result<Vec<String>, TacticalMapError
 
 // ------------------------------------------------------------------------------------------------ Level discovery & collection
 
-/// Strips an optional trailing `.upk` extension (case-insensitive) from a map name.
+/// Strips an optional trailing `.upk` extension (case-insensitive, UTF-8 safe) from a map name.
 pub fn normalize_map_name(map_name: &str) -> &str {
     let trimmed = map_name.trim();
-    if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".upk") {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".upk") {
         &trimmed[..trimmed.len() - 4]
     } else {
         trimmed
     }
 }
 
-/// Produces a clean readable title from a map package stem (strips trailing `_P` / `_p` and
-/// converts underscores to spaces; `UNVERIFIED` host display-name rule).
+/// Produces a clean readable title from a map package stem (strips trailing `_P` / `_p` safely on
+/// byte boundaries and converts underscores to spaces; `UNVERIFIED` host display-name rule).
 pub fn normalize_display_name(map_name: &str) -> String {
     let stem = normalize_map_name(map_name);
-    let without_p = if stem.len() > 2 && stem[stem.len() - 2..].eq_ignore_ascii_case("_p") {
+    let bytes = stem.as_bytes();
+    let without_p = if bytes.len() > 2 && bytes[bytes.len() - 2..].eq_ignore_ascii_case(b"_p") {
         &stem[..stem.len() - 2]
     } else {
         stem
     };
     without_p.replace('_', " ").trim().to_string()
+}
+
+/// Returns `true` only when `stem` is a single safe package filename stem (no path separators,
+/// no `.` / `..` traversal, no drive colons, no NUL/control bytes).
+fn is_safe_package_stem(stem: &str) -> bool {
+    !stem.is_empty()
+        && stem != "."
+        && stem != ".."
+        && !stem.contains("..")
+        && !stem.bytes().any(|b| matches!(b, b'/' | b'\\' | b':' | 0x00..=0x1F))
 }
 
 struct ExportIndex {
@@ -749,7 +801,7 @@ fn load_level_packages(
             let Some(stream_name) = prop_string_like(&props, "PackageName") else {
                 continue;
             };
-            if stream_name.is_empty() || stream_name.eq_ignore_ascii_case("None") {
+            if !is_safe_package_stem(stream_name) || stream_name.eq_ignore_ascii_case("None") {
                 continue;
             }
             let folded = stream_name.to_ascii_lowercase();
@@ -757,7 +809,7 @@ fn load_level_packages(
                 continue;
             }
             let file_name = format!("{stream_name}.upk");
-            if let Some(path) = install::resolve(cooked, &file_name)?
+            if let Some(path) = install::resolve_child(cooked, &file_name)?
                 && path.is_file()
             {
                 let sub_pkg = Package::load(&path)?;
@@ -904,10 +956,27 @@ fn compute_volume_centre(
         });
     }
 
-    let loc = prop_vector3(&actor_props, "Location");
-    let cx = f64::from(loc[0]) + (min_x + max_x) * 0.5;
-    let cy = f64::from(loc[1]) + (min_y + max_y) * 0.5;
-    Ok([cx as f32, cy as f32])
+    let loc = prop_vector3_strict(&actor_props, "Location", volume_path)?;
+    combine_volume_centre(loc, min_x, max_x, min_y, max_y, volume_path)
+}
+
+fn combine_volume_centre(
+    loc: [f32; 3],
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    volume_path: &str,
+) -> Result<[f32; 2], TacticalMapError> {
+    let cx = (f64::from(loc[0]) + (min_x + max_x) * 0.5) as f32;
+    let cy = (f64::from(loc[1]) + (min_y + max_y) * 0.5) as f32;
+    if !cx.is_finite() || !cy.is_finite() {
+        return Err(TacticalMapError::VolumeMissingBrush {
+            volume_path: volume_path.to_string(),
+            reason: "computed volume centre overflows f32 or is non-finite".to_string(),
+        });
+    }
+    Ok([cx, cy])
 }
 
 /// Resolves `PopulationDef` -> `PopulationFactory*` -> `InteractiveObjectDefinition` (or
@@ -959,7 +1028,14 @@ pub fn extract_tactical_map_bundle(
     map_name: &str,
 ) -> Result<TacticalMapBundle, TacticalMapError> {
     let stem = normalize_map_name(map_name);
-    let persistent_path = install::resolve_or_join(cooked, &format!("{stem}.upk"))?;
+    if !is_safe_package_stem(stem) {
+        return Err(TacticalMapError::MissingMapInfo {
+            map_name: map_name.to_string(),
+        });
+    }
+    let file_name = format!("{stem}.upk");
+    let persistent_path =
+        install::resolve_child(cooked, &file_name)?.unwrap_or_else(|| cooked.join(&file_name));
     let persistent = Package::load(&persistent_path)?;
     let levels = load_level_packages(cooked, stem, Arc::clone(&persistent))?;
 
@@ -1439,6 +1515,74 @@ mod tests {
     }
 
     #[test]
+    fn r1_regressions_utf8_names_path_traversal_and_volume_centre_finiteness() {
+        // 1. Multi-byte UTF-8 inputs where `len - 4` / `len - 2` fall inside a char must not panic.
+        assert_eq!(normalize_map_name("ab\u{1F600}a"), "ab\u{1F600}a");
+        assert_eq!(normalize_display_name("a\u{1F600}"), "a\u{1F600}");
+        assert_eq!(normalize_map_name("\u{00E9}\u{00E9}.UPK"), "\u{00E9}\u{00E9}");
+        assert_eq!(normalize_display_name("Zone_\u{00E9}_P.upk"), "Zone \u{00E9}");
+
+        // 2. Unsafe package stems (path separators, `..`, drive colons, empty) are rejected.
+        assert!(is_safe_package_stem("SynthMap_P"));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../Outside",
+            "Sub/Map_P",
+            r"Sub\Map_P",
+            "C:Map_P",
+            "Map..Evil",
+        ] {
+            assert!(!is_safe_package_stem(bad), "expected {bad:?} to be rejected");
+            let err = extract_tactical_map_bundle(Path::new("."), bad)
+                .expect_err("traversal map_name must be rejected before opening files");
+            assert!(matches!(err, TacticalMapError::MissingMapInfo { .. }));
+        }
+
+        // 3. Non-finite `Location` and `f64 -> f32` overflow in volume centre return an error.
+        assert!(matches!(
+            validate_strict_float_axis(Some(&PropValue::Float(f32::NAN)), "Location", "X", "Synth.Volume"),
+            Err(TacticalMapError::VolumeMissingBrush { .. })
+        ));
+        assert!(matches!(
+            validate_strict_float_axis(Some(&PropValue::Float(f32::INFINITY)), "Location", "Y", "Synth.Volume"),
+            Err(TacticalMapError::VolumeMissingBrush { .. })
+        ));
+        assert_eq!(
+            validate_strict_float_axis(Some(&PropValue::Float(12.5)), "Location", "X", "Synth.Volume").unwrap(),
+            12.5
+        );
+        assert!(matches!(
+            combine_volume_centre(
+                [f32::NAN, 0.0, 0.0],
+                -4.0,
+                6.0,
+                10.0,
+                30.0,
+                "Synth.Volume",
+            ),
+            Err(TacticalMapError::VolumeMissingBrush { .. })
+        ));
+        assert!(matches!(
+            combine_volume_centre(
+                [f32::MAX, 0.0, 0.0],
+                f64::from(f32::MAX),
+                f64::from(f32::MAX),
+                0.0,
+                0.0,
+                "Synth.Volume",
+            ),
+            Err(TacticalMapError::VolumeMissingBrush { .. })
+        ));
+        assert_eq!(
+            combine_volume_centre([10.0, -20.0, 0.0], -4.0, 6.0, 10.0, 30.0, "Synth.Volume")
+                .unwrap(),
+            [11.0, 0.0]
+        );
+    }
+
+    #[test]
     #[ignore = "reads installed Borderlands 2 packages"]
     fn real_install_sanctuary_tactical_map() {
         let install_root = std::env::var_os("OW_BL2_ROOT")
@@ -1488,6 +1632,7 @@ mod tests {
             let code = word >> 6;
             let mut len = usize::from(word & 0x3F);
             if len == 0x3F {
+                assert!(pos + 4 <= map_swf.len(), "truncated long tag length in map SWF");
                 len = u32::from_le_bytes([
                     map_swf[pos],
                     map_swf[pos + 1],
@@ -1496,6 +1641,10 @@ mod tests {
                 ]) as usize;
                 pos += 4;
             }
+            assert!(
+                pos.checked_add(len).is_some_and(|end| end <= map_swf.len()),
+                "truncated tag body in map SWF"
+            );
             pos += len;
             if code == 36 || code == 20 || code == 21 || code == 35 {
                 bits_tags += 1;
