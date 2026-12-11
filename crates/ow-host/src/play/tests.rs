@@ -2200,3 +2200,248 @@ fn a6_r1_regressions_skill_level_sync_inspect_clear_and_keyboard_tab_pointer_res
         "keyboard/script tab switch out of Inventory must reset inventory_pointer interaction state"
     );
 }
+
+#[test]
+fn skills_key_q_toggles_overview_without_dropping_inventory_and_script_directive_works() {
+    use crate::inventory_movie::StatusMenuTab;
+    use crate::play::script::parse_play_script;
+    use crate::play::ui_layer::WindowedUiLayer;
+    use winit::keyboard::KeyCode;
+
+    let bridge = ActionBridge::default();
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_action_bridge(bridge.clone())
+        .with_loadout(phaselock_test_loadout())
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()));
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+    let mut ui = WindowedUiLayer::new();
+
+    // Open Skills tab directly via KeyK.
+    input.key(KeyCode::KeyK, true, false, false);
+    let snap0 = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::Skills);
+    assert!(!ui.skill_tree().is_overview_mode());
+    let backpack_before = snap0
+        .inventory_ui
+        .as_deref()
+        .map(|v| v.backpack_used)
+        .unwrap_or(0);
+    let equipped_before = snap0
+        .inventory_ui
+        .as_deref()
+        .map(|v| v.equipped_gear.iter().filter(|g| g.is_some()).count())
+        .unwrap_or(0);
+
+    // Pressing KeyQ while on Skills tab toggles overview mode and MUST NOT drop any Inventory item!
+    input.key(KeyCode::KeyQ, true, false, false);
+    let snap1 = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    let actions1 = bridge.take_status_menu_actions();
+    assert!(
+        actions1.contains(&StatusMenuAction::SkillToggleOverview),
+        "KeyQ on Skills tab must emit SkillToggleOverview, got {actions1:?}"
+    );
+    apply_status_menu_actions(&mut ui, &actions1);
+    assert!(ui.skill_tree().is_overview_mode());
+    assert_eq!(
+        snap1.inventory_ui.as_deref().map(|v| v.backpack_used).unwrap_or(0),
+        backpack_before,
+        "KeyQ on Skills tab must not mutate Inventory backpack"
+    );
+    assert_eq!(
+        snap1
+            .inventory_ui
+            .as_deref()
+            .map(|v| v.equipped_gear.iter().filter(|g| g.is_some()).count())
+            .unwrap_or(0),
+        equipped_before,
+        "KeyQ on Skills tab must not drop equipped gear"
+    );
+
+    // Second KeyQ exits overview mode cleanly.
+    input.key(KeyCode::KeyQ, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    assert!(!ui.skill_tree().is_overview_mode());
+
+    // `skill_overview` PlayScript directive parses and steps cleanly.
+    let parsed = parse_play_script("status_tab skills 0.05\nskill_overview 0.05\n")
+        .expect("skill_overview directive must parse");
+    assert_eq!(parsed.segments.len(), 2);
+    assert!(parsed.actions[1].skill_overview);
+
+    let mut scripted_sim = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_action_bridge(bridge.clone())
+        .with_loadout(phaselock_test_loadout())
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()))
+        .with_play_script(parsed);
+    let mut ui2 = WindowedUiLayer::new();
+    let mut last = scripted_sim.step(&[], FRAME_60).unwrap();
+    for _ in 0..20 {
+        apply_status_menu_actions(&mut ui2, &bridge.take_status_menu_actions());
+        if last.finished {
+            break;
+        }
+        last = scripted_sim.step(&[], FRAME_60).unwrap();
+    }
+    assert!(last.finished);
+    assert_eq!(ui2.active_status_tab(), StatusMenuTab::Skills);
+    assert!(ui2.skill_tree().is_overview_mode());
+}
+
+#[test]
+fn class_mod_bonus_sync_populates_matching_skills_without_idle_revision_churn() {
+    use crate::play::ui_layer::WindowedUiLayer;
+
+    let mut ui = WindowedUiLayer::new();
+    {
+        let branches = ui.skill_tree_mut().branches_mut();
+        branches[0].nodes[0].id = "Synth.Suspension".to_string();
+        branches[0].nodes[0].name = "Suspension".to_string();
+        branches[1].nodes[0].id = "Synth.SweetRelease".to_string();
+        branches[1].nodes[0].name = "Sweet Release".to_string();
+        branches[2].nodes[0].id = "Synth.Helios".to_string();
+        branches[2].nodes[0].name = "Helios".to_string();
+    }
+
+    let mut inv = InventoryState::with_starter_items(8, Vec::new());
+    let _ = inv.open(Some(0));
+    let inv_view = inv
+        .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
+        .unwrap();
+
+    let mut seeded = None;
+    sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", None, None, &inv_view);
+    assert_eq!(ui.skill_tree().class_mod_title(), "Chrono Binder Class Mod");
+    assert_eq!(ui.skill_tree().skill_bonus("Synth.Suspension"), 2);
+    assert_eq!(ui.skill_tree().skill_bonus("Synth.Helios"), 1);
+    assert_eq!(ui.skill_tree().skill_bonus("Synth.SweetRelease"), 0);
+
+    // Repeated sync with identical inventory view produces 0 revision churn.
+    let rev_settled = ui.status_tabs().combined_revision();
+    for _ in 0..5 {
+        sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", None, None, &inv_view);
+    }
+    assert_eq!(
+        ui.status_tabs().combined_revision(),
+        rev_settled,
+        "identical Class Mod sync must not bump revisions"
+    );
+}
+
+#[test]
+fn skills_r1_regressions_overview_blocks_edits_and_first_cursor_move_preserves_selection() {
+    use crate::draw::DrawPlan;
+    use crate::inventory_movie::status_tabs::{StatusMenuTab, action_skill_movie_rect};
+    use crate::play::ui_layer::{StatusTabClickOutcome, WindowedUiLayer};
+    use crate::render::Lighting;
+    use std::sync::Arc;
+    use winit::dpi::PhysicalPosition;
+    use winit::event::WindowEvent;
+
+    // 1. Medium #1: Overview mode blocks keyboard/script skill actions (`SkillSpend`,
+    //    `SkillMoveCursor`, `SkillCycleTree`, `SkillSelectTree`) and fallback click allocation.
+    let mut ui = WindowedUiLayer::new();
+    let _ = ui.set_status_tab(StatusMenuTab::Skills);
+    ui.skill_tree_mut().set_available_points(6);
+    assert!(ui.skill_tree().is_action_skill_selected());
+    let tree_before = ui.skill_tree().selected_tree();
+    let spent_before = ui.skill_tree().total_points_spent();
+    let avail_before = ui.skill_tree().available_points();
+
+    assert!(ui.skill_tree_mut().toggle_overview());
+    assert!(ui.skill_tree().is_overview_mode());
+
+    apply_status_menu_actions(
+        &mut ui,
+        &[
+            StatusMenuAction::SkillSpend,
+            StatusMenuAction::SkillMoveCursor(1),
+            StatusMenuAction::SkillCycleTree(1),
+            StatusMenuAction::SkillSelectTree(2),
+        ],
+    );
+    assert_eq!(ui.skill_tree().total_points_spent(), spent_before);
+    assert_eq!(ui.skill_tree().available_points(), avail_before);
+    assert_eq!(ui.skill_tree().selected_tree(), tree_before);
+    assert!(ui.skill_tree().is_action_skill_selected());
+
+    // Fallback click on the Action Skill rect must also be ignored in Overview mode.
+    let action_rect = action_skill_movie_rect();
+    let action_px = (action_rect[0] + action_rect[2]) * 0.5;
+    let action_py = (action_rect[1] + action_rect[3]) * 0.5;
+    assert_eq!(
+        ui.handle_status_tab_click_outcome(action_px, action_py, (1280, 720)),
+        StatusTabClickOutcome::Ignored,
+        "Overview mode must ignore fallback skill-node clicks"
+    );
+    assert_eq!(ui.skill_tree().total_points_spent(), spent_before);
+
+    // Exiting Overview restores keyboard spending and tree selection.
+    assert!(!ui.skill_tree_mut().toggle_overview());
+    apply_status_menu_actions(
+        &mut ui,
+        &[
+            StatusMenuAction::SkillSpend,
+            StatusMenuAction::SkillSelectTree(1),
+        ],
+    );
+    assert!(ui.skill_tree().action_skill_unlocked());
+    assert_eq!(ui.skill_tree().selected_tree(), 1);
+
+    // 2. Medium #3: On a fresh Skills tab open (`last_cursor_physical_pos == None`), the
+    //    initial `CursorMoved` records the cursor position without hijacking `Phaselock`
+    //    selection; `Focused(false)` resets `last_cursor_physical_pos` back to `None`.
+    let bridge = ActionBridge::default();
+    let report = Rc::new(RefCell::new(PlayDrawReport::default()));
+    let empty_scene = crate::scene::Scene::empty(
+        "synthetic",
+        crate::scene::SceneAssets::new(PathBuf::new()),
+    );
+    let mut ui_drawer = WindowedUiLayer::new();
+    let _ = ui_drawer.set_status_tab(StatusMenuTab::Skills);
+    assert!(ui_drawer.skill_tree().is_action_skill_selected());
+
+    let mut inv_state = InventoryState::with_starter_items(8, Vec::new());
+    let _ = inv_state.open(Some(0));
+    let inv_view = inv_state
+        .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
+        .unwrap();
+
+    let mut drawer = PlayDrawer::new(
+        DrawPlan::build(&empty_scene),
+        Lighting::viewer(),
+        Box::new(|_| Err("no textures".into())),
+        Some((1280, 720)),
+        None,
+        None,
+        Rc::clone(&report),
+    )
+    .with_action_bridge(bridge)
+    .with_ui(ui_drawer);
+    drawer.active_status_tab = StatusMenuTab::Skills;
+    drawer.inventory_ui = Some(Arc::new(inv_view));
+    assert!(drawer.last_cursor_physical_pos.is_none());
+
+    drawer.handle_inventory_window_event(&WindowEvent::CursorMoved {
+        device_id: winit::event::DeviceId::dummy(),
+        position: PhysicalPosition::new(640.0, 360.0),
+    });
+    assert_eq!(drawer.last_cursor_physical_pos, Some((640.0, 360.0)));
+    assert!(
+        drawer
+            .ui
+            .as_ref()
+            .expect("ui attached")
+            .skill_tree()
+            .is_action_skill_selected(),
+        "initial CursorMoved on Skills tab must not hijack Phaselock selection"
+    );
+
+    drawer.handle_inventory_window_event(&WindowEvent::Focused(false));
+    assert!(
+        drawer.last_cursor_physical_pos.is_none(),
+        "Focused(false) must clear last_cursor_physical_pos"
+    );
+}

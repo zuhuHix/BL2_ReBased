@@ -24,6 +24,7 @@ pub mod hud_movie;
 pub mod inventory_movie;
 pub mod inventory_scene;
 pub mod inventory_thumbs;
+pub mod skills_movie;
 
 use std::fmt;
 use std::path::{Path, PathBuf};

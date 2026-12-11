@@ -1645,10 +1645,52 @@ fn play(
                     inv_bundle.status_menu_swf.len() / 1024,
                     millis(inv_started.elapsed()),
                 );
-                ui_layer = Some(match ui_layer {
+                let skills_swf_bytes = inv_bundle.status_menu_swf.clone();
+                let mut skills_virtual_assets = inv_bundle.virtual_assets.clone();
+                let mut layer = match ui_layer {
                     Some(layer) => layer.with_bl2_inventory(inv_bundle),
                     None => WindowedUiLayer::new().with_bl2_inventory(inv_bundle),
-                });
+                };
+                let skills_started = Instant::now();
+                match ow_assets::skill_tree::extract_siren_skill_tree_bundle(
+                    &install.cooked,
+                    loc_dir.as_deref(),
+                ) {
+                    Ok(skill_bundle) => {
+                        let branch_count = skill_bundle.branches.len();
+                        let skill_count: usize = skill_bundle
+                            .branches
+                            .iter()
+                            .flat_map(|b| &b.tiers)
+                            .map(|t| t.skills.len())
+                            .sum();
+                        let asset_count = skill_bundle.virtual_assets.len();
+                        skills_virtual_assets.extend(skill_bundle.virtual_assets.clone());
+                        *layer.skill_tree_mut() =
+                            ow_host::inventory_movie::MayaSkillTreeState::from_skill_tree_bundle(
+                                &skill_bundle,
+                                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                            );
+                        layer = layer.with_bl2_skills_movie(
+                            ow_ui::movie::MovieDescriptor::new(
+                                "UI_StatusMenu/StatusMenu.swf",
+                                skills_swf_bytes,
+                            ),
+                            skills_virtual_assets,
+                            skill_bundle,
+                        );
+                        println!(
+                            "skills ui: extracted native Siren skill tree ({branch_count} branches, {skill_count} skills, {asset_count} virtual SWF assets in {} ms)",
+                            millis(skills_started.elapsed()),
+                        );
+                    }
+                    Err(e) => {
+                        println!(
+                            "skills ui: native Siren skill tree unavailable ({e}); using fallback projection"
+                        );
+                    }
+                }
+                ui_layer = Some(layer);
             }
             Err(e) => {
                 println!(

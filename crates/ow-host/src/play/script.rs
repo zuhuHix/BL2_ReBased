@@ -63,6 +63,8 @@ pub struct SegmentActions {
     pub skill_tree: Option<u8>,
     /// Move Maya skill tree cursor by `delta` (`-1` up, `+1` down) on first tick (lane A6; UNVERIFIED).
     pub skill_cursor: i32,
+    /// Toggle 3-tree Overview mode (`[Q]` / `skill_overview`) on first tick (lane SK2; UNVERIFIED).
+    pub skill_overview: bool,
 }
 
 impl SegmentActions {
@@ -87,6 +89,7 @@ impl SegmentActions {
             skill_respec: false,
             skill_tree: None,
             skill_cursor: 0,
+            skill_overview: false,
         }
     }
 
@@ -110,6 +113,7 @@ impl SegmentActions {
             || self.skill_respec
             || self.skill_tree.is_some()
             || self.skill_cursor != 0
+            || self.skill_overview
     }
 }
 
@@ -173,6 +177,7 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 | "inv_unequip"
                 | "skill_spend"
                 | "skill_respec"
+                | "skill_overview"
         )
     {
         let mut jump = false;
@@ -203,6 +208,7 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 "inv_unequip" => extra.inv_unequip = true,
                 "skill_spend" => extra.skill_spend = true,
                 "skill_respec" => extra.skill_respec = true,
+                "skill_overview" => extra.skill_overview = true,
                 other => {
                     return Err(format!(
                         "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, or wait)"
@@ -586,6 +592,16 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             "skill_respec",
             SegmentActions {
                 skill_respec: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "skill_overview" => (
+            "skill_overview",
+            SegmentActions {
+                skill_overview: true,
                 ..SegmentActions::none()
             },
             false,

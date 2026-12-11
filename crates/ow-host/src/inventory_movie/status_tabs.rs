@@ -17,14 +17,17 @@
 //!   fallback nodes carry short own-words labels only, and installed text is read at runtime via
 //!   [`MayaSkillTreeState::from_ow_skill_tree`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 
+use ow_assets::skill_tree::{SkillStatLine, SkillTreeBundle};
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::value::Value;
 use ow_skills::skills::SkillType;
 use ow_skills::tree::{SkillTree, TRAINING_LEVEL};
 
+use crate::inventory::{GearSlotKind, InventoryOverlayView};
 use crate::ui::{ClipBounds, Menu3dTilt};
 
 /// Sentinel tree index returned by `hit_test_skill_node` when the player clicks the top
@@ -194,6 +197,12 @@ pub struct SkillNodeDesc {
     pub name: String,
     /// Short own-words summary (or installed package summary at runtime).
     pub summary: String,
+    /// Scaleform Flash HTML description (from `SkillTreeAssetNode::description_html`, or fallback summary).
+    pub description_html: String,
+    /// Scaleform runtime icon SWF URL (e.g. `"/ package/SharedSkillIcons_Siren/Icon_Ward"`), empty on synthetic fallback.
+    pub icon_url: String,
+    /// Per-grade formatted stat lines indexed by `0..=(max_rank + BONUS_GRADES)` (empty on synthetic fallback).
+    pub stats_by_grade: Vec<Vec<SkillStatLine>>,
     /// Zero-based tier row (`0..6`) within its branch (`0` for the Action Skill).
     pub tier: usize,
     /// Zero-based column (`0..3`) within its tier row (`1` = center for capstones / Action Skill).
@@ -278,6 +287,8 @@ pub struct MayaSkillTreeState {
     cursor_index: usize,
     action_skill_selected: bool,
     overview_mode: bool,
+    class_mod_title: String,
+    class_mod_bonuses: BTreeMap<String, u8>,
     revision: u64,
 }
 
@@ -305,6 +316,8 @@ impl MayaSkillTreeState {
             cursor_index: 0,
             action_skill_selected: true,
             overview_mode: false,
+            class_mod_title: String::new(),
+            class_mod_bonuses: BTreeMap::new(),
             revision: 1,
         }
     }
@@ -345,7 +358,10 @@ impl MayaSkillTreeState {
             action_skill = SkillNodeDesc {
                 id: obj_name,
                 name: display_name,
-                summary,
+                summary: summary.clone(),
+                description_html: summary,
+                icon_url: String::new(),
+                stats_by_grade: Vec::new(),
                 tier: 0,
                 column: 1,
                 max_rank,
@@ -399,7 +415,10 @@ impl MayaSkillTreeState {
                             nodes.push(SkillNodeDesc {
                                 id: obj_name,
                                 name: display_name,
-                                summary,
+                                summary: summary.clone(),
+                                description_html: summary,
+                                icon_url: String::new(),
+                                stats_by_grade: Vec::new(),
                                 tier: tier_idx,
                                 column,
                                 max_rank,
@@ -436,6 +455,92 @@ impl MayaSkillTreeState {
             cursor_index: 0,
             action_skill_selected: action_selected,
             overview_mode: false,
+            class_mod_title: String::new(),
+            class_mod_bonuses: BTreeMap::new(),
+            revision: 1,
+        }
+    }
+
+    /// Builds a [`MayaSkillTreeState`] directly from a pure-Rust extracted
+    /// [`ow_assets::skill_tree::SkillTreeBundle`] (`GD_Siren_Streaming_SF.upk` + `Startup.upk` +
+    /// `.int` localization), preserving localized descriptions, per-grade stat lines, and Scaleform
+    /// icon URLs. Starts with `Phaselock` selected and the middle branch (`1`, Harmony) centered,
+    /// matching `tools/hud_overlay/skills.js:28`.
+    pub fn from_skill_tree_bundle(bundle: &SkillTreeBundle, player_level: u32) -> Self {
+        let level = player_level.max(1);
+        let available_points = earned_points_for_level(level);
+        let action_max = bundle.action_skill.max_grade.max(1);
+        let action_skill = SkillNodeDesc {
+            id: bundle.action_skill.id.clone(),
+            name: if bundle.action_skill.name.is_empty() {
+                "Phaselock".to_string()
+            } else {
+                bundle.action_skill.name.clone()
+            },
+            summary: bundle.action_skill.description_html.clone(),
+            description_html: bundle.action_skill.description_html.clone(),
+            icon_url: bundle.action_skill.icon_url.clone(),
+            stats_by_grade: bundle.action_skill.stats_by_grade.clone(),
+            tier: 0,
+            column: 1,
+            max_rank: action_max,
+            rank: 0,
+            is_kill_skill: bundle.action_skill.kill_skill,
+            is_action_skill: true,
+        };
+
+        let mut branches = fallback_maya_branches();
+        for (slot_idx, asset_branch) in bundle.branches.iter().take(MAYA_TREE_COUNT).enumerate() {
+            let tier_unlock_steps: Vec<u32> = asset_branch
+                .tiers
+                .iter()
+                .map(|t| t.points_to_unlock_next)
+                .collect();
+            let mut nodes = Vec::new();
+            for (tier_idx, tier) in asset_branch.tiers.iter().enumerate() {
+                for skill in &tier.skills {
+                    nodes.push(SkillNodeDesc {
+                        id: skill.id.clone(),
+                        name: skill.name.clone(),
+                        summary: skill.description_html.clone(),
+                        description_html: skill.description_html.clone(),
+                        icon_url: skill.icon_url.clone(),
+                        stats_by_grade: skill.stats_by_grade.clone(),
+                        tier: tier_idx,
+                        column: usize::from(skill.cell.min(2)),
+                        max_rank: skill.max_grade.max(1),
+                        rank: 0,
+                        is_kill_skill: skill.kill_skill,
+                        is_action_skill: false,
+                    });
+                }
+            }
+            if !nodes.is_empty() {
+                let branch_name = if asset_branch.name.is_empty() {
+                    branches[slot_idx].name.clone()
+                } else {
+                    asset_branch.name.clone()
+                };
+                branches[slot_idx] = SkillBranchDesc {
+                    name: branch_name,
+                    accent_rgb: branches[slot_idx].accent_rgb,
+                    tier_unlock_steps,
+                    nodes,
+                };
+            }
+        }
+
+        Self {
+            player_level: level,
+            available_points,
+            action_skill,
+            branches,
+            selected_tree: 1,
+            cursor_index: 0,
+            action_skill_selected: true,
+            overview_mode: false,
+            class_mod_title: String::new(),
+            class_mod_bonuses: BTreeMap::new(),
             revision: 1,
         }
     }
@@ -513,6 +618,11 @@ impl MayaSkillTreeState {
         &self.branches
     }
 
+    #[cfg(test)]
+    pub(crate) fn branches_mut(&mut self) -> &mut [SkillBranchDesc; MAYA_TREE_COUNT] {
+        &mut self.branches
+    }
+
     /// Active branch index (`0..3`: `0` = Motion, `1` = Harmony, `2` = Cataclysm).
     pub const fn selected_tree(&self) -> usize {
         self.selected_tree
@@ -533,11 +643,124 @@ impl MayaSkillTreeState {
         self.overview_mode
     }
 
+    /// Alias for [`Self::overview_mode`].
+    pub const fn is_overview_mode(&self) -> bool {
+        self.overview_mode
+    }
+
     /// Toggles overview mode, bumping `revision`.
     pub fn toggle_overview(&mut self) -> bool {
         self.overview_mode = !self.overview_mode;
         self.bump_revision();
         self.overview_mode
+    }
+
+    /// Sets overview mode explicitly, bumping `revision` only when it changes.
+    pub fn set_overview_mode(&mut self, enabled: bool) -> bool {
+        if self.overview_mode == enabled {
+            return false;
+        }
+        self.overview_mode = enabled;
+        self.bump_revision();
+        true
+    }
+
+    /// Equipped Class Mod display title shown above the class name in `skills.SetCharacter`.
+    pub fn class_mod_title(&self) -> &str {
+        &self.class_mod_title
+    }
+
+    /// Map of `skill_id -> bonus_ranks` granted by the currently equipped Class Mod.
+    pub fn class_mod_bonuses(&self) -> &BTreeMap<String, u8> {
+        &self.class_mod_bonuses
+    }
+
+    /// Bonus ranks granted by the equipped Class Mod to `skill_id` (`0` if none).
+    pub fn skill_bonus(&self, skill_id: &str) -> u8 {
+        self.class_mod_bonuses.get(skill_id).copied().unwrap_or(0)
+    }
+
+    /// Updates equipped Class Mod title and skill-rank bonuses, bumping `revision` ONLY when either
+    /// changed (0 idle churn).
+    pub fn set_class_mod_context(
+        &mut self,
+        title: &str,
+        bonuses: BTreeMap<String, u8>,
+    ) -> bool {
+        if self.class_mod_title == title && self.class_mod_bonuses == bonuses {
+            return false;
+        }
+        self.class_mod_title.clear();
+        self.class_mod_title.push_str(title);
+        self.class_mod_bonuses = bonuses;
+        self.bump_revision();
+        true
+    }
+
+    /// Synchronizes equipped Siren Class Mod title and `"... Skill"` (`+N`) bonuses from
+    /// [`InventoryOverlayView`] into this skill tree state, matching skill names case-insensitively
+    /// against loaded Maya skill nodes. Revision-guarded (returns `false` with zero churn when unchanged).
+    pub fn sync_class_mod_from_inventory(&mut self, view: &InventoryOverlayView) -> bool {
+        let Some(card) = view.equipped_gear[GearSlotKind::ClassMod.index()].as_ref() else {
+            return self.set_class_mod_context("", BTreeMap::new());
+        };
+        let title = card.title.trim().to_string();
+        let mut bonuses: BTreeMap<String, u8> = BTreeMap::new();
+        for stat in &card.stats {
+            if stat.display.contains('%') {
+                continue;
+            }
+            let Some(skill_name) = parse_class_mod_skill_label(&stat.label) else {
+                continue;
+            };
+            let bonus = parse_positive_skill_bonus(&stat.display, stat.value);
+            if bonus == 0 {
+                continue;
+            }
+            if let Some(matched_id) = self.find_skill_id_by_name(skill_name) {
+                let entry = bonuses.entry(matched_id).or_insert(0);
+                *entry = entry.saturating_add(bonus);
+            }
+        }
+        self.set_class_mod_context(&title, bonuses)
+    }
+
+    fn find_skill_id_by_name(&self, query: &str) -> Option<String> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        for branch in &self.branches {
+            for node in &branch.nodes {
+                if node.name.eq_ignore_ascii_case(q) || node.id.eq_ignore_ascii_case(q) {
+                    return Some(node.id.clone());
+                }
+                if let Some(tail) = node.id.rsplit('.').next()
+                    && tail.eq_ignore_ascii_case(q)
+                {
+                    return Some(node.id.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Changes the centered branch (`0..3`) without unselecting `Phaselock` when `Phaselock` is
+    /// already selected (matching `tools/hud_overlay/skills.js` `arrowLeft` / `arrowRight`).
+    /// Returns `true` if `selected_tree` or `cursor_index` changed.
+    pub fn focus_tree(&mut self, tree_idx: usize) -> bool {
+        if tree_idx >= MAYA_TREE_COUNT {
+            return false;
+        }
+        let max_cursor = self.branches[tree_idx].nodes.len().saturating_sub(1);
+        let next_cursor = self.cursor_index.min(max_cursor);
+        if self.selected_tree == tree_idx && self.cursor_index == next_cursor {
+            return false;
+        }
+        self.selected_tree = tree_idx;
+        self.cursor_index = next_cursor;
+        self.bump_revision();
+        true
     }
 
     /// Selects branch `tree_idx` (`0..3`), clamping `cursor_index` to that branch's node count.
@@ -858,11 +1081,15 @@ fn read_string_prop(space: &ObjectSpace, obj: ObjRef, prop_name: &str) -> Option
 }
 
 fn fallback_phaselock_node() -> SkillNodeDesc {
+    let summary =
+        "Action skill placeholder (load installed packages for full skill text).".to_string();
     SkillNodeDesc {
         id: "Siren_ActionSkill_Phaselock".to_string(),
         name: "Phaselock".to_string(),
-        summary: "Action skill placeholder (load installed packages for full skill text)."
-            .to_string(),
+        summary: summary.clone(),
+        description_html: summary,
+        icon_url: String::new(),
+        stats_by_grade: Vec::new(),
         tier: 0,
         column: 1,
         max_rank: 1,
@@ -890,19 +1117,25 @@ fn fallback_tree(name: &str, key_prefix: &str, accent_rgb: u32) -> SkillBranchDe
     let nodes = layout
         .iter()
         .enumerate()
-        .map(|(i, &(tier, column, max_rank, is_kill_skill, tag))| SkillNodeDesc {
-            id: format!("{key_prefix}_t{tier}_n{i}"),
-            name: format!("{name} {tag}"),
-            summary: format!(
+        .map(|(i, &(tier, column, max_rank, is_kill_skill, tag))| {
+            let summary = format!(
                 "{name} tier {} placeholder (load installed packages for game text).",
                 tier + 1
-            ),
-            tier,
-            column,
-            max_rank,
-            rank: 0,
-            is_kill_skill,
-            is_action_skill: false,
+            );
+            SkillNodeDesc {
+                id: format!("{key_prefix}_t{tier}_n{i}"),
+                name: format!("{name} {tag}"),
+                summary: summary.clone(),
+                description_html: summary,
+                icon_url: String::new(),
+                stats_by_grade: Vec::new(),
+                tier,
+                column,
+                max_rank,
+                rank: 0,
+                is_kill_skill,
+                is_action_skill: false,
+            }
         })
         .collect();
     SkillBranchDesc {
@@ -1239,6 +1472,40 @@ pub fn viewport_to_stage(px: f32, py: f32, viewport: (u32, u32)) -> Option<(f32,
         return None;
     }
     Some((sx, sy))
+}
+
+/// Parses a Class Mod stat row label ending with `" Skill"` (case-insensitive, e.g.
+/// `"Suspension Skill"` -> `Some("Suspension")`).
+fn parse_class_mod_skill_label(label: &str) -> Option<&str> {
+    let trimmed = label.trim();
+    const SUFFIX: &str = " skill";
+    if trimmed.len() <= SUFFIX.len() {
+        return None;
+    }
+    let split = trimmed.len() - SUFFIX.len();
+    if !trimmed.is_char_boundary(split) {
+        return None;
+    }
+    if trimmed[split..].eq_ignore_ascii_case(SUFFIX) {
+        let name = trimmed[..split].trim();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// Parses a positive integer bonus rank from a Class Mod stat display string (e.g. `"+2"`) or
+/// numeric value (`2.0`).
+fn parse_positive_skill_bonus(display: &str, value: f32) -> u8 {
+    let cleaned = display.trim().trim_start_matches('+').trim();
+    if let Ok(parsed) = cleaned.parse::<u8>() {
+        return parsed;
+    }
+    if value.is_finite() && value >= 1.0 {
+        return (value.round() as i64).clamp(1, i64::from(u8::MAX)) as u8;
+    }
+    0
 }
 
 /// Formats a compass heading in degrees (`0..360`) into a short 8-way cardinal abbreviation.

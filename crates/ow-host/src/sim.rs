@@ -130,6 +130,8 @@ pub enum StatusMenuAction {
     SkillSpend,
     /// Refund all invested skill points (`R` / `skill_respec`).
     SkillRespec,
+    /// Toggle 3-tree Overview mode (`Q` / `skill_overview`) on the Skills tab (lane SK2; UNVERIFIED).
+    SkillToggleOverview,
 }
 
 /// One-shot Wave-2 gameplay action presses gathered since the last step (lane H-PLAY-SYNC, extended by G4/I2/P5).
@@ -182,6 +184,8 @@ pub struct PlayActions {
     pub ui_status_tab_cycle: i32,
     /// Spacebar confirm for Skills tab allocation without affecting Inventory/Vendor (lane A6, UNVERIFIED).
     pub ui_skill_confirm: bool,
+    /// `KeyQ` overview toggle on the Skills tab without mutating Inventory Drop (lane SK2, UNVERIFIED).
+    pub ui_skill_overview: bool,
 }
 
 impl PlayActions {
@@ -211,6 +215,7 @@ impl PlayActions {
             ui_status_tab_hotkey: None,
             ui_status_tab_cycle: 0,
             ui_skill_confirm: false,
+            ui_skill_overview: false,
         }
     }
 
@@ -239,6 +244,7 @@ impl PlayActions {
             || self.ui_status_tab_hotkey.is_some()
             || self.ui_status_tab_cycle != 0
             || self.ui_skill_confirm
+            || self.ui_skill_overview
     }
 }
 
