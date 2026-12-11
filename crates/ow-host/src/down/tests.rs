@@ -2031,3 +2031,323 @@ fn num_successive_injuries_supports_float_attribute_and_byte_kinds_in_observe_an
     assert!(matches!(ny.missing, Missing::NotRead));
     assert_eq!(Counters::read(&ref_world.vm), before);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// HostPlayDownRuntime unit tests (lane SL2-PLAY-FFYL-RESPAWN-HUD; synthetic values only)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn host_play_down_shield_absorption_health_spill_and_ffyl_entry() {
+    let mut rt = HostPlayDownRuntime::new(HostPlayDownConfig::default());
+    assert_eq!(rt.phase(), DownPhase::Alive);
+    assert_eq!(rt.ffyl_remaining_ratio(), None);
+    assert_eq!(rt.respawn_count(), 0);
+    assert_eq!(rt.second_wind_flash_sec(), 0.0);
+
+    let mut shield = 80.0_f32;
+    let mut health = 120.0_f32;
+
+    // Damage fully absorbed by shield leaves health untouched.
+    let ev1 = rt.apply_incoming_damage(50.0, &mut shield, &mut health, 120.0);
+    assert_eq!(ev1, HostPlayDownEvent::default());
+    assert!((shield - 30.0).abs() < 1e-5);
+    assert!((health - 120.0).abs() < 1e-5);
+    assert_eq!(rt.phase(), DownPhase::Alive);
+
+    // Damage spills past remaining shield into health without downing the player.
+    let ev2 = rt.apply_incoming_damage(70.0, &mut shield, &mut health, 120.0);
+    assert_eq!(ev2, HostPlayDownEvent::default());
+    assert_eq!(shield, 0.0);
+    assert!((health - 80.0).abs() < 1e-5);
+    assert_eq!(rt.phase(), DownPhase::Alive);
+
+    // Lethal damage clamps health to 0.0 and enters FFYL at full 1.0 ratio.
+    let ev3 = rt.apply_incoming_damage(150.0, &mut shield, &mut health, 120.0);
+    assert!(ev3.entered_ffyl);
+    assert_eq!(ev3.second_wind, None);
+    assert!(!ev3.bled_out);
+    assert_eq!(ev3.respawn_handoff, None);
+    assert_eq!(shield, 0.0);
+    assert_eq!(health, 0.0);
+    assert_eq!(rt.phase(), DownPhase::Downed);
+    assert_eq!(rt.ffyl_remaining_ratio(), Some(1.0));
+
+    // Additional damage while already Downed is ignored.
+    let ev4 = rt.apply_incoming_damage(50.0, &mut shield, &mut health, 120.0);
+    assert_eq!(ev4, HostPlayDownEvent::default());
+    assert_eq!(rt.phase(), DownPhase::Downed);
+}
+
+#[test]
+fn host_play_down_second_wind_recovery_and_flash_decay() {
+    let mut rt = HostPlayDownRuntime::new(HostPlayDownConfig::default());
+    // Kill while Alive is a no-op.
+    assert_eq!(rt.notify_enemy_killed(), HostPlayDownEvent::default());
+
+    let mut health = 100.0_f32;
+    let down_ev = rt.force_down(&mut health);
+    assert!(down_ev.entered_ffyl);
+    assert_eq!(health, 0.0);
+    assert_eq!(rt.phase(), DownPhase::Downed);
+
+    // Step halfway through FFYL before scoring a Second Wind kill.
+    let mid = rt.step(6.0);
+    assert!(!mid.bled_out);
+    assert!((rt.ffyl_remaining_ratio().unwrap() - 0.5).abs() < 1e-5);
+
+    let sw = rt.notify_enemy_killed();
+    assert!(!sw.entered_ffyl);
+    assert!(!sw.bled_out);
+    assert_eq!(sw.respawn_handoff, None);
+    assert_eq!(
+        sw.second_wind,
+        Some((SECOND_WIND_HEALTH_FRACTION, SECOND_WIND_SHIELD_FRACTION))
+    );
+    assert_eq!(rt.phase(), DownPhase::Alive);
+    assert_eq!(rt.ffyl_remaining_ratio(), None);
+    assert!((rt.second_wind_flash_sec() - HOST_PLAY_SECOND_WIND_FLASH_SEC).abs() < 1e-5);
+
+    // Flash timer decays cleanly to 0.0.
+    let _ = rt.step(1.0);
+    assert!((rt.second_wind_flash_sec() - 1.5).abs() < 1e-5);
+    let _ = rt.step(2.0);
+    assert_eq!(rt.second_wind_flash_sec(), 0.0);
+
+    // Second Wind kill while Alive again is a no-op.
+    assert_eq!(rt.notify_enemy_killed(), HostPlayDownEvent::default());
+}
+
+#[test]
+fn host_play_down_diminishing_ffyl_timer_and_decay_reset() {
+    let mut rt = HostPlayDownRuntime::new(HostPlayDownConfig::default());
+    let mut health = 100.0_f32;
+
+    // Expected durations across consecutive downs: 12.0, 9.5, 7.0, 4.5, 4.0 (clamped), 4.0 (clamped).
+    for expected_dur in [12.0_f32, 9.5, 7.0, 4.5, 4.0, 4.0] {
+        let ev = rt.force_down(&mut health);
+        assert!(ev.entered_ffyl);
+        assert_eq!(rt.phase(), DownPhase::Downed);
+        // Step by half the expected duration and check ratio == 0.5.
+        let _ = rt.step(expected_dur * 0.5);
+        let ratio = rt.ffyl_remaining_ratio().unwrap();
+        assert!(
+            (ratio - 0.5).abs() < 1e-4,
+            "expected ratio 0.5 for duration {expected_dur}, got {ratio}"
+        );
+        // Recover via Second Wind so consecutive down count stays elevated.
+        let sw = rt.notify_enemy_killed();
+        assert!(sw.second_wind.is_some());
+    }
+
+    // Staying upright less than ffyl_decay_reset_sec (45.0s) keeps decay active (still clamped to 4.0s).
+    let _ = rt.step(20.0);
+    let _ = rt.force_down(&mut health);
+    let _ = rt.step(2.0);
+    assert!((rt.ffyl_remaining_ratio().unwrap() - 0.5).abs() < 1e-4);
+    let _ = rt.notify_enemy_killed();
+
+    // Staying upright for >= ffyl_decay_reset_sec (45.0s) resets FFYL duration back to 12.0s.
+    let _ = rt.step(45.0);
+    let _ = rt.force_down(&mut health);
+    let _ = rt.step(6.0);
+    assert!((rt.ffyl_remaining_ratio().unwrap() - 0.5).abs() < 1e-4);
+}
+
+#[test]
+fn host_play_down_bleed_out_to_respawn_handoff_and_mover_apply() {
+    let station_loc = [1250.0_f64, -640.0, 180.0];
+    let station_rot = Rotator::new(0, 16384, 0);
+    let mut cfg = HostPlayDownConfig::default();
+    cfg.respawn_station_location = [10.0, 20.0, 30.0];
+    let mut rt = HostPlayDownRuntime::new(cfg);
+    rt.set_respawn_station(station_loc, station_rot);
+
+    let mut health = 100.0_f32;
+    assert!(rt.force_down(&mut health).entered_ffyl);
+    assert_eq!(rt.phase(), DownPhase::Downed);
+
+    // Force down again while Downed is a no-op.
+    assert_eq!(rt.force_down(&mut health), HostPlayDownEvent::default());
+
+    // Bleed out across the 12.0s FFYL timer.
+    let _ = rt.step(11.5);
+    assert_eq!(rt.phase(), DownPhase::Downed);
+    let bleed_ev = rt.step(0.6);
+    assert!(bleed_ev.bled_out);
+    assert_eq!(bleed_ev.respawn_handoff, None);
+    assert_eq!(rt.phase(), DownPhase::BleedingOut);
+    assert_eq!(rt.ffyl_remaining_ratio(), None);
+
+    // Enemy kills during BleedingOut cannot trigger Second Wind.
+    assert_eq!(rt.notify_enemy_killed(), HostPlayDownEvent::default());
+
+    // Advance through bleed_out_anim_sec (1.2s) -> Respawning.
+    let _ = rt.step(0.6);
+    assert_eq!(rt.phase(), DownPhase::BleedingOut);
+    let anim_done = rt.step(0.6);
+    assert!(!anim_done.bled_out);
+    assert_eq!(anim_done.respawn_handoff, None);
+    assert_eq!(rt.phase(), DownPhase::Respawning);
+
+    // Advance through respawn_hold_sec (3.0s) -> Alive + RespawnHandoff.
+    let _ = rt.step(2.5);
+    assert_eq!(rt.phase(), DownPhase::Respawning);
+    let respawn_ev = rt.step(0.5);
+    assert_eq!(rt.phase(), DownPhase::Alive);
+    assert_eq!(rt.respawn_count(), 1);
+    let handoff = respawn_ev.respawn_handoff.expect("expected RespawnHandoff");
+    assert_eq!(handoff.location, [1250.0, -640.0, 180.0]);
+    assert_eq!(handoff.rotation, station_rot);
+    assert_eq!(handoff.restored_health, Some(RESPAWN_HEALTH_FRACTION));
+    assert_eq!(handoff.max_health, Some(1.0));
+    assert_eq!(handoff.restored_shield, Some(RESPAWN_SHIELD_FRACTION));
+    assert_eq!(handoff.max_shield, Some(1.0));
+
+    // Handoff applies cleanly to host Mover and builds valid ViewPose.
+    let mut mover = Mover::spawn(MovementParams::maya(), [0.0; 3], Rotator::default());
+    handoff.apply_to_mover(&mut mover, MovementParams::maya()).unwrap();
+    assert_eq!(mover.location, station_loc);
+    assert_eq!(mover.physics, Physics::Falling);
+    let vp = handoff.view_pose(STANDING_EYE_HEIGHT).unwrap();
+    assert_eq!(vp.eye, [1250.0, -640.0, 180.0 + STANDING_EYE_HEIGHT as f32]);
+
+    // Respawn also resets consecutive down decay back to fresh 12.0s.
+    assert!(rt.force_down(&mut health).entered_ffyl);
+    let _ = rt.step(6.0);
+    assert!((rt.ffyl_remaining_ratio().unwrap() - 0.5).abs() < 1e-4);
+}
+
+#[test]
+fn host_play_down_constraints_match_down_config_for_every_phase() {
+    let cfg = HostPlayDownConfig::default();
+    let down_cfg = cfg.down_config;
+    let mut rt = HostPlayDownRuntime::new(cfg);
+
+    // Alive
+    assert_eq!(rt.constraints(), DownConstraints::for_phase(DownPhase::Alive, &down_cfg, false));
+    assert!(rt.constraints().allow_move && rt.constraints().allow_jump && rt.constraints().allow_fire);
+
+    // Downed
+    let mut hp = 100.0;
+    let _ = rt.force_down(&mut hp);
+    assert_eq!(rt.constraints(), DownConstraints::for_phase(DownPhase::Downed, &down_cfg, false));
+    assert!(rt.constraints().allow_move && rt.constraints().allow_fire);
+    assert!(!rt.constraints().allow_jump && !rt.constraints().allow_sprint);
+    assert_eq!(rt.constraints().eye_height, FFYL_EYE_HEIGHT);
+
+    // BleedingOut
+    let _ = rt.step(12.0);
+    assert_eq!(rt.phase(), DownPhase::BleedingOut);
+    assert_eq!(rt.constraints(), DownConstraints::for_phase(DownPhase::BleedingOut, &down_cfg, false));
+    assert!(!rt.constraints().allow_move && !rt.constraints().allow_look && !rt.constraints().allow_fire);
+
+    // Respawning
+    let _ = rt.step(HOST_PLAY_BLEED_OUT_ANIM_SEC);
+    assert_eq!(rt.phase(), DownPhase::Respawning);
+    assert_eq!(rt.constraints(), DownConstraints::for_phase(DownPhase::Respawning, &down_cfg, true));
+    assert!(rt.constraints().pawn_hidden);
+    assert!(!rt.constraints().allow_move && !rt.constraints().allow_fire);
+}
+
+#[test]
+fn host_play_down_sanitizes_nan_inf_and_negative_inputs() {
+    let mut bad_cfg = HostPlayDownConfig {
+        base_ffyl_duration_sec: f32::NAN,
+        min_ffyl_duration_sec: -5.0,
+        ffyl_decay_per_down_sec: f32::INFINITY,
+        ffyl_decay_reset_sec: -10.0,
+        bleed_out_anim_sec: f32::NEG_INFINITY,
+        respawn_hold_sec: f32::NAN,
+        second_wind_flash_sec: -1.0,
+        respawn_station_location: [f64::NAN, f64::INFINITY, -f64::INFINITY],
+        respawn_station_rotation: Rotator::new(0, 1024, 0),
+        down_config: DownConfig {
+            ffyl_crawl_speed_scale: f64::NAN,
+            ..DownConfig::default()
+        },
+    };
+    let mut rt = HostPlayDownRuntime::new(bad_cfg.clone());
+    assert_eq!(rt.phase(), DownPhase::Alive);
+    assert_eq!(rt.constraints().speed_scale, 1.0);
+
+    // Invalid station coordinates are ignored; valid ones are accepted.
+    rt.set_respawn_station([100.0, 200.0, 300.0], Rotator::new(0, 500, 0));
+    rt.set_respawn_station([f64::NAN, 0.0, 0.0], Rotator::new(0, 9999, 0));
+    rt.set_respawn_station([1e300, 0.0, 0.0], Rotator::new(0, 9999, 0));
+
+    // Non-finite and non-positive damage and dt are ignored cleanly.
+    let mut shield = 50.0_f32;
+    let mut health = 100.0_f32;
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -25.0] {
+        assert_eq!(
+            rt.apply_incoming_damage(bad, &mut shield, &mut health, 100.0),
+            HostPlayDownEvent::default()
+        );
+        assert_eq!(rt.step(bad), HostPlayDownEvent::default());
+    }
+    assert_eq!(shield, 50.0);
+    assert_eq!(health, 100.0);
+
+    // Non-finite shield / negative shield does not amplify damage or produce NaN.
+    let mut nan_shield = f32::NAN;
+    let mut ok_health = 100.0_f32;
+    let _ = rt.apply_incoming_damage(20.0, &mut nan_shield, &mut ok_health, f32::NAN);
+    assert_eq!(nan_shield, 0.0);
+    assert!((ok_health - 80.0).abs() < 1e-5);
+
+    // Complete a full bleed-out cycle with sanitized defaults and verify the valid station stayed intact.
+    assert!(rt.force_down(&mut ok_health).entered_ffyl);
+    assert!(rt.step(12.0).bled_out);
+    let _ = rt.step(HOST_PLAY_BLEED_OUT_ANIM_SEC);
+    let handoff = rt.step(RESPAWN_HOLD_DURATION as f32).respawn_handoff.unwrap();
+    assert_eq!(handoff.location, [100.0, 200.0, 300.0]);
+    assert_eq!(handoff.rotation, Rotator::new(0, 500, 0));
+
+    // Base duration smaller than min duration is clamped up to min duration.
+    bad_cfg = HostPlayDownConfig {
+        base_ffyl_duration_sec: 2.0,
+        min_ffyl_duration_sec: 5.0,
+        ..HostPlayDownConfig::default()
+    };
+    let mut rt_clamped = HostPlayDownRuntime::new(bad_cfg);
+    let mut hp2 = 50.0;
+    assert!(rt_clamped.force_down(&mut hp2).entered_ffyl);
+    let _ = rt_clamped.step(2.5);
+    assert!((rt_clamped.ffyl_remaining_ratio().unwrap() - 0.5).abs() < 1e-4);
+}
+
+#[test]
+fn host_play_down_large_dt_and_zero_duration_phases_carry_overshoot_cleanly() {
+    // 1. Single large dt (20.0s) traverses Downed (12.0s) -> BleedingOut (1.2s) -> Respawning (3.0s) -> Alive.
+    let mut cfg = HostPlayDownConfig::default();
+    cfg.respawn_station_location = [420.0, -180.0, 90.0];
+    let mut rt = HostPlayDownRuntime::new(cfg);
+    let mut hp = 100.0;
+    assert!(rt.force_down(&mut hp).entered_ffyl);
+    let ev = rt.step(20.0);
+    assert!(ev.bled_out);
+    assert!(ev.respawn_handoff.is_some());
+    assert_eq!(
+        ev.respawn_restore_fractions,
+        Some((RESPAWN_HEALTH_FRACTION, RESPAWN_SHIELD_FRACTION))
+    );
+    assert_eq!(rt.phase(), DownPhase::Alive);
+    assert_eq!(rt.respawn_count(), 1);
+
+    // 2. Zero-duration BleedingOut and Respawning complete on the exact tick FFYL expires.
+    let zero_cfg = HostPlayDownConfig {
+        base_ffyl_duration_sec: 4.0,
+        min_ffyl_duration_sec: 4.0,
+        bleed_out_anim_sec: 0.0,
+        respawn_hold_sec: 0.0,
+        ..HostPlayDownConfig::default()
+    };
+    let mut rt_zero = HostPlayDownRuntime::new(zero_cfg);
+    let mut hp_z = 50.0;
+    assert!(rt_zero.force_down(&mut hp_z).entered_ffyl);
+    let ev_z = rt_zero.step(4.0);
+    assert!(ev_z.bled_out);
+    assert!(ev_z.respawn_handoff.is_some());
+    assert_eq!(rt_zero.phase(), DownPhase::Alive);
+    assert_eq!(rt_zero.respawn_count(), 1);
+}

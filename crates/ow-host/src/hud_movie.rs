@@ -434,11 +434,20 @@ pub struct Bl2HudState {
     pub down_phase: DownPhase,
     /// Bleed-out remaining fraction in `0.0..=1.0` while injured.
     pub bleedout_remaining: f32,
+    /// Optional FFYL remaining fraction in `0.0..=1.0` while downed; when `Some`, overrides
+    /// `bleedout_remaining` when syncing `p1.dying1.bleedout` (**UNVERIFIED**).
+    pub ffyl_remaining_ratio: Option<f32>,
     pub injured_title: Option<String>,
     pub injured_tip: Option<String>,
     /// Monotonic counter of second winds; each increase plays `p1.secondwind` from `"go"`.
     pub second_wind_count: u32,
+    /// True while the Second Wind flash/banner is active; a `false -> true` edge plays `p1.secondwind`
+    /// when present (**UNVERIFIED**).
+    pub second_wind_active: bool,
     pub second_wind_text: Option<String>,
+    /// Optional top-center status toast text (e.g. mission accepted / completed / Second Wind;
+    /// rendered by host overlay without touching missing Flash clips, **UNVERIFIED**).
+    pub status_toast: Option<String>,
 
     // Mission tracker & interaction prompt
     pub mission_tracker: Option<MissionTrackerState>,
@@ -480,10 +489,13 @@ impl Default for Bl2HudState {
             skill_cooldown_remaining: 0.0,
             down_phase: DownPhase::default(),
             bleedout_remaining: 1.0,
+            ffyl_remaining_ratio: None,
             injured_title: None,
             injured_tip: None,
             second_wind_count: 0,
+            second_wind_active: false,
             second_wind_text: None,
+            status_toast: None,
             mission_tracker: None,
             use_prompt: None,
             hit_count: 0,
@@ -533,6 +545,9 @@ impl Bl2HudState {
             }
             st.down_phase = h.down_phase;
             st.bleedout_remaining = (h.bleedout_remaining / 12.0).clamp(0.0, 1.0);
+            if h.down_phase == DownPhase::Downed && h.bleedout_remaining.is_finite() {
+                st.ffyl_remaining_ratio = Some(st.bleedout_remaining);
+            }
             if let Some(ref prompt) = h.target_prompt {
                 if !prompt.trim().is_empty() {
                     st.use_prompt = Some(UsePromptState::new("use", prompt.clone()));
@@ -646,6 +661,9 @@ impl Bl2HudState {
             st.down_phase = h.down_phase;
             if h.bleedout_remaining.is_finite() {
                 st.bleedout_remaining = (h.bleedout_remaining / 12.0).clamp(0.0, 1.0);
+                if h.down_phase == DownPhase::Downed {
+                    st.ffyl_remaining_ratio = Some(st.bleedout_remaining);
+                }
             }
             if let Some(ref prompt) = h.target_prompt
                 && !prompt.trim().is_empty()
@@ -752,6 +770,7 @@ struct AppliedHudCache {
     skill_cooldown_frame: Option<u32>,
     down: Option<AppliedDown>,
     second_wind_count: u32,
+    second_wind_active: bool,
     mission_tracker: Option<Option<MissionTrackerState>>,
     use_prompt: Option<Option<UsePromptState>>,
     hit_count: Option<u32>,
@@ -1084,10 +1103,11 @@ impl Bl2HudDriver {
 
         // 9. Fight For Your Life (`p1.dying1`) & Second Wind (`p1.secondwind`).
         let is_injured = matches!(state.down_phase, DownPhase::Downed | DownPhase::BleedingOut);
+        let bleed_ratio = state.ffyl_remaining_ratio.unwrap_or(state.bleedout_remaining);
         let desired_down = AppliedDown {
             injured: is_injured,
             bleed_frame: if is_injured {
-                bar_frame_down(state.bleedout_remaining)
+                bar_frame_down(bleed_ratio)
             } else {
                 1
             },
@@ -1095,31 +1115,38 @@ impl Bl2HudDriver {
             tip: state.injured_tip.clone(),
         };
         if self.last.down.as_ref() != Some(&desired_down) {
-            if !desired_down.injured {
-                self.goto_and_stop_label(player, Some("p1.dying1"), "off")?;
-            } else {
-                let was_injured = self.last.down.as_ref().is_some_and(|d| d.injured);
-                if !was_injured {
-                    self.goto_and_stop_label(player, Some("p1.dying1"), "fight")?;
-                }
-                self.goto_and_stop_frame(player, Some("p1.dying1.bleedout"), desired_down.bleed_frame)?;
-                if let Some(ref title) = desired_down.title {
-                    self.set_text_field(player, "p1.dying1.fight", title)?;
-                }
-                if let Some(ref tip) = desired_down.tip {
-                    self.set_text_field(player, "p1.dying1.suicide", tip)?;
+            if self.p1_keys.contains("dying1") {
+                if !desired_down.injured {
+                    self.goto_and_stop_label(player, Some("p1.dying1"), "off")?;
+                } else {
+                    let was_injured = self.last.down.as_ref().is_some_and(|d| d.injured);
+                    if !was_injured {
+                        self.goto_and_stop_label(player, Some("p1.dying1"), "fight")?;
+                    }
+                    self.goto_and_stop_frame(player, Some("p1.dying1.bleedout"), desired_down.bleed_frame)?;
+                    if let Some(ref title) = desired_down.title {
+                        self.set_text_field(player, "p1.dying1.fight", title)?;
+                    }
+                    if let Some(ref tip) = desired_down.tip {
+                        self.set_text_field(player, "p1.dying1.suicide", tip)?;
+                    }
                 }
             }
             self.last.down = Some(desired_down);
         }
-        if state.second_wind_count > self.last.second_wind_count {
-            if let Some(ref text) = state.second_wind_text {
-                self.set_text_field(player, "p1.secondwind.inner.text1", text)?;
-                self.set_text_field(player, "p1.secondwind.inner.text2", text)?;
+        let trigger_second_wind = state.second_wind_count > self.last.second_wind_count
+            || (state.second_wind_active && !self.last.second_wind_active);
+        if trigger_second_wind {
+            if self.p1_keys.contains("secondwind") {
+                if let Some(ref text) = state.second_wind_text {
+                    self.set_text_field(player, "p1.secondwind.inner.text1", text)?;
+                    self.set_text_field(player, "p1.secondwind.inner.text2", text)?;
+                }
+                self.goto_and_play_label(player, Some("p1.secondwind"), "go")?;
             }
-            self.goto_and_play_label(player, Some("p1.secondwind"), "go")?;
-            self.last.second_wind_count = state.second_wind_count;
+            self.last.second_wind_count = self.last.second_wind_count.max(state.second_wind_count);
         }
+        self.last.second_wind_active = state.second_wind_active;
 
         // 10. Mission tracker (`p1.MissionNotifications.Module1..6`).
         if self.last.mission_tracker.as_ref() != Some(&state.mission_tracker) {
@@ -1453,5 +1480,226 @@ impl Bl2HudDriver {
             AsValue::String(s) => Some(s),
             _ => None,
         })
+    }
+}
+
+#[cfg(test)]
+mod sl2_down_hud_tests {
+    use ow_ui::movie::{AsValue, MovieDescriptor, MoviePlayer};
+    use ruffle_core::swf::{self, Compression, FileAttributes, Fixed8, Header, Rectangle, Tag, Twips};
+
+    use super::*;
+
+    /// Builds a minimal synthetic 1-frame SWF with `p1` present and optional `dying1` / `secondwind`
+    /// children, so missing-clip safety and FFYL / Second Wind syncing can be verified without game bytes.
+    fn build_minimal_p1_swf(include_down_clips: bool) -> Vec<u8> {
+        const OP_END: u8 = 0x00;
+        const OP_POP: u8 = 0x17;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_RETURN: u8 = 0x3E;
+        const OP_INIT_OBJECT: u8 = 0x43;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_CALL_METHOD: u8 = 0x52;
+        const OP_PUSH: u8 = 0x96;
+        const OP_DEFINE_FUNCTION: u8 = 0x9B;
+
+        struct MiniAsm(Vec<u8>);
+        impl MiniAsm {
+            fn new() -> Self {
+                Self(Vec::new())
+            }
+            fn op(&mut self, c: u8) {
+                self.0.push(c);
+            }
+            fn push_str(&mut self, s: &str) {
+                let mut p = Vec::with_capacity(s.len() + 2);
+                p.push(0);
+                p.extend_from_slice(s.as_bytes());
+                p.push(0);
+                self.0.push(OP_PUSH);
+                self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                self.0.extend_from_slice(&p);
+            }
+            fn push_i32(&mut self, v: i32) {
+                let mut p = [0u8; 5];
+                p[0] = 7;
+                p[1..5].copy_from_slice(&v.to_le_bytes());
+                self.0.push(OP_PUSH);
+                self.0.extend_from_slice(&5u16.to_le_bytes());
+                self.0.extend_from_slice(&p);
+            }
+            fn define_fn(&mut self, params: &[&str], body: &[u8]) {
+                let mut p = Vec::new();
+                p.push(0);
+                p.extend_from_slice(&(params.len() as u16).to_le_bytes());
+                for name in params {
+                    p.extend_from_slice(name.as_bytes());
+                    p.push(0);
+                }
+                p.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                self.0.push(OP_DEFINE_FUNCTION);
+                self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                self.0.extend_from_slice(&p);
+                self.0.extend_from_slice(body);
+            }
+            fn init_child_obj(&mut self, parent_path: &[&str], name: &str) {
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in parent_path {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str(name);
+                self.push_i32(0);
+                self.op(OP_INIT_OBJECT);
+                self.op(OP_SET_MEMBER);
+            }
+            fn attach_recorder(&mut self, path: &[&str], method_name: &str, field_name: &str) {
+                let mut body = MiniAsm::new();
+                body.push_str("this");
+                body.op(OP_GET_VAR);
+                body.push_str(field_name);
+                body.push_str("arg");
+                body.op(OP_GET_VAR);
+                body.op(OP_SET_MEMBER);
+                body.op(OP_RETURN);
+
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in path {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str(method_name);
+                self.define_fn(&["arg"], &body.0);
+                self.op(OP_SET_MEMBER);
+            }
+        }
+
+        let mut a = MiniAsm::new();
+        a.push_i32(1);
+        a.push_str("p1");
+        a.push_i32(2);
+        a.push_str("_root");
+        a.op(OP_GET_VAR);
+        a.push_str("createEmptyMovieClip");
+        a.op(OP_CALL_METHOD);
+        a.op(OP_POP);
+
+        if include_down_clips {
+            for clip in ["dying1", "secondwind"] {
+                a.init_child_obj(&["p1"], clip);
+                a.attach_recorder(&["p1", clip], "gotoAndStop", "frame");
+                a.attach_recorder(&["p1", clip], "gotoAndPlay", "playFrame");
+            }
+            a.init_child_obj(&["p1", "dying1"], "bleedout");
+            a.attach_recorder(&["p1", "dying1", "bleedout"], "gotoAndStop", "frame");
+            a.init_child_obj(&["p1", "secondwind"], "inner");
+            a.init_child_obj(&["p1", "secondwind", "inner"], "text1");
+            a.init_child_obj(&["p1", "secondwind", "inner"], "text2");
+        }
+        a.op(OP_END);
+
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(1280.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(720.0),
+            },
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 1,
+        };
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::DoAction(&a.0),
+            Tag::ShowFrame,
+        ];
+        let mut out = Vec::new();
+        swf::write_swf(&header, &tags, &mut out).expect("minimal synthetic SWF must serialize");
+        out
+    }
+
+    #[test]
+    fn bl2_hud_state_defaults_and_ffyl_second_wind_sync_handle_present_and_missing_clips() {
+        let def = Bl2HudState::default();
+        assert_eq!(def.down_phase, DownPhase::Alive);
+        assert_eq!(def.ffyl_remaining_ratio, None);
+        assert!(!def.second_wind_active);
+        assert_eq!(def.status_toast, None);
+
+        // 1. Movie with `dying1` and `secondwind`: `ffyl_remaining_ratio` overrides `bleedout_remaining`,
+        //    and `second_wind_active` rising edge triggers `"go"` once then diff-skips.
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "SynthPkg.DownClipsPresent",
+                build_minimal_p1_swf(true),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut st = Bl2HudState::default();
+        assert!(driver.tick(&mut player, &st, 1.0 / 30.0).unwrap());
+
+        st.down_phase = DownPhase::Downed;
+        st.bleedout_remaining = 1.0;
+        st.ffyl_remaining_ratio = Some(0.5);
+        st.status_toast = Some("SYNTH MISSION ACCEPTED".to_string());
+        driver.sync_state(&mut player, &st).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.dying1.frame").unwrap(),
+            AsValue::String("fight".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.dying1.bleedout.frame").unwrap(),
+            AsValue::Number(f64::from(bar_frame_down(0.5)))
+        );
+
+        // NaN ffyl_remaining_ratio clamps cleanly without panicking.
+        st.ffyl_remaining_ratio = Some(f32::NAN);
+        driver.sync_state(&mut player, &st).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.dying1.bleedout.frame").unwrap(),
+            AsValue::Number(100.0)
+        );
+
+        // Second Wind rising edge fires once and diff-skips when held true.
+        st.down_phase = DownPhase::Alive;
+        st.ffyl_remaining_ratio = None;
+        st.second_wind_active = true;
+        st.second_wind_text = Some("SECOND WIND!".to_string());
+        driver.sync_state(&mut player, &st).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.dying1.frame").unwrap(),
+            AsValue::String("off".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.secondwind.playFrame").unwrap(),
+            AsValue::String("go".to_string())
+        );
+        let calls_after_sw = driver.avm_calls_total();
+        driver.sync_state(&mut player, &st).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_after_sw);
+
+        // 2. Movie missing `dying1` and `secondwind` syncs cleanly without error or crash.
+        let missing_handle = player
+            .load(&MovieDescriptor::new(
+                "SynthPkg.DownClipsMissing",
+                build_minimal_p1_swf(false),
+            ))
+            .unwrap();
+        let mut missing_driver = Bl2HudDriver::new(missing_handle);
+        missing_driver.set_apply_3d_turn(false);
+        let mut s2 = Bl2HudState::default();
+        s2.down_phase = DownPhase::Downed;
+        s2.ffyl_remaining_ratio = Some(0.4);
+        s2.second_wind_active = true;
+        s2.status_toast = Some("MISSION COMPLETE".to_string());
+        assert!(missing_driver.tick(&mut player, &s2, 1.0 / 30.0).unwrap());
     }
 }

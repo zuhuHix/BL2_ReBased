@@ -586,7 +586,412 @@ const _: fn() = || {
     is_send::<HostDownState>();
     is_send::<DownEvent>();
     is_send::<DownStepReport>();
+    is_send::<HostPlayDownConfig>();
+    is_send::<HostPlayDownEvent>();
+    is_send::<HostPlayDownRuntime>();
 };
+
+// ---------------------------------------------------------------------------------------------------------------
+// Standalone VM-optional interactive FFYL / Second Wind / New-U Respawn runtime (lane SL2-PLAY-FFYL-RESPAWN-HUD)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Default host stand-in FFYL bleed-out duration on a fresh down, seconds (**UNVERIFIED**).
+pub const HOST_PLAY_BASE_FFYL_DURATION_SEC: f32 = 12.0;
+/// Default host stand-in minimum FFYL bleed-out duration after repeated consecutive downs, seconds (**UNVERIFIED**).
+pub const HOST_PLAY_MIN_FFYL_DURATION_SEC: f32 = 4.0;
+/// Default host stand-in FFYL duration reduction per consecutive down inside the decay window, seconds (**UNVERIFIED**).
+pub const HOST_PLAY_FFYL_DECAY_PER_DOWN_SEC: f32 = 2.5;
+/// Default host stand-in upright duration required to reset diminishing FFYL decay, seconds (**UNVERIFIED**).
+pub const HOST_PLAY_FFYL_DECAY_RESET_SEC: f32 = 45.0;
+/// Default host stand-in bleed-out death animation wait before entering New-U reconstruction, seconds (**UNVERIFIED**).
+pub const HOST_PLAY_BLEED_OUT_ANIM_SEC: f32 = 1.2;
+/// Default host stand-in Second Wind HUD flash banner duration, seconds (**UNVERIFIED**).
+pub const HOST_PLAY_SECOND_WIND_FLASH_SEC: f32 = 2.5;
+
+/// Configuration for [`HostPlayDownRuntime`] (AI-assisted (Antigravity / Gemini 4 Neon); host stand-in timings are
+/// **UNVERIFIED** in the running game except where noted on the underlying constants).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostPlayDownConfig {
+    /// Base FFYL duration in seconds (default `12.0`, **UNVERIFIED** host stand-in; diminishes on consecutive downs
+    /// within [`Self::ffyl_decay_reset_sec`], clamped to [`Self::min_ffyl_duration_sec`]).
+    pub base_ffyl_duration_sec: f32,
+    /// Minimum FFYL duration in seconds after repeated consecutive downs (default `4.0`, **UNVERIFIED**).
+    pub min_ffyl_duration_sec: f32,
+    /// Duration reduction per consecutive recent down in seconds (default `2.5`, **UNVERIFIED**).
+    pub ffyl_decay_per_down_sec: f32,
+    /// Upright survival time in seconds before consecutive-down FFYL decay resets (default `45.0`, **UNVERIFIED**).
+    pub ffyl_decay_reset_sec: f32,
+    /// Bleed-out animation duration before transitioning to `Respawning`, seconds (default `1.2`, **UNVERIFIED**).
+    pub bleed_out_anim_sec: f32,
+    /// New-U reconstruction hold duration before completing respawn, seconds (default `RESPAWN_HOLD_DURATION as f32`).
+    pub respawn_hold_sec: f32,
+    /// Second Wind banner / flash duration in seconds (default `2.5`, **UNVERIFIED**).
+    pub second_wind_flash_sec: f32,
+    /// Target New-U station coordinates in uu (finite default `[0.0, 0.0, 0.0]`; overridable per map).
+    pub respawn_station_location: [f64; 3],
+    /// Target New-U station facing rotation in UE3 rotator units.
+    pub respawn_station_rotation: Rotator,
+    /// Underlying [`DownConfig`] reused for [`DownConstraints::for_phase`] and restore fractions.
+    pub down_config: DownConfig,
+}
+
+impl Default for HostPlayDownConfig {
+    fn default() -> Self {
+        Self {
+            base_ffyl_duration_sec: HOST_PLAY_BASE_FFYL_DURATION_SEC,
+            min_ffyl_duration_sec: HOST_PLAY_MIN_FFYL_DURATION_SEC,
+            ffyl_decay_per_down_sec: HOST_PLAY_FFYL_DECAY_PER_DOWN_SEC,
+            ffyl_decay_reset_sec: HOST_PLAY_FFYL_DECAY_RESET_SEC,
+            bleed_out_anim_sec: HOST_PLAY_BLEED_OUT_ANIM_SEC,
+            respawn_hold_sec: RESPAWN_HOLD_DURATION as f32,
+            second_wind_flash_sec: HOST_PLAY_SECOND_WIND_FLASH_SEC,
+            respawn_station_location: [0.0, 0.0, 0.0],
+            respawn_station_rotation: Rotator::default(),
+            down_config: DownConfig::default(),
+        }
+    }
+}
+
+/// Discrete event flags emitted by [`HostPlayDownRuntime`] damage, kill, force-down, and tick calls.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HostPlayDownEvent {
+    /// True on the call that transitioned `Alive -> Downed`.
+    pub entered_ffyl: bool,
+    /// `Some((health_fraction, shield_fraction))` = `Some((SECOND_WIND_HEALTH_FRACTION, SECOND_WIND_SHIELD_FRACTION))`
+    /// when a kill during FFYL triggered Second Wind.
+    pub second_wind: Option<(f32, f32)>,
+    /// True on the tick that expired FFYL and transitioned `Downed -> BleedingOut`.
+    pub bled_out: bool,
+    /// Populated when New-U reconstruction completes (`Respawning -> Alive`).
+    ///
+    /// Note: unlike the VM-backed [`DownController`], [`HostPlayDownRuntime`] has no live `World`
+    /// heap or absolute pool values; therefore `handoff.restored_health` / `handoff.restored_shield`
+    /// carry normalized fractions (`0.0..=1.0` over `max_* = Some(1.0)`) and `teleport_dest` /
+    /// `exit_point` are detached stand-in [`ObjRef`]s. Callers applying host health/shield pools
+    /// should multiply by their max pools using [`Self::respawn_restore_fractions`].
+    pub respawn_handoff: Option<RespawnHandoff>,
+    /// `Some((health_fraction, shield_fraction))` = `Some((respawn_health_fraction, respawn_shield_fraction))`
+    /// when New-U reconstruction completes (`Respawning -> Alive`), matching [`Self::second_wind`].
+    pub respawn_restore_fractions: Option<(f32, f32)>,
+}
+
+fn sanitize_positive_f32(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { fallback }
+}
+
+fn sanitize_non_negative_f32(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() && v >= 0.0 { v } else { fallback }
+}
+
+fn is_valid_station_location(location: [f64; 3]) -> bool {
+    location.iter().all(|&c| c.is_finite() && (c as f32).is_finite())
+}
+
+/// Deterministic placeholder [`ObjRef`] used by [`HostPlayDownRuntime`] when emitting a VM-free [`RespawnHandoff`].
+fn standalone_station_obj_ref() -> ObjRef {
+    static REF: std::sync::OnceLock<ObjRef> = std::sync::OnceLock::new();
+    *REF.get_or_init(|| {
+        let mut space = ObjectSpace::new();
+        let cls = space
+            .classes
+            .define("HostStandalone.NewUStation", None, Vec::new())
+            .expect("standalone station class defines cleanly");
+        let name = space.names.intern("NewUStation");
+        space
+            .heap
+            .alloc_stand_in(&space.classes, cls, name, Origin::Default { class: cls })
+            .expect("standalone station stand-in allocation succeeds")
+    })
+}
+
+/// Self-contained, VM-optional interactive Fight-For-Your-Life (FFYL), Second Wind, and New-U Respawn runtime
+/// alongside [`DownController`] (AI-assisted (Antigravity / Gemini 4 Neon); host stand-in timings are **UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostPlayDownRuntime {
+    phase: DownPhase,
+    ffyl_remaining_sec: f32,
+    ffyl_total_sec: f32,
+    recent_downs: u32,
+    time_since_last_down_sec: f32,
+    phase_elapsed_sec: f32,
+    second_wind_flash_sec: f32,
+    respawn_count: u64,
+    config: HostPlayDownConfig,
+}
+
+impl Default for HostPlayDownRuntime {
+    fn default() -> Self {
+        Self::new(HostPlayDownConfig::default())
+    }
+}
+
+impl HostPlayDownRuntime {
+    /// Creates a new interactive play down-state runtime, sanitizing any non-finite or out-of-range floats safely.
+    pub fn new(mut config: HostPlayDownConfig) -> Self {
+        let defaults = HostPlayDownConfig::default();
+        config.min_ffyl_duration_sec =
+            sanitize_positive_f32(config.min_ffyl_duration_sec, defaults.min_ffyl_duration_sec);
+        config.base_ffyl_duration_sec = sanitize_positive_f32(
+            config.base_ffyl_duration_sec,
+            defaults.base_ffyl_duration_sec,
+        )
+        .max(config.min_ffyl_duration_sec);
+        config.ffyl_decay_per_down_sec = sanitize_non_negative_f32(
+            config.ffyl_decay_per_down_sec,
+            defaults.ffyl_decay_per_down_sec,
+        );
+        config.ffyl_decay_reset_sec =
+            sanitize_non_negative_f32(config.ffyl_decay_reset_sec, defaults.ffyl_decay_reset_sec);
+        config.bleed_out_anim_sec =
+            sanitize_non_negative_f32(config.bleed_out_anim_sec, defaults.bleed_out_anim_sec);
+        config.respawn_hold_sec =
+            sanitize_non_negative_f32(config.respawn_hold_sec, defaults.respawn_hold_sec);
+        config.second_wind_flash_sec = sanitize_non_negative_f32(
+            config.second_wind_flash_sec,
+            defaults.second_wind_flash_sec,
+        );
+        if !is_valid_station_location(config.respawn_station_location) {
+            config.respawn_station_location = defaults.respawn_station_location;
+        }
+        if config.down_config.validate().is_err() {
+            config.down_config = DownConfig::default();
+        }
+        Self {
+            phase: DownPhase::Alive,
+            ffyl_remaining_sec: 0.0,
+            ffyl_total_sec: 0.0,
+            recent_downs: 0,
+            time_since_last_down_sec: 0.0,
+            phase_elapsed_sec: 0.0,
+            second_wind_flash_sec: 0.0,
+            respawn_count: 0,
+            config,
+        }
+    }
+
+    /// Updates the New-U respawn station transform; ignores coordinates that are non-finite or overflow `f32`.
+    pub fn set_respawn_station(&mut self, location: [f64; 3], rotation: Rotator) {
+        if !is_valid_station_location(location) {
+            return;
+        }
+        self.config.respawn_station_location = location;
+        self.config.respawn_station_rotation = rotation;
+    }
+
+    /// Current down/respawn lifecycle phase.
+    pub fn phase(&self) -> DownPhase {
+        self.phase
+    }
+
+    /// Movement, camera, and input constraints for the current phase (delegates to [`DownConstraints::for_phase`],
+    /// setting `pawn_hidden = true` during [`DownPhase::Respawning`] to match [`HostDownState::constraints`]).
+    pub fn constraints(&self) -> DownConstraints {
+        DownConstraints::for_phase(
+            self.phase,
+            &self.config.down_config,
+            self.phase == DownPhase::Respawning,
+        )
+    }
+
+    /// Remaining FFYL bleed-out fraction in `0.0..=1.0` while `DownPhase::Downed`, or `None` in all other phases.
+    pub fn ffyl_remaining_ratio(&self) -> Option<f32> {
+        if self.phase != DownPhase::Downed {
+            return None;
+        }
+        if self.ffyl_total_sec.is_finite()
+            && self.ffyl_total_sec > 0.0
+            && self.ffyl_remaining_sec.is_finite()
+        {
+            Some((self.ffyl_remaining_sec / self.ffyl_total_sec).clamp(0.0, 1.0))
+        } else {
+            Some(0.0)
+        }
+    }
+
+    /// Remaining Second Wind HUD flash timer in seconds (`0.0` when inactive).
+    pub fn second_wind_flash_sec(&self) -> f32 {
+        self.second_wind_flash_sec
+    }
+
+    /// Total completed New-U respawns in this session.
+    pub fn respawn_count(&self) -> u64 {
+        self.respawn_count
+    }
+
+    /// Applies incoming damage against `shield` first and spills any remainder into `health`.
+    ///
+    /// Ignores non-finite or `<= 0.0` damage amounts and ignores hits outside [`DownPhase::Alive`].
+    /// When `health` reaches `<= 0.0`, clamps `health` to `0.0` and enters Fight For Your Life.
+    pub fn apply_incoming_damage(
+        &mut self,
+        amount: f32,
+        shield: &mut f32,
+        health: &mut f32,
+        max_health: f32,
+    ) -> HostPlayDownEvent {
+        if !amount.is_finite() || amount <= 0.0 || self.phase != DownPhase::Alive {
+            return HostPlayDownEvent::default();
+        }
+        let cur_shield = if shield.is_finite() && *shield > 0.0 {
+            *shield
+        } else {
+            0.0
+        };
+        let absorbed = amount.min(cur_shield);
+        *shield = (cur_shield - absorbed).max(0.0);
+        let spill = (amount - absorbed).max(0.0);
+
+        let cur_health = if health.is_finite() { *health } else { 0.0 };
+        let mut next_health = cur_health - spill;
+        if max_health.is_finite() && max_health > 0.0 {
+            next_health = next_health.min(max_health);
+        }
+        if next_health <= 0.0 {
+            *health = 0.0;
+            self.enter_ffyl()
+        } else {
+            *health = next_health;
+            HostPlayDownEvent::default()
+        }
+    }
+
+    /// Triggers an immediate Second Wind recovery if currently in [`DownPhase::Downed`]; no-op otherwise.
+    pub fn notify_enemy_killed(&mut self) -> HostPlayDownEvent {
+        if self.phase != DownPhase::Downed {
+            return HostPlayDownEvent::default();
+        }
+        self.phase = DownPhase::Alive;
+        self.ffyl_remaining_sec = 0.0;
+        self.ffyl_total_sec = 0.0;
+        self.phase_elapsed_sec = 0.0;
+        self.second_wind_flash_sec = self.config.second_wind_flash_sec;
+        HostPlayDownEvent {
+            second_wind: Some((SECOND_WIND_HEALTH_FRACTION, SECOND_WIND_SHIELD_FRACTION)),
+            ..HostPlayDownEvent::default()
+        }
+    }
+
+    /// Advances FFYL bleed-out, Second Wind flash decay, consecutive-down decay reset, and New-U respawn timers.
+    ///
+    /// Carries unused `dt` across phase boundaries (`Downed -> BleedingOut -> Respawning -> Alive`) in a
+    /// bounded loop so large ticks, frame hitches, and zero-duration phases advance cleanly without losing time.
+    pub fn step(&mut self, dt: f32) -> HostPlayDownEvent {
+        if !dt.is_finite() || dt <= 0.0 {
+            return HostPlayDownEvent::default();
+        }
+
+        self.second_wind_flash_sec = (self.second_wind_flash_sec - dt).max(0.0);
+
+        let mut event = HostPlayDownEvent::default();
+        let mut remaining_dt = dt;
+        // At most 4 transitions are possible in one step: Downed -> BleedingOut -> Respawning -> Alive.
+        for _ in 0..4 {
+            match self.phase {
+                DownPhase::Alive => {
+                    if self.recent_downs > 0 && remaining_dt > 0.0 {
+                        self.time_since_last_down_sec = (self.time_since_last_down_sec + remaining_dt)
+                            .min(self.config.ffyl_decay_reset_sec);
+                        if self.time_since_last_down_sec >= self.config.ffyl_decay_reset_sec {
+                            self.recent_downs = 0;
+                            self.time_since_last_down_sec = 0.0;
+                        }
+                    }
+                    break;
+                }
+                DownPhase::Downed => {
+                    if remaining_dt >= self.ffyl_remaining_sec {
+                        remaining_dt = (remaining_dt - self.ffyl_remaining_sec).max(0.0);
+                        self.ffyl_remaining_sec = 0.0;
+                        self.phase = DownPhase::BleedingOut;
+                        self.phase_elapsed_sec = 0.0;
+                        event.bled_out = true;
+                    } else {
+                        self.ffyl_remaining_sec = (self.ffyl_remaining_sec - remaining_dt).max(0.0);
+                        break;
+                    }
+                }
+                DownPhase::BleedingOut => {
+                    let needed = (self.config.bleed_out_anim_sec - self.phase_elapsed_sec).max(0.0);
+                    if remaining_dt >= needed {
+                        remaining_dt = (remaining_dt - needed).max(0.0);
+                        self.phase = DownPhase::Respawning;
+                        self.phase_elapsed_sec = 0.0;
+                    } else {
+                        self.phase_elapsed_sec += remaining_dt;
+                        break;
+                    }
+                }
+                DownPhase::Respawning => {
+                    let needed = (self.config.respawn_hold_sec - self.phase_elapsed_sec).max(0.0);
+                    if remaining_dt >= needed {
+                        remaining_dt = (remaining_dt - needed).max(0.0);
+                        self.phase = DownPhase::Alive;
+                        self.phase_elapsed_sec = 0.0;
+                        self.ffyl_remaining_sec = 0.0;
+                        self.ffyl_total_sec = 0.0;
+                        self.recent_downs = 0;
+                        self.time_since_last_down_sec = 0.0;
+                        self.respawn_count = self.respawn_count.saturating_add(1);
+                        event.respawn_handoff = Some(self.build_respawn_handoff());
+                        event.respawn_restore_fractions = Some((
+                            self.config.down_config.respawn_health_fraction,
+                            self.config.down_config.respawn_shield_fraction,
+                        ));
+                    } else {
+                        self.phase_elapsed_sec += remaining_dt;
+                        break;
+                    }
+                }
+            }
+        }
+        event
+    }
+
+    /// Deterministically forces the player into FFYL (`Alive -> Downed`) for testing and `--play-script`.
+    pub fn force_down(&mut self, health: &mut f32) -> HostPlayDownEvent {
+        if self.phase != DownPhase::Alive {
+            return HostPlayDownEvent::default();
+        }
+        *health = 0.0;
+        self.enter_ffyl()
+    }
+
+    fn enter_ffyl(&mut self) -> HostPlayDownEvent {
+        let decay = f64::from(self.recent_downs) * f64::from(self.config.ffyl_decay_per_down_sec);
+        let duration = (f64::from(self.config.base_ffyl_duration_sec) - decay)
+            .max(f64::from(self.config.min_ffyl_duration_sec)) as f32;
+        self.phase = DownPhase::Downed;
+        self.ffyl_total_sec = duration;
+        self.ffyl_remaining_sec = duration;
+        self.recent_downs = self.recent_downs.saturating_add(1);
+        self.time_since_last_down_sec = 0.0;
+        self.phase_elapsed_sec = 0.0;
+        self.second_wind_flash_sec = 0.0;
+        HostPlayDownEvent {
+            entered_ffyl: true,
+            ..HostPlayDownEvent::default()
+        }
+    }
+
+    fn build_respawn_handoff(&self) -> RespawnHandoff {
+        let loc = self.config.respawn_station_location;
+        let station_ref = standalone_station_obj_ref();
+        RespawnHandoff {
+            source: StationSelectionSource::ActiveStation,
+            station_actor: None,
+            teleport_dest: station_ref,
+            exit_point: station_ref,
+            exit_point_index: 0,
+            location: [loc[0] as f32, loc[1] as f32, loc[2] as f32],
+            rotation: self.config.respawn_station_rotation,
+            restored_health: Some(self.config.down_config.respawn_health_fraction),
+            max_health: Some(1.0),
+            restored_shield: Some(self.config.down_config.respawn_shield_fraction),
+            max_shield: Some(1.0),
+            respawn_fee: None,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Strict write-free, load-free preflight & reflected property helpers (ParityMode::Off only)
