@@ -2077,6 +2077,8 @@ pub struct PlayWorld {
     host_down: HostPlayDownRuntime,
     /// True while `host_down` damage / FFYL / Second Wind owns `host_health` over an unchanged VM health pool.
     host_down_health_override: bool,
+    /// True while `host_down` (not VM `GameplayWorld`) owns `down_constraints` (`phase != DownPhase::Alive`).
+    host_down_owns_constraints: bool,
     /// Transient top-center status toast `(text, remaining_seconds)` (lane SL3; **UNVERIFIED** host stand-in).
     status_toast: Option<(String, f32)>,
 }
@@ -2197,6 +2199,7 @@ impl PlayWorld {
             sanctuary_range: SanctuaryRangeCombatState::empty(),
             host_down: HostPlayDownRuntime::default(),
             host_down_health_override: false,
+            host_down_owns_constraints: false,
             status_toast: None,
         }
     }
@@ -2781,6 +2784,20 @@ impl PlayWorld {
         self.set_status_toast("SECOND WIND!");
     }
 
+    /// True when the VM (`GameplayWorld`) owns an active non-Alive down state while `host_down` is `Alive`.
+    fn is_player_downed_by_vm(&self) -> bool {
+        self.gameplay.is_some()
+            && !self.host_down_owns_constraints
+            && self.down_constraints.phase != DownPhase::Alive
+    }
+
+    fn maybe_trigger_host_second_wind(&mut self) {
+        let sw = self.host_down.notify_enemy_killed();
+        if let Some((hf, sf)) = sw.second_wind {
+            self.apply_host_second_wind(hf, sf);
+        }
+    }
+
     fn handle_range_kill_event(&mut self, ev: RangeKillEvent) {
         self.mark_snapshot_dead_if_needed(&ev.path);
         self.maybe_trigger_sweet_release_heal(&ev.path);
@@ -2789,10 +2806,7 @@ impl PlayWorld {
         {
             self.set_status_toast("Objective Complete - Return to Marcus");
         }
-        let sw = self.host_down.notify_enemy_killed();
-        if let Some((hf, sf)) = sw.second_wind {
-            self.apply_host_second_wind(hf, sf);
-        }
+        self.maybe_trigger_host_second_wind();
         if ev.spawn_loot_drop {
             self.spawn_range_weapon_drop(ev.location);
         }
@@ -2895,7 +2909,7 @@ impl PlayWorld {
             };
             self.apply_sanctuary_mission_completion(reward_xp, reward_credits, drop_pos, toast);
         }
-        if actions.force_down {
+        if actions.force_down && !self.is_player_downed_by_vm() {
             let ev = self.host_down.force_down(&mut self.host_health);
             if ev.entered_ffyl {
                 self.host_down_health_override = true;
@@ -2934,14 +2948,18 @@ impl PlayWorld {
     }
 
     fn sync_host_down_constraints(&mut self) {
-        if self.gameplay.is_none() || self.host_down.phase() != DownPhase::Alive {
-            let phase = self.host_down.phase();
-            let was_non_alive = self.down_constraints_active && self.down_constraints.phase != DownPhase::Alive;
-            if phase != DownPhase::Alive || was_non_alive {
-                self.down_constraints = self.host_down.constraints();
-                self.down_constraints_active = phase != DownPhase::Alive;
-                self.mover.params = self.down_constraints.apply_to_movement_params(self.standing_params);
-            }
+        let phase = self.host_down.phase();
+        if phase != DownPhase::Alive {
+            self.down_constraints = self.host_down.constraints();
+            self.down_constraints_active = true;
+            self.host_down_owns_constraints = true;
+            self.mover.params = self.down_constraints.apply_to_movement_params(self.standing_params);
+        } else if self.host_down_owns_constraints {
+            // Host down just recovered to Alive: restore standing constraints (VM may re-apply next tick).
+            self.down_constraints = self.host_down.constraints();
+            self.host_down_owns_constraints = false;
+            self.down_constraints_active = self.gameplay.is_some();
+            self.mover.params = self.down_constraints.apply_to_movement_params(self.standing_params);
         }
     }
 
@@ -3904,6 +3922,7 @@ impl PlayWorld {
                 self.status_tracker.clear_target(target);
                 self.mark_snapshot_dead_if_needed(&name);
                 self.maybe_trigger_sweet_release_heal(&name);
+                self.maybe_trigger_host_second_wind();
             } else if let Some(spec) = scaled_status {
                 self.status_tracker
                     .roll_and_apply(target, spec, 1.0, 1.0, source_weapon_id, &mut self.loadout_rng);
@@ -4013,6 +4032,7 @@ impl PlayWorld {
                 self.status_tracker.clear_target(hit.target);
                 self.mark_snapshot_dead_if_needed(&name);
                 self.maybe_trigger_sweet_release_heal(&name);
+                self.maybe_trigger_host_second_wind();
             } else if let Some(spec) = scaled_status {
                 self.status_tracker.roll_and_apply(
                     hit.target,
@@ -4110,6 +4130,7 @@ impl PlayWorld {
                 self.status_tracker.clear_target(tick.target);
                 self.mark_snapshot_dead_if_needed(&name);
                 self.maybe_trigger_sweet_release_heal(&name);
+                self.maybe_trigger_host_second_wind();
             }
             if self.echo {
                 let kill_tag = if killed { " [KILLED]" } else { "" };
@@ -5026,8 +5047,10 @@ impl Simulation for PlayWorld {
                 gameplay_interact_used = reply.interact_used;
                 self.gameplay = Some(gameplay);
 
-                self.down_constraints = reply.down_constraints;
-                self.mover.params = self.down_constraints.apply_to_movement_params(self.standing_params);
+                if self.host_down.phase() == DownPhase::Alive {
+                    self.down_constraints = reply.down_constraints;
+                    self.mover.params = self.down_constraints.apply_to_movement_params(self.standing_params);
+                }
                 if let Some(handoff) = reply.respawn_handoff {
                     handoff
                         .apply_to_mover(&mut self.mover, self.standing_params)
@@ -5219,6 +5242,9 @@ impl Simulation for PlayWorld {
                         stats.ui = Some(ui.clone());
                     }
                 }
+                if reply.combat_kills > 0 {
+                    self.maybe_trigger_host_second_wind();
+                }
                 self.last_hud = Some(hud);
                 if reply.ui.is_some() {
                     self.last_ui = reply.ui;
@@ -5231,12 +5257,18 @@ impl Simulation for PlayWorld {
                     }
                 }
                 self.sync_sanctuary_range_snapshots();
+                let range_health = if !self.sanctuary_range.combatants().is_empty() {
+                    let tbl = self.sanctuary_range.pawn_health_table();
+                    self.target_registry.sync_range_health(&tbl);
+                    Some(tbl)
+                } else {
+                    None
+                };
                 if let Some(snaps) = self.last_pawn_snapshots.as_deref_mut() {
                     self.target_registry.sync_from_pawn_snapshots(snaps);
                 }
-                if !self.sanctuary_range.combatants().is_empty() {
-                    self.target_registry
-                        .sync_range_health(&self.sanctuary_range.pawn_health_table());
+                if let Some(tbl) = range_health.as_deref() {
+                    self.target_registry.sync_range_health(tbl);
                 }
                 let pawn_targets = self.target_registry.collect_pawn_targets();
                 if self.loadout.is_some()
@@ -5318,10 +5350,12 @@ impl Simulation for PlayWorld {
 
             // Step hostile Sanctuary range combatants and route attacks into HostPlayDownRuntime (lane SL3; UNVERIFIED).
             if !self.sanctuary_range.combatants().is_empty() {
+                let player_alive_for_range =
+                    self.host_down.phase() == DownPhase::Alive && !self.is_player_downed_by_vm();
                 let attacks = self.sanctuary_range.step(
                     DEFAULT_STEP_SECONDS,
                     self.mover.location,
-                    self.host_down.phase() == DownPhase::Alive,
+                    player_alive_for_range,
                 );
                 for atk in attacks {
                     let hp_before = self.host_health;
@@ -5373,7 +5407,7 @@ impl Simulation for PlayWorld {
                 self.host_health = (max_hp * hf).clamp(1.0, max_hp);
                 self.host_shield = (max_sh * sf).clamp(0.0, max_sh);
                 self.host_shield_delay_timer = 0.0;
-                self.host_down_health_override = false;
+                self.host_down_health_override = self.host_health < max_hp;
                 if let Some(hud) = self.last_hud.as_mut() {
                     hud.health = Some(self.host_health);
                     hud.max_health = Some(max_hp);
@@ -5396,19 +5430,21 @@ impl Simulation for PlayWorld {
                 self.crosshair_bloom = (self.crosshair_bloom - 2.8 * DEFAULT_STEP_SECONDS).max(0.0);
             }
 
-            // Step interactive Sanctuary loot, vendors, and doors AFTER `GameplayWorld` with strict `E` priority:
-            //   1. Vendor menu open (handled above, never falls through)
+            // Step interactive Sanctuary loot, Marcus, vendors, and doors AFTER `GameplayWorld` with strict `E` priority:
+            //   1. Vendor / Inventory modal open (handled above, never falls through)
             //   2. Live GameplayWorld pickup/NPC (`gameplay_interact_used` / `hud.target_prompt`)
             //   3. Ground loot pickup -> `[E] Pick up <Item>`
-            //   4. Vending machine -> `[E] <Vendor Name>`
-            //   5. Closed loot container -> `[E] Open <Container>`
-            //   6. Sanctuary door -> `[E] Open/Close <Door>`
+            //   4. Marcus Fire Mission giver -> `[E] Talk to Marcus` / `[E] Turn In Mission`
+            //   5. Vending machine -> `[E] <Vendor Name>`
+            //   6. Closed loot container -> `[E] Open <Container>`
+            //   7. Sanctuary door -> `[E] Open/Close <Door>`
             if !self.vendors.is_empty() {
                 self.vendors.step(DEFAULT_STEP_SECONDS);
             }
 
             let modal_open = vendor_was_open || inventory_was_open;
-            let host_down_blocking_interact = self.host_down.phase() != DownPhase::Alive;
+            let host_down_blocking_interact =
+                self.host_down.phase() != DownPhase::Alive || self.down_constraints.phase != DownPhase::Alive;
             let mut interact_consumed = modal_open || gameplay_interact_used || host_down_blocking_interact;
             if self.fly.is_none() && !modal_open && !host_down_blocking_interact {
                 // Firing range trigger zone: GoToRange -> KillTargetWithFire + spawn range targets (lane SL3).
@@ -5672,10 +5708,14 @@ impl Simulation for PlayWorld {
         self.last_projectile_samples = frame_projectile_visuals.samples;
         self.last_projectile_explosions = frame_projectile_visuals.explosions;
         self.sync_sanctuary_range_snapshots();
+        if self.loadout.is_some() {
+            self.sync_host_phaselock_lift(self.gameplay.is_some());
+        }
         let interact_prompt = if vendor_ui.is_some()
             || inventory_ui.is_some()
             || self.fly.is_some()
             || self.host_down.phase() != DownPhase::Alive
+            || self.down_constraints.phase != DownPhase::Alive
         {
             None
         } else {
