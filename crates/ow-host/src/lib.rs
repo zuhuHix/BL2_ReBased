@@ -27,8 +27,10 @@ pub mod inventory_scene;
 pub mod inventory_thumbs;
 pub mod map_movie;
 pub mod missions_movie;
+pub mod pause_movie;
 pub mod skill_effects;
 pub mod skills_movie;
+pub mod vendor_movie;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
