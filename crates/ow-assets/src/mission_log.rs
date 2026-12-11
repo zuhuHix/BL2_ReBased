@@ -21,6 +21,7 @@ use std::fmt;
 use std::path::Path;
 
 use ow_core::install::{self, PathCaseError};
+use ow_core::num::pow_f64;
 use ow_core::{PackageName, ParityMode};
 use ow_object::cdo::instantiate_export;
 use ow_object::decode::{DecodeState, ValueCx, native_layout};
@@ -30,7 +31,7 @@ use ow_object::prefix::PropertyPrefix;
 use ow_object::reflect::CodeIndex;
 use ow_object::value::Value;
 use ow_package::package::{Package, PackageError};
-use ow_package::props::{self, NoArrayTypes, PropEntry, PropError, PropValue};
+use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, NoArrayTypes, PropEntry, PropError, PropValue};
 use ow_package::store::PackageStore;
 
 use crate::swf_movie::{SwfMovieError, decode_int_text};
@@ -317,6 +318,39 @@ pub struct MissionLogBundle {
     pub difficulty: MissionDifficultyThresholds,
     pub strings: MissionLogStrings,
     pub markup: MissionLogMarkup,
+}
+
+/// One mission objective extracted from a `MissionObjectiveDefinition` export.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExtractedObjectiveDef {
+    pub name: String,
+    pub progress_message: String,
+    pub count: u32,
+    pub optional: bool,
+}
+
+/// Pure-Rust extracted `MissionDefinition` payload read at runtime from the player's installed
+/// Borderlands 2 packages (e.g. `GD_Z1_RockPaperGenocide.M_RockPaperGenocide_Fire` in `Startup.upk`
+/// / `Sanctuary_P.upk`).
+///
+/// **Verification status (`AGENTS.md` rule 7):**
+/// - Property names match `crates/ow-mission/src/tracker.rs` and `crates/ow-mission/src/bridge.rs`.
+/// - Direct XP estimation from `ExperienceRewardPercentage` without `ow-balance` `EvalCx` uses the
+///   level-curve expression verified for levels `1..59` in `REALGAME_GROUND_TRUTH.md`
+///   (`NATIVE_PROGRESSION.md` section 3), while the direct `ow-assets` fallback path itself is
+///   **UNVERIFIED** in the running game.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExtractedMissionDef {
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub description: String,
+    pub turn_in_description: Option<String>,
+    pub teaser: Option<String>,
+    pub level: u32,
+    pub xp: u32,
+    pub credits: u32,
+    pub objectives: Vec<ExtractedObjectiveDef>,
 }
 
 // ------------------------------------------------------------------------------------------------ Color & property helpers
@@ -1161,6 +1195,493 @@ pub fn extract_mission_log_bundle(
     })
 }
 
+// ------------------------------------------------------------------------------------------------ MissionDefinition extraction
+
+/// `ArrayTyper` decoding object-reference arrays found on `MissionDefinition` and
+/// `MissionObjectiveSetDefinition` exports without guessing unknown arrays.
+struct MissionDefArrayTyper;
+
+impl ArrayTyper for MissionDefArrayTyper {
+    fn element(&self, _scope: &ArrayScope<'_>, property: &str) -> Option<ElementType> {
+        if property.eq_ignore_ascii_case("ObjectiveSetDefs")
+            || property.eq_ignore_ascii_case("ObjectiveDefinitions")
+            || property.eq_ignore_ascii_case("BranchedObjectiveDefinitions")
+            || property.eq_ignore_ascii_case("ObjectiveSetDefinitions")
+            || property.eq_ignore_ascii_case("ObjectiveDefs")
+            || property.eq_ignore_ascii_case("Dependencies")
+            || property.eq_ignore_ascii_case("ValueResolverChain")
+        {
+            Some(ElementType::Object)
+        } else {
+            None
+        }
+    }
+}
+
+fn find_prop_entry<'a>(entries: &'a [PropEntry], name: &str) -> Option<&'a PropEntry> {
+    entries.iter().find(|e| e.name.eq_ignore_ascii_case(name))
+}
+
+fn entry_str<'a>(entries: &'a [PropEntry], name: &str) -> Option<&'a str> {
+    match &find_prop_entry(entries, name)?.value {
+        PropValue::Str(s) | PropValue::Name(s) | PropValue::Enum(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn entry_i32(entries: &[PropEntry], name: &str) -> Option<i32> {
+    match &find_prop_entry(entries, name)?.value {
+        PropValue::Int(v) => Some(*v),
+        PropValue::Byte(v) => Some(i32::from(*v)),
+        _ => None,
+    }
+}
+
+fn entry_f64(entries: &[PropEntry], name: &str) -> Option<f64> {
+    match &find_prop_entry(entries, name)?.value {
+        PropValue::Float(f) if f.is_finite() => Some(f64::from(*f)),
+        PropValue::Int(v) => Some(f64::from(*v)),
+        PropValue::Byte(v) => Some(f64::from(*v)),
+        _ => None,
+    }
+}
+
+fn entry_bool(entries: &[PropEntry], name: &str) -> Option<bool> {
+    match &find_prop_entry(entries, name)?.value {
+        PropValue::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
+fn entry_obj(entries: &[PropEntry], name: &str) -> Option<i32> {
+    match &find_prop_entry(entries, name)?.value {
+        PropValue::Object(r) => Some(*r),
+        _ => None,
+    }
+}
+
+fn entry_struct_fields<'a>(entries: &'a [PropEntry], name: &str) -> Option<&'a [PropEntry]> {
+    match &find_prop_entry(entries, name)?.value {
+        PropValue::Struct { fields, .. } => Some(fields.as_slice()),
+        _ => None,
+    }
+}
+
+fn entry_obj_array(entries: &[PropEntry], name: &str) -> Vec<i32> {
+    let Some(entry) = find_prop_entry(entries, name) else {
+        return Vec::new();
+    };
+    let PropValue::Array(items) = &entry.value else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|v| match v {
+            PropValue::Object(r) => Some(*r),
+            _ => None,
+        })
+        .collect()
+}
+
+fn non_empty_opt(s: Option<&str>) -> Option<String> {
+    s.filter(|t| !t.is_empty()).map(str::to_string)
+}
+
+/// Reads a constant attribute value from an `AttributeDefinition` / `DesignerAttributeDefinition`
+/// export inside `pkg` (`ConstantValue`, `BaseValue`, `ValueResolver`, `ValueResolverChain`, or a
+/// child `ConstantAttributeValueResolver_*` export; `UNVERIFIED` standalone helper).
+fn resolve_pkg_attribute_constant(pkg: &Package, attr_ref: i32) -> Option<f64> {
+    if attr_ref <= 0 {
+        return None;
+    }
+    let attr_props = props::read_tagged(
+        pkg,
+        attr_ref,
+        MISSION_LOG_PROPERTY_OFFSET,
+        &MissionDefArrayTyper,
+    )
+    .ok()?;
+    if let Some(c) = entry_f64(&attr_props.entries, "ConstantValue") {
+        return Some(c);
+    }
+    if let Some(base_fields) = entry_struct_fields(&attr_props.entries, "BaseValue") {
+        let base = entry_f64(base_fields, "BaseValueConstant").unwrap_or(0.0);
+        let scale = entry_f64(base_fields, "BaseValueScaleConstant").unwrap_or(1.0);
+        let val = base * scale;
+        if val.is_finite() && val > 0.0 {
+            return Some(val);
+        }
+    }
+    if let Some(resolver_ref) = entry_obj(&attr_props.entries, "ValueResolver")
+        && resolver_ref > 0
+        && let Ok(res_props) = props::read_tagged(
+            pkg,
+            resolver_ref,
+            MISSION_LOG_PROPERTY_OFFSET,
+            &NoArrayTypes,
+        )
+        && let Some(c) = entry_f64(&res_props.entries, "ConstantValue")
+    {
+        return Some(c);
+    }
+    for resolver_ref in entry_obj_array(&attr_props.entries, "ValueResolverChain") {
+        if resolver_ref > 0
+            && let Ok(res_props) = props::read_tagged(
+                pkg,
+                resolver_ref,
+                MISSION_LOG_PROPERTY_OFFSET,
+                &NoArrayTypes,
+            )
+            && let Some(c) = entry_f64(&res_props.entries, "ConstantValue")
+        {
+            return Some(c);
+        }
+    }
+    for raw_idx in 1..=pkg.exports.len() {
+        let idx = raw_idx as i32;
+        if let Ok(obj) = pkg.object(idx)
+            && obj.outer == attr_ref
+            && obj.name.starts_with("ConstantAttributeValueResolver")
+            && let Ok(res_props) =
+                props::read_tagged(pkg, idx, MISSION_LOG_PROPERTY_OFFSET, &NoArrayTypes)
+            && let Some(c) = entry_f64(&res_props.entries, "ConstantValue")
+        {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// Evaluates an `ExperienceRewardPercentage` property (plain `Int`/`Float`, or UE3
+/// `AttributeInitializationData` struct with `BaseValueConstant`, `BaseValueAttribute`,
+/// `BaseValueScaleConstant`) inside `pkg`.
+fn resolve_reward_percentage(pkg: &Package, value: &PropValue) -> Option<f64> {
+    match value {
+        PropValue::Int(v) if *v > 0 => Some(f64::from(*v)),
+        PropValue::Float(f) if f.is_finite() && *f > 0.0 => Some(f64::from(*f)),
+        PropValue::Struct { fields, .. } => {
+            let mut base = entry_f64(fields, "BaseValueConstant").unwrap_or(0.0);
+            if base == 0.0
+                && let Some(attr_ref) = entry_obj(fields, "BaseValueAttribute")
+                && let Some(attr_val) = resolve_pkg_attribute_constant(pkg, attr_ref)
+            {
+                base = attr_val;
+            }
+            let scale = entry_f64(fields, "BaseValueScaleConstant").unwrap_or(1.0);
+            let out = base * scale;
+            if out.is_finite() && out > 0.0 {
+                Some(out)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Experience span `R(level + 1) - R(level)` using the `NATIVE_PROGRESSION.md` section 3 curve
+/// (`60 * (n^2.8 + 7.33)`, verified live for levels `1..59` in `REALGAME_GROUND_TRUTH.md`;
+/// direct `ow-assets` computation without `ow-balance` `EvalCx` is `UNVERIFIED`).
+fn exp_level_span_estimate(level: u32) -> f64 {
+    let l = f64::from(level.max(1));
+    let next = f64::from(level.max(1).saturating_add(1));
+    let cur_val = (60.0 * (pow_f64(l, 2.8) + 7.33)).trunc();
+    let next_val = (60.0 * (pow_f64(next, 2.8) + 7.33)).trunc();
+    let span = next_val - cur_val;
+    if span.is_finite() && span > 0.0 {
+        span
+    } else {
+        0.0
+    }
+}
+
+fn decode_mission_xp(pkg: &Package, entries: &[PropEntry], level: u32) -> u32 {
+    if let Some(xp) = entry_i32(entries, "RewardExperience")
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+    {
+        return xp;
+    }
+    let reward_fields = entry_struct_fields(entries, "Reward");
+    if let Some(xp) = reward_fields
+        .and_then(|r| entry_i32(r, "RewardExperience"))
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+    {
+        return xp;
+    }
+
+    let pct_entry = find_prop_entry(entries, "ExperienceRewardPercentage")
+        .or_else(|| reward_fields.and_then(|r| find_prop_entry(r, "ExperienceRewardPercentage")));
+    let Some(pct) = pct_entry.and_then(|e| resolve_reward_percentage(pkg, &e.value)) else {
+        return 0;
+    };
+
+    let raw = if pct > 2.0 {
+        pct.trunc()
+    } else {
+        (exp_level_span_estimate(level) * pct).trunc()
+    };
+    if raw.is_finite() && raw > 0.0 {
+        raw.min(f64::from(u32::MAX)) as u32
+    } else {
+        0
+    }
+}
+
+fn decode_mission_credits(entries: &[PropEntry]) -> u32 {
+    if let Some(c) = entry_i32(entries, "RewardCredits").and_then(|v| u32::try_from(v).ok()) {
+        return c;
+    }
+    if let Some(c) = entry_struct_fields(entries, "Reward")
+        .and_then(|r| entry_i32(r, "RewardCredits"))
+        .and_then(|v| u32::try_from(v).ok())
+    {
+        return c;
+    }
+    0
+}
+
+fn collect_set_objectives(
+    pkg: &Package,
+    set_ref: i32,
+    visited_sets: &mut BTreeSet<i32>,
+    seen_objs: &mut BTreeSet<i32>,
+    out_obj_refs: &mut Vec<i32>,
+    depth: u32,
+) {
+    if set_ref <= 0 || depth > 8 || !visited_sets.insert(set_ref) {
+        return;
+    }
+    let Ok(walked) = props::read_tagged(
+        pkg,
+        set_ref,
+        MISSION_LOG_PROPERTY_OFFSET,
+        &MissionDefArrayTyper,
+    ) else {
+        return;
+    };
+    for prop_name in ["ObjectiveDefinitions", "BranchedObjectiveDefinitions"] {
+        for obj_ref in entry_obj_array(&walked.entries, prop_name) {
+            if obj_ref > 0 && seen_objs.insert(obj_ref) {
+                out_obj_refs.push(obj_ref);
+            }
+        }
+    }
+    for sub_set in entry_obj_array(&walked.entries, "ObjectiveSetDefinitions") {
+        collect_set_objectives(pkg, sub_set, visited_sets, seen_objs, out_obj_refs, depth + 1);
+    }
+}
+
+fn decode_objective_export(pkg: &Package, obj_ref: i32) -> Option<ExtractedObjectiveDef> {
+    if obj_ref <= 0 {
+        return None;
+    }
+    let fallback_name = pkg.object(obj_ref).ok()?.name.clone();
+    let walked = props::read_tagged(
+        pkg,
+        obj_ref,
+        MISSION_LOG_PROPERTY_OFFSET,
+        &MissionDefArrayTyper,
+    )
+    .ok()?;
+    let entries = &walked.entries;
+    let name = entry_str(entries, "ObjectiveName")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(fallback_name);
+    let progress_message = entry_str(entries, "ProgressMessage")
+        .unwrap_or("")
+        .to_string();
+    let count = entry_i32(entries, "ObjectiveCount")
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(1);
+    let optional = entry_bool(entries, "bObjectiveIsOptional")
+        .or_else(|| entry_bool(entries, "bOptional"))
+        .unwrap_or(false);
+    Some(ExtractedObjectiveDef {
+        name,
+        progress_message,
+        count,
+        optional,
+    })
+}
+
+fn find_mission_export_index(pkg: &Package, mission_path: &str) -> Result<Option<i32>, MissionLogError> {
+    let trimmed = mission_path.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let pkg_prefix = format!("{}.", pkg.name);
+    let stripped = if trimmed
+        .get(..pkg_prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(&pkg_prefix))
+    {
+        &trimmed[pkg_prefix.len()..]
+    } else {
+        trimmed
+    };
+
+    let mut ci_match = None;
+    for raw_idx in 1..=pkg.exports.len() {
+        let idx = raw_idx as i32;
+        let path = pkg.path_of(idx)?;
+        if path == trimmed || path == stripped {
+            return Ok(Some(idx));
+        }
+        if ci_match.is_none()
+            && (path.eq_ignore_ascii_case(trimmed) || path.eq_ignore_ascii_case(stripped))
+        {
+            ci_match = Some(idx);
+        }
+    }
+    Ok(ci_match)
+}
+
+/// Extracts a [`ExtractedMissionDef`] directly from an already-loaded [`Package`] by object path
+/// (e.g. `"GD_Z1_RockPaperGenocide.M_RockPaperGenocide_Fire"`).
+///
+/// Pure and testable on synthetic packages without an installed Borderlands 2 copy. Returns
+/// `Ok(None)` when `mission_path` is empty or no matching export exists in `pkg`.
+pub fn extract_mission_definition_from_package(
+    pkg: &Package,
+    mission_path: &str,
+) -> Result<Option<ExtractedMissionDef>, MissionLogError> {
+    let Some(export_idx) = find_mission_export_index(pkg, mission_path)? else {
+        return Ok(None);
+    };
+    let id = pkg.path_of(export_idx)?;
+    let fallback_name = pkg.object(export_idx)?.name.clone();
+    let walked = props::read_tagged(
+        pkg,
+        export_idx,
+        MISSION_LOG_PROPERTY_OFFSET,
+        &MissionDefArrayTyper,
+    )?;
+    let entries = &walked.entries;
+
+    let name = entry_str(entries, "MissionName")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(fallback_name);
+    let summary = entry_str(entries, "MissionSummary")
+        .unwrap_or("")
+        .to_string();
+    let description = entry_str(entries, "MissionDescription")
+        .unwrap_or("")
+        .to_string();
+    let turn_in_description = non_empty_opt(
+        entry_str(entries, "MissionTurnInDescription")
+            .or_else(|| entry_str(entries, "TurnInDescription")),
+    );
+    let teaser = non_empty_opt(entry_str(entries, "MissionTeaser"));
+    let level = entry_i32(entries, "GameStage")
+        .or_else(|| entry_i32(entries, "MissionLevel"))
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(1);
+    let xp = decode_mission_xp(pkg, entries, level);
+    let credits = decode_mission_credits(entries);
+
+    let mut visited_sets = BTreeSet::new();
+    let mut seen_objs = BTreeSet::new();
+    let mut obj_refs = Vec::new();
+
+    for set_ref in entry_obj_array(entries, "ObjectiveSetDefs") {
+        collect_set_objectives(pkg, set_ref, &mut visited_sets, &mut seen_objs, &mut obj_refs, 0);
+    }
+    if let Some(init_set) = entry_obj(entries, "InitialObjectiveSet") {
+        collect_set_objectives(pkg, init_set, &mut visited_sets, &mut seen_objs, &mut obj_refs, 0);
+    }
+    for obj_ref in entry_obj_array(entries, "ObjectiveDefs") {
+        if obj_ref > 0 && seen_objs.insert(obj_ref) {
+            obj_refs.push(obj_ref);
+        }
+    }
+
+    let mut objectives = Vec::with_capacity(obj_refs.len());
+    for obj_ref in obj_refs {
+        if let Some(obj) = decode_objective_export(pkg, obj_ref) {
+            objectives.push(obj);
+        }
+    }
+
+    Ok(Some(ExtractedMissionDef {
+        id,
+        name,
+        summary,
+        description,
+        turn_in_description,
+        teaser,
+        level,
+        xp,
+        credits,
+        objectives,
+    }))
+}
+
+fn expand_extracted_mission_strings(def: &mut ExtractedMissionDef, ints: &MissionIntTable) {
+    let aliases = default_pc_key_aliases();
+    def.name = expand_mission_string(&def.name, &aliases, ints);
+    def.summary = expand_mission_string(&def.summary, &aliases, ints);
+    def.description = expand_mission_string(&def.description, &aliases, ints);
+    if let Some(ref mut turn_in) = def.turn_in_description {
+        *turn_in = expand_mission_string(turn_in, &aliases, ints);
+    }
+    if let Some(ref mut teaser) = def.teaser {
+        *teaser = expand_mission_string(teaser, &aliases, ints);
+    }
+    for obj in &mut def.objectives {
+        obj.progress_message = expand_mission_string(&obj.progress_message, &aliases, ints);
+    }
+}
+
+/// Extracts a [`ExtractedMissionDef`] by object path (e.g.
+/// `"GD_Z1_RockPaperGenocide.M_RockPaperGenocide_Fire"`) from the player's installed
+/// `CookedPCConsole` folder (`cooked`), probing `Startup.upk`, `Sanctuary_P.upk`, and (when
+/// `mission_path` begins with a package stem) `<stem>.upk`.
+///
+/// Expands any `<StringAliasMap:...>` or `<Strings:...>` tokens when `Localization/INT` sits next
+/// to `cooked`. Returns `Ok(None)` if no searched package contains `mission_path`.
+pub fn extract_mission_definition(
+    cooked: &Path,
+    mission_path: &str,
+) -> Result<Option<ExtractedMissionDef>, MissionLogError> {
+    let trimmed = mission_path.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let mut candidates: Vec<String> = vec!["Startup.upk".to_string(), "Sanctuary_P.upk".to_string()];
+    if let Some((head, _)) = trimmed.split_once('.')
+        && !head.is_empty()
+        && head.bytes().all(is_word_byte)
+    {
+        let named = format!("{head}.upk");
+        if !candidates.iter().any(|c| c.eq_ignore_ascii_case(&named)) {
+            candidates.push(named);
+        }
+    }
+
+    for candidate in candidates {
+        let Some(pkg_path) = install::resolve(cooked, &candidate)? else {
+            continue;
+        };
+        if !pkg_path.is_file() {
+            continue;
+        }
+        let pkg = Package::load(&pkg_path)?;
+        if let Some(mut def) = extract_mission_definition_from_package(&pkg, trimmed)? {
+            let ints = load_auto_int_table(cooked, None)?;
+            expand_extracted_mission_strings(&mut def, &ints);
+            return Ok(Some(def));
+        }
+    }
+
+    Ok(None)
+}
+
 // ------------------------------------------------------------------------------------------------ Tests
 
 #[cfg(test)]
@@ -1447,5 +1968,311 @@ mod tests {
         assert!(!bundle.markup.description_open.is_empty());
         assert!(!bundle.markup.header_sort_open.is_empty());
         assert!(!bundle.markup.header_sort_close.is_empty());
+    }
+
+    fn synthetic_net_index_payload(
+        tags: &[Vec<u8>],
+        b: &mut ow_package::testkit::PackageBuilder,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0i32.to_le_bytes()); // 4-byte ordinary property prefix (NetIndex)
+        for tag in tags {
+            out.extend_from_slice(tag);
+        }
+        out.extend_from_slice(&b.none());
+        out
+    }
+
+    fn synthetic_struct_body(
+        tags: &[Vec<u8>],
+        b: &mut ow_package::testkit::PackageBuilder,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        for tag in tags {
+            out.extend_from_slice(tag);
+        }
+        out.extend_from_slice(&b.none());
+        out
+    }
+
+    fn synthetic_object_array_body(refs: &[i32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(refs.len() * 4);
+        for &r in refs {
+            out.extend_from_slice(&r.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn synthetic_extract_mission_definition_from_package_reads_metadata_and_objectives() {
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        let mut b = PackageBuilder::new_empty();
+        let pkg_core = b.add_import("Core", "Package", 0, "Core");
+        let cls_pkg = b.add_import("Core", "Class", pkg_core, "Package");
+        let pkg_game = b.add_import("Core", "Package", 0, "SyntheticGame");
+        let cls_mission = b.add_import("Core", "Class", pkg_game, "MissionDefinition");
+        let cls_set = b.add_import("Core", "Class", pkg_game, "MissionObjectiveSetDefinition");
+        let cls_obj = b.add_import("Core", "Class", pkg_game, "MissionObjectiveDefinition");
+
+        let grp_root = b.add_export(cls_pkg, "SynthMissionGroup", Vec::new());
+
+        // Objective 1: enter range
+        let obj1_tags = vec![
+            b.str_tag("ObjectiveName", "ObjEnterBay"),
+            b.str_tag("ProgressMessage", "Enter calibration bay"),
+            b.int_tag("ObjectiveCount", 1),
+            b.bool_tag("bObjectiveIsOptional", false),
+        ];
+        let obj1_payload = synthetic_net_index_payload(&obj1_tags, &mut b);
+        let obj1 = b.add_export_with(Export {
+            outer: grp_root,
+            ..Export::new(cls_obj, "Obj_EnterBay", obj1_payload)
+        });
+
+        // Objective 2: multi-count target objective
+        let obj2_tags = vec![
+            b.str_tag("ObjectiveName", "ObjClearTargets"),
+            b.str_tag("ProgressMessage", "Disable calibration drones"),
+            b.int_tag("ObjectiveCount", 3),
+            b.bool_tag("bObjectiveIsOptional", false),
+        ];
+        let obj2_payload = synthetic_net_index_payload(&obj2_tags, &mut b);
+        let obj2 = b.add_export_with(Export {
+            outer: grp_root,
+            ..Export::new(cls_obj, "Obj_ClearTargets", obj2_payload)
+        });
+
+        // Objective 3: optional bonus
+        let obj3_tags = vec![
+            b.str_tag("ObjectiveName", "ObjOptionalBonus"),
+            b.str_tag("ProgressMessage", "Test thermal optic"),
+            b.int_tag("ObjectiveCount", 1),
+            b.bool_tag("bObjectiveIsOptional", true),
+        ];
+        let obj3_payload = synthetic_net_index_payload(&obj3_tags, &mut b);
+        let obj3 = b.add_export_with(Export {
+            outer: grp_root,
+            ..Export::new(cls_obj, "Obj_OptionalBonus", obj3_payload)
+        });
+
+        // Set 1 holds obj1; Set 2 holds obj2 + obj3.
+        let set1_tags = vec![b.array_tag(
+            "ObjectiveDefinitions",
+            1,
+            &synthetic_object_array_body(&[obj1]),
+        )];
+        let set1_payload = synthetic_net_index_payload(&set1_tags, &mut b);
+        let set1 = b.add_export_with(Export {
+            outer: grp_root,
+            ..Export::new(cls_set, "Set_Arrival", set1_payload)
+        });
+
+        let set2_tags = vec![b.array_tag(
+            "ObjectiveDefinitions",
+            2,
+            &synthetic_object_array_body(&[obj2, obj3]),
+        )];
+        let set2_payload = synthetic_net_index_payload(&set2_tags, &mut b);
+        let set2 = b.add_export_with(Export {
+            outer: grp_root,
+            ..Export::new(cls_set, "Set_Targets", set2_payload)
+        });
+
+        // MissionDefinition referencing both sets + reward struct.
+        let xp_pct_body = synthetic_struct_body(
+            &[
+                b.float_tag("BaseValueConstant", 0.05),
+                b.float_tag("BaseValueScaleConstant", 1.0),
+            ],
+            &mut b,
+        );
+        let reward_body = synthetic_struct_body(
+            &[
+                b.struct_tag(
+                    "ExperienceRewardPercentage",
+                    "AttributeInitializationData",
+                    &xp_pct_body,
+                ),
+                b.int_tag("RewardCredits", 125),
+            ],
+            &mut b,
+        );
+        let mission_tags = vec![
+            b.str_tag("MissionName", "Synthetic Calibration Exercise"),
+            b.str_tag("MissionSummary", "Run a brief bay calibration."),
+            b.str_tag("MissionDescription", "Check equipment inside the synthetic bay."),
+            b.str_tag("TurnInDescription", "Return to the bay console."),
+            b.str_tag("MissionTeaser", "Calibration ready."),
+            b.int_tag("GameStage", 8),
+            b.struct_tag("Reward", "MissionRewardData", &reward_body),
+            b.array_tag("ObjectiveSetDefs", 2, &synthetic_object_array_body(&[set1, set2])),
+        ];
+        let mission_payload = synthetic_net_index_payload(&mission_tags, &mut b);
+        let _mission = b.add_export_with(Export {
+            outer: grp_root,
+            ..Export::new(cls_mission, "M_SyntheticCalib", mission_payload)
+        });
+
+        let pkg = Package::from_decoded(
+            PathBuf::from("SynthStartup.upk"),
+            "SynthStartup".to_string(),
+            b.build(),
+        )
+        .expect("load synthetic mission package");
+
+        let extracted = extract_mission_definition_from_package(
+            &pkg,
+            "SynthMissionGroup.M_SyntheticCalib",
+        )
+        .expect("extract must succeed")
+        .expect("mission export must be found");
+
+        assert_eq!(extracted.id, "SynthMissionGroup.M_SyntheticCalib");
+        assert_eq!(extracted.name, "Synthetic Calibration Exercise");
+        assert_eq!(extracted.summary, "Run a brief bay calibration.");
+        assert_eq!(
+            extracted.description,
+            "Check equipment inside the synthetic bay."
+        );
+        assert_eq!(
+            extracted.turn_in_description.as_deref(),
+            Some("Return to the bay console.")
+        );
+        assert_eq!(extracted.teaser.as_deref(), Some("Calibration ready."));
+        assert_eq!(extracted.level, 8);
+        assert_eq!(extracted.xp, 395);
+        assert_eq!(extracted.credits, 125);
+        assert_eq!(extracted.objectives.len(), 3);
+        assert_eq!(
+            extracted.objectives[0],
+            ExtractedObjectiveDef {
+                name: "ObjEnterBay".to_string(),
+                progress_message: "Enter calibration bay".to_string(),
+                count: 1,
+                optional: false,
+            }
+        );
+        assert_eq!(
+            extracted.objectives[1],
+            ExtractedObjectiveDef {
+                name: "ObjClearTargets".to_string(),
+                progress_message: "Disable calibration drones".to_string(),
+                count: 3,
+                optional: false,
+            }
+        );
+        assert_eq!(
+            extracted.objectives[2],
+            ExtractedObjectiveDef {
+                name: "ObjOptionalBonus".to_string(),
+                progress_message: "Test thermal optic".to_string(),
+                count: 1,
+                optional: true,
+            }
+        );
+
+        // Missing path and empty path cleanly return Ok(None).
+        assert_eq!(
+            extract_mission_definition_from_package(&pkg, "SynthMissionGroup.NoSuchMission")
+                .unwrap(),
+            None
+        );
+        assert_eq!(extract_mission_definition_from_package(&pkg, "   ").unwrap(), None);
+    }
+
+    #[test]
+    fn synthetic_extract_mission_definition_handles_direct_xp_and_defaults() {
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        let mut b = PackageBuilder::new_empty();
+        let pkg_core = b.add_import("Core", "Package", 0, "Core");
+        let cls_pkg = b.add_import("Core", "Class", pkg_core, "Package");
+        let pkg_game = b.add_import("Core", "Package", 0, "SyntheticGame");
+        let cls_mission = b.add_import("Core", "Class", pkg_game, "MissionDefinition");
+
+        let grp = b.add_export(cls_pkg, "MinimalGroup", Vec::new());
+        let tags = vec![
+            b.str_tag("MissionName", "Minimal Trial"),
+            b.int_tag("RewardExperience", 420),
+            b.int_tag("RewardCredits", 50),
+        ];
+        let payload = synthetic_net_index_payload(&tags, &mut b);
+        let _m = b.add_export_with(Export {
+            outer: grp,
+            ..Export::new(cls_mission, "M_Minimal", payload)
+        });
+
+        let pkg = Package::from_decoded(
+            PathBuf::from("SynthPkg.upk"),
+            "SynthPkg".to_string(),
+            b.build(),
+        )
+        .expect("load synthetic package");
+        let extracted =
+            extract_mission_definition_from_package(&pkg, "SynthPkg.MinimalGroup.M_Minimal")
+                .expect("extract must succeed")
+                .expect("package-prefixed path must resolve");
+
+        assert_eq!(extracted.name, "Minimal Trial");
+        assert_eq!(extracted.level, 1);
+        assert_eq!(extracted.xp, 420);
+        assert_eq!(extracted.credits, 50);
+        assert!(extracted.turn_in_description.is_none());
+        assert!(extracted.teaser.is_none());
+        assert!(extracted.objectives.is_empty());
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 packages"]
+    fn real_install_extract_fire_mission_definition() {
+        let install_root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let cooked = install::cooked_or_join(&install_root).expect("resolve CookedPCConsole");
+        assert!(
+            cooked.is_dir(),
+            "installed BL2 CookedPCConsole not found at {}",
+            cooked.display()
+        );
+
+        const FIRE_MISSION_PATH: &str = "GD_Z1_RockPaperGenocide.M_RockPaperGenocide_Fire";
+        let def = extract_mission_definition(&cooked, FIRE_MISSION_PATH)
+            .expect("extract_mission_definition must succeed on installed BL2")
+            .expect("Fire mission definition must exist in installed packages");
+
+        // Counts and numeric metadata only (AGENTS.md rule 1: no game prose printed).
+        println!(
+            "ExtractedMissionDef census: id_match={}, name_len={}, summary_len={}, desc_len={}, turn_in_present={}, teaser_present={}, level={}, xp={}, credits={}, objectives={}",
+            def.id == FIRE_MISSION_PATH,
+            def.name.len(),
+            def.summary.len(),
+            def.description.len(),
+            def.turn_in_description.is_some(),
+            def.teaser.is_some(),
+            def.level,
+            def.xp,
+            def.credits,
+            def.objectives.len(),
+        );
+
+        assert_eq!(def.id, FIRE_MISSION_PATH);
+        assert!(!def.name.is_empty(), "MissionName must be non-empty");
+        assert!(
+            !def.summary.is_empty() || !def.description.is_empty(),
+            "MissionSummary or MissionDescription must be non-empty"
+        );
+        assert!(def.level >= 1, "mission level must be >= 1");
+        assert!(
+            !def.objectives.is_empty(),
+            "Fire mission must extract at least one objective"
+        );
+        assert!(
+            def.objectives.iter().all(|o| !o.name.is_empty() && o.count >= 1),
+            "every extracted objective must have a non-empty name and positive count"
+        );
     }
 }
