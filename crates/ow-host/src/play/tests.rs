@@ -2200,3 +2200,132 @@ fn a6_r1_regressions_skill_level_sync_inspect_clear_and_keyboard_tab_pointer_res
         "keyboard/script tab switch out of Inventory must reset inventory_pointer interaction state"
     );
 }
+
+#[test]
+fn skills_key_q_toggles_overview_without_dropping_inventory_and_script_directive_works() {
+    use crate::inventory_movie::StatusMenuTab;
+    use crate::play::script::parse_play_script;
+    use crate::play::ui_layer::WindowedUiLayer;
+    use winit::keyboard::KeyCode;
+
+    let bridge = ActionBridge::default();
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_action_bridge(bridge.clone())
+        .with_loadout(phaselock_test_loadout())
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()));
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+    let mut ui = WindowedUiLayer::new();
+
+    // Open Skills tab directly via KeyK.
+    input.key(KeyCode::KeyK, true, false, false);
+    let snap0 = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::Skills);
+    assert!(!ui.skill_tree().is_overview_mode());
+    let backpack_before = snap0
+        .inventory_ui
+        .as_deref()
+        .map(|v| v.backpack_used)
+        .unwrap_or(0);
+    let equipped_before = snap0
+        .inventory_ui
+        .as_deref()
+        .map(|v| v.equipped_gear.iter().filter(|g| g.is_some()).count())
+        .unwrap_or(0);
+
+    // Pressing KeyQ while on Skills tab toggles overview mode and MUST NOT drop any Inventory item!
+    input.key(KeyCode::KeyQ, true, false, false);
+    let snap1 = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    let actions1 = bridge.take_status_menu_actions();
+    assert!(
+        actions1.contains(&StatusMenuAction::SkillToggleOverview),
+        "KeyQ on Skills tab must emit SkillToggleOverview, got {actions1:?}"
+    );
+    apply_status_menu_actions(&mut ui, &actions1);
+    assert!(ui.skill_tree().is_overview_mode());
+    assert_eq!(
+        snap1.inventory_ui.as_deref().map(|v| v.backpack_used).unwrap_or(0),
+        backpack_before,
+        "KeyQ on Skills tab must not mutate Inventory backpack"
+    );
+    assert_eq!(
+        snap1
+            .inventory_ui
+            .as_deref()
+            .map(|v| v.equipped_gear.iter().filter(|g| g.is_some()).count())
+            .unwrap_or(0),
+        equipped_before,
+        "KeyQ on Skills tab must not drop equipped gear"
+    );
+
+    // Second KeyQ exits overview mode cleanly.
+    input.key(KeyCode::KeyQ, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    assert!(!ui.skill_tree().is_overview_mode());
+
+    // `skill_overview` PlayScript directive parses and steps cleanly.
+    let parsed = parse_play_script("status_tab skills 0.05\nskill_overview 0.05\n")
+        .expect("skill_overview directive must parse");
+    assert_eq!(parsed.segments.len(), 2);
+    assert!(parsed.actions[1].skill_overview);
+
+    let mut scripted_sim = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_action_bridge(bridge.clone())
+        .with_loadout(phaselock_test_loadout())
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()))
+        .with_play_script(parsed);
+    let mut ui2 = WindowedUiLayer::new();
+    let mut last = scripted_sim.step(&[], FRAME_60).unwrap();
+    for _ in 0..20 {
+        apply_status_menu_actions(&mut ui2, &bridge.take_status_menu_actions());
+        if last.finished {
+            break;
+        }
+        last = scripted_sim.step(&[], FRAME_60).unwrap();
+    }
+    assert!(last.finished);
+    assert_eq!(ui2.active_status_tab(), StatusMenuTab::Skills);
+    assert!(ui2.skill_tree().is_overview_mode());
+}
+
+#[test]
+fn class_mod_bonus_sync_populates_matching_skills_without_idle_revision_churn() {
+    use crate::play::ui_layer::WindowedUiLayer;
+
+    let mut ui = WindowedUiLayer::new();
+    {
+        let branches = ui.skill_tree_mut().branches_mut();
+        branches[0].nodes[0].id = "Synth.Suspension".to_string();
+        branches[0].nodes[0].name = "Suspension".to_string();
+        branches[1].nodes[0].id = "Synth.SweetRelease".to_string();
+        branches[1].nodes[0].name = "Sweet Release".to_string();
+        branches[2].nodes[0].id = "Synth.Helios".to_string();
+        branches[2].nodes[0].name = "Helios".to_string();
+    }
+
+    let mut inv = InventoryState::with_starter_items(8, Vec::new());
+    let _ = inv.open(Some(0));
+    let inv_view = inv
+        .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
+        .unwrap();
+
+    let mut seeded = None;
+    sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", None, None, &inv_view);
+    assert_eq!(ui.skill_tree().class_mod_title(), "Chrono Binder Class Mod");
+    assert_eq!(ui.skill_tree().skill_bonus("Synth.Suspension"), 2);
+    assert_eq!(ui.skill_tree().skill_bonus("Synth.Helios"), 1);
+    assert_eq!(ui.skill_tree().skill_bonus("Synth.SweetRelease"), 0);
+
+    // Repeated sync with identical inventory view produces 0 revision churn.
+    let rev_settled = ui.status_tabs().combined_revision();
+    for _ in 0..5 {
+        sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", None, None, &inv_view);
+    }
+    assert_eq!(
+        ui.status_tabs().combined_revision(),
+        rev_settled,
+        "identical Class Mod sync must not bump revisions"
+    );
+}

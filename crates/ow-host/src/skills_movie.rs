@@ -1,0 +1,2376 @@
+//! Owner: lane SK2-NATIVE-BL2-SKILLS-MOVIE-PARITY (`lane/sk2-native-bl2-skills-movie-parity`).
+//! Native Borderlands 2 Scaleform `UI_StatusMenu.StatusMenu` `"skills"` frame driver for
+//! `ow-host --play` over embedded Ruffle 0.7.1 (`crate::ui::RuffleMoviePlayer`) using
+//! `ow_assets::skill_tree::SkillTreeBundle`.
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon). Clean-room Rust port built from:
+//! - `tools/hud_overlay/skills.js` (Scaleform AVM1 interface for `UI_StatusMenu.StatusMenu`
+//!   `"skills"` frame: `SetCharacter`, `SetSkillPoints`, `SetAllSkillIconsInvisible`, `SetTreeName`,
+//!   `SetCellVisible`, `SetBranchProgression`, `PROGRESS_FRAMES`, `Cell.SetState`, `loadMovie`,
+//!   `overclocked._visible`, `$WillowBody` `13px` rank text, `ActiveAbility.BackgroundState` +
+//!   untinted `owIcon`, `BubbleSortBranchDepths`, `TweenBranch` 2D perspective projection,
+//!   `SKILLS_LAYOUT`, `PLATE_HOME`, `applyInfoCard`, `[Q]` overview mode, `getBounds` hit-testing,
+//!   and ~7.24-degree 3D tilt)
+//! - `tools/hud_overlay/skill_info.js` (`InformationBox.SetInfo` HTML builder)
+//! - `tools/hud_overlay/menu3d.js` (`FOCAL_LENGTH = 1229.0` perspective projection)
+//!
+//! **Verification status (`AGENTS.md` rule 7):**
+//! - All Scaleform clip paths, layout fits (`SKILLS_LAYOUT`, `PLATE_HOME`, `CARD_Y_STRETCH`,
+//!   `PLATE_UP`, `PERSPECTIVE = 13200`, `TREE_STRETCH_Y = 1.07`, `PROJECTION = (-209, 12)`,
+//!   `OVERVIEW_POSES`, `OVERVIEW_SHIFT`, `PROGRESS_FRAMES`), host default hex colours
+//!   (`#FF9A1F`, `#4CE05A`, `#8A929A`, `#33FFFF`, `#E6F2FA`), `overclocked` outline gating,
+//!   and Ruffle 0.7.1 presentation rules in this module are **UNVERIFIED** in the running game
+//!   (derived from static captures, converted movie probes, and our clean-room JS prototype).
+//! - Per `AGENTS.md` rule 1, no game-derived descriptions, stat tables, or colour tables are
+//!   embedded in this file; all localized text, icons, portraits, and stat lines come at runtime
+//!   from the player's installed Borderlands 2 packages via `ow_assets::skill_tree`.
+
+use std::collections::BTreeMap;
+
+use ow_assets::skill_tree::{SkillStatLine, SkillTreeBundle, SkillTreeStrings};
+use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
+
+use crate::inventory_movie::status_tabs::{
+    MAYA_TREE_COUNT, MayaSkillTreeState, POINTS_PER_TIER, SkillNodeDesc, StatusMenuTab,
+    point_in_rect,
+};
+use crate::inventory_movie::escape_flash_html;
+use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
+
+/// Clean-room verification records cited by this module.
+pub const SKILLS_MOVIE_RECORD: &str =
+    "tools/hud_overlay/skills.js; tools/hud_overlay/skill_info.js; tools/hud_overlay/menu3d.js";
+
+/// Maximum pre-warm frames stepped at 30 fps while booting `StatusMenu.swf` into `"skills"`
+/// (`UNVERIFIED` host bound).
+pub const SKILLS_PREWARM_FRAMES: u32 = 32;
+
+/// Default Y-axis 3D tilt in degrees for `skills` when a synthetic mock omits `skills._yrotation`
+/// (`tools/hud_overlay/menu3d.js:2`; UNVERIFIED).
+pub const DEFAULT_SKILLS_Y_ROTATION_DEG: f64 = 7.24;
+
+/// Default settle frames stepped after a branch switch, selection change, or overview toggle so
+/// `TweenBranch` (`0.3 s` = 9 frames at 30 fps) and `TweenZPos` (`0.2 s` = 6 frames) finish
+/// smoothly before `WindowedUiLayer` returns to 0-render idle caching (`UNVERIFIED` host choice).
+pub const SKILLS_TRANSITION_SETTLE_FRAMES: u8 = 12;
+
+// ------------------------------------------------------------------------------------------------ layout & colour constants (UNVERIFIED)
+
+/// `ProgressBackground` frame at the bottom of each tier row (`tools/hud_overlay/skills.js:255`; UNVERIFIED).
+pub const PROGRESS_FRAMES: [u32; 6] = [173, 333, 490, 646, 815, 962];
+
+/// 2D Z-projection constants fitted to a real-game capture (`tools/hud_overlay/skills.js:335-339`; UNVERIFIED).
+const PERSPECTIVE: f64 = 13_200.0;
+const TREE_STRETCH_Y: f64 = 1.07;
+const PROJECTION_X: f64 = -209.0;
+const PROJECTION_Y: f64 = 12.0;
+
+/// Placement fits measured on a 1280x720 capture (`tools/hud_overlay/skills.js:510-528`; UNVERIFIED).
+const HEADER_SCALE: f64 = 1.02;
+const HEADER_DY: f64 = 5.0;
+const HEADER_CENTRE_X: f64 = 707.0;
+const TREES_DX: f64 = 130.0;
+const TREES_DY: f64 = 25.0;
+const HINT_DX: f64 = 137.0;
+const HINT_DY: f64 = 56.0;
+
+const CARD_LEFT: f64 = 210.0;
+const CARD_TOP: f64 = 146.0;
+const CARD_WIDTH: f64 = 315.0;
+const CARD_BOUNDS_SHARE: f64 = 0.867;
+const CARD_INSET_LEFT: f64 = 0.0685;
+const CARD_INSET_TOP: f64 = 0.0106;
+const CARD_Y_STRETCH: f64 = 1.045;
+const PLATE_UP: f64 = 22.0;
+
+const PLATE_HOME_X: f64 = 15.85;
+const PLATE_HOME_Y: f64 = -238.45;
+const PLATE_DX: f64 = 15.0;
+const PLATE_DY: f64 = -18.0;
+const PLATE_SCALE_X: f64 = 103.0;
+const PLATE_SCALE_Y: f64 = 128.0;
+const PLATE_DEPTH: f64 = 1040.0;
+
+/// `[Q]` Overview poses (`tools/hud_overlay/skills.js:40-42`; UNVERIFIED).
+const OVERVIEW_LOCKED_ALPHA: f64 = 55.0;
+const OVERVIEW_SHIFT_X: f64 = 9.0;
+const OVERVIEW_SHIFT_Y: f64 = 7.0;
+
+#[derive(Debug, Clone, Copy)]
+struct OverviewPose {
+    x: f64,
+    y: f64,
+    sx: f64,
+    sy: f64,
+}
+
+const OVERVIEW_POSES: [OverviewPose; 3] = [
+    OverviewPose { x: -283.0, y: 16.0, sx: 98.6, sy: 92.7 },
+    OverviewPose { x: -31.0, y: 17.6, sx: 90.0, sy: 89.7 },
+    OverviewPose { x: 206.3, y: 18.7, sx: 85.5, sy: 86.9 },
+];
+
+/// Info box font & leading (`tools/hud_overlay/skills.js:156`; UNVERIFIED).
+const DESCRIPTION_SIZE: u32 = 16;
+const DESCRIPTION_LEADING: i32 = -3;
+
+/// Host default hex colours for `InformationBox.SetInfo`, grade badges, and footer tooltips
+/// (`UNVERIFIED` host palette; no game-derived colour table is embedded per `AGENTS.md` rule 1).
+pub const SKILL_COLOR_CURRENT: &str = "#FF9A1F";
+pub const SKILL_COLOR_MAXED: &str = "#4CE05A";
+pub const SKILL_COLOR_LOCKED: &str = "#8A929A";
+pub const SKILL_COLOR_CLASS_MOD: &str = "#33FFFF";
+const SKILL_GRADE_DEFAULT_HEX: &str = "E6F2FA";
+const SKILL_GRADE_BONUS_HEX: &str = "33FFFF";
+const SKILL_TOOLTIP_HEX: &str = "#E6F2FA";
+
+// ------------------------------------------------------------------------------------------------ public types
+
+/// Static localized metadata extracted from [`SkillTreeBundle`] for [`Bl2SkillsDriver`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillsMovieMetadata {
+    pub class_name: String,
+    pub points_title: String,
+    pub portrait_url: String,
+    pub strings: SkillTreeStrings,
+}
+
+impl SkillsMovieMetadata {
+    /// Extracts lightweight display metadata and strings from `bundle` (without cloning SWF bytes).
+    pub fn from_bundle(bundle: &SkillTreeBundle) -> Self {
+        Self {
+            class_name: bundle.class_name.clone(),
+            points_title: bundle.points_title.clone(),
+            portrait_url: bundle.portrait_url.clone(),
+            strings: bundle.strings.clone(),
+        }
+    }
+}
+
+/// Interactive hit-test targets sampled via `getBounds(_root)` and projected through [`Menu3dTilt`]
+/// into `1280x720` stage space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillsHitTarget {
+    /// Top `skills.ActiveAbility` (`Phaselock`) plate.
+    ActionSkill,
+    /// One visible skill cell in the active branch (`skills.Tree{b+1}.SkillRow{t+1}.Cell{c+1}`).
+    SkillNode { tree_idx: usize, node_idx: usize },
+    /// Left carousel arrow (`skills.arrowLeft`).
+    PrevBranch,
+    /// Right carousel arrow (`skills.arrowRight`).
+    NextBranch,
+    /// Top-bar ECHO navigation tab (`header.nav1..nav5`).
+    NavTab(StatusMenuTab),
+    /// Header close button (`header.pcCloseButton`).
+    CloseButton,
+}
+
+/// One projected `1280x720` stage-space hitbox sampled from the live `StatusMenu` `"skills"` frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkillsHitRect {
+    pub target: SkillsHitTarget,
+    pub screen_rect: [f32; 4],
+}
+
+/// Pure 2D perspective-projected branch tween target (`tools/hud_overlay/skills.js:340-350`; UNVERIFIED).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BranchTweenPose {
+    pub x: f64,
+    pub y: f64,
+    pub scale_x: f64,
+    pub scale_y: f64,
+    pub alpha: f64,
+}
+
+/// Computes the 2D-projected carousel pose for branch offset `offset = branch_idx - selected_branch`
+/// (`tools/hud_overlay/skills.js:340-350`; **UNVERIFIED**).
+pub fn branch_tween_pose(offset: i32) -> BranchTweenPose {
+    let off = f64::from(offset);
+    let abs_off = off.abs();
+    let x = 15.0 + 380.0 * off;
+    let y = 17.0;
+    let z = -5500.0 * abs_off;
+    let f = PERSPECTIVE / (PERSPECTIVE - z);
+    let scale = 100.0 * f;
+    BranchTweenPose {
+        x: PROJECTION_X + (x - PROJECTION_X) * f,
+        y: PROJECTION_Y + (y - PROJECTION_Y) * f,
+        scale_x: scale,
+        scale_y: scale * TREE_STRETCH_Y,
+        alpha: 100.0 - 15.0 * abs_off,
+    }
+}
+
+/// Computes `SetBranchProgression` frame (`1..=962`) for `branch_idx` (`tools/hud_overlay/skills.js:255-271`;
+/// **UNVERIFIED**).
+pub fn branch_progress_frame(skills: &MayaSkillTreeState, branch_idx: usize) -> u32 {
+    if !skills.action_skill_unlocked() {
+        return 1;
+    }
+    let Some(branch) = skills.branches().get(branch_idx) else {
+        return 1;
+    };
+    let tier_count = branch.tier_count();
+    if tier_count == 0 {
+        return 1;
+    }
+    let spent = branch.points_spent();
+    let mut required = 0u32;
+    for k in 0..tier_count {
+        let step = branch
+            .tier_unlock_steps
+            .get(k)
+            .copied()
+            .unwrap_or(POINTS_PER_TIER);
+        let next = required.saturating_add(step);
+        let here = PROGRESS_FRAMES[k.min(PROGRESS_FRAMES.len() - 1)];
+        if k + 1 == tier_count || spent < next {
+            if k + 1 == tier_count || next <= required {
+                return here;
+            }
+            let toward = PROGRESS_FRAMES[(k + 1).min(PROGRESS_FRAMES.len() - 1)];
+            let frac = f64::from(spent.saturating_sub(required))
+                / f64::from(next.saturating_sub(required));
+            return (f64::from(here) + f64::from(toward.saturating_sub(here)) * frac).round() as u32;
+        }
+        required = next;
+    }
+    1
+}
+
+/// Builds Scaleform Flash HTML for `InformationBox.SetInfo` matching `tools/hud_overlay/skill_info.js`
+/// (current grade stats, italic *Next Level* `size="15"` preview, locked grey tint, and cyan
+/// Class Mod bonus note; host default hex colours are **UNVERIFIED**).
+pub fn skill_info_html(
+    skill: &SkillNodeDesc,
+    locked: bool,
+    bonus: u8,
+    strings: &SkillTreeStrings,
+) -> String {
+    fn lines_for_grade(stats: &[Vec<SkillStatLine>], grade: usize) -> &[SkillStatLine] {
+        if stats.is_empty() {
+            &[]
+        } else {
+            &stats[grade.min(stats.len() - 1)]
+        }
+    }
+
+    let grade = skill.rank;
+    let stats = &skill.stats_by_grade;
+    let mut blocks: Vec<String> = Vec::new();
+
+    if grade > 0 {
+        // Green only when trained grade is maxed; Class Mod bonuses past max stay orange if base < max.
+        let colour = if grade >= skill.max_rank {
+            SKILL_COLOR_MAXED
+        } else {
+            SKILL_COLOR_CURRENT
+        };
+        let current = lines_for_grade(stats, usize::from(grade) + usize::from(bonus));
+        if !current.is_empty() {
+            let formatted: Vec<String> = current
+                .iter()
+                .map(|line| {
+                    format!(
+                        "{}<font color='{colour}'>{}</font>{}",
+                        line.before, line.number, line.after
+                    )
+                })
+                .collect();
+            blocks.push(formatted.join("\n"));
+        }
+    }
+
+    if grade < skill.max_rank {
+        let next_grade = usize::from(grade) + 1 + if locked { 0 } else { usize::from(bonus) };
+        let next = lines_for_grade(stats, next_grade);
+        if !next.is_empty() {
+            let text: Vec<String> = next
+                .iter()
+                .map(|line| {
+                    let combined = format!("{}{}{}", line.before, line.number, line.after);
+                    combined
+                        .strip_prefix(' ')
+                        .map_or(combined.clone(), str::to_string)
+                })
+                .collect();
+            let colour = if locked {
+                SKILL_COLOR_LOCKED
+            } else {
+                SKILL_COLOR_CURRENT
+            };
+            let next_label = if strings.next_level.is_empty() {
+                "Next Level"
+            } else {
+                strings.next_level.as_str()
+            };
+            blocks.push(format!(
+                "<font size=\"15\" color=\"{colour}\"><i>{next_label}\n{}</i></font>",
+                text.join("\n")
+            ));
+        }
+    }
+
+    let desc = if !skill.description_html.is_empty() {
+        skill.description_html.as_str()
+    } else {
+        skill.summary.as_str()
+    };
+    let mut parts = Vec::with_capacity(1 + blocks.len());
+    parts.push(desc.to_string());
+    parts.extend(blocks);
+    let mut html = parts.join("\n\n");
+
+    if locked {
+        html = format!("<font color=\"{SKILL_COLOR_LOCKED}\">{html}</font>");
+    }
+
+    if bonus > 0 {
+        let tmpl = if strings.class_mod_bonus.is_empty() {
+            "+%n %s from Class Mod"
+        } else {
+            strings.class_mod_bonus.as_str()
+        };
+        let pt_label = if bonus == 1 {
+            if strings.point_singular.is_empty() {
+                "point"
+            } else {
+                strings.point_singular.as_str()
+            }
+        } else if strings.point_plural.is_empty() {
+            "points"
+        } else {
+            strings.point_plural.as_str()
+        };
+        let mut note = tmpl
+            .replace("%n", &bonus.to_string())
+            .replace("%s", pt_label);
+        if grade == 0 {
+            let untrained = if strings.class_mod_untrained.is_empty() {
+                "(Requires at least 1 point invested)"
+            } else {
+                strings.class_mod_untrained.as_str()
+            };
+            note.push('\n');
+            note.push_str(untrained);
+        }
+        html.push_str(&format!(
+            "\n\n<font color='{SKILL_COLOR_CLASS_MOD}'>{note}</font>"
+        ));
+    }
+
+    html
+}
+
+/// Replaces any unexpanded `<StringAliasMap:...>` token in a localized tooltip string with
+/// `fallback_key` (or falls back to `default_label` if empty) so Flash HTML never strips key hints.
+fn format_tooltip_with_key(raw: &str, fallback_key: &str, default_label: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return default_label.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len() + fallback_key.len());
+    let mut rest = trimmed;
+    let mut replaced_any = false;
+    while let Some(start) = rest.find("<StringAliasMap:") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<StringAliasMap:".len()..];
+        if let Some(end) = after.find('>') {
+            out.push_str(fallback_key);
+            rest = &after[end + 1..];
+            replaced_any = true;
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    if !replaced_any && !out.contains('[') {
+        format!("{fallback_key} {out}")
+    } else {
+        out
+    }
+}
+
+/// Deterministic FNV-1a 64-bit hash over `class_mod_title` + `class_mod_bonuses`.
+pub fn hash_class_mod_context(skills: &MayaSkillTreeState) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, byte: u8| {
+        *h ^= u64::from(byte);
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for &b in skills.class_mod_title().as_bytes() {
+        mix(&mut h, b);
+    }
+    mix(&mut h, 0xff);
+    for (id, &bonus) in skills.class_mod_bonuses() {
+        for &b in id.as_bytes() {
+            mix(&mut h, b);
+        }
+        mix(&mut h, 0xfe);
+        mix(&mut h, bonus);
+    }
+    h
+}
+
+// ------------------------------------------------------------------------------------------------ Bl2SkillsDriver
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectedClip {
+    cell_path: String,
+    highlight_path: String,
+    kill_skill: bool,
+}
+
+/// Stateful diff-pushing Scaleform driver for Borderlands 2's native `UI_StatusMenu.StatusMenu`
+/// `"skills"` frame running inside [`RuffleMoviePlayer`].
+pub struct Bl2SkillsDriver {
+    movie: MovieHandle,
+    meta: SkillsMovieMetadata,
+    booted: bool,
+    entered_skills: bool,
+    populated: bool,
+    boot_ticks: u32,
+    has_real_layout: bool,
+    tilt: Menu3dTilt,
+    wrapper_home_y: Option<f64>,
+    last_sync_key: Option<(u64, u64)>,
+    last_class_mod_title: Option<String>,
+    last_points: Option<u32>,
+    last_selected_branch: Option<usize>,
+    last_overview: Option<bool>,
+    selected_clip: Option<SelectedClip>,
+    displayed_progress: [Option<u32>; MAYA_TREE_COUNT],
+    displayed_cell_states: BTreeMap<String, String>,
+    displayed_action_state: Option<u8>,
+    action_ow_icon_created: bool,
+    hovered_nav_tab: Option<usize>,
+    hit_rects: Vec<SkillsHitRect>,
+    settle_frames_remaining: u8,
+    last_frames_stepped: u64,
+    avm_calls_total: u64,
+}
+
+impl Bl2SkillsDriver {
+    /// Creates a new driver bound to a loaded `UI_StatusMenu/StatusMenu.swf` [`MovieHandle`] and
+    /// extracted [`SkillTreeBundle`] metadata.
+    pub fn new(movie: MovieHandle, bundle: &SkillTreeBundle) -> Self {
+        Self::from_metadata(movie, SkillsMovieMetadata::from_bundle(bundle))
+    }
+
+    /// Creates a new driver from explicit [`SkillsMovieMetadata`] (useful for synthetic tests).
+    pub fn from_metadata(movie: MovieHandle, meta: SkillsMovieMetadata) -> Self {
+        Self {
+            movie,
+            meta,
+            booted: false,
+            entered_skills: false,
+            populated: false,
+            boot_ticks: 0,
+            has_real_layout: false,
+            tilt: Menu3dTilt::from_movie_pose(DEFAULT_SKILLS_Y_ROTATION_DEG, 640.0, 360.0),
+            wrapper_home_y: None,
+            last_sync_key: None,
+            last_class_mod_title: None,
+            last_points: None,
+            last_selected_branch: None,
+            last_overview: None,
+            selected_clip: None,
+            displayed_progress: [None; MAYA_TREE_COUNT],
+            displayed_cell_states: BTreeMap::new(),
+            displayed_action_state: None,
+            action_ow_icon_created: false,
+            hovered_nav_tab: None,
+            hit_rects: Vec::new(),
+            settle_frames_remaining: 0,
+            last_frames_stepped: 0,
+            avm_calls_total: 0,
+        }
+    }
+
+    /// Underlying [`MovieHandle`] driven by this Skills driver.
+    pub const fn movie(&self) -> MovieHandle {
+        self.movie
+    }
+
+    /// True once `_root.gotoAndStop("skills")` has run and `skills.Tree1..Tree3` have initialized
+    /// and been populated.
+    pub const fn is_booted(&self) -> bool {
+        self.booted
+    }
+
+    /// Current stage-space 3D ECHO perspective tilt (`skills._yrotation` ~ 7.24 deg, `_x`, `_y`).
+    pub const fn menu_tilt(&self) -> Menu3dTilt {
+        self.tilt
+    }
+
+    /// Cumulative AVM1 bridge calls issued by this driver (used by diff-skip unit tests).
+    pub const fn avm_calls_total(&self) -> u64 {
+        self.avm_calls_total
+    }
+
+    /// True while booting or while `TweenBranch`/`TweenZPos`/icon loads are settling. Once `false`,
+    /// `WindowedUiLayer` reuses the cached GPU texture indefinitely at 0 Ruffle renders/frame.
+    pub const fn needs_settle_frames(&self) -> bool {
+        !self.booted || self.settle_frames_remaining > 0
+    }
+
+    /// Forces at least `frames` additional settle renders (e.g. after header hover change).
+    pub fn bump_settle_frames(&mut self, frames: u8) {
+        self.settle_frames_remaining = self.settle_frames_remaining.max(frames);
+    }
+
+    /// Currently projected `1280x720` stage-space hit targets sampled from `getBounds(_root)`.
+    pub fn hit_rects(&self) -> &[SkillsHitRect] {
+        &self.hit_rects
+    }
+
+    /// Currently hovered header navigation tab index (`0..5`), if any.
+    pub const fn hovered_nav_tab(&self) -> Option<usize> {
+        self.hovered_nav_tab
+    }
+
+    /// Hit-tests `1280x720` stage coordinates `(stage_x, stage_y)` against live projected `getBounds`
+    /// targets in reverse stacking order (close button / header nav / arrows / skill cells above
+    /// `ActiveAbility`).
+    pub fn hit_test(&self, stage_x: f32, stage_y: f32) -> Option<SkillsHitTarget> {
+        if !stage_x.is_finite() || !stage_y.is_finite() {
+            return None;
+        }
+        for hit in self.hit_rects.iter().rev() {
+            if point_in_rect(stage_x, stage_y, hit.screen_rect) {
+                return Some(hit.target);
+            }
+        }
+        None
+    }
+
+    /// Drives header tab hover frames (`header.nav1..nav5`, skipping `Skills` = `nav4` which stays
+    /// `"selected"`). Returns `true` if hover state changed.
+    pub fn set_hovered_nav_tab(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        tab_index: Option<usize>,
+    ) -> Result<bool, MovieError> {
+        if !self.booted {
+            return Ok(false);
+        }
+        let next = tab_index.filter(|&i| i < 5 && i != StatusMenuTab::Skills.index());
+        if self.hovered_nav_tab == next {
+            return Ok(false);
+        }
+        if let Some(prev) = self.hovered_nav_tab.take() {
+            let _ = self.goto_and_stop_label(player, Some(&format!("header.nav{}", prev + 1)), "up");
+        }
+        if let Some(idx) = next {
+            let _ = self.goto_and_stop_label(player, Some(&format!("header.nav{}", idx + 1)), "over");
+            self.hovered_nav_tab = Some(idx);
+        }
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        Ok(true)
+    }
+
+    /// Advances the `StatusMenu` movie by `delta_seconds`, completes boot if needed, and diff-pushes
+    /// `skills`. Returns `Ok(true)` once booted and synced.
+    pub fn tick(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        skills: &MayaSkillTreeState,
+        delta_seconds: f32,
+    ) -> Result<bool, MovieError> {
+        let _ = player.advance(self.movie, delta_seconds)?;
+        self.sync_after_advance(player, skills)
+    }
+
+    /// Completes boot if needed and diff-pushes `skills` after the caller has already advanced the
+    /// movie once (used by [`crate::play::ui_layer::WindowedUiLayer`]).
+    ///
+    /// When already booted, settled (`settle_frames_remaining == 0`), and
+    /// `(skills.revision(), hash_class_mod_context(skills))` is unchanged, issues **0 AVM1 calls**.
+    pub fn sync_after_advance(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        skills: &MayaSkillTreeState,
+    ) -> Result<bool, MovieError> {
+        if !self.booted {
+            self.try_boot(player, skills)?;
+        }
+        if !self.booted {
+            return Ok(false);
+        }
+
+        let sync_key = (skills.revision(), hash_class_mod_context(skills));
+        let state_changed = self.last_sync_key != Some(sync_key);
+        if !state_changed && self.settle_frames_remaining == 0 {
+            return Ok(true);
+        }
+
+        let stepped = player
+            .frames_stepped(self.movie)
+            .unwrap_or(self.last_frames_stepped);
+        let frame_advanced = stepped != self.last_frames_stepped;
+        self.last_frames_stepped = stepped;
+
+        if state_changed {
+            let is_initial = self.last_sync_key.is_none();
+            // Always pass `immediate = false` to `TweenBranch` (matching `skills.js:491`) so
+            // Scaleform's `TweenBranch` executes cleanly on initial populate as well as transitions.
+            let transition_triggered = self.sync_state_inner(player, skills, false)?;
+            self.last_sync_key = Some(sync_key);
+            if is_initial || transition_triggered {
+                self.settle_frames_remaining =
+                    self.settle_frames_remaining.max(SKILLS_TRANSITION_SETTLE_FRAMES);
+            } else {
+                self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+            }
+            if self.has_real_layout {
+                self.refresh_hit_targets(player, skills)?;
+            }
+            return Ok(true);
+        }
+
+        // Settling an active tween (`TweenBranch` / `TweenZPos` / icon `loadMovie`).
+        if frame_advanced {
+            self.settle_frames_remaining = self.settle_frames_remaining.saturating_sub(1);
+            if self.settle_frames_remaining == 0 {
+                // Guarantee CLIK `Tween` animations reach their exact target pose before sampling `getBounds`.
+                for tree in ["skills.Tree1", "skills.Tree2", "skills.Tree3"] {
+                    let _ = self.invoke_raw(player, &format!("{tree}.tweenEnd"), &[AsValue::Bool(true)]);
+                }
+            }
+            if self.has_real_layout {
+                self.update_3d_tilt(player)?;
+                if !skills.is_overview_mode() {
+                    self.apply_info_card(player)?;
+                } else {
+                    self.apply_plate(player)?;
+                }
+                if self.settle_frames_remaining == 0 {
+                    self.refresh_hit_targets(player, skills)?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Runs the boot sequence for `UI_StatusMenu.StatusMenu` `"skills"` frame:
+    /// 1. Waits until `_framesloaded >= _totalframes`.
+    /// 2. Calls `_root.gotoAndStop("skills")`.
+    /// 3. Waits until `skills.Tree1._x`, `skills.Tree2._x`, `skills.Tree3._x` are finite numbers.
+    /// 4. Populates character/points/layout/branches/highlights/info card and marks `booted = true`.
+    pub fn try_boot(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        skills: &MayaSkillTreeState,
+    ) -> Result<bool, MovieError> {
+        if self.booted {
+            return Ok(true);
+        }
+        self.boot_ticks = self.boot_ticks.saturating_add(1);
+        let total = self.get_number(player, "_totalframes")?;
+        let loaded = self.get_number(player, "_framesloaded")?;
+        if !total.is_finite() || total <= 0.0 || !loaded.is_finite() || loaded < total {
+            return Ok(false);
+        }
+
+        if !self.entered_skills {
+            self.goto_and_stop_label(player, None, "skills")?;
+            self.entered_skills = true;
+        }
+
+        let skills_tf = self.get_number(player, "skills._totalframes")?;
+        let skills_cf = self.get_number(player, "skills._currentframe")?;
+        let multi_frame_skills = skills_tf.is_finite() && skills_tf > 1.0;
+        if multi_frame_skills && (!skills_cf.is_finite() || skills_cf < skills_tf) {
+            if self.boot_ticks < SKILLS_PREWARM_FRAMES {
+                return Ok(false);
+            }
+            return Err(MovieError::Backend(
+                "StatusMenu skills clip did not reach its final frame within boot budget"
+                    .to_string(),
+            ));
+        }
+
+        let t1 = self.get_number(player, "skills.Tree1._x")?;
+        let t2 = self.get_number(player, "skills.Tree2._x")?;
+        let t3 = self.get_number(player, "skills.Tree3._x")?;
+        if !(t1.is_finite() && t2.is_finite() && t3.is_finite()) {
+            if self.boot_ticks < SKILLS_PREWARM_FRAMES {
+                return Ok(false);
+            }
+            return Err(MovieError::Backend(
+                "StatusMenu skills frame did not initialize skills.Tree1..Tree3 within boot budget"
+                    .to_string(),
+            ));
+        }
+        if multi_frame_skills {
+            // Wait until Tree1..Tree3 have also reached their final timeline frame so `TweenBranch`
+            // and `SetCharacter` portrait clips are never overwritten by opening intro frames.
+            for tree in ["skills.Tree1", "skills.Tree2", "skills.Tree3"] {
+                let tf = self.get_number(player, &format!("{tree}._totalframes"))?;
+                let cf = self.get_number(player, &format!("{tree}._currentframe"))?;
+                if tf.is_finite()
+                    && tf > 1.0
+                    && (!cf.is_finite() || cf < tf)
+                    && self.boot_ticks < SKILLS_PREWARM_FRAMES
+                {
+                    return Ok(false);
+                }
+            }
+        }
+
+        // Finish any opening `_yrotation` tween on `skills` (`skills._yrotation` -> 7.24 deg)
+        // deterministically via CLIK `tweenEnd(true)`, matching `Bl2InventoryDriver`.
+        let _ = self.invoke_raw(player, "skills.tweenEnd", &[AsValue::Bool(true)]);
+        if !self.populated {
+            self.populate_once(player, skills)?;
+            self.populated = true;
+        }
+        self.booted = true;
+        Ok(true)
+    }
+
+    // -------------------------------------------------------------------------------------------- populate & layout
+
+    fn populate_once(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        skills: &MayaSkillTreeState,
+    ) -> Result<(), MovieError> {
+        // 1. Character plate, initial points, clear default movie placeholder cells.
+        self.invoke_raw(
+            player,
+            "skills.SetCharacter",
+            &[
+                AsValue::String(skills.class_mod_title().to_string()),
+                AsValue::String(self.meta.class_name.clone()),
+                AsValue::String(self.meta.portrait_url.clone()),
+            ],
+        )?;
+        if !self.meta.portrait_url.is_empty() {
+            let _ = self.invoke_raw(
+                player,
+                "skills.InformationBox.portrait.container.loadMovie",
+                &[AsValue::String(self.meta.portrait_url.clone())],
+            );
+        }
+        self.last_class_mod_title = Some(skills.class_mod_title().to_string());
+
+        self.invoke_raw(
+            player,
+            "skills.SetSkillPoints",
+            &[AsValue::Number(f64::from(skills.available_points()))],
+        )?;
+        self.last_points = Some(skills.available_points());
+
+        self.invoke_raw(player, "skills.SetAllSkillIconsInvisible", &[])?;
+
+        // 2. Apply SKILLS_LAYOUT, highlight header.nav4 (`Skills`), read 3D tilt, fit plate + info card.
+        self.apply_skills_layout(player)?;
+
+        // 3. Populate tree names, visible cells, and reset all Highlight clips to `"up"`.
+        for (branch_idx, branch) in skills.branches().iter().enumerate() {
+            self.invoke_raw(
+                player,
+                "skills.SetTreeName",
+                &[
+                    AsValue::Number(branch_idx as f64),
+                    AsValue::String(branch.name.clone()),
+                ],
+            )?;
+            for node in &branch.nodes {
+                self.invoke_raw(
+                    player,
+                    "skills.SetCellVisible",
+                    &[
+                        AsValue::Number(branch_idx as f64),
+                        AsValue::Number(node.tier as f64),
+                        AsValue::Number(node.column as f64),
+                    ],
+                )?;
+                let hl = Self::highlight_path(branch_idx, node.tier, node.column);
+                let _ = self.goto_and_stop_label(player, Some(&hl), "up");
+            }
+        }
+        let _ = self.goto_and_stop_label(player, Some("skills.ActiveAbility.highlight"), "up");
+
+        let points_title = if self.meta.points_title.is_empty() {
+            "SKILL POINTS"
+        } else {
+            self.meta.points_title.as_str()
+        };
+        self.invoke_raw(
+            player,
+            "skills.InformationBox.SetRemainingPointsTitle",
+            &[AsValue::String(points_title.to_string())],
+        )?;
+        Ok(())
+    }
+
+    fn apply_skills_layout(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        self.set_bool(player, "ring._visible", false)?;
+
+        self.set_number(player, "header._xscale", HEADER_SCALE * 100.0)?;
+        self.set_number(player, "header._yscale", HEADER_SCALE * 100.0)?;
+        if let Some(hb) = self.read_bounds_root(player, "header")? {
+            self.has_real_layout = true;
+            self.move_clip(
+                player,
+                "header",
+                None,
+                HEADER_CENTRE_X - (hb.x_min + hb.x_max) * 0.5,
+                HEADER_DY,
+            )?;
+        }
+
+        // Highlight `header.nav4` (`Skills`) cleanly as selected.
+        for candidate in StatusMenuTab::ALL {
+            let frame = if candidate == StatusMenuTab::Skills {
+                "selected"
+            } else {
+                "up"
+            };
+            let clip = format!("header.{}", candidate.nav_clip_name());
+            let _ = self.goto_and_stop_label(player, Some(&clip), frame);
+        }
+        let _ = self.set_string(player, "activeTab", StatusMenuTab::Skills.frame_label());
+
+        self.move_clip(player, "skills", None, TREES_DX, TREES_DY)?;
+        self.move_clip(player, "tooltips", None, HINT_DX, HINT_DY)?;
+
+        self.update_3d_tilt(player)?;
+        self.apply_info_card(player)?;
+        Ok(())
+    }
+
+    fn update_3d_tilt(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        let yrot = self.get_number(player, "skills._yrotation")?;
+        let ox = self.get_number(player, "skills._x")?;
+        let oy = self.get_number(player, "skills._y")?;
+        let deg = if yrot.is_finite() && yrot.abs() > 0.01 {
+            yrot
+        } else {
+            DEFAULT_SKILLS_Y_ROTATION_DEG
+        };
+        let x = if ox.is_finite() { ox } else { 640.0 };
+        let y = if oy.is_finite() { oy } else { 360.0 };
+        self.tilt = Menu3dTilt::from_movie_pose(deg, x, y);
+        Ok(())
+    }
+
+    fn apply_plate(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        let raw_scale = self.get_number(player, "skills._xscale")?;
+        let scale = if raw_scale.is_finite() && raw_scale.abs() > 1.0e-3 {
+            raw_scale / 100.0
+        } else {
+            1.0
+        };
+        let plate = "skills.ActiveAbility";
+        self.set_number(player, &format!("{plate}._x"), PLATE_HOME_X + PLATE_DX / scale)?;
+        self.set_number(player, &format!("{plate}._y"), PLATE_HOME_Y + PLATE_DY / scale)?;
+        self.set_number(player, &format!("{plate}._xscale"), PLATE_SCALE_X)?;
+        self.set_number(player, &format!("{plate}._yscale"), PLATE_SCALE_Y)?;
+        let depth = self.invoke_number(player, &format!("{plate}.getDepth"), &[])?;
+        if !depth.is_finite() || (depth - PLATE_DEPTH).abs() > 0.5 {
+            self.invoke_raw(
+                player,
+                &format!("{plate}.swapDepths"),
+                &[AsValue::Number(PLATE_DEPTH)],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn apply_info_card(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        self.apply_plate(player)?;
+        let info = "skills.InformationBox";
+        let wrapper = "skills.InformationBox.infoWrapper";
+        let bkgd = "skills.InformationBox.infoWrapper.DescriptionBkgd";
+
+        if self.wrapper_home_y.is_none() {
+            let y = self.get_number(player, &format!("{wrapper}._y"))?;
+            if y.is_finite() {
+                self.wrapper_home_y = Some(y);
+            }
+        }
+        if let Some(home_y) = self.wrapper_home_y {
+            let info_ys = self.get_number(player, &format!("{info}._yscale"))?;
+            let skills_xs = self.get_number(player, "skills._xscale")?;
+            let iy = if info_ys.is_finite() && info_ys.abs() > 1.0e-3 {
+                info_ys / 100.0
+            } else {
+                1.0
+            };
+            let sx = if skills_xs.is_finite() && skills_xs.abs() > 1.0e-3 {
+                skills_xs / 100.0
+            } else {
+                1.0
+            };
+            let unit = iy * sx;
+            if unit.is_finite() && unit.abs() > 1.0e-3 {
+                self.set_number(player, &format!("{wrapper}._y"), home_y + PLATE_UP / unit)?;
+            }
+        }
+
+        let Some(b) = self.read_bounds_root(player, bkgd)? else {
+            return Ok(());
+        };
+        if b.width() <= 0.0 {
+            return Ok(());
+        }
+        self.has_real_layout = true;
+        let (mr_x, _) = self.tilt.to_movie(CARD_LEFT + CARD_WIDTH, CARD_TOP);
+        let (ml_x, _) = self.tilt.to_movie(CARD_LEFT, CARD_TOP);
+        let movie_width = mr_x - ml_x;
+        let bounds_width = movie_width / CARD_BOUNDS_SHARE;
+        if (b.width() - bounds_width).abs() > 1.5 {
+            let factor = bounds_width / b.width();
+            if factor > 0.3 && factor < 4.0 {
+                let cur_xs = self.get_number(player, &format!("{info}._xscale"))?;
+                let cur_ys = self.get_number(player, &format!("{info}._yscale"))?;
+                if cur_xs.is_finite() && cur_ys.is_finite() {
+                    self.set_number(player, &format!("{info}._xscale"), cur_xs * factor)?;
+                    self.set_number(
+                        player,
+                        &format!("{info}._yscale"),
+                        cur_ys * factor * CARD_Y_STRETCH,
+                    )?;
+                }
+            }
+        }
+        let Some(f) = self.read_bounds_root(player, bkgd)? else {
+            return Ok(());
+        };
+        let (tl_x, tl_y) = self.tilt.to_movie(CARD_LEFT, CARD_TOP);
+        let dx = tl_x - CARD_INSET_LEFT * bounds_width - f.x_min;
+        let dy = tl_y - CARD_INSET_TOP * bounds_width - f.y_min;
+        if dx.abs() > 1.0 || dy.abs() > 1.0 {
+            self.move_clip(player, info, Some("skills"), dx, dy)?;
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------------------------- state sync
+
+    fn sync_state_inner(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        skills: &MayaSkillTreeState,
+        immediate: bool,
+    ) -> Result<bool, MovieError> {
+        let mut transition_triggered = false;
+
+        // 1. Character Class Mod title & skill point counter.
+        if self.last_class_mod_title.as_deref() != Some(skills.class_mod_title()) {
+            self.invoke_raw(
+                player,
+                "skills.SetCharacter",
+                &[
+                    AsValue::String(skills.class_mod_title().to_string()),
+                    AsValue::String(self.meta.class_name.clone()),
+                    AsValue::String(self.meta.portrait_url.clone()),
+                ],
+            )?;
+            if !self.meta.portrait_url.is_empty() {
+                let _ = self.invoke_raw(
+                    player,
+                    "skills.InformationBox.portrait.container.loadMovie",
+                    &[AsValue::String(self.meta.portrait_url.clone())],
+                );
+            }
+            self.last_class_mod_title = Some(skills.class_mod_title().to_string());
+        }
+
+        if self.last_points != Some(skills.available_points()) {
+            self.invoke_raw(
+                player,
+                "skills.SetSkillPoints",
+                &[AsValue::Number(f64::from(skills.available_points()))],
+            )?;
+            self.last_points = Some(skills.available_points());
+        }
+
+        // 2. Render branch progress bars, cell states, icon SWFs, Class Mod cyan overclocked badges,
+        //    and ActiveAbility BackgroundState + untinted `owIcon`.
+        self.render_ranks(player, skills)?;
+
+        // 3. Overview toggle vs 3D branch carousel.
+        let overview = skills.is_overview_mode();
+        let selected_branch = skills.selected_tree().min(MAYA_TREE_COUNT - 1);
+        let overview_changed = self.last_overview != Some(overview);
+        let branch_changed = self.last_selected_branch != Some(selected_branch);
+
+        if overview_changed {
+            self.set_bool(player, "skills.InformationBox._visible", !overview)?;
+            self.set_bool(player, "skills.arrowLeft._visible", !overview)?;
+            self.set_bool(player, "skills.arrowRight._visible", !overview)?;
+            transition_triggered = true;
+        }
+
+        if overview_changed || branch_changed {
+            if overview {
+                self.update_overview(player, selected_branch, immediate)?;
+            } else {
+                self.update_branch(player, selected_branch, immediate)?;
+            }
+            self.last_overview = Some(overview);
+            self.last_selected_branch = Some(selected_branch);
+            transition_triggered = true;
+        }
+
+        // 4. Cell alpha dimming for locked tiers in Overview mode (`_alpha = 55`, else `100`).
+        for (branch_idx, branch) in skills.branches().iter().enumerate() {
+            for node in &branch.nodes {
+                let open = skills.is_tier_unlocked(branch_idx, node.tier);
+                let cell = Self::cell_path(branch_idx, node.tier, node.column);
+                let alpha = if overview && !open {
+                    OVERVIEW_LOCKED_ALPHA
+                } else {
+                    100.0
+                };
+                self.set_number(player, &format!("{cell}._alpha"), alpha)?;
+            }
+        }
+
+        // 5. Selection highlight (`over` / `over_KillSkill` + `TweenZPos(200, 0.2)`), InfoBox, tooltips.
+        let sel_changed = self.sync_selection(player, skills, overview)?;
+        transition_triggered |= sel_changed;
+
+        self.sync_tooltips(player, skills, overview)?;
+        Ok(transition_triggered)
+    }
+
+    fn render_ranks(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        skills: &MayaSkillTreeState,
+    ) -> Result<(), MovieError> {
+        for (branch_idx, branch) in skills.branches().iter().enumerate() {
+            let frame = branch_progress_frame(skills, branch_idx);
+            if self.displayed_progress[branch_idx] != Some(frame) {
+                self.invoke_raw(
+                    player,
+                    "skills.SetBranchProgression",
+                    &[AsValue::Number(branch_idx as f64), AsValue::Number(f64::from(frame))],
+                )?;
+                self.displayed_progress[branch_idx] = Some(frame);
+            }
+
+            for node in &branch.nodes {
+                let open = skills.is_tier_unlocked(branch_idx, node.tier);
+                let status = if node.rank >= node.max_rank {
+                    "maxed"
+                } else if node.rank > 0 {
+                    "some"
+                } else if open {
+                    "enabled"
+                } else {
+                    "disabled"
+                };
+                let state = if node.is_kill_skill {
+                    format!("KillSkill_{status}")
+                } else {
+                    status.to_string()
+                };
+                let cell = Self::cell_path(branch_idx, node.tier, node.column);
+                if self.displayed_cell_states.get(&cell).map(String::as_str) != Some(state.as_str())
+                {
+                    self.invoke_raw(
+                        player,
+                        &format!("{cell}.SetState"),
+                        &[AsValue::String(state.clone())],
+                    )?;
+                    if !node.icon_url.is_empty() {
+                        self.invoke_raw(
+                            player,
+                            &format!("{cell}.iconContainer.loadMovie"),
+                            &[AsValue::String(node.icon_url.clone())],
+                        )?;
+                    }
+                    self.displayed_cell_states.insert(cell.clone(), state);
+                }
+
+                // Class Mod bonuses apply once at least 1 skill point is invested.
+                let bonus = if node.rank > 0 {
+                    skills.skill_bonus(&node.id)
+                } else {
+                    0
+                };
+                self.set_bool(player, &format!("{cell}.overclocked._visible"), bonus > 0)?;
+                if status != "disabled" {
+                    let effective_rank = u16::from(node.rank) + u16::from(bonus);
+                    let colour = (bonus > 0).then_some(SKILL_GRADE_BONUS_HEX);
+                    self.set_grade_text(
+                        player,
+                        &format!("{cell}.points"),
+                        &format!("{effective_rank}/{}", node.max_rank),
+                        colour,
+                    )?;
+                }
+            }
+        }
+
+        // ActiveAbility (`Phaselock`) plate: frames 1..=4 + untinted `owIcon` for frames > 1.
+        let action = skills.action_skill();
+        let grade = action.rank.min(action.max_rank);
+        let points = skills.available_points();
+        let action_state: u8 = if grade >= action.max_rank {
+            4
+        } else if grade > 0 {
+            3
+        } else if points > 0 {
+            2
+        } else {
+            1
+        };
+        let action_bg = "skills.ActiveAbility.BackgroundState";
+        if self.displayed_action_state != Some(action_state) {
+            self.invoke_raw(
+                player,
+                &format!("{action_bg}.gotoAndStop"),
+                &[AsValue::Number(f64::from(action_state))],
+            )?;
+            let tinted = format!("{action_bg}.iconContainer");
+            let plain = format!("{action_bg}.owIcon");
+            if action_state > 1 && !self.action_ow_icon_created {
+                self.invoke_raw(
+                    player,
+                    &format!("{action_bg}.createEmptyMovieClip"),
+                    &[AsValue::String("owIcon".to_string()), AsValue::Number(6.0)],
+                )?;
+                for key in ["_x", "_y", "_xscale", "_yscale"] {
+                    let val = self.get_number(player, &format!("{tinted}.{key}"))?;
+                    if val.is_finite() {
+                        self.set_number(player, &format!("{plain}.{key}"), val)?;
+                    }
+                }
+                self.action_ow_icon_created = true;
+            }
+            let use_plain = action_state > 1;
+            self.set_bool(player, &format!("{tinted}._visible"), !use_plain)?;
+            if self.action_ow_icon_created {
+                self.set_bool(player, &format!("{plain}._visible"), use_plain)?;
+            }
+            let target = if use_plain { &plain } else { &tinted };
+            if !action.icon_url.is_empty() {
+                self.invoke_raw(
+                    player,
+                    &format!("{target}.loadMovie"),
+                    &[AsValue::String(action.icon_url.clone())],
+                )?;
+            }
+            self.displayed_action_state = Some(action_state);
+        }
+        if grade > 0 || points > 0 {
+            self.set_grade_text(
+                player,
+                &format!("{action_bg}.points"),
+                &format!("{grade}/{}", action.max_rank),
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn update_branch(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        selected_branch: usize,
+        immediate: bool,
+    ) -> Result<(), MovieError> {
+        self.invoke_raw(
+            player,
+            "skills.BubbleSortBranchDepths",
+            &[AsValue::Number((selected_branch + 1) as f64)],
+        )?;
+        for i in 0..MAYA_TREE_COUNT {
+            let pose = branch_tween_pose(i as i32 - selected_branch as i32);
+            self.invoke_raw(
+                player,
+                "skills.TweenBranch",
+                &[
+                    AsValue::Number((i + 1) as f64),
+                    AsValue::Bool(immediate),
+                    AsValue::Number(0.3),
+                    AsValue::Number(pose.x),
+                    AsValue::Number(pose.y),
+                    AsValue::Number(0.0),
+                    AsValue::Number(pose.scale_x),
+                    AsValue::Number(pose.scale_y),
+                    AsValue::Number(pose.alpha),
+                ],
+            )?;
+            // Tree left of the selected one sits behind the Siren plate in BL2.
+            self.set_bool(
+                player,
+                &format!("skills.Tree{}.TreeName._visible", i + 1),
+                i >= selected_branch,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn update_overview(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        selected_branch: usize,
+        immediate: bool,
+    ) -> Result<(), MovieError> {
+        self.invoke_raw(
+            player,
+            "skills.BubbleSortBranchDepths",
+            &[AsValue::Number((selected_branch + 1) as f64)],
+        )?;
+        for (i, pose) in OVERVIEW_POSES.iter().enumerate() {
+            self.invoke_raw(
+                player,
+                "skills.TweenBranch",
+                &[
+                    AsValue::Number((i + 1) as f64),
+                    AsValue::Bool(immediate),
+                    AsValue::Number(0.3),
+                    AsValue::Number(pose.x + OVERVIEW_SHIFT_X),
+                    AsValue::Number(pose.y + OVERVIEW_SHIFT_Y),
+                    AsValue::Number(0.0),
+                    AsValue::Number(pose.sx),
+                    AsValue::Number(pose.sy),
+                    AsValue::Number(100.0),
+                ],
+            )?;
+            self.set_bool(
+                player,
+                &format!("skills.Tree{}.TreeName._visible", i + 1),
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn sync_selection(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        skills: &MayaSkillTreeState,
+        overview: bool,
+    ) -> Result<bool, MovieError> {
+        if overview {
+            let mut changed = false;
+            if let Some(prev) = self.selected_clip.take() {
+                let _ = self.goto_and_stop_label(player, Some(&prev.highlight_path), "up");
+                self.invoke_raw(
+                    player,
+                    &format!("{}.TweenZPos", prev.cell_path),
+                    &[AsValue::Number(0.0), AsValue::Number(0.2)],
+                )?;
+                changed = true;
+            }
+            self.apply_plate(player)?;
+            return Ok(changed);
+        }
+
+        let (next_clip, selected_node, locked, bonus) = if skills.is_action_skill_selected() {
+            (
+                SelectedClip {
+                    cell_path: "skills.ActiveAbility".to_string(),
+                    highlight_path: "skills.ActiveAbility.highlight".to_string(),
+                    kill_skill: skills.action_skill().is_kill_skill,
+                },
+                skills.action_skill(),
+                false,
+                0u8,
+            )
+        } else {
+            let b_idx = skills.selected_tree().min(MAYA_TREE_COUNT - 1);
+            let branch = &skills.branches()[b_idx];
+            if let Some(node) = branch.nodes.get(skills.cursor_index()) {
+                let locked = !skills.is_tier_unlocked(b_idx, node.tier);
+                let bonus = skills.skill_bonus(&node.id);
+                (
+                    SelectedClip {
+                        cell_path: Self::cell_path(b_idx, node.tier, node.column),
+                        highlight_path: Self::highlight_path(b_idx, node.tier, node.column),
+                        kill_skill: node.is_kill_skill,
+                    },
+                    node,
+                    locked,
+                    bonus,
+                )
+            } else {
+                (
+                    SelectedClip {
+                        cell_path: "skills.ActiveAbility".to_string(),
+                        highlight_path: "skills.ActiveAbility.highlight".to_string(),
+                        kill_skill: skills.action_skill().is_kill_skill,
+                    },
+                    skills.action_skill(),
+                    false,
+                    0u8,
+                )
+            }
+        };
+
+        let mut clip_changed = false;
+        if self.selected_clip.as_ref() != Some(&next_clip) {
+            if let Some(prev) = self.selected_clip.take() {
+                let _ = self.goto_and_stop_label(player, Some(&prev.highlight_path), "up");
+                self.invoke_raw(
+                    player,
+                    &format!("{}.TweenZPos", prev.cell_path),
+                    &[AsValue::Number(0.0), AsValue::Number(0.2)],
+                )?;
+            }
+            let hl_frame = if next_clip.kill_skill {
+                "over_KillSkill"
+            } else {
+                "over"
+            };
+            let _ = self.goto_and_stop_label(player, Some(&next_clip.highlight_path), hl_frame);
+            self.invoke_raw(
+                player,
+                &format!("{}.TweenZPos", next_clip.cell_path),
+                &[AsValue::Number(200.0), AsValue::Number(0.2)],
+            )?;
+            self.selected_clip = Some(next_clip);
+            clip_changed = true;
+        }
+
+        // Re-assert plate + info card fit and populate `InformationBox.SetInfo` + `$WillowBody` name.
+        self.apply_info_card(player)?;
+        let body_html = skill_info_html(selected_node, locked, bonus, &self.meta.strings);
+        let wrapped_desc = format!(
+            "<textformat leading=\"{DESCRIPTION_LEADING}\"><font face=\"$WillowBody\" size=\"{DESCRIPTION_SIZE}\">{body_html}</font></textformat>"
+        );
+        self.invoke_raw(
+            player,
+            "skills.InformationBox.SetInfo",
+            &[
+                AsValue::String(selected_node.name.clone()),
+                AsValue::String(wrapped_desc),
+            ],
+        )?;
+        let escaped_name = escape_flash_html(&selected_node.name);
+        self.set_string(
+            player,
+            "skills.InformationBox.infoWrapper.SkillName.htmlText",
+            &format!("<font face=\"$WillowBody\">{escaped_name}</font>"),
+        )?;
+        Ok(clip_changed)
+    }
+
+    fn sync_tooltips(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        skills: &MayaSkillTreeState,
+        overview: bool,
+    ) -> Result<(), MovieError> {
+        let can_spend = if overview {
+            false
+        } else if skills.is_action_skill_selected() {
+            skills
+                .can_allocate_node(crate::inventory_movie::ACTION_SKILL_TREE_INDEX, 0)
+                .is_ok()
+        } else {
+            skills
+                .can_allocate_node(skills.selected_tree(), skills.cursor_index())
+                .is_ok()
+        };
+
+        let spend_label = format_tooltip_with_key(
+            &self.meta.strings.spend_point,
+            "[Enter]",
+            "[Enter] Spend Point",
+        );
+        let overview_label = format_tooltip_with_key(
+            &self.meta.strings.overview,
+            "[Q]",
+            "[Q] Toggle Overview",
+        );
+        let close_label = format_tooltip_with_key(
+            &self.meta.strings.close,
+            "[Esc]",
+            "[Esc] Close",
+        );
+
+        let mut tips: Vec<&str> = Vec::with_capacity(4);
+        if can_spend {
+            tips.push(spend_label.as_str());
+        }
+        tips.push(overview_label.as_str());
+        if skills.total_points_spent() > 0 {
+            tips.push("[R] Respec");
+        }
+        tips.push(close_label.as_str());
+
+        let html = format!(
+            "<font face=\"$WillowBody\" size=\"15\" color=\"{SKILL_TOOLTIP_HEX}\">{}</font>",
+            tips.join("   ")
+        );
+        self.set_string(player, "tooltips.tooltips.htmlText", &html)
+    }
+
+    fn set_grade_text(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: &str,
+        colour_override: Option<&str>,
+    ) -> Result<(), MovieError> {
+        let color_hex = match colour_override {
+            Some(c) => c.to_string(),
+            None => {
+                let raw = self.get_number(player, &format!("{path}.textColor"))?;
+                if raw.is_finite() && raw > 0.0 {
+                    format!("{:06x}", (raw as u32) & 0x00FF_FFFF)
+                } else {
+                    SKILL_GRADE_DEFAULT_HEX.to_string()
+                }
+            }
+        };
+        self.set_bool(player, &format!("{path}.html"), true)?;
+        self.set_string(
+            player,
+            &format!("{path}.htmlText"),
+            &format!("<font face=\"$WillowBody\" size=\"13\" color=\"#{color_hex}\">{value}</font>"),
+        )
+    }
+
+    // -------------------------------------------------------------------------------------------- getBounds hit-testing
+
+    /// Samples `getBounds(_root)` across `ActiveAbility`, active branch skill cells, carousel arrows,
+    /// header nav tabs, and close button, projecting each through `self.tilt` into `1280x720` stage
+    /// space (`tools/hud_overlay/skills.js:394-426`).
+    pub fn refresh_hit_targets(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        skills: &MayaSkillTreeState,
+    ) -> Result<(), MovieError> {
+        self.hit_rects.clear();
+        let overview = skills.is_overview_mode();
+
+        if !overview {
+            // ActiveAbility goes first so skill cells stack ABOVE it (reverse-checked in `hit_test`).
+            if let Some(b) = self.read_bounds_root(player, "skills.ActiveAbility")? {
+                self.hit_rects.push(SkillsHitRect {
+                    target: SkillsHitTarget::ActionSkill,
+                    screen_rect: self.tilt.project_rect_f32(b),
+                });
+            }
+            let b_idx = skills.selected_tree().min(MAYA_TREE_COUNT - 1);
+            for (node_idx, node) in skills.branches()[b_idx].nodes.iter().enumerate() {
+                let cell = Self::cell_path(b_idx, node.tier, node.column);
+                if let Some(b) = self.read_bounds_root(player, &cell)? {
+                    self.hit_rects.push(SkillsHitRect {
+                        target: SkillsHitTarget::SkillNode {
+                            tree_idx: b_idx,
+                            node_idx,
+                        },
+                        screen_rect: self.tilt.project_rect_f32(b),
+                    });
+                }
+            }
+            if let Some(b) = self.read_bounds_root(player, "skills.arrowLeft")? {
+                self.hit_rects.push(SkillsHitRect {
+                    target: SkillsHitTarget::PrevBranch,
+                    screen_rect: self.tilt.project_rect_f32(b),
+                });
+            }
+            if let Some(b) = self.read_bounds_root(player, "skills.arrowRight")? {
+                self.hit_rects.push(SkillsHitRect {
+                    target: SkillsHitTarget::NextBranch,
+                    screen_rect: self.tilt.project_rect_f32(b),
+                });
+            }
+        }
+
+        for tab in StatusMenuTab::ALL {
+            let path = format!("header.{}", tab.nav_clip_name());
+            if let Some(b) = self.read_bounds_root(player, &path)? {
+                self.hit_rects.push(SkillsHitRect {
+                    target: SkillsHitTarget::NavTab(tab),
+                    screen_rect: self.tilt.project_rect_f32(b),
+                });
+            }
+        }
+        if let Some(b) = self.read_bounds_root(player, "header.pcCloseButton")? {
+            self.hit_rects.push(SkillsHitRect {
+                target: SkillsHitTarget::CloseButton,
+                screen_rect: self.tilt.project_rect_f32(b),
+            });
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------------------------- clip path & AVM1 helpers
+
+    fn cell_path(branch_idx: usize, tier_idx: usize, col: usize) -> String {
+        format!(
+            "skills.Tree{}.SkillRow{}.Cell{}",
+            branch_idx + 1,
+            tier_idx + 1,
+            col + 1
+        )
+    }
+
+    fn highlight_path(branch_idx: usize, tier_idx: usize, col: usize) -> String {
+        format!(
+            "skills.Tree{}.SkillRow{}.Highlight{}",
+            branch_idx + 1,
+            tier_idx + 1,
+            col + 1
+        )
+    }
+
+    fn move_clip(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        parent: Option<&str>,
+        dx: f64,
+        dy: f64,
+    ) -> Result<(), MovieError> {
+        let parent_scale = match parent {
+            Some(p) => {
+                let raw = self.get_number(player, &format!("{p}._xscale"))?;
+                if raw.is_finite() && raw.abs() > 1.0e-3 {
+                    raw / 100.0
+                } else {
+                    1.0
+                }
+            }
+            None => {
+                let raw = self.get_number(player, "_xscale")?;
+                if raw.is_finite() && raw.abs() > 1.0e-3 {
+                    raw / 100.0
+                } else {
+                    1.0
+                }
+            }
+        };
+        let cur_x = self.get_number(player, &format!("{path}._x"))?;
+        let cur_y = self.get_number(player, &format!("{path}._y"))?;
+        if cur_x.is_finite() {
+            self.set_number(player, &format!("{path}._x"), cur_x + dx / parent_scale)?;
+        }
+        if cur_y.is_finite() {
+            self.set_number(player, &format!("{path}._y"), cur_y + dy / parent_scale)?;
+        }
+        Ok(())
+    }
+
+    fn read_bounds_root(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip_path: &str,
+    ) -> Result<Option<ClipBounds>, MovieError> {
+        let b = player.get_bounds_in(self.movie, clip_path, "_root")?;
+        self.avm_calls_total += 1;
+        Ok(b)
+    }
+
+    fn goto_and_stop_label(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip: Option<&str>,
+        label: &str,
+    ) -> Result<(), MovieError> {
+        let method = match clip {
+            Some(c) => format!("{c}.gotoAndStop"),
+            None => "gotoAndStop".to_string(),
+        };
+        self.invoke_raw(player, &method, &[AsValue::String(label.to_string())])
+    }
+
+    fn invoke_raw(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        method: &str,
+        args: &[AsValue],
+    ) -> Result<(), MovieError> {
+        let _ = player.invoke(self.movie, method, args)?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn invoke_number(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        method: &str,
+        args: &[AsValue],
+    ) -> Result<f64, MovieError> {
+        let val = player.invoke(self.movie, method, args)?;
+        self.avm_calls_total += 1;
+        Ok(match val {
+            AsValue::Number(n) => n,
+            _ => f64::NAN,
+        })
+    }
+
+    fn set_string(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: &str,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::String(value.to_string()))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_bool(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: bool,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::Bool(value))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_number(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: f64,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::Number(value))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn get_number(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+    ) -> Result<f64, MovieError> {
+        let val = player.get_variable(self.movie, path)?;
+        self.avm_calls_total += 1;
+        Ok(match val {
+            AsValue::Number(n) => n,
+            _ => f64::NAN,
+        })
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ unit tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ow_ui::movie::MovieDescriptor;
+
+    /// Builds a synthetic 2-frame StatusMenu SWF with a `"skills"` frame label and AVM1 recording
+    /// stubs on `_root.skills`, `skills.InformationBox`, `skills.ActiveAbility`, and
+    /// `skills.Tree1..Tree3` (`AGENTS.md` rule 9: synthetic fixtures only).
+    fn build_synthetic_skills_status_menu_swf() -> Vec<u8> {
+        use ruffle_core::swf::{
+            self, Compression, FileAttributes, Fixed8, FrameLabel, Header, Rectangle, SwfStr, Tag,
+            Twips,
+        };
+
+        const OP_END: u8 = 0x00;
+        const OP_STOP: u8 = 0x07;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_INIT_OBJECT: u8 = 0x43;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_DEFINE_FUNCTION: u8 = 0x9B;
+        const OP_PUSH: u8 = 0x96;
+
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            let mut p = Vec::with_capacity(s.len() + 2);
+            p.push(0);
+            p.extend_from_slice(s.as_bytes());
+            p.push(0);
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&(p.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&p);
+        };
+        let push_i32 = |buf: &mut Vec<u8>, v: i32| {
+            let mut p = [0u8; 5];
+            p[0] = 7;
+            p[1..5].copy_from_slice(&v.to_le_bytes());
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&5u16.to_le_bytes());
+            buf.extend_from_slice(&p);
+        };
+        let init_child = |buf: &mut Vec<u8>, parent: &[&str], name: &str| {
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in parent {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, name);
+            push_i32(buf, 0);
+            buf.push(OP_INIT_OBJECT);
+            buf.push(OP_SET_MEMBER);
+        };
+        let set_num = |buf: &mut Vec<u8>, parent: &[&str], field: &str, val: i32| {
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in parent {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, field);
+            push_i32(buf, val);
+            buf.push(OP_SET_MEMBER);
+        };
+        // Defines `parent.method_name = function(a, b, c) { _root[log_field] = a; }` (or stores `arg_idx`).
+        let define_setter_fn = |buf: &mut Vec<u8>,
+                                parent: &[&str],
+                                method_name: &str,
+                                params: &[&str],
+                                store_pairs: &[(&str, &str)]| {
+            let mut body = Vec::new();
+            for &(dst_field, param_name) in store_pairs {
+                push_str(&mut body, "_root");
+                body.push(OP_GET_VAR);
+                push_str(&mut body, dst_field);
+                push_str(&mut body, param_name);
+                body.push(OP_GET_VAR);
+                body.push(OP_SET_MEMBER);
+            }
+            body.push(OP_END);
+
+            let mut header_payload = Vec::new();
+            header_payload.push(0); // anonymous function name
+            header_payload.extend_from_slice(&(params.len() as u16).to_le_bytes());
+            for p in params {
+                header_payload.extend_from_slice(p.as_bytes());
+                header_payload.push(0);
+            }
+            header_payload.extend_from_slice(&(body.len() as u16).to_le_bytes());
+
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in parent {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, method_name);
+            buf.push(OP_DEFINE_FUNCTION);
+            buf.extend_from_slice(&(header_payload.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&header_payload);
+            buf.extend_from_slice(&body);
+            buf.push(OP_SET_MEMBER);
+        };
+
+        let mut frame1_asm = Vec::new();
+        frame1_asm.push(OP_STOP);
+        frame1_asm.push(OP_END);
+
+        let mut skills_asm = Vec::new();
+        init_child(&mut skills_asm, &[], "ring");
+        init_child(&mut skills_asm, &[], "header");
+        for nav in ["nav1", "nav2", "nav3", "nav4", "nav5", "pcCloseButton"] {
+            init_child(&mut skills_asm, &["header"], nav);
+        }
+        init_child(&mut skills_asm, &[], "tooltips");
+        init_child(&mut skills_asm, &["tooltips"], "tooltips");
+        init_child(&mut skills_asm, &[], "skills");
+        set_num(&mut skills_asm, &["skills"], "_x", 640);
+        set_num(&mut skills_asm, &["skills"], "_y", 360);
+        set_num(&mut skills_asm, &["skills"], "_xscale", 100);
+        set_num(&mut skills_asm, &["skills"], "_yscale", 100);
+        init_child(&mut skills_asm, &["skills"], "arrowLeft");
+        init_child(&mut skills_asm, &["skills"], "arrowRight");
+
+        init_child(&mut skills_asm, &["skills"], "ActiveAbility");
+        init_child(&mut skills_asm, &["skills", "ActiveAbility"], "highlight");
+        init_child(&mut skills_asm, &["skills", "ActiveAbility"], "BackgroundState");
+        init_child(
+            &mut skills_asm,
+            &["skills", "ActiveAbility", "BackgroundState"],
+            "iconContainer",
+        );
+        init_child(
+            &mut skills_asm,
+            &["skills", "ActiveAbility", "BackgroundState"],
+            "points",
+        );
+
+        init_child(&mut skills_asm, &["skills"], "InformationBox");
+        init_child(&mut skills_asm, &["skills", "InformationBox"], "infoWrapper");
+        init_child(
+            &mut skills_asm,
+            &["skills", "InformationBox", "infoWrapper"],
+            "SkillName",
+        );
+
+        for t in ["Tree1", "Tree2", "Tree3"] {
+            init_child(&mut skills_asm, &["skills"], t);
+            set_num(&mut skills_asm, &["skills", t], "_x", 0);
+            init_child(&mut skills_asm, &["skills", t], "TreeName");
+            for r in ["SkillRow1", "SkillRow2", "SkillRow3", "SkillRow4", "SkillRow5", "SkillRow6"] {
+                init_child(&mut skills_asm, &["skills", t], r);
+                for c in ["Cell1", "Cell2", "Cell3"] {
+                    init_child(&mut skills_asm, &["skills", t, r], c);
+                    init_child(&mut skills_asm, &["skills", t, r, c], "overclocked");
+                    init_child(&mut skills_asm, &["skills", t, r, c], "points");
+                    init_child(&mut skills_asm, &["skills", t, r, c], "iconContainer");
+                    define_setter_fn(
+                        &mut skills_asm,
+                        &["skills", t, r, c],
+                        "SetState",
+                        &["st"],
+                        &[("last_cell_state", "st")],
+                    );
+                }
+                for h in ["Highlight1", "Highlight2", "Highlight3"] {
+                    init_child(&mut skills_asm, &["skills", t, r], h);
+                }
+            }
+        }
+
+        // Recording methods on `_root.skills` and `_root.skills.InformationBox`.
+        define_setter_fn(
+            &mut skills_asm,
+            &["skills"],
+            "SetCharacter",
+            &["cm", "cls", "port"],
+            &[
+                ("rec_cm", "cm"),
+                ("rec_cls", "cls"),
+                ("rec_port", "port"),
+            ],
+        );
+        define_setter_fn(
+            &mut skills_asm,
+            &["skills"],
+            "SetSkillPoints",
+            &["pts"],
+            &[("rec_pts", "pts")],
+        );
+        define_setter_fn(
+            &mut skills_asm,
+            &["skills"],
+            "SetTreeName",
+            &["idx", "nm"],
+            &[("rec_last_tree_name", "nm")],
+        );
+        define_setter_fn(
+            &mut skills_asm,
+            &["skills"],
+            "SetCellVisible",
+            &["b", "t", "c"],
+            &[("rec_last_cell_b", "b")],
+        );
+        define_setter_fn(
+            &mut skills_asm,
+            &["skills"],
+            "SetBranchProgression",
+            &["b", "fr"],
+            &[("rec_prog_b", "b"), ("rec_prog_fr", "fr")],
+        );
+        define_setter_fn(
+            &mut skills_asm,
+            &["skills"],
+            "BubbleSortBranchDepths",
+            &["b"],
+            &[("rec_bubble", "b")],
+        );
+        define_setter_fn(
+            &mut skills_asm,
+            &["skills"],
+            "TweenBranch",
+            &["b", "imm", "dur", "x", "y", "z", "sx", "sy", "a"],
+            &[("rec_tween_b", "b"), ("rec_tween_x", "x")],
+        );
+        define_setter_fn(
+            &mut skills_asm,
+            &["skills", "InformationBox"],
+            "SetInfo",
+            &["nm", "desc"],
+            &[("rec_info_name", "nm"), ("rec_info_desc", "desc")],
+        );
+        define_setter_fn(
+            &mut skills_asm,
+            &["skills", "InformationBox"],
+            "SetRemainingPointsTitle",
+            &["t"],
+            &[("rec_pts_title", "t")],
+        );
+
+        skills_asm.push(OP_STOP);
+        skills_asm.push(OP_END);
+
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(1280.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(720.0),
+            },
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 2,
+        };
+        let skills_label = SwfStr::from_utf8_str("skills");
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::DoAction(&frame1_asm),
+            Tag::ShowFrame,
+            Tag::FrameLabel(FrameLabel {
+                label: skills_label,
+                is_anchor: false,
+            }),
+            Tag::DoAction(&skills_asm),
+            Tag::ShowFrame,
+        ];
+        let mut out = Vec::new();
+        swf::write_swf(&header, &tags, &mut out).expect("synthetic skills SWF must serialize");
+        out
+    }
+
+    #[test]
+    fn skill_info_html_renders_current_next_locked_and_class_mod_note() {
+        let mut node = SkillNodeDesc {
+            id: "Synth.SkillA".to_string(),
+            name: "Synth Skill".to_string(),
+            summary: "Improves shield capacity.".to_string(),
+            description_html: "Improves shield capacity.".to_string(),
+            icon_url: String::new(),
+            stats_by_grade: vec![
+                vec![],
+                vec![SkillStatLine {
+                    before: "Capacity: ".to_string(),
+                    number: "+5%".to_string(),
+                    after: "".to_string(),
+                }],
+                vec![SkillStatLine {
+                    before: "Capacity: ".to_string(),
+                    number: "+10%".to_string(),
+                    after: "".to_string(),
+                }],
+                vec![SkillStatLine {
+                    before: "Capacity: ".to_string(),
+                    number: "+15%".to_string(),
+                    after: "".to_string(),
+                }],
+                vec![SkillStatLine {
+                    before: "Capacity: ".to_string(),
+                    number: "+20%".to_string(),
+                    after: "".to_string(),
+                }],
+            ],
+            tier: 0,
+            column: 0,
+            max_rank: 2,
+            rank: 0,
+            is_kill_skill: false,
+            is_action_skill: false,
+        };
+        let mut strings = SkillTreeStrings::default();
+        strings.next_level = "Next Level".to_string();
+        strings.class_mod_bonus = "+%n %s from Class Mod".to_string();
+        strings.class_mod_untrained = "(Untrained)".to_string();
+        strings.point_singular = "point".to_string();
+        strings.point_plural = "points".to_string();
+
+        // Locked, rank 0, bonus 2 -> grey locked wrapper, next level uses grade 1 (ignores bonus while locked), cyan untrained note.
+        let locked_html = skill_info_html(&node, true, 2, &strings);
+        assert!(locked_html.starts_with(&format!("<font color=\"{SKILL_COLOR_LOCKED}\">")));
+        assert!(locked_html.contains("<i>Next Level\nCapacity: +5%</i>"));
+        assert!(locked_html.contains("+2 points from Class Mod\n(Untrained)"));
+        assert!(locked_html.contains(SKILL_COLOR_CLASS_MOD));
+
+        // Unlocked, rank 1 (< max 2), bonus 2 -> current uses grade 1+2=3 (+15%, orange), next uses 1+1+2=4 (+20%).
+        node.rank = 1;
+        let partial_html = skill_info_html(&node, false, 2, &strings);
+        assert!(partial_html.contains(&format!("<font color='{SKILL_COLOR_CURRENT}'>+15%</font>")));
+        assert!(partial_html.contains("<i>Next Level\nCapacity: +20%</i>"));
+        assert!(!partial_html.contains("(Untrained)"));
+
+        // Maxed, rank 2 == max 2, bonus 1 -> current uses grade 2+1=3 (+15%, green), no Next Level block.
+        node.rank = 2;
+        let maxed_html = skill_info_html(&node, false, 1, &strings);
+        assert!(maxed_html.contains(&format!("<font color='{SKILL_COLOR_MAXED}'>+15%</font>")));
+        assert!(!maxed_html.contains("Next Level"));
+        assert!(maxed_html.contains("+1 point from Class Mod"));
+    }
+
+    #[test]
+    fn synthetic_skills_driver_boots_populates_syncs_overview_class_mod_and_diff_skips() {
+        let swf = build_synthetic_skills_status_menu_swf();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf))
+            .expect("load synthetic skills SWF");
+
+        let mut strings = SkillTreeStrings::default();
+        strings.next_level = "Next Level".to_string();
+        strings.spend_point = "[Enter] Spend Point".to_string();
+        strings.overview = "[Q] Toggle Overview".to_string();
+        strings.close = "[Esc] Close".to_string();
+        strings.class_mod_bonus = "+%n %s from Class Mod".to_string();
+        strings.class_mod_untrained = "(Requires 1 point)".to_string();
+        strings.point_singular = "point".to_string();
+        strings.point_plural = "points".to_string();
+        let meta = SkillsMovieMetadata {
+            class_name: "SIREN".to_string(),
+            points_title: "SKILL POINTS".to_string(),
+            portrait_url: "/ package/UI_CharacterPortraits/Siren".to_string(),
+            strings,
+        };
+        let mut driver = Bl2SkillsDriver::from_metadata(handle, meta);
+        let mut skills = MayaSkillTreeState::with_points(6);
+
+        // Boot & initial sync.
+        let mut booted = false;
+        for _ in 0..8 {
+            if driver.tick(&mut player, &skills, 1.0 / 30.0).unwrap() {
+                booted = true;
+                break;
+            }
+        }
+        assert!(booted && driver.is_booted(), "driver must boot on synthetic skills SWF");
+        assert!(
+            (driver.menu_tilt().y_rotation_deg - DEFAULT_SKILLS_Y_ROTATION_DEG as f32).abs() < 0.01,
+            "synthetic mock without _yrotation must fall back to 7.24 deg tilt"
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_cls").unwrap(),
+            AsValue::String("SIREN".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pts").unwrap(),
+            AsValue::Number(6.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pts_title").unwrap(),
+            AsValue::String("SKILL POINTS".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "ring._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_info_name").unwrap(),
+            AsValue::String("Phaselock".to_string())
+        );
+
+        // Step settle frames to completion, then verify 0-AVM-call diff-skipping on idle frames!
+        for _ in 0..usize::from(SKILLS_TRANSITION_SETTLE_FRAMES) + 2 {
+            let _ = driver.tick(&mut player, &skills, 1.0 / 30.0).unwrap();
+        }
+        assert!(!driver.needs_settle_frames());
+        let calls_settled = driver.avm_calls_total();
+        for _ in 0..5 {
+            assert!(driver.sync_after_advance(&mut player, &skills).unwrap());
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls_settled,
+            "identical settled skills state must issue 0 AVM1 calls"
+        );
+
+        // Unlock Phaselock, invest 1 point in Motion Tier 0 node 0, and attach a Class Mod +2 bonus.
+        assert_eq!(skills.allocate_action_skill(), Ok(1));
+        assert!(skills.select_node(0, 0));
+        assert_eq!(skills.allocate_selected(), Ok(1));
+        let skill0_id = skills.branches()[0].nodes[0].id.clone();
+        let mut bonuses = BTreeMap::new();
+        bonuses.insert(skill0_id, 2u8);
+        assert!(skills.set_class_mod_context("Chrono Binder", bonuses));
+
+        assert!(driver.tick(&mut player, &skills, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "rec_cm").unwrap(),
+            AsValue::String("Chrono Binder".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pts").unwrap(),
+            AsValue::Number(4.0)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "skills.Tree1.SkillRow1.Cell1.overclocked._visible")
+                .unwrap(),
+            AsValue::Bool(true),
+            "Class Mod bonus on trained skill must enable cyan overclocked outline"
+        );
+        match player
+            .get_variable(handle, "skills.Tree1.SkillRow1.Cell1.points.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => {
+                assert!(s.contains("3/5"), "expected boosted 3/5 grade text, got {s}");
+                assert!(
+                    s.to_ascii_lowercase().contains("#33ffff"),
+                    "expected cyan #33ffff grade text, got {s}"
+                );
+            }
+            other => panic!("expected htmlText string, got {other:?}"),
+        }
+
+        // Toggle Overview mode (`[Q]`): hides InformationBox & arrows, dims locked cells to alpha 55.
+        assert!(skills.toggle_overview());
+        assert!(driver.tick(&mut player, &skills, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "skills.InformationBox._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "skills.arrowLeft._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "skills.Tree1.SkillRow2.Cell1._alpha")
+                .unwrap(),
+            AsValue::Number(OVERVIEW_LOCKED_ALPHA)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "skills.Tree1.TreeName._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+    }
+
+    /// Real-install GPU visual proof: boots Borderlands 2's real `UI_StatusMenu.StatusMenu`
+    /// `"skills"` frame + real `extract_siren_skill_tree_bundle(&cooked, None)` on `wgpu`, unlocks
+    /// Phaselock, invests 2 points in Motion, renders BOTH normal view and `[Q]` overview mode to
+    /// `local/p1/skills_proof/01_skills_normal.png` and `02_skills_overview.png`, and asserts 0
+    /// `wgpu` validation errors, non-empty rendered pixels, and > 10 live `getBounds` hit targets.
+    #[test]
+    #[ignore = "reads installed Borderlands 2 packages and renders offscreen on GPU"]
+    fn real_install_bl2_skills_movie_visual_proof() {
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+
+        let cooked = std::env::var_os("BL2_COOKED")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                let candidates = [
+                    PathBuf::from(
+                        r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole",
+                    ),
+                    PathBuf::from(
+                        r"D:\SteamLibrary\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole",
+                    ),
+                ];
+                candidates.into_iter().find(|p| p.is_dir())
+            });
+        let Some(cooked) = cooked else {
+            panic!("BL2 CookedPCConsole directory not found (set BL2_COOKED)");
+        };
+        let loc_dir = cooked
+            .parent()
+            .and_then(|parent| ow_core::install::resolve(parent, "Localization/INT").ok().flatten())
+            .filter(|dir| dir.is_dir());
+
+        let status_bundle =
+            ow_assets::swf_movie::convert_status_menu_bundle_with_loc(&cooked, loc_dir.as_deref())
+                .expect("convert_status_menu_bundle_with_loc must succeed");
+        let skill_bundle =
+            ow_assets::skill_tree::extract_siren_skill_tree_bundle(&cooked, loc_dir.as_deref())
+                .expect("extract_siren_skill_tree_bundle must succeed");
+
+        let mut merged_assets = status_bundle.virtual_assets;
+        merged_assets.extend(skill_bundle.virtual_assets.clone());
+
+        let rewritten = crate::ui::rewrite_swf_stage_rect(
+            &status_bundle.status_menu_swf,
+            crate::inventory_movie::STATUS_MENU_STAGE_WIDTH as u32,
+            crate::inventory_movie::STATUS_MENU_STAGE_HEIGHT as u32,
+        )
+        .expect("rewrite_swf_stage_rect must succeed");
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })
+        .expect("no GPU or fallback adapter available");
+
+        let (device, queue) = crate::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ow-host real skills visual proof"),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .expect("failed to request wgpu device");
+
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let (w, h) = (1280u32, 720u32);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut compositor = crate::ui::UiCompositor::new(&device, format);
+        let mut player = RuffleMoviePlayer::new_wgpu(
+            instance,
+            adapter,
+            device.clone(),
+            queue.clone(),
+            (w, h),
+        )
+        .expect("RuffleMoviePlayer::new_wgpu must succeed");
+
+        let handle = player
+            .load_with_virtual_assets(
+                &MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", rewritten),
+                merged_assets,
+            )
+            .expect("load StatusMenu.swf with merged skill virtual assets");
+        let _ = player.set_scale_mode(handle, crate::ui::UiScaleMode::ExactFit);
+
+        let mut driver = Bl2SkillsDriver::new(handle, &skill_bundle);
+        let mut skills = MayaSkillTreeState::from_skill_tree_bundle(&skill_bundle, 10);
+        assert!(skills.available_points() >= 3);
+        assert_eq!(skills.allocate_action_skill(), Ok(1));
+        assert!(skills.select_node(0, 0));
+        assert_eq!(skills.allocate_selected(), Ok(1));
+        assert_eq!(skills.allocate_selected(), Ok(2));
+
+        // Boot & settle normal view (Motion focused with 2 points spent + Phaselock unlocked).
+        for _ in 0..SKILLS_PREWARM_FRAMES {
+            if driver.tick(&mut player, &skills, 1.0 / 30.0).unwrap() && !driver.needs_settle_frames()
+            {
+                break;
+            }
+        }
+        assert!(driver.is_booted(), "real StatusMenu skills frame must boot");
+        let normal_hits = driver.hit_rects().len();
+        eprintln!(
+            "SKILLS_PROOF normal: tilt={:?}, hit_targets={}, avm_calls={}",
+            driver.menu_tilt(),
+            normal_hits,
+            driver.avm_calls_total(),
+        );
+        assert!(
+            normal_hits > 10,
+            "expected > 10 real getBounds hit targets, got {normal_hits}"
+        );
+
+        let render_png = |device: &wgpu::Device,
+                          queue: &wgpu::Queue,
+                          compositor: &mut crate::ui::UiCompositor,
+                          player: &mut RuffleMoviePlayer,
+                          tilt: Menu3dTilt,
+                          out_path: &PathBuf| {
+            let tex = player
+                .render_to_texture(handle)
+                .expect("render_to_texture must succeed");
+            let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let rgba = crate::anim::arms::capture_with(device, queue, format, (w, h), &mut |encoder, target| {
+                // Dark Sanctuary-like backdrop clear so transparent ECHO frame reads crisply.
+                {
+                    let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("skills-proof-clear"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: 0.04,
+                                    g: 0.07,
+                                    b: 0.11,
+                                    a: 1.0,
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                }
+                compositor.encode_with_tilt_and_fade(
+                    device,
+                    queue,
+                    encoder,
+                    target,
+                    &tex_view,
+                    tilt,
+                    false,
+                );
+                Ok(())
+            })
+            .expect("capture_with must succeed");
+
+            let non_bg_pixels = rgba
+                .chunks_exact(4)
+                .filter(|px| px[0] > 70 || px[1] > 90 || px[2] > 110)
+                .count();
+            assert!(
+                non_bg_pixels > 20_000,
+                "expected rich rendered Skills pixels (>20000), got {non_bg_pixels}"
+            );
+            if let Some(parent) = out_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let encoded = ow_assets::png::encode(w, h, &rgba).expect("png::encode must succeed");
+            std::fs::write(out_path, encoded).expect("write PNG must succeed");
+            non_bg_pixels
+        };
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let proof_dir = repo_root.join("local").join("p1").join("skills_proof");
+        let p_normal = proof_dir.join("01_skills_normal.png");
+        let px_normal = render_png(
+            &device,
+            &queue,
+            &mut compositor,
+            &mut player,
+            driver.menu_tilt(),
+            &p_normal,
+        );
+        eprintln!("wrote {} ({px_normal} bright pixels)", p_normal.display());
+
+        // Toggle [Q] Overview mode, settle TweenBranch, and render overview PNG.
+        assert!(skills.toggle_overview());
+        for _ in 0..24 {
+            let _ = driver.tick(&mut player, &skills, 1.0 / 30.0).unwrap();
+            if !driver.needs_settle_frames() {
+                break;
+            }
+        }
+        let p_overview = proof_dir.join("02_skills_overview.png");
+        let px_overview = render_png(
+            &device,
+            &queue,
+            &mut compositor,
+            &mut player,
+            driver.menu_tilt(),
+            &p_overview,
+        );
+        eprintln!("wrote {} ({px_overview} bright pixels)", p_overview.display());
+
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        let gpu_errors = errors.lock().unwrap();
+        assert!(
+            gpu_errors.is_empty(),
+            "expected 0 wgpu validation errors, got {:?}",
+            *gpu_errors
+        );
+    }
+}

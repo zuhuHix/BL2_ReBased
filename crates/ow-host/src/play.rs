@@ -1222,6 +1222,7 @@ impl ActionBridge {
                     .saturating_add(actions.ui_status_tab_cycle);
             }
             pending.ui_skill_confirm |= actions.ui_skill_confirm;
+            pending.ui_skill_overview |= actions.ui_skill_overview;
         }
     }
 
@@ -1353,6 +1354,7 @@ pub struct InputCollector {
     ui_status_tab_hotkey: Option<StatusMenuTab>,
     ui_status_tab_cycle: i32,
     ui_skill_confirm: bool,
+    ui_skill_overview: bool,
     /// Optional bridge delivering one-shot action presses to `PlayWorld` during `take()`.
     action_bridge: Option<ActionBridge>,
 }
@@ -1397,6 +1399,7 @@ impl InputCollector {
         actions.ui_status_tab_hotkey = self.ui_status_tab_hotkey.take();
         actions.ui_status_tab_cycle = std::mem::take(&mut self.ui_status_tab_cycle);
         actions.ui_skill_confirm = std::mem::take(&mut self.ui_skill_confirm);
+        actions.ui_skill_overview = std::mem::take(&mut self.ui_skill_overview);
         actions
     }
 
@@ -1588,6 +1591,7 @@ impl InputCollector {
                 self.held.down = down;
                 if press {
                     self.ui_drop = true;
+                    self.ui_skill_overview = true;
                 }
             }
             KeyCode::KeyR if press => self.reload = true,
@@ -1700,6 +1704,7 @@ impl InputCollector {
         self.ui_status_tab_hotkey = None;
         self.ui_status_tab_cycle = 0;
         self.ui_skill_confirm = false;
+        self.ui_skill_overview = false;
         self.want_grab = false;
     }
 
@@ -1777,6 +1782,7 @@ impl InputCollector {
             actions.ui_status_tab_hotkey = self.ui_status_tab_hotkey.take();
             actions.ui_status_tab_cycle = std::mem::take(&mut self.ui_status_tab_cycle);
             actions.ui_skill_confirm = std::mem::take(&mut self.ui_skill_confirm);
+            actions.ui_skill_overview = std::mem::take(&mut self.ui_skill_overview);
             bridge.push(actions);
         }
         out.toggle_fly = std::mem::take(&mut self.toggle_fly);
@@ -1898,6 +1904,7 @@ pub struct PlayWorld {
     ui_status_tab_hotkey_latched: Option<StatusMenuTab>,
     ui_status_tab_cycle_latched: i32,
     ui_skill_confirm_latched: bool,
+    ui_skill_overview_latched: bool,
     /// Active `UI_StatusMenu` tab (`Inventory` by default; synced with `WindowedUiLayer` via `ActionBridge`; lane A6).
     active_status_tab: StatusMenuTab,
     /// Ordered `StatusMenuAction`s emitted on the most recent simulation frame (lane A6; also pushed to `ActionBridge`).
@@ -2036,6 +2043,7 @@ impl PlayWorld {
             ui_status_tab_hotkey_latched: None,
             ui_status_tab_cycle_latched: 0,
             ui_skill_confirm_latched: false,
+            ui_skill_overview_latched: false,
             active_status_tab: StatusMenuTab::Inventory,
             last_status_menu_actions: Vec::new(),
             pending_inv_mouse: Vec::new(),
@@ -2923,6 +2931,7 @@ impl PlayWorld {
                 .saturating_add(actions.ui_status_tab_cycle);
         }
         self.ui_skill_confirm_latched |= actions.ui_skill_confirm;
+        self.ui_skill_overview_latched |= actions.ui_skill_overview;
     }
 
     /// The view at `alpha` (0: the step before the last, 1: the last) of the way between the last two steps.
@@ -3570,9 +3579,11 @@ impl Simulation for PlayWorld {
             let ui_status_tab_hotkey = self.ui_status_tab_hotkey_latched.take();
             let ui_status_tab_cycle = std::mem::take(&mut self.ui_status_tab_cycle_latched);
             let ui_skill_confirm = std::mem::take(&mut self.ui_skill_confirm_latched);
+            let ui_skill_overview = std::mem::take(&mut self.ui_skill_overview_latched);
             let script_status_tab = actions.status_tab;
             let script_skill_spend = actions.skill_spend;
             let script_skill_respec = actions.skill_respec;
+            let script_skill_overview = actions.skill_overview;
             let script_skill_tree = actions.skill_tree;
             let script_skill_cursor = actions.skill_cursor;
             let inv_mouse_cmds = std::mem::take(&mut self.pending_inv_mouse);
@@ -3973,13 +3984,16 @@ impl Simulation for PlayWorld {
                                 if reload_pressed {
                                     frame_status_menu_actions.push(StatusMenuAction::SkillRespec);
                                 }
+                                if ui_skill_overview {
+                                    frame_status_menu_actions.push(StatusMenuAction::SkillToggleOverview);
+                                }
                             }
                         }
                     }
                     actions.interact = false;
                 }
 
-                // Explicit `--play-script` Skills Tree directives (`skill_tree`, `skill_cursor`, `skill_spend`, `skill_respec`).
+                // Explicit `--play-script` Skills Tree directives (`skill_tree`, `skill_cursor`, `skill_spend`, `skill_respec`, `skill_overview`).
                 if let Some(tree_idx) = script_skill_tree {
                     frame_status_menu_actions.push(StatusMenuAction::SkillSelectTree(tree_idx));
                 }
@@ -3993,6 +4007,9 @@ impl Simulation for PlayWorld {
                 }
                 if script_skill_respec {
                     frame_status_menu_actions.push(StatusMenuAction::SkillRespec);
+                }
+                if script_skill_overview {
+                    frame_status_menu_actions.push(StatusMenuAction::SkillToggleOverview);
                 }
             }
 
@@ -5047,6 +5064,9 @@ pub fn apply_status_menu_actions(ui: &mut WindowedUiLayer, actions: &[StatusMenu
             StatusMenuAction::SkillRespec => {
                 let _ = ui.skill_tree_mut().refund_all();
             }
+            StatusMenuAction::SkillToggleOverview => {
+                let _ = ui.skill_tree_mut().toggle_overview();
+            }
         }
     }
 }
@@ -5097,6 +5117,9 @@ pub fn sync_status_menu_views(
         }
         *seeded_skill_level = Some(raw_level);
     }
+
+    // 1b. Sync equipped Siren Class Mod title & `+N` skill bonuses into MayaSkillTreeState (revision-guarded, 0 idle churn).
+    let _ = ui.skill_tree_mut().sync_class_mod_from_inventory(inv_view);
 
     // 2. MapTabView (quantized finite coordinates & heading so paused StatusMenu frames never churn).
     let quantize_pos = |v: f32| {
@@ -6320,16 +6343,20 @@ impl PlayDrawer {
         };
         let viewport = self.size.or(self.window).unwrap_or((1280, 720));
 
+        let prev_cursor_pos = self.last_cursor_physical_pos;
+        let mut pointer_moved = false;
         if let WindowEvent::CursorMoved { position, .. } = event {
             if position.x.is_finite() && position.y.is_finite() {
-                self.last_cursor_physical_pos = Some((position.x as f32, position.y as f32));
+                let next = (position.x as f32, position.y as f32);
+                pointer_moved = prev_cursor_pos != Some(next);
+                self.last_cursor_physical_pos = Some(next);
             }
         } else if matches!(event, WindowEvent::Focused(false)) {
             self.last_cursor_physical_pos = None;
         }
 
-        // Route left-clicks FIRST through `WindowedUiLayer::handle_status_tab_click` (top-bar tabs
-        // `Mission|Map|Inventory|Skills|Badass` and Maya Skills Tree nodes/Phaselock).
+        // Route left-clicks FIRST through `WindowedUiLayer::handle_status_tab_click_outcome` (top-bar tabs
+        // `Mission|Map|Inventory|Skills|Badass`, native Skills `getBounds` cells/arrows/close, and fallback nodes).
         if let WindowEvent::MouseInput {
             state: ElementState::Pressed,
             button: MouseButton::Left,
@@ -6339,19 +6366,28 @@ impl PlayDrawer {
             && let Some(ui) = self.ui.as_mut()
         {
             let prev_tab = ui.active_status_tab();
-            if ui.handle_status_tab_click(px, py, viewport) {
-                let next_tab = ui.active_status_tab();
-                self.active_status_tab = next_tab;
-                if next_tab != prev_tab {
-                    self.inventory_pointer.reset_interaction();
-                    if !next_tab.is_inventory() {
-                        let _ = ui.set_inventory_hover(None, None);
-                    }
+            match ui.handle_status_tab_click_outcome(px, py, viewport) {
+                ui_layer::StatusTabClickOutcome::CloseMenu => {
                     if let Some(bridge) = self.action_bridge.as_ref() {
-                        bridge.push_inventory_mouse(InventoryMouseCommand::SelectStatusTab(next_tab));
+                        bridge.push_inventory_mouse(InventoryMouseCommand::Close);
                     }
+                    return;
                 }
-                return;
+                ui_layer::StatusTabClickOutcome::Consumed => {
+                    let next_tab = ui.active_status_tab();
+                    self.active_status_tab = next_tab;
+                    if next_tab != prev_tab {
+                        self.inventory_pointer.reset_interaction();
+                        if !next_tab.is_inventory() {
+                            let _ = ui.set_inventory_hover(None, None);
+                        }
+                        if let Some(bridge) = self.action_bridge.as_ref() {
+                            bridge.push_inventory_mouse(InventoryMouseCommand::SelectStatusTab(next_tab));
+                        }
+                    }
+                    return;
+                }
+                ui_layer::StatusTabClickOutcome::Ignored => {}
             }
         }
 
@@ -6365,10 +6401,18 @@ impl PlayDrawer {
                     if let (Some((px, py)), Some(ui)) =
                         (self.last_cursor_physical_pos, self.ui.as_mut())
                     {
-                        let nav_tab = ui
-                            .hit_test_status_tab(px, py, viewport)
-                            .map(StatusMenuTab::index);
-                        ui.set_inventory_hover(None, nav_tab);
+                        if ui.active_status_tab() == StatusMenuTab::Skills
+                            && ui.is_bl2_skills_ready()
+                        {
+                            if pointer_moved {
+                                let _ = ui.handle_status_tab_hover(px, py, viewport);
+                            }
+                        } else {
+                            let nav_tab = ui
+                                .hit_test_status_tab(px, py, viewport)
+                                .map(StatusMenuTab::index);
+                            ui.set_inventory_hover(None, nav_tab);
+                        }
                     }
                 }
                 WindowEvent::MouseInput {
@@ -6824,7 +6868,9 @@ impl PlayDrawer {
                                 && ui_layer.is_bl2_hud_ready();
                             bl2_inv_ready = !ui_snap.movies.is_empty()
                                 && ui_snap.backend_wgpu
-                                && ui_layer.is_bl2_inventory_ready();
+                                && (ui_layer.is_bl2_inventory_ready()
+                                    || (ui_layer.active_status_tab() == StatusMenuTab::Skills
+                                        && ui_layer.is_bl2_skills_ready()));
                         }
                         if inventory_ui.is_none() && shot_transition_t > 0.001 {
                             ui_layer.encode_inventory_closing_fade(
@@ -7766,7 +7812,10 @@ impl Drawer for PlayDrawer {
                 let ui_rendered = !ui_snap.movies.is_empty() && ui_snap.backend_wgpu;
                 hud_ui_rendered = ui_snap.backend_wgpu && ui.has_active_hud_movies();
                 bl2_hud_ready = hud_ui_rendered && ui.is_bl2_hud_ready();
-                bl2_inv_ready = ui_rendered && ui.is_bl2_inventory_ready();
+                bl2_inv_ready = ui_rendered
+                    && (ui.is_bl2_inventory_ready()
+                        || (ui.active_status_tab() == StatusMenuTab::Skills
+                            && ui.is_bl2_skills_ready()));
                 self.report.borrow_mut().ui = Some(ui_snap);
             }
             if self.inv_presentation.is_closing_fade(self.inventory_ui.is_some()) {

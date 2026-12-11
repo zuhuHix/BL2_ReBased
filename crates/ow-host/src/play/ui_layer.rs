@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
+use ow_assets::skill_tree::SkillTreeBundle;
 use ow_assets::swf_movie::{HudSwfBundle, StatusMenuSwfBundle};
 use ow_core::{DetMap, ParityMode};
 use ow_ui::movie::{
@@ -33,6 +34,9 @@ use crate::inventory_movie::{
 };
 use crate::loadout::WeaponFamily;
 use crate::sim::{HudSnapshot, MovieStatus, UiSnapshot};
+use crate::skills_movie::{
+    Bl2SkillsDriver, SKILLS_PREWARM_FRAMES, SkillsHitTarget, SkillsMovieMetadata,
+};
 use crate::ui::{
     DEFAULT_VIEWPORT_SIZE, Menu3dTilt, RuffleMoviePlayer, UiCompositor, UiScaleMode,
     rewrite_swf_stage_rect,
@@ -344,6 +348,26 @@ struct PendingBl2Hud {
 struct PendingBl2Inventory {
     descriptor: MovieDescriptor,
     virtual_assets: BTreeMap<String, Vec<u8>>,
+}
+
+/// Queued native BL2 `UI_StatusMenu/StatusMenu.swf` (`"skills"` frame) movie + merged virtual asset
+/// table + lightweight skill tree metadata kept strictly dormant until the player switches to
+/// [`StatusMenuTab::Skills`] (zero startup or default `--play` overhead).
+struct PendingBl2Skills {
+    descriptor: MovieDescriptor,
+    virtual_assets: BTreeMap<String, Vec<u8>>,
+    metadata: SkillsMovieMetadata,
+}
+
+/// Structured outcome returned by [`WindowedUiLayer::handle_status_tab_click_outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusTabClickOutcome {
+    /// Click did not hit any status tab, skill node, carousel arrow, or close button.
+    Ignored,
+    /// Click was consumed (tab switch, skill spend, or carousel branch navigation).
+    Consumed,
+    /// Click hit `header.pcCloseButton` on the native Skills movie; caller should close StatusMenu.
+    CloseMenu,
 }
 
 fn round_pool_key(value: f32) -> u64 {
@@ -756,6 +780,12 @@ pub struct WindowedUiLayer {
     prewarm_inventory_key: Option<DiscreteInventoryKey>,
     inventory_presentation: InventoryPresentation,
     cached_inventory_layer: Option<CachedLayerEntry>,
+    pending_bl2_skills: Option<PendingBl2Skills>,
+    bl2_skills: Option<Bl2SkillsDriver>,
+    skills_movie: Option<MovieHandle>,
+    skills_boot_failed: bool,
+    cached_skills_layer: Option<CachedLayerEntry>,
+    skills_hover_gen: u64,
     last_inventory_open: bool,
     inventory_hover_gen: u64,
     status_tabs: StatusMenuTabState,
@@ -793,6 +823,12 @@ impl WindowedUiLayer {
             prewarm_inventory_key: None,
             inventory_presentation: InventoryPresentation::default(),
             cached_inventory_layer: None,
+            pending_bl2_skills: None,
+            bl2_skills: None,
+            skills_movie: None,
+            skills_boot_failed: false,
+            cached_skills_layer: None,
+            skills_hover_gen: 0,
             last_inventory_open: false,
             inventory_hover_gen: 0,
             status_tabs: StatusMenuTabState::default(),
@@ -869,6 +905,35 @@ impl WindowedUiLayer {
         self.prewarm_inventory_key = None;
     }
 
+    /// Attaches a dedicated native BL2 `UI_StatusMenu.StatusMenu` `"skills"` movie descriptor,
+    /// merged virtual assets (`StatusMenu` + skill icons/portrait), and [`SkillTreeBundle`], kept
+    /// strictly dormant until the player switches to [`StatusMenuTab::Skills`] (zero startup cost).
+    pub fn with_bl2_skills_movie(
+        mut self,
+        descriptor: MovieDescriptor,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        bundle: SkillTreeBundle,
+    ) -> Self {
+        self.set_bl2_skills_movie(descriptor, virtual_assets, &bundle);
+        self
+    }
+
+    /// Sets or replaces the queued native BL2 `"skills"` movie descriptor and metadata for lazy
+    /// load on first switch to [`StatusMenuTab::Skills`].
+    pub fn set_bl2_skills_movie(
+        &mut self,
+        descriptor: MovieDescriptor,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        bundle: &SkillTreeBundle,
+    ) {
+        self.pending_bl2_skills = Some(PendingBl2Skills {
+            descriptor,
+            virtual_assets,
+            metadata: SkillsMovieMetadata::from_bundle(bundle),
+        });
+        self.skills_boot_failed = false;
+    }
+
     /// Creates a windowed UI layer around a caller-constructed [`RuffleMoviePlayer`] (e.g. from tests or
     /// `SLICE-GATE-HOST` with a shared `wgpu::Instance` / `wgpu::Adapter`).
     pub fn with_player(player: RuffleMoviePlayer) -> Self {
@@ -892,6 +957,7 @@ impl WindowedUiLayer {
         // Direct mutation (load/close/resize) may replace underlying movie textures, so drop cached views first.
         self.hud_cache.invalidate();
         self.cached_inventory_layer = None;
+        self.cached_skills_layer = None;
         self.player.as_mut()
     }
 
@@ -905,6 +971,10 @@ impl WindowedUiLayer {
 
     pub fn bl2_inventory_driver(&self) -> Option<&Bl2InventoryDriver> {
         self.bl2_inventory.as_ref()
+    }
+
+    pub fn bl2_skills_driver(&self) -> Option<&Bl2SkillsDriver> {
+        self.bl2_skills.as_ref()
     }
 
     /// Projected `1280x720` visual layout (3D tilt, equipped/backpack cell rects, scroll clip rect,
@@ -1005,6 +1075,16 @@ impl WindowedUiLayer {
         viewport: (u32, u32),
     ) -> Option<StatusMenuTab> {
         let (sx, sy) = status_tabs::viewport_to_stage(px, py, viewport)?;
+        if self.status_tabs.active_tab() == StatusMenuTab::Skills
+            && let Some(driver) = self.bl2_skills.as_ref()
+            && driver.is_booted()
+            && !driver.hit_rects().is_empty()
+        {
+            return match driver.hit_test(sx, sy) {
+                Some(SkillsHitTarget::NavTab(tab)) => Some(tab),
+                _ => None,
+            };
+        }
         if let Some(driver) = self.bl2_inventory.as_ref() {
             driver.hit_test_tab_bar(sx, sy)
         } else {
@@ -1012,26 +1092,75 @@ impl WindowedUiLayer {
         }
     }
 
-    /// Handles a left-click at physical pointer coordinates `(px, py)` in `viewport`:
-    /// 1. If the click lands on one of the 5 top-bar tabs, switches to that tab and returns `true`.
-    /// 2. Otherwise, when on the `Skills` tab, hit-tests the Maya Skills Tree nodes (including
-    ///    `Phaselock`), selects the clicked node, attempts to allocate 1 skill point, and returns `true`.
-    /// 3. Returns `false` if the click did not hit any tab button or skill node.
-    pub fn handle_status_tab_click(
+    /// Handles a left-click at physical pointer coordinates `(px, py)` in `viewport`, returning a
+    /// structured [`StatusTabClickOutcome`] so callers can also close StatusMenu cleanly when the
+    /// native `Skills` screen's `header.pcCloseButton` is clicked.
+    pub fn handle_status_tab_click_outcome(
         &mut self,
         px: f32,
         py: f32,
         viewport: (u32, u32),
-    ) -> bool {
+    ) -> StatusTabClickOutcome {
+        if self.status_tabs.active_tab() == StatusMenuTab::Skills
+            && let Some(driver) = self.bl2_skills.as_ref()
+            && driver.is_booted()
+            && !driver.hit_rects().is_empty()
+        {
+            let Some((sx, sy)) = status_tabs::viewport_to_stage(px, py, viewport) else {
+                return StatusTabClickOutcome::Ignored;
+            };
+            return match driver.hit_test(sx, sy) {
+                Some(SkillsHitTarget::NavTab(tab)) => {
+                    let _ = self.set_status_tab(tab);
+                    StatusTabClickOutcome::Consumed
+                }
+                Some(SkillsHitTarget::CloseButton) => StatusTabClickOutcome::CloseMenu,
+                Some(SkillsHitTarget::PrevBranch) => {
+                    let next = self.status_tabs.skills.selected_tree().saturating_sub(1);
+                    if self.status_tabs.skills.focus_tree(next) {
+                        self.hud_cache.cadence.invalidate();
+                    }
+                    StatusTabClickOutcome::Consumed
+                }
+                Some(SkillsHitTarget::NextBranch) => {
+                    let next = (self.status_tabs.skills.selected_tree() + 1)
+                        .min(status_tabs::MAYA_TREE_COUNT - 1);
+                    if self.status_tabs.skills.focus_tree(next) {
+                        self.hud_cache.cadence.invalidate();
+                    }
+                    StatusTabClickOutcome::Consumed
+                }
+                Some(SkillsHitTarget::ActionSkill) => {
+                    let rev_before = self.status_tabs.skills.revision();
+                    let _ = self.status_tabs.skills.select_action_skill();
+                    let _ = self.status_tabs.skills.allocate_selected();
+                    if self.status_tabs.skills.revision() != rev_before {
+                        self.hud_cache.cadence.invalidate();
+                    }
+                    StatusTabClickOutcome::Consumed
+                }
+                Some(SkillsHitTarget::SkillNode { tree_idx, node_idx }) => {
+                    let rev_before = self.status_tabs.skills.revision();
+                    let _ = self.status_tabs.skills.select_node(tree_idx, node_idx);
+                    let _ = self.status_tabs.skills.allocate_selected();
+                    if self.status_tabs.skills.revision() != rev_before {
+                        self.hud_cache.cadence.invalidate();
+                    }
+                    StatusTabClickOutcome::Consumed
+                }
+                None => StatusTabClickOutcome::Ignored,
+            };
+        }
+
         if let Some(tab) = self.hit_test_status_tab(px, py, viewport) {
             let _ = self.set_status_tab(tab);
-            return true;
+            return StatusTabClickOutcome::Consumed;
         }
         if self.status_tabs.active_tab() != StatusMenuTab::Skills {
-            return false;
+            return StatusTabClickOutcome::Ignored;
         }
         let Some((sx, sy)) = status_tabs::viewport_to_stage(px, py, viewport) else {
-            return false;
+            return StatusTabClickOutcome::Ignored;
         };
         let hit = if let Some(driver) = self.bl2_inventory.as_ref() {
             driver.hit_test_skill_node_for(&self.status_tabs.skills, sx, sy)
@@ -1041,7 +1170,7 @@ impl WindowedUiLayer {
                 .hit_test_skill_node_with_tilt(sx, sy, Menu3dTilt::identity())
         };
         let Some((tree_idx, node_idx)) = hit else {
-            return false;
+            return StatusTabClickOutcome::Ignored;
         };
         let rev_before = self.status_tabs.skills.revision();
         let _ = self.status_tabs.skills.select_node(tree_idx, node_idx);
@@ -1049,7 +1178,77 @@ impl WindowedUiLayer {
         if self.status_tabs.skills.revision() != rev_before {
             self.hud_cache.cadence.invalidate();
         }
-        true
+        StatusTabClickOutcome::Consumed
+    }
+
+    /// Handles a left-click at physical pointer coordinates `(px, py)` in `viewport`:
+    /// 1. If the click lands on one of the 5 top-bar tabs, switches to that tab and returns `true`.
+    /// 2. Otherwise, when on the `Skills` tab, hit-tests the Maya Skills Tree nodes (including
+    ///    `Phaselock`) or native `Bl2SkillsDriver` hit targets and returns `true`.
+    /// 3. Returns `false` if the click did not hit any tab button or skill target.
+    pub fn handle_status_tab_click(
+        &mut self,
+        px: f32,
+        py: f32,
+        viewport: (u32, u32),
+    ) -> bool {
+        !matches!(
+            self.handle_status_tab_click_outcome(px, py, viewport),
+            StatusTabClickOutcome::Ignored
+        )
+    }
+
+    /// Routes live pointer hover over the native `Skills` screen (`Bl2SkillsDriver` `getBounds`
+    /// hit targets) to highlight hovered skill cells / `Phaselock` and header tabs without
+    /// mutating state while idle. Returns `true` when selection or header hover changed.
+    pub fn handle_status_tab_hover(
+        &mut self,
+        px: f32,
+        py: f32,
+        viewport: (u32, u32),
+    ) -> bool {
+        if self.status_tabs.active_tab() != StatusMenuTab::Skills {
+            return false;
+        }
+        let Some((sx, sy)) = status_tabs::viewport_to_stage(px, py, viewport) else {
+            return false;
+        };
+        let (Some(player), Some(driver)) = (self.player.as_mut(), self.bl2_skills.as_mut()) else {
+            return false;
+        };
+        if !driver.is_booted() || driver.hit_rects().is_empty() {
+            return false;
+        }
+        let target = driver.hit_test(sx, sy);
+        let nav_idx = match target {
+            Some(SkillsHitTarget::NavTab(tab)) => Some(tab.index()),
+            _ => None,
+        };
+        let mut changed = driver
+            .set_hovered_nav_tab(player, nav_idx)
+            .unwrap_or(false);
+        if changed {
+            self.skills_hover_gen = self.skills_hover_gen.wrapping_add(1);
+        }
+        if !self.status_tabs.skills.is_overview_mode() {
+            match target {
+                Some(SkillsHitTarget::ActionSkill) => {
+                    if self.status_tabs.skills.select_action_skill() {
+                        changed = true;
+                    }
+                }
+                Some(SkillsHitTarget::SkillNode { tree_idx, node_idx }) => {
+                    if self.status_tabs.skills.select_node(tree_idx, node_idx) {
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            self.hud_cache.cadence.invalidate();
+        }
+        changed
     }
 
     /// Drives Flash hover feedback (`onRollOver`/`onRollOut` on cells and `over`/`up` on header nav tabs)
@@ -1088,6 +1287,20 @@ impl WindowedUiLayer {
     /// True when this UI layer owns a queued (dormant) or attached [`Bl2InventoryDriver`].
     pub fn has_bl2_inventory(&self) -> bool {
         self.bl2_inventory.is_some() || self.pending_bl2_inventory.is_some()
+    }
+
+    /// True when this UI layer owns a queued (dormant) or attached [`Bl2SkillsDriver`].
+    pub fn has_bl2_skills(&self) -> bool {
+        self.bl2_skills.is_some() || self.pending_bl2_skills.is_some()
+    }
+
+    /// True when the native BL2 `UI_StatusMenu.StatusMenu` `"skills"` movie is lazily loaded on
+    /// `wgpu` and [`Bl2SkillsDriver`] has booted cleanly.
+    pub fn is_bl2_skills_ready(&self) -> bool {
+        self.bl2_skills.as_ref().is_some_and(Bl2SkillsDriver::is_booted)
+            && self.player.as_ref().is_some_and(|p| {
+                p.is_wgpu() && self.skills_movie.is_some_and(|h| p.is_loaded(h))
+            })
     }
 
     /// True when the native BL2 `UI_HUD.HUD` movie is loaded on the `wgpu` backend and [`Bl2HudDriver`]
@@ -1294,10 +1507,17 @@ impl WindowedUiLayer {
         if width == 0 || height == 0 || !transition_t.is_finite() || transition_t <= 0.0 {
             return false;
         }
+        let cached_entry = if self.status_tabs.active_tab() == StatusMenuTab::Skills {
+            self.cached_skills_layer
+                .as_ref()
+                .or(self.cached_inventory_layer.as_ref())
+        } else {
+            self.cached_inventory_layer.as_ref()
+        };
         let (Some(compositor), Some(queue), Some(entry)) = (
             self.compositor.as_mut(),
             self.queue.as_ref(),
-            self.cached_inventory_layer.as_ref(),
+            cached_entry,
         ) else {
             return false;
         };
@@ -1323,7 +1543,7 @@ impl WindowedUiLayer {
         let loaded_non_inventory = self.player.as_ref().is_some_and(|p| {
             p.active_handles()
                 .into_iter()
-                .any(|h| Some(h) != self.inventory_movie)
+                .any(|h| Some(h) != self.inventory_movie && Some(h) != self.skills_movie)
         });
         loaded_non_inventory
             || !self.pending_movies.is_empty()
@@ -1335,6 +1555,8 @@ impl WindowedUiLayer {
         self.has_active_hud_movies()
             || self.pending_bl2_inventory.is_some()
             || self.inventory_movie.is_some()
+            || self.pending_bl2_skills.is_some()
+            || self.skills_movie.is_some()
     }
 
     pub fn watch_variable(&mut self, handle: MovieHandle, path: impl Into<String>) {
@@ -1357,6 +1579,7 @@ impl WindowedUiLayer {
     ) -> Result<(), String> {
         self.hud_cache.reset();
         self.cached_inventory_layer = None;
+        self.cached_skills_layer = None;
         self.prewarm_inventory_key = None;
         self.compositor = Some(UiCompositor::new(device, format));
         self.queue = Some(queue.clone());
@@ -1366,7 +1589,8 @@ impl WindowedUiLayer {
         if self.player.is_none()
             && (!self.pending_movies.is_empty()
                 || self.pending_bl2_hud.is_some()
-                || self.pending_bl2_inventory.is_some())
+                || self.pending_bl2_inventory.is_some()
+                || self.pending_bl2_skills.is_some())
         {
             let instance = wgpu::Instance::new(
                 wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
@@ -1547,6 +1771,70 @@ impl WindowedUiLayer {
         }
     }
 
+    /// Lazily loads and boots the dedicated `StatusMenu.swf` `"skills"` movie ONLY when the player
+    /// switches to [`StatusMenuTab::Skills`]. Zero startup or default `--play` cost when never opened.
+    fn ensure_skills_loaded(&mut self, size: (u32, u32)) {
+        if self.skills_boot_failed {
+            return;
+        }
+        let freshly_loaded = self.skills_movie.is_none() && self.bl2_skills.is_none();
+        if freshly_loaded {
+            let (Some(player), Some(mut pending)) =
+                (self.player.as_mut(), self.pending_bl2_skills.take())
+            else {
+                return;
+            };
+            if let Ok(rewritten) = rewrite_swf_stage_rect(
+                &pending.descriptor.bytes,
+                STATUS_MENU_STAGE_WIDTH as u32,
+                STATUS_MENU_STAGE_HEIGHT as u32,
+            ) {
+                pending.descriptor.bytes = rewritten;
+            }
+            match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets) {
+                Ok(handle) => {
+                    let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
+                    if size.0 > 0 && size.1 > 0 {
+                        let _ = player.resize(handle, size.0, size.1);
+                    }
+                    self.skills_movie = Some(handle);
+                    self.bl2_skills = Some(Bl2SkillsDriver::from_metadata(handle, pending.metadata));
+                }
+                Err(e) => {
+                    self.skills_boot_failed = true;
+                    self.last_error = Some(format!(
+                        "loading native BL2 Skills StatusMenu {}: {e}",
+                        pending.descriptor.path
+                    ));
+                    return;
+                }
+            }
+        }
+        let (Some(player), Some(driver)) = (self.player.as_mut(), self.bl2_skills.as_mut()) else {
+            return;
+        };
+        let handle = driver.movie();
+        if size.0 > 0 && size.1 > 0 {
+            let _ = player.resize(handle, size.0, size.1);
+        }
+        if !driver.is_booted() {
+            for _ in 0..SKILLS_PREWARM_FRAMES {
+                match driver.tick(player, &self.status_tabs.skills, 1.0 / 30.0) {
+                    Ok(true) if !driver.needs_settle_frames() => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.skills_boot_failed = true;
+                        self.last_error = Some(format!("booting native BL2 Skills StatusMenu: {e}"));
+                        break;
+                    }
+                }
+            }
+            self.hud_cache.invalidate();
+        } else if freshly_loaded {
+            self.hud_cache.invalidate();
+        }
+    }
+
     /// Drives the windowed Ruffle UI layer with both gameplay HUD (`UI_HUD.HUD`) and optional open
     /// Inventory (`UI_StatusMenu.StatusMenu`):
     /// - When `inventory_ui.is_none()`: never loads, advances, renders, or composites `StatusMenu`,
@@ -1567,14 +1855,20 @@ impl WindowedUiLayer {
         inventory_ui: Option<&InventoryOverlayView>,
     ) -> Result<Option<UiSnapshot>, String> {
         let inventory_open = inventory_ui.is_some();
+        let wants_native_skills = inventory_open
+            && self.status_tabs.active_tab() == StatusMenuTab::Skills
+            && (self.pending_bl2_skills.is_some() || self.skills_movie.is_some())
+            && !self.skills_boot_failed;
         if inventory_open != self.last_inventory_open {
             self.last_inventory_open = inventory_open;
-            let seeded_from_prewarm = if let Some(inv_view) = inventory_ui
+            let seeded_from_prewarm = if !wants_native_skills
+                && self.status_tabs.active_tab().is_inventory()
+                && let Some(inv_view) = inventory_ui
                 && size == self.last_size
                 && let Some(prewarm_key) = self.prewarm_inventory_key
                 && DiscreteInventoryKey::from_view_and_tabs(
                     inv_view,
-                    self.inventory_hover_gen,
+                    self.inventory_hover_gen.wrapping_add(self.skills_hover_gen),
                     &self.status_tabs,
                 ) == prewarm_key
                 && let Some(cached_entry) = self.cached_inventory_layer.clone()
@@ -1603,7 +1897,17 @@ impl WindowedUiLayer {
                 self.hud_cache.invalidate();
             }
         }
-        if let Some(inv_view) = inventory_ui {
+        if wants_native_skills {
+            self.ensure_skills_loaded(size);
+        }
+        let skills_active = wants_native_skills
+            && !self.skills_boot_failed
+            && self
+                .skills_movie
+                .is_some_and(|h| self.player.as_ref().is_some_and(|p| p.is_loaded(h)));
+        if let Some(inv_view) = inventory_ui
+            && !skills_active
+        {
             self.ensure_inventory_loaded(inv_view, size);
         }
 
@@ -1629,6 +1933,7 @@ impl WindowedUiLayer {
             // Release cached TextureViews BEFORE resizing Ruffle's offscreen targets.
             self.hud_cache.invalidate();
             self.cached_inventory_layer = None;
+            self.cached_skills_layer = None;
             self.prewarm_inventory_key = None;
             if let Err(e) = player.resize_all(size.0, size.1) {
                 resize_error = Some(e.to_string());
@@ -1638,9 +1943,15 @@ impl WindowedUiLayer {
         }
 
         // Select ONLY the handles active for the current screen mode:
-        // - Inventory open: only `inventory_movie` (suppress `bl2_hud` so HUD never bleeds behind ECHO menu).
-        // - Inventory closed: every movie EXCEPT `inventory_movie` (zero FPS cost from dormant StatusMenu!).
-        let active_handles: Vec<MovieHandle> = if inventory_open {
+        // - Skills tab with native skills movie ready: only `skills_movie`.
+        // - Other open StatusMenu tabs: only `inventory_movie` (suppress `bl2_hud`).
+        // - StatusMenu closed: every movie EXCEPT `inventory_movie` and `skills_movie` (zero FPS cost!).
+        let active_handles: Vec<MovieHandle> = if skills_active {
+            self.skills_movie
+                .filter(|&h| player.is_loaded(h))
+                .into_iter()
+                .collect()
+        } else if inventory_open {
             self.inventory_movie
                 .filter(|&h| player.is_loaded(h))
                 .into_iter()
@@ -1649,7 +1960,7 @@ impl WindowedUiLayer {
             player
                 .active_handles()
                 .into_iter()
-                .filter(|&h| Some(h) != self.inventory_movie)
+                .filter(|&h| Some(h) != self.inventory_movie && Some(h) != self.skills_movie)
                 .collect()
         };
 
@@ -1665,7 +1976,15 @@ impl WindowedUiLayer {
             )));
         }
 
-        let cadence_mode = if inventory_open {
+        let cadence_mode = if skills_active {
+            if let Some(driver) = self.bl2_skills.as_ref() {
+                CadenceMode::EventDriven {
+                    needs_settle: driver.needs_settle_frames(),
+                }
+            } else {
+                CadenceMode::EveryFrame
+            }
+        } else if inventory_open {
             if let Some(driver) = self.bl2_inventory.as_ref() {
                 CadenceMode::EventDriven {
                     needs_settle: driver.needs_settle_frames(),
@@ -1686,7 +2005,7 @@ impl WindowedUiLayer {
             Some(DiscreteUiKey::Inventory(
                 DiscreteInventoryKey::from_view_and_tabs(
                     inv_view,
-                    self.inventory_hover_gen,
+                    self.inventory_hover_gen.wrapping_add(self.skills_hover_gen),
                     &self.status_tabs,
                 ),
             ))
@@ -1697,18 +2016,20 @@ impl WindowedUiLayer {
         };
 
         let inventory_movie = self.inventory_movie;
+        let skills_movie = self.skills_movie;
         let presentation = self.inventory_presentation;
         let resolve_entry = |entry: &CachedLayerEntry| -> (Option<Menu3dTilt>, bool) {
-            let override_tilt = if Some(entry.handle) == inventory_movie {
-                let base = entry.tilt.unwrap_or_else(Menu3dTilt::identity);
-                Some(base.with_sway_and_transition(
-                    presentation.sway_yaw_deg,
-                    presentation.sway_pitch_deg,
-                    presentation.transition_t,
-                ))
-            } else {
-                None
-            };
+            let override_tilt =
+                if Some(entry.handle) == inventory_movie || Some(entry.handle) == skills_movie {
+                    let base = entry.tilt.unwrap_or_else(Menu3dTilt::identity);
+                    Some(base.with_sway_and_transition(
+                        presentation.sway_yaw_deg,
+                        presentation.sway_pitch_deg,
+                        presentation.transition_t,
+                    ))
+                } else {
+                    None
+                };
             entry.resolve_tilt(override_tilt)
         };
 
@@ -1769,7 +2090,19 @@ impl WindowedUiLayer {
             }
             let mut layer_tilt = None;
             let mut layer_right_fade = false;
-            if inventory_open {
+            if skills_active {
+                if let Some(driver) = self.bl2_skills.as_mut()
+                    && driver.movie() == handle
+                {
+                    if let Err(e) = driver.sync_after_advance(player, &self.status_tabs.skills) {
+                        self.last_error.get_or_insert_with(|| e.to_string());
+                    }
+                    if driver.is_booted() {
+                        layer_tilt = Some(driver.menu_tilt());
+                        layer_right_fade = false;
+                    }
+                }
+            } else if inventory_open {
                 if let (Some(driver), Some(inv_view)) = (self.bl2_inventory.as_mut(), inventory_ui)
                     && driver.movie() == handle
                 {
@@ -1819,6 +2152,8 @@ impl WindowedUiLayer {
                     };
                     if Some(handle) == inventory_movie {
                         self.cached_inventory_layer = Some(entry.clone());
+                    } else if Some(handle) == skills_movie {
+                        self.cached_skills_layer = Some(entry.clone());
                     }
                     next_entries.push(entry);
                 }
