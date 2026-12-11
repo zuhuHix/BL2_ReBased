@@ -42,7 +42,7 @@ use crate::map_movie::{Bl2MapDriver, MAP_PREWARM_FRAMES, MapHitTarget, MapMovieM
 use crate::missions_movie::{
     Bl2MissionsDriver, MISSION_DESC_SCROLL_STEP, MISSIONS_PREWARM_FRAMES, MissionsHitTarget,
 };
-use crate::sim::{HudSnapshot, MovieStatus, UiSnapshot};
+use crate::sim::{HudSnapshot, LoadoutHudView, MovieStatus, Snapshot, UiSnapshot};
 use crate::skills_movie::{
     Bl2SkillsDriver, SKILLS_PREWARM_FRAMES, SkillsHitTarget, SkillsMovieMetadata,
 };
@@ -88,6 +88,54 @@ fn down_phase_label(phase: DownPhase) -> &'static str {
         DownPhase::BleedingOut => "BleedingOut",
         DownPhase::Respawning => "Respawning",
     }
+}
+
+/// Builds a [`Bl2HudState`] from optional [`HudSnapshot`], [`LoadoutHudView`], and the interactive
+/// Sanctuary slice / host down-state fields carried on [`Snapshot`] (lane SL3, AI-assisted
+/// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+pub fn build_bl2_hud_state_from_snapshot(
+    hud: Option<&HudSnapshot>,
+    loadout: Option<&LoadoutHudView>,
+    mission_tracker: Option<&MissionTrackerState>,
+    down_phase: DownPhase,
+    ffyl_remaining_ratio: Option<f32>,
+    second_wind_active: bool,
+    status_toast: Option<&str>,
+) -> Bl2HudState {
+    let mut state = Bl2HudState::from_play_snapshots(hud, loadout);
+    if let Some(tracker) = mission_tracker {
+        state.mission_tracker = Some(tracker.clone());
+    }
+    if down_phase != DownPhase::Alive || hud.is_none() {
+        state.down_phase = down_phase;
+    }
+    if let Some(ratio) = ffyl_remaining_ratio.filter(|r| r.is_finite()) {
+        let clamped = ratio.clamp(0.0, 1.0);
+        state.ffyl_remaining_ratio = Some(clamped);
+        state.bleedout_remaining = clamped;
+    } else if state.down_phase == DownPhase::Alive {
+        state.ffyl_remaining_ratio = None;
+    }
+    state.second_wind_active = second_wind_active;
+    state.status_toast = status_toast
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    state
+}
+
+/// Convenience wrapper folding a full [`Snapshot`] into [`Bl2HudState`] for `Bl2HudDriver`
+/// (lane SL3; **UNVERIFIED** host stand-in).
+pub fn bl2_hud_state_from_sim_snapshot(snapshot: &Snapshot) -> Bl2HudState {
+    build_bl2_hud_state_from_snapshot(
+        snapshot.hud.as_ref(),
+        snapshot.loadout_hud.as_ref(),
+        snapshot.mission_tracker.as_ref(),
+        snapshot.down_phase,
+        snapshot.ffyl_remaining_ratio,
+        snapshot.second_wind_active,
+        snapshot.status_toast.as_deref(),
+    )
 }
 
 /// Pushes host stand-in gameplay HUD variables into `movie` on `player` (**UNVERIFIED** in the running game).
@@ -441,7 +489,9 @@ struct DiscreteHudKey {
     injured_title: Option<String>,
     injured_tip: Option<String>,
     second_wind_count: u32,
+    second_wind_active: bool,
     second_wind_text: Option<String>,
+    status_toast: Option<String>,
     mission_tracker: Option<MissionTrackerState>,
     use_prompt: Option<UsePromptState>,
     hit_count: u32,
@@ -488,7 +538,9 @@ impl DiscreteHudKey {
             injured_title: state.injured_title.clone(),
             injured_tip: state.injured_tip.clone(),
             second_wind_count: state.second_wind_count,
+            second_wind_active: state.second_wind_active,
             second_wind_text: state.second_wind_text.clone(),
+            status_toast: state.status_toast.clone(),
             mission_tracker: state.mission_tracker.clone(),
             use_prompt: state.use_prompt.clone(),
             hit_count: state.hit_count,

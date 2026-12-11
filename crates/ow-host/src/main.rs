@@ -1827,6 +1827,87 @@ fn play(
         inventory_state.capacity(),
         ow_host::inventory::DEFAULT_STARTING_ERIDIUM,
     );
+    let spawn_location = mover.location;
+    let spawn_rotation = mover.view;
+    let is_sanctuary_map =
+        map.eq_ignore_ascii_case("Sanctuary_P") || map.eq_ignore_ascii_case("SanctuaryAir_P");
+    let sanctuary_slice_wiring = if is_sanctuary_map {
+        let extracted_mission = match ow_assets::mission_log::extract_mission_definition(
+            &install.cooked,
+            ow_host::sanctuary_slice::SANCTUARY_FIRE_MISSION_PATH,
+        ) {
+            Ok(def) => def,
+            Err(e) => {
+                println!(
+                    "sanctuary slice: Fire Mission extraction unavailable ({e}); using neutral fallback labels"
+                );
+                None
+            }
+        };
+        let marcus_pawn_loc = gameplay.as_ref().and_then(|(_, pawns)| {
+            pawns.iter().find_map(|p| {
+                let is_marcus = p.path.to_ascii_lowercase().contains("marcus")
+                    || p.archetype
+                        .as_deref()
+                        .is_some_and(|a| a.to_ascii_lowercase().contains("marcus"));
+                if is_marcus && p.location.iter().all(|c| c.is_finite()) {
+                    Some([
+                        f64::from(p.location[0]),
+                        f64::from(p.location[1]),
+                        f64::from(p.location[2]),
+                    ])
+                } else {
+                    None
+                }
+            })
+        });
+        let weapons_vendor_loc = vendors_state.machines().iter().find_map(|m| {
+            if m.kind == ow_mission::vendors::ShopKind::Weapons
+                && m.location.iter().all(|c| c.is_finite())
+            {
+                // Offset beside Marcus Munitions so Marcus's aim prompt stays distinct from the shop terminal (UNVERIFIED).
+                Some([
+                    f64::from(m.location[0]) + 120.0,
+                    f64::from(m.location[1]),
+                    f64::from(m.location[2]),
+                ])
+            } else {
+                None
+            }
+        });
+        let (marcus_loc, marcus_source) = if let Some(loc) = marcus_pawn_loc {
+            (loc, "Marcus NPC pawn")
+        } else if let Some(loc) = weapons_vendor_loc {
+            (loc, "Weapons vending machine")
+        } else {
+            (
+                [spawn_location[0] + 220.0, spawn_location[1], spawn_location[2]],
+                "spawn fallback",
+            )
+        };
+        // Host stand-in firing range zone beside Marcus's shop (UNVERIFIED).
+        let range_center = [marcus_loc[0] + 380.0, marcus_loc[1] - 160.0, marcus_loc[2]];
+        let mission = ow_host::sanctuary_slice::SanctuaryFireMissionState::new(
+            extracted_mission,
+            marcus_loc,
+            range_center,
+            ow_host::sanctuary_slice::DEFAULT_RANGE_RADIUS_UU,
+        );
+        let down_runtime = ow_host::down::HostPlayDownRuntime::new(ow_host::down::HostPlayDownConfig {
+            respawn_station_location: spawn_location,
+            respawn_station_rotation: spawn_rotation,
+            ..ow_host::down::HostPlayDownConfig::default()
+        });
+        println!(
+            "sanctuary slice: Fire Mission {:?} (extracted={}) wired at {} + New-U respawn at spawn",
+            mission.mission_title(),
+            mission.definition().is_some(),
+            marcus_source,
+        );
+        Some((mission, down_runtime))
+    } else {
+        None
+    };
     let mut sim = PlayWorld::new(collision.world, mover, None, Rc::clone(&stats))
         .with_gun(gun, labels, !scripted)
         .with_action_bridge(action_bridge.clone())
@@ -1835,6 +1916,11 @@ fn play(
         .with_vendors(vendors_state)
         .with_inventory(inventory_state)
         .with_fov_deg(window.fov_deg);
+    if let Some((sanctuary_mission, host_down_runtime)) = sanctuary_slice_wiring {
+        sim = sim
+            .with_sanctuary_mission(sanctuary_mission)
+            .with_host_down_runtime(host_down_runtime);
+    }
     if let Some(loadout) = play_loadout {
         sim = sim.with_loadout(loadout);
     }

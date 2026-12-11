@@ -65,6 +65,20 @@ pub struct SegmentActions {
     pub skill_cursor: i32,
     /// Toggle 3-tree Overview mode (`[Q]` / `skill_overview`) on first tick (lane SK2; UNVERIFIED).
     pub skill_overview: bool,
+    /// Accept Sanctuary Fire Mission if `NotStarted` on first tick (lane SL3; UNVERIFIED).
+    pub mission_accept: bool,
+    /// Advance Sanctuary Fire Mission to `KillTargetWithFire` and spawn range combatants on first tick (lane SL3; UNVERIFIED).
+    pub mission_go_range: bool,
+    /// Defeat the Sanctuary firing-range target dummy cleanly on first tick (lane SL3; UNVERIFIED).
+    pub mission_kill_target: bool,
+    /// Turn in Sanctuary Fire Mission if `ReadyToTurnIn` on first tick (lane SL3; UNVERIFIED).
+    pub mission_turn_in: bool,
+    /// Force Maya into Fight For Your Life via `HostPlayDownRuntime::force_down` on first tick (lane SL3; UNVERIFIED).
+    pub force_down: bool,
+    /// Trigger Second Wind recovery on first tick while downed (lane SL3; UNVERIFIED).
+    pub second_wind: bool,
+    /// Spawn Sanctuary firing-range target dummy and hostile skirmisher on first tick (lane SL3; UNVERIFIED).
+    pub spawn_range_targets: bool,
 }
 
 impl SegmentActions {
@@ -90,6 +104,13 @@ impl SegmentActions {
             skill_tree: None,
             skill_cursor: 0,
             skill_overview: false,
+            mission_accept: false,
+            mission_go_range: false,
+            mission_kill_target: false,
+            mission_turn_in: false,
+            force_down: false,
+            second_wind: false,
+            spawn_range_targets: false,
         }
     }
 
@@ -114,6 +135,13 @@ impl SegmentActions {
             || self.skill_tree.is_some()
             || self.skill_cursor != 0
             || self.skill_overview
+            || self.mission_accept
+            || self.mission_go_range
+            || self.mission_kill_target
+            || self.mission_turn_in
+            || self.force_down
+            || self.second_wind
+            || self.spawn_range_targets
     }
 }
 
@@ -178,6 +206,13 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 | "skill_spend"
                 | "skill_respec"
                 | "skill_overview"
+                | "mission_accept"
+                | "mission_go_range"
+                | "mission_kill_target"
+                | "mission_turn_in"
+                | "force_down"
+                | "second_wind"
+                | "spawn_range_targets"
         )
     {
         let mut jump = false;
@@ -209,9 +244,16 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 "skill_spend" => extra.skill_spend = true,
                 "skill_respec" => extra.skill_respec = true,
                 "skill_overview" => extra.skill_overview = true,
+                "mission_accept" => extra.mission_accept = true,
+                "mission_go_range" => extra.mission_go_range = true,
+                "mission_kill_target" => extra.mission_kill_target = true,
+                "mission_turn_in" => extra.mission_turn_in = true,
+                "force_down" => extra.force_down = true,
+                "second_wind" => extra.second_wind = true,
+                "spawn_range_targets" => extra.spawn_range_targets = true,
                 other => {
                     return Err(format!(
-                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, or wait)"
+                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, mission_*, force_down, second_wind, spawn_range_targets, or wait)"
                     ));
                 }
             }
@@ -608,6 +650,76 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             false,
             step_seconds(),
         ),
+        "mission_accept" => (
+            "mission_accept",
+            SegmentActions {
+                mission_accept: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "mission_go_range" => (
+            "mission_go_range",
+            SegmentActions {
+                mission_go_range: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "mission_kill_target" => (
+            "mission_kill_target",
+            SegmentActions {
+                mission_kill_target: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "mission_turn_in" => (
+            "mission_turn_in",
+            SegmentActions {
+                mission_turn_in: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "force_down" => (
+            "force_down",
+            SegmentActions {
+                force_down: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "second_wind" => (
+            "second_wind",
+            SegmentActions {
+                second_wind: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "spawn_range_targets" => (
+            "spawn_range_targets",
+            SegmentActions {
+                spawn_range_targets: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
         _ => return None,
     };
 
@@ -687,4 +799,59 @@ pub fn parse_play_script(text: &str) -> Result<PlayScript, String> {
         out.push(seg, extra);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanctuary_slice_and_down_directives_parse_as_lines_and_action_tokens() {
+        let script = "\
+# Sanctuary vertical slice directives
+mission_accept 0.05 accept_fire
+mission_go_range 0.05 enter_range
+spawn_range_targets
+mission_kill_target 0.10 kill_dummy
+mission_turn_in turn_in
+force_down 0.05 down_maya
+second_wind 0.05 recover
+0.05 0 0 mission_accept,spawn_range_targets 0 combo
+";
+        let parsed = parse_play_script(script).expect("Sanctuary slice directives must parse");
+        assert_eq!(parsed.segments.len(), 8);
+        assert_eq!(parsed.actions.len(), 8);
+
+        assert!(parsed.actions[0].mission_accept);
+        assert!(parsed.actions[0].any());
+        assert_eq!(parsed.segments[0].name, "accept_fire");
+        assert!((parsed.segments[0].seconds - 0.05).abs() < 1e-9);
+
+        assert!(parsed.actions[1].mission_go_range);
+        assert_eq!(parsed.segments[1].name, "enter_range");
+
+        assert!(parsed.actions[2].spawn_range_targets);
+        assert_eq!(parsed.segments[2].name, "spawn_range_targets");
+        assert!((parsed.segments[2].seconds - step_seconds()).abs() < 1e-9);
+
+        assert!(parsed.actions[3].mission_kill_target);
+        assert_eq!(parsed.segments[3].name, "kill_dummy");
+
+        assert!(parsed.actions[4].mission_turn_in);
+        assert_eq!(parsed.segments[4].name, "turn_in");
+
+        assert!(parsed.actions[5].force_down);
+        assert_eq!(parsed.segments[5].name, "down_maya");
+
+        assert!(parsed.actions[6].second_wind);
+        assert_eq!(parsed.segments[6].name, "recover");
+
+        assert!(parsed.actions[7].mission_accept);
+        assert!(parsed.actions[7].spawn_range_targets);
+        assert_eq!(parsed.segments[7].name, "combo");
+
+        // Reject negative durations on new directives.
+        assert!(parse_play_script("force_down -0.5").is_err());
+        assert!(parse_play_script("mission_accept -1.0").is_err());
+    }
 }

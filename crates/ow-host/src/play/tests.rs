@@ -3040,3 +3040,539 @@ fn sm3_apply_status_menu_actions_sync_preservation_and_wheel_routing() {
         "repeated sync_status_menu_views with unchanged pose on Map tab must cause 0 revision churn"
     );
 }
+
+#[test]
+fn sanctuary_fire_mission_accept_range_kill_loot_turnin_end_to_end() {
+    use ow_assets::mission_log::{ExtractedMissionDef, ExtractedObjectiveDef};
+    use crate::play::ui_layer::bl2_hud_state_from_sim_snapshot;
+    use crate::sanctuary_slice::{
+        RANGE_SKIRMISHER_ID, RANGE_TARGET_DUMMY_ID, SanctuaryFireMissionStage,
+        SanctuaryFireMissionState,
+    };
+
+    let def = ExtractedMissionDef {
+        id: "SynthSanctuary.M_FireRange".to_string(),
+        name: "Synthetic Fire Range".to_string(),
+        summary: "Test synthetic range objective flow.".to_string(),
+        description: "Accept from Marcus, enter range, destroy target, return.".to_string(),
+        turn_in_description: Some("Return to Marcus for synthetic payout.".to_string()),
+        teaser: None,
+        level: 8,
+        xp: 450,
+        credits: 175,
+        objectives: vec![
+            ExtractedObjectiveDef {
+                name: "GoRange".to_string(),
+                progress_message: "Enter synthetic range".to_string(),
+                count: 1,
+                optional: false,
+            },
+            ExtractedObjectiveDef {
+                name: "KillDummy".to_string(),
+                progress_message: "Destroy range dummy".to_string(),
+                count: 1,
+                optional: false,
+            },
+        ],
+    };
+
+    // Place Marcus at +X = 180 from spawn `[0, 0, 120]` at Maya's eye height (~190) so yaw=0 aims right at him.
+    let giver_loc = [180.0, 0.0, 190.0];
+    // Place the firing range ahead along +X so walking forward enters the trigger sphere and aims directly at dummy.
+    let range_center = [560.0, 0.0, 120.0];
+    let mission = SanctuaryFireMissionState::new(Some(def), giver_loc, range_center, 180.0);
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 120.0], Rotator::new(0, 0, 0));
+    let slot = synthetic_test_slot(80.0, 0.12, 16, 1.2);
+    let loadout = PlayLoadout::new(vec![slot]);
+    let mut sim = PlayWorld::new(world(), mover, None, Rc::clone(&stats))
+        .with_loadout(loadout)
+        .with_money(250)
+        .with_sanctuary_mission(mission);
+
+    // 1. NotStarted: aiming at Marcus yields "[E] Accept Mission"; no active HUD tracker yet; initial MissionLog view emitted once.
+    let s0 = sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(
+        sim.sanctuary_mission().unwrap().stage(),
+        SanctuaryFireMissionStage::NotStarted
+    );
+    assert_eq!(s0.interact_prompt.as_deref(), Some("[E] Accept Mission"));
+    assert!(s0.mission_tracker.is_none());
+    assert!(s0.mission_log_view.is_some(), "initial MissionLog view emits once on first frame");
+    assert!(
+        s0.mission_log_view.as_ref().unwrap().tracked_missions.is_empty(),
+        "NotStarted must not populate active tracked_missions"
+    );
+    let s0_idle = sim.step(&[], FRAME_60).unwrap();
+    assert!(
+        s0_idle.mission_log_view.is_none(),
+        "unchanged mission revision must emit None on idle frames (0-render cache)"
+    );
+
+    // 2. Press [E] while aiming at Marcus -> Accept: spawns dummy & skirmisher, populates MissionLogTabView & HUD tracker!
+    let s_accept = sim
+        .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
+        .unwrap();
+    assert_eq!(
+        sim.sanctuary_mission().unwrap().stage(),
+        SanctuaryFireMissionStage::GoToRange
+    );
+    assert!(
+        sim.sanctuary_range()
+            .combatants()
+            .iter()
+            .any(|c| c.id == RANGE_TARGET_DUMMY_ID && c.alive),
+        "accepting Fire Mission must spawn RangeTargetDummy"
+    );
+    assert!(
+        sim.sanctuary_range()
+            .combatants()
+            .iter()
+            .any(|c| c.id == RANGE_SKIRMISHER_ID && c.alive),
+        "accepting Fire Mission must spawn RangeSkirmisher"
+    );
+    let log_accept = s_accept
+        .mission_log_view
+        .as_ref()
+        .expect("accepting must emit updated MissionLogTabView");
+    assert_eq!(log_accept.active_mission_title, "Synthetic Fire Range");
+    assert_eq!(log_accept.tracked_missions.len(), 1);
+    let tracker_accept = s_accept
+        .mission_tracker
+        .as_ref()
+        .expect("accepting must populate HUD mission tracker");
+    assert_eq!(tracker_accept.mission, "Synthetic Fire Range");
+    assert!(
+        s_accept
+            .status_toast
+            .as_deref()
+            .is_some_and(|t| t.contains("Mission Accepted")),
+        "accepting must emit Mission Accepted status toast, got {:?}",
+        s_accept.status_toast
+    );
+    // Verify Bl2HudState folding helper carries tracker and toast cleanly.
+    let folded_hud = bl2_hud_state_from_sim_snapshot(&s_accept);
+    assert_eq!(folded_hud.mission_tracker.as_ref(), Some(tracker_accept));
+    assert_eq!(folded_hud.status_toast, s_accept.status_toast);
+
+    // 3. Walk forward into the firing range trigger sphere -> GoToRange transitions to KillTargetWithFire.
+    let mut forward_in = PlayInput::default();
+    forward_in.forward = true;
+    let mut reached_range = false;
+    for _ in 0..120 {
+        let _ = sim.step(&[HostCommand::Play(forward_in)], FRAME_60).unwrap();
+        if sim.sanctuary_mission().unwrap().stage() == SanctuaryFireMissionStage::KillTargetWithFire {
+            reached_range = true;
+            break;
+        }
+    }
+    assert!(reached_range, "walking into range zone must advance GoToRange -> KillTargetWithFire");
+    let _ = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+
+    // 4. Aim directly at RangeTargetDummy and fire Maya's weapon until killed -> ReadyToTurnIn + weapon loot drop!
+    let dummy_loc = sim
+        .sanctuary_range()
+        .combatants()
+        .iter()
+        .find(|c| c.id == RANGE_TARGET_DUMMY_ID)
+        .unwrap()
+        .location;
+    // Aim pitch slightly down toward dummy center (location.z = 120, eye.z ~ 190).
+    let eye = sim.mover().eye();
+    let dx = dummy_loc[0] - eye[0];
+    let dy = dummy_loc[1] - eye[1];
+    let dz = dummy_loc[2] - eye[2];
+    let horiz = ow_core::num::sqrt_f64(dx * dx + dy * dy).max(1.0);
+    let pitch_units = (ow_core::num::atan2_f64(dz, horiz) * (32768.0 / std::f64::consts::PI)).round() as i32;
+    let yaw_units = (ow_core::num::atan2_f64(dy, dx) * (32768.0 / std::f64::consts::PI)).round() as i32;
+    let cur_view = sim.mover().view;
+    let mut aim_and_fire = PlayInput::default();
+    aim_and_fire.yaw = yaw_units - cur_view.yaw;
+    aim_and_fire.pitch = pitch_units - cur_view.pitch;
+    aim_and_fire.fire = true;
+    let _ = sim.step(&[HostCommand::Play(aim_and_fire)], FRAME_60).unwrap();
+
+    let mut hold_fire = PlayInput::default();
+    hold_fire.fire = true;
+    let mut ready_snap = None;
+    for _ in 0..45 {
+        let snap = sim.step(&[HostCommand::Play(hold_fire)], FRAME_60).unwrap();
+        if sim.sanctuary_mission().unwrap().stage() == SanctuaryFireMissionStage::ReadyToTurnIn {
+            ready_snap = Some(snap);
+            break;
+        }
+    }
+    let ready_snap = ready_snap.expect("shooting RangeTargetDummy must kill it and advance to ReadyToTurnIn");
+    assert!(
+        sim.sanctuary_range()
+            .combatants()
+            .iter()
+            .find(|c| c.id == RANGE_TARGET_DUMMY_ID)
+            .is_some_and(|c| !c.alive),
+        "RangeTargetDummy must be dead"
+    );
+    assert!(
+        !sim.loot().pickups().is_empty(),
+        "killing RangeTargetDummy must spawn a ground weapon pickup"
+    );
+    assert!(
+        !ready_snap.loot_beams.is_empty(),
+        "ground weapon drop must publish a Borderlands rarity light beam"
+    );
+    assert!(
+        ready_snap.mission_tracker.as_ref().is_some_and(|t| t.turn_in),
+        "HUD mission tracker must flip turn_in=true on ReadyToTurnIn"
+    );
+    assert!(
+        ready_snap
+            .status_toast
+            .as_deref()
+            .is_some_and(|t| t.contains("Objective Complete")),
+        "killing range target must emit Objective Complete toast, got {:?}",
+        ready_snap.status_toast
+    );
+
+    // 5. Return to Marcus (walk back to within 350 uu of giver_loc, aim at Marcus) and press [E] to Turn In!
+    let mut back_in = PlayInput::default();
+    back_in.back = true;
+    for _ in 0..120 {
+        let _ = sim.step(&[HostCommand::Play(back_in)], FRAME_60).unwrap();
+        if (sim.mover().location[0] - 0.0).abs() < 40.0 {
+            break;
+        }
+    }
+    // Re-center aim straight toward Marcus at +X.
+    let eye2 = sim.mover().eye();
+    let dx2 = giver_loc[0] - eye2[0];
+    let dy2 = giver_loc[1] - eye2[1];
+    let dz2 = giver_loc[2] - eye2[2];
+    let horiz2 = ow_core::num::sqrt_f64(dx2 * dx2 + dy2 * dy2).max(1.0);
+    let pitch2 = (ow_core::num::atan2_f64(dz2, horiz2) * (32768.0 / std::f64::consts::PI)).round() as i32;
+    let yaw2 = (ow_core::num::atan2_f64(dy2, dx2) * (32768.0 / std::f64::consts::PI)).round() as i32;
+    let cur_view2 = sim.mover().view;
+    let mut reaim = PlayInput::default();
+    reaim.yaw = yaw2 - cur_view2.yaw;
+    reaim.pitch = pitch2 - cur_view2.pitch;
+    let s_pre_turnin = sim.step(&[HostCommand::Play(reaim)], FRAME_60).unwrap();
+    assert_eq!(s_pre_turnin.interact_prompt.as_deref(), Some("[E] Turn In Mission"));
+
+    let money_before = sim.player_money();
+    let pickups_before_turnin = sim.loot().pickups().len();
+    let s_turnin = sim
+        .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
+        .unwrap();
+    assert_eq!(
+        sim.sanctuary_mission().unwrap().stage(),
+        SanctuaryFireMissionStage::Complete
+    );
+    assert_eq!(
+        sim.player_money(),
+        money_before + 175,
+        "turning in Fire Mission must grant extracted reward_credits"
+    );
+    assert!(
+        sim.loot().pickups().len() > pickups_before_turnin,
+        "turning in Fire Mission must drop reward weapon pickup"
+    );
+    assert!(
+        s_turnin
+            .status_toast
+            .as_deref()
+            .is_some_and(|t| t.contains("Mission Complete") && t.contains("+$175")),
+        "turn-in must emit reward toast, got {:?}",
+        s_turnin.status_toast
+    );
+    assert!(
+        s_turnin.mission_tracker.is_none(),
+        "completed mission must clear active HUD tracker"
+    );
+    assert!(
+        s_turnin
+            .mission_log_view
+            .as_ref()
+            .is_some_and(|v| v.tracked_missions.len() == 1 && v.tracked_missions[0].completed),
+        "MissionLogTabView must reflect completed state"
+    );
+}
+
+#[test]
+fn host_play_down_ffyl_second_wind_and_new_u_respawn_end_to_end() {
+    use crate::down::{HostPlayDownConfig, HostPlayDownRuntime, SECOND_WIND_HEALTH_FRACTION, SECOND_WIND_SHIELD_FRACTION};
+    use crate::play::ui_layer::bl2_hud_state_from_sim_snapshot;
+    use crate::sanctuary_slice::{
+        RANGE_SKIRMISHER_ID, SanctuaryRangeCombatState, SanctuaryRangeCombatant,
+    };
+
+    let station_loc = [-320.0, 140.0, 120.0];
+    let station_rot = Rotator::new(0, 16384, 0);
+    let down_cfg = HostPlayDownConfig {
+        base_ffyl_duration_sec: 1.0,
+        min_ffyl_duration_sec: 0.5,
+        ffyl_decay_per_down_sec: 0.25,
+        bleed_out_anim_sec: 0.25,
+        respawn_hold_sec: 0.25,
+        second_wind_flash_sec: 0.6,
+        respawn_station_location: station_loc,
+        respawn_station_rotation: station_rot,
+        ..HostPlayDownConfig::default()
+    };
+
+    // Place a fast-firing hostile skirmisher directly ahead along +X so Maya takes shield -> health -> FFYL damage,
+    // and can shoot it while downed to trigger Second Wind!
+    let mut skirmisher = SanctuaryRangeCombatant::new_hostile_skirmisher([260.0, 0.0, 120.0]);
+    skirmisher.hp = 60.0;
+    skirmisher.max_hp = 60.0;
+    skirmisher.attack_interval_sec = 0.05;
+    skirmisher.attack_cooldown_sec = 0.05;
+    skirmisher.attack_damage = 80.0;
+    let mut range = SanctuaryRangeCombatState::empty();
+    range.spawn_combatant(skirmisher);
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 120.0], Rotator::new(0, 0, 0));
+    let standing_speed_fraction = mover.params.speed_fraction;
+    let standing_eye_h = mover.params.base_eye_height;
+
+    let slot = synthetic_test_slot(90.0, 0.12, 12, 1.2);
+    let mut sim = PlayWorld::new(world(), mover, None, Rc::clone(&stats))
+        .with_loadout(PlayLoadout::new(vec![slot]))
+        .with_host_health(100.0, 100.0)
+        .with_host_shield(60.0, 60.0, 4.0, 20.0)
+        .with_sanctuary_range(range)
+        .with_host_down_runtime(HostPlayDownRuntime::new(down_cfg));
+
+    // 1. First hostile hit (80 dmg): absorbs all 60 shield + spills 20 into health -> 0 shield, 80 health, still Alive.
+    for _ in 0..4 {
+        let _ = sim.step(&[], FRAME_60).unwrap();
+        if sim.host_health() < 100.0 {
+            break;
+        }
+    }
+    assert!(
+        sim.host_shield() <= 1e-3,
+        "first 80 dmg hit must deplete 60 shield, got {}",
+        sim.host_shield()
+    );
+    assert!(
+        (sim.host_health() - 80.0).abs() < 1e-2,
+        "remaining 20 dmg must spill into health (80 HP), got {}",
+        sim.host_health()
+    );
+    assert_eq!(sim.host_down().phase(), DownPhase::Alive);
+
+    // 2. Second hostile hit (80 dmg): drops health to 0 -> enters FFYL (DownPhase::Downed) with crawl constraints!
+    let mut ffyl_snap = None;
+    for _ in 0..8 {
+        let snap = sim.step(&[], FRAME_60).unwrap();
+        if snap.down_phase == DownPhase::Downed {
+            ffyl_snap = Some(snap);
+            break;
+        }
+    }
+    let ffyl_snap = ffyl_snap.expect("lethal hostile attack must transition Maya into FFYL");
+    assert_eq!(sim.host_down().phase(), DownPhase::Downed);
+    assert_eq!(sim.host_health(), 0.0);
+    assert!(
+        ffyl_snap.ffyl_remaining_ratio.is_some_and(|r| r > 0.0 && r <= 1.0),
+        "FFYL snapshot must carry remaining ratio in (0, 1], got {:?}",
+        ffyl_snap.ffyl_remaining_ratio
+    );
+    assert!(
+        sim.mover().params.speed_fraction < standing_speed_fraction,
+        "FFYL must apply lowered crawl speed_fraction"
+    );
+    assert!(
+        sim.mover().params.base_eye_height < standing_eye_h,
+        "FFYL must apply lowered eye height"
+    );
+    assert!(
+        sim.down_constraints().allow_fire,
+        "firing must stay enabled during FFYL"
+    );
+    assert!(
+        ffyl_snap
+            .status_toast
+            .as_deref()
+            .is_some_and(|t| t.contains("FIGHT FOR YOUR LIFE")),
+        "entering FFYL must emit status toast, got {:?}",
+        ffyl_snap.status_toast
+    );
+    let ffyl_hud = bl2_hud_state_from_sim_snapshot(&ffyl_snap);
+    assert_eq!(ffyl_hud.down_phase, DownPhase::Downed);
+    assert_eq!(ffyl_hud.ffyl_remaining_ratio, ffyl_snap.ffyl_remaining_ratio);
+    assert!(!crate::overlay::rects_down_state_overlay(
+        1280,
+        720,
+        ffyl_snap.down_phase,
+        ffyl_snap.ffyl_remaining_ratio,
+        ffyl_snap.second_wind_active,
+    )
+    .is_empty());
+
+    // 3. While downed in FFYL, fire Maya's weapon at the skirmisher -> kills it and triggers SECOND WIND!
+    let shots_before = stats.borrow().shots.len();
+    let mut fire_in = PlayInput::default();
+    fire_in.fire = true;
+    let mut sw_snap = None;
+    for _ in 0..20 {
+        let snap = sim.step(&[HostCommand::Play(fire_in)], FRAME_60).unwrap();
+        if snap.second_wind_active {
+            sw_snap = Some(snap);
+            break;
+        }
+    }
+    let sw_snap = sw_snap.expect("killing range enemy during FFYL must trigger Second Wind");
+    assert!(
+        stats.borrow().shots.len() > shots_before,
+        "weapon must actually fire while in FFYL"
+    );
+    assert!(
+        sim.sanctuary_range()
+            .combatants()
+            .iter()
+            .find(|c| c.id == RANGE_SKIRMISHER_ID)
+            .is_some_and(|c| !c.alive),
+        "skirmisher must be killed by Maya's FFYL shot"
+    );
+    assert_eq!(sw_snap.down_phase, DownPhase::Alive);
+    assert!(sw_snap.second_wind_active);
+    assert!(sw_snap.ffyl_remaining_ratio.is_none());
+    assert!(
+        (sim.host_health() - 100.0 * SECOND_WIND_HEALTH_FRACTION).abs() < 1e-2,
+        "Second Wind must restore 25% max HP, got {}",
+        sim.host_health()
+    );
+    // Shield starts at 90% max shield and may recharge a fraction of a tick on the same step.
+    assert!(
+        sim.host_shield() >= 60.0 * SECOND_WIND_SHIELD_FRACTION - 0.1,
+        "Second Wind must restore 90% max shield, got {}",
+        sim.host_shield()
+    );
+    assert!(
+        (sim.mover().params.speed_fraction - standing_speed_fraction).abs() < 1e-3,
+        "Second Wind must restore standing speed_fraction"
+    );
+    let sw_hud = bl2_hud_state_from_sim_snapshot(&sw_snap);
+    assert!(sw_hud.second_wind_active);
+
+    // 4. Second down (via hostile respawned skirmisher) -> full bleed-out -> New-U Respawn teleports Mover,
+    //    restores full health & shield, and increments stats.respawns!
+    let mut lethal_skirm = SanctuaryRangeCombatant::new_hostile_skirmisher([260.0, 0.0, 120.0]);
+    lethal_skirm.attack_interval_sec = 0.05;
+    lethal_skirm.attack_cooldown_sec = 0.05;
+    lethal_skirm.attack_damage = 500.0;
+    let mut range2 = SanctuaryRangeCombatState::empty();
+    range2.spawn_combatant(lethal_skirm);
+    let mut sim = sim.with_sanctuary_range(range2);
+    let _ = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+
+    let mut saw_downed_again = false;
+    let mut saw_bleeding_or_respawning = false;
+    let mut respawn_snap = None;
+    for _ in 0..160 {
+        let snap = sim.step(&[], FRAME_60).unwrap();
+        if snap.down_phase == DownPhase::Downed {
+            saw_downed_again = true;
+        }
+        if matches!(snap.down_phase, DownPhase::BleedingOut | DownPhase::Respawning) {
+            saw_bleeding_or_respawning = true;
+        }
+        if stats.borrow().respawns >= 1 {
+            respawn_snap = Some(snap);
+            break;
+        }
+    }
+    assert!(saw_downed_again, "second lethal attack must enter FFYL again");
+    assert!(saw_bleeding_or_respawning, "full FFYL expiry must pass through BleedingOut/Respawning");
+    let respawn_snap = respawn_snap.expect("New-U reconstruction must complete and increment stats.respawns");
+    assert_eq!(stats.borrow().respawns, 1);
+    assert_eq!(sim.host_down().respawn_count(), 1);
+    assert_eq!(respawn_snap.down_phase, DownPhase::Alive);
+    assert!(
+        (sim.mover().location[0] - station_loc[0]).abs() < 1.0
+            && (sim.mover().location[1] - station_loc[1]).abs() < 1.0,
+        "New-U respawn must teleport Mover to station {:?}, got {:?}",
+        station_loc,
+        sim.mover().location
+    );
+    assert!(
+        (sim.host_health() - 100.0).abs() < 1e-2,
+        "New-U respawn must restore full health, got {}",
+        sim.host_health()
+    );
+    assert!(
+        (sim.host_shield() - 60.0).abs() < 1e-2,
+        "New-U respawn must restore full shield, got {}",
+        sim.host_shield()
+    );
+    assert!(
+        respawn_snap
+            .status_toast
+            .as_deref()
+            .is_some_and(|t| t.contains("New-U Reconstruction Complete")),
+        "New-U respawn must emit completion toast, got {:?}",
+        respawn_snap.status_toast
+    );
+}
+
+#[test]
+fn sanctuary_slice_play_script_directives_drive_mission_and_down_loop() {
+    use crate::play::script::parse_play_script;
+    use crate::sanctuary_slice::{SanctuaryFireMissionStage, SanctuaryFireMissionState};
+
+    let script = parse_play_script(
+        "\
+mission_accept 0.05
+mission_go_range 0.05
+mission_kill_target 0.05
+mission_turn_in 0.05
+spawn_range_targets 0.05
+force_down 0.05
+second_wind 0.05
+",
+    )
+    .expect("script parses");
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 120.0], Rotator::new(0, 0, 0));
+    let mut sim = PlayWorld::new(world(), mover, None, Rc::clone(&stats))
+        .with_sanctuary_mission(SanctuaryFireMissionState::from_definition(None))
+        .with_play_script(script);
+
+    let mut saw_accept = false;
+    let mut saw_range = false;
+    let mut saw_ready = false;
+    let mut saw_complete = false;
+    let mut saw_downed = false;
+    let mut saw_second_wind = false;
+
+    for _ in 0..80 {
+        let snap = sim.step(&[], FRAME_60).unwrap();
+        match sim.sanctuary_mission().unwrap().stage() {
+            SanctuaryFireMissionStage::GoToRange => saw_accept = true,
+            SanctuaryFireMissionStage::KillTargetWithFire => saw_range = true,
+            SanctuaryFireMissionStage::ReadyToTurnIn => saw_ready = true,
+            SanctuaryFireMissionStage::Complete => saw_complete = true,
+            SanctuaryFireMissionStage::NotStarted => {}
+        }
+        if snap.down_phase == DownPhase::Downed {
+            saw_downed = true;
+        }
+        if snap.second_wind_active {
+            saw_second_wind = true;
+        }
+        if snap.finished {
+            break;
+        }
+    }
+
+    assert!(saw_accept, "mission_accept directive must advance to GoToRange");
+    assert!(saw_range, "mission_go_range directive must advance to KillTargetWithFire");
+    assert!(saw_ready, "mission_kill_target directive must advance to ReadyToTurnIn");
+    assert!(saw_complete, "mission_turn_in directive must advance to Complete");
+    assert!(saw_downed, "force_down directive must enter DownPhase::Downed");
+    assert!(saw_second_wind, "second_wind directive must trigger Second Wind");
+    assert_eq!(sim.host_down().phase(), DownPhase::Alive);
+    assert!(!sim.loot().pickups().is_empty(), "mission_kill_target must spawn loot");
+}

@@ -23,8 +23,9 @@ use crate::anim::arms::ArmsAction;
 use crate::anim::pawns::WorldPawnSnapshot;
 use crate::doors::{DoorAudioCue, DoorTransformUpdate};
 use crate::down::DownPhase;
+use crate::hud_movie::MissionTrackerState;
 use crate::inventory::{InventoryDragTarget, InventoryOverlayView};
-use crate::inventory_movie::StatusMenuTab;
+use crate::inventory_movie::{MissionLogTabView, StatusMenuTab};
 use crate::loadout::{LoadoutSlot, WeaponFamily};
 use crate::loot::{LootBeamVisual, LootTransformUpdate};
 use crate::vendors::VendorOverlayView;
@@ -373,6 +374,64 @@ pub struct Snapshot {
     /// Updated loadout slots sent ONLY on frames where `loadout_revision` advanced so `PlayDrawer` can rebuild
     /// changed 3D Gestalt weapons without per-frame cloning overhead (lane I2; UNVERIFIED).
     pub loadout_slots_sync: Option<Vec<LoadoutSlot>>,
+    /// Updated Mission Log tab view emitted by the interactive Sanctuary slice controller when its revision
+    /// advances (`None` when unchanged or no Sanctuary slice mission is attached; lane SL3, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub mission_log_view: Option<MissionLogTabView>,
+    /// Active top-right HUD mission tracker payload from the interactive Sanctuary slice controller
+    /// (lane SL3; **UNVERIFIED** host stand-in).
+    pub mission_tracker: Option<MissionTrackerState>,
+    /// Live interactive play down/respawn phase (`DownPhase::Alive` by default; lane SL3; **UNVERIFIED**).
+    pub down_phase: DownPhase,
+    /// Remaining FFYL bleed-out fraction in `0.0..=1.0` while `down_phase == DownPhase::Downed`, or `None`
+    /// otherwise (lane SL3; **UNVERIFIED**).
+    pub ffyl_remaining_ratio: Option<f32>,
+    /// True while the Second Wind flash banner is active (lane SL3; **UNVERIFIED**).
+    pub second_wind_active: bool,
+    /// Optional top-center transient status toast text (mission accepted/completed, FFYL, Second Wind, New-U;
+    /// lane SL3; **UNVERIFIED**).
+    pub status_toast: Option<String>,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            step: 0,
+            sim_time: Duration::ZERO,
+            viewport: (0, 0),
+            clear: STUB_CLEAR,
+            view: None,
+            finished: false,
+            shot: None,
+            pawns: None,
+            arms_action: None,
+            pawn_snapshots: None,
+            hud: None,
+            ui: None,
+            diagnostics: Vec::new(),
+            active_weapon_slot: None,
+            weapon_feel_offset: ([0.0; 3], [0.0; 3]),
+            shot_vfx: Vec::new(),
+            phaselock_orb: None,
+            loadout_hud: None,
+            door_updates: Vec::new(),
+            door_audio_cues: Vec::new(),
+            interact_prompt: None,
+            world_audio_cues: Vec::new(),
+            loot_transform_updates: Vec::new(),
+            loot_beams: Vec::new(),
+            vendor_ui: None,
+            inventory_ui: None,
+            loadout_revision: 0,
+            loadout_slots_sync: None,
+            mission_log_view: None,
+            mission_tracker: None,
+            down_phase: DownPhase::Alive,
+            ffyl_remaining_ratio: None,
+            second_wind_active: false,
+            status_toast: None,
+        }
+    }
 }
 
 /// One newly fired pellet's world endpoint and optional hit normal for spawning muzzle flash, tracer, and impact
@@ -578,6 +637,12 @@ impl Simulation for StubWorld {
             inventory_ui: None,
             loadout_revision: 0,
             loadout_slots_sync: None,
+            mission_log_view: None,
+            mission_tracker: None,
+            down_phase: DownPhase::Alive,
+            ffyl_remaining_ratio: None,
+            second_wind_active: false,
+            status_toast: None,
         })
     }
 }
@@ -603,6 +668,8 @@ const _: fn() = || {
     is_send::<InventoryMouseCommand>();
     is_send::<StatusMenuTab>();
     is_send::<StatusMenuAction>();
+    is_send::<MissionLogTabView>();
+    is_send::<MissionTrackerState>();
     is_send::<SimError>();
 };
 
