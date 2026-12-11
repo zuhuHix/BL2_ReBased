@@ -31,7 +31,8 @@ use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
 
 use crate::inventory_movie::escape_flash_html;
 use crate::inventory_movie::status_tabs::{
-    BadassRankTabView, ChallengesSubPanel, StatusMenuTab, StatusMenuTabState, point_in_rect,
+    BadassRankTabView, ChallengeRowView, ChallengesSubPanel, StatusMenuTab, StatusMenuTabState,
+    point_in_rect,
 };
 use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
 
@@ -55,13 +56,99 @@ pub const DEFAULT_CHALLENGES_Y_ROTATION_DEG: f64 = 7.24;
 const STAGE_CENTER_DX: f64 = 145.0;
 const STAGE_CENTER_DY: f64 = 24.0;
 
-/// Host default colours for Badass Rank / Challenges text (`COLOR_TOOLTIP_TEXT = #A4E8F3` at `SIZE="15"`
-/// confirmed in live `Borderlands2.exe` `StatusMenuExGFxMovie` Frame 12, 2026-12-11; panel body colours
-/// remain `UNVERIFIED`).
+/// Host default colours for Badass Rank / Challenges text (`COLOR_TOOLTIP_TEXT = #A4E8F3` at
+/// `SIZE="15"`, `LEADING="-2"` confirmed in live `Borderlands2.exe` `StatusMenuExGFxMovie` Frame 12,
+/// 2026-12-11; panel body colours remain `UNVERIFIED`).
 const COLOR_ENABLED_TEXT: &str = "#E6F2FA";
 const COLOR_DISABLED_TEXT: &str = "#8A929A";
 const COLOR_ACCENT_TEXT: &str = "#FFD100";
 const COLOR_TOOLTIP_TEXT: &str = "#A4E8F3";
+const CHALLENGES_TOOLTIP_LEADING: i32 = -2;
+
+/// Visible entries per scrolling page in `challenges.challengesPanel.listPanel` (`UNVERIFIED` host
+/// window size).
+pub const CHALLENGES_LIST_VISIBLE_ENTRIES: usize = 10;
+
+/// One visual row in the Challenges list panel (either a category divider or a challenge entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChallengeListRow {
+    Category {
+        name: String,
+    },
+    Challenge {
+        source_index: usize,
+    },
+}
+
+impl ChallengeListRow {
+    /// Source index inside `BadassRankTabView::challenges` when this row is a challenge entry.
+    pub const fn source_index(&self) -> Option<usize> {
+        match self {
+            ChallengeListRow::Challenge { source_index } => Some(*source_index),
+            ChallengeListRow::Category { .. } => None,
+        }
+    }
+}
+
+/// Groups [`ChallengeRowView`] entries by category (preserving first-seen category order) into
+/// divider + challenge rows for `challenges.challengesPanel.listPanel` (`UNVERIFIED` host layout).
+pub fn build_challenge_rows(challenges: &[ChallengeRowView]) -> Vec<ChallengeListRow> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (idx, ch) in challenges.iter().enumerate() {
+        let cat = if ch.category.trim().is_empty() {
+            "General"
+        } else {
+            ch.category.trim()
+        };
+        if let Some((_, indices)) = groups
+            .iter_mut()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(cat))
+        {
+            indices.push(idx);
+        } else {
+            groups.push((cat.to_string(), vec![idx]));
+        }
+    }
+    let mut rows = Vec::with_capacity(challenges.len() + groups.len());
+    for (cat_name, indices) in groups {
+        rows.push(ChallengeListRow::Category { name: cat_name });
+        for source_index in indices {
+            rows.push(ChallengeListRow::Challenge { source_index });
+        }
+    }
+    rows
+}
+
+/// Computes the top row index of a scrolling window of `entries` rows keeping `selected` visible
+/// (`UNVERIFIED` host list windowing).
+pub fn challenge_window_top(
+    row_count: usize,
+    selected: usize,
+    previous_top: usize,
+    entries: usize,
+) -> usize {
+    if entries == 0 || row_count == 0 {
+        return 0;
+    }
+    let max_top = row_count.saturating_sub(entries);
+    let mut top = previous_top.min(max_top);
+    if selected < top {
+        top = selected;
+    } else if selected >= top.saturating_add(entries) {
+        top = selected.saturating_add(1).saturating_sub(entries);
+    }
+    top
+}
+
+/// Computes a 0..=100 progress bar percentage for one [`ChallengeRowView`].
+pub fn challenge_progress_percent(row: &ChallengeRowView) -> u32 {
+    if row.completed {
+        return 100;
+    }
+    let goal = row.goal.max(1);
+    let prog = row.progress.min(goal);
+    ((u64::from(prog) * 100) / u64::from(goal)).min(100) as u32
+}
 
 // ------------------------------------------------------------------------------------------------ pure formatting helpers
 
@@ -139,16 +226,18 @@ pub fn badass_rank_bar_frame(view: &BadassRankTabView) -> u32 {
     }
 }
 
-/// Builds the footer tooltip HTML for the Badass Rank / Challenges screen (`UNVERIFIED`).
+/// Builds the footer tooltip HTML for the Badass Rank / Challenges screen, aligned to live
+/// `Borderlands2.exe` `StatusMenuExGFxMovie` Frame 12 (`COLOR="#A4E8F3"`, `SIZE="15"`,
+/// `LEADING="-2"`, 2026-12-11).
 pub fn format_challenges_tooltip_html(view: &BadassRankTabView) -> String {
     let toggle_label = if view.bonus_stats_enabled {
         "[Q] Disable Bonus Stats"
     } else {
         "[Q] Enable Bonus Stats"
     };
-    let bar = format!("{toggle_label}     [Left/Right] Switch Panel     [Esc] Close");
+    let bar = format!("[Enter] Redeem Token    {toggle_label}    [Escape] Close");
     format!(
-        "<p align=\"center\"><font face=\"$WillowBody\" size=\"15\" color=\"{COLOR_TOOLTIP_TEXT}\">{}</font></p>",
+        "<textformat leading=\"{CHALLENGES_TOOLTIP_LEADING}\"><p align=\"center\"><font face=\"$WillowBody\" size=\"15\" color=\"{COLOR_TOOLTIP_TEXT}\">{}</font></p></textformat>",
         escape_flash_html(&bar)
     )
 }
@@ -179,6 +268,7 @@ pub struct ChallengesHitRect {
 struct ChallengesSyncKey {
     view_hash: u64,
     active_panel: ChallengesSubPanel,
+    selected_challenge: usize,
 }
 
 fn hash_badass_view(view: &BadassRankTabView) -> u64 {
@@ -199,6 +289,18 @@ fn hash_badass_view(view: &BadassRankTabView) -> u64 {
         mix(&mut h, &[0xff]);
         mix(&mut h, &row.bonus_percent_tenths.to_le_bytes());
     }
+    mix(&mut h, &[0xfe]);
+    for ch in &view.challenges {
+        mix(&mut h, ch.title.as_bytes());
+        mix(&mut h, &[0xff]);
+        mix(&mut h, ch.category.as_bytes());
+        mix(&mut h, &[0xff]);
+        mix(&mut h, ch.description.as_bytes());
+        mix(&mut h, &[ch.current_tier, ch.max_tiers, u8::from(ch.completed)]);
+        mix(&mut h, &ch.progress.to_le_bytes());
+        mix(&mut h, &ch.goal.to_le_bytes());
+        mix(&mut h, &ch.reward_points.to_le_bytes());
+    }
     h
 }
 
@@ -212,6 +314,8 @@ pub struct Bl2ChallengesDriver {
     entered_challenges: bool,
     boot_ticks: u32,
     tilt: Menu3dTilt,
+    rows: Vec<ChallengeListRow>,
+    list_top: usize,
     hovered_nav_tab: Option<usize>,
     hit_rects: Vec<ChallengesHitRect>,
     last_sync_key: Option<ChallengesSyncKey>,
@@ -230,6 +334,8 @@ impl Bl2ChallengesDriver {
             entered_challenges: false,
             boot_ticks: 0,
             tilt: Menu3dTilt::from_movie_pose(DEFAULT_CHALLENGES_Y_ROTATION_DEG, 640.0, 360.0),
+            rows: Vec::new(),
+            list_top: 0,
             hovered_nav_tab: None,
             hit_rects: Vec::new(),
             last_sync_key: None,
@@ -274,6 +380,11 @@ impl Bl2ChallengesDriver {
     /// Currently projected `1280x720` stage-space hit targets sampled from `getBounds(_root)`.
     pub fn hit_rects(&self) -> &[ChallengesHitRect] {
         &self.hit_rects
+    }
+
+    /// Currently rendered visual challenge rows (grouped category dividers + challenge entries).
+    pub fn rows(&self) -> &[ChallengeListRow] {
+        &self.rows
     }
 
     /// Currently hovered header navigation tab index (`0..5`), if any.
@@ -352,6 +463,7 @@ impl Bl2ChallengesDriver {
         let sync_key = ChallengesSyncKey {
             view_hash: hash_badass_view(tabs.badass_rank()),
             active_panel: tabs.challenges_panel(),
+            selected_challenge: tabs.challenge_selected_index(),
         };
         let state_changed = self.last_sync_key != Some(sync_key);
         if !state_changed && self.settle_frames_remaining == 0 {
@@ -365,7 +477,12 @@ impl Bl2ChallengesDriver {
         self.last_frames_stepped = stepped;
 
         if state_changed {
-            self.sync_state_inner(player, tabs.badass_rank(), tabs.challenges_panel())?;
+            self.sync_state_inner(
+                player,
+                tabs.badass_rank(),
+                tabs.challenges_panel(),
+                tabs.challenge_selected_index(),
+            )?;
             self.last_sync_key = Some(sync_key);
             self.settle_frames_remaining = self.settle_frames_remaining.max(4);
             return Ok(true);
@@ -494,6 +611,7 @@ impl Bl2ChallengesDriver {
         player: &mut RuffleMoviePlayer,
         view: &BadassRankTabView,
         panel: ChallengesSubPanel,
+        selected_challenge_index: usize,
     ) -> Result<(), MovieError> {
         if self.last_panel != Some(panel) {
             let _ = self.invoke_raw(
@@ -568,10 +686,15 @@ impl Bl2ChallengesDriver {
         let _ = self.set_bool(player, "challenges.badassPanel.bonusMessage._visible", false);
         let _ = self.set_bool(player, "challenges.badassPanel.training._visible", false);
 
-        // 2. Right panel: `challenges.challengesPanel` (Challenges header, summary row, description).
+        // 2. Right panel: `challenges.challengesPanel` (Challenges header, grouped list, description).
+        let total_challenges = if view.challenges_total > 0 {
+            view.challenges_total
+        } else {
+            view.challenges.len() as u32
+        };
         let list_header = format!(
             "<font face=\"$WillowBody\">CHALLENGES ({}/{})</font>",
-            view.challenges_completed, view.challenges_total
+            view.challenges_completed, total_challenges
         );
         let _ = self.invoke_raw(
             player,
@@ -584,77 +707,196 @@ impl Bl2ChallengesDriver {
             "ClearAllEntries",
             &[AsValue::String(list_path.to_string())],
         );
-        let _ = self.invoke_raw(
-            player,
-            "SetTextEntry",
-            &[
-                AsValue::String(list_path.to_string()),
-                AsValue::Number(1.0),
-                AsValue::String("<font face=\"$WillowBody\"><b>PROGRESS OVERVIEW</b></font>".to_string()),
-                AsValue::String("divider".to_string()),
-            ],
-        );
-        let pct = badass_rank_bar_frame(view);
-        // `ChallengeListPanel.setEntryInfo` splits non-divider entries on `'%'` into
-        // `label%progressPercent%currentLevel%tracked` (`StatusMenu.swf` Export 726).
-        let summary_row = format!(
-            "<font face=\"$WillowBody\">Completed Challenges ({}/{})</font>%{pct}%{}%0",
-            view.challenges_completed, view.challenges_total, view.challenges_completed
-        );
-        let _ = self.invoke_raw(
-            player,
-            "SetTextEntry",
-            &[
-                AsValue::String(list_path.to_string()),
-                AsValue::Number(2.0),
-                AsValue::String(summary_row),
-                AsValue::String(if view.challenges_total > 0 && view.challenges_completed >= view.challenges_total {
-                    "complete".to_string()
-                } else {
-                    "inprogress".to_string()
-                }),
-            ],
-        );
-        let _ = self.invoke_raw(
-            player,
-            "SetMoreBars",
-            &[
-                AsValue::String(format!("{list_path}.moreUp")),
-                AsValue::Bool(false),
-                AsValue::String(format!("{list_path}.moreDown")),
-                AsValue::Bool(false),
-            ],
-        );
 
-        let desc_title = "<font face=\"$WillowBody\">BADASS CHALLENGES</font>".to_string();
-        let desc_body = format!(
-            "<font face=\"$WillowBody\">Complete challenges to earn Badass Rank and unlock permanent account stat bonuses. Currently {}/{} tracked challenges completed.</font>",
-            view.challenges_completed, view.challenges_total
-        );
-        let levels_html = format!(
-            "<font face=\"$WillowBody\">Rank: {}   Tokens: {}</font>",
-            view.badass_rank, view.badass_tokens
-        );
-        let reward_hdr = "<font face=\"$WillowBody\">BONUS STATS</font>".to_string();
-        let reward_body = format!(
-            "<font face=\"$WillowBody\">{}</font>",
-            if view.bonus_stats_enabled {
-                "Active"
-            } else {
-                "Disabled"
+        if view.challenges.is_empty() {
+            self.rows.clear();
+            self.list_top = 0;
+            let _ = self.invoke_raw(
+                player,
+                "SetTextEntry",
+                &[
+                    AsValue::String(list_path.to_string()),
+                    AsValue::Number(1.0),
+                    AsValue::String(
+                        "<font face=\"$WillowBody\"><b>PROGRESS OVERVIEW</b></font>".to_string(),
+                    ),
+                    AsValue::String("divider".to_string()),
+                ],
+            );
+            let pct = badass_rank_bar_frame(view);
+            // `ChallengeListPanel.setEntryInfo` splits non-divider entries on `'%'` into
+            // `label%progressPercent%currentLevel%tracked` (`StatusMenu.swf` Export 726).
+            let summary_row = format!(
+                "<font face=\"$WillowBody\">Completed Challenges ({}/{})</font>%{pct}%{}%0",
+                view.challenges_completed, total_challenges, view.challenges_completed
+            );
+            let _ = self.invoke_raw(
+                player,
+                "SetTextEntry",
+                &[
+                    AsValue::String(list_path.to_string()),
+                    AsValue::Number(2.0),
+                    AsValue::String(summary_row),
+                    AsValue::String(
+                        if total_challenges > 0 && view.challenges_completed >= total_challenges {
+                            "complete".to_string()
+                        } else {
+                            "inprogress".to_string()
+                        },
+                    ),
+                ],
+            );
+            let _ = self.invoke_raw(
+                player,
+                "SetMoreBars",
+                &[
+                    AsValue::String(format!("{list_path}.moreUp")),
+                    AsValue::Bool(false),
+                    AsValue::String(format!("{list_path}.moreDown")),
+                    AsValue::Bool(false),
+                ],
+            );
+
+            let desc_title = "<font face=\"$WillowBody\">BADASS CHALLENGES</font>".to_string();
+            let desc_body = format!(
+                "<font face=\"$WillowBody\">Complete challenges to earn Badass Rank and unlock permanent account stat bonuses. Currently {}/{} tracked challenges completed.</font>",
+                view.challenges_completed, total_challenges
+            );
+            let levels_html = format!(
+                "<font face=\"$WillowBody\">Rank: {}   Tokens: {}</font>",
+                view.badass_rank, view.badass_tokens
+            );
+            let reward_hdr = "<font face=\"$WillowBody\">BONUS STATS</font>".to_string();
+            let reward_body = format!(
+                "<font face=\"$WillowBody\">{}</font>",
+                if view.bonus_stats_enabled {
+                    "Active"
+                } else {
+                    "Disabled"
+                }
+            );
+            let _ = self.invoke_raw(
+                player,
+                "challenges.challengesPanel.SetChallengeDescription",
+                &[
+                    AsValue::String(desc_title),
+                    AsValue::String(desc_body),
+                    AsValue::String(levels_html),
+                    AsValue::String(reward_hdr),
+                    AsValue::String(reward_body),
+                ],
+            );
+        } else {
+            self.rows = build_challenge_rows(&view.challenges);
+            let clamped_source = selected_challenge_index.min(view.challenges.len() - 1);
+            let selected_row = self
+                .rows
+                .iter()
+                .position(|r| r.source_index() == Some(clamped_source))
+                .or_else(|| self.rows.iter().position(|r| r.source_index().is_some()));
+
+            let entries = CHALLENGES_LIST_VISIBLE_ENTRIES;
+            self.list_top = challenge_window_top(
+                self.rows.len(),
+                selected_row.unwrap_or(0),
+                self.list_top,
+                entries,
+            );
+            let visible_count = entries.min(self.rows.len().saturating_sub(self.list_top));
+            for slot in 0..visible_count {
+                let row = &self.rows[self.list_top + slot];
+                let (entry_text, entry_type) = match row {
+                    ChallengeListRow::Category { name } => (
+                        format!(
+                            "<font face=\"$WillowBody\"><b>{}</b></font>",
+                            escape_flash_html(name)
+                        ),
+                        "divider",
+                    ),
+                    ChallengeListRow::Challenge { source_index } => {
+                        let ch = &view.challenges[*source_index];
+                        let pct = challenge_progress_percent(ch);
+                        // Escape `'%'` inside the Flash HTML title so AS2 `.split("%")` never splits titles.
+                        let safe_title = escape_flash_html(&ch.title).replace('%', "&#37;");
+                        let text = format!(
+                            "<font face=\"$WillowBody\">{safe_title}</font>%{pct}%{}%0",
+                            ch.current_tier
+                        );
+                        let kind = if ch.completed { "complete" } else { "inprogress" };
+                        (text, kind)
+                    }
+                };
+                let _ = self.invoke_raw(
+                    player,
+                    "SetTextEntry",
+                    &[
+                        AsValue::String(list_path.to_string()),
+                        AsValue::Number((slot + 1) as f64),
+                        AsValue::String(entry_text),
+                        AsValue::String(entry_type.to_string()),
+                    ],
+                );
             }
-        );
-        let _ = self.invoke_raw(
-            player,
-            "challenges.challengesPanel.SetChallengeDescription",
-            &[
-                AsValue::String(desc_title),
-                AsValue::String(desc_body),
-                AsValue::String(levels_html),
-                AsValue::String(reward_hdr),
-                AsValue::String(reward_body),
-            ],
-        );
+            if let Some(sel_row) = selected_row {
+                let rel_slot = sel_row.saturating_sub(self.list_top) + 1;
+                let _ = self.invoke_raw(
+                    player,
+                    "MoveHighlightBar",
+                    &[
+                        AsValue::String(list_path.to_string()),
+                        AsValue::Number(rel_slot as f64),
+                    ],
+                );
+            }
+            let _ = self.invoke_raw(
+                player,
+                "SetMoreBars",
+                &[
+                    AsValue::String(format!("{list_path}.moreUp")),
+                    AsValue::Bool(self.list_top > 0),
+                    AsValue::String(format!("{list_path}.moreDown")),
+                    AsValue::Bool(self.list_top + entries < self.rows.len()),
+                ],
+            );
+
+            let sel = &view.challenges[clamped_source];
+            let desc_title = format!(
+                "<font face=\"$WillowBody\">{}</font>",
+                escape_flash_html(&sel.title)
+            );
+            let desc_src = if sel.description.trim().is_empty() {
+                sel.category.as_str()
+            } else {
+                sel.description.as_str()
+            };
+            let desc_body = format!(
+                "<font face=\"$WillowBody\">{}</font>",
+                escape_flash_html(desc_src)
+            );
+            let levels_html = format!(
+                "<font face=\"$WillowBody\">Tier {}/{}   Progress: {}/{}</font>",
+                sel.current_tier,
+                sel.max_tiers.max(1),
+                sel.progress,
+                sel.goal.max(1),
+            );
+            let reward_hdr = "<font face=\"$WillowBody\">REWARD</font>".to_string();
+            let reward_body = format!(
+                "<font face=\"$WillowBody\">+{} Badass Rank</font>",
+                sel.reward_points
+            );
+            let _ = self.invoke_raw(
+                player,
+                "challenges.challengesPanel.SetChallengeDescription",
+                &[
+                    AsValue::String(desc_title),
+                    AsValue::String(desc_body),
+                    AsValue::String(levels_html),
+                    AsValue::String(reward_hdr),
+                    AsValue::String(reward_body),
+                ],
+            );
+        }
         let _ = self.set_bool(player, "challenges.challengesPanel.prestige._visible", false);
 
         // 3. Footer tooltip bar (`[Q]` toggle + `[Esc]` Close).
@@ -992,11 +1234,29 @@ mod tests {
             &["challenges", "challengesPanel"],
             "SetChallengeDescription",
             &["t", "d", "l", "rh", "r"],
-            &[("rec_ch_title", "t"), ("rec_ch_reward", "r")],
+            &[
+                ("rec_ch_title", "t"),
+                ("rec_ch_desc", "d"),
+                ("rec_ch_levels", "l"),
+                ("rec_ch_reward", "r"),
+            ],
         );
         define_setter_fn(&mut ch_asm, &[], "ClearAllEntries", &["c"], &[]);
-        define_setter_fn(&mut ch_asm, &[], "SetTextEntry", &["c", "s", "t", "ty"], &[]);
-        define_setter_fn(&mut ch_asm, &[], "SetMoreBars", &["u", "bu", "d", "bd"], &[]);
+        define_setter_fn(
+            &mut ch_asm,
+            &[],
+            "SetTextEntry",
+            &["c", "s", "t", "ty"],
+            &[("rec_last_slot", "s"), ("rec_last_entry", "t"), ("rec_last_type", "ty")],
+        );
+        define_setter_fn(&mut ch_asm, &[], "MoveHighlightBar", &["c", "s"], &[("rec_hl_slot", "s")]);
+        define_setter_fn(
+            &mut ch_asm,
+            &[],
+            "SetMoreBars",
+            &["u", "bu", "d", "bd"],
+            &[("rec_more_up", "bu"), ("rec_more_down", "bd")],
+        );
 
         ch_asm.push(OP_STOP);
         ch_asm.push(OP_END);
@@ -1064,12 +1324,24 @@ mod tests {
             }],
             challenges_completed: 6,
             challenges_total: 24,
+            challenges: Vec::new(),
         };
         let html = format_badass_bonus_stats_html(&view);
         assert!(html.contains("$WillowBody"));
         assert!(html.contains("Shield &lt;Cap &amp; Rate&gt;"));
         assert!(html.contains("+3.5%"));
         assert_eq!(badass_rank_bar_frame(&view), 25);
+
+        let tip_on = format_challenges_tooltip_html(&view);
+        assert!(tip_on.contains("[Enter] Redeem Token    [Q] Disable Bonus Stats    [Escape] Close"));
+        assert!(tip_on.contains("#A4E8F3"));
+        assert!(tip_on.contains("size=\"15\""));
+        assert!(tip_on.contains("leading=\"-2\""));
+
+        let mut view_off = view;
+        view_off.bonus_stats_enabled = false;
+        let tip_off = format_challenges_tooltip_html(&view_off);
+        assert!(tip_off.contains("[Enter] Redeem Token    [Q] Enable Bonus Stats    [Escape] Close"));
     }
 
     #[test]
@@ -1099,6 +1371,7 @@ mod tests {
             ],
             challenges_completed: 5,
             challenges_total: 20,
+            challenges: Vec::new(),
         });
 
         let mut booted = false;
@@ -1147,6 +1420,59 @@ mod tests {
         {
             AsValue::String(s) => assert!(s.contains("Status: Disabled"), "got {s}"),
             other => panic!("expected htmlText string, got {other:?}"),
+        }
+
+        // Populate extracted challenges, verify grouped categories, list entries, selection, and description.
+        let mut populated = tabs.badass_rank().clone();
+        populated.with_extracted_challenges(&[
+            ow_assets::challenges::ExtractedChallengeDef {
+                object_path: "Synth.CatA.Ch1".to_string(),
+                name: "Synth Drill Alpha".to_string(),
+                description: "Complete 10 synthetic drills.".to_string(),
+                category: "Synth Category A".to_string(),
+                levels: vec![
+                    ow_assets::challenges::ExtractedChallengeLevel {
+                        goal_value: 10,
+                        reward_points: 1,
+                    },
+                    ow_assets::challenges::ExtractedChallengeLevel {
+                        goal_value: 25,
+                        reward_points: 5,
+                    },
+                ],
+            },
+            ow_assets::challenges::ExtractedChallengeDef {
+                object_path: "Synth.CatB.Ch2".to_string(),
+                name: "Synth 100% Accuracy".to_string(),
+                description: "Hit 5 consecutive targets.".to_string(),
+                category: "Synth Category B".to_string(),
+                levels: vec![ow_assets::challenges::ExtractedChallengeLevel {
+                    goal_value: 5,
+                    reward_points: 10,
+                }],
+            },
+        ]);
+        populated.challenges[1].progress = 2;
+        assert_eq!(populated.challenges_total, 2);
+        assert!(tabs.set_badass_rank(populated));
+        assert!(tabs.select_challenge_index(1));
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        assert_eq!(driver.rows().len(), 4, "2 categories + 2 challenges");
+        assert_eq!(
+            player.get_variable(handle, "rec_ch_hdr").unwrap(),
+            AsValue::String("<font face=\"$WillowBody\">CHALLENGES (0/2)</font>".to_string())
+        );
+        match player.get_variable(handle, "rec_ch_title").unwrap() {
+            AsValue::String(s) => assert!(s.contains("Synth 100% Accuracy"), "got {s}"),
+            other => panic!("expected challenge title html, got {other:?}"),
+        }
+        match player.get_variable(handle, "rec_ch_levels").unwrap() {
+            AsValue::String(s) => assert!(s.contains("Tier 0/1") && s.contains("2/5"), "got {s}"),
+            other => panic!("expected challenge levels html, got {other:?}"),
+        }
+        match player.get_variable(handle, "rec_last_entry").unwrap() {
+            AsValue::String(s) => assert!(s.contains("&#37;") && s.ends_with("%40%0%0"), "got {s}"),
+            other => panic!("expected formatted challenge row, got {other:?}"),
         }
     }
 
@@ -1300,6 +1626,7 @@ mod tests {
             ],
             challenges_completed: 14,
             challenges_total: 42,
+            challenges: Vec::new(),
         });
 
         for _ in 0..CHALLENGES_PREWARM_FRAMES {

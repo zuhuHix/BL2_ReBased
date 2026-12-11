@@ -2934,6 +2934,8 @@ fn sm3_apply_status_menu_actions_sync_preservation_and_wheel_routing() {
         active_mission_title: "Synth One".to_string(),
         active_mission_summary: "First test mission.".to_string(),
         active_mission_level: 8,
+        active_mission_reward_xp: 0,
+        active_mission_reward_credits: 0,
         objectives: Vec::new(),
         tracked_missions: vec![
             MissionEntryView {
@@ -3836,4 +3838,76 @@ fn ffyl_and_second_wind_hud_state_and_overlay_gating_avoid_duplicate_banners() {
     );
     let expected_sw = crate::overlay::rects_down_state_overlay(1280, 720, DownPhase::Alive, None, true);
     assert_eq!(r_sw_fallback.len(), expected_sw.len());
+}
+
+#[test]
+fn menu_sm1_mission_rewards_and_extracted_challenges_flow_into_status_tabs() {
+    use ow_assets::challenges::{ExtractedChallengeDef, ExtractedChallengeLevel};
+    use ow_assets::mission_log::ExtractedMissionDef;
+    use crate::inventory_movie::status_tabs::BadassRankTabView;
+    use crate::sanctuary_slice::{SanctuaryFireMissionStage, SanctuaryFireMissionState};
+
+    let mut mission = SanctuaryFireMissionState::from_definition(Some(ExtractedMissionDef {
+        id: "Synth.M_Rewards".to_string(),
+        name: "Synth Rewards Check".to_string(),
+        summary: "Verify mission XP and credits reach MissionLogTabView.".to_string(),
+        description: "Synthetic test mission.".to_string(),
+        turn_in_description: None,
+        teaser: None,
+        level: 8,
+        xp: 540,
+        credits: 215,
+        objectives: Vec::new(),
+    }));
+    mission.force_stage(SanctuaryFireMissionStage::GoToRange);
+
+    let log_view = mission.to_mission_log_view();
+    assert_eq!(log_view.active_mission_reward_xp, 540);
+    assert_eq!(log_view.active_mission_reward_credits, 215);
+
+    let records = crate::missions_movie::mission_records_from_tab_view(&log_view);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].xp, 540);
+    assert_eq!(records[0].credits, 215);
+
+    let mut badass = BadassRankTabView::default();
+    badass.with_extracted_challenges(&[
+        ExtractedChallengeDef {
+            object_path: "Synth.CatA.C1".to_string(),
+            name: "Synth Challenge One".to_string(),
+            description: "Synthetic challenge description.".to_string(),
+            category: "Synth Category".to_string(),
+            levels: vec![
+                ExtractedChallengeLevel {
+                    goal_value: 5,
+                    reward_points: 1,
+                },
+                ExtractedChallengeLevel {
+                    goal_value: 20,
+                    reward_points: 5,
+                },
+            ],
+        },
+        ExtractedChallengeDef {
+            object_path: "Synth.CatA.C2".to_string(),
+            name: "Synth Challenge Two".to_string(),
+            description: "Second synthetic challenge.".to_string(),
+            category: "Synth Category".to_string(),
+            levels: vec![ExtractedChallengeLevel {
+                goal_value: 10,
+                reward_points: 10,
+            }],
+        },
+    ]);
+    assert_eq!(badass.challenges_total, 2);
+    assert_eq!(badass.challenges.len(), 2);
+    assert_eq!(badass.challenges[0].max_tiers, 2);
+    assert_eq!(badass.challenges[0].goal, 5);
+    assert_eq!(badass.challenges[0].reward_points, 1);
+
+    let mut ui = WindowedUiLayer::new();
+    assert!(ui.set_badass_rank_view(badass));
+    assert_eq!(ui.status_tabs().badass_rank().challenges_total, 2);
+    assert!(ui.status_tabs_mut().move_challenge_selection(1));
+    assert_eq!(ui.status_tabs().challenge_selected_index(), 1);
 }

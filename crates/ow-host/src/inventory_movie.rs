@@ -6320,6 +6320,7 @@ mod tests {
             tracked_missions: Vec::new(),
             player_level: 10,
             xp_percent: 45,
+            ..Default::default()
         });
         tabs.set_map(MapTabView {
             map_name: "Sanctuary".to_string(),
@@ -6342,6 +6343,7 @@ mod tests {
             }],
             challenges_completed: 7,
             challenges_total: 40,
+            ..Default::default()
         });
 
         // 1. Switch to Skills tab: hides Inventory panels, highlights header.nav4, pushes ow_status_tab.skills.

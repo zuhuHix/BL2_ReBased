@@ -53,6 +53,19 @@ const DEFAULT_HINT_COLOR: &str = "#A4E8F3";
 /// (confirmed `SIZE="15"` in live `Borderlands2.exe` `StatusMenuExGFxMovie` Frame 4, 2026-12-11).
 const DEFAULT_HINT_SIZE: u32 = 15;
 
+/// Tooltip line leading confirmed in live `Borderlands2.exe` `StatusMenuExGFxMovie` Frame 4
+/// (`LEADING="-2"`, 2026-12-11).
+const DEFAULT_HINT_LEADING: i32 = -2;
+
+/// Live `missions` clip scale percent observed on `Borderlands2.exe` `StatusMenuExGFxMovie`
+/// Frame 4 (`_xscale = 92.0, _yscale = 92.0`, 2026-12-11).
+pub const MISSIONS_STAGE_SCALE_PCT: f64 = 92.0;
+
+/// Live PC footer tooltip string observed on `Borderlands2.exe` `StatusMenuExGFxMovie` `"missions"`
+/// frame (2026-12-11).
+pub const MISSIONS_LIVE_TOOLTIP_BAR: &str =
+    "[Page Up] / [Page Down] Scroll     [Enter] Track     [Q] Sort     [Escape] Close";
+
 /// Stage centering offset moving BL2's authored `990x665` StatusMenu stage cleanly into `1280x720`
 /// (`UNVERIFIED` host placement).
 const STAGE_CENTER_DX: f64 = 145.0;
@@ -416,19 +429,31 @@ pub fn mission_description_html(mission: &MissionRecord, bundle: &MissionLogBund
     out
 }
 
-/// Builds the footer tooltip bar string (`tools/hud_overlay/mission_log.js::tooltipBar`; `UNVERIFIED`).
+/// Builds the footer tooltip bar string aligned to live `Borderlands2.exe` `StatusMenuExGFxMovie`
+/// Frame 4 (`"[Page Up] / [Page Down] Scroll     [Enter] Track     [Q] Sort     [Escape] Close"`,
+/// 2026-12-11).
 pub fn mission_tooltip_bar(
     bundle: &MissionLogBundle,
     can_track: bool,
     can_scroll: bool,
 ) -> String {
-    let mut bar = bundle.strings.tooltip_cancel.clone();
-    bar = format!("{}     {bar}", bundle.strings.tooltip_sort);
+    let cancel = bundle
+        .strings
+        .tooltip_cancel
+        .replace("[Esc]", "[Escape]");
+    let sort = bundle.strings.tooltip_sort.as_str();
+    let track = bundle.strings.tooltip_track.as_str();
+    let scroll = bundle
+        .strings
+        .tooltip_scroll
+        .replace("[PgUp/PgDn]", "[Page Up] / [Page Down]");
+    let mut bar = cancel;
+    bar = format!("{sort}     {bar}");
     if can_track {
-        bar = format!("{}     {bar}", bundle.strings.tooltip_track);
+        bar = format!("{track}     {bar}");
     }
     if can_scroll {
-        bar = format!("{}     {bar}", bundle.strings.tooltip_scroll);
+        bar = format!("{scroll}     {bar}");
     }
     bar
 }
@@ -471,8 +496,8 @@ pub fn mission_records_from_tab_view(view: &MissionLogTabView) -> Vec<MissionRec
             teaser: None,
             turn_in: String::new(),
             level: view.active_mission_level.max(1),
-            xp: 0,
-            credits: 0,
+            xp: view.active_mission_reward_xp,
+            credits: view.active_mission_reward_credits,
             tracked: true,
             has_sets: true,
             objectives: build_objectives(),
@@ -508,8 +533,16 @@ pub fn mission_records_from_tab_view(view: &MissionLogTabView) -> Vec<MissionRec
             teaser: None,
             turn_in: String::new(),
             level: entry.level.max(1),
-            xp: 0,
-            credits: 0,
+            xp: if attach_details {
+                view.active_mission_reward_xp
+            } else {
+                0
+            },
+            credits: if attach_details {
+                view.active_mission_reward_credits
+            } else {
+                0
+            },
             tracked: entry.tracked,
             has_sets: true,
             objectives: if attach_details {
@@ -597,6 +630,8 @@ fn hash_mission_view(view: &MissionLogTabView) -> u64 {
     mix(&mut h, view.active_mission_summary.as_bytes());
     mix(&mut h, &[0xff]);
     mix(&mut h, &view.active_mission_level.to_le_bytes());
+    mix(&mut h, &view.active_mission_reward_xp.to_le_bytes());
+    mix(&mut h, &view.active_mission_reward_credits.to_le_bytes());
     mix(&mut h, &view.player_level.to_le_bytes());
     mix(&mut h, &[view.xp_percent]);
     for o in &view.objectives {
@@ -907,6 +942,9 @@ impl Bl2MissionsDriver {
                 }
             }
         }
+        // Apply live `StatusMenuExGFxMovie` Frame 4 `missions` clip scale (`92.0`, 2026-12-11).
+        self.set_number(player, "missions._xscale", MISSIONS_STAGE_SCALE_PCT)?;
+        self.set_number(player, "missions._yscale", MISSIONS_STAGE_SCALE_PCT)?;
 
         let tip_html = self
             .get_string_opt(player, "tooltips.tooltips.htmlText")?
@@ -960,10 +998,16 @@ impl Bl2MissionsDriver {
             self.can_scroll = false;
             self.render_general(player, view)?;
             let cancel_html = format!(
-                "<p align=\"center\"><font face=\"$WillowBody\" size=\"{}\" color=\"{}\">{}</font></p>",
+                "<textformat leading=\"{DEFAULT_HINT_LEADING}\"><p align=\"center\"><font face=\"$WillowBody\" size=\"{}\" color=\"{}\">{}</font></p></textformat>",
                 self.hint_size,
                 self.hint_color,
-                escape_flash_html(&self.bundle.strings.tooltip_cancel)
+                escape_flash_html(
+                    &self
+                        .bundle
+                        .strings
+                        .tooltip_cancel
+                        .replace("[Esc]", "[Escape]")
+                )
             );
             self.set_html_text(player, "tooltips.tooltips", &cancel_html)?;
             return Ok(());
@@ -1128,11 +1172,14 @@ impl Bl2MissionsDriver {
             "SetRewardsTotalCredits",
             &[AsValue::Number(f64::from(mission.credits))],
         )?;
-        let xp_str = self
-            .bundle
-            .strings
-            .xp_rewards
-            .replace("%d", &mission.xp.to_string());
+        let xp_str = if self.bundle.strings.xp_rewards.contains("%d") {
+            self.bundle
+                .strings
+                .xp_rewards
+                .replace("%d", &mission.xp.to_string())
+        } else {
+            format!("{} XP", mission.xp)
+        };
         self.invoke_raw(player, "SetRewardsXP", &[AsValue::String(xp_str)])?;
 
         let player_level = view.player_level.max(1) as i32;
@@ -1206,7 +1253,7 @@ impl Bl2MissionsDriver {
         });
         let bar = mission_tooltip_bar(&self.bundle, can_track, self.can_scroll);
         let html = format!(
-            "<p align=\"center\"><font face=\"$WillowBody\" size=\"{}\" color=\"{}\">{}</font></p>",
+            "<textformat leading=\"{DEFAULT_HINT_LEADING}\"><p align=\"center\"><font face=\"$WillowBody\" size=\"{}\" color=\"{}\">{}</font></p></textformat>",
             self.hint_size,
             self.hint_color,
             escape_flash_html(&bar)
@@ -1628,8 +1675,8 @@ mod tests {
         );
         define_setter_fn(&mut ml_asm, &[], "SetPlayerLevel", &["lvl"], &[("rec_plvl", "lvl")]);
         define_setter_fn(&mut ml_asm, &[], "SetPlayerXP", &["txt", "pct"], &[("rec_pxp", "pct")]);
-        define_setter_fn(&mut ml_asm, &[], "SetRewardsTotalCredits", &["c"], &[]);
-        define_setter_fn(&mut ml_asm, &[], "SetRewardsXP", &["s"], &[]);
+        define_setter_fn(&mut ml_asm, &[], "SetRewardsTotalCredits", &["c"], &[("rec_credits", "c")]);
+        define_setter_fn(&mut ml_asm, &[], "SetRewardsXP", &["s"], &[("rec_xp", "s")]);
         define_setter_fn(&mut ml_asm, &[], "SetScrollArrows", &[], &[]);
 
         ml_asm.push(OP_STOP);
@@ -1812,6 +1859,8 @@ mod tests {
             active_mission_title: "Synth Alpha".to_string(),
             active_mission_summary: "Inspect the testing range.".to_string(),
             active_mission_level: 8,
+            active_mission_reward_xp: 395,
+            active_mission_reward_credits: 120,
             objectives: vec![MissionObjectiveView {
                 label: "Reach the marker".to_string(),
                 completed: false,
@@ -1856,6 +1905,26 @@ mod tests {
         assert_eq!(
             player.get_variable(handle, "rec_diff").unwrap(),
             AsValue::String("normal".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_xp").unwrap(),
+            AsValue::String("395 XP".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_credits").unwrap(),
+            AsValue::Number(120.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "missions._xscale").unwrap(),
+            AsValue::Number(MISSIONS_STAGE_SCALE_PCT)
+        );
+        assert_eq!(
+            player.get_variable(handle, "missions._yscale").unwrap(),
+            AsValue::Number(MISSIONS_STAGE_SCALE_PCT)
+        );
+        assert_eq!(
+            mission_tooltip_bar(&sample_bundle(), true, true),
+            MISSIONS_LIVE_TOOLTIP_BAR
         );
 
         // Settle and verify 0 AVM1 calls while idle!
@@ -2041,6 +2110,8 @@ mod tests {
             active_mission_title: "Sanctuary Range Check".to_string(),
             active_mission_summary: "Verify target calibration in the testing courtyard.".to_string(),
             active_mission_level: 8,
+            active_mission_reward_xp: 395,
+            active_mission_reward_credits: 120,
             objectives: vec![
                 MissionObjectiveView {
                     label: "Visit the courtyard console".to_string(),
