@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ow_core::install::{self, PathCaseError};
 use ow_package::package::{Package, PackageError};
@@ -455,6 +455,71 @@ pub struct StatusMenuSwfBundle {
 }
 
 impl StatusMenuSwfBundle {
+    /// Resolves a virtual URL or relative path (normalizing `\` -> `/` and stripping leading `./`
+    /// or `../` prefixes when matching a bundled asset).
+    pub fn resolve_asset(&self, url: &str) -> Option<&[u8]> {
+        resolve_virtual_asset(&self.virtual_assets, url)
+    }
+}
+
+/// Complete converted Borderlands 2 Vending Machine Flash movie bundle (`VendingMachineInterface`
+/// + `TwoPanelInterface` + shared font/inventory/component libraries) ready for in-memory Ruffle
+/// 0.7.1 playback.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane MENU-VP1.
+///
+/// **Status (AGENTS.md rule 7):** All Scaleform conversion rules and the Ruffle single-frame
+/// library import deferral applied to `SharedWillowInventory.swf` and `TwoPanelInterface.swf` are
+/// **UNVERIFIED** in the running game.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendingMachineSwfBundle {
+    /// Main converted `UI_VendingMachine/VendingMachineInterface.swf` uncompressed `FWS` bytes.
+    pub vending_swf: Vec<u8>,
+    /// Virtual URL / relative path -> standard uncompressed `FWS` bytes (including
+    /// `UI_VendingMachine/VendingMachineInterface.swf`, `UI_TwoPanelInterface/TwoPanelInterface.swf`,
+    /// `SharedWillowInventory/SharedWillowInventory.swf`,
+    /// `SharedWillowComponents/SharedWillowComponents.swf`,
+    /// `SharedComponents/ConsoleComponents.swf`, `gfxfontlib.swf`, and per-folder `gfxfontlib.swf`
+    /// aliases).
+    pub virtual_assets: BTreeMap<String, Vec<u8>>,
+    /// Per-movie conversion metadata in conversion order.
+    pub movies: Vec<ConvertedMovieMeta>,
+}
+
+impl VendingMachineSwfBundle {
+    /// Resolves a virtual URL or relative path (normalizing `\` -> `/` and stripping leading `./`
+    /// or `../` prefixes when matching a bundled asset).
+    pub fn resolve_asset(&self, url: &str) -> Option<&[u8]> {
+        resolve_virtual_asset(&self.virtual_assets, url)
+    }
+}
+
+/// Complete converted Borderlands 2 Pause Menu Flash movie bundle (`TitleMenusClik` +
+/// `SharedWillowFrontEnd` + shared font/component libraries) ready for in-memory Ruffle 0.7.1
+/// playback.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane MENU-VP1.
+///
+/// **Status (AGENTS.md rule 7):** All Scaleform conversion rules are **UNVERIFIED** in the running
+/// game.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseMenuSwfBundle {
+    /// Main converted `UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf` uncompressed `FWS` bytes.
+    pub pause_swf: Vec<u8>,
+    /// Virtual URL / relative path -> standard uncompressed `FWS` bytes (including
+    /// `UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf`,
+    /// `SharedWillowFrontEnd/SharedWillowFrontEnd.swf`,
+    /// `SharedWillowComponents/SharedWillowComponents.swf`,
+    /// `SharedComponents/ConsoleComponents.swf`, `gfxfontlib.swf`, and per-folder `gfxfontlib.swf`
+    /// aliases).
+    pub virtual_assets: BTreeMap<String, Vec<u8>>,
+    /// Per-movie conversion metadata in conversion order.
+    pub movies: Vec<ConvertedMovieMeta>,
+}
+
+impl PauseMenuSwfBundle {
     /// Resolves a virtual URL or relative path (normalizing `\` -> `/` and stripping leading `./`
     /// or `../` prefixes when matching a bundled asset).
     pub fn resolve_asset(&self, url: &str) -> Option<&[u8]> {
@@ -3208,5 +3273,510 @@ pub fn convert_status_menu_bundle_with_loc(
     })
 }
 
+// ------------------------------------------------------------------------------------------------ 10. Vending Machine & Pause Menu bundle loaders (Lane MENU-VP1)
+
+fn resolve_cooked_from_game_root(game_root: &Path) -> Result<PathBuf, SwfMovieError> {
+    if let Some(cooked) = install::cooked_folder(game_root)? {
+        return Ok(cooked);
+    }
+    if install::resolve_child(game_root, "Startup.upk")?.is_some() {
+        return Ok(game_root.to_path_buf());
+    }
+    Err(SwfMovieError::Io {
+        path: game_root.display().to_string(),
+        message: "WillowGame/CookedPCConsole folder not found under game_root".to_string(),
+    })
+}
+
+/// Loads and converts Borderlands 2's native Vending Machine Flash movie bundle directly from the
+/// player's installed packages (`Startup.upk`, `WillowGame.upk`, and `map_upk_path` — defaulting
+/// to `Sanctuary_P.upk` inside `CookedPCConsole`) in memory.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane MENU-VP1.
+///
+/// Converts:
+/// 1. `UI_FontsEn.FontsEn` (`Startup.upk`) -> `gfxfontlib.swf` (plus per-folder aliases)
+/// 2. `SharedWillowComponents.SharedWillowComponents` (`WillowGame.upk`) ->
+///    `SharedWillowComponents/SharedWillowComponents.swf` (fonts inlined + `.int` localization)
+/// 3. `SharedComponents.ConsoleComponents` (`WillowGame.upk`) ->
+///    `SharedComponents/ConsoleComponents.swf` (fonts inlined + `.int` localization)
+/// 4. `SharedWillowInventory.SharedWillowInventory` (`Startup.upk`) ->
+///    `SharedWillowInventory/SharedWillowInventory.swf` (textures + fonts inlined + `.int`
+///    localization + [`defer_library_imports`] for Ruffle 0.7.1)
+/// 5. `UI_TwoPanelInterface.TwoPanelInterface` (`map_upk_path` / `Sanctuary_P.upk`) ->
+///    `UI_TwoPanelInterface/TwoPanelInterface.swf` (textures + fonts inlined + `.int`
+///    localization + [`defer_library_imports`] when single-frame for Ruffle 0.7.1)
+/// 6. `UI_VendingMachine.VendingMachineInterface` (`map_upk_path` / `Sanctuary_P.upk`) ->
+///    `UI_VendingMachine/VendingMachineInterface.swf` (textures + fonts inlined + `.int`
+///    localization)
+///
+/// **Status (AGENTS.md rule 7):** Scaleform conversion rules and Ruffle nested-import deferral
+/// are **UNVERIFIED** in the running game.
+pub fn prepare_vending_machine_swf_bundle(
+    game_root: &Path,
+    map_upk_path: Option<&Path>,
+) -> Result<VendingMachineSwfBundle, SwfMovieError> {
+    let cooked = resolve_cooked_from_game_root(game_root)?;
+    let startup_path = install::resolve_or_join(&cooked, "Startup.upk")?;
+    let willow_path = install::resolve_or_join(&cooked, "WillowGame.upk")?;
+    let map_path = match map_upk_path {
+        Some(path) => path.to_path_buf(),
+        None => install::resolve_or_join(&cooked, "Sanctuary_P.upk")?,
+    };
+    let map_pkg_name = map_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Sanctuary_P.upk")
+        .to_string();
+
+    let startup = Package::load(&startup_path)?;
+    let willow = Package::load(&willow_path)?;
+    let map_pkg = Package::load(&map_path)?;
+
+    let localization = load_auto_localization(&cooked, None)?;
+    let loc_opt = (!localization.is_empty()).then_some(&localization);
+
+    // 1. Font library (`UI_FontsEn.FontsEn` in `Startup.upk`)
+    let fonts_swf = convert_package_movie(&startup, "UI_FontsEn.FontsEn", &cooked, None, None)?;
+    let exported_fonts = extract_exported_fonts(&fonts_swf.bytes)?;
+    let mut font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+    font_libs.insert(FONT_LIBRARY_NAME.to_string(), exported_fonts);
+
+    // 2. SharedWillowComponents (`WillowGame.upk`)
+    let shared_willow = convert_package_movie(
+        &willow,
+        "SharedWillowComponents.SharedWillowComponents",
+        &cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+
+    // 3. ConsoleComponents (`WillowGame.upk`)
+    let console_components = convert_package_movie(
+        &willow,
+        "SharedComponents.ConsoleComponents",
+        &cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+
+    // 4. SharedWillowInventory (`Startup.upk`) + `defer_library_imports` for Ruffle 0.7.1
+    let shared_inventory_raw = convert_package_movie(
+        &startup,
+        "SharedWillowInventory.SharedWillowInventory",
+        &cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+    let (shared_inventory_bytes, _deferred_inv) =
+        defer_library_imports(&shared_inventory_raw.bytes)?;
+
+    // 5. TwoPanelInterface (`Sanctuary_P.upk` or caller-specified map package).
+    // Apply `defer_library_imports` when single-frame so Ruffle 0.7.1 parses all definitions
+    // before nested imports (`SharedWillowComponents` / `SharedWillowInventory`).
+    let two_panel_raw = convert_package_movie(
+        &map_pkg,
+        "UI_TwoPanelInterface.TwoPanelInterface",
+        &cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+    let two_panel_bytes = match defer_library_imports(&two_panel_raw.bytes) {
+        Ok((deferred, _)) => deferred,
+        Err(SwfMovieError::UnsupportedFrameCount { .. }) => two_panel_raw.bytes,
+        Err(e) => return Err(e),
+    };
+
+    // 6. VendingMachineInterface (`Sanctuary_P.upk` or caller-specified map package)
+    let vending = convert_package_movie(
+        &map_pkg,
+        "UI_VendingMachine.VendingMachineInterface",
+        &cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+
+    let mut virtual_assets = BTreeMap::new();
+    virtual_assets.insert(FONT_LIBRARY_NAME.to_string(), fonts_swf.bytes.clone());
+    for folder in [
+        "UI_VendingMachine",
+        "UI_TwoPanelInterface",
+        "SharedWillowInventory",
+        "SharedWillowComponents",
+        "SharedComponents",
+    ] {
+        virtual_assets.insert(
+            format!("{folder}/{FONT_LIBRARY_NAME}"),
+            fonts_swf.bytes.clone(),
+        );
+    }
+    virtual_assets.insert(
+        "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+        shared_willow.bytes,
+    );
+    virtual_assets.insert(
+        "SharedComponents/ConsoleComponents.swf".to_string(),
+        console_components.bytes,
+    );
+    virtual_assets.insert(
+        "SharedWillowInventory/SharedWillowInventory.swf".to_string(),
+        shared_inventory_bytes,
+    );
+    virtual_assets.insert(
+        "UI_TwoPanelInterface/TwoPanelInterface.swf".to_string(),
+        two_panel_bytes,
+    );
+    virtual_assets.insert(
+        "UI_VendingMachine/VendingMachineInterface.swf".to_string(),
+        vending.bytes.clone(),
+    );
+
+    let movies = vec![
+        ConvertedMovieMeta {
+            virtual_path: FONT_LIBRARY_NAME.to_string(),
+            export_path: "UI_FontsEn.FontsEn".to_string(),
+            source_package: "Startup.upk".to_string(),
+            report: fonts_swf.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+            export_path: "SharedWillowComponents.SharedWillowComponents".to_string(),
+            source_package: "WillowGame.upk".to_string(),
+            report: shared_willow.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "SharedComponents/ConsoleComponents.swf".to_string(),
+            export_path: "SharedComponents.ConsoleComponents".to_string(),
+            source_package: "WillowGame.upk".to_string(),
+            report: console_components.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "SharedWillowInventory/SharedWillowInventory.swf".to_string(),
+            export_path: "SharedWillowInventory.SharedWillowInventory".to_string(),
+            source_package: "Startup.upk".to_string(),
+            report: shared_inventory_raw.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "UI_TwoPanelInterface/TwoPanelInterface.swf".to_string(),
+            export_path: "UI_TwoPanelInterface.TwoPanelInterface".to_string(),
+            source_package: map_pkg_name.clone(),
+            report: two_panel_raw.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "UI_VendingMachine/VendingMachineInterface.swf".to_string(),
+            export_path: "UI_VendingMachine.VendingMachineInterface".to_string(),
+            source_package: map_pkg_name,
+            report: vending.report,
+        },
+    ];
+
+    Ok(VendingMachineSwfBundle {
+        vending_swf: vending.bytes,
+        virtual_assets,
+        movies,
+    })
+}
+
+/// Loads and converts Borderlands 2's native Pause / Front-End Menu Flash movie bundle directly
+/// from the player's installed `Startup.upk` and `WillowGame.upk` packages in memory.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane MENU-VP1.
+///
+/// Converts:
+/// 1. `UI_FontsEn.FontsEn` (`Startup.upk`) -> `gfxfontlib.swf` (plus per-folder aliases)
+/// 2. `SharedWillowComponents.SharedWillowComponents` (`WillowGame.upk`) ->
+///    `SharedWillowComponents/SharedWillowComponents.swf` (fonts inlined + `.int` localization)
+/// 3. `SharedComponents.ConsoleComponents` (`WillowGame.upk`) ->
+///    `SharedComponents/ConsoleComponents.swf` (fonts inlined + `.int` localization)
+/// 4. `SharedWillowFrontEnd.SharedWillowFrontEnd` (`Startup.upk`) ->
+///    `SharedWillowFrontEnd/SharedWillowFrontEnd.swf` (textures + fonts inlined + `.int`
+///    localization)
+/// 5. `UI_FrontEnd_TitleMenusClik.TitleMenusClik` (`Startup.upk`) ->
+///    `UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf` (textures + fonts inlined + `.int`
+///    localization)
+///
+/// **Status (AGENTS.md rule 7):** All Scaleform conversion rules are **UNVERIFIED** in the running
+/// game.
+pub fn prepare_pause_menu_swf_bundle(game_root: &Path) -> Result<PauseMenuSwfBundle, SwfMovieError> {
+    let cooked = resolve_cooked_from_game_root(game_root)?;
+    let startup_path = install::resolve_or_join(&cooked, "Startup.upk")?;
+    let willow_path = install::resolve_or_join(&cooked, "WillowGame.upk")?;
+
+    let startup = Package::load(&startup_path)?;
+    let willow = Package::load(&willow_path)?;
+
+    let localization = load_auto_localization(&cooked, None)?;
+    let loc_opt = (!localization.is_empty()).then_some(&localization);
+
+    // 1. Font library (`UI_FontsEn.FontsEn` in `Startup.upk`)
+    let fonts_swf = convert_package_movie(&startup, "UI_FontsEn.FontsEn", &cooked, None, None)?;
+    let exported_fonts = extract_exported_fonts(&fonts_swf.bytes)?;
+    let mut font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+    font_libs.insert(FONT_LIBRARY_NAME.to_string(), exported_fonts);
+
+    // 2. SharedWillowComponents (`WillowGame.upk`)
+    let shared_willow = convert_package_movie(
+        &willow,
+        "SharedWillowComponents.SharedWillowComponents",
+        &cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+
+    // 3. ConsoleComponents (`WillowGame.upk`)
+    let console_components = convert_package_movie(
+        &willow,
+        "SharedComponents.ConsoleComponents",
+        &cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+
+    // 4. SharedWillowFrontEnd (`Startup.upk`)
+    let shared_frontend = convert_package_movie(
+        &startup,
+        "SharedWillowFrontEnd.SharedWillowFrontEnd",
+        &cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+
+    // 5. TitleMenusClik (`Startup.upk`)
+    let pause_menu = convert_package_movie(
+        &startup,
+        "UI_FrontEnd_TitleMenusClik.TitleMenusClik",
+        &cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+
+    let mut virtual_assets = BTreeMap::new();
+    virtual_assets.insert(FONT_LIBRARY_NAME.to_string(), fonts_swf.bytes.clone());
+    for folder in [
+        "UI_FrontEnd_TitleMenusClik",
+        "SharedWillowFrontEnd",
+        "SharedWillowComponents",
+        "SharedComponents",
+    ] {
+        virtual_assets.insert(
+            format!("{folder}/{FONT_LIBRARY_NAME}"),
+            fonts_swf.bytes.clone(),
+        );
+    }
+    virtual_assets.insert(
+        "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+        shared_willow.bytes,
+    );
+    virtual_assets.insert(
+        "SharedComponents/ConsoleComponents.swf".to_string(),
+        console_components.bytes,
+    );
+    virtual_assets.insert(
+        "SharedWillowFrontEnd/SharedWillowFrontEnd.swf".to_string(),
+        shared_frontend.bytes,
+    );
+    virtual_assets.insert(
+        "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf".to_string(),
+        pause_menu.bytes.clone(),
+    );
+
+    let movies = vec![
+        ConvertedMovieMeta {
+            virtual_path: FONT_LIBRARY_NAME.to_string(),
+            export_path: "UI_FontsEn.FontsEn".to_string(),
+            source_package: "Startup.upk".to_string(),
+            report: fonts_swf.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+            export_path: "SharedWillowComponents.SharedWillowComponents".to_string(),
+            source_package: "WillowGame.upk".to_string(),
+            report: shared_willow.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "SharedComponents/ConsoleComponents.swf".to_string(),
+            export_path: "SharedComponents.ConsoleComponents".to_string(),
+            source_package: "WillowGame.upk".to_string(),
+            report: console_components.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "SharedWillowFrontEnd/SharedWillowFrontEnd.swf".to_string(),
+            export_path: "SharedWillowFrontEnd.SharedWillowFrontEnd".to_string(),
+            source_package: "Startup.upk".to_string(),
+            report: shared_frontend.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf".to_string(),
+            export_path: "UI_FrontEnd_TitleMenusClik.TitleMenusClik".to_string(),
+            source_package: "Startup.upk".to_string(),
+            report: pause_menu.report,
+        },
+    ];
+
+    Ok(PauseMenuSwfBundle {
+        pause_swf: pause_menu.bytes,
+        virtual_assets,
+        movies,
+    })
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod menu_vp1_tests {
+    use super::*;
+
+    fn find_real_game_root() -> Option<PathBuf> {
+        std::env::var_os("OPENWILLOW_BL2")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
+                    PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+    }
+
+    #[test]
+    fn vending_and_pause_bundles_resolve_normalized_virtual_assets() {
+        let mut vendor_assets = BTreeMap::new();
+        vendor_assets.insert(
+            "UI_VendingMachine/VendingMachineInterface.swf".to_string(),
+            b"FWS\x09vending".to_vec(),
+        );
+        vendor_assets.insert(
+            "UI_TwoPanelInterface/TwoPanelInterface.swf".to_string(),
+            b"FWS\x09twopanel".to_vec(),
+        );
+        vendor_assets.insert(
+            "SharedWillowInventory/SharedWillowInventory.swf".to_string(),
+            b"FWS\x09inv".to_vec(),
+        );
+        vendor_assets.insert(
+            "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+            b"FWS\x09comp".to_vec(),
+        );
+        vendor_assets.insert(
+            "SharedComponents/ConsoleComponents.swf".to_string(),
+            b"FWS\x09console".to_vec(),
+        );
+        vendor_assets.insert(FONT_LIBRARY_NAME.to_string(), b"FWS\x09font".to_vec());
+        vendor_assets.insert(
+            format!("UI_VendingMachine/{FONT_LIBRARY_NAME}"),
+            b"FWS\x09font".to_vec(),
+        );
+
+        let vending_bundle = VendingMachineSwfBundle {
+            vending_swf: b"FWS\x09vending".to_vec(),
+            virtual_assets: vendor_assets,
+            movies: Vec::new(),
+        };
+        assert_eq!(
+            vending_bundle.resolve_asset("..\\UI_TwoPanelInterface\\TwoPanelInterface.swf"),
+            Some(b"FWS\x09twopanel".as_slice())
+        );
+        assert_eq!(
+            vending_bundle.resolve_asset("./UI_VendingMachine/gfxfontlib.swf"),
+            Some(b"FWS\x09font".as_slice())
+        );
+        assert_eq!(vending_bundle.resolve_asset("missing.swf"), None);
+
+        let mut pause_assets = BTreeMap::new();
+        pause_assets.insert(
+            "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf".to_string(),
+            b"FWS\x09pause".to_vec(),
+        );
+        pause_assets.insert(
+            "SharedWillowFrontEnd/SharedWillowFrontEnd.swf".to_string(),
+            b"FWS\x09fe".to_vec(),
+        );
+        pause_assets.insert(FONT_LIBRARY_NAME.to_string(), b"FWS\x09font".to_vec());
+        let pause_bundle = PauseMenuSwfBundle {
+            pause_swf: b"FWS\x09pause".to_vec(),
+            virtual_assets: pause_assets,
+            movies: Vec::new(),
+        };
+        assert_eq!(
+            pause_bundle.resolve_asset("..\\SharedWillowFrontEnd\\SharedWillowFrontEnd.swf"),
+            Some(b"FWS\x09fe".as_slice())
+        );
+        assert_eq!(
+            pause_bundle.resolve_asset("/gfxfontlib.swf"),
+            Some(b"FWS\x09font".as_slice())
+        );
+        assert_eq!(pause_bundle.resolve_asset("nope.swf"), None);
+    }
+
+    #[test]
+    fn missing_game_root_returns_io_error_cleanly() {
+        let bogus = std::env::temp_dir().join(format!("ow-missing-bl2-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bogus);
+        assert!(matches!(
+            prepare_vending_machine_swf_bundle(&bogus, None),
+            Err(SwfMovieError::Io { .. })
+        ));
+        assert!(matches!(
+            prepare_pause_menu_swf_bundle(&bogus),
+            Err(SwfMovieError::Io { .. })
+        ));
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 packages (Startup.upk, WillowGame.upk, Sanctuary_P.upk)"]
+    fn real_install_prepares_vending_machine_swf_bundle() {
+        let game_root = find_real_game_root()
+            .expect("Borderlands 2 install not found (set OPENWILLOW_BL2)");
+        let bundle = prepare_vending_machine_swf_bundle(&game_root, None)
+            .expect("prepare_vending_machine_swf_bundle must succeed on real install");
+        assert!(bundle.vending_swf.len() > 1024);
+        assert_eq!(&bundle.vending_swf[0..3], b"FWS");
+        assert_eq!(bundle.movies.len(), 6);
+        for key in [
+            "UI_VendingMachine/VendingMachineInterface.swf",
+            "UI_TwoPanelInterface/TwoPanelInterface.swf",
+            "SharedWillowInventory/SharedWillowInventory.swf",
+            "SharedWillowComponents/SharedWillowComponents.swf",
+            "SharedComponents/ConsoleComponents.swf",
+            "gfxfontlib.swf",
+            "UI_VendingMachine/gfxfontlib.swf",
+            "UI_TwoPanelInterface/gfxfontlib.swf",
+        ] {
+            let bytes = bundle
+                .resolve_asset(key)
+                .unwrap_or_else(|| panic!("missing virtual asset {key}"));
+            assert!(bytes.len() > 64, "asset {key} unexpectedly small");
+            assert_eq!(&bytes[0..3], b"FWS", "asset {key} must be FWS");
+        }
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 packages (Startup.upk, WillowGame.upk)"]
+    fn real_install_prepares_pause_menu_swf_bundle() {
+        let game_root = find_real_game_root()
+            .expect("Borderlands 2 install not found (set OPENWILLOW_BL2)");
+        let bundle = prepare_pause_menu_swf_bundle(&game_root)
+            .expect("prepare_pause_menu_swf_bundle must succeed on real install");
+        assert!(bundle.pause_swf.len() > 1024);
+        assert_eq!(&bundle.pause_swf[0..3], b"FWS");
+        assert_eq!(bundle.movies.len(), 5);
+        for key in [
+            "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
+            "SharedWillowFrontEnd/SharedWillowFrontEnd.swf",
+            "SharedWillowComponents/SharedWillowComponents.swf",
+            "SharedComponents/ConsoleComponents.swf",
+            "gfxfontlib.swf",
+            "UI_FrontEnd_TitleMenusClik/gfxfontlib.swf",
+            "SharedWillowFrontEnd/gfxfontlib.swf",
+        ] {
+            let bytes = bundle
+                .resolve_asset(key)
+                .unwrap_or_else(|| panic!("missing virtual asset {key}"));
+            assert!(bytes.len() > 64, "asset {key} unexpectedly small");
+            assert_eq!(&bytes[0..3], b"FWS", "asset {key} must be FWS");
+        }
+    }
+}
