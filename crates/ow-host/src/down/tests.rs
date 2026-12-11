@@ -2351,3 +2351,328 @@ fn host_play_down_large_dt_and_zero_duration_phases_carry_overshoot_cleanly() {
     assert_eq!(rt_zero.phase(), DownPhase::Alive);
     assert_eq!(rt_zero.respawn_count(), 1);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lane FFYL-1 unit tests: New-U fee, BL2 live timings, Give Up, post-process curves, camera overlay
+// (AI-assisted (Antigravity / Gemini 4 Neon); synthetic values only)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn compute_new_u_fee_rounds_half_up_and_never_overflows() {
+    assert_eq!(NEW_U_FEE_PERCENT, 7);
+    assert_eq!(compute_new_u_fee(0), 0);
+    assert_eq!(compute_new_u_fee(7), 0); // 7 * 7 = 49 -> rounds down
+    assert_eq!(compute_new_u_fee(8), 1); // 8 * 7 = 56 -> rounds half-up to 1
+    assert_eq!(compute_new_u_fee(100), 7);
+    // Synthetic rule check values from COMBAT_DOWN_RESPAWN.md (0.07 rounded half-up).
+    assert_eq!(compute_new_u_fee(3000), 210);
+    assert_eq!(compute_new_u_fee(2410), 169);
+    assert_eq!(compute_new_u_fee(1620), 113);
+    assert_eq!(compute_new_u_fee(1507), 105);
+    // Overflow safety at u32::MAX.
+    let max_fee = compute_new_u_fee(u32::MAX);
+    assert_eq!(max_fee, ((u64::from(u32::MAX) * 7 + 50) / 100) as u32);
+    assert!(max_fee <= u32::MAX);
+}
+
+#[test]
+fn bl2_live_timings_preset_preserves_default_and_runs_live_windows() {
+    // Existing default preset stays untouched for backward compatibility.
+    let def = HostPlayDownConfig::default();
+    assert_eq!(def.base_ffyl_duration_sec, HOST_PLAY_BASE_FFYL_DURATION_SEC);
+    assert_eq!(def.min_ffyl_duration_sec, HOST_PLAY_MIN_FFYL_DURATION_SEC);
+    assert_eq!(def.ffyl_decay_per_down_sec, HOST_PLAY_FFYL_DECAY_PER_DOWN_SEC);
+    assert_eq!(def.ffyl_decay_reset_sec, HOST_PLAY_FFYL_DECAY_RESET_SEC);
+    assert_eq!(def.bleed_out_anim_sec, HOST_PLAY_BLEED_OUT_ANIM_SEC);
+    assert_eq!(def.second_wind_flash_sec, HOST_PLAY_SECOND_WIND_FLASH_SEC);
+
+    // Live-measured preset from COMBAT_DOWN_RESPAWN.md.
+    let live = HostPlayDownConfig::bl2_live_timings();
+    assert_eq!(live.base_ffyl_duration_sec, 12.0);
+    assert_eq!(live.min_ffyl_duration_sec, 1.0);
+    assert_eq!(live.ffyl_decay_per_down_sec, 4.0);
+    assert_eq!(live.ffyl_decay_reset_sec, 30.0);
+    assert_eq!(live.bleed_out_anim_sec, HOST_PLAY_DEATH_CAM_SEC);
+    assert!((HOST_PLAY_DEATH_CAM_SEC - 5.76).abs() < 1e-6);
+    assert_eq!(live.respawn_hold_sec, RESPAWN_HOLD_DURATION as f32);
+
+    let mut rt = HostPlayDownRuntime::new(live);
+    let mut hp = 100.0;
+    for expected in [12.0_f32, 8.0, 4.0, 1.0, 1.0] {
+        assert!(rt.force_down(&mut hp).entered_ffyl);
+        assert!((rt.ffyl_total_sec() - expected).abs() < 1e-5);
+        assert!((rt.ffyl_remaining_sec() - expected).abs() < 1e-5);
+        assert!(rt.notify_enemy_killed().second_wind.is_some());
+    }
+    // 30s recovery window resets decay back to 12.0s.
+    let _ = rt.step(30.0);
+    assert!(rt.force_down(&mut hp).entered_ffyl);
+    assert!((rt.ffyl_total_sec() - 12.0).abs() < 1e-5);
+
+    // Bleed out into 5.76s death camera and 3.0s holding cell.
+    assert!(rt.step(12.0).bled_out);
+    assert_eq!(rt.phase(), DownPhase::BleedingOut);
+    let _ = rt.step(5.70);
+    assert_eq!(rt.phase(), DownPhase::BleedingOut);
+    let _ = rt.step(0.07);
+    assert_eq!(rt.phase(), DownPhase::Respawning);
+    let ev = rt.step(RESPAWN_HOLD_DURATION as f32);
+    assert_eq!(rt.phase(), DownPhase::Alive);
+    assert!(ev.respawn_handoff.is_some());
+    assert!((rt.respawn_flash_sec() - HOST_PLAY_RESPAWN_FLASH_SEC).abs() < 1e-5);
+}
+
+#[test]
+fn host_play_down_give_up_hold_release_trigger_and_sanitization() {
+    let mut rt = HostPlayDownRuntime::new(HostPlayDownConfig::default());
+    // Outside Downed, update_give_up is a no-op with 0 progress.
+    assert_eq!(rt.give_up_progress(), 0.0);
+    assert_eq!(rt.update_give_up(true, 1.0), HostPlayDownEvent::default());
+    assert_eq!(rt.give_up_progress(), 0.0);
+
+    let mut hp = 100.0;
+    assert!(rt.force_down(&mut hp).entered_ffyl);
+
+    // Non-finite and <= 0 dt are ignored.
+    for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.5] {
+        assert_eq!(rt.update_give_up(true, bad_dt), HostPlayDownEvent::default());
+        assert_eq!(rt.give_up_progress(), 0.0);
+    }
+
+    // Hold halfway (0.75s of 1.5s) -> progress == 0.5, still Downed.
+    assert_eq!(rt.update_give_up(true, 0.75), HostPlayDownEvent::default());
+    assert_eq!(rt.phase(), DownPhase::Downed);
+    assert!((rt.give_up_progress() - 0.5).abs() < 1e-5);
+
+    // Release decays at 3.0 * dt (0.15s release drops hold by 0.45s -> 0.30s / 1.5s = 0.2).
+    assert_eq!(rt.update_give_up(false, 0.15), HostPlayDownEvent::default());
+    assert!((rt.give_up_progress() - 0.2).abs() < 1e-5);
+
+    // Further release clamps cleanly to 0.0.
+    assert_eq!(rt.update_give_up(false, 1.0), HostPlayDownEvent::default());
+    assert_eq!(rt.give_up_progress(), 0.0);
+
+    // Second Wind resets partial Give Up progress.
+    let _ = rt.update_give_up(true, 0.9);
+    assert!(rt.give_up_progress() > 0.5);
+    assert!(rt.notify_enemy_killed().second_wind.is_some());
+    assert_eq!(rt.give_up_progress(), 0.0);
+
+    // Hold full HOST_PLAY_GIVE_UP_HOLD_SEC immediately transitions Downed -> BleedingOut.
+    assert!(rt.force_down(&mut hp).entered_ffyl);
+    let _ = rt.step(1.0);
+    assert!((rt.phase_elapsed_sec() - 1.0).abs() < 1e-5);
+    let ev = rt.update_give_up(true, HOST_PLAY_GIVE_UP_HOLD_SEC);
+    assert!(ev.bled_out);
+    assert_eq!(rt.phase(), DownPhase::BleedingOut);
+    assert_eq!(rt.ffyl_remaining_sec(), 0.0);
+    assert_eq!(rt.phase_elapsed_sec(), 0.0);
+    assert_eq!(rt.give_up_progress(), 0.0);
+
+    // Holding during BleedingOut / Respawning stays a no-op.
+    assert_eq!(rt.update_give_up(true, 2.0), HostPlayDownEvent::default());
+    assert_eq!(rt.give_up_progress(), 0.0);
+}
+
+#[test]
+fn host_play_down_post_process_params_cover_every_phase_and_sanitize() {
+    use crate::postprocess::DownPostProcessParams;
+
+    let mut rt = HostPlayDownRuntime::new(HostPlayDownConfig::bl2_live_timings());
+
+    // 1. Healthy Alive: neutral / inactive.
+    let alive_pp = rt.down_post_process_params(1.0);
+    assert_eq!(alive_pp, DownPostProcessParams::default());
+    assert!(!alive_pp.is_active());
+    assert_eq!(rt.phase_progress(), 0.0);
+
+    // 2. Downed intro ramp (0.0s -> 0.175s -> 0.35s) and progressive FFYL worsening.
+    let mut hp = 100.0;
+    assert!(rt.force_down(&mut hp).entered_ffyl);
+    let t0 = rt.down_post_process_params(0.0);
+    assert_eq!(t0.desaturation, 0.0);
+    assert_eq!(t0.world_gain, 1.0);
+
+    let _ = rt.step(0.175);
+    let mid_intro = rt.down_post_process_params(0.175);
+    assert!(mid_intro.is_active());
+    assert!(mid_intro.desaturation > 0.25 && mid_intro.desaturation < 0.5);
+
+    let _ = rt.step(0.175); // total elapsed = 0.35s (intro complete)
+    let early_ffyl = rt.down_post_process_params(0.35);
+    assert!(early_ffyl.desaturation >= 0.65 && early_ffyl.desaturation < 0.72);
+    assert!(early_ffyl.tunnel_vignette >= 0.38 && early_ffyl.tunnel_vignette < 0.45);
+    assert!(early_ffyl.world_gain <= 0.86 && early_ffyl.world_gain > 0.80);
+    assert!(early_ffyl.blur_strength >= 0.08 && early_ffyl.blur_strength < 0.12);
+    assert_eq!(early_ffyl.edge_tint_rgb, [0.55, 0.04, 0.04]);
+
+    // Advance deep into FFYL (remaining < 0.20): desat, tunnel, blur rise; gain drops; heartbeat intensifies.
+    let _ = rt.step(9.65); // 10.0s elapsed of 12.0s (remaining ~ 0.167)
+    let late_ffyl = rt.down_post_process_params(10.0);
+    assert!(late_ffyl.desaturation > early_ffyl.desaturation + 0.2);
+    assert!(late_ffyl.tunnel_vignette > early_ffyl.tunnel_vignette + 0.4);
+    assert!(late_ffyl.world_gain < early_ffyl.world_gain - 0.4);
+    assert!(late_ffyl.blur_strength > early_ffyl.blur_strength + 0.15);
+
+    // Holding Give Up further darkens world_gain and adds black flash fade.
+    let _ = rt.update_give_up(true, 0.75);
+    let giving_up = rt.down_post_process_params(10.0);
+    assert!(giving_up.world_gain < late_ffyl.world_gain);
+    assert!(giving_up.tunnel_vignette >= late_ffyl.tunnel_vignette);
+    assert!(giving_up.flash_alpha > 0.2);
+    assert_eq!(giving_up.flash_rgb, [0.0, 0.0, 0.0]);
+
+    // 3. Second Wind pulse while Alive: crisp cyan-white flash in first 0.6s, then neutral.
+    assert!(rt.notify_enemy_killed().second_wind.is_some());
+    let sw0 = rt.down_post_process_params(10.0);
+    assert!(sw0.is_active());
+    assert!(sw0.flash_alpha > 0.4);
+    assert!(sw0.flash_rgb[2] >= sw0.flash_rgb[0]); // cyan-white
+    let _ = rt.step(0.3);
+    let sw_mid = rt.down_post_process_params(10.3);
+    assert!(sw_mid.is_active());
+    assert!(sw_mid.flash_alpha < sw0.flash_alpha);
+    let _ = rt.step(0.35); // elapsed 0.65s > 0.6s screen flash window, banner timer still > 0
+    assert!(rt.second_wind_flash_sec() > 0.0);
+    let sw_done = rt.down_post_process_params(10.65);
+    assert_eq!(sw_done, DownPostProcessParams::default());
+
+    // 4. BleedingOut death cam: full greyscale, deep tunnel, gain 0.24 -> 0.0, black fade over last 40%.
+    let _ = rt.step(35.0); // reset decay
+    assert!(rt.force_down(&mut hp).entered_ffyl);
+    assert!(rt.step(12.0).bled_out);
+    assert_eq!(rt.phase(), DownPhase::BleedingOut);
+    let bleed_start = rt.down_post_process_params(0.0);
+    assert_eq!(bleed_start.desaturation, 1.0);
+    assert!((bleed_start.tunnel_vignette - 0.96).abs() < 1e-5);
+    assert!((bleed_start.world_gain - 0.24).abs() < 1e-5);
+    assert_eq!(bleed_start.flash_alpha, 0.0);
+
+    // At 50% of BleedingOut: gain dimmed, black fade not started yet (first 60%).
+    let _ = rt.step(HOST_PLAY_DEATH_CAM_SEC * 0.50);
+    let bleed_mid = rt.down_post_process_params(1.0);
+    assert!(bleed_mid.world_gain < bleed_start.world_gain);
+    assert_eq!(bleed_mid.flash_alpha, 0.0);
+
+    // At 90% of BleedingOut (inside last 40%): deep fade-to-black active.
+    let _ = rt.step(HOST_PLAY_DEATH_CAM_SEC * 0.40);
+    let bleed_end = rt.down_post_process_params(2.0);
+    assert!(bleed_end.world_gain < 0.05);
+    assert!(bleed_end.flash_alpha > 0.6 && bleed_end.flash_alpha <= 0.94);
+
+    // 5. Respawning New-U reconstruction: dark cyan-blue + rising arrival flash 0.15 -> 0.78.
+    let _ = rt.step(HOST_PLAY_DEATH_CAM_SEC * 0.10 + 0.01);
+    assert_eq!(rt.phase(), DownPhase::Respawning);
+    let rez_start = rt.down_post_process_params(0.0);
+    assert_eq!(rez_start.desaturation, 1.0);
+    assert!((rez_start.world_gain - 0.08).abs() < 1e-5);
+    assert!((rez_start.tunnel_vignette - 0.92).abs() < 1e-5);
+    assert_eq!(rez_start.edge_tint_rgb, [0.12, 0.70, 1.0]);
+    assert!(rez_start.flash_alpha >= 0.15 && rez_start.flash_alpha < 0.25);
+
+    let _ = rt.step(RESPAWN_HOLD_DURATION as f32 * 0.95);
+    let rez_late = rt.down_post_process_params(2.5);
+    assert!(rez_late.flash_alpha > 0.65 && rez_late.flash_alpha <= 0.78);
+
+    // 6. Alive right after Respawn: decaying cyan-blue digistruct flash.
+    let rez_ev = rt.step(RESPAWN_HOLD_DURATION as f32 * 0.10);
+    assert!(rez_ev.respawn_handoff.is_some());
+    assert_eq!(rt.phase(), DownPhase::Alive);
+    let post_rez_0 = rt.down_post_process_params(3.0);
+    assert!(post_rez_0.is_active());
+    assert!(post_rez_0.flash_alpha > 0.5);
+    assert!(post_rez_0.flash_rgb[2] > post_rez_0.flash_rgb[0]);
+    let _ = rt.step(HOST_PLAY_RESPAWN_FLASH_SEC * 0.5);
+    let post_rez_mid = rt.down_post_process_params(3.4);
+    assert!(post_rez_mid.is_active());
+    assert!(post_rez_mid.flash_alpha < post_rez_0.flash_alpha);
+    let _ = rt.step(HOST_PLAY_RESPAWN_FLASH_SEC);
+    assert_eq!(rt.respawn_flash_sec(), 0.0);
+    assert_eq!(rt.down_post_process_params(5.0), DownPostProcessParams::default());
+
+    // 7. Non-finite sim_time_sec stays completely finite and clamped.
+    assert!(rt.force_down(&mut hp).entered_ffyl);
+    let _ = rt.step(1.0);
+    let nan_pp = rt.down_post_process_params(f32::NAN);
+    assert!(nan_pp.desaturation.is_finite() && (0.0..=1.0).contains(&nan_pp.desaturation));
+    assert!(nan_pp.edge_tint_strength.is_finite() && (0.0..=1.0).contains(&nan_pp.edge_tint_strength));
+}
+
+#[test]
+fn host_play_down_camera_overlay_tracks_drop_roll_and_death_cam_pullback() {
+    let mut cfg = HostPlayDownConfig::bl2_live_timings();
+    // Use a short 1.0s FFYL duration to verify knock-down 0..0.35s drop works cleanly even on short downs.
+    cfg.base_ffyl_duration_sec = 1.0;
+    let mut rt = HostPlayDownRuntime::new(cfg);
+
+    // Alive: standing eye height, all offsets zero.
+    let alive = rt.camera_overlay(0.0);
+    assert_eq!(alive.eye_height_uu, STANDING_EYE_HEIGHT);
+    assert_eq!(alive.roll_radians, 0.0);
+    assert_eq!(alive.pull_back_uu, 0.0);
+    assert_eq!(alive.pull_up_uu, 0.0);
+    assert_eq!(alive.orbit_yaw_radians, 0.0);
+
+    // Downed at t=0: starts smoothly at standing eye height with zero roll snap.
+    let mut hp = 100.0;
+    assert!(rt.force_down(&mut hp).entered_ffyl);
+    let down0 = rt.camera_overlay(0.0);
+    assert!((down0.eye_height_uu - STANDING_EYE_HEIGHT).abs() < 1e-6);
+    assert_eq!(down0.roll_radians, 0.0);
+    assert_eq!(down0.pull_back_uu, 0.0);
+
+    // Downed mid-drop (0.175s): smoothly between standing and FFYL height.
+    let _ = rt.step(0.175);
+    let down_mid = rt.camera_overlay(0.175);
+    assert!(down_mid.eye_height_uu < STANDING_EYE_HEIGHT && down_mid.eye_height_uu > FFYL_EYE_HEIGHT);
+    assert!(down_mid.roll_radians > 0.0);
+    assert_eq!(down_mid.pull_back_uu, 0.0);
+    assert_eq!(down_mid.pull_up_uu, 0.0);
+    assert_eq!(down_mid.orbit_yaw_radians, 0.0);
+
+    // Downed settled (>= 0.35s): at FFYL eye height with subtle Dutch roll (~0.065 rad) + breathing sway.
+    let _ = rt.step(0.20); // elapsed = 0.375s
+    let down_settled_a = rt.camera_overlay(0.0);
+    let down_settled_b = rt.camera_overlay(0.55);
+    assert!((down_settled_a.eye_height_uu - FFYL_EYE_HEIGHT).abs() < 1e-6);
+    assert!((down_settled_a.roll_radians - 0.065).abs() < 1e-5);
+    assert!((down_settled_b.roll_radians - down_settled_a.roll_radians).abs() > 1e-3);
+    assert_eq!(down_settled_a.pull_back_uu, 0.0);
+
+    // BleedingOut: stays at FFYL eye height, roll fades toward 0, 3rd-person pull-back eases 0 -> (210, 145, 0.45).
+    assert!(rt.step(0.70).bled_out); // enters BleedingOut with 0.075s overshoot
+    assert_eq!(rt.phase(), DownPhase::BleedingOut);
+    let bleed_early = rt.camera_overlay(1.0);
+    assert_eq!(bleed_early.eye_height_uu, FFYL_EYE_HEIGHT);
+    assert!(bleed_early.roll_radians > 0.05 && bleed_early.roll_radians <= 0.065);
+    assert!(bleed_early.pull_back_uu >= 0.0 && bleed_early.pull_back_uu < 20.0);
+
+    let _ = rt.step(HOST_PLAY_DEATH_CAM_SEC * 0.50);
+    let bleed_mid = rt.camera_overlay(4.0);
+    assert_eq!(bleed_mid.eye_height_uu, FFYL_EYE_HEIGHT);
+    assert!(bleed_mid.roll_radians < bleed_early.roll_radians);
+    assert!(bleed_mid.pull_back_uu > 80.0 && bleed_mid.pull_back_uu < 160.0);
+    assert!(bleed_mid.pull_up_uu > 55.0 && bleed_mid.pull_up_uu < 110.0);
+    assert!(bleed_mid.orbit_yaw_radians > 0.15 && bleed_mid.orbit_yaw_radians < 0.35);
+
+    let _ = rt.step(HOST_PLAY_DEATH_CAM_SEC * 0.48); // near end (~99%)
+    let bleed_late = rt.camera_overlay(6.0);
+    assert!(bleed_late.roll_radians < 0.005);
+    assert!(bleed_late.pull_back_uu > 205.0 && bleed_late.pull_back_uu <= 210.0);
+    assert!(bleed_late.pull_up_uu > 140.0 && bleed_late.pull_up_uu <= 145.0);
+    assert!(bleed_late.orbit_yaw_radians > 0.43 && bleed_late.orbit_yaw_radians <= 0.45);
+
+    // Respawning: back to standing eye height, zeros for roll/pull/orbit.
+    let _ = rt.step(HOST_PLAY_DEATH_CAM_SEC * 0.10);
+    assert_eq!(rt.phase(), DownPhase::Respawning);
+    let rez = rt.camera_overlay(7.0);
+    assert_eq!(rez.eye_height_uu, STANDING_EYE_HEIGHT);
+    assert_eq!(rez.roll_radians, 0.0);
+    assert_eq!(rez.pull_back_uu, 0.0);
+    assert_eq!(rez.pull_up_uu, 0.0);
+    assert_eq!(rez.orbit_yaw_radians, 0.0);
+
+    // Non-finite sim_time_sec stays finite.
+    let nan_cam = rt.camera_overlay(f32::NAN);
+    assert!(nan_cam.eye_height_uu.is_finite() && nan_cam.roll_radians.is_finite());
+}

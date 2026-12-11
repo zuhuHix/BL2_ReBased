@@ -589,6 +589,7 @@ const _: fn() = || {
     is_send::<HostPlayDownConfig>();
     is_send::<HostPlayDownEvent>();
     is_send::<HostPlayDownRuntime>();
+    is_send::<DownCameraOverlay>();
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -607,6 +608,41 @@ pub const HOST_PLAY_FFYL_DECAY_RESET_SEC: f32 = 45.0;
 pub const HOST_PLAY_BLEED_OUT_ANIM_SEC: f32 = 1.2;
 /// Default host stand-in Second Wind HUD flash banner duration, seconds (**UNVERIFIED**).
 pub const HOST_PLAY_SECOND_WIND_FLASH_SEC: f32 = 2.5;
+/// Live-measured Borderlands 2 death camera duration from dead state to end of death camera,
+/// seconds (`5.76` s in `docs/verification/COMBAT_DOWN_RESPAWN.md`, `down.camera.k`; host stand-in
+/// camera pull-back and visual fade wiring remain **UNVERIFIED**).
+pub const HOST_PLAY_DEATH_CAM_SEC: f32 = 5.76;
+/// Host stand-in hold duration to trigger Give Up (skip remaining FFYL bleed-out), seconds (**UNVERIFIED**).
+pub const HOST_PLAY_GIVE_UP_HOLD_SEC: f32 = 1.5;
+/// Host stand-in New-U digistruct respawn screen flash decay duration after arrival, seconds (**UNVERIFIED**).
+pub const HOST_PLAY_RESPAWN_FLASH_SEC: f32 = 0.85;
+/// Live-confirmed New-U respawn cash fee percentage (`0.07` of credits on hand, rounded half-up;
+/// `docs/verification/COMBAT_DOWN_RESPAWN.md`, `down.fee.k` / "The host's fee and message").
+pub const NEW_U_FEE_PERCENT: u64 = 7;
+
+/// Computes the Borderlands 2 New-U reconstruction cash fee: `0.07` of `credits`, rounded half-up
+/// and capped at `credits` (`docs/verification/COMBAT_DOWN_RESPAWN.md`, `down.fee.k`;
+/// AI-assisted (Antigravity / Gemini 4 Neon)).
+pub fn compute_new_u_fee(credits: u32) -> u32 {
+    ((u64::from(credits) * NEW_U_FEE_PERCENT + 50) / 100).min(u64::from(credits)) as u32
+}
+
+/// Host camera overlay offsets emitted by [`HostPlayDownRuntime::camera_overlay`] for knock-down
+/// eye-height drop, FFYL Dutch roll + breathing sway, and 3rd-person bleed-out death camera
+/// pull-back (**UNVERIFIED** host visual approximation; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DownCameraOverlay {
+    /// Target camera eye height above pawn center in uu.
+    pub eye_height_uu: f64,
+    /// Camera roll angle in radians (subtle Dutch tilt during FFYL, fading to `0.0` during bleed-out).
+    pub roll_radians: f32,
+    /// Third-person death camera backward pull distance in uu (`0.0` outside `BleedingOut`).
+    pub pull_back_uu: f64,
+    /// Third-person death camera vertical lift distance in uu (`0.0` outside `BleedingOut`).
+    pub pull_up_uu: f64,
+    /// Third-person death camera slow yaw orbit angle in radians (`0.0` outside `BleedingOut`).
+    pub orbit_yaw_radians: f32,
+}
 
 /// Configuration for [`HostPlayDownRuntime`] (AI-assisted (Antigravity / Gemini 4 Neon); host stand-in timings are
 /// **UNVERIFIED** in the running game except where noted on the underlying constants).
@@ -648,6 +684,25 @@ impl Default for HostPlayDownConfig {
             respawn_station_location: [0.0, 0.0, 0.0],
             respawn_station_rotation: Rotator::default(),
             down_config: DownConfig::default(),
+        }
+    }
+}
+
+impl HostPlayDownConfig {
+    /// Returns a configuration using the live-measured Borderlands 2 timings from
+    /// `docs/verification/COMBAT_DOWN_RESPAWN.md` (`12/12/8` s bleed-out / `4.0` s decay /
+    /// `1.0` s floor / `30.0` s recovery window, `5.76` s death camera, `3.0` s holding cell;
+    /// `0.25`/`0.90` Second Wind and `1.0`/`1.0` Respawn restore fractions; host visual curves
+    /// and runtime wiring remain **UNVERIFIED**; AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn bl2_live_timings() -> Self {
+        Self {
+            base_ffyl_duration_sec: 12.0,
+            min_ffyl_duration_sec: 1.0,
+            ffyl_decay_per_down_sec: 4.0,
+            ffyl_decay_reset_sec: 30.0,
+            bleed_out_anim_sec: HOST_PLAY_DEATH_CAM_SEC,
+            respawn_hold_sec: RESPAWN_HOLD_DURATION as f32,
+            ..Self::default()
         }
     }
 }
@@ -715,6 +770,8 @@ pub struct HostPlayDownRuntime {
     time_since_last_down_sec: f32,
     phase_elapsed_sec: f32,
     second_wind_flash_sec: f32,
+    give_up_hold_sec: f32,
+    respawn_flash_sec: f32,
     respawn_count: u64,
     config: HostPlayDownConfig,
 }
@@ -764,6 +821,8 @@ impl HostPlayDownRuntime {
             time_since_last_down_sec: 0.0,
             phase_elapsed_sec: 0.0,
             second_wind_flash_sec: 0.0,
+            give_up_hold_sec: 0.0,
+            respawn_flash_sec: 0.0,
             respawn_count: 0,
             config,
         }
@@ -813,9 +872,306 @@ impl HostPlayDownRuntime {
         self.second_wind_flash_sec
     }
 
+    /// Remaining New-U digistruct respawn screen flash timer in seconds (`0.0` when inactive; **UNVERIFIED**).
+    pub fn respawn_flash_sec(&self) -> f32 {
+        self.respawn_flash_sec
+    }
+
+    /// Normalized Give Up hold progress in `0.0..=1.0` while `DownPhase::Downed`, or `0.0` outside FFYL
+    /// (**UNVERIFIED** host stand-in).
+    pub fn give_up_progress(&self) -> f32 {
+        if self.phase != DownPhase::Downed || !self.give_up_hold_sec.is_finite() {
+            return 0.0;
+        }
+        (self.give_up_hold_sec / HOST_PLAY_GIVE_UP_HOLD_SEC).clamp(0.0, 1.0)
+    }
+
+    /// Remaining FFYL bleed-out time in seconds while `DownPhase::Downed`, or `0.0` otherwise.
+    pub fn ffyl_remaining_sec(&self) -> f32 {
+        if self.phase == DownPhase::Downed && self.ffyl_remaining_sec.is_finite() {
+            self.ffyl_remaining_sec.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Total FFYL bleed-out duration for the current down in seconds while `DownPhase::Downed`, or `0.0` otherwise.
+    pub fn ffyl_total_sec(&self) -> f32 {
+        if self.phase == DownPhase::Downed && self.ffyl_total_sec.is_finite() {
+            self.ffyl_total_sec.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Elapsed time spent inside the current [`DownPhase`] in seconds (`0.0` when `Alive`).
+    pub fn phase_elapsed_sec(&self) -> f32 {
+        if self.phase_elapsed_sec.is_finite() {
+            self.phase_elapsed_sec.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Normalized progress in `0.0..=1.0` through the current [`DownPhase`] (`0.0` when `Alive`).
+    pub fn phase_progress(&self) -> f32 {
+        match self.phase {
+            DownPhase::Alive => 0.0,
+            DownPhase::Downed => {
+                if self.ffyl_total_sec.is_finite()
+                    && self.ffyl_total_sec > 0.0
+                    && self.ffyl_remaining_sec.is_finite()
+                {
+                    (1.0 - self.ffyl_remaining_sec / self.ffyl_total_sec).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            }
+            DownPhase::BleedingOut => {
+                if self.config.bleed_out_anim_sec > 0.0 && self.phase_elapsed_sec.is_finite() {
+                    (self.phase_elapsed_sec / self.config.bleed_out_anim_sec).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            }
+            DownPhase::Respawning => {
+                if self.config.respawn_hold_sec > 0.0 && self.phase_elapsed_sec.is_finite() {
+                    (self.phase_elapsed_sec / self.config.respawn_hold_sec).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
+            }
+        }
+    }
+
+    /// Advances or decays the FFYL Give Up hold timer (**UNVERIFIED** host stand-in).
+    ///
+    /// Ignores non-finite or `<= 0.0` `dt`. Outside [`DownPhase::Downed`], resets the hold timer
+    /// to `0.0` and returns default. While `Downed`, holding advances `give_up_hold_sec += dt` and
+    /// transitions immediately to [`DownPhase::BleedingOut`] (`bled_out = true`) once
+    /// `>= HOST_PLAY_GIVE_UP_HOLD_SEC`; releasing decays at `3.0 * dt`.
+    pub fn update_give_up(&mut self, holding: bool, dt: f32) -> HostPlayDownEvent {
+        if !dt.is_finite() || dt <= 0.0 {
+            return HostPlayDownEvent::default();
+        }
+        if self.phase != DownPhase::Downed {
+            self.give_up_hold_sec = 0.0;
+            return HostPlayDownEvent::default();
+        }
+        if holding {
+            self.give_up_hold_sec += dt;
+            if self.give_up_hold_sec >= HOST_PLAY_GIVE_UP_HOLD_SEC {
+                self.phase = DownPhase::BleedingOut;
+                self.ffyl_remaining_sec = 0.0;
+                self.phase_elapsed_sec = 0.0;
+                self.give_up_hold_sec = 0.0;
+                return HostPlayDownEvent {
+                    bled_out: true,
+                    ..HostPlayDownEvent::default()
+                };
+            }
+        } else {
+            self.give_up_hold_sec = (self.give_up_hold_sec - 3.0 * dt).max(0.0);
+        }
+        HostPlayDownEvent::default()
+    }
+
     /// Total completed New-U respawns in this session.
     pub fn respawn_count(&self) -> u64 {
         self.respawn_count
+    }
+
+    /// Computes the GPU [`crate::postprocess::DownPostProcessParams`] for the current down/respawn
+    /// phase and `sim_time_sec` (**UNVERIFIED** host visual curves; AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn down_post_process_params(&self, sim_time_sec: f32) -> crate::postprocess::DownPostProcessParams {
+        use crate::postprocess::DownPostProcessParams;
+
+        let t = if sim_time_sec.is_finite() { sim_time_sec } else { 0.0 };
+        let lerp = |a: f32, b: f32, f: f32| a + (b - a) * f.clamp(0.0, 1.0);
+        let smoothstep01 = |x: f32| {
+            let u = x.clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        };
+
+        let raw = match self.phase {
+            DownPhase::Alive => {
+                // Crisp decaying cyan-white pulse active in the first 0.6s after Second Wind (UNVERIFIED).
+                if self.second_wind_flash_sec > 0.0 {
+                    let window = self.config.second_wind_flash_sec.min(0.6);
+                    let elapsed = (self.config.second_wind_flash_sec - self.second_wind_flash_sec).max(0.0);
+                    if window > 1e-4 && elapsed < window {
+                        let decay = (1.0 - elapsed / window).clamp(0.0, 1.0);
+                        let pulse = decay * decay;
+                        DownPostProcessParams {
+                            desaturation: 0.0,
+                            world_gain: 1.0,
+                            tunnel_vignette: 0.0,
+                            blur_strength: 0.0,
+                            edge_tint_rgb: [0.40, 0.90, 1.0],
+                            edge_tint_strength: 0.45 * pulse,
+                            flash_rgb: [0.78, 0.96, 1.0],
+                            flash_alpha: 0.55 * pulse,
+                        }
+                    } else {
+                        DownPostProcessParams::default()
+                    }
+                } else if self.respawn_flash_sec > 0.0 {
+                    // Crisp decaying cyan-blue digistruct flash right after New-U arrival (UNVERIFIED).
+                    let decay = (self.respawn_flash_sec / HOST_PLAY_RESPAWN_FLASH_SEC).clamp(0.0, 1.0);
+                    let pulse = decay * decay;
+                    DownPostProcessParams {
+                        desaturation: 0.0,
+                        world_gain: 1.0,
+                        tunnel_vignette: 0.0,
+                        blur_strength: 0.0,
+                        edge_tint_rgb: [0.15, 0.72, 1.0],
+                        edge_tint_strength: 0.50 * pulse,
+                        flash_rgb: [0.35, 0.82, 1.0],
+                        flash_alpha: 0.65 * pulse,
+                    }
+                } else {
+                    DownPostProcessParams::default()
+                }
+            }
+            DownPhase::Downed => {
+                // Smooth 0..0.35s knock-down intro blend + progressive BL2 FFYL tunnel/greyscale/heartbeat (UNVERIFIED).
+                let remaining = self.ffyl_remaining_ratio().unwrap_or(0.0).clamp(0.0, 1.0);
+                let progress = 1.0 - remaining;
+                let intro = smoothstep01(self.phase_elapsed_sec() / 0.35);
+
+                let target_desat = lerp(0.65, 1.00, progress);
+                let target_tunnel = lerp(0.38, 0.96, progress);
+                let target_gain = lerp(0.86, 0.24, progress);
+                let target_blur = lerp(0.08, 0.34, progress);
+
+                let desaturation = target_desat * intro;
+                let mut tunnel_vignette = target_tunnel * intro;
+                let mut world_gain = lerp(1.0, target_gain, intro);
+                let blur_strength = target_blur * intro;
+
+                // Accelerating deep crimson heartbeat pulse when remaining < 0.35 (UNVERIFIED).
+                let urgency = if remaining < 0.35 {
+                    ((0.35 - remaining) / 0.35).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let pulse_hz = 1.2 + urgency * 2.0;
+                let wave = 0.5
+                    + 0.5
+                        * (ow_core::num::sin_f64(f64::from(t) * std::f64::consts::TAU * f64::from(pulse_hz))
+                            as f32);
+                let heartbeat = wave * wave;
+                let base_edge = lerp(0.16, 0.42, progress)
+                    + urgency * 0.24 * heartbeat
+                    + (1.0 - urgency) * 0.08 * wave;
+                let edge_tint_strength = (base_edge * intro).clamp(0.0, 0.85);
+
+                // Progressive darkening while holding Give Up (UNVERIFIED).
+                let give_up = self.give_up_progress();
+                if give_up > 0.0 {
+                    world_gain *= 1.0 - 0.65 * give_up;
+                    tunnel_vignette = lerp(tunnel_vignette, 0.98, give_up * 0.65);
+                }
+                let flash_alpha = (give_up * 0.55).clamp(0.0, 0.55);
+
+                DownPostProcessParams {
+                    desaturation,
+                    world_gain,
+                    tunnel_vignette,
+                    blur_strength,
+                    edge_tint_rgb: [0.55, 0.04, 0.04],
+                    edge_tint_strength,
+                    flash_rgb: [0.0, 0.0, 0.0],
+                    flash_alpha,
+                }
+            }
+            DownPhase::BleedingOut => {
+                // Full greyscale + deep tunnel + world_gain 0.24 -> 0.0 + black fade 0.0 -> 0.94 over last 40% (UNVERIFIED).
+                let p = self.phase_progress();
+                let fade_t = smoothstep01((p - 0.60) / 0.40);
+                DownPostProcessParams {
+                    desaturation: 1.0,
+                    world_gain: lerp(0.24, 0.0, smoothstep01(p)),
+                    tunnel_vignette: 0.96,
+                    blur_strength: lerp(0.34, 0.45, p),
+                    edge_tint_rgb: [0.40, 0.02, 0.02],
+                    edge_tint_strength: lerp(0.35, 0.0, p),
+                    flash_rgb: [0.0, 0.0, 0.0],
+                    flash_alpha: lerp(0.0, 0.94, fade_t),
+                }
+            }
+            DownPhase::Respawning => {
+                // Deep dark cyan-blue New-U reconstruction look + rising cyan-white arrival flash (UNVERIFIED).
+                let p = self.phase_progress();
+                let pulse = 0.5
+                    + 0.5 * (ow_core::num::sin_f64(f64::from(t) * std::f64::consts::TAU * 2.2) as f32);
+                DownPostProcessParams {
+                    desaturation: 1.0,
+                    world_gain: 0.08,
+                    tunnel_vignette: 0.92,
+                    blur_strength: 0.25,
+                    edge_tint_rgb: [0.12, 0.70, 1.0],
+                    edge_tint_strength: lerp(0.35, 0.68, pulse),
+                    flash_rgb: [lerp(0.18, 0.72, p), lerp(0.68, 0.95, p), 1.0],
+                    flash_alpha: lerp(0.15, 0.78, p * p),
+                }
+            }
+        };
+        raw.sanitized()
+    }
+
+    /// Computes camera eye height, Dutch roll + breathing sway, and 3rd-person death camera pull-back
+    /// offsets for the current phase and `sim_time_sec` (**UNVERIFIED** host visual curves;
+    /// AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn camera_overlay(&self, sim_time_sec: f32) -> DownCameraOverlay {
+        let t = if sim_time_sec.is_finite() { sim_time_sec } else { 0.0 };
+        let smoothstep01 = |x: f32| {
+            let u = x.clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        };
+        let ease_out_cubic = |x: f32| {
+            let u = 1.0 - x.clamp(0.0, 1.0);
+            1.0 - u * u * u
+        };
+
+        let standing = self.config.down_config.standing_eye_height;
+        let ffyl = self.config.down_config.ffyl_eye_height;
+
+        match self.phase {
+            DownPhase::Alive | DownPhase::Respawning => DownCameraOverlay {
+                eye_height_uu: standing,
+                roll_radians: 0.0,
+                pull_back_uu: 0.0,
+                pull_up_uu: 0.0,
+                orbit_yaw_radians: 0.0,
+            },
+            DownPhase::Downed => {
+                // Smooth ease-out drop from standing_eye_height to ffyl_eye_height over 0.35s + subtle kneeling roll (UNVERIFIED).
+                let drop_t = ease_out_cubic(self.phase_elapsed_sec() / 0.35);
+                let eye_height_uu = standing + (ffyl - standing) * f64::from(drop_t);
+                let breathing_sway = 0.012
+                    * (ow_core::num::sin_f64(f64::from(t) * std::f64::consts::TAU * 0.45) as f32);
+                let roll_radians = (0.065 + breathing_sway) * drop_t;
+                DownCameraOverlay {
+                    eye_height_uu,
+                    roll_radians,
+                    pull_back_uu: 0.0,
+                    pull_up_uu: 0.0,
+                    orbit_yaw_radians: 0.0,
+                }
+            }
+            DownPhase::BleedingOut => {
+                // Smooth ease-in-out 3rd-person death camera pull-back (UNVERIFIED).
+                let ease = smoothstep01(self.phase_progress());
+                DownCameraOverlay {
+                    eye_height_uu: ffyl,
+                    roll_radians: 0.065 * (1.0 - ease),
+                    pull_back_uu: 210.0 * f64::from(ease),
+                    pull_up_uu: 145.0 * f64::from(ease),
+                    orbit_yaw_radians: 0.45 * ease,
+                }
+            }
+        }
     }
 
     /// Applies incoming damage against `shield` first and spills any remainder into `health`.
@@ -864,6 +1220,8 @@ impl HostPlayDownRuntime {
         self.ffyl_remaining_sec = 0.0;
         self.ffyl_total_sec = 0.0;
         self.phase_elapsed_sec = 0.0;
+        self.give_up_hold_sec = 0.0;
+        self.respawn_flash_sec = 0.0;
         self.second_wind_flash_sec = self.config.second_wind_flash_sec;
         HostPlayDownEvent {
             second_wind: Some((SECOND_WIND_HEALTH_FRACTION, SECOND_WIND_SHIELD_FRACTION)),
@@ -881,6 +1239,7 @@ impl HostPlayDownRuntime {
         }
 
         self.second_wind_flash_sec = (self.second_wind_flash_sec - dt).max(0.0);
+        self.respawn_flash_sec = (self.respawn_flash_sec - dt).max(0.0);
 
         let mut event = HostPlayDownEvent::default();
         let mut remaining_dt = dt;
@@ -904,9 +1263,11 @@ impl HostPlayDownRuntime {
                         self.ffyl_remaining_sec = 0.0;
                         self.phase = DownPhase::BleedingOut;
                         self.phase_elapsed_sec = 0.0;
+                        self.give_up_hold_sec = 0.0;
                         event.bled_out = true;
                     } else {
                         self.ffyl_remaining_sec = (self.ffyl_remaining_sec - remaining_dt).max(0.0);
+                        self.phase_elapsed_sec += remaining_dt;
                         break;
                     }
                 }
@@ -931,6 +1292,8 @@ impl HostPlayDownRuntime {
                         self.ffyl_total_sec = 0.0;
                         self.recent_downs = 0;
                         self.time_since_last_down_sec = 0.0;
+                        self.give_up_hold_sec = 0.0;
+                        self.respawn_flash_sec = HOST_PLAY_RESPAWN_FLASH_SEC;
                         self.respawn_count = self.respawn_count.saturating_add(1);
                         event.respawn_handoff = Some(self.build_respawn_handoff());
                         event.respawn_restore_fractions = Some((
@@ -967,6 +1330,8 @@ impl HostPlayDownRuntime {
         self.time_since_last_down_sec = 0.0;
         self.phase_elapsed_sec = 0.0;
         self.second_wind_flash_sec = 0.0;
+        self.give_up_hold_sec = 0.0;
+        self.respawn_flash_sec = 0.0;
         HostPlayDownEvent {
             entered_ffyl: true,
             ..HostPlayDownEvent::default()
