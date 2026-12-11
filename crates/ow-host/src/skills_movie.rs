@@ -90,7 +90,7 @@ const PLATE_UP: f64 = 22.0;
 const PLATE_HOME_X: f64 = 15.85;
 const PLATE_HOME_Y: f64 = -238.45;
 const PLATE_DX: f64 = 15.0;
-const PLATE_DY: f64 = -18.0;
+const PLATE_DY: f64 = -4.0;
 const PLATE_SCALE_X: f64 = 103.0;
 const PLATE_SCALE_Y: f64 = 128.0;
 const PLATE_DEPTH: f64 = 1040.0;
@@ -657,10 +657,10 @@ impl Bl2SkillsDriver {
         if frame_advanced {
             self.settle_frames_remaining = self.settle_frames_remaining.saturating_sub(1);
             if self.settle_frames_remaining == 0 {
-                // Guarantee CLIK `Tween` animations reach their exact target pose before sampling `getBounds`.
-                for tree in ["skills.Tree1", "skills.Tree2", "skills.Tree3"] {
-                    let _ = self.invoke_raw(player, &format!("{tree}.tweenEnd"), &[AsValue::Bool(true)]);
-                }
+                // Guarantee CLIK `Tween` animations (which read wall-clock `getTimer()`) reach
+                // their exact target pose even in fast release builds before `apply_info_card`
+                // and `getBounds` sampling freeze the cached texture.
+                self.finish_all_tweens(player);
             }
             if self.has_real_layout {
                 self.update_3d_tilt(player)?;
@@ -749,15 +749,40 @@ impl Bl2SkillsDriver {
             }
         }
 
-        // Finish any opening `_yrotation` tween on `skills` (`skills._yrotation` -> 7.24 deg)
-        // deterministically via CLIK `tweenEnd(true)`, matching `Bl2InventoryDriver`.
-        let _ = self.invoke_raw(player, "skills.tweenEnd", &[AsValue::Bool(true)]);
+        // Finish any opening CLIK tweens on `skills`, its trees, `ActiveAbility`, and
+        // `InformationBox` deterministically via `tweenEnd(true)` before `populate_once` measures
+        // bounds (fast release builds step prewarm frames in <50 ms wall-clock time while CLIK
+        // tweens advance by `getTimer()`).
+        self.finish_all_tweens(player);
         if !self.populated {
             self.populate_once(player, skills)?;
             self.populated = true;
         }
         self.booted = true;
         Ok(true)
+    }
+
+    fn finish_all_tweens(&mut self, player: &mut RuffleMoviePlayer) {
+        for clip in [
+            "skills",
+            "skills.Tree1",
+            "skills.Tree2",
+            "skills.Tree3",
+            "skills.ActiveAbility",
+            "skills.InformationBox",
+            "skills.InformationBox.infoWrapper",
+        ] {
+            let _ = self.invoke_raw(player, &format!("{clip}.tweenEnd"), &[AsValue::Bool(true)]);
+        }
+        if let Some(selected) = self.selected_clip.clone()
+            && selected.cell_path != "skills.ActiveAbility"
+        {
+            let _ = self.invoke_raw(
+                player,
+                &format!("{}.tweenEnd", selected.cell_path),
+                &[AsValue::Bool(true)],
+            );
+        }
     }
 
     // -------------------------------------------------------------------------------------------- populate & layout
@@ -1308,11 +1333,13 @@ impl Bl2SkillsDriver {
             let mut changed = false;
             if let Some(prev) = self.selected_clip.take() {
                 let _ = self.goto_and_stop_label(player, Some(&prev.highlight_path), "up");
-                self.invoke_raw(
-                    player,
-                    &format!("{}.TweenZPos", prev.cell_path),
-                    &[AsValue::Number(0.0), AsValue::Number(0.2)],
-                )?;
+                if prev.cell_path != "skills.ActiveAbility" {
+                    self.invoke_raw(
+                        player,
+                        &format!("{}.TweenZPos", prev.cell_path),
+                        &[AsValue::Number(0.0), AsValue::Number(0.2)],
+                    )?;
+                }
                 changed = true;
             }
             self.apply_plate(player)?;
@@ -1364,11 +1391,13 @@ impl Bl2SkillsDriver {
         if self.selected_clip.as_ref() != Some(&next_clip) {
             if let Some(prev) = self.selected_clip.take() {
                 let _ = self.goto_and_stop_label(player, Some(&prev.highlight_path), "up");
-                self.invoke_raw(
-                    player,
-                    &format!("{}.TweenZPos", prev.cell_path),
-                    &[AsValue::Number(0.0), AsValue::Number(0.2)],
-                )?;
+                if prev.cell_path != "skills.ActiveAbility" {
+                    self.invoke_raw(
+                        player,
+                        &format!("{}.TweenZPos", prev.cell_path),
+                        &[AsValue::Number(0.0), AsValue::Number(0.2)],
+                    )?;
+                }
             }
             let hl_frame = if next_clip.kill_skill {
                 "over_KillSkill"
@@ -1376,11 +1405,13 @@ impl Bl2SkillsDriver {
                 "over"
             };
             let _ = self.goto_and_stop_label(player, Some(&next_clip.highlight_path), hl_frame);
-            self.invoke_raw(
-                player,
-                &format!("{}.TweenZPos", next_clip.cell_path),
-                &[AsValue::Number(200.0), AsValue::Number(0.2)],
-            )?;
+            if next_clip.cell_path != "skills.ActiveAbility" {
+                self.invoke_raw(
+                    player,
+                    &format!("{}.TweenZPos", next_clip.cell_path),
+                    &[AsValue::Number(200.0), AsValue::Number(0.2)],
+                )?;
+            }
             self.selected_clip = Some(next_clip);
             clip_changed = true;
         }
@@ -2557,5 +2588,79 @@ mod tests {
             "expected 0 wgpu validation errors, got {:?}",
             *gpu_errors
         );
+    }
+
+    #[test]
+    #[ignore = "verifies initial default Skills open (Phaselock selected) against real StatusMenu.swf"]
+    fn real_install_bl2_skills_default_initial_open_layout() {
+        use std::path::PathBuf;
+        let cooked = std::env::var_os("BL2_COOKED")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(
+                        r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole",
+                    ),
+                    PathBuf::from(
+                        r"D:\SteamLibrary\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole",
+                    ),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+            .expect("BL2 CookedPCConsole not found");
+        let loc_dir = cooked
+            .parent()
+            .and_then(|parent| ow_core::install::resolve(parent, "Localization/INT").ok().flatten())
+            .filter(|dir| dir.is_dir());
+        let status_bundle =
+            ow_assets::swf_movie::convert_status_menu_bundle_with_loc(&cooked, loc_dir.as_deref())
+                .unwrap();
+        let skill_bundle =
+            ow_assets::skill_tree::extract_siren_skill_tree_bundle(&cooked, loc_dir.as_deref())
+                .unwrap();
+        let mut merged_assets = status_bundle.virtual_assets;
+        merged_assets.extend(skill_bundle.virtual_assets.clone());
+        let rewritten = crate::ui::rewrite_swf_stage_rect(
+            &status_bundle.status_menu_swf,
+            crate::inventory_movie::STATUS_MENU_STAGE_WIDTH as u32,
+            crate::inventory_movie::STATUS_MENU_STAGE_HEIGHT as u32,
+        )
+        .unwrap();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load_with_virtual_assets(
+                &MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", rewritten),
+                merged_assets,
+            )
+            .unwrap();
+        let mut driver = Bl2SkillsDriver::new(handle, &skill_bundle);
+        let skills = MayaSkillTreeState::from_skill_tree_bundle(&skill_bundle, 8);
+        for _ in 0..SKILLS_PREWARM_FRAMES {
+            if driver.tick(&mut player, &skills, 1.0 / 30.0).unwrap() && !driver.needs_settle_frames()
+            {
+                break;
+            }
+        }
+        assert!(driver.is_booted());
+        assert!(
+            !driver.needs_settle_frames(),
+            "Skills driver must finish settling within SKILLS_PREWARM_FRAMES"
+        );
+        let ab = player
+            .get_bounds_in(handle, "skills.ActiveAbility", "_root")
+            .unwrap()
+            .expect("ActiveAbility bounds must exist");
+        let bg = player
+            .get_bounds_in(
+                handle,
+                "skills.InformationBox.infoWrapper.DescriptionBkgd",
+                "_root",
+            )
+            .unwrap()
+            .expect("DescriptionBkgd bounds must exist");
+        assert!(ab.width() > 200.0 && ab.y_min < 200.0, "ActiveAbility drifted/shrunk: {ab:?}");
+        assert!(bg.width() > 200.0 && bg.x_min < 500.0, "DescriptionBkgd drifted/shrunk: {bg:?}");
     }
 }

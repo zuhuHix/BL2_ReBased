@@ -2540,27 +2540,29 @@ fn host_play_down_post_process_params_cover_every_phase_and_sanitize() {
     let sw_done = rt.down_post_process_params(10.65);
     assert_eq!(sw_done, DownPostProcessParams::default());
 
-    // 4. BleedingOut death cam: full greyscale, deep tunnel, gain 0.24 -> 0.0, black fade over last 40%.
+    // 4. BleedingOut death cam: full greyscale, progressive tunnel 0.50 -> 0.94, readable gain
+    //    0.56 -> 0.22 over first 70%, then fade to black over final 30%.
     let _ = rt.step(35.0); // reset decay
     assert!(rt.force_down(&mut hp).entered_ffyl);
     assert!(rt.step(12.0).bled_out);
     assert_eq!(rt.phase(), DownPhase::BleedingOut);
     let bleed_start = rt.down_post_process_params(0.0);
     assert_eq!(bleed_start.desaturation, 1.0);
-    assert!((bleed_start.tunnel_vignette - 0.96).abs() < 1e-5);
-    assert!((bleed_start.world_gain - 0.24).abs() < 1e-5);
+    assert!((bleed_start.tunnel_vignette - 0.50).abs() < 1e-5);
+    assert!((bleed_start.world_gain - 0.56).abs() < 1e-5);
     assert_eq!(bleed_start.flash_alpha, 0.0);
 
-    // At 50% of BleedingOut: gain dimmed, black fade not started yet (first 60%).
+    // At 50% of BleedingOut: 3rd-person death camera remains clearly readable, black fade not started yet.
     let _ = rt.step(HOST_PLAY_DEATH_CAM_SEC * 0.50);
     let bleed_mid = rt.down_post_process_params(1.0);
-    assert!(bleed_mid.world_gain < bleed_start.world_gain);
+    assert!(bleed_mid.world_gain < bleed_start.world_gain && bleed_mid.world_gain > 0.22);
+    assert!(bleed_mid.tunnel_vignette > bleed_start.tunnel_vignette);
     assert_eq!(bleed_mid.flash_alpha, 0.0);
 
-    // At 90% of BleedingOut (inside last 40%): deep fade-to-black active.
+    // At 90% of BleedingOut (inside last 30%): deep fade-to-black active.
     let _ = rt.step(HOST_PLAY_DEATH_CAM_SEC * 0.40);
     let bleed_end = rt.down_post_process_params(2.0);
-    assert!(bleed_end.world_gain < 0.05);
+    assert!(bleed_end.world_gain < 0.08);
     assert!(bleed_end.flash_alpha > 0.6 && bleed_end.flash_alpha <= 0.94);
 
     // 5. Respawning New-U reconstruction: dark cyan-blue + rising arrival flash 0.15 -> 0.78.
