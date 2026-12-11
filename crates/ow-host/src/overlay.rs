@@ -773,6 +773,160 @@ pub fn rects_vendor_overlay(width: u32, height: u32, view: &VendorOverlayView) -
     out
 }
 
+/// Computes the fallback Pause Menu panel & per-entry rectangles in physical pixels
+/// (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host fallback layout).
+fn pause_menu_fallback_layout(
+    width: u32,
+    height: u32,
+    entry_count: usize,
+) -> Option<([f32; 4], Vec<[f32; 4]>, f32, f32)> {
+    if width < 240 || height < 180 {
+        return None;
+    }
+    let (w, h) = (width as f32, height as f32);
+    let scale: f32 = if width >= 1100 { 2.0 } else { 1.5 };
+    let small_scale = (scale * 0.75).max(1.0);
+    let panel_w = (w * 0.42).clamp(320.0_f32.min(w - 24.0), 540.0);
+    let row_h = (7.0 * scale + 20.0).max(32.0);
+    let row_gap = 8.0;
+    let header_h = 7.0 * scale + 7.0 * small_scale + 28.0;
+    let footer_h = 7.0 * small_scale + 18.0;
+    let note_h = 7.0 * small_scale + 20.0;
+    let rows_h = (entry_count as f32) * (row_h + row_gap) + 12.0;
+    let panel_h = (header_h + rows_h + note_h + footer_h + 16.0).min(h - 24.0);
+    let x0 = ((w - panel_w) * 0.5).max(12.0);
+    let y0 = ((h - panel_h) * 0.5).max(12.0);
+    let x1 = (x0 + panel_w).min(w - 12.0);
+    let y1 = (y0 + panel_h).min(h - 12.0);
+    let row_x0 = x0 + 20.0;
+    let row_x1 = x1 - 20.0;
+    let list_y0 = y0 + header_h + 12.0;
+    let mut row_rects = Vec::with_capacity(entry_count);
+    for idx in 0..entry_count {
+        let ry0 = list_y0 + (idx as f32) * (row_h + row_gap);
+        row_rects.push([row_x0, ry0, row_x1, ry0 + row_h]);
+    }
+    Some(([x0, y0, x1, y1], row_rects, scale, small_scale))
+}
+
+/// Hit-tests physical pointer coordinates `(px, py)` against the fallback Pause Menu overlay rows
+/// (used only when native Scaleform `TitleMenusClik.swf` is not loaded; **UNVERIFIED**).
+pub fn hit_test_pause_menu_overlay(
+    width: u32,
+    height: u32,
+    px: f32,
+    py: f32,
+    state: &crate::pause_movie::PauseMenuState,
+) -> Option<usize> {
+    if !state.open || !px.is_finite() || !py.is_finite() {
+        return None;
+    }
+    let (_, row_rects, _, _) = pause_menu_fallback_layout(width, height, state.entries.len())?;
+    for (idx, r) in row_rects.iter().enumerate() {
+        if px >= r[0] && px <= r[2] && py >= r[1] && py <= r[3] {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Fallback bitmap Pause Menu overlay painted ONLY when native Scaleform `TitleMenusClik.swf` is
+/// unavailable (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host fallback).
+pub fn rects_pause_menu_overlay(
+    width: u32,
+    height: u32,
+    state: &crate::pause_movie::PauseMenuState,
+) -> Vec<Rect> {
+    if !state.open {
+        return Vec::new();
+    }
+    let Some(([x0, y0, x1, y1], row_rects, scale, small_scale)) =
+        pause_menu_fallback_layout(width, height, state.entries.len())
+    else {
+        return Vec::new();
+    };
+    let (w, h) = (width as f32, height as f32);
+    let glyph_h = 7.0 * scale;
+    let small_h = 7.0 * small_scale;
+    let small_char_w = 6.0 * small_scale;
+    let inner_w = (x1 - x0 - 40.0).max(80.0);
+
+    let mut out = Vec::with_capacity(256);
+    out.push(Rect::new(0.0, 0.0, w, h, VENDOR_SCRIM));
+    out.push(Rect::new(x0, y0, x1, y1, VENDOR_PANEL_BG));
+    out.push(Rect::new(x0, y0, x1, y0 + 3.0, VENDOR_CYAN));
+    out.push(Rect::new(x0, y1 - 2.0, x1, y1, VENDOR_CYAN));
+    out.push(Rect::new(x0, y0, x0 + 4.0, y1, VENDOR_GOLD));
+    out.push(Rect::new(x1 - 2.0, y0, x1, y1, HUD_BORDER));
+
+    let header_h = glyph_h + small_h + 28.0;
+    let hy1 = y0 + header_h;
+    out.push(Rect::new(x0 + 4.0, y0 + 3.0, x1 - 2.0, hy1, VENDOR_HEADER_BG));
+    out.push(Rect::new(x0 + 4.0, hy1, x1 - 2.0, hy1 + 1.0, VENDOR_CYAN));
+
+    let title = if state.map_label.trim().is_empty() {
+        "PAUSE MENU".to_string()
+    } else {
+        format!("PAUSE - {}", state.map_label.trim().to_ascii_uppercase())
+    };
+    let max_title = ((inner_w) / (6.0 * scale)).floor().max(8.0) as usize;
+    push_bitmap_text(&mut out, x0 + 20.0, y0 + 12.0, scale, &fit_text(&title, max_title), VENDOR_GOLD);
+    if !state.player_summary.trim().is_empty() {
+        let max_sub = (inner_w / small_char_w).floor().max(12.0) as usize;
+        push_bitmap_text(
+            &mut out,
+            x0 + 20.0,
+            y0 + 16.0 + glyph_h,
+            small_scale,
+            &fit_text(&state.player_summary, max_sub),
+            HUD_TEXT_SUB,
+        );
+    }
+
+    let sel = state.selected.min(state.entries.len().saturating_sub(1));
+    for (idx, (entry, r)) in state.entries.iter().zip(&row_rects).enumerate() {
+        let is_sel = idx == sel;
+        let bg = if is_sel { VENDOR_ROW_SELECTED } else { VENDOR_ROW_BG };
+        let fg = if is_sel { VENDOR_GOLD } else { HUD_TEXT_MAIN };
+        out.push(Rect::new(r[0], r[1], r[2], r[3], bg));
+        if is_sel {
+            out.push(Rect::new(r[0], r[1], r[0] + 4.0, r[3], VENDOR_GOLD));
+        }
+        let text_y = r[1] + ((r[3] - r[1] - glyph_h) * 0.5).max(4.0);
+        push_bitmap_text(&mut out, r[0] + 14.0, text_y, scale, entry.label(), fg);
+    }
+
+    let footer_h = small_h + 18.0;
+    let footer_y0 = (y1 - footer_h - 2.0).max(hy1 + 20.0);
+    if let Some(note) = state.status_note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let ny0 = (footer_y0 - small_h - 14.0).max(hy1 + 10.0);
+        out.push(Rect::new(x0 + 20.0, ny0, x1 - 20.0, footer_y0 - 4.0, VENDOR_TOAST_OK_BG));
+        let max_n = ((inner_w - 12.0) / small_char_w).floor().max(10.0) as usize;
+        push_bitmap_text(
+            &mut out,
+            x0 + 26.0,
+            ny0 + 5.0,
+            small_scale,
+            &fit_text(note, max_n),
+            VENDOR_CYAN,
+        );
+    }
+
+    out.push(Rect::new(x0 + 4.0, footer_y0, x1 - 2.0, y1 - 2.0, VENDOR_HEADER_BG));
+    out.push(Rect::new(x0 + 4.0, footer_y0, x1 - 2.0, footer_y0 + 1.0, HUD_BORDER));
+    let footer = "[W/S] SELECT  [ENTER] CONFIRM  [ESC] RESUME";
+    let max_f = (inner_w / small_char_w).floor().max(14.0) as usize;
+    push_bitmap_text(
+        &mut out,
+        x0 + 20.0,
+        footer_y0 + 7.0,
+        small_scale,
+        &fit_text(footer, max_f),
+        HUD_TEXT_SUB,
+    );
+    out
+}
+
 fn srgb_from_linear_rgb(rgb: [f32; 3]) -> [u8; 4] {
     [
         linear_channel_to_srgb_u8(rgb[0]),

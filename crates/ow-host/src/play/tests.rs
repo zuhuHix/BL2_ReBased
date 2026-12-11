@@ -3584,7 +3584,7 @@ fn ffyl_and_second_wind_hud_state_and_overlay_gating_avoid_duplicate_banners() {
     // 1. `build_bl2_hud_state_from_snapshot` supplies explicit FFYL / Second Wind titles for
     //    Scaleform `p1.dying1.fight` and `p1.secondwind.inner.text1/2` so SWF placeholder text
     //    is never left onscreen, while leaving Alive state untouched.
-    let alive = build_bl2_hud_state_from_snapshot(None, None, None, DownPhase::Alive, None, false, None);
+    let alive = build_bl2_hud_state_from_snapshot(None, None, None, DownPhase::Alive, None, false, None, None);
     assert_eq!(alive.injured_title, None);
     assert_eq!(alive.second_wind_text, None);
 
@@ -3596,8 +3596,10 @@ fn ffyl_and_second_wind_hud_state_and_overlay_gating_avoid_duplicate_banners() {
         Some(0.75),
         false,
         Some("FIGHT FOR YOUR LIFE!"),
+        None,
     );
     assert_eq!(downed.injured_title.as_deref(), Some("FIGHT FOR YOUR LIFE!"));
+    assert_eq!(downed.injured_tip, None);
     assert_eq!(downed.ffyl_remaining_ratio, Some(0.75));
     assert_eq!(downed.second_wind_text, None);
 
@@ -3609,6 +3611,7 @@ fn ffyl_and_second_wind_hud_state_and_overlay_gating_avoid_duplicate_banners() {
         None,
         true,
         Some("Mission Complete: Synth (+17 XP)"),
+        None,
     );
     assert_eq!(sw.injured_title, None);
     assert_eq!(sw.second_wind_text.as_deref(), Some("SECOND WIND!"));
@@ -3623,6 +3626,7 @@ fn ffyl_and_second_wind_hud_state_and_overlay_gating_avoid_duplicate_banners() {
         Some(0.0),
         false,
         Some("NEW-U RECONSTRUCTION..."),
+        None,
     );
     assert_eq!(bleeding.injured_title.as_deref(), Some("FIGHT FOR YOUR LIFE!"));
 
@@ -3638,6 +3642,7 @@ fn ffyl_and_second_wind_hud_state_and_overlay_gating_avoid_duplicate_banners() {
         DownPhase::Alive,
         None,
         false,
+        None,
         None,
     );
     assert_eq!(vm_down.down_phase, DownPhase::Downed);
@@ -3910,4 +3915,433 @@ fn menu_sm1_mission_rewards_and_extracted_challenges_flow_into_status_tabs() {
     assert_eq!(ui.status_tabs().badass_rank().challenges_total, 2);
     assert!(ui.status_tabs_mut().move_challenge_selection(1));
     assert_eq!(ui.status_tabs().challenge_selected_index(), 1);
+}
+
+#[test]
+fn wave2_ffyl_postprocess_smooth_camera_drop_give_up_death_cam_and_new_u_fee() {
+    use crate::down::{HOST_PLAY_GIVE_UP_HOLD_SEC, HostPlayDownConfig, HostPlayDownRuntime, STANDING_EYE_HEIGHT, FFYL_EYE_HEIGHT};
+    use crate::play::script::parse_play_script;
+
+    // 1. Live smooth knock-down eye drop (zero single-frame snap), progressive post-process,
+    //    Give Up [E] hold progress tip, Death Camera pull-back, and 7% New-U cash fee deduction.
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let down_cfg = HostPlayDownConfig {
+        base_ffyl_duration_sec: 12.0,
+        bleed_out_anim_sec: 1.0,
+        respawn_hold_sec: 0.5,
+        respawn_station_location: [500.0, 200.0, 100.0],
+        respawn_station_rotation: Rotator::new(0, 8192, 0),
+        ..HostPlayDownConfig::default()
+    };
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_host_down_runtime(HostPlayDownRuntime::new(down_cfg));
+    sim.set_player_money(1000);
+
+    // Baseline standing snapshot has neutral post-process and standing eye height.
+    let s0 = sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(s0.down_phase, DownPhase::Alive);
+    assert_eq!(s0.down_post_process, crate::postprocess::DownPostProcessParams::default());
+    assert!((s0.down_camera.eye_height_uu - STANDING_EYE_HEIGHT).abs() < 1e-3);
+    assert_eq!(s0.injured_tip, None);
+    let standing_eye_z = s0.view.unwrap().eye[2];
+
+    // Force down via script: verify smooth eye drop (no instant snap to 28 uu) and Dutch roll.
+    let mut sim_down = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_host_down_runtime(HostPlayDownRuntime::new(HostPlayDownConfig {
+            base_ffyl_duration_sec: 12.0,
+            bleed_out_anim_sec: 1.0,
+            respawn_hold_sec: 0.5,
+            respawn_station_location: [500.0, 200.0, 100.0],
+            respawn_station_rotation: Rotator::new(0, 8192, 0),
+            ..HostPlayDownConfig::default()
+        }))
+        .with_play_script(parse_play_script("force_down\nwait 0.5\ngive_up\nwait 0.5\nwait 1.2\n").unwrap());
+    sim_down.set_player_money(1000);
+
+    // Tick 1 (force_down): eye Z eases smoothly near standing height, NOT snapped directly to 28 uu.
+    let s_down1 = sim_down.step(&[], FRAME_60).unwrap();
+    assert_eq!(s_down1.down_phase, DownPhase::Downed);
+    let eye_z_t1 = s_down1.view.unwrap().eye[2];
+    assert!(
+        eye_z_t1 > standing_eye_z - (STANDING_EYE_HEIGHT - FFYL_EYE_HEIGHT) as f32 + 20.0,
+        "knock-down eye drop must ease smoothly without single-frame snap (standing={standing_eye_z}, t1={eye_z_t1})"
+    );
+    assert_eq!(s_down1.injured_tip, None);
+
+    // Advance 0.5 s through FFYL: eye Z settles to lowered FFYL height, roll active, post-process desaturated.
+    let mut snap = s_down1;
+    for _ in 0..30 {
+        snap = sim_down.step(&[], FRAME_60).unwrap();
+    }
+    assert_eq!(snap.down_phase, DownPhase::Downed);
+    assert!((snap.down_camera.eye_height_uu - FFYL_EYE_HEIGHT).abs() < 0.5);
+    assert!(snap.view.unwrap().rotation.roll != 0, "FFYL Dutch roll must apply to ViewPose");
+    assert!(snap.down_post_process.desaturation > 0.6);
+    assert!(snap.down_post_process.tunnel_vignette > 0.35);
+
+    // Next segment runs `give_up` -> immediate `Downed -> BleedingOut`, then 0.5 s into Death Camera.
+    let mut death_cam_snap = snap.clone();
+    for _ in 0..31 {
+        death_cam_snap = sim_down.step(&[], FRAME_60).unwrap();
+    }
+    assert_eq!(death_cam_snap.down_phase, DownPhase::BleedingOut);
+    assert!(death_cam_snap.down_camera.pull_back_uu > 50.0);
+    assert!(death_cam_snap.down_camera.pull_up_uu > 30.0);
+    let death_eye = death_cam_snap.view.unwrap().eye;
+    let body_z = sim_down.mover().location[2] as f32 + FFYL_EYE_HEIGHT as f32;
+    assert!(
+        death_eye[2] > body_z + 20.0,
+        "BleedingOut death camera must elevate above downed body (death_eye_z={}, body_z={})",
+        death_eye[2],
+        body_z
+    );
+    assert!((death_cam_snap.down_post_process.desaturation - 1.0).abs() < 1e-4);
+
+    // Advance through remaining Death Cam + New-U Respawn -> Alive + 7% cash fee ($1000 -> $930).
+    let mut final_snap = death_cam_snap;
+    let mut saw_respawning = false;
+    let mut saw_fee_toast = false;
+    for _ in 0..100 {
+        final_snap = sim_down.step(&[], FRAME_60).unwrap();
+        if final_snap.down_phase == DownPhase::Respawning {
+            saw_respawning = true;
+        }
+        if final_snap
+            .status_toast
+            .as_deref()
+            .is_some_and(|t| t.contains("-$70"))
+        {
+            saw_fee_toast = true;
+        }
+        if final_snap.finished {
+            break;
+        }
+    }
+    assert!(saw_respawning, "must pass through DownPhase::Respawning");
+    assert!(saw_fee_toast, "respawn toast must report 7% New-U cash fee (-$70)");
+    assert_eq!(final_snap.down_phase, DownPhase::Alive);
+    assert_eq!(sim_down.player_money(), 930);
+
+    // 2. Interactive [E] hold during FFYL shows `HOLD [E] TO GIVE UP` tip and triggers bleedout after hold time.
+    let mut sim_hold = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())));
+    let mut hold_health = 100.0;
+    sim_hold.host_down.force_down(&mut hold_health);
+    let hold_input = PlayInput { up: true, ..PlayInput::default() };
+    let mid_steps = ((HOST_PLAY_GIVE_UP_HOLD_SEC * 0.5) / (1.0 / 60.0)).round() as usize;
+    let mut mid_snap = Snapshot::default();
+    for _ in 0..mid_steps {
+        mid_snap = sim_hold.step(&[HostCommand::Play(hold_input)], FRAME_60).unwrap();
+    }
+    assert_eq!(mid_snap.down_phase, DownPhase::Downed);
+    assert!(
+        mid_snap
+            .injured_tip
+            .as_deref()
+            .is_some_and(|t| t.contains("HOLD [E] TO GIVE UP") && t.contains('%')),
+        "holding [E] in FFYL must emit HOLD [E] TO GIVE UP progress tip, got {:?}",
+        mid_snap.injured_tip
+    );
+    let mut bled_snap = mid_snap;
+    for _ in 0..(mid_steps + 10) {
+        bled_snap = sim_hold.step(&[HostCommand::Play(hold_input)], FRAME_60).unwrap();
+        if bled_snap.down_phase == DownPhase::BleedingOut {
+            break;
+        }
+    }
+    assert_eq!(bled_snap.down_phase, DownPhase::BleedingOut);
+}
+
+#[test]
+fn wave2_extracted_challenges_wire_into_play_world_and_scroll_in_badass_rank_tab() {
+    use ow_assets::challenges::{ExtractedChallengeDef, ExtractedChallengeLevel};
+    use winit::keyboard::KeyCode;
+
+    let defs = vec![
+        ExtractedChallengeDef {
+            object_path: "Synth.Cat1.ChA".to_string(),
+            name: "Synth Alpha".to_string(),
+            description: "Synthetic alpha goal.".to_string(),
+            category: "Synth Combat".to_string(),
+            levels: vec![ExtractedChallengeLevel { goal_value: 5, reward_points: 1 }],
+        },
+        ExtractedChallengeDef {
+            object_path: "Synth.Cat1.ChB".to_string(),
+            name: "Synth Beta".to_string(),
+            description: "Synthetic beta goal.".to_string(),
+            category: "Synth Combat".to_string(),
+            levels: vec![ExtractedChallengeLevel { goal_value: 15, reward_points: 5 }],
+        },
+        ExtractedChallengeDef {
+            object_path: "Synth.Cat2.ChC".to_string(),
+            name: "Synth Gamma".to_string(),
+            description: "Synthetic gamma goal.".to_string(),
+            category: "Synth Loot".to_string(),
+            levels: vec![ExtractedChallengeLevel { goal_value: 50, reward_points: 10 }],
+        },
+    ];
+
+    let bridge = ActionBridge::default();
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge.clone())
+        .with_extracted_challenges(&defs);
+
+    assert_eq!(sim.badass_rank_view().map(|v| v.challenges.len()), Some(3));
+
+    // Frame 1 emits the extracted BadassRankTabView once; frame 2 emits None (0-churn revision guard).
+    let s1 = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    let emitted = s1.badass_rank_view.expect("frame 1 must emit extracted BadassRankTabView");
+    assert_eq!(emitted.challenges_total, 3);
+    assert_eq!(emitted.challenges.len(), 3);
+    let s2 = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(s2.badass_rank_view.is_none(), "unchanged BadassRankTabView must not re-emit");
+
+    let mut ui = WindowedUiLayer::new();
+    assert!(ui.set_badass_rank_view(emitted));
+
+    // Open StatusMenu directly to BadassRank (`KeyB`), switch to Challenges panel (`ArrowRight`),
+    // and scroll down (`ArrowDown` / `PageDown`) and back up (`ArrowUp`).
+    input.key(KeyCode::KeyB, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::BadassRank);
+
+    input.key(KeyCode::ArrowRight, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    assert_eq!(
+        ui.status_tabs().challenges_panel(),
+        crate::inventory_movie::status_tabs::ChallengesSubPanel::Challenges
+    );
+
+    input.key(KeyCode::ArrowDown, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    assert_eq!(ui.status_tabs().challenge_selected_index(), 1);
+
+    input.key(KeyCode::PageDown, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    assert_eq!(ui.status_tabs().challenge_selected_index(), 2);
+
+    input.key(KeyCode::ArrowUp, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    apply_status_menu_actions(&mut ui, &bridge.take_status_menu_actions());
+    assert_eq!(ui.status_tabs().challenge_selected_index(), 1);
+}
+
+#[test]
+fn wave2_vendor_open_script_directive_and_pause_menu_escape_priority_and_actions() {
+    use crate::pause_movie::PauseMenuEntry;
+    use crate::play::script::parse_play_script;
+    use crate::vendor_movie::{VendorClickAction, VendorMovieTab};
+    use crate::vendors::{
+        VendorCurrency, VendorItemKind, VendorMachine, VendorStockItem, VendorTab, VendorsState,
+    };
+    use winit::keyboard::KeyCode;
+
+    // 1. Script directive parsing & execution for `vendor_open`, `vendor_tab`, and `pause`.
+    let script = parse_play_script("vendor_open\nvendor_tab sell\npause\n").unwrap();
+    assert!(script.actions[0].vendor_open);
+    assert_eq!(script.actions[1].vendor_tab, Some(VendorMovieTab::Sell));
+    assert!(script.actions[2].pause_toggle);
+
+    let far_vendor = VendorMachine {
+        id: "Synth.Vendor_0".to_string(),
+        point: "Synth.Vendor_0".to_string(),
+        display_name: "Synth Terminal".to_string(),
+        kind: ow_mission::vendors::ShopKind::Weapons,
+        location: [5000.0, 5000.0, 0.0],
+        rotation: Rotator::default(),
+        world_min: [4960.0, 4960.0, 0.0],
+        world_max: [5040.0, 5040.0, 120.0],
+        stock: vec![VendorStockItem {
+            title: "Synth Medkit".to_string(),
+            subtitle: "Health".to_string(),
+            rarity_name: "Common".to_string(),
+            rarity_color: [1.0, 1.0, 1.0],
+            item_level: 5,
+            monetary_value: 50,
+            price: 50,
+            currency: VendorCurrency::Credits,
+            featured: true,
+            infinite_stock: false,
+            sold_out: false,
+            kind: VendorItemKind::Health { heal_fraction: 0.25 },
+        }],
+        restock_count: 0,
+    };
+    let vendors = VendorsState::from_machines(vec![far_vendor.clone()], 20.0, 5, Vec::new());
+    let mut scripted_sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_vendors(vendors)
+        .with_play_script(parse_play_script("vendor_open\nvendor_tab sell\n").unwrap());
+    let sv1 = scripted_sim.step(&[], FRAME_60).unwrap();
+    let v_view1 = sv1.vendor_ui.expect("vendor_open must open nearest vendor regardless of distance");
+    assert_eq!(v_view1.vendor_name, "Synth Terminal");
+    assert_eq!(v_view1.tab, VendorTab::Buy);
+    let sv2 = scripted_sim.step(&[], FRAME_60).unwrap();
+    let v_view2 = sv2.vendor_ui.expect("vendor must stay open on vendor_tab");
+    assert_eq!(v_view2.tab, VendorTab::Sell);
+
+    // 2. Interactive [Esc] priority: Inventory -> Vendor -> Pause Menu, cursor release/re-capture,
+    //    simulation pause during Pause Menu, Options note, Return to Sanctuary, Quit to Desktop.
+    let bridge = ActionBridge::default();
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+    let vendors2 = VendorsState::from_machines(vec![far_vendor], 20.0, 5, Vec::new());
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge.clone())
+        .with_vendors(vendors2)
+        .with_map_name("SynthSanctuary");
+    let spawn_loc = sim.mover().location;
+
+    // Move forward briefly so ReturnToSanctuary has a measurable teleport delta.
+    input.key(KeyCode::KeyW, true, false, false);
+    for _ in 0..10 {
+        let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    }
+    input.key(KeyCode::KeyW, false, false, false);
+    let walked_loc = sim.mover().location;
+    assert!((walked_loc[0] - spawn_loc[0]).abs() > 1.0);
+
+    // Open Inventory, then press Escape -> closes Inventory ONLY (does NOT open Pause Menu).
+    input.key(KeyCode::KeyI, true, false, false);
+    let s_inv = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(s_inv.inventory_ui.is_some());
+    assert!(s_inv.pause_menu.is_none());
+    input.key(KeyCode::Escape, true, false, false);
+    let s_inv_close = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(s_inv_close.inventory_ui.is_none());
+    assert!(s_inv_close.pause_menu.is_none());
+
+    // Open Vendor via click API -> Escape closes Vendor ONLY (does NOT open Pause Menu).
+    sim.vendors.open_index(0);
+    let s_v_open = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(s_v_open.vendor_ui.is_some());
+    sim.push_vendor_click(VendorClickAction::SelectTab(VendorMovieTab::Sell));
+    let s_v_sell = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert_eq!(s_v_sell.vendor_ui.as_ref().unwrap().tab, VendorTab::Sell);
+    sim.push_vendor_click(VendorClickAction::Close);
+    let s_v_closed = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(s_v_closed.vendor_ui.is_none());
+    assert!(s_v_closed.pause_menu.is_none());
+
+    // Press Escape with no menu open -> opens Pause Menu and releases cursor grab.
+    input.key(KeyCode::Escape, true, false, false);
+    let s_pause = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    let pm = s_pause.pause_menu.as_ref().expect("Esc in gameplay must open Pause Menu");
+    assert!(pm.open);
+    assert_eq!(pm.selected_entry(), Some(PauseMenuEntry::Resume));
+    assert_eq!(pm.map_label, "SynthSanctuary");
+    assert!(!input.wants_grab(), "open Pause Menu must release cursor grab");
+
+    // Verify fallback pause overlay rects & hit-testing work cleanly.
+    let fallback_rects = crate::overlay::rects_pause_menu_overlay(1280, 720, pm);
+    assert!(!fallback_rects.is_empty());
+    assert_eq!(
+        crate::overlay::hit_test_pause_menu_overlay(1280, 720, 640.0, 290.0, pm),
+        Some(0)
+    );
+
+    // Movement stays frozen while Pause Menu is open (W navigates the menu up without moving Maya).
+    let loc_before_pause_walk = sim.mover().location;
+    input.key(KeyCode::KeyW, true, false, false);
+    let s_pause_w = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    input.key(KeyCode::KeyW, false, false, false);
+    assert_eq!(sim.mover().location, loc_before_pause_walk);
+    assert_eq!(
+        s_pause_w.pause_menu.as_ref().and_then(|p| p.selected_entry()),
+        Some(PauseMenuEntry::QuitToDesktop)
+    );
+
+    // Navigate down twice (`QuitToDesktop -> Resume -> Options`) and confirm -> populates status_note.
+    input.key(KeyCode::ArrowDown, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    input.key(KeyCode::ArrowDown, true, false, false);
+    let s_opt_sel = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert_eq!(
+        s_opt_sel.pause_menu.as_ref().and_then(|p| p.selected_entry()),
+        Some(PauseMenuEntry::Options)
+    );
+    input.key(KeyCode::Enter, true, false, false);
+    let s_opt_note = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(
+        s_opt_note
+            .pause_menu
+            .as_ref()
+            .and_then(|p| p.status_note.as_deref())
+            .is_some_and(|n| n.contains("FOV")),
+        "Options action must toggle controls/FOV status note"
+    );
+
+    // Press Escape while Pause Menu is open -> resumes play and re-captures cursor!
+    input.key(KeyCode::Escape, true, false, false);
+    let s_resume = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(s_resume.pause_menu.is_none());
+    assert!(input.wants_grab(), "Resume must re-capture cursor grab");
+
+    // Re-open Pause Menu and click ReturnToSanctuary (index 2) -> teleports back to spawn.
+    input.key(KeyCode::Escape, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    sim.push_pause_click(2);
+    let s_return = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(s_return.pause_menu.is_none());
+    assert!((sim.mover().location[0] - spawn_loc[0]).abs() < 1e-3);
+    assert!(input.wants_grab());
+
+    // Re-open Pause Menu and click QuitToDesktop (index 3) -> requests clean exit (`finished == true`).
+    input.key(KeyCode::Escape, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    sim.push_pause_click(3);
+    let s_quit = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(s_quit.finished, "QuitToDesktop must set Snapshot::finished = true");
+}
+
+#[test]
+fn w2_give_up_interact_held_clears_on_focus_loss_modal_open_and_phase_exit() {
+    use winit::keyboard::KeyCode;
+
+    let bridge = ActionBridge::default();
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge.clone());
+
+    let mut hp = 100.0;
+    sim.host_down.force_down(&mut hp);
+
+    // 1. Hold [E] to advance Give Up partway, then lose focus / release look -> bridge & sim clear immediately
+    //    even on ticks with no HostCommand::Play!
+    input.key(KeyCode::KeyE, true, false, false);
+    for _ in 0..20 {
+        let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    }
+    let progress_before = sim.host_down().give_up_progress();
+    assert!(progress_before > 0.15, "holding [E] must advance Give Up");
+
+    input.set_look(false);
+    assert!(!bridge.is_interact_held(), "set_look(false) must clear bridged interact_held");
+    let _ = sim.step(&[], FRAME_60).unwrap();
+    assert!(
+        sim.host_down().give_up_progress() < progress_before,
+        "Give Up progress must decay on no-Play ticks after set_look(false)"
+    );
+
+    // 2. Re-hold [E] partway, then open Inventory while still holding [E] -> must NOT stay latched
+    //    and partial Give Up progress must decay smoothly instead of freezing!
+    input.key(KeyCode::KeyE, true, false, false);
+    for _ in 0..20 {
+        let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    }
+    let progress_before_inv = sim.host_down().give_up_progress();
+    assert!(progress_before_inv > 0.15);
+
+    input.key(KeyCode::Tab, true, false, false);
+    let s_inv = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(s_inv.inventory_ui.is_some());
+    for _ in 0..10 {
+        let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    }
+    assert!(
+        sim.host_down().give_up_progress() < progress_before_inv,
+        "opening modal menu while holding [E] must decay Give Up progress cleanly"
+    );
 }

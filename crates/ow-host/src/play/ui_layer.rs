@@ -12,7 +12,9 @@ use std::rc::Rc;
 
 use ow_assets::mission_log::MissionLogBundle;
 use ow_assets::skill_tree::SkillTreeBundle;
-use ow_assets::swf_movie::{HudSwfBundle, StatusMenuSwfBundle};
+use ow_assets::swf_movie::{
+    HudSwfBundle, PauseMenuSwfBundle, StatusMenuSwfBundle, VendingMachineSwfBundle,
+};
 use ow_assets::tactical_map::TacticalMapBundle;
 use ow_core::{DetMap, ParityMode};
 use ow_ui::movie::{
@@ -42,6 +44,9 @@ use crate::map_movie::{Bl2MapDriver, MAP_PREWARM_FRAMES, MapHitTarget, MapMovieM
 use crate::missions_movie::{
     Bl2MissionsDriver, MISSION_DESC_SCROLL_STEP, MISSIONS_PREWARM_FRAMES, MissionsHitTarget,
 };
+use crate::pause_movie::{
+    Bl2PauseMovieDriver, PAUSE_STAGE_HEIGHT, PAUSE_STAGE_WIDTH, PauseMenuState,
+};
 use crate::sim::{HudSnapshot, LoadoutHudView, MovieStatus, Snapshot, UiSnapshot};
 use crate::skills_movie::{
     Bl2SkillsDriver, SKILLS_PREWARM_FRAMES, SkillsHitTarget, SkillsMovieMetadata,
@@ -50,6 +55,11 @@ use crate::ui::{
     DEFAULT_VIEWPORT_SIZE, Menu3dTilt, RuffleMoviePlayer, UiCompositor, UiScaleMode,
     rewrite_swf_stage_rect,
 };
+use crate::vendor_movie::{
+    Bl2VendorMovieDriver, VENDOR_STAGE_HEIGHT, VENDOR_STAGE_WIDTH, VendorClickAction,
+    VendorMovieTab,
+};
+use crate::vendors::VendorOverlayView;
 
 /// Target cadence for advancing and rasterizing Borderlands 2's Scaleform `UI_HUD.HUD` movie
 /// (`1 / 60 s` = 60 Hz; `UI_HUD.HUD` is authored at 30 fps, so 60 Hz is 2x its native rate).
@@ -91,8 +101,9 @@ fn down_phase_label(phase: DownPhase) -> &'static str {
 }
 
 /// Builds a [`Bl2HudState`] from optional [`HudSnapshot`], [`LoadoutHudView`], and the interactive
-/// Sanctuary slice / host down-state fields carried on [`Snapshot`] (lane SL3, AI-assisted
+/// Sanctuary slice / host down-state fields carried on [`Snapshot`] (lanes SL3 & Wave 2, AI-assisted
 /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+#[allow(clippy::too_many_arguments)]
 pub fn build_bl2_hud_state_from_snapshot(
     hud: Option<&HudSnapshot>,
     loadout: Option<&LoadoutHudView>,
@@ -101,6 +112,7 @@ pub fn build_bl2_hud_state_from_snapshot(
     ffyl_remaining_ratio: Option<f32>,
     second_wind_active: bool,
     status_toast: Option<&str>,
+    injured_tip: Option<&str>,
 ) -> Bl2HudState {
     let mut state = Bl2HudState::from_play_snapshots(hud, loadout);
     if let Some(tracker) = mission_tracker {
@@ -121,6 +133,9 @@ pub fn build_bl2_hud_state_from_snapshot(
         // its author-time placeholder text on frame `"fight"` (UNVERIFIED host stand-in).
         state.injured_title = Some("FIGHT FOR YOUR LIFE!".to_string());
     }
+    if let Some(tip) = injured_tip.map(str::trim).filter(|s| !s.is_empty()) {
+        state.injured_tip = Some(tip.to_string());
+    }
     state.second_wind_active = second_wind_active;
     if (second_wind_active || state.second_wind_count > 0) && state.second_wind_text.is_none() {
         state.second_wind_text = Some("SECOND WIND!".to_string());
@@ -133,7 +148,7 @@ pub fn build_bl2_hud_state_from_snapshot(
 }
 
 /// Convenience wrapper folding a full [`Snapshot`] into [`Bl2HudState`] for `Bl2HudDriver`
-/// (lane SL3; **UNVERIFIED** host stand-in).
+/// (lanes SL3 & Wave 2; **UNVERIFIED** host stand-in).
 pub fn bl2_hud_state_from_sim_snapshot(snapshot: &Snapshot) -> Bl2HudState {
     build_bl2_hud_state_from_snapshot(
         snapshot.hud.as_ref(),
@@ -143,6 +158,7 @@ pub fn bl2_hud_state_from_sim_snapshot(snapshot: &Snapshot) -> Bl2HudState {
         snapshot.ffyl_remaining_ratio,
         snapshot.second_wind_active,
         snapshot.status_toast.as_deref(),
+        snapshot.injured_tip.as_deref(),
     )
 }
 
@@ -449,6 +465,22 @@ struct PendingBl2Challenges {
     virtual_assets: BTreeMap<String, Vec<u8>>,
 }
 
+/// Queued native BL2 `UI_VendingMachine/VendingMachineInterface.swf` movie + virtual assets kept
+/// strictly dormant until the player opens a vending machine (zero startup/gameplay cost; Wave 2,
+/// AI-assisted (Antigravity / Gemini 4 Neon)).
+struct PendingBl2Vendor {
+    descriptor: MovieDescriptor,
+    virtual_assets: BTreeMap<String, Vec<u8>>,
+}
+
+/// Queued native BL2 `UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf` Pause Menu movie + virtual
+/// assets kept strictly dormant until the player opens the Pause Menu (zero startup/gameplay cost;
+/// Wave 2, AI-assisted (Antigravity / Gemini 4 Neon)).
+struct PendingBl2Pause {
+    descriptor: MovieDescriptor,
+    virtual_assets: BTreeMap<String, Vec<u8>>,
+}
+
 /// Structured outcome returned by [`WindowedUiLayer::handle_status_tab_click_outcome`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusTabClickOutcome {
@@ -494,6 +526,7 @@ struct DiscreteHudKey {
     skill_active: bool,
     skill_on_cooldown: bool,
     down_phase: DownPhase,
+    bleedout_bar_frame: u32,
     injured_title: Option<String>,
     injured_tip: Option<String>,
     second_wind_count: u32,
@@ -521,6 +554,16 @@ impl DiscreteHudKey {
             }
             _ => None,
         };
+        let bleedout_bar_frame =
+            if matches!(state.down_phase, DownPhase::Downed | DownPhase::BleedingOut) {
+                let ratio = state
+                    .ffyl_remaining_ratio
+                    .filter(|r| r.is_finite())
+                    .unwrap_or(state.bleedout_remaining);
+                bar_frame_down(ratio)
+            } else {
+                0
+            };
         Self {
             health_rounded: round_pool_key(state.health),
             health_bar_frame: bar_frame_down(hp_fill),
@@ -543,6 +586,7 @@ impl DiscreteHudKey {
             skill_on_cooldown: state.skill_cooldown_remaining.is_finite()
                 && state.skill_cooldown_remaining > 0.0,
             down_phase: state.down_phase,
+            bleedout_bar_frame,
             injured_title: state.injured_title.clone(),
             injured_tip: state.injured_tip.clone(),
             second_wind_count: state.second_wind_count,
@@ -898,6 +942,18 @@ pub struct WindowedUiLayer {
     challenges_boot_failed: bool,
     cached_challenges_layer: Option<CachedLayerEntry>,
     challenges_hover_gen: u64,
+    pending_bl2_vendor: Option<PendingBl2Vendor>,
+    bl2_vendor: Option<Bl2VendorMovieDriver>,
+    vendor_movie: Option<MovieHandle>,
+    vendor_boot_failed: bool,
+    cached_vendor_layer: Option<CachedLayerEntry>,
+    vendor_last_size: (u32, u32),
+    pending_bl2_pause: Option<PendingBl2Pause>,
+    bl2_pause: Option<Bl2PauseMovieDriver>,
+    pause_movie: Option<MovieHandle>,
+    pause_boot_failed: bool,
+    cached_pause_layer: Option<CachedLayerEntry>,
+    pause_last_size: (u32, u32),
     last_inventory_open: bool,
     inventory_hover_gen: u64,
     status_tabs: StatusMenuTabState,
@@ -959,6 +1015,18 @@ impl WindowedUiLayer {
             challenges_boot_failed: false,
             cached_challenges_layer: None,
             challenges_hover_gen: 0,
+            pending_bl2_vendor: None,
+            bl2_vendor: None,
+            vendor_movie: None,
+            vendor_boot_failed: false,
+            cached_vendor_layer: None,
+            vendor_last_size: DEFAULT_VIEWPORT_SIZE,
+            pending_bl2_pause: None,
+            bl2_pause: None,
+            pause_movie: None,
+            pause_boot_failed: false,
+            cached_pause_layer: None,
+            pause_last_size: DEFAULT_VIEWPORT_SIZE,
             last_inventory_open: false,
             inventory_hover_gen: 0,
             status_tabs: StatusMenuTabState::default(),
@@ -1148,6 +1216,58 @@ impl WindowedUiLayer {
         self.challenges_boot_failed = false;
     }
 
+    /// Queues a native BL2 `UI_VendingMachine/VendingMachineInterface.swf` movie descriptor and
+    /// virtual asset table for strictly lazy first-open load (zero startup/gameplay cost; Wave 2,
+    /// AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn queue_bl2_vendor_movie(
+        &mut self,
+        descriptor: MovieDescriptor,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+    ) {
+        self.pending_bl2_vendor = Some(PendingBl2Vendor {
+            descriptor,
+            virtual_assets,
+        });
+        self.vendor_boot_failed = false;
+        self.cached_vendor_layer = None;
+    }
+
+    /// Builder convenience queueing a [`VendingMachineSwfBundle`] onto this layer.
+    pub fn with_bl2_vendor(mut self, bundle: VendingMachineSwfBundle) -> Self {
+        let descriptor = MovieDescriptor::new(
+            "UI_VendingMachine/VendingMachineInterface.swf",
+            bundle.vending_swf,
+        );
+        self.queue_bl2_vendor_movie(descriptor, bundle.virtual_assets);
+        self
+    }
+
+    /// Queues a native BL2 `UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf` Pause Menu movie
+    /// descriptor and virtual asset table for strictly lazy first-open load (zero startup/gameplay
+    /// cost; Wave 2, AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn queue_bl2_pause_movie(
+        &mut self,
+        descriptor: MovieDescriptor,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+    ) {
+        self.pending_bl2_pause = Some(PendingBl2Pause {
+            descriptor,
+            virtual_assets,
+        });
+        self.pause_boot_failed = false;
+        self.cached_pause_layer = None;
+    }
+
+    /// Builder convenience queueing a [`PauseMenuSwfBundle`] onto this layer.
+    pub fn with_bl2_pause(mut self, bundle: PauseMenuSwfBundle) -> Self {
+        let descriptor = MovieDescriptor::new(
+            "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
+            bundle.pause_swf,
+        );
+        self.queue_bl2_pause_movie(descriptor, bundle.virtual_assets);
+        self
+    }
+
     /// Creates a windowed UI layer around a caller-constructed [`RuffleMoviePlayer`] (e.g. from tests or
     /// `SLICE-GATE-HOST` with a shared `wgpu::Instance` / `wgpu::Adapter`).
     pub fn with_player(player: RuffleMoviePlayer) -> Self {
@@ -1175,6 +1295,8 @@ impl WindowedUiLayer {
         self.cached_map_layer = None;
         self.cached_missions_layer = None;
         self.cached_challenges_layer = None;
+        self.cached_vendor_layer = None;
+        self.cached_pause_layer = None;
         self.player.as_mut()
     }
 
@@ -1204,6 +1326,59 @@ impl WindowedUiLayer {
 
     pub fn bl2_challenges_driver(&self) -> Option<&Bl2ChallengesDriver> {
         self.bl2_challenges.as_ref()
+    }
+
+    pub fn bl2_vendor_driver(&self) -> Option<&Bl2VendorMovieDriver> {
+        self.bl2_vendor.as_ref()
+    }
+
+    pub fn bl2_pause_driver(&self) -> Option<&Bl2PauseMovieDriver> {
+        self.bl2_pause.as_ref()
+    }
+
+    pub fn has_bl2_vendor(&self) -> bool {
+        self.pending_bl2_vendor.is_some() || self.bl2_vendor.is_some()
+    }
+
+    pub fn has_bl2_pause(&self) -> bool {
+        self.pending_bl2_pause.is_some() || self.bl2_pause.is_some()
+    }
+
+    /// Updates player Eridium displayed in `vendingMachine.eridium` when the native Vendor movie is active.
+    pub fn set_vendor_eridium(&mut self, eridium: u32) {
+        if let Some(driver) = self.bl2_vendor.as_mut() {
+            driver.set_player_eridium(eridium);
+        }
+    }
+
+    /// Optionally overrides the displayed tab in `Bl2VendorMovieDriver` (e.g. `BuyBack`).
+    pub fn set_vendor_tab_override(&mut self, tab: Option<VendorMovieTab>) {
+        if let Some(driver) = self.bl2_vendor.as_mut() {
+            driver.set_active_tab_override(tab);
+        }
+    }
+
+    /// Hit-tests normalized viewport coordinates `(norm_x, norm_y)` in `[0.0, 1.0]` against the
+    /// booted native Scaleform Vending Machine hitboxes (`UNVERIFIED` host layout).
+    pub fn handle_vendor_click(&self, norm_x: f32, norm_y: f32) -> Option<VendorClickAction> {
+        self.bl2_vendor
+            .as_ref()
+            .filter(|d| d.is_booted())
+            .and_then(|d| d.hit_test_click(norm_x, norm_y))
+    }
+
+    /// Hit-tests normalized viewport coordinates `(norm_x, norm_y)` in `[0.0, 1.0]` against the
+    /// booted native Scaleform Pause Menu entry list (`UNVERIFIED` host layout).
+    pub fn handle_pause_click(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        state: &PauseMenuState,
+    ) -> Option<usize> {
+        self.bl2_pause
+            .as_ref()
+            .filter(|d| d.is_booted())
+            .and_then(|d| d.hit_test_click(norm_x, norm_y, state))
     }
 
     /// Projected `1280x720` visual layout (3D tilt, equipped/backpack cell rects, scroll clip rect,
@@ -1860,6 +2035,24 @@ impl WindowedUiLayer {
             })
     }
 
+    /// True when the native BL2 Vending Machine Scaleform movie is lazily loaded on `wgpu` and
+    /// [`Bl2VendorMovieDriver`] has booted cleanly.
+    pub fn is_bl2_vendor_ready(&self) -> bool {
+        self.bl2_vendor.as_ref().is_some_and(Bl2VendorMovieDriver::is_booted)
+            && self.player.as_ref().is_some_and(|p| {
+                p.is_wgpu() && self.vendor_movie.is_some_and(|h| p.is_loaded(h))
+            })
+    }
+
+    /// True when the native BL2 Pause Menu Scaleform movie is lazily loaded on `wgpu` and
+    /// [`Bl2PauseMovieDriver`] has booted cleanly.
+    pub fn is_bl2_pause_ready(&self) -> bool {
+        self.bl2_pause.as_ref().is_some_and(Bl2PauseMovieDriver::is_booted)
+            && self.player.as_ref().is_some_and(|p| {
+                p.is_wgpu() && self.pause_movie.is_some_and(|h| p.is_loaded(h))
+            })
+    }
+
     /// True when `StatusMenu.swf` is loaded in `player`, booted (`driver.is_booted()`), and settled
     /// (`!driver.needs_settle_frames()`) so opening Inventory skips loading and boot ticks.
     pub fn is_inventory_prewarmed(&self) -> bool {
@@ -2094,16 +2287,22 @@ impl WindowedUiLayer {
             || Some(handle) == self.challenges_movie
     }
 
-    /// True when any gameplay HUD / non-inventory UI movie is loaded or queued (ignoring dormant
-    /// or loaded `StatusMenu` tab movies so fallback HUD status bars are never suppressed when
-    /// `UI_HUD` is absent).
+    fn is_modal_menu_handle(&self, handle: MovieHandle) -> bool {
+        self.is_status_menu_handle(handle)
+            || Some(handle) == self.vendor_movie
+            || Some(handle) == self.pause_movie
+    }
+
+    /// True when any gameplay HUD / non-modal UI movie is loaded or queued (ignoring dormant
+    /// or loaded `StatusMenu`, Vendor, and Pause movies so fallback HUD status bars are never
+    /// suppressed when `UI_HUD` is absent).
     pub fn has_active_hud_movies(&self) -> bool {
-        let loaded_non_inventory = self.player.as_ref().is_some_and(|p| {
+        let loaded_non_modal = self.player.as_ref().is_some_and(|p| {
             p.active_handles()
                 .into_iter()
-                .any(|h| !self.is_status_menu_handle(h))
+                .any(|h| !self.is_modal_menu_handle(h))
         });
-        loaded_non_inventory
+        loaded_non_modal
             || !self.pending_movies.is_empty()
             || self.pending_bl2_hud.is_some()
             || self.bl2_hud.is_some()
@@ -2121,6 +2320,10 @@ impl WindowedUiLayer {
             || self.missions_movie.is_some()
             || self.pending_bl2_challenges.is_some()
             || self.challenges_movie.is_some()
+            || self.pending_bl2_vendor.is_some()
+            || self.vendor_movie.is_some()
+            || self.pending_bl2_pause.is_some()
+            || self.pause_movie.is_some()
     }
 
     pub fn watch_variable(&mut self, handle: MovieHandle, path: impl Into<String>) {
@@ -2147,6 +2350,8 @@ impl WindowedUiLayer {
         self.cached_map_layer = None;
         self.cached_missions_layer = None;
         self.cached_challenges_layer = None;
+        self.cached_vendor_layer = None;
+        self.cached_pause_layer = None;
         self.prewarm_inventory_key = None;
         self.compositor = Some(UiCompositor::new(device, format));
         self.queue = Some(queue.clone());
@@ -2815,12 +3020,17 @@ impl WindowedUiLayer {
         let map_movie = self.map_movie;
         let missions_movie = self.missions_movie;
         let challenges_movie = self.challenges_movie;
+        let vendor_movie = self.vendor_movie;
+        let pause_movie = self.pause_movie;
         let is_any_status_movie = |h: MovieHandle| {
             Some(h) == inventory_movie
                 || Some(h) == skills_movie
                 || Some(h) == map_movie
                 || Some(h) == missions_movie
                 || Some(h) == challenges_movie
+        };
+        let is_any_modal_movie = |h: MovieHandle| {
+            is_any_status_movie(h) || Some(h) == vendor_movie || Some(h) == pause_movie
         };
 
         // Select ONLY the handles active for the current screen mode:
@@ -2856,7 +3066,7 @@ impl WindowedUiLayer {
             player
                 .active_handles()
                 .into_iter()
-                .filter(|&h| !is_any_status_movie(h))
+                .filter(|&h| !is_any_modal_movie(h))
                 .collect()
         };
 
@@ -3147,6 +3357,332 @@ impl WindowedUiLayer {
         }
 
         Ok(Some(snapshot))
+    }
+
+    /// Lazily loads, boots, diff-syncs, and renders the native BL2 Scaleform Vending Machine movie
+    /// (`UI_VendingMachine/VendingMachineInterface.swf`) into a cached offscreen texture.
+    ///
+    /// Idle frames with unchanged [`VendorOverlayView`] perform **0 Ruffle renders** and reuse the
+    /// cached GPU bind group. Returns `Ok(true)` when a rendered layer is ready to composite, or
+    /// `Ok(false)` when no vendor bundle is queued or boot failed (Wave 2, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn render_vendor(
+        &mut self,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        size: (u32, u32),
+        view: &VendorOverlayView,
+    ) -> Result<bool, String> {
+        if self.vendor_boot_failed || size.0 == 0 || size.1 == 0 {
+            return Ok(false);
+        }
+        if self.vendor_movie.is_none() && self.bl2_vendor.is_none() {
+            let (Some(player), Some(mut pending)) =
+                (self.player.as_mut(), self.pending_bl2_vendor.take())
+            else {
+                return Ok(false);
+            };
+            if let Ok(rewritten) = rewrite_swf_stage_rect(
+                &pending.descriptor.bytes,
+                VENDOR_STAGE_WIDTH as u32,
+                VENDOR_STAGE_HEIGHT as u32,
+            ) {
+                pending.descriptor.bytes = rewritten;
+            }
+            match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets) {
+                Ok(handle) => {
+                    let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
+                    let _ = player.resize(handle, size.0, size.1);
+                    self.vendor_movie = Some(handle);
+                    self.bl2_vendor = Some(Bl2VendorMovieDriver::new(handle));
+                    self.vendor_last_size = size;
+                }
+                Err(e) => {
+                    self.vendor_boot_failed = true;
+                    self.last_error = Some(format!(
+                        "loading native BL2 VendingMachine {}: {e}",
+                        pending.descriptor.path
+                    ));
+                    return Ok(false);
+                }
+            }
+        }
+        let (Some(compositor), Some(player), Some(driver)) = (
+            self.compositor.as_ref(),
+            self.player.as_mut(),
+            self.bl2_vendor.as_mut(),
+        ) else {
+            return Ok(false);
+        };
+        if !player.is_wgpu() {
+            return Ok(false);
+        }
+        let handle = driver.movie();
+        if !player.is_loaded(handle) {
+            return Ok(false);
+        }
+        if self.vendor_last_size != size {
+            self.cached_vendor_layer = None;
+            if let Err(e) = player.resize(handle, size.0, size.1) {
+                self.last_error = Some(e.to_string());
+                return Ok(false);
+            }
+            self.vendor_last_size = size;
+        }
+        if !driver.is_booted() {
+            if let Err(e) = driver.boot(player) {
+                self.vendor_boot_failed = true;
+                self.last_error = Some(format!("booting native BL2 VendingMachine: {e}"));
+                let _ = player.close(handle, true);
+                self.vendor_movie = None;
+                self.bl2_vendor = None;
+                self.cached_vendor_layer = None;
+                return Ok(false);
+            }
+            self.cached_vendor_layer = None;
+        }
+
+        let synced = match driver.sync_view(player, view) {
+            Ok(changed) => changed,
+            Err(e) => {
+                self.last_error = Some(format!("syncing native BL2 VendingMachine: {e}"));
+                return Ok(self.cached_vendor_layer.is_some());
+            }
+        };
+        let needs_render =
+            synced || driver.needs_settle_frames() || self.cached_vendor_layer.is_none();
+        if needs_render {
+            if let Err(e) = player.advance(handle, 1.0 / 30.0) {
+                self.last_error = Some(e.to_string());
+            }
+            let _ = driver.sync_view(player, view);
+            match player.render_to_texture_with_generation(handle) {
+                Ok((texture, texture_gen)) => {
+                    self.ruffle_renders_total = self.ruffle_renders_total.saturating_add(1);
+                    let layer_tilt = Some(driver.menu_tilt());
+                    let entry = match self.cached_vendor_layer.take() {
+                        Some(mut existing)
+                            if existing.handle == handle && existing.texture_gen == texture_gen =>
+                        {
+                            existing.tilt = layer_tilt;
+                            existing.right_fade = false;
+                            existing
+                        }
+                        _ => {
+                            let tv = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                            let flat_bind_group = compositor.create_bind_group(device, &tv);
+                            let tilted_bind_group = compositor.create_tilted_bind_group(device, &tv);
+                            CachedLayerEntry {
+                                handle,
+                                texture_gen,
+                                flat_bind_group,
+                                tilted_bind_group,
+                                tilt: layer_tilt,
+                                right_fade: false,
+                            }
+                        }
+                    };
+                    self.cached_vendor_layer = Some(entry);
+                }
+                Err(e) => {
+                    self.last_error = Some(e.to_string());
+                }
+            }
+        }
+        Ok(self.cached_vendor_layer.is_some())
+    }
+
+    /// Renders (or reuses cached) native Scaleform Vending Machine layer and composites it over
+    /// `target` with [`Menu3dTilt`] perspective (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED**).
+    pub fn encode_vendor(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        view: &VendorOverlayView,
+    ) -> Result<bool, String> {
+        if !self.render_vendor(device, queue, size, view)? {
+            return Ok(false);
+        }
+        let (Some(compositor), Some(entry)) =
+            (self.compositor.as_mut(), self.cached_vendor_layer.as_ref())
+        else {
+            return Ok(false);
+        };
+        let (effective_tilt, use_tilted) = entry.resolve_tilt(None);
+        if use_tilted {
+            let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
+            let _ = compositor.update_tilt_uniform(queue, tilt, false);
+        }
+        let layer_ref = entry.bind_group_for(use_tilted);
+        compositor.encode_cached_layers(encoder, target, &[layer_ref]);
+        Ok(true)
+    }
+
+    /// Lazily loads, boots, diff-syncs, and renders the native BL2 Scaleform Pause Menu movie
+    /// (`UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf`) into a cached offscreen texture.
+    ///
+    /// Idle frames with unchanged [`PauseMenuState`] perform **0 Ruffle renders** and reuse the
+    /// cached GPU bind group. Returns `Ok(true)` when a rendered layer is ready to composite, or
+    /// `Ok(false)` when no pause bundle is queued or boot failed (Wave 2, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn render_pause(
+        &mut self,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        size: (u32, u32),
+        state: &PauseMenuState,
+    ) -> Result<bool, String> {
+        if self.pause_boot_failed || !state.open || size.0 == 0 || size.1 == 0 {
+            return Ok(false);
+        }
+        if self.pause_movie.is_none() && self.bl2_pause.is_none() {
+            let (Some(player), Some(mut pending)) =
+                (self.player.as_mut(), self.pending_bl2_pause.take())
+            else {
+                return Ok(false);
+            };
+            if let Ok(rewritten) = rewrite_swf_stage_rect(
+                &pending.descriptor.bytes,
+                PAUSE_STAGE_WIDTH as u32,
+                PAUSE_STAGE_HEIGHT as u32,
+            ) {
+                pending.descriptor.bytes = rewritten;
+            }
+            match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets) {
+                Ok(handle) => {
+                    let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
+                    let _ = player.resize(handle, size.0, size.1);
+                    self.pause_movie = Some(handle);
+                    self.bl2_pause = Some(Bl2PauseMovieDriver::new(handle));
+                    self.pause_last_size = size;
+                }
+                Err(e) => {
+                    self.pause_boot_failed = true;
+                    self.last_error = Some(format!(
+                        "loading native BL2 PauseMenu {}: {e}",
+                        pending.descriptor.path
+                    ));
+                    return Ok(false);
+                }
+            }
+        }
+        let (Some(compositor), Some(player), Some(driver)) = (
+            self.compositor.as_ref(),
+            self.player.as_mut(),
+            self.bl2_pause.as_mut(),
+        ) else {
+            return Ok(false);
+        };
+        if !player.is_wgpu() {
+            return Ok(false);
+        }
+        let handle = driver.movie();
+        if !player.is_loaded(handle) {
+            return Ok(false);
+        }
+        if self.pause_last_size != size {
+            self.cached_pause_layer = None;
+            if let Err(e) = player.resize(handle, size.0, size.1) {
+                self.last_error = Some(e.to_string());
+                return Ok(false);
+            }
+            self.pause_last_size = size;
+        }
+        if !driver.is_booted() {
+            if let Err(e) = driver.boot(player) {
+                self.pause_boot_failed = true;
+                self.last_error = Some(format!("booting native BL2 PauseMenu: {e}"));
+                let _ = player.close(handle, true);
+                self.pause_movie = None;
+                self.bl2_pause = None;
+                self.cached_pause_layer = None;
+                return Ok(false);
+            }
+            self.cached_pause_layer = None;
+        }
+
+        let synced = match driver.sync_state(player, state) {
+            Ok(changed) => changed,
+            Err(e) => {
+                self.last_error = Some(format!("syncing native BL2 PauseMenu: {e}"));
+                return Ok(self.cached_pause_layer.is_some());
+            }
+        };
+        let needs_render =
+            synced || driver.needs_settle_frames() || self.cached_pause_layer.is_none();
+        if needs_render {
+            if let Err(e) = player.advance(handle, 1.0 / 24.0) {
+                self.last_error = Some(e.to_string());
+            }
+            let _ = driver.sync_state(player, state);
+            match player.render_to_texture_with_generation(handle) {
+                Ok((texture, texture_gen)) => {
+                    self.ruffle_renders_total = self.ruffle_renders_total.saturating_add(1);
+                    let layer_tilt = Some(driver.menu_tilt());
+                    let entry = match self.cached_pause_layer.take() {
+                        Some(mut existing)
+                            if existing.handle == handle && existing.texture_gen == texture_gen =>
+                        {
+                            existing.tilt = layer_tilt;
+                            existing.right_fade = false;
+                            existing
+                        }
+                        _ => {
+                            let tv = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                            let flat_bind_group = compositor.create_bind_group(device, &tv);
+                            let tilted_bind_group = compositor.create_tilted_bind_group(device, &tv);
+                            CachedLayerEntry {
+                                handle,
+                                texture_gen,
+                                flat_bind_group,
+                                tilted_bind_group,
+                                tilt: layer_tilt,
+                                right_fade: false,
+                            }
+                        }
+                    };
+                    self.cached_pause_layer = Some(entry);
+                }
+                Err(e) => {
+                    self.last_error = Some(e.to_string());
+                }
+            }
+        }
+        Ok(self.cached_pause_layer.is_some())
+    }
+
+    /// Renders (or reuses cached) native Scaleform Pause Menu layer and composites it over
+    /// `target` with [`Menu3dTilt`] perspective (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED**).
+    pub fn encode_pause(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        state: &PauseMenuState,
+    ) -> Result<bool, String> {
+        if !self.render_pause(device, queue, size, state)? {
+            return Ok(false);
+        }
+        let (Some(compositor), Some(entry)) =
+            (self.compositor.as_mut(), self.cached_pause_layer.as_ref())
+        else {
+            return Ok(false);
+        };
+        let (effective_tilt, use_tilted) = entry.resolve_tilt(None);
+        if use_tilted {
+            let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
+            let _ = compositor.update_tilt_uniform(queue, tilt, false);
+        }
+        let layer_ref = entry.bind_group_for(use_tilted);
+        compositor.encode_cached_layers(encoder, target, &[layer_ref]);
+        Ok(true)
     }
 }
 
@@ -4201,5 +4737,91 @@ mod tests {
         assert!(!layer.is_bl2_challenges_ready());
         assert!(!layer.has_bl2_challenges());
         assert_eq!(layer.player().unwrap().movie_count(), 0);
+    }
+
+    #[test]
+    fn wave2_bleedout_bar_frame_cadence_injured_tip_and_dormant_vendor_pause_slots() {
+        let mut cadence = HudCadence::default();
+        let mut state = build_bl2_hud_state_from_snapshot(
+            None,
+            None,
+            None,
+            DownPhase::Downed,
+            Some(0.80),
+            false,
+            None,
+            None,
+        );
+        assert_eq!(state.injured_tip, None);
+        let k80 = DiscreteHudKey::from_state(&state, None);
+        assert_eq!(k80.bleedout_bar_frame, bar_frame_down(0.80));
+        assert!(matches!(
+            cadence.decide(0.0, CadenceMode::Periodic60Hz, false, false, Some(DiscreteUiKey::Hud(Some(k80.clone())))),
+            HudFrameAction::Render { .. }
+        ));
+        assert_eq!(
+            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, Some(DiscreteUiKey::Hud(Some(k80)))),
+            HudFrameAction::ReuseCache
+        );
+
+        // Advancing bleedout ratio by >= 1 bar frame triggers immediate re-render (never frozen!).
+        state.ffyl_remaining_ratio = Some(0.75);
+        state.bleedout_remaining = 0.75;
+        let k75 = DiscreteHudKey::from_state(&state, None);
+        assert_ne!(k75.bleedout_bar_frame, bar_frame_down(0.80));
+        assert!(matches!(
+            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, Some(DiscreteUiKey::Hud(Some(k75)))),
+            HudFrameAction::Render { .. }
+        ));
+
+        // Optional injured_tip (e.g. Give Up progress) overrides when supplied, None otherwise.
+        let tip_state = build_bl2_hud_state_from_snapshot(
+            None,
+            None,
+            None,
+            DownPhase::Downed,
+            Some(0.50),
+            false,
+            None,
+            Some("HOLD [E] TO GIVE UP [#####-----] 50%"),
+        );
+        assert_eq!(
+            tip_state.injured_tip.as_deref(),
+            Some("HOLD [E] TO GIVE UP [#####-----] 50%")
+        );
+
+        // Alive state reports bleedout_bar_frame == 0.
+        let alive = build_bl2_hud_state_from_snapshot(
+            None,
+            None,
+            None,
+            DownPhase::Alive,
+            None,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(DiscreteHudKey::from_state(&alive, None).bleedout_bar_frame, 0);
+
+        // Dormant Vendor & Pause slots pay zero load cost until first open.
+        let mut layer = WindowedUiLayer::with_player(RuffleMoviePlayer::new_headless());
+        let empty_swf = vec![b'F', b'W', b'S', 9, 12, 0, 0, 0, 0, 0, 30, 0];
+        layer.queue_bl2_vendor_movie(
+            MovieDescriptor::new("UI_VendingMachine/VendingMachineInterface.swf", empty_swf.clone()),
+            BTreeMap::new(),
+        );
+        layer.queue_bl2_pause_movie(
+            MovieDescriptor::new("UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf", empty_swf),
+            BTreeMap::new(),
+        );
+        assert!(layer.has_bl2_vendor());
+        assert!(layer.has_bl2_pause());
+        assert!(!layer.is_bl2_vendor_ready());
+        assert!(!layer.is_bl2_pause_ready());
+        assert!(!layer.has_active_hud_movies());
+        assert!(layer.has_active_movies());
+        assert_eq!(layer.player().unwrap().movie_count(), 0);
+        assert_eq!(layer.handle_vendor_click(0.5, 0.5), None);
+        assert_eq!(layer.handle_pause_click(0.5, 0.5, &PauseMenuState::default()), None);
     }
 }
