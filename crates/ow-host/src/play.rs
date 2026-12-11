@@ -61,11 +61,11 @@ use crate::audio::cues::{AudioBridgeStats, PlayAudioBridge};
 use crate::bsp_draw::BspRenderer;
 use crate::camera::{Controls, FlyCamera, PITCH_LIMIT};
 use crate::doors::{DoorAudioCue, DoorTransformUpdate, DoorsState};
-use crate::down::{DownConfig, DownConstraints, DownPhase};
+use crate::down::{DownConfig, DownConstraints, DownPhase, HostPlayDownRuntime};
 use crate::draw::DrawPlan;
 use crate::frame::{self, Mat4, Placement, rotator_axes};
 use crate::gear_visuals::GearVisualSpec;
-use crate::hud_movie::Bl2HudState;
+use crate::hud_movie::MissionTrackerState;
 use crate::inventory::{
     DEFAULT_STARTING_ERIDIUM, DroppedInventoryItem, GearSlotKind, InventoryActionOutcome,
     InventoryAddResult, InventoryDragTarget, InventoryNavDir, InventoryOverlayView, InventoryState,
@@ -96,7 +96,9 @@ use crate::movement::geom::{V3, ZERO, floor_index, length, normalize};
 use crate::movement::mover::{MoveInput, MovementParams, Mover, Physics};
 use crate::movement::walk::{PathDigest, ScriptCursor, Segment};
 use crate::play::script::{PlayScript, SegmentActions};
-use crate::play::ui_layer::{HeadlessUiHost, WindowedUiLayer};
+use crate::play::ui_layer::{
+    HeadlessUiHost, WindowedUiLayer, build_bl2_hud_state_from_snapshot,
+};
 use crate::play::world_sync::{
     GameplayStep, GameplayStepRequest, HostProjectileDamage, PAWN_HIT_BRUSH_SENTINEL,
 };
@@ -108,6 +110,10 @@ use crate::projectiles::{
 use crate::render::{
     DrawReport, Drawer, GpuTextureSource, Lighting, SceneRenderer, TextureSource,
     resolve_bsp_material_input,
+};
+use crate::sanctuary_slice::{
+    DEFAULT_RANGE_CENTER, RANGE_SKIRMISHER_ID, RANGE_TARGET_DUMMY_ID, RangeKillEvent,
+    SanctuaryFireMissionStage, SanctuaryFireMissionState, SanctuaryRangeCombatState,
 };
 use crate::sim::{
     GameplayStop, HostCommand, HudSnapshot, InventoryMouseCommand, LoadoutHudView, PlayActions,
@@ -1072,6 +1078,28 @@ impl HostTargetRegistry {
             entry.alive = false;
         }
         Some((entry.name.clone(), entry.hp, entry.max_hp, killed))
+    }
+
+    /// Mirrors exact HP/max-HP/alive state from `SanctuaryRangeCombatState::pawn_health_table` into
+    /// snapshot-backed entries so range targets match their configured HP even without a VM (lane SL3; UNVERIFIED).
+    fn sync_range_health(&mut self, health_table: &[(String, f32, f32)]) {
+        for (path, hp, max_hp) in health_table {
+            if let Some(entry) = self.targets.iter_mut().find(|t| t.from_snapshot && t.name == *path) {
+                let next_max = if max_hp.is_finite() && *max_hp > 0.0 {
+                    f64::from(*max_hp)
+                } else {
+                    entry.max_hp
+                };
+                let next_hp = if hp.is_finite() {
+                    f64::from(*hp).clamp(0.0, next_max)
+                } else {
+                    0.0
+                };
+                entry.max_hp = next_max;
+                entry.hp = next_hp;
+                entry.alive = next_hp > 0.0;
+            }
+        }
     }
 }
 
@@ -2039,6 +2067,18 @@ pub struct PlayWorld {
     last_projectile_samples: Vec<ProjectileRenderSample>,
     /// Most recent frame's projectile explosion VFX events (accessible headlessly and published to [`PlayDrawer`]).
     last_projectile_explosions: Vec<ExplosionVfxEvent>,
+    /// Interactive Sanctuary Fire Mission controller (lane SL3, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    sanctuary_mission: Option<SanctuaryFireMissionState>,
+    /// Last `SanctuaryFireMissionState::revision()` emitted on `Snapshot::mission_log_view` (0-render idle caching).
+    sanctuary_mission_synced_rev: u64,
+    /// Interactive Sanctuary firing-range target dummy & hostile skirmisher combat state (lane SL3; **UNVERIFIED**).
+    sanctuary_range: SanctuaryRangeCombatState,
+    /// Standalone VM-optional interactive FFYL / Second Wind / New-U Respawn runtime (lane SL3; **UNVERIFIED**).
+    host_down: HostPlayDownRuntime,
+    /// True while `host_down` damage / FFYL / Second Wind owns `host_health` over an unchanged VM health pool.
+    host_down_health_override: bool,
+    /// Transient top-center status toast `(text, remaining_seconds)` (lane SL3; **UNVERIFIED** host stand-in).
+    status_toast: Option<(String, f32)>,
 }
 
 impl PlayWorld {
@@ -2152,7 +2192,47 @@ impl PlayWorld {
             projectile_damage_log: Vec::new(),
             last_projectile_samples: Vec::new(),
             last_projectile_explosions: Vec::new(),
+            sanctuary_mission: None,
+            sanctuary_mission_synced_rev: 0,
+            sanctuary_range: SanctuaryRangeCombatState::empty(),
+            host_down: HostPlayDownRuntime::default(),
+            host_down_health_override: false,
+            status_toast: None,
         }
+    }
+
+    /// Attaches the interactive Sanctuary Fire Mission controller (lane SL3; **UNVERIFIED** host stand-in).
+    pub fn with_sanctuary_mission(mut self, mission: SanctuaryFireMissionState) -> Self {
+        self.sanctuary_mission = Some(mission);
+        self.sanctuary_mission_synced_rev = 0;
+        self
+    }
+
+    /// Attaches the interactive Sanctuary firing-range combatant state (lane SL3; **UNVERIFIED** host stand-in).
+    pub fn with_sanctuary_range(mut self, range: SanctuaryRangeCombatState) -> Self {
+        self.sanctuary_range = range;
+        self
+    }
+
+    /// Attaches the standalone interactive FFYL / Second Wind / New-U respawn runtime (lane SL3; **UNVERIFIED**).
+    pub fn with_host_down_runtime(mut self, runtime: HostPlayDownRuntime) -> Self {
+        self.host_down = runtime;
+        self
+    }
+
+    /// Read-only view of the interactive Sanctuary Fire Mission controller, if attached.
+    pub fn sanctuary_mission(&self) -> Option<&SanctuaryFireMissionState> {
+        self.sanctuary_mission.as_ref()
+    }
+
+    /// Read-only view of the interactive Sanctuary firing-range combat state.
+    pub fn sanctuary_range(&self) -> &SanctuaryRangeCombatState {
+        &self.sanctuary_range
+    }
+
+    /// Read-only view of the standalone interactive FFYL / Second Wind / New-U runtime.
+    pub fn host_down(&self) -> &HostPlayDownRuntime {
+        &self.host_down
     }
 
     /// Configures the horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
@@ -2549,7 +2629,9 @@ impl PlayWorld {
         if !(dt.is_finite() && dt > 0.0) {
             return;
         }
-        if self.host_max_shield > 0.0 && self.host_shield < self.host_max_shield {
+        let standing_alive = self.host_down.phase() == DownPhase::Alive
+            && !(self.down_constraints_active && self.down_constraints.phase != DownPhase::Alive);
+        if standing_alive && self.host_max_shield > 0.0 && self.host_shield < self.host_max_shield {
             if self.host_shield_delay_timer > 0.0 {
                 self.host_shield_delay_timer = (self.host_shield_delay_timer - dt).max(0.0);
             } else {
@@ -2559,7 +2641,8 @@ impl PlayWorld {
         let shield_skill_active = self.live_skill_mods.shield_capacity_bonus.abs() > 1e-6
             || self.live_skill_mods.shield_recharge_delay_bonus.abs() > 1e-6
             || self.live_skill_mods.shield_recharge_rate_bonus.abs() > 1e-6
-            || self.host_shield < self.host_max_shield;
+            || self.host_shield < self.host_max_shield
+            || !standing_alive;
         if shield_skill_active
             && let Some(hud) = self.last_hud.as_mut()
         {
@@ -2567,16 +2650,299 @@ impl PlayWorld {
             hud.max_shield = Some(self.host_max_shield);
         }
 
-        let regen_pct = self.live_skill_mods.passive_health_regen_pct
-            + if self.phaselock_play.is_active() {
-                self.live_skill_mods.phaselock_health_regen_pct
-            } else {
-                0.0
-            };
-        if regen_pct.is_finite() && regen_pct > 0.0 && self.host_health < self.host_max_health {
-            self.heal_host_player(self.host_max_health * regen_pct * dt);
+        if standing_alive {
+            let regen_pct = self.live_skill_mods.passive_health_regen_pct
+                + if self.phaselock_play.is_active() {
+                    self.live_skill_mods.phaselock_health_regen_pct
+                } else {
+                    0.0
+                };
+            if regen_pct.is_finite() && regen_pct > 0.0 && self.host_health < self.host_max_health {
+                self.heal_host_player(self.host_max_health * regen_pct * dt);
+            }
         }
         self.sync_fleet_move_speed();
+    }
+
+    // ------------------------------------------------------------------------------------ Sanctuary slice & host down helpers
+
+    const STATUS_TOAST_DURATION_SEC: f32 = 3.5;
+
+    fn set_status_toast(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if !text.trim().is_empty() {
+            self.status_toast = Some((text, Self::STATUS_TOAST_DURATION_SEC));
+        }
+    }
+
+    fn is_sanctuary_range_target(&self, path: &str) -> bool {
+        self.sanctuary_range.combatants().iter().any(|c| c.id == path)
+    }
+
+    fn default_range_spawn_locations(&self) -> ([f64; 3], [f64; 3]) {
+        let center = self
+            .sanctuary_mission
+            .as_ref()
+            .map_or(DEFAULT_RANGE_CENTER, SanctuaryFireMissionState::range_center);
+        let dummy_loc = center;
+        let skirmisher_loc = [center[0] + 140.0, center[1] + 120.0, center[2]];
+        (dummy_loc, skirmisher_loc)
+    }
+
+    fn spawn_default_range_targets(&mut self) {
+        let (dummy_loc, skirmisher_loc) = self.default_range_spawn_locations();
+        self.sanctuary_range.spawn_target_dummy(dummy_loc);
+        self.sanctuary_range.spawn_hostile_skirmisher(skirmisher_loc);
+    }
+
+    fn ensure_default_range_targets(&mut self) {
+        let (dummy_loc, skirmisher_loc) = self.default_range_spawn_locations();
+        let has_alive_dummy = self
+            .sanctuary_range
+            .combatants()
+            .iter()
+            .any(|c| c.id == RANGE_TARGET_DUMMY_ID && c.alive);
+        if !has_alive_dummy {
+            self.sanctuary_range.spawn_target_dummy(dummy_loc);
+        }
+        let has_alive_skirmisher = self
+            .sanctuary_range
+            .combatants()
+            .iter()
+            .any(|c| c.id == RANGE_SKIRMISHER_ID && c.alive);
+        if !has_alive_skirmisher {
+            self.sanctuary_range.spawn_hostile_skirmisher(skirmisher_loc);
+        }
+    }
+
+    /// Merges live `SanctuaryRangeCombatState` pawn snapshots into `self.last_pawn_snapshots`
+    /// without overwriting or duplicating VM pawns (lane SL3; **UNVERIFIED** host stand-in).
+    fn sync_sanctuary_range_snapshots(&mut self) {
+        if self.sanctuary_range.combatants().is_empty() {
+            return;
+        }
+        let range_snaps = self.sanctuary_range.to_pawn_snapshots();
+        let snaps = self.last_pawn_snapshots.get_or_insert_with(Vec::new);
+        snaps.retain(|existing| !range_snaps.iter().any(|rs| rs.actor.path == existing.actor.path));
+        snaps.extend(range_snaps);
+    }
+
+    /// Spawns a rolled weapon ground pickup at `location` (uu) so Maya can `[E]` pick it up and equip it
+    /// (lane SL3; **UNVERIFIED** host stand-in).
+    fn spawn_range_weapon_drop(&mut self, location: [f64; 3]) {
+        if !location.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        let pos = [location[0] as f32, location[1] as f32, location[2] as f32];
+        if !pos.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        let drop_slot = if let Some(loadout) = self.loadout.as_ref()
+            && !loadout.slots.is_empty()
+        {
+            let pick = (self.loot.pickups().len() + 1) % loadout.slots.len();
+            loadout.slots[pick].clone()
+        } else {
+            let mut ws = WeaponStats::new(34.0, 0.22, Some(1.0), Some(4000.0));
+            ws.clip_size = Some(14);
+            ws.initial_clip = Some(14);
+            ws.initial_total_ammo = Some(210);
+            ws.reload_time = Some(1.5);
+            LoadoutSlot::new(
+                "Range Drop Sidearm",
+                "Dahl",
+                WeaponFamily::Pistol,
+                "Uncommon",
+                crate::loadout::DEFAULT_LOADOUT_LEVEL,
+                ws,
+                crate::loadout::GestaltParts::default(),
+            )
+        };
+        let _ = self
+            .loot
+            .spawn_pickup(pos, LootPickupKind::Weapon { slot: Box::new(drop_slot) }, None);
+    }
+
+    fn apply_host_second_wind(&mut self, health_fraction: f32, shield_fraction: f32) {
+        let max_hp = self.host_max_health.max(1.0);
+        let max_sh = self.host_max_shield.max(0.0);
+        self.host_health = (max_hp * health_fraction).clamp(1.0, max_hp);
+        self.host_shield = (max_sh * shield_fraction).clamp(0.0, max_sh);
+        self.host_shield_delay_timer = 0.0;
+        self.host_down_health_override = true;
+        if let Some(hud) = self.last_hud.as_mut() {
+            hud.health = Some(self.host_health);
+            hud.max_health = Some(max_hp);
+            hud.shield = Some(self.host_shield);
+            hud.max_shield = Some(max_sh);
+            hud.down_phase = DownPhase::Alive;
+            hud.bleedout_remaining = 0.0;
+        }
+        self.set_status_toast("SECOND WIND!");
+    }
+
+    fn handle_range_kill_event(&mut self, ev: RangeKillEvent) {
+        self.mark_snapshot_dead_if_needed(&ev.path);
+        self.maybe_trigger_sweet_release_heal(&ev.path);
+        if let Some(mission) = self.sanctuary_mission.as_mut()
+            && mission.on_range_target_killed(ev.was_fire)
+        {
+            self.set_status_toast("Objective Complete - Return to Marcus");
+        }
+        let sw = self.host_down.notify_enemy_killed();
+        if let Some((hf, sf)) = sw.second_wind {
+            self.apply_host_second_wind(hf, sf);
+        }
+        if ev.spawn_loot_drop {
+            self.spawn_range_weapon_drop(ev.location);
+        }
+    }
+
+    fn forward_sanctuary_range_damage(&mut self, path: &str, damage: f64, was_fire: bool) {
+        if let Some(ev) = self.sanctuary_range.apply_damage_by_path(path, damage, was_fire) {
+            self.handle_range_kill_event(ev);
+        }
+    }
+
+    fn apply_sanctuary_mission_completion(
+        &mut self,
+        reward_xp: u32,
+        reward_credits: u32,
+        reward_drop_pos: Option<[f64; 3]>,
+        status_toast: String,
+    ) {
+        self.player_money = self.player_money.saturating_add(reward_credits);
+        if reward_xp > 0
+            && let Some(mission) = self.sanctuary_mission.as_mut()
+        {
+            let cur = mission.to_mission_log_view();
+            let add_pct = ((reward_xp / 10).max(15)).min(100);
+            let total_pct = u32::from(cur.xp_percent).saturating_add(add_pct);
+            let next_level = cur.player_level.max(1).saturating_add(total_pct / 100);
+            let next_pct = (total_pct % 100) as u8;
+            mission.set_player_progression(next_level, next_pct);
+        }
+        if let Some(drop_pos) = reward_drop_pos {
+            self.spawn_range_weapon_drop(drop_pos);
+        }
+        self.set_status_toast(status_toast);
+    }
+
+    fn apply_sanctuary_slice_script_directives(&mut self, actions: &SegmentActions) {
+        if actions.spawn_range_targets {
+            self.spawn_default_range_targets();
+            self.sync_sanctuary_range_snapshots();
+            self.set_status_toast("Firing Range Targets Spawned");
+        }
+        if actions.mission_accept
+            && let Some(mission) = self.sanctuary_mission.as_mut()
+            && mission.stage() == SanctuaryFireMissionStage::NotStarted
+        {
+            mission.force_stage(SanctuaryFireMissionStage::GoToRange);
+            let title = mission.mission_title().to_string();
+            self.ensure_default_range_targets();
+            self.sync_sanctuary_range_snapshots();
+            self.set_status_toast(format!("Mission Accepted: {title}"));
+        }
+        if actions.mission_go_range
+            && let Some(mission) = self.sanctuary_mission.as_mut()
+            && matches!(
+                mission.stage(),
+                SanctuaryFireMissionStage::NotStarted | SanctuaryFireMissionStage::GoToRange
+            )
+        {
+            mission.force_stage(SanctuaryFireMissionStage::KillTargetWithFire);
+            self.ensure_default_range_targets();
+            self.sync_sanctuary_range_snapshots();
+            self.set_status_toast("Firing Range Reached - Defeat Target");
+        }
+        if actions.mission_kill_target {
+            let dummy_alive = self
+                .sanctuary_range
+                .combatants()
+                .iter()
+                .any(|c| c.id == RANGE_TARGET_DUMMY_ID && c.alive);
+            if !dummy_alive {
+                let (dummy_loc, _) = self.default_range_spawn_locations();
+                self.sanctuary_range.spawn_target_dummy(dummy_loc);
+            }
+            if let Some(ev) = self
+                .sanctuary_range
+                .apply_damage_by_path(RANGE_TARGET_DUMMY_ID, 1_000_000.0, true)
+            {
+                {
+                    let mut stats = self.stats.borrow_mut();
+                    stats.combat_hits = stats.combat_hits.saturating_add(1);
+                    stats.combat_kills = stats.combat_kills.saturating_add(1);
+                }
+                self.handle_range_kill_event(ev);
+                self.sync_sanctuary_range_snapshots();
+            }
+        }
+        if actions.mission_turn_in
+            && let Some(mission) = self.sanctuary_mission.as_mut()
+            && mission.stage() == SanctuaryFireMissionStage::ReadyToTurnIn
+        {
+            let reward_xp = mission.reward_xp();
+            let reward_credits = mission.reward_credits();
+            let title = mission.mission_title().to_string();
+            let drop_pos = Some(mission.giver_location());
+            mission.force_stage(SanctuaryFireMissionStage::Complete);
+            let toast = if reward_credits > 0 {
+                format!("Mission Complete: {title} (+{reward_xp} XP, +${reward_credits})")
+            } else {
+                format!("Mission Complete: {title} (+{reward_xp} XP)")
+            };
+            self.apply_sanctuary_mission_completion(reward_xp, reward_credits, drop_pos, toast);
+        }
+        if actions.force_down {
+            let ev = self.host_down.force_down(&mut self.host_health);
+            if ev.entered_ffyl {
+                self.host_down_health_override = true;
+                if let Some(hud) = self.last_hud.as_mut() {
+                    hud.health = Some(0.0);
+                    hud.down_phase = DownPhase::Downed;
+                }
+                self.set_status_toast("FIGHT FOR YOUR LIFE!");
+            }
+        }
+        if actions.second_wind && self.host_down.phase() == DownPhase::Downed {
+            let victim_id = self
+                .sanctuary_range
+                .combatants()
+                .iter()
+                .find(|c| c.alive && c.id == RANGE_SKIRMISHER_ID)
+                .or_else(|| self.sanctuary_range.combatants().iter().find(|c| c.alive))
+                .map(|c| c.id.clone());
+            if let Some(id) = victim_id {
+                if let Some(ev) = self.sanctuary_range.apply_damage_by_path(&id, 1_000_000.0, false) {
+                    {
+                        let mut stats = self.stats.borrow_mut();
+                        stats.combat_hits = stats.combat_hits.saturating_add(1);
+                        stats.combat_kills = stats.combat_kills.saturating_add(1);
+                    }
+                    self.handle_range_kill_event(ev);
+                    self.sync_sanctuary_range_snapshots();
+                }
+            } else {
+                let sw = self.host_down.notify_enemy_killed();
+                if let Some((hf, sf)) = sw.second_wind {
+                    self.apply_host_second_wind(hf, sf);
+                }
+            }
+        }
+    }
+
+    fn sync_host_down_constraints(&mut self) {
+        if self.gameplay.is_none() || self.host_down.phase() != DownPhase::Alive {
+            let phase = self.host_down.phase();
+            let was_non_alive = self.down_constraints_active && self.down_constraints.phase != DownPhase::Alive;
+            if phase != DownPhase::Alive || was_non_alive {
+                self.down_constraints = self.host_down.constraints();
+                self.down_constraints_active = phase != DownPhase::Alive;
+                self.mover.params = self.down_constraints.apply_to_movement_params(self.standing_params);
+            }
+        }
     }
 
     /// Triggers bounded Helios (`Fire`) and Ruin (`Slag` / `Shock` / `Corrosive`) elemental lock bursts when
@@ -3474,7 +3840,11 @@ impl PlayWorld {
             }
             spec
         });
-        let vm_backed = self.gameplay.is_some() && self.target_registry.is_from_snapshot(target);
+        let is_range_target = self
+            .target_registry
+            .alive_target_info(target)
+            .is_some_and(|(name, _, _)| self.is_sanctuary_range_target(&name));
+        let vm_backed = !is_range_target && self.gameplay.is_some() && self.target_registry.is_from_snapshot(target);
         if vm_backed {
             if !(final_dmg.is_finite() && final_dmg > 0.0) {
                 return;
@@ -3527,6 +3897,9 @@ impl PlayWorld {
                     stats.combat_kills = stats.combat_kills.saturating_add(1);
                 }
             }
+            if is_range_target {
+                self.forward_sanctuary_range_damage(&name, final_dmg, hit.element == DamageElement::Fire);
+            }
             if killed {
                 self.status_tracker.clear_target(target);
                 self.mark_snapshot_dead_if_needed(&name);
@@ -3571,7 +3944,11 @@ impl PlayWorld {
             }
             spec
         });
-        let vm_backed = self.gameplay.is_some() && self.target_registry.is_from_snapshot(hit.target);
+        let is_range_target = self
+            .target_registry
+            .alive_target_info(hit.target)
+            .is_some_and(|(name, _, _)| self.is_sanctuary_range_target(&name));
+        let vm_backed = !is_range_target && self.gameplay.is_some() && self.target_registry.is_from_snapshot(hit.target);
         if vm_backed {
             if !(final_dmg.is_finite() && final_dmg > 0.0) {
                 return;
@@ -3629,6 +4006,9 @@ impl PlayWorld {
                     stats.combat_kills = stats.combat_kills.saturating_add(1);
                 }
             }
+            if is_range_target {
+                self.forward_sanctuary_range_damage(&name, final_dmg, hit.element == DamageElement::Fire);
+            }
             if killed {
                 self.status_tracker.clear_target(hit.target);
                 self.mark_snapshot_dead_if_needed(&name);
@@ -3671,7 +4051,11 @@ impl PlayWorld {
         let slag_mult = self.status_tracker.slag_damage_multiplier(tick.target, tick.element);
         let surf_mult = element_surface_multiplier(tick.element, surface);
         let final_dmg = tick.damage * slag_mult * surf_mult;
-        let vm_backed = self.gameplay.is_some() && self.target_registry.is_from_snapshot(tick.target);
+        let is_range_target = self
+            .target_registry
+            .alive_target_info(tick.target)
+            .is_some_and(|(name, _, _)| self.is_sanctuary_range_target(&name));
+        let vm_backed = !is_range_target && self.gameplay.is_some() && self.target_registry.is_from_snapshot(tick.target);
         if vm_backed {
             if !(final_dmg.is_finite() && final_dmg > 0.0) {
                 return;
@@ -3718,6 +4102,9 @@ impl PlayWorld {
                 if killed {
                     stats.combat_kills = stats.combat_kills.saturating_add(1);
                 }
+            }
+            if is_range_target {
+                self.forward_sanctuary_range_damage(&name, final_dmg, tick.element == DamageElement::Fire);
             }
             if killed {
                 self.status_tracker.clear_target(tick.target);
@@ -4048,6 +4435,13 @@ impl Simulation for PlayWorld {
             let script_skill_tree = actions.skill_tree;
             let script_skill_cursor = actions.skill_cursor;
             let inv_mouse_cmds = std::mem::take(&mut self.pending_inv_mouse);
+
+            if let Some((_, rem)) = self.status_toast.as_mut() {
+                *rem -= DEFAULT_STEP_SECONDS;
+                if !rem.is_finite() || *rem <= 0.0 {
+                    self.status_toast = None;
+                }
+            }
 
             self.inventory.step(DEFAULT_STEP_SECONDS);
 
@@ -4521,6 +4915,10 @@ impl Simulation for PlayWorld {
                 }
             }
 
+            // Deterministic `--play-script` directives for Sanctuary Fire Mission, range targets, and HostPlayDownRuntime.
+            self.apply_sanctuary_slice_script_directives(&actions);
+            self.sync_host_down_constraints();
+
             if self.down_constraints_active {
                 self.mover.params = self.down_constraints.apply_to_movement_params(self.standing_params);
                 input = self
@@ -4603,7 +5001,9 @@ impl Simulation for PlayWorld {
                 self.ads_held = false;
             }
 
-            let handle_gun_locally = self.gameplay.is_none() || gun_uses_projectile_pipeline(&self.gun);
+            let handle_gun_locally = self.gameplay.is_none()
+                || gun_uses_projectile_pipeline(&self.gun)
+                || (!self.sanctuary_range.combatants().is_empty() && self.gun.stats().is_ok());
             let mut gameplay_interact_used = false;
             if let Some(mut gameplay) = self.gameplay.take() {
                 let req = GameplayStepRequest {
@@ -4700,16 +5100,31 @@ impl Simulation for PlayWorld {
                     && vm_max.is_finite()
                     && vm_max > 0.0
                 {
-                    let effective_hp = (vm_hp + self.host_heal_bonus).min(vm_max).max(0.0);
-                    self.host_health = effective_hp;
                     self.host_max_health = vm_max;
-                    hud.health = Some(effective_hp);
+                    if self.host_down.phase() != DownPhase::Alive {
+                        self.host_health = 0.0;
+                        hud.health = Some(0.0);
+                        hud.down_phase = self.host_down.phase();
+                    } else if self.host_down_health_override {
+                        self.host_health = self.host_health.clamp(0.0, vm_max);
+                        hud.health = Some(self.host_health);
+                        if self.host_health >= vm_max {
+                            self.host_down_health_override = false;
+                        }
+                    } else {
+                        let effective_hp = (vm_hp + self.host_heal_bonus).min(vm_max).max(0.0);
+                        self.host_health = effective_hp;
+                        hud.health = Some(effective_hp);
+                    }
                 }
                 self.last_pawn_snapshots = Some(reply.pawn_snapshots);
+                self.sync_sanctuary_range_snapshots();
                 if let Some(snaps) = self.last_pawn_snapshots.as_deref() {
+                    let mut merged_health = reply.pawn_health;
+                    merged_health.extend(self.sanctuary_range.pawn_health_table());
                     self.target_registry.sync_from_vm_snapshots(
                         snaps,
-                        &reply.pawn_health,
+                        &merged_health,
                         &mut self.status_tracker,
                     );
                 }
@@ -4815,11 +5230,19 @@ impl Simulation for PlayWorld {
                         w.record(step, frame);
                     }
                 }
+                self.sync_sanctuary_range_snapshots();
                 if let Some(snaps) = self.last_pawn_snapshots.as_deref_mut() {
                     self.target_registry.sync_from_pawn_snapshots(snaps);
                 }
+                if !self.sanctuary_range.combatants().is_empty() {
+                    self.target_registry
+                        .sync_range_health(&self.sanctuary_range.pawn_health_table());
+                }
                 let pawn_targets = self.target_registry.collect_pawn_targets();
-                if self.loadout.is_some() || gun_uses_projectile_pipeline(&self.gun) {
+                if self.loadout.is_some()
+                    || gun_uses_projectile_pipeline(&self.gun)
+                    || (!self.sanctuary_range.combatants().is_empty() && self.gun.stats().is_ok())
+                {
                     self.step_local_gun_and_spawn_projectiles(
                         step,
                         dt,
@@ -4892,6 +5315,77 @@ impl Simulation for PlayWorld {
             if self.phaselock_play.is_active() != self.last_phaselock_active_for_skills {
                 self.sync_active_weapon_skill_modifiers();
             }
+
+            // Step hostile Sanctuary range combatants and route attacks into HostPlayDownRuntime (lane SL3; UNVERIFIED).
+            if !self.sanctuary_range.combatants().is_empty() {
+                let attacks = self.sanctuary_range.step(
+                    DEFAULT_STEP_SECONDS,
+                    self.mover.location,
+                    self.host_down.phase() == DownPhase::Alive,
+                );
+                for atk in attacks {
+                    let hp_before = self.host_health;
+                    let ev = self.host_down.apply_incoming_damage(
+                        atk.damage,
+                        &mut self.host_shield,
+                        &mut self.host_health,
+                        self.host_max_health,
+                    );
+                    self.host_shield_delay_timer = self.host_shield_recharge_delay;
+                    if self.host_health < hp_before {
+                        self.host_down_health_override = true;
+                    }
+                    if let Some(hud) = self.last_hud.as_mut() {
+                        hud.health = Some(self.host_health);
+                        hud.max_health = Some(self.host_max_health);
+                        hud.shield = Some(self.host_shield);
+                        hud.max_shield = Some(self.host_max_shield);
+                    }
+                    if ev.entered_ffyl {
+                        self.host_down_health_override = true;
+                        if let Some(hud) = self.last_hud.as_mut() {
+                            hud.down_phase = DownPhase::Downed;
+                        }
+                        self.set_status_toast("FIGHT FOR YOUR LIFE!");
+                    }
+                }
+            }
+
+            // Step standalone interactive FFYL / Second Wind / New-U Respawn timers (lane SL3; UNVERIFIED).
+            let down_ev = self.host_down.step(DEFAULT_STEP_SECONDS);
+            if down_ev.bled_out {
+                self.set_status_toast("NEW-U RECONSTRUCTION...");
+            }
+            if let Some(handoff) = down_ev.respawn_handoff {
+                handoff
+                    .apply_to_mover(&mut self.mover, self.standing_params)
+                    .map_err(|e| SimError { message: e.to_string() })?;
+                self.mover.lift_out_of_solid(&self.world);
+                self.prev_eye = self.mover.eye();
+                {
+                    let mut stats = self.stats.borrow_mut();
+                    stats.respawns = stats.respawns.saturating_add(1);
+                    stats.end = self.mover.location;
+                }
+                let (hf, sf) = down_ev.respawn_restore_fractions.unwrap_or((1.0, 1.0));
+                let max_hp = self.host_max_health.max(1.0);
+                let max_sh = self.host_max_shield.max(0.0);
+                self.host_health = (max_hp * hf).clamp(1.0, max_hp);
+                self.host_shield = (max_sh * sf).clamp(0.0, max_sh);
+                self.host_shield_delay_timer = 0.0;
+                self.host_down_health_override = false;
+                if let Some(hud) = self.last_hud.as_mut() {
+                    hud.health = Some(self.host_health);
+                    hud.max_health = Some(max_hp);
+                    hud.shield = Some(self.host_shield);
+                    hud.max_shield = Some(max_sh);
+                    hud.down_phase = DownPhase::Alive;
+                    hud.bleedout_remaining = 0.0;
+                }
+                self.set_status_toast("New-U Reconstruction Complete");
+            }
+            self.sync_host_down_constraints();
+
             self.step_host_shield_and_skill_regen(DEFAULT_STEP_SECONDS);
             if self.loadout.is_some() {
                 let vx = self.mover.velocity[0];
@@ -4914,8 +5408,20 @@ impl Simulation for PlayWorld {
             }
 
             let modal_open = vendor_was_open || inventory_was_open;
-            let mut interact_consumed = modal_open || gameplay_interact_used;
-            if self.fly.is_none() && !modal_open {
+            let host_down_blocking_interact = self.host_down.phase() != DownPhase::Alive;
+            let mut interact_consumed = modal_open || gameplay_interact_used || host_down_blocking_interact;
+            if self.fly.is_none() && !modal_open && !host_down_blocking_interact {
+                // Firing range trigger zone: GoToRange -> KillTargetWithFire + spawn range targets (lane SL3).
+                let entered_range = self
+                    .sanctuary_mission
+                    .as_mut()
+                    .is_some_and(|m| m.on_player_position(self.mover.location));
+                if entered_range {
+                    self.ensure_default_range_targets();
+                    self.sync_sanctuary_range_snapshots();
+                    self.set_status_toast("Firing Range Reached - Defeat Target");
+                }
+
                 let hud_has_target = self
                     .last_hud
                     .as_ref()
@@ -4930,6 +5436,10 @@ impl Simulation for PlayWorld {
                     } else {
                         None
                     };
+                    let mission_aim = self
+                        .sanctuary_mission
+                        .as_ref()
+                        .and_then(|m| m.aim_prompt(eye, rot));
                     let vendor_aim = if !self.vendors.is_empty() {
                         self.vendors.update_aim(&self.world, eye, rot).map(|(idx, _)| idx)
                     } else {
@@ -4964,7 +5474,34 @@ impl Simulation for PlayWorld {
                                 interact_consumed = true;
                             }
                         }
-                        // Priority #4: vending machine.
+                        // Priority #4: Sanctuary Fire Mission giver (Marcus).
+                        else if mission_aim.is_some()
+                            && let Some(interaction) = self
+                                .sanctuary_mission
+                                .as_mut()
+                                .and_then(|m| m.try_interact(eye, rot))
+                        {
+                            {
+                                let mut stats = self.stats.borrow_mut();
+                                stats.interact_uses = stats.interact_uses.saturating_add(1);
+                            }
+                            if interaction.accepted {
+                                self.ensure_default_range_targets();
+                                self.sync_sanctuary_range_snapshots();
+                                self.set_status_toast(interaction.status_toast);
+                            } else if interaction.completed {
+                                self.apply_sanctuary_mission_completion(
+                                    interaction.reward_xp,
+                                    interaction.reward_credits,
+                                    interaction.reward_drop_pos,
+                                    interaction.status_toast,
+                                );
+                            } else {
+                                self.set_status_toast(interaction.status_toast);
+                            }
+                            interact_consumed = true;
+                        }
+                        // Priority #5: vending machine.
                         else if vendor_aim.is_some()
                             && let Some(cue) = self.vendors.open_aimed()
                         {
@@ -4975,7 +5512,7 @@ impl Simulation for PlayWorld {
                             }
                             interact_consumed = true;
                         }
-                        // Priority #5: closed loot container.
+                        // Priority #6: closed loot container.
                         else if matches!(loot_aim, Some(LootAimTarget::Container(_)))
                             && let Some(opened) = self.loot.open_aimed_container()
                         {
@@ -4995,9 +5532,10 @@ impl Simulation for PlayWorld {
                         }
                     }
 
-                    // Priority #6: Sanctuary doors.
+                    // Priority #7: Sanctuary doors.
                     if !self.doors.is_empty() {
                         let blocked_by_higher = matches!(loot_aim, Some(LootAimTarget::Pickup(_)))
+                            || mission_aim.is_some()
                             || vendor_aim.is_some()
                             || matches!(loot_aim, Some(LootAimTarget::Container(_)));
                         if !blocked_by_higher {
@@ -5133,7 +5671,12 @@ impl Simulation for PlayWorld {
         self.last_status_menu_actions = frame_status_menu_actions;
         self.last_projectile_samples = frame_projectile_visuals.samples;
         self.last_projectile_explosions = frame_projectile_visuals.explosions;
-        let interact_prompt = if vendor_ui.is_some() || inventory_ui.is_some() || self.fly.is_some() {
+        self.sync_sanctuary_range_snapshots();
+        let interact_prompt = if vendor_ui.is_some()
+            || inventory_ui.is_some()
+            || self.fly.is_some()
+            || self.host_down.phase() != DownPhase::Alive
+        {
             None
         } else {
             let hud_prompt = self
@@ -5151,6 +5694,12 @@ impl Simulation for PlayWorld {
                 };
                 if let Some((LootAimTarget::Pickup(_), prompt)) = &loot_aim {
                     Some(prompt.clone())
+                } else if let Some(prompt) = self
+                    .sanctuary_mission
+                    .as_ref()
+                    .and_then(|m| m.aim_prompt(eye, view.rotation))
+                {
+                    Some(format!("[E] {prompt}"))
                 } else if let Some((_, prompt)) = if !self.vendors.is_empty() {
                     self.vendors.update_aim(&self.world, eye, view.rotation)
                 } else {
@@ -5166,6 +5715,34 @@ impl Simulation for PlayWorld {
                 }
             }
         };
+        let mission_log_view = if let Some(mission) = self.sanctuary_mission.as_ref() {
+            let rev = mission.revision();
+            if rev != self.sanctuary_mission_synced_rev {
+                self.sanctuary_mission_synced_rev = rev;
+                Some(mission.to_mission_log_view())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mission_tracker = self
+            .sanctuary_mission
+            .as_ref()
+            .and_then(SanctuaryFireMissionState::to_hud_tracker);
+        let (down_phase, ffyl_remaining_ratio) = if self.host_down.phase() != DownPhase::Alive {
+            (self.host_down.phase(), self.host_down.ffyl_remaining_ratio())
+        } else if let Some(hud) = self.last_hud.as_ref()
+            && hud.down_phase != DownPhase::Alive
+        {
+            let ratio = (hud.down_phase == DownPhase::Downed && hud.bleedout_remaining.is_finite())
+                .then(|| (hud.bleedout_remaining / 12.0).clamp(0.0, 1.0));
+            (hud.down_phase, ratio)
+        } else {
+            (DownPhase::Alive, None)
+        };
+        let second_wind_active = self.host_down.second_wind_flash_sec() > 0.0;
+        let status_toast = self.status_toast.as_ref().map(|(text, _)| text.clone());
         let loadout_slots_sync = if self.loadout_revision != self.last_emitted_loadout_revision {
             self.last_emitted_loadout_revision = self.loadout_revision;
             self.loadout.as_ref().map(|lo| lo.slots.clone())
@@ -5215,6 +5792,12 @@ impl Simulation for PlayWorld {
             inventory_ui,
             loadout_revision: self.loadout_revision,
             loadout_slots_sync,
+            mission_log_view,
+            mission_tracker,
+            down_phase,
+            ffyl_remaining_ratio,
+            second_wind_active,
+            status_toast,
         })
     }
 }
@@ -5661,6 +6244,18 @@ pub fn sync_status_menu_views(
     hud: Option<&HudSnapshot>,
     inv_view: &InventoryOverlayView,
 ) {
+    sync_status_menu_views_with_mission(ui, seeded_skill_level, map_name, view, hud, inv_view, None);
+}
+
+fn sync_status_menu_views_with_mission(
+    ui: &mut WindowedUiLayer,
+    seeded_skill_level: &mut Option<u32>,
+    map_name: &str,
+    view: Option<ViewPose>,
+    hud: Option<&HudSnapshot>,
+    inv_view: &InventoryOverlayView,
+    sanctuary_mission_log: Option<&MissionLogTabView>,
+) {
     // 1. Seed MayaSkillTreeState available points once per player level change without clobbering
     //    spent points or pre-configured pools.
     let raw_level = hud
@@ -5706,51 +6301,55 @@ pub fn sync_status_menu_views(
         sync_map_live_pose(ui, map_name, view);
     }
 
-    // 3. MissionLogTabView (derived from live HudSnapshot mission title/objectives & player level).
-    let mission_text = hud
-        .and_then(|h| h.mission_status.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let (active_mission_title, objectives, tracked_missions) = match mission_text {
-        Some(text) => {
-            let (title, obj_label) = match text.split_once(':') {
-                Some((t, rest)) if !t.trim().is_empty() && !rest.trim().is_empty() => {
-                    (t.trim().to_string(), Some(rest.trim().to_string()))
-                }
-                _ => (text.to_string(), None),
-            };
-            let objectives = obj_label
-                .into_iter()
-                .map(|label| MissionObjectiveView {
-                    label,
+    // 3. MissionLogTabView (Sanctuary slice view takes priority when attached; otherwise derived from live HudSnapshot).
+    if let Some(mission_view) = sanctuary_mission_log {
+        let _ = ui.set_mission_log_view(mission_view.clone());
+    } else {
+        let mission_text = hud
+            .and_then(|h| h.mission_status.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (active_mission_title, objectives, tracked_missions) = match mission_text {
+            Some(text) => {
+                let (title, obj_label) = match text.split_once(':') {
+                    Some((t, rest)) if !t.trim().is_empty() && !rest.trim().is_empty() => {
+                        (t.trim().to_string(), Some(rest.trim().to_string()))
+                    }
+                    _ => (text.to_string(), None),
+                };
+                let objectives = obj_label
+                    .into_iter()
+                    .map(|label| MissionObjectiveView {
+                        label,
+                        completed: false,
+                        optional: false,
+                        progress: None,
+                    })
+                    .collect();
+                let tracked = vec![MissionEntryView {
+                    title: title.clone(),
+                    level: raw_level,
                     completed: false,
-                    optional: false,
-                    progress: None,
-                })
-                .collect();
-            let tracked = vec![MissionEntryView {
-                title: title.clone(),
-                level: raw_level,
-                completed: false,
-                tracked: true,
-            }];
-            (title, objectives, tracked)
+                    tracked: true,
+                }];
+                (title, objectives, tracked)
+            }
+            None => (String::new(), Vec::new(), Vec::new()),
+        };
+        // Preserve custom multi-mission views populated by tests or scripts when live HUD has no mission string.
+        let preserve_existing_missions =
+            mission_text.is_none() && !ui.status_tabs().mission_log().tracked_missions.is_empty();
+        if !preserve_existing_missions {
+            let _ = ui.status_tabs_mut().set_mission_log(MissionLogTabView {
+                active_mission_title,
+                active_mission_summary: String::new(),
+                active_mission_level: raw_level,
+                objectives,
+                tracked_missions,
+                player_level: raw_level,
+                xp_percent: 0,
+            });
         }
-        None => (String::new(), Vec::new(), Vec::new()),
-    };
-    // Preserve custom multi-mission views populated by tests or scripts when live HUD has no mission string.
-    let preserve_existing_missions =
-        mission_text.is_none() && !ui.status_tabs().mission_log().tracked_missions.is_empty();
-    if !preserve_existing_missions {
-        let _ = ui.status_tabs_mut().set_mission_log(MissionLogTabView {
-            active_mission_title,
-            active_mission_summary: String::new(),
-            active_mission_level: raw_level,
-            objectives,
-            tracked_missions,
-            player_level: raw_level,
-            xp_percent: 0,
-        });
     }
 
     // 4. BadassRankTabView: preserve user `[Q]` bonus-stats toggle and populated stats across frames
@@ -6561,6 +7160,18 @@ pub struct PlayDrawer {
     first_open_encode_start: Option<Instant>,
     /// Active interaction prompt banner drawn alongside `UI_HUD` (lane I1).
     interact_prompt: Option<String>,
+    /// Latest Mission Log view pushed by `SanctuaryFireMissionState` (lane SL3; 0-render idle cache).
+    sanctuary_mission_log_view: Option<MissionLogTabView>,
+    /// Active top-right HUD mission tracker state from `Snapshot::mission_tracker` (lane SL3).
+    mission_tracker: Option<MissionTrackerState>,
+    /// Live interactive play down/respawn phase from `Snapshot::down_phase` (lane SL3).
+    down_phase: DownPhase,
+    /// Remaining FFYL bleed-out fraction in `0.0..=1.0` from `Snapshot::ffyl_remaining_ratio` (lane SL3).
+    ffyl_remaining_ratio: Option<f32>,
+    /// True while Second Wind banner is active from `Snapshot::second_wind_active` (lane SL3).
+    second_wind_active: bool,
+    /// Optional top-center status toast text from `Snapshot::status_toast` (lane SL3).
+    status_toast: Option<String>,
     /// Horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
     /// [`PLAY_DEFAULT_FOV_DEG`]; first-person arms and 3D held weapon stay at [`DEFAULT_FOV_DEG`] = 70 deg; lane F2).
     fov_deg: f64,
@@ -6650,6 +7261,12 @@ impl PlayDrawer {
             recorded_first_open: false,
             first_open_encode_start: None,
             interact_prompt: None,
+            sanctuary_mission_log_view: None,
+            mission_tracker: None,
+            down_phase: DownPhase::Alive,
+            ffyl_remaining_ratio: None,
+            second_wind_active: false,
+            status_toast: None,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
             format: None,
         }
@@ -7346,7 +7963,17 @@ impl PlayDrawer {
         let bl2_state = ui
             .as_ref()
             .is_some_and(WindowedUiLayer::has_bl2_hud)
-            .then(|| Bl2HudState::from_play_snapshots(hud, loadout_hud));
+            .then(|| {
+                build_bl2_hud_state_from_snapshot(
+                    hud,
+                    loadout_hud,
+                    self.mission_tracker.as_ref(),
+                    self.down_phase,
+                    self.ffyl_remaining_ratio,
+                    self.second_wind_active,
+                    self.status_toast.as_deref(),
+                )
+            });
         let mut bl2_hud_ready = false;
         let mut bl2_inv_ready = false;
         let has_vfx = vfx_renderer.is_some()
@@ -7521,11 +8148,25 @@ impl PlayDrawer {
             );
             if let Some(vendor_view) = self.vendor_ui.as_ref() {
                 r.extend(crate::overlay::rects_vendor_overlay(size.0, size.1, vendor_view));
-            } else if let Some(prompt) = self.interact_prompt.as_deref() {
-                let shown_by_scaleform =
-                    bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
-                if !shown_by_scaleform {
-                    r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
+            } else {
+                if let Some(prompt) = self.interact_prompt.as_deref() {
+                    let shown_by_scaleform =
+                        bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
+                    if !shown_by_scaleform {
+                        r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
+                    }
+                }
+                if self.down_phase != DownPhase::Alive || self.second_wind_active {
+                    r.extend(crate::overlay::rects_down_state_overlay(
+                        size.0,
+                        size.1,
+                        self.down_phase,
+                        self.ffyl_remaining_ratio,
+                        self.second_wind_active,
+                    ));
+                }
+                if let Some(toast) = self.status_toast.as_deref() {
+                    r.extend(crate::overlay::rects_status_toast(size.0, size.1, toast));
                 }
             }
             r
@@ -8177,6 +8818,17 @@ impl Drawer for PlayDrawer {
         self.vendor_ui = snapshot.vendor_ui.clone();
         self.inventory_ui = snapshot.inventory_ui.clone();
         self.interact_prompt = snapshot.interact_prompt.clone();
+        self.mission_tracker = snapshot.mission_tracker.clone();
+        self.down_phase = snapshot.down_phase;
+        self.ffyl_remaining_ratio = snapshot.ffyl_remaining_ratio;
+        self.second_wind_active = snapshot.second_wind_active;
+        self.status_toast = snapshot.status_toast.clone();
+        if let Some(view) = snapshot.mission_log_view.clone() {
+            self.sanctuary_mission_log_view = Some(view.clone());
+            if let Some(ui) = self.ui.as_mut() {
+                let _ = ui.set_mission_log_view(view);
+            }
+        }
         self.hud = snapshot.hud.clone();
         self.finished = snapshot.finished;
         self.shot = snapshot.shot;
@@ -8189,13 +8841,14 @@ impl Drawer for PlayDrawer {
             .unwrap_or_default();
         if let Some(ui) = self.ui.as_mut() {
             if let Some(inv_view) = self.inventory_ui.as_deref() {
-                sync_status_menu_views(
+                sync_status_menu_views_with_mission(
                     ui,
                     &mut self.seeded_skill_level,
                     &self.map_name,
                     self.view,
                     self.hud.as_ref(),
                     inv_view,
+                    self.sanctuary_mission_log_view.as_ref(),
                 );
             }
             if !status_actions.is_empty() {
@@ -8392,7 +9045,17 @@ impl Drawer for PlayDrawer {
             }
             let bl2_state = ui
                 .has_bl2_hud()
-                .then(|| Bl2HudState::from_play_snapshots(self.hud.as_ref(), self.loadout_hud.as_ref()));
+                .then(|| {
+                    build_bl2_hud_state_from_snapshot(
+                        self.hud.as_ref(),
+                        self.loadout_hud.as_ref(),
+                        self.mission_tracker.as_ref(),
+                        self.down_phase,
+                        self.ffyl_remaining_ratio,
+                        self.second_wind_active,
+                        self.status_toast.as_deref(),
+                    )
+                });
             if let Some(ui_snap) = ui.encode_with_bl2_ui(
                 device,
                 encoder,
@@ -8484,11 +9147,25 @@ impl Drawer for PlayDrawer {
                 );
                 if let Some(vendor_view) = self.vendor_ui.as_ref() {
                     r.extend(crate::overlay::rects_vendor_overlay(size.0, size.1, vendor_view));
-                } else if let Some(prompt) = self.interact_prompt.as_deref() {
-                    let shown_by_scaleform =
-                        bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
-                    if !shown_by_scaleform {
-                        r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
+                } else {
+                    if let Some(prompt) = self.interact_prompt.as_deref() {
+                        let shown_by_scaleform =
+                            bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
+                        if !shown_by_scaleform {
+                            r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
+                        }
+                    }
+                    if self.down_phase != DownPhase::Alive || self.second_wind_active {
+                        r.extend(crate::overlay::rects_down_state_overlay(
+                            size.0,
+                            size.1,
+                            self.down_phase,
+                            self.ffyl_remaining_ratio,
+                            self.second_wind_active,
+                        ));
+                    }
+                    if let Some(toast) = self.status_toast.as_deref() {
+                        r.extend(crate::overlay::rects_status_toast(size.0, size.1, toast));
                     }
                 }
                 r

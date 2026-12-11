@@ -188,6 +188,12 @@ impl Simulation for SliceGateSimulation {
             inventory_ui: None,
             loadout_revision: 0,
             loadout_slots_sync: None,
+            mission_log_view: None,
+            mission_tracker: None,
+            down_phase: crate::down::DownPhase::Alive,
+            ffyl_remaining_ratio: None,
+            second_wind_active: false,
+            status_toast: None,
         })
     }
 }
