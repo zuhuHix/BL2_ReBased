@@ -1387,7 +1387,7 @@ impl Bl2SkillsDriver {
         // Re-assert the `DescriptionBkgd._yscale` floor immediately after `SetInfo` so there is
         // zero 1-frame shrink flash before the next settle tick (`UNVERIFIED` visual polish).
         if let Some(home_ys) = self.bkgd_home_yscale {
-            let bkgd_ys_path = "skills.InformationBox.DescriptionBkgd._yscale";
+            let bkgd_ys_path = "skills.InformationBox.infoWrapper.DescriptionBkgd._yscale";
             let cur_bkgd_ys = self.get_number(player, bkgd_ys_path)?;
             let min_ys = home_ys * CARD_BKGD_MIN_Y_RATIO;
             if !cur_bkgd_ys.is_finite() || cur_bkgd_ys + 0.5 < min_ys {

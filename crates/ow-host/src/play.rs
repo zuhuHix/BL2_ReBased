@@ -2476,7 +2476,9 @@ impl PlayWorld {
                 .and_then(PlayLoadout::active_slot)
                 .map(|slot| slot.gun.clone())
                 .unwrap_or_else(|| self.gun.clone());
-            self.pending_gun_swap = Some(synced_gun);
+            if synced_gun.stats().is_ok() {
+                self.pending_gun_swap = Some(synced_gun);
+            }
         }
         if let (Some(hud), Some(ammo)) = (self.last_hud.as_mut(), self.gun.ammo()) {
             hud.ammo_clip_size = Some(ammo.clip_size);
