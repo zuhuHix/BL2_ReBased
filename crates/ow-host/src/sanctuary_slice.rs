@@ -226,7 +226,7 @@ pub struct SanctuaryFireMissionState {
     /// When `false` (default), both incendiary and non-elemental kills advance `KillTargetWithFire`
     /// so the player is never softlocked without a fire weapon; fire kills still record
     /// [`Self::fire_bonus_achieved`]. When `true`, only `was_fire == true` kills advance the stage.
-    pub require_fire: bool,
+    require_fire: bool,
     fire_bonus_achieved: bool,
     player_level: u32,
     player_xp_percent: u8,
@@ -327,6 +327,11 @@ impl SanctuaryFireMissionState {
             self.bump_revision();
         }
         self
+    }
+
+    /// Whether [`Self::on_range_target_killed`] strictly requires an incendiary (`was_fire`) kill.
+    pub const fn require_fire(&self) -> bool {
+        self.require_fire
     }
 
     /// Sets whether [`Self::on_range_target_killed`] strictly requires an incendiary (`was_fire`) kill.
@@ -829,7 +834,9 @@ impl SanctuaryFireMissionState {
             self.stage = stage;
             if matches!(
                 stage,
-                SanctuaryFireMissionStage::NotStarted | SanctuaryFireMissionStage::GoToRange
+                SanctuaryFireMissionStage::NotStarted
+                    | SanctuaryFireMissionStage::GoToRange
+                    | SanctuaryFireMissionStage::KillTargetWithFire
             ) {
                 self.fire_bonus_achieved = false;
             }
@@ -940,7 +947,7 @@ impl SanctuaryRangeCombatant {
         } else {
             0.0
         };
-        if self.hp <= 0.0 {
+        if !self.alive || self.hp <= 0.0 {
             self.alive = false;
             self.hp = 0.0;
         }
@@ -1228,7 +1235,12 @@ impl SanctuaryRangeCombatState {
         self.combatants
             .iter()
             .map(|c| {
-                let max_hp = sanitize_positive_f64(c.max_hp, 1.0) as f32;
+                let raw_max = sanitize_positive_f64(c.max_hp, 1.0) as f32;
+                let max_hp = if raw_max.is_finite() && raw_max > 0.0 {
+                    raw_max
+                } else {
+                    1.0
+                };
                 let hp = if c.alive && c.hp.is_finite() {
                     (c.hp.clamp(0.0, f64::from(max_hp))) as f32
                 } else {
@@ -1565,5 +1577,48 @@ mod tests {
             id: "SanctuarySlice.Overflow".to_string(),
             ..SanctuaryRangeCombatant::new_target_dummy([0.0, 0.0, 0.0])
         }));
+    }
+
+    #[test]
+    fn review_regressions_require_fire_force_stage_and_health_table_f32_clamping() {
+        let mut mission = SanctuaryFireMissionState::from_definition(Some(synthetic_mission_def()));
+        assert!(!mission.require_fire());
+        let rev0 = mission.revision();
+        mission.set_require_fire(true);
+        assert!(mission.require_fire());
+        assert!(mission.revision() > rev0);
+
+        mission.force_stage(SanctuaryFireMissionStage::KillTargetWithFire);
+        assert!(mission.on_range_target_killed(true));
+        assert!(mission.fire_bonus_achieved());
+        mission.force_stage(SanctuaryFireMissionStage::KillTargetWithFire);
+        assert!(!mission.fire_bonus_achieved());
+
+        let dead = SanctuaryRangeCombatant {
+            alive: false,
+            hp: 50.0,
+            ..SanctuaryRangeCombatant::new_target_dummy([0.0, 0.0, 0.0])
+        }
+        .sanitized();
+        assert!(!dead.alive);
+        assert_eq!(dead.hp, 0.0);
+
+        let mut extreme = SanctuaryRangeCombatState::empty();
+        assert!(extreme.spawn_combatant(SanctuaryRangeCombatant {
+            id: "SanctuarySlice.HugeHp".to_string(),
+            max_hp: f64::MAX,
+            hp: f64::MAX,
+            ..SanctuaryRangeCombatant::new_target_dummy([0.0, 0.0, 0.0])
+        }));
+        assert!(extreme.spawn_combatant(SanctuaryRangeCombatant {
+            id: "SanctuarySlice.TinyHp".to_string(),
+            max_hp: 1.0e-300,
+            hp: 1.0e-300,
+            ..SanctuaryRangeCombatant::new_target_dummy([0.0, 0.0, 0.0])
+        }));
+        let tbl = extreme.pawn_health_table();
+        assert_eq!(tbl.len(), 2);
+        assert!(tbl[0].1.is_finite() && tbl[0].2.is_finite() && tbl[0].2 == 1.0);
+        assert!(tbl[1].1.is_finite() && tbl[1].2.is_finite() && tbl[1].2 == 1.0);
     }
 }

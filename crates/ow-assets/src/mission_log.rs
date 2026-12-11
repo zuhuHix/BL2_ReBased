@@ -1202,13 +1202,15 @@ pub fn extract_mission_log_bundle(
 struct MissionDefArrayTyper;
 
 impl ArrayTyper for MissionDefArrayTyper {
-    fn element(&self, _scope: &ArrayScope<'_>, property: &str) -> Option<ElementType> {
+    fn element(&self, scope: &ArrayScope<'_>, property: &str) -> Option<ElementType> {
+        if !scope.path.is_empty() {
+            return None;
+        }
         if property.eq_ignore_ascii_case("ObjectiveSetDefs")
             || property.eq_ignore_ascii_case("ObjectiveDefinitions")
             || property.eq_ignore_ascii_case("BranchedObjectiveDefinitions")
             || property.eq_ignore_ascii_case("ObjectiveSetDefinitions")
             || property.eq_ignore_ascii_case("ObjectiveDefs")
-            || property.eq_ignore_ascii_case("Dependencies")
             || property.eq_ignore_ascii_case("ValueResolverChain")
         {
             Some(ElementType::Object)
@@ -1444,32 +1446,36 @@ fn decode_mission_credits(entries: &[PropEntry]) -> u32 {
 
 fn collect_set_objectives(
     pkg: &Package,
-    set_ref: i32,
+    start_set_ref: i32,
     visited_sets: &mut BTreeSet<i32>,
     seen_objs: &mut BTreeSet<i32>,
     out_obj_refs: &mut Vec<i32>,
     depth: u32,
 ) {
-    if set_ref <= 0 || depth > 8 || !visited_sets.insert(set_ref) {
+    if depth > 8 {
         return;
     }
-    let Ok(walked) = props::read_tagged(
-        pkg,
-        set_ref,
-        MISSION_LOG_PROPERTY_OFFSET,
-        &MissionDefArrayTyper,
-    ) else {
-        return;
-    };
-    for prop_name in ["ObjectiveDefinitions", "BranchedObjectiveDefinitions"] {
-        for obj_ref in entry_obj_array(&walked.entries, prop_name) {
-            if obj_ref > 0 && seen_objs.insert(obj_ref) {
-                out_obj_refs.push(obj_ref);
+    let mut current_ref = start_set_ref;
+    while current_ref > 0 && visited_sets.insert(current_ref) {
+        let Ok(walked) = props::read_tagged(
+            pkg,
+            current_ref,
+            MISSION_LOG_PROPERTY_OFFSET,
+            &MissionDefArrayTyper,
+        ) else {
+            break;
+        };
+        for prop_name in ["ObjectiveDefinitions", "BranchedObjectiveDefinitions"] {
+            for obj_ref in entry_obj_array(&walked.entries, prop_name) {
+                if obj_ref > 0 && seen_objs.insert(obj_ref) {
+                    out_obj_refs.push(obj_ref);
+                }
             }
         }
-    }
-    for sub_set in entry_obj_array(&walked.entries, "ObjectiveSetDefinitions") {
-        collect_set_objectives(pkg, sub_set, visited_sets, seen_objs, out_obj_refs, depth + 1);
+        for sub_set in entry_obj_array(&walked.entries, "ObjectiveSetDefinitions") {
+            collect_set_objectives(pkg, sub_set, visited_sets, seen_objs, out_obj_refs, depth + 1);
+        }
+        current_ref = entry_obj(&walked.entries, "NextSet").unwrap_or(0);
     }
 }
 
@@ -2221,6 +2227,100 @@ mod tests {
         assert!(extracted.turn_in_description.is_none());
         assert!(extracted.teaser.is_none());
         assert!(extracted.objectives.is_empty());
+    }
+
+    #[test]
+    fn synthetic_extract_mission_definition_follows_initial_to_next_set_chain() {
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        let mut b = PackageBuilder::new_empty();
+        let pkg_core = b.add_import("Core", "Package", 0, "Core");
+        let cls_pkg = b.add_import("Core", "Class", pkg_core, "Package");
+        let pkg_game = b.add_import("Core", "Package", 0, "SyntheticGame");
+        let cls_mission = b.add_import("Core", "Class", pkg_game, "MissionDefinition");
+        let cls_set = b.add_import("Core", "Class", pkg_game, "MissionObjectiveSetDefinition");
+        let cls_obj = b.add_import("Core", "Class", pkg_game, "MissionObjectiveDefinition");
+
+        let grp = b.add_export(cls_pkg, "ChainGroup", Vec::new());
+
+        let obj1_payload = synthetic_net_index_payload(
+            &[
+                b.str_tag("ObjectiveName", "StepOne"),
+                b.str_tag("ProgressMessage", "Reach checkpoint"),
+                b.int_tag("ObjectiveCount", 1),
+            ],
+            &mut b,
+        );
+        let obj1 = b.add_export_with(Export {
+            outer: grp,
+            ..Export::new(cls_obj, "Obj1", obj1_payload)
+        });
+
+        let obj2_payload = synthetic_net_index_payload(
+            &[
+                b.str_tag("ObjectiveName", "StepTwo"),
+                b.str_tag("ProgressMessage", "Clear test targets"),
+                b.int_tag("ObjectiveCount", 2),
+            ],
+            &mut b,
+        );
+        let obj2 = b.add_export_with(Export {
+            outer: grp,
+            ..Export::new(cls_obj, "Obj2", obj2_payload)
+        });
+
+        let mut set2_arr = Vec::new();
+        set2_arr.extend_from_slice(&1u32.to_le_bytes());
+        set2_arr.extend_from_slice(&obj2.to_le_bytes());
+        let set2_payload = synthetic_net_index_payload(
+            &[b.tag("ObjectiveDefinitions", "ArrayProperty", &set2_arr)],
+            &mut b,
+        );
+        let set2 = b.add_export_with(Export {
+            outer: grp,
+            ..Export::new(cls_set, "Set2", set2_payload)
+        });
+
+        let mut set1_arr = Vec::new();
+        set1_arr.extend_from_slice(&1u32.to_le_bytes());
+        set1_arr.extend_from_slice(&obj1.to_le_bytes());
+        let set1_payload = synthetic_net_index_payload(
+            &[
+                b.tag("ObjectiveDefinitions", "ArrayProperty", &set1_arr),
+                b.object_tag("NextSet", set2),
+            ],
+            &mut b,
+        );
+        let set1 = b.add_export_with(Export {
+            outer: grp,
+            ..Export::new(cls_set, "Set1", set1_payload)
+        });
+
+        let mission_payload = synthetic_net_index_payload(
+            &[
+                b.str_tag("MissionName", "Chained Sets Trial"),
+                b.object_tag("InitialObjectiveSet", set1),
+            ],
+            &mut b,
+        );
+        let _m = b.add_export_with(Export {
+            outer: grp,
+            ..Export::new(cls_mission, "M_Chained", mission_payload)
+        });
+
+        let pkg = Package::from_decoded(
+            PathBuf::from("SynthChain.upk"),
+            "SynthChain".to_string(),
+            b.build(),
+        )
+        .expect("load synthetic package");
+        let extracted = extract_mission_definition_from_package(&pkg, "ChainGroup.M_Chained")
+            .expect("extract must succeed")
+            .expect("chained mission must resolve");
+        assert_eq!(extracted.objectives.len(), 2);
+        assert_eq!(extracted.objectives[0].name, "StepOne");
+        assert_eq!(extracted.objectives[1].name, "StepTwo");
+        assert_eq!(extracted.objectives[1].count, 2);
     }
 
     #[test]
