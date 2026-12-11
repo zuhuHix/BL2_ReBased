@@ -4295,3 +4295,53 @@ fn wave2_vendor_open_script_directive_and_pause_menu_escape_priority_and_actions
     let s_quit = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
     assert!(s_quit.finished, "QuitToDesktop must set Snapshot::finished = true");
 }
+
+#[test]
+fn w2_give_up_interact_held_clears_on_focus_loss_modal_open_and_phase_exit() {
+    use winit::keyboard::KeyCode;
+
+    let bridge = ActionBridge::default();
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge.clone());
+
+    let mut hp = 100.0;
+    sim.host_down.force_down(&mut hp);
+
+    // 1. Hold [E] to advance Give Up partway, then lose focus / release look -> bridge & sim clear immediately
+    //    even on ticks with no HostCommand::Play!
+    input.key(KeyCode::KeyE, true, false, false);
+    for _ in 0..20 {
+        let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    }
+    let progress_before = sim.host_down().give_up_progress();
+    assert!(progress_before > 0.15, "holding [E] must advance Give Up");
+
+    input.set_look(false);
+    assert!(!bridge.is_interact_held(), "set_look(false) must clear bridged interact_held");
+    let _ = sim.step(&[], FRAME_60).unwrap();
+    assert!(
+        sim.host_down().give_up_progress() < progress_before,
+        "Give Up progress must decay on no-Play ticks after set_look(false)"
+    );
+
+    // 2. Re-hold [E] partway, then open Inventory while still holding [E] -> must NOT stay latched
+    //    and partial Give Up progress must decay smoothly instead of freezing!
+    input.key(KeyCode::KeyE, true, false, false);
+    for _ in 0..20 {
+        let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    }
+    let progress_before_inv = sim.host_down().give_up_progress();
+    assert!(progress_before_inv > 0.15);
+
+    input.key(KeyCode::Tab, true, false, false);
+    let s_inv = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(s_inv.inventory_ui.is_some());
+    for _ in 0..10 {
+        let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    }
+    assert!(
+        sim.host_down().give_up_progress() < progress_before_inv,
+        "opening modal menu while holding [E] must decay Give Up progress cleanly"
+    );
+}

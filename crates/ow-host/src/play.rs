@@ -1571,8 +1571,10 @@ impl InputCollector {
             self.held.fire = false;
             self.fire_press = false;
             self.ads_held = false;
+            self.interact_held = false;
             if let Some(bridge) = &self.action_bridge {
                 bridge.set_ads_held(false);
+                bridge.set_interact_held(false);
             }
         }
     }
@@ -1899,6 +1901,7 @@ impl InputCollector {
             }
             if self.wants_cursor_released() {
                 self.ads_held = false;
+                self.interact_held = false;
             }
             bridge.set_ads_held(self.ads_held);
             bridge.set_interact_held(self.interact_held);
@@ -4032,7 +4035,7 @@ impl PlayWorld {
                         + to_target[1] * to_target[1]
                         + to_target[2] * to_target[2],
                 );
-                let (out_pitch, out_yaw) = if dist > 1e-3 {
+                let (out_pitch, out_yaw) = if dist.is_finite() && dist > 1e-3 {
                     let look = frame::direction_to_rotator([
                         to_target[0] as f32,
                         to_target[1] as f32,
@@ -4790,10 +4793,14 @@ impl PlayWorld {
 
 impl Simulation for PlayWorld {
     fn step(&mut self, commands: &[HostCommand], real_dt: Duration) -> Result<Snapshot, SimError> {
+        let mut saw_play_input = false;
         for command in commands {
             match command {
                 HostCommand::Resized { width, height } => self.viewport = (*width, *height),
-                HostCommand::Play(input) => self.hear(input),
+                HostCommand::Play(input) => {
+                    saw_play_input = true;
+                    self.hear(input);
+                }
                 HostCommand::PlayActions(actions) => self.hear_actions(*actions),
                 _ => {}
             }
@@ -4805,8 +4812,16 @@ impl Simulation for PlayWorld {
             let pause_clicks = bridge.take_pause_clicks();
             let skill_mods = bridge.take_skill_modifiers();
             if self.fly.is_none() && self.script.is_none() {
-                self.ads_held = bridge.is_ads_held();
-                self.interact_held = self.interact_held || bridge.is_interact_held();
+                let modal_open =
+                    self.vendors.is_open() || self.inventory.is_open() || self.pause_menu.open;
+                self.ads_held = !modal_open && bridge.is_ads_held();
+                if modal_open {
+                    self.interact_held = false;
+                } else if !saw_play_input {
+                    self.interact_held = bridge.is_interact_held();
+                } else {
+                    self.interact_held = self.interact_held || bridge.is_interact_held();
+                }
             }
             if bridged.any() {
                 self.hear_actions(bridged);
@@ -4884,6 +4899,7 @@ impl Simulation for PlayWorld {
                 self.fire_latched = false;
                 self.turn = (0, 0);
                 self.ads_held = false;
+                self.interact_held = false;
                 if ui_cancel || actions.pause_toggle {
                     self.execute_pause_action(PauseMenuAction::Resume);
                 } else {
@@ -5455,6 +5471,7 @@ impl Simulation for PlayWorld {
                 self.fire_latched = false;
                 self.turn = (0, 0);
                 self.ads_held = false;
+                self.interact_held = false;
                 self.accumulator -= dt;
                 taken += 1;
                 if let (Some(segment), Some(cursor)) = (segment, &self.script)
@@ -5919,17 +5936,24 @@ impl Simulation for PlayWorld {
             }
 
             // Step standalone interactive FFYL Give Up (`[E]` hold) and FFYL / Second Wind / New-U timers.
-            if self.host_down.phase() == DownPhase::Downed
-                && !vendor_was_open
-                && !inventory_was_open
-                && self.fly.is_none()
-            {
-                let give_up_ev = self.host_down.update_give_up(self.interact_held, DEFAULT_STEP_SECONDS);
+            // While `Downed` under a non-pausing modal or fly cam, pass `holding = false` so partial
+            // Give Up progress decays cleanly instead of freezing mid-bar.
+            if self.host_down.phase() == DownPhase::Downed {
+                let holding_give_up = self.interact_held
+                    && !vendor_was_open
+                    && !inventory_was_open
+                    && self.fly.is_none();
+                let give_up_ev = self.host_down.update_give_up(holding_give_up, DEFAULT_STEP_SECONDS);
                 if give_up_ev.bled_out {
                     self.set_status_toast("NEW-U RECONSTRUCTION...");
                 }
+            } else {
+                self.interact_held = false;
             }
             let down_ev = self.host_down.step(DEFAULT_STEP_SECONDS);
+            if self.host_down.phase() != DownPhase::Downed {
+                self.interact_held = false;
+            }
             if down_ev.bled_out {
                 self.set_status_toast("NEW-U RECONSTRUCTION...");
             }
@@ -9466,25 +9490,34 @@ impl Drawer for PlayDrawer {
                     if viewport.0 > 0
                         && viewport.1 > 0
                         && let Some((px, py)) = self.last_cursor_physical_pos
+                        && px.is_finite()
+                        && py.is_finite()
+                        && px >= 0.0
+                        && py >= 0.0
+                        && px <= viewport.0 as f32
+                        && py <= viewport.1 as f32
                         && let Some(bridge) = self.action_bridge.as_ref()
                     {
-                        let norm_x = (px / viewport.0 as f32).clamp(0.0, 1.0);
-                        let norm_y = (py / viewport.1 as f32).clamp(0.0, 1.0);
+                        let norm_x = px / viewport.0 as f32;
+                        let norm_y = py / viewport.1 as f32;
                         if let Some(ref pause_state) = self.pause_menu {
-                            let hit = self
-                                .ui
-                                .as_ref()
-                                .filter(|u| u.is_bl2_pause_ready())
-                                .and_then(|u| u.handle_pause_click(norm_x, norm_y, pause_state))
-                                .or_else(|| {
-                                    crate::overlay::hit_test_pause_menu_overlay(
-                                        viewport.0,
-                                        viewport.1,
-                                        px,
-                                        py,
-                                        pause_state,
-                                    )
-                                });
+                            // Never fall through to invisible centered fallback hitboxes when native
+                            // Scaleform `TitleMenusClik` is rendering the Pause Menu.
+                            let bl2_pause_ready =
+                                self.ui.as_ref().is_some_and(WindowedUiLayer::is_bl2_pause_ready);
+                            let hit = if bl2_pause_ready {
+                                self.ui
+                                    .as_ref()
+                                    .and_then(|u| u.handle_pause_click(norm_x, norm_y, pause_state))
+                            } else {
+                                crate::overlay::hit_test_pause_menu_overlay(
+                                    viewport.0,
+                                    viewport.1,
+                                    px,
+                                    py,
+                                    pause_state,
+                                )
+                            };
                             if let Some(idx) = hit {
                                 bridge.push_pause_click(idx);
                             }
