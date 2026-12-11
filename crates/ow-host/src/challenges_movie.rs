@@ -55,10 +55,13 @@ pub const DEFAULT_CHALLENGES_Y_ROTATION_DEG: f64 = 7.24;
 const STAGE_CENTER_DX: f64 = 145.0;
 const STAGE_CENTER_DY: f64 = 24.0;
 
-/// Host default colours for Badass Rank / Challenges text (`UNVERIFIED`).
+/// Host default colours for Badass Rank / Challenges text (`COLOR_TOOLTIP_TEXT = #A4E8F3` at `SIZE="15"`
+/// confirmed in live `Borderlands2.exe` `StatusMenuExGFxMovie` Frame 12, 2026-12-11; panel body colours
+/// remain `UNVERIFIED`).
 const COLOR_ENABLED_TEXT: &str = "#E6F2FA";
 const COLOR_DISABLED_TEXT: &str = "#8A929A";
 const COLOR_ACCENT_TEXT: &str = "#FFD100";
+const COLOR_TOOLTIP_TEXT: &str = "#A4E8F3";
 
 // ------------------------------------------------------------------------------------------------ pure formatting helpers
 
@@ -145,7 +148,7 @@ pub fn format_challenges_tooltip_html(view: &BadassRankTabView) -> String {
     };
     let bar = format!("{toggle_label}     [Left/Right] Switch Panel     [Esc] Close");
     format!(
-        "<p align=\"center\"><font face=\"$WillowBody\" size=\"14\" color=\"{COLOR_ENABLED_TEXT}\">{}</font></p>",
+        "<p align=\"center\"><font face=\"$WillowBody\" size=\"15\" color=\"{COLOR_TOOLTIP_TEXT}\">{}</font></p>",
         escape_flash_html(&bar)
     )
 }

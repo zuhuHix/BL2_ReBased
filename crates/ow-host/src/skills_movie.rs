@@ -114,19 +114,23 @@ const OVERVIEW_POSES: [OverviewPose; 3] = [
     OverviewPose { x: 206.3, y: 18.7, sx: 85.5, sy: 86.9 },
 ];
 
-/// Info box font & leading (`tools/hud_overlay/skills.js:156`; UNVERIFIED).
+/// Info box font & leading (`SIZE="16"`, `LEADING="-1"`, `FACE="$WillowBody"`, confirmed in live
+/// `Borderlands2.exe` `StatusMenuExGFxMovie` `SkillDescription.htmlText` via `bl-sdk`, 2026-12-11).
 const DESCRIPTION_SIZE: u32 = 16;
-const DESCRIPTION_LEADING: i32 = -3;
+const DESCRIPTION_LEADING: i32 = -1;
 
-/// Host default hex colours for `InformationBox.SetInfo`, grade badges, and footer tooltips
-/// (`UNVERIFIED` host palette; no game-derived colour table is embedded per `AGENTS.md` rule 1).
+/// Hex colours for `InformationBox.SetInfo`, grade badges, and footer tooltips:
+/// - `SKILL_COLOR_MAXED` (`#00CC00`) and `SKILL_TOOLTIP_HEX` (`#A4E8F3`, `SIZE="15"`) confirmed in
+///   live `Borderlands2.exe` `StatusMenuExGFxMovie` via `bl-sdk` (2026-12-11).
+/// - `SKILL_COLOR_CURRENT`, `SKILL_COLOR_LOCKED`, `SKILL_COLOR_CLASS_MOD`, and grade badge colours
+///   remain `UNVERIFIED` host defaults.
 pub const SKILL_COLOR_CURRENT: &str = "#FF9A1F";
-pub const SKILL_COLOR_MAXED: &str = "#4CE05A";
+pub const SKILL_COLOR_MAXED: &str = "#00CC00";
 pub const SKILL_COLOR_LOCKED: &str = "#8A929A";
 pub const SKILL_COLOR_CLASS_MOD: &str = "#33FFFF";
 const SKILL_GRADE_DEFAULT_HEX: &str = "E6F2FA";
 const SKILL_GRADE_BONUS_HEX: &str = "33FFFF";
-const SKILL_TOOLTIP_HEX: &str = "#E6F2FA";
+const SKILL_TOOLTIP_HEX: &str = "#A4E8F3";
 
 // ------------------------------------------------------------------------------------------------ public types
 

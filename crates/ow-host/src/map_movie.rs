@@ -11,13 +11,17 @@
 //! - `docs/verification/MAP_SCREEN.md` (`StatusMenuMapGFxObject` clip paths and landmark frames)
 //!
 //! **Verification status (`AGENTS.md` rule 7):**
-//! - Tactical map unit scale (`128 uu/unit`, origin at `WillowTacticalMapVolume` bounds centre,
-//!   movie `+X = world +Y`, movie `+Y = world -X`) was measured for Sanctuary's HUD minimap in
-//!   the running game (`docs/verification/HUD_MINIMAP.md`).
-//! - Centring on Maya under `map.crosshairs`, arrow rotation sign/offset, per-step zoom (`1.2x`)
-//!   and pan (`0.05 * lerp(1, scale / 135, 0.25)`), `mapRect` pan clamping, fog-blob toggle value,
-//!   uppercase display header, fallback 3D tilt (`7.24 deg`), and PC tooltip hint string are
-//!   **UNVERIFIED** host choices.
+//! - **Verified in live `Borderlands2.exe`** (`bl-sdk`, Maya Level 8 `Save0008.sav` in `Sanctuary_P`, 2026-12-11):
+//!   - `StatusMenuMapGFxObject` defaults: `MinScale = 135.0`, `MaxScale = 395.0`, `PanIncrement = 0.05`,
+//!     `PanZoomFactor = 0.25`, `ZoomSpeedFactor = 0.05`, `MapYawOffset = 0`.
+//!   - Sanctuary `mapPlaceholder` projection (`movie_x = (y - cy)/128`, `movie_y = -(x - cx)/128`, centred on
+//!     Maya at scale `135.0`) matched live `MapPlaceholderClip = (-138.95, +117.90)` within `0.05 px`
+//!     (confirming `docs/verification/HUD_MINIMAP.md` on the StatusMenu Map tab as well).
+//!   - `map.header.mapName.text = "Sanctuary"`, `map._yrotation ~ 5.75 deg`, and footer `tooltips.tooltips.htmlText`
+//!     uses `COLOR="#A4E8F3"` at `SIZE="15"` (`FACE="$WillowBody"`).
+//! - **Remaining `UNVERIFIED`**: player arrow rotation sign/offset, per-step zoom (`1.2x`),
+//!   `mapRect` pan clamping, fog-blob toggle value, landmark icon frame mapping, fallback 3D tilt (`7.24 deg`),
+//!   and stage centering offsets remain **UNVERIFIED** host choices.
 //! - Per `AGENTS.md` rule 1, no game-derived map geometry, coordinates, or strings are embedded
 //!   in this module; all map SWFs, landmarks, and fog blob names come at runtime from the player's
 //!   installed Borderlands 2 packages via `ow_assets::tactical_map`.
@@ -88,8 +92,9 @@ pub fn resolve_map_movie_url(raw_url: &str) -> String {
 pub const MAP_FALLBACK_TOOLTIP_HINT: &str =
     "[+/-] Zoom   [Arrows] Pan   [Q] Legend   [Esc] Close";
 
-/// Default tooltip text colour when the movie's tooltips field has no readable `COLOR` (`UNVERIFIED`).
-const MAP_TOOLTIP_DEFAULT_HEX: &str = "#E6F2FA";
+/// Default tooltip text colour when the movie's tooltips field has no readable `COLOR`
+/// (confirmed `#A4E8F3` at `SIZE="15"` in live `Borderlands2.exe` `StatusMenuExGFxMovie`, 2026-12-11).
+const MAP_TOOLTIP_DEFAULT_HEX: &str = "#A4E8F3";
 
 // ------------------------------------------------------------------------------------------------ pure projection & clamping helpers
 
@@ -184,7 +189,7 @@ pub fn format_map_tooltip_html(existing_html: &str, hint_text: &str) -> String {
         return out;
     }
     format!(
-        "<p align=\"center\"><font face=\"$WillowBody\" size=\"14\" color=\"{MAP_TOOLTIP_DEFAULT_HEX}\">{escaped}</font></p>"
+        "<p align=\"center\"><font face=\"$WillowBody\" size=\"15\" color=\"{MAP_TOOLTIP_DEFAULT_HEX}\">{escaped}</font></p>"
     )
 }
 

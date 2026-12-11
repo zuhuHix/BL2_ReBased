@@ -10,9 +10,19 @@
 //!   parses every trained skill's active `stats_by_grade` entry dynamically at runtime (`grade + class_mod_bonus`),
 //!   yielding neutral (`0.0` bonus / `1.0` multiplier) modifiers whenever no skills are invested or `stats_by_grade`
 //!   is empty.
-//! - All host gameplay combination rules, multiplier clamps, cooldown-rate scaling (`base / (1 + cooldown_rate_bonus)`),
-//!   Wreck Phaselock-active gating, shield ratio scaling, Elated / Sweet Release healing, and Helios / Ruin elemental
-//!   lock stand-ins remain **UNVERIFIED** in the running game (no live `bl-sdk` session was run on this lane).
+//! - **Verified in live `Borderlands2.exe`** (`bl-sdk`, Maya Level 8 `Save0008.sav` in `Sanctuary_P`, 2026-12-11,
+//!   memory-only with `block_saves()`):
+//!   - `Ward` (`g0 -> g2 -> g5`): additive shield capacity scaling (`+5%/grade`, exact `5:2` delta ratio) and
+//!     **reciprocal** shield recharge delay reduction (`delay = base / (1 + reduction)`, verified via `1/delay` delta
+//!     ratio `2.499:1 = 5:2` across `g0 -> g2 -> g5`).
+//!   - `Fleet` (`g5`): `GroundSpeed` scales by exact `1.50x` (`440 -> 660`) ONLY when shield is depleted (`0.0`);
+//!     remains `1.0x` (`440`) at full shield.
+//!   - `Mind's Eye` (`g0 -> g3 -> g5`): linear per-grade critical hit damage scaling (`5:3` delta ratio).
+//!   - `Accelerate` (`g5`): increases active weapon `InstantHitDamage`.
+//!   - `Foresight` (`g5`): decreases active weapon `ReloadTime` reciprocally via reload speed bonus.
+//! - **Remaining `UNVERIFIED`**: cooldown-rate scaling (`Quicken`), `Suspension` runtime Phaselock duration,
+//!   `Wreck` Phaselock-active gating, `Elated` / `Sweet Release` healing, `Helios` / `Ruin` / `Converge` host
+//!   stand-ins, and `MIN_*`/`MAX_*` host guardrails remain **UNVERIFIED** in the running game.
 
 use ow_assets::skill_tree::SkillStatLine;
 use ow_attr::stack::ModifierType;
@@ -238,10 +248,21 @@ impl LiveMayaSkillModifiers {
         (1.0 + bonus).clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER)
     }
 
-    /// Multiplier applied to the player's base shield recharge delay (`0.15..=4.0`, **UNVERIFIED**).
+    /// Multiplier applied to the player's base shield recharge delay (`0.15..=4.0`).
+    ///
+    /// Delay reductions (`bonus < 0.0`, e.g. Maya's `Ward`) use BL2's reciprocal formula
+    /// `1.0 / (1.0 - bonus)` (confirmed in live `Borderlands2.exe` `Ward` `g0 -> g2 -> g5` sweep
+    /// where `1/delay` scaled linearly in an exact `5:2` ratio, preventing collapse to zero at high
+    /// Class Mod ranks); positive delay penalties (`bonus >= 0.0`) scale linearly as `1.0 + bonus`
+    /// (`UNVERIFIED` for positive penalties).
     pub fn shield_recharge_delay_multiplier(&self) -> f32 {
         let bonus = sanitize_f32(self.shield_recharge_delay_bonus, 0.0);
-        (1.0 + bonus).clamp(MIN_SHIELD_DELAY_MULTIPLIER, MAX_SHIELD_DELAY_MULTIPLIER)
+        let mult = if bonus < 0.0 {
+            1.0 / (1.0 - bonus)
+        } else {
+            1.0 + bonus
+        };
+        mult.clamp(MIN_SHIELD_DELAY_MULTIPLIER, MAX_SHIELD_DELAY_MULTIPLIER)
     }
 
     /// Multiplier applied to the player's base shield recharge rate (`>= 0.1`, **UNVERIFIED**).
@@ -252,7 +273,7 @@ impl LiveMayaSkillModifiers {
 
     fn sanitize_fields(&mut self) {
         self.shield_capacity_bonus = sanitize_f32(self.shield_capacity_bonus, 0.0).clamp(-0.9, 9.0);
-        self.shield_recharge_delay_bonus = sanitize_f32(self.shield_recharge_delay_bonus, 0.0).clamp(-0.85, 3.0);
+        self.shield_recharge_delay_bonus = sanitize_f32(self.shield_recharge_delay_bonus, 0.0).clamp(-9.0, 3.0);
         self.shield_recharge_rate_bonus = sanitize_f32(self.shield_recharge_rate_bonus, 0.0).clamp(-0.9, 9.0);
         self.gun_damage_bonus = sanitize_f32(self.gun_damage_bonus, 0.0).clamp(-0.9, 9.0);
         self.wreck_gun_damage_bonus = sanitize_f32(self.wreck_gun_damage_bonus, 0.0).clamp(-0.9, 9.0);
@@ -661,7 +682,8 @@ mod tests {
         let mods = LiveMayaSkillModifiers::from_skill_tree(&tree);
         assert!(mods.phaselock_unlocked);
         assert!((mods.shield_capacity_multiplier() - 1.30).abs() < 1e-5);
-        assert!((mods.shield_recharge_delay_multiplier() - 0.70).abs() < 1e-5);
+        // Live BL2 reciprocal delay formula: -30% -> 1.0 / (1.0 + 0.30)
+        assert!((mods.shield_recharge_delay_multiplier() - (1.0 / 1.30)).abs() < 1e-5);
         assert!((mods.phaselock_duration(5.0) - 6.2).abs() < 1e-5);
         // 13.0 / (1.0 + 0.25) = 10.4
         assert!((mods.phaselock_cooldown(13.0) - 10.4).abs() < 1e-5);
@@ -775,5 +797,26 @@ mod tests {
         let mods = LiveMayaSkillModifiers::from_skill_tree(&tree);
         assert_eq!(mods.passive_health_regen_pct, 0.0);
         assert_eq!(mods.phaselock_health_regen_pct, 0.0);
+    }
+
+    #[test]
+    fn shield_recharge_delay_uses_reciprocal_scaling_for_reductions_and_linear_for_penalties() {
+        let mut g2 = LiveMayaSkillModifiers::default();
+        g2.shield_recharge_delay_bonus = -0.16;
+        assert!((g2.shield_recharge_delay_multiplier() - (1.0 / 1.16)).abs() < 1e-6);
+
+        let mut g5 = LiveMayaSkillModifiers::default();
+        g5.shield_recharge_delay_bonus = -0.40;
+        assert!((g5.shield_recharge_delay_multiplier() - (1.0 / 1.40)).abs() < 1e-6);
+
+        // Class Mod rank 10 (-80%) stays well above 0 via reciprocal 1 / 1.80.
+        let mut g10 = LiveMayaSkillModifiers::default();
+        g10.shield_recharge_delay_bonus = -0.80;
+        assert!((g10.shield_recharge_delay_multiplier() - (1.0 / 1.80)).abs() < 1e-6);
+
+        // Positive penalty increases delay linearly.
+        let mut penalty = LiveMayaSkillModifiers::default();
+        penalty.shield_recharge_delay_bonus = 0.25;
+        assert!((penalty.shield_recharge_delay_multiplier() - 1.25).abs() < 1e-6);
     }
 }
