@@ -3025,6 +3025,25 @@ impl PhaselockPlayState {
         }
     }
 
+    /// Updates Phaselock active `duration` and `cooldown` from live Maya skill modifiers (e.g. Suspension / Quicken)
+    /// without disrupting an active lock or resetting ongoing cooldown progress (**UNVERIFIED** host skill tuning).
+    ///
+    /// Non-finite or non-positive `duration`, and non-finite or negative `cooldown`, are ignored safely.
+    pub fn apply_skill_tuning(&mut self, duration: f32, cooldown: f32) {
+        if duration.is_finite() && duration > 0.0 {
+            self.duration = duration;
+            if self.active_remaining > self.duration {
+                self.active_remaining = self.duration;
+            }
+        }
+        if cooldown.is_finite() && cooldown >= 0.0 {
+            self.cooldown = cooldown;
+            if !self.is_fizzling() && self.cooldown_remaining > self.cooldown {
+                self.cooldown_remaining = self.cooldown;
+            }
+        }
+    }
+
     pub fn is_active(&self) -> bool {
         self.active_remaining > 0.0
     }
@@ -3262,3 +3281,52 @@ const _: fn() = || {
     is_send::<WeaponFeel>();
     is_send::<PhaselockPlayState>();
 };
+
+#[cfg(test)]
+mod skill_tuning_tests {
+    use super::*;
+
+    #[test]
+    fn phaselock_apply_skill_tuning_updates_duration_and_cooldown_without_disrupting_active_state() {
+        let mut pl = PhaselockPlayState::new();
+        assert!((pl.duration - PHASELOCK_DURATION_SECONDS).abs() < 1e-6);
+        assert!((pl.cooldown - PHASELOCK_COOLDOWN_SECONDS).abs() < 1e-6);
+
+        // Apply Suspension (+2.5 s) + Quicken (~10.0 s cooldown) while ready.
+        pl.apply_skill_tuning(7.5, 10.0);
+        assert!((pl.duration - 7.5).abs() < 1e-6);
+        assert!((pl.cooldown - 10.0).abs() < 1e-6);
+        assert!(pl.is_ready());
+
+        // Lock a hostile enemy -> uses updated 7.5 s duration.
+        let targets = [PhaselockTargetCandidate::enemy([600.0, 0.0, 70.0], 42.0, true, true)];
+        assert!(matches!(
+            pl.try_cast([0.0, 0.0, 70.0], [1.0, 0.0, 0.0], None, &targets),
+            PhaselockCastResult::LockedEnemy { .. }
+        ));
+        assert!((pl.active_remaining - 7.5).abs() < 1e-5);
+
+        // Advance 2.0 s -> 5.5 s remaining. Tuning mid-lock does NOT reset or cancel active lock,
+        // and invalid NaN/Inf/negative values are safely ignored.
+        pl.step(2.0);
+        assert!((pl.active_remaining - 5.5).abs() < 1e-4);
+        pl.apply_skill_tuning(f32::NAN, f32::NEG_INFINITY);
+        assert!((pl.duration - 7.5).abs() < 1e-6);
+        assert!((pl.cooldown - 10.0).abs() < 1e-6);
+        assert!(pl.is_active());
+        assert!((pl.active_remaining - 5.5).abs() < 1e-4);
+
+        // Respec back to base 5.0 s / 13.0 s while active clamps active_remaining cleanly to 5.0 s.
+        pl.apply_skill_tuning(PHASELOCK_DURATION_SECONDS, PHASELOCK_COOLDOWN_SECONDS);
+        assert!(pl.is_active());
+        assert!((pl.active_remaining - PHASELOCK_DURATION_SECONDS).abs() < 1e-4);
+
+        // Finish lock -> enters 13.0 s cooldown; reducing cooldown mid-cooldown preserves progress without reset.
+        pl.step(6.0); // 1.0 s into cooldown -> 12.0 s remaining
+        assert!(pl.is_on_cooldown());
+        assert!((pl.cooldown_remaining - 12.0).abs() < 1e-4);
+        pl.apply_skill_tuning(6.0, 9.5);
+        assert!(pl.is_on_cooldown());
+        assert!((pl.cooldown_remaining - 9.5).abs() < 1e-4);
+    }
+}

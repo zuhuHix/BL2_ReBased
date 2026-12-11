@@ -1312,10 +1312,59 @@ const HYPERION_RAMP_SHOTS: f64 = 8.0;
 /// Host stand-in Hyperion decay interval per sustained-shot step when trigger is released, seconds (UNVERIFIED).
 const HYPERION_DECAY_STEP_S: f64 = 0.125;
 
+/// Live Maya skill multipliers applied dynamically onto [`Gun`] firing, reload, magazine, projectile, and combat
+/// resolution (lane SM2-SKILLS-LIVE-AND-POLISH; **UNVERIFIED** host gameplay rule).
+///
+/// Defaults to neutral (`1.0` across all fields) so existing `--play` and `--slice-gate` behavior is unchanged
+/// whenever no weapon-affecting skills are invested.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeaponSkillModifiers {
+    pub gun_damage_mult: f32,
+    pub fire_rate_mult: f32,
+    pub reload_speed_mult: f32,
+    pub mag_size_mult: f32,
+    pub projectile_speed_mult: f32,
+    pub crit_damage_mult: f32,
+    pub elemental_chance_mult: f32,
+}
+
+impl Default for WeaponSkillModifiers {
+    fn default() -> Self {
+        Self {
+            gun_damage_mult: 1.0,
+            fire_rate_mult: 1.0,
+            reload_speed_mult: 1.0,
+            mag_size_mult: 1.0,
+            projectile_speed_mult: 1.0,
+            crit_damage_mult: 1.0,
+            elemental_chance_mult: 1.0,
+        }
+    }
+}
+
+impl WeaponSkillModifiers {
+    /// Clamps every multiplier into `[0.1, 10.0]` and replaces any non-finite value with `1.0`.
+    pub fn sanitized(self) -> Self {
+        let clean = |v: f32| if v.is_finite() { v.clamp(0.1, 10.0) } else { 1.0 };
+        Self {
+            gun_damage_mult: clean(self.gun_damage_mult),
+            fire_rate_mult: clean(self.fire_rate_mult),
+            reload_speed_mult: clean(self.reload_speed_mult),
+            mag_size_mult: clean(self.mag_size_mult),
+            projectile_speed_mult: clean(self.projectile_speed_mult),
+            crit_damage_mult: clean(self.crit_damage_mult),
+            elemental_chance_mult: clean(self.elemental_chance_mult),
+        }
+    }
+}
+
 /// The held weapon's state between steps.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gun {
     stats: Result<WeaponStats, NotYet>,
+    /// Live Maya skill multipliers applied to fire rate, reload time, magazine size, damage, speed, crit, and status
+    /// chance (**UNVERIFIED** host gameplay rule; default = all `1.0`).
+    skill_modifiers: WeaponSkillModifiers,
     /// Time left before the next shot may fire, seconds (0 or less: ready).
     cooldown: f64,
     /// The trigger was held on the last step.
@@ -1370,6 +1419,7 @@ impl Gun {
         });
         Gun {
             stats,
+            skill_modifiers: WeaponSkillModifiers::default(),
             cooldown: 0.0,
             held_before: false,
             burst: Burst::default(),
@@ -1387,6 +1437,70 @@ impl Gun {
 
     pub fn stats(&self) -> &Result<WeaponStats, NotYet> {
         &self.stats
+    }
+
+    /// Currently active [`WeaponSkillModifiers`] applied to this weapon (default: all `1.0`).
+    pub fn skill_modifiers(&self) -> WeaponSkillModifiers {
+        self.skill_modifiers
+    }
+
+    /// Updates live [`WeaponSkillModifiers`] on this weapon (sanitizing finite bounds and scaling effective magazine
+    /// capacity cleanly from `stats.clip_size`, clamping `in_clip` if reduced on respec; **UNVERIFIED**).
+    pub fn set_skill_modifiers(&mut self, mods: WeaponSkillModifiers) {
+        let sanitized = mods.sanitized();
+        self.skill_modifiers = sanitized;
+        if let (Ok(stats), Some(ammo)) = (&self.stats, self.ammo.as_mut())
+            && let Some(base_clip) = stats.clip_size.filter(|&c| c > 0)
+        {
+            let new_clip = if (sanitized.mag_size_mult - 1.0).abs() > 1e-6 {
+                ((base_clip as f32) * sanitized.mag_size_mult)
+                    .round()
+                    .clamp(1.0, i32::MAX as f32) as i32
+            } else {
+                base_clip
+            };
+            ammo.clip_size = new_clip;
+            if ammo.in_clip > new_clip {
+                ammo.in_clip = new_clip;
+            }
+        }
+    }
+
+    /// Per-projectile damage scaled by [`WeaponSkillModifiers::gun_damage_mult`] (unchanged when `1.0`).
+    pub fn effective_damage(&self) -> Result<f64, NotYet> {
+        let dmg_mult = f64::from(self.skill_modifiers.gun_damage_mult);
+        self.stats
+            .as_ref()
+            .map(|s| {
+                if (dmg_mult - 1.0).abs() > 1e-6 {
+                    s.damage * dmg_mult
+                } else {
+                    s.damage
+                }
+            })
+            .map_err(Clone::clone)
+    }
+
+    /// Effective [`WeaponFiringProfile`] with [`WeaponSkillModifiers::projectile_speed_mult`] applied onto projectile
+    /// launch speed (unchanged when `1.0`; **UNVERIFIED**).
+    pub fn effective_firing_profile(&self) -> WeaponFiringProfile {
+        let mut profile = self
+            .stats
+            .as_ref()
+            .map(|s| s.firing_profile.clone())
+            .unwrap_or_else(|_| WeaponFiringProfile::default_hitscan());
+        let speed_mult = f64::from(self.skill_modifiers.projectile_speed_mult);
+        if (speed_mult - 1.0).abs() > 1e-6 {
+            let base_speed = if profile.speed_uu_s.is_finite() && profile.speed_uu_s > 0.0 {
+                profile.speed_uu_s
+            } else if profile.fire_kind == crate::weapon_firing_data::WeaponFireKind::RocketProjectile {
+                crate::weapon_firing_data::DEFAULT_ROCKET_SPEED_UU_S
+            } else {
+                crate::weapon_firing_data::DEFAULT_LIGHT_BULLET_SPEED_UU_S
+            };
+            profile.speed_uu_s = (base_speed * speed_mult).min(crate::projectiles::MAX_PROJECTILE_SPEED_UU_S);
+        }
+        profile
     }
 
     pub fn ammo(&self) -> Option<AmmoState> {
@@ -1538,16 +1652,23 @@ impl Gun {
                     *total = (*total - rounds_left).max(0);
                 }
             }
+            let card_damage = self.effective_damage().unwrap_or(stats.damage);
             self.pending_tediore_throw = Some(TedioreThrowRequest {
                 rounds_left,
-                card_damage: stats.damage,
+                card_damage,
                 element: stats.firing_profile.element,
                 status: stats.firing_profile.status,
                 spec: tediore,
             });
         }
 
-        let duration = stats.reload_time.filter(|t| t.is_finite() && *t > 0.0).unwrap_or(DEFAULT_RELOAD_TIME);
+        let base_duration = stats.reload_time.filter(|t| t.is_finite() && *t > 0.0).unwrap_or(DEFAULT_RELOAD_TIME);
+        let reload_mult = f64::from(self.skill_modifiers.reload_speed_mult);
+        let duration = if (reload_mult - 1.0).abs() > 1e-6 {
+            (base_duration / reload_mult).max(0.05)
+        } else {
+            base_duration
+        };
         let pct = if stats.reload_complete_percent.is_finite() {
             stats.reload_complete_percent.clamp(0.0, 1.0)
         } else {
@@ -1681,10 +1802,16 @@ impl Gun {
                 start_mult,
                 spin_pct,
             );
-            let cur_interval = if raw_interval.is_finite() && raw_interval >= 0.0 {
+            let base_cur_interval = if raw_interval.is_finite() && raw_interval >= 0.0 {
                 raw_interval
             } else {
                 stats.fire_interval.max(0.0)
+            };
+            let fire_rate_mult = f64::from(self.skill_modifiers.fire_rate_mult);
+            let cur_interval = if (fire_rate_mult - 1.0).abs() > 1e-6 {
+                (base_cur_interval / fire_rate_mult).max(1e-4)
+            } else {
+                base_cur_interval
             };
             let ended_multi_burst = self.burst.shot(burst_count);
             let next_delay = if ended_multi_burst && stats.burst_interval.is_finite() && stats.burst_interval > 0.0 {
@@ -1760,7 +1887,7 @@ impl Gun {
             range,
             range_source,
             hit,
-            damage: self.stats.as_ref().map(|s| s.damage).map_err(Clone::clone),
+            damage: self.effective_damage(),
             projectiles: self.stats.as_ref().ok().and_then(|s| s.projectiles),
         })
     }
@@ -1847,7 +1974,7 @@ impl Gun {
             range,
             range_source,
             pellets,
-            damage: self.stats.as_ref().map(|s| s.damage).map_err(Clone::clone),
+            damage: self.effective_damage(),
             ammo_spent,
             ammo_after: self.ammo,
         })
@@ -2319,5 +2446,86 @@ mod firing_profile_tests {
         let mut rng = GameRng::from_world_seed(99, ParityMode::Off);
         assert!(gun.step_combat(&col, &[], &mut rng, true, [0.0; 3], Rotator::default(), DT, 1).is_some());
         assert!(gun.spin_percent().is_finite());
+    }
+
+    #[test]
+    fn weapon_skill_modifiers_scale_fire_rate_reload_mag_damage_and_projectile_speed_and_reset_on_respec() {
+        let mut ws = WeaponStats::new(50.0, 0.25, Some(1.0), Some(3000.0));
+        ws.clip_size = Some(10);
+        ws.initial_clip = Some(10);
+        ws.initial_total_ammo = Some(100);
+        ws.reload_time = Some(2.0);
+        ws.firing_profile.speed_uu_s = 10_000.0;
+        let mut gun = Gun::new(Ok(ws));
+        assert_eq!(gun.skill_modifiers(), WeaponSkillModifiers::default());
+        assert_eq!(gun.ammo().unwrap().clip_size, 10);
+
+        let mods = WeaponSkillModifiers {
+            gun_damage_mult: 1.25,
+            fire_rate_mult: 2.0,
+            reload_speed_mult: 2.0,
+            mag_size_mult: 1.5,
+            projectile_speed_mult: 1.4,
+            crit_damage_mult: 1.3,
+            elemental_chance_mult: 1.2,
+        };
+        gun.set_skill_modifiers(mods);
+        assert_eq!(gun.skill_modifiers(), mods);
+        assert_eq!(gun.ammo().unwrap().clip_size, 15);
+        assert_eq!(gun.ammo().unwrap().in_clip, 10);
+        assert!((gun.effective_damage().unwrap() - 62.5).abs() < 1e-6);
+        assert!((gun.effective_firing_profile().speed_uu_s - 14_000.0).abs() < 1e-3);
+
+        // Reload fills up to scaled 15-round clip in half the base time (2.0 / 2.0 = 1.0 s).
+        assert!(gun.begin_reload());
+        assert!((gun.reload_state().unwrap().duration - 1.0).abs() < 1e-6);
+        let col = CollisionWorld::new(Vec::new());
+        let mut rng = GameRng::from_world_seed(77, ParityMode::Off);
+        for step in 1..=65u64 {
+            let _ = gun.step_combat(&col, &[], &mut rng, false, [0.0; 3], Rotator::default(), DT, step);
+        }
+        assert!(!gun.is_reloading());
+        assert_eq!(gun.ammo().unwrap().in_clip, 15);
+
+        // Fire rate 2.0x halves 0.25 s interval -> 0.125 s (~7.5 steps at 60 Hz) -> >= 4 shots in 30 steps.
+        let mut fired_damages = Vec::new();
+        for step in 66..=95u64 {
+            if let Some(shot) = gun.step_combat(&col, &[], &mut rng, true, [0.0; 3], Rotator::default(), DT, step) {
+                fired_damages.push(shot.damage.unwrap());
+            }
+        }
+        assert!(
+            fired_damages.len() >= 4,
+            "2x fire rate should fire >= 4 shots in 0.5 s, got {}",
+            fired_damages.len()
+        );
+        assert!(fired_damages.iter().all(|&d| (d - 62.5).abs() < 1e-6));
+
+        // Respec back to default (1.0x) restores base 10-round cap and clamps in_clip cleanly if above 10.
+        gun.sync_ammo(14, Some(90));
+        gun.set_skill_modifiers(WeaponSkillModifiers::default());
+        assert_eq!(gun.ammo().unwrap().clip_size, 10);
+        assert_eq!(gun.ammo().unwrap().in_clip, 10);
+        assert!((gun.effective_damage().unwrap() - 50.0).abs() < 1e-6);
+        assert!((gun.effective_firing_profile().speed_uu_s - 10_000.0).abs() < 1e-3);
+
+        // Non-finite modifiers are sanitized back to 1.0 safely.
+        gun.set_skill_modifiers(WeaponSkillModifiers {
+            gun_damage_mult: f32::NAN,
+            fire_rate_mult: f32::INFINITY,
+            reload_speed_mult: -5.0,
+            mag_size_mult: f32::NAN,
+            projectile_speed_mult: 0.0,
+            crit_damage_mult: f32::NEG_INFINITY,
+            elemental_chance_mult: 999.0,
+        });
+        let s = gun.skill_modifiers();
+        assert_eq!(s.gun_damage_mult, 1.0);
+        assert_eq!(s.fire_rate_mult, 1.0);
+        assert_eq!(s.reload_speed_mult, 0.1);
+        assert_eq!(s.mag_size_mult, 1.0);
+        assert_eq!(s.projectile_speed_mult, 0.1);
+        assert_eq!(s.crit_damage_mult, 1.0);
+        assert_eq!(s.elemental_chance_mult, 10.0);
     }
 }
