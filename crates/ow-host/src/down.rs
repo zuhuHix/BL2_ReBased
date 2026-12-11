@@ -1093,16 +1093,24 @@ impl HostPlayDownRuntime {
                 }
             }
             DownPhase::BleedingOut => {
-                // Full greyscale + deep tunnel + world_gain 0.24 -> 0.0 + black fade 0.0 -> 0.94 over last 40% (UNVERIFIED).
+                // Full greyscale + progressive tunnel + world_gain 0.56 -> 0.22 over first 70%
+                // so the 5.76s 3rd-person pull-back Death Camera over Sanctuary stays clearly
+                // visible before fading smoothly to black over the final 30% (UNVERIFIED).
                 let p = self.phase_progress();
-                let fade_t = smoothstep01((p - 0.60) / 0.40);
+                let fade_t = smoothstep01((p - 0.70) / 0.30);
+                let early_p = (p / 0.70).clamp(0.0, 1.0);
+                let world_gain = if p <= 0.70 {
+                    lerp(0.56, 0.22, smoothstep01(early_p))
+                } else {
+                    lerp(0.22, 0.0, fade_t)
+                };
                 DownPostProcessParams {
                     desaturation: 1.0,
-                    world_gain: lerp(0.24, 0.0, smoothstep01(p)),
-                    tunnel_vignette: 0.96,
-                    blur_strength: lerp(0.34, 0.45, p),
+                    world_gain,
+                    tunnel_vignette: lerp(0.50, 0.94, smoothstep01(p)),
+                    blur_strength: lerp(0.14, 0.42, p),
                     edge_tint_rgb: [0.40, 0.02, 0.02],
-                    edge_tint_strength: lerp(0.35, 0.0, p),
+                    edge_tint_strength: lerp(0.28, 0.0, p),
                     flash_rgb: [0.0, 0.0, 0.0],
                     flash_alpha: lerp(0.0, 0.94, fade_t),
                 }

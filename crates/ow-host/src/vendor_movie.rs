@@ -67,6 +67,24 @@ pub const DEFAULT_VENDOR_Y_ROTATION_DEG: f64 = 7.24;
 /// Maximum visible rows rendered inside the vendor scrollable list panel (`UNVERIFIED` host layout).
 pub const VENDOR_VISIBLE_ROWS: usize = 8;
 
+/// Maximum frames stepped while waiting for standalone `TwoPanelInterface.swf` (`owTPI`) to load
+/// in Ruffle (`tools/hud_overlay/vending_movie.js:213-219`; `UNVERIFIED` host bound).
+const VENDOR_TPI_BOOT_FRAMES: u32 = 24;
+
+/// Maximum frames stepped while waiting for `SharedWillowComponents.swf` (`owIcons`) to attach
+/// `item card - weapon type` (`tools/hud_overlay/vending_movie.js:220-227`; `UNVERIFIED` host bound).
+const VENDOR_ICONS_BOOT_FRAMES: u32 = 12;
+
+/// Vertical pixel gap between dynamically attached `inventory - cell` rows (`vending_movie.js`; `UNVERIFIED`).
+const VENDOR_ROW_GAP: f64 = 2.0;
+
+/// Fraction of cell height filled by the centered rarity-tinted type icon (`vending_movie.js`; `UNVERIFIED`).
+const VENDOR_ICON_FILL: f64 = 0.72;
+
+/// Horizontal shift applied to `owTPI.main.mainCard._x` so the Item Card sits cleanly left of
+/// `storagePanel` with a ~15 px gap and zero overlap (`UNVERIFIED` host layout calibration).
+const VENDOR_CARD_SHIFT_X: f64 = -170.0;
+
 /// Maximum Credits value pushed into `vendingMachine.credits` (`digit1..digit8`; `UNVERIFIED`).
 pub const MAX_VENDOR_DISPLAY_CREDITS: u32 = 99_999_999;
 
@@ -235,6 +253,43 @@ pub fn format_vendor_price(row: &VendorRowView) -> String {
     }
 }
 
+/// Infers the BL2 `item card - weapon type` frame label (`"Pistol"`, `"SMG"`, `"ar"`, `"Shotgun"`,
+/// `"Sniper"`, `"Rocket"`, `"Shield"`, `"Grenade"`, `"health"`) for a vendor row from its title,
+/// subtitle, and machine theme (`tools/hud_overlay/vending_movie.js:39-50`; `UNVERIFIED` stand-in).
+pub fn vendor_row_icon_frame(row: &VendorRowView, theme: VendorShopTheme) -> Option<&'static str> {
+    let hay = format!(
+        "{} {}",
+        row.title.to_ascii_lowercase(),
+        row.subtitle.to_ascii_lowercase()
+    );
+    if hay.contains("pistol") || hay.contains("repeater") || hay.contains("revolver") {
+        Some("Pistol")
+    } else if hay.contains("smg") || hay.contains("submachine") {
+        Some("SMG")
+    } else if hay.contains("shotgun") {
+        Some("Shotgun")
+    } else if hay.contains("sniper") {
+        Some("Sniper")
+    } else if hay.contains("launcher") || hay.contains("rocket") {
+        Some("Rocket")
+    } else if hay.contains("assault") || hay.contains("rifle") {
+        Some("ar")
+    } else if hay.contains("shield") {
+        Some("Shield")
+    } else if hay.contains("grenade") {
+        Some("Grenade")
+    } else if hay.contains("health") || hay.contains("med") || hay.contains("vial") || hay.contains("insta") {
+        Some("health")
+    } else {
+        match theme {
+            VendorShopTheme::Weapons => Some("Pistol"),
+            VendorShopTheme::Ammo => Some("Grenade"),
+            VendorShopTheme::Health => Some("health"),
+            VendorShopTheme::BlackMarket => Some("Pistol"),
+        }
+    }
+}
+
 /// Computes the top row index of a scrolling window of `visible_slots` rows keeping `selected`
 /// visible (`UNVERIFIED` host list scrolling).
 pub fn vendor_scroll_top(
@@ -391,13 +446,16 @@ pub struct Bl2VendorMovieDriver {
     booted: bool,
     boot_report: VendorBootReport,
     tpi_prefix: Option<String>,
+    icons_ready: bool,
+    card_home_x: Option<f64>,
     tilt: Menu3dTilt,
     player_eridium: u32,
     tab_override: Option<VendorMovieTab>,
     list_top: usize,
     row_serial: u64,
     drawn_row_clips: Vec<(usize, String)>,
-    last_toast: Option<String>,
+    drawn_icon_clips: Vec<String>,
+    last_toast: Option<(String, bool)>,
     hit_rects: Vec<VendorHitRect>,
     last_sync_key: Option<VendorSyncKey>,
     settle_frames_remaining: u8,
@@ -414,6 +472,8 @@ impl Bl2VendorMovieDriver {
             booted: false,
             boot_report: VendorBootReport::default(),
             tpi_prefix: None,
+            icons_ready: false,
+            card_home_x: None,
             tilt: Menu3dTilt::from_movie_pose(
                 DEFAULT_VENDOR_Y_ROTATION_DEG,
                 VENDOR_STAGE_WIDTH * 0.5,
@@ -424,6 +484,7 @@ impl Bl2VendorMovieDriver {
             list_top: 0,
             row_serial: 0,
             drawn_row_clips: Vec::new(),
+            drawn_icon_clips: Vec::new(),
             last_toast: None,
             hit_rects: Vec::new(),
             last_sync_key: None,
@@ -446,6 +507,12 @@ impl Bl2VendorMovieDriver {
     /// Clip availability detected during [`Self::boot`].
     pub const fn boot_report(&self) -> VendorBootReport {
         self.boot_report
+    }
+
+    /// Resolved `TwoPanelInterface` clip path prefix (`"owTPI.main"` on real BL2 SWFs,
+    /// `"twoPanelInterface"` on synthetic mocks, or `None` when absent).
+    pub fn tpi_prefix(&self) -> Option<&str> {
+        self.tpi_prefix.as_deref()
     }
 
     /// Current stage-space 3D perspective tilt matching `StatusMenu` (`1280x720`).
@@ -525,18 +592,21 @@ impl Bl2VendorMovieDriver {
             && (self.clip_exists(player, "vendingMachine.credits")?
                 || self.clip_exists(player, "vendingMachine.eridium")?);
 
-        // Prefer placed `twoPanelInterface` when hydrated; otherwise attempt Ruffle's standalone
-        // `loadMovie("../UI_TwoPanelInterface/TwoPanelInterface.swf")` fallback (`vending_movie.js`).
+        // Prefer a fully hydrated `twoPanelInterface` (both `storagePanel.list` and
+        // `mainCard.titleLine` present). On real BL2 `VendingMachineInterface.swf`, Ruffle does
+        // not resolve nested imports inside the placed `twoPanelInterface` stub, so hide it and
+        // load `../UI_TwoPanelInterface/TwoPanelInterface.swf` standalone into `owTPI`
+        // (`tools/hud_overlay/vending_movie.js:213-227`).
         let mut tpi_prefix: Option<String> = None;
-        if self.clip_exists(player, "twoPanelInterface.storagePanel")?
-            || self.clip_exists(player, "twoPanelInterface.header")?
-            || self.clip_exists(player, "twoPanelInterface.mainCard")?
+        if self.clip_exists(player, "twoPanelInterface.storagePanel.list")?
+            && self.clip_exists(player, "twoPanelInterface.mainCard.titleLine")?
         {
             tpi_prefix = Some("twoPanelInterface".to_string());
-        } else if self.clip_exists(player, "owTPI.main")? {
+        } else if self.clip_exists(player, "owTPI.main.storagePanel.list")?
+            && self.clip_exists(player, "owTPI.main.mainCard.titleLine")?
+        {
             tpi_prefix = Some("owTPI.main".to_string());
         } else if self.clip_exists(player, "twoPanelInterface")? {
-            // Try loading standalone TwoPanelInterface.swf into `owTPI` for real Ruffle playback.
             let _ = self.set_bool(player, "twoPanelInterface._visible", false);
             let _ = self.invoke_raw(
                 player,
@@ -550,18 +620,92 @@ impl Bl2VendorMovieDriver {
                     "../UI_TwoPanelInterface/TwoPanelInterface.swf".to_string(),
                 )],
             );
-            for _ in 0..6 {
+            for _ in 0..VENDOR_TPI_BOOT_FRAMES {
                 let _ = player.advance(self.movie, 1.0 / 24.0)?;
-                if self.clip_exists(player, "owTPI.main.storagePanel")?
-                    || self.clip_exists(player, "owTPI.main.header")?
+                if self.clip_exists(player, "owTPI.main.storagePanel.list")?
+                    && self.clip_exists(player, "owTPI.main.mainCard.titleLine")?
                 {
-                    tpi_prefix = Some("owTPI.main".to_string());
-                    break;
+                    let main_tf = self.get_number(player, "owTPI.main._totalframes")?;
+                    let main_cf = self.get_number(player, "owTPI.main._currentframe")?;
+                    let main_settled =
+                        !main_tf.is_finite() || main_tf <= 1.0 || (main_cf.is_finite() && main_cf >= main_tf);
+                    if main_settled {
+                        tpi_prefix = Some("owTPI.main".to_string());
+                        break;
+                    }
+                }
+            }
+            if tpi_prefix.is_none()
+                && self.clip_exists(player, "owTPI.main.storagePanel.list")?
+                && self.clip_exists(player, "owTPI.main.mainCard.titleLine")?
+            {
+                tpi_prefix = Some("owTPI.main".to_string());
+            }
+            if tpi_prefix.as_deref() == Some("owTPI.main") {
+                for clip in [
+                    "owTPI",
+                    "owTPI.main",
+                    "owTPI.main.storagePanel",
+                    "owTPI.main.mainCard",
+                    "vendingMachine",
+                    "vendingMachine.iotd",
+                ] {
+                    let _ = self.invoke_raw(
+                        player,
+                        &format!("{clip}.tweenEnd"),
+                        &[AsValue::Bool(true)],
+                    );
                 }
             }
             if tpi_prefix.is_none() {
+                // Synthetic mock without external `TwoPanelInterface.swf`: restore placed clip.
+                let _ = self.invoke_raw(player, "owTPI.removeMovieClip", &[]);
                 let _ = self.set_bool(player, "twoPanelInterface._visible", true);
-                tpi_prefix = Some("twoPanelInterface".to_string());
+                if self.clip_exists(player, "twoPanelInterface.storagePanel")?
+                    || self.clip_exists(player, "twoPanelInterface.header")?
+                    || self.clip_exists(player, "twoPanelInterface.mainCard")?
+                {
+                    tpi_prefix = Some("twoPanelInterface".to_string());
+                }
+            }
+        }
+
+        // Load `SharedWillowComponents.swf` into `owIcons` so we can attach rarity-tinted
+        // `item card - weapon type` icons over each stock cell and Item of the Day.
+        self.icons_ready = false;
+        if tpi_prefix.as_deref() == Some("owTPI.main") {
+            let _ = self.invoke_raw(
+                player,
+                "createEmptyMovieClip",
+                &[
+                    AsValue::String("owIcons".to_string()),
+                    AsValue::Number(6000.0),
+                ],
+            );
+            let _ = self.invoke_raw(
+                player,
+                "owIcons.loadMovie",
+                &[AsValue::String(
+                    "../SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+                )],
+            );
+            for _ in 0..VENDOR_ICONS_BOOT_FRAMES {
+                let _ = player.advance(self.movie, 1.0 / 24.0)?;
+                let _ = self.invoke_raw(
+                    player,
+                    "owIcons.attachMovie",
+                    &[
+                        AsValue::String("item card - weapon type".to_string()),
+                        AsValue::String("owProbe".to_string()),
+                        AsValue::Number(1.0),
+                    ],
+                );
+                if self.clip_exists(player, "owIcons.owProbe.tintClip")? {
+                    let _ = self.invoke_raw(player, "owIcons.owProbe.removeMovieClip", &[]);
+                    self.icons_ready = true;
+                    break;
+                }
+                let _ = self.invoke_raw(player, "owIcons.owProbe.removeMovieClip", &[]);
             }
         }
 
@@ -727,8 +871,22 @@ impl Bl2VendorMovieDriver {
             )
         };
 
-        // 1. Header & theme tint (`TwoPanelInterface` + `HeaderNavBar` + `StoragePanel`).
+        // 1. Header, hidden stock placeholders & theme tint (`TwoPanelInterface` + `HeaderNavBar` + `StoragePanel`).
         if let Some(tpi) = self.tpi_prefix.clone() {
+            if tpi == "owTPI.main" && self.clip_exists(player, "owTPI.dynamicBackgroundClip")? {
+                let _ = self.set_bool(player, "owTPI.dynamicBackgroundClip._visible", false);
+            }
+            for sub in [
+                "compareCard",
+                "playerPanel",
+                "storagePanel.list",
+                "storagePanel.pcSortButton",
+            ] {
+                let path = format!("{tpi}.{sub}");
+                if self.clip_exists(player, &path)? {
+                    let _ = self.set_bool(player, &format!("{path}._visible"), false);
+                }
+            }
             let _ = self.invoke_raw(
                 player,
                 &format!("{tpi}.SetHeader"),
@@ -746,6 +904,16 @@ impl Bl2VendorMovieDriver {
                 player,
                 &format!("{tpi}.SetActiveTab"),
                 &[AsValue::String(active_tab.header_side().to_string())],
+            );
+            let _ = self.invoke_raw(
+                player,
+                &format!("{tpi}.SetStorageInfoCardTitle"),
+                &[AsValue::String("STOCK".to_string())],
+            );
+            let _ = self.invoke_raw(
+                player,
+                &format!("{tpi}.SetStorageInfoCardData"),
+                &[AsValue::String(format!("{} ITEMS", view.rows.len()))],
             );
             if self.clip_exists(player, &format!("{tpi}.header"))? {
                 let _ = self.invoke_raw(
@@ -800,13 +968,16 @@ impl Bl2VendorMovieDriver {
             }
         }
 
-        // 3. Item of the Day (`vendingMachine.iotd`).
+        // 3. Scrollable item list rows (`{tpi}.storagePanel`) — clears previous dynamic cells + icons first.
         let featured_selected = active_tab == VendorMovieTab::Buy
             && view.featured.is_some()
             && view
                 .rows
                 .get(view.selected_index)
                 .is_some_and(|r| r.featured);
+        self.sync_list_rows(player, view, active_tab, theme, featured_selected)?;
+
+        // 4. Item of the Day (`vendingMachine.iotd`) — drawn after `sync_list_rows` so its icon stays in `owIcons`.
         if self.boot_report.has_iotd {
             let _ = self.invoke_raw(
                 player,
@@ -874,6 +1045,7 @@ impl Bl2VendorMovieDriver {
                         ),
                     );
                 }
+                self.draw_cell_icon(player, "vendingMachine.iotd.cell.hitTestClip", feat, theme)?;
             } else {
                 let _ = self.invoke_raw(
                     player,
@@ -895,22 +1067,29 @@ impl Bl2VendorMovieDriver {
                     "vendingMachine.iotd.SetSelected",
                     &[AsValue::Bool(false)],
                 );
+                if self.clip_exists(player, "vendingMachine.iotd.titleText")? {
+                    let _ = self.set_html_text(player, "vendingMachine.iotd.titleText", "");
+                }
+                if self.clip_exists(player, "vendingMachine.iotd.priceText")? {
+                    let _ = self.set_html_text(player, "vendingMachine.iotd.priceText", "");
+                }
             }
         }
-
-        // 4. Scrollable item list rows (`{tpi}.storagePanel`).
-        self.sync_list_rows(player, view, active_tab)?;
 
         // 5. Selected item card (`{tpi}.mainCard`).
         let selected_row = view
             .rows
             .get(view.selected_index)
             .or(view.featured.as_ref());
-        self.sync_item_card(player, selected_row, active_tab)?;
+        self.sync_item_card(player, selected_row, active_tab, theme)?;
 
         // 6. Feedback toast animation (`vendingMachine.feedback.Trigger`).
-        if self.last_toast != view.toast {
-            self.last_toast = view.toast.clone();
+        let next_toast = view
+            .toast
+            .as_ref()
+            .map(|msg| (msg.clone(), view.toast_is_error));
+        if self.last_toast != next_toast {
+            self.last_toast = next_toast;
             if let Some(ref msg) = view.toast
                 && self.boot_report.has_vending_machine
                 && self.clip_exists(player, "vendingMachine.feedback")?
@@ -958,6 +1137,8 @@ impl Bl2VendorMovieDriver {
         player: &mut RuffleMoviePlayer,
         view: &VendorOverlayView,
         active_tab: VendorMovieTab,
+        theme: VendorShopTheme,
+        featured_selected: bool,
     ) -> Result<(), MovieError> {
         let Some(tpi) = self.tpi_prefix.clone() else {
             return Ok(());
@@ -968,12 +1149,20 @@ impl Bl2VendorMovieDriver {
         }
 
         let rows_container = format!("{panel}.owRows");
-        // Clear previously attached dynamic cells so stale clips never linger.
+        // Clear previously attached dynamic cells & type icons so stale clips never linger.
         let prev_clips: Vec<(usize, String)> = std::mem::take(&mut self.drawn_row_clips);
         for (_, clip_name) in prev_clips {
             let _ = self.invoke_raw(
                 player,
                 &format!("{rows_container}.{clip_name}.removeMovieClip"),
+                &[],
+            );
+        }
+        let prev_icons: Vec<String> = std::mem::take(&mut self.drawn_icon_clips);
+        for icon_name in prev_icons {
+            let _ = self.invoke_raw(
+                player,
+                &format!("owIcons.{icon_name}.removeMovieClip"),
                 &[],
             );
         }
@@ -988,24 +1177,20 @@ impl Bl2VendorMovieDriver {
             ],
         );
 
-        self.list_top = vendor_scroll_top(
-            view.rows.len(),
-            view.selected_index,
-            self.list_top,
-            VENDOR_VISIBLE_ROWS,
-        );
-
-        let end = (self.list_top + VENDOR_VISIBLE_ROWS).min(view.rows.len());
-        let has_more_up = self.list_top > 0;
-        let has_more_down = end < view.rows.len();
-        if self.clip_exists(player, &format!("{panel}.moreUp"))? {
-            let _ = self.set_bool(player, &format!("{panel}.moreUp._visible"), has_more_up);
-        }
-        if self.clip_exists(player, &format!("{panel}.moreDown"))? {
-            let _ = self.set_bool(player, &format!("{panel}.moreDown._visible"), has_more_down);
-        }
-
         if is_empty {
+            self.list_top = 0;
+            if self.clip_exists(player, &format!("{panel}.moreUp"))? {
+                let _ = self.set_bool(player, &format!("{panel}.moreUp._visible"), false);
+            }
+            if self.clip_exists(player, &format!("{panel}.moreDown"))? {
+                let _ = self.set_bool(player, &format!("{panel}.moreDown._visible"), false);
+            }
+            for slot in 0..VENDOR_VISIBLE_ROWS {
+                let fixed_row = format!("{panel}.row{slot}");
+                if self.clip_exists(player, &fixed_row)? {
+                    let _ = self.set_bool(player, &format!("{fixed_row}._visible"), false);
+                }
+            }
             return Ok(());
         }
 
@@ -1019,6 +1204,8 @@ impl Bl2VendorMovieDriver {
 
         let list_x = self.get_number(player, &format!("{panel}.list._x"))?;
         let list_y = self.get_number(player, &format!("{panel}.list._y"))?;
+        let list_w = self.get_number(player, &format!("{panel}.list._width"))?;
+        let list_h = self.get_number(player, &format!("{panel}.list._height"))?;
         if list_x.is_finite() {
             let _ = self.set_number(player, &format!("{rows_container}._x"), list_x);
         }
@@ -1026,9 +1213,60 @@ impl Bl2VendorMovieDriver {
             let _ = self.set_number(player, &format!("{rows_container}._y"), list_y);
         }
 
+        // Measure a probe `inventory - cell` in its own local space to scale rows cleanly to
+        // `storagePanel.list._width` and compute visible row pitch (`vending_movie.js:341-348`).
+        let mut cell_layout: Option<(ClipBounds, f64, f64, usize)> = None;
+        if list_w.is_finite() && list_w > 1.0 && list_h.is_finite() && list_h > 1.0 {
+            self.row_serial = self.row_serial.wrapping_add(1);
+            let probe_name = format!("owProbe{}", self.row_serial);
+            let probe_path = format!("{rows_container}.{probe_name}");
+            let _ = self.invoke_raw(
+                player,
+                &format!("{rows_container}.attachMovie"),
+                &[
+                    AsValue::String("inventory - cell".to_string()),
+                    AsValue::String(probe_name),
+                    AsValue::Number(99.0),
+                ],
+            );
+            let probe_bounds = player.get_bounds_in(self.movie, &probe_path, &probe_path)?;
+            self.avm_calls_total += 1;
+            let _ = self.invoke_raw(player, &format!("{probe_path}.removeMovieClip"), &[]);
+            if let Some(cell) = probe_bounds
+                && cell.width() > 1.0
+                && cell.height() > 1.0
+            {
+                let scale = list_w / cell.width();
+                let pitch = cell.height() * scale + VENDOR_ROW_GAP;
+                if scale.is_finite() && scale > 0.01 && pitch.is_finite() && pitch > 1.0 {
+                    let fits = (((list_h + VENDOR_ROW_GAP) / pitch).floor() as usize).max(1);
+                    cell_layout = Some((cell, scale, pitch, fits));
+                }
+            }
+        }
+
+        let visible_cap = cell_layout.map_or(VENDOR_VISIBLE_ROWS, |(_, _, _, fits)| fits);
+        self.list_top = vendor_scroll_top(
+            view.rows.len(),
+            view.selected_index,
+            self.list_top,
+            visible_cap,
+        );
+
+        let end = (self.list_top + visible_cap).min(view.rows.len());
+        let has_more_up = self.list_top > 0;
+        let has_more_down = end < view.rows.len();
+        if self.clip_exists(player, &format!("{panel}.moreUp"))? {
+            let _ = self.set_bool(player, &format!("{panel}.moreUp._visible"), has_more_up);
+        }
+        if self.clip_exists(player, &format!("{panel}.moreDown"))? {
+            let _ = self.set_bool(player, &format!("{panel}.moreDown._visible"), has_more_down);
+        }
+
         for (slot, row_idx) in (self.list_top..end).enumerate() {
             let row = &view.rows[row_idx];
             let selected = row_idx == view.selected_index;
+            let cell_selected = !featured_selected && selected;
             let color_hex = rgb_f32_to_hex_u32(row.rarity_color);
             let alpha = if row.sold_out || !row.affordable {
                 UNAFFORDABLE_ROW_ALPHA
@@ -1052,18 +1290,26 @@ impl Bl2VendorMovieDriver {
 
             let dynamic_path = format!("{rows_container}.{clip_name}");
             if self.clip_exists(player, &dynamic_path)? {
-                let y = (slot as f64) * f64::from(FALLBACK_LIST_ROW_PITCH);
-                let _ = self.set_number(player, &format!("{dynamic_path}._y"), y);
+                if let Some((cell, scale, pitch, _)) = cell_layout {
+                    let y = (slot as f64) * pitch;
+                    let _ = self.set_number(player, &format!("{dynamic_path}._xscale"), scale * 100.0);
+                    let _ = self.set_number(player, &format!("{dynamic_path}._yscale"), scale * 100.0);
+                    let _ = self.set_number(player, &format!("{dynamic_path}._x"), -cell.x_min * scale);
+                    let _ = self.set_number(player, &format!("{dynamic_path}._y"), y - cell.y_min * scale);
+                } else {
+                    let y = (slot as f64) * f64::from(FALLBACK_LIST_ROW_PITCH);
+                    let _ = self.set_number(player, &format!("{dynamic_path}._y"), y);
+                }
                 let _ = self.set_number(player, &format!("{dynamic_path}._alpha"), alpha);
-                let _ = self.invoke_raw(
-                    player,
-                    &format!("{dynamic_path}.SetEmptyCell"),
-                    &[AsValue::Bool(false)],
-                );
                 let _ = self.invoke_raw(
                     player,
                     &format!("{dynamic_path}.SetSoldOut"),
                     &[AsValue::Bool(row.sold_out)],
+                );
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{dynamic_path}.SetEmptyCell"),
+                    &[AsValue::Bool(false)],
                 );
                 let _ = self.invoke_raw(
                     player,
@@ -1073,8 +1319,9 @@ impl Bl2VendorMovieDriver {
                 let _ = self.invoke_raw(
                     player,
                     &format!("{dynamic_path}.SetSelected"),
-                    &[AsValue::Bool(selected)],
+                    &[AsValue::Bool(cell_selected)],
                 );
+                self.draw_cell_icon(player, &format!("{dynamic_path}.hitTestClip"), row, theme)?;
                 self.drawn_row_clips.push((row_idx, clip_name));
             }
 
@@ -1120,11 +1367,78 @@ impl Bl2VendorMovieDriver {
         Ok(())
     }
 
+    fn draw_cell_icon(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        cell_path: &str,
+        row: &VendorRowView,
+        theme: VendorShopTheme,
+    ) -> Result<(), MovieError> {
+        if !self.icons_ready {
+            return Ok(());
+        }
+        let Some(frame) = vendor_row_icon_frame(row, theme) else {
+            return Ok(());
+        };
+        let Some(box_bounds) = self.read_bounds_root(player, cell_path)? else {
+            return Ok(());
+        };
+        if box_bounds.width() <= 1.0 || box_bounds.height() <= 1.0 {
+            return Ok(());
+        }
+        self.row_serial = self.row_serial.wrapping_add(1);
+        let name = format!("owIcon{}", self.row_serial);
+        let depth = 100.0 + ((self.row_serial % 10_000) as f64);
+        let icon_path = format!("owIcons.{name}");
+        let _ = self.invoke_raw(
+            player,
+            "owIcons.attachMovie",
+            &[
+                AsValue::String("item card - weapon type".to_string()),
+                AsValue::String(name.clone()),
+                AsValue::Number(depth),
+            ],
+        );
+        self.drawn_icon_clips.push(name);
+        let color_hex = rgb_f32_to_hex_u32(row.rarity_color);
+        let _ = self.invoke_raw(
+            player,
+            &format!("{icon_path}.SetFrameAndTint"),
+            &[
+                AsValue::String(frame.to_string()),
+                AsValue::Number(f64::from(color_hex)),
+            ],
+        );
+        let own = player.get_bounds_in(self.movie, &icon_path, &icon_path)?;
+        self.avm_calls_total += 1;
+        let Some(own) = own else {
+            return Ok(());
+        };
+        if own.width() <= 1.0 || own.height() <= 1.0 {
+            return Ok(());
+        }
+        let sx = (box_bounds.width() * 0.80) / own.width();
+        let sy = (box_bounds.height() * VENDOR_ICON_FILL) / own.height();
+        let scale = sx.min(sy);
+        if scale.is_finite() && scale > 0.01 {
+            let _ = self.set_number(player, &format!("{icon_path}._xscale"), scale * 100.0);
+            let _ = self.set_number(player, &format!("{icon_path}._yscale"), scale * 100.0);
+            let cx = 0.5 * (box_bounds.x_min + box_bounds.x_max)
+                - 0.5 * (own.x_min + own.x_max) * scale;
+            let cy = 0.5 * (box_bounds.y_min + box_bounds.y_max)
+                - 0.5 * (own.y_min + own.y_max) * scale;
+            let _ = self.set_number(player, &format!("{icon_path}._x"), cx);
+            let _ = self.set_number(player, &format!("{icon_path}._y"), cy);
+        }
+        Ok(())
+    }
+
     fn sync_item_card(
         &mut self,
         player: &mut RuffleMoviePlayer,
         item: Option<&VendorRowView>,
         active_tab: VendorMovieTab,
+        theme: VendorShopTheme,
     ) -> Result<(), MovieError> {
         let Some(tpi) = self.tpi_prefix.clone() else {
             return Ok(());
@@ -1134,6 +1448,23 @@ impl Bl2VendorMovieDriver {
             return Ok(());
         }
 
+        if self.card_home_x.is_none() {
+            let x = self.get_number(player, &format!("{card}._x"))?;
+            if x.is_finite() {
+                self.card_home_x = Some(x);
+            }
+        }
+        if tpi == "owTPI.main"
+            && let Some(home_x) = self.card_home_x
+        {
+            let _ = self.set_number(
+                player,
+                &format!("{card}._x"),
+                home_x + VENDOR_CARD_SHIFT_X,
+            );
+        }
+
+        let _ = self.set_bool(player, &format!("{card}._visible"), item.is_some());
         let _ = self.invoke_raw(
             player,
             &format!("{card}.SetVisible_"),
@@ -1149,6 +1480,24 @@ impl Bl2VendorMovieDriver {
             &format!("{card}.SetBackgroundStyle"),
             &[AsValue::String("highlight".to_string())],
         );
+        let icon_frame = vendor_row_icon_frame(item, theme);
+        if self.clip_exists(player, &format!("{card}.typeIcon"))? {
+            let _ = self.set_bool(
+                player,
+                &format!("{card}.typeIcon._visible"),
+                icon_frame.is_some(),
+            );
+            if let Some(frame) = icon_frame {
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{card}.typeIcon.SetFrameAndTint"),
+                    &[
+                        AsValue::String(frame.to_string()),
+                        AsValue::Number(f64::from(color_hex)),
+                    ],
+                );
+            }
+        }
         let _ = self.invoke_raw(
             player,
             &format!("{card}.SetTitle"),
@@ -1314,8 +1663,10 @@ impl Bl2VendorMovieDriver {
         // 2. Item of the Day panel.
         if view.featured.is_some() {
             let live = if self.boot_report.has_iotd {
-                self.read_bounds_root(player, "vendingMachine.iotd.cell.hitTestClip")?
-                    .or(self.read_bounds_root(player, "vendingMachine.iotd")?)
+                match self.read_bounds_root(player, "vendingMachine.iotd.cell.hitTestClip")? {
+                    Some(b) => Some(b),
+                    None => self.read_bounds_root(player, "vendingMachine.iotd")?,
+                }
             } else {
                 None
             };
@@ -1843,6 +2194,16 @@ mod tests {
         assert!(tip.contains("size=\"15\""));
         assert!(tip.contains("[Q] Switch Tab"));
         assert!(tip.contains("[Escape] Close"));
+
+        let mut row = make_synthetic_view(VendorTab::Buy, 0).rows.remove(0);
+        row.title = "Synth Pistol".to_string();
+        assert_eq!(vendor_row_icon_frame(&row, VendorShopTheme::Weapons), Some("Pistol"));
+        row.title = "Synth SMG".to_string();
+        assert_eq!(vendor_row_icon_frame(&row, VendorShopTheme::Weapons), Some("SMG"));
+        row.title = "Synth Shield".to_string();
+        assert_eq!(vendor_row_icon_frame(&row, VendorShopTheme::Health), Some("Shield"));
+        row.title = "Synth Grenade Mod".to_string();
+        assert_eq!(vendor_row_icon_frame(&row, VendorShopTheme::Ammo), Some("Grenade"));
     }
 
     #[test]
@@ -1951,6 +2312,30 @@ mod tests {
         assert_eq!(
             player.get_variable(handle, "rec_fb_frame").unwrap(),
             AsValue::String("sold".to_string())
+        );
+
+        // Same toast text with flipped `toast_is_error = true` must re-trigger `"bad"` feedback.
+        sell_view.toast_is_error = true;
+        assert!(driver.sync_view(&mut player, &sell_view).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "rec_fb_frame").unwrap(),
+            AsValue::String("bad".to_string())
+        );
+
+        // Empty row list must hide previously visible fixed synthetic rows (`row0`, `row1`).
+        sell_view.rows.clear();
+        assert!(driver.sync_view(&mut player, &sell_view).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.storagePanel.row0._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.storagePanel.row1._visible")
+                .unwrap(),
+            AsValue::Bool(false)
         );
     }
 
@@ -2068,7 +2453,48 @@ mod tests {
         assert!(report.has_vending_machine, "expected vendingMachine clip");
         assert!(report.has_iotd, "expected vendingMachine.iotd clip");
         assert!(report.has_currency, "expected currency clips");
+        assert_eq!(
+            driver.tpi_prefix(),
+            Some("owTPI.main"),
+            "real VendingMachineInterface.swf must load standalone TwoPanelInterface.swf into owTPI.main"
+        );
+        assert!(report.has_header, "expected owTPI.main.header clip");
+        assert!(report.has_item_card, "expected owTPI.main.mainCard clip");
         let view = make_synthetic_view(VendorTab::Buy, 0);
         assert!(driver.sync_view_with_currency(&mut player, &view, 5).unwrap());
+        assert!(
+            !driver.drawn_row_clips.is_empty(),
+            "expected dynamic inventory - cell stock rows attached in owTPI.main.storagePanel.owRows"
+        );
+        let first_clip = driver.drawn_row_clips[0].1.clone();
+        let row_path = format!("owTPI.main.storagePanel.owRows.{first_clip}");
+        let hit_path = format!("{row_path}.hitTestClip");
+        let b_hit_0 = player
+            .get_bounds_in(handle, &hit_path, "_root")
+            .unwrap()
+            .expect("first row hitTestClip bounds");
+        let b_card_0 = player
+            .get_bounds_in(handle, "owTPI.main.mainCard", "_root")
+            .unwrap()
+            .expect("mainCard bounds");
+        let b_panel_0 = player
+            .get_bounds_in(handle, "owTPI.main.storagePanel", "_root")
+            .unwrap()
+            .expect("storagePanel bounds");
+        let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+        let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+        let b_hit_2 = player
+            .get_bounds_in(handle, &hit_path, "_root")
+            .unwrap()
+            .expect("settled row hitTestClip bounds");
+        assert!(
+            (b_hit_0.x_min - b_hit_2.x_min).abs() < 2.0
+                && (b_hit_0.y_min - b_hit_2.y_min).abs() < 2.0,
+            "owTPI.main must be settled before icons are placed: f0={b_hit_0:?} f2={b_hit_2:?}"
+        );
+        assert!(
+            b_card_0.x_max <= b_panel_0.x_min,
+            "mainCard must sit cleanly left of storagePanel without overlap: card={b_card_0:?} panel={b_panel_0:?}"
+        );
     }
 }
