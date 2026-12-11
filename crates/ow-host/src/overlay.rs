@@ -40,6 +40,9 @@ pub struct Rect {
     pub srgb: [u8; 4],
 }
 
+/// Alias for [`Rect`] shared by overlay banner helpers (`rects_down_state_overlay`, `rects_status_toast`).
+pub type OverlayRect = Rect;
+
 impl Rect {
     pub fn new(x0: f32, y0: f32, x1: f32, y1: f32, srgb: [u8; 4]) -> Rect {
         Rect { x0, y0, x1, y1, srgb }
@@ -99,6 +102,17 @@ const INV_SWAP_BANNER_BG: [u8; 4] = [64, 46, 12, 242];
 const INV_FAV_BG: [u8; 4] = [78, 60, 14, 235];
 const INV_JUNK_BG: [u8; 4] = [96, 28, 32, 235];
 const INV_DIM_BORDER: [u8; 4] = [44, 66, 88, 220];
+const DOWN_BANNER_BG: [u8; 4] = [18, 12, 14, 224];
+const DOWN_FFYL_BORDER: [u8; 4] = [235, 160, 36, 245];
+const DOWN_FFYL_BAR_BG: [u8; 4] = [34, 22, 20, 235];
+const DOWN_FFYL_BAR_FILL: [u8; 4] = [238, 134, 34, 255];
+const DOWN_NEWU_BG: [u8; 4] = [10, 18, 28, 228];
+const DOWN_NEWU_BORDER: [u8; 4] = [68, 204, 238, 245];
+const DOWN_SW_BG: [u8; 4] = [16, 26, 18, 228];
+const DOWN_SW_BORDER: [u8; 4] = [250, 204, 52, 255];
+const TOAST_BG: [u8; 4] = [12, 18, 28, 224];
+const TOAST_BORDER: [u8; 4] = [68, 204, 238, 240];
+const TOAST_ACCENT: [u8; 4] = [250, 204, 52, 255];
 
 fn linear_channel_to_srgb_u8(linear: f32) -> u8 {
     if !linear.is_finite() || linear <= 0.0 {
@@ -315,6 +329,203 @@ fn fit_text(text: &str, max_chars: usize) -> String {
     } else {
         text.chars().take(max_chars).collect()
     }
+}
+
+fn clamp_rects_to_viewport(rects: &mut Vec<OverlayRect>, width: u32, height: u32) {
+    let (w, h) = (width as f32, height as f32);
+    rects.retain_mut(|r| {
+        if !(r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite()) {
+            return false;
+        }
+        r.x0 = r.x0.clamp(0.0, w);
+        r.x1 = r.x1.clamp(0.0, w);
+        r.y0 = r.y0.clamp(0.0, h);
+        r.y1 = r.y1.clamp(0.0, h);
+        r.x1 > r.x0 && r.y1 > r.y0
+    });
+}
+
+/// Builds a crisp centered upper-middle Fight-For-Your-Life, New-U Reconstruction, or Second Wind overlay banner
+/// (lane SL2-PLAY-FFYL-RESPAWN-HUD; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host UI stand-in).
+///
+/// Positioned above the crosshair and below [`rects_status_toast`] so banners do not overlap. Returns an empty
+/// `Vec` when `phase == DownPhase::Alive && !second_wind_active` or when either viewport dimension is `0`.
+pub fn rects_down_state_overlay(
+    width: u32,
+    height: u32,
+    phase: DownPhase,
+    ffyl_ratio: Option<f32>,
+    second_wind_active: bool,
+) -> Vec<OverlayRect> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let (w, h) = (width as f32, height as f32);
+    let scale: f32 = if width >= 960 {
+        2.0
+    } else if width >= 480 {
+        1.5
+    } else {
+        1.0
+    };
+    let char_adv = 6.0 * scale;
+    let glyph_h = 7.0 * scale;
+    let pad_x = (16.0_f32 * (scale / 2.0)).max(6.0);
+    let pad_y = (10.0_f32 * (scale / 2.0)).max(4.0);
+
+    let mut out = Vec::with_capacity(96);
+
+    match phase {
+        DownPhase::Alive => {
+            if !second_wind_active {
+                return Vec::new();
+            }
+            let title = "SECOND WIND!";
+            let max_w = (w * 0.72).max(16.0).min(w);
+            let max_chars = (((max_w - pad_x * 2.0).max(char_adv) + scale) / char_adv)
+                .floor()
+                .max(1.0) as usize;
+            let fitted = fit_text(title, max_chars);
+            let text_w = ((fitted.chars().count() as f32) * char_adv - scale).max(0.0);
+            let banner_w = (text_w + pad_x * 2.0).clamp(16.0_f32.min(w), max_w);
+            let banner_h = (glyph_h + pad_y * 2.0).min(h);
+            let x0 = ((w - banner_w) * 0.5).max(0.0);
+            let x1 = (x0 + banner_w).min(w);
+            let y0 = (h * 0.18).clamp(8.0, 150.0).min((h - banner_h).max(0.0));
+            let y1 = (y0 + banner_h).min(h);
+
+            out.push(Rect::new(x0, y0, x1, y1, DOWN_SW_BG));
+            out.push(Rect::new(x0, y0, x1, y0 + 2.0, DOWN_SW_BORDER));
+            out.push(Rect::new(x0, y1 - 2.0, x1, y1, DOWN_SW_BORDER));
+            out.push(Rect::new(x0, y0, x0 + 4.0, y1, DOWN_SW_BORDER));
+            out.push(Rect::new(x1 - 4.0, y0, x1, y1, DOWN_SW_BORDER));
+
+            let tx = x0 + ((x1 - x0) - text_w) * 0.5;
+            let ty = y0 + ((y1 - y0) - glyph_h) * 0.5;
+            push_bitmap_text(&mut out, tx, ty, scale, &fitted, DOWN_SW_BORDER);
+        }
+        DownPhase::Downed => {
+            let ratio = ffyl_ratio
+                .filter(|r| r.is_finite())
+                .map(|r| r.clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            let title = "FIGHT FOR YOUR LIFE!";
+            let max_w = (w * 0.78).max(20.0).min(w);
+            let max_chars = (((max_w - pad_x * 2.0).max(char_adv) + scale) / char_adv)
+                .floor()
+                .max(1.0) as usize;
+            let fitted = fit_text(title, max_chars);
+            let text_w = ((fitted.chars().count() as f32) * char_adv - scale).max(0.0);
+            let min_bar_banner = (w * 0.34).min(360.0).min(max_w);
+            let banner_w = (text_w + pad_x * 2.0).max(min_bar_banner).min(max_w);
+            let bar_h = (10.0 * (scale / 2.0)).max(4.0);
+            let bar_gap = (8.0 * (scale / 2.0)).max(3.0);
+            let banner_h = (pad_y * 2.0 + glyph_h + bar_gap + bar_h).min(h);
+            let x0 = ((w - banner_w) * 0.5).max(0.0);
+            let x1 = (x0 + banner_w).min(w);
+            let y0 = (h * 0.18).clamp(8.0, 150.0).min((h - banner_h).max(0.0));
+            let y1 = (y0 + banner_h).min(h);
+
+            out.push(Rect::new(x0, y0, x1, y1, DOWN_BANNER_BG));
+            out.push(Rect::new(x0, y0, x1, y0 + 2.0, DOWN_FFYL_BORDER));
+            out.push(Rect::new(x0, y1 - 2.0, x1, y1, DOWN_FFYL_BORDER));
+            out.push(Rect::new(x0, y0, x0 + 4.0, y1, DOWN_FFYL_BORDER));
+
+            let tx = x0 + ((x1 - x0) - text_w) * 0.5;
+            let ty = y0 + pad_y;
+            push_bitmap_text(&mut out, tx, ty, scale, &fitted, DOWN_FFYL_BORDER);
+
+            let bx0 = (x0 + pad_x).min(x1);
+            let bx1 = (x1 - pad_x).max(bx0);
+            let by0 = (ty + glyph_h + bar_gap).min(y1);
+            let by1 = (by0 + bar_h).min(y1 - 2.0).max(by0);
+            let bar_w = (bx1 - bx0).max(0.0);
+            if bar_w > 0.0 && by1 > by0 {
+                out.push(Rect::new(bx0, by0, bx1, by1, DOWN_FFYL_BAR_BG));
+                if ratio > 0.0 {
+                    let fill_w = (bar_w * ratio).clamp(1.0_f32.min(bar_w), bar_w);
+                    out.push(Rect::new(bx0, by0, bx0 + fill_w, by1, DOWN_FFYL_BAR_FILL));
+                }
+            }
+        }
+        DownPhase::BleedingOut | DownPhase::Respawning => {
+            let title = "NEW-U RECONSTRUCTION...";
+            let max_w = (w * 0.78).max(20.0).min(w);
+            let max_chars = (((max_w - pad_x * 2.0).max(char_adv) + scale) / char_adv)
+                .floor()
+                .max(1.0) as usize;
+            let fitted = fit_text(title, max_chars);
+            let text_w = ((fitted.chars().count() as f32) * char_adv - scale).max(0.0);
+            let banner_w = (text_w + pad_x * 2.0).clamp(20.0_f32.min(w), max_w);
+            let banner_h = (glyph_h + pad_y * 2.0).min(h);
+            let x0 = ((w - banner_w) * 0.5).max(0.0);
+            let x1 = (x0 + banner_w).min(w);
+            let y0 = (h * 0.18).clamp(8.0, 150.0).min((h - banner_h).max(0.0));
+            let y1 = (y0 + banner_h).min(h);
+
+            out.push(Rect::new(x0, y0, x1, y1, DOWN_NEWU_BG));
+            out.push(Rect::new(x0, y0, x1, y0 + 2.0, DOWN_NEWU_BORDER));
+            out.push(Rect::new(x0, y1 - 2.0, x1, y1, DOWN_NEWU_BORDER));
+            out.push(Rect::new(x0, y0, x0 + 4.0, y1, DOWN_NEWU_BORDER));
+
+            let tx = x0 + ((x1 - x0) - text_w) * 0.5;
+            let ty = y0 + ((y1 - y0) - glyph_h) * 0.5;
+            push_bitmap_text(&mut out, tx, ty, scale, &fitted, DOWN_NEWU_BORDER);
+        }
+    }
+
+    clamp_rects_to_viewport(&mut out, width, height);
+    out
+}
+
+/// Builds a concise top-center status toast strip (e.g. mission accepted / completed; lane SL2-PLAY-FFYL-RESPAWN-HUD;
+/// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host UI stand-in).
+///
+/// Returns an empty `Vec` when `text` is blank or either viewport dimension is `0`.
+pub fn rects_status_toast(width: u32, height: u32, text: &str) -> Vec<OverlayRect> {
+    let trimmed = text.trim();
+    if width == 0 || height == 0 || trimmed.is_empty() {
+        return Vec::new();
+    }
+    let (w, h) = (width as f32, height as f32);
+    let scale: f32 = if width >= 960 {
+        2.0
+    } else if width >= 480 {
+        1.5
+    } else {
+        1.0
+    };
+    let char_adv = 6.0 * scale;
+    let glyph_h = 7.0 * scale;
+    let pad_x = (14.0_f32 * (scale / 2.0)).max(6.0);
+    let pad_y = (8.0_f32 * (scale / 2.0)).max(4.0);
+
+    let max_w = (w * 0.76).max(16.0).min(w);
+    let max_chars = (((max_w - pad_x * 2.0).max(char_adv) + scale) / char_adv)
+        .floor()
+        .max(1.0) as usize;
+    let fitted = fit_text(trimmed, max_chars);
+    let text_w = ((fitted.chars().count() as f32) * char_adv - scale).max(0.0);
+    let banner_w = (text_w + pad_x * 2.0).clamp(16.0_f32.min(w), max_w);
+    let banner_h = (glyph_h + pad_y * 2.0).min(h);
+
+    let x0 = ((w - banner_w) * 0.5).max(0.0);
+    let x1 = (x0 + banner_w).min(w);
+    let y0 = (h * 0.05).clamp(4.0, 44.0).min((h - banner_h).max(0.0));
+    let y1 = (y0 + banner_h).min(h);
+
+    let mut out = Vec::with_capacity(64);
+    out.push(Rect::new(x0, y0, x1, y1, TOAST_BG));
+    out.push(Rect::new(x0, y0, x1, y0 + 2.0, TOAST_BORDER));
+    out.push(Rect::new(x0, y1 - 1.0, x1, y1, TOAST_BORDER));
+    out.push(Rect::new(x0, y0, x0 + 4.0, y1, TOAST_ACCENT));
+
+    let tx = x0 + ((x1 - x0) - text_w) * 0.5;
+    let ty = y0 + ((y1 - y0) - glyph_h) * 0.5;
+    push_bitmap_text(&mut out, tx, ty, scale, &fitted, HUD_TEXT_MAIN);
+
+    clamp_rects_to_viewport(&mut out, width, height);
+    out
 }
 
 /// Builds a crisp Borderlands-style interactive Vending Machine shop overlay (dark-slate panel, cyan/amber borders,
@@ -2242,5 +2453,113 @@ mod tests {
 
         // Tiny viewport refuses cleanly without panicking.
         assert!(rects_inventory_overlay(200, 150, &compare_view, false).is_empty());
+    }
+
+    fn assert_valid_overlay_bounds(rects: &[OverlayRect], width: u32, height: u32) {
+        let (w, h) = (width as f32, height as f32);
+        for r in rects {
+            assert!(
+                r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite(),
+                "non-finite rect {r:?}"
+            );
+            assert!(
+                r.x0 >= 0.0 && r.x0 < r.x1 && r.x1 <= w,
+                "invalid x bounds {r:?} for width {w}"
+            );
+            assert!(
+                r.y0 >= 0.0 && r.y0 < r.y1 && r.y1 <= h,
+                "invalid y bounds {r:?} for height {h}"
+            );
+        }
+    }
+
+    #[test]
+    fn rects_down_state_overlay_covers_all_phases_ratios_and_bounds() {
+        // Alive without Second Wind or zero viewport returns empty.
+        assert!(rects_down_state_overlay(1280, 720, DownPhase::Alive, None, false).is_empty());
+        assert!(rects_down_state_overlay(1280, 720, DownPhase::Alive, Some(0.5), false).is_empty());
+        assert!(rects_down_state_overlay(0, 720, DownPhase::Downed, Some(0.5), false).is_empty());
+        assert!(rects_down_state_overlay(1280, 0, DownPhase::Downed, Some(0.5), false).is_empty());
+
+        // Downed renders FFYL banner + scaled progress bar; NaN/Inf/out-of-range ratios stay safe.
+        let full = rects_down_state_overlay(1280, 720, DownPhase::Downed, Some(1.0), false);
+        let half = rects_down_state_overlay(1280, 720, DownPhase::Downed, Some(0.5), false);
+        let zero = rects_down_state_overlay(1280, 720, DownPhase::Downed, Some(0.0), false);
+        let nan = rects_down_state_overlay(1280, 720, DownPhase::Downed, Some(f32::NAN), false);
+        let inf = rects_down_state_overlay(1280, 720, DownPhase::Downed, Some(f32::INFINITY), false);
+        let over = rects_down_state_overlay(1280, 720, DownPhase::Downed, Some(2.5), false);
+        let neg = rects_down_state_overlay(1280, 720, DownPhase::Downed, Some(-1.0), false);
+
+        for set in [&full, &half, &zero, &nan, &inf, &over, &neg] {
+            assert!(set.len() > 20, "expected FFYL banner + bar + glyphs");
+            assert_valid_overlay_bounds(set, 1280, 720);
+            assert!(set.iter().any(|r| r.srgb == DOWN_FFYL_BAR_BG));
+        }
+
+        let fill_w = |rs: &[OverlayRect]| -> Option<f32> {
+            rs.iter().find(|r| r.srgb == DOWN_FFYL_BAR_FILL).map(|r| r.x1 - r.x0)
+        };
+        let w_full = fill_w(&full).expect("full bar fill");
+        let w_half = fill_w(&half).expect("half bar fill");
+        let w_over = fill_w(&over).expect("clamped over-1 bar fill");
+        assert!((w_half - w_full * 0.5).abs() < 1.0, "half={w_half} full={w_full}");
+        assert!((w_over - w_full).abs() < 1e-3, "over={w_over} full={w_full}");
+        assert_eq!(fill_w(&zero), None);
+        assert_eq!(fill_w(&nan), None);
+        assert_eq!(fill_w(&inf), None);
+        assert_eq!(fill_w(&neg), None);
+
+        // Centered horizontally.
+        let bg = full[0];
+        assert!(((bg.x0 + bg.x1) * 0.5 - 640.0).abs() < 1.0);
+
+        // BleedingOut and Respawning emit New-U Reconstruction banners.
+        for phase in [DownPhase::BleedingOut, DownPhase::Respawning] {
+            let rs = rects_down_state_overlay(1280, 720, phase, None, false);
+            assert!(rs.len() > 20);
+            assert_valid_overlay_bounds(&rs, 1280, 720);
+            assert!(rs.iter().any(|r| r.srgb == DOWN_NEWU_BORDER));
+        }
+
+        // Alive + second_wind_active emits Second Wind banner.
+        let sw = rects_down_state_overlay(1280, 720, DownPhase::Alive, None, true);
+        assert!(sw.len() > 20);
+        assert_valid_overlay_bounds(&sw, 1280, 720);
+        assert!(sw.iter().any(|r| r.srgb == DOWN_SW_BORDER));
+
+        // Small viewport still clamps cleanly within bounds.
+        let tiny = rects_down_state_overlay(160, 90, DownPhase::Downed, Some(0.6), false);
+        assert!(!tiny.is_empty());
+        assert_valid_overlay_bounds(&tiny, 160, 90);
+    }
+
+    #[test]
+    fn rects_status_toast_renders_top_center_strip_and_clamps_bounds() {
+        assert!(rects_status_toast(1280, 720, "").is_empty());
+        assert!(rects_status_toast(1280, 720, "   \t\n").is_empty());
+        assert!(rects_status_toast(0, 720, "MISSION ACCEPTED").is_empty());
+        assert!(rects_status_toast(1280, 0, "MISSION ACCEPTED").is_empty());
+
+        let toast = rects_status_toast(1280, 720, "MISSION ACCEPTED: SYNTH");
+        assert!(toast.len() > 20);
+        assert_valid_overlay_bounds(&toast, 1280, 720);
+        assert!(toast.iter().any(|r| r.srgb == TOAST_BG));
+        assert!(toast.iter().any(|r| r.srgb == TOAST_ACCENT));
+
+        // Top-center and non-overlapping with the down-state banner below it.
+        let toast_bg = toast[0];
+        let down = rects_down_state_overlay(1280, 720, DownPhase::Downed, Some(0.75), false);
+        let down_bg = down[0];
+        assert!(((toast_bg.x0 + toast_bg.x1) * 0.5 - 640.0).abs() < 1.0);
+        assert!(toast_bg.y1 < down_bg.y0, "toast {toast_bg:?} must stay above down banner {down_bg:?}");
+
+        // Long toast on a narrow viewport fits and clamps strictly inside bounds.
+        let long = rects_status_toast(
+            240,
+            160,
+            "VERY LONG SYNTHETIC STATUS TOAST MESSAGE THAT MUST TRUNCATE CLEANLY INSIDE VIEWPORT",
+        );
+        assert!(!long.is_empty());
+        assert_valid_overlay_bounds(&long, 240, 160);
     }
 }
