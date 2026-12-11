@@ -6393,6 +6393,7 @@ fn sync_status_menu_views_with_mission(
                 tracked_missions,
                 player_level: raw_level,
                 xp_percent: 0,
+                ..Default::default()
             });
         }
     }

@@ -55,7 +55,9 @@ pub const DEFAULT_MAP_Y_ROTATION_DEG: f64 = 7.24;
 /// Unreal units per tactical map movie unit (`docs/verification/HUD_MINIMAP.md`).
 pub const UU_PER_MOVIE_UNIT: f64 = 128.0;
 
-/// Minimum map movie scale percent (`StatusMenuMapGFxObject.MinScale`; `UNVERIFIED`).
+/// Minimum / default Sanctuary tactical map scale percent (`placeholder_xs = 135.0,
+/// placeholder_ys = 135.0` confirmed live on `Borderlands2.exe` `StatusMenuExGFxMovie` Frame 6,
+/// 2026-12-11).
 pub const MAP_MIN_SCALE: f64 = 135.0;
 
 /// Maximum map movie scale percent (`StatusMenuMapGFxObject.MaxScale`; `UNVERIFIED`).
@@ -88,13 +90,16 @@ pub fn resolve_map_movie_url(raw_url: &str) -> String {
     raw_url.to_string()
 }
 
-/// Host PC tooltip hint string replacing unresolved `$<StringAliasMap:map_bar>` (`UNVERIFIED`).
+/// Live PC tooltip hint string observed on `Borderlands2.exe` `StatusMenuExGFxMovie` `"map"`
+/// frame (2026-12-11), replacing unresolved `$<StringAliasMap:map_bar>`.
 pub const MAP_FALLBACK_TOOLTIP_HINT: &str =
-    "[+/-] Zoom   [Arrows] Pan   [Q] Legend   [Esc] Close";
+    "[Enter] Waypoint   [+/-] Zoom   [Q] Legend   [Escape] Close";
 
 /// Default tooltip text colour when the movie's tooltips field has no readable `COLOR`
-/// (confirmed `#A4E8F3` at `SIZE="15"` in live `Borderlands2.exe` `StatusMenuExGFxMovie`, 2026-12-11).
+/// (confirmed `#A4E8F3` at `SIZE="15"`, `LEADING="-2"` in live `Borderlands2.exe`
+/// `StatusMenuExGFxMovie`, 2026-12-11).
 const MAP_TOOLTIP_DEFAULT_HEX: &str = "#A4E8F3";
+const MAP_TOOLTIP_LEADING: i32 = -2;
 
 // ------------------------------------------------------------------------------------------------ pure projection & clamping helpers
 
@@ -175,7 +180,8 @@ pub fn landmark_frame_for_kind(kind: &str) -> Option<&'static str> {
 }
 
 /// Replaces unresolved `$<StringAliasMap:map_bar>` and `FACE="WillowBody"` inside the movie's
-/// `tooltips.tooltips.htmlText` with escaped `$WillowBody` PC hint text (`UNVERIFIED`).
+/// `tooltips.tooltips.htmlText` with escaped `$WillowBody` PC hint text (`#A4E8F3`, `SIZE="15"`,
+/// `LEADING="-2"` confirmed live on `Borderlands2.exe` `StatusMenuExGFxMovie` Frame 6, 2026-12-11).
 pub fn format_map_tooltip_html(existing_html: &str, hint_text: &str) -> String {
     let escaped = escape_flash_html(hint_text);
     if existing_html.contains("StringAliasMap:map_bar") {
@@ -186,10 +192,13 @@ pub fn format_map_tooltip_html(existing_html: &str, hint_text: &str) -> String {
         out = out
             .replace("$&lt;StringAliasMap:map_bar&gt;", &escaped)
             .replace("$<StringAliasMap:map_bar>", &escaped);
+        if !out.to_ascii_uppercase().contains("LEADING=") {
+            out = format!("<textformat leading=\"{MAP_TOOLTIP_LEADING}\">{out}</textformat>");
+        }
         return out;
     }
     format!(
-        "<p align=\"center\"><font face=\"$WillowBody\" size=\"15\" color=\"{MAP_TOOLTIP_DEFAULT_HEX}\">{escaped}</font></p>"
+        "<textformat leading=\"{MAP_TOOLTIP_LEADING}\"><p align=\"center\"><font face=\"$WillowBody\" size=\"15\" color=\"{MAP_TOOLTIP_DEFAULT_HEX}\">{escaped}</font></p></textformat>"
     )
 }
 
@@ -1402,7 +1411,14 @@ mod tests {
         );
         assert!(replaced.contains("FACE=\"$WillowBody\""));
         assert!(replaced.contains("[+/-] Zoom &amp; &lt;Pan&gt;"));
+        assert!(replaced.contains("leading=\"-2\""));
         assert!(!replaced.contains("StringAliasMap"));
+
+        let fallback_tip = format_map_tooltip_html("", MAP_FALLBACK_TOOLTIP_HINT);
+        assert!(fallback_tip.contains("[Enter] Waypoint   [+/-] Zoom   [Q] Legend   [Escape] Close"));
+        assert!(fallback_tip.contains("#A4E8F3"));
+        assert!(fallback_tip.contains("size=\"15\""));
+        assert!(fallback_tip.contains("leading=\"-2\""));
     }
 
     #[test]

@@ -20,6 +20,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use ow_assets::challenges::ExtractedChallengeDef;
 use ow_assets::skill_tree::{SkillStatLine, SkillTreeBundle};
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ObjRef, PropAddr};
@@ -1221,6 +1222,8 @@ pub struct MissionLogTabView {
     pub active_mission_title: String,
     pub active_mission_summary: String,
     pub active_mission_level: u32,
+    pub active_mission_reward_xp: u32,
+    pub active_mission_reward_credits: u32,
     pub objectives: Vec<MissionObjectiveView>,
     pub tracked_missions: Vec<MissionEntryView>,
     pub player_level: u32,
@@ -1296,6 +1299,20 @@ pub struct BadassStatBonusView {
     pub bonus_percent_tenths: i32,
 }
 
+/// Single Badass Challenge row displayed inside `challenges.challengesPanel.listPanel` (`header.nav5`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChallengeRowView {
+    pub title: String,
+    pub category: String,
+    pub description: String,
+    pub current_tier: u8,
+    pub max_tiers: u8,
+    pub progress: u32,
+    pub goal: u32,
+    pub reward_points: u32,
+    pub completed: bool,
+}
+
 /// Lightweight read-only snapshot for the `BadassRank` (`header.nav5`) ECHO tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BadassRankTabView {
@@ -1305,6 +1322,7 @@ pub struct BadassRankTabView {
     pub stat_bonuses: Vec<BadassStatBonusView>,
     pub challenges_completed: u32,
     pub challenges_total: u32,
+    pub challenges: Vec<ChallengeRowView>,
 }
 
 impl Default for BadassRankTabView {
@@ -1316,6 +1334,7 @@ impl Default for BadassRankTabView {
             stat_bonuses: Vec::new(),
             challenges_completed: 0,
             challenges_total: 0,
+            challenges: Vec::new(),
         }
     }
 }
@@ -1325,6 +1344,33 @@ impl BadassRankTabView {
     pub fn toggle_bonus_stats(&mut self) -> bool {
         self.bonus_stats_enabled = !self.bonus_stats_enabled;
         self.bonus_stats_enabled
+    }
+
+    /// Populates `challenges` from runtime-extracted [`ExtractedChallengeDef`] entries (read from
+    /// installed `Startup.upk` via `ow_assets::challenges`) and sets `challenges_total` to the
+    /// extracted challenge count.
+    pub fn with_extracted_challenges(&mut self, defs: &[ExtractedChallengeDef]) -> &mut Self {
+        self.challenges = defs
+            .iter()
+            .map(|def| {
+                let first = def.levels.first();
+                let max_tiers = def.levels.len().clamp(1, usize::from(u8::MAX)) as u8;
+                ChallengeRowView {
+                    title: def.name.clone(),
+                    category: def.category.clone(),
+                    description: def.description.clone(),
+                    current_tier: 0,
+                    max_tiers,
+                    progress: 0,
+                    goal: first.map_or(1, |l| l.goal_value.max(1)),
+                    reward_points: first.map_or(1, |l| l.reward_points),
+                    completed: false,
+                }
+            })
+            .collect();
+        self.challenges_total = self.challenges.len() as u32;
+        self.challenges_completed = self.challenges.iter().filter(|c| c.completed).count() as u32;
+        self
     }
 }
 
@@ -1345,6 +1391,7 @@ pub struct StatusMenuTabState {
     map_legend_visible: bool,
     badass_rank: BadassRankTabView,
     challenges_panel: ChallengesSubPanel,
+    challenge_selected_index: usize,
     revision: u64,
 }
 
@@ -1362,6 +1409,7 @@ impl Default for StatusMenuTabState {
             map_legend_visible: false,
             badass_rank: BadassRankTabView::default(),
             challenges_panel: ChallengesSubPanel::Badass,
+            challenge_selected_index: 0,
             revision: 1,
         }
     }
@@ -1607,8 +1655,43 @@ impl StatusMenuTabState {
             return false;
         }
         self.badass_rank = view;
+        if self.badass_rank.challenges.is_empty() {
+            self.challenge_selected_index = 0;
+        } else if self.challenge_selected_index >= self.badass_rank.challenges.len() {
+            self.challenge_selected_index = self.badass_rank.challenges.len() - 1;
+        }
         self.revision = self.revision.wrapping_add(1);
         true
+    }
+
+    /// Selected challenge index inside `badass_rank.challenges` (`0` when empty).
+    pub const fn challenge_selected_index(&self) -> usize {
+        self.challenge_selected_index
+    }
+
+    /// Selects challenge entry `index` inside `badass_rank.challenges`. Returns `true` and bumps
+    /// `revision` only when selection changed.
+    pub fn select_challenge_index(&mut self, index: usize) -> bool {
+        let len = self.badass_rank.challenges.len();
+        if len == 0 || index >= len || self.challenge_selected_index == index {
+            return false;
+        }
+        self.challenge_selected_index = index;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Moves the Challenges list selection cursor by `delta` (`-1` up, `+1` down), clamping at
+    /// list ends. Returns `true` and bumps `revision` only when selection changed.
+    pub fn move_challenge_selection(&mut self, delta: isize) -> bool {
+        let len = self.badass_rank.challenges.len();
+        if len == 0 || delta == 0 {
+            return false;
+        }
+        let next = (self.challenge_selected_index as isize)
+            .saturating_add(delta)
+            .clamp(0, (len - 1) as isize) as usize;
+        self.select_challenge_index(next)
     }
 
     /// Toggles `badass_rank.bonus_stats_enabled` (`[Q]` on Tab 5) and bumps `revision`.

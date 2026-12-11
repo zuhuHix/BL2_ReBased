@@ -119,6 +119,14 @@ const OVERVIEW_POSES: [OverviewPose; 3] = [
 const DESCRIPTION_SIZE: u32 = 16;
 const DESCRIPTION_LEADING: i32 = -1;
 
+/// Live `skills` clip scale percent observed on `Borderlands2.exe` `StatusMenuExGFxMovie`
+/// Frame 10 (`_xscale = 93.0, _yscale = 93.0`, 2026-12-11).
+pub const SKILLS_STAGE_SCALE_PCT: f64 = 93.0;
+
+/// Footer tooltip line leading confirmed in live `Borderlands2.exe` `StatusMenuExGFxMovie`
+/// Frame 10 (`LEADING="-2"`, 2026-12-11).
+const SKILL_TOOLTIP_LEADING: i32 = -2;
+
 /// Hex colours for `InformationBox.SetInfo`, grade badges, and footer tooltips:
 /// - `SKILL_COLOR_MAXED` (`#00CC00`) and `SKILL_TOOLTIP_HEX` (`#A4E8F3`, `SIZE="15"`) confirmed in
 ///   live `Borderlands2.exe` `StatusMenuExGFxMovie` via `bl-sdk` (2026-12-11).
@@ -858,6 +866,9 @@ impl Bl2SkillsDriver {
         let _ = self.set_string(player, "activeTab", StatusMenuTab::Skills.frame_label());
 
         self.move_clip(player, "skills", None, TREES_DX, TREES_DY)?;
+        // Apply live `StatusMenuExGFxMovie` Frame 10 `skills` clip scale (`93.0`, 2026-12-11).
+        self.set_number(player, "skills._xscale", SKILLS_STAGE_SCALE_PCT)?;
+        self.set_number(player, "skills._yscale", SKILLS_STAGE_SCALE_PCT)?;
         self.move_clip(player, "tooltips", None, HINT_DX, HINT_DY)?;
 
         self.update_3d_tilt(player)?;
@@ -1437,25 +1448,24 @@ impl Bl2SkillsDriver {
         );
         let close_label = format_tooltip_with_key(
             &self.meta.strings.close,
-            "[Esc]",
-            "[Esc] Close",
-        );
+            "[Escape]",
+            "[Escape] Close",
+        )
+        .replace("[Esc]", "[Escape]");
 
-        let mut tips: Vec<&str> = Vec::with_capacity(4);
+        let mut tips: Vec<&str> = Vec::with_capacity(3);
         if can_spend {
             tips.push(spend_label.as_str());
         }
         tips.push(overview_label.as_str());
-        if skills.total_points_spent() > 0 {
-            tips.push("[R] Respec");
-        }
         tips.push(close_label.as_str());
 
         let escaped_tips: Vec<String> = tips.into_iter().map(escape_flash_html).collect();
         let html = format!(
-            "<font face=\"$WillowBody\" size=\"15\" color=\"{SKILL_TOOLTIP_HEX}\">{}</font>",
-            escaped_tips.join("   ")
+            "<textformat leading=\"{SKILL_TOOLTIP_LEADING}\"><p align=\"center\"><font face=\"$WillowBody\" size=\"15\" color=\"{SKILL_TOOLTIP_HEX}\">{}</font></p></textformat>",
+            escaped_tips.join("    ")
         );
+        self.set_bool(player, "tooltips.tooltips.html", true)?;
         self.set_string(player, "tooltips.tooltips.htmlText", &html)
     }
 
@@ -2102,6 +2112,29 @@ mod tests {
             player.get_variable(handle, "rec_info_name").unwrap(),
             AsValue::String("Phaselock".to_string())
         );
+        assert_eq!(
+            player.get_variable(handle, "skills._xscale").unwrap(),
+            AsValue::Number(SKILLS_STAGE_SCALE_PCT)
+        );
+        assert_eq!(
+            player.get_variable(handle, "skills._yscale").unwrap(),
+            AsValue::Number(SKILLS_STAGE_SCALE_PCT)
+        );
+        match player
+            .get_variable(handle, "tooltips.tooltips.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => {
+                assert!(
+                    s.contains("[Enter] Spend Point    [Q] Toggle Overview    [Escape] Close"),
+                    "expected live skills footer tooltip, got {s}"
+                );
+                assert!(s.contains(SKILL_TOOLTIP_HEX));
+                assert!(s.contains("size=\"15\""));
+                assert!(s.contains("leading=\"-2\""));
+            }
+            other => panic!("expected skills tooltip htmlText string, got {other:?}"),
+        }
 
         // Step settle frames to completion, then verify 0-AVM-call diff-skipping on idle frames!
         for _ in 0..usize::from(SKILLS_TRANSITION_SETTLE_FRAMES) + 2 {

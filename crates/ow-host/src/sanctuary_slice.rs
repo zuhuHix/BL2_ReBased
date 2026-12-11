@@ -534,6 +534,8 @@ impl SanctuaryFireMissionState {
                 active_mission_title: String::new(),
                 active_mission_summary: String::new(),
                 active_mission_level: 0,
+                active_mission_reward_xp: 0,
+                active_mission_reward_credits: 0,
                 objectives: Vec::new(),
                 tracked_missions: Vec::new(),
                 player_level: self.player_level,
@@ -585,6 +587,8 @@ impl SanctuaryFireMissionState {
             active_mission_title: title.clone(),
             active_mission_summary: self.mission_summary_for_stage().to_string(),
             active_mission_level: level,
+            active_mission_reward_xp: self.reward_xp(),
+            active_mission_reward_credits: self.reward_credits(),
             objectives,
             tracked_missions: vec![MissionEntryView {
                 title,
@@ -1399,6 +1403,8 @@ mod tests {
         assert_eq!(log3.tracked_missions.len(), 1);
         assert!(!log3.tracked_missions[0].completed);
         assert!(log3.tracked_missions[0].tracked);
+        assert_eq!(log3.active_mission_reward_xp, 395);
+        assert_eq!(log3.active_mission_reward_credits, 120);
 
         // 5. Turn in at Marcus: ReadyToTurnIn -> Complete with XP, credits, and reward drop pos.
         assert_eq!(
