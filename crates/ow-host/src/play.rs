@@ -8231,9 +8231,10 @@ impl PlayDrawer {
 /// host presentation gating).
 ///
 /// When native Scaleform `HUDMovie` (`bl2_hud_ready`) is active, `p1.dying1` renders BL2's authentic
-/// Fight For Your Life skull + bleed-out bar and `p1.secondwind` renders BL2's animated Second Wind
-/// banner, so we suppress the duplicate fallback FFYL / Second Wind rectangles while still rendering
-/// `BleedingOut`/`Respawning` ("NEW-U RECONSTRUCTION...") and non-duplicate mission/loot status toasts.
+/// Fight For Your Life skull + bleed-out bar across `Downed | BleedingOut` and `p1.secondwind`
+/// renders BL2's animated Second Wind banner, so we restrict the fallback overlay banner to
+/// `DownPhase::Respawning` ("NEW-U RECONSTRUCTION...", where `p1.dying1` is `"off"`) and suppress
+/// redundant FFYL / Second Wind / New-U toasts while preserving distinct mission/loot status toasts.
 fn append_down_and_toast_overlay_rects(
     rects: &mut Vec<crate::overlay::Rect>,
     width: u32,
@@ -8244,28 +8245,28 @@ fn append_down_and_toast_overlay_rects(
     status_toast: Option<&str>,
     bl2_hud_ready: bool,
 ) {
-    let draw_down_fallback = (!bl2_hud_ready && (down_phase != DownPhase::Alive || second_wind_active))
-        || matches!(down_phase, DownPhase::BleedingOut | DownPhase::Respawning);
+    let draw_down_fallback = if bl2_hud_ready {
+        down_phase == DownPhase::Respawning
+    } else {
+        down_phase != DownPhase::Alive || second_wind_active
+    };
     if draw_down_fallback {
-        let overlay_phase = if bl2_hud_ready && down_phase == DownPhase::Downed {
-            DownPhase::Alive
-        } else {
-            down_phase
-        };
-        let overlay_sw = !bl2_hud_ready && second_wind_active;
         rects.extend(crate::overlay::rects_down_state_overlay(
             width,
             height,
-            overlay_phase,
+            down_phase,
             ffyl_remaining_ratio,
-            overlay_sw,
+            second_wind_active,
         ));
     }
     if let Some(toast) = status_toast.map(str::trim).filter(|s| !s.is_empty()) {
-        let is_redundant_down_toast = (down_phase == DownPhase::Downed
-            && toast.eq_ignore_ascii_case("FIGHT FOR YOUR LIFE!"))
-            || (second_wind_active && toast.eq_ignore_ascii_case("SECOND WIND!"))
-            || (matches!(down_phase, DownPhase::BleedingOut | DownPhase::Respawning)
+        // Always suppress the plain `"SECOND WIND!"` toast box (the dedicated Second Wind banner
+        // owns it and outlasts/precedes the 3.5 s toast timer without a stray 1 s pop-in).
+        let is_redundant_down_toast = toast.eq_ignore_ascii_case("SECOND WIND!")
+            || (matches!(down_phase, DownPhase::Downed | DownPhase::BleedingOut)
+                && toast.eq_ignore_ascii_case("FIGHT FOR YOUR LIFE!"))
+            || (draw_down_fallback
+                && matches!(down_phase, DownPhase::BleedingOut | DownPhase::Respawning)
                 && toast.eq_ignore_ascii_case("NEW-U RECONSTRUCTION..."));
         if !is_redundant_down_toast {
             rects.extend(crate::overlay::rects_status_toast(width, height, toast));
