@@ -1645,8 +1645,9 @@ fn play(
                     inv_bundle.status_menu_swf.len() / 1024,
                     millis(inv_started.elapsed()),
                 );
-                let skills_swf_bytes = inv_bundle.status_menu_swf.clone();
-                let mut skills_virtual_assets = inv_bundle.virtual_assets.clone();
+                let status_swf_bytes = inv_bundle.status_menu_swf.clone();
+                let status_virtual_assets = inv_bundle.virtual_assets.clone();
+                let mut skills_virtual_assets = status_virtual_assets.clone();
                 let mut layer = match ui_layer {
                     Some(layer) => layer.with_bl2_inventory(inv_bundle),
                     None => WindowedUiLayer::new().with_bl2_inventory(inv_bundle),
@@ -1674,7 +1675,7 @@ fn play(
                         layer = layer.with_bl2_skills_movie(
                             ow_ui::movie::MovieDescriptor::new(
                                 "UI_StatusMenu/StatusMenu.swf",
-                                skills_swf_bytes,
+                                status_swf_bytes.clone(),
                             ),
                             skills_virtual_assets,
                             skill_bundle,
@@ -1690,6 +1691,66 @@ fn play(
                         );
                     }
                 }
+                let map_started = Instant::now();
+                match ow_assets::tactical_map::extract_tactical_map_bundle(&install.cooked, &map) {
+                    Ok(map_bundle) => {
+                        let lm_count = map_bundle.landmarks.len();
+                        let blob_count = map_bundle.fog_blobs.len();
+                        let asset_count = map_bundle.virtual_assets.len();
+                        let mut map_virtual_assets = status_virtual_assets.clone();
+                        map_virtual_assets.extend(map_bundle.virtual_assets.clone());
+                        layer = layer.with_bl2_map_movie(
+                            ow_ui::movie::MovieDescriptor::new(
+                                "UI_StatusMenu/StatusMenu.swf",
+                                status_swf_bytes.clone(),
+                            ),
+                            map_virtual_assets,
+                            &map_bundle,
+                        );
+                        println!(
+                            "map ui: extracted native tactical map ({lm_count} landmarks, {blob_count} fog blobs, {asset_count} virtual SWF assets in {} ms)",
+                            millis(map_started.elapsed()),
+                        );
+                    }
+                    Err(e) => {
+                        println!(
+                            "map ui: native tactical map unavailable ({e}); using fallback projection"
+                        );
+                    }
+                }
+                let missions_started = Instant::now();
+                match ow_assets::mission_log::extract_mission_log_bundle(
+                    &install.cooked,
+                    loc_dir.as_deref(),
+                ) {
+                    Ok(mission_bundle) => {
+                        let entries = mission_bundle.list.entries;
+                        layer = layer.with_bl2_missions_movie(
+                            ow_ui::movie::MovieDescriptor::new(
+                                "UI_StatusMenu/StatusMenu.swf",
+                                status_swf_bytes.clone(),
+                            ),
+                            status_virtual_assets.clone(),
+                            mission_bundle,
+                        );
+                        println!(
+                            "missions ui: extracted native Mission Log presentation ({entries} visible rows in {} ms)",
+                            millis(missions_started.elapsed()),
+                        );
+                    }
+                    Err(e) => {
+                        println!(
+                            "missions ui: native Mission Log unavailable ({e}); using fallback projection"
+                        );
+                    }
+                }
+                layer = layer.with_bl2_challenges_movie(
+                    ow_ui::movie::MovieDescriptor::new(
+                        "UI_StatusMenu/StatusMenu.swf",
+                        status_swf_bytes,
+                    ),
+                    status_virtual_assets,
+                );
                 ui_layer = Some(layer);
             }
             Err(e) => {

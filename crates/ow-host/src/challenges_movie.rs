@@ -1,0 +1,1393 @@
+//! Owner: lane SM3-NATIVE-STATUS-TABS (`lane/sm3-native-map-missions-and-challenges-tabs`).
+//! Native Borderlands 2 Scaleform `UI_StatusMenu.StatusMenu` `"challenges"` frame driver (Tab 5:
+//! Badass Rank & Challenges) for `ow-host --play` over embedded Ruffle 0.7.1
+//! (`crate::ui::RuffleMoviePlayer`).
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon). Built cleanly from direct local observation of the
+//! installed `UI_StatusMenu.StatusMenu` SWF's `"challenges"` frame (Frame 12) clip hierarchy and
+//! AS2 class surfaces (`ChallengesBasePanel`, `BadassInventoryPanel`, `ChallengeInventoryPanel`,
+//! `ChallengeListPanel`):
+//! - Root frame label `"challenges"` placing `challenges` (`ChallengesBasePanel`) with
+//!   `challenges.badassPanel`, `challenges.challengesPanel`, `challenges.arrowLeft`, and
+//!   `challenges.arrowRight`.
+//! - `challenges.SetActivePanelByName("Badass" | "Challenges")`.
+//! - `challenges.badassPanel`: `badassRankTitle`, `badassRankText`, `badassRankBar` (100 frames),
+//!   `bonusStats.bonusHeader`, `bonusStats.dispText`, `tokens.tokensText.textbox`,
+//!   `redeemTokenButton.dispText`, `minigames`, `bonusMessage`, `training`.
+//! - `challenges.challengesPanel`: `SetListHeader`, `SetChallengeDescription`,
+//!   `listPanel` (driven via `_root.ClearAllEntries` / `_root.SetTextEntry` / `_root.SetMoreBars`),
+//!   `prestige`.
+//!
+//! **Verification status (`AGENTS.md` rule 7):**
+//! - Root frame label `"challenges"` and clip/method names above were observed directly on the
+//!   installed `UI_StatusMenu.StatusMenu` SWF.
+//! - Host fallback labels, stat-bonus text layout, challenge summary formatting, tooltips text,
+//!   colours (`#E6F2FA`, `#8A929A`, `#FFD100`), and fallback 3D tilt (`7.24 deg`) are **UNVERIFIED**
+//!   in the running game.
+//! - Per `AGENTS.md` rule 1, no game-derived challenge names, descriptions, or stat tables are
+//!   embedded in this module; all values come from [`BadassRankTabView`].
+
+use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
+
+use crate::inventory_movie::escape_flash_html;
+use crate::inventory_movie::status_tabs::{
+    BadassRankTabView, ChallengesSubPanel, StatusMenuTab, StatusMenuTabState, point_in_rect,
+};
+use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
+
+/// Clean-room verification source note for this module.
+pub const CHALLENGES_MOVIE_RECORD: &str =
+    "observed UI_StatusMenu.StatusMenu Frame 12 ('challenges') clip hierarchy; UNVERIFIED in running game";
+
+/// Maximum pre-warm frames stepped at 30 fps while booting `StatusMenu.swf` into `"challenges"`
+/// (`UNVERIFIED` host bound).
+pub const CHALLENGES_PREWARM_FRAMES: u32 = 32;
+
+/// Default settle frames stepped after boot or state changes before returning to 0-render idle
+/// caching (`UNVERIFIED` host choice).
+pub const CHALLENGES_SETTLE_FRAMES: u8 = 4;
+
+/// Default Y-axis 3D tilt in degrees when a synthetic mock omits `challenges._yrotation` (`UNVERIFIED`).
+pub const DEFAULT_CHALLENGES_Y_ROTATION_DEG: f64 = 7.24;
+
+/// Stage centering offset moving BL2's authored `990x665` StatusMenu stage cleanly into `1280x720`
+/// (`UNVERIFIED` host placement).
+const STAGE_CENTER_DX: f64 = 145.0;
+const STAGE_CENTER_DY: f64 = 24.0;
+
+/// Host default colours for Badass Rank / Challenges text (`UNVERIFIED`).
+const COLOR_ENABLED_TEXT: &str = "#E6F2FA";
+const COLOR_DISABLED_TEXT: &str = "#8A929A";
+const COLOR_ACCENT_TEXT: &str = "#FFD100";
+
+// ------------------------------------------------------------------------------------------------ pure formatting helpers
+
+/// Formats a signed percentage stored in integer tenths (e.g. `15` -> `"+1.5%"`, `-20` -> `"-2.0%"`)
+/// without using float formatting specifiers (`crate_edges_test.py` N6 clean).
+pub fn format_bonus_tenths(tenths: i32) -> String {
+    let sign = if tenths < 0 { "-" } else { "+" };
+    let mag = tenths.unsigned_abs();
+    let whole = mag / 10;
+    let frac = mag % 10;
+    format!("{sign}{whole}.{frac}%")
+}
+
+/// Formats `challenges.badassPanel.bonusStats.dispText` HTML from [`BadassRankTabView`] using
+/// `$WillowBody` and `escape_flash_html` (`UNVERIFIED` host layout).
+pub fn format_badass_bonus_stats_html(view: &BadassRankTabView) -> String {
+    let color = if view.bonus_stats_enabled {
+        COLOR_ENABLED_TEXT
+    } else {
+        COLOR_DISABLED_TEXT
+    };
+    let status_line = if view.bonus_stats_enabled {
+        format!(
+            "<font color=\"{COLOR_ACCENT_TEXT}\">{}</font>",
+            escape_flash_html("Status: Enabled")
+        )
+    } else {
+        format!(
+            "<font color=\"{COLOR_DISABLED_TEXT}\">{}</font>",
+            escape_flash_html("Status: Disabled")
+        )
+    };
+    if view.stat_bonuses.is_empty() {
+        let note = if view.bonus_stats_enabled {
+            "No Badass Stat bonuses unlocked yet."
+        } else {
+            "Bonus Stats are currently disabled."
+        };
+        return format!(
+            "<font face=\"$WillowBody\" size=\"14\" color=\"{color}\">{status_line}\n{}</font>",
+            escape_flash_html(note)
+        );
+    }
+    let mut lines = Vec::with_capacity(view.stat_bonuses.len() + 1);
+    lines.push(status_line);
+    for row in &view.stat_bonuses {
+        let pct = format_bonus_tenths(row.bonus_percent_tenths);
+        lines.push(format!(
+            "{}  <font color=\"{}\">{}</font>",
+            escape_flash_html(&row.stat_name),
+            if view.bonus_stats_enabled {
+                COLOR_ACCENT_TEXT
+            } else {
+                COLOR_DISABLED_TEXT
+            },
+            escape_flash_html(&pct)
+        ));
+    }
+    format!(
+        "<font face=\"$WillowBody\" size=\"14\" color=\"{color}\">{}</font>",
+        lines.join("\n")
+    )
+}
+
+/// Computes the 1..=100 progress bar frame for `badassRankBar` (`UNVERIFIED` host projection).
+pub fn badass_rank_bar_frame(view: &BadassRankTabView) -> u32 {
+    if view.challenges_total > 0 {
+        let completed = view.challenges_completed.min(view.challenges_total);
+        let pct = (u64::from(completed) * 100) / u64::from(view.challenges_total);
+        (pct as u32).clamp(1, 100)
+    } else if view.badass_rank > 0 {
+        ((view.badass_rank % 100) + 1).clamp(1, 100)
+    } else {
+        1
+    }
+}
+
+/// Builds the footer tooltip HTML for the Badass Rank / Challenges screen (`UNVERIFIED`).
+pub fn format_challenges_tooltip_html(view: &BadassRankTabView) -> String {
+    let toggle_label = if view.bonus_stats_enabled {
+        "[Q] Disable Bonus Stats"
+    } else {
+        "[Q] Enable Bonus Stats"
+    };
+    let bar = format!("{toggle_label}     [Left/Right] Switch Panel     [Esc] Close");
+    format!(
+        "<p align=\"center\"><font face=\"$WillowBody\" size=\"14\" color=\"{COLOR_ENABLED_TEXT}\">{}</font></p>",
+        escape_flash_html(&bar)
+    )
+}
+
+// ------------------------------------------------------------------------------------------------ hit-testing types
+
+/// Interactive hit-test targets sampled via `getBounds(_root)` on the native `"challenges"` frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChallengesHitTarget {
+    /// Switch to the Badass Rank sub-panel (`challenges.arrowLeft`).
+    SelectBadassPanel,
+    /// Switch to the Challenges list sub-panel (`challenges.arrowRight`).
+    SelectChallengesPanel,
+    /// Top-bar ECHO navigation tab (`header.nav1..nav5`).
+    NavTab(StatusMenuTab),
+    /// Header close button (`header.pcCloseButton`).
+    CloseButton,
+}
+
+/// One projected `1280x720` stage-space hitbox sampled from the live `StatusMenu` `"challenges"` frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChallengesHitRect {
+    pub target: ChallengesHitTarget,
+    pub screen_rect: [f32; 4],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChallengesSyncKey {
+    view_hash: u64,
+    active_panel: ChallengesSubPanel,
+}
+
+fn hash_badass_view(view: &BadassRankTabView) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&mut h, &view.badass_rank.to_le_bytes());
+    mix(&mut h, &view.badass_tokens.to_le_bytes());
+    mix(&mut h, &[u8::from(view.bonus_stats_enabled)]);
+    mix(&mut h, &view.challenges_completed.to_le_bytes());
+    mix(&mut h, &view.challenges_total.to_le_bytes());
+    for row in &view.stat_bonuses {
+        mix(&mut h, row.stat_name.as_bytes());
+        mix(&mut h, &[0xff]);
+        mix(&mut h, &row.bonus_percent_tenths.to_le_bytes());
+    }
+    h
+}
+
+// ------------------------------------------------------------------------------------------------ Bl2ChallengesDriver
+
+/// Stateful diff-pushing Scaleform driver for Borderlands 2's native `UI_StatusMenu.StatusMenu`
+/// `"challenges"` frame (Tab 5: Badass Rank & Challenges) running inside [`RuffleMoviePlayer`].
+pub struct Bl2ChallengesDriver {
+    movie: MovieHandle,
+    booted: bool,
+    entered_challenges: bool,
+    boot_ticks: u32,
+    tilt: Menu3dTilt,
+    hovered_nav_tab: Option<usize>,
+    hit_rects: Vec<ChallengesHitRect>,
+    last_sync_key: Option<ChallengesSyncKey>,
+    last_panel: Option<ChallengesSubPanel>,
+    settle_frames_remaining: u8,
+    last_frames_stepped: u64,
+    avm_calls_total: u64,
+}
+
+impl Bl2ChallengesDriver {
+    /// Creates a new driver bound to a loaded `UI_StatusMenu/StatusMenu.swf` [`MovieHandle`].
+    pub fn new(movie: MovieHandle) -> Self {
+        Self {
+            movie,
+            booted: false,
+            entered_challenges: false,
+            boot_ticks: 0,
+            tilt: Menu3dTilt::from_movie_pose(DEFAULT_CHALLENGES_Y_ROTATION_DEG, 640.0, 360.0),
+            hovered_nav_tab: None,
+            hit_rects: Vec::new(),
+            last_sync_key: None,
+            last_panel: None,
+            settle_frames_remaining: 0,
+            last_frames_stepped: 0,
+            avm_calls_total: 0,
+        }
+    }
+
+    /// Underlying [`MovieHandle`] driven by this Challenges / Badass Rank driver.
+    pub const fn movie(&self) -> MovieHandle {
+        self.movie
+    }
+
+    /// True once `_root.gotoAndStop("challenges")` has initialized `challenges.badassPanel` and
+    /// `challenges.challengesPanel`.
+    pub const fn is_booted(&self) -> bool {
+        self.booted
+    }
+
+    /// Current stage-space 3D ECHO perspective tilt (`challenges._yrotation`, `_x`, `_y`).
+    pub const fn menu_tilt(&self) -> Menu3dTilt {
+        self.tilt
+    }
+
+    /// Cumulative AVM1 bridge calls issued by this driver (used by diff-skip unit tests).
+    pub const fn avm_calls_total(&self) -> u64 {
+        self.avm_calls_total
+    }
+
+    /// True while booting or settling before returning to 0-render idle caching.
+    pub const fn needs_settle_frames(&self) -> bool {
+        !self.booted || self.settle_frames_remaining > 0
+    }
+
+    /// Forces at least `frames` additional settle renders (e.g. after header hover change).
+    pub fn bump_settle_frames(&mut self, frames: u8) {
+        self.settle_frames_remaining = self.settle_frames_remaining.max(frames);
+    }
+
+    /// Currently projected `1280x720` stage-space hit targets sampled from `getBounds(_root)`.
+    pub fn hit_rects(&self) -> &[ChallengesHitRect] {
+        &self.hit_rects
+    }
+
+    /// Currently hovered header navigation tab index (`0..5`), if any.
+    pub const fn hovered_nav_tab(&self) -> Option<usize> {
+        self.hovered_nav_tab
+    }
+
+    /// Hit-tests `1280x720` stage coordinates `(stage_x, stage_y)` against live projected `getBounds`
+    /// targets (`header.pcCloseButton`, `header.nav1..nav5`, `challenges.arrowLeft`, `arrowRight`).
+    pub fn hit_test(&self, stage_x: f32, stage_y: f32) -> Option<ChallengesHitTarget> {
+        if !stage_x.is_finite() || !stage_y.is_finite() {
+            return None;
+        }
+        for hit in self.hit_rects.iter().rev() {
+            if point_in_rect(stage_x, stage_y, hit.screen_rect) {
+                return Some(hit.target);
+            }
+        }
+        None
+    }
+
+    /// Drives header tab hover frames (`header.nav1..nav5`, skipping `BadassRank` = `nav5` which
+    /// stays `"selected"`). Returns `true` if hover state changed.
+    pub fn set_hovered_nav_tab(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        tab_index: Option<usize>,
+    ) -> Result<bool, MovieError> {
+        if !self.booted {
+            return Ok(false);
+        }
+        let next = tab_index.filter(|&i| i < 5 && i != StatusMenuTab::BadassRank.index());
+        if self.hovered_nav_tab == next {
+            return Ok(false);
+        }
+        if let Some(prev) = self.hovered_nav_tab.take() {
+            let _ = self.goto_and_stop_label(player, Some(&format!("header.nav{}", prev + 1)), "up");
+        }
+        if let Some(idx) = next {
+            let _ = self.goto_and_stop_label(player, Some(&format!("header.nav{}", idx + 1)), "over");
+            self.hovered_nav_tab = Some(idx);
+        }
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        Ok(true)
+    }
+
+    /// Advances the `StatusMenu` movie by `delta_seconds`, completes boot if needed, and diff-pushes
+    /// `tabs`. Returns `Ok(true)` once booted and synced.
+    pub fn tick(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        tabs: &StatusMenuTabState,
+        delta_seconds: f32,
+    ) -> Result<bool, MovieError> {
+        let _ = player.advance(self.movie, delta_seconds)?;
+        self.sync_after_advance(player, tabs)
+    }
+
+    /// Completes boot if needed and diff-pushes `tabs` after the caller has already advanced the
+    /// movie once (used by [`crate::play::ui_layer::WindowedUiLayer`]).
+    ///
+    /// When already booted, settled (`settle_frames_remaining == 0`), and the Badass Rank view hash
+    /// + active sub-panel are unchanged, issues **0 AVM1 calls**.
+    pub fn sync_after_advance(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        tabs: &StatusMenuTabState,
+    ) -> Result<bool, MovieError> {
+        if !self.booted {
+            self.try_boot(player)?;
+        }
+        if !self.booted {
+            return Ok(false);
+        }
+
+        let sync_key = ChallengesSyncKey {
+            view_hash: hash_badass_view(tabs.badass_rank()),
+            active_panel: tabs.challenges_panel(),
+        };
+        let state_changed = self.last_sync_key != Some(sync_key);
+        if !state_changed && self.settle_frames_remaining == 0 {
+            return Ok(true);
+        }
+
+        let stepped = player
+            .frames_stepped(self.movie)
+            .unwrap_or(self.last_frames_stepped);
+        let frame_advanced = stepped != self.last_frames_stepped;
+        self.last_frames_stepped = stepped;
+
+        if state_changed {
+            self.sync_state_inner(player, tabs.badass_rank(), tabs.challenges_panel())?;
+            self.last_sync_key = Some(sync_key);
+            self.settle_frames_remaining = self.settle_frames_remaining.max(4);
+            return Ok(true);
+        }
+
+        if frame_advanced {
+            self.settle_frames_remaining = self.settle_frames_remaining.saturating_sub(1);
+            if self.settle_frames_remaining == 0 {
+                let _ = self.invoke_raw(player, "challenges.tweenEnd", &[AsValue::Bool(true)]);
+                let _ = self.invoke_raw(
+                    player,
+                    "challenges.badassPanel.tweenEnd",
+                    &[AsValue::Bool(true)],
+                );
+                let _ = self.invoke_raw(
+                    player,
+                    "challenges.challengesPanel.tweenEnd",
+                    &[AsValue::Bool(true)],
+                );
+                self.update_3d_tilt(player)?;
+                self.refresh_hit_targets(player)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Runs the bounded boot sequence for `UI_StatusMenu.StatusMenu` `"challenges"` frame
+    /// (enforcing [`CHALLENGES_PREWARM_FRAMES`] so broken movies fail cleanly).
+    pub fn try_boot(&mut self, player: &mut RuffleMoviePlayer) -> Result<bool, MovieError> {
+        if self.booted {
+            return Ok(true);
+        }
+        self.boot_ticks = self.boot_ticks.saturating_add(1);
+
+        let total = self.get_number(player, "_totalframes")?;
+        let loaded = self.get_number(player, "_framesloaded")?;
+        if !total.is_finite() || total <= 0.0 || !loaded.is_finite() || loaded < total {
+            if self.boot_ticks < CHALLENGES_PREWARM_FRAMES {
+                return Ok(false);
+            }
+            return Err(MovieError::Backend(
+                "StatusMenu challenges movie did not finish loading frames within boot budget"
+                    .to_string(),
+            ));
+        }
+
+        if !self.entered_challenges {
+            self.goto_and_stop_label(player, None, "challenges")?;
+            self.entered_challenges = true;
+            // Wait 1 frame so Frame 12 DoAction and `ChallengeListPanel.onLoad` finish initializing.
+            if self.boot_ticks < CHALLENGES_PREWARM_FRAMES {
+                return Ok(false);
+            }
+        }
+
+        let bp_x = self.get_number(player, "challenges.badassPanel._x")?;
+        let cp_x = self.get_number(player, "challenges.challengesPanel._x")?;
+        if !(bp_x.is_finite() && cp_x.is_finite()) {
+            if self.boot_ticks < CHALLENGES_PREWARM_FRAMES {
+                return Ok(false);
+            }
+            return Err(MovieError::Backend(
+                "StatusMenu challenges frame did not initialize badassPanel/challengesPanel within boot budget"
+                    .to_string(),
+            ));
+        }
+
+        if self.boot_ticks < 3 {
+            return Ok(false);
+        }
+
+        // Hide ring, highlight header.nav5 (`BadassRank`), center stage, finish intro tweens, hide transient popups.
+        self.set_bool(player, "ring._visible", false)?;
+        for candidate in StatusMenuTab::ALL {
+            let frame = if candidate == StatusMenuTab::BadassRank {
+                "selected"
+            } else {
+                "up"
+            };
+            let clip = format!("header.{}", candidate.nav_clip_name());
+            let _ = self.goto_and_stop_label(player, Some(&clip), frame);
+        }
+        let _ = self.set_string(player, "activeTab", StatusMenuTab::BadassRank.frame_label());
+
+        if self.read_bounds_root(player, "header")?.is_some() {
+            for clip in ["header", "challenges", "tooltips"] {
+                let x = self.get_number(player, &format!("{clip}._x"))?;
+                let y = self.get_number(player, &format!("{clip}._y"))?;
+                if x.is_finite() {
+                    self.set_number(player, &format!("{clip}._x"), x + STAGE_CENTER_DX)?;
+                }
+                if y.is_finite() {
+                    self.set_number(player, &format!("{clip}._y"), y + STAGE_CENTER_DY)?;
+                }
+            }
+        }
+
+        let _ = self.invoke_raw(player, "challenges.challengesPanel.listPanel.init", &[]);
+        let _ = self.set_bool(player, "challenges.badassPanel.minigames._visible", false);
+        let _ = self.set_bool(player, "challenges.badassPanel.bonusMessage._visible", false);
+        let _ = self.set_bool(player, "challenges.badassPanel.training._visible", false);
+        let _ = self.set_bool(player, "challenges.challengesPanel.prestige._visible", false);
+
+        let _ = self.invoke_raw(player, "challenges.tweenEnd", &[AsValue::Bool(true)]);
+        let _ = self.invoke_raw(
+            player,
+            "challenges.badassPanel.tweenEnd",
+            &[AsValue::Bool(true)],
+        );
+        let _ = self.invoke_raw(
+            player,
+            "challenges.challengesPanel.tweenEnd",
+            &[AsValue::Bool(true)],
+        );
+        self.update_3d_tilt(player)?;
+        self.refresh_hit_targets(player)?;
+        self.settle_frames_remaining = CHALLENGES_SETTLE_FRAMES;
+        self.booted = true;
+        Ok(true)
+    }
+
+    // -------------------------------------------------------------------------------------------- state sync
+
+    fn sync_state_inner(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        view: &BadassRankTabView,
+        panel: ChallengesSubPanel,
+    ) -> Result<(), MovieError> {
+        if self.last_panel != Some(panel) {
+            let _ = self.invoke_raw(
+                player,
+                "challenges.SetActivePanelByName",
+                &[AsValue::String(panel.as_panel_name().to_string())],
+            );
+            self.last_panel = Some(panel);
+        }
+
+        // 1. Left panel: `challenges.badassPanel` (Rank, Tokens, Bonus Stats).
+        self.set_html_text(
+            player,
+            "challenges.badassPanel.badassRankTitle",
+            "<font face=\"$WillowBody\">BADASS RANK</font>",
+        )?;
+        self.set_html_text(
+            player,
+            "challenges.badassPanel.badassRankText",
+            &format!("<font face=\"$WillowBody\">{}</font>", view.badass_rank),
+        )?;
+        let bar_frame = badass_rank_bar_frame(view);
+        let _ = self.invoke_raw(
+            player,
+            "challenges.badassPanel.badassRankBar.gotoAndStop",
+            &[AsValue::Number(f64::from(bar_frame))],
+        );
+
+        let header_color = if view.bonus_stats_enabled {
+            COLOR_ENABLED_TEXT
+        } else {
+            COLOR_DISABLED_TEXT
+        };
+        // Keep `bonusHeader` concise (`"BONUS STATS"`) so it fits inside the pill without clipping;
+        // enabled/disabled status renders clearly in `bonusStats.dispText` and the footer tooltip bar.
+        self.set_html_text(
+            player,
+            "challenges.badassPanel.bonusStats.bonusHeader",
+            &format!("<font face=\"$WillowBody\" color=\"{header_color}\">BONUS STATS</font>"),
+        )?;
+        let stats_html = format_badass_bonus_stats_html(view);
+        self.set_html_text(player, "challenges.badassPanel.bonusStats.dispText", &stats_html)?;
+
+        let tokens_text = format!(
+            "<font face=\"$WillowBody\">BADASS TOKENS: {}</font>",
+            view.badass_tokens
+        );
+        self.set_html_text(
+            player,
+            "challenges.badassPanel.tokens.tokensText.textbox",
+            &tokens_text,
+        )?;
+        let redeem_text = if view.badass_tokens > 0 {
+            format!("REDEEM TOKENS ({})", view.badass_tokens)
+        } else {
+            "NO TOKENS AVAILABLE".to_string()
+        };
+        self.set_html_text(
+            player,
+            "challenges.badassPanel.redeemTokenButton.dispText",
+            &format!(
+                "<font face=\"$WillowBody\">{}</font>",
+                escape_flash_html(&redeem_text)
+            ),
+        )?;
+        let _ = self.set_bool(
+            player,
+            "challenges.badassPanel.redeemTokenButton.disabled",
+            view.badass_tokens == 0,
+        );
+        let _ = self.set_bool(player, "challenges.badassPanel.minigames._visible", false);
+        let _ = self.set_bool(player, "challenges.badassPanel.bonusMessage._visible", false);
+        let _ = self.set_bool(player, "challenges.badassPanel.training._visible", false);
+
+        // 2. Right panel: `challenges.challengesPanel` (Challenges header, summary row, description).
+        let list_header = format!(
+            "<font face=\"$WillowBody\">CHALLENGES ({}/{})</font>",
+            view.challenges_completed, view.challenges_total
+        );
+        let _ = self.invoke_raw(
+            player,
+            "challenges.challengesPanel.SetListHeader",
+            &[AsValue::String(list_header)],
+        );
+        let list_path = "challenges.challengesPanel.listPanel";
+        let _ = self.invoke_raw(
+            player,
+            "ClearAllEntries",
+            &[AsValue::String(list_path.to_string())],
+        );
+        let _ = self.invoke_raw(
+            player,
+            "SetTextEntry",
+            &[
+                AsValue::String(list_path.to_string()),
+                AsValue::Number(1.0),
+                AsValue::String("<font face=\"$WillowBody\"><b>PROGRESS OVERVIEW</b></font>".to_string()),
+                AsValue::String("divider".to_string()),
+            ],
+        );
+        let pct = badass_rank_bar_frame(view);
+        // `ChallengeListPanel.setEntryInfo` splits non-divider entries on `'%'` into
+        // `label%progressPercent%currentLevel%tracked` (`StatusMenu.swf` Export 726).
+        let summary_row = format!(
+            "<font face=\"$WillowBody\">Completed Challenges ({}/{})</font>%{pct}%{}%0",
+            view.challenges_completed, view.challenges_total, view.challenges_completed
+        );
+        let _ = self.invoke_raw(
+            player,
+            "SetTextEntry",
+            &[
+                AsValue::String(list_path.to_string()),
+                AsValue::Number(2.0),
+                AsValue::String(summary_row),
+                AsValue::String(if view.challenges_total > 0 && view.challenges_completed >= view.challenges_total {
+                    "complete".to_string()
+                } else {
+                    "inprogress".to_string()
+                }),
+            ],
+        );
+        let _ = self.invoke_raw(
+            player,
+            "SetMoreBars",
+            &[
+                AsValue::String(format!("{list_path}.moreUp")),
+                AsValue::Bool(false),
+                AsValue::String(format!("{list_path}.moreDown")),
+                AsValue::Bool(false),
+            ],
+        );
+
+        let desc_title = "<font face=\"$WillowBody\">BADASS CHALLENGES</font>".to_string();
+        let desc_body = format!(
+            "<font face=\"$WillowBody\">Complete challenges to earn Badass Rank and unlock permanent account stat bonuses. Currently {}/{} tracked challenges completed.</font>",
+            view.challenges_completed, view.challenges_total
+        );
+        let levels_html = format!(
+            "<font face=\"$WillowBody\">Rank: {}   Tokens: {}</font>",
+            view.badass_rank, view.badass_tokens
+        );
+        let reward_hdr = "<font face=\"$WillowBody\">BONUS STATS</font>".to_string();
+        let reward_body = format!(
+            "<font face=\"$WillowBody\">{}</font>",
+            if view.bonus_stats_enabled {
+                "Active"
+            } else {
+                "Disabled"
+            }
+        );
+        let _ = self.invoke_raw(
+            player,
+            "challenges.challengesPanel.SetChallengeDescription",
+            &[
+                AsValue::String(desc_title),
+                AsValue::String(desc_body),
+                AsValue::String(levels_html),
+                AsValue::String(reward_hdr),
+                AsValue::String(reward_body),
+            ],
+        );
+        let _ = self.set_bool(player, "challenges.challengesPanel.prestige._visible", false);
+
+        // 3. Footer tooltip bar (`[Q]` toggle + `[Esc]` Close).
+        let tip_html = format_challenges_tooltip_html(view);
+        self.set_html_text(player, "tooltips.tooltips", &tip_html)?;
+        Ok(())
+    }
+
+    fn update_3d_tilt(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        let yrot = self.get_number(player, "challenges._yrotation")?;
+        let ox = self.get_number(player, "challenges._x")?;
+        let oy = self.get_number(player, "challenges._y")?;
+        let deg = if yrot.is_finite() && yrot.abs() > 0.01 {
+            yrot
+        } else {
+            DEFAULT_CHALLENGES_Y_ROTATION_DEG
+        };
+        let x = if ox.is_finite() { ox } else { 640.0 };
+        let y = if oy.is_finite() { oy } else { 360.0 };
+        self.tilt = Menu3dTilt::from_movie_pose(deg, x, y);
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------------------------- getBounds hit-testing
+
+    /// Samples live `getBounds(_root)` for `challenges.arrowLeft`, `challenges.arrowRight`,
+    /// `header.nav1..nav5`, and `header.pcCloseButton`, projected through `self.tilt`.
+    pub fn refresh_hit_targets(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        self.hit_rects.clear();
+
+        if let Some(b) = self.read_bounds_root(player, "challenges.arrowLeft")? {
+            self.hit_rects.push(ChallengesHitRect {
+                target: ChallengesHitTarget::SelectBadassPanel,
+                screen_rect: self.tilt.project_rect_f32(b),
+            });
+        }
+        if let Some(b) = self.read_bounds_root(player, "challenges.arrowRight")? {
+            self.hit_rects.push(ChallengesHitRect {
+                target: ChallengesHitTarget::SelectChallengesPanel,
+                screen_rect: self.tilt.project_rect_f32(b),
+            });
+        }
+
+        for tab in StatusMenuTab::ALL {
+            let path = format!("header.{}", tab.nav_clip_name());
+            if let Some(b) = self.read_bounds_root(player, &path)? {
+                self.hit_rects.push(ChallengesHitRect {
+                    target: ChallengesHitTarget::NavTab(tab),
+                    screen_rect: self.tilt.project_rect_f32(b),
+                });
+            }
+        }
+        if let Some(b) = self.read_bounds_root(player, "header.pcCloseButton")? {
+            self.hit_rects.push(ChallengesHitRect {
+                target: ChallengesHitTarget::CloseButton,
+                screen_rect: self.tilt.project_rect_f32(b),
+            });
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------------------------- AVM1 helpers
+
+    fn set_html_text(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        html: &str,
+    ) -> Result<(), MovieError> {
+        self.set_bool(player, &format!("{path}.html"), true)?;
+        self.set_string(player, &format!("{path}.htmlText"), html)
+    }
+
+    fn read_bounds_root(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip_path: &str,
+    ) -> Result<Option<ClipBounds>, MovieError> {
+        let b = player.get_bounds_in(self.movie, clip_path, "_root")?;
+        self.avm_calls_total += 1;
+        Ok(b)
+    }
+
+    fn goto_and_stop_label(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip: Option<&str>,
+        label: &str,
+    ) -> Result<(), MovieError> {
+        let method = match clip {
+            Some(c) => format!("{c}.gotoAndStop"),
+            None => "gotoAndStop".to_string(),
+        };
+        self.invoke_raw(player, &method, &[AsValue::String(label.to_string())])
+    }
+
+    fn invoke_raw(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        method: &str,
+        args: &[AsValue],
+    ) -> Result<(), MovieError> {
+        let _ = player.invoke(self.movie, method, args)?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_string(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: &str,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::String(value.to_string()))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_bool(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: bool,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::Bool(value))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_number(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: f64,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::Number(value))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn get_number(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+    ) -> Result<f64, MovieError> {
+        let val = player.get_variable(self.movie, path)?;
+        self.avm_calls_total += 1;
+        Ok(match val {
+            AsValue::Number(n) => n,
+            _ => f64::NAN,
+        })
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ unit tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::inventory_movie::status_tabs::BadassStatBonusView;
+    use ow_ui::movie::MovieDescriptor;
+
+    fn build_synthetic_challenges_status_menu_swf() -> Vec<u8> {
+        use ruffle_core::swf::{
+            self, Compression, FileAttributes, Fixed8, FrameLabel, Header, Rectangle, SwfStr, Tag,
+            Twips,
+        };
+
+        const OP_END: u8 = 0x00;
+        const OP_STOP: u8 = 0x07;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_INIT_OBJECT: u8 = 0x43;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_DEFINE_FUNCTION: u8 = 0x9B;
+        const OP_PUSH: u8 = 0x96;
+
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            let mut p = Vec::with_capacity(s.len() + 2);
+            p.push(0);
+            p.extend_from_slice(s.as_bytes());
+            p.push(0);
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&(p.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&p);
+        };
+        let push_i32 = |buf: &mut Vec<u8>, v: i32| {
+            let mut p = [0u8; 5];
+            p[0] = 7;
+            p[1..5].copy_from_slice(&v.to_le_bytes());
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&5u16.to_le_bytes());
+            buf.extend_from_slice(&p);
+        };
+        let init_child = |buf: &mut Vec<u8>, parent: &[&str], name: &str| {
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in parent {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, name);
+            push_i32(buf, 0);
+            buf.push(OP_INIT_OBJECT);
+            buf.push(OP_SET_MEMBER);
+        };
+        let set_num = |buf: &mut Vec<u8>, parent: &[&str], field: &str, val: i32| {
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in parent {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, field);
+            push_i32(buf, val);
+            buf.push(OP_SET_MEMBER);
+        };
+        let define_setter_fn = |buf: &mut Vec<u8>,
+                                parent: &[&str],
+                                method_name: &str,
+                                params: &[&str],
+                                store_pairs: &[(&str, &str)]| {
+            let mut body = Vec::new();
+            for &(dst_field, param_name) in store_pairs {
+                push_str(&mut body, "_root");
+                body.push(OP_GET_VAR);
+                push_str(&mut body, dst_field);
+                push_str(&mut body, param_name);
+                body.push(OP_GET_VAR);
+                body.push(OP_SET_MEMBER);
+            }
+            body.push(OP_END);
+
+            let mut header_payload = Vec::new();
+            header_payload.push(0);
+            header_payload.extend_from_slice(&(params.len() as u16).to_le_bytes());
+            for p in params {
+                header_payload.extend_from_slice(p.as_bytes());
+                header_payload.push(0);
+            }
+            header_payload.extend_from_slice(&(body.len() as u16).to_le_bytes());
+
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in parent {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, method_name);
+            buf.push(OP_DEFINE_FUNCTION);
+            buf.extend_from_slice(&(header_payload.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&header_payload);
+            buf.extend_from_slice(&body);
+            buf.push(OP_SET_MEMBER);
+        };
+
+        let frame1_asm = vec![OP_STOP, OP_END];
+        let mut ch_asm = Vec::new();
+        init_child(&mut ch_asm, &[], "ring");
+        init_child(&mut ch_asm, &[], "header");
+        for nav in ["nav1", "nav2", "nav3", "nav4", "nav5", "pcCloseButton"] {
+            init_child(&mut ch_asm, &["header"], nav);
+        }
+        init_child(&mut ch_asm, &[], "tooltips");
+        init_child(&mut ch_asm, &["tooltips"], "tooltips");
+
+        init_child(&mut ch_asm, &[], "challenges");
+        set_num(&mut ch_asm, &["challenges"], "_x", 640);
+        set_num(&mut ch_asm, &["challenges"], "_y", 360);
+        init_child(&mut ch_asm, &["challenges"], "arrowLeft");
+        init_child(&mut ch_asm, &["challenges"], "arrowRight");
+
+        init_child(&mut ch_asm, &["challenges"], "badassPanel");
+        set_num(&mut ch_asm, &["challenges", "badassPanel"], "_x", -150);
+        init_child(&mut ch_asm, &["challenges", "badassPanel"], "badassRankTitle");
+        init_child(&mut ch_asm, &["challenges", "badassPanel"], "badassRankText");
+        init_child(&mut ch_asm, &["challenges", "badassPanel"], "badassRankBar");
+        init_child(&mut ch_asm, &["challenges", "badassPanel"], "bonusStats");
+        init_child(
+            &mut ch_asm,
+            &["challenges", "badassPanel", "bonusStats"],
+            "bonusHeader",
+        );
+        init_child(
+            &mut ch_asm,
+            &["challenges", "badassPanel", "bonusStats"],
+            "dispText",
+        );
+        init_child(&mut ch_asm, &["challenges", "badassPanel"], "tokens");
+        init_child(
+            &mut ch_asm,
+            &["challenges", "badassPanel", "tokens"],
+            "tokensText",
+        );
+        init_child(
+            &mut ch_asm,
+            &["challenges", "badassPanel", "tokens", "tokensText"],
+            "textbox",
+        );
+        init_child(
+            &mut ch_asm,
+            &["challenges", "badassPanel"],
+            "redeemTokenButton",
+        );
+        init_child(
+            &mut ch_asm,
+            &["challenges", "badassPanel", "redeemTokenButton"],
+            "dispText",
+        );
+        init_child(&mut ch_asm, &["challenges", "badassPanel"], "minigames");
+        init_child(&mut ch_asm, &["challenges", "badassPanel"], "bonusMessage");
+        init_child(&mut ch_asm, &["challenges", "badassPanel"], "training");
+
+        init_child(&mut ch_asm, &["challenges"], "challengesPanel");
+        set_num(&mut ch_asm, &["challenges", "challengesPanel"], "_x", 150);
+        init_child(&mut ch_asm, &["challenges", "challengesPanel"], "listPanel");
+        init_child(&mut ch_asm, &["challenges", "challengesPanel"], "prestige");
+
+        define_setter_fn(
+            &mut ch_asm,
+            &["challenges"],
+            "SetActivePanelByName",
+            &["nm"],
+            &[("rec_panel", "nm")],
+        );
+        define_setter_fn(
+            &mut ch_asm,
+            &["challenges", "challengesPanel"],
+            "SetListHeader",
+            &["hdr"],
+            &[("rec_ch_hdr", "hdr")],
+        );
+        define_setter_fn(
+            &mut ch_asm,
+            &["challenges", "challengesPanel"],
+            "SetChallengeDescription",
+            &["t", "d", "l", "rh", "r"],
+            &[("rec_ch_title", "t"), ("rec_ch_reward", "r")],
+        );
+        define_setter_fn(&mut ch_asm, &[], "ClearAllEntries", &["c"], &[]);
+        define_setter_fn(&mut ch_asm, &[], "SetTextEntry", &["c", "s", "t", "ty"], &[]);
+        define_setter_fn(&mut ch_asm, &[], "SetMoreBars", &["u", "bu", "d", "bd"], &[]);
+
+        ch_asm.push(OP_STOP);
+        ch_asm.push(OP_END);
+
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(1280.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(720.0),
+            },
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 2,
+        };
+        let lbl = SwfStr::from_utf8_str("challenges");
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::DoAction(&frame1_asm),
+            Tag::ShowFrame,
+            Tag::FrameLabel(FrameLabel {
+                label: lbl,
+                is_anchor: false,
+            }),
+            Tag::DoAction(&ch_asm),
+            Tag::ShowFrame,
+        ];
+        let mut out = Vec::new();
+        swf::write_swf(&header, &tags, &mut out).expect("synthetic challenges SWF must serialize");
+        out
+    }
+
+    fn build_minimal_empty_swf(frame_count: u16) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.push(0x00);
+        body.extend_from_slice(&[0x00, 30]);
+        body.extend_from_slice(&frame_count.to_le_bytes());
+        if frame_count > 0 {
+            body.extend_from_slice(&((1u16 << 6)).to_le_bytes());
+        }
+        body.extend_from_slice(&0u16.to_le_bytes());
+        let total_len = (8 + body.len()) as u32;
+        let mut swf = Vec::with_capacity(total_len as usize);
+        swf.extend_from_slice(b"FWS");
+        swf.push(8);
+        swf.extend_from_slice(&total_len.to_le_bytes());
+        swf.extend_from_slice(&body);
+        swf
+    }
+
+    #[test]
+    fn bonus_tenths_formatting_html_escaping_and_bar_frame() {
+        assert_eq!(format_bonus_tenths(15), "+1.5%");
+        assert_eq!(format_bonus_tenths(0), "+0.0%");
+        assert_eq!(format_bonus_tenths(-23), "-2.3%");
+
+        let view = BadassRankTabView {
+            badass_rank: 420,
+            badass_tokens: 3,
+            bonus_stats_enabled: true,
+            stat_bonuses: vec![BadassStatBonusView {
+                stat_name: "Shield <Cap & Rate>".to_string(),
+                bonus_percent_tenths: 35,
+            }],
+            challenges_completed: 6,
+            challenges_total: 24,
+        };
+        let html = format_badass_bonus_stats_html(&view);
+        assert!(html.contains("$WillowBody"));
+        assert!(html.contains("Shield &lt;Cap &amp; Rate&gt;"));
+        assert!(html.contains("+3.5%"));
+        assert_eq!(badass_rank_bar_frame(&view), 25);
+    }
+
+    #[test]
+    fn synthetic_challenges_driver_boots_toggles_bonus_stats_and_diff_skips() {
+        let swf = build_synthetic_challenges_status_menu_swf();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf))
+            .expect("load synthetic challenges SWF");
+
+        let mut driver = Bl2ChallengesDriver::new(handle);
+        let mut tabs = StatusMenuTabState::default();
+        tabs.set_active_tab(StatusMenuTab::BadassRank);
+        tabs.set_badass_rank(BadassRankTabView {
+            badass_rank: 250,
+            badass_tokens: 2,
+            bonus_stats_enabled: true,
+            stat_bonuses: vec![
+                BadassStatBonusView {
+                    stat_name: "Max Health".to_string(),
+                    bonus_percent_tenths: 25,
+                },
+                BadassStatBonusView {
+                    stat_name: "Reload Speed".to_string(),
+                    bonus_percent_tenths: 18,
+                },
+            ],
+            challenges_completed: 5,
+            challenges_total: 20,
+        });
+
+        let mut booted = false;
+        for _ in 0..8 {
+            if driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap() {
+                booted = true;
+                break;
+            }
+        }
+        assert!(booted && driver.is_booted());
+        assert_eq!(
+            player.get_variable(handle, "ring._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_panel").unwrap(),
+            AsValue::String("Badass".to_string())
+        );
+
+        // Settle and verify 0 AVM1 calls on idle ticks!
+        for _ in 0..usize::from(CHALLENGES_SETTLE_FRAMES) + 4 {
+            let _ = driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap();
+        }
+        assert!(!driver.needs_settle_frames());
+        let calls_settled = driver.avm_calls_total();
+        for _ in 0..5 {
+            assert!(driver.sync_after_advance(&mut player, &tabs).unwrap());
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls_settled,
+            "idle settled challenges frame must issue 0 AVM1 calls"
+        );
+
+        // Press [Q] to disable bonus stats and switch panel to Challenges.
+        assert!(!tabs.toggle_badass_bonus_stats());
+        assert_eq!(tabs.toggle_challenges_panel(), ChallengesSubPanel::Challenges);
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "rec_panel").unwrap(),
+            AsValue::String("Challenges".to_string())
+        );
+        match player
+            .get_variable(handle, "challenges.badassPanel.bonusStats.dispText.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => assert!(s.contains("Status: Disabled"), "got {s}"),
+            other => panic!("expected htmlText string, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn challenges_driver_enforces_boot_budget_on_broken_movie() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_StatusMenu/ZeroChallenges.swf",
+                build_minimal_empty_swf(0),
+            ))
+            .expect("load empty swf");
+        let mut driver = Bl2ChallengesDriver::new(handle);
+        let tabs = StatusMenuTabState::default();
+        let mut saw_err = false;
+        for _ in 0..=CHALLENGES_PREWARM_FRAMES + 2 {
+            match driver.tick(&mut player, &tabs, 1.0 / 30.0) {
+                Ok(false) => {}
+                Ok(true) => panic!("0-frame SWF must not boot"),
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_err, "challenges driver must fail cleanly after CHALLENGES_PREWARM_FRAMES");
+        assert!(!driver.is_booted());
+    }
+
+    /// Real-install GPU visual proof: boots Borderlands 2's real `UI_StatusMenu.StatusMenu`
+    /// `"challenges"` frame (Tab 5) on `wgpu`, populates synthetic Badass Rank + stat bonuses +
+    /// challenges progress, renders `local/p1/status_tabs_proof/03_badass_rank.png`, and asserts
+    /// 0 `wgpu` validation errors, rich pixels, and live `getBounds` hit targets.
+    #[test]
+    #[ignore = "reads installed Borderlands 2 packages and renders offscreen on GPU"]
+    fn real_install_bl2_challenges_movie_visual_proof() {
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+
+        let cooked = std::env::var_os("BL2_COOKED")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(
+                        r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole",
+                    ),
+                    PathBuf::from(
+                        r"D:\SteamLibrary\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole",
+                    ),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+            .expect("BL2 CookedPCConsole directory not found (set BL2_COOKED)");
+        let loc_dir = cooked
+            .parent()
+            .and_then(|parent| ow_core::install::resolve(parent, "Localization/INT").ok().flatten())
+            .filter(|dir| dir.is_dir());
+
+        let status_bundle =
+            ow_assets::swf_movie::convert_status_menu_bundle_with_loc(&cooked, loc_dir.as_deref())
+                .expect("convert_status_menu_bundle_with_loc must succeed");
+
+        let rewritten = crate::ui::rewrite_swf_stage_rect(
+            &status_bundle.status_menu_swf,
+            crate::inventory_movie::STATUS_MENU_STAGE_WIDTH as u32,
+            crate::inventory_movie::STATUS_MENU_STAGE_HEIGHT as u32,
+        )
+        .expect("rewrite_swf_stage_rect must succeed");
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })
+        .expect("no GPU or fallback adapter available");
+
+        let (device, queue) = crate::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ow-host real challenges visual proof"),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .expect("failed to request wgpu device");
+
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let (w, h) = (1280u32, 720u32);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut compositor = crate::ui::UiCompositor::new(&device, format);
+        let mut player = RuffleMoviePlayer::new_wgpu(
+            instance,
+            adapter,
+            device.clone(),
+            queue.clone(),
+            (w, h),
+        )
+        .expect("RuffleMoviePlayer::new_wgpu must succeed");
+
+        let handle = player
+            .load_with_virtual_assets(
+                &MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", rewritten),
+                status_bundle.virtual_assets,
+            )
+            .expect("load StatusMenu.swf for challenges");
+        let _ = player.set_scale_mode(handle, crate::ui::UiScaleMode::ExactFit);
+
+        let mut driver = Bl2ChallengesDriver::new(handle);
+        let mut tabs = StatusMenuTabState::default();
+        tabs.set_active_tab(StatusMenuTab::BadassRank);
+        tabs.set_badass_rank(BadassRankTabView {
+            badass_rank: 1245,
+            badass_tokens: 4,
+            bonus_stats_enabled: true,
+            stat_bonuses: vec![
+                BadassStatBonusView {
+                    stat_name: "Maximum Health".to_string(),
+                    bonus_percent_tenths: 32,
+                },
+                BadassStatBonusView {
+                    stat_name: "Shield Capacity".to_string(),
+                    bonus_percent_tenths: 28,
+                },
+                BadassStatBonusView {
+                    stat_name: "Gun Damage".to_string(),
+                    bonus_percent_tenths: 24,
+                },
+                BadassStatBonusView {
+                    stat_name: "Reload Speed".to_string(),
+                    bonus_percent_tenths: 19,
+                },
+                BadassStatBonusView {
+                    stat_name: "Fire Rate".to_string(),
+                    bonus_percent_tenths: 15,
+                },
+            ],
+            challenges_completed: 14,
+            challenges_total: 42,
+        });
+
+        for _ in 0..CHALLENGES_PREWARM_FRAMES {
+            if driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap() && !driver.needs_settle_frames() {
+                break;
+            }
+        }
+        assert!(driver.is_booted(), "real StatusMenu challenges frame must boot");
+        let hits = driver.hit_rects().len();
+        eprintln!(
+            "CHALLENGES_PROOF: tilt={:?}, hit_targets={}, avm_calls={}",
+            driver.menu_tilt(),
+            hits,
+            driver.avm_calls_total(),
+        );
+        assert!(hits >= 5, "expected >= 5 live hit targets, got {hits}");
+
+        let tex = player
+            .render_to_texture(handle)
+            .expect("render_to_texture must succeed");
+        let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let rgba = crate::anim::arms::capture_with(&device, &queue, format, (w, h), &mut |encoder, target| {
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("challenges-proof-clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.04,
+                                g: 0.07,
+                                b: 0.11,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            compositor.encode_with_tilt_and_fade(
+                &device,
+                &queue,
+                encoder,
+                target,
+                &tex_view,
+                driver.menu_tilt(),
+                false,
+            );
+            Ok(())
+        })
+        .expect("capture_with must succeed");
+
+        let non_bg_pixels = rgba
+            .chunks_exact(4)
+            .filter(|px| px[0] > 70 || px[1] > 90 || px[2] > 110)
+            .count();
+        assert!(
+            non_bg_pixels > 20_000,
+            "expected rich rendered Challenges pixels (>20000), got {non_bg_pixels}"
+        );
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let out_path = repo_root
+            .join("local")
+            .join("p1")
+            .join("status_tabs_proof")
+            .join("03_badass_rank.png");
+        if let Some(parent) = out_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let encoded = ow_assets::png::encode(w, h, &rgba).expect("png::encode must succeed");
+        std::fs::write(&out_path, encoded).expect("write PNG must succeed");
+        eprintln!("wrote {} ({non_bg_pixels} bright pixels)", out_path.display());
+
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        let gpu_errors = errors.lock().unwrap();
+        assert!(
+            gpu_errors.is_empty(),
+            "expected 0 wgpu validation errors, got {:?}",
+            *gpu_errors
+        );
+    }
+}

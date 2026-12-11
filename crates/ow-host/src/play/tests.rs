@@ -2850,3 +2850,191 @@ fn sm2_r1_regressions_fleet_alive_sweet_release_once_and_shield_unequip() {
         "second Sweet Release call on the same Phaselock cast must not double-heal"
     );
 }
+
+#[test]
+fn sm3_map_missions_and_challenges_keyboard_routing_and_input_isolation() {
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 120.0], Rotator::new(0, 0, 0));
+    let mut sim = PlayWorld::new(world(), mover, None, Rc::clone(&stats))
+        .with_inventory(InventoryState::with_starter_items(8, Vec::new()));
+
+    // 1. Open directly to Map via `M` hotkey -> arrows pan, +/- zoom, Q toggles legend, Inventory untouched!
+    let inv_rev_before = sim.inventory.revision;
+    let mut open_map = PlayActions::default();
+    open_map.ui_status_tab_hotkey = Some(StatusMenuTab::Map);
+    sim.step(&[HostCommand::PlayActions(open_map)], FRAME_60).unwrap();
+    assert!(sim.inventory.is_open());
+    assert_eq!(sim.active_status_tab(), StatusMenuTab::Map);
+
+    let mut map_keys = PlayActions::default();
+    map_keys.ui_nav_x = 1;
+    map_keys.ui_nav = -1;
+    map_keys.ui_zoom = 1;
+    map_keys.ui_skill_overview = true;
+    map_keys.ui_drop = true; // Q also sets ui_drop; Map MUST isolate it and never drop items!
+    sim.step(&[HostCommand::PlayActions(map_keys)], FRAME_60).unwrap();
+    let map_actions = sim.last_status_menu_actions();
+    assert!(map_actions.contains(&StatusMenuAction::MapPan { dx: 1, dy: -1 }));
+    assert!(map_actions.contains(&StatusMenuAction::MapZoom(1)));
+    assert!(map_actions.contains(&StatusMenuAction::MapToggleLegend));
+    assert_eq!(
+        sim.inventory.revision,
+        inv_rev_before + 1, // only the open() bump, zero drop/nav mutation!
+        "Map keys must never mutate Inventory state"
+    );
+
+    // 2. Switch to Mission Log via `L` -> Down selects next mission, Enter tracks, PageDown scrolls description.
+    let mut to_missions = PlayActions::default();
+    to_missions.ui_status_tab_hotkey = Some(StatusMenuTab::MissionLog);
+    sim.step(&[HostCommand::PlayActions(to_missions)], FRAME_60).unwrap();
+    assert_eq!(sim.active_status_tab(), StatusMenuTab::MissionLog);
+
+    let mut ml_keys = PlayActions::default();
+    ml_keys.ui_nav = 1;
+    ml_keys.ui_confirm = true;
+    ml_keys.ui_sort = 1; // PageDown
+    sim.step(&[HostCommand::PlayActions(ml_keys)], FRAME_60).unwrap();
+    let ml_actions = sim.last_status_menu_actions();
+    assert!(ml_actions.contains(&StatusMenuAction::MissionMoveSelection(1)));
+    assert!(ml_actions.contains(&StatusMenuAction::MissionTrackSelected));
+    assert!(ml_actions.contains(&StatusMenuAction::MissionScrollDescription(
+        crate::missions_movie::MISSION_DESC_SCROLL_STEP as i8
+    )));
+
+    // 3. Switch to Badass Rank via `B` -> Q toggles bonus stats, Right toggles sub-panel.
+    let mut to_badass = PlayActions::default();
+    to_badass.ui_status_tab_hotkey = Some(StatusMenuTab::BadassRank);
+    sim.step(&[HostCommand::PlayActions(to_badass)], FRAME_60).unwrap();
+    assert_eq!(sim.active_status_tab(), StatusMenuTab::BadassRank);
+
+    let mut ch_keys = PlayActions::default();
+    ch_keys.ui_skill_overview = true;
+    ch_keys.ui_nav_x = 1;
+    sim.step(&[HostCommand::PlayActions(ch_keys)], FRAME_60).unwrap();
+    let ch_actions = sim.last_status_menu_actions();
+    assert!(ch_actions.contains(&StatusMenuAction::BadassToggleBonusStats));
+    assert!(ch_actions.contains(&StatusMenuAction::ChallengesTogglePanel));
+}
+
+#[test]
+fn sm3_apply_status_menu_actions_sync_preservation_and_wheel_routing() {
+    use crate::inventory_movie::status_tabs::ChallengesSubPanel;
+
+    let mut ui = WindowedUiLayer::new();
+    let mut inv = InventoryState::with_starter_items(8, Vec::new());
+    let _ = inv.open(Some(0));
+    let inv_view = inv
+        .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
+        .unwrap();
+
+    // Seed multi-mission view so Mission Log selection/tracking can be exercised cleanly.
+    ui.set_mission_log_view(MissionLogTabView {
+        active_mission_title: "Synth One".to_string(),
+        active_mission_summary: "First test mission.".to_string(),
+        active_mission_level: 8,
+        objectives: Vec::new(),
+        tracked_missions: vec![
+            MissionEntryView {
+                title: "Synth One".to_string(),
+                level: 8,
+                completed: false,
+                tracked: true,
+            },
+            MissionEntryView {
+                title: "Synth Two".to_string(),
+                level: 9,
+                completed: false,
+                tracked: false,
+            },
+        ],
+        player_level: 8,
+        xp_percent: 40,
+    });
+
+    // Apply Map actions & wheel zoom.
+    apply_status_menu_actions(
+        &mut ui,
+        &[
+            StatusMenuAction::SetTab(StatusMenuTab::Map),
+            StatusMenuAction::MapPan { dx: 2, dy: -1 },
+            StatusMenuAction::MapZoom(1),
+            StatusMenuAction::MapToggleLegend,
+        ],
+    );
+    assert_eq!(ui.active_status_tab(), StatusMenuTab::Map);
+    assert_eq!(ui.status_tabs().map_pan_steps(), [2, -1]);
+    assert!(ui.status_tabs().map().zoom_percent > 150.0);
+    assert!(ui.status_tabs().map_legend_visible());
+    let zoom_before_wheel = ui.status_tabs().map().zoom_percent;
+    assert!(ui.handle_status_tab_wheel(1.0));
+    assert!(ui.status_tabs().map().zoom_percent > zoom_before_wheel);
+
+    // Apply Mission Log selection, track, scroll, and wheel.
+    apply_status_menu_actions(
+        &mut ui,
+        &[
+            StatusMenuAction::SetTab(StatusMenuTab::MissionLog),
+            StatusMenuAction::MissionMoveSelection(1),
+            StatusMenuAction::MissionTrackSelected,
+            StatusMenuAction::MissionScrollDescription(3),
+        ],
+    );
+    assert_eq!(ui.status_tabs().mission_selected_index(), 1);
+    assert!(ui.status_tabs().mission_log().tracked_missions[1].tracked);
+    assert!(!ui.status_tabs().mission_log().tracked_missions[0].tracked);
+    assert_eq!(ui.status_tabs().mission_description_scroll(), (1, 3));
+    assert!(ui.handle_status_tab_wheel(-1.0));
+    assert_eq!(ui.status_tabs().mission_description_scroll().0, 2);
+
+    // Apply Badass Rank [Q] toggle & panel switch.
+    apply_status_menu_actions(
+        &mut ui,
+        &[
+            StatusMenuAction::SetTab(StatusMenuTab::BadassRank),
+            StatusMenuAction::BadassToggleBonusStats,
+            StatusMenuAction::ChallengesTogglePanel,
+        ],
+    );
+    assert!(!ui.status_tabs().badass_rank().bonus_stats_enabled);
+    assert_eq!(ui.status_tabs().challenges_panel(), ChallengesSubPanel::Challenges);
+
+    // On a non-Map tab (`BadassRank`), `sync_status_menu_views` with a changing player pose MUST NOT
+    // churn `status_tabs` revision or trigger spurious non-Map Ruffle re-renders!
+    let mut seeded = None;
+    let pose = ViewPose {
+        eye: [512.0, -256.0, 120.0],
+        rotation: Rotator::new(0, 16384, 0),
+        fly: false,
+    };
+    let pose_moved = ViewPose {
+        eye: [768.0, 128.0, 120.0],
+        rotation: Rotator::new(0, 32768, 0),
+        fly: false,
+    };
+    let zoom_saved = ui.status_tabs().map().zoom_percent;
+    sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", Some(pose), None, &inv_view);
+    let rev_on_badass = ui.status_tabs().combined_revision();
+    sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", Some(pose_moved), None, &inv_view);
+    assert_eq!(
+        ui.status_tabs().combined_revision(),
+        rev_on_badass,
+        "player pose changes while NOT on Map tab must produce 0 revision churn"
+    );
+
+    // Switching to `StatusMenuTab::Map` updates live player pose while preserving Map zoom, Badass [Q] toggle,
+    // and multi-mission list when live HUD has no mission string — with 0 churn on repeated identical calls!
+    apply_status_menu_actions(&mut ui, &[StatusMenuAction::SetTab(StatusMenuTab::Map)]);
+    sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", Some(pose), None, &inv_view);
+    assert!((ui.status_tabs().map().zoom_percent - zoom_saved).abs() < 1e-3);
+    assert!(!ui.status_tabs().badass_rank().bonus_stats_enabled);
+    assert_eq!(ui.status_tabs().mission_log().tracked_missions.len(), 2);
+    assert!((ui.status_tabs().map().player_position[0] - 512.0).abs() < 0.2);
+
+    let rev_settled = ui.status_tabs().combined_revision();
+    sync_status_menu_views(&mut ui, &mut seeded, "Sanctuary", Some(pose), None, &inv_view);
+    assert_eq!(
+        ui.status_tabs().combined_revision(),
+        rev_settled,
+        "repeated sync_status_menu_views with unchanged pose on Map tab must cause 0 revision churn"
+    );
+}

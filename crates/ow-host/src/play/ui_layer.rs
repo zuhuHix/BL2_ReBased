@@ -10,8 +10,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
+use ow_assets::mission_log::MissionLogBundle;
 use ow_assets::skill_tree::SkillTreeBundle;
 use ow_assets::swf_movie::{HudSwfBundle, StatusMenuSwfBundle};
+use ow_assets::tactical_map::TacticalMapBundle;
 use ow_core::{DetMap, ParityMode};
 use ow_ui::movie::{
     AsValue, MovieDescriptor, MovieError, MovieHandle, MoviePlayer, MovieService, Pack,
@@ -20,6 +22,9 @@ use ow_ui::movie::{
 use ow_vm::api::{NativePack, Vm};
 use ow_vm::error::VmError;
 
+use crate::challenges_movie::{
+    Bl2ChallengesDriver, CHALLENGES_PREWARM_FRAMES, ChallengesHitTarget,
+};
 use crate::down::DownPhase;
 use crate::executor::block_on;
 use crate::hud_movie::{
@@ -33,6 +38,10 @@ use crate::inventory_movie::{
     STATUS_MENU_STAGE_WIDTH, StatusMenuTab, StatusMenuTabState, status_tabs,
 };
 use crate::loadout::WeaponFamily;
+use crate::map_movie::{Bl2MapDriver, MAP_PREWARM_FRAMES, MapHitTarget, MapMovieMetadata};
+use crate::missions_movie::{
+    Bl2MissionsDriver, MISSION_DESC_SCROLL_STEP, MISSIONS_PREWARM_FRAMES, MissionsHitTarget,
+};
 use crate::sim::{HudSnapshot, MovieStatus, UiSnapshot};
 use crate::skills_movie::{
     Bl2SkillsDriver, SKILLS_PREWARM_FRAMES, SkillsHitTarget, SkillsMovieMetadata,
@@ -357,6 +366,31 @@ struct PendingBl2Skills {
     descriptor: MovieDescriptor,
     virtual_assets: BTreeMap<String, Vec<u8>>,
     metadata: SkillsMovieMetadata,
+}
+
+/// Queued native BL2 `UI_StatusMenu/StatusMenu.swf` (`"map"` frame) movie + merged virtual asset
+/// table (`StatusMenu` + tactical map SWFs) + lightweight tactical map metadata kept strictly
+/// dormant until the player switches to [`StatusMenuTab::Map`].
+struct PendingBl2Map {
+    descriptor: MovieDescriptor,
+    virtual_assets: BTreeMap<String, Vec<u8>>,
+    metadata: MapMovieMetadata,
+}
+
+/// Queued native BL2 `UI_StatusMenu/StatusMenu.swf` (`"missionlog"` frame) movie + virtual assets
+/// + extracted [`MissionLogBundle`] kept strictly dormant until the player switches to
+/// [`StatusMenuTab::MissionLog`].
+struct PendingBl2Missions {
+    descriptor: MovieDescriptor,
+    virtual_assets: BTreeMap<String, Vec<u8>>,
+    bundle: MissionLogBundle,
+}
+
+/// Queued native BL2 `UI_StatusMenu/StatusMenu.swf` (`"challenges"` frame) movie + virtual assets
+/// kept strictly dormant until the player switches to [`StatusMenuTab::BadassRank`].
+struct PendingBl2Challenges {
+    descriptor: MovieDescriptor,
+    virtual_assets: BTreeMap<String, Vec<u8>>,
 }
 
 /// Structured outcome returned by [`WindowedUiLayer::handle_status_tab_click_outcome`].
@@ -786,6 +820,24 @@ pub struct WindowedUiLayer {
     skills_boot_failed: bool,
     cached_skills_layer: Option<CachedLayerEntry>,
     skills_hover_gen: u64,
+    pending_bl2_map: Option<PendingBl2Map>,
+    bl2_map: Option<Bl2MapDriver>,
+    map_movie: Option<MovieHandle>,
+    map_boot_failed: bool,
+    cached_map_layer: Option<CachedLayerEntry>,
+    map_hover_gen: u64,
+    pending_bl2_missions: Option<PendingBl2Missions>,
+    bl2_missions: Option<Bl2MissionsDriver>,
+    missions_movie: Option<MovieHandle>,
+    missions_boot_failed: bool,
+    cached_missions_layer: Option<CachedLayerEntry>,
+    missions_hover_gen: u64,
+    pending_bl2_challenges: Option<PendingBl2Challenges>,
+    bl2_challenges: Option<Bl2ChallengesDriver>,
+    challenges_movie: Option<MovieHandle>,
+    challenges_boot_failed: bool,
+    cached_challenges_layer: Option<CachedLayerEntry>,
+    challenges_hover_gen: u64,
     last_inventory_open: bool,
     inventory_hover_gen: u64,
     status_tabs: StatusMenuTabState,
@@ -829,6 +881,24 @@ impl WindowedUiLayer {
             skills_boot_failed: false,
             cached_skills_layer: None,
             skills_hover_gen: 0,
+            pending_bl2_map: None,
+            bl2_map: None,
+            map_movie: None,
+            map_boot_failed: false,
+            cached_map_layer: None,
+            map_hover_gen: 0,
+            pending_bl2_missions: None,
+            bl2_missions: None,
+            missions_movie: None,
+            missions_boot_failed: false,
+            cached_missions_layer: None,
+            missions_hover_gen: 0,
+            pending_bl2_challenges: None,
+            bl2_challenges: None,
+            challenges_movie: None,
+            challenges_boot_failed: false,
+            cached_challenges_layer: None,
+            challenges_hover_gen: 0,
             last_inventory_open: false,
             inventory_hover_gen: 0,
             status_tabs: StatusMenuTabState::default(),
@@ -934,6 +1004,90 @@ impl WindowedUiLayer {
         self.skills_boot_failed = false;
     }
 
+    /// Attaches a dedicated native BL2 `UI_StatusMenu.StatusMenu` `"map"` movie descriptor,
+    /// merged virtual assets (`StatusMenu` + tactical map SWFs), and [`TacticalMapBundle`], kept
+    /// strictly dormant until the player switches to [`StatusMenuTab::Map`].
+    pub fn with_bl2_map_movie(
+        mut self,
+        descriptor: MovieDescriptor,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        bundle: &TacticalMapBundle,
+    ) -> Self {
+        self.set_bl2_map_movie(descriptor, virtual_assets, bundle);
+        self
+    }
+
+    /// Sets or replaces the queued native BL2 `"map"` movie descriptor and metadata for lazy load
+    /// on first switch to [`StatusMenuTab::Map`].
+    pub fn set_bl2_map_movie(
+        &mut self,
+        descriptor: MovieDescriptor,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        bundle: &TacticalMapBundle,
+    ) {
+        self.pending_bl2_map = Some(PendingBl2Map {
+            descriptor,
+            virtual_assets,
+            metadata: MapMovieMetadata::from_bundle(bundle),
+        });
+        self.map_boot_failed = false;
+    }
+
+    /// Attaches a dedicated native BL2 `UI_StatusMenu.StatusMenu` `"missionlog"` movie descriptor,
+    /// virtual assets, and [`MissionLogBundle`], kept strictly dormant until the player switches to
+    /// [`StatusMenuTab::MissionLog`].
+    pub fn with_bl2_missions_movie(
+        mut self,
+        descriptor: MovieDescriptor,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        bundle: MissionLogBundle,
+    ) -> Self {
+        self.set_bl2_missions_movie(descriptor, virtual_assets, bundle);
+        self
+    }
+
+    /// Sets or replaces the queued native BL2 `"missionlog"` movie descriptor and bundle for lazy
+    /// load on first switch to [`StatusMenuTab::MissionLog`].
+    pub fn set_bl2_missions_movie(
+        &mut self,
+        descriptor: MovieDescriptor,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+        bundle: MissionLogBundle,
+    ) {
+        self.pending_bl2_missions = Some(PendingBl2Missions {
+            descriptor,
+            virtual_assets,
+            bundle,
+        });
+        self.missions_boot_failed = false;
+    }
+
+    /// Attaches a dedicated native BL2 `UI_StatusMenu.StatusMenu` `"challenges"` (Tab 5: Badass
+    /// Rank) movie descriptor and virtual assets, kept strictly dormant until the player switches
+    /// to [`StatusMenuTab::BadassRank`].
+    pub fn with_bl2_challenges_movie(
+        mut self,
+        descriptor: MovieDescriptor,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+    ) -> Self {
+        self.set_bl2_challenges_movie(descriptor, virtual_assets);
+        self
+    }
+
+    /// Sets or replaces the queued native BL2 `"challenges"` movie descriptor for lazy load on
+    /// first switch to [`StatusMenuTab::BadassRank`].
+    pub fn set_bl2_challenges_movie(
+        &mut self,
+        descriptor: MovieDescriptor,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+    ) {
+        self.pending_bl2_challenges = Some(PendingBl2Challenges {
+            descriptor,
+            virtual_assets,
+        });
+        self.challenges_boot_failed = false;
+    }
+
     /// Creates a windowed UI layer around a caller-constructed [`RuffleMoviePlayer`] (e.g. from tests or
     /// `SLICE-GATE-HOST` with a shared `wgpu::Instance` / `wgpu::Adapter`).
     pub fn with_player(player: RuffleMoviePlayer) -> Self {
@@ -958,6 +1112,9 @@ impl WindowedUiLayer {
         self.hud_cache.invalidate();
         self.cached_inventory_layer = None;
         self.cached_skills_layer = None;
+        self.cached_map_layer = None;
+        self.cached_missions_layer = None;
+        self.cached_challenges_layer = None;
         self.player.as_mut()
     }
 
@@ -975,6 +1132,18 @@ impl WindowedUiLayer {
 
     pub fn bl2_skills_driver(&self) -> Option<&Bl2SkillsDriver> {
         self.bl2_skills.as_ref()
+    }
+
+    pub fn bl2_map_driver(&self) -> Option<&Bl2MapDriver> {
+        self.bl2_map.as_ref()
+    }
+
+    pub fn bl2_missions_driver(&self) -> Option<&Bl2MissionsDriver> {
+        self.bl2_missions.as_ref()
+    }
+
+    pub fn bl2_challenges_driver(&self) -> Option<&Bl2ChallengesDriver> {
+        self.bl2_challenges.as_ref()
     }
 
     /// Projected `1280x720` visual layout (3D tilt, equipped/backpack cell rects, scroll clip rect,
@@ -1075,15 +1244,52 @@ impl WindowedUiLayer {
         viewport: (u32, u32),
     ) -> Option<StatusMenuTab> {
         let (sx, sy) = status_tabs::viewport_to_stage(px, py, viewport)?;
-        if self.status_tabs.active_tab() == StatusMenuTab::Skills
-            && let Some(driver) = self.bl2_skills.as_ref()
-            && driver.is_booted()
-            && !driver.hit_rects().is_empty()
-        {
-            return match driver.hit_test(sx, sy) {
-                Some(SkillsHitTarget::NavTab(tab)) => Some(tab),
-                _ => None,
-            };
+        match self.status_tabs.active_tab() {
+            StatusMenuTab::Skills => {
+                if let Some(driver) = self.bl2_skills.as_ref()
+                    && driver.is_booted()
+                    && !driver.hit_rects().is_empty()
+                {
+                    return match driver.hit_test(sx, sy) {
+                        Some(SkillsHitTarget::NavTab(tab)) => Some(tab),
+                        _ => None,
+                    };
+                }
+            }
+            StatusMenuTab::Map => {
+                if let Some(driver) = self.bl2_map.as_ref()
+                    && driver.is_booted()
+                    && !driver.hit_rects().is_empty()
+                {
+                    return match driver.hit_test(sx, sy) {
+                        Some(MapHitTarget::NavTab(tab)) => Some(tab),
+                        _ => None,
+                    };
+                }
+            }
+            StatusMenuTab::MissionLog => {
+                if let Some(driver) = self.bl2_missions.as_ref()
+                    && driver.is_booted()
+                    && !driver.hit_rects().is_empty()
+                {
+                    return match driver.hit_test(sx, sy) {
+                        Some(MissionsHitTarget::NavTab(tab)) => Some(tab),
+                        _ => None,
+                    };
+                }
+            }
+            StatusMenuTab::BadassRank => {
+                if let Some(driver) = self.bl2_challenges.as_ref()
+                    && driver.is_booted()
+                    && !driver.hit_rects().is_empty()
+                {
+                    return match driver.hit_test(sx, sy) {
+                        Some(ChallengesHitTarget::NavTab(tab)) => Some(tab),
+                        _ => None,
+                    };
+                }
+            }
+            StatusMenuTab::Inventory => {}
         }
         if let Some(driver) = self.bl2_inventory.as_ref() {
             driver.hit_test_tab_bar(sx, sy)
@@ -1093,63 +1299,147 @@ impl WindowedUiLayer {
     }
 
     /// Handles a left-click at physical pointer coordinates `(px, py)` in `viewport`, returning a
-    /// structured [`StatusTabClickOutcome`] so callers can also close StatusMenu cleanly when the
-    /// native `Skills` screen's `header.pcCloseButton` is clicked.
+    /// structured [`StatusTabClickOutcome`] so callers can also close StatusMenu cleanly when any
+    /// native StatusMenu tab's `header.pcCloseButton` is clicked.
     pub fn handle_status_tab_click_outcome(
         &mut self,
         px: f32,
         py: f32,
         viewport: (u32, u32),
     ) -> StatusTabClickOutcome {
-        if self.status_tabs.active_tab() == StatusMenuTab::Skills
-            && let Some(driver) = self.bl2_skills.as_ref()
-            && driver.is_booted()
-            && !driver.hit_rects().is_empty()
-        {
-            let Some((sx, sy)) = status_tabs::viewport_to_stage(px, py, viewport) else {
-                return StatusTabClickOutcome::Ignored;
-            };
-            return match driver.hit_test(sx, sy) {
-                Some(SkillsHitTarget::NavTab(tab)) => {
-                    let _ = self.set_status_tab(tab);
-                    StatusTabClickOutcome::Consumed
+        match self.status_tabs.active_tab() {
+            StatusMenuTab::Skills => {
+                if let Some(driver) = self.bl2_skills.as_ref()
+                    && driver.is_booted()
+                    && !driver.hit_rects().is_empty()
+                {
+                    let Some((sx, sy)) = status_tabs::viewport_to_stage(px, py, viewport) else {
+                        return StatusTabClickOutcome::Ignored;
+                    };
+                    return match driver.hit_test(sx, sy) {
+                        Some(SkillsHitTarget::NavTab(tab)) => {
+                            let _ = self.set_status_tab(tab);
+                            StatusTabClickOutcome::Consumed
+                        }
+                        Some(SkillsHitTarget::CloseButton) => StatusTabClickOutcome::CloseMenu,
+                        Some(SkillsHitTarget::PrevBranch) => {
+                            let next = self.status_tabs.skills.selected_tree().saturating_sub(1);
+                            if self.status_tabs.skills.focus_tree(next) {
+                                self.hud_cache.cadence.invalidate();
+                            }
+                            StatusTabClickOutcome::Consumed
+                        }
+                        Some(SkillsHitTarget::NextBranch) => {
+                            let next = (self.status_tabs.skills.selected_tree() + 1)
+                                .min(status_tabs::MAYA_TREE_COUNT - 1);
+                            if self.status_tabs.skills.focus_tree(next) {
+                                self.hud_cache.cadence.invalidate();
+                            }
+                            StatusTabClickOutcome::Consumed
+                        }
+                        Some(SkillsHitTarget::ActionSkill) => {
+                            let rev_before = self.status_tabs.skills.revision();
+                            let _ = self.status_tabs.skills.select_action_skill();
+                            let _ = self.status_tabs.skills.allocate_selected();
+                            if self.status_tabs.skills.revision() != rev_before {
+                                self.hud_cache.cadence.invalidate();
+                            }
+                            StatusTabClickOutcome::Consumed
+                        }
+                        Some(SkillsHitTarget::SkillNode { tree_idx, node_idx }) => {
+                            let rev_before = self.status_tabs.skills.revision();
+                            let _ = self.status_tabs.skills.select_node(tree_idx, node_idx);
+                            let _ = self.status_tabs.skills.allocate_selected();
+                            if self.status_tabs.skills.revision() != rev_before {
+                                self.hud_cache.cadence.invalidate();
+                            }
+                            StatusTabClickOutcome::Consumed
+                        }
+                        None => StatusTabClickOutcome::Ignored,
+                    };
                 }
-                Some(SkillsHitTarget::CloseButton) => StatusTabClickOutcome::CloseMenu,
-                Some(SkillsHitTarget::PrevBranch) => {
-                    let next = self.status_tabs.skills.selected_tree().saturating_sub(1);
-                    if self.status_tabs.skills.focus_tree(next) {
-                        self.hud_cache.cadence.invalidate();
-                    }
-                    StatusTabClickOutcome::Consumed
+            }
+            StatusMenuTab::Map => {
+                if let Some(driver) = self.bl2_map.as_ref()
+                    && driver.is_booted()
+                    && !driver.hit_rects().is_empty()
+                {
+                    let Some((sx, sy)) = status_tabs::viewport_to_stage(px, py, viewport) else {
+                        return StatusTabClickOutcome::Ignored;
+                    };
+                    return match driver.hit_test(sx, sy) {
+                        Some(MapHitTarget::NavTab(tab)) => {
+                            let _ = self.set_status_tab(tab);
+                            StatusTabClickOutcome::Consumed
+                        }
+                        Some(MapHitTarget::CloseButton) => StatusTabClickOutcome::CloseMenu,
+                        None => StatusTabClickOutcome::Ignored,
+                    };
                 }
-                Some(SkillsHitTarget::NextBranch) => {
-                    let next = (self.status_tabs.skills.selected_tree() + 1)
-                        .min(status_tabs::MAYA_TREE_COUNT - 1);
-                    if self.status_tabs.skills.focus_tree(next) {
-                        self.hud_cache.cadence.invalidate();
-                    }
-                    StatusTabClickOutcome::Consumed
+            }
+            StatusMenuTab::MissionLog => {
+                if let Some(driver) = self.bl2_missions.as_ref()
+                    && driver.is_booted()
+                    && !driver.hit_rects().is_empty()
+                {
+                    let Some((sx, sy)) = status_tabs::viewport_to_stage(px, py, viewport) else {
+                        return StatusTabClickOutcome::Ignored;
+                    };
+                    return match driver.hit_test(sx, sy) {
+                        Some(MissionsHitTarget::NavTab(tab)) => {
+                            let _ = self.set_status_tab(tab);
+                            StatusTabClickOutcome::Consumed
+                        }
+                        Some(MissionsHitTarget::CloseButton) => StatusTabClickOutcome::CloseMenu,
+                        Some(MissionsHitTarget::MissionEntry { source_index }) => {
+                            let mut changed = self.status_tabs.select_mission_index(source_index);
+                            changed |= self.status_tabs.track_selected_mission();
+                            if changed {
+                                self.hud_cache.cadence.invalidate();
+                            }
+                            StatusTabClickOutcome::Consumed
+                        }
+                        None => StatusTabClickOutcome::Ignored,
+                    };
                 }
-                Some(SkillsHitTarget::ActionSkill) => {
-                    let rev_before = self.status_tabs.skills.revision();
-                    let _ = self.status_tabs.skills.select_action_skill();
-                    let _ = self.status_tabs.skills.allocate_selected();
-                    if self.status_tabs.skills.revision() != rev_before {
-                        self.hud_cache.cadence.invalidate();
-                    }
-                    StatusTabClickOutcome::Consumed
+            }
+            StatusMenuTab::BadassRank => {
+                if let Some(driver) = self.bl2_challenges.as_ref()
+                    && driver.is_booted()
+                    && !driver.hit_rects().is_empty()
+                {
+                    let Some((sx, sy)) = status_tabs::viewport_to_stage(px, py, viewport) else {
+                        return StatusTabClickOutcome::Ignored;
+                    };
+                    return match driver.hit_test(sx, sy) {
+                        Some(ChallengesHitTarget::NavTab(tab)) => {
+                            let _ = self.set_status_tab(tab);
+                            StatusTabClickOutcome::Consumed
+                        }
+                        Some(ChallengesHitTarget::CloseButton) => StatusTabClickOutcome::CloseMenu,
+                        Some(ChallengesHitTarget::SelectBadassPanel) => {
+                            if self
+                                .status_tabs
+                                .set_challenges_panel(status_tabs::ChallengesSubPanel::Badass)
+                            {
+                                self.hud_cache.cadence.invalidate();
+                            }
+                            StatusTabClickOutcome::Consumed
+                        }
+                        Some(ChallengesHitTarget::SelectChallengesPanel) => {
+                            if self
+                                .status_tabs
+                                .set_challenges_panel(status_tabs::ChallengesSubPanel::Challenges)
+                            {
+                                self.hud_cache.cadence.invalidate();
+                            }
+                            StatusTabClickOutcome::Consumed
+                        }
+                        None => StatusTabClickOutcome::Ignored,
+                    };
                 }
-                Some(SkillsHitTarget::SkillNode { tree_idx, node_idx }) => {
-                    let rev_before = self.status_tabs.skills.revision();
-                    let _ = self.status_tabs.skills.select_node(tree_idx, node_idx);
-                    let _ = self.status_tabs.skills.allocate_selected();
-                    if self.status_tabs.skills.revision() != rev_before {
-                        self.hud_cache.cadence.invalidate();
-                    }
-                    StatusTabClickOutcome::Consumed
-                }
-                None => StatusTabClickOutcome::Ignored,
-            };
+            }
+            StatusMenuTab::Inventory => {}
         }
 
         if let Some(tab) = self.hit_test_status_tab(px, py, viewport) {
@@ -1200,53 +1490,135 @@ impl WindowedUiLayer {
         )
     }
 
-    /// Routes live pointer hover over the native `Skills` screen (`Bl2SkillsDriver` `getBounds`
-    /// hit targets) to highlight hovered skill cells / `Phaselock` and header tabs without
-    /// mutating state while idle. Returns `true` when selection or header hover changed.
+    /// Routes live pointer hover over the active native non-Inventory screen (`Skills`, `Map`,
+    /// `MissionLog`, `BadassRank`) using its live `getBounds(_root)` hit targets without mutating
+    /// state while idle. Returns `true` when selection or header hover changed.
     pub fn handle_status_tab_hover(
         &mut self,
         px: f32,
         py: f32,
         viewport: (u32, u32),
     ) -> bool {
-        if self.status_tabs.active_tab() != StatusMenuTab::Skills {
-            return false;
-        }
         let Some((sx, sy)) = status_tabs::viewport_to_stage(px, py, viewport) else {
             return false;
         };
-        let (Some(player), Some(driver)) = (self.player.as_mut(), self.bl2_skills.as_mut()) else {
+        let Some(player) = self.player.as_mut() else {
             return false;
         };
-        if !driver.is_booted() || driver.hit_rects().is_empty() {
-            return false;
-        }
-        let target = driver.hit_test(sx, sy);
-        let nav_idx = match target {
-            Some(SkillsHitTarget::NavTab(tab)) => Some(tab.index()),
-            _ => None,
-        };
-        let mut changed = driver
-            .set_hovered_nav_tab(player, nav_idx)
-            .unwrap_or(false);
-        if changed {
-            self.skills_hover_gen = self.skills_hover_gen.wrapping_add(1);
-        }
-        if !self.status_tabs.skills.is_overview_mode() {
-            match target {
-                Some(SkillsHitTarget::ActionSkill) => {
-                    if self.status_tabs.skills.select_action_skill() {
-                        changed = true;
+        let mut changed = false;
+        match self.status_tabs.active_tab() {
+            StatusMenuTab::Skills => {
+                let Some(driver) = self.bl2_skills.as_mut() else {
+                    return false;
+                };
+                if !driver.is_booted() || driver.hit_rects().is_empty() {
+                    return false;
+                }
+                let target = driver.hit_test(sx, sy);
+                let nav_idx = match target {
+                    Some(SkillsHitTarget::NavTab(tab)) => Some(tab.index()),
+                    _ => None,
+                };
+                if driver.set_hovered_nav_tab(player, nav_idx).unwrap_or(false) {
+                    self.skills_hover_gen = self.skills_hover_gen.wrapping_add(1);
+                    changed = true;
+                }
+                if !self.status_tabs.skills.is_overview_mode() {
+                    match target {
+                        Some(SkillsHitTarget::ActionSkill) => {
+                            if self.status_tabs.skills.select_action_skill() {
+                                changed = true;
+                            }
+                        }
+                        Some(SkillsHitTarget::SkillNode { tree_idx, node_idx }) => {
+                            if self.status_tabs.skills.select_node(tree_idx, node_idx) {
+                                changed = true;
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                Some(SkillsHitTarget::SkillNode { tree_idx, node_idx }) => {
-                    if self.status_tabs.skills.select_node(tree_idx, node_idx) {
-                        changed = true;
-                    }
-                }
-                _ => {}
             }
+            StatusMenuTab::Map => {
+                let Some(driver) = self.bl2_map.as_mut() else {
+                    return false;
+                };
+                if !driver.is_booted() || driver.hit_rects().is_empty() {
+                    return false;
+                }
+                let nav_idx = match driver.hit_test(sx, sy) {
+                    Some(MapHitTarget::NavTab(tab)) => Some(tab.index()),
+                    _ => None,
+                };
+                if driver.set_hovered_nav_tab(player, nav_idx).unwrap_or(false) {
+                    self.map_hover_gen = self.map_hover_gen.wrapping_add(1);
+                    changed = true;
+                }
+            }
+            StatusMenuTab::MissionLog => {
+                let Some(driver) = self.bl2_missions.as_mut() else {
+                    return false;
+                };
+                if !driver.is_booted() || driver.hit_rects().is_empty() {
+                    return false;
+                }
+                let target = driver.hit_test(sx, sy);
+                let nav_idx = match target {
+                    Some(MissionsHitTarget::NavTab(tab)) => Some(tab.index()),
+                    _ => None,
+                };
+                if driver.set_hovered_nav_tab(player, nav_idx).unwrap_or(false) {
+                    self.missions_hover_gen = self.missions_hover_gen.wrapping_add(1);
+                    changed = true;
+                }
+                if let Some(MissionsHitTarget::MissionEntry { source_index }) = target
+                    && self.status_tabs.select_mission_index(source_index)
+                {
+                    changed = true;
+                }
+            }
+            StatusMenuTab::BadassRank => {
+                let Some(driver) = self.bl2_challenges.as_mut() else {
+                    return false;
+                };
+                if !driver.is_booted() || driver.hit_rects().is_empty() {
+                    return false;
+                }
+                let nav_idx = match driver.hit_test(sx, sy) {
+                    Some(ChallengesHitTarget::NavTab(tab)) => Some(tab.index()),
+                    _ => None,
+                };
+                if driver.set_hovered_nav_tab(player, nav_idx).unwrap_or(false) {
+                    self.challenges_hover_gen = self.challenges_hover_gen.wrapping_add(1);
+                    changed = true;
+                }
+            }
+            StatusMenuTab::Inventory => return false,
         }
+        if changed {
+            self.hud_cache.cadence.invalidate();
+        }
+        changed
+    }
+
+    /// Routes mouse-wheel scrolling on non-Inventory StatusMenu tabs (`Map` zoom in/out,
+    /// `MissionLog` description scroll). Returns `true` if state changed.
+    pub fn handle_status_tab_wheel(&mut self, delta_y: f64) -> bool {
+        if !delta_y.is_finite() || delta_y.abs() <= 1.0e-4 {
+            return false;
+        }
+        let changed = match self.status_tabs.active_tab() {
+            StatusMenuTab::Map => self.status_tabs.zoom_map_steps(if delta_y > 0.0 { 1 } else { -1 }),
+            StatusMenuTab::MissionLog => {
+                let step = if delta_y > 0.0 {
+                    -MISSION_DESC_SCROLL_STEP
+                } else {
+                    MISSION_DESC_SCROLL_STEP
+                };
+                self.status_tabs.scroll_mission_description(step)
+            }
+            _ => false,
+        };
         if changed {
             self.hud_cache.cadence.invalidate();
         }
@@ -1265,6 +1637,39 @@ impl WindowedUiLayer {
         let changed = driver.set_hovered_nav_tab(player, None).unwrap_or(false);
         if changed {
             self.skills_hover_gen = self.skills_hover_gen.wrapping_add(1);
+            self.hud_cache.cadence.invalidate();
+        }
+        changed
+    }
+
+    /// Clears any hovered top-bar tab highlight across all non-Inventory native StatusMenu drivers
+    /// (`Skills`, `Map`, `MissionLog`, `BadassRank`) on tab leave, menu close, or `Focused(false)`.
+    pub fn clear_non_inventory_hover(&mut self) -> bool {
+        let mut changed = self.clear_skills_hover();
+        if let Some(player) = self.player.as_mut() {
+            if let Some(driver) = self.bl2_map.as_mut()
+                && driver.is_booted()
+                && driver.set_hovered_nav_tab(player, None).unwrap_or(false)
+            {
+                self.map_hover_gen = self.map_hover_gen.wrapping_add(1);
+                changed = true;
+            }
+            if let Some(driver) = self.bl2_missions.as_mut()
+                && driver.is_booted()
+                && driver.set_hovered_nav_tab(player, None).unwrap_or(false)
+            {
+                self.missions_hover_gen = self.missions_hover_gen.wrapping_add(1);
+                changed = true;
+            }
+            if let Some(driver) = self.bl2_challenges.as_mut()
+                && driver.is_booted()
+                && driver.set_hovered_nav_tab(player, None).unwrap_or(false)
+            {
+                self.challenges_hover_gen = self.challenges_hover_gen.wrapping_add(1);
+                changed = true;
+            }
+        }
+        if changed {
             self.hud_cache.cadence.invalidate();
         }
         changed
@@ -1313,6 +1718,21 @@ impl WindowedUiLayer {
         self.bl2_skills.is_some() || self.pending_bl2_skills.is_some()
     }
 
+    /// True when this UI layer owns a queued (dormant) or attached [`Bl2MapDriver`].
+    pub fn has_bl2_map(&self) -> bool {
+        self.bl2_map.is_some() || self.pending_bl2_map.is_some()
+    }
+
+    /// True when this UI layer owns a queued (dormant) or attached [`Bl2MissionsDriver`].
+    pub fn has_bl2_missions(&self) -> bool {
+        self.bl2_missions.is_some() || self.pending_bl2_missions.is_some()
+    }
+
+    /// True when this UI layer owns a queued (dormant) or attached [`Bl2ChallengesDriver`].
+    pub fn has_bl2_challenges(&self) -> bool {
+        self.bl2_challenges.is_some() || self.pending_bl2_challenges.is_some()
+    }
+
     /// True when the native BL2 `UI_StatusMenu.StatusMenu` `"skills"` movie is lazily loaded on
     /// `wgpu` and [`Bl2SkillsDriver`] has booted cleanly.
     pub fn is_bl2_skills_ready(&self) -> bool {
@@ -1320,6 +1740,45 @@ impl WindowedUiLayer {
             && self.player.as_ref().is_some_and(|p| {
                 p.is_wgpu() && self.skills_movie.is_some_and(|h| p.is_loaded(h))
             })
+    }
+
+    /// True when the native BL2 `UI_StatusMenu.StatusMenu` `"map"` movie is lazily loaded on
+    /// `wgpu` and [`Bl2MapDriver`] has booted cleanly.
+    pub fn is_bl2_map_ready(&self) -> bool {
+        self.bl2_map.as_ref().is_some_and(Bl2MapDriver::is_booted)
+            && self.player.as_ref().is_some_and(|p| {
+                p.is_wgpu() && self.map_movie.is_some_and(|h| p.is_loaded(h))
+            })
+    }
+
+    /// True when the native BL2 `UI_StatusMenu.StatusMenu` `"missionlog"` movie is lazily loaded on
+    /// `wgpu` and [`Bl2MissionsDriver`] has booted cleanly.
+    pub fn is_bl2_missions_ready(&self) -> bool {
+        self.bl2_missions.as_ref().is_some_and(Bl2MissionsDriver::is_booted)
+            && self.player.as_ref().is_some_and(|p| {
+                p.is_wgpu() && self.missions_movie.is_some_and(|h| p.is_loaded(h))
+            })
+    }
+
+    /// True when the native BL2 `UI_StatusMenu.StatusMenu` `"challenges"` movie is lazily loaded on
+    /// `wgpu` and [`Bl2ChallengesDriver`] has booted cleanly.
+    pub fn is_bl2_challenges_ready(&self) -> bool {
+        self.bl2_challenges.as_ref().is_some_and(Bl2ChallengesDriver::is_booted)
+            && self.player.as_ref().is_some_and(|p| {
+                p.is_wgpu() && self.challenges_movie.is_some_and(|h| p.is_loaded(h))
+            })
+    }
+
+    /// True when the currently active non-Inventory `UI_StatusMenu` tab has its dedicated native
+    /// Scaleform movie loaded and booted on `wgpu`.
+    pub fn is_active_native_non_inventory_ready(&self) -> bool {
+        match self.status_tabs.active_tab() {
+            StatusMenuTab::Skills => self.is_bl2_skills_ready(),
+            StatusMenuTab::Map => self.is_bl2_map_ready(),
+            StatusMenuTab::MissionLog => self.is_bl2_missions_ready(),
+            StatusMenuTab::BadassRank => self.is_bl2_challenges_ready(),
+            StatusMenuTab::Inventory => false,
+        }
     }
 
     /// True when the native BL2 `UI_HUD.HUD` movie is loaded on the `wgpu` backend and [`Bl2HudDriver`]
@@ -1526,12 +1985,24 @@ impl WindowedUiLayer {
         if width == 0 || height == 0 || !transition_t.is_finite() || transition_t <= 0.0 {
             return false;
         }
-        let cached_entry = if self.status_tabs.active_tab() == StatusMenuTab::Skills {
-            self.cached_skills_layer
+        let cached_entry = match self.status_tabs.active_tab() {
+            StatusMenuTab::Skills => self
+                .cached_skills_layer
                 .as_ref()
-                .or(self.cached_inventory_layer.as_ref())
-        } else {
-            self.cached_inventory_layer.as_ref()
+                .or(self.cached_inventory_layer.as_ref()),
+            StatusMenuTab::Map => self
+                .cached_map_layer
+                .as_ref()
+                .or(self.cached_inventory_layer.as_ref()),
+            StatusMenuTab::MissionLog => self
+                .cached_missions_layer
+                .as_ref()
+                .or(self.cached_inventory_layer.as_ref()),
+            StatusMenuTab::BadassRank => self
+                .cached_challenges_layer
+                .as_ref()
+                .or(self.cached_inventory_layer.as_ref()),
+            StatusMenuTab::Inventory => self.cached_inventory_layer.as_ref(),
         };
         let (Some(compositor), Some(queue), Some(entry)) = (
             self.compositor.as_mut(),
@@ -1555,14 +2026,22 @@ impl WindowedUiLayer {
         true
     }
 
-    /// True when any gameplay HUD / non-inventory UI movie is loaded or queued (ignoring a dormant
-    /// or loaded `StatusMenu` inventory movie so fallback HUD status bars are never suppressed when
+    fn is_status_menu_handle(&self, handle: MovieHandle) -> bool {
+        Some(handle) == self.inventory_movie
+            || Some(handle) == self.skills_movie
+            || Some(handle) == self.map_movie
+            || Some(handle) == self.missions_movie
+            || Some(handle) == self.challenges_movie
+    }
+
+    /// True when any gameplay HUD / non-inventory UI movie is loaded or queued (ignoring dormant
+    /// or loaded `StatusMenu` tab movies so fallback HUD status bars are never suppressed when
     /// `UI_HUD` is absent).
     pub fn has_active_hud_movies(&self) -> bool {
         let loaded_non_inventory = self.player.as_ref().is_some_and(|p| {
             p.active_handles()
                 .into_iter()
-                .any(|h| Some(h) != self.inventory_movie && Some(h) != self.skills_movie)
+                .any(|h| !self.is_status_menu_handle(h))
         });
         loaded_non_inventory
             || !self.pending_movies.is_empty()
@@ -1576,6 +2055,12 @@ impl WindowedUiLayer {
             || self.inventory_movie.is_some()
             || self.pending_bl2_skills.is_some()
             || self.skills_movie.is_some()
+            || self.pending_bl2_map.is_some()
+            || self.map_movie.is_some()
+            || self.pending_bl2_missions.is_some()
+            || self.missions_movie.is_some()
+            || self.pending_bl2_challenges.is_some()
+            || self.challenges_movie.is_some()
     }
 
     pub fn watch_variable(&mut self, handle: MovieHandle, path: impl Into<String>) {
@@ -1599,6 +2084,9 @@ impl WindowedUiLayer {
         self.hud_cache.reset();
         self.cached_inventory_layer = None;
         self.cached_skills_layer = None;
+        self.cached_map_layer = None;
+        self.cached_missions_layer = None;
+        self.cached_challenges_layer = None;
         self.prewarm_inventory_key = None;
         self.compositor = Some(UiCompositor::new(device, format));
         self.queue = Some(queue.clone());
@@ -1609,7 +2097,10 @@ impl WindowedUiLayer {
             && (!self.pending_movies.is_empty()
                 || self.pending_bl2_hud.is_some()
                 || self.pending_bl2_inventory.is_some()
-                || self.pending_bl2_skills.is_some())
+                || self.pending_bl2_skills.is_some()
+                || self.pending_bl2_map.is_some()
+                || self.pending_bl2_missions.is_some()
+                || self.pending_bl2_challenges.is_some())
         {
             let instance = wgpu::Instance::new(
                 wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
@@ -1854,19 +2345,264 @@ impl WindowedUiLayer {
                     "booting native BL2 Skills StatusMenu exceeded prewarm budget".to_string(),
                 );
             }
+            if self.skills_boot_failed {
+                let _ = player.close(handle, true);
+                self.skills_movie = None;
+                self.bl2_skills = None;
+                self.cached_skills_layer = None;
+            }
             self.hud_cache.invalidate();
         } else if freshly_loaded {
             self.hud_cache.invalidate();
         }
     }
 
+    /// Lazily loads and boots the dedicated `StatusMenu.swf` `"map"` movie ONLY when the player
+    /// switches to [`StatusMenuTab::Map`]. Zero startup or closed gameplay cost.
+    fn ensure_map_loaded(&mut self, size: (u32, u32)) {
+        if self.map_boot_failed {
+            return;
+        }
+        let freshly_loaded = self.map_movie.is_none() && self.bl2_map.is_none();
+        if freshly_loaded {
+            let (Some(player), Some(mut pending)) =
+                (self.player.as_mut(), self.pending_bl2_map.take())
+            else {
+                return;
+            };
+            if let Ok(rewritten) = rewrite_swf_stage_rect(
+                &pending.descriptor.bytes,
+                STATUS_MENU_STAGE_WIDTH as u32,
+                STATUS_MENU_STAGE_HEIGHT as u32,
+            ) {
+                pending.descriptor.bytes = rewritten;
+            }
+            match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets) {
+                Ok(handle) => {
+                    let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
+                    if size.0 > 0 && size.1 > 0 {
+                        let _ = player.resize(handle, size.0, size.1);
+                    }
+                    self.map_movie = Some(handle);
+                    self.bl2_map = Some(Bl2MapDriver::from_metadata(handle, pending.metadata));
+                }
+                Err(e) => {
+                    self.map_boot_failed = true;
+                    self.last_error = Some(format!(
+                        "loading native BL2 Map StatusMenu {}: {e}",
+                        pending.descriptor.path
+                    ));
+                    return;
+                }
+            }
+        }
+        let (Some(player), Some(driver)) = (self.player.as_mut(), self.bl2_map.as_mut()) else {
+            return;
+        };
+        let handle = driver.movie();
+        if size.0 > 0 && size.1 > 0 {
+            let _ = player.resize(handle, size.0, size.1);
+        }
+        if !driver.is_booted() {
+            for _ in 0..MAP_PREWARM_FRAMES {
+                match driver.tick(player, &self.status_tabs, 1.0 / 30.0) {
+                    Ok(true) if !driver.needs_settle_frames() => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.map_boot_failed = true;
+                        self.last_error = Some(format!("booting native BL2 Map StatusMenu: {e}"));
+                        break;
+                    }
+                }
+            }
+            if !driver.is_booted() && !self.map_boot_failed {
+                self.map_boot_failed = true;
+                self.last_error = Some(
+                    "booting native BL2 Map StatusMenu exceeded prewarm budget".to_string(),
+                );
+            }
+            if self.map_boot_failed {
+                let _ = player.close(handle, true);
+                self.map_movie = None;
+                self.bl2_map = None;
+                self.cached_map_layer = None;
+            }
+            self.hud_cache.invalidate();
+        } else if freshly_loaded {
+            self.hud_cache.invalidate();
+        }
+    }
+
+    /// Lazily loads and boots the dedicated `StatusMenu.swf` `"missionlog"` movie ONLY when the
+    /// player switches to [`StatusMenuTab::MissionLog`]. Zero startup or closed gameplay cost.
+    fn ensure_missions_loaded(&mut self, size: (u32, u32)) {
+        if self.missions_boot_failed {
+            return;
+        }
+        let freshly_loaded = self.missions_movie.is_none() && self.bl2_missions.is_none();
+        if freshly_loaded {
+            let (Some(player), Some(mut pending)) =
+                (self.player.as_mut(), self.pending_bl2_missions.take())
+            else {
+                return;
+            };
+            if let Ok(rewritten) = rewrite_swf_stage_rect(
+                &pending.descriptor.bytes,
+                STATUS_MENU_STAGE_WIDTH as u32,
+                STATUS_MENU_STAGE_HEIGHT as u32,
+            ) {
+                pending.descriptor.bytes = rewritten;
+            }
+            match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets) {
+                Ok(handle) => {
+                    let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
+                    if size.0 > 0 && size.1 > 0 {
+                        let _ = player.resize(handle, size.0, size.1);
+                    }
+                    self.missions_movie = Some(handle);
+                    self.bl2_missions = Some(Bl2MissionsDriver::new(handle, pending.bundle));
+                }
+                Err(e) => {
+                    self.missions_boot_failed = true;
+                    self.last_error = Some(format!(
+                        "loading native BL2 MissionLog StatusMenu {}: {e}",
+                        pending.descriptor.path
+                    ));
+                    return;
+                }
+            }
+        }
+        let (Some(player), Some(driver)) = (self.player.as_mut(), self.bl2_missions.as_mut()) else {
+            return;
+        };
+        let handle = driver.movie();
+        if size.0 > 0 && size.1 > 0 {
+            let _ = player.resize(handle, size.0, size.1);
+        }
+        if !driver.is_booted() {
+            for _ in 0..MISSIONS_PREWARM_FRAMES {
+                match driver.tick(player, &self.status_tabs, 1.0 / 30.0) {
+                    Ok(true) if !driver.needs_settle_frames() => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.missions_boot_failed = true;
+                        self.last_error =
+                            Some(format!("booting native BL2 MissionLog StatusMenu: {e}"));
+                        break;
+                    }
+                }
+            }
+            if !driver.is_booted() && !self.missions_boot_failed {
+                self.missions_boot_failed = true;
+                self.last_error = Some(
+                    "booting native BL2 MissionLog StatusMenu exceeded prewarm budget".to_string(),
+                );
+            }
+            if self.missions_boot_failed {
+                let _ = player.close(handle, true);
+                self.missions_movie = None;
+                self.bl2_missions = None;
+                self.cached_missions_layer = None;
+            }
+            self.hud_cache.invalidate();
+        } else if freshly_loaded {
+            self.hud_cache.invalidate();
+        }
+    }
+
+    /// Lazily loads and boots the dedicated `StatusMenu.swf` `"challenges"` movie ONLY when the
+    /// player switches to [`StatusMenuTab::BadassRank`]. Zero startup or closed gameplay cost.
+    fn ensure_challenges_loaded(&mut self, size: (u32, u32)) {
+        if self.challenges_boot_failed {
+            return;
+        }
+        let freshly_loaded = self.challenges_movie.is_none() && self.bl2_challenges.is_none();
+        if freshly_loaded {
+            let (Some(player), Some(mut pending)) =
+                (self.player.as_mut(), self.pending_bl2_challenges.take())
+            else {
+                return;
+            };
+            if let Ok(rewritten) = rewrite_swf_stage_rect(
+                &pending.descriptor.bytes,
+                STATUS_MENU_STAGE_WIDTH as u32,
+                STATUS_MENU_STAGE_HEIGHT as u32,
+            ) {
+                pending.descriptor.bytes = rewritten;
+            }
+            match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets) {
+                Ok(handle) => {
+                    let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
+                    if size.0 > 0 && size.1 > 0 {
+                        let _ = player.resize(handle, size.0, size.1);
+                    }
+                    self.challenges_movie = Some(handle);
+                    self.bl2_challenges = Some(Bl2ChallengesDriver::new(handle));
+                }
+                Err(e) => {
+                    self.challenges_boot_failed = true;
+                    self.last_error = Some(format!(
+                        "loading native BL2 Challenges StatusMenu {}: {e}",
+                        pending.descriptor.path
+                    ));
+                    return;
+                }
+            }
+        }
+        let (Some(player), Some(driver)) = (self.player.as_mut(), self.bl2_challenges.as_mut())
+        else {
+            return;
+        };
+        let handle = driver.movie();
+        if size.0 > 0 && size.1 > 0 {
+            let _ = player.resize(handle, size.0, size.1);
+        }
+        if !driver.is_booted() {
+            for _ in 0..CHALLENGES_PREWARM_FRAMES {
+                match driver.tick(player, &self.status_tabs, 1.0 / 30.0) {
+                    Ok(true) if !driver.needs_settle_frames() => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.challenges_boot_failed = true;
+                        self.last_error =
+                            Some(format!("booting native BL2 Challenges StatusMenu: {e}"));
+                        break;
+                    }
+                }
+            }
+            if !driver.is_booted() && !self.challenges_boot_failed {
+                self.challenges_boot_failed = true;
+                self.last_error = Some(
+                    "booting native BL2 Challenges StatusMenu exceeded prewarm budget".to_string(),
+                );
+            }
+            if self.challenges_boot_failed {
+                let _ = player.close(handle, true);
+                self.challenges_movie = None;
+                self.bl2_challenges = None;
+                self.cached_challenges_layer = None;
+            }
+            self.hud_cache.invalidate();
+        } else if freshly_loaded {
+            self.hud_cache.invalidate();
+        }
+    }
+
+    fn combined_status_hover_gen(&self) -> u64 {
+        self.inventory_hover_gen
+            .wrapping_add(self.skills_hover_gen)
+            .wrapping_add(self.map_hover_gen)
+            .wrapping_add(self.missions_hover_gen)
+            .wrapping_add(self.challenges_hover_gen)
+    }
+
     /// Drives the windowed Ruffle UI layer with both gameplay HUD (`UI_HUD.HUD`) and optional open
-    /// Inventory (`UI_StatusMenu.StatusMenu`):
-    /// - When `inventory_ui.is_none()`: never loads, advances, renders, or composites `StatusMenu`,
-    ///   preserving 100% gameplay FPS and the 60 Hz HUD texture cache.
-    /// - When `inventory_ui.is_some()`: lazily boots `StatusMenu` on first open, suppresses `UI_HUD`
-    ///   so the gameplay HUD never bleeds behind the ECHO menu, and caches `StatusMenu` at 60 Hz
-    ///   with immediate invalidation on discrete state changes.
+    /// StatusMenu (`UI_StatusMenu.StatusMenu`):
+    /// - When `inventory_ui.is_none()`: never loads, advances, renders, or composites any StatusMenu
+    ///   tab movie, preserving 100% gameplay FPS and the 60 Hz HUD texture cache.
+    /// - When `inventory_ui.is_some()`: lazily boots ONLY the active tab's native `StatusMenu`
+    ///   movie on first switch (falling back cleanly to `bl2_inventory` if a bundle is absent or
+    ///   fails boot), suppresses `UI_HUD`, and caches settled frames at 0 Ruffle renders/frame.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_with_bl2_ui(
         &mut self,
@@ -1880,20 +2616,39 @@ impl WindowedUiLayer {
         inventory_ui: Option<&InventoryOverlayView>,
     ) -> Result<Option<UiSnapshot>, String> {
         let inventory_open = inventory_ui.is_some();
+        let active_tab = self.status_tabs.active_tab();
         let wants_native_skills = inventory_open
-            && self.status_tabs.active_tab() == StatusMenuTab::Skills
+            && active_tab == StatusMenuTab::Skills
             && (self.pending_bl2_skills.is_some() || self.skills_movie.is_some())
             && !self.skills_boot_failed;
+        let wants_native_map = inventory_open
+            && active_tab == StatusMenuTab::Map
+            && (self.pending_bl2_map.is_some() || self.map_movie.is_some())
+            && !self.map_boot_failed;
+        let wants_native_missions = inventory_open
+            && active_tab == StatusMenuTab::MissionLog
+            && (self.pending_bl2_missions.is_some() || self.missions_movie.is_some())
+            && !self.missions_boot_failed;
+        let wants_native_challenges = inventory_open
+            && active_tab == StatusMenuTab::BadassRank
+            && (self.pending_bl2_challenges.is_some() || self.challenges_movie.is_some())
+            && !self.challenges_boot_failed;
+        let wants_dedicated_tab = wants_native_skills
+            || wants_native_map
+            || wants_native_missions
+            || wants_native_challenges;
+
+        let combined_hover = self.combined_status_hover_gen();
         if inventory_open != self.last_inventory_open {
             self.last_inventory_open = inventory_open;
-            let seeded_from_prewarm = if !wants_native_skills
-                && self.status_tabs.active_tab().is_inventory()
+            let seeded_from_prewarm = if !wants_dedicated_tab
+                && active_tab.is_inventory()
                 && let Some(inv_view) = inventory_ui
                 && size == self.last_size
                 && let Some(prewarm_key) = self.prewarm_inventory_key
                 && DiscreteInventoryKey::from_view_and_tabs(
                     inv_view,
-                    self.inventory_hover_gen.wrapping_add(self.skills_hover_gen),
+                    combined_hover,
                     &self.status_tabs,
                 ) == prewarm_key
                 && let Some(cached_entry) = self.cached_inventory_layer.clone()
@@ -1924,14 +2679,39 @@ impl WindowedUiLayer {
         }
         if wants_native_skills {
             self.ensure_skills_loaded(size);
+        } else if wants_native_map {
+            self.ensure_map_loaded(size);
+        } else if wants_native_missions {
+            self.ensure_missions_loaded(size);
+        } else if wants_native_challenges {
+            self.ensure_challenges_loaded(size);
         }
+
         let skills_active = wants_native_skills
             && !self.skills_boot_failed
             && self
                 .skills_movie
                 .is_some_and(|h| self.player.as_ref().is_some_and(|p| p.is_loaded(h)));
+        let map_active = wants_native_map
+            && !self.map_boot_failed
+            && self
+                .map_movie
+                .is_some_and(|h| self.player.as_ref().is_some_and(|p| p.is_loaded(h)));
+        let missions_active = wants_native_missions
+            && !self.missions_boot_failed
+            && self
+                .missions_movie
+                .is_some_and(|h| self.player.as_ref().is_some_and(|p| p.is_loaded(h)));
+        let challenges_active = wants_native_challenges
+            && !self.challenges_boot_failed
+            && self
+                .challenges_movie
+                .is_some_and(|h| self.player.as_ref().is_some_and(|p| p.is_loaded(h)));
+        let dedicated_tab_active =
+            skills_active || map_active || missions_active || challenges_active;
+
         if let Some(inv_view) = inventory_ui
-            && !skills_active
+            && !dedicated_tab_active
         {
             self.ensure_inventory_loaded(inv_view, size);
         }
@@ -1959,6 +2739,9 @@ impl WindowedUiLayer {
             self.hud_cache.invalidate();
             self.cached_inventory_layer = None;
             self.cached_skills_layer = None;
+            self.cached_map_layer = None;
+            self.cached_missions_layer = None;
+            self.cached_challenges_layer = None;
             self.prewarm_inventory_key = None;
             if let Err(e) = player.resize_all(size.0, size.1) {
                 resize_error = Some(e.to_string());
@@ -1967,17 +2750,45 @@ impl WindowedUiLayer {
             }
         }
 
+        let inventory_movie = self.inventory_movie;
+        let skills_movie = self.skills_movie;
+        let map_movie = self.map_movie;
+        let missions_movie = self.missions_movie;
+        let challenges_movie = self.challenges_movie;
+        let is_any_status_movie = |h: MovieHandle| {
+            Some(h) == inventory_movie
+                || Some(h) == skills_movie
+                || Some(h) == map_movie
+                || Some(h) == missions_movie
+                || Some(h) == challenges_movie
+        };
+
         // Select ONLY the handles active for the current screen mode:
-        // - Skills tab with native skills movie ready: only `skills_movie`.
-        // - Other open StatusMenu tabs: only `inventory_movie` (suppress `bl2_hud`).
-        // - StatusMenu closed: every movie EXCEPT `inventory_movie` and `skills_movie` (zero FPS cost!).
+        // - Dedicated native tab ready: ONLY that tab's movie handle.
+        // - Inventory or fallback tab: ONLY `inventory_movie` (suppress `bl2_hud`).
+        // - StatusMenu closed: every movie EXCEPT StatusMenu handles (0 FPS cost!).
         let active_handles: Vec<MovieHandle> = if skills_active {
-            self.skills_movie
+            skills_movie
+                .filter(|&h| player.is_loaded(h))
+                .into_iter()
+                .collect()
+        } else if map_active {
+            map_movie
+                .filter(|&h| player.is_loaded(h))
+                .into_iter()
+                .collect()
+        } else if missions_active {
+            missions_movie
+                .filter(|&h| player.is_loaded(h))
+                .into_iter()
+                .collect()
+        } else if challenges_active {
+            challenges_movie
                 .filter(|&h| player.is_loaded(h))
                 .into_iter()
                 .collect()
         } else if inventory_open {
-            self.inventory_movie
+            inventory_movie
                 .filter(|&h| player.is_loaded(h))
                 .into_iter()
                 .collect()
@@ -1985,7 +2796,7 @@ impl WindowedUiLayer {
             player
                 .active_handles()
                 .into_iter()
-                .filter(|&h| Some(h) != self.inventory_movie && Some(h) != self.skills_movie)
+                .filter(|&h| !is_any_status_movie(h))
                 .collect()
         };
 
@@ -2002,21 +2813,35 @@ impl WindowedUiLayer {
         }
 
         let cadence_mode = if skills_active {
-            if let Some(driver) = self.bl2_skills.as_ref() {
+            self.bl2_skills.as_ref().map_or(CadenceMode::EveryFrame, |d| {
                 CadenceMode::EventDriven {
-                    needs_settle: driver.needs_settle_frames(),
+                    needs_settle: d.needs_settle_frames(),
                 }
-            } else {
-                CadenceMode::EveryFrame
-            }
+            })
+        } else if map_active {
+            self.bl2_map.as_ref().map_or(CadenceMode::EveryFrame, |d| {
+                CadenceMode::EventDriven {
+                    needs_settle: d.needs_settle_frames(),
+                }
+            })
+        } else if missions_active {
+            self.bl2_missions.as_ref().map_or(CadenceMode::EveryFrame, |d| {
+                CadenceMode::EventDriven {
+                    needs_settle: d.needs_settle_frames(),
+                }
+            })
+        } else if challenges_active {
+            self.bl2_challenges.as_ref().map_or(CadenceMode::EveryFrame, |d| {
+                CadenceMode::EventDriven {
+                    needs_settle: d.needs_settle_frames(),
+                }
+            })
         } else if inventory_open {
-            if let Some(driver) = self.bl2_inventory.as_ref() {
+            self.bl2_inventory.as_ref().map_or(CadenceMode::EveryFrame, |d| {
                 CadenceMode::EventDriven {
-                    needs_settle: driver.needs_settle_frames(),
+                    needs_settle: d.needs_settle_frames(),
                 }
-            } else {
-                CadenceMode::EveryFrame
-            }
+            })
         } else if self.bl2_hud.is_some() {
             CadenceMode::Periodic60Hz
         } else {
@@ -2028,11 +2853,7 @@ impl WindowedUiLayer {
             None
         } else if let Some(inv_view) = inventory_ui {
             Some(DiscreteUiKey::Inventory(
-                DiscreteInventoryKey::from_view_and_tabs(
-                    inv_view,
-                    self.inventory_hover_gen.wrapping_add(self.skills_hover_gen),
-                    &self.status_tabs,
-                ),
+                DiscreteInventoryKey::from_view_and_tabs(inv_view, combined_hover, &self.status_tabs),
             ))
         } else {
             Some(DiscreteUiKey::Hud(
@@ -2040,21 +2861,18 @@ impl WindowedUiLayer {
             ))
         };
 
-        let inventory_movie = self.inventory_movie;
-        let skills_movie = self.skills_movie;
         let presentation = self.inventory_presentation;
         let resolve_entry = |entry: &CachedLayerEntry| -> (Option<Menu3dTilt>, bool) {
-            let override_tilt =
-                if Some(entry.handle) == inventory_movie || Some(entry.handle) == skills_movie {
-                    let base = entry.tilt.unwrap_or_else(Menu3dTilt::identity);
-                    Some(base.with_sway_and_transition(
-                        presentation.sway_yaw_deg,
-                        presentation.sway_pitch_deg,
-                        presentation.transition_t,
-                    ))
-                } else {
-                    None
-                };
+            let override_tilt = if is_any_status_movie(entry.handle) {
+                let base = entry.tilt.unwrap_or_else(Menu3dTilt::identity);
+                Some(base.with_sway_and_transition(
+                    presentation.sway_yaw_deg,
+                    presentation.sway_pitch_deg,
+                    presentation.transition_t,
+                ))
+            } else {
+                None
+            };
             entry.resolve_tilt(override_tilt)
         };
 
@@ -2127,6 +2945,42 @@ impl WindowedUiLayer {
                         layer_right_fade = false;
                     }
                 }
+            } else if map_active {
+                if let Some(driver) = self.bl2_map.as_mut()
+                    && driver.movie() == handle
+                {
+                    if let Err(e) = driver.sync_after_advance(player, &self.status_tabs) {
+                        self.last_error.get_or_insert_with(|| e.to_string());
+                    }
+                    if driver.is_booted() {
+                        layer_tilt = Some(driver.menu_tilt());
+                        layer_right_fade = false;
+                    }
+                }
+            } else if missions_active {
+                if let Some(driver) = self.bl2_missions.as_mut()
+                    && driver.movie() == handle
+                {
+                    if let Err(e) = driver.sync_after_advance(player, &self.status_tabs) {
+                        self.last_error.get_or_insert_with(|| e.to_string());
+                    }
+                    if driver.is_booted() {
+                        layer_tilt = Some(driver.menu_tilt());
+                        layer_right_fade = false;
+                    }
+                }
+            } else if challenges_active {
+                if let Some(driver) = self.bl2_challenges.as_mut()
+                    && driver.movie() == handle
+                {
+                    if let Err(e) = driver.sync_after_advance(player, &self.status_tabs) {
+                        self.last_error.get_or_insert_with(|| e.to_string());
+                    }
+                    if driver.is_booted() {
+                        layer_tilt = Some(driver.menu_tilt());
+                        layer_right_fade = false;
+                    }
+                }
             } else if inventory_open {
                 if let (Some(driver), Some(inv_view)) = (self.bl2_inventory.as_mut(), inventory_ui)
                     && driver.movie() == handle
@@ -2179,6 +3033,12 @@ impl WindowedUiLayer {
                         self.cached_inventory_layer = Some(entry.clone());
                     } else if Some(handle) == skills_movie {
                         self.cached_skills_layer = Some(entry.clone());
+                    } else if Some(handle) == map_movie {
+                        self.cached_map_layer = Some(entry.clone());
+                    } else if Some(handle) == missions_movie {
+                        self.cached_missions_layer = Some(entry.clone());
+                    } else if Some(handle) == challenges_movie {
+                        self.cached_challenges_layer = Some(entry.clone());
                     }
                     next_entries.push(entry);
                 }
@@ -3214,5 +4074,72 @@ mod tests {
             validation_err.is_none(),
             "expected 0 wgpu validation errors, got {validation_err:?}"
         );
+    }
+
+    #[test]
+    fn native_map_missions_and_challenges_are_strictly_lazy_and_fallback_cleanly() {
+        let mut layer = WindowedUiLayer::with_player(RuffleMoviePlayer::new_headless());
+        let empty_swf = vec![b'F', b'W', b'S', 9, 12, 0, 0, 0, 0, 0, 30, 0];
+        let map_bundle = TacticalMapBundle {
+            map_name: "Synth_P".to_string(),
+            display_name: "Synth".to_string(),
+            movie_url: String::new(),
+            centre: [0.0, 0.0],
+            fog_blobs: Vec::new(),
+            landmarks: Vec::new(),
+            virtual_assets: BTreeMap::new(),
+        };
+        let mission_bundle = MissionLogBundle {
+            presentation: ow_assets::mission_log::MissionPresentationTable::default(),
+            list: ow_assets::mission_log::MissionListConfig::default(),
+            difficulty: ow_assets::mission_log::MissionDifficultyThresholds::default(),
+            strings: ow_assets::mission_log::MissionLogStrings::default(),
+            markup: ow_assets::mission_log::MissionLogMarkup::default(),
+        };
+        layer.set_bl2_map_movie(
+            MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", empty_swf.clone()),
+            BTreeMap::new(),
+            &map_bundle,
+        );
+        layer.set_bl2_missions_movie(
+            MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", empty_swf.clone()),
+            BTreeMap::new(),
+            mission_bundle,
+        );
+        layer.set_bl2_challenges_movie(
+            MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", empty_swf),
+            BTreeMap::new(),
+        );
+
+        // Strictly lazy: zero movies loaded in Ruffle and zero gameplay HUD movies reported!
+        assert!(layer.has_bl2_map());
+        assert!(layer.has_bl2_missions());
+        assert!(layer.has_bl2_challenges());
+        assert!(layer.has_active_movies());
+        assert!(!layer.has_active_hud_movies());
+        assert_eq!(layer.player().unwrap().movie_count(), 0);
+        assert!(!layer.is_bl2_map_ready());
+        assert!(!layer.is_bl2_missions_ready());
+        assert!(!layer.is_bl2_challenges_ready());
+        assert!(!layer.is_active_native_non_inventory_ready());
+
+        // Broken SWFs fail cleanly within prewarm budget without panicking or leaking movie handles.
+        layer.ensure_map_loaded((1280, 720));
+        assert!(layer.map_boot_failed);
+        assert!(!layer.is_bl2_map_ready());
+        assert!(!layer.has_bl2_map());
+        assert_eq!(layer.player().unwrap().movie_count(), 0);
+
+        layer.ensure_missions_loaded((1280, 720));
+        assert!(layer.missions_boot_failed);
+        assert!(!layer.is_bl2_missions_ready());
+        assert!(!layer.has_bl2_missions());
+        assert_eq!(layer.player().unwrap().movie_count(), 0);
+
+        layer.ensure_challenges_loaded((1280, 720));
+        assert!(layer.challenges_boot_failed);
+        assert!(!layer.is_bl2_challenges_ready());
+        assert!(!layer.has_bl2_challenges());
+        assert_eq!(layer.player().unwrap().movie_count(), 0);
     }
 }

@@ -58,7 +58,7 @@ pub enum StatusMenuTab {
     Inventory,
     /// `header.nav4` — Character Skill Trees (`"skills"`).
     Skills,
-    /// `header.nav5` — Badass Rank & Challenges (`"challenges"`, UNVERIFIED frame label).
+    /// `header.nav5` — Badass Rank & Challenges (`"challenges"`).
     BadassRank,
 }
 
@@ -1177,6 +1177,44 @@ pub struct MissionEntryView {
     pub tracked: bool,
 }
 
+/// Minimum tactical map scale percentage (`StatusMenuMapGFxObject.MinScale`; UNVERIFIED).
+pub const MAP_MIN_ZOOM_PERCENT: f32 = 135.0;
+
+/// Maximum tactical map scale percentage (`StatusMenuMapGFxObject.MaxScale`; UNVERIFIED).
+pub const MAP_MAX_ZOOM_PERCENT: f32 = 395.0;
+
+/// Per-step tactical map zoom multiplier (`tools/hud_overlay/map.js`; UNVERIFIED).
+pub const MAP_ZOOM_STEP_FACTOR: f32 = 1.2;
+
+/// Active sub-panel focus on the Badass Rank / Challenges (`header.nav5`, `"challenges"`) screen
+/// (`ChallengesBasePanel.SetActivePanelByName("Badass" | "Challenges")`; UNVERIFIED).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ChallengesSubPanel {
+    /// Left panel (`challenges.badassPanel` — Badass Rank, Tokens, Bonus Stats).
+    #[default]
+    Badass,
+    /// Right panel (`challenges.challengesPanel` — Challenge list & description).
+    Challenges,
+}
+
+impl ChallengesSubPanel {
+    /// Exact Scaleform panel identifier passed to `challenges.SetActivePanelByName`.
+    pub const fn as_panel_name(self) -> &'static str {
+        match self {
+            ChallengesSubPanel::Badass => "Badass",
+            ChallengesSubPanel::Challenges => "Challenges",
+        }
+    }
+
+    /// Toggles between `Badass` and `Challenges`.
+    pub const fn toggled(self) -> Self {
+        match self {
+            ChallengesSubPanel::Badass => ChallengesSubPanel::Challenges,
+            ChallengesSubPanel::Challenges => ChallengesSubPanel::Badass,
+        }
+    }
+}
+
 /// Lightweight read-only snapshot for the `MissionLog` (`header.nav1`) ECHO tab.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MissionLogTabView {
@@ -1187,6 +1225,18 @@ pub struct MissionLogTabView {
     pub tracked_missions: Vec<MissionEntryView>,
     pub player_level: u32,
     pub xp_percent: u8,
+}
+
+impl MissionLogTabView {
+    /// Returns the index of the currently tracked mission entry, if any.
+    pub fn tracked_index(&self) -> Option<usize> {
+        self.tracked_missions.iter().position(|m| m.tracked)
+    }
+
+    /// Returns the entry at `index`, clamped safely to `tracked_missions`.
+    pub fn selected_entry(&self, index: usize) -> Option<&MissionEntryView> {
+        self.tracked_missions.get(index)
+    }
 }
 
 /// Single landmark pin inside [`MapTabView`].
@@ -1270,17 +1320,31 @@ impl Default for BadassRankTabView {
     }
 }
 
+impl BadassRankTabView {
+    /// Toggles `bonus_stats_enabled` and returns the updated state (`[Q]` on the Badass Rank tab).
+    pub fn toggle_bonus_stats(&mut self) -> bool {
+        self.bonus_stats_enabled = !self.bonus_stats_enabled;
+        self.bonus_stats_enabled
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ StatusMenuTabState
 
 /// Combined multi-tab state for `UI_StatusMenu.StatusMenu` owned by [`crate::play::ui_layer::WindowedUiLayer`]
-/// and pushed into [`crate::inventory_movie::Bl2InventoryDriver`].
+/// and pushed into [`crate::inventory_movie::Bl2InventoryDriver`] and the native tab drivers.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusMenuTabState {
     active_tab: StatusMenuTab,
     pub skills: MayaSkillTreeState,
     mission_log: MissionLogTabView,
+    mission_selected_index: usize,
+    mission_scroll_seq: u64,
+    mission_scroll_delta: i32,
     map: MapTabView,
+    map_pan_steps: [i32; 2],
+    map_legend_visible: bool,
     badass_rank: BadassRankTabView,
+    challenges_panel: ChallengesSubPanel,
     revision: u64,
 }
 
@@ -1290,8 +1354,14 @@ impl Default for StatusMenuTabState {
             active_tab: StatusMenuTab::Inventory,
             skills: MayaSkillTreeState::default(),
             mission_log: MissionLogTabView::default(),
+            mission_selected_index: 0,
+            mission_scroll_seq: 0,
+            mission_scroll_delta: 0,
             map: MapTabView::default(),
+            map_pan_steps: [0, 0],
+            map_legend_visible: false,
             badass_rank: BadassRankTabView::default(),
+            challenges_panel: ChallengesSubPanel::Badass,
             revision: 1,
         }
     }
@@ -1331,6 +1401,97 @@ impl StatusMenuTabState {
             return false;
         }
         self.mission_log = view;
+        if self.mission_log.tracked_missions.is_empty() {
+            self.mission_selected_index = 0;
+        } else if self.mission_selected_index >= self.mission_log.tracked_missions.len() {
+            self.mission_selected_index = self.mission_log.tracked_missions.len() - 1;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Selected mission index inside `mission_log.tracked_missions` (`0` when empty).
+    pub const fn mission_selected_index(&self) -> usize {
+        self.mission_selected_index
+    }
+
+    /// Monotonic scroll sequence and latest line-scroll delta (`-3` = PageUp, `+3` = PageDown)
+    /// for `missions.missionSummary.description.scroll`.
+    pub const fn mission_description_scroll(&self) -> (u64, i32) {
+        (self.mission_scroll_seq, self.mission_scroll_delta)
+    }
+
+    /// Moves the Mission Log selection cursor by `delta` (`-1` up, `+1` down), clamping at list
+    /// ends. Returns `true` and bumps `revision` only when selection changed.
+    pub fn move_mission_selection(&mut self, delta: isize) -> bool {
+        let len = self.mission_log.tracked_missions.len();
+        if len == 0 || delta == 0 {
+            return false;
+        }
+        let next = (self.mission_selected_index as isize)
+            .saturating_add(delta)
+            .clamp(0, (len - 1) as isize) as usize;
+        self.select_mission_index(next)
+    }
+
+    /// Selects mission entry `index` inside `mission_log.tracked_missions`. Returns `true` and
+    /// bumps `revision` only when selection changed.
+    pub fn select_mission_index(&mut self, index: usize) -> bool {
+        let len = self.mission_log.tracked_missions.len();
+        if len == 0 || index >= len || self.mission_selected_index == index {
+            return false;
+        }
+        self.mission_selected_index = index;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Marks the currently selected mission in `mission_log.tracked_missions` as tracked (clearing
+    /// `tracked` on other rows) and updates `active_mission_title` / `active_mission_level`.
+    /// Returns `true` and bumps `revision` only when tracking state changed.
+    pub fn track_selected_mission(&mut self) -> bool {
+        let len = self.mission_log.tracked_missions.len();
+        if len == 0 {
+            return false;
+        }
+        let idx = self.mission_selected_index.min(len - 1);
+        if self.mission_log.tracked_missions[idx].completed {
+            return false;
+        }
+        let mut changed = false;
+        for (i, entry) in self.mission_log.tracked_missions.iter_mut().enumerate() {
+            let want = i == idx;
+            if entry.tracked != want {
+                entry.tracked = want;
+                changed = true;
+            }
+        }
+        let title = self.mission_log.tracked_missions[idx].title.clone();
+        let level = self.mission_log.tracked_missions[idx].level;
+        if self.mission_log.active_mission_title != title {
+            self.mission_log.active_mission_title = title;
+            changed = true;
+        }
+        if self.mission_log.active_mission_level != level {
+            self.mission_log.active_mission_level = level;
+            changed = true;
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        changed
+    }
+
+    /// Queues a description scroll delta (in lines; negative = PageUp, positive = PageDown),
+    /// accumulating into the cumulative scroll counter so multi-tick wheel bursts within one frame
+    /// coalesce without dropping ticks, and bumps `revision` so `Bl2MissionsDriver` updates
+    /// `missions.missionSummary.description.scroll`.
+    pub fn scroll_mission_description(&mut self, lines: i32) -> bool {
+        if lines == 0 {
+            return false;
+        }
+        self.mission_scroll_seq = self.mission_scroll_seq.wrapping_add(1);
+        self.mission_scroll_delta = self.mission_scroll_delta.saturating_add(lines);
         self.revision = self.revision.wrapping_add(1);
         true
     }
@@ -1352,6 +1513,89 @@ impl StatusMenuTabState {
         true
     }
 
+    /// Updates live player position, compass heading, and map name in [`MapTabView`] while
+    /// preserving the user's current `zoom_percent` and `landmarks`. Bumps `revision` ONLY when a
+    /// field actually changed (0 idle churn).
+    pub fn set_map_live_pose(
+        &mut self,
+        map_name: String,
+        player_position: [f32; 3],
+        compass_heading_deg: f32,
+    ) -> bool {
+        let next = MapTabView {
+            map_name,
+            player_position,
+            compass_heading_deg,
+            zoom_percent: self.map.zoom_percent,
+            landmarks: self.map.landmarks.clone(),
+        }
+        .sanitized();
+        if self.map == next {
+            return false;
+        }
+        self.map = next;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Zooms the tactical map by `steps` (`+1` = zoom in by `1.2x`, `-1` = zoom out by `1/1.2x`),
+    /// clamped to `135.0..=395.0`. Returns `true` and bumps `revision` only when `zoom_percent` changed.
+    pub fn zoom_map_steps(&mut self, steps: i32) -> bool {
+        if steps == 0 {
+            return false;
+        }
+        let current = if self.map.zoom_percent.is_finite() {
+            self.map.zoom_percent.clamp(MAP_MIN_ZOOM_PERCENT, MAP_MAX_ZOOM_PERCENT)
+        } else {
+            MAP_MIN_ZOOM_PERCENT
+        };
+        let clamped_steps = steps.clamp(-16, 16);
+        let mut scaled = current;
+        for _ in 0..clamped_steps.unsigned_abs() {
+            if clamped_steps > 0 {
+                scaled *= MAP_ZOOM_STEP_FACTOR;
+            } else {
+                scaled /= MAP_ZOOM_STEP_FACTOR;
+            }
+        }
+        let next = scaled.clamp(MAP_MIN_ZOOM_PERCENT, MAP_MAX_ZOOM_PERCENT);
+        if !next.is_finite() || (next - current).abs() < 1.0e-3 {
+            return false;
+        }
+        self.map.zoom_percent = next;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Cumulative integer tactical map pan steps `[dx, dy]` (`+dx` = pan right / view shifts right,
+    /// `+dy` = pan down / view shifts down) consumed incrementally by [`crate::map_movie::Bl2MapDriver`].
+    pub const fn map_pan_steps(&self) -> [i32; 2] {
+        self.map_pan_steps
+    }
+
+    /// Applies an integer pan step `(dx, dy)` (`dx != 0 || dy != 0`) and bumps `revision`.
+    pub fn pan_map_steps(&mut self, dx: i32, dy: i32) -> bool {
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        self.map_pan_steps[0] = self.map_pan_steps[0].saturating_add(dx);
+        self.map_pan_steps[1] = self.map_pan_steps[1].saturating_add(dy);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// True when the tactical map legend (`[Q]`) is toggled open.
+    pub const fn map_legend_visible(&self) -> bool {
+        self.map_legend_visible
+    }
+
+    /// Toggles the tactical map legend (`[Q]`) and bumps `revision`. Returns the new visibility.
+    pub fn toggle_map_legend(&mut self) -> bool {
+        self.map_legend_visible = !self.map_legend_visible;
+        self.revision = self.revision.wrapping_add(1);
+        self.map_legend_visible
+    }
+
     /// Read-only snapshot of the Badass Rank tab (`header.nav5`).
     pub fn badass_rank(&self) -> &BadassRankTabView {
         &self.badass_rank
@@ -1365,6 +1609,37 @@ impl StatusMenuTabState {
         self.badass_rank = view;
         self.revision = self.revision.wrapping_add(1);
         true
+    }
+
+    /// Toggles `badass_rank.bonus_stats_enabled` (`[Q]` on Tab 5) and bumps `revision`.
+    /// Returns the new enabled state.
+    pub fn toggle_badass_bonus_stats(&mut self) -> bool {
+        let next = self.badass_rank.toggle_bonus_stats();
+        self.revision = self.revision.wrapping_add(1);
+        next
+    }
+
+    /// Currently focused sub-panel on the Badass Rank / Challenges (`header.nav5`) screen.
+    pub const fn challenges_panel(&self) -> ChallengesSubPanel {
+        self.challenges_panel
+    }
+
+    /// Switches focused sub-panel on Tab 5 (`"Badass"` vs `"Challenges"`), bumping `revision` only
+    /// when changed.
+    pub fn set_challenges_panel(&mut self, panel: ChallengesSubPanel) -> bool {
+        if self.challenges_panel == panel {
+            return false;
+        }
+        self.challenges_panel = panel;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Toggles focused sub-panel on Tab 5 between `Badass` and `Challenges`, bumping `revision`.
+    pub fn toggle_challenges_panel(&mut self) -> ChallengesSubPanel {
+        let next = self.challenges_panel.toggled();
+        let _ = self.set_challenges_panel(next);
+        next
     }
 
     /// Monotonic revision of tab switches and read-only tab view snapshots.

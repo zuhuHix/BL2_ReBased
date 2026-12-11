@@ -132,6 +132,22 @@ pub enum StatusMenuAction {
     SkillRespec,
     /// Toggle 3-tree Overview mode (`Q` / `skill_overview`) on the Skills tab (lane SK2; UNVERIFIED).
     SkillToggleOverview,
+    /// Pan the Tactical Map by integer steps (`dx`: left/right, `dy`: up/down; lane SM3; UNVERIFIED).
+    MapPan { dx: i8, dy: i8 },
+    /// Zoom the Tactical Map by integer steps (`+1` = zoom in, `-1` = zoom out; lane SM3; UNVERIFIED).
+    MapZoom(i8),
+    /// Toggle the Tactical Map legend (`Q`; lane SM3; UNVERIFIED).
+    MapToggleLegend,
+    /// Move Mission Log selection cursor (`-1` up, `+1` down; lane SM3; UNVERIFIED).
+    MissionMoveSelection(i8),
+    /// Track the currently selected mission in Mission Log (`Enter`; lane SM3; UNVERIFIED).
+    MissionTrackSelected,
+    /// Scroll the Mission Log description box by lines (`-3` PageUp, `+3` PageDown; lane SM3; UNVERIFIED).
+    MissionScrollDescription(i8),
+    /// Toggle Badass Rank Bonus Stats enabled/disabled (`Q`; lane SM3; UNVERIFIED).
+    BadassToggleBonusStats,
+    /// Switch active sub-panel on the Challenges / Badass Rank screen (`Left`/`Right`; lane SM3; UNVERIFIED).
+    ChallengesTogglePanel,
 }
 
 /// One-shot Wave-2 gameplay action presses gathered since the last step (lane H-PLAY-SYNC, extended by G4/I2/P5).
