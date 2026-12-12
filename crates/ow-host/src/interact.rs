@@ -2246,10 +2246,16 @@ pub struct ContainerLootDropSpec {
 
 /// Registry of map-extracted interactive loot containers, aim targeting, lid open animation, and deterministic 3D
 /// loot drop spawning (Lane WD2; **UNVERIFIED** host stand-in).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LootContainerRegistry {
     containers: Vec<LootContainer>,
     next_id: u32,
+}
+
+impl Default for LootContainerRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LootContainerRegistry {
@@ -3556,6 +3562,13 @@ mod loot_container_tests {
         assert_eq!(reg.get(1).unwrap().state, LootContainerOpenState::Open);
         assert_eq!(reg.lid_open_fraction(1), 1.0);
         assert_eq!(reg.get(3).unwrap().state, LootContainerOpenState::Open);
+
+        // `Default` matches `new()` and assigns 1-based sequential IDs on fallback population.
+        assert_eq!(LootContainerRegistry::default(), LootContainerRegistry::new());
+        let fallback_default = LootContainerRegistry::default()
+            .with_fallback_sanctuary_and_map_containers("Synth_P", [0.0, 0.0, 0.0], 0.0);
+        assert_eq!(fallback_default.containers().first().map(|c| c.id), Some(1));
+        assert_eq!(fallback_default.containers().get(1).map(|c| c.id), Some(2));
     }
 
     #[test]
