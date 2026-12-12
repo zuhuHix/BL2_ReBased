@@ -345,11 +345,14 @@ fn clamp_rects_to_viewport(rects: &mut Vec<OverlayRect>, width: u32, height: u32
     });
 }
 
-/// Builds a crisp centered upper-middle Fight-For-Your-Life, New-U Reconstruction, or Second Wind overlay banner
+/// Builds a crisp centered upper-middle Fight-For-Your-Life or Second Wind overlay banner
 /// (lane SL2-PLAY-FFYL-RESPAWN-HUD; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host UI stand-in).
 ///
 /// Positioned above the crosshair and below [`rects_status_toast`] so banners do not overlap. Returns an empty
-/// `Vec` when `phase == DownPhase::Alive && !second_wind_active` or when either viewport dimension is `0`.
+/// `Vec` during `DownPhase::BleedingOut` and `DownPhase::Respawning` (so no placeholder `"NEW-U RECONSTRUCTION..."`
+/// banner ever obscures the Death Camera, full-screen cobalt-blue New-U wormhole tunnel, or 3rd-person
+/// `Player_ReRez` materialization shot), when `phase == DownPhase::Alive && !second_wind_active`, or when either
+/// viewport dimension is `0`.
 pub fn rects_down_state_overlay(
     width: u32,
     height: u32,
@@ -449,28 +452,150 @@ pub fn rects_down_state_overlay(
             }
         }
         DownPhase::BleedingOut | DownPhase::Respawning => {
-            let title = "NEW-U RECONSTRUCTION...";
-            let max_w = (w * 0.78).max(20.0).min(w);
-            let max_chars = (((max_w - pad_x * 2.0).max(char_adv) + scale) / char_adv)
-                .floor()
-                .max(1.0) as usize;
-            let fitted = fit_text(title, max_chars);
-            let text_w = ((fitted.chars().count() as f32) * char_adv - scale).max(0.0);
-            let banner_w = (text_w + pad_x * 2.0).clamp(20.0_f32.min(w), max_w);
-            let banner_h = (glyph_h + pad_y * 2.0).min(h);
-            let x0 = ((w - banner_w) * 0.5).max(0.0);
-            let x1 = (x0 + banner_w).min(w);
-            let y0 = (h * 0.18).clamp(8.0, 150.0).min((h - banner_h).max(0.0));
-            let y1 = (y0 + banner_h).min(h);
+            // Never draw a fake "NEW-U RECONSTRUCTION..." banner over the Death Camera,
+            // full-screen cobalt-blue New-U wormhole tunnel, or 3rd-person Player_ReRez shot.
+            return Vec::new();
+        }
+    }
 
-            out.push(Rect::new(x0, y0, x1, y1, DOWN_NEWU_BG));
-            out.push(Rect::new(x0, y0, x1, y0 + 2.0, DOWN_NEWU_BORDER));
-            out.push(Rect::new(x0, y1 - 2.0, x1, y1, DOWN_NEWU_BORDER));
-            out.push(Rect::new(x0, y0, x0 + 4.0, y1, DOWN_NEWU_BORDER));
+    clamp_rects_to_viewport(&mut out, width, height);
+    out
+}
 
-            let tx = x0 + ((x1 - x0) - text_w) * 0.5;
-            let ty = y0 + ((y1 - y0) - glyph_h) * 0.5;
-            push_bitmap_text(&mut out, tx, ty, scale, &fitted, DOWN_NEWU_BORDER);
+/// Builds a clean left-side `Reconstruction` ECHO fallback card and bottom-right cash / red `-$<fee>`
+/// readout ONLY when the native Scaleform `UI_HUD.HUD` movie is absent (`native_hud_active == false`;
+/// lane P2-NEWU-RESPAWN-TUNNEL-AND-REREZ; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**
+/// host fallback layout).
+///
+/// Always returns an empty `Vec` when `native_hud_active` is `true` (native `p1.training`,
+/// `p1.slotmachine`, and `p1.moneyRemoval` own the post-arrival notice), when the viewport is too
+/// small (`width < 240 || height < 160`), or when both `title` and `body` are blank.
+pub fn rects_reconstruction_notice_overlay(
+    width: u32,
+    height: u32,
+    title: &str,
+    body: &str,
+    fee: u32,
+    remaining_cash: u32,
+    native_hud_active: bool,
+) -> Vec<OverlayRect> {
+    if native_hud_active || width < 240 || height < 160 {
+        return Vec::new();
+    }
+    let clean_title = title.trim();
+    let clean_body = body.trim();
+    if clean_title.is_empty() && clean_body.is_empty() {
+        return Vec::new();
+    }
+
+    let (w, h) = (width as f32, height as f32);
+    let title_scale: f32 = if width >= 960 { 1.75 } else { 1.25 };
+    let body_scale: f32 = if width >= 960 { 1.35 } else { 1.0 };
+    let title_h = 7.0 * title_scale;
+    let body_h = 7.0 * body_scale;
+    let title_char_w = 6.0 * title_scale;
+    let body_char_w = 6.0 * body_scale;
+
+    let pad_x = 14.0;
+    let pad_y = 10.0;
+    let card_w = (w * 0.30).clamp(200.0_f32.min(w - 24.0), 390.0);
+    let inner_w = (card_w - pad_x * 2.0).max(body_char_w * 8.0);
+    let max_body_chars = (inner_w / body_char_w).floor().max(8.0) as usize;
+    let body_lines = if clean_body.is_empty() {
+        Vec::new()
+    } else {
+        wrap_lines(clean_body, max_body_chars, 5)
+    };
+
+    let header_h = if clean_title.is_empty() {
+        0.0
+    } else {
+        title_h + pad_y * 1.4
+    };
+    let line_pitch = body_h + 6.0;
+    let body_block_h = if body_lines.is_empty() {
+        0.0
+    } else {
+        (body_lines.len() as f32) * line_pitch + pad_y
+    };
+    let card_h = (header_h + body_block_h + pad_y).clamp(38.0, (h * 0.45).max(38.0));
+
+    let x0 = (w * 0.025).clamp(12.0, 36.0);
+    let x1 = (x0 + card_w).min(w - 12.0);
+    let y0 = (h * 0.36).clamp(24.0, (h - card_h - 16.0).max(24.0));
+    let y1 = (y0 + card_h).min(h - 12.0);
+
+    let mut out = Vec::with_capacity(192);
+    // Translucent dark cobalt-slate ECHO training card + crisp cyan borders.
+    out.push(Rect::new(x0, y0, x1, y1, DOWN_NEWU_BG));
+    out.push(Rect::new(x0, y0, x1, y0 + 2.0, DOWN_NEWU_BORDER));
+    out.push(Rect::new(x0, y1 - 2.0, x1, y1, DOWN_NEWU_BORDER));
+    out.push(Rect::new(x0, y0, x0 + 4.0, y1, DOWN_NEWU_BORDER));
+    out.push(Rect::new(x1 - 1.5, y0, x1, y1, INV_DIM_BORDER));
+
+    let mut cy = y0 + pad_y * 0.7;
+    if !clean_title.is_empty() {
+        let max_title = (inner_w / title_char_w).floor().max(6.0) as usize;
+        let fitted_title = fit_text(clean_title, max_title);
+        out.push(Rect::new(x0 + 4.0, y0 + 2.0, x1 - 1.5, y0 + header_h, INV_HEADER_BG));
+        out.push(Rect::new(x0 + 4.0, y0 + header_h, x1 - 1.5, y0 + header_h + 1.0, DOWN_NEWU_BORDER));
+        push_bitmap_text(&mut out, x0 + pad_x, cy, title_scale, &fitted_title, DOWN_NEWU_BORDER);
+        cy = y0 + header_h + pad_y * 0.8;
+    }
+
+    for line in &body_lines {
+        if cy + body_h > y1 - 4.0 {
+            break;
+        }
+        push_bitmap_text(&mut out, x0 + pad_x, cy, body_scale, line, HUD_TEXT_MAIN);
+        cy += line_pitch;
+    }
+
+    // Bottom-right cash balance box + bold red `-$<fee>` readout above it when `fee > 0`.
+    let cash_str = format!("${remaining_cash}");
+    let fee_str = format!("-${fee}");
+    let cash_w = ((cash_str.chars().count() as f32) * title_char_w).max(60.0) + 20.0;
+    let cash_h = title_h + 14.0;
+    let cx1 = w - 24.0;
+    let cx0 = (cx1 - cash_w).max(x1 + 12.0);
+    let cy1 = h - 28.0;
+    let cy0 = (cy1 - cash_h).max(12.0);
+    if cx1 > cx0 + 24.0 && cy1 > cy0 + 12.0 {
+        out.push(Rect::new(cx0, cy0, cx1, cy1, DOWN_NEWU_BG));
+        out.push(Rect::new(cx0, cy0, cx1, cy0 + 2.0, VENDOR_GOLD));
+        out.push(Rect::new(cx0, cy1 - 1.0, cx1, cy1, VENDOR_GOLD));
+        let max_cash_chars = ((cx1 - cx0 - 16.0) / title_char_w).floor().max(1.0) as usize;
+        let fitted_cash = fit_text(&cash_str, max_cash_chars);
+        let txt_w = (fitted_cash.chars().count() as f32) * title_char_w - title_scale;
+        push_bitmap_text(
+            &mut out,
+            (cx1 - 10.0 - txt_w).max(cx0 + 6.0),
+            cy0 + (cash_h - title_h) * 0.5,
+            title_scale,
+            &fitted_cash,
+            VENDOR_GOLD,
+        );
+        if fee > 0 {
+            let fee_w = ((fee_str.chars().count() as f32) * title_char_w).max(56.0) + 18.0;
+            let fx1 = cx1;
+            let fx0 = (fx1 - fee_w).max(x1 + 12.0);
+            let fy1 = (cy0 - 6.0).max(16.0);
+            let fy0 = (fy1 - cash_h).max(8.0);
+            if fx1 > fx0 + 20.0 && fy1 > fy0 + 10.0 {
+                out.push(Rect::new(fx0, fy0, fx1, fy1, VENDOR_TOAST_ERR_BG));
+                out.push(Rect::new(fx0, fy0, fx0 + 3.0, fy1, INV_ARROW_WORSE));
+                let max_fee_chars = ((fx1 - fx0 - 16.0) / title_char_w).floor().max(1.0) as usize;
+                let fitted_fee = fit_text(&fee_str, max_fee_chars);
+                let ftxt_w = (fitted_fee.chars().count() as f32) * title_char_w - title_scale;
+                push_bitmap_text(
+                    &mut out,
+                    (fx1 - 9.0 - ftxt_w).max(fx0 + 6.0),
+                    fy0 + (cash_h - title_h) * 0.5,
+                    title_scale,
+                    &fitted_fee,
+                    INV_ARROW_WORSE,
+                );
+            }
         }
     }
 
@@ -2667,12 +2792,11 @@ mod tests {
         let bg = full[0];
         assert!(((bg.x0 + bg.x1) * 0.5 - 640.0).abs() < 1.0);
 
-        // BleedingOut and Respawning emit New-U Reconstruction banners.
+        // BleedingOut and Respawning emit empty rects (no fake "NEW-U RECONSTRUCTION..." banner
+        // over Death Camera, cobalt-blue New-U wormhole tunnel, or 3rd-person Player_ReRez).
         for phase in [DownPhase::BleedingOut, DownPhase::Respawning] {
             let rs = rects_down_state_overlay(1280, 720, phase, None, false);
-            assert!(rs.len() > 20);
-            assert_valid_overlay_bounds(&rs, 1280, 720);
-            assert!(rs.iter().any(|r| r.srgb == DOWN_NEWU_BORDER));
+            assert!(rs.is_empty(), "phase {phase:?} must not draw a fake placeholder banner");
         }
 
         // Alive + second_wind_active emits Second Wind banner.
@@ -2715,5 +2839,61 @@ mod tests {
         );
         assert!(!long.is_empty());
         assert_valid_overlay_bounds(&long, 240, 160);
+    }
+
+    #[test]
+    fn rects_reconstruction_notice_overlay_renders_only_when_native_hud_absent() {
+        // Suppressed whenever native BL2 HUD movie is active.
+        assert!(
+            rects_reconstruction_notice_overlay(
+                1280,
+                720,
+                "Reconstruction",
+                "Station reconstruction complete. Fee charged: $70.",
+                70,
+                930,
+                true,
+            )
+            .is_empty()
+        );
+        // Suppressed for blank text or tiny viewport.
+        assert!(rects_reconstruction_notice_overlay(1280, 720, "  ", "", 70, 930, false).is_empty());
+        assert!(
+            rects_reconstruction_notice_overlay(160, 120, "Reconstruction", "Synth body", 70, 930, false)
+                .is_empty()
+        );
+
+        // Fallback mode renders left-side ECHO card + bottom-right gold cash + bold red -$70 readout.
+        let with_fee = rects_reconstruction_notice_overlay(
+            1280,
+            720,
+            "Reconstruction",
+            "Station reconstruction complete. Fee charged: $70.",
+            70,
+            930,
+            false,
+        );
+        assert!(with_fee.len() > 60, "expected card + wrapped glyphs + cash/fee readouts");
+        assert_valid_overlay_bounds(&with_fee, 1280, 720);
+        assert!(with_fee.iter().any(|r| r.srgb == DOWN_NEWU_BORDER));
+        assert!(with_fee.iter().any(|r| r.srgb == VENDOR_GOLD));
+        assert!(with_fee.iter().any(|r| r.srgb == INV_ARROW_WORSE));
+        // Card stays on left half of screen.
+        let card_bg = with_fee[0];
+        assert!(card_bg.x1 < 640.0, "expected left-side card, got {card_bg:?}");
+
+        // Fee == 0 omits the red -$0 error badge while keeping card + cash balance.
+        let waived = rects_reconstruction_notice_overlay(
+            1280,
+            720,
+            "Reconstruction",
+            "Station reconstruction complete. Fee waived.",
+            0,
+            0,
+            false,
+        );
+        assert!(waived.len() > 40);
+        assert_valid_overlay_bounds(&waived, 1280, 720);
+        assert!(!waived.iter().any(|r| r.srgb == INV_ARROW_WORSE));
     }
 }
