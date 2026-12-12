@@ -1,7 +1,8 @@
-//! Owner: lane I2 (`lane/i2-sanctuary-loot-vendors`). Interactive Sanctuary vending machines (Marcus Munitions,
-//! Ammo Dump, Dr. Zed's Meds, and Crazy Earl's Black Market) backed by `ow_mission::vendors` (`MapView::machines`,
-//! `Markup::SANCTUARY_LIVE`, `shop_price`, `sell_price`, `capped_currency_amount`, `reset_interval_seconds`,
-//! `tick_shop_reset`) and `ow_host::loadout` rolled weapons.
+//! Owner: lane I2 (`lane/i2-sanctuary-loot-vendors`) + lane Q2 (`lane/q2-real-vendor-itempools-and-buyback`).
+//! Interactive Sanctuary vending machines (Marcus Munitions, Ammo Dump, Dr. Zed's Meds, and Crazy Earl's Black Market)
+//! backed by `ow_mission::vendors` (`MapView::machines`, `generate_inventory`, `Markup::SANCTUARY_LIVE`, `shop_price`,
+//! `sell_price`, `capped_currency_amount`, `reset_interval_seconds`, `tick_shop_reset`), `ow_host::loadout` weapon
+//! balance rolling, and `ow_host::gear_visuals::roll_gear_balance` non-weapon gear rolling.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
 //! `docs/decisions/2026-12/2026-12-08-13-sanctuary-chests-loot-and-vendors.md`.
@@ -14,28 +15,62 @@
 //! - Non-weapon base monetary values (`1.12^level * base_cost * part_total`) and ammo pack amounts (`Pistol 54`,
 //!   `SMG 72`, `AR 54`, `Shotgun 24`, `Sniper 18`, `Launcher 12`, `Grenades 3`) match package data confirmed on
 //!   63/63 rows in `VENDORS.md` §6.
-//! - Overlay layout, keyboard navigation (`W/S`, `Up/Down`, `Tab`, `A/D`, `Left/Right`, `Enter/E`, `Esc`),
-//!   machine interaction AABB, stock restock roll order, sell refusal on last weapon, and Black Market SDU preview
-//!   are clean-room host stand-ins (**UNVERIFIED** in the running game; `AGENTS.md` rule 7).
+//! - Real BL2 `ItemPool` stock rolling (`VendorsState::from_map_view_with_pools`, `ow_mission::vendors::generate_inventory`
+//!   in `ParityMode::Off`, `FeaturedItemAwesomeLevel` fallback, balance-specific weapon/gear rolling, Ammo Dump / Dr. Zed
+//!   standard-row floors, restock re-rolling), Buy Back ring (`MAX_BUY_BACK_ENTRIES = 20`, exact `MonetaryValue`
+//!   pricing without markup), overlay layout, keyboard navigation, machine interaction AABB, sell refusal on last
+//!   weapon, grenade ammo purchase without a dedicated grenade-reserve slot, and Black Market SDU preview are
+//!   clean-room host rules (**UNVERIFIED** in the running game; `AGENTS.md` rule 7).
+
+use std::path::{Path, PathBuf};
 
 use ow_assets::movement::collide::CollisionWorld;
 use ow_assets::movement::geom::V3;
+use ow_attr::AttributeSystem;
+use ow_attr::api::{AttrError, AttrWorld, EvalCx, GlobalSlots, NumForms, WorldParts};
+use ow_balance::types::{
+    AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
+};
 use ow_core::num::{pow_f64, sqrt_f64, trunc_i32_f64};
+use ow_core::rand::{CrtRand, CrtStream, Rand15};
 use ow_core::units::Rotator;
+use ow_core::{DetMap, NotYet, ObjectPath, ParityMode};
+use ow_defs::DefStore;
+use ow_defs::identity::IdentityPolicy;
+use ow_items::cards::{CardText, MISSION_BALANCE_CLASS, weapon_card};
+use ow_items::data::{WeaponSlot, WeaponSpec};
+use ow_items::merge::RollData;
+use ow_items::pools::{PoolData, PoolDrop};
+use ow_items::registry::{
+    CensusInput, Holder, PathHolders, Pv, Registry, WEAPON_SLOTS, build_from_census, python_path_text,
+};
+use ow_items::roll::{RollCx, RollResult, RollWorld, Rolled, roll};
+use ow_items::stats::{StatsData, Values, WeaponRecipe, weapon_attributes};
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
 use ow_mission::vendors::{
-    Machine, MachineRead, MapView, Markup, ShopKind, ShopResetState, capped_currency_amount,
-    reset_interval_seconds, sell_price, shop_price, tick_shop_reset,
+    GenerateInventoryOptions, GeneratedInventory, LevelView, Machine, MachineRead, MapView, Markup, ShopKind,
+    ShopResetState, capped_currency_amount, generate_inventory, reset_interval_seconds, roll_attachment, sell_price,
+    shop_price, tick_shop_reset,
 };
+use ow_object::heap::ObjectSpace;
+use ow_object::ids::{ObjRef, PropId};
+use ow_package::package::Package;
 
 use crate::doors::transform_aabb;
 use crate::frame::{Placement as FramePlacement, rotator_axes};
+use crate::gear_visuals::{GearRegistryScope, roll_gear_balance};
 use crate::inventory::{
-    GearSlotKind, InventoryState, ItemMark, MAX_BACKPACK_CAPACITY, gear_item_from_vendor,
+    BackpackItem, GearItem, GearSlotKind, InventoryState, ItemMark, MAX_BACKPACK_CAPACITY, gear_item_from_vendor,
 };
-use crate::loadout::{LoadoutSlot, MAX_LOADOUT_SLOTS, WeaponFamily, rarity_color_for_band};
-use crate::loot::{facing_toward, is_occluded_by_wall, ray_aabb_distance, read_pv_location, read_pv_rotation};
+use crate::loadout::{
+    LoadoutSlot, MAX_LOADOUT_SLOTS, WeaponFamily, WeaponRegistryScope, apply_weapon_card_to_slot,
+    extract_gestalt_parts_from_data, normalize_rarity_name, rarity_color_for_band, roll_weapon_balance,
+};
+use crate::loot::{
+    build_scoped_map_census, facing_toward, is_occluded_by_wall, ray_aabb_distance, read_pv_location, read_pv_rotation,
+};
 use crate::sim::WorldAudioCue;
+use crate::weapon::{DEFAULT_RELOAD_COMPLETE_PERCENT, WeaponEvaluator, WeaponStats};
 
 #[cfg(test)]
 mod tests;
@@ -49,6 +84,15 @@ pub const DEFAULT_RESET_MINUTES: f32 = 20.0;
 /// Default item level used when stocking Sanctuary machines (player arrival level 8; **UNVERIFIED** host choice).
 pub const DEFAULT_VENDOR_LEVEL: i32 = 8;
 
+/// Maximum number of sold items retained in the buy-back ring
+/// (`WillowInventoryManager.BuybackInventory` caps at 20, dropping oldest;
+/// `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.2, **UNVERIFIED** in game).
+pub const MAX_BUY_BACK_ENTRIES: usize = 20;
+
+/// Fallback boosted `AwesomeLevel` applied to the Item of the Day (`FeaturedItem`) roll when the machine's
+/// `FeaturedItemAwesomeLevel` init data is untagged or cannot be evaluated offline (**UNVERIFIED** host fallback).
+pub const DEFAULT_FEATURED_AWESOME_LEVEL: i32 = 2;
+
 /// Minimum cosine between camera forward and vector to vendor bounds for narrow-cone aim fallback (~20 deg).
 const AIM_CONE_COS_MIN: f64 = 0.94;
 
@@ -60,11 +104,95 @@ const VENDOR_LOCAL_MIN: [f32; 3] = [-46.0, -46.0, 0.0];
 const VENDOR_LOCAL_MAX: [f32; 3] = [46.0, 46.0, 128.0];
 
 /// Active tab inside the interactive vendor overlay.
+///
+/// Note: `VendorTab` remains `{ Buy, Sell }` for strict intra-crate compatibility with existing exhaustive matches in
+/// `overlay.rs`, `play.rs`, and `vendor_movie.rs`; full 3-tab (`Buy` / `Sell` / `BuyBack`) state is exposed via
+/// [`VendorPage`] and [`VendorsState::page`], [`VendorsState::set_page`], and [`VendorsState::cycle_tab`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VendorTab {
     Buy,
     Sell,
+}
+
+/// Full 3-tab vendor page state (`Buy`, `Sell`, `BuyBack`) tracked by [`VendorsState`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VendorPage {
+    Buy,
+    Sell,
+    BuyBack,
+}
+
+impl VendorPage {
+    /// Converts a [`VendorPage`] to its legacy 2-tab [`VendorTab`] projection (`BuyBack` maps to `Buy` for legacy
+    /// overlay callers that only render `Buy` and `Sell`).
+    pub const fn as_legacy_tab(self) -> VendorTab {
+        match self {
+            VendorPage::Buy | VendorPage::BuyBack => VendorTab::Buy,
+            VendorPage::Sell => VendorTab::Sell,
+        }
+    }
+}
+
+/// Payload carried by one [`BuyBackEntry`], preserving the exact sold weapon or gear item.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum BuyBackItemKind {
+    Weapon(Box<LoadoutSlot>),
+    Gear(Box<GearItem>),
+}
+
+/// One recently sold item available for buy-back at its exact `monetary_value` (no shop markup;
+/// `WillowVendingMachineBase.GetBuyBackList`, `NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md` §3.2).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuyBackEntry {
+    pub title: String,
+    pub subtitle: String,
+    pub rarity_name: String,
+    pub rarity_color: [f32; 3],
+    pub item_level: i32,
+    pub monetary_value: i32,
+    pub kind: BuyBackItemKind,
+}
+
+/// Telemetry recording whether a vending machine's stock was rolled from real BL2 `ItemPool` attachments
+/// (`ow_mission::vendors::generate_inventory`) or fell back to deterministic stand-in stock.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PoolRollSummary {
+    pub rolled_from_pools: bool,
+    pub pool_drop_count: usize,
+    pub featured_from_pool: bool,
+    pub weapon_drops: usize,
+    pub gear_drops: usize,
+    pub ammo_drops: usize,
+    pub health_drops: usize,
+    pub fallback_count: usize,
+}
+
+/// Package-confirmed ammo shop row specification (`VENDORS.md` §6: exact live pack amounts `54/72/54/24/18/12/3` and
+/// `Att_BaseCost_*` base costs).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AmmoShopSpec {
+    pub family: WeaponFamily,
+    pub name: &'static str,
+    pub amount: i32,
+    pub base_cost: f64,
+    pub is_grenade: bool,
+}
+
+/// Classification of one `ow_items::pools::PoolDrop` for conversion into a [`VendorStockItem`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PoolDropCategory {
+    Weapon,
+    Gear(GearSlotKind),
+    Ammo(AmmoShopSpec),
+    Health,
+    Skip,
 }
 
 /// Currency type for a vendor stock row.
@@ -205,10 +333,40 @@ pub struct VendorConfirmOutcome {
     pub health_changed: bool,
 }
 
+/// Per-machine pool metadata retained so `step(dt)` shop restocks can re-roll real BL2 `ItemPool` attachments
+/// when `VendorsState` was constructed with [`VendorsState::from_map_view_with_pools`].
+#[derive(Debug, Clone)]
+struct MachinePoolSpec {
+    level_name: String,
+    machine: Machine,
+    featured_stage: Option<i32>,
+    featured_awesome_level: Option<i32>,
+}
+
+/// Restock configuration stored on [`VendorsState`] when constructed with [`VendorsState::from_map_view_with_pools`].
+#[derive(Debug, Clone)]
+struct VendorPoolRestockState {
+    cooked_dir: PathBuf,
+    base_seed: u32,
+    level_names: Vec<String>,
+    machine_specs: Vec<Option<MachinePoolSpec>>,
+}
+
 /// Interactive Sanctuary vending machine controller owned by [`crate::play::PlayWorld`].
 #[derive(Debug, Clone)]
 pub struct VendorsState {
     machines: Vec<VendorMachine>,
+    /// Optional package-rolled [`GearItem`] parallel to `machines[m_idx].stock[row_idx]`, preserving real stats,
+    /// manufacturer, rarity, element, `fun_stats_markup`, and 3D `GearVisualSpec` for non-weapon vendor gear rows
+    /// without altering `VendorItemKind` (preserving intra-crate exhaustive matches in `play.rs`).
+    rolled_gear: Vec<Vec<Option<GearItem>>>,
+    /// Per-machine pool rolling telemetry parallel to `machines`.
+    pool_summaries: Vec<PoolRollSummary>,
+    /// Recently sold weapons and gear items (newest first, capped at [`MAX_BUY_BACK_ENTRIES`]) priced at exact
+    /// `MonetaryValue` with no shop markup.
+    buy_back: Vec<BuyBackEntry>,
+    /// Optional pool-restock configuration so 20-minute shop restocks re-roll real BL2 `ItemPool`s.
+    pool_restock: Option<VendorPoolRestockState>,
     weapon_pool: Vec<LoadoutSlot>,
     minutes_between_resets: f32,
     reset_state: ShopResetState,
@@ -217,6 +375,7 @@ pub struct VendorsState {
     active_prompt: Option<String>,
     open_machine: Option<usize>,
     tab: VendorTab,
+    page: VendorPage,
     selected_index: usize,
     toast: Option<(String, bool, f32)>,
 }
@@ -231,6 +390,10 @@ impl VendorsState {
     pub fn empty() -> Self {
         Self {
             machines: Vec::new(),
+            rolled_gear: Vec::new(),
+            pool_summaries: Vec::new(),
+            buy_back: Vec::new(),
+            pool_restock: None,
             weapon_pool: Vec::new(),
             minutes_between_resets: DEFAULT_RESET_MINUTES,
             reset_state: ShopResetState::new(DEFAULT_RESET_MINUTES),
@@ -239,6 +402,7 @@ impl VendorsState {
             active_prompt: None,
             open_machine: None,
             tab: VendorTab::Buy,
+            page: VendorPage::Buy,
             selected_index: 0,
             toast: None,
         }
@@ -256,6 +420,8 @@ impl VendorsState {
             .unwrap_or(DEFAULT_RESET_MINUTES);
         let level = item_level.clamp(1, 80);
         let mut machines = Vec::new();
+        let mut rolled_gear = Vec::new();
+        let mut pool_summaries = Vec::new();
         for (lvl_idx, mread) in map_view.machines() {
             let MachineRead::Machine(m) = mread else {
                 continue;
@@ -271,10 +437,20 @@ impl VendorsState {
             };
             let rotation = read_pv_rotation(&pv);
             let machine = build_vendor_machine(&m, location, rotation, level, 0, &weapon_pool);
+            rolled_gear.push(vec![None; machine.stock.len()]);
+            pool_summaries.push(PoolRollSummary {
+                rolled_from_pools: false,
+                fallback_count: machine.stock.len(),
+                ..PoolRollSummary::default()
+            });
             machines.push(machine);
         }
         Self {
             machines,
+            rolled_gear,
+            pool_summaries,
+            buy_back: Vec::new(),
+            pool_restock: None,
             weapon_pool,
             minutes_between_resets: minutes,
             reset_state: ShopResetState::new(minutes),
@@ -283,6 +459,123 @@ impl VendorsState {
             active_prompt: None,
             open_machine: None,
             tab: VendorTab::Buy,
+            page: VendorPage::Buy,
+            selected_index: 0,
+            toast: None,
+        }
+    }
+
+    /// Loads every vending machine from `map_view.machines()` and rolls real BL2 stock through
+    /// `ow_mission::vendors::generate_inventory` (`ParityMode::Off`) against each machine's `Inventory` and
+    /// `FeaturedItem` attachment pools from `map_view` (**UNVERIFIED** in the running game).
+    ///
+    /// - Weapon drops roll their dropped `WeaponBalanceDefinition` directly from `cooked_dir` (falling back to
+    ///   `fallback_weapon_pool` only when a dropped balance is not loaded in `cooked_dir`).
+    /// - Non-weapon gear drops (Shields, Grenade Mods, Class Mods, Relics) roll their dropped balance via
+    ///   [`crate::gear_visuals::roll_gear_balance`] into full [`GearItem`]s (real stats, manufacturer, rarity,
+    ///   `fun_stats_markup`, and 3D `GearVisualSpec`), stored in [`VendorsState::rolled_gear_for`] and delivered
+    ///   verbatim to Maya's backpack on purchase.
+    /// - Ammo and Health drops map to live-confirmed `VENDORS.md` §6 pack sizes/costs, while guaranteeing Ammo Dump
+    ///   keeps all 6 standard ammo rows, Dr. Zed keeps `Health Now!`, and Crazy Earl's Black Market keeps its
+    ///   Eridium SDU stock intact.
+    pub fn from_map_view_with_pools(
+        map_view: &MapView,
+        cooked_dir: &Path,
+        item_level: i32,
+        seed: u32,
+        fallback_weapon_pool: Vec<LoadoutSlot>,
+    ) -> Self {
+        let minutes = map_view
+            .minutes_between_resets()
+            .ok()
+            .filter(|m| m.is_finite() && *m > 0.0)
+            .map(|m| m as f32)
+            .unwrap_or(DEFAULT_RESET_MINUTES);
+        let level = item_level.clamp(1, 80);
+        let level_names: Vec<String> = map_view.levels.iter().map(|l| l.name.clone()).collect();
+        let mut ctx = VendorPoolRollSession::open(cooked_dir, &level_names);
+
+        let mut machines = Vec::new();
+        let mut rolled_gear = Vec::new();
+        let mut pool_summaries = Vec::new();
+        let mut machine_specs = Vec::new();
+
+        for (lvl_idx, mread) in map_view.machines() {
+            let MachineRead::Machine(m) = mread else {
+                continue;
+            };
+            let Some(lvl) = map_view.levels.get(lvl_idx) else {
+                continue;
+            };
+            let Ok(Some(pv)) = lvl.props(&m.point) else {
+                continue;
+            };
+            let Some(location) = read_pv_location(&pv) else {
+                continue;
+            };
+            let rotation = read_pv_rotation(&pv);
+            let machine_idx = machines.len();
+            let (featured_stage, featured_awesome_level) = read_featured_overrides(lvl, &m);
+            let roll_seed = machine_roll_seed(seed, machine_idx, 0);
+
+            let (stock, gear_sidecar, summary) = roll_machine_stock_from_pools(
+                &m,
+                &lvl.pools,
+                ctx.as_mut(),
+                cooked_dir,
+                level,
+                roll_seed,
+                featured_stage,
+                featured_awesome_level,
+                &fallback_weapon_pool,
+            );
+
+            let affine = FramePlacement::new(location, rotation, 1.0, [1.0; 3])
+                .affine()
+                .unwrap_or(crate::frame::Affine::IDENTITY);
+            let (world_min, world_max) = transform_aabb(VENDOR_LOCAL_MIN, VENDOR_LOCAL_MAX, &affine);
+            machines.push(VendorMachine {
+                id: m.id.clone(),
+                point: m.point.clone(),
+                kind: m.kind,
+                display_name: vendor_display_name(m.kind).to_string(),
+                location,
+                rotation,
+                world_min,
+                world_max,
+                stock,
+                restock_count: 0,
+            });
+            rolled_gear.push(gear_sidecar);
+            pool_summaries.push(summary);
+            machine_specs.push(Some(MachinePoolSpec {
+                level_name: lvl.name.clone(),
+                machine: *m,
+                featured_stage,
+                featured_awesome_level,
+            }));
+        }
+
+        Self {
+            machines,
+            rolled_gear,
+            pool_summaries,
+            buy_back: Vec::new(),
+            pool_restock: Some(VendorPoolRestockState {
+                cooked_dir: cooked_dir.to_path_buf(),
+                base_seed: seed,
+                level_names,
+                machine_specs,
+            }),
+            weapon_pool: fallback_weapon_pool,
+            minutes_between_resets: minutes,
+            reset_state: ShopResetState::new(minutes),
+            item_level: level,
+            aimed: None,
+            active_prompt: None,
+            open_machine: None,
+            tab: VendorTab::Buy,
+            page: VendorPage::Buy,
             selected_index: 0,
             toast: None,
         }
@@ -300,8 +593,21 @@ impl VendorsState {
         } else {
             DEFAULT_RESET_MINUTES
         };
+        let rolled_gear = machines.iter().map(|m| vec![None; m.stock.len()]).collect();
+        let pool_summaries = machines
+            .iter()
+            .map(|m| PoolRollSummary {
+                rolled_from_pools: false,
+                fallback_count: m.stock.len(),
+                ..PoolRollSummary::default()
+            })
+            .collect();
         Self {
             machines,
+            rolled_gear,
+            pool_summaries,
+            buy_back: Vec::new(),
+            pool_restock: None,
             weapon_pool,
             minutes_between_resets: minutes,
             reset_state: ShopResetState::new(minutes),
@@ -310,6 +616,7 @@ impl VendorsState {
             active_prompt: None,
             open_machine: None,
             tab: VendorTab::Buy,
+            page: VendorPage::Buy,
             selected_index: 0,
             toast: None,
         }
@@ -345,6 +652,60 @@ impl VendorsState {
 
     pub fn tab(&self) -> VendorTab {
         self.tab
+    }
+
+    /// Full 3-tab vendor page (`Buy`, `Sell`, or `BuyBack`).
+    pub fn page(&self) -> VendorPage {
+        self.page
+    }
+
+    /// Returns `true` when the Buy Back tab is active.
+    pub fn is_buy_back_tab(&self) -> bool {
+        self.page == VendorPage::BuyBack
+    }
+
+    /// Recently sold items available on the Buy Back tab (newest first, capped at [`MAX_BUY_BACK_ENTRIES`]).
+    pub fn buy_back_entries(&self) -> &[BuyBackEntry] {
+        &self.buy_back
+    }
+
+    /// Per-machine pool rolling telemetry for machine `machine_idx`.
+    pub fn pool_roll_summary(&self, machine_idx: usize) -> Option<&PoolRollSummary> {
+        self.pool_summaries.get(machine_idx)
+    }
+
+    /// Pool rolling telemetry for all machines (parallel to [`VendorsState::machines`]).
+    pub fn pool_roll_summaries(&self) -> &[PoolRollSummary] {
+        &self.pool_summaries
+    }
+
+    /// Returns the package-rolled [`GearItem`] backing `(machine_idx, stock_idx)` when present (real stats,
+    /// manufacturer, rarity, `fun_stats_markup`, and 3D `GearVisualSpec`).
+    pub fn rolled_gear_for(&self, machine_idx: usize, stock_idx: usize) -> Option<&GearItem> {
+        self.rolled_gear
+            .get(machine_idx)
+            .and_then(|rows| rows.get(stock_idx))
+            .and_then(|slot| slot.as_ref())
+    }
+
+    /// Attaches or replaces the package-rolled [`GearItem`] backing `(machine_idx, stock_idx)` (used by tests and
+    /// integration wiring). Returns `false` if either index is out of bounds.
+    pub fn set_rolled_gear(&mut self, machine_idx: usize, stock_idx: usize, gear: GearItem) -> bool {
+        let Some(machine) = self.machines.get(machine_idx) else {
+            return false;
+        };
+        if stock_idx >= machine.stock.len() {
+            return false;
+        }
+        if self.rolled_gear.len() <= machine_idx {
+            self.rolled_gear.resize_with(self.machines.len(), Vec::new);
+        }
+        let rows = &mut self.rolled_gear[machine_idx];
+        if rows.len() < machine.stock.len() {
+            rows.resize(machine.stock.len(), None);
+        }
+        rows[stock_idx] = Some(gear);
+        true
     }
 
     pub fn selected_index(&self) -> usize {
@@ -464,6 +825,7 @@ impl VendorsState {
         }
         self.open_machine = Some(idx);
         self.tab = VendorTab::Buy;
+        self.page = VendorPage::Buy;
         self.selected_index = 0;
         self.toast = None;
         Some(WorldAudioCue::VendorOpen)
@@ -480,15 +842,59 @@ impl VendorsState {
     }
 
     /// Toggles between BUY and SELL tabs while the overlay is open, resetting cursor to row 0.
+    ///
+    /// Keeps 2-tab `Buy <-> Sell` toggling intact for existing callers/tests; use [`VendorsState::cycle_tab`] or
+    /// [`VendorsState::set_page`] for full 3-tab `Buy <-> Sell <-> BuyBack` navigation.
     pub fn toggle_tab(&mut self) {
         if !self.is_open() {
             return;
         }
-        self.tab = match self.tab {
-            VendorTab::Buy => VendorTab::Sell,
-            VendorTab::Sell => VendorTab::Buy,
+        let next = match self.page {
+            VendorPage::Buy => VendorPage::Sell,
+            VendorPage::Sell | VendorPage::BuyBack => VendorPage::Buy,
+        };
+        self.page = next;
+        self.tab = next.as_legacy_tab();
+        self.selected_index = 0;
+    }
+
+    /// Directly selects a legacy 2-tab [`VendorTab`] (`Buy` or `Sell`) while open, resetting cursor to row 0.
+    pub fn set_tab(&mut self, tab: VendorTab) {
+        if !self.is_open() {
+            return;
+        }
+        self.tab = tab;
+        self.page = match tab {
+            VendorTab::Buy => VendorPage::Buy,
+            VendorTab::Sell => VendorPage::Sell,
         };
         self.selected_index = 0;
+    }
+
+    /// Directly selects a 3-tab [`VendorPage`] (`Buy`, `Sell`, or `BuyBack`) while open, resetting cursor to row 0.
+    pub fn set_page(&mut self, page: VendorPage) {
+        if !self.is_open() {
+            return;
+        }
+        self.page = page;
+        self.tab = page.as_legacy_tab();
+        self.selected_index = 0;
+    }
+
+    /// Cycles across all 3 vendor tabs (`Buy -> Sell -> BuyBack -> Buy`) by `delta` while open, resetting cursor
+    /// to row 0.
+    pub fn cycle_tab(&mut self, delta: i32) {
+        if !self.is_open() || delta == 0 {
+            return;
+        }
+        const PAGES: [VendorPage; 3] = [VendorPage::Buy, VendorPage::Sell, VendorPage::BuyBack];
+        let cur = match self.page {
+            VendorPage::Buy => 0i64,
+            VendorPage::Sell => 1i64,
+            VendorPage::BuyBack => 2i64,
+        };
+        let next_idx = (cur + i64::from(delta)).rem_euclid(PAGES.len() as i64) as usize;
+        self.set_page(PAGES[next_idx]);
     }
 
     /// Moves the selection cursor by `delta` (`-1` up, `+1` down) with wrap-around across active tab rows.
@@ -507,21 +913,24 @@ impl VendorsState {
         let Some(idx) = self.open_machine else {
             return 0;
         };
-        match self.tab {
-            VendorTab::Buy => self.machines.get(idx).map_or(0, |m| m.stock.len()),
-            VendorTab::Sell => loadout_len,
+        match self.page {
+            VendorPage::Buy => self.machines.get(idx).map_or(0, |m| m.stock.len()),
+            VendorPage::Sell => loadout_len,
+            VendorPage::BuyBack => self.buy_back.len(),
         }
     }
 
-    /// Confirms the selected BUY or SELL action, mutating wallet, ammo, health, or Maya's 4-slot loadout.
+    /// Confirms the selected BUY, SELL, or BUY BACK action, mutating wallet, ammo, health, backpack, or Maya's
+    /// 4-slot loadout.
     pub fn confirm(&mut self, ctx: &mut VendorTransactionContext<'_>) -> Option<VendorConfirmOutcome> {
         let m_idx = self.open_machine?;
         if m_idx >= self.machines.len() {
             return None;
         }
-        match self.tab {
-            VendorTab::Buy => self.confirm_buy(m_idx, ctx),
-            VendorTab::Sell => self.confirm_sell(ctx),
+        match self.page {
+            VendorPage::Buy => self.confirm_buy(m_idx, ctx),
+            VendorPage::Sell => self.confirm_sell(ctx),
+            VendorPage::BuyBack => self.confirm_buy_back(ctx),
         }
     }
 
@@ -530,6 +939,7 @@ impl VendorsState {
         m_idx: usize,
         ctx: &mut VendorTransactionContext<'_>,
     ) -> Option<VendorConfirmOutcome> {
+        let rolled_gear_for_row = self.rolled_gear_for(m_idx, self.selected_index.min(self.machines[m_idx].stock.len().saturating_sub(1))).cloned();
         let machine = self.machines.get_mut(m_idx)?;
         if machine.stock.is_empty() {
             return None;
@@ -621,20 +1031,23 @@ impl VendorsState {
         }
 
         // Pre-validate item-specific constraints (ammo full, health full, backpack full) before taking funds.
+        let is_grenade_ammo_row = item.title.to_ascii_lowercase().contains("grenade");
         match &item.kind {
             VendorItemKind::Ammo { family, .. } => {
-                let fi = family_index(*family);
-                if ctx.ammo_reserves[fi] >= ctx.ammo_caps[fi] {
-                    let msg = "AMMO FULL".to_string();
-                    self.set_toast(&msg, true);
-                    return Some(VendorConfirmOutcome {
-                        audio_cue: WorldAudioCue::VendorDenied,
-                        toast: msg,
-                        succeeded: false,
-                        loadout_changed: false,
-                        ammo_family_refilled: None,
-                        health_changed: false,
-                    });
+                if !is_grenade_ammo_row {
+                    let fi = family_index(*family);
+                    if ctx.ammo_reserves[fi] >= ctx.ammo_caps[fi] {
+                        let msg = "AMMO FULL".to_string();
+                        self.set_toast(&msg, true);
+                        return Some(VendorConfirmOutcome {
+                            audio_cue: WorldAudioCue::VendorDenied,
+                            toast: msg,
+                            succeeded: false,
+                            loadout_changed: false,
+                            ammo_family_refilled: None,
+                            health_changed: false,
+                        });
+                    }
                 }
             }
             VendorItemKind::Health { .. } => {
@@ -673,7 +1086,7 @@ impl VendorsState {
             }
             VendorItemKind::Gear { category, .. } => {
                 if let Some(inv) = ctx.inventory.as_ref()
-                    && GearSlotKind::from_category_hint(category).is_some()
+                    && (rolled_gear_for_row.is_some() || GearSlotKind::from_category_hint(category).is_some())
                     && inv.is_full()
                 {
                     let msg = "BACKPACK FULL".to_string();
@@ -716,9 +1129,11 @@ impl VendorsState {
         let mut health_changed = false;
         let msg = match &item.kind {
             VendorItemKind::Ammo { family, amount } => {
-                let fi = family_index(*family);
-                ctx.ammo_reserves[fi] = ctx.ammo_reserves[fi].saturating_add(*amount).min(ctx.ammo_caps[fi]);
-                ammo_family_refilled = Some(*family);
+                if !is_grenade_ammo_row {
+                    let fi = family_index(*family);
+                    ctx.ammo_reserves[fi] = ctx.ammo_reserves[fi].saturating_add(*amount).min(ctx.ammo_caps[fi]);
+                    ammo_family_refilled = Some(*family);
+                }
                 format!("BOUGHT {title}")
             }
             VendorItemKind::Health { heal_fraction } => {
@@ -772,20 +1187,25 @@ impl VendorsState {
                 }
             }
             VendorItemKind::Gear { category, description } => {
-                let stored = if let Some(inv) = ctx.inventory.as_mut()
-                    && let Some(slot_kind) = GearSlotKind::from_category_hint(category)
-                {
-                    let id = inv.alloc_id();
-                    let gear = gear_item_from_vendor(
-                        id,
-                        slot_kind,
-                        &title,
-                        &rarity_name,
-                        item_level,
-                        monetary_value,
-                        description,
-                    );
-                    inv.add_gear_to_backpack(gear).is_ok()
+                let stored = if let Some(inv) = ctx.inventory.as_mut() {
+                    if let Some(mut rolled) = rolled_gear_for_row {
+                        rolled.id = 0;
+                        inv.add_gear_to_backpack(rolled).is_ok()
+                    } else if let Some(slot_kind) = GearSlotKind::from_category_hint(category) {
+                        let id = inv.alloc_id();
+                        let gear = gear_item_from_vendor(
+                            id,
+                            slot_kind,
+                            &title,
+                            &rarity_name,
+                            item_level,
+                            monetary_value,
+                            description,
+                        );
+                        inv.add_gear_to_backpack(gear).is_ok()
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 };
@@ -839,7 +1259,12 @@ impl VendorsState {
             if self.selected_index >= remaining {
                 self.selected_index = remaining.saturating_sub(1);
             }
-            let msg = format!("SOLD {} (+${payout})", removed.title());
+            let title = removed.title();
+            match removed {
+                BackpackItem::Weapon { slot, .. } => self.record_buy_back_weapon(*slot, payout),
+                BackpackItem::Gear(gear) => self.record_buy_back_gear(gear, payout),
+            }
+            let msg = format!("SOLD {title} (+${payout})");
             self.set_toast(&msg, false);
             return Some(VendorConfirmOutcome {
                 audio_cue: WorldAudioCue::VendorSell,
@@ -893,13 +1318,185 @@ impl VendorsState {
         if self.selected_index >= remaining {
             self.selected_index = remaining.saturating_sub(1);
         }
-        let msg = format!("SOLD {} (+${payout})", removed.formatted_title());
+        let title = removed.formatted_title();
+        self.record_buy_back_weapon(removed, payout);
+        let msg = format!("SOLD {title} (+${payout})");
         self.set_toast(&msg, false);
         Some(VendorConfirmOutcome {
             audio_cue: WorldAudioCue::VendorSell,
             toast: msg,
             succeeded: true,
             loadout_changed: true,
+            ammo_family_refilled: None,
+            health_changed: false,
+        })
+    }
+
+    fn record_buy_back_weapon(&mut self, slot: LoadoutSlot, monetary_value: i32) {
+        let entry = BuyBackEntry {
+            title: slot.formatted_title(),
+            subtitle: format!("LV {} {} {}", slot.level, slot.manufacturer, slot.weapon_type.label()),
+            rarity_name: slot.rarity_name.clone(),
+            rarity_color: slot.rarity_color,
+            item_level: i32::try_from(slot.level).unwrap_or(1).clamp(1, 80),
+            monetary_value: monetary_value.max(1),
+            kind: BuyBackItemKind::Weapon(Box::new(slot)),
+        };
+        self.push_buy_back_entry(entry);
+    }
+
+    fn record_buy_back_gear(&mut self, gear: GearItem, monetary_value: i32) {
+        let entry = BuyBackEntry {
+            title: gear.title.clone(),
+            subtitle: format!("LV {} {} {}", gear.level, gear.manufacturer, gear.slot.category_label()),
+            rarity_name: gear.rarity_name.clone(),
+            rarity_color: gear.rarity_color,
+            item_level: i32::try_from(gear.level).unwrap_or(1).clamp(1, 80),
+            monetary_value: monetary_value.max(1),
+            kind: BuyBackItemKind::Gear(Box::new(gear)),
+        };
+        self.push_buy_back_entry(entry);
+    }
+
+    fn push_buy_back_entry(&mut self, entry: BuyBackEntry) {
+        self.buy_back.insert(0, entry);
+        if self.buy_back.len() > MAX_BUY_BACK_ENTRIES {
+            self.buy_back.truncate(MAX_BUY_BACK_ENTRIES);
+        }
+    }
+
+    fn confirm_buy_back(&mut self, ctx: &mut VendorTransactionContext<'_>) -> Option<VendorConfirmOutcome> {
+        if self.buy_back.is_empty() {
+            let msg = "NO ITEMS TO BUY BACK".to_string();
+            self.set_toast(&msg, true);
+            return Some(VendorConfirmOutcome {
+                audio_cue: WorldAudioCue::VendorDenied,
+                toast: msg,
+                succeeded: false,
+                loadout_changed: false,
+                ammo_family_refilled: None,
+                health_changed: false,
+            });
+        }
+        let idx = self.selected_index.min(self.buy_back.len() - 1);
+        let price_u32 = u32::try_from(self.buy_back[idx].monetary_value.max(0)).unwrap_or(u32::MAX);
+
+        // Pre-validate capacity before deducting funds or popping the buy-back entry.
+        match &self.buy_back[idx].kind {
+            BuyBackItemKind::Weapon(_) => {
+                if let Some(inv) = ctx.inventory.as_ref() {
+                    let has_open_equipped_slot = ctx
+                        .loadout
+                        .as_ref()
+                        .is_some_and(|lo| lo.slots.len() < MAX_LOADOUT_SLOTS);
+                    if !has_open_equipped_slot && inv.is_full() {
+                        let msg = "BACKPACK FULL".to_string();
+                        self.set_toast(&msg, true);
+                        return Some(VendorConfirmOutcome {
+                            audio_cue: WorldAudioCue::VendorDenied,
+                            toast: msg,
+                            succeeded: false,
+                            loadout_changed: false,
+                            ammo_family_refilled: None,
+                            health_changed: false,
+                        });
+                    }
+                }
+            }
+            BuyBackItemKind::Gear(_) => match ctx.inventory.as_ref() {
+                Some(inv) if inv.is_full() => {
+                    let msg = "BACKPACK FULL".to_string();
+                    self.set_toast(&msg, true);
+                    return Some(VendorConfirmOutcome {
+                        audio_cue: WorldAudioCue::VendorDenied,
+                        toast: msg,
+                        succeeded: false,
+                        loadout_changed: false,
+                        ammo_family_refilled: None,
+                        health_changed: false,
+                    });
+                }
+                None => {
+                    let msg = "INVENTORY UNAVAILABLE".to_string();
+                    self.set_toast(&msg, true);
+                    return Some(VendorConfirmOutcome {
+                        audio_cue: WorldAudioCue::VendorDenied,
+                        toast: msg,
+                        succeeded: false,
+                        loadout_changed: false,
+                        ammo_family_refilled: None,
+                        health_changed: false,
+                    });
+                }
+                Some(_) => {}
+            },
+        }
+
+        if *ctx.player_money < price_u32 {
+            let msg = "INSUFFICIENT FUNDS".to_string();
+            self.set_toast(&msg, true);
+            return Some(VendorConfirmOutcome {
+                audio_cue: WorldAudioCue::VendorDenied,
+                toast: msg,
+                succeeded: false,
+                loadout_changed: false,
+                ammo_family_refilled: None,
+                health_changed: false,
+            });
+        }
+
+        *ctx.player_money -= price_u32;
+        let entry = self.buy_back.remove(idx);
+        if self.selected_index >= self.buy_back.len() {
+            self.selected_index = self.buy_back.len().saturating_sub(1);
+        }
+
+        let title = entry.title;
+        let mut loadout_changed = false;
+        match entry.kind {
+            BuyBackItemKind::Weapon(slot) => {
+                let restored = *slot;
+                if let Some(inv) = ctx.inventory.as_mut() {
+                    if let Some(lo) = ctx.loadout.as_mut() {
+                        if lo.slots.len() < MAX_LOADOUT_SLOTS {
+                            let new_idx = lo.slots.len();
+                            lo.slots.push(restored);
+                            inv.equipped_weapon_marks[new_idx] = ItemMark::None;
+                            lo.select_slot(new_idx);
+                            loadout_changed = true;
+                        } else {
+                            let _ = inv.add_weapon_to_backpack(restored);
+                        }
+                    } else {
+                        let _ = inv.add_weapon_to_backpack(restored);
+                    }
+                } else if let Some(loadout) = ctx.loadout.as_mut() {
+                    if loadout.slots.len() < MAX_LOADOUT_SLOTS {
+                        loadout.slots.push(restored);
+                        let new_idx = loadout.slots.len() - 1;
+                        loadout.select_slot(new_idx);
+                    } else {
+                        let active = loadout.active_index().min(loadout.slots.len() - 1);
+                        loadout.slots[active] = restored;
+                    }
+                    loadout_changed = true;
+                }
+            }
+            BuyBackItemKind::Gear(mut gear) => {
+                if let Some(inv) = ctx.inventory.as_mut() {
+                    gear.id = 0;
+                    let _ = inv.add_gear_to_backpack(*gear);
+                }
+            }
+        }
+
+        let msg = format!("BOUGHT BACK {title}");
+        self.set_toast(&msg, false);
+        Some(VendorConfirmOutcome {
+            audio_cue: WorldAudioCue::VendorBuy,
+            toast: msg,
+            succeeded: true,
+            loadout_changed,
             ammo_family_refilled: None,
             health_changed: false,
         })
@@ -936,9 +1533,70 @@ impl VendorsState {
         self.reset_state = tick.state;
         if tick.reset_fired {
             let level = self.item_level;
+            let restock_cfg = self.pool_restock.clone();
+            let mut restock_map_view: Option<MapView> = None;
+            let mut restock_session: Option<VendorPoolRollSession> = None;
+            if let Some(cfg) = restock_cfg.as_ref()
+                && cfg.cooked_dir.exists()
+                && !cfg.level_names.is_empty()
+            {
+                let (cooked, content_root) = resolve_cooked_and_content_root(&cfg.cooked_dir);
+                let name_refs: Vec<&str> = cfg.level_names.iter().map(String::as_str).collect();
+                let census = build_scoped_map_census(&cooked, &name_refs);
+                if let Some(persistent) = name_refs.first()
+                    && let Ok(mv) = MapView::open_for_mode(&census, &content_root, persistent, ParityMode::Off)
+                {
+                    restock_session = VendorPoolRollSession::open(&cfg.cooked_dir, &cfg.level_names);
+                    restock_map_view = Some(mv);
+                }
+            }
+
+            if self.rolled_gear.len() < self.machines.len() {
+                self.rolled_gear.resize_with(self.machines.len(), Vec::new);
+            }
+            if self.pool_summaries.len() < self.machines.len() {
+                self.pool_summaries
+                    .resize_with(self.machines.len(), PoolRollSummary::default);
+            }
+
             for (i, m) in self.machines.iter_mut().enumerate() {
                 m.restock_count = m.restock_count.saturating_add(1);
-                m.stock = roll_stock_for_kind(m.kind, level, m.restock_count.wrapping_add(i as u32), &self.weapon_pool);
+                let mut rolled_real = false;
+                if let (Some(cfg), Some(mv)) = (restock_cfg.as_ref(), restock_map_view.as_ref())
+                    && let Some(Some(spec)) = cfg.machine_specs.get(i)
+                    && let Some(lvl) = mv.levels.iter().find(|l| l.name == spec.level_name)
+                {
+                    let roll_seed = machine_roll_seed(cfg.base_seed, i, m.restock_count);
+                    let (stock, gear_sidecar, summary) = roll_machine_stock_from_pools(
+                        &spec.machine,
+                        &lvl.pools,
+                        restock_session.as_mut(),
+                        &cfg.cooked_dir,
+                        level,
+                        roll_seed,
+                        spec.featured_stage,
+                        spec.featured_awesome_level,
+                        &self.weapon_pool,
+                    );
+                    m.stock = stock;
+                    self.rolled_gear[i] = gear_sidecar;
+                    self.pool_summaries[i] = summary;
+                    rolled_real = true;
+                }
+                if !rolled_real {
+                    m.stock = roll_stock_for_kind(
+                        m.kind,
+                        level,
+                        m.restock_count.wrapping_add(i as u32),
+                        &self.weapon_pool,
+                    );
+                    self.rolled_gear[i] = vec![None; m.stock.len()];
+                    self.pool_summaries[i] = PoolRollSummary {
+                        rolled_from_pools: false,
+                        fallback_count: m.stock.len(),
+                        ..PoolRollSummary::default()
+                    };
+                }
             }
             return true;
         }
@@ -967,8 +1625,8 @@ impl VendorsState {
         let m_idx = self.open_machine?;
         let machine = self.machines.get(m_idx)?;
         let countdown_text = format_countdown_mm_ss(self.reset_state.seconds_until_reset);
-        let (rows, featured) = match self.tab {
-            VendorTab::Buy => {
+        let (rows, featured) = match self.page {
+            VendorPage::Buy => {
                 let mut featured_row = None;
                 let mut list = Vec::with_capacity(machine.stock.len());
                 for item in &machine.stock {
@@ -1001,7 +1659,7 @@ impl VendorsState {
                 }
                 (list, featured_row)
             }
-            VendorTab::Sell => {
+            VendorPage::Sell => {
                 let mut list: Vec<VendorRowView> = Vec::new();
                 if let Some(inv) = inventory {
                     for item in &inv.backpack {
@@ -1040,6 +1698,24 @@ impl VendorsState {
                         });
                     }
                 }
+                (list, None)
+            }
+            VendorPage::BuyBack => {
+                let list: Vec<VendorRowView> = self
+                    .buy_back
+                    .iter()
+                    .map(|entry| VendorRowView {
+                        title: entry.title.clone(),
+                        subtitle: entry.subtitle.clone(),
+                        rarity_name: entry.rarity_name.clone(),
+                        rarity_color: entry.rarity_color,
+                        price: entry.monetary_value,
+                        currency_symbol: "$".to_string(),
+                        featured: false,
+                        sold_out: false,
+                        affordable: i64::from(player_money) >= i64::from(entry.monetary_value.max(0)),
+                    })
+                    .collect();
                 (list, None)
             }
         };
@@ -1373,4 +2049,1229 @@ fn hash_u32(s: &str) -> u32 {
         h = h.wrapping_mul(16_777_619);
     }
     h
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Real BL2 ItemPool Stock Rolling & PoolDrop Conversion (Lane Q2-REAL-VENDOR-ITEMPOOLS-AND-BUYBACK)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Live-confirmed `VENDORS.md` §6 standard weapon-family ammo rows (guaranteed present on Ammo Dump).
+const STANDARD_AMMO_SPECS: [AmmoShopSpec; 6] = [
+    AmmoShopSpec {
+        family: WeaponFamily::Pistol,
+        name: "Pistol Ammo",
+        amount: 54,
+        base_cost: 0.9,
+        is_grenade: false,
+    },
+    AmmoShopSpec {
+        family: WeaponFamily::Smg,
+        name: "SMG Ammo",
+        amount: 72,
+        base_cost: 0.9,
+        is_grenade: false,
+    },
+    AmmoShopSpec {
+        family: WeaponFamily::AssaultRifle,
+        name: "Assault Rifle Ammo",
+        amount: 54,
+        base_cost: 0.9,
+        is_grenade: false,
+    },
+    AmmoShopSpec {
+        family: WeaponFamily::Shotgun,
+        name: "Shotgun Shells",
+        amount: 24,
+        base_cost: 0.9,
+        is_grenade: false,
+    },
+    AmmoShopSpec {
+        family: WeaponFamily::SniperRifle,
+        name: "Sniper Ammo",
+        amount: 18,
+        base_cost: 0.9,
+        is_grenade: false,
+    },
+    AmmoShopSpec {
+        family: WeaponFamily::Launcher,
+        name: "Rocket Ammo",
+        amount: 12,
+        base_cost: 10.0,
+        is_grenade: false,
+    },
+];
+
+/// Live-confirmed `VENDORS.md` §6 grenade ammo pack specification (`3` grenades, base cost `5.0`).
+const GRENADE_AMMO_SPEC: AmmoShopSpec = AmmoShopSpec {
+    family: WeaponFamily::Launcher,
+    name: "Grenade Ammo",
+    amount: 3,
+    base_cost: 5.0,
+    is_grenade: true,
+};
+
+/// Single-precision reciprocal `1.0f32 / 32767.0f32` matching `ow_mission::vendors::generate_inventory`.
+const VENDOR_RECIP_32767: f32 = 1.0f32 / 32767.0f32;
+
+/// Deterministic non-zero 32-bit seed derived from `(base_seed, machine_idx, restock_count)`.
+fn machine_roll_seed(base_seed: u32, machine_idx: usize, restock_count: u32) -> u32 {
+    let mut x = base_seed
+        .wrapping_add((machine_idx as u32).wrapping_mul(0x9E37_79B9))
+        .wrapping_add(restock_count.wrapping_mul(0x85EB_CA6B));
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846C_A68B);
+    x ^= x >> 16;
+    if x == 0 { 1 } else { x }
+}
+
+fn drop_roll_seed(machine_seed: u32, drop_idx: usize, featured: bool) -> u64 {
+    let tag = if featured { 0xA5A5_5A5Au64 } else { 0x1357_9BDFu64 };
+    (u64::from(machine_seed) << 32)
+        ^ tag
+        ^ (drop_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+/// Classifies a rolled `PoolDrop` by its balance path, UE3 class name, and pool chain (`VENDORS.md` §6;
+/// **UNVERIFIED** fallback heuristics when class metadata is absent).
+pub fn classify_pool_drop(balance_path: &str, balance_class: &str, chain: &[String]) -> PoolDropCategory {
+    let lower = balance_path.to_ascii_lowercase();
+    let short_cls = balance_class.rsplit('.').next().unwrap_or(balance_class);
+    let cls_lower = short_cls.to_ascii_lowercase();
+
+    // Skip unsupported Ammo SDU / CustomItem definitions (VENDORS.md §6: no MonetaryValue calculator).
+    if lower.contains("ammosdu") || lower.contains("customitem_ammo") || lower.contains("gd_customitems") {
+        return PoolDropCategory::Skip;
+    }
+
+    // Health Now! (`GD_BuffDrinks.A_Item.BuffDrink_HealingInstant` / `ItemGrade_HealthDrops`).
+    if lower.contains("healthdrops")
+        || lower.contains("buffdrink_healing")
+        || lower.contains("healinginstant")
+        || lower.contains("healthvial")
+        || lower.contains("health_instant")
+        || lower.contains("healthnow")
+    {
+        return PoolDropCategory::Health;
+    }
+
+    // Ammo packs (`GD_Ammodrops.Shop.ItemGrade_AmmoShop_*` / `AmmoShop_*`). Checked before grenade mods so
+    // `ItemGrade_AmmoShop_Grenade` maps to Grenade Ammo (+3), not a Grenade Mod!
+    if lower.contains("ammodrops")
+        || lower.contains("ammoshop")
+        || lower.contains("ammo_")
+        || lower.contains("_ammo")
+    {
+        if let Some(spec) = ammo_spec_from_text(&lower) {
+            return PoolDropCategory::Ammo(spec);
+        }
+    }
+
+    // Weapons.
+    if cls_lower == "weaponbalancedefinition"
+        || cls_lower == "missionweaponbalancedefinition"
+        || lower.contains("gd_weap_")
+        || lower.contains("weaponbalance")
+        || (lower.contains("weap_") && !lower.contains("weap_grenades"))
+    {
+        return PoolDropCategory::Weapon;
+    }
+
+    // Non-weapon gear: Class Mods, Relics/Artifacts, Shields, Grenade Mods.
+    if cls_lower == "classmodbalancedefinition"
+        || lower.contains("classmod")
+        || lower.contains("gd_classmods")
+        || lower.contains("com_")
+    {
+        return PoolDropCategory::Gear(GearSlotKind::ClassMod);
+    }
+    if cls_lower == "artifactbalancedefinition"
+        || lower.contains("artifact")
+        || lower.contains("relic")
+        || lower.contains("gd_artifacts")
+    {
+        return PoolDropCategory::Gear(GearSlotKind::Relic);
+    }
+    if lower.contains("shield") || lower.contains("gd_shields") || lower.contains("item_shields") {
+        return PoolDropCategory::Gear(GearSlotKind::Shield);
+    }
+    if lower.contains("grenademod")
+        || lower.contains("gd_grenademods")
+        || lower.contains("gm_")
+        || lower.contains("grenade")
+    {
+        return PoolDropCategory::Gear(GearSlotKind::GrenadeMod);
+    }
+
+    // Chain-based fallback for synthetic or minimally named pool fixtures.
+    for pool in chain {
+        let p = pool.to_ascii_lowercase();
+        if p.contains("health") {
+            return PoolDropCategory::Health;
+        }
+        if p.contains("ammo") {
+            if let Some(spec) = ammo_spec_from_text(&p) {
+                return PoolDropCategory::Ammo(spec);
+            }
+        }
+        if p.contains("weapon") || p.contains("gun") {
+            return PoolDropCategory::Weapon;
+        }
+        if p.contains("classmod") {
+            return PoolDropCategory::Gear(GearSlotKind::ClassMod);
+        }
+        if p.contains("artifact") || p.contains("relic") {
+            return PoolDropCategory::Gear(GearSlotKind::Relic);
+        }
+        if p.contains("shield") {
+            return PoolDropCategory::Gear(GearSlotKind::Shield);
+        }
+        if p.contains("grenade") {
+            return PoolDropCategory::Gear(GearSlotKind::GrenadeMod);
+        }
+    }
+
+    PoolDropCategory::Skip
+}
+
+fn ammo_spec_from_text(lower: &str) -> Option<AmmoShopSpec> {
+    if lower.contains("grenade") {
+        return Some(GRENADE_AMMO_SPEC);
+    }
+    if lower.contains("pistol") || lower.contains("repeater") {
+        return Some(STANDARD_AMMO_SPECS[0]);
+    }
+    if lower.contains("smg") || lower.contains("submachine") {
+        return Some(STANDARD_AMMO_SPECS[1]);
+    }
+    if lower.contains("combatrifle")
+        || lower.contains("assaultrifle")
+        || lower.contains("assault_rifle")
+        || lower.contains("rifle")
+        || lower.contains("_ar")
+    {
+        return Some(STANDARD_AMMO_SPECS[2]);
+    }
+    if lower.contains("shotgun") || lower.contains("shell") {
+        return Some(STANDARD_AMMO_SPECS[3]);
+    }
+    if lower.contains("sniper") {
+        return Some(STANDARD_AMMO_SPECS[4]);
+    }
+    if lower.contains("launcher") || lower.contains("rocket") {
+        return Some(STANDARD_AMMO_SPECS[5]);
+    }
+    None
+}
+
+/// Builds a [`VendorStockItem`] from a rolled [`LoadoutSlot`] weapon using live-confirmed [`bl2_sanctuary_buy_price`].
+pub fn stock_item_from_weapon_slot(slot: LoadoutSlot, fallback_level: i32, featured: bool) -> VendorStockItem {
+    let w_lvl = i32::try_from(slot.level).unwrap_or(fallback_level).clamp(1, 80);
+    let mv = slot.monetary_value.max(1);
+    let price = bl2_sanctuary_buy_price(mv, w_lvl);
+    let dmg = slot.stats.damage.round() as i32;
+    let clip = slot.stats.clip_size.unwrap_or(0);
+    let subtitle = if featured {
+        format!(
+            "LV {} {} {} | DMG {} MAG {} | ITEM OF THE DAY",
+            slot.level,
+            slot.manufacturer,
+            slot.weapon_type.label(),
+            dmg,
+            clip
+        )
+    } else {
+        format!(
+            "LV {} {} {} | DMG {} MAG {}",
+            slot.level,
+            slot.manufacturer,
+            slot.weapon_type.label(),
+            dmg,
+            clip
+        )
+    };
+    VendorStockItem {
+        title: slot.formatted_title(),
+        subtitle,
+        rarity_name: slot.rarity_name.clone(),
+        rarity_color: slot.rarity_color,
+        item_level: w_lvl,
+        monetary_value: mv,
+        price,
+        currency: VendorCurrency::Credits,
+        featured,
+        infinite_stock: false,
+        sold_out: false,
+        kind: VendorItemKind::Weapon { slot: Box::new(slot) },
+    }
+}
+
+/// Builds a [`VendorStockItem`] from a package-rolled [`GearItem`] (Shield, Grenade Mod, Class Mod, or Relic)
+/// using its real `monetary_value`, rarity, manufacturer, and live-confirmed [`bl2_sanctuary_buy_price`].
+pub fn stock_item_from_rolled_gear(gear: &GearItem, featured: bool) -> VendorStockItem {
+    let g_lvl = i32::try_from(gear.level).unwrap_or(1).clamp(1, 80);
+    let mv = gear.monetary_value.max(1);
+    let price = bl2_sanctuary_buy_price(mv, g_lvl);
+    let cat_upper = gear.slot.label().to_ascii_uppercase();
+    let subtitle = if featured {
+        format!("LV {g_lvl} {} {cat_upper} | ITEM OF THE DAY", gear.manufacturer)
+    } else {
+        format!("LV {g_lvl} {} {cat_upper}", gear.manufacturer)
+    };
+    let description = gear
+        .stats
+        .iter()
+        .take(3)
+        .map(|s| format!("{} {}", s.label, s.display))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    VendorStockItem {
+        title: gear.title.clone(),
+        subtitle,
+        rarity_name: gear.rarity_name.clone(),
+        rarity_color: gear.rarity_color,
+        item_level: g_lvl,
+        monetary_value: mv,
+        price,
+        currency: VendorCurrency::Credits,
+        featured,
+        infinite_stock: false,
+        sold_out: false,
+        kind: VendorItemKind::Gear {
+            category: gear.slot.label().to_string(),
+            description: if description.is_empty() {
+                gear.title.clone()
+            } else {
+                description
+            },
+        },
+    }
+}
+
+/// Builds a [`VendorStockItem`] for an ammo pack using `VENDORS.md` §6 live-confirmed pack amounts and base costs.
+pub fn stock_item_from_ammo_spec(spec: AmmoShopSpec, item_level: i32, featured: bool) -> VendorStockItem {
+    let lvl = item_level.clamp(1, 80);
+    let mv = bl2_non_weapon_monetary_value(lvl, spec.base_cost, 1.0);
+    let subtitle = if spec.is_grenade {
+        format!("REFILLS {} GRENADES", spec.amount)
+    } else {
+        format!("REFILLS {} {} ROUNDS", spec.amount, spec.family.label().to_ascii_uppercase())
+    };
+    VendorStockItem {
+        title: format!("{} (+{})", spec.name, spec.amount),
+        subtitle,
+        rarity_name: "Common".to_string(),
+        rarity_color: [0.20, 0.96, 0.35],
+        item_level: lvl,
+        monetary_value: mv,
+        price: bl2_sanctuary_buy_price(mv, lvl),
+        currency: VendorCurrency::Credits,
+        featured,
+        infinite_stock: true,
+        sold_out: false,
+        kind: VendorItemKind::Ammo {
+            family: spec.family,
+            amount: spec.amount,
+        },
+    }
+}
+
+/// Builds the `Health Now!` [`VendorStockItem`] (`VENDORS.md` §6: `base_cost 3`, `heal_fraction 0.25`, infinite stock).
+pub fn stock_item_from_health(item_level: i32, featured: bool) -> VendorStockItem {
+    let lvl = item_level.clamp(1, 80);
+    let mv = bl2_non_weapon_monetary_value(lvl, 3.0, 1.0);
+    VendorStockItem {
+        title: "Health Now!".to_string(),
+        subtitle: "INSTANTLY HEALS 25% OF MAX HEALTH".to_string(),
+        rarity_name: "Health".to_string(),
+        rarity_color: [0.98, 0.24, 0.28],
+        item_level: lvl,
+        monetary_value: mv,
+        price: bl2_sanctuary_buy_price(mv, lvl),
+        currency: VendorCurrency::Credits,
+        featured,
+        infinite_stock: true,
+        sold_out: false,
+        kind: VendorItemKind::Health { heal_fraction: 0.25 },
+    }
+}
+
+/// Converts one [`PoolDrop`] plus optional pre-rolled [`LoadoutSlot`] / [`GearItem`] into a
+/// `(VendorStockItem, Option<GearItem>)` pair, returning `None` for skipped/unusable drops.
+pub fn stock_item_from_pool_drop(
+    drop: &PoolDrop,
+    balance_class: &str,
+    item_level: i32,
+    featured: bool,
+    rolled_weapon: Option<LoadoutSlot>,
+    rolled_gear: Option<GearItem>,
+) -> Option<(VendorStockItem, Option<GearItem>)> {
+    stock_item_from_balance_drop(
+        &drop.balance,
+        balance_class,
+        &drop.chain,
+        item_level,
+        featured,
+        rolled_weapon,
+        rolled_gear,
+    )
+}
+
+/// Converts a dropped balance path, UE3 class name, and pool chain plus optional pre-rolled
+/// [`LoadoutSlot`] / [`GearItem`] into a `(VendorStockItem, Option<GearItem>)` pair.
+pub fn stock_item_from_balance_drop(
+    balance_path: &str,
+    balance_class: &str,
+    chain: &[String],
+    item_level: i32,
+    featured: bool,
+    rolled_weapon: Option<LoadoutSlot>,
+    rolled_gear: Option<GearItem>,
+) -> Option<(VendorStockItem, Option<GearItem>)> {
+    let lvl = item_level.clamp(1, 80);
+    match classify_pool_drop(balance_path, balance_class, chain) {
+        PoolDropCategory::Weapon => {
+            let slot = rolled_weapon?;
+            Some((stock_item_from_weapon_slot(slot, lvl, featured), None))
+        }
+        PoolDropCategory::Gear(slot_kind) => {
+            if let Some(gear) = rolled_gear {
+                let stock = stock_item_from_rolled_gear(&gear, featured);
+                Some((stock, Some(gear)))
+            } else {
+                // Fallback synthetic gear stand-in when the dropped balance cannot be rolled from packages.
+                let (base_cost, part_total) = match slot_kind {
+                    GearSlotKind::Shield => (28.0, if featured { 2.6 } else { 1.6 }),
+                    GearSlotKind::GrenadeMod => (25.0, if featured { 1.536 } else { 0.9216 }),
+                    GearSlotKind::ClassMod => (40.0, if featured { 1.6 } else { 0.96 }),
+                    GearSlotKind::Relic => (30.0, if featured { 1.6 } else { 0.96 }),
+                };
+                let rarity = if featured { "Rare" } else { "Uncommon" };
+                let mv = bl2_non_weapon_monetary_value(lvl, base_cost, part_total);
+                let leaf = balance_path.rsplit('.').next().unwrap_or(balance_path).replace('_', " ");
+                let title = if leaf.trim().is_empty() {
+                    slot_kind.label().to_string()
+                } else {
+                    leaf
+                };
+                let gear = gear_item_from_vendor(
+                    0,
+                    slot_kind,
+                    &title,
+                    rarity,
+                    u32::try_from(lvl).unwrap_or(1),
+                    mv,
+                    balance_path,
+                );
+                let stock = stock_item_from_rolled_gear(&gear, featured);
+                Some((stock, Some(gear)))
+            }
+        }
+        PoolDropCategory::Ammo(spec) => Some((stock_item_from_ammo_spec(spec, lvl, featured), None)),
+        PoolDropCategory::Health => Some((stock_item_from_health(lvl, featured), None)),
+        PoolDropCategory::Skip => None,
+    }
+}
+
+/// Minimal offline [`AttrWorld`] backed by an optional shared [`DefStore`] for `ow_mission::vendors::generate_inventory`
+/// in `ParityMode::Off` (**UNVERIFIED** host harness).
+struct VendorPoolAttrWorld {
+    space: ObjectSpace,
+    defs: Option<DefStore>,
+    slots: GlobalSlots,
+    globals_cached: Option<ObjRef>,
+}
+
+impl VendorPoolAttrWorld {
+    fn new(defs: Option<DefStore>) -> Self {
+        Self {
+            space: ObjectSpace::new(),
+            defs,
+            slots: GlobalSlots::default(),
+            globals_cached: None,
+        }
+    }
+}
+
+impl AttrWorld for VendorPoolAttrWorld {
+    fn parts(&mut self) -> WorldParts<'_> {
+        WorldParts::new(&mut self.space, self.defs.as_mut())
+    }
+
+    fn globals(&mut self) -> Result<ObjRef, AttrError> {
+        if let Some(g) = self.globals_cached {
+            return Ok(g);
+        }
+        if let Some(defs) = self.defs.as_mut()
+            && let Ok(path) = ObjectPath::parse("GD_Globals.General.Globals")
+            && let Ok(Some(obj)) = defs.find(&mut self.space, &path)
+        {
+            self.globals_cached = Some(obj);
+            return Ok(obj);
+        }
+        Err(NotYet::layer_absent("vendor pool globals", "ow-host::vendors", "VENDORS.md").into())
+    }
+
+    fn globals_object(&mut self) -> Result<Option<ObjRef>, AttrError> {
+        Ok(self.globals().ok())
+    }
+
+    fn game_info(&mut self) -> Result<Option<ObjRef>, AttrError> {
+        Ok(None)
+    }
+
+    fn global_slots(&mut self) -> &mut GlobalSlots {
+        &mut self.slots
+    }
+
+    fn attribute_changed(&mut self, _: ObjRef, _: PropId, _: NumForms) -> Result<(), AttrError> {
+        Ok(())
+    }
+
+    fn rng(&mut self, _: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
+        Err(NotYet::layer_absent("vendor pool rng", "ow-host::vendors", "VENDORS.md").into())
+    }
+}
+
+/// Shared rolling session opened once per [`VendorsState::from_map_view_with_pools`] or restock pass so `Startup.upk`,
+/// level packages, `RollData`, `Registry`, `DefStore`, and `WeaponEvaluator` are not reloaded per drop.
+struct VendorPoolRollSession {
+    data: RollData,
+    reg: Registry,
+    sys: AttributeSystem,
+    attr_world: VendorPoolAttrWorld,
+    evaluator: Option<WeaponEvaluator>,
+}
+
+impl VendorPoolRollSession {
+    fn open(cooked_or_install: &Path, level_names: &[String]) -> Option<Self> {
+        let (cooked, content_root) = resolve_cooked_and_content_root(cooked_or_install);
+        if !cooked.exists() {
+            return None;
+        }
+
+        let mut pkg_files: Vec<PathBuf> = Vec::new();
+        let mut push_unique = |p: PathBuf| {
+            if !pkg_files.iter().any(|existing| existing == &p) && p.is_file() {
+                pkg_files.push(p);
+            }
+        };
+
+        // Include level packages first (holding map-local shop ammo/health balances), then Startup.upk and any
+        // installed DLC *_Startup_SF.upk packages (holding weapons, shields, grenade mods, and class mods).
+        for name in level_names {
+            let file_name = format!("{name}.upk");
+            if let Ok(Some(p)) = ow_core::install::resolve_child(&cooked, &file_name) {
+                push_unique(p);
+            }
+        }
+        if let Ok(Some(startup)) = ow_core::install::resolve_child(&cooked, "Startup.upk") {
+            push_unique(startup);
+        }
+        collect_dlc_startup_packages(&content_root, &mut push_unique);
+
+        if pkg_files.is_empty() {
+            return None;
+        }
+
+        let census_input = build_census_input_from_files(&content_root, &pkg_files);
+        if census_input.paths.is_empty() {
+            return None;
+        }
+        let data = RollData::new(&census_input).ok()?;
+        let root_text = python_path_text(&census_input.root.to_string_lossy());
+        let reg = build_from_census(census_input, &root_text);
+        let sys = AttributeSystem::standard().ok()?;
+        let defs = DefStore::open(cooked.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).ok();
+        let evaluator = WeaponEvaluator::open(&cooked).ok();
+
+        Some(Self {
+            data,
+            reg,
+            sys,
+            attr_world: VendorPoolAttrWorld::new(defs),
+            evaluator,
+        })
+    }
+
+    fn roll_weapon_drop(
+        &mut self,
+        balance_path: &str,
+        item_level: i32,
+        seed: u64,
+        cooked_dir: &Path,
+    ) -> Option<LoadoutSlot> {
+        let lvl = item_level.clamp(1, 80);
+        if let Ok(obj_path) = ObjectPath::parse(balance_path)
+            && let Some(snap) = vendor_balance_snapshot(lvl, 0)
+        {
+            let seed_u32 = ((seed ^ (seed >> 32)) as u32).max(1);
+            let mut rng = CrtRand::new(seed_u32);
+            let mut rw = RollWorld::new(&mut self.attr_world, &mut rng, false);
+            let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &self.sys, &self.data, ParityMode::Reference);
+            if let Ok(RollResult::Item(item)) = roll(&self.reg, &obj_path, &mut cx)
+                && item.kind == "weapon"
+                && let Some(slot) = build_vendor_weapon_slot(*item, &self.data, &mut self.evaluator)
+            {
+                return Some(slot);
+            }
+        }
+        // Fallback to one-shot `loadout::roll_weapon_balance` when the balance wasn't in the startup+map registry.
+        let lvl_u32 = u32::try_from(lvl).unwrap_or(DEFAULT_VENDOR_LEVEL as u32);
+        roll_weapon_balance(cooked_dir, WeaponRegistryScope::BaseStartupOnly, balance_path, lvl_u32, seed).ok()
+    }
+}
+
+fn resolve_cooked_and_content_root(path: &Path) -> (PathBuf, PathBuf) {
+    if let Ok(Some(cooked)) = ow_core::install::cooked_folder(path) {
+        let content = ow_core::install::content_root(path).unwrap_or_else(|_| path.to_path_buf());
+        return (cooked, content);
+    }
+    if ow_core::install::ends_with(path, "WillowGame/CookedPCConsole")
+        && let Some(content) = path.parent().and_then(Path::parent)
+    {
+        return (path.to_path_buf(), content.to_path_buf());
+    }
+    let content = ow_core::install::content_root(path).unwrap_or_else(|_| path.to_path_buf());
+    (path.to_path_buf(), content)
+}
+
+fn collect_dlc_startup_packages(content_root: &Path, push: &mut impl FnMut(PathBuf)) {
+    let Ok(Some(dlc_dir)) = ow_core::install::resolve_child(content_root, "DLC") else {
+        return;
+    };
+    fn walk(dir: &Path, depth: u32, push: &mut impl FnMut(PathBuf)) {
+        if depth > 5 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut children: Vec<(String, PathBuf, bool)> = entries
+            .flatten()
+            .map(|e| {
+                let p = e.path();
+                let key = e.file_name().to_string_lossy().to_ascii_lowercase();
+                let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+                (key, p, is_dir)
+            })
+            .collect();
+        children.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (name, p, is_dir) in children {
+            if is_dir {
+                walk(&p, depth + 1, push);
+            } else if name.ends_with("_startup_sf.upk") {
+                push(p);
+            }
+        }
+    }
+    walk(&dlc_dir, 0, push);
+}
+
+fn build_census_input_from_files(root: &Path, files: &[PathBuf]) -> CensusInput {
+    let mut input = CensusInput::new(root.to_path_buf());
+    let mut by_path: DetMap<String, Vec<Holder>> = DetMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for file in files {
+        let Ok(pkg) = Package::load(file) else {
+            continue;
+        };
+        input.files.push(file.clone());
+        for idx in 1..=pkg.exports.len() {
+            let Ok(exp) = i32::try_from(idx) else {
+                break;
+            };
+            let Ok(obj) = pkg.object(exp) else {
+                continue;
+            };
+            let class = if obj.class == 0 {
+                "Core.Class".to_string()
+            } else {
+                match pkg.path_of(obj.class) {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                }
+            };
+            let Ok(path) = pkg.path_of(exp) else {
+                continue;
+            };
+            let holders = by_path.entry(path.clone()).or_insert_with(|| {
+                order.push(path);
+                Vec::new()
+            });
+            holders.push(Holder::new(file.clone(), class, exp));
+        }
+    }
+    for path in order {
+        if let Some(holders) = by_path.remove(&path) {
+            input.paths.push(PathHolders::new(path, holders));
+        }
+    }
+    input
+}
+
+fn vendor_balance_snapshot(level: i32, awesome_level: i32) -> Option<BalanceSnapshot> {
+    let lvl = level.clamp(1, 80);
+    BalanceSnapshot::new(
+        Playthrough::NORMAL,
+        OpLevel::NONE,
+        PlayerCount::SINGLE,
+        ExpLevel::new(lvl),
+        GameStage(lvl),
+        AwesomeLevel::new(awesome_level.max(0)),
+        LevelCapUpgrades::ALL,
+    )
+    .ok()
+}
+
+fn eval_const_init_i32(pv: &Pv) -> Option<i32> {
+    if matches!(pv, Pv::Null) {
+        return None;
+    }
+    if let Some(n) = pv.number()
+        && n.is_finite()
+    {
+        return Some(trunc_i32_f64(n));
+    }
+    // Check constant AttributeInitializationData (`BaseValueConstant * BaseValueScaleConstant`) only when no
+    // external attribute or init definition is required.
+    let has_attr = pv
+        .at("BaseValueAttribute")
+        .as_str()
+        .is_some_and(|s| !s.is_empty() && s != "None");
+    let has_init = pv
+        .at("InitializationDefinition")
+        .as_str()
+        .is_some_and(|s| !s.is_empty() && s != "None");
+    if has_attr || has_init {
+        return None;
+    }
+    let base = pv.at("BaseValueConstant").number()?;
+    let scale = pv.at("BaseValueScaleConstant").number().unwrap_or(1.0);
+    let val = base * scale;
+    val.is_finite().then(|| trunc_i32_f64(val))
+}
+
+/// Reads optional `FeaturedItemGameStage` and `FeaturedItemAwesomeLevel` from the machine's factory or definition
+/// object in `level.lookup`, falling back to `DEFAULT_FEATURED_AWESOME_LEVEL` when untagged or unevaluable
+/// (**UNVERIFIED** fallback).
+fn read_featured_overrides(level: &LevelView, machine: &Machine) -> (Option<i32>, Option<i32>) {
+    let factory = level.lookup.get(&machine.factory);
+    let def = machine.definition.as_deref().and_then(|d| level.lookup.get(d));
+
+    let read_field = |name: &str| -> Option<i32> {
+        factory
+            .as_ref()
+            .and_then(|f| eval_const_init_i32(f.at(name)))
+            .or_else(|| def.as_ref().and_then(|d| eval_const_init_i32(d.at(name))))
+    };
+
+    let stage = read_field("FeaturedItemGameStage").filter(|s| *s > 0);
+    let awesome = read_field("FeaturedItemAwesomeLevel").or(Some(DEFAULT_FEATURED_AWESOME_LEVEL));
+    (stage, awesome)
+}
+
+fn roll_attachments_fallback(
+    attachments: &[ow_mission::vendors::Attachment],
+    pools: &PoolData,
+    reg: &Registry,
+    cx: &mut RollCx,
+) -> Vec<PoolDrop> {
+    let mut out = Vec::new();
+    for att in attachments {
+        let Ok(rng) = cx.eval.world.rng(CrtStream::LootPool) else {
+            break;
+        };
+        let r = rng.rand15();
+        let roll_val = f32::from(r) * VENDOR_RECIP_32767;
+        // Evaluate constant probability cleanly; fall back to 1.0 when PoolProbability references runtime-only attrs
+        // so attachments still roll deterministically (**UNVERIFIED** offline fallback).
+        let prob = eval_const_init_f32(&att.probability).unwrap_or(1.0);
+        if prob > 0.0
+            && roll_val <= prob
+            && let Ok(drops) = roll_attachment(pools, reg, att, cx)
+        {
+            out.extend(drops);
+        }
+    }
+    out
+}
+
+fn eval_const_init_f32(pv: &Pv) -> Option<f32> {
+    if matches!(pv, Pv::Null) {
+        return Some(0.0);
+    }
+    if let Some(n) = pv.number()
+        && n.is_finite()
+    {
+        return Some(n as f32);
+    }
+    let has_attr = pv
+        .at("BaseValueAttribute")
+        .as_str()
+        .is_some_and(|s| !s.is_empty() && s != "None");
+    let has_init = pv
+        .at("InitializationDefinition")
+        .as_str()
+        .is_some_and(|s| !s.is_empty() && s != "None");
+    if has_attr || has_init {
+        return None;
+    }
+    let base = pv.at("BaseValueConstant").number()?;
+    let scale = pv.at("BaseValueScaleConstant").number().unwrap_or(1.0);
+    let val = (base * scale) as f32;
+    val.is_finite().then_some(val)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn roll_machine_stock_from_pools(
+    machine: &Machine,
+    pools: &PoolData,
+    mut session: Option<&mut VendorPoolRollSession>,
+    cooked_dir: &Path,
+    item_level: i32,
+    roll_seed: u32,
+    featured_stage: Option<i32>,
+    featured_awesome_level: Option<i32>,
+    fallback_weapon_pool: &[LoadoutSlot],
+) -> (Vec<VendorStockItem>, Vec<Option<GearItem>>, PoolRollSummary) {
+    let lvl = item_level.clamp(1, 80);
+
+    // Black Market uses the Eridium upgrade manager, not ItemPools: preserve SDU stock intact.
+    if machine.kind == ShopKind::BlackMarket {
+        let stock = roll_stock_for_kind(ShopKind::BlackMarket, lvl, roll_seed, fallback_weapon_pool);
+        let sidecar = vec![None; stock.len()];
+        let summary = PoolRollSummary {
+            rolled_from_pools: false,
+            fallback_count: stock.len(),
+            ..PoolRollSummary::default()
+        };
+        return (stock, sidecar, summary);
+    }
+
+    // Attempt real `ow_mission::vendors::generate_inventory` (ParityMode::Off) when a rolling session is available.
+    let generated: Option<GeneratedInventory> = if let Some(sess) = session.as_deref_mut()
+        && let Some(snap) = vendor_balance_snapshot(lvl, 0)
+    {
+        let mut rng = CrtRand::new(roll_seed);
+        let mut rw = RollWorld::new(&mut sess.attr_world, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sess.sys, &sess.data, ParityMode::Off);
+        let options = GenerateInventoryOptions {
+            has_inventory_config: !machine.inventory.is_empty(),
+            featured_stage,
+            featured_awesome_level,
+            is_completed_mission_item: None,
+        };
+        let mut inv_opt = match generate_inventory(machine, pools, &sess.reg, &mut cx, &options) {
+            Ok(rolled_inv) => Some(rolled_inv),
+            Err(_) => {
+                // Per-attachment fallback via `roll_attachment` (which supplies `ClassDropContext` for class-mod pools).
+                let mut fb = GeneratedInventory::default();
+                let shelf_drops = roll_attachments_fallback(&machine.inventory, pools, &sess.reg, &mut cx);
+                for d in shelf_drops {
+                    if fb.shelf.len() < ow_mission::vendors::SHELF_SLOTS {
+                        fb.shelf.push(d);
+                    } else {
+                        fb.shelf_overflow += 1;
+                    }
+                }
+                if !machine.featured.is_empty() {
+                    let mut override_snap = *cx.balance;
+                    if let Some(st) = featured_stage {
+                        override_snap.stage = GameStage(st);
+                    }
+                    if let Some(aw) = featured_awesome_level {
+                        override_snap.awesome = AwesomeLevel::new(aw);
+                    }
+                    let feat_drops = cx
+                        .with_balance(&override_snap, |temp_cx| {
+                            Ok::<_, ()>(roll_attachments_fallback(&machine.featured, pools, &sess.reg, temp_cx))
+                        })
+                        .unwrap_or_default();
+                    let mut iter = feat_drops.into_iter();
+                    fb.featured = iter.next();
+                    fb.featured_overflow = iter.count();
+                }
+                (!fb.shelf.is_empty() || fb.featured.is_some()).then_some(fb)
+            }
+        };
+
+        // `generate_inventory` calls `roll_pool` with `class_drops: None`, so runtime-filled global class-mod pools
+        // (`GD_Itempools.ClassModPools.*`, nested inside Dr. Zed's shop pools) may weigh 0 offline. When Dr. Zed
+        // produced no class-mod drop and `pools.class_drops_initialized()` is true, re-roll the shelf attachments
+        // through `roll_attachment` (which attaches `default_class_drop_context`) so real class mods can roll
+        // (**UNVERIFIED** offline bridge).
+        if let Some(ref mut rolled_inv) = inv_opt
+            && machine.kind == ShopKind::Health
+            && pools.class_drops_initialized()
+        {
+            let has_class_mod = rolled_inv.shelf.iter().chain(rolled_inv.featured.iter()).any(|d| {
+                matches!(
+                    classify_pool_drop(&d.balance, pools.class_of(&d.balance), &d.chain),
+                    PoolDropCategory::Gear(GearSlotKind::ClassMod)
+                )
+            });
+            if !has_class_mod {
+                let mut alt_rng = CrtRand::new(roll_seed.wrapping_add(0x434D));
+                let mut alt_rw = RollWorld::new(&mut sess.attr_world, &mut alt_rng, false);
+                let mut alt_cx =
+                    RollCx::new(&snap, EvalCx::new(&mut alt_rw), &sess.sys, &sess.data, ParityMode::Off);
+                let alt_shelf = roll_attachments_fallback(&machine.inventory, pools, &sess.reg, &mut alt_cx);
+                let alt_has_cm = alt_shelf.iter().any(|d| {
+                    matches!(
+                        classify_pool_drop(&d.balance, pools.class_of(&d.balance), &d.chain),
+                        PoolDropCategory::Gear(GearSlotKind::ClassMod)
+                    )
+                });
+                if alt_has_cm {
+                    rolled_inv.shelf = alt_shelf.into_iter().take(ow_mission::vendors::SHELF_SLOTS).collect();
+                }
+            }
+        }
+        inv_opt
+    } else {
+        None
+    };
+
+    let Some(rolled_inv) = generated else {
+        let stock = roll_stock_for_kind(machine.kind, lvl, roll_seed, fallback_weapon_pool);
+        let sidecar = vec![None; stock.len()];
+        let summary = PoolRollSummary {
+            rolled_from_pools: false,
+            fallback_count: stock.len(),
+            ..PoolRollSummary::default()
+        };
+        return (stock, sidecar, summary);
+    };
+
+    let mut stock: Vec<VendorStockItem> = Vec::new();
+    let mut sidecar: Vec<Option<GearItem>> = Vec::new();
+    let mut summary = PoolRollSummary {
+        rolled_from_pools: true,
+        ..PoolRollSummary::default()
+    };
+    let mut seen_ammo: [bool; 7] = [false; 7];
+    let mut seen_health = false;
+    let mut fallback_weapon_cursor = (roll_seed as usize) % fallback_weapon_pool.len().max(1);
+
+    let all_drops: Vec<(bool, PoolDrop)> = rolled_inv
+        .featured
+        .into_iter()
+        .map(|d| (true, d))
+        .chain(rolled_inv.shelf.into_iter().map(|d| (false, d)))
+        .collect();
+
+    for (drop_idx, (is_featured, drop)) in all_drops.into_iter().enumerate() {
+        let mut bal_class = pools.class_of(&drop.balance).to_string();
+        if bal_class.is_empty()
+            && let Some(sess) = session.as_deref()
+        {
+            bal_class = sess.data.class_of(&drop.balance);
+        }
+        let category = classify_pool_drop(&drop.balance, &bal_class, &drop.chain);
+        let d_seed = drop_roll_seed(roll_seed, drop_idx, is_featured);
+        let drop_lvl = if is_featured {
+            featured_stage.unwrap_or(lvl).clamp(1, 80)
+        } else {
+            lvl
+        };
+
+        match category {
+            PoolDropCategory::Skip => continue,
+            PoolDropCategory::Ammo(spec) => {
+                let slot_bit = if spec.is_grenade { 6 } else { family_index(spec.family) };
+                if seen_ammo[slot_bit] {
+                    continue;
+                }
+                seen_ammo[slot_bit] = true;
+                if let Some((item, gear)) = stock_item_from_pool_drop(&drop, &bal_class, drop_lvl, is_featured, None, None) {
+                    stock.push(item);
+                    sidecar.push(gear);
+                    summary.pool_drop_count += 1;
+                    summary.ammo_drops += 1;
+                    if is_featured {
+                        summary.featured_from_pool = true;
+                    }
+                }
+            }
+            PoolDropCategory::Health => {
+                if seen_health {
+                    continue;
+                }
+                seen_health = true;
+                if let Some((item, gear)) = stock_item_from_pool_drop(&drop, &bal_class, drop_lvl, is_featured, None, None) {
+                    stock.push(item);
+                    sidecar.push(gear);
+                    summary.pool_drop_count += 1;
+                    summary.health_drops += 1;
+                    if is_featured {
+                        summary.featured_from_pool = true;
+                    }
+                }
+            }
+            PoolDropCategory::Weapon => {
+                let mut rolled_slot = session
+                    .as_deref_mut()
+                    .and_then(|s| s.roll_weapon_drop(&drop.balance, drop_lvl, d_seed, cooked_dir));
+                let mut used_fallback = false;
+                if rolled_slot.is_none() && !fallback_weapon_pool.is_empty() {
+                    rolled_slot = Some(fallback_weapon_pool[fallback_weapon_cursor % fallback_weapon_pool.len()].clone());
+                    fallback_weapon_cursor = fallback_weapon_cursor.wrapping_add(1);
+                    used_fallback = true;
+                }
+                if let Some((item, gear)) =
+                    stock_item_from_pool_drop(&drop, &bal_class, drop_lvl, is_featured, rolled_slot, None)
+                {
+                    stock.push(item);
+                    sidecar.push(gear);
+                    summary.pool_drop_count += 1;
+                    summary.weapon_drops += 1;
+                    if used_fallback {
+                        summary.fallback_count += 1;
+                    }
+                    if is_featured {
+                        summary.featured_from_pool = true;
+                    }
+                }
+            }
+            PoolDropCategory::Gear(_) => {
+                let lvl_u32 = u32::try_from(drop_lvl).unwrap_or(DEFAULT_VENDOR_LEVEL as u32);
+                let rolled_gear = match roll_gear_balance(
+                    cooked_dir,
+                    GearRegistryScope::BaseStartupOnly,
+                    &drop.balance,
+                    lvl_u32,
+                    d_seed,
+                ) {
+                    Ok(g) => Some(g),
+                    Err(err) if err.contains("no gear balance") || err.contains("not found") => {
+                        roll_gear_balance(cooked_dir, GearRegistryScope::BaseAndDlc, &drop.balance, lvl_u32, d_seed).ok()
+                    }
+                    Err(_) => None,
+                };
+                let used_fallback = rolled_gear.is_none();
+                if let Some((item, gear)) =
+                    stock_item_from_pool_drop(&drop, &bal_class, drop_lvl, is_featured, None, rolled_gear)
+                {
+                    stock.push(item);
+                    sidecar.push(gear);
+                    summary.pool_drop_count += 1;
+                    summary.gear_drops += 1;
+                    if used_fallback {
+                        summary.fallback_count += 1;
+                    }
+                    if is_featured {
+                        summary.featured_from_pool = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Guarantee Ammo Dump keeps all 6 standard ammo rows even if a pool attachment rolled empty.
+    if machine.kind == ShopKind::Items {
+        for (idx, spec) in STANDARD_AMMO_SPECS.iter().enumerate() {
+            if !seen_ammo[idx] {
+                stock.push(stock_item_from_ammo_spec(*spec, lvl, false));
+                sidecar.push(None);
+                summary.fallback_count += 1;
+            }
+        }
+    }
+
+    // Guarantee Dr. Zed keeps `Health Now!` even if its pool attachment rolled empty.
+    if machine.kind == ShopKind::Health && !seen_health {
+        let insert_pos = if stock.first().is_some_and(|r| r.featured) { 1 } else { 0 };
+        stock.insert(insert_pos, stock_item_from_health(lvl, false));
+        sidecar.insert(insert_pos, None);
+        summary.fallback_count += 1;
+    }
+
+    // If pools yielded zero real drops (e.g. missing packages), fall back cleanly to deterministic stock.
+    if summary.pool_drop_count == 0 {
+        let fb = roll_stock_for_kind(machine.kind, lvl, roll_seed, fallback_weapon_pool);
+        let fb_len = fb.len();
+        let fb_sidecar = vec![None; fb_len];
+        return (
+            fb,
+            fb_sidecar,
+            PoolRollSummary {
+                rolled_from_pools: false,
+                fallback_count: fb_len,
+                ..PoolRollSummary::default()
+            },
+        );
+    }
+
+    (stock, sidecar, summary)
+}
+
+fn short_obj_name(path: &str) -> &str {
+    path.rsplit(['.', ':']).next().unwrap_or(path)
+}
+
+fn build_vendor_weapon_slot(
+    rolled: Rolled,
+    data: &RollData,
+    evaluator: &mut Option<WeaponEvaluator>,
+) -> Option<LoadoutSlot> {
+    let mut spec = WeaponSpec::default();
+    spec.definition = rolled.definition.clone();
+    spec.balance = Some(rolled.balance.clone());
+    spec.manufacturer = rolled.manufacturer.clone();
+    spec.parts = rolled
+        .slots
+        .iter()
+        .map(|s| (s.slot.clone(), s.part.clone()))
+        .collect();
+    spec.prefix = rolled.prefix.clone();
+    spec.title = rolled.title.clone();
+    spec.level = i32::try_from(rolled.level).unwrap_or(1).clamp(1, 80);
+
+    let recipe = WeaponRecipe::from_rolled(&rolled);
+    let stats = evaluate_vendor_weapon_stats(evaluator, &spec, data, &recipe)?;
+    let family = WeaponFamily::classify(Some(data), Some(&rolled.balance), Some(&rolled.definition));
+    let mut typed_parts = Vec::new();
+    for (slot_name, part_path) in &spec.parts {
+        if let Some(idx) = WEAPON_SLOTS.iter().position(|s| *s == slot_name.as_str())
+            && let Some(slot) = WeaponSlot::from_index(idx)
+        {
+            typed_parts.push((slot, part_path.clone()));
+        }
+    }
+    let gestalt = extract_gestalt_parts_from_data(data, &rolled.definition, &typed_parts);
+
+    let maker = rolled
+        .manufacturer
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            if let Some(props) = data.get(p)
+                && let Some(name) = props.at("ManufacturerName").as_str()
+                && !name.trim().is_empty()
+            {
+                return name.trim().to_string();
+            }
+            let tail = short_obj_name(p);
+            for prefix in ["Manufacturer_", "Mfg_", "MFG_"] {
+                if let Some(rest) = tail.strip_prefix(prefix)
+                    && !rest.is_empty()
+                {
+                    return rest.to_string();
+                }
+            }
+            tail.to_string()
+        })
+        .unwrap_or_else(|| "Unknown".to_string());
+
+    let part_text = |p: Option<&str>| -> Option<String> {
+        let p = p.filter(|s| !s.is_empty())?;
+        data.get(p)
+            .and_then(|d| d.at("PartName").as_str().map(str::trim).map(str::to_string))
+            .filter(|s| !s.is_empty())
+    };
+    let name_pieces: Vec<String> = [part_text(rolled.prefix.as_deref()), part_text(rolled.title.as_deref())]
+        .into_iter()
+        .flatten()
+        .collect();
+    let display_name = if !name_pieces.is_empty() {
+        name_pieces.join(" ")
+    } else if !rolled.balance.is_empty() {
+        short_obj_name(&rolled.balance).replace('_', " ")
+    } else {
+        family.label().to_string()
+    };
+
+    let rarity_name = normalize_rarity_name(rolled.rarity.band.as_deref());
+    let item_level = u32::try_from(rolled.level.clamp(1, 80)).unwrap_or(1);
+    let mut slot = LoadoutSlot::new(display_name, maker, family, rarity_name, item_level, stats, gestalt);
+    let cls = data.class_of(&rolled.balance);
+    let short_cls = cls.rsplit('.').next().unwrap_or(&cls);
+    slot.mission_weapon = short_cls == MISSION_BALANCE_CLASS;
+
+    let stats_data = StatsData::new(data);
+    if let Ok(card) = weapon_card(&stats_data, &recipe, i64::from(item_level), &CardText::default()) {
+        apply_weapon_card_to_slot(&mut slot, &card);
+    }
+    slot.grade_index = rolled.grade.map_or(0, |g| i32::try_from(g).unwrap_or(i32::MAX));
+    slot.balance_path = Some(rolled.balance);
+    slot.weapon_type_path = Some(rolled.definition);
+    Some(slot)
+}
+
+fn evaluate_vendor_weapon_stats(
+    evaluator: &mut Option<WeaponEvaluator>,
+    spec: &WeaponSpec,
+    data: &RollData,
+    recipe: &WeaponRecipe,
+) -> Option<WeaponStats> {
+    if let Some(eval) = evaluator.as_mut()
+        && let Ok(mut ws) = eval.evaluate(spec)
+    {
+        if (ws.clip_size.is_none() || ws.reload_time.is_none())
+            && let Some(fb) = vendor_stats_from_attributes(data, recipe, i64::from(spec.level))
+        {
+            if ws.clip_size.is_none() {
+                ws.clip_size = fb.clip_size;
+                ws.initial_clip = fb.clip_size;
+            }
+            if ws.reload_time.is_none() {
+                ws.reload_time = fb.reload_time;
+            }
+        }
+        return Some(ws);
+    }
+    vendor_stats_from_attributes(data, recipe, i64::from(spec.level))
+}
+
+fn vendor_stats_from_attributes(data: &RollData, recipe: &WeaponRecipe, level: i64) -> Option<WeaponStats> {
+    let stats_data = StatsData::new(data);
+    let mut values = Values::new(&stats_data, recipe.maker(), level);
+    let attrs = weapon_attributes(&mut values, recipe).ok()?;
+    let damage = attrs.stat("WeaponDamage").filter(|v| v.is_finite() && *v >= 0.0)?;
+    let fire_interval = attrs
+        .stat("WeaponFireInterval")
+        .filter(|v| v.is_finite() && *v > 0.0)?;
+    let projectiles = attrs.stat("WeaponProjectilesPerShot").filter(|v| v.is_finite() && *v > 0.0);
+    let spread_degrees = attrs
+        .stat("WeaponSpread")
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let clip_size = attrs
+        .stat("WeaponClipSize")
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .map(trunc_i32_f64)
+        .filter(|c| *c > 0);
+    let reload_time = attrs.stat("WeaponReloadSpeed").filter(|v| v.is_finite() && *v > 0.0);
+    let shot_cost = attrs
+        .stat("WeaponShotCost")
+        .filter(|v| v.is_finite())
+        .map(trunc_i32_f64)
+        .unwrap_or(1);
+    let automatic_burst_count = attrs
+        .stat("WeaponAutomaticBurstCount")
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(trunc_i32_f64)
+        .unwrap_or(0);
+    let burst_interval = attrs
+        .stat("WeaponBurstInterval")
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+    let range = data
+        .get(&recipe.weapon_type)
+        .and_then(|p| p.at("WeaponRange").number())
+        .filter(|r| r.is_finite() && *r > 0.0);
+
+    let mut ws = WeaponStats::new(damage, fire_interval, projectiles, range);
+    ws.automatic_burst_count = automatic_burst_count;
+    ws.burst_interval = burst_interval;
+    ws.spread_degrees = spread_degrees;
+    ws.clip_size = clip_size;
+    ws.shot_cost = shot_cost;
+    ws.reload_time = reload_time;
+    ws.reload_complete_percent = DEFAULT_RELOAD_COMPLETE_PERCENT;
+    ws.initial_clip = clip_size;
+    ws.initial_total_ammo = None;
+    Some(ws)
 }

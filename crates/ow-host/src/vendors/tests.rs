@@ -587,3 +587,690 @@ fn sanctuary_real_install_vendors_discover_stock_price_and_transact() {
         "  Verified Marcus Munitions transaction: bought for ${item_price}, sold starter for +${expected_sell}, final wallet ${money}"
     );
 }
+
+fn synthetic_rolled_gear(slot: GearSlotKind, title: &str, manufacturer: &str, rarity: &str, mv: i32) -> GearItem {
+    let stats = vec![
+        crate::inventory::GearStatRow::new("capacity", "Capacity", 420.0, "420", 0, Some(true)),
+        crate::inventory::GearStatRow::new("recharge_rate", "Recharge Rate", 65.0, "65", 0, Some(true)),
+    ];
+    let visual = crate::gear_visuals::GearVisualSpec {
+        gestalt_def_path: Some("Toy.Gestalt.Def".to_string()),
+        gestalt_mesh_path: Some("Toy.Gestalt.Mesh".to_string()),
+        gestalt_fragments: vec!["Toy_Part_A".to_string(), "Toy_Part_B".to_string()],
+        skeletal_mesh_path: None,
+        material_path: Some("Toy.Materials.Mat_Test".to_string()),
+    };
+    GearItem::new(0, slot, title, manufacturer, rarity, 8, mv, stats, None)
+        .with_visual(visual)
+        .with_fun_stats_markup(Some("<font color=\"#FFFFFF\">Synthetic test stat</font>".to_string()))
+        .with_balance_path(Some("Toy.Balances.Gear_01".to_string()))
+}
+
+#[test]
+fn buy_back_records_sold_items_newest_first_at_exact_monetary_value_and_restores_them() {
+    let pool = vec![synthetic_weapon("Shop Repeater", "Uncommon", WeaponFamily::Pistol, 35)];
+    let machines = vec![synthetic_machine("V_Weapons", ShopKind::Weapons, [200.0, 0.0, 0.0], &pool)];
+    let mut vendors = VendorsState::from_machines(machines, 20.0, 8, pool);
+    assert_eq!(vendors.open_index(0), Some(WorldAudioCue::VendorOpen));
+    assert_eq!(vendors.page(), VendorPage::Buy);
+    assert!(!vendors.is_buy_back_tab());
+
+    // Verify 3-tab cycling (`Buy -> Sell -> BuyBack -> Buy`) and legacy 2-tab `toggle_tab()`.
+    vendors.cycle_tab(1);
+    assert_eq!(vendors.page(), VendorPage::Sell);
+    vendors.cycle_tab(1);
+    assert_eq!(vendors.page(), VendorPage::BuyBack);
+    assert!(vendors.is_buy_back_tab());
+    vendors.cycle_tab(1);
+    assert_eq!(vendors.page(), VendorPage::Buy);
+    vendors.toggle_tab();
+    assert_eq!(vendors.tab(), VendorTab::Sell);
+    vendors.toggle_tab();
+    assert_eq!(vendors.tab(), VendorTab::Buy);
+
+    let sold_gear = synthetic_rolled_gear(
+        GearSlotKind::Shield,
+        "Toy Synthetic Barrier",
+        "ToyCorp",
+        "Rare",
+        115,
+    );
+    let sold_weapon = synthetic_weapon("Toy Spare Carbine", "Epic", WeaponFamily::AssaultRifle, 88);
+
+    let mut inv = InventoryState::new();
+    inv.capacity = 2;
+    let _ = inv.add_gear_to_backpack(sold_gear.clone());
+    let mut loadout = PlayLoadout::new(vec![
+        synthetic_weapon("Starter Sidearm", "Common", WeaponFamily::Pistol, 20),
+        sold_weapon.clone(),
+    ]);
+    let mut money = 10u32;
+    let mut eridium = 0u32;
+    let mut health = 200.0f32;
+    let mut ammo = [100; 6];
+    let caps = [200; 6];
+
+    // Switch to SELL tab: row 0 is backpack gear (mv=115), row 2 is equipped Toy Spare Carbine (mv=88).
+    vendors.set_tab(VendorTab::Sell);
+    let sell_gear_out = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: Some(&mut loadout),
+            inventory: Some(&mut inv),
+        })
+        .expect("sell gear");
+    assert!(sell_gear_out.succeeded);
+    assert_eq!(money, 10 + 115);
+    assert_eq!(inv.used(), 0);
+    assert_eq!(vendors.buy_back_entries().len(), 1);
+    assert_eq!(vendors.buy_back_entries()[0].title, "Toy Synthetic Barrier");
+    assert_eq!(vendors.buy_back_entries()[0].monetary_value, 115);
+
+    // Sell equipped Toy Spare Carbine (now at row 1 since backpack is empty).
+    vendors.move_selection(1, loadout.len());
+    let sell_weap_out = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: Some(&mut loadout),
+            inventory: Some(&mut inv),
+        })
+        .expect("sell weapon");
+    assert!(sell_weap_out.succeeded && sell_weap_out.loadout_changed);
+    assert_eq!(money, 10 + 115 + 88);
+    assert_eq!(loadout.len(), 1);
+
+    // Newest-first ordering: index 0 is the weapon (88), index 1 is the gear (115).
+    assert_eq!(vendors.buy_back_entries().len(), 2);
+    assert_eq!(vendors.buy_back_entries()[0].title, "Jakobs Toy Spare Carbine");
+    assert_eq!(vendors.buy_back_entries()[0].monetary_value, 88);
+    assert_eq!(vendors.buy_back_entries()[1].title, "Toy Synthetic Barrier");
+    assert_eq!(vendors.buy_back_entries()[1].monetary_value, 115);
+
+    // Switch to BUY BACK tab and verify overlay view quotes exact monetary_value (no shop markup!).
+    vendors.set_page(VendorPage::BuyBack);
+    let view = vendors
+        .overlay_view_with_inventory(money, eridium, Some(&loadout), Some(&inv))
+        .expect("buy back overlay view");
+    assert!(view.featured.is_none());
+    assert_eq!(view.rows.len(), 2);
+    assert_eq!(view.rows[0].title, "Jakobs Toy Spare Carbine");
+    assert_eq!(view.rows[0].price, 88);
+    assert_eq!(view.rows[0].currency_symbol, "$");
+    assert!(!view.rows[0].featured);
+    assert!(!view.rows[0].sold_out);
+    assert!(view.rows[0].affordable);
+    assert_eq!(view.rows[1].price, 115);
+
+    // Insufficient funds refuses cleanly without popping the buy-back entry!
+    let mut broke = 50u32;
+    let denied_funds = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut broke,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: Some(&mut loadout),
+            inventory: Some(&mut inv),
+        })
+        .expect("insufficient funds buy back");
+    assert!(!denied_funds.succeeded);
+    assert_eq!(denied_funds.toast, "INSUFFICIENT FUNDS");
+    assert_eq!(denied_funds.audio_cue, WorldAudioCue::VendorDenied);
+    assert_eq!(broke, 50);
+    assert_eq!(vendors.buy_back_entries().len(), 2);
+
+    // Full backpack refuses gear buy-back without deducting funds or popping entry!
+    vendors.move_selection(1, loadout.len());
+    assert_eq!(vendors.selected_index(), 1);
+    inv.capacity = 0;
+    let money_before = money;
+    let denied_full = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: Some(&mut loadout),
+            inventory: Some(&mut inv),
+        })
+        .expect("full backpack buy back");
+    assert!(!denied_full.succeeded);
+    assert_eq!(denied_full.toast, "BACKPACK FULL");
+    assert_eq!(denied_full.audio_cue, WorldAudioCue::VendorDenied);
+    assert_eq!(money, money_before);
+    assert_eq!(vendors.buy_back_entries().len(), 2);
+
+    // Restore backpack capacity and buy back the gear item (exact monetary_value = 115, exact stats & visual spec!).
+    inv.capacity = 2;
+    let bb_gear = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: Some(&mut loadout),
+            inventory: Some(&mut inv),
+        })
+        .expect("buy back gear");
+    assert!(bb_gear.succeeded);
+    assert!(!bb_gear.loadout_changed);
+    assert_eq!(bb_gear.audio_cue, WorldAudioCue::VendorBuy);
+    assert_eq!(money, money_before - 115);
+    assert_eq!(vendors.buy_back_entries().len(), 1);
+    assert_eq!(vendors.selected_index(), 0, "selected_index must clamp after tail removal");
+    assert_eq!(inv.backpack.len(), 1);
+    match &inv.backpack[0] {
+        BackpackItem::Gear(restored) => {
+            assert_eq!(restored.title, sold_gear.title);
+            assert_eq!(restored.manufacturer, sold_gear.manufacturer);
+            assert_eq!(restored.stats, sold_gear.stats);
+            assert_eq!(restored.visual, sold_gear.visual);
+            assert_eq!(restored.fun_stats_markup, sold_gear.fun_stats_markup);
+            assert_eq!(restored.balance_path, sold_gear.balance_path);
+            assert!(restored.id > 0);
+        }
+        other => panic!("expected restored GearItem, got {other:?}"),
+    }
+
+    // Buy back the weapon (exact monetary_value = 88 -> restores into open weapon slot!).
+    let bb_weap = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: Some(&mut loadout),
+            inventory: Some(&mut inv),
+        })
+        .expect("buy back weapon");
+    assert!(bb_weap.succeeded && bb_weap.loadout_changed);
+    assert_eq!(bb_weap.audio_cue, WorldAudioCue::VendorBuy);
+    assert_eq!(money, 10, "sell + buy-back must be net-zero currency");
+    assert!(vendors.buy_back_entries().is_empty());
+    assert_eq!(loadout.len(), 2);
+    assert_eq!(loadout.slots[1].formatted_title(), "Jakobs Toy Spare Carbine");
+}
+
+#[test]
+fn buy_back_ring_evicts_oldest_beyond_max_capacity() {
+    let pool = vec![synthetic_weapon("Shop Pistol", "Common", WeaponFamily::Pistol, 10)];
+    let machines = vec![synthetic_machine("V_Weapons", ShopKind::Weapons, [200.0, 0.0, 0.0], &pool)];
+    let mut vendors = VendorsState::from_machines(machines, 20.0, 8, pool);
+    vendors.open_index(0);
+    vendors.set_tab(VendorTab::Sell);
+
+    let total_sold = MAX_BUY_BACK_ENTRIES + 5;
+    let mut inv = InventoryState::new();
+    inv.capacity = total_sold;
+    for i in 0..total_sold {
+        let _ = inv.add_weapon_to_backpack(synthetic_weapon(
+            &format!("Item_{i:02}"),
+            "Common",
+            WeaponFamily::Pistol,
+            10 + i as i32,
+        ));
+    }
+    let mut loadout = PlayLoadout::new(vec![synthetic_weapon("Keep", "Common", WeaponFamily::Pistol, 5)]);
+    let mut money = 0u32;
+    let mut eridium = 0u32;
+    let mut health = 200.0f32;
+    let mut ammo = [100; 6];
+    let caps = [200; 6];
+
+    for _ in 0..total_sold {
+        let out = vendors
+            .confirm(&mut VendorTransactionContext {
+                player_money: &mut money,
+                player_eridium: &mut eridium,
+                player_health: &mut health,
+                player_max_health: 200.0,
+                ammo_reserves: &mut ammo,
+                ammo_caps: &caps,
+                loadout: Some(&mut loadout),
+                inventory: Some(&mut inv),
+            })
+            .expect("sell item");
+        assert!(out.succeeded);
+    }
+
+    assert_eq!(vendors.buy_back_entries().len(), MAX_BUY_BACK_ENTRIES);
+    assert_eq!(
+        vendors.buy_back_entries()[0].title,
+        format!("Jakobs Item_{:02}", total_sold - 1),
+        "newest sold item must be at index 0"
+    );
+    assert_eq!(
+        vendors.buy_back_entries()[MAX_BUY_BACK_ENTRIES - 1].title,
+        "Jakobs Item_05",
+        "oldest 5 entries (00..04) must be evicted"
+    );
+}
+
+#[test]
+fn rolled_gear_purchase_delivers_exact_gear_item_and_marks_sold_out() {
+    let gear = synthetic_rolled_gear(
+        GearSlotKind::GrenadeMod,
+        "Synthetic Cluster Grenade",
+        "ToyMunitions",
+        "Epic",
+        142,
+    );
+    let stock_row = stock_item_from_rolled_gear(&gear, true);
+    let expected_price = bl2_sanctuary_buy_price(142, 8);
+    assert_eq!(stock_row.price, expected_price);
+    assert!(stock_row.featured);
+
+    let mut machine = synthetic_machine("V_Items", ShopKind::Items, [200.0, 0.0, 0.0], &[]);
+    machine.stock = vec![stock_row];
+    let mut vendors = VendorsState::from_machines(vec![machine], 20.0, 8, Vec::new());
+    assert!(vendors.set_rolled_gear(0, 0, gear.clone()));
+    assert_eq!(vendors.rolled_gear_for(0, 0), Some(&gear));
+    vendors.open_index(0);
+
+    let mut inv = InventoryState::new();
+    let mut money = expected_price as u32 + 100;
+    let mut eridium = 0u32;
+    let mut health = 200.0f32;
+    let mut ammo = [100; 6];
+    let caps = [200; 6];
+
+    let bought = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: None,
+            inventory: Some(&mut inv),
+        })
+        .expect("buy rolled gear");
+    assert!(bought.succeeded);
+    assert_eq!(bought.audio_cue, WorldAudioCue::VendorBuy);
+    assert_eq!(money, 100);
+    assert!(vendors.machines()[0].stock[0].sold_out);
+    assert_eq!(inv.backpack.len(), 1);
+    match &inv.backpack[0] {
+        BackpackItem::Gear(delivered) => {
+            assert_eq!(delivered.slot, GearSlotKind::GrenadeMod);
+            assert_eq!(delivered.title, "Synthetic Cluster Grenade");
+            assert_eq!(delivered.manufacturer, "ToyMunitions");
+            assert_eq!(delivered.rarity_name, "Epic");
+            assert_eq!(delivered.stats, gear.stats);
+            assert_eq!(delivered.visual, gear.visual);
+            assert_eq!(delivered.fun_stats_markup, gear.fun_stats_markup);
+            assert_eq!(delivered.balance_path, gear.balance_path);
+        }
+        other => panic!("expected delivered rolled GearItem, got {other:?}"),
+    }
+
+    // Attempting to buy again refuses cleanly as SOLD OUT.
+    let again = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: None,
+            inventory: Some(&mut inv),
+        })
+        .expect("sold out refusal");
+    assert!(!again.succeeded);
+    assert_eq!(again.toast, "SOLD OUT");
+    assert_eq!(again.audio_cue, WorldAudioCue::VendorDenied);
+}
+
+#[test]
+fn synthetic_pool_drop_classification_and_conversion_cover_all_vendor_categories() {
+    // 1. Weapon drop.
+    let w_slot = synthetic_weapon("Pool Blaster", "Rare", WeaponFamily::Smg, 60);
+    let (w_row, w_gear) = stock_item_from_balance_drop(
+        "GD_Weap_SMG.A_Weapons.SMG_Toy_Rare",
+        "WillowGame.WeaponBalanceDefinition",
+        &["GD_ItemPools_Shop.Weapons.Pool_Shop_Weapons".to_string()],
+        8,
+        true,
+        Some(w_slot),
+        None,
+    )
+    .expect("weapon drop");
+    assert!(w_gear.is_none());
+    assert!(w_row.featured);
+    assert_eq!(w_row.price, bl2_sanctuary_buy_price(60, 8));
+    assert!(matches!(w_row.kind, VendorItemKind::Weapon { .. }));
+
+    // 2. Shield drop with rolled GearItem.
+    let sh_item = synthetic_rolled_gear(GearSlotKind::Shield, "Pool Shield", "ToyCorp", "Rare", 90);
+    let (sh_row, sh_gear) = stock_item_from_balance_drop(
+        "GD_Shields.A_Item.Shield_Standard_Rare",
+        "WillowGame.InventoryBalanceDefinition",
+        &[],
+        8,
+        false,
+        None,
+        Some(sh_item.clone()),
+    )
+    .expect("shield drop");
+    assert_eq!(sh_gear, Some(sh_item));
+    assert_eq!(sh_row.price, bl2_sanctuary_buy_price(90, 8));
+
+    // 3. Grenade Mod drop (distinct from Grenade Ammo!).
+    let gm_item = synthetic_rolled_gear(GearSlotKind::GrenadeMod, "Pool Grenade", "ToyCorp", "Uncommon", 70);
+    let (gm_row, gm_gear) = stock_item_from_balance_drop(
+        "GD_GrenadeMods.A_Item.GM_Standard_2_Uncommon",
+        "WillowGame.InventoryBalanceDefinition",
+        &[],
+        8,
+        false,
+        None,
+        Some(gm_item.clone()),
+    )
+    .expect("grenade mod drop");
+    assert_eq!(gm_gear, Some(gm_item));
+    assert_eq!(gm_row.title, "Pool Grenade");
+
+    // 4. Class Mod drop.
+    let cm_item = synthetic_rolled_gear(GearSlotKind::ClassMod, "Pool Siren Mod", "ToyCorp", "Rare", 110);
+    let (cm_row, cm_gear) = stock_item_from_balance_drop(
+        "GD_ClassMods.A_Item.BalDef_ClassMod_Siren_02_Uncommon",
+        "WillowGame.ClassModBalanceDefinition",
+        &[],
+        8,
+        false,
+        None,
+        Some(cm_item.clone()),
+    )
+    .expect("class mod drop");
+    assert_eq!(cm_gear, Some(cm_item));
+    assert_eq!(cm_row.title, "Pool Siren Mod");
+
+    // 5. All 7 live-confirmed Ammo packs (54 / 72 / 54 / 24 / 18 / 12 / 3).
+    let ammo_cases = [
+        ("GD_Ammodrops.Shop.ItemGrade_AmmoShop_Pistol", WeaponFamily::Pistol, 54, 0.9),
+        ("GD_Ammodrops.Shop.ItemGrade_AmmoShop_SMG", WeaponFamily::Smg, 72, 0.9),
+        ("GD_Ammodrops.Shop.ItemGrade_AmmoShop_CombatRifle", WeaponFamily::AssaultRifle, 54, 0.9),
+        ("GD_Ammodrops.Shop.ItemGrade_AmmoShop_Shotgun", WeaponFamily::Shotgun, 24, 0.9),
+        ("GD_Ammodrops.Shop.ItemGrade_AmmoShop_Sniper", WeaponFamily::SniperRifle, 18, 0.9),
+        ("GD_Ammodrops.Shop.ItemGrade_AmmoShop_Launcher", WeaponFamily::Launcher, 12, 10.0),
+        ("GD_Ammodrops.Shop.ItemGrade_AmmoShop_Grenade", WeaponFamily::Launcher, 3, 5.0),
+    ];
+    for (bal, expected_fam, expected_amt, expected_base) in ammo_cases {
+        let (row, gear) = stock_item_from_balance_drop(bal, "", &[], 8, false, None, None)
+            .unwrap_or_else(|| panic!("expected ammo row for {bal}"));
+        assert!(gear.is_none());
+        assert!(row.infinite_stock);
+        assert_eq!(row.monetary_value, bl2_non_weapon_monetary_value(8, expected_base, 1.0));
+        assert_eq!(
+            row.kind,
+            VendorItemKind::Ammo {
+                family: expected_fam,
+                amount: expected_amt,
+            }
+        );
+    }
+
+    // 6. Health Now! drop.
+    let (hp_row, hp_gear) = stock_item_from_balance_drop(
+        "GD_BuffDrinks.A_Item.ItemGrade_HealthDrops",
+        "",
+        &[],
+        8,
+        false,
+        None,
+        None,
+    )
+    .expect("health drop");
+    assert!(hp_gear.is_none());
+    assert!(hp_row.infinite_stock);
+    assert_eq!(hp_row.title, "Health Now!");
+    assert_eq!(hp_row.kind, VendorItemKind::Health { heal_fraction: 0.25 });
+
+    // 7. Unsupported Ammo SDU custom items are skipped cleanly.
+    assert!(
+        stock_item_from_balance_drop(
+            "GD_CustomItems.Items.CustomItem_AmmoSDU_Pistol",
+            "",
+            &[],
+            8,
+            false,
+            None,
+            None,
+        )
+        .is_none()
+    );
+}
+
+#[test]
+#[ignore = "reads the installed game (OW_BL2_ROOT or default Steam path)"]
+fn sanctuary_real_install_vendors_roll_from_real_item_pools() {
+    let root = std::env::var_os("OW_BL2_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+        });
+    let install = crate::find_install(Path::new(&root)).expect("Borderlands 2 install");
+    let level_names = ["Sanctuary_P", "Sanctuary_Dynamic", "Sanctuary_Audio", "Sanctuary_Mission"];
+    let census = build_scoped_map_census(&install.cooked, &level_names);
+    let map_view = MapView::open_for_mode(&census, &install.root, "Sanctuary_P", ParityMode::Off)
+        .expect("MapView Sanctuary_P");
+    let fallback_pool = crate::loadout::roll_weapon_pool(
+        &install.cooked,
+        crate::loot::DEFAULT_LOOT_SEED,
+        DEFAULT_VENDOR_LEVEL as u32,
+        8,
+        &[],
+    );
+
+    let mut vendors = VendorsState::from_map_view_with_pools(
+        &map_view,
+        &install.cooked,
+        DEFAULT_VENDOR_LEVEL,
+        crate::loot::DEFAULT_LOOT_SEED as u32,
+        fallback_pool,
+    );
+    assert_eq!(vendors.len(), 8, "expected 8 Sanctuary vending machines");
+
+    let mut real_weapon_machines = 0usize;
+    let mut real_ammo_machines = 0usize;
+    let mut real_health_machines = 0usize;
+    let mut rolled_shields = 0usize;
+    let mut rolled_grenades = 0usize;
+    let mut rolled_class_mods = 0usize;
+    let mut rolled_weapons = 0usize;
+
+    for (m_idx, m) in vendors.machines().iter().enumerate() {
+        let summary = vendors.pool_roll_summary(m_idx).expect("pool roll summary");
+        println!(
+            "  {} [{}] id={} stock={} rolled_from_pools={} drops={} (weap={} gear={} ammo={} hp={} fb={})",
+            m.display_name,
+            m.kind_label(),
+            m.id,
+            m.stock.len(),
+            summary.rolled_from_pools,
+            summary.pool_drop_count,
+            summary.weapon_drops,
+            summary.gear_drops,
+            summary.ammo_drops,
+            summary.health_drops,
+            summary.fallback_count
+        );
+        assert!(!m.stock.is_empty(), "machine {} must not have empty shelf", m.id);
+        match m.kind {
+            ShopKind::Weapons => {
+                assert!(summary.rolled_from_pools, "Marcus Munitions must roll from real ItemPools");
+                assert!(summary.weapon_drops > 0, "Marcus Munitions must drop real weapons");
+                real_weapon_machines += 1;
+            }
+            ShopKind::Items => {
+                assert!(summary.rolled_from_pools, "Ammo Dump must roll from real ItemPools");
+                real_ammo_machines += 1;
+                // Verify all 6 standard weapon ammo rows exist on Ammo Dump.
+                for fam in WeaponFamily::ALL {
+                    assert!(
+                        m.stock.iter().any(|r| matches!(r.kind, VendorItemKind::Ammo { family, .. } if family == fam && !r.title.to_ascii_lowercase().contains("grenade"))),
+                        "Ammo Dump {} missing standard ammo row for {fam:?}",
+                        m.id
+                    );
+                }
+            }
+            ShopKind::Health => {
+                assert!(summary.rolled_from_pools, "Dr. Zed must roll from real ItemPools");
+                real_health_machines += 1;
+                assert!(
+                    m.stock.iter().any(|r| matches!(r.kind, VendorItemKind::Health { .. })),
+                    "Dr. Zed {} missing Health Now!",
+                    m.id
+                );
+            }
+            ShopKind::BlackMarket => {
+                assert_eq!(m.stock.len(), 6, "Black Market must retain its 6 Eridium SDU rows");
+            }
+            _ => {}
+        }
+
+        for (r_idx, row) in m.stock.iter().enumerate() {
+            if matches!(row.kind, VendorItemKind::Weapon { .. }) {
+                rolled_weapons += 1;
+            }
+            if let Some(gear) = vendors.rolled_gear_for(m_idx, r_idx) {
+                match gear.slot {
+                    GearSlotKind::Shield => rolled_shields += 1,
+                    GearSlotKind::GrenadeMod => rolled_grenades += 1,
+                    GearSlotKind::ClassMod => rolled_class_mods += 1,
+                    GearSlotKind::Relic => {}
+                }
+            }
+            if r_idx < 4 {
+                println!(
+                    "    - {}{} | {} | {}{} (mv={}) rolled_gear={}",
+                    if row.featured { "[IOTD] " } else { "" },
+                    row.title,
+                    row.rarity_name,
+                    row.currency.symbol(),
+                    row.price,
+                    row.monetary_value,
+                    vendors.rolled_gear_for(m_idx, r_idx).is_some()
+                );
+            }
+        }
+    }
+
+    println!(
+        "Totals across Sanctuary_P real ItemPools: weapons={rolled_weapons} shields={rolled_shields} grenades={rolled_grenades} class_mods={rolled_class_mods}"
+    );
+    assert_eq!(real_weapon_machines, 2);
+    assert_eq!(real_ammo_machines, 3);
+    assert_eq!(real_health_machines, 2);
+    assert!(rolled_weapons >= 8, "expected real rolled weapons across Marcus Munitions");
+    assert!(rolled_shields >= 1, "expected real rolled shields across Dr. Zed");
+    assert!(rolled_grenades >= 1, "expected real rolled grenade mods across Ammo Dump");
+
+    // End-to-end buy rolled Shield -> sell -> buy back at exact monetary_value!
+    let (zed_idx, shield_row_idx) = vendors
+        .machines()
+        .iter()
+        .enumerate()
+        .find_map(|(mi, m)| {
+            if m.kind != ShopKind::Health {
+                return None;
+            }
+            m.stock.iter().enumerate().find_map(|(ri, _)| {
+                vendors
+                    .rolled_gear_for(mi, ri)
+                    .filter(|g| g.slot == GearSlotKind::Shield)
+                    .map(|_| (mi, ri))
+            })
+        })
+        .expect("at least one Dr. Zed rolled shield");
+    let shield_price = vendors.machines()[zed_idx].stock[shield_row_idx].price as u32;
+    let shield_mv = vendors.machines()[zed_idx].stock[shield_row_idx].monetary_value as u32;
+    let expected_title = vendors.rolled_gear_for(zed_idx, shield_row_idx).unwrap().title.clone();
+
+    vendors.open_index(zed_idx);
+    if shield_row_idx > 0 {
+        vendors.move_selection(shield_row_idx as i32, 0);
+    }
+    let mut inv = InventoryState::new();
+    let mut money = shield_price + 200;
+    let mut eridium = 0u32;
+    let mut health = 200.0f32;
+    let mut ammo = [100; 6];
+    let caps = [200; 6];
+
+    let buy_sh = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: None,
+            inventory: Some(&mut inv),
+        })
+        .expect("buy rolled shield");
+    assert!(buy_sh.succeeded);
+    assert_eq!(money, 200);
+    assert_eq!(inv.backpack.len(), 1);
+    assert_eq!(inv.backpack[0].title(), expected_title);
+
+    // Sell it on SELL tab -> receives exact monetary_value, recorded on BuyBack!
+    vendors.set_page(VendorPage::Sell);
+    let sell_sh = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: None,
+            inventory: Some(&mut inv),
+        })
+        .expect("sell rolled shield");
+    assert!(sell_sh.succeeded);
+    assert_eq!(money, 200 + shield_mv);
+    assert!(inv.backpack.is_empty());
+    assert_eq!(vendors.buy_back_entries().len(), 1);
+
+    // Buy it back on BUY BACK tab for exact monetary_value!
+    vendors.set_page(VendorPage::BuyBack);
+    let bb_sh = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: None,
+            inventory: Some(&mut inv),
+        })
+        .expect("buy back rolled shield");
+    assert!(bb_sh.succeeded);
+    assert_eq!(money, 200);
+    assert_eq!(inv.backpack.len(), 1);
+    assert_eq!(inv.backpack[0].title(), expected_title);
+    assert!(vendors.buy_back_entries().is_empty());
+}
