@@ -2929,3 +2929,258 @@ fn load_respawn_localization_reads_synthetic_utf8_and_utf16_ini_with_clean_fallb
     assert_eq!(loaded_u16.format_body(0), "U16 no charge.\nWelcome back.");
     let _ = std::fs::remove_dir_all(&utf16_dir);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lane Q3-FAST-WARP-RESPAWN-MODE unit tests (AI-assisted (Antigravity / Gemini 4 Neon); synthetic only)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn fast_warp_mode_completes_full_respawn_under_2_5s_with_tunnel_rerez_and_fee_notice() {
+    // Default mode stays ClassicBl2; travel tunnel durations match each mode.
+    assert_eq!(RespawnSpeedMode::default(), RespawnSpeedMode::ClassicBl2);
+    assert!((RespawnSpeedMode::ClassicBl2.travel_tunnel_duration_sec() - CLASSIC_TRAVEL_TUNNEL_SEC).abs() < 1e-6);
+    assert!((RespawnSpeedMode::FastWarp.travel_tunnel_duration_sec() - FAST_WARP_TRAVEL_TUNNEL_SEC).abs() < 1e-6);
+    assert_eq!(
+        HostPlayDownConfig::for_speed_mode(RespawnSpeedMode::ClassicBl2),
+        HostPlayDownConfig::bl2_live_timings()
+    );
+    assert_eq!(
+        HostPlayDownConfig::for_speed_mode(RespawnSpeedMode::FastWarp),
+        HostPlayDownConfig::fast_warp()
+    );
+
+    // FastWarp config preserves BL2's 12/12/8 FFYL curve & 1.0/1.0 respawn restore fractions
+    // while substituting snappy UNVERIFIED custom cinematic durations totaling 2.40 s.
+    let fw = HostPlayDownConfig::fast_warp();
+    let live = HostPlayDownConfig::bl2_live_timings();
+    assert_eq!(fw.base_ffyl_duration_sec, live.base_ffyl_duration_sec);
+    assert_eq!(fw.min_ffyl_duration_sec, live.min_ffyl_duration_sec);
+    assert_eq!(fw.ffyl_decay_per_down_sec, live.ffyl_decay_per_down_sec);
+    assert_eq!(fw.ffyl_decay_reset_sec, live.ffyl_decay_reset_sec);
+    assert_eq!(fw.ffyl_grace_downs, live.ffyl_grace_downs);
+    assert_eq!(fw.down_config.respawn_health_fraction, RESPAWN_HEALTH_FRACTION);
+    assert_eq!(fw.down_config.respawn_shield_fraction, RESPAWN_SHIELD_FRACTION);
+    assert!((fw.bleed_out_anim_sec - FAST_WARP_DEATH_CAM_SEC).abs() < 1e-6);
+    assert!((fw.respawn_hold_sec - FAST_WARP_TUNNEL_SEC).abs() < 1e-6);
+    assert!((fw.rerez_duration_sec - FAST_WARP_REREZ_SEC).abs() < 1e-6);
+    let total_cinematic = fw.bleed_out_anim_sec + fw.respawn_hold_sec + fw.rerez_duration_sec;
+    assert!((total_cinematic - 2.40).abs() < 1e-5 && total_cinematic <= 2.5);
+
+    let mut rt = HostPlayDownRuntime::new(fw);
+    assert_eq!(rt.speed_mode(), RespawnSpeedMode::FastWarp);
+    rt.set_respawn_station([500.0, -300.0, 120.0], Rotator::new(0, 8192, 0));
+    rt.set_respawn_cash_before_fee(2000);
+
+    // 1. Downed -> bleed out across 12.0 s FFYL timer.
+    let mut hp = 100.0;
+    assert!(rt.force_down(&mut hp).entered_ffyl);
+    assert_eq!(rt.phase(), DownPhase::Downed);
+    assert!(rt.step(12.0).bled_out);
+    assert_eq!(rt.phase(), DownPhase::BleedingOut);
+
+    let mut elapsed_after_bleedout = 0.0_f32;
+
+    // 2. Death camera (0.85 s) -> Tunnel.
+    let _ = rt.step(0.45);
+    elapsed_after_bleedout += 0.45;
+    assert_eq!(rt.phase(), DownPhase::BleedingOut);
+    let _ = rt.step(0.405);
+    elapsed_after_bleedout += 0.405;
+    assert_eq!(rt.phase(), DownPhase::Respawning);
+    assert_eq!(rt.respawn_stage(), RespawnStage::Tunnel);
+
+    // 3. Mid-Tunnel (~0.325 s of 0.65 s): new_u_tunnel_alpha > 0.5 and 2.2x visual warp speed.
+    let _ = rt.step(0.32);
+    elapsed_after_bleedout += 0.32;
+    assert_eq!(rt.phase(), DownPhase::Respawning);
+    assert_eq!(rt.respawn_stage(), RespawnStage::Tunnel);
+    let tunnel_pp = rt.down_post_process_params(10.0);
+    assert!(
+        tunnel_pp.new_u_tunnel_alpha > 0.5,
+        "expected FastWarp mid-tunnel alpha > 0.5, got {}",
+        tunnel_pp.new_u_tunnel_alpha
+    );
+    assert!(
+        (tunnel_pp.new_u_tunnel_time - 10.0 * FAST_WARP_TUNNEL_VISUAL_SPEED).abs() < 1e-4,
+        "expected 2.2x FastWarp tunnel visual speed, got {}",
+        tunnel_pp.new_u_tunnel_time
+    );
+
+    // 4. Finish Tunnel (remaining ~0.325 s) -> Alive(ReMaterializing) with valid 3rd-person camera pose.
+    let arrival = rt.step(0.33);
+    elapsed_after_bleedout += 0.33;
+    assert!(arrival.respawn_handoff.is_some());
+    assert_eq!(
+        arrival.respawn_restore_fractions,
+        Some((RESPAWN_HEALTH_FRACTION, RESPAWN_SHIELD_FRACTION))
+    );
+    assert_eq!(rt.phase(), DownPhase::Alive);
+    assert!(matches!(rt.respawn_stage(), RespawnStage::ReMaterializing { .. }));
+
+    let station = [500.0_f32, -300.0, 120.0];
+    let exit = [620.0_f32, -300.0, 120.0];
+    let eye = [620.0_f32, -300.0, 190.0];
+    let (cam, yaw, pitch) = rt
+        .rerez_camera_pose(station, exit, 0.0, eye)
+        .expect("expected valid rerez_camera_pose during FastWarp ReMaterializing");
+    assert!(cam.iter().all(|v| v.is_finite()) && yaw.is_finite() && pitch.is_finite());
+
+    // 5. Finish ReMaterializing (0.90 s) -> PostArrivalCostNotice with exact 7% fee ($140 of $2000).
+    let _ = rt.step(0.90);
+    elapsed_after_bleedout += 0.90;
+    assert!(
+        elapsed_after_bleedout <= 2.5,
+        "FastWarp death-to-control must finish in <= 2.5 s, took {elapsed_after_bleedout}"
+    );
+    assert_eq!(rt.phase(), DownPhase::Alive);
+    assert_eq!(rt.respawn_stage(), RespawnStage::PostArrivalCostNotice);
+    assert_eq!(rt.respawn_count(), 1);
+
+    let notice = rt.take_respawn_cost_notice().expect("expected 7% RespawnCostNotice");
+    assert_eq!(notice.fee, 140);
+    assert_eq!(notice.remaining_cash, 1860);
+    assert_eq!(notice.title, "Reconstruction");
+    assert!(notice.body.contains("$140"), "body={:?}", notice.body);
+}
+
+#[test]
+fn fast_warp_set_and_toggle_speed_mode_preserves_session_state() {
+    let mut rt = HostPlayDownRuntime::new(HostPlayDownConfig::bl2_live_timings());
+    assert_eq!(rt.speed_mode(), RespawnSpeedMode::ClassicBl2);
+
+    let custom_loc = [910.0_f64, -420.0, 215.0];
+    let custom_rot = Rotator::new(0, 12288, 0);
+    rt.set_respawn_station(custom_loc, custom_rot);
+    rt.set_respawn_cash_before_fee(1500);
+    rt.set_respawn_localization(RespawnDialogStrings {
+        title: "Synth Station".to_string(),
+        fee_body_template: "Synth fee %c deducted.".to_string(),
+        fee_waived_body: "Synth fee waived.".to_string(),
+        from_game_install: true,
+    });
+
+    // Complete one ClassicBl2 respawn so respawn_count == 1.
+    let mut hp = 100.0;
+    assert!(rt.force_down(&mut hp).entered_ffyl);
+    let _ = rt.step(12.0 + HOST_PLAY_DEATH_CAM_SEC + RESPAWN_HOLD_DURATION as f32 + HOST_PLAY_REREZ_DURATION_SEC);
+    assert_eq!(rt.respawn_count(), 1);
+    let first_notice = rt.take_respawn_cost_notice().expect("first notice");
+    assert_eq!(first_notice.title, "Synth Station");
+    assert_eq!(first_notice.fee, 105);
+
+    // Live switch to FastWarp via toggle_speed_mode: must preserve count, strings, station, and cash.
+    assert_eq!(rt.toggle_speed_mode(), RespawnSpeedMode::FastWarp);
+    assert_eq!(rt.speed_mode(), RespawnSpeedMode::FastWarp);
+    assert_eq!(rt.respawn_count(), 1);
+    assert!((rt.rerez_duration_sec() - FAST_WARP_REREZ_SEC).abs() < 1e-6);
+
+    // Run a FastWarp respawn and confirm preserved station, cash, and localization all fire cleanly.
+    let _ = rt.step(10.0); // finish prior cost notice
+    assert!(rt.force_down(&mut hp).entered_ffyl);
+    assert!(rt.step(12.0).bled_out);
+    let _ = rt.step(FAST_WARP_DEATH_CAM_SEC);
+    assert_eq!(rt.phase(), DownPhase::Respawning);
+    let handoff = rt
+        .step(FAST_WARP_TUNNEL_SEC)
+        .respawn_handoff
+        .expect("FastWarp handoff");
+    assert_eq!(handoff.location, [910.0, -420.0, 215.0]);
+    assert_eq!(handoff.rotation, custom_rot);
+    assert_eq!(rt.respawn_count(), 2);
+
+    let _ = rt.step(FAST_WARP_REREZ_SEC);
+    let second_notice = rt
+        .take_respawn_cost_notice()
+        .expect("preserved strings & cash must emit notice");
+    assert_eq!(second_notice.title, "Synth Station");
+    assert_eq!(second_notice.body, "Synth fee $105 deducted.");
+    assert_eq!(second_notice.fee, 105);
+    assert_eq!(second_notice.remaining_cash, 1395);
+
+    // Switch back to ClassicBl2 via set_speed_mode: restores authentic durations without wiping state.
+    rt.set_speed_mode(RespawnSpeedMode::ClassicBl2);
+    assert_eq!(rt.speed_mode(), RespawnSpeedMode::ClassicBl2);
+    assert_eq!(rt.respawn_count(), 2);
+    assert!((rt.rerez_duration_sec() - HOST_PLAY_REREZ_DURATION_SEC).abs() < 1e-6);
+
+    // ClassicBl2 tunnel uses 1.0x visual time scale again.
+    let _ = rt.step(10.0);
+    assert!(rt.force_down(&mut hp).entered_ffyl);
+    assert!(rt.step(12.0).bled_out);
+    let _ = rt.step(HOST_PLAY_DEATH_CAM_SEC);
+    assert_eq!(rt.phase(), DownPhase::Respawning);
+    let _ = rt.step(1.0);
+    let classic_pp = rt.down_post_process_params(10.0);
+    assert!((classic_pp.new_u_tunnel_time - 10.0).abs() < 1e-5);
+}
+
+#[test]
+fn fast_warp_rerez_zoom_blend_holds_first_half_and_reaches_one_at_completion() {
+    let mut rt = HostPlayDownRuntime::new(HostPlayDownConfig::fast_warp());
+    rt.force_rerez_stage();
+
+    let station = [1000.0_f32, 200.0, 100.0];
+    let exit = [1120.0_f32, 200.0, 100.0];
+    let eye = [1120.0_f32, 200.0, 170.0];
+
+    // At t = 0.0 s: zoom_blend == 0.0.
+    assert_eq!(
+        rt.respawn_stage(),
+        RespawnStage::ReMaterializing {
+            progress: 0.0,
+            camera_zoom_blend: 0.0,
+        }
+    );
+
+    // At t = 0.45 s (exact 50% of 0.90 s): still in the 55% 3rd-person showcase window -> zoom_blend == 0.0.
+    let _ = rt.step(0.45);
+    match rt.respawn_stage() {
+        RespawnStage::ReMaterializing {
+            progress,
+            camera_zoom_blend,
+        } => {
+            assert!((progress - 0.5).abs() < 1e-5, "progress={progress}");
+            assert_eq!(camera_zoom_blend, 0.0, "zoom must stay 0.0 across first half of 0.90s Re-Rez");
+        }
+        other => panic!("expected ReMaterializing at 0.45s, got {other:?}"),
+    }
+
+    // Zoom window is min(0.5, 0.90 * 0.45) = 0.405 s -> starts at 0.495 s, midpoint at 0.6975 s.
+    let _ = rt.step(0.2475);
+    let mid_blend = match rt.respawn_stage() {
+        RespawnStage::ReMaterializing {
+            camera_zoom_blend, ..
+        } => camera_zoom_blend,
+        other => panic!("expected ReMaterializing at 0.6975s, got {other:?}"),
+    };
+    assert!(
+        (mid_blend - 0.5).abs() < 1e-4,
+        "expected zoom_blend ~0.5 at zoom midpoint, got {mid_blend}"
+    );
+
+    // Near completion (t = 0.899 s of 0.90 s): zoom_blend smoothly approaches 1.0 and camera nears eye.
+    let _ = rt.step(0.2015);
+    let late_blend = match rt.respawn_stage() {
+        RespawnStage::ReMaterializing {
+            camera_zoom_blend, ..
+        } => camera_zoom_blend,
+        other => panic!("expected ReMaterializing at 0.899s, got {other:?}"),
+    };
+    assert!(
+        late_blend > 0.99 && late_blend <= 1.0,
+        "expected zoom_blend near 1.0 at completion, got {late_blend}"
+    );
+    let (cam_end, yaw_end, pitch_end) = rt
+        .rerez_camera_pose(station, exit, 0.0, eye)
+        .expect("expected late ReMaterializing camera pose");
+    let dx = f64::from(cam_end[0] - eye[0]);
+    let dy = f64::from(cam_end[1] - eye[1]);
+    let dz = f64::from(cam_end[2] - eye[2]);
+    let dist = ow_core::num::sqrt_f64(dx * dx + dy * dy + dz * dz);
+    assert!(dist < 1.0, "expected camera converged to eye, dist={dist}");
+    assert!(yaw_end.abs() < 0.05 && pitch_end.abs() < 0.05);
+
+    // Final 0.002 s completes ReMaterializing cleanly into PostArrivalCostNotice.
+    let _ = rt.step(0.002);
+    assert_eq!(rt.respawn_stage(), RespawnStage::PostArrivalCostNotice);
+}

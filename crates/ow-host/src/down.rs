@@ -591,6 +591,7 @@ const _: fn() = || {
     is_send::<HostPlayDownEvent>();
     is_send::<HostPlayDownRuntime>();
     is_send::<DownCameraOverlay>();
+    is_send::<RespawnSpeedMode>();
     is_send::<RespawnStage>();
     is_send::<RespawnCostNotice>();
     is_send::<RespawnDialogStrings>();
@@ -635,6 +636,24 @@ pub const HOST_PLAY_REREZ_FLASH_SEC: f32 = 0.7;
 /// Live-observed `WillowHUDGFxMovie.AddTrainingText` duration for the `Reconstruction` cost notice,
 /// seconds (`7.0` s in `docs/verification/COMBAT_DOWN_RESPAWN.md`).
 pub const HOST_PLAY_COST_NOTICE_DURATION_SEC: f32 = 7.0;
+/// Snappy custom OpenWillow Fast Warp death-camera duration before entering the New-U tunnel,
+/// seconds (**UNVERIFIED** custom QOL timing, not BL2's default `5.76` s).
+pub const FAST_WARP_DEATH_CAM_SEC: f32 = 0.85;
+/// Snappy custom OpenWillow Fast Warp New-U hyperspace wormhole tunnel duration, seconds
+/// (**UNVERIFIED** custom QOL timing, not BL2's default `3.0` s).
+pub const FAST_WARP_TUNNEL_SEC: f32 = 0.65;
+/// Snappy custom OpenWillow Fast Warp 3rd-person `Player_ReRez` materialization duration, seconds
+/// (**UNVERIFIED** custom QOL timing, not BL2's default `3.5`-`5.0` s).
+pub const FAST_WARP_REREZ_SEC: f32 = 0.90;
+/// Snappy custom OpenWillow Fast Warp voluntary Fast Travel tunnel duration, seconds
+/// (**UNVERIFIED** custom QOL timing).
+pub const FAST_WARP_TRAVEL_TUNNEL_SEC: f32 = 0.55;
+/// Classic Borderlands 2 voluntary Fast Travel tunnel duration, seconds
+/// (**UNVERIFIED** host approximation).
+pub const CLASSIC_TRAVEL_TUNNEL_SEC: f32 = 1.8;
+/// Visual hyperspace wormhole time multiplier used during [`RespawnSpeedMode::FastWarp`] so the
+/// `0.65` s tunnel feels energetic and fast (**UNVERIFIED** host visual pacing).
+pub const FAST_WARP_TUNNEL_VISUAL_SPEED: f32 = 2.2;
 /// Live-confirmed New-U respawn cash fee percentage (`0.07` of credits on hand, rounded half-up;
 /// `docs/verification/COMBAT_DOWN_RESPAWN.md`, `down.fee.k` / "The host's fee and message").
 pub const NEW_U_FEE_PERCENT: u64 = 7;
@@ -668,6 +687,45 @@ pub fn compute_respawn_ammo_refill(current: i32, max: i32) -> i32 {
     let sum_f: f32 = (cur as f32) + add_f;
     let truncated = sum_f.trunc() as i32;
     truncated.min(max).max(cur)
+}
+
+/// Respawn and Fast Travel cinematic speed preset for [`HostPlayDownRuntime`]
+/// (AI-assisted (Antigravity / Gemini 4 Neon)).
+///
+/// - [`Self::ClassicBl2`] preserves Borderlands 2's live-measured timings (`5.76` s death cam,
+///   `3.0` s holding-cell tunnel, `3.5` s Re-Rez, and `1.8` s voluntary Fast Travel tunnel).
+/// - [`Self::FastWarp`] is an **UNVERIFIED** custom OpenWillow QOL warp (`0.85` s death cam +
+///   `0.65` s tunnel + `0.90` s Re-Rez = `2.40` s total death-to-control wait, and `0.55` s
+///   voluntary Fast Travel tunnel) that keeps every cinematic stage while cutting ~10 s of
+///   non-interactive wait.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RespawnSpeedMode {
+    /// Authentic live-measured Borderlands 2 respawn & Fast Travel timings (default).
+    #[default]
+    ClassicBl2,
+    /// Snappy custom OpenWillow QOL warp (**UNVERIFIED** custom timing — not BL2's default).
+    FastWarp,
+}
+
+impl RespawnSpeedMode {
+    /// Returns the voluntary Fast Travel tunnel duration in seconds for this speed mode
+    /// (`1.8` s for [`Self::ClassicBl2`], `0.55` s for [`Self::FastWarp`]; **UNVERIFIED**).
+    pub const fn travel_tunnel_duration_sec(self) -> f32 {
+        match self {
+            Self::ClassicBl2 => CLASSIC_TRAVEL_TUNNEL_SEC,
+            Self::FastWarp => FAST_WARP_TRAVEL_TUNNEL_SEC,
+        }
+    }
+
+    /// Returns the visual hyperspace tunnel time multiplier for [`crate::postprocess::DownPostProcessParams`]
+    /// (`1.0` for [`Self::ClassicBl2`], `2.2` for [`Self::FastWarp`]; **UNVERIFIED**).
+    pub const fn tunnel_visual_speed_scale(self) -> f32 {
+        match self {
+            Self::ClassicBl2 => 1.0,
+            Self::FastWarp => FAST_WARP_TUNNEL_VISUAL_SPEED,
+        }
+    }
 }
 
 /// Fine-grained New-U station respawn sequence stage tracked by [`HostPlayDownRuntime`] alongside
@@ -965,6 +1023,30 @@ impl HostPlayDownConfig {
             ..Self::default()
         }
     }
+
+    /// Returns a configuration keeping BL2's live-measured `12/12/8` s FFYL bleed-out curve,
+    /// `0.25`/`0.90` Second Wind, and `1.0`/`1.0` Respawn restore fractions from
+    /// [`Self::bl2_live_timings`], while substituting OpenWillow's snappy [`RespawnSpeedMode::FastWarp`]
+    /// death-cam (`0.85` s), tunnel (`0.65` s), and Re-Rez (`0.90` s) durations (`2.40` s total;
+    /// **UNVERIFIED** custom QOL timing, not BL2's default; AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn fast_warp() -> Self {
+        Self {
+            bleed_out_anim_sec: FAST_WARP_DEATH_CAM_SEC,
+            respawn_hold_sec: FAST_WARP_TUNNEL_SEC,
+            rerez_duration_sec: FAST_WARP_REREZ_SEC,
+            ..Self::bl2_live_timings()
+        }
+    }
+
+    /// Returns [`Self::bl2_live_timings`] for [`RespawnSpeedMode::ClassicBl2`] and
+    /// [`Self::fast_warp`] for [`RespawnSpeedMode::FastWarp`]
+    /// (AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn for_speed_mode(mode: RespawnSpeedMode) -> Self {
+        match mode {
+            RespawnSpeedMode::ClassicBl2 => Self::bl2_live_timings(),
+            RespawnSpeedMode::FastWarp => Self::fast_warp(),
+        }
+    }
 }
 
 /// Discrete event flags emitted by [`HostPlayDownRuntime`] damage, kill, force-down, and tick calls.
@@ -1024,6 +1106,7 @@ fn standalone_station_obj_ref() -> ObjRef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostPlayDownRuntime {
     phase: DownPhase,
+    speed_mode: RespawnSpeedMode,
     respawn_stage: RespawnStage,
     ffyl_remaining_sec: f32,
     ffyl_total_sec: f32,
@@ -1082,8 +1165,17 @@ impl HostPlayDownRuntime {
         if config.down_config.validate().is_err() {
             config.down_config = DownConfig::default();
         }
+        let speed_mode = if (config.bleed_out_anim_sec - FAST_WARP_DEATH_CAM_SEC).abs() < 1e-4
+            && (config.respawn_hold_sec - FAST_WARP_TUNNEL_SEC).abs() < 1e-4
+            && (config.rerez_duration_sec - FAST_WARP_REREZ_SEC).abs() < 1e-4
+        {
+            RespawnSpeedMode::FastWarp
+        } else {
+            RespawnSpeedMode::ClassicBl2
+        };
         Self {
             phase: DownPhase::Alive,
+            speed_mode,
             respawn_stage: RespawnStage::None,
             ffyl_remaining_sec: 0.0,
             ffyl_total_sec: 0.0,
@@ -1116,6 +1208,46 @@ impl HostPlayDownRuntime {
     /// Current down/respawn lifecycle phase.
     pub fn phase(&self) -> DownPhase {
         self.phase
+    }
+
+    /// Active respawn & Fast Travel cinematic speed preset (`ClassicBl2` vs `FastWarp`).
+    pub fn speed_mode(&self) -> RespawnSpeedMode {
+        self.speed_mode
+    }
+
+    /// Updates `bleed_out_anim_sec`, `respawn_hold_sec`, `rerez_duration_sec`, and the active
+    /// [`RespawnSpeedMode`] live without wiping `respawn_count`, `respawn_strings`,
+    /// `respawn_station_location`, or `respawn_cash_before_fee`
+    /// (AI-assisted (Antigravity / Gemini 4 Neon); `FastWarp` timings are **UNVERIFIED**).
+    pub fn set_speed_mode(&mut self, mode: RespawnSpeedMode) {
+        self.speed_mode = mode;
+        match mode {
+            RespawnSpeedMode::ClassicBl2 => {
+                self.config.bleed_out_anim_sec = HOST_PLAY_DEATH_CAM_SEC;
+                self.config.respawn_hold_sec = RESPAWN_HOLD_DURATION as f32;
+                self.config.rerez_duration_sec = HOST_PLAY_REREZ_DURATION_SEC;
+            }
+            RespawnSpeedMode::FastWarp => {
+                self.config.bleed_out_anim_sec = FAST_WARP_DEATH_CAM_SEC;
+                self.config.respawn_hold_sec = FAST_WARP_TUNNEL_SEC;
+                self.config.rerez_duration_sec = FAST_WARP_REREZ_SEC;
+            }
+        }
+        if matches!(self.respawn_stage, RespawnStage::ReMaterializing { .. }) {
+            self.respawn_stage = self.compute_rerez_stage();
+        }
+    }
+
+    /// Toggles between [`RespawnSpeedMode::ClassicBl2`] and [`RespawnSpeedMode::FastWarp`] live
+    /// without resetting session respawn counters, localization, station transform, or cash state,
+    /// returning the newly active [`RespawnSpeedMode`].
+    pub fn toggle_speed_mode(&mut self) -> RespawnSpeedMode {
+        let next = match self.speed_mode {
+            RespawnSpeedMode::ClassicBl2 => RespawnSpeedMode::FastWarp,
+            RespawnSpeedMode::FastWarp => RespawnSpeedMode::ClassicBl2,
+        };
+        self.set_speed_mode(next);
+        next
     }
 
     /// Configured duration of the 3rd-person `Player_ReRez` materialization window in seconds.
@@ -1276,7 +1408,10 @@ impl HostPlayDownRuntime {
     /// (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     pub fn force_rerez_stage(&mut self) {
         if self.config.rerez_duration_sec <= 0.0 {
-            self.config.rerez_duration_sec = HOST_PLAY_REREZ_DURATION_SEC;
+            self.config.rerez_duration_sec = match self.speed_mode {
+                RespawnSpeedMode::ClassicBl2 => HOST_PLAY_REREZ_DURATION_SEC,
+                RespawnSpeedMode::FastWarp => FAST_WARP_REREZ_SEC,
+            };
         }
         self.phase = DownPhase::Alive;
         self.respawn_stage = RespawnStage::ReMaterializing {
@@ -1583,7 +1718,8 @@ impl HostPlayDownRuntime {
                 let fade_out = 1.0 - smoothstep01((elapsed - (hold - fade_out_w)) / fade_out_w);
                 let tunnel_alpha = (fade_in * fade_out).clamp(0.0, 1.0);
                 let exit_bloom = smoothstep01((elapsed - (hold - fade_out_w)) / fade_out_w) * 0.55;
-                let tunnel_time = if t > 0.0 { t } else { elapsed };
+                let base_tunnel_time = if t > 0.0 { t } else { elapsed };
+                let tunnel_time = base_tunnel_time * self.speed_mode.tunnel_visual_speed_scale();
                 DownPostProcessParams {
                     desaturation: 1.0,
                     world_gain: 0.05,
@@ -1863,10 +1999,20 @@ impl HostPlayDownRuntime {
         event
     }
 
+    /// Computes the final 3rd-person-to-1st-person zoom-in window for `rerez_duration_sec`:
+    /// `min(HOST_PLAY_REREZ_ZOOM_SEC, rerez_duration_sec * 0.45)` (clamped to `>= 1e-4`), keeping
+    /// the 3rd-person rotunda shot visible for the first >=55% even in [`RespawnSpeedMode::FastWarp`]
+    /// (`0.90` s -> `0.405` s zoom window) while keeping the full `0.5` s window on `ClassicBl2`
+    /// (**UNVERIFIED**).
+    fn rerez_zoom_window(rerez_duration_sec: f32) -> f32 {
+        let dur = rerez_duration_sec.max(1e-4);
+        HOST_PLAY_REREZ_ZOOM_SEC.min(dur * 0.45).max(1e-4)
+    }
+
     fn compute_rerez_stage(&self) -> RespawnStage {
         let dur = self.config.rerez_duration_sec.max(1e-4);
         let progress = (self.rerez_elapsed_sec / dur).clamp(0.0, 1.0);
-        let zoom_window = HOST_PLAY_REREZ_ZOOM_SEC.min(dur).max(1e-4);
+        let zoom_window = Self::rerez_zoom_window(dur);
         let zoom_start = (dur - zoom_window).max(0.0);
         let raw_zoom = ((self.rerez_elapsed_sec - zoom_start) / zoom_window).clamp(0.0, 1.0);
         let camera_zoom_blend = raw_zoom * raw_zoom * (3.0 - 2.0 * raw_zoom);
