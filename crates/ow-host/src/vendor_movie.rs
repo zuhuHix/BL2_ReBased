@@ -476,6 +476,8 @@ pub struct VendorMovieDetails {
 impl Default for VendorMovieDetails {
     fn default() -> Self {
         Self {
+            // Host stand-in Sanctuary arrival level (`UNVERIFIED` in the running game; callers
+            // override via `with_player_level` from live player state).
             player_level: 8,
             player_eridium: 0,
             backpack_used: None,
@@ -801,6 +803,85 @@ pub fn build_vendor_list_entries(
     entries
 }
 
+/// Computes the top index into `entries` using exact pixel heights (`header_pitch` for section
+/// headers, `row_pitch` for item cells, and `budget_h` total vertical space) so the selected row
+/// (and its immediately preceding header when both fit in `budget_h`) is guaranteed visible,
+/// never scrolls prematurely when all entries fit, and never leaves `top` past `entries.len()`.
+pub fn vendor_entry_scroll_top_px(
+    entries: &[VendorListEntry],
+    selected_row_index: Option<usize>,
+    previous_top: usize,
+    header_pitch: f64,
+    row_pitch: f64,
+    budget_h: f64,
+) -> usize {
+    if entries.is_empty()
+        || !header_pitch.is_finite()
+        || !row_pitch.is_finite()
+        || !budget_h.is_finite()
+        || row_pitch <= 0.0
+        || budget_h <= 0.0
+    {
+        return 0;
+    }
+    let hp = header_pitch.max(0.0);
+    let entry_h = |e: VendorListEntry| -> f64 {
+        match e {
+            VendorListEntry::Header(_) => hp,
+            VendorListEntry::Row { .. } => row_pitch,
+        }
+    };
+
+    // Smallest start index from which all remaining entries fit in `budget_h`.
+    let mut suffix_h = 0.0;
+    let mut max_top = entries.len();
+    for i in (0..entries.len()).rev() {
+        let h = entry_h(entries[i]);
+        if i + 1 < entries.len() && suffix_h + h > budget_h + 1e-3 {
+            break;
+        }
+        suffix_h += h;
+        max_top = i;
+    }
+    if max_top >= entries.len() {
+        max_top = entries.len().saturating_sub(1);
+    }
+
+    let mut top = previous_top.min(max_top);
+    let Some(sel_row) = selected_row_index else {
+        return top;
+    };
+    let Some(at) = entries
+        .iter()
+        .position(|e| matches!(e, VendorListEntry::Row { row_index } if *row_index == sel_row))
+    else {
+        return top;
+    };
+
+    // Include the immediately preceding section header only when both header + selected row fit.
+    let wanted = if at > 0
+        && matches!(entries[at - 1], VendorListEntry::Header(_))
+        && hp + row_pitch <= budget_h + 1e-3
+    {
+        at - 1
+    } else {
+        at
+    };
+
+    if wanted < top {
+        top = wanted;
+    }
+    // Ensure `entries[top..=at]` fits inside `budget_h` so `entries[at]` is guaranteed to be drawn.
+    while top < at {
+        let span_h: f64 = entries[top..=at].iter().copied().map(entry_h).sum();
+        if span_h <= budget_h + 1e-3 {
+            break;
+        }
+        top += 1;
+    }
+    top.min(at)
+}
+
 /// Computes the top index into `entries` so the selected row (and its immediately preceding
 /// section header) stay inside the visible `visible_slots` window (`vending_movie.js:90-99`).
 pub fn vendor_entry_scroll_top(
@@ -812,28 +893,14 @@ pub fn vendor_entry_scroll_top(
     if visible_slots == 0 || entries.is_empty() {
         return 0;
     }
-    let max_top = entries.len().saturating_sub(visible_slots);
-    let mut top = previous_top.min(max_top);
-    let Some(sel_row) = selected_row_index else {
-        return top;
-    };
-    let Some(at) = entries
-        .iter()
-        .position(|e| matches!(e, VendorListEntry::Row { row_index } if *row_index == sel_row))
-    else {
-        return top;
-    };
-    let wanted = if at > 0 && matches!(entries[at - 1], VendorListEntry::Header(_)) {
-        at - 1
-    } else {
-        at
-    };
-    if wanted < top {
-        top = wanted;
-    } else if at >= top.saturating_add(visible_slots) {
-        top = at.saturating_add(1).saturating_sub(visible_slots);
-    }
-    top.min(max_top)
+    vendor_entry_scroll_top_px(
+        entries,
+        selected_row_index,
+        previous_top,
+        1.0,
+        1.0,
+        visible_slots as f64,
+    )
 }
 
 /// Infers the BL2 `item card - weapon type` frame label (`"Pistol"`, `"SMG"`, `"ar"`, `"Shotgun"`,
@@ -1210,11 +1277,15 @@ pub struct Bl2VendorMovieDriver {
     tab_override: Option<VendorMovieTab>,
     details: VendorMovieDetails,
     list_top: usize,
+    last_active_tab: Option<VendorMovieTab>,
+    last_vendor_name: Option<String>,
+    using_dynamic_rows: bool,
     row_serial: u64,
     drawn_row_clips: Vec<(usize, String)>,
     drawn_header_clips: Vec<String>,
     drawn_icon_clips: Vec<String>,
     drawn_thumb_clips: Vec<String>,
+    pending_thumb_fits: Vec<(String, ClipBounds)>,
     last_toast: Option<(String, bool)>,
     hit_rects: Vec<VendorHitRect>,
     visual_layout: VendorVisualLayout,
@@ -1245,11 +1316,15 @@ impl Bl2VendorMovieDriver {
             tab_override: None,
             details: VendorMovieDetails::default(),
             list_top: 0,
+            last_active_tab: None,
+            last_vendor_name: None,
+            using_dynamic_rows: false,
             row_serial: 0,
             drawn_row_clips: Vec::new(),
             drawn_header_clips: Vec::new(),
             drawn_icon_clips: Vec::new(),
             drawn_thumb_clips: Vec::new(),
+            pending_thumb_fits: Vec::new(),
             last_toast: None,
             hit_rects: Vec::new(),
             visual_layout: VendorVisualLayout::default(),
@@ -1643,6 +1718,7 @@ impl Bl2VendorMovieDriver {
 
         if !state_changed {
             if frame_advanced {
+                self.fit_pending_virtual_thumbnails(player)?;
                 self.settle_frames_remaining = self.settle_frames_remaining.saturating_sub(1);
                 if self.settle_frames_remaining == 0 {
                     self.update_3d_tilt(player)?;
@@ -1766,6 +1842,35 @@ impl Bl2VendorMovieDriver {
                 );
             }
         }
+
+        // Reset scroll offset when switching tabs or opening a different vending machine.
+        let tab_changed = self.last_active_tab != Some(active_tab);
+        let vendor_changed = self.last_vendor_name.as_deref() != Some(view.vendor_name.as_str());
+        if tab_changed || vendor_changed {
+            self.list_top = 0;
+            self.last_active_tab = Some(active_tab);
+            self.last_vendor_name = Some(view.vendor_name.clone());
+        }
+
+        // Clear any previously attached `owIcons` / `owThumbs` clips unconditionally so partial
+        // SWFs (e.g. `iotd` without `storagePanel`) never leak clips across syncs.
+        let prev_icons: Vec<String> = std::mem::take(&mut self.drawn_icon_clips);
+        for icon_name in prev_icons {
+            let _ = self.invoke_raw(
+                player,
+                &format!("owIcons.{icon_name}.removeMovieClip"),
+                &[],
+            );
+        }
+        let prev_thumbs: Vec<String> = std::mem::take(&mut self.drawn_thumb_clips);
+        for thumb_name in prev_thumbs {
+            let _ = self.invoke_raw(
+                player,
+                &format!("owThumbs.{thumb_name}.removeMovieClip"),
+                &[],
+            );
+        }
+        self.pending_thumb_fits.clear();
 
         // 2. Currency counters, Ammo Dump `ammo` panel, and Dr. Zed `healthBar`/`shieldBar`.
         let selected_row = view
@@ -1950,7 +2055,11 @@ impl Bl2VendorMovieDriver {
             if show_hp
                 && let Some(h) = hs
             {
-                let cur = f64::from(h.health_current.max(0.0).floor());
+                let cur = if h.health_current.is_finite() {
+                    f64::from(h.health_current.clamp(0.0, h.health_max).floor())
+                } else {
+                    0.0
+                };
                 let max = f64::from(h.health_max.max(1.0).floor());
                 let _ = self.invoke_raw(
                     player,
@@ -1965,7 +2074,11 @@ impl Bl2VendorMovieDriver {
             if show_sh
                 && let Some(h) = hs
             {
-                let cur = f64::from(h.shield_current.max(0.0).floor());
+                let cur = if h.shield_current.is_finite() {
+                    f64::from(h.shield_current.clamp(0.0, h.shield_max).floor())
+                } else {
+                    0.0
+                };
                 let max = f64::from(h.shield_max.max(1.0).floor());
                 let _ = self.invoke_raw(
                     player,
@@ -2130,28 +2243,13 @@ impl Bl2VendorMovieDriver {
                 &[],
             );
         }
-        let prev_icons: Vec<String> = std::mem::take(&mut self.drawn_icon_clips);
-        for icon_name in prev_icons {
-            let _ = self.invoke_raw(
-                player,
-                &format!("owIcons.{icon_name}.removeMovieClip"),
-                &[],
-            );
-        }
-        let prev_thumbs: Vec<String> = std::mem::take(&mut self.drawn_thumb_clips);
-        for thumb_name in prev_thumbs {
-            let _ = self.invoke_raw(
-                player,
-                &format!("owThumbs.{thumb_name}.removeMovieClip"),
-                &[],
-            );
-        }
 
         let entries = build_vendor_list_entries(&view.rows, theme, active_tab);
         let has_list_rows = entries
             .iter()
             .any(|e| matches!(e, VendorListEntry::Row { .. }));
-        let is_empty_panel = !has_list_rows && view.rows.is_empty();
+        let is_empty_panel = !has_list_rows;
+        self.using_dynamic_rows = false;
         let _ = self.invoke_raw(
             player,
             &format!("{panel}.SetEmptyPanelWidget"),
@@ -2161,8 +2259,11 @@ impl Bl2VendorMovieDriver {
             ],
         );
 
-        if view.rows.is_empty() {
+        if is_empty_panel {
             self.list_top = 0;
+            // Suppress synthetic `row0..row7` fallback hitboxes when the Buy shelf has 0 non-IOTD
+            // items (e.g. only a featured IOTD row in `view.rows`).
+            self.using_dynamic_rows = true;
             if self.clip_exists(player, &format!("{panel}.moreUp"))? {
                 let _ = self.set_bool(player, &format!("{panel}.moreUp._visible"), false);
             }
@@ -2229,12 +2330,20 @@ impl Bl2VendorMovieDriver {
             }
         }
 
-        if let Some((cell, scale, pitch, fits)) = cell_layout {
+        if let Some((cell, scale, pitch, _fits)) = cell_layout {
+            self.using_dynamic_rows = true;
             // Native BL2 `TwoPanelInterface` path: draw centered white uppercase section headers
             // (`inventory - storage panel - header`) + scaled `inventory - cell` rows.
+            let budget_h = list_h + VENDOR_ROW_GAP;
             let selected_for_list = (!featured_selected).then_some(view.selected_index);
-            self.list_top =
-                vendor_entry_scroll_top(&entries, selected_for_list, self.list_top, fits);
+            self.list_top = vendor_entry_scroll_top_px(
+                &entries,
+                selected_for_list,
+                self.list_top,
+                VENDOR_HEADER_PITCH,
+                pitch,
+                budget_h,
+            );
 
             let mut y = 0.0;
             let mut k = self.list_top;
@@ -2244,7 +2353,17 @@ impl Bl2VendorMovieDriver {
                     VendorListEntry::Header(_) => VENDOR_HEADER_PITCH,
                     VendorListEntry::Row { .. } => pitch,
                 };
-                if y > 0.0 && y + step_h > list_h + VENDOR_ROW_GAP {
+                if y > 0.0 && y + step_h > budget_h + 1e-3 {
+                    break;
+                }
+                // Never leave an orphan bottom section header without at least its first row.
+                if matches!(entry, VendorListEntry::Header(_))
+                    && y > 0.0
+                    && entries
+                        .get(k + 1)
+                        .is_some_and(|next| matches!(next, VendorListEntry::Row { .. }))
+                    && y + VENDOR_HEADER_PITCH + pitch > budget_h + 1e-3
+                {
                     break;
                 }
                 match entry {
@@ -2541,8 +2660,58 @@ impl Bl2VendorMovieDriver {
             UNAFFORDABLE_ROW_ALPHA
         };
         let _ = self.set_number(player, &format!("{thumb_path}._alpha"), alpha);
-        self.drawn_thumb_clips.push(name);
+        self.drawn_thumb_clips.push(name.clone());
+        // `loadMovie` completes asynchronously on a subsequent AVM1 frame; record target bounds so
+        // settle frames re-apply `_x`/`_y`/`_width`/`_height` once loaded content has non-zero size.
+        self.pending_thumb_fits.push((name, box_bounds));
         Ok(true)
+    }
+
+    fn fit_pending_virtual_thumbnails(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<(), MovieError> {
+        if self.pending_thumb_fits.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending_thumb_fits);
+        let mut still_pending = Vec::new();
+        for (name, box_bounds) in pending {
+            let thumb_path = format!("owThumbs.{name}");
+            let b = player.get_bounds_in(self.movie, &thumb_path, &thumb_path)?;
+            self.avm_calls_total += 1;
+            if let Some(loaded) = b
+                && loaded.width() > 0.5
+                && loaded.height() > 0.5
+            {
+                let inset_x = box_bounds.width() * 0.08;
+                let inset_y = box_bounds.height() * 0.08;
+                let _ = self.set_number(
+                    player,
+                    &format!("{thumb_path}._x"),
+                    box_bounds.x_min + inset_x,
+                );
+                let _ = self.set_number(
+                    player,
+                    &format!("{thumb_path}._y"),
+                    box_bounds.y_min + inset_y,
+                );
+                let _ = self.set_number(
+                    player,
+                    &format!("{thumb_path}._width"),
+                    (box_bounds.width() - 2.0 * inset_x).max(1.0),
+                );
+                let _ = self.set_number(
+                    player,
+                    &format!("{thumb_path}._height"),
+                    (box_bounds.height() - 2.0 * inset_y).max(1.0),
+                );
+            } else {
+                still_pending.push((name, box_bounds));
+            }
+        }
+        self.pending_thumb_fits = still_pending;
+        Ok(())
     }
 
     fn draw_cell_icon(
@@ -3030,15 +3199,28 @@ impl Bl2VendorMovieDriver {
         }
         let mut extra = (text_height - VENDOR_FUN_STATS_OVERLAP).max(0.0);
 
-        // Also guard against direct vertical collision between `funstats` bottom and `typeIcon`
-        // top in card-local coordinates so Ammo/Weapon silhouettes never intersect perk text.
+        // Also guard against direct vertical collision between `funstats` bottom and any visible
+        // bottom card child (`manufacturer`, `typeIcon`, `elementalIcon`) so silhouettes and logos
+        // never intersect perk text even when `typeIcon` is hidden (e.g. Class Mods).
         let fun_y = self.get_number(player, &format!("{card}.funstats._y"))?;
-        let icon_y = self.get_number(player, &format!("{card}.typeIcon._y"))?;
-        if fun_y.is_finite() && icon_y.is_finite() {
-            let fun_bottom = fun_y + text_height + 6.0;
-            let needed = (fun_bottom - icon_y).max(0.0);
-            if needed > extra {
-                extra = needed;
+        if fun_y.is_finite() {
+            let mut min_child_y: Option<f64> = None;
+            for child in ["manufacturer", "typeIcon", "elementalIcon"] {
+                let vis = self.get_bool_opt(player, &format!("{card}.{child}._visible"))?;
+                if vis == Some(false) {
+                    continue;
+                }
+                let cy = self.get_number(player, &format!("{card}.{child}._y"))?;
+                if cy.is_finite() {
+                    min_child_y = Some(min_child_y.map_or(cy, |cur| cur.min(cy)));
+                }
+            }
+            if let Some(child_y) = min_child_y {
+                let fun_bottom = fun_y + text_height + 6.0;
+                let needed = (fun_bottom - child_y).max(0.0);
+                if needed > extra {
+                    extra = needed;
+                }
             }
         }
 
@@ -3199,7 +3381,7 @@ impl Bl2VendorMovieDriver {
                     });
                 }
             }
-        } else {
+        } else if !self.using_dynamic_rows {
             let end = (self.list_top + VENDOR_VISIBLE_ROWS).min(view.rows.len());
             for (slot, row_idx) in (self.list_top..end).enumerate() {
                 let y0 = FALLBACK_LIST_Y0 + (slot as f32) * FALLBACK_LIST_ROW_PITCH;
@@ -3323,6 +3505,20 @@ impl Bl2VendorMovieDriver {
         player.set_variable(self.movie, path, AsValue::Bool(value))?;
         self.avm_calls_total += 1;
         Ok(())
+    }
+
+    fn get_bool_opt(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+    ) -> Result<Option<bool>, MovieError> {
+        let val = player.get_variable(self.movie, path)?;
+        self.avm_calls_total += 1;
+        Ok(match val {
+            AsValue::Bool(b) => Some(b),
+            AsValue::Number(n) if n.is_finite() => Some(n != 0.0),
+            _ => None,
+        })
     }
 
     fn set_number(
@@ -3876,6 +4072,33 @@ mod tests {
         assert_eq!(vendor_scroll_top(12, 0, 0, 8), 0);
         assert_eq!(vendor_scroll_top(12, 9, 0, 8), 2);
         assert_eq!(vendor_scroll_top(12, 1, 2, 8), 1);
+
+        // Pixel-height scroll tests: fits == 1 with leading header guarantees selected row is drawn,
+        // and multi-section list that fits inside budget_h never scrolls prematurely.
+        let single_sec = vec![
+            VendorListEntry::Header("AMMO"),
+            VendorListEntry::Row { row_index: 0 },
+        ];
+        assert_eq!(
+            vendor_entry_scroll_top_px(&single_sec, Some(0), 1, 24.0, 84.0, 90.0),
+            1
+        );
+        let three_sec = vec![
+            VendorListEntry::Header("AMMO"),
+            VendorListEntry::Row { row_index: 0 },
+            VendorListEntry::Header("GRENADES"),
+            VendorListEntry::Row { row_index: 1 },
+            VendorListEntry::Header("GRENADE MODS"),
+            VendorListEntry::Row { row_index: 2 },
+        ];
+        // Total height = 3 * (24 + 84) = 324 <= 342 -> never scrolls!
+        assert_eq!(
+            vendor_entry_scroll_top_px(&three_sec, Some(2), 0, 24.0, 84.0, 342.0),
+            0
+        );
+        // Tighter budget = 220 -> selecting row 2 scrolls just enough so row 2 + its header fit.
+        let scrolled = vendor_entry_scroll_top_px(&three_sec, Some(2), 0, 24.0, 84.0, 220.0);
+        assert!(scrolled > 0 && scrolled <= 4);
 
         let tip = format_vendor_tooltip_html(VendorMovieTab::Buy, None);
         assert!(tip.contains("#A4E8F3"));
