@@ -259,15 +259,19 @@ impl Default for FastTravelMenuState {
 }
 
 impl FastTravelMenuState {
-    /// Moves [`Self::selected`] by `delta` (`-1` up, `+1` down) with wrap-around via `rem_euclid`.
+    /// Moves [`Self::selected`] by `delta` (`-1` up, `+1` down) in visible display order
+    /// ([`Self::display_order_indices`]) with wrap-around via `rem_euclid`.
     pub fn move_selection(&mut self, delta: i32) {
-        if self.locations.is_empty() {
+        let order = self.display_order_indices();
+        if order.is_empty() {
             self.selected = 0;
             return;
         }
-        let len = self.locations.len() as i64;
-        let cur = self.selected.min(self.locations.len() - 1) as i64;
-        self.selected = (cur + i64::from(delta)).rem_euclid(len) as usize;
+        let len = order.len() as i64;
+        let cur_idx = self.selected.min(self.locations.len().saturating_sub(1));
+        let pos = order.iter().position(|&idx| idx == cur_idx).unwrap_or(0) as i64;
+        let next_pos = (pos + i64::from(delta)).rem_euclid(len) as usize;
+        self.selected = order[next_pos];
     }
 
     /// Toggles [`Self::sort_mode`] between game order and alphabetical order.
@@ -488,6 +492,10 @@ pub struct Bl2FastTravelMovieDriver {
     scroll_top: usize,
     hovered: Option<FastTravelClickTarget>,
     hit_rects: Vec<FastTravelHitRect>,
+    /// Visible row slot (`0..FAST_TRAVEL_VISIBLE_ROWS`) for each `LocationRow` entry in
+    /// [`Self::hit_rects`], so `hit_test` always resolves live `state.display_order_indices()`
+    /// even after a sort toggle or list shrink before the next `sync_state`.
+    hit_row_slots: Vec<Option<usize>>,
     last_catalog_hash: Option<u64>,
     last_sort_mode: Option<FastTravelSortMode>,
     last_state_hash: Option<u64>,
@@ -512,6 +520,7 @@ impl Bl2FastTravelMovieDriver {
             scroll_top: 0,
             hovered: None,
             hit_rects: Vec::new(),
+            hit_row_slots: Vec::new(),
             last_catalog_hash: None,
             last_sort_mode: None,
             last_state_hash: None,
@@ -627,12 +636,19 @@ impl Bl2FastTravelMovieDriver {
         }
         if has_teleport {
             self.finish_intro_tweens(player)?;
-            // Initialize header labels when unresolved `$<StringAliasMap:...>` placeholders remain.
-            if self.clip_exists(player, "teleport.fastTravelTab")? {
+            // Initialize header labels only when empty or unresolved `$<StringAliasMap:...>`
+            // placeholders remain, preserving any `.int` localization already resolved into the SWF.
+            if self.clip_exists(player, "teleport.fastTravelTab")?
+                && self.needs_placeholder_fallback(player, "teleport.fastTravelTab.text")?
+            {
                 let _ = self.set_string(player, "teleport.fastTravelTab.text", "FAST TRAVEL");
             }
             if has_location_missions
                 && self.clip_exists(player, "teleport.locationMissions.headerText")?
+                && self.needs_placeholder_fallback(
+                    player,
+                    "teleport.locationMissions.headerText.text",
+                )?
             {
                 let _ = self.set_string(
                     player,
@@ -725,9 +741,32 @@ impl Bl2FastTravelMovieDriver {
         let stage_y = norm_y * (FAST_TRAVEL_STAGE_HEIGHT as f32);
 
         if !self.hit_rects.is_empty() {
-            for hit in self.hit_rects.iter().rev() {
-                if point_in_rect(stage_x, stage_y, hit.screen_rect) {
-                    return Some(hit.target);
+            let order = state.display_order_indices();
+            for (i, hit) in self.hit_rects.iter().enumerate().rev() {
+                if !point_in_rect(stage_x, stage_y, hit.screen_rect) {
+                    continue;
+                }
+                match hit.target {
+                    FastTravelClickTarget::LocationRow(cached_idx) => {
+                        let resolved = self
+                            .hit_row_slots
+                            .get(i)
+                            .and_then(|s| *s)
+                            .map_or(Some(cached_idx), |slot| {
+                                order.get(self.scroll_top.saturating_add(slot)).copied()
+                            });
+                        if let Some(loc_idx) = resolved
+                            && loc_idx < state.locations.len()
+                        {
+                            return Some(FastTravelClickTarget::LocationRow(loc_idx));
+                        }
+                    }
+                    FastTravelClickTarget::MapPin(loc_idx) => {
+                        if loc_idx < state.locations.len() {
+                            return Some(FastTravelClickTarget::MapPin(loc_idx));
+                        }
+                    }
+                    other => return Some(other),
                 }
             }
             return None;
@@ -984,6 +1023,7 @@ impl Bl2FastTravelMovieDriver {
                         &[AsValue::Bool(loc.is_waypoint)],
                     );
                 } else {
+                    let _ = self.set_bool(player, &format!("{sel_clip}._visible"), false);
                     let _ = self.invoke_raw(
                         player,
                         &format!("{sel_clip}.markAsCurrentLocation"),
@@ -1005,7 +1045,12 @@ impl Bl2FastTravelMovieDriver {
             let has_missions = !missions.is_empty();
             let _ = self.set_bool(player, "teleport.locationMissions._visible", has_missions);
             if has_missions {
-                if self.clip_exists(player, "teleport.locationMissions.headerText")? {
+                if self.clip_exists(player, "teleport.locationMissions.headerText")?
+                    && self.needs_placeholder_fallback(
+                        player,
+                        "teleport.locationMissions.headerText.text",
+                    )?
+                {
                     let _ = self.set_string(
                         player,
                         "teleport.locationMissions.headerText.text",
@@ -1179,6 +1224,7 @@ impl Bl2FastTravelMovieDriver {
         state: &FastTravelMenuState,
     ) -> Result<(), MovieError> {
         self.hit_rects.clear();
+        self.hit_row_slots.clear();
         if !state.open {
             return Ok(());
         }
@@ -1203,6 +1249,7 @@ impl Bl2FastTravelMovieDriver {
                         target: FastTravelClickTarget::LocationRow(loc_idx),
                         screen_rect: rect,
                     });
+                    self.hit_row_slots.push(Some(slot));
                     pushed_live_rows = true;
                 }
             }
@@ -1220,6 +1267,7 @@ impl Bl2FastTravelMovieDriver {
                         y0 + FALLBACK_LIST_ROW_HEIGHT,
                     ],
                 });
+                self.hit_row_slots.push(Some(slot));
             }
         }
 
@@ -1239,6 +1287,7 @@ impl Bl2FastTravelMovieDriver {
                         target: FastTravelClickTarget::MapPin(loc_idx),
                         screen_rect: rect,
                     });
+                    self.hit_row_slots.push(None);
                 }
             }
         }
@@ -1257,6 +1306,7 @@ impl Bl2FastTravelMovieDriver {
             target: FastTravelClickTarget::SortButton,
             screen_rect: sort_rect,
         });
+        self.hit_row_slots.push(None);
 
         // 4. Close button (`teleport.pcCloseButton`).
         let close_rect = if self.boot_report.has_close_button
@@ -1272,11 +1322,25 @@ impl Bl2FastTravelMovieDriver {
             target: FastTravelClickTarget::CloseButton,
             screen_rect: close_rect,
         });
+        self.hit_row_slots.push(None);
 
         Ok(())
     }
 
     // -------------------------------------------------------------------------------------------- AVM1 helpers
+
+    fn needs_placeholder_fallback(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        text_path: &str,
+    ) -> Result<bool, MovieError> {
+        let cur = player.get_variable(self.movie, text_path)?;
+        self.avm_calls_total += 1;
+        Ok(match cur {
+            AsValue::String(s) => s.trim().is_empty() || s.contains("$<"),
+            _ => true,
+        })
+    }
 
     fn clip_exists(
         &mut self,
@@ -1716,6 +1780,14 @@ mod tests {
         // Toggle sort -> alphabetical orders Canyon Alpha (1), Central Hub (2), Outpost Zebra (0).
         assert_eq!(state.toggle_sort(), FastTravelSortMode::Alphabetical);
         assert_eq!(state.display_order_indices(), vec![1, 2, 0]);
+        // `selected` is currently 2 (middle of [1, 2, 0]); stepping +1 must go to 0, then wrap to 1.
+        state.move_selection(1);
+        assert_eq!(state.selected, 0);
+        state.move_selection(1);
+        assert_eq!(state.selected, 1);
+        // Stepping -1 from 1 wraps backwards to 0 in alphabetical order.
+        state.move_selection(-1);
+        assert_eq!(state.selected, 0);
 
         // Empty list stays safe.
         state.locations.clear();

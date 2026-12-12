@@ -472,16 +472,35 @@ impl FastTravelStationsState {
         }
 
         // 4. Scan every loaded level for `FastTravelStation` and `ResurrectTravelStation` actors.
+        let holo_aabb = {
+            let holo = build_hologram_mesh();
+            let holo_pts: Vec<[f32; 3]> = holo.vertices.iter().map(|v| v.position).collect();
+            Aabb::from_points(&holo_pts)
+        };
         let local_bounds_pts: Vec<[f32; 3]> = if let Some((_, _, _, _, ref pts)) = decoded_mesh {
-            let base_aabb = Aabb::from_points(pts).unwrap_or(Aabb {
+            let mut base_aabb = Aabb::from_points(pts).unwrap_or(Aabb {
                 min: FALLBACK_LOCAL_MIN,
                 max: FALLBACK_LOCAL_MAX,
             });
-            // Expand upper Z to include the floating hologram orb above FastTravel pedestals.
-            let max_z = base_aabb.max[2].max(HOLO_PLANET_CENTER_LOCAL[2] + HOLO_PLANET_RADIUS);
-            aabb_corners(base_aabb.min, [base_aabb.max[0], base_aabb.max[1], max_z]).to_vec()
+            // Union with the full procedural hologram AABB (X, Y, and Z) so frustum culling and
+            // aim checks never clip the orbiting moon, tilted ring, or wing lamps.
+            if let Some(h) = holo_aabb {
+                for axis in 0..3 {
+                    base_aabb.min[axis] = base_aabb.min[axis].min(h.min[axis]);
+                    base_aabb.max[axis] = base_aabb.max[axis].max(h.max[axis]);
+                }
+            }
+            aabb_corners(base_aabb.min, base_aabb.max).to_vec()
         } else {
-            aabb_corners(FALLBACK_LOCAL_MIN, FALLBACK_LOCAL_MAX).to_vec()
+            let mut fallback_min = FALLBACK_LOCAL_MIN;
+            let mut fallback_max = FALLBACK_LOCAL_MAX;
+            if let Some(h) = holo_aabb {
+                for axis in 0..3 {
+                    fallback_min[axis] = fallback_min[axis].min(h.min[axis]);
+                    fallback_max[axis] = fallback_max[axis].max(h.max[axis]);
+                }
+            }
+            aabb_corners(fallback_min, fallback_max).to_vec()
         };
 
         let mut stations = Vec::new();
@@ -540,6 +559,11 @@ impl FastTravelStationsState {
     /// Reference skeleton bone count of `Skel_FastTravel`.
     pub const fn bone_count(&self) -> usize {
         self.bone_count
+    }
+
+    /// Material slot index per section of [`Self::mesh`].
+    pub fn section_slots(&self) -> &[usize] {
+        &self.section_slots
     }
 
     /// Material paths declared on `Skel_FastTravel`.
@@ -630,6 +654,11 @@ impl FastTravelStationsState {
 
         for (idx, station) in self.stations.iter().enumerate() {
             if !station.kind.is_fast_travel() {
+                continue;
+            }
+            if !station.world_aabb.min.iter().all(|v| v.is_finite())
+                || !station.world_aabb.max.iter().all(|v| v.is_finite())
+            {
                 continue;
             }
             let min_b = [
@@ -1204,6 +1233,8 @@ fn scan_level_stations(
             world_affine,
             world_aabb,
             exit_points,
+            // Both `FastTravelStation` (Sanctuary) and `ResurrectTravelStation` can resurrect
+            // (`SLICE_WORLD_PLACEMENT.md` §1e); per-actor definition overrides remain `UNVERIFIED`.
             can_resurrect: true,
             touch_radius,
             touch_height,
