@@ -1662,6 +1662,173 @@ fn solve_arm_ik(
         quat_norm(quat_mul(conjugate(hand_parent_q), hand_model_rot)).unwrap_or(locals[hand_idx].rotation);
 }
 
+/// Clean-room first-person combat viewmodel pose inputs for ADS iron-sight centering, melee slash arc, and
+/// left-hand grenade toss weapon dip (lane WD1; **UNVERIFIED** host stand-in).
+///
+/// Defaults to all zeroes (`0.0`), keeping existing hip-fire viewmodel poses bit-for-bit unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CombatViewmodelPose {
+    /// Smooth ADS blend in `0.0..=1.0` (`0.0` = hip-fire, `1.0` = iron-sights centered).
+    pub ads_blend: f32,
+    /// Normalized melee swing progress in `0.0..=1.0` (`0.0` = idle).
+    pub melee_t: f32,
+    /// Normalized grenade throw progress in `0.0..=1.0` (`0.0` = idle).
+    pub grenade_t: f32,
+}
+
+impl CombatViewmodelPose {
+    pub fn new(ads_blend: f32, melee_t: f32, grenade_t: f32) -> Self {
+        Self {
+            ads_blend,
+            melee_t,
+            grenade_t,
+        }
+        .sanitized()
+    }
+
+    /// Clamps finite fields to `0.0..=1.0` and replaces any NaN/Inf with `0.0`.
+    pub fn sanitized(self) -> Self {
+        let clean = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        Self {
+            ads_blend: clean(self.ads_blend),
+            melee_t: clean(self.melee_t),
+            grenade_t: clean(self.grenade_t),
+        }
+    }
+
+    pub fn is_neutral(&self) -> bool {
+        let s = self.sanitized();
+        s.ads_blend <= 1e-6 && s.melee_t <= 1e-6 && s.grenade_t <= 1e-6
+    }
+}
+
+fn combat_smoothstep(t: f32) -> f32 {
+    let x = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Per-family camera-space ADS centering delta `[dx_fwd, dy_right, dz_up]` in uu (`UNVERIFIED` host stand-in):
+/// pulls slightly back (`-X`), shifts left toward screen center (`-Y` cancelling hip right offset), and raises sight
+/// line (`+Z`).
+fn ads_center_delta_for_family(family: WeaponFamily) -> [f32; 3] {
+    match family {
+        WeaponFamily::Pistol => [-4.0, -11.5, 4.2],
+        WeaponFamily::Smg => [-4.5, -11.6, 4.5],
+        WeaponFamily::AssaultRifle => [-5.0, -11.8, 4.8],
+        WeaponFamily::SniperRifle => [-6.0, -12.0, 5.2],
+        WeaponFamily::Shotgun => [-4.2, -11.6, 4.4],
+        WeaponFamily::Launcher => [-3.5, -10.5, 3.6],
+    }
+}
+
+/// Computes camera-space `(pos_uu, [pitch, yaw, roll]_rad)` delta driven purely by [`CombatViewmodelPose`]
+/// (**UNVERIFIED** host stand-in).
+fn combat_pose_delta(family: WeaponFamily, pose: CombatViewmodelPose) -> ([f32; 3], [f32; 3]) {
+    let p = pose.sanitized();
+    let mut dx = 0.0f32;
+    let mut dy = 0.0f32;
+    let mut dz = 0.0f32;
+    let mut pitch = 0.0f32;
+    let mut yaw = 0.0f32;
+    let mut roll = 0.0f32;
+
+    // 1. Melee slash arc (windup pull-back -> brisk forward-and-across lunge + pitch/roll kick).
+    let melee_env = if p.melee_t > 0.0 {
+        (sin_f64(std::f64::consts::PI * f64::from(p.melee_t)) as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if p.melee_t > 0.0 && p.melee_t < 1.0 {
+        let m = p.melee_t;
+        if m < 0.14 {
+            let w = m / 0.14;
+            dx -= 3.0 * w;
+            dy += 4.0 * w;
+            dz += 3.0 * w;
+            pitch += 0.14 * w;
+            roll += 0.20 * w;
+        } else {
+            let u = ((m - 0.14) / 0.86).clamp(0.0, 1.0);
+            let arc = (sin_f64(std::f64::consts::PI * f64::from(u)) as f32).clamp(0.0, 1.0);
+            dx += 14.0 * arc;
+            dy -= 16.0 * arc;
+            dz += (0.35 - u) * arc * 8.0;
+            pitch -= 0.34 * arc;
+            yaw -= 0.45 * arc;
+            roll -= 0.58 * arc;
+        }
+    }
+
+    // 2. ADS iron-sight centering (yields smoothly to an active melee slash).
+    if p.ads_blend > 0.0 {
+        let ads_w = combat_smoothstep(p.ads_blend) * (1.0 - melee_env);
+        let center = ads_center_delta_for_family(family);
+        dx += center[0] * ads_w;
+        dy += center[1] * ads_w;
+        dz += center[2] * ads_w;
+    }
+
+    // 3. Grenade throw dip (weapon dips down & slightly right while left hand tosses).
+    if p.grenade_t > 0.0 && p.grenade_t < 1.0 {
+        let g_env = (sin_f64(std::f64::consts::PI * f64::from(p.grenade_t)) as f32).clamp(0.0, 1.0);
+        dx -= 3.0 * g_env;
+        dy += 3.5 * g_env;
+        dz -= 7.5 * g_env;
+        pitch -= 0.24 * g_env;
+        roll += 0.22 * g_env;
+    }
+
+    ([dx, dy, dz], [pitch, yaw, roll])
+}
+
+/// Applies [`CombatViewmodelPose`] onto a camera-space weapon `feel_offset` `(pos_uu, [pitch, yaw, roll]_rad)`
+/// (**UNVERIFIED** host stand-in):
+/// - Neutral pose (`0.0, 0.0, 0.0`) returns `feel_offset` unchanged.
+/// - ADS damps walk bob/sway by `1.0 - 0.8 * ads_blend` and shifts the weapon toward screen center iron-sights.
+/// - Melee drives a forward-and-across slash arc with pitch/roll kick.
+/// - Grenade throw dips the weapon briefly while the left-hand toss plays.
+pub fn apply_combat_pose_to_feel(
+    family: WeaponFamily,
+    feel_offset: ([f32; 3], [f32; 3]),
+    pose: CombatViewmodelPose,
+) -> ([f32; 3], [f32; 3]) {
+    let p = pose.sanitized();
+    if p.is_neutral() {
+        return feel_offset;
+    }
+    let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let damp = (1.0 - 0.8 * p.ads_blend).clamp(0.2, 1.0);
+    let (dpos, drot) = combat_pose_delta(family, p);
+    (
+        [
+            clean(feel_offset.0[0]) * damp + dpos[0],
+            clean(feel_offset.0[1]) * damp + dpos[1],
+            clean(feel_offset.0[2]) * damp + dpos[2],
+        ],
+        [
+            clean(feel_offset.1[0]) * damp + drot[0],
+            clean(feel_offset.1[1]) * damp + drot[1],
+            clean(feel_offset.1[2]) * damp + drot[2],
+        ],
+    )
+}
+
+/// Convenience wrapper around [`apply_combat_pose_to_feel`] taking scalar `(ads_blend, melee_t, grenade_t)` weights
+/// (**UNVERIFIED** host stand-in).
+pub fn viewmodel_combat_offset(
+    family: WeaponFamily,
+    feel_offset: ([f32; 3], [f32; 3]),
+    ads_blend: f32,
+    melee_t: f32,
+    grenade_t: f32,
+) -> ([f32; 3], [f32; 3]) {
+    apply_combat_pose_to_feel(
+        family,
+        feel_offset,
+        CombatViewmodelPose::new(ads_blend, melee_t, grenade_t),
+    )
+}
+
 /// Builds a clean-room procedural first-person pose for Maya's native `Hands_Siren` skeleton (**UNVERIFIED** host
 /// stand-in when no UModel `.psa` clips are loaded).
 ///
@@ -1675,6 +1842,29 @@ pub fn evaluate_procedural_arms_pose(
     action: ArmsAction,
     action_progress: f64,
     family: WeaponFamily,
+) -> Result<Pose, String> {
+    evaluate_procedural_arms_pose_with_combat(
+        skeleton,
+        camera_bone,
+        time_s,
+        action,
+        action_progress,
+        family,
+        CombatViewmodelPose::default(),
+    )
+}
+
+/// [`evaluate_procedural_arms_pose`] extended with [`CombatViewmodelPose`] for ADS iron-sight centering (with
+/// `1.0 - 0.8 * ads_blend` breathing/sway damping), melee forward-and-across slash arc, and left-hand grenade toss
+/// with right-hand weapon dip (lane WD1; **UNVERIFIED** host stand-in).
+pub fn evaluate_procedural_arms_pose_with_combat(
+    skeleton: &Skeleton,
+    camera_bone: usize,
+    time_s: f64,
+    action: ArmsAction,
+    action_progress: f64,
+    family: WeaponFamily,
+    combat: CombatViewmodelPose,
 ) -> Result<Pose, String> {
     let mut locals = skeleton.bind.clone();
     let find = |name: &str| {
@@ -1706,9 +1896,12 @@ pub fn evaluate_procedural_arms_pose(
         locals[spine].translation = v3_add(locals[spine].translation, spine_delta);
     }
 
-    // Subtle idle breathing wave.
-    let breath_z = sin_f64(time_s * 1.9) * 0.45;
-    let breath_y = cos_f64(time_s * 0.95) * 0.25;
+    let combat = combat.sanitized();
+    let ads_damp = f64::from((1.0 - 0.8 * combat.ads_blend).clamp(0.2, 1.0));
+
+    // Subtle idle breathing wave (damped by `1.0 - 0.8 * ads_blend` while aiming down sights).
+    let breath_z = sin_f64(time_s * 1.9) * 0.45 * ads_damp;
+    let breath_y = cos_f64(time_s * 0.95) * 0.25 * ads_damp;
 
     // Action envelopes (0..1 smooth curves).
     let p = action_progress.clamp(0.0, 1.0);
@@ -1781,6 +1974,40 @@ pub fn evaluate_procedural_arms_pose(
             r_pitch = -0.30 * dip;
         }
         ArmsAction::Idle => {}
+    }
+
+    // Combat pose overlays (ADS centering, melee slash arc, left-hand grenade toss + right-hand weapon dip).
+    if !combat.is_neutral() {
+        let (dpos, drot) = combat_pose_delta(family, combat);
+        r_cam[0] += f64::from(dpos[0]);
+        r_cam[1] += f64::from(dpos[1]);
+        r_cam[2] += f64::from(dpos[2]);
+        r_pitch += f64::from(drot[0]);
+        r_roll += f64::from(drot[2]);
+
+        if combat.ads_blend > 0.0 {
+            let ads_w = f64::from(combat_smoothstep(combat.ads_blend));
+            let center = ads_center_delta_for_family(family);
+            l_cam[0] += f64::from(center[0]) * ads_w * 0.85;
+            l_cam[1] += f64::from(center[1]) * ads_w * 0.85;
+            l_cam[2] += f64::from(center[2]) * ads_w * 0.85;
+        }
+        if combat.melee_t > 0.0 && combat.melee_t < 1.0 {
+            let m_env = sin_f64(std::f64::consts::PI * f64::from(combat.melee_t)).clamp(0.0, 1.0);
+            l_cam[0] -= 4.0 * m_env;
+            l_cam[1] -= 5.0 * m_env;
+            l_cam[2] -= 3.5 * m_env;
+        }
+        if combat.grenade_t > 0.0 && combat.grenade_t < 1.0 {
+            // Left hand sweeps back, arcs upward/forward to toss grenade, and releases with open palm.
+            let g = f64::from(combat.grenade_t);
+            let toss_env = sin_f64(std::f64::consts::PI * g).clamp(0.0, 1.0);
+            let fwd_arc = sin_f64(std::f64::consts::PI * ((g - 0.15).clamp(0.0, 0.85) / 0.85)).clamp(0.0, 1.0);
+            l_cam[0] += -6.0 * (1.0 - fwd_arc) * toss_env + 12.0 * fwd_arc;
+            l_cam[1] += (-9.5 - l_cam[1]) * toss_env;
+            l_cam[2] += (-2.5 - l_cam[2]) * toss_env;
+            l_splay = l_splay.max(fwd_arc);
+        }
     }
 
     // Build clean model-space wrist rotations for holding a weapon (+X forward, +Y right, +Z up).
@@ -2029,6 +2256,7 @@ pub struct LoadoutVisuals {
     slots: Vec<Option<WeaponVisualSlot>>,
     active: usize,
     last_weapon_world: Option<Affine>,
+    combat_pose: CombatViewmodelPose,
 }
 
 impl LoadoutVisuals {
@@ -2037,7 +2265,25 @@ impl LoadoutVisuals {
             slots,
             active: 0,
             last_weapon_world: None,
+            combat_pose: CombatViewmodelPose::default(),
         }
+    }
+
+    /// Builder setting ADS iron-sight centering, melee slash arc, and grenade throw dip weights
+    /// (lane WD1; **UNVERIFIED** host stand-in).
+    pub fn with_combat_pose(mut self, ads_blend: f32, melee_t: f32, grenade_t: f32) -> Self {
+        self.combat_pose = CombatViewmodelPose::new(ads_blend, melee_t, grenade_t);
+        self
+    }
+
+    /// Updates ADS, melee, and grenade throw combat pose weights in place (**UNVERIFIED** host stand-in).
+    pub fn set_combat_pose(&mut self, ads_blend: f32, melee_t: f32, grenade_t: f32) {
+        self.combat_pose = CombatViewmodelPose::new(ads_blend, melee_t, grenade_t);
+    }
+
+    /// Current sanitized [`CombatViewmodelPose`] applied during weapon placement.
+    pub fn combat_pose(&self) -> CombatViewmodelPose {
+        self.combat_pose
     }
 
     pub fn slot_count(&self) -> usize {
@@ -2156,13 +2402,26 @@ impl LoadoutVisuals {
             } else {
                 weapon_bone_local_alignment(family)
             };
-            let world = align.then(bone_world);
+            if self.combat_pose.is_neutral() {
+                let world = align.then(bone_world);
+                return world.is_finite().then_some(world);
+            }
+            let (dpos, drot) = combat_pose_delta(family, self.combat_pose);
+            let local_rot = feel_local_affine([0.0, 0.0, 0.0], drot);
+            let mut world = align.then(&local_rot).then(bone_world);
+            let [fwd, right, up] = rotator_axes(view.rotation);
+            for axis in 0..3 {
+                world.translation[axis] += fwd[axis] * f64::from(dpos[0])
+                    + right[axis] * f64::from(dpos[1])
+                    + up[axis] * f64::from(dpos[2]);
+            }
             return world.is_finite().then_some(world);
         }
         let align = weapon_bone_local_alignment(family);
         let eye = Placement::new(view.eye, view.rotation, 1.0, [1.0; 3]).affine()?;
         let base_cam = Placement::new([34.0, 12.0, -14.0], Rotator::default(), 1.0, [1.0; 3]).affine()?;
-        let feel = feel_local_affine(feel_offset.0, feel_offset.1);
+        let effective_feel = apply_combat_pose_to_feel(family, feel_offset, self.combat_pose);
+        let feel = feel_local_affine(effective_feel.0, effective_feel.1);
         let world = align.then(&base_cam).then(&feel).then(&eye);
         world.is_finite().then_some(world)
     }
@@ -2793,5 +3052,77 @@ mod w2_tests {
         assert!(spec.base.diffuse.is_none());
         assert!(spec.base.normal.is_none());
         assert_eq!(spec.master_gun.unwrap().detail_channel, 2);
+    }
+
+    #[test]
+    fn combat_viewmodel_pose_ads_centering_bob_damping_melee_slash_and_grenade_dip() {
+        let base_feel = ([1.0f32, 2.0, -1.5], [0.1, -0.05, 0.08]);
+
+        // 1. Neutral pose leaves feel_offset bit-for-bit unchanged.
+        let neutral = apply_combat_pose_to_feel(WeaponFamily::AssaultRifle, base_feel, CombatViewmodelPose::default());
+        assert_eq!(neutral, base_feel);
+
+        // 2. Full ADS centers weapon horizontally (-Y), raises sights (+Z), pulls back (-X),
+        //    and damps walk bob/sway by `1.0 - 0.8 * 1.0 = 0.2`.
+        let ads_only_no_bob = viewmodel_combat_offset(WeaponFamily::SniperRifle, ([0.0; 3], [0.0; 3]), 1.0, 0.0, 0.0);
+        assert!(ads_only_no_bob.0[0] < -4.0, "ADS pulls weapon slightly back");
+        assert!((ads_only_no_bob.0[1] - (-12.0)).abs() < 1e-4, "ADS cancels right offset toward center");
+        assert!(ads_only_no_bob.0[2] > 4.0, "ADS raises sight line");
+
+        let ads_with_bob = viewmodel_combat_offset(WeaponFamily::SniperRifle, base_feel, 1.0, 0.0, 0.0);
+        let damped_bob_x = ads_with_bob.0[0] - ads_only_no_bob.0[0];
+        let damped_bob_y = ads_with_bob.0[1] - ads_only_no_bob.0[1];
+        let damped_rot_p = ads_with_bob.1[0] - ads_only_no_bob.1[0];
+        assert!((damped_bob_x - base_feel.0[0] * 0.2).abs() < 1e-4);
+        assert!((damped_bob_y - base_feel.0[1] * 0.2).abs() < 1e-4);
+        assert!((damped_rot_p - base_feel.1[0] * 0.2).abs() < 1e-4);
+
+        // 3. Melee slash drives forward (+X) and across-screen (-Y) lunge with negative pitch/roll kick.
+        let melee_mid = viewmodel_combat_offset(WeaponFamily::Pistol, ([0.0; 3], [0.0; 3]), 0.0, 0.45, 0.0);
+        assert!(melee_mid.0[0] > 8.0, "melee slash thrusts forward, got {}", melee_mid.0[0]);
+        assert!(melee_mid.0[1] < -8.0, "melee slash sweeps across left, got {}", melee_mid.0[1]);
+        assert!(melee_mid.1[0] < -0.15, "melee slash kicks pitch, got {}", melee_mid.1[0]);
+        assert!(melee_mid.1[2] < -0.25, "melee slash kicks roll, got {}", melee_mid.1[2]);
+
+        // 4. Grenade throw dips weapon down (-Z) and pitches muzzle down while left hand tosses.
+        let nade_mid = viewmodel_combat_offset(WeaponFamily::Smg, ([0.0; 3], [0.0; 3]), 0.0, 0.0, 0.5);
+        assert!(nade_mid.0[2] < -5.0, "grenade toss dips weapon down, got {}", nade_mid.0[2]);
+        assert!(nade_mid.1[0] < -0.15, "grenade toss pitches muzzle down, got {}", nade_mid.1[0]);
+
+        // 5. LoadoutVisuals::with_combat_pose shifts world placement cleanly (both camera fallback and bone attached)
+        //    and sanitizes NaN/Inf inputs safely.
+        let view = ViewPose {
+            eye: [0.0, 0.0, 100.0],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let hip_vis = LoadoutVisuals::new(Vec::new());
+        let hip_world = hip_vis
+            .compute_weapon_world(&view, None, ([0.0; 3], [0.0; 3]))
+            .expect("hip weapon world");
+
+        let ads_vis = LoadoutVisuals::new(Vec::new()).with_combat_pose(1.0, 0.0, 0.0);
+        let ads_world = ads_vis
+            .compute_weapon_world(&view, None, ([0.0; 3], [0.0; 3]))
+            .expect("ads weapon world");
+        assert!(ads_world.translation[1].abs() < hip_world.translation[1].abs());
+        assert!(ads_world.translation[2] > hip_world.translation[2]);
+        assert!(ads_world.translation[0] < hip_world.translation[0]);
+
+        // Bone-attached mode applies combat pose delta in camera space too.
+        let fake_bone = Placement::new([34.0, 12.0, 86.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap();
+        let bone_hip = hip_vis.compute_weapon_world(&view, Some(&fake_bone), ([0.0; 3], [0.0; 3])).unwrap();
+        let bone_ads = ads_vis.compute_weapon_world(&view, Some(&fake_bone), ([0.0; 3], [0.0; 3])).unwrap();
+        assert!(bone_ads.translation[1] < bone_hip.translation[1] - 10.0);
+        assert!(bone_ads.translation[2] > bone_hip.translation[2] + 3.0);
+
+        // NaN/Inf inputs sanitize back to neutral without poisoning transforms.
+        let mut nan_vis = LoadoutVisuals::new(Vec::new());
+        nan_vis.set_combat_pose(f32::NAN, f32::INFINITY, -2.0);
+        assert!(nan_vis.combat_pose().is_neutral());
+        let nan_world = nan_vis.compute_weapon_world(&view, None, ([0.0; 3], [0.0; 3])).unwrap();
+        assert_eq!(nan_world, hip_world);
     }
 }
