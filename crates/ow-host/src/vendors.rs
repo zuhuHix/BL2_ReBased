@@ -727,7 +727,7 @@ impl VendorsState {
     }
 
     /// Updates wall-occluded aim targeting within [`VENDOR_INTERACT_DISTANCE`] (`350 uu`), returning the aimed
-    /// machine index and `[E] <Vendor Name>` prompt.
+    /// machine index and `"[E] SHOP"` prompt (`docs/verification/CONTROLS.md:156`).
     pub fn update_aim(
         &mut self,
         world: &CollisionWorld,

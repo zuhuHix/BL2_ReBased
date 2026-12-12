@@ -95,8 +95,8 @@ pub struct SegmentActions {
     /// Place Maya inside Sanctuary's rotunda facing `FastTravelStation_0` (~240 uu in front, ~+6 deg upward pitch)
     /// on first tick (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
     pub face_fast_travel: bool,
-    /// Place Maya in front of a Sanctuary Marcus Munitions vending machine aiming directly at it so `[E] SHOP`
-    /// triggers cleanly on first tick (PP4, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+    /// Place Maya in front of an unobstructed Sanctuary vending machine (preferring Items -> Health -> Weapons)
+    /// aiming directly at it so `[E] SHOP` triggers cleanly on first tick (PP4, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
     pub face_vendor: bool,
     /// Open `UI_FastTravelStation` menu directly on first tick (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
     /// UNVERIFIED).

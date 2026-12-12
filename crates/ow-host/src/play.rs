@@ -3003,7 +3003,7 @@ impl PlayWorld {
                                 let has_3d = gear.visual.has_3d_asset();
                                 let eq_gear = equipped_gear[gear.slot.index()]
                                     .as_ref()
-                                    .filter(|eq| eq.id != gear.id);
+                                    .filter(|eq| eq.id == 0 || eq.id != gear.id);
                                 let detail = build_vendor_gear_card_detail(gear, eq_gear, has_3d);
                                 if has_3d {
                                     thumb_payload.rows.insert(
@@ -3064,7 +3064,7 @@ impl PlayWorld {
                                 let has_3d = gear.visual.has_3d_asset();
                                 let eq_gear = equipped_gear[gear.slot.index()]
                                     .as_ref()
-                                    .filter(|eq| eq.id != gear.id);
+                                    .filter(|eq| eq.id == 0 || eq.id != gear.id);
                                 let detail = build_vendor_gear_card_detail(gear, eq_gear, has_3d);
                                 if has_3d {
                                     let item_id = if gear.id != 0 {
@@ -3927,8 +3927,11 @@ impl PlayWorld {
                     f64::from(0.5 * (machine.world_min[1] + machine.world_max[1])),
                     f64::from(0.5 * (machine.world_min[2] + machine.world_max[2])),
                 ];
-                let floor_z =
-                    f64::from(machine.world_min[2]) + self.standing_params.shape.half_height() + 2.0;
+                let min_z = machine.world_min[2].min(machine.world_max[2]);
+                let floor_z = f64::from(min_z) + self.standing_params.shape.half_height() + 2.0;
+                if !target.iter().all(|v| v.is_finite()) || !floor_z.is_finite() {
+                    continue;
+                }
                 for &(ox, oy) in &[(fx, fy), (-fx, -fy), (rx, ry), (-rx, -ry)] {
                     let stand = [target[0] + ox * 145.0, target[1] + oy * 145.0, floor_z];
                     let mut probe = self.mover.clone();
@@ -3937,9 +3940,9 @@ impl PlayWorld {
                     probe.velocity = ZERO;
                     probe.physics = Physics::Walking;
                     probe.lift_out_of_solid(&self.world);
-                    // Reject stand positions that collided/lifted far away from the floor.
+                    // Reject stand positions that collided/lifted far away from the floor or produced non-finite Z.
                     let shift_z = (probe.location[2] - floor_z).abs();
-                    if shift_z > 48.0 {
+                    if !shift_z.is_finite() || shift_z > 48.0 {
                         continue;
                     }
                     let eye = probe.eye();
@@ -3980,6 +3983,8 @@ impl PlayWorld {
                 self.prev_eye = self.mover.eye();
                 self.stats.borrow_mut().end = self.mover.location;
             }
+            // Refresh vendor aim cache to match Maya's final pose so probe iterations leave no stale aim state.
+            let _ = self.vendors.update_aim(&self.world, self.mover.eye(), self.mover.view);
         }
         if actions.fast_travel_open {
             self.open_fast_travel_menu();
@@ -7948,7 +7953,7 @@ fn build_vendor_stock_card_detail(
                     crate::inventory::GearSlotKind::Relic
                 },
                 spec,
-                rarity_color: crate::loadout::rarity_color_for_band(&stock.rarity_name),
+                rarity_color: stock.rarity_color,
             };
             let detail = VendorCardDetail {
                 manufacturer: String::new(),
@@ -7974,7 +7979,7 @@ fn build_vendor_stock_card_detail(
                 item_id: synth_id,
                 kind: crate::inventory::GearSlotKind::Shield,
                 spec: crate::gear_visuals::GearVisualSpec::health_vial(),
-                rarity_color: crate::loadout::rarity_color_for_band(&stock.rarity_name),
+                rarity_color: stock.rarity_color,
             };
             let detail = VendorCardDetail {
                 manufacturer: String::new(),
@@ -8046,7 +8051,7 @@ fn build_vendor_stock_card_detail(
                 item_id: synth_id,
                 kind: crate::inventory::GearSlotKind::Relic,
                 spec: crate::gear_visuals::GearVisualSpec::eridium_container(),
-                rarity_color: crate::loadout::rarity_color_for_band(&stock.rarity_name),
+                rarity_color: stock.rarity_color,
             };
             let detail = VendorCardDetail {
                 manufacturer: String::new(),
@@ -8067,7 +8072,7 @@ fn build_vendor_stock_card_detail(
                 item_id: synth_id,
                 kind: crate::inventory::GearSlotKind::Relic,
                 spec: crate::gear_visuals::GearVisualSpec::eridium_bar(),
-                rarity_color: crate::loadout::rarity_color_for_band(&stock.rarity_name),
+                rarity_color: stock.rarity_color,
             };
             let detail = VendorCardDetail {
                 manufacturer: String::new(),

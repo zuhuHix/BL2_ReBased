@@ -5433,12 +5433,25 @@ fn pp4_native_hud_prompt_forwarding_and_face_vendor_script_action() {
         Some(("shop", "[E] SHOP"))
     );
 
-    // 3. When `Snapshot::interact_prompt` is `None` (e.g., overlay open), `bl2_hud_state_from_sim_snapshot`
-    //    clears `use_prompt` cleanly even if `hud.target_prompt` had a stale string.
+    // 3. When `interact_prompt` is `None` (e.g., overlay open / downed / fly mode), BOTH
+    //    `build_bl2_hud_state_from_snapshot` (called directly by PlayDrawer) AND
+    //    `bl2_hud_state_from_sim_snapshot` clear `use_prompt` cleanly even if `hud.target_prompt` is stale.
     let mut cleared = snap_v.clone();
     cleared.interact_prompt = None;
     let mut stale_hud = HudSnapshot::default();
     stale_hud.target_prompt = Some("[E] STALE".to_string());
+    let direct_cleared = build_bl2_hud_state_from_snapshot(
+        Some(&stale_hud),
+        None,
+        None,
+        DownPhase::Downed,
+        Some(0.5),
+        false,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(direct_cleared.use_prompt, None);
     cleared.hud = Some(stale_hud);
     let hud_cleared = bl2_hud_state_from_sim_snapshot(&cleared);
     assert_eq!(hud_cleared.use_prompt, None);

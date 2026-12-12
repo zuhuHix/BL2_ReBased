@@ -121,11 +121,9 @@ pub fn build_bl2_hud_state_from_snapshot(
     interact_prompt: Option<&str>,
 ) -> Bl2HudState {
     let mut state = Bl2HudState::from_play_snapshots(hud, loadout);
-    if let Some(prompt) = interact_prompt {
-        state.set_interact_prompt_text(Some(prompt));
-    } else if hud.and_then(|h| h.target_prompt.as_deref()).is_none() {
-        state.set_interact_prompt_text(None);
-    }
+    // `interact_prompt` is authoritative (already folds `hud.target_prompt` when alive/unobstructed
+    // and is `None` while downed, flying, or in modal overlays), so always sync `p1.tools` directly.
+    state.set_interact_prompt_text(interact_prompt);
     if let Some(tracker) = mission_tracker {
         state.mission_tracker = Some(tracker.clone());
     }
@@ -161,7 +159,7 @@ pub fn build_bl2_hud_state_from_snapshot(
 /// Convenience wrapper folding a full [`Snapshot`] into [`Bl2HudState`] for `Bl2HudDriver`
 /// (lanes SL3, Wave 2 & PP4; **UNVERIFIED** host stand-in).
 pub fn bl2_hud_state_from_sim_snapshot(snapshot: &Snapshot) -> Bl2HudState {
-    let mut state = build_bl2_hud_state_from_snapshot(
+    build_bl2_hud_state_from_snapshot(
         snapshot.hud.as_ref(),
         snapshot.loadout_hud.as_ref(),
         snapshot.mission_tracker.as_ref(),
@@ -171,11 +169,7 @@ pub fn bl2_hud_state_from_sim_snapshot(snapshot: &Snapshot) -> Bl2HudState {
         snapshot.status_toast.as_deref(),
         snapshot.injured_tip.as_deref(),
         snapshot.interact_prompt.as_deref(),
-    );
-    if snapshot.interact_prompt.is_none() {
-        state.set_interact_prompt_text(None);
-    }
-    state
+    )
 }
 
 /// Pushes host stand-in gameplay HUD variables into `movie` on `player` (**UNVERIFIED** in the running game).
