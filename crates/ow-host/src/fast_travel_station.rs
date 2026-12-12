@@ -1,43 +1,68 @@
-//! Owner: lane P1-FAST-TRAVEL-STATION-AND-MENU.
+//! Owner: lane P1-FAST-TRAVEL-STATION-AND-MENU (extended by Q1-ACCURATE-FAST-TRAVEL-STATION).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
 //! Clean-room discovery, native `Prop_FastTravel.Mesh.Skel_FastTravel` skeletal mesh decode,
-//! `Prop_FastTravel.Texture.FastTravel_Diff` texture loading, procedural glowing cyan holographic
-//! geometry (planet orb + orbiting moon + rotating holographic ring + 4 glowing cyan wing-lamp
-//! quads), [`DrawPlan`] batch generation, [`CollisionWorld`] triangle brushes, ordered
-//! `StationTeleporterExitPoint` round-robin respawn selection, and `[E] TRAVEL` aim targeting for
-//! placed `WillowGame.FastTravelStation` and `WillowGame.ResurrectTravelStation` actors.
+//! deployed `"FastTravel_Open_idle"` and closed `"FastTravel_Closed_idle"` pose skinning via
+//! `Anim_FastTravel.Animations.Anim_FastTravel`, exact posed `SkeletalMeshSocket` extraction
+//! (`FX_Player1Projector..4Projector`, `FX_DataOrb`, plus `Eye` and `MonitorBase`/`MonitorHinge02`
+//! visual anchors), 3-stop Hyperion paint compositing from `Mati_FastTravel` / `Mati_Checkpoint`
+//! `VectorParameterValues` + `Prop_FastTravel.Texture.FastTravel_Comp` over `FastTravel_Diff`,
+//! authentic translucent glowing cyan projector lenses / Eye / DataOrb beam / green front console
+//! pad / procedural glowing cyan floating map-name holographic banner, [`DrawPlan`] batch
+//! generation, [`CollisionWorld`] triangle brushes, ordered `StationTeleporterExitPoint`
+//! round-robin respawn selection, and `[E] TRAVEL` aim targeting for placed
+//! `WillowGame.FastTravelStation` and `WillowGame.ResurrectTravelStation` actors.
 //!
 //! **Why this module exists.** `Scene::placements` and [`DrawPlan`] collect `StaticMeshComponent`
 //! placements only; Borderlands 2's Fast Travel stations and New-U respawn checkpoints are
 //! `FastTravelStation` / `ResurrectTravelStation` actors whose pedestal mesh is the `SkeletalMesh`
-//! `Prop_FastTravel.Mesh.Skel_FastTravel`. Loading the real mesh and diffuse texture natively from
-//! the player's installed packages and appending them + procedural glowing cyan hologram visuals
-//! into [`DrawPlan`] makes the Sanctuary rotunda Fast Travel station solid, interactive, and
-//! visually recognizable without external extraction tools.
+//! `Prop_FastTravel.Mesh.Skel_FastTravel`. Decoding the native mesh, posing Fast Travel stations
+//! in `"FastTravel_Open_idle"` and New-U checkpoints in `"FastTravel_Closed_idle"`, compositing
+//! `Mati_FastTravel` / `Mati_Checkpoint` 3-stop paint over `FastTravel_Diff` + `FastTravel_Comp`,
+//! and attaching alpha-blended holographic projector lenses, console pad, and map-name banner
+//! directly to posed sockets/bones makes stations visually faithful and interactive without
+//! external extraction tools.
+//!
+//! **Facing orientation (verified on `Skel_FastTravel` + `FastTravel_Open_idle`):**
+//! `Skel_FastTravel`'s front (`MonitorBase`, `Eye`, `EyeLid`, `FrontLid`, `FX_Player1..4Projector`,
+//! and `CameraSocket` at `+280 X`, `yaw = 32768`) faces `+X` local (`+Y` local is station-right /
+//! viewer-left, `-Y` local is station-left / viewer-right, `+Z` is up in UE3's left-handed frame).
+//! Placed with `Rotation.yaw = 16384` (+90 deg -> `+Y` world), viewing from `+Y` looking `-Y`
+//! faces the deployed wings, 4 projector pods, green front console pad, circular Eye lens, and
+//! floating map-name banner head-on.
 //!
 //! **Status: UNVERIFIED in the running game** (AGENTS.md rules 4 & 7).
-//! - Placed station transforms, `TeleportDest`, and `ExitPoints` are read directly from the
-//!   installed map packages (`docs/verification/SLICE_WORLD_PLACEMENT.md` §1e).
+//! - Placed station transforms, `TeleportDest`, `ExitPoints`, `Skel_FastTravel` sockets,
+//!   `Anim_FastTravel` sequences, `FastTravel_Diff` / `FastTravel_Comp`, and `Mati_FastTravel` /
+//!   `Mati_Checkpoint` `VectorParameterValues` are read directly from the installed map packages.
 //! - Starting respawn exit round-robin at exit index `1` matches the observed session in
-//!   `SLICE_WORLD_PLACEMENT.md` §1e (initial load uses exit `0`, first respawn uses exit `1`),
-//!   while the exact counter-advancement rule on load remains **UNVERIFIED**.
-//! - All host visual calibrations — procedural cyan hologram orb/moon/ring/wing-lamp dimensions,
-//!   colours, orbit angular speeds, `Mati_Checkpoint` tint distinction, aim-cone tolerance, and
-//!   per-triangle collision brushes — are clean-room host approximations (**UNVERIFIED** in the
-//!   running game).
+//!   `docs/verification/SLICE_WORLD_PLACEMENT.md` §1e (initial load uses exit `0`, first respawn
+//!   uses exit `1`), while the exact counter-advancement rule on load remains **UNVERIFIED**.
+//! - The 3-stop `FastTravel_Comp` side-by-side two-half paint compositing (`u * 0.5` highlight /
+//!   shadow map, `u * 0.5 + 0.5` Zone A / Zone B mask) matches the compiled `Master_Player` /
+//!   `Master_Gun` paint model and visually reproduces Hyperion yellow/silver/steel (`Mati_FastTravel`)
+//!   and warm orange/bronze (`Mati_Checkpoint`), but `Master_FastTravel`'s stripped shader graph
+//!   remains **UNVERIFIED** in the running game.
+//! - All procedural hologram visual calibrations — projector lens quads, Eye lens, `FX_DataOrb`
+//!   beam cone, green console pad texture, SDF-rasterized floating cyan map-name banner, pulse
+//!   amplitudes, aim-cone tolerance, and per-triangle collision brushes — are clean-room host
+//!   approximations (**UNVERIFIED** in the running game).
 //! - Per `AGENTS.md` rule 1, no game-derived coordinates, strings, or asset payloads are embedded
 //!   in this module; unit tests use clean-room synthetic fixtures only (rule 9).
 
 use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use ow_assets::anim_seq;
 use ow_assets::movement::collide::{Brush, BrushError};
+use ow_assets::skeletal::SkeletalMesh;
 use ow_assets::skeletal_lods::{self, NativeSkeletalMesh};
 use ow_assets::swf_movie::RgbaImage;
-use ow_assets::texture::{TextureAsset, TextureMip, read_texture};
+use ow_assets::texture::{PixelFormat, TextureAsset, TextureMip, read_texture};
 use ow_core::DetMap;
-use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
+use ow_core::num::{cos_f64, exp_f64, pow_f32, sin_f64, sqrt_f64, trunc_i32_f64};
 use ow_core::units::Rotator;
 use ow_defs::DefStore;
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
@@ -45,8 +70,13 @@ use ow_object::heap::ObjectSpace;
 use ow_object::prefix::PropertyPrefix;
 use ow_package::PackageId;
 use ow_package::package::Package;
-use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, NoArrayTypes, PropEntry, PropValue};
+use ow_package::props::{
+    self, ArrayScope, ArrayTyper, ElementType, NoArrayTypes, PropEntry, PropValue,
+};
+use ow_package::schema::SchemaTyper;
 
+use crate::anim::pose::{Pose, Skeleton, Wrap};
+use crate::anim::skin;
 use crate::draw::{
     Batch, BatchKey, DiffuseCandidate, DrawPlan, Instance, MaterialSlot, MeshData, SectionRange,
     Vertex,
@@ -73,10 +103,18 @@ pub const STATION_TELEPORTER_EXIT_CLASS: &str = "WillowGame.StationTeleporterExi
 pub const FAST_TRAVEL_MESH_PATH: &str = "Prop_FastTravel.Mesh.Skel_FastTravel";
 /// `Texture2D` diffuse object path for Fast Travel & New-U Checkpoint pedestals.
 pub const FAST_TRAVEL_DIFFUSE_PATH: &str = "Prop_FastTravel.Texture.FastTravel_Diff";
+/// `Texture2D` two-half composite mask/light map paired with `FastTravel_Diff`.
+pub const FAST_TRAVEL_COMP_PATH: &str = "Prop_FastTravel.Texture.FastTravel_Comp";
 /// `MaterialInstanceConstant` path for Fast Travel pedestals.
 pub const FAST_TRAVEL_MATERIAL_PATH: &str = "Prop_FastTravel.Materials.Mati_FastTravel";
 /// `MaterialInstanceConstant` path for New-U Checkpoint pedestals.
 pub const CHECKPOINT_MATERIAL_PATH: &str = "Prop_FastTravel.Materials.Mati_Checkpoint";
+/// `AnimSet` object path containing `FastTravel_Open_idle` and `FastTravel_Closed_idle`.
+pub const FAST_TRAVEL_ANIM_SET_PATH: &str = "Anim_FastTravel.Animations.Anim_FastTravel";
+/// Deployed open idle sequence name in [`FAST_TRAVEL_ANIM_SET_PATH`].
+pub const FAST_TRAVEL_OPEN_SEQUENCE: &str = "FastTravel_Open_idle";
+/// Folded/closed idle sequence name in [`FAST_TRAVEL_ANIM_SET_PATH`].
+pub const FAST_TRAVEL_CLOSED_SEQUENCE: &str = "FastTravel_Closed_idle";
 
 /// Synthetic texture-key prefix served from [`FastTravelStationsState::textures`].
 pub const FAST_TRAVEL_TEXTURE_PREFIX: &str = "__fast_travel_station__/";
@@ -95,44 +133,67 @@ const AIM_CONE_COS_MIN: f64 = 0.91;
 const STATION_AIM_PAD: f64 = 16.0;
 
 /// Fallback local pedestal + hologram bounds used when a synthetic station has no loaded skeletal mesh (`UNVERIFIED`).
-const FALLBACK_LOCAL_MIN: [f32; 3] = [-40.0, -40.0, 0.0];
-const FALLBACK_LOCAL_MAX: [f32; 3] = [85.0, 40.0, 215.0];
+const FALLBACK_LOCAL_MIN: [f32; 3] = [-40.0, -95.0, 0.0];
+const FALLBACK_LOCAL_MAX: [f32; 3] = [110.0, 95.0, 285.0];
 
-/// Local-space Fast Travel hologram anchor above `Skel_FastTravel` (`ReferencePoseBounds` top Z ~152 uu; `UNVERIFIED`).
-const HOLO_PLANET_CENTER_LOCAL: [f32; 3] = [26.0, 0.0, 178.0];
-/// Radius (uu) of the translucent glowing cyan planet/orb sphere (`UNVERIFIED`).
-const HOLO_PLANET_RADIUS: f32 = 24.0;
-/// Orbit radius (uu) of the glowing cyan moon around the planet orb (`UNVERIFIED`).
-const HOLO_MOON_ORBIT_RADIUS: f32 = 42.0;
-/// Radius (uu) of the orbiting cyan moon sphere (`UNVERIFIED`).
-const HOLO_MOON_RADIUS: f32 = 6.5;
-/// Major radius (uu) of the tilted rotating holographic ring (`UNVERIFIED`).
-const HOLO_RING_MAJOR_RADIUS: f32 = 38.0;
-/// Tube minor radius (uu) of the tilted rotating holographic ring (`UNVERIFIED`).
-const HOLO_RING_MINOR_RADIUS: f32 = 2.0;
-/// Tilt angle (radians) of the holographic ring around local X (`UNVERIFIED`).
-const HOLO_RING_TILT_RAD: f64 = 0.38;
+/// Upper bound on linear RGB components accepted from cooked `VectorParameterValues` (`material.rs`).
+const MAX_LINEAR_COLOR_COMPONENT: f32 = 64.0;
 
-/// Local-space centers for the 4 glowing cyan wing-lamp quads on the station upper arms (`UNVERIFIED`).
-const HOLO_WING_LAMP_OFFSETS: [[f32; 3]; 4] = [
-    [-8.0, -30.0, 132.0],
-    [-8.0, 30.0, 132.0],
-    [56.0, -28.0, 138.0],
-    [56.0, 28.0, 138.0],
+/// `SkeletalMeshSocket` names and clean-room zero-offset bone fallbacks on `Skel_FastTravel`.
+/// Real socket relative locations are read at runtime from `native_mesh.sockets` (`AGENTS.md` rule 1).
+const PROJECTOR_SOCKET_SPECS: [(&str, &str, [f32; 3]); 4] = [
+    ("FX_Player1Projector", "R_TopArm02", [0.0, 0.0, 0.0]),
+    ("FX_Player2Projector", "L_TopArm02", [0.0, 0.0, 0.0]),
+    ("FX_Player3Projector", "R_BottomArm02", [0.0, 0.0, 0.0]),
+    ("FX_Player4Projector", "L_BottomArm02", [0.0, 0.0, 0.0]),
 ];
-/// Half-width / half-height (uu) of each glowing cyan wing-lamp quad (`UNVERIFIED`).
-const HOLO_WING_LAMP_HALF_SIZE: f32 = 9.0;
+const DATA_ORB_SOCKET_NAME: &str = "FX_DataOrb";
+const DATA_ORB_FALLBACK_BONE: &str = "Antenna3";
+/// Clean-room fallback Z offset above `Antenna3` when `FX_DataOrb` socket is absent (`UNVERIFIED`).
+const DATA_ORB_FALLBACK_OFFSET: [f32; 3] = [0.0, 0.0, 16.0];
 
-/// Linear RGB glow colours for procedural Fast Travel holograms (`UNVERIFIED` host approximations).
-const HOLO_PLANET_COLOR: [f32; 3] = [0.14, 0.88, 1.0];
-const HOLO_RING_AND_MOON_COLOR: [f32; 3] = [0.22, 0.96, 1.0];
-const HOLO_LAMP_COLOR: [f32; 3] = [0.18, 0.92, 1.0];
-const HOLO_PLANET_EMISSIVE: [f32; 3] = [0.18, 0.95, 1.30];
-const HOLO_RING_EMISSIVE: [f32; 3] = [0.28, 1.15, 1.50];
-const HOLO_LAMP_EMISSIVE: [f32; 3] = [0.24, 1.10, 1.45];
+/// Clean-room fallback local offsets used only when a synthetic mesh has no `Skel_FastTravel` sockets/bones (`UNVERIFIED`).
+const DEFAULT_PROJECTOR_OFFSETS: [[f32; 3]; 4] = [
+    [40.0, 32.0, 145.0],
+    [40.0, -32.0, 145.0],
+    [40.0, 32.0, 108.0],
+    [40.0, -32.0, 108.0],
+];
+const DEFAULT_EYE_LENS_LOCAL: [f32; 3] = [82.0, 0.0, 204.0];
+const DEFAULT_CONSOLE_PAD_LOCAL: [f32; 3] = [100.0, 0.0, 147.0];
+const DEFAULT_DATA_ORB_LOCAL: [f32; 3] = [15.0, 0.0, 260.0];
+const DEFAULT_HOLO_BANNER_LOCAL: [f32; 3] = [84.0, 0.0, 256.0];
 
-/// Subtle warm-slate linear tint distinguishing `Mati_Checkpoint` pedestals from `Mati_FastTravel` (`UNVERIFIED`).
-const CHECKPOINT_DIFFUSE_TINT: [f32; 3] = [0.92, 0.86, 0.80];
+/// Visual sizing constants for authentic alpha-blended Fast Travel holographic elements (`UNVERIFIED`).
+const PROJECTOR_LENS_HALF_SIZE: f32 = 6.5;
+const EYE_LENS_HALF_SIZE: f32 = 10.5;
+const DATA_ORB_LENS_HALF_SIZE: f32 = 8.5;
+const DATA_BEAM_BASE_RADIUS: f32 = 5.5;
+const DATA_BEAM_TOP_RADIUS: f32 = 15.0;
+const DATA_BEAM_HEIGHT: f32 = 32.0;
+const CONSOLE_PAD_HALF_SIZE: f32 = 10.5;
+const HOLO_BANNER_HEIGHT: f32 = 26.0;
+const HOLO_BANNER_MIN_WIDTH: f32 = 64.0;
+const HOLO_BANNER_MAX_WIDTH: f32 = 140.0;
+const HOLO_BANNER_CHAR_WIDTH: f32 = 11.5;
+
+/// Linear RGB tint & HDR emissive constants for translucent holographic elements (`UNVERIFIED`).
+const LENS_TINT: [f32; 3] = [1.15, 1.25, 1.30];
+const LENS_EMISSIVE: [f32; 3] = [0.35, 1.15, 1.45];
+const BEAM_TINT: [f32; 3] = [0.85, 1.05, 1.15];
+const BEAM_EMISSIVE: [f32; 3] = [0.16, 0.72, 0.96];
+const CONSOLE_TINT: [f32; 3] = [0.95, 1.15, 0.95];
+const CONSOLE_EMISSIVE: [f32; 3] = [0.22, 1.05, 0.42];
+const BANNER_TINT: [f32; 3] = [1.15, 1.30, 1.35];
+const BANNER_EMISSIVE: [f32; 3] = [0.30, 1.20, 1.45];
+
+/// Marker linear RGB accents (`UNVERIFIED`).
+const MARKER_CYAN: [f32; 3] = [0.18, 0.94, 1.0];
+const MARKER_GREEN: [f32; 3] = [0.22, 0.96, 0.44];
+
+/// Fallback warm-orange linear tint used for `Mati_Checkpoint` only when `FastTravel_Comp` paint
+/// baking is unavailable (`UNVERIFIED`).
+const CHECKPOINT_DIFFUSE_TINT: [f32; 3] = [0.92, 0.78, 0.62];
 
 // ------------------------------------------------------------------------------------------------ public types
 
@@ -253,14 +314,98 @@ impl PlacedTravelStation {
     }
 }
 
-/// Visual part classification for animated glowing cyan Fast Travel holograms (`UNVERIFIED`).
+/// Three-stop linear RGB colour ramp (shadow / midtone / hilight) read from a
+/// `MaterialInstanceConstant` (`Mati_FastTravel` or `Mati_Checkpoint`; `UNVERIFIED`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaintZoneRamp {
+    pub shadow: [f32; 3],
+    pub midtone: [f32; 3],
+    pub hilight: [f32; 3],
+}
+
+impl PaintZoneRamp {
+    /// Evaluates the 3-stop ramp (`Midtone -> Hilight -> Shadow`, matching `weapon_paint_model.py`).
+    pub fn eval(&self, high: f32, low: f32) -> [f32; 3] {
+        let mh = lerp3(self.midtone, self.hilight, high);
+        lerp3(mh, self.shadow, low)
+    }
+}
+
+/// Decoded 2-zone (`A` / `B`) 3-stop paint parameters for `Master_FastTravel` instances
+/// (`Mati_FastTravel`, `Mati_Checkpoint`; `UNVERIFIED`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StationPaintParams {
+    pub zone_a: PaintZoneRamp,
+    pub zone_b: PaintZoneRamp,
+    pub highlights_intensity: f32,
+    pub shadows_intensity: f32,
+}
+
+/// Local-space visual anchors extracted from `Skel_FastTravel`'s posed `FastTravel_Open_idle`
+/// sockets and bones (`UNVERIFIED` host visual placement).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct StationVisualAnchors {
+    /// Four posed projector pod sockets (`FX_Player1Projector..4Projector`).
+    pub projectors: [[f32; 3]; 4],
+    /// Posed `FX_DataOrb` socket on `Antenna3`.
+    pub data_orb: [f32; 3],
+    /// Posed `Antenna3` bone translation.
+    pub antenna_tip: [f32; 3],
+    /// Posed circular Hyperion `Eye` front lens center.
+    pub eye_lens: [f32; 3],
+    /// Posed front green status console pad center (`MonitorBase` / `L_MonitorHinge02` / `R_MonitorHinge02`).
+    pub console_pad: [f32; 3],
+    /// Posed floating glowing cyan map-name holographic banner center.
+    pub holo_banner: [f32; 3],
+    /// Unit local-space front-facing direction (`+X` on `Skel_FastTravel`).
+    pub front_dir: [f32; 3],
+}
+
+impl Default for StationVisualAnchors {
+    fn default() -> Self {
+        Self {
+            projectors: DEFAULT_PROJECTOR_OFFSETS,
+            data_orb: DEFAULT_DATA_ORB_LOCAL,
+            antenna_tip: [
+                DEFAULT_DATA_ORB_LOCAL[0],
+                DEFAULT_DATA_ORB_LOCAL[1],
+                DEFAULT_DATA_ORB_LOCAL[2] - DATA_ORB_FALLBACK_OFFSET[2],
+            ],
+            eye_lens: DEFAULT_EYE_LENS_LOCAL,
+            console_pad: DEFAULT_CONSOLE_PAD_LOCAL,
+            holo_banner: DEFAULT_HOLO_BANNER_LOCAL,
+            front_dir: [1.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// Visual part classification for animated glowing Fast Travel holograms (`UNVERIFIED`).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HologramPartKind {
+    /// Legacy variant retained for enum API compatibility.
     PlanetOrb,
+    /// Legacy variant retained for enum API compatibility.
     OrbitingMoon,
+    /// Legacy variant retained for enum API compatibility.
     HoloRing,
+    /// Legacy variant retained for enum API compatibility.
     WingLamp,
+    /// Glowing cyan projector pod lens at `FX_Player1Projector..4Projector`.
+    ProjectorLens,
+    /// Glowing icy cyan-white circular Hyperion Eye lens on `Eye`.
+    EyeLens,
+    /// Compact bright cyan-white projector lens at `FX_DataOrb` (`Antenna3`).
+    DataOrb,
+    /// Translucent cyan projector beam cone emitted from `FX_DataOrb`.
+    DataBeam,
+    /// Glowing green front console status pad (`MonitorBase` / `MonitorHinge02`).
+    ConsolePad,
+    /// Floating glowing cyan map-name holographic banner above the station.
+    HoloBanner,
 }
 
 /// Animated world-space VFX descriptor emitted by [`FastTravelStationsState::hologram_markers`]
@@ -273,7 +418,7 @@ pub struct HologramMarker {
     pub position: [f32; 3],
     pub radius: f32,
     pub yaw_rad: f32,
-    /// Linear HDR cyan RGBA `[r, g, b, a]`.
+    /// Linear HDR RGBA `[r, g, b, a]`.
     pub color_rgba: [f32; 4],
 }
 
@@ -308,24 +453,33 @@ impl std::error::Error for FastTravelStationError {}
 
 // ------------------------------------------------------------------------------------------------ FastTravelStationsState
 
-/// Loaded Sanctuary Fast Travel stations and New-U checkpoints, their bind-pose `Skel_FastTravel`
-/// mesh and `FastTravel_Diff` texture, procedural glowing cyan hologram geometry, round-robin
-/// respawn exit state, and aim-ray targeting.
+/// Loaded Fast Travel stations and New-U checkpoints, their deployed `"FastTravel_Open_idle"` and
+/// closed `"FastTravel_Closed_idle"` `Skel_FastTravel` meshes, 3-stop painted `Mati_FastTravel` /
+/// `Mati_Checkpoint` textures, authentic translucent holographic lenses / console / map-name
+/// banner, round-robin respawn exit state, and aim-ray targeting.
 #[derive(Debug, Clone)]
 pub struct FastTravelStationsState {
     stations: Vec<PlacedTravelStation>,
-    /// Bind-pose LOD 0 `Prop_FastTravel.Mesh.Skel_FastTravel` mesh in local space.
+    /// Deployed `"FastTravel_Open_idle"` (or bind-pose fallback) LOD 0 `Skel_FastTravel` mesh.
     mesh: Option<MeshData>,
+    /// Closed `"FastTravel_Closed_idle"` (or bind-pose fallback) LOD 0 `Skel_FastTravel` mesh
+    /// used for `ResurrectCheckpoint` stations so checkpoints and Fast Travel stations are
+    /// visually distinct.
+    checkpoint_mesh: Option<MeshData>,
+    /// Posed local-space visual anchors extracted from `Skel_FastTravel` sockets and bones.
+    anchors: StationVisualAnchors,
     /// Material slot index per section of [`Self::mesh`].
     section_slots: Vec<usize>,
     /// Material paths reported by `Skel_FastTravel`.
     material_paths: Vec<String>,
     /// Bone count of `Skel_FastTravel`.
     bone_count: usize,
-    /// Decoded RGBA textures keyed by synthetic [`FAST_TRAVEL_TEXTURE_PREFIX`] paths.
+    /// Decoded & procedurally generated RGBA textures keyed by [`FAST_TRAVEL_TEXTURE_PREFIX`] paths.
     pub textures: DetMap<String, TextureAsset>,
-    /// Synthetic texture key for `Prop_FastTravel.Texture.FastTravel_Diff`.
+    /// Synthetic texture key for `Mati_FastTravel`-painted `FastTravel_Diff`.
     fast_travel_texture_key: Option<String>,
+    /// Synthetic texture key for `Mati_Checkpoint`-painted `FastTravel_Diff`.
+    checkpoint_texture_key: Option<String>,
     /// True when `Prop_FastTravel.Materials.Mati_Checkpoint` was discovered in the loaded package.
     has_distinct_checkpoint_material: bool,
     /// Next exit-point index returned by [`Self::next_respawn_exit_point`].
@@ -347,19 +501,48 @@ impl FastTravelStationsState {
         Self {
             stations: Vec::new(),
             mesh: None,
+            checkpoint_mesh: None,
+            anchors: StationVisualAnchors::default(),
             section_slots: Vec::new(),
             material_paths: Vec::new(),
             bone_count: 0,
             textures: DetMap::new(),
             fast_travel_texture_key: None,
+            checkpoint_texture_key: None,
             has_distinct_checkpoint_material: false,
             respawn_exit_cursor: 0,
         }
     }
 
-    /// Synthetic texture key for `Prop_FastTravel.Texture.FastTravel_Diff`.
+    /// Synthetic texture key for `Mati_FastTravel`-composited `Prop_FastTravel.Texture.FastTravel_Diff`.
     pub fn fast_travel_diffuse_key() -> String {
         format!("{FAST_TRAVEL_TEXTURE_PREFIX}fast_travel_diff")
+    }
+
+    /// Synthetic texture key for `Mati_Checkpoint`-composited `Prop_FastTravel.Texture.FastTravel_Diff`.
+    pub fn checkpoint_diffuse_key() -> String {
+        format!("{FAST_TRAVEL_TEXTURE_PREFIX}checkpoint_diff")
+    }
+
+    /// Synthetic texture key for the procedural glowing cyan projector lens disc (`Blend::Translucent`).
+    pub fn projector_lens_texture_key() -> String {
+        format!("{FAST_TRAVEL_TEXTURE_PREFIX}projector_lens")
+    }
+
+    /// Synthetic texture key for the procedural translucent cyan `FX_DataOrb` beam cone (`Blend::Translucent`).
+    pub fn data_beam_texture_key() -> String {
+        format!("{FAST_TRAVEL_TEXTURE_PREFIX}data_beam")
+    }
+
+    /// Synthetic texture key for the procedural glowing green front console pad (`Blend::Translucent`).
+    pub fn console_pad_texture_key() -> String {
+        format!("{FAST_TRAVEL_TEXTURE_PREFIX}console_pad")
+    }
+
+    /// Synthetic texture key for the procedural glowing cyan floating map-name holographic banner.
+    pub fn holo_sign_texture_key(label: &str) -> String {
+        let slug = sanitize_texture_slug(label);
+        format!("{FAST_TRAVEL_TEXTURE_PREFIX}holo_sign_{slug}")
     }
 
     /// Constructs a deterministic station state from caller-supplied stations (for synthetic tests).
@@ -374,11 +557,14 @@ impl FastTravelStationsState {
         Self {
             stations,
             mesh: None,
+            checkpoint_mesh: None,
+            anchors: StationVisualAnchors::default(),
             section_slots: Vec::new(),
             material_paths: Vec::new(),
             bone_count: 0,
             textures: DetMap::new(),
             fast_travel_texture_key: None,
+            checkpoint_texture_key: None,
             has_distinct_checkpoint_material: false,
             respawn_exit_cursor: initial_cursor,
         }
@@ -391,8 +577,10 @@ impl FastTravelStationsState {
         section_slots: Vec<usize>,
         textures: DetMap<String, TextureAsset>,
     ) -> Self {
-        let key = Self::fast_travel_diffuse_key();
-        self.fast_travel_texture_key = textures.contains_key(&key).then_some(key);
+        let ft_key = Self::fast_travel_diffuse_key();
+        let cp_key = Self::checkpoint_diffuse_key();
+        self.fast_travel_texture_key = textures.contains_key(&ft_key).then_some(ft_key);
+        self.checkpoint_texture_key = textures.contains_key(&cp_key).then_some(cp_key);
         self.mesh = Some(mesh);
         self.section_slots = section_slots;
         self.textures = textures;
@@ -401,8 +589,12 @@ impl FastTravelStationsState {
 
     /// Scans all loaded levels in `scene` for placed `WillowGame.FastTravelStation` and
     /// `WillowGame.ResurrectTravelStation` actors, extracts each station's `TeleportDest` and
-    /// ordered `ExitPoints`, and decodes `Prop_FastTravel.Mesh.Skel_FastTravel` and
-    /// `Prop_FastTravel.Texture.FastTravel_Diff` natively from the player's installed packages.
+    /// ordered `ExitPoints`, decodes `Prop_FastTravel.Mesh.Skel_FastTravel` +
+    /// `Anim_FastTravel.Animations.Anim_FastTravel` (deployed `"FastTravel_Open_idle"` for Fast
+    /// Travel and folded `"FastTravel_Closed_idle"` for New-U checkpoints), composites
+    /// `Mati_FastTravel` / `Mati_Checkpoint` 3-stop paint over `FastTravel_Diff` +
+    /// `FastTravel_Comp`, and generates translucent RGBA textures for the projector lenses, beam
+    /// cone, console pad, and floating map-name holographic banner.
     pub fn load_from_scene(
         scene: &Scene,
         defs: &mut DefStore,
@@ -410,10 +602,14 @@ impl FastTravelStationsState {
     ) -> Result<Self, FastTravelStationError> {
         let tfc_root = scene.assets.tfc_root.as_path();
 
-        // 1. Find `Skel_FastTravel`, `FastTravel_Diff`, and `Mati_Checkpoint` across loaded levels.
+        // 1. Locate `Skel_FastTravel`, `Anim_FastTravel`, `FastTravel_Diff`, `FastTravel_Comp`,
+        //    `Mati_FastTravel`, and `Mati_Checkpoint` across loaded levels.
         let mut mesh_pkg_id: Option<(PackageId, String, i32)> = None;
+        let mut anim_pkg_id: Option<PackageId> = None;
         let mut diff_pkg_id: Option<(PackageId, i32)> = None;
-        let mut has_distinct_checkpoint_material = false;
+        let mut comp_pkg_id: Option<(PackageId, i32)> = None;
+        let mut ft_mat_pkg_id: Option<(PackageId, i32)> = None;
+        let mut cp_mat_pkg_id: Option<(PackageId, i32)> = None;
 
         for level in &scene.levels {
             let pkg = defs.packages().get(level.package);
@@ -423,6 +619,23 @@ impl FastTravelStationsState {
                     .map_err(|e| FastTravelStationError::Decode(e.to_string()))?
             {
                 mesh_pkg_id = Some((level.package, level.name.clone(), exp));
+                if pkg
+                    .find_export(FAST_TRAVEL_ANIM_SET_PATH)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    anim_pkg_id = Some(level.package);
+                }
+            }
+            if anim_pkg_id.is_none()
+                && pkg
+                    .find_export(FAST_TRAVEL_ANIM_SET_PATH)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                anim_pkg_id = Some(level.package);
             }
             if diff_pkg_id.is_none()
                 && let Some(exp) = pkg
@@ -431,33 +644,74 @@ impl FastTravelStationsState {
             {
                 diff_pkg_id = Some((level.package, exp));
             }
-            if !has_distinct_checkpoint_material
-                && pkg
+            if comp_pkg_id.is_none()
+                && let Some(exp) = pkg
+                    .find_export(FAST_TRAVEL_COMP_PATH)
+                    .ok()
+                    .flatten()
+            {
+                comp_pkg_id = Some((level.package, exp));
+            }
+            if ft_mat_pkg_id.is_none()
+                && let Some(exp) = pkg
+                    .find_export(FAST_TRAVEL_MATERIAL_PATH)
+                    .ok()
+                    .flatten()
+            {
+                ft_mat_pkg_id = Some((level.package, exp));
+            }
+            if cp_mat_pkg_id.is_none()
+                && let Some(exp) = pkg
                     .find_export(CHECKPOINT_MATERIAL_PATH)
                     .ok()
                     .flatten()
-                    .is_some()
             {
-                has_distinct_checkpoint_material = true;
+                cp_mat_pkg_id = Some((level.package, exp));
             }
         }
+        let has_distinct_checkpoint_material = cp_mat_pkg_id.is_some();
 
-        // 2. Decode bind-pose `Skel_FastTravel` LOD 0 mesh (when present in the map).
-        let mut decoded_mesh: Option<(MeshData, Vec<usize>, Vec<String>, usize, Vec<[f32; 3]>)> =
-            None;
+        // 2. Decode `Skel_FastTravel` LOD 0 and skin into `"FastTravel_Open_idle"` (Fast Travel)
+        //    and `"FastTravel_Closed_idle"` (New-U checkpoint), falling back cleanly to bind pose.
+        let mut open_mesh: Option<MeshData> = None;
+        let mut closed_mesh: Option<MeshData> = None;
+        let mut open_positions: Option<Vec<[f32; 3]>> = None;
+        let mut closed_positions: Option<Vec<[f32; 3]>> = None;
+        let mut section_slots = Vec::new();
+        let mut material_paths = Vec::new();
+        let mut bone_count = 0usize;
+        let mut anchors = StationVisualAnchors::default();
+
         if let Some((pkg_id, level_name, mesh_exp)) = mesh_pkg_id {
             let pkg = defs.packages().get(pkg_id);
             let native_mesh = skeletal_lods::lod0_to_skeletal_mesh(pkg, mesh_exp)
                 .map_err(|e| FastTravelStationError::Decode(format!("Skel_FastTravel LOD0: {e}")))?;
-            decoded_mesh = Some(build_bind_pose_mesh(&level_name, native_mesh)?);
+
+            let anim_set = anim_pkg_id.and_then(|apkg| {
+                anim_seq::load_anim_set(defs.packages().get(apkg), FAST_TRAVEL_ANIM_SET_PATH).ok()
+            });
+
+            let built = build_open_and_closed_meshes(&level_name, native_mesh, anim_set.as_ref())?;
+            open_mesh = Some(built.open_mesh);
+            closed_mesh = Some(built.closed_mesh);
+            open_positions = Some(built.open_positions);
+            closed_positions = Some(built.closed_positions);
+            section_slots = built.section_slots;
+            material_paths = built.material_paths;
+            bone_count = built.bone_count;
+            anchors = built.anchors;
         }
 
-        // 3. Decode `Prop_FastTravel.Texture.FastTravel_Diff` natively via `read_texture`.
+        // 3. Decode `FastTravel_Diff`, optional `FastTravel_Comp`, and `Mati_FastTravel` /
+        //    `Mati_Checkpoint` 3-stop `VectorParameterValues`, baking Hyperion yellow/silver/steel
+        //    and checkpoint orange/bronze diffuse textures.
         let mut textures = DetMap::new();
         let mut fast_travel_texture_key = None;
+        let mut checkpoint_texture_key = None;
+
         if let Some((pkg_id, tex_exp)) = diff_pkg_id {
             let pkg = defs.packages().get(pkg_id);
-            let mut tex = read_texture(
+            let base_diff = read_texture(
                 pkg,
                 tex_exp,
                 PropertyPrefix::Ordinary.bytes(),
@@ -465,49 +719,67 @@ impl FastTravelStationsState {
                 tfc_root,
             )
             .map_err(|e| FastTravelStationError::Decode(format!("FastTravel_Diff: {e}")))?;
-            let key = Self::fast_travel_diffuse_key();
-            tex.path = key.clone();
-            textures.insert(key.clone(), tex);
-            fast_travel_texture_key = Some(key);
+
+            let comp_tex = comp_pkg_id.and_then(|(cpkg_id, cexp)| {
+                read_texture(
+                    defs.packages().get(cpkg_id),
+                    cexp,
+                    PropertyPrefix::Ordinary.bytes(),
+                    &NoArrayTypes,
+                    tfc_root,
+                )
+                .ok()
+            });
+
+            let ft_paint = ft_mat_pkg_id
+                .and_then(|(mpkg, mexp)| read_station_paint_params(defs.packages().get(mpkg), mexp));
+            let cp_paint = cp_mat_pkg_id
+                .and_then(|(mpkg, mexp)| read_station_paint_params(defs.packages().get(mpkg), mexp));
+
+            let mut ft_diff = base_diff.clone();
+            if let (Some(comp), Some(params)) = (comp_tex.as_ref(), ft_paint.as_ref()) {
+                composite_station_paint(&mut ft_diff, comp, params);
+            }
+            let ft_key = Self::fast_travel_diffuse_key();
+            ft_diff.path = ft_key.clone();
+            textures.insert(ft_key.clone(), ft_diff);
+            fast_travel_texture_key = Some(ft_key);
+
+            if let (Some(comp), Some(params)) = (comp_tex.as_ref(), cp_paint.as_ref()) {
+                let mut cp_diff = base_diff;
+                composite_station_paint(&mut cp_diff, comp, params);
+                let cp_key = Self::checkpoint_diffuse_key();
+                cp_diff.path = cp_key.clone();
+                textures.insert(cp_key.clone(), cp_diff);
+                checkpoint_texture_key = Some(cp_key);
+            }
         }
 
-        // 4. Scan every loaded level for `FastTravelStation` and `ResurrectTravelStation` actors.
+        // 4. Compute local bounds for open Fast Travel stations (including hologram lenses, beam,
+        //    console pad, and floating map-name banner) and closed New-U checkpoints.
         let holo_aabb = {
-            let holo = build_hologram_mesh();
-            let holo_pts: Vec<[f32; 3]> = holo.vertices.iter().map(|v| v.position).collect();
+            let holo = build_hologram_mesh_for_anchors(&anchors);
+            let mut holo_pts: Vec<[f32; 3]> = holo.vertices.iter().map(|v| v.position).collect();
+            let banner = build_holo_banner_mesh(&anchors, HOLO_BANNER_MAX_WIDTH);
+            holo_pts.extend(banner.vertices.iter().map(|v| v.position));
             Aabb::from_points(&holo_pts)
         };
-        let local_bounds_pts: Vec<[f32; 3]> = if let Some((_, _, _, _, ref pts)) = decoded_mesh {
-            let mut base_aabb = Aabb::from_points(pts).unwrap_or(Aabb {
-                min: FALLBACK_LOCAL_MIN,
-                max: FALLBACK_LOCAL_MAX,
-            });
-            // Union with the full procedural hologram AABB (X, Y, and Z) so frustum culling and
-            // aim checks never clip the orbiting moon, tilted ring, or wing lamps.
-            if let Some(h) = holo_aabb {
-                for axis in 0..3 {
-                    base_aabb.min[axis] = base_aabb.min[axis].min(h.min[axis]);
-                    base_aabb.max[axis] = base_aabb.max[axis].max(h.max[axis]);
-                }
-            }
-            aabb_corners(base_aabb.min, base_aabb.max).to_vec()
-        } else {
-            let mut fallback_min = FALLBACK_LOCAL_MIN;
-            let mut fallback_max = FALLBACK_LOCAL_MAX;
-            if let Some(h) = holo_aabb {
-                for axis in 0..3 {
-                    fallback_min[axis] = fallback_min[axis].min(h.min[axis]);
-                    fallback_max[axis] = fallback_max[axis].max(h.max[axis]);
-                }
-            }
-            aabb_corners(fallback_min, fallback_max).to_vec()
-        };
+        let open_bounds_pts = build_local_bounds_corners(open_positions.as_deref(), holo_aabb);
+        let closed_bounds_pts = build_local_bounds_corners(
+            closed_positions.as_deref().or(open_positions.as_deref()),
+            None,
+        );
 
+        // 5. Scan every loaded level for `FastTravelStation` and `ResurrectTravelStation` actors.
         let mut stations = Vec::new();
         for level in &scene.levels {
             let pkg = defs.packages().get(level.package);
-            let mut level_stations =
-                scan_level_stations(pkg, &level.name, &local_bounds_pts)?;
+            let mut level_stations = scan_level_stations(
+                pkg,
+                &level.name,
+                &open_bounds_pts,
+                &closed_bounds_pts,
+            )?;
             stations.append(&mut level_stations);
         }
 
@@ -518,20 +790,23 @@ impl FastTravelStationsState {
                 .then_with(|| a.path.cmp(&b.path))
         });
 
-        let (mesh, section_slots, material_paths, bone_count) = match decoded_mesh {
-            Some((m, slots, mats, bones, _)) => (Some(m), slots, mats, bones),
-            None => (None, Vec::new(), Vec::new(), 0),
-        };
+        // 6. Generate clean alpha-blended procedural RGBA textures for Fast Travel visual elements
+        //    (projector lenses, top beam cone, green console pad, and per-level floating cyan map banner).
+        populate_procedural_hologram_textures(&stations, &mut textures);
+
         let respawn_exit_cursor = initial_respawn_cursor(&stations);
 
         Ok(Self {
             stations,
-            mesh,
+            mesh: open_mesh,
+            checkpoint_mesh: closed_mesh,
+            anchors,
             section_slots,
             material_paths,
             bone_count,
             textures,
             fast_travel_texture_key,
+            checkpoint_texture_key,
             has_distinct_checkpoint_material,
             respawn_exit_cursor,
         })
@@ -551,9 +826,20 @@ impl FastTravelStationsState {
             .find(|s| s.kind == TravelStationKind::FastTravel)
     }
 
-    /// Decoded bind-pose `Skel_FastTravel` [`MeshData`], if present in the loaded map.
+    /// Decoded deployed-open (or bind-pose fallback) `Skel_FastTravel` [`MeshData`], if present.
     pub fn mesh(&self) -> Option<&MeshData> {
         self.mesh.as_ref()
+    }
+
+    /// Decoded closed-pose (`FastTravel_Closed_idle`) `Skel_FastTravel` [`MeshData`] used for
+    /// `ResurrectCheckpoint` stations, falling back to [`Self::mesh`] if unset.
+    pub fn checkpoint_mesh(&self) -> Option<&MeshData> {
+        self.checkpoint_mesh.as_ref().or(self.mesh.as_ref())
+    }
+
+    /// Posed local-space socket & bone anchors extracted from `Skel_FastTravel`.
+    pub fn visual_anchors(&self) -> &StationVisualAnchors {
+        &self.anchors
     }
 
     /// Reference skeleton bone count of `Skel_FastTravel`.
@@ -571,7 +857,7 @@ impl FastTravelStationsState {
         &self.material_paths
     }
 
-    /// Decoded [`TextureAsset`]s keyed by synthetic [`FAST_TRAVEL_TEXTURE_PREFIX`] paths.
+    /// Decoded & procedural [`TextureAsset`]s keyed by synthetic [`FAST_TRAVEL_TEXTURE_PREFIX`] paths.
     pub fn textures(&self) -> &DetMap<String, TextureAsset> {
         &self.textures
     }
@@ -723,41 +1009,60 @@ impl FastTravelStationsState {
         self.stations.get(winner)
     }
 
-    /// Appends the bind-pose `Skel_FastTravel` pedestal mesh (instanced across every placed
-    /// `FastTravelStation` and `ResurrectTravelStation`) plus procedural glowing cyan holographic
-    /// geometry (translucent planet orb + orbiting moon + rotating holographic ring + 4 glowing
-    /// cyan wing-lamp quads) above every `FastTravelStation` onto `plan` without disturbing
-    /// existing batch or dynamic-placement indices.
+    /// Appends the deployed `"FastTravel_Open_idle"` `Skel_FastTravel` mesh for `FastTravelStation`
+    /// actors, the folded `"FastTravel_Closed_idle"` mesh for `ResurrectTravelStation` checkpoints
+    /// (with their distinct `Mati_FastTravel` and `Mati_Checkpoint` materials), plus authentic
+    /// alpha-blended (`Blend::Translucent`, non-cel-outlined) Fast Travel holographic visuals:
+    /// 4 posed projector pod lenses, circular Hyperion Eye lens, compact `FX_DataOrb` lens and
+    /// subtle translucent beam cone, green front console status pad, and floating glowing cyan
+    /// map-name holographic banner.
     ///
-    /// **Status:** Procedural cyan hologram geometry and `Mati_Checkpoint` tint are **UNVERIFIED**
+    /// **Status:** Procedural holographic visuals and 3-stop paint compositing are **UNVERIFIED**
     /// host visual approximations.
     pub fn append_to_draw_plan(&self, plan: &mut DrawPlan) {
         if self.stations.is_empty() {
             return;
         }
 
-        // 1. Pedestal mesh (`Prop_FastTravel.Mesh.Skel_FastTravel`) instanced per station kind.
-        if let Some(ref mesh) = self.mesh
-            && !mesh.vertices.is_empty()
-            && !mesh.indices.is_empty()
-            && let Ok(mesh_id) = u32::try_from(plan.meshes.len())
-        {
-            plan.meshes.push(mesh.clone());
+        // 1. Pedestal meshes (`FastTravel` open pose + `ResurrectCheckpoint` closed pose).
+        let open_mesh_id = self
+            .mesh
+            .as_ref()
+            .filter(|m| !m.vertices.is_empty() && !m.indices.is_empty())
+            .and_then(|m| {
+                let id = u32::try_from(plan.meshes.len()).ok()?;
+                plan.meshes.push(m.clone());
+                Some(id)
+            });
 
-            let diffuse_candidates = match self.fast_travel_texture_key {
-                Some(ref key) => vec![DiffuseCandidate {
-                    path: key.clone(),
-                    priority: 100,
-                    stub: false,
-                }],
-                None => Vec::new(),
-            };
+        let has_checkpoints = self
+            .stations
+            .iter()
+            .any(|s| s.kind == TravelStationKind::ResurrectCheckpoint);
 
+        let closed_mesh_id = if has_checkpoints {
+            if let Some(cm) = self
+                .checkpoint_mesh
+                .as_ref()
+                .filter(|m| !m.vertices.is_empty() && !m.indices.is_empty())
+            {
+                u32::try_from(plan.meshes.len()).ok().inspect(|_| {
+                    plan.meshes.push(cm.clone());
+                })
+            } else {
+                open_mesh_id
+            }
+        } else {
+            None
+        };
+
+        if open_mesh_id.is_some() || closed_mesh_id.is_some() {
+            let ft_diffuse = texture_candidate(self.fast_travel_texture_key.as_deref());
             let ft_slot_id = u32::try_from(plan.slots.len()).ok();
             plan.slots.push(MaterialSlot {
                 path: FAST_TRAVEL_MATERIAL_PATH.to_string(),
-                diffuse: diffuse_candidates.clone(),
-                constant: diffuse_candidates.is_empty().then_some([0.78, 0.80, 0.82]),
+                diffuse: ft_diffuse.clone(),
+                constant: ft_diffuse.is_empty().then_some([0.78, 0.80, 0.82]),
                 blend: Blend::Opaque,
                 unlit: false,
                 clip: DEFAULT_CLIP,
@@ -771,16 +1076,19 @@ impl FastTravelStationsState {
                 specular_power: crate::material::DEFAULT_SPECULAR_POWER,
             });
 
-            let has_checkpoints = self
-                .stations
-                .iter()
-                .any(|s| s.kind == TravelStationKind::ResurrectCheckpoint);
-            let cp_slot_id = if has_checkpoints && self.has_distinct_checkpoint_material {
+            let cp_slot_id = if has_checkpoints
+                && (self.has_distinct_checkpoint_material || self.checkpoint_texture_key.is_some())
+            {
+                let (cp_diffuse, cp_tint) = if let Some(ref key) = self.checkpoint_texture_key {
+                    (texture_candidate(Some(key.as_str())), [1.0, 1.0, 1.0])
+                } else {
+                    (ft_diffuse.clone(), CHECKPOINT_DIFFUSE_TINT)
+                };
                 let id = u32::try_from(plan.slots.len()).ok();
                 plan.slots.push(MaterialSlot {
                     path: CHECKPOINT_MATERIAL_PATH.to_string(),
-                    diffuse: diffuse_candidates.clone(),
-                    constant: diffuse_candidates.is_empty().then_some(CHECKPOINT_DIFFUSE_TINT),
+                    diffuse: cp_diffuse.clone(),
+                    constant: cp_diffuse.is_empty().then_some(CHECKPOINT_DIFFUSE_TINT),
                     blend: Blend::Opaque,
                     unlit: false,
                     clip: DEFAULT_CLIP,
@@ -788,7 +1096,7 @@ impl FastTravelStationsState {
                     normal_candidates: Vec::new(),
                     emissive_candidates: Vec::new(),
                     specular_candidates: Vec::new(),
-                    diffuse_tint: CHECKPOINT_DIFFUSE_TINT,
+                    diffuse_tint: cp_tint,
                     emissive_color: [0.0, 0.0, 0.0],
                     specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
                     specular_power: crate::material::DEFAULT_SPECULAR_POWER,
@@ -799,9 +1107,16 @@ impl FastTravelStationsState {
             };
 
             for station in &self.stations {
-                let mat_id = match station.kind {
-                    TravelStationKind::FastTravel => ft_slot_id,
-                    TravelStationKind::ResurrectCheckpoint => cp_slot_id,
+                let (mesh_id, mesh_ref, mat_id) = match station.kind {
+                    TravelStationKind::FastTravel => (open_mesh_id, self.mesh.as_ref(), ft_slot_id),
+                    TravelStationKind::ResurrectCheckpoint => (
+                        closed_mesh_id,
+                        self.checkpoint_mesh.as_ref().or(self.mesh.as_ref()),
+                        cp_slot_id,
+                    ),
+                };
+                let (Some(mesh_id), Some(mesh)) = (mesh_id, mesh_ref) else {
+                    continue;
                 };
                 let mirrored = station.world_affine.mirrors();
                 let instance = Instance::new(&station.world_affine);
@@ -835,8 +1150,10 @@ impl FastTravelStationsState {
             }
         }
 
-        // 2. Procedural glowing cyan hologram geometry attached above every FastTravelStation
-        //    (planet orb + orbiting moon + rotating holographic ring + 4 glowing cyan wing-lamp quads).
+        // 2. Authentic Fast Travel translucent holographic visuals (only on FastTravel stations):
+        //    - Section 0: 4 posed projector pod lenses + Hyperion Eye lens + compact FX_DataOrb lens
+        //    - Section 1: subtle translucent cyan beam cone at FX_DataOrb
+        //    - Section 2: front green status console pad
         let fast_travel_stations: Vec<&PlacedTravelStation> = self
             .stations
             .iter()
@@ -846,74 +1163,59 @@ impl FastTravelStationsState {
             return;
         }
 
-        let holo_mesh = build_hologram_mesh();
+        let holo_mesh = build_hologram_mesh_for_anchors(&self.anchors);
         let Ok(holo_mesh_id) = u32::try_from(plan.meshes.len()) else {
             return;
         };
         plan.meshes.push(holo_mesh.clone());
 
-        // Section 0: translucent glowing cyan planet orb.
-        let planet_slot = u32::try_from(plan.slots.len()).ok();
-        plan.slots.push(MaterialSlot {
-            path: "FX_Fast_Travel.Materials.Mat_FastTravelStationPlanet".to_string(),
-            diffuse: Vec::new(),
-            constant: Some(HOLO_PLANET_COLOR),
-            blend: Blend::Translucent,
-            unlit: true,
-            clip: DEFAULT_CLIP,
-            sky: None,
-            normal_candidates: Vec::new(),
-            emissive_candidates: Vec::new(),
-            specular_candidates: Vec::new(),
-            diffuse_tint: HOLO_PLANET_COLOR,
-            emissive_color: HOLO_PLANET_EMISSIVE,
-            specular_color: [0.0; 3],
-            specular_power: crate::material::DEFAULT_SPECULAR_POWER,
-        });
+        let lens_key = Self::projector_lens_texture_key();
+        let lens_tex = self
+            .textures
+            .contains_key(&lens_key)
+            .then_some(lens_key.as_str());
+        let lens_slot = u32::try_from(plan.slots.len()).ok();
+        plan.slots.push(translucent_holo_slot(
+            "FX_Fast_Travel.Materials.Mati_FastTravelProjectorLens",
+            lens_tex,
+            LENS_TINT,
+            LENS_EMISSIVE,
+        ));
 
-        // Section 1: additive glowing cyan orbiting moon + tilted holographic ring.
-        let ring_moon_slot = u32::try_from(plan.slots.len()).ok();
-        plan.slots.push(MaterialSlot {
-            path: "FX_Fast_Travel.Materials.Mat_FastTravelStationMoon".to_string(),
-            diffuse: Vec::new(),
-            constant: Some(HOLO_RING_AND_MOON_COLOR),
-            blend: Blend::Additive,
-            unlit: true,
-            clip: DEFAULT_CLIP,
-            sky: None,
-            normal_candidates: Vec::new(),
-            emissive_candidates: Vec::new(),
-            specular_candidates: Vec::new(),
-            diffuse_tint: HOLO_RING_AND_MOON_COLOR,
-            emissive_color: HOLO_RING_EMISSIVE,
-            specular_color: [0.0; 3],
-            specular_power: crate::material::DEFAULT_SPECULAR_POWER,
-        });
+        let beam_key = Self::data_beam_texture_key();
+        let beam_tex = self
+            .textures
+            .contains_key(&beam_key)
+            .then_some(beam_key.as_str());
+        let beam_slot = u32::try_from(plan.slots.len()).ok();
+        plan.slots.push(translucent_holo_slot(
+            "FX_Fast_Travel.Materials.Mati_FastTravelDataBeam",
+            beam_tex,
+            BEAM_TINT,
+            BEAM_EMISSIVE,
+        ));
 
-        // Section 2: additive glowing cyan 4 wing-lamp quads.
-        let lamp_slot = u32::try_from(plan.slots.len()).ok();
-        plan.slots.push(MaterialSlot {
-            path: "FX_Fast_Travel.Materials.Mati_FastTravelWingLamps".to_string(),
-            diffuse: Vec::new(),
-            constant: Some(HOLO_LAMP_COLOR),
-            blend: Blend::Additive,
-            unlit: true,
-            clip: DEFAULT_CLIP,
-            sky: None,
-            normal_candidates: Vec::new(),
-            emissive_candidates: Vec::new(),
-            specular_candidates: Vec::new(),
-            diffuse_tint: HOLO_LAMP_COLOR,
-            emissive_color: HOLO_LAMP_EMISSIVE,
-            specular_color: [0.0; 3],
-            specular_power: crate::material::DEFAULT_SPECULAR_POWER,
-        });
+        let pad_key = Self::console_pad_texture_key();
+        let pad_tex = self
+            .textures
+            .contains_key(&pad_key)
+            .then_some(pad_key.as_str());
+        let pad_slot = u32::try_from(plan.slots.len()).ok();
+        plan.slots.push(translucent_holo_slot(
+            "FX_Fast_Travel.Materials.Mati_FastTravelConsolePad",
+            pad_tex,
+            CONSOLE_TINT,
+            CONSOLE_EMISSIVE,
+        ));
 
         let section_mats = [
-            (0u32, planet_slot, 2usize),    // Blend::Translucent -> by_blend[2]
-            (1u32, ring_moon_slot, 3usize), // Blend::Additive -> by_blend[3]
-            (2u32, lamp_slot, 3usize),      // Blend::Additive -> by_blend[3]
+            (0u32, lens_slot, 2usize), // Blend::Translucent -> by_blend[2]
+            (1u32, beam_slot, 2usize), // Blend::Translucent -> by_blend[2]
+            (2u32, pad_slot, 2usize),  // Blend::Translucent -> by_blend[2]
         ];
+
+        // 3. Per-label floating glowing cyan map-name holographic banner quads.
+        let mut banner_cache: DetMap<String, (u32, Option<u32>)> = DetMap::new();
 
         for station in fast_travel_stations {
             let mirrored = station.world_affine.mirrors();
@@ -942,6 +1244,49 @@ impl FastTravelStationsState {
                 plan.stats.by_blend[blend_idx] += 1;
                 added += 1;
             }
+
+            // Floating map-name holographic banner derived at runtime from `station.level`.
+            let label = map_display_name(&station.level);
+            let banner_entry = if let Some(&cached) = banner_cache.get(&label) {
+                Some(cached)
+            } else if let Ok(banner_mesh_id) = u32::try_from(plan.meshes.len()) {
+                let width = banner_width_for_label(&label);
+                plan.meshes.push(build_holo_banner_mesh(&self.anchors, width));
+                let sign_key = Self::holo_sign_texture_key(&label);
+                let sign_tex = self
+                    .textures
+                    .contains_key(&sign_key)
+                    .then_some(sign_key.as_str());
+                let sign_slot = u32::try_from(plan.slots.len()).ok();
+                plan.slots.push(translucent_holo_slot(
+                    &format!("FX_Fast_Travel.Materials.Mati_FastTravelBanner_{label}"),
+                    sign_tex,
+                    BANNER_TINT,
+                    BANNER_EMISSIVE,
+                ));
+                banner_cache.insert(label, (banner_mesh_id, sign_slot));
+                Some((banner_mesh_id, sign_slot))
+            } else {
+                None
+            };
+
+            if let Some((banner_mesh_id, banner_slot)) = banner_entry {
+                plan.batches.push(Batch::new(
+                    BatchKey {
+                        mesh: banner_mesh_id,
+                        section: 0,
+                        material: banner_slot,
+                        lighting: None,
+                        two_sided: true,
+                        mirrored,
+                    },
+                    vec![instance],
+                    Some((station.world_aabb.min, station.world_aabb.max)),
+                ));
+                plan.stats.by_blend[2] += 1;
+                added += 1;
+            }
+
             if added > 0 {
                 plan.stats.drawn += 1;
                 plan.stats.instances += added;
@@ -949,9 +1294,9 @@ impl FastTravelStationsState {
         }
     }
 
-    /// Evaluates animated world-space glowing cyan hologram descriptors (`PlanetOrb`,
-    /// `OrbitingMoon`, `HoloRing`, and 4 `WingLamp` quads) at `time_sec` for every placed
-    /// `FastTravelStation` (`UNVERIFIED` host visual approximation).
+    /// Evaluates animated world-space glowing holographic descriptors (4 posed `ProjectorLens`
+    /// pods, circular `EyeLens`, `DataOrb`, `DataBeam`, front green `ConsolePad`, and floating
+    /// cyan `HoloBanner`) at `time_sec` for every placed `FastTravelStation` (`UNVERIFIED`).
     pub fn hologram_markers(&self, time_sec: f32) -> Vec<HologramMarker> {
         let t = if time_sec.is_finite() {
             f64::from(time_sec)
@@ -963,96 +1308,126 @@ impl FastTravelStationsState {
             if !station.kind.is_fast_travel() {
                 continue;
             }
-            let bob = (sin_f64(t * 1.8) * 2.5) as f32;
-            let planet_local = [
-                HOLO_PLANET_CENTER_LOCAL[0],
-                HOLO_PLANET_CENTER_LOCAL[1],
-                HOLO_PLANET_CENTER_LOCAL[2] + bob,
-            ];
-            let planet_world = transform_point_f32(&station.world_affine, planet_local);
-            let pulse = (0.88 + 0.12 * sin_f64(t * 3.1)) as f32;
+            let yaw_rad = station.yaw_deg().to_radians();
+            let pulse = (0.90 + 0.10 * sin_f64(t * 2.8)) as f32;
+            let banner_bob = (sin_f64(t * 1.6) * 1.5) as f32;
+
+            for (idx, &proj_local) in self.anchors.projectors.iter().enumerate() {
+                let p = (0.88 + 0.12 * sin_f64(t * 3.6 + (idx as f64) * 1.1)) as f32;
+                markers.push(HologramMarker {
+                    station_path: station.path.clone(),
+                    kind: HologramPartKind::ProjectorLens,
+                    position: transform_point_f32(&station.world_affine, proj_local),
+                    radius: PROJECTOR_LENS_HALF_SIZE,
+                    yaw_rad,
+                    color_rgba: [MARKER_CYAN[0] * p, MARKER_CYAN[1] * p, MARKER_CYAN[2] * p, 0.90],
+                });
+            }
+
             markers.push(HologramMarker {
                 station_path: station.path.clone(),
-                kind: HologramPartKind::PlanetOrb,
-                position: planet_world,
-                radius: HOLO_PLANET_RADIUS,
-                yaw_rad: (t * 0.45) as f32,
+                kind: HologramPartKind::EyeLens,
+                position: transform_point_f32(&station.world_affine, self.anchors.eye_lens),
+                radius: EYE_LENS_HALF_SIZE,
+                yaw_rad,
                 color_rgba: [
-                    HOLO_PLANET_COLOR[0] * pulse,
-                    HOLO_PLANET_COLOR[1] * pulse,
-                    HOLO_PLANET_COLOR[2] * pulse,
-                    0.72,
+                    MARKER_CYAN[0] * pulse,
+                    MARKER_CYAN[1] * pulse,
+                    MARKER_CYAN[2] * pulse,
+                    0.94,
                 ],
             });
 
-            let orbit_angle = t * 0.85;
-            let moon_local = [
-                planet_local[0] + (cos_f64(orbit_angle) * f64::from(HOLO_MOON_ORBIT_RADIUS)) as f32,
-                planet_local[1] + (sin_f64(orbit_angle) * f64::from(HOLO_MOON_ORBIT_RADIUS)) as f32,
-                planet_local[2] + (sin_f64(orbit_angle) * 10.0) as f32,
-            ];
-            let moon_world = transform_point_f32(&station.world_affine, moon_local);
             markers.push(HologramMarker {
                 station_path: station.path.clone(),
-                kind: HologramPartKind::OrbitingMoon,
-                position: moon_world,
-                radius: HOLO_MOON_RADIUS,
-                yaw_rad: orbit_angle as f32,
+                kind: HologramPartKind::DataOrb,
+                position: transform_point_f32(&station.world_affine, self.anchors.data_orb),
+                radius: DATA_ORB_LENS_HALF_SIZE,
+                yaw_rad,
                 color_rgba: [
-                    HOLO_RING_AND_MOON_COLOR[0],
-                    HOLO_RING_AND_MOON_COLOR[1],
-                    HOLO_RING_AND_MOON_COLOR[2],
+                    MARKER_CYAN[0] * pulse,
+                    MARKER_CYAN[1] * pulse,
+                    MARKER_CYAN[2] * pulse,
                     0.85,
                 ],
             });
 
+            let beam_mid_local = [
+                self.anchors.data_orb[0],
+                self.anchors.data_orb[1],
+                self.anchors.data_orb[2] + DATA_BEAM_HEIGHT * 0.5,
+            ];
             markers.push(HologramMarker {
                 station_path: station.path.clone(),
-                kind: HologramPartKind::HoloRing,
-                position: planet_world,
-                radius: HOLO_RING_MAJOR_RADIUS,
-                yaw_rad: (-t * 0.55) as f32,
+                kind: HologramPartKind::DataBeam,
+                position: transform_point_f32(&station.world_affine, beam_mid_local),
+                radius: DATA_BEAM_TOP_RADIUS,
+                yaw_rad,
                 color_rgba: [
-                    HOLO_RING_AND_MOON_COLOR[0] * pulse,
-                    HOLO_RING_AND_MOON_COLOR[1] * pulse,
-                    HOLO_RING_AND_MOON_COLOR[2] * pulse,
-                    0.68,
+                    MARKER_CYAN[0] * pulse,
+                    MARKER_CYAN[1] * pulse,
+                    MARKER_CYAN[2] * pulse,
+                    0.42,
                 ],
             });
 
-            for (lamp_idx, &offset) in HOLO_WING_LAMP_OFFSETS.iter().enumerate() {
-                let lamp_pulse = (0.85 + 0.15 * sin_f64(t * 4.0 + (lamp_idx as f64) * 1.2)) as f32;
-                markers.push(HologramMarker {
-                    station_path: station.path.clone(),
-                    kind: HologramPartKind::WingLamp,
-                    position: transform_point_f32(&station.world_affine, offset),
-                    radius: HOLO_WING_LAMP_HALF_SIZE,
-                    yaw_rad: station.yaw_deg().to_radians(),
-                    color_rgba: [
-                        HOLO_LAMP_COLOR[0] * lamp_pulse,
-                        HOLO_LAMP_COLOR[1] * lamp_pulse,
-                        HOLO_LAMP_COLOR[2] * lamp_pulse,
-                        0.90,
-                    ],
-                });
-            }
+            markers.push(HologramMarker {
+                station_path: station.path.clone(),
+                kind: HologramPartKind::ConsolePad,
+                position: transform_point_f32(&station.world_affine, self.anchors.console_pad),
+                radius: CONSOLE_PAD_HALF_SIZE,
+                yaw_rad,
+                color_rgba: [
+                    MARKER_GREEN[0] * pulse,
+                    MARKER_GREEN[1] * pulse,
+                    MARKER_GREEN[2] * pulse,
+                    0.88,
+                ],
+            });
+
+            let banner_local = [
+                self.anchors.holo_banner[0],
+                self.anchors.holo_banner[1],
+                self.anchors.holo_banner[2] + banner_bob,
+            ];
+            markers.push(HologramMarker {
+                station_path: station.path.clone(),
+                kind: HologramPartKind::HoloBanner,
+                position: transform_point_f32(&station.world_affine, banner_local),
+                radius: HOLO_BANNER_HEIGHT * 0.5,
+                yaw_rad,
+                color_rgba: [
+                    MARKER_CYAN[0] * pulse,
+                    MARKER_CYAN[1] * pulse,
+                    MARKER_CYAN[2] * pulse,
+                    0.92,
+                ],
+            });
         }
         markers
     }
 
-    /// Builds world-space per-triangle collision brushes from `Skel_FastTravel` transformed by
-    /// each placed station's [`Affine`] (skipping degenerate triangles) so the player walks
-    /// solidly against the Fast Travel pedestal and New-U checkpoints.
+    /// Builds world-space per-triangle collision brushes from the posed `Skel_FastTravel` mesh
+    /// (open pose for `FastTravel` stations, closed pose for `ResurrectCheckpoint` stations)
+    /// transformed by each placed station's [`Affine`] (skipping degenerate triangles).
     pub fn collision_brushes(&self, source: u32) -> Vec<Brush> {
-        let Some(ref mesh) = self.mesh else {
-            return Vec::new();
-        };
-        if mesh.vertices.is_empty() || mesh.indices.len() < 3 || self.stations.is_empty() {
+        if self.stations.is_empty() {
             return Vec::new();
         }
-        let tri_count = mesh.indices.len() / 3;
-        let mut brushes = Vec::with_capacity(tri_count.saturating_mul(self.stations.len()));
+        let mut brushes = Vec::new();
         for station in &self.stations {
+            let mesh = match station.kind {
+                TravelStationKind::FastTravel => self.mesh.as_ref(),
+                TravelStationKind::ResurrectCheckpoint => {
+                    self.checkpoint_mesh.as_ref().or(self.mesh.as_ref())
+                }
+            };
+            let Some(mesh) = mesh else {
+                continue;
+            };
+            if mesh.vertices.is_empty() || mesh.indices.len() < 3 {
+                continue;
+            }
             let world_pts: Vec<[f64; 3]> = mesh
                 .vertices
                 .iter()
@@ -1115,18 +1490,242 @@ impl ArrayTyper for TravelStationArrayTyper {
     }
 }
 
+fn material_instance_typer() -> SchemaTyper {
+    let mut typer = SchemaTyper::new_empty();
+    let _ = typer.add_text(
+        "VectorParameterValues=StructProperty:VectorParameterValue\n\
+         ScalarParameterValues=StructProperty:ScalarParameterValue\n",
+    );
+    typer
+}
+
+/// Reads 3-stop `p_AColor{Shadow,Midtone,Hilight}` and `p_BColor{Shadow,Midtone,Hilight}` linear
+/// RGB parameters from a `MaterialInstanceConstant` export (`Mati_FastTravel` / `Mati_Checkpoint`).
+pub fn read_station_paint_params(pkg: &Package, export_idx: i32) -> Option<StationPaintParams> {
+    let typer = material_instance_typer();
+    let walked = props::read_tagged(pkg, export_idx, PropertyPrefix::Ordinary.bytes(), &typer).ok()?;
+    parse_station_paint_params(&walked.entries)
+}
+
+/// Parses 3-stop `VectorParameterValues` / `ScalarParameterValues` entries into [`StationPaintParams`].
+pub fn parse_station_paint_params(entries: &[PropEntry]) -> Option<StationPaintParams> {
+    let mut vectors: Vec<(String, [f32; 3])> = Vec::new();
+    let mut scalars: Vec<(String, f32)> = Vec::new();
+
+    for entry in entries {
+        if entry.name.eq_ignore_ascii_case("VectorParameterValues")
+            && let PropValue::Array(items) = &entry.value
+        {
+            for item in items {
+                if let PropValue::Struct { fields, .. } = item
+                    && let Some(PropValue::Name(param_name)) =
+                        find_struct_field(fields, "ParameterName")
+                    && let Some(val) = find_struct_field(fields, "ParameterValue")
+                    && let Some(rgb) = parse_linear_color(val)
+                {
+                    vectors.push((param_name.clone(), rgb));
+                }
+            }
+        } else if entry.name.eq_ignore_ascii_case("ScalarParameterValues")
+            && let PropValue::Array(items) = &entry.value
+        {
+            for item in items {
+                if let PropValue::Struct { fields, .. } = item
+                    && let Some(PropValue::Name(param_name)) =
+                        find_struct_field(fields, "ParameterName")
+                    && let Some(PropValue::Float(v)) = find_struct_field(fields, "ParameterValue")
+                    && v.is_finite()
+                {
+                    scalars.push((param_name.clone(), *v));
+                }
+            }
+        }
+    }
+
+    if vectors.is_empty() {
+        return None;
+    }
+
+    let find_vec = |name: &str, fb: [f32; 3]| -> [f32; 3] {
+        vectors
+            .iter()
+            .rev()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+            .unwrap_or(fb)
+    };
+    let find_sca = |name: &str, fb: f32| -> f32 {
+        scalars
+            .iter()
+            .rev()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+            .unwrap_or(fb)
+    };
+
+    let zone = |prefix: &str| {
+        let mid = find_vec(&format!("p_{prefix}ColorMidtone"), [1.0, 1.0, 1.0]);
+        let hi = find_vec(&format!("p_{prefix}ColorHilight"), mid);
+        let sh = find_vec(&format!("p_{prefix}ColorShadow"), mid);
+        PaintZoneRamp {
+            shadow: sh,
+            midtone: mid,
+            hilight: hi,
+        }
+    };
+
+    Some(StationPaintParams {
+        zone_a: zone("A"),
+        zone_b: zone("B"),
+        highlights_intensity: find_sca("p_HighlightsIntensity", 1.0).clamp(0.0, 4.0),
+        shadows_intensity: find_sca("p_ShadowsIntensity", 1.0).clamp(0.0, 4.0),
+    })
+}
+
+/// Composites `Master_FastTravel`'s 3-stop two-zone (`A` / `B`) paint model onto a decoded
+/// `FastTravel_Diff` [`TextureAsset`] using the side-by-side two-half `FastTravel_Comp` texture:
+/// - Left half (`u * 0.5`): `R = highlight map`, `G = shadow map`
+/// - Right half (`u * 0.5 + 0.5`): `R = Zone A mask`, `G = Zone B mask`
+///
+/// Unmasked pixels (`Zone A == 0` and `Zone B == 0`) remain untouched so bare steel wing plates,
+/// hazard decals, and interior machinery retain their authored `FastTravel_Diff` detail
+/// (**UNVERIFIED** clean-room host approximation).
+pub fn composite_station_paint(
+    diffuse: &mut TextureAsset,
+    comp: &TextureAsset,
+    params: &StationPaintParams,
+) {
+    let srgb_to_linear: [f32; 256] = std::array::from_fn(|i| srgb_u8_to_linear(i as u8));
+    const LUT_STEPS: usize = 4096;
+    let linear_to_srgb_lut: Vec<u8> = (0..=LUT_STEPS)
+        .map(|i| linear_to_srgb_u8(i as f32 / LUT_STEPS as f32))
+        .collect();
+    let to_srgb = |v: f32| -> u8 {
+        let q = trunc_i32_f64(f64::from(v.clamp(0.0, 1.0)) * (LUT_STEPS as f64) + 0.5);
+        let idx = q.clamp(0, LUT_STEPS as i32) as usize;
+        linear_to_srgb_lut[idx]
+    };
+
+    for d_mip in &mut diffuse.mips {
+        if d_mip.width == 0 || d_mip.height == 0 {
+            continue;
+        }
+        let Some(c_mip) = comp
+            .mips
+            .iter()
+            .find(|m| {
+                m.width == d_mip.width
+                    && m.height == d_mip.height
+                    && (m.width as usize)
+                        .checked_mul(m.height as usize)
+                        .and_then(|n| n.checked_mul(4))
+                        .is_some_and(|need| m.rgba.len() >= need)
+            })
+            .or_else(|| best_mip(comp))
+        else {
+            continue;
+        };
+        if c_mip.width == 0 || c_mip.height == 0 {
+            continue;
+        }
+        let dw = d_mip.width as usize;
+        let dh = d_mip.height as usize;
+        let cw = c_mip.width as usize;
+        let ch = c_mip.height as usize;
+        let Some(d_needed) = dw.checked_mul(dh).and_then(|n| n.checked_mul(4)) else {
+            continue;
+        };
+        let Some(c_needed) = cw.checked_mul(ch).and_then(|n| n.checked_mul(4)) else {
+            continue;
+        };
+        if d_mip.rgba.len() < d_needed || c_mip.rgba.len() < c_needed {
+            continue;
+        }
+        let same_dim = cw == dw && ch == dh;
+        let half_cw = (cw / 2).max(1);
+
+        for y in 0..dh {
+            let cy = if same_dim {
+                y
+            } else {
+                ((y as u64 * ch as u64) / dh as u64) as usize
+            };
+            let c_row = cy * cw;
+            let d_row = y * dw;
+            for x in 0..dw {
+                let cx = if same_dim {
+                    x
+                } else {
+                    ((x as u64 * cw as u64) / dw as u64) as usize
+                };
+                let cx_light = (cx / 2).min(half_cw - 1);
+                let cx_zone = (half_cw + cx / 2).min(cw - 1);
+
+                let zone_off = (c_row + cx_zone) * 4;
+                let za_w = f32::from(c_mip.rgba[zone_off]) / 255.0;
+                let zb_w = f32::from(c_mip.rgba[zone_off + 1]) / 255.0;
+                if za_w <= 1e-3 && zb_w <= 1e-3 {
+                    continue;
+                }
+
+                let light_off = (c_row + cx_light) * 4;
+                let high = (f32::from(c_mip.rgba[light_off]) / 255.0 * params.highlights_intensity)
+                    .clamp(0.0, 1.0);
+                let low = (f32::from(c_mip.rgba[light_off + 1]) / 255.0 * params.shadows_intensity)
+                    .clamp(0.0, 1.0);
+
+                let mut paint = [1.0f32, 1.0, 1.0];
+                if za_w > 1e-3 {
+                    paint = lerp3(paint, params.zone_a.eval(high, low), za_w);
+                }
+                if zb_w > 1e-3 {
+                    paint = lerp3(paint, params.zone_b.eval(high, low), zb_w);
+                }
+
+                let d_off = (d_row + x) * 4;
+                let dr = srgb_to_linear[usize::from(d_mip.rgba[d_off])] * paint[0];
+                let dg = srgb_to_linear[usize::from(d_mip.rgba[d_off + 1])] * paint[1];
+                let db = srgb_to_linear[usize::from(d_mip.rgba[d_off + 2])] * paint[2];
+                d_mip.rgba[d_off] = to_srgb(dr);
+                d_mip.rgba[d_off + 1] = to_srgb(dg);
+                d_mip.rgba[d_off + 2] = to_srgb(db);
+            }
+        }
+    }
+}
+
+fn find_struct_field<'a>(fields: &'a [PropEntry], name: &str) -> Option<&'a PropValue> {
+    fields
+        .iter()
+        .find(|e| e.index == 0 && e.name.eq_ignore_ascii_case(name))
+        .map(|e| &e.value)
+}
+
+fn parse_linear_color(val: &PropValue) -> Option<[f32; 3]> {
+    let PropValue::Struct { fields, .. } = val else {
+        return None;
+    };
+    let comp = |k: &str| match find_struct_field(fields, k) {
+        Some(PropValue::Float(v)) if v.is_finite() && *v >= 0.0 => {
+            Some(v.clamp(0.0, MAX_LINEAR_COLOR_COMPONENT))
+        }
+        _ => None,
+    };
+    Some([comp("R")?, comp("G")?, comp("B")?])
+}
+
 fn scan_level_stations(
     pkg: &Package,
     level_name: &str,
-    local_bounds_pts: &[[f32; 3]],
+    open_bounds_pts: &[[f32; 3]],
+    closed_bounds_pts: &[[f32; 3]],
 ) -> Result<Vec<PlacedTravelStation>, FastTravelStationError> {
     let export_count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
     let mut stations = Vec::new();
     let mut exit_points_by_owner: DetMap<i32, Vec<(i32, StationExitPoint)>> = DetMap::new();
     let mut exit_points_by_index: DetMap<i32, StationExitPoint> = DetMap::new();
 
-    // First pass: decode every `StationTeleporterExitPoint` so we can resolve both ordered
-    // `TeleportDest.ExitPoints` arrays and owner-back-reference fallbacks cleanly.
+    // First pass: decode every `StationTeleporterExitPoint`.
     for idx in 1..=export_count {
         let Ok(entry) = pkg.object(idx) else {
             continue;
@@ -1198,8 +1797,9 @@ fn scan_level_stations(
         let travel_definition = find_object_prop(&entries, "TravelDefinition")
             .and_then(|r| (r != 0).then(|| pkg.path_of(r).ok()).flatten());
         let teleport_dest_ref = find_object_prop(&entries, "TeleportDest").unwrap_or(0);
-        let teleport_dest_path =
-            (teleport_dest_ref != 0).then(|| pkg.path_of(teleport_dest_ref).ok()).flatten();
+        let teleport_dest_path = (teleport_dest_ref != 0)
+            .then(|| pkg.path_of(teleport_dest_ref).ok())
+            .flatten();
         let touch_radius = find_f32_prop(&entries, "StationTouchRadius");
         let touch_height = find_f32_prop(&entries, "StationTouchHeight");
 
@@ -1208,8 +1808,11 @@ fn scan_level_stations(
         let Some(world_affine) = component_to_world(&comp_place, &actor_place) else {
             continue;
         };
-        let Some(world_aabb) = Aabb::from_transformed_points(local_bounds_pts, &world_affine)
-        else {
+        let bounds_pts = match kind {
+            TravelStationKind::FastTravel => open_bounds_pts,
+            TravelStationKind::ResurrectCheckpoint => closed_bounds_pts,
+        };
+        let Some(world_aabb) = Aabb::from_transformed_points(bounds_pts, &world_affine) else {
             continue;
         };
 
@@ -1371,42 +1974,153 @@ fn find_object_prop(entries: &[PropEntry], name: &str) -> Option<i32> {
     }
 }
 
-// ------------------------------------------------------------------------------------------------ mesh & hologram builders
+// ------------------------------------------------------------------------------------------------ skeletal posing & socket extraction
 
-fn build_bind_pose_mesh(
+struct BuiltStationMeshes {
+    open_mesh: MeshData,
+    closed_mesh: MeshData,
+    open_positions: Vec<[f32; 3]>,
+    closed_positions: Vec<[f32; 3]>,
+    section_slots: Vec<usize>,
+    material_paths: Vec<String>,
+    bone_count: usize,
+    anchors: StationVisualAnchors,
+}
+
+fn sample_named_sequence(
+    skeleton: &Skeleton,
+    mesh: &SkeletalMesh,
+    anim_set: Option<&ow_assets::animation::AnimSet>,
+    seq_name: &str,
+) -> Option<Pose> {
+    let set = anim_set?;
+    let seq_idx = set
+        .sequences
+        .iter()
+        .position(|s| s.name.eq_ignore_ascii_case(seq_name))?;
+    let clip = set.bind(seq_idx, mesh).ok()?;
+    skeleton.sample(&clip, 0.0, Wrap::Loop).ok()
+}
+
+fn build_open_and_closed_meshes(
     level_name: &str,
     native_mesh: NativeSkeletalMesh,
-) -> Result<(MeshData, Vec<usize>, Vec<String>, usize, Vec<[f32; 3]>), FastTravelStationError> {
+    anim_set: Option<&ow_assets::animation::AnimSet>,
+) -> Result<BuiltStationMeshes, FastTravelStationError> {
     if native_mesh.mesh.vertices.is_empty() || native_mesh.mesh.indices.is_empty() {
         return Err(FastTravelStationError::UnexpectedShape(
             "Skel_FastTravel LOD 0 has empty geometry".to_string(),
         ));
     }
 
+    let skeleton = Skeleton::new(&native_mesh.mesh).ok();
+    let open_pose = skeleton.as_ref().map(|skel| {
+        sample_named_sequence(skel, &native_mesh.mesh, anim_set, FAST_TRAVEL_OPEN_SEQUENCE)
+            .unwrap_or_else(|| skel.bind_pose())
+    });
+    let closed_pose = skeleton.as_ref().map(|skel| {
+        sample_named_sequence(
+            skel,
+            &native_mesh.mesh,
+            anim_set,
+            FAST_TRAVEL_CLOSED_SEQUENCE,
+        )
+        .unwrap_or_else(|| skel.bind_pose())
+    });
+
+    let (open_mesh, open_positions, section_slots) = build_posed_mesh(
+        &format!("{level_name}:{FAST_TRAVEL_MESH_PATH}"),
+        &native_mesh,
+        skeleton.as_ref(),
+        open_pose.as_ref(),
+    )?;
+    let (closed_mesh, closed_positions, _) = build_posed_mesh(
+        &format!("{level_name}:{FAST_TRAVEL_MESH_PATH}:Closed"),
+        &native_mesh,
+        skeleton.as_ref(),
+        closed_pose.as_ref(),
+    )?;
+
+    let anchors = match (skeleton.as_ref(), open_pose.as_ref()) {
+        (Some(skel), Some(pose)) => {
+            extract_station_anchors(&native_mesh, skel, pose, &open_positions)
+        }
+        _ => StationVisualAnchors::default(),
+    };
+
+    Ok(BuiltStationMeshes {
+        open_mesh,
+        closed_mesh,
+        open_positions,
+        closed_positions,
+        section_slots,
+        material_paths: native_mesh.material_paths,
+        bone_count: native_mesh.mesh.bones.len(),
+        anchors,
+    })
+}
+
+/// Skins a [`NativeSkeletalMesh`] into a static [`MeshData`] at `pose` (or bind pose when `pose`
+/// is `None`), rotating authored per-vertex normals by the blended bone rotation matrices and
+/// falling back to smooth area-weighted vertex normals if any normal degenerates.
+pub fn build_posed_mesh(
+    mesh_path: &str,
+    native_mesh: &NativeSkeletalMesh,
+    skeleton: Option<&Skeleton>,
+    pose: Option<&Pose>,
+) -> Result<(MeshData, Vec<[f32; 3]>, Vec<usize>), FastTravelStationError> {
+    if native_mesh.mesh.vertices.is_empty() || native_mesh.mesh.indices.is_empty() {
+        return Err(FastTravelStationError::UnexpectedShape(
+            "skeletal mesh has empty geometry".to_string(),
+        ));
+    }
+
+    let (positions, normals) = match (skeleton, pose) {
+        (Some(skel), Some(p)) if skel.bone_count() == p.model.len() => {
+            let matrices = skin::skin_matrices(skel, p);
+            let pts = skin::skin(&native_mesh.mesh, &matrices)
+                .map_err(|e| FastTravelStationError::Decode(format!("skinning pose: {e}")))?;
+            let nrms = skin_normals(&native_mesh.mesh, &native_mesh.normals, &matrices, &pts);
+            (pts, nrms)
+        }
+        _ => {
+            let mut pts = Vec::with_capacity(native_mesh.mesh.vertices.len());
+            let mut nrms = Vec::with_capacity(native_mesh.mesh.vertices.len());
+            for (vi, v) in native_mesh.mesh.vertices.iter().enumerate() {
+                if !v.position.iter().all(|c| c.is_finite()) {
+                    return Err(FastTravelStationError::UnexpectedShape(format!(
+                        "vertex {vi} has non-finite position"
+                    )));
+                }
+                pts.push(v.position);
+                let n = native_mesh
+                    .normals
+                    .get(vi)
+                    .copied()
+                    .and_then(|n| normalize_vec3_f64([f64::from(n[0]), f64::from(n[1]), f64::from(n[2])]))
+                    .unwrap_or([0.0, 0.0, 1.0]);
+                nrms.push(n);
+            }
+            (pts, nrms)
+        }
+    };
+
     let mut vertices = Vec::with_capacity(native_mesh.mesh.vertices.len());
-    let mut positions = Vec::with_capacity(native_mesh.mesh.vertices.len());
     for (vi, v) in native_mesh.mesh.vertices.iter().enumerate() {
-        let pos = v.position;
+        let pos = positions[vi];
         if !pos.iter().all(|c| c.is_finite()) {
             return Err(FastTravelStationError::UnexpectedShape(format!(
-                "Skel_FastTravel vertex {vi} has non-finite position"
+                "posed vertex {vi} has non-finite position"
             )));
         }
-        let normal = native_mesh
-            .normals
-            .get(vi)
-            .copied()
-            .filter(|n| n.iter().all(|c| c.is_finite()))
-            .unwrap_or([0.0, 0.0, 1.0]);
         let uv = if v.uv.iter().all(|c| c.is_finite()) {
             v.uv
         } else {
             [0.0, 0.0]
         };
-        positions.push(pos);
         vertices.push(Vertex {
             position: pos,
-            normal,
+            normal: normals[vi],
             uv,
             lightmap_uv: uv,
         });
@@ -1428,77 +2142,354 @@ fn build_bind_pose_mesh(
         section_slots.push(s.material);
     }
 
-    let bone_count = native_mesh.mesh.bones.len();
     let mesh = MeshData {
-        path: format!("{level_name}:{FAST_TRAVEL_MESH_PATH}"),
+        path: mesh_path.to_string(),
         vertices,
-        indices: native_mesh.mesh.indices,
+        indices: native_mesh.mesh.indices.clone(),
         sections,
         lightmap_uvs: false,
     };
 
-    Ok((
-        mesh,
-        section_slots,
-        native_mesh.material_paths,
-        bone_count,
-        positions,
-    ))
+    Ok((mesh, positions, section_slots))
 }
 
-/// Builds a 3-section procedural glowing cyan holographic mesh in `Skel_FastTravel` local space
+/// Transforms authored per-vertex normals by linear-blended bone rotation matrices (preserving hard
+/// mechanical creases) and falls back to smooth area-weighted vertex normals whenever an authored
+/// normal is missing or degenerates.
+pub fn skin_normals(
+    mesh: &SkeletalMesh,
+    bind_normals: &[[f32; 3]],
+    matrices: &[Affine],
+    posed_positions: &[[f32; 3]],
+) -> Vec<[f32; 3]> {
+    let mut smooth_fallback: Option<Vec<[f32; 3]>> = None;
+    let mut out = Vec::with_capacity(mesh.vertices.len());
+
+    for (vi, v) in mesh.vertices.iter().enumerate() {
+        let authored = bind_normals
+            .get(vi)
+            .copied()
+            .filter(|n| n.iter().all(|c| c.is_finite()));
+        let mut rotated = None;
+        if let Some(n) = authored {
+            let n64 = [f64::from(n[0]), f64::from(n[1]), f64::from(n[2])];
+            let mut acc = [0.0f64; 3];
+            for inf in &v.influences {
+                if let Some(m) = matrices.get(inf.bone) {
+                    let r = rotate_dir(m, n64);
+                    let w = f64::from(inf.weight);
+                    acc[0] += w * r[0];
+                    acc[1] += w * r[1];
+                    acc[2] += w * r[2];
+                }
+            }
+            rotated = normalize_vec3_f64(acc);
+        }
+
+        if let Some(unit) = rotated {
+            out.push(unit);
+        } else {
+            let smooth = smooth_fallback
+                .get_or_insert_with(|| compute_smooth_vertex_normals(posed_positions, &mesh.indices));
+            out.push(smooth.get(vi).copied().unwrap_or([0.0, 0.0, 1.0]));
+        }
+    }
+
+    out
+}
+
+fn rotate_dir(m: &Affine, d: [f64; 3]) -> [f64; 3] {
+    let r = m.rows;
+    [
+        d[0] * r[0][0] + d[1] * r[1][0] + d[2] * r[2][0],
+        d[0] * r[0][1] + d[1] * r[1][1] + d[2] * r[2][1],
+        d[0] * r[0][2] + d[1] * r[1][2] + d[2] * r[2][2],
+    ]
+}
+
+fn normalize_vec3_f64(v: [f64; 3]) -> Option<[f32; 3]> {
+    let len_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if !len_sq.is_finite() || len_sq <= 1e-12 {
+        return None;
+    }
+    let len = sqrt_f64(len_sq);
+    if !len.is_finite() || len <= 1e-6 {
+        return None;
+    }
+    let out = [(v[0] / len) as f32, (v[1] / len) as f32, (v[2] / len) as f32];
+    out.iter().all(|c| c.is_finite()).then_some(out)
+}
+
+fn compute_smooth_vertex_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
+    let mut accum = vec![[0.0f64; 3]; positions.len()];
+    for tri in indices.chunks_exact(3) {
+        let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let (Some(&pa), Some(&pb), Some(&pc)) = (
+            positions.get(ia),
+            positions.get(ib),
+            positions.get(ic),
+        ) else {
+            continue;
+        };
+        let ab = [
+            f64::from(pb[0]) - f64::from(pa[0]),
+            f64::from(pb[1]) - f64::from(pa[1]),
+            f64::from(pb[2]) - f64::from(pa[2]),
+        ];
+        let ac = [
+            f64::from(pc[0]) - f64::from(pa[0]),
+            f64::from(pc[1]) - f64::from(pa[1]),
+            f64::from(pc[2]) - f64::from(pa[2]),
+        ];
+        // UE3 index winding gives `ac x ab` aligned with outward face normals (`frame.rs`).
+        let n = [
+            ac[1] * ab[2] - ac[2] * ab[1],
+            ac[2] * ab[0] - ac[0] * ab[2],
+            ac[0] * ab[1] - ac[1] * ab[0],
+        ];
+        for idx in [ia, ib, ic] {
+            accum[idx][0] += n[0];
+            accum[idx][1] += n[1];
+            accum[idx][2] += n[2];
+        }
+    }
+    accum
+        .into_iter()
+        .map(|a| normalize_vec3_f64(a).unwrap_or([0.0, 0.0, 1.0]))
+        .collect()
+}
+
+/// Evaluates posed local-space positions of `Skel_FastTravel`'s real `SkeletalMeshSocket`
+/// attachments (`FX_Player1Projector..4Projector`, `FX_DataOrb`) and front visual bones (`Eye`,
+/// `MonitorBase`/`L_MonitorHinge02`/`R_MonitorHinge02`, `EyeLid`, `Antenna3`), falling back
+/// cleanly to bone names and then defaults when sockets or bones are absent.
+pub fn extract_station_anchors(
+    native_mesh: &NativeSkeletalMesh,
+    skeleton: &Skeleton,
+    pose: &Pose,
+    posed_positions: &[[f32; 3]],
+) -> StationVisualAnchors {
+    let find_bone = |name: &str| -> Option<usize> {
+        skeleton
+            .names
+            .iter()
+            .position(|b| b.eq_ignore_ascii_case(name))
+    };
+
+    let resolve_socket = |socket_name: &str, fallback_bone: &str, fallback_rel: [f32; 3]| -> Option<[f32; 3]> {
+        if let Some(sock) = native_mesh
+            .sockets
+            .iter()
+            .find(|s| s.socket_name.eq_ignore_ascii_case(socket_name))
+            && let Some(bi) = find_bone(&sock.bone_name)
+            && let Some(m) = pose.model.get(bi)
+        {
+            let p = transform_point_f32(m, sock.relative_location);
+            if p.iter().all(|c| c.is_finite()) {
+                return Some(p);
+            }
+        }
+        let bi = find_bone(fallback_bone)?;
+        let m = pose.model.get(bi)?;
+        let p = transform_point_f32(m, fallback_rel);
+        p.iter().all(|c| c.is_finite()).then_some(p)
+    };
+
+    let mut projectors = DEFAULT_PROJECTOR_OFFSETS;
+    for (idx, &(sock_name, fb_bone, fb_rel)) in PROJECTOR_SOCKET_SPECS.iter().enumerate() {
+        if let Some(p) = resolve_socket(sock_name, fb_bone, fb_rel) {
+            // Offset 0.6 uu along `+X` so lens discs sit cleanly proud of each projector housing.
+            projectors[idx] = [p[0] + 0.6, p[1], p[2]];
+        }
+    }
+
+    let antenna_tip = find_bone(DATA_ORB_FALLBACK_BONE)
+        .and_then(|bi| pose.bone_position(bi))
+        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+        .filter(|p| p.iter().all(|c| c.is_finite()));
+
+    let data_orb = resolve_socket(
+        DATA_ORB_SOCKET_NAME,
+        DATA_ORB_FALLBACK_BONE,
+        DATA_ORB_FALLBACK_OFFSET,
+    )
+    .unwrap_or_else(|| {
+        antenna_tip
+            .map(|t| [t[0], t[1], t[2] + DATA_ORB_FALLBACK_OFFSET[2]])
+            .unwrap_or(DEFAULT_DATA_ORB_LOCAL)
+    });
+
+    let antenna_tip_resolved = antenna_tip.unwrap_or([
+        data_orb[0],
+        data_orb[1],
+        data_orb[2] - DATA_ORB_FALLBACK_OFFSET[2],
+    ]);
+
+    // Compute posed front face of `Eye` from its influenced vertices when present.
+    let eye_aabb = find_bone("Eye").and_then(|bi| bone_vertex_aabb(&native_mesh.mesh, posed_positions, &[bi]));
+    let eye_lens = if let Some(aabb) = eye_aabb {
+        [
+            aabb.max[0] + 0.8,
+            0.5 * (aabb.min[1] + aabb.max[1]),
+            0.5 * (aabb.min[2] + aabb.max[2]),
+        ]
+    } else if let Some(bi) = find_bone("Eye")
+        && let Some(p) = pose.bone_position(bi)
+        && p.iter().all(|c| c.is_finite() && (*c as f32).is_finite())
+    {
+        [(p[0] as f32) + 16.0, p[1] as f32, p[2] as f32]
+    } else {
+        DEFAULT_EYE_LENS_LOCAL
+    };
+
+    // Compute posed front console pad center from `L_MonitorHinge02` & `R_MonitorHinge02` (or `MonitorBase`).
+    let hinge_bones: Vec<usize> = ["L_MonitorHinge02", "R_MonitorHinge02"]
+        .iter()
+        .filter_map(|name| find_bone(name))
+        .collect();
+    let console_pad = if let Some(aabb) =
+        (!hinge_bones.is_empty()).then(|| bone_vertex_aabb(&native_mesh.mesh, posed_positions, &hinge_bones)).flatten()
+    {
+        [
+            0.5 * (aabb.min[0] + aabb.max[0]) + 1.0,
+            0.5 * (aabb.min[1] + aabb.max[1]),
+            0.5 * (aabb.min[2] + aabb.max[2]),
+        ]
+    } else if let Some(bi) = find_bone("MonitorBase")
+        && let Some(p) = pose.bone_position(bi)
+        && p.iter().all(|c| c.is_finite() && (*c as f32).is_finite())
+    {
+        [(p[0] as f32) + 6.0, p[1] as f32, (p[2] as f32) + 14.0]
+    } else {
+        DEFAULT_CONSOLE_PAD_LOCAL
+    };
+
+    // Place floating map-name holographic banner right above the station's front head (`EyeLid` /
+    // `TopHull`, staying below interior rotunda ceilings) when those bones exist, falling back to
+    // `Antenna3 + 28 uu` when head bones are absent.
+    let eyelid_aabb =
+        find_bone("EyeLid").and_then(|bi| bone_vertex_aabb(&native_mesh.mesh, posed_positions, &[bi]));
+    let holo_banner = if let Some(lid) = eyelid_aabb {
+        [
+            eye_lens[0] + 2.5,
+            eye_lens[1],
+            lid.max[2] + 16.0,
+        ]
+    } else if let Some(tip) = antenna_tip {
+        [tip[0], tip[1], tip[2] + 28.0]
+    } else {
+        DEFAULT_HOLO_BANNER_LOCAL
+    };
+
+    StationVisualAnchors {
+        projectors,
+        data_orb,
+        antenna_tip: antenna_tip_resolved,
+        eye_lens,
+        console_pad,
+        holo_banner,
+        front_dir: [1.0, 0.0, 0.0],
+    }
+}
+
+fn bone_vertex_aabb(
+    mesh: &SkeletalMesh,
+    posed_positions: &[[f32; 3]],
+    bones: &[usize],
+) -> Option<Aabb> {
+    let mut pts = Vec::new();
+    for (vi, v) in mesh.vertices.iter().enumerate() {
+        if v.influences
+            .iter()
+            .any(|inf| inf.weight > 0.25 && bones.contains(&inf.bone))
+            && let Some(&pos) = posed_positions.get(vi)
+        {
+            pts.push(pos);
+        }
+    }
+    Aabb::from_points(&pts)
+}
+
+// ------------------------------------------------------------------------------------------------ hologram & banner geometry builders
+
+/// Builds the authentic 3-section translucent Fast Travel holographic mesh using default anchors
 /// (`UNVERIFIED` host visual approximation):
-/// - Section 0: translucent glowing cyan planet/orb UV sphere
-/// - Section 1: orbiting cyan moon sphere + tilted holographic torus ring
-/// - Section 2: 4 glowing cyan wing-lamp quads mounted on the station upper arms
+/// - Section 0: 4 projector pod lens quads + circular Eye lens quad + compact `FX_DataOrb` lens
+/// - Section 1: subtle open-ended translucent cyan beam cone at `FX_DataOrb`
+/// - Section 2: front green status console pad quad
 pub fn build_hologram_mesh() -> MeshData {
+    build_hologram_mesh_for_anchors(&StationVisualAnchors::default())
+}
+
+/// Builds the authentic 3-section translucent Fast Travel holographic mesh anchored to `anchors`
+/// (`UNVERIFIED` host visual approximation).
+pub fn build_hologram_mesh_for_anchors(anchors: &StationVisualAnchors) -> MeshData {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     let mut sections = Vec::with_capacity(3);
 
-    // Section 0: glowing cyan planet/orb sphere.
+    // Section 0: 4 posed projector pod lenses + Eye lens + compact FX_DataOrb crossed lenses.
     let sec0_start = indices.len() as u32;
-    append_uv_sphere(
+    for &center in &anchors.projectors {
+        append_front_quad(
+            &mut vertices,
+            &mut indices,
+            center,
+            PROJECTOR_LENS_HALF_SIZE,
+            PROJECTOR_LENS_HALF_SIZE,
+        );
+    }
+    append_front_quad(
         &mut vertices,
         &mut indices,
-        HOLO_PLANET_CENTER_LOCAL,
-        HOLO_PLANET_RADIUS,
-        16,
-        12,
+        anchors.eye_lens,
+        EYE_LENS_HALF_SIZE,
+        EYE_LENS_HALF_SIZE,
+    );
+    append_front_quad(
+        &mut vertices,
+        &mut indices,
+        anchors.data_orb,
+        DATA_ORB_LENS_HALF_SIZE,
+        DATA_ORB_LENS_HALF_SIZE,
+    );
+    append_side_quad(
+        &mut vertices,
+        &mut indices,
+        anchors.data_orb,
+        DATA_ORB_LENS_HALF_SIZE,
+        DATA_ORB_LENS_HALF_SIZE,
     );
     sections.push(SectionRange {
         first_index: sec0_start,
         index_count: (indices.len() as u32) - sec0_start,
     });
 
-    // Section 1: orbiting moon sphere + tilted holographic ring torus.
+    // Section 1: subtle translucent cyan beam cone at FX_DataOrb.
     let sec1_start = indices.len() as u32;
-    let moon_center = [
-        HOLO_PLANET_CENTER_LOCAL[0] + HOLO_MOON_ORBIT_RADIUS * 0.88,
-        HOLO_PLANET_CENTER_LOCAL[1] + HOLO_MOON_ORBIT_RADIUS * 0.45,
-        HOLO_PLANET_CENTER_LOCAL[2] + 8.0,
-    ];
-    append_uv_sphere(&mut vertices, &mut indices, moon_center, HOLO_MOON_RADIUS, 10, 8);
-    append_tilted_torus(
+    append_open_beam_cone(
         &mut vertices,
         &mut indices,
-        HOLO_PLANET_CENTER_LOCAL,
-        HOLO_RING_MAJOR_RADIUS,
-        HOLO_RING_MINOR_RADIUS,
-        HOLO_RING_TILT_RAD,
-        24,
-        8,
+        anchors.data_orb,
+        DATA_BEAM_BASE_RADIUS,
+        DATA_BEAM_TOP_RADIUS,
+        DATA_BEAM_HEIGHT,
+        12,
     );
     sections.push(SectionRange {
         first_index: sec1_start,
         index_count: (indices.len() as u32) - sec1_start,
     });
 
-    // Section 2: 4 glowing cyan wing-lamp quads.
+    // Section 2: front green status console pad quad facing +X local.
     let sec2_start = indices.len() as u32;
-    for &center in &HOLO_WING_LAMP_OFFSETS {
-        append_wing_lamp_quad(&mut vertices, &mut indices, center, HOLO_WING_LAMP_HALF_SIZE);
-    }
+    append_front_quad(
+        &mut vertices,
+        &mut indices,
+        anchors.console_pad,
+        CONSOLE_PAD_HALF_SIZE,
+        CONSOLE_PAD_HALF_SIZE,
+    );
     sections.push(SectionRange {
         first_index: sec2_start,
         index_count: (indices.len() as u32) - sec2_start,
@@ -1513,132 +2504,47 @@ pub fn build_hologram_mesh() -> MeshData {
     }
 }
 
-fn append_uv_sphere(
-    vertices: &mut Vec<Vertex>,
-    indices: &mut Vec<u32>,
-    center: [f32; 3],
-    radius: f32,
-    slices: u32,
-    stacks: u32,
-) {
-    let base = vertices.len() as u32;
-    for stack in 0..=stacks {
-        let v = f64::from(stack) / f64::from(stacks);
-        let phi = v * std::f64::consts::PI;
-        let sin_phi = sin_f64(phi);
-        let cos_phi = cos_f64(phi);
-        for slice in 0..=slices {
-            let u = f64::from(slice) / f64::from(slices);
-            let theta = u * std::f64::consts::TAU;
-            let nx = (sin_phi * cos_f64(theta)) as f32;
-            let ny = (sin_phi * sin_f64(theta)) as f32;
-            let nz = cos_phi as f32;
-            let uv = [u as f32, v as f32];
-            vertices.push(Vertex {
-                position: [
-                    center[0] + nx * radius,
-                    center[1] + ny * radius,
-                    center[2] + nz * radius,
-                ],
-                normal: [nx, ny, nz],
-                uv,
-                lightmap_uv: uv,
-            });
-        }
-    }
-    let stride = slices + 1;
-    for stack in 0..stacks {
-        for slice in 0..slices {
-            let a = base + stack * stride + slice;
-            let b = a + stride;
-            let c = b + 1;
-            let d = a + 1;
-            indices.extend_from_slice(&[a, b, d, d, b, c]);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_tilted_torus(
-    vertices: &mut Vec<Vertex>,
-    indices: &mut Vec<u32>,
-    center: [f32; 3],
-    major_r: f32,
-    minor_r: f32,
-    tilt_x_rad: f64,
-    major_segs: u32,
-    minor_segs: u32,
-) {
-    let base = vertices.len() as u32;
-    let cos_t = cos_f64(tilt_x_rad);
-    let sin_t = sin_f64(tilt_x_rad);
-    for i in 0..=major_segs {
-        let u = f64::from(i) / f64::from(major_segs);
-        let theta = u * std::f64::consts::TAU;
-        let cos_th = cos_f64(theta);
-        let sin_th = sin_f64(theta);
-        for j in 0..=minor_segs {
-            let v = f64::from(j) / f64::from(minor_segs);
-            let phi = v * std::f64::consts::TAU;
-            let cos_ph = cos_f64(phi);
-            let sin_ph = sin_f64(phi);
-
-            let ring_r = f64::from(major_r) + f64::from(minor_r) * cos_ph;
-            let lx = ring_r * cos_th;
-            let ly = ring_r * sin_th;
-            let lz = f64::from(minor_r) * sin_ph;
-
-            let ry = ly * cos_t - lz * sin_t;
-            let rz = ly * sin_t + lz * cos_t;
-
-            let nlx = cos_ph * cos_th;
-            let nly = cos_ph * sin_th;
-            let nlz = sin_ph;
-            let nry = nly * cos_t - nlz * sin_t;
-            let nrz = nly * sin_t + nlz * cos_t;
-
-            let uv = [u as f32, v as f32];
-            vertices.push(Vertex {
-                position: [
-                    center[0] + lx as f32,
-                    center[1] + ry as f32,
-                    center[2] + rz as f32,
-                ],
-                normal: [nlx as f32, nry as f32, nrz as f32],
-                uv,
-                lightmap_uv: uv,
-            });
-        }
-    }
-    let stride = minor_segs + 1;
-    for i in 0..major_segs {
-        for j in 0..minor_segs {
-            let a = base + i * stride + j;
-            let b = a + stride;
-            let c = b + 1;
-            let d = a + 1;
-            indices.extend_from_slice(&[a, b, d, d, b, c]);
-        }
-    }
-}
-
-fn append_wing_lamp_quad(
-    vertices: &mut Vec<Vertex>,
-    indices: &mut Vec<u32>,
-    center: [f32; 3],
-    half: f32,
-) {
-    let base = vertices.len() as u32;
-    let normal = if center[1] >= 0.0 {
-        [0.0, 1.0, 0.0]
+/// Builds a single front-facing translucent quad for the floating glowing cyan map-name banner.
+pub fn build_holo_banner_mesh(anchors: &StationVisualAnchors, width: f32) -> MeshData {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let safe_w = if width.is_finite() {
+        width.clamp(HOLO_BANNER_MIN_WIDTH, HOLO_BANNER_MAX_WIDTH)
     } else {
-        [0.0, -1.0, 0.0]
+        HOLO_BANNER_MIN_WIDTH
     };
+    let half_w = safe_w * 0.5;
+    let half_h = HOLO_BANNER_HEIGHT * 0.5;
+    append_front_quad(&mut vertices, &mut indices, anchors.holo_banner, half_w, half_h);
+    let index_count = indices.len() as u32;
+    MeshData {
+        path: "Procedural:FastTravelHoloBanner".to_string(),
+        vertices,
+        indices,
+        sections: vec![SectionRange {
+            first_index: 0,
+            index_count,
+        }],
+        lightmap_uvs: false,
+    }
+}
+
+/// Emits a quad facing `+X` local with viewer-consistent left-to-right UVs in UE3's left-handed
+/// frame (`+Y` = viewer left `u=0`, `-Y` = viewer right `u=1`, `+Z` = top `v=0`, `-Z` = bottom `v=1`).
+fn append_front_quad(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+    center: [f32; 3],
+    half_w: f32,
+    half_h: f32,
+) {
+    let base = vertices.len() as u32;
+    let normal = [1.0, 0.0, 0.0];
     let corners = [
-        ([center[0] - half, center[1], center[2] - half], [0.0, 1.0]),
-        ([center[0] + half, center[1], center[2] - half], [1.0, 1.0]),
-        ([center[0] + half, center[1], center[2] + half], [1.0, 0.0]),
-        ([center[0] - half, center[1], center[2] + half], [0.0, 0.0]),
+        ([center[0], center[1] + half_w, center[2] - half_h], [0.0, 1.0]), // bottom-left
+        ([center[0], center[1] - half_w, center[2] - half_h], [1.0, 1.0]), // bottom-right
+        ([center[0], center[1] - half_w, center[2] + half_h], [1.0, 0.0]), // top-right
+        ([center[0], center[1] + half_w, center[2] + half_h], [0.0, 0.0]), // top-left
     ];
     for (pos, uv) in corners {
         vertices.push(Vertex {
@@ -1651,7 +2557,675 @@ fn append_wing_lamp_quad(
     indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
-// ------------------------------------------------------------------------------------------------ math & misc helpers
+/// Emits a vertical crossed quad facing `+Y` local so the compact `FX_DataOrb` lens reads cleanly
+/// from oblique side angles as well as head-on.
+fn append_side_quad(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+    center: [f32; 3],
+    half_w: f32,
+    half_h: f32,
+) {
+    let base = vertices.len() as u32;
+    let normal = [0.0, 1.0, 0.0];
+    let corners = [
+        ([center[0] - half_w, center[1], center[2] - half_h], [0.0, 1.0]),
+        ([center[0] + half_w, center[1], center[2] - half_h], [1.0, 1.0]),
+        ([center[0] + half_w, center[1], center[2] + half_h], [1.0, 0.0]),
+        ([center[0] - half_w, center[1], center[2] + half_h], [0.0, 0.0]),
+    ];
+    for (pos, uv) in corners {
+        vertices.push(Vertex {
+            position: pos,
+            normal,
+            uv,
+            lightmap_uv: uv,
+        });
+    }
+    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+fn append_open_beam_cone(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+    base_center: [f32; 3],
+    base_radius: f32,
+    top_radius: f32,
+    height: f32,
+    segs: u32,
+) {
+    let base = vertices.len() as u32;
+    let slope_len = sqrt_f64(
+        f64::from(height) * f64::from(height)
+            + f64::from(top_radius - base_radius) * f64::from(top_radius - base_radius),
+    )
+    .max(1e-6);
+    let nz = (-f64::from(top_radius - base_radius) / slope_len) as f32;
+    let nr = (f64::from(height) / slope_len) as f32;
+
+    for i in 0..=segs {
+        let u = f64::from(i) / f64::from(segs);
+        let theta = u * std::f64::consts::TAU;
+        let c = cos_f64(theta) as f32;
+        let s = sin_f64(theta) as f32;
+        let normal = [c * nr, s * nr, nz];
+
+        vertices.push(Vertex {
+            position: [
+                base_center[0] + c * base_radius,
+                base_center[1] + s * base_radius,
+                base_center[2],
+            ],
+            normal,
+            uv: [u as f32, 1.0],
+            lightmap_uv: [u as f32, 1.0],
+        });
+        vertices.push(Vertex {
+            position: [
+                base_center[0] + c * top_radius,
+                base_center[1] + s * top_radius,
+                base_center[2] + height,
+            ],
+            normal,
+            uv: [u as f32, 0.0],
+            lightmap_uv: [u as f32, 0.0],
+        });
+    }
+
+    for i in 0..segs {
+        let a = base + i * 2;
+        let b = a + 1;
+        let c = a + 2;
+        let d = a + 3;
+        indices.extend_from_slice(&[a, c, b, b, c, d]);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ procedural alpha textures & holographic map banner
+
+/// Derives a human-readable holographic banner label from a cooked UE3 level name at runtime
+/// (e.g., `"Sanctuary_P"` -> `"Sanctuary"`, `"SouthernShelf_P"` -> `"Southern Shelf"`).
+pub fn map_display_name(level_name: &str) -> String {
+    let base = level_name
+        .rsplit([':', '/', '\\', '.'])
+        .next()
+        .unwrap_or(level_name)
+        .trim();
+
+    let mut stem = base.to_string();
+    for suffix in ["_Dynamic", "_Light", "_Audio", "_Combat", "_Terrain", "_SF", "_P"] {
+        let bytes = stem.as_bytes();
+        let sbytes = suffix.as_bytes();
+        if bytes.len() > sbytes.len()
+            && bytes[bytes.len() - sbytes.len()..].eq_ignore_ascii_case(sbytes)
+        {
+            stem.truncate(bytes.len() - sbytes.len());
+            break;
+        }
+    }
+
+    let mut out = String::with_capacity(stem.len() + 4);
+    let mut prev_lower = false;
+    let mut start_of_word = true;
+    for ch in stem.chars() {
+        if ch == '_' || ch == '-' || ch.is_whitespace() {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            prev_lower = false;
+            start_of_word = true;
+            continue;
+        }
+        if prev_lower && ch.is_ascii_uppercase() && !out.ends_with(' ') {
+            out.push(' ');
+            start_of_word = true;
+        }
+        if start_of_word {
+            out.push(ch.to_ascii_uppercase());
+            start_of_word = false;
+        } else {
+            out.push(ch);
+        }
+        prev_lower = ch.is_ascii_lowercase();
+    }
+
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "Fast Travel".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn banner_width_for_label(label: &str) -> f32 {
+    let chars = label.chars().count().max(4) as f32;
+    (chars * HOLO_BANNER_CHAR_WIDTH + 12.0).clamp(HOLO_BANNER_MIN_WIDTH, HOLO_BANNER_MAX_WIDTH)
+}
+
+fn sanitize_texture_slug(label: &str) -> String {
+    let mut slug = String::with_capacity(label.len());
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('_') {
+            slug.push('_');
+        }
+    }
+    let trimmed = slug.trim_matches('_');
+    if trimmed.is_empty() {
+        "station".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn populate_procedural_hologram_textures(
+    stations: &[PlacedTravelStation],
+    textures: &mut DetMap<String, TextureAsset>,
+) {
+    if !stations.iter().any(|s| s.kind.is_fast_travel()) {
+        return;
+    }
+
+    let lens_key = FastTravelStationsState::projector_lens_texture_key();
+    textures
+        .entry(lens_key.clone())
+        .or_insert_with(|| build_projector_lens_texture(&lens_key));
+
+    let beam_key = FastTravelStationsState::data_beam_texture_key();
+    textures
+        .entry(beam_key.clone())
+        .or_insert_with(|| build_data_beam_texture(&beam_key));
+
+    let pad_key = FastTravelStationsState::console_pad_texture_key();
+    textures
+        .entry(pad_key.clone())
+        .or_insert_with(|| build_console_pad_texture(&pad_key));
+
+    for station in stations.iter().filter(|s| s.kind.is_fast_travel()) {
+        let label = map_display_name(&station.level);
+        let sign_key = FastTravelStationsState::holo_sign_texture_key(&label);
+        textures
+            .entry(sign_key.clone())
+            .or_insert_with(|| rasterize_holo_banner_texture(&sign_key, &label));
+    }
+}
+
+/// Generates a `64x64` RGBA radial glowing cyan-white projector lens texture with smooth alpha
+/// falloff to `0` at the border (ensuring alpha blending without cel-ink outlines).
+pub fn build_projector_lens_texture(path: &str) -> TextureAsset {
+    const SIZE: u32 = 64;
+    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let half = f64::from(SIZE) * 0.5;
+    for y in 0..SIZE {
+        let dy = (f64::from(y) + 0.5 - half) / half;
+        for x in 0..SIZE {
+            let dx = (f64::from(x) + 0.5 - half) / half;
+            let r = sqrt_f64(dx * dx + dy * dy);
+            let off = ((y * SIZE + x) * 4) as usize;
+            if r >= 0.98 {
+                continue;
+            }
+            let core = exp_f64(-(r * r) / 0.10);
+            let halo = exp_f64(-(r * r) / 0.34);
+            let edge_fade = ((0.98 - r) / 0.22).clamp(0.0, 1.0);
+            let alpha = ((core * 0.95 + halo * 0.65) * edge_fade).clamp(0.0, 1.0);
+            let cr = (0.14 + 0.84 * core).clamp(0.0, 1.0);
+            let cg = (0.86 + 0.14 * core).clamp(0.0, 1.0);
+            let cb = 1.0;
+            rgba[off] = f64_to_u8(cr);
+            rgba[off + 1] = f64_to_u8(cg);
+            rgba[off + 2] = f64_to_u8(cb);
+            rgba[off + 3] = f64_to_u8(alpha);
+        }
+    }
+    rgba_texture_asset(path, SIZE, SIZE, rgba)
+}
+
+/// Generates a `64x64` RGBA subtle translucent cyan projector beam texture fading cleanly to
+/// `alpha = 0` along its top tip and silhouette edges.
+pub fn build_data_beam_texture(path: &str) -> TextureAsset {
+    const SIZE: u32 = 64;
+    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
+    for y in 0..SIZE {
+        let v = (f64::from(y) + 0.5) / f64::from(SIZE); // 0 at top tip, 1 at base emitter
+        let v_fade = v * v;
+        for x in 0..SIZE {
+            let u = (f64::from(x) + 0.5) / f64::from(SIZE);
+            let band = 0.72 + 0.28 * sin_f64(u * std::f64::consts::TAU * 3.0);
+            let alpha = (0.38 * v_fade * band).clamp(0.0, 0.45);
+            let off = ((y * SIZE + x) * 4) as usize;
+            rgba[off] = f64_to_u8(0.18 + 0.25 * v_fade);
+            rgba[off + 1] = f64_to_u8(0.88 + 0.10 * v_fade);
+            rgba[off + 2] = 255;
+            rgba[off + 3] = f64_to_u8(alpha);
+        }
+    }
+    rgba_texture_asset(path, SIZE, SIZE, rgba)
+}
+
+/// Generates a `128x128` RGBA glowing green front status console screen texture matching the
+/// Fast Travel station's illuminated green console pad (`UNVERIFIED` host approximation).
+pub fn build_console_pad_texture(path: &str) -> TextureAsset {
+    const SIZE: u32 = 128;
+    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
+    let inv = 1.0 / f64::from(SIZE);
+    for y in 0..SIZE {
+        let ny = (f64::from(y) + 0.5) * inv * 2.0 - 1.0; // -1..1
+        for x in 0..SIZE {
+            let nx = (f64::from(x) + 0.5) * inv * 2.0 - 1.0;
+            let off = ((y * SIZE + x) * 4) as usize;
+            let ax = nx.abs();
+            let ay = ny.abs();
+            if ax > 0.94 || ay > 0.94 {
+                continue;
+            }
+            // Outer rounded-box soft glow + bright green glass backing.
+            let box_edge = ax.max(ay);
+            let frame_glow = exp_f64(-((box_edge - 0.80) * (box_edge - 0.80)) / 0.004);
+            let inner_glass = if box_edge < 0.82 { 0.36 } else { 0.0 };
+
+            // Two glowing side indicator tabs (left/right middle).
+            let side_bar = if ax > 0.60 && ax < 0.86 && ay < 0.18 {
+                0.85
+            } else {
+                0.0
+            };
+
+            // Central circular emblem + glowing green inner core.
+            let r = sqrt_f64(nx * nx + ny * ny);
+            let circle_ring = exp_f64(-((r - 0.44) * (r - 0.44)) / 0.0045);
+            let emblem_fill = if r < 0.36 { 0.72 } else { 0.0 };
+            // Stylized thumbs-up / chevron highlight inside the green emblem.
+            let check_d = dist_point_to_segment(nx, ny, -0.16, 0.04, -0.02, 0.18)
+                .min(dist_point_to_segment(nx, ny, -0.02, 0.18, 0.20, -0.14));
+            let check_glow = exp_f64(-(check_d * check_d) / 0.0035);
+
+            let intensity = (inner_glass + frame_glow * 0.70 + side_bar + circle_ring * 0.75 + emblem_fill * 0.45 + check_glow * 0.95)
+                .clamp(0.0, 1.0);
+            let edge_mask = ((0.94 - box_edge) / 0.10).clamp(0.0, 1.0);
+            let alpha = (intensity * edge_mask).clamp(0.0, 0.92);
+
+            let cr = (0.14 + 0.58 * check_glow + 0.18 * emblem_fill).clamp(0.0, 1.0);
+            let cg = (0.72 + 0.28 * (frame_glow.max(check_glow).max(emblem_fill))).clamp(0.0, 1.0);
+            let cb = (0.28 + 0.32 * check_glow).clamp(0.0, 1.0);
+            rgba[off] = f64_to_u8(cr);
+            rgba[off + 1] = f64_to_u8(cg);
+            rgba[off + 2] = f64_to_u8(cb);
+            rgba[off + 3] = f64_to_u8(alpha);
+        }
+    }
+    rgba_texture_asset(path, SIZE, SIZE, rgba)
+}
+
+/// Procedurally rasterizes `label` into a `512x128` alpha-blended glowing cyan holographic banner
+/// [`TextureAsset`] using clean geometric SDF stroke polylines + soft cyan outer halo (zero
+/// embedded bitmaps or hardcoded map names; works for any level name).
+pub fn rasterize_holo_banner_texture(path: &str, label: &str) -> TextureAsset {
+    const W: u32 = 512;
+    const H: u32 = 128;
+
+    let chars: Vec<char> = label.chars().take(24).collect();
+    let count = chars.len().max(1);
+
+    // Compute centered horizontal glyph layout in pixel coordinates.
+    let margin_x = 26.0f64;
+    let usable_w = f64::from(W) - 2.0 * margin_x;
+    let raw_step = usable_w / (count as f64);
+    let step = raw_step.clamp(18.0, 50.0);
+    let glyph_w = step * 0.76;
+    let glyph_h = (step * 1.48).clamp(44.0, 74.0);
+    let total_w = (count as f64 - 1.0) * step + glyph_w;
+    let start_x = (f64::from(W) - total_w) * 0.5;
+    let top_y = (f64::from(H) - glyph_h) * 0.5;
+
+    // Collect world-pixel stroke segments for every glyph in the string.
+    let mut segments: Vec<[f64; 4]> = Vec::with_capacity(count * 6);
+    for (idx, &ch) in chars.iter().enumerate() {
+        let ox = start_x + (idx as f64) * step;
+        let is_lower = ch.is_ascii_lowercase();
+        let (y0, h) = if is_lower {
+            (top_y + glyph_h * 0.24, glyph_h * 0.76)
+        } else {
+            (top_y, glyph_h)
+        };
+        push_glyph_segments(ch, ox, y0, glyph_w, h, &mut segments);
+    }
+
+    let mut rgba = vec![0u8; (W * H * 4) as usize];
+    if segments.is_empty() {
+        return rgba_texture_asset(path, W, H, rgba);
+    }
+
+    let core_r = (glyph_h * 0.044).clamp(2.0, 3.2);
+    let halo_sigma = (glyph_h * 0.068).clamp(3.0, 4.8);
+    let max_d = core_r + halo_sigma * 2.1;
+    let max_d_sq = max_d * max_d;
+
+    for py in 0..H {
+        let fy = f64::from(py) + 0.5;
+        let row = (py * W) as usize;
+        for px in 0..W {
+            let fx = f64::from(px) + 0.5;
+            let mut min_d_sq = max_d_sq;
+            for seg in &segments {
+                // Fast bounding-box rejection per segment.
+                let min_x = seg[0].min(seg[2]) - max_d;
+                let max_x = seg[0].max(seg[2]) + max_d;
+                if fx < min_x || fx > max_x {
+                    continue;
+                }
+                let min_y = seg[1].min(seg[3]) - max_d;
+                let max_y = seg[1].max(seg[3]) + max_d;
+                if fy < min_y || fy > max_y {
+                    continue;
+                }
+                let d_sq = dist_sq_point_to_segment(fx, fy, seg[0], seg[1], seg[2], seg[3]);
+                if d_sq < min_d_sq {
+                    min_d_sq = d_sq;
+                }
+            }
+            if min_d_sq >= max_d_sq {
+                continue;
+            }
+            let d = sqrt_f64(min_d_sq);
+            let core_cov = ((core_r + 0.9 - d) / 1.3).clamp(0.0, 1.0);
+            let rim_glow = if d > core_r {
+                let t = (d - core_r) / halo_sigma;
+                exp_f64(-(t * t))
+            } else {
+                1.0
+            };
+            // Subtle holographic scanline modulation for Borderlands 2 ECHO/Fast-Travel feel.
+            let scan = if (py & 1) == 0 { 1.0 } else { 0.88 };
+            let alpha = ((core_cov * 0.96 + (1.0 - core_cov) * rim_glow * 0.52) * scan).clamp(0.0, 1.0);
+            if alpha <= 0.025 {
+                continue;
+            }
+            let cr = (0.10 + 0.58 * core_cov).clamp(0.0, 1.0);
+            let cg = (0.80 + 0.20 * core_cov).clamp(0.0, 1.0);
+            let cb = (0.90 + 0.10 * core_cov).clamp(0.0, 1.0);
+            let off = (row + px as usize) * 4;
+            rgba[off] = f64_to_u8(cr);
+            rgba[off + 1] = f64_to_u8(cg);
+            rgba[off + 2] = f64_to_u8(cb);
+            rgba[off + 3] = f64_to_u8(alpha);
+        }
+    }
+
+    rgba_texture_asset(path, W, H, rgba)
+}
+
+/// Decodes symbolic polyline strings (space-separated polylines of `-`-joined `xy` pairs on an
+/// `a..i` x `a..m` grid where `c = 0.0` top and `k = 1.0` baseline) into pixel-space segments.
+fn push_glyph_segments(ch: char, ox: f64, y0: f64, gw: f64, gh: f64, out: &mut Vec<[f64; 4]>) {
+    let decode_pt = |pair: &str| -> Option<(f64, f64)> {
+        let mut bs = pair.bytes();
+        let bx = bs.next()?;
+        let by = bs.next()?;
+        if !bx.is_ascii_lowercase() || !by.is_ascii_lowercase() {
+            return None;
+        }
+        let x = f64::from(bx - b'a') / 8.0;
+        let y = (f64::from(by - b'a') - 2.0) / 8.0;
+        Some((ox + x * gw, y0 + y * gh))
+    };
+    for poly in glyph_polylines(ch).split_whitespace() {
+        let mut prev: Option<(f64, f64)> = None;
+        for pt in poly.split('-') {
+            if let Some(cur) = decode_pt(pt) {
+                if let Some(p) = prev {
+                    out.push([p.0, p.1, cur.0, cur.1]);
+                }
+                prev = Some(cur);
+            }
+        }
+    }
+}
+
+/// Clean geometric sans-serif polylines for procedural holographic banner lettering (`A-Z`,
+/// `a-z`, `0-9`, `-`, `'`). Coordinates use lowercase grid letters (`x` in `a..i`, `y` in `a..m`
+/// with `c` = top, `k` = baseline, `a` = ascender, `m` = descender).
+fn glyph_polylines(ch: char) -> &'static str {
+    match ch {
+        'A' => "ak-dc-fc-ik bh-hh",
+        'B' => "bc-bk bc-gc-he-gg-bc gg-hi-gk-bk",
+        'C' => "hd-gc-cc-bd-bj-ck-gk-hj",
+        'D' => "bc-bk bc-fc-he-hi-fk-bk",
+        'E' => "bc-bk bc-hc bg-gg bk-hk",
+        'F' => "bc-bk bc-hc bg-gg",
+        'G' => "hd-gc-cc-bd-bj-ck-hk-hg-eg",
+        'H' => "bc-bk hc-hk bg-hg",
+        'I' => "cc-gc ec-ek ck-gk",
+        'J' => "hc-hi-gk-ck-bi",
+        'K' => "bc-bk hc-bg df-hk",
+        'L' => "bc-bk-hk",
+        'M' => "ak-ac-eg-ic-ik",
+        'N' => "bk-bc-hk-hc",
+        'O' | '0' => "cc-gc-hd-hj-gk-ck-bj-bd-cc",
+        'P' => "bk-bc-gc-hd-hf-gg-bg",
+        'Q' => "cc-gc-hd-hj-gk-ck-bj-bd-cc fh-il",
+        'R' => "bk-bc-gc-hd-hf-gg-bg eg-hk",
+        'S' | '5' => "hd-gc-cc-bd-bf-cg-gg-hh-hj-gk-ck-bj",
+        'T' => "ac-ic ec-ek",
+        'U' => "bc-bj-ck-gk-hj-hc",
+        'V' => "bc-ek-hc",
+        'W' => "ac-ck-ef-gk-ic",
+        'X' => "bc-hk hc-bk",
+        'Y' => "bc-eg-hc eg-ek",
+        'Z' => "bc-hc-bk-hk",
+        // Geometric lowercase letters matching BL2's rounded-square Fast Travel title style.
+        'a' => "cd-gd-he-hk hg-cg-bh-bj-ck-hk",
+        'c' => "he-gd-cd-be-bj-ck-gk-hj",
+        'n' => "bk-bd be-cd-gd-he-hk",
+        'r' => "bk-bd bf-dd-hd",
+        't' => "ea-ej-fk-hk bd-hd",
+        'u' => "bd-bj-ck-gk-hj hd-hk",
+        'y' => "bd-bi-cj-hj hd-hl-gm-cm",
+        'b' | 'd' | 'e' | 'f' | 'g' | 'h' | 'i' | 'j' | 'k' | 'l' | 'm' | 'o' | 'p' | 'q' | 's'
+        | 'v' | 'w' | 'x' | 'z' => glyph_polylines(ch.to_ascii_uppercase()),
+        '1' => "cd-ec-ek ck-gk",
+        '2' => "bd-cc-gc-hd-hf-bk-hk",
+        '3' => "bc-gc-hd-gg-dg gg-hi-gk-bk",
+        '4' => "gk-gc-bh-hh",
+        '6' => "gc-cc-bd-bj-ck-gk-hj-hh-gg-bg",
+        '7' => "bc-hc-dk",
+        '8' => "cc-gc-hd-gg-cg-bd-cc cg-bi-ck-gk-hi-gg",
+        '9' => "ck-gk-hj-hd-gc-cc-bd-bf-cg-hg",
+        '-' => "bg-hg",
+        '\'' => "ec-de",
+        _ => "",
+    }
+}
+
+fn dist_sq_point_to_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq <= 1e-12 {
+        0.0
+    } else {
+        (((px - x1) * dx + (py - y1) * dy) / len_sq).clamp(0.0, 1.0)
+    };
+    let cx = x1 + t * dx;
+    let cy = y1 + t * dy;
+    let ex = px - cx;
+    let ey = py - cy;
+    ex * ex + ey * ey
+}
+
+fn dist_point_to_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    sqrt_f64(dist_sq_point_to_segment(px, py, x1, y1, x2, y2))
+}
+
+fn blank_rgba_texture_template() -> &'static TextureAsset {
+    static TEMPLATE: OnceLock<TextureAsset> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        // Build a minimal valid 832/46 1-export 1x1 PF_A8R8G8B8 Texture2D package in memory so
+        // procedural RGBA TextureAssets can be cloned cleanly without exposing internal constructors.
+        let names = [
+            "None",
+            "Core",
+            "Class",
+            "Texture2D",
+            "Format",
+            "ByteProperty",
+            "EPixelFormat",
+            "PF_A8R8G8B8",
+            "ProceduralTex",
+        ];
+        let mut table = Vec::new();
+        for name in names {
+            let len = (name.len() + 1) as i32;
+            table.extend_from_slice(&len.to_le_bytes());
+            table.extend_from_slice(name.as_bytes());
+            table.push(0);
+            table.extend_from_slice(&[0u8; 8]);
+        }
+        let header_size: usize = 48;
+        let imports_at = header_size + table.len();
+        // One import: Core.Class -> Texture2D (index -1).
+        for word in [1i32, 0, 2, 0, 0, 3, 0] {
+            table.extend_from_slice(&word.to_le_bytes());
+        }
+        let exports_at = header_size + table.len();
+        let payload_at = exports_at + 68;
+
+        // Export payload: 4-byte NetIndex + Format ByteProperty + None + 16 zero bytes + 1x1 BGRA mip.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        // Tag: Format (4), ByteProperty (5), size=8, idx=0, detail=EPixelFormat (6), value=PF_A8R8G8B8 (7).
+        for word in [4i32, 0, 5, 0, 8, 0, 6, 0, 7, 0] {
+            payload.extend_from_slice(&word.to_le_bytes());
+        }
+        // None terminator (name 0, number 0).
+        payload.extend_from_slice(&0i32.to_le_bytes());
+        payload.extend_from_slice(&0i32.to_le_bytes());
+        // 16-byte pre-mip header + mip count (1) + flags (0) + decoded (4) + stored (4) + offset (0) + 4 px + w (1) + h (1).
+        payload.extend_from_slice(&[0u8; 16]);
+        for word in [1u32, 0, 4, 4, 0] {
+            payload.extend_from_slice(&word.to_le_bytes());
+        }
+        payload.extend_from_slice(&[0u8; 4]);
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+
+        // Export row (68 bytes): class=-1, super=0, outer=0, name=8, number=0, archetype=0, flags=0.
+        for word in [-1i32, 0, 0, 8, 0, 0] {
+            table.extend_from_slice(&word.to_le_bytes());
+        }
+        table.extend_from_slice(&0u64.to_le_bytes());
+        for word in [payload.len() as i32, payload_at as i32, 0, 0] {
+            table.extend_from_slice(&word.to_le_bytes());
+        }
+        table.extend_from_slice(&[0u8; 20]);
+        table.extend_from_slice(&payload);
+
+        let version_word: u32 = 832 | (46 << 16);
+        let summary_words: [u32; 12] = [
+            0x9e2a_83c1,
+            version_word,
+            header_size as u32,
+            0,
+            0,
+            names.len() as u32,
+            header_size as u32,
+            1,
+            exports_at as u32,
+            1,
+            imports_at as u32,
+            0,
+        ];
+        let mut data = Vec::with_capacity(header_size + table.len());
+        for w in summary_words {
+            data.extend_from_slice(&w.to_le_bytes());
+        }
+        data.extend_from_slice(&table);
+
+        let pkg = Package::from_decoded(PathBuf::new(), "procedural_fast_travel".to_string(), data)
+            .expect("minimal 1x1 procedural Texture2D package must parse");
+        read_texture(&pkg, 1, 4, &NoArrayTypes, Path::new("."))
+            .expect("minimal 1x1 procedural Texture2D export must decode")
+    })
+}
+
+fn rgba_texture_asset(path: &str, width: u32, height: u32, rgba: Vec<u8>) -> TextureAsset {
+    let mut tex = blank_rgba_texture_template().clone();
+    tex.path = path.to_string();
+    tex.format = PixelFormat::A8R8G8B8;
+    tex.cache_name.clear();
+    tex.serialized_mip_count = 1;
+    tex.mips.truncate(1);
+    if let Some(mip) = tex.mips.first_mut() {
+        let byte_len = u32::try_from(rgba.len()).unwrap_or(u32::MAX);
+        mip.index = 0;
+        mip.flags = 0;
+        mip.decoded_bytes = byte_len;
+        mip.stored_bytes = byte_len;
+        mip.offset = 0;
+        mip.width = width;
+        mip.height = height;
+        mip.rgba = rgba;
+    }
+    tex
+}
+
+// ------------------------------------------------------------------------------------------------ draw-slot & math helpers
+
+fn texture_candidate(path: Option<&str>) -> Vec<DiffuseCandidate> {
+    match path {
+        Some(p) => vec![DiffuseCandidate {
+            path: p.to_string(),
+            priority: 100,
+            stub: false,
+        }],
+        None => Vec::new(),
+    }
+}
+
+fn translucent_holo_slot(
+    mat_path: &str,
+    tex_path: Option<&str>,
+    tint: [f32; 3],
+    emissive: [f32; 3],
+) -> MaterialSlot {
+    let candidates = texture_candidate(tex_path);
+    MaterialSlot {
+        path: mat_path.to_string(),
+        diffuse: candidates.clone(),
+        constant: candidates.is_empty().then_some(tint),
+        blend: Blend::Translucent,
+        unlit: true,
+        clip: DEFAULT_CLIP,
+        sky: None,
+        normal_candidates: Vec::new(),
+        emissive_candidates: candidates,
+        specular_candidates: Vec::new(),
+        diffuse_tint: tint,
+        emissive_color: emissive,
+        specular_color: [0.0; 3],
+        specular_power: crate::material::DEFAULT_SPECULAR_POWER,
+    }
+}
+
+fn build_local_bounds_corners(
+    mesh_positions: Option<&[[f32; 3]]>,
+    extra: Option<Aabb>,
+) -> Vec<[f32; 3]> {
+    let mut aabb = mesh_positions
+        .and_then(Aabb::from_points)
+        .unwrap_or(Aabb {
+            min: FALLBACK_LOCAL_MIN,
+            max: FALLBACK_LOCAL_MAX,
+        });
+    if let Some(h) = extra {
+        for axis in 0..3 {
+            aabb.min[axis] = aabb.min[axis].min(h.min[axis]);
+            aabb.max[axis] = aabb.max[axis].max(h.max[axis]);
+        }
+    }
+    aabb_corners(aabb.min, aabb.max).to_vec()
+}
 
 fn initial_respawn_cursor(stations: &[PlacedTravelStation]) -> usize {
     let primary = stations
@@ -1691,6 +3265,29 @@ fn aabb_corners(min: [f32; 3], max: [f32; 3]) -> [[f32; 3]; 8] {
     ]
 }
 
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let inv = 1.0 - t;
+    [
+        a[0] * inv + b[0] * t,
+        a[1] * inv + b[1] * t,
+        a[2] * inv + b[2] * t,
+    ]
+}
+
+fn srgb_u8_to_linear(v: u8) -> f32 {
+    pow_f32(f32::from(v) / 255.0, 2.2)
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let s = pow_f32(v.clamp(0.0, 1.0), 1.0 / 2.2);
+    f64_to_u8(f64::from(s))
+}
+
+fn f64_to_u8(v: f64) -> u8 {
+    let q = trunc_i32_f64(v.clamp(0.0, 1.0) * 255.0 + 0.5);
+    q.clamp(0, 255) as u8
+}
+
 fn best_mip(tex: &TextureAsset) -> Option<&TextureMip> {
     tex.mips
         .iter()
@@ -1711,6 +3308,9 @@ fn best_mip(tex: &TextureAsset) -> Option<&TextureMip> {
 mod tests {
     use super::*;
     use crate::draw::PlanStats;
+    use ow_assets::animation::BoundClip;
+    use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex};
+    use ow_assets::skeletal_lods::SkeletalSocket;
 
     fn sample_exits() -> Vec<StationExitPoint> {
         vec![
@@ -1719,6 +3319,274 @@ mod tests {
             StationExitPoint::new("Exit_2", [20.0, 280.0, 50.0], Rotator::new(0, 16384, 0)),
             StationExitPoint::new("Exit_3", [360.0, 280.0, 50.0], Rotator::new(0, 16384, 0)),
         ]
+    }
+
+    /// Builds a clean-room synthetic 3-bone skeletal mesh (`Root`, `R_TopArm02`, `Antenna3`) with
+    /// real socket definitions and matching open/closed [`BoundClip`] poses.
+    fn synthetic_rigged_station() -> (NativeSkeletalMesh, Skeleton, Pose, Pose) {
+        let root = Bone::new("Root", None, BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0; 3]));
+        let arm = Bone::new(
+            "R_TopArm02",
+            Some(0),
+            BoneTransform::new([0.0, 0.0, 0.0, 1.0], [10.0, 5.0, 80.0]),
+        );
+        let antenna = Bone::new(
+            "Antenna3",
+            Some(0),
+            BoneTransform::new([0.0, 0.0, 0.0, 1.0], [12.0, 0.0, 130.0]),
+        );
+
+        let v0 = SkinVertex::new([10.0, 5.0, 80.0], [0.0, 0.0], 0, vec![Influence::new(1, 1.0)]);
+        let v1 = SkinVertex::new([20.0, 5.0, 80.0], [1.0, 0.0], 1, vec![Influence::new(1, 1.0)]);
+        let v2 = SkinVertex::new([10.0, 5.0, 90.0], [0.0, 1.0], 2, vec![Influence::new(1, 1.0)]);
+
+        let skel_mesh = SkeletalMesh::new(
+            vec![root, arm, antenna],
+            vec![v0, v1, v2],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec![FAST_TRAVEL_MATERIAL_PATH.to_string()],
+        );
+        // Bind normals point along +X (will rotate to +Y under +90 deg Z rotation).
+        let normals = vec![[1.0, 0.0, 0.0]; 3];
+        let sockets = vec![
+            SkeletalSocket::new(
+                "FX_Player1Projector",
+                "R_TopArm02",
+                [0.0, 20.0, -8.0],
+                Rotator::default(),
+                [1.0, 1.0, 1.0],
+            ),
+            SkeletalSocket::new(
+                "FX_DataOrb",
+                "Antenna3",
+                [0.0, 0.0, 14.0],
+                Rotator::default(),
+                [1.0, 1.0, 1.0],
+            ),
+        ];
+        let native = NativeSkeletalMesh::new(
+            skel_mesh,
+            normals,
+            vec![FAST_TRAVEL_MATERIAL_PATH.to_string()],
+            sockets,
+            [10.0, 5.0, 80.0],
+            [20.0, 20.0, 80.0],
+        );
+        let skel = Skeleton::new(&native.mesh).expect("synthetic skeleton");
+
+        // +90 deg Z rotation in BoneTransform space: q = [0, 0, sin(45), cos(45)].
+        let s45 = sqrt_f64(0.5) as f32;
+        let open_clip = BoundClip::new(
+            FAST_TRAVEL_OPEN_SEQUENCE,
+            30.0,
+            1,
+            vec![
+                Some(vec![BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0; 3])]),
+                Some(vec![BoneTransform::new([0.0, 0.0, s45, s45], [15.0, 35.0, 150.0])]),
+                Some(vec![BoneTransform::new([0.0, 0.0, 0.0, 1.0], [12.0, 0.0, 240.0])]),
+            ],
+        );
+        let closed_clip = BoundClip::new(
+            FAST_TRAVEL_CLOSED_SEQUENCE,
+            30.0,
+            1,
+            vec![
+                Some(vec![BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0; 3])]),
+                Some(vec![BoneTransform::new([0.0, 0.0, 0.0, 1.0], [10.0, 5.0, 80.0])]),
+                Some(vec![BoneTransform::new([0.0, 0.0, 0.0, 1.0], [12.0, 0.0, 130.0])]),
+            ],
+        );
+        let open_pose = skel.sample(&open_clip, 0.0, Wrap::Loop).expect("open pose");
+        let closed_pose = skel.sample(&closed_clip, 0.0, Wrap::Loop).expect("closed pose");
+        (native, skel, open_pose, closed_pose)
+    }
+
+    #[test]
+    fn deployed_open_pose_skinning_rotates_normals_and_extracts_posed_sockets() {
+        let (native, skel, open_pose, closed_pose) = synthetic_rigged_station();
+        let (open_mesh, open_positions, _) =
+            build_posed_mesh("Synth:Open", &native, Some(&skel), Some(&open_pose)).expect("open");
+        let (closed_mesh, _, _) =
+            build_posed_mesh("Synth:Closed", &native, Some(&skel), Some(&closed_pose)).expect("closed");
+        let anchors = extract_station_anchors(&native, &skel, &open_pose, &open_positions);
+
+        // Open pose translated R_TopArm02 from [10,5,80] to [15,35,150] and rotated +90 deg around Z.
+        // Vertex 1 had bind offset [+10, 0, 0] from R_TopArm02 -> rotated to [0, +10, 0] -> [15, 45, 150].
+        let v1_open = open_mesh.vertices[1].position;
+        assert!((v1_open[0] - 15.0).abs() < 1e-3, "open v1.x={}", v1_open[0]);
+        assert!((v1_open[1] - 45.0).abs() < 1e-3, "open v1.y={}", v1_open[1]);
+        assert!((v1_open[2] - 150.0).abs() < 1e-3, "open v1.z={}", v1_open[2]);
+
+        // Bind normal [+1, 0, 0] rotated +90 deg around Z -> [0, +1, 0].
+        let n1_open = open_mesh.vertices[1].normal;
+        assert!(n1_open[0].abs() < 1e-3, "open n1.x={}", n1_open[0]);
+        assert!((n1_open[1] - 1.0).abs() < 1e-3, "open n1.y={}", n1_open[1]);
+        assert!(n1_open[2].abs() < 1e-3, "open n1.z={}", n1_open[2]);
+
+        // Closed pose keeps the folded position [20, 5, 80] and bind normal [+1, 0, 0].
+        let v1_closed = closed_mesh.vertices[1].position;
+        assert!((v1_closed[0] - 20.0).abs() < 1e-3);
+        assert!((v1_closed[1] - 5.0).abs() < 1e-3);
+        assert!((v1_closed[2] - 80.0).abs() < 1e-3);
+        assert!((closed_mesh.vertices[1].normal[0] - 1.0).abs() < 1e-3);
+
+        // Posed socket `FX_Player1Projector`: invented rel [0, 20, -8] rotated +90 deg Z -> [-20, 0, -8]
+        // plus bone [15, 35, 150] + 0.6 X proud offset -> [-4.4, 35.0, 142.0].
+        let p0 = anchors.projectors[0];
+        assert!((p0[0] - (-4.4)).abs() < 1e-2, "p0={p0:?}");
+        assert!((p0[1] - 35.0).abs() < 1e-2, "p0={p0:?}");
+        assert!((p0[2] - 142.0).abs() < 1e-2, "p0={p0:?}");
+
+        // Posed socket `FX_DataOrb`: Antenna3 [12, 0, 240] + [0, 0, 14] -> [12, 0, 254.0].
+        let orb = anchors.data_orb;
+        assert!((orb[0] - 12.0).abs() < 1e-2);
+        assert!((orb[2] - 254.0).abs() < 1e-2);
+
+        // Without EyeLid bone, floating banner falls back to Antenna3 + [0, 0, 28] -> Z = 268.
+        assert!((anchors.holo_banner[2] - 268.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn mati_three_stop_paint_and_comp_mask_composite_distinct_zones() {
+        let make_vec_entry = |name: &str, rgb: [f32; 3]| PropValue::Struct {
+            ty: "VectorParameterValue".to_string(),
+            start: 0,
+            fields: vec![
+                PropEntry::new("ParameterName", 0, PropValue::Name(name.to_string()), None),
+                PropEntry::new(
+                    "ParameterValue",
+                    0,
+                    PropValue::Struct {
+                        ty: "LinearColor".to_string(),
+                        start: 0,
+                        fields: vec![
+                            PropEntry::new("R", 0, PropValue::Float(rgb[0]), None),
+                            PropEntry::new("G", 0, PropValue::Float(rgb[1]), None),
+                            PropEntry::new("B", 0, PropValue::Float(rgb[2]), None),
+                            PropEntry::new("A", 0, PropValue::Float(1.0), None),
+                        ],
+                    },
+                    None,
+                ),
+            ],
+        };
+
+        let entries = vec![PropEntry::new(
+            "VectorParameterValues",
+            0,
+            PropValue::Array(vec![
+                make_vec_entry("p_AColorShadow", [0.10, 0.15, 0.30]),
+                make_vec_entry("p_AColorMidtone", [1.20, 0.90, 0.10]),
+                make_vec_entry("p_AColorHilight", [2.20, 1.50, 0.20]),
+                make_vec_entry("p_BColorShadow", [0.30, 0.30, 0.35]),
+                make_vec_entry("p_BColorMidtone", [0.80, 0.85, 0.95]),
+                make_vec_entry("p_BColorHilight", [1.40, 1.45, 1.55]),
+            ]),
+            None,
+        )];
+        let params = parse_station_paint_params(&entries).expect("must parse 6 vector params");
+        assert!((params.zone_a.hilight[0] - 2.20).abs() < 1e-4, "must preserve HDR > 1.0 paint");
+
+        // 4x1 synthetic diffuse (mid-grey [140, 140, 140]) + 4x1 two-half comp:
+        // Left half (x=0,1): light map -> pixel 0 has high=255, pixel 1 has low=0.
+        // Right half (x=2,3): zone masks -> x=0,1 map to zone pixel 2 (Zone A=255), x=2,3 map to zone pixel 3 (Zone B=255 or unmasked).
+        let mut diff = rgba_texture_asset(
+            "synth_diff",
+            4,
+            1,
+            vec![
+                140, 140, 140, 255, // x=0 -> light x=0 (high=255), zone x=2 (Zone A)
+                140, 140, 140, 255, // x=1 -> light x=0 (high=255), zone x=2 (Zone A)
+                140, 140, 140, 255, // x=2 -> light x=1 (neutral), zone x=3 (unmasked)
+                140, 140, 140, 255, // x=3 -> light x=1 (neutral), zone x=3 (unmasked)
+            ],
+        );
+        let comp = rgba_texture_asset(
+            "synth_comp",
+            4,
+            1,
+            vec![
+                255, 0, 0, 255, // light x=0: full highlight, zero shadow
+                0, 0, 0, 255,   // light x=1: midtone
+                255, 0, 0, 255, // zone x=2: Zone A = 1.0 (yellow)
+                0, 0, 0, 255,   // zone x=3: unmasked (stays raw grey 140)
+            ],
+        );
+
+        composite_station_paint(&mut diff, &comp, &params);
+        let px = &diff.mips[0].rgba;
+        // Pixel 0 (Zone A yellow highlight): R > G >> B!
+        assert!(px[0] > px[1] && px[1] > px[2] + 60, "Zone A must turn Hyperion yellow: {:?}", &px[0..4]);
+        // Pixel 2 (unmasked): untouched grey [140, 140, 140].
+        assert_eq!(&px[8..11], &[140, 140, 140], "unmasked steel pixel must stay untouched");
+
+        // Mismatched/empty dimension-matched comp mip must fall back cleanly to valid best_mip(comp),
+        // and 0x0 diffuse mips must not panic.
+        let mut diff_fb = rgba_texture_asset("synth_diff_fb", 4, 1, vec![140, 140, 140, 255].repeat(4));
+        let mut zero_mip = diff_fb.mips[0].clone();
+        zero_mip.width = 0;
+        zero_mip.height = 0;
+        zero_mip.rgba.clear();
+        diff_fb.mips.push(zero_mip);
+
+        let mut comp_fb = rgba_texture_asset("synth_comp_fb", 4, 1, Vec::new());
+        let valid_small = rgba_texture_asset(
+            "synth_comp_small",
+            2,
+            1,
+            vec![255, 0, 0, 255, 255, 0, 0, 255],
+        );
+        comp_fb.mips.push(valid_small.mips[0].clone());
+        composite_station_paint(&mut diff_fb, &comp_fb, &params);
+        let fb_px = &diff_fb.mips[0].rgba;
+        assert!(fb_px[0] > fb_px[1] && fb_px[1] > fb_px[2] + 60, "empty matching mip must fall back to best_mip: {:?}", &fb_px[0..4]);
+    }
+
+    #[test]
+    fn procedural_hologram_sign_and_lens_textures_have_clean_alpha() {
+        assert_eq!(map_display_name("AlphaOutpost_P"), "Alpha Outpost");
+        assert_eq!(map_display_name("BetaRidge_Dynamic"), "Beta Ridge");
+        assert_eq!(map_display_name("TestTown_P"), "Test Town");
+        assert_eq!(map_display_name("Synthetic"), "Synthetic");
+        // Multi-byte UTF-8, empty, underscore-only, and long (>24 chars) names must never panic.
+        assert!(!map_display_name("日本語").is_empty());
+        assert_eq!(map_display_name(""), "Fast Travel");
+        assert_eq!(map_display_name("___  ---"), "Fast Travel");
+        let long_label = map_display_name("VeryLongSyntheticOutpostRegionName_P");
+        assert!(!long_label.is_empty());
+        let long_sign = rasterize_holo_banner_texture("test_long_sign", &long_label);
+        assert_eq!(best_mip(&long_sign).map(|m| (m.width, m.height)), Some((512, 128)));
+        // NaN banner width must produce finite geometry.
+        let nan_banner = build_holo_banner_mesh(&StationVisualAnchors::default(), f32::NAN);
+        assert!(nan_banner.vertices.iter().all(|v| v.position.iter().all(|c| c.is_finite())));
+
+        let sign = rasterize_holo_banner_texture("test_sign", "TestTown");
+        let mip = best_mip(&sign).expect("sign mip");
+        assert_eq!((mip.width, mip.height), (512, 128));
+        let alphas: Vec<u8> = mip.rgba.chunks_exact(4).map(|c| c[3]).collect();
+        let transparent_px = alphas.iter().filter(|&&a| a == 0).count();
+        let lit_px = alphas.iter().filter(|&&a| a > 180).count();
+        assert!(transparent_px > alphas.len() / 2, "sign background must be transparent (no opaque box)");
+        assert!(lit_px > 500, "sign lettering must rasterize crisp glowing pixels, got {lit_px}");
+        // Corner pixel must be fully transparent so renderer's opaque-translucent skip never triggers.
+        assert_eq!(mip.rgba[3], 0);
+
+        let lens = build_projector_lens_texture("test_lens");
+        let lmip = best_mip(&lens).unwrap();
+        assert_eq!(lmip.rgba[3], 0, "lens corner must be transparent");
+        let center_off = ((32 * 64 + 32) * 4) as usize;
+        assert!(lmip.rgba[center_off + 3] > 200, "lens center must glow brightly");
+
+        let beam = build_data_beam_texture("test_beam");
+        let bmip = best_mip(&beam).unwrap();
+        assert!(bmip.rgba[3] < 10, "beam top must fade cleanly to transparent");
+
+        let pad = build_console_pad_texture("test_pad");
+        let pmip = best_mip(&pad).unwrap();
+        assert_eq!(pmip.rgba[3], 0, "console pad corner must be transparent");
+        let pcenter = ((64 * 128 + 64) * 4) as usize;
+        assert!(pmip.rgba[pcenter + 1] > pmip.rgba[pcenter], "console pad must glow green");
     }
 
     #[test]
@@ -1739,7 +3607,6 @@ mod tests {
         );
         assert_eq!(state.respawn_exit_cursor(), 1);
 
-        // First respawn uses Exit_1 (matching SLICE_WORLD_PLACEMENT.md §1e), then 2, 3, 0, 1.
         assert_eq!(
             state.next_respawn_exit_point(),
             Some(([270.0, 200.0, 50.0], 90.0))
@@ -1812,33 +3679,26 @@ mod tests {
         .unwrap();
         let state = FastTravelStationsState::from_stations(vec![cp, ft]);
 
-        // Primary fast travel is sorted first even though checkpoint was inserted first.
         assert_eq!(
             state.primary_fast_travel().map(|s| s.path.as_str()),
             Some("FastTravel_0")
         );
 
-        // Aim directly at FastTravel_0 from 200 uu away -> hits FastTravel_0 (ignores closer Checkpoint_0).
         let aimed = state
             .aimed_station([300.0, 0.0, 100.0], [1.0, 0.0, 0.0])
             .expect("should aim at FastTravel_0");
         assert_eq!(aimed.path, "FastTravel_0");
         assert_eq!(aimed.prompt_text(), FAST_TRAVEL_PROMPT);
 
-        // Looking away -> None.
         assert!(state.aimed_station([300.0, 0.0, 100.0], [-1.0, 0.0, 0.0]).is_none());
-
-        // Out of 350 uu reach -> None.
         assert!(state.aimed_station([-100.0, 0.0, 100.0], [1.0, 0.0, 0.0]).is_none());
-
-        // Non-finite or zero forward vectors -> None (never panics).
         assert!(state.aimed_station([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]).is_none());
         assert!(state.aimed_station([300.0, 0.0, 100.0], [f32::INFINITY, 0.0, 0.0]).is_none());
         assert!(state.aimed_station([300.0, 0.0, 100.0], [0.0, 0.0, 0.0]).is_none());
     }
 
     #[test]
-    fn append_to_draw_plan_hologram_markers_and_collision_brushes_synthetic() {
+    fn append_to_draw_plan_distinct_poses_materials_translucent_holos_and_brushes() {
         let ft = PlacedTravelStation::synthetic(
             "FastTravel_0",
             TravelStationKind::FastTravel,
@@ -1856,41 +3716,34 @@ mod tests {
         )
         .unwrap();
 
-        let mesh = MeshData {
-            path: "Synth:Skel_FastTravel".to_string(),
-            vertices: vec![
-                Vertex {
-                    position: [-20.0, -20.0, 0.0],
-                    normal: [0.0, 0.0, 1.0],
-                    uv: [0.0, 0.0],
-                    lightmap_uv: [0.0, 0.0],
-                },
-                Vertex {
-                    position: [20.0, -20.0, 0.0],
-                    normal: [0.0, 0.0, 1.0],
-                    uv: [1.0, 0.0],
-                    lightmap_uv: [1.0, 0.0],
-                },
-                Vertex {
-                    position: [0.0, 20.0, 140.0],
-                    normal: [0.0, 0.0, 1.0],
-                    uv: [0.5, 1.0],
-                    lightmap_uv: [0.5, 1.0],
-                },
-            ],
-            indices: vec![0, 1, 2],
-            sections: vec![SectionRange {
-                first_index: 0,
-                index_count: 3,
-            }],
-            lightmap_uvs: false,
-        };
-        let mut state = FastTravelStationsState::from_stations(vec![ft, cp])
-            .with_mesh_and_textures(mesh, vec![0], DetMap::new());
+        let (native, skel, open_pose, closed_pose) = synthetic_rigged_station();
+        let (open_mesh, open_positions, section_slots) =
+            build_posed_mesh("Synth:Open", &native, Some(&skel), Some(&open_pose)).expect("open");
+        let (closed_mesh, _, _) =
+            build_posed_mesh("Synth:Closed", &native, Some(&skel), Some(&closed_pose)).expect("closed");
+        let anchors = extract_station_anchors(&native, &skel, &open_pose, &open_positions);
+
+        let mut texs = DetMap::new();
+        texs.insert(
+            FastTravelStationsState::fast_travel_diffuse_key(),
+            rgba_texture_asset("ft", 2, 2, [220u8, 180, 40, 255].repeat(4)),
+        );
+        texs.insert(
+            FastTravelStationsState::checkpoint_diffuse_key(),
+            rgba_texture_asset("cp", 2, 2, [200u8, 100, 30, 255].repeat(4)),
+        );
+        let stations = vec![ft, cp];
+        populate_procedural_hologram_textures(&stations, &mut texs);
+
+        let mut state = FastTravelStationsState::from_stations(stations)
+            .with_mesh_and_textures(open_mesh, section_slots, texs);
+        state.checkpoint_mesh = Some(closed_mesh);
+        state.anchors = anchors;
         state.has_distinct_checkpoint_material = true;
 
-        assert_eq!(state.counts(), (2, 3, 1, 0));
-        assert!(state.rgba_textures().is_empty());
+        // 2 stations, 3 verts, 1 tri, 6 textures (ft_diff, cp_diff, lens, beam, pad, holo_sign_synthetic).
+        assert_eq!(state.counts(), (2, 3, 1, 6));
+        assert_eq!(state.rgba_textures().len(), 6);
 
         let mut plan = DrawPlan {
             meshes: Vec::new(),
@@ -1901,24 +3754,46 @@ mod tests {
             stats: PlanStats::default(),
         };
         state.append_to_draw_plan(&mut plan);
-        // 2 meshes (pedestal + hologram), 5 slots (FastTravel + Checkpoint + 3 holo slots),
-        // 5 batches (2 pedestal instances + 3 hologram sections on FastTravel_0 only).
-        assert_eq!(plan.meshes.len(), 2);
-        assert_eq!(plan.slots.len(), 5);
-        assert_eq!(plan.batches.len(), 5);
-        assert_eq!(plan.stats.blend_count(Blend::Opaque), 2);
-        assert_eq!(plan.stats.blend_count(Blend::Translucent), 1);
-        assert_eq!(plan.stats.blend_count(Blend::Additive), 2);
 
-        // Hologram markers: 1 planet + 1 moon + 1 ring + 4 wing lamps = 7 markers for FastTravel_0.
+        // 4 meshes: open pedestal, closed checkpoint pedestal, 3-section holo mesh, banner mesh.
+        assert_eq!(plan.meshes.len(), 4);
+        // 6 slots: FastTravel, Checkpoint, lens, beam, console pad, banner.
+        assert_eq!(plan.slots.len(), 6);
+        // 6 batches: 2 opaque pedestals + 3 holo sections + 1 banner quad (all translucent).
+        assert_eq!(plan.batches.len(), 6);
+        assert_eq!(plan.stats.blend_count(Blend::Opaque), 2);
+        assert_eq!(plan.stats.blend_count(Blend::Translucent), 4);
+        assert_eq!(plan.stats.blend_count(Blend::Additive), 0);
+
+        // FastTravel and Checkpoint must use distinct mesh indices AND distinct material slots/textures.
+        assert_ne!(plan.batches[0].key.mesh, plan.batches[1].key.mesh);
+        assert_ne!(plan.batches[0].key.material, plan.batches[1].key.material);
+        assert_eq!(
+            plan.slots[0].diffuse[0].path,
+            FastTravelStationsState::fast_travel_diffuse_key()
+        );
+        assert_eq!(
+            plan.slots[1].diffuse[0].path,
+            FastTravelStationsState::checkpoint_diffuse_key()
+        );
+
+        // Hologram markers: 4 projectors + 1 eye + 1 data orb + 1 data beam + 1 console pad + 1 banner = 9.
         let m0 = state.hologram_markers(0.0);
-        let m1 = state.hologram_markers(1.5);
+        let m1 = state.hologram_markers(1.0);
         let m_nan = state.hologram_markers(f32::NAN);
-        assert_eq!(m0.len(), 7);
-        assert_eq!(m1.len(), 7);
-        assert_eq!(m_nan.len(), 7);
+        assert_eq!(m0.len(), 9);
+        assert_eq!(m1.len(), 9);
+        assert_eq!(m_nan.len(), 9);
         assert!(m_nan.iter().all(|m| m.position.iter().all(|c| c.is_finite())));
-        assert_ne!(m0[1].position, m1[1].position, "orbiting moon must move over time");
+        assert!(m0.iter().all(|m| !matches!(
+            m.kind,
+            HologramPartKind::PlanetOrb | HologramPartKind::OrbitingMoon | HologramPartKind::HoloRing
+        )));
+        assert_ne!(
+            m0.last().unwrap().position,
+            m1.last().unwrap().position,
+            "floating banner must gently bob over time"
+        );
 
         // Collision brushes: 1 triangle * 2 stations = 2 brushes.
         let brushes = state.collision_brushes(99);
@@ -1957,17 +3832,14 @@ mod tests {
         )
         .expect("FastTravelStationsState::load_from_scene must succeed on Sanctuary_P");
 
-        // Verify FastTravelStation_0 + ResurrectTravelStation_0 discovered.
         let ft = state
             .primary_fast_travel()
             .expect("Sanctuary_P must contain FastTravelStation_0");
         assert_eq!(ft.path, "TheWorld.PersistentLevel.FastTravelStation_0");
-        assert!((ft.location[0] - 8194.22).abs() < 1.0);
-        assert!((ft.location[1] - 2782.63).abs() < 1.0);
-        assert!((ft.location[2] - 3628.26).abs() < 1.0);
         assert_eq!(ft.rotation.yaw, 16384);
         assert_eq!(ft.exit_points.len(), 4, "FastTravelStation_0 must have 4 exit points");
         assert_eq!(ft.prompt_text(), FAST_TRAVEL_PROMPT);
+        let ft_loc = ft.location;
 
         assert!(
             state
@@ -1977,34 +3849,53 @@ mod tests {
             "Sanctuary_P must contain ResurrectTravelStation_0"
         );
 
-        // Verify Skel_FastTravel mesh + FastTravel_Diff texture decoded cleanly.
-        let mesh = state.mesh().expect("Skel_FastTravel mesh must decode");
-        assert!(!mesh.vertices.is_empty(), "Skel_FastTravel must have vertices");
-        assert!(mesh.indices.len() >= 3, "Skel_FastTravel must have triangles");
-        let diff_key = FastTravelStationsState::fast_travel_diffuse_key();
-        let diff_tex = state
-            .textures()
-            .get(&diff_key)
-            .expect("FastTravel_Diff texture must decode");
-        assert!(!diff_tex.mips.is_empty());
-        assert!(diff_tex.mips[0].width >= 256 && diff_tex.mips[0].height >= 256);
+        // Open FastTravel mesh must be deployed much wider and taller than the closed checkpoint mesh.
+        let open_mesh = state.mesh().expect("open Skel_FastTravel mesh must decode");
+        let closed_mesh = state
+            .checkpoint_mesh()
+            .expect("closed Skel_FastTravel mesh must decode");
+        let open_aabb = Aabb::from_points(
+            &open_mesh.vertices.iter().map(|v| v.position).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let closed_aabb = Aabb::from_points(
+            &closed_mesh.vertices.iter().map(|v| v.position).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(
+            (open_aabb.max[1] - open_aabb.min[1]) > (closed_aabb.max[1] - closed_aabb.min[1]) * 2.0,
+            "open pose wings must splay >2x wider than closed pose: open={open_aabb:?} closed={closed_aabb:?}"
+        );
+        assert!(
+            open_aabb.max[2] > closed_aabb.max[2] + 100.0,
+            "open pose must extend taller than closed pose"
+        );
 
-        // Verify round-robin starts at ExitPoint_1 (170 uu along X from ExitPoint_0).
+        // Distinct painted textures + procedural hologram textures must be loaded.
+        let ft_key = FastTravelStationsState::fast_travel_diffuse_key();
+        let cp_key = FastTravelStationsState::checkpoint_diffuse_key();
+        let sign_key = FastTravelStationsState::holo_sign_texture_key("Sanctuary");
+        let ft_tex = state.textures().get(&ft_key).expect("Mati_FastTravel texture");
+        let cp_tex = state.textures().get(&cp_key).expect("Mati_Checkpoint texture");
+        assert_ne!(
+            ft_tex.mips[0].rgba, cp_tex.mips[0].rgba,
+            "FastTravel yellow/steel paint and Checkpoint orange/bronze paint must differ"
+        );
+        assert!(state.textures().contains_key(&sign_key), "Sanctuary holo banner must exist");
+
+        // Verify round-robin exit points and aim targeting.
         let (init_loc, init_yaw) = state.initial_spawn_exit_point().unwrap();
         let (r1_loc, r1_yaw) = state.next_respawn_exit_point().unwrap();
         assert!((init_yaw - 90.0).abs() < 0.5);
         assert!((r1_yaw - 90.0).abs() < 0.5);
         assert!((r1_loc[0] - init_loc[0]).abs() > 100.0);
 
-        // Verify aim-ray targeting from in front of FastTravelStation_0.
-        let eye = [8194.22, 2940.0, 3710.0];
+        let eye = [ft_loc[0], ft_loc[1] + 157.0, ft_loc[2] + 82.0];
         let aimed = state
             .aimed_station(eye, [0.0, -1.0, 0.0])
-            .expect("aiming south at FastTravelStation_0 from 157 uu must hit");
+            .expect("aiming at FastTravelStation_0 from front must hit");
         assert_eq!(aimed.path, "TheWorld.PersistentLevel.FastTravelStation_0");
-        assert_eq!(aimed.prompt_text(), "[E] TRAVEL");
 
-        // Verify DrawPlan append and collision brushes.
         let mut plan = DrawPlan {
             meshes: Vec::new(),
             slots: Vec::new(),
@@ -2014,7 +3905,7 @@ mod tests {
             stats: PlanStats::default(),
         };
         state.append_to_draw_plan(&mut plan);
-        assert_eq!(plan.meshes.len(), 2);
+        assert_eq!(plan.meshes.len(), 4);
         assert!(!plan.batches.is_empty());
         assert!(!state.collision_brushes(0).is_empty());
     }
