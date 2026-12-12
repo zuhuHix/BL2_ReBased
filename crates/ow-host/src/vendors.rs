@@ -939,12 +939,13 @@ impl VendorsState {
         m_idx: usize,
         ctx: &mut VendorTransactionContext<'_>,
     ) -> Option<VendorConfirmOutcome> {
-        let rolled_gear_for_row = self.rolled_gear_for(m_idx, self.selected_index.min(self.machines[m_idx].stock.len().saturating_sub(1))).cloned();
-        let machine = self.machines.get_mut(m_idx)?;
-        if machine.stock.is_empty() {
+        let stock_len = self.machines.get(m_idx)?.stock.len();
+        if stock_len == 0 {
             return None;
         }
-        let idx = self.selected_index.min(machine.stock.len() - 1);
+        let idx = self.selected_index.min(stock_len - 1);
+        let rolled_gear_for_row = self.rolled_gear_for(m_idx, idx).cloned();
+        let machine = self.machines.get_mut(m_idx)?;
         let item = &mut machine.stock[idx];
 
         if item.sold_out {
@@ -1384,6 +1385,18 @@ impl VendorsState {
         // Pre-validate capacity before deducting funds or popping the buy-back entry.
         match &self.buy_back[idx].kind {
             BuyBackItemKind::Weapon(_) => {
+                if ctx.inventory.is_none() && ctx.loadout.is_none() {
+                    let msg = "INVENTORY UNAVAILABLE".to_string();
+                    self.set_toast(&msg, true);
+                    return Some(VendorConfirmOutcome {
+                        audio_cue: WorldAudioCue::VendorDenied,
+                        toast: msg,
+                        succeeded: false,
+                        loadout_changed: false,
+                        ammo_family_refilled: None,
+                        health_changed: false,
+                    });
+                }
                 if let Some(inv) = ctx.inventory.as_ref() {
                     let has_open_equipped_slot = ctx
                         .loadout
@@ -2207,7 +2220,12 @@ pub fn classify_pool_drop(balance_path: &str, balance_class: &str, chain: &[Stri
     // Chain-based fallback for synthetic or minimally named pool fixtures.
     for pool in chain {
         let p = pool.to_ascii_lowercase();
-        if p.contains("health") {
+        if p.contains("healthdrops")
+            || p.contains("healing")
+            || p.contains("healthvial")
+            || p.contains("healthnow")
+            || (p.contains("health") && !p.contains("healthshop"))
+        {
             return PoolDropCategory::Health;
         }
         if p.contains("ammo") {
@@ -2245,6 +2263,10 @@ fn ammo_spec_from_text(lower: &str) -> Option<AmmoShopSpec> {
     if lower.contains("smg") || lower.contains("submachine") {
         return Some(STANDARD_AMMO_SPECS[1]);
     }
+    // Check "sniper" before "rifle" so `SniperRifle` / `Sniper_Rifle` never misclassifies as Assault Rifle.
+    if lower.contains("sniper") {
+        return Some(STANDARD_AMMO_SPECS[4]);
+    }
     if lower.contains("combatrifle")
         || lower.contains("assaultrifle")
         || lower.contains("assault_rifle")
@@ -2255,9 +2277,6 @@ fn ammo_spec_from_text(lower: &str) -> Option<AmmoShopSpec> {
     }
     if lower.contains("shotgun") || lower.contains("shell") {
         return Some(STANDARD_AMMO_SPECS[3]);
-    }
-    if lower.contains("sniper") {
-        return Some(STANDARD_AMMO_SPECS[4]);
     }
     if lower.contains("launcher") || lower.contains("rocket") {
         return Some(STANDARD_AMMO_SPECS[5]);
@@ -2445,6 +2464,7 @@ pub fn stock_item_from_balance_drop(
                     GearSlotKind::Shield => (28.0, if featured { 2.6 } else { 1.6 }),
                     GearSlotKind::GrenadeMod => (25.0, if featured { 1.536 } else { 0.9216 }),
                     GearSlotKind::ClassMod => (40.0, if featured { 1.6 } else { 0.96 }),
+                    // UNVERIFIED stand-in Relic base cost (`VENDORS.md` §6 does not list a Relic base cost).
                     GearSlotKind::Relic => (30.0, if featured { 1.6 } else { 0.96 }),
                 };
                 let rarity = if featured { "Rare" } else { "Uncommon" };
@@ -2603,9 +2623,11 @@ impl VendorPoolRollSession {
         cooked_dir: &Path,
     ) -> Option<LoadoutSlot> {
         let lvl = item_level.clamp(1, 80);
+        let mut already_in_reg = false;
         if let Ok(obj_path) = ObjectPath::parse(balance_path)
             && let Some(snap) = vendor_balance_snapshot(lvl, 0)
         {
+            already_in_reg = self.reg.balance(balance_path).is_some();
             let seed_u32 = ((seed ^ (seed >> 32)) as u32).max(1);
             let mut rng = CrtRand::new(seed_u32);
             let mut rw = RollWorld::new(&mut self.attr_world, &mut rng, false);
@@ -2616,6 +2638,11 @@ impl VendorPoolRollSession {
             {
                 return Some(slot);
             }
+        }
+        if already_in_reg {
+            // Balance was already loaded in `self.reg` and rejected (e.g. non-rollable at this level);
+            // skip redundant disk rescan of `Startup.upk`.
+            return None;
         }
         // Fallback to one-shot `loadout::roll_weapon_balance` when the balance wasn't in the startup+map registry.
         let lvl_u32 = u32::try_from(lvl).unwrap_or(DEFAULT_VENDOR_LEVEL as u32);
@@ -2747,7 +2774,10 @@ fn eval_const_init_i32(pv: &Pv) -> Option<i32> {
     if has_attr || has_init {
         return None;
     }
-    let base = pv.at("BaseValueConstant").number()?;
+    let base = match pv.at("BaseValueConstant") {
+        Pv::Null => 0.0,
+        other => other.number()?,
+    };
     let scale = pv.at("BaseValueScaleConstant").number().unwrap_or(1.0);
     let val = base * scale;
     val.is_finite().then(|| trunc_i32_f64(val))
@@ -2818,7 +2848,10 @@ fn eval_const_init_f32(pv: &Pv) -> Option<f32> {
     if has_attr || has_init {
         return None;
     }
-    let base = pv.at("BaseValueConstant").number()?;
+    let base = match pv.at("BaseValueConstant") {
+        Pv::Null => 0.0,
+        other => other.number()?,
+    };
     let scale = pv.at("BaseValueScaleConstant").number().unwrap_or(1.0);
     let val = (base * scale) as f32;
     val.is_finite().then_some(val)

@@ -1012,6 +1012,7 @@ fn synthetic_pool_drop_classification_and_conversion_cover_all_vendor_categories
         ("GD_Ammodrops.Shop.ItemGrade_AmmoShop_CombatRifle", WeaponFamily::AssaultRifle, 54, 0.9),
         ("GD_Ammodrops.Shop.ItemGrade_AmmoShop_Shotgun", WeaponFamily::Shotgun, 24, 0.9),
         ("GD_Ammodrops.Shop.ItemGrade_AmmoShop_Sniper", WeaponFamily::SniperRifle, 18, 0.9),
+        ("GD_Ammodrops.Shop.ItemGrade_AmmoShop_SniperRifle", WeaponFamily::SniperRifle, 18, 0.9),
         ("GD_Ammodrops.Shop.ItemGrade_AmmoShop_Launcher", WeaponFamily::Launcher, 12, 10.0),
         ("GD_Ammodrops.Shop.ItemGrade_AmmoShop_Grenade", WeaponFamily::Launcher, 3, 5.0),
     ];
@@ -1046,12 +1047,12 @@ fn synthetic_pool_drop_classification_and_conversion_cover_all_vendor_categories
     assert_eq!(hp_row.title, "Health Now!");
     assert_eq!(hp_row.kind, VendorItemKind::Health { heal_fraction: 0.25 });
 
-    // 7. Unsupported Ammo SDU custom items are skipped cleanly.
+    // 7. Unsupported Ammo SDU custom items (even under HealthShop chain) are skipped cleanly.
     assert!(
         stock_item_from_balance_drop(
             "GD_CustomItems.Items.CustomItem_AmmoSDU_Pistol",
             "",
-            &[],
+            &["GD_Itempools.ShopPools.HealthShop_Items".to_string()],
             8,
             false,
             None,
@@ -1059,6 +1060,68 @@ fn synthetic_pool_drop_classification_and_conversion_cover_all_vendor_categories
         )
         .is_none()
     );
+
+    // 8. Empty PoolProbability struct without BaseValueAttribute/InitDef defaults BaseValueConstant to 0.0.
+    assert_eq!(eval_const_init_f32(&ow_items::registry::Pv::Map(Default::default())), Some(0.0));
+}
+
+#[test]
+fn buy_back_weapon_refuses_when_inventory_and_loadout_unavailable() {
+    let mut state = VendorsState::from_machines(
+        vec![synthetic_machine("V_BuyBackGuard", ShopKind::Weapons, [200.0, 0.0, 0.0], &[])],
+        20.0,
+        8,
+        vec![],
+    );
+    let mut money = 500u32;
+    let mut eridium = 0u32;
+    let mut reserves = [0i32; 6];
+    let caps = [100i32; 6];
+    let mut hp = 100.0f32;
+    let mut inv = InventoryState::default();
+    let mut loadout = PlayLoadout::new(vec![
+        synthetic_weapon("Toy Keep Pistol", "Common", WeaponFamily::Pistol, 50),
+        synthetic_weapon("Toy Sell Rifle", "Uncommon", WeaponFamily::AssaultRifle, 135),
+    ]);
+
+    state.open_index(0);
+    state.set_page(VendorPage::Sell);
+    state.move_selection(1, 2);
+    {
+        let mut ctx = VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            loadout: Some(&mut loadout),
+            inventory: Some(&mut inv),
+            ammo_reserves: &mut reserves,
+            ammo_caps: &caps,
+            player_health: &mut hp,
+            player_max_health: 100.0,
+        };
+        let sold = state.confirm(&mut ctx).expect("sell outcome");
+        assert!(sold.succeeded);
+    }
+    assert_eq!(state.buy_back_entries().len(), 1);
+    let money_after_sell = money;
+
+    // Attempt to buy back the weapon with both inventory and loadout absent -> must refuse without charging or losing item.
+    state.set_page(VendorPage::BuyBack);
+    let mut ctx_none = VendorTransactionContext {
+        player_money: &mut money,
+        player_eridium: &mut eridium,
+        loadout: None,
+        inventory: None,
+        ammo_reserves: &mut reserves,
+        ammo_caps: &caps,
+        player_health: &mut hp,
+        player_max_health: 100.0,
+    };
+    let denied = state.confirm(&mut ctx_none).expect("buy back refusal");
+    assert!(!denied.succeeded);
+    assert_eq!(denied.audio_cue, WorldAudioCue::VendorDenied);
+    assert_eq!(denied.toast, "INVENTORY UNAVAILABLE");
+    assert_eq!(money, money_after_sell, "funds must not be deducted when unavailable");
+    assert_eq!(state.buy_back_entries().len(), 1, "buy-back weapon must not be discarded");
 }
 
 #[test]
