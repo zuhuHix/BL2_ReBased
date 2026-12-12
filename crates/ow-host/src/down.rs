@@ -35,6 +35,7 @@
 //!   write/draw/load carries `"stopped after partial writes: "` via `ow_world::pools::after_counted_writes`.
 
 use std::fmt;
+use std::path::Path;
 
 use ow_core::units::Rotator;
 use ow_core::{NotYet, ParityMode};
@@ -590,6 +591,9 @@ const _: fn() = || {
     is_send::<HostPlayDownEvent>();
     is_send::<HostPlayDownRuntime>();
     is_send::<DownCameraOverlay>();
+    is_send::<RespawnStage>();
+    is_send::<RespawnCostNotice>();
+    is_send::<RespawnDialogStrings>();
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -616,15 +620,256 @@ pub const HOST_PLAY_DEATH_CAM_SEC: f32 = 5.76;
 pub const HOST_PLAY_GIVE_UP_HOLD_SEC: f32 = 1.5;
 /// Host stand-in New-U digistruct respawn screen flash decay duration after arrival, seconds (**UNVERIFIED**).
 pub const HOST_PLAY_RESPAWN_FLASH_SEC: f32 = 0.85;
+/// Default host stand-in 3rd-person `Player_ReRez` materialization duration at the Fast Travel station,
+/// seconds (`3.5` s default for crisp playability; configurable up to [`HOST_PLAY_LIVE_REREZ_DURATION_SEC`];
+/// **UNVERIFIED** host visual pacing).
+pub const HOST_PLAY_REREZ_DURATION_SEC: f32 = 3.5;
+/// Live-observed `Player_ReRez` effect-on duration at the Fast Travel station, seconds (`5.0` s in
+/// `docs/verification/COMBAT_DOWN_RESPAWN.md`; host 3rd-person framing remains **UNVERIFIED**).
+pub const HOST_PLAY_LIVE_REREZ_DURATION_SEC: f32 = 5.0;
+/// Final zoom-in window at the end of `ReMaterializing` blending 3rd-person station framing into 1st-person
+/// eye, seconds (**UNVERIFIED** host approximation).
+pub const HOST_PLAY_REREZ_ZOOM_SEC: f32 = 0.5;
+/// Cyan holographic arrival bloom decay window at the start of `ReMaterializing`, seconds (**UNVERIFIED**).
+pub const HOST_PLAY_REREZ_FLASH_SEC: f32 = 0.7;
+/// Live-observed `WillowHUDGFxMovie.AddTrainingText` duration for the `Reconstruction` cost notice,
+/// seconds (`7.0` s in `docs/verification/COMBAT_DOWN_RESPAWN.md`).
+pub const HOST_PLAY_COST_NOTICE_DURATION_SEC: f32 = 7.0;
 /// Live-confirmed New-U respawn cash fee percentage (`0.07` of credits on hand, rounded half-up;
 /// `docs/verification/COMBAT_DOWN_RESPAWN.md`, `down.fee.k` / "The host's fee and message").
 pub const NEW_U_FEE_PERCENT: u64 = 7;
+/// Script-read respawn ammo refill percentage (`Att_PercentAmmoRestoredOnDeath = 0.32` of pool max
+/// on the 5 non-rocket/non-grenade ammo pools; `docs/verification/COMBAT_DOWN_RESPAWN.md`, **UNVERIFIED** live).
+pub const RESPAWN_AMMO_REFILL_PERCENT: f32 = 0.32;
+
+/// Maximum `WillowGame.int` file size read at runtime (16 MiB safety cap).
+const MAX_LOCALIZATION_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Computes the Borderlands 2 New-U reconstruction cash fee: `0.07` of `credits`, rounded half-up
 /// and capped at `credits` (`docs/verification/COMBAT_DOWN_RESPAWN.md`, `down.fee.k`;
 /// AI-assisted (Antigravity / Gemini 4 Neon)).
 pub fn compute_new_u_fee(credits: u32) -> u32 {
     ((u64::from(credits) * NEW_U_FEE_PERCENT + 50) / 100).min(u64::from(credits)) as u32
+}
+
+/// Computes the Borderlands 2 station-respawn ammo refill for one of the 5 refilled ammo pools
+/// (Assault Rifle, Shotgun, SMG, Pistol, Sniper Rifle — rockets and grenades are excluded):
+/// `min(max, current + trunc(0.32 * max))` using single-precision script arithmetic
+/// (`docs/verification/COMBAT_DOWN_RESPAWN.md`, "Ammo on respawn"; **UNVERIFIED** live;
+/// AI-assisted (Antigravity / Gemini 4 Neon)).
+///
+/// Never lowers `current` (including when `current >= max` or `max <= 0`).
+pub fn compute_respawn_ammo_refill(current: i32, max: i32) -> i32 {
+    let cur = current.max(0);
+    if max <= 0 || cur >= max {
+        return cur;
+    }
+    let add_f: f32 = RESPAWN_AMMO_REFILL_PERCENT * (max as f32);
+    let sum_f: f32 = (cur as f32) + add_f;
+    let truncated = sum_f.trunc() as i32;
+    truncated.min(max).max(cur)
+}
+
+/// Fine-grained New-U station respawn sequence stage tracked by [`HostPlayDownRuntime`] alongside
+/// [`DownPhase`] (`docs/verification/COMBAT_DOWN_RESPAWN.md` lines 265-306; **UNVERIFIED** host visuals;
+/// AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum RespawnStage {
+    /// Not currently in a New-U station respawn sequence.
+    #[default]
+    None,
+    /// `3.0 s` holding-cell New-U hyperspace wormhole tunnel (`DownPhase::Respawning`).
+    Tunnel,
+    /// 3rd-person `Player_ReRez` materialization at the Fast Travel station exit point.
+    ReMaterializing {
+        /// Normalized materialization progress in `0.0..=1.0`.
+        progress: f32,
+        /// Smooth zoom-in blend in `0.0..=1.0` over the final `0.5 s` from 3rd-person station framing
+        /// into the 1st-person eye pose.
+        camera_zoom_blend: f32,
+    },
+    /// Back in 1st-person `Alive` with full player control while the `7.0 s` `Reconstruction` cost
+    /// notice and red `-$<fee>` HUD counter readout are displayed.
+    PostArrivalCostNotice,
+}
+
+/// Localized strings for the post-respawn `Reconstruction` training text panel, read at runtime from
+/// the player's installed `WillowGame\Localization\INT\WillowGame.int` (`[WillowHUD]` keys
+/// `RespawnDialogTitleString`, `RespawnDialogString`, `RespawnDialogFeeWaivedString`) with a neutral
+/// clean-room fallback when the install is absent (AGENTS.md rule 1; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RespawnDialogStrings {
+    /// Panel header title (`RespawnDialogTitleString`).
+    pub title: String,
+    /// Body template when `fee > 0` (`RespawnDialogString`, substituting `%c` with `$<fee>`).
+    pub fee_body_template: String,
+    /// Body text when `fee == 0` (`RespawnDialogFeeWaivedString`).
+    pub fee_waived_body: String,
+    /// `true` only when all three keys were loaded from the player's installed `WillowGame.int`.
+    pub from_game_install: bool,
+}
+
+impl Default for RespawnDialogStrings {
+    fn default() -> Self {
+        Self::clean_room_fallback()
+    }
+}
+
+impl RespawnDialogStrings {
+    /// Clean-room neutral fallback strings used when the player's BL2 installation is absent or unreadable.
+    pub fn clean_room_fallback() -> Self {
+        Self {
+            title: "Reconstruction".to_string(),
+            fee_body_template: "Station reconstruction complete. Fee charged: %c.".to_string(),
+            fee_waived_body: "Station reconstruction complete. Fee waived.".to_string(),
+            from_game_install: false,
+        }
+    }
+
+    /// Formats the notice body for `fee` (`0` selects [`Self::fee_waived_body`]; non-zero replaces
+    /// `%c` in [`Self::fee_body_template`] with `$<fee>`).
+    pub fn format_body(&self, fee: u32) -> String {
+        if fee == 0 {
+            return self.fee_waived_body.clone();
+        }
+        let currency = format!("${fee}");
+        if self.fee_body_template.contains("%c") {
+            self.fee_body_template.replace("%c", &currency)
+        } else {
+            format!("{} ({currency})", self.fee_body_template)
+        }
+    }
+}
+
+/// One-shot post-arrival `Reconstruction` cost notice emitted by
+/// [`HostPlayDownRuntime::take_respawn_cost_notice`] when `ShowRespawnDialog` fires
+/// (AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RespawnCostNotice {
+    pub fee: u32,
+    pub remaining_cash: u32,
+    pub title: String,
+    pub body: String,
+    pub duration_sec: f32,
+}
+
+fn decode_ini_bytes(raw: &[u8]) -> Option<String> {
+    if raw.starts_with(&[0xFF, 0xFE]) {
+        let body = &raw[2..];
+        if body.len() % 2 != 0 {
+            return None;
+        }
+        let u16s: Vec<u16> = body
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        Some(String::from_utf16_lossy(&u16s))
+    } else if raw.starts_with(&[0xFE, 0xFF]) {
+        let body = &raw[2..];
+        if body.len() % 2 != 0 {
+            return None;
+        }
+        let u16s: Vec<u16> = body
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        Some(String::from_utf16_lossy(&u16s))
+    } else {
+        let body = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+        Some(String::from_utf8_lossy(body).into_owned())
+    }
+}
+
+fn strip_ini_quotes(val: &str) -> String {
+    let trimmed = val.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Loads `[WillowHUD]` respawn dialog strings at runtime from the player's installed
+/// `WillowGame\Localization\INT\WillowGame.int` (falling back to [`RespawnDialogStrings::clean_room_fallback`]
+/// when the install or keys are absent; AGENTS.md rule 1; AI-assisted (Antigravity / Gemini 4 Neon)).
+pub fn load_respawn_localization(game_root: &Path) -> RespawnDialogStrings {
+    let candidates = [
+        game_root
+            .join("WillowGame")
+            .join("Localization")
+            .join("INT")
+            .join("WillowGame.int"),
+        game_root
+            .join("Localization")
+            .join("INT")
+            .join("WillowGame.int"),
+    ];
+    let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+        return RespawnDialogStrings::clean_room_fallback();
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return RespawnDialogStrings::clean_room_fallback();
+    };
+    if meta.len() == 0 || meta.len() > MAX_LOCALIZATION_BYTES {
+        return RespawnDialogStrings::clean_room_fallback();
+    }
+    let Ok(raw) = std::fs::read(&path) else {
+        return RespawnDialogStrings::clean_room_fallback();
+    };
+    let Some(text) = decode_ini_bytes(&raw) else {
+        return RespawnDialogStrings::clean_room_fallback();
+    };
+
+    let mut in_willow_hud = false;
+    let mut title: Option<String> = None;
+    let mut fee_body: Option<String> = None;
+    let mut waived_body: Option<String> = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = &line[1..line.len() - 1];
+            in_willow_hud = section.trim().eq_ignore_ascii_case("WillowHUD");
+            continue;
+        }
+        if !in_willow_hud {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let cleaned = strip_ini_quotes(val);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("RespawnDialogTitleString") {
+            title = Some(cleaned);
+        } else if key.eq_ignore_ascii_case("RespawnDialogString") {
+            fee_body = Some(cleaned);
+        } else if key.eq_ignore_ascii_case("RespawnDialogFeeWaivedString") {
+            waived_body = Some(cleaned);
+        }
+    }
+
+    let fb = RespawnDialogStrings::clean_room_fallback();
+    match (title, fee_body, waived_body) {
+        (Some(title), Some(fee_body_template), Some(fee_waived_body)) => RespawnDialogStrings {
+            title,
+            fee_body_template,
+            fee_waived_body,
+            from_game_install: true,
+        },
+        (t, f, w) => RespawnDialogStrings {
+            title: t.unwrap_or(fb.title),
+            fee_body_template: f.unwrap_or(fb.fee_body_template),
+            fee_waived_body: w.unwrap_or(fb.fee_waived_body),
+            from_game_install: false,
+        },
+    }
 }
 
 /// Host camera overlay offsets emitted by [`HostPlayDownRuntime::camera_overlay`] for knock-down
@@ -665,6 +910,10 @@ pub struct HostPlayDownConfig {
     pub bleed_out_anim_sec: f32,
     /// New-U reconstruction hold duration before completing respawn, seconds (default `RESPAWN_HOLD_DURATION as f32`).
     pub respawn_hold_sec: f32,
+    /// 3rd-person `Player_ReRez` materialization duration at the Fast Travel station after arrival,
+    /// seconds (default `HOST_PLAY_REREZ_DURATION_SEC` = `3.5`; configurable up to `5.0` matching live
+    /// `Player_ReRez`; **UNVERIFIED**).
+    pub rerez_duration_sec: f32,
     /// Second Wind banner / flash duration in seconds (default `2.5`, **UNVERIFIED**).
     pub second_wind_flash_sec: f32,
     /// Target New-U station coordinates in uu (finite default `[0.0, 0.0, 0.0]`; overridable per map).
@@ -685,6 +934,7 @@ impl Default for HostPlayDownConfig {
             ffyl_grace_downs: 0,
             bleed_out_anim_sec: HOST_PLAY_BLEED_OUT_ANIM_SEC,
             respawn_hold_sec: RESPAWN_HOLD_DURATION as f32,
+            rerez_duration_sec: HOST_PLAY_REREZ_DURATION_SEC,
             second_wind_flash_sec: HOST_PLAY_SECOND_WIND_FLASH_SEC,
             respawn_station_location: [0.0, 0.0, 0.0],
             respawn_station_rotation: Rotator::default(),
@@ -771,16 +1021,22 @@ fn standalone_station_obj_ref() -> ObjRef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostPlayDownRuntime {
     phase: DownPhase,
+    respawn_stage: RespawnStage,
     ffyl_remaining_sec: f32,
     ffyl_total_sec: f32,
     recent_downs: u32,
     time_since_last_down_sec: f32,
     phase_elapsed_sec: f32,
+    rerez_elapsed_sec: f32,
+    cost_notice_remaining_sec: f32,
     second_wind_flash_sec: f32,
     give_up_hold_sec: f32,
     respawn_flash_sec: f32,
     heartbeat_phase_rad: f64,
     respawn_count: u64,
+    respawn_cash_before_fee: u32,
+    respawn_strings: RespawnDialogStrings,
+    pending_cost_notice: Option<RespawnCostNotice>,
     config: HostPlayDownConfig,
 }
 
@@ -811,6 +1067,8 @@ impl HostPlayDownRuntime {
             sanitize_non_negative_f32(config.bleed_out_anim_sec, defaults.bleed_out_anim_sec);
         config.respawn_hold_sec =
             sanitize_non_negative_f32(config.respawn_hold_sec, defaults.respawn_hold_sec);
+        config.rerez_duration_sec =
+            sanitize_non_negative_f32(config.rerez_duration_sec, defaults.rerez_duration_sec);
         config.second_wind_flash_sec = sanitize_non_negative_f32(
             config.second_wind_flash_sec,
             defaults.second_wind_flash_sec,
@@ -823,16 +1081,22 @@ impl HostPlayDownRuntime {
         }
         Self {
             phase: DownPhase::Alive,
+            respawn_stage: RespawnStage::None,
             ffyl_remaining_sec: 0.0,
             ffyl_total_sec: 0.0,
             recent_downs: 0,
             time_since_last_down_sec: 0.0,
             phase_elapsed_sec: 0.0,
+            rerez_elapsed_sec: 0.0,
+            cost_notice_remaining_sec: 0.0,
             second_wind_flash_sec: 0.0,
             give_up_hold_sec: 0.0,
             respawn_flash_sec: 0.0,
             heartbeat_phase_rad: 0.0,
             respawn_count: 0,
+            respawn_cash_before_fee: 0,
+            respawn_strings: RespawnDialogStrings::clean_room_fallback(),
+            pending_cost_notice: None,
             config,
         }
     }
@@ -849,6 +1113,178 @@ impl HostPlayDownRuntime {
     /// Current down/respawn lifecycle phase.
     pub fn phase(&self) -> DownPhase {
         self.phase
+    }
+
+    /// Fine-grained New-U station respawn sequence stage (`None`, `Tunnel`, `ReMaterializing`, or
+    /// `PostArrivalCostNotice`; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host framing).
+    pub fn respawn_stage(&self) -> RespawnStage {
+        self.respawn_stage
+    }
+
+    /// Normalized `Player_ReRez` materialization progress in `0.0..=1.0` while in
+    /// [`RespawnStage::ReMaterializing`], or `0.0` in all other stages (**UNVERIFIED**).
+    pub fn rerez_progress(&self) -> f32 {
+        match self.respawn_stage {
+            RespawnStage::ReMaterializing { progress, .. } if progress.is_finite() => {
+                progress.clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Configures localized `Reconstruction` dialog strings read at runtime from the player's
+    /// installed `WillowGame.int` (defaults to [`RespawnDialogStrings::clean_room_fallback`]).
+    pub fn set_respawn_localization(&mut self, strings: RespawnDialogStrings) {
+        self.respawn_strings = strings;
+    }
+
+    /// Records the player's cash balance prior to charging the 7% New-U reconstruction fee so the
+    /// one-shot [`RespawnCostNotice`] emitted on `ShowRespawnDialog` carries exact `fee` and
+    /// `remaining_cash` values.
+    pub fn set_respawn_cash_before_fee(&mut self, cash: u32) {
+        self.respawn_cash_before_fee = cash;
+    }
+
+    /// Emits the one-shot post-arrival `Reconstruction` cost notice (`7.0 s`) once when
+    /// `ShowRespawnDialog` fires (`ReMaterializing -> PostArrivalCostNotice`).
+    pub fn take_respawn_cost_notice(&mut self) -> Option<RespawnCostNotice> {
+        self.pending_cost_notice.take()
+    }
+
+    /// Reads BL2's `WillowGame\Localization\INT\WillowGame.int` `[WillowHUD]` respawn strings at
+    /// runtime with a neutral clean-room fallback when the install is absent (AGENTS.md rule 1).
+    pub fn load_respawn_localization(game_root: &Path) -> RespawnDialogStrings {
+        load_respawn_localization(game_root)
+    }
+
+    /// Computes BL2's station-respawn 32% ammo pool refill (`min(max, current + trunc(0.32 * max))`
+    /// in single precision, never lowering `current`; `docs/verification/COMBAT_DOWN_RESPAWN.md`,
+    /// **UNVERIFIED** live).
+    pub fn compute_respawn_ammo_refill(current: i32, max: i32) -> i32 {
+        compute_respawn_ammo_refill(current, max)
+    }
+
+    /// Computes the 3rd-person Sanctuary rotunda camera pose `(location, yaw_rad, pitch_rad)` during
+    /// [`RespawnStage::ReMaterializing`], framing Maya at `exit_loc` with `station_loc` behind her
+    /// and smoothly zooming into `eye_loc` / `exit_yaw_rad` over the final `0.5 s` (**UNVERIFIED**
+    /// host visual approximation; AI-assisted (Antigravity / Gemini 4 Neon)).
+    ///
+    /// Returns `None` outside [`RespawnStage::ReMaterializing`] or when any coordinate/angle is non-finite.
+    pub fn rerez_camera_pose(
+        &self,
+        station_loc: [f32; 3],
+        exit_loc: [f32; 3],
+        exit_yaw_rad: f32,
+        eye_loc: [f32; 3],
+    ) -> Option<([f32; 3], f32, f32)> {
+        let RespawnStage::ReMaterializing {
+            progress,
+            camera_zoom_blend,
+        } = self.respawn_stage
+        else {
+            return None;
+        };
+        if !station_loc.iter().all(|v| v.is_finite())
+            || !exit_loc.iter().all(|v| v.is_finite())
+            || !eye_loc.iter().all(|v| v.is_finite())
+            || !exit_yaw_rad.is_finite()
+        {
+            return None;
+        }
+        let p = if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let blend = if camera_zoom_blend.is_finite() {
+            let u = camera_zoom_blend.clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        } else {
+            0.0
+        };
+
+        // Outward direction from FastTravelStation behind Maya toward the rotunda foreground.
+        let dx = f64::from(exit_loc[0]) - f64::from(station_loc[0]);
+        let dy = f64::from(exit_loc[1]) - f64::from(station_loc[1]);
+        let dist_xy = ow_core::num::sqrt_f64(dx * dx + dy * dy);
+        let (out_x, out_y) = if dist_xy > 1.0 {
+            (dx / dist_xy, dy / dist_xy)
+        } else {
+            (
+                ow_core::num::cos_f64(f64::from(exit_yaw_rad)),
+                ow_core::num::sin_f64(f64::from(exit_yaw_rad)),
+            )
+        };
+        // Slight three-quarter right offset so both Maya and FastTravelStation_0 behind her read clearly.
+        let right_x = -out_y;
+        let right_y = out_x;
+
+        let forward_dist = 195.0 - 20.0 * f64::from(p);
+        let side_offset = 32.0 * (1.0 - 0.35 * f64::from(p));
+        let cam_z_offset = 92.0 - 8.0 * f64::from(p);
+
+        let cam_3p = [
+            f64::from(exit_loc[0]) + out_x * forward_dist + right_x * side_offset,
+            f64::from(exit_loc[1]) + out_y * forward_dist + right_y * side_offset,
+            f64::from(exit_loc[2]) + cam_z_offset,
+        ];
+        let target = [
+            f64::from(exit_loc[0]),
+            f64::from(exit_loc[1]),
+            f64::from(exit_loc[2]) + 58.0,
+        ];
+        let look_x = target[0] - cam_3p[0];
+        let look_y = target[1] - cam_3p[1];
+        let look_z = target[2] - cam_3p[2];
+        let horiz = ow_core::num::sqrt_f64(look_x * look_x + look_y * look_y).max(1e-3);
+        let yaw_3p = ow_core::num::atan2_f64(look_y, look_x);
+        let pitch_3p = ow_core::num::atan2_f64(look_z, horiz).clamp(-1.2, 1.2);
+
+        let b = f64::from(blend);
+        let cam_loc = [
+            (cam_3p[0] + (f64::from(eye_loc[0]) - cam_3p[0]) * b) as f32,
+            (cam_3p[1] + (f64::from(eye_loc[1]) - cam_3p[1]) * b) as f32,
+            (cam_3p[2] + (f64::from(eye_loc[2]) - cam_3p[2]) * b) as f32,
+        ];
+        // Shortest-arc angular interpolation from 3rd-person look-back yaw to 1st-person exit_yaw_rad.
+        let mut delta_yaw = (f64::from(exit_yaw_rad) - yaw_3p) % std::f64::consts::TAU;
+        if delta_yaw > std::f64::consts::PI {
+            delta_yaw -= std::f64::consts::TAU;
+        } else if delta_yaw < -std::f64::consts::PI {
+            delta_yaw += std::f64::consts::TAU;
+        }
+        let cam_yaw = (yaw_3p + delta_yaw * b) as f32;
+        let cam_pitch = (pitch_3p * (1.0 - b)) as f32;
+
+        if cam_loc.iter().all(|v| v.is_finite()) && cam_yaw.is_finite() && cam_pitch.is_finite() {
+            Some((cam_loc, cam_yaw, cam_pitch))
+        } else {
+            None
+        }
+    }
+
+    /// Deterministically enters [`RespawnStage::ReMaterializing`] at `progress = 0.0` for scripted
+    /// screenshot verification of the 3rd-person `Player_ReRez` station materialization stage
+    /// (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn force_rerez_stage(&mut self) {
+        if self.config.rerez_duration_sec <= 0.0 {
+            self.config.rerez_duration_sec = HOST_PLAY_REREZ_DURATION_SEC;
+        }
+        self.phase = DownPhase::Alive;
+        self.respawn_stage = RespawnStage::ReMaterializing {
+            progress: 0.0,
+            camera_zoom_blend: 0.0,
+        };
+        self.phase_elapsed_sec = 0.0;
+        self.rerez_elapsed_sec = 0.0;
+        self.cost_notice_remaining_sec = 0.0;
+        self.ffyl_remaining_sec = 0.0;
+        self.ffyl_total_sec = 0.0;
+        self.give_up_hold_sec = 0.0;
+        self.second_wind_flash_sec = 0.0;
+        self.respawn_flash_sec = 0.0;
+        self.heartbeat_phase_rad = 0.0;
+        self.pending_cost_notice = None;
     }
 
     /// Movement, camera, and input constraints for the current phase (delegates to [`DownConstraints::for_phase`],
@@ -1020,23 +1456,29 @@ impl HostPlayDownRuntime {
                             edge_tint_strength: 0.45 * pulse,
                             flash_rgb: [0.78, 0.96, 1.0],
                             flash_alpha: 0.55 * pulse,
+                            new_u_tunnel_alpha: 0.0,
+                            new_u_tunnel_time: 0.0,
+                            rerez_flash_alpha: 0.0,
                         }
                     } else {
                         DownPostProcessParams::default()
                     }
-                } else if self.respawn_flash_sec > 0.0 {
-                    // Crisp decaying cyan-blue digistruct flash right after New-U arrival (UNVERIFIED).
+                } else if matches!(self.respawn_stage, RespawnStage::ReMaterializing { .. }) {
+                    // 3rd-person Player_ReRez at the Fast Travel station: full-color Sanctuary rotunda,
+                    // tunnel off, subtle cyan holographic arrival bloom decaying 0.55 -> 0.0 over 0.7 s (UNVERIFIED).
+                    let decay = (1.0 - self.rerez_elapsed_sec / HOST_PLAY_REREZ_FLASH_SEC).clamp(0.0, 1.0);
+                    let rerez_flash = 0.55 * decay * decay;
+                    DownPostProcessParams {
+                        rerez_flash_alpha: rerez_flash,
+                        ..DownPostProcessParams::default()
+                    }
+                } else if self.respawn_flash_sec > 0.0 && self.config.rerez_duration_sec <= 0.0 {
+                    // Fallback cyan-blue arrival bloom when ReMaterializing duration is explicitly configured to 0.0 (UNVERIFIED).
                     let decay = (self.respawn_flash_sec / HOST_PLAY_RESPAWN_FLASH_SEC).clamp(0.0, 1.0);
                     let pulse = decay * decay;
                     DownPostProcessParams {
-                        desaturation: 0.0,
-                        world_gain: 1.0,
-                        tunnel_vignette: 0.0,
-                        blur_strength: 0.0,
-                        edge_tint_rgb: [0.15, 0.72, 1.0],
-                        edge_tint_strength: 0.50 * pulse,
-                        flash_rgb: [0.35, 0.82, 1.0],
-                        flash_alpha: 0.65 * pulse,
+                        rerez_flash_alpha: 0.55 * pulse,
+                        ..DownPostProcessParams::default()
                     }
                 } else {
                     DownPostProcessParams::default()
@@ -1090,6 +1532,9 @@ impl HostPlayDownRuntime {
                     edge_tint_strength,
                     flash_rgb: [0.0, 0.0, 0.0],
                     flash_alpha,
+                    new_u_tunnel_alpha: 0.0,
+                    new_u_tunnel_time: 0.0,
+                    rerez_flash_alpha: 0.0,
                 }
             }
             DownPhase::BleedingOut => {
@@ -1113,22 +1558,36 @@ impl HostPlayDownRuntime {
                     edge_tint_strength: lerp(0.28, 0.0, p),
                     flash_rgb: [0.0, 0.0, 0.0],
                     flash_alpha: lerp(0.0, 0.94, fade_t),
+                    new_u_tunnel_alpha: 0.0,
+                    new_u_tunnel_time: 0.0,
+                    rerez_flash_alpha: 0.0,
                 }
             }
             DownPhase::Respawning => {
-                // Deep dark cyan-blue New-U reconstruction look + rising cyan-white arrival flash (UNVERIFIED).
-                let p = self.phase_progress();
-                let pulse = 0.5
-                    + 0.5 * (ow_core::num::sin_f64(f64::from(t) * std::f64::consts::TAU * 2.2) as f32);
+                // 3.0 s holding-cell electric cobalt-blue New-U hyperspace wormhole tunnel:
+                // smoothly ramps in (0..0.25 s) to full 1.0 replacement, then transitions into
+                // cyan holographic arrival bloom over the final 0.22 s (UNVERIFIED).
+                let elapsed = self.phase_elapsed_sec();
+                let hold = self.config.respawn_hold_sec.max(0.01);
+                let fade_in_w = (hold * 0.25).min(0.25).max(0.01);
+                let fade_out_w = (hold * 0.22).min(0.22).max(0.01);
+                let fade_in = smoothstep01(elapsed / fade_in_w);
+                let fade_out = 1.0 - smoothstep01((elapsed - (hold - fade_out_w)) / fade_out_w);
+                let tunnel_alpha = (fade_in * fade_out).clamp(0.0, 1.0);
+                let exit_bloom = smoothstep01((elapsed - (hold - fade_out_w)) / fade_out_w) * 0.55;
+                let tunnel_time = if t > 0.0 { t } else { elapsed };
                 DownPostProcessParams {
                     desaturation: 1.0,
-                    world_gain: 0.08,
-                    tunnel_vignette: 0.92,
-                    blur_strength: 0.25,
-                    edge_tint_rgb: [0.12, 0.70, 1.0],
-                    edge_tint_strength: lerp(0.35, 0.68, pulse),
-                    flash_rgb: [lerp(0.18, 0.72, p), lerp(0.68, 0.95, p), 1.0],
-                    flash_alpha: lerp(0.15, 0.78, p * p),
+                    world_gain: 0.05,
+                    tunnel_vignette: 0.90,
+                    blur_strength: 0.0,
+                    edge_tint_rgb: [0.04, 0.22, 1.0],
+                    edge_tint_strength: 0.35 * (1.0 - tunnel_alpha),
+                    flash_rgb: [0.22, 0.84, 1.0],
+                    flash_alpha: 0.0,
+                    new_u_tunnel_alpha: tunnel_alpha,
+                    new_u_tunnel_time: tunnel_time,
+                    rerez_flash_alpha: exit_bloom,
                 }
             }
         };
@@ -1232,12 +1691,16 @@ impl HostPlayDownRuntime {
             return HostPlayDownEvent::default();
         }
         self.phase = DownPhase::Alive;
+        self.respawn_stage = RespawnStage::None;
         self.ffyl_remaining_sec = 0.0;
         self.ffyl_total_sec = 0.0;
         self.phase_elapsed_sec = 0.0;
+        self.rerez_elapsed_sec = 0.0;
+        self.cost_notice_remaining_sec = 0.0;
         self.give_up_hold_sec = 0.0;
         self.respawn_flash_sec = 0.0;
         self.heartbeat_phase_rad = 0.0;
+        self.pending_cost_notice = None;
         self.second_wind_flash_sec = self.config.second_wind_flash_sec;
         HostPlayDownEvent {
             second_wind: Some((SECOND_WIND_HEALTH_FRACTION, SECOND_WIND_SHIELD_FRACTION)),
@@ -1258,22 +1721,56 @@ impl HostPlayDownRuntime {
 
         let mut event = HostPlayDownEvent::default();
         let mut remaining_dt = dt;
-        // At most 4 transitions are possible in one step: Downed -> BleedingOut -> Respawning -> Alive.
-        for _ in 0..4 {
+        // At most 6 transitions are possible in one step:
+        // Downed -> BleedingOut -> Respawning (Tunnel) -> Alive (ReMaterializing -> PostArrivalCostNotice -> None).
+        for _ in 0..8 {
             match self.phase {
                 DownPhase::Alive => {
                     if remaining_dt > 0.0 {
                         self.respawn_flash_sec = (self.respawn_flash_sec - remaining_dt).max(0.0);
                     }
-                    if self.recent_downs > 0 && remaining_dt > 0.0 {
-                        self.time_since_last_down_sec = (self.time_since_last_down_sec + remaining_dt)
-                            .min(self.config.ffyl_decay_reset_sec);
-                        if self.time_since_last_down_sec >= self.config.ffyl_decay_reset_sec {
-                            self.recent_downs = 0;
-                            self.time_since_last_down_sec = 0.0;
+                    match self.respawn_stage {
+                        RespawnStage::ReMaterializing { .. } => {
+                            let dur = self.config.rerez_duration_sec.max(0.0);
+                            let needed = (dur - self.rerez_elapsed_sec).max(0.0);
+                            if remaining_dt >= needed {
+                                remaining_dt = (remaining_dt - needed).max(0.0);
+                                self.rerez_elapsed_sec = dur;
+                                self.enter_post_arrival_cost_notice();
+                            } else {
+                                self.rerez_elapsed_sec += remaining_dt;
+                                self.respawn_stage = self.compute_rerez_stage();
+                                break;
+                            }
+                        }
+                        RespawnStage::PostArrivalCostNotice => {
+                            if remaining_dt >= self.cost_notice_remaining_sec {
+                                remaining_dt = (remaining_dt - self.cost_notice_remaining_sec).max(0.0);
+                                self.cost_notice_remaining_sec = 0.0;
+                                self.respawn_stage = RespawnStage::None;
+                            } else {
+                                self.cost_notice_remaining_sec =
+                                    (self.cost_notice_remaining_sec - remaining_dt).max(0.0);
+                                break;
+                            }
+                        }
+                        RespawnStage::Tunnel => {
+                            // Invariant guard: `Tunnel` only runs during `DownPhase::Respawning`.
+                            self.respawn_stage = RespawnStage::None;
+                        }
+                        RespawnStage::None => {
+                            if self.recent_downs > 0 && remaining_dt > 0.0 {
+                                self.time_since_last_down_sec =
+                                    (self.time_since_last_down_sec + remaining_dt)
+                                        .min(self.config.ffyl_decay_reset_sec);
+                                if self.time_since_last_down_sec >= self.config.ffyl_decay_reset_sec {
+                                    self.recent_downs = 0;
+                                    self.time_since_last_down_sec = 0.0;
+                                }
+                            }
+                            break;
                         }
                     }
-                    break;
                 }
                 DownPhase::Downed => {
                     if remaining_dt >= self.ffyl_remaining_sec {
@@ -1305,6 +1802,7 @@ impl HostPlayDownRuntime {
                     if remaining_dt >= needed {
                         remaining_dt = (remaining_dt - needed).max(0.0);
                         self.phase = DownPhase::Respawning;
+                        self.respawn_stage = RespawnStage::Tunnel;
                         self.phase_elapsed_sec = 0.0;
                     } else {
                         self.phase_elapsed_sec += remaining_dt;
@@ -1312,6 +1810,7 @@ impl HostPlayDownRuntime {
                     }
                 }
                 DownPhase::Respawning => {
+                    self.respawn_stage = RespawnStage::Tunnel;
                     let needed = (self.config.respawn_hold_sec - self.phase_elapsed_sec).max(0.0);
                     if remaining_dt >= needed {
                         remaining_dt = (remaining_dt - needed).max(0.0);
@@ -1324,6 +1823,15 @@ impl HostPlayDownRuntime {
                         self.give_up_hold_sec = 0.0;
                         self.respawn_flash_sec = HOST_PLAY_RESPAWN_FLASH_SEC;
                         self.respawn_count = self.respawn_count.saturating_add(1);
+                        self.rerez_elapsed_sec = 0.0;
+                        if self.config.rerez_duration_sec > 0.0 {
+                            self.respawn_stage = RespawnStage::ReMaterializing {
+                                progress: 0.0,
+                                camera_zoom_blend: 0.0,
+                            };
+                        } else {
+                            self.enter_post_arrival_cost_notice();
+                        }
                         event.respawn_handoff = Some(self.build_respawn_handoff());
                         event.respawn_restore_fractions = Some((
                             self.config.down_config.respawn_health_fraction,
@@ -1337,6 +1845,35 @@ impl HostPlayDownRuntime {
             }
         }
         event
+    }
+
+    fn compute_rerez_stage(&self) -> RespawnStage {
+        let dur = self.config.rerez_duration_sec.max(1e-4);
+        let progress = (self.rerez_elapsed_sec / dur).clamp(0.0, 1.0);
+        let zoom_window = HOST_PLAY_REREZ_ZOOM_SEC.min(dur).max(1e-4);
+        let zoom_start = (dur - zoom_window).max(0.0);
+        let raw_zoom = ((self.rerez_elapsed_sec - zoom_start) / zoom_window).clamp(0.0, 1.0);
+        let camera_zoom_blend = raw_zoom * raw_zoom * (3.0 - 2.0 * raw_zoom);
+        RespawnStage::ReMaterializing {
+            progress,
+            camera_zoom_blend,
+        }
+    }
+
+    fn enter_post_arrival_cost_notice(&mut self) {
+        self.respawn_stage = RespawnStage::PostArrivalCostNotice;
+        self.cost_notice_remaining_sec = HOST_PLAY_COST_NOTICE_DURATION_SEC;
+        let fee = compute_new_u_fee(self.respawn_cash_before_fee);
+        let remaining_cash = self.respawn_cash_before_fee.saturating_sub(fee);
+        let title = self.respawn_strings.title.clone();
+        let body = self.respawn_strings.format_body(fee);
+        self.pending_cost_notice = Some(RespawnCostNotice {
+            fee,
+            remaining_cash,
+            title,
+            body,
+            duration_sec: HOST_PLAY_COST_NOTICE_DURATION_SEC,
+        });
     }
 
     /// Deterministically forces the player into FFYL (`Alive -> Downed`) for testing and `--play-script`.
@@ -1354,15 +1891,19 @@ impl HostPlayDownRuntime {
         let duration = (f64::from(self.config.base_ffyl_duration_sec) - decay)
             .max(f64::from(self.config.min_ffyl_duration_sec)) as f32;
         self.phase = DownPhase::Downed;
+        self.respawn_stage = RespawnStage::None;
         self.ffyl_total_sec = duration;
         self.ffyl_remaining_sec = duration;
         self.recent_downs = self.recent_downs.saturating_add(1);
         self.time_since_last_down_sec = 0.0;
         self.phase_elapsed_sec = 0.0;
+        self.rerez_elapsed_sec = 0.0;
+        self.cost_notice_remaining_sec = 0.0;
         self.second_wind_flash_sec = 0.0;
         self.give_up_hold_sec = 0.0;
         self.respawn_flash_sec = 0.0;
         self.heartbeat_phase_rad = 0.0;
+        self.pending_cost_notice = None;
         HostPlayDownEvent {
             entered_ffyl: true,
             ..HostPlayDownEvent::default()

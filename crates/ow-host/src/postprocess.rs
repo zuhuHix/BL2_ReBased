@@ -59,9 +59,9 @@ const BLOOM_PARAMS_BYTES: u64 = 32;
 /// Bytes of `SsaoParams` uniform (`2 x vec4<f32>`).
 const SSAO_PARAMS_BYTES: u64 = 32;
 
-/// Bytes of `ResolveParams` uniform (`13 x vec4<f32>`: 8 HDR/grade/ink rows + 2 inventory backdrop
-/// rows + 3 FFYL/bleed-out/New-U down post-process rows).
-const RESOLVE_PARAMS_BYTES: u64 = 208;
+/// Bytes of `ResolveParams` uniform (`14 x vec4<f32>`: 8 HDR/grade/ink rows + 2 inventory backdrop
+/// rows + 4 FFYL/bleed-out/New-U tunnel/ReRez post-process rows).
+const RESOLVE_PARAMS_BYTES: u64 = 224;
 
 /// Default post-tonemap world brightness gain while the Inventory / Compare overlay is open (`UNVERIFIED`).
 pub const DEFAULT_INVENTORY_WORLD_GAIN: f32 = 0.60;
@@ -315,6 +315,8 @@ struct ResolveParams {
     down_edge: vec4<f32>,
     // xyz = flash_rgb, w = flash_alpha (UNVERIFIED)
     down_flash: vec4<f32>,
+    // x = new_u_tunnel_alpha (0..1), y = new_u_tunnel_time (sec), z = rerez_flash_alpha (0..1), w = unused (UNVERIFIED)
+    down_tunnel: vec4<f32>,
 };
 
 @group(0) @binding(0) var scene_color: texture_2d<f32>;
@@ -619,11 +621,110 @@ fn apply_inventory_backdrop(linear_rgb: vec3<f32>, uv: vec2<f32>, frag_xy: vec2<
     return srgb_to_linear_approx(clamp(srgb, vec3<f32>(0.0), vec3<f32>(1.0)));
 }
 
-// Post-tonemap Fight-For-Your-Life (FFYL), bleed-out death-cam, Second Wind, and New-U
-// reconstruction grading, progressive radial tunnel vignette, outer rim pulse tint, and
-// full-screen fade/flash overlay (UNVERIFIED host visual approximation; AI-assisted
-// (Antigravity / Gemini 4 Neon)). Only invoked when down post-process is active (zero pixel
-// cost while healthy).
+// Deterministic 2D hash for procedural New-U wormhole streaks and digital blocks (UNVERIFIED).
+fn tunnel_hash21(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(123.34, 456.21));
+    let d = dot(q, q + vec2<f32>(45.32, 45.32));
+    return fract(d * (q.x + q.y));
+}
+
+// Procedural electric cobalt-blue New-U hyperspace digital data wormhole tunnel rendered during the
+// 3.0 s holding-cell respawn phase (UNVERIFIED host visual approximation; AI-assisted
+// (Antigravity / Gemini 4 Neon)). Outputs sRGB in [0, 1].
+fn render_new_u_tunnel(uv: vec2<f32>, t: f32) -> vec3<f32> {
+    let center = vec2<f32>(0.5 + 0.04 * sin(t * 1.3), 0.5 + 0.03 * cos(t * 1.1));
+    let aspect = pp.size_near_ink.x / max(pp.size_near_ink.y, 1.0);
+    let p = vec2<f32>((uv.x - center.x) * aspect, uv.y - center.y);
+    let r = length(p);
+    let base_angle = atan2(p.y, p.x);
+
+    // Log-polar tunnel depth rushing fast toward the camera with gentle curved vortex twist.
+    let inv_depth = 1.6 / (r + 0.06);
+    let z = inv_depth - t * 5.2;
+    let swirl = base_angle + 0.24 * sin(inv_depth * 0.42 - t * 1.7) + t * 0.48;
+    let u_ang = fract(swirl / 6.2831853 + 0.5);
+
+    // Electric cobalt-blue (#0A2FFF), bright cyan (#2CC8FF), and hot white-blue (#E8F8FF) palette.
+    let deep_navy = vec3<f32>(0.012, 0.035, 0.220);
+    let cobalt = vec3<f32>(0.039, 0.184, 1.000);
+    let cyan = vec3<f32>(0.173, 0.784, 1.000);
+    let white_blue = vec3<f32>(0.910, 0.973, 1.000);
+
+    // Wall fade hides polar aliasing right at the bright center while keeping outer tunnel rich.
+    let wall_mask = smoothstep(0.03, 0.28, r);
+    let radial_depth = clamp(r * 1.35, 0.0, 1.0);
+    var col = mix(cobalt * 0.85, deep_navy, radial_depth * 0.72);
+
+    // 1. Curved spinning tunnel walls + angular ribbed structural rails.
+    let major_ribs = pow(0.5 + 0.5 * cos(swirl * 12.0 + sin(z * 0.85) * 0.55), 3.0);
+    let fine_rails = pow(0.5 + 0.5 * cos(swirl * 36.0 - t * 1.4), 6.0);
+    col = col + cobalt * (major_ribs * 0.48 * wall_mask);
+    col = col + cyan * (fine_rails * 0.32 * wall_mask);
+
+    // 2. High-speed radial cobalt/cyan streaming data streaks (two layered angular frequencies).
+    let s1_coord = vec2<f32>(u_ang * 44.0, z * 1.35);
+    let s1_id = floor(s1_coord);
+    let s1_f = fract(s1_coord);
+    let s1_rnd = tunnel_hash21(s1_id);
+    let s1_gate = smoothstep(0.42, 0.96, s1_rnd);
+    let s1_lane = exp(-pow((s1_f.x - 0.5) * 4.8, 2.0));
+    let s1_dash = smoothstep(0.05, 0.25, s1_f.y) * (1.0 - smoothstep(0.65, 0.98, s1_f.y));
+    let streak1 = s1_gate * s1_lane * s1_dash * wall_mask;
+
+    let s2_coord = vec2<f32>(u_ang * 88.0 + 0.37, z * 2.4 - t * 2.6);
+    let s2_id = floor(s2_coord);
+    let s2_f = fract(s2_coord);
+    let s2_rnd = tunnel_hash21(s2_id + vec2<f32>(19.7, 7.3));
+    let s2_gate = smoothstep(0.58, 0.98, s2_rnd);
+    let s2_lane = exp(-pow((s2_f.x - 0.5) * 5.6, 2.0));
+    let s2_dash = smoothstep(0.08, 0.28, s2_f.y) * (1.0 - smoothstep(0.58, 0.95, s2_f.y));
+    let streak2 = s2_gate * s2_lane * s2_dash * wall_mask;
+
+    col = col + mix(cobalt, cyan, 0.65) * (streak1 * 1.10);
+    col = col + mix(cyan, white_blue, 0.60) * (streak2 * 0.95);
+
+    // 3. Bright concentric hyperspace warp rings pulsing outward toward the camera.
+    let ring_primary = exp(-pow((fract(z * 0.55) - 0.5) * 9.5, 2.0));
+    let ring_secondary = exp(-pow((fract(z * 1.30 + 0.35) - 0.5) * 14.0, 2.0)) * 0.55;
+    let ring_ang_mod = 0.68 + 0.32 * sin(swirl * 6.0 + z * 1.1);
+    col = col + mix(cobalt, cyan, 0.78) * ((ring_primary * 0.72 + ring_secondary * 0.45) * ring_ang_mod * wall_mask);
+    col = col + white_blue * (pow(ring_primary, 3.0) * 0.35 * wall_mask);
+
+    // 4. Floating translucent blue digital squares / glitch blocks rushing outward along the tunnel.
+    let sq1_coord = vec2<f32>(u_ang * 20.0, inv_depth * 1.15 - t * 3.2);
+    let sq1_id = floor(sq1_coord);
+    let sq1_f = fract(sq1_coord) - vec2<f32>(0.5, 0.5);
+    let sq1_rnd = tunnel_hash21(sq1_id + vec2<f32>(41.2, 13.9));
+    let sq1_size = mix(0.14, 0.34, fract(sq1_rnd * 17.3));
+    let sq1_box = 1.0 - smoothstep(sq1_size - 0.04, sq1_size + 0.04, max(abs(sq1_f.x), abs(sq1_f.y)));
+    let sq1_active = step(0.74, sq1_rnd) * sq1_box * smoothstep(0.08, 0.42, r);
+
+    let sq2_coord = vec2<f32>(u_ang * 34.0 + 0.5, inv_depth * 1.75 - t * 4.5);
+    let sq2_id = floor(sq2_coord);
+    let sq2_f = fract(sq2_coord) - vec2<f32>(0.5, 0.5);
+    let sq2_rnd = tunnel_hash21(sq2_id + vec2<f32>(83.1, 29.4));
+    let sq2_size = mix(0.12, 0.28, fract(sq2_rnd * 23.7));
+    let sq2_box = 1.0 - smoothstep(sq2_size - 0.04, sq2_size + 0.04, max(abs(sq2_f.x), abs(sq2_f.y)));
+    let sq2_active = step(0.80, sq2_rnd) * sq2_box * smoothstep(0.10, 0.45, r);
+
+    col = mix(col, mix(cyan, white_blue, 0.45), clamp(sq1_active * 0.62, 0.0, 0.72));
+    col = col + white_blue * (sq2_active * 0.55);
+
+    // 5. Intense cyan-white vortex core glow + subtle outer cobalt edge framing.
+    let core_pulse = 0.90 + 0.10 * sin(t * 7.2);
+    let inner_halo = exp(-r * 2.6) * 0.75 * core_pulse;
+    let hot_core = exp(-r * 6.8) * 1.25 * core_pulse;
+    col = col + cyan * inner_halo + white_blue * hot_core;
+
+    // Gentle outer depth framing so tunnel walls stay vivid cobalt without clipping flat.
+    let edge_frame = 1.0 - 0.22 * smoothstep(0.55, 1.15, r);
+    return clamp(col * edge_frame, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Post-tonemap Fight-For-Your-Life (FFYL), bleed-out death-cam, Second Wind, New-U wormhole
+// tunnel, and Player_ReRez holographic arrival post-process (UNVERIFIED host visual approximation;
+// AI-assisted (Antigravity / Gemini 4 Neon)). Only invoked when down post-process is active (zero
+// pixel cost while healthy).
 fn apply_down_post_process(linear_rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
     // 1. Convert linear -> sRGB approx (matching apply_inventory_backdrop).
     var srgb = linear_to_srgb_approx(linear_rgb);
@@ -662,14 +763,34 @@ fn apply_down_post_process(linear_rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
         srgb = mix(srgb, edge_rgb, rim_factor * edge_str);
     }
 
-    // 6. Full-screen flash / fade mix (death-cam black fade, Second Wind burst, New-U flash).
+    // 6. Full-screen flash / fade mix (death-cam black fade, Second Wind burst, New-U transition).
     let flash_a = clamp(pp.down_flash.w, 0.0, 1.0);
     if (flash_a > 1e-4) {
         let flash_rgb = clamp(pp.down_flash.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
         srgb = mix(srgb, flash_rgb, flash_a);
     }
 
-    // 7. Convert back sRGB -> linear approx (matching apply_inventory_backdrop).
+    // 7. Procedural cobalt-blue New-U hyperspace wormhole tunnel (replaces holding-cell scene at >= 0.99).
+    let new_u_alpha = clamp(pp.down_tunnel.x, 0.0, 1.0);
+    if (new_u_alpha > 1e-4) {
+        let wormhole_srgb = render_new_u_tunnel(uv, pp.down_tunnel.y);
+        srgb = select(mix(srgb, wormhole_srgb, new_u_alpha), wormhole_srgb, new_u_alpha >= 0.99);
+    }
+
+    // 8. Bright cyan holographic Player_ReRez arrival bloom at the Fast Travel station (UNVERIFIED).
+    let rerez_a = clamp(pp.down_tunnel.z, 0.0, 1.0);
+    if (rerez_a > 1e-4) {
+        let bloom_rgb = vec3<f32>(0.22, 0.84, 1.0);
+        let radial_w = 0.55 + 0.45 * exp(-r2 * 3.0);
+        srgb = mix(srgb, bloom_rgb, clamp(rerez_a * radial_w, 0.0, 0.85));
+        srgb = clamp(
+            srgb + vec3<f32>(0.10, 0.48, 0.68) * (rerez_a * 0.32),
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
+    }
+
+    // 9. Convert back sRGB -> linear approx (matching apply_inventory_backdrop).
     return srgb_to_linear_approx(clamp(srgb, vec3<f32>(0.0), vec3<f32>(1.0)));
 }
 "#;
@@ -749,7 +870,9 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         || pp.down_grade.y > 1e-4
         || pp.down_grade.z > 1e-4
         || pp.down_edge.w > 1e-4
-        || pp.down_flash.w > 1e-4;
+        || pp.down_flash.w > 1e-4
+        || pp.down_tunnel.x > 1e-4
+        || pp.down_tunnel.z > 1e-4;
     if (down_active) {
         rgb = apply_down_post_process(rgb, in.uv);
     }
@@ -956,6 +1079,16 @@ pub struct DownPostProcessParams {
     pub flash_rgb: [f32; 3],
     /// Full-screen flash / fade overlay alpha in `0.0..=1.0`.
     pub flash_alpha: f32,
+    /// Full-screen procedural cobalt-blue New-U hyperspace wormhole tunnel alpha in `0.0..=1.0`
+    /// (`0.0` outside the holding-cell tunnel; `>= 0.99` replaces the hidden holding-cell scene;
+    /// **UNVERIFIED**).
+    pub new_u_tunnel_alpha: f32,
+    /// Monotonic time in seconds driving the New-U wormhole vortex spin, radial streaming data
+    /// streaks, concentric warp rings, and floating blue digital squares (**UNVERIFIED**).
+    pub new_u_tunnel_time: f32,
+    /// Bright cyan holographic arrival bloom alpha in `0.0..=1.0` as Maya materializes during
+    /// 3rd-person `Player_ReRez` at the Fast Travel station (**UNVERIFIED**).
+    pub rerez_flash_alpha: f32,
 }
 
 impl Default for DownPostProcessParams {
@@ -969,15 +1102,24 @@ impl Default for DownPostProcessParams {
             edge_tint_strength: 0.0,
             flash_rgb: [0.0, 0.0, 0.0],
             flash_alpha: 0.0,
+            new_u_tunnel_alpha: 0.0,
+            new_u_tunnel_time: 0.0,
+            rerez_flash_alpha: 0.0,
         }
     }
 }
 
 impl DownPostProcessParams {
     /// Returns a clamped, finite copy safe for GPU uniform packing (replaces non-finite inputs
-    /// with their neutral default and clamps every channel/strength to `0.0..=1.0`).
+    /// with their neutral default, clamps every channel/strength to `0.0..=1.0`, and bounds
+    /// `new_u_tunnel_time` to `0.0..=1_000_000.0`).
     pub fn sanitized(self) -> Self {
         let clamp01 = |v: f32, fb: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { fb };
+        let tunnel_time = if self.new_u_tunnel_time.is_finite() && self.new_u_tunnel_time >= 0.0 {
+            self.new_u_tunnel_time.min(1_000_000.0)
+        } else {
+            0.0
+        };
         Self {
             desaturation: clamp01(self.desaturation, 0.0),
             world_gain: clamp01(self.world_gain, 1.0),
@@ -995,11 +1137,15 @@ impl DownPostProcessParams {
                 clamp01(self.flash_rgb[2], 0.0),
             ],
             flash_alpha: clamp01(self.flash_alpha, 0.0),
+            new_u_tunnel_alpha: clamp01(self.new_u_tunnel_alpha, 0.0),
+            new_u_tunnel_time: tunnel_time,
+            rerez_flash_alpha: clamp01(self.rerez_flash_alpha, 0.0),
         }
     }
 
-    /// Returns `true` when any down post-process effect (grading, vignette, blur, rim tint, or
-    /// full-screen flash) is active above the shader cutoff (`1e-4`).
+    /// Returns `true` when any down post-process effect (grading, vignette, blur, rim tint,
+    /// full-screen flash, New-U wormhole tunnel, or `Player_ReRez` bloom) is active above the
+    /// shader cutoff (`1e-4`).
     pub fn is_active(&self) -> bool {
         let s = self.sanitized();
         (1.0 - s.world_gain) > 1e-4
@@ -1008,10 +1154,12 @@ impl DownPostProcessParams {
             || s.blur_strength > 1e-4
             || s.edge_tint_strength > 1e-4
             || s.flash_alpha > 1e-4
+            || s.new_u_tunnel_alpha > 1e-4
+            || s.rerez_flash_alpha > 1e-4
     }
 }
 
-/// GPU uniform layout for the final HDR resolve pass (`13 x vec4<f32>` = 208 bytes), matching
+/// GPU uniform layout for the final HDR resolve pass (`14 x vec4<f32>` = 224 bytes), matching
 /// `struct ResolveParams` in WGSL (**UNVERIFIED** host visual approximation; AI-assisted
 /// (Antigravity / Gemini 4 Neon)).
 #[repr(C)]
@@ -1033,10 +1181,12 @@ pub struct ResolveParams {
     pub down_edge: [f32; 4],
     /// `[flash_r, flash_g, flash_b, flash_alpha]` (full-screen fade / flash).
     pub down_flash: [f32; 4],
+    /// `[new_u_tunnel_alpha, new_u_tunnel_time, rerez_flash_alpha, 0.0]` (New-U wormhole + ReRez bloom).
+    pub down_tunnel: [f32; 4],
 }
 
 impl ResolveParams {
-    /// Serializes this `#[repr(C)]` uniform block into little-endian GPU buffer bytes (`208` bytes).
+    /// Serializes this `#[repr(C)]` uniform block into little-endian GPU buffer bytes (`224` bytes).
     pub fn to_le_bytes(&self) -> [u8; RESOLVE_PARAMS_BYTES as usize] {
         let rows = [
             self.size_near_ink,
@@ -1052,6 +1202,7 @@ impl ResolveParams {
             self.down_grade,
             self.down_edge,
             self.down_flash,
+            self.down_tunnel,
         ];
         let mut out = [0u8; RESOLVE_PARAMS_BYTES as usize];
         let mut idx = 0usize;
@@ -1280,7 +1431,7 @@ pub fn pack_bloom_params(
     out
 }
 
-/// Packs `ResolveParams` (`208` bytes) for the final HDR resolve pass using default-FOV [`InkParams`].
+/// Packs `ResolveParams` (`224` bytes) for the final HDR resolve pass using default-FOV [`InkParams`].
 pub fn pack_resolve_params(
     size: (u32, u32),
     near_plane: f32,
@@ -1291,7 +1442,7 @@ pub fn pack_resolve_params(
     pack_resolve_params_with_ink(ink, config, has_lut)
 }
 
-/// Packs `ResolveParams` (`208` bytes) for the final HDR resolve pass with explicit [`InkParams`]
+/// Packs `ResolveParams` (`224` bytes) for the final HDR resolve pass with explicit [`InkParams`]
 /// (carrying exact view-projection half-extents `inv_fx`/`inv_fy`, `near_plane`, comic ink weights,
 /// optional [`InventoryBackdropParams`], and optional [`DownPostProcessParams`]).
 pub fn pack_resolve_params_with_ink(
@@ -1350,6 +1501,12 @@ pub fn pack_resolve_params_with_ink(
             down.flash_rgb[1],
             down.flash_rgb[2],
             down.flash_alpha,
+        ],
+        down_tunnel: [
+            down.new_u_tunnel_alpha,
+            down.new_u_tunnel_time,
+            down.rerez_flash_alpha,
+            0.0,
         ],
     };
     params.to_le_bytes()
@@ -2998,6 +3155,9 @@ mod down_post_process_tests {
         assert_eq!(neutral.edge_tint_strength, 0.0);
         assert_eq!(neutral.flash_rgb, [0.0, 0.0, 0.0]);
         assert_eq!(neutral.flash_alpha, 0.0);
+        assert_eq!(neutral.new_u_tunnel_alpha, 0.0);
+        assert_eq!(neutral.new_u_tunnel_time, 0.0);
+        assert_eq!(neutral.rerez_flash_alpha, 0.0);
         assert!(!neutral.is_active());
 
         let dirty = DownPostProcessParams {
@@ -3009,6 +3169,9 @@ mod down_post_process_tests {
             edge_tint_strength: f32::NEG_INFINITY,
             flash_rgb: [f32::INFINITY, 0.5, -1.0],
             flash_alpha: 1.75,
+            new_u_tunnel_alpha: 2.5,
+            new_u_tunnel_time: -4.0,
+            rerez_flash_alpha: f32::NAN,
         };
         let clean = dirty.sanitized();
         assert_eq!(clean.desaturation, 0.0);
@@ -3019,9 +3182,17 @@ mod down_post_process_tests {
         assert_eq!(clean.edge_tint_strength, 0.0);
         assert_eq!(clean.flash_rgb, [0.0, 0.5, 0.0]);
         assert_eq!(clean.flash_alpha, 1.0);
+        assert_eq!(clean.new_u_tunnel_alpha, 1.0);
+        assert_eq!(clean.new_u_tunnel_time, 0.0);
+        assert_eq!(clean.rerez_flash_alpha, 0.0);
         assert!(clean.is_active());
 
-        // All non-finite fields sanitize back to neutral inactive defaults.
+        // Non-finite and huge tunnel times clamp safely; all-NaN returns neutral inactive defaults.
+        let mut huge_time = DownPostProcessParams::default();
+        huge_time.new_u_tunnel_time = 9.0e9;
+        assert_eq!(huge_time.sanitized().new_u_tunnel_time, 1_000_000.0);
+        assert!(!huge_time.is_active());
+
         let all_nan = DownPostProcessParams {
             desaturation: f32::NAN,
             world_gain: f32::NAN,
@@ -3031,6 +3202,9 @@ mod down_post_process_tests {
             edge_tint_strength: f32::NAN,
             flash_rgb: [f32::NAN; 3],
             flash_alpha: f32::NAN,
+            new_u_tunnel_alpha: f32::NAN,
+            new_u_tunnel_time: f32::INFINITY,
+            rerez_flash_alpha: f32::NEG_INFINITY,
         };
         assert_eq!(all_nan.sanitized(), DownPostProcessParams::default());
         assert!(!all_nan.is_active());
@@ -3038,10 +3212,11 @@ mod down_post_process_tests {
 
     #[test]
     fn down_post_process_is_active_tracks_each_effect_channel() {
-        // Color-only tint/flash with zero strength/alpha stays inactive.
+        // Color-only tint/flash or tunnel_time with zero strength/alpha stays inactive.
         let mut p = DownPostProcessParams::default();
         p.edge_tint_rgb = [0.8, 0.1, 0.1];
         p.flash_rgb = [0.2, 0.8, 1.0];
+        p.new_u_tunnel_time = 12.5;
         assert!(!p.is_active());
 
         let mut p_desat = DownPostProcessParams::default();
@@ -3067,6 +3242,14 @@ mod down_post_process_tests {
         let mut p_flash = DownPostProcessParams::default();
         p_flash.flash_alpha = 0.5;
         assert!(p_flash.is_active());
+
+        let mut p_wormhole = DownPostProcessParams::default();
+        p_wormhole.new_u_tunnel_alpha = 0.85;
+        assert!(p_wormhole.is_active());
+
+        let mut p_rerez = DownPostProcessParams::default();
+        p_rerez.rerez_flash_alpha = 0.45;
+        assert!(p_rerez.is_active());
     }
 
     #[test]
@@ -3074,9 +3257,10 @@ mod down_post_process_tests {
         assert_eq!(
             std::mem::size_of::<ResolveParams>(),
             RESOLVE_PARAMS_BYTES as usize,
-            "Rust #[repr(C)] ResolveParams must exactly match RESOLVE_PARAMS_BYTES (208)"
+            "Rust #[repr(C)] ResolveParams must exactly match RESOLVE_PARAMS_BYTES (224)"
         );
-        assert_eq!(RESOLVE_PARAMS_BYTES, 208);
+        assert_eq!(RESOLVE_PARAMS_BYTES, 224);
+        assert_eq!(RESOLVE_PARAMS_BYTES % 16, 0, "uniform block must stay 16-byte aligned");
 
         let mut cfg = PostProcessConfig::default();
         assert_eq!(cfg.down_post_process, DownPostProcessParams::default());
@@ -3095,8 +3279,12 @@ mod down_post_process_tests {
         for idx in 48..52 {
             assert_eq!(read_word(&neutral_bytes, idx), 0.0);
         }
+        // Row 13: down_tunnel = [0.0, 0.0, 0.0, 0.0]
+        for idx in 52..56 {
+            assert_eq!(read_word(&neutral_bytes, idx), 0.0);
+        }
 
-        // Pack active FFYL parameters alongside inventory backdrop and verify both stay intact.
+        // Pack active FFYL + New-U wormhole + ReRez parameters alongside inventory backdrop.
         cfg.inventory_backdrop = InventoryBackdropParams::inventory();
         cfg.down_post_process = DownPostProcessParams {
             desaturation: 0.85,
@@ -3107,6 +3295,9 @@ mod down_post_process_tests {
             edge_tint_strength: 0.52,
             flash_rgb: [0.12, 0.70, 1.0],
             flash_alpha: 0.35,
+            new_u_tunnel_alpha: 0.96,
+            new_u_tunnel_time: 1.75,
+            rerez_flash_alpha: 0.48,
         };
         let active_bytes = pack_resolve_params((1280, 720), 10.0, &cfg, false);
         assert_eq!(active_bytes.len(), RESOLVE_PARAMS_BYTES as usize);
@@ -3128,6 +3319,11 @@ mod down_post_process_tests {
         assert!((read_word(&active_bytes, 49) - 0.70).abs() < 1e-6);
         assert!((read_word(&active_bytes, 50) - 1.0).abs() < 1e-6);
         assert!((read_word(&active_bytes, 51) - 0.35).abs() < 1e-6);
+        // Row 13: down_tunnel = [new_u_tunnel_alpha, new_u_tunnel_time, rerez_flash_alpha, 0.0]
+        assert!((read_word(&active_bytes, 52) - 0.96).abs() < 1e-6);
+        assert!((read_word(&active_bytes, 53) - 1.75).abs() < 1e-6);
+        assert!((read_word(&active_bytes, 54) - 0.48).abs() < 1e-6);
+        assert_eq!(read_word(&active_bytes, 55), 0.0);
     }
 
     #[test]
@@ -3136,6 +3332,8 @@ mod down_post_process_tests {
         assert!(wgsl.contains("down_grade: vec4<f32>"));
         assert!(wgsl.contains("down_edge: vec4<f32>"));
         assert!(wgsl.contains("down_flash: vec4<f32>"));
+        assert!(wgsl.contains("down_tunnel: vec4<f32>"));
+        assert!(wgsl.contains("fn render_new_u_tunnel("));
         assert!(wgsl.contains("fn apply_down_post_process("));
         assert!(wgsl.contains("let dof_blur = max(inv_blur, down_blur);"));
 
@@ -3194,6 +3392,9 @@ mod down_post_process_tests {
             edge_tint_strength: 0.45,
             flash_rgb: [0.0, 0.0, 0.0],
             flash_alpha: 0.0,
+            new_u_tunnel_alpha: 0.0,
+            new_u_tunnel_time: 0.0,
+            rerez_flash_alpha: 0.0,
         };
         pass.set_down_post_process(ffyl_params);
         assert_eq!(pass.down_post_process(), ffyl_params);
@@ -3216,20 +3417,23 @@ mod down_post_process_tests {
         let out_view = out_tex.create_view(&Default::default());
         let vp = Mat4::IDENTITY;
 
-        // Active down blur executes 3 quarter-res DOF passes even when inventory backdrop is disabled.
+        // Active down blur executes 3 quarter-res DOF passes even when inventory backdrop is disabled;
+        // full cobalt-blue New-U wormhole tunnel and ReRez holographic bloom execute cleanly with 0 DOF passes.
         for (params, expected_dof_passes) in [
             (DownPostProcessParams::default(), 0u32),
             (ffyl_params, 3u32),
             (
                 DownPostProcessParams {
-                    desaturation: 1.0,
-                    world_gain: 0.08,
-                    tunnel_vignette: 0.92,
-                    blur_strength: 0.0,
-                    edge_tint_rgb: [0.12, 0.70, 1.0],
-                    edge_tint_strength: 0.5,
-                    flash_rgb: [0.4, 0.85, 1.0],
-                    flash_alpha: 0.4,
+                    new_u_tunnel_alpha: 1.0,
+                    new_u_tunnel_time: 1.4,
+                    ..DownPostProcessParams::default()
+                },
+                0u32,
+            ),
+            (
+                DownPostProcessParams {
+                    rerez_flash_alpha: 0.55,
+                    ..DownPostProcessParams::default()
                 },
                 0u32,
             ),

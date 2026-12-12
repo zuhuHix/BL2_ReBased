@@ -109,6 +109,13 @@ pub const fn fallback_ammo_reserve(family: WeaponFamily) -> i32 {
 /// Maximum firing bloom frame widening added on top of idle crosshair spread (UNVERIFIED host approximation).
 const MAX_BLOOM_SPREAD_DELTA: f64 = 8.0;
 
+/// Host stand-in display duration for the rolling HUD cash counter (`p1.slotmachine`) after a cash
+/// delta before playing `"out"`, seconds (**UNVERIFIED**).
+pub const HUD_CASH_DELTA_DISPLAY_SECONDS: f32 = 3.5;
+
+/// BL2 8-digit currency spinner display cap (`tools/hud_overlay/inventory.js`, **UNVERIFIED**).
+const MAX_DISPLAY_CREDITS: i32 = 99_999_999;
+
 /// Unused `p1` child clips hidden on boot when present in `UI_HUD.HUD` (host choice, UNVERIFIED).
 const BOOT_HIDDEN_CLIPS: &[&str] = &[
     "bossModule",
@@ -778,6 +785,23 @@ struct AppliedHudCache {
     show_minimap: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct ActiveTrainingText {
+    title: String,
+    body: String,
+    remaining_sec: f32,
+    opened: bool,
+    text_pushed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ActiveCashDelta {
+    new_balance: i32,
+    delta: i32,
+    remaining_sec: f32,
+    pushed: bool,
+}
+
 /// Stateful diff-pushing driver for Borderlands 2's real `UI_HUD.HUD` Scaleform movie running inside
 /// [`RuffleMoviePlayer`].
 ///
@@ -791,6 +815,10 @@ pub struct Bl2HudDriver {
     post_boot_seconds: f32,
     p1_keys: BTreeSet<String>,
     last: AppliedHudCache,
+    active_training: Option<ActiveTrainingText>,
+    training_closing: bool,
+    active_cash_delta: Option<ActiveCashDelta>,
+    cash_closing: bool,
     avm_calls_total: u64,
 }
 
@@ -805,6 +833,10 @@ impl Bl2HudDriver {
             post_boot_seconds: 0.0,
             p1_keys: BTreeSet::new(),
             last: AppliedHudCache::default(),
+            active_training: None,
+            training_closing: false,
+            active_cash_delta: None,
+            cash_closing: false,
             avm_calls_total: 0,
         }
     }
@@ -832,6 +864,58 @@ impl Bl2HudDriver {
     /// Cumulative count of AVM1 bridge calls issued by this driver (for diagnostics and diff-skip tests).
     pub fn avm_calls_total(&self) -> u64 {
         self.avm_calls_total
+    }
+
+    /// Displays BL2's native left-side blue ECHO training text panel (`p1.training`, `AddTrainingText`
+    /// path in `docs/verification/COMBAT_DOWN_RESPAWN.md`) for `duration_sec` seconds, then closes it
+    /// cleanly via `"out"` once expired (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**
+    /// clip timing & background height padding).
+    ///
+    /// Passing a non-positive/non-finite duration or blank `title` + `body` clears any active panel.
+    pub fn show_training_text(&mut self, title: &str, body: &str, duration_sec: f32) {
+        let valid_dur = duration_sec.is_finite() && duration_sec > 0.0;
+        if !valid_dur || (title.trim().is_empty() && body.trim().is_empty()) {
+            if self.active_training.take().is_some() {
+                self.training_closing = true;
+            }
+            return;
+        }
+        self.active_training = Some(ActiveTrainingText {
+            title: title.to_string(),
+            body: body.to_string(),
+            remaining_sec: duration_sec.min(120.0),
+            opened: false,
+            text_pushed: false,
+        });
+        self.training_closing = false;
+    }
+
+    /// Returns `(title, body, remaining_sec)` while a native training text notice is active.
+    pub fn active_training_text(&self) -> Option<(&str, &str, f32)> {
+        self.active_training
+            .as_ref()
+            .map(|t| (t.title.as_str(), t.body.as_str(), t.remaining_sec))
+    }
+
+    /// Displays BL2's native HUD rolling cash counter (`p1.slotmachine.credits`) at `new_balance` and,
+    /// when `delta < 0`, plays the bold red `-$<fee>` floating readout (`p1.moneyRemoval` label
+    /// `"ganked"`, `p1.moneyRemoval.inner.moneyText`; `docs/verification/HUD_PARITY.md` line 34;
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** display timeout).
+    pub fn show_cash_delta(&mut self, new_balance: i32, delta: i32) {
+        self.active_cash_delta = Some(ActiveCashDelta {
+            new_balance: new_balance.clamp(0, MAX_DISPLAY_CREDITS),
+            delta,
+            remaining_sec: HUD_CASH_DELTA_DISPLAY_SECONDS,
+            pushed: false,
+        });
+        self.cash_closing = false;
+    }
+
+    /// Returns `(new_balance, delta, remaining_sec)` while a native HUD cash-delta readout is active.
+    pub fn active_cash_delta(&self) -> Option<(i32, i32, f32)> {
+        self.active_cash_delta
+            .as_ref()
+            .map(|c| (c.new_balance, c.delta, c.remaining_sec))
     }
 
     /// Advances the HUD movie by `delta_seconds`, completes the boot sequence if needed, and diff-pushes
@@ -863,10 +947,28 @@ impl Bl2HudDriver {
         if !self.booted {
             return Ok(false);
         }
-        self.sync_state(player, state)?;
         if delta_seconds.is_finite() && delta_seconds > 0.0 {
             self.post_boot_seconds += delta_seconds;
+            if let Some(tr) = self.active_training.as_mut()
+                && tr.opened
+            {
+                tr.remaining_sec = (tr.remaining_sec - delta_seconds).max(0.0);
+                if tr.remaining_sec <= 0.0 {
+                    self.active_training = None;
+                    self.training_closing = true;
+                }
+            }
+            if let Some(cd) = self.active_cash_delta.as_mut()
+                && cd.pushed
+            {
+                cd.remaining_sec = (cd.remaining_sec - delta_seconds).max(0.0);
+                if cd.remaining_sec <= 0.0 {
+                    self.active_cash_delta = None;
+                    self.cash_closing = true;
+                }
+            }
         }
+        self.sync_state(player, state)?;
         if self.apply_3d_turn
             && !self.layout_3d_applied
             && self.post_boot_seconds >= HUD_3D_SETTLE_SECONDS
@@ -1207,6 +1309,108 @@ impl Bl2HudDriver {
             self.last.show_minimap = Some(state.show_minimap);
         }
 
+        // 14. Native BL2 ECHO training text box (`p1.training`) & cash delta (`p1.slotmachine` + `p1.moneyRemoval`).
+        self.sync_training_text(player)?;
+        self.sync_cash_delta(player)?;
+
+        Ok(())
+    }
+
+    fn sync_training_text(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        if !self.p1_keys.contains("training") {
+            if let Some(tr) = self.active_training.as_mut() {
+                tr.opened = true;
+                tr.text_pushed = true;
+            }
+            self.training_closing = false;
+            return Ok(());
+        }
+        if self.training_closing {
+            self.goto_and_play_label(player, Some("p1.training"), "out")?;
+            self.training_closing = false;
+        }
+        let Some((title, body, opened, text_pushed)) = self
+            .active_training
+            .as_ref()
+            .map(|t| (t.title.clone(), t.body.clone(), t.opened, t.text_pushed))
+        else {
+            return Ok(());
+        };
+        if !opened {
+            self.set_bool(player, "p1.training._visible", true)?;
+            self.goto_and_play_label(player, Some("p1.training"), "in")?;
+            if let Some(tr) = self.active_training.as_mut() {
+                tr.opened = true;
+            }
+        }
+        if !text_pushed {
+            // Real BL2 `p1.training` is a 17-frame clip whose `title` and `message` EditTexts are
+            // placed at frame 11 (after the `"in"` open tween); synthetic 1-frame mock SWFs place
+            // them immediately. Wait for frame 11 on multi-frame clips so text writes land cleanly.
+            let total_frames = self.get_number(player, "p1.training._totalframes")?;
+            let ready_for_text = if total_frames.is_finite() && total_frames >= 11.0 {
+                let cur = self.get_number(player, "p1.training._currentframe")?;
+                cur.is_finite() && cur >= 11.0
+            } else {
+                true
+            };
+            if ready_for_text {
+                self.set_text_field(player, "p1.training.title", &title)?;
+                self.set_text_field(player, "p1.training.message", &body)?;
+                let msg_h = self.get_number(player, "p1.training.message.textHeight")?;
+                if msg_h.is_finite() && msg_h > 0.0 {
+                    let bg_h = (msg_h + 72.0).max(110.0);
+                    self.set_number(player, "p1.training.TrainingBkgd.inner._height", bg_h)?;
+                }
+                if let Some(tr) = self.active_training.as_mut() {
+                    tr.text_pushed = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_cash_delta(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        if self.cash_closing {
+            if self.p1_keys.contains("slotmachine") {
+                self.goto_and_play_label(player, Some("p1.slotmachine"), "out")?;
+            }
+            self.cash_closing = false;
+        }
+        let Some((new_balance, delta, pushed)) = self
+            .active_cash_delta
+            .as_ref()
+            .map(|c| (c.new_balance, c.delta, c.pushed))
+        else {
+            return Ok(());
+        };
+        if pushed {
+            return Ok(());
+        }
+        if self.p1_keys.contains("slotmachine") {
+            self.set_bool(player, "p1.slotmachine._visible", true)?;
+            self.goto_and_play_label(player, Some("p1.slotmachine"), "on")?;
+            self.invoke_raw(
+                player,
+                "p1.slotmachine.credits.SetLanguageExt",
+                &[AsValue::String("INT".to_string())],
+            )?;
+            self.invoke_raw(
+                player,
+                "p1.slotmachine.credits.SetValue",
+                &[AsValue::Number(f64::from(new_balance))],
+            )?;
+        }
+        if delta < 0 && self.p1_keys.contains("moneyRemoval") {
+            let fee = delta.unsigned_abs();
+            let fee_text = format!("-${fee}");
+            self.set_bool(player, "p1.moneyRemoval._visible", true)?;
+            self.goto_and_play_label(player, Some("p1.moneyRemoval"), "ganked")?;
+            self.set_text_field(player, "p1.moneyRemoval.inner.moneyText", &fee_text)?;
+        }
+        if let Some(cd) = self.active_cash_delta.as_mut() {
+            cd.pushed = true;
+        }
         Ok(())
     }
 
@@ -1701,5 +1905,323 @@ mod sl2_down_hud_tests {
         s2.second_wind_active = true;
         s2.status_toast = Some("MISSION COMPLETE".to_string());
         assert!(missing_driver.tick(&mut player, &s2, 1.0 / 30.0).unwrap());
+    }
+
+    /// Builds a minimal synthetic 1-frame SWF with `p1.training`, `p1.slotmachine.credits`, and
+    /// `p1.moneyRemoval.inner.moneyText` for deterministic training-text and cash-delta unit tests
+    /// (AGENTS.md rule 9; zero game bytes; AI-assisted (Antigravity / Gemini 4 Neon)).
+    fn build_respawn_notice_hud_swf() -> Vec<u8> {
+        const OP_END: u8 = 0x00;
+        const OP_POP: u8 = 0x17;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_RETURN: u8 = 0x3E;
+        const OP_INIT_OBJECT: u8 = 0x43;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_CALL_METHOD: u8 = 0x52;
+        const OP_PUSH: u8 = 0x96;
+        const OP_DEFINE_FUNCTION: u8 = 0x9B;
+
+        struct MiniAsm(Vec<u8>);
+        impl MiniAsm {
+            fn new() -> Self {
+                Self(Vec::new())
+            }
+            fn op(&mut self, c: u8) {
+                self.0.push(c);
+            }
+            fn push_str(&mut self, s: &str) {
+                let mut p = Vec::with_capacity(s.len() + 2);
+                p.push(0);
+                p.extend_from_slice(s.as_bytes());
+                p.push(0);
+                self.0.push(OP_PUSH);
+                self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                self.0.extend_from_slice(&p);
+            }
+            fn push_i32(&mut self, v: i32) {
+                let mut p = [0u8; 5];
+                p[0] = 7;
+                p[1..5].copy_from_slice(&v.to_le_bytes());
+                self.0.push(OP_PUSH);
+                self.0.extend_from_slice(&5u16.to_le_bytes());
+                self.0.extend_from_slice(&p);
+            }
+            fn define_fn(&mut self, params: &[&str], body: &[u8]) {
+                let mut p = Vec::new();
+                p.push(0);
+                p.extend_from_slice(&(params.len() as u16).to_le_bytes());
+                for name in params {
+                    p.extend_from_slice(name.as_bytes());
+                    p.push(0);
+                }
+                p.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                self.0.push(OP_DEFINE_FUNCTION);
+                self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                self.0.extend_from_slice(&p);
+                self.0.extend_from_slice(body);
+            }
+            fn init_child_obj(&mut self, parent_path: &[&str], name: &str) {
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in parent_path {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str(name);
+                self.push_i32(0);
+                self.op(OP_INIT_OBJECT);
+                self.op(OP_SET_MEMBER);
+            }
+            fn attach_recorder(&mut self, path: &[&str], method_name: &str, field_name: &str) {
+                let mut body = MiniAsm::new();
+                body.push_str("this");
+                body.op(OP_GET_VAR);
+                body.push_str(field_name);
+                body.push_str("arg");
+                body.op(OP_GET_VAR);
+                body.op(OP_SET_MEMBER);
+                body.op(OP_RETURN);
+
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in path {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str(method_name);
+                self.define_fn(&["arg"], &body.0);
+                self.op(OP_SET_MEMBER);
+            }
+        }
+
+        let mut a = MiniAsm::new();
+        a.push_i32(1);
+        a.push_str("p1");
+        a.push_i32(2);
+        a.push_str("_root");
+        a.op(OP_GET_VAR);
+        a.push_str("createEmptyMovieClip");
+        a.op(OP_CALL_METHOD);
+        a.op(OP_POP);
+
+        for clip in ["training", "slotmachine", "moneyRemoval"] {
+            a.init_child_obj(&["p1"], clip);
+            a.attach_recorder(&["p1", clip], "gotoAndPlay", "playFrame");
+            a.attach_recorder(&["p1", clip], "gotoAndStop", "frame");
+        }
+        a.init_child_obj(&["p1", "training"], "title");
+        a.init_child_obj(&["p1", "training"], "message");
+        a.init_child_obj(&["p1", "training"], "TrainingBkgd");
+        a.init_child_obj(&["p1", "training", "TrainingBkgd"], "inner");
+
+        a.init_child_obj(&["p1", "slotmachine"], "credits");
+        a.attach_recorder(&["p1", "slotmachine", "credits"], "SetLanguageExt", "lang");
+        a.attach_recorder(&["p1", "slotmachine", "credits"], "SetValue", "val");
+
+        a.init_child_obj(&["p1", "moneyRemoval"], "inner");
+        a.init_child_obj(&["p1", "moneyRemoval", "inner"], "moneyText");
+        a.op(OP_END);
+
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(1280.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(720.0),
+            },
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 1,
+        };
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::DoAction(&a.0),
+            Tag::ShowFrame,
+        ];
+        let mut out = Vec::new();
+        swf::write_swf(&header, &tags, &mut out).expect("respawn notice mock SWF must serialize");
+        out
+    }
+
+    #[test]
+    fn show_training_text_and_cash_delta_drive_native_clips_and_expire_cleanly() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "SynthPkg.RespawnHudClips",
+                build_respawn_notice_hud_swf(),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+        let st = Bl2HudState::default();
+        assert!(driver.tick(&mut player, &st, 1.0 / 30.0).unwrap());
+
+        // Trigger native Reconstruction training text box (7.0 s) and -$70 cash debit ($1000 -> $930).
+        driver.show_training_text("Reconstruction", "Synth station fee $70 charged.", 7.0);
+        driver.show_cash_delta(930, -70);
+        assert!(driver.active_training_text().is_some());
+        assert!(driver.active_cash_delta().is_some());
+
+        assert!(driver.tick(&mut player, &st, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.training.playFrame").unwrap(),
+            AsValue::String("in".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.training.title.text").unwrap(),
+            AsValue::String("Reconstruction".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.training.message.text").unwrap(),
+            AsValue::String("Synth station fee $70 charged.".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.slotmachine._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.slotmachine.playFrame").unwrap(),
+            AsValue::String("on".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.slotmachine.credits.lang").unwrap(),
+            AsValue::String("INT".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.slotmachine.credits.val").unwrap(),
+            AsValue::Number(930.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.moneyRemoval.playFrame").unwrap(),
+            AsValue::String("ganked".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.moneyRemoval.inner.moneyText.text").unwrap(),
+            AsValue::String("-$70".to_string())
+        );
+
+        // Steady ticks while active issue ZERO extra AVM1 bridge calls!
+        let calls_after_push = driver.avm_calls_total();
+        assert!(driver.tick(&mut player, &st, 1.0).unwrap());
+        assert_eq!(driver.avm_calls_total(), calls_after_push);
+
+        // Advance past cash counter timeout (3.5 s total): slotmachine plays "out", training still active.
+        assert!(driver.tick(&mut player, &st, 3.0).unwrap());
+        assert_eq!(driver.active_cash_delta(), None);
+        assert_eq!(
+            player.get_variable(handle, "p1.slotmachine.playFrame").unwrap(),
+            AsValue::String("out".to_string())
+        );
+        assert!(driver.active_training_text().is_some());
+
+        // Advance past remaining training duration (7.0 s total): training plays "out" and clears.
+        assert!(driver.tick(&mut player, &st, 3.5).unwrap());
+        assert_eq!(driver.active_training_text(), None);
+        assert_eq!(
+            player.get_variable(handle, "p1.training.playFrame").unwrap(),
+            AsValue::String("out".to_string())
+        );
+
+        // Positive cash delta updates rolling counter without re-triggering red moneyRemoval.
+        player
+            .set_variable(handle, "p1.moneyRemoval.playFrame", AsValue::String("cleared".to_string()))
+            .unwrap();
+        driver.show_cash_delta(1200, 270);
+        assert!(driver.tick(&mut player, &st, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.slotmachine.credits.val").unwrap(),
+            AsValue::Number(1200.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.moneyRemoval.playFrame").unwrap(),
+            AsValue::String("cleared".to_string())
+        );
+
+        // Invalid / zero duration clears cleanly and missing clips stay crash-free.
+        driver.show_training_text("Reconstruction", "Short", 0.0);
+        assert_eq!(driver.active_training_text(), None);
+
+        let bare_handle = player
+            .load(&MovieDescriptor::new("SynthPkg.BareP1", build_minimal_p1_swf(false)))
+            .unwrap();
+        let mut bare_driver = Bl2HudDriver::new(bare_handle);
+        bare_driver.set_apply_3d_turn(false);
+        bare_driver.show_training_text("Reconstruction", "Synth body", 5.0);
+        bare_driver.show_cash_delta(500, -35);
+        assert!(bare_driver.tick(&mut player, &st, 1.0 / 30.0).unwrap());
+        assert!(bare_driver.tick(&mut player, &st, 6.0).unwrap());
+        assert_eq!(bare_driver.active_training_text(), None);
+        assert_eq!(bare_driver.active_cash_delta(), None);
+    }
+
+    #[test]
+    #[ignore = "requires locally converted local/ui/run/UI_HUD/HUD.swf"]
+    fn real_bl2_hud_swf_drives_training_text_and_respawn_cash_delta_without_errors() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let run_dir = manifest_dir
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap()
+            .join("local")
+            .join("ui")
+            .join("run");
+        let hud_path = run_dir.join("UI_HUD").join("HUD.swf");
+        assert!(hud_path.is_file(), "expected local HUD.swf at {}", hud_path.display());
+
+        let mut player = RuffleMoviePlayer::new_headless();
+        let mut virtual_assets = std::collections::BTreeMap::new();
+        for rel in [
+            "SharedWillowComponents/SharedWillowComponents.swf",
+            "SharedComponents/ConsoleComponents.swf",
+            "gfxfontlib.swf",
+            "UI_HUD/gfxfontlib.swf",
+            "UI_HUD_AAIcons/AA-Siren.swf",
+        ] {
+            let full = run_dir.join(rel);
+            if full.is_file() {
+                virtual_assets.insert(rel.to_string(), std::fs::read(&full).unwrap());
+            }
+        }
+        player.register_virtual_assets(virtual_assets).unwrap();
+        let bytes = std::fs::read(&hud_path).unwrap();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", bytes))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+        let st = Bl2HudState::default();
+
+        for _ in 0..10 {
+            if driver.tick(&mut player, &st, 1.0 / 30.0).unwrap() {
+                break;
+            }
+        }
+        assert!(driver.is_booted(), "real HUD.swf must boot cleanly");
+
+        driver.show_training_text("Reconstruction", "Synthetic verification body ($70).", 7.0);
+        driver.show_cash_delta(930, -70);
+        for _ in 0..15 {
+            assert!(driver.tick(&mut player, &st, 1.0 / 30.0).unwrap());
+        }
+        assert_eq!(
+            player.get_variable(handle, "p1.training.title.text").unwrap(),
+            AsValue::String("Reconstruction".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.training.message.text").unwrap(),
+            AsValue::String("Synthetic verification body ($70).".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.moneyRemoval.inner.moneyText.text").unwrap(),
+            AsValue::String("-$70".to_string())
+        );
+
+        // Expire both timers cleanly.
+        assert!(driver.tick(&mut player, &st, 8.0).unwrap());
+        assert_eq!(driver.active_training_text(), None);
+        assert_eq!(driver.active_cash_delta(), None);
     }
 }

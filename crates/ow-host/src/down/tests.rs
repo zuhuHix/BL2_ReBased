@@ -2259,6 +2259,7 @@ fn host_play_down_sanitizes_nan_inf_and_negative_inputs() {
         ffyl_grace_downs: 0,
         bleed_out_anim_sec: f32::NEG_INFINITY,
         respawn_hold_sec: f32::NAN,
+        rerez_duration_sec: f32::NAN,
         second_wind_flash_sec: -1.0,
         respawn_station_location: [f64::NAN, f64::INFINITY, -f64::INFINITY],
         respawn_station_rotation: Rotator::new(0, 1024, 0),
@@ -2565,42 +2566,62 @@ fn host_play_down_post_process_params_cover_every_phase_and_sanitize() {
     assert!(bleed_end.world_gain < 0.08);
     assert!(bleed_end.flash_alpha > 0.6 && bleed_end.flash_alpha <= 0.94);
 
-    // 5. Respawning New-U reconstruction: dark cyan-blue + rising arrival flash 0.15 -> 0.78.
+    // 5. Respawning New-U wormhole tunnel: smooth ramp in to full 1.0 replacement, monotonic
+    //    tunnel time, and smooth exit bloom over the final 0.22 s.
     let _ = rt.step(HOST_PLAY_DEATH_CAM_SEC * 0.10 + 0.01);
     assert_eq!(rt.phase(), DownPhase::Respawning);
+    assert_eq!(rt.respawn_stage(), RespawnStage::Tunnel);
     let rez_start = rt.down_post_process_params(0.0);
-    assert_eq!(rez_start.desaturation, 1.0);
-    assert!((rez_start.world_gain - 0.08).abs() < 1e-5);
-    assert!((rez_start.tunnel_vignette - 0.92).abs() < 1e-5);
-    assert_eq!(rez_start.edge_tint_rgb, [0.12, 0.70, 1.0]);
-    assert!(rez_start.flash_alpha >= 0.15 && rez_start.flash_alpha < 0.25);
+    assert!(rez_start.new_u_tunnel_alpha < 0.25);
+    assert_eq!(rez_start.rerez_flash_alpha, 0.0);
 
-    let _ = rt.step(RESPAWN_HOLD_DURATION as f32 * 0.95);
-    let rez_late = rt.down_post_process_params(2.5);
-    assert!(rez_late.flash_alpha > 0.65 && rez_late.flash_alpha <= 0.78);
+    let _ = rt.step(1.2); // middle of 3.0s holding cell
+    let rez_mid = rt.down_post_process_params(12.5);
+    assert!(
+        rez_mid.new_u_tunnel_alpha >= 0.99,
+        "mid-tunnel must reach full wormhole replacement, got {}",
+        rez_mid.new_u_tunnel_alpha
+    );
+    assert!((rez_mid.new_u_tunnel_time - 12.5).abs() < 1e-5);
+    assert_eq!(rez_mid.rerez_flash_alpha, 0.0);
 
-    // 6. Alive right after Respawn: decaying cyan-blue digistruct flash (exact step avoids large overshoot).
-    let rez_ev = rt.step(RESPAWN_HOLD_DURATION as f32 * 0.05 + 0.005);
+    let _ = rt.step(1.65); // ~2.86s into 3.0s (inside final 0.22s exit ramp)
+    let rez_late = rt.down_post_process_params(14.15);
+    assert!(rez_late.new_u_tunnel_alpha < 0.99);
+    assert!(rez_late.rerez_flash_alpha > 0.05 && rez_late.rerez_flash_alpha <= 0.55);
+
+    // 6. Alive right after Respawn enters ReMaterializing: tunnel off, crisp full-color rotunda,
+    //    cyan rerez_flash_alpha decaying 0.55 -> 0.0 over the first 0.7 s.
+    let rez_ev = rt.step(0.16);
     assert!(rez_ev.respawn_handoff.is_some());
     assert_eq!(rt.phase(), DownPhase::Alive);
-    let post_rez_0 = rt.down_post_process_params(3.0);
+    assert!(matches!(rt.respawn_stage(), RespawnStage::ReMaterializing { .. }));
+    let post_rez_0 = rt.down_post_process_params(15.0);
     assert!(post_rez_0.is_active());
-    assert!(post_rez_0.flash_alpha > 0.5);
-    assert!(post_rez_0.flash_rgb[2] > post_rez_0.flash_rgb[0]);
-    let _ = rt.step(HOST_PLAY_RESPAWN_FLASH_SEC * 0.5);
-    let post_rez_mid = rt.down_post_process_params(3.4);
-    assert!(post_rez_mid.is_active());
-    assert!(post_rez_mid.flash_alpha < post_rez_0.flash_alpha);
-    let _ = rt.step(HOST_PLAY_RESPAWN_FLASH_SEC);
-    assert_eq!(rt.respawn_flash_sec(), 0.0);
-    assert_eq!(rt.down_post_process_params(5.0), DownPostProcessParams::default());
+    assert_eq!(post_rez_0.new_u_tunnel_alpha, 0.0);
+    assert_eq!(post_rez_0.desaturation, 0.0);
+    assert_eq!(post_rez_0.world_gain, 1.0);
+    assert!(post_rez_0.rerez_flash_alpha > 0.45 && post_rez_0.rerez_flash_alpha <= 0.55);
 
-    // 7. Large single-tick overshoot across Respawning -> Alive also decays respawn_flash_sec cleanly.
+    let _ = rt.step(HOST_PLAY_REREZ_FLASH_SEC * 0.5);
+    let post_rez_mid = rt.down_post_process_params(15.35);
+    assert!(post_rez_mid.is_active());
+    assert!(post_rez_mid.rerez_flash_alpha < post_rez_0.rerez_flash_alpha);
+    assert!(post_rez_mid.rerez_flash_alpha > 0.05);
+
+    let _ = rt.step(HOST_PLAY_REREZ_FLASH_SEC);
+    let post_rez_clear = rt.down_post_process_params(16.1);
+    assert_eq!(post_rez_clear, DownPostProcessParams::default());
+
+    // 7. Large single-tick overshoot across Respawning -> ReMaterializing -> PostArrivalCostNotice -> None
+    //    decays respawn_flash_sec cleanly back to 0.0 and clears post-process to default.
     assert!(rt.force_down(&mut hp).entered_ffyl);
     let big_ev = rt.step(100.0);
     assert!(big_ev.respawn_handoff.is_some());
     assert_eq!(rt.phase(), DownPhase::Alive);
+    assert_eq!(rt.respawn_stage(), RespawnStage::None);
     assert_eq!(rt.respawn_flash_sec(), 0.0);
+    assert_eq!(rt.down_post_process_params(120.0), DownPostProcessParams::default());
 
     // 8. Monotonic heartbeat phase stays independent of large session sim_time_sec (no FM strobing)
     //    and non-finite sim_time_sec stays completely finite and clamped.
@@ -2691,4 +2712,220 @@ fn host_play_down_camera_overlay_tracks_drop_roll_and_death_cam_pullback() {
     // Non-finite sim_time_sec stays finite.
     let nan_cam = rt.camera_overlay(f32::NAN);
     assert!(nan_cam.eye_height_uu.is_finite() && nan_cam.roll_radians.is_finite());
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lane P2-NEWU-RESPAWN-TUNNEL-AND-REREZ unit tests (AI-assisted (Antigravity / Gemini 4 Neon); synthetic only)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn respawn_stage_timeline_rerez_progress_zoom_blend_and_cost_notice() {
+    let mut cfg = HostPlayDownConfig::bl2_live_timings();
+    cfg.rerez_duration_sec = 4.0;
+    let mut rt = HostPlayDownRuntime::new(cfg);
+    rt.set_respawn_cash_before_fee(1000);
+
+    assert_eq!(rt.respawn_stage(), RespawnStage::None);
+    assert_eq!(rt.rerez_progress(), 0.0);
+    assert_eq!(rt.take_respawn_cost_notice(), None);
+
+    // Go down -> bleed out -> enter 3.0 s Tunnel.
+    let mut hp = 100.0;
+    assert!(rt.force_down(&mut hp).entered_ffyl);
+    assert!(rt.step(12.0).bled_out);
+    assert_eq!(rt.respawn_stage(), RespawnStage::None);
+    let _ = rt.step(HOST_PLAY_DEATH_CAM_SEC);
+    assert_eq!(rt.phase(), DownPhase::Respawning);
+    assert_eq!(rt.respawn_stage(), RespawnStage::Tunnel);
+    assert_eq!(rt.rerez_progress(), 0.0);
+
+    // Finish 3.0 s Tunnel -> enters ReMaterializing at progress = 0.0, camera_zoom_blend = 0.0.
+    let ev = rt.step(RESPAWN_HOLD_DURATION as f32);
+    assert!(ev.respawn_handoff.is_some());
+    assert_eq!(rt.phase(), DownPhase::Alive);
+    assert_eq!(
+        rt.respawn_stage(),
+        RespawnStage::ReMaterializing {
+            progress: 0.0,
+            camera_zoom_blend: 0.0,
+        }
+    );
+    assert_eq!(rt.rerez_progress(), 0.0);
+    assert_eq!(rt.take_respawn_cost_notice(), None);
+
+    // Advance halfway (2.0 s of 4.0 s): progress == 0.5, zoom not started yet (final 0.5 s).
+    let _ = rt.step(2.0);
+    assert_eq!(
+        rt.respawn_stage(),
+        RespawnStage::ReMaterializing {
+            progress: 0.5,
+            camera_zoom_blend: 0.0,
+        }
+    );
+    assert!((rt.rerez_progress() - 0.5).abs() < 1e-5);
+
+    // Advance into final 0.5 s zoom window (3.75 s of 4.0 s -> halfway through 0.5 s zoom).
+    let _ = rt.step(1.75);
+    match rt.respawn_stage() {
+        RespawnStage::ReMaterializing {
+            progress,
+            camera_zoom_blend,
+        } => {
+            assert!((progress - 0.9375).abs() < 1e-4);
+            assert!((camera_zoom_blend - 0.5).abs() < 1e-4);
+        }
+        other => panic!("expected ReMaterializing in zoom window, got {other:?}"),
+    }
+
+    // Complete ReMaterializing (final 0.25 s) -> PostArrivalCostNotice (7.0 s) + one-shot notice!
+    let _ = rt.step(0.25);
+    assert_eq!(rt.phase(), DownPhase::Alive);
+    assert_eq!(rt.respawn_stage(), RespawnStage::PostArrivalCostNotice);
+    assert_eq!(rt.rerez_progress(), 0.0);
+
+    let notice = rt.take_respawn_cost_notice().expect("expected one-shot RespawnCostNotice");
+    assert_eq!(notice.fee, 70);
+    assert_eq!(notice.remaining_cash, 930);
+    assert_eq!(notice.title, "Reconstruction");
+    assert!(notice.body.contains("$70"), "body={:?}", notice.body);
+    assert!((notice.duration_sec - HOST_PLAY_COST_NOTICE_DURATION_SEC).abs() < 1e-5);
+    // Second call returns None (one-shot).
+    assert_eq!(rt.take_respawn_cost_notice(), None);
+
+    // Stays in PostArrivalCostNotice for 7.0 s, then clears to None.
+    let _ = rt.step(6.5);
+    assert_eq!(rt.respawn_stage(), RespawnStage::PostArrivalCostNotice);
+    let _ = rt.step(0.6);
+    assert_eq!(rt.respawn_stage(), RespawnStage::None);
+
+    // Zero cash emits fee-waived notice cleanly.
+    rt.set_respawn_cash_before_fee(0);
+    rt.force_rerez_stage();
+    assert!(matches!(rt.respawn_stage(), RespawnStage::ReMaterializing { .. }));
+    let _ = rt.step(4.0);
+    let waived = rt.take_respawn_cost_notice().expect("expected fee-waived notice");
+    assert_eq!(waived.fee, 0);
+    assert_eq!(waived.remaining_cash, 0);
+    assert!(waived.body.contains("waived"), "waived body={:?}", waived.body);
+}
+
+#[test]
+fn rerez_camera_pose_frames_station_and_zooms_smoothly_to_eye_with_finite_bounds() {
+    let mut cfg = HostPlayDownConfig::bl2_live_timings();
+    cfg.rerez_duration_sec = 3.5;
+    let mut rt = HostPlayDownRuntime::new(cfg);
+
+    let station = [1000.0_f32, 200.0, 100.0];
+    let exit = [1120.0_f32, 200.0, 100.0]; // +X outward from station
+    let exit_yaw = 0.0_f32;
+    let eye = [1120.0_f32, 200.0, 170.0];
+
+    // Outside ReMaterializing, returns None.
+    assert_eq!(rt.rerez_camera_pose(station, exit, exit_yaw, eye), None);
+
+    // Enter ReMaterializing via force_rerez_stage().
+    rt.force_rerez_stage();
+    let (cam0, yaw0, pitch0) = rt
+        .rerez_camera_pose(station, exit, exit_yaw, eye)
+        .expect("expected 3rd-person pose at start of ReMaterializing");
+    assert!(cam0.iter().all(|v| v.is_finite()) && yaw0.is_finite() && pitch0.is_finite());
+    // Camera is out in front of Maya (+X > exit.x) looking back toward Maya/station (|yaw0| near PI).
+    assert!(cam0[0] > exit[0] + 150.0, "expected camera in front of exit, got {cam0:?}");
+    assert!(yaw0.abs() > 2.5, "expected camera yaw looking back toward Maya/station, got {yaw0}");
+    assert!(pitch0 < 0.0 && pitch0 > -1.2, "expected slight downward pitch onto Maya, got {pitch0}");
+
+    // Advance to 99% through ReMaterializing (inside final 0.5 s zoom-in): approaches eye & exit_yaw.
+    let _ = rt.step(3.49);
+    let (cam_end, yaw_end, pitch_end) = rt
+        .rerez_camera_pose(station, exit, exit_yaw, eye)
+        .expect("expected zoomed-in pose near end of ReMaterializing");
+    let dx = f64::from(cam_end[0] - eye[0]);
+    let dy = f64::from(cam_end[1] - eye[1]);
+    let dz = f64::from(cam_end[2] - eye[2]);
+    let dist_to_eye = ow_core::num::sqrt_f64(dx * dx + dy * dy + dz * dz);
+    assert!(dist_to_eye < 5.0, "expected camera zoomed close to eye, dist={dist_to_eye}");
+    assert!(yaw_end.abs() < 0.15, "expected yaw blended toward exit_yaw=0, got {yaw_end}");
+    assert!(pitch_end.abs() < 0.10, "expected pitch blended toward 0, got {pitch_end}");
+
+    // Coincident station and exit falls back to exit_yaw cleanly without NaN.
+    let (cam_same, yaw_same, pitch_same) = rt
+        .rerez_camera_pose(exit, exit, 1.0, eye)
+        .expect("coincident station/exit must fall back cleanly");
+    assert!(cam_same.iter().all(|v| v.is_finite()) && yaw_same.is_finite() && pitch_same.is_finite());
+
+    // Non-finite inputs return None cleanly.
+    assert_eq!(rt.rerez_camera_pose([f32::NAN, 0.0, 0.0], exit, exit_yaw, eye), None);
+    assert_eq!(rt.rerez_camera_pose(station, exit, f32::INFINITY, eye), None);
+    assert_eq!(rt.rerez_camera_pose(station, exit, exit_yaw, [0.0, f32::NEG_INFINITY, 0.0]), None);
+}
+
+#[test]
+fn compute_respawn_ammo_refill_matches_bl2_single_precision_32_percent_rule() {
+    // Exact multiples of 25 verify single-precision script arithmetic (COMBAT_DOWN_RESPAWN.md).
+    assert_eq!(HostPlayDownRuntime::compute_respawn_ammo_refill(0, 25), 8);
+    assert_eq!(HostPlayDownRuntime::compute_respawn_ammo_refill(0, 50), 16);
+    assert_eq!(HostPlayDownRuntime::compute_respawn_ammo_refill(0, 100), 32);
+    assert_eq!(compute_respawn_ammo_refill(10, 200), 74); // 10 + 64
+    // Non-multiples truncate toward zero.
+    assert_eq!(compute_respawn_ammo_refill(0, 80), 25); // 0.32 * 80 = 25.6 -> 25
+    assert_eq!(compute_respawn_ammo_refill(10, 72), 33); // 10 + 23.04 = 33.04 -> 33
+    // Capped at max.
+    assert_eq!(compute_respawn_ammo_refill(180, 200), 200);
+    // Never lowers a pool already at or above max, and handles non-positive inputs safely.
+    assert_eq!(compute_respawn_ammo_refill(200, 200), 200);
+    assert_eq!(compute_respawn_ammo_refill(240, 200), 240);
+    assert_eq!(compute_respawn_ammo_refill(-5, 100), 32);
+    assert_eq!(compute_respawn_ammo_refill(15, 0), 15);
+    assert_eq!(compute_respawn_ammo_refill(15, -10), 15);
+}
+
+#[test]
+fn load_respawn_localization_reads_synthetic_utf8_and_utf16_ini_with_clean_fallback() {
+    // 1. Absent directory returns clean-room neutral fallback.
+    let missing_dir = scratch_dir("loc-missing");
+    let fb = HostPlayDownRuntime::load_respawn_localization(&missing_dir);
+    assert!(!fb.from_game_install);
+    assert_eq!(fb.title, "Reconstruction");
+    assert!(fb.format_body(123).contains("$123"));
+    assert!(fb.format_body(0).contains("waived"));
+    let _ = std::fs::remove_dir_all(&missing_dir);
+
+    // 2. Synthetic UTF-8 WillowGame.int with invented strings (AGENTS.md rule 9).
+    let utf8_dir = scratch_dir("loc-utf8");
+    let int_dir = utf8_dir.join("WillowGame").join("Localization").join("INT");
+    std::fs::create_dir_all(&int_dir).unwrap();
+    std::fs::write(
+        int_dir.join("WillowGame.int"),
+        "[OtherSection]\nRespawnDialogTitleString=Wrong\n\n[WillowHUD]\n\
+         RespawnDialogTitleString=\"Synth Rebuilder\"\n\
+         RespawnDialogString=\"Synth charge of %c applied.\"\n\
+         RespawnDialogFeeWaivedString=\"Synth fee waived today.\"\n",
+    )
+    .unwrap();
+    let loaded_utf8 = load_respawn_localization(&utf8_dir);
+    assert!(loaded_utf8.from_game_install);
+    assert_eq!(loaded_utf8.title, "Synth Rebuilder");
+    assert_eq!(loaded_utf8.format_body(42), "Synth charge of $42 applied.");
+    assert_eq!(loaded_utf8.format_body(0), "Synth fee waived today.");
+    let _ = std::fs::remove_dir_all(&utf8_dir);
+
+    // 3. Synthetic UTF-16 LE BOM WillowGame.int (the real BL2 encoding) with invented strings.
+    let utf16_dir = scratch_dir("loc-utf16");
+    let int_dir16 = utf16_dir.join("WillowGame").join("Localization").join("INT");
+    std::fs::create_dir_all(&int_dir16).unwrap();
+    let body_text = "[WillowHUD]\r\n\
+        RespawnDialogTitleString=Synth U16 Header\r\n\
+        RespawnDialogString=U16 debit %c complete.\r\n\
+        RespawnDialogFeeWaivedString=U16 no charge.\r\n";
+    let mut bytes = vec![0xFFu8, 0xFEu8];
+    for u in body_text.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(int_dir16.join("WillowGame.int"), &bytes).unwrap();
+    let loaded_u16 = load_respawn_localization(&utf16_dir);
+    assert!(loaded_u16.from_game_install);
+    assert_eq!(loaded_u16.title, "Synth U16 Header");
+    assert_eq!(loaded_u16.format_body(88), "U16 debit $88 complete.");
+    assert_eq!(loaded_u16.format_body(0), "U16 no charge.");
+    let _ = std::fs::remove_dir_all(&utf16_dir);
 }
