@@ -139,16 +139,18 @@ const FALLBACK_LOCAL_MAX: [f32; 3] = [110.0, 95.0, 285.0];
 /// Upper bound on linear RGB components accepted from cooked `VectorParameterValues` (`material.rs`).
 const MAX_LINEAR_COLOR_COMPONENT: f32 = 64.0;
 
-/// Real `SkeletalMeshSocket` names and fallback `(bone_name, relative_location)` pairs on `Skel_FastTravel`.
+/// `SkeletalMeshSocket` names and clean-room zero-offset bone fallbacks on `Skel_FastTravel`.
+/// Real socket relative locations are read at runtime from `native_mesh.sockets` (`AGENTS.md` rule 1).
 const PROJECTOR_SOCKET_SPECS: [(&str, &str, [f32; 3]); 4] = [
-    ("FX_Player1Projector", "R_TopArm02", [0.0, 27.5, -11.0]),
-    ("FX_Player2Projector", "L_TopArm02", [0.0, 27.5, -11.0]),
-    ("FX_Player3Projector", "R_BottomArm02", [0.0, 27.5, -11.0]),
-    ("FX_Player4Projector", "L_BottomArm02", [0.0, 27.5, -11.0]),
+    ("FX_Player1Projector", "R_TopArm02", [0.0, 0.0, 0.0]),
+    ("FX_Player2Projector", "L_TopArm02", [0.0, 0.0, 0.0]),
+    ("FX_Player3Projector", "R_BottomArm02", [0.0, 0.0, 0.0]),
+    ("FX_Player4Projector", "L_BottomArm02", [0.0, 0.0, 0.0]),
 ];
 const DATA_ORB_SOCKET_NAME: &str = "FX_DataOrb";
 const DATA_ORB_FALLBACK_BONE: &str = "Antenna3";
-const DATA_ORB_FALLBACK_OFFSET: [f32; 3] = [0.0, 0.0, 19.75];
+/// Clean-room fallback Z offset above `Antenna3` when `FX_DataOrb` socket is absent (`UNVERIFIED`).
+const DATA_ORB_FALLBACK_OFFSET: [f32; 3] = [0.0, 0.0, 16.0];
 
 /// Clean-room fallback local offsets used only when a synthetic mesh has no `Skel_FastTravel` sockets/bones (`UNVERIFIED`).
 const DEFAULT_PROJECTOR_OFFSETS: [[f32; 3]; 4] = [
@@ -1605,15 +1607,25 @@ pub fn composite_station_paint(
     };
 
     for d_mip in &mut diffuse.mips {
+        if d_mip.width == 0 || d_mip.height == 0 {
+            continue;
+        }
         let Some(c_mip) = comp
             .mips
             .iter()
-            .find(|m| m.width == d_mip.width && m.height == d_mip.height)
+            .find(|m| {
+                m.width == d_mip.width
+                    && m.height == d_mip.height
+                    && (m.width as usize)
+                        .checked_mul(m.height as usize)
+                        .and_then(|n| n.checked_mul(4))
+                        .is_some_and(|need| m.rgba.len() >= need)
+            })
             .or_else(|| best_mip(comp))
         else {
             continue;
         };
-        if d_mip.width == 0 || d_mip.height == 0 || c_mip.width == 0 || c_mip.height == 0 {
+        if c_mip.width == 0 || c_mip.height == 0 {
             continue;
         }
         let dw = d_mip.width as usize;
@@ -1633,11 +1645,19 @@ pub fn composite_station_paint(
         let half_cw = (cw / 2).max(1);
 
         for y in 0..dh {
-            let cy = if same_dim { y } else { (y * ch) / dh };
+            let cy = if same_dim {
+                y
+            } else {
+                ((y as u64 * ch as u64) / dh as u64) as usize
+            };
             let c_row = cy * cw;
             let d_row = y * dw;
             for x in 0..dw {
-                let cx = if same_dim { x } else { (x * cw) / dw };
+                let cx = if same_dim {
+                    x
+                } else {
+                    ((x as u64 * cw as u64) / dw as u64) as usize
+                };
                 let cx_light = (cx / 2).min(half_cw - 1);
                 let cx_zone = (half_cw + cx / 2).min(cw - 1);
 
@@ -2077,7 +2097,7 @@ pub fn build_posed_mesh(
                     .normals
                     .get(vi)
                     .copied()
-                    .filter(|n| n.iter().all(|c| c.is_finite()))
+                    .and_then(|n| normalize_vec3_f64([f64::from(n[0]), f64::from(n[1]), f64::from(n[2])]))
                     .unwrap_or([0.0, 0.0, 1.0]);
                 nrms.push(n);
             }
@@ -2264,11 +2284,15 @@ pub fn extract_station_anchors(
             && let Some(bi) = find_bone(&sock.bone_name)
             && let Some(m) = pose.model.get(bi)
         {
-            return Some(transform_point_f32(m, sock.relative_location));
+            let p = transform_point_f32(m, sock.relative_location);
+            if p.iter().all(|c| c.is_finite()) {
+                return Some(p);
+            }
         }
         let bi = find_bone(fallback_bone)?;
         let m = pose.model.get(bi)?;
-        Some(transform_point_f32(m, fallback_rel))
+        let p = transform_point_f32(m, fallback_rel);
+        p.iter().all(|c| c.is_finite()).then_some(p)
     };
 
     let mut projectors = DEFAULT_PROJECTOR_OFFSETS;
@@ -2281,7 +2305,8 @@ pub fn extract_station_anchors(
 
     let antenna_tip = find_bone(DATA_ORB_FALLBACK_BONE)
         .and_then(|bi| pose.bone_position(bi))
-        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]);
+        .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+        .filter(|p| p.iter().all(|c| c.is_finite()));
 
     let data_orb = resolve_socket(
         DATA_ORB_SOCKET_NAME,
@@ -2310,6 +2335,7 @@ pub fn extract_station_anchors(
         ]
     } else if let Some(bi) = find_bone("Eye")
         && let Some(p) = pose.bone_position(bi)
+        && p.iter().all(|c| c.is_finite() && (*c as f32).is_finite())
     {
         [(p[0] as f32) + 16.0, p[1] as f32, p[2] as f32]
     } else {
@@ -2331,6 +2357,7 @@ pub fn extract_station_anchors(
         ]
     } else if let Some(bi) = find_bone("MonitorBase")
         && let Some(p) = pose.bone_position(bi)
+        && p.iter().all(|c| c.is_finite() && (*c as f32).is_finite())
     {
         [(p[0] as f32) + 6.0, p[1] as f32, (p[2] as f32) + 14.0]
     } else {
@@ -2481,7 +2508,12 @@ pub fn build_hologram_mesh_for_anchors(anchors: &StationVisualAnchors) -> MeshDa
 pub fn build_holo_banner_mesh(anchors: &StationVisualAnchors, width: f32) -> MeshData {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
-    let half_w = width.clamp(HOLO_BANNER_MIN_WIDTH, HOLO_BANNER_MAX_WIDTH) * 0.5;
+    let safe_w = if width.is_finite() {
+        width.clamp(HOLO_BANNER_MIN_WIDTH, HOLO_BANNER_MAX_WIDTH)
+    } else {
+        HOLO_BANNER_MIN_WIDTH
+    };
+    let half_w = safe_w * 0.5;
     let half_h = HOLO_BANNER_HEIGHT * 0.5;
     append_front_quad(&mut vertices, &mut indices, anchors.holo_banner, half_w, half_h);
     let index_count = indices.len() as u32;
@@ -2622,10 +2654,12 @@ pub fn map_display_name(level_name: &str) -> String {
 
     let mut stem = base.to_string();
     for suffix in ["_Dynamic", "_Light", "_Audio", "_Combat", "_Terrain", "_SF", "_P"] {
-        if stem.len() > suffix.len()
-            && stem[stem.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        let bytes = stem.as_bytes();
+        let sbytes = suffix.as_bytes();
+        if bytes.len() > sbytes.len()
+            && bytes[bytes.len() - sbytes.len()..].eq_ignore_ascii_case(sbytes)
         {
-            stem.truncate(stem.len() - suffix.len());
+            stem.truncate(bytes.len() - sbytes.len());
             break;
         }
     }
@@ -3319,14 +3353,14 @@ mod tests {
             SkeletalSocket::new(
                 "FX_Player1Projector",
                 "R_TopArm02",
-                [0.0, 27.5, -11.0],
+                [0.0, 20.0, -8.0],
                 Rotator::default(),
                 [1.0, 1.0, 1.0],
             ),
             SkeletalSocket::new(
                 "FX_DataOrb",
                 "Antenna3",
-                [0.0, 0.0, 19.75],
+                [0.0, 0.0, 14.0],
                 Rotator::default(),
                 [1.0, 1.0, 1.0],
             ),
@@ -3397,17 +3431,17 @@ mod tests {
         assert!((v1_closed[2] - 80.0).abs() < 1e-3);
         assert!((closed_mesh.vertices[1].normal[0] - 1.0).abs() < 1e-3);
 
-        // Posed socket `FX_Player1Projector`: rel [0, 27.5, -11] rotated +90 deg Z -> [-27.5, 0, -11]
-        // plus bone [15, 35, 150] + 0.6 X proud offset -> [-11.9, 35.0, 139.0].
+        // Posed socket `FX_Player1Projector`: invented rel [0, 20, -8] rotated +90 deg Z -> [-20, 0, -8]
+        // plus bone [15, 35, 150] + 0.6 X proud offset -> [-4.4, 35.0, 142.0].
         let p0 = anchors.projectors[0];
-        assert!((p0[0] - (-11.9)).abs() < 1e-2, "p0={p0:?}");
+        assert!((p0[0] - (-4.4)).abs() < 1e-2, "p0={p0:?}");
         assert!((p0[1] - 35.0).abs() < 1e-2, "p0={p0:?}");
-        assert!((p0[2] - 139.0).abs() < 1e-2, "p0={p0:?}");
+        assert!((p0[2] - 142.0).abs() < 1e-2, "p0={p0:?}");
 
-        // Posed socket `FX_DataOrb`: Antenna3 [12, 0, 240] + [0, 0, 19.75] -> [12, 0, 259.75].
+        // Posed socket `FX_DataOrb`: Antenna3 [12, 0, 240] + [0, 0, 14] -> [12, 0, 254.0].
         let orb = anchors.data_orb;
         assert!((orb[0] - 12.0).abs() < 1e-2);
-        assert!((orb[2] - 259.75).abs() < 1e-2);
+        assert!((orb[2] - 254.0).abs() < 1e-2);
 
         // Without EyeLid bone, floating banner falls back to Antenna3 + [0, 0, 28] -> Z = 268.
         assert!((anchors.holo_banner[2] - 268.0).abs() < 1e-2);
@@ -3486,16 +3520,48 @@ mod tests {
         assert!(px[0] > px[1] && px[1] > px[2] + 60, "Zone A must turn Hyperion yellow: {:?}", &px[0..4]);
         // Pixel 2 (unmasked): untouched grey [140, 140, 140].
         assert_eq!(&px[8..11], &[140, 140, 140], "unmasked steel pixel must stay untouched");
+
+        // Mismatched/empty dimension-matched comp mip must fall back cleanly to valid best_mip(comp),
+        // and 0x0 diffuse mips must not panic.
+        let mut diff_fb = rgba_texture_asset("synth_diff_fb", 4, 1, vec![140, 140, 140, 255].repeat(4));
+        let mut zero_mip = diff_fb.mips[0].clone();
+        zero_mip.width = 0;
+        zero_mip.height = 0;
+        zero_mip.rgba.clear();
+        diff_fb.mips.push(zero_mip);
+
+        let mut comp_fb = rgba_texture_asset("synth_comp_fb", 4, 1, Vec::new());
+        let valid_small = rgba_texture_asset(
+            "synth_comp_small",
+            2,
+            1,
+            vec![255, 0, 0, 255, 255, 0, 0, 255],
+        );
+        comp_fb.mips.push(valid_small.mips[0].clone());
+        composite_station_paint(&mut diff_fb, &comp_fb, &params);
+        let fb_px = &diff_fb.mips[0].rgba;
+        assert!(fb_px[0] > fb_px[1] && fb_px[1] > fb_px[2] + 60, "empty matching mip must fall back to best_mip: {:?}", &fb_px[0..4]);
     }
 
     #[test]
     fn procedural_hologram_sign_and_lens_textures_have_clean_alpha() {
-        assert_eq!(map_display_name("Sanctuary_P"), "Sanctuary");
-        assert_eq!(map_display_name("SouthernShelf_P"), "Southern Shelf");
-        assert_eq!(map_display_name("Glacial_Dynamic"), "Glacial");
+        assert_eq!(map_display_name("AlphaOutpost_P"), "Alpha Outpost");
+        assert_eq!(map_display_name("BetaRidge_Dynamic"), "Beta Ridge");
+        assert_eq!(map_display_name("TestTown_P"), "Test Town");
         assert_eq!(map_display_name("Synthetic"), "Synthetic");
+        // Multi-byte UTF-8, empty, underscore-only, and long (>24 chars) names must never panic.
+        assert!(!map_display_name("日本語").is_empty());
+        assert_eq!(map_display_name(""), "Fast Travel");
+        assert_eq!(map_display_name("___  ---"), "Fast Travel");
+        let long_label = map_display_name("VeryLongSyntheticOutpostRegionName_P");
+        assert!(!long_label.is_empty());
+        let long_sign = rasterize_holo_banner_texture("test_long_sign", &long_label);
+        assert_eq!(best_mip(&long_sign).map(|m| (m.width, m.height)), Some((512, 128)));
+        // NaN banner width must produce finite geometry.
+        let nan_banner = build_holo_banner_mesh(&StationVisualAnchors::default(), f32::NAN);
+        assert!(nan_banner.vertices.iter().all(|v| v.position.iter().all(|c| c.is_finite())));
 
-        let sign = rasterize_holo_banner_texture("test_sign", "Sanctuary");
+        let sign = rasterize_holo_banner_texture("test_sign", "TestTown");
         let mip = best_mip(&sign).expect("sign mip");
         assert_eq!((mip.width, mip.height), (512, 128));
         let alphas: Vec<u8> = mip.rgba.chunks_exact(4).map(|c| c[3]).collect();
