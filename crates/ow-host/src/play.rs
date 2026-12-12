@@ -43,9 +43,10 @@ use std::time::{Duration, Instant};
 
 use ow_assets::bsp::BspSurfaceBatch;
 use ow_assets::skeletal_lods::NativeSkeletalMesh;
+use ow_assets::skill_tree::VaultHunterId;
 use ow_assets::terrain::TerrainMesh;
 use ow_core::DetMap;
-use ow_core::num::{atan_f64, cos_f64, exp_f64, sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
+use ow_core::num::{atan2_f64, atan_f64, cos_f64, exp_f64, sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::rand::GameRng;
 use ow_core::sim::DEFAULT_STEP_SECONDS;
 use ow_core::units::Rotator;
@@ -66,6 +67,7 @@ use crate::anim::gpu::{SkinnedMaterialSpec, SkinnedMesh, SkinnedSharedPipelines,
 use crate::anim::pawns::{Pawn, PawnLayer, PawnPoseState, PawnRole, SyncReport, WorldPawnSnapshot, loot_marker_pawn};
 use crate::anim::pose::Skeleton;
 use crate::anim::skin::skin_matrices;
+use crate::audio::action_skill_cue_for_class;
 use crate::audio::cues::{AudioBridgeStats, PlayAudioBridge, PlayAudioCue};
 use crate::bsp_draw::BspRenderer;
 use crate::camera::{Controls, FlyCamera, PITCH_LIMIT};
@@ -86,11 +88,14 @@ use crate::fast_travel_station::{
 };
 use crate::frame::{self, Affine, Mat4, Placement, ToEngine, rotator_axes};
 use crate::gear_visuals::GearVisualSpec;
-use crate::hud_movie::MissionTrackerState;
+use crate::hud_movie::{
+    Bl2HudSkillClassOverlay, HudSkillBuffSlot, HudVaultHunterIcon, MissionTrackerState,
+};
+use crate::interact::{ContainerDropItemKind, LootContainerKind, LootContainerRegistry};
 use crate::inventory::{
-    DEFAULT_BACKPACK_CAPACITY, DEFAULT_STARTING_ERIDIUM, DroppedInventoryItem, GearSlotKind,
-    InventoryActionOutcome, InventoryAddResult, InventoryDragTarget, InventoryNavDir,
-    InventoryOverlayView, InventoryState, MAX_BACKPACK_CAPACITY,
+    DEFAULT_BACKPACK_CAPACITY, DEFAULT_STARTING_ERIDIUM, DroppedInventoryItem, GearItem,
+    GearSlotKind, GearStatRow, InventoryActionOutcome, InventoryAddResult, InventoryDragTarget,
+    InventoryNavDir, InventoryOverlayView, InventoryState, MAX_BACKPACK_CAPACITY,
 };
 use crate::inventory_movie::{
     BadassRankTabView, Bl2InventoryDriver, CellVisualSlot, InventoryVisualLayout, MissionEntryView,
@@ -103,19 +108,25 @@ use crate::inventory_thumbs::{
     ThumbGearAssembler,
 };
 use crate::lighting::{DynamicLight, PostProcessSettings};
-use crate::overlay::{DialogSubtitleView, FloatingDamageView, OverheadEnemyBarView};
+use crate::overlay::{
+    DialogSubtitleView, DirectionalDamageArc, FloatingDamageView, HitmarkerOverlayState,
+    LevelUpBannerState, MinimapBlip, MinimapBlipKind, MinimapOverlayState, OverheadEnemyBarView,
+    OverlayRenderer, XpPopupEntry,
+};
 use crate::pause_movie::{
     FrontEndMenuAction, FrontEndMenuState, FrontEndPage, PauseMenuAction, PauseMenuEntry,
     PauseMenuState, VaultHunterClass,
 };
 use crate::postprocess::{DownPostProcessParams, InventoryBackdropParams};
 use crate::loadout::{
-    LoadoutSlot, MAX_LOADOUT_SLOTS, PHASELOCK_COOLDOWN_SECONDS, PHASELOCK_DURATION_SECONDS,
-    PhaselockCastResult, PhaselockPlayState, PhaselockTargetCandidate, PlayLoadout, WeaponFamily,
-    WeaponFeel, WeaponRegistryScope,
+    BadassRankProfile, BadassStat, EquippedGearCombatStats, LoadoutSlot, MAX_LOADOUT_SLOTS,
+    PHASELOCK_COOLDOWN_SECONDS, PHASELOCK_DURATION_SECONDS, PhaselockCastResult,
+    PhaselockPlayState, PhaselockTargetCandidate, PlayLoadout, WeaponFamily, WeaponFeel,
+    WeaponRegistryScope, eval_amp_shot, eval_roid_melee_bonus, eval_shield_break_nova,
 };
 use crate::loot::{
     DEFAULT_STARTING_MONEY, LootAimTarget, LootPickupKind, LootTransformUpdate, LootWorldState,
+    StaticPickupFlavor,
 };
 use crate::material::BspMaterialPaths;
 use crate::movement::collide::{CollisionWorld, Shape};
@@ -130,17 +141,19 @@ use crate::play::world_sync::{
     GameplayStep, GameplayStepRequest, HostProjectileDamage, PAWN_HIT_BRUSH_SENTINEL,
 };
 use crate::projectiles::{
-    DirectHitEvent, ExplosionVfxEvent, ProjectileKind, ProjectileRenderSample, ProjectileWorld,
-    SLAG_DEFAULT_DURATION_S, SplashHitEvent, StatusTickEvent, TargetStatusTracker, TargetSurface,
-    element_surface_multiplier,
+    DirectHitEvent, ExplosionVfxEvent, GrenadeDelivery, GrenadePool, GrenadeSpec, ProjectileKind,
+    ProjectileRenderSample, ProjectileWorld, SLAG_DEFAULT_DURATION_S, SplashHitEvent,
+    StatusTickEvent, TargetStatusTracker, TargetSurface, element_surface_multiplier,
+    grenade_aoe_damage,
 };
 use crate::render::{
     DrawReport, Drawer, GpuTextureSource, Lighting, SceneRenderer, TextureSource,
     resolve_bsp_material_input,
 };
 use crate::sanctuary_slice::{
-    DEFAULT_RANGE_CENTER, DamageElement as RangeDamageElement, RANGE_SKIRMISHER_ID,
-    RANGE_TARGET_DUMMY_ID, RangeKillEvent, SANCTUARY_FIRE_MISSION_PATH, SanctuaryFireMissionStage,
+    ActionSkillRuntime, ActiveActionSkillKind, DEFAULT_RANGE_CENTER,
+    DamageElement as RangeDamageElement, RANGE_SKIRMISHER_ID, RANGE_TARGET_DUMMY_ID,
+    RangeKillEvent, SANCTUARY_FIRE_MISSION_PATH, SanctuaryFireMissionStage,
     SanctuaryFireMissionState, SanctuaryRangeCombatState, SanctuaryRangeCombatant, is_headshot_hit,
 };
 use crate::sim::{
@@ -160,8 +173,10 @@ use crate::vendors::{
     VendorsState, family_index,
 };
 use crate::vfx::{PhaselockOrb, VfxElement, VfxRenderer, VfxState};
-use crate::viewmodel::{LoadoutVisuals, WeaponVisualSlot};
-use crate::weapon::{Gun, PawnTarget, RangeSource, Shot, ShotHit, WeaponSpec, WeaponStats};
+use crate::viewmodel::{CombatViewmodelPose, LoadoutVisuals, WeaponVisualSlot};
+use crate::weapon::{
+    AdsState, Gun, MeleeState, PawnTarget, RangeSource, Shot, ShotHit, WeaponSpec, WeaponStats,
+};
 use crate::weapon_firing_data::{
     DamageElement, ManufacturerQuirks, StatusEffectSpec, WeaponFireKind, WeaponFiringProfile,
     WeaponPackageQuery, extract_firing_profile_from_package_objects,
@@ -1246,6 +1261,7 @@ pub struct ActionBridge {
     skill_allocations_to_ui: Arc<Mutex<Option<(u32, Vec<SaveSkillAllocation>)>>>,
     session_save_out: Arc<Mutex<Option<PlayerSaveGame>>>,
     map_transition_out: Arc<Mutex<Option<MapTransitionRequest>>>,
+    selected_vault_hunter: Arc<Mutex<Option<VaultHunterId>>>,
     modal_open: Arc<AtomicBool>,
     ads_held: Arc<AtomicBool>,
     interact_held: Arc<AtomicBool>,
@@ -1339,6 +1355,19 @@ impl ActionBridge {
         self.ads_held.load(Ordering::Relaxed)
     }
 
+    /// Publishes a Vault Hunter class switch so [`PlayDrawer`] can update [`WindowedUiLayer`]'s Skills tab
+    /// when installed class packages exist (lane WD-INT; **UNVERIFIED**).
+    pub fn set_selected_vault_hunter(&self, hunter: VaultHunterId) {
+        if let Ok(mut slot) = self.selected_vault_hunter.lock() {
+            *slot = Some(hunter);
+        }
+    }
+
+    /// Consumes a pending Vault Hunter class switch for [`PlayDrawer`] (lane WD-INT; **UNVERIFIED**).
+    pub fn take_selected_vault_hunter(&self) -> Option<VaultHunterId> {
+        self.selected_vault_hunter.lock().ok()?.take()
+    }
+
     /// Publishes this frame's active projectile samples, explosions, and elemental tracers for [`PlayDrawer`].
     ///
     /// Always replaces `samples` (so expired projectiles clear immediately rather than lingering stale) and caps
@@ -1424,6 +1453,11 @@ impl ActionBridge {
             }
             pending.ui_skill_confirm |= actions.ui_skill_confirm;
             pending.ui_skill_overview |= actions.ui_skill_overview;
+            pending.grenade_throw |= actions.grenade_throw;
+            pending.melee |= actions.melee;
+            if let Some(ads) = actions.ads_held {
+                pending.ads_held = Some(ads);
+            }
         }
     }
 
@@ -1708,6 +1742,10 @@ pub struct InputCollector {
     arrow_down: bool,
     /// The trigger was pressed since the last message (a click shorter than a frame still counts).
     fire_press: bool,
+    /// Grenade throw (`G`) pressed since the last message when no modal menu is open (lane WD-INT; UNVERIFIED).
+    grenade_throw: bool,
+    /// Melee strike (`V`) pressed since the last message when no modal menu is open (lane WD-INT; UNVERIFIED).
+    melee: bool,
     /// Interact (`E`) held state for FFYL Give Up hold progression (Wave 2).
     interact_held: bool,
     /// Interact (`E`), reload (`R`), and Phaselock (`F`) presses latched since the last message (lane H-PLAY-SYNC).
@@ -1784,6 +1822,10 @@ impl InputCollector {
         actions.ui_status_tab_cycle = std::mem::take(&mut self.ui_status_tab_cycle);
         actions.ui_skill_confirm = std::mem::take(&mut self.ui_skill_confirm);
         actions.ui_skill_overview = std::mem::take(&mut self.ui_skill_overview);
+        actions.grenade_throw =
+            std::mem::take(&mut self.grenade_throw) && !self.wants_cursor_released();
+        actions.melee = std::mem::take(&mut self.melee) && !self.wants_cursor_released();
+        actions.ads_held = (self.ads_held && !self.wants_cursor_released()).then_some(true);
         actions
     }
 
@@ -1828,6 +1870,8 @@ impl InputCollector {
             self.fire_press = false;
             self.ads_held = false;
             self.interact_held = false;
+            self.grenade_throw = false;
+            self.melee = false;
             if let Some(bridge) = &self.action_bridge {
                 bridge.set_ads_held(false);
                 bridge.set_interact_held(false);
@@ -1962,9 +2006,19 @@ impl InputCollector {
             KeyCode::KeyC if press => self.ui_compare = true,
             KeyCode::PageDown if press => self.ui_sort = self.ui_sort.saturating_add(1),
             KeyCode::PageUp if press => self.ui_sort = self.ui_sort.saturating_sub(1),
-            KeyCode::KeyG if press => self.ui_drop = true,
+            KeyCode::KeyG if press => {
+                self.ui_drop = true;
+                if !self.wants_cursor_released() {
+                    self.grenade_throw = true;
+                }
+            }
             KeyCode::KeyU | KeyCode::Backspace | KeyCode::Delete if press => self.ui_unequip = true,
-            KeyCode::KeyV if press => self.ui_mark_fav = true,
+            KeyCode::KeyV if press => {
+                self.ui_mark_fav = true;
+                if !self.wants_cursor_released() {
+                    self.melee = true;
+                }
+            }
             KeyCode::KeyT | KeyCode::KeyX if press => self.ui_mark_junk = true,
             KeyCode::Equal | KeyCode::NumpadAdd if nav_fire => {
                 self.ui_zoom = self.ui_zoom.saturating_add(1);
@@ -2074,6 +2128,8 @@ impl InputCollector {
         self.drag_look = false;
         self.ads_held = false;
         self.interact_held = false;
+        self.grenade_throw = false;
+        self.melee = false;
         if let Some(bridge) = &self.action_bridge {
             bridge.set_ads_held(false);
             bridge.set_interact_held(false);
@@ -2158,6 +2214,8 @@ impl InputCollector {
             if self.wants_cursor_released() {
                 self.ads_held = false;
                 self.interact_held = false;
+                self.grenade_throw = false;
+                self.melee = false;
             }
             bridge.set_ads_held(self.ads_held);
             bridge.set_interact_held(self.interact_held);
@@ -2187,6 +2245,9 @@ impl InputCollector {
             actions.ui_status_tab_cycle = std::mem::take(&mut self.ui_status_tab_cycle);
             actions.ui_skill_confirm = std::mem::take(&mut self.ui_skill_confirm);
             actions.ui_skill_overview = std::mem::take(&mut self.ui_skill_overview);
+            actions.grenade_throw =
+                std::mem::take(&mut self.grenade_throw) && !self.wants_cursor_released();
+            actions.melee = std::mem::take(&mut self.melee) && !self.wants_cursor_released();
             bridge.push(actions);
         }
         out.toggle_fly = std::mem::take(&mut self.toggle_fly);
@@ -2510,6 +2571,49 @@ pub struct PlayWorld {
     pending_extra_audio_cues: Vec<PlayAudioCue>,
     /// Per-frame expanding elemental nova bursts `(center, element, radius)` drained into `Snapshot::elemental_bursts` (lane WAB-INT; UNVERIFIED).
     pending_elemental_bursts: Vec<([f32; 3], VfxElement, f32)>,
+    /// Ballistic grenade simulation pool (`G`; lane WD-INT / WD1; **UNVERIFIED** host stand-in).
+    grenade_pool: GrenadePool,
+    /// Current / maximum player grenade inventory counts (lane WD-INT / WD1; **UNVERIFIED** host stand-in).
+    grenade_count: u32,
+    grenade_max: u32,
+    /// Latched one-shot grenade throw (`G`) trigger (lane WD-INT / WD1; **UNVERIFIED**).
+    grenade_throw_latched: bool,
+    /// Remaining duration (s) of the left-hand grenade toss viewmodel animation (lane WD-INT / WD1; **UNVERIFIED**).
+    grenade_throw_timer_s: f32,
+    /// First-person melee strike (`V`) state machine (lane WD-INT / WD1; **UNVERIFIED** host stand-in).
+    melee_state: MeleeState,
+    /// Latched one-shot melee strike (`V`) trigger (lane WD-INT / WD1; **UNVERIFIED**).
+    melee_latched: bool,
+    /// Pending Roid shield melee flat bonus captured on melee trigger (lane WD-INT / WD6; **UNVERIFIED**).
+    pending_melee_roid_bonus: f32,
+    /// Smooth Aim Down Sights (`RMB`) FOV, spread, and recoil controller (lane WD-INT / WD1; **UNVERIFIED**).
+    ads_state: AdsState,
+    /// Persistent script override for `ads_on` / `ads_off` play-script directives (lane WD-INT; **UNVERIFIED**).
+    script_ads_override: Option<bool>,
+    /// Map-extracted interactive loot containers registry (`E` to open + 3D pop-out drops; lane WD-INT / WD2; **UNVERIFIED**).
+    loot_containers: LootContainerRegistry,
+    /// Deterministic counter mixed into container drop RNG seeds (lane WD-INT / WD2; **UNVERIFIED**).
+    loot_container_open_seq: u64,
+    /// Reticle hitmarker confirmation timer `(state, remaining_s)` decaying over `0.20 s` (lane WD-INT / WD3; **UNVERIFIED**).
+    hitmarker: Option<(HitmarkerOverlayState, f32)>,
+    /// Directional incoming-damage warning arcs `(arc, remaining_s)` decaying over `0.90 s` (lane WD-INT / WD3; **UNVERIFIED**).
+    directional_damage_arcs: Vec<(DirectionalDamageArc, f32)>,
+    /// Active floating `+XP` kill/mission popups (lane WD-INT / WD3; **UNVERIFIED**).
+    xp_popups: Vec<XpPopupEntry>,
+    /// Active `"LEVEL UP!"` banner `(state, remaining_s)` fading over `3.5 s` (lane WD-INT / WD3; **UNVERIFIED**).
+    level_up_banner: Option<(LevelUpBannerState, f32)>,
+    /// Unified 6-Vault-Hunter action skill runtime (lane WD-INT / WD5; **UNVERIFIED** host stand-in).
+    action_skill: ActionSkillRuntime,
+    /// Fractional ammo regeneration accumulator for Salvador's Gunzerking (lane WD-INT / WD5; **UNVERIFIED**).
+    gunzerk_ammo_accum: f32,
+    /// One-shot rising-edge shield break flag pushed onto `Snapshot::hud_skill_class` (lane WD-INT / WD7; **UNVERIFIED**).
+    shield_breaking_pulse: bool,
+    /// True once non-Sanctuary outdoor auto-encounters have been seeded for this map (lane WD-INT / WD5; **UNVERIFIED**).
+    outdoor_encounters_seeded: bool,
+    /// Live aggregated combat stats across equipped Shield / Grenade Mod / Class Mod / Relic + Badass Rank (lane WD-INT / WD6; **UNVERIFIED**).
+    equipped_gear_stats: EquippedGearCombatStats,
+    /// Account-wide toggleable Badass Rank combat profile (lane WD-INT / WD6; **UNVERIFIED**).
+    badass_rank: BadassRankProfile,
 }
 
 /// Canonical 6-pool ammo keys matching `PlayWorld::ammo_reserves` (`[Pistol, SMG, AR, Shotgun, Sniper, Launcher]`).
@@ -2560,6 +2664,110 @@ fn range_element_to_vfx(elem: RangeDamageElement) -> VfxElement {
 fn weapon_element_to_vfx(elem: DamageElement) -> VfxElement {
     range_element_to_vfx(weapon_element_to_range(elem))
 }
+
+fn vfx_element_to_range(elem: VfxElement) -> RangeDamageElement {
+    match elem {
+        VfxElement::Kinetic => RangeDamageElement::Kinetic,
+        VfxElement::Fire => RangeDamageElement::Fire,
+        VfxElement::Shock => RangeDamageElement::Shock,
+        VfxElement::Corrosive => RangeDamageElement::Corrosive,
+        VfxElement::Explosive => RangeDamageElement::Explosive,
+        VfxElement::Slag => RangeDamageElement::Slag,
+    }
+}
+
+fn element_name_to_vfx(name: &str) -> VfxElement {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.contains("fire") || lower.contains("incendiary") {
+        VfxElement::Fire
+    } else if lower.contains("shock") || lower.contains("electric") {
+        VfxElement::Shock
+    } else if lower.contains("corrosive") || lower.contains("acid") {
+        VfxElement::Corrosive
+    } else if lower.contains("slag") {
+        VfxElement::Slag
+    } else if lower.contains("explosive") {
+        VfxElement::Explosive
+    } else {
+        VfxElement::Kinetic
+    }
+}
+
+fn grenade_delivery_from_tag(tag: &str) -> GrenadeDelivery {
+    let lower = tag.trim().to_ascii_lowercase();
+    if lower.contains("longbow") {
+        GrenadeDelivery::Longbow
+    } else if lower.contains("homing") {
+        GrenadeDelivery::Homing
+    } else if lower.contains("mirv") || lower.contains("bouncing") {
+        GrenadeDelivery::Mirv
+    } else {
+        GrenadeDelivery::Lobbed
+    }
+}
+
+const fn vault_hunter_to_action_skill(class: VaultHunterClass) -> ActiveActionSkillKind {
+    match class {
+        VaultHunterClass::Siren => ActiveActionSkillKind::Phaselock,
+        VaultHunterClass::Commando => ActiveActionSkillKind::SabreTurret,
+        VaultHunterClass::Gunzerker => ActiveActionSkillKind::Gunzerking,
+        VaultHunterClass::Assassin => ActiveActionSkillKind::Decepti0n,
+        VaultHunterClass::Mechromancer => ActiveActionSkillKind::Deathtrap,
+        VaultHunterClass::Psycho => ActiveActionSkillKind::BuzzAxeRampage,
+    }
+}
+
+const fn vault_hunter_to_hud_icon(class: VaultHunterClass) -> HudVaultHunterIcon {
+    match class {
+        VaultHunterClass::Siren => HudVaultHunterIcon::Siren,
+        VaultHunterClass::Commando => HudVaultHunterIcon::Commando,
+        VaultHunterClass::Gunzerker => HudVaultHunterIcon::Gunzerker,
+        VaultHunterClass::Assassin => HudVaultHunterIcon::Assassin,
+        VaultHunterClass::Mechromancer => HudVaultHunterIcon::Mechromancer,
+        VaultHunterClass::Psycho => HudVaultHunterIcon::Psycho,
+    }
+}
+
+const fn vault_hunter_to_asset_id(class: VaultHunterClass) -> VaultHunterId {
+    match class {
+        VaultHunterClass::Siren => VaultHunterId::Siren,
+        VaultHunterClass::Commando => VaultHunterId::Commando,
+        VaultHunterClass::Gunzerker => VaultHunterId::Gunzerker,
+        VaultHunterClass::Assassin => VaultHunterId::Assassin,
+        VaultHunterClass::Mechromancer => VaultHunterId::Mechromancer,
+        VaultHunterClass::Psycho => VaultHunterId::Psycho,
+    }
+}
+
+const fn vault_hunter_class_key(class: VaultHunterClass) -> &'static str {
+    match class {
+        VaultHunterClass::Siren => "siren",
+        VaultHunterClass::Commando => "commando",
+        VaultHunterClass::Gunzerker => "gunzerker",
+        VaultHunterClass::Assassin => "assassin",
+        VaultHunterClass::Mechromancer => "mechromancer",
+        VaultHunterClass::Psycho => "psycho",
+    }
+}
+
+fn is_sanctuary_map_label(label: &str) -> bool {
+    let lower = label.trim().to_ascii_lowercase();
+    lower.is_empty() || lower.contains("sanctuary")
+}
+
+/// Cumulative XP threshold needed to advance from `level` to `level + 1` (lane WD-INT; **UNVERIFIED** host stand-in).
+const fn xp_required_for_next_level(level: u32) -> i64 {
+    let lv = if level < 1 { 1 } else { level as i64 };
+    250 * lv
+}
+
+const GRENADE_THROW_ANIM_DURATION_S: f32 = 0.42;
+const HITMARKER_DURATION_S: f32 = 0.20;
+const DIRECTIONAL_DAMAGE_DURATION_S: f32 = 0.90;
+const XP_POPUP_DURATION_S: f32 = 1.60;
+const LEVEL_UP_BANNER_DURATION_S: f32 = 3.50;
+const LOOT_CONTAINER_INTERACT_RANGE_UU: f32 = 320.0;
+const MELEE_AIM_CONE_MIN_DOT: f64 = 0.40;
 
 fn range_element_to_srgb(elem: RangeDamageElement, is_critical: bool) -> [u8; 4] {
     if is_critical && elem == RangeDamageElement::Kinetic {
@@ -2766,6 +2974,28 @@ impl PlayWorld {
             dialog_subtitle: None,
             pending_extra_audio_cues: Vec::new(),
             pending_elemental_bursts: Vec::new(),
+            grenade_pool: GrenadePool::new(),
+            grenade_count: crate::hud_movie::PLAY_FALLBACK_GRENADES,
+            grenade_max: crate::hud_movie::PLAY_FALLBACK_GRENADES,
+            grenade_throw_latched: false,
+            grenade_throw_timer_s: 0.0,
+            melee_state: MeleeState::new(crate::loadout::DEFAULT_LOADOUT_LEVEL.clamp(1, 80) as u8),
+            melee_latched: false,
+            pending_melee_roid_bonus: 0.0,
+            ads_state: AdsState::default(),
+            script_ads_override: None,
+            loot_containers: LootContainerRegistry::new(),
+            loot_container_open_seq: 0,
+            hitmarker: None,
+            directional_damage_arcs: Vec::new(),
+            xp_popups: Vec::new(),
+            level_up_banner: None,
+            action_skill: ActionSkillRuntime::new(ActiveActionSkillKind::Phaselock),
+            gunzerk_ammo_accum: 0.0,
+            shield_breaking_pulse: false,
+            outdoor_encounters_seeded: false,
+            equipped_gear_stats: EquippedGearCombatStats::default(),
+            badass_rank: BadassRankProfile::default(),
         }
     }
 
@@ -3797,6 +4027,103 @@ impl PlayWorld {
         &self.loot
     }
 
+    /// Attaches a WD2 [`LootContainerRegistry`] for interactive chests, ammo crates, and lockers
+    /// (lane WD-INT / WD2; **UNVERIFIED** host stand-in).
+    pub fn with_loot_containers(mut self, containers: LootContainerRegistry) -> PlayWorld {
+        self.loot_containers = containers;
+        self
+    }
+
+    /// Read-only view of the WD2 interactive loot container registry (lane WD-INT / WD2).
+    pub fn loot_containers(&self) -> &LootContainerRegistry {
+        &self.loot_containers
+    }
+
+    /// Current player grenade count (lane WD-INT / WD1; **UNVERIFIED**).
+    pub const fn grenade_count(&self) -> u32 {
+        self.grenade_count
+    }
+
+    /// Maximum player grenade capacity (lane WD-INT / WD1; **UNVERIFIED**).
+    pub const fn grenade_max(&self) -> u32 {
+        self.grenade_max
+    }
+
+    /// Read-only view of live thrown grenades (lane WD-INT / WD1).
+    pub fn grenade_pool(&self) -> &GrenadePool {
+        &self.grenade_pool
+    }
+
+    /// Read-only view of the smooth Aim Down Sights controller (lane WD-INT / WD1).
+    pub fn ads_state(&self) -> &AdsState {
+        &self.ads_state
+    }
+
+    /// Effective horizontal camera FOV in degrees after ADS zoom interpolation (lane WD-INT / WD1).
+    pub fn effective_fov_deg(&self) -> f32 {
+        self.ads_state.effective_fov_deg(self.fov_deg as f32)
+    }
+
+    /// Read-only view of the first-person melee strike state machine (lane WD-INT / WD1).
+    pub fn melee_state(&self) -> &MeleeState {
+        &self.melee_state
+    }
+
+    /// Read-only view of the 6-Vault-Hunter action skill runtime (lane WD-INT / WD5).
+    pub fn action_skill(&self) -> &ActionSkillRuntime {
+        &self.action_skill
+    }
+
+    /// Read-only view of the live aggregated non-weapon gear combat stats (lane WD-INT / WD6).
+    pub fn equipped_gear_stats(&self) -> &EquippedGearCombatStats {
+        &self.equipped_gear_stats
+    }
+
+    /// Read-only view of the toggleable Badass Rank combat profile (lane WD-INT / WD6).
+    pub fn badass_rank(&self) -> &BadassRankProfile {
+        &self.badass_rank
+    }
+
+    /// Configures the account-wide Badass Rank combat profile and recomputes live gear stats
+    /// (lane WD-INT / WD6; **UNVERIFIED** host stand-in).
+    pub fn with_badass_rank(mut self, profile: BadassRankProfile) -> PlayWorld {
+        self.badass_rank = profile;
+        self.recompute_equipped_gear_stats(true);
+        self
+    }
+
+    /// Replaces the Badass Rank combat profile at runtime and recomputes live gear stats.
+    pub fn set_badass_rank(&mut self, profile: BadassRankProfile) {
+        self.badass_rank = profile;
+        self.recompute_equipped_gear_stats(true);
+    }
+
+    /// Currently selected Vault Hunter class (`Siren` / Maya by default; lane WD-INT).
+    pub const fn selected_vault_hunter(&self) -> VaultHunterClass {
+        self.front_end_menu.selected_class
+    }
+
+    /// Switches the active Vault Hunter class, resetting the action skill runtime to the matching
+    /// class skill and notifying `PlayDrawer` / `WindowedUiLayer` to refresh the Skills tab when
+    /// installed class packages exist (lane WD-INT / WD4 / WD5 / WD7; **UNVERIFIED** host stand-in).
+    pub fn select_vault_hunter(&mut self, class: VaultHunterClass) {
+        self.front_end_menu.selected_class = class;
+        let kind = vault_hunter_to_action_skill(class);
+        if self.action_skill.kind != kind {
+            self.action_skill = ActionSkillRuntime::new(kind);
+            self.gunzerk_ammo_accum = 0.0;
+        }
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            bridge.set_selected_vault_hunter(vault_hunter_to_asset_id(class));
+        }
+        self.front_end_menu.status_hint = Some(format!(
+            "Selected {} ({} - {})",
+            class.display_name(),
+            class.class_title(),
+            class.action_skill_name(),
+        ));
+    }
+
     /// Attaches interactive Sanctuary vending machines (lane I2; UNVERIFIED host stand-in).
     pub fn with_vendors(mut self, vendors: VendorsState) -> PlayWorld {
         self.vendors = vendors;
@@ -3840,6 +4167,7 @@ impl PlayWorld {
     pub fn with_inventory(mut self, inventory: InventoryState) -> PlayWorld {
         self.inventory = inventory;
         self.sync_equipped_shield_base_stats(true);
+        self.recompute_equipped_gear_stats(true);
         self
     }
 
@@ -3941,8 +4269,945 @@ impl PlayWorld {
     /// Applies host-side shield damage and resets the shield recharge delay timer (**UNVERIFIED** host stand-in).
     pub fn damage_host_shield(&mut self, amount: f32) {
         if amount.is_finite() && amount > 0.0 {
+            let prev = self.host_shield;
             self.host_shield = (self.host_shield - amount).max(0.0);
             self.host_shield_delay_timer = self.host_shield_recharge_delay;
+            self.on_player_shield_damaged(prev);
+        }
+    }
+
+    /// Recomputes live aggregated gear combat stats (Shield, Grenade Mod, Class Mod, Relic + Badass Rank)
+    /// from `self.inventory.equipped_gear` (lane WD-INT / WD6; **UNVERIFIED** host stand-in).
+    fn recompute_equipped_gear_stats(&mut self, preserve_shield_ratio: bool) {
+        let stats = EquippedGearCombatStats::from_equipped_cards(&self.inventory.equipped_gear)
+            .with_badass_rank(&self.badass_rank);
+        let next_max_grenades = crate::hud_movie::PLAY_FALLBACK_GRENADES
+            .saturating_add(u32::from(stats.grenade.max_grenades_bonus))
+            .clamp(1, 30);
+        let prev_max_grenades = self.grenade_max;
+        self.grenade_max = next_max_grenades;
+        if next_max_grenades > prev_max_grenades && self.grenade_count == prev_max_grenades {
+            self.grenade_count = next_max_grenades;
+        } else {
+            self.grenade_count = self.grenade_count.min(self.grenade_max);
+        }
+
+        let has_equipped_shield =
+            self.inventory.equipped_gear[GearSlotKind::Shield.index()].is_some();
+        if has_equipped_shield && stats.shield.capacity > 0.0 {
+            let prev_max = self.host_max_shield;
+            let ratio = if prev_max > 0.0 && self.host_shield.is_finite() {
+                (self.host_shield / prev_max).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            self.host_base_max_shield = stats.shield.capacity;
+            if stats.shield.recharge_delay_s > 0.0 {
+                self.host_base_shield_delay = stats.shield.recharge_delay_s;
+            }
+            if stats.shield.recharge_rate > 0.0 {
+                self.host_base_shield_rate = stats.shield.recharge_rate;
+            }
+            if preserve_shield_ratio {
+                let next_max = (self.host_base_max_shield
+                    * self.live_skill_mods.shield_capacity_multiplier())
+                .max(1.0);
+                self.host_max_shield = next_max;
+                self.host_shield = (next_max * ratio).clamp(0.0, next_max);
+                self.host_shield_recharge_delay = (self.host_base_shield_delay
+                    * self.live_skill_mods.shield_recharge_delay_multiplier())
+                .max(0.1);
+                self.host_shield_recharge_rate = (self.host_base_shield_rate
+                    * self.live_skill_mods.shield_recharge_rate_multiplier())
+                .max(1.0);
+            }
+        }
+        self.equipped_gear_stats = stats;
+        self.sync_fleet_move_speed();
+    }
+
+    /// Triggers reticle hitmarker confirmation and plays the matching hitmarker Wwise cue
+    /// (lane WD-INT / WD3 / WD8; **UNVERIFIED** host stand-in).
+    fn trigger_hitmarker(&mut self, is_crit: bool, is_kill: bool, element_rgb: Option<[f32; 3]>) {
+        let prev_kill = self
+            .hitmarker
+            .as_ref()
+            .is_some_and(|(hm, rem)| *rem > 0.0 && hm.is_kill);
+        let prev_crit = self
+            .hitmarker
+            .as_ref()
+            .is_some_and(|(hm, rem)| *rem > 0.0 && hm.is_crit);
+        self.hitmarker = Some((
+            HitmarkerOverlayState {
+                alpha: 1.0,
+                is_crit: is_crit || prev_crit,
+                is_kill: is_kill || prev_kill,
+                element_rgb,
+            },
+            HITMARKER_DURATION_S,
+        ));
+        if is_crit {
+            self.push_audio_cue(PlayAudioCue::HitmarkerCrit);
+        } else {
+            self.push_audio_cue(PlayAudioCue::HitmarkerNormal);
+        }
+    }
+
+    /// Pushes a directional incoming-damage arc around the center reticle ring computed from the
+    /// attacker's world position relative to the player's position and yaw (lane WD-INT / WD3; **UNVERIFIED**).
+    fn push_directional_damage_arc(&mut self, attacker_pos: [f64; 3], is_shield_hit: bool) {
+        if !attacker_pos.iter().all(|c| c.is_finite())
+            || !self.mover.location.iter().all(|c| c.is_finite())
+        {
+            return;
+        }
+        let dx = attacker_pos[0] - self.mover.location[0];
+        let dy = attacker_pos[1] - self.mover.location[1];
+        let yaw_rad = f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0;
+        let fwd_x = cos_f64(yaw_rad);
+        let fwd_y = sin_f64(yaw_rad);
+        let right_x = -fwd_y;
+        let right_y = fwd_x;
+        let rel_fwd = dx * fwd_x + dy * fwd_y;
+        let rel_right = dx * right_x + dy * right_y;
+        let relative_yaw_rad = if (rel_fwd * rel_fwd + rel_right * rel_right) > 1e-6 {
+            atan2_f64(rel_right, rel_fwd) as f32
+        } else {
+            0.0
+        };
+        if !relative_yaw_rad.is_finite() {
+            return;
+        }
+        if self.directional_damage_arcs.len() >= 8 {
+            self.directional_damage_arcs.remove(0);
+        }
+        self.directional_damage_arcs.push((
+            DirectionalDamageArc {
+                relative_yaw_rad,
+                alpha: 1.0,
+                is_shield_hit,
+            },
+            DIRECTIONAL_DAMAGE_DURATION_S,
+        ));
+    }
+
+    /// Awards XP, emits a floating `+XP` popup, and triggers a celebratory `"LEVEL UP!"` banner +
+    /// skill point + full heal when crossing a level threshold (lane WD-INT / WD3; **UNVERIFIED**).
+    fn award_player_xp(&mut self, xp: u32) {
+        if xp == 0 {
+            return;
+        }
+        self.player_experience = self.player_experience.saturating_add(i64::from(xp));
+        if self.xp_popups.len() >= 6 {
+            self.xp_popups.remove(0);
+        }
+        self.xp_popups.push(XpPopupEntry {
+            xp_amount: xp,
+            age_s: 0.0,
+            max_age_s: XP_POPUP_DURATION_S,
+        });
+        let mut leveled_up = false;
+        while self.player_level < MAX_LEVEL {
+            let need = xp_required_for_next_level(self.player_level);
+            if self.player_experience >= need {
+                self.player_experience -= need;
+                self.player_level = self.player_level.saturating_add(1).min(MAX_LEVEL);
+                self.saved_skill_points_unspent = self.saved_skill_points_unspent.saturating_add(1);
+                leveled_up = true;
+            } else {
+                break;
+            }
+        }
+        if let Some(mission) = self.sanctuary_mission.as_mut() {
+            let need = xp_required_for_next_level(self.player_level).max(1);
+            let pct = ((self.player_experience.max(0) * 100) / need).clamp(0, 99) as u8;
+            mission.set_player_progression(self.player_level, pct);
+        }
+        if leveled_up {
+            self.melee_state
+                .set_player_level(self.player_level.clamp(1, 80) as u8);
+            self.host_health = self.host_max_health;
+            self.host_shield = self.host_max_shield;
+            self.level_up_banner = Some((
+                LevelUpBannerState {
+                    new_level: self.player_level.clamp(1, 80) as u8,
+                    alpha: 1.0,
+                    skill_point_awarded: true,
+                },
+                LEVEL_UP_BANNER_DURATION_S,
+            ));
+            self.push_audio_cue(PlayAudioCue::LevelUp);
+            self.set_status_toast(format!("LEVEL UP! LV {}", self.player_level));
+        }
+    }
+
+    /// Evaluates shield-break rising edge (`prev_shield > 0.0 && host_shield <= 0.0`), pulsing HUD
+    /// `p1.shielddown` and triggering any equipped Nova Shield burst (lane WD-INT / WD6 / WD7; **UNVERIFIED**).
+    fn on_player_shield_damaged(&mut self, prev_shield: f32) {
+        if !(prev_shield.is_finite() && prev_shield > 0.0 && self.host_shield <= 0.0) {
+            return;
+        }
+        self.shield_breaking_pulse = true;
+        let nova = eval_shield_break_nova(prev_shield, self.host_shield, &self.equipped_gear_stats.shield)
+            .map(|(dmg, rad, elem)| (dmg, rad, elem.to_string()));
+        if let Some((nova_dmg, nova_rad, elem_name)) = nova {
+            let center = [
+                self.mover.location[0] as f32,
+                self.mover.location[1] as f32,
+                self.mover.location[2] as f32,
+            ];
+            let vfx_elem = element_name_to_vfx(&elem_name);
+            let range_elem = vfx_element_to_range(vfx_elem);
+            self.pending_elemental_bursts.push((center, vfx_elem, nova_rad));
+            self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
+
+            let targets: Vec<(String, [f64; 3])> = self
+                .sanctuary_range
+                .combatants()
+                .iter()
+                .filter(|c| c.alive)
+                .map(|c| (c.id.clone(), c.location))
+                .collect();
+            let rad_sq = f64::from(nova_rad) * f64::from(nova_rad);
+            let mut hit_any = false;
+            let mut killed_any = false;
+            for (id, loc) in targets {
+                let dx = loc[0] - self.mover.location[0];
+                let dy = loc[1] - self.mover.location[1];
+                let dz = loc[2] - self.mover.location[2];
+                if dx * dx + dy * dy + dz * dz <= rad_sq
+                    && let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
+                        &id,
+                        f64::from(nova_dmg),
+                        range_elem,
+                        false,
+                        f64::from(nova_dmg) * 0.25,
+                        0.45,
+                        Some(loc),
+                    )
+                {
+                    hit_any = true;
+                    killed_any |= dmg_ev.killed;
+                    let mut stats = self.stats.borrow_mut();
+                    stats.combat_hits = stats.combat_hits.saturating_add(1);
+                    if dmg_ev.killed {
+                        stats.combat_kills = stats.combat_kills.saturating_add(1);
+                    }
+                }
+            }
+            if hit_any {
+                let tbl = self.sanctuary_range.pawn_health_table();
+                self.target_registry.sync_range_health(&tbl);
+                self.trigger_hitmarker(false, killed_any, Some(range_elem.color_rgb()));
+                for kill_ev in self.sanctuary_range.drain_kill_events() {
+                    self.handle_range_kill_event(kill_ev);
+                }
+            }
+        }
+    }
+
+    /// Builds a [`GrenadeSpec`] from equipped Grenade Mod + Badass Rank and throws it via [`GrenadePool`]
+    /// (lane WD-INT / WD1 / WD6; **UNVERIFIED** host stand-in).
+    fn throw_active_grenade(&mut self) -> bool {
+        if self.grenade_count == 0 {
+            return false;
+        }
+        let eye = self.mover.eye();
+        let [fwd, _, _] = rotator_axes(self.mover.view);
+        let origin = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+        let dir = [fwd[0] as f32, fwd[1] as f32, fwd[2] as f32];
+        let floor_z = (self.mover.location[2] - self.mover.params.shape.half_height()) as f32;
+        self.grenade_pool.set_floor_z(floor_z);
+
+        let g = &self.equipped_gear_stats.grenade;
+        let lv = self.player_level.clamp(1, 80);
+        let mut lv_scale = 1.0_f64;
+        for _ in 1..lv {
+            lv_scale *= 1.13;
+        }
+        let bar_mult = 1.0 + self.badass_rank.effective_bonus_fraction(BadassStat::GrenadeDamage);
+        let base_damage = if g.damage.is_finite() && g.damage > 0.0 {
+            g.damage
+        } else {
+            (120.0 * lv_scale) as f32
+        };
+        let spec = GrenadeSpec {
+            damage: base_damage * bar_mult,
+            blast_radius_uu: g.blast_radius_uu,
+            fuse_time_s: g.fuse_time_s,
+            element: element_name_to_vfx(&g.element_name),
+            delivery: grenade_delivery_from_tag(&g.delivery_tag),
+            child_count: 4,
+        }
+        .sanitized();
+
+        const RAY_SHAPE: Shape = Shape::Cylinder { radius: 4.0, half_height: 4.0 };
+        let world = &self.world;
+        let thrown = self.grenade_pool.throw_grenade_with_trace(origin, dir, spec, |from, to| {
+            let start = [f64::from(from[0]), f64::from(from[1]), f64::from(from[2])];
+            let end = [f64::from(to[0]), f64::from(to[1]), f64::from(to[2])];
+            let tr = world.trace(&RAY_SHAPE, start, end);
+            if tr.blocked() && !tr.start_solid {
+                Some((
+                    [tr.end[0] as f32, tr.end[1] as f32, tr.end[2] as f32],
+                    [tr.normal[0] as f32, tr.normal[1] as f32, tr.normal[2] as f32],
+                ))
+            } else {
+                None
+            }
+        });
+        if thrown.is_some() {
+            self.grenade_count = self.grenade_count.saturating_sub(1);
+            self.grenade_throw_timer_s = GRENADE_THROW_ANIM_DURATION_S;
+            self.push_audio_cue(PlayAudioCue::GrenadeThrow);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Steps live ballistic grenades, emitting bounce/explosion audio, elemental bursts, AoE damage,
+    /// hitmarkers, and kill XP (lane WD-INT / WD1 / WD3 / WD8; **UNVERIFIED** host stand-in).
+    fn step_grenades(&mut self, dt: f32) {
+        if self.grenade_throw_timer_s > 0.0 {
+            self.grenade_throw_timer_s = (self.grenade_throw_timer_s - dt).max(0.0);
+        }
+        if self.grenade_pool.is_empty() {
+            return;
+        }
+        let prev_bounces: u32 = self
+            .grenade_pool
+            .active()
+            .iter()
+            .map(|g| u32::from(g.bounce_count))
+            .sum();
+        let enemy_positions: Vec<[f32; 3]> = self
+            .sanctuary_range
+            .combatants()
+            .iter()
+            .filter(|c| c.alive)
+            .map(|c| [c.location[0] as f32, c.location[1] as f32, c.location[2] as f32])
+            .collect();
+        const RAY_SHAPE: Shape = Shape::Cylinder { radius: 4.0, half_height: 4.0 };
+        let world = &self.world;
+        let detonations = self.grenade_pool.step(dt, &enemy_positions, |from, to| {
+            let start = [f64::from(from[0]), f64::from(from[1]), f64::from(from[2])];
+            let end = [f64::from(to[0]), f64::from(to[1]), f64::from(to[2])];
+            let tr = world.trace(&RAY_SHAPE, start, end);
+            if tr.blocked() && !tr.start_solid {
+                Some((
+                    [tr.end[0] as f32, tr.end[1] as f32, tr.end[2] as f32],
+                    [tr.normal[0] as f32, tr.normal[1] as f32, tr.normal[2] as f32],
+                ))
+            } else {
+                None
+            }
+        });
+        let next_bounces: u32 = self
+            .grenade_pool
+            .active()
+            .iter()
+            .map(|g| u32::from(g.bounce_count))
+            .sum();
+        if next_bounces > prev_bounces {
+            self.push_audio_cue(PlayAudioCue::GrenadeBounce);
+        }
+        for det in detonations {
+            self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
+            self.pending_elemental_bursts
+                .push((det.pos, det.element, det.blast_radius_uu));
+            let range_elem = vfx_element_to_range(det.element);
+            let status_chance = if matches!(
+                range_elem,
+                RangeDamageElement::Fire
+                    | RangeDamageElement::Shock
+                    | RangeDamageElement::Corrosive
+                    | RangeDamageElement::Slag
+            ) {
+                0.45
+            } else {
+                0.0
+            };
+            let targets: Vec<(String, [f64; 3])> = self
+                .sanctuary_range
+                .combatants()
+                .iter()
+                .filter(|c| c.alive)
+                .map(|c| (c.id.clone(), c.location))
+                .collect();
+            let mut hit_any = false;
+            let mut killed_any = false;
+            for (id, loc) in targets {
+                let target_f32 = [loc[0] as f32, loc[1] as f32, loc[2] as f32];
+                let dmg = grenade_aoe_damage(&det, target_f32);
+                if dmg > 0.0
+                    && let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
+                        &id,
+                        f64::from(dmg),
+                        range_elem,
+                        false,
+                        f64::from(dmg) * 0.25,
+                        status_chance,
+                        Some(loc),
+                    )
+                {
+                    hit_any = true;
+                    killed_any |= dmg_ev.killed;
+                    let mut stats = self.stats.borrow_mut();
+                    stats.combat_hits = stats.combat_hits.saturating_add(1);
+                    if dmg_ev.killed {
+                        stats.combat_kills = stats.combat_kills.saturating_add(1);
+                    }
+                }
+            }
+            if hit_any {
+                let tbl = self.sanctuary_range.pawn_health_table();
+                self.target_registry.sync_range_health(&tbl);
+                self.trigger_hitmarker(false, killed_any, Some(range_elem.color_rgb()));
+                for kill_ev in self.sanctuary_range.drain_kill_events() {
+                    self.handle_range_kill_event(kill_ev);
+                }
+            }
+        }
+    }
+
+    /// Triggers a first-person melee strike (`V`) incorporating level scaling, equipped gear / BAR melee
+    /// bonus, Roid shield depleted bonus, and Decepti0n / Buzz Axe Rampage multipliers (lane WD-INT / WD1 / WD5 / WD6; **UNVERIFIED**).
+    fn trigger_melee_strike(&mut self) -> bool {
+        let skill_melee_mult = self.equipped_gear_stats.melee_damage_bonus
+            + self.badass_rank.effective_bonus_fraction(BadassStat::MeleeDamage);
+        let bladed_bonus = self
+            .loadout
+            .as_ref()
+            .and_then(PlayLoadout::active_slot)
+            .map_or(0.0, |slot| {
+                let t = slot.display_name.to_ascii_lowercase();
+                if t.contains("bayonet") || t.contains("bladed") || t.contains("rapier") || t.contains("law") {
+                    0.50
+                } else {
+                    0.0
+                }
+            });
+        let level = self.player_level.clamp(1, 80) as u8;
+        if self.melee_state.trigger_at_level(level, skill_melee_mult, bladed_bonus) {
+            self.pending_melee_roid_bonus =
+                eval_roid_melee_bonus(self.host_shield, &self.equipped_gear_stats.shield);
+            self.push_audio_cue(PlayAudioCue::MeleeSwing);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Steps [`MeleeState`] and resolves front-cone melee impact (`<= 185 UU`) with Roid + Decepti0n /
+    /// Buzz Axe multipliers, stagger, audio, floating damage, and hitmarker (lane WD-INT / WD1; **UNVERIFIED**).
+    fn step_melee(&mut self, dt: f32) {
+        let Some(strike) = self.melee_state.step(dt) else {
+            return;
+        };
+        let roid_bonus = std::mem::take(&mut self.pending_melee_roid_bonus);
+        let was_stealth = self.action_skill.stealth_active();
+        let action_melee_mult = if was_stealth {
+            self.action_skill.break_deception_on_attack().1
+        } else {
+            self.action_skill.melee_damage_multiplier()
+        };
+        let total_damage = ((strike.damage + roid_bonus) * action_melee_mult).max(1.0);
+
+        let eye = self.mover.eye();
+        let [fwd, _, _] = rotator_axes(self.mover.view);
+        let max_range = f64::from(strike.range_uu);
+
+        let mut best: Option<(String, [f64; 3], f64)> = None;
+        for c in self.sanctuary_range.combatants() {
+            if !c.alive || !c.location.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let target_pt = [c.location[0], c.location[1], c.location[2] + 32.0];
+            let dx = target_pt[0] - eye[0];
+            let dy = target_pt[1] - eye[1];
+            let dz = target_pt[2] - eye[2];
+            let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+            if !dist.is_finite() || dist > max_range {
+                continue;
+            }
+            let dot = if dist <= 1e-4 {
+                1.0
+            } else {
+                (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist
+            };
+            if dot < MELEE_AIM_CONE_MIN_DOT {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(_, _, bd)| dist < *bd) {
+                best = Some((c.id.clone(), target_pt, dist));
+            }
+        }
+
+        if let Some((target_id, hit_pt, _)) = best {
+            // When `strike.stagger` is set, route exact damage through `apply_elemental_damage` with
+            // `is_critical: true` and `raw_damage = total_damage * 0.5` so `SanctuaryRangeCombatant::stagger_sec`
+            // engages cleanly without inflating non-crit melee damage (UNVERIFIED host stand-in).
+            let (raw_arg, crit_arg) = if strike.stagger {
+                (f64::from(total_damage) * 0.5, true)
+            } else {
+                (f64::from(total_damage), was_stealth)
+            };
+            if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
+                &target_id,
+                raw_arg,
+                RangeDamageElement::Kinetic,
+                crit_arg,
+                0.0,
+                0.0,
+                Some(hit_pt),
+            ) {
+                let tbl = self.sanctuary_range.pawn_health_table();
+                self.target_registry.sync_range_health(&tbl);
+                {
+                    let mut stats = self.stats.borrow_mut();
+                    stats.combat_hits = stats.combat_hits.saturating_add(1);
+                    if dmg_ev.killed {
+                        stats.combat_kills = stats.combat_kills.saturating_add(1);
+                    }
+                }
+                self.push_audio_cue(PlayAudioCue::MeleeImpact);
+                self.trigger_hitmarker(was_stealth, dmg_ev.killed, None);
+                for kill_ev in self.sanctuary_range.drain_kill_events() {
+                    self.handle_range_kill_event(kill_ev);
+                }
+            }
+        }
+    }
+
+    /// Spawns real 3D pop-out [`LootPickup`] items from WD2 [`ContainerLootDropSpec`] entries
+    /// (lane WD-INT / WD2; **UNVERIFIED** host stand-in).
+    fn spawn_container_loot_drops(&mut self, drops: &[crate::interact::ContainerLootDropSpec]) {
+        let level = self.player_level.max(1);
+        for (idx, drop_spec) in drops.iter().enumerate() {
+            let origin = drop_spec.origin;
+            let rest_pos = [
+                origin[0] + drop_spec.velocity[0] * 0.38,
+                origin[1] + drop_spec.velocity[1] * 0.38,
+                (origin[2] - 28.0).max((self.mover.location[2] - self.mover.params.shape.half_height()) as f32),
+            ];
+            match drop_spec.item_kind {
+                ContainerDropItemKind::AmmoBox => {
+                    let fam = match (self.loot_container_open_seq as usize + idx) % 4 {
+                        0 => WeaponFamily::Pistol,
+                        1 => WeaponFamily::Smg,
+                        2 => WeaponFamily::AssaultRifle,
+                        _ => WeaponFamily::Shotgun,
+                    };
+                    let amount = match fam {
+                        WeaponFamily::Pistol | WeaponFamily::AssaultRifle => 18,
+                        WeaponFamily::Smg => 24,
+                        WeaponFamily::Shotgun => 8,
+                        WeaponFamily::SniperRifle => 6,
+                        WeaponFamily::Launcher => 3,
+                    };
+                    self.loot.spawn_pickup_with_arc(
+                        origin,
+                        rest_pos,
+                        LootPickupKind::Ammo { family: fam, amount },
+                        None,
+                    );
+                }
+                ContainerDropItemKind::GrenadePickup => {
+                    self.loot.spawn_grenade_pickup(origin, rest_pos, 1, None);
+                }
+                ContainerDropItemKind::HealthVial => {
+                    self.loot.spawn_pickup_with_arc(
+                        origin,
+                        rest_pos,
+                        LootPickupKind::Health { amount: 35.0 },
+                        None,
+                    );
+                }
+                ContainerDropItemKind::MoneyStack(amount) => {
+                    self.loot.spawn_pickup_with_arc(
+                        origin,
+                        rest_pos,
+                        LootPickupKind::Cash { amount: amount.max(1) },
+                        None,
+                    );
+                }
+                ContainerDropItemKind::EridiumBar(amount) => {
+                    self.loot
+                        .spawn_eridium_pickup(origin, rest_pos, amount.max(1), amount >= 4, None);
+                }
+                ContainerDropItemKind::RolledWeapon => {
+                    let slot = if let Some(loadout) = self.loadout.as_ref()
+                        && !loadout.slots.is_empty()
+                    {
+                        let pick = (self.loot_container_open_seq as usize + idx) % loadout.slots.len();
+                        loadout.slots[pick].clone()
+                    } else {
+                        let mut ws = WeaponStats::new(36.0 + f64::from(level) * 4.0, 0.20, Some(1.0), Some(4200.0));
+                        ws.clip_size = Some(16);
+                        ws.initial_clip = Some(16);
+                        ws.initial_total_ammo = Some(210);
+                        ws.reload_time = Some(1.5);
+                        LoadoutSlot::new(
+                            "Chest Rolled Repeater",
+                            "Dahl",
+                            WeaponFamily::Pistol,
+                            "Rare",
+                            level,
+                            ws,
+                            crate::loadout::GestaltParts::default(),
+                        )
+                    };
+                    self.loot.spawn_pickup_with_arc(
+                        origin,
+                        rest_pos,
+                        LootPickupKind::Weapon { slot: Box::new(slot) },
+                        None,
+                    );
+                }
+                ContainerDropItemKind::RolledShield => {
+                    let cap = 160.0 + (level as f32) * 24.0;
+                    let item = GearItem::new(
+                        0,
+                        GearSlotKind::Shield,
+                        "Chest Protective Shield",
+                        "Pangolin",
+                        "Uncommon",
+                        level,
+                        (level as i32) * 45,
+                        vec![
+                            GearStatRow::new("capacity", "Capacity", cap, format!("{}", cap.round() as i32), 0, Some(true)),
+                            GearStatRow::new("rechargerate", "Recharge Rate", 32.0, "32", 0, Some(true)),
+                            GearStatRow::new("rechargedelay", "Recharge Delay", 2.8, "2.80", 2, Some(false)),
+                        ],
+                        None,
+                    );
+                    self.loot.spawn_pickup_with_arc(
+                        origin,
+                        rest_pos,
+                        LootPickupKind::Gear { item: Box::new(item) },
+                        None,
+                    );
+                }
+                ContainerDropItemKind::RolledGrenadeMod => {
+                    let dmg = 115.0 + (level as f32) * 20.0;
+                    let item = GearItem::new(
+                        0,
+                        GearSlotKind::GrenadeMod,
+                        "Chest Lobbed Explosive",
+                        "Torgue",
+                        "Uncommon",
+                        level,
+                        (level as i32) * 40,
+                        vec![
+                            GearStatRow::new("damage", "Grenade Damage", dmg, format!("{}", dmg.round() as i32), 0, Some(true)),
+                            GearStatRow::new("radius", "Blast Radius", 380.0, "380", 0, Some(true)),
+                            GearStatRow::new("fuse", "Fuse Time", 1.4, "1.4", 1, Some(false)),
+                        ],
+                        None,
+                    );
+                    self.loot.spawn_pickup_with_arc(
+                        origin,
+                        rest_pos,
+                        LootPickupKind::Gear { item: Box::new(item) },
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Opens a closed WD2 container by `id`, emitting `ChestOpen` audio, 3D pop-out drops, and a status toast
+    /// (lane WD-INT / WD2; **UNVERIFIED** host stand-in).
+    fn open_loot_container_by_id(
+        &mut self,
+        id: u32,
+        frame_world_audio_cues: &mut Vec<WorldAudioCue>,
+    ) -> bool {
+        let kind = match self.loot_containers.get(id) {
+            Some(c) if c.is_closed() => c.kind,
+            _ => return false,
+        };
+        self.loot_container_open_seq = self.loot_container_open_seq.wrapping_add(1);
+        let seed = crate::loot::DEFAULT_LOOT_SEED
+            ^ self.loot_container_open_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let level = self.player_level.clamp(1, 80) as u8;
+        let Some(drops) = self.loot_containers.open_container(id, level, seed) else {
+            return false;
+        };
+        self.spawn_container_loot_drops(&drops);
+        frame_world_audio_cues.push(WorldAudioCue::ChestOpen);
+        self.push_audio_cue(PlayAudioCue::ChestOpen);
+        self.set_status_toast(format!("OPENED {}", kind.display_name().to_ascii_uppercase()));
+        {
+            let mut stats = self.stats.borrow_mut();
+            stats.interact_uses = stats.interact_uses.saturating_add(1);
+        }
+        true
+    }
+
+    /// Deterministic `open_chest` script helper: opens the nearest aimed closed container, or nearest closed
+    /// container, or seeds and opens a nearby fallback Red Weapon Chest (lane WD-INT / WD2; **UNVERIFIED**).
+    fn open_nearest_or_fallback_chest(
+        &mut self,
+        frame_world_audio_cues: &mut Vec<WorldAudioCue>,
+    ) -> bool {
+        let eye = self.mover.eye();
+        let [fwd, _, _] = rotator_axes(self.mover.view);
+        let eye_f = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+        let fwd_f = [fwd[0] as f32, fwd[1] as f32, fwd[2] as f32];
+        if let Some((id, _, _)) =
+            self.loot_containers
+                .nearest_closed_in_range(eye_f, fwd_f, LOOT_CONTAINER_INTERACT_RANGE_UU)
+        {
+            return self.open_loot_container_by_id(id, frame_world_audio_cues);
+        }
+        if let Some(id) = self
+            .loot_containers
+            .containers()
+            .iter()
+            .filter(|c| c.is_closed())
+            .min_by(|a, b| {
+                let dxa = a.pos[0] - eye_f[0];
+                let dya = a.pos[1] - eye_f[1];
+                let dza = a.pos[2] - eye_f[2];
+                let da = dxa * dxa + dya * dya + dza * dza;
+                let dxb = b.pos[0] - eye_f[0];
+                let dyb = b.pos[1] - eye_f[1];
+                let dzb = b.pos[2] - eye_f[2];
+                let db = dxb * dxb + dyb * dyb + dzb * dzb;
+                da.total_cmp(&db)
+            })
+            .map(|c| c.id)
+        {
+            return self.open_loot_container_by_id(id, frame_world_audio_cues);
+        }
+        let pos_f = [
+            self.mover.location[0] as f32,
+            self.mover.location[1] as f32,
+            self.mover.location[2] as f32,
+        ];
+        let yaw_rad = (f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+        let reg = std::mem::take(&mut self.loot_containers);
+        self.loot_containers = reg.with_fallback_sanctuary_and_map_containers(&self.map_label, pos_f, yaw_rad);
+        if let Some(id) = self
+            .loot_containers
+            .containers()
+            .iter()
+            .find(|c| c.is_closed() && c.kind == LootContainerKind::RedWeaponChest)
+            .or_else(|| self.loot_containers.containers().iter().find(|c| c.is_closed()))
+            .map(|c| c.id)
+        {
+            return self.open_loot_container_by_id(id, frame_world_audio_cues);
+        }
+        false
+    }
+
+    /// Seeds outdoor map enemy encounters once on non-Sanctuary maps at live play start
+    /// (lane WD-INT / WD5; **UNVERIFIED** host stand-in).
+    fn maybe_seed_outdoor_encounters(&mut self) {
+        if self.outdoor_encounters_seeded
+            || is_sanctuary_map_label(&self.map_label)
+            || !self.sanctuary_range.combatants().is_empty()
+        {
+            return;
+        }
+        self.outdoor_encounters_seeded = true;
+        let pos = [
+            self.spawn_location[0] as f32,
+            self.spawn_location[1] as f32,
+            self.spawn_location[2] as f32,
+        ];
+        let yaw_rad =
+            (f64::from(self.spawn_rotation.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+        let level = self.player_level.clamp(1, 80) as u8;
+        let count = self
+            .sanctuary_range
+            .spawn_map_encounters(&self.map_label, pos, yaw_rad, level);
+        if count > 0 {
+            self.sync_sanctuary_range_snapshots();
+        }
+    }
+
+    /// Builds the live rotating top-right minimap snapshot from enemies, deployables, vendors,
+    /// Fast Travel stations, mission objective, rare/legendary loot, and friendly NPCs
+    /// (lane WD-INT / WD3; **UNVERIFIED** host stand-in).
+    fn build_minimap_overlay(&self, visible: bool) -> MinimapOverlayState {
+        let mut blips: Vec<MinimapBlip> = Vec::new();
+        for c in self.sanctuary_range.combatants() {
+            if c.alive && c.location.iter().all(|v| v.is_finite()) {
+                blips.push(MinimapBlip {
+                    world_pos: [c.location[0] as f32, c.location[1] as f32, c.location[2] as f32],
+                    kind: MinimapBlipKind::Enemy,
+                    host_label: Some(c.name.clone()),
+                });
+            }
+        }
+        if self.action_skill.is_active()
+            && let Some(pos) = self.action_skill.deployable_pos
+            && pos.iter().all(|v| v.is_finite())
+        {
+            blips.push(MinimapBlip {
+                world_pos: pos,
+                kind: MinimapBlipKind::TurretOrCompanion,
+                host_label: Some(self.action_skill.kind.display_name().to_string()),
+            });
+        }
+        for m in self.vendors.machines() {
+            if m.location.iter().all(|v| v.is_finite()) {
+                blips.push(MinimapBlip {
+                    world_pos: m.location,
+                    kind: MinimapBlipKind::Vendor,
+                    host_label: Some(m.display_name.clone()),
+                });
+            }
+        }
+        for s in self.fast_travel_stations.stations() {
+            if s.location.iter().all(|v| v.is_finite()) {
+                blips.push(MinimapBlip {
+                    world_pos: s.location,
+                    kind: MinimapBlipKind::FastTravel,
+                    host_label: Some("Fast Travel".to_string()),
+                });
+            }
+        }
+        if let Some(mission) = self.sanctuary_mission.as_ref() {
+            let obj_loc = match mission.stage() {
+                SanctuaryFireMissionStage::NotStarted
+                | SanctuaryFireMissionStage::ReadyToTurnIn => Some(mission.giver_location()),
+                SanctuaryFireMissionStage::GoToRange
+                | SanctuaryFireMissionStage::KillTargetWithFire => Some(mission.range_center()),
+                SanctuaryFireMissionStage::Complete => None,
+            };
+            if let Some(loc) = obj_loc
+                && loc.iter().all(|v| v.is_finite())
+            {
+                blips.push(MinimapBlip {
+                    world_pos: [loc[0] as f32, loc[1] as f32, loc[2] as f32],
+                    kind: MinimapBlipKind::MissionObjective,
+                    host_label: Some(mission.mission_title().to_string()),
+                });
+            }
+        }
+        for p in self.loot.pickups() {
+            if !p.position.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let rarity = match &p.kind {
+                LootPickupKind::Weapon { slot } => Some(slot.rarity_name.as_str()),
+                LootPickupKind::Gear { item } => Some(item.rarity_name.as_str()),
+                _ => None,
+            };
+            if let Some(r) = rarity {
+                let lower = r.to_ascii_lowercase();
+                if lower.contains("legendary")
+                    || lower.contains("orange")
+                    || lower.contains("pearl")
+                    || lower.contains("seraph")
+                {
+                    blips.push(MinimapBlip {
+                        world_pos: p.position,
+                        kind: MinimapBlipKind::LootLegendary,
+                        host_label: Some(p.kind.display_label()),
+                    });
+                } else if lower.contains("rare")
+                    || lower.contains("blue")
+                    || lower.contains("epic")
+                    || lower.contains("purple")
+                {
+                    blips.push(MinimapBlip {
+                        world_pos: p.position,
+                        kind: MinimapBlipKind::LootRare,
+                        host_label: Some(p.kind.display_label()),
+                    });
+                }
+            }
+        }
+        if let Some(snaps) = self.last_pawn_snapshots.as_ref() {
+            for snap in snaps {
+                if snap.role != PawnRole::LootMarker
+                    && world_sync::is_friendly_npc_hint(
+                        &snap.actor.path,
+                        snap.actor.archetype.as_deref(),
+                    )
+                    && snap.actor.location.iter().all(|v| v.is_finite())
+                {
+                    blips.push(MinimapBlip {
+                        world_pos: snap.actor.location,
+                        kind: MinimapBlipKind::FriendlyNpc,
+                        host_label: None,
+                    });
+                }
+            }
+        }
+        MinimapOverlayState {
+            visible,
+            player_pos: [
+                self.mover.location[0] as f32,
+                self.mover.location[1] as f32,
+                self.mover.location[2] as f32,
+            ],
+            player_yaw_rad: (f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0)
+                as f32,
+            radar_range_uu: 2400.0,
+            area_label: self.map_label.clone(),
+            blips,
+        }
+    }
+
+    /// Builds the native `UI_HUD.HUD` 6-Vault-Hunter class icon, active drain bar, active buff slots,
+    /// and shield-break pulse overlay (lane WD-INT / WD7; **UNVERIFIED** live for non-Siren classes).
+    fn build_hud_skill_class_overlay(&mut self) -> Bl2HudSkillClassOverlay {
+        let class = self.front_end_menu.selected_class;
+        let class_icon = vault_hunter_to_hud_icon(class);
+        let action_skill_active_frac = if class == VaultHunterClass::Siren {
+            if self.phaselock_play.is_active() && self.phaselock_play.duration > 0.0 {
+                Some(
+                    (self.phaselock_play.active_remaining / self.phaselock_play.duration)
+                        .clamp(0.0, 1.0),
+                )
+            } else {
+                None
+            }
+        } else {
+            self.action_skill.active_fraction()
+        };
+
+        let mut active_buffs: Vec<HudSkillBuffSlot> = Vec::new();
+        if let Some(rem) = action_skill_active_frac {
+            let label = match class {
+                VaultHunterClass::Siren => "WRECK",
+                VaultHunterClass::Commando => "SABRE TURRET",
+                VaultHunterClass::Gunzerker => "GUNZERKING",
+                VaultHunterClass::Assassin => "DECEPTI0N",
+                VaultHunterClass::Mechromancer => "DEATHTRAP",
+                VaultHunterClass::Psycho => "RAMPAGE",
+            };
+            if class != VaultHunterClass::Siren
+                || self.live_skill_mods.wreck_fire_rate_bonus > 0.0
+                || self.live_skill_mods.wreck_gun_damage_bonus > 0.0
+            {
+                active_buffs.push(HudSkillBuffSlot::new(label, rem, 0, false));
+            }
+            if class == VaultHunterClass::Siren
+                && self.live_skill_mods.phaselock_health_regen_pct > 0.0
+            {
+                active_buffs.push(HudSkillBuffSlot::new("ELATED", rem, 0, false));
+            }
+        }
+        if self.live_skill_mods.move_speed_bonus > 0.0 && self.host_shield <= 0.0 {
+            active_buffs.push(HudSkillBuffSlot::new("FLEET", 1.0, 0, false));
+        }
+        if eval_roid_melee_bonus(self.host_shield, &self.equipped_gear_stats.shield) > 0.0 {
+            active_buffs.push(HudSkillBuffSlot::new("ROID", 1.0, 0, false));
+        }
+        active_buffs.truncate(5);
+
+        Bl2HudSkillClassOverlay {
+            class_icon,
+            action_skill_active_frac,
+            active_buffs,
+            shield_breaking_pulse: std::mem::take(&mut self.shield_breaking_pulse),
         }
     }
 
@@ -4133,12 +5398,13 @@ impl PlayWorld {
             return;
         }
         let bonus = self.live_skill_mods.move_speed_bonus;
-        let mult = if bonus.is_finite() && bonus > 0.0 && self.host_shield <= 0.0 {
+        let fleet_mult = if bonus.is_finite() && bonus > 0.0 && self.host_shield <= 0.0 {
             f64::from((1.0 + bonus).clamp(0.5, 3.0))
         } else {
             1.0
         };
-        let target_speed = self.standing_params.ground_speed * mult;
+        let skill_speed_mult = f64::from(self.action_skill.move_speed_multiplier().clamp(0.5, 3.0));
+        let target_speed = self.standing_params.ground_speed * fleet_mult * skill_speed_mult;
         if target_speed.is_finite() && target_speed > 0.0 {
             self.mover.params.ground_speed = target_speed;
         }
@@ -4366,7 +5632,13 @@ impl PlayWorld {
     fn handle_range_kill_event(&mut self, ev: RangeKillEvent) {
         self.mark_snapshot_dead_if_needed(&ev.path);
         self.maybe_trigger_sweet_release_heal(&ev.path);
+        if self.action_skill.on_kill_during_skill() {
+            // Krieg's Buzz Axe Rampage restores full health on kill (UNVERIFIED host stand-in).
+            self.heal_host_player(self.host_max_health);
+        }
         self.push_audio_cue(PlayAudioCue::EnemyDeath);
+        let kill_xp = 75u32.saturating_add(self.player_level.saturating_mul(15));
+        self.award_player_xp(kill_xp);
         if let Some(mission) = self.sanctuary_mission.as_mut()
             && mission.on_range_target_killed(ev.was_fire)
         {
@@ -4388,21 +5660,7 @@ impl PlayWorld {
     ) {
         self.player_money = self.player_money.saturating_add(reward_credits);
         if reward_xp > 0 {
-            self.player_experience = self.player_experience.saturating_add(i64::from(reward_xp));
-            if let Some(mission) = self.sanctuary_mission.as_mut() {
-                let cur = mission.to_mission_log_view();
-                let add_pct = ((reward_xp / 10).max(15)).min(100);
-                let total_pct = u32::from(cur.xp_percent).saturating_add(add_pct);
-                let next_level = cur
-                    .player_level
-                    .max(self.player_level)
-                    .max(1)
-                    .saturating_add(total_pct / 100)
-                    .clamp(MIN_LEVEL, MAX_LEVEL);
-                let next_pct = (total_pct % 100) as u8;
-                self.player_level = next_level;
-                mission.set_player_progression(next_level, next_pct);
-            }
+            self.award_player_xp(reward_xp);
         }
         if let Some(drop_pos) = reward_drop_pos {
             self.spawn_range_weapon_drop(drop_pos);
@@ -4421,6 +5679,41 @@ impl PlayWorld {
             self.spawn_default_range_targets();
             self.sync_sanctuary_range_snapshots();
             self.set_status_toast("Firing Range Targets Spawned");
+        }
+        if actions.spawn_encounters {
+            let pos = [
+                self.mover.location[0] as f32,
+                self.mover.location[1] as f32,
+                self.mover.location[2] as f32,
+            ];
+            let yaw_rad =
+                (f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+            let level = self.player_level.clamp(1, 80) as u8;
+            let count = self
+                .sanctuary_range
+                .spawn_map_encounters(&self.map_label, pos, yaw_rad, level);
+            self.outdoor_encounters_seeded = true;
+            self.sync_sanctuary_range_snapshots();
+            if count > 0 {
+                self.set_status_toast(format!("Encounters Spawned ({count})"));
+            }
+        }
+        if let Some(class) = actions.select_class {
+            self.select_vault_hunter(class);
+            self.set_status_toast(format!(
+                "{} ({} - {})",
+                class.display_name(),
+                class.class_title(),
+                class.action_skill_name()
+            ));
+        }
+        if actions.ads_on {
+            self.script_ads_override = Some(true);
+            self.ads_held = true;
+        }
+        if actions.ads_off {
+            self.script_ads_override = None;
+            self.ads_held = false;
         }
         if actions.mission_accept
             && let Some(mission) = self.sanctuary_mission.as_mut()
@@ -5082,7 +6375,9 @@ impl PlayWorld {
             }
             self.gun = updated_gun.clone();
             self.pending_gun_swap = Some(updated_gun);
+            self.ads_state.set_weapon_family(fam);
             self.sync_active_weapon_skill_modifiers();
+            self.recompute_equipped_gear_stats(true);
             self.projectile_pattern_index = 0;
             *frame_arms_action = Some(ArmsAction::Equip);
         }
@@ -5197,12 +6492,13 @@ impl PlayWorld {
     }
 
     fn kick_crosshair_bloom(&mut self, family: WeaponFamily) {
-        let kick = match family {
+        let base_kick = match family {
             WeaponFamily::Shotgun | WeaponFamily::Launcher => 0.85,
             WeaponFamily::SniperRifle => 0.70,
             WeaponFamily::Pistol | WeaponFamily::AssaultRifle => 0.45,
             WeaponFamily::Smg => 0.30,
         };
+        let kick = base_kick * self.ads_state.recoil_multiplier();
         self.crosshair_bloom = (self.crosshair_bloom + kick).clamp(0.0, 1.0);
     }
 
@@ -5451,7 +6747,8 @@ impl PlayWorld {
             };
         }
         // Gate pawn inputs through active DownConstraints, Respawn cinematic, or open modal overlays (debug FlyCamera bypasses).
-        let modal_open = (self.vendors.is_open()
+        let modal_open = (self.front_end_menu.open
+            || self.vendors.is_open()
             || self.inventory.is_open()
             || self.pause_menu.open
             || self.fast_travel_menu.open
@@ -5468,6 +6765,9 @@ impl PlayWorld {
         self.held = effective;
         self.fire = effective.fire;
         self.fire_latched |= effective.fire;
+        if modal_open {
+            self.ads_held = false;
+        }
         if modal_open {
             self.fire = false;
             self.fire_latched = false;
@@ -5519,6 +6819,7 @@ impl PlayWorld {
             *frame_arms_action = Some(ArmsAction::Equip);
         }
         self.sync_equipped_shield_base_stats(true);
+        self.recompute_equipped_gear_stats(true);
         if self.echo
             && let Some(toast) = outcome.toast
         {
@@ -5582,6 +6883,18 @@ impl PlayWorld {
         }
         self.ui_skill_confirm_latched |= actions.ui_skill_confirm;
         self.ui_skill_overview_latched |= actions.ui_skill_overview;
+        let standing_alive = self.host_down.phase() == DownPhase::Alive
+            && (!self.down_constraints_active || self.down_constraints.phase == DownPhase::Alive);
+        if standing_alive {
+            self.grenade_throw_latched |= actions.grenade_throw;
+            self.melee_latched |= actions.melee;
+        }
+        if let Some(ads) = actions.ads_held
+            && self.script_ads_override.is_none()
+        {
+            let can_ads = !self.down_constraints_active || self.down_constraints.allow_fire;
+            self.ads_held = can_ads && ads;
+        }
     }
 
     /// The view at `alpha` (0: the step before the last, 1: the last) of the way between the last two steps.
@@ -5829,21 +7142,7 @@ impl PlayWorld {
                     .unwrap_or(0);
             }
             FrontEndMenuAction::SelectVaultHunter { class } => {
-                self.front_end_menu.selected_class = class;
-                self.front_end_menu.status_hint = Some(if class.playable_in_vertical_slice() {
-                    format!(
-                        "Selected {} ({} - {})",
-                        class.display_name(),
-                        class.class_title(),
-                        class.action_skill_name(),
-                    )
-                } else {
-                    format!(
-                        "{} ({}) preview only in vertical slice",
-                        class.display_name(),
-                        class.class_title(),
-                    )
-                });
+                self.select_vault_hunter(class);
             }
             FrontEndMenuAction::OpenOptions => {
                 self.front_end_menu.page = FrontEndPage::Options;
@@ -6121,6 +7420,9 @@ impl PlayWorld {
                 } else {
                     self.push_audio_cue(PlayAudioCue::EnemyHit);
                 }
+                let elem_rgb = (range_elem != RangeDamageElement::Kinetic)
+                    .then(|| range_elem.color_rgb());
+                self.trigger_hitmarker(dmg_ev.is_critical, dmg_ev.killed, elem_rgb);
                 for kill_ev in self.sanctuary_range.drain_kill_events() {
                     self.handle_range_kill_event(kill_ev);
                 }
@@ -6159,6 +7461,7 @@ impl PlayWorld {
                 } else {
                     self.push_audio_cue(PlayAudioCue::EnemyHit);
                 }
+                self.trigger_hitmarker(hit.is_crit, predicted_killed, None);
                 if predicted_killed {
                     self.push_audio_cue(PlayAudioCue::EnemyDeath);
                     self.maybe_trigger_sweet_release_heal(&name);
@@ -6204,8 +7507,10 @@ impl PlayWorld {
             } else {
                 self.push_audio_cue(PlayAudioCue::EnemyHit);
             }
+            self.trigger_hitmarker(hit.is_crit, killed, None);
             if killed {
                 self.push_audio_cue(PlayAudioCue::EnemyDeath);
+                self.award_player_xp(75u32.saturating_add(self.player_level.saturating_mul(15)));
                 self.status_tracker.clear_target(target);
                 self.mark_snapshot_dead_if_needed(&name);
                 self.maybe_trigger_sweet_release_heal(&name);
@@ -6282,6 +7587,9 @@ impl PlayWorld {
                     }
                 }
                 self.push_audio_cue(PlayAudioCue::EnemyHit);
+                let elem_rgb = (range_elem != RangeDamageElement::Kinetic)
+                    .then(|| range_elem.color_rgb());
+                self.trigger_hitmarker(false, dmg_ev.killed, elem_rgb);
                 for kill_ev in self.sanctuary_range.drain_kill_events() {
                     self.handle_range_kill_event(kill_ev);
                 }
@@ -6576,9 +7884,33 @@ impl PlayWorld {
                 self.kick_crosshair_bloom(family);
             }
             let profile = self.gun.effective_firing_profile();
-            let spread_deg = self.gun.effective_spread_degrees();
+            let spread_deg =
+                self.gun.effective_spread_degrees() * f64::from(self.ads_state.spread_multiplier());
             let pellet_count = combat_shot.pellets.len().max(1);
-            let damage_val = combat_shot.damage.as_ref().copied().unwrap_or(0.0);
+            let mut damage_val = combat_shot.damage.as_ref().copied().unwrap_or(0.0);
+            // Apply equipped gear / Badass Rank gun damage bonus + Gunzerking / Decepti0n multipliers
+            // and Amp Shield bonus on full-shield shots (lane WD-INT / WD5 / WD6; UNVERIFIED host stand-in).
+            let gear_gun_mult = (1.0 + f64::from(self.equipped_gear_stats.gun_damage_bonus)).max(0.1);
+            let skill_gun_mult = if self.action_skill.stealth_active() {
+                f64::from(self.action_skill.break_deception_on_attack().0)
+            } else {
+                f64::from(self.action_skill.gun_damage_multiplier())
+            };
+            damage_val *= gear_gun_mult * skill_gun_mult;
+            let (amp_dmg, amp_drain) = eval_amp_shot(
+                self.host_shield,
+                self.host_max_shield,
+                &self.equipped_gear_stats.shield,
+            );
+            if amp_dmg > 0.0 {
+                damage_val += f64::from(amp_dmg);
+                if amp_drain > 0.0 {
+                    let prev_sh = self.host_shield;
+                    self.host_shield = (self.host_shield - amp_drain).max(0.0);
+                    self.host_shield_delay_timer = self.host_shield_recharge_delay;
+                    self.on_player_shield_damaged(prev_sh);
+                }
+            }
             let source_id = self.active_weapon_source_id();
             let spawn_rep = self.projectile_world.spawn_shot(
                 &profile,
@@ -6730,6 +8062,7 @@ impl PlayWorld {
 impl Simulation for PlayWorld {
     fn step(&mut self, commands: &[HostCommand], real_dt: Duration) -> Result<Snapshot, SimError> {
         let mut saw_play_input = false;
+        let mut saw_action_ads = false;
         for command in commands {
             match command {
                 HostCommand::Resized { width, height } => self.viewport = (*width, *height),
@@ -6746,7 +8079,12 @@ impl Simulation for PlayWorld {
                     saw_play_input = true;
                     self.hear(input);
                 }
-                HostCommand::PlayActions(actions) => self.hear_actions(*actions),
+                HostCommand::PlayActions(actions) => {
+                    if actions.ads_held.is_some() {
+                        saw_action_ads = true;
+                    }
+                    self.hear_actions(*actions);
+                }
             }
         }
         if let Some(bridge) = self.action_bridge.as_ref() {
@@ -6770,7 +8108,13 @@ impl Simulation for PlayWorld {
                     || self.pause_menu.open
                     || self.fast_travel_menu.open
                     || self.is_in_respawn_cinematic();
-                self.ads_held = !modal_open && bridge.is_ads_held();
+                if self.script_ads_override.is_none() {
+                    if modal_open {
+                        self.ads_held = false;
+                    } else if !saw_action_ads {
+                        self.ads_held = bridge.is_ads_held();
+                    }
+                }
                 if modal_open {
                     self.interact_held = false;
                 } else if !saw_play_input {
@@ -7510,6 +8854,8 @@ impl Simulation for PlayWorld {
                                 // Badass Rank `[Q]` bonus-stats toggle, Left/Right sub-panel focus toggle,
                                 // and Up/Down/PageUp/PageDown Challenges list selection (Wave 2).
                                 if ui_skill_overview {
+                                    self.badass_rank.enabled = !self.badass_rank.enabled;
+                                    self.recompute_equipped_gear_stats(true);
                                     frame_status_menu_actions.push(StatusMenuAction::BadassToggleBonusStats);
                                 }
                                 if ui_nav_x != 0 {
@@ -7578,6 +8924,9 @@ impl Simulation for PlayWorld {
                 }
                 continue;
             }
+
+            // Seed outdoor map encounters once at live play start on non-Sanctuary maps (lane WD-INT / WD5; UNVERIFIED).
+            self.maybe_seed_outdoor_encounters();
 
             // Deterministic `--play-script` directives for Sanctuary Fire Mission, range targets, and HostPlayDownRuntime.
             self.apply_sanctuary_slice_script_directives(&actions);
@@ -7711,11 +9060,43 @@ impl Simulation for PlayWorld {
             }
 
             let step_modal_open = vendor_was_open || inventory_was_open;
+            if let Some(script_ads) = self.script_ads_override {
+                self.ads_held = script_ads;
+            }
             if step_modal_open
                 || self.fly.is_some()
                 || (self.down_constraints_active && !self.down_constraints.allow_fire)
             {
                 self.ads_held = false;
+            }
+            self.ads_state.set_weapon_family(self.active_weapon_family());
+            self.ads_state.set_aiming(self.ads_held);
+            self.ads_state.step(DEFAULT_STEP_SECONDS);
+
+            let grenade_pressed =
+                std::mem::take(&mut self.grenade_throw_latched) || actions.grenade;
+            let melee_pressed = std::mem::take(&mut self.melee_latched) || actions.melee;
+            let combat_actions_allowed = !step_modal_open
+                && !fast_travel_was_open
+                && self.fly.is_none()
+                && self.host_down.phase() == DownPhase::Alive
+                && (!self.down_constraints_active || self.down_constraints.phase == DownPhase::Alive)
+                && !self.is_in_respawn_cinematic();
+            if combat_actions_allowed {
+                if grenade_pressed {
+                    let _ = self.throw_active_grenade();
+                }
+                if melee_pressed {
+                    let _ = self.trigger_melee_strike();
+                }
+                if actions.open_chest {
+                    let _ = self.open_nearest_or_fallback_chest(&mut frame_world_audio_cues);
+                }
+            }
+            self.step_grenades(DEFAULT_STEP_SECONDS);
+            self.step_melee(DEFAULT_STEP_SECONDS);
+            if !self.loot_containers.is_empty() {
+                self.loot_containers.step(DEFAULT_STEP_SECONDS);
             }
 
             let handle_gun_locally = self.gameplay.is_none()
@@ -7891,7 +9272,11 @@ impl Simulation for PlayWorld {
                     self.weapon_feel.set_reload_progress(rel_progress);
                     self.phaselock_play.step(DEFAULT_STEP_SECONDS);
                     let mut host_pl_cast = false;
-                    if actions.phaselock && self.fly.is_none() && !vm_busy {
+                    if actions.phaselock
+                        && self.fly.is_none()
+                        && !vm_busy
+                        && self.front_end_menu.selected_class == VaultHunterClass::Siren
+                    {
                         match self.trigger_host_phaselock(step) {
                             PhaselockCastResult::LockedEnemy { .. } => {
                                 host_pl_cast = true;
@@ -8011,7 +9396,10 @@ impl Simulation for PlayWorld {
                     });
                     self.weapon_feel.set_reload_progress(rel);
                     self.phaselock_play.step(DEFAULT_STEP_SECONDS);
-                    if actions.phaselock && self.fly.is_none() {
+                    if actions.phaselock
+                        && self.fly.is_none()
+                        && self.front_end_menu.selected_class == VaultHunterClass::Siren
+                    {
                         match self.trigger_host_phaselock(step) {
                             PhaselockCastResult::LockedEnemy { .. } => {
                                 frame_arms_action = Some(ArmsAction::PhaselockCast);
@@ -8046,11 +9434,95 @@ impl Simulation for PlayWorld {
                 self.sync_active_weapon_skill_modifiers();
             }
 
+            // 6-Vault-Hunter ActionSkillRuntime activation & ticking for non-Siren classes (lane WD-INT / WD5; UNVERIFIED).
+            let active_class = self.front_end_menu.selected_class;
+            if active_class != VaultHunterClass::Siren {
+                let player_pos_f32 = [
+                    self.mover.location[0] as f32,
+                    self.mover.location[1] as f32,
+                    self.mover.location[2] as f32,
+                ];
+                let player_yaw_rad =
+                    (f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+                if actions.phaselock && combat_actions_allowed {
+                    let kind = vault_hunter_to_action_skill(active_class);
+                    let cd_mult = (1.0 / (1.0 + self.equipped_gear_stats.cooldown_rate_bonus).max(0.25))
+                        .clamp(0.25, 2.0);
+                    if let Ok(ev) = self.action_skill.activate(
+                        kind,
+                        player_pos_f32,
+                        player_yaw_rad,
+                        cd_mult,
+                        0.0,
+                    ) {
+                        self.push_audio_cue(action_skill_cue_for_class(vault_hunter_class_key(
+                            active_class,
+                        )));
+                        if ev.instant_heal_fraction > 0.0 {
+                            self.heal_host_player(self.host_max_health * ev.instant_heal_fraction);
+                        }
+                        self.set_status_toast(ev.status_toast);
+                        frame_arms_action = Some(ArmsAction::PhaselockCast);
+                        let mut stats = self.stats.borrow_mut();
+                        stats.phaselock_casts = stats.phaselock_casts.saturating_add(1);
+                    }
+                }
+                let skill_rep = self.action_skill.step(
+                    DEFAULT_STEP_SECONDS,
+                    player_pos_f32,
+                    &mut self.sanctuary_range,
+                );
+                for [origin, target] in skill_rep.tracers {
+                    let tracer_elem = match self.action_skill.kind {
+                        ActiveActionSkillKind::Deathtrap => DamageElement::Shock,
+                        _ => DamageElement::Normal,
+                    };
+                    frame_projectile_visuals
+                        .elemental_tracers
+                        .push((origin, target, tracer_elem));
+                }
+                if skill_rep.shots_fired > 0 || skill_rep.damage_dealt > 0.0 {
+                    let tbl = self.sanctuary_range.pawn_health_table();
+                    self.target_registry.sync_range_health(&tbl);
+                    {
+                        let mut stats = self.stats.borrow_mut();
+                        stats.combat_hits = stats
+                            .combat_hits
+                            .saturating_add(u64::from(skill_rep.shots_fired.max(1)));
+                        stats.combat_kills =
+                            stats.combat_kills.saturating_add(u64::from(skill_rep.kills));
+                    }
+                    let elem_rgb = (self.action_skill.kind == ActiveActionSkillKind::Deathtrap)
+                        .then(|| RangeDamageElement::Shock.color_rgb());
+                    self.trigger_hitmarker(false, skill_rep.kills > 0, elem_rgb);
+                    for kill_ev in self.sanctuary_range.drain_kill_events() {
+                        self.handle_range_kill_event(kill_ev);
+                    }
+                }
+                if skill_rep.health_regen_fraction > 0.0 {
+                    self.heal_host_player(self.host_max_health * skill_rep.health_regen_fraction);
+                }
+                if skill_rep.ammo_regen_delta > 0.0 {
+                    self.gunzerk_ammo_accum += skill_rep.ammo_regen_delta;
+                    let whole = self.gunzerk_ammo_accum.floor() as i32;
+                    if whole > 0 {
+                        self.gunzerk_ammo_accum -= whole as f32;
+                        let fam = self.active_weapon_family();
+                        let fi = family_index(fam);
+                        self.ammo_reserves[fi] =
+                            self.ammo_reserves[fi].saturating_add(whole).min(self.ammo_caps[fi]);
+                        self.apply_ammo_reserve_to_loadout(fam);
+                    }
+                }
+                self.sync_fleet_move_speed();
+            }
+
             // Step hostile Sanctuary range combatants and route attacks into HostPlayDownRuntime (lane SL3; UNVERIFIED).
             if !self.sanctuary_range.combatants().is_empty() {
                 let player_alive_for_range = self.host_down.phase() == DownPhase::Alive
                     && !self.is_player_downed_by_vm()
-                    && !self.is_in_respawn_cinematic();
+                    && !self.is_in_respawn_cinematic()
+                    && !self.action_skill.stealth_active();
                 let attacks = self.sanctuary_range.step(
                     DEFAULT_STEP_SECONDS,
                     self.mover.location,
@@ -8070,7 +9542,14 @@ impl Simulation for PlayWorld {
                     }
                 }
                 for atk in attacks {
+                    let prev_shield = self.host_shield;
                     let hp_before = self.host_health;
+                    let attacker_pos = self
+                        .sanctuary_range
+                        .combatants()
+                        .iter()
+                        .find(|c| c.id == atk.source_id)
+                        .map(|c| c.location);
                     let ev = self.host_down.apply_incoming_damage(
                         atk.damage,
                         &mut self.host_shield,
@@ -8078,6 +9557,12 @@ impl Simulation for PlayWorld {
                         self.host_max_health,
                     );
                     self.host_shield_delay_timer = self.host_shield_recharge_delay;
+                    self.on_player_shield_damaged(prev_shield);
+                    let _ = self.action_skill.on_player_damaged(atk.damage);
+                    if let Some(pos) = attacker_pos {
+                        let is_shield_hit = prev_shield > 0.0 && self.host_health >= hp_before;
+                        self.push_directional_damage_arc(pos, is_shield_hit);
+                    }
                     if self.host_health < hp_before {
                         self.host_down_health_override = true;
                     }
@@ -8094,6 +9579,28 @@ impl Simulation for PlayWorld {
                         }
                         self.set_status_toast("FIGHT FOR YOUR LIFE!");
                     }
+                }
+            }
+
+            // Decay WD3 hitmarker, directional damage arcs, +XP popups, and LEVEL UP! banner timers.
+            if let Some((_, rem)) = self.hitmarker.as_mut() {
+                *rem -= DEFAULT_STEP_SECONDS;
+                if !rem.is_finite() || *rem <= 0.0 {
+                    self.hitmarker = None;
+                }
+            }
+            self.directional_damage_arcs.retain_mut(|(_, rem)| {
+                *rem -= DEFAULT_STEP_SECONDS;
+                rem.is_finite() && *rem > 0.0
+            });
+            self.xp_popups.retain_mut(|p| {
+                p.age_s += DEFAULT_STEP_SECONDS;
+                p.age_s.is_finite() && p.age_s < p.max_age_s
+            });
+            if let Some((_, rem)) = self.level_up_banner.as_mut() {
+                *rem -= DEFAULT_STEP_SECONDS;
+                if !rem.is_finite() || *rem <= 0.0 {
+                    self.level_up_banner = None;
                 }
             }
 
@@ -8251,10 +9758,21 @@ impl Simulation for PlayWorld {
                     } else {
                         false
                     };
+                    let wd2_container_aim = if !self.loot_containers.is_empty() {
+                        let [fwd_d, _, _] = rotator_axes(rot);
+                        self.loot_containers.nearest_closed_in_range(
+                            [eye[0] as f32, eye[1] as f32, eye[2] as f32],
+                            [fwd_d[0] as f32, fwd_d[1] as f32, fwd_d[2] as f32],
+                            LOOT_CONTAINER_INTERACT_RANGE_UU,
+                        )
+                    } else {
+                        None
+                    };
 
                     if actions.interact && !interact_consumed {
                         // Priority #3: live ground loot pickup (checks backpack capacity before removing item!).
                         if matches!(loot_aim, Some(LootAimTarget::Pickup(_))) {
+                            let aimed_flavor = self.loot.peek_aimed_pickup().and_then(|p| p.flavor);
                             let blocked_by_full_backpack = self.loot.peek_aimed_pickup().is_some_and(|p| match &p.kind {
                                 LootPickupKind::Weapon { .. } => {
                                     self.loadout.as_ref().map_or(0, PlayLoadout::len) >= MAX_LOADOUT_SLOTS
@@ -8272,7 +9790,28 @@ impl Simulation for PlayWorld {
                                 interact_consumed = true;
                             } else if let Some(collected) = self.loot.collect_aimed_pickup() {
                                 frame_world_audio_cues.push(collected.audio_cue);
-                                self.apply_collected_pickup(collected, &mut frame_arms_action);
+                                match aimed_flavor {
+                                    Some(StaticPickupFlavor::GrenadePickup) => {
+                                        if let LootPickupKind::Ammo { amount, .. } = collected.kind {
+                                            self.grenade_count = self
+                                                .grenade_count
+                                                .saturating_add(amount.max(1) as u32)
+                                                .min(self.grenade_max);
+                                        }
+                                    }
+                                    Some(
+                                        StaticPickupFlavor::EridiumBar
+                                        | StaticPickupFlavor::EridiumContainer,
+                                    ) => {
+                                        if let LootPickupKind::Cash { amount } = collected.kind {
+                                            self.player_eridium =
+                                                self.player_eridium.saturating_add(amount);
+                                        }
+                                    }
+                                    _ => {
+                                        self.apply_collected_pickup(collected, &mut frame_arms_action);
+                                    }
+                                }
                                 {
                                     let mut stats = self.stats.borrow_mut();
                                     stats.interact_uses = stats.interact_uses.saturating_add(1);
@@ -8333,7 +9872,13 @@ impl Simulation for PlayWorld {
                             }
                             interact_consumed = true;
                         }
-                        // Priority #6: closed loot container.
+                        // Priority #6a: WD2 interactive loot container registry (`[E] OPEN <Container>`).
+                        else if let Some((cid, _, _)) = wd2_container_aim
+                            && self.open_loot_container_by_id(cid, &mut frame_world_audio_cues)
+                        {
+                            interact_consumed = true;
+                        }
+                        // Priority #6b: legacy scene loot container.
                         else if matches!(loot_aim, Some(LootAimTarget::Container(_)))
                             && let Some(opened) = self.loot.open_aimed_container()
                         {
@@ -8359,6 +9904,7 @@ impl Simulation for PlayWorld {
                             || mission_aim.is_some()
                             || vendor_aim.is_some()
                             || ft_aim
+                            || wd2_container_aim.is_some()
                             || matches!(loot_aim, Some(LootAimTarget::Container(_)));
                         if !blocked_by_higher {
                             self.doors.update_aim(&self.world, eye, rot);
@@ -8599,6 +10145,17 @@ impl Simulation for PlayWorld {
                     None
                 } {
                     Some(station.prompt_text().to_string())
+                } else if let Some((_, kind, _)) = if !self.loot_containers.is_empty() {
+                    let [fwd_d, _, _] = rotator_axes(view.rotation);
+                    self.loot_containers.nearest_closed_in_range(
+                        view.eye,
+                        [fwd_d[0] as f32, fwd_d[1] as f32, fwd_d[2] as f32],
+                        LOOT_CONTAINER_INTERACT_RANGE_UU,
+                    )
+                } else {
+                    None
+                } {
+                    Some(format!("[E] OPEN {}", kind.display_name().to_ascii_uppercase()))
                 } else if let Some((LootAimTarget::Container(_), prompt)) = loot_aim {
                     Some(prompt)
                 } else if !self.doors.is_empty() {
@@ -8724,6 +10281,45 @@ impl Simulation for PlayWorld {
         let extra_audio_cues = std::mem::take(&mut self.pending_extra_audio_cues);
         let vfx_element_hint = self.active_vfx_element();
         let elemental_bursts = std::mem::take(&mut self.pending_elemental_bursts);
+        let minimap_visible = !self.front_end_menu.open
+            && vendor_ui.is_none()
+            && inventory_ui.is_none()
+            && pause_menu.is_none()
+            && !self.fast_travel_menu.open
+            && self.fly.is_none()
+            && !self.is_in_respawn_cinematic();
+        let minimap = Some(self.build_minimap_overlay(minimap_visible));
+        let hitmarker = self.hitmarker.map(|(mut hm, rem)| {
+            hm.alpha = (rem / HITMARKER_DURATION_S).clamp(0.0, 1.0);
+            hm
+        });
+        let directional_damage: Vec<DirectionalDamageArc> = self
+            .directional_damage_arcs
+            .iter()
+            .map(|(arc, rem)| DirectionalDamageArc {
+                alpha: (rem / DIRECTIONAL_DAMAGE_DURATION_S).clamp(0.0, 1.0),
+                ..*arc
+            })
+            .collect();
+        let xp_popups = self.xp_popups.clone();
+        let level_up_banner = self.level_up_banner.map(|(mut b, rem)| {
+            b.alpha = (rem / 0.8).clamp(0.0, 1.0);
+            b
+        });
+        let grenade_t = if self.grenade_throw_timer_s > 0.0 {
+            (1.0 - self.grenade_throw_timer_s / GRENADE_THROW_ANIM_DURATION_S).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let combat_viewmodel_pose = CombatViewmodelPose::new(
+            self.ads_state.smooth_blend(),
+            self.melee_state.swing_t,
+            grenade_t,
+        );
+        let hud_skill_class = Some(self.build_hud_skill_class_overlay());
+        let active_grenades = self.grenade_pool.active_render_positions();
+        let effective_fov_deg = (self.ads_state.blend > 1e-4).then(|| self.effective_fov_deg());
+        let grenade_counts = Some((self.grenade_count, self.grenade_max));
         if finished
             && self.entered_live_play
             && self.pending_map_transition.is_none()
@@ -8788,6 +10384,16 @@ impl Simulation for PlayWorld {
             extra_audio_cues,
             vfx_element_hint,
             elemental_bursts,
+            minimap,
+            hitmarker,
+            directional_damage,
+            xp_popups,
+            level_up_banner,
+            combat_viewmodel_pose,
+            hud_skill_class,
+            active_grenades,
+            effective_fov_deg,
+            grenade_counts,
         })
     }
 }
@@ -11073,6 +12679,24 @@ pub struct PlayDrawer {
     dialog_subtitle: Option<DialogSubtitleView>,
     /// Active native Front-End Main Menu / Character Select state from the latest snapshot (lane WAB-INT; UNVERIFIED).
     front_end_menu: Option<FrontEndMenuState>,
+    /// Live rotating minimap state from the latest snapshot (lane WD-INT / WD3; UNVERIFIED).
+    minimap: Option<MinimapOverlayState>,
+    /// Active reticle hitmarker confirmation state from the latest snapshot (lane WD-INT / WD3; UNVERIFIED).
+    hitmarker: Option<HitmarkerOverlayState>,
+    /// Directional incoming-damage arcs from the latest snapshot (lane WD-INT / WD3; UNVERIFIED).
+    directional_damage: Vec<DirectionalDamageArc>,
+    /// Active floating `+XP` popups from the latest snapshot (lane WD-INT / WD3; UNVERIFIED).
+    xp_popups: Vec<XpPopupEntry>,
+    /// Active `"LEVEL UP!"` banner from the latest snapshot (lane WD-INT / WD3; UNVERIFIED).
+    level_up_banner: Option<LevelUpBannerState>,
+    /// First-person ADS / melee / grenade combat viewmodel pose from the latest snapshot (lane WD-INT / WD1; UNVERIFIED).
+    combat_viewmodel_pose: CombatViewmodelPose,
+    /// Native `UI_HUD.HUD` 6-Vault-Hunter class icon, active drain, buff slots, and shield-break pulse (lane WD-INT / WD7; UNVERIFIED).
+    hud_skill_class: Option<Bl2HudSkillClassOverlay>,
+    /// Smoothly interpolated ADS horizontal FOV in degrees (`None` when hip-firing; lane WD-INT / WD1; UNVERIFIED).
+    effective_fov_deg: Option<f32>,
+    /// Live player grenade count `(current, max)` for native `UI_HUD.HUD` (lane WD-INT / WD1; UNVERIFIED).
+    grenade_counts: Option<(u32, u32)>,
     /// Accumulator pacing periodic elemental status-tick VFX particles on afflicted enemies (lane WAB-INT; UNVERIFIED).
     status_vfx_accum: f32,
     /// Horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
@@ -11191,6 +12815,15 @@ impl PlayDrawer {
             enemy_health_bars: Vec::new(),
             dialog_subtitle: None,
             front_end_menu: None,
+            minimap: None,
+            hitmarker: None,
+            directional_damage: Vec::new(),
+            xp_popups: Vec::new(),
+            level_up_banner: None,
+            combat_viewmodel_pose: CombatViewmodelPose::default(),
+            hud_skill_class: None,
+            effective_fov_deg: None,
+            grenade_counts: None,
             status_vfx_accum: 0.0,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
             format: None,
@@ -11831,7 +13464,10 @@ impl PlayDrawer {
 
     fn shoot(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &PathBuf) -> Result<PathBuf, String> {
         let (view, size) = (self.view.ok_or("no view yet")?, self.size.ok_or("no frame yet")?);
-        let vp = view_projection_fov(&view, size.0, size.1, NEAR, self.fov_deg)
+        let active_fov_deg = self
+            .effective_fov_deg
+            .map_or(self.fov_deg, |f| f64::from(f).clamp(10.0, MAX_FOV_DEG));
+        let vp = view_projection_fov(&view, size.0, size.1, NEAR, active_fov_deg)
             .ok_or("the view's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         if !self.pending_door_updates.is_empty() {
@@ -11858,6 +13494,7 @@ impl PlayDrawer {
         }
         let lighting = self.lighting;
         let feel_offset = self.feel_offset;
+        let combat_viewmodel_pose = self.combat_viewmodel_pose;
         let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
         let maya_elapsed_secs = self.vfx_sim_time.as_secs_f32();
         let maya_stage_config = self.maya_stage_config;
@@ -11906,7 +13543,7 @@ impl PlayDrawer {
             .as_ref()
             .is_some_and(WindowedUiLayer::has_bl2_hud)
             .then(|| {
-                build_bl2_hud_state_from_snapshot(
+                let mut st = build_bl2_hud_state_from_snapshot(
                     hud,
                     loadout_hud,
                     self.mission_tracker.as_ref(),
@@ -11916,7 +13553,12 @@ impl PlayDrawer {
                     self.status_toast.as_deref(),
                     self.injured_tip.as_deref(),
                     self.interact_prompt.as_deref(),
-                )
+                );
+                if let Some((cur, max)) = self.grenade_counts {
+                    st.grenades = cur.min(max);
+                    st.grenades_max = max;
+                }
+                st
             });
         let vendor_ui = self.vendor_ui.as_ref();
         let front_end_menu = self.front_end_menu.as_ref();
@@ -11945,7 +13587,10 @@ impl PlayDrawer {
         };
         let backdrop = if let Some(inv_view) = inventory_ui {
             inventory_backdrop_for_tab(Some(inv_view), wants_inv_3d).with_transition(shot_transition_t)
-        } else if front_end_menu.is_some() || pause_menu.is_some() {
+        } else if front_end_menu.is_some() {
+            // WD4: transparent TitleMenusClik composites directly over the live 3D Sanctuary/world scene.
+            InventoryBackdropParams::disabled()
+        } else if pause_menu.is_some() {
             pause_menu_backdrop()
         } else if vendor_ui.is_some() || fast_travel_menu.is_some() {
             InventoryBackdropParams::inventory()
@@ -11989,6 +13634,7 @@ impl PlayDrawer {
                         &view,
                         &lighting,
                         feel_offset,
+                        combat_viewmodel_pose,
                         backdrop,
                         hide_viewmodel,
                         renderer,
@@ -12263,6 +13909,20 @@ impl PlayDrawer {
             if let Some(ref sub) = self.dialog_subtitle {
                 r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
             }
+            let mut wd3 = OverlayRenderer::new();
+            if let Some(ref mm) = self.minimap {
+                wd3.push_minimap(size, mm);
+            }
+            if let Some(ref hm) = self.hitmarker {
+                wd3.push_hitmarker(size, hm);
+            }
+            if !self.directional_damage.is_empty() {
+                wd3.push_directional_damage(size, &self.directional_damage);
+            }
+            if !self.xp_popups.is_empty() || self.level_up_banner.is_some() {
+                wd3.push_xp_and_level_up(size, &self.xp_popups, self.level_up_banner.as_ref());
+            }
+            r.extend(wd3.into_rects());
             if !bl2_hud_ready
                 && let Some(prompt) = self.interact_prompt.as_deref()
             {
@@ -12644,6 +14304,7 @@ fn draw_world(
     view: &ViewPose,
     lighting: &crate::render::Lighting,
     feel_offset: ([f32; 3], [f32; 3]),
+    combat_viewmodel_pose: CombatViewmodelPose,
     backdrop: InventoryBackdropParams,
     hide_viewmodel: bool,
     renderer: &mut SceneRenderer,
@@ -12716,6 +14377,19 @@ fn draw_world(
         if let Some(weapons) = weapons.as_mut() {
             let bone = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::weapon_attachment);
             let native_arms = arms.as_ref().is_some_and(crate::anim::arms::ArmsLayer::has_native_clips);
+            // WD1 Viewmodel Wiring Rule (PR #1126 review): apply non-neutral `combat_pose` on
+            // `LoadoutVisuals` ONLY for camera-fallback (`bone.is_none()`) or native `.upk`
+            // AnimSequence arms (`native_arms`); keep neutral when procedural IK arms drive `bone`
+            // so the offset is never double-applied.
+            if bone.is_none() || native_arms {
+                weapons.set_combat_pose(
+                    combat_viewmodel_pose.ads_blend,
+                    combat_viewmodel_pose.melee_t,
+                    combat_viewmodel_pose.grenade_t,
+                );
+            } else {
+                weapons.set_combat_pose(0.0, 0.0, 0.0);
+            }
             let depth = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::depth_texture_view);
             weapons.encode_with_arms_mode(
                 device,
@@ -13084,6 +14758,9 @@ impl Drawer for PlayDrawer {
         for &(center, elem, radius) in &snapshot.elemental_bursts {
             let _ = self.vfx_state.spawn_elemental_burst(center, elem, radius);
         }
+        for &(pos, elem, _is_child) in &snapshot.active_grenades {
+            let _ = self.vfx_state.spawn_status_tick_fx(pos, elem);
+        }
         if !snapshot.enemy_health_bars.is_empty() {
             self.status_vfx_accum += clamped_vfx_dt;
             if self.status_vfx_accum >= 0.25 {
@@ -13180,7 +14857,24 @@ impl Drawer for PlayDrawer {
         self.enemy_health_bars = snapshot.enemy_health_bars.clone();
         self.dialog_subtitle = snapshot.dialog_subtitle.clone();
         self.front_end_menu = snapshot.front_end_menu.clone();
+        self.minimap = snapshot.minimap.clone();
+        self.hitmarker = snapshot.hitmarker;
+        self.directional_damage = snapshot.directional_damage.clone();
+        self.xp_popups = snapshot.xp_popups.clone();
+        self.level_up_banner = snapshot.level_up_banner;
+        self.combat_viewmodel_pose = snapshot.combat_viewmodel_pose;
+        self.hud_skill_class = snapshot.hud_skill_class.clone();
+        self.effective_fov_deg = snapshot.effective_fov_deg;
+        self.grenade_counts = snapshot.grenade_counts;
+        if let Some(ui) = self.ui.as_mut() {
+            ui.set_hud_skill_class_overlay(self.hud_skill_class.clone());
+        }
         if let Some(bridge) = self.action_bridge.as_ref() {
+            if let Some(hunter) = bridge.take_selected_vault_hunter()
+                && let Some(ui) = self.ui.as_mut()
+            {
+                let _ = ui.switch_vault_hunter_skill_tree(hunter);
+            }
             if let Some((saved_level, saved_allocs)) = bridge.take_skill_allocations_to_ui()
                 && let Some(ui) = self.ui.as_mut()
             {
@@ -13311,7 +15005,10 @@ impl Drawer for PlayDrawer {
     ) -> Result<(), String> {
         self.size = Some(size);
         let view = self.view.ok_or("the simulation gave no view")?;
-        let vp = view_projection_fov(&view, size.0, size.1, NEAR, self.fov_deg)
+        let active_fov_deg = self
+            .effective_fov_deg
+            .map_or(self.fov_deg, |f| f64::from(f).clamp(10.0, MAX_FOV_DEG));
+        let vp = view_projection_fov(&view, size.0, size.1, NEAR, active_fov_deg)
             .ok_or("the view's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         if !self.pending_door_updates.is_empty() {
@@ -13338,6 +15035,7 @@ impl Drawer for PlayDrawer {
         }
         let lighting = self.lighting;
         let feel_offset = self.feel_offset;
+        let combat_viewmodel_pose = self.combat_viewmodel_pose;
         let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
 
         let wants_inv_3d = self.wants_inventory_3d_overlay();
@@ -13389,7 +15087,10 @@ impl Drawer for PlayDrawer {
         let backdrop = if self.inventory_ui.is_some() {
             self.inv_presentation
                 .backdrop_for_tab(self.inventory_ui.as_deref(), wants_inv_3d)
-        } else if self.front_end_menu.is_some() || self.pause_menu.is_some() {
+        } else if self.front_end_menu.is_some() {
+            // WD4: transparent TitleMenusClik composites directly over the live 3D Sanctuary/world scene.
+            InventoryBackdropParams::disabled()
+        } else if self.pause_menu.is_some() {
             pause_menu_backdrop()
         } else if self.vendor_ui.is_some() || self.fast_travel_menu.is_some() {
             InventoryBackdropParams::inventory()
@@ -13417,6 +15118,7 @@ impl Drawer for PlayDrawer {
             &view,
             &lighting,
             feel_offset,
+            combat_viewmodel_pose,
             backdrop,
             hide_viewmodel,
             renderer,
@@ -13548,7 +15250,7 @@ impl Drawer for PlayDrawer {
                 let bl2_state = ui
                     .has_bl2_hud()
                     .then(|| {
-                        build_bl2_hud_state_from_snapshot(
+                        let mut st = build_bl2_hud_state_from_snapshot(
                             self.hud.as_ref(),
                             self.loadout_hud.as_ref(),
                             self.mission_tracker.as_ref(),
@@ -13558,7 +15260,12 @@ impl Drawer for PlayDrawer {
                             self.status_toast.as_deref(),
                             self.injured_tip.as_deref(),
                             self.interact_prompt.as_deref(),
-                        )
+                        );
+                        if let Some((cur, max)) = self.grenade_counts {
+                            st.grenades = cur.min(max);
+                            st.grenades_max = max;
+                        }
+                        st
                     });
                 if let Some(ui_snap) = ui.encode_with_bl2_ui(
                     device,
@@ -13722,6 +15429,20 @@ impl Drawer for PlayDrawer {
                 if let Some(ref sub) = self.dialog_subtitle {
                     r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
                 }
+                let mut wd3 = OverlayRenderer::new();
+                if let Some(ref mm) = self.minimap {
+                    wd3.push_minimap(size, mm);
+                }
+                if let Some(ref hm) = self.hitmarker {
+                    wd3.push_hitmarker(size, hm);
+                }
+                if !self.directional_damage.is_empty() {
+                    wd3.push_directional_damage(size, &self.directional_damage);
+                }
+                if !self.xp_popups.is_empty() || self.level_up_banner.is_some() {
+                    wd3.push_xp_and_level_up(size, &self.xp_popups, self.level_up_banner.as_ref());
+                }
+                r.extend(wd3.into_rects());
                 if !bl2_hud_ready
                     && let Some(prompt) = self.interact_prompt.as_deref()
                 {

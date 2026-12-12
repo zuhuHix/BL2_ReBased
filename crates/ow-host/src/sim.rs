@@ -24,16 +24,20 @@ use crate::anim::pawns::WorldPawnSnapshot;
 use crate::audio::cues::PlayAudioCue;
 use crate::doors::{DoorAudioCue, DoorTransformUpdate};
 use crate::down::{DownCameraOverlay, DownPhase, STANDING_EYE_HEIGHT};
-use crate::hud_movie::MissionTrackerState;
+use crate::hud_movie::{Bl2HudSkillClassOverlay, MissionTrackerState};
 use crate::inventory::{InventoryDragTarget, InventoryOverlayView};
 use crate::inventory_movie::{BadassRankTabView, MissionLogTabView, StatusMenuTab};
 use crate::loadout::{LoadoutSlot, WeaponFamily};
 use crate::loot::{LootBeamVisual, LootTransformUpdate};
-use crate::overlay::{DialogSubtitleView, FloatingDamageView, OverheadEnemyBarView};
+use crate::overlay::{
+    DialogSubtitleView, DirectionalDamageArc, FloatingDamageView, HitmarkerOverlayState,
+    LevelUpBannerState, MinimapOverlayState, OverheadEnemyBarView, XpPopupEntry,
+};
 use crate::pause_movie::{FrontEndMenuState, PauseMenuState};
 use crate::postprocess::DownPostProcessParams;
 use crate::vendors::VendorOverlayView;
 use crate::vfx::{PhaselockOrb, VfxElement};
+use crate::viewmodel::CombatViewmodelPose;
 
 /// What the host tells the simulation, in the order it happened since the last step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +213,13 @@ pub struct PlayActions {
     pub ui_skill_confirm: bool,
     /// `KeyQ` overview toggle on the Skills tab without mutating Inventory Drop (lane SK2, UNVERIFIED).
     pub ui_skill_overview: bool,
+    /// Grenade throw (`G`) pressed since the last step when no modal menu is open (lane WD-INT; UNVERIFIED).
+    pub grenade_throw: bool,
+    /// Melee strike (`V`) pressed since the last step when no modal menu is open (lane WD-INT; UNVERIFIED).
+    pub melee: bool,
+    /// Optional explicit Aim Down Sights (`RMB`) hold override (`Some(true)` = aiming, `Some(false)` = hip;
+    /// `None` preserves existing `ActionBridge` / `set_ads_held` state; lane WD-INT, UNVERIFIED).
+    pub ads_held: Option<bool>,
 }
 
 impl PlayActions {
@@ -239,6 +250,9 @@ impl PlayActions {
             ui_status_tab_cycle: 0,
             ui_skill_confirm: false,
             ui_skill_overview: false,
+            grenade_throw: false,
+            melee: false,
+            ads_held: None,
         }
     }
 
@@ -268,6 +282,9 @@ impl PlayActions {
             || self.ui_status_tab_cycle != 0
             || self.ui_skill_confirm
             || self.ui_skill_overview
+            || self.grenade_throw
+            || self.melee
+            || self.ads_held.is_some()
     }
 }
 
@@ -434,6 +451,27 @@ pub struct Snapshot {
     /// One-shot expanding elemental nova bursts `(center_world, element, radius_uu)` for Helios,
     /// Ruin, and status effects (lane WAB-INT, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     pub elemental_bursts: Vec<([f32; 3], VfxElement, f32)>,
+    /// Live rotating Borderlands-style minimap state (lane WD-INT / WD3; **UNVERIFIED** host stand-in).
+    pub minimap: Option<MinimapOverlayState>,
+    /// Reticle hitmarker confirmation state around screen center (lane WD-INT / WD3; **UNVERIFIED** host stand-in).
+    pub hitmarker: Option<HitmarkerOverlayState>,
+    /// Directional incoming-damage warning arcs around the reticle ring (lane WD-INT / WD3; **UNVERIFIED** host stand-in).
+    pub directional_damage: Vec<DirectionalDamageArc>,
+    /// Floating `+XP` kill/mission popups near the bottom-center XP bar (lane WD-INT / WD3; **UNVERIFIED** host stand-in).
+    pub xp_popups: Vec<XpPopupEntry>,
+    /// Celebratory `"LEVEL UP!"` banner state across upper-center screen (lane WD-INT / WD3; **UNVERIFIED** host stand-in).
+    pub level_up_banner: Option<LevelUpBannerState>,
+    /// First-person ADS / melee / grenade viewmodel pose weights (lane WD-INT / WD1; **UNVERIFIED** host stand-in).
+    pub combat_viewmodel_pose: CombatViewmodelPose,
+    /// Native `UI_HUD.HUD` 6-Vault-Hunter class icon, active drain, buff slots, and shield-break pulse
+    /// (lane WD-INT / WD7; **UNVERIFIED** host stand-in for non-Siren classes).
+    pub hud_skill_class: Option<Bl2HudSkillClassOverlay>,
+    /// Live thrown grenade render samples `(pos, element, is_child)` (lane WD-INT / WD1; **UNVERIFIED** host stand-in).
+    pub active_grenades: Vec<([f32; 3], VfxElement, bool)>,
+    /// Smoothly interpolated ADS horizontal FOV in degrees (`None` when hip-firing; lane WD-INT / WD1; **UNVERIFIED**).
+    pub effective_fov_deg: Option<f32>,
+    /// Current / maximum player grenade counts `(current, max)` for live HUD synchronization (lane WD-INT; **UNVERIFIED**).
+    pub grenade_counts: Option<(u32, u32)>,
 }
 
 fn default_down_camera() -> DownCameraOverlay {
@@ -495,6 +533,16 @@ impl Default for Snapshot {
             extra_audio_cues: Vec::new(),
             vfx_element_hint: None,
             elemental_bursts: Vec::new(),
+            minimap: None,
+            hitmarker: None,
+            directional_damage: Vec::new(),
+            xp_popups: Vec::new(),
+            level_up_banner: None,
+            combat_viewmodel_pose: CombatViewmodelPose::default(),
+            hud_skill_class: None,
+            active_grenades: Vec::new(),
+            effective_fov_deg: None,
+            grenade_counts: None,
         }
     }
 }
@@ -720,6 +768,16 @@ impl Simulation for StubWorld {
             extra_audio_cues: Vec::new(),
             vfx_element_hint: None,
             elemental_bursts: Vec::new(),
+            minimap: None,
+            hitmarker: None,
+            directional_damage: Vec::new(),
+            xp_popups: Vec::new(),
+            level_up_banner: None,
+            combat_viewmodel_pose: CombatViewmodelPose::default(),
+            hud_skill_class: None,
+            active_grenades: Vec::new(),
+            effective_fov_deg: None,
+            grenade_counts: None,
         })
     }
 }
@@ -757,6 +815,13 @@ const _: fn() = || {
     is_send::<DialogSubtitleView>();
     is_send::<PlayAudioCue>();
     is_send::<VfxElement>();
+    is_send::<MinimapOverlayState>();
+    is_send::<HitmarkerOverlayState>();
+    is_send::<DirectionalDamageArc>();
+    is_send::<XpPopupEntry>();
+    is_send::<LevelUpBannerState>();
+    is_send::<CombatViewmodelPose>();
+    is_send::<Bl2HudSkillClassOverlay>();
     is_send::<SimError>();
 };
 

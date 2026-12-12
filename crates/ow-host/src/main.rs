@@ -2207,7 +2207,7 @@ fn play_single_map(
             }
         }
         if let Some(layer) = ui_layer {
-            drawer = drawer.with_ui(layer);
+            drawer = drawer.with_ui(layer.with_cooked_dir(install.cooked.clone()));
         }
     }
     let audio = if scripted {
@@ -2401,11 +2401,41 @@ fn play_single_map(
             }
         )
     });
+    let wd2_map_upk = map_file.clone().or_else(|| {
+        ow_core::install::resolve(&install.cooked, &format!("{map}.upk"))
+            .ok()
+            .flatten()
+    });
+    let mut loot_containers = wd2_map_upk
+        .as_deref()
+        .and_then(|path| ow_package::package::Package::load(path).ok())
+        .map(|pkg| ow_host::interact::LootContainerRegistry::extract_from_package(&pkg))
+        .unwrap_or_default();
+    let wd2_extracted_count = loot_containers.len();
+    if loot_containers.is_empty() {
+        let spawn_pos_f32 = [
+            spawn_location[0] as f32,
+            spawn_location[1] as f32,
+            spawn_location[2] as f32,
+        ];
+        let spawn_yaw_rad =
+            (f64::from(spawn_rotation.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+        loot_containers = loot_containers.with_fallback_sanctuary_and_map_containers(
+            &map,
+            spawn_pos_f32,
+            spawn_yaw_rad,
+        );
+    }
+    println!(
+        "loot containers (WD2): {} container(s) ready for {map} (extracted={wd2_extracted_count})",
+        loot_containers.len(),
+    );
     let mut sim = PlayWorld::new(collision.world, mover, None, Rc::clone(&stats))
         .with_gun(gun, labels, !scripted)
         .with_action_bridge(action_bridge.clone())
         .with_doors(doors)
         .with_loot(loot_state)
+        .with_loot_containers(loot_containers)
         .with_vendors(vendors_state)
         .with_fast_travel_stations(fast_travel_stations)
         .with_installed_travel_destinations(travel_destinations, Some(install.cooked.clone()))
