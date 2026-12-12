@@ -278,6 +278,8 @@ fn build_synthetic_mock_hud_swf() -> Vec<u8> {
         "tools",
         "dmg_u",
         "levelup",
+        "triggeredSkills",
+        "shielddown",
     ] {
         a.init_child_obj(&["p1"], clip);
         a.attach_recorder(&["p1", clip], "gotoAndStop", "frame");
@@ -307,6 +309,24 @@ fn build_synthetic_mock_hud_swf() -> Vec<u8> {
     );
     a.init_child_obj(&["p1", "activeAbility"], "bar");
     a.attach_recorder(&["p1", "activeAbility", "bar"], "gotoAndStop", "frame");
+    a.init_child_obj(&["p1", "activeAbility"], "placeholderTexture");
+    a.attach_recorder(
+        &["p1", "activeAbility", "placeholderTexture"],
+        "gotoAndStop",
+        "frame",
+    );
+    for slot in 1..=MAX_HUD_SKILL_BUFF_SLOTS {
+        let rush = format!("rush{slot}");
+        a.init_child_obj(&["p1", "triggeredSkills"], &rush);
+        a.attach_recorder(&["p1", "triggeredSkills", &rush], "gotoAndStop", "frame");
+        a.init_child_obj(&["p1", "triggeredSkills", &rush], "cooldown");
+        a.attach_recorder(
+            &["p1", "triggeredSkills", &rush, "cooldown"],
+            "gotoAndStop",
+            "frame",
+        );
+        a.init_child_obj(&["p1", "triggeredSkills", &rush], "stackingText");
+    }
     a.init_child_obj(&["p1", "dying1"], "bleedout");
     a.attach_recorder(&["p1", "dying1", "bleedout"], "gotoAndStop", "frame");
     a.init_child_obj(&["p1", "dying1"], "fight");
@@ -1559,5 +1579,570 @@ fn real_bl2_hud_p1_tools_frame_labels_and_text_render() {
     assert!(
         reuse_icon > 400 && reuse_text > 400,
         "re-showing [E] USE after None must render icon ({reuse_icon}) and text ({reuse_text}) immediately"
+    );
+}
+
+// ------------------------------------------------------------------------------------------------ Lane WD7: 6-Vault-Hunter icons, active drain & kill-skill buff slots
+
+#[test]
+fn vault_hunter_icon_maps_all_six_classes_and_defaults_to_siren() {
+    assert_eq!(HudVaultHunterIcon::default(), HudVaultHunterIcon::Siren);
+    assert_eq!(HudVaultHunterIcon::all().len(), 6);
+
+    let expected: &[(HudVaultHunterIcon, u32, &str, &str, &str, u32, Option<&str>)] = &[
+        (
+            HudVaultHunterIcon::Siren,
+            6,
+            "aa",
+            MAYA_SKILL_ICON_PATH,
+            "siren_action",
+            3,
+            Some("p1.activeAbility.bar"),
+        ),
+        (
+            HudVaultHunterIcon::Commando,
+            2,
+            "soldier",
+            COMMANDO_SKILL_ICON_PATH,
+            "soldier_action",
+            5,
+            Some("p1.activeAbility.bar"),
+        ),
+        (
+            HudVaultHunterIcon::Gunzerker,
+            3,
+            "merc",
+            GUNZERKER_SKILL_ICON_PATH,
+            "merc_action",
+            9,
+            Some("p1.activeAbility.bar"),
+        ),
+        (
+            HudVaultHunterIcon::Assassin,
+            4,
+            "assassin",
+            ASSASSIN_SKILL_ICON_PATH,
+            "assassin_action",
+            7,
+            None,
+        ),
+        (
+            HudVaultHunterIcon::Mechromancer,
+            6,
+            "aa",
+            MECHROMANCER_SKILL_ICON_PATH,
+            "dlc",
+            11,
+            Some("p1.activeAbility.placeholderTexture"),
+        ),
+        (
+            HudVaultHunterIcon::Psycho,
+            6,
+            "aa",
+            PSYCHO_SKILL_ICON_PATH,
+            "dlc",
+            11,
+            Some("p1.activeAbility.placeholderTexture"),
+        ),
+    ];
+
+    for &(icon, char_frame, char_label, icon_path, active_label, active_frame, bar_path) in expected {
+        assert_eq!(icon.character_frame(), char_frame, "{icon:?}");
+        assert_eq!(icon.character_label(), char_label, "{icon:?}");
+        assert_eq!(icon.skill_icon_path(), icon_path, "{icon:?}");
+        assert_eq!(icon.active_ability_label(), active_label, "{icon:?}");
+        assert_eq!(icon.active_ability_frame(), active_frame, "{icon:?}");
+        assert_eq!(icon.active_ability_bar_path(), bar_path, "{icon:?}");
+    }
+    assert_eq!(
+        HudVaultHunterIcon::Mechromancer.dlc_active_bar_swf_path(),
+        Some("UI_Tulip_HUD_AABar/Mechromancer.swf")
+    );
+    assert_eq!(
+        HudVaultHunterIcon::Psycho.dlc_active_bar_swf_path(),
+        Some("UI_Lilac_HUD_AABar/Psycho.swf")
+    );
+    assert_eq!(HudVaultHunterIcon::Siren.dlc_active_bar_swf_path(), None);
+}
+
+#[test]
+fn skill_class_overlay_drives_all_six_classes_active_drain_and_nan_safety() {
+    let mut player = RuffleMoviePlayer::new_headless();
+    let handle = player
+        .load(&MovieDescriptor::new(
+            "SynthPkg.MockHud6Classes",
+            build_synthetic_mock_hud_swf(),
+        ))
+        .unwrap();
+
+    let mut driver: Bl2HudMovieDriver = Bl2HudDriver::new(handle);
+    driver.set_apply_3d_turn(false);
+    let state = Bl2HudState::default();
+    assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+    assert_eq!(driver.class_icon(), HudVaultHunterIcon::Siren);
+    assert_eq!(driver.class_icon_frame(), MAYA_CHARACTER_FRAME);
+    assert_eq!(driver.active_buff_count(), 0);
+
+    // Cycle through all 6 Vault Hunters with active-duration drain & verify frame/icon/bar readback.
+    for icon in HudVaultHunterIcon::all() {
+        let overlay = Bl2HudSkillClassOverlay {
+            class_icon: icon,
+            action_skill_active_frac: Some(0.60),
+            active_buffs: Vec::new(),
+            shield_breaking_pulse: false,
+        };
+        driver.apply_skill_class_state(&overlay);
+        assert_eq!(driver.class_icon(), icon);
+        assert_eq!(driver.class_icon_frame(), icon.character_frame());
+        driver.sync_state(&mut player, &state).unwrap();
+
+        assert_eq!(
+            player.get_variable(handle, "p1.character.frame").unwrap(),
+            AsValue::Number(f64::from(icon.character_frame())),
+            "{icon:?}"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.character.cooldown.icon.placeholderTexture.loadedUrl")
+                .unwrap(),
+            AsValue::String(icon.skill_icon_path().to_string()),
+            "{icon:?}"
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.activeAbility.frame").unwrap(),
+            AsValue::String(icon.active_ability_label().to_string()),
+            "{icon:?}"
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.character.cooldown.frame").unwrap(),
+            AsValue::Number(2.0),
+            "active action skill must hold gold/flame cooldown frame 2 for {icon:?}"
+        );
+        if let Some(bar_path) = icon.active_ability_bar_path() {
+            assert_eq!(
+                player.get_variable(handle, &format!("{bar_path}.frame")).unwrap(),
+                AsValue::Number(f64::from(action_skill_active_bar_frame(0.60))),
+                "{icon:?} bar_path={bar_path}"
+            );
+        }
+
+        // Unchanged overlay + state must diff-skip with 0 extra AVM1 bridge calls.
+        let calls_before = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls_before,
+            "unchanged overlay for {icon:?} must issue 0 AVM1 calls"
+        );
+    }
+
+    // Active-duration clamping & NaN / +/-Infinity safety on Gunzerker (`p1.activeAbility.bar`).
+    for (raw_frac, expected_bar_frame) in [
+        (1.75_f32, 1.0_f64),
+        (0.50_f32, 50.0_f64),
+        (-0.25_f32, 100.0_f64),
+        (f32::NAN, 100.0_f64),
+        (f32::INFINITY, 100.0_f64),
+        (f32::NEG_INFINITY, 100.0_f64),
+    ] {
+        driver.apply_skill_class_state(&Bl2HudSkillClassOverlay {
+            class_icon: HudVaultHunterIcon::Gunzerker,
+            action_skill_active_frac: Some(raw_frac),
+            active_buffs: Vec::new(),
+            shield_breaking_pulse: false,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.activeAbility.bar.frame").unwrap(),
+            AsValue::Number(expected_bar_frame),
+            "raw_frac={raw_frac:?}"
+        );
+    }
+
+    // Ending active duration (`None`) clears `p1.activeAbility` back to `"none"` and shows cooldown recharge.
+    let mut cd_state = Bl2HudState::default();
+    cd_state.skill_cooldown_remaining = 0.5;
+    driver.apply_skill_class_state(&Bl2HudSkillClassOverlay {
+        class_icon: HudVaultHunterIcon::Commando,
+        action_skill_active_frac: None,
+        active_buffs: Vec::new(),
+        shield_breaking_pulse: false,
+    });
+    driver.sync_state(&mut player, &cd_state).unwrap();
+    assert_eq!(
+        player.get_variable(handle, "p1.activeAbility.frame").unwrap(),
+        AsValue::String("none".to_string())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.character.cooldown.frame").unwrap(),
+        AsValue::Number(f64::from(action_skill_cooldown_frame(0.5)))
+    );
+
+    // Clearing the overlay returns control cleanly to `Bl2HudState` (backwards compatibility).
+    driver.clear_skill_class_state();
+    let custom_state = Bl2HudState::default().with_class_icon(HudVaultHunterIcon::Assassin);
+    driver.sync_state(&mut player, &custom_state).unwrap();
+    assert_eq!(driver.class_icon(), HudVaultHunterIcon::Assassin);
+    assert_eq!(driver.class_icon_frame(), 4);
+    assert_eq!(
+        player.get_variable(handle, "p1.character.frame").unwrap(),
+        AsValue::Number(4.0)
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.character.cooldown.icon.placeholderTexture.loadedUrl")
+            .unwrap(),
+        AsValue::String(ASSASSIN_SKILL_ICON_PATH.to_string())
+    );
+}
+
+#[test]
+fn kill_skill_buff_slots_cap_at_five_clamp_nan_and_drive_shield_break_pulse() {
+    let mut player = RuffleMoviePlayer::new_headless();
+    let handle = player
+        .load(&MovieDescriptor::new(
+            "SynthPkg.MockHudBuffsAndShield",
+            build_synthetic_mock_hud_swf(),
+        ))
+        .unwrap();
+
+    let mut driver = Bl2HudDriver::new(handle);
+    driver.set_apply_3d_turn(false);
+    let state = Bl2HudState::default();
+    assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+    // Push 7 synthetic buffs -> must cap cleanly at MAX_HUD_SKILL_BUFF_SLOTS (5).
+    let seven_buffs = vec![
+        HudSkillBuffSlot::new("SynthBuff1", 1.0, 0, false),
+        HudSkillBuffSlot::new("SynthBuff2", 0.5, 3, false),
+        HudSkillBuffSlot::new("SynthDebuff3", 0.25, 1, true),
+        HudSkillBuffSlot::new("SynthBuff4", f32::NAN, 12, false),
+        HudSkillBuffSlot::new("SynthBuff5", 1.8, 99, true),
+        HudSkillBuffSlot::new("SynthOverflow6", 0.9, 5, false),
+        HudSkillBuffSlot::new("SynthOverflow7", 0.4, 2, false),
+    ];
+    let overlay = Bl2HudSkillClassOverlay {
+        class_icon: HudVaultHunterIcon::Mechromancer,
+        action_skill_active_frac: None,
+        active_buffs: seven_buffs,
+        shield_breaking_pulse: true,
+    };
+    driver.apply_skill_class_state(&overlay);
+    assert_eq!(driver.active_buff_count(), MAX_HUD_SKILL_BUFF_SLOTS);
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(driver.active_buff_count(), 5);
+
+    let expected_slots: &[(usize, &str, u32, &str)] = &[
+        (1, "triggeredSkills", 1, ""),
+        (2, "triggeredSkills", bar_frame_down(0.5), "3"),
+        (3, "flaskBuff", bar_frame_down(0.25), "1"),
+        (4, "triggeredSkills", 100, "12"), // NaN clamps to 0.0 -> frame 100
+        (5, "flaskBuff", 1, "99"),         // 1.8 clamps to 1.0 -> frame 1
+    ];
+    for &(slot_idx, expected_label, expected_cd, expected_stacks) in expected_slots {
+        let base = format!("p1.triggeredSkills.rush{slot_idx}");
+        assert_eq!(
+            player.get_variable(handle, &format!("{base}.frame")).unwrap(),
+            AsValue::String(expected_label.to_string()),
+            "slot {slot_idx}"
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{base}._visible")).unwrap(),
+            AsValue::Bool(true),
+            "slot {slot_idx}"
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{base}.cooldown.frame")).unwrap(),
+            AsValue::Number(f64::from(expected_cd)),
+            "slot {slot_idx}"
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{base}.stackingText.text")).unwrap(),
+            AsValue::String(expected_stacks.to_string()),
+            "slot {slot_idx}"
+        );
+    }
+
+    // Shield-breaking pulse fired on rising edge (`false -> true`).
+    assert_eq!(
+        player.get_variable(handle, "p1.shielddown.playFrame").unwrap(),
+        AsValue::String("go".to_string())
+    );
+
+    // Steady overlay with `shield_breaking_pulse: true` must diff-skip (0 AVM1 calls).
+    let calls_steady = driver.avm_calls_total();
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(driver.avm_calls_total(), calls_steady);
+
+    // Shrink from 5 buffs down to 1 buff -> slots 2..=5 reset to `"none"` & `_visible = false`.
+    driver.apply_skill_class_state(&Bl2HudSkillClassOverlay {
+        class_icon: HudVaultHunterIcon::Mechromancer,
+        action_skill_active_frac: None,
+        active_buffs: vec![HudSkillBuffSlot::new("SynthBuff1", 0.75, 2, false)],
+        shield_breaking_pulse: false,
+    });
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(driver.active_buff_count(), 1);
+    assert_eq!(
+        player.get_variable(handle, "p1.triggeredSkills.rush1._visible").unwrap(),
+        AsValue::Bool(true)
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.triggeredSkills.rush1.cooldown.frame")
+            .unwrap(),
+        AsValue::Number(f64::from(bar_frame_down(0.75)))
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.triggeredSkills.rush1.stackingText.text")
+            .unwrap(),
+        AsValue::String("2".to_string())
+    );
+    for cleared_idx in 2..=MAX_HUD_SKILL_BUFF_SLOTS {
+        let base = format!("p1.triggeredSkills.rush{cleared_idx}");
+        assert_eq!(
+            player.get_variable(handle, &format!("{base}.frame")).unwrap(),
+            AsValue::String("none".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{base}._visible")).unwrap(),
+            AsValue::Bool(false)
+        );
+    }
+
+    // Backwards compatibility: `Bl2HudState::default()` + `apply_skill_class_overlay` caps buffs at 5
+    // and preserves explicit legacy `character_frame` / `skill_icon_path` when `class_icon` stays Siren.
+    let mut legacy_state = Bl2HudState::default();
+    assert_eq!(legacy_state.class_icon, HudVaultHunterIcon::Siren);
+    assert_eq!(legacy_state.character_frame, MAYA_CHARACTER_FRAME);
+    assert_eq!(legacy_state.skill_icon_path.as_deref(), Some(MAYA_SKILL_ICON_PATH));
+    assert!(legacy_state.active_buffs.is_empty());
+    assert!(!legacy_state.shield_breaking_pulse);
+
+    legacy_state.apply_skill_class_overlay(&overlay);
+    assert_eq!(legacy_state.class_icon, HudVaultHunterIcon::Mechromancer);
+    assert_eq!(legacy_state.character_frame, 6);
+    assert_eq!(legacy_state.active_buffs.len(), MAX_HUD_SKILL_BUFF_SLOTS);
+    assert!(legacy_state.shield_breaking_pulse);
+}
+
+#[test]
+#[ignore = "requires locally converted local/ui/run/UI_HUD/HUD.swf"]
+fn real_bl2_hud_six_vault_hunter_icons_active_drain_and_kill_skill_buffs() {
+    let Some(run_dir) = find_local_ui_run_dir() else {
+        panic!("local/ui/run/UI_HUD/HUD.swf missing");
+    };
+    let hud_bytes = std::fs::read(run_dir.join("UI_HUD").join("HUD.swf")).unwrap();
+    let virtual_assets = load_virtual_hud_assets(&run_dir);
+
+    let mut player = RuffleMoviePlayer::new_headless();
+    player.register_virtual_assets(virtual_assets).unwrap();
+    let handle = player
+        .load(&MovieDescriptor::new("UI_HUD/HUD.swf", hud_bytes))
+        .unwrap();
+
+    let mut driver = Bl2HudDriver::new(handle);
+    driver.set_apply_3d_turn(false);
+    let state = Bl2HudState::default();
+    for _ in 0..10 {
+        if driver.tick(&mut player, &state, 1.0 / 30.0).unwrap() {
+            break;
+        }
+    }
+    assert!(driver.is_booted(), "real UI_HUD/HUD.swf must boot cleanly");
+
+    // 1. Verify authored `p1.character` frame labels in real UI_HUD.HUD.
+    let character_labels: &[(&str, f64)] = &[
+        ("none", 1.0),
+        ("soldier", 2.0),
+        ("merc", 3.0),
+        ("assassin", 4.0),
+        ("siren", 5.0),
+        ("aa", 6.0),
+    ];
+    for &(label, expected_frame) in character_labels {
+        let _ = player
+            .invoke(handle, "p1.character.gotoAndStop", &[AsValue::String(label.to_string())])
+            .unwrap();
+        let cur = player.get_variable(handle, "p1.character._currentframe").unwrap();
+        eprintln!("p1.character label={label} -> _currentframe={cur:?}");
+        assert_eq!(cur, AsValue::Number(expected_frame), "p1.character label {label}");
+    }
+
+    // 2. Verify authored `p1.activeAbility` frame labels in real UI_HUD.HUD.
+    let active_labels: &[(&str, f64)] = &[
+        ("none", 1.0),
+        ("siren_action", 3.0),
+        ("soldier_action", 5.0),
+        ("assassin_action", 7.0),
+        ("merc_action", 9.0),
+        ("dlc", 11.0),
+    ];
+    for &(label, expected_frame) in active_labels {
+        let _ = player
+            .invoke(
+                handle,
+                "p1.activeAbility.gotoAndStop",
+                &[AsValue::String(label.to_string())],
+            )
+            .unwrap();
+        let cur = player
+            .get_variable(handle, "p1.activeAbility._currentframe")
+            .unwrap();
+        eprintln!("p1.activeAbility label={label} -> _currentframe={cur:?}");
+        assert_eq!(
+            cur,
+            AsValue::Number(expected_frame),
+            "p1.activeAbility label {label}"
+        );
+    }
+
+    // 3. Verify authored `p1.triggeredSkills.rush1` frame labels in real UI_HUD.HUD.
+    let rush_labels: &[(&str, f64)] = &[
+        ("none", 1.0),
+        ("on", 2.0),
+        ("none_triggered", 3.0),
+        ("respondSkills", 4.0),
+        ("triggeredSkills", 5.0),
+        ("flaskBuff", 6.0),
+        ("purchased", 7.0),
+    ];
+    for &(label, expected_frame) in rush_labels {
+        let _ = player
+            .invoke(
+                handle,
+                "p1.triggeredSkills.rush1.gotoAndStop",
+                &[AsValue::String(label.to_string())],
+            )
+            .unwrap();
+        let cur = player
+            .get_variable(handle, "p1.triggeredSkills.rush1._currentframe")
+            .unwrap();
+        eprintln!("p1.triggeredSkills.rush1 label={label} -> _currentframe={cur:?}");
+        assert_eq!(
+            cur,
+            AsValue::Number(expected_frame),
+            "p1.triggeredSkills.rush1 label {label}"
+        );
+    }
+
+    // Reset clips back to baseline before testing `Bl2HudDriver::apply_skill_class_state`.
+    let _ = player
+        .invoke(handle, "p1.character.gotoAndStop", &[AsValue::Number(6.0)])
+        .unwrap();
+    let _ = player
+        .invoke(handle, "p1.activeAbility.gotoAndStop", &[AsValue::String("none".to_string())])
+        .unwrap();
+    let _ = player
+        .invoke(
+            handle,
+            "p1.triggeredSkills.rush1.gotoAndStop",
+            &[AsValue::String("none".to_string())],
+        )
+        .unwrap();
+
+    // 4. Drive all 6 Vault Hunter icons, active-duration drain, 5 kill-skill buffs & shield break pulse.
+    let sample_buffs = vec![
+        HudSkillBuffSlot::new("KillSkill1", 0.90, 0, false),
+        HudSkillBuffSlot::new("KillSkill2", 0.60, 4, false),
+        HudSkillBuffSlot::new("FlaskDebuff3", 0.40, 2, true),
+        HudSkillBuffSlot::new("KillSkill4", 0.20, 10, false),
+        HudSkillBuffSlot::new("KillSkill5", 0.05, 1, false),
+        HudSkillBuffSlot::new("Overflow6", 1.0, 9, false),
+    ];
+    for (idx, icon) in HudVaultHunterIcon::all().into_iter().enumerate() {
+        let overlay = Bl2HudSkillClassOverlay {
+            class_icon: icon,
+            action_skill_active_frac: Some(0.65),
+            active_buffs: sample_buffs.clone(),
+            shield_breaking_pulse: idx == 0,
+        };
+        driver.apply_skill_class_state(&overlay);
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        let cur_char = player
+            .get_variable(handle, "p1.character._currentframe")
+            .unwrap();
+        let cur_cd = player
+            .get_variable(handle, "p1.character.cooldown._currentframe")
+            .unwrap();
+        let cur_aa = player
+            .get_variable(handle, "p1.activeAbility._currentframe")
+            .unwrap();
+        eprintln!(
+            "driver {icon:?}: character={cur_char:?} cooldown={cur_cd:?} activeAbility={cur_aa:?} buffs={}",
+            driver.active_buff_count()
+        );
+        assert_eq!(cur_char, AsValue::Number(f64::from(icon.character_frame())));
+        assert_eq!(cur_cd, AsValue::Number(2.0));
+        assert_eq!(cur_aa, AsValue::Number(f64::from(icon.active_ability_frame())));
+        assert_eq!(driver.class_icon_frame(), icon.character_frame());
+        assert_eq!(driver.active_buff_count(), 5);
+
+        if let Some(bar_path) = icon.active_ability_bar_path() {
+            let cur_bar = player
+                .get_variable(handle, &format!("{bar_path}._currentframe"))
+                .unwrap();
+            assert_eq!(
+                cur_bar,
+                AsValue::Number(f64::from(action_skill_active_bar_frame(0.65))),
+                "{icon:?} bar {bar_path}"
+            );
+        }
+    }
+
+    // Verify rush1..=rush5 real Ruffle frames, cooldown bars, and stackingText readbacks.
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.triggeredSkills.rush1._currentframe")
+            .unwrap(),
+        AsValue::Number(5.0) // "triggeredSkills"
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.triggeredSkills.rush2.cooldown._currentframe")
+            .unwrap(),
+        AsValue::Number(f64::from(bar_frame_down(0.60)))
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.triggeredSkills.rush2.stackingText.text")
+            .unwrap(),
+        AsValue::String("4".to_string())
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.triggeredSkills.rush3._currentframe")
+            .unwrap(),
+        AsValue::Number(6.0) // "flaskBuff"
+    );
+
+    // Clear active skill + buffs and confirm clean return to idle frames.
+    driver.apply_skill_class_state(&Bl2HudSkillClassOverlay {
+        class_icon: HudVaultHunterIcon::Siren,
+        action_skill_active_frac: None,
+        active_buffs: Vec::new(),
+        shield_breaking_pulse: false,
+    });
+    assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+    assert_eq!(driver.active_buff_count(), 0);
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.activeAbility._currentframe")
+            .unwrap(),
+        AsValue::Number(1.0)
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.character.cooldown._currentframe")
+            .unwrap(),
+        AsValue::Number(100.0)
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.triggeredSkills.rush1._currentframe")
+            .unwrap(),
+        AsValue::Number(1.0)
     );
 }
