@@ -1140,6 +1140,7 @@ impl Bl2InventoryDriver {
         }
 
         if !self.entered_inventory {
+            let _ = self.set_bool(player, "bMissionLogEnabled", true);
             self.goto_and_stop_label(player, None, "inventory")?;
             self.entered_inventory = true;
         }
@@ -1376,6 +1377,17 @@ impl Bl2InventoryDriver {
         if self.hovered_nav_tab == Some(tab.index()) {
             self.hovered_nav_tab = None;
         }
+        // Keep Mission Log icon (`header.icon4`) enabled on all 5 StatusMenu tabs (`StatusMenu.swf`
+        // `Sprite 638` dims `icon4` to `"gray"` whenever `_root.bMissionLogEnabled` is falsy).
+        let _ = self.set_bool(player, "bMissionLogEnabled", true);
+        let header_frame = match tab {
+            StatusMenuTab::MissionLog => "logs",
+            StatusMenuTab::Map => "map",
+            StatusMenuTab::Inventory => "inventory",
+            StatusMenuTab::Skills => "skills",
+            StatusMenuTab::BadassRank => "challenges",
+        };
+        let _ = self.goto_and_stop_label(player, Some("header"), header_frame);
         for candidate in StatusMenuTab::ALL {
             let frame = if candidate == tab {
                 "selected"
@@ -1837,7 +1849,7 @@ impl Bl2InventoryDriver {
                 "[Arrows] Navigate",
                 "[Q] Overview",
                 "[R] Respec",
-                "[Esc] Close",
+                "[Escape] Close",
             ],
         )?;
         Ok(())
@@ -1924,7 +1936,7 @@ impl Bl2InventoryDriver {
             [panel[0] + 22.0, panel[1] + 20.0, panel[2] - 22.0, panel[3] - 20.0],
             &html,
         )?;
-        self.set_tab_footer_hints(player, &["[1-5 / , .] Switch Tab", "[Esc] Close"])?;
+        self.set_tab_footer_hints(player, &["[1-5 / , .] Switch Tab", "[Escape] Close"])?;
         Ok(())
     }
 
@@ -2002,7 +2014,7 @@ impl Bl2InventoryDriver {
             [panel[0] + 22.0, panel[1] + 20.0, panel[2] - 22.0, panel[3] - 20.0],
             &html,
         )?;
-        self.set_tab_footer_hints(player, &["[1-5 / , .] Switch Tab", "[Esc] Close"])?;
+        self.set_tab_footer_hints(player, &["[1-5 / , .] Switch Tab", "[Escape] Close"])?;
         Ok(())
     }
 
@@ -2079,7 +2091,7 @@ impl Bl2InventoryDriver {
             [panel[0] + 22.0, panel[1] + 20.0, panel[2] - 22.0, panel[3] - 20.0],
             &html,
         )?;
-        self.set_tab_footer_hints(player, &["[1-5 / , .] Switch Tab", "[Esc] Close"])?;
+        self.set_tab_footer_hints(player, &["[1-5 / , .] Switch Tab", "[Escape] Close"])?;
         Ok(())
     }
 
@@ -2158,7 +2170,9 @@ impl Bl2InventoryDriver {
         self.set_bool(player, "inventory.equippedPanel.gunzerker1._visible", false)?;
         self.set_bool(player, "inventory.equippedPanel.gunzerker2._visible", false)?;
 
-        // Highlight the Inventory tab (`header.nav3`) in the top ECHO header.
+        // Enable `header.icon4` (Missions diamond) and highlight the Inventory tab (`header.nav3`).
+        let _ = self.set_bool(player, "bMissionLogEnabled", true);
+        let _ = self.goto_and_stop_label(player, Some("header"), "inventory");
         for (idx, nav) in ["nav1", "nav2", "nav3", "nav4", "nav5"].iter().enumerate() {
             let frame = if idx == 2 { "selected" } else { "up" };
             let _ = self.goto_and_stop_label(player, Some(&format!("header.{nav}")), frame);
@@ -2848,7 +2862,8 @@ impl Bl2InventoryDriver {
             self.set_string(player, "tooltips.tooltips.htmlText", &html)?;
             return Ok(());
         }
-        // Concise stock BL2 tooltip prompts matching `tools/hud_overlay/inventory.js:889-897`.
+        // Live BL2 Inventory tooltip bar matching `08_real_status_inventory.png` and `tabs_live.json`
+        // (`[E] Select/Compare   [Q] Drop   [Escape] Close   [F] Inspect`, 2026-12-12).
         let has_item = view.selected_card.is_some();
         let in_transfer = view.pending_swap_label.is_some();
         let from_left = is_equipped_origin_transfer(view);
@@ -2872,15 +2887,15 @@ impl Bl2InventoryDriver {
         if should_show_sort {
             hints.push(("[PgUp/PgDn] Sort", !in_transfer));
         }
-        hints.push(("[F] Inspect", has_item));
         hints.push((
             if in_transfer || (view.compare_active && view.compare_card.is_some()) {
-                "[Esc] Cancel"
+                "[Escape] Cancel"
             } else {
-                "[Esc] Close"
+                "[Escape] Close"
             },
             true,
         ));
+        hints.push(("[F] Inspect", has_item));
 
         let mut markup = String::new();
         for (idx, (label, enabled)) in hints.into_iter().enumerate() {
@@ -5435,8 +5450,8 @@ mod tests {
                 .unwrap(),
             AsValue::Bool(true)
         );
-        // Tooltips strip uses concise stock BL2 prompts matching `inventory.js:889-897`.
-        // Since `view` has `compare_active == true`, `[Esc]` cancels Compare mode first (`[Esc] Cancel`).
+        // Tooltips strip matches live BL2 (`08_real_status_inventory.png` & `tabs_live.json`).
+        // Since `view` has `compare_active == true`, `[Escape]` cancels Compare mode first (`[Escape] Cancel`).
         match player.get_variable(handle, "tooltips.tooltips.htmlText").unwrap() {
             AsValue::String(s) => {
                 assert!(s.contains("$WillowBody"), "expected $WillowBody font: {s}");
@@ -5444,7 +5459,7 @@ mod tests {
                 assert!(s.contains("[Q] Drop"), "expected [Q] Drop: {s}");
                 assert!(s.contains("[PgUp/PgDn] Sort"), "expected [PgUp/PgDn] Sort: {s}");
                 assert!(s.contains("[F] Inspect"), "expected [F] Inspect: {s}");
-                assert!(s.contains("[Esc] Cancel"), "expected [Esc] Cancel in compare mode: {s}");
+                assert!(s.contains("[Escape] Cancel"), "expected [Escape] Cancel in compare mode: {s}");
             }
             other => panic!("expected tooltips htmlText string, got {other:?}"),
         }
@@ -5479,7 +5494,7 @@ mod tests {
         match player.get_variable(handle, "tooltips.tooltips.htmlText").unwrap() {
             AsValue::String(s) => {
                 assert!(s.contains("[E] Swap"), "expected [E] Swap: {s}");
-                assert!(s.contains("[Esc] Cancel"), "expected [Esc] Cancel: {s}");
+                assert!(s.contains("[Escape] Cancel"), "expected [Escape] Cancel: {s}");
             }
             other => panic!("expected tooltips htmlText string, got {other:?}"),
         }
@@ -6037,21 +6052,28 @@ mod tests {
             .unwrap();
         let mut driver = Bl2InventoryDriver::new(handle);
 
-        // Normal (non-compare, non-transfer) mode shows `[Esc] Close`.
+        // Normal (non-compare, non-transfer) mode shows `[Escape] Close` before `[F] Inspect`
+        // matching `08_real_status_inventory.png` and `tabs_live.json`.
         let normal_view = sample_inventory_view(false, false);
         assert!(!normal_view.compare_active);
         assert!(normal_view.pending_swap_label.is_none());
         driver.tick(&mut player, &normal_view, 1.0 / 30.0).unwrap();
         match player.get_variable(handle, "tooltips.tooltips.htmlText").unwrap() {
             AsValue::String(s) => {
-                assert!(s.contains("[Esc] Close"), "expected [Esc] Close in normal view: {s}");
-                assert!(!s.contains("[Esc] Cancel"), "unexpected [Esc] Cancel in normal view: {s}");
+                let close_pos = s.find("[Escape] Close").expect("expected [Escape] Close in normal view");
+                let inspect_pos = s.find("[F] Inspect").expect("expected [F] Inspect in normal view");
+                assert!(
+                    close_pos < inspect_pos,
+                    "expected [Escape] Close before [F] Inspect: {s}"
+                );
+                assert!(!s.contains("[Escape] Cancel"), "unexpected [Escape] Cancel in normal view: {s}");
+                assert!(!s.contains("[Esc]"), "must use [Escape], not [Esc]: {s}");
             }
             other => panic!("expected tooltips htmlText string, got {other:?}"),
         }
 
         // Compare mode (`compare_active == true`, `compare_card.is_some()`, `pending_swap_label == None`)
-        // shows `[Esc] Cancel`.
+        // shows `[Escape] Cancel`.
         let compare_view = sample_inventory_view(true, true);
         assert!(compare_view.compare_active);
         assert!(compare_view.compare_card.is_some());
@@ -6059,21 +6081,21 @@ mod tests {
         driver.sync_view(&mut player, &compare_view).unwrap();
         match player.get_variable(handle, "tooltips.tooltips.htmlText").unwrap() {
             AsValue::String(s) => {
-                assert!(s.contains("[Esc] Cancel"), "expected [Esc] Cancel in compare mode: {s}");
-                assert!(!s.contains("[Esc] Close"), "unexpected [Esc] Close in compare mode: {s}");
+                assert!(s.contains("[Escape] Cancel"), "expected [Escape] Cancel in compare mode: {s}");
+                assert!(!s.contains("[Escape] Close"), "unexpected [Escape] Close in compare mode: {s}");
             }
             other => panic!("expected tooltips htmlText string, got {other:?}"),
         }
 
-        // Compare flag without a visible compare card (e.g. empty cell) keeps `[Esc] Close` (no phantom cancel).
+        // Compare flag without a visible compare card (e.g. empty cell) keeps `[Escape] Close` (no phantom cancel).
         let mut empty_compare_view = sample_inventory_view(true, true);
         empty_compare_view.selected_card = None;
         empty_compare_view.compare_card = None;
         driver.sync_view(&mut player, &empty_compare_view).unwrap();
         match player.get_variable(handle, "tooltips.tooltips.htmlText").unwrap() {
             AsValue::String(s) => {
-                assert!(s.contains("[Esc] Close"), "expected [Esc] Close when compare_card is None: {s}");
-                assert!(!s.contains("[Esc] Cancel"), "unexpected phantom [Esc] Cancel when compare_card is None: {s}");
+                assert!(s.contains("[Escape] Close"), "expected [Escape] Close when compare_card is None: {s}");
+                assert!(!s.contains("[Escape] Cancel"), "unexpected phantom [Escape] Cancel when compare_card is None: {s}");
             }
             other => panic!("expected tooltips htmlText string, got {other:?}"),
         }
