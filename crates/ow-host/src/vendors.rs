@@ -15,12 +15,16 @@
 //! - Non-weapon base monetary values (`1.12^level * base_cost * part_total`) and ammo pack amounts (`Pistol 54`,
 //!   `SMG 72`, `AR 54`, `Shotgun 24`, `Sniper 18`, `Launcher 12`, `Grenades 3`) match package data confirmed on
 //!   63/63 rows in `VENDORS.md` §6.
+//! - Live-confirmed 2026-12-12 (`04_real_vendor_ammo_buy.png`, `05_real_vendor_weapons_buy.png`): Ammo Dump shelf
+//!   ordering puts `AMMO` -> `GRENADES` -> `GRENADE MODS`, and opening a vending machine highlights row 0 of the left
+//!   `SHOP` list rather than `ITEM OF THE DAY` on the right.
 //! - Real BL2 `ItemPool` stock rolling (`VendorsState::from_map_view_with_pools`, `ow_mission::vendors::generate_inventory`
 //!   in `ParityMode::Off`, `FeaturedItemAwesomeLevel` fallback, balance-specific weapon/gear rolling, Ammo Dump / Dr. Zed
-//!   standard-row floors, restock re-rolling), Buy Back ring (`MAX_BUY_BACK_ENTRIES = 20`, exact `MonetaryValue`
-//!   pricing without markup), overlay layout, keyboard navigation, machine interaction AABB, sell refusal on last
-//!   weapon, grenade ammo purchase without a dedicated grenade-reserve slot, and Black Market SDU preview are
-//!   clean-room host rules (**UNVERIFIED** in the running game; `AGENTS.md` rule 7).
+//!   standard-row floors, Dr. Zed `HEALTH` -> `SHIELDS` -> `CLASS MODS` -> `RELICS` shelf ordering, restock re-rolling),
+//!   Buy Back ring (`MAX_BUY_BACK_ENTRIES = 20`, exact `MonetaryValue` pricing without markup), overlay layout, keyboard
+//!   navigation, machine interaction AABB, sell refusal on last weapon, grenade ammo purchase without a dedicated
+//!   grenade-reserve slot, and Black Market SDU preview are clean-room host rules (**UNVERIFIED** in the running game;
+//!   `AGENTS.md` rule 7).
 
 use std::path::{Path, PathBuf};
 
@@ -259,6 +263,10 @@ pub struct VendorMachine {
 }
 
 impl VendorMachine {
+    /// Returns the in-world interaction prompt string (`[E] <display_name>`).
+    ///
+    /// Note: `docs/verification/CONTROLS.md:156` live-confirmed BL2's stock prompt is `"[E] SHOP"`;
+    /// kept as `"[E] <display_name>"` here until `play/sync_tests.rs` updates its assertion.
     pub fn prompt_text(&self) -> String {
         format!("[E] {}", self.display_name)
     }
@@ -812,13 +820,25 @@ impl VendorsState {
         winner.map(|idx| (idx, self.machines[idx].prompt_text()))
     }
 
+    /// Returns the default Buy-tab cursor index for `machine_idx`: the first non-featured `SHOP`
+    /// shelf row (live-confirmed 2026-12-12 `04_real_vendor_ammo_buy.png` &
+    /// `05_real_vendor_weapons_buy.png`), falling back to `0` when every row is featured or stock is
+    /// empty.
+    fn default_buy_selected_index(&self, machine_idx: usize) -> usize {
+        self.machines
+            .get(machine_idx)
+            .and_then(|m| m.stock.iter().position(|item| !item.featured))
+            .unwrap_or(0)
+    }
+
     /// Opens the currently aimed vending machine overlay, resetting cursor & tab to BUY.
     pub fn open_aimed(&mut self) -> Option<WorldAudioCue> {
         let idx = self.aimed?;
         self.open_index(idx)
     }
 
-    /// Opens vending machine `idx`.
+    /// Opens vending machine `idx`, highlighting the first non-featured `SHOP` shelf row when one
+    /// exists (falling back to `0`).
     pub fn open_index(&mut self, idx: usize) -> Option<WorldAudioCue> {
         if idx >= self.machines.len() {
             return None;
@@ -826,7 +846,7 @@ impl VendorsState {
         self.open_machine = Some(idx);
         self.tab = VendorTab::Buy;
         self.page = VendorPage::Buy;
-        self.selected_index = 0;
+        self.selected_index = self.default_buy_selected_index(idx);
         self.toast = None;
         Some(WorldAudioCue::VendorOpen)
     }
@@ -841,44 +861,56 @@ impl VendorsState {
         }
     }
 
-    /// Toggles between BUY and SELL tabs while the overlay is open, resetting cursor to row 0.
+    /// Toggles between BUY and SELL tabs while the overlay is open, resetting cursor to row 0 of
+    /// the active list (first non-featured `SHOP` row on `Buy`).
     ///
     /// Keeps 2-tab `Buy <-> Sell` toggling intact for existing callers/tests; use [`VendorsState::cycle_tab`] or
     /// [`VendorsState::set_page`] for full 3-tab `Buy <-> Sell <-> BuyBack` navigation.
     pub fn toggle_tab(&mut self) {
-        if !self.is_open() {
+        let Some(m_idx) = self.open_machine else {
             return;
-        }
+        };
         let next = match self.page {
             VendorPage::Buy => VendorPage::Sell,
             VendorPage::Sell | VendorPage::BuyBack => VendorPage::Buy,
         };
         self.page = next;
         self.tab = next.as_legacy_tab();
-        self.selected_index = 0;
+        self.selected_index = match next {
+            VendorPage::Buy => self.default_buy_selected_index(m_idx),
+            VendorPage::Sell | VendorPage::BuyBack => 0,
+        };
     }
 
-    /// Directly selects a legacy 2-tab [`VendorTab`] (`Buy` or `Sell`) while open, resetting cursor to row 0.
+    /// Directly selects a legacy 2-tab [`VendorTab`] (`Buy` or `Sell`) while open, resetting cursor
+    /// to row 0 of the active list (first non-featured `SHOP` row on `Buy`).
     pub fn set_tab(&mut self, tab: VendorTab) {
-        if !self.is_open() {
+        let Some(m_idx) = self.open_machine else {
             return;
-        }
+        };
         self.tab = tab;
         self.page = match tab {
             VendorTab::Buy => VendorPage::Buy,
             VendorTab::Sell => VendorPage::Sell,
         };
-        self.selected_index = 0;
+        self.selected_index = match self.page {
+            VendorPage::Buy => self.default_buy_selected_index(m_idx),
+            VendorPage::Sell | VendorPage::BuyBack => 0,
+        };
     }
 
-    /// Directly selects a 3-tab [`VendorPage`] (`Buy`, `Sell`, or `BuyBack`) while open, resetting cursor to row 0.
+    /// Directly selects a 3-tab [`VendorPage`] (`Buy`, `Sell`, or `BuyBack`) while open, resetting
+    /// cursor to row 0 of the active list (first non-featured `SHOP` row on `Buy`).
     pub fn set_page(&mut self, page: VendorPage) {
-        if !self.is_open() {
+        let Some(m_idx) = self.open_machine else {
             return;
-        }
+        };
         self.page = page;
         self.tab = page.as_legacy_tab();
-        self.selected_index = 0;
+        self.selected_index = match page {
+            VendorPage::Buy => self.default_buy_selected_index(m_idx),
+            VendorPage::Sell | VendorPage::BuyBack => 0,
+        };
     }
 
     /// Cycles across all 3 vendor tabs (`Buy -> Sell -> BuyBack -> Buy`) by `delta` while open, resetting cursor
@@ -1831,7 +1863,8 @@ fn build_vendor_machine(
 }
 
 /// Rolls authentic BL2 shelf + Item of the Day stock for one machine kind using `Markup::SANCTUARY_LIVE` and
-/// `VENDORS.md` §§2, 3, 6 formulas (**UNVERIFIED** roll order).
+/// `VENDORS.md` §§2, 3, 6 formulas (**UNVERIFIED** fallback roll order; non-featured shelf rows are sorted into
+/// authentic BL2 category order).
 pub fn roll_stock_for_kind(
     kind: ShopKind,
     item_level: i32,
@@ -1839,7 +1872,7 @@ pub fn roll_stock_for_kind(
     weapon_pool: &[LoadoutSlot],
 ) -> Vec<VendorStockItem> {
     let lvl = item_level.clamp(1, 80);
-    match kind {
+    let mut stock = match kind {
         ShopKind::Weapons => {
             let mut stock = Vec::new();
             let count = 8usize.min(weapon_pool.len());
@@ -2025,8 +2058,7 @@ pub fn roll_stock_for_kind(
                 ("Bank Vault SDU", "+2 SANCTUARY BANK SLOTS (ERIDIUM PREVIEW)", 4, false),
             ];
             sdus.into_iter()
-                .enumerate()
-                .map(|(i, (title, subtitle, eridium_cost, is_backpack))| VendorStockItem {
+                .map(|(title, subtitle, eridium_cost, is_backpack)| VendorStockItem {
                     title: title.to_string(),
                     subtitle: subtitle.to_string(),
                     rarity_name: "Eridium".to_string(),
@@ -2035,7 +2067,9 @@ pub fn roll_stock_for_kind(
                     monetary_value: eridium_cost,
                     price: eridium_cost,
                     currency: VendorCurrency::Eridium,
-                    featured: i == 0,
+                    // Black Market sells SDU upgrades without an Item of the Day so `Backpack SDU`
+                    // sits at row 0 of `SHOP` (**UNVERIFIED** host layout).
+                    featured: false,
                     infinite_stock: false,
                     sold_out: false,
                     kind: if is_backpack {
@@ -2052,7 +2086,101 @@ pub fn roll_stock_for_kind(
                 .collect()
         }
         _ => Vec::new(),
+    };
+    sort_vendor_stock(kind, &mut stock);
+    stock
+}
+
+fn infer_health_gear_slot(item: &VendorStockItem, rolled_gear: Option<&GearItem>) -> Option<GearSlotKind> {
+    if let Some(gear) = rolled_gear {
+        return Some(gear.slot);
     }
+    if let VendorItemKind::Gear { category, .. } = &item.kind
+        && let Some(slot) = GearSlotKind::from_category_hint(category)
+    {
+        return Some(slot);
+    }
+    let hay = format!(
+        "{} {}",
+        item.title.to_ascii_lowercase(),
+        item.subtitle.to_ascii_lowercase()
+    );
+    if hay.contains("class mod") {
+        Some(GearSlotKind::ClassMod)
+    } else if hay.contains("relic") || hay.contains("artifact") {
+        Some(GearSlotKind::Relic)
+    } else if hay.contains("shield") {
+        Some(GearSlotKind::Shield)
+    } else if hay.contains("grenade") {
+        Some(GearSlotKind::GrenadeMod)
+    } else {
+        None
+    }
+}
+
+/// Returns `(primary_group, secondary_rank)` for sorting vendor stock into authentic BL2 shelf order:
+/// - Featured `ITEM OF THE DAY` rows stay at index 0 (`(0, 0)`).
+/// - `ShopKind::Items` (Ammo Dump, live-confirmed `04_real_vendor_ammo_buy.png`):
+///   `AMMO` (canonical Pistol, SMG, AR, Shotgun, Sniper, Rocket) -> `GRENADES` -> `GRENADE MODS`.
+/// - `ShopKind::Health` (Dr. Zed's Meds; `RELICS` placement **UNVERIFIED**):
+///   `HEALTH` -> `SHIELDS` -> `CLASS MODS` -> `RELICS`.
+fn vendor_shelf_sort_key(
+    kind: ShopKind,
+    item: &VendorStockItem,
+    rolled_gear: Option<&GearItem>,
+) -> (u8, usize) {
+    if item.featured {
+        return (0, 0);
+    }
+    match kind {
+        ShopKind::Items => match &item.kind {
+            VendorItemKind::Ammo { family, .. } => {
+                if item.title.to_ascii_lowercase().contains("grenade") {
+                    (2, 0)
+                } else {
+                    (1, family_index(*family))
+                }
+            }
+            VendorItemKind::Gear { .. } => (3, 0),
+            _ => (4, 0),
+        },
+        ShopKind::Health => match &item.kind {
+            VendorItemKind::Health { .. } => (1, 0),
+            VendorItemKind::Gear { .. } => match infer_health_gear_slot(item, rolled_gear) {
+                Some(GearSlotKind::Shield) => (2, 0),
+                Some(GearSlotKind::ClassMod) => (3, 0),
+                Some(GearSlotKind::Relic) => (4, 0),
+                Some(GearSlotKind::GrenadeMod) | None => (5, 0),
+            },
+            _ => (5, 0),
+        },
+        _ => (1, 0),
+    }
+}
+
+/// Sorts `stock` and its parallel `rolled_gear` sidecar in strict 1:1 lockstep into authentic BL2
+/// vending machine shelf order, keeping any `featured` Item of the Day row at the front and
+/// preserving relative roll order within each category.
+pub(crate) fn sort_vendor_stock_with_gear(
+    kind: ShopKind,
+    stock: &mut Vec<VendorStockItem>,
+    sidecar: &mut Vec<Option<GearItem>>,
+) {
+    if sidecar.len() != stock.len() {
+        sidecar.resize(stock.len(), None);
+    }
+    let mut paired: Vec<(VendorStockItem, Option<GearItem>)> =
+        stock.drain(..).zip(sidecar.drain(..)).collect();
+    paired.sort_by_key(|(item, gear)| vendor_shelf_sort_key(kind, item, gear.as_ref()));
+    for (item, gear) in paired {
+        stock.push(item);
+        sidecar.push(gear);
+    }
+}
+
+/// Sorts `stock` (without a `rolled_gear` sidecar) into authentic BL2 vending machine shelf order.
+fn sort_vendor_stock(kind: ShopKind, stock: &mut [VendorStockItem]) {
+    stock.sort_by_key(|item| vendor_shelf_sort_key(kind, item, None));
 }
 
 fn hash_u32(s: &str) -> u32 {
@@ -3136,6 +3264,10 @@ fn roll_machine_stock_from_pools(
             },
         );
     }
+
+    // Sort non-featured shelf rows into authentic BL2 category order while keeping `sidecar` in
+    // strict 1:1 lockstep with `stock` and leaving any `featured` Item of the Day row at index 0.
+    sort_vendor_stock_with_gear(machine.kind, &mut stock, &mut sidecar);
 
     (stock, sidecar, summary)
 }
