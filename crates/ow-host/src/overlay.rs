@@ -3390,25 +3390,31 @@ pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Ve
     let n_w = text_width_5x7("N", n_scale);
     let n_h = 7.0 * n_scale;
     let pad_n = (2.5 * vp_scale).max(1.5);
-    let nx = (cx + north_right * compass_r).clamp(x0 + n_w * 0.5 + pad_n + 1.0, x1 - n_w * 0.5 - pad_n - 1.0);
-    let ny = (cy - north_fwd * compass_r).clamp(y0 + n_h * 0.5 + pad_n + 1.0, y1 - n_h * 0.5 - pad_n - 1.0);
-    out.push(Rect::new(
-        nx - n_w * 0.5 - pad_n,
-        ny - n_h * 0.5 - pad_n,
-        nx + n_w * 0.5 + pad_n,
-        ny + n_h * 0.5 + pad_n,
-        MINIMAP_NORTH_BG,
-    ));
-    push_frame_outline(
-        &mut out,
-        nx - n_w * 0.5 - pad_n,
-        ny - n_h * 0.5 - pad_n,
-        nx + n_w * 0.5 + pad_n,
-        ny + n_h * 0.5 + pad_n,
-        1.0,
-        MINIMAP_BORDER,
-    );
-    push_bitmap_text(&mut out, nx - n_w * 0.5, ny - n_h * 0.5, n_scale, "N", MINIMAP_NORTH_FG);
+    let n_min_x = x0 + n_w * 0.5 + pad_n + 1.0;
+    let n_max_x = x1 - n_w * 0.5 - pad_n - 1.0;
+    let n_min_y = y0 + n_h * 0.5 + pad_n + 1.0;
+    let n_max_y = y1 - n_h * 0.5 - pad_n - 1.0;
+    if n_min_x <= n_max_x && n_min_y <= n_max_y {
+        let nx = (cx + north_right * compass_r).clamp(n_min_x, n_max_x);
+        let ny = (cy - north_fwd * compass_r).clamp(n_min_y, n_max_y);
+        out.push(Rect::new(
+            nx - n_w * 0.5 - pad_n,
+            ny - n_h * 0.5 - pad_n,
+            nx + n_w * 0.5 + pad_n,
+            ny + n_h * 0.5 + pad_n,
+            MINIMAP_NORTH_BG,
+        ));
+        push_frame_outline(
+            &mut out,
+            nx - n_w * 0.5 - pad_n,
+            ny - n_h * 0.5 - pad_n,
+            nx + n_w * 0.5 + pad_n,
+            ny + n_h * 0.5 + pad_n,
+            1.0,
+            MINIMAP_BORDER,
+        );
+        push_bitmap_text(&mut out, nx - n_w * 0.5, ny - n_h * 0.5, n_scale, "N", MINIMAP_NORTH_FG);
+    }
 
     // 3. World-space-to-heading-rotated blips clamped smoothly to the circular radar rim.
     if state.radar_range_uu.is_finite() && state.radar_range_uu > 0.0 {
@@ -4835,6 +4841,13 @@ mod tests {
             let rs = rects_minimap(1280, 720, &st);
             assert_valid_overlay_bounds(&rs, 1280, 720);
             assert!(!rs.iter().any(|r| r.srgb == MINIMAP_BLIP_ENEMY));
+        }
+
+        // Tiny/narrow non-zero viewports never panic in `f32::clamp` for the `N` compass badge.
+        for (tw, th) in [(1, 1), (8, 8), (16, 1080), (1920, 12)] {
+            let st = base_state(0.4, vec![blip_at([200.0, 100.0, 0.0], MinimapBlipKind::Enemy)]);
+            let rs = rects_minimap(tw, th, &st);
+            assert_valid_overlay_bounds(&rs, tw, th);
         }
     }
 
