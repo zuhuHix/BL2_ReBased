@@ -10,7 +10,7 @@
 //! conversion). [`Overlay`] draws them in one pass over the frame (load, no depth), and [`paint`] paints the same
 //! rectangles into a screenshot's pixels, since the scene capture draws the scene only.
 
-use ow_core::num::pow_f64;
+use ow_core::num::{cos_f64, pow_f64, sin_f64, sqrt_f64};
 
 use crate::down::DownPhase;
 use crate::frame::Mat4;
@@ -142,6 +142,51 @@ const SUBTITLE_BORDER: [u8; 4] = [68, 204, 238, 220];
 const SUBTITLE_SPEAKER: [u8; 4] = [250, 204, 52, 255];
 const SUBTITLE_TEXT: [u8; 4] = [244, 246, 250, 255];
 
+// Lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS (AI-assisted (Antigravity / Gemini 4 Neon);
+// UNVERIFIED host stand-in dimensions, colors, fade curves, radar scaling, and indicator geometry).
+const MAX_MINIMAP_BLIPS: usize = 128;
+const MINIMAP_ELEVATION_THRESHOLD_UU: f32 = 180.0;
+const MINIMAP_BG: [u8; 4] = [10, 18, 28, 206];
+const MINIMAP_BORDER: [u8; 4] = [64, 206, 244, 240];
+const MINIMAP_CORNER_ACCENT: [u8; 4] = [250, 204, 52, 245];
+const MINIMAP_GRID: [u8; 4] = [56, 148, 188, 72];
+const MINIMAP_RING: [u8; 4] = [74, 178, 218, 108];
+const MINIMAP_NORTH_BG: [u8; 4] = [8, 16, 26, 232];
+const MINIMAP_NORTH_FG: [u8; 4] = [252, 214, 68, 255];
+const MINIMAP_PLAYER_CHEVRON: [u8; 4] = [244, 250, 255, 255];
+const MINIMAP_PLAYER_OUTLINE: [u8; 4] = [8, 14, 20, 230];
+const MINIMAP_BLIP_OUTLINE: [u8; 4] = [8, 12, 16, 224];
+const MINIMAP_BLIP_ENEMY: [u8; 4] = [238, 46, 46, 255];
+const MINIMAP_BLIP_ELEV_UP: [u8; 4] = [255, 208, 208, 255];
+const MINIMAP_BLIP_ELEV_DOWN: [u8; 4] = [255, 172, 172, 255];
+const MINIMAP_BLIP_FRIENDLY: [u8; 4] = [86, 224, 134, 255];
+const MINIMAP_BLIP_VENDOR: [u8; 4] = [62, 228, 96, 255];
+const MINIMAP_BLIP_FAST_TRAVEL: [u8; 4] = [56, 224, 250, 255];
+const MINIMAP_BLIP_OBJECTIVE: [u8; 4] = [255, 212, 48, 255];
+const MINIMAP_BLIP_LOOT_RARE: [u8; 4] = [184, 96, 255, 255];
+const MINIMAP_BLIP_LOOT_LEGENDARY: [u8; 4] = [255, 154, 34, 255];
+const MINIMAP_BLIP_LOOT_CORE: [u8; 4] = [255, 240, 170, 255];
+const MINIMAP_BLIP_COMPANION: [u8; 4] = [104, 194, 255, 255];
+
+const HITMARKER_NORMAL_RGB: [u8; 3] = [248, 248, 252];
+const HITMARKER_CRIT_RGB: [u8; 3] = [242, 42, 42];
+const HITMARKER_KILL_ACCENT_RGB: [u8; 3] = [255, 88, 52];
+
+const MAX_DIRECTIONAL_DAMAGE_ARCS: usize = 16;
+const DAMAGE_ARC_HEALTH_RGB: [u8; 3] = [232, 34, 38];
+const DAMAGE_ARC_HEALTH_CORE_RGB: [u8; 3] = [255, 118, 96];
+const DAMAGE_ARC_SHIELD_RGB: [u8; 3] = [52, 198, 252];
+const DAMAGE_ARC_SHIELD_CORE_RGB: [u8; 3] = [168, 236, 255];
+
+const MAX_XP_POPUPS: usize = 12;
+const XP_POPUP_BG_RGB: [u8; 3] = [10, 18, 28];
+const XP_POPUP_CYAN_RGB: [u8; 3] = [76, 218, 248];
+const XP_POPUP_GOLD_RGB: [u8; 3] = [252, 214, 68];
+const LEVEL_UP_BG_RGB: [u8; 3] = [28, 18, 6];
+const LEVEL_UP_GOLD_RGB: [u8; 3] = [255, 204, 48];
+const LEVEL_UP_ORANGE_RGB: [u8; 3] = [248, 128, 24];
+const LEVEL_UP_SKILL_CYAN_RGB: [u8; 3] = [110, 232, 255];
+
 fn linear_channel_to_srgb_u8(linear: f32) -> u8 {
     if !linear.is_finite() || linear <= 0.0 {
         return 0;
@@ -202,7 +247,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
         ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
-        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '-' | '—' | '–' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
         '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
         '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
         '\'' => [0b00100, 0b00100, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
@@ -2980,6 +3025,938 @@ impl Overlay {
     }
 }
 
+/// Blip category rendered on the top-right rotating radar minimap
+/// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in presentation).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MinimapBlipKind {
+    Enemy,
+    FriendlyNpc,
+    Vendor,
+    FastTravel,
+    MissionObjective,
+    LootRare,
+    LootLegendary,
+    TurretOrCompanion,
+}
+
+/// World-space entity blip projected onto the rotating top-right minimap
+/// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in presentation).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MinimapBlip {
+    pub world_pos: [f32; 3],
+    pub kind: MinimapBlipKind,
+    pub host_label: Option<String>,
+}
+
+/// Top-right live rotating Borderlands-style minimap state
+/// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in presentation).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MinimapOverlayState {
+    pub visible: bool,
+    pub player_pos: [f32; 3],
+    pub player_yaw_rad: f32,
+    pub radar_range_uu: f32,
+    pub area_label: String,
+    pub blips: Vec<MinimapBlip>,
+}
+
+/// Reticle hitmarker confirmation state around screen center
+/// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in presentation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HitmarkerOverlayState {
+    pub alpha: f32,
+    pub is_crit: bool,
+    pub is_kill: bool,
+    pub element_rgb: Option<[f32; 3]>,
+}
+
+/// Directional incoming-damage warning chevron placed around the screen-center reticle ring
+/// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in presentation).
+///
+/// `relative_yaw_rad` convention: `0` = ahead/top, `PI` = behind/bottom, `+PI/2` = right, `-PI/2` = left.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DirectionalDamageArc {
+    pub relative_yaw_rad: f32,
+    pub alpha: f32,
+    pub is_shield_hit: bool,
+}
+
+/// Floating `+XP` kill popup entry near the bottom-center XP bar
+/// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in presentation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct XpPopupEntry {
+    pub xp_amount: u32,
+    pub age_s: f32,
+    pub max_age_s: f32,
+}
+
+/// Celebratory golden-orange `"LEVEL UP!"` banner state across upper-center screen
+/// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in presentation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LevelUpBannerState {
+    pub new_level: u8,
+    pub alpha: f32,
+    pub skill_point_awarded: bool,
+}
+
+/// Combined XP popup list and optional level-up banner overlay state
+/// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in presentation).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct XpBannerOverlayState {
+    pub popups: Vec<XpPopupEntry>,
+    pub level_up: Option<LevelUpBannerState>,
+}
+
+/// CPU-side overlay rectangle batch builder (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS;
+/// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in presentation).
+///
+/// Collects [`Rect`] quads via `push_*` helpers so callers can feed [`Overlay::encode`] or [`paint`]
+/// without requiring a GPU device for layout or unit tests.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OverlayRenderer {
+    rects: Vec<Rect>,
+}
+
+impl OverlayRenderer {
+    pub fn new() -> Self {
+        Self { rects: Vec::new() }
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            rects: Vec::with_capacity(capacity),
+        }
+    }
+
+    pub fn from_rects(rects: Vec<Rect>) -> Self {
+        Self { rects }
+    }
+
+    pub fn rects(&self) -> &[Rect] {
+        &self.rects
+    }
+
+    pub fn into_rects(self) -> Vec<Rect> {
+        self.rects
+    }
+
+    pub fn clear(&mut self) {
+        self.rects.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.rects.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rects.is_empty()
+    }
+
+    pub fn push_rect(&mut self, rect: Rect) {
+        self.rects.push(rect);
+    }
+
+    pub fn extend(&mut self, rects: impl IntoIterator<Item = Rect>) {
+        self.rects.extend(rects);
+    }
+
+    /// Appends the top-right live rotating Borderlands-style minimap quads
+    /// (**UNVERIFIED** host stand-in presentation).
+    pub fn push_minimap(&mut self, viewport: (u32, u32), state: &MinimapOverlayState) {
+        self.rects.extend(rects_minimap(viewport.0, viewport.1, state));
+    }
+
+    /// Appends crisp diagonal reticle hitmarker quads around screen center
+    /// (**UNVERIFIED** host stand-in presentation).
+    pub fn push_hitmarker(&mut self, viewport: (u32, u32), state: &HitmarkerOverlayState) {
+        self.rects.extend(rects_hitmarker(viewport.0, viewport.1, state));
+    }
+
+    /// Appends directional incoming-damage warning chevrons around the reticle ring
+    /// (**UNVERIFIED** host stand-in presentation).
+    pub fn push_directional_damage(&mut self, viewport: (u32, u32), arcs: &[DirectionalDamageArc]) {
+        self.rects
+            .extend(rects_directional_damage(viewport.0, viewport.1, arcs));
+    }
+
+    /// Appends floating `+XP` kill popups near the bottom-center XP bar and an optional golden-orange
+    /// `"LEVEL UP!"` banner across upper-center screen (**UNVERIFIED** host stand-in presentation).
+    pub fn push_xp_and_level_up(
+        &mut self,
+        viewport: (u32, u32),
+        popups: &[XpPopupEntry],
+        level_up: Option<&LevelUpBannerState>,
+    ) {
+        self.rects
+            .extend(rects_xp_and_level_up(viewport.0, viewport.1, popups, level_up));
+    }
+}
+
+fn push_radar_circle_ring(
+    out: &mut Vec<Rect>,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    thickness: f32,
+    segments: usize,
+    color: [u8; 4],
+) {
+    if radius <= 1.0 || thickness <= 0.0 || segments == 0 {
+        return;
+    }
+    let half_t = (thickness * 0.5).max(0.5);
+    for i in 0..segments {
+        let ang = (i as f64 / segments as f64) * std::f64::consts::TAU;
+        let px = cx + (cos_f64(ang) as f32) * radius;
+        let py = cy + (sin_f64(ang) as f32) * radius;
+        out.push(Rect::new(px - half_t, py - half_t, px + half_t, py + half_t, color));
+    }
+}
+
+fn push_radar_dot(out: &mut Vec<Rect>, cx: f32, cy: f32, r: f32, fill: [u8; 4], outline: [u8; 4]) {
+    let o = r + 1.0;
+    let inner = (r * 0.65).max(1.0);
+    // Dark rounded-dot backing.
+    out.push(Rect::new(cx - o, cy - inner, cx + o, cy + inner, outline));
+    out.push(Rect::new(cx - inner, cy - o, cx + inner, cy + o, outline));
+    // Vivid foreground dot.
+    out.push(Rect::new(cx - r, cy - inner, cx + r, cy + inner, fill));
+    out.push(Rect::new(cx - inner, cy - r, cx + inner, cy + r, fill));
+}
+
+fn push_radar_square(out: &mut Vec<Rect>, cx: f32, cy: f32, half: f32, fill: [u8; 4], outline: [u8; 4]) {
+    let o = half + 1.0;
+    out.push(Rect::new(cx - o, cy - o, cx + o, cy + o, outline));
+    out.push(Rect::new(cx - half, cy - half, cx + half, cy + half, fill));
+    let pip = (half * 0.35).max(0.8);
+    out.push(Rect::new(cx - pip, cy - pip, cx + pip, cy + pip, HUD_TEXT_MAIN));
+}
+
+fn push_radar_diamond(out: &mut Vec<Rect>, cx: f32, cy: f32, half: f32, fill: [u8; 4], outline: [u8; 4]) {
+    let steps = 5usize;
+    let row_h = (half * 2.0) / (steps as f32);
+    let mid = (steps / 2) as f32;
+    for i in 0..steps {
+        let dist = ((i as f32) - mid).abs() / (mid + 0.5);
+        let hw = (half * (1.0 - dist)).max(1.0);
+        let ry0 = cy - half + (i as f32) * row_h;
+        let ry1 = ry0 + row_h + 0.25;
+        out.push(Rect::new(cx - hw - 1.0, ry0 - 0.5, cx + hw + 1.0, ry1 + 0.5, outline));
+        out.push(Rect::new(cx - hw, ry0, cx + hw, ry1, fill));
+    }
+}
+
+fn push_radar_star(
+    out: &mut Vec<Rect>,
+    cx: f32,
+    cy: f32,
+    half: f32,
+    fill: [u8; 4],
+    core: [u8; 4],
+    outline: [u8; 4],
+) {
+    let arm = (half * 0.36).max(1.0);
+    let diag = (half * 0.62).max(1.4);
+    out.push(Rect::new(cx - half - 1.0, cy - arm - 1.0, cx + half + 1.0, cy + arm + 1.0, outline));
+    out.push(Rect::new(cx - arm - 1.0, cy - half - 1.0, cx + arm + 1.0, cy + half + 1.0, outline));
+    out.push(Rect::new(cx - diag, cy - diag, cx + diag, cy + diag, fill));
+    out.push(Rect::new(cx - half, cy - arm, cx + half, cy + arm, fill));
+    out.push(Rect::new(cx - arm, cy - half, cx + arm, cy + half, fill));
+    let pip = (arm * 0.85).max(0.9);
+    out.push(Rect::new(cx - pip, cy - pip, cx + pip, cy + pip, core));
+}
+
+fn push_radar_chevron_up(out: &mut Vec<Rect>, cx: f32, cy: f32, half: f32, fill: [u8; 4], outline: [u8; 4]) {
+    let steps = 5usize;
+    let total_h = half * 2.0;
+    let row_h = total_h / (steps as f32);
+    for i in 0..steps {
+        let frac = (i as f32 + 0.8) / (steps as f32);
+        let hw = (half * frac).max(1.0);
+        let ry0 = cy - half + (i as f32) * row_h;
+        let ry1 = ry0 + row_h + 0.25;
+        // Notched base on the bottom rows gives an iconic directional arrowhead chevron.
+        if i + 1 == steps && hw > 2.2 {
+            let notch = hw * 0.42;
+            out.push(Rect::new(cx - hw - 1.0, ry0 - 0.5, cx - notch + 0.5, ry1 + 0.5, outline));
+            out.push(Rect::new(cx + notch - 0.5, ry0 - 0.5, cx + hw + 1.0, ry1 + 0.5, outline));
+            out.push(Rect::new(cx - hw, ry0, cx - notch, ry1, fill));
+            out.push(Rect::new(cx + notch, ry0, cx + hw, ry1, fill));
+        } else {
+            out.push(Rect::new(cx - hw - 1.0, ry0 - 0.5, cx + hw + 1.0, ry1 + 0.5, outline));
+            out.push(Rect::new(cx - hw, ry0, cx + hw, ry1, fill));
+        }
+    }
+}
+
+fn push_radar_elevation_caret(out: &mut Vec<Rect>, cx: f32, cy: f32, up: bool, scale: f32) {
+    let col = if up { MINIMAP_BLIP_ELEV_UP } else { MINIMAP_BLIP_ELEV_DOWN };
+    let px = (1.3 * scale).max(1.0);
+    if up {
+        // Crisp 3-pixel-wide upward `^` caret.
+        out.push(Rect::new(cx - px * 0.5, cy - px, cx + px * 0.5, cy, col));
+        out.push(Rect::new(cx - px * 1.5, cy, cx - px * 0.5, cy + px, col));
+        out.push(Rect::new(cx + px * 0.5, cy, cx + px * 1.5, cy + px, col));
+    } else {
+        // Crisp 3-pixel-wide downward `v` caret.
+        out.push(Rect::new(cx - px * 1.5, cy - px, cx - px * 0.5, cy, col));
+        out.push(Rect::new(cx + px * 0.5, cy - px, cx + px * 1.5, cy, col));
+        out.push(Rect::new(cx - px * 0.5, cy, cx + px * 0.5, cy + px, col));
+    }
+}
+
+/// Builds the top-right live rotating Borderlands-style minimap rectangles
+/// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in layout, dimensions, radar scaling, and blip styling).
+///
+/// World-space convention matches `crate::frame` (UE3 left-handed: `+X` forward/North, `+Y` right, `+Z` up):
+/// a blip straight ahead along `player_yaw_rad` maps to the top of the radar, to the player's right maps right,
+/// and behind maps to the bottom. Non-finite blips are skipped, non-finite player state returns empty, and
+/// `radar_range_uu <= 0` safely omits blip projection without dividing by zero.
+pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Vec<Rect> {
+    if !state.visible
+        || width == 0
+        || height == 0
+        || !state.player_pos.iter().all(|v| v.is_finite())
+        || !state.player_yaw_rad.is_finite()
+    {
+        return Vec::new();
+    }
+
+    let (w, h) = (width as f32, height as f32);
+    let vp_scale = (h / 720.0).clamp(0.55, 1.5);
+    let map_size = (168.0 * vp_scale).round().min(w * 0.42).min(h * 0.42).max(40.0);
+    let margin_right = (18.0 * vp_scale).round().min(w * 0.08);
+    let margin_top = (18.0 * vp_scale).round().min(h * 0.08);
+
+    let x1 = (w - margin_right).clamp(map_size.min(w), w);
+    let x0 = (x1 - map_size).max(0.0);
+    let y0 = margin_top.min((h - map_size).max(0.0));
+    let y1 = (y0 + map_size).min(h);
+    let actual_w = (x1 - x0).max(1.0);
+    let actual_h = (y1 - y0).max(1.0);
+    let cx = x0 + actual_w * 0.5;
+    let cy = y0 + actual_h * 0.5;
+    let half_map = actual_w.min(actual_h) * 0.5;
+
+    let mut out = Vec::with_capacity(256 + state.blips.len().min(MAX_MINIMAP_BLIPS) * 12);
+
+    // 1. Translucent dark slate interior + subtle angled BL2 bevel frame & corner accents.
+    out.push(Rect::new(x0, y0, x1, y1, MINIMAP_BG));
+    // Subtle inner tactical crosshairs.
+    out.push(Rect::new(x0 + 4.0, cy - 0.5, x1 - 4.0, cy + 0.5, MINIMAP_GRID));
+    out.push(Rect::new(cx - 0.5, y0 + 4.0, cx + 0.5, y1 - 4.0, MINIMAP_GRID));
+
+    // Subtle range rings (inner 50% ring + outer radar rim ring).
+    let outer_ring_r = (half_map - 12.0 * vp_scale).max(6.0);
+    let inner_ring_r = outer_ring_r * 0.52;
+    push_radar_circle_ring(&mut out, cx, cy, inner_ring_r, 1.25 * vp_scale, 36, MINIMAP_GRID);
+    push_radar_circle_ring(&mut out, cx, cy, outer_ring_r, 1.4 * vp_scale, 48, MINIMAP_RING);
+
+    // Crisp cyan-blue BL2 outer border + iconic corner brackets & top-left angled tab accent.
+    let border_t = (2.0 * vp_scale).clamp(1.0, 3.0);
+    push_frame_outline(&mut out, x0, y0, x1, y1, border_t, MINIMAP_BORDER);
+    let bracket_len = (14.0 * vp_scale).min(actual_w * 0.22);
+    let bracket_t = (3.0 * vp_scale).clamp(1.5, 4.0);
+    // Top-left & bottom-right amber/gold BL2 corner accents.
+    out.push(Rect::new(x0, y0, x0 + bracket_len, y0 + bracket_t, MINIMAP_CORNER_ACCENT));
+    out.push(Rect::new(x0, y0, x0 + bracket_t, y0 + bracket_len, MINIMAP_CORNER_ACCENT));
+    out.push(Rect::new(x1 - bracket_len, y1 - bracket_t, x1, y1, MINIMAP_CORNER_ACCENT));
+    out.push(Rect::new(x1 - bracket_t, y1 - bracket_len, x1, y1, MINIMAP_CORNER_ACCENT));
+    // Top-right & bottom-left bright cyan corner notches.
+    out.push(Rect::new(x1 - bracket_len, y0, x1, y0 + bracket_t, MINIMAP_BORDER));
+    out.push(Rect::new(x1 - bracket_t, y0, x1, y0 + bracket_len, MINIMAP_BORDER));
+    out.push(Rect::new(x0, y1 - bracket_t, x0 + bracket_len, y1, MINIMAP_BORDER));
+    out.push(Rect::new(x0, y1 - bracket_len, x0 + bracket_t, y1, MINIMAP_BORDER));
+
+    let cos_y = cos_f64(f64::from(state.player_yaw_rad));
+    let sin_y = sin_f64(f64::from(state.player_yaw_rad));
+
+    // 2. Rotated `N` north compass indicator (world +X = North).
+    // When yaw = 0 (facing +X), north_fwd = 1, north_right = 0 -> top of minimap.
+    let compass_r = (half_map - 9.0 * vp_scale).max(6.0);
+    let north_fwd = cos_y as f32;
+    let north_right = (-sin_y) as f32;
+    let n_scale = (1.15 * vp_scale).clamp(0.85, 1.6);
+    let n_w = text_width_5x7("N", n_scale);
+    let n_h = 7.0 * n_scale;
+    let pad_n = (2.5 * vp_scale).max(1.5);
+    let nx = (cx + north_right * compass_r).clamp(x0 + n_w * 0.5 + pad_n + 1.0, x1 - n_w * 0.5 - pad_n - 1.0);
+    let ny = (cy - north_fwd * compass_r).clamp(y0 + n_h * 0.5 + pad_n + 1.0, y1 - n_h * 0.5 - pad_n - 1.0);
+    out.push(Rect::new(
+        nx - n_w * 0.5 - pad_n,
+        ny - n_h * 0.5 - pad_n,
+        nx + n_w * 0.5 + pad_n,
+        ny + n_h * 0.5 + pad_n,
+        MINIMAP_NORTH_BG,
+    ));
+    push_frame_outline(
+        &mut out,
+        nx - n_w * 0.5 - pad_n,
+        ny - n_h * 0.5 - pad_n,
+        nx + n_w * 0.5 + pad_n,
+        ny + n_h * 0.5 + pad_n,
+        1.0,
+        MINIMAP_BORDER,
+    );
+    push_bitmap_text(&mut out, nx - n_w * 0.5, ny - n_h * 0.5, n_scale, "N", MINIMAP_NORTH_FG);
+
+    // 3. World-space-to-heading-rotated blips clamped smoothly to the circular radar rim.
+    if state.radar_range_uu.is_finite() && state.radar_range_uu > 0.0 {
+        let inv_range = 1.0 / f64::from(state.radar_range_uu);
+        let blip_radius = (half_map - 14.0 * vp_scale).max(4.0);
+        let mut rendered = 0usize;
+
+        for blip in &state.blips {
+            if rendered >= MAX_MINIMAP_BLIPS {
+                break;
+            }
+            if !blip.world_pos.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let dx = f64::from(blip.world_pos[0]) - f64::from(state.player_pos[0]);
+            let dy = f64::from(blip.world_pos[1]) - f64::from(state.player_pos[1]);
+            let dz = blip.world_pos[2] - state.player_pos[2];
+
+            // Rotate into player's heading frame: forward = up (-screen_y), right = right (+screen_x).
+            let local_fwd = dx * cos_y + dy * sin_y;
+            let local_right = -dx * sin_y + dy * cos_y;
+            let mut u = local_right * inv_range;
+            let mut v = local_fwd * inv_range;
+            if !u.is_finite() || !v.is_finite() {
+                continue;
+            }
+            let dist = sqrt_f64(u * u + v * v);
+            if !dist.is_finite() {
+                continue;
+            }
+            if dist > 1.0 {
+                u /= dist;
+                v /= dist;
+            }
+
+            let bx = cx + (u as f32) * blip_radius;
+            let by = cy - (v as f32) * blip_radius;
+
+            match blip.kind {
+                MinimapBlipKind::Enemy => {
+                    let r = (3.4 * vp_scale).clamp(2.2, 5.5);
+                    push_radar_dot(&mut out, bx, by, r, MINIMAP_BLIP_ENEMY, MINIMAP_BLIP_OUTLINE);
+                    if dz.is_finite() && dz.abs() > MINIMAP_ELEVATION_THRESHOLD_UU {
+                        let up = dz > 0.0;
+                        let elev_y = if up {
+                            by - r - 2.6 * vp_scale
+                        } else {
+                            by + r + 2.6 * vp_scale
+                        };
+                        push_radar_elevation_caret(&mut out, bx, elev_y, up, vp_scale);
+                    }
+                }
+                MinimapBlipKind::FriendlyNpc => {
+                    let r = (3.2 * vp_scale).clamp(2.0, 5.0);
+                    push_radar_dot(&mut out, bx, by, r, MINIMAP_BLIP_FRIENDLY, MINIMAP_BLIP_OUTLINE);
+                }
+                MinimapBlipKind::Vendor => {
+                    let half = (3.6 * vp_scale).clamp(2.4, 5.5);
+                    push_radar_square(&mut out, bx, by, half, MINIMAP_BLIP_VENDOR, MINIMAP_BLIP_OUTLINE);
+                }
+                MinimapBlipKind::FastTravel => {
+                    let half = (4.4 * vp_scale).clamp(2.8, 6.5);
+                    push_radar_diamond(&mut out, bx, by, half, MINIMAP_BLIP_FAST_TRAVEL, MINIMAP_BLIP_OUTLINE);
+                }
+                MinimapBlipKind::MissionObjective => {
+                    let half = (5.0 * vp_scale).clamp(3.2, 7.5);
+                    push_radar_diamond(&mut out, bx, by, half, MINIMAP_BLIP_OBJECTIVE, MINIMAP_BLIP_OUTLINE);
+                }
+                MinimapBlipKind::LootRare => {
+                    let half = (4.2 * vp_scale).clamp(2.6, 6.5);
+                    push_radar_star(
+                        &mut out,
+                        bx,
+                        by,
+                        half,
+                        MINIMAP_BLIP_LOOT_RARE,
+                        HUD_TEXT_MAIN,
+                        MINIMAP_BLIP_OUTLINE,
+                    );
+                }
+                MinimapBlipKind::LootLegendary => {
+                    let half = (4.8 * vp_scale).clamp(3.0, 7.2);
+                    push_radar_star(
+                        &mut out,
+                        bx,
+                        by,
+                        half,
+                        MINIMAP_BLIP_LOOT_LEGENDARY,
+                        MINIMAP_BLIP_LOOT_CORE,
+                        MINIMAP_BLIP_OUTLINE,
+                    );
+                }
+                MinimapBlipKind::TurretOrCompanion => {
+                    let half = (3.8 * vp_scale).clamp(2.4, 6.0);
+                    push_radar_chevron_up(&mut out, bx, by, half, MINIMAP_BLIP_COMPANION, MINIMAP_BLIP_OUTLINE);
+                }
+            }
+            rendered += 1;
+        }
+    }
+
+    // 4. Centered player directional chevron pointing up (drawn last so it stays readable over nearby blips).
+    let player_half = (5.6 * vp_scale).clamp(3.5, 8.5);
+    push_radar_chevron_up(
+        &mut out,
+        cx,
+        cy,
+        player_half,
+        MINIMAP_PLAYER_CHEVRON,
+        MINIMAP_PLAYER_OUTLINE,
+    );
+
+    // 5. Optional sleek area label strip directly beneath the minimap frame.
+    let clean_area = state.area_label.trim();
+    if !clean_area.is_empty() {
+        let lbl_scale = (1.1 * vp_scale).clamp(0.85, 1.5);
+        let lbl_h = 7.0 * lbl_scale;
+        let lbl_char_w = 6.0 * lbl_scale;
+        let strip_h = lbl_h + (7.0 * vp_scale).max(4.0);
+        let sy0 = y1 + (2.0 * vp_scale).max(1.0);
+        let sy1 = sy0 + strip_h;
+        if sy1 <= h {
+            out.push(Rect::new(x0, sy0, x1, sy1, MINIMAP_BG));
+            out.push(Rect::new(x0, sy0, x1, sy0 + 1.0, MINIMAP_BORDER));
+            out.push(Rect::new(x0, sy0, x0 + 3.0, sy1, MINIMAP_CORNER_ACCENT));
+            let max_chars = (((actual_w - 12.0).max(lbl_char_w) + lbl_scale) / lbl_char_w)
+                .floor()
+                .max(1.0) as usize;
+            let fitted = fit_text(clean_area, max_chars);
+            let tw = text_width_5x7(&fitted, lbl_scale);
+            let tx = x0 + (actual_w - tw) * 0.5;
+            let ty = sy0 + (strip_h - lbl_h) * 0.5;
+            push_bitmap_text(&mut out, tx, ty, lbl_scale, &fitted, HUD_TEXT_MAIN);
+        }
+    }
+
+    clamp_rects_to_viewport(&mut out, width, height);
+    out
+}
+
+fn push_diagonal_tick(
+    out: &mut Vec<Rect>,
+    cx: f32,
+    cy: f32,
+    dir_x: f32,
+    dir_y: f32,
+    inner_r: f32,
+    outer_r: f32,
+    half_thick: f32,
+    color: [u8; 4],
+    shadow_alpha: u8,
+) {
+    let span = (outer_r - inner_r).max(0.0);
+    if span <= 0.0 || color[3] == 0 {
+        return;
+    }
+    let step_px = (half_thick * 0.85).clamp(0.8, 2.0);
+    let steps = ((span / step_px).ceil() as usize).clamp(3, 24);
+    let inv_diag = std::f32::consts::FRAC_1_SQRT_2;
+    let ux = dir_x * inv_diag;
+    let uy = dir_y * inv_diag;
+
+    // Emit dark contrast shadow first, then crisp tick cells.
+    if shadow_alpha > 0 {
+        let shadow_col = [DAMAGE_SHADOW_RGB[0], DAMAGE_SHADOW_RGB[1], DAMAGE_SHADOW_RGB[2], shadow_alpha];
+        let sh_half = half_thick + 0.85;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let r = inner_r + span * t;
+            let px = cx + ux * r;
+            let py = cy + uy * r;
+            out.push(Rect::new(px - sh_half, py - sh_half, px + sh_half, py + sh_half, shadow_col));
+        }
+    }
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let r = inner_r + span * t;
+        let px = cx + ux * r;
+        let py = cy + uy * r;
+        out.push(Rect::new(
+            px - half_thick,
+            py - half_thick,
+            px + half_thick,
+            py + half_thick,
+            color,
+        ));
+    }
+}
+
+/// Builds crisp diagonal reticle hitmarker rectangles around screen center
+/// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in presentation).
+///
+/// Draws 4 diagonal ticks (white on normal hit, vivid red + wider flare on `is_crit`, double-tick outer
+/// accent on `is_kill`, optional elemental tint), fading smoothly by `state.alpha.clamp(0.0, 1.0)`.
+pub fn rects_hitmarker(width: u32, height: u32, state: &HitmarkerOverlayState) -> Vec<Rect> {
+    if width == 0 || height == 0 || !state.alpha.is_finite() || state.alpha <= 0.0 {
+        return Vec::new();
+    }
+    let alpha_f = state.alpha.clamp(0.0, 1.0);
+    let alpha_u8 = scale_alpha(255, alpha_f);
+    if alpha_u8 == 0 {
+        return Vec::new();
+    }
+
+    let (w, h) = (width as f32, height as f32);
+    let (cx, cy) = (w * 0.5, h * 0.5);
+    let scale = (h / 720.0).clamp(0.6, 1.6);
+
+    let elem_rgb = state.element_rgb.and_then(|rgb| {
+        if rgb.iter().all(|c| c.is_finite()) {
+            Some([
+                linear_channel_to_srgb_u8(rgb[0]),
+                linear_channel_to_srgb_u8(rgb[1]),
+                linear_channel_to_srgb_u8(rgb[2]),
+            ])
+        } else {
+            None
+        }
+    });
+
+    let primary_rgb = if state.is_crit {
+        HITMARKER_CRIT_RGB
+    } else if let Some(elem) = elem_rgb {
+        elem
+    } else {
+        HITMARKER_NORMAL_RGB
+    };
+    let primary_col = [primary_rgb[0], primary_rgb[1], primary_rgb[2], alpha_u8];
+    let shadow_alpha = scale_alpha(180, alpha_f);
+
+    let (inner_r, outer_r, half_thick) = if state.is_crit {
+        (8.5 * scale, 21.5 * scale, 1.5 * scale)
+    } else {
+        (6.5 * scale, 14.5 * scale, 1.05 * scale)
+    };
+
+    let mut out = Vec::with_capacity(if state.is_kill { 160 } else { 96 });
+    let dirs = [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
+
+    for (dx, dy) in dirs {
+        push_diagonal_tick(
+            &mut out,
+            cx,
+            cy,
+            dx,
+            dy,
+            inner_r,
+            outer_r,
+            half_thick,
+            primary_col,
+            shadow_alpha,
+        );
+        // On elemental critical hits, keep primary ticks vivid red and accent the inner tip with the element tint.
+        if state.is_crit
+            && let Some(elem) = elem_rgb
+        {
+            let tip_col = [elem[0], elem[1], elem[2], alpha_u8];
+            push_diagonal_tick(
+                &mut out,
+                cx,
+                cy,
+                dx,
+                dy,
+                inner_r,
+                inner_r + 3.5 * scale,
+                (half_thick * 0.85).max(0.8),
+                tip_col,
+                0,
+            );
+        }
+        // Kill confirmation double-tick outer accent.
+        if state.is_kill {
+            let kill_rgb = if state.is_crit {
+                HITMARKER_CRIT_RGB
+            } else {
+                HITMARKER_KILL_ACCENT_RGB
+            };
+            let kill_col = [kill_rgb[0], kill_rgb[1], kill_rgb[2], alpha_u8];
+            let k_inner = outer_r + 3.5 * scale;
+            let k_outer = outer_r + 9.5 * scale;
+            push_diagonal_tick(
+                &mut out,
+                cx,
+                cy,
+                dx,
+                dy,
+                k_inner,
+                k_outer,
+                (half_thick * 0.95).max(0.9),
+                kill_col,
+                shadow_alpha,
+            );
+        }
+    }
+
+    clamp_rects_to_viewport(&mut out, width, height);
+    out
+}
+
+/// Builds curved/segmented directional damage indicator chevrons around the screen-center reticle ring
+/// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in radius, taper, and tinting).
+///
+/// `relative_yaw_rad`: `0` = ahead/top, `PI` = behind/bottom, `+PI/2` = right, `-PI/2` = left.
+/// Shield hits tint blue-cyan; health hits tint vivid crimson red.
+pub fn rects_directional_damage(width: u32, height: u32, arcs: &[DirectionalDamageArc]) -> Vec<Rect> {
+    if width == 0 || height == 0 || arcs.is_empty() {
+        return Vec::new();
+    }
+    let (w, h) = (width as f32, height as f32);
+    let (cx, cy) = (w * 0.5, h * 0.5);
+    let scale = (h / 720.0).clamp(0.55, 1.5);
+    let ring_radius = (110.0 * scale).min(w * 0.42).min(h * 0.42).max(20.0);
+    let half_span_rad = 0.40_f64;
+
+    let mut out = Vec::with_capacity(arcs.len().min(MAX_DIRECTIONAL_DAMAGE_ARCS) * 28);
+    let mut rendered = 0usize;
+
+    for arc in arcs {
+        if rendered >= MAX_DIRECTIONAL_DAMAGE_ARCS {
+            break;
+        }
+        if !arc.relative_yaw_rad.is_finite() || !arc.alpha.is_finite() || arc.alpha <= 0.0 {
+            continue;
+        }
+        let alpha_f = arc.alpha.clamp(0.0, 1.0);
+        let (base_rgb, core_rgb) = if arc.is_shield_hit {
+            (DAMAGE_ARC_SHIELD_RGB, DAMAGE_ARC_SHIELD_CORE_RGB)
+        } else {
+            (DAMAGE_ARC_HEALTH_RGB, DAMAGE_ARC_HEALTH_CORE_RGB)
+        };
+
+        // 11 tapered segments sweeping the curved chevron around `ring_radius`, peaking outward at center.
+        for k in -5_i32..=5_i32 {
+            let t = (k as f32) / 5.0;
+            let theta = f64::from(arc.relative_yaw_rad) + f64::from(t) * half_span_rad;
+            let dir_x = sin_f64(theta) as f32;
+            let dir_y = (-cos_f64(theta)) as f32;
+            let taper = (1.0 - t.abs() * 0.68).clamp(0.28, 1.0);
+            let chevron_push = (1.0 - t.abs()) * 9.0 * scale;
+            let seg_r = ring_radius + chevron_push;
+            let px = cx + dir_x * seg_r;
+            let py = cy + dir_y * seg_r;
+
+            let outer_half = (3.4 + 3.2 * taper) * scale;
+            let outer_a = scale_alpha(220, alpha_f * taper);
+            if outer_a > 0 {
+                out.push(Rect::new(
+                    px - outer_half,
+                    py - outer_half,
+                    px + outer_half,
+                    py + outer_half,
+                    [base_rgb[0], base_rgb[1], base_rgb[2], outer_a],
+                ));
+            }
+            let inner_half = (outer_half * 0.48).max(1.0);
+            let inner_a = scale_alpha(248, alpha_f * taper);
+            if inner_a > 0 {
+                out.push(Rect::new(
+                    px - inner_half,
+                    py - inner_half,
+                    px + inner_half,
+                    py + inner_half,
+                    [core_rgb[0], core_rgb[1], core_rgb[2], inner_a],
+                ));
+            }
+        }
+        rendered += 1;
+    }
+
+    clamp_rects_to_viewport(&mut out, width, height);
+    out
+}
+
+/// Builds floating `+XP` kill popups near the bottom-center XP bar and an optional celebratory
+/// golden-orange `"LEVEL UP! — LEVEL {N}"` banner across upper-center screen
+/// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in layout, rise curve, and colors).
+pub fn rects_xp_and_level_up(
+    width: u32,
+    height: u32,
+    popups: &[XpPopupEntry],
+    level_up: Option<&LevelUpBannerState>,
+) -> Vec<Rect> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let (w, h) = (width as f32, height as f32);
+    let vp_scale = (h / 720.0).clamp(0.6, 1.5);
+    let mut out = Vec::with_capacity(popups.len().min(MAX_XP_POPUPS) * 40 + if level_up.is_some() { 160 } else { 0 });
+
+    // 1. Floating `+XP` popups rising gently near bottom-center XP bar.
+    let xp_scale = (1.75 * vp_scale).clamp(1.0, 2.6);
+    let xp_glyph_h = 7.0 * xp_scale;
+    let xp_pad_x = 10.0 * vp_scale;
+    let xp_pad_y = 4.0 * vp_scale;
+    let xp_pill_h = xp_glyph_h + xp_pad_y * 2.0;
+    let xp_rise_max = 38.0 * vp_scale;
+    let xp_base_y = (h * 0.875).min(h - xp_pill_h - 6.0).max(0.0);
+
+    let mut rendered = 0usize;
+    for popup in popups {
+        if rendered >= MAX_XP_POPUPS {
+            break;
+        }
+        if popup.xp_amount == 0
+            || !popup.age_s.is_finite()
+            || !popup.max_age_s.is_finite()
+            || popup.max_age_s <= 0.0
+            || popup.age_s < 0.0
+            || popup.age_s > popup.max_age_s
+        {
+            continue;
+        }
+        let t = (popup.age_s / popup.max_age_s).clamp(0.0, 1.0);
+        let fade = if t <= 0.65 {
+            1.0
+        } else {
+            ((1.0 - t) / 0.35).clamp(0.0, 1.0)
+        };
+        let text_a = scale_alpha(255, fade);
+        if text_a == 0 {
+            continue;
+        }
+        let rise = xp_rise_max * (t * (2.0 - t));
+        let stack_off = (rendered as f32) * (xp_pill_h + 4.0 * vp_scale);
+
+        let num_part = format!("+{}", popup.xp_amount);
+        let suffix_part = " XP";
+        let full_text = format!("{num_part}{suffix_part}");
+        let total_w = text_width_5x7(&full_text, xp_scale);
+        let pill_w = (total_w + xp_pad_x * 2.0).min(w * 0.72);
+
+        let px0 = ((w - pill_w) * 0.5).max(4.0);
+        let px1 = (px0 + pill_w).min(w - 4.0);
+        let py0 = (xp_base_y - rise - stack_off).max(4.0);
+        let py1 = (py0 + xp_pill_h).min(h - 2.0);
+
+        let bg_col = [XP_POPUP_BG_RGB[0], XP_POPUP_BG_RGB[1], XP_POPUP_BG_RGB[2], scale_alpha(196, fade)];
+        let cyan_col = [XP_POPUP_CYAN_RGB[0], XP_POPUP_CYAN_RGB[1], XP_POPUP_CYAN_RGB[2], text_a];
+        let gold_col = [XP_POPUP_GOLD_RGB[0], XP_POPUP_GOLD_RGB[1], XP_POPUP_GOLD_RGB[2], text_a];
+
+        out.push(Rect::new(px0, py0, px1, py1, bg_col));
+        out.push(Rect::new(px0, py0, px0 + 3.0 * vp_scale, py1, cyan_col));
+        out.push(Rect::new(px0, py0, px1, py0 + 1.0, cyan_col));
+
+        let tx = px0 + ((px1 - px0) - total_w) * 0.5;
+        let ty = py0 + ((py1 - py0) - xp_glyph_h) * 0.5;
+        push_shadowed_bitmap_text(&mut out, tx, ty, xp_scale, &num_part, gold_col);
+        let suffix_x = tx + (num_part.chars().count() as f32) * 6.0 * xp_scale;
+        push_shadowed_bitmap_text(&mut out, suffix_x, ty, xp_scale, suffix_part, cyan_col);
+
+        rendered += 1;
+    }
+
+    // 2. Celebratory golden-orange "LEVEL UP! — LEVEL {N}" banner across upper-center screen.
+    if let Some(lu) = level_up
+        && lu.alpha.is_finite()
+        && lu.alpha > 0.0
+    {
+        let alpha_f = lu.alpha.clamp(0.0, 1.0);
+        let title_a = scale_alpha(255, alpha_f);
+        if title_a > 0 {
+            let title_scale = (2.4 * vp_scale).clamp(1.2, 3.4);
+            let sub_scale = (1.5 * vp_scale).clamp(1.0, 2.2);
+            let title_h = 7.0 * title_scale;
+            let sub_h = 7.0 * sub_scale;
+            let pad_x = (24.0 * vp_scale).max(10.0);
+            let pad_y = (12.0 * vp_scale).max(6.0);
+            let sub_gap = (8.0 * vp_scale).max(4.0);
+
+            let title_raw = format!("LEVEL UP! — LEVEL {}", lu.new_level);
+            let sub_raw = "+1 SKILL POINT";
+            let max_banner_w = (w * 0.80).max(48.0);
+            let title_char_w = 6.0 * title_scale;
+            let max_title_chars = (((max_banner_w - pad_x * 2.0).max(title_char_w) + title_scale) / title_char_w)
+                .floor()
+                .max(4.0) as usize;
+            let title_fit = fit_text(&title_raw, max_title_chars);
+            let title_w = text_width_5x7(&title_fit, title_scale);
+
+            let sub_w = if lu.skill_point_awarded {
+                text_width_5x7(sub_raw, sub_scale)
+            } else {
+                0.0
+            };
+            let content_w = title_w.max(sub_w);
+            let banner_w = (content_w + pad_x * 2.0).clamp(120.0_f32.min(max_banner_w), max_banner_w);
+            let banner_h = (pad_y * 2.0
+                + title_h
+                + if lu.skill_point_awarded { sub_gap + sub_h } else { 0.0 })
+            .min(h * 0.35);
+
+            let bx0 = ((w - banner_w) * 0.5).max(4.0);
+            let bx1 = (bx0 + banner_w).min(w - 4.0);
+            let by0 = (h * 0.13).clamp(10.0, 110.0).min((h - banner_h).max(0.0));
+            let by1 = (by0 + banner_h).min(h);
+
+            let bg_col = [LEVEL_UP_BG_RGB[0], LEVEL_UP_BG_RGB[1], LEVEL_UP_BG_RGB[2], scale_alpha(228, alpha_f)];
+            let gold_col = [LEVEL_UP_GOLD_RGB[0], LEVEL_UP_GOLD_RGB[1], LEVEL_UP_GOLD_RGB[2], title_a];
+            let orange_col = [
+                LEVEL_UP_ORANGE_RGB[0],
+                LEVEL_UP_ORANGE_RGB[1],
+                LEVEL_UP_ORANGE_RGB[2],
+                scale_alpha(245, alpha_f),
+            ];
+            let skill_col = [
+                LEVEL_UP_SKILL_CYAN_RGB[0],
+                LEVEL_UP_SKILL_CYAN_RGB[1],
+                LEVEL_UP_SKILL_CYAN_RGB[2],
+                title_a,
+            ];
+
+            // Warm dark amber backdrop + iconic golden-orange double rails & decorative side wings.
+            out.push(Rect::new(bx0, by0, bx1, by1, bg_col));
+            out.push(Rect::new(bx0, by0, bx1, by0 + 3.0 * vp_scale, gold_col));
+            out.push(Rect::new(bx0, by0 + 3.0 * vp_scale, bx1, by0 + 5.0 * vp_scale, orange_col));
+            out.push(Rect::new(bx0, by1 - 3.0 * vp_scale, bx1, by1, gold_col));
+            out.push(Rect::new(bx0, by1 - 5.0 * vp_scale, bx1, by1 - 3.0 * vp_scale, orange_col));
+            out.push(Rect::new(bx0, by0, bx0 + 5.0 * vp_scale, by1, orange_col));
+            out.push(Rect::new(bx1 - 5.0 * vp_scale, by0, bx1, by1, orange_col));
+
+            // Stepped golden side wings flanking the banner.
+            let wing_w = (26.0 * vp_scale).min((bx0 - 6.0).max(0.0)).min((w - bx1 - 6.0).max(0.0));
+            if wing_w > 4.0 {
+                let mid_y = (by0 + by1) * 0.5;
+                let wh = (3.0 * vp_scale).max(1.5);
+                out.push(Rect::new(bx0 - wing_w, mid_y - wh, bx0 - 3.0, mid_y + wh, gold_col));
+                out.push(Rect::new(bx1 + 3.0, mid_y - wh, bx1 + wing_w, mid_y + wh, gold_col));
+            }
+
+            let tx = bx0 + ((bx1 - bx0) - title_w) * 0.5;
+            let ty = by0 + pad_y;
+            push_shadowed_bitmap_text(&mut out, tx, ty, title_scale, &title_fit, gold_col);
+
+            if lu.skill_point_awarded {
+                let sx = bx0 + ((bx1 - bx0) - sub_w) * 0.5;
+                let sy = ty + title_h + sub_gap;
+                push_shadowed_bitmap_text(&mut out, sx, sy, sub_scale, sub_raw, skill_col);
+            }
+        }
+    }
+
+    clamp_rects_to_viewport(&mut out, width, height);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3660,5 +4637,421 @@ mod tests {
         let r_no_sp = rects_dialog_subtitle(1280, 720, &no_speaker);
         assert!(!r_no_sp.is_empty());
         assert_valid_overlay_bounds(&r_no_sp, 1280, 720);
+    }
+
+    fn centroid_of(rects: &[Rect], pred: impl Fn(&Rect) -> bool) -> (f32, f32) {
+        let mut sx = 0.0_f32;
+        let mut sy = 0.0_f32;
+        let mut n = 0usize;
+        for r in rects {
+            if pred(r) {
+                sx += 0.5 * (r.x0 + r.x1);
+                sy += 0.5 * (r.y0 + r.y1);
+                n += 1;
+            }
+        }
+        assert!(n > 0, "expected at least one matching rect for centroid");
+        (sx / (n as f32), sy / (n as f32))
+    }
+
+    #[test]
+    fn wd3_minimap_heading_rotation_clamping_elevation_and_nan_safety() {
+        let base_state = |yaw: f32, blips: Vec<MinimapBlip>| MinimapOverlayState {
+            visible: true,
+            player_pos: [0.0, 0.0, 0.0],
+            player_yaw_rad: yaw,
+            radar_range_uu: 1000.0,
+            area_label: "Synth Outpost".to_string(),
+            blips,
+        };
+
+        // Hidden, zero viewport, or non-finite player state returns empty.
+        let mut hidden = base_state(0.0, Vec::new());
+        hidden.visible = false;
+        assert!(rects_minimap(1280, 720, &hidden).is_empty());
+        assert!(rects_minimap(0, 720, &base_state(0.0, Vec::new())).is_empty());
+        assert!(rects_minimap(1280, 0, &base_state(0.0, Vec::new())).is_empty());
+        let mut nan_player = base_state(0.0, Vec::new());
+        nan_player.player_pos = [f32::NAN, 0.0, 0.0];
+        assert!(rects_minimap(1280, 720, &nan_player).is_empty());
+        assert!(rects_minimap(1280, 720, &base_state(f32::INFINITY, Vec::new())).is_empty());
+
+        // Top-right corner placement (~168x168 at 1280x720) with centered player chevron and rotated N indicator.
+        let empty = base_state(0.0, Vec::new());
+        let mut renderer = OverlayRenderer::new();
+        renderer.push_minimap((1280, 720), &empty);
+        let base_rects = renderer.into_rects();
+        assert_eq!(base_rects, rects_minimap(1280, 720, &empty));
+        assert_valid_overlay_bounds(&base_rects, 1280, 720);
+        let bg = base_rects[0];
+        assert_eq!(bg.srgb, MINIMAP_BG);
+        assert!(bg.x0 > 1050.0 && bg.x1 <= 1280.0, "expected top-right x, got {bg:?}");
+        assert!(bg.y0 >= 10.0 && bg.y1 < 220.0, "expected top-right y, got {bg:?}");
+        assert!(((bg.x1 - bg.x0) - 168.0).abs() <= 1.0, "expected ~168px width, got {bg:?}");
+        assert!(((bg.y1 - bg.y0) - 168.0).abs() <= 1.0, "expected ~168px height, got {bg:?}");
+        let cx = 0.5 * (bg.x0 + bg.x1);
+        let cy = 0.5 * (bg.y0 + bg.y1);
+
+        let (px, py) = centroid_of(&base_rects, |r| r.srgb == MINIMAP_PLAYER_CHEVRON);
+        assert!((px - cx).abs() < 2.0 && (py - cy).abs() < 2.0, "player chevron must sit at minimap center");
+
+        // North badge (`N`) rotates around rim with player yaw: 0 -> top, +PI/2 -> left, PI -> bottom.
+        let (n0_x, n0_y) = centroid_of(&base_rects, |r| r.srgb == MINIMAP_NORTH_FG);
+        assert!((n0_x - cx).abs() < 2.0 && n0_y < cy - 40.0, "N should be at top for yaw=0");
+        let r_east = rects_minimap(1280, 720, &base_state(std::f32::consts::FRAC_PI_2, Vec::new()));
+        let (ne_x, ne_y) = centroid_of(&r_east, |r| r.srgb == MINIMAP_NORTH_FG);
+        assert!(ne_x < cx - 40.0 && (ne_y - cy).abs() < 2.0, "N should rotate left for yaw=+PI/2");
+        let r_south = rects_minimap(1280, 720, &base_state(std::f32::consts::PI, Vec::new()));
+        let (ns_x, ns_y) = centroid_of(&r_south, |r| r.srgb == MINIMAP_NORTH_FG);
+        assert!((ns_x - cx).abs() < 2.0 && ns_y > cy + 40.0, "N should rotate bottom for yaw=PI");
+
+        // Heading rotation at yaw=0 (+X ahead -> top, +Y right -> right, -X behind -> bottom, -Y left -> left).
+        let blip_at = |pos: [f32; 3], kind: MinimapBlipKind| MinimapBlip {
+            world_pos: pos,
+            kind,
+            host_label: None,
+        };
+        let ahead_rects = rects_minimap(
+            1280,
+            720,
+            &base_state(0.0, vec![blip_at([500.0, 0.0, 0.0], MinimapBlipKind::Enemy)]),
+        );
+        let (ax, ay) = centroid_of(&ahead_rects, |r| r.srgb == MINIMAP_BLIP_ENEMY);
+        assert!((ax - cx).abs() < 1.5 && ay < cy - 20.0, "ahead blip must map to top ({ax}, {ay})");
+
+        let right_rects = rects_minimap(
+            1280,
+            720,
+            &base_state(0.0, vec![blip_at([0.0, 500.0, 0.0], MinimapBlipKind::Vendor)]),
+        );
+        let (rx, ry) = centroid_of(&right_rects, |r| r.srgb == MINIMAP_BLIP_VENDOR);
+        assert!(rx > cx + 20.0 && (ry - cy).abs() < 1.5, "right blip must map right ({rx}, {ry})");
+
+        let behind_rects = rects_minimap(
+            1280,
+            720,
+            &base_state(0.0, vec![blip_at([-500.0, 0.0, 0.0], MinimapBlipKind::FastTravel)]),
+        );
+        let (bx, by) = centroid_of(&behind_rects, |r| r.srgb == MINIMAP_BLIP_FAST_TRAVEL);
+        assert!((bx - cx).abs() < 1.5 && by > cy + 20.0, "behind blip must map to bottom ({bx}, {by})");
+
+        // Rotating player to face +Y (yaw = +PI/2) puts [0, +500, 0] straight ahead (top) and [-500, 0, 0] right.
+        let turned_ahead = rects_minimap(
+            1280,
+            720,
+            &base_state(
+                std::f32::consts::FRAC_PI_2,
+                vec![
+                    blip_at([0.0, 500.0, 0.0], MinimapBlipKind::Enemy),
+                    blip_at([-500.0, 0.0, 0.0], MinimapBlipKind::Vendor),
+                ],
+            ),
+        );
+        let (tax, tay) = centroid_of(&turned_ahead, |r| r.srgb == MINIMAP_BLIP_ENEMY);
+        let (trx, try_) = centroid_of(&turned_ahead, |r| r.srgb == MINIMAP_BLIP_VENDOR);
+        assert!((tax - cx).abs() < 1.5 && tay < cy - 20.0, "turned ahead blip must map to top");
+        assert!(trx > cx + 20.0 && (try_ - cy).abs() < 1.5, "turned right blip must map right");
+
+        // Rim clamping: out-of-range blip clamps to radar rim strictly inside the minimap frame.
+        let far_rects = rects_minimap(
+            1280,
+            720,
+            &base_state(0.0, vec![blip_at([12_000.0, 0.0, 0.0], MinimapBlipKind::MissionObjective)]),
+        );
+        assert_valid_overlay_bounds(&far_rects, 1280, 720);
+        let (fx, fy) = centroid_of(&far_rects, |r| r.srgb == MINIMAP_BLIP_OBJECTIVE);
+        assert!((fx - cx).abs() < 1.5, "clamped ahead objective stays centered x");
+        assert!(fy > bg.y0 + 4.0 && fy < ay, "clamped far blip sits near top rim inside frame");
+
+        // Enemy elevation indicators (`|dz| > 180 UU` -> `^` above or `v` below; `|dz| <= 180 UU` -> none).
+        let level_enemy = rects_minimap(
+            1280,
+            720,
+            &base_state(0.0, vec![blip_at([400.0, 0.0, 120.0], MinimapBlipKind::Enemy)]),
+        );
+        assert!(!level_enemy.iter().any(|r| r.srgb == MINIMAP_BLIP_ELEV_UP || r.srgb == MINIMAP_BLIP_ELEV_DOWN));
+
+        let high_enemy = rects_minimap(
+            1280,
+            720,
+            &base_state(0.0, vec![blip_at([400.0, 0.0, 260.0], MinimapBlipKind::Enemy)]),
+        );
+        let (_, dot_hi_y) = centroid_of(&high_enemy, |r| r.srgb == MINIMAP_BLIP_ENEMY);
+        let (_, up_y) = centroid_of(&high_enemy, |r| r.srgb == MINIMAP_BLIP_ELEV_UP);
+        assert!(up_y < dot_hi_y, "elevation-up caret must sit above enemy dot");
+        assert!(!high_enemy.iter().any(|r| r.srgb == MINIMAP_BLIP_ELEV_DOWN));
+
+        let low_enemy = rects_minimap(
+            1280,
+            720,
+            &base_state(0.0, vec![blip_at([400.0, 0.0, -260.0], MinimapBlipKind::Enemy)]),
+        );
+        let (_, dot_lo_y) = centroid_of(&low_enemy, |r| r.srgb == MINIMAP_BLIP_ENEMY);
+        let (_, dn_y) = centroid_of(&low_enemy, |r| r.srgb == MINIMAP_BLIP_ELEV_DOWN);
+        assert!(dn_y > dot_lo_y, "elevation-down caret must sit below enemy dot");
+        assert!(!low_enemy.iter().any(|r| r.srgb == MINIMAP_BLIP_ELEV_UP));
+
+        // All 8 blip kinds render distinct colors, and NaN/Inf blips + non-positive radar ranges stay safe.
+        let all_kinds = rects_minimap(
+            1280,
+            720,
+            &base_state(
+                0.0,
+                vec![
+                    blip_at([300.0, 0.0, 0.0], MinimapBlipKind::Enemy),
+                    blip_at([250.0, 250.0, 0.0], MinimapBlipKind::FriendlyNpc),
+                    blip_at([0.0, 350.0, 0.0], MinimapBlipKind::Vendor),
+                    blip_at([-250.0, 250.0, 0.0], MinimapBlipKind::FastTravel),
+                    blip_at([-350.0, 0.0, 0.0], MinimapBlipKind::MissionObjective),
+                    blip_at([-250.0, -250.0, 0.0], MinimapBlipKind::LootRare),
+                    blip_at([0.0, -350.0, 0.0], MinimapBlipKind::LootLegendary),
+                    blip_at([250.0, -250.0, 0.0], MinimapBlipKind::TurretOrCompanion),
+                    blip_at([f32::NAN, 100.0, 0.0], MinimapBlipKind::Enemy),
+                    blip_at([100.0, f32::INFINITY, 0.0], MinimapBlipKind::LootLegendary),
+                ],
+            ),
+        );
+        assert_valid_overlay_bounds(&all_kinds, 1280, 720);
+        for expected_col in [
+            MINIMAP_BLIP_ENEMY,
+            MINIMAP_BLIP_FRIENDLY,
+            MINIMAP_BLIP_VENDOR,
+            MINIMAP_BLIP_FAST_TRAVEL,
+            MINIMAP_BLIP_OBJECTIVE,
+            MINIMAP_BLIP_LOOT_RARE,
+            MINIMAP_BLIP_LOOT_LEGENDARY,
+            MINIMAP_BLIP_COMPANION,
+        ] {
+            assert!(
+                all_kinds.iter().any(|r| r.srgb == expected_col),
+                "expected blip color {expected_col:?}"
+            );
+        }
+
+        // `radar_range_uu <= 0` or NaN does not panic and safely omits blip dots.
+        for bad_range in [0.0, -500.0, f32::NAN, f32::INFINITY] {
+            let mut st = base_state(0.0, vec![blip_at([200.0, 0.0, 0.0], MinimapBlipKind::Enemy)]);
+            st.radar_range_uu = bad_range;
+            let rs = rects_minimap(1280, 720, &st);
+            assert_valid_overlay_bounds(&rs, 1280, 720);
+            assert!(!rs.iter().any(|r| r.srgb == MINIMAP_BLIP_ENEMY));
+        }
+    }
+
+    #[test]
+    fn wd3_hitmarker_normal_crit_kill_element_and_alpha_fade() {
+        let mk = |alpha: f32, is_crit: bool, is_kill: bool, element_rgb: Option<[f32; 3]>| HitmarkerOverlayState {
+            alpha,
+            is_crit,
+            is_kill,
+            element_rgb,
+        };
+
+        // Zero/negative/NaN alpha or zero viewport returns empty.
+        assert!(rects_hitmarker(1280, 720, &mk(0.0, false, false, None)).is_empty());
+        assert!(rects_hitmarker(1280, 720, &mk(-0.2, true, true, None)).is_empty());
+        assert!(rects_hitmarker(1280, 720, &mk(f32::NAN, false, false, None)).is_empty());
+        assert!(rects_hitmarker(0, 720, &mk(1.0, false, false, None)).is_empty());
+
+        let mut renderer = OverlayRenderer::new();
+        renderer.push_hitmarker((1280, 720), &mk(1.0, false, false, None));
+        let normal = renderer.into_rects();
+        assert_valid_overlay_bounds(&normal, 1280, 720);
+        // White diagonal ticks present symmetrically in all 4 quadrants around (640, 360).
+        let normal_ticks: Vec<&Rect> = normal
+            .iter()
+            .filter(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == HITMARKER_NORMAL_RGB)
+            .collect();
+        assert!(normal_ticks.len() >= 16);
+        assert!(normal_ticks.iter().any(|r| r.x1 < 640.0 && r.y1 < 360.0));
+        assert!(normal_ticks.iter().any(|r| r.x0 > 640.0 && r.y1 < 360.0));
+        assert!(normal_ticks.iter().any(|r| r.x1 < 640.0 && r.y0 > 360.0));
+        assert!(normal_ticks.iter().any(|r| r.x0 > 640.0 && r.y0 > 360.0));
+
+        let max_radial = |rs: &[Rect]| -> f32 {
+            rs.iter()
+                .map(|r| {
+                    let dx = (0.5 * (r.x0 + r.x1) - 640.0).abs();
+                    let dy = (0.5 * (r.y0 + r.y1) - 360.0).abs();
+                    dx.max(dy)
+                })
+                .fold(0.0_f32, f32::max)
+        };
+
+        // Crit hit: vivid red + wider flare than normal hit.
+        let crit = rects_hitmarker(1280, 720, &mk(1.0, true, false, None));
+        assert_valid_overlay_bounds(&crit, 1280, 720);
+        assert!(crit.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == HITMARKER_CRIT_RGB));
+        assert!(
+            max_radial(&crit) > max_radial(&normal) + 3.0,
+            "crit hitmarker must have wider flare than normal ({} vs {})",
+            max_radial(&crit),
+            max_radial(&normal)
+        );
+
+        // Kill hit: double-tick outer accent adds extra quads and wider reach.
+        let kill = rects_hitmarker(1280, 720, &mk(1.0, false, true, None));
+        assert_valid_overlay_bounds(&kill, 1280, 720);
+        assert!(kill.len() > normal.len() + 20, "kill double-tick must emit additional accent ticks");
+        assert!(max_radial(&kill) > max_radial(&normal) + 4.0);
+        assert!(kill.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == HITMARKER_KILL_ACCENT_RGB));
+
+        // Optional elemental tint tints normal ticks; NaN element falls back cleanly.
+        let corrosive = rects_hitmarker(1280, 720, &mk(1.0, false, false, Some([0.05, 0.9, 0.05])));
+        assert_valid_overlay_bounds(&corrosive, 1280, 720);
+        assert!(corrosive.iter().any(|r| r.srgb[1] > 200 && r.srgb[1] > r.srgb[0] && r.srgb[1] > r.srgb[2]));
+        let nan_elem = rects_hitmarker(1280, 720, &mk(1.0, false, false, Some([f32::NAN, 0.5, 0.5])));
+        assert_valid_overlay_bounds(&nan_elem, 1280, 720);
+        assert!(nan_elem.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == HITMARKER_NORMAL_RGB));
+
+        // Smooth alpha fade and clamping above 1.0.
+        let half = rects_hitmarker(1280, 720, &mk(0.5, false, false, None));
+        let over = rects_hitmarker(1280, 720, &mk(2.5, false, false, None));
+        let max_a = |rs: &[Rect]| rs.iter().map(|r| r.srgb[3]).max().unwrap_or(0);
+        assert_eq!(max_a(&normal), 255);
+        assert_eq!(max_a(&over), 255);
+        let a_half = max_a(&half);
+        assert!((120..=136).contains(&a_half), "expected ~128 alpha at 0.5, got {a_half}");
+    }
+
+    #[test]
+    fn wd3_directional_damage_cardinal_placement_and_shield_vs_health() {
+        // Empty, zero viewport, or invalid arcs produce empty output.
+        assert!(rects_directional_damage(1280, 720, &[]).is_empty());
+        let bad_arcs = [
+            DirectionalDamageArc { relative_yaw_rad: f32::NAN, alpha: 1.0, is_shield_hit: false },
+            DirectionalDamageArc { relative_yaw_rad: 0.0, alpha: 0.0, is_shield_hit: false },
+            DirectionalDamageArc { relative_yaw_rad: 0.0, alpha: -0.5, is_shield_hit: true },
+            DirectionalDamageArc { relative_yaw_rad: 0.0, alpha: f32::INFINITY, is_shield_hit: false },
+        ];
+        assert!(rects_directional_damage(1280, 720, &bad_arcs).is_empty());
+        assert!(
+            rects_directional_damage(
+                0,
+                720,
+                &[DirectionalDamageArc { relative_yaw_rad: 0.0, alpha: 1.0, is_shield_hit: false }]
+            )
+            .is_empty()
+        );
+
+        let eval_dir = |yaw: f32, is_shield: bool| -> Vec<Rect> {
+            let mut r = OverlayRenderer::new();
+            r.push_directional_damage(
+                (1280, 720),
+                &[DirectionalDamageArc {
+                    relative_yaw_rad: yaw,
+                    alpha: 0.9,
+                    is_shield_hit: is_shield,
+                }],
+            );
+            let out = r.into_rects();
+            assert_valid_overlay_bounds(&out, 1280, 720);
+            out
+        };
+
+        // 0 = ahead/top, PI = behind/bottom, +PI/2 = right, -PI/2 = left around ~110px radius.
+        let front = eval_dir(0.0, false);
+        let back = eval_dir(std::f32::consts::PI, false);
+        let right = eval_dir(std::f32::consts::FRAC_PI_2, true);
+        let left = eval_dir(-std::f32::consts::FRAC_PI_2, true);
+
+        let (fx, fy) = centroid_of(&front, |_| true);
+        let (bx, by) = centroid_of(&back, |_| true);
+        let (rx, ry) = centroid_of(&right, |_| true);
+        let (lx, ly) = centroid_of(&left, |_| true);
+
+        assert!((fx - 640.0).abs() < 2.0 && fy < 360.0 - 95.0 && fy > 360.0 - 135.0, "front=({fx},{fy})");
+        assert!((bx - 640.0).abs() < 2.0 && by > 360.0 + 95.0 && by < 360.0 + 135.0, "back=({bx},{by})");
+        assert!(rx > 640.0 + 95.0 && rx < 640.0 + 135.0 && (ry - 360.0).abs() < 2.0, "right=({rx},{ry})");
+        assert!(lx < 640.0 - 95.0 && lx > 640.0 - 135.0 && (ly - 360.0).abs() < 2.0, "left=({lx},{ly})");
+
+        // Health hits are vivid crimson red; shield hits are blue-cyan.
+        assert!(front.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == DAMAGE_ARC_HEALTH_RGB));
+        assert!(!front.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == DAMAGE_ARC_SHIELD_RGB));
+        assert!(right.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == DAMAGE_ARC_SHIELD_RGB));
+        assert!(!right.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == DAMAGE_ARC_HEALTH_RGB));
+
+        // Cap at MAX_DIRECTIONAL_DAMAGE_ARCS.
+        let many: Vec<DirectionalDamageArc> = (0..24)
+            .map(|i| DirectionalDamageArc {
+                relative_yaw_rad: (i as f32) * 0.25,
+                alpha: 0.8,
+                is_shield_hit: i % 2 == 0,
+            })
+            .collect();
+        assert_eq!(
+            rects_directional_damage(1280, 720, &many),
+            rects_directional_damage(1280, 720, &many[..MAX_DIRECTIONAL_DAMAGE_ARCS])
+        );
+    }
+
+    #[test]
+    fn wd3_xp_popups_and_level_up_banner_geometry_rise_and_fade() {
+        // Empty or invalid inputs return empty.
+        assert!(rects_xp_and_level_up(1280, 720, &[], None).is_empty());
+        let bad_popups = [
+            XpPopupEntry { xp_amount: 0, age_s: 0.2, max_age_s: 1.5 },
+            XpPopupEntry { xp_amount: 120, age_s: -0.1, max_age_s: 1.5 },
+            XpPopupEntry { xp_amount: 120, age_s: 2.0, max_age_s: 1.5 },
+            XpPopupEntry { xp_amount: 120, age_s: f32::NAN, max_age_s: 1.5 },
+            XpPopupEntry { xp_amount: 120, age_s: 0.2, max_age_s: 0.0 },
+        ];
+        let hidden_lu = LevelUpBannerState { new_level: 9, alpha: 0.0, skill_point_awarded: true };
+        assert!(rects_xp_and_level_up(1280, 720, &bad_popups, Some(&hidden_lu)).is_empty());
+        assert!(rects_xp_and_level_up(0, 720, &[XpPopupEntry { xp_amount: 50, age_s: 0.1, max_age_s: 1.5 }], None).is_empty());
+
+        // `+XP` popup sits near bottom-center, rises gently as age_s increases, and fades near max_age_s.
+        let fresh = XpPopupEntry { xp_amount: 240, age_s: 0.05, max_age_s: 1.5 };
+        let mid = XpPopupEntry { xp_amount: 240, age_s: 0.75, max_age_s: 1.5 };
+        let late = XpPopupEntry { xp_amount: 240, age_s: 1.35, max_age_s: 1.5 };
+
+        let r_fresh = rects_xp_and_level_up(1280, 720, &[fresh], None);
+        let r_mid = rects_xp_and_level_up(1280, 720, &[mid], None);
+        let r_late = rects_xp_and_level_up(1280, 720, &[late], None);
+        for rs in [&r_fresh, &r_mid, &r_late] {
+            assert!(rs.len() > 15);
+            assert_valid_overlay_bounds(rs, 1280, 720);
+            assert!(rs.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == XP_POPUP_GOLD_RGB));
+            assert!(rs.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == XP_POPUP_CYAN_RGB));
+        }
+        let (fx, fy) = centroid_of(&r_fresh, |_| true);
+        let (_, my) = centroid_of(&r_mid, |_| true);
+        let (_, ly) = centroid_of(&r_late, |_| true);
+        assert!((fx - 640.0).abs() < 4.0 && fy > 560.0, "expected bottom-center XP popup, got ({fx}, {fy})");
+        assert!(my < fy - 8.0 && ly < my - 2.0, "XP popup must rise gently over lifetime");
+        let max_a = |rs: &[Rect]| rs.iter().map(|r| r.srgb[3]).max().unwrap_or(0);
+        assert_eq!(max_a(&r_fresh), 255);
+        assert!(max_a(&r_late) > 0 && max_a(&r_late) < 255, "late XP popup must fade smoothly");
+
+        // Golden-orange "LEVEL UP!" banner across upper-center; skill_point_awarded adds "+1 SKILL POINT".
+        let lu_no_sp = LevelUpBannerState { new_level: 10, alpha: 1.0, skill_point_awarded: false };
+        let lu_with_sp = LevelUpBannerState { new_level: 10, alpha: 1.0, skill_point_awarded: true };
+        let r_no_sp = rects_xp_and_level_up(1280, 720, &[], Some(&lu_no_sp));
+        let r_with_sp = rects_xp_and_level_up(1280, 720, &[], Some(&lu_with_sp));
+        assert_valid_overlay_bounds(&r_no_sp, 1280, 720);
+        assert_valid_overlay_bounds(&r_with_sp, 1280, 720);
+        let bg_no_sp = r_no_sp[0];
+        let bg_with_sp = r_with_sp[0];
+        assert!((0.5 * (bg_with_sp.x0 + bg_with_sp.x1) - 640.0).abs() < 1.5);
+        assert!(bg_with_sp.y0 < 140.0 && bg_with_sp.y1 < 260.0, "level-up banner must sit in upper-center");
+        assert!(
+            (bg_with_sp.y1 - bg_with_sp.y0) > (bg_no_sp.y1 - bg_no_sp.y0) + 6.0,
+            "skill point line must expand banner height"
+        );
+        assert!(r_with_sp.len() > r_no_sp.len() + 20);
+        assert!(r_with_sp.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == LEVEL_UP_GOLD_RGB));
+        assert!(r_with_sp.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == LEVEL_UP_ORANGE_RGB));
+        assert!(r_with_sp.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == LEVEL_UP_SKILL_CYAN_RGB));
+        assert!(!r_no_sp.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == LEVEL_UP_SKILL_CYAN_RGB));
+
+        // Combined OverlayRenderer pass stays strictly inside viewport and GPU_MAX_RECTS.
+        let bundle = XpBannerOverlayState {
+            popups: vec![fresh, mid],
+            level_up: Some(lu_with_sp),
+        };
+        let mut renderer = OverlayRenderer::new();
+        renderer.push_xp_and_level_up((1280, 720), &bundle.popups, bundle.level_up.as_ref());
+        assert_valid_overlay_bounds(renderer.rects(), 1280, 720);
+        assert!(renderer.len() <= GPU_MAX_RECTS);
     }
 }
