@@ -2496,6 +2496,12 @@ pub struct PlayWorld {
     pending_map_transition: Option<MapTransitionRequest>,
     /// Native Front-End Main Menu / Character Select state (`open: false` by default; lane WAB-INT; UNVERIFIED).
     front_end_menu: FrontEndMenuState,
+    /// Deferred `OWSV` v1 save held while booting into `--front-end`; imported only on `ContinueSession`
+    /// and discarded on `StartNewGame` (lane WAB-INT; UNVERIFIED).
+    pending_continue_save: Option<PlayerSaveGame>,
+    /// True once live gameplay has been entered (false while still on `--front-end` before Continue/New Game),
+    /// guarding `Drop` so quitting directly from the title screen never overwrites a save slot (lane WAB-INT; UNVERIFIED).
+    entered_live_play: bool,
     /// Queued mouse click actions from `Bl2PauseMovieDriver::front_end_click_at` (lane WAB-INT; UNVERIFIED).
     pending_front_end_actions: Vec<FrontEndMenuAction>,
     /// Active bottom-center NPC dialog subtitle banner (decays each step; lane WAB-INT; UNVERIFIED host stand-in).
@@ -2577,7 +2583,8 @@ fn normalize_card_status_chance(raw: f32) -> f32 {
 
 impl Drop for PlayWorld {
     fn drop(&mut self) {
-        if self.pending_map_transition.is_none()
+        if self.entered_live_play
+            && self.pending_map_transition.is_none()
             && let Some(bridge) = self.action_bridge.as_ref()
         {
             let save = self.export_host_save(self.save_slot_id.unwrap_or(0), &self.map_label);
@@ -2753,6 +2760,8 @@ impl PlayWorld {
                 open: false,
                 ..FrontEndMenuState::new(false)
             },
+            pending_continue_save: None,
+            entered_live_play: true,
             pending_front_end_actions: Vec::new(),
             dialog_subtitle: None,
             pending_extra_audio_cues: Vec::new(),
@@ -2802,6 +2811,19 @@ impl PlayWorld {
         }
         fe.fast_warp_respawn = self.host_down.speed_mode() == RespawnSpeedMode::FastWarp;
         self.front_end_menu = fe;
+        if open {
+            self.entered_live_play = false;
+            if let Some(bridge) = self.action_bridge.as_ref() {
+                bridge.set_modal_open(true);
+            }
+        }
+        self
+    }
+
+    /// Stashes a loaded `OWSV` v1 save to apply only if the player selects `Continue` in the Front-End
+    /// menu (lane WAB-INT; **UNVERIFIED**).
+    pub fn with_pending_continue_save(mut self, save: Option<PlayerSaveGame>) -> Self {
+        self.pending_continue_save = save;
         self
     }
 
@@ -2957,6 +2979,16 @@ impl PlayWorld {
         for stage in PlayerSaveGame::canonical_load_order() {
             match stage {
                 LoadStage::IdentityAndLevel => {
+                    if let Some(cls) = VaultHunterClass::ALL.iter().copied().find(|c| {
+                        c.character_class_path()
+                            .eq_ignore_ascii_case(normalized.character.character_class.trim())
+                            || c.class_title()
+                                .eq_ignore_ascii_case(normalized.character.character_class.trim())
+                            || c.display_name()
+                                .eq_ignore_ascii_case(normalized.character.character_class.trim())
+                    }) {
+                        self.front_end_menu.selected_class = cls;
+                    }
                     self.player_level = normalized.character.level.clamp(MIN_LEVEL, MAX_LEVEL);
                     self.player_experience = normalized.character.experience.max(0);
                     self.saved_skill_points_unspent = normalized.character.skill_points_unspent;
@@ -4786,24 +4818,27 @@ impl PlayWorld {
                         Some(point),
                     );
                 }
+                let tbl = self.sanctuary_range.pawn_health_table();
+                self.target_registry.sync_range_health(&tbl);
                 for ev in self.sanctuary_range.drain_kill_events() {
                     self.handle_range_kill_event(ev);
                 }
-            }
-            // Apply Slag, Shock, and Corrosive status effects plus a bounded Slag lock burst (UNVERIFIED stand-in).
-            for (elem, dps) in [
-                (DamageElement::Slag, 0.0),
-                (DamageElement::Shock, 10.0 * rank),
-                (DamageElement::Corrosive, 10.0 * rank),
-            ] {
-                let spec = StatusEffectSpec {
-                    element: elem,
-                    dps,
-                    duration_s: default_status_duration_s(elem),
-                    base_chance: 1.0,
-                };
-                self.status_tracker
-                    .roll_and_apply(target, spec, 1.0, 1.0, None, &mut self.loadout_rng);
+            } else {
+                // Apply Slag, Shock, and Corrosive status effects for non-range targets (UNVERIFIED stand-in).
+                for (elem, dps) in [
+                    (DamageElement::Slag, 0.0),
+                    (DamageElement::Shock, 10.0 * rank),
+                    (DamageElement::Corrosive, 10.0 * rank),
+                ] {
+                    let spec = StatusEffectSpec {
+                        element: elem,
+                        dps,
+                        duration_s: default_status_duration_s(elem),
+                        base_chance: 1.0,
+                    };
+                    self.status_tracker
+                        .roll_and_apply(target, spec, 1.0, 1.0, None, &mut self.loadout_rng);
+                }
             }
             let burst = DirectHitEvent {
                 projectile_id: 0,
@@ -5754,12 +5789,31 @@ impl PlayWorld {
     /// (lane WAB-INT, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     fn execute_front_end_action(&mut self, action: FrontEndMenuAction) {
         match action {
-            FrontEndMenuAction::ContinueSession { .. }
-            | FrontEndMenuAction::StartNewGame { .. } => {
+            FrontEndMenuAction::ContinueSession { .. } => {
+                if let Some(save) = self.pending_continue_save.take() {
+                    self.import_host_save(&save);
+                }
                 self.front_end_menu.open = false;
                 self.front_end_menu.status_hint = None;
+                self.entered_live_play = true;
                 self.fire = false;
                 self.fire_latched = false;
+                self.jump = false;
+                self.turn = (0, 0);
+                self.ads_held = false;
+                self.interact_held = false;
+                if let Some(bridge) = self.action_bridge.as_ref() {
+                    bridge.request_grab_restore();
+                }
+            }
+            FrontEndMenuAction::StartNewGame { .. } => {
+                self.pending_continue_save = None;
+                self.front_end_menu.open = false;
+                self.front_end_menu.status_hint = None;
+                self.entered_live_play = true;
+                self.fire = false;
+                self.fire_latched = false;
+                self.jump = false;
                 self.turn = (0, 0);
                 self.ads_held = false;
                 self.interact_held = false;
@@ -5796,16 +5850,10 @@ impl PlayWorld {
                 self.front_end_menu.selected_index = 0;
             }
             FrontEndMenuAction::ToggleFastWarpRespawn => {
-                let target_mode = if self.front_end_menu.fast_warp_respawn {
-                    RespawnSpeedMode::FastWarp
-                } else {
-                    RespawnSpeedMode::ClassicBl2
-                };
-                if self.host_down.speed_mode() != target_mode {
-                    let _ = self.host_down.toggle_speed_mode();
-                }
-                self.pause_menu.fast_warp_respawn =
-                    self.host_down.speed_mode() == RespawnSpeedMode::FastWarp;
+                let new_mode = self.host_down.toggle_speed_mode();
+                let is_fast = new_mode == RespawnSpeedMode::FastWarp;
+                self.front_end_menu.fast_warp_respawn = is_fast;
+                self.pause_menu.fast_warp_respawn = is_fast;
             }
             FrontEndMenuAction::BackToMain => {
                 self.front_end_menu.page = FrontEndPage::Main;
@@ -5813,10 +5861,8 @@ impl PlayWorld {
             }
             FrontEndMenuAction::Quit => {
                 self.front_end_menu.open = false;
-                if let Some(bridge) = self.action_bridge.as_ref() {
-                    let save = self.export_host_save(self.save_slot_id.unwrap_or(0), &self.map_label);
-                    bridge.set_session_save(save);
-                }
+                // Do not export/overwrite a save slot when quitting straight from the Front-End
+                // without ever entering live play; if live play was already entered, `Drop` persists it.
                 self.quit_requested = true;
             }
         }
@@ -6411,9 +6457,11 @@ impl PlayWorld {
             }
             if is_range_target {
                 let range_elem = weapon_element_to_range(tick.element);
+                // Pass raw `tick.damage` because `sanctuary_range.apply_elemental_damage` applies
+                // Slag and elemental surface multipliers internally (avoiding double-multiplied DoTs).
                 let _ = self.sanctuary_range.apply_elemental_damage(
                     &name,
-                    final_dmg,
+                    tick.damage,
                     range_elem,
                     false,
                     0.0,
@@ -6686,7 +6734,9 @@ impl Simulation for PlayWorld {
             match command {
                 HostCommand::Resized { width, height } => self.viewport = (*width, *height),
                 HostCommand::CloseRequested => {
-                    if let Some(bridge) = self.action_bridge.as_ref() {
+                    if self.entered_live_play
+                        && let Some(bridge) = self.action_bridge.as_ref()
+                    {
                         let save =
                             self.export_host_save(self.save_slot_id.unwrap_or(0), &self.map_label);
                         bridge.set_session_save(save);
@@ -8675,6 +8725,7 @@ impl Simulation for PlayWorld {
         let vfx_element_hint = self.active_vfx_element();
         let elemental_bursts = std::mem::take(&mut self.pending_elemental_bursts);
         if finished
+            && self.entered_live_play
             && self.pending_map_transition.is_none()
             && let Some(bridge) = self.action_bridge.as_ref()
         {
@@ -13134,6 +13185,7 @@ impl Drawer for PlayDrawer {
                 && let Some(ui) = self.ui.as_mut()
             {
                 let tree = ui.skill_tree_mut();
+                let _ = tree.refund_all();
                 tree.set_player_level(saved_level.max(1));
                 let action_id = tree.action_skill().id.clone();
                 if let Some(act_alloc) = saved_allocs
@@ -13144,18 +13196,19 @@ impl Drawer for PlayDrawer {
                         let _ = tree.allocate_action_skill();
                     }
                 }
-                let mut node_coords: Vec<(usize, usize, u8)> = Vec::new();
+                let mut node_coords: Vec<(usize, usize, usize, u8)> = Vec::new();
                 for (bi, branch) in tree.branches().iter().enumerate() {
                     for (ni, node) in branch.nodes.iter().enumerate() {
                         if let Some(a) = saved_allocs
                             .iter()
                             .find(|a| a.skill_path.eq_ignore_ascii_case(&node.id) && a.grade > 0)
                         {
-                            node_coords.push((bi, ni, a.grade));
+                            node_coords.push((bi, node.tier, ni, a.grade));
                         }
                     }
                 }
-                for (bi, ni, grade) in node_coords {
+                node_coords.sort_by_key(|&(bi, tier, ni, _)| (bi, tier, ni));
+                for (bi, _tier, ni, grade) in node_coords {
                     for _ in 0..grade {
                         if tree.allocate_node(bi, ni).is_err() {
                             break;

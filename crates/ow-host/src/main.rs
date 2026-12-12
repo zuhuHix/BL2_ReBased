@@ -743,6 +743,9 @@ fn spawn_windowed_map_transition(
             }
         }
         Err(e) => {
+            if let Some(p) = carryover_path {
+                let _ = std::fs::remove_file(p);
+            }
             eprintln!("ow-host: cross-map transition failed to launch {target_map}: {e}");
             ExitCode::from(1)
         }
@@ -854,6 +857,10 @@ fn play(
         if let Some(req) = outcome.next_transition
             && !req.is_same_map
         {
+            // Automated scripted / `--screenshot` runs always stop cleanly after completing their single run.
+            if script.is_some() || window.as_ref().is_some_and(|w| w.screenshot.is_some()) {
+                return ExitCode::SUCCESS;
+            }
             let total_hops = env_depth.saturating_add(hop).saturating_add(1);
             if total_hops > MAX_MAP_TRANSITIONS {
                 eprintln!(
@@ -2426,7 +2433,11 @@ fn play_single_map(
         sim = sim.with_loadout(loadout);
     }
     if let Some(save) = carryover_save {
-        sim.import_host_save(save);
+        if front_end {
+            sim = sim.with_pending_continue_save(Some(save.clone()));
+        } else {
+            sim.import_host_save(save);
+        }
     }
     if let Some(prewarm_view) = sim.build_prewarm_inventory_view() {
         drawer = drawer.with_prewarm_inventory_view(prewarm_view);

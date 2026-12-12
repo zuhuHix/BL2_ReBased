@@ -5992,3 +5992,68 @@ fn wab_cross_map_fast_travel_propagates_transition_request_and_carryover_save() 
 
     let _ = std::fs::remove_dir_all(&tmp_cooked);
 }
+
+#[test]
+fn wab_int_r1_front_end_save_semantics_and_mouse_fast_warp_toggle() {
+    use crate::down::RespawnSpeedMode;
+    use crate::pause_movie::{FrontEndMenuAction, VaultHunterClass};
+
+    let mut saved = ow_save::model::PlayerSaveGame::default();
+    saved.character.character_class = VaultHunterClass::Commando.character_class_path().to_string();
+    saved.character.level = 19;
+    saved.wallet.money = 9_999;
+    saved.wallet.eridium = 42;
+
+    // 1. Quitting straight from Front-End MUST NOT export/overwrite any save slot on Drop.
+    let bridge_quit = ActionBridge::default();
+    {
+        let mut sim_quit = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+            .with_action_bridge(bridge_quit.clone())
+            .with_save_slot(Some(3))
+            .with_front_end_open(true, true, 3, Some("LV 19".into()))
+            .with_pending_continue_save(Some(saved.clone()));
+        assert!(bridge_quit.is_modal_open());
+        bridge_quit.push_front_end_action(FrontEndMenuAction::Quit);
+        let snap = sim_quit.step(&[], FRAME_60).unwrap();
+        assert!(snap.finished);
+    }
+    assert!(
+        bridge_quit.take_session_save().is_none(),
+        "quitting from Front-End before entering play must not export a session save"
+    );
+
+    // 2. Selecting StartNewGame discards the pending save (does NOT import $9,999 / Lv 19).
+    let bridge_new = ActionBridge::default();
+    let mut sim_new = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge_new.clone())
+        .with_front_end_open(true, true, 3, Some("LV 19".into()))
+        .with_pending_continue_save(Some(saved.clone()));
+    bridge_new.push_front_end_action(FrontEndMenuAction::StartNewGame {
+        class: VaultHunterClass::Siren,
+    });
+    let _ = sim_new.step(&[], FRAME_60).unwrap();
+    assert_ne!(sim_new.player_money(), 9_999);
+    assert_ne!(sim_new.player_level, 19);
+
+    // 3. Selecting ContinueSession imports the deferred save (including selected_class) AND
+    //    mouse-clicking ToggleFastWarpRespawn toggles host_down.speed_mode() cleanly.
+    let bridge_cont = ActionBridge::default();
+    let mut sim_cont = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge_cont.clone())
+        .with_respawn_speed_mode(RespawnSpeedMode::ClassicBl2)
+        .with_front_end_open(true, true, 3, Some("LV 19".into()))
+        .with_pending_continue_save(Some(saved));
+    bridge_cont.push_front_end_action(FrontEndMenuAction::ToggleFastWarpRespawn);
+    let s1 = sim_cont.step(&[], FRAME_60).unwrap();
+    assert_eq!(sim_cont.respawn_speed_mode(), RespawnSpeedMode::FastWarp);
+    assert!(s1.front_end_menu.as_ref().unwrap().fast_warp_respawn);
+    assert!(sim_cont.pause_menu.fast_warp_respawn);
+
+    bridge_cont.push_front_end_action(FrontEndMenuAction::ContinueSession { save_slot: 3 });
+    let s2 = sim_cont.step(&[], FRAME_60).unwrap();
+    assert!(s2.front_end_menu.is_none());
+    assert_eq!(sim_cont.player_money(), 9_999);
+    assert_eq!(sim_cont.player_eridium(), 42);
+    assert_eq!(sim_cont.player_level, 19);
+    assert_eq!(sim_cont.front_end_menu.selected_class, VaultHunterClass::Commando);
+}

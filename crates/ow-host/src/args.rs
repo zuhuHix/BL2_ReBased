@@ -374,11 +374,11 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     if fov_deg.is_some() && !play {
         return Err("--fov needs --play".into());
     }
-    if save_slot.is_some() && !(play || play_script.is_some()) {
-        return Err("--save-slot needs --play or --play-script".into());
+    if save_slot.is_some() && !play {
+        return Err("--save-slot needs --play".into());
     }
-    if front_end && !(play || play_script.is_some()) {
-        return Err("--front-end needs --play or --play-script".into());
+    if front_end && !play {
+        return Err("--front-end needs --play".into());
     }
     if !slice_gate && (cooked.is_some() || windowed || past_errors) {
         return Err("--cooked, --windowed and --past-errors need --slice-gate".into());
@@ -809,13 +809,11 @@ mod tests {
             p(&["--game", "X", "--map", "S", "--play", "--save-slot", "2", "--front-end"]),
             Ok(Command::Play { save_slot: Some(2), front_end: true, .. })
         ));
-        assert!(matches!(
-            p(&["--game", "X", "--map", "S", "--play-script", "w.txt", "--save-slot", "0", "--front-end"]),
-            Ok(Command::PlayHeadless { save_slot: Some(0), front_end: true, .. })
-        ));
         for bad in [
             &["--game", "X", "--save-slot", "1"][..],
             &["--game", "X", "--map", "S", "--window", "--save-slot", "1"],
+            &["--game", "X", "--map", "S", "--play-script", "w.txt", "--save-slot", "0"],
+            &["--game", "X", "--map", "S", "--play-script", "w.txt", "--front-end"],
             &["--game", "X", "--map", "S", "--play", "--save-slot"],
             &["--game", "X", "--map", "S", "--play", "--save-slot", "-1"],
             &["--game", "X", "--map", "S", "--play", "--save-slot", "abc"],
