@@ -1,7 +1,9 @@
 //! Owner: lane G2-TEXTURED-SKINNED-GPU (Track G Wave 1), upgraded by lane P2-ANIMSEQ-AND-3D-PHASELOCK (Track P
-//! Wave 1). Self-contained `wgpu 30.0.1` clean-room VFX renderer for glowing 3D gameplay effects:
-//! - Quad pipeline: bullet tracers, muzzle flashes, and impact sparks (`Depth32Float`, reverse-Z `Greater`,
-//!   depth-write OFF, additive blending).
+//! Wave 1) and lane WA4-ELEMENTAL-VFX-AND-3D-GROUND-LOOT. Self-contained `wgpu 30.0.1` clean-room VFX renderer
+//! for glowing 3D gameplay effects:
+//! - Quad pipeline: kinetic & elemental bullet tracers, muzzle flashes, impact sparks, ballistic tumbling brass
+//!   shell casings, expanding elemental nova burst rings, enemy status DoT particles, and Borderlands rarity loot
+//!   pillars (`Depth32Float`, reverse-Z `Greater`, depth-write OFF, additive blending).
 //! - 3D Phaselock vortex pipeline: procedural 3D UV-sphere inner energy core, two counter-rotating tilted 3D
 //!   toroidal energy tether rings, and outer translucent containment bubble sphere with animated WGSL Fresnel and
 //!   helical Siren plasma bands (`Depth32Float`, reverse-Z `GreaterEqual`, depth-write OFF, tuned additive blending).
@@ -9,8 +11,9 @@
 //! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
 //! `docs/decisions/2026-12/2026-12-08-07-native-animseq-and-3d-phaselock.md`.
 //!
-//! **Status: UNVERIFIED.** Procedural quad shapes, beam widths, spark trajectories, colours, fade timings, and the
-//! 3D Phaselock vortex mesh/shader are clean-room host visual approximations; Borderlands 2's Cascade particle
+//! **Status: UNVERIFIED.** Procedural quad shapes, beam widths, elemental HDR palettes, brass casing ballistics,
+//! nova ring expansions, status-tick particle drift, spark trajectories, colours, fade timings, and the 3D
+//! Phaselock vortex mesh/shader are clean-room host visual approximations; Borderlands 2's Cascade particle
 //! systems and shaders are not read here (AGENTS.md rule 7).
 
 use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
@@ -64,6 +67,82 @@ const SPARK_GRAVITY: f32 = 420.0;
 /// Default Siren purple/magenta linear RGB tint for Maya's Phaselock vortex (**UNVERIFIED** host approximation).
 pub const DEFAULT_PHASELOCK_COLOR: [f32; 3] = [0.82, 0.20, 1.0];
 
+/// Default ballistic brass shell casing lifetime in seconds (**UNVERIFIED** host approximation).
+pub const DEFAULT_CASING_DURATION: f32 = 0.55;
+/// Downward gravity applied to ejected shell casings in uu/s^2 (**UNVERIFIED** host approximation).
+const CASING_GRAVITY: f32 = 680.0;
+/// Warm metallic brass HDR linear RGB colour for ejected shell casings (**UNVERIFIED** host approximation).
+const DEFAULT_CASING_COLOR: [f32; 3] = [2.35, 1.82, 0.62];
+
+/// Default expanding elemental nova burst ring lifetime in seconds (**UNVERIFIED** host approximation).
+pub const DEFAULT_BURST_RING_DURATION: f32 = 0.34;
+/// Number of radial elemental ember/arc quads spawned per elemental burst (**UNVERIFIED** host approximation).
+const SPARKS_PER_BURST: usize = 16;
+
+/// Default elemental status-tick particle lifetime in seconds (**UNVERIFIED** host approximation).
+pub const DEFAULT_STATUS_PARTICLE_DURATION: f32 = 0.48;
+/// Number of status-tick particles spawned per tick around an afflicted target (**UNVERIFIED** host approximation).
+const STATUS_PARTICLES_PER_TICK: usize = 4;
+
+/// Combat elemental family for tinted tracers, muzzle flashes, impact sparks, skill novas, and enemy status ticks.
+///
+/// **Status: UNVERIFIED** clean-room host HDR linear RGB palette approximation.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VfxElement {
+    #[default]
+    Kinetic,
+    Fire,
+    Shock,
+    Corrosive,
+    Explosive,
+    Slag,
+}
+
+impl VfxElement {
+    /// Distinct HDR linear RGB signature matching BL2's iconic elemental tints (**UNVERIFIED** host palette).
+    pub const fn element_color_rgb(self) -> [f32; 3] {
+        match self {
+            VfxElement::Kinetic => DEFAULT_TRACER_COLOR,
+            VfxElement::Fire => [3.40, 1.15, 0.22],
+            VfxElement::Shock => [0.35, 2.25, 3.60],
+            VfxElement::Corrosive => [0.95, 3.20, 0.28],
+            VfxElement::Explosive => [3.60, 2.35, 0.32],
+            VfxElement::Slag => [2.15, 0.38, 3.50],
+        }
+    }
+
+    /// Hotter HDR muzzle-flash tint for [`Self`] (**UNVERIFIED** host palette).
+    pub const fn muzzle_color_rgb(self) -> [f32; 3] {
+        match self {
+            VfxElement::Kinetic => DEFAULT_MUZZLE_FLASH_COLOR,
+            VfxElement::Fire => [3.80, 1.45, 0.30],
+            VfxElement::Shock => [0.55, 2.60, 3.90],
+            VfxElement::Corrosive => [1.20, 3.50, 0.40],
+            VfxElement::Explosive => [3.95, 2.65, 0.45],
+            VfxElement::Slag => [2.50, 0.62, 3.85],
+        }
+    }
+
+    /// Parses a case-insensitive elemental tag (e.g. `"fire"`, `"incendiary"`, `"shock"`, `"corrosive"`,
+    /// `"explosive"`, `"slag"`), defaulting to [`VfxElement::Kinetic`].
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "fire" | "incendiary" | "burn" => VfxElement::Fire,
+            "shock" | "electric" | "electrocute" => VfxElement::Shock,
+            "corrosive" | "corrode" | "acid" => VfxElement::Corrosive,
+            "explosive" | "blast" => VfxElement::Explosive,
+            "slag" | "slagged" => VfxElement::Slag,
+            _ => VfxElement::Kinetic,
+        }
+    }
+}
+
+/// Returns the HDR linear RGB palette for `element` (**UNVERIFIED** host palette).
+pub const fn element_color_rgb(element: VfxElement) -> [f32; 3] {
+    element.element_color_rgb()
+}
+
 const SHAPE_TRACER: f32 = 0.0;
 const SHAPE_MUZZLE: f32 = 1.0;
 const SHAPE_SPARK: f32 = 2.0;
@@ -72,6 +151,9 @@ const SHAPE_LOOT_GEM: f32 = 4.0;
 const SHAPE_SMOKE_WISP: f32 = 5.0;
 const SHAPE_DUST_MOTE: f32 = 6.0;
 const SHAPE_HOLO_WISP: f32 = 7.0;
+const SHAPE_CASING: f32 = 8.0;
+const SHAPE_NOVA_RING: f32 = 9.0;
+const SHAPE_STATUS: f32 = 10.0;
 
 const _: () = assert!(MAX_AMBIENT_QUADS <= MAX_VFX_QUADS);
 
@@ -91,7 +173,8 @@ struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color: vec4<f32>,
-    // x = shape id (0 tracer, 1 muzzle starburst, 2 impact spark),
+    // x = shape id (0 tracer, 1 muzzle starburst, 2 impact spark, 3 loot beam, 4 loot gem,
+    // 5 smoke wisp, 6 dust mote, 7 holo wisp, 8 brass casing, 9 nova ring, 10 status particle),
     // y = animation phase / rotation angle
     @location(3) style: vec2<f32>,
 };
@@ -199,7 +282,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let shimmer = 0.88 + 0.12 * sin(phase * 2.4);
         mask = clamp((core + halo) * shimmer, 0.0, 1.0) * (1.0 - smoothstep(0.35, 1.0, r));
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.96, 0.84) * 1.6, clamp(core * 0.45, 0.0, 1.0));
-    } else {
+    } else if (shape < 7.5) {
         // Hologram / shield projector shimmer wisp: vertical glowing band with scanline ripple (UNVERIFIED).
         if (r >= 1.0) {
             discard;
@@ -210,6 +293,46 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let edge = 1.0 - smoothstep(0.45, 1.0, r);
         mask = clamp(x_fall * y_fall * scan * edge, 0.0, 1.0);
         rgb = mix(in.color.rgb, vec3<f32>(0.78, 0.96, 1.0) * 1.8, clamp(x_fall * 0.45, 0.0, 1.0));
+    } else if (shape < 8.5) {
+        // Tumbling metallic brass shell casing silhouette with cylindrical shading & glint (UNVERIFIED).
+        let ax = abs(uv.x);
+        let ay = abs(uv.y);
+        if (ax > 0.76 || ay > 0.34) {
+            discard;
+        }
+        let edge_x = 1.0 - smoothstep(0.64, 0.76, ax);
+        let edge_y = 1.0 - smoothstep(0.24, 0.34, ay);
+        let groove = select(1.0, 0.72, uv.x < -0.48 && uv.x > -0.58);
+        let cyl = 0.58 + 0.42 * cos(clamp(uv.y / 0.34, -1.0, 1.0) * 1.57);
+        let glint_band = max(0.0, 1.0 - abs(uv.y - 0.08) * 5.2);
+        let glint = pow(glint_band, 3.0) * (0.65 + 0.35 * abs(sin(phase * 2.0)));
+        mask = clamp(edge_x * edge_y, 0.0, 1.0);
+        rgb = in.color.rgb * (cyl * groove) + vec3<f32>(1.0, 0.94, 0.72) * (glint * 1.6);
+    } else if (shape < 9.5) {
+        // Expanding elemental nova shockwave ring (Helios / Ruin / Explosive splash; UNVERIFIED).
+        if (r >= 1.0) {
+            discard;
+        }
+        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5);
+        let ring_d = r - 0.76;
+        let crest = exp(-(ring_d * ring_d) * 58.0);
+        let band_d = r - 0.64;
+        let halo = exp(-(band_d * band_d) * 12.0) * 0.42;
+        let ripple = 0.80 + 0.20 * sin(ang * 8.0 + phase * 6.5);
+        let outer_cut = 1.0 - smoothstep(0.84, 1.0, r);
+        mask = clamp((crest + halo) * ripple * outer_cut, 0.0, 1.0);
+        rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.98, 0.92) * 2.8, clamp(crest * 0.62, 0.0, 1.0));
+    } else {
+        // Enemy elemental status-tick particle (Burn / Shock / Corrode / Slag; UNVERIFIED).
+        if (r >= 1.0) {
+            discard;
+        }
+        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5) + phase * 3.0;
+        let flicker = 0.78 + 0.22 * sin(ang * 3.0 + phase * 7.5);
+        let core = exp(-r * r * 9.5);
+        let aura = exp(-r * r * 3.0) * 0.48;
+        mask = clamp((core + aura) * flicker * (1.0 - smoothstep(0.32, 1.0, r)), 0.0, 1.0);
+        rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.97, 0.92) * 2.3, clamp(core * 0.52, 0.0, 1.0));
     }
 
     let alpha = clamp(mask * in.color.a, 0.0, 1.0);
@@ -695,6 +818,43 @@ struct SparkEffect {
     duration: f32,
 }
 
+/// Ballistic spinning brass shell casing ejected from a fired weapon (**UNVERIFIED** host approximation).
+#[derive(Debug, Clone, Copy)]
+struct ShellCasing {
+    position: [f32; 3],
+    velocity: [f32; 3],
+    half_size: f32,
+    color: [f32; 3],
+    roll_rad: f32,
+    angular_vel: f32,
+    age: f32,
+    duration: f32,
+}
+
+/// Expanding glowing elemental shockwave ring for Helios / Ruin / Explosive splashes (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy)]
+struct BurstRingEffect {
+    center: [f32; 3],
+    max_radius: f32,
+    color: [f32; 3],
+    phase_seed: f32,
+    age: f32,
+    duration: f32,
+}
+
+/// Drifting elemental status-tick particle around an afflicted target (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy)]
+struct StatusParticleEffect {
+    position: [f32; 3],
+    velocity: [f32; 3],
+    accel_z: f32,
+    half_size: f32,
+    color: [f32; 3],
+    phase_seed: f32,
+    age: f32,
+    duration: f32,
+}
+
 /// Deterministic CPU-side simulation state for active 3D gameplay VFX.
 ///
 /// Enforces strict finite-float validation on every spawn/update call and bounds stored effects so neither memory nor
@@ -706,6 +866,9 @@ pub struct VfxState {
     tracers: Vec<TracerEffect>,
     muzzle_flashes: Vec<MuzzleFlashEffect>,
     sparks: Vec<SparkEffect>,
+    casings: Vec<ShellCasing>,
+    burst_rings: Vec<BurstRingEffect>,
+    status_particles: Vec<StatusParticleEffect>,
     phaselock: Option<PhaselockOrb>,
     loot_beams: Vec<LootBeamVisual>,
 }
@@ -720,6 +883,9 @@ impl VfxState {
         self.tracers.clear();
         self.muzzle_flashes.clear();
         self.sparks.clear();
+        self.casings.clear();
+        self.burst_rings.clear();
+        self.status_particles.clear();
         self.phaselock = None;
         self.loot_beams.clear();
         self.elapsed = 0.0;
@@ -735,6 +901,9 @@ impl VfxState {
         self.tracers.is_empty()
             && self.muzzle_flashes.is_empty()
             && self.sparks.is_empty()
+            && self.casings.is_empty()
+            && self.burst_rings.is_empty()
+            && self.status_particles.is_empty()
             && self.phaselock.is_none()
             && self.loot_beams.is_empty()
     }
@@ -749,6 +918,18 @@ impl VfxState {
 
     pub fn spark_count(&self) -> usize {
         self.sparks.len()
+    }
+
+    pub fn casing_count(&self) -> usize {
+        self.casings.len()
+    }
+
+    pub fn burst_ring_count(&self) -> usize {
+        self.burst_rings.len()
+    }
+
+    pub fn status_particle_count(&self) -> usize {
+        self.status_particles.len()
     }
 
     pub fn phaselock_orb(&self) -> Option<&PhaselockOrb> {
@@ -798,6 +979,33 @@ impl VfxState {
             s.position[2] += s.velocity[2] * dt;
             s.velocity[2] -= SPARK_GRAVITY * dt;
             is_finite_3(s.position) && is_finite_3(s.velocity)
+        });
+        self.casings.retain_mut(|c| {
+            c.age += dt;
+            if c.age >= c.duration {
+                return false;
+            }
+            c.position[0] += c.velocity[0] * dt;
+            c.position[1] += c.velocity[1] * dt;
+            c.position[2] += c.velocity[2] * dt;
+            c.velocity[2] -= CASING_GRAVITY * dt;
+            c.roll_rad += c.angular_vel * dt;
+            is_finite_3(c.position) && is_finite_3(c.velocity) && c.roll_rad.is_finite()
+        });
+        self.burst_rings.retain_mut(|r| {
+            r.age += dt;
+            r.age < r.duration
+        });
+        self.status_particles.retain_mut(|p| {
+            p.age += dt;
+            if p.age >= p.duration {
+                return false;
+            }
+            p.position[0] += p.velocity[0] * dt;
+            p.position[1] += p.velocity[1] * dt;
+            p.position[2] += p.velocity[2] * dt;
+            p.velocity[2] += p.accel_z * dt;
+            is_finite_3(p.position) && is_finite_3(p.velocity)
         });
         if let Some(orb) = self.phaselock.as_mut() {
             orb.remaining -= dt;
@@ -863,7 +1071,16 @@ impl VfxState {
     /// Spawns a deterministic burst of glowing impact sparks at `position` oriented around `normal`.
     /// A zero-length normal falls back to `+Z` (up); non-finite inputs are rejected (`false`).
     pub fn spawn_impact(&mut self, position: [f32; 3], normal: [f32; 3]) -> bool {
-        if !is_finite_3(position) || !is_finite_3(normal) {
+        self.spawn_impact_colored(position, normal, DEFAULT_SPARK_COLOR)
+    }
+
+    fn spawn_impact_colored(
+        &mut self,
+        position: [f32; 3],
+        normal: [f32; 3],
+        color: [f32; 3],
+    ) -> bool {
+        if !is_finite_3(position) || !is_finite_3(normal) || !is_non_negative_3(color) {
             return false;
         }
         let n = normalize_or_default(normal, [0.0, 0.0, 1.0]);
@@ -895,9 +1112,255 @@ impl VfxState {
                 position,
                 velocity: vel,
                 half_size,
-                color: DEFAULT_SPARK_COLOR,
+                color,
                 age: 0.0,
                 duration: dur,
+            });
+        }
+        true
+    }
+
+    /// Spawns a complete elemental weapon shot (element-tinted muzzle flash, tracer beam, impact spark burst) and
+    /// optionally ejects a spinning ballistic brass shell casing (`0.55 s` lifetime, strictly bounded within
+    /// [`MAX_VFX_QUADS`]; **UNVERIFIED** host approximation).
+    ///
+    /// Rejects non-finite coordinates or coinciding `muzzle_world` and `impact_world` (`false`).
+    pub fn spawn_elemental_shot_fx(
+        &mut self,
+        muzzle_world: [f32; 3],
+        impact_world: [f32; 3],
+        element: VfxElement,
+        spawn_casing: bool,
+    ) -> bool {
+        if !is_finite_3(muzzle_world) || !is_finite_3(impact_world) {
+            return false;
+        }
+        let dx = f64::from(impact_world[0] - muzzle_world[0]);
+        let dy = f64::from(impact_world[1] - muzzle_world[1]);
+        let dz = f64::from(impact_world[2] - muzzle_world[2]);
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        if !dist_sq.is_finite() || dist_sq <= 1e-4 {
+            return false;
+        }
+        let Some(shot_dir) = normalize_f64([dx, dy, dz]) else {
+            return false;
+        };
+
+        let elem_color = element.element_color_rgb();
+        let muzzle_color = element.muzzle_color_rgb();
+
+        // 1. Tinted muzzle flash starburst.
+        let roll_rad = self.next_unit() * std::f32::consts::TAU;
+        if self.muzzle_flashes.len() >= MAX_VFX_QUADS {
+            self.muzzle_flashes.remove(0);
+        }
+        self.muzzle_flashes.push(MuzzleFlashEffect {
+            position: muzzle_world,
+            half_size: 6.2,
+            color: muzzle_color,
+            roll_rad,
+            age: 0.0,
+            duration: DEFAULT_MUZZLE_FLASH_DURATION,
+        });
+
+        // 2. Tinted tracer beam.
+        if self.tracers.len() >= MAX_VFX_QUADS {
+            self.tracers.remove(0);
+        }
+        self.tracers.push(TracerEffect {
+            start: muzzle_world,
+            end: impact_world,
+            color: elem_color,
+            half_width: DEFAULT_TRACER_HALF_WIDTH,
+            age: 0.0,
+            duration: DEFAULT_TRACER_DURATION,
+        });
+
+        // 3. Tinted impact spark burst pointing back toward the shooter.
+        let back_normal = [-shot_dir[0] as f32, -shot_dir[1] as f32, -shot_dir[2] as f32];
+        let _ = self.spawn_impact_colored(impact_world, back_normal, elem_color);
+
+        // 4. Optional ballistic spinning brass shell casing ejected to the right-up of the breech.
+        if spawn_casing {
+            let world_up = if shot_dir[2].abs() < 0.92 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            // UE3 left-handed world axes (+X forward, +Y right, +Z up):
+            // right = normalize(world_up x shot_dir), up = normalize(shot_dir x right).
+            let right = normalize_f64(cross(world_up, shot_dir)).unwrap_or([0.0, 1.0, 0.0]);
+            let up = normalize_f64(cross(shot_dir, right)).unwrap_or([0.0, 0.0, 1.0]);
+
+            let eject_pos = [
+                (f64::from(muzzle_world[0]) - shot_dir[0] * 10.0 + right[0] * 4.0 + up[0] * 1.5)
+                    as f32,
+                (f64::from(muzzle_world[1]) - shot_dir[1] * 10.0 + right[1] * 4.0 + up[1] * 1.5)
+                    as f32,
+                (f64::from(muzzle_world[2]) - shot_dir[2] * 10.0 + right[2] * 4.0 + up[2] * 1.5)
+                    as f32,
+            ];
+            let right_speed = 92.0 + f64::from(self.next_unit()) * 58.0;
+            let up_speed = 82.0 + f64::from(self.next_unit()) * 52.0;
+            let fwd_jitter = -28.0 + f64::from(self.next_unit()) * 44.0;
+            let vel = [
+                (right[0] * right_speed + up[0] * up_speed + shot_dir[0] * fwd_jitter) as f32,
+                (right[1] * right_speed + up[1] * up_speed + shot_dir[1] * fwd_jitter) as f32,
+                (right[2] * right_speed + up[2] * up_speed + shot_dir[2] * fwd_jitter) as f32,
+            ];
+            let init_roll = self.next_unit() * std::f32::consts::TAU;
+            let spin_sign = if self.next_unit() < 0.5 { -1.0 } else { 1.0 };
+            let angular_vel = spin_sign * (18.0 + self.next_unit() * 16.0);
+            let half_size = 1.9 + self.next_unit() * 0.4;
+            if is_finite_3(eject_pos) && is_finite_3(vel) {
+                if self.casings.len() >= MAX_VFX_QUADS {
+                    self.casings.remove(0);
+                }
+                self.casings.push(ShellCasing {
+                    position: eject_pos,
+                    velocity: vel,
+                    half_size,
+                    color: DEFAULT_CASING_COLOR,
+                    roll_rad: init_roll,
+                    angular_vel,
+                    age: 0.0,
+                    duration: DEFAULT_CASING_DURATION,
+                });
+            }
+        }
+        true
+    }
+
+    /// Spawns an expanding elemental nova burst (glowing shockwave ring + radial elemental embers/arcs) for
+    /// Helios fire nova, Ruin multi-elemental explosion, and Explosive splashes (**UNVERIFIED** host approximation).
+    ///
+    /// Rejects non-finite `center_world`, non-finite `radius_uu`, or `radius_uu <= 0.0` (`false`).
+    pub fn spawn_elemental_burst(
+        &mut self,
+        center_world: [f32; 3],
+        element: VfxElement,
+        radius_uu: f32,
+    ) -> bool {
+        if !is_finite_3(center_world) || !radius_uu.is_finite() || radius_uu <= 0.0 {
+            return false;
+        }
+        let radius = radius_uu.clamp(12.0, 900.0);
+        let color = element.element_color_rgb();
+        let phase_seed = self.next_unit() * std::f32::consts::TAU;
+
+        if self.burst_rings.len() >= MAX_VFX_QUADS / 4 {
+            self.burst_rings.remove(0);
+        }
+        self.burst_rings.push(BurstRingEffect {
+            center: center_world,
+            max_radius: radius,
+            color,
+            phase_seed,
+            age: 0.0,
+            duration: DEFAULT_BURST_RING_DURATION,
+        });
+
+        let speed_base = (f64::from(radius) * 1.45).clamp(75.0, 520.0);
+        for i in 0..SPARKS_PER_BURST {
+            let az = (i as f64 / SPARKS_PER_BURST as f64) * std::f64::consts::TAU
+                + f64::from(self.next_unit()) * 0.35;
+            let elev = -0.25 + f64::from(self.next_unit()) * 1.05;
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let radial = sqrt_f64((1.0 - elev * elev).max(0.0));
+            let speed = speed_base * (0.55 + f64::from(self.next_unit()) * 0.75);
+            let vel = [
+                (ca * radial * speed) as f32,
+                (sa * radial * speed) as f32,
+                (elev * speed) as f32,
+            ];
+            let dur = DEFAULT_BURST_RING_DURATION * (0.72 + self.next_unit() * 0.50);
+            let half_size = (2.2 + self.next_unit() * 2.4) * (radius / 120.0).clamp(0.75, 2.2);
+            if self.sparks.len() >= MAX_VFX_QUADS {
+                self.sparks.remove(0);
+            }
+            self.sparks.push(SparkEffect {
+                position: center_world,
+                velocity: vel,
+                half_size,
+                color,
+                age: 0.0,
+                duration: dur,
+            });
+        }
+        true
+    }
+
+    /// Spawns drifting Burn / Shock / Corrode / Slag status-tick particles around an afflicted enemy's centre
+    /// (**UNVERIFIED** host approximation). Rejects non-finite coordinates (`false`).
+    pub fn spawn_status_tick_fx(
+        &mut self,
+        target_center_world: [f32; 3],
+        element: VfxElement,
+    ) -> bool {
+        if !is_finite_3(target_center_world) {
+            return false;
+        }
+        let color = element.element_color_rgb();
+        for i in 0..STATUS_PARTICLES_PER_TICK {
+            let az = (i as f64 / STATUS_PARTICLES_PER_TICK as f64) * std::f64::consts::TAU
+                + f64::from(self.next_unit()) * 0.9;
+            let ring_r = 12.0 + f64::from(self.next_unit()) * 18.0;
+            let z_off = -14.0 + f64::from(self.next_unit()) * 28.0;
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let pos = [
+                (f64::from(target_center_world[0]) + ca * ring_r) as f32,
+                (f64::from(target_center_world[1]) + sa * ring_r) as f32,
+                (f64::from(target_center_world[2]) + z_off) as f32,
+            ];
+            let (vel, accel_z, half_size, dur_scale) = match element {
+                VfxElement::Fire => (
+                    [(ca * 14.0) as f32, (sa * 14.0) as f32, 42.0 + self.next_unit() * 28.0],
+                    45.0,
+                    3.0 + self.next_unit() * 1.8,
+                    1.0,
+                ),
+                VfxElement::Shock => (
+                    [(ca * 72.0) as f32, (sa * 72.0) as f32, -25.0 + self.next_unit() * 50.0],
+                    0.0,
+                    2.6 + self.next_unit() * 1.4,
+                    0.70,
+                ),
+                VfxElement::Corrosive => (
+                    [(ca * 22.0) as f32, (sa * 22.0) as f32, 12.0 + self.next_unit() * 18.0],
+                    -140.0,
+                    2.8 + self.next_unit() * 1.6,
+                    1.05,
+                ),
+                VfxElement::Slag => (
+                    [(-sa * 24.0) as f32, (ca * 24.0) as f32, 24.0 + self.next_unit() * 22.0],
+                    20.0,
+                    3.4 + self.next_unit() * 1.8,
+                    1.15,
+                ),
+                VfxElement::Explosive | VfxElement::Kinetic => (
+                    [(ca * 36.0) as f32, (sa * 36.0) as f32, 22.0 + self.next_unit() * 26.0],
+                    -90.0,
+                    2.5 + self.next_unit() * 1.4,
+                    0.85,
+                ),
+            };
+            let phase_seed = self.next_unit() * std::f32::consts::TAU;
+            let duration = DEFAULT_STATUS_PARTICLE_DURATION * dur_scale * (0.82 + self.next_unit() * 0.36);
+            if !is_finite_3(pos) || !is_finite_3(vel) {
+                continue;
+            }
+            if self.status_particles.len() >= MAX_VFX_QUADS {
+                self.status_particles.remove(0);
+            }
+            self.status_particles.push(StatusParticleEffect {
+                position: pos,
+                velocity: vel,
+                accel_z,
+                half_size,
+                color,
+                phase_seed,
+                age: 0.0,
+                duration,
             });
         }
         true
@@ -1103,8 +1566,40 @@ fn push_beam(
     *quads += 1;
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_horizontal_quad(
+    out: &mut Vec<u8>,
+    quads: &mut usize,
+    center: [f32; 3],
+    half_size: f32,
+    color: [f32; 4],
+    style: [f32; 2],
+) {
+    if *quads >= MAX_VFX_QUADS || !half_size.is_finite() || half_size <= 0.0 || !is_finite_3(center) {
+        return;
+    }
+    let r = f64::from(half_size);
+    let cx = f64::from(center[0]);
+    let cy = f64::from(center[1]);
+    let cz = f64::from(center[2]) + 2.0;
+    let corners = [
+        ([(cx - r) as f32, (cy - r) as f32, cz as f32], [-1.0, -1.0]),
+        ([(cx + r) as f32, (cy - r) as f32, cz as f32], [1.0, -1.0]),
+        ([(cx + r) as f32, (cy + r) as f32, cz as f32], [1.0, 1.0]),
+        ([(cx - r) as f32, (cy + r) as f32, cz as f32], [-1.0, 1.0]),
+    ];
+    if corners.iter().any(|(p, _)| !is_finite_3(*p)) {
+        return;
+    }
+    for (p, uv) in corners {
+        push_vertex(out, p, uv, color, style);
+    }
+    *quads += 1;
+}
+
 /// Deterministically builds little-endian GPU vertex bytes and quad count for active quad VFX in `state`
-/// (muzzle flashes, bullet tracers, and impact sparks), strictly capped at [`MAX_VFX_QUADS`].
+/// (muzzle flashes, bullet tracers, elemental nova rings, brass shell casings, status particles, impact sparks,
+/// and Borderlands rarity loot beams), strictly capped at [`MAX_VFX_QUADS`].
 ///
 /// Maya's Phaselock effect is rendered via the dedicated 3D procedural mesh pipeline in [`VfxRenderer`],
 /// not as flat 2D billboard quads.
@@ -1135,10 +1630,15 @@ pub fn build_vfx_vertices(
     ])
     .ok_or_else(|| "VFX camera_up must be non-zero".to_string())?;
 
-    let quad_effects_total = state.muzzle_flashes.len()
-        + state.tracers.len()
-        + state.sparks.len()
-        + state.loot_beams.len().saturating_mul(2);
+    let quad_effects_total = state
+        .muzzle_flashes
+        .len()
+        .saturating_add(state.tracers.len())
+        .saturating_add(state.burst_rings.len().saturating_mul(2))
+        .saturating_add(state.casings.len())
+        .saturating_add(state.status_particles.len())
+        .saturating_add(state.sparks.len())
+        .saturating_add(state.loot_beams.len().saturating_mul(2));
     if quad_effects_total == 0 {
         return Ok((Vec::new(), 0));
     }
@@ -1190,7 +1690,89 @@ pub fn build_vfx_vertices(
         );
     }
 
-    // 3. Impact sparks.
+    // 3. Expanding elemental nova burst rings (horizontal ground shockwave + camera-facing blast halo).
+    for ring in &state.burst_rings {
+        if quads >= MAX_VFX_QUADS {
+            break;
+        }
+        let t = (ring.age / ring.duration).clamp(0.0, 1.0);
+        let inv = 1.0 - t;
+        let ease_out = 1.0 - inv * inv * inv;
+        let radius = ring.max_radius * (0.18 + 0.82 * ease_out);
+        let alpha = (inv * inv).clamp(0.0, 1.0);
+        let phase = ring.phase_seed + state.elapsed * 3.0;
+        push_horizontal_quad(
+            &mut bytes,
+            &mut quads,
+            ring.center,
+            radius,
+            [ring.color[0], ring.color[1], ring.color[2], alpha * 0.95],
+            [SHAPE_NOVA_RING, phase],
+        );
+        if quads >= MAX_VFX_QUADS {
+            break;
+        }
+        push_billboard(
+            &mut bytes,
+            &mut quads,
+            ring.center,
+            radius * 0.85,
+            right,
+            up,
+            ring.phase_seed,
+            [ring.color[0], ring.color[1], ring.color[2], alpha * 0.62],
+            [SHAPE_NOVA_RING, phase + 1.1],
+        );
+    }
+
+    // 4. Spinning ballistic brass shell casings.
+    for c in &state.casings {
+        if quads >= MAX_VFX_QUADS {
+            break;
+        }
+        let t = (c.age / c.duration).clamp(0.0, 1.0);
+        let alpha = if t < 0.75 {
+            0.95
+        } else {
+            ((1.0 - t) / 0.25 * 0.95).clamp(0.0, 0.95)
+        };
+        push_billboard(
+            &mut bytes,
+            &mut quads,
+            c.position,
+            c.half_size,
+            right,
+            up,
+            c.roll_rad,
+            [c.color[0], c.color[1], c.color[2], alpha],
+            [SHAPE_CASING, c.roll_rad],
+        );
+    }
+
+    // 5. Elemental status-tick particles drifting around afflicted enemies.
+    for p in &state.status_particles {
+        if quads >= MAX_VFX_QUADS {
+            break;
+        }
+        let t = (p.age / p.duration).clamp(0.0, 1.0);
+        let fade_in = (t / 0.15).clamp(0.0, 1.0);
+        let fade_out = (1.0 - t) * (1.0 - t * 0.35);
+        let alpha = (fade_in * fade_out).clamp(0.0, 1.0);
+        let size = p.half_size * (0.75 + 0.45 * (1.0 - t));
+        push_billboard(
+            &mut bytes,
+            &mut quads,
+            p.position,
+            size,
+            right,
+            up,
+            p.phase_seed + state.elapsed * 2.5,
+            [p.color[0], p.color[1], p.color[2], alpha],
+            [SHAPE_STATUS, p.phase_seed + state.elapsed],
+        );
+    }
+
+    // 6. Impact sparks.
     for s in &state.sparks {
         if quads >= MAX_VFX_QUADS {
             break;
@@ -1211,7 +1793,7 @@ pub fn build_vfx_vertices(
         );
     }
 
-    // 4. Borderlands vertical rarity loot pillars + floating pickup core gems.
+    // 7. Borderlands vertical rarity loot pillars + floating pickup core gems.
     for (idx, beam) in state.loot_beams.iter().enumerate() {
         if quads >= MAX_VFX_QUADS {
             break;

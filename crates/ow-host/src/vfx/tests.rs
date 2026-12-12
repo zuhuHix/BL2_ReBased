@@ -650,3 +650,278 @@ fn offscreen_wgpu_vfx_renders_ambient_alpha_steam_and_hdr_additive_particles() {
 
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }
+
+#[test]
+fn vfx_element_palettes_are_distinct_hdr_and_parse_from_names() {
+    let all = [
+        VfxElement::Kinetic,
+        VfxElement::Fire,
+        VfxElement::Shock,
+        VfxElement::Corrosive,
+        VfxElement::Explosive,
+        VfxElement::Slag,
+    ];
+    for (i, &a) in all.iter().enumerate() {
+        let ca = element_color_rgb(a);
+        assert_eq!(ca, a.element_color_rgb());
+        assert!(is_non_negative_3(ca), "palette for {a:?} must be finite non-negative: {ca:?}");
+        assert!(
+            ca.iter().any(|&ch| ch > 1.0),
+            "palette for {a:?} should be HDR linear (> 1.0): {ca:?}"
+        );
+        assert!(is_non_negative_3(a.muzzle_color_rgb()));
+        for &b in &all[(i + 1)..] {
+            assert_ne!(ca, b.element_color_rgb(), "{a:?} and {b:?} must have distinct palettes");
+        }
+    }
+
+    let fire = VfxElement::Fire.element_color_rgb();
+    let shock = VfxElement::Shock.element_color_rgb();
+    let corrosive = VfxElement::Corrosive.element_color_rgb();
+    let explosive = VfxElement::Explosive.element_color_rgb();
+    let slag = VfxElement::Slag.element_color_rgb();
+    assert!(fire[0] > fire[1] && fire[1] > fire[2], "Fire should be amber-orange: {fire:?}");
+    assert!(shock[2] > shock[1] && shock[1] > shock[0], "Shock should be electric cyan-blue: {shock:?}");
+    assert!(corrosive[1] > corrosive[0] && corrosive[1] > corrosive[2], "Corrosive should be neon-green: {corrosive:?}");
+    assert!(explosive[0] > explosive[2] && explosive[1] > explosive[2], "Explosive should be bright orange-yellow: {explosive:?}");
+    assert!(slag[2] > slag[1] && slag[0] > slag[1], "Slag should be vivid violet-purple: {slag:?}");
+
+    assert_eq!(VfxElement::from_name("fire"), VfxElement::Fire);
+    assert_eq!(VfxElement::from_name("INCENDIARY"), VfxElement::Fire);
+    assert_eq!(VfxElement::from_name("Shock"), VfxElement::Shock);
+    assert_eq!(VfxElement::from_name("corrosive"), VfxElement::Corrosive);
+    assert_eq!(VfxElement::from_name("Explosive"), VfxElement::Explosive);
+    assert_eq!(VfxElement::from_name("slag"), VfxElement::Slag);
+    assert_eq!(VfxElement::from_name("unknown"), VfxElement::Kinetic);
+}
+
+#[test]
+fn elemental_shot_fx_spawns_tinted_quads_and_ballistic_shell_casing_with_decay() {
+    let mut a = VfxState::new();
+    let mut b = VfxState::new();
+    for s in [&mut a, &mut b] {
+        assert!(s.spawn_elemental_shot_fx(
+            [20.0, 0.0, 40.0],
+            [240.0, 12.0, 38.0],
+            VfxElement::Shock,
+            true,
+        ));
+    }
+
+    assert_eq!(a.muzzle_flash_count(), 1);
+    assert_eq!(a.tracer_count(), 1);
+    assert_eq!(a.spark_count(), 8);
+    assert_eq!(a.casing_count(), 1);
+
+    let (bytes_a, quads_a) =
+        build_vfx_vertices([0.0, 0.0, 40.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &a).unwrap();
+    let (bytes_b, quads_b) =
+        build_vfx_vertices([0.0, 0.0, 40.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &b).unwrap();
+    assert_eq!(quads_a, 11, "1 muzzle + 1 tracer + 1 casing + 8 sparks = 11 quads");
+    assert_eq!((bytes_a.as_slice(), quads_a), (bytes_b.as_slice(), quads_b));
+
+    let read_f32 = |off: usize| -> f32 {
+        f32::from_le_bytes([bytes_a[off], bytes_a[off + 1], bytes_a[off + 2], bytes_a[off + 3]])
+    };
+    // Quad 1 (index 1) is the Shock tracer; colour starts at byte offset 20 (pos 12 + uv 8).
+    let tracer_off = 4 * VFX_VERTEX_BYTES;
+    let tracer_rgb = [
+        read_f32(tracer_off + 20),
+        read_f32(tracer_off + 24),
+        read_f32(tracer_off + 28),
+    ];
+    assert_eq!(tracer_rgb, VfxElement::Shock.element_color_rgb());
+
+    // Quad 2 (index 2) is the brass shell casing (SHAPE_CASING = 8.0), ejected to the +Y right of a +X shot.
+    let casing_off = 2 * 4 * VFX_VERTEX_BYTES;
+    let casing_y_t0 = read_f32(casing_off + 4);
+    let casing_shape = read_f32(casing_off + 36);
+    let casing_roll_t0 = read_f32(casing_off + 40);
+    assert!((casing_shape - SHAPE_CASING).abs() < 1e-6, "expected SHAPE_CASING, got {casing_shape}");
+    assert!(
+        casing_y_t0 > 0.0,
+        "UE3 +X shot must eject casing to the +Y right of breech, got y={casing_y_t0}"
+    );
+
+    // Stepping advances ballistic spin and expires muzzle/tracer/sparks before the 0.55 s casing.
+    a.step(0.25);
+    assert_eq!(a.muzzle_flash_count(), 0);
+    assert_eq!(a.tracer_count(), 0);
+    assert_eq!(a.spark_count(), 0);
+    let (bytes_step, quads_step) =
+        build_vfx_vertices([0.0, 0.0, 40.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &a).unwrap();
+    assert_eq!(quads_step, 1);
+    let casing_y_step = f32::from_le_bytes([bytes_step[4], bytes_step[5], bytes_step[6], bytes_step[7]]);
+    assert!(
+        casing_y_step > casing_y_t0 + 10.0,
+        "shell casing must travel further +Y right after stepping: t0={casing_y_t0} step={casing_y_step}"
+    );
+    assert_eq!(a.casing_count(), 1, "casing must survive past 0.25 s (lifetime 0.55 s)");
+    let (bytes_mid, quads_mid) =
+        build_vfx_vertices([0.0, 0.0, 40.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &a).unwrap();
+    assert_eq!(quads_mid, 1);
+    let casing_roll_t1 = f32::from_le_bytes([
+        bytes_mid[40],
+        bytes_mid[41],
+        bytes_mid[42],
+        bytes_mid[43],
+    ]);
+    assert!(
+        (casing_roll_t1 - casing_roll_t0).abs() > 1.0,
+        "shell casing should tumble rapidly in flight ({casing_roll_t0} -> {casing_roll_t1})"
+    );
+
+    // Stepping past 0.55 s decays casing cleanly to 0.
+    a.step(0.35);
+    assert_eq!(a.casing_count(), 0);
+    assert!(a.is_empty());
+
+    // Spawning with spawn_casing = false spawns zero casings.
+    assert!(a.spawn_elemental_shot_fx(
+        [20.0, 0.0, 40.0],
+        [200.0, 0.0, 40.0],
+        VfxElement::Corrosive,
+        false,
+    ));
+    assert_eq!(a.casing_count(), 0);
+    assert_eq!(a.tracer_count(), 1);
+    assert_eq!(a.muzzle_flash_count(), 1);
+    assert_eq!(a.spark_count(), 8);
+}
+
+#[test]
+fn elemental_burst_and_status_tick_fx_spawn_step_and_decay_deterministically() {
+    let mut a = VfxState::new();
+    let mut b = VfxState::new();
+    for s in [&mut a, &mut b] {
+        // Helios fire nova + Ruin slag burst.
+        assert!(s.spawn_elemental_burst([180.0, 20.0, 50.0], VfxElement::Fire, 160.0));
+        assert!(s.spawn_elemental_burst([210.0, -15.0, 50.0], VfxElement::Slag, 140.0));
+        // Status ticks for all 4 core BL2 DoT/debuff elements.
+        assert!(s.spawn_status_tick_fx([180.0, 20.0, 50.0], VfxElement::Fire));
+        assert!(s.spawn_status_tick_fx([180.0, 20.0, 50.0], VfxElement::Shock));
+        assert!(s.spawn_status_tick_fx([180.0, 20.0, 50.0], VfxElement::Corrosive));
+        assert!(s.spawn_status_tick_fx([180.0, 20.0, 50.0], VfxElement::Slag));
+    }
+
+    assert_eq!(a.burst_ring_count(), 2);
+    assert_eq!(a.spark_count(), 32);
+    assert_eq!(a.status_particle_count(), 16);
+
+    let va = build_vfx_vertices([0.0, 0.0, 60.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &a).unwrap();
+    let vb = build_vfx_vertices([0.0, 0.0, 60.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &b).unwrap();
+    assert_eq!(va, vb);
+    // 2 burst rings * 2 quads + 16 status particles + 32 burst sparks = 52 quads.
+    assert_eq!(va.1, 52);
+    assert_eq!(va.0.len(), 52 * 4 * VFX_VERTEX_BYTES);
+
+    // Step past burst ring duration (0.34 s) -> rings clear, status ticks still active.
+    a.step(0.36);
+    assert_eq!(a.burst_ring_count(), 0);
+    assert!(a.status_particle_count() > 0);
+
+    // Step past max lifetime (~0.90 s total) -> everything decays cleanly to 0.
+    a.step(0.60);
+    assert_eq!(a.spark_count(), 0);
+    assert_eq!(a.status_particle_count(), 0);
+    assert!(a.is_empty());
+}
+
+#[test]
+fn elemental_vfx_rejects_nan_inf_invalid_inputs_and_enforces_max_quad_cap() {
+    let mut state = VfxState::new();
+    assert!(!state.spawn_elemental_shot_fx([f32::NAN, 0.0, 0.0], [100.0, 0.0, 0.0], VfxElement::Fire, true));
+    assert!(!state.spawn_elemental_shot_fx([0.0; 3], [f32::INFINITY, 0.0, 0.0], VfxElement::Shock, true));
+    assert!(!state.spawn_elemental_shot_fx([10.0, 20.0, 30.0], [10.0, 20.0, 30.0], VfxElement::Slag, true));
+    assert!(!state.spawn_elemental_burst([f32::NAN, 0.0, 0.0], VfxElement::Explosive, 120.0));
+    assert!(!state.spawn_elemental_burst([50.0, 0.0, 0.0], VfxElement::Explosive, 0.0));
+    assert!(!state.spawn_elemental_burst([50.0, 0.0, 0.0], VfxElement::Explosive, -25.0));
+    assert!(!state.spawn_elemental_burst([50.0, 0.0, 0.0], VfxElement::Explosive, f32::INFINITY));
+    assert!(!state.spawn_status_tick_fx([0.0, f32::NEG_INFINITY, 0.0], VfxElement::Corrosive));
+    assert!(state.is_empty());
+
+    // Saturate every effect category well past MAX_VFX_QUADS and verify hard cap + finite vertices.
+    for i in 0..160 {
+        let x = 80.0 + i as f32 * 2.0;
+        assert!(state.spawn_elemental_shot_fx([20.0, 0.0, 40.0], [x, 10.0, 40.0], VfxElement::Fire, true));
+        assert!(state.spawn_elemental_burst([x, -10.0, 40.0], VfxElement::Explosive, 140.0));
+        assert!(state.spawn_status_tick_fx([x, 5.0, 40.0], VfxElement::Slag));
+    }
+    state.step(0.02);
+
+    let (bytes, quads) =
+        build_vfx_vertices([0.0, 0.0, 50.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &state).unwrap();
+    assert_eq!(quads, MAX_VFX_QUADS);
+    assert_eq!(bytes.len(), MAX_VFX_QUADS * 4 * VFX_VERTEX_BYTES);
+    for chunk in bytes.chunks_exact(4) {
+        let f = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        assert!(f.is_finite(), "all packed VFX vertex floats must be finite, found {f}");
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn offscreen_wgpu_vfx_renders_elemental_burst_casings_and_status_ticks() {
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = VfxRenderer::new(&device, format).unwrap();
+    let camera = FlyCamera::at([0.0, 0.0, 40.0], Rotator::default());
+    let vp = camera.view_projection(64, 64).unwrap();
+
+    let mut state = VfxState::new();
+    state.spawn_elemental_shot_fx([40.0, -10.0, 40.0], [110.0, 16.0, 42.0], VfxElement::Shock, true);
+    state.spawn_elemental_burst([90.0, 0.0, 40.0], VfxElement::Fire, 32.0);
+    state.spawn_status_tick_fx([85.0, -8.0, 40.0], VfxElement::Slag);
+    state.step(0.03);
+
+    let staged = renderer
+        .update(&queue, &vp, [0.0, 0.0, 40.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &state)
+        .unwrap();
+    assert!(staged > 20);
+
+    let depth_view = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("elemental vfx test depth"),
+            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+
+    let rgba = capture_with(&device, &queue, format, (64, 64), &mut |encoder, view| {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("elemental vfx test pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        renderer.draw(&mut pass);
+        Ok(())
+    })
+    .unwrap();
+
+    let lit_pixels = rgba.chunks_exact(4).filter(|p| p[0] > 20 || p[1] > 20 || p[2] > 20).count();
+    assert!(lit_pixels > 40, "expected visible elemental VFX pixels, found {lit_pixels}");
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
