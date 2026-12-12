@@ -1,7 +1,8 @@
 //! Real-time Wwise `.wem` audio decoder, software stereo mixer, and `cpal` output engine.
 //!
-//! AI-assisted (Antigravity / Gemini 4 Neon). Lanes `A1` (`lane/a1-wwise-audio-crates`) and `WA2`
-//! (`lane/wa2-wwise-combat-shield-ffyl-and-spatial-audio`).
+//! AI-assisted (Antigravity / Gemini 4 Neon). Lanes `A1` (`lane/a1-wwise-audio-crates`), `WA2`
+//! (`lane/wa2-wwise-combat-shield-ffyl-and-spatial-audio`), and `WD8`
+//! (`lane/wd8-combat-surface-and-ambient-audio`).
 //!
 //! Uses the three maintainer-approved audio crates (2026-12-08, `THIRD_PARTY.md`):
 //! - `ww2ogg` (`0.1.0`, `BSD-3-Clause`): converts Wwise RIFF Vorbis `.wem` blobs (`fmt ` tag `0xFFFF`) to standard
@@ -1139,6 +1140,103 @@ fn open_optional_output_stream() -> (Option<cpal::Stream>, Arc<Mutex<AudioMixer>
             }
         }
         Err(_) => (None, mixer, sample_rate),
+    }
+}
+
+/// Ground material category used to route map-default footstep audio cues (**UNVERIFIED** host stand-in;
+/// BL2 uses per-triangle `PhysicalMaterial` traces to set Wwise's `Ground_Textures` switch dynamically).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FootstepSurface {
+    Concrete,
+    Metal,
+    Snow,
+    Dirt,
+}
+
+/// Maps a Borderlands 2 map package or display name to a default [`FootstepSurface`] (**UNVERIFIED** host stand-in).
+///
+/// - Snowy / glacial maps (`Ice_P`, `Glacial_P`, `SouthernShelf_P`, plus `Frostburn` / `Tundra`) -> [`FootstepSurface::Snow`]
+/// - Sanctuary (`Sanctuary_P`, `SanctuaryAir_P`) -> [`FootstepSurface::Concrete`]
+/// - Hyperion / metallic maps (`Hyperion`, `Opportunity`, `HypInterlude_P`) -> [`FootstepSurface::Metal`]
+/// - All other maps -> [`FootstepSurface::Dirt`]
+pub fn footstep_surface_for_map(map_name: &str) -> FootstepSurface {
+    let trimmed = map_name.trim();
+    let stem = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed);
+    let lower = stem.to_ascii_lowercase();
+    let lower = lower.strip_suffix(".upk").unwrap_or(&lower);
+
+    if lower == "ice_p"
+        || lower == "ice"
+        || lower.starts_with("ice_")
+        || lower.contains("glacial")
+        || lower.contains("southernshelf")
+        || lower.contains("southern_shelf")
+        || lower.contains("frostburn")
+        || lower.contains("tundra")
+    {
+        FootstepSurface::Snow
+    } else if lower.contains("sanctuary") {
+        FootstepSurface::Concrete
+    } else if lower.contains("hyperion")
+        || lower.contains("opportunity")
+        || lower.starts_with("hyp")
+    {
+        FootstepSurface::Metal
+    } else {
+        FootstepSurface::Dirt
+    }
+}
+
+/// Maps a [`FootstepSurface`] to its corresponding [`cues::PlayAudioCue`] variant (**UNVERIFIED** host stand-in).
+pub const fn footstep_cue_for_surface(surface: FootstepSurface) -> cues::PlayAudioCue {
+    match surface {
+        FootstepSurface::Concrete => cues::PlayAudioCue::Footstep,
+        FootstepSurface::Metal => cues::PlayAudioCue::FootstepMetal,
+        FootstepSurface::Snow => cues::PlayAudioCue::FootstepSnow,
+        FootstepSurface::Dirt => cues::PlayAudioCue::FootstepDirt,
+    }
+}
+
+/// Maps a Borderlands 2 map package or display name to its default looping ambient [`cues::PlayAudioCue`], if one
+/// is currently wired (**UNVERIFIED** host stand-in).
+pub fn ambient_cue_for_map(map_name: &str) -> Option<cues::PlayAudioCue> {
+    if map_name.trim().to_ascii_lowercase().contains("sanctuary") {
+        Some(cues::PlayAudioCue::SanctuaryAmbience)
+    } else {
+        None
+    }
+}
+
+/// Maps any of Borderlands 2's 6 Vault Hunter class keys (or character/internal class names) to an action-skill
+/// activation [`cues::PlayAudioCue`] (**UNVERIFIED** host stand-in routing).
+///
+/// - `Siren` / `Maya` -> [`cues::PlayAudioCue::PhaselockCast`]
+/// - `Commando` / `Axton` / `Soldier` -> [`cues::PlayAudioCue::ActionSkillTurretDeploy`]
+/// - `Assassin` / `Zer0` / `Zero` -> [`cues::PlayAudioCue::ActionSkillCloak`]
+/// - `Gunzerker` / `Salvador` / `Mercenary` -> [`cues::PlayAudioCue::WeaponEquip`] (dual-wield draw stand-in)
+/// - `Mechromancer` / `Gaige` / `Tulip` -> [`cues::PlayAudioCue::ActionSkillTurretDeploy`] (Deathtrap deploy stand-in)
+/// - `Psycho` / `Krieg` / `Lilac` -> [`cues::PlayAudioCue::MeleeSwing`] (Buzz Axe Rampage stand-in)
+/// - Unknown / fallback -> [`cues::PlayAudioCue::PhaselockCast`]
+pub fn action_skill_cue_for_class(class_key: &str) -> cues::PlayAudioCue {
+    let lower = class_key.trim().to_ascii_lowercase();
+    if lower.contains("siren") || lower.contains("maya") {
+        cues::PlayAudioCue::PhaselockCast
+    } else if lower.contains("commando") || lower.contains("axton") || lower.contains("soldier") {
+        cues::PlayAudioCue::ActionSkillTurretDeploy
+    } else if lower.contains("assassin") || lower.contains("zer0") || lower == "zero" {
+        cues::PlayAudioCue::ActionSkillCloak
+    } else if lower.contains("gunzerker") || lower.contains("salvador") || lower.contains("mercenary") {
+        cues::PlayAudioCue::WeaponEquip
+    } else if lower.contains("mechromancer") || lower.contains("gaige") || lower.contains("tulip") {
+        cues::PlayAudioCue::ActionSkillTurretDeploy
+    } else if lower.contains("psycho") || lower.contains("krieg") || lower.contains("lilac") {
+        cues::PlayAudioCue::MeleeSwing
+    } else {
+        cues::PlayAudioCue::PhaselockCast
     }
 }
 

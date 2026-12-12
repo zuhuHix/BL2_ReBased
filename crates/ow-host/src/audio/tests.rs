@@ -1068,3 +1068,286 @@ fn real_install_verifies_wa2_combat_shield_ffyl_mission_and_ui_cues_decode_clean
     assert_eq!(candidates_failed, 0, "every WA2 candidate must resolve and decode cleanly");
     assert_eq!(cues_passed, WA2_CUES.len());
 }
+
+#[test]
+fn wd8_cues_are_present_in_all_with_candidates_switches_and_gains() {
+    use std::collections::BTreeSet;
+    use crate::audio::cues::{PlayAudioCue, cue_candidates, cue_default_gain, cue_switches};
+    use ow_assets::wwise::{
+        SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE, SWITCH_PM_DIRT, SWITCH_PM_METAL_SOLID, SWITCH_PM_SNOW,
+    };
+
+    const WD8_CUES: &[PlayAudioCue] = &[
+        PlayAudioCue::GrenadeThrow,
+        PlayAudioCue::GrenadeBounce,
+        PlayAudioCue::GrenadeExplosion,
+        PlayAudioCue::MeleeSwing,
+        PlayAudioCue::MeleeImpact,
+        PlayAudioCue::HitmarkerNormal,
+        PlayAudioCue::HitmarkerCrit,
+        PlayAudioCue::ChestOpen,
+        PlayAudioCue::ActionSkillTurretDeploy,
+        PlayAudioCue::ActionSkillCloak,
+        PlayAudioCue::FootstepSnow,
+        PlayAudioCue::FootstepMetal,
+        PlayAudioCue::FootstepDirt,
+    ];
+
+    assert_eq!(PlayAudioCue::ALL.len(), 61, "expected 49 baseline + 12 new WD8 cues = 61");
+
+    let mut labels = BTreeSet::new();
+    for &cue in PlayAudioCue::ALL {
+        assert!(labels.insert(cue.label()), "duplicate cue label {}", cue.label());
+    }
+
+    for &cue in WD8_CUES {
+        assert!(PlayAudioCue::ALL.contains(&cue), "missing {:?} from PlayAudioCue::ALL", cue);
+        let candidates = cue_candidates(cue);
+        assert!(!candidates.is_empty(), "{:?} must have non-empty cue_candidates", cue);
+        for &c in candidates {
+            assert!(!c.is_empty(), "empty candidate name for {:?}", cue);
+        }
+        let gain = cue_default_gain(cue);
+        assert!(gain.is_finite() && gain > 0.0 && gain <= 1.0, "invalid default gain {gain} for {:?}", cue);
+    }
+
+    assert_eq!(cue_switches(PlayAudioCue::Footstep), &[SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE]);
+    assert_eq!(cue_switches(PlayAudioCue::FootstepSnow), &[SWITCH_FIRST_PERSON, SWITCH_PM_SNOW]);
+    assert_eq!(cue_switches(PlayAudioCue::FootstepMetal), &[SWITCH_FIRST_PERSON, SWITCH_PM_METAL_SOLID]);
+    assert_eq!(cue_switches(PlayAudioCue::FootstepDirt), &[SWITCH_FIRST_PERSON, SWITCH_PM_DIRT]);
+    assert_eq!(cue_switches(PlayAudioCue::GrenadeThrow), &[SWITCH_FIRST_PERSON]);
+    assert_eq!(cue_switches(PlayAudioCue::ActionSkillTurretDeploy), &[SWITCH_FIRST_PERSON]);
+    assert_eq!(cue_switches(PlayAudioCue::ActionSkillCloak), &[SWITCH_FIRST_PERSON]);
+}
+
+#[test]
+fn footstep_surface_for_map_and_cue_routing_cover_all_surfaces() {
+    use crate::audio::cues::{PlayAudioBridge, PlayAudioCue};
+    use crate::sim::{Snapshot, ViewPose};
+    use ow_core::units::Rotator;
+
+    for map in ["Ice_P", "ice_p.upk", "Glacial_P", "SouthernShelf_P", "southern_shelf", "Frostburn_P", "TundraExpress_P"] {
+        assert_eq!(footstep_surface_for_map(map), FootstepSurface::Snow, "map {map} should be Snow");
+    }
+    for map in ["Sanctuary_P", "Sanctuary", "SanctuaryAir_P", "maps/Sanctuary_P.upk"] {
+        assert_eq!(footstep_surface_for_map(map), FootstepSurface::Concrete, "map {map} should be Concrete");
+    }
+    for map in ["Hyperion", "HyperionCity_P", "Opportunity", "Opportunity_P", "HypInterlude_P"] {
+        assert_eq!(footstep_surface_for_map(map), FootstepSurface::Metal, "map {map} should be Metal");
+    }
+    for map in ["Grass_P", "BanditSlaughter_P", "DryGulch_P", "Service_P", ""] {
+        assert_eq!(footstep_surface_for_map(map), FootstepSurface::Dirt, "map {map} should default to Dirt");
+    }
+
+    assert_eq!(footstep_cue_for_surface(FootstepSurface::Concrete), PlayAudioCue::Footstep);
+    assert_eq!(footstep_cue_for_surface(FootstepSurface::Metal), PlayAudioCue::FootstepMetal);
+    assert_eq!(footstep_cue_for_surface(FootstepSurface::Snow), PlayAudioCue::FootstepSnow);
+    assert_eq!(footstep_cue_for_surface(FootstepSurface::Dirt), PlayAudioCue::FootstepDirt);
+
+    assert_eq!(ambient_cue_for_map("Sanctuary_P"), Some(PlayAudioCue::SanctuaryAmbience));
+    assert_eq!(ambient_cue_for_map("Glacial_P"), None);
+
+    // Verify PlayAudioBridge dispatches surface-specific footstep cues for snow, metal, and dirt maps.
+    for (map, expected_cue) in [
+        ("Glacial_P", PlayAudioCue::FootstepSnow),
+        ("Opportunity_P", PlayAudioCue::FootstepMetal),
+        ("Grass_P", PlayAudioCue::FootstepDirt),
+        ("Sanctuary_P", PlayAudioCue::Footstep),
+    ] {
+        let mut bridge = PlayAudioBridge::new_headless(None, 48_000, map);
+        assert_eq!(bridge.footstep_surface(), footstep_surface_for_map(map));
+        let mut snap = Snapshot::default();
+        snap.view = Some(ViewPose { eye: [0.0, 0.0, 100.0], rotation: Rotator::default(), fly: false });
+        assert_eq!(bridge.sync_snapshot(&snap, 0.05), 0);
+
+        let mut emitted = Vec::new();
+        let mut x = 0.0f32;
+        for _ in 0..10 {
+            x += 10.0; // 200 uu/s over 0.50 s -> 1 stride (> 0.42 s)
+            snap.view = Some(ViewPose { eye: [x, 0.0, 100.0], rotation: Rotator::default(), fly: false });
+            bridge.sync_snapshot(&snap, 0.05);
+            emitted.extend_from_slice(bridge.last_frame_cues());
+        }
+        assert_eq!(emitted, vec![expected_cue], "unexpected footstep cue for map {map}");
+    }
+}
+
+#[test]
+fn action_skill_cue_for_class_maps_all_six_vault_hunters() {
+    use crate::audio::cues::PlayAudioCue;
+
+    for key in ["Siren", "siren", "Maya", "GD_Siren.Character.CharClass_Siren"] {
+        assert_eq!(action_skill_cue_for_class(key), PlayAudioCue::PhaselockCast, "key {key}");
+    }
+    for key in ["Commando", "Axton", "Soldier", "GD_Soldier.Character.CharClass_Soldier"] {
+        assert_eq!(action_skill_cue_for_class(key), PlayAudioCue::ActionSkillTurretDeploy, "key {key}");
+    }
+    for key in ["Assassin", "Zer0", "zero", "GD_Assassin.Character.CharClass_Assassin"] {
+        assert_eq!(action_skill_cue_for_class(key), PlayAudioCue::ActionSkillCloak, "key {key}");
+    }
+    for key in ["Gunzerker", "Salvador", "Mercenary", "GD_Mercenary.Character.CharClass_Mercenary"] {
+        assert_eq!(action_skill_cue_for_class(key), PlayAudioCue::WeaponEquip, "key {key}");
+    }
+    for key in ["Mechromancer", "Gaige", "GD_Tulip_Mechromancer.Character.CharClass_Mechromancer"] {
+        assert_eq!(action_skill_cue_for_class(key), PlayAudioCue::ActionSkillTurretDeploy, "key {key}");
+    }
+    for key in ["Psycho", "Krieg", "GD_Lilac_Psycho.Character.CharClass_Psycho"] {
+        assert_eq!(action_skill_cue_for_class(key), PlayAudioCue::MeleeSwing, "key {key}");
+    }
+    assert_eq!(action_skill_cue_for_class("Unknown"), PlayAudioCue::PhaselockCast);
+    assert_eq!(action_skill_cue_for_class(""), PlayAudioCue::PhaselockCast);
+}
+
+#[test]
+#[ignore = "requires local Borderlands 2 installation"]
+fn real_install_verifies_wd8_combat_skill_and_surface_footstep_cues_decode_cleanly() {
+    use crate::audio::cues::{PlayAudioCue, cue_candidates, cue_switches};
+    use ow_assets::wwise::{SWITCH_PM_DIRT, SWITCH_PM_METAL_SOLID, SWITCH_PM_SNOW, SWITCH_THIRD_PERSON};
+
+    let cooked = real_bl2_cooked_dir();
+    assert!(cooked.is_dir(), "BL2 CookedPCConsole not found at {}", cooked.display());
+    let store = WwiseAudioStore::open(&cooked).expect("open BL2 WwiseAudioStore");
+
+    const WD8_CUES: &[PlayAudioCue] = &[
+        PlayAudioCue::GrenadeThrow,
+        PlayAudioCue::GrenadeBounce,
+        PlayAudioCue::GrenadeExplosion,
+        PlayAudioCue::MeleeSwing,
+        PlayAudioCue::MeleeImpact,
+        PlayAudioCue::HitmarkerNormal,
+        PlayAudioCue::HitmarkerCrit,
+        PlayAudioCue::ChestOpen,
+        PlayAudioCue::ActionSkillTurretDeploy,
+        PlayAudioCue::ActionSkillCloak,
+        PlayAudioCue::FootstepSnow,
+        PlayAudioCue::FootstepMetal,
+        PlayAudioCue::FootstepDirt,
+    ];
+
+    let mut cues_passed = 0usize;
+    let mut cues_failed = 0usize;
+    let mut candidates_passed = 0usize;
+    let mut candidates_failed = 0usize;
+
+    eprintln!(
+        "\n{:<26} | {:<46} | {:<26} | {:>4} | {:>10} | {:>8} | {:>6} | STATUS",
+        "WD8 CUE", "AKEVENT CANDIDATE", "BANK", "SRCS", "RATE/CH", "DUR(ms)", "PEAK"
+    );
+    eprintln!("{}", "-".repeat(150));
+
+    for &cue in WD8_CUES {
+        let switches = cue_switches(cue);
+        let mut cue_ok = true;
+        for &cand in cue_candidates(cue) {
+            let Some(trace) = store.resolve_event_trace_with_switches(cand, switches) else {
+                eprintln!(
+                    "{:<26} | {:<46} | {:<26} | {:>4} | {:>10} | {:>8} | {:>6} | FAIL(no-event)",
+                    cue.label(), cand, "-", 0, "-", "-", "-"
+                );
+                candidates_failed += 1;
+                cue_ok = false;
+                continue;
+            };
+            let tp_hit = trace.matched_switches.iter().any(|ms| ms.matched_switch == Some(SWITCH_THIRD_PERSON));
+            if trace.sources.is_empty() || tp_hit {
+                eprintln!(
+                    "{:<26} | {:<46} | {:<26} | {:>4} | {:>10} | {:>8} | {:>6} | FAIL(srcs={},tp={})",
+                    cue.label(),
+                    cand,
+                    trace.bank_name.as_deref().unwrap_or("-"),
+                    trace.sources.len(),
+                    "-",
+                    "-",
+                    "-",
+                    trace.sources.len(),
+                    tp_hit
+                );
+                candidates_failed += 1;
+                cue_ok = false;
+                continue;
+            }
+            let wem = store.read_wem(&trace.sources[0]);
+            let decoded = wem.ok().and_then(|bytes| decode_wem_to_pcm(&bytes).ok());
+            match decoded {
+                Some(clip)
+                    if clip.frame_count() > 0
+                        && clip.samples.iter().all(|s| s.is_finite())
+                        && clip.peak_amplitude() > 0.01
+                        && clip.peak_amplitude() <= 2.5 =>
+                {
+                    let peak = clip.peak_amplitude();
+                    eprintln!(
+                        "{:<26} | {:<46} | {:<26} | {:>4} | {:>5}Hz {}c | {:>8} | {:>6} | OK",
+                        cue.label(),
+                        cand,
+                        trace.bank_name.as_deref().unwrap_or("-"),
+                        trace.sources.len(),
+                        clip.sample_rate,
+                        clip.channels,
+                        ow_core::fmt::fmt_f(clip.duration_seconds() * 1_000.0, 1),
+                        ow_core::fmt::fmt_f(f64::from(peak), 4),
+                    );
+                    candidates_passed += 1;
+                }
+                Some(clip) => {
+                    eprintln!(
+                        "{:<26} | {:<46} | {:<26} | {:>4} | {:>5}Hz {}c | {:>8} | {:>6} | FAIL(bad-pcm)",
+                        cue.label(),
+                        cand,
+                        trace.bank_name.as_deref().unwrap_or("-"),
+                        trace.sources.len(),
+                        clip.sample_rate,
+                        clip.channels,
+                        ow_core::fmt::fmt_f(clip.duration_seconds() * 1_000.0, 1),
+                        ow_core::fmt::fmt_f(f64::from(clip.peak_amplitude()), 4),
+                    );
+                    candidates_failed += 1;
+                    cue_ok = false;
+                }
+                None => {
+                    eprintln!(
+                        "{:<26} | {:<46} | {:<26} | {:>4} | {:>10} | {:>8} | {:>6} | FAIL(decode)",
+                        cue.label(),
+                        cand,
+                        trace.bank_name.as_deref().unwrap_or("-"),
+                        trace.sources.len(),
+                        "-",
+                        "-",
+                        "-",
+                    );
+                    candidates_failed += 1;
+                    cue_ok = false;
+                }
+            }
+        }
+        if cue_ok {
+            cues_passed += 1;
+        } else {
+            cues_failed += 1;
+        }
+    }
+
+    // Verify surface-specific footstep switches match their exact Ground_Textures branch in Audio_Banks.pck.
+    for (cue, expected_sw) in [
+        (PlayAudioCue::FootstepSnow, SWITCH_PM_SNOW),
+        (PlayAudioCue::FootstepMetal, SWITCH_PM_METAL_SOLID),
+        (PlayAudioCue::FootstepDirt, SWITCH_PM_DIRT),
+    ] {
+        let trace = store
+            .resolve_event_trace_with_switches("Ak_Play_Fs_Walk", cue_switches(cue))
+            .unwrap_or_else(|| panic!("{cue:?} failed to resolve Ak_Play_Fs_Walk"));
+        assert!(
+            trace.matched_switches.iter().any(|ms| ms.matched_switch == Some(expected_sw)),
+            "{cue:?} must match expected Ground_Textures switch 0x{expected_sw:08x}"
+        );
+    }
+
+    eprintln!(
+        "\nWD8 REAL BL2 SUMMARY: cues {cues_passed}/{} passed ({cues_failed} failed); candidates {candidates_passed}/{} passed ({candidates_failed} failed)",
+        WD8_CUES.len(),
+        candidates_passed + candidates_failed,
+    );
+    assert_eq!(cues_failed, 0, "every WD8 cue must resolve and decode cleanly");
+    assert_eq!(candidates_failed, 0, "every WD8 candidate must resolve and decode cleanly");
+    assert_eq!(cues_passed, WD8_CUES.len());
+}

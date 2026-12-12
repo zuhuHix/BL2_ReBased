@@ -1,8 +1,9 @@
 //! Verified Borderlands 2 Wwise event catalog and live-play audio cue router.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Lanes `A2` (`lane/a2-live-play-audio`), `F3`
-//! (`lane/f3-accurate-wwise-audio-attribution`), and `WA2`
-//! (`lane/wa2-wwise-combat-shield-ffyl-and-spatial-audio`).
+//! (`lane/f3-accurate-wwise-audio-attribution`), `WA2`
+//! (`lane/wa2-wwise-combat-shield-ffyl-and-spatial-audio`), and `WD8`
+//! (`lane/wd8-combat-surface-and-ambient-audio`).
 //! Decisions:
 //! - `docs/decisions/2026-12/2026-12-08-14-live-play-audio-cues.md`
 //! - `docs/decisions/2026-12/2026-12-08-19-accurate-wwise-switch-and-weapon-audio-attribution.md`
@@ -35,12 +36,15 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use ow_assets::wwise::{SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE};
+use ow_assets::wwise::{
+    SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE, SWITCH_PM_DIRT, SWITCH_PM_METAL_SOLID, SWITCH_PM_SNOW,
+};
 use ow_core::num::sqrt_f64;
 
 use crate::anim::arms::ArmsAction;
 use crate::audio::{
-    AudioEngine, DEFAULT_SPATIAL_REF_DISTANCE_UU, SpatialAudioListener, compute_spatial_gain_pan,
+    AudioEngine, DEFAULT_SPATIAL_REF_DISTANCE_UU, FootstepSurface, SpatialAudioListener,
+    compute_spatial_gain_pan, footstep_cue_for_surface, footstep_surface_for_map,
 };
 use crate::doors::DoorAudioCue;
 use crate::down::DownPhase;
@@ -121,6 +125,18 @@ pub enum PlayAudioCue {
     FastTravelOpen,
     PauseOpen,
     PauseClose,
+    GrenadeThrow,
+    GrenadeBounce,
+    GrenadeExplosion,
+    MeleeSwing,
+    MeleeImpact,
+    HitmarkerNormal,
+    HitmarkerCrit,
+    ActionSkillTurretDeploy,
+    ActionSkillCloak,
+    FootstepSnow,
+    FootstepMetal,
+    FootstepDirt,
 }
 
 impl PlayAudioCue {
@@ -175,6 +191,18 @@ impl PlayAudioCue {
         PlayAudioCue::FastTravelOpen,
         PlayAudioCue::PauseOpen,
         PlayAudioCue::PauseClose,
+        PlayAudioCue::GrenadeThrow,
+        PlayAudioCue::GrenadeBounce,
+        PlayAudioCue::GrenadeExplosion,
+        PlayAudioCue::MeleeSwing,
+        PlayAudioCue::MeleeImpact,
+        PlayAudioCue::HitmarkerNormal,
+        PlayAudioCue::HitmarkerCrit,
+        PlayAudioCue::ActionSkillTurretDeploy,
+        PlayAudioCue::ActionSkillCloak,
+        PlayAudioCue::FootstepSnow,
+        PlayAudioCue::FootstepMetal,
+        PlayAudioCue::FootstepDirt,
     ];
 
     /// Maps a [`WeaponFamily`] to its corresponding weapon-fire cue.
@@ -241,6 +269,18 @@ impl PlayAudioCue {
             PlayAudioCue::FastTravelOpen => "fast_travel_open",
             PlayAudioCue::PauseOpen => "pause_open",
             PlayAudioCue::PauseClose => "pause_close",
+            PlayAudioCue::GrenadeThrow => "grenade_throw",
+            PlayAudioCue::GrenadeBounce => "grenade_bounce",
+            PlayAudioCue::GrenadeExplosion => "grenade_explosion",
+            PlayAudioCue::MeleeSwing => "melee_swing",
+            PlayAudioCue::MeleeImpact => "melee_impact",
+            PlayAudioCue::HitmarkerNormal => "hitmarker_normal",
+            PlayAudioCue::HitmarkerCrit => "hitmarker_crit",
+            PlayAudioCue::ActionSkillTurretDeploy => "action_skill_turret_deploy",
+            PlayAudioCue::ActionSkillCloak => "action_skill_cloak",
+            PlayAudioCue::FootstepSnow => "footstep_snow",
+            PlayAudioCue::FootstepMetal => "footstep_metal",
+            PlayAudioCue::FootstepDirt => "footstep_dirt",
         }
     }
 }
@@ -488,6 +528,65 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_UI_BackMenu_Close_Main",
             "Ak_Play_UI_Generic_Back",
         ],
+        PlayAudioCue::GrenadeThrow => &[
+            "Ak_Play_Wep_Shotgun_Tediore_Reload_Throw",
+            "Ak_Play_Wep_Rifle_Tediore_Reload_Throw",
+            "Ak_Play_Mon_Loader_Grenade_Throw",
+        ],
+        PlayAudioCue::GrenadeBounce => &[
+            "Ak_Play_Imp_Grenade_Rubber",
+            "Ak_Play_Imp_Grenade_Roll",
+        ],
+        PlayAudioCue::GrenadeExplosion => &[
+            "Ak_Play_Grenade_Explosion",
+            "Ak_Play_Exp_Elemental_Explosive_LG",
+            "Ak_Play_Exp_Elemental_Explosive_MED",
+            "Ak_Play_Explosive_Blast_Large",
+        ],
+        PlayAudioCue::MeleeSwing => &[
+            "Ak_Play_wep_melee_Maya_swing",
+            "Ak_Play_Wep_Melee_Generic_Attack",
+            "Ak_Play_wep_melee_Axton_swing",
+            "Ak_Play_wep_melee_Zero_swing",
+        ],
+        PlayAudioCue::MeleeImpact => &[
+            "Ak_Play_wep_melee_Maya_hit",
+            "Ak_Play_wep_melee_BladedWeap_hit",
+            "Ak_Play_wep_melee_Merc_impact",
+            "Ak_Play_wep_melee_Axton_hit",
+            "Ak_Play_wep_melee_Zero_hit",
+        ],
+        PlayAudioCue::HitmarkerNormal => &[
+            "Ak_Play_Imp_Bullets",
+            "Ak_Play_UI_Shield_Impact",
+            "Ak_Play_UI_Generic_InGame_Select",
+        ],
+        PlayAudioCue::HitmarkerCrit => &[
+            "Ak_Play_FX_Assassin_Bore_Impact",
+            "Ak_Play_Mon_Loader_Damage_Critical",
+            "Ak_Play_UI_Shield_Roid_Buff_Hit",
+        ],
+        PlayAudioCue::ActionSkillTurretDeploy => &[
+            "Ak_Play_Wep_Soldier_Turret_Deploy",
+            "Ak_Play_Wep_Soldier_Turret_Charge",
+            "Ak_Play_Wep_Soldier_Turret_Release",
+        ],
+        PlayAudioCue::ActionSkillCloak => &[
+            "Ak_Play_FX_Assassin_ActionSkill_Start",
+            "Ak_Play_FX_Assassin_Deception_Ending",
+        ],
+        PlayAudioCue::FootstepSnow => &[
+            "Ak_Play_Fs_Walk",
+            "Ak_Play_Fs_Run",
+        ],
+        PlayAudioCue::FootstepMetal => &[
+            "Ak_Play_Fs_Walk",
+            "Ak_Play_Fs_Run",
+        ],
+        PlayAudioCue::FootstepDirt => &[
+            "Ak_Play_Fs_Walk",
+            "Ak_Play_Fs_Run",
+        ],
     }
 }
 
@@ -546,6 +645,18 @@ pub const fn cue_default_gain(cue: PlayAudioCue) -> f32 {
         PlayAudioCue::FastTravelOpen => 0.48,
         PlayAudioCue::PauseOpen => 0.44,
         PlayAudioCue::PauseClose => 0.42,
+        PlayAudioCue::GrenadeThrow => 0.48,
+        PlayAudioCue::GrenadeBounce => 0.42,
+        PlayAudioCue::GrenadeExplosion => 0.64,
+        PlayAudioCue::MeleeSwing => 0.48,
+        PlayAudioCue::MeleeImpact => 0.54,
+        PlayAudioCue::HitmarkerNormal => 0.42,
+        PlayAudioCue::HitmarkerCrit => 0.56,
+        PlayAudioCue::ActionSkillTurretDeploy => 0.60,
+        PlayAudioCue::ActionSkillCloak => 0.58,
+        PlayAudioCue::FootstepSnow => 0.24,
+        PlayAudioCue::FootstepMetal => 0.24,
+        PlayAudioCue::FootstepDirt => 0.22,
     }
 }
 
@@ -560,6 +671,9 @@ pub const fn cue_switches(cue: PlayAudioCue) -> &'static [u32] {
         PlayAudioCue::Footstep | PlayAudioCue::Jump | PlayAudioCue::Land => {
             &[SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE]
         }
+        PlayAudioCue::FootstepSnow => &[SWITCH_FIRST_PERSON, SWITCH_PM_SNOW],
+        PlayAudioCue::FootstepMetal => &[SWITCH_FIRST_PERSON, SWITCH_PM_METAL_SOLID],
+        PlayAudioCue::FootstepDirt => &[SWITCH_FIRST_PERSON, SWITCH_PM_DIRT],
         _ => &[SWITCH_FIRST_PERSON],
     }
 }
@@ -983,6 +1097,7 @@ pub struct PlayAudioBridge {
     last_second_wind_active: bool,
     last_pause_open: bool,
     last_exp_level: Option<i32>,
+    footstep_surface: FootstepSurface,
 }
 
 impl PlayAudioBridge {
@@ -1021,6 +1136,7 @@ impl PlayAudioBridge {
             last_second_wind_active: false,
             last_pause_open: false,
             last_exp_level: None,
+            footstep_surface: footstep_surface_for_map(map_name),
         };
         bridge.prewarm_core_cues();
         if map_name.to_ascii_lowercase().contains("sanctuary") {
@@ -1474,7 +1590,7 @@ impl PlayAudioBridge {
                     self.footstep_accum += dt;
                     if self.footstep_accum >= FOOTSTEP_STRIDE_SECONDS {
                         self.footstep_accum %= FOOTSTEP_STRIDE_SECONDS;
-                        self.dispatch_frame_cue(PlayAudioCue::Footstep);
+                        self.dispatch_frame_cue(footstep_cue_for_surface(self.footstep_surface));
                     }
                 } else {
                     self.footstep_accum = 0.0;
@@ -1524,6 +1640,11 @@ impl PlayAudioBridge {
     /// Shared access to the underlying [`AudioEngine`] (for diagnostics and headless PCM inspection).
     pub fn engine(&self) -> &AudioEngine {
         &self.engine
+    }
+
+    /// Default footstep surface inferred from this bridge's map name (**UNVERIFIED** host stand-in).
+    pub fn footstep_surface(&self) -> FootstepSurface {
+        self.footstep_surface
     }
 
     /// Mutable access to the underlying [`AudioEngine`] (for master gain control or custom event triggers).
