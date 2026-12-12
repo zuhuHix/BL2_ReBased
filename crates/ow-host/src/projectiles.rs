@@ -31,19 +31,22 @@
 //!     parallel stacks (`WEAPON_PROJECTILES.md:70`), Slag `2.0x` damage multiplier (UVHM `3.0x` unmodelled), and
 //!     non-flesh entries of [`element_surface_multiplier`] (flesh fire `1.5x` and corrosive `0.9x` noted live in
 //!     `WEAPON_PROJECTILES.md:102`).
+//!   - Ballistic grenade pool ([`GrenadePool`], [`GrenadeDelivery`], [`GrenadeSpec`], [`grenade_aoe_damage`]; lane WD1
+//!     host stand-in, UNVERIFIED in the running game).
 
 use ow_combat::firing::{
     DOT_PERIOD, Falloff, Offset, dot_advance, dot_finish, pattern_offset, radius_damage_scale, radius_status_scale,
     spread_offset,
 };
 use ow_core::DetMap;
-use ow_core::num::sqrt_f64;
+use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
 use ow_core::rand::{CrtStream, GameRng, frand_f32};
 use ow_core::units::Rotator;
 use ow_object::ids::ObjRef;
 
 use crate::movement::collide::{CollisionWorld, Shape};
 use crate::movement::geom::{V3, add, dot, is_finite, length, normalize, scale, sub};
+use crate::vfx::VfxElement;
 use crate::weapon::{MAX_HOST_PELLETS, PawnShotHit, PawnTarget, TraceTarget, apply_spread_to_aim, ray_intersect_shape};
 use crate::weapon_firing_data::{
     DamageElement, SplashSpec, StatusEffectSpec, TedioreThrowSpec, WeaponFireKind, WeaponFiringProfile,
@@ -1234,6 +1237,604 @@ pub fn distance_3d(a: V3, b: V3) -> f64 {
     sqrt_f64(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Real BL2-style Ballistic Grenade Pool (lane WD1; UNVERIFIED host stand-in)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Hard cap on simultaneously active grenades in [`GrenadePool`] (host bound, UNVERIFIED).
+pub const MAX_ACTIVE_GRENADES: usize = 24;
+
+/// Initial forward launch speed for lobbed / MIRV grenades, uu/s (host stand-in, UNVERIFIED).
+pub const GRENADE_LOB_FORWARD_SPEED_UU_S: f32 = 1150.0;
+
+/// Initial upward lob velocity bias for lobbed / MIRV grenades, uu/s (host stand-in, UNVERIFIED).
+pub const GRENADE_LOB_UP_SPEED_UU_S: f32 = 320.0;
+
+/// Downward gravity acceleration applied to thrown grenades, uu/s^2 (host stand-in, UNVERIFIED).
+pub const GRENADE_GRAVITY_UU_S2: f32 = -980.0;
+
+/// Normal bounce restitution coefficient on grenade impact (host stand-in, UNVERIFIED).
+pub const GRENADE_BOUNCE_RESTITUTION: f32 = 0.45;
+
+/// Tangential surface friction velocity multiplier on grenade bounce (host stand-in, UNVERIFIED).
+pub const GRENADE_BOUNCE_FRICTION: f32 = 0.78;
+
+/// Maximum instant teleport range along the look ray for `Longbow` grenades, uu (host stand-in, UNVERIFIED).
+pub const GRENADE_LONGBOW_RANGE_UU: f32 = 2400.0;
+
+/// Cruise speed of `Homing` grenades while steering toward a target, uu/s (host stand-in, UNVERIFIED).
+pub const GRENADE_HOMING_SPEED_UU_S: f32 = 760.0;
+
+/// Steering responsiveness of `Homing` grenades in rad/s (host stand-in, UNVERIFIED).
+pub const GRENADE_HOMING_TURN_RATE_RAD_S: f32 = 3.8;
+
+/// Fuse duration for spawned MIRV child sub-grenades, seconds (host stand-in, UNVERIFIED).
+pub const GRENADE_MIRV_CHILD_FUSE_S: f32 = 0.45;
+
+/// Damage multiplier for spawned MIRV child sub-grenades (host stand-in, UNVERIFIED).
+pub const GRENADE_MIRV_CHILD_DAMAGE_SCALE: f32 = 0.60;
+
+/// Blast radius multiplier for spawned MIRV child sub-grenades (host stand-in, UNVERIFIED).
+pub const GRENADE_MIRV_CHILD_RADIUS_SCALE: f32 = 0.75;
+
+/// Outward ring launch speed for MIRV child sub-grenades, uu/s (host stand-in, UNVERIFIED).
+pub const GRENADE_MIRV_CHILD_OUTWARD_SPEED_UU_S: f32 = 320.0;
+
+/// Upward pop speed for MIRV child sub-grenades, uu/s (host stand-in, UNVERIFIED).
+pub const GRENADE_MIRV_CHILD_UP_SPEED_UU_S: f32 = 360.0;
+
+/// Minimum linear AoE falloff fraction at the outer edge of `blast_radius_uu` (host stand-in, UNVERIFIED).
+pub const GRENADE_AOE_EDGE_FALLOFF: f32 = 0.35;
+
+/// Maximum substep interval used inside [`GrenadePool::step`] so coarse `dt` calls still bounce accurately.
+const GRENADE_MAX_SUBSTEP_S: f32 = 0.05;
+
+/// Maximum clamped total `dt` accepted by a single [`GrenadePool::step`] call.
+const GRENADE_MAX_STEP_DT_S: f32 = 30.0;
+
+/// Grenade delivery archetype (`UNVERIFIED` host stand-in for BL2 grenade mod delivery methods).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GrenadeDelivery {
+    #[default]
+    Lobbed,
+    Longbow,
+    Homing,
+    Mirv,
+}
+
+/// Configuration of a thrown grenade (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrenadeSpec {
+    pub damage: f32,
+    pub blast_radius_uu: f32,
+    pub fuse_time_s: f32,
+    pub element: VfxElement,
+    pub delivery: GrenadeDelivery,
+    pub child_count: u8,
+}
+
+impl Default for GrenadeSpec {
+    fn default() -> Self {
+        Self {
+            damage: 120.0,
+            blast_radius_uu: 380.0,
+            fuse_time_s: 1.4,
+            element: VfxElement::Explosive,
+            delivery: GrenadeDelivery::Lobbed,
+            child_count: 4,
+        }
+    }
+}
+
+impl GrenadeSpec {
+    /// Returns a finite, non-negative sanitized copy of this grenade spec.
+    pub fn sanitized(self) -> Self {
+        Self {
+            damage: if self.damage.is_finite() && self.damage > 0.0 { self.damage } else { 0.0 },
+            blast_radius_uu: if self.blast_radius_uu.is_finite() && self.blast_radius_uu > 0.0 {
+                self.blast_radius_uu
+            } else {
+                0.0
+            },
+            fuse_time_s: if self.fuse_time_s.is_finite() {
+                self.fuse_time_s.clamp(0.0, 15.0)
+            } else {
+                1.0
+            },
+            element: self.element,
+            delivery: self.delivery,
+            child_count: self.child_count,
+        }
+    }
+}
+
+/// One live thrown grenade simulated by [`GrenadePool`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveGrenade {
+    pub id: u64,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub fuse_remaining_s: f32,
+    pub spec: GrenadeSpec,
+    pub is_child: bool,
+    pub landed: bool,
+    pub bounce_count: u8,
+    /// Deferred Longbow look ray `(origin, unit_dir)` resolved against the first `step` trace callback when
+    /// [`GrenadePool::throw_grenade`] was called without an immediate world trace.
+    longbow_ray: Option<([f32; 3], [f32; 3])>,
+}
+
+/// Detonation event emitted when an [`ActiveGrenade`]'s fuse expires (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrenadeDetonationEvent {
+    pub pos: [f32; 3],
+    pub blast_radius_uu: f32,
+    pub damage: f32,
+    pub element: VfxElement,
+    pub shake_intensity: f32,
+    pub is_child: bool,
+}
+
+fn is_finite_f3(v: [f32; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+fn dot_f3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn len_f3(v: [f32; 3]) -> f32 {
+    let sq = f64::from(v[0]) * f64::from(v[0]) + f64::from(v[1]) * f64::from(v[1]) + f64::from(v[2]) * f64::from(v[2]);
+    if sq.is_finite() && sq >= 0.0 {
+        sqrt_f64(sq) as f32
+    } else {
+        0.0
+    }
+}
+
+fn normalize_f3(v: [f32; 3]) -> Option<[f32; 3]> {
+    if !is_finite_f3(v) {
+        return None;
+    }
+    let l = len_f3(v);
+    if !(l.is_finite() && l > 1e-6) {
+        return None;
+    }
+    let out = [v[0] / l, v[1] / l, v[2] / l];
+    is_finite_f3(out).then_some(out)
+}
+
+fn detonation_shake_intensity(blast_radius_uu: f32, is_child: bool) -> f32 {
+    let base = if blast_radius_uu.is_finite() && blast_radius_uu > 0.0 {
+        (blast_radius_uu / 400.0).clamp(0.35, 1.5)
+    } else {
+        0.35
+    };
+    if is_child {
+        (base * 0.6).clamp(0.2, 0.9)
+    } else {
+        base
+    }
+}
+
+/// Bounded ballistic grenade simulation pool (`MAX_ACTIVE_GRENADES = 24`; `UNVERIFIED` host stand-in).
+#[derive(Debug, Clone)]
+pub struct GrenadePool {
+    next_id: u64,
+    grenades: Vec<ActiveGrenade>,
+    floor_z: f32,
+}
+
+impl Default for GrenadePool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GrenadePool {
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            grenades: Vec::new(),
+            floor_z: 0.0,
+        }
+    }
+
+    /// Configures the fallback floor plane Z coordinate used when no world trace hits (host stand-in, UNVERIFIED).
+    pub fn with_floor_z(mut self, floor_z: f32) -> Self {
+        if floor_z.is_finite() {
+            self.floor_z = floor_z;
+        }
+        self
+    }
+
+    /// Updates the fallback floor plane Z coordinate (ignores non-finite values).
+    pub fn set_floor_z(&mut self, floor_z: f32) {
+        if floor_z.is_finite() {
+            self.floor_z = floor_z;
+        }
+    }
+
+    pub fn floor_z(&self) -> f32 {
+        self.floor_z
+    }
+
+    pub fn active(&self) -> &[ActiveGrenade] {
+        &self.grenades
+    }
+
+    pub fn len(&self) -> usize {
+        self.grenades.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.grenades.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.grenades.clear();
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn push_bounded(&mut self, grenade: ActiveGrenade) -> u64 {
+        let id = grenade.id;
+        if self.grenades.len() >= MAX_ACTIVE_GRENADES {
+            self.grenades.remove(0);
+        }
+        self.grenades.push(grenade);
+        id
+    }
+
+    /// Throws a grenade from `origin` along `dir` using `spec` (`UNVERIFIED` host stand-in).
+    ///
+    /// - `Lobbed` / `Mirv`: launches with forward speed ~1150 uu/s + upward lob ~320 uu/s under `-980.0` uu/s^2 gravity.
+    /// - `Longbow`: teleports instantly along `dir` up to `2400 uu` (and resolves against the first hit on the next
+    ///   [`GrenadePool::step`] trace callback, or immediately via [`GrenadePool::throw_grenade_with_trace`]).
+    /// - `Homing`: launches forward and steers smoothly toward the nearest live target passed to [`GrenadePool::step`].
+    pub fn throw_grenade(&mut self, origin: [f32; 3], dir: [f32; 3], spec: GrenadeSpec) -> Option<u64> {
+        if !is_finite_f3(origin) {
+            return None;
+        }
+        let unit_dir = normalize_f3(dir)?;
+        let spec = spec.sanitized();
+        let id = self.alloc_id();
+
+        let (pos, vel, landed, longbow_ray) = match spec.delivery {
+            GrenadeDelivery::Lobbed | GrenadeDelivery::Mirv => (
+                origin,
+                [
+                    unit_dir[0] * GRENADE_LOB_FORWARD_SPEED_UU_S,
+                    unit_dir[1] * GRENADE_LOB_FORWARD_SPEED_UU_S,
+                    unit_dir[2] * GRENADE_LOB_FORWARD_SPEED_UU_S + GRENADE_LOB_UP_SPEED_UU_S,
+                ],
+                false,
+                None,
+            ),
+            GrenadeDelivery::Longbow => {
+                let end = [
+                    origin[0] + unit_dir[0] * GRENADE_LONGBOW_RANGE_UU,
+                    origin[1] + unit_dir[1] * GRENADE_LONGBOW_RANGE_UU,
+                    origin[2] + unit_dir[2] * GRENADE_LONGBOW_RANGE_UU,
+                ];
+                (end, [0.0, 0.0, 0.0], true, Some((origin, unit_dir)))
+            }
+            GrenadeDelivery::Homing => (
+                origin,
+                [
+                    unit_dir[0] * GRENADE_HOMING_SPEED_UU_S,
+                    unit_dir[1] * GRENADE_HOMING_SPEED_UU_S,
+                    unit_dir[2] * GRENADE_HOMING_SPEED_UU_S + 80.0,
+                ],
+                false,
+                None,
+            ),
+        };
+
+        Some(self.push_bounded(ActiveGrenade {
+            id,
+            pos,
+            vel,
+            fuse_remaining_s: spec.fuse_time_s,
+            spec,
+            is_child: false,
+            landed,
+            bounce_count: 0,
+            longbow_ray,
+        }))
+    }
+
+    /// Throws a grenade and immediately resolves a `Longbow` teleport ray against `trace_fn` (`UNVERIFIED`).
+    pub fn throw_grenade_with_trace<F>(
+        &mut self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        spec: GrenadeSpec,
+        trace_fn: F,
+    ) -> Option<u64>
+    where
+        F: Fn([f32; 3], [f32; 3]) -> Option<([f32; 3], [f32; 3])>,
+    {
+        let id = self.throw_grenade(origin, dir, spec)?;
+        if let Some(g) = self.grenades.iter_mut().find(|g| g.id == id)
+            && let Some((ray_origin, ray_dir)) = g.longbow_ray.take()
+        {
+            Self::resolve_longbow_position(g, ray_origin, ray_dir, &trace_fn);
+        }
+        Some(id)
+    }
+
+    fn resolve_longbow_position<F>(
+        g: &mut ActiveGrenade,
+        ray_origin: [f32; 3],
+        ray_dir: [f32; 3],
+        trace_fn: &F,
+    ) where
+        F: Fn([f32; 3], [f32; 3]) -> Option<([f32; 3], [f32; 3])>,
+    {
+        let ray_end = [
+            ray_origin[0] + ray_dir[0] * GRENADE_LONGBOW_RANGE_UU,
+            ray_origin[1] + ray_dir[1] * GRENADE_LONGBOW_RANGE_UU,
+            ray_origin[2] + ray_dir[2] * GRENADE_LONGBOW_RANGE_UU,
+        ];
+        if let Some((hit_pos, hit_normal)) = trace_fn(ray_origin, ray_end)
+            && is_finite_f3(hit_pos)
+        {
+            let n = normalize_f3(hit_normal).unwrap_or([-ray_dir[0], -ray_dir[1], -ray_dir[2]]);
+            g.pos = [hit_pos[0] + n[0] * 2.0, hit_pos[1] + n[1] * 2.0, hit_pos[2] + n[2] * 2.0];
+        } else {
+            g.pos = ray_end;
+        }
+        g.vel = [0.0, 0.0, 0.0];
+        g.landed = true;
+    }
+
+    /// Advances all active grenades by `dt` seconds with NaN/Inf/dt guards, optional homing target positions, and
+    /// an optional world geometry trace callback `trace_fn(from, to) -> Option<(hit_pos, hit_normal)>`.
+    ///
+    /// Returns every [`GrenadeDetonationEvent`] triggered during this step (including MIRV child detonations if `dt`
+    /// spans past their `0.45 s` fuse).
+    pub fn step<F>(
+        &mut self,
+        dt: f32,
+        target_positions: &[[f32; 3]],
+        trace_fn: F,
+    ) -> Vec<GrenadeDetonationEvent>
+    where
+        F: Fn([f32; 3], [f32; 3]) -> Option<([f32; 3], [f32; 3])>,
+    {
+        let mut detonations = Vec::new();
+        if !(dt.is_finite() && dt > 0.0) || self.grenades.is_empty() {
+            return detonations;
+        }
+
+        let mut remaining = dt.min(GRENADE_MAX_STEP_DT_S);
+        let mut substeps = 0u32;
+        while remaining > 1e-6 && substeps < 600 && !self.grenades.is_empty() {
+            let step_dt = remaining.min(GRENADE_MAX_SUBSTEP_S);
+            remaining -= step_dt;
+            substeps += 1;
+            self.step_substep(step_dt, target_positions, &trace_fn, &mut detonations);
+        }
+
+        detonations
+    }
+
+    fn step_substep<F>(
+        &mut self,
+        step_dt: f32,
+        target_positions: &[[f32; 3]],
+        trace_fn: &F,
+        detonations: &mut Vec<GrenadeDetonationEvent>,
+    ) where
+        F: Fn([f32; 3], [f32; 3]) -> Option<([f32; 3], [f32; 3])>,
+    {
+        let current = std::mem::take(&mut self.grenades);
+        let mut survivors = Vec::with_capacity(current.len());
+        let mut mirv_spawns: Vec<([f32; 3], GrenadeSpec)> = Vec::new();
+
+        for mut g in current {
+            if !is_finite_f3(g.pos) || !is_finite_f3(g.vel) || !g.fuse_remaining_s.is_finite() {
+                continue;
+            }
+
+            // Resolve deferred Longbow look-ray teleport against the world trace callback on first step.
+            if let Some((ray_origin, ray_dir)) = g.longbow_ray.take() {
+                Self::resolve_longbow_position(&mut g, ray_origin, ray_dir, trace_fn);
+            }
+
+            if !g.landed {
+                match g.spec.delivery {
+                    GrenadeDelivery::Homing => {
+                        let nearest = target_positions
+                            .iter()
+                            .copied()
+                            .filter(|p| is_finite_f3(*p))
+                            .min_by(|a, b| {
+                                let da = len_f3([a[0] - g.pos[0], a[1] - g.pos[1], a[2] - g.pos[2]]);
+                                let db = len_f3([b[0] - g.pos[0], b[1] - g.pos[1], b[2] - g.pos[2]]);
+                                da.total_cmp(&db)
+                            });
+                        if let Some(target) = nearest {
+                            let delta = [target[0] - g.pos[0], target[1] - g.pos[1], target[2] - g.pos[2]];
+                            let dist = len_f3(delta);
+                            if dist > 16.0 {
+                                if let Some(desired_dir) = normalize_f3(delta) {
+                                    let cur_dir = normalize_f3(g.vel).unwrap_or(desired_dir);
+                                    let alpha = (GRENADE_HOMING_TURN_RATE_RAD_S * step_dt).clamp(0.0, 1.0);
+                                    let blended = [
+                                        cur_dir[0] + (desired_dir[0] - cur_dir[0]) * alpha,
+                                        cur_dir[1] + (desired_dir[1] - cur_dir[1]) * alpha,
+                                        cur_dir[2] + (desired_dir[2] - cur_dir[2]) * alpha,
+                                    ];
+                                    let steer_dir = normalize_f3(blended).unwrap_or(desired_dir);
+                                    g.vel = [
+                                        steer_dir[0] * GRENADE_HOMING_SPEED_UU_S,
+                                        steer_dir[1] * GRENADE_HOMING_SPEED_UU_S,
+                                        steer_dir[2] * GRENADE_HOMING_SPEED_UU_S,
+                                    ];
+                                }
+                            } else {
+                                // Hover gently right on the target until fuse detonates.
+                                g.vel = [g.vel[0] * 0.5, g.vel[1] * 0.5, g.vel[2] * 0.5];
+                            }
+                        } else {
+                            g.vel[2] += GRENADE_GRAVITY_UU_S2 * 0.25 * step_dt;
+                        }
+                    }
+                    GrenadeDelivery::Lobbed | GrenadeDelivery::Mirv => {
+                        g.vel[2] += GRENADE_GRAVITY_UU_S2 * step_dt;
+                    }
+                    GrenadeDelivery::Longbow => {}
+                }
+
+                let prev = g.pos;
+                let next = [
+                    prev[0] + g.vel[0] * step_dt,
+                    prev[1] + g.vel[1] * step_dt,
+                    prev[2] + g.vel[2] * step_dt,
+                ];
+                if !is_finite_f3(next) {
+                    continue;
+                }
+
+                if let Some((hit_pos, hit_normal)) = trace_fn(prev, next)
+                    && is_finite_f3(hit_pos)
+                {
+                    let n = normalize_f3(hit_normal).unwrap_or([0.0, 0.0, 1.0]);
+                    let vn = dot_f3(g.vel, n);
+                    if vn < 0.0 {
+                        let vt = [
+                            g.vel[0] - n[0] * vn,
+                            g.vel[1] - n[1] * vn,
+                            g.vel[2] - n[2] * vn,
+                        ];
+                        g.vel = [
+                            vt[0] * GRENADE_BOUNCE_FRICTION - n[0] * vn * GRENADE_BOUNCE_RESTITUTION,
+                            vt[1] * GRENADE_BOUNCE_FRICTION - n[1] * vn * GRENADE_BOUNCE_RESTITUTION,
+                            vt[2] * GRENADE_BOUNCE_FRICTION - n[2] * vn * GRENADE_BOUNCE_RESTITUTION,
+                        ];
+                    }
+                    g.pos = [hit_pos[0] + n[0], hit_pos[1] + n[1], hit_pos[2] + n[2]];
+                    g.bounce_count = g.bounce_count.saturating_add(1);
+                    if len_f3(g.vel) < 25.0 && n[2] > 0.5 {
+                        g.vel = [0.0, 0.0, 0.0];
+                        g.landed = true;
+                    }
+                } else if g.vel[2] < 0.0 && prev[2] >= self.floor_z - 1.0 && next[2] <= self.floor_z {
+                    g.pos = [next[0], next[1], self.floor_z];
+                    g.vel[0] *= GRENADE_BOUNCE_FRICTION;
+                    g.vel[1] *= GRENADE_BOUNCE_FRICTION;
+                    g.vel[2] = -g.vel[2] * GRENADE_BOUNCE_RESTITUTION;
+                    g.bounce_count = g.bounce_count.saturating_add(1);
+                    let horiz_sq = g.vel[0] * g.vel[0] + g.vel[1] * g.vel[1];
+                    if g.vel[2] < 25.0 && horiz_sq < 625.0 {
+                        g.vel = [0.0, 0.0, 0.0];
+                        g.landed = true;
+                    }
+                } else {
+                    g.pos = next;
+                }
+            }
+
+            g.fuse_remaining_s -= step_dt;
+            // Small numeric margin (0.1 ms) so whole-step f32 fuses (e.g. 2.0 s at 60 Hz) never detonate 1 tick late.
+            if g.fuse_remaining_s <= 1e-4 {
+                detonations.push(GrenadeDetonationEvent {
+                    pos: g.pos,
+                    blast_radius_uu: g.spec.blast_radius_uu,
+                    damage: g.spec.damage,
+                    element: g.spec.element,
+                    shake_intensity: detonation_shake_intensity(g.spec.blast_radius_uu, g.is_child),
+                    is_child: g.is_child,
+                });
+                if !g.is_child && g.spec.delivery == GrenadeDelivery::Mirv {
+                    mirv_spawns.push((g.pos, g.spec));
+                }
+            } else {
+                survivors.push(g);
+            }
+        }
+
+        self.grenades = survivors;
+
+        for (origin, parent_spec) in mirv_spawns {
+            let count = parent_spec.child_count.clamp(2, 6);
+            let child_spec = GrenadeSpec {
+                damage: parent_spec.damage * GRENADE_MIRV_CHILD_DAMAGE_SCALE,
+                blast_radius_uu: parent_spec.blast_radius_uu * GRENADE_MIRV_CHILD_RADIUS_SCALE,
+                fuse_time_s: GRENADE_MIRV_CHILD_FUSE_S,
+                element: parent_spec.element,
+                delivery: GrenadeDelivery::Lobbed,
+                child_count: 0,
+            }
+            .sanitized();
+            for i in 0..count {
+                let theta = (2.0 * std::f64::consts::PI) * f64::from(i) / f64::from(count);
+                let cx = cos_f64(theta) as f32;
+                let cy = sin_f64(theta) as f32;
+                let cid = self.alloc_id();
+                self.push_bounded(ActiveGrenade {
+                    id: cid,
+                    pos: [origin[0], origin[1], origin[2] + 8.0],
+                    vel: [
+                        cx * GRENADE_MIRV_CHILD_OUTWARD_SPEED_UU_S,
+                        cy * GRENADE_MIRV_CHILD_OUTWARD_SPEED_UU_S,
+                        GRENADE_MIRV_CHILD_UP_SPEED_UU_S,
+                    ],
+                    fuse_remaining_s: GRENADE_MIRV_CHILD_FUSE_S,
+                    spec: child_spec,
+                    is_child: true,
+                    landed: false,
+                    bounce_count: 0,
+                    longbow_ray: None,
+                });
+            }
+        }
+    }
+
+    /// Lightweight render samples `(pos, element, is_child)` for all currently active grenades.
+    pub fn active_render_positions(&self) -> Vec<([f32; 3], VfxElement, bool)> {
+        self.grenades
+            .iter()
+            .map(|g| (g.pos, g.spec.element, g.is_child))
+            .collect()
+    }
+}
+
+/// Computes linear radial splash damage for a [`GrenadeDetonationEvent`] against `target_pos` (`UNVERIFIED` host
+/// stand-in): `1.0` at blast centre falling off linearly to `0.35` at `blast_radius_uu`, and `0.0` outside or on
+/// non-finite input.
+pub fn grenade_aoe_damage(detonation: &GrenadeDetonationEvent, target_pos: [f32; 3]) -> f32 {
+    if !(detonation.damage.is_finite()
+        && detonation.damage > 0.0
+        && detonation.blast_radius_uu.is_finite()
+        && detonation.blast_radius_uu > 0.0
+        && is_finite_f3(detonation.pos)
+        && is_finite_f3(target_pos))
+    {
+        return 0.0;
+    }
+    let delta = [
+        target_pos[0] - detonation.pos[0],
+        target_pos[1] - detonation.pos[1],
+        target_pos[2] - detonation.pos[2],
+    ];
+    let dist = len_f3(delta);
+    if !dist.is_finite() || dist > detonation.blast_radius_uu {
+        return 0.0;
+    }
+    let t = (dist / detonation.blast_radius_uu).clamp(0.0, 1.0);
+    let scale = 1.0 - t * (1.0 - GRENADE_AOE_EDGE_FALLOFF);
+    let dmg = detonation.damage * scale;
+    if dmg.is_finite() && dmg > 0.0 { dmg } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1688,5 +2289,182 @@ mod tests {
         let drag_rep = world.step(0.05, &empty, &[], &mut rng);
         assert_eq!(drag_rep.render_samples.len(), 1);
         assert!(drag_rep.render_samples[0].vel[0] >= 0.0, "positive air friction must not reverse velocity");
+    }
+
+    #[test]
+    fn lobbed_grenade_arcs_bounces_with_restitution_and_friction_then_detonates() {
+        let mut pool = GrenadePool::new().with_floor_z(0.0);
+        let spec = GrenadeSpec {
+            damage: 250.0,
+            blast_radius_uu: 400.0,
+            fuse_time_s: 2.0,
+            element: VfxElement::Explosive,
+            delivery: GrenadeDelivery::Lobbed,
+            child_count: 0,
+        };
+        let id = pool
+            .throw_grenade([0.0, 0.0, 120.0], [1.0, 0.0, 0.0], spec)
+            .expect("lobbed grenade spawned");
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.active()[0].id, id);
+        assert!((pool.active()[0].vel[0] - GRENADE_LOB_FORWARD_SPEED_UU_S).abs() < 1e-3);
+        assert!((pool.active()[0].vel[2] - GRENADE_LOB_UP_SPEED_UU_S).abs() < 1e-3);
+
+        // Step through arc until at least one floor bounce occurs.
+        let mut bounced = false;
+        let mut pre_bounce_vx = GRENADE_LOB_FORWARD_SPEED_UU_S;
+        let mut events = Vec::new();
+        for _ in 0..120 {
+            let prev_bounces = pool.active().first().map_or(0, |g| g.bounce_count);
+            if let Some(g) = pool.active().first() {
+                if prev_bounces == 0 {
+                    pre_bounce_vx = g.vel[0];
+                }
+            }
+            events.extend(pool.step(1.0 / 60.0, &[], |_, _| None));
+            if let Some(g) = pool.active().first()
+                && g.bounce_count > prev_bounces
+                && !bounced
+            {
+                bounced = true;
+                // Friction 0.78 slowed horizontal velocity and restitution 0.45 flipped vz upward.
+                assert!((g.vel[0] - pre_bounce_vx * GRENADE_BOUNCE_FRICTION).abs() < 1e-2);
+                assert!(g.vel[2] > 0.0, "bounce must reflect vertical velocity upward");
+            }
+        }
+        assert!(bounced, "lobbed grenade must bounce off floor_z before 2.0 s fuse");
+        assert_eq!(events.len(), 1, "lobbed grenade must detonate once when fuse expires");
+        assert!(!events[0].is_child);
+        assert_eq!(events[0].element, VfxElement::Explosive);
+        assert!((events[0].damage - 250.0).abs() < 1e-4);
+        assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn longbow_grenade_teleports_to_ray_hit_or_max_range_and_fuses_on_impact() {
+        let mut pool = GrenadePool::new();
+        let spec = GrenadeSpec {
+            damage: 300.0,
+            blast_radius_uu: 350.0,
+            fuse_time_s: 0.4,
+            element: VfxElement::Shock,
+            delivery: GrenadeDelivery::Longbow,
+            child_count: 0,
+        };
+
+        // Case 1: world trace hits wall at x = 600.
+        pool.throw_grenade([0.0, 0.0, 80.0], [1.0, 0.0, 0.0], spec).expect("longbow spawned");
+        let early = pool.step(0.1, &[], |_from, _to| Some(([600.0, 0.0, 80.0], [-1.0, 0.0, 0.0])));
+        assert!(early.is_empty());
+        assert_eq!(pool.len(), 1);
+        assert!((pool.active()[0].pos[0] - 598.0).abs() < 1e-2, "longbow snaps right in front of hit wall");
+        assert!(pool.active()[0].landed);
+        let dets = pool.step(0.35, &[], |_, _| None);
+        assert_eq!(dets.len(), 1);
+        assert!((dets[0].pos[0] - 598.0).abs() < 1e-2);
+        assert_eq!(dets[0].element, VfxElement::Shock);
+
+        // Case 2: open sky teleports to max 2400 uu immediately.
+        pool.throw_grenade([10.0, 0.0, 50.0], [1.0, 0.0, 0.0], spec).expect("longbow sky spawned");
+        assert!((pool.active()[0].pos[0] - (10.0 + GRENADE_LONGBOW_RANGE_UU)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn homing_grenade_steers_toward_nearest_live_target() {
+        let mut pool = GrenadePool::new();
+        let spec = GrenadeSpec {
+            damage: 180.0,
+            blast_radius_uu: 300.0,
+            fuse_time_s: 2.0,
+            element: VfxElement::Corrosive,
+            delivery: GrenadeDelivery::Homing,
+            child_count: 0,
+        };
+        // Launch along +X while nearest target sits off to the right (+Y).
+        pool.throw_grenade([0.0, 0.0, 100.0], [1.0, 0.0, 0.0], spec).expect("homing spawned");
+        let targets = [[400.0, 400.0, 100.0], [2000.0, -2000.0, 100.0]];
+        for _ in 0..30 {
+            let _ = pool.step(1.0 / 60.0, &targets, |_, _| None);
+        }
+        assert_eq!(pool.len(), 1);
+        let g = &pool.active()[0];
+        assert!(g.pos[1] > 40.0, "homing grenade should steer toward +Y target, got y={}", g.pos[1]);
+        assert!(g.vel[1] > 100.0, "homing velocity should bend toward target, got vy={}", g.vel[1]);
+    }
+
+    #[test]
+    fn mirv_grenade_spawns_clamped_child_ring_with_045s_fuse_and_06x_damage() {
+        let mut pool = GrenadePool::new().with_floor_z(0.0);
+        let spec = GrenadeSpec {
+            damage: 200.0,
+            blast_radius_uu: 360.0,
+            fuse_time_s: 0.2,
+            element: VfxElement::Fire,
+            delivery: GrenadeDelivery::Mirv,
+            child_count: 10, // clamped to 6
+        };
+        pool.throw_grenade([0.0, 0.0, 100.0], [1.0, 0.0, 0.0], spec).expect("mirv spawned");
+
+        // Primary detonation spawns 6 children with 0.45s fuse and 0.6x damage (120.0).
+        let primary = pool.step(0.20, &[], |_, _| None);
+        assert_eq!(primary.len(), 1);
+        assert!(!primary[0].is_child);
+        assert!((primary[0].damage - 200.0).abs() < 1e-4);
+        assert_eq!(pool.len(), 6, "MIRV child_count=10 must clamp to 6 children");
+        let render = pool.active_render_positions();
+        assert_eq!(render.len(), 6);
+        assert!(render.iter().all(|(_, elem, is_child)| *elem == VfxElement::Fire && *is_child));
+        assert!(pool.active().iter().all(|c| (c.fuse_remaining_s - GRENADE_MIRV_CHILD_FUSE_S).abs() < 1e-4));
+
+        // After 0.45s all 6 children detonate with is_child = true and 0.6x damage, spawning no grandchildren.
+        let children = pool.step(0.46, &[], |_, _| None);
+        assert_eq!(children.len(), 6);
+        assert!(children.iter().all(|e| e.is_child && (e.damage - 120.0).abs() < 1e-4));
+        assert!(pool.is_empty());
+
+        // Minimum clamp: child_count = 0 clamps to 2 children.
+        let mut min_spec = spec;
+        min_spec.child_count = 0;
+        pool.throw_grenade([0.0, 0.0, 100.0], [1.0, 0.0, 0.0], min_spec);
+        let _ = pool.step(0.20, &[], |_, _| None);
+        assert_eq!(pool.len(), 2, "MIRV child_count=0 must clamp to 2 children");
+    }
+
+    #[test]
+    fn grenade_pool_bounds_active_count_and_guards_nan_inf_and_aoe_falloff() {
+        let mut pool = GrenadePool::new();
+        let spec = GrenadeSpec::default();
+        // Rejects non-finite origin/dir or zero dir.
+        assert!(pool.throw_grenade([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], spec).is_none());
+        assert!(pool.throw_grenade([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], spec).is_none());
+        assert!(pool.throw_grenade([0.0, 0.0, 0.0], [f32::INFINITY, 0.0, 0.0], spec).is_none());
+
+        // Bounded capacity caps at MAX_ACTIVE_GRENADES (24).
+        for i in 0..40 {
+            pool.throw_grenade([i as f32, 0.0, 80.0], [1.0, 0.0, 0.0], spec);
+        }
+        assert_eq!(pool.len(), MAX_ACTIVE_GRENADES);
+
+        // Non-finite or non-positive dt is a safe no-op.
+        assert!(pool.step(f32::NAN, &[], |_, _| None).is_empty());
+        assert!(pool.step(f32::INFINITY, &[], |_, _| None).is_empty());
+        assert!(pool.step(-0.1, &[], |_, _| None).is_empty());
+        assert!(pool.step(0.0, &[], |_, _| None).is_empty());
+        assert_eq!(pool.len(), MAX_ACTIVE_GRENADES);
+
+        // Linear AoE falloff: 1.0 at center -> 0.675 at half-radius -> 0.35 at edge -> 0.0 outside / NaN.
+        let det = GrenadeDetonationEvent {
+            pos: [100.0, 200.0, 50.0],
+            blast_radius_uu: 400.0,
+            damage: 200.0,
+            element: VfxElement::Slag,
+            shake_intensity: 1.0,
+            is_child: false,
+        };
+        assert!((grenade_aoe_damage(&det, [100.0, 200.0, 50.0]) - 200.0).abs() < 1e-4);
+        assert!((grenade_aoe_damage(&det, [300.0, 200.0, 50.0]) - 135.0).abs() < 1e-4);
+        assert!((grenade_aoe_damage(&det, [500.0, 200.0, 50.0]) - 70.0).abs() < 1e-4);
+        assert_eq!(grenade_aoe_damage(&det, [501.0, 200.0, 50.0]), 0.0);
+        assert_eq!(grenade_aoe_damage(&det, [f32::NAN, 200.0, 50.0]), 0.0);
     }
 }

@@ -88,6 +88,7 @@ use ow_world::pools::{Counters, after_counted_writes};
 use ow_world::world::{BalanceState, World};
 
 use crate::frame::rotator_axes;
+use crate::loadout::WeaponFamily;
 use crate::movement::collide::{CollisionWorld, Shape};
 use crate::movement::geom::{V3, add, dot, is_finite, normalize, scale, sub};
 use crate::projectiles::sweep_segment_world_and_pawns;
@@ -2219,6 +2220,322 @@ pub fn dispatch_combat_shot(
     Ok(outcomes)
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Aim Down Sights (ADS) & Melee Strike (lane WD1; UNVERIFIED host stand-in)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// ADS transition duration when raising sights, seconds (host stand-in, UNVERIFIED).
+pub const ADS_IN_DURATION_S: f32 = 0.14;
+
+/// ADS transition duration when lowering back to hip-fire, seconds (host stand-in, UNVERIFIED).
+pub const ADS_OUT_DURATION_S: f32 = 0.12;
+
+/// Spread multiplier at full ADS (`blend = 1.0`; `1.0` at hip; host stand-in, UNVERIFIED).
+pub const ADS_SPREAD_MIN_MULT: f32 = 0.28;
+
+/// Recoil multiplier at full ADS (`blend = 1.0`; `1.0` at hip; host stand-in, UNVERIFIED).
+pub const ADS_RECOIL_MIN_MULT: f32 = 0.62;
+
+/// Melee strike windup time before the active hit window opens, seconds (host stand-in, UNVERIFIED).
+pub const MELEE_WINDUP_S: f32 = 0.07;
+
+/// Melee strike recovery time after the hit window before another swing may start, seconds (host stand-in, UNVERIFIED).
+pub const MELEE_RECOVERY_S: f32 = 0.45;
+
+/// Total melee swing cycle duration (`MELEE_WINDUP_S + MELEE_RECOVERY_S`), seconds (host stand-in, UNVERIFIED).
+pub const MELEE_TOTAL_DURATION_S: f32 = MELEE_WINDUP_S + MELEE_RECOVERY_S;
+
+/// Melee strike reach in Unreal Units (host stand-in, UNVERIFIED).
+pub const MELEE_RANGE_UU: f32 = 185.0;
+
+/// Melee strike knockback impulse distance in Unreal Units (host stand-in, UNVERIFIED).
+pub const MELEE_KNOCKBACK_UU: f32 = 260.0;
+
+/// Level-1 base melee damage constant for [`melee_base_damage`] (host stand-in, UNVERIFIED).
+pub const MELEE_BASE_LEVEL1_DAMAGE: f32 = 20.0;
+
+/// Per-level exponential scaling base (`1.13^(level - 1)`) for [`melee_base_damage`] (host stand-in, UNVERIFIED).
+pub const MELEE_LEVEL_SCALE_BASE: f32 = 1.13;
+
+fn smoothstep_01(t: f32) -> f32 {
+    let x = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Smooth Aim Down Sights (ADS) zoom, spread, and recoil controller (lane WD1; **UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdsState {
+    pub aiming: bool,
+    /// Normalized ADS transition blend in `0.0..=1.0` (`0.0` = hip-fire, `1.0` = fully aimed).
+    pub blend: f32,
+    /// Target horizontal zoom FOV in degrees when fully aimed.
+    pub zoom_fov_deg: f32,
+}
+
+impl Default for AdsState {
+    fn default() -> Self {
+        Self::new(WeaponFamily::Pistol)
+    }
+}
+
+impl AdsState {
+    /// Creates an un-aimed [`AdsState`] initialized with the default zoom FOV for `family`.
+    pub fn new(family: WeaponFamily) -> Self {
+        Self {
+            aiming: false,
+            blend: 0.0,
+            zoom_fov_deg: Self::default_zoom_fov(family),
+        }
+    }
+
+    /// Default ADS zoom FOV in degrees for each Borderlands 2 weapon family (host stand-in, **UNVERIFIED**).
+    pub const fn default_zoom_fov(family: WeaponFamily) -> f32 {
+        match family {
+            WeaponFamily::SniperRifle => 28.0,
+            WeaponFamily::Launcher => 55.0,
+            WeaponFamily::AssaultRifle => 60.0,
+            WeaponFamily::Smg => 64.0,
+            WeaponFamily::Pistol => 68.0,
+            WeaponFamily::Shotgun => 72.0,
+        }
+    }
+
+    /// Updates [`AdsState::zoom_fov_deg`] to the default zoom FOV for `family`.
+    pub fn set_weapon_family(&mut self, family: WeaponFamily) {
+        self.zoom_fov_deg = Self::default_zoom_fov(family);
+    }
+
+    /// Sets an explicit zoom FOV in degrees (finite values clamped to `10.0..=120.0`).
+    pub fn set_zoom_fov_deg(&mut self, fov_deg: f32) {
+        if fov_deg.is_finite() {
+            self.zoom_fov_deg = fov_deg.clamp(10.0, 120.0);
+        }
+    }
+
+    /// Sets whether the player is currently holding/toggling Aim Down Sights.
+    pub fn set_aiming(&mut self, aiming: bool) {
+        self.aiming = aiming;
+    }
+
+    /// Advances [`AdsState::blend`] smoothly over `dt` seconds (`0.14 s` in, `0.12 s` out; NaN/Inf-safe).
+    pub fn step(&mut self, dt: f32) {
+        let cur = if self.blend.is_finite() { self.blend.clamp(0.0, 1.0) } else { 0.0 };
+        if !(dt.is_finite() && dt > 0.0) {
+            self.blend = cur;
+            return;
+        }
+        let next = if self.aiming {
+            cur + dt / ADS_IN_DURATION_S
+        } else {
+            cur - dt / ADS_OUT_DURATION_S
+        };
+        self.blend = if next.is_finite() { next.clamp(0.0, 1.0) } else { 0.0 };
+    }
+
+    /// Smoothstepped ADS blend weight in `0.0..=1.0`.
+    pub fn smooth_blend(&self) -> f32 {
+        smoothstep_01(self.blend)
+    }
+
+    /// Effective horizontal FOV in degrees, interpolating `base_fov_deg -> zoom_fov_deg` by smoothstep `blend`.
+    pub fn effective_fov_deg(&self, base_fov_deg: f32) -> f32 {
+        let base = if base_fov_deg.is_finite() && base_fov_deg > 0.0 {
+            base_fov_deg
+        } else {
+            90.0
+        };
+        let zoom = if self.zoom_fov_deg.is_finite() && self.zoom_fov_deg > 0.0 {
+            self.zoom_fov_deg
+        } else {
+            base
+        };
+        let s = self.smooth_blend();
+        base + (zoom - base) * s
+    }
+
+    /// Weapon spread multiplier: `1.0` at hip down to `0.28` at full ADS (**UNVERIFIED** host stand-in).
+    pub fn spread_multiplier(&self) -> f32 {
+        let s = self.smooth_blend();
+        1.0 + (ADS_SPREAD_MIN_MULT - 1.0) * s
+    }
+
+    /// Weapon recoil multiplier: `1.0` at hip down to `0.62` at full ADS (**UNVERIFIED** host stand-in).
+    pub fn recoil_multiplier(&self) -> f32 {
+        let s = self.smooth_blend();
+        1.0 + (ADS_RECOIL_MIN_MULT - 1.0) * s
+    }
+}
+
+/// Phase of a first-person melee strike (`V`) cycle (lane WD1; **UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MeleePhase {
+    #[default]
+    Ready,
+    Windup,
+    Active,
+    Recovery,
+}
+
+/// Strike event emitted once when a [`MeleeState`] transitions from windup into its active hit window
+/// (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeleeStrikeEvent {
+    pub range_uu: f32,
+    pub damage: f32,
+    pub knockback_uu: f32,
+    pub stagger: bool,
+}
+
+/// Clean-room Borderlands 2-style melee base damage formula (**UNVERIFIED** host stand-in):
+/// `20.0 * 1.13^(level - 1) * (1.0 + skill_melee_mult) * (1.0 + bladed_bonus)`.
+pub fn melee_base_damage(player_level: u8, skill_melee_mult: f32, bladed_bonus: f32) -> f32 {
+    let level = player_level.clamp(1, 80);
+    // Deterministic integer power loop (avoids libm `powi`/`powf` per rule N3).
+    let mut level_scale = 1.0_f64;
+    for _ in 1..level {
+        level_scale *= f64::from(MELEE_LEVEL_SCALE_BASE);
+    }
+    let skill = if skill_melee_mult.is_finite() {
+        f64::from(skill_melee_mult.max(0.0))
+    } else {
+        0.0
+    };
+    let bladed = if bladed_bonus.is_finite() {
+        f64::from(bladed_bonus.max(0.0))
+    } else {
+        0.0
+    };
+    let dmg = (f64::from(MELEE_BASE_LEVEL1_DAMAGE) * level_scale * (1.0 + skill) * (1.0 + bladed)) as f32;
+    if dmg.is_finite() && dmg >= 0.0 {
+        dmg
+    } else {
+        MELEE_BASE_LEVEL1_DAMAGE
+    }
+}
+
+/// First-person melee strike (`V`) state machine (lane WD1; **UNVERIFIED** host stand-in).
+///
+/// Lifecycle: `Ready` -> `trigger()` -> `Windup` (`0.07 s`) -> `Active` (emits [`MeleeStrikeEvent`] once) ->
+/// `Recovery` (`0.45 s`) -> `Ready`. Refuses overlapping swings while active.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeleeState {
+    pub active_phase: MeleePhase,
+    pub cooldown_remaining_s: f32,
+    /// Normalized swing progress in `0.0..=1.0` (`0.0` while `Ready`).
+    pub swing_t: f32,
+    pub hit_pending: bool,
+    elapsed_s: f32,
+    pending_damage: f32,
+    player_level: u8,
+}
+
+impl Default for MeleeState {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+impl MeleeState {
+    /// Creates a ready [`MeleeState`] for `player_level` (clamped to `1..=80`).
+    pub fn new(player_level: u8) -> Self {
+        Self {
+            active_phase: MeleePhase::Ready,
+            cooldown_remaining_s: 0.0,
+            swing_t: 0.0,
+            hit_pending: false,
+            elapsed_s: 0.0,
+            pending_damage: 0.0,
+            player_level: player_level.clamp(1, 80),
+        }
+    }
+
+    pub fn player_level(&self) -> u8 {
+        self.player_level
+    }
+
+    pub fn set_player_level(&mut self, player_level: u8) {
+        self.player_level = player_level.clamp(1, 80);
+    }
+
+    pub fn is_swinging(&self) -> bool {
+        self.active_phase != MeleePhase::Ready
+    }
+
+    /// Starts a melee strike using the stored `player_level`, `bonus_damage_mult` (skill melee bonus), and
+    /// `bladed_bonus` (e.g. `0.5` for a `+50%` bladed bayonet). Returns `false` if already swinging.
+    pub fn trigger(&mut self, bonus_damage_mult: f32, bladed_bonus: f32) -> bool {
+        self.trigger_at_level(self.player_level, bonus_damage_mult, bladed_bonus)
+    }
+
+    /// Starts a melee strike at an explicit `player_level` (`1..=80`). Returns `false` if already swinging.
+    pub fn trigger_at_level(&mut self, player_level: u8, bonus_damage_mult: f32, bladed_bonus: f32) -> bool {
+        if self.active_phase != MeleePhase::Ready || self.cooldown_remaining_s > 0.0 {
+            return false;
+        }
+        self.player_level = player_level.clamp(1, 80);
+        self.active_phase = MeleePhase::Windup;
+        self.elapsed_s = 0.0;
+        self.cooldown_remaining_s = MELEE_TOTAL_DURATION_S;
+        self.swing_t = 0.0;
+        self.hit_pending = true;
+        self.pending_damage = melee_base_damage(self.player_level, bonus_damage_mult, bladed_bonus);
+        true
+    }
+
+    /// Advances the melee swing by `dt` seconds (NaN/Inf-safe). Emits [`MeleeStrikeEvent`] exactly once when windup
+    /// (`0.07 s`) finishes and the active hit window opens.
+    pub fn step(&mut self, dt: f32) -> Option<MeleeStrikeEvent> {
+        if !(dt.is_finite() && dt > 0.0) {
+            return None;
+        }
+        if self.active_phase == MeleePhase::Ready {
+            self.cooldown_remaining_s = 0.0;
+            self.swing_t = 0.0;
+            self.hit_pending = false;
+            return None;
+        }
+
+        self.elapsed_s += dt;
+        self.cooldown_remaining_s = (MELEE_TOTAL_DURATION_S - self.elapsed_s).max(0.0);
+
+        if self.elapsed_s < MELEE_WINDUP_S {
+            self.active_phase = MeleePhase::Windup;
+            self.swing_t = (self.elapsed_s / MELEE_TOTAL_DURATION_S).clamp(0.0, 1.0);
+            return None;
+        }
+
+        let mut strike = None;
+        if self.hit_pending {
+            self.hit_pending = false;
+            strike = Some(MeleeStrikeEvent {
+                range_uu: MELEE_RANGE_UU,
+                damage: self.pending_damage,
+                knockback_uu: MELEE_KNOCKBACK_UU,
+                stagger: true,
+            });
+            if self.elapsed_s < MELEE_TOTAL_DURATION_S {
+                self.active_phase = MeleePhase::Active;
+                self.swing_t = (self.elapsed_s / MELEE_TOTAL_DURATION_S).clamp(0.0, 1.0);
+                return strike;
+            }
+        }
+
+        if self.elapsed_s < MELEE_TOTAL_DURATION_S {
+            self.active_phase = MeleePhase::Recovery;
+            self.swing_t = (self.elapsed_s / MELEE_TOTAL_DURATION_S).clamp(0.0, 1.0);
+        } else {
+            self.active_phase = MeleePhase::Ready;
+            self.cooldown_remaining_s = 0.0;
+            self.swing_t = 0.0;
+            self.elapsed_s = 0.0;
+            self.hit_pending = false;
+        }
+
+        strike
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -2527,5 +2844,104 @@ mod firing_profile_tests {
         assert_eq!(s.projectile_speed_mult, 0.1);
         assert_eq!(s.crit_damage_mult, 1.0);
         assert_eq!(s.elemental_chance_mult, 10.0);
+    }
+
+    #[test]
+    fn ads_state_smooth_transition_family_zoom_fov_and_multipliers() {
+        assert_eq!(AdsState::default_zoom_fov(WeaponFamily::SniperRifle), 28.0);
+        assert_eq!(AdsState::default_zoom_fov(WeaponFamily::Launcher), 55.0);
+        assert_eq!(AdsState::default_zoom_fov(WeaponFamily::AssaultRifle), 60.0);
+        assert_eq!(AdsState::default_zoom_fov(WeaponFamily::Smg), 64.0);
+        assert_eq!(AdsState::default_zoom_fov(WeaponFamily::Pistol), 68.0);
+        assert_eq!(AdsState::default_zoom_fov(WeaponFamily::Shotgun), 72.0);
+
+        let mut ads = AdsState::new(WeaponFamily::SniperRifle);
+        assert!(!ads.aiming);
+        assert_eq!(ads.blend, 0.0);
+        assert!((ads.effective_fov_deg(90.0) - 90.0).abs() < 1e-4);
+        assert!((ads.spread_multiplier() - 1.0).abs() < 1e-4);
+        assert!((ads.recoil_multiplier() - 1.0).abs() < 1e-4);
+
+        // Halfway in (0.07 s of 0.14 s) -> blend == 0.5, smoothstep(0.5) == 0.5.
+        ads.set_aiming(true);
+        ads.step(0.07);
+        assert!((ads.blend - 0.5).abs() < 1e-4);
+        assert!((ads.effective_fov_deg(90.0) - 59.0).abs() < 1e-3);
+        assert!((ads.spread_multiplier() - 0.64).abs() < 1e-3);
+        assert!((ads.recoil_multiplier() - 0.81).abs() < 1e-3);
+
+        // Full ADS after another 0.07 s -> blend == 1.0.
+        ads.step(0.07);
+        assert!((ads.blend - 1.0).abs() < 1e-5);
+        assert!((ads.effective_fov_deg(90.0) - 28.0).abs() < 1e-4);
+        assert!((ads.spread_multiplier() - 0.28).abs() < 1e-4);
+        assert!((ads.recoil_multiplier() - 0.62).abs() < 1e-4);
+
+        // NaN/Inf/negative dt are safe no-ops.
+        ads.step(f32::NAN);
+        ads.step(f32::INFINITY);
+        ads.step(-1.0);
+        assert!((ads.blend - 1.0).abs() < 1e-5);
+
+        // Release ADS: 0.06 s of 0.12 s -> blend == 0.5; another 0.06 s -> 0.0.
+        ads.set_aiming(false);
+        ads.step(0.06);
+        assert!((ads.blend - 0.5).abs() < 1e-4);
+        ads.step(0.06);
+        assert!((ads.blend - 0.0).abs() < 1e-5);
+        assert!((ads.effective_fov_deg(90.0) - 90.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn melee_state_windup_hit_window_recovery_and_damage_scaling() {
+        // Level 1 base = 20.0; level 10 = 20 * 1.13^9; skill +50% and bladed +100% multiply cleanly.
+        assert!((melee_base_damage(1, 0.0, 0.0) - 20.0).abs() < 1e-4);
+        let mut scale_9 = 1.0_f64;
+        for _ in 0..9 {
+            scale_9 *= f64::from(MELEE_LEVEL_SCALE_BASE);
+        }
+        let expected_lv10 = (20.0_f64 * scale_9 * 1.5 * 2.0) as f32;
+        assert!((melee_base_damage(10, 0.5, 1.0) - expected_lv10).abs() < 1e-3);
+        assert!((melee_base_damage(0, f32::NAN, -5.0) - 20.0).abs() < 1e-4);
+
+        let mut melee = MeleeState::new(10);
+        assert_eq!(melee.active_phase, MeleePhase::Ready);
+        assert!(!melee.is_swinging());
+        assert!(melee.trigger(0.5, 1.0));
+        assert_eq!(melee.active_phase, MeleePhase::Windup);
+        assert!(melee.hit_pending);
+        assert!(melee.is_swinging());
+        // Cannot re-trigger while swinging.
+        assert!(!melee.trigger(0.5, 1.0));
+
+        // During windup (< 0.07 s): no strike event yet.
+        assert!(melee.step(0.04).is_none());
+        assert_eq!(melee.active_phase, MeleePhase::Windup);
+        assert!(melee.swing_t > 0.0 && melee.swing_t < 0.2);
+
+        // Crossing 0.07 s opens active hit window and emits MeleeStrikeEvent once.
+        let strike = melee.step(0.04).expect("strike emitted after windup");
+        assert_eq!(melee.active_phase, MeleePhase::Active);
+        assert!(!melee.hit_pending);
+        assert!((strike.range_uu - 185.0).abs() < 1e-4);
+        assert!((strike.knockback_uu - 260.0).abs() < 1e-4);
+        assert!(strike.stagger);
+        assert!((strike.damage - expected_lv10).abs() < 1e-3);
+
+        // Subsequent steps enter Recovery and emit no second strike; trigger stays refused.
+        assert!(melee.step(0.10).is_none());
+        assert_eq!(melee.active_phase, MeleePhase::Recovery);
+        assert!(!melee.trigger(0.0, 0.0));
+
+        // Non-finite dt is a safe no-op.
+        assert!(melee.step(f32::NAN).is_none());
+        assert_eq!(melee.active_phase, MeleePhase::Recovery);
+
+        // Finish remaining recovery (total 0.52 s = 0.07 + 0.45) -> returns to Ready and allows next swing.
+        assert!(melee.step(0.40).is_none());
+        assert_eq!(melee.active_phase, MeleePhase::Ready);
+        assert_eq!(melee.swing_t, 0.0);
+        assert_eq!(melee.cooldown_remaining_s, 0.0);
+        assert!(melee.trigger(0.0, 0.0));
     }
 }
