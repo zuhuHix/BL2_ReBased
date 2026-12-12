@@ -1,0 +1,1998 @@
+//! Owner: lane P1-FAST-TRAVEL-STATION-AND-MENU.
+//! Native Borderlands 2 Scaleform `UI_FastTravelStation.FastTravelStation` movie driver for
+//! `ow-host` over embedded Ruffle 0.7.1 (`crate::ui::RuffleMoviePlayer`) using
+//! `ow_assets::swf_movie::FastTravelSwfBundle`.
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon). Built cleanly from direct local observation of
+//! `UI_FastTravelStation.FastTravelStation` extracted from `Sanctuary_P.upk`:
+//! - Stage: `950x665`, 24 fps, 11 frames. Root frame labels: `"intro"` (2), `"teleport"` (3),
+//!   `"registration"` (4), `"outro"` (6).
+//! - Root frame 3 (`"teleport"`): places `teleport` (`FastTravelClip`, `_yrotation = 6.0`) and
+//!   `sway` (`sway - missions`), plus `ring` (`ring of unification`), and triggers CLIK `tweenFrom`
+//!   intro tweens on `teleport.listPanel`, `teleport.locationMissions`, and `teleport.maps`
+//!   (`_z = -20000`, `_alpha = 0`). Calling `tweenEnd(true)` on those clips during boot/sync
+//!   prevents release builds from freezing mid-tween.
+//! - `teleport` (`FastTravelClip`):
+//!   - `fastTravelTab` (`EditText`): header (`FAST TRAVEL`).
+//!   - `listPanel` (`LocationListPanel` / `ScrollingList`): `header` (`EditText`), 13 visible
+//!     rows `sel1..sel13` (`LocationListItemRenderer` with `textField`, `focusIndicator`,
+//!     `currentLocationAndWaypoint`), `selectedIndex`, `scrollPosition`, `moreUp`, `moreDown`,
+//!     `pcSortButton`, `training`.
+//!   - `locationMissions` (`LocationMissions`): `headerText` (`EditText`), `line1..line4`
+//!     (`EllipsisTextBox`), `missionIcon1..missionIcon4` (frames `"turnIn"`, `"new"`,
+//!     `"inProgress"`, `"inprogressMission"`, `"more"`, `"none"`), `bkgd` (`tweenTo` on resize).
+//!   - `maps` (`MapLocations`): `bkgd2` and Pandora map location blob clips (`MapLocationBlob`:
+//!     `markAsCurrentLocation`, `markAsCurrentWaypoint`, `selected`, `disabled`) plus
+//!     `setSelectedMapLocation(name)` and `setCurrentWaypointLocation(name)`.
+//!   - `tooltips.tooltips` (`EditText`): footer tooltip bar (`#A4E8F3`, `SIZE="15"`).
+//!   - `pcCloseButton` (`closeButton`): close button.
+//!   - AS2 methods: `setLocationData(displayNames, outpostNames, currentIdx, waypointIdx)`,
+//!     `cacheLocationMissionData(locationIdx, missionNames, missionTypes)`,
+//!     `setSortMode(sortMode, header)`.
+//!
+//! **Verification status (`AGENTS.md` rule 7):**
+//! - Clip hierarchy, frame labels, `_yrotation = 6.0`, `missionIconNames` indices `0..=5`, and
+//!   AS2 method names were observed directly on the installed `UI_FastTravelStation.FastTravelStation`
+//!   SWF.
+//! - All host presentation/layout calibrations (ring opacity `32`, fallback stage hit rects,
+//!   tooltip HTML formatting, alphabetical display ordering, pointer hover/click mapping, and
+//!   `tweenEnd(true)` forcing) are **UNVERIFIED** in the running game.
+//! - Per `AGENTS.md` rule 1, no game-derived location names, mission prose, or SWF bytes are
+//!   embedded in this module; all locations and missions are supplied at runtime via
+//!   [`FastTravelMenuState`], and unit tests use clean-room synthetic SWFs only (rule 9).
+
+use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
+
+use crate::inventory_movie::escape_flash_html;
+use crate::inventory_movie::status_tabs::point_in_rect;
+use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
+
+/// Clean-room verification record note for this module.
+pub const FAST_TRAVEL_MOVIE_RECORD: &str =
+    "observed UI_FastTravelStation.FastTravelStation clip hierarchy & FastTravelClip AS2 API; UNVERIFIED in running game";
+
+/// Reference stage width in pixels matching `FastTravelStation.swf` (`950x665`).
+pub const FAST_TRAVEL_STAGE_WIDTH: f64 = 950.0;
+
+/// Reference stage height in pixels matching `FastTravelStation.swf` (`950x665`).
+pub const FAST_TRAVEL_STAGE_HEIGHT: f64 = 665.0;
+
+/// Maximum pre-warm frames stepped at 24 fps while booting `FastTravelStation.swf`
+/// (`UNVERIFIED` host bound).
+pub const FAST_TRAVEL_PREWARM_FRAMES: u32 = 32;
+
+/// Default settle frames stepped after boot or state changes before returning to 0-render idle
+/// caching (`UNVERIFIED` host choice).
+pub const FAST_TRAVEL_SETTLE_FRAMES: u8 = 4;
+
+/// Default Y-axis 3D tilt in degrees (`teleport._yrotation = 6` observed in root frame 3 DoAction;
+/// `UNVERIFIED` in the running game).
+pub const DEFAULT_FAST_TRAVEL_Y_ROTATION_DEG: f64 = 6.0;
+
+/// Number of visible location rows (`sel1..sel13`) in `LocationListPanel`.
+pub const FAST_TRAVEL_VISIBLE_ROWS: usize = 13;
+
+/// Maximum mission lines (`line1..line4`) in `LocationMissions`.
+pub const FAST_TRAVEL_MAX_MISSION_LINES: usize = 4;
+
+/// Opacity (`_alpha`) applied to the decorative background `ring` (`UNVERIFIED` host calibration).
+const FAST_TRAVEL_RING_ALPHA: f64 = 32.0;
+
+/// Universal footer tooltip colour and size (`#A4E8F3` at `SIZE="15"`, matching StatusMenu /
+/// Vendor / Pause menus; layout inside `FastTravelStation` remains `UNVERIFIED`).
+const TOOLTIP_COLOR: &str = "#A4E8F3";
+const TOOLTIP_SIZE: u32 = 15;
+
+/// Fallback `950x665` stage-space hitboxes used only when a synthetic mock SWF has no vector
+/// geometry for `getBounds(_root)` (`UNVERIFIED` host layout calibration).
+const FALLBACK_LIST_X0: f32 = 60.0;
+const FALLBACK_LIST_X1: f32 = 360.0;
+const FALLBACK_LIST_Y0: f32 = 135.0;
+const FALLBACK_LIST_ROW_PITCH: f32 = 24.0;
+const FALLBACK_LIST_ROW_HEIGHT: f32 = 21.0;
+const FALLBACK_SORT_RECT: [f32; 4] = [318.0, 96.0, 360.0, 124.0];
+const FALLBACK_CLOSE_RECT: [f32; 4] = [855.0, 42.0, 905.0, 82.0];
+
+// ------------------------------------------------------------------------------------------------ state & action types
+
+/// Sorting mode for the Fast Travel location list (`FastTravelClip.SORT_GAME = 0`,
+/// `FastTravelClip.SORT_ALPHABETICAL = 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastTravelSortMode {
+    GameOrder,
+    Alphabetical,
+}
+
+impl FastTravelSortMode {
+    /// Observed Scaleform constant (`SORT_GAME = 0`, `SORT_ALPHABETICAL = 1`).
+    pub const fn swf_code(self) -> f64 {
+        match self {
+            FastTravelSortMode::GameOrder => 0.0,
+            FastTravelSortMode::Alphabetical => 1.0,
+        }
+    }
+
+    /// Toggles between [`Self::GameOrder`] and [`Self::Alphabetical`].
+    pub const fn toggled(self) -> Self {
+        match self {
+            FastTravelSortMode::GameOrder => FastTravelSortMode::Alphabetical,
+            FastTravelSortMode::Alphabetical => FastTravelSortMode::GameOrder,
+        }
+    }
+
+    /// Concise list-panel sort indicator appended to the list header (`UNVERIFIED` wording).
+    pub const fn header_suffix(self) -> &'static str {
+        match self {
+            FastTravelSortMode::GameOrder => "LOCATIONS",
+            FastTravelSortMode::Alphabetical => "LOCATIONS (A-Z)",
+        }
+    }
+}
+
+/// Mission icon type index inside `FastTravelClip.missionIconNames` (`0..=5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastTravelMissionIcon {
+    /// `0` -> `"turnIn"` (`#66FF00`)
+    TurnIn,
+    /// `1` -> `"new"` (`#97B8BD`)
+    New,
+    /// `2` -> `"inProgress"` (`#D27E02`)
+    InProgress,
+    /// `3` -> `"inprogressMission"` (`#D27E02`)
+    InProgressPlot,
+    /// `4` -> `"more"` (`#6699CC`)
+    More,
+    /// `5` -> `"none"` (`#FFFFFF`)
+    None,
+}
+
+impl FastTravelMissionIcon {
+    /// Observed index into `FastTravelClip.missionIconNames` / `missionTextColors`.
+    pub const fn swf_index(self) -> f64 {
+        match self {
+            FastTravelMissionIcon::TurnIn => 0.0,
+            FastTravelMissionIcon::New => 1.0,
+            FastTravelMissionIcon::InProgress => 2.0,
+            FastTravelMissionIcon::InProgressPlot => 3.0,
+            FastTravelMissionIcon::More => 4.0,
+            FastTravelMissionIcon::None => 5.0,
+        }
+    }
+
+    /// Observed `missionIcon1..4` frame label inside `LocationMissions`.
+    pub const fn frame_label(self) -> &'static str {
+        match self {
+            FastTravelMissionIcon::TurnIn => "turnIn",
+            FastTravelMissionIcon::New => "new",
+            FastTravelMissionIcon::InProgress => "inProgress",
+            FastTravelMissionIcon::InProgressPlot => "inprogressMission",
+            FastTravelMissionIcon::More => "more",
+            FastTravelMissionIcon::None => "none",
+        }
+    }
+
+    /// Observed `FastTravelClip.missionTextColors` RGB integer (`0xRRGGBB`).
+    pub const fn text_color(self) -> u32 {
+        match self {
+            FastTravelMissionIcon::TurnIn => 0x66FF00,
+            FastTravelMissionIcon::New => 0x97B8BD,
+            FastTravelMissionIcon::InProgress => 0xD27E02,
+            FastTravelMissionIcon::InProgressPlot => 0xD27E02,
+            FastTravelMissionIcon::More => 0x6699CC,
+            FastTravelMissionIcon::None => 0xFFFFFF,
+        }
+    }
+}
+
+/// One mission shown in the bottom-left `WHILE YOU'RE THERE...` panel for a location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastTravelMissionEntry {
+    pub title: String,
+    pub icon: FastTravelMissionIcon,
+}
+
+/// One discovered Fast Travel destination supplied at runtime to [`FastTravelMenuState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastTravelLocationEntry {
+    /// Logical destination identifier (e.g. station def path or map identifier).
+    pub id: String,
+    /// Localized display name shown in the `LOCATIONS` list.
+    pub display_name: String,
+    /// Map location clip name inside `teleport.maps` (e.g. `"Sanctuary"`).
+    pub outpost_name: String,
+    /// Optional campaign / DLC grouping header.
+    pub category: String,
+    /// True when the player is currently standing at this location (shows current-location diamond).
+    pub is_current: bool,
+    /// True when the player's currently tracked mission points to this location.
+    pub is_waypoint: bool,
+    /// Active or undiscovered missions at this location (shown in `locationMissions`).
+    pub missions: Vec<FastTravelMissionEntry>,
+}
+
+/// Action emitted when the player confirms a Fast Travel destination or clicks a control.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FastTravelAction {
+    /// Travel to the selected destination.
+    Travel {
+        location_index: usize,
+        location_id: String,
+        outpost_name: String,
+        display_name: String,
+    },
+    /// Player confirmed the location they are already standing in.
+    AlreadyHere {
+        location_index: usize,
+        location_id: String,
+    },
+    /// Sort mode toggled via `[Q]` or `pcSortButton`.
+    ToggleSort(FastTravelSortMode),
+    /// Close the Fast Travel menu (`[Escape]` or `pcCloseButton`).
+    Close,
+}
+
+/// Plain-data Fast Travel Menu state synchronized into [`Bl2FastTravelMovieDriver`].
+///
+/// Contains zero hardcoded game prose; callers supply discovered locations and missions at runtime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastTravelMenuState {
+    pub open: bool,
+    pub selected: usize,
+    pub sort_mode: FastTravelSortMode,
+    pub category_header: String,
+    pub locations: Vec<FastTravelLocationEntry>,
+    pub status_note: Option<String>,
+}
+
+impl Default for FastTravelMenuState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            selected: 0,
+            sort_mode: FastTravelSortMode::GameOrder,
+            category_header: String::new(),
+            locations: Vec::new(),
+            status_note: None,
+        }
+    }
+}
+
+impl FastTravelMenuState {
+    /// Moves [`Self::selected`] by `delta` (`-1` up, `+1` down) with wrap-around via `rem_euclid`.
+    pub fn move_selection(&mut self, delta: i32) {
+        if self.locations.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        let len = self.locations.len() as i64;
+        let cur = self.selected.min(self.locations.len() - 1) as i64;
+        self.selected = (cur + i64::from(delta)).rem_euclid(len) as usize;
+    }
+
+    /// Toggles [`Self::sort_mode`] between game order and alphabetical order.
+    pub fn toggle_sort(&mut self) -> FastTravelSortMode {
+        self.sort_mode = self.sort_mode.toggled();
+        self.sort_mode
+    }
+
+    /// Returns the currently selected [`FastTravelLocationEntry`], clamping safely if `locations`
+    /// shrank.
+    pub fn selected_location(&self) -> Option<&FastTravelLocationEntry> {
+        if self.locations.is_empty() {
+            return None;
+        }
+        let idx = self.selected.min(self.locations.len() - 1);
+        self.locations.get(idx)
+    }
+
+    /// Activates the currently selected destination, returning [`FastTravelAction::AlreadyHere`]
+    /// if the player is already there or [`FastTravelAction::Travel`] otherwise.
+    pub fn activate_selected(&self) -> Option<FastTravelAction> {
+        if self.locations.is_empty() {
+            return None;
+        }
+        let idx = self.selected.min(self.locations.len() - 1);
+        let loc = self.locations.get(idx)?;
+        if loc.is_current {
+            Some(FastTravelAction::AlreadyHere {
+                location_index: idx,
+                location_id: loc.id.clone(),
+            })
+        } else {
+            Some(FastTravelAction::Travel {
+                location_index: idx,
+                location_id: loc.id.clone(),
+                outpost_name: loc.outpost_name.clone(),
+                display_name: loc.display_name.clone(),
+            })
+        }
+    }
+
+    /// Returns the indices into [`Self::locations`] in the display order dictated by
+    /// [`Self::sort_mode`].
+    pub fn display_order_indices(&self) -> Vec<usize> {
+        let mut indices: Vec<usize> = (0..self.locations.len()).collect();
+        if self.sort_mode == FastTravelSortMode::Alphabetical {
+            indices.sort_by(|&a, &b| {
+                let da = self.locations[a].display_name.to_ascii_lowercase();
+                let db = self.locations[b].display_name.to_ascii_lowercase();
+                da.cmp(&db).then_with(|| a.cmp(&b))
+            });
+        }
+        indices
+    }
+}
+
+/// Interactive click / hover target inside `UI_FastTravelStation.FastTravelStation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastTravelClickTarget {
+    /// A row in `teleport.listPanel` (`location_index` into `state.locations`).
+    LocationRow(usize),
+    /// A Pandora world-map pin in `teleport.maps` (`location_index` into `state.locations`).
+    MapPin(usize),
+    /// The sort toggle button (`teleport.listPanel.pcSortButton`).
+    SortButton,
+    /// The close button (`teleport.pcCloseButton`).
+    CloseButton,
+}
+
+/// One projected `950x665` stage-space hitbox tracked by [`Bl2FastTravelMovieDriver`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FastTravelHitRect {
+    pub target: FastTravelClickTarget,
+    pub screen_rect: [f32; 4],
+}
+
+/// Diagnostic summary of clips discovered during [`Bl2FastTravelMovieDriver::boot`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FastTravelBootReport {
+    pub has_teleport: bool,
+    pub has_list_panel: bool,
+    pub has_location_missions: bool,
+    pub has_maps: bool,
+    pub has_tooltips: bool,
+    pub has_close_button: bool,
+    pub has_sort_button: bool,
+}
+
+// ------------------------------------------------------------------------------------------------ pure formatting helpers
+
+/// Formats the universal `#A4E8F3` `SIZE="15"` footer tooltip HTML bar for `teleport.tooltips.tooltips`
+/// (`UNVERIFIED` host wording).
+pub fn format_fast_travel_tooltip_html(status_note: Option<&str>) -> String {
+    let base = "[Enter] Travel   [Escape] Close   [Q] Sort";
+    let bar = match status_note.filter(|s| !s.trim().is_empty()) {
+        Some(note) => format!("{note}   |   {base}"),
+        None => base.to_string(),
+    };
+    format!(
+        "<p align=\"center\"><font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"{TOOLTIP_COLOR}\">{}</font></p>",
+        escape_flash_html(&bar)
+    )
+}
+
+/// Formats the left-panel list header (`teleport.listPanel.header`) from category & sort mode
+/// (`UNVERIFIED` host layout).
+pub fn format_fast_travel_list_header(category: &str, sort_mode: FastTravelSortMode) -> String {
+    let cat = category.trim();
+    if cat.is_empty() {
+        sort_mode.header_suffix().to_string()
+    } else if sort_mode == FastTravelSortMode::Alphabetical {
+        format!("{cat} (A-Z)")
+    } else {
+        cat.to_string()
+    }
+}
+
+/// Computes the top scroll index for a list of `row_count` items with `visible_rows` slots keeping
+/// `selected` visible (`UNVERIFIED`).
+pub fn fast_travel_scroll_top(
+    row_count: usize,
+    selected: usize,
+    previous_top: usize,
+    visible_rows: usize,
+) -> usize {
+    if visible_rows == 0 || row_count == 0 {
+        return 0;
+    }
+    let max_top = row_count.saturating_sub(visible_rows);
+    let mut top = previous_top.min(max_top);
+    let sel = selected.min(row_count.saturating_sub(1));
+    if sel < top {
+        top = sel;
+    } else if sel >= top.saturating_add(visible_rows) {
+        top = sel.saturating_add(1).saturating_sub(visible_rows);
+    }
+    top
+}
+
+fn hash_fast_travel_state(state: &FastTravelMenuState) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&mut h, &[u8::from(state.open)]);
+    mix(&mut h, &(state.selected as u64).to_le_bytes());
+    mix(
+        &mut h,
+        &[match state.sort_mode {
+            FastTravelSortMode::GameOrder => 0,
+            FastTravelSortMode::Alphabetical => 1,
+        }],
+    );
+    mix(&mut h, state.category_header.as_bytes());
+    mix(&mut h, &[0xff]);
+    mix(&mut h, &(state.locations.len() as u64).to_le_bytes());
+    for loc in &state.locations {
+        mix(&mut h, loc.id.as_bytes());
+        mix(&mut h, &[0xfe]);
+        mix(&mut h, loc.display_name.as_bytes());
+        mix(&mut h, &[0xfe]);
+        mix(&mut h, loc.outpost_name.as_bytes());
+        mix(&mut h, &[0xfe]);
+        mix(&mut h, loc.category.as_bytes());
+        mix(&mut h, &[u8::from(loc.is_current), u8::from(loc.is_waypoint)]);
+        mix(&mut h, &(loc.missions.len() as u64).to_le_bytes());
+        for m in &loc.missions {
+            mix(&mut h, m.title.as_bytes());
+            mix(&mut h, &[m.icon.swf_index() as u8]);
+        }
+    }
+    if let Some(ref note) = state.status_note {
+        mix(&mut h, &[1]);
+        mix(&mut h, note.as_bytes());
+    } else {
+        mix(&mut h, &[0]);
+    }
+    h
+}
+
+fn hash_location_catalog(state: &FastTravelMenuState) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&mut h, &(state.locations.len() as u64).to_le_bytes());
+    for loc in &state.locations {
+        mix(&mut h, loc.id.as_bytes());
+        mix(&mut h, &[0xfe]);
+        mix(&mut h, loc.display_name.as_bytes());
+        mix(&mut h, &[0xfe]);
+        mix(&mut h, loc.outpost_name.as_bytes());
+        mix(&mut h, &[u8::from(loc.is_current), u8::from(loc.is_waypoint)]);
+        mix(&mut h, &(loc.missions.len() as u64).to_le_bytes());
+        for m in &loc.missions {
+            mix(&mut h, m.title.as_bytes());
+            mix(&mut h, &[m.icon.swf_index() as u8]);
+        }
+    }
+    h
+}
+
+// ------------------------------------------------------------------------------------------------ Bl2FastTravelMovieDriver
+
+/// Stateful diff-pushing Scaleform driver for Borderlands 2's native
+/// `UI_FastTravelStation.FastTravelStation` menu running inside [`RuffleMoviePlayer`].
+pub struct Bl2FastTravelMovieDriver {
+    movie: MovieHandle,
+    booted: bool,
+    boot_report: FastTravelBootReport,
+    tilt: Menu3dTilt,
+    scroll_top: usize,
+    hovered: Option<FastTravelClickTarget>,
+    hit_rects: Vec<FastTravelHitRect>,
+    last_catalog_hash: Option<u64>,
+    last_sort_mode: Option<FastTravelSortMode>,
+    last_state_hash: Option<u64>,
+    settle_frames_remaining: u8,
+    last_frames_stepped: u64,
+    avm_calls_total: u64,
+}
+
+impl Bl2FastTravelMovieDriver {
+    /// Creates a new driver bound to a loaded `UI_FastTravelStation/FastTravelStation.swf`
+    /// [`MovieHandle`].
+    pub fn new(movie: MovieHandle) -> Self {
+        Self {
+            movie,
+            booted: false,
+            boot_report: FastTravelBootReport::default(),
+            tilt: Menu3dTilt::from_movie_pose(
+                DEFAULT_FAST_TRAVEL_Y_ROTATION_DEG,
+                FAST_TRAVEL_STAGE_WIDTH * 0.5,
+                FAST_TRAVEL_STAGE_HEIGHT * 0.5,
+            ),
+            scroll_top: 0,
+            hovered: None,
+            hit_rects: Vec::new(),
+            last_catalog_hash: None,
+            last_sort_mode: None,
+            last_state_hash: None,
+            settle_frames_remaining: 0,
+            last_frames_stepped: 0,
+            avm_calls_total: 0,
+        }
+    }
+
+    /// Underlying [`MovieHandle`] driven by this Fast Travel driver.
+    pub const fn movie(&self) -> MovieHandle {
+        self.movie
+    }
+
+    /// True once [`Self::boot`] has succeeded.
+    pub const fn is_booted(&self) -> bool {
+        self.booted
+    }
+
+    /// Clip availability detected during [`Self::boot`].
+    pub const fn boot_report(&self) -> FastTravelBootReport {
+        self.boot_report
+    }
+
+    /// Current stage-space 3D perspective tilt (`teleport._yrotation`, default `6.0 deg`).
+    pub const fn menu_tilt(&self) -> Menu3dTilt {
+        self.tilt
+    }
+
+    /// True while booting or settling before returning to 0-render idle caching.
+    pub const fn needs_settle_frames(&self) -> bool {
+        !self.booted || self.settle_frames_remaining > 0
+    }
+
+    /// Cumulative AVM1 bridge calls issued by this driver (used by diff-skip unit tests).
+    pub const fn avm_calls_total(&self) -> u64 {
+        self.avm_calls_total
+    }
+
+    /// Currently projected `950x665` stage-space hitboxes.
+    pub fn hit_rects(&self) -> &[FastTravelHitRect] {
+        &self.hit_rects
+    }
+
+    /// Most recently hovered interactive target from [`Self::pointer_move`].
+    pub const fn hovered_target(&self) -> Option<FastTravelClickTarget> {
+        self.hovered
+    }
+
+    /// Boots `FastTravelStation.swf` safely within [`FAST_TRAVEL_PREWARM_FRAMES`], jumps to the
+    /// `"teleport"` frame (frame 3), forces all CLIK intro tweens to completion via
+    /// `tweenEnd(true)` so release builds never freeze mid-tween, softens `ring`, hides
+    /// `listPanel.training`, and probes all clips gracefully without panicking if optional clips
+    /// are absent in synthetic mocks.
+    pub fn boot(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<FastTravelBootReport, MovieError> {
+        if self.booted {
+            return Ok(self.boot_report);
+        }
+
+        let mut loaded_ok = false;
+        for _ in 0..FAST_TRAVEL_PREWARM_FRAMES {
+            let total = self.get_number(player, "_totalframes")?;
+            let loaded = self.get_number(player, "_framesloaded")?;
+            if total.is_finite() && total > 0.0 && loaded.is_finite() && loaded >= total {
+                loaded_ok = true;
+                break;
+            }
+            let _ = player.advance(self.movie, 1.0 / 24.0)?;
+        }
+        if !loaded_ok {
+            return Err(MovieError::Backend(
+                "FastTravelStation movie did not finish loading frames within boot budget"
+                    .to_string(),
+            ));
+        }
+
+        // Advance to frame `"teleport"` (frame 3 in real `FastTravelStation.swf`).
+        let total = self.get_number(player, "_totalframes")?;
+        if total.is_finite() && total >= 3.0 {
+            let _ = self.invoke_raw(
+                player,
+                "gotoAndStop",
+                &[AsValue::String("teleport".to_string())],
+            );
+            let _ = player.advance(self.movie, 1.0 / 24.0)?;
+            if !self.clip_exists(player, "teleport")? {
+                let _ = self.invoke_raw(player, "gotoAndStop", &[AsValue::Number(3.0)]);
+                let _ = player.advance(self.movie, 1.0 / 24.0)?;
+            }
+        }
+
+        let has_teleport = self.clip_exists(player, "teleport")?;
+        let has_list_panel = has_teleport && self.clip_exists(player, "teleport.listPanel")?;
+        let has_location_missions =
+            has_teleport && self.clip_exists(player, "teleport.locationMissions")?;
+        let has_maps = has_teleport && self.clip_exists(player, "teleport.maps")?;
+        let has_tooltips = has_teleport
+            && (self.clip_exists(player, "teleport.tooltips.tooltips")?
+                || self.clip_exists(player, "teleport.tooltips")?);
+        let has_close_button =
+            has_teleport && self.clip_exists(player, "teleport.pcCloseButton")?;
+        let has_sort_button =
+            has_list_panel && self.clip_exists(player, "teleport.listPanel.pcSortButton")?;
+
+        if self.clip_exists(player, "ring")? {
+            let _ = self.set_number(player, "ring._alpha", FAST_TRAVEL_RING_ALPHA);
+        }
+        if has_list_panel && self.clip_exists(player, "teleport.listPanel.training")? {
+            let _ = self.set_bool(player, "teleport.listPanel.training._visible", false);
+        }
+        if has_teleport {
+            self.finish_intro_tweens(player)?;
+            // Initialize header labels when unresolved `$<StringAliasMap:...>` placeholders remain.
+            if self.clip_exists(player, "teleport.fastTravelTab")? {
+                let _ = self.set_string(player, "teleport.fastTravelTab.text", "FAST TRAVEL");
+            }
+            if has_location_missions
+                && self.clip_exists(player, "teleport.locationMissions.headerText")?
+            {
+                let _ = self.set_string(
+                    player,
+                    "teleport.locationMissions.headerText.text",
+                    "WHILE YOU'RE THERE...",
+                );
+            }
+        }
+
+        self.boot_report = FastTravelBootReport {
+            has_teleport,
+            has_list_panel,
+            has_location_missions,
+            has_maps,
+            has_tooltips,
+            has_close_button,
+            has_sort_button,
+        };
+        self.update_3d_tilt(player)?;
+        self.booted = true;
+        self.settle_frames_remaining = FAST_TRAVEL_SETTLE_FRAMES;
+        self.last_frames_stepped = player.frames_stepped(self.movie).unwrap_or(0);
+        Ok(self.boot_report)
+    }
+
+    /// Diff-pushes `state` into the booted `UI_FastTravelStation.FastTravelStation` movie.
+    ///
+    /// Returns `Ok(true)` when state changed and was pushed into AVM1, or `Ok(false)` when
+    /// skipped via diff-caching (issuing **0 AVM1 calls** once settled).
+    pub fn sync_state(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        state: &FastTravelMenuState,
+    ) -> Result<bool, MovieError> {
+        if !self.booted {
+            self.boot(player)?;
+        }
+
+        let state_hash = hash_fast_travel_state(state);
+        let state_changed = self.last_state_hash != Some(state_hash);
+        if !state_changed && self.settle_frames_remaining == 0 {
+            return Ok(false);
+        }
+
+        let stepped = player
+            .frames_stepped(self.movie)
+            .unwrap_or(self.last_frames_stepped);
+        let frame_advanced = stepped != self.last_frames_stepped;
+        self.last_frames_stepped = stepped;
+
+        if !state_changed {
+            if frame_advanced {
+                self.settle_frames_remaining = self.settle_frames_remaining.saturating_sub(1);
+                if self.settle_frames_remaining == 0 {
+                    if self.boot_report.has_teleport {
+                        self.finish_intro_tweens(player)?;
+                    }
+                    self.update_3d_tilt(player)?;
+                    self.refresh_hit_targets(player, state)?;
+                }
+            }
+            return Ok(false);
+        }
+
+        self.sync_state_inner(player, state)?;
+        self.last_state_hash = Some(state_hash);
+        self.settle_frames_remaining = FAST_TRAVEL_SETTLE_FRAMES;
+        self.update_3d_tilt(player)?;
+        self.refresh_hit_targets(player, state)?;
+        Ok(true)
+    }
+
+    /// Hit-tests normalized viewport coordinates `(norm_x, norm_y)` in `[0.0, 1.0]` without
+    /// mutating `state`.
+    pub fn hit_test(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        state: &FastTravelMenuState,
+    ) -> Option<FastTravelClickTarget> {
+        if !state.open
+            || !norm_x.is_finite()
+            || !norm_y.is_finite()
+            || !(0.0..=1.0).contains(&norm_x)
+            || !(0.0..=1.0).contains(&norm_y)
+        {
+            return None;
+        }
+        let stage_x = norm_x * (FAST_TRAVEL_STAGE_WIDTH as f32);
+        let stage_y = norm_y * (FAST_TRAVEL_STAGE_HEIGHT as f32);
+
+        if !self.hit_rects.is_empty() {
+            for hit in self.hit_rects.iter().rev() {
+                if point_in_rect(stage_x, stage_y, hit.screen_rect) {
+                    return Some(hit.target);
+                }
+            }
+            return None;
+        }
+
+        // Fallback deterministic stage rects when queried before first sync.
+        if point_in_rect(stage_x, stage_y, FALLBACK_CLOSE_RECT) {
+            return Some(FastTravelClickTarget::CloseButton);
+        }
+        if point_in_rect(stage_x, stage_y, FALLBACK_SORT_RECT) {
+            return Some(FastTravelClickTarget::SortButton);
+        }
+        let order = state.display_order_indices();
+        let visible = order.len().min(FAST_TRAVEL_VISIBLE_ROWS);
+        for (slot, &loc_idx) in order.iter().take(visible).enumerate() {
+            let y0 = FALLBACK_LIST_Y0 + (slot as f32) * FALLBACK_LIST_ROW_PITCH;
+            let rect = [
+                FALLBACK_LIST_X0,
+                y0,
+                FALLBACK_LIST_X1,
+                y0 + FALLBACK_LIST_ROW_HEIGHT,
+            ];
+            if point_in_rect(stage_x, stage_y, rect) {
+                return Some(FastTravelClickTarget::LocationRow(loc_idx));
+            }
+        }
+        None
+    }
+
+    /// Updates mouse hover state for normalized viewport coordinates `(norm_x, norm_y)` in
+    /// `[0.0, 1.0]`. Hovering a location row or Pandora world-map pin moves `state.selected` to
+    /// that location so the yellow highlight bar and mission summary follow the cursor.
+    pub fn pointer_move(
+        &mut self,
+        norm_x: f32,
+        norm_y: f32,
+        state: &mut FastTravelMenuState,
+    ) -> Option<FastTravelClickTarget> {
+        let target = self.hit_test(norm_x, norm_y, state);
+        self.hovered = target;
+        match target {
+            Some(FastTravelClickTarget::LocationRow(idx))
+            | Some(FastTravelClickTarget::MapPin(idx))
+                if idx < state.locations.len() =>
+            {
+                state.selected = idx;
+            }
+            _ => {}
+        }
+        target
+    }
+
+    /// Handles a mouse click at normalized viewport coordinates `(norm_x, norm_y)` in `[0.0, 1.0]`.
+    pub fn pointer_click(
+        &mut self,
+        norm_x: f32,
+        norm_y: f32,
+        state: &mut FastTravelMenuState,
+    ) -> Option<FastTravelAction> {
+        let target = self.hit_test(norm_x, norm_y, state)?;
+        self.hovered = Some(target);
+        match target {
+            FastTravelClickTarget::LocationRow(idx) | FastTravelClickTarget::MapPin(idx) => {
+                if idx >= state.locations.len() {
+                    return None;
+                }
+                state.selected = idx;
+                state.activate_selected()
+            }
+            FastTravelClickTarget::SortButton => {
+                let next = state.toggle_sort();
+                Some(FastTravelAction::ToggleSort(next))
+            }
+            FastTravelClickTarget::CloseButton => {
+                state.open = false;
+                Some(FastTravelAction::Close)
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------------------------- internal sync
+
+    fn sync_state_inner(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        state: &FastTravelMenuState,
+    ) -> Result<(), MovieError> {
+        if self.boot_report.has_teleport {
+            let _ = self.set_bool(player, "teleport._visible", state.open);
+        }
+        if self.clip_exists(player, "ring")? {
+            let _ = self.set_bool(player, "ring._visible", state.open);
+        }
+        if !state.open {
+            return Ok(());
+        }
+
+        // Force CLIK intro tweens to end so panels never freeze transparent or off-stage in release.
+        if self.boot_report.has_teleport {
+            self.finish_intro_tweens(player)?;
+        }
+
+        let order = state.display_order_indices();
+        let selected_idx = if state.locations.is_empty() {
+            0
+        } else {
+            state.selected.min(state.locations.len() - 1)
+        };
+        let display_selected = order
+            .iter()
+            .position(|&i| i == selected_idx)
+            .unwrap_or(0);
+        let current_idx = state
+            .locations
+            .iter()
+            .position(|l| l.is_current)
+            .map_or(-1.0, |i| i as f64);
+        let waypoint_idx = state
+            .locations
+            .iter()
+            .position(|l| l.is_waypoint)
+            .map_or(-1.0, |i| i as f64);
+
+        // 1. Push full location catalog + cached missions when the catalog changed.
+        let catalog_hash = hash_location_catalog(state);
+        if self.last_catalog_hash != Some(catalog_hash) && self.boot_report.has_teleport {
+            let display_names: Vec<AsValue> = state
+                .locations
+                .iter()
+                .map(|l| AsValue::String(l.display_name.clone()))
+                .collect();
+            let outpost_names: Vec<AsValue> = state
+                .locations
+                .iter()
+                .map(|l| AsValue::String(l.outpost_name.clone()))
+                .collect();
+            let _ = self.invoke_raw(
+                player,
+                "teleport.setLocationData",
+                &[
+                    AsValue::Array(display_names),
+                    AsValue::Array(outpost_names),
+                    AsValue::Number(current_idx),
+                    AsValue::Number(waypoint_idx),
+                ],
+            );
+
+            for (loc_idx, loc) in state.locations.iter().enumerate() {
+                let mission_names: Vec<AsValue> = loc
+                    .missions
+                    .iter()
+                    .take(FAST_TRAVEL_MAX_MISSION_LINES)
+                    .map(|m| AsValue::String(m.title.clone()))
+                    .collect();
+                let mission_types: Vec<AsValue> = loc
+                    .missions
+                    .iter()
+                    .take(FAST_TRAVEL_MAX_MISSION_LINES)
+                    .map(|m| AsValue::Number(m.icon.swf_index()))
+                    .collect();
+                let _ = self.invoke_raw(
+                    player,
+                    "teleport.cacheLocationMissionData",
+                    &[
+                        AsValue::Number(loc_idx as f64),
+                        AsValue::Array(mission_names),
+                        AsValue::Array(mission_types),
+                    ],
+                );
+            }
+            self.last_catalog_hash = Some(catalog_hash);
+            self.last_sort_mode = None;
+        }
+
+        // 2. Sync sort mode & `LOCATIONS` header.
+        let header_label =
+            format_fast_travel_list_header(&state.category_header, state.sort_mode);
+        if self.last_sort_mode != Some(state.sort_mode) && self.boot_report.has_teleport {
+            let _ = self.invoke_raw(
+                player,
+                "teleport.setSortMode",
+                &[
+                    AsValue::Number(state.sort_mode.swf_code()),
+                    AsValue::String(header_label.clone()),
+                ],
+            );
+            self.last_sort_mode = Some(state.sort_mode);
+        }
+        if self.boot_report.has_list_panel
+            && self.clip_exists(player, "teleport.listPanel.header")?
+        {
+            let _ = self.set_html_text(
+                player,
+                "teleport.listPanel.header",
+                &format!(
+                    "<font face=\"$WillowCompact\" size=\"18\" color=\"#E6F2FA\">{}</font>",
+                    escape_flash_html(&header_label)
+                ),
+            );
+        }
+
+        // 3. Sync `LocationListPanel` selection, scroll window, and current-location diamond markers.
+        if self.boot_report.has_list_panel {
+            self.scroll_top = fast_travel_scroll_top(
+                order.len(),
+                display_selected,
+                self.scroll_top,
+                FAST_TRAVEL_VISIBLE_ROWS,
+            );
+            let _ = self.set_number(
+                player,
+                "teleport.listPanel.scrollPosition",
+                self.scroll_top as f64,
+            );
+            if !order.is_empty() {
+                let _ = self.set_number(
+                    player,
+                    "teleport.listPanel.selectedIndex",
+                    display_selected as f64,
+                );
+            }
+            if self.clip_exists(player, "teleport.listPanel.training")? {
+                let _ = self.set_bool(player, "teleport.listPanel.training._visible", false);
+            }
+            let has_up = self.scroll_top > 0;
+            let has_down = self.scroll_top.saturating_add(FAST_TRAVEL_VISIBLE_ROWS) < order.len();
+            if self.clip_exists(player, "teleport.listPanel.moreUp")? {
+                let _ = self.set_bool(player, "teleport.listPanel.moreUp._visible", has_up);
+            }
+            if self.clip_exists(player, "teleport.listPanel.moreDown")? {
+                let _ = self.set_bool(player, "teleport.listPanel.moreDown._visible", has_down);
+            }
+
+            // Directly reinforce `sel1..sel13` current-location & waypoint icons for both real
+            // Scaleform clips and synthetic mocks.
+            for slot in 0..FAST_TRAVEL_VISIBLE_ROWS {
+                let sel_clip = format!("teleport.listPanel.sel{}", slot + 1);
+                if !self.clip_exists(player, &sel_clip)? {
+                    continue;
+                }
+                let disp_idx = self.scroll_top + slot;
+                if let Some(&loc_idx) = order.get(disp_idx)
+                    && let Some(loc) = state.locations.get(loc_idx)
+                {
+                    let _ = self.set_bool(player, &format!("{sel_clip}._visible"), true);
+                    let _ = self.invoke_raw(
+                        player,
+                        &format!("{sel_clip}.markAsCurrentLocation"),
+                        &[AsValue::Bool(loc.is_current)],
+                    );
+                    let _ = self.invoke_raw(
+                        player,
+                        &format!("{sel_clip}.markAsCurrentWaypoint"),
+                        &[AsValue::Bool(loc.is_waypoint)],
+                    );
+                } else {
+                    let _ = self.invoke_raw(
+                        player,
+                        &format!("{sel_clip}.markAsCurrentLocation"),
+                        &[AsValue::Bool(false)],
+                    );
+                    let _ = self.invoke_raw(
+                        player,
+                        &format!("{sel_clip}.markAsCurrentWaypoint"),
+                        &[AsValue::Bool(false)],
+                    );
+                }
+            }
+        }
+
+        // 4. Sync bottom-left `WHILE YOU'RE THERE...` panel (`teleport.locationMissions`).
+        if self.boot_report.has_location_missions {
+            let selected_loc = state.locations.get(selected_idx);
+            let missions = selected_loc.map_or(&[][..], |l| l.missions.as_slice());
+            let has_missions = !missions.is_empty();
+            let _ = self.set_bool(player, "teleport.locationMissions._visible", has_missions);
+            if has_missions {
+                if self.clip_exists(player, "teleport.locationMissions.headerText")? {
+                    let _ = self.set_string(
+                        player,
+                        "teleport.locationMissions.headerText.text",
+                        "WHILE YOU'RE THERE...",
+                    );
+                }
+                for slot in 0..FAST_TRAVEL_MAX_MISSION_LINES {
+                    let line_clip = format!("teleport.locationMissions.line{}", slot + 1);
+                    let icon_clip = format!("teleport.locationMissions.missionIcon{}", slot + 1);
+                    if let Some(m) = missions.get(slot) {
+                        if self.clip_exists(player, &line_clip)? {
+                            let _ = self.set_bool(player, &format!("{line_clip}._visible"), true);
+                            let _ = self.set_string(player, &format!("{line_clip}.text"), &m.title);
+                            let _ = self.set_number(
+                                player,
+                                &format!("{line_clip}.textColor"),
+                                f64::from(m.icon.text_color()),
+                            );
+                        }
+                        if self.clip_exists(player, &icon_clip)? {
+                            let _ = self.set_bool(player, &format!("{icon_clip}._visible"), true);
+                            let _ = self.invoke_raw(
+                                player,
+                                &format!("{icon_clip}.gotoAndStop"),
+                                &[AsValue::String(m.icon.frame_label().to_string())],
+                            );
+                        }
+                    } else {
+                        if self.clip_exists(player, &line_clip)? {
+                            let _ = self.set_bool(player, &format!("{line_clip}._visible"), false);
+                            let _ = self.set_string(player, &format!("{line_clip}.text"), "");
+                        }
+                        if self.clip_exists(player, &icon_clip)? {
+                            let _ = self.invoke_raw(
+                                player,
+                                &format!("{icon_clip}.gotoAndStop"),
+                                &[AsValue::String("none".to_string())],
+                            );
+                        }
+                    }
+                }
+                let _ = self.invoke_raw(
+                    player,
+                    "teleport.locationMissions.bkgd.tweenEnd",
+                    &[AsValue::Bool(true)],
+                );
+            }
+        }
+
+        // 5. Sync right-hand Pandora world map (`teleport.maps`) pins & selected highlight.
+        if self.boot_report.has_maps {
+            for (loc_idx, loc) in state.locations.iter().enumerate() {
+                if loc.outpost_name.is_empty() {
+                    continue;
+                }
+                let pin_path = format!("teleport.maps.{}", loc.outpost_name);
+                if self.clip_exists(player, &pin_path)? {
+                    let is_sel = loc_idx == selected_idx;
+                    let _ = self.set_bool(player, &format!("{pin_path}.disabled"), false);
+                    let _ = self.set_bool(player, &format!("{pin_path}.selected"), is_sel);
+                    let _ = self.invoke_raw(
+                        player,
+                        &format!("{pin_path}.markAsCurrentLocation"),
+                        &[AsValue::Bool(loc.is_current)],
+                    );
+                    let _ = self.invoke_raw(
+                        player,
+                        &format!("{pin_path}.markAsCurrentWaypoint"),
+                        &[AsValue::Bool(loc.is_waypoint)],
+                    );
+                }
+            }
+            if let Some(sel_loc) = state.locations.get(selected_idx)
+                && !sel_loc.outpost_name.is_empty()
+            {
+                let _ = self.invoke_raw(
+                    player,
+                    "teleport.maps.setSelectedMapLocation",
+                    &[AsValue::String(sel_loc.outpost_name.clone())],
+                );
+            }
+            if let Some(wp_loc) = state.locations.iter().find(|l| l.is_waypoint)
+                && !wp_loc.outpost_name.is_empty()
+            {
+                let _ = self.invoke_raw(
+                    player,
+                    "teleport.maps.setCurrentWaypointLocation",
+                    &[AsValue::String(wp_loc.outpost_name.clone())],
+                );
+            }
+        }
+
+        // 6. Universal `#A4E8F3` `SIZE="15"` footer tooltip bar (`teleport.tooltips.tooltips`).
+        if self.boot_report.has_tooltips {
+            let tip_html = format_fast_travel_tooltip_html(state.status_note.as_deref());
+            if self.clip_exists(player, "teleport.tooltips.tooltips")? {
+                let _ = self.set_html_text(player, "teleport.tooltips.tooltips", &tip_html);
+            } else {
+                let _ = self.set_html_text(player, "teleport.tooltips", &tip_html);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Forces all CLIK `Tween` instances on `FastTravelStation.swf`'s `"teleport"` frame to end
+    /// immediately (`tweenEnd(true)`) and guarantees panels sit at full opacity (`_alpha = 100`)
+    /// so release builds never freeze mid-tween (`UNVERIFIED` Ruffle workaround).
+    fn finish_intro_tweens(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        for clip in [
+            "teleport",
+            "teleport.listPanel",
+            "teleport.locationMissions",
+            "teleport.locationMissions.bkgd",
+            "teleport.maps",
+            "teleport.tooltips",
+        ] {
+            if self.clip_exists(player, clip)? {
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{clip}.tweenEnd"),
+                    &[AsValue::Bool(true)],
+                );
+                let alpha = self.get_number(player, &format!("{clip}._alpha"))?;
+                if alpha.is_finite() && alpha < 99.0 {
+                    let _ = self.set_number(player, &format!("{clip}._alpha"), 100.0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn update_3d_tilt(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        let yrot = if self.boot_report.has_teleport {
+            self.get_number(player, "teleport._yrotation")?
+        } else {
+            f64::NAN
+        };
+        let ox = if self.boot_report.has_teleport {
+            self.get_number(player, "teleport._x")?
+        } else {
+            f64::NAN
+        };
+        let oy = if self.boot_report.has_teleport {
+            self.get_number(player, "teleport._y")?
+        } else {
+            f64::NAN
+        };
+        let deg = if yrot.is_finite() && yrot.abs() > 0.01 {
+            yrot
+        } else {
+            DEFAULT_FAST_TRAVEL_Y_ROTATION_DEG
+        };
+        let x = if ox.is_finite() && ox.abs() > 0.01 {
+            ox
+        } else {
+            FAST_TRAVEL_STAGE_WIDTH * 0.5
+        };
+        let y = if oy.is_finite() && oy.abs() > 0.01 {
+            oy
+        } else {
+            FAST_TRAVEL_STAGE_HEIGHT * 0.5
+        };
+        self.tilt = Menu3dTilt::from_movie_pose(deg, x, y);
+        Ok(())
+    }
+
+    fn refresh_hit_targets(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        state: &FastTravelMenuState,
+    ) -> Result<(), MovieError> {
+        self.hit_rects.clear();
+        if !state.open {
+            return Ok(());
+        }
+
+        // 1. Visible location rows (`sel1..sel13`).
+        let order = state.display_order_indices();
+        let end = self
+            .scroll_top
+            .saturating_add(FAST_TRAVEL_VISIBLE_ROWS)
+            .min(order.len());
+        let mut pushed_live_rows = false;
+        if self.boot_report.has_list_panel {
+            for (slot, disp_idx) in (self.scroll_top..end).enumerate() {
+                let loc_idx = order[disp_idx];
+                let sel_clip = format!("teleport.listPanel.sel{}", slot + 1);
+                if let Some(b) = self.read_bounds_root(player, &sel_clip)?
+                    && b.width() > 12.0
+                    && b.height() > 6.0
+                {
+                    let rect = self.tilt.project_rect_f32(b);
+                    self.hit_rects.push(FastTravelHitRect {
+                        target: FastTravelClickTarget::LocationRow(loc_idx),
+                        screen_rect: rect,
+                    });
+                    pushed_live_rows = true;
+                }
+            }
+        }
+        if !pushed_live_rows {
+            for (slot, disp_idx) in (self.scroll_top..end).enumerate() {
+                let loc_idx = order[disp_idx];
+                let y0 = FALLBACK_LIST_Y0 + (slot as f32) * FALLBACK_LIST_ROW_PITCH;
+                self.hit_rects.push(FastTravelHitRect {
+                    target: FastTravelClickTarget::LocationRow(loc_idx),
+                    screen_rect: [
+                        FALLBACK_LIST_X0,
+                        y0,
+                        FALLBACK_LIST_X1,
+                        y0 + FALLBACK_LIST_ROW_HEIGHT,
+                    ],
+                });
+            }
+        }
+
+        // 2. Pandora world-map pins (`teleport.maps.<outpost>`).
+        if self.boot_report.has_maps {
+            for (loc_idx, loc) in state.locations.iter().enumerate() {
+                if loc.outpost_name.is_empty() {
+                    continue;
+                }
+                let pin_path = format!("teleport.maps.{}", loc.outpost_name);
+                if let Some(b) = self.read_bounds_root(player, &pin_path)?
+                    && b.width() > 4.0
+                    && b.height() > 4.0
+                {
+                    let rect = self.tilt.project_rect_f32(b);
+                    self.hit_rects.push(FastTravelHitRect {
+                        target: FastTravelClickTarget::MapPin(loc_idx),
+                        screen_rect: rect,
+                    });
+                }
+            }
+        }
+
+        // 3. Sort button (`teleport.listPanel.pcSortButton`).
+        let sort_rect = if self.boot_report.has_sort_button
+            && let Some(b) = self.read_bounds_root(player, "teleport.listPanel.pcSortButton")?
+            && b.width() > 4.0
+            && b.height() > 4.0
+        {
+            self.tilt.project_rect_f32(b)
+        } else {
+            FALLBACK_SORT_RECT
+        };
+        self.hit_rects.push(FastTravelHitRect {
+            target: FastTravelClickTarget::SortButton,
+            screen_rect: sort_rect,
+        });
+
+        // 4. Close button (`teleport.pcCloseButton`).
+        let close_rect = if self.boot_report.has_close_button
+            && let Some(b) = self.read_bounds_root(player, "teleport.pcCloseButton")?
+            && b.width() > 4.0
+            && b.height() > 4.0
+        {
+            self.tilt.project_rect_f32(b)
+        } else {
+            FALLBACK_CLOSE_RECT
+        };
+        self.hit_rects.push(FastTravelHitRect {
+            target: FastTravelClickTarget::CloseButton,
+            screen_rect: close_rect,
+        });
+
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------------------------- AVM1 helpers
+
+    fn clip_exists(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+    ) -> Result<bool, MovieError> {
+        let name = player.get_variable(self.movie, &format!("{path}._name"))?;
+        self.avm_calls_total += 1;
+        if let AsValue::String(s) = name
+            && !s.is_empty()
+        {
+            return Ok(true);
+        }
+        let x = player.get_variable(self.movie, &format!("{path}._x"))?;
+        self.avm_calls_total += 1;
+        if let AsValue::Number(n) = x
+            && n.is_finite()
+        {
+            return Ok(true);
+        }
+        let val = player.get_variable(self.movie, path)?;
+        self.avm_calls_total += 1;
+        Ok(!matches!(val, AsValue::Undefined | AsValue::Null))
+    }
+
+    fn set_html_text(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        html: &str,
+    ) -> Result<(), MovieError> {
+        self.set_bool(player, &format!("{path}.html"), true)?;
+        self.set_string(player, &format!("{path}.htmlText"), html)
+    }
+
+    fn read_bounds_root(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip_path: &str,
+    ) -> Result<Option<ClipBounds>, MovieError> {
+        let b = player.get_bounds_in(self.movie, clip_path, "_root")?;
+        self.avm_calls_total += 1;
+        Ok(b)
+    }
+
+    fn invoke_raw(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        method: &str,
+        args: &[AsValue],
+    ) -> Result<(), MovieError> {
+        let _ = player.invoke(self.movie, method, args)?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_string(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: &str,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::String(value.to_string()))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_bool(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: bool,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::Bool(value))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn set_number(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        value: f64,
+    ) -> Result<(), MovieError> {
+        player.set_variable(self.movie, path, AsValue::Number(value))?;
+        self.avm_calls_total += 1;
+        Ok(())
+    }
+
+    fn get_number(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+    ) -> Result<f64, MovieError> {
+        let val = player.get_variable(self.movie, path)?;
+        self.avm_calls_total += 1;
+        Ok(match val {
+            AsValue::Number(n) => n,
+            _ => f64::NAN,
+        })
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ unit tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ow_ui::movie::MovieDescriptor;
+
+    /// Clean-room synthetic mock SWF mirroring `UI_FastTravelStation.FastTravelStation` (`950x665`,
+    /// 3 frames, `ring`, `teleport`, `listPanel`, `sel1..sel4`, `locationMissions`, `maps`,
+    /// `tooltips.tooltips`, `pcCloseButton`) (AGENTS.md rule 9 — zero game payloads).
+    fn build_synthetic_fast_travel_swf(include_panels: bool) -> Vec<u8> {
+        use ruffle_core::swf::{
+            self, Compression, FileAttributes, Fixed8, Header, Rectangle, Tag, Twips,
+        };
+
+        const OP_END: u8 = 0x00;
+        const OP_STOP: u8 = 0x07;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_INIT_OBJECT: u8 = 0x43;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_DEFINE_FUNCTION: u8 = 0x9B;
+        const OP_PUSH: u8 = 0x96;
+
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            let mut p = Vec::with_capacity(s.len() + 2);
+            p.push(0);
+            p.extend_from_slice(s.as_bytes());
+            p.push(0);
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&(p.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&p);
+        };
+        let push_i32 = |buf: &mut Vec<u8>, v: i32| {
+            let mut p = [0u8; 5];
+            p[0] = 7;
+            p[1..5].copy_from_slice(&v.to_le_bytes());
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&5u16.to_le_bytes());
+            buf.extend_from_slice(&p);
+        };
+        let init_child = |buf: &mut Vec<u8>, parent: &[&str], name: &str| {
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in parent {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, name);
+            push_i32(buf, 0);
+            buf.push(OP_INIT_OBJECT);
+            buf.push(OP_SET_MEMBER);
+        };
+        let set_num = |buf: &mut Vec<u8>, parent: &[&str], field: &str, val: i32| {
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in parent {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, field);
+            push_i32(buf, val);
+            buf.push(OP_SET_MEMBER);
+        };
+        let define_recorder = |buf: &mut Vec<u8>,
+                               parent: &[&str],
+                               method_name: &str,
+                               params: &[&str],
+                               stores: &[(&str, &str)]| {
+            let mut body = Vec::new();
+            for &(dst, param) in stores {
+                push_str(&mut body, "_root");
+                body.push(OP_GET_VAR);
+                push_str(&mut body, dst);
+                push_str(&mut body, param);
+                body.push(OP_GET_VAR);
+                body.push(OP_SET_MEMBER);
+            }
+            body.push(OP_END);
+
+            let mut hdr = Vec::new();
+            hdr.push(0);
+            hdr.extend_from_slice(&(params.len() as u16).to_le_bytes());
+            for p in params {
+                hdr.extend_from_slice(p.as_bytes());
+                hdr.push(0);
+            }
+            hdr.extend_from_slice(&(body.len() as u16).to_le_bytes());
+
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in parent {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, method_name);
+            buf.push(OP_DEFINE_FUNCTION);
+            buf.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&hdr);
+            buf.extend_from_slice(&body);
+            buf.push(OP_SET_MEMBER);
+        };
+
+        let mut asm = Vec::new();
+        init_child(&mut asm, &[], "ring");
+        init_child(&mut asm, &[], "teleport");
+        set_num(&mut asm, &["teleport"], "_yrotation", 6);
+        set_num(&mut asm, &["teleport"], "_x", 475);
+        set_num(&mut asm, &["teleport"], "_y", 332);
+        set_num(&mut asm, &["teleport"], "_alpha", 100);
+        init_child(&mut asm, &["teleport"], "fastTravelTab");
+        init_child(&mut asm, &["teleport"], "tooltips");
+        init_child(&mut asm, &["teleport", "tooltips"], "tooltips");
+        init_child(&mut asm, &["teleport"], "pcCloseButton");
+
+        define_recorder(
+            &mut asm,
+            &["teleport"],
+            "tweenEnd",
+            &["jump"],
+            &[("rec_tween_ended", "jump")],
+        );
+        define_recorder(
+            &mut asm,
+            &["teleport"],
+            "setLocationData",
+            &["names", "outposts", "cur", "wp"],
+            &[("rec_cur_idx", "cur"), ("rec_wp_idx", "wp")],
+        );
+        define_recorder(
+            &mut asm,
+            &["teleport"],
+            "setSortMode",
+            &["mode", "hdr"],
+            &[("rec_sort_mode", "mode"), ("rec_sort_hdr", "hdr")],
+        );
+        define_recorder(
+            &mut asm,
+            &["teleport"],
+            "cacheLocationMissionData",
+            &["idx", "mnames", "mtypes"],
+            &[("rec_last_mission_loc", "idx")],
+        );
+
+        if include_panels {
+            init_child(&mut asm, &["teleport"], "listPanel");
+            set_num(&mut asm, &["teleport", "listPanel"], "_alpha", 0);
+            init_child(&mut asm, &["teleport", "listPanel"], "header");
+            init_child(&mut asm, &["teleport", "listPanel"], "training");
+            init_child(&mut asm, &["teleport", "listPanel"], "moreUp");
+            init_child(&mut asm, &["teleport", "listPanel"], "moreDown");
+            init_child(&mut asm, &["teleport", "listPanel"], "pcSortButton");
+            define_recorder(
+                &mut asm,
+                &["teleport", "listPanel"],
+                "tweenEnd",
+                &["jump"],
+                &[("rec_list_tween_ended", "jump")],
+            );
+            for slot in 1..=4 {
+                let sname = format!("sel{slot}");
+                init_child(&mut asm, &["teleport", "listPanel"], &sname);
+                define_recorder(
+                    &mut asm,
+                    &["teleport", "listPanel", &sname],
+                    "markAsCurrentLocation",
+                    &["v"],
+                    &[],
+                );
+                define_recorder(
+                    &mut asm,
+                    &["teleport", "listPanel", &sname],
+                    "markAsCurrentWaypoint",
+                    &["v"],
+                    &[],
+                );
+            }
+
+            init_child(&mut asm, &["teleport"], "locationMissions");
+            init_child(&mut asm, &["teleport", "locationMissions"], "headerText");
+            init_child(&mut asm, &["teleport", "locationMissions"], "bkgd");
+            define_recorder(
+                &mut asm,
+                &["teleport", "locationMissions", "bkgd"],
+                "tweenEnd",
+                &["jump"],
+                &[],
+            );
+            for slot in 1..=4 {
+                let l = format!("line{slot}");
+                let i = format!("missionIcon{slot}");
+                init_child(&mut asm, &["teleport", "locationMissions"], &l);
+                init_child(&mut asm, &["teleport", "locationMissions"], &i);
+                define_recorder(
+                    &mut asm,
+                    &["teleport", "locationMissions", &i],
+                    "gotoAndStop",
+                    &["lbl"],
+                    &[],
+                );
+            }
+
+            init_child(&mut asm, &["teleport"], "maps");
+            define_recorder(
+                &mut asm,
+                &["teleport", "maps"],
+                "setSelectedMapLocation",
+                &["outpost"],
+                &[("rec_selected_map", "outpost")],
+            );
+            define_recorder(
+                &mut asm,
+                &["teleport", "maps"],
+                "setCurrentWaypointLocation",
+                &["outpost"],
+                &[("rec_wp_map", "outpost")],
+            );
+            for pin in ["SynthAlpha", "SynthBeta", "SynthHub"] {
+                init_child(&mut asm, &["teleport", "maps"], pin);
+                define_recorder(
+                    &mut asm,
+                    &["teleport", "maps", pin],
+                    "markAsCurrentLocation",
+                    &["v"],
+                    &[],
+                );
+                define_recorder(
+                    &mut asm,
+                    &["teleport", "maps", pin],
+                    "markAsCurrentWaypoint",
+                    &["v"],
+                    &[],
+                );
+            }
+        }
+
+        asm.push(OP_STOP);
+        asm.push(OP_END);
+
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(950.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(665.0),
+            },
+            frame_rate: Fixed8::from_f32(24.0),
+            num_frames: 3,
+        };
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::DoAction(&asm),
+            Tag::ShowFrame,
+            Tag::ShowFrame,
+            Tag::ShowFrame,
+        ];
+        let mut out = Vec::new();
+        swf::write_swf(&header, &tags, &mut out).expect("synthetic fast travel SWF must serialize");
+        out
+    }
+
+    fn sample_menu_state() -> FastTravelMenuState {
+        FastTravelMenuState {
+            open: true,
+            selected: 0,
+            sort_mode: FastTravelSortMode::GameOrder,
+            category_header: "Synth Campaign".to_string(),
+            locations: vec![
+                FastTravelLocationEntry {
+                    id: "loc_alpha".to_string(),
+                    display_name: "Outpost Zebra".to_string(),
+                    outpost_name: "SynthAlpha".to_string(),
+                    category: "Synth Campaign".to_string(),
+                    is_current: false,
+                    is_waypoint: true,
+                    missions: vec![FastTravelMissionEntry {
+                        title: "Calibrate Relay <01>".to_string(),
+                        icon: FastTravelMissionIcon::InProgressPlot,
+                    }],
+                },
+                FastTravelLocationEntry {
+                    id: "loc_beta".to_string(),
+                    display_name: "Canyon Alpha".to_string(),
+                    outpost_name: "SynthBeta".to_string(),
+                    category: "Synth Campaign".to_string(),
+                    is_current: false,
+                    is_waypoint: false,
+                    missions: Vec::new(),
+                },
+                FastTravelLocationEntry {
+                    id: "loc_hub".to_string(),
+                    display_name: "Central Hub".to_string(),
+                    outpost_name: "SynthHub".to_string(),
+                    category: "Synth Campaign".to_string(),
+                    is_current: true,
+                    is_waypoint: false,
+                    missions: vec![FastTravelMissionEntry {
+                        title: "Turn In Report".to_string(),
+                        icon: FastTravelMissionIcon::TurnIn,
+                    }],
+                },
+            ],
+            status_note: None,
+        }
+    }
+
+    #[test]
+    fn fast_travel_state_selection_wrap_sort_and_activation() {
+        let mut state = sample_menu_state();
+        assert_eq!(state.selected, 0);
+        assert_eq!(
+            state.activate_selected(),
+            Some(FastTravelAction::Travel {
+                location_index: 0,
+                location_id: "loc_alpha".to_string(),
+                outpost_name: "SynthAlpha".to_string(),
+                display_name: "Outpost Zebra".to_string(),
+            })
+        );
+
+        // Wrap backwards 0 -> 2 (current location -> AlreadyHere).
+        state.move_selection(-1);
+        assert_eq!(state.selected, 2);
+        assert_eq!(
+            state.activate_selected(),
+            Some(FastTravelAction::AlreadyHere {
+                location_index: 2,
+                location_id: "loc_hub".to_string(),
+            })
+        );
+
+        // Toggle sort -> alphabetical orders Canyon Alpha (1), Central Hub (2), Outpost Zebra (0).
+        assert_eq!(state.toggle_sort(), FastTravelSortMode::Alphabetical);
+        assert_eq!(state.display_order_indices(), vec![1, 2, 0]);
+
+        // Empty list stays safe.
+        state.locations.clear();
+        state.move_selection(1);
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.activate_selected(), None);
+    }
+
+    #[test]
+    fn synthetic_fast_travel_driver_boots_ends_tweens_syncs_and_diff_skips() {
+        let swf = build_synthetic_fast_travel_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_FastTravelStation/FastTravelStation.swf",
+                swf,
+            ))
+            .expect("load synthetic fast travel SWF");
+
+        let mut driver = Bl2FastTravelMovieDriver::new(handle);
+        let report = driver.boot(&mut player).expect("fast travel boot");
+        assert!(driver.is_booted());
+        assert!(report.has_teleport);
+        assert!(report.has_list_panel);
+        assert!(report.has_location_missions);
+        assert!(report.has_maps);
+        assert!(report.has_tooltips);
+        assert!(report.has_close_button);
+        assert!(report.has_sort_button);
+
+        // Intro tweens must be ended immediately & alpha restored to 100.
+        assert_eq!(
+            player.get_variable(handle, "rec_tween_ended").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_list_tween_ended").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.listPanel._alpha")
+                .unwrap(),
+            AsValue::Number(100.0)
+        );
+        assert!((driver.menu_tilt().y_rotation_deg - 6.0).abs() < 0.01);
+
+        let mut state = sample_menu_state();
+        assert!(driver.sync_state(&mut player, &state).unwrap());
+
+        assert_eq!(
+            player.get_variable(handle, "rec_cur_idx").unwrap(),
+            AsValue::Number(2.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_wp_idx").unwrap(),
+            AsValue::Number(0.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_selected_map").unwrap(),
+            AsValue::String("SynthAlpha".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.locationMissions.line1.text")
+                .unwrap(),
+            AsValue::String("Calibrate Relay <01>".to_string())
+        );
+        match player
+            .get_variable(handle, "teleport.tooltips.tooltips.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => {
+                assert!(s.contains("#A4E8F3"), "got {s}");
+                assert!(s.contains("[Enter] Travel"), "got {s}");
+                assert!(s.contains("[Escape] Close"), "got {s}");
+                assert!(s.contains("[Q] Sort"), "got {s}");
+            }
+            other => panic!("expected tooltip htmlText, got {other:?}"),
+        }
+
+        // Settle and verify 0 AVM1 calls while idle.
+        for _ in 0..usize::from(FAST_TRAVEL_SETTLE_FRAMES) + 2 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            assert!(!driver.sync_state(&mut player, &state).unwrap());
+        }
+        assert!(!driver.needs_settle_frames());
+        let calls_settled = driver.avm_calls_total();
+        for _ in 0..5 {
+            assert!(!driver.sync_state(&mut player, &state).unwrap());
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls_settled,
+            "idle settled fast travel driver must issue 0 AVM1 calls"
+        );
+
+        // Selection change pushes updated map pin & hides missions for empty-mission location.
+        state.move_selection(1);
+        assert!(driver.sync_state(&mut player, &state).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "rec_selected_map").unwrap(),
+            AsValue::String("SynthBeta".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.locationMissions._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+    }
+
+    #[test]
+    fn pointer_move_and_click_hit_rows_sort_close_and_reject_oob() {
+        let swf = build_synthetic_fast_travel_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_FastTravelStation/FastTravelStation.swf",
+                swf,
+            ))
+            .expect("load synthetic fast travel SWF");
+        let mut driver = Bl2FastTravelMovieDriver::new(handle);
+        let mut state = sample_menu_state();
+        driver.sync_state(&mut player, &state).unwrap();
+
+        // Hover row 1 -> updates `state.selected = 1`.
+        let row1_x = (0.5 * (FALLBACK_LIST_X0 + FALLBACK_LIST_X1)) / (FAST_TRAVEL_STAGE_WIDTH as f32);
+        let row1_y = (FALLBACK_LIST_Y0 + FALLBACK_LIST_ROW_PITCH + 0.5 * FALLBACK_LIST_ROW_HEIGHT)
+            / (FAST_TRAVEL_STAGE_HEIGHT as f32);
+        assert_eq!(
+            driver.pointer_move(row1_x, row1_y, &mut state),
+            Some(FastTravelClickTarget::LocationRow(1))
+        );
+        assert_eq!(state.selected, 1);
+
+        // Click row 1 -> returns Travel action for loc_beta.
+        assert_eq!(
+            driver.pointer_click(row1_x, row1_y, &mut state),
+            Some(FastTravelAction::Travel {
+                location_index: 1,
+                location_id: "loc_beta".to_string(),
+                outpost_name: "SynthBeta".to_string(),
+                display_name: "Canyon Alpha".to_string(),
+            })
+        );
+
+        // Click sort button -> toggles Alphabetical.
+        let sort_x =
+            (0.5 * (FALLBACK_SORT_RECT[0] + FALLBACK_SORT_RECT[2])) / (FAST_TRAVEL_STAGE_WIDTH as f32);
+        let sort_y =
+            (0.5 * (FALLBACK_SORT_RECT[1] + FALLBACK_SORT_RECT[3])) / (FAST_TRAVEL_STAGE_HEIGHT as f32);
+        assert_eq!(
+            driver.pointer_click(sort_x, sort_y, &mut state),
+            Some(FastTravelAction::ToggleSort(FastTravelSortMode::Alphabetical))
+        );
+        assert_eq!(state.sort_mode, FastTravelSortMode::Alphabetical);
+
+        // Click close button -> closes menu and returns Close.
+        let close_x = (0.5 * (FALLBACK_CLOSE_RECT[0] + FALLBACK_CLOSE_RECT[2]))
+            / (FAST_TRAVEL_STAGE_WIDTH as f32);
+        let close_y = (0.5 * (FALLBACK_CLOSE_RECT[1] + FALLBACK_CLOSE_RECT[3]))
+            / (FAST_TRAVEL_STAGE_HEIGHT as f32);
+        assert_eq!(
+            driver.pointer_click(close_x, close_y, &mut state),
+            Some(FastTravelAction::Close)
+        );
+        assert!(!state.open);
+
+        // Closed menu & non-finite coords return None.
+        assert_eq!(driver.pointer_click(row1_x, row1_y, &mut state), None);
+        assert_eq!(driver.pointer_move(f32::NAN, 0.5, &mut state), None);
+    }
+
+    #[test]
+    fn fast_travel_driver_handles_partial_mock_gracefully() {
+        let swf = build_synthetic_fast_travel_swf(false);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_FastTravelStation/Partial.swf",
+                swf,
+            ))
+            .expect("load partial SWF");
+        let mut driver = Bl2FastTravelMovieDriver::new(handle);
+        let report = driver.boot(&mut player).expect("partial SWF must boot");
+        assert!(report.has_teleport);
+        assert!(!report.has_list_panel);
+        assert!(!report.has_maps);
+        let state = sample_menu_state();
+        assert!(driver.sync_state(&mut player, &state).unwrap());
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 Sanctuary_P.upk and runs headless Ruffle"]
+    fn real_install_fast_travel_movie_boots_and_syncs_headless() {
+        use std::path::PathBuf;
+
+        let game_root = std::env::var_os("OPENWILLOW_BL2")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
+                    PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+            .expect("Borderlands 2 install not found");
+        let map_upk = game_root
+            .join("WillowGame")
+            .join("CookedPCConsole")
+            .join("Sanctuary_P.upk");
+
+        let bundle = ow_assets::swf_movie::prepare_fast_travel_swf_bundle(&game_root, &map_upk)
+            .expect("prepare_fast_travel_swf_bundle");
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load_with_virtual_assets(
+                &MovieDescriptor::new(
+                    "UI_FastTravelStation/FastTravelStation.swf",
+                    bundle.fast_travel_swf,
+                ),
+                bundle.virtual_assets,
+            )
+            .expect("load real FastTravelStation.swf");
+
+        let mut driver = Bl2FastTravelMovieDriver::new(handle);
+        let report = driver.boot(&mut player).expect("real fast travel boot");
+        assert!(report.has_teleport, "expected teleport clip");
+        assert!(report.has_list_panel, "expected teleport.listPanel clip");
+        assert!(
+            report.has_location_missions,
+            "expected teleport.locationMissions clip"
+        );
+        assert!(report.has_maps, "expected teleport.maps clip");
+        assert!(report.has_tooltips, "expected teleport.tooltips clip");
+
+        let state = FastTravelMenuState {
+            open: true,
+            selected: 1,
+            sort_mode: FastTravelSortMode::GameOrder,
+            category_header: "Synth Campaign".to_string(),
+            locations: vec![
+                FastTravelLocationEntry {
+                    id: "dest_0".to_string(),
+                    display_name: "Zone Alpha".to_string(),
+                    outpost_name: "GlacialIgloo".to_string(),
+                    category: "Synth Campaign".to_string(),
+                    is_current: false,
+                    is_waypoint: false,
+                    missions: Vec::new(),
+                },
+                FastTravelLocationEntry {
+                    id: "dest_1".to_string(),
+                    display_name: "Zone Hub".to_string(),
+                    outpost_name: "Sanctuary".to_string(),
+                    category: "Synth Campaign".to_string(),
+                    is_current: true,
+                    is_waypoint: true,
+                    missions: vec![FastTravelMissionEntry {
+                        title: "Synthetic Objective".to_string(),
+                        icon: FastTravelMissionIcon::InProgress,
+                    }],
+                },
+            ],
+            status_note: None,
+        };
+        assert!(driver.sync_state(&mut player, &state).unwrap());
+        assert!(!driver.hit_rects().is_empty(), "expected projected hit rects");
+
+        // Verify settle reaches 0 AVM1 calls.
+        for _ in 0..usize::from(FAST_TRAVEL_SETTLE_FRAMES) + 2 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            let _ = driver.sync_state(&mut player, &state).unwrap();
+        }
+        assert!(!driver.needs_settle_frames());
+    }
+}
