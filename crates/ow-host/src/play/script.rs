@@ -92,8 +92,8 @@ pub struct SegmentActions {
     /// Toggle the Pause Menu open/closed on first tick (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
     /// UNVERIFIED).
     pub pause_toggle: bool,
-    /// Place Maya inside Sanctuary's rotunda facing `FastTravelStation_0` (~210 uu in front) on first tick
-    /// (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+    /// Place Maya inside Sanctuary's rotunda facing `FastTravelStation_0` (~240 uu in front, ~+6 deg upward pitch)
+    /// on first tick (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
     pub face_fast_travel: bool,
     /// Open `UI_FastTravelStation` menu directly on first tick (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
     /// UNVERIFIED).
@@ -101,6 +101,9 @@ pub struct SegmentActions {
     /// Open the nearest Marcus Weapons vending machine (`ShopKind::Weapons`) directly on first tick
     /// (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
     pub vendor_open_weapons: bool,
+    /// Open the nearest Dr. Zed Health/Shields vending machine (`ShopKind::Health`) directly on first tick
+    /// (Wave 2 Q4, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+    pub vendor_open_health: bool,
     /// Jump `host_down` directly into `RespawnStage::ReMaterializing` (progress ~0.45) at `FastTravelStation_0`'s
     /// exit point with 3rd-person rotunda camera & Maya materializing (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
     /// UNVERIFIED).
@@ -147,6 +150,7 @@ impl SegmentActions {
             face_fast_travel: false,
             fast_travel_open: false,
             vendor_open_weapons: false,
+            vendor_open_health: false,
             force_rerez: false,
             force_respawn_notice: false,
         }
@@ -187,6 +191,7 @@ impl SegmentActions {
             || self.face_fast_travel
             || self.fast_travel_open
             || self.vendor_open_weapons
+            || self.vendor_open_health
             || self.force_rerez
             || self.force_respawn_notice
     }
@@ -263,6 +268,7 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 | "give_up"
                 | "vendor_open"
                 | "vendor_open_weapons"
+                | "vendor_open_health"
                 | "pause"
                 | "face_fast_travel"
                 | "fast_travel_open"
@@ -309,6 +315,7 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 "give_up" => extra.give_up = true,
                 "vendor_open" => extra.vendor_open = true,
                 "vendor_open_weapons" => extra.vendor_open_weapons = true,
+                "vendor_open_health" => extra.vendor_open_health = true,
                 "pause" => extra.pause_toggle = true,
                 "face_fast_travel" => extra.face_fast_travel = true,
                 "fast_travel_open" => extra.fast_travel_open = true,
@@ -316,7 +323,7 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 "force_respawn_notice" => extra.force_respawn_notice = true,
                 other => {
                     return Err(format!(
-                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, mission_*, force_down, second_wind, spawn_range_targets, give_up, vendor_open, vendor_open_weapons, pause, face_fast_travel, fast_travel_open, force_rerez, force_respawn_notice, or wait)"
+                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, mission_*, force_down, second_wind, spawn_range_targets, give_up, vendor_open, vendor_open_weapons, vendor_open_health, pause, face_fast_travel, fast_travel_open, force_rerez, force_respawn_notice, or wait)"
                     ));
                 }
             }
@@ -845,6 +852,16 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             "vendor_open_weapons",
             SegmentActions {
                 vendor_open_weapons: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "vendor_open_health" => (
+            "vendor_open_health",
+            SegmentActions {
+                vendor_open_health: true,
                 ..SegmentActions::none()
             },
             false,

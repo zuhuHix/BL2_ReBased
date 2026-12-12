@@ -67,7 +67,8 @@ use crate::camera::{Controls, FlyCamera, PITCH_LIMIT};
 use crate::doors::{DoorAudioCue, DoorTransformUpdate, DoorsState};
 use crate::down::{
     DownCameraOverlay, DownConfig, DownConstraints, DownPhase, HOST_PLAY_GIVE_UP_HOLD_SEC,
-    HostPlayDownRuntime, RespawnCostNotice, RespawnStage, compute_respawn_ammo_refill,
+    HostPlayDownRuntime, RespawnCostNotice, RespawnSpeedMode, RespawnStage,
+    compute_respawn_ammo_refill,
 };
 use crate::draw::DrawPlan;
 use crate::fast_travel_movie::{
@@ -93,7 +94,7 @@ use crate::inventory_thumbs::{
     ThumbGearAssembler,
 };
 use crate::lighting::{DynamicLight, PostProcessSettings};
-use crate::pause_movie::{PauseMenuAction, PauseMenuState};
+use crate::pause_movie::{PauseMenuAction, PauseMenuEntry, PauseMenuState};
 use crate::postprocess::{DownPostProcessParams, InventoryBackdropParams};
 use crate::loadout::{
     LoadoutSlot, MAX_LOADOUT_SLOTS, PHASELOCK_COOLDOWN_SECONDS, PHASELOCK_DURATION_SECONDS,
@@ -141,8 +142,8 @@ use crate::vendor_movie::{
     VendorMovieDetails, VendorMovieTab, VendorVisualLayout,
 };
 use crate::vendors::{
-    VendorItemKind, VendorOverlayView, VendorTab, VendorTransactionContext, VendorsState,
-    family_index,
+    BuyBackItemKind, VendorItemKind, VendorOverlayView, VendorPage, VendorTransactionContext,
+    VendorsState, family_index,
 };
 use crate::vfx::{PhaselockOrb, VfxRenderer, VfxState};
 use crate::viewmodel::{LoadoutVisuals, WeaponVisualSlot};
@@ -1200,6 +1201,10 @@ pub struct VendorThumbPayload {
     pub rows: BTreeMap<usize, VendorThumbItem>,
     /// Optional 3D thumbnail item for `VendorOverlayView::featured` (`ITEM OF THE DAY`).
     pub featured: Option<VendorThumbItem>,
+    /// Optional Scaleform tab override (`Some(VendorMovieTab::BuyBack)` when on [`VendorPage::BuyBack`])
+    /// pushed into `WindowedUiLayer::set_vendor_tab_override` (Wave 2 Q4, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub tab_override: Option<VendorMovieTab>,
 }
 
 /// Shared one-shot action bridge delivering `E` (interact), `R` (reload), `F` (Phaselock), weapon-slot inputs,
@@ -2923,20 +2928,36 @@ impl PlayWorld {
         let equipped_compare = self.loadout.as_ref().and_then(PlayLoadout::active_slot);
         let mut row_details: Vec<Option<VendorCardDetail>> = Vec::with_capacity(vendor_view.rows.len());
         let mut featured_detail: Option<VendorCardDetail> = None;
-        let mut thumb_payload = VendorThumbPayload::default();
+        let mut thumb_payload = VendorThumbPayload {
+            tab_override: self
+                .vendors
+                .is_buy_back_tab()
+                .then_some(VendorMovieTab::BuyBack),
+            ..VendorThumbPayload::default()
+        };
 
         if let Some(machine_idx) = self.vendors.open_machine_index()
             && let Some(machine) = self.vendors.machines().get(machine_idx)
         {
-            match vendor_view.tab {
-                VendorTab::Buy => {
+            match self.vendors.page() {
+                VendorPage::Buy => {
                     for (row_idx, stock) in machine.stock.iter().enumerate() {
                         let synth_id = vendor_synthetic_item_id(&machine.id, 0, row_idx, &stock.title);
-                        let (mut detail, mut thumb_opt) = build_vendor_stock_card_detail(
-                            stock,
-                            synth_id,
-                            equipped_compare,
-                        );
+                        let (mut detail, mut thumb_opt) =
+                            if let Some(gear) = self.vendors.rolled_gear_for(machine_idx, row_idx) {
+                                let has_3d = gear.visual.has_3d_asset();
+                                let detail = build_vendor_gear_card_detail(gear, has_3d);
+                                let item_id = if gear.id != 0 { gear.id } else { synth_id };
+                                let thumb = has_3d.then(|| VendorThumbItem::Gear {
+                                    item_id,
+                                    kind: gear.slot,
+                                    spec: gear.visual.clone(),
+                                    rarity_color: gear.rarity_color,
+                                });
+                                (detail, thumb)
+                            } else {
+                                build_vendor_stock_card_detail(stock, synth_id, equipped_compare)
+                            };
                         if stock.sold_out {
                             detail.has_external_thumbnail = false;
                             thumb_opt = None;
@@ -2953,7 +2974,7 @@ impl PlayWorld {
                         row_details.push(Some(detail));
                     }
                 }
-                VendorTab::Sell => {
+                VendorPage::Sell => {
                     // Must match `VendorsState::overlay_view_with_inventory` ordering:
                     // `inventory.backpack` first, then equipped `loadout.slots`.
                     let mut row_idx = 0usize;
@@ -3006,6 +3027,52 @@ impl PlayWorld {
                         }
                     }
                 }
+                VendorPage::BuyBack => {
+                    for (row_idx, entry) in self.vendors.buy_back_entries().iter().enumerate() {
+                        match &entry.kind {
+                            BuyBackItemKind::Weapon(slot) => {
+                                let synth_id =
+                                    vendor_synthetic_item_id(&machine.id, 2, row_idx, &entry.title);
+                                let detail =
+                                    build_vendor_weapon_card_detail(slot, equipped_compare, true);
+                                thumb_payload.rows.insert(
+                                    row_idx,
+                                    VendorThumbItem::Weapon {
+                                        item_id: synth_id,
+                                        slot: (**slot).clone(),
+                                    },
+                                );
+                                row_details.push(Some(detail));
+                            }
+                            BuyBackItemKind::Gear(gear) => {
+                                let has_3d = gear.visual.has_3d_asset();
+                                let detail = build_vendor_gear_card_detail(gear, has_3d);
+                                if has_3d {
+                                    let item_id = if gear.id != 0 {
+                                        gear.id
+                                    } else {
+                                        vendor_synthetic_item_id(
+                                            &machine.id,
+                                            2,
+                                            row_idx,
+                                            &entry.title,
+                                        )
+                                    };
+                                    thumb_payload.rows.insert(
+                                        row_idx,
+                                        VendorThumbItem::Gear {
+                                            item_id,
+                                            kind: gear.slot,
+                                            spec: gear.visual.clone(),
+                                            rarity_color: gear.rarity_color,
+                                        },
+                                    );
+                                }
+                                row_details.push(Some(detail));
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -3042,6 +3109,18 @@ impl PlayWorld {
     pub fn with_host_down_runtime(mut self, runtime: HostPlayDownRuntime) -> Self {
         self.host_down = runtime;
         self
+    }
+
+    /// Configures the live respawn & voluntary Fast Travel timing mode (`ClassicBl2` vs `FastWarp`;
+    /// Wave 2 Q4, AI-assisted (Antigravity / Gemini 4 Neon); `FastWarp` timings are **UNVERIFIED**).
+    pub fn with_respawn_speed_mode(mut self, mode: RespawnSpeedMode) -> Self {
+        self.host_down.set_speed_mode(mode);
+        self
+    }
+
+    /// Returns the currently active respawn & Fast Travel timing mode (`ClassicBl2` vs `FastWarp`).
+    pub fn respawn_speed_mode(&self) -> RespawnSpeedMode {
+        self.host_down.speed_mode()
     }
 
     /// Read-only view of the interactive Sanctuary Fire Mission controller, if attached.
@@ -3750,27 +3829,32 @@ impl PlayWorld {
         if actions.face_fast_travel
             && let Some(station) = self.fast_travel_stations.primary_fast_travel().cloned()
         {
-            let (out_x, out_y, floor_z) = if let Some(ep) = station.exit_points.first() {
+            let floor_z = station
+                .exit_points
+                .first()
+                .map(|ep| f64::from(ep.location[2]))
+                .unwrap_or_else(|| f64::from(station.location[2]) + 80.0);
+            let [fwd, _, _] = rotator_axes(station.rotation);
+            let fwd_d = sqrt_f64(fwd[0] * fwd[0] + fwd[1] * fwd[1]);
+            let (out_x, out_y) = if fwd_d.is_finite() && fwd_d > 1e-4 {
+                (fwd[0] / fwd_d, fwd[1] / fwd_d)
+            } else if let Some(ep) = station.exit_points.first() {
                 let dx = f64::from(ep.location[0]) - f64::from(station.location[0]);
                 let dy = f64::from(ep.location[1]) - f64::from(station.location[1]);
                 let d = sqrt_f64(dx * dx + dy * dy);
                 if d.is_finite() && d > 1.0 {
-                    (dx / d, dy / d, f64::from(ep.location[2]))
+                    (dx / d, dy / d)
                 } else {
-                    (0.0, 1.0, f64::from(station.location[2]) + 80.0)
+                    (0.0, 1.0)
                 }
             } else {
-                let [fwd, _, _] = rotator_axes(station.rotation);
-                let d = sqrt_f64(fwd[0] * fwd[0] + fwd[1] * fwd[1]);
-                if d.is_finite() && d > 1e-4 {
-                    (fwd[0] / d, fwd[1] / d, f64::from(station.location[2]) + 80.0)
-                } else {
-                    (0.0, 1.0, f64::from(station.location[2]) + 80.0)
-                }
+                (0.0, 1.0)
             };
+            // Stand 240 uu dead-center in front of the deployed station with a gentle +6.2 deg upward pitch
+            // so wings, 4 projector pods, console pad, top Eye lens, and floating map banner stay framed (UNVERIFIED).
             let stand_loc = [
-                f64::from(station.location[0]) + out_x * 210.0,
-                f64::from(station.location[1]) + out_y * 210.0,
+                f64::from(station.location[0]) + out_x * 240.0,
+                f64::from(station.location[1]) + out_y * 240.0,
                 floor_z,
             ];
             self.mover.params = self.standing_params;
@@ -3782,7 +3866,7 @@ impl PlayWorld {
             let target = [
                 f64::from(station.location[0]),
                 f64::from(station.location[1]),
-                f64::from(station.location[2]) + 92.0,
+                eye[2] + 26.0,
             ];
             let dir = [
                 (target[0] - eye[0]) as f32,
@@ -4837,15 +4921,26 @@ impl PlayWorld {
                 }
             }
             PauseMenuAction::ToggleOptionsHint => {
-                if self.pause_menu.status_note.is_some() {
+                let (w, h) = if self.viewport.0 > 0 && self.viewport.1 > 0 {
+                    self.viewport
+                } else {
+                    (1280, 720)
+                };
+                let fov_int = self.fov_deg.round() as i32;
+                if self.pause_menu.selected_entry() == Some(PauseMenuEntry::Options) {
+                    let mode = self.host_down.toggle_speed_mode();
+                    let mode_label = match mode {
+                        RespawnSpeedMode::FastWarp => "RESPAWN MODE: FAST WARP (2.4s)",
+                        RespawnSpeedMode::ClassicBl2 => "RESPAWN MODE: CLASSIC BL2 (12.3s)",
+                    };
+                    self.pause_menu.fast_warp_respawn = mode == RespawnSpeedMode::FastWarp;
+                    self.set_status_toast(mode_label);
+                    self.pause_menu.status_note = Some(format!(
+                        "{mode_label}  |  RES {w}x{h}  |  FOV {fov_int}  |  [WASD] Move  [Tab] ECHO  [F] Phaselock  [E] Use"
+                    ));
+                } else if self.pause_menu.status_note.is_some() {
                     self.pause_menu.status_note = None;
                 } else {
-                    let (w, h) = if self.viewport.0 > 0 && self.viewport.1 > 0 {
-                        self.viewport
-                    } else {
-                        (1280, 720)
-                    };
-                    let fov_int = self.fov_deg.round() as i32;
                     self.pause_menu.status_note = Some(format!(
                         "RES {w}x{h}  |  FOV {fov_int}  |  [WASD] Move  [Tab] ECHO  [F] Phaselock  [E] Use"
                     ));
@@ -4955,9 +5050,13 @@ impl PlayWorld {
         }
     }
 
-    /// Opens the nearest Marcus Weapons vending machine (`ShopKind::Weapons`) to Maya regardless of
-    /// distance, falling back to the nearest machine of any kind (used by `vendor_open_weapons` scripts).
-    fn open_nearest_weapons_vendor(&mut self, frame_world_audio_cues: &mut Vec<WorldAudioCue>) {
+    /// Opens the nearest vending machine matching `kind` to Maya regardless of distance,
+    /// falling back to the nearest machine of any kind (used by `vendor_open_weapons` / `vendor_open_health` scripts).
+    fn open_nearest_vendor_of_kind(
+        &mut self,
+        kind: ow_mission::vendors::ShopKind,
+        frame_world_audio_cues: &mut Vec<WorldAudioCue>,
+    ) {
         if self.vendors.is_empty() {
             return;
         }
@@ -4968,15 +5067,15 @@ impl PlayWorld {
             let dz = f64::from(p[2]) - loc[2];
             dx * dx + dy * dy + dz * dz
         };
-        let weapons_idx = self
+        let matching_idx = self
             .vendors
             .machines()
             .iter()
             .enumerate()
-            .filter(|(_, m)| m.kind == ow_mission::vendors::ShopKind::Weapons)
+            .filter(|(_, m)| m.kind == kind)
             .min_by(|(_, a), (_, b)| dist_sq(a.location).total_cmp(&dist_sq(b.location)))
             .map(|(idx, _)| idx);
-        let chosen = weapons_idx.or_else(|| {
+        let chosen = matching_idx.or_else(|| {
             self.vendors
                 .machines()
                 .iter()
@@ -5750,8 +5849,16 @@ impl Simulation for PlayWorld {
                 continue;
             }
 
-            if actions.vendor_open_weapons && self.fly.is_none() {
-                self.open_nearest_weapons_vendor(&mut frame_world_audio_cues);
+            if actions.vendor_open_health && self.fly.is_none() {
+                self.open_nearest_vendor_of_kind(
+                    ow_mission::vendors::ShopKind::Health,
+                    &mut frame_world_audio_cues,
+                );
+            } else if actions.vendor_open_weapons && self.fly.is_none() {
+                self.open_nearest_vendor_of_kind(
+                    ow_mission::vendors::ShopKind::Weapons,
+                    &mut frame_world_audio_cues,
+                );
             } else if actions.vendor_open && self.fly.is_none() {
                 self.open_nearest_vendor(&mut frame_world_audio_cues);
             }
@@ -5759,12 +5866,11 @@ impl Simulation for PlayWorld {
                 && self.vendors.is_open()
             {
                 let target = match vtab {
-                    VendorMovieTab::Buy | VendorMovieTab::BuyBack => VendorTab::Buy,
-                    VendorMovieTab::Sell => VendorTab::Sell,
+                    VendorMovieTab::Buy => VendorPage::Buy,
+                    VendorMovieTab::BuyBack => VendorPage::BuyBack,
+                    VendorMovieTab::Sell => VendorPage::Sell,
                 };
-                if self.vendors.tab() != target {
-                    self.vendors.toggle_tab();
-                }
+                self.vendors.set_page(target);
             }
 
             if let Some((_, rem)) = self.status_toast.as_mut() {
@@ -5846,12 +5952,11 @@ impl Simulation for PlayWorld {
                             }
                             VendorClickAction::SelectTab(tab) => {
                                 let target = match tab {
-                                    VendorMovieTab::Buy | VendorMovieTab::BuyBack => VendorTab::Buy,
-                                    VendorMovieTab::Sell => VendorTab::Sell,
+                                    VendorMovieTab::Buy => VendorPage::Buy,
+                                    VendorMovieTab::BuyBack => VendorPage::BuyBack,
+                                    VendorMovieTab::Sell => VendorPage::Sell,
                                 };
-                                if self.vendors.tab() != target {
-                                    self.vendors.toggle_tab();
-                                }
+                                self.vendors.set_page(target);
                             }
                             VendorClickAction::SelectRow(row_idx) => {
                                 if self.vendors.selected_index() == row_idx {
@@ -5866,8 +5971,8 @@ impl Simulation for PlayWorld {
                                 }
                             }
                             VendorClickAction::SelectFeatured => {
-                                if self.vendors.tab() != VendorTab::Buy {
-                                    self.vendors.toggle_tab();
+                                if self.vendors.page() != VendorPage::Buy {
+                                    self.vendors.set_page(VendorPage::Buy);
                                 }
                                 let feat_idx = self
                                     .vendors
@@ -5890,7 +5995,8 @@ impl Simulation for PlayWorld {
                     }
                     if self.vendors.is_open() {
                         if ui_tab_toggle {
-                            self.vendors.toggle_tab();
+                            let delta = if ui_nav_x < 0 { -1 } else { 1 };
+                            self.vendors.cycle_tab(delta);
                         }
                         if ui_nav != 0 {
                             self.vendors.move_selection(ui_nav, sell_len);
@@ -6353,10 +6459,12 @@ impl Simulation for PlayWorld {
             self.apply_sanctuary_slice_script_directives(&actions);
             self.sync_host_down_constraints();
 
-            // Advance voluntary Fast Travel blue wormhole tunnel (~1.8 s -> 3rd-person `ReMaterializing` at station).
+            // Advance voluntary Fast Travel blue wormhole tunnel (`0.55 s` FastWarp or `1.8 s` ClassicBl2
+            // -> 3rd-person `ReMaterializing` at station; Wave 2 Q4, UNVERIFIED).
             if let Some(elapsed) = self.fast_travel_tunnel_sec.as_mut() {
                 *elapsed += DEFAULT_STEP_SECONDS;
-                if *elapsed >= 1.8 {
+                let ft_dur = self.host_down.speed_mode().travel_tunnel_duration_sec();
+                if *elapsed >= ft_dur {
                     self.fast_travel_tunnel_sec = None;
                     let (station_loc, exit_loc, exit_rot) = self.select_respawn_exit_pose(
                         [
@@ -7246,6 +7354,8 @@ impl Simulation for PlayWorld {
             self.pause_menu.party_count = 1;
             self.pause_menu.party_capacity = 4;
             self.pause_menu.is_host = true;
+            self.pause_menu.fast_warp_respawn =
+                self.host_down.speed_mode() == RespawnSpeedMode::FastWarp;
             self.pause_menu.player_summary = format!(
                 "Maya  |  Lv {player_level}  |  ${}  |  {} Eridium",
                 self.player_money, self.player_eridium
@@ -7365,16 +7475,22 @@ impl Simulation for PlayWorld {
             None
         };
         let down_post_process = if let Some(elapsed) = self.fast_travel_tunnel_sec {
-            let fade_in = (elapsed / 0.25).clamp(0.0, 1.0);
-            let fade_out = ((1.8 - elapsed) / 0.22).clamp(0.0, 1.0);
-            let flash = if elapsed > 1.55 {
-                ((elapsed - 1.55) / 0.25).clamp(0.0, 1.0) * 0.65
+            let speed_mode = self.host_down.speed_mode();
+            let ft_dur = speed_mode.travel_tunnel_duration_sec();
+            let fade_in_dur = (ft_dur * 0.14).clamp(0.08, 0.25);
+            let fade_out_dur = (ft_dur * 0.12).clamp(0.08, 0.22);
+            let flash_dur = (ft_dur * 0.14).clamp(0.08, 0.25);
+            let flash_start = (ft_dur - flash_dur).max(0.0);
+            let fade_in = (elapsed / fade_in_dur).clamp(0.0, 1.0);
+            let fade_out = ((ft_dur - elapsed) / fade_out_dur).clamp(0.0, 1.0);
+            let flash = if elapsed > flash_start {
+                ((elapsed - flash_start) / flash_dur).clamp(0.0, 1.0) * 0.65
             } else {
                 0.0
             };
             DownPostProcessParams {
                 new_u_tunnel_alpha: (fade_in * fade_out).clamp(0.0, 1.0),
-                new_u_tunnel_time: elapsed,
+                new_u_tunnel_time: elapsed * speed_mode.tunnel_visual_speed_scale(),
                 rerez_flash_alpha: flash,
                 ..DownPostProcessParams::default()
             }
@@ -10656,7 +10772,12 @@ impl PlayDrawer {
                                 ft_state,
                             )?;
                         } else if let Some(v_view) = vendor_ui {
+                            let tab_override = vendor_thumb_payload.and_then(|p| p.tab_override);
                             ui_layer.set_vendor_details(vendor_details.clone());
+                            if tab_override.is_some() && ui_layer.bl2_vendor_driver().is_none() {
+                                let _ = ui_layer.render_vendor(device, queue, size, v_view);
+                            }
+                            ui_layer.set_vendor_tab_override(tab_override);
                             bl2_vendor_ready = ui_layer.encode_vendor(
                                 device,
                                 queue,
@@ -11951,7 +12072,12 @@ impl Drawer for PlayDrawer {
                 bl2_fast_travel_ready =
                     ui.encode_fast_travel(device, queue, encoder, target, size, ft_state)?;
             } else if let Some(ref vendor_view) = self.vendor_ui {
+                let tab_override = self.vendor_thumb_payload.as_ref().and_then(|p| p.tab_override);
                 ui.set_vendor_details(self.vendor_details.clone());
+                if tab_override.is_some() && ui.bl2_vendor_driver().is_none() {
+                    let _ = ui.render_vendor(device, queue, size, vendor_view);
+                }
+                ui.set_vendor_tab_override(tab_override);
                 bl2_vendor_ready =
                     ui.encode_vendor(device, queue, encoder, target, size, vendor_view)?;
             } else if !in_respawn_cinematic {

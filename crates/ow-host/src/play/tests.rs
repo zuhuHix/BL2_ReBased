@@ -4932,3 +4932,427 @@ fn w2_play_script_directives_face_fast_travel_open_weapons_rerez_and_notice() {
     assert_eq!(notice.remaining_cash, 465);
     assert_eq!(sim_rn.player_money(), 465);
 }
+
+#[test]
+fn q4_vendor_rolled_gear_and_buy_back_movie_details_and_3d_thumbs() {
+    use crate::inventory::{BackpackItem, GearSlotKind, GearStatRow, ItemMark, gear_item_from_vendor};
+    use crate::vendor_movie::{VendorClickAction, VendorMovieTab};
+    use crate::vendors::{
+        VendorCurrency, VendorItemKind, VendorMachine, VendorPage, VendorStockItem, VendorsState,
+    };
+
+    let mut rolled_shield = gear_item_from_vendor(
+        77_001,
+        GearSlotKind::Shield,
+        "Synthetic Pangolin Barrier",
+        "Rare",
+        8,
+        240,
+        "Synthetic reinforced capacitor.",
+    );
+    rolled_shield.manufacturer = "Pangolin".to_string();
+    rolled_shield.rarity_color = [0.16, 0.56, 1.0];
+    rolled_shield.stats = vec![
+        GearStatRow::new("capacity", "Capacity", 420.0, "420", 0, Some(true)),
+        GearStatRow::new("recharge_rate", "Recharge Rate", 65.0, "65", 0, Some(true)),
+        GearStatRow::new("recharge_delay", "Recharge Delay", 3.10, "3.10", 2, Some(false)),
+    ];
+    rolled_shield.fun_stats_markup =
+        Some("• <font color=\"#44DDFF\">High-capacity synthetic shield.</font>".to_string());
+    rolled_shield.visual.skeletal_mesh_path = Some("Synth_Shields.Mesh.SynthBarrier".to_string());
+
+    let machine = VendorMachine {
+        id: "Synth.HealthVendor_0".to_string(),
+        point: "Synth.HealthVendor_0".to_string(),
+        display_name: "Synth Meds".to_string(),
+        kind: ow_mission::vendors::ShopKind::Health,
+        location: [100.0, 0.0, 0.0],
+        rotation: Rotator::default(),
+        world_min: [60.0, -40.0, 0.0],
+        world_max: [140.0, 40.0, 128.0],
+        stock: vec![VendorStockItem {
+            title: rolled_shield.title.clone(),
+            subtitle: "LV 8 PANGOLIN SHIELD".to_string(),
+            rarity_name: rolled_shield.rarity_name.clone(),
+            rarity_color: rolled_shield.rarity_color,
+            item_level: 8,
+            monetary_value: rolled_shield.monetary_value,
+            price: 1252,
+            currency: VendorCurrency::Credits,
+            featured: true,
+            infinite_stock: false,
+            sold_out: false,
+            kind: VendorItemKind::Gear {
+                category: "SHIELD".to_string(),
+                description: "Synthetic shield".to_string(),
+            },
+        }],
+        restock_count: 0,
+    };
+
+    let mut vendors = VendorsState::from_machines(vec![machine], 20.0, 8, Vec::new());
+    assert!(vendors.set_rolled_gear(0, 0, rolled_shield.clone()));
+    vendors.open_index(0);
+
+    let equipped = synthetic_test_slot(35.0, 0.25, 12, 2.0);
+    let mut bp_weapon = synthetic_test_slot(42.0, 0.30, 8, 1.8);
+    bp_weapon.display_name = "Synth Sell Pistol".to_string();
+    bp_weapon.monetary_value = 180;
+    let mut bp_gear = rolled_shield.clone();
+    bp_gear.id = 88_002;
+    bp_gear.title = "Synth Sell Mod".to_string();
+    bp_gear.slot = GearSlotKind::GrenadeMod;
+    bp_gear.monetary_value = 150;
+
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_loadout(PlayLoadout::new(vec![equipped]))
+        .with_vendors(vendors);
+    sim.set_player_money(500);
+    sim.inventory.backpack.push(BackpackItem::Gear(bp_gear.clone()));
+    sim.inventory.backpack.push(BackpackItem::Weapon {
+        id: 88_003,
+        slot: Box::new(bp_weapon.clone()),
+        mark: ItemMark::None,
+    });
+
+    // 1. Buy tab: rolled gear sidecar drives card stats, manufacturer, fun_stats_markup, and 3D thumb.
+    let buy_view = sim
+        .vendors()
+        .overlay_view_with_inventory(sim.player_money(), 0, sim.loadout(), Some(sim.inventory()))
+        .expect("buy overlay view");
+    let (buy_details, buy_thumbs) = sim.build_vendor_movie_details(&buy_view, 8);
+    assert_eq!(buy_thumbs.tab_override, None);
+    let row0 = buy_details.row_details[0].as_ref().expect("rolled shield detail");
+    assert_eq!(row0.manufacturer, "pangolin");
+    assert_eq!(row0.stats[0].display, "420");
+    assert_eq!(row0.fun_stats_markup, rolled_shield.fun_stats_markup);
+    assert!(row0.has_external_thumbnail);
+    assert!(matches!(
+        buy_thumbs.rows.get(&0),
+        Some(VendorThumbItem::Gear { item_id: 77_001, kind: GearSlotKind::Shield, .. })
+    ));
+    assert!(matches!(
+        buy_thumbs.featured,
+        Some(VendorThumbItem::Gear { item_id: 77_001, kind: GearSlotKind::Shield, .. })
+    ));
+
+    // 1b. Sold-out rolled gear suppresses 3D thumbnail & has_external_thumbnail cleanly.
+    let mut sold_machine = sim.vendors().machines()[0].clone();
+    sold_machine.stock[0].sold_out = true;
+    let mut sold_vendors = VendorsState::from_machines(vec![sold_machine], 20.0, 8, Vec::new());
+    assert!(sold_vendors.set_rolled_gear(0, 0, rolled_shield.clone()));
+    sold_vendors.open_index(0);
+    let sim_sold = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_vendors(sold_vendors);
+    let sold_view = sim_sold
+        .vendors()
+        .overlay_view_with_inventory(500, 0, None, Some(sim_sold.inventory()))
+        .expect("sold buy overlay view");
+    let (sold_details, sold_thumbs) = sim_sold.build_vendor_movie_details(&sold_view, 8);
+    assert!(!sold_details.row_details[0].as_ref().unwrap().has_external_thumbnail);
+    assert!(sold_thumbs.rows.is_empty());
+    assert!(sold_thumbs.featured.is_none());
+
+    // 2. Switch to Sell via mouse click, sell both backpack items (Gear then Weapon).
+    sim.push_vendor_click(VendorClickAction::SelectTab(VendorMovieTab::Sell));
+    let _ = sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(sim.vendors().page(), VendorPage::Sell);
+
+    for _ in 0..2 {
+        let _ = sim
+            .step(
+                &[HostCommand::PlayActions(PlayActions {
+                    ui_confirm: true,
+                    ..PlayActions::default()
+                })],
+                FRAME_60,
+            )
+            .unwrap();
+    }
+    assert_eq!(sim.inventory().used(), 0, "both backpack items must be sold");
+    assert_eq!(sim.vendors().buy_back_entries().len(), 2);
+
+    // 3. Switch to BuyBack via mouse click -> exact tab_override, cards, and 3D thumbs!
+    sim.push_vendor_click(VendorClickAction::SelectTab(VendorMovieTab::BuyBack));
+    let snap_bb = sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(sim.vendors().page(), VendorPage::BuyBack);
+    assert!(sim.vendors().is_buy_back_tab());
+    let bb_view = snap_bb.vendor_ui.expect("buy back view");
+    assert_eq!(bb_view.rows.len(), 2);
+    let (bb_details, bb_thumbs) = sim.build_vendor_movie_details(&bb_view, 8);
+    assert_eq!(bb_thumbs.tab_override, Some(VendorMovieTab::BuyBack));
+    assert_eq!(bb_details.row_details.len(), 2);
+    // Buy Back ring is newest-first: row 0 = sold Weapon, row 1 = sold Gear.
+    assert!(matches!(bb_thumbs.rows.get(&0), Some(VendorThumbItem::Weapon { .. })));
+    assert!(matches!(
+        bb_thumbs.rows.get(&1),
+        Some(VendorThumbItem::Gear { item_id: 88_002, kind: GearSlotKind::GrenadeMod, .. })
+    ));
+
+    // 4. Confirming Buy Back restores the sold weapon (into an open loadout slot) and then the sold gear
+    //    (into Maya's backpack), deducting exact monetary value with no shop markup.
+    let money_before_bb = sim.player_money();
+    assert_eq!(sim.loadout().unwrap().len(), 1);
+    let _ = sim
+        .step(
+            &[HostCommand::PlayActions(PlayActions {
+                ui_confirm: true,
+                ..PlayActions::default()
+            })],
+            FRAME_60,
+        )
+        .unwrap();
+    assert_eq!(
+        sim.loadout().unwrap().len(),
+        2,
+        "bought-back weapon must restore into Maya's open loadout slot"
+    );
+    assert_eq!(sim.vendors().buy_back_entries().len(), 1);
+    assert_eq!(
+        sim.player_money(),
+        money_before_bb - bp_weapon.monetary_value as u32,
+        "buying back must deduct exact monetary value without shop markup"
+    );
+
+    let money_before_gear_bb = sim.player_money();
+    let _ = sim
+        .step(
+            &[HostCommand::PlayActions(PlayActions {
+                ui_confirm: true,
+                ..PlayActions::default()
+            })],
+            FRAME_60,
+        )
+        .unwrap();
+    assert_eq!(sim.inventory().used(), 1, "bought-back gear must return to backpack");
+    assert!(sim.vendors().buy_back_entries().is_empty());
+    assert_eq!(
+        sim.player_money(),
+        money_before_gear_bb - bp_gear.monetary_value as u32
+    );
+
+    // 5. Keyboard Tab cycles cleanly: BuyBack -> Buy -> Sell -> BuyBack.
+    let _ = sim
+        .step(
+            &[HostCommand::PlayActions(PlayActions {
+                ui_tab_toggle: true,
+                ..PlayActions::default()
+            })],
+            FRAME_60,
+        )
+        .unwrap();
+    assert_eq!(sim.vendors().page(), VendorPage::Buy);
+}
+
+#[test]
+fn q4_fast_warp_respawn_and_fast_travel_tunnel_timing_and_pause_options_toggle() {
+    use crate::down::{HostPlayDownConfig, HostPlayDownRuntime, RespawnSpeedMode, RespawnStage};
+    use crate::fast_travel_movie::FastTravelAction;
+    use crate::pause_movie::PauseMenuEntry;
+    use winit::keyboard::KeyCode;
+
+    // 1. PlayWorld::new defaults to ClassicBl2 for backwards compatibility with existing tests.
+    let default_sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())));
+    assert_eq!(default_sim.respawn_speed_mode(), RespawnSpeedMode::ClassicBl2);
+
+    // 2. Voluntary Fast Travel completes in ~0.55 s under FastWarp with 2.2x visual tunnel speed.
+    let bridge = ActionBridge::default();
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge.clone())
+        .with_fast_travel_stations(synthetic_fast_travel_stations())
+        .with_host_down_runtime(HostPlayDownRuntime::new(HostPlayDownConfig::bl2_live_timings()))
+        .with_respawn_speed_mode(RespawnSpeedMode::FastWarp);
+    assert_eq!(sim.respawn_speed_mode(), RespawnSpeedMode::FastWarp);
+
+    sim.open_fast_travel_menu();
+    bridge.push_fast_travel_action(FastTravelAction::Travel {
+        location_index: 1,
+        location_id: "SynthDest".to_string(),
+        outpost_name: "SynthDest".to_string(),
+        display_name: "Synth Dest".to_string(),
+    });
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(sim.fast_travel_tunnel_sec.is_some());
+
+    // Step ~0.25 s (15 ticks) -> mid-tunnel with active alpha and 2.2x scaled tunnel time.
+    let mut mid_snap = None;
+    for _ in 0..15 {
+        mid_snap = Some(sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap());
+    }
+    let mid = mid_snap.unwrap();
+    assert!(mid.down_post_process.new_u_tunnel_alpha > 0.5);
+    assert!(
+        mid.down_post_process.new_u_tunnel_time > 0.50,
+        "FastWarp tunnel visual time should scale by 2.2x (got {})",
+        mid.down_post_process.new_u_tunnel_time
+    );
+
+    // Step another 0.35 s (21 ticks, total ~0.60 s) -> tunnel finished and entered ReMaterializing!
+    for _ in 0..21 {
+        let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    }
+    assert!(
+        sim.fast_travel_tunnel_sec.is_none(),
+        "FastWarp voluntary Fast Travel tunnel must finish in ~0.55 s"
+    );
+    assert!(matches!(
+        sim.host_down().respawn_stage(),
+        RespawnStage::ReMaterializing { .. }
+    ));
+
+    // Finish Re-Rez (~0.90 s) so Maya returns to Alive cleanly.
+    for _ in 0..60 {
+        let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    }
+    assert_eq!(sim.host_down().phase(), DownPhase::Alive);
+
+    // 3. Full death respawn (death cam + cobalt tunnel + 3rd-person Re-Rez) completes in < 2.6 s!
+    let mut sim_die = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_fast_travel_stations(synthetic_fast_travel_stations())
+        .with_host_down_runtime(HostPlayDownRuntime::new(HostPlayDownConfig::bl2_live_timings()))
+        .with_respawn_speed_mode(RespawnSpeedMode::FastWarp);
+    let _ = sim_die.host_down.force_down(&mut sim_die.host_health);
+    let _ = sim_die.host_down.update_give_up(true, HOST_PLAY_GIVE_UP_HOLD_SEC);
+    assert_eq!(sim_die.host_down().phase(), DownPhase::BleedingOut);
+
+    let mut returned_control_step = None;
+    let mut saw_rerez = false;
+    for step_idx in 1..=156 {
+        let _ = sim_die.step(&[], FRAME_60).unwrap();
+        if matches!(sim_die.host_down().respawn_stage(), RespawnStage::ReMaterializing { .. }) {
+            saw_rerez = true;
+        }
+        if saw_rerez
+            && sim_die.host_down().phase() == DownPhase::Alive
+            && !sim_die.is_in_respawn_cinematic()
+        {
+            returned_control_step = Some(step_idx);
+            break;
+        }
+    }
+    assert!(saw_rerez, "FastWarp death respawn must still play 3rd-person ReMaterializing");
+    let control_step = returned_control_step.expect("FastWarp full respawn must finish in < 2.6 s");
+    let elapsed_sec = control_step as f32 / 60.0;
+    assert!(
+        (2.2..=2.6).contains(&elapsed_sec),
+        "FastWarp full death respawn should finish around 2.4 s (got {} s)",
+        ow_core::fmt::fmt_f(f64::from(elapsed_sec), 2)
+    );
+
+    // 4. Pause Menu Options toggles FastWarp <-> ClassicBl2 live without closing menu or altering entries!
+    input.key(KeyCode::Escape, true, false, false);
+    let s_pause = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    let pm = s_pause.pause_menu.expect("Escape opens Pause Menu");
+    assert_eq!(pm.entries, PauseMenuEntry::BL2_PAUSE_ENTRIES);
+    assert!(pm.fast_warp_respawn, "PauseMenuState must mirror active FastWarp mode");
+
+    // Navigate Resume -> NetworkMode -> Options (2 downs) and press Enter -> toggles to ClassicBl2.
+    for _ in 0..2 {
+        input.key(KeyCode::ArrowDown, true, false, false);
+        let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    }
+    input.key(KeyCode::Enter, true, false, false);
+    let s_classic = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert_eq!(sim.respawn_speed_mode(), RespawnSpeedMode::ClassicBl2);
+    let pm_classic = s_classic.pause_menu.expect("Options toggle must keep Pause Menu open");
+    assert_eq!(pm_classic.entries, PauseMenuEntry::BL2_PAUSE_ENTRIES);
+    assert!(!pm_classic.fast_warp_respawn);
+    assert_eq!(
+        s_classic.status_toast.as_deref(),
+        Some("RESPAWN MODE: CLASSIC BL2 (12.3s)")
+    );
+
+    // Press Enter on Options again -> toggles back to FastWarp.
+    input.key(KeyCode::Enter, true, false, false);
+    let s_fast = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert_eq!(sim.respawn_speed_mode(), RespawnSpeedMode::FastWarp);
+    let pm_fast = s_fast.pause_menu.expect("Pause Menu stays open after second Options toggle");
+    assert!(pm_fast.fast_warp_respawn);
+    assert_eq!(
+        s_fast.status_toast.as_deref(),
+        Some("RESPAWN MODE: FAST WARP (2.4s)")
+    );
+}
+
+#[test]
+fn q4_play_script_vendor_open_health_and_buyback_tab_parse() {
+    use crate::play::script::parse_play_script;
+    use crate::vendor_movie::VendorMovieTab;
+    use crate::vendors::{VendorMachine, VendorPage, VendorsState};
+
+    let parsed = parse_play_script(
+        "vendor_open_health\nvendor_tab buyback\nvendor_tab buy\n0.05 0 0 0,vendor_open_health 0\n",
+    )
+    .expect("vendor_open_health and vendor_tab buyback must parse cleanly");
+    assert!(parsed.actions[0].vendor_open_health);
+    assert_eq!(parsed.actions[1].vendor_tab, Some(VendorMovieTab::BuyBack));
+    assert_eq!(parsed.actions[2].vendor_tab, Some(VendorMovieTab::Buy));
+    assert!(parsed.actions[3].vendor_open_health);
+
+    let make_machine = |id: &str, name: &str, kind: ow_mission::vendors::ShopKind, loc: [f32; 3]| VendorMachine {
+        id: id.to_string(),
+        point: id.to_string(),
+        display_name: name.to_string(),
+        kind,
+        location: loc,
+        rotation: Rotator::default(),
+        world_min: [loc[0] - 40.0, loc[1] - 40.0, loc[2]],
+        world_max: [loc[0] + 40.0, loc[1] + 40.0, loc[2] + 120.0],
+        stock: Vec::new(),
+        restock_count: 0,
+    };
+    let weapons_near = make_machine(
+        "Synth.WeaponsNear",
+        "Marcus Munitions",
+        ow_mission::vendors::ShopKind::Weapons,
+        [50.0, 0.0, 0.0],
+    );
+    let health_far = make_machine(
+        "Synth.HealthFar",
+        "Dr. Zed's Meds",
+        ow_mission::vendors::ShopKind::Health,
+        [1400.0, 0.0, 0.0],
+    );
+
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_vendors(VendorsState::from_machines(
+            vec![weapons_near, health_far],
+            20.0,
+            8,
+            Vec::new(),
+        ))
+        .with_play_script(parse_play_script("vendor_open_health\nvendor_tab buyback\n").unwrap());
+
+    let s1 = sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(
+        s1.vendor_ui.as_ref().map(|v| v.vendor_name.as_str()),
+        Some("Dr. Zed's Meds")
+    );
+    assert_eq!(sim.vendors().page(), VendorPage::Buy);
+
+    let _ = sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(sim.vendors().page(), VendorPage::BuyBack);
+    assert!(sim.vendors().is_buy_back_tab());
+
+    // Also verify `face_fast_travel` stands ~240 uu in front with gentle upward pitch (+5..7 deg).
+    let mut sim_ft = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_fast_travel_stations(synthetic_fast_travel_stations())
+        .with_play_script(parse_play_script("face_fast_travel\n").unwrap());
+    let s_ft = sim_ft.step(&[], FRAME_60).unwrap();
+    assert_eq!(s_ft.interact_prompt.as_deref(), Some("[E] TRAVEL"));
+    let dx = sim_ft.mover().location[0] - 200.0;
+    let dy = sim_ft.mover().location[1];
+    let dist = ow_core::num::sqrt_f64(dx * dx + dy * dy);
+    assert!(
+        (235.0..=245.0).contains(&dist),
+        "face_fast_travel should stand ~240 uu from station (got {} uu)",
+        ow_core::fmt::fmt_f(dist, 1)
+    );
+    let pitch_deg = f64::from(sim_ft.mover().view.pitch) * 360.0 / 65536.0;
+    assert!(
+        (5.0..=7.5).contains(&pitch_deg),
+        "face_fast_travel should pitch gently upward (+5..7 deg, got {} deg)",
+        ow_core::fmt::fmt_f(pitch_deg, 2)
+    );
+}

@@ -1,5 +1,6 @@
 //! `ow-host`: checks the Borderlands 2 install, then (with `--window` or `--frames N`) opens the host window and runs
 //! the frame loop; `--walk` runs the scripted Sanctuary walk headless (lane H4); `--play` walks a map in the window
+//! (defaulting to `RespawnSpeedMode::FastWarp`, or authentic BL2 timings with `--classic-respawn`; **UNVERIFIED**)
 //! and `--play-script` drives it from a script, in the window or headless (lane H4-PLAY); `--headless-probe` prints the GPU adapter without a window. Commands and exit codes in
 //! `args.rs` and below.
 //!
@@ -34,14 +35,41 @@ use ow_host::scene::{Scene, SceneAssets};
 const EYE_HEIGHT: f32 = 100.0;
 use std::time::Duration;
 
+const CLASSIC_RESPAWN_USAGE_NOTE: &str =
+    "       optional --play flag: [--classic-respawn] (use authentic 12.3 s BL2 respawn & 1.8 s Fast Travel timings instead of default FastWarp 2.4 s / 0.55 s; UNVERIFIED)";
+
 fn main() -> ExitCode {
-    let raw: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut raw: Vec<std::ffi::OsString> = Vec::new();
+    let mut classic_respawn = false;
+    for arg in std::env::args_os().skip(1) {
+        if arg.to_str() == Some("--classic-respawn") {
+            if classic_respawn {
+                eprintln!("ow-host: --classic-respawn given twice\n{}\n{CLASSIC_RESPAWN_USAGE_NOTE}", args::USAGE);
+                return ExitCode::from(2);
+            }
+            classic_respawn = true;
+        } else {
+            raw.push(arg);
+        }
+    }
     let command = match args::parse(&raw) {
         Ok(command) => command,
         Err(reason) => {
-            eprintln!("ow-host: {reason}\n{}", args::USAGE);
+            eprintln!("ow-host: {reason}\n{}\n{CLASSIC_RESPAWN_USAGE_NOTE}", args::USAGE);
             return ExitCode::from(2);
         }
+    };
+    if classic_respawn && !matches!(command, Command::Play { .. } | Command::PlayHeadless { .. }) {
+        eprintln!(
+            "ow-host: --classic-respawn is only valid with --play or --play-script\n{}\n{CLASSIC_RESPAWN_USAGE_NOTE}",
+            args::USAGE
+        );
+        return ExitCode::from(2);
+    }
+    let respawn_speed_mode = if classic_respawn {
+        ow_host::down::RespawnSpeedMode::ClassicBl2
+    } else {
+        ow_host::down::RespawnSpeedMode::FastWarp
     };
     match command {
         Command::HeadlessProbe => probe(),
@@ -91,7 +119,17 @@ fn main() -> ExitCode {
                 &roll_guns,
                 world,
                 &ui_swfs,
-                Some(PlayWindow { vsync, size, screenshot, arms, pawns, world_pawns, no_ui, fov_deg }),
+                Some(PlayWindow {
+                    vsync,
+                    size,
+                    screenshot,
+                    arms,
+                    pawns,
+                    world_pawns,
+                    no_ui,
+                    fov_deg,
+                    respawn_speed_mode,
+                }),
             ),
             Err(code) => code,
         },
@@ -596,6 +634,9 @@ struct PlayWindow {
     no_ui: bool,
     /// Horizontal world field of view in degrees at 16:9 (`60.0..=120.0`, default `90.0`; lane F2).
     fov_deg: f64,
+    /// Respawn & voluntary Fast Travel timing mode (`FastWarp` default in `--play`, `ClassicBl2` with `--classic-respawn`;
+    /// Wave 2 Q4, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    respawn_speed_mode: ow_host::down::RespawnSpeedMode,
 }
 
 /// `--play` (with `window`) or a headless `--play-script` (lane H4-PLAY), on the map loaded as a world unless
@@ -1387,13 +1428,22 @@ fn play(
                 &map_view,
             )
             .with_weapon_pool(weapon_pool.clone());
-            let vendors = ow_host::vendors::VendorsState::from_map_view(
+            let vendors = ow_host::vendors::VendorsState::from_map_view_with_pools(
                 &map_view,
+                &install.cooked,
                 ow_host::vendors::DEFAULT_VENDOR_LEVEL,
+                ow_host::loot::DEFAULT_LOOT_SEED as u32,
                 weapon_pool,
             );
+            let pool_summaries = vendors.pool_roll_summaries();
+            let pool_machines = pool_summaries.iter().filter(|s| s.rolled_from_pools).count();
+            let total_pool_drops: usize = pool_summaries.iter().map(|s| s.pool_drop_count).sum();
+            let weapon_drops: usize = pool_summaries.iter().map(|s| s.weapon_drops).sum();
+            let gear_drops: usize = pool_summaries.iter().map(|s| s.gear_drops).sum();
+            let ammo_drops: usize = pool_summaries.iter().map(|s| s.ammo_drops).sum();
+            let health_drops: usize = pool_summaries.iter().map(|s| s.health_drops).sum();
             println!(
-                "loot & vendors in {} ms: {} loot container(s), {} vending machine(s), restock {} s",
+                "loot & vendors in {} ms: {} loot container(s), {} vending machine(s) ({pool_machines} rolled from BL2 ItemPools: {total_pool_drops} drops [weapons={weapon_drops}, gear={gear_drops}, ammo={ammo_drops}, health={health_drops}]), restock {} s",
                 millis(interact_started.elapsed()),
                 loot.container_count(),
                 vendors.len(),
@@ -2025,8 +2075,13 @@ fn play(
         let respawn_loc = ow_host::down::HostPlayDownRuntime::load_respawn_localization(&install.root);
         let loc_from_game = respawn_loc.from_game_install;
         down_runtime.set_respawn_localization(respawn_loc);
+        let respawn_mode_desc = match window.respawn_speed_mode {
+            ow_host::down::RespawnSpeedMode::FastWarp => "FastWarp 2.4s / 0.55s (UNVERIFIED QOL)",
+            ow_host::down::RespawnSpeedMode::ClassicBl2 => "Classic BL2 12.3s / 1.8s",
+            _ => "Classic BL2",
+        };
         println!(
-            "sanctuary slice: Fire Mission {:?} (extracted={}) wired at {} + New-U respawn at spawn (BL2 live timings, localization_from_game={})",
+            "sanctuary slice: Fire Mission {:?} (extracted={}) wired at {} + New-U respawn at spawn ({respawn_mode_desc}, localization_from_game={})",
             mission.mission_title(),
             mission.definition().is_some(),
             marcus_source,
@@ -2069,6 +2124,7 @@ fn play(
             .with_sanctuary_mission(sanctuary_mission)
             .with_host_down_runtime(host_down_runtime);
     }
+    sim = sim.with_respawn_speed_mode(window.respawn_speed_mode);
     if let Some(loadout) = play_loadout {
         sim = sim.with_loadout(loadout);
     }
