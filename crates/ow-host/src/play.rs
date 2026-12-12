@@ -5971,24 +5971,23 @@ impl Simulation for PlayWorld {
                                 }
                             }
                             VendorClickAction::SelectFeatured => {
-                                if self.vendors.page() != VendorPage::Buy {
-                                    self.vendors.set_page(VendorPage::Buy);
-                                }
-                                let feat_idx = self
-                                    .vendors
-                                    .open_machine_index()
-                                    .and_then(|mi| self.vendors.machines().get(mi))
-                                    .and_then(|m| m.stock.iter().position(|it| it.featured))
-                                    .unwrap_or(0);
-                                if self.vendors.selected_index() == feat_idx {
-                                    self.confirm_open_vendor(
-                                        &mut frame_world_audio_cues,
-                                        &mut frame_arms_action,
-                                    );
-                                } else {
-                                    let delta = (feat_idx as i32)
-                                        .saturating_sub(self.vendors.selected_index() as i32);
-                                    self.vendors.move_selection(delta, sell_len);
+                                if self.vendors.page() == VendorPage::Buy
+                                    && let Some(feat_idx) = self
+                                        .vendors
+                                        .open_machine_index()
+                                        .and_then(|mi| self.vendors.machines().get(mi))
+                                        .and_then(|m| m.stock.iter().position(|it| it.featured))
+                                {
+                                    if self.vendors.selected_index() == feat_idx {
+                                        self.confirm_open_vendor(
+                                            &mut frame_world_audio_cues,
+                                            &mut frame_arms_action,
+                                        );
+                                    } else {
+                                        let delta = (feat_idx as i32)
+                                            .saturating_sub(self.vendors.selected_index() as i32);
+                                        self.vendors.move_selection(delta, sell_len);
+                                    }
                                 }
                             }
                         }

@@ -5004,7 +5004,9 @@ fn q4_vendor_rolled_gear_and_buy_back_movie_details_and_3d_thumbs() {
     bp_gear.slot = GearSlotKind::GrenadeMod;
     bp_gear.monetary_value = 150;
 
+    let bridge = ActionBridge::default();
     let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge.clone())
         .with_loadout(PlayLoadout::new(vec![equipped]))
         .with_vendors(vendors);
     sim.set_player_money(500);
@@ -5130,6 +5132,22 @@ fn q4_vendor_rolled_gear_and_buy_back_movie_details_and_3d_thumbs() {
         sim.player_money(),
         money_before_gear_bb - bp_gear.monetary_value as u32
     );
+
+    // 4b. SelectFeatured click while on BuyBack or Sell must be ignored (no tab jump or accidental purchase).
+    let wallet_guard = sim.player_money();
+    bridge.push_vendor_click(VendorClickAction::SelectFeatured);
+    let _ = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    assert_eq!(sim.vendors().page(), VendorPage::BuyBack);
+    assert_eq!(sim.player_money(), wallet_guard);
+    assert!(!sim.vendors().machines()[0].stock[0].sold_out);
+
+    sim.vendors.set_page(VendorPage::Sell);
+    bridge.push_vendor_click(VendorClickAction::SelectFeatured);
+    let _ = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    assert_eq!(sim.vendors().page(), VendorPage::Sell);
+    assert_eq!(sim.player_money(), wallet_guard);
+    assert!(!sim.vendors().machines()[0].stock[0].sold_out);
+    sim.vendors.set_page(VendorPage::BuyBack);
 
     // 5. Keyboard Tab cycles cleanly: BuyBack -> Buy -> Sell -> BuyBack.
     let _ = sim
