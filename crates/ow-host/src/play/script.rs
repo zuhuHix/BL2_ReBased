@@ -95,6 +95,9 @@ pub struct SegmentActions {
     /// Place Maya inside Sanctuary's rotunda facing `FastTravelStation_0` (~240 uu in front, ~+6 deg upward pitch)
     /// on first tick (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
     pub face_fast_travel: bool,
+    /// Place Maya in front of a Sanctuary Marcus Munitions vending machine aiming directly at it so `[E] SHOP`
+    /// triggers cleanly on first tick (PP4, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+    pub face_vendor: bool,
     /// Open `UI_FastTravelStation` menu directly on first tick (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
     /// UNVERIFIED).
     pub fast_travel_open: bool,
@@ -148,6 +151,7 @@ impl SegmentActions {
             vendor_tab: None,
             pause_toggle: false,
             face_fast_travel: false,
+            face_vendor: false,
             fast_travel_open: false,
             vendor_open_weapons: false,
             vendor_open_health: false,
@@ -189,6 +193,7 @@ impl SegmentActions {
             || self.vendor_tab.is_some()
             || self.pause_toggle
             || self.face_fast_travel
+            || self.face_vendor
             || self.fast_travel_open
             || self.vendor_open_weapons
             || self.vendor_open_health
@@ -271,6 +276,7 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 | "vendor_open_health"
                 | "pause"
                 | "face_fast_travel"
+                | "face_vendor"
                 | "fast_travel_open"
                 | "force_rerez"
                 | "force_respawn_notice"
@@ -318,12 +324,13 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 "vendor_open_health" => extra.vendor_open_health = true,
                 "pause" => extra.pause_toggle = true,
                 "face_fast_travel" => extra.face_fast_travel = true,
+                "face_vendor" => extra.face_vendor = true,
                 "fast_travel_open" => extra.fast_travel_open = true,
                 "force_rerez" => extra.force_rerez = true,
                 "force_respawn_notice" => extra.force_respawn_notice = true,
                 other => {
                     return Err(format!(
-                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, mission_*, force_down, second_wind, spawn_range_targets, give_up, vendor_open, vendor_open_weapons, vendor_open_health, pause, face_fast_travel, fast_travel_open, force_rerez, force_respawn_notice, or wait)"
+                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, mission_*, force_down, second_wind, spawn_range_targets, give_up, vendor_open, vendor_open_weapons, vendor_open_health, pause, face_fast_travel, face_vendor, fast_travel_open, force_rerez, force_respawn_notice, or wait)"
                     ));
                 }
             }
@@ -882,6 +889,16 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             "face_fast_travel",
             SegmentActions {
                 face_fast_travel: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "face_vendor" => (
+            "face_vendor",
+            SegmentActions {
+                face_vendor: true,
                 ..SegmentActions::none()
             },
             false,

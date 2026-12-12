@@ -3596,7 +3596,7 @@ fn ffyl_and_second_wind_hud_state_and_overlay_gating_avoid_duplicate_banners() {
     // 1. `build_bl2_hud_state_from_snapshot` supplies explicit FFYL / Second Wind titles for
     //    Scaleform `p1.dying1.fight` and `p1.secondwind.inner.text1/2` so SWF placeholder text
     //    is never left onscreen, while leaving Alive state untouched.
-    let alive = build_bl2_hud_state_from_snapshot(None, None, None, DownPhase::Alive, None, false, None, None);
+    let alive = build_bl2_hud_state_from_snapshot(None, None, None, DownPhase::Alive, None, false, None, None, None);
     assert_eq!(alive.injured_title, None);
     assert_eq!(alive.second_wind_text, None);
 
@@ -3608,6 +3608,7 @@ fn ffyl_and_second_wind_hud_state_and_overlay_gating_avoid_duplicate_banners() {
         Some(0.75),
         false,
         Some("FIGHT FOR YOUR LIFE!"),
+        None,
         None,
     );
     assert_eq!(downed.injured_title.as_deref(), Some("FIGHT FOR YOUR LIFE!"));
@@ -3624,6 +3625,7 @@ fn ffyl_and_second_wind_hud_state_and_overlay_gating_avoid_duplicate_banners() {
         true,
         Some("Mission Complete: Synth (+17 XP)"),
         None,
+        None,
     );
     assert_eq!(sw.injured_title, None);
     assert_eq!(sw.second_wind_text.as_deref(), Some("SECOND WIND!"));
@@ -3638,6 +3640,7 @@ fn ffyl_and_second_wind_hud_state_and_overlay_gating_avoid_duplicate_banners() {
         Some(0.0),
         false,
         Some("NEW-U RECONSTRUCTION..."),
+        None,
         None,
     );
     assert_eq!(bleeding.injured_title.as_deref(), Some("FIGHT FOR YOUR LIFE!"));
@@ -3654,6 +3657,7 @@ fn ffyl_and_second_wind_hud_state_and_overlay_gating_avoid_duplicate_banners() {
         DownPhase::Alive,
         None,
         false,
+        None,
         None,
         None,
     );
@@ -4703,19 +4707,25 @@ fn w2_vendor_movie_details_and_3d_thumb_payload_cover_weapons_ammo_health_and_ge
     assert!(thumbs.featured.is_some());
     assert!(thumbs.rows.contains_key(&0));
 
-    // Row 1 (Ammo): clean Ammunition subtitle + bullet, NO external 3D thumbnail!
+    // Row 1 (Ammo): clean Ammunition subtitle + bullet + real 3D StaticMesh ammo crate thumbnail (PP4).
     let a_det = details.row_details[1].as_ref().expect("ammo detail");
     assert_eq!(a_det.consumable_subtitle.as_deref(), Some("Ammunition"));
     assert_eq!(a_det.fun_stats[0].text, "Contains 54 Pistol rounds.");
-    assert!(!a_det.has_external_thumbnail);
-    assert!(!thumbs.rows.contains_key(&1));
+    assert!(a_det.has_external_thumbnail);
+    assert!(matches!(
+        thumbs.rows.get(&1),
+        Some(VendorThumbItem::Gear { spec, .. }) if spec.is_static_mesh()
+    ));
 
-    // Row 2 (Health): clean Health subtitle + restore bullet, NO external 3D thumbnail!
+    // Row 2 (Health): clean Health subtitle + restore bullet + real 3D StaticMesh Health Vial thumbnail (PP4).
     let h_det = details.row_details[2].as_ref().expect("health detail");
     assert_eq!(h_det.consumable_subtitle.as_deref(), Some("Health"));
     assert_eq!(h_det.fun_stats[0].text, "Restores 25% Health.");
-    assert!(!h_det.has_external_thumbnail);
-    assert!(!thumbs.rows.contains_key(&2));
+    assert!(h_det.has_external_thumbnail);
+    assert!(matches!(
+        thumbs.rows.get(&2),
+        Some(VendorThumbItem::Gear { spec, .. }) if spec.is_static_mesh()
+    ));
 
     // Row 3 (Shield Gear): Shield stats + 3D gear thumbnail!
     let g_det = details.row_details[3].as_ref().expect("shield detail");
@@ -5373,4 +5383,235 @@ fn q4_play_script_vendor_open_health_and_buyback_tab_parse() {
         "face_fast_travel should pitch gently upward (+5..7 deg, got {} deg)",
         ow_core::fmt::fmt_f(pitch_deg, 2)
     );
+}
+
+#[test]
+fn pp4_native_hud_prompt_forwarding_and_face_vendor_script_action() {
+    use crate::play::script::parse_play_script;
+    use crate::play::ui_layer::bl2_hud_state_from_sim_snapshot;
+    use crate::vendors::{VendorMachine, VendorsState};
+
+    // 1. `face_fast_travel` produces `[E] TRAVEL` -> Scaleform `p1.tools` frame `"computer"`.
+    let mut sim_ft = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_fast_travel_stations(synthetic_fast_travel_stations())
+        .with_play_script(parse_play_script("face_fast_travel\n").unwrap());
+    let snap_ft = sim_ft.step(&[], FRAME_60).unwrap();
+    assert_eq!(snap_ft.interact_prompt.as_deref(), Some("[E] TRAVEL"));
+    let hud_ft = bl2_hud_state_from_sim_snapshot(&snap_ft);
+    assert_eq!(
+        hud_ft
+            .use_prompt
+            .as_ref()
+            .map(|u| (u.frame.as_str(), u.text.as_str())),
+        Some(("computer", "[E] TRAVEL"))
+    );
+
+    // 2. `face_vendor` places Maya facing the Weapons machine -> `[E] SHOP` -> Scaleform `"shop"`.
+    let vendor_machine = VendorMachine {
+        id: "Synth.WeaponsPrompt".to_string(),
+        point: "VendingMachine_0".to_string(),
+        kind: ow_mission::vendors::ShopKind::Weapons,
+        display_name: "Marcus Munitions".to_string(),
+        location: [300.0, 0.0, 0.0],
+        rotation: Rotator::default(),
+        world_min: [265.0, -35.0, 0.0],
+        world_max: [335.0, 35.0, 120.0],
+        stock: Vec::new(),
+        restock_count: 0,
+    };
+    let mut sim_v = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_vendors(VendorsState::from_machines(vec![vendor_machine], 20.0, 8, Vec::new()))
+        .with_play_script(parse_play_script("face_vendor\n").unwrap());
+    let snap_v = sim_v.step(&[], FRAME_60).unwrap();
+    assert_eq!(snap_v.interact_prompt.as_deref(), Some("[E] SHOP"));
+    let hud_v = bl2_hud_state_from_sim_snapshot(&snap_v);
+    assert_eq!(
+        hud_v
+            .use_prompt
+            .as_ref()
+            .map(|u| (u.frame.as_str(), u.text.as_str())),
+        Some(("shop", "[E] SHOP"))
+    );
+
+    // 3. When `Snapshot::interact_prompt` is `None` (e.g., overlay open), `bl2_hud_state_from_sim_snapshot`
+    //    clears `use_prompt` cleanly even if `hud.target_prompt` had a stale string.
+    let mut cleared = snap_v.clone();
+    cleared.interact_prompt = None;
+    let mut stale_hud = HudSnapshot::default();
+    stale_hud.target_prompt = Some("[E] STALE".to_string());
+    cleared.hud = Some(stale_hud);
+    let hud_cleared = bl2_hud_state_from_sim_snapshot(&cleared);
+    assert_eq!(hud_cleared.use_prompt, None);
+}
+
+#[test]
+fn pp4_cross_family_weapon_and_gear_compare_arrows_and_3d_pickup_thumbs() {
+    use crate::inventory::{GearItem, GearSlotKind, GearStatRow};
+    use crate::loadout::PlayLoadout;
+    use crate::vendor_movie::VendorCompareArrow;
+    use crate::vendors::{VendorCurrency, VendorItemKind, VendorMachine, VendorStockItem, VendorsState};
+
+    // 1. Equipped Pistol vs vendor Sniper Rifle (different weapon families!) MUST emit compare arrows.
+    let mut equipped_pistol = synthetic_test_slot(30.0, 0.2, 10, 1.5);
+    equipped_pistol.weapon_type = WeaponFamily::Pistol;
+    equipped_pistol.card_accuracy = Some(85.0);
+
+    let mut vendor_sniper = synthetic_test_slot(140.0, 0.8, 6, 3.2);
+    vendor_sniper.weapon_type = WeaponFamily::SniperRifle;
+    vendor_sniper.card_accuracy = Some(96.0);
+
+    let weap_detail = build_vendor_weapon_card_detail(&vendor_sniper, Some(&equipped_pistol), true);
+    assert_eq!(weap_detail.stats[0].compare, VendorCompareArrow::Better); // Damage
+    assert_eq!(weap_detail.stats[1].compare, VendorCompareArrow::Better); // Accuracy
+    assert_eq!(weap_detail.stats[2].compare, VendorCompareArrow::Worse); // Fire Rate
+    assert_eq!(weap_detail.stats[3].compare, VendorCompareArrow::Worse); // Reload Speed
+    assert_eq!(weap_detail.stats[4].compare, VendorCompareArrow::Worse); // Magazine Size
+
+    // 2. Vendor Shield vs Maya's equipped Shield MUST emit compare arrows (Capacity Better, Delay Worse).
+    let eq_shield = GearItem::new(
+        100,
+        GearSlotKind::Shield,
+        "Equipped Shield",
+        "Pangolin",
+        "Common",
+        8,
+        50,
+        vec![
+            GearStatRow::new("capacity", "Capacity", 120.0, "120", 0, Some(true)),
+            GearStatRow::new("recharge_rate", "Recharge Rate", 20.0, "20", 0, Some(true)),
+            GearStatRow::new("recharge_delay", "Recharge Delay", 2.0, "2.0", 1, Some(false)),
+        ],
+        None,
+    );
+    let cand_shield = GearItem::new(
+        101,
+        GearSlotKind::Shield,
+        "Vendor Shield",
+        "Anshin",
+        "Rare",
+        8,
+        240,
+        vec![
+            GearStatRow::new("capacity", "Capacity", 210.0, "210", 0, Some(true)),
+            GearStatRow::new("recharge_rate", "Recharge Rate", 20.0, "20", 0, Some(true)),
+            GearStatRow::new("recharge_delay", "Recharge Delay", 3.5, "3.5", 1, Some(false)),
+        ],
+        None,
+    );
+    let gear_detail = build_vendor_gear_card_detail(&cand_shield, Some(&eq_shield), true);
+    assert_eq!(gear_detail.stats[0].compare, VendorCompareArrow::Better); // Capacity
+    assert_eq!(gear_detail.stats[1].compare, VendorCompareArrow::Equal); // Recharge Rate
+    assert_eq!(gear_detail.stats[2].compare, VendorCompareArrow::Worse); // Recharge Delay
+
+    // 3. Ammo Box, Grenade Pickup, Health Vial emit real 3D StaticMesh thumbs;
+    //    sold_out suppresses both has_external_thumbnail and VendorThumbItem cleanly.
+    let stock_rows = vec![
+        VendorStockItem {
+            title: "Pistol Ammo".into(),
+            subtitle: "AMMO".into(),
+            rarity_name: "Common".into(),
+            rarity_color: [0.9, 0.9, 0.9],
+            item_level: 1,
+            monetary_value: 20,
+            price: 20,
+            currency: VendorCurrency::Credits,
+            featured: false,
+            infinite_stock: true,
+            sold_out: false,
+            kind: VendorItemKind::Ammo {
+                family: WeaponFamily::Pistol,
+                amount: 36,
+            },
+        },
+        VendorStockItem {
+            title: "Grenades".into(),
+            subtitle: "GRENADES".into(),
+            rarity_name: "Common".into(),
+            rarity_color: [0.9, 0.9, 0.9],
+            item_level: 1,
+            monetary_value: 35,
+            price: 35,
+            currency: VendorCurrency::Credits,
+            featured: false,
+            infinite_stock: true,
+            sold_out: false,
+            kind: VendorItemKind::Ammo {
+                family: WeaponFamily::Launcher,
+                amount: 3,
+            },
+        },
+        VendorStockItem {
+            title: "Health Now!".into(),
+            subtitle: "HEALTH".into(),
+            rarity_name: "Common".into(),
+            rarity_color: [0.9, 0.9, 0.9],
+            item_level: 1,
+            monetary_value: 30,
+            price: 30,
+            currency: VendorCurrency::Credits,
+            featured: false,
+            infinite_stock: true,
+            sold_out: false,
+            kind: VendorItemKind::Health { heal_fraction: 1.0 },
+        },
+        VendorStockItem {
+            title: "Sold Out Health".into(),
+            subtitle: "HEALTH".into(),
+            rarity_name: "Common".into(),
+            rarity_color: [0.9, 0.9, 0.9],
+            item_level: 1,
+            monetary_value: 30,
+            price: 30,
+            currency: VendorCurrency::Credits,
+            featured: false,
+            infinite_stock: false,
+            sold_out: true,
+            kind: VendorItemKind::Health { heal_fraction: 0.5 },
+        },
+    ];
+    let machine = VendorMachine {
+        id: "Synth.AmmoHealth".into(),
+        point: "VendingMachine_Ammo".into(),
+        kind: ow_mission::vendors::ShopKind::Items,
+        display_name: "Ammo Dump".into(),
+        location: [200.0, 0.0, 0.0],
+        rotation: Rotator::default(),
+        world_min: [170.0, -30.0, 0.0],
+        world_max: [230.0, 30.0, 110.0],
+        stock: stock_rows,
+        restock_count: 0,
+    };
+    let mut vendors = VendorsState::from_machines(vec![machine], 20.0, 8, Vec::new());
+    vendors.open_index(0);
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_loadout(PlayLoadout::new(vec![equipped_pistol]))
+        .with_vendors(vendors);
+    sim.inventory.equipped_gear[GearSlotKind::Shield.index()] = Some(eq_shield);
+
+    let view = sim
+        .vendors()
+        .overlay_view_with_inventory(500, 0, sim.loadout(), Some(sim.inventory()))
+        .expect("open vendor view");
+    let (details, thumbs) = sim.build_vendor_movie_details(&view, 8);
+
+    // Row 0 (Pistol Ammo), Row 1 (Grenades), Row 2 (Health Now!) -> 3D StaticMesh thumbs enabled.
+    for (idx, expected_mesh) in [
+        (0usize, crate::gear_visuals::AMMO_PICKUP_PISTOL_MESH),
+        (1usize, crate::gear_visuals::AMMO_PICKUP_GRENADE_MESH),
+        (2usize, crate::gear_visuals::HEALTH_VIAL_MESH),
+    ] {
+        let det = details.row_details[idx].as_ref().expect("row detail");
+        assert!(det.has_external_thumbnail, "row {idx} must enable 3D pickup thumbnail");
+        match thumbs.rows.get(&idx) {
+            Some(VendorThumbItem::Gear { spec, .. }) => {
+                assert!(spec.is_static_mesh(), "row {idx} spec must be StaticMesh");
+                assert_eq!(spec.skeletal_mesh_path.as_deref(), Some(expected_mesh));
+            }
+            other => panic!("row {idx} expected VendorThumbItem::Gear, got {other:?}"),
+        }
+    }
+    // Row 3 (sold_out Health) -> suppressed cleanly.
+    let sold_det = details.row_details[3].as_ref().expect("sold-out row detail");
+    assert!(!sold_det.has_external_thumbnail);
+    assert!(!thumbs.rows.contains_key(&3));
 }

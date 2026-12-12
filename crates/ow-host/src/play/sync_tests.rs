@@ -2478,7 +2478,7 @@ fn play_world_loot_pickup_weapon_equip_and_vendor_menu_e_priority() {
     // 2. Turn toward Marcus Munitions at [190, 220, 0] and open the vending machine overlay.
     let turn_to_vendor = aim_input_for(&last_snap, [vendor_loc[0], vendor_loc[1], vendor_loc[2] + 64.0]);
     let aimed_vendor = sim.step(&[HostCommand::Play(turn_to_vendor)], FRAME_60).unwrap();
-    assert_eq!(aimed_vendor.interact_prompt.as_deref(), Some("[E] Marcus Munitions"));
+    assert_eq!(aimed_vendor.interact_prompt.as_deref(), Some("[E] SHOP"));
 
     // Press E to open vendor -> VendorOpen cue + active vendor_ui overlay!
     let open_vendor = sim
