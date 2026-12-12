@@ -2926,6 +2926,8 @@ impl PlayWorld {
         };
 
         let equipped_compare = self.loadout.as_ref().and_then(PlayLoadout::active_slot);
+        let active_weapon_idx = self.loadout.as_ref().map(|l| l.active);
+        let equipped_gear = &self.inventory.equipped_gear;
         let mut row_details: Vec<Option<VendorCardDetail>> = Vec::with_capacity(vendor_view.rows.len());
         let mut featured_detail: Option<VendorCardDetail> = None;
         let mut thumb_payload = VendorThumbPayload {
@@ -2946,7 +2948,8 @@ impl PlayWorld {
                         let (mut detail, mut thumb_opt) =
                             if let Some(gear) = self.vendors.rolled_gear_for(machine_idx, row_idx) {
                                 let has_3d = gear.visual.has_3d_asset();
-                                let detail = build_vendor_gear_card_detail(gear, has_3d);
+                                let eq_gear = equipped_gear[gear.slot.index()].as_ref();
+                                let detail = build_vendor_gear_card_detail(gear, eq_gear, has_3d);
                                 let item_id = if gear.id != 0 { gear.id } else { synth_id };
                                 let thumb = has_3d.then(|| VendorThumbItem::Gear {
                                     item_id,
@@ -2956,7 +2959,12 @@ impl PlayWorld {
                                 });
                                 (detail, thumb)
                             } else {
-                                build_vendor_stock_card_detail(stock, synth_id, equipped_compare)
+                                build_vendor_stock_card_detail(
+                                    stock,
+                                    synth_id,
+                                    equipped_compare,
+                                    equipped_gear,
+                                )
                             };
                         if stock.sold_out {
                             detail.has_external_thumbnail = false;
@@ -2993,7 +3001,10 @@ impl PlayWorld {
                             }
                             crate::inventory::BackpackItem::Gear(gear) => {
                                 let has_3d = gear.visual.has_3d_asset();
-                                let detail = build_vendor_gear_card_detail(gear, has_3d);
+                                let eq_gear = equipped_gear[gear.slot.index()]
+                                    .as_ref()
+                                    .filter(|eq| eq.id == 0 || eq.id != gear.id);
+                                let detail = build_vendor_gear_card_detail(gear, eq_gear, has_3d);
                                 if has_3d {
                                     thumb_payload.rows.insert(
                                         row_idx,
@@ -3014,7 +3025,12 @@ impl PlayWorld {
                         for (slot_idx, slot) in loadout.slots.iter().enumerate() {
                             let synth_id =
                                 vendor_synthetic_item_id(&machine.id, 1, slot_idx, &slot.formatted_title());
-                            let detail = build_vendor_weapon_card_detail(slot, equipped_compare, true);
+                            let cmp = if active_weapon_idx == Some(slot_idx) {
+                                None
+                            } else {
+                                equipped_compare
+                            };
+                            let detail = build_vendor_weapon_card_detail(slot, cmp, true);
                             thumb_payload.rows.insert(
                                 row_idx,
                                 VendorThumbItem::Weapon {
@@ -3046,7 +3062,10 @@ impl PlayWorld {
                             }
                             BuyBackItemKind::Gear(gear) => {
                                 let has_3d = gear.visual.has_3d_asset();
-                                let detail = build_vendor_gear_card_detail(gear, has_3d);
+                                let eq_gear = equipped_gear[gear.slot.index()]
+                                    .as_ref()
+                                    .filter(|eq| eq.id == 0 || eq.id != gear.id);
+                                let detail = build_vendor_gear_card_detail(gear, eq_gear, has_3d);
                                 if has_3d {
                                     let item_id = if gear.id != 0 {
                                         gear.id
@@ -3880,6 +3899,92 @@ impl PlayWorld {
             self.prev_location = self.mover.location;
             self.prev_eye = self.mover.eye();
             self.stats.borrow_mut().end = self.mover.location;
+        }
+        if actions.face_vendor && !self.vendors.machines().is_empty() {
+            // Prefer an unobstructed Weapons / Items / Health machine whose sightline isn't occluded
+            // by a wall or overlapped by an NPC mission prompt (e.g. Marcus standing beside his shop
+            // machine). Try candidates ordered by kind so Sanctuary's open-plaza machines win cleanly.
+            let mut order: Vec<usize> = (0..self.vendors.machines().len()).collect();
+            order.sort_by_key(|&idx| match self.vendors.machines()[idx].kind {
+                ow_mission::vendors::ShopKind::Items => 0u8,
+                ow_mission::vendors::ShopKind::Health => 1,
+                ow_mission::vendors::ShopKind::Weapons => 2,
+                _ => 3,
+            });
+            let mut chosen: Option<([f64; 3], Rotator)> = None;
+            let mut fallback: Option<([f64; 3], Rotator)> = None;
+            for idx in order {
+                let machine = &self.vendors.machines()[idx];
+                let [fwd, right, _] = rotator_axes(machine.rotation);
+                let norm_xy = |v: [f64; 3]| -> Option<(f64, f64)> {
+                    let d = sqrt_f64(v[0] * v[0] + v[1] * v[1]);
+                    (d.is_finite() && d > 1e-4).then_some((v[0] / d, v[1] / d))
+                };
+                let (fx, fy) = norm_xy(fwd).unwrap_or((1.0, 0.0));
+                let (rx, ry) = norm_xy(right).unwrap_or((-fy, fx));
+                let target = [
+                    f64::from(0.5 * (machine.world_min[0] + machine.world_max[0])),
+                    f64::from(0.5 * (machine.world_min[1] + machine.world_max[1])),
+                    f64::from(0.5 * (machine.world_min[2] + machine.world_max[2])),
+                ];
+                let min_z = machine.world_min[2].min(machine.world_max[2]);
+                let floor_z = f64::from(min_z) + self.standing_params.shape.half_height() + 2.0;
+                if !target.iter().all(|v| v.is_finite()) || !floor_z.is_finite() {
+                    continue;
+                }
+                for &(ox, oy) in &[(fx, fy), (-fx, -fy), (rx, ry), (-rx, -ry)] {
+                    let stand = [target[0] + ox * 145.0, target[1] + oy * 145.0, floor_z];
+                    let mut probe = self.mover.clone();
+                    probe.params = self.standing_params;
+                    probe.location = stand;
+                    probe.velocity = ZERO;
+                    probe.physics = Physics::Walking;
+                    probe.lift_out_of_solid(&self.world);
+                    // Reject stand positions that collided/lifted far away from the floor or produced non-finite Z.
+                    let shift_z = (probe.location[2] - floor_z).abs();
+                    if !shift_z.is_finite() || shift_z > 48.0 {
+                        continue;
+                    }
+                    let eye = probe.eye();
+                    let dir = [
+                        (target[0] - eye[0]) as f32,
+                        (target[1] - eye[1]) as f32,
+                        (target[2] - eye[2]) as f32,
+                    ];
+                    let look = frame::direction_to_rotator(dir);
+                    let pitch = frame::normalize_axis(look.pitch)
+                        .clamp(probe.params.view_pitch_min, probe.params.view_pitch_max);
+                    let rot = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
+                    let aimed_idx = self.vendors.update_aim(&self.world, eye, rot).map(|(i, _)| i);
+                    let npc_blocks = self
+                        .sanctuary_mission
+                        .as_ref()
+                        .and_then(|m| m.aim_prompt(eye, rot))
+                        .is_some();
+                    if aimed_idx == Some(idx) && !npc_blocks {
+                        chosen = Some((probe.location, rot));
+                        break;
+                    }
+                    if fallback.is_none() && aimed_idx.is_some() {
+                        fallback = Some((probe.location, rot));
+                    }
+                }
+                if chosen.is_some() {
+                    break;
+                }
+            }
+            if let Some((loc, rot)) = chosen.or(fallback) {
+                self.mover.params = self.standing_params;
+                self.mover.location = loc;
+                self.mover.velocity = ZERO;
+                self.mover.physics = Physics::Walking;
+                self.mover.view = rot;
+                self.prev_location = self.mover.location;
+                self.prev_eye = self.mover.eye();
+                self.stats.borrow_mut().end = self.mover.location;
+            }
+            // Refresh vendor aim cache to match Maya's final pose so probe iterations leave no stale aim state.
+            let _ = self.vendors.update_aim(&self.world, self.mover.eye(), self.mover.view);
         }
         if actions.fast_travel_open {
             self.open_fast_travel_menu();
@@ -7653,7 +7758,9 @@ fn build_vendor_weapon_card_detail(
     let reload = ws.reload_time.unwrap_or(crate::weapon::DEFAULT_RELOAD_TIME);
     let mag = f64::from(ws.clip_size.unwrap_or(0).max(0));
 
-    let cmp = equipped_compare.filter(|eq| eq.weapon_type == slot.weapon_type);
+    // Compare every vendor weapon against Maya's active equipped weapon regardless of weapon family
+    // (confirmed visually in `05_real_vendor_weapons_buy.png`: Pistol equipped vs Sniper/SMG/AR vendor cards).
+    let cmp = equipped_compare;
     let dmg_cmp = cmp.map_or(VendorCompareArrow::None, |eq| {
         let cand_total = dmg * f64::from(pellets.unwrap_or(1));
         let eq_pellets = eq
@@ -7756,17 +7863,35 @@ fn build_vendor_weapon_card_detail(
     }
 }
 
-/// Builds a rich BL2 [`VendorCardDetail`] for a non-weapon [`crate::inventory::GearItem`].
+/// Builds a rich BL2 [`VendorCardDetail`] for a non-weapon [`crate::inventory::GearItem`], including
+/// stat compare arrows against Maya's currently equipped gear in the same slot (PP4; **UNVERIFIED**).
 fn build_vendor_gear_card_detail(
     gear: &crate::inventory::GearItem,
+    equipped_compare: Option<&crate::inventory::GearItem>,
     has_external_thumbnail: bool,
 ) -> VendorCardDetail {
+    let cmp_gear = equipped_compare.filter(|eq| eq.slot == gear.slot);
     let stats: Vec<VendorCardStat> = gear
         .stats
         .iter()
         .map(|st| {
             let icon = crate::inventory::gear_stat_icon(&st.key);
-            VendorCardStat::new(st.label.clone(), st.display.clone(), icon)
+            let arrow = cmp_gear
+                .and_then(|eq| {
+                    eq.stats
+                        .iter()
+                        .find(|es| {
+                            (!st.key.is_empty() && es.key.eq_ignore_ascii_case(&st.key))
+                                || (!st.label.is_empty() && es.label.eq_ignore_ascii_case(&st.label))
+                        })
+                        .and_then(|es| {
+                            st.higher_is_better
+                                .or(es.higher_is_better)
+                                .map(|hib| vendor_compare_f64(f64::from(st.value), f64::from(es.value), hib))
+                        })
+                })
+                .unwrap_or(VendorCompareArrow::None);
+            VendorCardStat::new(st.label.clone(), st.display.clone(), icon).with_compare(arrow)
         })
         .collect();
     let fun_stats = gear
@@ -7791,11 +7916,12 @@ fn build_vendor_gear_card_detail(
 }
 
 /// Builds a [`VendorCardDetail`] and optional 3D [`VendorThumbItem`] for a single vending machine
-/// stock row (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+/// stock row (Wave 2 & PP4, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
 fn build_vendor_stock_card_detail(
     stock: &crate::vendors::VendorStockItem,
     synth_id: u64,
     equipped_compare: Option<&LoadoutSlot>,
+    equipped_gear: &[Option<crate::inventory::GearItem>; 4],
 ) -> (VendorCardDetail, Option<VendorThumbItem>) {
     match &stock.kind {
         VendorItemKind::Weapon { slot } => {
@@ -7818,6 +7944,17 @@ fn build_vendor_stock_card_detail(
             } else {
                 format!("Contains {amount} {} rounds.", vendor_ammo_family_label(*family))
             };
+            let spec = crate::gear_visuals::GearVisualSpec::ammo_pickup(*family, is_grenade);
+            let thumb = VendorThumbItem::Gear {
+                item_id: synth_id,
+                kind: if is_grenade {
+                    crate::inventory::GearSlotKind::GrenadeMod
+                } else {
+                    crate::inventory::GearSlotKind::Relic
+                },
+                spec,
+                rarity_color: stock.rarity_color,
+            };
             let detail = VendorCardDetail {
                 manufacturer: String::new(),
                 type_icon: Some(type_icon.to_string()),
@@ -7828,15 +7965,21 @@ fn build_vendor_stock_card_detail(
                 fun_stats: vec![VendorFunStatLine::bullet(bullet)],
                 fun_stats_markup: None,
                 thumbnail_url: None,
-                has_external_thumbnail: false,
+                has_external_thumbnail: true,
             };
-            (detail, None)
+            (detail, Some(thumb))
         }
         VendorItemKind::Health { heal_fraction } => {
             let pct = if heal_fraction.is_finite() {
                 (heal_fraction.clamp(0.0, 1.0) * 100.0).round() as u32
             } else {
                 100
+            };
+            let thumb = VendorThumbItem::Gear {
+                item_id: synth_id,
+                kind: crate::inventory::GearSlotKind::Shield,
+                spec: crate::gear_visuals::GearVisualSpec::health_vial(),
+                rarity_color: stock.rarity_color,
             };
             let detail = VendorCardDetail {
                 manufacturer: String::new(),
@@ -7848,9 +7991,9 @@ fn build_vendor_stock_card_detail(
                 fun_stats: vec![VendorFunStatLine::bullet(format!("Restores {pct}% Health."))],
                 fun_stats_markup: None,
                 thumbnail_url: None,
-                has_external_thumbnail: false,
+                has_external_thumbnail: true,
             };
-            (detail, None)
+            (detail, Some(thumb))
         }
         VendorItemKind::Gear {
             category,
@@ -7867,7 +8010,8 @@ fn build_vendor_stock_card_detail(
                     description,
                 );
                 let has_3d = gear.visual.has_3d_asset();
-                let detail = build_vendor_gear_card_detail(&gear, has_3d);
+                let eq_gear = equipped_gear[slot_kind.index()].as_ref();
+                let detail = build_vendor_gear_card_detail(&gear, eq_gear, has_3d);
                 let thumb = has_3d.then(|| VendorThumbItem::Gear {
                     item_id: synth_id,
                     kind: gear.slot,
@@ -7903,6 +8047,12 @@ fn build_vendor_stock_card_detail(
             if !description.trim().is_empty() {
                 fun_stats.push(VendorFunStatLine::bullet(description.trim()));
             }
+            let thumb = VendorThumbItem::Gear {
+                item_id: synth_id,
+                kind: crate::inventory::GearSlotKind::Relic,
+                spec: crate::gear_visuals::GearVisualSpec::eridium_container(),
+                rarity_color: stock.rarity_color,
+            };
             let detail = VendorCardDetail {
                 manufacturer: String::new(),
                 type_icon: None,
@@ -7913,11 +8063,17 @@ fn build_vendor_stock_card_detail(
                 fun_stats,
                 fun_stats_markup: None,
                 thumbnail_url: None,
-                has_external_thumbnail: false,
+                has_external_thumbnail: true,
             };
-            (detail, None)
+            (detail, Some(thumb))
         }
         VendorItemKind::EridiumPreview { description } => {
+            let thumb = VendorThumbItem::Gear {
+                item_id: synth_id,
+                kind: crate::inventory::GearSlotKind::Relic,
+                spec: crate::gear_visuals::GearVisualSpec::eridium_bar(),
+                rarity_color: stock.rarity_color,
+            };
             let detail = VendorCardDetail {
                 manufacturer: String::new(),
                 type_icon: None,
@@ -7930,9 +8086,9 @@ fn build_vendor_stock_card_detail(
                     .unwrap_or_default(),
                 fun_stats_markup: None,
                 thumbnail_url: None,
-                has_external_thumbnail: false,
+                has_external_thumbnail: true,
             };
-            (detail, None)
+            (detail, Some(thumb))
         }
     }
 }
@@ -10604,6 +10760,7 @@ impl PlayDrawer {
                     self.second_wind_active,
                     self.status_toast.as_deref(),
                     self.injured_tip.as_deref(),
+                    self.interact_prompt.as_deref(),
                 )
             });
         let vendor_ui = self.vendor_ui.as_ref();
@@ -10912,12 +11069,10 @@ impl PlayDrawer {
                 !bl2_hud_ready,
                 &vp,
             );
-            if let Some(prompt) = self.interact_prompt.as_deref() {
-                let shown_by_scaleform =
-                    bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
-                if !shown_by_scaleform {
-                    r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
-                }
+            if !bl2_hud_ready
+                && let Some(prompt) = self.interact_prompt.as_deref()
+            {
+                r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
             }
             append_down_and_toast_overlay_rects(
                 &mut r,
@@ -12099,6 +12254,7 @@ impl Drawer for PlayDrawer {
                             self.second_wind_active,
                             self.status_toast.as_deref(),
                             self.injured_tip.as_deref(),
+                            self.interact_prompt.as_deref(),
                         )
                     });
                 if let Some(ui_snap) = ui.encode_with_bl2_ui(
@@ -12234,12 +12390,10 @@ impl Drawer for PlayDrawer {
                     !bl2_hud_ready,
                     &vp,
                 );
-                if let Some(prompt) = self.interact_prompt.as_deref() {
-                    let shown_by_scaleform =
-                        bl2_hud_ready && self.hud.as_ref().and_then(|h| h.target_prompt.as_deref()) == Some(prompt);
-                    if !shown_by_scaleform {
-                        r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
-                    }
+                if !bl2_hud_ready
+                    && let Some(prompt) = self.interact_prompt.as_deref()
+                {
+                    r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
                 }
                 append_down_and_toast_overlay_rects(
                     &mut r,

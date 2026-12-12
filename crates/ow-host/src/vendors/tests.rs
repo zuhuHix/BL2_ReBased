@@ -75,7 +75,7 @@ fn synthetic_vendors_aim_open_buy_ammo_health_weapon_sell_and_refuse_edge_cases(
         .update_aim(&clear_world, [40.0, 0.0, 60.0], Rotator::default())
         .expect("aimed at Marcus Munitions");
     assert_eq!(idx, 0);
-    assert_eq!(prompt, "[E] Marcus Munitions");
+    assert_eq!(prompt, "[E] SHOP");
 
     // Solid wall blocks vendor aim.
     let wall = Brush::from_hull(

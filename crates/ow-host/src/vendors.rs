@@ -263,12 +263,10 @@ pub struct VendorMachine {
 }
 
 impl VendorMachine {
-    /// Returns the in-world interaction prompt string (`[E] <display_name>`).
-    ///
-    /// Note: `docs/verification/CONTROLS.md:156` live-confirmed BL2's stock prompt is `"[E] SHOP"`;
-    /// kept as `"[E] <display_name>"` here until `play/sync_tests.rs` updates its assertion.
+    /// Returns the in-world interaction prompt string (`"[E] SHOP"`, live-confirmed in
+    /// `docs/verification/CONTROLS.md:156` for BL2 vending machines; drives `p1.tools` frame `"shop"`).
     pub fn prompt_text(&self) -> String {
-        format!("[E] {}", self.display_name)
+        "[E] SHOP".to_string()
     }
 
     pub fn kind_label(&self) -> &'static str {
@@ -729,7 +727,7 @@ impl VendorsState {
     }
 
     /// Updates wall-occluded aim targeting within [`VENDOR_INTERACT_DISTANCE`] (`350 uu`), returning the aimed
-    /// machine index and `[E] <Vendor Name>` prompt.
+    /// machine index and `"[E] SHOP"` prompt (`docs/verification/CONTROLS.md:156`).
     pub fn update_aim(
         &mut self,
         world: &CollisionWorld,

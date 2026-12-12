@@ -106,8 +106,8 @@ fn down_phase_label(phase: DownPhase) -> &'static str {
 }
 
 /// Builds a [`Bl2HudState`] from optional [`HudSnapshot`], [`LoadoutHudView`], and the interactive
-/// Sanctuary slice / host down-state fields carried on [`Snapshot`] (lanes SL3 & Wave 2, AI-assisted
-/// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+/// Sanctuary slice / host down-state / in-world interaction prompt fields carried on [`Snapshot`]
+/// (lanes SL3, Wave 2 & PP4, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
 #[allow(clippy::too_many_arguments)]
 pub fn build_bl2_hud_state_from_snapshot(
     hud: Option<&HudSnapshot>,
@@ -118,8 +118,12 @@ pub fn build_bl2_hud_state_from_snapshot(
     second_wind_active: bool,
     status_toast: Option<&str>,
     injured_tip: Option<&str>,
+    interact_prompt: Option<&str>,
 ) -> Bl2HudState {
     let mut state = Bl2HudState::from_play_snapshots(hud, loadout);
+    // `interact_prompt` is authoritative (already folds `hud.target_prompt` when alive/unobstructed
+    // and is `None` while downed, flying, or in modal overlays), so always sync `p1.tools` directly.
+    state.set_interact_prompt_text(interact_prompt);
     if let Some(tracker) = mission_tracker {
         state.mission_tracker = Some(tracker.clone());
     }
@@ -153,7 +157,7 @@ pub fn build_bl2_hud_state_from_snapshot(
 }
 
 /// Convenience wrapper folding a full [`Snapshot`] into [`Bl2HudState`] for `Bl2HudDriver`
-/// (lanes SL3 & Wave 2; **UNVERIFIED** host stand-in).
+/// (lanes SL3, Wave 2 & PP4; **UNVERIFIED** host stand-in).
 pub fn bl2_hud_state_from_sim_snapshot(snapshot: &Snapshot) -> Bl2HudState {
     build_bl2_hud_state_from_snapshot(
         snapshot.hud.as_ref(),
@@ -164,6 +168,7 @@ pub fn bl2_hud_state_from_sim_snapshot(snapshot: &Snapshot) -> Bl2HudState {
         snapshot.second_wind_active,
         snapshot.status_toast.as_deref(),
         snapshot.injured_tip.as_deref(),
+        snapshot.interact_prompt.as_deref(),
     )
 }
 
@@ -5076,6 +5081,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         );
         assert_eq!(state.injured_tip, None);
         let k80 = DiscreteHudKey::from_state(&state, None);
@@ -5109,13 +5115,14 @@ mod tests {
             false,
             None,
             Some("HOLD [E] TO GIVE UP [#####-----] 50%"),
+            None,
         );
         assert_eq!(
             tip_state.injured_tip.as_deref(),
             Some("HOLD [E] TO GIVE UP [#####-----] 50%")
         );
 
-        // Alive state reports bleedout_bar_frame == 0.
+        // Alive state reports bleedout_bar_frame == 0 and forwards host interact_prompt into p1.tools.
         let alive = build_bl2_hud_state_from_snapshot(
             None,
             None,
@@ -5125,8 +5132,13 @@ mod tests {
             false,
             None,
             None,
+            Some("[E] TRAVEL"),
         );
         assert_eq!(DiscreteHudKey::from_state(&alive, None).bleedout_bar_frame, 0);
+        assert_eq!(
+            alive.use_prompt.as_ref().map(|u| (u.frame.as_str(), u.text.as_str())),
+            Some(("computer", "[E] TRAVEL"))
+        );
 
         // Dormant Vendor & Pause slots pay zero load cost until first open.
         let mut layer = WindowedUiLayer::with_player(RuffleMoviePlayer::new_headless());
