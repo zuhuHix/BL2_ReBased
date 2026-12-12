@@ -1,8 +1,10 @@
 //! Owner: lane T1-GEAR-INSPECT (`lane/t1-3d-gear-and-vault-inspect`) + lane A4-ROLL-NONWEAPON-GEAR-BALANCES
-//! (`lane/a4-roll-nonweapon-gear-balances`). Real 3D Borderlands 2 non-weapon gear visual loader AND
-//! package-driven non-weapon gear discovery & rolling for Shields, Grenade Mods, Class Mods, and Relics
-//! directly from the player's installed `.upk` packages (`Startup.upk` fast path + opt-in `BaseAndDlc`,
-//! no shipped assets, `AGENTS.md` rule 11).
+//! (`lane/a4-roll-nonweapon-gear-balances`) + lane PP3-3D-AMMO-HEALTH-ERIDIUM-THUMBS
+//! (`lane/pp3-3d-ammo-health-eridium-thumbs`). Real 3D Borderlands 2 non-weapon gear & pickup visual loader AND
+//! package-driven non-weapon gear discovery & rolling for Shields, Grenade Mods, Class Mods, Relics, and
+//! vendor/pickup StaticMeshes (Ammo Boxes, Grenade Pickups, Health Vials, Eridium Bars/Containers) directly from
+//! the player's installed `.upk` packages (`Startup.upk` fast path + opt-in `BaseAndDlc`, no shipped assets,
+//! `AGENTS.md` rule 11).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
@@ -24,8 +26,12 @@
 //!   `GestaltDef_Artifact`).
 //! - Plain `SkeletalMesh` Class Mod decoding (`Item_ClassMods.Meshes.SirenClassmod01`) via
 //!   `ow_assets::skeletal_lods::lod0_to_skeletal_mesh`.
-//! - Live GPU material resolution (`Master_ShieldGrenade`, `Master_ClassMod_02`, `Mat_ItemArtifact`)
-//!   via `MaterialLibrary::resolve_skinned_material_gpu_with_mip_cap` and
+//! - Native `StaticMesh` pickup decoding (`Weap_AmmoPickups.Meshes.*`, `Prop_Pickups.Meshes.HealthVial`,
+//!   `Prop_Pickups.Meshes.EridiumBar`, `Prop_Pickups.Meshes.EridiumContainer`) via `ow_assets::mesh::read_mesh`
+//!   and 1-bone rigid conversion (`static_mesh_to_assembled`) for 3D vendor/inventory thumbnails.
+//! - Live GPU material resolution (`Master_ShieldGrenade`, `Master_ClassMod_02`, `Mat_ItemArtifact`,
+//!   `Mati_AmmoPickups`, `Mati_HealthVial`, `Eridium_Pickups_Bar`, `Eridium_Pickups_Canister`) via
+//!   `MaterialLibrary::resolve_skinned_material_gpu_with_mip_cap` and
 //!   [`crate::viewmodel::build_gear_skinned_material_spec_gpu_from_resolved`].
 
 use std::io::Read;
@@ -33,8 +39,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ow_assets::gestalt_mesh::{
-    AssembledGestaltMesh, DecodedGestaltDef, GestaltPartInfo, decode_gestalt_def, filter_gestalt_mesh,
+    AssembledGestaltMesh, DecodedGestaltDef, GestaltBounds, GestaltPartBounds, GestaltPartInfo,
+    decode_gestalt_def, filter_gestalt_mesh,
 };
+use ow_assets::mesh::{MeshAsset, MeshLod, read_mesh};
+use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkeletalMesh, SkinSection, SkinVertex};
 use ow_assets::skeletal_lods::{NativeSkeletalMesh, lod0_to_skeletal_mesh};
 use ow_assets::texture::{GpuTexture, read_texture};
 use ow_attr::AttributeSystem;
@@ -43,7 +52,7 @@ use ow_balance::types::{
     AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
 };
 use ow_core::fmt::fmt_f;
-use ow_core::num::{f32r, pow_f64};
+use ow_core::num::{f32r, pow_f64, sqrt_f64};
 use ow_core::rand::{CrtRand, CrtStream, Rand15};
 use ow_core::{DetMap, DetSet, NotYet, ObjectPath, ParityMode};
 use ow_defs::DefStore;
@@ -107,13 +116,43 @@ pub const ARTIFACT_GESTALT_MESH: &str = "Item_Artifacts.GestaltDef_Artifact_Gest
 pub const ARTIFACT_FALLBACK_MATERIAL: &str = "Item_Artifacts.Materials.Mat_ItemArtifact";
 pub const ARTIFACT_COMP_TEXTURE: &str = "Item_Artifacts.Textures.ItemArtifacts_Comp";
 
+pub const AMMO_PICKUP_PISTOL_MESH: &str = "Weap_AmmoPickups.Meshes.PistolPickup";
+pub const AMMO_PICKUP_SMG_MESH: &str = "Weap_AmmoPickups.Meshes.SMGPickup";
+pub const AMMO_PICKUP_ASSAULT_RIFLE_MESH: &str = "Weap_AmmoPickups.Meshes.AssaultRiflePickup";
+pub const AMMO_PICKUP_SHOTGUN_MESH: &str = "Weap_AmmoPickups.Meshes.ShotgunPickup";
+pub const AMMO_PICKUP_SNIPER_RIFLE_MESH: &str = "Weap_AmmoPickups.Meshes.SniperRiflePickup";
+pub const AMMO_PICKUP_LAUNCHER_MESH: &str = "Weap_AmmoPickups.Meshes.RocketLauncherPickup";
+pub const AMMO_PICKUP_GRENADE_MESH: &str = "Weap_AmmoPickups.Meshes.GrenadePickup";
+pub const AMMO_PICKUP_FALLBACK_MATERIAL: &str = "Weap_AmmoPickups.Materials.Mati_AmmoPickups";
+pub const AMMO_PICKUP_DIFFUSE_TEXTURE: &str = "Weap_AmmoPickups.Textures.AmmoPickups_Dif";
+
+pub const HEALTH_VIAL_MESH: &str = "Prop_Pickups.Meshes.HealthVial";
+pub const HEALTH_VIAL_FALLBACK_MATERIAL: &str = "Prop_Pickups.Materials.Mati_HealthVial";
+pub const HEALTH_VIAL_DIFFUSE_TEXTURE: &str = "Prop_Pickups.Textures.HealthVial_Dif";
+
+pub const ERIDIUM_BAR_MESH: &str = "Prop_Pickups.Meshes.EridiumBar";
+pub const ERIDIUM_BAR_FALLBACK_MATERIAL: &str = "Prop_Pickups.Materials.Eridium_Pickups_Bar";
+pub const ERIDIUM_CONTAINER_MESH: &str = "Prop_Pickups.Meshes.EridiumContainer";
+pub const ERIDIUM_CONTAINER_FALLBACK_MATERIAL: &str = "Prop_Pickups.Materials.Eridium_Pickups_Canister";
+pub const ERIDIUM_PICKUP_DIFFUSE_TEXTURE: &str = "Prop_Pickups.Textures.Eridium_Pickups";
+
+fn is_known_static_mesh_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    lower.starts_with("weap_ammopickups.")
+        || lower.starts_with("prop_pickups.")
+        || lower.contains("ammopickup")
+        || lower.contains("healthvial")
+        || lower.contains("eridiumbar")
+        || lower.contains("eridiumcontainer")
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // GearVisualSpec (Plain-data `Send + Clone + Eq + Ord` visual specification for non-weapon gear)
 // ---------------------------------------------------------------------------------------------------------------
 
-/// Plain-data visual recipe identifying the installed BL2 3D Gestalt mesh (or plain `SkeletalMesh`),
-/// fragment names, and material instance for one non-weapon gear item (`Shield`, `GrenadeMod`,
-/// `ClassMod`, or `Relic`).
+/// Plain-data visual recipe identifying the installed BL2 3D Gestalt mesh, plain `SkeletalMesh`, or
+/// `StaticMesh` pickup asset, fragment names, and material instance for one non-weapon gear or vendor
+/// pickup item (`Shield`, `GrenadeMod`, `ClassMod`, `Relic`, ammo box, grenade pickup, health vial, or Eridium).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct GearVisualSpec {
     /// `GestaltSkeletalMeshDefinition` path for Gestalt gear (Shields, Grenade Mods, Relics).
@@ -122,7 +161,9 @@ pub struct GearVisualSpec {
     pub gestalt_mesh_path: Option<String>,
     /// Ordered fragment names kept from `GestaltInfos[0].Parts`.
     pub gestalt_fragments: Vec<String>,
-    /// Plain `SkeletalMesh` path for non-Gestalt gear (e.g. Siren Class Mods).
+    /// Plain `SkeletalMesh` path for non-Gestalt gear (e.g. Siren Class Mods) or `StaticMesh` pickup path
+    /// (e.g. `Weap_AmmoPickups.Meshes.*`, `Prop_Pickups.Meshes.*`); assembly dispatches on the export's actual
+    /// UE3 class (`Engine.SkeletalMesh` vs `Engine.StaticMesh` / `WiringMesh`).
     pub skeletal_mesh_path: Option<String>,
     /// Primary `MaterialInstanceConstant` or `Material` path applied to the gear mesh.
     pub material_path: Option<String>,
@@ -137,19 +178,33 @@ impl GearVisualSpec {
             && !self.gestalt_fragments.is_empty()
     }
 
-    /// True when this spec names a plain `SkeletalMesh`.
+    /// True when this spec names a known `StaticMesh` pickup asset (Ammo Box, Grenade Pickup, Health Vial,
+    /// or Eridium Bar/Container; arbitrary `StaticMesh` paths stored in `skeletal_mesh_path` are also detected
+    /// automatically by UE3 export class during assembly).
+    pub fn is_static_mesh(&self) -> bool {
+        !self.is_gestalt()
+            && self
+                .skeletal_mesh_path
+                .as_deref()
+                .is_some_and(is_known_static_mesh_path)
+    }
+
+    /// True when this spec names a plain `SkeletalMesh` (non-Gestalt and not a known `StaticMesh` pickup).
     pub fn is_skeletal(&self) -> bool {
-        self.skeletal_mesh_path
-            .as_deref()
-            .is_some_and(|p| !p.trim().is_empty())
+        !self.is_static_mesh()
+            && self
+                .skeletal_mesh_path
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty())
     }
 
-    /// True when this spec carries either a Gestalt recipe or a plain `SkeletalMesh` path.
+    /// True when this spec carries a Gestalt recipe, a plain `SkeletalMesh` path, or a `StaticMesh` path.
     pub fn has_3d_asset(&self) -> bool {
-        self.is_gestalt() || self.is_skeletal()
+        self.is_gestalt() || self.is_skeletal() || self.is_static_mesh()
     }
 
-    /// Returns a verified `Startup.upk` fallback material path for the gear category represented by this spec.
+    /// Returns a verified `Startup.upk` fallback material path for the gear or pickup category represented by
+    /// this spec.
     pub fn fallback_material_path(&self) -> Option<&'static str> {
         if let Some(def) = self.gestalt_def_path.as_deref() {
             let lower = def.to_ascii_lowercase();
@@ -163,12 +218,81 @@ impl GearVisualSpec {
                 return Some(ARTIFACT_FALLBACK_MATERIAL);
             }
         }
-        if let Some(mesh) = self.skeletal_mesh_path.as_deref()
-            && mesh.to_ascii_lowercase().contains("classmod")
-        {
-            return Some(SIREN_CLASSMOD_FALLBACK_MATERIAL);
+        if let Some(mesh) = self.skeletal_mesh_path.as_deref() {
+            let lower = mesh.to_ascii_lowercase();
+            if lower.contains("classmod") {
+                return Some(SIREN_CLASSMOD_FALLBACK_MATERIAL);
+            }
+            if lower.starts_with("weap_ammopickups.") || lower.contains("ammopickup") {
+                return Some(AMMO_PICKUP_FALLBACK_MATERIAL);
+            }
+            if lower.contains("healthvial") {
+                return Some(HEALTH_VIAL_FALLBACK_MATERIAL);
+            }
+            if lower.contains("eridiumcontainer") {
+                return Some(ERIDIUM_CONTAINER_FALLBACK_MATERIAL);
+            }
+            if lower.contains("eridiumbar") || lower.contains("eridium") {
+                return Some(ERIDIUM_BAR_FALLBACK_MATERIAL);
+            }
         }
         None
+    }
+
+    /// Real 3D BL2 Ammo Box or Grenade Pickup `StaticMesh` spec (`Startup.upk`, **UNVERIFIED** runtime parity).
+    pub fn ammo_pickup(family: WeaponFamily, is_grenade: bool) -> Self {
+        let mesh_path = if is_grenade {
+            AMMO_PICKUP_GRENADE_MESH
+        } else {
+            match family {
+                WeaponFamily::Pistol => AMMO_PICKUP_PISTOL_MESH,
+                WeaponFamily::Smg => AMMO_PICKUP_SMG_MESH,
+                WeaponFamily::AssaultRifle => AMMO_PICKUP_ASSAULT_RIFLE_MESH,
+                WeaponFamily::Shotgun => AMMO_PICKUP_SHOTGUN_MESH,
+                WeaponFamily::SniperRifle => AMMO_PICKUP_SNIPER_RIFLE_MESH,
+                WeaponFamily::Launcher => AMMO_PICKUP_LAUNCHER_MESH,
+            }
+        };
+        Self {
+            gestalt_def_path: None,
+            gestalt_mesh_path: None,
+            gestalt_fragments: Vec::new(),
+            skeletal_mesh_path: Some(mesh_path.to_string()),
+            material_path: Some(AMMO_PICKUP_FALLBACK_MATERIAL.to_string()),
+        }
+    }
+
+    /// Real 3D BL2 Health Vial `StaticMesh` spec (`Startup.upk`, **UNVERIFIED** runtime parity).
+    pub fn health_vial() -> Self {
+        Self {
+            gestalt_def_path: None,
+            gestalt_mesh_path: None,
+            gestalt_fragments: Vec::new(),
+            skeletal_mesh_path: Some(HEALTH_VIAL_MESH.to_string()),
+            material_path: Some(HEALTH_VIAL_FALLBACK_MATERIAL.to_string()),
+        }
+    }
+
+    /// Real 3D BL2 Eridium Bar `StaticMesh` spec (`Startup.upk`, **UNVERIFIED** runtime parity).
+    pub fn eridium_bar() -> Self {
+        Self {
+            gestalt_def_path: None,
+            gestalt_mesh_path: None,
+            gestalt_fragments: Vec::new(),
+            skeletal_mesh_path: Some(ERIDIUM_BAR_MESH.to_string()),
+            material_path: Some(ERIDIUM_BAR_FALLBACK_MATERIAL.to_string()),
+        }
+    }
+
+    /// Real 3D BL2 Eridium Container `StaticMesh` spec (`Startup.upk`, **UNVERIFIED** runtime parity).
+    pub fn eridium_container() -> Self {
+        Self {
+            gestalt_def_path: None,
+            gestalt_mesh_path: None,
+            gestalt_fragments: Vec::new(),
+            skeletal_mesh_path: Some(ERIDIUM_CONTAINER_MESH.to_string()),
+            material_path: Some(ERIDIUM_CONTAINER_FALLBACK_MATERIAL.to_string()),
+        }
     }
 
     /// Starter equipped **Anshin Adaptive Shield** (`Startup.upk`).
@@ -384,8 +508,47 @@ fn find_export_in_package(pkg: &Package, path: &str, class_suffix: &str) -> Opti
     leaf_fallback
 }
 
-/// Converts a plain [`NativeSkeletalMesh`] (such as `Item_ClassMods.Meshes.SirenClassmod01`) into an
-/// [`AssembledGestaltMesh`] keeping every section, material slot, vertex, normal, and bone intact.
+fn is_static_mesh_class(cls: &str) -> bool {
+    cls.ends_with("StaticMesh") || cls.ends_with("WiringMesh")
+}
+
+fn is_skeletal_mesh_class(cls: &str) -> bool {
+    cls.ends_with("SkeletalMesh")
+}
+
+fn find_mesh_export_in_package(pkg: &Package, path: &str) -> Option<(i32, bool)> {
+    let short = path.rsplit_once(':').map_or(path, |(_, tail)| tail);
+    let leaf = short.rsplit('.').next().unwrap_or(short);
+    let mut leaf_fallback: Option<(i32, bool)> = None;
+    for idx in 1..=pkg.exports.len() {
+        let Ok(exp) = i32::try_from(idx) else { break };
+        let Ok(obj) = pkg.object(exp) else { continue };
+        if obj.class == 0 {
+            continue;
+        }
+        let Ok(cls) = pkg.path_of(obj.class) else { continue };
+        let is_static = if is_static_mesh_class(&cls) {
+            true
+        } else if is_skeletal_mesh_class(&cls) {
+            false
+        } else {
+            continue;
+        };
+        let Ok(exp_path) = pkg.path_of(exp) else { continue };
+        if exp_path.eq_ignore_ascii_case(short) {
+            return Some((exp, is_static));
+        }
+        let exp_leaf = exp_path.rsplit('.').next().unwrap_or(&exp_path);
+        if leaf_fallback.is_none() && exp_leaf.eq_ignore_ascii_case(leaf) {
+            leaf_fallback = Some((exp, is_static));
+        }
+    }
+    leaf_fallback
+}
+
+/// Converts a plain [`NativeSkeletalMesh`] (such as `Item_ClassMods.Meshes.SirenClassmod01` or a 1-bone
+/// converted `StaticMesh`) into an [`AssembledGestaltMesh`] keeping every section, material slot, vertex,
+/// normal, bounds, and bone intact.
 pub fn native_skeletal_to_assembled(native: &NativeSkeletalMesh) -> Result<AssembledGestaltMesh, String> {
     let parts: Vec<GestaltPartInfo> = native
         .mesh
@@ -397,9 +560,202 @@ pub fn native_skeletal_to_assembled(native: &NativeSkeletalMesh) -> Result<Assem
     if parts.is_empty() {
         return Err("plain SkeletalMesh has no non-empty triangle sections".into());
     }
-    let def = DecodedGestaltDef::new(1, None, parts, Vec::new(), Vec::new());
+    let part_bounds = if native.bounds_origin.iter().all(|c| c.is_finite())
+        && native.bounds_extent.iter().all(|c| c.is_finite() && *c >= 0.0)
+    {
+        let ex = f64::from(native.bounds_extent[0]);
+        let ey = f64::from(native.bounds_extent[1]);
+        let ez = f64::from(native.bounds_extent[2]);
+        let radius = sqrt_f64(ex * ex + ey * ey + ez * ez) as f32;
+        if radius.is_finite() {
+            vec![GestaltPartBounds::new(
+                "Mesh",
+                GestaltBounds::new(native.bounds_origin, native.bounds_extent, radius),
+            )]
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let def = DecodedGestaltDef::new(1, None, parts, part_bounds, Vec::new());
     filter_gestalt_mesh(native, &def, &["Mesh"])
         .map_err(|e| format!("converting plain SkeletalMesh to AssembledGestaltMesh: {e}"))
+}
+
+fn sanitize_static_mesh_normal(normal: [f32; 3]) -> [f32; 3] {
+    if !normal.iter().all(|c| c.is_finite()) {
+        return [0.0, 0.0, 1.0];
+    }
+    let nx = f64::from(normal[0]);
+    let ny = f64::from(normal[1]);
+    let nz = f64::from(normal[2]);
+    let len_sq = nx * nx + ny * ny + nz * nz;
+    if !len_sq.is_finite() || len_sq <= 1e-8 {
+        return [0.0, 0.0, 1.0];
+    }
+    let inv_len = 1.0 / sqrt_f64(len_sq);
+    let out = [
+        (nx * inv_len) as f32,
+        (ny * inv_len) as f32,
+        (nz * inv_len) as f32,
+    ];
+    if out.iter().all(|c| c.is_finite()) {
+        out
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+fn static_mesh_lod_to_native_skeletal(lod: &MeshLod) -> Result<NativeSkeletalMesh, String> {
+    if lod.vertices.is_empty() || lod.indices.is_empty() {
+        return Err("StaticMesh LOD 0 has no vertices or indices".into());
+    }
+    if !lod.indices.len().is_multiple_of(3) {
+        return Err(format!(
+            "StaticMesh LOD 0 index count {} is not a multiple of 3",
+            lod.indices.len()
+        ));
+    }
+    let vert_count =
+        u32::try_from(lod.vertices.len()).map_err(|_| "StaticMesh LOD 0 vertex count overflow".to_string())?;
+    if let Some(&bad) = lod.indices.iter().find(|&&i| i >= vert_count) {
+        return Err(format!(
+            "StaticMesh LOD 0 index {bad} out of bounds for {vert_count} vertices"
+        ));
+    }
+
+    let bones = vec![Bone::new("Root", None, BoneTransform::IDENTITY)];
+    let mut vertices = Vec::with_capacity(lod.vertices.len());
+    let mut normals = Vec::with_capacity(lod.vertices.len());
+    let mut mn = [f64::INFINITY; 3];
+    let mut mx = [f64::NEG_INFINITY; 3];
+
+    for (idx, v) in lod.vertices.iter().enumerate() {
+        if !v.position.iter().all(|c| c.is_finite()) {
+            return Err(format!("StaticMesh LOD 0 vertex {idx} has non-finite position"));
+        }
+        for k in 0..3 {
+            let p = f64::from(v.position[k]);
+            mn[k] = mn[k].min(p);
+            mx[k] = mx[k].max(p);
+        }
+        let uv0 = v
+            .uvs
+            .first()
+            .copied()
+            .filter(|uv| uv[0].is_finite() && uv[1].is_finite())
+            .unwrap_or([0.0, 0.0]);
+        let uv1 = v
+            .uvs
+            .get(1)
+            .copied()
+            .filter(|uv| uv[0].is_finite() && uv[1].is_finite())
+            .unwrap_or(uv0);
+        // Rigidly bind every static-mesh vertex with full weight (1.0 -> [255, 0, 0, 0]) to identity root bone 0.
+        vertices.push(SkinVertex::new(v.position, uv0, idx, vec![Influence::new(0, 1.0)]).with_uv1(uv1));
+        normals.push(sanitize_static_mesh_normal(v.normal));
+    }
+
+    let mut sections = Vec::new();
+    let mut material_paths = Vec::new();
+    if lod.sections.is_empty() {
+        sections.push(SkinSection::new(0, 0, lod.indices.len() / 3));
+        material_paths.push("None".to_string());
+    } else {
+        for (s_idx, sec) in lod.sections.iter().enumerate() {
+            let first = sec.first_index as usize;
+            let tris = sec.face_count as usize;
+            let end = tris
+                .checked_mul(3)
+                .and_then(|n| first.checked_add(n))
+                .ok_or_else(|| format!("StaticMesh LOD 0 section {s_idx} index range overflow"))?;
+            if end > lod.indices.len() {
+                return Err(format!(
+                    "StaticMesh LOD 0 section {s_idx} index span [{first}..{end}] exceeds index buffer ({})",
+                    lod.indices.len()
+                ));
+            }
+            if tris > 0 {
+                let mat = if sec.material_path.trim().is_empty() {
+                    "None".to_string()
+                } else {
+                    sec.material_path.clone()
+                };
+                sections.push(SkinSection::new(material_paths.len(), first, tris));
+                material_paths.push(mat);
+            }
+        }
+    }
+    if sections.is_empty() {
+        return Err("StaticMesh LOD 0 has no non-empty triangle sections".into());
+    }
+
+    let bounds_origin = [
+        (0.5 * (mn[0] + mx[0])) as f32,
+        (0.5 * (mn[1] + mx[1])) as f32,
+        (0.5 * (mn[2] + mx[2])) as f32,
+    ];
+    let bounds_extent = [
+        (0.5 * (mx[0] - mn[0])).max(0.0) as f32,
+        (0.5 * (mx[1] - mn[1])).max(0.0) as f32,
+        (0.5 * (mx[2] - mn[2])).max(0.0) as f32,
+    ];
+    let mesh = SkeletalMesh::new(
+        bones,
+        vertices,
+        lod.indices.clone(),
+        sections,
+        material_paths.clone(),
+    );
+    Ok(NativeSkeletalMesh::new(
+        mesh,
+        normals,
+        material_paths,
+        Vec::new(),
+        bounds_origin,
+        bounds_extent,
+    ))
+}
+
+/// Converts a decoded native UE3 [`MeshAsset`] (`Engine.StaticMesh` / `WiringMesh`) LOD 0 into an
+/// [`AssembledGestaltMesh`] with 1 rigid identity root bone (vertex weights `[255, 0, 0, 0]` to bone `0`),
+/// validated finite positions/normals/UVs, and preserved section ranges and material paths (**UNVERIFIED**).
+pub fn static_mesh_to_assembled(asset: &MeshAsset) -> Result<AssembledGestaltMesh, String> {
+    let lod0 = asset
+        .lods
+        .first()
+        .ok_or_else(|| format!("StaticMesh {} has no LOD 0", asset.path))?;
+    let native = static_mesh_lod_to_native_skeletal(lod0)?;
+    native_skeletal_to_assembled(&native)
+}
+
+fn decode_package_mesh_export(
+    pkg: &Package,
+    export_index: i32,
+    mesh_path: &str,
+    source_label: Option<&str>,
+) -> Result<NativeSkeletalMesh, String> {
+    let cls = pkg
+        .object(export_index)
+        .ok()
+        .filter(|o| o.class != 0)
+        .and_then(|o| pkg.path_of(o.class).ok())
+        .unwrap_or_default();
+    let suffix = source_label.map_or_else(String::new, |s| format!(" from {s}"));
+    if is_static_mesh_class(&cls) {
+        let asset = read_mesh(pkg, export_index, 4, &NoArrayTypes)
+            .map_err(|e| format!("decoding StaticMesh {mesh_path}{suffix}: {e}"))?;
+        let lod0 = asset
+            .lods
+            .first()
+            .ok_or_else(|| format!("StaticMesh {mesh_path}{suffix} has no LOD 0"))?;
+        static_mesh_lod_to_native_skeletal(lod0)
+            .map_err(|e| format!("converting StaticMesh {mesh_path}{suffix}: {e}"))
+    } else {
+        lod0_to_skeletal_mesh(pkg, export_index)
+            .map_err(|e| format!("decoding SkeletalMesh {mesh_path}{suffix}: {e}"))
+    }
 }
 
 fn load_native_mesh_cached(
@@ -419,16 +775,14 @@ fn load_native_mesh_cached(
         && let Ok(obj) = space.heap.get(handle)
         && let Origin::Export { package, index } = obj.origin
     {
-        lod0_to_skeletal_mesh(defs.packages().get(package), index)
-            .map_err(|e| format!("decoding SkeletalMesh {mesh_path}: {e}"))?
+        decode_package_mesh_export(defs.packages().get(package), index, mesh_path, None)?
     } else if let Some(pkg) = fallback_pkg
-        && let Some(exp) = find_export_in_package(pkg, mesh_path, "SkeletalMesh")
+        && let Some((exp, _is_static)) = find_mesh_export_in_package(pkg, mesh_path)
     {
-        lod0_to_skeletal_mesh(pkg, exp)
-            .map_err(|e| format!("decoding SkeletalMesh {mesh_path} from {STARTUP_PACKAGE}: {e}"))?
+        decode_package_mesh_export(pkg, exp, mesh_path, Some(STARTUP_PACKAGE))?
     } else {
         return Err(format!(
-            "SkeletalMesh {mesh_path} not found in installed packages"
+            "SkeletalMesh or StaticMesh {mesh_path} not found in installed packages"
         ));
     };
 
@@ -691,6 +1045,59 @@ fn build_artifact_material_spec(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn try_resolve_single_gear_material(
+    cooked: &Path,
+    path: &str,
+    fallback_color: [f32; 3],
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    scene: &Scene,
+    library: &mut MaterialLibrary,
+    fallback_pkg: Option<&Package>,
+    max_mip_dim: Option<u32>,
+) -> Option<SkinnedMaterialSpec> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("None") {
+        return None;
+    }
+    let resolved = library.resolve_skinned_material_gpu_with_mip_cap(
+        defs,
+        space,
+        scene,
+        trimmed,
+        max_mip_dim,
+    );
+    if is_artifact_material(trimmed, &resolved.material)
+        && resolved.material.diffuse.is_empty()
+        && resolved.material.master_gun_params.is_none()
+    {
+        return Some(build_artifact_material_spec(
+            cooked,
+            &resolved.material,
+            fallback_color,
+            defs,
+            space,
+            scene,
+            library,
+            fallback_pkg,
+            max_mip_dim,
+        ));
+    }
+    if !resolved_gpu_has_usable_shading(&resolved) {
+        return None;
+    }
+    Some(build_gear_skinned_material_spec_gpu_from_resolved(
+        &resolved,
+        fallback_color,
+        defs,
+        scene,
+        library,
+        fallback_pkg,
+        max_mip_dim,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_gear_material_spec(
     cooked: &Path,
     primary_path: Option<&str>,
@@ -703,60 +1110,34 @@ fn resolve_gear_material_spec(
     fallback_pkg: Option<&Package>,
     max_mip_dim: Option<u32>,
 ) -> SkinnedMaterialSpec {
-    let try_resolve = |path: &str,
-                       defs: &mut DefStore,
-                       space: &mut ObjectSpace,
-                       library: &mut MaterialLibrary|
-     -> Option<SkinnedMaterialSpec> {
-        let trimmed = path.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("None") {
-            return None;
-        }
-        let resolved = library.resolve_skinned_material_gpu_with_mip_cap(
-            defs,
-            space,
-            scene,
-            trimmed,
-            max_mip_dim,
-        );
-        if is_artifact_material(trimmed, &resolved.material)
-            && resolved.material.diffuse.is_empty()
-            && resolved.material.master_gun_params.is_none()
-        {
-            return Some(build_artifact_material_spec(
-                cooked,
-                &resolved.material,
-                fallback_color,
-                defs,
-                space,
-                scene,
-                library,
-                fallback_pkg,
-                max_mip_dim,
-            ));
-        }
-        if !resolved_gpu_has_usable_shading(&resolved) {
-            return None;
-        }
-        Some(build_gear_skinned_material_spec_gpu_from_resolved(
-            &resolved,
+    if let Some(p) = primary_path
+        && let Some(spec) = try_resolve_single_gear_material(
+            cooked,
+            p,
             fallback_color,
             defs,
+            space,
             scene,
             library,
             fallback_pkg,
             max_mip_dim,
-        ))
-    };
-
-    if let Some(p) = primary_path
-        && let Some(spec) = try_resolve(p, defs, space, library)
+        )
     {
         return spec;
     }
     if let Some(fb) = fallback_path
         && primary_path.is_none_or(|p| !p.eq_ignore_ascii_case(fb))
-        && let Some(spec) = try_resolve(fb, defs, space, library)
+        && let Some(spec) = try_resolve_single_gear_material(
+            cooked,
+            fb,
+            fallback_color,
+            defs,
+            space,
+            scene,
+            library,
+            fallback_pkg,
+            max_mip_dim,
+        )
     {
         return spec;
     }
@@ -821,7 +1202,9 @@ pub fn assemble_gear_visual_with_cache(
     base_cache: &mut DetMap<String, NativeSkeletalMesh>,
 ) -> Result<AssembledWeaponVisual, String> {
     if !spec.has_3d_asset() {
-        return Err("GearVisualSpec specifies neither Gestalt parts nor a SkeletalMesh path".into());
+        return Err(
+            "GearVisualSpec specifies neither Gestalt parts nor a SkeletalMesh/StaticMesh path".into(),
+        );
     }
 
     // Reuse caller's pre-opened `Startup.upk` when available; only load from disk if both `DefStore`
@@ -864,11 +1247,10 @@ pub fn assemble_gear_visual_with_cache(
     let fallback_col = fallback_linear_color(rarity_color);
     let fallback_mat = spec.fallback_material_path();
 
-    let primary_spec = spec.material_path.as_deref().map(|mat_path| {
-        resolve_gear_material_spec(
+    let primary_spec = spec.material_path.as_deref().and_then(|mat_path| {
+        try_resolve_single_gear_material(
             cooked,
-            Some(mat_path),
-            fallback_mat,
+            mat_path,
             fallback_col,
             defs,
             space,
@@ -3537,6 +3919,457 @@ mod tests {
         assert_eq!(assembled.triangle_count, 1);
         assert_eq!(assembled.mesh.sections.len(), 1);
         assert_eq!(assembled.normals.len(), 3);
+    }
+
+    #[test]
+    fn static_mesh_pickup_constructors_and_fallbacks_cover_all_9_assets() {
+        let mut specs = Vec::new();
+        for family in WeaponFamily::ALL {
+            let s = GearVisualSpec::ammo_pickup(family, false);
+            assert!(s.has_3d_asset(), "ammo pickup {family:?} must carry a 3D asset");
+            assert!(s.is_static_mesh(), "ammo pickup {family:?} must report is_static_mesh");
+            assert!(!s.is_gestalt());
+            assert!(!s.is_skeletal());
+            assert_eq!(s.fallback_material_path(), Some(AMMO_PICKUP_FALLBACK_MATERIAL));
+            assert_eq!(s.material_path.as_deref(), Some(AMMO_PICKUP_FALLBACK_MATERIAL));
+            specs.push(s);
+        }
+        let grenade = GearVisualSpec::ammo_pickup(WeaponFamily::Pistol, true);
+        assert_eq!(grenade.skeletal_mesh_path.as_deref(), Some(AMMO_PICKUP_GRENADE_MESH));
+        assert!(grenade.has_3d_asset() && grenade.is_static_mesh());
+        assert_eq!(grenade.fallback_material_path(), Some(AMMO_PICKUP_FALLBACK_MATERIAL));
+        specs.push(grenade);
+
+        let health = GearVisualSpec::health_vial();
+        assert_eq!(health.skeletal_mesh_path.as_deref(), Some(HEALTH_VIAL_MESH));
+        assert!(health.has_3d_asset() && health.is_static_mesh());
+        assert_eq!(health.fallback_material_path(), Some(HEALTH_VIAL_FALLBACK_MATERIAL));
+        assert_eq!(health.material_path.as_deref(), Some(HEALTH_VIAL_FALLBACK_MATERIAL));
+        specs.push(health);
+
+        let eridium_bar = GearVisualSpec::eridium_bar();
+        assert_eq!(eridium_bar.skeletal_mesh_path.as_deref(), Some(ERIDIUM_BAR_MESH));
+        assert!(eridium_bar.has_3d_asset() && eridium_bar.is_static_mesh());
+        assert_eq!(eridium_bar.fallback_material_path(), Some(ERIDIUM_BAR_FALLBACK_MATERIAL));
+        assert_eq!(eridium_bar.material_path.as_deref(), Some(ERIDIUM_BAR_FALLBACK_MATERIAL));
+        specs.push(eridium_bar);
+
+        assert_eq!(specs.len(), 9);
+        let unique_meshes: DetSet<&str> = specs
+            .iter()
+            .filter_map(|s| s.skeletal_mesh_path.as_deref())
+            .collect();
+        assert_eq!(unique_meshes.len(), 9, "all 9 pickup specs must map to distinct StaticMeshes");
+
+        let eridium_canister = GearVisualSpec::eridium_container();
+        assert_eq!(
+            eridium_canister.skeletal_mesh_path.as_deref(),
+            Some(ERIDIUM_CONTAINER_MESH)
+        );
+        assert!(eridium_canister.has_3d_asset() && eridium_canister.is_static_mesh());
+        assert_eq!(
+            eridium_canister.fallback_material_path(),
+            Some(ERIDIUM_CONTAINER_FALLBACK_MATERIAL)
+        );
+    }
+
+    #[test]
+    fn static_mesh_to_assembled_converts_valid_mesh_and_sanitizes_normals() {
+        use ow_assets::mesh::{MeshAsset, MeshLod, MeshSection, MeshVertex};
+
+        let mut v0 = MeshVertex::default();
+        v0.position = [0.0, 0.0, 0.0];
+        v0.normal = [0.0, 0.0, 2.0]; // non-unit -> normalized to [0, 0, 1]
+        v0.uvs = vec![[0.25, 0.5], [0.75, 0.25]];
+
+        let mut v1 = MeshVertex::default();
+        v1.position = [12.0, 0.0, 0.0];
+        v1.normal = [0.0, 0.0, 0.0]; // degenerate zero normal -> finite fallback [0, 0, 1]
+        v1.uvs = vec![[1.0, 0.0]];
+
+        let mut v2 = MeshVertex::default();
+        v2.position = [0.0, 8.0, 4.0];
+        v2.normal = [f32::NAN, 1.0, 0.0]; // non-finite normal -> finite fallback [0, 0, 1]
+        v2.uvs = vec![[f32::INFINITY, 0.5]]; // non-finite UV -> fallback [0, 0]
+
+        let mut sec = MeshSection::default();
+        sec.material_path = "SynPickup.Materials.Mat_Box".to_string();
+        sec.first_index = 0;
+        sec.face_count = 1;
+        sec.min_vertex = 0;
+        sec.max_vertex = 2;
+
+        let mut lod = MeshLod::default();
+        lod.vertices = vec![v0, v1, v2];
+        lod.indices = vec![0, 1, 2];
+        lod.sections = vec![sec];
+        lod.index_width = 2;
+        lod.uv_set_count = 1;
+
+        let mut asset = MeshAsset::default();
+        asset.path = "SynPickup.Meshes.Box".to_string();
+        asset.lods = vec![lod];
+
+        let assembled = static_mesh_to_assembled(&asset).expect("valid static mesh must assemble");
+        assert_eq!(assembled.vertex_count, 3);
+        assert_eq!(assembled.triangle_count, 1);
+        assert_eq!(assembled.mesh.bones.len(), 1);
+        assert_eq!(assembled.mesh.bones[0].name, "Root");
+        assert_eq!(assembled.mesh.bones[0].bind, BoneTransform::IDENTITY);
+        assert_eq!(assembled.material_paths, vec!["SynPickup.Materials.Mat_Box"]);
+        assert_eq!(assembled.mesh.sections.len(), 1);
+        for v in &assembled.mesh.vertices {
+            assert_eq!(v.influences, vec![Influence::new(0, 1.0)]);
+            assert!(v.uv.iter().all(|c| c.is_finite()));
+            assert!(v.uv1.iter().all(|c| c.is_finite()));
+        }
+        assert_eq!(assembled.mesh.vertices[0].uv, [0.25, 0.5]);
+        assert_eq!(assembled.mesh.vertices[0].uv1, [0.75, 0.25]);
+        assert_eq!(assembled.mesh.vertices[2].uv, [0.0, 0.0]);
+        for n in &assembled.normals {
+            assert!(n.iter().all(|c| c.is_finite()));
+            assert!((n[2] - 1.0).abs() < 1e-5, "expected unit +Z normal, got {n:?}");
+        }
+        let bounds = assembled
+            .reference_pose_bounds
+            .expect("static mesh must populate reference_pose_bounds");
+        assert_eq!(bounds.origin, [6.0, 4.0, 2.0]);
+        assert_eq!(bounds.box_extent, [6.0, 4.0, 2.0]);
+        assert!(bounds.sphere_radius.is_finite() && bounds.sphere_radius > 0.0);
+    }
+
+    #[test]
+    fn static_mesh_to_assembled_rejects_empty_and_invalid_meshes() {
+        use ow_assets::mesh::{MeshAsset, MeshLod, MeshSection, MeshVertex};
+
+        // 1. No LODs
+        let empty = MeshAsset::default();
+        assert!(static_mesh_to_assembled(&empty).is_err());
+
+        // 2. Empty vertices/indices
+        let mut no_geo = MeshAsset::default();
+        no_geo.lods = vec![MeshLod::default()];
+        assert!(static_mesh_to_assembled(&no_geo).is_err());
+
+        // 3. Index count not multiple of 3
+        let mut v = MeshVertex::default();
+        v.position = [1.0, 2.0, 3.0];
+        let mut bad_count_lod = MeshLod::default();
+        bad_count_lod.vertices = vec![v.clone(), v.clone(), v.clone()];
+        bad_count_lod.indices = vec![0, 1];
+        let mut bad_count = MeshAsset::default();
+        bad_count.lods = vec![bad_count_lod];
+        assert!(static_mesh_to_assembled(&bad_count).is_err());
+
+        // 4. Out-of-bounds vertex index
+        let mut oob_lod = MeshLod::default();
+        oob_lod.vertices = vec![v.clone(), v.clone(), v.clone()];
+        oob_lod.indices = vec![0, 1, 9];
+        let mut oob = MeshAsset::default();
+        oob.lods = vec![oob_lod];
+        assert!(static_mesh_to_assembled(&oob).is_err());
+
+        // 5. Non-finite vertex position
+        let mut nan_v = MeshVertex::default();
+        nan_v.position = [f32::NAN, 0.0, 0.0];
+        let mut nan_lod = MeshLod::default();
+        nan_lod.vertices = vec![nan_v, v.clone(), v.clone()];
+        nan_lod.indices = vec![0, 1, 2];
+        let mut nan_mesh = MeshAsset::default();
+        nan_mesh.lods = vec![nan_lod];
+        assert!(static_mesh_to_assembled(&nan_mesh).is_err());
+
+        // 6. Out-of-bounds section span
+        let mut bad_sec = MeshSection::default();
+        bad_sec.first_index = 0;
+        bad_sec.face_count = 4; // 12 indices > 3
+        let mut bad_sec_lod = MeshLod::default();
+        bad_sec_lod.vertices = vec![v.clone(), v.clone(), v.clone()];
+        bad_sec_lod.indices = vec![0, 1, 2];
+        bad_sec_lod.sections = vec![bad_sec];
+        let mut bad_sec_mesh = MeshAsset::default();
+        bad_sec_mesh.lods = vec![bad_sec_lod];
+        assert!(static_mesh_to_assembled(&bad_sec_mesh).is_err());
+
+        // 7. All sections empty (face_count == 0)
+        let mut zero_sec = MeshSection::default();
+        zero_sec.first_index = 0;
+        zero_sec.face_count = 0;
+        let mut zero_sec_lod = MeshLod::default();
+        zero_sec_lod.vertices = vec![v.clone(), v.clone(), v];
+        zero_sec_lod.indices = vec![0, 1, 2];
+        zero_sec_lod.sections = vec![zero_sec];
+        let mut zero_sec_mesh = MeshAsset::default();
+        zero_sec_mesh.lods = vec![zero_sec_lod];
+        assert!(static_mesh_to_assembled(&zero_sec_mesh).is_err());
+    }
+
+    #[test]
+    fn synthetic_package_static_mesh_assembles_and_caches_end_to_end() {
+        use ow_package::testkit::{PackageBuilder, words};
+
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let engine_pkg = b.add_import("Core", "Package", 0, "Engine");
+        let cls_static = b.add_import("Core", "Class", engine_pkg, "StaticMesh");
+
+        // Build a minimal valid 1-LOD, 1-section, 1-triangle UE3 832/46 StaticMesh export payload
+        // matching `ow_assets::mesh::read_mesh` layout (invented coordinates).
+        let mut native = vec![0u8; 28 + 4 + 24];
+        native.extend(words(&[6, 0, 8, 0, 18, 0, 0, 0, 1]));
+        native.extend(words(&[0, 0, 0, 0, 1]));
+        native.extend(words(&[0, 0, 0, 1, 0, 1, 0, 2, 0, 0]));
+        native.push(0);
+        native.extend(words(&[12, 3, 12, 3]));
+        for coord in [0.0f32, 0.0, 0.0, 16.0, 0.0, 0.0, 0.0, 12.0, 4.0] {
+            native.extend(coord.to_le_bytes());
+        }
+        // 1 UV set, half-precision (stride = 12).
+        native.extend(words(&[1, 12, 3, 0, 12, 3]));
+        for (u, v) in [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0)] {
+            native.extend([255, 128, 128, 255, 128, 128, 255, 255]);
+            for x in [u, v] {
+                native.extend(if x == 0.0 { [0u8, 0] } else { [0, 0x3c] });
+            }
+        }
+        // No color stream; 3 vertices, 16-bit indices [0, 1, 2].
+        native.extend(words(&[0, 0, 3, 2, 3]));
+        for idx in [0u16, 1, 2] {
+            native.extend(idx.to_le_bytes());
+        }
+        let mut payload = words(&[0]);
+        payload.extend(b.none());
+        payload.extend(native);
+        b.add_export(cls_static, "SynthPickupBox", payload);
+
+        let pkg = Package::from_decoded(Default::default(), "SynthStartup.upk".into(), b.build())
+            .expect("synthetic StaticMesh package");
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ow_host_static_mesh_gear_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let mut defs = DefStore::open(
+            temp_dir.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("DefStore::open");
+        let mut space = ObjectSpace::new();
+        let scene = Scene::empty("SynthStaticTest", SceneAssets::new(temp_dir.clone()));
+        let mut library = MaterialLibrary::default();
+        let mut base_cache = DetMap::new();
+
+        let spec = GearVisualSpec {
+            gestalt_def_path: None,
+            gestalt_mesh_path: None,
+            gestalt_fragments: Vec::new(),
+            skeletal_mesh_path: Some("SynthPickupBox".to_string()),
+            material_path: None,
+        };
+        assert!(spec.has_3d_asset());
+
+        let visual_first = assemble_gear_visual_with_cache(
+            &temp_dir,
+            &mut defs,
+            &mut space,
+            &scene,
+            &mut library,
+            &spec,
+            rarity_color_for_band("Common"),
+            Some(128),
+            Some(&pkg),
+            &mut base_cache,
+        )
+        .expect("assemble synthetic StaticMesh export");
+        assert_eq!(visual_first.assembled.vertex_count, 3);
+        assert_eq!(visual_first.assembled.triangle_count, 1);
+        assert_eq!(visual_first.assembled.mesh.bones.len(), 1);
+        assert_eq!(visual_first.materials.len(), 1);
+        assert_eq!(base_cache.len(), 1, "decoded StaticMesh must populate base_cache");
+
+        // Second call must reuse cached NativeSkeletalMesh without failing even with no fallback_pkg.
+        let visual_cached = assemble_gear_visual_with_cache(
+            &temp_dir,
+            &mut defs,
+            &mut space,
+            &scene,
+            &mut library,
+            &spec,
+            rarity_color_for_band("Common"),
+            Some(128),
+            None,
+            &mut base_cache,
+        )
+        .expect("cached StaticMesh assembly");
+        assert_eq!(visual_cached.assembled.vertex_count, 3);
+        assert_eq!(visual_cached.assembled.triangle_count, 1);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_assembles_all_9_pickup_static_meshes_from_startup_upk() {
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let install = crate::find_install(&root).expect("find BL2 install");
+        let mut defs = DefStore::open(
+            install.cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("DefStore::open");
+        let mut space = ObjectSpace::new();
+        let scene = Scene::empty("PickupStaticMeshTest", SceneAssets::new(install.cooked.clone()));
+        let mut library = MaterialLibrary::default();
+        let mut base_cache = DetMap::new();
+
+        let cases = [
+            (
+                "Pistol Ammo Pickup",
+                GearVisualSpec::ammo_pickup(WeaponFamily::Pistol, false),
+                "AmmoPickups_Dif",
+            ),
+            (
+                "SMG Ammo Pickup",
+                GearVisualSpec::ammo_pickup(WeaponFamily::Smg, false),
+                "AmmoPickups_Dif",
+            ),
+            (
+                "Assault Rifle Ammo Pickup",
+                GearVisualSpec::ammo_pickup(WeaponFamily::AssaultRifle, false),
+                "AmmoPickups_Dif",
+            ),
+            (
+                "Shotgun Ammo Pickup",
+                GearVisualSpec::ammo_pickup(WeaponFamily::Shotgun, false),
+                "AmmoPickups_Dif",
+            ),
+            (
+                "Sniper Rifle Ammo Pickup",
+                GearVisualSpec::ammo_pickup(WeaponFamily::SniperRifle, false),
+                "AmmoPickups_Dif",
+            ),
+            (
+                "Rocket Launcher Ammo Pickup",
+                GearVisualSpec::ammo_pickup(WeaponFamily::Launcher, false),
+                "AmmoPickups_Dif",
+            ),
+            (
+                "Grenade Pickup",
+                GearVisualSpec::ammo_pickup(WeaponFamily::Pistol, true),
+                "AmmoPickups_Dif",
+            ),
+            ("Health Vial", GearVisualSpec::health_vial(), "HealthVial_Dif"),
+            ("Eridium Bar", GearVisualSpec::eridium_bar(), "Eridium_Pickups"),
+            ("Eridium Container", GearVisualSpec::eridium_container(), "Eridium_Pickups"),
+        ];
+
+        for (label, spec, expected_tex_leaf) in cases {
+            let mat_path = spec.material_path.as_deref().expect("pickup material_path");
+            let resolved_mat = library.resolve_skinned_material_gpu_with_mip_cap(
+                &mut defs,
+                &mut space,
+                &scene,
+                mat_path,
+                Some(256),
+            );
+            assert!(
+                resolved_mat
+                    .material
+                    .diffuse
+                    .iter()
+                    .any(|p| p.path.to_ascii_lowercase().contains(&expected_tex_leaf.to_ascii_lowercase())),
+                "{label}: material {mat_path} did not resolve diffuse containing {expected_tex_leaf}; got {:?}",
+                resolved_mat.material.diffuse
+            );
+
+            let visual = assemble_gear_visual_with_cache(
+                &install.cooked,
+                &mut defs,
+                &mut space,
+                &scene,
+                &mut library,
+                &spec,
+                rarity_color_for_band("Common"),
+                Some(256),
+                None,
+                &mut base_cache,
+            )
+            .unwrap_or_else(|e| panic!("assemble {label} failed: {e}"));
+
+            let mut mn = [f32::INFINITY; 3];
+            let mut mx = [f32::NEG_INFINITY; 3];
+            for v in &visual.assembled.mesh.vertices {
+                for k in 0..3 {
+                    assert!(v.position[k].is_finite(), "{label} non-finite vertex pos");
+                    mn[k] = mn[k].min(v.position[k]);
+                    mx[k] = mx[k].max(v.position[k]);
+                }
+                assert!(v.uv.iter().all(|c| c.is_finite()), "{label} non-finite uv0");
+            }
+            let ext = [mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]];
+            let has_diff = visual
+                .materials
+                .iter()
+                .any(|m| m.base.diffuse.is_some() || m.gpu_diffuse.is_some());
+            let has_nrm = visual
+                .materials
+                .iter()
+                .any(|m| m.base.normal.is_some() || m.gpu_normal.is_some());
+            let has_emis = visual
+                .materials
+                .iter()
+                .any(|m| m.base.emissive.is_some() || m.gpu_emissive.is_some());
+            eprintln!(
+                "  [PICKUP OK] {label}: verts={} tris={} secs={} mats={} mesh_mats={:?} resolved_diff={:?} diff={has_diff} nrm={has_nrm} emis={has_emis} aabb_ext=({}, {}, {})",
+                visual.assembled.vertex_count,
+                visual.assembled.triangle_count,
+                visual.assembled.mesh.sections.len(),
+                visual.materials.len(),
+                visual.assembled.material_paths,
+                resolved_mat.material.diffuse,
+                ow_core::fmt::fmt_f(f64::from(ext[0]), 1),
+                ow_core::fmt::fmt_f(f64::from(ext[1]), 1),
+                ow_core::fmt::fmt_f(f64::from(ext[2]), 1),
+            );
+            assert!(visual.assembled.vertex_count > 10, "{label} too few verts");
+            assert!(visual.assembled.triangle_count > 10, "{label} too few tris");
+            assert!(
+                ext.iter().all(|&e| e.is_finite()) && ext.iter().any(|&e| e > 0.5),
+                "{label} degenerate AABB: {ext:?}"
+            );
+            assert!(has_diff, "{label} must resolve a real diffuse texture");
+        }
+
+        // Also verify `material_path: None` falls through to the StaticMesh's own section material.
+        let mut no_mat_vial = GearVisualSpec::health_vial();
+        no_mat_vial.material_path = None;
+        let vial_visual = assemble_gear_visual_with_cache(
+            &install.cooked,
+            &mut defs,
+            &mut space,
+            &scene,
+            &mut library,
+            &no_mat_vial,
+            rarity_color_for_band("Common"),
+            Some(256),
+            None,
+            &mut base_cache,
+        )
+        .expect("HealthVial with material_path=None must resolve its own section material");
+        assert!(
+            vial_visual
+                .materials
+                .iter()
+                .any(|m| m.base.diffuse.is_some() || m.gpu_diffuse.is_some()),
+            "HealthVial with material_path=None must resolve diffuse texture from mesh section"
+        );
     }
 
     #[test]
