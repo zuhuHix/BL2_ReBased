@@ -197,6 +197,11 @@ pub struct PauseMenuState {
     pub network_icon: Option<String>,
     /// Optional `PlayerInfoClip` class icon movie path (`""` uses `defaultClassIcon`).
     pub class_icon: Option<String>,
+    /// Whether OpenWillow's snappy Fast Warp respawn & Fast Travel timing mode is active
+    /// (`false` = authentic `ClassicBl2` timings; `true` = `FastWarp` **UNVERIFIED** custom QOL
+    /// option). Defaults to `false` in [`Default`] and [`Self::bl2_default`] so existing pause
+    /// snapshots and tests stay unchanged until Wave 2 wires `PauseMenuEntry::Options` toggling.
+    pub fast_warp_respawn: bool,
 }
 
 impl Default for PauseMenuState {
@@ -216,6 +221,7 @@ impl Default for PauseMenuState {
             is_host: true,
             network_icon: None,
             class_icon: None,
+            fast_warp_respawn: false,
         }
     }
 }
@@ -252,6 +258,13 @@ impl PauseMenuState {
         self.party_count = count;
         self.party_capacity = capacity;
         self.is_host = is_host;
+        self
+    }
+
+    /// Builder helper setting whether OpenWillow's Fast Warp respawn & Fast Travel mode is active
+    /// (`UNVERIFIED` custom QOL option; AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn with_fast_warp_respawn(mut self, enabled: bool) -> Self {
+        self.fast_warp_respawn = enabled;
         self
     }
 
@@ -499,6 +512,7 @@ fn hash_pause_state(state: &PauseMenuState) -> u64 {
     );
     mix_opt(&mut h, state.network_icon.as_deref());
     mix_opt(&mut h, state.class_icon.as_deref());
+    mix(&mut h, &[u8::from(state.fast_warp_respawn)]);
     h
 }
 
@@ -1596,6 +1610,43 @@ mod tests {
             player.get_variable(handle, "menu.inner.list.selectedIndex").unwrap(),
             AsValue::Number(2.0)
         );
+    }
+
+    #[test]
+    fn pause_menu_fast_warp_respawn_flag_defaults_false_and_triggers_diff_sync() {
+        // Default and bl2_default both keep fast_warp_respawn = false and preserve stock BL2 entries.
+        let def = PauseMenuState::default();
+        assert!(!def.fast_warp_respawn);
+        let bl2 = PauseMenuState::bl2_default();
+        assert!(!bl2.fast_warp_respawn);
+        assert_eq!(bl2.entries, PauseMenuEntry::BL2_PAUSE_ENTRIES.to_vec());
+
+        // Builder sets fast_warp_respawn cleanly without altering BL2_PAUSE_ENTRIES.
+        let mut state = PauseMenuState::bl2_default().with_fast_warp_respawn(true);
+        assert!(state.fast_warp_respawn);
+        assert_eq!(state.entries, PauseMenuEntry::BL2_PAUSE_ENTRIES.to_vec());
+        state.open = true;
+
+        let swf = build_synthetic_pause_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
+                swf,
+            ))
+            .expect("load synthetic pause SWF");
+        let mut driver = Bl2PauseMovieDriver::new(handle);
+        assert!(driver.sync_state(&mut player, &state).unwrap());
+
+        for _ in 0..usize::from(PAUSE_SETTLE_FRAMES) + 2 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            assert!(!driver.sync_state(&mut player, &state).unwrap());
+        }
+        assert!(!driver.needs_settle_frames());
+
+        // Toggling fast_warp_respawn invalidates the diff cache and triggers a fresh sync.
+        state.fast_warp_respawn = false;
+        assert!(driver.sync_state(&mut player, &state).unwrap());
     }
 
     #[test]
