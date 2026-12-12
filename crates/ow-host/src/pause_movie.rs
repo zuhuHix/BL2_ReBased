@@ -1,29 +1,46 @@
-//! Owner: lane MENU-VP1 (`lane/menu-vp1-native-vendor-and-pause-movies`).
+//! Owner: lane MENU-VP1 (`lane/menu-vp1-native-vendor-and-pause-movies`) & lane
+//! P3-PAUSE-AND-VENDOR-PARITY (`lane/p3-pause-and-vendor-parity`).
 //! Native Borderlands 2 Scaleform `UI_FrontEnd_TitleMenusClik.TitleMenusClik` Pause Menu driver
 //! for `ow-host` over embedded Ruffle 0.7.1 (`crate::ui::RuffleMoviePlayer`) using
 //! `ow_assets::swf_movie::PauseMenuSwfBundle`.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Built cleanly from direct local observation of
-//! `UI_FrontEnd_TitleMenusClik.TitleMenusClik` extracted from `Startup.upk`:
+//! `UI_FrontEnd_TitleMenusClik.TitleMenusClik` extracted from `Startup.upk` and live-confirmed
+//! 2026-12-12 real-game Pause Menu capture (`local/realgame/full_parity_ref/03_real_pause_menu.png`):
 //! - Root (`1280x720`, 7 frames; frame 7 stops): places `menu` (`FrontEndMenu`).
-//! - `menu` (`FrontEndMenu`): `pauseMenuDeco`, `lobbyMenuDeco` (with `logo.bl2logo` imported from
-//!   `SharedWillowFrontEnd.swf`), `SetDecoVisible(bLobbyDecoVisible, bPauseDecoVisible)`, and
+//! - `menu` (`FrontEndMenu`): `pauseMenuDeco` (dark vignette + scanline backdrop, visible in Pause),
+//!   `lobbyMenuDeco` (hidden in Pause), `SetDecoVisible(bLobbyDecoVisible, bPauseDecoVisible)`, and
 //!   `inner` (frame labels `"16x9"` and `"4x3"`).
 //! - `menu.inner`:
-//!   - `menuHeader.menuHeaderText` (`EditText`): pause menu heading.
+//!   - `menuHeader.menuHeaderText` (`EditText`): clean `"PAUSE"` heading above the cyan horizontal rule.
 //!   - `list` (`ScrollingListSkinned` / `WillowScrollingList`): `ClearListItems()`,
 //!     `AddListItem(caption, bDisabled, bNew)`, `CommitListItems()`, `selectedIndex`,
 //!     `FocusFirstAvailableListItem()`, `_yrotation` (`15.0` deg in `menu.inner` DoAction).
-//!   - `tooltips` (`EditText`): footer tooltip bar.
-//!   - `messageOfTheDay` (labels `"stop"`, `"go"`, `"reverse"`): `inner.motdHeader`,
-//!     `inner.motdBody`.
-//!   - `playerList` (`PlayerListClip`): multiplayer roster (hidden in solo pause).
+//!     Stock BL2 Pause entry order (live-confirmed 2026-12-12): `RESUME`, `NETWORK MODE`, `OPTIONS`,
+//!     `ACHIEVEMENTS`, `QUIT`.
+//!   - `tooltips` (`EditText`): right-aligned bottom-right 2-line footer tooltips
+//!     (`[Enter] Select   [Escape] Back` / `[N] Network Mode`).
+//!   - `messageOfTheDay`: Main Menu only — hidden (`_visible = false`) in Pause Menu (live-confirmed
+//!     2026-12-12).
+//!   - `playerList` (`PlayerListClip`): top-right party/session roster shown in Pause Menu
+//!     (live-confirmed 2026-12-12): `show()`, `setConnectionQuality("none")`,
+//!     `beginConfigureRows(true, 1)`, `configureHeaderInfoRow(0, 0, "myParty", icon, mission, slots)`,
+//!     `configurePlayerInfoRow(1, 1, name, level, classIcon, isHost, ...)`,
+//!     `configureMessagePromptRow(2..=4, 2, "Invite friend...")`, `endConfigureRows()`.
 //!
 //! **Verification status (`AGENTS.md` rule 7):**
-//! - Clip hierarchy, frame labels (`"16x9"`, `"4x3"`, `"go"`, `"stop"`), `_yrotation` (`15.0`),
-//!   and AS2 method names above were observed directly on the installed `TitleMenusClik` SWF.
-//! - All host presentation/layout calibrations (header/MOTD formatting, tooltip wording, fallback
-//!   list click rects, and 3D tilt focal length `1229.0`) are **UNVERIFIED** in the running game.
+//! - Live-confirmed (2026-12-12 real-game capture `03_real_pause_menu.png`): `"PAUSE"` header with
+//!   cyan rule, entry order (`RESUME`, `NETWORK MODE`, `OPTIONS`, `ACHIEVEMENTS`, `QUIT`), hidden
+//!   `messageOfTheDay`, visible `pauseMenuDeco` backdrop, top-right `playerList` showing active
+//!   mission + `[1/4]` + host player plate with level & crown + 3 `"Invite friend..."` rows, and
+//!   bottom-right 2-line tooltips.
+//! - Observed on installed `TitleMenusClik.swf`: clip hierarchy, frame labels (`"16x9"`, `"4x3"`,
+//!   `"myParty"`, `"friendsOnly"`, `"offline"`, `"In"`), `_yrotation` (`15.0`), and AS2 method
+//!   signatures on `FrontEndMenu`, `WillowScrollingList`, and `PlayerListClip`.
+//! - **UNVERIFIED** host stand-ins: `PauseMenuEntry::ALL` legacy 4-entry ordering for existing
+//!   `play.rs` tests, `NetworkMode` / `Achievements` -> `PauseMenuAction::ToggleOptionsHint` action
+//!   stand-in until Wave 2 wiring, `defaultClassIcon` empty-path class icon fallback, fallback
+//!   click rects, and 3D tilt focal length `1229.0`.
 //! - Per `AGENTS.md` rule 1, no game-derived menu prose or SWF bytes are embedded in this module;
 //!   unit tests use clean-room synthetic SWFs only (rule 9).
 
@@ -35,7 +52,7 @@ use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
 
 /// Clean-room verification record note for this module.
 pub const PAUSE_MOVIE_RECORD: &str =
-    "observed UI_FrontEnd_TitleMenusClik.TitleMenusClik clip hierarchy & WillowScrollingList API; UNVERIFIED in running game";
+    "observed UI_FrontEnd_TitleMenusClik.TitleMenusClik clip hierarchy, WillowScrollingList & PlayerListClip API; layout live-confirmed 2026-12-12 (03_real_pause_menu.png); host action stand-ins UNVERIFIED";
 
 /// Reference stage width in pixels matching `TitleMenusClik.swf` (`1280x720`).
 pub const PAUSE_STAGE_WIDTH: f64 = 1280.0;
@@ -56,9 +73,17 @@ pub const PAUSE_SETTLE_FRAMES: u8 = 4;
 pub const DEFAULT_PAUSE_Y_ROTATION_DEG: f64 = 15.0;
 
 /// Universal footer tooltip text colour and size (`#A4E8F3` at `SIZE="15"`, matching StatusMenu;
-/// placement inside `TitleMenusClik` remains `UNVERIFIED`).
+/// exact point size inside `TitleMenusClik` remains `UNVERIFIED`).
 const TOOLTIP_COLOR: &str = "#A4E8F3";
 const TOOLTIP_SIZE: u32 = 15;
+
+/// Default `HeaderInfo.icon` frame label observed on `TitleMenusClik` Sprite 116
+/// (`"public"`, `"inviteOnly"`, `"friendsOnly"`, `"lan"`, `"offline"`).
+const DEFAULT_NETWORK_ICON_FRAME: &str = "friendsOnly";
+
+/// Maximum open party invite rows displayed below the host player row in `playerList`
+/// (live-confirmed 2026-12-12: 3 `"Invite friend..."` rows for a `[1/4]` solo session).
+const MAX_PLAYER_LIST_INVITE_ROWS: u8 = 3;
 
 /// Fallback `1280x720` pause list bounding box used only when a synthetic mock SWF has no vector
 /// geometry for `getBounds(_root)` (`UNVERIFIED` host layout calibration).
@@ -74,13 +99,16 @@ const FALLBACK_LIST_ROW_HEIGHT: f32 = 46.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseMenuEntry {
     Resume,
+    NetworkMode,
     Options,
+    Achievements,
     ReturnToSanctuary,
     QuitToDesktop,
 }
 
 impl PauseMenuEntry {
-    /// Default ordered pause menu entries (`UNVERIFIED` host ordering).
+    /// Legacy 4-entry host pause ordering kept for backwards compatibility with existing `play.rs`
+    /// callers and tests (`UNVERIFIED` host ordering).
     pub const ALL: [Self; 4] = [
         PauseMenuEntry::Resume,
         PauseMenuEntry::Options,
@@ -88,21 +116,39 @@ impl PauseMenuEntry {
         PauseMenuEntry::QuitToDesktop,
     ];
 
+    /// Stock Borderlands 2 Pause Menu entry list and order, live-confirmed 2026-12-12
+    /// (`03_real_pause_menu.png`: `RESUME`, `NETWORK MODE`, `OPTIONS`, `ACHIEVEMENTS`, `QUIT`).
+    pub const BL2_PAUSE_ENTRIES: [Self; 5] = [
+        PauseMenuEntry::Resume,
+        PauseMenuEntry::NetworkMode,
+        PauseMenuEntry::Options,
+        PauseMenuEntry::Achievements,
+        PauseMenuEntry::QuitToDesktop,
+    ];
+
     /// Display caption pushed to `WillowScrollingList.AddListItem`.
     pub const fn label(self) -> &'static str {
         match self {
             PauseMenuEntry::Resume => "RESUME",
+            PauseMenuEntry::NetworkMode => "NETWORK MODE",
             PauseMenuEntry::Options => "OPTIONS",
+            PauseMenuEntry::Achievements => "ACHIEVEMENTS",
             PauseMenuEntry::ReturnToSanctuary => "RETURN TO SANCTUARY",
-            PauseMenuEntry::QuitToDesktop => "QUIT TO DESKTOP",
+            PauseMenuEntry::QuitToDesktop => "QUIT",
         }
     }
 
     /// Maps this menu entry to the host [`PauseMenuAction`] triggered on activation.
+    ///
+    /// `NetworkMode` and `Achievements` route to `ToggleOptionsHint` as an `UNVERIFIED` stand-in
+    /// until Wave 2 wires dedicated handlers without breaking existing exhaustive `PauseMenuAction`
+    /// matches in `play.rs`.
     pub const fn action(self) -> PauseMenuAction {
         match self {
             PauseMenuEntry::Resume => PauseMenuAction::Resume,
+            PauseMenuEntry::NetworkMode => PauseMenuAction::ToggleOptionsHint,
             PauseMenuEntry::Options => PauseMenuAction::ToggleOptionsHint,
+            PauseMenuEntry::Achievements => PauseMenuAction::ToggleOptionsHint,
             PauseMenuEntry::ReturnToSanctuary => PauseMenuAction::ReturnToSanctuary,
             PauseMenuEntry::QuitToDesktop => PauseMenuAction::QuitToDesktop,
         }
@@ -119,6 +165,10 @@ pub enum PauseMenuAction {
 }
 
 /// Plain-data Pause Menu state synchronized into [`Bl2PauseMovieDriver`].
+///
+/// Strictly `Send` for [`crate::sim::Snapshot::pause_menu`]. Existing `play.rs` callers construct
+/// via `PauseMenuState::default()` and mutate fields directly; optional roster fields default
+/// cleanly and can be populated by Wave 2 via field assignment or builder helpers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PauseMenuState {
     pub open: bool,
@@ -127,6 +177,26 @@ pub struct PauseMenuState {
     pub player_summary: String,
     pub entries: Vec<PauseMenuEntry>,
     pub status_note: Option<String>,
+    /// Active mission heading shown in top-right `menu.inner.playerList` (falls back to
+    /// `map_label`, then `"Plan B"` when `None`; `UNVERIFIED` default stand-in).
+    pub active_mission: Option<String>,
+    /// Local player display name shown in `playerList` row 1 (falls back to parsing
+    /// `player_summary`, then `"Maya"` when `None`; `UNVERIFIED` default stand-in).
+    pub player_name: Option<String>,
+    /// Local player level shown in `playerList` row 1 (falls back to parsing `player_summary`,
+    /// then `8` when `None`; `UNVERIFIED` default stand-in).
+    pub player_level: Option<u32>,
+    /// Current party size shown in `playerList` slot counter (e.g. `1` in `[1/4]`).
+    pub party_count: u8,
+    /// Maximum party capacity shown in `playerList` slot counter (e.g. `4` in `[1/4]`).
+    pub party_capacity: u8,
+    /// Whether the local player is party host (shows the gold crown `partyLeaderIcon`).
+    pub is_host: bool,
+    /// Optional `HeaderInfo.icon` frame label (`"public"`, `"inviteOnly"`, `"friendsOnly"`,
+    /// `"lan"`, `"offline"`). Defaults to `"friendsOnly"` when `None`.
+    pub network_icon: Option<String>,
+    /// Optional `PlayerInfoClip` class icon movie path (`""` uses `defaultClassIcon`).
+    pub class_icon: Option<String>,
 }
 
 impl Default for PauseMenuState {
@@ -138,11 +208,53 @@ impl Default for PauseMenuState {
             player_summary: String::new(),
             entries: PauseMenuEntry::ALL.to_vec(),
             status_note: None,
+            active_mission: None,
+            player_name: None,
+            player_level: None,
+            party_count: 1,
+            party_capacity: 4,
+            is_host: true,
+            network_icon: None,
+            class_icon: None,
         }
     }
 }
 
 impl PauseMenuState {
+    /// Constructs a Pause Menu state populated with the live-confirmed 5-entry BL2 Pause list
+    /// (`RESUME`, `NETWORK MODE`, `OPTIONS`, `ACHIEVEMENTS`, `QUIT`) and `[1/4]` host defaults
+    /// (`UNVERIFIED` stand-in session values until Wave 2 supplies live mission/player state).
+    pub fn bl2_default() -> Self {
+        Self {
+            entries: PauseMenuEntry::BL2_PAUSE_ENTRIES.to_vec(),
+            active_mission: Some("Plan B".to_string()),
+            player_name: Some("Maya".to_string()),
+            player_level: Some(8),
+            ..Self::default()
+        }
+    }
+
+    /// Builder helper setting the active mission title displayed in top-right `playerList`.
+    pub fn with_active_mission(mut self, mission: impl Into<String>) -> Self {
+        self.active_mission = Some(mission.into());
+        self
+    }
+
+    /// Builder helper setting local player name and level displayed in top-right `playerList`.
+    pub fn with_player(mut self, name: impl Into<String>, level: u32) -> Self {
+        self.player_name = Some(name.into());
+        self.player_level = Some(level);
+        self
+    }
+
+    /// Builder helper setting party count, capacity, and host-crown flag in `playerList`.
+    pub fn with_party(mut self, count: u8, capacity: u8, is_host: bool) -> Self {
+        self.party_count = count;
+        self.party_capacity = capacity;
+        self.is_host = is_host;
+        self
+    }
+
     /// Moves [`Self::selected`] by `delta` (`-1` up, `+1` down), wrapping cleanly via `rem_euclid`.
     pub fn move_selection(&mut self, delta: i32) {
         if self.entries.is_empty() {
@@ -179,40 +291,35 @@ pub struct PauseBootReport {
     pub has_header: bool,
     pub has_tooltips: bool,
     pub has_motd: bool,
+    pub has_player_list: bool,
 }
 
 // ------------------------------------------------------------------------------------------------ pure formatting helpers
 
-/// Formats the universal `#A4E8F3` `SIZE="15"` footer tooltip HTML bar for `menu.inner.tooltips`
-/// (`UNVERIFIED` host wording).
+/// Formats the bottom-right 2-line `#A4E8F3` `SIZE="15"` tooltip HTML for `menu.inner.tooltips`
+/// matching BL2's 2026-12-12 real-game Pause capture (`03_real_pause_menu.png`).
 pub fn format_pause_tooltip_html(status_note: Option<&str>) -> String {
-    let base = "[Enter] Select   [Up/Down] Navigate   [Escape] Resume";
-    let bar = match status_note.filter(|s| !s.trim().is_empty()) {
-        Some(note) => format!("{note}   |   {base}"),
-        None => base.to_string(),
+    let line1 = "[Enter] Select   [Escape] Back";
+    let line2 = match status_note.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(note) => format!("{note}   |   [N] Network Mode"),
+        None => "[N] Network Mode".to_string(),
     };
     format!(
-        "<p align=\"center\"><font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"{TOOLTIP_COLOR}\">{}</font></p>",
-        escape_flash_html(&bar)
+        "<p align=\"right\"><font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"{TOOLTIP_COLOR}\">{}\n{}</font></p>",
+        escape_flash_html(line1),
+        escape_flash_html(&line2),
     )
 }
 
-/// Formats the `menu.inner.menuHeader.menuHeaderText` HTML heading (`UNVERIFIED` host layout).
-pub fn format_pause_header_html(map_label: &str) -> String {
-    let trimmed = map_label.trim();
-    let text = if trimmed.is_empty() {
-        "PAUSE MENU".to_string()
-    } else {
-        format!("PAUSE MENU - {}", trimmed.to_ascii_uppercase())
-    };
-    format!(
-        "<font face=\"$WillowCompact\" size=\"26\" color=\"#E6F2FA\">{}</font>",
-        escape_flash_html(&text)
-    )
+/// Formats the clean `"PAUSE"` heading for `menu.inner.menuHeader.menuHeaderText`, matching BL2's
+/// 2026-12-12 real-game Pause capture (`03_real_pause_menu.png`: `"PAUSE"` with cyan rule, without
+/// appending map names).
+pub fn format_pause_header_html(_map_label: &str) -> String {
+    "<font face=\"$WillowCompact\" size=\"26\" color=\"#E6F2FA\">PAUSE</font>".to_string()
 }
 
-/// Formats `menu.inner.messageOfTheDay.inner.motdBody` HTML from player summary & optional note
-/// (`UNVERIFIED` host layout).
+/// Formats a plain summary HTML block (retained for backwards compatibility; Pause Menu keeps
+/// `menu.inner.messageOfTheDay` hidden per live-confirmed 2026-12-12 capture).
 pub fn format_pause_summary_html(player_summary: &str, status_note: Option<&str>) -> String {
     let mut parts = Vec::new();
     let summary = player_summary.trim();
@@ -231,6 +338,111 @@ pub fn format_pause_summary_html(player_summary: &str, status_note: Option<&str>
     )
 }
 
+/// Formats the party slot counter displayed in `menu.inner.playerList` header (`"[1/4]"`).
+pub fn format_pause_slot_info(party_count: u8, party_capacity: u8) -> String {
+    let cap = party_capacity.max(1);
+    let count = party_count.clamp(1, cap);
+    format!("[{count}/{cap}]")
+}
+
+/// Extracts `(player_name, player_level)` from legacy `PauseMenuState::player_summary` strings
+/// (e.g. `"Maya  |  Lv 8  |  $250  |  0 Eridium"` or `"LV 8 Synth Runner"`) when explicit roster
+/// fields are unset (`UNVERIFIED` host compatibility parser).
+pub fn parse_pause_player_summary(summary: &str) -> (Option<String>, Option<u32>) {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    let mut name: Option<String> = None;
+    let mut level: Option<u32> = None;
+
+    for segment in trimmed.split('|') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let lower = seg.to_ascii_lowercase();
+        if let Some(rest) = lower
+            .strip_prefix("lv ")
+            .or_else(|| lower.strip_prefix("lvl "))
+            .or_else(|| lower.strip_prefix("level "))
+        {
+            let offset = seg.len() - rest.len();
+            let orig_rest = seg[offset..].trim();
+            let mut parts = orig_rest.splitn(2, char::is_whitespace);
+            if let Some(num_str) = parts.next()
+                && let Ok(lv) = num_str.parse::<u32>()
+            {
+                level = Some(lv);
+                if name.is_none()
+                    && let Some(trailing) = parts.next().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    name = Some(trailing.to_string());
+                }
+                continue;
+            }
+        }
+        if name.is_none() && !seg.starts_with('$') && !lower.contains("eridium") {
+            name = Some(seg.to_string());
+        }
+    }
+    (name, level)
+}
+
+fn resolve_player_list_values(state: &PauseMenuState) -> (String, String, String, u32, u8, String, String) {
+    let mission = state
+        .active_mission
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let m = state.map_label.trim();
+            (!m.is_empty()).then_some(m)
+        })
+        .unwrap_or("Plan B")
+        .to_string();
+
+    let (parsed_name, parsed_level) = parse_pause_player_summary(&state.player_summary);
+    let player_name = state
+        .player_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(parsed_name)
+        .unwrap_or_else(|| "Maya".to_string());
+    let player_level = state.player_level.or(parsed_level).unwrap_or(8);
+
+    let cap = state.party_capacity.max(1);
+    let count = state.party_count.clamp(1, cap);
+    let slot_info = format_pause_slot_info(count, cap);
+    let invite_rows = cap.saturating_sub(count).min(MAX_PLAYER_LIST_INVITE_ROWS);
+
+    let network_icon = state
+        .network_icon
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_NETWORK_ICON_FRAME)
+        .to_string();
+    let class_icon = state
+        .class_icon
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    (
+        mission,
+        slot_info,
+        player_name,
+        player_level,
+        invite_rows,
+        network_icon,
+        class_icon,
+    )
+}
+
 fn hash_pause_state(state: &PauseMenuState) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |h: &mut u64, bytes: &[u8]| {
@@ -238,6 +450,15 @@ fn hash_pause_state(state: &PauseMenuState) -> u64 {
             *h ^= u64::from(b);
             *h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
+    };
+    let mix_opt = |h: &mut u64, opt: Option<&str>| {
+        if let Some(s) = opt {
+            mix(h, &[1]);
+            mix(h, s.as_bytes());
+        } else {
+            mix(h, &[0]);
+        }
+        mix(h, &[0xff]);
     };
     mix(&mut h, &[u8::from(state.open)]);
     mix(&mut h, &(state.selected as u64).to_le_bytes());
@@ -251,18 +472,33 @@ fn hash_pause_state(state: &PauseMenuState) -> u64 {
             &mut h,
             &[match entry {
                 PauseMenuEntry::Resume => 1,
-                PauseMenuEntry::Options => 2,
-                PauseMenuEntry::ReturnToSanctuary => 3,
-                PauseMenuEntry::QuitToDesktop => 4,
+                PauseMenuEntry::NetworkMode => 2,
+                PauseMenuEntry::Options => 3,
+                PauseMenuEntry::Achievements => 4,
+                PauseMenuEntry::ReturnToSanctuary => 5,
+                PauseMenuEntry::QuitToDesktop => 6,
             }],
         );
     }
-    if let Some(ref note) = state.status_note {
+    mix_opt(&mut h, state.status_note.as_deref());
+    mix_opt(&mut h, state.active_mission.as_deref());
+    mix_opt(&mut h, state.player_name.as_deref());
+    if let Some(lv) = state.player_level {
         mix(&mut h, &[1]);
-        mix(&mut h, note.as_bytes());
+        mix(&mut h, &lv.to_le_bytes());
     } else {
         mix(&mut h, &[0]);
     }
+    mix(
+        &mut h,
+        &[
+            state.party_count,
+            state.party_capacity,
+            u8::from(state.is_host),
+        ],
+    );
+    mix_opt(&mut h, state.network_icon.as_deref());
+    mix_opt(&mut h, state.class_icon.as_deref());
     h
 }
 
@@ -342,8 +578,9 @@ impl Bl2PauseMovieDriver {
 
     /// Boots `TitleMenusClik.swf` cleanly within [`PAUSE_PREWARM_FRAMES`], advances past the
     /// 7-frame intro timeline, activates `pauseMenuDeco` via `menu.SetDecoVisible(false, true)`,
-    /// selects `menu.inner` `"16x9"`, hides `menu.inner.playerList`, and probes all clips
-    /// gracefully without panicking if optional clips are missing in synthetic mocks.
+    /// selects `menu.inner` `"16x9"`, hides `menu.inner.messageOfTheDay`, settles CLIK intro
+    /// tweens via `tweenEnd(true)`, and probes all clips gracefully without panicking if optional
+    /// clips are missing in synthetic mocks.
     pub fn boot(&mut self, player: &mut RuffleMoviePlayer) -> Result<PauseBootReport, MovieError> {
         if self.booted {
             return Ok(self.boot_report);
@@ -381,6 +618,7 @@ impl Bl2PauseMovieDriver {
             has_inner && self.clip_exists(player, "menu.inner.menuHeader.menuHeaderText")?;
         let has_tooltips = has_inner && self.clip_exists(player, "menu.inner.tooltips")?;
         let has_motd = has_inner && self.clip_exists(player, "menu.inner.messageOfTheDay")?;
+        let has_player_list = has_inner && self.clip_exists(player, "menu.inner.playerList")?;
 
         if has_menu {
             let _ = self.invoke_raw(
@@ -401,8 +639,9 @@ impl Bl2PauseMovieDriver {
                 "menu.inner.gotoAndStop",
                 &[AsValue::String("16x9".to_string())],
             );
-            if self.clip_exists(player, "menu.inner.playerList")? {
-                let _ = self.set_bool(player, "menu.inner.playerList._visible", false);
+            // Real BL2 Pause Menu never displays the Main Menu MOTD splatter (live-confirmed 2026-12-12).
+            if has_motd {
+                let _ = self.set_bool(player, "menu.inner.messageOfTheDay._visible", false);
             }
         }
 
@@ -413,7 +652,9 @@ impl Bl2PauseMovieDriver {
             has_header,
             has_tooltips,
             has_motd,
+            has_player_list,
         };
+        self.finish_intro_tweens(player);
         self.update_3d_tilt(player)?;
         self.booted = true;
         self.settle_frames_remaining = PAUSE_SETTLE_FRAMES;
@@ -450,6 +691,7 @@ impl Bl2PauseMovieDriver {
             if frame_advanced {
                 self.settle_frames_remaining = self.settle_frames_remaining.saturating_sub(1);
                 if self.settle_frames_remaining == 0 {
+                    self.finish_intro_tweens(player);
                     self.update_3d_tilt(player)?;
                     self.refresh_hit_targets(player, state)?;
                 }
@@ -460,6 +702,7 @@ impl Bl2PauseMovieDriver {
         self.sync_state_inner(player, state)?;
         self.last_state_hash = Some(state_hash);
         self.settle_frames_remaining = PAUSE_SETTLE_FRAMES;
+        self.finish_intro_tweens(player);
         self.update_3d_tilt(player)?;
         self.refresh_hit_targets(player, state)?;
         Ok(true)
@@ -508,6 +751,19 @@ impl Bl2PauseMovieDriver {
 
     // -------------------------------------------------------------------------------------------- internal sync
 
+    fn finish_intro_tweens(&mut self, player: &mut RuffleMoviePlayer) {
+        for clip in [
+            "menu",
+            "menu.pauseMenuDeco",
+            "menu.inner",
+            "menu.inner.menuHeader",
+            "menu.inner.list",
+            "menu.inner.playerList",
+        ] {
+            let _ = self.invoke_raw(player, &format!("{clip}.tweenEnd"), &[AsValue::Bool(true)]);
+        }
+    }
+
     fn sync_state_inner(
         &mut self,
         player: &mut RuffleMoviePlayer,
@@ -523,11 +779,17 @@ impl Bl2PauseMovieDriver {
                 "menu.SetDecoVisible",
                 &[AsValue::Bool(false), AsValue::Bool(true)],
             );
+            if self.clip_exists(player, "menu.lobbyMenuDeco")? {
+                let _ = self.set_bool(player, "menu.lobbyMenuDeco._visible", false);
+            }
+            if self.clip_exists(player, "menu.pauseMenuDeco")? {
+                let _ = self.set_bool(player, "menu.pauseMenuDeco._visible", true);
+            }
         } else if !state.open {
             return Ok(());
         }
 
-        // 1. Header (`menu.inner.menuHeader.menuHeaderText`).
+        // 1. Header (`menu.inner.menuHeader.menuHeaderText`): clean "PAUSE" with cyan rule.
         if self.boot_report.has_header {
             let header_html = format_pause_header_html(&state.map_label);
             let _ = self.set_html_text(player, "menu.inner.menuHeader.menuHeaderText", &header_html);
@@ -561,56 +823,102 @@ impl Bl2PauseMovieDriver {
             }
         }
 
-        // 3. Summary / Status Note panel (`menu.inner.messageOfTheDay`).
+        // 3. Message of the Day (`menu.inner.messageOfTheDay`): ALWAYS hidden in Pause Menu
+        //    (Main Menu only; live-confirmed 2026-12-12 `03_real_pause_menu.png`).
         if self.boot_report.has_motd {
-            let has_info = !state.map_label.trim().is_empty()
-                || !state.player_summary.trim().is_empty()
-                || state
-                    .status_note
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty());
-            let _ = self.set_bool(player, "menu.inner.messageOfTheDay._visible", has_info);
-            if has_info {
-                let _ = self.invoke_raw(
-                    player,
-                    "menu.inner.messageOfTheDay.gotoAndStop",
-                    &[AsValue::String("go".to_string())],
-                );
-                let motd_hdr = if state.map_label.trim().is_empty() {
-                    "CURRENT SESSION".to_string()
-                } else {
-                    state.map_label.trim().to_ascii_uppercase()
-                };
-                if self.clip_exists(player, "menu.inner.messageOfTheDay.inner.motdHeader")? {
-                    let _ = self.set_html_text(
-                        player,
-                        "menu.inner.messageOfTheDay.inner.motdHeader",
-                        &format!(
-                            "<font face=\"$WillowCompact\" size=\"18\" color=\"#FFD100\">{}</font>",
-                            escape_flash_html(&motd_hdr)
-                        ),
-                    );
-                }
-                if self.clip_exists(player, "menu.inner.messageOfTheDay.inner.motdBody")? {
-                    let body_html = format_pause_summary_html(
-                        &state.player_summary,
-                        state.status_note.as_deref(),
-                    );
-                    let _ = self.set_html_text(
-                        player,
-                        "menu.inner.messageOfTheDay.inner.motdBody",
-                        &body_html,
-                    );
-                }
-            }
+            let _ = self.set_bool(player, "menu.inner.messageOfTheDay._visible", false);
         }
 
-        // 4. Universal `#A4E8F3` `SIZE="15"` footer tooltips (`menu.inner.tooltips`).
+        // 4. Top-right session roster (`menu.inner.playerList` — `PlayerListClip`):
+        //    active mission + `[1/4]` header, host player plate with level & crown, and up to
+        //    3 `"Invite friend..."` rows (live-confirmed 2026-12-12 `03_real_pause_menu.png`).
+        if self.boot_report.has_player_list {
+            self.sync_player_list(player, state)?;
+        }
+
+        // 5. Right-aligned 2-line `#A4E8F3` `SIZE="15"` footer tooltips (`menu.inner.tooltips`).
         if self.boot_report.has_tooltips {
             let tip_html = format_pause_tooltip_html(state.status_note.as_deref());
             let _ = self.set_html_text(player, "menu.inner.tooltips", &tip_html);
         }
 
+        Ok(())
+    }
+
+    fn sync_player_list(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        state: &PauseMenuState,
+    ) -> Result<(), MovieError> {
+        let (mission, slot_info, player_name, player_level, invite_rows, network_icon, class_icon) =
+            resolve_player_list_values(state);
+
+        let pl = "menu.inner.playerList";
+        let _ = self.set_bool(player, &format!("{pl}._visible"), true);
+        let _ = self.invoke_raw(player, &format!("{pl}.show"), &[]);
+        let _ = self.invoke_raw(
+            player,
+            &format!("{pl}.setConnectionQuality"),
+            &[AsValue::String("none".to_string())],
+        );
+        let _ = self.invoke_raw(
+            player,
+            &format!("{pl}.beginConfigureRows"),
+            &[AsValue::Bool(true), AsValue::Number(1.0)],
+        );
+        // Row 0: mission header + `[1/4]` slot count (`HeaderInfo`).
+        let _ = self.invoke_raw(
+            player,
+            &format!("{pl}.configureHeaderInfoRow"),
+            &[
+                AsValue::Number(0.0),
+                AsValue::Number(0.0),
+                AsValue::String("myParty".to_string()),
+                AsValue::String(network_icon),
+                AsValue::String(mission),
+                AsValue::String(slot_info),
+            ],
+        );
+        // Row 1: local host player plate (`PlayerInfoClip`, blue plate, level, crown).
+        let _ = self.invoke_raw(
+            player,
+            &format!("{pl}.configurePlayerInfoRow"),
+            &[
+                AsValue::Number(1.0),
+                AsValue::Number(1.0),
+                AsValue::String(player_name),
+                AsValue::Number(f64::from(player_level)),
+                AsValue::String(class_icon),
+                AsValue::Bool(state.is_host),
+                AsValue::Bool(false),
+                AsValue::Bool(false),
+                AsValue::Bool(false),
+                AsValue::Bool(false),
+                AsValue::Bool(false),
+                AsValue::Number(0.0),
+                AsValue::Bool(false),
+            ],
+        );
+        // Rows 2..=4: open co-op slots (`"Invite friend..."`).
+        for idx in 0..invite_rows {
+            let row_idx = 2.0 + f64::from(idx);
+            let _ = self.invoke_raw(
+                player,
+                &format!("{pl}.configureMessagePromptRow"),
+                &[
+                    AsValue::Number(row_idx),
+                    AsValue::Number(2.0),
+                    AsValue::String("Invite friend...".to_string()),
+                ],
+            );
+        }
+        let _ = self.invoke_raw(player, &format!("{pl}.endConfigureRows"), &[]);
+        for arrow in ["moreUp", "moreDown"] {
+            let arrow_path = format!("{pl}.{arrow}");
+            if self.clip_exists(player, &arrow_path)? {
+                let _ = self.set_bool(player, &format!("{arrow_path}._visible"), false);
+            }
+        }
         Ok(())
     }
 
@@ -915,6 +1223,8 @@ mod tests {
         init_child(&mut asm, &["menu", "inner", "menuHeader"], "menuHeaderText");
         init_child(&mut asm, &["menu", "inner"], "tooltips");
         init_child(&mut asm, &["menu", "inner"], "playerList");
+        init_child(&mut asm, &["menu", "inner", "playerList"], "moreUp");
+        init_child(&mut asm, &["menu", "inner", "playerList"], "moreDown");
 
         define_recorder(
             &mut asm,
@@ -925,10 +1235,64 @@ mod tests {
         );
         define_recorder(
             &mut asm,
+            &["menu"],
+            "tweenEnd",
+            &["snap"],
+            &[("rec_menu_tween_end", "snap")],
+        );
+        define_recorder(
+            &mut asm,
             &["menu", "inner"],
             "gotoAndStop",
             &["aspect"],
             &[("rec_aspect", "aspect")],
+        );
+        define_recorder(
+            &mut asm,
+            &["menu", "inner", "playerList"],
+            "beginConfigureRows",
+            &["clr", "sticky"],
+            &[("rec_pl_sticky", "sticky")],
+        );
+        define_recorder(
+            &mut asm,
+            &["menu", "inner", "playerList"],
+            "configureHeaderInfoRow",
+            &["idx", "tid", "party", "icon", "mission", "slots"],
+            &[
+                ("rec_pl_party", "party"),
+                ("rec_pl_icon", "icon"),
+                ("rec_pl_mission", "mission"),
+                ("rec_pl_slots", "slots"),
+            ],
+        );
+        define_recorder(
+            &mut asm,
+            &["menu", "inner", "playerList"],
+            "configurePlayerInfoRow",
+            &[
+                "idx", "tid", "tag", "lv", "cls", "host", "ve", "vm", "vt", "pc", "cd", "q",
+                "hub",
+            ],
+            &[
+                ("rec_pl_name", "tag"),
+                ("rec_pl_level", "lv"),
+                ("rec_pl_host", "host"),
+            ],
+        );
+        define_recorder(
+            &mut asm,
+            &["menu", "inner", "playerList"],
+            "configureMessagePromptRow",
+            &["idx", "tid", "txt"],
+            &[("rec_pl_last_invite_idx", "idx"), ("rec_pl_invite_txt", "txt")],
+        );
+        define_recorder(
+            &mut asm,
+            &["menu", "inner", "playerList"],
+            "endConfigureRows",
+            &[],
+            &[],
         );
 
         if include_list_and_motd {
@@ -956,13 +1320,6 @@ mod tests {
                 &[("rec_last_item", "cap")],
             );
             define_recorder(&mut asm, &["menu", "inner", "list"], "CommitListItems", &[], &[]);
-            define_recorder(
-                &mut asm,
-                &["menu", "inner", "messageOfTheDay"],
-                "gotoAndStop",
-                &["lbl"],
-                &[("rec_motd_frame", "lbl")],
-            );
         }
 
         asm.push(OP_STOP);
@@ -1019,11 +1376,12 @@ mod tests {
         assert_eq!(state.selected_entry(), Some(PauseMenuEntry::Resume));
         assert_eq!(state.activate_selected(), Some(PauseMenuAction::Resume));
 
-        // Wrap backwards from 0 -> 3 (`QuitToDesktop`).
+        // Wrap backwards from 0 -> 3 (`QuitToDesktop`, displayed as `"QUIT"`).
         state.move_selection(-1);
         assert_eq!(state.selected, 3);
         assert_eq!(state.selected_entry(), Some(PauseMenuEntry::QuitToDesktop));
         assert_eq!(state.activate_selected(), Some(PauseMenuAction::QuitToDesktop));
+        assert_eq!(PauseMenuEntry::QuitToDesktop.label(), "QUIT");
 
         // Wrap forwards from 3 -> 0 (`Resume`).
         state.move_selection(1);
@@ -1037,11 +1395,51 @@ mod tests {
         assert_eq!(state.selected, 1);
         assert_eq!(state.activate_selected(), Some(PauseMenuAction::ToggleOptionsHint));
 
+        // Stock 5-entry BL2 Pause Menu list & order.
+        let bl2_labels: Vec<&str> = PauseMenuEntry::BL2_PAUSE_ENTRIES
+            .iter()
+            .map(|e| e.label())
+            .collect();
+        assert_eq!(
+            bl2_labels,
+            vec!["RESUME", "NETWORK MODE", "OPTIONS", "ACHIEVEMENTS", "QUIT"]
+        );
+        let bl2_state = PauseMenuState::bl2_default();
+        assert_eq!(bl2_state.entries.len(), 5);
+        assert_eq!(bl2_state.selected_entry(), Some(PauseMenuEntry::Resume));
+
         // Empty list stays safe.
         state.entries.clear();
         state.move_selection(1);
         assert_eq!(state.selected, 0);
         assert_eq!(state.selected_entry(), None);
+    }
+
+    #[test]
+    fn pause_format_helpers_match_bl2_layout_and_summary_parser() {
+        // Header always reads clean "PAUSE" without map suffix.
+        let hdr = format_pause_header_html("SynthSector_P");
+        assert!(hdr.contains(">PAUSE<"), "expected clean PAUSE header, got {hdr}");
+        assert!(!hdr.contains("SYNTHSECTOR"), "must not append map name: {hdr}");
+
+        // Right-aligned 2-line tooltips.
+        let tip = format_pause_tooltip_html(None);
+        assert!(tip.contains("align=\"right\""), "expected right-aligned tooltips: {tip}");
+        assert!(tip.contains("[Enter] Select   [Escape] Back"), "got {tip}");
+        assert!(tip.contains("\n[N] Network Mode"), "expected 2-line tooltip: {tip}");
+
+        assert_eq!(format_pause_slot_info(1, 4), "[1/4]");
+        assert_eq!(format_pause_slot_info(0, 4), "[1/4]");
+        assert_eq!(format_pause_slot_info(5, 4), "[4/4]");
+
+        assert_eq!(
+            parse_pause_player_summary("SynthAgent  |  Lv 12  |  $500  |  3 Eridium"),
+            (Some("SynthAgent".to_string()), Some(12))
+        );
+        assert_eq!(
+            parse_pause_player_summary("LV 8 Synth Runner"),
+            (Some("Synth Runner".to_string()), Some(8))
+        );
     }
 
     #[test]
@@ -1064,6 +1462,7 @@ mod tests {
         assert!(report.has_header);
         assert!(report.has_tooltips);
         assert!(report.has_motd);
+        assert!(report.has_player_list);
         assert_eq!(
             player.get_variable(handle, "rec_deco_lobby").unwrap(),
             AsValue::Bool(false)
@@ -1073,19 +1472,33 @@ mod tests {
             AsValue::Bool(true)
         );
         assert_eq!(
-            player.get_variable(handle, "menu.inner.playerList._visible").unwrap(),
+            player.get_variable(handle, "menu.pauseMenuDeco._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "menu.lobbyMenuDeco._visible").unwrap(),
             AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "menu.inner.messageOfTheDay._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_menu_tween_end").unwrap(),
+            AsValue::Bool(true)
         );
         assert!((driver.menu_tilt().y_rotation_deg - 15.0).abs() < 0.01);
 
-        let mut state = PauseMenuState {
-            open: true,
-            selected: 1,
-            map_label: "Synth Sector <01>".to_string(),
-            player_summary: "LV 8 Synth Runner".to_string(),
-            entries: PauseMenuEntry::ALL.to_vec(),
-            status_note: Some("Options preview active".to_string()),
-        };
+        let mut state = PauseMenuState::bl2_default()
+            .with_active_mission("Synth Mission Alpha")
+            .with_player("SynthRunner", 11)
+            .with_party(1, 4, true);
+        state.open = true;
+        state.selected = 1;
+        state.map_label = "Synth Sector <01>".to_string();
+        state.status_note = Some("Options preview active".to_string());
         assert!(driver.sync_state(&mut player, &state).unwrap());
 
         assert_eq!(
@@ -1093,18 +1506,57 @@ mod tests {
             AsValue::Bool(true)
         );
         assert_eq!(
+            player
+                .get_variable(handle, "menu.inner.messageOfTheDay._visible")
+                .unwrap(),
+            AsValue::Bool(false),
+            "MOTD splatter must stay hidden on Pause Menu"
+        );
+        assert_eq!(
+            player.get_variable(handle, "menu.inner.playerList._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_mission").unwrap(),
+            AsValue::String("Synth Mission Alpha".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_slots").unwrap(),
+            AsValue::String("[1/4]".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_name").unwrap(),
+            AsValue::String("SynthRunner".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_level").unwrap(),
+            AsValue::Number(11.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_host").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_last_invite_idx").unwrap(),
+            AsValue::Number(4.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_invite_txt").unwrap(),
+            AsValue::String("Invite friend...".to_string())
+        );
+        assert_eq!(
             player.get_variable(handle, "menu.inner.list.selectedIndex").unwrap(),
             AsValue::Number(1.0)
         );
         assert_eq!(
             player.get_variable(handle, "rec_last_item").unwrap(),
-            AsValue::String("QUIT TO DESKTOP".to_string())
+            AsValue::String("QUIT".to_string())
         );
         match player
             .get_variable(handle, "menu.inner.menuHeader.menuHeaderText.htmlText")
             .unwrap()
         {
-            AsValue::String(s) => assert!(s.contains("SYNTH SECTOR &lt;01&gt;"), "got {s}"),
+            AsValue::String(s) => assert!(s.contains(">PAUSE<"), "got {s}"),
             other => panic!("expected header htmlText, got {other:?}"),
         }
         match player
@@ -1112,9 +1564,11 @@ mod tests {
             .unwrap()
         {
             AsValue::String(s) => {
+                assert!(s.contains("align=\"right\""), "expected right alignment, got {s}");
                 assert!(s.contains("#A4E8F3"), "expected #A4E8F3 tooltip, got {s}");
                 assert!(s.contains("size=\"15\""), "expected size=15 tooltip, got {s}");
-                assert!(s.contains("[Escape] Resume"), "expected resume hint, got {s}");
+                assert!(s.contains("[Escape] Back"), "expected back hint, got {s}");
+                assert!(s.contains("[N] Network Mode"), "expected network hint, got {s}");
             }
             other => panic!("expected tooltips htmlText, got {other:?}"),
         }
@@ -1246,14 +1700,65 @@ mod tests {
         assert!(report.has_list, "expected menu.inner.list clip");
         assert!(report.has_header, "expected menu.inner.menuHeader.menuHeaderText");
         assert!(report.has_tooltips, "expected menu.inner.tooltips");
-        let state = PauseMenuState {
-            open: true,
-            selected: 0,
-            map_label: "Synth Sector".to_string(),
-            player_summary: "LV 8 Synth".to_string(),
-            entries: PauseMenuEntry::ALL.to_vec(),
-            status_note: None,
-        };
+        assert!(report.has_player_list, "expected menu.inner.playerList clip");
+
+        let mut state = PauseMenuState::bl2_default()
+            .with_active_mission("Synth Objective")
+            .with_player("SynthHero", 8)
+            .with_party(1, 4, true);
+        state.open = true;
         assert!(driver.sync_state(&mut player, &state).unwrap());
+        let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+
+        assert_eq!(
+            player.get_variable(handle, "menu.pauseMenuDeco._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "menu.lobbyMenuDeco._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "menu.inner.messageOfTheDay._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "menu.inner.playerList._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        match player
+            .get_variable(
+                handle,
+                "menu.inner.playerList.clipEntry0.headerInfo.slotInfo.text",
+            )
+            .unwrap()
+        {
+            AsValue::String(s) => assert!(s.contains("[1/4]"), "expected [1/4] slot info, got {s}"),
+            other => panic!("expected playerList slotInfo string, got {other:?}"),
+        }
+        match player
+            .get_variable(
+                handle,
+                "menu.inner.playerList.clipEntry1.playerInfo.level.text",
+            )
+            .unwrap()
+        {
+            AsValue::String(s) => assert!(s.contains('8'), "expected level 8, got {s}"),
+            other => panic!("expected playerList level string, got {other:?}"),
+        }
+        match player
+            .get_variable(
+                handle,
+                "menu.inner.playerList.clipEntry2.messagePrompt.inner.dispText.text",
+            )
+            .unwrap()
+        {
+            AsValue::String(s) => {
+                assert!(s.contains("Invite friend..."), "expected Invite friend... row, got {s}")
+            }
+            other => panic!("expected invite prompt text, got {other:?}"),
+        }
     }
 }
