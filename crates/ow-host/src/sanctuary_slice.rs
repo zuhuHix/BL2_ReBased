@@ -1,9 +1,11 @@
-//! Owner: lane SL1-SANCTUARY-MISSION-LOOP (`lane/sl1-sanctuary-fire-mission-interactive`) and
-//! lane WA1-COMBAT-AI-AND-ELEMENTAL-DOTS (`lane/wa1-combat-elemental-dots-crit-and-ai`).
-//! Self-contained interactive Sanctuary Fire Mission lifecycle and firing-range combat controller
-//! for `ow-host --play` (Wave 1 building block ready for Wave 2 wiring into `PlayWorld` and
-//! `main.rs`, extended with elemental damage/DoTs, shields, critical headshots/stagger, bounded
-//! patrol/strafe/chase locomotion, floating damage events, and overhead enemy health-bar snapshots).
+//! Owner: lane SL1-SANCTUARY-MISSION-LOOP (`lane/sl1-sanctuary-fire-mission-interactive`),
+//! lane WA1-COMBAT-AI-AND-ELEMENTAL-DOTS (`lane/wa1-combat-elemental-dots-crit-and-ai`), and
+//! lane WD5-OUTDOOR-ENCOUNTERS-AND-6CLASS-ACTION-SKILLS (`lane/wd5-outdoor-encounters-and-6class-action-skills`).
+//! Self-contained interactive Sanctuary Fire Mission lifecycle, firing-range & outdoor multi-map
+//! enemy encounter spawner (`MapEncounterPack`), and 6-Vault-Hunter action skill runtime
+//! (`ActionSkillRuntime`) for `ow-host --play` (extended with elemental damage/DoTs, shields,
+//! critical headshots/stagger, bounded patrol/strafe/chase locomotion, floating damage events,
+//! and overhead enemy health-bar snapshots).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Clean-room host controller built from:
 //! - `ow_assets::mission_log::ExtractedMissionDef` (runtime extraction of mission text, rewards,
@@ -30,10 +32,20 @@
 //!     multiplier, and `0.22 s` headshot stagger hit-react pausing enemy windup/locomotion.
 //!   - Bounded enemy patrol/strafe/chase locomotion speed, tether radius, and floating damage
 //!     event lifetime (`1.1 s`) / cap (`64`).
+//!   - Outdoor multi-map enemy encounter packs (`MapEncounterPack` for `Ice_P`, `Glacial_P`,
+//!     `SouthernShelf_P`, generic Pandora fallback, and `Sanctuary_P`), spawn distances, and
+//!     `1.13^(level - 1)` level scaling.
+//!   - 6-Vault-Hunter `ActionSkillRuntime` durations, cooldowns, Sabre Turret range/cadence/reclaim
+//!     refund (`remaining / duration * 0.70`), Gunzerking buff multipliers/regen/heal, Decepti0n
+//!     damage ramp (`1.0..3.0x` gun / `1.0..6.5x` melee) and stealth break, Deathtrap orbit/chase
+//!     and Shock attack cadence, Buzz Axe Rampage melee/speed buffs, kill-heal, and damage-driven
+//!     cooldown reduction, and Phaselock active/cooldown HUD fractions.
 //!   - `WorldPawnSnapshot` class/archetype mapping (`WillowGame.WillowAIPawn`, `PawnRole::Enemy`).
 
 use ow_assets::mission_log::ExtractedMissionDef;
-use ow_core::num::{atan2_f64, cos_f64, round_half_even, sqrt_f64, trunc_i64_wrap_i32};
+use ow_core::num::{
+    atan2_f64, cos_f64, pow_f64, round_half_even, sin_f64, sqrt_f64, trunc_i64_wrap_i32,
+};
 use ow_core::units::Rotator;
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
 
@@ -189,8 +201,100 @@ pub const DEFAULT_AI_MOVE_SPEED_UU_PER_SEC: f64 = 110.0;
 /// Angular frequency (rad/s) for [`EnemyAiBehavior::SkirmisherStrafe`] oscillation (`UNVERIFIED` host stand-in).
 const STRAFE_OSCILLATION_RAD_PER_SEC: f64 = 2.2;
 
+/// Angular frequency (rad/s) for [`EnemyAiBehavior::Patrol`] loop motion (`UNVERIFIED` host stand-in).
+const PATROL_OSCILLATION_RAD_PER_SEC: f64 = 1.1;
+
 /// Minimum standoff distance in XY for [`EnemyAiBehavior::RusherChase`] (`UNVERIFIED` host stand-in).
 pub const DEFAULT_RUSHER_STANDOFF_UU: f64 = 90.0;
+
+/// Maximum per-level scaling exponent used by [`SanctuaryRangeCombatState::spawn_map_encounters`] (`UNVERIFIED`).
+const MAX_ENCOUNTER_SCALE_LEVEL: u8 = 80;
+
+/// Exponential per-level stat scaling factor used by outdoor map encounters (`UNVERIFIED` host stand-in).
+const ENCOUNTER_LEVEL_SCALE_BASE: f64 = 1.13;
+
+/// Maximum step delta accepted by [`ActionSkillRuntime::step`] in one call (`UNVERIFIED` host guard).
+const MAX_ACTION_SKILL_STEP_DT_SEC: f32 = 10.0;
+
+/// Sabre Turret deploy distance ahead of the player in Unreal units (`UNVERIFIED` host stand-in).
+pub const SABRE_TURRET_DEPLOY_DISTANCE_UU: f32 = 220.0;
+/// Sabre Turret active duration in seconds (`UNVERIFIED` host stand-in).
+pub const SABRE_TURRET_DURATION_SEC: f32 = 20.0;
+/// Sabre Turret base cooldown in seconds (`UNVERIFIED` host stand-in).
+pub const SABRE_TURRET_COOLDOWN_SEC: f32 = 42.0;
+/// Sabre Turret auto-fire engagement range in Unreal units (`UNVERIFIED` host stand-in).
+pub const SABRE_TURRET_RANGE_UU: f64 = 1600.0;
+/// Sabre Turret burst fire cadence in seconds (`UNVERIFIED` host stand-in).
+pub const SABRE_TURRET_FIRE_INTERVAL_SEC: f32 = 0.35;
+/// Sabre Turret default kinetic damage per burst (`UNVERIFIED` host stand-in).
+pub const SABRE_TURRET_BURST_DAMAGE: f64 = 24.0;
+/// Sabre Turret early-reclaim maximum cooldown refund fraction (`remaining / duration * 0.70`, `UNVERIFIED`).
+pub const SABRE_TURRET_RECLAIM_REFUND_MAX: f32 = 0.70;
+
+/// Gunzerking active duration in seconds (`UNVERIFIED` host stand-in).
+pub const GUNZERKING_DURATION_SEC: f32 = 20.0;
+/// Gunzerking base cooldown in seconds (`UNVERIFIED` host stand-in).
+pub const GUNZERKING_COOLDOWN_SEC: f32 = 42.0;
+/// Gunzerking fire rate multiplier (`+45%`, `UNVERIFIED` host stand-in).
+pub const GUNZERKING_FIRE_RATE_MULT: f32 = 1.45;
+/// Gunzerking gun damage multiplier (`+25%`, `UNVERIFIED` host stand-in).
+pub const GUNZERKING_DAMAGE_MULT: f32 = 1.25;
+/// Gunzerking ammo regeneration rate in rounds per second (`UNVERIFIED` host stand-in).
+pub const GUNZERKING_AMMO_REGEN_PER_SEC: f32 = 1.5;
+/// Gunzerking health regeneration rate in max-health fraction per second (`3.5%/s`, `UNVERIFIED`).
+pub const GUNZERKING_HEALTH_REGEN_FRAC_PER_SEC: f32 = 0.035;
+/// Gunzerking instant heal fraction on activation (`+50%`, `UNVERIFIED` host stand-in).
+pub const GUNZERKING_INSTANT_HEAL_FRACTION: f32 = 0.50;
+
+/// Decepti0n active duration in seconds (`UNVERIFIED` host stand-in).
+pub const DECEPTION_DURATION_SEC: f32 = 5.0;
+/// Decepti0n base cooldown in seconds (`UNVERIFIED` host stand-in).
+pub const DECEPTION_COOLDOWN_SEC: f32 = 15.0;
+/// Decepti0n maximum ramped gun damage multiplier at end of cloak (`1.0 -> 3.0x`, `UNVERIFIED`).
+pub const DECEPTION_MAX_GUN_DAMAGE_MULT: f32 = 3.0;
+/// Decepti0n maximum ramped melee damage multiplier at end of cloak (`1.0 -> 6.5x`, `UNVERIFIED`).
+pub const DECEPTION_MAX_MELEE_DAMAGE_MULT: f32 = 6.5;
+
+/// Deathtrap deploy distance ahead of the player in Unreal units (`UNVERIFIED` host stand-in).
+pub const DEATHTRAP_DEPLOY_DISTANCE_UU: f32 = 180.0;
+/// Deathtrap active duration in seconds (`UNVERIFIED` host stand-in).
+pub const DEATHTRAP_DURATION_SEC: f32 = 40.0;
+/// Deathtrap base cooldown in seconds (`UNVERIFIED` host stand-in).
+pub const DEATHTRAP_COOLDOWN_SEC: f32 = 60.0;
+/// Deathtrap Shock attack cadence in seconds (`UNVERIFIED` host stand-in).
+pub const DEATHTRAP_ATTACK_INTERVAL_SEC: f32 = 0.9;
+/// Deathtrap default Shock damage per strike (`UNVERIFIED` host stand-in).
+pub const DEATHTRAP_SHOCK_DAMAGE: f64 = 55.0;
+/// Deathtrap Shock DoT DPS applied on strike (`UNVERIFIED` host stand-in).
+pub const DEATHTRAP_SHOCK_DOT_DPS: f64 = 18.0;
+/// Deathtrap target engagement radius in Unreal units (`UNVERIFIED` host stand-in).
+pub const DEATHTRAP_ENGAGE_RANGE_UU: f64 = 2200.0;
+/// Deathtrap strike reach in Unreal units (`UNVERIFIED` host stand-in).
+pub const DEATHTRAP_STRIKE_RANGE_UU: f64 = 1400.0;
+/// Deathtrap chase/orbit travel speed in Unreal units per second (`UNVERIFIED` host stand-in).
+pub const DEATHTRAP_MOVE_SPEED_UU_PER_SEC: f64 = 420.0;
+/// Deathtrap orbit radius around active target or player (`UNVERIFIED` host stand-in).
+pub const DEATHTRAP_ORBIT_RADIUS_UU: f64 = 120.0;
+/// Deathtrap orbit angular speed in radians per second (`UNVERIFIED` host stand-in).
+const DEATHTRAP_ORBIT_RAD_PER_SEC: f64 = 1.8;
+
+/// Buzz Axe Rampage active duration in seconds (`UNVERIFIED` host stand-in).
+pub const BUZZ_AXE_RAMPAGE_DURATION_SEC: f32 = 15.0;
+/// Buzz Axe Rampage base cooldown in seconds (`UNVERIFIED` host stand-in).
+pub const BUZZ_AXE_RAMPAGE_COOLDOWN_SEC: f32 = 120.0;
+/// Buzz Axe Rampage melee damage multiplier (`+250%` = `3.5x`, `UNVERIFIED` host stand-in).
+pub const BUZZ_AXE_RAMPAGE_MELEE_MULT: f32 = 3.5;
+/// Buzz Axe Rampage movement speed multiplier (`+33%` = `1.33x`, `UNVERIFIED` host stand-in).
+pub const BUZZ_AXE_RAMPAGE_MOVE_SPEED_MULT: f32 = 1.33;
+/// Buzz Axe Rampage cooldown reduction in seconds per point of damage taken (`UNVERIFIED`).
+pub const BUZZ_AXE_DAMAGE_COOLDOWN_SEC_PER_HP: f32 = 0.15;
+/// Maximum cooldown reduction credited from a single damage event (`UNVERIFIED` host guard).
+const BUZZ_AXE_MAX_COOLDOWN_REDUCTION_PER_HIT_SEC: f32 = 20.0;
+
+/// Phaselock active duration in seconds (`UNVERIFIED` host stand-in).
+pub const PHASELOCK_DURATION_SEC: f32 = 5.0;
+/// Phaselock base cooldown in seconds (`UNVERIFIED` host stand-in).
+pub const PHASELOCK_COOLDOWN_SEC: f32 = 13.0;
 
 /// Maximum live floating [`CombatDamageEvent`] entries retained by [`SanctuaryRangeCombatState`] (`UNVERIFIED` host guard).
 pub const MAX_RECENT_DAMAGE_EVENTS: usize = 64;
@@ -210,6 +314,10 @@ const DEFAULT_COMBAT_RNG_SEED: u64 = 0x5A17_C0B4_7D07_19E3;
 // ------------------------------------------------------------------------------------------------ Geometry & float helpers
 
 fn all_finite_v3(v: [f64; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+fn all_finite_v3_f32(v: [f32; 3]) -> bool {
     v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
 }
 
@@ -1073,6 +1181,8 @@ pub enum EnemyAiBehavior {
     SkirmisherStrafe,
     /// Closes horizontally toward Maya up to [`DEFAULT_RUSHER_STANDOFF_UU`] within a finite tether radius.
     RusherChase,
+    /// Patrols smoothly along a bounded loop around `spawn_location` within its finite tether radius (`UNVERIFIED`).
+    Patrol,
 }
 
 /// Active elemental damage-over-time state for one channel (Burn, Electrocute, or Corrode;
@@ -1190,6 +1300,12 @@ pub struct RangeKillEvent {
 
 /// Convenience alias for [`SanctuaryRangeCombatant`].
 pub type SanctuaryCombatant = SanctuaryRangeCombatant;
+
+/// Convenience alias for [`SanctuaryRangeCombatant`] used by outdoor encounter and action-skill callers.
+pub type RangeTarget = SanctuaryRangeCombatant;
+
+/// Convenience alias for [`SanctuaryRangeCombatState`] used by outdoor encounter and action-skill callers.
+pub type SanctuaryRangeState = SanctuaryRangeCombatState;
 
 /// Returns `true` when `hit_pos` falls within the top [`HEADSHOT_TOP_FRACTION`] (~25%) of
 /// `combatant`'s capsule height above `location[2]` and within its horizontal capsule radius
@@ -1652,6 +1768,11 @@ impl SanctuaryRangeCombatState {
         &self.recent_damage_events
     }
 
+    /// Convenience alias for [`Self::recent_damage_events`] (`UNVERIFIED` host stand-in).
+    pub fn floating_damage_events(&self) -> &[CombatDamageEvent] {
+        self.recent_damage_events()
+    }
+
     /// Drains any [`RangeKillEvent`]s generated by elemental / DoT kills since the previous drain.
     pub fn drain_kill_events(&mut self) -> Vec<RangeKillEvent> {
         std::mem::take(&mut self.pending_kill_events)
@@ -1677,6 +1798,11 @@ impl SanctuaryRangeCombatState {
                 phaselocked: c.phaselocked,
             })
             .collect()
+    }
+
+    /// Convenience alias for [`Self::enemy_health_bars`] (`UNVERIFIED` host stand-in).
+    pub fn health_bar_snapshots(&self) -> Vec<EnemyHealthBarSnapshot> {
+        self.enemy_health_bars()
     }
 
     /// Sets or clears Phaselock on an alive combatant by `actor_id`, pausing its locomotion and
@@ -2148,6 +2274,30 @@ impl SanctuaryRangeCombatState {
                                     (0.0, 0.0)
                                 }
                             }
+                            EnemyAiBehavior::Patrol => {
+                                let phase = if c.ai_phase_sec.is_finite() {
+                                    c.ai_phase_sec
+                                } else {
+                                    0.0
+                                };
+                                let next_phase = phase + step_dt;
+                                c.ai_phase_sec = next_phase;
+                                let angle =
+                                    f64::from(next_phase) * PATROL_OSCILLATION_RAD_PER_SEC;
+                                let patrol_r = tether * 0.75;
+                                let desired_x = spawn_loc[0] + cos_f64(angle) * patrol_r;
+                                let desired_y = spawn_loc[1] + sin_f64(angle) * patrol_r;
+                                let pdx = desired_x - c.location[0];
+                                let pdy = desired_y - c.location[1];
+                                let pdist_sq = pdx * pdx + pdy * pdy;
+                                if pdist_sq.is_finite() && pdist_sq > 1.0e-8 {
+                                    let pdist = sqrt_f64(pdist_sq);
+                                    let adv = step_dist.min(pdist);
+                                    (pdx / pdist * adv, pdy / pdist * adv)
+                                } else {
+                                    (0.0, 0.0)
+                                }
+                            }
                         };
                         let mut nx = c.location[0] + move_x;
                         let mut ny = c.location[1] + move_y;
@@ -2377,6 +2527,1069 @@ impl SanctuaryRangeCombatState {
                 (c.id.clone(), hp, max_hp)
             })
             .collect()
+    }
+
+    /// Populates map-appropriate hostile outdoor enemy packs (or preserves/spawns the Sanctuary
+    /// firing range for `Sanctuary_P`) positioned forward along `player_yaw_rad` with ground-relative
+    /// Z and level scaling (`UNVERIFIED` host stand-in).
+    ///
+    /// Returns the number of combatants spawned (or live Sanctuary range combatants kept intact),
+    /// or `0` if `player_pos` or `player_yaw_rad` is non-finite.
+    pub fn spawn_map_encounters(
+        &mut self,
+        map_name: &str,
+        player_pos: [f32; 3],
+        player_yaw_rad: f32,
+        player_level: u8,
+    ) -> usize {
+        if !all_finite_v3_f32(player_pos) || !player_yaw_rad.is_finite() {
+            return 0;
+        }
+        let pack = MapEncounterPack::for_map(map_name);
+        let fwd_x = cos_f64(f64::from(player_yaw_rad));
+        let fwd_y = sin_f64(f64::from(player_yaw_rad));
+        if !fwd_x.is_finite() || !fwd_y.is_finite() {
+            return 0;
+        }
+        let right_x = -fwd_y;
+        let right_y = fwd_x;
+
+        if pack.is_sanctuary_range {
+            if self.combatants.iter().any(|c| c.id == RANGE_TARGET_DUMMY_ID) {
+                return self.combatants.iter().filter(|c| c.alive).count();
+            }
+            self.combatants.clear();
+            self.recent_damage_events.clear();
+            self.pending_kill_events.clear();
+            let target_loc = [
+                f64::from(player_pos[0]) + fwd_x * 600.0,
+                f64::from(player_pos[1]) + fwd_y * 600.0,
+                f64::from(player_pos[2]),
+            ];
+            return usize::from(self.spawn_target_dummy(target_loc));
+        }
+
+        self.combatants.clear();
+        self.recent_damage_events.clear();
+        self.pending_kill_events.clear();
+
+        let base_lv = player_level.max(1);
+        let mut spawned = 0usize;
+        for spec in pack.enemies {
+            let enemy_lv = if let Some((min_lv, max_lv)) = pack.level_range {
+                let clamped = base_lv.clamp(min_lv, max_lv);
+                clamped
+                    .saturating_add_signed(spec.level_offset)
+                    .clamp(min_lv, max_lv)
+            } else {
+                base_lv.saturating_add_signed(spec.level_offset).max(1)
+            };
+            let scale_lv = enemy_lv.clamp(1, MAX_ENCOUNTER_SCALE_LEVEL);
+            let scale = pow_f64(
+                ENCOUNTER_LEVEL_SCALE_BASE,
+                f64::from(scale_lv.saturating_sub(1)),
+            );
+            let clean_scale = if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            };
+
+            let loc = [
+                f64::from(player_pos[0])
+                    + fwd_x * f64::from(spec.forward_dist_uu)
+                    + right_x * f64::from(spec.lateral_offset_uu),
+                f64::from(player_pos[1])
+                    + fwd_y * f64::from(spec.forward_dist_uu)
+                    + right_y * f64::from(spec.lateral_offset_uu),
+                f64::from(player_pos[2]) + f64::from(spec.z_offset_uu),
+            ];
+            if !all_finite_v3(loc) {
+                continue;
+            }
+            let to_px = f64::from(player_pos[0]) - loc[0];
+            let to_py = f64::from(player_pos[1]) - loc[1];
+            let facing = atan2_f64(to_py, to_px) as f32;
+
+            let scaled_hp = (spec.base_hp_lv1 * clean_scale).max(1.0);
+            let scaled_shield = (spec.base_shield_lv1 * clean_scale).max(0.0);
+            let scaled_dmg =
+                clamp_f64_to_non_negative_f32(f64::from(spec.attack_damage_lv1) * clean_scale)
+                    .max(1.0);
+
+            let mut combatant = SanctuaryRangeCombatant::new_hostile_skirmisher(loc)
+                .with_armor(spec.armor_kind)
+                .with_ai_behavior(spec.ai_behavior)
+                .with_tether_radius(spec.tether_radius_uu)
+                .with_move_speed(spec.move_speed_uu_per_sec)
+                .with_level(u32::from(enemy_lv));
+            combatant.id = format!("MapEncounter.{}.{}", pack.map_key, spec.id_suffix);
+            combatant.name = spec.display_name.to_string();
+            combatant.yaw_rad = if facing.is_finite() { facing } else { 0.0 };
+            combatant.hp = scaled_hp;
+            combatant.max_hp = scaled_hp;
+            combatant.attack_damage = scaled_dmg;
+            combatant.attack_interval_sec = spec.attack_interval_sec;
+            combatant.attack_cooldown_sec = spec.attack_interval_sec;
+            combatant.attack_range_uu = spec.attack_range_uu;
+            if scaled_shield > 0.0 {
+                combatant = combatant.with_shield(scaled_shield);
+            }
+            if self.spawn_combatant(combatant) {
+                spawned += 1;
+            }
+        }
+        spawned
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ Part 3: Outdoor Map Encounter Packs
+
+/// Data-driven definition for one enemy archetype inside a [`MapEncounterPack`] (`UNVERIFIED`
+/// host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapEncounterEnemySpec {
+    pub id_suffix: &'static str,
+    pub display_name: &'static str,
+    pub armor_kind: EnemyArmorKind,
+    pub ai_behavior: EnemyAiBehavior,
+    pub forward_dist_uu: f32,
+    pub lateral_offset_uu: f32,
+    pub z_offset_uu: f32,
+    pub base_hp_lv1: f64,
+    pub base_shield_lv1: f64,
+    pub level_offset: i8,
+    pub attack_damage_lv1: f32,
+    pub attack_interval_sec: f32,
+    pub attack_range_uu: f64,
+    pub move_speed_uu_per_sec: f64,
+    pub tether_radius_uu: f64,
+}
+
+/// Data-driven outdoor/hub map encounter pack resolved by [`MapEncounterPack::for_map`]
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapEncounterPack {
+    pub map_key: &'static str,
+    pub display_zone: &'static str,
+    pub level_range: Option<(u8, u8)>,
+    pub is_sanctuary_range: bool,
+    pub enemies: &'static [MapEncounterEnemySpec],
+}
+
+const ICE_P_ENEMIES: &[MapEncounterEnemySpec] = &[
+    MapEncounterEnemySpec {
+        id_suffix: "BullymongSlinger_1",
+        display_name: "Bullymong Slinger",
+        armor_kind: EnemyArmorKind::Flesh,
+        ai_behavior: EnemyAiBehavior::SkirmisherStrafe,
+        forward_dist_uu: 700.0,
+        lateral_offset_uu: -150.0,
+        z_offset_uu: 0.0,
+        base_hp_lv1: 75.0,
+        base_shield_lv1: 0.0,
+        level_offset: 0,
+        attack_damage_lv1: 9.0,
+        attack_interval_sec: 1.7,
+        attack_range_uu: 1500.0,
+        move_speed_uu_per_sec: 120.0,
+        tether_radius_uu: 220.0,
+    },
+    MapEncounterEnemySpec {
+        id_suffix: "BullymongBrute_1",
+        display_name: "Bullymong Brute",
+        armor_kind: EnemyArmorKind::Flesh,
+        ai_behavior: EnemyAiBehavior::RusherChase,
+        forward_dist_uu: 860.0,
+        lateral_offset_uu: 140.0,
+        z_offset_uu: 0.0,
+        base_hp_lv1: 145.0,
+        base_shield_lv1: 0.0,
+        level_offset: 0,
+        attack_damage_lv1: 14.0,
+        attack_interval_sec: 1.4,
+        attack_range_uu: 1400.0,
+        move_speed_uu_per_sec: 145.0,
+        tether_radius_uu: 320.0,
+    },
+    MapEncounterEnemySpec {
+        id_suffix: "BanditMarauder_1",
+        display_name: "Bandit Marauder",
+        armor_kind: EnemyArmorKind::Shielded,
+        ai_behavior: EnemyAiBehavior::Patrol,
+        forward_dist_uu: 1080.0,
+        lateral_offset_uu: -160.0,
+        z_offset_uu: 0.0,
+        base_hp_lv1: 85.0,
+        base_shield_lv1: 45.0,
+        level_offset: 0,
+        attack_damage_lv1: 10.0,
+        attack_interval_sec: 1.5,
+        attack_range_uu: 1500.0,
+        move_speed_uu_per_sec: 110.0,
+        tether_radius_uu: 240.0,
+    },
+    MapEncounterEnemySpec {
+        id_suffix: "BadassMarauder_1",
+        display_name: "Badass Marauder",
+        armor_kind: EnemyArmorKind::Armored,
+        ai_behavior: EnemyAiBehavior::Patrol,
+        forward_dist_uu: 1260.0,
+        lateral_offset_uu: 140.0,
+        z_offset_uu: 0.0,
+        base_hp_lv1: 150.0,
+        base_shield_lv1: 90.0,
+        level_offset: 1,
+        attack_damage_lv1: 16.0,
+        attack_interval_sec: 1.3,
+        attack_range_uu: 1600.0,
+        move_speed_uu_per_sec: 105.0,
+        tether_radius_uu: 240.0,
+    },
+];
+
+const GLACIAL_P_ENEMIES: &[MapEncounterEnemySpec] = &[
+    MapEncounterEnemySpec {
+        id_suffix: "BullymongMonglet_1",
+        display_name: "Bullymong Monglet",
+        armor_kind: EnemyArmorKind::Flesh,
+        ai_behavior: EnemyAiBehavior::RusherChase,
+        forward_dist_uu: 680.0,
+        lateral_offset_uu: -130.0,
+        z_offset_uu: 0.0,
+        base_hp_lv1: 50.0,
+        base_shield_lv1: 0.0,
+        level_offset: -1,
+        attack_damage_lv1: 7.0,
+        attack_interval_sec: 1.5,
+        attack_range_uu: 1200.0,
+        move_speed_uu_per_sec: 140.0,
+        tether_radius_uu: 260.0,
+    },
+    MapEncounterEnemySpec {
+        id_suffix: "BullymongMonglet_2",
+        display_name: "Bullymong Monglet",
+        armor_kind: EnemyArmorKind::Flesh,
+        ai_behavior: EnemyAiBehavior::SkirmisherStrafe,
+        forward_dist_uu: 820.0,
+        lateral_offset_uu: 140.0,
+        z_offset_uu: 0.0,
+        base_hp_lv1: 55.0,
+        base_shield_lv1: 0.0,
+        level_offset: 0,
+        attack_damage_lv1: 7.5,
+        attack_interval_sec: 1.6,
+        attack_range_uu: 1300.0,
+        move_speed_uu_per_sec: 125.0,
+        tether_radius_uu: 220.0,
+    },
+    MapEncounterEnemySpec {
+        id_suffix: "AdultBullymong_1",
+        display_name: "Adult Bullymong",
+        armor_kind: EnemyArmorKind::Flesh,
+        ai_behavior: EnemyAiBehavior::RusherChase,
+        forward_dist_uu: 1020.0,
+        lateral_offset_uu: 0.0,
+        z_offset_uu: 0.0,
+        base_hp_lv1: 110.0,
+        base_shield_lv1: 0.0,
+        level_offset: 1,
+        attack_damage_lv1: 11.0,
+        attack_interval_sec: 1.45,
+        attack_range_uu: 1350.0,
+        move_speed_uu_per_sec: 135.0,
+        tether_radius_uu: 280.0,
+    },
+];
+
+const SOUTHERN_SHELF_P_ENEMIES: &[MapEncounterEnemySpec] = &[
+    MapEncounterEnemySpec {
+        id_suffix: "BanditMarauder_1",
+        display_name: "Bandit Marauder",
+        armor_kind: EnemyArmorKind::Shielded,
+        ai_behavior: EnemyAiBehavior::Patrol,
+        forward_dist_uu: 740.0,
+        lateral_offset_uu: -150.0,
+        z_offset_uu: 0.0,
+        base_hp_lv1: 85.0,
+        base_shield_lv1: 45.0,
+        level_offset: -1,
+        attack_damage_lv1: 10.0,
+        attack_interval_sec: 1.5,
+        attack_range_uu: 1500.0,
+        move_speed_uu_per_sec: 110.0,
+        tether_radius_uu: 240.0,
+    },
+    MapEncounterEnemySpec {
+        id_suffix: "BanditPsycho_1",
+        display_name: "Bandit Psycho",
+        armor_kind: EnemyArmorKind::Flesh,
+        ai_behavior: EnemyAiBehavior::RusherChase,
+        forward_dist_uu: 860.0,
+        lateral_offset_uu: 150.0,
+        z_offset_uu: 0.0,
+        base_hp_lv1: 75.0,
+        base_shield_lv1: 0.0,
+        level_offset: 0,
+        attack_damage_lv1: 12.0,
+        attack_interval_sec: 1.35,
+        attack_range_uu: 1350.0,
+        move_speed_uu_per_sec: 155.0,
+        tether_radius_uu: 320.0,
+    },
+    MapEncounterEnemySpec {
+        id_suffix: "BanditBruiser_1",
+        display_name: "Bandit Bruiser",
+        armor_kind: EnemyArmorKind::Armored,
+        ai_behavior: EnemyAiBehavior::SkirmisherStrafe,
+        forward_dist_uu: 1100.0,
+        lateral_offset_uu: 0.0,
+        z_offset_uu: 0.0,
+        base_hp_lv1: 130.0,
+        base_shield_lv1: 0.0,
+        level_offset: 1,
+        attack_damage_lv1: 14.0,
+        attack_interval_sec: 1.65,
+        attack_range_uu: 1500.0,
+        move_speed_uu_per_sec: 95.0,
+        tether_radius_uu: 200.0,
+    },
+];
+
+const GENERIC_PANDORA_ENEMIES: &[MapEncounterEnemySpec] = &[
+    MapEncounterEnemySpec {
+        id_suffix: "Marauder_1",
+        display_name: "Marauder",
+        armor_kind: EnemyArmorKind::Shielded,
+        ai_behavior: EnemyAiBehavior::Patrol,
+        forward_dist_uu: 760.0,
+        lateral_offset_uu: -150.0,
+        z_offset_uu: 0.0,
+        base_hp_lv1: 85.0,
+        base_shield_lv1: 45.0,
+        level_offset: 0,
+        attack_damage_lv1: 10.0,
+        attack_interval_sec: 1.5,
+        attack_range_uu: 1500.0,
+        move_speed_uu_per_sec: 110.0,
+        tether_radius_uu: 240.0,
+    },
+    MapEncounterEnemySpec {
+        id_suffix: "Psycho_1",
+        display_name: "Psycho",
+        armor_kind: EnemyArmorKind::Flesh,
+        ai_behavior: EnemyAiBehavior::RusherChase,
+        forward_dist_uu: 900.0,
+        lateral_offset_uu: 150.0,
+        z_offset_uu: 0.0,
+        base_hp_lv1: 75.0,
+        base_shield_lv1: 0.0,
+        level_offset: 0,
+        attack_damage_lv1: 12.0,
+        attack_interval_sec: 1.35,
+        attack_range_uu: 1350.0,
+        move_speed_uu_per_sec: 150.0,
+        tether_radius_uu: 300.0,
+    },
+    MapEncounterEnemySpec {
+        id_suffix: "ArmoredNomad_1",
+        display_name: "Armored Nomad",
+        armor_kind: EnemyArmorKind::Armored,
+        ai_behavior: EnemyAiBehavior::SkirmisherStrafe,
+        forward_dist_uu: 1140.0,
+        lateral_offset_uu: 0.0,
+        z_offset_uu: 0.0,
+        base_hp_lv1: 125.0,
+        base_shield_lv1: 0.0,
+        level_offset: 0,
+        attack_damage_lv1: 13.0,
+        attack_interval_sec: 1.6,
+        attack_range_uu: 1500.0,
+        move_speed_uu_per_sec: 100.0,
+        tether_radius_uu: 210.0,
+    },
+];
+
+fn normalize_map_name(map_name: &str) -> String {
+    let trimmed = map_name.trim();
+    let tail = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let lower = tail.to_ascii_lowercase();
+    lower.strip_suffix(".upk").unwrap_or(&lower).to_string()
+}
+
+impl MapEncounterPack {
+    /// Resolves the encounter pack for `map_name` using case-insensitive map matching
+    /// (`Ice_P`, `Glacial_P`, `SouthernShelf_P`, `Sanctuary_P`, or generic Pandora Skirmisher
+    /// fallback for any other map; `UNVERIFIED` host stand-in).
+    pub fn for_map(map_name: &str) -> Self {
+        match normalize_map_name(map_name).as_str() {
+            "ice_p" => Self {
+                map_key: "Ice_P",
+                display_zone: "Three Horns Divide",
+                level_range: None,
+                is_sanctuary_range: false,
+                enemies: ICE_P_ENEMIES,
+            },
+            "glacial_p" => Self {
+                map_key: "Glacial_P",
+                display_zone: "Windshear Waste",
+                level_range: Some((1, 2)),
+                is_sanctuary_range: false,
+                enemies: GLACIAL_P_ENEMIES,
+            },
+            "southernshelf_p" => Self {
+                map_key: "SouthernShelf_P",
+                display_zone: "Southern Shelf",
+                level_range: Some((3, 5)),
+                is_sanctuary_range: false,
+                enemies: SOUTHERN_SHELF_P_ENEMIES,
+            },
+            "sanctuary_p" => Self {
+                map_key: "Sanctuary_P",
+                display_zone: "Sanctuary",
+                level_range: None,
+                is_sanctuary_range: true,
+                enemies: &[],
+            },
+            _ => Self {
+                map_key: "PandoraSkirmisher",
+                display_zone: "Pandora Frontier",
+                level_range: None,
+                is_sanctuary_range: false,
+                enemies: GENERIC_PANDORA_ENEMIES,
+            },
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ Part 4: 6-Vault-Hunter Action Skill Runtime
+
+/// Action skill kind for all 6 playable Vault Hunters (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ActiveActionSkillKind {
+    #[default]
+    Phaselock,
+    SabreTurret,
+    Gunzerking,
+    Decepti0n,
+    Deathtrap,
+    BuzzAxeRampage,
+}
+
+impl ActiveActionSkillKind {
+    /// Default `(active_duration_s, cooldown_duration_s)` baseline for this Vault Hunter action
+    /// skill (`UNVERIFIED` host stand-in).
+    pub const fn base_timings(self) -> (f32, f32) {
+        match self {
+            Self::Phaselock => (PHASELOCK_DURATION_SEC, PHASELOCK_COOLDOWN_SEC),
+            Self::SabreTurret => (SABRE_TURRET_DURATION_SEC, SABRE_TURRET_COOLDOWN_SEC),
+            Self::Gunzerking => (GUNZERKING_DURATION_SEC, GUNZERKING_COOLDOWN_SEC),
+            Self::Decepti0n => (DECEPTION_DURATION_SEC, DECEPTION_COOLDOWN_SEC),
+            Self::Deathtrap => (DEATHTRAP_DURATION_SEC, DEATHTRAP_COOLDOWN_SEC),
+            Self::BuzzAxeRampage => (
+                BUZZ_AXE_RAMPAGE_DURATION_SEC,
+                BUZZ_AXE_RAMPAGE_COOLDOWN_SEC,
+            ),
+        }
+    }
+
+    /// Display name for HUD status toasts (`UNVERIFIED` host stand-in).
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Phaselock => "Phaselock",
+            Self::SabreTurret => "Sabre Turret",
+            Self::Gunzerking => "Gunzerking",
+            Self::Decepti0n => "Decepti0n",
+            Self::Deathtrap => "Deathtrap",
+            Self::BuzzAxeRampage => "Buzz Axe Rampage",
+        }
+    }
+}
+
+/// Event returned when [`ActionSkillRuntime::activate`] starts an action skill (`UNVERIFIED`
+/// host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionSkillActivateEvent {
+    pub kind: ActiveActionSkillKind,
+    pub duration_s: f32,
+    pub cooldown_s: f32,
+    pub deployable_pos: Option<[f32; 3]>,
+    /// Fractional instant heal granted on activation (e.g. `0.50` for Gunzerking).
+    pub instant_heal_fraction: f32,
+    pub stealth_entered: bool,
+    pub status_toast: String,
+}
+
+/// Per-step report produced by [`ActionSkillRuntime::step`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ActionSkillStepReport {
+    /// Autonomous shots/strikes fired this step by `SabreTurret` or `Deathtrap`.
+    pub shots_fired: u32,
+    /// Total post-multiplier damage dealt by autonomous deployable attacks this step.
+    pub damage_dealt: f32,
+    /// Number of combatants killed by autonomous deployable attacks this step.
+    pub kills: u32,
+    /// Fractional max-health regeneration ticked this step (e.g. Gunzerking `3.5%/s * dt`).
+    pub health_regen_fraction: f32,
+    /// Ammo units regenerated this step (e.g. Gunzerking `1.5/s * dt`).
+    pub ammo_regen_delta: f32,
+    /// VFX tracer endpoints `[origin, target]` emitted by `SabreTurret` or `Deathtrap` this step.
+    pub tracers: Vec<[[f32; 3]; 2]>,
+    /// True on the step the active duration expired and transitioned to cooldown.
+    pub skill_ended: bool,
+    /// True on the step the cooldown finished and the skill became ready again.
+    pub cooldown_ready: bool,
+}
+
+/// Self-contained, deterministic 6-Vault-Hunter action skill runtime (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionSkillRuntime {
+    pub kind: ActiveActionSkillKind,
+    pub active_remaining_s: f32,
+    pub active_duration_s: f32,
+    pub cooldown_remaining_s: f32,
+    pub cooldown_duration_s: f32,
+    pub deployable_pos: Option<[f32; 3]>,
+    pub fire_accum_s: f32,
+    pub shots_fired: u32,
+    pub kills_during_skill: u32,
+    /// Optional positive override for deployable per-hit damage (`0.0` uses per-skill default).
+    deployable_damage_override: f64,
+}
+
+impl Default for ActionSkillRuntime {
+    fn default() -> Self {
+        Self::new(ActiveActionSkillKind::Phaselock)
+    }
+}
+
+impl ActionSkillRuntime {
+    /// Creates a ready-to-activate runtime for `kind`.
+    pub fn new(kind: ActiveActionSkillKind) -> Self {
+        let (duration, cooldown) = kind.base_timings();
+        Self {
+            kind,
+            active_remaining_s: 0.0,
+            active_duration_s: duration,
+            cooldown_remaining_s: 0.0,
+            cooldown_duration_s: cooldown,
+            deployable_pos: None,
+            fire_accum_s: 0.0,
+            shots_fired: 0,
+            kills_during_skill: 0,
+            deployable_damage_override: 0.0,
+        }
+    }
+
+    /// Optional builder overriding autonomous deployable (`SabreTurret` / `Deathtrap`) base damage
+    /// for level-scaled Wave 2 integration (`UNVERIFIED`).
+    pub fn with_deployable_damage(mut self, damage: f64) -> Self {
+        self.deployable_damage_override = sanitize_non_negative_f64(damage, 0.0);
+        self
+    }
+
+    /// Resets active/cooldown timers and clears any deployable without changing `kind`.
+    pub fn reset(&mut self) {
+        self.active_remaining_s = 0.0;
+        self.cooldown_remaining_s = 0.0;
+        self.deployable_pos = None;
+        self.fire_accum_s = 0.0;
+        self.shots_fired = 0;
+        self.kills_during_skill = 0;
+    }
+
+    /// True while the action skill is currently active.
+    pub fn is_active(&self) -> bool {
+        self.active_remaining_s.is_finite() && self.active_remaining_s > 0.0
+    }
+
+    /// True while the action skill is recharging on cooldown (not active).
+    pub fn is_on_cooldown(&self) -> bool {
+        !self.is_active()
+            && self.cooldown_remaining_s.is_finite()
+            && self.cooldown_remaining_s > 0.0
+    }
+
+    /// True when the action skill is neither active nor on cooldown.
+    pub fn is_ready(&self) -> bool {
+        !self.is_active() && !self.is_on_cooldown()
+    }
+
+    /// Remaining active fraction in `0.0..=1.0` while active, or `None` when inactive
+    /// (for unified HUD active-bar reporting).
+    pub fn active_fraction(&self) -> Option<f32> {
+        if !self.is_active()
+            || !self.active_duration_s.is_finite()
+            || self.active_duration_s <= 0.0
+        {
+            return None;
+        }
+        Some((self.active_remaining_s / self.active_duration_s).clamp(0.0, 1.0))
+    }
+
+    /// Remaining cooldown fraction in `0.0..=1.0` (`1.0` immediately on cooldown start, `0.0`
+    /// when ready or active).
+    pub fn cooldown_fraction(&self) -> f32 {
+        if !self.is_on_cooldown()
+            || !self.cooldown_duration_s.is_finite()
+            || self.cooldown_duration_s <= 0.0
+        {
+            return 0.0;
+        }
+        (self.cooldown_remaining_s / self.cooldown_duration_s).clamp(0.0, 1.0)
+    }
+
+    /// Elapsed active fraction in `0.0..=1.0` (`0.0` at activation -> `1.0` at expiry).
+    pub fn active_elapsed_fraction(&self) -> f32 {
+        match self.active_fraction() {
+            Some(rem) => (1.0 - rem).clamp(0.0, 1.0),
+            None => 0.0,
+        }
+    }
+
+    /// True while Zer0's `Decepti0n` stealth cloak is active.
+    pub fn stealth_active(&self) -> bool {
+        self.kind == ActiveActionSkillKind::Decepti0n && self.is_active()
+    }
+
+    /// True while Salvador's `Gunzerking` dual-wield buff is active.
+    pub fn is_dual_wielding(&self) -> bool {
+        self.kind == ActiveActionSkillKind::Gunzerking && self.is_active()
+    }
+
+    /// Current fire-rate multiplier (`1.45` while Gunzerking, `1.0` otherwise; `UNVERIFIED`).
+    pub fn fire_rate_multiplier(&self) -> f32 {
+        if self.is_dual_wielding() {
+            GUNZERKING_FIRE_RATE_MULT
+        } else {
+            1.0
+        }
+    }
+
+    /// Current ramped `(gun_mult, melee_mult)` for `Decepti0n` (`1.0..=3.0x` gun / `1.0..=6.5x`
+    /// melee over the active duration), or `(1.0, 1.0)` when `Decepti0n` stealth is inactive.
+    pub fn deception_damage_multipliers(&self) -> (f32, f32) {
+        if !self.stealth_active() {
+            return (1.0, 1.0);
+        }
+        let t = self.active_elapsed_fraction();
+        let gun = 1.0 + (DECEPTION_MAX_GUN_DAMAGE_MULT - 1.0) * t;
+        let melee = 1.0 + (DECEPTION_MAX_MELEE_DAMAGE_MULT - 1.0) * t;
+        (gun, melee)
+    }
+
+    /// Current gun damage multiplier (`1.25` while Gunzerking, ramped `1.0..=3.0` while in
+    /// Decepti0n stealth, `1.0` otherwise; `UNVERIFIED`).
+    pub fn gun_damage_multiplier(&self) -> f32 {
+        if self.is_dual_wielding() {
+            GUNZERKING_DAMAGE_MULT
+        } else if self.stealth_active() {
+            self.deception_damage_multipliers().0
+        } else {
+            1.0
+        }
+    }
+
+    /// Current melee damage multiplier (`3.5` (`+250%`) while Buzz Axe Rampage is active, ramped
+    /// `1.0..=6.5` while in Decepti0n stealth, `1.0` otherwise; `UNVERIFIED`).
+    pub fn melee_damage_multiplier(&self) -> f32 {
+        if self.is_active() && self.kind == ActiveActionSkillKind::BuzzAxeRampage {
+            BUZZ_AXE_RAMPAGE_MELEE_MULT
+        } else if self.stealth_active() {
+            self.deception_damage_multipliers().1
+        } else {
+            1.0
+        }
+    }
+
+    /// Current movement speed multiplier (`1.33` (`+33%`) while Buzz Axe Rampage is active, `1.0`
+    /// otherwise; `UNVERIFIED`).
+    pub fn move_speed_multiplier(&self) -> f32 {
+        if self.is_active() && self.kind == ActiveActionSkillKind::BuzzAxeRampage {
+            BUZZ_AXE_RAMPAGE_MOVE_SPEED_MULT
+        } else {
+            1.0
+        }
+    }
+
+    /// Activates the requested Vault Hunter action skill (`UNVERIFIED` host stand-in).
+    pub fn activate(
+        &mut self,
+        kind: ActiveActionSkillKind,
+        player_pos: [f32; 3],
+        player_yaw_rad: f32,
+        cooldown_mult: f32,
+        duration_bonus_s: f32,
+    ) -> Result<ActionSkillActivateEvent, &'static str> {
+        if !all_finite_v3_f32(player_pos) || !player_yaw_rad.is_finite() {
+            return Err("non-finite player transform");
+        }
+        if self.is_active() {
+            return Err("action skill already active");
+        }
+        if self.is_on_cooldown() {
+            return Err("action skill on cooldown");
+        }
+
+        let clean_cd_mult = if cooldown_mult.is_finite() && cooldown_mult > 0.0 {
+            cooldown_mult.clamp(0.1, 4.0)
+        } else {
+            1.0
+        };
+        let clean_dur_bonus = if duration_bonus_s.is_finite() {
+            duration_bonus_s.clamp(-10.0, 60.0)
+        } else {
+            0.0
+        };
+
+        let (base_dur, base_cd) = kind.base_timings();
+        let duration_s = (base_dur + clean_dur_bonus).clamp(0.5, 180.0);
+        let cooldown_s = (base_cd * clean_cd_mult).clamp(0.5, 300.0);
+
+        let fwd_x = cos_f64(f64::from(player_yaw_rad));
+        let fwd_y = sin_f64(f64::from(player_yaw_rad));
+        if !fwd_x.is_finite() || !fwd_y.is_finite() {
+            return Err("non-finite player facing");
+        }
+
+        let deployable_pos = match kind {
+            ActiveActionSkillKind::SabreTurret => Some([
+                (f64::from(player_pos[0]) + fwd_x * f64::from(SABRE_TURRET_DEPLOY_DISTANCE_UU))
+                    as f32,
+                (f64::from(player_pos[1]) + fwd_y * f64::from(SABRE_TURRET_DEPLOY_DISTANCE_UU))
+                    as f32,
+                player_pos[2],
+            ]),
+            ActiveActionSkillKind::Deathtrap => Some([
+                (f64::from(player_pos[0]) + fwd_x * f64::from(DEATHTRAP_DEPLOY_DISTANCE_UU))
+                    as f32,
+                (f64::from(player_pos[1]) + fwd_y * f64::from(DEATHTRAP_DEPLOY_DISTANCE_UU))
+                    as f32,
+                player_pos[2],
+            ]),
+            ActiveActionSkillKind::Decepti0n => Some(player_pos),
+            ActiveActionSkillKind::Phaselock
+            | ActiveActionSkillKind::Gunzerking
+            | ActiveActionSkillKind::BuzzAxeRampage => None,
+        };
+        if let Some(pos) = deployable_pos
+            && !all_finite_v3_f32(pos)
+        {
+            return Err("non-finite deployable position");
+        }
+
+        let instant_heal_fraction = match kind {
+            ActiveActionSkillKind::Gunzerking => GUNZERKING_INSTANT_HEAL_FRACTION,
+            _ => 0.0,
+        };
+
+        self.kind = kind;
+        self.active_duration_s = duration_s;
+        self.active_remaining_s = duration_s;
+        self.cooldown_duration_s = cooldown_s;
+        self.cooldown_remaining_s = 0.0;
+        self.deployable_pos = deployable_pos;
+        self.fire_accum_s = 0.0;
+        self.shots_fired = 0;
+        self.kills_during_skill = 0;
+
+        Ok(ActionSkillActivateEvent {
+            kind,
+            duration_s,
+            cooldown_s,
+            deployable_pos,
+            instant_heal_fraction,
+            stealth_entered: kind == ActiveActionSkillKind::Decepti0n,
+            status_toast: format!("{} Activated", kind.display_name()),
+        })
+    }
+
+    /// Reclaims an active `SabreTurret` early, refunding proportional cooldown
+    /// (`remaining / duration * 0.70`) and immediately starting the reduced cooldown (`UNVERIFIED`).
+    ///
+    /// Returns `Some(refunded_cooldown_seconds)` on success, or `None` if no active `SabreTurret`
+    /// is deployed.
+    pub fn reclaim_deployable(&mut self) -> Option<f32> {
+        if self.kind != ActiveActionSkillKind::SabreTurret || !self.is_active() {
+            return None;
+        }
+        let rem_frac = self.active_fraction().unwrap_or(0.0);
+        let refund_frac = (rem_frac * SABRE_TURRET_RECLAIM_REFUND_MAX).clamp(0.0, 1.0);
+        let refunded_s = (self.cooldown_duration_s * refund_frac).max(0.0);
+        let next_cd = (self.cooldown_duration_s - refunded_s).max(0.0);
+
+        self.active_remaining_s = 0.0;
+        self.deployable_pos = None;
+        self.fire_accum_s = 0.0;
+        self.cooldown_remaining_s = next_cd;
+        Some(refunded_s)
+    }
+
+    /// Breaks Zer0's `Decepti0n` stealth cloak immediately on attack, returning the ramped
+    /// `(gun_mult, melee_mult)` applicable to the breaking attack and starting cooldown (`UNVERIFIED`).
+    ///
+    /// Returns `(1.0, 1.0)` without mutating state if `Decepti0n` stealth is not active.
+    pub fn break_deception_on_attack(&mut self) -> (f32, f32) {
+        if !self.stealth_active() {
+            return (1.0, 1.0);
+        }
+        let mults = self.deception_damage_multipliers();
+        self.active_remaining_s = 0.0;
+        self.deployable_pos = None;
+        self.fire_accum_s = 0.0;
+        self.cooldown_remaining_s = self.cooldown_duration_s;
+        mults
+    }
+
+    /// Applies damage-driven cooldown reduction for Krieg's `BuzzAxeRampage` while recharging
+    /// (`UNVERIFIED` host stand-in). Returns the cooldown seconds removed (`0.0` otherwise).
+    pub fn on_player_damaged(&mut self, dmg: f32) -> f32 {
+        if self.kind != ActiveActionSkillKind::BuzzAxeRampage
+            || !self.is_on_cooldown()
+            || !dmg.is_finite()
+            || dmg <= 0.0
+        {
+            return 0.0;
+        }
+        let raw_reduction = (dmg * BUZZ_AXE_DAMAGE_COOLDOWN_SEC_PER_HP)
+            .clamp(0.0, BUZZ_AXE_MAX_COOLDOWN_REDUCTION_PER_HIT_SEC);
+        let applied = raw_reduction.min(self.cooldown_remaining_s);
+        self.cooldown_remaining_s = (self.cooldown_remaining_s - applied).max(0.0);
+        applied
+    }
+
+    /// Records a player kill while an action skill is active (`UNVERIFIED` host stand-in).
+    ///
+    /// Returns `true` when Krieg's `BuzzAxeRampage` is active (triggering a full health restore
+    /// on kill), and `false` otherwise.
+    pub fn on_kill_during_skill(&mut self) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        self.kills_during_skill = self.kills_during_skill.saturating_add(1);
+        self.kind == ActiveActionSkillKind::BuzzAxeRampage
+    }
+
+    fn effective_deployable_damage(&self) -> f64 {
+        if self.deployable_damage_override.is_finite() && self.deployable_damage_override > 0.0 {
+            return self.deployable_damage_override;
+        }
+        match self.kind {
+            ActiveActionSkillKind::SabreTurret => SABRE_TURRET_BURST_DAMAGE,
+            ActiveActionSkillKind::Deathtrap => DEATHTRAP_SHOCK_DAMAGE,
+            _ => 0.0,
+        }
+    }
+
+    fn find_nearest_live_target(
+        range: &SanctuaryRangeState,
+        origin: [f64; 3],
+        max_range_uu: f64,
+    ) -> Option<(String, [f64; 3], f64)> {
+        if !all_finite_v3(origin) || !max_range_uu.is_finite() || max_range_uu <= 0.0 {
+            return None;
+        }
+        let mut best: Option<(String, [f64; 3], f64)> = None;
+        for c in range.combatants() {
+            if !c.alive || !all_finite_v3(c.location) {
+                continue;
+            }
+            let Some(dist) = distance_v3(origin, c.location) else {
+                continue;
+            };
+            if dist > max_range_uu {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(_, _, best_d)| dist < *best_d) {
+                best = Some((c.id.clone(), c.location, dist));
+            }
+        }
+        best
+    }
+
+    /// Advances active timers, autonomous deployable targeting/firing/movement (`SabreTurret` and
+    /// `Deathtrap`), `Gunzerking` health/ammo regen ticks, and cooldown recovery by `dt` seconds
+    /// (`UNVERIFIED` host stand-in).
+    pub fn step(
+        &mut self,
+        dt: f32,
+        player_pos: [f32; 3],
+        range: &mut SanctuaryRangeState,
+    ) -> ActionSkillStepReport {
+        let mut report = ActionSkillStepReport::default();
+        if !dt.is_finite() || dt <= 0.0 || !all_finite_v3_f32(player_pos) {
+            return report;
+        }
+        let clean_dt = dt.min(MAX_ACTION_SKILL_STEP_DT_SEC);
+
+        if self.is_active() {
+            let active_dt = clean_dt.min(self.active_remaining_s);
+            match self.kind {
+                ActiveActionSkillKind::Gunzerking => {
+                    report.health_regen_fraction =
+                        GUNZERKING_HEALTH_REGEN_FRAC_PER_SEC * active_dt;
+                    report.ammo_regen_delta = GUNZERKING_AMMO_REGEN_PER_SEC * active_dt;
+                }
+                ActiveActionSkillKind::SabreTurret => {
+                    if let Some(turret_pos_f32) = self.deployable_pos
+                        && all_finite_v3_f32(turret_pos_f32)
+                    {
+                        let turret_origin = [
+                            f64::from(turret_pos_f32[0]),
+                            f64::from(turret_pos_f32[1]),
+                            f64::from(turret_pos_f32[2]),
+                        ];
+                        self.fire_accum_s = if self.fire_accum_s.is_finite() {
+                            self.fire_accum_s + active_dt
+                        } else {
+                            active_dt
+                        };
+                        let mut bursts = 0u32;
+                        while self.fire_accum_s >= SABRE_TURRET_FIRE_INTERVAL_SEC && bursts < 16 {
+                            let Some((target_id, target_loc, _)) = Self::find_nearest_live_target(
+                                range,
+                                turret_origin,
+                                SABRE_TURRET_RANGE_UU,
+                            ) else {
+                                self.fire_accum_s = SABRE_TURRET_FIRE_INTERVAL_SEC;
+                                break;
+                            };
+                            self.fire_accum_s -= SABRE_TURRET_FIRE_INTERVAL_SEC;
+                            bursts += 1;
+                            let dmg = self.effective_deployable_damage();
+                            if let Some(ev) = range.apply_elemental_damage(
+                                &target_id,
+                                dmg,
+                                DamageElement::Kinetic,
+                                false,
+                                0.0,
+                                0.0,
+                                Some(target_loc),
+                            ) {
+                                self.shots_fired = self.shots_fired.saturating_add(1);
+                                report.shots_fired = report.shots_fired.saturating_add(1);
+                                report.damage_dealt += ev.amount;
+                                if ev.killed {
+                                    self.kills_during_skill =
+                                        self.kills_during_skill.saturating_add(1);
+                                    report.kills = report.kills.saturating_add(1);
+                                }
+                                report.tracers.push([turret_pos_f32, v3_to_f32(target_loc)]);
+                            }
+                        }
+                    }
+                }
+                ActiveActionSkillKind::Deathtrap => {
+                    let player_f64 = [
+                        f64::from(player_pos[0]),
+                        f64::from(player_pos[1]),
+                        f64::from(player_pos[2]),
+                    ];
+                    let current_pos = self
+                        .deployable_pos
+                        .filter(|p| all_finite_v3_f32(*p))
+                        .map(|p| [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])])
+                        .unwrap_or(player_f64);
+
+                    let nearest_engage =
+                        Self::find_nearest_live_target(range, current_pos, DEATHTRAP_ENGAGE_RANGE_UU)
+                            .or_else(|| {
+                                Self::find_nearest_live_target(
+                                    range,
+                                    player_f64,
+                                    DEATHTRAP_ENGAGE_RANGE_UU,
+                                )
+                            });
+                    let anchor = nearest_engage
+                        .as_ref()
+                        .map(|(_, loc, _)| *loc)
+                        .unwrap_or(player_f64);
+                    let elapsed_s =
+                        (self.active_duration_s - self.active_remaining_s + active_dt).max(0.0);
+                    let orbit_angle = f64::from(elapsed_s) * DEATHTRAP_ORBIT_RAD_PER_SEC;
+                    let desired = [
+                        anchor[0] + cos_f64(orbit_angle) * DEATHTRAP_ORBIT_RADIUS_UU,
+                        anchor[1] + sin_f64(orbit_angle) * DEATHTRAP_ORBIT_RADIUS_UU,
+                        anchor[2] + 40.0,
+                    ];
+                    let next_pos = if let Some(dist) = distance_v3(current_pos, desired)
+                        && dist > 1.0e-6
+                    {
+                        let adv = (DEATHTRAP_MOVE_SPEED_UU_PER_SEC * f64::from(active_dt)).min(dist);
+                        let ratio = adv / dist;
+                        [
+                            current_pos[0] + (desired[0] - current_pos[0]) * ratio,
+                            current_pos[1] + (desired[1] - current_pos[1]) * ratio,
+                            current_pos[2] + (desired[2] - current_pos[2]) * ratio,
+                        ]
+                    } else {
+                        desired
+                    };
+                    let next_pos_f32 = v3_to_f32(next_pos);
+                    self.deployable_pos = Some(next_pos_f32);
+
+                    self.fire_accum_s = if self.fire_accum_s.is_finite() {
+                        self.fire_accum_s + active_dt
+                    } else {
+                        active_dt
+                    };
+                    let mut strikes = 0u32;
+                    while self.fire_accum_s >= DEATHTRAP_ATTACK_INTERVAL_SEC && strikes < 16 {
+                        let Some((target_id, target_loc, _)) = Self::find_nearest_live_target(
+                            range,
+                            next_pos,
+                            DEATHTRAP_STRIKE_RANGE_UU,
+                        ) else {
+                            self.fire_accum_s = DEATHTRAP_ATTACK_INTERVAL_SEC;
+                            break;
+                        };
+                        self.fire_accum_s -= DEATHTRAP_ATTACK_INTERVAL_SEC;
+                        strikes += 1;
+                        let dmg = self.effective_deployable_damage();
+                        if let Some(ev) = range.apply_elemental_damage(
+                            &target_id,
+                            dmg,
+                            DamageElement::Shock,
+                            false,
+                            DEATHTRAP_SHOCK_DOT_DPS,
+                            1.0,
+                            Some(target_loc),
+                        ) {
+                            self.shots_fired = self.shots_fired.saturating_add(1);
+                            report.shots_fired = report.shots_fired.saturating_add(1);
+                            report.damage_dealt += ev.amount;
+                            if ev.killed {
+                                self.kills_during_skill =
+                                    self.kills_during_skill.saturating_add(1);
+                                report.kills = report.kills.saturating_add(1);
+                            }
+                            report.tracers.push([next_pos_f32, v3_to_f32(target_loc)]);
+                        }
+                    }
+                }
+                ActiveActionSkillKind::Phaselock
+                | ActiveActionSkillKind::Decepti0n
+                | ActiveActionSkillKind::BuzzAxeRampage => {}
+            }
+
+            self.active_remaining_s = (self.active_remaining_s - active_dt).max(0.0);
+            if self.active_remaining_s <= 1.0e-6 {
+                self.active_remaining_s = 0.0;
+                self.deployable_pos = None;
+                self.fire_accum_s = 0.0;
+                self.cooldown_remaining_s = self.cooldown_duration_s;
+                report.skill_ended = true;
+            }
+        } else if self.is_on_cooldown() {
+            self.cooldown_remaining_s = (self.cooldown_remaining_s - clean_dt).max(0.0);
+            if self.cooldown_remaining_s <= 1.0e-6 {
+                self.cooldown_remaining_s = 0.0;
+                report.cooldown_ready = true;
+            }
+        }
+
+        report
     }
 }
 
@@ -3281,5 +4494,447 @@ mod tests {
             cap_combat.step(0.25, [0.0, 0.0, 0.0], true);
         }
         assert!(cap_combat.recent_damage_events().is_empty());
+    }
+
+    #[test]
+    fn spawn_map_encounters_ice_glacial_southern_shelf_fallback_sanctuary_and_guards() {
+        let mut range = SanctuaryRangeState::empty();
+
+        // 1. Ice_P (Three Horns Divide): case-insensitive matching, mixed Bullymong + Bandit pack,
+        //    650..1350 UU forward along player yaw, ground-relative Z, level scaling, Patrol AI.
+        let player_pos = [1000.0_f32, -500.0_f32, 240.0_f32];
+        let yaw = std::f32::consts::FRAC_PI_2; // facing +Y
+        let ice_count = range.spawn_map_encounters("ice_p", player_pos, yaw, 8);
+        assert_eq!(ice_count, 4);
+        assert_eq!(range.combatants().len(), 4);
+
+        let names: Vec<&str> = range.combatants().iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"Bullymong Slinger"));
+        assert!(names.contains(&"Bullymong Brute"));
+        assert!(names.contains(&"Bandit Marauder"));
+        assert!(names.contains(&"Badass Marauder"));
+
+        for c in range.combatants() {
+            assert!(c.alive && c.hostile);
+            assert!((c.location[2] - f64::from(player_pos[2])).abs() < 1.0e-5);
+            // Forward projection along +Y must be within 650..=1350 UU.
+            let fwd_proj = c.location[1] - f64::from(player_pos[1]);
+            assert!(
+                (650.0..=1350.0).contains(&fwd_proj),
+                "{} forward projection {} out of 650..1350 UU",
+                c.name,
+                fwd_proj
+            );
+            let dist_xy = sqrt_f64(
+                (c.location[0] - f64::from(player_pos[0]))
+                    * (c.location[0] - f64::from(player_pos[0]))
+                    + fwd_proj * fwd_proj,
+            );
+            assert!(
+                (650.0..=1350.0).contains(&dist_xy),
+                "{} horizontal distance {} out of 650..1350 UU",
+                c.name,
+                dist_xy
+            );
+        }
+
+        let slinger = range
+            .combatants()
+            .iter()
+            .find(|c| c.name == "Bullymong Slinger")
+            .unwrap();
+        let brute = range
+            .combatants()
+            .iter()
+            .find(|c| c.name == "Bullymong Brute")
+            .unwrap();
+        let marauder = range
+            .combatants()
+            .iter()
+            .find(|c| c.name == "Bandit Marauder")
+            .unwrap();
+        let badass = range
+            .combatants()
+            .iter()
+            .find(|c| c.name == "Badass Marauder")
+            .unwrap();
+        assert_eq!(slinger.armor_kind, EnemyArmorKind::Flesh);
+        assert_eq!(slinger.ai_behavior, EnemyAiBehavior::SkirmisherStrafe);
+        assert_eq!(brute.armor_kind, EnemyArmorKind::Flesh);
+        assert_eq!(brute.ai_behavior, EnemyAiBehavior::RusherChase);
+        assert!(brute.max_hp > slinger.max_hp * 1.5);
+        assert_eq!(marauder.armor_kind, EnemyArmorKind::Shielded);
+        assert_eq!(marauder.ai_behavior, EnemyAiBehavior::Patrol);
+        assert!(marauder.max_shield > 0.0);
+        assert_eq!(badass.armor_kind, EnemyArmorKind::Armored);
+        assert_eq!(badass.ai_behavior, EnemyAiBehavior::Patrol);
+        assert!(badass.max_shield > 0.0);
+        assert_eq!(badass.level, 9);
+
+        // Verify Patrol AI moves smoothly within tether and health_bar_snapshots / floating_damage_events work.
+        let badass_id = badass.id.clone();
+        let badass_spawn = badass.spawn_location;
+        for _ in 0..8 {
+            range.step(
+                0.15,
+                [
+                    f64::from(player_pos[0]),
+                    f64::from(player_pos[1]),
+                    f64::from(player_pos[2]),
+                ],
+                true,
+            );
+        }
+        let badass_moved = range
+            .combatants()
+            .iter()
+            .find(|c| c.id == badass_id)
+            .unwrap();
+        let moved_dist = sqrt_f64(
+            (badass_moved.location[0] - badass_spawn[0])
+                * (badass_moved.location[0] - badass_spawn[0])
+                + (badass_moved.location[1] - badass_spawn[1])
+                    * (badass_moved.location[1] - badass_spawn[1]),
+        );
+        assert!(moved_dist > 1.0 && moved_dist <= badass_moved.tether_radius_uu + 1.0e-5);
+        assert_eq!(range.health_bar_snapshots().len(), 4);
+        let shock_ev = range
+            .apply_elemental_damage(&badass_id, 20.0, DamageElement::Shock, false, 0.0, 0.0, None)
+            .expect("shock hit on badass shield");
+        assert!((shock_ev.amount - 40.0).abs() < 1.0e-3);
+        assert!(!range.floating_damage_events().is_empty());
+
+        // Level scaling: Lv 12 Ice_P has strictly higher HP than Lv 1 Ice_P.
+        let mut lv1_range = SanctuaryRangeState::empty();
+        assert_eq!(lv1_range.spawn_map_encounters("ICE_P.upk", [0.0, 0.0, 0.0], 0.0, 1), 4);
+        let mut lv12_range = SanctuaryRangeState::empty();
+        assert_eq!(lv12_range.spawn_map_encounters("Ice_P", [0.0, 0.0, 0.0], 0.0, 12), 4);
+        assert!(lv12_range.combatants()[0].max_hp > lv1_range.combatants()[0].max_hp * 3.0);
+
+        // 2. Glacial_P (Windshear Waste): starter Bullymong Monglet / Adult Bullymong, Lv 1-2, Flesh.
+        let glacial_count = range.spawn_map_encounters("Glacial_P", [0.0, 0.0, 50.0], 0.0, 10);
+        assert_eq!(glacial_count, 3);
+        assert!(range.combatants().iter().all(|c| {
+            c.armor_kind == EnemyArmorKind::Flesh
+                && (1..=2).contains(&c.level)
+                && matches!(
+                    c.ai_behavior,
+                    EnemyAiBehavior::RusherChase | EnemyAiBehavior::SkirmisherStrafe
+                )
+        }));
+        assert!(range.combatants().iter().any(|c| c.name == "Bullymong Monglet"));
+        assert!(range.combatants().iter().any(|c| c.name == "Adult Bullymong"));
+
+        // 3. SouthernShelf_P (Southern Shelf): Lv 3-5 Shielded Marauder + Rusher Psycho + Armored Bruiser.
+        let shelf_count = range.spawn_map_encounters("southernshelf_p", [0.0, 0.0, 0.0], 0.0, 4);
+        assert_eq!(shelf_count, 3);
+        assert!(range.combatants().iter().all(|c| (3..=5).contains(&c.level)));
+        let shelf_marauder = range
+            .combatants()
+            .iter()
+            .find(|c| c.name == "Bandit Marauder")
+            .expect("shielded marauder");
+        assert!(shelf_marauder.max_shield > 0.0);
+        let shelf_psycho = range
+            .combatants()
+            .iter()
+            .find(|c| c.name == "Bandit Psycho")
+            .expect("rusher psycho");
+        assert_eq!(shelf_psycho.ai_behavior, EnemyAiBehavior::RusherChase);
+        let shelf_bruiser = range
+            .combatants()
+            .iter()
+            .find(|c| c.name == "Bandit Bruiser")
+            .expect("armored bruiser");
+        assert_eq!(shelf_bruiser.armor_kind, EnemyArmorKind::Armored);
+
+        // 4. Unknown non-Sanctuary map fallback -> 3-enemy Pandora Skirmisher pack.
+        let fallback_count = range.spawn_map_encounters("Frost_P", [10.0, 20.0, 30.0], 0.0, 6);
+        assert_eq!(fallback_count, 3);
+        let fb_names: Vec<&str> = range.combatants().iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(fb_names, vec!["Marauder", "Psycho", "Armored Nomad"]);
+        assert!(range.combatants().iter().all(|c| c.level == 6));
+
+        // 5. Sanctuary_P: delegates to target dummy when coming from outdoor map, then preserves intact.
+        let sanc_spawn = range.spawn_map_encounters("Sanctuary_P", [100.0, 0.0, 0.0], 0.0, 8);
+        assert_eq!(sanc_spawn, 1);
+        assert_eq!(range.combatants().len(), 1);
+        assert_eq!(range.combatants()[0].id, RANGE_TARGET_DUMMY_ID);
+        let orig_dummy_loc = range.combatants()[0].location;
+        assert!(range.spawn_hostile_skirmisher([500.0, 100.0, 0.0]));
+        let sanc_preserved = range.spawn_map_encounters("SANCTUARY_P", [999.0, 999.0, 0.0], 1.0, 8);
+        assert_eq!(sanc_preserved, 2);
+        assert_eq!(range.combatants()[0].location, orig_dummy_loc);
+
+        // 6. NaN / Inf position and yaw guards refuse spawn without corrupting existing combatants.
+        let before = range.combatants().to_vec();
+        assert_eq!(
+            range.spawn_map_encounters("Ice_P", [f32::NAN, 0.0, 0.0], 0.0, 5),
+            0
+        );
+        assert_eq!(
+            range.spawn_map_encounters("Ice_P", [0.0, f32::INFINITY, 0.0], 0.0, 5),
+            0
+        );
+        assert_eq!(
+            range.spawn_map_encounters("Ice_P", [0.0, 0.0, f32::NEG_INFINITY], 0.0, 5),
+            0
+        );
+        assert_eq!(
+            range.spawn_map_encounters("Ice_P", [0.0, 0.0, 0.0], f32::NAN, 5),
+            0
+        );
+        assert_eq!(
+            range.spawn_map_encounters("Ice_P", [0.0, 0.0, 0.0], f32::INFINITY, 5),
+            0
+        );
+        assert_eq!(range.combatants(), before.as_slice());
+    }
+
+    #[test]
+    fn action_skill_sabre_turret_autonomous_firing_and_early_reclaim_refund() {
+        let mut range = SanctuaryRangeState::empty();
+        // Spawn one target inside 1600 UU range and one far outside range.
+        let mut near = SanctuaryRangeCombatant::new_target_dummy([600.0, 0.0, 100.0]);
+        near.id = "Synth.NearBandit".to_string();
+        near.hp = 60.0;
+        near.max_hp = 60.0;
+        let mut far = SanctuaryRangeCombatant::new_target_dummy([3000.0, 0.0, 100.0]);
+        far.id = "Synth.FarBandit".to_string();
+        far.hp = 100.0;
+        far.max_hp = 100.0;
+        assert!(range.spawn_combatant(near));
+        assert!(range.spawn_combatant(far));
+
+        let mut rt = ActionSkillRuntime::new(ActiveActionSkillKind::SabreTurret);
+        let player_pos = [100.0_f32, 0.0_f32, 100.0_f32];
+        let ev = rt
+            .activate(ActiveActionSkillKind::SabreTurret, player_pos, 0.0, 1.0, 0.0)
+            .expect("activate Sabre Turret");
+        assert_eq!(ev.duration_s, SABRE_TURRET_DURATION_SEC);
+        assert_eq!(ev.cooldown_s, SABRE_TURRET_COOLDOWN_SEC);
+        let turret_pos = ev.deployable_pos.expect("turret deployable_pos");
+        assert!((turret_pos[0] - (player_pos[0] + SABRE_TURRET_DEPLOY_DISTANCE_UU)).abs() < 1.0e-3);
+        assert!((turret_pos[1] - player_pos[1]).abs() < 1.0e-3);
+        assert!((turret_pos[2] - player_pos[2]).abs() < 1.0e-3);
+
+        // Cannot re-activate while already active.
+        assert!(
+            rt.activate(ActiveActionSkillKind::SabreTurret, player_pos, 0.0, 1.0, 0.0)
+                .is_err()
+        );
+
+        // Step 0.35 s -> 1 burst (24 dmg) on near target + 1 tracer `[turret_pos, target_pos]`.
+        let rep1 = rt.step(0.35, player_pos, &mut range);
+        assert_eq!(rep1.shots_fired, 1);
+        assert!((rep1.damage_dealt - 24.0).abs() < 1.0e-3);
+        assert_eq!(rep1.kills, 0);
+        assert_eq!(rep1.tracers.len(), 1);
+        assert_eq!(rep1.tracers[0][0], turret_pos);
+        assert_eq!(rep1.tracers[0][1], [600.0, 0.0, 100.0]);
+
+        // Step 0.70 s -> 2 more bursts (48 dmg total) killing the 60 HP near target; far target untouched.
+        let rep2 = rt.step(0.70, player_pos, &mut range);
+        assert_eq!(rep2.shots_fired, 2);
+        assert_eq!(rep2.kills, 1);
+        assert_eq!(rt.shots_fired, 3);
+        assert_eq!(rt.kills_during_skill, 1);
+        assert!(!range.combatants()[0].alive);
+        assert_eq!(range.combatants()[1].hp, 100.0);
+
+        // Step to exactly 10.0 s remaining (halfway through 20.0 s duration), then reclaim early!
+        let to_halfway = rt.active_remaining_s - 10.0;
+        let _ = rt.step(to_halfway, player_pos, &mut range);
+        assert!((rt.active_remaining_s - 10.0).abs() < 1.0e-4);
+
+        let refunded = rt.reclaim_deployable().expect("reclaim must refund cooldown");
+        // Expected refund: (10 / 20) * 0.70 * 42.0 = 14.7 s -> cooldown_remaining = 27.3 s.
+        let expected_refund = 0.5 * SABRE_TURRET_RECLAIM_REFUND_MAX * SABRE_TURRET_COOLDOWN_SEC;
+        assert!((refunded - expected_refund).abs() < 1.0e-3);
+        assert!(!rt.is_active());
+        assert!(rt.is_on_cooldown());
+        assert!(rt.deployable_pos.is_none());
+        assert!(
+            (rt.cooldown_remaining_s - (SABRE_TURRET_COOLDOWN_SEC - expected_refund)).abs()
+                < 1.0e-3
+        );
+        // Second reclaim while inactive returns None.
+        assert!(rt.reclaim_deployable().is_none());
+    }
+
+    #[test]
+    fn action_skill_gunzerking_deception_deathtrap_buzz_axe_and_phaselock() {
+        let mut range = SanctuaryRangeState::empty();
+        let player_pos = [0.0_f32, 0.0_f32, 100.0_f32];
+
+        // 1. Gunzerking (Salvador): +50% instant heal, +45% fire rate, +25% gun damage, ammo/health regen.
+        let mut salv = ActionSkillRuntime::new(ActiveActionSkillKind::Gunzerking);
+        let gz_ev = salv
+            .activate(ActiveActionSkillKind::Gunzerking, player_pos, 0.0, 1.0, 0.0)
+            .expect("activate Gunzerking");
+        assert_eq!(gz_ev.duration_s, 20.0);
+        assert_eq!(gz_ev.cooldown_s, 42.0);
+        assert!((gz_ev.instant_heal_fraction - 0.50).abs() < 1.0e-5);
+        assert!(salv.is_dual_wielding());
+        assert!((salv.fire_rate_multiplier() - 1.45).abs() < 1.0e-5);
+        assert!((salv.gun_damage_multiplier() - 1.25).abs() < 1.0e-5);
+        let gz_rep = salv.step(2.0, player_pos, &mut range);
+        assert!((gz_rep.ammo_regen_delta - 3.0).abs() < 1.0e-4);
+        assert!((gz_rep.health_regen_fraction - 0.07).abs() < 1.0e-4);
+        // Expire remaining 18 s -> buffs return to 1.0 and cooldown starts.
+        let _ = salv.step(10.0, player_pos, &mut range);
+        let end_rep = salv.step(8.0, player_pos, &mut range);
+        assert!(end_rep.skill_ended);
+        assert!(!salv.is_dual_wielding());
+        assert_eq!(salv.fire_rate_multiplier(), 1.0);
+        assert_eq!(salv.gun_damage_multiplier(), 1.0);
+        assert!((salv.cooldown_fraction() - 1.0).abs() < 1.0e-5);
+
+        // 2. Decepti0n (Zer0): decoy at player_pos, stealth cloak, 1->3x gun / 1->6.5x melee ramp, break on attack.
+        let mut zero = ActionSkillRuntime::new(ActiveActionSkillKind::Decepti0n);
+        let z_ev = zero
+            .activate(ActiveActionSkillKind::Decepti0n, [25.0, 50.0, 100.0], 0.5, 1.0, 0.0)
+            .expect("activate Decepti0n");
+        assert_eq!(z_ev.duration_s, 5.0);
+        assert_eq!(z_ev.cooldown_s, 15.0);
+        assert!(z_ev.stealth_entered);
+        assert_eq!(z_ev.deployable_pos, Some([25.0, 50.0, 100.0]));
+        assert!(zero.stealth_active());
+        assert_eq!(zero.deception_damage_multipliers(), (1.0, 1.0));
+
+        // Step 2.5 s (halfway): gun = 2.0x, melee = 3.75x.
+        let _ = zero.step(2.5, [100.0, 50.0, 100.0], &mut range);
+        let (gun_half, melee_half) = zero.deception_damage_multipliers();
+        assert!((gun_half - 2.0).abs() < 1.0e-4);
+        assert!((melee_half - 3.75).abs() < 1.0e-4);
+
+        // Step 2.0 s more (90% elapsed): gun = 2.8x, melee = 5.95x; break stealth immediately on attack!
+        let _ = zero.step(2.0, [150.0, 50.0, 100.0], &mut range);
+        let (gun_brk, melee_brk) = zero.break_deception_on_attack();
+        assert!((gun_brk - 2.8).abs() < 1.0e-3);
+        assert!((melee_brk - 5.95).abs() < 1.0e-3);
+        assert!(!zero.stealth_active());
+        assert!(zero.deployable_pos.is_none());
+        assert!(zero.is_on_cooldown());
+        assert!((zero.cooldown_remaining_s - 15.0).abs() < 1.0e-4);
+        // Breaking again while inactive returns neutral (1.0, 1.0).
+        assert_eq!(zero.break_deception_on_attack(), (1.0, 1.0));
+
+        // 3. Deathtrap (Gaige): deploys 180 UU ahead, chases/orbits target, strikes with Shock every 0.9 s.
+        let mut dt_range = SanctuaryRangeState::empty();
+        let mut shielded_foe = SanctuaryRangeCombatant::new_target_dummy([700.0, 0.0, 100.0])
+            .with_shield(200.0)
+            .with_armor(EnemyArmorKind::Shielded);
+        shielded_foe.id = "Synth.ShieldedFoe".to_string();
+        assert!(dt_range.spawn_combatant(shielded_foe));
+
+        let mut gaige = ActionSkillRuntime::new(ActiveActionSkillKind::Deathtrap);
+        let g_ev = gaige
+            .activate(ActiveActionSkillKind::Deathtrap, player_pos, 0.0, 1.0, 0.0)
+            .expect("activate Deathtrap");
+        assert_eq!(g_ev.duration_s, 40.0);
+        assert_eq!(g_ev.cooldown_s, 60.0);
+        let start_dt_pos = g_ev.deployable_pos.expect("deathtrap pos");
+        assert!((start_dt_pos[0] - 180.0).abs() < 1.0e-3);
+
+        let g_rep = gaige.step(0.95, player_pos, &mut dt_range);
+        assert_eq!(g_rep.shots_fired, 1);
+        // Shock 2.0x vs Shield: 55 * 2.0 = 110 shield damage!
+        assert!((g_rep.damage_dealt - 110.0).abs() < 1.0e-2);
+        assert_eq!(g_rep.tracers.len(), 1);
+        let moved_dt_pos = gaige.deployable_pos.expect("deathtrap still active");
+        assert!(moved_dt_pos[0] > start_dt_pos[0] + 100.0);
+        assert!(dt_range.combatants()[0].is_electrocuted());
+        assert!(
+            dt_range
+                .floating_damage_events()
+                .iter()
+                .any(|e| e.element == DamageElement::Shock)
+        );
+
+        // 4. Buzz Axe Rampage (Krieg): +250% melee (3.5x), +33% move speed (1.33x), kill full-heal, damage cooldown reduction.
+        let mut krieg = ActionSkillRuntime::new(ActiveActionSkillKind::BuzzAxeRampage);
+        let k_ev = krieg
+            .activate(ActiveActionSkillKind::BuzzAxeRampage, player_pos, 0.0, 1.0, 0.0)
+            .expect("activate Buzz Axe Rampage");
+        assert_eq!(k_ev.duration_s, 15.0);
+        assert_eq!(k_ev.cooldown_s, 120.0);
+        assert!((krieg.melee_damage_multiplier() - 3.5).abs() < 1.0e-5);
+        assert!((krieg.move_speed_multiplier() - 1.33).abs() < 1.0e-5);
+        assert!(krieg.on_kill_during_skill());
+        assert_eq!(krieg.kills_during_skill, 1);
+
+        // Expire 15 s active duration -> enters 120 s cooldown; kills no longer heal.
+        let _ = krieg.step(10.0, player_pos, &mut range);
+        let k_end = krieg.step(5.0, player_pos, &mut range);
+        assert!(k_end.skill_ended);
+        assert!(!krieg.on_kill_during_skill());
+        assert_eq!(krieg.melee_damage_multiplier(), 1.0);
+        assert_eq!(krieg.move_speed_multiplier(), 1.0);
+
+        // Taking damage reduces cooldown; NaN / negative damage ignored.
+        let cd_before = krieg.cooldown_remaining_s;
+        assert_eq!(krieg.on_player_damaged(f32::NAN), 0.0);
+        assert_eq!(krieg.on_player_damaged(-50.0), 0.0);
+        let reduced = krieg.on_player_damaged(100.0);
+        assert!((reduced - 15.0).abs() < 1.0e-4);
+        assert!((krieg.cooldown_remaining_s - (cd_before - 15.0)).abs() < 1.0e-4);
+
+        // 5. Phaselock (Maya): unified HUD active_fraction / cooldown_fraction reporting with bonuses.
+        let mut maya = ActionSkillRuntime::new(ActiveActionSkillKind::Phaselock);
+        assert!(maya.is_ready());
+        assert_eq!(maya.active_fraction(), None);
+        assert_eq!(maya.cooldown_fraction(), 0.0);
+
+        let m_ev = maya
+            .activate(ActiveActionSkillKind::Phaselock, player_pos, 0.0, 0.8, 1.0)
+            .expect("activate Phaselock");
+        assert!((m_ev.duration_s - 6.0).abs() < 1.0e-4);
+        assert!((m_ev.cooldown_s - 10.4).abs() < 1.0e-4);
+        assert_eq!(maya.active_fraction(), Some(1.0));
+        assert_eq!(maya.cooldown_fraction(), 0.0);
+        // Maya kill during skill increments kills_during_skill but does not trigger Krieg full-heal.
+        assert!(!maya.on_kill_during_skill());
+        assert_eq!(maya.kills_during_skill, 1);
+
+        let _ = maya.step(3.0, player_pos, &mut range);
+        assert!((maya.active_fraction().unwrap() - 0.5).abs() < 1.0e-4);
+
+        let m_end = maya.step(3.0, player_pos, &mut range);
+        assert!(m_end.skill_ended);
+        assert_eq!(maya.active_fraction(), None);
+        assert!((maya.cooldown_fraction() - 1.0).abs() < 1.0e-4);
+
+        let _ = maya.step(5.2, player_pos, &mut range);
+        assert!((maya.cooldown_fraction() - 0.5).abs() < 1.0e-4);
+
+        let m_ready = maya.step(5.2, player_pos, &mut range);
+        assert!(m_ready.cooldown_ready);
+        assert!(maya.is_ready());
+        assert_eq!(maya.cooldown_fraction(), 0.0);
+
+        // 6. Non-finite guards on activate & step.
+        assert!(
+            maya.activate(
+                ActiveActionSkillKind::Phaselock,
+                [f32::NAN, 0.0, 0.0],
+                0.0,
+                1.0,
+                0.0
+            )
+            .is_err()
+        );
+        assert!(
+            maya.activate(
+                ActiveActionSkillKind::Phaselock,
+                player_pos,
+                f32::INFINITY,
+                1.0,
+                0.0
+            )
+            .is_err()
+        );
+        let noop = maya.step(f32::NAN, player_pos, &mut range);
+        assert_eq!(noop, ActionSkillStepReport::default());
     }
 }
