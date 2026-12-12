@@ -4674,7 +4674,7 @@ fn w2_vendor_movie_details_and_3d_thumb_payload_cover_weapons_ammo_health_and_ge
     vendors.open_index(0);
     let equipped: LoadoutSlot = synthetic_test_slot(30.0, 0.25, 12, 2.0);
     let sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
-        .with_loadout(PlayLoadout::new(vec![equipped]))
+        .with_loadout(PlayLoadout::new(vec![equipped.clone()]))
         .with_vendors(vendors)
         .with_host_health(82.0, 100.0)
         .with_host_shield(45.0, 90.0, 3.0, 15.0);
@@ -4723,6 +4723,103 @@ fn w2_vendor_movie_details_and_3d_thumb_payload_cover_weapons_ammo_health_and_ge
     assert!(!g_det.stats.is_empty());
     assert!(g_det.has_external_thumbnail);
     assert!(thumbs.rows.contains_key(&3));
+
+    // Sold-out stock row & IOTD must suppress external 3D thumbnails cleanly.
+    let mut sold_machine = sim.vendors().machines()[0].clone();
+    sold_machine.stock[0].sold_out = true;
+    sold_machine.stock[3].sold_out = true;
+    let mut sold_vendors = VendorsState::from_machines(vec![sold_machine], 20.0, 8, Vec::new());
+    sold_vendors.open_index(0);
+    let mut sim_sell = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_loadout(PlayLoadout::new(vec![equipped]))
+        .with_vendors(sold_vendors);
+    let bp_gear = crate::inventory::gear_item_from_vendor(
+        9001,
+        crate::inventory::GearSlotKind::Shield,
+        "Backpack Synth Shield",
+        "Rare",
+        8,
+        150,
+        "Backpack barrier",
+    );
+    sim_sell.inventory.backpack.push(crate::inventory::BackpackItem::Gear(bp_gear));
+    let buy_sold_view = sim_sell
+        .vendors()
+        .overlay_view_with_inventory(1000, 4, sim_sell.loadout(), Some(sim_sell.inventory()))
+        .expect("buy view with sold-out rows");
+    let (sold_details, sold_thumbs) = sim_sell.build_vendor_movie_details(&buy_sold_view, 8);
+    assert!(!sold_details.row_details[0].as_ref().unwrap().has_external_thumbnail);
+    assert!(!sold_details.row_details[3].as_ref().unwrap().has_external_thumbnail);
+    assert!(sold_thumbs.featured.is_none());
+    assert!(!sold_thumbs.rows.contains_key(&0));
+    assert!(!sold_thumbs.rows.contains_key(&3));
+
+    // VendorTab::Sell must match `overlay_view_with_inventory` ordering: backpack first, loadout second!
+    sim_sell.vendors.toggle_tab();
+    let sell_view = sim_sell
+        .vendors()
+        .overlay_view_with_inventory(1000, 4, sim_sell.loadout(), Some(sim_sell.inventory()))
+        .expect("sell overlay view");
+    assert_eq!(sell_view.tab, crate::vendors::VendorTab::Sell);
+    assert_eq!(sell_view.rows.len(), 2);
+    assert!(sell_view.rows[0].title.contains("Backpack Synth Shield"));
+    let (sell_details, sell_thumbs) = sim_sell.build_vendor_movie_details(&sell_view, 8);
+    assert_eq!(sell_details.row_details.len(), 2);
+    assert_eq!(
+        sell_details.row_details[0].as_ref().unwrap().type_icon.as_deref(),
+        Some("Shield"),
+        "Sell row 0 must align with backpack Shield before equipped loadout weapon"
+    );
+    assert!(
+        matches!(sell_thumbs.rows.get(&0), Some(VendorThumbItem::Gear { .. })),
+        "Sell row 0 3D thumbnail must be the backpack Gear item"
+    );
+    assert!(
+        matches!(sell_thumbs.rows.get(&1), Some(VendorThumbItem::Weapon { .. })),
+        "Sell row 1 3D thumbnail must be the equipped loadout Weapon"
+    );
+}
+
+#[test]
+fn w2_inventory_blocked_and_closed_during_respawn_cinematic() {
+    use crate::down::RespawnStage;
+
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())));
+
+    // Open Inventory while Alive.
+    let _ = sim
+        .step(
+            &[HostCommand::PlayActions(PlayActions {
+                ui_inventory_toggle: true,
+                ..PlayActions::default()
+            })],
+            FRAME_60,
+        )
+        .unwrap();
+    assert!(sim.inventory().is_open(), "inventory must open while Alive");
+
+    // Entering `ReMaterializing` must automatically close any open Inventory on the next tick.
+    sim.host_down.force_rerez_stage();
+    let _ = sim
+        .step(&[HostCommand::Play(PlayInput::default())], FRAME_60)
+        .unwrap();
+    assert!(matches!(sim.host_down.respawn_stage(), RespawnStage::ReMaterializing { .. }));
+    assert!(!sim.inventory().is_open(), "entering ReMaterializing must close inventory");
+
+    // Trying to toggle Inventory during ReMaterializing must be blocked.
+    let _ = sim
+        .step(
+            &[HostCommand::PlayActions(PlayActions {
+                ui_inventory_toggle: true,
+                ..PlayActions::default()
+            })],
+            FRAME_60,
+        )
+        .unwrap();
+    assert!(
+        !sim.inventory().is_open(),
+        "inventory hotkey must stay blocked during respawn cinematic"
+    );
 }
 
 #[test]

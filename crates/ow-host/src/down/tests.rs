@@ -2915,8 +2915,8 @@ fn load_respawn_localization_reads_synthetic_utf8_and_utf16_ini_with_clean_fallb
     std::fs::create_dir_all(&int_dir16).unwrap();
     let body_text = "[WillowHUD]\r\n\
         RespawnDialogTitleString=Synth U16 Header\r\n\
-        RespawnDialogString=U16 debit %c complete.\r\n\
-        RespawnDialogFeeWaivedString=U16 no charge.\r\n";
+        RespawnDialogString=\"Fee: $%c\\n\\nU16 debit complete.\"\r\n\
+        RespawnDialogFeeWaivedString=\"U16 no charge.\\nWelcome back.\"\r\n";
     let mut bytes = vec![0xFFu8, 0xFEu8];
     for u in body_text.encode_utf16() {
         bytes.extend_from_slice(&u.to_le_bytes());
@@ -2925,7 +2925,7 @@ fn load_respawn_localization_reads_synthetic_utf8_and_utf16_ini_with_clean_fallb
     let loaded_u16 = load_respawn_localization(&utf16_dir);
     assert!(loaded_u16.from_game_install);
     assert_eq!(loaded_u16.title, "Synth U16 Header");
-    assert_eq!(loaded_u16.format_body(88), "U16 debit $88 complete.");
-    assert_eq!(loaded_u16.format_body(0), "U16 no charge.");
+    assert_eq!(loaded_u16.format_body(88), "Fee: $88\n\nU16 debit complete.");
+    assert_eq!(loaded_u16.format_body(0), "U16 no charge.\nWelcome back.");
     let _ = std::fs::remove_dir_all(&utf16_dir);
 }

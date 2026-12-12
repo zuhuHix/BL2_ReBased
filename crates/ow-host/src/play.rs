@@ -67,13 +67,12 @@ use crate::camera::{Controls, FlyCamera, PITCH_LIMIT};
 use crate::doors::{DoorAudioCue, DoorTransformUpdate, DoorsState};
 use crate::down::{
     DownCameraOverlay, DownConfig, DownConstraints, DownPhase, HOST_PLAY_GIVE_UP_HOLD_SEC,
-    HOST_PLAY_REREZ_DURATION_SEC, HostPlayDownRuntime, RespawnCostNotice, RespawnStage,
-    compute_respawn_ammo_refill,
+    HostPlayDownRuntime, RespawnCostNotice, RespawnStage, compute_respawn_ammo_refill,
 };
 use crate::draw::DrawPlan;
 use crate::fast_travel_movie::{
-    FastTravelAction, FastTravelLocationEntry, FastTravelMenuState, FastTravelMissionEntry,
-    FastTravelMissionIcon, FastTravelSortMode,
+    FastTravelAction, FastTravelClickTarget, FastTravelLocationEntry, FastTravelMenuState,
+    FastTravelMissionEntry, FastTravelMissionIcon, FastTravelSortMode,
 };
 use crate::fast_travel_station::FastTravelStationsState;
 use crate::frame::{self, Affine, Mat4, Placement, ToEngine, rotator_axes};
@@ -2758,6 +2757,12 @@ impl PlayWorld {
             FastTravelAction::Travel { .. } => {
                 self.fast_travel_menu.open = false;
                 self.fast_travel_menu.status_note = None;
+                if self.vendors.is_open() {
+                    let _ = self.vendors.close();
+                }
+                if self.inventory.is_open() {
+                    let _ = self.inventory.close();
+                }
                 // Trigger cobalt-blue New-U hyperspace wormhole tunnel -> 3rd-person `ReMaterializing`
                 // arrival at Sanctuary's Fast Travel station with zero death fee (UNVERIFIED).
                 self.fast_travel_tunnel_sec = Some(0.0);
@@ -2927,11 +2932,15 @@ impl PlayWorld {
                 VendorTab::Buy => {
                     for (row_idx, stock) in machine.stock.iter().enumerate() {
                         let synth_id = vendor_synthetic_item_id(&machine.id, 0, row_idx, &stock.title);
-                        let (detail, thumb_opt) = build_vendor_stock_card_detail(
+                        let (mut detail, mut thumb_opt) = build_vendor_stock_card_detail(
                             stock,
                             synth_id,
                             equipped_compare,
                         );
+                        if stock.sold_out {
+                            detail.has_external_thumbnail = false;
+                            thumb_opt = None;
+                        }
                         if stock.featured && featured_detail.is_none() {
                             featured_detail = Some(detail.clone());
                             if let Some(th) = thumb_opt.clone() {
@@ -2945,23 +2954,9 @@ impl PlayWorld {
                     }
                 }
                 VendorTab::Sell => {
+                    // Must match `VendorsState::overlay_view_with_inventory` ordering:
+                    // `inventory.backpack` first, then equipped `loadout.slots`.
                     let mut row_idx = 0usize;
-                    if let Some(loadout) = self.loadout.as_ref() {
-                        for (slot_idx, slot) in loadout.slots.iter().enumerate() {
-                            let synth_id =
-                                vendor_synthetic_item_id(&machine.id, 1, slot_idx, &slot.formatted_title());
-                            let detail = build_vendor_weapon_card_detail(slot, equipped_compare, true);
-                            thumb_payload.rows.insert(
-                                row_idx,
-                                VendorThumbItem::Weapon {
-                                    item_id: synth_id,
-                                    slot: slot.clone(),
-                                },
-                            );
-                            row_details.push(Some(detail));
-                            row_idx += 1;
-                        }
-                    }
                     for item in &self.inventory.backpack {
                         match item {
                             crate::inventory::BackpackItem::Weapon { id, slot, .. } => {
@@ -2993,6 +2988,22 @@ impl PlayWorld {
                             }
                         }
                         row_idx += 1;
+                    }
+                    if let Some(loadout) = self.loadout.as_ref() {
+                        for (slot_idx, slot) in loadout.slots.iter().enumerate() {
+                            let synth_id =
+                                vendor_synthetic_item_id(&machine.id, 1, slot_idx, &slot.formatted_title());
+                            let detail = build_vendor_weapon_card_detail(slot, equipped_compare, true);
+                            thumb_payload.rows.insert(
+                                row_idx,
+                                VendorThumbItem::Weapon {
+                                    item_id: synth_id,
+                                    slot: slot.clone(),
+                                },
+                            );
+                            row_details.push(Some(detail));
+                            row_idx += 1;
+                        }
                     }
                 }
             }
@@ -3809,8 +3820,9 @@ impl PlayWorld {
                 self.spawn_rotation,
             );
             self.teleport_to_rerez_exit(station_loc, exit_loc, exit_rot);
+            let rerez_dur = self.host_down.rerez_duration_sec();
             self.host_down.force_rerez_stage();
-            let _ = self.host_down.step(HOST_PLAY_REREZ_DURATION_SEC * 0.45);
+            let _ = self.host_down.step(rerez_dur * 0.45);
         }
         if actions.force_respawn_notice {
             if self.vendors.is_open() {
@@ -3835,8 +3847,9 @@ impl PlayWorld {
             let cash = self.player_money.max(250);
             self.player_money = cash;
             self.host_down.set_respawn_cash_before_fee(cash);
+            let rerez_dur = self.host_down.rerez_duration_sec();
             self.host_down.force_rerez_stage();
-            let _ = self.host_down.step(HOST_PLAY_REREZ_DURATION_SEC + 0.05);
+            let _ = self.host_down.step(rerez_dur + 0.05);
         }
         if actions.second_wind && self.host_down.phase() == DownPhase::Downed {
             let victim_id = self
@@ -5893,9 +5906,13 @@ impl Simulation for PlayWorld {
                 actions.interact = false;
             }
 
-            // Interaction priority #1b: StatusMenu multi-tab & Inventory ECHO menu (mutually exclusive with Vendor & Fast Travel).
+            // Interaction priority #1b: StatusMenu multi-tab & Inventory ECHO menu (mutually exclusive with Vendor, Fast Travel & Respawn cinematics).
             let mut inventory_was_open = false;
-            if !fast_travel_was_open && !vendor_was_open && self.fly.is_none() {
+            if !fast_travel_was_open
+                && !vendor_was_open
+                && self.fly.is_none()
+                && !self.is_in_respawn_cinematic()
+            {
                 let mut toggled_this_step = false;
                 if let Some(target_tab) = script_status_tab {
                     if !self.inventory.is_open() {
@@ -6835,6 +6852,15 @@ impl Simulation for PlayWorld {
                 self.host_down.set_respawn_cash_before_fee(self.player_money);
             }
             let down_ev = self.host_down.step(DEFAULT_STEP_SECONDS);
+            if self.is_in_respawn_cinematic() {
+                if self.inventory.is_open() {
+                    let _ = self.inventory.close();
+                }
+                if self.vendors.is_open() {
+                    let _ = self.vendors.close();
+                }
+                self.fast_travel_menu.open = false;
+            }
             if down_ev.bled_out {
                 self.status_toast = None;
             }
@@ -8503,11 +8529,14 @@ fn encode_vendor_3d_thumbs(
         }
     };
 
-    if let (Some(iotd_slot), Some(feat_item)) = (vendor_layout.iotd_cell.as_ref(), payload.featured.as_ref()) {
+    if let (Some(iotd_slot), Some(feat_item)) = (vendor_layout.iotd_cell.as_ref(), payload.featured.as_ref())
+        && !iotd_slot.sold_out
+    {
         inv_layout.equipped_cells[0] = Some(register_cell(iotd_slot, feat_item));
     }
     for cell in &vendor_layout.stock_cells {
-        if let Some(row_idx) = cell.row_index
+        if !cell.sold_out
+            && let Some(row_idx) = cell.row_index
             && let Some(item) = payload.rows.get(&row_idx)
         {
             inv_layout.backpack_cells.push(register_cell(cell, item));
@@ -11382,7 +11411,10 @@ impl Drawer for PlayDrawer {
                                 && px <= viewport.0 as f32
                                 && py <= viewport.1 as f32
                                 && let Some(bridge) = self.action_bridge.as_ref()
-                                && self
+                                && let Some(
+                                    FastTravelClickTarget::LocationRow(idx)
+                                    | FastTravelClickTarget::MapPin(idx),
+                                ) = self
                                     .ui
                                     .as_mut()
                                     .filter(|u| u.is_bl2_fast_travel_ready())
@@ -11393,9 +11425,8 @@ impl Drawer for PlayDrawer {
                                             ft_state,
                                         )
                                     })
-                                    .is_some()
                             {
-                                bridge.set_fast_travel_hover(ft_state.selected);
+                                bridge.set_fast_travel_hover(idx);
                             }
                         }
                     }
@@ -11625,7 +11656,10 @@ impl Drawer for PlayDrawer {
                 };
                 if let Some(ui) = self.ui.as_mut() {
                     let _ = ui.show_hud_training_text(&notice.title, &notice.body, dur);
-                    let _ = ui.show_hud_cash_delta(notice.remaining_cash, -(notice.fee as i32));
+                    let fee = notice.fee.min(i32::MAX as u32) as i32;
+                    if fee > 0 {
+                        let _ = ui.show_hud_cash_delta(notice.remaining_cash, -fee);
+                    }
                 }
                 self.active_respawn_notice = Some((notice, dur));
             }
