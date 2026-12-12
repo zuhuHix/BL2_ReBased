@@ -136,8 +136,13 @@ pub const ERIDIUM_CONTAINER_MESH: &str = "Prop_Pickups.Meshes.EridiumContainer";
 pub const ERIDIUM_CONTAINER_FALLBACK_MATERIAL: &str = "Prop_Pickups.Materials.Eridium_Pickups_Canister";
 pub const ERIDIUM_PICKUP_DIFFUSE_TEXTURE: &str = "Prop_Pickups.Textures.Eridium_Pickups";
 
+fn normalize_mesh_path_tail(path: &str) -> &str {
+    let trimmed = path.trim();
+    trimmed.rsplit_once(':').map_or(trimmed, |(_, tail)| tail.trim())
+}
+
 fn is_known_static_mesh_path(path: &str) -> bool {
-    let lower = path.trim().to_ascii_lowercase();
+    let lower = normalize_mesh_path_tail(path).to_ascii_lowercase();
     lower.starts_with("weap_ammopickups.")
         || lower.starts_with("prop_pickups.")
         || lower.contains("ammopickup")
@@ -191,7 +196,8 @@ impl GearVisualSpec {
 
     /// True when this spec names a plain `SkeletalMesh` (non-Gestalt and not a known `StaticMesh` pickup).
     pub fn is_skeletal(&self) -> bool {
-        !self.is_static_mesh()
+        !self.is_gestalt()
+            && !self.is_static_mesh()
             && self
                 .skeletal_mesh_path
                 .as_deref()
@@ -203,11 +209,11 @@ impl GearVisualSpec {
         self.is_gestalt() || self.is_skeletal() || self.is_static_mesh()
     }
 
-    /// Returns a verified `Startup.upk` fallback material path for the gear or pickup category represented by
-    /// this spec.
+    /// Returns a `Startup.upk` fallback material path for the gear or pickup category represented by
+    /// this spec (**UNVERIFIED**).
     pub fn fallback_material_path(&self) -> Option<&'static str> {
         if let Some(def) = self.gestalt_def_path.as_deref() {
-            let lower = def.to_ascii_lowercase();
+            let lower = normalize_mesh_path_tail(def).to_ascii_lowercase();
             if lower.contains("shield") {
                 return Some(SHIELD_FALLBACK_MATERIAL);
             }
@@ -219,7 +225,7 @@ impl GearVisualSpec {
             }
         }
         if let Some(mesh) = self.skeletal_mesh_path.as_deref() {
-            let lower = mesh.to_ascii_lowercase();
+            let lower = normalize_mesh_path_tail(mesh).to_ascii_lowercase();
             if lower.contains("classmod") {
                 return Some(SIREN_CLASSMOD_FALLBACK_MATERIAL);
             }
@@ -509,15 +515,20 @@ fn find_export_in_package(pkg: &Package, path: &str, class_suffix: &str) -> Opti
 }
 
 fn is_static_mesh_class(cls: &str) -> bool {
-    cls.ends_with("StaticMesh") || cls.ends_with("WiringMesh")
+    let leaf = cls.rsplit('.').next().unwrap_or(cls);
+    leaf == "StaticMesh" || leaf == "WiringMesh"
 }
 
 fn is_skeletal_mesh_class(cls: &str) -> bool {
-    cls.ends_with("SkeletalMesh")
+    let leaf = cls.rsplit('.').next().unwrap_or(cls);
+    leaf == "SkeletalMesh"
 }
 
-fn find_mesh_export_in_package(pkg: &Package, path: &str) -> Option<(i32, bool)> {
-    let short = path.rsplit_once(':').map_or(path, |(_, tail)| tail);
+fn find_mesh_export_in_package(pkg: &Package, path: &str, allow_static: bool) -> Option<(i32, bool)> {
+    let short = normalize_mesh_path_tail(path);
+    if short.is_empty() {
+        return None;
+    }
     let leaf = short.rsplit('.').next().unwrap_or(short);
     let mut leaf_fallback: Option<(i32, bool)> = None;
     for idx in 1..=pkg.exports.len() {
@@ -527,7 +538,7 @@ fn find_mesh_export_in_package(pkg: &Package, path: &str) -> Option<(i32, bool)>
             continue;
         }
         let Ok(cls) = pkg.path_of(obj.class) else { continue };
-        let is_static = if is_static_mesh_class(&cls) {
+        let is_static = if allow_static && is_static_mesh_class(&cls) {
             true
         } else if is_skeletal_mesh_class(&cls) {
             false
@@ -735,6 +746,7 @@ fn decode_package_mesh_export(
     export_index: i32,
     mesh_path: &str,
     source_label: Option<&str>,
+    allow_static: bool,
 ) -> Result<NativeSkeletalMesh, String> {
     let cls = pkg
         .object(export_index)
@@ -744,6 +756,11 @@ fn decode_package_mesh_export(
         .unwrap_or_default();
     let suffix = source_label.map_or_else(String::new, |s| format!(" from {s}"));
     if is_static_mesh_class(&cls) {
+        if !allow_static {
+            return Err(format!(
+                "expected SkeletalMesh for {mesh_path}{suffix}, found {cls}"
+            ));
+        }
         let asset = read_mesh(pkg, export_index, 4, &NoArrayTypes)
             .map_err(|e| format!("decoding StaticMesh {mesh_path}{suffix}: {e}"))?;
         let lod0 = asset
@@ -752,19 +769,33 @@ fn decode_package_mesh_export(
             .ok_or_else(|| format!("StaticMesh {mesh_path}{suffix} has no LOD 0"))?;
         static_mesh_lod_to_native_skeletal(lod0)
             .map_err(|e| format!("converting StaticMesh {mesh_path}{suffix}: {e}"))
-    } else {
+    } else if is_skeletal_mesh_class(&cls) {
         lod0_to_skeletal_mesh(pkg, export_index)
             .map_err(|e| format!("decoding SkeletalMesh {mesh_path}{suffix}: {e}"))
+    } else {
+        let expected = if allow_static {
+            "SkeletalMesh or StaticMesh"
+        } else {
+            "SkeletalMesh"
+        };
+        Err(format!(
+            "expected {expected} for {mesh_path}{suffix}, found class `{cls}`"
+        ))
     }
 }
 
 fn load_native_mesh_cached(
     mesh_path: &str,
+    allow_static: bool,
     defs: &mut DefStore,
     space: &mut ObjectSpace,
     fallback_pkg: Option<&Package>,
     base_cache: &mut DetMap<String, NativeSkeletalMesh>,
 ) -> Result<NativeSkeletalMesh, String> {
+    let mesh_path = mesh_path.trim();
+    if mesh_path.is_empty() {
+        return Err("mesh_path is empty".into());
+    }
     let cache_key = mesh_path.to_ascii_lowercase();
     if let Some(cached) = base_cache.get(&cache_key) {
         return Ok(cached.clone());
@@ -775,15 +806,24 @@ fn load_native_mesh_cached(
         && let Ok(obj) = space.heap.get(handle)
         && let Origin::Export { package, index } = obj.origin
     {
-        decode_package_mesh_export(defs.packages().get(package), index, mesh_path, None)?
+        decode_package_mesh_export(
+            defs.packages().get(package),
+            index,
+            mesh_path,
+            None,
+            allow_static,
+        )?
     } else if let Some(pkg) = fallback_pkg
-        && let Some((exp, _is_static)) = find_mesh_export_in_package(pkg, mesh_path)
+        && let Some((exp, _is_static)) = find_mesh_export_in_package(pkg, mesh_path, allow_static)
     {
-        decode_package_mesh_export(pkg, exp, mesh_path, Some(STARTUP_PACKAGE))?
+        decode_package_mesh_export(pkg, exp, mesh_path, Some(STARTUP_PACKAGE), allow_static)?
     } else {
-        return Err(format!(
-            "SkeletalMesh or StaticMesh {mesh_path} not found in installed packages"
-        ));
+        let kind = if allow_static {
+            "SkeletalMesh or StaticMesh"
+        } else {
+            "SkeletalMesh"
+        };
+        return Err(format!("{kind} {mesh_path} not found in installed packages"));
     };
 
     base_cache.insert(cache_key, decoded.clone());
@@ -843,7 +883,7 @@ fn assemble_gestalt_gear_mesh(
             .as_deref()
             .or(spec.gestalt_mesh_path.as_deref())
         {
-            load_native_mesh_cached(mesh_path, defs, space, fallback_pkg, base_cache)?
+            load_native_mesh_cached(mesh_path, false, defs, space, fallback_pkg, base_cache)?
         } else if def.skeletal_mesh_ref > 0
             && let Some(pkg) = fallback_pkg
         {
@@ -1231,12 +1271,12 @@ pub fn assemble_gear_visual_with_cache(
             .skeletal_mesh_path
             .as_deref()
             .ok_or_else(|| "gear spec has no skeletal_mesh_path".to_string())?;
-        let native = match load_native_mesh_cached(mesh_path, defs, space, prewarmed_startup, base_cache) {
+        let native = match load_native_mesh_cached(mesh_path, true, defs, space, prewarmed_startup, base_cache) {
             Ok(n) => n,
             Err(first_err) if prewarmed_startup.is_some() => return Err(first_err),
             Err(_) => {
                 startup_pkg = load_startup();
-                load_native_mesh_cached(mesh_path, defs, space, startup_pkg.as_deref(), base_cache)?
+                load_native_mesh_cached(mesh_path, true, defs, space, startup_pkg.as_deref(), base_cache)?
             }
         };
         native_skeletal_to_assembled(&native)?
@@ -3922,7 +3962,7 @@ mod tests {
     }
 
     #[test]
-    fn static_mesh_pickup_constructors_and_fallbacks_cover_all_9_assets() {
+    fn static_mesh_pickup_constructors_and_fallbacks_cover_all_10_assets() {
         let mut specs = Vec::new();
         for family in WeaponFamily::ALL {
             let s = GearVisualSpec::ammo_pickup(family, false);
@@ -3971,6 +4011,69 @@ mod tests {
             eridium_canister.fallback_material_path(),
             Some(ERIDIUM_CONTAINER_FALLBACK_MATERIAL)
         );
+
+        // Verify pkg: prefix & whitespace tolerance plus mutual exclusivity of is_gestalt / is_static_mesh / is_skeletal.
+        let prefixed_health = GearVisualSpec {
+            gestalt_def_path: None,
+            gestalt_mesh_path: None,
+            gestalt_fragments: Vec::new(),
+            skeletal_mesh_path: Some(format!("  Startup:{HEALTH_VIAL_MESH}  ")),
+            material_path: None,
+        };
+        assert!(prefixed_health.is_static_mesh());
+        assert!(!prefixed_health.is_skeletal());
+        assert_eq!(
+            prefixed_health.fallback_material_path(),
+            Some(HEALTH_VIAL_FALLBACK_MATERIAL)
+        );
+
+        let gestalt_with_mesh_field = GearVisualSpec {
+            gestalt_def_path: Some("GD_Shields.Mesh.SynShieldDef".into()),
+            gestalt_mesh_path: None,
+            gestalt_fragments: vec!["Body".into()],
+            skeletal_mesh_path: Some("SynClassMod.Meshes.Fallback".into()),
+            material_path: None,
+        };
+        assert!(gestalt_with_mesh_field.is_gestalt());
+        assert!(!gestalt_with_mesh_field.is_static_mesh());
+        assert!(!gestalt_with_mesh_field.is_skeletal());
+    }
+
+    #[test]
+    fn mesh_class_filter_requires_exact_leaf_and_respects_allow_static() {
+        use ow_package::testkit::{PackageBuilder, words};
+
+        assert!(is_static_mesh_class("Engine.StaticMesh"));
+        assert!(is_static_mesh_class("WillowGame.WiringMesh"));
+        assert!(!is_static_mesh_class("Engine.FracturedStaticMesh"));
+        assert!(is_skeletal_mesh_class("Engine.SkeletalMesh"));
+        assert!(!is_skeletal_mesh_class("Engine.CustomSkeletalMesh"));
+
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let engine_pkg = b.add_import("Core", "Package", 0, "Engine");
+        let cls_fractured = b.add_import("Core", "Class", engine_pkg, "FracturedStaticMesh");
+        let cls_static = b.add_import("Core", "Class", engine_pkg, "StaticMesh");
+
+        // Place a FracturedStaticMesh ahead of the real StaticMesh with the same leaf name.
+        let mut dummy_payload = words(&[0]);
+        dummy_payload.extend(b.none());
+        b.add_export(cls_fractured, "SharedBox", dummy_payload.clone());
+        b.add_export(cls_static, "SharedBox", dummy_payload);
+
+        let pkg = Package::from_decoded(Default::default(), "SynthClassFilter.upk".into(), b.build())
+            .expect("synthetic class-filter package");
+
+        let found = find_mesh_export_in_package(&pkg, "  Startup:SharedBox  ", true)
+            .expect("exact StaticMesh leaf must match past FracturedStaticMesh");
+        assert_eq!(found, (2, true));
+
+        // Gestalt lookups (`allow_static = false`) must never pick a StaticMesh export.
+        assert_eq!(find_mesh_export_in_package(&pkg, "SharedBox", false), None);
+
+        // `decode_package_mesh_export` rejects FracturedStaticMesh and rejects StaticMesh when allow_static is false.
+        assert!(decode_package_mesh_export(&pkg, 1, "SharedBox", None, true).is_err());
+        assert!(decode_package_mesh_export(&pkg, 2, "SharedBox", None, false).is_err());
     }
 
     #[test]
@@ -4210,7 +4313,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires local Borderlands 2 installation"]
-    fn real_install_assembles_all_9_pickup_static_meshes_from_startup_upk() {
+    fn real_install_assembles_all_10_pickup_static_meshes_from_startup_upk() {
         let root = std::env::var_os("OW_BL2_ROOT")
             .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
             .map(PathBuf::from)
