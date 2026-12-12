@@ -7,11 +7,11 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use ow_assets::mission_log::MissionLogBundle;
-use ow_assets::skill_tree::SkillTreeBundle;
+use ow_assets::skill_tree::{SkillTreeBundle, VaultHunterId};
 use ow_assets::swf_movie::{
     FastTravelSwfBundle, HudSwfBundle, PauseMenuSwfBundle, StatusMenuSwfBundle,
     VendingMachineSwfBundle,
@@ -35,8 +35,8 @@ use crate::fast_travel_movie::{
     FastTravelClickTarget, FastTravelMenuState,
 };
 use crate::hud_movie::{
-    Bl2HudDriver, Bl2HudState, HUD_PREWARM_FRAMES, MissionTrackerState, UsePromptState,
-    bar_frame_down, xp_frame,
+    Bl2HudDriver, Bl2HudSkillClassOverlay, Bl2HudState, HUD_PREWARM_FRAMES, HudVaultHunterIcon,
+    MissionTrackerState, UsePromptState, bar_frame_down, xp_frame,
 };
 use crate::inventory::{InventoryAmmoView, InventoryOverlayView, InventoryPanelFocus};
 use crate::inventory_movie::{
@@ -158,9 +158,9 @@ pub fn build_bl2_hud_state_from_snapshot(
 }
 
 /// Convenience wrapper folding a full [`Snapshot`] into [`Bl2HudState`] for `Bl2HudDriver`
-/// (lanes SL3, Wave 2 & PP4; **UNVERIFIED** host stand-in).
+/// (lanes SL3, Wave 2, PP4 & WD-INT; **UNVERIFIED** host stand-in).
 pub fn bl2_hud_state_from_sim_snapshot(snapshot: &Snapshot) -> Bl2HudState {
-    build_bl2_hud_state_from_snapshot(
+    let mut state = build_bl2_hud_state_from_snapshot(
         snapshot.hud.as_ref(),
         snapshot.loadout_hud.as_ref(),
         snapshot.mission_tracker.as_ref(),
@@ -170,7 +170,12 @@ pub fn bl2_hud_state_from_sim_snapshot(snapshot: &Snapshot) -> Bl2HudState {
         snapshot.status_toast.as_deref(),
         snapshot.injured_tip.as_deref(),
         snapshot.interact_prompt.as_deref(),
-    )
+    );
+    if let Some((cur, max)) = snapshot.grenade_counts {
+        state.grenades = cur.min(max);
+        state.grenades_max = max;
+    }
+    state
 }
 
 /// Pushes host stand-in gameplay HUD variables into `movie` on `player` (**UNVERIFIED** in the running game).
@@ -558,10 +563,23 @@ struct DiscreteHudKey {
     hit_side: Option<char>,
     level_up_count: u32,
     show_minimap: bool,
+    skill_class_icon: HudVaultHunterIcon,
+    skill_class_active_frame: Option<u32>,
+    skill_class_buff_count: usize,
+    skill_class_shield_break: bool,
 }
 
 impl DiscreteHudKey {
+    #[cfg(test)]
     fn from_state(state: &Bl2HudState, hud: Option<&HudSnapshot>) -> Self {
+        Self::from_state_with_overlay(state, hud, None)
+    }
+
+    fn from_state_with_overlay(
+        state: &Bl2HudState,
+        hud: Option<&HudSnapshot>,
+        overlay: Option<&Bl2HudSkillClassOverlay>,
+    ) -> Self {
         let hp_fill = if state.max_health.is_finite() && state.max_health > 0.0 {
             state.health / state.max_health
         } else {
@@ -618,6 +636,12 @@ impl DiscreteHudKey {
             hit_side: state.hit_side,
             level_up_count: state.level_up_count,
             show_minimap: state.show_minimap,
+            skill_class_icon: overlay.map_or(HudVaultHunterIcon::Siren, |o| o.class_icon),
+            skill_class_active_frame: overlay
+                .and_then(|o| o.action_skill_active_frac)
+                .map(bar_frame_down),
+            skill_class_buff_count: overlay.map_or(0, |o| o.active_buffs.len().min(5)),
+            skill_class_shield_break: overlay.is_some_and(|o| o.shield_breaking_pulse),
         }
     }
 }
@@ -929,6 +953,11 @@ pub struct WindowedUiLayer {
     pending_movies: Vec<MovieDescriptor>,
     pending_bl2_hud: Option<PendingBl2Hud>,
     bl2_hud: Option<Bl2HudDriver>,
+    hud_skill_class_overlay: Option<Bl2HudSkillClassOverlay>,
+    selected_vault_hunter: VaultHunterId,
+    cooked_dir: Option<PathBuf>,
+    status_swf_bytes: Option<Vec<u8>>,
+    status_base_virtual_assets: Option<BTreeMap<String, Vec<u8>>>,
     pending_bl2_inventory: Option<PendingBl2Inventory>,
     bl2_inventory: Option<Bl2InventoryDriver>,
     inventory_movie: Option<MovieHandle>,
@@ -1010,6 +1039,11 @@ impl WindowedUiLayer {
             pending_movies: Vec::new(),
             pending_bl2_hud: None,
             bl2_hud: None,
+            hud_skill_class_overlay: None,
+            selected_vault_hunter: VaultHunterId::Siren,
+            cooked_dir: None,
+            status_swf_bytes: None,
+            status_base_virtual_assets: None,
             pending_bl2_inventory: None,
             bl2_inventory: None,
             inventory_movie: None,
@@ -1112,8 +1146,77 @@ impl WindowedUiLayer {
 
     /// Sets or replaces the queued native `UI_StatusMenu.StatusMenu` bundle (loaded lazily on first open).
     pub fn set_bl2_inventory(&mut self, bundle: StatusMenuSwfBundle) {
+        self.status_swf_bytes = Some(bundle.status_menu_swf.clone());
+        self.status_base_virtual_assets = Some(bundle.virtual_assets.clone());
         let descriptor = MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", bundle.status_menu_swf);
         self.set_bl2_inventory_movie(descriptor, bundle.virtual_assets);
+    }
+
+    /// Configures the installed `CookedPCConsole` directory so runtime Vault Hunter class selection can
+    /// re-extract the active class's native skill tree on demand (lane WD-INT; **UNVERIFIED**).
+    pub fn with_cooked_dir(mut self, cooked: PathBuf) -> Self {
+        self.cooked_dir = Some(cooked);
+        self
+    }
+
+    /// Updates the pending [`Bl2HudSkillClassOverlay`] applied onto [`Bl2HudDriver`] (6-Vault-Hunter
+    /// class icon, active ability drain, kill-skill/action-skill buff slots, and shield-break pulse;
+    /// lane WD-INT / WD7, **UNVERIFIED** live for non-Siren classes).
+    pub fn set_hud_skill_class_overlay(&mut self, overlay: Option<Bl2HudSkillClassOverlay>) {
+        if self.hud_skill_class_overlay != overlay {
+            if let Some(driver) = self.bl2_hud.as_mut() {
+                if let Some(ref ov) = overlay {
+                    driver.apply_skill_class_state(ov);
+                } else {
+                    driver.clear_skill_class_state();
+                }
+            }
+            self.hud_skill_class_overlay = overlay;
+            self.hud_cache.cadence.invalidate();
+        }
+    }
+
+    /// Current active Vault Hunter class ID tracked for Skills tab extraction (lane WD-INT; **UNVERIFIED**).
+    pub const fn selected_vault_hunter(&self) -> VaultHunterId {
+        self.selected_vault_hunter
+    }
+
+    /// Switches the Skills tab's loaded skill tree when the player selects another Vault Hunter class
+    /// (cleanly keeping the existing Siren tree as fallback when installed class packages are absent or
+    /// synthetic; lane WD-INT, **UNVERIFIED**).
+    pub fn switch_vault_hunter_skill_tree(&mut self, hunter: VaultHunterId) -> bool {
+        if hunter == self.selected_vault_hunter {
+            return false;
+        }
+        self.selected_vault_hunter = hunter;
+        let Some(cooked) = self.cooked_dir.as_deref() else {
+            return false;
+        };
+        let Ok(bundle) = ow_assets::skill_tree::extract_vault_hunter_skill_tree(cooked, hunter) else {
+            return false;
+        };
+        let level = self.status_tabs.skills.player_level().max(1);
+        self.status_tabs.skills = MayaSkillTreeState::from_skill_tree_bundle(&bundle, level);
+        if let (Some(swf_bytes), Some(base_assets)) = (
+            self.status_swf_bytes.as_ref(),
+            self.status_base_virtual_assets.as_ref(),
+        ) {
+            let mut merged_assets = base_assets.clone();
+            merged_assets.extend(bundle.virtual_assets.clone());
+            // Unload any previously booted class skills movie so the next Skills open boots the new class cleanly.
+            if let (Some(player), Some(old_handle)) = (self.player.as_mut(), self.skills_movie.take()) {
+                let _ = player.close(old_handle, true);
+            }
+            self.bl2_skills = None;
+            self.cached_skills_layer = None;
+            self.set_bl2_skills_movie(
+                MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf_bytes.clone()),
+                merged_assets,
+                &bundle,
+            );
+            self.hud_cache.invalidate();
+        }
+        true
     }
 
     /// Builder variant of [`Self::set_bl2_inventory_movie`] (usable with synthetic fixtures in tests).
@@ -3319,9 +3422,10 @@ impl WindowedUiLayer {
                 DiscreteInventoryKey::from_view_and_tabs(inv_view, combined_hover, &self.status_tabs),
             ))
         } else {
-            Some(DiscreteUiKey::Hud(
-                bl2_state.map(|state| DiscreteHudKey::from_state(state, hud)),
-            ))
+            let skill_ov = self.hud_skill_class_overlay.as_ref();
+            Some(DiscreteUiKey::Hud(bl2_state.map(|state| {
+                DiscreteHudKey::from_state_with_overlay(state, hud, skill_ov)
+            })))
         };
 
         let presentation = self.inventory_presentation;
@@ -3465,9 +3569,13 @@ impl WindowedUiLayer {
             } else if let Some(driver) = self.bl2_hud.as_mut()
                 && driver.movie() == handle
                 && let Some(state) = bl2_state
-                && let Err(e) = driver.sync_after_advance(player, state, advance_dt)
             {
-                self.last_error.get_or_insert_with(|| e.to_string());
+                if let Some(ref ov) = self.hud_skill_class_overlay {
+                    driver.apply_skill_class_state(ov);
+                }
+                if let Err(e) = driver.sync_after_advance(player, state, advance_dt) {
+                    self.last_error.get_or_insert_with(|| e.to_string());
+                }
             }
             match player.render_to_texture_with_generation(handle) {
                 Ok((texture, texture_gen)) => {

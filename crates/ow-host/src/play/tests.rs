@@ -6057,3 +6057,598 @@ fn wab_int_r1_front_end_save_semantics_and_mouse_fast_warp_toggle() {
     assert_eq!(sim_cont.player_level, 19);
     assert_eq!(sim_cont.front_end_menu.selected_class, VaultHunterClass::Commando);
 }
+
+// =================================================================================================
+// Lane WD-INT synthetic unit tests (AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED stand-ins)
+// =================================================================================================
+
+#[test]
+fn wd_int_grenade_throw_detonates_with_aoe_hitmarker_xp_and_audio_cues() {
+    use crate::audio::cues::PlayAudioCue;
+    use crate::inventory::{GearItem, GearSlotKind, GearStatRow, InventoryState};
+    use crate::sanctuary_slice::{SanctuaryRangeCombatState, SanctuaryRangeCombatant};
+
+    // Synthetic inventory with a short-fuse Homing fire grenade mod so detonation steers cleanly onto target.
+    let mut inv = InventoryState::new();
+    inv.equipped_gear[GearSlotKind::GrenadeMod.index()] = Some(GearItem::new(
+        7001,
+        GearSlotKind::GrenadeMod,
+        "Synthetic Homing Fire Burst",
+        "Torgue",
+        "Rare",
+        8,
+        240,
+        vec![
+            GearStatRow::new("damage", "Grenade Damage", 280.0, "280", 0, Some(true)),
+            GearStatRow::new("radius", "Blast Radius", 420.0, "420", 0, Some(true)),
+            GearStatRow::new("fuse", "Fuse Time", 0.35, "0.35", 2, Some(false)),
+        ],
+        Some("Homing".into()),
+    ));
+
+    let mut range = SanctuaryRangeCombatState::empty();
+    let mut enemy = SanctuaryRangeCombatant::new_hostile_skirmisher([240.0, 0.0, 44.0]);
+    enemy.hp = 100.0;
+    enemy.max_hp = 100.0;
+    enemy.attack_damage = 0.0;
+    range.spawn_combatant(enemy);
+
+    let level_pawn = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0));
+    let mut sim = PlayWorld::new(world(), level_pawn, None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_inventory(inv)
+        .with_sanctuary_range(range);
+
+    assert_eq!(sim.grenade_count(), 3);
+    let throw_cmd = HostCommand::PlayActions(PlayActions {
+        grenade_throw: true,
+        ..PlayActions::default()
+    });
+    let s1 = sim.step(&[throw_cmd], FRAME_60).unwrap();
+    assert_eq!(sim.grenade_count(), 2, "G throw must decrement grenade count");
+    assert_eq!(s1.grenade_counts, Some((2, 3)));
+    assert!(
+        s1.extra_audio_cues.contains(&PlayAudioCue::GrenadeThrow),
+        "grenade throw must emit PlayAudioCue::GrenadeThrow"
+    );
+    assert!(
+        !s1.active_grenades.is_empty(),
+        "thrown grenade must appear in Snapshot::active_grenades"
+    );
+    assert!(
+        s1.combat_viewmodel_pose.grenade_t > 0.0,
+        "throwing a grenade must drive combat_viewmodel_pose.grenade_t"
+    );
+
+    // Advance past the 0.25 s fuse so Longbow detonates in front of the player (enemy at X=300).
+    let mut saw_explosion_cue = false;
+    let mut saw_burst = false;
+    let mut saw_hitmarker = false;
+    let mut saw_xp_popup = false;
+    for _ in 0..30 {
+        let snap = sim.step(&[], FRAME_60).unwrap();
+        if snap.extra_audio_cues.contains(&PlayAudioCue::GrenadeExplosion) {
+            saw_explosion_cue = true;
+        }
+        if !snap.elemental_bursts.is_empty() {
+            saw_burst = true;
+        }
+        if snap.hitmarker.is_some() {
+            saw_hitmarker = true;
+        }
+        if !snap.xp_popups.is_empty() {
+            saw_xp_popup = true;
+        }
+    }
+    assert!(saw_explosion_cue, "detonation must emit PlayAudioCue::GrenadeExplosion");
+    assert!(saw_burst, "detonation must emit elemental burst VFX");
+    assert!(saw_hitmarker, "grenade AoE hit must trigger reticle hitmarker");
+    assert!(saw_xp_popup, "grenade kill must emit +XP popup");
+    assert!(
+        !sim.sanctuary_range().combatants()[0].alive,
+        "enemy inside blast radius must be killed by grenade AoE"
+    );
+
+    // Throwing when at 0 grenades must be refused cleanly.
+    for _ in 0..3 {
+        let _ = sim.step(&[throw_cmd], FRAME_60).unwrap();
+    }
+    assert_eq!(sim.grenade_count(), 0);
+    let refused = sim.step(&[throw_cmd], FRAME_60).unwrap();
+    assert!(
+        !refused.extra_audio_cues.contains(&PlayAudioCue::GrenadeThrow),
+        "grenade throw must be refused cleanly at 0 grenades"
+    );
+}
+
+#[test]
+fn wd_int_melee_strike_deals_level_and_roid_scaled_damage_stagger_and_cues() {
+    use crate::audio::cues::PlayAudioCue;
+    use crate::inventory::{GearItem, GearSlotKind, GearStatRow, InventoryState};
+    use crate::sanctuary_slice::{SanctuaryRangeCombatState, SanctuaryRangeCombatant};
+
+    let mut inv = InventoryState::new();
+    inv.equipped_gear[GearSlotKind::Shield.index()] = Some(GearItem::new(
+        7002,
+        GearSlotKind::Shield,
+        "Synthetic Maylay Roid Shield",
+        "Bandit",
+        "Rare",
+        8,
+        300,
+        vec![
+            GearStatRow::new("capacity", "Capacity", 120.0, "120", 0, Some(true)),
+            GearStatRow::new("rechargerate", "Recharge Rate", 15.0, "15", 0, Some(true)),
+            GearStatRow::new("rechargedelay", "Recharge Delay", 6.0, "6.0", 1, Some(false)),
+            GearStatRow::new("roiddamage", "Roid Damage", 95.0, "+95", 0, Some(true)),
+        ],
+        None,
+    ));
+
+    let mut range = SanctuaryRangeCombatState::empty();
+    let mut enemy = SanctuaryRangeCombatant::new_hostile_skirmisher([120.0, 0.0, 44.0]);
+    enemy.hp = 500.0;
+    enemy.max_hp = 500.0;
+    enemy.attack_damage = 0.0;
+    range.spawn_combatant(enemy);
+
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_inventory(inv)
+        .with_sanctuary_range(range);
+    // Deplete shield so Roid melee bonus (+95) activates.
+    sim.damage_host_shield(500.0);
+    assert_eq!(sim.host_shield(), 0.0);
+
+    let melee_cmd = HostCommand::PlayActions(PlayActions {
+        melee: true,
+        ..PlayActions::default()
+    });
+    let s1 = sim.step(&[melee_cmd], FRAME_60).unwrap();
+    assert!(
+        s1.extra_audio_cues.contains(&PlayAudioCue::MeleeSwing),
+        "melee trigger must emit PlayAudioCue::MeleeSwing"
+    );
+    assert!(
+        s1.combat_viewmodel_pose.melee_t > 0.0,
+        "melee swing must drive combat_viewmodel_pose.melee_t"
+    );
+
+    let mut saw_impact = false;
+    let mut saw_hitmarker = false;
+    let mut saw_stagger = false;
+    for _ in 0..10 {
+        let snap = sim.step(&[], FRAME_60).unwrap();
+        if snap.extra_audio_cues.contains(&PlayAudioCue::MeleeImpact) {
+            saw_impact = true;
+        }
+        if snap.hitmarker.is_some() {
+            saw_hitmarker = true;
+        }
+        if sim.sanctuary_range().combatants()[0].is_staggered() {
+            saw_stagger = true;
+        }
+    }
+    assert!(saw_impact, "melee strike in range must emit PlayAudioCue::MeleeImpact");
+    assert!(saw_hitmarker, "melee strike hit must trigger reticle hitmarker");
+    assert!(saw_stagger, "melee strike must stagger target combatant");
+    let dealt = 500.0 - sim.sanctuary_range().combatants()[0].hp;
+    assert!(
+        dealt > 120.0,
+        "expected level-scaled melee + 95 Roid bonus (> 120 dmg), got {dealt}"
+    );
+}
+
+#[test]
+fn wd_int_ads_smoothly_zooms_fov_tightens_spread_and_updates_viewmodel_pose() {
+    use crate::play::script::parse_play_script;
+
+    let script = parse_play_script("ads_on\nwait 0.25\nads_off\nwait 0.25\n").unwrap();
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_fov_deg(90.0)
+        .with_play_script(script);
+
+    let base_fov = sim.effective_fov_deg();
+    assert!((base_fov - 90.0).abs() < 1e-3);
+    assert!((sim.ads_state().spread_multiplier() - 1.0).abs() < 1e-4);
+
+    // Step through ads_on + 0.25s wait (16 ticks).
+    let mut max_ads_blend = 0.0f32;
+    let mut min_fov = 90.0f32;
+    let mut min_spread_mult = 1.0f32;
+    for _ in 0..16 {
+        let snap = sim.step(&[], FRAME_60).unwrap();
+        max_ads_blend = max_ads_blend.max(snap.combat_viewmodel_pose.ads_blend);
+        if let Some(fov) = snap.effective_fov_deg {
+            min_fov = min_fov.min(fov);
+        }
+        min_spread_mult = min_spread_mult.min(sim.ads_state().spread_multiplier());
+    }
+    assert!(max_ads_blend > 0.95, "ADS blend must smoothly reach ~1.0 (got {max_ads_blend})");
+    assert!(min_fov < 72.0, "ADS must smoothly narrow camera FOV from 90 deg (got {min_fov})");
+    assert!(
+        min_spread_mult < 0.35,
+        "ADS must tighten spread_multiplier toward 0.28 (got {min_spread_mult})"
+    );
+
+    // Step through ads_off + 0.25s wait to confirm smooth return to hip-fire.
+    let mut last_snap = Snapshot::default();
+    for _ in 0..20 {
+        last_snap = sim.step(&[], FRAME_60).unwrap();
+    }
+    assert!(
+        last_snap.combat_viewmodel_pose.ads_blend < 0.01,
+        "ads_off must return ads_blend to 0.0"
+    );
+    assert!(
+        last_snap.effective_fov_deg.is_none(),
+        "returning to hip-fire must clear Snapshot::effective_fov_deg"
+    );
+}
+
+#[test]
+fn wd_int_interactive_chest_opening_spawns_3d_drops_emits_cue_and_refuses_double_open() {
+    use crate::audio::cues::PlayAudioCue;
+    use crate::interact::{LootContainerKind, LootContainerPlacement, LootContainerRegistry};
+    use crate::play::script::parse_play_script;
+
+    // 1. Live aim + [E] interact flow (grounded pawn at yaw 0 facing a Red Weapon Chest 150 UU ahead).
+    let level_pawn = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0));
+    let reg = LootContainerRegistry::from_placements([LootContainerPlacement {
+        object_path: "SynthMap.RedWeaponChest_0".into(),
+        kind: LootContainerKind::RedWeaponChest,
+        pos: [150.0, 0.0, 86.0],
+        yaw_rad: std::f32::consts::PI,
+    }]);
+    let mut sim = PlayWorld::new(world(), level_pawn, None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_loot_containers(reg);
+
+    let s_aim = sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(
+        s_aim.interact_prompt.as_deref(),
+        Some("[E] OPEN RED WEAPON CHEST"),
+        "aiming at closed WD2 container must surface [E] OPEN prompt"
+    );
+
+    let s_open = sim
+        .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
+        .unwrap();
+    assert!(
+        s_open.extra_audio_cues.contains(&PlayAudioCue::ChestOpen),
+        "opening WD2 container must emit PlayAudioCue::ChestOpen"
+    );
+    assert!(
+        s_open.world_audio_cues.contains(&WorldAudioCue::ChestOpen),
+        "opening WD2 container must emit WorldAudioCue::ChestOpen"
+    );
+    assert!(
+        !sim.loot().pickups().is_empty(),
+        "opening WD2 container must spawn real 3D pop-out LootPickup drops"
+    );
+    assert_eq!(s_open.status_toast.as_deref(), Some("OPENED RED WEAPON CHEST"));
+
+    let drop_count_after_first = sim.loot().pickups().len();
+    let s_second = sim
+        .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
+        .unwrap();
+    assert!(
+        !s_second.extra_audio_cues.contains(&PlayAudioCue::ChestOpen),
+        "already-open container must refuse double-open"
+    );
+    assert!(
+        sim.loot().pickups().len() <= drop_count_after_first,
+        "double-open refusal must never spawn additional drops (a second E may only collect an existing drop)"
+    );
+
+    // 2. Deterministic play-script `open_chest` directive with empty registry falls back cleanly.
+    let script = parse_play_script("open_chest\nwait 0.1\n").unwrap();
+    let mut sim_script =
+        PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+            .with_play_script(script);
+    let s_sc = sim_script.step(&[], FRAME_60).unwrap();
+    assert!(s_sc.extra_audio_cues.contains(&PlayAudioCue::ChestOpen));
+    assert!(!sim_script.loot().pickups().is_empty());
+}
+
+#[test]
+fn wd_int_multi_class_switching_updates_hud_icon_and_activates_6class_action_skills() {
+    use crate::audio::cues::PlayAudioCue;
+    use crate::hud_movie::HudVaultHunterIcon;
+    use crate::overlay::MinimapBlipKind;
+    use crate::play::script::parse_play_script;
+    use crate::sanctuary_slice::{
+        ActiveActionSkillKind, SanctuaryRangeCombatState, SanctuaryRangeCombatant,
+    };
+
+    // 1. Axton (Commando): Sabre Turret deploys, emits TurretOrCompanion minimap blip, and auto-fires.
+    let mut range = SanctuaryRangeCombatState::empty();
+    let mut enemy = SanctuaryRangeCombatant::new_hostile_skirmisher([400.0, 0.0, 44.0]);
+    enemy.hp = 200.0;
+    enemy.max_hp = 200.0;
+    enemy.attack_damage = 0.0;
+    range.spawn_combatant(enemy);
+
+    let script = parse_play_script("select_class axton\nphaselock\nwait 0.8\n").unwrap();
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_sanctuary_range(range)
+        .with_play_script(script);
+
+    let s1 = sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(
+        s1.hud_skill_class.as_ref().map(|o| o.class_icon),
+        Some(HudVaultHunterIcon::Commando)
+    );
+    let s2 = sim.step(&[], FRAME_60).unwrap();
+    assert!(
+        s2.extra_audio_cues
+            .contains(&PlayAudioCue::ActionSkillTurretDeploy),
+        "Commando F must emit ActionSkillTurretDeploy"
+    );
+    assert_eq!(sim.action_skill().kind, ActiveActionSkillKind::SabreTurret);
+    assert!(sim.action_skill().is_active());
+    assert!(
+        s2.hud_skill_class
+            .as_ref()
+            .and_then(|o| o.action_skill_active_frac)
+            .is_some(),
+        "active Sabre Turret must populate HUD active drain bar"
+    );
+    assert!(
+        s2.minimap
+            .as_ref()
+            .is_some_and(|m| m.blips.iter().any(|b| b.kind == MinimapBlipKind::TurretOrCompanion)),
+        "deployed Sabre Turret must appear on rotating minimap"
+    );
+    for _ in 0..40 {
+        let _ = sim.step(&[], FRAME_60).unwrap();
+    }
+    assert!(
+        sim.sanctuary_range().combatants()[0].hp < 200.0,
+        "Sabre Turret must autonomously fire and damage nearby enemies"
+    );
+
+    // 2. Zer0 (Assassin): Decepti0n enters stealth and plays ActionSkillCloak.
+    let script_zero = parse_play_script("select_class zero\nphaselock\nwait 0.2\n").unwrap();
+    let mut sim_zero =
+        PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+            .with_play_script(script_zero);
+    let sz1 = sim_zero.step(&[], FRAME_60).unwrap();
+    assert_eq!(
+        sz1.hud_skill_class.as_ref().map(|o| o.class_icon),
+        Some(HudVaultHunterIcon::Assassin)
+    );
+    let sz2 = sim_zero.step(&[], FRAME_60).unwrap();
+    assert!(sz2.extra_audio_cues.contains(&PlayAudioCue::ActionSkillCloak));
+    assert!(sim_zero.action_skill().stealth_active());
+
+    // 3. Salvador (Gunzerker): Gunzerking activates buff slot & instant heal.
+    let script_sal = parse_play_script("select_class salvador\nphaselock\nwait 0.2\n").unwrap();
+    let mut sim_sal =
+        PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+            .with_host_health(40.0, 200.0)
+            .with_play_script(script_sal);
+    let ss1 = sim_sal.step(&[], FRAME_60).unwrap();
+    assert_eq!(
+        ss1.hud_skill_class.as_ref().map(|o| o.class_icon),
+        Some(HudVaultHunterIcon::Gunzerker)
+    );
+    let ss2 = sim_sal.step(&[], FRAME_60).unwrap();
+    assert!(sim_sal.action_skill().is_dual_wielding());
+    assert!(
+        sim_sal.host_health() > 100.0,
+        "Gunzerking activation must grant 50% instant heal"
+    );
+    assert!(
+        ss2.hud_skill_class
+            .as_ref()
+            .is_some_and(|o| o.active_buffs.iter().any(|b| b.label == "GUNZERKING")),
+        "Gunzerking must populate HUD buff badge"
+    );
+}
+
+#[test]
+fn wd_int_outdoor_map_auto_spawns_encounters_and_populates_minimap_blips() {
+    use crate::overlay::MinimapBlipKind;
+
+    // Sanctuary_P stays a clean hub with 0 unsolicited enemies.
+    let mut hub = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_map_name("Sanctuary_P");
+    let _ = hub.step(&[], FRAME_60).unwrap();
+    assert!(
+        hub.sanctuary_range().combatants().is_empty(),
+        "Sanctuary_P must not auto-spawn unsolicited combat encounters"
+    );
+
+    // Outdoor Ice_P auto-spawns Bullymong + Bandit encounters and populates minimap Enemy blips.
+    let mut ice = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_map_name("Ice_P");
+    let snap = ice.step(&[], FRAME_60).unwrap();
+    assert!(
+        !ice.sanctuary_range().combatants().is_empty(),
+        "Ice_P must auto-spawn outdoor encounter enemies at play start"
+    );
+    let mm = snap.minimap.as_ref().expect("minimap must be populated in Snapshot");
+    assert!(mm.visible);
+    assert_eq!(mm.area_label, "Ice_P");
+    assert!(
+        mm.blips.iter().any(|b| b.kind == MinimapBlipKind::Enemy),
+        "live outdoor enemies must appear as MinimapBlipKind::Enemy blips"
+    );
+}
+
+#[test]
+fn wd_int_shield_break_nova_and_directional_damage_arc() {
+    use crate::inventory::{GearItem, GearSlotKind, GearStatRow, InventoryState};
+    use crate::sanctuary_slice::{SanctuaryRangeCombatState, SanctuaryRangeCombatant};
+
+    let mut inv = InventoryState::new();
+    inv.equipped_gear[GearSlotKind::Shield.index()] = Some(GearItem::new(
+        7003,
+        GearSlotKind::Shield,
+        "Synthetic Fire Nova Shield",
+        "Maliwan",
+        "Rare",
+        8,
+        350,
+        vec![
+            GearStatRow::new("capacity", "Capacity", 50.0, "50", 0, Some(true)),
+            GearStatRow::new("rechargerate", "Recharge Rate", 10.0, "10", 0, Some(true)),
+            GearStatRow::new("rechargedelay", "Recharge Delay", 5.0, "5.0", 1, Some(false)),
+            GearStatRow::new("novadamage", "Nova Damage", 180.0, "180", 0, Some(true)),
+            GearStatRow::new("novaradius", "Nova Radius", 400.0, "400", 0, Some(true)),
+        ],
+        None,
+    ));
+    inv.equipped_gear[GearSlotKind::Shield.index()]
+        .as_mut()
+        .unwrap()
+        .element = Some("fire".into());
+
+    let mut range = SanctuaryRangeCombatState::empty();
+    // Place enemy directly to the player's right (+Y in UE3 Z-up when yaw == 0) within Nova radius.
+    let mut enemy = SanctuaryRangeCombatant::new_hostile_skirmisher([0.0, 200.0, 44.0]);
+    enemy.hp = 400.0;
+    enemy.max_hp = 400.0;
+    enemy.attack_damage = 65.0;
+    enemy.attack_interval_sec = 0.05;
+    enemy.attack_cooldown_sec = 0.01;
+    enemy.attack_range_uu = 500.0;
+    range.spawn_combatant(enemy);
+
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_inventory(inv)
+        .with_sanctuary_range(range);
+    assert!((sim.host_shield() - 50.0).abs() < 1e-3);
+
+    // Step 2 frames so the enemy attacks, breaks the 50-capacity Nova shield, triggers Nova burst
+    // + HUD shield_breaking_pulse, and pushes a right-side (+PI/2) directional damage arc!
+    let mut saw_nova_burst = false;
+    let mut saw_shield_pulse = false;
+    let mut saw_arc = None;
+    for _ in 0..4 {
+        let snap = sim.step(&[], FRAME_60).unwrap();
+        if !snap.elemental_bursts.is_empty() {
+            saw_nova_burst = true;
+        }
+        if snap
+            .hud_skill_class
+            .as_ref()
+            .is_some_and(|o| o.shield_breaking_pulse)
+        {
+            saw_shield_pulse = true;
+        }
+        if let Some(arc) = snap.directional_damage.first() {
+            saw_arc = Some(*arc);
+        }
+    }
+    assert!(saw_nova_burst, "shield break must trigger Nova elemental burst VFX");
+    assert!(saw_shield_pulse, "shield break must emit hud_skill_class.shield_breaking_pulse");
+    assert!(
+        sim.sanctuary_range().combatants()[0].hp < 400.0,
+        "Nova blast must damage nearby enemies"
+    );
+    let arc = saw_arc.expect("enemy attack must emit DirectionalDamageArc");
+    assert!(
+        (arc.relative_yaw_rad - std::f32::consts::FRAC_PI_2).abs() < 0.25,
+        "attacker at +Y with yaw=0 should produce ~+PI/2 right-side damage arc, got {}",
+        arc.relative_yaw_rad
+    );
+}
+
+#[test]
+fn wd_int_play_script_parses_all_new_wave_d_directives() {
+    use crate::play::script::parse_play_script;
+
+    let script = parse_play_script(
+        "grenade\nmelee\nads_on\nads_off\nopen_chest\nspawn_encounters\n\
+         select_class maya\nselect_class axton\nselect_class salvador\n\
+         select_class zero\nselect_class gaige\nselect_class krieg\n",
+    )
+    .expect("all Wave D play-script directives must parse cleanly");
+    assert_eq!(script.segments.len(), 12);
+    assert!(script.actions_for(0).grenade);
+    assert!(script.actions_for(1).melee);
+    assert!(script.actions_for(2).ads_on);
+    assert!(script.actions_for(3).ads_off);
+    assert!(script.actions_for(4).open_chest);
+    assert!(script.actions_for(5).spawn_encounters);
+    assert_eq!(script.actions_for(6).select_class, Some(VaultHunterClass::Siren));
+    assert_eq!(script.actions_for(7).select_class, Some(VaultHunterClass::Commando));
+    assert_eq!(script.actions_for(8).select_class, Some(VaultHunterClass::Gunzerker));
+    assert_eq!(script.actions_for(9).select_class, Some(VaultHunterClass::Assassin));
+    assert_eq!(script.actions_for(10).select_class, Some(VaultHunterClass::Mechromancer));
+    assert_eq!(script.actions_for(11).select_class, Some(VaultHunterClass::Psycho));
+}
+
+#[test]
+fn wd_int_r1_non_siren_hud_cooldown_krieg_speed_reset_and_pause_latch_clear() {
+    use crate::loadout::{BadassRankProfile, BadassStat};
+
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_loadout(phaselock_test_loadout());
+    let base_speed = sim.mover.params.ground_speed;
+
+    // 1. Activate Krieg Buzz Axe Rampage: speed boosts, no Maya PhaselockCast arms action, HUD shows active.
+    sim.select_vault_hunter(VaultHunterClass::Psycho);
+    let mut act = PlayActions::default();
+    act.phaselock = true;
+    let s_active = sim.step(&[HostCommand::PlayActions(act)], FRAME_60).unwrap();
+    assert_ne!(
+        s_active.arms_action,
+        Some(crate::anim::arms::ArmsAction::PhaselockCast),
+        "non-Siren action skill must not trigger Maya PhaselockCast arms/audio action"
+    );
+    let hud_active = s_active.loadout_hud.as_ref().expect("loadout hud present");
+    assert_eq!(hud_active.phaselock.state_name.as_deref(), Some("Active"));
+    assert!(
+        hud_active.phaselock_label.contains("BUZZ AXE RAMPAGE"),
+        "non-Siren HUD label should name active class skill, got {}",
+        hud_active.phaselock_label
+    );
+    assert!(
+        sim.mover.params.ground_speed > base_speed,
+        "active Buzz Axe Rampage must boost ground_speed"
+    );
+
+    // 2. Switching back to Siren (Maya) immediately resets Krieg's Rampage speed boost.
+    sim.select_vault_hunter(VaultHunterClass::Siren);
+    assert!(
+        (sim.mover.params.ground_speed - base_speed).abs() < 1e-4,
+        "switching off active Krieg back to Maya must reset ground_speed ({} vs {base_speed})",
+        sim.mover.params.ground_speed
+    );
+
+    // 3. Non-Siren HUD reflects real Cooldown state after skill ends (Zer0 Decepti0n broken on attack).
+    sim.select_vault_hunter(VaultHunterClass::Assassin);
+    let mut cast_zero = PlayActions::default();
+    cast_zero.phaselock = true;
+    let _ = sim.step(&[HostCommand::PlayActions(cast_zero)], FRAME_60).unwrap();
+    let _ = sim.action_skill.break_deception_on_attack();
+    let s_cd = sim.step(&[], FRAME_60).unwrap();
+    let hud_cd = s_cd.loadout_hud.as_ref().expect("loadout hud present");
+    assert!(hud_cd.phaselock.on_cooldown, "non-Siren HUD must report on_cooldown after Decepti0n ends");
+    assert_eq!(hud_cd.phaselock.state_name.as_deref(), Some("Cooldown"));
+    assert!(hud_cd.phaselock.cooldown_remaining.is_some_and(|r| r > 0.0));
+
+    // 4. Pause menu clears latched grenade/melee inputs so they do not fire upon resuming.
+    let before_grenades = sim.grenade_count;
+    sim.grenade_throw_latched = true;
+    sim.melee_latched = true;
+    sim.pause_menu.open = true;
+    let _ = sim.step(&[], FRAME_60).unwrap();
+    assert!(!sim.grenade_throw_latched);
+    assert!(!sim.melee_latched);
+    sim.pause_menu.open = false;
+    let _ = sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(sim.grenade_count, before_grenades, "cleared grenade latch must not fire on resume");
+
+    // 5. BadassRankProfile melee bonus is folded once into equipped_gear_stats without double-counting.
+    let mut bar = BadassRankProfile::default();
+    bar.enabled = true;
+    bar.spend_token(BadassStat::MeleeDamage);
+    sim.set_badass_rank(bar);
+    let bar_frac = sim.badass_rank.effective_bonus_fraction(BadassStat::MeleeDamage);
+    assert!(bar_frac > 0.0);
+    assert!(
+        (sim.equipped_gear_stats.melee_damage_bonus - bar_frac).abs() < 1e-5,
+        "equipped_gear_stats.melee_damage_bonus must contain BAR melee bonus once"
+    );
+}

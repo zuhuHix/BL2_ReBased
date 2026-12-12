@@ -21,6 +21,7 @@ use std::borrow::Cow;
 
 use crate::inventory_movie::StatusMenuTab;
 use crate::movement::walk::Segment;
+use crate::pause_movie::VaultHunterClass;
 use crate::play::step_seconds;
 use crate::vendor_movie::VendorMovieTab;
 
@@ -117,6 +118,20 @@ pub struct SegmentActions {
     /// Open the native Front-End Main Menu / Character Select (`TitleMenusClik.swf`) on first tick
     /// (lane WAB-INT, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
     pub front_end_open: bool,
+    /// Throw active grenade (`G`) on first tick (lane WD-INT; UNVERIFIED host stand-in).
+    pub grenade: bool,
+    /// Perform melee strike (`V`) on first tick (lane WD-INT; UNVERIFIED host stand-in).
+    pub melee: bool,
+    /// Engage Aim Down Sights (`RMB`) persistently until `ads_off` (lane WD-INT; UNVERIFIED host stand-in).
+    pub ads_on: bool,
+    /// Release Aim Down Sights (`RMB`) (lane WD-INT; UNVERIFIED host stand-in).
+    pub ads_off: bool,
+    /// Open nearest closed loot container (or spawn/open fallback chest if none in range; lane WD-INT; UNVERIFIED).
+    pub open_chest: bool,
+    /// Spawn map-appropriate outdoor/range encounters on first tick (lane WD-INT; UNVERIFIED host stand-in).
+    pub spawn_encounters: bool,
+    /// Switch active Vault Hunter class (`maya|axton|salvador|zero|gaige|krieg`; lane WD-INT; UNVERIFIED host stand-in).
+    pub select_class: Option<VaultHunterClass>,
 }
 
 impl SegmentActions {
@@ -161,6 +176,13 @@ impl SegmentActions {
             force_rerez: false,
             force_respawn_notice: false,
             front_end_open: false,
+            grenade: false,
+            melee: false,
+            ads_on: false,
+            ads_off: false,
+            open_chest: false,
+            spawn_encounters: false,
+            select_class: None,
         }
     }
 
@@ -204,6 +226,13 @@ impl SegmentActions {
             || self.force_rerez
             || self.force_respawn_notice
             || self.front_end_open
+            || self.grenade
+            || self.melee
+            || self.ads_on
+            || self.ads_off
+            || self.open_chest
+            || self.spawn_encounters
+            || self.select_class.is_some()
     }
 }
 
@@ -286,6 +315,12 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 | "force_rerez"
                 | "force_respawn_notice"
                 | "front_end_open"
+                | "grenade"
+                | "melee"
+                | "ads_on"
+                | "ads_off"
+                | "open_chest"
+                | "spawn_encounters"
         )
     {
         let mut jump = false;
@@ -335,9 +370,15 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 "force_rerez" => extra.force_rerez = true,
                 "force_respawn_notice" => extra.force_respawn_notice = true,
                 "front_end_open" => extra.front_end_open = true,
+                "grenade" => extra.grenade = true,
+                "melee" => extra.melee = true,
+                "ads_on" => extra.ads_on = true,
+                "ads_off" => extra.ads_off = true,
+                "open_chest" => extra.open_chest = true,
+                "spawn_encounters" => extra.spawn_encounters = true,
                 other => {
                     return Err(format!(
-                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, mission_*, force_down, second_wind, spawn_range_targets, give_up, vendor_open, vendor_open_weapons, vendor_open_health, pause, face_fast_travel, face_vendor, fast_travel_open, force_rerez, force_respawn_notice, front_end_open, or wait)"
+                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, mission_*, force_down, second_wind, spawn_range_targets, give_up, vendor_open, vendor_open_weapons, vendor_open_health, pause, face_fast_travel, face_vendor, fast_travel_open, force_rerez, force_respawn_notice, front_end_open, grenade, melee, ads_on, ads_off, open_chest, spawn_encounters, or wait)"
                     ));
                 }
             }
@@ -605,6 +646,51 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             SegmentActions {
                 inv_orbit_yaw_deg: yaw_deg,
                 inv_orbit_pitch_deg: pitch_deg,
+                ..SegmentActions::none()
+            },
+        )));
+    }
+    if head == "select_class" {
+        let rest: Vec<&str> = words.collect();
+        let Some(class_word) = rest.first() else {
+            return Some(Err(bad(
+                "select_class requires a Vault Hunter name (maya, axton, salvador, zero, gaige, krieg)",
+            )));
+        };
+        let class = match class_word.to_ascii_lowercase().as_str() {
+            "maya" | "siren" => VaultHunterClass::Siren,
+            "axton" | "commando" | "soldier" => VaultHunterClass::Commando,
+            "salvador" | "gunzerker" | "merc" | "mercenary" => VaultHunterClass::Gunzerker,
+            "zero" | "zer0" | "assassin" => VaultHunterClass::Assassin,
+            "gaige" | "mechromancer" | "tulip" => VaultHunterClass::Mechromancer,
+            "krieg" | "psycho" | "lilac" => VaultHunterClass::Psycho,
+            _ => {
+                return Some(Err(bad(
+                    "select_class must be one of maya, axton, salvador, zero, gaige, krieg",
+                )));
+            }
+        };
+        let (seconds, name_words) = if let Some(sec_word) = rest.get(1)
+            && let Ok(secs) = sec_word.parse::<f64>()
+        {
+            if !(secs.is_finite() && secs >= 0.0) {
+                return Some(Err(bad("seconds must be finite and >= 0")));
+            }
+            (secs, &rest[2..])
+        } else {
+            (step_seconds(), &rest[1..])
+        };
+        let name = if name_words.is_empty() {
+            format!("select_class {}", class_word.to_ascii_lowercase())
+        } else {
+            name_words.join(" ")
+        };
+        let mut seg = Segment::new("", seconds, 0.0, 0.0, false, 0);
+        seg.name = Cow::Owned(name);
+        return Some(Ok((
+            seg,
+            SegmentActions {
+                select_class: Some(class),
                 ..SegmentActions::none()
             },
         )));
@@ -946,6 +1032,66 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             "front_end_open",
             SegmentActions {
                 front_end_open: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "grenade" => (
+            "grenade",
+            SegmentActions {
+                grenade: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "melee" => (
+            "melee",
+            SegmentActions {
+                melee: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "ads_on" => (
+            "ads_on",
+            SegmentActions {
+                ads_on: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "ads_off" => (
+            "ads_off",
+            SegmentActions {
+                ads_off: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "open_chest" => (
+            "open_chest",
+            SegmentActions {
+                open_chest: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "spawn_encounters" => (
+            "spawn_encounters",
+            SegmentActions {
+                spawn_encounters: true,
                 ..SegmentActions::none()
             },
             false,
