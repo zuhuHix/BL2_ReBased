@@ -420,3 +420,672 @@ fn sanctuary_load_digest_on_the_installed_game() {
     std::fs::write(out.join(format!("{tag}.txt")), &r).expect("the report");
     print!("{r}");
 }
+
+// ------------------------------------------------------------------------------------------ WC2 outdoor map readiness
+
+/// RAII temp-directory guard for synthetic multi-map tests (AGENTS.md rule 9).
+struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Resolves the local Borderlands 2 installation from `OW_BL2_ROOT` / `OPENWILLOW_BL2` or standard Steam paths.
+fn resolve_local_bl2_install() -> crate::Install {
+    if let Some(root) = std::env::var_os("OW_BL2_ROOT").or_else(|| std::env::var_os("OPENWILLOW_BL2")) {
+        return crate::find_install(Path::new(&root))
+            .unwrap_or_else(|e| panic!("invalid BL2 install at {:?}: {e}", root));
+    }
+    for candidate in [
+        r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2",
+        r"D:\SteamLibrary\steamapps\common\Borderlands 2",
+        r"C:\SteamLibrary\steamapps\common\Borderlands 2",
+    ] {
+        if let Ok(install) = crate::find_install(Path::new(candidate)) {
+            return install;
+        }
+    }
+    panic!("set OW_BL2_ROOT (or OPENWILLOW_BL2) to the local Borderlands 2 install folder");
+}
+
+fn aabb_is_finite(min: [f32; 3], max: [f32; 3]) -> bool {
+    min.iter().all(|v| v.is_finite())
+        && max.iter().all(|v| v.is_finite())
+        && min[0] <= max[0]
+        && min[1] <= max[1]
+        && min[2] <= max[2]
+}
+
+fn extend_aabb(acc: &mut Option<([f32; 3], [f32; 3])>, bounds: ([f32; 3], [f32; 3])) {
+    *acc = Some(match *acc {
+        Some(prev) => crate::draw::union_aabb(prev, bounds),
+        None => bounds,
+    });
+}
+
+/// Verifies every mesh vertex and every batch world transform in `plan` produces finite bounds, returning the
+/// combined world-space AABB across all drawn instances.
+fn verify_draw_plan_bounds(plan: &crate::draw::DrawPlan) -> Result<Option<([f32; 3], [f32; 3])>, String> {
+    let mut mesh_bounds: Vec<Option<([f32; 3], [f32; 3])>> = Vec::with_capacity(plan.meshes.len());
+    for (mesh_idx, mesh) in plan.meshes.iter().enumerate() {
+        for (v_idx, v) in mesh.vertices.iter().enumerate() {
+            if !v.position.iter().all(|c| c.is_finite()) {
+                return Err(format!(
+                    "mesh[{mesh_idx}] '{}' vertex {v_idx} has non-finite position {:?}",
+                    mesh.path, v.position
+                ));
+            }
+        }
+        let local = mesh.local_bounds();
+        if let Some((lo, hi)) = local
+            && !aabb_is_finite(lo, hi)
+        {
+            return Err(format!(
+                "mesh[{mesh_idx}] '{}' has invalid local bounds {lo:?}..{hi:?}",
+                mesh.path
+            ));
+        }
+        mesh_bounds.push(local);
+    }
+
+    let mut world_bounds: Option<([f32; 3], [f32; 3])> = None;
+    for (batch_idx, batch) in plan.batches.iter().enumerate() {
+        if batch.instances.is_empty() {
+            continue;
+        }
+        let mesh_idx = batch.key.mesh as usize;
+        let local = mesh_bounds.get(mesh_idx).copied().flatten().ok_or_else(|| {
+            format!("batch[{batch_idx}] references mesh {mesh_idx} without finite local bounds")
+        })?;
+        let bounds = crate::draw::instances_world_bounds(Some(local), &batch.instances).ok_or_else(|| {
+            format!(
+                "batch[{batch_idx}] (mesh {mesh_idx}, {} instances) produced non-finite world bounds",
+                batch.instances.len()
+            )
+        })?;
+        if !aabb_is_finite(bounds.0, bounds.1) {
+            return Err(format!(
+                "batch[{batch_idx}] produced invalid world bounds {:?}..{:?}",
+                bounds.0, bounds.1
+            ));
+        }
+        extend_aabb(&mut world_bounds, bounds);
+    }
+    Ok(world_bounds)
+}
+
+/// Verifies that decoded `SceneLights` fields contain no NaN or infinite values.
+fn verify_scene_lights_finite(lights: &crate::lighting::SceneLights) -> Result<(), String> {
+    if let Some(sun) = &lights.sun
+        && (!sun.color.iter().all(|c| c.is_finite()) || !sun.brightness.is_finite())
+    {
+        return Err(format!("non-finite sun light in {}: {:?}", sun.path, sun));
+    }
+    if let Some(sky) = &lights.sky
+        && (!sky.color.iter().all(|c| c.is_finite())
+            || !sky.brightness.is_finite()
+            || !sky.lower_color.iter().all(|c| c.is_finite())
+            || !sky.lower_brightness.is_finite())
+    {
+        return Err(format!("non-finite sky light in {}: {:?}", sky.path, sky));
+    }
+    for (idx, light) in lights.dynamic_lights.iter().enumerate() {
+        if !light.is_valid() {
+            return Err(format!(
+                "invalid/non-finite dynamic light[{idx}] '{}': {:?}",
+                light.path, light
+            ));
+        }
+    }
+    if let Some(fog) = &lights.height_fog
+        && (!fog.height.is_finite()
+            || !fog.color.iter().all(|c| c.is_finite())
+            || !fog.brightness.is_finite()
+            || !fog.density.is_finite()
+            || !fog.start_distance.is_finite()
+            || !fog.extinction_distance.is_finite())
+    {
+        return Err(format!("non-finite height fog in {}: {:?}", fog.path, fog));
+    }
+    if let Some(pp) = &lights.post_process {
+        let s = pp.sanitized();
+        if !s.bloom_scale.is_finite()
+            || !s.bloom_threshold.is_finite()
+            || !s.bloom_tint.iter().all(|c| c.is_finite())
+            || !s.tonemapper_scale.is_finite()
+            || !s.desaturation.is_finite()
+            || !s.shadows.iter().all(|c| c.is_finite())
+            || !s.mid_tones.iter().all(|c| c.is_finite())
+            || !s.high_lights.iter().all(|c| c.is_finite())
+        {
+            return Err(format!("non-finite sanitized post-process settings: {:?}", s));
+        }
+    }
+    Ok(())
+}
+
+/// Lane WC2-OUTDOOR-MAP-READINESS (AI-assisted: Antigravity / Gemini 4 Neon).
+///
+/// Synthetic multi-map Fast Travel readiness sanity test (AGENTS.md rule 9): verifies
+/// `resolve_travel_map_package`, `plan_fast_travel_transition`, and `discover_installed_travel_destinations`
+/// across synthetic `SouthernShelf_P`, `Ice_P`, `Glacial_P`, and `Sanctuary_P` packages.
+#[test]
+fn synthetic_outdoor_multimap_travel_readiness() {
+    use crate::fast_travel_station::{
+        discover_installed_travel_destinations, plan_fast_travel_transition, resolve_travel_map_package,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "ow-host-wc2-outdoor-readiness-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("synthetic cooked dir");
+    let _guard = TempDirGuard(dir.clone());
+
+    let core_maps = [
+        ("Sanctuary_P", "GD_FastTravelStations.Sanctuary", "Sanctuary"),
+        (
+            "SouthernShelf_P",
+            "GD_FastTravelStations.SouthernShelf",
+            "SouthernShelf",
+        ),
+        (
+            "Ice_P",
+            "GD_FastTravelStations.ThreeHornsDivide",
+            "ThreeHornsDivide",
+        ),
+        (
+            "Glacial_P",
+            "GD_FastTravelStations.WindshearWaste",
+            "WindshearWaste",
+        ),
+    ];
+
+    for (map_pkg, _, _) in core_maps {
+        std::fs::write(dir.join(format!("{map_pkg}.upk")), b"").expect("write synthetic upk");
+    }
+
+    // 1. resolve_travel_map_package resolves canonical names both with and without cooked_dir.
+    for (expected_pkg, loc_id, outpost) in core_maps {
+        let on_disk = resolve_travel_map_package(loc_id, outpost, Some(&dir))
+            .unwrap_or_else(|| panic!("resolve_travel_map_package failed for {loc_id} / {outpost}"));
+        assert_eq!(on_disk.map_package_name, expected_pkg);
+        assert!(on_disk.installed, "{expected_pkg} must be marked installed");
+        assert!(
+            on_disk.upk_path.as_ref().is_some_and(|p| p.is_file()),
+            "{expected_pkg} upk_path must exist on disk"
+        );
+
+        let by_stem = resolve_travel_map_package(expected_pkg, "", Some(&dir))
+            .unwrap_or_else(|| panic!("resolve_travel_map_package failed for raw stem {expected_pkg}"));
+        assert_eq!(by_stem.map_package_name, expected_pkg);
+        assert!(by_stem.installed);
+
+        let offline = resolve_travel_map_package(loc_id, outpost, None)
+            .unwrap_or_else(|| panic!("offline resolve failed for {loc_id}"));
+        assert_eq!(offline.map_package_name, expected_pkg);
+        assert!(!offline.installed);
+        assert!(offline.upk_path.is_none());
+    }
+
+    // 2. plan_fast_travel_transition handles cross-map and same-map transitions across all 4 maps.
+    for &(from_map, _, _) in &core_maps {
+        for &(to_map, to_loc, to_outpost) in &core_maps {
+            let plan = plan_fast_travel_transition(from_map, to_loc, to_outpost, &dir)
+                .unwrap_or_else(|e| panic!("plan {from_map} -> {to_map} failed: {e}"));
+            assert_eq!(plan.target_map_name, to_map);
+            assert_eq!(plan.is_same_map, from_map.eq_ignore_ascii_case(to_map));
+            assert!(
+                plan.target_upk_path.is_file(),
+                "planned target upk must exist: {}",
+                plan.target_upk_path.display()
+            );
+        }
+    }
+
+    // 3. Missing map packages and path traversal inputs are refused cleanly.
+    let missing = plan_fast_travel_transition(
+        "Sanctuary_P",
+        "GD_FastTravelStations.MissingOutpost",
+        "MissingOutpost",
+        &dir,
+    );
+    assert!(missing.is_err(), "uninstalled target map must be refused");
+    assert!(resolve_travel_map_package("../Sanctuary_P", "", Some(&dir)).is_none());
+    assert!(plan_fast_travel_transition("Sanctuary_P", "..\\Ice_P", "", &dir).is_err());
+
+    // 4. discover_installed_travel_destinations finds all 4 synthetic maps deterministically.
+    for &(current_map, _, _) in &core_maps {
+        let discovered_a = discover_installed_travel_destinations(&dir, current_map);
+        let discovered_b = discover_installed_travel_destinations(&dir, &current_map.to_ascii_lowercase());
+        assert_eq!(discovered_a, discovered_b, "discovery must be deterministic");
+        assert_eq!(discovered_a.len(), core_maps.len());
+        for &(expected_pkg, _, _) in &core_maps {
+            let entry = discovered_a
+                .iter()
+                .find(|d| d.map_package_name.eq_ignore_ascii_case(expected_pkg))
+                .unwrap_or_else(|| panic!("{expected_pkg} missing from discovered list"));
+            assert!(entry.installed);
+            assert_eq!(entry.is_current_map, expected_pkg.eq_ignore_ascii_case(current_map));
+        }
+    }
+}
+
+/// Lane WC2-OUTDOOR-MAP-READINESS (AI-assisted: Antigravity / Gemini 4 Neon).
+///
+/// Phase 5 multi-map readiness census across three outdoor Borderlands 2 maps (`SouthernShelf_P`,
+/// `Ice_P`, `Glacial_P`) through the exact `ow-host` scene, collision, Fast Travel, vendor,
+/// lighting, and `DrawPlan` pipeline used by `Sanctuary_P`.
+///
+/// Run with:
+/// `cargo test -p ow-host --lib scene_install_tests::outdoor_maps_readiness_census_on_installed_game -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore = "requires local Borderlands 2 installation"]
+fn outdoor_maps_readiness_census_on_installed_game() {
+    use crate::draw::DrawPlan;
+    use crate::fast_travel_station::{
+        FastTravelStationsState, TravelStationKind, discover_installed_travel_destinations,
+        plan_fast_travel_transition,
+    };
+    use crate::lighting::SceneLights;
+    use crate::lightmap::SceneLighting;
+    use crate::loot::{LootWorldState, build_scoped_map_census};
+    use crate::material::MaterialLibrary;
+    use crate::movement::mover::{MoveInput, Physics};
+    use crate::movement::sanctuary;
+    use crate::vendors::{DEFAULT_VENDOR_LEVEL, VendorsState};
+    use ow_assets::bsp::BspBatchOptions;
+    use ow_mission::vendors::MapView;
+
+    const OUTDOOR_MAPS: [(&str, &str, &str, &str); 3] = [
+        (
+            "SouthernShelf_P",
+            "Southern Shelf",
+            "GD_FastTravelStations.SouthernShelf",
+            "SouthernShelf",
+        ),
+        (
+            "Ice_P",
+            "Three Horns Divide",
+            "GD_FastTravelStations.ThreeHornsDivide",
+            "ThreeHornsDivide",
+        ),
+        (
+            "Glacial_P",
+            "Windshear Waste",
+            "GD_FastTravelStations.WindshearWaste",
+            "WindshearWaste",
+        ),
+    ];
+
+    let install = resolve_local_bl2_install();
+    println!(
+        "# WC2 outdoor multi-map readiness census (install: {})",
+        install.root.display()
+    );
+
+    for (map_pkg, label, ft_loc_id, ft_outpost) in OUTDOOR_MAPS {
+        let total_started = std::time::Instant::now();
+        let mut gaps: Vec<String> = Vec::new();
+
+        // 1. Resolve & load Scene + full-play LevelCollision (static hulls + per-poly + BSP + terrain).
+        let (resolved, file) = sanctuary::resolve_map(&install.cooked, map_pkg)
+            .unwrap_or_else(|e| panic!("{map_pkg}: resolve_map failed: {e}"));
+        assert!(
+            file.as_ref().is_some_and(|p| p.is_file()),
+            "{map_pkg}: persistent package not found under {}",
+            install.cooked.display()
+        );
+        let loaded = sanctuary::load_for_play_at(&install.cooked, &resolved, file.as_deref())
+            .unwrap_or_else(|e| panic!("{map_pkg}: load_for_play_at failed: {e}"));
+        let sanctuary::Loaded {
+            scene,
+            mut defs,
+            mut space,
+            collision,
+            ..
+        } = loaded;
+
+        let summary = scene.summary();
+        assert!(
+            !scene.levels.is_empty(),
+            "{map_pkg}: scene must contain at least one level"
+        );
+        assert!(
+            summary.placements > 0 || !scene.terrains.is_empty() || !scene.models.is_empty(),
+            "{map_pkg}: scene must contain static mesh placements, terrain, or BSP models"
+        );
+        if !scene.gaps.is_empty() {
+            gaps.push(format!("scene loader recorded {} gap(s)", scene.gaps.len()));
+        }
+
+        // 2. Decode terrains & BSP batches with exact counts and finite-bounds checks.
+        let excluded_levels = sanctuary::landed_excluded_levels(&resolved);
+        let mut terrains = scene.decode_terrains_excluding(&defs, &excluded_levels);
+        let bsp = scene.decode_bsp_batches_excluding(&defs, &BspBatchOptions::default(), &excluded_levels);
+        if !terrains.errors.is_empty() {
+            gaps.push(format!(
+                "terrain decode reported {} error(s)",
+                terrains.errors.len()
+            ));
+        }
+        if !bsp.errors.is_empty() {
+            gaps.push(format!("BSP decode reported {} error(s)", bsp.errors.len()));
+        }
+        if scene.models.is_empty() {
+            gaps.push("0 BSP models in scene".to_string());
+        }
+        if scene.terrains.is_empty() {
+            gaps.push("0 Terrain actors in scene".to_string());
+        }
+
+        let mut scene_world_bounds: Option<([f32; 3], [f32; 3])> = None;
+        for mesh in &terrains.meshes {
+            assert!(
+                aabb_is_finite(mesh.bounds_min, mesh.bounds_max),
+                "{map_pkg}: terrain '{}' has non-finite bounds {:?}..{:?}",
+                mesh.name,
+                mesh.bounds_min,
+                mesh.bounds_max
+            );
+            extend_aabb(&mut scene_world_bounds, (mesh.bounds_min, mesh.bounds_max));
+        }
+        for (batch_idx, batch) in bsp.batches.iter().enumerate() {
+            let mut bmin = [f32::INFINITY; 3];
+            let mut bmax = [f32::NEG_INFINITY; 3];
+            let mut any = false;
+            for (v_idx, v) in batch.vertices.iter().enumerate() {
+                assert!(
+                    v.position.iter().all(|c| c.is_finite()),
+                    "{map_pkg}: BSP batch[{batch_idx}] vertex {v_idx} is non-finite: {:?}",
+                    v.position
+                );
+                any = true;
+                for k in 0..3 {
+                    bmin[k] = bmin[k].min(v.position[k]);
+                    bmax[k] = bmax[k].max(v.position[k]);
+                }
+            }
+            if any {
+                assert!(aabb_is_finite(bmin, bmax), "{map_pkg}: BSP batch[{batch_idx}] bounds invalid");
+                extend_aabb(&mut scene_world_bounds, (bmin, bmax));
+            }
+        }
+
+        // 3. Verify LevelCollision brushes, bounds, and player spawn / walkable settle.
+        let brushes = collision.world.brushes();
+        assert!(
+            !brushes.is_empty(),
+            "{map_pkg}: LevelCollision must build non-zero brushes"
+        );
+        let mut col_min = [f64::INFINITY; 3];
+        let mut col_max = [f64::NEG_INFINITY; 3];
+        for (b_idx, brush) in brushes.iter().enumerate() {
+            assert!(
+                brush.lo.iter().all(|v| v.is_finite())
+                    && brush.hi.iter().all(|v| v.is_finite())
+                    && brush.lo[0] <= brush.hi[0]
+                    && brush.lo[1] <= brush.hi[1]
+                    && brush.lo[2] <= brush.hi[2],
+                "{map_pkg}: collision brush[{b_idx}] has invalid bounds {:?}..{:?}",
+                brush.lo,
+                brush.hi
+            );
+            for k in 0..3 {
+                col_min[k] = col_min[k].min(brush.lo[k]);
+                col_max[k] = col_max[k].max(brush.hi[k]);
+            }
+        }
+        if collision.census.terrain_brushes > 0 && collision.census.bsp_brushes == 0 {
+            gaps.push("no BSP collision brushes (terrain + static-mesh collision only)".to_string());
+        }
+
+        let mut spawn_log = String::new();
+        let mut mover = sanctuary::spawn(&scene, &collision.world, &mut spawn_log)
+            .unwrap_or_else(|e| panic!("{map_pkg}: spawn failed: {e}"));
+        assert!(
+            mover.location.iter().all(|v| v.is_finite()),
+            "{map_pkg}: spawn location is non-finite: {:?}",
+            mover.location
+        );
+        let spawn_z = mover.location[2];
+        assert!(
+            spawn_z >= col_min[2] - 2048.0 && spawn_z <= col_max[2] + 2048.0,
+            "{map_pkg}: spawn Z {spawn_z} outside collision Z [{}, {}]",
+            col_min[2],
+            col_max[2]
+        );
+        if spawn_log.contains("inside solid and no free height") {
+            gaps.push("spawn started inside solid with no free height within SPAWN_LIFT".to_string());
+        }
+
+        // Step up to 180 ticks (3.0 s) with zero input to verify the pawn settles onto a walkable surface.
+        let dt = sanctuary::walk_dt();
+        let idle = MoveInput::default();
+        let mut settled_tick: Option<u32> = None;
+        for tick in 1..=180u32 {
+            let _ = mover.tick(&collision.world, &idle, dt);
+            assert!(
+                mover.location.iter().all(|v| v.is_finite()),
+                "{map_pkg}: mover location became non-finite on tick {tick}"
+            );
+            if mover.physics == Physics::Walking && settled_tick.is_none() {
+                settled_tick = Some(tick);
+                break;
+            }
+        }
+        if settled_tick.is_none() {
+            gaps.push(format!(
+                "spawn did not settle to Physics::Walking within 180 ticks (ended {:?} at z={})",
+                mover.physics,
+                ow_core::fmt::fmt_f(mover.location[2], 1)
+            ));
+        }
+
+        // 4. Fast Travel station discovery & destination resolution.
+        let fast_travel_stations =
+            match FastTravelStationsState::load_from_scene(&scene, &mut defs, &mut space) {
+                Ok(ft) => ft,
+                Err(e) => {
+                    gaps.push(format!("FastTravelStationsState::load_from_scene error: {e}"));
+                    FastTravelStationsState::empty()
+                }
+            };
+        let ft_interactive = fast_travel_stations
+            .stations()
+            .iter()
+            .filter(|s| s.kind == TravelStationKind::FastTravel)
+            .count();
+        let ft_checkpoints = fast_travel_stations
+            .stations()
+            .iter()
+            .filter(|s| s.kind == TravelStationKind::ResurrectCheckpoint)
+            .count();
+        let ft_exits: usize = fast_travel_stations
+            .stations()
+            .iter()
+            .map(|s| s.exit_points.len())
+            .sum();
+        if ft_interactive == 0 {
+            gaps.push(format!(
+                "0 interactive FastTravelStation actors discovered in scene ({ft_checkpoints} New-U checkpoint(s))"
+            ));
+        }
+
+        let destinations = discover_installed_travel_destinations(&install.cooked, &resolved);
+        assert!(
+            !destinations.is_empty(),
+            "{map_pkg}: discover_installed_travel_destinations returned empty"
+        );
+        let dest_entry = destinations
+            .iter()
+            .find(|d| d.map_package_name.eq_ignore_ascii_case(&resolved))
+            .unwrap_or_else(|| panic!("{map_pkg}: not found by discover_installed_travel_destinations"));
+        assert!(
+            dest_entry.is_current_map && dest_entry.installed,
+            "{map_pkg}: destination entry flags invalid: {dest_entry:?}"
+        );
+        assert!(
+            dest_entry.upk_path.as_ref().is_some_and(|p| p.is_file()),
+            "{map_pkg}: destination upk_path missing on disk"
+        );
+
+        let transition_plan =
+            plan_fast_travel_transition("Sanctuary_P", ft_loc_id, ft_outpost, &install.cooked)
+                .unwrap_or_else(|e| panic!("{map_pkg}: plan_fast_travel_transition failed: {e}"));
+        assert!(!transition_plan.is_same_map);
+        assert!(
+            transition_plan
+                .target_map_name
+                .eq_ignore_ascii_case(&resolved),
+            "{map_pkg}: transition plan resolved to unexpected map '{}'",
+            transition_plan.target_map_name
+        );
+        assert!(transition_plan.target_upk_path.is_file());
+
+        // 5. Vendors & Loot via the exact `MapView` + `VendorsState` + `LootWorldState` pipeline.
+        let level_names: Vec<&str> = scene.levels.iter().map(|l| l.name.as_str()).collect();
+        let scoped_census = build_scoped_map_census(&install.cooked, &level_names);
+        let (loot_containers, vendor_count) = match MapView::open_for_mode(
+            &scoped_census,
+            &install.root,
+            &resolved,
+            ParityMode::Off,
+        ) {
+            Ok(map_view) => {
+                let loot = LootWorldState::from_scene_and_map(&scene, Some(&collision), &map_view);
+                let vendors = VendorsState::from_map_view(&map_view, DEFAULT_VENDOR_LEVEL, Vec::new());
+                if vendors.is_empty() {
+                    gaps.push("0 vending machines discovered via MapView".to_string());
+                }
+                (loot.container_count(), vendors.len())
+            }
+            Err(e) => {
+                gaps.push(format!("MapView::open_for_mode unavailable: {e}"));
+                let loot = LootWorldState::from_scene_with_collision(&scene, Some(&collision));
+                (loot.container_count(), 0)
+            }
+        };
+
+        // 6. Materials, SceneLights, SceneLighting (baked lightmaps), and DrawPlan.
+        let mut library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+        library.prepare_terrain_textures(&mut defs, &mut space, &scene, &mut terrains.meshes);
+        let bsp_materials = library.prepare_bsp_materials(&mut defs, &mut space, &scene, &bsp.batches);
+        let lights = SceneLights::read(&mut defs, &mut space, &scene);
+        verify_scene_lights_finite(&lights)
+            .unwrap_or_else(|e| panic!("{map_pkg}: SceneLights finite check failed: {e}"));
+        if lights.sun.is_none() {
+            gaps.push("no DominantDirectionalLight (sun) decoded".to_string());
+        }
+        if lights.sky.is_none() {
+            gaps.push("no SkyLightComponent decoded".to_string());
+        }
+        let baked = SceneLighting::read(
+            &defs,
+            &scene,
+            lights.sun.as_ref().and_then(|s| s.light_guid),
+        );
+        let mut plan =
+            DrawPlan::build_lit_excluding(&scene, Some(&library), Some(&baked), &excluded_levels);
+        fast_travel_stations.append_to_draw_plan(&mut plan);
+
+        let draw_bounds = verify_draw_plan_bounds(&plan)
+            .unwrap_or_else(|e| panic!("{map_pkg}: DrawPlan bounds check failed: {e}"));
+        if let Some(db) = draw_bounds {
+            extend_aabb(&mut scene_world_bounds, db);
+        }
+        assert!(
+            !plan.batches.is_empty() || !terrains.meshes.is_empty() || !bsp.batches.is_empty(),
+            "{map_pkg}: DrawPlan + terrains + BSP produced zero drawable geometry"
+        );
+        let (world_min, world_max) = scene_world_bounds
+            .unwrap_or_else(|| panic!("{map_pkg}: scene produced no finite world bounds"));
+        assert!(
+            aabb_is_finite(world_min, world_max),
+            "{map_pkg}: combined scene world bounds are invalid: {world_min:?}..{world_max:?}"
+        );
+
+        let elapsed_ms = total_started.elapsed().as_millis();
+        println!("## {resolved} ({label}) [{elapsed_ms} ms]");
+        println!(
+            "  scene: levels={}, placements={} (drawn={}, hidden={}), meshes={} (decoded={}, refused={}), lod0_tris_drawn={}, player_starts={}, gaps={}",
+            scene.levels.len(),
+            summary.placements,
+            summary.placements - summary.hidden,
+            summary.hidden,
+            summary.meshes,
+            summary.meshes_decoded,
+            summary.meshes_refused,
+            summary.triangles_drawn,
+            scene.player_starts.len(),
+            scene.gaps.len(),
+        );
+        println!(
+            "  terrain/bsp: terrain_actors={} (decoded_meshes={}, tris={}), bsp_levels={} (batches={}, tris={}, materials={})",
+            scene.terrains.len(),
+            terrains.meshes.len(),
+            terrains.total_triangles(),
+            scene.models.len(),
+            bsp.batches.len(),
+            bsp.total_triangles(),
+            bsp_materials.len(),
+        );
+        println!(
+            "  collision: brushes={} (hulls={}, per_poly={}, bsp={}, terrain={}), blocking={}, not_blocking={}, spawn_z={}, settled_tick={:?}, final_physics={:?} final_z={}",
+            brushes.len(),
+            collision.census.body_hulls,
+            collision.census.per_poly_brushes,
+            collision.census.bsp_brushes,
+            collision.census.terrain_brushes,
+            collision.census.blocking,
+            collision.census.not_blocking,
+            ow_core::fmt::fmt_f(spawn_z, 1),
+            settled_tick,
+            mover.physics,
+            ow_core::fmt::fmt_f(mover.location[2], 1),
+        );
+        println!(
+            "  travel: placed_stations={} (fast_travel={}, checkpoints={}, exits={}), discovered_destinations={}, resolved_station_id='{}', transition_target='{}'",
+            fast_travel_stations.stations().len(),
+            ft_interactive,
+            ft_checkpoints,
+            ft_exits,
+            destinations.len(),
+            dest_entry.station_id,
+            transition_plan.target_map_name,
+        );
+        println!(
+            "  vendors/loot: vendors={}, loot_containers={}",
+            vendor_count, loot_containers,
+        );
+        println!(
+            "  draw/lighting: materials={}, batches={}, instances={}, baked_components={}, sun={}, sky={}, dynamic_lights={}, fog={}, post_process={}",
+            library.materials.len(),
+            plan.batches.len(),
+            plan.stats.instances,
+            baked.components.len(),
+            lights.sun.is_some(),
+            lights.sky.is_some(),
+            lights.dynamic_lights.len(),
+            lights.height_fog.is_some(),
+            lights.post_process.is_some(),
+        );
+        println!(
+            "  world_bounds: min=[{}, {}, {}] max=[{}, {}, {}]",
+            ow_core::fmt::fmt_f(f64::from(world_min[0]), 1),
+            ow_core::fmt::fmt_f(f64::from(world_min[1]), 1),
+            ow_core::fmt::fmt_f(f64::from(world_min[2]), 1),
+            ow_core::fmt::fmt_f(f64::from(world_max[0]), 1),
+            ow_core::fmt::fmt_f(f64::from(world_max[1]), 1),
+            ow_core::fmt::fmt_f(f64::from(world_max[2]), 1),
+        );
+        if gaps.is_empty() {
+            println!("  gaps/notes: none");
+        } else {
+            println!("  gaps/notes ({}): {}", gaps.len(), gaps.join("; "));
+        }
+    }
+}
