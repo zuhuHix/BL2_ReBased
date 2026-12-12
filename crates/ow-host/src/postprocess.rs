@@ -636,7 +636,8 @@ fn render_new_u_tunnel(uv: vec2<f32>, t: f32) -> vec3<f32> {
     let aspect = pp.size_near_ink.x / max(pp.size_near_ink.y, 1.0);
     let p = vec2<f32>((uv.x - center.x) * aspect, uv.y - center.y);
     let r = length(p);
-    let base_angle = atan2(p.y, p.x);
+    let safe_p = select(p, vec2<f32>(1.0, 0.0), r < 1e-5);
+    let base_angle = atan2(safe_p.y, safe_p.x);
 
     // Log-polar tunnel depth rushing fast toward the camera with gentle curved vortex twist.
     let inv_depth = 1.6 / (r + 0.06);
@@ -656,8 +657,11 @@ fn render_new_u_tunnel(uv: vec2<f32>, t: f32) -> vec3<f32> {
     var col = mix(cobalt * 0.85, deep_navy, radial_depth * 0.72);
 
     // 1. Curved spinning tunnel walls + angular ribbed structural rails.
-    let major_ribs = pow(0.5 + 0.5 * cos(swirl * 12.0 + sin(z * 0.85) * 0.55), 3.0);
-    let fine_rails = pow(0.5 + 0.5 * cos(swirl * 36.0 - t * 1.4), 6.0);
+    let major_base = max(0.5 + 0.5 * cos(swirl * 12.0 + sin(z * 0.85) * 0.55), 0.0);
+    let major_ribs = major_base * major_base * major_base;
+    let fine_base = max(0.5 + 0.5 * cos(swirl * 36.0 - t * 1.4), 0.0);
+    let fine_sq = fine_base * fine_base;
+    let fine_rails = fine_sq * fine_sq * fine_sq;
     col = col + cobalt * (major_ribs * 0.48 * wall_mask);
     col = col + cyan * (fine_rails * 0.32 * wall_mask);
 
@@ -667,7 +671,8 @@ fn render_new_u_tunnel(uv: vec2<f32>, t: f32) -> vec3<f32> {
     let s1_f = fract(s1_coord);
     let s1_rnd = tunnel_hash21(s1_id);
     let s1_gate = smoothstep(0.42, 0.96, s1_rnd);
-    let s1_lane = exp(-pow((s1_f.x - 0.5) * 4.8, 2.0));
+    let s1_d = (s1_f.x - 0.5) * 4.8;
+    let s1_lane = exp(-(s1_d * s1_d));
     let s1_dash = smoothstep(0.05, 0.25, s1_f.y) * (1.0 - smoothstep(0.65, 0.98, s1_f.y));
     let streak1 = s1_gate * s1_lane * s1_dash * wall_mask;
 
@@ -676,7 +681,8 @@ fn render_new_u_tunnel(uv: vec2<f32>, t: f32) -> vec3<f32> {
     let s2_f = fract(s2_coord);
     let s2_rnd = tunnel_hash21(s2_id + vec2<f32>(19.7, 7.3));
     let s2_gate = smoothstep(0.58, 0.98, s2_rnd);
-    let s2_lane = exp(-pow((s2_f.x - 0.5) * 5.6, 2.0));
+    let s2_d = (s2_f.x - 0.5) * 5.6;
+    let s2_lane = exp(-(s2_d * s2_d));
     let s2_dash = smoothstep(0.08, 0.28, s2_f.y) * (1.0 - smoothstep(0.58, 0.95, s2_f.y));
     let streak2 = s2_gate * s2_lane * s2_dash * wall_mask;
 
@@ -684,11 +690,14 @@ fn render_new_u_tunnel(uv: vec2<f32>, t: f32) -> vec3<f32> {
     col = col + mix(cyan, white_blue, 0.60) * (streak2 * 0.95);
 
     // 3. Bright concentric hyperspace warp rings pulsing outward toward the camera.
-    let ring_primary = exp(-pow((fract(z * 0.55) - 0.5) * 9.5, 2.0));
-    let ring_secondary = exp(-pow((fract(z * 1.30 + 0.35) - 0.5) * 14.0, 2.0)) * 0.55;
+    let r1_d = (fract(z * 0.55) - 0.5) * 9.5;
+    let ring_primary = exp(-(r1_d * r1_d));
+    let r2_d = (fract(z * 1.30 + 0.35) - 0.5) * 14.0;
+    let ring_secondary = exp(-(r2_d * r2_d)) * 0.55;
     let ring_ang_mod = 0.68 + 0.32 * sin(swirl * 6.0 + z * 1.1);
     col = col + mix(cobalt, cyan, 0.78) * ((ring_primary * 0.72 + ring_secondary * 0.45) * ring_ang_mod * wall_mask);
-    col = col + white_blue * (pow(ring_primary, 3.0) * 0.35 * wall_mask);
+    let ring_primary_cube = ring_primary * ring_primary * ring_primary;
+    col = col + white_blue * (ring_primary_cube * 0.35 * wall_mask);
 
     // 4. Floating translucent blue digital squares / glitch blocks rushing outward along the tunnel.
     let sq1_coord = vec2<f32>(u_ang * 20.0, inv_depth * 1.15 - t * 3.2);

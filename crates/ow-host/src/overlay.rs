@@ -522,7 +522,7 @@ pub fn rects_reconstruction_notice_overlay(
 
     let x0 = (w * 0.025).clamp(12.0, 36.0);
     let x1 = (x0 + card_w).min(w - 12.0);
-    let y0 = (h * 0.36).clamp(24.0, (h - card_h - 16.0).max(12.0));
+    let y0 = (h * 0.36).clamp(24.0, (h - card_h - 16.0).max(24.0));
     let y1 = (y0 + card_h).min(h - 12.0);
 
     let mut out = Vec::with_capacity(192);
@@ -564,13 +564,15 @@ pub fn rects_reconstruction_notice_overlay(
         out.push(Rect::new(cx0, cy0, cx1, cy1, DOWN_NEWU_BG));
         out.push(Rect::new(cx0, cy0, cx1, cy0 + 2.0, VENDOR_GOLD));
         out.push(Rect::new(cx0, cy1 - 1.0, cx1, cy1, VENDOR_GOLD));
-        let txt_w = (cash_str.chars().count() as f32) * title_char_w - title_scale;
+        let max_cash_chars = ((cx1 - cx0 - 16.0) / title_char_w).floor().max(1.0) as usize;
+        let fitted_cash = fit_text(&cash_str, max_cash_chars);
+        let txt_w = (fitted_cash.chars().count() as f32) * title_char_w - title_scale;
         push_bitmap_text(
             &mut out,
-            cx1 - 10.0 - txt_w,
+            (cx1 - 10.0 - txt_w).max(cx0 + 6.0),
             cy0 + (cash_h - title_h) * 0.5,
             title_scale,
-            &cash_str,
+            &fitted_cash,
             VENDOR_GOLD,
         );
         if fee > 0 {
@@ -582,13 +584,15 @@ pub fn rects_reconstruction_notice_overlay(
             if fx1 > fx0 + 20.0 && fy1 > fy0 + 10.0 {
                 out.push(Rect::new(fx0, fy0, fx1, fy1, VENDOR_TOAST_ERR_BG));
                 out.push(Rect::new(fx0, fy0, fx0 + 3.0, fy1, INV_ARROW_WORSE));
-                let ftxt_w = (fee_str.chars().count() as f32) * title_char_w - title_scale;
+                let max_fee_chars = ((fx1 - fx0 - 16.0) / title_char_w).floor().max(1.0) as usize;
+                let fitted_fee = fit_text(&fee_str, max_fee_chars);
+                let ftxt_w = (fitted_fee.chars().count() as f32) * title_char_w - title_scale;
                 push_bitmap_text(
                     &mut out,
-                    fx1 - 9.0 - ftxt_w,
+                    (fx1 - 9.0 - ftxt_w).max(fx0 + 6.0),
                     fy0 + (cash_h - title_h) * 0.5,
                     title_scale,
-                    &fee_str,
+                    &fitted_fee,
                     INV_ARROW_WORSE,
                 );
             }

@@ -1196,9 +1196,9 @@ impl HostPlayDownRuntime {
         } else {
             0.0
         };
+        // `camera_zoom_blend` is already smoothstepped by `compute_rerez_stage`.
         let blend = if camera_zoom_blend.is_finite() {
-            let u = camera_zoom_blend.clamp(0.0, 1.0);
-            u * u * (3.0 - 2.0 * u)
+            camera_zoom_blend.clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -1726,18 +1726,18 @@ impl HostPlayDownRuntime {
         for _ in 0..8 {
             match self.phase {
                 DownPhase::Alive => {
-                    if remaining_dt > 0.0 {
-                        self.respawn_flash_sec = (self.respawn_flash_sec - remaining_dt).max(0.0);
-                    }
                     match self.respawn_stage {
                         RespawnStage::ReMaterializing { .. } => {
                             let dur = self.config.rerez_duration_sec.max(0.0);
                             let needed = (dur - self.rerez_elapsed_sec).max(0.0);
                             if remaining_dt >= needed {
+                                self.respawn_flash_sec = (self.respawn_flash_sec - needed).max(0.0);
                                 remaining_dt = (remaining_dt - needed).max(0.0);
                                 self.rerez_elapsed_sec = dur;
                                 self.enter_post_arrival_cost_notice();
                             } else {
+                                self.respawn_flash_sec =
+                                    (self.respawn_flash_sec - remaining_dt).max(0.0);
                                 self.rerez_elapsed_sec += remaining_dt;
                                 self.respawn_stage = self.compute_rerez_stage();
                                 break;
@@ -1745,10 +1745,14 @@ impl HostPlayDownRuntime {
                         }
                         RespawnStage::PostArrivalCostNotice => {
                             if remaining_dt >= self.cost_notice_remaining_sec {
-                                remaining_dt = (remaining_dt - self.cost_notice_remaining_sec).max(0.0);
+                                let used = self.cost_notice_remaining_sec.max(0.0);
+                                self.respawn_flash_sec = (self.respawn_flash_sec - used).max(0.0);
+                                remaining_dt = (remaining_dt - used).max(0.0);
                                 self.cost_notice_remaining_sec = 0.0;
                                 self.respawn_stage = RespawnStage::None;
                             } else {
+                                self.respawn_flash_sec =
+                                    (self.respawn_flash_sec - remaining_dt).max(0.0);
                                 self.cost_notice_remaining_sec =
                                     (self.cost_notice_remaining_sec - remaining_dt).max(0.0);
                                 break;
@@ -1759,6 +1763,10 @@ impl HostPlayDownRuntime {
                             self.respawn_stage = RespawnStage::None;
                         }
                         RespawnStage::None => {
+                            if remaining_dt > 0.0 {
+                                self.respawn_flash_sec =
+                                    (self.respawn_flash_sec - remaining_dt).max(0.0);
+                            }
                             if self.recent_downs > 0 && remaining_dt > 0.0 {
                                 self.time_since_last_down_sec =
                                     (self.time_since_last_down_sec + remaining_dt)
