@@ -1,7 +1,8 @@
 //! Verified Borderlands 2 Wwise event catalog and live-play audio cue router.
 //!
-//! AI-assisted (Antigravity / Gemini 4 Neon). Lanes `A2` (`lane/a2-live-play-audio`) and `F3`
-//! (`lane/f3-accurate-wwise-audio-attribution`).
+//! AI-assisted (Antigravity / Gemini 4 Neon). Lanes `A2` (`lane/a2-live-play-audio`), `F3`
+//! (`lane/f3-accurate-wwise-audio-attribution`), and `WA2`
+//! (`lane/wa2-wwise-combat-shield-ffyl-and-spatial-audio`).
 //! Decisions:
 //! - `docs/decisions/2026-12/2026-12-08-14-live-play-audio-cues.md`
 //! - `docs/decisions/2026-12/2026-12-08-19-accurate-wwise-switch-and-weapon-audio-attribution.md`
@@ -38,8 +39,11 @@ use ow_assets::wwise::{SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE};
 use ow_core::num::sqrt_f64;
 
 use crate::anim::arms::ArmsAction;
-use crate::audio::AudioEngine;
+use crate::audio::{
+    AudioEngine, DEFAULT_SPATIAL_REF_DISTANCE_UU, SpatialAudioListener, compute_spatial_gain_pan,
+};
 use crate::doors::DoorAudioCue;
+use crate::down::DownPhase;
 use crate::loadout::WeaponFamily;
 use crate::sim::{LoadoutHudView, Snapshot, WorldAudioCue};
 
@@ -100,6 +104,23 @@ pub enum PlayAudioCue {
     InventoryDrop,
     UiClick,
     SanctuaryAmbience,
+    ShieldDepleted,
+    ShieldRechargeStart,
+    ShieldFull,
+    CritHit,
+    EnemyHit,
+    EnemyDeath,
+    FfylEnter,
+    SecondWind,
+    RespawnWarp,
+    MissionAccept,
+    MissionObjective,
+    MissionComplete,
+    LevelUp,
+    SkillSpend,
+    FastTravelOpen,
+    PauseOpen,
+    PauseClose,
 }
 
 impl PlayAudioCue {
@@ -137,6 +158,23 @@ impl PlayAudioCue {
         PlayAudioCue::InventoryDrop,
         PlayAudioCue::UiClick,
         PlayAudioCue::SanctuaryAmbience,
+        PlayAudioCue::ShieldDepleted,
+        PlayAudioCue::ShieldRechargeStart,
+        PlayAudioCue::ShieldFull,
+        PlayAudioCue::CritHit,
+        PlayAudioCue::EnemyHit,
+        PlayAudioCue::EnemyDeath,
+        PlayAudioCue::FfylEnter,
+        PlayAudioCue::SecondWind,
+        PlayAudioCue::RespawnWarp,
+        PlayAudioCue::MissionAccept,
+        PlayAudioCue::MissionObjective,
+        PlayAudioCue::MissionComplete,
+        PlayAudioCue::LevelUp,
+        PlayAudioCue::SkillSpend,
+        PlayAudioCue::FastTravelOpen,
+        PlayAudioCue::PauseOpen,
+        PlayAudioCue::PauseClose,
     ];
 
     /// Maps a [`WeaponFamily`] to its corresponding weapon-fire cue.
@@ -186,6 +224,23 @@ impl PlayAudioCue {
             PlayAudioCue::InventoryDrop => "inventory_drop",
             PlayAudioCue::UiClick => "ui_click",
             PlayAudioCue::SanctuaryAmbience => "sanctuary_ambience",
+            PlayAudioCue::ShieldDepleted => "shield_depleted",
+            PlayAudioCue::ShieldRechargeStart => "shield_recharge_start",
+            PlayAudioCue::ShieldFull => "shield_full",
+            PlayAudioCue::CritHit => "crit_hit",
+            PlayAudioCue::EnemyHit => "enemy_hit",
+            PlayAudioCue::EnemyDeath => "enemy_death",
+            PlayAudioCue::FfylEnter => "ffyl_enter",
+            PlayAudioCue::SecondWind => "second_wind",
+            PlayAudioCue::RespawnWarp => "respawn_warp",
+            PlayAudioCue::MissionAccept => "mission_accept",
+            PlayAudioCue::MissionObjective => "mission_objective",
+            PlayAudioCue::MissionComplete => "mission_complete",
+            PlayAudioCue::LevelUp => "level_up",
+            PlayAudioCue::SkillSpend => "skill_spend",
+            PlayAudioCue::FastTravelOpen => "fast_travel_open",
+            PlayAudioCue::PauseOpen => "pause_open",
+            PlayAudioCue::PauseClose => "pause_close",
         }
     }
 }
@@ -357,6 +412,82 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_map_Sanct_amb_Roland_entrance_01_lp",
             "Ak_Play_map_Sanctuary_amb_Roland_WaitRm",
         ],
+        PlayAudioCue::ShieldDepleted => &[
+            "Ak_Play_UI_Shield_Power_Down",
+            "Ak_Play_UI_Shield_Impact",
+        ],
+        PlayAudioCue::ShieldRechargeStart => &[
+            "Ak_Play_UI_Shield_Power_Up",
+            "Ak_Play_FX_Player_Shield_Nova_Power_On",
+        ],
+        PlayAudioCue::ShieldFull => &[
+            "Ak_Play_UI_Shield_Confirm",
+            "Ak_Play_UI_Shield_Booster",
+        ],
+        PlayAudioCue::CritHit => &[
+            "Ak_Play_FX_Assassin_Bore_Impact",
+            "Ak_Play_Mon_Loader_Damage_Critical",
+            "Ak_Play_UI_Shield_Roid_Buff_Hit",
+        ],
+        PlayAudioCue::EnemyHit => &[
+            "Ak_Play_Imp_Bullets",
+            "Ak_Play_Imp_Axe_Flesh",
+            "Ak_Play_wep_melee_BladedWeap_hit",
+        ],
+        PlayAudioCue::EnemyDeath => &[
+            "Ak_Play_Gib_Explosion",
+            "Ak_Play_Imp_BodyFall",
+            "Ak_Play_Mon_Loader_Death_Impact",
+        ],
+        PlayAudioCue::FfylEnter => &[
+            "Ak_Play_UI_Alert_CoOp_Buddy_Down",
+            "Ak_Play_FX_Player_Down_State",
+        ],
+        PlayAudioCue::SecondWind => &[
+            "Ak_Play_UI_HUD_Second_Wind",
+            "Ak_Play_UI_HUD_Active_Ready",
+        ],
+        PlayAudioCue::RespawnWarp => &[
+            "Ak_Play_Portal_Enter",
+            "Ak_Play_FX_Death_and_Dying_Materialization_3D",
+            "Ak_Play_UI_Inventory_FX_Player_Rez",
+        ],
+        PlayAudioCue::MissionAccept => &[
+            "Ak_Play_UI_HUD_New_MIssion",
+            "Ak_Play_UI_Accept_Mission_03",
+        ],
+        PlayAudioCue::MissionObjective => &[
+            "Ak_Play_UI_HUD_Objective_Increment",
+            "Ak_Play_UI_HUD_Objective_Success",
+            "Ak_Play_UI_HUD_New_Objective",
+        ],
+        PlayAudioCue::MissionComplete => &[
+            "Ak_Play_UI_HUD_Mission_Complete",
+            "Ak_Play_UI_Mission_Reward",
+        ],
+        PlayAudioCue::LevelUp => &[
+            "Ak_Play_UI_Alert_Level_Up",
+            "Ak_Play_UI_Badass_Rank_Up",
+        ],
+        PlayAudioCue::SkillSpend => &[
+            "Ak_Play_UI_Skills_Buy_Point_1",
+            "Ak_Play_UI_Skills_Buy_Action_Ability",
+            "Ak_Play_UI_Skills_Buy_Point_2",
+        ],
+        PlayAudioCue::FastTravelOpen => &[
+            "Ak_Play_UI_FastTravel_Open",
+            "Ak_Play_Fast_Travel_Open",
+            "Ak_Play_UI_HUD_FastTravel_Request",
+        ],
+        PlayAudioCue::PauseOpen => &[
+            "Ak_Play_UI_Generic_InGame_SubMenu_Open",
+            "Ak_Play_UI_BackMenu_Open_Main",
+        ],
+        PlayAudioCue::PauseClose => &[
+            "Ak_Play_UI_Generic_InGame_Close",
+            "Ak_Play_UI_BackMenu_Close_Main",
+            "Ak_Play_UI_Generic_Back",
+        ],
     }
 }
 
@@ -398,6 +529,23 @@ pub const fn cue_default_gain(cue: PlayAudioCue) -> f32 {
         PlayAudioCue::InventoryDrop => 0.44,
         PlayAudioCue::UiClick => 0.40,
         PlayAudioCue::SanctuaryAmbience => 0.18,
+        PlayAudioCue::ShieldDepleted => 0.56,
+        PlayAudioCue::ShieldRechargeStart => 0.46,
+        PlayAudioCue::ShieldFull => 0.48,
+        PlayAudioCue::CritHit => 0.54,
+        PlayAudioCue::EnemyHit => 0.44,
+        PlayAudioCue::EnemyDeath => 0.52,
+        PlayAudioCue::FfylEnter => 0.62,
+        PlayAudioCue::SecondWind => 0.62,
+        PlayAudioCue::RespawnWarp => 0.58,
+        PlayAudioCue::MissionAccept => 0.50,
+        PlayAudioCue::MissionObjective => 0.48,
+        PlayAudioCue::MissionComplete => 0.56,
+        PlayAudioCue::LevelUp => 0.62,
+        PlayAudioCue::SkillSpend => 0.48,
+        PlayAudioCue::FastTravelOpen => 0.48,
+        PlayAudioCue::PauseOpen => 0.44,
+        PlayAudioCue::PauseClose => 0.42,
     }
 }
 
@@ -780,8 +928,8 @@ const CORE_PREWARM_CUES: &[(PlayAudioCue, usize)] = &[
     (PlayAudioCue::PickupHealth, 1),
     (PlayAudioCue::PickupWeapon, 1),
     (PlayAudioCue::UiClick, 1),
-    (PlayAudioCue::InventoryOpen, 8),
-    (PlayAudioCue::InventoryClose, 8),
+    (PlayAudioCue::InventoryOpen, 1),
+    (PlayAudioCue::InventoryClose, 1),
 ];
 
 /// Starter-loadout specific weapon events prewarmed in addition to [`CORE_PREWARM_CUES`] so Maya's 4 rolled starter
@@ -829,6 +977,12 @@ pub struct PlayAudioBridge {
     footstep_accum: f32,
     was_rising: bool,
     was_falling: bool,
+    last_shield: Option<f32>,
+    shield_was_recharging: bool,
+    last_down_phase: DownPhase,
+    last_second_wind_active: bool,
+    last_pause_open: bool,
+    last_exp_level: Option<i32>,
 }
 
 impl PlayAudioBridge {
@@ -861,6 +1015,12 @@ impl PlayAudioBridge {
             footstep_accum: 0.0,
             was_rising: false,
             was_falling: false,
+            last_shield: None,
+            shield_was_recharging: false,
+            last_down_phase: DownPhase::Alive,
+            last_second_wind_active: false,
+            last_pause_open: false,
+            last_exp_level: None,
         };
         bridge.prewarm_core_cues();
         if map_name.to_ascii_lowercase().contains("sanctuary") {
@@ -924,6 +1084,55 @@ impl PlayAudioBridge {
     /// Returns `true` if a voice was queued in [`AudioEngine`].
     pub fn trigger(&mut self, cue: PlayAudioCue) -> bool {
         self.trigger_with_gain(cue, cue_default_gain(cue))
+    }
+
+    /// Explicit helper alias for [`Self::trigger`] (used by combat/mission/UI callers firing one-shot cues directly).
+    pub fn trigger_cue(&mut self, cue: PlayAudioCue) -> bool {
+        self.trigger(cue)
+    }
+
+    /// Triggers `cue` spatialized at 3D world position `source` relative to `listener` using [`cue_default_gain`]
+    /// and [`compute_spatial_gain_pan`] (**UNVERIFIED** host stand-in).
+    ///
+    /// Returns `true` if an audible voice was queued in [`AudioEngine`].
+    pub fn trigger_spatial_cue(
+        &mut self,
+        cue: PlayAudioCue,
+        listener: &SpatialAudioListener,
+        source: [f64; 3],
+        max_distance_uu: f32,
+    ) -> bool {
+        if !max_distance_uu.is_finite() || max_distance_uu <= 0.0 {
+            return false;
+        }
+        let base_gain = cue_default_gain(cue);
+        let ref_dist = DEFAULT_SPATIAL_REF_DISTANCE_UU.min(max_distance_uu * 0.25);
+        let (spatial_gain, _) = compute_spatial_gain_pan(listener, source, base_gain, ref_dist, max_distance_uu);
+        if spatial_gain <= 1e-4 {
+            return false;
+        }
+        let switches = cue_switches(cue);
+        if let Some(&cached) = self.resolved_cues.get(&cue)
+            && self
+                .engine
+                .play_event_spatial(cached, switches, listener, source, base_gain, max_distance_uu)
+        {
+            self.last_triggered_event = Some(cached);
+            self.total_triggered = self.total_triggered.saturating_add(1);
+            return true;
+        }
+        for &candidate in cue_candidates(cue) {
+            if self
+                .engine
+                .play_event_spatial(candidate, switches, listener, source, base_gain, max_distance_uu)
+            {
+                self.resolved_cues.insert(cue, candidate);
+                self.last_triggered_event = Some(candidate);
+                self.total_triggered = self.total_triggered.saturating_add(1);
+                return true;
+            }
+        }
+        false
     }
 
     /// Triggers `cue` with an explicit linear `gain`, caching the winning BL2 event name on first resolution.
@@ -1109,7 +1318,93 @@ impl PlayAudioBridge {
         // 6. Grounded footstep cadence + jump / landing detection (UNVERIFIED host stand-in).
         self.update_movement_audio(snap, dt);
 
+        // 7. Shield depletion / recharge start / full chime edge detection (UNVERIFIED host stand-in).
+        self.update_shield_audio(snap);
+
+        // 8. FFYL enter, Second Wind revive, and New-U respawn warp edge detection (UNVERIFIED host stand-in).
+        self.update_down_respawn_audio(snap);
+
+        // 9. Pause menu open / close edge detection (UNVERIFIED host stand-in).
+        let pause_open = snap.pause_menu.is_some();
+        if !self.last_pause_open && pause_open {
+            self.dispatch_frame_cue(PlayAudioCue::PauseOpen);
+        } else if self.last_pause_open && !pause_open {
+            self.dispatch_frame_cue(PlayAudioCue::PauseClose);
+        }
+        self.last_pause_open = pause_open;
+
+        // 10. Player experience level-up fanfare edge detection (UNVERIFIED host stand-in).
+        if let Some(cur_level) = snap.hud.as_ref().and_then(|h| h.exp_level)
+            && cur_level > 0
+        {
+            if let Some(prev_level) = self.last_exp_level
+                && cur_level > prev_level
+            {
+                self.dispatch_frame_cue(PlayAudioCue::LevelUp);
+            }
+            self.last_exp_level = Some(cur_level);
+        }
+
         self.last_frame_cues.len()
+    }
+
+    fn update_shield_audio(&mut self, snap: &Snapshot) {
+        const SHIELD_EPS: f32 = 1e-3;
+        let Some(hud) = snap.hud.as_ref() else {
+            return;
+        };
+        let (Some(cur_shield), Some(max_shield)) = (hud.shield, hud.max_shield) else {
+            self.last_shield = None;
+            self.shield_was_recharging = false;
+            return;
+        };
+        if !cur_shield.is_finite() || !max_shield.is_finite() || max_shield <= SHIELD_EPS {
+            self.last_shield = None;
+            self.shield_was_recharging = false;
+            return;
+        }
+        let clamped_shield = cur_shield.clamp(0.0, max_shield);
+        let Some(prev_shield) = self.last_shield else {
+            self.last_shield = Some(clamped_shield);
+            self.shield_was_recharging = false;
+            return;
+        };
+        self.last_shield = Some(clamped_shield);
+
+        if prev_shield > SHIELD_EPS && clamped_shield <= SHIELD_EPS {
+            self.shield_was_recharging = false;
+            self.dispatch_frame_cue(PlayAudioCue::ShieldDepleted);
+        } else if clamped_shield < prev_shield - SHIELD_EPS {
+            // Took damage while not fully depleted; re-arm recharge start for after the next recharge delay.
+            self.shield_was_recharging = false;
+        } else if prev_shield < max_shield - SHIELD_EPS && clamped_shield >= max_shield - SHIELD_EPS {
+            self.shield_was_recharging = false;
+            self.dispatch_frame_cue(PlayAudioCue::ShieldFull);
+        } else if clamped_shield > prev_shield + SHIELD_EPS && prev_shield < max_shield - SHIELD_EPS {
+            if !self.shield_was_recharging {
+                self.shield_was_recharging = true;
+                self.dispatch_frame_cue(PlayAudioCue::ShieldRechargeStart);
+            }
+        }
+    }
+
+    fn update_down_respawn_audio(&mut self, snap: &Snapshot) {
+        let cur_phase = if snap.down_phase != DownPhase::Alive {
+            snap.down_phase
+        } else {
+            snap.hud.as_ref().map_or(DownPhase::Alive, |h| h.down_phase)
+        };
+        if self.last_down_phase == DownPhase::Alive && cur_phase == DownPhase::Downed {
+            self.dispatch_frame_cue(PlayAudioCue::FfylEnter);
+        } else if self.last_down_phase != DownPhase::Respawning && cur_phase == DownPhase::Respawning {
+            self.dispatch_frame_cue(PlayAudioCue::RespawnWarp);
+        }
+        self.last_down_phase = cur_phase;
+
+        if !self.last_second_wind_active && snap.second_wind_active {
+            self.dispatch_frame_cue(PlayAudioCue::SecondWind);
+        }
+        self.last_second_wind_active = snap.second_wind_active;
     }
 
     fn update_movement_audio(&mut self, snap: &Snapshot, dt: f32) {

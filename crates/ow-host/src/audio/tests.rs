@@ -603,3 +603,468 @@ fn audio_engine_filters_v62_switches_and_layers_multi_action_events() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn compute_spatial_gain_pan_handles_directions_attenuation_and_non_finite_inputs() {
+    let listener = SpatialAudioListener {
+        eye: [0.0, 0.0, 100.0],
+        forward: [1.0, 0.0, 0.0],
+        right: [0.0, 1.0, 0.0],
+    };
+
+    // Within ref_distance_uu (200 uu): full base_gain, centered ahead/behind, panned left/right.
+    let (g_front, p_front) = compute_spatial_gain_pan(&listener, [150.0, 0.0, 100.0], 0.8, 200.0, 2000.0);
+    assert!((g_front - 0.8).abs() < 1e-5, "front within ref should keep full gain, got {g_front}");
+    assert!(p_front.abs() < 1e-5, "front should be center-panned, got {p_front}");
+
+    let (g_behind, p_behind) = compute_spatial_gain_pan(&listener, [-150.0, 0.0, 100.0], 0.8, 200.0, 2000.0);
+    assert!((g_behind - 0.8).abs() < 1e-5, "behind within ref should keep full gain, got {g_behind}");
+    assert!(p_behind.abs() < 1e-5, "directly behind should be center-panned, got {p_behind}");
+
+    let (g_right, p_right) = compute_spatial_gain_pan(&listener, [0.0, 150.0, 100.0], 0.8, 200.0, 2000.0);
+    assert!((g_right - 0.8).abs() < 1e-5);
+    assert!((p_right - SPATIAL_MAX_PAN).abs() < 1e-5, "hard right should clamp to +0.85, got {p_right}");
+
+    let (g_left, p_left) = compute_spatial_gain_pan(&listener, [0.0, -150.0, 100.0], 0.8, 200.0, 2000.0);
+    assert!((g_left - 0.8).abs() < 1e-5);
+    assert!((p_left + SPATIAL_MAX_PAN).abs() < 1e-5, "hard left should clamp to -0.85, got {p_left}");
+
+    // Diagonal front-right (~45 deg): dot = ~0.7071 inside [-0.85, 0.85].
+    let (_, p_diag) = compute_spatial_gain_pan(&listener, [100.0, 100.0, 100.0], 1.0, 200.0, 2000.0);
+    let expected_diag = (1.0 / ow_core::num::sqrt_f64(2.0)) as f32;
+    assert!((p_diag - expected_diag).abs() < 1e-4, "45-deg front-right pan={p_diag}, expected {expected_diag}");
+
+    // Smooth monotonic inverse-clamped attenuation between ref_distance_uu and max_distance_uu.
+    let (g_ref, _) = compute_spatial_gain_pan(&listener, [200.0, 0.0, 100.0], 1.0, 200.0, 2000.0);
+    let (g_mid, _) = compute_spatial_gain_pan(&listener, [600.0, 0.0, 100.0], 1.0, 200.0, 2000.0);
+    let (g_far, _) = compute_spatial_gain_pan(&listener, [1500.0, 0.0, 100.0], 1.0, 200.0, 2000.0);
+    let (g_at_max, p_at_max) = compute_spatial_gain_pan(&listener, [2000.0, 0.0, 100.0], 1.0, 200.0, 2000.0);
+    let (g_beyond, p_beyond) = compute_spatial_gain_pan(&listener, [5000.0, 500.0, 100.0], 1.0, 200.0, 2000.0);
+    assert!((g_ref - 1.0).abs() < 1e-5);
+    assert!(g_mid < g_ref && g_mid > g_far && g_far > 0.0, "gains must decay smoothly: {g_ref} > {g_mid} > {g_far} > 0");
+    assert_eq!((g_at_max, p_at_max), (0.0, 0.0), "exact max_distance must be silent");
+    assert_eq!((g_beyond, p_beyond), (0.0, 0.0), "beyond max_distance must be silent");
+
+    // Zero-distance safety: source coinciding with listener eye gives full gain and centered pan.
+    let (g_zero, p_zero) = compute_spatial_gain_pan(&listener, listener.eye, 0.6, 200.0, 2000.0);
+    assert!((g_zero - 0.6).abs() < 1e-5);
+    assert_eq!(p_zero, 0.0);
+
+    // Zero-length right axis degrades safely to center pan.
+    let zero_right = SpatialAudioListener { right: [0.0, 0.0, 0.0], ..listener };
+    let (g_zr, p_zr) = compute_spatial_gain_pan(&zero_right, [0.0, 100.0, 100.0], 0.5, 200.0, 2000.0);
+    assert!((g_zr - 0.5).abs() < 1e-5);
+    assert_eq!(p_zr, 0.0);
+
+    // NaN / Inf / negative / zero-max guards always return (0.0, 0.0).
+    let nan_listener = SpatialAudioListener { eye: [f64::NAN, 0.0, 0.0], ..listener };
+    assert_eq!(compute_spatial_gain_pan(&nan_listener, [10.0, 0.0, 0.0], 1.0, 200.0, 2000.0), (0.0, 0.0));
+    assert_eq!(compute_spatial_gain_pan(&listener, [f64::INFINITY, 0.0, 0.0], 1.0, 200.0, 2000.0), (0.0, 0.0));
+    assert_eq!(compute_spatial_gain_pan(&listener, [10.0, 0.0, 0.0], f32::NAN, 200.0, 2000.0), (0.0, 0.0));
+    assert_eq!(compute_spatial_gain_pan(&listener, [10.0, 0.0, 0.0], 1.0, f32::NAN, 2000.0), (0.0, 0.0));
+    assert_eq!(compute_spatial_gain_pan(&listener, [10.0, 0.0, 0.0], 1.0, 200.0, f32::INFINITY), (0.0, 0.0));
+    assert_eq!(compute_spatial_gain_pan(&listener, [10.0, 0.0, 0.0], 1.0, 200.0, 0.0), (0.0, 0.0));
+    assert_eq!(compute_spatial_gain_pan(&listener, [10.0, 0.0, 0.0], -0.5, 200.0, 2000.0), (0.0, 0.0));
+}
+
+#[test]
+fn audio_engine_play_event_spatial_pans_attenuates_and_reuses_clip_cache() {
+    let dir = std::env::temp_dir().join(format!("ow-host-audio-spatial-synth-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let bank_name = "Synth_Spatial_Bank";
+    let bank_id = ow_assets::wwise::fnv1_32(bank_name);
+    let event_name = "Play_Imp_Bullets";
+    let event_id = ow_assets::wwise::fnv1_32(event_name);
+    let wav = build_pcm16_wav(48_000, 1, &[16_384, 16_384]); // +0.5 mono
+
+    let chunk = |tag: &[u8; 4], payload: &[u8]| {
+        let mut c = Vec::with_capacity(8 + payload.len());
+        c.extend_from_slice(tag);
+        c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        c.extend_from_slice(payload);
+        c
+    };
+    let mut bkhd = Vec::new();
+    bkhd.extend_from_slice(&62u32.to_le_bytes());
+    bkhd.extend_from_slice(&bank_id.to_le_bytes());
+    let mut didx = Vec::new();
+    didx.extend_from_slice(&901u32.to_le_bytes());
+    didx.extend_from_slice(&0u32.to_le_bytes());
+    didx.extend_from_slice(&(wav.len() as u32).to_le_bytes());
+    let mut hirc = Vec::new();
+    hirc.extend_from_slice(&3u32.to_le_bytes());
+    hirc.push(ow_assets::wwise::HIRC_SOUND);
+    hirc.extend_from_slice(&16u32.to_le_bytes());
+    hirc.extend_from_slice(&10u32.to_le_bytes());
+    hirc.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+    hirc.extend_from_slice(&0u32.to_le_bytes());
+    hirc.extend_from_slice(&901u32.to_le_bytes());
+    hirc.push(ow_assets::wwise::HIRC_ACTION);
+    hirc.extend_from_slice(&17u32.to_le_bytes());
+    hirc.extend_from_slice(&20u32.to_le_bytes());
+    hirc.extend_from_slice(&ow_assets::wwise::HIRC_ACTION_PLAY.to_le_bytes());
+    hirc.extend_from_slice(&10u32.to_le_bytes());
+    hirc.extend_from_slice(&[0, 0, 4]);
+    hirc.extend_from_slice(&bank_id.to_le_bytes());
+    hirc.push(ow_assets::wwise::HIRC_EVENT);
+    hirc.extend_from_slice(&12u32.to_le_bytes());
+    hirc.extend_from_slice(&event_id.to_le_bytes());
+    hirc.extend_from_slice(&1u32.to_le_bytes());
+    hirc.extend_from_slice(&20u32.to_le_bytes());
+
+    let mut bnk = Vec::new();
+    bnk.extend_from_slice(&chunk(b"BKHD", &bkhd));
+    bnk.extend_from_slice(&chunk(b"DIDX", &didx));
+    bnk.extend_from_slice(&chunk(b"DATA", &wav));
+    bnk.extend_from_slice(&chunk(b"HIRC", &hirc));
+
+    let header_size = 20 + 4 + 24 + 4 + 4u32;
+    let data_offset = 8 + header_size;
+    let mut pck = Vec::new();
+    pck.extend_from_slice(b"AKPK");
+    pck.extend_from_slice(&header_size.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&24u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&bank_id.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&(bnk.len() as u32).to_le_bytes());
+    pck.extend_from_slice(&data_offset.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&bnk);
+    fs::write(dir.join("Audio_Banks.pck"), &pck).unwrap();
+
+    let listener = SpatialAudioListener {
+        eye: [0.0, 0.0, 0.0],
+        forward: [1.0, 0.0, 0.0],
+        right: [0.0, 1.0, 0.0],
+    };
+
+    let mut engine = AudioEngine::new_headless(Some(&dir), 48_000);
+    // Hard right source -> right channel louder than left channel.
+    assert!(engine.play_event_spatial("Ak_Play_Imp_Bullets", &[SWITCH_FIRST_PERSON], &listener, [0.0, 100.0, 0.0], 1.0, 2000.0));
+    assert_eq!(engine.cached_clip_count(), 1);
+    let mut right_buf = [0.0f32; 4];
+    engine.mixer().lock().unwrap().mix_into_stereo(&mut right_buf);
+    assert!(right_buf[1] > right_buf[0] * 3.0, "right source must pan right: L={} R={}", right_buf[0], right_buf[1]);
+
+    // Hard left source -> left channel louder than right channel, reusing the cached clip.
+    assert!(engine.play_event_spatial("Ak_Play_Imp_Bullets", &[SWITCH_FIRST_PERSON], &listener, [0.0, -100.0, 0.0], 1.0, 2000.0));
+    assert_eq!(engine.cached_clip_count(), 1);
+    let mut left_buf = [0.0f32; 4];
+    engine.mixer().lock().unwrap().mix_into_stereo(&mut left_buf);
+    assert!(left_buf[0] > left_buf[1] * 3.0, "left source must pan left: L={} R={}", left_buf[0], left_buf[1]);
+
+    // Beyond max_distance -> returns false without queueing a voice.
+    assert!(!engine.play_event_spatial("Ak_Play_Imp_Bullets", &[SWITCH_FIRST_PERSON], &listener, [3000.0, 0.0, 0.0], 1.0, 2000.0));
+    assert_eq!(engine.active_voice_count(), 0);
+
+    // Bridge spatial & direct cue helpers work cleanly against the synthetic bank.
+    let mut bridge = cues::PlayAudioBridge::new_headless(Some(&dir), 48_000, "TestMap");
+    assert!(bridge.trigger_cue(cues::PlayAudioCue::EnemyHit));
+    assert!(bridge.trigger_spatial_cue(cues::PlayAudioCue::EnemyHit, &listener, [0.0, 100.0, 0.0], 2000.0));
+    assert!(!bridge.trigger_spatial_cue(cues::PlayAudioCue::EnemyHit, &listener, [5000.0, 0.0, 0.0], 2000.0));
+    assert_eq!(bridge.stats().total_triggered, 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn play_audio_bridge_detects_shield_ffyl_pause_and_level_up_edges_without_spam() {
+    use crate::audio::cues::{PlayAudioBridge, PlayAudioCue};
+    use crate::down::DownPhase;
+    use crate::pause_movie::PauseMenuState;
+    use crate::sim::{HudSnapshot, Snapshot};
+
+    let mut bridge = PlayAudioBridge::new_headless(None, 48_000, "Sanctuary_P");
+
+    // 1. Shield lifecycle: seed -> partial hit -> break -> delay -> recharge start -> recharging -> full -> steady.
+    let mut snap = Snapshot::default();
+    snap.hud = Some(HudSnapshot {
+        shield: Some(100.0),
+        max_shield: Some(100.0),
+        exp_level: Some(1),
+        ..HudSnapshot::default()
+    });
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0, "initial seed must emit zero cues");
+
+    // Partial hit (100 -> 45): no break yet.
+    snap.hud.as_mut().unwrap().shield = Some(45.0);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0);
+
+    // Shield depleted (45 -> 0): fires ShieldDepleted ONCE.
+    snap.hud.as_mut().unwrap().shield = Some(0.0);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 1);
+    assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::ShieldDepleted]);
+
+    // Holding at 0 during recharge delay: never spams.
+    for _ in 0..5 {
+        assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0);
+    }
+
+    // Recharge begins (0 -> 8): fires ShieldRechargeStart ONCE.
+    snap.hud.as_mut().unwrap().shield = Some(8.0);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 1);
+    assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::ShieldRechargeStart]);
+
+    // Continued recharge ticks (8 -> 25 -> 60 -> 92): never spams.
+    for val in [25.0, 60.0, 92.0] {
+        snap.hud.as_mut().unwrap().shield = Some(val);
+        assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0);
+    }
+
+    // Shield reaches full (92 -> 100): fires ShieldFull ONCE.
+    snap.hud.as_mut().unwrap().shield = Some(100.0);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 1);
+    assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::ShieldFull]);
+
+    // Staying full: never spams.
+    for _ in 0..3 {
+        assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0);
+    }
+
+    // Partial damage interrupts recharge and re-arms ShieldRechargeStart.
+    snap.hud.as_mut().unwrap().shield = Some(50.0);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0);
+    snap.hud.as_mut().unwrap().shield = Some(55.0);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 1);
+    assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::ShieldRechargeStart]);
+    snap.hud.as_mut().unwrap().shield = Some(30.0);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0);
+    snap.hud.as_mut().unwrap().shield = Some(35.0);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 1);
+    assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::ShieldRechargeStart]);
+
+    // 2. FFYL Enter (Alive -> Downed) -> hold -> Second Wind -> hold -> RespawnWarp -> hold.
+    snap.down_phase = DownPhase::Downed;
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 1);
+    assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::FfylEnter]);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0, "FFYL must not spam while Downed");
+
+    snap.down_phase = DownPhase::Alive;
+    snap.second_wind_active = true;
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 1);
+    assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::SecondWind]);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0, "SecondWind must not spam while held");
+
+    snap.second_wind_active = false;
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0);
+
+    snap.down_phase = DownPhase::Downed;
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 1);
+    assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::FfylEnter]);
+    snap.down_phase = DownPhase::BleedingOut;
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0);
+    snap.down_phase = DownPhase::Respawning;
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 1);
+    assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::RespawnWarp]);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0, "RespawnWarp must not spam while Respawning");
+    snap.down_phase = DownPhase::Alive;
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0);
+
+    // 3. Pause menu open / close toggle edges.
+    snap.pause_menu = Some(PauseMenuState::default());
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 1);
+    assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::PauseOpen]);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0, "PauseOpen must not spam while open");
+
+    snap.pause_menu = None;
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 1);
+    assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::PauseClose]);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0, "PauseClose must not spam while closed");
+
+    // 4. Level up edge detection (1 -> 2 -> 2 -> 3).
+    snap.hud.as_mut().unwrap().exp_level = Some(2);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 1);
+    assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::LevelUp]);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0, "LevelUp must not spam at same level");
+
+    snap.hud.as_mut().unwrap().exp_level = Some(3);
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 1);
+    assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::LevelUp]);
+}
+
+#[test]
+fn all_play_audio_cues_including_wa2_have_candidates_and_positive_gains() {
+    use crate::audio::cues::{PlayAudioCue, cue_candidates, cue_default_gain};
+
+    const WA2_CUES: &[PlayAudioCue] = &[
+        PlayAudioCue::ShieldDepleted,
+        PlayAudioCue::ShieldRechargeStart,
+        PlayAudioCue::ShieldFull,
+        PlayAudioCue::CritHit,
+        PlayAudioCue::EnemyHit,
+        PlayAudioCue::EnemyDeath,
+        PlayAudioCue::FfylEnter,
+        PlayAudioCue::SecondWind,
+        PlayAudioCue::RespawnWarp,
+        PlayAudioCue::MissionAccept,
+        PlayAudioCue::MissionObjective,
+        PlayAudioCue::MissionComplete,
+        PlayAudioCue::LevelUp,
+        PlayAudioCue::SkillSpend,
+        PlayAudioCue::FastTravelOpen,
+        PlayAudioCue::PauseOpen,
+        PlayAudioCue::PauseClose,
+    ];
+    for &cue in WA2_CUES {
+        assert!(PlayAudioCue::ALL.contains(&cue), "missing {:?} from PlayAudioCue::ALL", cue);
+    }
+    for &cue in PlayAudioCue::ALL {
+        let candidates = cue_candidates(cue);
+        assert!(!candidates.is_empty(), "{:?} must have non-empty cue_candidates", cue);
+        for &c in candidates {
+            assert!(!c.is_empty(), "empty candidate name for {:?}", cue);
+        }
+        let gain = cue_default_gain(cue);
+        assert!(gain.is_finite() && gain > 0.0 && gain <= 1.0, "invalid default gain {gain} for {:?}", cue);
+    }
+}
+
+#[test]
+#[ignore = "requires local Borderlands 2 installation"]
+fn real_install_verifies_wa2_combat_shield_ffyl_mission_and_ui_cues_decode_cleanly() {
+    use crate::audio::cues::{PlayAudioCue, cue_candidates, cue_switches};
+    use ow_assets::wwise::SWITCH_THIRD_PERSON;
+
+    let cooked = real_bl2_cooked_dir();
+    assert!(cooked.is_dir(), "BL2 CookedPCConsole not found at {}", cooked.display());
+    let store = WwiseAudioStore::open(&cooked).expect("open BL2 WwiseAudioStore");
+
+    const WA2_CUES: &[PlayAudioCue] = &[
+        PlayAudioCue::ShieldDepleted,
+        PlayAudioCue::ShieldRechargeStart,
+        PlayAudioCue::ShieldFull,
+        PlayAudioCue::CritHit,
+        PlayAudioCue::EnemyHit,
+        PlayAudioCue::EnemyDeath,
+        PlayAudioCue::FfylEnter,
+        PlayAudioCue::SecondWind,
+        PlayAudioCue::RespawnWarp,
+        PlayAudioCue::MissionAccept,
+        PlayAudioCue::MissionObjective,
+        PlayAudioCue::MissionComplete,
+        PlayAudioCue::LevelUp,
+        PlayAudioCue::SkillSpend,
+        PlayAudioCue::FastTravelOpen,
+        PlayAudioCue::PauseOpen,
+        PlayAudioCue::PauseClose,
+    ];
+
+    let mut cues_passed = 0usize;
+    let mut cues_failed = 0usize;
+    let mut candidates_passed = 0usize;
+    let mut candidates_failed = 0usize;
+
+    eprintln!(
+        "\n{:<22} | {:<46} | {:<22} | {:>4} | {:>10} | {:>8} | {:>6} | STATUS",
+        "WA2 CUE", "AKEVENT CANDIDATE", "BANK", "SRCS", "RATE/CH", "DUR(ms)", "PEAK"
+    );
+    eprintln!("{}", "-".repeat(142));
+
+    for &cue in WA2_CUES {
+        let switches = cue_switches(cue);
+        let mut cue_ok = true;
+        for &cand in cue_candidates(cue) {
+            let Some(trace) = store.resolve_event_trace_with_switches(cand, switches) else {
+                eprintln!("{:<22} | {:<46} | {:<22} | {:>4} | {:>10} | {:>8} | {:>6} | FAIL(no-event)", cue.label(), cand, "-", 0, "-", "-", "-");
+                candidates_failed += 1;
+                cue_ok = false;
+                continue;
+            };
+            let tp_hit = trace.matched_switches.iter().any(|ms| ms.matched_switch == Some(SWITCH_THIRD_PERSON));
+            if trace.sources.is_empty() || tp_hit {
+                eprintln!(
+                    "{:<22} | {:<46} | {:<22} | {:>4} | {:>10} | {:>8} | {:>6} | FAIL(srcs={},tp={})",
+                    cue.label(),
+                    cand,
+                    trace.bank_name.as_deref().unwrap_or("-"),
+                    trace.sources.len(),
+                    "-",
+                    "-",
+                    "-",
+                    trace.sources.len(),
+                    tp_hit
+                );
+                candidates_failed += 1;
+                cue_ok = false;
+                continue;
+            }
+            let wem = store.read_wem(&trace.sources[0]);
+            let decoded = wem.ok().and_then(|bytes| decode_wem_to_pcm(&bytes).ok());
+            match decoded {
+                Some(clip)
+                    if clip.frame_count() > 0
+                        && clip.samples.iter().all(|s| s.is_finite())
+                        && clip.peak_amplitude() > 0.01
+                        && clip.peak_amplitude() <= 2.5 =>
+                {
+                    let peak = clip.peak_amplitude();
+                    eprintln!(
+                        "{:<22} | {:<46} | {:<22} | {:>4} | {:>5}Hz {}c | {:>8} | {:>6} | OK",
+                        cue.label(),
+                        cand,
+                        trace.bank_name.as_deref().unwrap_or("-"),
+                        trace.sources.len(),
+                        clip.sample_rate,
+                        clip.channels,
+                        ow_core::fmt::fmt_f(clip.duration_seconds() * 1_000.0, 1),
+                        ow_core::fmt::fmt_f(f64::from(peak), 4),
+                    );
+                    candidates_passed += 1;
+                }
+                Some(clip) => {
+                    eprintln!(
+                        "{:<22} | {:<46} | {:<22} | {:>4} | {:>5}Hz {}c | {:>8} | {:>6} | FAIL(bad-pcm)",
+                        cue.label(),
+                        cand,
+                        trace.bank_name.as_deref().unwrap_or("-"),
+                        trace.sources.len(),
+                        clip.sample_rate,
+                        clip.channels,
+                        ow_core::fmt::fmt_f(clip.duration_seconds() * 1_000.0, 1),
+                        ow_core::fmt::fmt_f(f64::from(clip.peak_amplitude()), 4),
+                    );
+                    candidates_failed += 1;
+                    cue_ok = false;
+                }
+                None => {
+                    eprintln!(
+                        "{:<22} | {:<46} | {:<22} | {:>4} | {:>10} | {:>8} | {:>6} | FAIL(decode)",
+                        cue.label(),
+                        cand,
+                        trace.bank_name.as_deref().unwrap_or("-"),
+                        trace.sources.len(),
+                        "-",
+                        "-",
+                        "-",
+                    );
+                    candidates_failed += 1;
+                    cue_ok = false;
+                }
+            }
+        }
+        if cue_ok {
+            cues_passed += 1;
+        } else {
+            cues_failed += 1;
+        }
+    }
+
+    eprintln!(
+        "\nWA2 REAL BL2 SUMMARY: cues {cues_passed}/{} passed ({cues_failed} failed); candidates {candidates_passed}/{} passed ({candidates_failed} failed)",
+        WA2_CUES.len(),
+        candidates_passed + candidates_failed,
+    );
+    assert_eq!(cues_failed, 0, "every WA2 cue must resolve and decode cleanly");
+    assert_eq!(candidates_failed, 0, "every WA2 candidate must resolve and decode cleanly");
+    assert_eq!(cues_passed, WA2_CUES.len());
+}
