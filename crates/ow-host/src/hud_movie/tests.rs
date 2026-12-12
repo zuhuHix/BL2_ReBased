@@ -767,6 +767,208 @@ fn driver_sync_after_advance_applies_3d_turn_after_time_threshold() {
     assert!(driver.is_3d_turn_applied());
 }
 
+#[test]
+fn use_prompt_infer_from_prompt_classifies_all_interaction_categories() {
+    // Fast Travel / Terminal -> `"computer"` (frame 11; matches 01_real_fast_travel_station.png).
+    assert_eq!(
+        UsePromptState::infer_from_prompt("[E] TRAVEL"),
+        UsePromptState::new("computer", "[E] TRAVEL")
+    );
+    assert_eq!(
+        UsePromptState::infer_from_prompt("  [E]   Fast Travel  "),
+        UsePromptState::new("computer", "[E] Fast Travel")
+    );
+
+    // Shop / Vendor -> `"shop"` (confirmed live CONTROLS.md:156).
+    for prompt in [
+        "[E] SHOP",
+        "[E] Buy",
+        "[E] Vending Machine",
+        "[E] Marcus Munitions",
+        "[E] Ammo Dump",
+        "[E] Dr. Zed's Meds",
+        "[E] Crazy Earl's Black Market",
+    ] {
+        let inferred = UsePromptState::infer_from_prompt(prompt);
+        assert_eq!(inferred.frame, "shop", "prompt={prompt:?}");
+        assert_eq!(inferred.text, prompt);
+    }
+
+    // Talk / NPC / Turn-In -> `"talk"` (confirmed live CONTROLS.md:156; outranks `"MARCUS"` / `"ZED"`).
+    for prompt in [
+        "[E] TALK",
+        "[E] Talk to Marcus",
+        "[E] Talk to Dr. Zed",
+        "[E] Speak with Synth NPC",
+        "[E] Turn In Mission",
+        "[E] Accept Mission",
+    ] {
+        let inferred = UsePromptState::infer_from_prompt(prompt);
+        assert_eq!(inferred.frame, "talk", "prompt={prompt:?}");
+        assert_eq!(inferred.text, prompt);
+    }
+
+    // Open / Close / Chest / Door -> `"open"` (confirmed live CONTROLS.md:157 for chests).
+    for prompt in [
+        "[E] OPEN",
+        "[E] Open Golden Chest",
+        "[E] Open Sanctuary Door",
+        "[E] Close Sanctuary Door",
+        "[E] Loot Locker",
+    ] {
+        let inferred = UsePromptState::infer_from_prompt(prompt);
+        assert_eq!(inferred.frame, "open", "prompt={prompt:?}");
+        assert_eq!(inferred.text, prompt);
+    }
+
+    // Pickups -> `"pickup"` (frame 55; outranks `"AMMO"` so ammo pickups stay `"pickup"`), Equip -> `"guns"` (frame 8).
+    for prompt in [
+        "[E] Pick up Synth Pistol",
+        "[E] Pick up Pistol Ammo",
+        "[E] Take Synth Crystal",
+    ] {
+        let inferred = UsePromptState::infer_from_prompt(prompt);
+        assert_eq!(inferred.frame, "pickup", "prompt={prompt:?}");
+        assert_eq!(inferred.text, prompt);
+    }
+    assert_eq!(
+        UsePromptState::infer_from_prompt("[E] Equip Synth Rifle"),
+        UsePromptState::new("guns", "[E] Equip Synth Rifle")
+    );
+
+    // Generic use / default -> `"use"` (word boundaries prevent `"ZED"` in `"Customized"` or `"EARL"` in `"Pearl"`).
+    for prompt in ["[E] USE", "[E] Activate Switch", "[E] Customized Station", "[E] Inspect Pearl"] {
+        let inferred = UsePromptState::infer_from_prompt(prompt);
+        assert_eq!(inferred.frame, "use", "prompt={prompt:?}");
+        assert_eq!(inferred.text, prompt);
+    }
+
+    // Empty / whitespace -> `"none"`, empty text.
+    assert_eq!(
+        UsePromptState::infer_from_prompt(""),
+        UsePromptState::new("none", "")
+    );
+    assert_eq!(
+        UsePromptState::infer_from_prompt("   \t\n  "),
+        UsePromptState::new("none", "")
+    );
+
+    // Bl2HudState builder & mutator helpers.
+    let built = Bl2HudState::default().with_use_prompt(Some(UsePromptState::infer_from_prompt("[E] SHOP")));
+    assert_eq!(built.use_prompt, Some(UsePromptState::new("shop", "[E] SHOP")));
+
+    let mut st = Bl2HudState::default();
+    st.set_interact_prompt_text(Some("[E] TRAVEL"));
+    assert_eq!(st.use_prompt, Some(UsePromptState::new("computer", "[E] TRAVEL")));
+    st.set_interact_prompt_text(Some("   "));
+    assert_eq!(st.use_prompt, None);
+    st.set_interact_prompt_text(Some("[E] OPEN"));
+    assert_eq!(st.use_prompt, Some(UsePromptState::new("open", "[E] OPEN")));
+    st.set_interact_prompt_text(None);
+    assert_eq!(st.use_prompt, None);
+}
+
+#[test]
+fn driver_sync_state_drives_use_prompt_frames_text_visibility_and_clears_to_none() {
+    let mut player = RuffleMoviePlayer::new_headless();
+    let handle = player
+        .load(&MovieDescriptor::new(
+            "SynthPkg.MockHudUsePrompts",
+            build_synthetic_mock_hud_swf(),
+        ))
+        .unwrap();
+
+    let mut driver = Bl2HudDriver::new(handle);
+    driver.set_apply_3d_turn(false);
+
+    // Initial boot with `use_prompt: None` leaves `p1.tools` on `"none"`, empty desc, hidden.
+    let mut state = Bl2HudState::default();
+    assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+    assert_eq!(
+        player.get_variable(handle, "p1.tools.frame").unwrap(),
+        AsValue::String("none".to_string())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.tools.desc").unwrap(),
+        AsValue::String(String::new())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.tools._visible").unwrap(),
+        AsValue::Bool(false)
+    );
+
+    // Cycle through every native interaction category and verify frame, text, visibility, and diff-skip.
+    for (raw, expected_frame) in [
+        ("[E] TRAVEL", "computer"),
+        ("[E] SHOP", "shop"),
+        ("[E] OPEN", "open"),
+        ("[E] TALK", "talk"),
+        ("[E] Pick up Synth Pistol", "pickup"),
+        ("[E] Equip Synth Shotgun", "guns"),
+        ("[E] USE", "use"),
+    ] {
+        state.set_interact_prompt_text(Some(raw));
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.tools.frame").unwrap(),
+            AsValue::String(expected_frame.to_string()),
+            "raw={raw}"
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.tools.desc").unwrap(),
+            AsValue::String(raw.to_string()),
+            "raw={raw}"
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.tools._visible").unwrap(),
+            AsValue::Bool(true),
+            "raw={raw}"
+        );
+
+        let calls = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls,
+            "unchanged use_prompt must diff-skip with 0 AVM1 calls"
+        );
+    }
+
+    // Clearing back to `None` resets `p1.tools` to `"none"`, clears `desc`, and hides the clip.
+    state.set_interact_prompt_text(None);
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(
+        player.get_variable(handle, "p1.tools.frame").unwrap(),
+        AsValue::String("none".to_string())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.tools.desc").unwrap(),
+        AsValue::String(String::new())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.tools._visible").unwrap(),
+        AsValue::Bool(false)
+    );
+
+    // Explicit `"none"` or blank frame also clears cleanly.
+    state = state.with_use_prompt(Some(UsePromptState::new("shop", "[E] SHOP")));
+    driver.sync_state(&mut player, &state).unwrap();
+    state = state.with_use_prompt(Some(UsePromptState::new("none", "")));
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(
+        player.get_variable(handle, "p1.tools.frame").unwrap(),
+        AsValue::String("none".to_string())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.tools.desc").unwrap(),
+        AsValue::String(String::new())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.tools._visible").unwrap(),
+        AsValue::Bool(false)
+    );
+}
+
 // ------------------------------------------------------------------------------------------------ real BL2 HUD GPU test
 
 fn find_local_ui_run_dir() -> Option<PathBuf> {
@@ -1122,5 +1324,240 @@ fn real_bl2_hud_renders_maya_level_8_phaselock_on_wgpu() {
         errors.lock().unwrap().is_empty(),
         "unexpected wgpu validation errors: {:?}",
         errors.lock().unwrap()
+    );
+}
+
+#[test]
+#[ignore = "requires locally converted local/ui/run/UI_HUD/HUD.swf"]
+fn real_bl2_hud_p1_tools_frame_labels_and_text_render() {
+    use crate::executor::block_on;
+
+    let Some(run_dir) = find_local_ui_run_dir() else {
+        panic!("local/ui/run/UI_HUD/HUD.swf missing");
+    };
+    let hud_bytes = std::fs::read(run_dir.join("UI_HUD").join("HUD.swf")).unwrap();
+    let virtual_assets = load_virtual_hud_assets(&run_dir);
+
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .ok()
+    .or_else(|| {
+        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+        .ok()
+    })
+    .expect("no GPU or fallback adapter available");
+
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("ow-host p1.tools test"),
+        required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+        ..Default::default()
+    }))
+    .unwrap();
+
+    let (w, h) = (1280u32, 720u32);
+    let mut player = RuffleMoviePlayer::new_wgpu(
+        instance,
+        adapter,
+        device.clone(),
+        queue.clone(),
+        (w, h),
+    )
+    .unwrap();
+    player.register_virtual_assets(virtual_assets).unwrap();
+    let handle = player
+        .load(&MovieDescriptor::new("UI_HUD/HUD.swf", hud_bytes))
+        .unwrap();
+
+    let mut driver = Bl2HudDriver::new(handle);
+    let mut state = Bl2HudState::default();
+    for _ in 0..HUD_PREWARM_FRAMES {
+        driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+    }
+    assert!(driver.is_booted());
+
+    // 1. Verify every p1.tools frame label in real UI_HUD.HUD.
+    let expected_labels: &[(&str, f64)] = &[
+        ("none", 1.0),
+        ("use", 2.0),
+        ("smash", 3.0),
+        ("objective", 4.0),
+        ("open", 5.0),
+        ("drive", 6.0),
+        ("flip", 7.0),
+        ("guns", 8.0),
+        ("talk", 9.0),
+        ("bountyboard", 10.0),
+        ("computer", 11.0),
+        ("heal", 12.0),
+        ("shop", 13.0),
+        ("cannotUse", 14.0),
+        ("full", 15.0),
+        ("pickup", 55.0),
+        ("full_static", 56.0),
+        ("full_ammo", 57.0),
+        ("full_weapon", 58.0),
+        ("trade", 59.0),
+    ];
+    for &(label, expected_frame) in expected_labels {
+        let _ = player
+            .invoke(handle, "p1.tools.gotoAndStop", &[AsValue::String(label.to_string())])
+            .unwrap();
+        let cur = player.get_variable(handle, "p1.tools._currentframe").unwrap();
+        eprintln!("label={label} -> _currentframe={cur:?}");
+        assert_eq!(cur, AsValue::Number(expected_frame), "label {label}");
+    }
+
+    // Check position & 3D turn properties
+    let p1x = player.get_variable(handle, "p1._x").unwrap();
+    let p1y = player.get_variable(handle, "p1._y").unwrap();
+    let p1xs = player.get_variable(handle, "p1._xscale").unwrap();
+    let tx = player.get_variable(handle, "p1.tools._x").unwrap();
+    let ty = player.get_variable(handle, "p1.tools._y").unwrap();
+    let tyrot = player.get_variable(handle, "p1.tools._yrotation").unwrap();
+    let tvis = player.get_variable(handle, "p1.tools._visible").unwrap();
+    let tb = player.get_bounds(handle, "p1.tools").unwrap();
+    eprintln!("p1=({p1x:?}, {p1y:?}, xs={p1xs:?}) tools=({tx:?}, {ty:?}, yrot={tyrot:?}, vis={tvis:?}, bounds={tb:?})");
+
+    // Return `p1.tools` to `"none"` after the direct label-enumeration loop so the driver's cache
+    // matches the clip state before testing `Bl2HudDriver::sync_state` transitions.
+    let _ = player
+        .invoke(handle, "p1.tools.gotoAndStop", &[AsValue::String("none".to_string())])
+        .unwrap();
+
+    // 2. Capture clean baseline with `use_prompt: None`.
+    let compositor = UiCompositor::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    state.set_interact_prompt_text(None);
+    driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+    assert_eq!(
+        player.get_variable(handle, "p1.tools._currentframe").unwrap(),
+        AsValue::Number(1.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.tools._visible").unwrap(),
+        AsValue::Bool(false)
+    );
+    let none_tex = player.render_to_texture(handle).unwrap();
+    let none_rgba = read_texture_rgba(&device, &queue, &none_tex);
+
+    let cases: &[(&str, &str, f64)] = &[
+        ("[E] TRAVEL", "computer", 11.0),
+        ("[E] USE", "use", 2.0),
+        ("[E] SHOP", "shop", 13.0),
+        ("[E] OPEN", "open", 5.0),
+        ("[E] TALK", "talk", 9.0),
+        ("[E] Pick up Synth Pistol", "pickup", 55.0),
+        ("[E] Equip Synth Rifle", "guns", 8.0),
+    ];
+    let dump_dir = std::env::var("OW_DUMP_TOOLS_PNG").ok().map(PathBuf::from);
+    if let Some(ref d) = dump_dir {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    let count_tools_diff = |rgba: &[u8]| -> (usize, usize) {
+        let mut icon_diff = 0usize;
+        let mut text_diff = 0usize;
+        for y in 410..500u32 {
+            for x in 650..1080u32 {
+                let idx = ((y * w + x) * 4) as usize;
+                if rgba[idx..idx + 4] != none_rgba[idx..idx + 4] {
+                    if x < 704 {
+                        icon_diff += 1;
+                    } else {
+                        text_diff += 1;
+                    }
+                }
+            }
+        }
+        (icon_diff, text_diff)
+    };
+
+    for &(prompt_text, expected_label, expected_frame) in cases {
+        state.set_interact_prompt_text(Some(prompt_text));
+        assert_eq!(
+            state.use_prompt.as_ref().map(|p| p.frame.as_str()),
+            Some(expected_label)
+        );
+        // Single tick MUST immediately render BOTH the glowing blue icon AND crisp white text
+        // (including on `"use"` where Frame 2 DoAction would otherwise wait a frame).
+        driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.tools._currentframe").unwrap(),
+            AsValue::Number(expected_frame),
+            "prompt={prompt_text}"
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.tools.desc").unwrap(),
+            AsValue::String(prompt_text.to_string()),
+            "prompt={prompt_text}"
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.tools._visible").unwrap(),
+            AsValue::Bool(true),
+            "prompt={prompt_text}"
+        );
+
+        let raw_tex = player.render_to_texture(handle).unwrap();
+        let raw_rgba = read_texture_rgba(&device, &queue, &raw_tex);
+        let (icon_diff, text_diff) = count_tools_diff(&raw_rgba);
+        eprintln!(
+            "case ({expected_label}, {prompt_text:?}): frame={expected_frame} icon_diff={icon_diff} text_diff={text_diff}"
+        );
+        assert!(
+            icon_diff > 400,
+            "expected visible glowing blue icon for {expected_label} on frame 0, got {icon_diff} px"
+        );
+        assert!(
+            text_diff > 400,
+            "expected visible white desc text for {prompt_text:?} on frame 0, got {text_diff} px"
+        );
+
+        if let Some(ref d) = dump_dir {
+            let view = raw_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let comp = composite_hud_over_backdrop(&device, &queue, &compositor, &view, w, h);
+            let path = d.join(format!("tools_{expected_label}.png"));
+            std::fs::write(&path, ow_assets::png::encode(w, h, &comp).unwrap()).unwrap();
+        }
+    }
+
+    // Clear back to None: frame 1, empty desc, hidden, and zero residual pixels in `p1.tools` box.
+    state.set_interact_prompt_text(None);
+    driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+    assert_eq!(
+        player.get_variable(handle, "p1.tools._currentframe").unwrap(),
+        AsValue::Number(1.0)
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.tools.desc").unwrap(),
+        AsValue::String(String::new())
+    );
+    assert_eq!(
+        player.get_variable(handle, "p1.tools._visible").unwrap(),
+        AsValue::Bool(false)
+    );
+    let cleared_tex = player.render_to_texture(handle).unwrap();
+    let cleared_rgba = read_texture_rgba(&device, &queue, &cleared_tex);
+    let (icon_rem, text_rem) = count_tools_diff(&cleared_rgba);
+    assert_eq!(
+        (icon_rem, text_rem),
+        (0, 0),
+        "clearing use_prompt must leave zero residual p1.tools pixels"
+    );
+
+    // Re-show after clearing (`None -> Some("[E] USE")`) to confirm re-entry renders icon + text immediately.
+    state.set_interact_prompt_text(Some("[E] USE"));
+    driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+    let reuse_tex = player.render_to_texture(handle).unwrap();
+    let reuse_rgba = read_texture_rgba(&device, &queue, &reuse_tex);
+    let (reuse_icon, reuse_text) = count_tools_diff(&reuse_rgba);
+    assert!(
+        reuse_icon > 400 && reuse_text > 400,
+        "re-showing [E] USE after None must render icon ({reuse_icon}) and text ({reuse_text}) immediately"
     );
 }
