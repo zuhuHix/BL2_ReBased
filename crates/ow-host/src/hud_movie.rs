@@ -10,7 +10,8 @@
 //! - `tools/hud_overlay/{index.html,hud_fields.js,action_skill.js,hud3d.js}` (our clean-room movie driver)
 //!
 //! **Verification status:**
-//! - **Confirmed live in the running game (2026-10-22, `HUD_PARITY.md`, `ACTION_SKILL_HUD.md`):**
+//! - **Confirmed live in the running game (2026-10-22 / 2026-11-06 / 2026-12-12, `HUD_PARITY.md`,
+//!   `ACTION_SKILL_HUD.md`, `CONTROLS.md:156-158`, `01_real_fast_travel_station.png`):**
 //!   - `p1.character` frame `6` for Maya, `UI_HUD_AAIcons/AA-Siren.swf` in `p1.character.cooldown.icon.placeholderTexture`.
 //!   - `p1.character.cooldown`: frame `100` ready (green Siren), frame `2` active (gold flames), frames `3..=99`
 //!     receding red veil (`floor(2 + 98 * (1 - cooldown_left))`).
@@ -20,14 +21,19 @@
 //!     zero-padded 2-digit level text (`"08"`).
 //!   - Pistol (`outer=3`, `spread=9`, `ammo_icon=3`) and Shotgun (`outer=7`, `spread=17`, `ammo_icon=5`) frames.
 //!   - Stage `1280x720` `exactFit`, root on `"16_9"`, `p1` children carrying `_yrotation` (`+25` left, `-25` right).
+//!   - `p1.tools` use prompts: `"shop"` (`[E] SHOP`), `"talk"` (`[E] TALK`), `"open"` (`[E] OPEN`),
+//!     `"use"` (`[E] USE`), and `"computer"` (glowing blue terminal/console icon for `[E] TRAVEL`, matched
+//!     visually against `01_real_fast_travel_station.png` and real `UI_HUD.HUD` frame 11).
 //! - **UNVERIFIED (host approximations / bench readings, not yet confirmed live in the running game):**
 //!   - Crosshair and ammo-icon frames for `Smg`, `AssaultRifle`, `SniperRifle`, and `Launcher`.
 //!   - Firing crosshair bloom widening (`crosshair_bloom`).
 //!   - 2D affine 3D cluster-turn stand-in (`HUD_3D_SCALE = 1.095` fitted, `project_turned_clip`), because Ruffle draws
 //!     2D affine transforms rather than Scaleform's native 3D perspective.
-//!   - FFYL (`p1.dying1`, `p1.secondwind`), mission tracker (`p1.MissionNotifications.Module1..6`), use prompt
-//!     (`p1.tools` / `desc`), damage direction arrows (`p1.dmg_u/r/d/l`), level-up banner (`p1.levelup`), and
-//!     unused panel visibility defaults (`bossModule`, `coop1..3`, `minimapEcho`).
+//!   - FFYL (`p1.dying1`, `p1.secondwind`), mission tracker (`p1.MissionNotifications.Module1..6`), damage direction
+//!     arrows (`p1.dmg_u/r/d/l`), level-up banner (`p1.levelup`), and unused panel visibility defaults (`bossModule`,
+//!     `coop1..3`, `minimapEcho`).
+//!   - Keyword-based `UsePromptState::infer_from_prompt` frame classification (`"pickup"` frame 55 for ground
+//!     pickups, `"guns"` frame 8 for equip prompts, `"open"` for doors/close/loot, `"talk"` for turn-in/accept).
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -373,13 +379,21 @@ impl MissionTrackerState {
     }
 }
 
-/// Interaction / use prompt shown on `p1.tools` (`HUD_PARITY.md`, `tools/hud_overlay/hud_fields.js`, UNVERIFIED).
+/// Interaction / use prompt shown on `p1.tools` (`docs/verification/CONTROLS.md:156-158`,
+/// `docs/verification/HUD_PARITY.md`, `tools/hud_overlay/hud_fields.js`).
+///
+/// Verified `p1.tools` frame labels present in real `UI_HUD.HUD` (59-frame clip):
+/// `"none"` (1), `"use"` (2, pointing hand), `"smash"` (3), `"objective"` (4), `"open"` (5, chest),
+/// `"drive"` (6), `"flip"` (7), `"guns"` (8, gun), `"talk"` (9, speech bubble), `"bountyboard"` (10),
+/// `"computer"` (11, terminal/console — matches `01_real_fast_travel_station.png` for `[E] TRAVEL`),
+/// `"heal"` (12), `"shop"` (13, dollar sign), `"cannotUse"` (14), `"full"` (15), `"pickup"` (55, grab hand),
+/// `"full_static"` (56), `"full_ammo"` (57), `"full_weapon"` (58), `"trade"` (59).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsePromptState {
-    /// Frame label on `p1.tools` (e.g. `"use"`, `"talk"`, `"guns"`).
+    /// Frame label on `p1.tools` (e.g. `"use"`, `"computer"`, `"shop"`, `"open"`, `"talk"`, `"pickup"`, `"guns"`).
     pub frame: String,
-    /// Text written to the bound `desc` variable on `p1.tools`.
+    /// Text written to the bound `desc` variable on `p1.tools` (preserving `[E] <ACTION>` cleanly).
     pub text: String,
 }
 
@@ -390,6 +404,137 @@ impl UsePromptState {
             text: text.into(),
         }
     }
+
+    /// Trims and normalizes `prompt` (preserving `[E] <ACTION>` text cleanly) and infers the matching
+    /// `p1.tools` frame label in `UI_HUD.HUD` (AI-assisted (Antigravity / Gemini 4 Neon)).
+    ///
+    /// Returns `frame = "none"` with empty `text` when `prompt` is empty or whitespace-only.
+    ///
+    /// **Verification status:**
+    /// - Confirmed live (`docs/verification/CONTROLS.md:156-158`): `"shop"`, `"talk"`, `"open"` (chest),
+    ///   and `"use"`.
+    /// - Confirmed visually against `01_real_fast_travel_station.png` + real `UI_HUD.HUD`: `"computer"`
+    ///   (frame 11, glowing blue terminal/console icon) for Fast Travel (`[E] TRAVEL`).
+    /// - **UNVERIFIED** live in-game (host keyword inference onto verified `UI_HUD.HUD` labels): `"pickup"`
+    ///   (frame 55, grab hand) for `"PICK UP"` / `"TAKE"`, `"guns"` (frame 8, gun icon) for `"EQUIP"`,
+    ///   `"open"` for doors / `"CLOSE"` / `"LOOT"`, and `"talk"` for `"TURN IN"` / `"ACCEPT MISSION"`.
+    pub fn infer_from_prompt(prompt: &str) -> Self {
+        let normalized = normalize_prompt_text(prompt);
+        if normalized.is_empty() {
+            return Self::new("none", "");
+        }
+        let action = strip_leading_keycap(&normalized);
+        let upper = action.to_ascii_uppercase();
+        let frame = classify_use_prompt_frame(&upper);
+        Self::new(frame, normalized)
+    }
+}
+
+fn normalize_prompt_text(prompt: &str) -> String {
+    let mut out = String::with_capacity(prompt.len());
+    for word in prompt.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+fn strip_leading_keycap(text: &str) -> &str {
+    if let Some(rest) = text.strip_prefix('[')
+        && let Some(close) = rest.find(']')
+    {
+        let after = rest[close + 1..].trim_start();
+        if !after.is_empty() {
+            return after;
+        }
+    }
+    text
+}
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + nlen;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn contains_word_prefix(haystack: &str, prefix: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(prefix) {
+        let idx = start + rel;
+        if idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric() {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn classify_use_prompt_frame(upper_action: &str) -> &'static str {
+    // 1. Talk / NPC / Turn-In BEFORE Shop so `"Talk to Marcus"` maps to `"talk"`, not `"shop"`.
+    if contains_word(upper_action, "TALK")
+        || contains_word(upper_action, "SPEAK")
+        || contains_word(upper_action, "TURN IN")
+        || contains_word(upper_action, "ACCEPT MISSION")
+    {
+        return "talk";
+    }
+
+    // 2. Weapon / Pickup BEFORE Shop so `"Pick up Pistol Ammo"` maps to `"pickup"`, not `"shop"`.
+    if contains_word(upper_action, "EQUIP") {
+        return "guns";
+    }
+    if contains_word(upper_action, "PICK UP")
+        || contains_word(upper_action, "PICKUP")
+        || contains_word(upper_action, "TAKE")
+    {
+        return "pickup";
+    }
+
+    // 3. Open / Close / Chest / Door.
+    if contains_word(upper_action, "OPEN")
+        || contains_word(upper_action, "CLOSE")
+        || contains_word(upper_action, "LOOT")
+    {
+        return "open";
+    }
+
+    // 4. Shop / Vendor (`CONTROLS.md:156`).
+    if contains_word(upper_action, "SHOP")
+        || contains_word(upper_action, "BUY")
+        || contains_word_prefix(upper_action, "VEND")
+        || contains_word(upper_action, "MARCUS")
+        || contains_word(upper_action, "AMMO")
+        || contains_word(upper_action, "ZED")
+        || contains_word(upper_action, "EARL")
+        || contains_word(upper_action, "BLACK MARKET")
+    {
+        return "shop";
+    }
+
+    // 5. Fast Travel / Terminal (`01_real_fast_travel_station.png` shows `p1.tools` frame 11 `"computer"`).
+    if upper_action.contains("TRAVEL")
+        || contains_word(upper_action, "COMPUTER")
+        || contains_word(upper_action, "TERMINAL")
+    {
+        return "computer";
+    }
+
+    // 6. Default generic interaction (`CONTROLS.md:157`).
+    "use"
 }
 
 /// Complete typed gameplay state pushed into Borderlands 2's real `UI_HUD.HUD` movie via [`Bl2HudDriver`].
@@ -555,11 +700,7 @@ impl Bl2HudState {
             if h.down_phase == DownPhase::Downed && h.bleedout_remaining.is_finite() {
                 st.ffyl_remaining_ratio = Some(st.bleedout_remaining);
             }
-            if let Some(ref prompt) = h.target_prompt {
-                if !prompt.trim().is_empty() {
-                    st.use_prompt = Some(UsePromptState::new("use", prompt.clone()));
-                }
-            }
+            st.set_interact_prompt_text(h.target_prompt.as_deref());
             if let Some(ref mission) = h.mission_status {
                 if !mission.trim().is_empty() {
                     st.mission_tracker = Some(MissionTrackerState::new(mission.clone(), Vec::new()));
@@ -672,11 +813,7 @@ impl Bl2HudState {
                     st.ffyl_remaining_ratio = Some(st.bleedout_remaining);
                 }
             }
-            if let Some(ref prompt) = h.target_prompt
-                && !prompt.trim().is_empty()
-            {
-                st.use_prompt = Some(UsePromptState::new("use", prompt.clone()));
-            }
+            st.set_interact_prompt_text(h.target_prompt.as_deref());
             if let Some(ref mission) = h.mission_status
                 && !mission.trim().is_empty()
             {
@@ -735,6 +872,23 @@ impl Bl2HudState {
         }
 
         st
+    }
+
+    /// Builder helper attaching an explicit [`UsePromptState`] (or `None` to clear `p1.tools`).
+    pub fn with_use_prompt(mut self, prompt: Option<UsePromptState>) -> Self {
+        self.use_prompt = prompt;
+        self
+    }
+
+    /// Sets or clears `self.use_prompt` directly from a host interaction prompt string (such as
+    /// `PlaySnapshot.interact_prompt` or `HudSnapshot.target_prompt`), inferring the verified
+    /// `p1.tools` frame label via [`UsePromptState::infer_from_prompt`].
+    ///
+    /// Passing `None` or an empty/whitespace-only string clears `self.use_prompt` to `None`.
+    pub fn set_interact_prompt_text(&mut self, prompt: Option<&str>) {
+        self.use_prompt = prompt
+            .map(UsePromptState::infer_from_prompt)
+            .filter(|p| !p.text.is_empty());
     }
 }
 
@@ -1258,16 +1412,29 @@ impl Bl2HudDriver {
 
         // 11. Interaction / use prompt (`p1.tools` + bound `desc` variable).
         if self.last.use_prompt.as_ref() != Some(&state.use_prompt) {
-            match state.use_prompt.as_ref() {
-                None => {
-                    self.goto_and_stop_label(player, Some("p1.tools"), "none")?;
-                }
-                Some(prompt) if prompt.frame.trim().is_empty() => {
-                    self.goto_and_stop_label(player, Some("p1.tools"), "none")?;
-                }
-                Some(prompt) => {
-                    self.goto_and_stop_label(player, Some("p1.tools"), &prompt.frame)?;
-                    self.set_string(player, "p1.tools.desc", &prompt.text)?;
+            if self.p1_keys.contains("tools") {
+                match state.use_prompt.as_ref() {
+                    Some(prompt)
+                        if !prompt.frame.trim().is_empty()
+                            && !prompt.frame.eq_ignore_ascii_case("none") =>
+                    {
+                        self.goto_and_stop_label(player, Some("p1.tools"), &prompt.frame)?;
+                        self.set_string(player, "p1.tools.desc", &prompt.text)?;
+                        self.set_bool(player, "p1.tools._visible", true)?;
+                        // In real `UI_HUD.HUD`, Frame 1 (`"none"`) sets `use._visible = false` and
+                        // Frame 2 (`"use"`) sets `use._visible = true` via DoAction, which Ruffle
+                        // queues until the next `advance()`. Flip `p1.tools.use._visible`
+                        // synchronously so `"use"` renders its icon on frame 0 with no pop-in.
+                        if prompt.frame.eq_ignore_ascii_case("use") {
+                            self.set_bool(player, "p1.tools.use._visible", true)?;
+                        }
+                    }
+                    _ => {
+                        self.goto_and_stop_label(player, Some("p1.tools"), "none")?;
+                        self.set_string(player, "p1.tools.desc", "")?;
+                        self.set_bool(player, "p1.tools.use._visible", false)?;
+                        self.set_bool(player, "p1.tools._visible", false)?;
+                    }
                 }
             }
             self.last.use_prompt = Some(state.use_prompt.clone());
