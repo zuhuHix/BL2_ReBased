@@ -977,6 +977,38 @@ fn play(
             None
         }
     };
+    // Sanctuary / map Fast Travel & New-U stations (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED):
+    // native `Skel_FastTravel` pedestal + procedural cyan hologram + collision brushes + round-robin respawn exits.
+    let fast_travel_stations = match ow_host::fast_travel_station::FastTravelStationsState::load_from_scene(
+        &scene,
+        &mut defs,
+        &mut space,
+    ) {
+        Ok(ft) => {
+            let (st_count, verts, tris, texs) = ft.counts();
+            let exit_count: usize = ft.stations().iter().map(|s| s.exit_points.len()).sum();
+            let mut ft_brush_count = 0usize;
+            if st_count > 0 {
+                let ft_source = u32::try_from(labels.len()).unwrap_or(u32::MAX);
+                let ft_brushes = ft.collision_brushes(ft_source);
+                ft_brush_count = ft_brushes.len();
+                if ft_brush_count > 0 {
+                    labels.push(ow_host::fast_travel_station::FAST_TRAVEL_MESH_PATH.to_string());
+                    let mut all_brushes = collision.world.brushes().to_vec();
+                    all_brushes.extend(ft_brushes);
+                    collision.world = ow_host::movement::collide::CollisionWorld::new(all_brushes);
+                }
+            }
+            println!(
+                "fast travel stations: {st_count} station(s), {verts} verts, {tris} tris, {texs} texture(s), {exit_count} exit point(s), {ft_brush_count} collision brush(es)",
+            );
+            ft
+        }
+        Err(e) => {
+            println!("fast travel stations: unavailable ({e}); continuing with empty stations");
+            ow_host::fast_travel_station::FastTravelStationsState::empty()
+        }
+    };
     // The map as a Wave-2 GameplayWorld (lane H-PLAY-SYNC), on its own thread, in Off: the slice gate counts only there.
     let gameplay = if on_world {
         let (nav_map, nav_problems) = ow_host::nav::NavMap::from_scene(&scene, &defs);
@@ -1381,6 +1413,8 @@ fn play(
     } else {
         ow_core::DetMap::new()
     };
+    fast_travel_stations.append_to_draw_plan(&mut plan);
+    let ft_textures = fast_travel_stations.textures().clone();
     println!(
         "draw plan: {} drawn ({} excluded-level), {} batches, {} section instances; eye {} uu above the pawn's centre, world FOV {} deg horiz ({} deg vert), step {} s, at most {} steps a frame",
         plan.stats.drawn,
@@ -1399,14 +1433,19 @@ fn play(
     let library_cell = Rc::new(RefCell::new(library));
     let baked_rc = Rc::new(baked);
     let pillar_rc = Rc::new(pillar_textures);
+    let ft_rc = Rc::new(ft_textures);
     let source = {
         let tex_defs = Rc::clone(&defs_cell);
         let tex_scene = Rc::clone(&scene_rc);
         let tex_lib = Rc::clone(&library_cell);
         let tex_baked = Rc::clone(&baked_rc);
         let tex_pillar = Rc::clone(&pillar_rc);
+        let tex_ft = Rc::clone(&ft_rc);
         Box::new(move |path: &str| {
             if let Some(tex) = tex_pillar.get(path) {
+                return Ok(tex.clone());
+            }
+            if let Some(tex) = tex_ft.get(path) {
                 return Ok(tex.clone());
             }
             texture_or_lighting(&tex_defs.borrow(), &tex_scene, &tex_lib.borrow(), &tex_baked, path)
@@ -1418,6 +1457,9 @@ fn play(
         let tex_lib = Rc::clone(&library_cell);
         Box::new(move |path: &str| {
             if let Some(tex) = pillar_rc.get(path) {
+                return Ok(ow_assets::texture::GpuTexture::Rgba(tex.clone()));
+            }
+            if let Some(tex) = ft_rc.get(path) {
                 return Ok(ow_assets::texture::GpuTexture::Rgba(tex.clone()));
             }
             texture_or_lighting_for_gpu(&tex_defs.borrow(), &tex_scene, &tex_lib.borrow(), &baked_rc, path)
@@ -1819,6 +1861,28 @@ fn play(
                 );
             }
         }
+        if let Some(map_upk_path) = map_upk.as_deref() {
+            let ft_started = Instant::now();
+            match ow_assets::swf_movie::prepare_fast_travel_swf_bundle(&install.root, map_upk_path) {
+                Ok(ft_bundle) => {
+                    println!(
+                        "fast travel ui: queued native BL2 UI_FastTravelStation ({} virtual SWF assets, {} KiB in {} ms)",
+                        ft_bundle.virtual_assets.len(),
+                        ft_bundle.fast_travel_swf.len() / 1024,
+                        millis(ft_started.elapsed()),
+                    );
+                    let layer = ui_layer
+                        .unwrap_or_else(WindowedUiLayer::new)
+                        .with_bl2_fast_travel(ft_bundle);
+                    ui_layer = Some(layer);
+                }
+                Err(e) => {
+                    println!(
+                        "fast travel ui: native BL2 UI_FastTravelStation unavailable ({e}); using fallback"
+                    );
+                }
+            }
+        }
         if let Some(layer) = ui_layer {
             drawer = drawer.with_ui(layer);
         }
@@ -1953,16 +2017,20 @@ fn play(
             range_center,
             ow_host::sanctuary_slice::DEFAULT_RANGE_RADIUS_UU,
         );
-        let down_runtime = ow_host::down::HostPlayDownRuntime::new(ow_host::down::HostPlayDownConfig {
+        let mut down_runtime = ow_host::down::HostPlayDownRuntime::new(ow_host::down::HostPlayDownConfig {
             respawn_station_location: spawn_location,
             respawn_station_rotation: spawn_rotation,
             ..ow_host::down::HostPlayDownConfig::bl2_live_timings()
         });
+        let respawn_loc = ow_host::down::HostPlayDownRuntime::load_respawn_localization(&install.root);
+        let loc_from_game = respawn_loc.from_game_install;
+        down_runtime.set_respawn_localization(respawn_loc);
         println!(
-            "sanctuary slice: Fire Mission {:?} (extracted={}) wired at {} + New-U respawn at spawn (BL2 live timings)",
+            "sanctuary slice: Fire Mission {:?} (extracted={}) wired at {} + New-U respawn at spawn (BL2 live timings, localization_from_game={})",
             mission.mission_title(),
             mission.definition().is_some(),
             marcus_source,
+            loc_from_game,
         );
         Some((mission, down_runtime))
     } else {
@@ -1989,6 +2057,7 @@ fn play(
         .with_doors(doors)
         .with_loot(loot_state)
         .with_vendors(vendors_state)
+        .with_fast_travel_stations(fast_travel_stations)
         .with_inventory(inventory_state)
         .with_map_name(map.clone())
         .with_fov_deg(window.fov_deg);

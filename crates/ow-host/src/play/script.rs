@@ -92,6 +92,22 @@ pub struct SegmentActions {
     /// Toggle the Pause Menu open/closed on first tick (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
     /// UNVERIFIED).
     pub pause_toggle: bool,
+    /// Place Maya inside Sanctuary's rotunda facing `FastTravelStation_0` (~210 uu in front) on first tick
+    /// (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+    pub face_fast_travel: bool,
+    /// Open `UI_FastTravelStation` menu directly on first tick (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// UNVERIFIED).
+    pub fast_travel_open: bool,
+    /// Open the nearest Marcus Weapons vending machine (`ShopKind::Weapons`) directly on first tick
+    /// (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+    pub vendor_open_weapons: bool,
+    /// Jump `host_down` directly into `RespawnStage::ReMaterializing` (progress ~0.45) at `FastTravelStation_0`'s
+    /// exit point with 3rd-person rotunda camera & Maya materializing (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// UNVERIFIED).
+    pub force_rerez: bool,
+    /// Jump directly to post-respawn 1st-person with `Reconstruction` training text box + red `-$FEE` readout active
+    /// (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+    pub force_respawn_notice: bool,
 }
 
 impl SegmentActions {
@@ -128,6 +144,11 @@ impl SegmentActions {
             vendor_open: false,
             vendor_tab: None,
             pause_toggle: false,
+            face_fast_travel: false,
+            fast_travel_open: false,
+            vendor_open_weapons: false,
+            force_rerez: false,
+            force_respawn_notice: false,
         }
     }
 
@@ -163,6 +184,11 @@ impl SegmentActions {
             || self.vendor_open
             || self.vendor_tab.is_some()
             || self.pause_toggle
+            || self.face_fast_travel
+            || self.fast_travel_open
+            || self.vendor_open_weapons
+            || self.force_rerez
+            || self.force_respawn_notice
     }
 }
 
@@ -236,7 +262,12 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 | "spawn_range_targets"
                 | "give_up"
                 | "vendor_open"
+                | "vendor_open_weapons"
                 | "pause"
+                | "face_fast_travel"
+                | "fast_travel_open"
+                | "force_rerez"
+                | "force_respawn_notice"
         )
     {
         let mut jump = false;
@@ -277,10 +308,15 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 "spawn_range_targets" => extra.spawn_range_targets = true,
                 "give_up" => extra.give_up = true,
                 "vendor_open" => extra.vendor_open = true,
+                "vendor_open_weapons" => extra.vendor_open_weapons = true,
                 "pause" => extra.pause_toggle = true,
+                "face_fast_travel" => extra.face_fast_travel = true,
+                "fast_travel_open" => extra.fast_travel_open = true,
+                "force_rerez" => extra.force_rerez = true,
+                "force_respawn_notice" => extra.force_respawn_notice = true,
                 other => {
                     return Err(format!(
-                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, mission_*, force_down, second_wind, spawn_range_targets, give_up, vendor_open, pause, or wait)"
+                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, mission_*, force_down, second_wind, spawn_range_targets, give_up, vendor_open, vendor_open_weapons, pause, face_fast_travel, fast_travel_open, force_rerez, force_respawn_notice, or wait)"
                     ));
                 }
             }
@@ -805,10 +841,60 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             false,
             step_seconds(),
         ),
+        "vendor_open_weapons" => (
+            "vendor_open_weapons",
+            SegmentActions {
+                vendor_open_weapons: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
         "pause" => (
             "pause",
             SegmentActions {
                 pause_toggle: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "face_fast_travel" => (
+            "face_fast_travel",
+            SegmentActions {
+                face_fast_travel: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "fast_travel_open" => (
+            "fast_travel_open",
+            SegmentActions {
+                fast_travel_open: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "force_rerez" => (
+            "force_rerez",
+            SegmentActions {
+                force_rerez: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "force_respawn_notice" => (
+            "force_respawn_notice",
+            SegmentActions {
+                force_respawn_notice: true,
                 ..SegmentActions::none()
             },
             false,
