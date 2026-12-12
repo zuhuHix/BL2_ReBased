@@ -2137,6 +2137,22 @@ mod tests {
             !pl_unlocked.contains("Next Level"),
             "unlocked 1/1 Phaselock must omit Next Level: {pl_unlocked}"
         );
+
+        // Action Skill (`rank: 0, max_rank: 1`): green cooldown when unlocked vs locked.
+        let mut pl_zero = phaselock;
+        pl_zero.rank = 0;
+        let pl_zero_unlocked = skill_info_html(&pl_zero, false, 0, &strings);
+        assert!(
+            pl_zero_unlocked.contains(&format!(
+                "Cooldown: <font color='{SKILL_COLOR_MAXED}'>13</font> seconds"
+            )),
+            "expected green cooldown for rank 0 unlocked action skill: {pl_zero_unlocked}"
+        );
+        let pl_zero_locked = skill_info_html(&pl_zero, true, 0, &strings);
+        assert!(
+            !pl_zero_locked.contains(SKILL_COLOR_MAXED),
+            "locked rank 0 action skill must not highlight cooldown green: {pl_zero_locked}"
+        );
     }
 
     #[test]

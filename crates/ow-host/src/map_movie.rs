@@ -883,6 +883,7 @@ impl Bl2MapDriver {
         let offset_y = if lc_y.is_finite() { lc_y } else { 0.0 };
 
         let mut seen = BTreeSet::new();
+        let mut inserted_non_player = false;
 
         // Static extracted landmarks from `TacticalMapBundle`
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -902,7 +903,8 @@ impl Bl2MapDriver {
             let [u, v] = movie_point(f64::from(loc[0]), f64::from(loc[1]), centre);
             let lx = map_x + u * scale_factor - offset_x;
             let ly = map_y + v * scale_factor - offset_y;
-            self.upsert_landmark(player, &key, "landmarks", lx, ly, 0.0, frame)?;
+            inserted_non_player |=
+                self.upsert_landmark(player, &key, "landmarks", lx, ly, 0.0, frame)?;
             seen.insert(key);
         }
 
@@ -919,11 +921,23 @@ impl Bl2MapDriver {
             let [u, v] = movie_point(f64::from(lm.position[0]), f64::from(lm.position[1]), centre);
             let lx = map_x + u * scale_factor - offset_x;
             let ly = map_y + v * scale_factor - offset_y;
-            self.upsert_landmark(player, &key, "landmarks", lx, ly, 0.0, frame)?;
+            inserted_non_player |=
+                self.upsert_landmark(player, &key, "landmarks", lx, ly, 0.0, frame)?;
             seen.insert(key);
         }
 
         // Player arrow placed last so it renders on top of map icons and rotates with Maya's yaw.
+        // If any new non-player landmark was inserted above, re-add the player arrow so it gets
+        // `getNextHighestDepth()` above the newly added clips too.
+        if inserted_non_player
+            && let Some(prev_player) = self.placed_landmarks.remove("player")
+        {
+            let _ = self.invoke_raw(
+                player,
+                "map.removeLandmark",
+                &[AsValue::String(prev_player)],
+            );
+        }
         let yaw_deg = if map_view.compass_heading_deg.is_finite() {
             f64::from(map_view.compass_heading_deg)
         } else {
@@ -931,7 +945,7 @@ impl Bl2MapDriver {
         };
         let p_screen_x = map_x + player_mv[0] * scale_factor - offset_x;
         let p_screen_y = map_y + player_mv[1] * scale_factor - offset_y;
-        self.upsert_landmark(
+        let _ = self.upsert_landmark(
             player,
             "player",
             "players",
@@ -973,7 +987,7 @@ impl Bl2MapDriver {
         y: f64,
         rotation_deg: f64,
         frame: &str,
-    ) -> Result<(), MovieError> {
+    ) -> Result<bool, MovieError> {
         let sx = if x.is_finite() { x } else { 0.0 };
         let sy = if y.is_finite() { y } else { 0.0 };
         let rot = if rotation_deg.is_finite() { rotation_deg } else { 0.0 };
@@ -993,6 +1007,7 @@ impl Bl2MapDriver {
                     AsValue::Bool(false),
                 ],
             )?;
+            Ok(false)
         } else {
             let ret = self.invoke_value(
                 player,
@@ -1016,8 +1031,8 @@ impl Bl2MapDriver {
             // Frame 1 hides the source `players` and `landmarks` templates).
             let _ = self.set_bool(player, &format!("map.landmarkContainer.{clip_name}._visible"), true);
             self.placed_landmarks.insert(key.to_string(), clip_name);
+            Ok(true)
         }
-        Ok(())
     }
 
     // -------------------------------------------------------------------------------------------- getBounds hit-testing

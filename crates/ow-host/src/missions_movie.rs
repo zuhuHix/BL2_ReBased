@@ -16,7 +16,7 @@
 //! **Verification status (`AGENTS.md` rule 7):**
 //! - Live `Borderlands2.exe` (`2026-12-11` / `2026-12-12` `tabs_live.json` & `06_real_status_missions.png`):
 //!   confirmed `MY MISSIONS (Region)` header, `Sanctuary` / `Completed` dividers, `xp / next_level_xp`
-//!   (`26218 / 28126` using `R(n)` verified in `NATIVE_PROGRESSION.md` section 3), glowing yellow
+//!   format (using `R(n)` verified in `NATIVE_PROGRESSION.md` section 3), glowing yellow
 //!   `header.nav1` (`_root.bMissionLogEnabled = true` + `header.gotoAndStop("logs")`), green
 //!   `LEVEL: N` / `DIFFICULTY: NORMAL` bar, `missions` `_xscale = 92.0`, and full footer tooltip bar
 //!   `[Page Up] / [Page Down] Scroll     [Enter] Track     [Q] Sort     [Escape] Close     [F] Ignore`
@@ -261,18 +261,25 @@ pub fn mission_xp_bar(
 
 /// Required cumulative experience for `level` using Borderlands 2's verified level curve
 /// (`NATIVE_PROGRESSION.md` section 3, confirmed in live `Borderlands2.exe` 2026-10-02:
-/// `R(n) = max(0, trunc(f32(60 * (n^2.8 + 7.33))) - 499)`, giving `R(8) = 20208`, `R(9) = 28126`,
-/// matching `06_real_status_missions.png`'s `26218 / 28126` readout).
+/// `R(n) = max(0, trunc(f32(60 * (n^2.8 + 7.33))) - 499)`, giving `R(8) = 20208`, `R(9) = 28126`).
 pub fn bl2_exp_required_for_level(level: u32) -> u32 {
     if level <= 1 {
         return 0;
     }
     let n = f64::from(level);
     let raw = (60.0 * (ow_core::num::pow_f64(n, 2.8) + 7.33)) as f32;
+    if !raw.is_finite() {
+        return u32::MAX;
+    }
     let base = (60.0 * (1.0_f64 + 7.33)) as f32;
-    (raw.trunc() as i64)
-        .saturating_sub(base.trunc() as i64)
-        .max(0) as u32
+    let diff = raw.trunc() - base.trunc();
+    if !diff.is_finite() || diff <= 0.0 {
+        return 0;
+    }
+    if diff >= (u32::MAX as f32) {
+        return u32::MAX;
+    }
+    (diff as i64).clamp(0, i64::from(u32::MAX)) as u32
 }
 
 /// Returns the crisp `#RRGGBB` colour for `missions.missionSummary.difficultybar` frame labels
@@ -1101,9 +1108,7 @@ impl Bl2MissionsDriver {
             self.can_scroll = false;
             self.render_general(player, view)?;
             let cancel_html = format!(
-                "<textformat leading=\"{DEFAULT_HINT_LEADING}\"><p align=\"center\"><font face=\"$WillowBody\" size=\"{}\" color=\"{}\">{}</font></p></textformat>",
-                self.hint_size,
-                self.hint_color,
+                "<textformat leading=\"{DEFAULT_HINT_LEADING}\"><p align=\"center\"><font face=\"$WillowBody\" size=\"{DEFAULT_HINT_SIZE}\" color=\"{DEFAULT_HINT_COLOR}\">{}</font></p></textformat>",
                 escape_flash_html(
                     &self
                         .bundle
@@ -1592,6 +1597,18 @@ mod tests {
     use super::*;
     use crate::inventory_movie::status_tabs::{MissionEntryView, MissionObjectiveView};
     use ow_ui::movie::MovieDescriptor;
+
+    #[test]
+    fn bl2_exp_required_for_level_matches_known_levels_and_saturates_safely() {
+        assert_eq!(bl2_exp_required_for_level(0), 0);
+        assert_eq!(bl2_exp_required_for_level(1), 0);
+        assert_eq!(bl2_exp_required_for_level(8), 20_208);
+        assert_eq!(bl2_exp_required_for_level(9), 28_126);
+        assert!(bl2_exp_required_for_level(80) > bl2_exp_required_for_level(9));
+        // High levels must saturate cleanly to `u32::MAX` without modulo wraparound.
+        assert_eq!(bl2_exp_required_for_level(1000), u32::MAX);
+        assert_eq!(bl2_exp_required_for_level(u32::MAX), u32::MAX);
+    }
 
     fn sample_bundle() -> MissionLogBundle {
         MissionLogBundle {

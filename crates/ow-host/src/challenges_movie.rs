@@ -28,8 +28,8 @@
 //!   Bonus Stat lines inside the frame, challenge rank numbers (`1..5`) beside tiered progress bars,
 //!   yellow `header.nav5` highlight, and `#A4E8F3` `SIZE="15"` `LEADING="-2"` footer tooltip bar.
 //! - Host fallback stat values (`+0.0%` when unlocked bonuses are empty), Scale-9 `bonusStats.bkgd`
-//!   height fit (`336.0` px), panel body colours (`#E6F2FA`, `#8A929A`, `#FFD100`), and fallback 3D
-//!   tilt (`7.24 deg`) are **UNVERIFIED** in the running game.
+//!   height fit (`326.0..=356.0` px, default `342.0` px), panel body colours (`#E6F2FA`, `#8A929A`,
+//!   `#FFD100`), and fallback 3D tilt (`7.24 deg`) are **UNVERIFIED** in the running game.
 //! - Per `AGENTS.md` rule 1, no game-derived challenge descriptions or stat tables are embedded in
 //!   this module; all live challenge/stat values come from [`BadassRankTabView`].
 
@@ -973,7 +973,7 @@ impl Bl2ChallengesDriver {
         }
         let _ = self.set_bool(player, "challenges.challengesPanel.prestige._visible", false);
 
-        // 3. Footer tooltip bar (`[Q]` toggle + `[Esc]` Close).
+        // 3. Footer tooltip bar (`[Q]` toggle + `[Escape]` Close).
         let tip_html = format_challenges_tooltip_html(view);
         self.set_html_text(player, "tooltips.tooltips", &tip_html)?;
         Ok(())
@@ -1485,6 +1485,24 @@ mod tests {
         assert!(header_html.contains("CHALLENGES "));
         assert!(header_html.contains("(Category)"));
 
+        // Verify all 3 branches of `challenge_display_rank`.
+        let mut ch = ChallengeRowView {
+            title: "Synth".to_string(),
+            category: "General".to_string(),
+            description: "Synthetic.".to_string(),
+            current_tier: 3,
+            max_tiers: 5,
+            progress: 10,
+            goal: 20,
+            reward_points: 5,
+            completed: false,
+        };
+        assert_eq!(challenge_display_rank(&ch), 3);
+        ch.current_tier = 0;
+        assert_eq!(challenge_display_rank(&ch), 1);
+        ch.max_tiers = 1;
+        assert_eq!(challenge_display_rank(&ch), 0);
+
         let mut view_off = view;
         view_off.bonus_stats_enabled = false;
         let tip_off = format_challenges_tooltip_html(&view_off);
@@ -1746,12 +1764,12 @@ mod tests {
         let mut tabs = StatusMenuTabState::default();
         tabs.set_active_tab(StatusMenuTab::BadassRank);
         tabs.set_badass_rank(BadassRankTabView {
-            badass_rank: 19192,
-            badass_tokens: 0,
+            badass_rank: 1245,
+            badass_tokens: 4,
             bonus_stats_enabled: true,
             stat_bonuses: Vec::new(),
-            challenges_completed: 14,
-            challenges_total: 227,
+            challenges_completed: 7,
+            challenges_total: 42,
             challenges: vec![
                 ChallengeRowView {
                     title: "Synth Rifle Drill".to_string(),
