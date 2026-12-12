@@ -1,6 +1,8 @@
-//! Owner: lane MENU-VP1 (`lane/menu-vp1-native-vendor-and-pause-movies`) & lane
-//! P3-PAUSE-AND-VENDOR-PARITY (`lane/p3-pause-and-vendor-parity`).
-//! Native Borderlands 2 Scaleform `UI_FrontEnd_TitleMenusClik.TitleMenusClik` Pause Menu driver
+//! Owner: lane MENU-VP1 (`lane/menu-vp1-native-vendor-and-pause-movies`), lane
+//! P3-PAUSE-AND-VENDOR-PARITY (`lane/p3-pause-and-vendor-parity`), and lane
+//! WB3-FRONTEND-MAIN-MENU-AND-CHARACTER-SELECT (`lane/wb3-frontend-main-menu-and-character-select`).
+//! Native Borderlands 2 Scaleform `UI_FrontEnd_TitleMenusClik.TitleMenusClik` Pause Menu and
+//! Front-End Title Menu (`Continue`, `New Game`, `Select Character`, `Options`, `Quit`) driver
 //! for `ow-host` over embedded Ruffle 0.7.1 (`crate::ui::RuffleMoviePlayer`) using
 //! `ow_assets::swf_movie::PauseMenuSwfBundle`.
 //!
@@ -40,7 +42,9 @@
 //! - **UNVERIFIED** host stand-ins: `PauseMenuEntry::ALL` legacy 4-entry ordering for existing
 //!   `play.rs` tests, `NetworkMode` / `Achievements` -> `PauseMenuAction::ToggleOptionsHint` action
 //!   stand-in until Wave 2 wiring, `defaultClassIcon` empty-path class icon fallback, fallback
-//!   click rects, and 3D tilt focal length `1229.0`.
+//!   click rects, 3D tilt focal length `1229.0`, and all Front-End Main Menu / Character Select
+//!   state (`VaultHunterClass`, `FrontEndPage`, `FrontEndMenuEntry`, `FrontEndMenuAction`,
+//!   `FrontEndMenuState`, lobby deco / backdrop defaults, and `sync_front_end` driver wiring).
 //! - Per `AGENTS.md` rule 1, no game-derived menu prose or SWF bytes are embedded in this module;
 //!   unit tests use clean-room synthetic SWFs only (rule 9).
 
@@ -307,6 +311,388 @@ pub struct PauseBootReport {
     pub has_player_list: bool,
 }
 
+// ------------------------------------------------------------------------------------------------ front-end state types
+
+/// Borderlands 2 Vault Hunter class roster metadata for the Front-End Character Select menu
+/// (`UNVERIFIED` host stand-in; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum VaultHunterClass {
+    #[default]
+    Siren,
+    Commando,
+    Gunzerker,
+    Assassin,
+    Mechromancer,
+    Psycho,
+}
+
+impl VaultHunterClass {
+    /// Ordered roster of all six Vault Hunters (`UNVERIFIED` host ordering).
+    pub const ALL: [Self; 6] = [
+        Self::Siren,
+        Self::Commando,
+        Self::Gunzerker,
+        Self::Assassin,
+        Self::Mechromancer,
+        Self::Psycho,
+    ];
+
+    /// Character display name (`UNVERIFIED` host stand-in metadata).
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Siren => "Maya",
+            Self::Commando => "Axton",
+            Self::Gunzerker => "Salvador",
+            Self::Assassin => "Zer0",
+            Self::Mechromancer => "Gaige",
+            Self::Psycho => "Krieg",
+        }
+    }
+
+    /// Character class title (`UNVERIFIED` host stand-in metadata).
+    pub const fn class_title(self) -> &'static str {
+        match self {
+            Self::Siren => "Siren",
+            Self::Commando => "Commando",
+            Self::Gunzerker => "Gunzerker",
+            Self::Assassin => "Assassin",
+            Self::Mechromancer => "Mechromancer",
+            Self::Psycho => "Psycho",
+        }
+    }
+
+    /// Signature action skill name (`UNVERIFIED` host stand-in metadata).
+    pub const fn action_skill_name(self) -> &'static str {
+        match self {
+            Self::Siren => "Phaselock",
+            Self::Commando => "Sabre Turret",
+            Self::Gunzerker => "Gunzerking",
+            Self::Assassin => "Decepti0n",
+            Self::Mechromancer => "Deathtrap",
+            Self::Psycho => "Buzz Axe Rampage",
+        }
+    }
+
+    /// UE3 character class definition path (`UNVERIFIED` host stand-in metadata).
+    pub const fn character_class_path(self) -> &'static str {
+        match self {
+            Self::Siren => "GD_Siren.Character.CharClass_Siren",
+            Self::Commando => "GD_Soldier.Character.CharClass_Soldier",
+            Self::Gunzerker => "GD_Mercenary.Character.CharClass_Mercenary",
+            Self::Assassin => "GD_Assassin.Character.CharClass_Assassin",
+            Self::Mechromancer => "GD_Tulip_Mechromancer.Character.CharClass_Mechromancer",
+            Self::Psycho => "GD_Lilac_Psycho.Character.CharClass_Psycho",
+        }
+    }
+
+    /// Whether this Vault Hunter is playable in the current vertical slice (`Siren` / Maya only;
+    /// other Vault Hunters are preview-only per `AGENTS.md` vertical-slice priority; `UNVERIFIED`).
+    pub const fn playable_in_vertical_slice(self) -> bool {
+        matches!(self, Self::Siren)
+    }
+}
+
+/// Active sub-page inside the native Borderlands 2 Front-End Title Menu
+/// (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum FrontEndPage {
+    #[default]
+    Main,
+    SelectCharacter,
+    Options,
+}
+
+impl FrontEndPage {
+    /// Clean heading written into `menu.inner.menuHeader.menuHeaderText`
+    /// (`UNVERIFIED` host stand-in).
+    pub const fn header_title(self) -> &'static str {
+        match self {
+            Self::Main => "BORDERLANDS 2",
+            Self::SelectCharacter => "SELECT CHARACTER",
+            Self::Options => "OPTIONS",
+        }
+    }
+}
+
+/// Top-level entry on the Front-End Main Menu (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FrontEndMenuEntry {
+    Continue,
+    NewGame,
+    SelectCharacter,
+    Options,
+    Quit,
+}
+
+impl FrontEndMenuEntry {
+    /// Ordered top-level entries on the Front-End Main Menu (`UNVERIFIED` host stand-in).
+    pub const ALL: [Self; 5] = [
+        Self::Continue,
+        Self::NewGame,
+        Self::SelectCharacter,
+        Self::Options,
+        Self::Quit,
+    ];
+
+    /// Display caption pushed to `WillowScrollingList.AddListItem` (`UNVERIFIED` host stand-in).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Continue => "CONTINUE",
+            Self::NewGame => "NEW GAME",
+            Self::SelectCharacter => "SELECT CHARACTER",
+            Self::Options => "OPTIONS",
+            Self::Quit => "QUIT",
+        }
+    }
+}
+
+/// Action emitted when the player interacts with the Front-End Title Menu
+/// (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrontEndMenuAction {
+    ContinueSession { save_slot: u32 },
+    StartNewGame { class: VaultHunterClass },
+    OpenSelectCharacter,
+    SelectVaultHunter { class: VaultHunterClass },
+    OpenOptions,
+    ToggleFastWarpRespawn,
+    BackToMain,
+    Quit,
+}
+
+/// Plain-data Front-End Title Menu & Character Select state synchronized into
+/// [`Bl2PauseMovieDriver::sync_front_end`] (`UNVERIFIED` host stand-in;
+/// AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontEndMenuState {
+    pub open: bool,
+    pub page: FrontEndPage,
+    pub selected_index: usize,
+    pub selected_class: VaultHunterClass,
+    pub has_saved_session: bool,
+    pub saved_slot_id: u32,
+    pub saved_character_summary: String,
+    pub fast_warp_respawn: bool,
+    pub status_hint: Option<String>,
+}
+
+impl Default for FrontEndMenuState {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl FrontEndMenuState {
+    /// Creates a Front-End Title Menu state (`UNVERIFIED` host stand-in).
+    ///
+    /// When `has_saved_session` is `false`, `"CONTINUE"` is disabled and `selected_index`
+    /// defaults to `1` (`"NEW GAME"`). When `true`, `selected_index` defaults to `0`
+    /// (`"CONTINUE"`).
+    pub fn new(has_saved_session: bool) -> Self {
+        Self {
+            open: true,
+            page: FrontEndPage::Main,
+            selected_index: if has_saved_session { 0 } else { 1 },
+            selected_class: VaultHunterClass::Siren,
+            has_saved_session,
+            saved_slot_id: if has_saved_session { 1 } else { 0 },
+            saved_character_summary: if has_saved_session {
+                "LV 8 Siren - Sanctuary".to_string()
+            } else {
+                String::new()
+            },
+            fast_warp_respawn: false,
+            status_hint: None,
+        }
+    }
+
+    /// Returns the ordered display captions for the current [`Self::page`]
+    /// (`UNVERIFIED` host stand-in).
+    pub fn entries(&self) -> Vec<String> {
+        match self.page {
+            FrontEndPage::Main => FrontEndMenuEntry::ALL
+                .iter()
+                .map(|entry| entry.label().to_string())
+                .collect(),
+            FrontEndPage::SelectCharacter => VaultHunterClass::ALL
+                .iter()
+                .map(|class| {
+                    if class.playable_in_vertical_slice() {
+                        format!(
+                            "{} - {}",
+                            class.display_name().to_ascii_uppercase(),
+                            class.class_title().to_ascii_uppercase(),
+                        )
+                    } else {
+                        format!(
+                            "{} - {} (PREVIEW)",
+                            class.display_name().to_ascii_uppercase(),
+                            class.class_title().to_ascii_uppercase(),
+                        )
+                    }
+                })
+                .collect(),
+            FrontEndPage::Options => vec![
+                if self.fast_warp_respawn {
+                    "FAST WARP RESPAWN: ON".to_string()
+                } else {
+                    "FAST WARP RESPAWN: OFF".to_string()
+                },
+                "BACK".to_string(),
+            ],
+        }
+    }
+
+    /// Number of entries currently shown on [`Self::page`].
+    pub const fn entry_count(&self) -> usize {
+        match self.page {
+            FrontEndPage::Main => FrontEndMenuEntry::ALL.len(),
+            FrontEndPage::SelectCharacter => VaultHunterClass::ALL.len(),
+            FrontEndPage::Options => 2,
+        }
+    }
+
+    /// Whether row `index` on the current [`Self::page`] is disabled (`"CONTINUE"` when
+    /// `!self.has_saved_session`; `UNVERIFIED` host stand-in).
+    pub const fn is_entry_disabled(&self, index: usize) -> bool {
+        matches!(self.page, FrontEndPage::Main) && index == 0 && !self.has_saved_session
+    }
+
+    /// Moves [`Self::selected_index`] by `delta` (`-1` up, `+1` down), wrapping cleanly and
+    /// skipping disabled rows (such as `"CONTINUE"` when `!self.has_saved_session`).
+    pub fn move_selection(&mut self, delta: i32) {
+        let len = self.entry_count();
+        if len == 0 {
+            self.selected_index = 0;
+            return;
+        }
+        let mut idx = self.selected_index.min(len - 1);
+        if delta == 0 {
+            if self.is_entry_disabled(idx) {
+                for offset in 1..len {
+                    let cand = (idx + offset) % len;
+                    if !self.is_entry_disabled(cand) {
+                        idx = cand;
+                        break;
+                    }
+                }
+            }
+            self.selected_index = idx;
+            return;
+        }
+
+        let enabled_count = (0..len).filter(|&i| !self.is_entry_disabled(i)).count();
+        if enabled_count == 0 {
+            self.selected_index = idx;
+            return;
+        }
+
+        let step: i64 = if delta > 0 { 1 } else { -1 };
+        let mut steps = (delta.unsigned_abs() as usize) % enabled_count;
+        if steps == 0 && self.is_entry_disabled(idx) {
+            steps = 1;
+        }
+        for _ in 0..steps {
+            let mut next = idx;
+            for _ in 0..len {
+                next = (next as i64 + step).rem_euclid(len as i64) as usize;
+                if !self.is_entry_disabled(next) {
+                    break;
+                }
+            }
+            idx = next;
+        }
+        self.selected_index = idx;
+    }
+
+    /// Activates the currently selected row on [`Self::page`], transitioning sub-pages or
+    /// mutating state as needed and returning the resulting [`FrontEndMenuAction`].
+    pub fn activate_selected(&mut self) -> Option<FrontEndMenuAction> {
+        match self.page {
+            FrontEndPage::Main => {
+                let idx = self.selected_index.min(FrontEndMenuEntry::ALL.len() - 1);
+                match FrontEndMenuEntry::ALL[idx] {
+                    FrontEndMenuEntry::Continue => {
+                        if !self.has_saved_session {
+                            return None;
+                        }
+                        Some(FrontEndMenuAction::ContinueSession {
+                            save_slot: self.saved_slot_id,
+                        })
+                    }
+                    FrontEndMenuEntry::NewGame => Some(FrontEndMenuAction::StartNewGame {
+                        class: self.selected_class,
+                    }),
+                    FrontEndMenuEntry::SelectCharacter => {
+                        self.page = FrontEndPage::SelectCharacter;
+                        self.selected_index = VaultHunterClass::ALL
+                            .iter()
+                            .position(|c| *c == self.selected_class)
+                            .unwrap_or(0);
+                        Some(FrontEndMenuAction::OpenSelectCharacter)
+                    }
+                    FrontEndMenuEntry::Options => {
+                        self.page = FrontEndPage::Options;
+                        self.selected_index = 0;
+                        Some(FrontEndMenuAction::OpenOptions)
+                    }
+                    FrontEndMenuEntry::Quit => Some(FrontEndMenuAction::Quit),
+                }
+            }
+            FrontEndPage::SelectCharacter => {
+                let idx = self.selected_index.min(VaultHunterClass::ALL.len() - 1);
+                let class = VaultHunterClass::ALL[idx];
+                self.selected_class = class;
+                self.status_hint = Some(if class.playable_in_vertical_slice() {
+                    format!(
+                        "Selected {} ({} - {})",
+                        class.display_name(),
+                        class.class_title(),
+                        class.action_skill_name(),
+                    )
+                } else {
+                    format!(
+                        "{} ({}) preview only in vertical slice",
+                        class.display_name(),
+                        class.class_title(),
+                    )
+                });
+                Some(FrontEndMenuAction::SelectVaultHunter { class })
+            }
+            FrontEndPage::Options => match self.selected_index {
+                0 => {
+                    self.fast_warp_respawn = !self.fast_warp_respawn;
+                    Some(FrontEndMenuAction::ToggleFastWarpRespawn)
+                }
+                _ => self.back(),
+            },
+        }
+    }
+
+    /// Navigates back from a sub-page (`SelectCharacter` or `Options`) to [`FrontEndPage::Main`],
+    /// returning `Some(FrontEndMenuAction::BackToMain)`, or `None` when already on `Main`.
+    pub fn back(&mut self) -> Option<FrontEndMenuAction> {
+        match self.page {
+            FrontEndPage::Main => None,
+            FrontEndPage::SelectCharacter => {
+                self.page = FrontEndPage::Main;
+                self.selected_index = 2;
+                Some(FrontEndMenuAction::BackToMain)
+            }
+            FrontEndPage::Options => {
+                self.page = FrontEndPage::Main;
+                self.selected_index = 3;
+                Some(FrontEndMenuAction::BackToMain)
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ pure formatting helpers
 
 /// Formats the bottom-right 2-line `#A4E8F3` `SIZE="15"` tooltip HTML for `menu.inner.tooltips`
@@ -329,6 +715,30 @@ pub fn format_pause_tooltip_html(status_note: Option<&str>) -> String {
 /// appending map names).
 pub fn format_pause_header_html(_map_label: &str) -> String {
     "<font face=\"$WillowCompact\" size=\"26\" color=\"#E6F2FA\">PAUSE</font>".to_string()
+}
+
+/// Formats the Front-End Title Menu heading (`"BORDERLANDS 2"`, `"SELECT CHARACTER"`, or
+/// `"OPTIONS"`) for `menu.inner.menuHeader.menuHeaderText` (`UNVERIFIED` host stand-in).
+pub fn format_front_end_header_html(page: FrontEndPage) -> String {
+    format!(
+        "<font face=\"$WillowCompact\" size=\"26\" color=\"#E6F2FA\">{}</font>",
+        escape_flash_html(page.header_title()),
+    )
+}
+
+/// Formats the right-aligned 2-line `#A4E8F3` `SIZE="15"` footer tooltip HTML for
+/// `menu.inner.tooltips` in Front-End Title Menu mode (`UNVERIFIED` host stand-in).
+pub fn format_front_end_tooltip_html(status_hint: Option<&str>) -> String {
+    let line1 = "[Enter] Select   [Escape] Back";
+    let line2 = status_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("[Up/Down] Navigate");
+    format!(
+        "<p align=\"right\"><font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"{TOOLTIP_COLOR}\">{}\n{}</font></p>",
+        escape_flash_html(line1),
+        escape_flash_html(line2),
+    )
 }
 
 /// Formats a plain summary HTML block (retained for backwards compatibility; Pause Menu keeps
@@ -516,18 +926,78 @@ fn hash_pause_state(state: &PauseMenuState) -> u64 {
     h
 }
 
+fn hash_front_end_state(state: &FrontEndMenuState) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    let mix_opt = |h: &mut u64, opt: Option<&str>| {
+        if let Some(s) = opt {
+            mix(h, &[1]);
+            mix(h, s.as_bytes());
+        } else {
+            mix(h, &[0]);
+        }
+        mix(h, &[0xff]);
+    };
+    mix(&mut h, &[u8::from(state.open)]);
+    mix(
+        &mut h,
+        &[match state.page {
+            FrontEndPage::Main => 1,
+            FrontEndPage::SelectCharacter => 2,
+            FrontEndPage::Options => 3,
+        }],
+    );
+    mix(&mut h, &(state.selected_index as u64).to_le_bytes());
+    mix(
+        &mut h,
+        &[match state.selected_class {
+            VaultHunterClass::Siren => 1,
+            VaultHunterClass::Commando => 2,
+            VaultHunterClass::Gunzerker => 3,
+            VaultHunterClass::Assassin => 4,
+            VaultHunterClass::Mechromancer => 5,
+            VaultHunterClass::Psycho => 6,
+        }],
+    );
+    mix(&mut h, &[u8::from(state.has_saved_session)]);
+    mix(&mut h, &state.saved_slot_id.to_le_bytes());
+    mix(&mut h, state.saved_character_summary.as_bytes());
+    mix(&mut h, &[0xff]);
+    mix(&mut h, &[u8::from(state.fast_warp_respawn)]);
+    mix_opt(&mut h, state.status_hint.as_deref());
+    h
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TitleMenuMode {
+    Pause,
+    FrontEnd,
+}
+
 // ------------------------------------------------------------------------------------------------ Bl2PauseMovieDriver
 
+/// Backwards-compatible alias for [`Bl2PauseMovieDriver`].
+pub type Bl2PauseDriver = Bl2PauseMovieDriver;
+
 /// Stateful diff-pushing Scaleform driver for Borderlands 2's native
-/// `UI_FrontEnd_TitleMenusClik.TitleMenusClik` Pause Menu running inside [`RuffleMoviePlayer`].
+/// `UI_FrontEnd_TitleMenusClik.TitleMenusClik` Pause Menu and Front-End Title Menu running inside
+/// [`RuffleMoviePlayer`].
 pub struct Bl2PauseMovieDriver {
     movie: MovieHandle,
     booted: bool,
     boot_report: PauseBootReport,
     tilt: Menu3dTilt,
+    active_mode: Option<TitleMenuMode>,
     last_entries: Vec<PauseMenuEntry>,
+    last_front_end_items: Vec<(String, bool)>,
     entry_hit_rects: Vec<[f32; 4]>,
     last_state_hash: Option<u64>,
+    last_front_end_hash: Option<u64>,
     settle_frames_remaining: u8,
     last_frames_stepped: u64,
     avm_calls_total: u64,
@@ -546,9 +1016,12 @@ impl Bl2PauseMovieDriver {
                 PAUSE_STAGE_WIDTH * 0.5,
                 PAUSE_STAGE_HEIGHT * 0.5,
             ),
+            active_mode: None,
             last_entries: Vec::new(),
+            last_front_end_items: Vec::new(),
             entry_hit_rects: Vec::new(),
             last_state_hash: None,
+            last_front_end_hash: None,
             settle_frames_remaining: 0,
             last_frames_stepped: 0,
             avm_calls_total: 0,
@@ -689,8 +1162,16 @@ impl Bl2PauseMovieDriver {
             self.boot(player)?;
         }
 
+        let mode_switched = self.active_mode != Some(TitleMenuMode::Pause);
+        if mode_switched {
+            self.last_state_hash = None;
+            self.last_front_end_hash = None;
+            self.last_entries.clear();
+            self.last_front_end_items.clear();
+        }
+
         let state_hash = hash_pause_state(state);
-        let state_changed = self.last_state_hash != Some(state_hash);
+        let state_changed = mode_switched || self.last_state_hash != Some(state_hash);
         if !state_changed && self.settle_frames_remaining == 0 {
             return Ok(false);
         }
@@ -714,12 +1195,69 @@ impl Bl2PauseMovieDriver {
         }
 
         self.sync_state_inner(player, state)?;
+        self.active_mode = Some(TitleMenuMode::Pause);
         self.last_state_hash = Some(state_hash);
         self.settle_frames_remaining = PAUSE_SETTLE_FRAMES;
         self.finish_intro_tweens(player);
         self.update_3d_tilt(player)?;
         self.refresh_hit_targets(player, state)?;
         Ok(true)
+    }
+
+    /// Diff-pushes `state` into the booted `TitleMenusClik` movie in Lobby / Front-End Title Menu
+    /// mode (`SetDecoVisible(true, false)`; `UNVERIFIED` host stand-in).
+    ///
+    /// Switching between [`Self::sync_front_end`] and [`Self::sync_state`] cleanly invalidates
+    /// cached state hashes, list items, and deco flags so neither mode leaves stale state.
+    pub fn sync_front_end(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        state: &FrontEndMenuState,
+    ) -> Result<(), MovieError> {
+        if !self.booted {
+            self.boot(player)?;
+        }
+
+        let mode_switched = self.active_mode != Some(TitleMenuMode::FrontEnd);
+        if mode_switched {
+            self.last_state_hash = None;
+            self.last_front_end_hash = None;
+            self.last_entries.clear();
+            self.last_front_end_items.clear();
+        }
+
+        let state_hash = hash_front_end_state(state);
+        let state_changed = mode_switched || self.last_front_end_hash != Some(state_hash);
+        if !state_changed && self.settle_frames_remaining == 0 {
+            return Ok(());
+        }
+
+        let stepped = player
+            .frames_stepped(self.movie)
+            .unwrap_or(self.last_frames_stepped);
+        let frame_advanced = stepped != self.last_frames_stepped;
+        self.last_frames_stepped = stepped;
+
+        if !state_changed {
+            if frame_advanced {
+                self.settle_frames_remaining = self.settle_frames_remaining.saturating_sub(1);
+                if self.settle_frames_remaining == 0 {
+                    self.finish_intro_tweens(player);
+                    self.update_3d_tilt(player)?;
+                    self.refresh_hit_targets_for_count(player, state.open, state.entry_count())?;
+                }
+            }
+            return Ok(());
+        }
+
+        self.sync_front_end_inner(player, state)?;
+        self.active_mode = Some(TitleMenuMode::FrontEnd);
+        self.last_front_end_hash = Some(state_hash);
+        self.settle_frames_remaining = PAUSE_SETTLE_FRAMES;
+        self.finish_intro_tweens(player);
+        self.update_3d_tilt(player)?;
+        self.refresh_hit_targets_for_count(player, state.open, state.entry_count())?;
+        Ok(())
     }
 
     /// Hit-tests normalized viewport coordinates `(norm_x, norm_y)` in `[0.0, 1.0]` against the
@@ -730,8 +1268,54 @@ impl Bl2PauseMovieDriver {
         norm_y: f32,
         state: &PauseMenuState,
     ) -> Option<usize> {
-        if !state.open
-            || state.entries.is_empty()
+        self.hit_test_list_row(state.open, state.entries.len(), norm_x, norm_y)
+    }
+
+    /// Updates Front-End hover selection for normalized viewport coordinates `(norm_x, norm_y)` in
+    /// `[0.0, 1.0]`, reusing the driver's projected list bounds (`UNVERIFIED` host stand-in).
+    ///
+    /// Disabled rows (such as `"CONTINUE"` when `!state.has_saved_session`) are ignored.
+    pub fn front_end_hover_at(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        state: &mut FrontEndMenuState,
+    ) -> Option<usize> {
+        let idx = self.hit_test_list_row(state.open, state.entry_count(), norm_x, norm_y)?;
+        if state.is_entry_disabled(idx) {
+            return None;
+        }
+        state.selected_index = idx;
+        Some(idx)
+    }
+
+    /// Handles a Front-End mouse click at normalized viewport coordinates `(norm_x, norm_y)` in
+    /// `[0.0, 1.0]`, reusing the driver's projected list bounds (`UNVERIFIED` host stand-in).
+    ///
+    /// Disabled rows (such as `"CONTINUE"` when `!state.has_saved_session`) return `None`.
+    pub fn front_end_click_at(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        state: &mut FrontEndMenuState,
+    ) -> Option<FrontEndMenuAction> {
+        let idx = self.hit_test_list_row(state.open, state.entry_count(), norm_x, norm_y)?;
+        if state.is_entry_disabled(idx) {
+            return None;
+        }
+        state.selected_index = idx;
+        state.activate_selected()
+    }
+
+    fn hit_test_list_row(
+        &self,
+        open: bool,
+        count: usize,
+        norm_x: f32,
+        norm_y: f32,
+    ) -> Option<usize> {
+        if !open
+            || count == 0
             || !norm_x.is_finite()
             || !norm_y.is_finite()
             || !(0.0..=1.0).contains(&norm_x)
@@ -741,7 +1325,6 @@ impl Bl2PauseMovieDriver {
         }
         let stage_x = norm_x * (PAUSE_STAGE_WIDTH as f32);
         let stage_y = norm_y * (PAUSE_STAGE_HEIGHT as f32);
-        let count = state.entries.len();
 
         if self.entry_hit_rects.len() == count {
             for (idx, rect) in self.entry_hit_rects.iter().enumerate() {
@@ -752,10 +1335,15 @@ impl Bl2PauseMovieDriver {
             return None;
         }
 
-        // Fallback deterministic row boxes if `hit_test_click` is queried before first sync.
+        // Fallback deterministic row boxes if hit-testing is queried before first sync.
         for idx in 0..count {
             let y0 = FALLBACK_LIST_Y0 + (idx as f32) * FALLBACK_LIST_ROW_PITCH;
-            let rect = [FALLBACK_LIST_X0, y0, FALLBACK_LIST_X1, y0 + FALLBACK_LIST_ROW_HEIGHT];
+            let rect = [
+                FALLBACK_LIST_X0,
+                y0,
+                FALLBACK_LIST_X1,
+                y0 + FALLBACK_LIST_ROW_HEIGHT,
+            ];
             if point_in_rect(stage_x, stage_y, rect) {
                 return Some(idx);
             }
@@ -769,6 +1357,7 @@ impl Bl2PauseMovieDriver {
         for clip in [
             "menu",
             "menu.pauseMenuDeco",
+            "menu.lobbyMenuDeco",
             "menu.inner",
             "menu.inner.menuHeader",
             "menu.inner.list",
@@ -856,6 +1445,198 @@ impl Bl2PauseMovieDriver {
             let _ = self.set_html_text(player, "menu.inner.tooltips", &tip_html);
         }
 
+        Ok(())
+    }
+
+    fn sync_front_end_inner(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        state: &FrontEndMenuState,
+    ) -> Result<(), MovieError> {
+        if self.boot_report.has_menu {
+            let _ = self.set_bool(player, "menu._visible", state.open);
+            if !state.open {
+                return Ok(());
+            }
+            // Enable the BL2 Lobby/Main Menu chrome and hide the Pause vignette (`UNVERIFIED`).
+            let _ = self.invoke_raw(
+                player,
+                "menu.SetDecoVisible",
+                &[AsValue::Bool(true), AsValue::Bool(false)],
+            );
+            if self.clip_exists(player, "menu.lobbyMenuDeco")? {
+                let _ = self.set_bool(player, "menu.lobbyMenuDeco._visible", true);
+            }
+            if self.clip_exists(player, "menu.pauseMenuDeco")? {
+                let _ = self.set_bool(player, "menu.pauseMenuDeco._visible", false);
+            }
+        } else if !state.open {
+            return Ok(());
+        }
+
+        // 1. Header (`menu.inner.menuHeader.menuHeaderText`): page heading.
+        if self.boot_report.has_header {
+            let header_html = format_front_end_header_html(state.page);
+            let _ = self.set_html_text(player, "menu.inner.menuHeader.menuHeaderText", &header_html);
+        }
+
+        // 2. Scrolling list (`menu.inner.list` — `WillowScrollingList`).
+        if self.boot_report.has_list {
+            let items: Vec<(String, bool)> = state
+                .entries()
+                .into_iter()
+                .enumerate()
+                .map(|(idx, caption)| (caption, state.is_entry_disabled(idx)))
+                .collect();
+            if self.last_front_end_items != items {
+                let _ = self.invoke_raw(player, "menu.inner.list.ClearListItems", &[]);
+                for (caption, disabled) in &items {
+                    let _ = self.invoke_raw(
+                        player,
+                        "menu.inner.list.AddListItem",
+                        &[
+                            AsValue::String(caption.clone()),
+                            AsValue::Bool(*disabled),
+                            AsValue::Bool(false),
+                        ],
+                    );
+                }
+                let _ = self.invoke_raw(player, "menu.inner.list.CommitListItems", &[]);
+                self.last_front_end_items = items;
+            }
+            if !self.last_front_end_items.is_empty() {
+                let clamped = state
+                    .selected_index
+                    .min(self.last_front_end_items.len() - 1);
+                let _ = self.set_number(
+                    player,
+                    "menu.inner.list.selectedIndex",
+                    clamped as f64,
+                );
+            }
+        }
+
+        // 3. Message of the Day (`menu.inner.messageOfTheDay`): kept hidden in clean-room host.
+        if self.boot_report.has_motd {
+            let _ = self.set_bool(player, "menu.inner.messageOfTheDay._visible", false);
+        }
+
+        // 4. Top-right active character summary + Vault Hunter class & action skill (`playerList`).
+        if self.boot_report.has_player_list {
+            self.sync_front_end_player_list(player, state)?;
+        }
+
+        // 5. Right-aligned 2-line `#A4E8F3` `SIZE="15"` footer tooltips (`menu.inner.tooltips`).
+        if self.boot_report.has_tooltips {
+            let tip_html = format_front_end_tooltip_html(state.status_hint.as_deref());
+            let _ = self.set_html_text(player, "menu.inner.tooltips", &tip_html);
+        }
+
+        Ok(())
+    }
+
+    fn sync_front_end_player_list(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        state: &FrontEndMenuState,
+    ) -> Result<(), MovieError> {
+        let display_class = match state.page {
+            FrontEndPage::SelectCharacter => VaultHunterClass::ALL
+                .get(state.selected_index)
+                .copied()
+                .unwrap_or(state.selected_class),
+            FrontEndPage::Main | FrontEndPage::Options => state.selected_class,
+        };
+        let summary_trimmed = state.saved_character_summary.trim();
+        let header_summary = if !summary_trimmed.is_empty() {
+            summary_trimmed.to_string()
+        } else {
+            format!(
+                "{} - {}",
+                display_class.display_name(),
+                display_class.class_title(),
+            )
+        };
+        let (_, parsed_level) = parse_pause_player_summary(&state.saved_character_summary);
+        let level = if state.has_saved_session {
+            parsed_level.unwrap_or(8)
+        } else {
+            parsed_level.unwrap_or(1)
+        };
+        let player_tag = format!(
+            "{} ({})",
+            display_class.display_name(),
+            display_class.class_title(),
+        );
+        let skill_line = if display_class.playable_in_vertical_slice() {
+            format!("Action Skill: {}", display_class.action_skill_name())
+        } else {
+            format!(
+                "Action Skill: {} (Preview)",
+                display_class.action_skill_name(),
+            )
+        };
+
+        let pl = "menu.inner.playerList";
+        let _ = self.set_bool(player, &format!("{pl}._visible"), true);
+        let _ = self.invoke_raw(player, &format!("{pl}.show"), &[]);
+        let _ = self.invoke_raw(
+            player,
+            &format!("{pl}.setConnectionQuality"),
+            &[AsValue::String("none".to_string())],
+        );
+        let _ = self.invoke_raw(
+            player,
+            &format!("{pl}.beginConfigureRows"),
+            &[AsValue::Bool(true), AsValue::Number(1.0)],
+        );
+        let _ = self.invoke_raw(
+            player,
+            &format!("{pl}.configureHeaderInfoRow"),
+            &[
+                AsValue::Number(0.0),
+                AsValue::Number(0.0),
+                AsValue::String("myParty".to_string()),
+                AsValue::String(DEFAULT_NETWORK_ICON_FRAME.to_string()),
+                AsValue::String(header_summary),
+                AsValue::String(format_pause_slot_info(1, 4)),
+            ],
+        );
+        let _ = self.invoke_raw(
+            player,
+            &format!("{pl}.configurePlayerInfoRow"),
+            &[
+                AsValue::Number(1.0),
+                AsValue::Number(1.0),
+                AsValue::String(player_tag),
+                AsValue::Number(f64::from(level)),
+                AsValue::String(String::new()),
+                AsValue::Bool(true),
+                AsValue::Bool(false),
+                AsValue::Bool(false),
+                AsValue::Bool(false),
+                AsValue::Bool(false),
+                AsValue::Bool(false),
+                AsValue::Number(0.0),
+                AsValue::Bool(false),
+            ],
+        );
+        let _ = self.invoke_raw(
+            player,
+            &format!("{pl}.configureMessagePromptRow"),
+            &[
+                AsValue::Number(2.0),
+                AsValue::Number(2.0),
+                AsValue::String(skill_line),
+            ],
+        );
+        let _ = self.invoke_raw(player, &format!("{pl}.endConfigureRows"), &[]);
+        for arrow in ["moreUp", "moreDown"] {
+            let arrow_path = format!("{pl}.{arrow}");
+            if self.clip_exists(player, &arrow_path)? {
+                let _ = self.set_bool(player, &format!("{arrow_path}._visible"), false);
+            }
+        }
         Ok(())
     }
 
@@ -976,12 +1757,20 @@ impl Bl2PauseMovieDriver {
         player: &mut RuffleMoviePlayer,
         state: &PauseMenuState,
     ) -> Result<(), MovieError> {
+        self.refresh_hit_targets_for_count(player, state.open, state.entries.len())
+    }
+
+    fn refresh_hit_targets_for_count(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        open: bool,
+        count: usize,
+    ) -> Result<(), MovieError> {
         self.entry_hit_rects.clear();
-        if !state.open || state.entries.is_empty() {
+        if !open || count == 0 {
             return Ok(());
         }
 
-        let count = state.entries.len();
         let list_bounds = if self.boot_report.has_list {
             self.read_bounds_root(player, "menu.inner.list")?
         } else {
@@ -1325,14 +2114,52 @@ mod tests {
                 "motdBody",
             );
 
+            init_child(&mut asm, &[], "rec_list_disabled");
             define_recorder(&mut asm, &["menu", "inner", "list"], "ClearListItems", &[], &[]);
-            define_recorder(
-                &mut asm,
-                &["menu", "inner", "list"],
-                "AddListItem",
-                &["cap", "dis", "isnew"],
-                &[("rec_last_item", "cap")],
-            );
+            {
+                let mut body = Vec::new();
+                // _root.rec_last_item = cap
+                push_str(&mut body, "_root");
+                body.push(OP_GET_VAR);
+                push_str(&mut body, "rec_last_item");
+                push_str(&mut body, "cap");
+                body.push(OP_GET_VAR);
+                body.push(OP_SET_MEMBER);
+                // _root.rec_list_disabled[cap] = dis
+                push_str(&mut body, "_root");
+                body.push(OP_GET_VAR);
+                push_str(&mut body, "rec_list_disabled");
+                body.push(OP_GET_MEMBER);
+                push_str(&mut body, "cap");
+                body.push(OP_GET_VAR);
+                push_str(&mut body, "dis");
+                body.push(OP_GET_VAR);
+                body.push(OP_SET_MEMBER);
+                body.push(OP_END);
+
+                let params = ["cap", "dis", "isnew"];
+                let mut hdr = Vec::new();
+                hdr.push(0);
+                hdr.extend_from_slice(&(params.len() as u16).to_le_bytes());
+                for p in params {
+                    hdr.extend_from_slice(p.as_bytes());
+                    hdr.push(0);
+                }
+                hdr.extend_from_slice(&(body.len() as u16).to_le_bytes());
+
+                push_str(&mut asm, "_root");
+                asm.push(OP_GET_VAR);
+                for seg in ["menu", "inner", "list"] {
+                    push_str(&mut asm, seg);
+                    asm.push(OP_GET_MEMBER);
+                }
+                push_str(&mut asm, "AddListItem");
+                asm.push(OP_DEFINE_FUNCTION);
+                asm.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+                asm.extend_from_slice(&hdr);
+                asm.extend_from_slice(&body);
+                asm.push(OP_SET_MEMBER);
+            }
             define_recorder(&mut asm, &["menu", "inner", "list"], "CommitListItems", &[], &[]);
         }
 
@@ -1714,6 +2541,405 @@ mod tests {
         let mut bad_driver = Bl2PauseMovieDriver::new(bad);
         assert!(bad_driver.boot(&mut player).is_err());
         assert!(!bad_driver.is_booted());
+    }
+
+    #[test]
+    fn front_end_menu_state_navigation_character_select_options_and_back() {
+        // Without a saved session, Continue is disabled and default selection is NewGame (1).
+        let mut no_save = FrontEndMenuState::new(false);
+        assert!(no_save.open);
+        assert_eq!(no_save.page, FrontEndPage::Main);
+        assert_eq!(no_save.selected_index, 1);
+        assert!(no_save.is_entry_disabled(0));
+        assert!(!no_save.is_entry_disabled(1));
+        assert_eq!(
+            no_save.entries(),
+            vec![
+                "CONTINUE",
+                "NEW GAME",
+                "SELECT CHARACTER",
+                "OPTIONS",
+                "QUIT",
+            ]
+        );
+        assert_eq!(
+            no_save.activate_selected(),
+            Some(FrontEndMenuAction::StartNewGame {
+                class: VaultHunterClass::Siren,
+            })
+        );
+
+        // Wrapping up from NewGame (1) skips disabled Continue (0) and lands on Quit (4).
+        no_save.move_selection(-1);
+        assert_eq!(no_save.selected_index, 4);
+        assert_eq!(no_save.activate_selected(), Some(FrontEndMenuAction::Quit));
+        // Wrapping down from Quit (4) skips disabled Continue (0) and lands on NewGame (1).
+        no_save.move_selection(1);
+        assert_eq!(no_save.selected_index, 1);
+        // Forcing index 0 while disabled cannot activate Continue.
+        no_save.selected_index = 0;
+        assert_eq!(no_save.activate_selected(), None);
+        assert_eq!(no_save.back(), None);
+
+        // With a saved session, Continue (0) is enabled and selected by default.
+        let mut with_save = FrontEndMenuState::new(true);
+        assert_eq!(with_save.selected_index, 0);
+        assert!(!with_save.is_entry_disabled(0));
+        assert_eq!(with_save.saved_slot_id, 1);
+        assert_eq!(
+            with_save.activate_selected(),
+            Some(FrontEndMenuAction::ContinueSession { save_slot: 1 })
+        );
+
+        // Open Select Character and traverse all 6 VaultHunterClass variants.
+        with_save.move_selection(2);
+        assert_eq!(with_save.selected_index, 2);
+        assert_eq!(
+            with_save.activate_selected(),
+            Some(FrontEndMenuAction::OpenSelectCharacter)
+        );
+        assert_eq!(with_save.page, FrontEndPage::SelectCharacter);
+        assert_eq!(with_save.entries().len(), 6);
+
+        let expected_roster = [
+            (
+                VaultHunterClass::Siren,
+                "Maya",
+                "Siren",
+                "Phaselock",
+                "GD_Siren.Character.CharClass_Siren",
+                true,
+            ),
+            (
+                VaultHunterClass::Commando,
+                "Axton",
+                "Commando",
+                "Sabre Turret",
+                "GD_Soldier.Character.CharClass_Soldier",
+                false,
+            ),
+            (
+                VaultHunterClass::Gunzerker,
+                "Salvador",
+                "Gunzerker",
+                "Gunzerking",
+                "GD_Mercenary.Character.CharClass_Mercenary",
+                false,
+            ),
+            (
+                VaultHunterClass::Assassin,
+                "Zer0",
+                "Assassin",
+                "Decepti0n",
+                "GD_Assassin.Character.CharClass_Assassin",
+                false,
+            ),
+            (
+                VaultHunterClass::Mechromancer,
+                "Gaige",
+                "Mechromancer",
+                "Deathtrap",
+                "GD_Tulip_Mechromancer.Character.CharClass_Mechromancer",
+                false,
+            ),
+            (
+                VaultHunterClass::Psycho,
+                "Krieg",
+                "Psycho",
+                "Buzz Axe Rampage",
+                "GD_Lilac_Psycho.Character.CharClass_Psycho",
+                false,
+            ),
+        ];
+
+        for (idx, (cls, name, title, skill, path, playable)) in expected_roster.into_iter().enumerate() {
+            assert_eq!(with_save.selected_index, idx);
+            assert_eq!(cls.display_name(), name);
+            assert_eq!(cls.class_title(), title);
+            assert_eq!(cls.action_skill_name(), skill);
+            assert_eq!(cls.character_class_path(), path);
+            assert_eq!(cls.playable_in_vertical_slice(), playable);
+            assert_eq!(
+                with_save.activate_selected(),
+                Some(FrontEndMenuAction::SelectVaultHunter { class: cls })
+            );
+            assert_eq!(with_save.selected_class, cls);
+            with_save.move_selection(1);
+        }
+        // Wrapped back to index 0 (`Siren`).
+        assert_eq!(with_save.selected_index, 0);
+        assert_eq!(
+            with_save.activate_selected(),
+            Some(FrontEndMenuAction::SelectVaultHunter {
+                class: VaultHunterClass::Siren,
+            })
+        );
+
+        // Back from SelectCharacter returns to Main on index 2 (`SELECT CHARACTER`).
+        assert_eq!(with_save.back(), Some(FrontEndMenuAction::BackToMain));
+        assert_eq!(with_save.page, FrontEndPage::Main);
+        assert_eq!(with_save.selected_index, 2);
+
+        // Open Options and toggle FastWarp respawn on and off, then return via Back.
+        with_save.move_selection(1);
+        assert_eq!(
+            with_save.activate_selected(),
+            Some(FrontEndMenuAction::OpenOptions)
+        );
+        assert_eq!(with_save.page, FrontEndPage::Options);
+        assert!(!with_save.fast_warp_respawn);
+        assert_eq!(with_save.entries()[0], "FAST WARP RESPAWN: OFF");
+        assert_eq!(
+            with_save.activate_selected(),
+            Some(FrontEndMenuAction::ToggleFastWarpRespawn)
+        );
+        assert!(with_save.fast_warp_respawn);
+        assert_eq!(with_save.entries()[0], "FAST WARP RESPAWN: ON");
+        assert_eq!(
+            with_save.activate_selected(),
+            Some(FrontEndMenuAction::ToggleFastWarpRespawn)
+        );
+        assert!(!with_save.fast_warp_respawn);
+        // Selecting BACK row returns to Main on index 3 (`OPTIONS`).
+        with_save.move_selection(1);
+        assert_eq!(with_save.activate_selected(), Some(FrontEndMenuAction::BackToMain));
+        assert_eq!(with_save.page, FrontEndPage::Main);
+        assert_eq!(with_save.selected_index, 3);
+    }
+
+    #[test]
+    fn synthetic_front_end_sync_sets_lobby_deco_headers_list_hit_testing_and_transitions_to_pause() {
+        let swf = build_synthetic_pause_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
+                swf,
+            ))
+            .expect("load synthetic TitleMenusClik SWF");
+
+        let mut driver = Bl2PauseDriver::new(handle);
+        let mut fe = FrontEndMenuState::new(false);
+        fe.saved_character_summary = "LV 1 Synth Runner".to_string();
+
+        // 1. Sync in Front-End Main mode (no save -> CONTINUE disabled, NEW GAME selected).
+        driver
+            .sync_front_end(&mut player, &fe)
+            .expect("sync_front_end Main");
+        assert!(driver.is_booted());
+        assert_eq!(
+            player.get_variable(handle, "rec_deco_lobby").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_deco_pause").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "menu.lobbyMenuDeco._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "menu.pauseMenuDeco._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_list_disabled.CONTINUE").unwrap(),
+            AsValue::Bool(true),
+            "CONTINUE must be disabled when !has_saved_session"
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_list_disabled.QUIT").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_last_item").unwrap(),
+            AsValue::String("QUIT".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "menu.inner.list.selectedIndex").unwrap(),
+            AsValue::Number(1.0)
+        );
+        match player
+            .get_variable(handle, "menu.inner.menuHeader.menuHeaderText.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => assert!(s.contains(">BORDERLANDS 2<"), "got {s}"),
+            other => panic!("expected Main header htmlText, got {other:?}"),
+        }
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_mission").unwrap(),
+            AsValue::String("LV 1 Synth Runner".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_name").unwrap(),
+            AsValue::String("Maya (Siren)".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_invite_txt").unwrap(),
+            AsValue::String("Action Skill: Phaselock".to_string())
+        );
+        match player
+            .get_variable(handle, "menu.inner.tooltips.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => assert!(s.contains("[Enter] Select   [Escape] Back"), "got {s}"),
+            other => panic!("expected tooltips htmlText, got {other:?}"),
+        }
+
+        // Settle and verify 0 AVM1 calls while idle in Front-End mode.
+        for _ in 0..usize::from(PAUSE_SETTLE_FRAMES) + 2 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            driver.sync_front_end(&mut player, &fe).unwrap();
+        }
+        assert!(!driver.needs_settle_frames());
+        let idle_calls = driver.avm_calls_total();
+        for _ in 0..4 {
+            driver.sync_front_end(&mut player, &fe).unwrap();
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            idle_calls,
+            "idle settled front-end driver must issue 0 AVM1 calls"
+        );
+
+        // 2. Mouse hover & click hit-testing reusing list bounds.
+        let row_center = |idx: usize| -> (f32, f32) {
+            let cx = (0.5 * (FALLBACK_LIST_X0 + FALLBACK_LIST_X1)) / (PAUSE_STAGE_WIDTH as f32);
+            let cy = (FALLBACK_LIST_Y0
+                + (idx as f32) * FALLBACK_LIST_ROW_PITCH
+                + 0.5 * FALLBACK_LIST_ROW_HEIGHT)
+                / (PAUSE_STAGE_HEIGHT as f32);
+            (cx, cy)
+        };
+        // Row 0 (`CONTINUE`) is disabled when !has_saved_session.
+        let (x0, y0) = row_center(0);
+        assert_eq!(driver.front_end_hover_at(x0, y0, &mut fe), None);
+        assert_eq!(driver.front_end_click_at(x0, y0, &mut fe), None);
+        // Hover & click Row 2 (`SELECT CHARACTER`) -> transitions to SelectCharacter page.
+        let (x2, y2) = row_center(2);
+        assert_eq!(driver.front_end_hover_at(x2, y2, &mut fe), Some(2));
+        assert_eq!(fe.selected_index, 2);
+        assert_eq!(
+            driver.front_end_click_at(x2, y2, &mut fe),
+            Some(FrontEndMenuAction::OpenSelectCharacter)
+        );
+        assert_eq!(fe.page, FrontEndPage::SelectCharacter);
+
+        // 3. Sync SelectCharacter header & list + previewed Vault Hunter in playerList.
+        fe.move_selection(1); // Axton (Commando)
+        driver
+            .sync_front_end(&mut player, &fe)
+            .expect("sync_front_end SelectCharacter");
+        match player
+            .get_variable(handle, "menu.inner.menuHeader.menuHeaderText.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => assert!(s.contains(">SELECT CHARACTER<"), "got {s}"),
+            other => panic!("expected SelectCharacter header htmlText, got {other:?}"),
+        }
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_name").unwrap(),
+            AsValue::String("Axton (Commando)".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_invite_txt").unwrap(),
+            AsValue::String("Action Skill: Sabre Turret (Preview)".to_string())
+        );
+
+        // 4. Sync Options header & list.
+        assert_eq!(fe.back(), Some(FrontEndMenuAction::BackToMain));
+        fe.has_saved_session = true;
+        fe.move_selection(1); // Options (3)
+        assert_eq!(
+            fe.activate_selected(),
+            Some(FrontEndMenuAction::OpenOptions)
+        );
+        driver
+            .sync_front_end(&mut player, &fe)
+            .expect("sync_front_end Options");
+        match player
+            .get_variable(handle, "menu.inner.menuHeader.menuHeaderText.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => assert!(s.contains(">OPTIONS<"), "got {s}"),
+            other => panic!("expected Options header htmlText, got {other:?}"),
+        }
+
+        // 5. Seamlessly switch to Pause mode (`sync_state`) -> invalidates caches & flips deco!
+        let mut pause = PauseMenuState::bl2_default()
+            .with_active_mission("Synth Mission Beta")
+            .with_player("SynthHero", 9);
+        pause.open = true;
+        assert!(driver.sync_state(&mut player, &pause).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "rec_deco_lobby").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_deco_pause").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "menu.lobbyMenuDeco._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "menu.pauseMenuDeco._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        match player
+            .get_variable(handle, "menu.inner.menuHeader.menuHeaderText.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => assert!(s.contains(">PAUSE<"), "got {s}"),
+            other => panic!("expected Pause header htmlText, got {other:?}"),
+        }
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_mission").unwrap(),
+            AsValue::String("Synth Mission Beta".to_string())
+        );
+
+        // 6. Switch back to Front-End with saved session enabled -> CONTINUE enabled again!
+        assert_eq!(fe.back(), Some(FrontEndMenuAction::BackToMain));
+        fe.selected_index = 0;
+        driver
+            .sync_front_end(&mut player, &fe)
+            .expect("sync_front_end return from Pause");
+        assert_eq!(
+            player.get_variable(handle, "rec_deco_lobby").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_deco_pause").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_list_disabled.CONTINUE").unwrap(),
+            AsValue::Bool(false),
+            "CONTINUE must be enabled when has_saved_session is true"
+        );
+        match player
+            .get_variable(handle, "menu.inner.menuHeader.menuHeaderText.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => assert!(s.contains(">BORDERLANDS 2<"), "got {s}"),
+            other => panic!("expected Main header htmlText, got {other:?}"),
+        }
+
+        // 7. Out-of-bounds, NaN, and closed Front-End hit-testing reject cleanly, and closing
+        //    sets `menu._visible = false`.
+        assert_eq!(driver.front_end_hover_at(0.95, 0.95, &mut fe), None);
+        assert_eq!(driver.front_end_hover_at(f32::NAN, 0.3, &mut fe), None);
+        assert_eq!(driver.front_end_click_at(-0.1, 0.3, &mut fe), None);
+        fe.open = false;
+        driver.sync_front_end(&mut player, &fe).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "menu._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert!(driver.entry_hit_rects().is_empty());
+        assert_eq!(driver.front_end_click_at(x2, y2, &mut fe), None);
     }
 
     #[test]
