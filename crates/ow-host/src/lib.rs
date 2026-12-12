@@ -21,6 +21,8 @@ pub mod ui;
 pub mod terrain_draw;
 pub mod vfx;
 pub mod challenges_movie;
+pub mod fast_travel_movie;
+pub mod fast_travel_station;
 pub mod hud_movie;
 pub mod inventory_movie;
 pub mod inventory_scene;

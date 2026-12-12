@@ -527,6 +527,37 @@ impl PauseMenuSwfBundle {
     }
 }
 
+/// Complete converted Borderlands 2 Fast Travel Station Flash movie bundle
+/// (`UI_FastTravelStation.FastTravelStation` + shared font and component libraries) ready for
+/// in-memory Ruffle 0.7.1 playback.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane P1-FAST-TRAVEL-STATION-AND-MENU.
+///
+/// **Status (AGENTS.md rule 7):** All Scaleform conversion rules and single-frame library import
+/// deferral are **UNVERIFIED** in the running game.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastTravelSwfBundle {
+    /// Main converted `UI_FastTravelStation/FastTravelStation.swf` uncompressed `FWS` bytes.
+    pub fast_travel_swf: Vec<u8>,
+    /// Virtual URL / relative path -> standard uncompressed `FWS` bytes (including
+    /// `UI_FastTravelStation/FastTravelStation.swf`,
+    /// `SharedWillowComponents/SharedWillowComponents.swf`,
+    /// `SharedComponents/ConsoleComponents.swf`, `gfxfontlib.swf`, and per-folder `gfxfontlib.swf`
+    /// aliases).
+    pub virtual_assets: BTreeMap<String, Vec<u8>>,
+    /// Per-movie conversion metadata in conversion order.
+    pub movies: Vec<ConvertedMovieMeta>,
+}
+
+impl FastTravelSwfBundle {
+    /// Resolves a virtual URL or relative path (normalizing `\` -> `/` and stripping leading `./`
+    /// or `../` prefixes when matching a bundled asset).
+    pub fn resolve_asset(&self, url: &str) -> Option<&[u8]> {
+        resolve_virtual_asset(&self.virtual_assets, url)
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ 1. SwfMovie extraction
 
 struct SwfMovieArrayTyper;
@@ -3620,6 +3651,180 @@ pub fn prepare_pause_menu_swf_bundle(game_root: &Path) -> Result<PauseMenuSwfBun
     })
 }
 
+/// Loads and converts Borderlands 2's native Fast Travel Station Flash movie bundle directly from
+/// the player's installed packages (`Startup.upk`, `WillowGame.upk`, and `map_upk_path`, e.g.
+/// `Sanctuary_P.upk`) in memory.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane P1-FAST-TRAVEL-STATION-AND-MENU.
+///
+/// Observed imports of `UI_FastTravelStation.FastTravelStation` (`Sanctuary_P.upk`):
+/// - `../gfxfontlib.swf` (`$WillowBody`, `$WillowCompact`) — inlined + provided per folder
+/// - `../SharedWillowComponents/SharedWillowComponents.swf` (`generic-window c`, `sortButton`,
+///   `closeButton`, `scanlines`, `ring of unification`)
+/// - `../SharedComponents/ConsoleComponents.swf` (`AllButtonGlyphs`)
+/// - Texture atlas `UI_FastTravelStation.FastTravelStation_I3` (`FastTravelStation_I3.tga`)
+///
+/// Converts:
+/// 1. `UI_FontsEn.FontsEn` (`Startup.upk`) -> `gfxfontlib.swf` (plus per-folder aliases)
+/// 2. `SharedWillowComponents.SharedWillowComponents` (`WillowGame.upk`) ->
+///    `SharedWillowComponents/SharedWillowComponents.swf` (fonts inlined + `.int` localization +
+///    [`defer_library_imports`] when single-frame for Ruffle 0.7.1)
+/// 3. `SharedComponents.ConsoleComponents` (`WillowGame.upk`) ->
+///    `SharedComponents/ConsoleComponents.swf` (fonts inlined + `.int` localization +
+///    [`defer_library_imports`] when single-frame for Ruffle 0.7.1)
+/// 4. `UI_FastTravelStation.FastTravelStation` (`map_upk_path`, falling back to `Startup.upk`) ->
+///    `UI_FastTravelStation/FastTravelStation.swf` (textures + fonts inlined + `.int` localization)
+///
+/// **Status (AGENTS.md rule 7):** Scaleform conversion rules and Ruffle single-frame library
+/// import deferral are **UNVERIFIED** in the running game.
+pub fn prepare_fast_travel_swf_bundle(
+    game_root: &Path,
+    map_upk_path: &Path,
+) -> Result<FastTravelSwfBundle, SwfMovieError> {
+    let cooked = resolve_cooked_from_game_root(game_root)?;
+    let startup_path = install::resolve_or_join(&cooked, "Startup.upk")?;
+    let willow_path = install::resolve_or_join(&cooked, "WillowGame.upk")?;
+    let resolved_map_path = if map_upk_path.is_file() {
+        map_upk_path.to_path_buf()
+    } else if map_upk_path.is_relative() {
+        let name = map_upk_path.to_string_lossy();
+        install::resolve_or_join(&cooked, &name)?
+    } else {
+        map_upk_path.to_path_buf()
+    };
+    let map_pkg_name = resolved_map_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Sanctuary_P.upk")
+        .to_string();
+
+    let startup = Package::load(&startup_path)?;
+    let willow = Package::load(&willow_path)?;
+    let map_pkg = Package::load(&resolved_map_path)?;
+
+    let localization = load_auto_localization(&cooked, None)?;
+    let loc_opt = (!localization.is_empty()).then_some(&localization);
+
+    // 1. Font library (`UI_FontsEn.FontsEn` in `Startup.upk`)
+    let fonts_swf = convert_package_movie(&startup, "UI_FontsEn.FontsEn", &cooked, None, None)?;
+    let exported_fonts = extract_exported_fonts(&fonts_swf.bytes)?;
+    let mut font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+    font_libs.insert(FONT_LIBRARY_NAME.to_string(), exported_fonts);
+
+    // 2. SharedWillowComponents (`WillowGame.upk`), fonts inlined + single-frame import deferral.
+    let shared_willow_raw = convert_package_movie(
+        &willow,
+        "SharedWillowComponents.SharedWillowComponents",
+        &cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+    let shared_willow_bytes = match defer_library_imports(&shared_willow_raw.bytes) {
+        Ok((deferred, _)) => deferred,
+        Err(SwfMovieError::UnsupportedFrameCount { .. }) => shared_willow_raw.bytes,
+        Err(e) => return Err(e),
+    };
+
+    // 3. ConsoleComponents (`WillowGame.upk`), fonts inlined + single-frame import deferral.
+    let console_components_raw = convert_package_movie(
+        &willow,
+        "SharedComponents.ConsoleComponents",
+        &cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+    let console_components_bytes = match defer_library_imports(&console_components_raw.bytes) {
+        Ok((deferred, _)) => deferred,
+        Err(SwfMovieError::UnsupportedFrameCount { .. }) => console_components_raw.bytes,
+        Err(e) => return Err(e),
+    };
+
+    // 4. FastTravelStation (`map_upk_path`, e.g. `Sanctuary_P.upk`; fallback to `Startup.upk` if
+    //    a caller passes a map without an inline copy).
+    let (fast_travel, fast_travel_source_pkg) =
+        if find_swf_movie(&map_pkg, "UI_FastTravelStation.FastTravelStation")?.is_some() {
+            (
+                convert_package_movie(
+                    &map_pkg,
+                    "UI_FastTravelStation.FastTravelStation",
+                    &cooked,
+                    loc_opt,
+                    Some(&font_libs),
+                )?,
+                map_pkg_name,
+            )
+        } else {
+            (
+                convert_package_movie(
+                    &startup,
+                    "UI_FastTravelStation.FastTravelStation",
+                    &cooked,
+                    loc_opt,
+                    Some(&font_libs),
+                )?,
+                "Startup.upk".to_string(),
+            )
+        };
+
+    let mut virtual_assets = BTreeMap::new();
+    virtual_assets.insert(FONT_LIBRARY_NAME.to_string(), fonts_swf.bytes.clone());
+    for folder in [
+        "UI_FastTravelStation",
+        "SharedWillowComponents",
+        "SharedComponents",
+    ] {
+        virtual_assets.insert(
+            format!("{folder}/{FONT_LIBRARY_NAME}"),
+            fonts_swf.bytes.clone(),
+        );
+    }
+    virtual_assets.insert(
+        "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+        shared_willow_bytes,
+    );
+    virtual_assets.insert(
+        "SharedComponents/ConsoleComponents.swf".to_string(),
+        console_components_bytes,
+    );
+    virtual_assets.insert(
+        "UI_FastTravelStation/FastTravelStation.swf".to_string(),
+        fast_travel.bytes.clone(),
+    );
+
+    let movies = vec![
+        ConvertedMovieMeta {
+            virtual_path: FONT_LIBRARY_NAME.to_string(),
+            export_path: "UI_FontsEn.FontsEn".to_string(),
+            source_package: "Startup.upk".to_string(),
+            report: fonts_swf.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+            export_path: "SharedWillowComponents.SharedWillowComponents".to_string(),
+            source_package: "WillowGame.upk".to_string(),
+            report: shared_willow_raw.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "SharedComponents/ConsoleComponents.swf".to_string(),
+            export_path: "SharedComponents.ConsoleComponents".to_string(),
+            source_package: "WillowGame.upk".to_string(),
+            report: console_components_raw.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "UI_FastTravelStation/FastTravelStation.swf".to_string(),
+            export_path: "UI_FastTravelStation.FastTravelStation".to_string(),
+            source_package: fast_travel_source_pkg,
+            report: fast_travel.report,
+        },
+    ];
+
+    Ok(FastTravelSwfBundle {
+        fast_travel_swf: fast_travel.bytes,
+        virtual_assets,
+        movies,
+    })
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -3723,6 +3928,122 @@ mod menu_vp1_tests {
             prepare_pause_menu_swf_bundle(&bogus),
             Err(SwfMovieError::Io { .. })
         ));
+        assert!(matches!(
+            prepare_fast_travel_swf_bundle(&bogus, Path::new("Sanctuary_P.upk")),
+            Err(SwfMovieError::Io { .. })
+        ));
+    }
+
+    #[test]
+    fn fast_travel_bundle_resolves_normalized_virtual_assets() {
+        let mut assets = BTreeMap::new();
+        assets.insert(
+            "UI_FastTravelStation/FastTravelStation.swf".to_string(),
+            b"FWS\x09fasttravel".to_vec(),
+        );
+        assets.insert(
+            "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
+            b"FWS\x09comp".to_vec(),
+        );
+        assets.insert(
+            "SharedComponents/ConsoleComponents.swf".to_string(),
+            b"FWS\x09console".to_vec(),
+        );
+        assets.insert(FONT_LIBRARY_NAME.to_string(), b"FWS\x09font".to_vec());
+        assets.insert(
+            format!("UI_FastTravelStation/{FONT_LIBRARY_NAME}"),
+            b"FWS\x09font".to_vec(),
+        );
+        assets.insert(
+            format!("SharedWillowComponents/{FONT_LIBRARY_NAME}"),
+            b"FWS\x09font".to_vec(),
+        );
+        assets.insert(
+            format!("SharedComponents/{FONT_LIBRARY_NAME}"),
+            b"FWS\x09font".to_vec(),
+        );
+
+        let bundle = FastTravelSwfBundle {
+            fast_travel_swf: b"FWS\x09fasttravel".to_vec(),
+            virtual_assets: assets,
+            movies: Vec::new(),
+        };
+        assert_eq!(
+            bundle.resolve_asset("..\\SharedWillowComponents\\SharedWillowComponents.swf"),
+            Some(b"FWS\x09comp".as_slice())
+        );
+        assert_eq!(
+            bundle.resolve_asset("../SharedComponents/ConsoleComponents.swf"),
+            Some(b"FWS\x09console".as_slice())
+        );
+        assert_eq!(
+            bundle.resolve_asset("./UI_FastTravelStation/gfxfontlib.swf"),
+            Some(b"FWS\x09font".as_slice())
+        );
+        assert_eq!(
+            bundle.resolve_asset("../gfxfontlib.swf"),
+            Some(b"FWS\x09font".as_slice())
+        );
+        assert_eq!(bundle.resolve_asset("missing_fast_travel.swf"), None);
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 packages (Startup.upk, WillowGame.upk, Sanctuary_P.upk)"]
+    fn real_install_prepare_fast_travel_swf_bundle() {
+        let game_root = find_real_game_root()
+            .expect("Borderlands 2 install not found (set OPENWILLOW_BL2)");
+        let map_upk = game_root
+            .join("WillowGame")
+            .join("CookedPCConsole")
+            .join("Sanctuary_P.upk");
+        let bundle = prepare_fast_travel_swf_bundle(&game_root, &map_upk)
+            .expect("prepare_fast_travel_swf_bundle must succeed on real install");
+        assert!(bundle.fast_travel_swf.len() > 1024);
+        assert_eq!(&bundle.fast_travel_swf[0..3], b"FWS");
+        assert_eq!(bundle.movies.len(), 4);
+
+        let ft_meta = bundle
+            .movies
+            .iter()
+            .find(|m| m.export_path == "UI_FastTravelStation.FastTravelStation")
+            .expect("FastTravelStation movie metadata");
+        assert!(
+            ft_meta
+                .report
+                .external_images
+                .iter()
+                .any(|img| img.found && img.file_name.eq_ignore_ascii_case("FastTravelStation_I3.tga")),
+            "expected FastTravelStation_I3.tga external image to decode from Sanctuary_P.upk"
+        );
+        assert!(
+            ft_meta.report.sub_images > 0,
+            "expected DefineSubImage crops from FastTravelStation_I3 atlas"
+        );
+
+        let import_urls = list_swf_import_urls(&bundle.fast_travel_swf)
+            .expect("list_swf_import_urls on converted FastTravelStation.swf");
+        for url in &import_urls {
+            assert!(
+                bundle.resolve_asset(url).is_some(),
+                "every remaining ImportAssets URL must resolve in FastTravelSwfBundle: {url}"
+            );
+        }
+
+        for key in [
+            "UI_FastTravelStation/FastTravelStation.swf",
+            "SharedWillowComponents/SharedWillowComponents.swf",
+            "SharedComponents/ConsoleComponents.swf",
+            "gfxfontlib.swf",
+            "UI_FastTravelStation/gfxfontlib.swf",
+            "SharedWillowComponents/gfxfontlib.swf",
+            "SharedComponents/gfxfontlib.swf",
+        ] {
+            let bytes = bundle
+                .resolve_asset(key)
+                .unwrap_or_else(|| panic!("missing virtual asset {key}"));
+            assert!(bytes.len() > 64, "asset {key} unexpectedly small");
+            assert_eq!(&bytes[0..3], b"FWS", "asset {key} must be FWS");
+        }
     }
 
     #[test]
