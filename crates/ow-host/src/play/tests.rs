@@ -3314,6 +3314,7 @@ fn host_play_down_ffyl_second_wind_and_new_u_respawn_end_to_end() {
         ffyl_decay_per_down_sec: 0.25,
         bleed_out_anim_sec: 0.25,
         respawn_hold_sec: 0.25,
+        rerez_duration_sec: 0.25,
         second_wind_flash_sec: 0.6,
         respawn_station_location: station_loc,
         respawn_station_rotation: station_rot,
@@ -3508,13 +3509,24 @@ fn host_play_down_ffyl_second_wind_and_new_u_respawn_end_to_end() {
         "New-U respawn must restore full shield, got {}",
         sim.host_shield()
     );
+    assert_eq!(
+        respawn_snap.status_toast, None,
+        "stale FFYL toast must clear upon entering ReMaterializing"
+    );
     assert!(
-        respawn_snap
-            .status_toast
-            .as_deref()
-            .is_some_and(|t| t.contains("New-U Reconstruction Complete")),
-        "New-U respawn must emit completion toast, got {:?}",
-        respawn_snap.status_toast
+        matches!(sim.host_down().respawn_stage(), crate::down::RespawnStage::ReMaterializing { .. }),
+        "New-U handoff must enter ReMaterializing stage"
+    );
+    // Advance through 0.25 s ReMaterializing -> PostArrivalCostNotice emits one-shot RespawnCostNotice.
+    for _ in 0..25 {
+        let _ = sim.step(&[], FRAME_60).unwrap();
+        if sim.last_respawn_cost_notice().is_some() {
+            break;
+        }
+    }
+    assert!(
+        sim.last_respawn_cost_notice().is_some(),
+        "completing ReMaterializing must emit post-arrival Reconstruction notice"
     );
 }
 
@@ -3716,10 +3728,9 @@ fn ffyl_and_second_wind_hud_state_and_overlay_gating_avoid_duplicate_banners() {
         crate::overlay::rects_down_state_overlay(1280, 720, DownPhase::Downed, Some(0.6), true);
     assert_eq!(r_fallback_ffyl.len(), expected_ffyl_only.len());
 
-    // 4. BleedingOut is single-owner: when `bl2_hud_ready == true`, native `p1.dying1` stays active so
-    //    no fallback New-U box stacks on top (allowing the "NEW-U RECONSTRUCTION..." toast instead,
-    //    while still suppressing "FIGHT FOR YOUR LIFE!"); when `bl2_hud_ready == false`, the fallback
-    //    New-U banner renders and suppresses the duplicate "NEW-U RECONSTRUCTION..." toast.
+    // 4. BleedingOut & Respawning (Wave 2): BL2 displays zero fake "NEW-U RECONSTRUCTION..." toast
+    //    or banner over the Death Camera / blue wormhole tunnel (`13_real_new_u_tunnel.png`), while
+    //    still suppressing "FIGHT FOR YOUR LIFE!".
     let mut r_bleed_native = Vec::new();
     append_down_and_toast_overlay_rects(
         &mut r_bleed_native,
@@ -3731,8 +3742,10 @@ fn ffyl_and_second_wind_hud_state_and_overlay_gating_avoid_duplicate_banners() {
         Some("NEW-U RECONSTRUCTION..."),
         true,
     );
-    let expected_newu_toast = crate::overlay::rects_status_toast(1280, 720, "NEW-U RECONSTRUCTION...");
-    assert_eq!(r_bleed_native.len(), expected_newu_toast.len());
+    assert!(
+        r_bleed_native.is_empty(),
+        "fake NEW-U RECONSTRUCTION... toast must stay suppressed during BleedingOut"
+    );
 
     let mut r_bleed_native_ffyl_toast = Vec::new();
     append_down_and_toast_overlay_rects(
@@ -3951,11 +3964,12 @@ fn wave2_ffyl_postprocess_smooth_camera_drop_give_up_death_cam_and_new_u_fee() {
             base_ffyl_duration_sec: 12.0,
             bleed_out_anim_sec: 1.0,
             respawn_hold_sec: 0.5,
+            rerez_duration_sec: 0.25,
             respawn_station_location: [500.0, 200.0, 100.0],
             respawn_station_rotation: Rotator::new(0, 8192, 0),
             ..HostPlayDownConfig::default()
         }))
-        .with_play_script(parse_play_script("force_down\nwait 0.5\ngive_up\nwait 0.5\nwait 1.2\n").unwrap());
+        .with_play_script(parse_play_script("force_down\nwait 0.5\ngive_up\nwait 0.5\nwait 1.6\n").unwrap());
     sim_down.set_player_money(1000);
 
     // Tick 1 (force_down): eye Z eases smoothly near standing height, NOT snapped directly to 28 uu.
@@ -3997,28 +4011,32 @@ fn wave2_ffyl_postprocess_smooth_camera_drop_give_up_death_cam_and_new_u_fee() {
     );
     assert!((death_cam_snap.down_post_process.desaturation - 1.0).abs() < 1e-4);
 
-    // Advance through remaining Death Cam + New-U Respawn -> Alive + 7% cash fee ($1000 -> $930).
+    // Advance through remaining Death Cam + New-U Tunnel + ReMaterializing -> Alive + 7% cash fee ($1000 -> $930).
     let mut final_snap = death_cam_snap;
     let mut saw_respawning = false;
-    let mut saw_fee_toast = false;
-    for _ in 0..100 {
+    let mut saw_rerez = false;
+    for _ in 0..140 {
         final_snap = sim_down.step(&[], FRAME_60).unwrap();
         if final_snap.down_phase == DownPhase::Respawning {
             saw_respawning = true;
         }
-        if final_snap
-            .status_toast
-            .as_deref()
-            .is_some_and(|t| t.contains("-$70"))
-        {
-            saw_fee_toast = true;
+        if matches!(
+            sim_down.host_down().respawn_stage(),
+            crate::down::RespawnStage::ReMaterializing { .. }
+        ) {
+            saw_rerez = true;
         }
         if final_snap.finished {
             break;
         }
     }
     assert!(saw_respawning, "must pass through DownPhase::Respawning");
-    assert!(saw_fee_toast, "respawn toast must report 7% New-U cash fee (-$70)");
+    assert!(saw_rerez, "must pass through RespawnStage::ReMaterializing");
+    let notice = sim_down
+        .last_respawn_cost_notice()
+        .expect("post-arrival Reconstruction cost notice must fire after ReMaterializing");
+    assert_eq!(notice.fee, 70, "7% New-U cash fee on $1000 must be $70");
+    assert_eq!(notice.remaining_cash, 930);
     assert_eq!(final_snap.down_phase, DownPhase::Alive);
     assert_eq!(sim_down.player_money(), 930);
 
@@ -4234,13 +4252,17 @@ fn wave2_vendor_open_script_directive_and_pause_menu_escape_priority_and_actions
     assert_eq!(pm.map_label, "SynthSanctuary");
     assert!(!input.wants_grab(), "open Pause Menu must release cursor grab");
 
-    // Verify fallback pause overlay rects & hit-testing work cleanly.
+    // Verify 5-entry BL2 Pause Menu defaults + fallback pause overlay rects & hit-testing work cleanly.
+    assert_eq!(pm.entries, PauseMenuEntry::BL2_PAUSE_ENTRIES);
+    assert_eq!(pm.player_name.as_deref(), Some("Maya"));
+    assert_eq!(pm.party_count, 1);
+    assert_eq!(pm.party_capacity, 4);
     let fallback_rects = crate::overlay::rects_pause_menu_overlay(1280, 720, pm);
     assert!(!fallback_rects.is_empty());
-    assert_eq!(
-        crate::overlay::hit_test_pause_menu_overlay(1280, 720, 640.0, 290.0, pm),
-        Some(0)
-    );
+    let row0_hit = (200..360)
+        .step_by(4)
+        .find_map(|y| crate::overlay::hit_test_pause_menu_overlay(1280, 720, 640.0, y as f32, pm));
+    assert_eq!(row0_hit, Some(0));
 
     // Movement stays frozen while Pause Menu is open (W navigates the menu up without moving Maya).
     let loc_before_pause_walk = sim.mover().location;
@@ -4253,9 +4275,11 @@ fn wave2_vendor_open_script_directive_and_pause_menu_escape_priority_and_actions
         Some(PauseMenuEntry::QuitToDesktop)
     );
 
-    // Navigate down twice (`QuitToDesktop -> Resume -> Options`) and confirm -> populates status_note.
-    input.key(KeyCode::ArrowDown, true, false, false);
-    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    // Navigate down three times (`QuitToDesktop -> Resume -> NetworkMode -> Options`) and confirm -> populates status_note.
+    for _ in 0..2 {
+        input.key(KeyCode::ArrowDown, true, false, false);
+        let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    }
     input.key(KeyCode::ArrowDown, true, false, false);
     let s_opt_sel = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
     assert_eq!(
@@ -4279,19 +4303,19 @@ fn wave2_vendor_open_script_directive_and_pause_menu_escape_priority_and_actions
     assert!(s_resume.pause_menu.is_none());
     assert!(input.wants_grab(), "Resume must re-capture cursor grab");
 
-    // Re-open Pause Menu and click ReturnToSanctuary (index 2) -> teleports back to spawn.
+    // Re-open Pause Menu and execute ReturnToSanctuary action -> teleports back to spawn cleanly.
     input.key(KeyCode::Escape, true, false, false);
     let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
-    sim.push_pause_click(2);
+    sim.execute_pause_action(crate::pause_movie::PauseMenuAction::ReturnToSanctuary);
     let s_return = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
     assert!(s_return.pause_menu.is_none());
     assert!((sim.mover().location[0] - spawn_loc[0]).abs() < 1e-3);
     assert!(input.wants_grab());
 
-    // Re-open Pause Menu and click QuitToDesktop (index 3) -> requests clean exit (`finished == true`).
+    // Re-open Pause Menu and click QuitToDesktop (index 4 in 5-entry BL2 list) -> requests clean exit.
     input.key(KeyCode::Escape, true, false, false);
     let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
-    sim.push_pause_click(3);
+    sim.push_pause_click(4);
     let s_quit = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
     assert!(s_quit.finished, "QuitToDesktop must set Snapshot::finished = true");
 }
@@ -4344,4 +4368,567 @@ fn w2_give_up_interact_held_clears_on_focus_loss_modal_open_and_phase_exit() {
         sim.host_down().give_up_progress() < progress_before_inv,
         "opening modal menu while holding [E] must decay Give Up progress cleanly"
     );
+}
+
+fn synthetic_fast_travel_stations() -> crate::fast_travel_station::FastTravelStationsState {
+    use crate::fast_travel_station::{
+        FastTravelStationsState, PlacedTravelStation, StationExitPoint, TravelStationKind,
+    };
+    let station = PlacedTravelStation::synthetic(
+        "Synthetic.FastTravelStation_0",
+        TravelStationKind::FastTravel,
+        [200.0, 0.0, 40.0],
+        Rotator::new(0, 32768, 0),
+        vec![
+            StationExitPoint {
+                path: "Synthetic.ExitPoint_0".to_string(),
+                location: [0.0, 0.0, 120.0],
+                rotation: Rotator::new(0, 16384, 0),
+                yaw_deg: 90.0,
+            },
+            StationExitPoint {
+                path: "Synthetic.ExitPoint_1".to_string(),
+                location: [80.0, 140.0, 120.0],
+                rotation: Rotator::new(0, 16384, 0),
+                yaw_deg: 90.0,
+            },
+        ],
+    )
+    .expect("synthetic FastTravelStation");
+    FastTravelStationsState::from_stations(vec![station])
+}
+
+#[test]
+fn w2_fast_travel_station_prompt_menu_sort_already_here_travel_tunnel_and_rerez_no_fee() {
+    use crate::down::{HostPlayDownConfig, HostPlayDownRuntime, RespawnStage};
+    use crate::fast_travel_movie::{FastTravelAction, FastTravelSortMode};
+    use winit::keyboard::KeyCode;
+
+    let bridge = ActionBridge::default();
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+    let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 120.0], Rotator::new(0, 0, 0));
+    let mut sim = PlayWorld::new(world(), mover, None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge.clone())
+        .with_fast_travel_stations(synthetic_fast_travel_stations())
+        .with_host_down_runtime(HostPlayDownRuntime::new(HostPlayDownConfig {
+            rerez_duration_sec: 0.25,
+            ..HostPlayDownConfig::default()
+        }));
+    sim.set_player_money(1000);
+
+    // 1. Facing FastTravelStation_0 at 200 uu shows `[E] TRAVEL`.
+    let s0 = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert_eq!(s0.interact_prompt.as_deref(), Some("[E] TRAVEL"));
+
+    // 2. Press [E] -> opens Fast Travel menu cleanly, releases cursor grab, and publishes over ActionBridge.
+    input.key(KeyCode::KeyE, true, false, false);
+    let s_open = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    input.key(KeyCode::KeyE, false, false, false);
+    assert!(sim.fast_travel_menu().open);
+    assert!(s_open.interact_prompt.is_none());
+    assert!(!input.wants_grab(), "Fast Travel menu must release cursor grab");
+    let bridged_ft = bridge.get_fast_travel_menu().expect("ActionBridge must carry FastTravelMenuState");
+    assert_eq!(bridged_ft.locations.len(), 4);
+    assert_eq!(bridged_ft.locations[0].display_name, "Claptrap's Place");
+    assert_eq!(bridged_ft.locations[3].display_name, "Sanctuary");
+    assert!(bridged_ft.locations[3].is_current);
+
+    // 3. Toggle sort with [Q] and verify GameOrder <-> Alphabetical flips cleanly.
+    let sort_before = sim.fast_travel_menu().sort_mode;
+    input.key(KeyCode::KeyQ, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    input.key(KeyCode::KeyQ, false, false, false);
+    assert_ne!(sim.fast_travel_menu().sort_mode, sort_before);
+    assert_eq!(
+        sim.fast_travel_menu().sort_mode,
+        match sort_before {
+            FastTravelSortMode::GameOrder => FastTravelSortMode::Alphabetical,
+            FastTravelSortMode::Alphabetical => FastTravelSortMode::GameOrder,
+        }
+    );
+
+    // 4. Selecting current location (`Sanctuary`) -> AlreadyHere sets status_note and keeps menu open.
+    sim.push_fast_travel_action(FastTravelAction::AlreadyHere {
+        location_index: 0,
+        location_id: "Sanctuary".to_string(),
+    });
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(sim.fast_travel_menu().open);
+    assert_eq!(
+        sim.fast_travel_menu().status_note.as_deref(),
+        Some("Already at this location")
+    );
+
+    // 5. Escape closes menu and re-captures cursor grab.
+    input.key(KeyCode::Escape, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    input.key(KeyCode::Escape, false, false, false);
+    assert!(!sim.fast_travel_menu().open);
+    assert!(input.wants_grab(), "closing Fast Travel menu must restore cursor grab");
+
+    // 6. Re-open, select Southern Shelf, confirm Travel -> closes menu, runs blue wormhole tunnel (~1.8 s),
+    //    then 3rd-person ReMaterializing at station with ZERO death fee!
+    input.key(KeyCode::KeyE, true, false, false);
+    let _ = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    input.key(KeyCode::KeyE, false, false, false);
+    assert!(sim.fast_travel_menu().open);
+    sim.push_fast_travel_action(FastTravelAction::Travel {
+        location_index: 1,
+        location_id: "SouthernShelf".to_string(),
+        outpost_name: "Southern Shelf".to_string(),
+        display_name: "Southern Shelf".to_string(),
+    });
+    let s_tun = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    assert!(!sim.fast_travel_menu().open);
+    assert!(
+        s_tun.down_post_process.new_u_tunnel_alpha > 0.0,
+        "voluntary Fast Travel must drive cobalt-blue wormhole tunnel post-process"
+    );
+
+    let mut saw_rerez = false;
+    for _ in 0..160 {
+        let _ = sim.step(&[], FRAME_60).unwrap();
+        if matches!(sim.host_down().respawn_stage(), RespawnStage::ReMaterializing { .. }) {
+            saw_rerez = true;
+            assert!(sim.rerez_visual().is_some(), "ReMaterializing must publish 3D Maya visual pose");
+        }
+    }
+    assert!(saw_rerez, "Fast Travel tunnel must transition into 3rd-person ReMaterializing");
+    assert_eq!(sim.player_money(), 1000, "voluntary Fast Travel must NOT charge 7% death fee");
+    assert!(sim.last_respawn_cost_notice().is_none());
+}
+
+#[test]
+fn w2_new_u_rerez_camera_round_robin_exit_ammo_refill_and_cost_notice() {
+    use crate::down::{
+        HostPlayDownConfig, HostPlayDownRuntime, RespawnStage, compute_respawn_ammo_refill,
+    };
+    use crate::play::script::parse_play_script;
+
+    let bridge = ActionBridge::default();
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge.clone())
+        .with_fast_travel_stations(synthetic_fast_travel_stations())
+        .with_host_down_runtime(HostPlayDownRuntime::new(HostPlayDownConfig {
+            base_ffyl_duration_sec: 12.0,
+            bleed_out_anim_sec: 0.2,
+            respawn_hold_sec: 0.25,
+            rerez_duration_sec: 0.35,
+            respawn_station_location: [0.0, 0.0, 120.0],
+            respawn_station_rotation: Rotator::new(0, 16384, 0),
+            ..HostPlayDownConfig::default()
+        }))
+        .with_play_script(parse_play_script("force_down\ngive_up\nwait 1.2\n").unwrap());
+    sim.set_player_money(1000);
+    // Drain all 6 ammo pools to 0 so we can verify BL2's 32% non-rocket refill rule!
+    sim.ammo_reserves = [0; 6];
+    let caps = sim.ammo_caps;
+
+    let mut saw_tunnel = false;
+    let mut saw_rerez_cam = false;
+    let mut saw_rerez_visual = false;
+    for _ in 0..100 {
+        let snap = sim.step(&[], FRAME_60).unwrap();
+        if snap.down_phase == DownPhase::Respawning {
+            saw_tunnel = true;
+            assert!(snap.down_post_process.new_u_tunnel_alpha > 0.0);
+            assert_eq!(snap.status_toast, None, "no fake NEW-U banner/toast during tunnel");
+        }
+        if matches!(sim.host_down().respawn_stage(), RespawnStage::ReMaterializing { .. }) {
+            if let Some(vis) = sim.rerez_visual() {
+                saw_rerez_visual = true;
+                if let Some(v) = snap.view {
+                    let dx = v.eye[0] - vis.location[0];
+                    let dy = v.eye[1] - vis.location[1];
+                    if dx * dx + dy * dy > 80.0 * 80.0 {
+                        saw_rerez_cam = true;
+                    }
+                }
+            }
+        }
+        if snap.finished {
+            break;
+        }
+    }
+    assert!(saw_tunnel, "must pass through cobalt-blue New-U tunnel");
+    assert!(saw_rerez_visual, "must emit 3D Maya ReMaterializing visual pose");
+    assert!(saw_rerez_cam, "ReMaterializing must override camera to 3rd-person rotunda pose");
+    // Round-robin exit starts at exit index 1 ([80, 140, 120]).
+    assert!((sim.mover().location[0] - 80.0).abs() < 2.0);
+    assert!((sim.mover().location[1] - 140.0).abs() < 2.0);
+    // 5 non-rocket pools refilled by 32%; Launcher (index 5) excluded and stays 0!
+    for i in 0..5 {
+        assert_eq!(
+            sim.ammo_reserves[i],
+            compute_respawn_ammo_refill(0, caps[i]),
+            "ammo pool {i} must refill by 32% of cap {}",
+            caps[i]
+        );
+        assert!(sim.ammo_reserves[i] > 0);
+    }
+    assert_eq!(sim.ammo_reserves[5], 0, "Launcher rockets must NOT refill on respawn");
+    // 7% fee deducted and notice delivered over ActionBridge.
+    assert_eq!(sim.player_money(), 930);
+    let notice = bridge
+        .take_respawn_cost_notice()
+        .expect("ActionBridge must deliver post-arrival RespawnCostNotice");
+    assert_eq!(notice.fee, 70);
+    assert_eq!(notice.remaining_cash, 930);
+    assert!(!notice.title.is_empty());
+    assert!(notice.body.contains("$70"));
+}
+
+#[test]
+fn w2_vendor_movie_details_and_3d_thumb_payload_cover_weapons_ammo_health_and_gear() {
+    use crate::loadout::{LoadoutSlot, PlayLoadout, WeaponFamily};
+    use crate::vendors::{
+        VendorCurrency, VendorItemKind, VendorMachine, VendorStockItem, VendorsState,
+    };
+
+    let mut fire_slot = synthetic_test_slot(42.0, 0.2, 16, 1.8);
+    fire_slot.manufacturer = "Maliwan".to_string();
+    fire_slot.card_element = Some("fire".to_string());
+    fire_slot.card_status_dps = Some(18.5);
+    fire_slot.card_status_chance = Some(14.2);
+    fire_slot.card_text_lines = vec!["Deals bonus incendiary damage".to_string()];
+
+    let machine = VendorMachine {
+        id: "Synth.VendorMix".to_string(),
+        point: "Synth.VendorMix".to_string(),
+        display_name: "Synth Munitions".to_string(),
+        kind: ow_mission::vendors::ShopKind::Weapons,
+        location: [0.0, 0.0, 0.0],
+        rotation: Rotator::default(),
+        world_min: [-40.0, -40.0, 0.0],
+        world_max: [40.0, 40.0, 120.0],
+        stock: vec![
+            VendorStockItem {
+                title: "Synth Flame Pistol".to_string(),
+                subtitle: "Pistol".to_string(),
+                rarity_name: "Rare".to_string(),
+                rarity_color: [0.1, 0.4, 1.0],
+                item_level: 8,
+                monetary_value: 120,
+                price: 620,
+                currency: VendorCurrency::Credits,
+                featured: true,
+                infinite_stock: false,
+                sold_out: false,
+                kind: VendorItemKind::Weapon {
+                    slot: Box::new(fire_slot.clone()),
+                },
+            },
+            VendorStockItem {
+                title: "Pistol Ammo".to_string(),
+                subtitle: "54 rounds".to_string(),
+                rarity_name: "Common".to_string(),
+                rarity_color: [1.0, 1.0, 1.0],
+                item_level: 8,
+                monetary_value: 20,
+                price: 55,
+                currency: VendorCurrency::Credits,
+                featured: false,
+                infinite_stock: true,
+                sold_out: false,
+                kind: VendorItemKind::Ammo {
+                    family: WeaponFamily::Pistol,
+                    amount: 54,
+                },
+            },
+            VendorStockItem {
+                title: "Instant Health Vial".to_string(),
+                subtitle: "Health".to_string(),
+                rarity_name: "Common".to_string(),
+                rarity_color: [1.0, 1.0, 1.0],
+                item_level: 8,
+                monetary_value: 10,
+                price: 35,
+                currency: VendorCurrency::Credits,
+                featured: false,
+                infinite_stock: true,
+                sold_out: false,
+                kind: VendorItemKind::Health { heal_fraction: 0.25 },
+            },
+            VendorStockItem {
+                title: "Anshin Synth Shield".to_string(),
+                subtitle: "Shield".to_string(),
+                rarity_name: "Uncommon".to_string(),
+                rarity_color: [0.2, 0.9, 0.2],
+                item_level: 8,
+                monetary_value: 80,
+                price: 410,
+                currency: VendorCurrency::Credits,
+                featured: false,
+                infinite_stock: false,
+                sold_out: false,
+                kind: VendorItemKind::Gear {
+                    category: "Shield".to_string(),
+                    description: "Adaptive protective barrier".to_string(),
+                },
+            },
+        ],
+        restock_count: 0,
+    };
+
+    let mut vendors = VendorsState::from_machines(vec![machine], 20.0, 8, Vec::new());
+    vendors.open_index(0);
+    let equipped: LoadoutSlot = synthetic_test_slot(30.0, 0.25, 12, 2.0);
+    let sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_loadout(PlayLoadout::new(vec![equipped.clone()]))
+        .with_vendors(vendors)
+        .with_host_health(82.0, 100.0)
+        .with_host_shield(45.0, 90.0, 3.0, 15.0);
+    let v_view = sim
+        .vendors()
+        .overlay_view_with_inventory(1000, 4, sim.loadout(), Some(sim.inventory()))
+        .expect("open vendor overlay view");
+    let (details, thumbs) = sim.build_vendor_movie_details(&v_view, 8);
+
+    assert_eq!(details.player_level, 8);
+    assert_eq!(details.backpack_capacity, Some(sim.inventory().capacity()));
+    assert!(details.ammo_panel.is_some());
+    let hs = details.health_shield.expect("health_shield snapshot");
+    assert!((hs.health_current - 82.0).abs() < 1e-3);
+    assert!((hs.shield_current - 45.0).abs() < 1e-3);
+    assert_eq!(details.row_details.len(), 4);
+
+    // Row 0 (Weapon + IOTD): stats + Fire elemental + 3D thumbnail flag & payload!
+    let w_det = details.row_details[0].as_ref().expect("weapon detail");
+    assert_eq!(w_det.manufacturer, "maliwan");
+    assert_eq!(w_det.element.as_deref(), Some("fire"));
+    assert_eq!(w_det.level_requirement, Some(8));
+    assert!(w_det.stats.len() >= 7, "weapon detail must carry 5 base stats + fire DPS & chance");
+    assert!(w_det.has_external_thumbnail);
+    assert!(details.featured_detail.is_some());
+    assert!(thumbs.featured.is_some());
+    assert!(thumbs.rows.contains_key(&0));
+
+    // Row 1 (Ammo): clean Ammunition subtitle + bullet, NO external 3D thumbnail!
+    let a_det = details.row_details[1].as_ref().expect("ammo detail");
+    assert_eq!(a_det.consumable_subtitle.as_deref(), Some("Ammunition"));
+    assert_eq!(a_det.fun_stats[0].text, "Contains 54 Pistol rounds.");
+    assert!(!a_det.has_external_thumbnail);
+    assert!(!thumbs.rows.contains_key(&1));
+
+    // Row 2 (Health): clean Health subtitle + restore bullet, NO external 3D thumbnail!
+    let h_det = details.row_details[2].as_ref().expect("health detail");
+    assert_eq!(h_det.consumable_subtitle.as_deref(), Some("Health"));
+    assert_eq!(h_det.fun_stats[0].text, "Restores 25% Health.");
+    assert!(!h_det.has_external_thumbnail);
+    assert!(!thumbs.rows.contains_key(&2));
+
+    // Row 3 (Shield Gear): Shield stats + 3D gear thumbnail!
+    let g_det = details.row_details[3].as_ref().expect("shield detail");
+    assert_eq!(g_det.type_icon.as_deref(), Some("Shield"));
+    assert!(!g_det.stats.is_empty());
+    assert!(g_det.has_external_thumbnail);
+    assert!(thumbs.rows.contains_key(&3));
+
+    // Sold-out stock row & IOTD must suppress external 3D thumbnails cleanly.
+    let mut sold_machine = sim.vendors().machines()[0].clone();
+    sold_machine.stock[0].sold_out = true;
+    sold_machine.stock[3].sold_out = true;
+    let mut sold_vendors = VendorsState::from_machines(vec![sold_machine], 20.0, 8, Vec::new());
+    sold_vendors.open_index(0);
+    let mut sim_sell = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_loadout(PlayLoadout::new(vec![equipped]))
+        .with_vendors(sold_vendors);
+    let bp_gear = crate::inventory::gear_item_from_vendor(
+        9001,
+        crate::inventory::GearSlotKind::Shield,
+        "Backpack Synth Shield",
+        "Rare",
+        8,
+        150,
+        "Backpack barrier",
+    );
+    sim_sell.inventory.backpack.push(crate::inventory::BackpackItem::Gear(bp_gear));
+    let buy_sold_view = sim_sell
+        .vendors()
+        .overlay_view_with_inventory(1000, 4, sim_sell.loadout(), Some(sim_sell.inventory()))
+        .expect("buy view with sold-out rows");
+    let (sold_details, sold_thumbs) = sim_sell.build_vendor_movie_details(&buy_sold_view, 8);
+    assert!(!sold_details.row_details[0].as_ref().unwrap().has_external_thumbnail);
+    assert!(!sold_details.row_details[3].as_ref().unwrap().has_external_thumbnail);
+    assert!(sold_thumbs.featured.is_none());
+    assert!(!sold_thumbs.rows.contains_key(&0));
+    assert!(!sold_thumbs.rows.contains_key(&3));
+
+    // VendorTab::Sell must match `overlay_view_with_inventory` ordering: backpack first, loadout second!
+    sim_sell.vendors.toggle_tab();
+    let sell_view = sim_sell
+        .vendors()
+        .overlay_view_with_inventory(1000, 4, sim_sell.loadout(), Some(sim_sell.inventory()))
+        .expect("sell overlay view");
+    assert_eq!(sell_view.tab, crate::vendors::VendorTab::Sell);
+    assert_eq!(sell_view.rows.len(), 2);
+    assert!(sell_view.rows[0].title.contains("Backpack Synth Shield"));
+    let (sell_details, sell_thumbs) = sim_sell.build_vendor_movie_details(&sell_view, 8);
+    assert_eq!(sell_details.row_details.len(), 2);
+    assert_eq!(
+        sell_details.row_details[0].as_ref().unwrap().type_icon.as_deref(),
+        Some("Shield"),
+        "Sell row 0 must align with backpack Shield before equipped loadout weapon"
+    );
+    assert!(
+        matches!(sell_thumbs.rows.get(&0), Some(VendorThumbItem::Gear { .. })),
+        "Sell row 0 3D thumbnail must be the backpack Gear item"
+    );
+    assert!(
+        matches!(sell_thumbs.rows.get(&1), Some(VendorThumbItem::Weapon { .. })),
+        "Sell row 1 3D thumbnail must be the equipped loadout Weapon"
+    );
+}
+
+#[test]
+fn w2_inventory_blocked_and_closed_during_respawn_cinematic() {
+    use crate::down::RespawnStage;
+
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())));
+
+    // Open Inventory while Alive.
+    let _ = sim
+        .step(
+            &[HostCommand::PlayActions(PlayActions {
+                ui_inventory_toggle: true,
+                ..PlayActions::default()
+            })],
+            FRAME_60,
+        )
+        .unwrap();
+    assert!(sim.inventory().is_open(), "inventory must open while Alive");
+
+    // Entering `ReMaterializing` must automatically close any open Inventory on the next tick.
+    sim.host_down.force_rerez_stage();
+    let _ = sim
+        .step(&[HostCommand::Play(PlayInput::default())], FRAME_60)
+        .unwrap();
+    assert!(matches!(sim.host_down.respawn_stage(), RespawnStage::ReMaterializing { .. }));
+    assert!(!sim.inventory().is_open(), "entering ReMaterializing must close inventory");
+
+    // Trying to toggle Inventory during ReMaterializing must be blocked.
+    let _ = sim
+        .step(
+            &[HostCommand::PlayActions(PlayActions {
+                ui_inventory_toggle: true,
+                ..PlayActions::default()
+            })],
+            FRAME_60,
+        )
+        .unwrap();
+    assert!(
+        !sim.inventory().is_open(),
+        "inventory hotkey must stay blocked during respawn cinematic"
+    );
+}
+
+#[test]
+fn w2_pause_menu_bl2_default_five_entries_roster_and_backdrop() {
+    use crate::pause_movie::PauseMenuEntry;
+    use crate::postprocess::InventoryBackdropParams;
+    use crate::sanctuary_slice::SanctuaryFireMissionState;
+    use winit::keyboard::KeyCode;
+
+    let bridge = ActionBridge::default();
+    let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+    let mission = SanctuaryFireMissionState::new(None, [100.0, 0.0, 0.0], [400.0, 0.0, 0.0], 200.0);
+    let expected_mission = mission.mission_title().to_string();
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge)
+        .with_sanctuary_mission(mission);
+
+    input.key(KeyCode::Escape, true, false, false);
+    let snap = sim.step(&[HostCommand::Play(input.take())], FRAME_60).unwrap();
+    let pm = snap.pause_menu.expect("Escape must open BL2 Pause Menu");
+    assert_eq!(pm.entries, PauseMenuEntry::BL2_PAUSE_ENTRIES);
+    assert_eq!(pm.active_mission.as_deref(), Some(expected_mission.as_str()));
+    assert_eq!(pm.player_name.as_deref(), Some("Maya"));
+    assert_eq!(pm.player_level, Some(crate::loadout::DEFAULT_LOADOUT_LEVEL));
+    assert_eq!(pm.party_count, 1);
+    assert_eq!(pm.party_capacity, 4);
+    assert!(pm.is_host);
+
+    let pause_bg = pause_menu_backdrop();
+    assert!(pause_bg.enabled && !pause_bg.glass_enabled && pause_bg.vignette_strength >= 0.6);
+    let echo_bg = InventoryBackdropParams::inventory();
+    assert!(echo_bg.enabled && echo_bg.glass_enabled);
+    let prof_maya = profile_maya_stage_config();
+    assert!(prof_maya.screen_x > 0.85 && prof_maya.yaw_deg > 220.0);
+}
+
+#[test]
+fn w2_play_script_directives_face_fast_travel_open_weapons_rerez_and_notice() {
+    use crate::down::{HostPlayDownConfig, HostPlayDownRuntime, RespawnStage};
+    use crate::play::script::parse_play_script;
+    use crate::vendors::{VendorMachine, VendorsState};
+
+    let parsed = parse_play_script(
+        "face_fast_travel\nfast_travel_open\nvendor_open_weapons\nforce_rerez\nforce_respawn_notice\n",
+    )
+    .expect("Wave 2 directives must parse cleanly");
+    assert!(parsed.actions[0].face_fast_travel);
+    assert!(parsed.actions[1].fast_travel_open);
+    assert!(parsed.actions[2].vendor_open_weapons);
+    assert!(parsed.actions[3].force_rerez);
+    assert!(parsed.actions[4].force_respawn_notice);
+
+    // 1. `face_fast_travel` frames station -> `[E] TRAVEL`; `fast_travel_open` opens menu directly.
+    let mut sim_ft = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_fast_travel_stations(synthetic_fast_travel_stations())
+        .with_play_script(parse_play_script("face_fast_travel\nfast_travel_open\n").unwrap());
+    let s1 = sim_ft.step(&[], FRAME_60).unwrap();
+    assert_eq!(s1.interact_prompt.as_deref(), Some("[E] TRAVEL"));
+    let _ = sim_ft.step(&[], FRAME_60).unwrap();
+    assert!(sim_ft.fast_travel_menu().open);
+
+    // 2. `vendor_open_weapons` prefers ShopKind::Weapons even when an Items machine is closer!
+    let make_machine = |id: &str, name: &str, kind: ow_mission::vendors::ShopKind, loc: [f32; 3]| VendorMachine {
+        id: id.to_string(),
+        point: id.to_string(),
+        display_name: name.to_string(),
+        kind,
+        location: loc,
+        rotation: Rotator::default(),
+        world_min: [loc[0] - 40.0, loc[1] - 40.0, loc[2]],
+        world_max: [loc[0] + 40.0, loc[1] + 40.0, loc[2] + 120.0],
+        stock: Vec::new(),
+        restock_count: 0,
+    };
+    let ammo_near = make_machine("Synth.AmmoNear", "Ammo Dump", ow_mission::vendors::ShopKind::Items, [50.0, 0.0, 0.0]);
+    let weapons_far = make_machine("Synth.WeaponsFar", "Marcus Munitions", ow_mission::vendors::ShopKind::Weapons, [1500.0, 0.0, 0.0]);
+    let mut sim_w = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_vendors(VendorsState::from_machines(vec![ammo_near, weapons_far], 20.0, 8, Vec::new()))
+        .with_play_script(parse_play_script("vendor_open_weapons\n").unwrap());
+    let sw = sim_w.step(&[], FRAME_60).unwrap();
+    assert_eq!(
+        sw.vendor_ui.as_ref().map(|v| v.vendor_name.as_str()),
+        Some("Marcus Munitions")
+    );
+
+    // 3. `force_rerez` jumps directly into ReMaterializing (~0.45 progress) with 3rd-person camera & Maya visual.
+    let mut sim_rr = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_fast_travel_stations(synthetic_fast_travel_stations())
+        .with_play_script(parse_play_script("force_rerez\n").unwrap());
+    let _ = sim_rr.step(&[], FRAME_60).unwrap();
+    assert!(matches!(
+        sim_rr.host_down().respawn_stage(),
+        RespawnStage::ReMaterializing { progress, .. } if (0.35..=0.65).contains(&progress)
+    ));
+    assert!(sim_rr.rerez_visual().is_some());
+
+    // 4. `force_respawn_notice` jumps directly to post-respawn 1st-person with Reconstruction notice & 7% fee!
+    let bridge = ActionBridge::default();
+    let mut sim_rn = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge.clone())
+        .with_fast_travel_stations(synthetic_fast_travel_stations())
+        .with_host_down_runtime(HostPlayDownRuntime::new(HostPlayDownConfig::default()))
+        .with_play_script(parse_play_script("force_respawn_notice\n").unwrap());
+    sim_rn.set_player_money(500);
+    let _ = sim_rn.step(&[], FRAME_60).unwrap();
+    let notice = bridge
+        .take_respawn_cost_notice()
+        .expect("force_respawn_notice must emit RespawnCostNotice");
+    assert_eq!(notice.fee, 35);
+    assert_eq!(notice.remaining_cash, 465);
+    assert_eq!(sim_rn.player_money(), 465);
 }

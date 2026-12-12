@@ -13,7 +13,8 @@ use std::rc::Rc;
 use ow_assets::mission_log::MissionLogBundle;
 use ow_assets::skill_tree::SkillTreeBundle;
 use ow_assets::swf_movie::{
-    HudSwfBundle, PauseMenuSwfBundle, StatusMenuSwfBundle, VendingMachineSwfBundle,
+    FastTravelSwfBundle, HudSwfBundle, PauseMenuSwfBundle, StatusMenuSwfBundle,
+    VendingMachineSwfBundle,
 };
 use ow_assets::tactical_map::TacticalMapBundle;
 use ow_core::{DetMap, ParityMode};
@@ -29,6 +30,10 @@ use crate::challenges_movie::{
 };
 use crate::down::DownPhase;
 use crate::executor::block_on;
+use crate::fast_travel_movie::{
+    Bl2FastTravelMovieDriver, FAST_TRAVEL_STAGE_HEIGHT, FAST_TRAVEL_STAGE_WIDTH, FastTravelAction,
+    FastTravelClickTarget, FastTravelMenuState,
+};
 use crate::hud_movie::{
     Bl2HudDriver, Bl2HudState, HUD_PREWARM_FRAMES, MissionTrackerState, UsePromptState,
     bar_frame_down, xp_frame,
@@ -57,7 +62,7 @@ use crate::ui::{
 };
 use crate::vendor_movie::{
     Bl2VendorMovieDriver, VENDOR_STAGE_HEIGHT, VENDOR_STAGE_WIDTH, VendorClickAction,
-    VendorMovieTab,
+    VendorMovieDetails, VendorMovieTab, VendorVisualLayout,
 };
 use crate::vendors::VendorOverlayView;
 
@@ -477,6 +482,14 @@ struct PendingBl2Vendor {
 /// assets kept strictly dormant until the player opens the Pause Menu (zero startup/gameplay cost;
 /// Wave 2, AI-assisted (Antigravity / Gemini 4 Neon)).
 struct PendingBl2Pause {
+    descriptor: MovieDescriptor,
+    virtual_assets: BTreeMap<String, Vec<u8>>,
+}
+
+/// Queued native BL2 `UI_FastTravelStation/FastTravelStation.swf` Fast Travel movie + virtual
+/// assets kept strictly dormant until the player opens a Fast Travel station (zero startup/gameplay
+/// cost; Wave 2, AI-assisted (Antigravity / Gemini 4 Neon)).
+struct PendingBl2FastTravel {
     descriptor: MovieDescriptor,
     virtual_assets: BTreeMap<String, Vec<u8>>,
 }
@@ -943,6 +956,7 @@ pub struct WindowedUiLayer {
     cached_challenges_layer: Option<CachedLayerEntry>,
     challenges_hover_gen: u64,
     pending_bl2_vendor: Option<PendingBl2Vendor>,
+    pending_vendor_details: Option<VendorMovieDetails>,
     bl2_vendor: Option<Bl2VendorMovieDriver>,
     vendor_movie: Option<MovieHandle>,
     vendor_boot_failed: bool,
@@ -954,6 +968,12 @@ pub struct WindowedUiLayer {
     pause_boot_failed: bool,
     cached_pause_layer: Option<CachedLayerEntry>,
     pause_last_size: (u32, u32),
+    pending_bl2_fast_travel: Option<PendingBl2FastTravel>,
+    bl2_fast_travel: Option<Bl2FastTravelMovieDriver>,
+    fast_travel_movie: Option<MovieHandle>,
+    fast_travel_boot_failed: bool,
+    cached_fast_travel_layer: Option<CachedLayerEntry>,
+    fast_travel_last_size: (u32, u32),
     last_inventory_open: bool,
     inventory_hover_gen: u64,
     status_tabs: StatusMenuTabState,
@@ -1016,6 +1036,7 @@ impl WindowedUiLayer {
             cached_challenges_layer: None,
             challenges_hover_gen: 0,
             pending_bl2_vendor: None,
+            pending_vendor_details: None,
             bl2_vendor: None,
             vendor_movie: None,
             vendor_boot_failed: false,
@@ -1027,6 +1048,12 @@ impl WindowedUiLayer {
             pause_boot_failed: false,
             cached_pause_layer: None,
             pause_last_size: DEFAULT_VIEWPORT_SIZE,
+            pending_bl2_fast_travel: None,
+            bl2_fast_travel: None,
+            fast_travel_movie: None,
+            fast_travel_boot_failed: false,
+            cached_fast_travel_layer: None,
+            fast_travel_last_size: DEFAULT_VIEWPORT_SIZE,
             last_inventory_open: false,
             inventory_hover_gen: 0,
             status_tabs: StatusMenuTabState::default(),
@@ -1268,6 +1295,32 @@ impl WindowedUiLayer {
         self
     }
 
+    /// Queues a native BL2 `UI_FastTravelStation/FastTravelStation.swf` Fast Travel movie descriptor
+    /// and virtual asset table for strictly lazy first-open load (zero startup/gameplay cost; Wave 2,
+    /// AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn queue_bl2_fast_travel_movie(
+        &mut self,
+        descriptor: MovieDescriptor,
+        virtual_assets: BTreeMap<String, Vec<u8>>,
+    ) {
+        self.pending_bl2_fast_travel = Some(PendingBl2FastTravel {
+            descriptor,
+            virtual_assets,
+        });
+        self.fast_travel_boot_failed = false;
+        self.cached_fast_travel_layer = None;
+    }
+
+    /// Builder convenience queueing a [`FastTravelSwfBundle`] onto this layer.
+    pub fn with_bl2_fast_travel(mut self, bundle: FastTravelSwfBundle) -> Self {
+        let descriptor = MovieDescriptor::new(
+            "UI_FastTravelStation/FastTravelStation.swf",
+            bundle.fast_travel_swf,
+        );
+        self.queue_bl2_fast_travel_movie(descriptor, bundle.virtual_assets);
+        self
+    }
+
     /// Creates a windowed UI layer around a caller-constructed [`RuffleMoviePlayer`] (e.g. from tests or
     /// `SLICE-GATE-HOST` with a shared `wgpu::Instance` / `wgpu::Adapter`).
     pub fn with_player(player: RuffleMoviePlayer) -> Self {
@@ -1297,6 +1350,7 @@ impl WindowedUiLayer {
         self.cached_challenges_layer = None;
         self.cached_vendor_layer = None;
         self.cached_pause_layer = None;
+        self.cached_fast_travel_layer = None;
         self.player.as_mut()
     }
 
@@ -1336,6 +1390,10 @@ impl WindowedUiLayer {
         self.bl2_pause.as_ref()
     }
 
+    pub fn bl2_fast_travel_driver(&self) -> Option<&Bl2FastTravelMovieDriver> {
+        self.bl2_fast_travel.as_ref()
+    }
+
     pub fn has_bl2_vendor(&self) -> bool {
         self.pending_bl2_vendor.is_some() || self.bl2_vendor.is_some()
     }
@@ -1344,11 +1402,60 @@ impl WindowedUiLayer {
         self.pending_bl2_pause.is_some() || self.bl2_pause.is_some()
     }
 
+    pub fn has_bl2_fast_travel(&self) -> bool {
+        self.pending_bl2_fast_travel.is_some() || self.bl2_fast_travel.is_some()
+    }
+
+    /// Displays Borderlands 2's native blue `p1.training` HUD notice box (e.g. post-respawn
+    /// `Reconstruction` fee summary) on the attached [`Bl2HudDriver`] and invalidates the HUD cache
+    /// so it appears on the next frame (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn show_hud_training_text(&mut self, title: &str, body: &str, duration_sec: f32) {
+        if let Some(driver) = self.bl2_hud.as_mut() {
+            driver.show_training_text(title, body, duration_sec);
+            self.hud_cache.cadence.invalidate();
+        }
+    }
+
+    /// Displays Borderlands 2's native rolling cash counter + red `-$<fee>` (`p1.moneyRemoval`) or
+    /// green `+$<gain>` readout on the attached [`Bl2HudDriver`] and invalidates the HUD cache
+    /// (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn show_hud_cash_delta(&mut self, new_balance: u32, delta: i32) {
+        if let Some(driver) = self.bl2_hud.as_mut() {
+            let bal = new_balance.min(i32::MAX as u32) as i32;
+            driver.show_cash_delta(bal, delta);
+            self.hud_cache.cadence.invalidate();
+        }
+    }
+
     /// Updates player Eridium displayed in `vendingMachine.eridium` when the native Vendor movie is active.
     pub fn set_vendor_eridium(&mut self, eridium: u32) {
+        if let Some(details) = self.pending_vendor_details.as_mut() {
+            details.player_eridium = eridium;
+        }
         if let Some(driver) = self.bl2_vendor.as_mut() {
             driver.set_player_eridium(eridium);
         }
+    }
+
+    /// Installs rich [`VendorMovieDetails`] (rolled weapon stats, ammo pools, health/shield bars,
+    /// backpack counts, and per-row card/thumbnail metadata) for [`Bl2VendorMovieDriver`],
+    /// preserving them across lazy first-open boot (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED**).
+    pub fn set_vendor_details(&mut self, details: Option<VendorMovieDetails>) {
+        self.pending_vendor_details = details.clone();
+        if let Some(driver) = self.bl2_vendor.as_mut() {
+            driver.set_movie_details(details);
+        }
+    }
+
+    /// Projected `1280x720` visual layout (stock cells, `ITEM OF THE DAY`, clip rect, card
+    /// occluders, and 3D tilt) exported by the booted [`Bl2VendorMovieDriver`] for GPU 3D item
+    /// thumbnail compositing.
+    pub fn vendor_visual_layout(&self) -> Option<&VendorVisualLayout> {
+        self.bl2_vendor
+            .as_ref()
+            .filter(|d| d.is_booted())
+            .map(Bl2VendorMovieDriver::visual_layout)
     }
 
     /// Optionally overrides the displayed tab in `Bl2VendorMovieDriver` (e.g. `BuyBack`).
@@ -1379,6 +1486,34 @@ impl WindowedUiLayer {
             .as_ref()
             .filter(|d| d.is_booted())
             .and_then(|d| d.hit_test_click(norm_x, norm_y, state))
+    }
+
+    /// Routes normalized viewport pointer hover `(norm_x, norm_y)` in `[0.0, 1.0]` into the booted
+    /// native Scaleform Fast Travel driver (`UNVERIFIED` host layout).
+    pub fn handle_fast_travel_hover(
+        &mut self,
+        norm_x: f32,
+        norm_y: f32,
+        state: &mut FastTravelMenuState,
+    ) -> Option<FastTravelClickTarget> {
+        self.bl2_fast_travel
+            .as_mut()
+            .filter(|d| d.is_booted())
+            .and_then(|d| d.pointer_move(norm_x, norm_y, state))
+    }
+
+    /// Routes a normalized viewport pointer click `(norm_x, norm_y)` in `[0.0, 1.0]` into the
+    /// booted native Scaleform Fast Travel driver (`UNVERIFIED` host layout).
+    pub fn handle_fast_travel_click(
+        &mut self,
+        norm_x: f32,
+        norm_y: f32,
+        state: &mut FastTravelMenuState,
+    ) -> Option<FastTravelAction> {
+        self.bl2_fast_travel
+            .as_mut()
+            .filter(|d| d.is_booted())
+            .and_then(|d| d.pointer_click(norm_x, norm_y, state))
     }
 
     /// Projected `1280x720` visual layout (3D tilt, equipped/backpack cell rects, scroll clip rect,
@@ -2053,6 +2188,17 @@ impl WindowedUiLayer {
             })
     }
 
+    /// True when the native BL2 Fast Travel Scaleform movie is lazily loaded on `wgpu` and
+    /// [`Bl2FastTravelMovieDriver`] has booted cleanly.
+    pub fn is_bl2_fast_travel_ready(&self) -> bool {
+        self.bl2_fast_travel
+            .as_ref()
+            .is_some_and(Bl2FastTravelMovieDriver::is_booted)
+            && self.player.as_ref().is_some_and(|p| {
+                p.is_wgpu() && self.fast_travel_movie.is_some_and(|h| p.is_loaded(h))
+            })
+    }
+
     /// True when `StatusMenu.swf` is loaded in `player`, booted (`driver.is_booted()`), and settled
     /// (`!driver.needs_settle_frames()`) so opening Inventory skips loading and boot ticks.
     pub fn is_inventory_prewarmed(&self) -> bool {
@@ -2291,6 +2437,7 @@ impl WindowedUiLayer {
         self.is_status_menu_handle(handle)
             || Some(handle) == self.vendor_movie
             || Some(handle) == self.pause_movie
+            || Some(handle) == self.fast_travel_movie
     }
 
     /// True when any gameplay HUD / non-modal UI movie is loaded or queued (ignoring dormant
@@ -2324,6 +2471,8 @@ impl WindowedUiLayer {
             || self.vendor_movie.is_some()
             || self.pending_bl2_pause.is_some()
             || self.pause_movie.is_some()
+            || self.pending_bl2_fast_travel.is_some()
+            || self.fast_travel_movie.is_some()
     }
 
     pub fn watch_variable(&mut self, handle: MovieHandle, path: impl Into<String>) {
@@ -2352,6 +2501,7 @@ impl WindowedUiLayer {
         self.cached_challenges_layer = None;
         self.cached_vendor_layer = None;
         self.cached_pause_layer = None;
+        self.cached_fast_travel_layer = None;
         self.prewarm_inventory_key = None;
         self.compositor = Some(UiCompositor::new(device, format));
         self.queue = Some(queue.clone());
@@ -2365,7 +2515,10 @@ impl WindowedUiLayer {
                 || self.pending_bl2_skills.is_some()
                 || self.pending_bl2_map.is_some()
                 || self.pending_bl2_missions.is_some()
-                || self.pending_bl2_challenges.is_some())
+                || self.pending_bl2_challenges.is_some()
+                || self.pending_bl2_vendor.is_some()
+                || self.pending_bl2_pause.is_some()
+                || self.pending_bl2_fast_travel.is_some())
         {
             let instance = wgpu::Instance::new(
                 wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
@@ -3022,6 +3175,7 @@ impl WindowedUiLayer {
         let challenges_movie = self.challenges_movie;
         let vendor_movie = self.vendor_movie;
         let pause_movie = self.pause_movie;
+        let fast_travel_movie = self.fast_travel_movie;
         let is_any_status_movie = |h: MovieHandle| {
             Some(h) == inventory_movie
                 || Some(h) == skills_movie
@@ -3030,7 +3184,10 @@ impl WindowedUiLayer {
                 || Some(h) == challenges_movie
         };
         let is_any_modal_movie = |h: MovieHandle| {
-            is_any_status_movie(h) || Some(h) == vendor_movie || Some(h) == pause_movie
+            is_any_status_movie(h)
+                || Some(h) == vendor_movie
+                || Some(h) == pause_movie
+                || Some(h) == fast_travel_movie
         };
 
         // Select ONLY the handles active for the current screen mode:
@@ -3394,7 +3551,11 @@ impl WindowedUiLayer {
                     let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
                     let _ = player.resize(handle, size.0, size.1);
                     self.vendor_movie = Some(handle);
-                    self.bl2_vendor = Some(Bl2VendorMovieDriver::new(handle));
+                    let mut driver = Bl2VendorMovieDriver::new(handle);
+                    if let Some(details) = self.pending_vendor_details.clone() {
+                        driver.set_movie_details(Some(details));
+                    }
+                    self.bl2_vendor = Some(driver);
                     self.vendor_last_size = size;
                 }
                 Err(e) => {
@@ -3673,6 +3834,170 @@ impl WindowedUiLayer {
         let (Some(compositor), Some(entry)) =
             (self.compositor.as_mut(), self.cached_pause_layer.as_ref())
         else {
+            return Ok(false);
+        };
+        let (effective_tilt, use_tilted) = entry.resolve_tilt(None);
+        if use_tilted {
+            let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
+            let _ = compositor.update_tilt_uniform(queue, tilt, false);
+        }
+        let layer_ref = entry.bind_group_for(use_tilted);
+        compositor.encode_cached_layers(encoder, target, &[layer_ref]);
+        Ok(true)
+    }
+
+    /// Lazily loads, boots, diff-syncs, and renders the native BL2 Scaleform Fast Travel movie
+    /// (`UI_FastTravelStation/FastTravelStation.swf`) into a cached offscreen texture.
+    ///
+    /// Idle frames with unchanged [`FastTravelMenuState`] perform **0 Ruffle renders** and reuse the
+    /// cached GPU bind group. Returns `Ok(true)` when a rendered layer is ready to composite, or
+    /// `Ok(false)` when no fast-travel bundle is queued, closed, or boot failed (Wave 2, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn render_fast_travel(
+        &mut self,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        size: (u32, u32),
+        state: &FastTravelMenuState,
+    ) -> Result<bool, String> {
+        if self.fast_travel_boot_failed || !state.open || size.0 == 0 || size.1 == 0 {
+            return Ok(false);
+        }
+        if self.fast_travel_movie.is_none() && self.bl2_fast_travel.is_none() {
+            let (Some(player), Some(mut pending)) =
+                (self.player.as_mut(), self.pending_bl2_fast_travel.take())
+            else {
+                return Ok(false);
+            };
+            if let Ok(rewritten) = rewrite_swf_stage_rect(
+                &pending.descriptor.bytes,
+                FAST_TRAVEL_STAGE_WIDTH as u32,
+                FAST_TRAVEL_STAGE_HEIGHT as u32,
+            ) {
+                pending.descriptor.bytes = rewritten;
+            }
+            match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets) {
+                Ok(handle) => {
+                    let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
+                    let _ = player.resize(handle, size.0, size.1);
+                    self.fast_travel_movie = Some(handle);
+                    self.bl2_fast_travel = Some(Bl2FastTravelMovieDriver::new(handle));
+                    self.fast_travel_last_size = size;
+                }
+                Err(e) => {
+                    self.fast_travel_boot_failed = true;
+                    self.last_error = Some(format!(
+                        "loading native BL2 FastTravelStation {}: {e}",
+                        pending.descriptor.path
+                    ));
+                    return Ok(false);
+                }
+            }
+        }
+        let (Some(compositor), Some(player), Some(driver)) = (
+            self.compositor.as_ref(),
+            self.player.as_mut(),
+            self.bl2_fast_travel.as_mut(),
+        ) else {
+            return Ok(false);
+        };
+        if !player.is_wgpu() {
+            return Ok(false);
+        }
+        let handle = driver.movie();
+        if !player.is_loaded(handle) {
+            return Ok(false);
+        }
+        if self.fast_travel_last_size != size {
+            self.cached_fast_travel_layer = None;
+            if let Err(e) = player.resize(handle, size.0, size.1) {
+                self.last_error = Some(e.to_string());
+                return Ok(false);
+            }
+            self.fast_travel_last_size = size;
+        }
+        if !driver.is_booted() {
+            if let Err(e) = driver.boot(player) {
+                self.fast_travel_boot_failed = true;
+                self.last_error = Some(format!("booting native BL2 FastTravelStation: {e}"));
+                let _ = player.close(handle, true);
+                self.fast_travel_movie = None;
+                self.bl2_fast_travel = None;
+                self.cached_fast_travel_layer = None;
+                return Ok(false);
+            }
+            self.cached_fast_travel_layer = None;
+        }
+
+        let synced = match driver.sync_state(player, state) {
+            Ok(changed) => changed,
+            Err(e) => {
+                self.last_error = Some(format!("syncing native BL2 FastTravelStation: {e}"));
+                return Ok(self.cached_fast_travel_layer.is_some());
+            }
+        };
+        let needs_render =
+            synced || driver.needs_settle_frames() || self.cached_fast_travel_layer.is_none();
+        if needs_render {
+            if let Err(e) = player.advance(handle, 1.0 / 24.0) {
+                self.last_error = Some(e.to_string());
+            }
+            let _ = driver.sync_state(player, state);
+            match player.render_to_texture_with_generation(handle) {
+                Ok((texture, texture_gen)) => {
+                    self.ruffle_renders_total = self.ruffle_renders_total.saturating_add(1);
+                    let layer_tilt = Some(driver.menu_tilt());
+                    let entry = match self.cached_fast_travel_layer.take() {
+                        Some(mut existing)
+                            if existing.handle == handle && existing.texture_gen == texture_gen =>
+                        {
+                            existing.tilt = layer_tilt;
+                            existing.right_fade = false;
+                            existing
+                        }
+                        _ => {
+                            let tv = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                            let flat_bind_group = compositor.create_bind_group(device, &tv);
+                            let tilted_bind_group = compositor.create_tilted_bind_group(device, &tv);
+                            CachedLayerEntry {
+                                handle,
+                                texture_gen,
+                                flat_bind_group,
+                                tilted_bind_group,
+                                tilt: layer_tilt,
+                                right_fade: false,
+                            }
+                        }
+                    };
+                    self.cached_fast_travel_layer = Some(entry);
+                }
+                Err(e) => {
+                    self.last_error = Some(e.to_string());
+                }
+            }
+        }
+        Ok(self.cached_fast_travel_layer.is_some())
+    }
+
+    /// Renders (or reuses cached) native Scaleform Fast Travel layer and composites it over
+    /// `target` with [`Menu3dTilt`] perspective (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED**).
+    pub fn encode_fast_travel(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        state: &FastTravelMenuState,
+    ) -> Result<bool, String> {
+        if !self.render_fast_travel(device, queue, size, state)? {
+            return Ok(false);
+        }
+        let (Some(compositor), Some(entry)) = (
+            self.compositor.as_mut(),
+            self.cached_fast_travel_layer.as_ref(),
+        ) else {
             return Ok(false);
         };
         let (effective_tilt, use_tilted) = entry.resolve_tilt(None);

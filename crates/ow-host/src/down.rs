@@ -727,14 +727,16 @@ impl RespawnDialogStrings {
     }
 
     /// Formats the notice body for `fee` (`0` selects [`Self::fee_waived_body`]; non-zero replaces
-    /// `%c` in [`Self::fee_body_template`] with `$<fee>`).
+    /// `$%c` or `%c` in [`Self::fee_body_template`] with `$<fee>` without doubling `$`).
     pub fn format_body(&self, fee: u32) -> String {
         if fee == 0 {
             return self.fee_waived_body.clone();
         }
         let currency = format!("${fee}");
-        if self.fee_body_template.contains("%c") {
-            self.fee_body_template.replace("%c", &currency)
+        if self.fee_body_template.contains("$%c") || self.fee_body_template.contains("%c") {
+            self.fee_body_template
+                .replace("$%c", &currency)
+                .replace("%c", &currency)
         } else {
             format!("{} ({currency})", self.fee_body_template)
         }
@@ -782,11 +784,12 @@ fn decode_ini_bytes(raw: &[u8]) -> Option<String> {
 
 fn strip_ini_quotes(val: &str) -> String {
     let trimmed = val.trim();
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        trimmed[1..trimmed.len() - 1].to_string()
+    let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        &trimmed[1..trimmed.len() - 1]
     } else {
-        trimmed.to_string()
-    }
+        trimmed
+    };
+    unquoted.replace("\\r\\n", "\n").replace("\\n", "\n")
 }
 
 /// Loads `[WillowHUD]` respawn dialog strings at runtime from the player's installed
@@ -1113,6 +1116,11 @@ impl HostPlayDownRuntime {
     /// Current down/respawn lifecycle phase.
     pub fn phase(&self) -> DownPhase {
         self.phase
+    }
+
+    /// Configured duration of the 3rd-person `Player_ReRez` materialization window in seconds.
+    pub fn rerez_duration_sec(&self) -> f32 {
+        self.config.rerez_duration_sec
     }
 
     /// Fine-grained New-U station respawn sequence stage (`None`, `Tunnel`, `ReMaterializing`, or
