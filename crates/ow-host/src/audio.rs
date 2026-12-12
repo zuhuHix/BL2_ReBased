@@ -1,6 +1,7 @@
 //! Real-time Wwise `.wem` audio decoder, software stereo mixer, and `cpal` output engine.
 //!
-//! AI-assisted (Antigravity / Gemini 4 Neon). Lane `A1` (`lane/a1-wwise-audio-crates`).
+//! AI-assisted (Antigravity / Gemini 4 Neon). Lanes `A1` (`lane/a1-wwise-audio-crates`) and `WA2`
+//! (`lane/wa2-wwise-combat-shield-ffyl-and-spatial-audio`).
 //!
 //! Uses the three maintainer-approved audio crates (2026-12-08, `THIRD_PARTY.md`):
 //! - `ww2ogg` (`0.1.0`, `BSD-3-Clause`): converts Wwise RIFF Vorbis `.wem` blobs (`fmt ` tag `0xFFFF`) to standard
@@ -594,6 +595,116 @@ fn pan_gains(gain: f32, pan: f32) -> (f32, f32) {
     (left, right)
 }
 
+/// Default reference distance in Unreal Units (full gain within this radius; **UNVERIFIED** host stand-in).
+pub const DEFAULT_SPATIAL_REF_DISTANCE_UU: f32 = 250.0;
+
+/// Maximum stereo pan magnitude applied by [`compute_spatial_gain_pan`] so hard-side sources remain audible in both
+/// ears (**UNVERIFIED** host stand-in).
+pub const SPATIAL_MAX_PAN: f32 = 0.85;
+
+/// Minimum attenuated gain threshold below which [`AudioEngine::play_event_spatial`] skips voice playback
+/// (**UNVERIFIED** host stand-in).
+const SPATIAL_SILENCE_GAIN_EPS: f32 = 1e-4;
+
+/// 3D listener pose in Unreal Units (`Z`-up) for stereo panning and distance attenuation (**UNVERIFIED** host
+/// stand-in; BL2's Wwise 3D positioning curves and obstruction/occlusion are not modelled here).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpatialAudioListener {
+    pub eye: [f64; 3],
+    pub forward: [f64; 3],
+    pub right: [f64; 3],
+}
+
+/// Computes attenuated `(gain, pan)` for a 3D sound at `source` relative to `listener` (**UNVERIFIED** host stand-in).
+///
+/// - Strict finite/NaN guards: any non-finite vector component, gain, or distance bound returns `(0.0, 0.0)`.
+/// - Attenuation: full `base_gain` (clamped to `0.0..=4.0`) for distances `<= ref_distance_uu`, smooth
+///   inverse-clamped rolloff `(ref_d / dist) * (max_d - dist) / (max_d - ref_d)` between `ref_distance_uu` and
+///   `max_distance_uu`, and exact `0.0` at/beyond `max_distance_uu`.
+/// - Stereo pan: `dot(to_source_unit, normalize(listener.right))` clamped to `[-0.85, 0.85]`; returns `0.0` at zero
+///   distance, directly ahead/behind, or when `listener.right` is degenerate.
+pub fn compute_spatial_gain_pan(
+    listener: &SpatialAudioListener,
+    source: [f64; 3],
+    base_gain: f32,
+    ref_distance_uu: f32,
+    max_distance_uu: f32,
+) -> (f32, f32) {
+    if !base_gain.is_finite()
+        || base_gain <= 0.0
+        || !ref_distance_uu.is_finite()
+        || ref_distance_uu < 0.0
+        || !max_distance_uu.is_finite()
+        || max_distance_uu <= 0.0
+        || !listener.eye.iter().all(|c| c.is_finite())
+        || !listener.forward.iter().all(|c| c.is_finite())
+        || !listener.right.iter().all(|c| c.is_finite())
+        || !source.iter().all(|c| c.is_finite())
+    {
+        return (0.0, 0.0);
+    }
+
+    let base = sanitize_gain(base_gain, MAX_VOICE_GAIN);
+    if base <= 0.0 {
+        return (0.0, 0.0);
+    }
+
+    let dx = source[0] - listener.eye[0];
+    let dy = source[1] - listener.eye[1];
+    let dz = source[2] - listener.eye[2];
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if !dist_sq.is_finite() {
+        return (0.0, 0.0);
+    }
+    let dist = sqrt_f64(dist_sq);
+    let max_d = f64::from(max_distance_uu);
+    if !dist.is_finite() || dist >= max_d {
+        return (0.0, 0.0);
+    }
+
+    let ref_d = f64::from(ref_distance_uu).min(max_d);
+    let attenuation = if dist <= ref_d || ref_d >= max_d {
+        1.0
+    } else if ref_d > 0.0 {
+        let span = max_d - ref_d;
+        if span <= 0.0 {
+            1.0
+        } else {
+            ((ref_d / dist) * ((max_d - dist) / span)).clamp(0.0, 1.0)
+        }
+    } else {
+        let rem = ((max_d - dist) / max_d).clamp(0.0, 1.0);
+        rem * rem
+    };
+
+    let gain = sanitize_gain(base * (attenuation as f32), MAX_VOICE_GAIN);
+    if gain <= 0.0 {
+        return (0.0, 0.0);
+    }
+
+    let pan = if dist <= 1e-6 {
+        0.0
+    } else {
+        let rx = listener.right[0];
+        let ry = listener.right[1];
+        let rz = listener.right[2];
+        let right_sq = rx * rx + ry * ry + rz * rz;
+        let right_len = if right_sq.is_finite() { sqrt_f64(right_sq) } else { 0.0 };
+        if !right_len.is_finite() || right_len <= 1e-9 {
+            0.0
+        } else {
+            let dot = ((dx / dist) * rx + (dy / dist) * ry + (dz / dist) * rz) / right_len;
+            if dot.is_finite() {
+                (dot as f32).clamp(-SPATIAL_MAX_PAN, SPATIAL_MAX_PAN)
+            } else {
+                0.0
+            }
+        }
+    };
+
+    (gain, pan)
+}
+
 /// Real-time host audio engine combining [`WwiseAudioStore`], decoded [`PcmClip`] cache, [`AudioMixer`], and an
 /// optional `cpal` output stream.
 ///
@@ -735,6 +846,33 @@ impl AudioEngine {
         } else {
             false
         }
+    }
+
+    /// Resolves and plays a one-shot 3D spatialized Wwise event at world `source` relative to `listener` using
+    /// [`compute_spatial_gain_pan`] (**UNVERIFIED** host stand-in).
+    ///
+    /// Reuses the existing event-layer and decoded PCM clip caches so zero audio-thread allocation occurs.
+    /// Returns `false` without queueing a voice when the source is silent (at/beyond `max_distance_uu` or invalid
+    /// coordinates) or when `event_name` fails to resolve.
+    pub fn play_event_spatial(
+        &mut self,
+        event_name: &str,
+        switches: &[u32],
+        listener: &SpatialAudioListener,
+        source: [f64; 3],
+        base_gain: f32,
+        max_distance_uu: f32,
+    ) -> bool {
+        if !max_distance_uu.is_finite() || max_distance_uu <= 0.0 {
+            return false;
+        }
+        let ref_distance_uu = DEFAULT_SPATIAL_REF_DISTANCE_UU.min(max_distance_uu * 0.25);
+        let (gain, pan) =
+            compute_spatial_gain_pan(listener, source, base_gain, ref_distance_uu, max_distance_uu);
+        if gain <= SPATIAL_SILENCE_GAIN_EPS {
+            return false;
+        }
+        self.play_event_panned_with_switches(event_name, switches, gain, pan)
     }
 
     /// Resolves and starts (or replaces) a named looping ambience event under `tag` with `gain` using default
