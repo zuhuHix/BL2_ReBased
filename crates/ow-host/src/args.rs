@@ -51,8 +51,8 @@ use std::path::PathBuf;
 pub const USAGE: &str = "usage: ow-host --game <Borderlands 2 install folder> [--window | --frames N [--time-limit S]] [--no-vsync]\n       \
                          [--map NAME [--size WxH] [--screenshot PATH]]\n       \
                          ow-host --game <Borderlands 2 install folder> --walk\n       \
-                         ow-host --game <Borderlands 2 install folder> --map NAME --play [--play-script FILE] [--weapon FILE] [--roll-gun QUERY]... [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-ui] [--no-world] [--fov DEG] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
-                         ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE] [--roll-gun QUERY]... [--ui-swf FILE]... [--no-world]\n       \
+                         ow-host --game <Borderlands 2 install folder> --map NAME --play [--play-script FILE] [--weapon FILE] [--roll-gun QUERY]... [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-ui] [--no-world] [--fov DEG] [--save-slot N] [--front-end] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
+                         ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE] [--roll-gun QUERY]... [--ui-swf FILE]... [--no-world] [--save-slot N] [--front-end]\n       \
                          ow-host --slice-gate [--cooked DIR | --game DIR] [--windowed [--size WxH] [--no-vsync]] [--past-errors] [--ui-swf FILE]...\n       \
                          ow-host --headless-probe";
 
@@ -115,6 +115,12 @@ pub enum Command {
         no_ui: bool,
         /// Horizontal world field of view in degrees at 16:9 (`60.0..=120.0`, default `90.0`; lane F2).
         fov_deg: f64,
+        /// Optional OWSV v1 host-session persistence slot under ignored `local/saves/slot_<N>.owsv`
+        /// (default `None` = stateless; lane WAB-INT, UNVERIFIED).
+        save_slot: Option<u32>,
+        /// Start in the native BL2 Front-End Main Menu / Character Select (`TitleMenusClik.swf`;
+        /// default `false`; lane WAB-INT, UNVERIFIED).
+        front_end: bool,
     },
     /// The script through the play simulation with no window.
     PlayHeadless {
@@ -126,6 +132,11 @@ pub enum Command {
         roll_guns: Vec<String>,
         world: bool,
         ui_swfs: Vec<PathBuf>,
+        /// Optional OWSV v1 host-session persistence slot under ignored `local/saves/slot_<N>.owsv`
+        /// (default `None` = stateless; lane WAB-INT, UNVERIFIED).
+        save_slot: Option<u32>,
+        /// Start in the native Front-End Main Menu state (default `false`; lane WAB-INT, UNVERIFIED).
+        front_end: bool,
     },
     /// The 14-link vertical slice gate in `ParityMode::Off` through `ow-host`'s playable host stack
     /// (lane SLICE-GATE-HOST), headless or in a live `winit` + `wgpu` window (`--windowed`).
@@ -170,6 +181,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     let mut ui_swfs: Vec<PathBuf> = Vec::new();
     let mut no_ui = false;
     let mut fov_deg: Option<f64> = None;
+    let mut save_slot: Option<u32> = None;
+    let mut front_end = false;
     let mut slice_gate = false;
     let mut cooked: Option<PathBuf> = None;
     let mut windowed = false;
@@ -305,6 +318,22 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                     return Err("--cooked given twice".into());
                 }
             }
+            "--save-slot" => {
+                let text = it.next().ok_or("--save-slot needs a non-negative slot number")?;
+                let parsed = text
+                    .to_str()
+                    .and_then(|t| t.parse::<u32>().ok())
+                    .ok_or_else(|| {
+                        format!(
+                            "--save-slot needs a non-negative whole number, not {}",
+                            text.to_string_lossy()
+                        )
+                    })?;
+                if save_slot.replace(parsed).is_some() {
+                    return Err("--save-slot given twice".into());
+                }
+            }
+            "--front-end" => front_end = set_once(front_end, "--front-end")?,
             "--slice-gate" => slice_gate = set_once(slice_gate, "--slice-gate")?,
             "--windowed" => windowed = set_once(windowed, "--windowed")?,
             "--past-errors" => past_errors = set_once(past_errors, "--past-errors")?,
@@ -345,6 +374,12 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     if fov_deg.is_some() && !play {
         return Err("--fov needs --play".into());
     }
+    if save_slot.is_some() && !(play || play_script.is_some()) {
+        return Err("--save-slot needs --play or --play-script".into());
+    }
+    if front_end && !(play || play_script.is_some()) {
+        return Err("--front-end needs --play or --play-script".into());
+    }
     if !slice_gate && (cooked.is_some() || windowed || past_errors) {
         return Err("--cooked, --windowed and --past-errors need --slice-gate".into());
     }
@@ -367,6 +402,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             || windowed
             || past_errors
             || fov_deg.is_some()
+            || save_slot.is_some()
+            || front_end
         {
             return Err("--headless-probe takes no other argument".into());
         }
@@ -388,6 +425,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             || !world_pawns.is_empty()
             || screenshot.is_some()
             || fov_deg.is_some()
+            || save_slot.is_some()
+            || front_end
         {
             return Err("--slice-gate takes only --cooked/--game, --windowed, --past-errors, --ui-swf, --size and --no-vsync".into());
         }
@@ -436,13 +475,25 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                 ui_swfs,
                 no_ui,
                 fov_deg: fov_deg.unwrap_or(crate::play::PLAY_DEFAULT_FOV_DEG),
+                save_slot,
+                front_end,
             });
         }
         if no_vsync || size.is_some() || screenshot.is_some() {
             return Err("--play-script without --play opens no window: no --no-vsync, --size or --screenshot".into());
         }
         let script = play_script.ok_or("--play-script needs a file")?;
-        return Ok(Command::PlayHeadless { game, map, script, weapon, roll_guns, world: !no_world, ui_swfs });
+        return Ok(Command::PlayHeadless {
+            game,
+            map,
+            script,
+            weapon,
+            roll_guns,
+            world: !no_world,
+            ui_swfs,
+            save_slot,
+            front_end,
+        });
     }
     if window && frames.is_some() {
         return Err("--window and --frames exclude each other".into());
@@ -578,6 +629,8 @@ mod tests {
                 ui_swfs: Vec::new(),
                 no_ui: false,
                 fov_deg: crate::play::PLAY_DEFAULT_FOV_DEG,
+                save_slot: None,
+                front_end: false,
             })
         );
         assert_eq!(
@@ -598,6 +651,8 @@ mod tests {
                 ui_swfs: Vec::new(),
                 no_ui: false,
                 fov_deg: crate::play::PLAY_DEFAULT_FOV_DEG,
+                save_slot: None,
+                front_end: false,
             })
         );
         assert_eq!(
@@ -618,6 +673,8 @@ mod tests {
                 ui_swfs: Vec::new(),
                 no_ui: false,
                 fov_deg: crate::play::PLAY_DEFAULT_FOV_DEG,
+                save_slot: None,
+                front_end: false,
             })
         );
         assert_eq!(
@@ -630,6 +687,8 @@ mod tests {
                 roll_guns: Vec::new(),
                 world: true,
                 ui_swfs: Vec::new(),
+                save_slot: None,
+                front_end: false,
             })
         );
         assert_eq!(
@@ -642,6 +701,8 @@ mod tests {
                 roll_guns: Vec::new(),
                 world: true,
                 ui_swfs: vec!["hud.swf".into()],
+                save_slot: None,
+                front_end: false,
             })
         );
         assert!(matches!(
@@ -680,6 +741,8 @@ mod tests {
                 ui_swfs: Vec::new(),
                 no_ui: false,
                 fov_deg: crate::play::PLAY_DEFAULT_FOV_DEG,
+                save_slot: None,
+                front_end: false,
             })
         );
         assert!(matches!(
@@ -739,6 +802,31 @@ mod tests {
             &["--game", "X", "--map", "S", "--play", "--world-pawns"],
             &["--game", "X", "--map", "S", "--play", "--no-world", "--no-world"],
             &["--game", "X", "--map", "S", "--window", "--no-world"],
+        ] {
+            assert!(p(bad).is_err(), "{bad:?} was accepted");
+        }
+        assert!(matches!(
+            p(&["--game", "X", "--map", "S", "--play", "--save-slot", "2", "--front-end"]),
+            Ok(Command::Play { save_slot: Some(2), front_end: true, .. })
+        ));
+        assert!(matches!(
+            p(&["--game", "X", "--map", "S", "--play-script", "w.txt", "--save-slot", "0", "--front-end"]),
+            Ok(Command::PlayHeadless { save_slot: Some(0), front_end: true, .. })
+        ));
+        for bad in [
+            &["--game", "X", "--save-slot", "1"][..],
+            &["--game", "X", "--map", "S", "--window", "--save-slot", "1"],
+            &["--game", "X", "--map", "S", "--play", "--save-slot"],
+            &["--game", "X", "--map", "S", "--play", "--save-slot", "-1"],
+            &["--game", "X", "--map", "S", "--play", "--save-slot", "abc"],
+            &["--game", "X", "--map", "S", "--play", "--save-slot", "1", "--save-slot", "2"],
+            &["--slice-gate", "--save-slot", "1"],
+            &["--headless-probe", "--save-slot", "1"],
+            &["--game", "X", "--front-end"],
+            &["--game", "X", "--map", "S", "--window", "--front-end"],
+            &["--game", "X", "--map", "S", "--play", "--front-end", "--front-end"],
+            &["--slice-gate", "--front-end"],
+            &["--headless-probe", "--front-end"],
         ] {
             assert!(p(bad).is_err(), "{bad:?} was accepted");
         }

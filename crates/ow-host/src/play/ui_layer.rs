@@ -50,7 +50,8 @@ use crate::missions_movie::{
     Bl2MissionsDriver, MISSION_DESC_SCROLL_STEP, MISSIONS_PREWARM_FRAMES, MissionsHitTarget,
 };
 use crate::pause_movie::{
-    Bl2PauseMovieDriver, PAUSE_STAGE_HEIGHT, PAUSE_STAGE_WIDTH, PauseMenuState,
+    Bl2PauseMovieDriver, FrontEndMenuAction, FrontEndMenuState, PAUSE_STAGE_HEIGHT,
+    PAUSE_STAGE_WIDTH, PauseMenuState,
 };
 use crate::sim::{HudSnapshot, LoadoutHudView, MovieStatus, Snapshot, UiSnapshot};
 use crate::skills_movie::{
@@ -973,6 +974,7 @@ pub struct WindowedUiLayer {
     pause_boot_failed: bool,
     cached_pause_layer: Option<CachedLayerEntry>,
     pause_last_size: (u32, u32),
+    last_front_end_state: Option<FrontEndMenuState>,
     pending_bl2_fast_travel: Option<PendingBl2FastTravel>,
     bl2_fast_travel: Option<Bl2FastTravelMovieDriver>,
     fast_travel_movie: Option<MovieHandle>,
@@ -1053,6 +1055,7 @@ impl WindowedUiLayer {
             pause_boot_failed: false,
             cached_pause_layer: None,
             pause_last_size: DEFAULT_VIEWPORT_SIZE,
+            last_front_end_state: None,
             pending_bl2_fast_travel: None,
             bl2_fast_travel: None,
             fast_travel_movie: None,
@@ -1491,6 +1494,34 @@ impl WindowedUiLayer {
             .as_ref()
             .filter(|d| d.is_booted())
             .and_then(|d| d.hit_test_click(norm_x, norm_y, state))
+    }
+
+    /// Routes normalized viewport pointer hover `(norm_x, norm_y)` in `[0.0, 1.0]` into the booted
+    /// native Scaleform Front-End Title Menu (`TitleMenusClik.swf`; lane WAB-INT, **UNVERIFIED**).
+    pub fn handle_front_end_hover(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        state: &mut FrontEndMenuState,
+    ) -> Option<usize> {
+        self.bl2_pause
+            .as_ref()
+            .filter(|d| d.is_booted())
+            .and_then(|d| d.front_end_hover_at(norm_x, norm_y, state))
+    }
+
+    /// Routes a normalized viewport pointer click `(norm_x, norm_y)` in `[0.0, 1.0]` into the
+    /// booted native Scaleform Front-End Title Menu (`TitleMenusClik.swf`; lane WAB-INT, **UNVERIFIED**).
+    pub fn handle_front_end_click(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        state: &mut FrontEndMenuState,
+    ) -> Option<FrontEndMenuAction> {
+        self.bl2_pause
+            .as_ref()
+            .filter(|d| d.is_booted())
+            .and_then(|d| d.front_end_click_at(norm_x, norm_y, state))
     }
 
     /// Routes normalized viewport pointer hover `(norm_x, norm_y)` in `[0.0, 1.0]` into the booted
@@ -3705,6 +3736,9 @@ impl WindowedUiLayer {
         if self.pause_boot_failed || !state.open || size.0 == 0 || size.1 == 0 {
             return Ok(false);
         }
+        if self.last_front_end_state.take().is_some() {
+            self.cached_pause_layer = None;
+        }
         if self.pause_movie.is_none() && self.bl2_pause.is_none() {
             let (Some(player), Some(mut pending)) =
                 (self.player.as_mut(), self.pending_bl2_pause.take())
@@ -3834,6 +3868,166 @@ impl WindowedUiLayer {
         state: &PauseMenuState,
     ) -> Result<bool, String> {
         if !self.render_pause(device, queue, size, state)? {
+            return Ok(false);
+        }
+        let (Some(compositor), Some(entry)) =
+            (self.compositor.as_mut(), self.cached_pause_layer.as_ref())
+        else {
+            return Ok(false);
+        };
+        let (effective_tilt, use_tilted) = entry.resolve_tilt(None);
+        if use_tilted {
+            let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
+            let _ = compositor.update_tilt_uniform(queue, tilt, false);
+        }
+        let layer_ref = entry.bind_group_for(use_tilted);
+        compositor.encode_cached_layers(encoder, target, &[layer_ref]);
+        Ok(true)
+    }
+
+    /// Lazily loads, boots, diff-syncs, and renders the native BL2 Scaleform Front-End Main Menu /
+    /// Character Select movie (`UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf`) on the shared
+    /// `TitleMenusClik` slot (`Bl2PauseMovieDriver::sync_front_end`; lane WAB-INT, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn render_front_end(
+        &mut self,
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        size: (u32, u32),
+        state: &FrontEndMenuState,
+    ) -> Result<bool, String> {
+        if self.pause_boot_failed || !state.open || size.0 == 0 || size.1 == 0 {
+            return Ok(false);
+        }
+        if self.pause_movie.is_none() && self.bl2_pause.is_none() {
+            let (Some(player), Some(mut pending)) =
+                (self.player.as_mut(), self.pending_bl2_pause.take())
+            else {
+                return Ok(false);
+            };
+            if let Ok(rewritten) = rewrite_swf_stage_rect(
+                &pending.descriptor.bytes,
+                PAUSE_STAGE_WIDTH as u32,
+                PAUSE_STAGE_HEIGHT as u32,
+            ) {
+                pending.descriptor.bytes = rewritten;
+            }
+            match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets) {
+                Ok(handle) => {
+                    let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
+                    let _ = player.resize(handle, size.0, size.1);
+                    self.pause_movie = Some(handle);
+                    self.bl2_pause = Some(Bl2PauseMovieDriver::new(handle));
+                    self.pause_last_size = size;
+                }
+                Err(e) => {
+                    self.pause_boot_failed = true;
+                    self.last_error = Some(format!(
+                        "loading native BL2 FrontEnd TitleMenusClik {}: {e}",
+                        pending.descriptor.path
+                    ));
+                    return Ok(false);
+                }
+            }
+        }
+        let (Some(compositor), Some(player), Some(driver)) = (
+            self.compositor.as_ref(),
+            self.player.as_mut(),
+            self.bl2_pause.as_mut(),
+        ) else {
+            return Ok(false);
+        };
+        if !player.is_wgpu() {
+            return Ok(false);
+        }
+        let handle = driver.movie();
+        if !player.is_loaded(handle) {
+            return Ok(false);
+        }
+        if self.pause_last_size != size {
+            self.cached_pause_layer = None;
+            if let Err(e) = player.resize(handle, size.0, size.1) {
+                self.last_error = Some(e.to_string());
+                return Ok(false);
+            }
+            self.pause_last_size = size;
+        }
+        if !driver.is_booted() {
+            if let Err(e) = driver.boot(player) {
+                self.pause_boot_failed = true;
+                self.last_error = Some(format!("booting native BL2 FrontEnd TitleMenusClik: {e}"));
+                let _ = player.close(handle, true);
+                self.pause_movie = None;
+                self.bl2_pause = None;
+                self.cached_pause_layer = None;
+                return Ok(false);
+            }
+            self.cached_pause_layer = None;
+        }
+
+        let state_changed = self.last_front_end_state.as_ref() != Some(state);
+        if let Err(e) = driver.sync_front_end(player, state) {
+            self.last_error = Some(format!("syncing native BL2 FrontEnd TitleMenusClik: {e}"));
+            return Ok(self.cached_pause_layer.is_some());
+        }
+        self.last_front_end_state = Some(state.clone());
+
+        let needs_render =
+            state_changed || driver.needs_settle_frames() || self.cached_pause_layer.is_none();
+        if needs_render {
+            if let Err(e) = player.advance(handle, 1.0 / 24.0) {
+                self.last_error = Some(e.to_string());
+            }
+            let _ = driver.sync_front_end(player, state);
+            match player.render_to_texture_with_generation(handle) {
+                Ok((texture, texture_gen)) => {
+                    self.ruffle_renders_total = self.ruffle_renders_total.saturating_add(1);
+                    let layer_tilt = Some(driver.menu_tilt());
+                    let entry = match self.cached_pause_layer.take() {
+                        Some(mut existing)
+                            if existing.handle == handle && existing.texture_gen == texture_gen =>
+                        {
+                            existing.tilt = layer_tilt;
+                            existing.right_fade = false;
+                            existing
+                        }
+                        _ => {
+                            let tv = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                            let flat_bind_group = compositor.create_bind_group(device, &tv);
+                            let tilted_bind_group = compositor.create_tilted_bind_group(device, &tv);
+                            CachedLayerEntry {
+                                handle,
+                                texture_gen,
+                                flat_bind_group,
+                                tilted_bind_group,
+                                tilt: layer_tilt,
+                                right_fade: false,
+                            }
+                        }
+                    };
+                    self.cached_pause_layer = Some(entry);
+                }
+                Err(e) => {
+                    self.last_error = Some(e.to_string());
+                }
+            }
+        }
+        Ok(self.cached_pause_layer.is_some())
+    }
+
+    /// Renders (or reuses cached) native Scaleform Front-End Main Menu / Character Select layer and
+    /// composites it over `target` with [`Menu3dTilt`] perspective (lane WAB-INT, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn encode_front_end(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        state: &FrontEndMenuState,
+    ) -> Result<bool, String> {
+        if !self.render_front_end(device, queue, size, state)? {
             return Ok(false);
         }
         let (Some(compositor), Some(entry)) =

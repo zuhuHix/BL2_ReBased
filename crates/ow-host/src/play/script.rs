@@ -114,6 +114,9 @@ pub struct SegmentActions {
     /// Jump directly to post-respawn 1st-person with `Reconstruction` training text box + red `-$FEE` readout active
     /// (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
     pub force_respawn_notice: bool,
+    /// Open the native Front-End Main Menu / Character Select (`TitleMenusClik.swf`) on first tick
+    /// (lane WAB-INT, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+    pub front_end_open: bool,
 }
 
 impl SegmentActions {
@@ -157,6 +160,7 @@ impl SegmentActions {
             vendor_open_health: false,
             force_rerez: false,
             force_respawn_notice: false,
+            front_end_open: false,
         }
     }
 
@@ -199,6 +203,7 @@ impl SegmentActions {
             || self.vendor_open_health
             || self.force_rerez
             || self.force_respawn_notice
+            || self.front_end_open
     }
 }
 
@@ -280,6 +285,7 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 | "fast_travel_open"
                 | "force_rerez"
                 | "force_respawn_notice"
+                | "front_end_open"
         )
     {
         let mut jump = false;
@@ -328,9 +334,10 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 "fast_travel_open" => extra.fast_travel_open = true,
                 "force_rerez" => extra.force_rerez = true,
                 "force_respawn_notice" => extra.force_respawn_notice = true,
+                "front_end_open" => extra.front_end_open = true,
                 other => {
                     return Err(format!(
-                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, mission_*, force_down, second_wind, spawn_range_targets, give_up, vendor_open, vendor_open_weapons, vendor_open_health, pause, face_fast_travel, face_vendor, fast_travel_open, force_rerez, force_respawn_notice, or wait)"
+                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, mission_*, force_down, second_wind, spawn_range_targets, give_up, vendor_open, vendor_open_weapons, vendor_open_health, pause, face_fast_travel, face_vendor, fast_travel_open, force_rerez, force_respawn_notice, front_end_open, or wait)"
                     ));
                 }
             }
@@ -929,6 +936,16 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             "force_respawn_notice",
             SegmentActions {
                 force_respawn_notice: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "front_end_open" => (
+            "front_end_open",
+            SegmentActions {
+                front_end_open: true,
                 ..SegmentActions::none()
             },
             false,
