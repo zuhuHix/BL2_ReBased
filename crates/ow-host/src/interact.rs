@@ -42,7 +42,7 @@
 use std::fmt;
 use std::rc::Rc;
 
-use ow_core::num::{sqrt_f64, tan_f64};
+use ow_core::num::{cos_f64, sin_f64, sqrt_f64, tan_f64};
 use ow_core::units::Rotator;
 use ow_core::{DetSet, NotYet, ParityMode};
 use ow_inventory::equip::ExternalOutcome;
@@ -57,14 +57,18 @@ use ow_mission::tracker::{Effect, MissionError, MissionSystem, Status};
 use ow_object::heap::Origin;
 use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr};
 use ow_object::layout::PropKind;
+use ow_object::prefix::PropertyPrefix;
 use ow_object::value::Value;
+use ow_package::package::Package;
+use ow_package::props::{self, NoArrayTypes, PropEntry, PropValue};
+use ow_package::tables::RF_TEMPLATE_MASK;
 use ow_skills::action_skill::{self, Drained};
 use ow_skills::phaselock::{self, AutoAim, Candidate as PhaselockAimCandidate};
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 use ow_world::pools::{Counters, after_counted_writes};
 
-use crate::frame::{direction_to_rotator, rotator_axes};
+use crate::frame::{direction_to_rotator, normalize_axis, rotator_axes};
 use crate::movement::collide::{CollisionWorld, Shape};
 use crate::movement::geom::{V3, add, dot, is_finite, normalize, scale, sub};
 use crate::play;
@@ -2052,4 +2056,1567 @@ fn f32_cosine(unit_look: [f32; 3], to: [f32; 3]) -> f32 {
 #[allow(dead_code)]
 fn has_class(vm: &Vm, path: &str) -> Option<ClassId> {
     vm.space.classes.by_path(path)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lane WD2: Interactive Loot Chests, Ammo Crates & Lockers with Open State & 3D Loot Spawning
+//
+// AI-assisted (Antigravity / Gemini 4 Neon).
+//
+// **UNVERIFIED host stand-in scope (AGENTS.md rules 4 & 7):**
+// - Container extraction reads `Location`, `Rotation`, `bHidden`, `PopulationDef`, `InteractiveObjectDefinition`,
+//   `BalanceDefinitionState`/`BalanceDefinition`, and `StaticMeshComponent`/`SkeletalMeshComponent` via documented
+//   `ow_object::prefix::PropertyPrefix` offsets (`PlacedActor = 26`, `Ordinary = 4`, `Component = 8`) directly from
+//   `ow_package::package::Package` exports.
+// - Name-pattern classification into [`LootContainerKind`], lid open animation durations (`0.55 s` weapon chests,
+//   `0.35 s` ammo crates & lockers, etc.), aim-cone half-angle threshold (`cos >= 0.78`), fallback container
+//   placement, and deterministic pop-out 3D drop tables/velocities are clean-room host stand-ins and remain
+//   **UNVERIFIED** in the running game.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Minimum forward-cone cosine for [`LootContainerRegistry::nearest_closed_in_range`] (~38.7 deg half-angle;
+/// **UNVERIFIED** host stand-in).
+pub const LOOT_CONTAINER_AIM_CONE_MIN_DOT: f32 = 0.78;
+
+/// Vertical aim center offset (uu) above a container's floor origin when testing player aim rays/cones
+/// (**UNVERIFIED** host stand-in).
+const LOOT_CONTAINER_AIM_CENTER_Z_UU: f32 = 24.0;
+
+/// Category of a map-extracted interactive loot container (Lane WD2; **UNVERIFIED** host classification).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum LootContainerKind {
+    RedWeaponChest,
+    WhiteWeaponChest,
+    AmmoCrate,
+    Locker,
+    MoneyBox,
+    CardboardBox,
+    TrashPile,
+}
+
+impl LootContainerKind {
+    /// Human-readable display name for UI prompts and telemetry.
+    pub const fn display_name(&self) -> &'static str {
+        match self {
+            LootContainerKind::RedWeaponChest => "Red Weapon Chest",
+            LootContainerKind::WhiteWeaponChest => "White Weapon Chest",
+            LootContainerKind::AmmoCrate => "Ammo Crate",
+            LootContainerKind::Locker => "Locker",
+            LootContainerKind::MoneyBox => "Money Box",
+            LootContainerKind::CardboardBox => "Cardboard Box",
+            LootContainerKind::TrashPile => "Trash Pile",
+        }
+    }
+
+    /// Player-facing interact prompt shown when aiming at a closed container (**UNVERIFIED** host wording).
+    pub const fn open_prompt(&self) -> &'static str {
+        match self {
+            LootContainerKind::RedWeaponChest | LootContainerKind::WhiteWeaponChest => "[E] OPEN WEAPON CHEST",
+            LootContainerKind::AmmoCrate => "[E] OPEN AMMO CRATE",
+            LootContainerKind::Locker => "[E] OPEN LOCKER",
+            LootContainerKind::MoneyBox => "[E] OPEN MONEY BOX",
+            LootContainerKind::CardboardBox => "[E] OPEN CARDBOARD BOX",
+            LootContainerKind::TrashPile => "[E] OPEN TRASH PILE",
+        }
+    }
+
+    /// Lid/door open animation duration in seconds (**UNVERIFIED** host stand-in).
+    pub const fn open_duration_s(&self) -> f32 {
+        match self {
+            LootContainerKind::RedWeaponChest | LootContainerKind::WhiteWeaponChest => 0.55,
+            LootContainerKind::AmmoCrate | LootContainerKind::Locker => 0.35,
+            LootContainerKind::MoneyBox => 0.30,
+            LootContainerKind::CardboardBox => 0.25,
+            LootContainerKind::TrashPile => 0.20,
+        }
+    }
+
+    /// Vertical pop-out spawn offset (uu) above the container's world origin (**UNVERIFIED** host stand-in).
+    const fn pop_origin_z_offset(&self) -> f32 {
+        match self {
+            LootContainerKind::RedWeaponChest | LootContainerKind::WhiteWeaponChest => 38.0,
+            LootContainerKind::Locker => 56.0,
+            LootContainerKind::AmmoCrate => 28.0,
+            LootContainerKind::MoneyBox => 26.0,
+            LootContainerKind::CardboardBox => 24.0,
+            LootContainerKind::TrashPile => 20.0,
+        }
+    }
+}
+
+/// Lifecycle state of an interactive [`LootContainer`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LootContainerOpenState {
+    Closed,
+    /// Actively opening; payload is elapsed opening time in seconds (`0.0..open_duration_s`).
+    Opening(f32),
+    Open,
+}
+
+/// Alias for [`LootContainerOpenState`].
+pub type LootContainerState = LootContainerOpenState;
+
+/// Extracted static placement data for one interactive loot container in a map package.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LootContainerPlacement {
+    pub object_path: String,
+    pub kind: LootContainerKind,
+    pub pos: [f32; 3],
+    pub yaw_rad: f32,
+}
+
+/// One interactive loot container tracked by [`LootContainerRegistry`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LootContainer {
+    pub id: u32,
+    pub object_path: String,
+    pub kind: LootContainerKind,
+    pub pos: [f32; 3],
+    pub yaw_rad: f32,
+    pub state: LootContainerOpenState,
+    pub loot_spawned: bool,
+}
+
+impl LootContainer {
+    /// True while the container has not yet been opened.
+    pub fn is_closed(&self) -> bool {
+        matches!(self.state, LootContainerOpenState::Closed)
+    }
+
+    /// True once the container has finished opening.
+    pub fn is_open(&self) -> bool {
+        matches!(self.state, LootContainerOpenState::Open)
+    }
+
+    /// Interact prompt shown when aiming at this container.
+    pub const fn open_prompt(&self) -> &'static str {
+        self.kind.open_prompt()
+    }
+
+    /// Normalized lid/door open progress in `0.0..=1.0` (`0.0` closed, `1.0` open).
+    pub fn lid_open_fraction(&self) -> f32 {
+        match self.state {
+            LootContainerOpenState::Closed => 0.0,
+            LootContainerOpenState::Open => 1.0,
+            LootContainerOpenState::Opening(elapsed_s) => {
+                let dur = self.kind.open_duration_s();
+                if !elapsed_s.is_finite() || !dur.is_finite() || dur <= 0.0 {
+                    0.0
+                } else {
+                    (elapsed_s / dur).clamp(0.0, 1.0)
+                }
+            }
+        }
+    }
+
+    /// Returns the static placement snapshot for this container.
+    pub fn placement(&self) -> LootContainerPlacement {
+        LootContainerPlacement {
+            object_path: self.object_path.clone(),
+            kind: self.kind,
+            pos: self.pos,
+            yaw_rad: self.yaw_rad,
+        }
+    }
+}
+
+/// Kind of 3D drop popped out of an opened [`LootContainer`] (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContainerDropItemKind {
+    AmmoBox,
+    GrenadePickup,
+    HealthVial,
+    MoneyStack(u32),
+    EridiumBar(u32),
+    RolledWeapon,
+    RolledShield,
+    RolledGrenadeMod,
+}
+
+/// One deterministic 3D pop-out loot drop produced by [`LootContainerRegistry::open_container`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContainerLootDropSpec {
+    pub origin: [f32; 3],
+    pub velocity: [f32; 3],
+    pub item_kind: ContainerDropItemKind,
+}
+
+/// Registry of map-extracted interactive loot containers, aim targeting, lid open animation, and deterministic 3D
+/// loot drop spawning (Lane WD2; **UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LootContainerRegistry {
+    containers: Vec<LootContainer>,
+    next_id: u32,
+}
+
+impl Default for LootContainerRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LootContainerRegistry {
+    /// Creates an empty registry with no containers.
+    pub fn new() -> Self {
+        Self {
+            containers: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    /// Creates a registry from caller-supplied [`LootContainer`] entries (e.g. unit tests or merged multi-sublevel
+    /// registries).
+    pub fn from_containers(containers: Vec<LootContainer>) -> Self {
+        let max_id = containers.iter().map(|c| c.id).max().unwrap_or(0);
+        Self {
+            containers,
+            next_id: max_id.saturating_add(1).max(1),
+        }
+    }
+
+    /// Creates a registry from [`LootContainerPlacement`] items, assigning sequential deterministic 1-based IDs.
+    pub fn from_placements(placements: impl IntoIterator<Item = LootContainerPlacement>) -> Self {
+        let mut reg = Self::new();
+        for p in placements {
+            if !p.pos.iter().all(|c| c.is_finite()) || !p.yaw_rad.is_finite() {
+                continue;
+            }
+            let id = reg.next_id;
+            reg.next_id = reg.next_id.saturating_add(1);
+            reg.containers.push(LootContainer {
+                id,
+                object_path: p.object_path,
+                kind: p.kind,
+                pos: p.pos,
+                yaw_rad: p.yaw_rad,
+                state: LootContainerOpenState::Closed,
+                loot_spawned: false,
+            });
+        }
+        reg
+    }
+
+    /// Extracts interactive loot containers from a cooked UE3/BL2 [`Package`] (works on both synthetic packages and
+    /// real installed BL2 maps).
+    ///
+    /// Scans `WillowInteractiveObject` / `InteractiveObject`, `WillowPopulationOpportunityPoint` /
+    /// `PopulationOpportunityPoint`, `DynamicSMActor`, and placed `InteractiveObjectBalanceDefinition` exports whose
+    /// object path, class, archetype, `PopulationDef`, `InteractiveObjectDefinition`, `BalanceDefinitionState` /
+    /// `BalanceDefinition`, or component mesh path match Borderlands 2 loot container patterns, extracting finite
+    /// `Location` and `Rotation` via `ow_package::props::read_tagged`.
+    ///
+    /// **UNVERIFIED** clean-room host classification and extraction heuristic.
+    pub fn extract_from_package(pkg: &Package) -> Self {
+        let mut reg = Self::new();
+
+        for (zero_idx, entry) in pkg.exports.iter().enumerate() {
+            let Ok(export_idx) = i32::try_from(zero_idx + 1) else {
+                break;
+            };
+            if (entry.object_flags & RF_TEMPLATE_MASK) != 0 {
+                continue;
+            }
+            let Ok(object_path) = pkg.path_of(export_idx) else {
+                continue;
+            };
+            if object_path.split('.').any(|seg| seg.starts_with("Default__")) {
+                continue;
+            }
+            let class_path = if entry.class == 0 {
+                "Class".to_string()
+            } else {
+                pkg.path_of(entry.class).unwrap_or_default()
+            };
+            let Some(actor_kind) = classify_container_export_class(&class_path) else {
+                continue;
+            };
+
+            let tagged = match actor_kind {
+                ContainerExportClass::BalanceDef => {
+                    read_export_props(pkg, export_idx, PropertyPrefix::Ordinary, PropertyPrefix::PlacedActor)
+                }
+                ContainerExportClass::InteractiveOrMesh | ContainerExportClass::OpportunityPoint => {
+                    read_export_props(pkg, export_idx, PropertyPrefix::PlacedActor, PropertyPrefix::Ordinary)
+                }
+            };
+            let Some(entries) = tagged else {
+                continue;
+            };
+
+            // Skip hidden placed actors (opportunity points may carry editor-icon hidden defaults so only skip
+            // explicit `bHidden = true` on placed interactive/mesh actors).
+            if matches!(actor_kind, ContainerExportClass::InteractiveOrMesh)
+                && prop_entry_bool(&entries, "bHidden") == Some(true)
+            {
+                continue;
+            }
+
+            // `InteractiveObjectBalanceDefinition` exports in cooked maps are data assets without world coordinates;
+            // only accept them if they explicitly carry a finite `Location` property.
+            let location_opt = prop_entry_vec3(&entries, "Location");
+            let pos = match (actor_kind, location_opt) {
+                (ContainerExportClass::BalanceDef, None) => continue,
+                (_, Some(loc)) if loc.iter().all(|c| c.is_finite()) => loc,
+                (_, Some(_)) => continue,
+                (_, None) => [0.0, 0.0, 0.0],
+            };
+
+            let yaw_units = prop_entry_rotator_yaw(&entries, "Rotation").unwrap_or(0);
+            let yaw_rad = ue3_yaw_to_radians(yaw_units);
+            if !yaw_rad.is_finite() {
+                continue;
+            }
+
+            let archetype_path = if entry.archetype != 0 {
+                pkg.path_of(entry.archetype).ok()
+            } else {
+                None
+            };
+
+            let mut hints: Vec<String> = Vec::with_capacity(8);
+            hints.push(object_path.clone());
+            hints.push(class_path);
+            if let Some(arch) = archetype_path {
+                hints.push(arch);
+            }
+            collect_container_prop_hints(pkg, export_idx, &entries, &mut hints);
+
+            let Some(kind) = classify_loot_container_hints(&hints) else {
+                continue;
+            };
+
+            let id = reg.next_id;
+            reg.next_id = reg.next_id.saturating_add(1);
+            reg.containers.push(LootContainer {
+                id,
+                object_path,
+                kind,
+                pos,
+                yaw_rad,
+                state: LootContainerOpenState::Closed,
+                loot_spawned: false,
+            });
+        }
+
+        reg
+    }
+
+    /// **UNVERIFIED** host stand-in fallback: if `self` has 0 extracted containers (for example on an empty or
+    /// synthetic map), places a reachable [`LootContainerKind::RedWeaponChest`] and [`LootContainerKind::AmmoCrate`]
+    /// in front of `player_pos` facing back toward the player for deterministic playability.
+    ///
+    /// Leaves non-empty registries unchanged and ignores non-finite `player_pos`.
+    pub fn with_fallback_sanctuary_and_map_containers(
+        mut self,
+        map_name: &str,
+        player_pos: [f32; 3],
+        player_yaw_rad: f32,
+    ) -> Self {
+        if !self.containers.is_empty() || !player_pos.iter().all(|c| c.is_finite()) {
+            return self;
+        }
+        let yaw = if player_yaw_rad.is_finite() {
+            f64::from(player_yaw_rad)
+        } else {
+            0.0
+        };
+        let fwd_x = cos_f64(yaw);
+        let fwd_y = sin_f64(yaw);
+        let right_x = -fwd_y;
+        let right_y = fwd_x;
+        let face_player_yaw = normalize_radians_f32(yaw + std::f64::consts::PI);
+
+        let sanitized_map: String = map_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let tag = if sanitized_map.is_empty() {
+            "FallbackMap"
+        } else {
+            sanitized_map.as_str()
+        };
+
+        let specs = [
+            (
+                format!("Fallback.{tag}.RedWeaponChest_0"),
+                LootContainerKind::RedWeaponChest,
+                145.0_f64,
+                -56.0_f64,
+            ),
+            (
+                format!("Fallback.{tag}.AmmoCrate_0"),
+                LootContainerKind::AmmoCrate,
+                145.0_f64,
+                56.0_f64,
+            ),
+        ];
+
+        for (object_path, kind, fwd_off, right_off) in specs {
+            let pos = [
+                (f64::from(player_pos[0]) + fwd_x * fwd_off + right_x * right_off) as f32,
+                (f64::from(player_pos[1]) + fwd_y * fwd_off + right_y * right_off) as f32,
+                player_pos[2],
+            ];
+            if !pos.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let id = self.next_id;
+            self.next_id = self.next_id.saturating_add(1);
+            self.containers.push(LootContainer {
+                id,
+                object_path,
+                kind,
+                pos,
+                yaw_rad: face_player_yaw,
+                state: LootContainerOpenState::Closed,
+                loot_spawned: false,
+            });
+        }
+        self
+    }
+
+    /// All tracked containers in deterministic extraction/registration order.
+    pub fn containers(&self) -> &[LootContainer] {
+        &self.containers
+    }
+
+    /// Looks up a container by its registry `id`.
+    pub fn get(&self, id: u32) -> Option<&LootContainer> {
+        self.containers.iter().find(|c| c.id == id)
+    }
+
+    /// Total number of tracked containers.
+    pub fn len(&self) -> usize {
+        self.containers.len()
+    }
+
+    /// True when the registry tracks zero containers.
+    pub fn is_empty(&self) -> bool {
+        self.containers.is_empty()
+    }
+
+    /// Counts tracked containers of `kind`.
+    pub fn count_by_kind(&self, kind: LootContainerKind) -> usize {
+        self.containers.iter().filter(|c| c.kind == kind).count()
+    }
+
+    /// Finds the nearest [`LootContainerOpenState::Closed`] container within `max_dist_uu` whose world position lies
+    /// within the player's forward aim cone (`dot >= LOOT_CONTAINER_AIM_CONE_MIN_DOT`), returning
+    /// `(id, kind, distance_uu)`.
+    ///
+    /// Returns `None` on non-finite inputs, zero-length `forward`, or non-positive `max_dist_uu`.
+    pub fn nearest_closed_in_range(
+        &self,
+        eye: [f32; 3],
+        forward: [f32; 3],
+        max_dist_uu: f32,
+    ) -> Option<(u32, LootContainerKind, f32)> {
+        if !eye.iter().all(|c| c.is_finite())
+            || !forward.iter().all(|c| c.is_finite())
+            || !max_dist_uu.is_finite()
+            || max_dist_uu <= 0.0
+        {
+            return None;
+        }
+        let fwd_d = [f64::from(forward[0]), f64::from(forward[1]), f64::from(forward[2])];
+        let fwd_len_sq = fwd_d[0] * fwd_d[0] + fwd_d[1] * fwd_d[1] + fwd_d[2] * fwd_d[2];
+        if !fwd_len_sq.is_finite() || fwd_len_sq <= 1e-12 {
+            return None;
+        }
+        let inv_fwd_len = 1.0 / sqrt_f64(fwd_len_sq);
+        let fwd = [fwd_d[0] * inv_fwd_len, fwd_d[1] * inv_fwd_len, fwd_d[2] * inv_fwd_len];
+        let max_dist = f64::from(max_dist_uu);
+        let min_dot = f64::from(LOOT_CONTAINER_AIM_CONE_MIN_DOT);
+
+        let mut best: Option<(u32, LootContainerKind, f64)> = None;
+        for c in &self.containers {
+            if !c.is_closed() || !c.pos.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let dx = f64::from(c.pos[0]) - f64::from(eye[0]);
+            let dy = f64::from(c.pos[1]) - f64::from(eye[1]);
+            let dz = f64::from(c.pos[2]) - f64::from(eye[2]);
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if !dist_sq.is_finite() {
+                continue;
+            }
+            let dist = sqrt_f64(dist_sq);
+            if !dist.is_finite() || dist > max_dist {
+                continue;
+            }
+            let cone_dot = if dist <= 1e-4 {
+                1.0
+            } else {
+                let dot_base = (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist;
+                let dz_mid = dz + f64::from(LOOT_CONTAINER_AIM_CENTER_Z_UU);
+                let mid_sq = dx * dx + dy * dy + dz_mid * dz_mid;
+                let dot_mid = if mid_sq > 1e-8 && mid_sq.is_finite() {
+                    (dx * fwd[0] + dy * fwd[1] + dz_mid * fwd[2]) / sqrt_f64(mid_sq)
+                } else {
+                    dot_base
+                };
+                dot_base.max(dot_mid)
+            };
+            if !cone_dot.is_finite() || cone_dot < min_dot {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((best_id, _, best_dist)) => {
+                    dist < best_dist || (dist == best_dist && c.id < best_id)
+                }
+            };
+            if better {
+                best = Some((c.id, c.kind, dist));
+            }
+        }
+        best.map(|(id, kind, dist)| (id, kind, dist as f32))
+    }
+
+    /// Opens closed container `id`, transitioning `Closed -> Opening(0.0)`, setting `loot_spawned = true`, and
+    /// deterministically generating pop-out 3D [`ContainerLootDropSpec`] items.
+    ///
+    /// Returns `None` if `id` does not exist, the container is already opening/open or has already spawned loot
+    /// (double-open refusal), or its coordinates are non-finite.
+    ///
+    /// **UNVERIFIED** host drop table and pop-out velocity stand-in.
+    pub fn open_container(
+        &mut self,
+        id: u32,
+        player_level: u8,
+        rng_seed: u64,
+    ) -> Option<Vec<ContainerLootDropSpec>> {
+        let container = self.containers.iter_mut().find(|c| c.id == id)?;
+        if !container.is_closed() || container.loot_spawned {
+            return None;
+        }
+        if !container.pos.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let yaw = if container.yaw_rad.is_finite() {
+            f64::from(container.yaw_rad)
+        } else {
+            0.0
+        };
+        let pos = container.pos;
+        let kind = container.kind;
+        let path_hash = container_fnv1a_64(container.object_path.as_bytes());
+
+        container.state = LootContainerOpenState::Opening(0.0);
+        container.loot_spawned = true;
+
+        let mut rng = container_mix_u64(
+            rng_seed
+                ^ path_hash
+                ^ (u64::from(id).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                ^ (u64::from(player_level).wrapping_mul(0xBF58_476D_1CE4_E5B9)),
+        );
+        let item_kinds = roll_container_drop_kinds(kind, player_level, &mut rng);
+
+        let fwd_x = cos_f64(yaw);
+        let fwd_y = sin_f64(yaw);
+        let right_x = -fwd_y;
+        let right_y = fwd_x;
+        let z_off = f64::from(kind.pop_origin_z_offset());
+        let count = item_kinds.len();
+
+        let mut drops = Vec::with_capacity(count);
+        for (idx, item_kind) in item_kinds.into_iter().enumerate() {
+            rng = container_mix_u64(rng);
+            let r_fwd = ((rng & 0xFFFF) as f64) / 65535.0;
+            let r_up = (((rng >> 16) & 0xFFFF) as f64) / 65535.0;
+            let r_lat = (((rng >> 32) & 0xFFFF) as f64) / 65535.0 - 0.5;
+
+            let spread_t = if count <= 1 {
+                0.0
+            } else {
+                (idx as f64) / ((count - 1) as f64) * 2.0 - 1.0
+            };
+            let origin_lat = spread_t * 16.0;
+            let origin = [
+                (f64::from(pos[0]) + fwd_x * 10.0 + right_x * origin_lat) as f32,
+                (f64::from(pos[1]) + fwd_y * 10.0 + right_y * origin_lat) as f32,
+                (f64::from(pos[2]) + z_off) as f32,
+            ];
+
+            let fwd_speed = 75.0 + r_fwd * 55.0;
+            let lat_speed = spread_t * 52.0 + r_lat * 18.0;
+            let up_speed = 185.0 + r_up * 70.0;
+            let velocity = [
+                (fwd_x * fwd_speed + right_x * lat_speed) as f32,
+                (fwd_y * fwd_speed + right_y * lat_speed) as f32,
+                up_speed as f32,
+            ];
+            drops.push(ContainerLootDropSpec {
+                origin,
+                velocity,
+                item_kind,
+            });
+        }
+        Some(drops)
+    }
+
+    /// Advances all [`LootContainerOpenState::Opening`] animations smoothly by `dt` seconds, transitioning to
+    /// [`LootContainerOpenState::Open`] once [`LootContainerKind::open_duration_s`] elapses.
+    ///
+    /// Ignores non-finite or non-positive `dt`.
+    pub fn step(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        for c in &mut self.containers {
+            if let LootContainerOpenState::Opening(elapsed_s) = c.state {
+                let dur = c.kind.open_duration_s();
+                let base = if elapsed_s.is_finite() && elapsed_s >= 0.0 {
+                    elapsed_s
+                } else {
+                    0.0
+                };
+                if !dur.is_finite() || dur <= 0.0 {
+                    c.state = LootContainerOpenState::Open;
+                    continue;
+                }
+                let next = f64::from(base) + f64::from(dt);
+                if !next.is_finite() || next >= f64::from(dur) {
+                    c.state = LootContainerOpenState::Open;
+                } else {
+                    c.state = LootContainerOpenState::Opening(next as f32);
+                }
+            }
+        }
+    }
+
+    /// Returns normalized lid open progress (`0.0..=1.0`) for container `id` (`0.0` if unknown or closed).
+    pub fn lid_open_fraction(&self, id: u32) -> f32 {
+        self.get(id).map_or(0.0, LootContainer::lid_open_fraction)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContainerExportClass {
+    InteractiveOrMesh,
+    OpportunityPoint,
+    BalanceDef,
+}
+
+fn classify_container_export_class(class_path: &str) -> Option<ContainerExportClass> {
+    let leaf = class_path.rsplit('.').next().unwrap_or(class_path);
+    match leaf {
+        "WillowInteractiveObject" | "InteractiveObject" | "DynamicSMActor" => {
+            Some(ContainerExportClass::InteractiveOrMesh)
+        }
+        "WillowPopulationOpportunityPoint" | "PopulationOpportunityPoint" => {
+            Some(ContainerExportClass::OpportunityPoint)
+        }
+        "InteractiveObjectBalanceDefinition" => Some(ContainerExportClass::BalanceDef),
+        _ => None,
+    }
+}
+
+fn read_export_props(
+    pkg: &Package,
+    export_idx: i32,
+    primary: PropertyPrefix,
+    fallback: PropertyPrefix,
+) -> Option<Vec<PropEntry>> {
+    if let Ok(stream) = props::read_tagged(pkg, export_idx, primary.bytes(), &NoArrayTypes) {
+        return Some(stream.entries);
+    }
+    if primary != fallback
+        && let Ok(stream) = props::read_tagged(pkg, export_idx, fallback.bytes(), &NoArrayTypes)
+    {
+        return Some(stream.entries);
+    }
+    None
+}
+
+fn prop_entry_vec3(entries: &[PropEntry], name: &str) -> Option<[f32; 3]> {
+    let PropValue::Struct { fields, .. } = &entries.iter().find(|e| e.name == name)?.value else {
+        return None;
+    };
+    let axis = |k: &str| match fields.iter().find(|f| f.name == k).map(|f| &f.value) {
+        Some(PropValue::Float(v)) if v.is_finite() => Some(*v),
+        _ => None,
+    };
+    Some([axis("X")?, axis("Y")?, axis("Z")?])
+}
+
+fn prop_entry_rotator_yaw(entries: &[PropEntry], name: &str) -> Option<i32> {
+    let PropValue::Struct { fields, .. } = &entries.iter().find(|e| e.name == name)?.value else {
+        return None;
+    };
+    match fields.iter().find(|f| f.name == "Yaw").map(|f| &f.value) {
+        Some(PropValue::Int(yaw)) => Some(*yaw),
+        _ => None,
+    }
+}
+
+fn prop_entry_bool(entries: &[PropEntry], name: &str) -> Option<bool> {
+    match entries.iter().find(|e| e.name == name).map(|e| &e.value) {
+        Some(PropValue::Bool(v)) => Some(*v),
+        _ => None,
+    }
+}
+
+fn prop_entry_object(entries: &[PropEntry], name: &str) -> Option<i32> {
+    match entries.iter().find(|e| e.name == name).map(|e| &e.value) {
+        Some(PropValue::Object(r)) if *r != 0 => Some(*r),
+        _ => None,
+    }
+}
+
+fn collect_container_prop_hints(
+    pkg: &Package,
+    export_idx: i32,
+    entries: &[PropEntry],
+    hints: &mut Vec<String>,
+) {
+    for field in [
+        "PopulationDef",
+        "InteractiveObjectDefinition",
+        "BalanceDefinition",
+        "StaticMesh",
+        "SkeletalMesh",
+    ] {
+        if let Some(obj_ref) = prop_entry_object(entries, field)
+            && let Ok(path) = pkg.path_of(obj_ref)
+        {
+            hints.push(path);
+        }
+    }
+
+    if let Some(PropValue::Struct { fields, .. }) = entries
+        .iter()
+        .find(|e| e.name == "BalanceDefinitionState")
+        .map(|e| &e.value)
+    {
+        for field in ["BalanceDefinition", "InteractiveObjectDefinition"] {
+            if let Some(obj_ref) = prop_entry_object(fields, field)
+                && let Ok(path) = pkg.path_of(obj_ref)
+            {
+                hints.push(path);
+            }
+        }
+    }
+
+    for comp_field in ["StaticMeshComponent", "SkeletalMeshComponent"] {
+        if let Some(comp_ref) = prop_entry_object(entries, comp_field) {
+            if let Ok(path) = pkg.path_of(comp_ref) {
+                hints.push(path);
+            }
+            if comp_ref > 0 && comp_ref != export_idx {
+                if let Ok(comp_stream) =
+                    props::read_tagged(pkg, comp_ref, PropertyPrefix::Component.bytes(), &NoArrayTypes)
+                {
+                    for mesh_field in ["StaticMesh", "SkeletalMesh"] {
+                        if let Some(mesh_ref) = prop_entry_object(&comp_stream.entries, mesh_field)
+                            && let Ok(path) = pkg.path_of(mesh_ref)
+                        {
+                            hints.push(path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Classifies combined BL2 object/class/archetype/balance/population/mesh hint strings into a [`LootContainerKind`],
+/// explicitly excluding vending machines, explosives, doors, switches, travel stations, and mission props
+/// (**UNVERIFIED** host heuristic).
+fn classify_loot_container_hints(hints: &[String]) -> Option<LootContainerKind> {
+    let mut combined = String::new();
+    for h in hints {
+        if !combined.is_empty() {
+            combined.push(' ');
+        }
+        combined.push_str(&h.to_ascii_lowercase());
+    }
+
+    const EXCLUDE: [&str; 31] = [
+        "vending",
+        "shopping",
+        "marcus",
+        "zed",
+        "earl",
+        "blackmarket",
+        "shop",
+        "explosive",
+        "gastank",
+        "gas_tank",
+        "firebarrel",
+        "fire_barrel",
+        "firecamp",
+        "firetorch",
+        "cactus",
+        "steampump",
+        "door",
+        "gate",
+        "shutter",
+        "hatch",
+        "switch",
+        "button",
+        "lever",
+        "fasttravel",
+        "travelstation",
+        "customization",
+        "vaultroy",
+        "telescope",
+        "speaker",
+        "piano",
+        "airraidsiren",
+    ];
+    if EXCLUDE.iter().any(|kw| combined.contains(kw)) {
+        return None;
+    }
+
+    const WHITE_CHEST: [&str; 7] = [
+        "whiteweaponchest",
+        "white_weapon_chest",
+        "weaponchest_white",
+        "white_chest",
+        "whitechest",
+        "banditweaponchest",
+        "weaponchest_bandit",
+    ];
+    if WHITE_CHEST.iter().any(|kw| combined.contains(kw)) {
+        return Some(LootContainerKind::WhiteWeaponChest);
+    }
+
+    const RED_CHEST: [&str; 12] = [
+        "redweaponchest",
+        "red_weapon_chest",
+        "redchest",
+        "red_chest",
+        "dahlchest",
+        "dahl_chest",
+        "hyperionchest",
+        "hyperion_chest",
+        "epicchest",
+        "treasurechest",
+        "weaponchest",
+        "weapon_chest",
+    ];
+    if RED_CHEST.iter().any(|kw| combined.contains(kw)) {
+        return Some(LootContainerKind::RedWeaponChest);
+    }
+
+    const AMMO_CRATE: [&str; 13] = [
+        "ammocrate",
+        "ammo_crate",
+        "ammobox",
+        "ammo_box",
+        "dahl_ammo",
+        "dahlammo",
+        "banditammo",
+        "bandit_ammo",
+        "hyperionammo",
+        "hyperion_ammo",
+        "banditcooler",
+        "bandit_cooler",
+        "cooler",
+    ];
+    if AMMO_CRATE.iter().any(|kw| combined.contains(kw)) {
+        return Some(LootContainerKind::AmmoCrate);
+    }
+
+    const LOCKER: [&str; 7] = [
+        "locker",
+        "storage_locker",
+        "refrigerator",
+        "minifridge",
+        "fridge",
+        "laundry",
+        "washingmachine",
+    ];
+    if LOCKER.iter().any(|kw| combined.contains(kw)) {
+        return Some(LootContainerKind::Locker);
+    }
+
+    const MONEY_BOX: [&str; 8] = [
+        "moneybox",
+        "money_box",
+        "cashbox",
+        "cash_box",
+        "strongbox",
+        "strong_box",
+        "lockbox",
+        "safe",
+    ];
+    if MONEY_BOX.iter().any(|kw| combined.contains(kw)) {
+        return Some(LootContainerKind::MoneyBox);
+    }
+
+    const CARDBOARD_BOX: [&str; 6] = [
+        "cardboard",
+        "smallbox",
+        "small_box",
+        "dahl_smallbox",
+        "mailbox",
+        "lootbox",
+    ];
+    if CARDBOARD_BOX.iter().any(|kw| combined.contains(kw)) {
+        return Some(LootContainerKind::CardboardBox);
+    }
+
+    const TRASH_PILE: [&str; 14] = [
+        "trashpile",
+        "trash_pile",
+        "trash",
+        "scrappile",
+        "scrap_pile",
+        "junkpile",
+        "junk_pile",
+        "bullymongpile",
+        "skagpile",
+        "stalkerpile",
+        "dumpster",
+        "toilet",
+        "icepile",
+        "bonepile",
+    ];
+    if TRASH_PILE.iter().any(|kw| combined.contains(kw)) {
+        return Some(LootContainerKind::TrashPile);
+    }
+
+    None
+}
+
+fn ue3_yaw_to_radians(yaw_units: i32) -> f32 {
+    let wrapped = normalize_axis(yaw_units);
+    (f64::from(wrapped) * std::f64::consts::TAU / 65536.0) as f32
+}
+
+fn normalize_radians_f32(rad: f64) -> f32 {
+    let mut r = rad.rem_euclid(std::f64::consts::TAU);
+    if r >= std::f64::consts::PI {
+        r -= std::f64::consts::TAU;
+    }
+    r as f32
+}
+
+fn container_mix_u64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn container_fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325_u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01B3);
+    }
+    h
+}
+
+fn next_container_rng(rng: &mut u64) -> u64 {
+    *rng = container_mix_u64(*rng);
+    *rng
+}
+
+fn roll_money_amount(player_level: u8, rng: &mut u64, base_min: u32, base_span: u32) -> u32 {
+    let r = next_container_rng(rng);
+    let lvl = u32::from(player_level.max(1));
+    let raw = base_min + ((r as u32) % base_span.max(1));
+    raw.saturating_mul(lvl.saturating_add(1)) / 2
+}
+
+fn roll_container_drop_kinds(
+    kind: LootContainerKind,
+    player_level: u8,
+    rng: &mut u64,
+) -> Vec<ContainerDropItemKind> {
+    match kind {
+        LootContainerKind::RedWeaponChest => {
+            let second = match next_container_rng(rng) % 4 {
+                0 | 1 => ContainerDropItemKind::RolledWeapon,
+                2 => ContainerDropItemKind::RolledShield,
+                _ => ContainerDropItemKind::RolledGrenadeMod,
+            };
+            vec![ContainerDropItemKind::RolledWeapon, second]
+        }
+        LootContainerKind::WhiteWeaponChest => {
+            let first = match next_container_rng(rng) % 3 {
+                0 | 1 => ContainerDropItemKind::RolledWeapon,
+                _ => ContainerDropItemKind::RolledShield,
+            };
+            let second = match next_container_rng(rng) % 3 {
+                0 => ContainerDropItemKind::RolledWeapon,
+                1 => ContainerDropItemKind::RolledShield,
+                _ => ContainerDropItemKind::RolledGrenadeMod,
+            };
+            vec![first, second]
+        }
+        LootContainerKind::AmmoCrate => {
+            let ammo_count = 2 + (next_container_rng(rng) % 2) as usize;
+            let mut out = Vec::with_capacity(ammo_count + 1);
+            for _ in 0..ammo_count {
+                out.push(ContainerDropItemKind::AmmoBox);
+            }
+            out.push(ContainerDropItemKind::GrenadePickup);
+            out
+        }
+        LootContainerKind::Locker => {
+            let cash = roll_money_amount(player_level, rng, 10, 26);
+            vec![
+                ContainerDropItemKind::HealthVial,
+                ContainerDropItemKind::MoneyStack(cash),
+                ContainerDropItemKind::AmmoBox,
+            ]
+        }
+        LootContainerKind::MoneyBox => {
+            let cash = roll_money_amount(player_level, rng, 20, 45);
+            let mut out = vec![ContainerDropItemKind::MoneyStack(cash)];
+            if (next_container_rng(rng) % 100) < 35 {
+                let bars = 1 + (next_container_rng(rng) % 4) as u32;
+                out.push(ContainerDropItemKind::EridiumBar(bars));
+            } else {
+                let bonus = roll_money_amount(player_level, rng, 12, 24);
+                out.push(ContainerDropItemKind::MoneyStack(bonus));
+            }
+            out
+        }
+        LootContainerKind::CardboardBox => {
+            let mut out = Vec::with_capacity(2);
+            let first = match next_container_rng(rng) % 3 {
+                0 => ContainerDropItemKind::AmmoBox,
+                1 => ContainerDropItemKind::MoneyStack(roll_money_amount(player_level, rng, 6, 18)),
+                _ => ContainerDropItemKind::HealthVial,
+            };
+            out.push(first);
+            if (next_container_rng(rng) % 2) == 0 {
+                out.push(ContainerDropItemKind::AmmoBox);
+            }
+            out
+        }
+        LootContainerKind::TrashPile => {
+            let mut out = Vec::with_capacity(2);
+            let first = match next_container_rng(rng) % 4 {
+                0 => ContainerDropItemKind::HealthVial,
+                1 => ContainerDropItemKind::AmmoBox,
+                2 => ContainerDropItemKind::MoneyStack(roll_money_amount(player_level, rng, 5, 16)),
+                _ => ContainerDropItemKind::GrenadePickup,
+            };
+            out.push(first);
+            if (next_container_rng(rng) % 3) == 0 {
+                out.push(ContainerDropItemKind::HealthVial);
+            }
+            out
+        }
+    }
+}
+
+#[cfg(test)]
+mod loot_container_tests {
+    use std::path::{Path, PathBuf};
+
+    use ow_package::package::Package;
+    use ow_package::tables::RF_CLASS_DEFAULT_OBJECT;
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    use super::*;
+
+    fn vec3_bytes(x: f32, y: f32, z: f32) -> [u8; 12] {
+        let mut out = [0u8; 12];
+        out[0..4].copy_from_slice(&x.to_le_bytes());
+        out[4..8].copy_from_slice(&y.to_le_bytes());
+        out[8..12].copy_from_slice(&z.to_le_bytes());
+        out
+    }
+
+    fn rotator_bytes(pitch: i32, yaw: i32, roll: i32) -> [u8; 12] {
+        let mut out = [0u8; 12];
+        out[0..4].copy_from_slice(&pitch.to_le_bytes());
+        out[4..8].copy_from_slice(&yaw.to_le_bytes());
+        out[8..12].copy_from_slice(&roll.to_le_bytes());
+        out
+    }
+
+    fn actor_payload(b: &mut PackageBuilder, loc: [f32; 3], yaw: i32, extra_tags: &[Vec<u8>]) -> Vec<u8> {
+        let mut payload = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        payload.extend_from_slice(&b.struct_tag("Location", "Vector", &vec3_bytes(loc[0], loc[1], loc[2])));
+        payload.extend_from_slice(&b.struct_tag("Rotation", "Rotator", &rotator_bytes(0, yaw, 0)));
+        for tag in extra_tags {
+            payload.extend_from_slice(tag);
+        }
+        payload.extend_from_slice(&b.none());
+        payload
+    }
+
+    fn build_synthetic_container_package() -> Package {
+        let mut b = PackageBuilder::new_empty();
+        let pkg_willow = b.add_import("Core", "Package", 0, "WillowGame");
+        let pkg_gbf = b.add_import("Core", "Package", 0, "GearboxFramework");
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+
+        let cls_wio = b.add_import("Core", "Class", pkg_willow, "WillowInteractiveObject");
+        let cls_wpop = b.add_import("Core", "Class", pkg_willow, "WillowPopulationOpportunityPoint");
+        let cls_pop = b.add_import("Core", "Class", pkg_gbf, "PopulationOpportunityPoint");
+        let cls_dsm = b.add_import("Core", "Class", pkg_engine, "DynamicSMActor");
+        let cls_smc = b.add_import("Core", "Class", pkg_engine, "StaticMeshComponent");
+        let cls_bal = b.add_import("Core", "Class", pkg_willow, "InteractiveObjectBalanceDefinition");
+
+        // Synthetic definition/archetype imports (invented paths per AGENTS.md rule 9).
+        let pkg_defs = b.add_import("Core", "Package", 0, "SynthTreasure");
+        let def_red = b.add_import("WillowGame", "InteractiveObjectDefinition", pkg_defs, "SynthDahlChest");
+        let def_white = b.add_import("WillowGame", "PopulationDefinition", pkg_defs, "SynthWeaponChest_White");
+        let arch_ammo = b.add_import("WillowGame", "WillowInteractiveObject", pkg_defs, "SynthAmmoCrate_Arch");
+        let def_locker = b.add_import("WillowGame", "PopulationDefinition", pkg_defs, "SynthStorage_Locker");
+        let mesh_money = b.add_import("Engine", "StaticMesh", pkg_defs, "SynthMoneyBox_Mesh");
+        let def_cardboard = b.add_import("WillowGame", "PopulationDefinition", pkg_defs, "SynthCardboardBox");
+        let def_trash = b.add_import("WillowGame", "PopulationDefinition", pkg_defs, "SynthTrashPile");
+        let def_vendor = b.add_import("WillowGame", "PopulationDefinition", pkg_defs, "SynthVendingMachine_Weapons");
+        let def_barrel = b.add_import("WillowGame", "InteractiveObjectDefinition", pkg_defs, "SynthFireBarrel");
+
+        // 1. RedWeaponChest via InteractiveObjectDefinition on WillowInteractiveObject.
+        let t_red = b.object_tag("InteractiveObjectDefinition", def_red);
+        let p_red = actor_payload(&mut b, [100.0, 200.0, 30.0], 16384, &[t_red]);
+        b.add_export(cls_wio, "SynthRedChest_0", p_red);
+
+        // 2. WhiteWeaponChest via PopulationDef on WillowPopulationOpportunityPoint.
+        let t_white = b.object_tag("PopulationDef", def_white);
+        let p_white = actor_payload(&mut b, [300.0, 0.0, 10.0], -16384, &[t_white]);
+        b.add_export(cls_wpop, "SynthPopWhite_0", p_white);
+
+        // 3. AmmoCrate via archetype on WillowInteractiveObject.
+        let p_ammo = actor_payload(&mut b, [450.0, 50.0, 0.0], 0, &[]);
+        let mut exp_ammo = Export::new(cls_wio, "SynthInteractive_Ammo", p_ammo);
+        exp_ammo.archetype = arch_ammo;
+        b.add_export_with(exp_ammo);
+
+        // 4. Locker via PopulationDef on PopulationOpportunityPoint.
+        let t_locker = b.object_tag("PopulationDef", def_locker);
+        let p_locker = actor_payload(&mut b, [600.0, -100.0, 0.0], 32768, &[t_locker]);
+        b.add_export(cls_pop, "SynthPopLocker_0", p_locker);
+
+        // 5. MoneyBox via StaticMeshComponent on DynamicSMActor.
+        let mut comp_payload = vec![0u8; PropertyPrefix::Component.bytes()];
+        comp_payload.extend_from_slice(&b.object_tag("StaticMesh", mesh_money));
+        comp_payload.extend_from_slice(&b.none());
+        let comp_exp = b.add_export(cls_smc, "StaticMeshComponent_Money", comp_payload);
+        let t_comp = b.object_tag("StaticMeshComponent", comp_exp);
+        let p_money = actor_payload(&mut b, [750.0, 25.0, 5.0], 8192, &[t_comp]);
+        b.add_export(cls_dsm, "SynthDynamic_0", p_money);
+
+        // 6. CardboardBox via PopulationDef.
+        let t_card = b.object_tag("PopulationDef", def_cardboard);
+        let p_card = actor_payload(&mut b, [900.0, 0.0, 0.0], 0, &[t_card]);
+        b.add_export(cls_wpop, "SynthPopCard_0", p_card);
+
+        // 7. TrashPile via PopulationDef.
+        let t_trash = b.object_tag("PopulationDef", def_trash);
+        let p_trash = actor_payload(&mut b, [1050.0, -40.0, 0.0], 4096, &[t_trash]);
+        b.add_export(cls_pop, "SynthPopTrash_0", p_trash);
+
+        // Excluded 1: Vending machine opportunity point.
+        let t_vend = b.object_tag("PopulationDef", def_vendor);
+        let p_vend = actor_payload(&mut b, [1200.0, 0.0, 0.0], 0, &[t_vend]);
+        b.add_export(cls_wpop, "SynthPopVendor_0", p_vend);
+
+        // Excluded 2: Fire barrel interactive object.
+        let t_barrel = b.object_tag("InteractiveObjectDefinition", def_barrel);
+        let p_barrel = actor_payload(&mut b, [1300.0, 0.0, 0.0], 0, &[t_barrel]);
+        b.add_export(cls_wio, "SynthInteractive_Barrel", p_barrel);
+
+        // Excluded 3: Hidden chest.
+        let t_hidden_def = b.object_tag("InteractiveObjectDefinition", def_red);
+        let t_hidden = b.bool_tag("bHidden", true);
+        let p_hidden = actor_payload(&mut b, [1400.0, 0.0, 0.0], 0, &[t_hidden_def, t_hidden]);
+        b.add_export(cls_wio, "SynthHiddenChest", p_hidden);
+
+        // Excluded 4: Class Default Object template chest.
+        let t_cdo_def = b.object_tag("InteractiveObjectDefinition", def_red);
+        let p_cdo = actor_payload(&mut b, [1500.0, 0.0, 0.0], 0, &[t_cdo_def]);
+        let mut exp_cdo = Export::new(cls_wio, "Default__RedChest", p_cdo);
+        exp_cdo.flags = RF_CLASS_DEFAULT_OBJECT;
+        b.add_export_with(exp_cdo);
+
+        // Excluded 5: Non-placed InteractiveObjectBalanceDefinition data asset (no Location).
+        let mut p_bal = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        p_bal.extend_from_slice(&b.none());
+        b.add_export(cls_bal, "ObjectGrade_WeaponChest", p_bal);
+
+        let bytes = b.build();
+        Package::from_decoded(PathBuf::from("SynthMap.upk"), "SynthMap".into(), bytes)
+            .expect("synthetic container package parses")
+    }
+
+    #[test]
+    fn extracts_all_container_kinds_from_synthetic_package() {
+        let pkg = build_synthetic_container_package();
+        let reg = LootContainerRegistry::extract_from_package(&pkg);
+        assert_eq!(reg.len(), 7);
+        assert_eq!(reg.count_by_kind(LootContainerKind::RedWeaponChest), 1);
+        assert_eq!(reg.count_by_kind(LootContainerKind::WhiteWeaponChest), 1);
+        assert_eq!(reg.count_by_kind(LootContainerKind::AmmoCrate), 1);
+        assert_eq!(reg.count_by_kind(LootContainerKind::Locker), 1);
+        assert_eq!(reg.count_by_kind(LootContainerKind::MoneyBox), 1);
+        assert_eq!(reg.count_by_kind(LootContainerKind::CardboardBox), 1);
+        assert_eq!(reg.count_by_kind(LootContainerKind::TrashPile), 1);
+
+        let red = &reg.containers()[0];
+        assert_eq!(red.id, 1);
+        assert_eq!(red.kind, LootContainerKind::RedWeaponChest);
+        assert_eq!(red.pos, [100.0, 200.0, 30.0]);
+        assert!((red.yaw_rad - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+        assert_eq!(red.state, LootContainerOpenState::Closed);
+        assert!(!red.loot_spawned);
+        assert_eq!(red.kind.display_name(), "Red Weapon Chest");
+        assert_eq!(red.kind.open_prompt(), "[E] OPEN WEAPON CHEST");
+        assert_eq!(red.kind.open_duration_s(), 0.55);
+
+        let ammo = &reg.containers()[2];
+        assert_eq!(ammo.kind, LootContainerKind::AmmoCrate);
+        assert_eq!(ammo.kind.open_prompt(), "[E] OPEN AMMO CRATE");
+        assert_eq!(ammo.kind.open_duration_s(), 0.35);
+    }
+
+    #[test]
+    fn fallback_populates_empty_registry_and_preserves_non_empty() {
+        let empty = LootContainerRegistry::new().with_fallback_sanctuary_and_map_containers(
+            "Sanctuary_P",
+            [100.0, 200.0, 50.0],
+            0.0,
+        );
+        assert_eq!(empty.len(), 2);
+        assert_eq!(empty.count_by_kind(LootContainerKind::RedWeaponChest), 1);
+        assert_eq!(empty.count_by_kind(LootContainerKind::AmmoCrate), 1);
+        // Both fallback containers are reachable within standard 350 uu interaction range.
+        for c in empty.containers() {
+            let dx = c.pos[0] - 100.0;
+            let dy = c.pos[1] - 200.0;
+            let dist = sqrt_f64(f64::from(dx * dx + dy * dy)) as f32;
+            assert!(dist < 220.0 && dist > 100.0, "unexpected fallback dist {dist}");
+        }
+
+        // Non-empty registry stays untouched.
+        let pkg = build_synthetic_container_package();
+        let populated = LootContainerRegistry::extract_from_package(&pkg)
+            .with_fallback_sanctuary_and_map_containers("SynthMap", [0.0, 0.0, 0.0], 0.0);
+        assert_eq!(populated.len(), 7);
+
+        // Non-finite player position refuses fallback cleanly.
+        let bad = LootContainerRegistry::new().with_fallback_sanctuary_and_map_containers(
+            "Sanctuary_P",
+            [f32::NAN, 0.0, 0.0],
+            0.0,
+        );
+        assert!(bad.is_empty());
+    }
+
+    #[test]
+    fn nearest_closed_in_range_cone_distance_and_open_filter() {
+        let mut reg = LootContainerRegistry::from_placements([
+            LootContainerPlacement {
+                object_path: "Synth.ChestFar".into(),
+                kind: LootContainerKind::RedWeaponChest,
+                pos: [260.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            },
+            LootContainerPlacement {
+                object_path: "Synth.AmmoNear".into(),
+                kind: LootContainerKind::AmmoCrate,
+                pos: [120.0, 10.0, 0.0],
+                yaw_rad: 0.0,
+            },
+            LootContainerPlacement {
+                object_path: "Synth.LockerBehind".into(),
+                kind: LootContainerKind::Locker,
+                pos: [-80.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            },
+            LootContainerPlacement {
+                object_path: "Synth.MoneyOffAxis".into(),
+                kind: LootContainerKind::MoneyBox,
+                pos: [40.0, 140.0, 0.0],
+                yaw_rad: 0.0,
+            },
+            LootContainerPlacement {
+                object_path: "Synth.OutOfRange".into(),
+                kind: LootContainerKind::WhiteWeaponChest,
+                pos: [500.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            },
+        ]);
+
+        let eye = [0.0, 0.0, 24.0];
+        let fwd = [1.0, 0.0, 0.0];
+        let first = reg.nearest_closed_in_range(eye, fwd, 350.0).expect("ammo crate aimed");
+        assert_eq!(first.0, 2);
+        assert_eq!(first.1, LootContainerKind::AmmoCrate);
+        assert!(first.2 > 110.0 && first.2 < 140.0);
+
+        // Opening the nearest crate removes it from closed candidates; chest behind it becomes the target.
+        assert!(reg.open_container(2, 8, 42).is_some());
+        let second = reg.nearest_closed_in_range(eye, fwd, 350.0).expect("red chest aimed");
+        assert_eq!(second.0, 1);
+        assert_eq!(second.1, LootContainerKind::RedWeaponChest);
+
+        // Turning around targets the locker behind us.
+        let behind = reg
+            .nearest_closed_in_range(eye, [-1.0, 0.0, 0.0], 350.0)
+            .expect("locker behind");
+        assert_eq!(behind.0, 3);
+        assert_eq!(behind.1, LootContainerKind::Locker);
+    }
+
+    #[test]
+    fn open_transition_lid_animation_and_double_open_refusal() {
+        let mut reg = LootContainerRegistry::from_placements([
+            LootContainerPlacement {
+                object_path: "Synth.RedChest".into(),
+                kind: LootContainerKind::RedWeaponChest,
+                pos: [100.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            },
+            LootContainerPlacement {
+                object_path: "Synth.AmmoCrate".into(),
+                kind: LootContainerKind::AmmoCrate,
+                pos: [150.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            },
+        ]);
+
+        assert_eq!(reg.lid_open_fraction(1), 0.0);
+        assert_eq!(reg.lid_open_fraction(999), 0.0);
+        assert!(reg.open_container(999, 8, 7).is_none());
+
+        let drops = reg.open_container(1, 8, 1234).expect("first open succeeds");
+        assert_eq!(drops.len(), 2);
+        assert_eq!(reg.get(1).unwrap().state, LootContainerOpenState::Opening(0.0));
+        assert!(reg.get(1).unwrap().loot_spawned);
+        assert_eq!(reg.lid_open_fraction(1), 0.0);
+
+        // Double-open refusal does not reset progress or spawn duplicate drops.
+        reg.step(0.275);
+        assert!((reg.lid_open_fraction(1) - 0.5).abs() < 1e-4);
+        assert!(reg.open_container(1, 8, 1234).is_none());
+        assert!((reg.lid_open_fraction(1) - 0.5).abs() < 1e-4);
+
+        // Open the ammo crate (0.35s) mid-way through chest opening and finish both.
+        assert!(reg.open_container(2, 8, 1234).is_some());
+        reg.step(0.275);
+        assert_eq!(reg.get(1).unwrap().state, LootContainerOpenState::Open);
+        assert_eq!(reg.lid_open_fraction(1), 1.0);
+        assert!(matches!(reg.get(2).unwrap().state, LootContainerOpenState::Opening(_)));
+        assert!((reg.lid_open_fraction(2) - (0.275 / 0.35)).abs() < 1e-3);
+
+        reg.step(0.10);
+        assert_eq!(reg.get(2).unwrap().state, LootContainerOpenState::Open);
+        assert_eq!(reg.lid_open_fraction(2), 1.0);
+        assert!(reg.open_container(2, 8, 1234).is_none());
+    }
+
+    #[test]
+    fn deterministic_drop_generation_per_container_kind() {
+        let all_kinds = [
+            LootContainerKind::RedWeaponChest,
+            LootContainerKind::WhiteWeaponChest,
+            LootContainerKind::AmmoCrate,
+            LootContainerKind::Locker,
+            LootContainerKind::MoneyBox,
+            LootContainerKind::CardboardBox,
+            LootContainerKind::TrashPile,
+        ];
+
+        let make_reg = || {
+            LootContainerRegistry::from_placements(all_kinds.iter().enumerate().map(|(i, &kind)| {
+                LootContainerPlacement {
+                    object_path: format!("Synth.Container_{i}"),
+                    kind,
+                    pos: [(i as f32) * 100.0, 0.0, 0.0],
+                    yaw_rad: 0.5,
+                }
+            }))
+        };
+
+        let mut a = make_reg();
+        let mut b = make_reg();
+        for (i, &kind) in all_kinds.iter().enumerate() {
+            let id = (i + 1) as u32;
+            let da = a.open_container(id, 12, 0xCAFE_BABE).expect("open a");
+            let db = b.open_container(id, 12, 0xCAFE_BABE).expect("open b");
+            assert_eq!(da, db, "drops must be deterministic for {kind:?}");
+            assert!(!da.is_empty());
+            for drop in &da {
+                assert!(drop.origin.iter().all(|c| c.is_finite()));
+                assert!(drop.velocity.iter().all(|c| c.is_finite()));
+                assert!(drop.velocity[2] > 0.0, "drop must pop upward for {kind:?}");
+            }
+            match kind {
+                LootContainerKind::RedWeaponChest | LootContainerKind::WhiteWeaponChest => {
+                    assert_eq!(da.len(), 2);
+                    assert!(da.iter().all(|d| matches!(
+                        d.item_kind,
+                        ContainerDropItemKind::RolledWeapon
+                            | ContainerDropItemKind::RolledShield
+                            | ContainerDropItemKind::RolledGrenadeMod
+                    )));
+                    // Distinct spread origins for 2 popped items.
+                    assert_ne!(da[0].origin, da[1].origin);
+                }
+                LootContainerKind::AmmoCrate => {
+                    let ammo_n = da
+                        .iter()
+                        .filter(|d| matches!(d.item_kind, ContainerDropItemKind::AmmoBox))
+                        .count();
+                    let gren_n = da
+                        .iter()
+                        .filter(|d| matches!(d.item_kind, ContainerDropItemKind::GrenadePickup))
+                        .count();
+                    assert!((2..=3).contains(&ammo_n));
+                    assert_eq!(gren_n, 1);
+                }
+                LootContainerKind::Locker => {
+                    assert!(da.iter().any(|d| matches!(d.item_kind, ContainerDropItemKind::HealthVial)));
+                    assert!(da.iter().any(|d| matches!(d.item_kind, ContainerDropItemKind::MoneyStack(v) if v > 0)));
+                    assert!(da.iter().any(|d| matches!(d.item_kind, ContainerDropItemKind::AmmoBox)));
+                }
+                LootContainerKind::MoneyBox => {
+                    assert!(da.iter().any(|d| matches!(d.item_kind, ContainerDropItemKind::MoneyStack(v) if v > 0)));
+                }
+                LootContainerKind::CardboardBox | LootContainerKind::TrashPile => {
+                    assert!((1..=2).contains(&da.len()));
+                }
+            }
+        }
+
+        // Verify MoneyBox produces Eridium on at least some deterministic seeds.
+        let mut saw_eridium = false;
+        for seed in 0..64u64 {
+            let mut m = LootContainerRegistry::from_placements([LootContainerPlacement {
+                object_path: "Synth.MoneyBox".into(),
+                kind: LootContainerKind::MoneyBox,
+                pos: [0.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            }]);
+            let drops = m.open_container(1, 10, seed).unwrap();
+            if drops
+                .iter()
+                .any(|d| matches!(d.item_kind, ContainerDropItemKind::EridiumBar(n) if (1..=4).contains(&n)))
+            {
+                saw_eridium = true;
+                break;
+            }
+        }
+        assert!(saw_eridium, "MoneyBox should deterministically roll Eridium on some seeds");
+    }
+
+    #[test]
+    fn nan_inf_and_invalid_input_guards() {
+        let mut reg = LootContainerRegistry::from_containers(vec![
+            LootContainer {
+                id: 1,
+                object_path: "Synth.Valid".into(),
+                kind: LootContainerKind::RedWeaponChest,
+                pos: [100.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+                state: LootContainerOpenState::Closed,
+                loot_spawned: false,
+            },
+            LootContainer {
+                id: 2,
+                object_path: "Synth.CorruptPos".into(),
+                kind: LootContainerKind::AmmoCrate,
+                pos: [f32::NAN, 0.0, 0.0],
+                yaw_rad: 0.0,
+                state: LootContainerOpenState::Closed,
+                loot_spawned: false,
+            },
+            LootContainer {
+                id: 3,
+                object_path: "Synth.CorruptOpen".into(),
+                kind: LootContainerKind::Locker,
+                pos: [120.0, 0.0, 0.0],
+                yaw_rad: f32::INFINITY,
+                state: LootContainerOpenState::Opening(f32::NAN),
+                loot_spawned: true,
+            },
+        ]);
+
+        assert!(reg.nearest_closed_in_range([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], 350.0).is_none());
+        assert!(reg.nearest_closed_in_range([0.0, 0.0, 0.0], [f32::INFINITY, 0.0, 0.0], 350.0).is_none());
+        assert!(reg.nearest_closed_in_range([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 350.0).is_none());
+        assert!(reg.nearest_closed_in_range([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], f32::NAN).is_none());
+        assert!(reg.nearest_closed_in_range([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], -50.0).is_none());
+        assert!(reg.nearest_closed_in_range([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.0).is_none());
+
+        // Corrupt container 2 is refused on open; valid container 1 still opens.
+        assert!(reg.open_container(2, 8, 1).is_none());
+        assert!(reg.open_container(1, 8, 1).is_some());
+        assert_eq!(reg.lid_open_fraction(3), 0.0);
+
+        // Non-finite or non-positive dt does not corrupt Opening(0.0).
+        for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0] {
+            reg.step(bad_dt);
+            assert_eq!(reg.get(1).unwrap().state, LootContainerOpenState::Opening(0.0));
+        }
+
+        // Large finite dt finishes cleanly without NaN/Inf.
+        reg.step(f32::MAX);
+        assert_eq!(reg.get(1).unwrap().state, LootContainerOpenState::Open);
+        assert_eq!(reg.lid_open_fraction(1), 1.0);
+        assert_eq!(reg.get(3).unwrap().state, LootContainerOpenState::Open);
+
+        // `Default` matches `new()` and assigns 1-based sequential IDs on fallback population.
+        assert_eq!(LootContainerRegistry::default(), LootContainerRegistry::new());
+        let fallback_default = LootContainerRegistry::default()
+            .with_fallback_sanctuary_and_map_containers("Synth_P", [0.0, 0.0, 0.0], 0.0);
+        assert_eq!(fallback_default.containers().first().map(|c| c.id), Some(1));
+        assert_eq!(fallback_default.containers().get(1).map(|c| c.id), Some(2));
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 map packages (Sanctuary_P, Ice_P, SouthernShelf_P)"]
+    fn real_install_loot_container_census() {
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let install = crate::find_install(Path::new(&root)).expect("Borderlands 2 install");
+
+        let maps = ["Sanctuary_P.upk", "Ice_P.upk", "SouthernShelf_P.upk"];
+        for map_file in maps {
+            let pkg_path = ow_core::install::resolve_or_join(&install.cooked, map_file)
+                .expect("resolve map package path");
+            let pkg = Package::load(&pkg_path).expect("load map package");
+            let mut reg = LootContainerRegistry::extract_from_package(&pkg);
+            println!(
+                "{map_file}: total={} (RedWeaponChest={}, WhiteWeaponChest={}, AmmoCrate={}, Locker={}, MoneyBox={}, CardboardBox={}, TrashPile={})",
+                reg.len(),
+                reg.count_by_kind(LootContainerKind::RedWeaponChest),
+                reg.count_by_kind(LootContainerKind::WhiteWeaponChest),
+                reg.count_by_kind(LootContainerKind::AmmoCrate),
+                reg.count_by_kind(LootContainerKind::Locker),
+                reg.count_by_kind(LootContainerKind::MoneyBox),
+                reg.count_by_kind(LootContainerKind::CardboardBox),
+                reg.count_by_kind(LootContainerKind::TrashPile),
+            );
+            assert!(!reg.is_empty(), "{map_file} should contain extracted loot containers");
+
+            let mut seen_ids = DetSet::new();
+            for c in reg.containers() {
+                assert!(seen_ids.insert(c.id), "duplicate container id in {map_file}");
+                assert!(c.pos.iter().all(|v| v.is_finite()), "non-finite pos in {map_file}");
+                assert!(c.yaw_rad.is_finite(), "non-finite yaw in {map_file}");
+                assert_eq!(c.state, LootContainerOpenState::Closed);
+                assert!(!c.loot_spawned);
+            }
+
+            // Exercise open + animation + double-open refusal on the first real container.
+            let first_id = reg.containers()[0].id;
+            let first_dur = reg.containers()[0].kind.open_duration_s();
+            let drops = reg.open_container(first_id, 8, 2026).expect("open real container");
+            assert!(!drops.is_empty());
+            assert!(reg.open_container(first_id, 8, 2026).is_none());
+            reg.step(first_dur + 0.05);
+            assert_eq!(reg.lid_open_fraction(first_id), 1.0);
+        }
+    }
 }
