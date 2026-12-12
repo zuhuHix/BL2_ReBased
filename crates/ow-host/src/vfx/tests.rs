@@ -732,17 +732,30 @@ fn elemental_shot_fx_spawns_tinted_quads_and_ballistic_shell_casing_with_decay()
     ];
     assert_eq!(tracer_rgb, VfxElement::Shock.element_color_rgb());
 
-    // Quad 2 (index 2) is the brass shell casing (SHAPE_CASING = 8.0).
+    // Quad 2 (index 2) is the brass shell casing (SHAPE_CASING = 8.0), ejected to the +Y right of a +X shot.
     let casing_off = 2 * 4 * VFX_VERTEX_BYTES;
+    let casing_y_t0 = read_f32(casing_off + 4);
     let casing_shape = read_f32(casing_off + 36);
     let casing_roll_t0 = read_f32(casing_off + 40);
     assert!((casing_shape - SHAPE_CASING).abs() < 1e-6, "expected SHAPE_CASING, got {casing_shape}");
+    assert!(
+        casing_y_t0 > 0.0,
+        "UE3 +X shot must eject casing to the +Y right of breech, got y={casing_y_t0}"
+    );
 
     // Stepping advances ballistic spin and expires muzzle/tracer/sparks before the 0.55 s casing.
     a.step(0.25);
     assert_eq!(a.muzzle_flash_count(), 0);
     assert_eq!(a.tracer_count(), 0);
     assert_eq!(a.spark_count(), 0);
+    let (bytes_step, quads_step) =
+        build_vfx_vertices([0.0, 0.0, 40.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &a).unwrap();
+    assert_eq!(quads_step, 1);
+    let casing_y_step = f32::from_le_bytes([bytes_step[4], bytes_step[5], bytes_step[6], bytes_step[7]]);
+    assert!(
+        casing_y_step > casing_y_t0 + 10.0,
+        "shell casing must travel further +Y right after stepping: t0={casing_y_t0} step={casing_y_step}"
+    );
     assert_eq!(a.casing_count(), 1, "casing must survive past 0.25 s (lifetime 0.55 s)");
     let (bytes_mid, quads_mid) =
         build_vfx_vertices([0.0, 0.0, 40.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], &a).unwrap();

@@ -91,7 +91,7 @@ const MIN_CONTAINER_EXTENT: f64 = 12.0;
 pub struct LootBeamVisual {
     /// World-space base position of the pickup & vertical light pillar (uu, Z-up).
     pub position: [f32; 3],
-    /// Linear RGB colour of the Borderlands rarity pillar (`0.0..=1.0`).
+    /// Linear RGB colour of the Borderlands rarity pillar (`>= 0.0`; HDR values may exceed `1.0`).
     pub color_rgb: [f32; 3],
     /// Vertical beam height in uu.
     pub height: f32,
@@ -472,16 +472,22 @@ pub struct LootPickup {
 }
 
 impl LootPickup {
-    pub fn prompt_text(&self) -> String {
+    /// Human-readable item label honoring `self.flavor` (e.g. `"4 Eridium"`, `"3 Grenades"`)
+    /// so prompts and collection receipts stay in lockstep.
+    pub fn display_label(&self) -> String {
         match (self.flavor, &self.kind) {
             (Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer), LootPickupKind::Cash { amount }) => {
-                format!("[E] Pick up {amount} Eridium")
+                format!("{amount} Eridium")
             }
             (Some(StaticPickupFlavor::GrenadePickup), LootPickupKind::Ammo { amount, .. }) => {
-                format!("[E] Pick up {amount} Grenades")
+                format!("{amount} Grenades")
             }
-            _ => format!("[E] Pick up {}", self.kind.display_label()),
+            _ => self.kind.display_label(),
         }
+    }
+
+    pub fn prompt_text(&self) -> String {
+        format!("[E] Pick up {}", self.display_label())
     }
 
     /// True while this pickup is still travelling along its parabolic pop-out bounce arc.
@@ -1049,7 +1055,7 @@ impl LootWorldState {
             self.aimed = None;
             self.active_prompt = None;
         }
-        let label = pickup.kind.display_label();
+        let label = pickup.display_label();
         let audio_cue = pickup.kind.audio_cue();
         Some(CollectedPickup {
             id: pickup.id,

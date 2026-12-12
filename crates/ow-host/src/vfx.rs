@@ -1187,8 +1187,10 @@ impl VfxState {
             } else {
                 [1.0, 0.0, 0.0]
             };
-            let right = normalize_f64(cross(shot_dir, world_up)).unwrap_or([0.0, 1.0, 0.0]);
-            let up = normalize_f64(cross(right, shot_dir)).unwrap_or([0.0, 0.0, 1.0]);
+            // UE3 left-handed world axes (+X forward, +Y right, +Z up):
+            // right = normalize(world_up x shot_dir), up = normalize(shot_dir x right).
+            let right = normalize_f64(cross(world_up, shot_dir)).unwrap_or([0.0, 1.0, 0.0]);
+            let up = normalize_f64(cross(shot_dir, right)).unwrap_or([0.0, 0.0, 1.0]);
 
             let eject_pos = [
                 (f64::from(muzzle_world[0]) - shot_dir[0] * 10.0 + right[0] * 4.0 + up[0] * 1.5)

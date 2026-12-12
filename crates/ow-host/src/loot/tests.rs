@@ -590,8 +590,24 @@ fn pickup_bounce_arc_rises_to_apex_and_settles_with_zero_drift() {
         );
     }
 
-    // Settles cleanly onto rest_pos within 0.40 s total (0.19 + 0.21 = 0.40 s > 0.38 s).
-    state.step(0.21);
+    // Non-finite / non-positive dt steps leave airborne arc untouched; airborne update_aim tracks live position.
+    state.step(f32::NAN);
+    state.step(-0.2);
+    state.step(f32::INFINITY);
+    assert!(state.pickups()[0].is_airborne());
+    assert_eq!(state.pickups()[0].position, mid_vis);
+    let clear_world = CollisionWorld::new(Vec::new());
+    let eye_mid = [f64::from(mid_vis[0]) - 100.0, f64::from(mid_vis[1]), f64::from(mid_vis[2])];
+    assert!(
+        matches!(
+            state.update_aim(&clear_world, eye_mid, Rotator::default()),
+            Some((LootAimTarget::Pickup(id), _)) if id == pid
+        ),
+        "update_aim must track live airborne pickup position"
+    );
+
+    // Large overshoot dt settles cleanly onto rest_pos without overshooting or NaN.
+    state.step(10.0);
     assert!(!state.pickups()[0].is_airborne());
     assert_eq!(state.pickups()[0].position, rest_pos);
     assert_eq!(state.loot_beams()[0].position, rest_pos);
@@ -696,4 +712,15 @@ fn loot_beam_colors_and_rarity_heights_scale_monotonically_and_collect_removes_b
     assert_eq!(state.pickup_3d_visuals().len(), before_count - 1);
     assert!(state.pickup_3d_visuals().iter().all(|v| v.id != weapon_ids[5]));
     assert!(state.loot_beams().iter().all(|b| b.rarity_label != "Legendary"));
+
+    // Collecting flavored Eridium & Grenade pickups preserves their flavor labels cleanly.
+    let erid_collected = state.collect_pickup(eridium_id).expect("collect eridium");
+    assert!(
+        erid_collected.label.contains("Eridium"),
+        "expected Eridium label, got {:?}",
+        erid_collected.label
+    );
+    let gren_id = state.spawn_grenade_pickup([150.0, 0.0, 6.0], [150.0, 0.0, 6.0], 3, None);
+    let gren_collected = state.collect_pickup(gren_id).expect("collect grenades");
+    assert_eq!(gren_collected.label, "3 Grenades");
 }
