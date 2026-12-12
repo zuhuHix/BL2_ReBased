@@ -21,6 +21,7 @@ use ow_ui::movie::AsValue;
 
 use crate::anim::arms::ArmsAction;
 use crate::anim::pawns::WorldPawnSnapshot;
+use crate::audio::cues::PlayAudioCue;
 use crate::doors::{DoorAudioCue, DoorTransformUpdate};
 use crate::down::{DownCameraOverlay, DownPhase, STANDING_EYE_HEIGHT};
 use crate::hud_movie::MissionTrackerState;
@@ -28,10 +29,11 @@ use crate::inventory::{InventoryDragTarget, InventoryOverlayView};
 use crate::inventory_movie::{BadassRankTabView, MissionLogTabView, StatusMenuTab};
 use crate::loadout::{LoadoutSlot, WeaponFamily};
 use crate::loot::{LootBeamVisual, LootTransformUpdate};
-use crate::pause_movie::PauseMenuState;
+use crate::overlay::{DialogSubtitleView, FloatingDamageView, OverheadEnemyBarView};
+use crate::pause_movie::{FrontEndMenuState, PauseMenuState};
 use crate::postprocess::DownPostProcessParams;
 use crate::vendors::VendorOverlayView;
-use crate::vfx::PhaselockOrb;
+use crate::vfx::{PhaselockOrb, VfxElement};
 
 /// What the host tells the simulation, in the order it happened since the last step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,6 +413,27 @@ pub struct Snapshot {
     /// Updated Badass Rank / Challenges tab view populated from extracted `Startup.upk` `ChallengeDefinition`
     /// exports (`Some` only when revision advances; Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     pub badass_rank_view: Option<BadassRankTabView>,
+    /// World-space floating combat damage numbers emitted by live elemental combat (lane WAB-INT,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub floating_damage: Vec<FloatingDamageView>,
+    /// World-space overhead enemy health/shield/status bars for live combatants (lane WAB-INT,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub enemy_health_bars: Vec<OverheadEnemyBarView>,
+    /// Optional translucent bottom-center NPC dialog subtitle banner (lane WAB-INT,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub dialog_subtitle: Option<DialogSubtitleView>,
+    /// Active native Front-End Main Menu / Character Select state when open (lane WAB-INT,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub front_end_menu: Option<FrontEndMenuState>,
+    /// Explicit one-shot Wwise gameplay audio cues (crit, hit, kill, mission, skill, fast travel;
+    /// lane WAB-INT, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub extra_audio_cues: Vec<PlayAudioCue>,
+    /// Elemental VFX hint for the active weapon's shot tracers/muzzle/sparks (lane WAB-INT,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub vfx_element_hint: Option<VfxElement>,
+    /// One-shot expanding elemental nova bursts `(center_world, element, radius_uu)` for Helios,
+    /// Ruin, and status effects (lane WAB-INT, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub elemental_bursts: Vec<([f32; 3], VfxElement, f32)>,
 }
 
 fn default_down_camera() -> DownCameraOverlay {
@@ -465,6 +488,13 @@ impl Default for Snapshot {
             down_camera: default_down_camera(),
             pause_menu: None,
             badass_rank_view: None,
+            floating_damage: Vec::new(),
+            enemy_health_bars: Vec::new(),
+            dialog_subtitle: None,
+            front_end_menu: None,
+            extra_audio_cues: Vec::new(),
+            vfx_element_hint: None,
+            elemental_bursts: Vec::new(),
         }
     }
 }
@@ -683,6 +713,13 @@ impl Simulation for StubWorld {
             down_camera: default_down_camera(),
             pause_menu: None,
             badass_rank_view: None,
+            floating_damage: Vec::new(),
+            enemy_health_bars: Vec::new(),
+            dialog_subtitle: None,
+            front_end_menu: None,
+            extra_audio_cues: Vec::new(),
+            vfx_element_hint: None,
+            elemental_bursts: Vec::new(),
         })
     }
 }
@@ -714,6 +751,12 @@ const _: fn() = || {
     is_send::<DownPostProcessParams>();
     is_send::<DownCameraOverlay>();
     is_send::<PauseMenuState>();
+    is_send::<FrontEndMenuState>();
+    is_send::<FloatingDamageView>();
+    is_send::<OverheadEnemyBarView>();
+    is_send::<DialogSubtitleView>();
+    is_send::<PlayAudioCue>();
+    is_send::<VfxElement>();
     is_send::<SimError>();
 };
 

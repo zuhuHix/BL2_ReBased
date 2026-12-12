@@ -110,6 +110,8 @@ fn main() -> ExitCode {
             ui_swfs,
             no_ui,
             fov_deg,
+            save_slot,
+            front_end,
         } => match check(&game) {
             Ok(()) => play(
                 &game,
@@ -130,11 +132,34 @@ fn main() -> ExitCode {
                     fov_deg,
                     respawn_speed_mode,
                 }),
+                save_slot,
+                front_end,
             ),
             Err(code) => code,
         },
-        Command::PlayHeadless { game, map, script, weapon, roll_guns, world, ui_swfs } => match check(&game) {
-            Ok(()) => play(&game, &map, Some(&script), weapon.as_deref(), &roll_guns, world, &ui_swfs, None),
+        Command::PlayHeadless {
+            game,
+            map,
+            script,
+            weapon,
+            roll_guns,
+            world,
+            ui_swfs,
+            save_slot,
+            front_end,
+        } => match check(&game) {
+            Ok(()) => play(
+                &game,
+                &map,
+                Some(&script),
+                weapon.as_deref(),
+                &roll_guns,
+                world,
+                &ui_swfs,
+                None,
+                save_slot,
+                front_end,
+            ),
             Err(code) => code,
         },
         Command::SliceGate { game, cooked, windowed, past_errors, ui_swfs, vsync, size } => {
@@ -620,6 +645,7 @@ fn texture_or_lighting_for_gpu(
 }
 
 /// The window part of a `--play` run.
+#[derive(Clone)]
 struct PlayWindow {
     vsync: bool,
     size: Option<(u32, u32)>,
@@ -639,8 +665,97 @@ struct PlayWindow {
     respawn_speed_mode: ow_host::down::RespawnSpeedMode,
 }
 
+/// Hard upper bound on consecutive cross-map Fast Travel transitions to guard against runaway loops (lane WAB-INT).
+const MAX_MAP_TRANSITIONS: usize = 32;
+const CARRYOVER_SAVE_ENV: &str = "OW_CARRYOVER_SAVE_PATH";
+const TRANSITION_DEPTH_ENV: &str = "OW_MAP_TRANSITION_DEPTH";
+
+struct PlaySessionOutcome {
+    exit_code: ExitCode,
+    exported_save: Option<ow_save::model::PlayerSaveGame>,
+    next_transition: Option<ow_host::fast_travel_station::MapTransitionRequest>,
+}
+
+impl PlaySessionOutcome {
+    fn exit(code: ExitCode) -> Self {
+        Self {
+            exit_code: code,
+            exported_save: None,
+            next_transition: None,
+        }
+    }
+}
+
+fn host_save_slot_path(slot: u32) -> PathBuf {
+    PathBuf::from("local")
+        .join("saves")
+        .join(format!("slot_{slot}.owsv"))
+}
+
+fn spawn_windowed_map_transition(
+    target_map: &str,
+    depth: usize,
+    carryover_path: Option<&Path>,
+) -> ExitCode {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("ow-host: cross-map transition failed to locate current executable: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut next_args: Vec<std::ffi::OsString> = Vec::new();
+    let mut it = std::env::args_os().skip(1);
+    let mut replaced_map = false;
+    while let Some(arg) = it.next() {
+        match arg.to_str() {
+            Some("--map") => {
+                let _ = it.next();
+                next_args.push(std::ffi::OsString::from("--map"));
+                next_args.push(std::ffi::OsString::from(target_map));
+                replaced_map = true;
+            }
+            Some("--front-end") => {}
+            Some("--play-script") => {
+                let _ = it.next();
+            }
+            _ => next_args.push(arg),
+        }
+    }
+    if !replaced_map {
+        next_args.push(std::ffi::OsString::from("--map"));
+        next_args.push(std::ffi::OsString::from(target_map));
+    }
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(next_args);
+    cmd.env(TRANSITION_DEPTH_ENV, depth.to_string());
+    if let Some(p) = carryover_path {
+        cmd.env(CARRYOVER_SAVE_ENV, p);
+    } else {
+        cmd.env_remove(CARRYOVER_SAVE_ENV);
+    }
+    match cmd.status() {
+        Ok(status) => {
+            if status.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(status.code().unwrap_or(1).clamp(1, 255) as u8)
+            }
+        }
+        Err(e) => {
+            if let Some(p) = carryover_path {
+                let _ = std::fs::remove_file(p);
+            }
+            eprintln!("ow-host: cross-map transition failed to launch {target_map}: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 /// `--play` (with `window`) or a headless `--play-script` (lane H4-PLAY), on the map loaded as a world unless
-/// `on_world` is off (lane H-WORLD / H-PLAY-SYNC).
+/// `on_world` is off (lane H-WORLD / H-PLAY-SYNC), with optional `OWSV` v1 save-slot persistence, Front-End
+/// Main Menu, and bounded multi-map Fast Travel transition loop (lane WAB-INT, AI-assisted
+/// (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
 #[allow(clippy::too_many_arguments)]
 fn play(
     game: &Path,
@@ -651,14 +766,171 @@ fn play(
     on_world: bool,
     ui_swfs: &[PathBuf],
     window: Option<PlayWindow>,
+    save_slot: Option<u32>,
+    front_end: bool,
 ) -> ExitCode {
+    let mut carryover_save: Option<ow_save::model::PlayerSaveGame> = None;
+    if let Some(carryover_path) = std::env::var_os(CARRYOVER_SAVE_ENV).map(PathBuf::from) {
+        match ow_save::model::read_host_session_file(&carryover_path) {
+            Ok(save) => {
+                println!(
+                    "save: loaded cross-map carryover from {} (Lv {}, ${}, {} Eridium)",
+                    carryover_path.display(),
+                    save.character.level,
+                    save.wallet.money,
+                    save.wallet.eridium,
+                );
+                carryover_save = Some(save);
+            }
+            Err(e) => {
+                println!(
+                    "save: carryover file {} unreadable ({e}); continuing fresh",
+                    carryover_path.display()
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&carryover_path);
+    } else if let Some(slot) = save_slot {
+        let path = host_save_slot_path(slot);
+        match ow_save::model::read_host_session_file(&path) {
+            Ok(save) => {
+                println!(
+                    "save: loaded slot {slot} from {} (Lv {}, ${}, {} Eridium, map {})",
+                    path.display(),
+                    save.character.level,
+                    save.wallet.money,
+                    save.wallet.eridium,
+                    save.world.last_map_name,
+                );
+                carryover_save = Some(save);
+            }
+            Err(e) => {
+                println!(
+                    "save: slot {slot} at {} not loaded ({e}); starting fresh session",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    let env_depth = std::env::var(TRANSITION_DEPTH_ENV)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut current_map = map.to_string();
+
+    for hop in 0..=MAX_MAP_TRANSITIONS {
+        let hop_script = if hop == 0 { script } else { None };
+        let hop_front_end = hop == 0 && front_end;
+        let outcome = play_single_map(
+            game,
+            &current_map,
+            hop_script,
+            weapon,
+            roll_guns,
+            on_world,
+            ui_swfs,
+            window.clone(),
+            save_slot,
+            hop_front_end,
+            carryover_save.as_ref(),
+        );
+        if let Some(slot) = save_slot
+            && let Some(ref save) = outcome.exported_save
+        {
+            let path = host_save_slot_path(slot);
+            match ow_save::model::write_host_session_file(&path, save) {
+                Ok(()) => println!(
+                    "save: wrote slot {slot} to {} (Lv {}, ${}, {} Eridium, map {})",
+                    path.display(),
+                    save.character.level,
+                    save.wallet.money,
+                    save.wallet.eridium,
+                    save.world.last_map_name,
+                ),
+                Err(e) => eprintln!("ow-host: failed to write save slot {slot} ({}): {e}", path.display()),
+            }
+        }
+        if outcome.exit_code != ExitCode::SUCCESS {
+            return outcome.exit_code;
+        }
+        if let Some(req) = outcome.next_transition
+            && !req.is_same_map
+        {
+            // Automated scripted / `--screenshot` runs always stop cleanly after completing their single run.
+            if script.is_some() || window.as_ref().is_some_and(|w| w.screenshot.is_some()) {
+                return ExitCode::SUCCESS;
+            }
+            let total_hops = env_depth.saturating_add(hop).saturating_add(1);
+            if total_hops > MAX_MAP_TRANSITIONS {
+                eprintln!(
+                    "ow-host: reached cross-map transition limit ({MAX_MAP_TRANSITIONS}); stopping cleanly"
+                );
+                return ExitCode::SUCCESS;
+            }
+            println!(
+                "fast travel: transitioning to {} ({}) -> {}",
+                req.target_display_name,
+                req.target_map_name,
+                req.target_upk_path.display()
+            );
+            if window.is_some() {
+                // `winit 0.30` permits only one `EventLoop::new()` per OS process; hand off cleanly to a fresh
+                // `ow-host` window on the target map carrying Maya's exported `PlayerSaveGame`.
+                let temp_carryover = if save_slot.is_none()
+                    && let Some(ref save) = outcome.exported_save
+                {
+                    let tmp = PathBuf::from("local")
+                        .join("saves")
+                        .join(format!("_carryover_{}.owsv", std::process::id()));
+                    match ow_save::model::write_host_session_file(&tmp, save) {
+                        Ok(()) => Some(tmp),
+                        Err(e) => {
+                            eprintln!("ow-host: carryover write failed ({e}); continuing without carryover");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                return spawn_windowed_map_transition(
+                    &req.target_map_name,
+                    total_hops,
+                    temp_carryover.as_deref(),
+                );
+            }
+            current_map = req.target_map_name;
+            carryover_save = outcome.exported_save;
+            continue;
+        }
+        return outcome.exit_code;
+    }
+    ExitCode::SUCCESS
+}
+
+/// Runs one map session (`--play` or headless `--play-script`) and returns its exit code, final
+/// exported `PlayerSaveGame`, and any pending cross-map [`MapTransitionRequest`].
+#[allow(clippy::too_many_arguments)]
+fn play_single_map(
+    game: &Path,
+    map: &str,
+    script: Option<&Path>,
+    weapon: Option<&Path>,
+    roll_guns: &[String],
+    on_world: bool,
+    ui_swfs: &[PathBuf],
+    window: Option<PlayWindow>,
+    save_slot: Option<u32>,
+    front_end: bool,
+    carryover_save: Option<&ow_save::model::PlayerSaveGame>,
+) -> PlaySessionOutcome {
     use ow_host::movement::sanctuary;
     use ow_host::play::script::parse_play_script;
     use ow_host::play::ui_layer::{HeadlessUiHost, WindowedUiLayer, load_movie_descriptor};
     use ow_host::play::world_sync::{GameplayBuilder, GameplayStep, GameplayWorldLink, build_installed_gameplay};
     use ow_host::play::{self, ActionBridge, InputCollector, PlayDrawReport, PlayDrawer, PlayStats, PlayWorld};
     let Ok(install) = ow_host::find_install(game) else {
-        return ExitCode::from(1);
+        return PlaySessionOutcome::exit(ExitCode::from(1));
     };
     let script = match script {
         Some(path) => match std::fs::read_to_string(path)
@@ -668,7 +940,7 @@ fn play(
             Ok(script) => Some(script),
             Err(e) => {
                 eprintln!("ow-host: the play script {}: {e}", path.display());
-                return ExitCode::from(2);
+                return PlaySessionOutcome::exit(ExitCode::from(2));
             }
         },
         None => None,
@@ -679,7 +951,7 @@ fn play(
             Ok(desc) => ui_movies.push(desc),
             Err(e) => {
                 eprintln!("ow-host: {e}");
-                return ExitCode::from(2);
+                return PlaySessionOutcome::exit(ExitCode::from(2));
             }
         }
     }
@@ -687,14 +959,14 @@ fn play(
         Ok(m) => m,
         Err(e) => {
             eprintln!("ow-host: {e}");
-            return ExitCode::from(1);
+            return PlaySessionOutcome::exit(ExitCode::from(1));
         }
     };
     let loaded = match sanctuary::load_for_play_at(&install.cooked, &map, map_file.as_deref()) {
         Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("ow-host: loading {map}: {e}");
-            return ExitCode::from(1);
+            return PlaySessionOutcome::exit(ExitCode::from(1));
         }
     };
     print!("{}", loaded.text);
@@ -703,7 +975,7 @@ fn play(
         Ok(mover) => mover,
         Err(e) => {
             eprintln!("ow-host: {e}");
-            return ExitCode::from(1);
+            return PlaySessionOutcome::exit(ExitCode::from(1));
         }
     };
     print!("{spawn_text}");
@@ -716,7 +988,7 @@ fn play(
             Ok(spec) => Some(spec),
             Err(e) => {
                 eprintln!("ow-host: the weapon file {}: {e}", path.display());
-                return ExitCode::from(2);
+                return PlaySessionOutcome::exit(ExitCode::from(2));
             }
         },
         None => None,
@@ -796,7 +1068,7 @@ fn play(
                     }
                     Err(e) => {
                         eprintln!("ow-host: the weapon {}: {e}", spec.definition);
-                        return ExitCode::from(1);
+                        return PlaySessionOutcome::exit(ExitCode::from(1));
                     }
                 }
             }
@@ -835,13 +1107,13 @@ fn play(
                         Ok(slot) => slot,
                         Err(e) => {
                             eprintln!("ow-host: --roll-gun {query:?}: {e}");
-                            return ExitCode::from(1);
+                            return PlaySessionOutcome::exit(ExitCode::from(1));
                         }
                     }
                 }
                 Err(base_err) => {
                     eprintln!("ow-host: --roll-gun {query:?}: {base_err}");
-                    return ExitCode::from(1);
+                    return PlaySessionOutcome::exit(ExitCode::from(1));
                 }
             };
             slots.push(rolled_slot);
@@ -938,7 +1210,7 @@ fn play(
                     }
                     Err(e) => {
                         eprintln!("ow-host: the weapon {}: {e}", spec.definition);
-                        return ExitCode::from(1);
+                        return PlaySessionOutcome::exit(ExitCode::from(1));
                     }
                 },
                 None => {
@@ -974,7 +1246,7 @@ fn play(
                     }
                     Err(e) => {
                         eprintln!("ow-host: the weapon {}: {e}", spec.definition);
-                        return ExitCode::from(1);
+                        return PlaySessionOutcome::exit(ExitCode::from(1));
                     }
                 }
             }
@@ -1087,7 +1359,7 @@ fn play(
                     None
                 } else {
                     eprintln!("ow-host: loading {map} as a world: {e}");
-                    return ExitCode::from(1);
+                    return PlaySessionOutcome::exit(ExitCode::from(1));
                 }
             }
         }
@@ -1096,13 +1368,13 @@ fn play(
         None
     };
     let Some(window) = window else {
-        let Some(script) = script else { return ExitCode::from(2) };
+        let Some(script) = script else { return PlaySessionOutcome::exit(ExitCode::from(2)) };
         let standalone_ui = if !on_world && !ui_movies.is_empty() {
             let mut host = HeadlessUiHost::new();
             for desc in &ui_movies {
                 if let Err(e) = host.load_movie(desc) {
                     eprintln!("ow-host: loading headless UI movie {}: {e}", desc.path);
-                    return ExitCode::from(1);
+                    return PlaySessionOutcome::exit(ExitCode::from(1));
                 }
             }
             Some(host)
@@ -1124,11 +1396,12 @@ fn play(
             Ok(stats) => {
                 print!("{}", play::stats_text(&stats));
                 println!("headless play in {} ms", millis(started.elapsed()));
-                if stats.finished { ExitCode::SUCCESS } else { ExitCode::from(1) }
+                let code = if stats.finished { ExitCode::SUCCESS } else { ExitCode::from(1) };
+                PlaySessionOutcome::exit(code)
             }
             Err(e) => {
                 eprintln!("ow-host: {e}");
-                ExitCode::from(1)
+                PlaySessionOutcome::exit(ExitCode::from(1))
             }
         };
     };
@@ -1216,7 +1489,7 @@ fn play(
             }
             Err(e) => {
                 eprintln!("ow-host: loading the arms from {}: {e}", dir.display());
-                return ExitCode::from(1);
+                return PlaySessionOutcome::exit(ExitCode::from(1));
             }
         },
         None => {
@@ -1381,17 +1654,17 @@ fn play(
         for arg in &window.pawns {
             let Some(kind) = ow_host::anim::pawns::kind(&arg.kind) else {
                 eprintln!("ow-host: --pawn {}: not a known pawn (bullymong, maya)", arg.kind);
-                return ExitCode::from(2);
+                return PlaySessionOutcome::exit(ExitCode::from(2));
             };
             let Some(actor) = ow_host::anim::pawns::actor_placement(arg.location, arg.yaw_degrees) else {
                 eprintln!("ow-host: --pawn {}: the placement is not finite", arg.kind);
-                return ExitCode::from(2);
+                return PlaySessionOutcome::exit(ExitCode::from(2));
             };
             match ow_host::anim::pawns::load(&mut defs, &mut space, kind, std::slice::from_ref(&arg.dir), actor) {
                 Ok(pawn) => loaded.push(pawn),
                 Err(e) => {
                     eprintln!("ow-host: loading pawn {} from {}: {e}", arg.kind, arg.dir.display());
-                    return ExitCode::from(1);
+                    return PlaySessionOutcome::exit(ExitCode::from(1));
                 }
             }
         }
@@ -2106,6 +2379,28 @@ fn play(
             Vec::new()
         }
     };
+    let travel_destinations =
+        ow_host::fast_travel_station::discover_installed_travel_destinations(&install.cooked, &map);
+    println!(
+        "fast travel: discovered {} installed destination(s) for {map}",
+        travel_destinations.len()
+    );
+    let saved_summary = carryover_save.map(|s| {
+        format!(
+            "LV {} {} - {}",
+            s.character.level,
+            if s.character.character_name.is_empty() {
+                "Maya"
+            } else {
+                s.character.character_name.as_str()
+            },
+            if s.world.last_map_name.is_empty() {
+                map.as_str()
+            } else {
+                s.world.last_map_name.as_str()
+            }
+        )
+    });
     let mut sim = PlayWorld::new(collision.world, mover, None, Rc::clone(&stats))
         .with_gun(gun, labels, !scripted)
         .with_action_bridge(action_bridge.clone())
@@ -2113,8 +2408,10 @@ fn play(
         .with_loot(loot_state)
         .with_vendors(vendors_state)
         .with_fast_travel_stations(fast_travel_stations)
+        .with_installed_travel_destinations(travel_destinations, Some(install.cooked.clone()))
         .with_inventory(inventory_state)
         .with_map_name(map.clone())
+        .with_save_slot(save_slot)
         .with_fov_deg(window.fov_deg);
     if !extracted_challenges.is_empty() {
         sim = sim.with_extracted_challenges(&extracted_challenges);
@@ -2124,9 +2421,23 @@ fn play(
             .with_sanctuary_mission(sanctuary_mission)
             .with_host_down_runtime(host_down_runtime);
     }
-    sim = sim.with_respawn_speed_mode(window.respawn_speed_mode);
+    sim = sim
+        .with_respawn_speed_mode(window.respawn_speed_mode)
+        .with_front_end_open(
+            front_end,
+            carryover_save.is_some(),
+            save_slot.unwrap_or(1),
+            saved_summary,
+        );
     if let Some(loadout) = play_loadout {
         sim = sim.with_loadout(loadout);
+    }
+    if let Some(save) = carryover_save {
+        if front_end {
+            sim = sim.with_pending_continue_save(Some(save.clone()));
+        } else {
+            sim.import_host_save(save);
+        }
     }
     if let Some(prewarm_view) = sim.build_prewarm_inventory_view() {
         drawer = drawer.with_prewarm_inventory_view(prewarm_view);
@@ -2138,7 +2449,7 @@ fn play(
         sim = sim.with_gameplay_world(link);
     }
     let options = RunOptions { frames: None, vsync: window.vsync, time_limit: None };
-    let input = InputCollector::new(!scripted).with_action_bridge(action_bridge);
+    let input = InputCollector::new(!scripted).with_action_bridge(action_bridge.clone());
     let code = match app::run_play(options, sim, Some(Box::new(drawer)), input) {
         Ok(report) => print_run(&report, options),
         Err(e) => {
@@ -2221,7 +2532,13 @@ fn play(
         eprintln!("ow-host: the play script did not finish");
         failed = true;
     }
-    if failed { ExitCode::from(1) } else { code }
+    let exported_save = action_bridge.take_session_save();
+    let next_transition = action_bridge.take_map_transition();
+    PlaySessionOutcome {
+        exit_code: if failed { ExitCode::from(1) } else { code },
+        exported_save,
+        next_transition,
+    }
 }
 
 /// Lazily opened `content_root` `DefStore` + `SceneAssets(cooked)` context for assembling DLC weapon meshes

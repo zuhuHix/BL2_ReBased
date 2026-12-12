@@ -55,13 +55,18 @@ use ow_package::package::Package;
 use ow_package::props::{self, PropEntry, PropValue};
 use ow_package::schema::SchemaTyper;
 
+use ow_save::model::{
+    HOST_SESSION_VERSION, LoadStage, MAX_LEVEL, MIN_LEVEL, PlayerSaveGame, SaveAmmoPool,
+    SaveMissionRecord, SaveMissionStatus, SaveSkillAllocation,
+};
+
 use crate::ambient_vfx::AmbientVfxState;
 use crate::anim::arms::ArmsAction;
 use crate::anim::gpu::{SkinnedMaterialSpec, SkinnedMesh, SkinnedSharedPipelines, bind_normals};
 use crate::anim::pawns::{Pawn, PawnLayer, PawnPoseState, PawnRole, SyncReport, WorldPawnSnapshot, loot_marker_pawn};
 use crate::anim::pose::Skeleton;
 use crate::anim::skin::skin_matrices;
-use crate::audio::cues::{AudioBridgeStats, PlayAudioBridge};
+use crate::audio::cues::{AudioBridgeStats, PlayAudioBridge, PlayAudioCue};
 use crate::bsp_draw::BspRenderer;
 use crate::camera::{Controls, FlyCamera, PITCH_LIMIT};
 use crate::doors::{DoorAudioCue, DoorTransformUpdate, DoorsState};
@@ -75,13 +80,17 @@ use crate::fast_travel_movie::{
     FastTravelAction, FastTravelClickTarget, FastTravelLocationEntry, FastTravelMenuState,
     FastTravelMissionEntry, FastTravelMissionIcon, FastTravelSortMode,
 };
-use crate::fast_travel_station::FastTravelStationsState;
+use crate::fast_travel_station::{
+    FastTravelStationsState, InstalledTravelDestination, MapTransitionRequest,
+    plan_fast_travel_transition,
+};
 use crate::frame::{self, Affine, Mat4, Placement, ToEngine, rotator_axes};
 use crate::gear_visuals::GearVisualSpec;
 use crate::hud_movie::MissionTrackerState;
 use crate::inventory::{
-    DEFAULT_STARTING_ERIDIUM, DroppedInventoryItem, GearSlotKind, InventoryActionOutcome,
-    InventoryAddResult, InventoryDragTarget, InventoryNavDir, InventoryOverlayView, InventoryState,
+    DEFAULT_BACKPACK_CAPACITY, DEFAULT_STARTING_ERIDIUM, DroppedInventoryItem, GearSlotKind,
+    InventoryActionOutcome, InventoryAddResult, InventoryDragTarget, InventoryNavDir,
+    InventoryOverlayView, InventoryState, MAX_BACKPACK_CAPACITY,
 };
 use crate::inventory_movie::{
     BadassRankTabView, Bl2InventoryDriver, CellVisualSlot, InventoryVisualLayout, MissionEntryView,
@@ -94,7 +103,11 @@ use crate::inventory_thumbs::{
     ThumbGearAssembler,
 };
 use crate::lighting::{DynamicLight, PostProcessSettings};
-use crate::pause_movie::{PauseMenuAction, PauseMenuEntry, PauseMenuState};
+use crate::overlay::{DialogSubtitleView, FloatingDamageView, OverheadEnemyBarView};
+use crate::pause_movie::{
+    FrontEndMenuAction, FrontEndMenuState, FrontEndPage, PauseMenuAction, PauseMenuEntry,
+    PauseMenuState, VaultHunterClass,
+};
 use crate::postprocess::{DownPostProcessParams, InventoryBackdropParams};
 use crate::loadout::{
     LoadoutSlot, MAX_LOADOUT_SLOTS, PHASELOCK_COOLDOWN_SECONDS, PHASELOCK_DURATION_SECONDS,
@@ -126,8 +139,9 @@ use crate::render::{
     resolve_bsp_material_input,
 };
 use crate::sanctuary_slice::{
-    DEFAULT_RANGE_CENTER, RANGE_SKIRMISHER_ID, RANGE_TARGET_DUMMY_ID, RangeKillEvent,
-    SanctuaryFireMissionStage, SanctuaryFireMissionState, SanctuaryRangeCombatState,
+    DEFAULT_RANGE_CENTER, DamageElement as RangeDamageElement, RANGE_SKIRMISHER_ID,
+    RANGE_TARGET_DUMMY_ID, RangeKillEvent, SANCTUARY_FIRE_MISSION_PATH, SanctuaryFireMissionStage,
+    SanctuaryFireMissionState, SanctuaryRangeCombatState, SanctuaryRangeCombatant, is_headshot_hit,
 };
 use crate::sim::{
     GameplayStop, HostCommand, HudSnapshot, InventoryMouseCommand, LoadoutHudView, PlayActions,
@@ -145,7 +159,7 @@ use crate::vendors::{
     BuyBackItemKind, VendorItemKind, VendorOverlayView, VendorPage, VendorTransactionContext,
     VendorsState, family_index,
 };
-use crate::vfx::{PhaselockOrb, VfxRenderer, VfxState};
+use crate::vfx::{PhaselockOrb, VfxElement, VfxRenderer, VfxState};
 use crate::viewmodel::{LoadoutVisuals, WeaponVisualSlot};
 use crate::weapon::{Gun, PawnTarget, RangeSource, Shot, ShotHit, WeaponSpec, WeaponStats};
 use crate::weapon_firing_data::{
@@ -1219,6 +1233,8 @@ pub struct ActionBridge {
     pending_skill_modifiers: Arc<Mutex<Option<LiveMayaSkillModifiers>>>,
     pending_vendor_clicks: Arc<Mutex<Vec<VendorClickAction>>>,
     pending_pause_clicks: Arc<Mutex<Vec<usize>>>,
+    pending_front_end_actions: Arc<Mutex<Vec<FrontEndMenuAction>>>,
+    pending_front_end_hover: Arc<Mutex<Option<usize>>>,
     pending_fast_travel_actions: Arc<Mutex<Vec<FastTravelAction>>>,
     pending_fast_travel_hover: Arc<Mutex<Option<usize>>>,
     fast_travel_menu: Arc<Mutex<Option<FastTravelMenuState>>>,
@@ -1226,6 +1242,10 @@ pub struct ActionBridge {
     vendor_thumbs: Arc<Mutex<Option<VendorThumbPayload>>>,
     rerez_visual: Arc<Mutex<Option<RerezMayaVisual>>>,
     pending_respawn_notice: Arc<Mutex<Option<RespawnCostNotice>>>,
+    skill_allocations_from_ui: Arc<Mutex<Option<(u32, Vec<SaveSkillAllocation>)>>>,
+    skill_allocations_to_ui: Arc<Mutex<Option<(u32, Vec<SaveSkillAllocation>)>>>,
+    session_save_out: Arc<Mutex<Option<PlayerSaveGame>>>,
+    map_transition_out: Arc<Mutex<Option<MapTransitionRequest>>>,
     modal_open: Arc<AtomicBool>,
     ads_held: Arc<AtomicBool>,
     interact_held: Arc<AtomicBool>,
@@ -1582,6 +1602,85 @@ impl ActionBridge {
     /// Drains any pending post-respawn `Reconstruction` cost notice.
     pub fn take_respawn_cost_notice(&self) -> Option<RespawnCostNotice> {
         self.pending_respawn_notice.lock().ok()?.take()
+    }
+
+    /// Queues a Front-End Title Menu mouse click action from [`PlayDrawer`] for [`PlayWorld::step`].
+    pub fn push_front_end_action(&self, action: FrontEndMenuAction) {
+        if let Ok(mut queue) = self.pending_front_end_actions.lock()
+            && queue.len() < 64
+        {
+            queue.push(action);
+        }
+    }
+
+    /// Drains queued Front-End Title Menu click actions.
+    pub fn take_front_end_actions(&self) -> Vec<FrontEndMenuAction> {
+        match self.pending_front_end_actions.lock() {
+            Ok(mut queue) => std::mem::take(&mut *queue),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Updates hovered row index inside the open Front-End Title Menu from pointer motion.
+    pub fn set_front_end_hover(&self, selected: usize) {
+        if let Ok(mut slot) = self.pending_front_end_hover.lock() {
+            *slot = Some(selected);
+        }
+    }
+
+    /// Consumes the latest hovered row index for the Front-End Title Menu, if any.
+    pub fn take_front_end_hover(&self) -> Option<usize> {
+        self.pending_front_end_hover.lock().ok()?.take()
+    }
+
+    /// Publishes `(unspent_points, allocations)` from `WindowedUiLayer::skill_tree()` into `PlayWorld`
+    /// so `export_host_save` captures live skill allocations.
+    pub fn set_skill_allocations_from_ui(&self, unspent: u32, allocations: Vec<SaveSkillAllocation>) {
+        if let Ok(mut slot) = self.skill_allocations_from_ui.lock() {
+            *slot = Some((unspent, allocations));
+        }
+    }
+
+    /// Drains the latest skill allocations published by `PlayDrawer`.
+    pub fn take_skill_allocations_from_ui(&self) -> Option<(u32, Vec<SaveSkillAllocation>)> {
+        self.skill_allocations_from_ui.lock().ok()?.take()
+    }
+
+    /// Queues restored `(level, allocations)` from `PlayWorld::import_host_save` for `PlayDrawer`
+    /// to replay onto `WindowedUiLayer::skill_tree_mut()`.
+    pub fn set_skill_allocations_to_ui(&self, level: u32, allocations: Vec<SaveSkillAllocation>) {
+        if let Ok(mut slot) = self.skill_allocations_to_ui.lock() {
+            *slot = Some((level, allocations));
+        }
+    }
+
+    /// Drains restored skill allocations for `PlayDrawer`.
+    pub fn take_skill_allocations_to_ui(&self) -> Option<(u32, Vec<SaveSkillAllocation>)> {
+        self.skill_allocations_to_ui.lock().ok()?.take()
+    }
+
+    /// Stores the final exported `PlayerSaveGame` snapshot when a play session exits or transitions maps.
+    pub fn set_session_save(&self, save: PlayerSaveGame) {
+        if let Ok(mut slot) = self.session_save_out.lock() {
+            *slot = Some(save);
+        }
+    }
+
+    /// Reads and takes the final exported `PlayerSaveGame` snapshot after `app::run_play` returns.
+    pub fn take_session_save(&self) -> Option<PlayerSaveGame> {
+        self.session_save_out.lock().ok()?.take()
+    }
+
+    /// Stores a pending cross-map [`MapTransitionRequest`] once the New-U travel wormhole finishes.
+    pub fn set_map_transition(&self, req: MapTransitionRequest) {
+        if let Ok(mut slot) = self.map_transition_out.lock() {
+            *slot = Some(req);
+        }
+    }
+
+    /// Reads and takes any pending cross-map [`MapTransitionRequest`] after `app::run_play` returns.
+    pub fn take_map_transition(&self) -> Option<MapTransitionRequest> {
+        self.map_transition_out.lock().ok()?.take()
     }
 }
 
@@ -2374,6 +2473,124 @@ pub struct PlayWorld {
     rerez_exit_yaw_rad: f32,
     /// Most recent post-respawn `Reconstruction` cost notice emitted when `ShowRespawnDialog` fired (Wave 2).
     last_respawn_cost_notice: Option<RespawnCostNotice>,
+    /// Authoritative host-tracked player level & XP persisted across OWSV v1 saves and map travel (lane WAB-INT; UNVERIFIED).
+    player_level: u32,
+    player_experience: i64,
+    /// Host-tracked skill points & allocations bridged with `WindowedUiLayer::skill_tree()` for OWSV v1 persistence (lane WAB-INT; UNVERIFIED).
+    saved_skill_points_unspent: u32,
+    saved_skill_allocations: Vec<SaveSkillAllocation>,
+    /// Preserved Sanctuary Fire Mission stage/tracking across non-Sanctuary maps (lane WAB-INT; UNVERIFIED).
+    saved_sanctuary_mission_state: Option<(SanctuaryFireMissionStage, bool)>,
+    /// Optional OWSV v1 host-session save slot index (lane WAB-INT; UNVERIFIED).
+    save_slot_id: Option<u32>,
+    /// Visited Fast Travel station IDs and last station persisted in `PlayerSaveGame` (lane WAB-INT; UNVERIFIED).
+    visited_teleporters: Vec<String>,
+    last_travel_station: String,
+    /// Cumulative prior play time restored from `PlayerSaveGame` (seconds; lane WAB-INT; UNVERIFIED).
+    saved_play_time_offset_sec: f64,
+    /// Installed multi-map Fast Travel destinations discovered from `CookedPCConsole` (lane WAB-INT; UNVERIFIED).
+    installed_travel_destinations: Vec<InstalledTravelDestination>,
+    /// Optional `CookedPCConsole` directory used to validate cross-map `plan_fast_travel_transition` (lane WAB-INT; UNVERIFIED).
+    cooked_dir: Option<PathBuf>,
+    /// Pending cross-map Fast Travel request executed once the New-U wormhole finishes (lane WAB-INT; UNVERIFIED).
+    pending_map_transition: Option<MapTransitionRequest>,
+    /// Native Front-End Main Menu / Character Select state (`open: false` by default; lane WAB-INT; UNVERIFIED).
+    front_end_menu: FrontEndMenuState,
+    /// Deferred `OWSV` v1 save held while booting into `--front-end`; imported only on `ContinueSession`
+    /// and discarded on `StartNewGame` (lane WAB-INT; UNVERIFIED).
+    pending_continue_save: Option<PlayerSaveGame>,
+    /// True once live gameplay has been entered (false while still on `--front-end` before Continue/New Game),
+    /// guarding `Drop` so quitting directly from the title screen never overwrites a save slot (lane WAB-INT; UNVERIFIED).
+    entered_live_play: bool,
+    /// Queued mouse click actions from `Bl2PauseMovieDriver::front_end_click_at` (lane WAB-INT; UNVERIFIED).
+    pending_front_end_actions: Vec<FrontEndMenuAction>,
+    /// Active bottom-center NPC dialog subtitle banner (decays each step; lane WAB-INT; UNVERIFIED host stand-in).
+    dialog_subtitle: Option<DialogSubtitleView>,
+    /// Per-frame one-shot `PlayAudioCue` queue drained into `Snapshot::extra_audio_cues` (lane WAB-INT; UNVERIFIED).
+    pending_extra_audio_cues: Vec<PlayAudioCue>,
+    /// Per-frame expanding elemental nova bursts `(center, element, radius)` drained into `Snapshot::elemental_bursts` (lane WAB-INT; UNVERIFIED).
+    pending_elemental_bursts: Vec<([f32; 3], VfxElement, f32)>,
+}
+
+/// Canonical 6-pool ammo keys matching `PlayWorld::ammo_reserves` (`[Pistol, SMG, AR, Shotgun, Sniper, Launcher]`).
+const AMMO_POOL_KEYS: [&str; 6] = [
+    "Pistol",
+    "SMG",
+    "AssaultRifle",
+    "Shotgun",
+    "SniperRifle",
+    "Launcher",
+];
+
+fn ammo_pool_key_index(key: &str) -> Option<(usize, WeaponFamily)> {
+    let norm = key.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "pistol" => Some((0, WeaponFamily::Pistol)),
+        "smg" => Some((1, WeaponFamily::Smg)),
+        "assaultrifle" | "assault_rifle" | "ar" | "rifle" => Some((2, WeaponFamily::AssaultRifle)),
+        "shotgun" => Some((3, WeaponFamily::Shotgun)),
+        "sniperrifle" | "sniper_rifle" | "sniper" => Some((4, WeaponFamily::SniperRifle)),
+        "launcher" | "rocket" | "rocketlauncher" | "rocket_launcher" => Some((5, WeaponFamily::Launcher)),
+        _ => None,
+    }
+}
+
+fn weapon_element_to_range(elem: DamageElement) -> RangeDamageElement {
+    match elem {
+        DamageElement::Normal => RangeDamageElement::Kinetic,
+        DamageElement::Fire => RangeDamageElement::Fire,
+        DamageElement::Shock => RangeDamageElement::Shock,
+        DamageElement::Corrosive => RangeDamageElement::Corrosive,
+        DamageElement::Explosive => RangeDamageElement::Explosive,
+        DamageElement::Slag => RangeDamageElement::Slag,
+    }
+}
+
+fn range_element_to_vfx(elem: RangeDamageElement) -> VfxElement {
+    match elem {
+        RangeDamageElement::Kinetic => VfxElement::Kinetic,
+        RangeDamageElement::Fire => VfxElement::Fire,
+        RangeDamageElement::Shock => VfxElement::Shock,
+        RangeDamageElement::Corrosive => VfxElement::Corrosive,
+        RangeDamageElement::Explosive => VfxElement::Explosive,
+        RangeDamageElement::Slag => VfxElement::Slag,
+    }
+}
+
+fn weapon_element_to_vfx(elem: DamageElement) -> VfxElement {
+    range_element_to_vfx(weapon_element_to_range(elem))
+}
+
+fn range_element_to_srgb(elem: RangeDamageElement, is_critical: bool) -> [u8; 4] {
+    if is_critical && elem == RangeDamageElement::Kinetic {
+        return [255, 224, 68, 255];
+    }
+    let rgb = elem.color_rgb();
+    let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [ch(rgb[0]), ch(rgb[1]), ch(rgb[2]), 255]
+}
+
+fn normalize_card_status_chance(raw: f32) -> f32 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0.0;
+    }
+    if raw > 1.0 {
+        (raw / 100.0).clamp(0.0, 1.0)
+    } else {
+        raw.clamp(0.0, 1.0)
+    }
+}
+
+impl Drop for PlayWorld {
+    fn drop(&mut self) {
+        if self.entered_live_play
+            && self.pending_map_transition.is_none()
+            && let Some(bridge) = self.action_bridge.as_ref()
+        {
+            let save = self.export_host_save(self.save_slot_id.unwrap_or(0), &self.map_label);
+            bridge.set_session_save(save);
+        }
+    }
 }
 
 impl PlayWorld {
@@ -2527,6 +2744,28 @@ impl PlayWorld {
             ],
             rerez_exit_yaw_rad: (f64::from(spawn_rotation.yaw) * std::f64::consts::TAU / 65536.0) as f32,
             last_respawn_cost_notice: None,
+            player_level: crate::loadout::DEFAULT_LOADOUT_LEVEL,
+            player_experience: 0,
+            saved_skill_points_unspent: earned_points_for_level(crate::loadout::DEFAULT_LOADOUT_LEVEL),
+            saved_skill_allocations: Vec::new(),
+            saved_sanctuary_mission_state: None,
+            save_slot_id: None,
+            visited_teleporters: vec!["Sanctuary".to_string()],
+            last_travel_station: "Sanctuary".to_string(),
+            saved_play_time_offset_sec: 0.0,
+            installed_travel_destinations: Vec::new(),
+            cooked_dir: None,
+            pending_map_transition: None,
+            front_end_menu: FrontEndMenuState {
+                open: false,
+                ..FrontEndMenuState::new(false)
+            },
+            pending_continue_save: None,
+            entered_live_play: true,
+            pending_front_end_actions: Vec::new(),
+            dialog_subtitle: None,
+            pending_extra_audio_cues: Vec::new(),
+            pending_elemental_bursts: Vec::new(),
         }
     }
 
@@ -2534,9 +2773,320 @@ impl PlayWorld {
     pub fn with_map_name(mut self, name: impl Into<String>) -> Self {
         let trimmed = name.into();
         if !trimmed.trim().is_empty() {
-            self.map_label = trimmed.trim().to_string();
+            let clean = trimmed.trim().to_string();
+            if !self
+                .visited_teleporters
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&clean))
+            {
+                self.visited_teleporters.push(clean.clone());
+            }
+            self.last_travel_station = clean.clone();
+            self.map_label = clean;
         }
         self
+    }
+
+    /// Configures the optional OWSV v1 save slot index for session persistence (lane WAB-INT; **UNVERIFIED**).
+    pub fn with_save_slot(mut self, slot_id: Option<u32>) -> Self {
+        self.save_slot_id = slot_id;
+        self
+    }
+
+    /// Configures initial Front-End Main Menu state (`--front-end`; lane WAB-INT; **UNVERIFIED**).
+    pub fn with_front_end_open(
+        mut self,
+        open: bool,
+        has_saved_session: bool,
+        saved_slot_id: u32,
+        saved_summary: Option<String>,
+    ) -> Self {
+        let mut fe = FrontEndMenuState::new(has_saved_session);
+        fe.open = open;
+        if has_saved_session {
+            fe.saved_slot_id = saved_slot_id;
+            if let Some(summary) = saved_summary.filter(|s| !s.trim().is_empty()) {
+                fe.saved_character_summary = summary;
+            }
+        }
+        fe.fast_warp_respawn = self.host_down.speed_mode() == RespawnSpeedMode::FastWarp;
+        self.front_end_menu = fe;
+        if open {
+            self.entered_live_play = false;
+            if let Some(bridge) = self.action_bridge.as_ref() {
+                bridge.set_modal_open(true);
+            }
+        }
+        self
+    }
+
+    /// Stashes a loaded `OWSV` v1 save to apply only if the player selects `Continue` in the Front-End
+    /// menu (lane WAB-INT; **UNVERIFIED**).
+    pub fn with_pending_continue_save(mut self, save: Option<PlayerSaveGame>) -> Self {
+        self.pending_continue_save = save;
+        self
+    }
+
+    /// Attaches discovered installed Fast Travel destinations and `CookedPCConsole` root for real
+    /// multi-map Fast Travel planning (lane WAB-INT, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED**).
+    pub fn with_installed_travel_destinations(
+        mut self,
+        destinations: Vec<InstalledTravelDestination>,
+        cooked_dir: Option<PathBuf>,
+    ) -> Self {
+        self.installed_travel_destinations = destinations;
+        self.cooked_dir = cooked_dir;
+        self
+    }
+
+    /// Read-only view of the interactive Front-End Title Menu state (lane WAB-INT; **UNVERIFIED**).
+    pub fn front_end_menu(&self) -> &FrontEndMenuState {
+        &self.front_end_menu
+    }
+
+    /// Queues a Front-End Title Menu click action directly (for host tests without a window).
+    pub fn push_front_end_action(&mut self, action: FrontEndMenuAction) {
+        self.pending_front_end_actions.push(action);
+    }
+
+    /// Active pending cross-map Fast Travel transition request, if any (lane WAB-INT; **UNVERIFIED**).
+    pub fn pending_map_transition(&self) -> Option<&MapTransitionRequest> {
+        self.pending_map_transition.as_ref()
+    }
+
+    /// Active NPC dialog subtitle banner, if any (lane WAB-INT; **UNVERIFIED** host stand-in).
+    pub fn dialog_subtitle(&self) -> Option<&DialogSubtitleView> {
+        self.dialog_subtitle.as_ref()
+    }
+
+    /// Host-tracked player level persisted in OWSV v1 saves (lane WAB-INT; **UNVERIFIED**).
+    pub const fn player_level(&self) -> u32 {
+        self.player_level
+    }
+
+    /// Host-tracked player experience points persisted in OWSV v1 saves (lane WAB-INT; **UNVERIFIED**).
+    pub const fn player_experience(&self) -> i64 {
+        self.player_experience
+    }
+
+    /// Visited Fast Travel teleporter identifiers persisted in OWSV v1 saves (lane WAB-INT; **UNVERIFIED**).
+    pub fn visited_teleporters(&self) -> &[String] {
+        &self.visited_teleporters
+    }
+
+    /// Exports live `PlayWorld` progression, wallet, ammo pools, skills, Sanctuary mission status,
+    /// backpack capacity, active weapon slot, and visited teleporters into an `OWSV` v1
+    /// [`PlayerSaveGame`] snapshot (lane WAB-INT, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED** host stand-in).
+    pub fn export_host_save(&self, slot_id: u32, map_name: &str) -> PlayerSaveGame {
+        let level = self
+            .sanctuary_mission
+            .as_ref()
+            .map(|m| m.to_mission_log_view().player_level)
+            .unwrap_or(self.player_level)
+            .max(self.player_level)
+            .clamp(MIN_LEVEL, MAX_LEVEL);
+        let experience = self.player_experience.max(0);
+        let character_class = match self.front_end_menu.selected_class {
+            VaultHunterClass::Siren => "GD_Siren.Character.CharClass_Siren",
+            VaultHunterClass::Commando => "GD_Soldier.Character.CharClass_Soldier",
+            VaultHunterClass::Gunzerker => "GD_Mercenary.Character.CharClass_Mercenary",
+            VaultHunterClass::Assassin => "GD_Assassin.Character.CharClass_Assassin",
+            VaultHunterClass::Mechromancer => "GD_Tulip_Mechromancer.Character.CharClass_Mechromancer",
+            VaultHunterClass::Psycho => "GD_Lilac_Psycho.Character.CharClass_Psycho",
+        };
+        let mut save = PlayerSaveGame::new(slot_id);
+        save.schema_version = HOST_SESSION_VERSION;
+        save.character.character_class = character_class.to_string();
+        save.character.character_name =
+            self.front_end_menu.selected_class.display_name().to_string();
+        save.character.level = level;
+        save.character.experience = experience;
+        save.character.skill_points_unspent = self.saved_skill_points_unspent;
+        save.character.head_customization.clear();
+        save.character.skin_customization.clear();
+        save.wallet.money = self.player_money;
+        save.wallet.eridium = self.player_eridium;
+        save.wallet.seraph_crystals = 0;
+        save.wallet.torgue_tokens = 0;
+        save.ammo_pools = AMMO_POOL_KEYS
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                let cap = self.ammo_caps[i].max(0) as u32;
+                let cur = (self.ammo_reserves[i].max(0) as u32).min(cap);
+                SaveAmmoPool::new(*key, cur, cap, 0)
+            })
+            .collect();
+        save.skills = self.saved_skill_allocations.clone();
+        if let Some((stage, tracked)) = self
+            .sanctuary_mission
+            .as_ref()
+            .map(|m| (m.stage(), m.tracked()))
+            .or(self.saved_sanctuary_mission_state)
+        {
+            let (status, objective_progress) = match stage {
+                SanctuaryFireMissionStage::NotStarted => (SaveMissionStatus::NotStarted, vec![0, 0]),
+                SanctuaryFireMissionStage::GoToRange => (SaveMissionStatus::Active, vec![0, 0]),
+                SanctuaryFireMissionStage::KillTargetWithFire => (SaveMissionStatus::Active, vec![1, 0]),
+                SanctuaryFireMissionStage::ReadyToTurnIn => (SaveMissionStatus::ReadyToTurnIn, vec![1, 1]),
+                SanctuaryFireMissionStage::Complete => (SaveMissionStatus::Complete, vec![1, 1]),
+            };
+            let mut rec = SaveMissionRecord::default();
+            rec.mission_path = SANCTUARY_FIRE_MISSION_PATH.to_string();
+            rec.status = status;
+            rec.objective_progress = objective_progress;
+            rec.active_tracked = tracked;
+            save.missions.push(rec);
+        }
+        let clean_map = map_name.trim();
+        let last_map_name = if clean_map.is_empty() {
+            self.map_label.clone()
+        } else {
+            clean_map.to_string()
+        };
+        let active_weapon_slot = self
+            .loadout
+            .as_ref()
+            .map_or(0u8, |l| l.active_index().min(3) as u8);
+        let raw_play_time = self.saved_play_time_offset_sec + f64::from(self.sim_time_sec.max(0.0));
+        let play_time_seconds = if raw_play_time.is_finite() && raw_play_time >= 0.0 {
+            raw_play_time
+        } else {
+            0.0
+        };
+        save.world.last_map_name = last_map_name;
+        save.world.last_travel_station = self.last_travel_station.clone();
+        save.world.visited_teleporters = self.visited_teleporters.clone();
+        save.world.playthrough_index = 0;
+        save.world.backpack_capacity = self.inventory.capacity() as u32;
+        save.world.active_weapon_slot = active_weapon_slot;
+        save.world.play_time_seconds = play_time_seconds;
+        save.world.badass_rank = 0;
+        save.world.badass_tokens = 0;
+        save.normalize_for_load();
+        save
+    }
+
+    /// Restores `PlayWorld` progression, wallet, ammo pools, skills, Sanctuary mission status,
+    /// backpack capacity, active weapon slot, and visited teleporters from an `OWSV` v1
+    /// [`PlayerSaveGame`] following [`PlayerSaveGame::canonical_load_order`] (lane WAB-INT,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub fn import_host_save(&mut self, save: &PlayerSaveGame) {
+        let mut normalized = save.clone();
+        normalized.normalize_for_load();
+        for stage in PlayerSaveGame::canonical_load_order() {
+            match stage {
+                LoadStage::IdentityAndLevel => {
+                    if let Some(cls) = VaultHunterClass::ALL.iter().copied().find(|c| {
+                        c.character_class_path()
+                            .eq_ignore_ascii_case(normalized.character.character_class.trim())
+                            || c.class_title()
+                                .eq_ignore_ascii_case(normalized.character.character_class.trim())
+                            || c.display_name()
+                                .eq_ignore_ascii_case(normalized.character.character_class.trim())
+                    }) {
+                        self.front_end_menu.selected_class = cls;
+                    }
+                    self.player_level = normalized.character.level.clamp(MIN_LEVEL, MAX_LEVEL);
+                    self.player_experience = normalized.character.experience.max(0);
+                    self.saved_skill_points_unspent = normalized.character.skill_points_unspent;
+                    if let Some(mission) = self.sanctuary_mission.as_mut() {
+                        let xp_pct = ((self.player_experience.rem_euclid(1000)) / 10) as u8;
+                        mission.set_player_progression(self.player_level, xp_pct);
+                    }
+                    if let Some(hud) = self.last_hud.as_mut() {
+                        hud.exp_level = Some(self.player_level as i32);
+                    }
+                }
+                LoadStage::WalletAndSdu => {
+                    self.player_money = normalized.wallet.money;
+                    self.player_eridium = normalized.wallet.eridium;
+                    if normalized.world.backpack_capacity > 0 {
+                        let cap = (normalized.world.backpack_capacity as usize)
+                            .clamp(DEFAULT_BACKPACK_CAPACITY, MAX_BACKPACK_CAPACITY);
+                        if cap > self.inventory.capacity() {
+                            let _ = self.inventory.upgrade_capacity(cap - self.inventory.capacity());
+                        } else {
+                            self.inventory.capacity = cap;
+                        }
+                    }
+                }
+                LoadStage::Skills => {
+                    self.saved_skill_allocations = normalized.skills.clone();
+                    if let Some(bridge) = self.action_bridge.as_ref() {
+                        bridge.set_skill_allocations_to_ui(
+                            self.player_level,
+                            self.saved_skill_allocations.clone(),
+                        );
+                    }
+                }
+                LoadStage::EquippedAndBackpackItems => {
+                    let target_slot = usize::from(normalized.world.active_weapon_slot);
+                    if let Some(loadout) = self.loadout.as_mut()
+                        && target_slot < loadout.len()
+                    {
+                        loadout.select_key((target_slot + 1) as u8);
+                        if let Some(slot) = loadout.active_slot() {
+                            self.gun = slot.gun.clone();
+                            self.pending_gun_swap = Some(slot.gun.clone());
+                        }
+                    }
+                }
+                LoadStage::AmmoPools => {
+                    for pool in &normalized.ammo_pools {
+                        if let Some((idx, fam)) = ammo_pool_key_index(&pool.pool_key) {
+                            let cap = pool.max.min(i32::MAX as u32) as i32;
+                            let cur = pool.current.min(pool.max).min(i32::MAX as u32) as i32;
+                            if cap > 0 {
+                                self.ammo_caps[idx] = cap;
+                            }
+                            self.ammo_reserves[idx] = cur.clamp(0, self.ammo_caps[idx]);
+                            self.apply_ammo_reserve_to_loadout(fam);
+                        }
+                    }
+                }
+                LoadStage::MissionsAndObjectives => {
+                    if let Some(rec) = normalized
+                        .missions
+                        .iter()
+                        .find(|m| m.mission_path.eq_ignore_ascii_case(SANCTUARY_FIRE_MISSION_PATH))
+                    {
+                        let stage = match rec.status {
+                            SaveMissionStatus::NotStarted => SanctuaryFireMissionStage::NotStarted,
+                            SaveMissionStatus::Active => {
+                                if rec.objective_progress.first().copied().unwrap_or(0) >= 1 {
+                                    SanctuaryFireMissionStage::KillTargetWithFire
+                                } else {
+                                    SanctuaryFireMissionStage::GoToRange
+                                }
+                            }
+                            SaveMissionStatus::ReadyToTurnIn => SanctuaryFireMissionStage::ReadyToTurnIn,
+                            SaveMissionStatus::Complete => SanctuaryFireMissionStage::Complete,
+                        };
+                        self.saved_sanctuary_mission_state = Some((stage, rec.active_tracked));
+                        if let Some(mission) = self.sanctuary_mission.as_mut() {
+                            mission.force_stage(stage);
+                            mission.set_tracked(rec.active_tracked);
+                        }
+                    }
+                }
+                LoadStage::WorldAndTeleporters => {
+                    if !normalized.world.visited_teleporters.is_empty() {
+                        self.visited_teleporters = normalized.world.visited_teleporters.clone();
+                    }
+                    if !normalized.world.last_travel_station.trim().is_empty() {
+                        self.last_travel_station = normalized.world.last_travel_station.clone();
+                    }
+                    if normalized.world.play_time_seconds.is_finite()
+                        && normalized.world.play_time_seconds >= 0.0
+                    {
+                        self.saved_play_time_offset_sec = normalized.world.play_time_seconds;
+                    }
+                }
+            }
+        }
     }
 
     /// Populates `PlayWorld`'s Badass Rank / Challenges tab state from extracted `Startup.upk`
@@ -2701,46 +3251,70 @@ impl PlayWorld {
             });
         }
 
-        // Clean-room discovered station catalog using BL2 map/station object names
-        // (`AGENTS.md` rule 1 explicitly allows names of game objects; UNVERIFIED list order).
-        let locations = vec![
-            FastTravelLocationEntry {
-                id: "GD_FastTravelStations.GlacialIntro".to_string(),
-                display_name: "Claptrap's Place".to_string(),
-                outpost_name: "GlacialIntro".to_string(),
-                category: "Borderlands 2".to_string(),
-                is_current: false,
-                is_waypoint: false,
-                missions: Vec::new(),
-            },
-            FastTravelLocationEntry {
-                id: "GD_FastTravelStations.SouthernShelf".to_string(),
-                display_name: "Southern Shelf".to_string(),
-                outpost_name: "SouthernShelf".to_string(),
-                category: "Borderlands 2".to_string(),
-                is_current: false,
-                is_waypoint: false,
-                missions: Vec::new(),
-            },
-            FastTravelLocationEntry {
-                id: "GD_FastTravelStations.ThreeHornsDivide".to_string(),
-                display_name: "Three Horns Divide".to_string(),
-                outpost_name: "ThreeHornsDivide".to_string(),
-                category: "Borderlands 2".to_string(),
-                is_current: false,
-                is_waypoint: false,
-                missions: Vec::new(),
-            },
-            FastTravelLocationEntry {
-                id: "GD_FastTravelStations.Sanctuary".to_string(),
-                display_name: "Sanctuary".to_string(),
-                outpost_name: "Sanctuary".to_string(),
-                category: "Borderlands 2".to_string(),
-                is_current: true,
-                is_waypoint: true,
-                missions: sanctuary_missions,
-            },
-        ];
+        // Clean-room discovered station catalog: prefer live installed BL2 maps discovered from
+        // `CookedPCConsole` (`Startup.upk` + `*_P.upk`), falling back to clean-room station names
+        // when no cooked directory was attached (`AGENTS.md` rule 1; UNVERIFIED list order).
+        let locations: Vec<FastTravelLocationEntry> = if !self.installed_travel_destinations.is_empty() {
+            self.installed_travel_destinations
+                .iter()
+                .map(|dest| {
+                    let is_sanctuary = dest.map_package_name.eq_ignore_ascii_case("Sanctuary_P")
+                        || dest.station_id.eq_ignore_ascii_case("Sanctuary");
+                    FastTravelLocationEntry {
+                        id: dest.station_id.clone(),
+                        display_name: dest.display_name.clone(),
+                        outpost_name: dest.map_package_name.clone(),
+                        category: "Borderlands 2".to_string(),
+                        is_current: dest.is_current_map,
+                        is_waypoint: is_sanctuary && !sanctuary_missions.is_empty(),
+                        missions: if is_sanctuary {
+                            sanctuary_missions.clone()
+                        } else {
+                            Vec::new()
+                        },
+                    }
+                })
+                .collect()
+        } else {
+            vec![
+                FastTravelLocationEntry {
+                    id: "GD_FastTravelStations.GlacialIntro".to_string(),
+                    display_name: "Claptrap's Place".to_string(),
+                    outpost_name: "GlacialIntro".to_string(),
+                    category: "Borderlands 2".to_string(),
+                    is_current: false,
+                    is_waypoint: false,
+                    missions: Vec::new(),
+                },
+                FastTravelLocationEntry {
+                    id: "GD_FastTravelStations.SouthernShelf".to_string(),
+                    display_name: "Southern Shelf".to_string(),
+                    outpost_name: "SouthernShelf".to_string(),
+                    category: "Borderlands 2".to_string(),
+                    is_current: false,
+                    is_waypoint: false,
+                    missions: Vec::new(),
+                },
+                FastTravelLocationEntry {
+                    id: "GD_FastTravelStations.ThreeHornsDivide".to_string(),
+                    display_name: "Three Horns Divide".to_string(),
+                    outpost_name: "ThreeHornsDivide".to_string(),
+                    category: "Borderlands 2".to_string(),
+                    is_current: false,
+                    is_waypoint: false,
+                    missions: Vec::new(),
+                },
+                FastTravelLocationEntry {
+                    id: "GD_FastTravelStations.Sanctuary".to_string(),
+                    display_name: "Sanctuary".to_string(),
+                    outpost_name: "Sanctuary".to_string(),
+                    category: "Borderlands 2".to_string(),
+                    is_current: true,
+                    is_waypoint: true,
+                    missions: sanctuary_missions,
+                },
+            ]
+        };
         let sanctuary_idx = locations
             .iter()
             .position(|l| l.is_current)
@@ -2754,12 +3328,35 @@ impl PlayWorld {
             locations,
             status_note: None,
         };
+        self.push_audio_cue(PlayAudioCue::FastTravelOpen);
     }
 
     /// Executes a confirmed [`FastTravelAction`] from keyboard or `Bl2FastTravelMovieDriver` mouse input.
     fn execute_fast_travel_action(&mut self, action: FastTravelAction) {
         match action {
-            FastTravelAction::Travel { .. } => {
+            FastTravelAction::Travel {
+                location_id,
+                outpost_name,
+                ..
+            } => {
+                let planned = if let Some(cooked) = self.cooked_dir.as_deref() {
+                    match plan_fast_travel_transition(
+                        &self.map_label,
+                        &location_id,
+                        &outpost_name,
+                        cooked,
+                    ) {
+                        Ok(req) => Some(req),
+                        Err(err) => {
+                            self.fast_travel_menu.status_note = Some(err);
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                self.pending_map_transition = planned.filter(|req| !req.is_same_map);
                 self.fast_travel_menu.open = false;
                 self.fast_travel_menu.status_note = None;
                 if self.vendors.is_open() {
@@ -2768,8 +3365,9 @@ impl PlayWorld {
                 if self.inventory.is_open() {
                     let _ = self.inventory.close();
                 }
-                // Trigger cobalt-blue New-U hyperspace wormhole tunnel -> 3rd-person `ReMaterializing`
-                // arrival at Sanctuary's Fast Travel station with zero death fee (UNVERIFIED).
+                // Trigger cobalt-blue New-U hyperspace wormhole tunnel -> either cross-map handoff
+                // (`pending_map_transition.is_some()`) or 3rd-person `ReMaterializing` arrival at
+                // this map's Fast Travel station with zero death fee (UNVERIFIED).
                 self.fast_travel_tunnel_sec = Some(0.0);
                 self.fast_travel_arrival_no_fee = true;
                 self.fire = false;
@@ -3589,12 +4187,58 @@ impl PlayWorld {
     // ------------------------------------------------------------------------------------ Sanctuary slice & host down helpers
 
     const STATUS_TOAST_DURATION_SEC: f32 = 3.5;
+    const DIALOG_SUBTITLE_DURATION_SEC: f32 = 4.0;
 
     fn set_status_toast(&mut self, text: impl Into<String>) {
         let text = text.into();
         if !text.trim().is_empty() {
             self.status_toast = Some((text, Self::STATUS_TOAST_DURATION_SEC));
         }
+    }
+
+    /// Sets a neutral own-words host stand-in NPC dialog subtitle (`UNVERIFIED`, zero game prose; `AGENTS.md` rule 1).
+    fn set_dialog_subtitle(&mut self, speaker: impl Into<String>, line: impl Into<String>, duration_sec: f32) {
+        let line = line.into();
+        if !line.trim().is_empty() && duration_sec.is_finite() && duration_sec > 0.0 {
+            self.dialog_subtitle = Some(DialogSubtitleView::new(speaker, line, duration_sec));
+        }
+    }
+
+    fn push_audio_cue(&mut self, cue: PlayAudioCue) {
+        if self.pending_extra_audio_cues.len() < 64 {
+            self.pending_extra_audio_cues.push(cue);
+        }
+    }
+
+    fn active_card_element_and_status(&self) -> (RangeDamageElement, f64, f32) {
+        let profile = self.gun.effective_firing_profile();
+        let slot = self.loadout.as_ref().and_then(PlayLoadout::active_slot);
+        let elem = if profile.element != DamageElement::Normal {
+            weapon_element_to_range(profile.element)
+        } else {
+            RangeDamageElement::from_card_element(slot.and_then(|s| s.card_element.as_deref()))
+        };
+        let (dps, chance) = if let Some(spec) = profile.status {
+            (spec.dps, normalize_card_status_chance(spec.base_chance as f32))
+        } else if let Some(s) = slot {
+            (
+                s.card_status_dps.map_or(0.0, f64::from),
+                s.card_status_chance.map_or(0.0, normalize_card_status_chance),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        (elem, dps, chance)
+    }
+
+    fn active_vfx_element(&self) -> Option<VfxElement> {
+        let profile = self.gun.effective_firing_profile();
+        if profile.element != DamageElement::Normal {
+            return Some(weapon_element_to_vfx(profile.element));
+        }
+        let slot = self.loadout.as_ref().and_then(PlayLoadout::active_slot)?;
+        let range_elem = RangeDamageElement::from_card_element(slot.card_element.as_deref());
+        Some(range_element_to_vfx(range_elem))
     }
 
     fn is_sanctuary_range_target(&self, path: &str) -> bool {
@@ -3614,7 +4258,8 @@ impl PlayWorld {
     fn spawn_default_range_targets(&mut self) {
         let (dummy_loc, skirmisher_loc) = self.default_range_spawn_locations();
         self.sanctuary_range.spawn_target_dummy(dummy_loc);
-        self.sanctuary_range.spawn_hostile_skirmisher(skirmisher_loc);
+        self.sanctuary_range
+            .spawn_combatant(SanctuaryRangeCombatant::new_hostile_skirmisher(skirmisher_loc).with_shield(80.0));
     }
 
     fn ensure_default_range_targets(&mut self) {
@@ -3633,7 +4278,8 @@ impl PlayWorld {
             .iter()
             .any(|c| c.id == RANGE_SKIRMISHER_ID && c.alive);
         if !has_alive_skirmisher {
-            self.sanctuary_range.spawn_hostile_skirmisher(skirmisher_loc);
+            self.sanctuary_range
+                .spawn_combatant(SanctuaryRangeCombatant::new_hostile_skirmisher(skirmisher_loc).with_shield(80.0));
         }
     }
 
@@ -3720,20 +4366,16 @@ impl PlayWorld {
     fn handle_range_kill_event(&mut self, ev: RangeKillEvent) {
         self.mark_snapshot_dead_if_needed(&ev.path);
         self.maybe_trigger_sweet_release_heal(&ev.path);
+        self.push_audio_cue(PlayAudioCue::EnemyDeath);
         if let Some(mission) = self.sanctuary_mission.as_mut()
             && mission.on_range_target_killed(ev.was_fire)
         {
+            self.push_audio_cue(PlayAudioCue::MissionObjective);
             self.set_status_toast("Objective Complete - Return to Marcus");
         }
         self.maybe_trigger_host_second_wind();
         if ev.spawn_loot_drop {
             self.spawn_range_weapon_drop(ev.location);
-        }
-    }
-
-    fn forward_sanctuary_range_damage(&mut self, path: &str, damage: f64, was_fire: bool) {
-        if let Some(ev) = self.sanctuary_range.apply_damage_by_path(path, damage, was_fire) {
-            self.handle_range_kill_event(ev);
         }
     }
 
@@ -3745,19 +4387,32 @@ impl PlayWorld {
         status_toast: String,
     ) {
         self.player_money = self.player_money.saturating_add(reward_credits);
-        if reward_xp > 0
-            && let Some(mission) = self.sanctuary_mission.as_mut()
-        {
-            let cur = mission.to_mission_log_view();
-            let add_pct = ((reward_xp / 10).max(15)).min(100);
-            let total_pct = u32::from(cur.xp_percent).saturating_add(add_pct);
-            let next_level = cur.player_level.max(1).saturating_add(total_pct / 100);
-            let next_pct = (total_pct % 100) as u8;
-            mission.set_player_progression(next_level, next_pct);
+        if reward_xp > 0 {
+            self.player_experience = self.player_experience.saturating_add(i64::from(reward_xp));
+            if let Some(mission) = self.sanctuary_mission.as_mut() {
+                let cur = mission.to_mission_log_view();
+                let add_pct = ((reward_xp / 10).max(15)).min(100);
+                let total_pct = u32::from(cur.xp_percent).saturating_add(add_pct);
+                let next_level = cur
+                    .player_level
+                    .max(self.player_level)
+                    .max(1)
+                    .saturating_add(total_pct / 100)
+                    .clamp(MIN_LEVEL, MAX_LEVEL);
+                let next_pct = (total_pct % 100) as u8;
+                self.player_level = next_level;
+                mission.set_player_progression(next_level, next_pct);
+            }
         }
         if let Some(drop_pos) = reward_drop_pos {
             self.spawn_range_weapon_drop(drop_pos);
         }
+        self.push_audio_cue(PlayAudioCue::MissionComplete);
+        self.set_dialog_subtitle(
+            "Marcus",
+            "Good shooting. Here is your payout for completing the training drill.",
+            Self::DIALOG_SUBTITLE_DURATION_SEC,
+        );
         self.set_status_toast(status_toast);
     }
 
@@ -3775,6 +4430,12 @@ impl PlayWorld {
             let title = mission.mission_title().to_string();
             self.ensure_default_range_targets();
             self.sync_sanctuary_range_snapshots();
+            self.push_audio_cue(PlayAudioCue::MissionAccept);
+            self.set_dialog_subtitle(
+                "Marcus",
+                "Head to the firing range and test your weapon on the target.",
+                Self::DIALOG_SUBTITLE_DURATION_SEC,
+            );
             self.set_status_toast(format!("Mission Accepted: {title}"));
         }
         if actions.mission_go_range
@@ -3787,6 +4448,12 @@ impl PlayWorld {
             mission.force_stage(SanctuaryFireMissionStage::KillTargetWithFire);
             self.ensure_default_range_targets();
             self.sync_sanctuary_range_snapshots();
+            self.push_audio_cue(PlayAudioCue::MissionObjective);
+            self.set_dialog_subtitle(
+                "Marcus",
+                "You are at the range. Take down the target to complete the drill.",
+                Self::DIALOG_SUBTITLE_DURATION_SEC,
+            );
             self.set_status_toast("Firing Range Reached - Defeat Target");
         }
         if actions.mission_kill_target {
@@ -4101,6 +4768,8 @@ impl PlayWorld {
         ];
         let mut discarded_impacts = Vec::new();
         if helios_rank > 0 {
+            self.pending_elemental_bursts
+                .push((orb_position, VfxElement::Fire, 180.0));
             let rank = f64::from(helios_rank);
             let burst = DirectHitEvent {
                 projectile_id: 0,
@@ -4124,21 +4793,52 @@ impl PlayWorld {
             self.apply_direct_hit(step, &burst, None, &mut discarded_impacts);
         }
         if ruin_rank > 0 {
+            self.pending_elemental_bursts
+                .push((orb_position, VfxElement::Fire, 160.0));
+            self.pending_elemental_bursts
+                .push((orb_position, VfxElement::Shock, 190.0));
+            self.pending_elemental_bursts
+                .push((orb_position, VfxElement::Corrosive, 210.0));
+            self.pending_elemental_bursts
+                .push((orb_position, VfxElement::Slag, 230.0));
             let rank = f64::from(ruin_rank);
-            // Apply Slag, Shock, and Corrosive status effects plus a bounded Slag lock burst (UNVERIFIED stand-in).
-            for (elem, dps) in [
-                (DamageElement::Slag, 0.0),
-                (DamageElement::Shock, 10.0 * rank),
-                (DamageElement::Corrosive, 10.0 * rank),
-            ] {
-                let spec = StatusEffectSpec {
-                    element: elem,
-                    dps,
-                    duration_s: default_status_duration_s(elem),
-                    base_chance: 1.0,
-                };
-                self.status_tracker
-                    .roll_and_apply(target, spec, 1.0, 1.0, None, &mut self.loadout_rng);
+            if self.is_sanctuary_range_target(target_path) {
+                for (elem, dps) in [
+                    (RangeDamageElement::Slag, 0.0),
+                    (RangeDamageElement::Shock, 10.0 * rank),
+                    (RangeDamageElement::Corrosive, 10.0 * rank),
+                ] {
+                    let _ = self.sanctuary_range.apply_elemental_damage(
+                        target_path,
+                        5.0 * rank,
+                        elem,
+                        false,
+                        dps,
+                        1.0,
+                        Some(point),
+                    );
+                }
+                let tbl = self.sanctuary_range.pawn_health_table();
+                self.target_registry.sync_range_health(&tbl);
+                for ev in self.sanctuary_range.drain_kill_events() {
+                    self.handle_range_kill_event(ev);
+                }
+            } else {
+                // Apply Slag, Shock, and Corrosive status effects for non-range targets (UNVERIFIED stand-in).
+                for (elem, dps) in [
+                    (DamageElement::Slag, 0.0),
+                    (DamageElement::Shock, 10.0 * rank),
+                    (DamageElement::Corrosive, 10.0 * rank),
+                ] {
+                    let spec = StatusEffectSpec {
+                        element: elem,
+                        dps,
+                        duration_s: default_status_duration_s(elem),
+                        base_chance: 1.0,
+                    };
+                    self.status_tracker
+                        .roll_and_apply(target, spec, 1.0, 1.0, None, &mut self.loadout_rng);
+                }
             }
             let burst = DirectHitEvent {
                 projectile_id: 0,
@@ -4624,6 +5324,9 @@ impl PlayWorld {
     /// ground height when Phaselock finishes (only when `GameplayWorld` did not already lift the pawn itself).
     fn sync_host_phaselock_lift(&mut self, vm_lifted: bool) {
         if self.phaselock_play.is_active() {
+            if let Some((locked_path, _)) = self.locked_phaselock_enemy.as_ref() {
+                self.sanctuary_range.set_phaselocked(locked_path, true);
+            }
             if !vm_lifted
                 && let (Some((locked_path, _)), Some(orb_pos)) =
                     (&self.locked_phaselock_enemy, self.phaselock_play.orb_position)
@@ -4634,12 +5337,14 @@ impl PlayWorld {
             }
         } else {
             self.sweet_release_triggered = false;
-            if let Some((locked_path, orig_z)) = self.locked_phaselock_enemy.take()
-                && self.gameplay.is_none()
-                && let Some(snaps) = self.last_pawn_snapshots.as_mut()
-                && let Some(snap) = snaps.iter_mut().find(|s| s.actor.path == locked_path)
-            {
-                snap.actor.location[2] = orig_z;
+            if let Some((locked_path, orig_z)) = self.locked_phaselock_enemy.take() {
+                self.sanctuary_range.set_phaselocked(&locked_path, false);
+                if self.gameplay.is_none()
+                    && let Some(snaps) = self.last_pawn_snapshots.as_mut()
+                    && let Some(snap) = snaps.iter_mut().find(|s| s.actor.path == locked_path)
+                {
+                    snap.actor.location[2] = orig_z;
+                }
             }
         }
     }
@@ -5071,6 +5776,93 @@ impl PlayWorld {
             PauseMenuAction::QuitToDesktop => {
                 self.pause_menu.open = false;
                 self.pause_menu.status_note = None;
+                if let Some(bridge) = self.action_bridge.as_ref() {
+                    let save = self.export_host_save(self.save_slot_id.unwrap_or(0), &self.map_label);
+                    bridge.set_session_save(save);
+                }
+                self.quit_requested = true;
+            }
+        }
+    }
+
+    /// Applies a confirmed [`FrontEndMenuAction`] from keyboard or `Bl2PauseMovieDriver` mouse clicks
+    /// (lane WAB-INT, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    fn execute_front_end_action(&mut self, action: FrontEndMenuAction) {
+        match action {
+            FrontEndMenuAction::ContinueSession { .. } => {
+                if let Some(save) = self.pending_continue_save.take() {
+                    self.import_host_save(&save);
+                }
+                self.front_end_menu.open = false;
+                self.front_end_menu.status_hint = None;
+                self.entered_live_play = true;
+                self.fire = false;
+                self.fire_latched = false;
+                self.jump = false;
+                self.turn = (0, 0);
+                self.ads_held = false;
+                self.interact_held = false;
+                if let Some(bridge) = self.action_bridge.as_ref() {
+                    bridge.request_grab_restore();
+                }
+            }
+            FrontEndMenuAction::StartNewGame { .. } => {
+                self.pending_continue_save = None;
+                self.front_end_menu.open = false;
+                self.front_end_menu.status_hint = None;
+                self.entered_live_play = true;
+                self.fire = false;
+                self.fire_latched = false;
+                self.jump = false;
+                self.turn = (0, 0);
+                self.ads_held = false;
+                self.interact_held = false;
+                if let Some(bridge) = self.action_bridge.as_ref() {
+                    bridge.request_grab_restore();
+                }
+            }
+            FrontEndMenuAction::OpenSelectCharacter => {
+                self.front_end_menu.page = FrontEndPage::SelectCharacter;
+                self.front_end_menu.selected_index = VaultHunterClass::ALL
+                    .iter()
+                    .position(|c| *c == self.front_end_menu.selected_class)
+                    .unwrap_or(0);
+            }
+            FrontEndMenuAction::SelectVaultHunter { class } => {
+                self.front_end_menu.selected_class = class;
+                self.front_end_menu.status_hint = Some(if class.playable_in_vertical_slice() {
+                    format!(
+                        "Selected {} ({} - {})",
+                        class.display_name(),
+                        class.class_title(),
+                        class.action_skill_name(),
+                    )
+                } else {
+                    format!(
+                        "{} ({}) preview only in vertical slice",
+                        class.display_name(),
+                        class.class_title(),
+                    )
+                });
+            }
+            FrontEndMenuAction::OpenOptions => {
+                self.front_end_menu.page = FrontEndPage::Options;
+                self.front_end_menu.selected_index = 0;
+            }
+            FrontEndMenuAction::ToggleFastWarpRespawn => {
+                let new_mode = self.host_down.toggle_speed_mode();
+                let is_fast = new_mode == RespawnSpeedMode::FastWarp;
+                self.front_end_menu.fast_warp_respawn = is_fast;
+                self.pause_menu.fast_warp_respawn = is_fast;
+            }
+            FrontEndMenuAction::BackToMain => {
+                self.front_end_menu.page = FrontEndPage::Main;
+                self.front_end_menu.move_selection(0);
+            }
+            FrontEndMenuAction::Quit => {
+                self.front_end_menu.open = false;
+                // Do not export/overwrite a save slot when quitting straight from the Front-End
+                // without ever entering live play; if live play was already entered, `Drop` persists it.
                 self.quit_requested = true;
             }
         }
@@ -5279,7 +6071,76 @@ impl PlayWorld {
             .target_registry
             .alive_target_info(target)
             .is_some_and(|(name, _, _)| self.is_sanctuary_range_target(&name));
-        let vm_backed = !is_range_target && self.gameplay.is_some() && self.target_registry.is_from_snapshot(target);
+        if is_range_target
+            && let Some((name, _, _)) = self.target_registry.alive_target_info(target)
+        {
+            let (card_elem, card_dps, card_chance) = self.active_card_element_and_status();
+            let range_elem = if hit.element != DamageElement::Normal {
+                weapon_element_to_range(hit.element)
+            } else {
+                card_elem
+            };
+            let headshot = self
+                .sanctuary_range
+                .combatants()
+                .iter()
+                .find(|c| c.id == name)
+                .is_some_and(|c| is_headshot_hit(c, hit.point));
+            let is_crit = hit.is_crit || headshot;
+            let (status_dps, status_chance) = if let Some(spec) = scaled_status {
+                (spec.dps, normalize_card_status_chance(spec.base_chance as f32))
+            } else {
+                (card_dps, card_chance)
+            };
+            // Scale critical bonus by Maya's live skill crit multiplier (`apply_elemental_damage` applies base 2.0x).
+            let raw_scaled = if is_crit && crit_skill_mult.is_finite() && crit_skill_mult > 0.0 {
+                hit.damage * crit_skill_mult
+            } else {
+                hit.damage
+            };
+            if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
+                &name,
+                raw_scaled,
+                range_elem,
+                is_crit,
+                status_dps,
+                status_chance,
+                Some(hit.point),
+            ) {
+                let tbl = self.sanctuary_range.pawn_health_table();
+                self.target_registry.sync_range_health(&tbl);
+                {
+                    let mut stats = self.stats.borrow_mut();
+                    stats.combat_hits = stats.combat_hits.saturating_add(1);
+                    if dmg_ev.killed {
+                        stats.combat_kills = stats.combat_kills.saturating_add(1);
+                    }
+                }
+                if dmg_ev.is_critical {
+                    self.push_audio_cue(PlayAudioCue::CritHit);
+                } else {
+                    self.push_audio_cue(PlayAudioCue::EnemyHit);
+                }
+                for kill_ev in self.sanctuary_range.drain_kill_events() {
+                    self.handle_range_kill_event(kill_ev);
+                }
+                if dmg_ev.killed {
+                    self.status_tracker.clear_target(target);
+                }
+                self.push_damage_event(ProjectileDamageEvent {
+                    step,
+                    target,
+                    target_name: name,
+                    kind: ProjectileDamageKind::Direct,
+                    element: hit.element,
+                    damage: f64::from(dmg_ev.amount),
+                    is_crit: dmg_ev.is_critical,
+                    killed: dmg_ev.killed,
+                });
+            }
+            return;
+        }
+        let vm_backed = self.gameplay.is_some() && self.target_registry.is_from_snapshot(target);
         if vm_backed {
             if !(final_dmg.is_finite() && final_dmg > 0.0) {
                 return;
@@ -5293,7 +6154,13 @@ impl PlayWorld {
                 });
                 let hp_after = (hp_before - final_dmg).max(0.0);
                 let predicted_killed = hp_before > 0.0 && hp_after <= 0.0;
+                if hit.is_crit {
+                    self.push_audio_cue(PlayAudioCue::CritHit);
+                } else {
+                    self.push_audio_cue(PlayAudioCue::EnemyHit);
+                }
                 if predicted_killed {
+                    self.push_audio_cue(PlayAudioCue::EnemyDeath);
                     self.maybe_trigger_sweet_release_heal(&name);
                 }
                 if let Some(spec) = scaled_status {
@@ -5332,10 +6199,13 @@ impl PlayWorld {
                     stats.combat_kills = stats.combat_kills.saturating_add(1);
                 }
             }
-            if is_range_target {
-                self.forward_sanctuary_range_damage(&name, final_dmg, hit.element == DamageElement::Fire);
+            if hit.is_crit {
+                self.push_audio_cue(PlayAudioCue::CritHit);
+            } else {
+                self.push_audio_cue(PlayAudioCue::EnemyHit);
             }
             if killed {
+                self.push_audio_cue(PlayAudioCue::EnemyDeath);
                 self.status_tracker.clear_target(target);
                 self.mark_snapshot_dead_if_needed(&name);
                 self.maybe_trigger_sweet_release_heal(&name);
@@ -5384,7 +6254,54 @@ impl PlayWorld {
             .target_registry
             .alive_target_info(hit.target)
             .is_some_and(|(name, _, _)| self.is_sanctuary_range_target(&name));
-        let vm_backed = !is_range_target && self.gameplay.is_some() && self.target_registry.is_from_snapshot(hit.target);
+        if is_range_target
+            && let Some((name, _, _)) = self.target_registry.alive_target_info(hit.target)
+        {
+            let range_elem = weapon_element_to_range(hit.element);
+            let (status_dps, status_chance) = if let Some(spec) = scaled_status {
+                (spec.dps, normalize_card_status_chance(spec.base_chance as f32))
+            } else {
+                (0.0, 0.0)
+            };
+            if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
+                &name,
+                hit.damage,
+                range_elem,
+                false,
+                status_dps,
+                status_chance,
+                None,
+            ) {
+                let tbl = self.sanctuary_range.pawn_health_table();
+                self.target_registry.sync_range_health(&tbl);
+                {
+                    let mut stats = self.stats.borrow_mut();
+                    stats.combat_hits = stats.combat_hits.saturating_add(1);
+                    if dmg_ev.killed {
+                        stats.combat_kills = stats.combat_kills.saturating_add(1);
+                    }
+                }
+                self.push_audio_cue(PlayAudioCue::EnemyHit);
+                for kill_ev in self.sanctuary_range.drain_kill_events() {
+                    self.handle_range_kill_event(kill_ev);
+                }
+                if dmg_ev.killed {
+                    self.status_tracker.clear_target(hit.target);
+                }
+                self.push_damage_event(ProjectileDamageEvent {
+                    step,
+                    target: hit.target,
+                    target_name: name,
+                    kind: ProjectileDamageKind::Splash,
+                    element: hit.element,
+                    damage: f64::from(dmg_ev.amount),
+                    is_crit: false,
+                    killed: dmg_ev.killed,
+                });
+            }
+            return;
+        }
+        let vm_backed = self.gameplay.is_some() && self.target_registry.is_from_snapshot(hit.target);
         if vm_backed {
             if !(final_dmg.is_finite() && final_dmg > 0.0) {
                 return;
@@ -5442,10 +6359,8 @@ impl PlayWorld {
                     stats.combat_kills = stats.combat_kills.saturating_add(1);
                 }
             }
-            if is_range_target {
-                self.forward_sanctuary_range_damage(&name, final_dmg, hit.element == DamageElement::Fire);
-            }
             if killed {
+                self.push_audio_cue(PlayAudioCue::EnemyDeath);
                 self.status_tracker.clear_target(hit.target);
                 self.mark_snapshot_dead_if_needed(&name);
                 self.maybe_trigger_sweet_release_heal(&name);
@@ -5541,7 +6456,23 @@ impl PlayWorld {
                 }
             }
             if is_range_target {
-                self.forward_sanctuary_range_damage(&name, final_dmg, tick.element == DamageElement::Fire);
+                let range_elem = weapon_element_to_range(tick.element);
+                // Pass raw `tick.damage` because `sanctuary_range.apply_elemental_damage` applies
+                // Slag and elemental surface multipliers internally (avoiding double-multiplied DoTs).
+                let _ = self.sanctuary_range.apply_elemental_damage(
+                    &name,
+                    tick.damage,
+                    range_elem,
+                    false,
+                    0.0,
+                    0.0,
+                    None,
+                );
+                let tbl = self.sanctuary_range.pawn_health_table();
+                self.target_registry.sync_range_health(&tbl);
+                for kill_ev in self.sanctuary_range.drain_kill_events() {
+                    self.handle_range_kill_event(kill_ev);
+                }
             }
             if killed {
                 self.status_tracker.clear_target(tick.target);
@@ -5802,12 +6733,20 @@ impl Simulation for PlayWorld {
         for command in commands {
             match command {
                 HostCommand::Resized { width, height } => self.viewport = (*width, *height),
+                HostCommand::CloseRequested => {
+                    if self.entered_live_play
+                        && let Some(bridge) = self.action_bridge.as_ref()
+                    {
+                        let save =
+                            self.export_host_save(self.save_slot_id.unwrap_or(0), &self.map_label);
+                        bridge.set_session_save(save);
+                    }
+                }
                 HostCommand::Play(input) => {
                     saw_play_input = true;
                     self.hear(input);
                 }
                 HostCommand::PlayActions(actions) => self.hear_actions(*actions),
-                _ => {}
             }
         }
         if let Some(bridge) = self.action_bridge.as_ref() {
@@ -5815,11 +6754,18 @@ impl Simulation for PlayWorld {
             let mouse_cmds = bridge.take_inventory_mouse();
             let vendor_clicks = bridge.take_vendor_clicks();
             let pause_clicks = bridge.take_pause_clicks();
+            let fe_actions = bridge.take_front_end_actions();
+            let fe_hover = bridge.take_front_end_hover();
             let ft_actions = bridge.take_fast_travel_actions();
             let ft_hover = bridge.take_fast_travel_hover();
             let skill_mods = bridge.take_skill_modifiers();
+            if let Some((unspent, allocs)) = bridge.take_skill_allocations_from_ui() {
+                self.saved_skill_points_unspent = unspent;
+                self.saved_skill_allocations = allocs;
+            }
             if self.fly.is_none() && self.script.is_none() {
-                let modal_open = self.vendors.is_open()
+                let modal_open = self.front_end_menu.open
+                    || self.vendors.is_open()
                     || self.inventory.is_open()
                     || self.pause_menu.open
                     || self.fast_travel_menu.open
@@ -5844,6 +6790,17 @@ impl Simulation for PlayWorld {
             }
             if !pause_clicks.is_empty() && self.fly.is_none() {
                 self.pending_pause_clicks.extend(pause_clicks);
+            }
+            if !fe_actions.is_empty() && self.fly.is_none() {
+                self.pending_front_end_actions.extend(fe_actions);
+            }
+            if let Some(hover_idx) = fe_hover
+                && self.front_end_menu.open
+                && self.fly.is_none()
+                && hover_idx < self.front_end_menu.entry_count()
+                && !self.front_end_menu.is_entry_disabled(hover_idx)
+            {
+                self.front_end_menu.selected_index = hover_idx;
             }
             if !ft_actions.is_empty() && self.fly.is_none() {
                 self.pending_fast_travel_actions.extend(ft_actions);
@@ -5913,7 +6870,62 @@ impl Simulation for PlayWorld {
             let inv_mouse_cmds = std::mem::take(&mut self.pending_inv_mouse);
             let vendor_clicks = std::mem::take(&mut self.pending_vendor_clicks);
             let pause_clicks = std::mem::take(&mut self.pending_pause_clicks);
+            let fe_actions = std::mem::take(&mut self.pending_front_end_actions);
             let ft_actions = std::mem::take(&mut self.pending_fast_travel_actions);
+
+            if actions.front_end_open && self.fly.is_none() {
+                self.pause_menu.open = false;
+                self.fast_travel_menu.open = false;
+                if self.vendors.is_open() {
+                    let _ = self.vendors.close();
+                }
+                if self.inventory.is_open() {
+                    let _ = self.inventory.close();
+                }
+                self.front_end_menu.open = true;
+                self.front_end_menu.page = FrontEndPage::Main;
+                self.front_end_menu.move_selection(0);
+            }
+
+            // Interaction priority #-1: Front-End Main Menu / Character Select (`TitleMenusClik.swf`)
+            // pauses live play cleanly and routes Up/Down/W/S/Enter/Escape + mouse clicks (lane WAB-INT; UNVERIFIED).
+            if self.front_end_menu.open && self.fly.is_none() {
+                self.fire = false;
+                self.fire_latched = false;
+                self.turn = (0, 0);
+                self.ads_held = false;
+                self.interact_held = false;
+                for fe_act in fe_actions {
+                    if !self.front_end_menu.open {
+                        break;
+                    }
+                    self.execute_front_end_action(fe_act);
+                }
+                if self.front_end_menu.open {
+                    if ui_cancel {
+                        if let Some(act) = self.front_end_menu.back() {
+                            self.execute_front_end_action(act);
+                        }
+                    } else {
+                        if ui_nav != 0 {
+                            self.front_end_menu.move_selection(ui_nav);
+                        }
+                        if (ui_confirm || ui_skill_confirm)
+                            && let Some(act) = self.front_end_menu.activate_selected()
+                        {
+                            self.execute_front_end_action(act);
+                        }
+                    }
+                }
+                self.accumulator -= dt;
+                taken += 1;
+                if let (Some(segment), Some(cursor)) = (segment, &self.script)
+                    && cursor.at_segment_end()
+                {
+                    self.report_segments_before(segment.saturating_add(1));
+                }
+                continue;
+            }
 
             // Interaction priority #0: Pause Menu pauses combat, movement, and FFYL stepping cleanly
             // while still consuming Escape/W/S/Up/Down/Enter/Space/clicks and scripted `pause` toggles.
@@ -5982,6 +6994,12 @@ impl Simulation for PlayWorld {
                 *rem -= DEFAULT_STEP_SECONDS;
                 if !rem.is_finite() || *rem <= 0.0 {
                     self.status_toast = None;
+                }
+            }
+            if let Some(sub) = self.dialog_subtitle.as_mut() {
+                sub.remaining_sec -= DEFAULT_STEP_SECONDS;
+                if !sub.remaining_sec.is_finite() || sub.remaining_sec <= 0.0 {
+                    self.dialog_subtitle = None;
                 }
             }
 
@@ -6441,6 +7459,7 @@ impl Simulation for PlayWorld {
                                 }
                                 if ui_confirm || ui_skill_confirm {
                                     frame_status_menu_actions.push(StatusMenuAction::SkillSpend);
+                                    self.push_audio_cue(PlayAudioCue::SkillSpend);
                                 }
                                 if reload_pressed {
                                     frame_status_menu_actions.push(StatusMenuAction::SkillRespec);
@@ -6524,6 +7543,7 @@ impl Simulation for PlayWorld {
                 }
                 if script_skill_spend {
                     frame_status_menu_actions.push(StatusMenuAction::SkillSpend);
+                    self.push_audio_cue(PlayAudioCue::SkillSpend);
                 }
                 if script_skill_respec {
                     frame_status_menu_actions.push(StatusMenuAction::SkillRespec);
@@ -6564,22 +7584,42 @@ impl Simulation for PlayWorld {
             self.sync_host_down_constraints();
 
             // Advance voluntary Fast Travel blue wormhole tunnel (`0.55 s` FastWarp or `1.8 s` ClassicBl2
-            // -> 3rd-person `ReMaterializing` at station; Wave 2 Q4, UNVERIFIED).
+            // -> cross-map transition handoff or 3rd-person `ReMaterializing` at station; Wave 2 Q4 / WAB-INT, UNVERIFIED).
             if let Some(elapsed) = self.fast_travel_tunnel_sec.as_mut() {
                 *elapsed += DEFAULT_STEP_SECONDS;
                 let ft_dur = self.host_down.speed_mode().travel_tunnel_duration_sec();
                 if *elapsed >= ft_dur {
                     self.fast_travel_tunnel_sec = None;
-                    let (station_loc, exit_loc, exit_rot) = self.select_respawn_exit_pose(
-                        [
-                            self.spawn_location[0] as f32,
-                            self.spawn_location[1] as f32,
-                            self.spawn_location[2] as f32,
-                        ],
-                        self.spawn_rotation,
-                    );
-                    self.teleport_to_rerez_exit(station_loc, exit_loc, exit_rot);
-                    self.host_down.force_rerez_stage();
+                    if let Some(req) = self.pending_map_transition.clone() {
+                        if !self
+                            .visited_teleporters
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case(&req.target_station_id))
+                        {
+                            self.visited_teleporters.push(req.target_station_id.clone());
+                        }
+                        self.last_travel_station = req.target_station_id.clone();
+                        let carryover = self.export_host_save(
+                            self.save_slot_id.unwrap_or(0),
+                            &req.target_map_name,
+                        );
+                        if let Some(bridge) = self.action_bridge.as_ref() {
+                            bridge.set_session_save(carryover);
+                            bridge.set_map_transition(req);
+                        }
+                        self.quit_requested = true;
+                    } else {
+                        let (station_loc, exit_loc, exit_rot) = self.select_respawn_exit_pose(
+                            [
+                                self.spawn_location[0] as f32,
+                                self.spawn_location[1] as f32,
+                                self.spawn_location[2] as f32,
+                            ],
+                            self.spawn_rotation,
+                        );
+                        self.teleport_to_rerez_exit(station_loc, exit_loc, exit_rot);
+                        self.host_down.force_rerez_stage();
+                    }
                 }
             }
             if self.is_in_respawn_cinematic() && self.fly.is_none() {
@@ -7016,6 +8056,19 @@ impl Simulation for PlayWorld {
                     self.mover.location,
                     player_alive_for_range,
                 );
+                let dot_kills = self.sanctuary_range.drain_kill_events();
+                if !dot_kills.is_empty() {
+                    let tbl = self.sanctuary_range.pawn_health_table();
+                    self.target_registry.sync_range_health(&tbl);
+                    {
+                        let mut stats = self.stats.borrow_mut();
+                        stats.combat_kills =
+                            stats.combat_kills.saturating_add(dot_kills.len() as u64);
+                    }
+                    for kill_ev in dot_kills {
+                        self.handle_range_kill_event(kill_ev);
+                    }
+                }
                 for atk in attacks {
                     let hp_before = self.host_health;
                     let ev = self.host_down.apply_incoming_damage(
@@ -7157,6 +8210,12 @@ impl Simulation for PlayWorld {
                 if entered_range {
                     self.ensure_default_range_targets();
                     self.sync_sanctuary_range_snapshots();
+                    self.push_audio_cue(PlayAudioCue::MissionObjective);
+                    self.set_dialog_subtitle(
+                        "Marcus",
+                        "You are at the range. Take down the target to complete the drill.",
+                        Self::DIALOG_SUBTITLE_DURATION_SEC,
+                    );
                     self.set_status_toast("Firing Range Reached - Defeat Target");
                 }
 
@@ -7235,6 +8294,12 @@ impl Simulation for PlayWorld {
                             if interaction.accepted {
                                 self.ensure_default_range_targets();
                                 self.sync_sanctuary_range_snapshots();
+                                self.push_audio_cue(PlayAudioCue::MissionAccept);
+                                self.set_dialog_subtitle(
+                                    "Marcus",
+                                    "Head to the firing range and test your weapon on the target.",
+                                    Self::DIALOG_SUBTITLE_DURATION_SEC,
+                                );
                                 self.set_status_toast(interaction.status_toast);
                             } else if interaction.completed {
                                 self.apply_sanctuary_mission_completion(
@@ -7418,7 +8483,8 @@ impl Simulation for PlayWorld {
         );
         if let Some(bridge) = self.action_bridge.as_ref() {
             bridge.set_modal_open(
-                (self.vendors.is_open()
+                (self.front_end_menu.open
+                    || self.vendors.is_open()
                     || self.inventory.is_open()
                     || self.pause_menu.open
                     || self.fast_travel_menu.open)
@@ -7484,7 +8550,8 @@ impl Simulation for PlayWorld {
                 .is_some_and(|p| p.lifted);
             self.sync_host_phaselock_lift(vm_lifted);
         }
-        let interact_prompt = if vendor_ui.is_some()
+        let interact_prompt = if self.front_end_menu.open
+            || vendor_ui.is_some()
             || inventory_ui.is_some()
             || pause_menu.is_some()
             || self.fast_travel_menu.open
@@ -7613,6 +8680,58 @@ impl Simulation for PlayWorld {
         } else {
             self.loot.loot_beams()
         };
+        let floating_damage: Vec<FloatingDamageView> = self
+            .sanctuary_range
+            .recent_damage_events()
+            .iter()
+            .map(|ev| {
+                FloatingDamageView::new(
+                    ev.world_pos,
+                    ev.amount,
+                    range_element_to_srgb(ev.element, ev.is_critical),
+                    ev.is_critical,
+                    ev.is_dot,
+                    ev.age_sec,
+                )
+            })
+            .collect();
+        let enemy_health_bars: Vec<OverheadEnemyBarView> = self
+            .sanctuary_range
+            .enemy_health_bars()
+            .into_iter()
+            .map(|bar| {
+                let mut view = OverheadEnemyBarView::new(
+                    bar.world_head_pos,
+                    bar.display_name,
+                    bar.level,
+                    bar.health_frac,
+                    bar.shield_frac,
+                    bar.has_shield,
+                );
+                view.slagged = bar.slagged;
+                view.burning = bar.burning;
+                view.electrocuted = bar.electrocuted;
+                view.corroding = bar.corroding;
+                view.phaselocked = bar.phaselocked;
+                view
+            })
+            .collect();
+        let dialog_subtitle = self.dialog_subtitle.clone();
+        let front_end_menu = self
+            .front_end_menu
+            .open
+            .then(|| self.front_end_menu.clone());
+        let extra_audio_cues = std::mem::take(&mut self.pending_extra_audio_cues);
+        let vfx_element_hint = self.active_vfx_element();
+        let elemental_bursts = std::mem::take(&mut self.pending_elemental_bursts);
+        if finished
+            && self.entered_live_play
+            && self.pending_map_transition.is_none()
+            && let Some(bridge) = self.action_bridge.as_ref()
+        {
+            let save = self.export_host_save(self.save_slot_id.unwrap_or(0), &self.map_label);
+            bridge.set_session_save(save);
+        }
         Ok(Snapshot {
             step: self.stats.borrow().steps,
             sim_time: self.sim_time,
@@ -7662,6 +8781,13 @@ impl Simulation for PlayWorld {
             down_camera,
             pause_menu,
             badass_rank_view,
+            floating_damage,
+            enemy_health_bars,
+            dialog_subtitle,
+            front_end_menu,
+            extra_audio_cues,
+            vfx_element_hint,
+            elemental_bursts,
         })
     }
 }
@@ -9939,6 +11065,16 @@ pub struct PlayDrawer {
     active_respawn_notice: Option<(RespawnCostNotice, f32)>,
     /// Extracted `Startup.upk` Badass Rank / Challenges view cached for `WindowedUiLayer` sync (Wave 2).
     extracted_badass_rank_view: Option<BadassRankTabView>,
+    /// World-space floating damage numbers from the latest snapshot (lane WAB-INT; UNVERIFIED).
+    floating_damage: Vec<FloatingDamageView>,
+    /// World-space overhead enemy health/shield/status bars from the latest snapshot (lane WAB-INT; UNVERIFIED).
+    enemy_health_bars: Vec<OverheadEnemyBarView>,
+    /// Active bottom-center NPC dialog subtitle banner from the latest snapshot (lane WAB-INT; UNVERIFIED).
+    dialog_subtitle: Option<DialogSubtitleView>,
+    /// Active native Front-End Main Menu / Character Select state from the latest snapshot (lane WAB-INT; UNVERIFIED).
+    front_end_menu: Option<FrontEndMenuState>,
+    /// Accumulator pacing periodic elemental status-tick VFX particles on afflicted enemies (lane WAB-INT; UNVERIFIED).
+    status_vfx_accum: f32,
     /// Horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
     /// [`PLAY_DEFAULT_FOV_DEG`]; first-person arms and 3D held weapon stay at [`DEFAULT_FOV_DEG`] = 70 deg; lane F2).
     fov_deg: f64,
@@ -10051,6 +11187,11 @@ impl PlayDrawer {
             rerez_maya: RerezMayaRenderer::new(),
             active_respawn_notice: None,
             extracted_badass_rank_view: None,
+            floating_damage: Vec::new(),
+            enemy_health_bars: Vec::new(),
+            dialog_subtitle: None,
+            front_end_menu: None,
+            status_vfx_accum: 0.0,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
             format: None,
         }
@@ -10297,8 +11438,22 @@ impl PlayDrawer {
         };
         let rev = ui.skill_tree().revision();
         if rev != self.last_published_skill_revision {
-            let mods = LiveMayaSkillModifiers::from_skill_tree(ui.skill_tree());
+            let tree = ui.skill_tree();
+            let mods = LiveMayaSkillModifiers::from_skill_tree(tree);
             bridge.push_skill_modifiers(mods);
+            let mut allocs = Vec::new();
+            let action = tree.action_skill();
+            if action.rank > 0 {
+                allocs.push(SaveSkillAllocation::new(action.id.clone(), action.rank));
+            }
+            for branch in tree.branches() {
+                for node in &branch.nodes {
+                    if node.rank > 0 {
+                        allocs.push(SaveSkillAllocation::new(node.id.clone(), node.rank));
+                    }
+                }
+            }
+            bridge.set_skill_allocations_from_ui(tree.available_points(), allocs);
             self.last_published_skill_revision = rev;
         }
     }
@@ -10764,6 +11919,7 @@ impl PlayDrawer {
                 )
             });
         let vendor_ui = self.vendor_ui.as_ref();
+        let front_end_menu = self.front_end_menu.as_ref();
         let pause_menu = self.pause_menu.as_ref();
         let fast_travel_menu = self.fast_travel_menu.as_ref();
         let vendor_details = self.vendor_details.clone();
@@ -10777,6 +11933,7 @@ impl PlayDrawer {
         let mut bl2_hud_ready = false;
         let mut bl2_inv_ready = false;
         let mut bl2_vendor_ready = false;
+        let mut bl2_front_end_ready = false;
         let mut bl2_pause_ready = false;
         let mut bl2_fast_travel_ready = false;
         let has_vfx = vfx_renderer.is_some()
@@ -10788,14 +11945,15 @@ impl PlayDrawer {
         };
         let backdrop = if let Some(inv_view) = inventory_ui {
             inventory_backdrop_for_tab(Some(inv_view), wants_inv_3d).with_transition(shot_transition_t)
-        } else if pause_menu.is_some() {
+        } else if front_end_menu.is_some() || pause_menu.is_some() {
             pause_menu_backdrop()
         } else if vendor_ui.is_some() || fast_travel_menu.is_some() {
             InventoryBackdropParams::inventory()
         } else {
             self.inv_presentation.backdrop_for_tab(None, true)
         };
-        let hide_viewmodel = inventory_ui.is_some()
+        let hide_viewmodel = front_end_menu.is_some()
+            || inventory_ui.is_some()
             || vendor_ui.is_some()
             || pause_menu.is_some()
             || fast_travel_menu.is_some()
@@ -10813,6 +11971,7 @@ impl PlayDrawer {
                     || pawns.is_some()
                     || has_vfx
                     || has_ui
+                    || front_end_menu.is_some()
                     || inventory_ui.is_some()
                     || vendor_ui.is_some()
                     || pause_menu.is_some()
@@ -10909,7 +12068,16 @@ impl PlayDrawer {
                         );
                     }
                     if let Some(ui_layer) = ui.as_mut() {
-                        if let Some(pause_state) = pause_menu {
+                        if let Some(fe_state) = front_end_menu {
+                            bl2_front_end_ready = ui_layer.encode_front_end(
+                                device,
+                                queue,
+                                encoder,
+                                target,
+                                size,
+                                fe_state,
+                            )?;
+                        } else if let Some(pause_state) = pause_menu {
                             bl2_pause_ready = ui_layer.encode_pause(
                                 device,
                                 queue,
@@ -11035,7 +12203,14 @@ impl PlayDrawer {
         };
         // The capture draws the scene (with pawns, VFX, arms, 3D weapon, and Ruffle UI): paint fallback overlays
         // only where the corresponding native Scaleform movie is not active.
-        let rects = if let Some(pause_state) = self.pause_menu.as_ref() {
+        let rects = if let Some(fe_state) = self.front_end_menu.as_ref() {
+            if bl2_front_end_ready {
+                Vec::new()
+            } else {
+                let heading = fe_state.page.header_title();
+                crate::overlay::rects_interact_prompt(size.0, size.1, heading)
+            }
+        } else if let Some(pause_state) = self.pause_menu.as_ref() {
             if bl2_pause_ready {
                 Vec::new()
             } else {
@@ -11069,6 +12244,25 @@ impl PlayDrawer {
                 !bl2_hud_ready,
                 &vp,
             );
+            if !self.enemy_health_bars.is_empty() {
+                r.extend(crate::overlay::rects_enemy_health_bars(
+                    size.0,
+                    size.1,
+                    &vp,
+                    &self.enemy_health_bars,
+                ));
+            }
+            if !self.floating_damage.is_empty() {
+                r.extend(crate::overlay::rects_floating_damage_numbers(
+                    size.0,
+                    size.1,
+                    &vp,
+                    &self.floating_damage,
+                ));
+            }
+            if let Some(ref sub) = self.dialog_subtitle {
+                r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
+            }
             if !bl2_hud_ready
                 && let Some(prompt) = self.interact_prompt.as_deref()
             {
@@ -11664,28 +12858,42 @@ impl Drawer for PlayDrawer {
         Ok(())
     }
 
-    /// Routes pointer events into Pause Menu, Fast Travel, Vending Machine, or Inventory UI hit-testers
-    /// while open (zero cost during closed gameplay; Wave 2, AI-assisted (Antigravity / Gemini 4 Neon)).
+    /// Routes pointer events into Front-End, Pause Menu, Fast Travel, Vending Machine, or Inventory UI hit-testers
+    /// while open (zero cost during closed gameplay; Wave 2 / WAB-INT, AI-assisted (Antigravity / Gemini 4 Neon)).
     fn window_event(&mut self, event: &winit::event::WindowEvent) {
         use winit::event::{ElementState, MouseButton, WindowEvent};
-        if self.pause_menu.is_some() || self.fast_travel_menu.is_some() || self.vendor_ui.is_some() {
+        if self.front_end_menu.is_some()
+            || self.pause_menu.is_some()
+            || self.fast_travel_menu.is_some()
+            || self.vendor_ui.is_some()
+        {
             match event {
                 WindowEvent::CursorMoved { position, .. } => {
                     if position.x.is_finite() && position.y.is_finite() {
                         let px = position.x as f32;
                         let py = position.y as f32;
                         self.last_cursor_physical_pos = Some((px, py));
-                        if self.pause_menu.is_none()
-                            && let Some(ref mut ft_state) = self.fast_travel_menu
-                        {
-                            let viewport = self.size.or(self.window).unwrap_or((1280, 720));
-                            if viewport.0 > 0
-                                && viewport.1 > 0
-                                && px >= 0.0
-                                && py >= 0.0
-                                && px <= viewport.0 as f32
-                                && py <= viewport.1 as f32
-                                && let Some(bridge) = self.action_bridge.as_ref()
+                        let viewport = self.size.or(self.window).unwrap_or((1280, 720));
+                        let in_bounds = viewport.0 > 0
+                            && viewport.1 > 0
+                            && px >= 0.0
+                            && py >= 0.0
+                            && px <= viewport.0 as f32
+                            && py <= viewport.1 as f32;
+                        if in_bounds && let Some(bridge) = self.action_bridge.as_ref() {
+                            let norm_x = px / viewport.0 as f32;
+                            let norm_y = py / viewport.1 as f32;
+                            if let Some(ref mut fe_state) = self.front_end_menu {
+                                if let Some(idx) = self
+                                    .ui
+                                    .as_ref()
+                                    .filter(|u| u.is_bl2_pause_ready())
+                                    .and_then(|u| u.handle_front_end_hover(norm_x, norm_y, fe_state))
+                                {
+                                    bridge.set_front_end_hover(idx);
+                                }
+                            } else if self.pause_menu.is_none()
+                                && let Some(ref mut ft_state) = self.fast_travel_menu
                                 && let Some(
                                     FastTravelClickTarget::LocationRow(idx)
                                     | FastTravelClickTarget::MapPin(idx),
@@ -11694,11 +12902,7 @@ impl Drawer for PlayDrawer {
                                     .as_mut()
                                     .filter(|u| u.is_bl2_fast_travel_ready())
                                     .and_then(|u| {
-                                        u.handle_fast_travel_hover(
-                                            px / viewport.0 as f32,
-                                            py / viewport.1 as f32,
-                                            ft_state,
-                                        )
+                                        u.handle_fast_travel_hover(norm_x, norm_y, ft_state)
                                     })
                             {
                                 bridge.set_fast_travel_hover(idx);
@@ -11728,7 +12932,16 @@ impl Drawer for PlayDrawer {
                     {
                         let norm_x = px / viewport.0 as f32;
                         let norm_y = py / viewport.1 as f32;
-                        if let Some(ref pause_state) = self.pause_menu {
+                        if let Some(ref mut fe_state) = self.front_end_menu {
+                            if let Some(action) = self
+                                .ui
+                                .as_ref()
+                                .filter(|u| u.is_bl2_pause_ready())
+                                .and_then(|u| u.handle_front_end_click(norm_x, norm_y, fe_state))
+                            {
+                                bridge.push_front_end_action(action);
+                            }
+                        } else if let Some(ref pause_state) = self.pause_menu {
                             // Never fall through to invisible centered fallback hitboxes when native
                             // Scaleform `TitleMenusClik` is rendering the Pause Menu.
                             let bl2_pause_ready =
@@ -11802,11 +13015,15 @@ impl Drawer for PlayDrawer {
         }
         let vfx_dt = snapshot.sim_time.saturating_sub(self.vfx_sim_time).as_secs_f32();
         self.vfx_sim_time = snapshot.sim_time;
-        if vfx_dt.is_finite() && vfx_dt > 0.0 {
-            let clamped = vfx_dt.min(0.25);
-            self.vfx_state.step(clamped);
+        let clamped_vfx_dt = if vfx_dt.is_finite() && vfx_dt > 0.0 {
+            vfx_dt.min(0.25)
+        } else {
+            0.0
+        };
+        if clamped_vfx_dt > 0.0 {
+            self.vfx_state.step(clamped_vfx_dt);
             if let Some(ambient) = &mut self.ambient_vfx {
-                ambient.step(clamped);
+                ambient.step(clamped_vfx_dt);
             }
         }
         let audio_dt = match self.audio_sim_time.replace(snapshot.sim_time) {
@@ -11818,6 +13035,9 @@ impl Drawer for PlayDrawer {
         };
         if let Some(audio) = &mut self.audio {
             audio.sync_snapshot(snapshot, audio_dt);
+            for &cue in &snapshot.extra_audio_cues {
+                let _ = audio.trigger_cue(cue);
+            }
             self.report.borrow_mut().audio = Some(audio.stats());
         }
         self.vfx_state.set_phaselock_orb(snapshot.phaselock_orb);
@@ -11838,20 +13058,58 @@ impl Drawer for PlayDrawer {
         if !snapshot.shot_vfx.is_empty()
             && let Some(muzzle) = active_muzzle
         {
+            let vfx_elem = snapshot.vfx_element_hint.unwrap_or(VfxElement::Kinetic);
             for ev in &snapshot.shot_vfx {
-                if ev.primary_pellet {
-                    let flash_scale = match ev.weapon_family {
-                        WeaponFamily::Shotgun | WeaponFamily::Launcher => 14.0,
-                        WeaponFamily::AssaultRifle | WeaponFamily::SniperRifle => 11.0,
-                        WeaponFamily::Pistol | WeaponFamily::Smg => 9.0,
-                    };
-                    self.vfx_state.spawn_muzzle_flash(muzzle, flash_scale);
-                }
-                self.vfx_state.spawn_tracer_default(muzzle, ev.end_point);
-                if let Some(normal) = ev.hit_normal {
-                    self.vfx_state.spawn_impact(ev.end_point, normal);
+                if !self.vfx_state.spawn_elemental_shot_fx(
+                    muzzle,
+                    ev.end_point,
+                    vfx_elem,
+                    ev.primary_pellet,
+                ) {
+                    if ev.primary_pellet {
+                        let flash_scale = match ev.weapon_family {
+                            WeaponFamily::Shotgun | WeaponFamily::Launcher => 14.0,
+                            WeaponFamily::AssaultRifle | WeaponFamily::SniperRifle => 11.0,
+                            WeaponFamily::Pistol | WeaponFamily::Smg => 9.0,
+                        };
+                        self.vfx_state.spawn_muzzle_flash(muzzle, flash_scale);
+                    }
+                    self.vfx_state.spawn_tracer_default(muzzle, ev.end_point);
+                    if let Some(normal) = ev.hit_normal {
+                        self.vfx_state.spawn_impact(ev.end_point, normal);
+                    }
                 }
             }
+        }
+        for &(center, elem, radius) in &snapshot.elemental_bursts {
+            let _ = self.vfx_state.spawn_elemental_burst(center, elem, radius);
+        }
+        if !snapshot.enemy_health_bars.is_empty() {
+            self.status_vfx_accum += clamped_vfx_dt;
+            if self.status_vfx_accum >= 0.25 {
+                self.status_vfx_accum = 0.0;
+                for bar in &snapshot.enemy_health_bars {
+                    let center = [
+                        bar.world_head_pos[0],
+                        bar.world_head_pos[1],
+                        bar.world_head_pos[2] - 78.0,
+                    ];
+                    if bar.burning {
+                        let _ = self.vfx_state.spawn_status_tick_fx(center, VfxElement::Fire);
+                    }
+                    if bar.electrocuted {
+                        let _ = self.vfx_state.spawn_status_tick_fx(center, VfxElement::Shock);
+                    }
+                    if bar.corroding {
+                        let _ = self.vfx_state.spawn_status_tick_fx(center, VfxElement::Corrosive);
+                    }
+                    if bar.slagged {
+                        let _ = self.vfx_state.spawn_status_tick_fx(center, VfxElement::Slag);
+                    }
+                }
+            }
+        } else {
+            self.status_vfx_accum = 0.0;
         }
         if let Some(pvf) = self.action_bridge.as_ref().and_then(ActionBridge::take_projectile_visuals) {
             render_projectile_visual_frame_with_muzzle(&mut self.vfx_state, &pvf, active_muzzle);
@@ -11918,7 +13176,47 @@ impl Drawer for PlayDrawer {
         self.down_post_process = snapshot.down_post_process;
         self.down_camera = snapshot.down_camera;
         self.pause_menu = snapshot.pause_menu.clone();
+        self.floating_damage = snapshot.floating_damage.clone();
+        self.enemy_health_bars = snapshot.enemy_health_bars.clone();
+        self.dialog_subtitle = snapshot.dialog_subtitle.clone();
+        self.front_end_menu = snapshot.front_end_menu.clone();
         if let Some(bridge) = self.action_bridge.as_ref() {
+            if let Some((saved_level, saved_allocs)) = bridge.take_skill_allocations_to_ui()
+                && let Some(ui) = self.ui.as_mut()
+            {
+                let tree = ui.skill_tree_mut();
+                let _ = tree.refund_all();
+                tree.set_player_level(saved_level.max(1));
+                let action_id = tree.action_skill().id.clone();
+                if let Some(act_alloc) = saved_allocs
+                    .iter()
+                    .find(|a| a.skill_path.eq_ignore_ascii_case(&action_id) && a.grade > 0)
+                {
+                    for _ in 0..act_alloc.grade {
+                        let _ = tree.allocate_action_skill();
+                    }
+                }
+                let mut node_coords: Vec<(usize, usize, usize, u8)> = Vec::new();
+                for (bi, branch) in tree.branches().iter().enumerate() {
+                    for (ni, node) in branch.nodes.iter().enumerate() {
+                        if let Some(a) = saved_allocs
+                            .iter()
+                            .find(|a| a.skill_path.eq_ignore_ascii_case(&node.id) && a.grade > 0)
+                        {
+                            node_coords.push((bi, node.tier, ni, a.grade));
+                        }
+                    }
+                }
+                node_coords.sort_by_key(|&(bi, tier, ni, _)| (bi, tier, ni));
+                for (bi, _tier, ni, grade) in node_coords {
+                    for _ in 0..grade {
+                        if tree.allocate_node(bi, ni).is_err() {
+                            break;
+                        }
+                    }
+                }
+                self.seeded_skill_level = Some(saved_level.max(1));
+            }
             self.fast_travel_menu = bridge.get_fast_travel_menu();
             self.vendor_details = bridge.get_vendor_details();
             self.vendor_thumb_payload = bridge.get_vendor_thumbs();
@@ -12091,14 +13389,15 @@ impl Drawer for PlayDrawer {
         let backdrop = if self.inventory_ui.is_some() {
             self.inv_presentation
                 .backdrop_for_tab(self.inventory_ui.as_deref(), wants_inv_3d)
-        } else if self.pause_menu.is_some() {
+        } else if self.front_end_menu.is_some() || self.pause_menu.is_some() {
             pause_menu_backdrop()
         } else if self.vendor_ui.is_some() || self.fast_travel_menu.is_some() {
             InventoryBackdropParams::inventory()
         } else {
             self.inv_presentation.backdrop_for_tab(None, wants_inv_3d)
         };
-        let hide_viewmodel = self.inventory_ui.is_some()
+        let hide_viewmodel = self.front_end_menu.is_some()
+            || self.inventory_ui.is_some()
             || self.vendor_ui.is_some()
             || self.pause_menu.is_some()
             || self.fast_travel_menu.is_some()
@@ -12216,10 +13515,14 @@ impl Drawer for PlayDrawer {
         let mut bl2_hud_ready = false;
         let mut bl2_inv_ready = false;
         let mut bl2_vendor_ready = false;
+        let mut bl2_front_end_ready = false;
         let mut bl2_pause_ready = false;
         let mut bl2_fast_travel_ready = false;
         if let Some(ui) = &mut self.ui {
-            if let Some(ref pause_state) = self.pause_menu {
+            if let Some(ref fe_state) = self.front_end_menu {
+                bl2_front_end_ready =
+                    ui.encode_front_end(device, queue, encoder, target, size, fe_state)?;
+            } else if let Some(ref pause_state) = self.pause_menu {
                 bl2_pause_ready =
                     ui.encode_pause(device, queue, encoder, target, size, pause_state)?;
             } else if let Some(ref ft_state) = self.fast_travel_menu {
@@ -12356,7 +13659,17 @@ impl Drawer for PlayDrawer {
             self.last_inventory_open = false;
         }
         if let Some(overlay) = &self.overlay {
-            let rects = if let Some(pause_state) = self.pause_menu.as_ref() {
+            let rects = if let Some(fe_state) = self.front_end_menu.as_ref() {
+                if bl2_front_end_ready {
+                    Vec::new()
+                } else {
+                    crate::overlay::rects_interact_prompt(
+                        size.0,
+                        size.1,
+                        fe_state.page.header_title(),
+                    )
+                }
+            } else if let Some(pause_state) = self.pause_menu.as_ref() {
                 if bl2_pause_ready {
                     Vec::new()
                 } else {
@@ -12390,6 +13703,25 @@ impl Drawer for PlayDrawer {
                     !bl2_hud_ready,
                     &vp,
                 );
+                if !self.enemy_health_bars.is_empty() {
+                    r.extend(crate::overlay::rects_enemy_health_bars(
+                        size.0,
+                        size.1,
+                        &vp,
+                        &self.enemy_health_bars,
+                    ));
+                }
+                if !self.floating_damage.is_empty() {
+                    r.extend(crate::overlay::rects_floating_damage_numbers(
+                        size.0,
+                        size.1,
+                        &vp,
+                        &self.floating_damage,
+                    ));
+                }
+                if let Some(ref sub) = self.dialog_subtitle {
+                    r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
+                }
                 if !bl2_hud_ready
                     && let Some(prompt) = self.interact_prompt.as_deref()
                 {

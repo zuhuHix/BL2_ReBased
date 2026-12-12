@@ -5628,3 +5628,432 @@ fn pp4_cross_family_weapon_and_gear_compare_arrows_and_3d_pickup_thumbs() {
     assert!(!sold_det.has_external_thumbnail);
     assert!(!thumbs.rows.contains_key(&3));
 }
+
+#[test]
+fn wab_elemental_headshot_emits_floating_crit_enemy_bars_audio_and_vfx_hint() {
+    use crate::audio::cues::PlayAudioCue;
+    use crate::loadout::PlayLoadout;
+    use crate::sanctuary_slice::{
+        RANGE_SKIRMISHER_ID, SanctuaryRangeCombatState, SanctuaryRangeCombatant,
+    };
+    use crate::vfx::VfxElement;
+
+    // Place a shielded Fire-weak skirmisher directly ahead along +X.
+    // Maya spawns at z = 120 -> eye z = 190.
+    // Skirmisher capsule center at z = 125 with half_height = 82 -> top_z = 207, headshot band = 166..=207.
+    // Firing level along +X at eye z = 190 strikes the top 25% headshot band cleanly!
+    let mut range = SanctuaryRangeCombatState::empty();
+    let skirmisher = SanctuaryRangeCombatant::new_hostile_skirmisher([280.0, 0.0, 125.0])
+        .with_shield(80.0)
+        .with_level(9);
+    range.spawn_combatant(skirmisher);
+
+    let mut slot = synthetic_test_slot(30.0, 0.20, 12, 1.4);
+    slot.card_element = Some("Fire".to_string());
+    slot.card_status_dps = Some(24.0);
+    slot.card_status_chance = Some(100.0); // 100% burn proc on hit
+    let loadout = PlayLoadout::new(vec![slot]);
+
+    let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 120.0], Rotator::new(0, 0, 0));
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(world(), mover, None, Rc::clone(&stats))
+        .with_loadout(loadout)
+        .with_sanctuary_range(range);
+
+    // Sync snapshots on step 1, then fire a headshot on step 2.
+    let _ = sim.step(&[], FRAME_60).unwrap();
+    let fire = PlayInput {
+        fire: true,
+        ..PlayInput::default()
+    };
+    let snap = sim.step(&[HostCommand::Play(fire)], FRAME_60).unwrap();
+
+    assert_eq!(
+        snap.vfx_element_hint,
+        Some(VfxElement::Fire),
+        "Fire weapon must publish VfxElement::Fire hint on Snapshot"
+    );
+    assert!(
+        snap.extra_audio_cues.contains(&PlayAudioCue::CritHit),
+        "headshot on range combatant must emit PlayAudioCue::CritHit, got {:?}",
+        snap.extra_audio_cues
+    );
+    assert!(
+        snap.floating_damage
+            .iter()
+            .any(|ev| ev.is_critical && ev.amount > 0.0),
+        "headshot must emit FloatingDamageView with is_critical == true, got {:?}",
+        snap.floating_damage
+    );
+    let bar = snap
+        .enemy_health_bars
+        .iter()
+        .find(|b| b.display_name.contains("Skirmisher"))
+        .expect("alive skirmisher must publish OverheadEnemyBarView");
+    assert!(bar.has_shield, "shielded skirmisher bar must expose has_shield=true");
+    assert!(
+        bar.shield_frac < 1.0,
+        "headshot damage must deplete skirmisher shield, got shield_frac={}",
+        bar.shield_frac
+    );
+    assert!(bar.burning, "100% Fire status chance must ignite burning badge");
+    assert_eq!(bar.level, 9);
+    assert!(
+        sim.sanctuary_range()
+            .combatants()
+            .iter()
+            .any(|c| c.id == RANGE_SKIRMISHER_ID && c.is_staggered()),
+        "headshot must trigger hit-react stagger on skirmisher"
+    );
+}
+
+#[test]
+fn wab_host_save_export_owsv_codec_and_import_round_trip() {
+    use crate::loadout::PlayLoadout;
+    use crate::sanctuary_slice::{
+        SANCTUARY_FIRE_MISSION_PATH, SanctuaryFireMissionStage, SanctuaryFireMissionState,
+    };
+    use ow_save::model::{SaveMissionStatus, decode_host_session};
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let loadout = PlayLoadout::new(vec![
+        synthetic_test_slot(25.0, 0.2, 12, 1.2),
+        synthetic_test_slot(45.0, 0.3, 8, 1.6),
+    ]);
+    let mut mission = SanctuaryFireMissionState::from_definition(None);
+    mission.force_stage(SanctuaryFireMissionStage::KillTargetWithFire);
+    mission.set_player_progression(14, 40);
+
+    let mut src = PlayWorld::new(world(), pawn(), None, Rc::clone(&stats))
+        .with_loadout(loadout.clone())
+        .with_money(4_321)
+        .with_eridium(27)
+        .with_map_name("Sanctuary_P")
+        .with_sanctuary_mission(mission);
+    src.player_level = 14;
+    src.player_experience = 12_450;
+    src.ammo_reserves[0] = 77;
+    src.apply_ammo_reserve_to_loadout(WeaponFamily::Pistol);
+    src.ammo_reserves[1] = 145;
+    src.apply_ammo_reserve_to_loadout(WeaponFamily::Smg);
+    src.inventory.capacity = 24;
+    // Switch active weapon to slot 2 (index 1).
+    let mut slot2 = PlayActions::default();
+    slot2.slot_select = Some(2);
+    let _ = src.step(&[HostCommand::PlayActions(slot2)], FRAME_60).unwrap();
+
+    let exported = src.export_host_save(3, "Sanctuary_P");
+    assert_eq!(exported.save_slot_id, 3);
+    assert_eq!(exported.character.level, 14);
+    assert_eq!(exported.character.experience, 12_450);
+    assert_eq!(exported.wallet.money, 4_321);
+    assert_eq!(exported.wallet.eridium, 27);
+    assert_eq!(exported.world.backpack_capacity, 24);
+    assert_eq!(exported.world.active_weapon_slot, 1);
+    assert!(
+        exported
+            .missions
+            .iter()
+            .any(|m| m.mission_path == SANCTUARY_FIRE_MISSION_PATH && m.status == SaveMissionStatus::Active)
+    );
+
+    let encoded = exported
+        .encode_host_session()
+        .expect("exported PlayWorld save must validate and encode cleanly");
+    let decoded = decode_host_session(&encoded)
+        .expect("encoded OWSV v1 session must decode cleanly");
+    assert_eq!(decoded, exported);
+
+    // Import into a fresh PlayWorld and verify every persisted field round-trips.
+    let dst_stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut dst = PlayWorld::new(world(), pawn(), None, dst_stats)
+        .with_loadout(loadout)
+        .with_money(0)
+        .with_eridium(0)
+        .with_sanctuary_mission(SanctuaryFireMissionState::from_definition(None));
+    dst.import_host_save(&decoded);
+
+    assert_eq!(dst.player_money(), 4_321);
+    assert_eq!(dst.player_eridium(), 27);
+    assert_eq!(dst.player_level(), 14);
+    assert_eq!(dst.player_experience(), 12_450);
+    assert_eq!(dst.ammo_reserve_for(WeaponFamily::Pistol), 77);
+    assert_eq!(dst.ammo_reserve_for(WeaponFamily::Smg), 145);
+    assert_eq!(dst.inventory().capacity(), 24);
+    assert_eq!(dst.loadout().unwrap().active_index(), 1);
+    assert_eq!(
+        dst.sanctuary_mission().unwrap().stage(),
+        SanctuaryFireMissionStage::KillTargetWithFire
+    );
+    assert!(
+        dst.visited_teleporters()
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("Sanctuary_P"))
+    );
+}
+
+#[test]
+fn wab_front_end_script_directive_keyboard_navigation_and_quit() {
+    use crate::pause_movie::{FrontEndPage, VaultHunterClass};
+    use crate::play::script::parse_play_script;
+
+    // 1. `front_end_open` script directive opens the Front-End menu and publishes FrontEndMenuState on Snapshot.
+    let parsed = parse_play_script("front_end_open 0.05 open_title\nwait 0.05 hold_title\n")
+        .expect("front_end_open script must parse");
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut scripted_sim =
+        PlayWorld::new(world(), pawn(), None, stats).with_play_script(parsed);
+    let snap = scripted_sim.step(&[], FRAME_60).unwrap();
+    let fe = snap
+        .front_end_menu
+        .as_ref()
+        .expect("front_end_open must publish FrontEndMenuState on Snapshot");
+    assert!(fe.open);
+    assert_eq!(fe.page, FrontEndPage::Main);
+    // Without a saved session, Continue (0) is disabled so selection lands on New Game (1).
+    assert_eq!(fe.selected_index, 1);
+
+    // 2. Interactive keyboard navigation: SelectCharacter -> pick Siren -> Back -> StartNewGame -> closes Front-End.
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_front_end_open(true, false, 1, None);
+    let s0 = sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(s0.front_end_menu.as_ref().unwrap().selected_index, 1); // New Game
+
+    // Move Down to Select Character (2) and press Enter.
+    let mut down = PlayActions::default();
+    down.ui_nav = 1;
+    let _ = sim.step(&[HostCommand::PlayActions(down)], FRAME_60).unwrap();
+    let mut confirm = PlayActions::default();
+    confirm.ui_confirm = true;
+    let s_char = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
+    assert_eq!(
+        s_char.front_end_menu.as_ref().unwrap().page,
+        FrontEndPage::SelectCharacter
+    );
+
+    // Confirm Siren (index 0) and press Escape to go back to Main.
+    let s_sel = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
+    assert_eq!(
+        s_sel.front_end_menu.as_ref().unwrap().selected_class,
+        VaultHunterClass::Siren
+    );
+    let mut cancel = PlayActions::default();
+    cancel.ui_cancel = true;
+    let s_back = sim.step(&[HostCommand::PlayActions(cancel)], FRAME_60).unwrap();
+    assert_eq!(s_back.front_end_menu.as_ref().unwrap().page, FrontEndPage::Main);
+
+    // Move Up from Select Character (2) to New Game (1) and press Enter -> closes Front-End into live play!
+    let mut up = PlayActions::default();
+    up.ui_nav = -1;
+    let _ = sim.step(&[HostCommand::PlayActions(up)], FRAME_60).unwrap();
+    let s_play = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
+    assert!(
+        s_play.front_end_menu.is_none(),
+        "StartNewGame must close Front-End menu cleanly into live play"
+    );
+    assert!(!s_play.finished);
+
+    // 3. Re-open Front-End, navigate to Quit (4), confirm -> sets Snapshot::finished = true.
+    let mut quit_sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_front_end_open(true, false, 1, None);
+    let mut to_quit = PlayActions::default();
+    to_quit.ui_nav = 3; // 1 (NewGame) -> 2 (SelectChar) -> 3 (Options) -> 4 (Quit)
+    let _ = quit_sim.step(&[HostCommand::PlayActions(to_quit)], FRAME_60).unwrap();
+    let s_quit = quit_sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
+    assert!(s_quit.finished, "Quit from Front-End must set finished=true");
+    assert!(s_quit.front_end_menu.is_none());
+}
+
+#[test]
+fn wab_dialog_subtitle_emits_on_fire_mission_accept_and_decays() {
+    use crate::audio::cues::PlayAudioCue;
+    use crate::play::script::parse_play_script;
+    use crate::sanctuary_slice::SanctuaryFireMissionState;
+
+    let parsed = parse_play_script("mission_accept 0.05\nwait 4.5\n").unwrap();
+    let mission = SanctuaryFireMissionState::from_definition(None);
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_sanctuary_mission(mission)
+        .with_play_script(parsed);
+
+    let s_accept = sim.step(&[], FRAME_60).unwrap();
+    assert!(
+        s_accept.extra_audio_cues.contains(&PlayAudioCue::MissionAccept),
+        "mission_accept must emit PlayAudioCue::MissionAccept"
+    );
+    let sub = s_accept
+        .dialog_subtitle
+        .as_ref()
+        .expect("accepting Fire Mission must emit a DialogSubtitleView");
+    assert_eq!(sub.speaker, "Marcus");
+    assert!(!sub.line.trim().is_empty());
+    assert!(sub.remaining_sec > 3.5 && sub.remaining_sec <= 4.0);
+
+    // Step past 4.0 s total -> subtitle decays and clears cleanly.
+    let mut last_snap = s_accept;
+    for _ in 0..260 {
+        last_snap = sim.step(&[], FRAME_60).unwrap();
+        if last_snap.dialog_subtitle.is_none() {
+            break;
+        }
+    }
+    assert!(
+        last_snap.dialog_subtitle.is_none(),
+        "DialogSubtitleView must decay to None after 4.0 s"
+    );
+}
+
+#[test]
+fn wab_cross_map_fast_travel_propagates_transition_request_and_carryover_save() {
+    use crate::audio::cues::PlayAudioCue;
+    use crate::down::RespawnSpeedMode;
+    use crate::fast_travel_station::discover_installed_travel_destinations;
+
+    // Create a clean synthetic temp cooked directory containing Sanctuary_P.upk and SouthernShelf_P.upk.
+    let unique = format!(
+        "ow_wab_ft_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let tmp_cooked = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(&tmp_cooked).expect("create synthetic cooked dir");
+    std::fs::write(tmp_cooked.join("Sanctuary_P.upk"), b"SYNTH_SANCTUARY").unwrap();
+    std::fs::write(tmp_cooked.join("SouthernShelf_P.upk"), b"SYNTH_SHELF").unwrap();
+
+    let destinations = discover_installed_travel_destinations(&tmp_cooked, "Sanctuary_P");
+    assert_eq!(destinations.len(), 2);
+
+    let bridge = ActionBridge::default();
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge.clone())
+        .with_map_name("Sanctuary_P")
+        .with_money(888)
+        .with_eridium(12)
+        .with_save_slot(Some(5))
+        .with_respawn_speed_mode(RespawnSpeedMode::FastWarp)
+        .with_installed_travel_destinations(destinations, Some(tmp_cooked.clone()));
+
+    // Open Fast Travel menu via helper / script directive.
+    sim.open_fast_travel_menu();
+    let s_open = sim.step(&[], FRAME_60).unwrap();
+    assert!(s_open.extra_audio_cues.contains(&PlayAudioCue::FastTravelOpen));
+    assert!(sim.fast_travel_menu().open);
+
+    // Select Southern Shelf (the non-current destination) and confirm travel.
+    let target_idx = sim
+        .fast_travel_menu()
+        .locations
+        .iter()
+        .position(|l| !l.is_current && l.outpost_name.eq_ignore_ascii_case("SouthernShelf_P"))
+        .expect("SouthernShelf_P must appear in discovered Fast Travel destinations");
+    let delta = (target_idx as i32) - (sim.fast_travel_menu().selected as i32);
+    if delta != 0 {
+        let mut nav = PlayActions::default();
+        nav.ui_nav = delta;
+        let _ = sim.step(&[HostCommand::PlayActions(nav)], FRAME_60).unwrap();
+    }
+    let mut confirm = PlayActions::default();
+    confirm.ui_confirm = true;
+    let _ = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
+
+    let req = sim
+        .pending_map_transition()
+        .expect("confirming another installed map must set pending_map_transition");
+    assert!(!req.is_same_map);
+    assert_eq!(req.target_map_name, "SouthernShelf_P");
+
+    // Step through the FastWarp wormhole tunnel (~0.55 s = 33 ticks) until session finishes with handoff.
+    let mut finished_snap = None;
+    for _ in 0..60 {
+        let s = sim.step(&[], FRAME_60).unwrap();
+        if s.finished {
+            finished_snap = Some(s);
+            break;
+        }
+    }
+    let finished_snap = finished_snap.expect("cross-map wormhole completion must finish map session cleanly");
+    assert!(finished_snap.finished);
+
+    let bridged_req = bridge
+        .take_map_transition()
+        .expect("ActionBridge must carry MapTransitionRequest to main.rs");
+    assert_eq!(bridged_req.target_map_name, "SouthernShelf_P");
+    assert!(!bridged_req.is_same_map);
+
+    let carryover = bridge
+        .take_session_save()
+        .expect("ActionBridge must carry exported PlayerSaveGame carryover");
+    assert_eq!(carryover.save_slot_id, 5);
+    assert_eq!(carryover.wallet.money, 888);
+    assert_eq!(carryover.wallet.eridium, 12);
+    assert_eq!(carryover.world.last_map_name, "SouthernShelf_P");
+
+    let _ = std::fs::remove_dir_all(&tmp_cooked);
+}
+
+#[test]
+fn wab_int_r1_front_end_save_semantics_and_mouse_fast_warp_toggle() {
+    use crate::down::RespawnSpeedMode;
+    use crate::pause_movie::{FrontEndMenuAction, VaultHunterClass};
+
+    let mut saved = ow_save::model::PlayerSaveGame::default();
+    saved.character.character_class = VaultHunterClass::Commando.character_class_path().to_string();
+    saved.character.level = 19;
+    saved.wallet.money = 9_999;
+    saved.wallet.eridium = 42;
+
+    // 1. Quitting straight from Front-End MUST NOT export/overwrite any save slot on Drop.
+    let bridge_quit = ActionBridge::default();
+    {
+        let mut sim_quit = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+            .with_action_bridge(bridge_quit.clone())
+            .with_save_slot(Some(3))
+            .with_front_end_open(true, true, 3, Some("LV 19".into()))
+            .with_pending_continue_save(Some(saved.clone()));
+        assert!(bridge_quit.is_modal_open());
+        bridge_quit.push_front_end_action(FrontEndMenuAction::Quit);
+        let snap = sim_quit.step(&[], FRAME_60).unwrap();
+        assert!(snap.finished);
+    }
+    assert!(
+        bridge_quit.take_session_save().is_none(),
+        "quitting from Front-End before entering play must not export a session save"
+    );
+
+    // 2. Selecting StartNewGame discards the pending save (does NOT import $9,999 / Lv 19).
+    let bridge_new = ActionBridge::default();
+    let mut sim_new = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge_new.clone())
+        .with_front_end_open(true, true, 3, Some("LV 19".into()))
+        .with_pending_continue_save(Some(saved.clone()));
+    bridge_new.push_front_end_action(FrontEndMenuAction::StartNewGame {
+        class: VaultHunterClass::Siren,
+    });
+    let _ = sim_new.step(&[], FRAME_60).unwrap();
+    assert_ne!(sim_new.player_money(), 9_999);
+    assert_ne!(sim_new.player_level, 19);
+
+    // 3. Selecting ContinueSession imports the deferred save (including selected_class) AND
+    //    mouse-clicking ToggleFastWarpRespawn toggles host_down.speed_mode() cleanly.
+    let bridge_cont = ActionBridge::default();
+    let mut sim_cont = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge_cont.clone())
+        .with_respawn_speed_mode(RespawnSpeedMode::ClassicBl2)
+        .with_front_end_open(true, true, 3, Some("LV 19".into()))
+        .with_pending_continue_save(Some(saved));
+    bridge_cont.push_front_end_action(FrontEndMenuAction::ToggleFastWarpRespawn);
+    let s1 = sim_cont.step(&[], FRAME_60).unwrap();
+    assert_eq!(sim_cont.respawn_speed_mode(), RespawnSpeedMode::FastWarp);
+    assert!(s1.front_end_menu.as_ref().unwrap().fast_warp_respawn);
+    assert!(sim_cont.pause_menu.fast_warp_respawn);
+
+    bridge_cont.push_front_end_action(FrontEndMenuAction::ContinueSession { save_slot: 3 });
+    let s2 = sim_cont.step(&[], FRAME_60).unwrap();
+    assert!(s2.front_end_menu.is_none());
+    assert_eq!(sim_cont.player_money(), 9_999);
+    assert_eq!(sim_cont.player_eridium(), 42);
+    assert_eq!(sim_cont.player_level, 19);
+    assert_eq!(sim_cont.front_end_menu.selected_class, VaultHunterClass::Commando);
+}
