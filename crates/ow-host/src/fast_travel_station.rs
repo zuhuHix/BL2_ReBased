@@ -1,4 +1,5 @@
-//! Owner: lane P1-FAST-TRAVEL-STATION-AND-MENU (extended by Q1-ACCURATE-FAST-TRAVEL-STATION).
+//! Owner: lane P1-FAST-TRAVEL-STATION-AND-MENU (extended by Q1-ACCURATE-FAST-TRAVEL-STATION,
+//! WB2-MULTIMAP-FAST-TRAVEL-AND-CARRYOVER).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
@@ -48,6 +49,10 @@
 //!   beam cone, green console pad texture, SDF-rasterized floating cyan map-name banner, pulse
 //!   amplitudes, aim-cone tolerance, and per-triangle collision brushes — are clean-room host
 //!   approximations (**UNVERIFIED** in the running game).
+//! - Multi-map outpost-to-`.upk` resolution heuristics, installed `FastTravelStationDefinition`
+//!   discovery, and cross-map [`MapTransitionRequest`] planning / carryover validation are clean-room
+//!   host stand-ins (**UNVERIFIED** in the running game; map package filenames and Fast Travel
+//!   station object names are allowed per `AGENTS.md` rule 1).
 //! - Per `AGENTS.md` rule 1, no game-derived coordinates, strings, or asset payloads are embedded
 //!   in this module; unit tests use clean-room synthetic fixtures only (rule 9).
 
@@ -98,6 +103,8 @@ pub const RESURRECT_TRAVEL_STATION_CLASS: &str = "WillowGame.ResurrectTravelStat
 pub const STATION_TELEPORTER_DEST_CLASS: &str = "WillowGame.StationTeleporterDestination";
 /// UE3 class path for individual respawn exit point actors.
 pub const STATION_TELEPORTER_EXIT_CLASS: &str = "WillowGame.StationTeleporterExitPoint";
+/// UE3 class path for Fast Travel station definition data assets (`Startup.upk` / `GD_FastTravelStations_SF.upk`).
+pub const FAST_TRAVEL_STATION_DEF_CLASS: &str = "WillowGame.FastTravelStationDefinition";
 
 /// `SkeletalMesh` object path for Fast Travel & New-U Checkpoint pedestals.
 pub const FAST_TRAVEL_MESH_PATH: &str = "Prop_FastTravel.Mesh.Skel_FastTravel";
@@ -3170,6 +3177,767 @@ fn rgba_texture_asset(path: &str, width: u32, height: u32, rgba: Vec<u8>) -> Tex
     tex
 }
 
+// ------------------------------------------------------------------------------------------------ multi-map travel resolution & discovery (UNVERIFIED host stand-in)
+
+/// Clean-room table mapping Borderlands 2 Fast Travel station / outpost object names to their
+/// canonical base-game persistent map package stems (`<MapName>_P`, without `.upk`).
+///
+/// Object names and map package filenames are permitted by `AGENTS.md` rule 1.
+/// **Status: UNVERIFIED** host stand-in (live cross-map transition carryover is unverified in the
+/// running game).
+const KNOWN_STATION_TO_MAP: &[(&str, &str)] = &[
+    ("Sanctuary", "Sanctuary_P"),
+    ("SanctuaryAir", "SanctuaryAir_P"),
+    ("Sanctuary_Hole", "Sanctuary_Hole_P"),
+    ("SanctuaryHole", "Sanctuary_Hole_P"),
+    ("SouthernShelf", "SouthernShelf_P"),
+    ("SouthernShelfTown", "SouthernShelf_P"),
+    ("Glacial", "Glacial_P"),
+    ("GlacialIgloo", "Glacial_P"),
+    ("GlacialIntro", "Glacial_P"),
+    ("WindshearWaste", "Glacial_P"),
+    ("IceEast", "Ice_P"),
+    ("ThreeHornsDivide", "Ice_P"),
+    ("Ice", "Ice_P"),
+    ("IceWest", "Frost_P"),
+    ("ThreeHornsValley", "Frost_P"),
+    ("Frost", "Frost_P"),
+    ("IceCanyon", "IceCanyon_P"),
+    ("GoshDam", "Dam_P"),
+    ("Dam", "Dam_P"),
+    ("DamTop", "DamTop_P"),
+    ("Interlude", "Interlude_P"),
+    ("TundraExpress", "TundraExpress_P"),
+    ("TundraExpressSecret", "TundraExpress_P"),
+    ("Wilhelm", "TundraTrain_P"),
+    ("TundraTrain", "TundraTrain_P"),
+    ("TheFridge", "Fridge_P"),
+    ("Fridge", "Fridge_P"),
+    ("Outwash", "Outwash_P"),
+    ("Grass", "Grass_P"),
+    ("Grass_A", "Grass_P"),
+    ("Grass_B", "Grass_P"),
+    ("Grass_C", "Grass_P"),
+    ("Caverns", "Caverns_P"),
+    ("PandoraPark", "PandoraPark_P"),
+    ("Cliffs", "Grass_Cliffs_P"),
+    ("Grass_Cliffs", "Grass_Cliffs_P"),
+    ("Cliffs_Boss", "Boss_Cliffs_P"),
+    ("Boss_Cliffs", "Boss_Cliffs_P"),
+    ("Lynchwood", "Grass_Lynchwood_P"),
+    ("Grass_Lynchwood", "Grass_Lynchwood_P"),
+    ("HyperionCity", "HyperionCity_P"),
+    ("Ash", "Ash_P"),
+    ("CraterLake", "CraterLake_P"),
+    ("OnFireStone", "Fyrestone_P"),
+    ("Fyrestone", "Fyrestone_P"),
+    ("FyrestoneOneWay", "Stockade_P"),
+    ("Stockade", "Stockade_P"),
+    ("FinalBossAscent", "FinalBossAscent_P"),
+    ("SouthpawFactory", "SouthpawFactory_P"),
+    ("Cove", "Cove_P"),
+    ("Luckys", "Luckys_P"),
+    ("HypInterlude", "HypInterlude_P"),
+    ("Boss_Volcano", "Boss_Volcano_P"),
+    ("Volcano_Boss_A", "Boss_Volcano_P"),
+    ("Volcano_Boss_B", "Boss_Volcano_P"),
+];
+
+/// Raw `FastTravelStationDefinition` properties decoded from a UE3 package (`Startup.upk`,
+/// `GD_FastTravelStations_SF.upk`, or a synthetic test fixture).
+///
+/// **Status: UNVERIFIED** in the running game (property extraction is structural only).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedTravelDef {
+    /// Full UE3 object path of the export (e.g. `"GD_FastTravelStations.Sanctuary.Sanctuary"`).
+    pub export_path: String,
+    /// Leaf station object name (e.g. `"Sanctuary"`, `"IceEast"`, `"GlacialIgloo"`).
+    pub station_id: String,
+    /// Display label from `StationDisplayName`, `OutpostDisplayName`, `StationSign`, or fallback.
+    pub display_name: String,
+    /// Persistent map package name from `StationLevelName` / `LevelName` (without `.upk`).
+    pub level_name: String,
+    /// True when `bInitiallyActive` is set on the definition export.
+    pub initially_active: bool,
+    /// True when `bSendOnly` is set (one-way exit station that is not a normal destination).
+    pub send_only: bool,
+}
+
+/// One resolved or installed Fast Travel destination mapped to its persistent map `.upk` package
+/// (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledTravelDestination {
+    /// Station / outpost identifier (e.g. `"Sanctuary"`, `"SouthernShelf"`, `"ThreeHornsDivide"`,
+    /// `"WindshearWaste"`).
+    pub station_id: String,
+    /// Human-readable outpost display name.
+    pub display_name: String,
+    /// Canonical persistent map package name without `.upk` (e.g. `"Sanctuary_P"`,
+    /// `"SouthernShelf_P"`, `"Ice_P"`, `"Glacial_P"`).
+    pub map_package_name: String,
+    /// Resolved `<cooked_dir>/<map_package_name>.upk` path when present on disk.
+    pub upk_path: Option<PathBuf>,
+    /// True when this destination's map matches the currently loaded map.
+    pub is_current_map: bool,
+    /// True when `<map_package_name>.upk` exists on disk under `cooked_dir`.
+    pub installed: bool,
+}
+
+/// Validated cross-map (or same-map) Fast Travel transition plan (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapTransitionRequest {
+    /// Canonical target map package name without `.upk` (e.g. `"SouthernShelf_P"`).
+    pub target_map_name: String,
+    /// Target station / outpost identifier.
+    pub target_station_id: String,
+    /// Human-readable target display name.
+    pub target_display_name: String,
+    /// Target `<cooked_dir>/<target_map_name>.upk` path.
+    pub target_upk_path: PathBuf,
+    /// True when the destination resolves to the currently loaded map (in-map warp).
+    pub is_same_map: bool,
+}
+
+/// Extracts `FastTravelStationDefinition` exports (`StationLevelName` / `LevelName`,
+/// `StationDisplayName` / `OutpostDisplayName` / `StationSign`, `bInitiallyActive`, `bSendOnly`)
+/// from a decoded [`Package`] in deterministic export order.
+///
+/// **Status: UNVERIFIED** in the running game (clean-room structural property read).
+pub fn extract_travel_definitions_from_package(pkg: &Package) -> Vec<ExtractedTravelDef> {
+    let export_count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+    let mut defs = Vec::new();
+
+    for idx in 1..=export_count {
+        let Ok(entry) = pkg.object(idx) else {
+            continue;
+        };
+        if entry.class == 0 {
+            continue;
+        }
+        let Ok(cls) = pkg.path_of(entry.class) else {
+            continue;
+        };
+        if !is_fast_travel_def_class(&cls) {
+            continue;
+        }
+        let Some(entries) = read_travel_def_props(pkg, idx) else {
+            continue;
+        };
+
+        let raw_level = find_text_prop(&entries, "StationLevelName")
+            .or_else(|| find_text_prop(&entries, "LevelName"));
+        let Some(raw_level) = raw_level else {
+            continue;
+        };
+        let raw_level = raw_level.trim();
+        if raw_level.is_empty() || has_unsafe_path_chars(raw_level) {
+            continue;
+        }
+        let level_stem = strip_ascii_suffix_ignore_case(raw_level, ".upk").unwrap_or(raw_level);
+        if !is_safe_package_stem(level_stem) {
+            continue;
+        }
+        let level_name = normalize_map_stem_casing(level_stem);
+
+        let export_path = pkg.path_of(idx).unwrap_or_else(|_| entry.name.clone());
+        let station_id = entry.name.trim().to_string();
+        if station_id.is_empty() || has_unsafe_path_chars(&station_id) {
+            continue;
+        }
+
+        let display_name = find_text_prop(&entries, "StationDisplayName")
+            .or_else(|| find_text_prop(&entries, "OutpostDisplayName"))
+            .or_else(|| find_text_prop(&entries, "StationSign"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| map_display_name(&level_name));
+
+        let initially_active = find_bool_prop(&entries, "bInitiallyActive").unwrap_or(false);
+        let send_only = find_bool_prop(&entries, "bSendOnly").unwrap_or(false);
+
+        defs.push(ExtractedTravelDef {
+            export_path,
+            station_id,
+            display_name,
+            level_name,
+            initially_active,
+            send_only,
+        });
+    }
+
+    defs.sort_by(|a, b| {
+        a.export_path
+            .to_ascii_lowercase()
+            .cmp(&b.export_path.to_ascii_lowercase())
+            .then_with(|| a.station_id.cmp(&b.station_id))
+    });
+    defs
+}
+
+/// Resolves a Fast Travel menu entry's `(location_id, outpost_name)` to its canonical
+/// `<MapName>_P` package name and checks whether `<cooked_dir>/<MapName>_P.upk` exists on disk
+/// when `cooked_dir` is provided (**UNVERIFIED** host stand-in).
+///
+/// Rejects empty inputs and any path traversal or unsafe path characters (`..`, `/`, `\`, NUL, `:`)
+/// cleanly by returning `None`.
+pub fn resolve_travel_map_package(
+    location_id: &str,
+    outpost_name: &str,
+    cooked_dir: Option<&Path>,
+) -> Option<InstalledTravelDestination> {
+    let loc_trimmed = location_id.trim();
+    let outpost_trimmed = outpost_name.trim();
+
+    if loc_trimmed.is_empty() && outpost_trimmed.is_empty() {
+        return None;
+    }
+    if has_unsafe_path_chars(loc_trimmed) || has_unsafe_path_chars(outpost_trimmed) {
+        return None;
+    }
+
+    let loc_token = if loc_trimmed.is_empty() {
+        None
+    } else {
+        extract_safe_leaf_token(loc_trimmed)
+    };
+    let outpost_token = if outpost_trimmed.is_empty() {
+        None
+    } else {
+        extract_safe_leaf_token(outpost_trimmed)
+    };
+
+    // If a non-empty `location_id` was supplied, it must yield a valid safe token (prevents
+    // malformed or non-ASCII `location_id` values from silently falling through).
+    if !loc_trimmed.is_empty() && loc_token.is_none() {
+        return None;
+    }
+
+    let primary_token = loc_token.or(outpost_token)?;
+    let secondary_token = outpost_token;
+
+    // Resolve the canonical map package stem and optional on-disk `.upk` path.
+    let (map_package_name, upk_path) =
+        resolve_tokens_to_map_package(primary_token, secondary_token, cooked_dir)?;
+
+    let station_id_raw = strip_ascii_suffix_ignore_case(primary_token, "_P").unwrap_or(primary_token);
+    let station_id = if station_id_raw.is_empty() {
+        primary_token.to_string()
+    } else {
+        station_id_raw.to_string()
+    };
+
+    let display_name = if !outpost_trimmed.is_empty() {
+        if outpost_trimmed.contains(' ') {
+            outpost_trimmed.to_string()
+        } else {
+            map_display_name(outpost_trimmed)
+        }
+    } else {
+        map_display_name(&station_id)
+    };
+
+    let installed = upk_path.is_some();
+    Some(InstalledTravelDestination {
+        station_id,
+        display_name,
+        map_package_name,
+        upk_path,
+        is_current_map: false,
+        installed,
+    })
+}
+
+/// Deterministically discovers installed Fast Travel destinations in `cooked_dir`, reading real
+/// `FastTravelStationDefinition` exports from `Startup.upk` (and `GD_FastTravelStations_SF.upk`
+/// when present) plus any remaining installed `*_P.upk` map packages on disk (**UNVERIFIED** host
+/// stand-in).
+///
+/// Entries are sorted deterministically (using `DetMap`, never `HashMap`) and destinations whose
+/// map matches `current_map` are marked `is_current_map: true`.
+pub fn discover_installed_travel_destinations(
+    cooked_dir: &Path,
+    current_map: &str,
+) -> Vec<InstalledTravelDestination> {
+    let upk_index = scan_cooked_upk_index(cooked_dir);
+    if upk_index.is_empty() {
+        return Vec::new();
+    }
+
+    let current_canonical = canonicalize_current_map(current_map, &upk_index);
+
+    // 1. Read real `FastTravelStationDefinition` exports from `Startup.upk` (and
+    //    `GD_FastTravelStations_SF.upk` when present).
+    let mut extracted_defs = Vec::new();
+    for def_pkg_key in ["startup", "gd_fasttravelstations_sf"] {
+        if let Some((_, pkg_path)) = upk_index.get(def_pkg_key)
+            && let Ok(pkg) = Package::load(pkg_path)
+        {
+            extracted_defs.extend(extract_travel_definitions_from_package(&pkg));
+        }
+    }
+
+    let mut destinations: Vec<InstalledTravelDestination> = Vec::new();
+    let mut seen_station_map: DetMap<(String, String), ()> = DetMap::new();
+    let mut covered_maps: DetMap<String, ()> = DetMap::new();
+
+    for def in extracted_defs {
+        if def.send_only {
+            continue;
+        }
+        let Some((disk_stem, disk_path)) = lookup_upk_in_index(&def.level_name, &upk_index) else {
+            continue;
+        };
+        let map_lower = disk_stem.to_ascii_lowercase();
+        let dedup_key = (def.station_id.to_ascii_lowercase(), map_lower.clone());
+        if seen_station_map.contains_key(&dedup_key) {
+            continue;
+        }
+        seen_station_map.insert(dedup_key, ());
+        covered_maps.insert(map_lower.clone(), ());
+
+        let is_current_map = current_canonical
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(&disk_stem));
+        destinations.push(InstalledTravelDestination {
+            station_id: def.station_id,
+            display_name: def.display_name,
+            map_package_name: disk_stem,
+            upk_path: Some(disk_path),
+            is_current_map,
+            installed: true,
+        });
+    }
+
+    // 2. Include any remaining installed `*_P.upk` map files not already covered by a loaded
+    //    `FastTravelStationDefinition` (handles synthetic directories without `Startup.upk` and
+    //    extra base-game / DLC persistent maps).
+    for (stem_lower, (disk_stem, disk_path)) in &upk_index {
+        if covered_maps.contains_key(stem_lower) {
+            continue;
+        }
+        let Some(base_id) = strip_ascii_suffix_ignore_case(disk_stem, "_P") else {
+            continue;
+        };
+        if base_id.is_empty() || !is_safe_package_stem(disk_stem) {
+            continue;
+        }
+        let is_current_map = current_canonical
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(disk_stem));
+        destinations.push(InstalledTravelDestination {
+            station_id: base_id.to_string(),
+            display_name: map_display_name(disk_stem),
+            map_package_name: disk_stem.clone(),
+            upk_path: Some(disk_path.clone()),
+            is_current_map,
+            installed: true,
+        });
+    }
+
+    destinations.sort_by(|a, b| {
+        a.display_name
+            .to_ascii_lowercase()
+            .cmp(&b.display_name.to_ascii_lowercase())
+            .then_with(|| {
+                a.station_id
+                    .to_ascii_lowercase()
+                    .cmp(&b.station_id.to_ascii_lowercase())
+            })
+            .then_with(|| {
+                a.map_package_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.map_package_name.to_ascii_lowercase())
+            })
+    });
+    destinations
+}
+
+/// Validates and plans a Fast Travel transition from `current_map` to `(location_id, outpost_name)`
+/// against `cooked_dir` (**UNVERIFIED** host stand-in).
+///
+/// - Rejects empty strings and path-traversal / unsafe characters (`..`, `/`, `\`, NUL, `:`).
+/// - Returns `Ok(MapTransitionRequest { is_same_map: true, .. })` when the destination resolves to
+///   `current_map` (preserving existing in-Sanctuary fast-travel warp).
+/// - Returns `Ok(MapTransitionRequest { is_same_map: false, .. })` when `<target_map_name>.upk`
+///   exists inside `cooked_dir`, and `Err(...)` if the target map package is not installed.
+pub fn plan_fast_travel_transition(
+    current_map: &str,
+    location_id: &str,
+    outpost_name: &str,
+    cooked_dir: &Path,
+) -> Result<MapTransitionRequest, String> {
+    let current_trimmed = current_map.trim();
+    if current_trimmed.is_empty() {
+        return Err("current map name is empty".to_string());
+    }
+    if has_unsafe_path_chars(current_trimmed)
+        || has_unsafe_path_chars(location_id)
+        || has_unsafe_path_chars(outpost_name)
+    {
+        return Err("fast travel path contains forbidden traversal or separator characters".to_string());
+    }
+    if location_id.trim().is_empty() && outpost_name.trim().is_empty() {
+        return Err("fast travel destination is empty".to_string());
+    }
+
+    let current_token = extract_safe_leaf_token(current_trimmed)
+        .ok_or_else(|| format!("invalid current map identifier '{current_trimmed}'"))?;
+    let (current_canonical, _) =
+        resolve_tokens_to_map_package(current_token, None, Some(cooked_dir))
+            .ok_or_else(|| format!("cannot resolve current map '{current_trimmed}'"))?;
+
+    let dest = resolve_travel_map_package(location_id, outpost_name, Some(cooked_dir)).ok_or_else(
+        || {
+            format!(
+                "cannot resolve fast travel destination (location_id='{location_id}', outpost_name='{outpost_name}')"
+            )
+        },
+    )?;
+
+    if !is_safe_package_stem(&dest.map_package_name) {
+        return Err(format!(
+            "resolved map package name '{}' failed path safety check",
+            dest.map_package_name
+        ));
+    }
+
+    let is_same_map = dest.map_package_name.eq_ignore_ascii_case(&current_canonical);
+    if is_same_map {
+        let target_upk_path = dest
+            .upk_path
+            .unwrap_or_else(|| cooked_dir.join(format!("{}.upk", dest.map_package_name)));
+        return Ok(MapTransitionRequest {
+            target_map_name: dest.map_package_name,
+            target_station_id: dest.station_id,
+            target_display_name: dest.display_name,
+            target_upk_path,
+            is_same_map: true,
+        });
+    }
+
+    let Some(target_upk_path) = dest.upk_path.filter(|p| p.is_file() && p.parent() == Some(cooked_dir))
+    else {
+        return Err(format!(
+            "target map package '{}.upk' is not installed in '{}'",
+            dest.map_package_name,
+            cooked_dir.display()
+        ));
+    };
+
+    Ok(MapTransitionRequest {
+        target_map_name: dest.map_package_name,
+        target_station_id: dest.station_id,
+        target_display_name: dest.display_name,
+        target_upk_path,
+        is_same_map: false,
+    })
+}
+
+fn is_fast_travel_def_class(cls: &str) -> bool {
+    cls == FAST_TRAVEL_STATION_DEF_CLASS
+        || cls == "FastTravelStationDefinition"
+        || cls.ends_with(".FastTravelStationDefinition")
+}
+
+fn read_travel_def_props(pkg: &Package, export_idx: i32) -> Option<Vec<PropEntry>> {
+    for prefix in [PropertyPrefix::Ordinary.bytes(), 0usize] {
+        if let Ok(walked) = props::read_tagged(pkg, export_idx, prefix, &NoArrayTypes)
+            && !walked.entries.is_empty()
+        {
+            return Some(walked.entries);
+        }
+    }
+    None
+}
+
+fn find_text_prop<'a>(entries: &'a [PropEntry], name: &str) -> Option<&'a str> {
+    let entry = entries
+        .iter()
+        .find(|e| e.index == 0 && e.name.eq_ignore_ascii_case(name))?;
+    match &entry.value {
+        PropValue::Str(s) | PropValue::Name(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn find_bool_prop(entries: &[PropEntry], name: &str) -> Option<bool> {
+    let entry = entries
+        .iter()
+        .find(|e| e.index == 0 && e.name.eq_ignore_ascii_case(name))?;
+    match entry.value {
+        PropValue::Bool(b) => Some(b),
+        _ => None,
+    }
+}
+
+/// Returns true if `raw` contains any path traversal (`..`), separator (`/`, `\`), NUL, or drive
+/// delimiter (`:`). Pure byte/char check: panic-free on arbitrary UTF-8.
+fn has_unsafe_path_chars(raw: &str) -> bool {
+    raw.contains("..")
+        || raw
+            .chars()
+            .any(|ch| matches!(ch, '/' | '\\' | '\0' | ':'))
+}
+
+/// Strips an ASCII `suffix` from `s` case-insensitively without slicing inside multi-byte UTF-8.
+fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    debug_assert!(suffix.is_ascii());
+    let sb = s.as_bytes();
+    let suf = suffix.as_bytes();
+    if sb.len() >= suf.len() && sb[sb.len() - suf.len()..].eq_ignore_ascii_case(suf) {
+        s.get(..sb.len() - suf.len())
+    } else {
+        None
+    }
+}
+
+/// Returns true when `stem` is a safe single filename stem (`[A-Za-z0-9_-]+`).
+fn is_safe_package_stem(stem: &str) -> bool {
+    !stem.is_empty()
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Extracts a safe leaf identifier from a UE3 object path or package name (stripping optional
+/// `.upk` suffix first so `"Sanctuary_P.upk"` keeps `"Sanctuary_P"` intact).
+fn extract_safe_leaf_token(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || has_unsafe_path_chars(trimmed) {
+        return None;
+    }
+    let without_upk = strip_ascii_suffix_ignore_case(trimmed, ".upk").unwrap_or(trimmed);
+    if without_upk.is_empty() {
+        return None;
+    }
+    let mut leaf = without_upk;
+    if without_upk.contains('.') {
+        for seg in without_upk.split('.') {
+            if !is_safe_package_stem(seg) {
+                return None;
+            }
+            leaf = seg;
+        }
+    }
+    is_safe_package_stem(leaf).then_some(leaf)
+}
+
+fn lookup_known_station_map(token: &str) -> Option<&'static str> {
+    for &(station, map_pkg) in KNOWN_STATION_TO_MAP {
+        if token.eq_ignore_ascii_case(station) || token.eq_ignore_ascii_case(map_pkg) {
+            return Some(map_pkg);
+        }
+    }
+    None
+}
+
+fn lookup_known_map_package(stem: &str) -> Option<&'static str> {
+    for &(_, map_pkg) in KNOWN_STATION_TO_MAP {
+        if stem.eq_ignore_ascii_case(map_pkg) {
+            return Some(map_pkg);
+        }
+    }
+    None
+}
+
+fn normalize_map_stem_casing(stem: &str) -> String {
+    if let Some(known) = lookup_known_map_package(stem) {
+        return known.to_string();
+    }
+    if let Some(prefix) = strip_ascii_suffix_ignore_case(stem, "_P")
+        && !prefix.is_empty()
+    {
+        return format!("{prefix}_P");
+    }
+    stem.to_string()
+}
+
+fn resolve_tokens_to_map_package(
+    primary_token: &str,
+    secondary_token: Option<&str>,
+    cooked_dir: Option<&Path>,
+) -> Option<(String, Option<PathBuf>)> {
+    if !is_safe_package_stem(primary_token) {
+        return None;
+    }
+
+    let explicit_p = strip_ascii_suffix_ignore_case(primary_token, "_P")
+        .is_some_and(|prefix| !prefix.is_empty());
+
+    // Build an ordered list of candidate map package stems (without `.upk`).
+    let mut candidates: Vec<String> = Vec::with_capacity(4);
+    let mut push_unique = |cand: String| {
+        if is_safe_package_stem(&cand)
+            && !candidates
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&cand))
+        {
+            candidates.push(cand);
+        }
+    };
+
+    if explicit_p {
+        // Explicit `_P` package name (e.g. `"Sanctuary_P"`, `"sanctuary_p.upk"`, `"IceEast_P"`).
+        push_unique(normalize_map_stem_casing(primary_token));
+    } else {
+        // Check direct `<token>_P` on disk first when `cooked_dir` is provided, so synthetic or
+        // custom `<Token>_P.upk` fixtures work immediately; otherwise prefer known BL2 aliases.
+        if cooked_dir.is_some() {
+            push_unique(format!("{primary_token}_P"));
+        }
+        if let Some(known) = lookup_known_station_map(primary_token) {
+            push_unique(known.to_string());
+        }
+        if let Some(sec) = secondary_token
+            && is_safe_package_stem(sec)
+        {
+            if let Some(known) = lookup_known_station_map(sec) {
+                push_unique(known.to_string());
+            } else if strip_ascii_suffix_ignore_case(sec, "_P")
+                .is_some_and(|prefix| !prefix.is_empty())
+            {
+                push_unique(normalize_map_stem_casing(sec));
+            }
+        }
+        push_unique(format!("{primary_token}_P"));
+    }
+
+    let default_stem = candidates.first()?.clone();
+
+    if let Some(dir) = cooked_dir {
+        for cand in &candidates {
+            if let Some((disk_stem, disk_path)) = find_installed_upk_in_dir(dir, cand) {
+                return Some((disk_stem, Some(disk_path)));
+            }
+        }
+        // Not installed on disk: prefer the known BL2 alias when one exists (e.g.
+        // `"ThreeHornsDivide"` -> `"Ice_P"` instead of `"ThreeHornsDivide_P"`).
+        if !explicit_p {
+            if let Some(known) = lookup_known_station_map(primary_token) {
+                return Some((known.to_string(), None));
+            }
+            if let Some(sec) = secondary_token
+                && let Some(known) = lookup_known_station_map(sec)
+            {
+                return Some((known.to_string(), None));
+            }
+        }
+    }
+
+    Some((default_stem, None))
+}
+
+fn find_installed_upk_in_dir(cooked_dir: &Path, map_stem: &str) -> Option<(String, PathBuf)> {
+    if !is_safe_package_stem(map_stem) {
+        return None;
+    }
+    // Check directory entries deterministically so case-insensitive matching works on both
+    // case-sensitive and case-insensitive filesystems and recovers the exact on-disk casing.
+    if let Ok(entries) = std::fs::read_dir(cooked_dir) {
+        let mut matched: Option<(String, PathBuf)> = None;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(stem) = strip_ascii_suffix_ignore_case(file_name, ".upk") else {
+                continue;
+            };
+            if stem.eq_ignore_ascii_case(map_stem) && path.is_file() {
+                let candidate = (stem.to_string(), path);
+                if matched
+                    .as_ref()
+                    .is_none_or(|(prev, _)| candidate.0 < *prev)
+                {
+                    matched = Some(candidate);
+                }
+            }
+        }
+        if matched.is_some() {
+            return matched;
+        }
+    }
+
+    let direct = cooked_dir.join(format!("{map_stem}.upk"));
+    direct
+        .is_file()
+        .then(|| (map_stem.to_string(), direct))
+}
+
+fn scan_cooked_upk_index(cooked_dir: &Path) -> DetMap<String, (String, PathBuf)> {
+    let mut index: DetMap<String, (String, PathBuf)> = DetMap::new();
+    let Ok(entries) = std::fs::read_dir(cooked_dir) else {
+        return index;
+    };
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(stem) = strip_ascii_suffix_ignore_case(file_name, ".upk") else {
+            continue;
+        };
+        if !is_safe_package_stem(stem) {
+            continue;
+        }
+        files.push((stem.to_string(), path));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (stem, path) in files {
+        index
+            .entry(stem.to_ascii_lowercase())
+            .or_insert((stem, path));
+    }
+    index
+}
+
+fn lookup_upk_in_index(
+    raw_level: &str,
+    upk_index: &DetMap<String, (String, PathBuf)>,
+) -> Option<(String, PathBuf)> {
+    let stem = strip_ascii_suffix_ignore_case(raw_level.trim(), ".upk").unwrap_or(raw_level.trim());
+    if !is_safe_package_stem(stem) {
+        return None;
+    }
+    if let Some(found) = upk_index.get(&stem.to_ascii_lowercase()) {
+        return Some(found.clone());
+    }
+    let with_p = if strip_ascii_suffix_ignore_case(stem, "_P").is_some() {
+        stem.to_ascii_lowercase()
+    } else {
+        format!("{}_p", stem.to_ascii_lowercase())
+    };
+    upk_index.get(&with_p).cloned()
+}
+
+fn canonicalize_current_map(
+    current_map: &str,
+    upk_index: &DetMap<String, (String, PathBuf)>,
+) -> Option<String> {
+    let token = extract_safe_leaf_token(current_map)?;
+    if let Some((disk_stem, _)) = lookup_upk_in_index(token, upk_index) {
+        return Some(disk_stem);
+    }
+    if let Some(known) = lookup_known_station_map(token) {
+        if let Some((disk_stem, _)) = lookup_upk_in_index(known, upk_index) {
+            return Some(disk_stem);
+        }
+        return Some(known.to_string());
+    }
+    if strip_ascii_suffix_ignore_case(token, "_P").is_some() {
+        Some(normalize_map_stem_casing(token))
+    } else {
+        Some(format!("{token}_P"))
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ draw-slot & math helpers
 
 fn texture_candidate(path: Option<&str>) -> Vec<DiffuseCandidate> {
@@ -3908,5 +4676,353 @@ mod tests {
         assert_eq!(plan.meshes.len(), 4);
         assert!(!plan.batches.is_empty());
         assert!(!state.collision_brushes(0).is_empty());
+    }
+
+    fn make_synthetic_travel_defs_package() -> Vec<u8> {
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        let mut b = PackageBuilder::new_empty();
+        let core_pkg = b.add_import("Core", "Package", 0, "WillowGame");
+        let ft_def_cls = b.add_import("Core", "Class", core_pkg, "FastTravelStationDefinition");
+        let pkg_cls = b.add_import("Core", "Class", 0, "Package");
+        let root_group = b.add_export(pkg_cls, "SynthFastTravel", vec![0u8; 4]);
+
+        // Export 1: real-style StationLevelName (NameProperty) + StationDisplayName + bInitiallyActive=true.
+        let mut p1 = vec![0u8; 4];
+        p1.extend_from_slice(&b.name_tag("StationLevelName", "alphaoutpost_p"));
+        p1.extend_from_slice(&b.str_tag("StationDisplayName", "Alpha Outpost"));
+        p1.extend_from_slice(&b.bool_tag("bInitiallyActive", true));
+        p1.extend_from_slice(&b.none());
+        let mut e1 = Export::new(ft_def_cls, "AlphaStation", p1);
+        e1.outer = root_group;
+        b.add_export_with(e1);
+
+        // Export 2: LevelName (StrProperty) + OutpostDisplayName + bInitiallyActive=false.
+        let mut p2 = vec![0u8; 4];
+        p2.extend_from_slice(&b.str_tag("LevelName", "BetaRidge_P.upk"));
+        p2.extend_from_slice(&b.str_tag("OutpostDisplayName", "Beta Ridge"));
+        p2.extend_from_slice(&b.bool_tag("bInitiallyActive", false));
+        p2.extend_from_slice(&b.none());
+        let mut e2 = Export::new(ft_def_cls, "BetaStation", p2);
+        e2.outer = root_group;
+        b.add_export_with(e2);
+
+        // Export 3: send-only station (extracted with send_only=true, excluded from normal destination discovery).
+        let mut p3 = vec![0u8; 4];
+        p3.extend_from_slice(&b.name_tag("StationLevelName", "GammaExit_P"));
+        p3.extend_from_slice(&b.str_tag("StationDisplayName", "Gamma Exit"));
+        p3.extend_from_slice(&b.bool_tag("bSendOnly", true));
+        p3.extend_from_slice(&b.none());
+        let mut e3 = Export::new(ft_def_cls, "GammaOneWay", p3);
+        e3.outer = root_group;
+        b.add_export_with(e3);
+
+        // Export 4: unsafe traversal LevelName must be skipped cleanly.
+        let mut p4 = vec![0u8; 4];
+        p4.extend_from_slice(&b.str_tag("LevelName", "../EvilMap_P"));
+        p4.extend_from_slice(&b.str_tag("StationDisplayName", "Evil"));
+        p4.extend_from_slice(&b.none());
+        let mut e4 = Export::new(ft_def_cls, "BadStation", p4);
+        e4.outer = root_group;
+        b.add_export_with(e4);
+
+        b.build()
+    }
+
+    #[test]
+    fn extract_travel_definitions_from_synthetic_package_reads_props_and_filters_unsafe() {
+        let bytes = make_synthetic_travel_defs_package();
+        let pkg = Package::from_decoded(PathBuf::new(), "SynthStartup".to_string(), bytes)
+            .expect("synthetic travel-def package must parse");
+
+        let defs = extract_travel_definitions_from_package(&pkg);
+        assert_eq!(defs.len(), 3, "unsafe traversal export must be skipped");
+
+        assert_eq!(defs[0].station_id, "AlphaStation");
+        assert_eq!(defs[0].export_path, "SynthFastTravel.AlphaStation");
+        assert_eq!(defs[0].level_name, "alphaoutpost_P");
+        assert_eq!(defs[0].display_name, "Alpha Outpost");
+        assert!(defs[0].initially_active);
+        assert!(!defs[0].send_only);
+
+        assert_eq!(defs[1].station_id, "BetaStation");
+        assert_eq!(defs[1].level_name, "BetaRidge_P");
+        assert_eq!(defs[1].display_name, "Beta Ridge");
+        assert!(!defs[1].initially_active);
+        assert!(!defs[1].send_only);
+
+        assert_eq!(defs[2].station_id, "GammaOneWay");
+        assert_eq!(defs[2].level_name, "GammaExit_P");
+        assert_eq!(defs[2].display_name, "Gamma Exit");
+        assert!(defs[2].send_only);
+    }
+
+    #[test]
+    fn resolve_and_plan_fast_travel_handles_same_map_cross_map_missing_traversal_and_utf8() {
+        let uniq = format!(
+            "ow_fast_travel_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(uniq);
+        std::fs::create_dir_all(&dir).expect("create synthetic cooked_dir");
+
+        // Write synthetic Startup.upk + synthetic installed map .upk files.
+        std::fs::write(dir.join("Startup.upk"), make_synthetic_travel_defs_package())
+            .expect("write Startup.upk");
+        for map_file in [
+            "Sanctuary_P.upk",
+            "SouthernShelf_P.upk",
+            "Ice_P.upk",
+            "Glacial_P.upk",
+            "AlphaOutpost_P.upk",
+            "GammaExit_P.upk",
+            "DeltaExtra_P.upk",
+        ] {
+            std::fs::write(dir.join(map_file), b"SYNTH_UPK").expect("write synth map");
+        }
+
+        // 1. Normalization & case-insensitive _P / .upk handling (with and without cooked_dir).
+        let norm_sanc = resolve_travel_map_package("sanctuary_p.UPK", "", Some(&dir))
+            .expect("sanctuary_p.UPK must resolve");
+        assert_eq!(norm_sanc.map_package_name, "Sanctuary_P");
+        assert_eq!(norm_sanc.station_id, "sanctuary");
+        assert!(norm_sanc.installed);
+        assert_eq!(norm_sanc.upk_path, Some(dir.join("Sanctuary_P.upk")));
+
+        let norm_none = resolve_travel_map_package("GD_FastTravelStations.ThreeHornsDivide", "ThreeHornsDivide", None)
+            .expect("ThreeHornsDivide alias must resolve without cooked_dir");
+        assert_eq!(norm_none.map_package_name, "Ice_P");
+        assert_eq!(norm_none.station_id, "ThreeHornsDivide");
+        assert!(!norm_none.installed);
+        assert!(norm_none.upk_path.is_none());
+
+        let norm_ws = resolve_travel_map_package("WindshearWaste", "WindshearWaste", Some(&dir))
+            .expect("WindshearWaste must resolve to Glacial_P");
+        assert_eq!(norm_ws.map_package_name, "Glacial_P");
+        assert!(norm_ws.installed);
+
+        // Explicit `_P` stem not in the alias map keeps its explicit stem without rewriting.
+        let explicit = resolve_travel_map_package("IceEast_P", "", None).expect("IceEast_P");
+        assert_eq!(explicit.map_package_name, "IceEast_P");
+
+        // Multi-byte UTF-8 and empty inputs must never panic and must reject cleanly.
+        assert!(resolve_travel_map_package("日本語", "日本語", Some(&dir)).is_none());
+        assert!(resolve_travel_map_package("日本語_P.upk", "", None).is_none());
+        assert!(resolve_travel_map_package("", "", Some(&dir)).is_none());
+
+        // 2. Same-map warp plan (preserves in-Sanctuary fast travel).
+        let same = plan_fast_travel_transition(
+            "Sanctuary_P",
+            "GD_FastTravelStations.Sanctuary",
+            "Sanctuary",
+            &dir,
+        )
+        .expect("same-map Sanctuary transition must succeed");
+        assert!(same.is_same_map);
+        assert_eq!(same.target_map_name, "Sanctuary_P");
+        assert_eq!(same.target_station_id, "Sanctuary");
+
+        // 3. Valid installed cross-map plan.
+        let cross = plan_fast_travel_transition(
+            "Sanctuary",
+            "GD_FastTravelStations.SouthernShelf",
+            "SouthernShelf",
+            &dir,
+        )
+        .expect("installed SouthernShelf_P transition must succeed");
+        assert!(!cross.is_same_map);
+        assert_eq!(cross.target_map_name, "SouthernShelf_P");
+        assert_eq!(cross.target_station_id, "SouthernShelf");
+        assert_eq!(cross.target_display_name, "Southern Shelf");
+        assert_eq!(cross.target_upk_path, dir.join("SouthernShelf_P.upk"));
+
+        // 4. Missing .upk refusal.
+        let missing = plan_fast_travel_transition(
+            "Sanctuary_P",
+            "GD_FastTravelStations.TundraExpress",
+            "TundraExpress",
+            &dir,
+        );
+        assert!(
+            missing.is_err(),
+            "missing TundraExpress_P.upk must be refused: {missing:?}"
+        );
+
+        // 5. Strict path-traversal & unsafe character rejection.
+        for bad in [
+            "../evil",
+            "..\\evil",
+            "sub/Sanctuary_P",
+            "sub\\Sanctuary_P",
+            "Sanctuary\0_P",
+            "C:Sanctuary_P",
+            "..",
+            "",
+        ] {
+            assert!(
+                resolve_travel_map_package(bad, "", Some(&dir)).is_none(),
+                "resolve must reject unsafe location_id={bad:?}"
+            );
+            assert!(
+                plan_fast_travel_transition("Sanctuary_P", bad, "", &dir).is_err(),
+                "plan must reject unsafe location_id={bad:?}"
+            );
+            assert!(
+                plan_fast_travel_transition("Sanctuary_P", "Sanctuary", bad, &dir).is_err()
+                    || bad.is_empty(),
+                "plan must reject unsafe outpost_name={bad:?}"
+            );
+            assert!(
+                plan_fast_travel_transition(bad, "Sanctuary", "Sanctuary", &dir).is_err(),
+                "plan must reject unsafe current_map={bad:?}"
+            );
+        }
+
+        // 6. Deterministic discovery combines Startup.upk definitions + remaining *_P.upk files,
+        //    excludes send_only stations (`GammaOneWay`) and missing maps (`BetaRidge_P`), and
+        //    marks `current_map` accurately.
+        let discovered_a = discover_installed_travel_destinations(&dir, "Sanctuary_P");
+        let discovered_b = discover_installed_travel_destinations(&dir, "sanctuary");
+        assert_eq!(discovered_a, discovered_b, "discovery must be 100% deterministic");
+
+        // AlphaStation from Startup.upk resolved case-insensitively to AlphaOutpost_P.upk.
+        let alpha = discovered_a
+            .iter()
+            .find(|d| d.station_id == "AlphaStation")
+            .expect("AlphaStation from Startup.upk must be discovered");
+        assert_eq!(alpha.display_name, "Alpha Outpost");
+        assert_eq!(alpha.map_package_name, "AlphaOutpost_P");
+        assert!(alpha.installed);
+        assert!(!alpha.is_current_map);
+
+        // BetaStation has no BetaRidge_P.upk on disk -> excluded.
+        assert!(
+            discovered_a.iter().all(|d| d.station_id != "BetaStation"),
+            "uninstalled map must not be reported as installed"
+        );
+        // GammaOneWay is bSendOnly=true -> excluded as a Startup def, though GammaExit_P.upk exists as raw *_P.
+        assert!(
+            discovered_a.iter().all(|d| d.station_id != "GammaOneWay"),
+            "send_only Startup definition must be excluded"
+        );
+        // Sanctuary_P is marked is_current_map=true; DeltaExtra_P is discovered from disk scan.
+        let sanc = discovered_a
+            .iter()
+            .find(|d| d.map_package_name == "Sanctuary_P")
+            .expect("Sanctuary_P must be discovered");
+        assert!(sanc.is_current_map);
+        assert!(
+            discovered_a
+                .iter()
+                .any(|d| d.map_package_name == "DeltaExtra_P" && d.display_name == "Delta Extra")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_discovers_installed_fast_travel_destinations() {
+        let cooked = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .map(|r| PathBuf::from(r).join("WillowGame").join("CookedPCConsole"))
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(
+                        r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole",
+                    ),
+                    PathBuf::from(
+                        r"D:\SteamLibrary\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole",
+                    ),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+            .expect("Borderlands 2 CookedPCConsole not found");
+
+        let destinations = discover_installed_travel_destinations(&cooked, "Sanctuary_P");
+        let destinations_repeat = discover_installed_travel_destinations(&cooked, "sanctuary_p.upk");
+        assert_eq!(
+            destinations, destinations_repeat,
+            "real-install discovery must be deterministic"
+        );
+
+        println!(
+            "real_install_discovers_installed_fast_travel_destinations: resolved {} destinations from {}",
+            destinations.len(),
+            cooked.display()
+        );
+        for d in &destinations {
+            assert!(d.installed, "discovered destination must be installed: {d:?}");
+            let upk = d.upk_path.as_ref().expect("upk_path must be Some");
+            assert!(upk.is_file(), "upk_path must exist on disk: {}", upk.display());
+            println!(
+                "  station_id={:<22} display={:<36} map={:<22} current={}",
+                d.station_id, d.display_name, d.map_package_name, d.is_current_map
+            );
+        }
+
+        // Must discover multiple installed base-game maps (Startup.upk + *_P.upk).
+        assert!(
+            destinations.len() >= 20,
+            "expected at least 20 installed destinations, got {}",
+            destinations.len()
+        );
+
+        // Verify Sanctuary, Southern Shelf, Three Horns Divide, and Windshear Waste (Glacial_P).
+        let sanctuary = destinations
+            .iter()
+            .find(|d| d.map_package_name.eq_ignore_ascii_case("Sanctuary_P"))
+            .expect("Sanctuary_P must be discovered");
+        assert!(sanctuary.is_current_map, "Sanctuary_P must be marked is_current_map");
+
+        let southern_shelf = destinations
+            .iter()
+            .find(|d| d.map_package_name.eq_ignore_ascii_case("SouthernShelf_P"))
+            .expect("SouthernShelf_P must be discovered");
+        assert!(!southern_shelf.is_current_map);
+
+        let three_horns_divide = destinations
+            .iter()
+            .find(|d| {
+                d.map_package_name.eq_ignore_ascii_case("Ice_P")
+                    || d.display_name.eq_ignore_ascii_case("Three Horns Divide")
+            })
+            .expect("Three Horns Divide (Ice_P) must be discovered");
+        assert_eq!(three_horns_divide.map_package_name, "Ice_P");
+
+        let windshear_waste = destinations
+            .iter()
+            .find(|d| d.map_package_name.eq_ignore_ascii_case("Glacial_P"))
+            .expect("Windshear Waste / Claptrap's Place (Glacial_P) must be discovered");
+        assert_eq!(windshear_waste.map_package_name, "Glacial_P");
+
+        // Verify resolve_travel_map_package & plan_fast_travel_transition on all 4 core destinations.
+        let plan_same = plan_fast_travel_transition(
+            "Sanctuary_P",
+            "GD_FastTravelStations.Sanctuary",
+            "Sanctuary",
+            &cooked,
+        )
+        .expect("Sanctuary same-map plan");
+        assert!(plan_same.is_same_map);
+        assert_eq!(plan_same.target_map_name, "Sanctuary_P");
+
+        for (loc_id, outpost, expected_map) in [
+            ("GD_FastTravelStations.SouthernShelf", "SouthernShelf", "SouthernShelf_P"),
+            ("GD_FastTravelStations.ThreeHornsDivide", "ThreeHornsDivide", "Ice_P"),
+            ("GD_FastTravelStations.WindshearWaste", "WindshearWaste", "Glacial_P"),
+        ] {
+            let plan = plan_fast_travel_transition("Sanctuary_P", loc_id, outpost, &cooked)
+                .unwrap_or_else(|e| panic!("plan for {loc_id} failed: {e}"));
+            assert!(!plan.is_same_map);
+            assert_eq!(plan.target_map_name, expected_map);
+            assert!(plan.target_upk_path.is_file());
+        }
     }
 }
