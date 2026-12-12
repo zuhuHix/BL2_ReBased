@@ -114,6 +114,34 @@ const TOAST_BG: [u8; 4] = [12, 18, 28, 224];
 const TOAST_BORDER: [u8; 4] = [68, 204, 238, 240];
 const TOAST_ACCENT: [u8; 4] = [250, 204, 52, 255];
 
+// Lane WB1-FLOATING-DAMAGE-ENEMY-BARS-AND-SUBTITLES (AI-assisted (Antigravity / Gemini 4 Neon);
+// UNVERIFIED host stand-in dimensions, colors, fade curves, and projection offsets).
+const MAX_FLOATING_DAMAGE_EVENTS: usize = 64;
+const FLOATING_DAMAGE_LIFETIME_SEC: f32 = 1.2;
+const FLOATING_DAMAGE_FADE_WINDOW_SEC: f32 = 0.35;
+const FLOATING_DAMAGE_RISE_PX: f32 = 52.0;
+const DAMAGE_SHADOW_RGB: [u8; 3] = [8, 10, 14];
+const CRIT_BANNER_FILL_RGB: [u8; 3] = [184, 24, 24];
+const CRIT_BANNER_GOLD_RGB: [u8; 3] = [255, 214, 56];
+
+const MAX_ENEMY_HEALTH_BARS: usize = 24;
+const ENEMY_BAR_FRAME_BG: [u8; 4] = [12, 15, 20, 224];
+const ENEMY_BAR_FRAME_BORDER: [u8; 4] = [74, 84, 98, 235];
+const ENEMY_BAR_TRACK_BG: [u8; 4] = [26, 28, 34, 240];
+const ENEMY_HEALTH_FILL: [u8; 4] = [214, 38, 42, 255];
+const ENEMY_SHIELD_FILL: [u8; 4] = [52, 186, 242, 255];
+const STATUS_BADGE_SLAG: [u8; 4] = [184, 98, 252, 255];
+const STATUS_BADGE_FIRE: [u8; 4] = [248, 140, 36, 255];
+const STATUS_BADGE_SHK: [u8; 4] = [68, 212, 248, 255];
+const STATUS_BADGE_COR: [u8; 4] = [92, 224, 78, 255];
+const STATUS_BADGE_LOCK: [u8; 4] = [242, 92, 222, 255];
+const STATUS_BADGE_TEXT: [u8; 4] = [12, 14, 18, 255];
+
+const SUBTITLE_BG: [u8; 4] = [10, 14, 20, 208];
+const SUBTITLE_BORDER: [u8; 4] = [68, 204, 238, 220];
+const SUBTITLE_SPEAKER: [u8; 4] = [250, 204, 52, 255];
+const SUBTITLE_TEXT: [u8; 4] = [244, 246, 250, 255];
+
 fn linear_channel_to_srgb_u8(linear: f32) -> u8 {
     if !linear.is_finite() || linear <= 0.0 {
         return 0;
@@ -343,6 +371,529 @@ fn clamp_rects_to_viewport(rects: &mut Vec<OverlayRect>, width: u32, height: u32
         r.y1 = r.y1.clamp(0.0, h);
         r.x1 > r.x0 && r.y1 > r.y0
     });
+}
+
+/// Projects a world-space 3D position through `vp` into top-left screen pixels (`0..width`, `0..height`),
+/// returning `None` for zero viewports, non-finite inputs, behind-camera points (`w <= 0`), or off-screen NDC.
+fn project_world_to_screen(width: u32, height: u32, vp: &Mat4, world_pos: [f32; 3]) -> Option<(f32, f32)> {
+    if width == 0 || height == 0 || !world_pos.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let c = vp.apply([world_pos[0], world_pos[1], world_pos[2], 1.0]);
+    if !c.iter().all(|v| v.is_finite()) || c[3] <= 0.0 {
+        return None;
+    }
+    let nx = c[0] / c[3];
+    let ny = c[1] / c[3];
+    if !nx.is_finite() || !ny.is_finite() || !(-1.0..=1.0).contains(&nx) || !(-1.0..=1.0).contains(&ny) {
+        return None;
+    }
+    let px = (nx + 1.0) / 2.0 * (width as f32);
+    let py = (1.0 - ny) / 2.0 * (height as f32);
+    if px.is_finite() && py.is_finite() {
+        Some((px, py))
+    } else {
+        None
+    }
+}
+
+fn text_width_5x7(text: &str, scale: f32) -> f32 {
+    let count = text.chars().count();
+    if count == 0 {
+        0.0
+    } else {
+        (count as f32) * 6.0 * scale - scale
+    }
+}
+
+fn scale_alpha(base_alpha: u8, factor: f32) -> u8 {
+    ((f32::from(base_alpha) * factor.clamp(0.0, 1.0)) + 0.5)
+        .floor()
+        .clamp(0.0, 255.0) as u8
+}
+
+fn push_shadowed_bitmap_text(out: &mut Vec<Rect>, x0: f32, y0: f32, scale: f32, text: &str, color: [u8; 4]) {
+    let shadow_off = (scale * 0.75).clamp(1.0, 3.0);
+    let shadow_alpha = scale_alpha(color[3], 0.85);
+    if shadow_alpha > 0 {
+        push_bitmap_text(
+            out,
+            x0 + shadow_off,
+            y0 + shadow_off,
+            scale,
+            text,
+            [DAMAGE_SHADOW_RGB[0], DAMAGE_SHADOW_RGB[1], DAMAGE_SHADOW_RGB[2], shadow_alpha],
+        );
+    }
+    push_bitmap_text(out, x0, y0, scale, text, color);
+}
+
+/// World-space floating combat damage number descriptor (lane WB1-FLOATING-DAMAGE-ENEMY-BARS-AND-SUBTITLES;
+/// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host UI stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloatingDamageView {
+    pub world_pos: [f32; 3],
+    pub amount: f32,
+    pub color_srgb: [u8; 4],
+    pub is_critical: bool,
+    pub is_dot: bool,
+    pub age_sec: f32,
+}
+
+impl FloatingDamageView {
+    pub fn new(
+        world_pos: [f32; 3],
+        amount: f32,
+        color_srgb: [u8; 4],
+        is_critical: bool,
+        is_dot: bool,
+        age_sec: f32,
+    ) -> Self {
+        Self {
+            world_pos,
+            amount,
+            color_srgb,
+            is_critical,
+            is_dot,
+            age_sec,
+        }
+    }
+}
+
+/// Projects world-space floating combat damage numbers and critical hit popups into screen rectangles
+/// (lane WB1-FLOATING-DAMAGE-ENEMY-BARS-AND-SUBTITLES; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in dimensions, rise curve, fade curve, and critical banner styling).
+///
+/// Skips non-finite inputs, behind-camera or off-screen points, and events outside `0.0..=1.2` seconds;
+/// caps rendered events at 64.
+pub fn rects_floating_damage_numbers(
+    width: u32,
+    height: u32,
+    vp: &Mat4,
+    events: &[FloatingDamageView],
+) -> Vec<Rect> {
+    if width == 0 || height == 0 || events.is_empty() {
+        return Vec::new();
+    }
+    let h = height as f32;
+    let vp_scale: f32 = if width >= 960 { 1.0 } else { 0.8 };
+    let rise_max = FLOATING_DAMAGE_RISE_PX * (h / 720.0).clamp(0.75, 1.5);
+    let fade_start = FLOATING_DAMAGE_LIFETIME_SEC - FLOATING_DAMAGE_FADE_WINDOW_SEC;
+
+    let mut out = Vec::with_capacity(events.len().min(MAX_FLOATING_DAMAGE_EVENTS) * 32);
+    let mut rendered = 0usize;
+
+    for ev in events {
+        if rendered >= MAX_FLOATING_DAMAGE_EVENTS {
+            break;
+        }
+        if !ev.amount.is_finite()
+            || !ev.age_sec.is_finite()
+            || ev.age_sec < 0.0
+            || ev.age_sec > FLOATING_DAMAGE_LIFETIME_SEC
+        {
+            continue;
+        }
+        let fade = if ev.age_sec <= fade_start {
+            1.0
+        } else {
+            ((FLOATING_DAMAGE_LIFETIME_SEC - ev.age_sec) / FLOATING_DAMAGE_FADE_WINDOW_SEC).clamp(0.0, 1.0)
+        };
+        let alpha = scale_alpha(ev.color_srgb[3], fade);
+        if alpha == 0 {
+            continue;
+        }
+        let Some((px, py)) = project_world_to_screen(width, height, vp, ev.world_pos) else {
+            continue;
+        };
+
+        // Smooth ease-out upward float in screen pixels over 0.0..=1.2 s (UNVERIFIED host stand-in).
+        let t = (ev.age_sec / FLOATING_DAMAGE_LIFETIME_SEC).clamp(0.0, 1.0);
+        let rise = rise_max * (t * (2.0 - t));
+
+        let num_scale = if ev.is_critical {
+            3.0 * vp_scale
+        } else if ev.is_dot {
+            1.5 * vp_scale
+        } else {
+            2.2 * vp_scale
+        };
+        let digits = (ev.amount.round().max(1.0) as u64).to_string();
+        let digits_w = text_width_5x7(&digits, num_scale);
+        let digits_h = 7.0 * num_scale;
+        let dx = px - digits_w * 0.5;
+        let dy = py - rise - digits_h * 0.5;
+        let text_col = [ev.color_srgb[0], ev.color_srgb[1], ev.color_srgb[2], alpha];
+
+        if ev.is_critical {
+            let crit_text = "CRITICAL";
+            let crit_scale = 1.6 * vp_scale;
+            let crit_w = text_width_5x7(crit_text, crit_scale);
+            let crit_h = 7.0 * crit_scale;
+            let pad_x = 5.0 * vp_scale;
+            let pad_y = 2.5 * vp_scale;
+            let gap = 4.0 * vp_scale;
+            let bx0 = px - (crit_w * 0.5 + pad_x);
+            let bx1 = px + (crit_w * 0.5 + pad_x);
+            let by1 = dy - gap;
+            let by0 = by1 - (crit_h + pad_y * 2.0);
+
+            let banner_fill = [
+                CRIT_BANNER_FILL_RGB[0],
+                CRIT_BANNER_FILL_RGB[1],
+                CRIT_BANNER_FILL_RGB[2],
+                scale_alpha(228, fade),
+            ];
+            let banner_gold = [
+                CRIT_BANNER_GOLD_RGB[0],
+                CRIT_BANNER_GOLD_RGB[1],
+                CRIT_BANNER_GOLD_RGB[2],
+                scale_alpha(255, fade),
+            ];
+            out.push(Rect::new(bx0, by0, bx1, by1, banner_fill));
+            push_frame_outline(&mut out, bx0, by0, bx1, by1, 1.5, banner_gold);
+            push_shadowed_bitmap_text(&mut out, px - crit_w * 0.5, by0 + pad_y, crit_scale, crit_text, banner_gold);
+        }
+
+        push_shadowed_bitmap_text(&mut out, dx, dy, num_scale, &digits, text_col);
+        rendered += 1;
+    }
+
+    clamp_rects_to_viewport(&mut out, width, height);
+    out
+}
+
+/// World-space overhead enemy health/shield/status bar descriptor
+/// (lane WB1-FLOATING-DAMAGE-ENEMY-BARS-AND-SUBTITLES; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host UI stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverheadEnemyBarView {
+    pub world_head_pos: [f32; 3],
+    pub display_name: String,
+    pub level: u32,
+    pub health_frac: f32,
+    pub shield_frac: f32,
+    pub has_shield: bool,
+    pub slagged: bool,
+    pub burning: bool,
+    pub electrocuted: bool,
+    pub corroding: bool,
+    pub phaselocked: bool,
+}
+
+impl OverheadEnemyBarView {
+    pub fn new(
+        world_head_pos: [f32; 3],
+        display_name: impl Into<String>,
+        level: u32,
+        health_frac: f32,
+        shield_frac: f32,
+        has_shield: bool,
+    ) -> Self {
+        Self {
+            world_head_pos,
+            display_name: display_name.into(),
+            level,
+            health_frac,
+            shield_frac,
+            has_shield,
+            slagged: false,
+            burning: false,
+            electrocuted: false,
+            corroding: false,
+            phaselocked: false,
+        }
+    }
+}
+
+/// Projects overhead enemy health/shield/status bars into screen rectangles
+/// (lane WB1-FLOATING-DAMAGE-ENEMY-BARS-AND-SUBTITLES; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in nameplate dimensions, colors, bar sizes, and status badge styling).
+///
+/// Skips behind-camera, off-screen, non-finite, or dead (`health_frac <= 0.0`) entries; caps at 24 bars.
+pub fn rects_enemy_health_bars(
+    width: u32,
+    height: u32,
+    vp: &Mat4,
+    bars: &[OverheadEnemyBarView],
+) -> Vec<Rect> {
+    if width == 0 || height == 0 || bars.is_empty() {
+        return Vec::new();
+    }
+    let vp_scale: f32 = if width >= 960 { 1.0 } else { 0.85 };
+    let bar_w = (152.0 * vp_scale).round();
+    let health_h = (8.0 * vp_scale).round().max(4.0);
+    let shield_h = (6.0 * vp_scale).round().max(3.0);
+    let bar_gap = 2.0;
+    let pad_x = 6.0;
+    let pad_y = 4.0;
+    let name_scale = 1.25 * vp_scale;
+    let name_h = 7.0 * name_scale;
+    let name_char_w = 6.0 * name_scale;
+    let badge_scale = 1.0 * vp_scale;
+    let badge_pad_x = 3.0;
+    let badge_pad_y = 2.0;
+    let badge_h = 7.0 * badge_scale + badge_pad_y * 2.0;
+    let anchor_offset = 10.0 * vp_scale;
+    let max_name_chars = ((bar_w + name_scale) / name_char_w).floor().max(4.0) as usize;
+
+    let mut out = Vec::with_capacity(bars.len().min(MAX_ENEMY_HEALTH_BARS) * 48);
+    let mut rendered = 0usize;
+
+    for bar in bars {
+        if rendered >= MAX_ENEMY_HEALTH_BARS {
+            break;
+        }
+        if !bar.health_frac.is_finite() || bar.health_frac <= 0.0 || !bar.shield_frac.is_finite() {
+            continue;
+        }
+        let Some((px, py)) = project_world_to_screen(width, height, vp, bar.world_head_pos) else {
+            continue;
+        };
+
+        let h_frac = bar.health_frac.clamp(0.0, 1.0);
+        let s_frac = bar.shield_frac.clamp(0.0, 1.0);
+        let bars_block_h = health_h + if bar.has_shield { shield_h + bar_gap } else { 0.0 };
+        let frame_w = bar_w + pad_x * 2.0;
+        let frame_h = pad_y + name_h + 4.0 + bars_block_h + pad_y;
+
+        let fx0 = px - frame_w * 0.5;
+        let fx1 = fx0 + frame_w;
+        let fy1 = py - anchor_offset;
+        let fy0 = fy1 - frame_h;
+
+        // Dark framed nameplate backdrop + crisp border.
+        out.push(Rect::new(fx0, fy0, fx1, fy1, ENEMY_BAR_FRAME_BG));
+        push_frame_outline(&mut out, fx0, fy0, fx1, fy1, 1.0, ENEMY_BAR_FRAME_BORDER);
+
+        // Nameplate text: `LV <N> <NAME>` (level prefix accented gold, name white).
+        let lv_prefix = format!("LV {}", bar.level);
+        let clean_name = bar.display_name.trim();
+        let full_label = if clean_name.is_empty() {
+            lv_prefix.clone()
+        } else {
+            format!("{lv_prefix} {clean_name}")
+        };
+        let fitted = fit_text(&full_label, max_name_chars);
+        let name_x = fx0 + pad_x;
+        let name_y = fy0 + pad_y;
+        if let Some(rest) = fitted.strip_prefix(&lv_prefix)
+            && !rest.is_empty()
+        {
+            push_bitmap_text(&mut out, name_x, name_y, name_scale, &lv_prefix, VENDOR_GOLD);
+            let rest_x = name_x + (lv_prefix.chars().count() as f32) * name_char_w;
+            push_bitmap_text(&mut out, rest_x, name_y, name_scale, rest, HUD_TEXT_MAIN);
+        } else {
+            push_bitmap_text(&mut out, name_x, name_y, name_scale, &fitted, VENDOR_GOLD);
+        }
+
+        // Optional cyan Shield bar above crimson Health bar.
+        let bx0 = fx0 + pad_x;
+        let bx1 = bx0 + bar_w;
+        let mut bar_y = fy0 + pad_y + name_h + 4.0;
+        if bar.has_shield {
+            out.push(Rect::new(bx0, bar_y, bx1, bar_y + shield_h, ENEMY_BAR_TRACK_BG));
+            if s_frac > 0.0 {
+                out.push(Rect::new(bx0, bar_y, bx0 + bar_w * s_frac, bar_y + shield_h, ENEMY_SHIELD_FILL));
+            }
+            bar_y += shield_h + bar_gap;
+        }
+        out.push(Rect::new(bx0, bar_y, bx1, bar_y + health_h, ENEMY_BAR_TRACK_BG));
+        out.push(Rect::new(bx0, bar_y, bx0 + bar_w * h_frac, bar_y + health_h, ENEMY_HEALTH_FILL));
+
+        // Compact elemental/status badges right beside the bar frame.
+        let statuses = [
+            (bar.slagged, "SLAG", STATUS_BADGE_SLAG),
+            (bar.burning, "FIRE", STATUS_BADGE_FIRE),
+            (bar.electrocuted, "SHK", STATUS_BADGE_SHK),
+            (bar.corroding, "COR", STATUS_BADGE_COR),
+            (bar.phaselocked, "LOCK", STATUS_BADGE_LOCK),
+        ];
+        let mut badge_x = fx1 + 4.0;
+        let badge_y0 = fy0 + (frame_h - badge_h) * 0.5;
+        for (active, tag, bg) in statuses {
+            if !active {
+                continue;
+            }
+            let bw = text_width_5x7(tag, badge_scale) + badge_pad_x * 2.0;
+            out.push(Rect::new(badge_x, badge_y0, badge_x + bw, badge_y0 + badge_h, bg));
+            push_bitmap_text(
+                &mut out,
+                badge_x + badge_pad_x,
+                badge_y0 + badge_pad_y,
+                badge_scale,
+                tag,
+                STATUS_BADGE_TEXT,
+            );
+            badge_x += bw + 3.0;
+        }
+
+        rendered += 1;
+    }
+
+    clamp_rects_to_viewport(&mut out, width, height);
+    out
+}
+
+/// NPC dialog subtitle banner descriptor (lane WB1-FLOATING-DAMAGE-ENEMY-BARS-AND-SUBTITLES;
+/// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host UI stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DialogSubtitleView {
+    pub speaker: String,
+    pub line: String,
+    pub remaining_sec: f32,
+}
+
+impl DialogSubtitleView {
+    pub fn new(speaker: impl Into<String>, line: impl Into<String>, remaining_sec: f32) -> Self {
+        Self {
+            speaker: speaker.into(),
+            line: line.into(),
+            remaining_sec,
+        }
+    }
+}
+
+/// Builds a translucent bottom-center Borderlands-style speaker + subtitle banner positioned above the
+/// bottom XP bar (lane WB1-FLOATING-DAMAGE-ENEMY-BARS-AND-SUBTITLES; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host UI stand-in layout, dimensions, colors, and fade).
+///
+/// Wraps `subtitle.line` cleanly across up to 2 lines and returns an empty `Vec` when `line.trim().is_empty()`,
+/// `remaining_sec <= 0.0` (or non-finite), or either viewport dimension is `0`.
+pub fn rects_dialog_subtitle(width: u32, height: u32, subtitle: &DialogSubtitleView) -> Vec<Rect> {
+    let line_trimmed = subtitle.line.trim();
+    if width == 0
+        || height == 0
+        || line_trimmed.is_empty()
+        || !subtitle.remaining_sec.is_finite()
+        || subtitle.remaining_sec <= 0.0
+    {
+        return Vec::new();
+    }
+    let (w, h) = (width as f32, height as f32);
+    let scale: f32 = if width >= 960 {
+        1.6
+    } else if width >= 480 {
+        1.25
+    } else {
+        1.0
+    };
+    let speaker_scale = (scale * 0.9).max(1.0);
+    let char_adv = 6.0 * scale;
+    let speaker_char_adv = 6.0 * speaker_scale;
+    let line_h = 7.0 * scale;
+    let speaker_h = 7.0 * speaker_scale;
+    let line_gap = (5.0 * (scale / 1.6)).max(3.0);
+    let pad_x = (16.0 * (scale / 1.6)).max(6.0);
+    let pad_y = (8.0 * (scale / 1.6)).max(4.0);
+
+    let side_margin = (w * 0.04).clamp(4.0, 24.0).min(w * 0.25);
+    let max_panel_w = (w - side_margin * 2.0).min(860.0).min(w * 0.78).max(1.0);
+    let inner_max_w = (max_panel_w - pad_x * 2.0).max(char_adv);
+    let max_chars = ((inner_max_w + scale) / char_adv).floor().max(1.0) as usize;
+
+    let mut wrapped = wrap_lines(line_trimmed, max_chars, 2);
+    if wrapped.is_empty() {
+        return Vec::new();
+    }
+    // Append ellipsis on line 2 if additional words were dropped past the 2-line limit.
+    let rendered_words: usize = wrapped.iter().map(|l| l.split_whitespace().count()).sum();
+    let total_words = line_trimmed.split_whitespace().count();
+    if total_words > rendered_words
+        && let Some(last) = wrapped.last_mut()
+        && max_chars >= 4
+    {
+        if last.chars().count() + 3 <= max_chars {
+            last.push_str("...");
+        } else {
+            let trimmed_tail: String = last.chars().take(max_chars - 3).collect();
+            *last = format!("{trimmed_tail}...");
+        }
+    }
+
+    let speaker_trimmed = subtitle.speaker.trim();
+    let speaker_fitted = if speaker_trimmed.is_empty() {
+        None
+    } else {
+        let max_sp_chars = ((inner_max_w + speaker_scale) / speaker_char_adv).floor().max(1.0) as usize;
+        Some(fit_text(&format!("{speaker_trimmed}:"), max_sp_chars))
+    };
+
+    let mut content_w: f32 = 0.0;
+    if let Some(sp) = speaker_fitted.as_deref() {
+        content_w = content_w.max(text_width_5x7(sp, speaker_scale));
+    }
+    for line in &wrapped {
+        content_w = content_w.max(text_width_5x7(line, scale));
+    }
+
+    let min_panel_w = (w * 0.24).min(max_panel_w);
+    let banner_w = (content_w + pad_x * 2.0).clamp(min_panel_w, max_panel_w);
+    let speaker_block_h = if speaker_fitted.is_some() {
+        speaker_h + line_gap
+    } else {
+        0.0
+    };
+    let lines_block_h = (wrapped.len() as f32) * line_h + ((wrapped.len().saturating_sub(1)) as f32) * line_gap;
+    let banner_h = (pad_y * 2.0 + speaker_block_h + lines_block_h).min(h);
+
+    // Keep ~11% bottom clearance so the strip sits cleanly above the bottom XP bar (UNVERIFIED host stand-in).
+    let bottom_clearance = (h * 0.11).clamp(16.0, 96.0).min((h - banner_h).max(0.0));
+    let y1 = (h - bottom_clearance).clamp(banner_h.min(h), h);
+    let y0 = (y1 - banner_h).max(0.0);
+    let x0 = ((w - banner_w) * 0.5).max(0.0);
+    let x1 = (x0 + banner_w).min(w);
+
+    let fade = if subtitle.remaining_sec < 0.25 {
+        (subtitle.remaining_sec / 0.25).clamp(0.15, 1.0)
+    } else {
+        1.0
+    };
+    let bg_col = [SUBTITLE_BG[0], SUBTITLE_BG[1], SUBTITLE_BG[2], scale_alpha(SUBTITLE_BG[3], fade)];
+    let border_col = [
+        SUBTITLE_BORDER[0],
+        SUBTITLE_BORDER[1],
+        SUBTITLE_BORDER[2],
+        scale_alpha(SUBTITLE_BORDER[3], fade),
+    ];
+    let speaker_col = [
+        SUBTITLE_SPEAKER[0],
+        SUBTITLE_SPEAKER[1],
+        SUBTITLE_SPEAKER[2],
+        scale_alpha(SUBTITLE_SPEAKER[3], fade),
+    ];
+    let text_col = [
+        SUBTITLE_TEXT[0],
+        SUBTITLE_TEXT[1],
+        SUBTITLE_TEXT[2],
+        scale_alpha(SUBTITLE_TEXT[3], fade),
+    ];
+
+    let mut out = Vec::with_capacity(96);
+    out.push(Rect::new(x0, y0, x1, y1, bg_col));
+    out.push(Rect::new(x0, y0, x1, y0 + 1.5, border_col));
+    out.push(Rect::new(x0, y1 - 1.5, x1, y1, border_col));
+    out.push(Rect::new(x0, y0, x0 + 3.0, y1, speaker_col));
+
+    let mut cy = y0 + pad_y;
+    if let Some(sp) = speaker_fitted.as_deref() {
+        let sp_w = text_width_5x7(sp, speaker_scale);
+        let sp_x = x0 + ((x1 - x0) - sp_w) * 0.5;
+        push_bitmap_text(&mut out, sp_x, cy, speaker_scale, sp, speaker_col);
+        cy += speaker_h + line_gap;
+    }
+    for line in &wrapped {
+        let lw = text_width_5x7(line, scale);
+        let lx = x0 + ((x1 - x0) - lw) * 0.5;
+        push_bitmap_text(&mut out, lx, cy, scale, line, text_col);
+        cy += line_h + line_gap;
+    }
+
+    clamp_rects_to_viewport(&mut out, width, height);
+    out
 }
 
 /// Builds a crisp centered upper-middle Fight-For-Your-Life or Second Wind overlay banner
@@ -2264,16 +2815,10 @@ pub fn rects(width: u32, height: u32, shot: Option<&ShotView>, view_proj: &Mat4)
     }
     if let Some(p) = shot.impact
         && shot.age_steps < MARKER_STEPS
+        && let Some((px, py)) = project_world_to_screen(width, height, view_proj, p)
     {
-        let c = view_proj.apply([p[0], p[1], p[2], 1.0]);
-        if c[3] > 0.0 {
-            let (nx, ny) = (c[0] / c[3], c[1] / c[3]);
-            if (-1.0..=1.0).contains(&nx) && (-1.0..=1.0).contains(&ny) {
-                let (px, py) = ((nx + 1.0) / 2.0 * w, (1.0 - ny) / 2.0 * h);
-                let colour = if shot.damage_known { HIT } else { NOT_YET };
-                out.push(Rect::new(px - 4.0, py - 4.0, px + 4.0, py + 4.0, colour));
-            }
-        }
+        let colour = if shot.damage_known { HIT } else { NOT_YET };
+        out.push(Rect::new(px - 4.0, py - 4.0, px + 4.0, py + 4.0, colour));
     }
     out
 }
@@ -2895,5 +3440,225 @@ mod tests {
         assert!(waived.len() > 40);
         assert_valid_overlay_bounds(&waived, 1280, 720);
         assert!(!waived.iter().any(|r| r.srgb == INV_ARROW_WORSE));
+    }
+
+    #[test]
+    fn rects_floating_damage_numbers_projects_drifts_fades_crits_and_caps() {
+        let matrix = vp();
+        let kinetic = [250, 250, 250, 255];
+
+        // Visible in-front hit projects near screen center with valid viewport bounds.
+        let fresh = FloatingDamageView::new([800.0, 0.0, 0.0], 148.4, kinetic, false, false, 0.0);
+        let r_fresh = rects_floating_damage_numbers(1280, 720, &matrix, &[fresh]);
+        assert!(r_fresh.len() > 10, "expected shadowed bitmap digits");
+        assert_valid_overlay_bounds(&r_fresh, 1280, 720);
+        let avg_y = |rs: &[Rect]| -> f32 {
+            let sum: f32 = rs.iter().map(|r| 0.5 * (r.y0 + r.y1)).sum();
+            sum / (rs.len() as f32)
+        };
+        let avg_x: f32 = r_fresh.iter().map(|r| 0.5 * (r.x0 + r.x1)).sum::<f32>() / (r_fresh.len() as f32);
+        assert!((avg_x - 640.0).abs() < 6.0, "expected centered x near 640, got {avg_x}");
+        assert!((avg_y(&r_fresh) - 360.0).abs() < 6.0, "expected fresh y near 360");
+
+        // Upward drift over age_sec: strictly higher (smaller y) as age advances.
+        let mid = FloatingDamageView::new([800.0, 0.0, 0.0], 148.4, kinetic, false, false, 0.45);
+        let late = FloatingDamageView::new([800.0, 0.0, 0.0], 148.4, kinetic, false, false, 1.0);
+        let r_mid = rects_floating_damage_numbers(1280, 720, &matrix, &[mid]);
+        let r_late = rects_floating_damage_numbers(1280, 720, &matrix, &[late]);
+        assert!(avg_y(&r_mid) < avg_y(&r_fresh) - 10.0, "expected mid popup to drift upward");
+        assert!(avg_y(&r_late) < avg_y(&r_mid) - 5.0, "expected late popup to drift further upward");
+
+        // Smooth alpha fade over final 0.35 s (0.85..=1.2).
+        let max_alpha = |rs: &[Rect]| -> u8 { rs.iter().map(|r| r.srgb[3]).max().unwrap_or(0) };
+        let r_fading = rects_floating_damage_numbers(
+            1280,
+            720,
+            &matrix,
+            &[FloatingDamageView::new([800.0, 0.0, 0.0], 148.4, kinetic, false, false, 1.12)],
+        );
+        assert_eq!(max_alpha(&r_fresh), 255);
+        assert_eq!(max_alpha(&r_mid), 255);
+        let a_late = max_alpha(&r_late);
+        let a_fading = max_alpha(&r_fading);
+        assert!(a_late > 0 && a_late < 255, "expected partial fade at 1.0 s, got {a_late}");
+        assert!(a_fading > 0 && a_fading < a_late, "expected deeper fade at 1.12 s, got {a_fading} vs {a_late}");
+
+        // Critical popup adds CRITICAL banner + gold text + larger digit scale; DoT uses smaller scale.
+        let crit = FloatingDamageView::new([800.0, 0.0, 0.0], 148.4, [255, 224, 72, 255], true, false, 0.2);
+        let dot = FloatingDamageView::new([800.0, 0.0, 0.0], 148.4, [248, 140, 36, 255], false, true, 0.2);
+        let r_crit = rects_floating_damage_numbers(1280, 720, &matrix, &[crit]);
+        let r_dot = rects_floating_damage_numbers(1280, 720, &matrix, &[dot]);
+        assert_valid_overlay_bounds(&r_crit, 1280, 720);
+        assert_valid_overlay_bounds(&r_dot, 1280, 720);
+        assert!(
+            r_crit.len() > r_fresh.len() + 20,
+            "critical popup must emit extra CRITICAL banner + glyph rects ({} vs {})",
+            r_crit.len(),
+            r_fresh.len()
+        );
+        assert!(r_crit.iter().any(|r| r.srgb[0] == CRIT_BANNER_FILL_RGB[0] && r.srgb[1] == CRIT_BANNER_FILL_RGB[1]));
+        let span_y = |rs: &[Rect]| -> f32 {
+            let min_y = rs.iter().map(|r| r.y0).fold(f32::INFINITY, f32::min);
+            let max_y = rs.iter().map(|r| r.y1).fold(f32::NEG_INFINITY, f32::max);
+            max_y - min_y
+        };
+        assert!(span_y(&r_dot) < span_y(&r_fresh), "DoT digits should be smaller than normal hit");
+
+        // Behind-camera, NaN/Inf, negative age, expired (> 1.2 s), and zero viewport are rejected.
+        let rejected = [
+            FloatingDamageView::new([-800.0, 0.0, 0.0], 50.0, kinetic, false, false, 0.1),
+            FloatingDamageView::new([f32::NAN, 0.0, 0.0], 50.0, kinetic, false, false, 0.1),
+            FloatingDamageView::new([800.0, 0.0, f32::INFINITY], 50.0, kinetic, false, false, 0.1),
+            FloatingDamageView::new([800.0, 0.0, 0.0], f32::NAN, kinetic, false, false, 0.1),
+            FloatingDamageView::new([800.0, 0.0, 0.0], 50.0, kinetic, false, false, -0.05),
+            FloatingDamageView::new([800.0, 0.0, 0.0], 50.0, kinetic, false, false, 1.25),
+            FloatingDamageView::new([800.0, 0.0, 0.0], 50.0, kinetic, false, false, f32::NAN),
+        ];
+        assert!(rects_floating_damage_numbers(1280, 720, &matrix, &rejected).is_empty());
+        assert!(rects_floating_damage_numbers(0, 720, &matrix, &[fresh]).is_empty());
+        assert!(rects_floating_damage_numbers(1280, 0, &matrix, &[fresh]).is_empty());
+
+        // 64-event cap: 90 visible events produce identical output to the first 64 events.
+        let many: Vec<FloatingDamageView> = (0..90)
+            .map(|i| {
+                let y = ((i % 9) as f32 - 4.0) * 20.0;
+                FloatingDamageView::new([900.0, y, 0.0], 25.0 + (i as f32), kinetic, false, false, 0.15)
+            })
+            .collect();
+        let r_64 = rects_floating_damage_numbers(1280, 720, &matrix, &many[..64]);
+        let r_90 = rects_floating_damage_numbers(1280, 720, &matrix, &many);
+        assert_eq!(r_90, r_64, "rendered floating damage popups must cap at 64 events");
+        assert!(r_90.len() <= GPU_MAX_RECTS);
+    }
+
+    #[test]
+    fn rects_enemy_health_bars_renders_bars_proportions_badges_and_caps() {
+        let matrix = vp();
+
+        // Full health + full shield vs partial health (50%) + partial shield (25%).
+        let full_bar = OverheadEnemyBarView::new([700.0, 0.0, 20.0], "Target Alpha", 8, 1.0, 1.0, true);
+        let partial_bar = OverheadEnemyBarView::new([700.0, 0.0, 20.0], "Target Alpha", 8, 0.5, 0.25, true);
+        let r_full = rects_enemy_health_bars(1280, 720, &matrix, &[full_bar]);
+        let r_partial = rects_enemy_health_bars(1280, 720, &matrix, &[partial_bar]);
+        assert!(r_full.len() > 25);
+        assert_valid_overlay_bounds(&r_full, 1280, 720);
+        assert_valid_overlay_bounds(&r_partial, 1280, 720);
+
+        let full_hp = r_full.iter().find(|r| r.srgb == ENEMY_HEALTH_FILL).expect("full health fill");
+        let full_sh = r_full.iter().find(|r| r.srgb == ENEMY_SHIELD_FILL).expect("full shield fill");
+        let part_hp = r_partial.iter().find(|r| r.srgb == ENEMY_HEALTH_FILL).expect("partial health fill");
+        let part_sh = r_partial.iter().find(|r| r.srgb == ENEMY_SHIELD_FILL).expect("partial shield fill");
+        // Shield bar renders above health bar.
+        assert!(full_sh.y1 < full_hp.y0, "shield bar {full_sh:?} must sit above health bar {full_hp:?}");
+        // Fill widths match fractions.
+        let full_hp_w = full_hp.x1 - full_hp.x0;
+        let full_sh_w = full_sh.x1 - full_sh.x0;
+        let part_hp_w = part_hp.x1 - part_hp.x0;
+        let part_sh_w = part_sh.x1 - part_sh.x0;
+        assert!((part_hp_w - full_hp_w * 0.5).abs() < 0.5, "part_hp={part_hp_w} full_hp={full_hp_w}");
+        assert!((part_sh_w - full_sh_w * 0.25).abs() < 0.5, "part_sh={part_sh_w} full_sh={full_sh_w}");
+
+        // Without shield, no cyan shield fill is emitted.
+        let no_shield = OverheadEnemyBarView::new([700.0, 0.0, 20.0], "Target Beta", 5, 0.8, 0.5, false);
+        let r_no_shield = rects_enemy_health_bars(1280, 720, &matrix, &[no_shield]);
+        assert!(r_no_shield.iter().any(|r| r.srgb == ENEMY_HEALTH_FILL));
+        assert!(!r_no_shield.iter().any(|r| r.srgb == ENEMY_SHIELD_FILL));
+
+        // All 5 elemental/status badges render beside the bar frame with distinct colors.
+        let mut status_bar = OverheadEnemyBarView::new([700.0, 0.0, 20.0], "Target Gamma", 12, 0.75, 0.5, true);
+        status_bar.slagged = true;
+        status_bar.burning = true;
+        status_bar.electrocuted = true;
+        status_bar.corroding = true;
+        status_bar.phaselocked = true;
+        let r_status = rects_enemy_health_bars(1280, 720, &matrix, &[status_bar]);
+        assert_valid_overlay_bounds(&r_status, 1280, 720);
+        let frame = r_status.iter().find(|r| r.srgb == ENEMY_BAR_FRAME_BG).expect("frame bg");
+        for badge_col in [
+            STATUS_BADGE_SLAG,
+            STATUS_BADGE_FIRE,
+            STATUS_BADGE_SHK,
+            STATUS_BADGE_COR,
+            STATUS_BADGE_LOCK,
+        ] {
+            let badge = r_status
+                .iter()
+                .find(|r| r.srgb == badge_col)
+                .expect("expected status badge rect");
+            assert!(badge.x0 >= frame.x1, "badge {badge:?} must sit right of frame {frame:?}");
+        }
+
+        // Dead (health <= 0), behind-camera, non-finite inputs, and zero viewport are rejected.
+        let rejected = [
+            OverheadEnemyBarView::new([700.0, 0.0, 20.0], "Dead Unit", 4, 0.0, 0.0, false),
+            OverheadEnemyBarView::new([700.0, 0.0, 20.0], "Neg Unit", 4, -0.2, 0.0, false),
+            OverheadEnemyBarView::new([-700.0, 0.0, 20.0], "Behind Unit", 4, 0.9, 0.5, true),
+            OverheadEnemyBarView::new([f32::NAN, 0.0, 20.0], "NaN Pos", 4, 0.9, 0.5, true),
+            OverheadEnemyBarView::new([700.0, 0.0, 20.0], "NaN HP", 4, f32::NAN, 0.5, true),
+            OverheadEnemyBarView::new([700.0, 0.0, 20.0], "Inf SH", 4, 0.9, f32::INFINITY, true),
+        ];
+        assert!(rects_enemy_health_bars(1280, 720, &matrix, &rejected).is_empty());
+        assert!(rects_enemy_health_bars(0, 720, &matrix, &[OverheadEnemyBarView::new([700.0, 0.0, 0.0], "A", 1, 1.0, 0.0, false)]).is_empty());
+
+        // 24-bar cap: 36 visible bars produce identical output to the first 24 bars.
+        let many: Vec<OverheadEnemyBarView> = (0..36)
+            .map(|i| {
+                let y = ((i % 6) as f32 - 2.5) * 35.0;
+                OverheadEnemyBarView::new([900.0, y, 25.0], format!("Unit {i}"), 7, 0.65, 0.5, true)
+            })
+            .collect();
+        let r_24 = rects_enemy_health_bars(1280, 720, &matrix, &many[..24]);
+        let r_36 = rects_enemy_health_bars(1280, 720, &matrix, &many);
+        assert_eq!(r_36, r_24, "rendered overhead enemy bars must cap at 24");
+        assert!(r_36.len() <= GPU_MAX_RECTS);
+    }
+
+    #[test]
+    fn rects_dialog_subtitle_centers_above_xp_bar_wraps_and_rejects_empty_or_expired() {
+        // Empty, whitespace-only, expired, NaN, and zero viewport return empty.
+        assert!(rects_dialog_subtitle(1280, 720, &DialogSubtitleView::new("Synth NPC", "", 2.0)).is_empty());
+        assert!(rects_dialog_subtitle(1280, 720, &DialogSubtitleView::new("Synth NPC", "   \t", 2.0)).is_empty());
+        assert!(rects_dialog_subtitle(1280, 720, &DialogSubtitleView::new("Synth NPC", "Synthetic line.", 0.0)).is_empty());
+        assert!(rects_dialog_subtitle(1280, 720, &DialogSubtitleView::new("Synth NPC", "Synthetic line.", -1.0)).is_empty());
+        assert!(rects_dialog_subtitle(1280, 720, &DialogSubtitleView::new("Synth NPC", "Synthetic line.", f32::NAN)).is_empty());
+        assert!(rects_dialog_subtitle(0, 720, &DialogSubtitleView::new("Synth NPC", "Synthetic line.", 2.0)).is_empty());
+        assert!(rects_dialog_subtitle(1280, 0, &DialogSubtitleView::new("Synth NPC", "Synthetic line.", 2.0)).is_empty());
+
+        // Single-line subtitle: centered bottom-center strip above bottom XP bar and below interact prompt.
+        let short = DialogSubtitleView::new("Synth Speaker", "Check the perimeter relay station.", 3.5);
+        let r_short = rects_dialog_subtitle(1280, 720, &short);
+        assert!(r_short.len() > 25, "expected subtitle backdrop + speaker + text glyphs");
+        assert_valid_overlay_bounds(&r_short, 1280, 720);
+        let bg = r_short[0];
+        let mid_x = 0.5 * (bg.x0 + bg.x1);
+        assert!((mid_x - 640.0).abs() < 1.0, "expected centered x near 640, got {mid_x}");
+        let prompt_bg = rects_interact_prompt(1280, 720, "[E] Talk")[0];
+        assert!(bg.y0 > prompt_bg.y1, "subtitle {bg:?} must stay below interact prompt {prompt_bg:?}");
+        assert!(bg.y1 < 720.0 * 0.92, "subtitle {bg:?} must stay above the bottom XP bar");
+
+        // Long line wraps across 2 lines (strictly taller strip) and stays strictly inside viewport bounds.
+        let long = DialogSubtitleView::new(
+            "Synth Speaker",
+            "This is a long synthetic dialog line designed to exceed the single line horizontal budget and wrap cleanly onto a second line without overflowing the screen.",
+            2.5,
+        );
+        let r_long = rects_dialog_subtitle(1280, 720, &long);
+        assert_valid_overlay_bounds(&r_long, 1280, 720);
+        let long_bg = r_long[0];
+        assert!(
+            (long_bg.y1 - long_bg.y0) > (bg.y1 - bg.y0) + 8.0,
+            "wrapped 2-line subtitle should be taller than 1-line subtitle"
+        );
+        assert!(long_bg.y1 < 720.0 * 0.92);
+
+        // Narrow viewport and empty speaker stay strictly within viewport bounds.
+        let r_narrow = rects_dialog_subtitle(320, 180, &long);
+        assert!(!r_narrow.is_empty());
+        assert_valid_overlay_bounds(&r_narrow, 320, 180);
+
+        let no_speaker = DialogSubtitleView::new("", "Ambient broadcast without speaker prefix.", 1.5);
+        let r_no_sp = rects_dialog_subtitle(1280, 720, &no_speaker);
+        assert!(!r_no_sp.is_empty());
+        assert_valid_overlay_bounds(&r_no_sp, 1280, 720);
     }
 }
