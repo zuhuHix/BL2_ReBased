@@ -6577,3 +6577,78 @@ fn wd_int_play_script_parses_all_new_wave_d_directives() {
     assert_eq!(script.actions_for(10).select_class, Some(VaultHunterClass::Mechromancer));
     assert_eq!(script.actions_for(11).select_class, Some(VaultHunterClass::Psycho));
 }
+
+#[test]
+fn wd_int_r1_non_siren_hud_cooldown_krieg_speed_reset_and_pause_latch_clear() {
+    use crate::loadout::{BadassRankProfile, BadassStat};
+
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_loadout(phaselock_test_loadout());
+    let base_speed = sim.mover.params.ground_speed;
+
+    // 1. Activate Krieg Buzz Axe Rampage: speed boosts, no Maya PhaselockCast arms action, HUD shows active.
+    sim.select_vault_hunter(VaultHunterClass::Psycho);
+    let mut act = PlayActions::default();
+    act.phaselock = true;
+    let s_active = sim.step(&[HostCommand::PlayActions(act)], FRAME_60).unwrap();
+    assert_ne!(
+        s_active.arms_action,
+        Some(crate::anim::arms::ArmsAction::PhaselockCast),
+        "non-Siren action skill must not trigger Maya PhaselockCast arms/audio action"
+    );
+    let hud_active = s_active.loadout_hud.as_ref().expect("loadout hud present");
+    assert_eq!(hud_active.phaselock.state_name.as_deref(), Some("Active"));
+    assert!(
+        hud_active.phaselock_label.contains("BUZZ AXE RAMPAGE"),
+        "non-Siren HUD label should name active class skill, got {}",
+        hud_active.phaselock_label
+    );
+    assert!(
+        sim.mover.params.ground_speed > base_speed,
+        "active Buzz Axe Rampage must boost ground_speed"
+    );
+
+    // 2. Switching back to Siren (Maya) immediately resets Krieg's Rampage speed boost.
+    sim.select_vault_hunter(VaultHunterClass::Siren);
+    assert!(
+        (sim.mover.params.ground_speed - base_speed).abs() < 1e-4,
+        "switching off active Krieg back to Maya must reset ground_speed ({} vs {base_speed})",
+        sim.mover.params.ground_speed
+    );
+
+    // 3. Non-Siren HUD reflects real Cooldown state after skill ends (Zer0 Decepti0n broken on attack).
+    sim.select_vault_hunter(VaultHunterClass::Assassin);
+    let mut cast_zero = PlayActions::default();
+    cast_zero.phaselock = true;
+    let _ = sim.step(&[HostCommand::PlayActions(cast_zero)], FRAME_60).unwrap();
+    let _ = sim.action_skill.break_deception_on_attack();
+    let s_cd = sim.step(&[], FRAME_60).unwrap();
+    let hud_cd = s_cd.loadout_hud.as_ref().expect("loadout hud present");
+    assert!(hud_cd.phaselock.on_cooldown, "non-Siren HUD must report on_cooldown after Decepti0n ends");
+    assert_eq!(hud_cd.phaselock.state_name.as_deref(), Some("Cooldown"));
+    assert!(hud_cd.phaselock.cooldown_remaining.is_some_and(|r| r > 0.0));
+
+    // 4. Pause menu clears latched grenade/melee inputs so they do not fire upon resuming.
+    let before_grenades = sim.grenade_count;
+    sim.grenade_throw_latched = true;
+    sim.melee_latched = true;
+    sim.pause_menu.open = true;
+    let _ = sim.step(&[], FRAME_60).unwrap();
+    assert!(!sim.grenade_throw_latched);
+    assert!(!sim.melee_latched);
+    sim.pause_menu.open = false;
+    let _ = sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(sim.grenade_count, before_grenades, "cleared grenade latch must not fire on resume");
+
+    // 5. BadassRankProfile melee bonus is folded once into equipped_gear_stats without double-counting.
+    let mut bar = BadassRankProfile::default();
+    bar.enabled = true;
+    bar.spend_token(BadassStat::MeleeDamage);
+    sim.set_badass_rank(bar);
+    let bar_frac = sim.badass_rank.effective_bonus_fraction(BadassStat::MeleeDamage);
+    assert!(bar_frac > 0.0);
+    assert!(
+        (sim.equipped_gear_stats.melee_damage_bonus - bar_frac).abs() < 1e-5,
+        "equipped_gear_stats.melee_damage_bonus must contain BAR melee bonus once"
+    );
+}

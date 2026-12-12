@@ -378,7 +378,7 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 "spawn_encounters" => extra.spawn_encounters = true,
                 other => {
                     return Err(format!(
-                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, mission_*, force_down, second_wind, spawn_range_targets, give_up, vendor_open, vendor_open_weapons, vendor_open_health, pause, face_fast_travel, face_vendor, fast_travel_open, force_rerez, force_respawn_notice, front_end_open, or wait)"
+                        "unknown action {other:?} (expected 0, 1/j/jump, f/fire, e/interact, r/reload, p/phaselock, slot1..slot4, inventory, inv_*, skill_*, mission_*, force_down, second_wind, spawn_range_targets, give_up, vendor_open, vendor_open_weapons, vendor_open_health, pause, face_fast_travel, face_vendor, fast_travel_open, force_rerez, force_respawn_notice, front_end_open, grenade, melee, ads_on, ads_off, open_chest, spawn_encounters, or wait)"
                     ));
                 }
             }

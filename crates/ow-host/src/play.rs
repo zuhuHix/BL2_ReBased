@@ -1735,6 +1735,8 @@ pub struct InputCollector {
     drag_look: bool,
     /// Aim-down-sights held (right mouse button while cursor is grabbed in interactive play; lane W2B).
     ads_held: bool,
+    /// Tracks whether `take_actions()` last emitted `ads_held: Some(true)` so release emits `Some(false)` once.
+    ads_held_sent: bool,
     /// Held arrow keys for keyboard look backup (yaw left/right, pitch up/down).
     arrow_left: bool,
     arrow_right: bool,
@@ -1825,7 +1827,16 @@ impl InputCollector {
         actions.grenade_throw =
             std::mem::take(&mut self.grenade_throw) && !self.wants_cursor_released();
         actions.melee = std::mem::take(&mut self.melee) && !self.wants_cursor_released();
-        actions.ads_held = (self.ads_held && !self.wants_cursor_released()).then_some(true);
+        let ads_now = self.ads_held && !self.wants_cursor_released();
+        actions.ads_held = if ads_now {
+            self.ads_held_sent = true;
+            Some(true)
+        } else if self.ads_held_sent {
+            self.ads_held_sent = false;
+            Some(false)
+        } else {
+            None
+        };
         actions
     }
 
@@ -4113,6 +4124,7 @@ impl PlayWorld {
             self.action_skill = ActionSkillRuntime::new(kind);
             self.gunzerk_ammo_accum = 0.0;
         }
+        self.sync_fleet_move_speed();
         if let Some(bridge) = self.action_bridge.as_ref() {
             bridge.set_selected_vault_hunter(vault_hunter_to_asset_id(class));
         }
@@ -4525,14 +4537,15 @@ impl PlayWorld {
         for _ in 1..lv {
             lv_scale *= 1.13;
         }
-        let bar_mult = 1.0 + self.badass_rank.effective_bonus_fraction(BadassStat::GrenadeDamage);
         let base_damage = if g.damage.is_finite() && g.damage > 0.0 {
+            // `equipped_gear_stats.grenade.damage` already folds in BadassStat::GrenadeDamage.
             g.damage
         } else {
-            (120.0 * lv_scale) as f32
+            let bar_mult = 1.0 + self.badass_rank.effective_bonus_fraction(BadassStat::GrenadeDamage);
+            (120.0 * lv_scale) as f32 * bar_mult
         };
         let spec = GrenadeSpec {
-            damage: base_damage * bar_mult,
+            damage: base_damage,
             blast_radius_uu: g.blast_radius_uu,
             fuse_time_s: g.fuse_time_s,
             element: element_name_to_vfx(&g.element_name),
@@ -4674,8 +4687,8 @@ impl PlayWorld {
     /// Triggers a first-person melee strike (`V`) incorporating level scaling, equipped gear / BAR melee
     /// bonus, Roid shield depleted bonus, and Decepti0n / Buzz Axe Rampage multipliers (lane WD-INT / WD1 / WD5 / WD6; **UNVERIFIED**).
     fn trigger_melee_strike(&mut self) -> bool {
-        let skill_melee_mult = self.equipped_gear_stats.melee_damage_bonus
-            + self.badass_rank.effective_bonus_fraction(BadassStat::MeleeDamage);
+        // `equipped_gear_stats.melee_damage_bonus` already folds in BadassStat::MeleeDamage.
+        let skill_melee_mult = self.equipped_gear_stats.melee_damage_bonus;
         let bladed_bonus = self
             .loadout
             .as_ref()
@@ -6527,6 +6540,34 @@ impl PlayWorld {
                     None
                 }
             });
+        let (phaselock_label, phaselock) =
+            if self.front_end_menu.selected_class == VaultHunterClass::Siren {
+                (self.phaselock_play.hud_label(), self.phaselock_play.to_hud_state())
+            } else {
+                let skill_name = self
+                    .front_end_menu
+                    .selected_class
+                    .action_skill_name()
+                    .to_ascii_uppercase();
+                let mut hud = crate::sim::PhaselockHudState::default();
+                hud.cooldown_max = Some(self.action_skill.cooldown_duration_s);
+                let label = if self.action_skill.is_active() {
+                    hud.state_name = Some("Active".to_string());
+                    hud.duration_seconds = Some(self.action_skill.active_remaining_s);
+                    format!("{skill_name} ACTIVE")
+                } else if self.action_skill.cooldown_remaining_s > 0.0 {
+                    hud.state_name = Some("Cooldown".to_string());
+                    hud.on_cooldown = true;
+                    hud.cooldown_remaining = Some(self.action_skill.cooldown_remaining_s);
+                    let rem_secs = (self.action_skill.cooldown_remaining_s + 0.99).max(1.0) as u32;
+                    format!("{skill_name} ({rem_secs}S)")
+                } else {
+                    hud.state_name = Some("Ready".to_string());
+                    hud.cooldown_remaining = Some(0.0);
+                    format!("{skill_name} READY")
+                };
+                (label, hud)
+            };
         Some(LoadoutHudView {
             slot_index: loadout.active_index(),
             slot_count: loadout.len(),
@@ -6541,8 +6582,8 @@ impl PlayWorld {
             ammo_reserve,
             reloading,
             crosshair_bloom: self.crosshair_bloom,
-            phaselock_label: self.phaselock_play.hud_label(),
-            phaselock: self.phaselock_play.to_hud_state(),
+            phaselock_label,
+            phaselock,
         })
     }
 
@@ -8238,6 +8279,8 @@ impl Simulation for PlayWorld {
                 self.fire_latched = false;
                 self.turn = (0, 0);
                 self.ads_held = false;
+                self.grenade_throw_latched = false;
+                self.melee_latched = false;
                 self.interact_held = false;
                 for fe_act in fe_actions {
                     if !self.front_end_menu.open {
@@ -8278,6 +8321,8 @@ impl Simulation for PlayWorld {
                 self.fire_latched = false;
                 self.turn = (0, 0);
                 self.ads_held = false;
+                self.grenade_throw_latched = false;
+                self.melee_latched = false;
                 self.interact_held = false;
                 if ui_cancel || actions.pause_toggle {
                     self.execute_pause_action(PauseMenuAction::Resume);
@@ -8914,6 +8959,8 @@ impl Simulation for PlayWorld {
                 self.fire_latched = false;
                 self.turn = (0, 0);
                 self.ads_held = false;
+                self.grenade_throw_latched = false;
+                self.melee_latched = false;
                 self.interact_held = false;
                 self.accumulator -= dt;
                 taken += 1;
@@ -9064,6 +9111,8 @@ impl Simulation for PlayWorld {
                 self.ads_held = script_ads;
             }
             if step_modal_open
+                || fast_travel_was_open
+                || self.is_in_respawn_cinematic()
                 || self.fly.is_some()
                 || (self.down_constraints_active && !self.down_constraints.allow_fire)
             {
@@ -9462,7 +9511,6 @@ impl Simulation for PlayWorld {
                             self.heal_host_player(self.host_max_health * ev.instant_heal_fraction);
                         }
                         self.set_status_toast(ev.status_toast);
-                        frame_arms_action = Some(ArmsAction::PhaselockCast);
                         let mut stats = self.stats.borrow_mut();
                         stats.phaselock_casts = stats.phaselock_casts.saturating_add(1);
                     }
@@ -9872,40 +9920,14 @@ impl Simulation for PlayWorld {
                             }
                             interact_consumed = true;
                         }
-                        // Priority #6a: WD2 interactive loot container registry (`[E] OPEN <Container>`).
-                        else if let Some((cid, _, _)) = wd2_container_aim
-                            && self.open_loot_container_by_id(cid, &mut frame_world_audio_cues)
-                        {
-                            interact_consumed = true;
-                        }
-                        // Priority #6b: legacy scene loot container.
-                        else if matches!(loot_aim, Some(LootAimTarget::Container(_)))
-                            && let Some(opened) = self.loot.open_aimed_container()
-                        {
-                            frame_world_audio_cues.push(opened.audio_cue);
-                            {
-                                let mut stats = self.stats.borrow_mut();
-                                stats.interact_uses = stats.interact_uses.saturating_add(1);
-                            }
-                            if self.echo {
-                                println!(
-                                    "loot: opened {} ({} drop(s) spawned)",
-                                    opened.container_name,
-                                    opened.spawned_pickup_ids.len()
-                                );
-                            }
-                            interact_consumed = true;
-                        }
                     }
 
-                    // Priority #7: Sanctuary doors.
+                    // Priority #6: Sanctuary doors (checked before WD2 containers, which have no world LOS trace).
                     if !self.doors.is_empty() {
                         let blocked_by_higher = matches!(loot_aim, Some(LootAimTarget::Pickup(_)))
                             || mission_aim.is_some()
                             || vendor_aim.is_some()
-                            || ft_aim
-                            || wd2_container_aim.is_some()
-                            || matches!(loot_aim, Some(LootAimTarget::Container(_)));
+                            || ft_aim;
                         if !blocked_by_higher {
                             self.doors.update_aim(&self.world, eye, rot);
                             if actions.interact
@@ -9926,6 +9948,30 @@ impl Simulation for PlayWorld {
                                     };
                                     println!("door: {verb} {} ({})", door.display_name, door.path);
                                 }
+                                interact_consumed = true;
+                            }
+                        }
+                    }
+
+                    // Priority #7a/#7b: WD2 interactive loot containers & legacy scene loot containers.
+                    if actions.interact && !interact_consumed {
+                        if let Some((cid, _, _)) = wd2_container_aim
+                            && self.open_loot_container_by_id(cid, &mut frame_world_audio_cues)
+                        {
+                        } else if matches!(loot_aim, Some(LootAimTarget::Container(_)))
+                            && let Some(opened) = self.loot.open_aimed_container()
+                        {
+                            frame_world_audio_cues.push(opened.audio_cue);
+                            {
+                                let mut stats = self.stats.borrow_mut();
+                                stats.interact_uses = stats.interact_uses.saturating_add(1);
+                            }
+                            if self.echo {
+                                println!(
+                                    "loot: opened {} ({} drop(s) spawned)",
+                                    opened.container_name,
+                                    opened.spawned_pickup_ids.len()
+                                );
                             }
                         }
                     }
@@ -10145,6 +10191,12 @@ impl Simulation for PlayWorld {
                     None
                 } {
                     Some(station.prompt_text().to_string())
+                } else if let Some(door_prompt) = if !self.doors.is_empty() {
+                    self.doors.update_aim(&self.world, eye, view.rotation)
+                } else {
+                    None
+                } {
+                    Some(door_prompt)
                 } else if let Some((_, kind, _)) = if !self.loot_containers.is_empty() {
                     let [fwd_d, _, _] = rotator_axes(view.rotation);
                     self.loot_containers.nearest_closed_in_range(
@@ -10158,8 +10210,6 @@ impl Simulation for PlayWorld {
                     Some(format!("[E] OPEN {}", kind.display_name().to_ascii_uppercase()))
                 } else if let Some((LootAimTarget::Container(_), prompt)) = loot_aim {
                     Some(prompt)
-                } else if !self.doors.is_empty() {
-                    self.doors.update_aim(&self.world, eye, view.rotation)
                 } else {
                     None
                 }
@@ -13466,6 +13516,7 @@ impl PlayDrawer {
         let (view, size) = (self.view.ok_or("no view yet")?, self.size.ok_or("no frame yet")?);
         let active_fov_deg = self
             .effective_fov_deg
+            .filter(|f| f.is_finite())
             .map_or(self.fov_deg, |f| f64::from(f).clamp(10.0, MAX_FOV_DEG));
         let vp = view_projection_fov(&view, size.0, size.1, NEAR, active_fov_deg)
             .ok_or("the view's matrices are not finite")?;
@@ -14709,7 +14760,15 @@ impl Drawer for PlayDrawer {
         };
         if let Some(audio) = &mut self.audio {
             audio.sync_snapshot(snapshot, audio_dt);
+            let world_has_chest_open = snapshot.world_audio_cues.contains(&WorldAudioCue::ChestOpen);
+            let hud_tracks_level_up = snapshot.hud.as_ref().and_then(|h| h.exp_level).is_some();
             for &cue in &snapshot.extra_audio_cues {
+                if cue == PlayAudioCue::ChestOpen && world_has_chest_open {
+                    continue;
+                }
+                if cue == PlayAudioCue::LevelUp && hud_tracks_level_up {
+                    continue;
+                }
                 let _ = audio.trigger_cue(cue);
             }
             self.report.borrow_mut().audio = Some(audio.stats());
@@ -15007,6 +15066,7 @@ impl Drawer for PlayDrawer {
         let view = self.view.ok_or("the simulation gave no view")?;
         let active_fov_deg = self
             .effective_fov_deg
+            .filter(|f| f.is_finite())
             .map_or(self.fov_deg, |f| f64::from(f).clamp(10.0, MAX_FOV_DEG));
         let vp = view_projection_fov(&view, size.0, size.1, NEAR, active_fov_deg)
             .ok_or("the view's matrices are not finite")?;
