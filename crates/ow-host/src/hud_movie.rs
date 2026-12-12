@@ -34,6 +34,12 @@
 //!     `coop1..3`, `minimapEcho`).
 //!   - Keyword-based `UsePromptState::infer_from_prompt` frame classification (`"pickup"` frame 55 for ground
 //!     pickups, `"guns"` frame 8 for equip prompts, `"open"` for doors/close/loot, `"talk"` for turn-in/accept).
+//!   - Non-Siren Vault Hunter action-skill HUD frames & icons (`Commando`/`soldier` frame 2, `Gunzerker`/`merc`
+//!     frame 3, `Assassin`/`assassin` frame 4, DLC `Mechromancer`/`Psycho` on generic `aa` frame 6),
+//!     `p1.activeAbility` non-Siren labels (`soldier_action` 5, `assassin_action` 7, `merc_action` 9, `dlc` 11),
+//!     kill-skill buff slots (`p1.triggeredSkills.rush1..5`, labels `triggeredSkills` / `flaskBuff` / `none`,
+//!     100-frame downward `cooldown` veil), and shield-break pulse (`p1.shielddown` `"go"`): frame labels and
+//!     clip geometry were inspected in `UI_HUD.HUD`, but live in-game parity is **UNVERIFIED**.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -58,6 +64,24 @@ pub const MAYA_CHARACTER_FRAME: u32 = 6;
 
 /// Maya's class action-skill icon movie path (`docs/verification/ACTION_SKILL_HUD.md`).
 pub const MAYA_SKILL_ICON_PATH: &str = "UI_HUD_AAIcons/AA-Siren.swf";
+
+/// Commando (Axton) action-skill icon movie path (`Startup.upk` export `UI_HUD_AAIcons.AA-Commando`; **UNVERIFIED** live).
+pub const COMMANDO_SKILL_ICON_PATH: &str = "UI_HUD_AAIcons/AA-Commando.swf";
+
+/// Gunzerker (Salvador) action-skill icon movie path (`Startup.upk` export `UI_HUD_AAIcons.AA-Gunzerker`; **UNVERIFIED** live).
+pub const GUNZERKER_SKILL_ICON_PATH: &str = "UI_HUD_AAIcons/AA-Gunzerker.swf";
+
+/// Assassin (Zer0) action-skill icon movie path (`Startup.upk` export `UI_HUD_AAIcons.AA-Assassin`; **UNVERIFIED** live).
+pub const ASSASSIN_SKILL_ICON_PATH: &str = "UI_HUD_AAIcons/AA-Assassin.swf";
+
+/// Mechromancer (Gaige) action-skill icon movie path (`GD_Tulip_Mechro_Streaming_SF.upk`; **UNVERIFIED** live).
+pub const MECHROMANCER_SKILL_ICON_PATH: &str = "UI_Tulip_SharedSkillIcons_Mech/AAIcon-MechroAA.swf";
+
+/// Psycho (Krieg) action-skill icon movie path (`GD_Lilac_Psycho_Streaming_SF.upk`; **UNVERIFIED** live).
+pub const PSYCHO_SKILL_ICON_PATH: &str = "UI_Lilac_SharedSkillIcons_Psyc/AAIcon-PsychoAA.swf";
+
+/// Maximum active kill-skill / buff icon slots driven on `p1.triggeredSkills.rush1..=rush5` (**UNVERIFIED**).
+pub const MAX_HUD_SKILL_BUFF_SLOTS: usize = 5;
 
 /// Number of stacked mission tracker modules in `p1.MissionNotifications` (`Module1..Module6`).
 pub const TRACKER_MODULE_COUNT: usize = 6;
@@ -138,12 +162,16 @@ const BOOT_HIDDEN_CLIPS: &[&str] = &[
 
 // ------------------------------------------------------------------------------------------------ pure formulas
 
-fn clamp01(v: f32) -> f64 {
+fn sanitize_unit_frac(v: f32) -> f32 {
     if v.is_finite() {
-        f64::from(v.clamp(0.0, 1.0))
+        v.clamp(0.0, 1.0)
     } else {
         0.0
     }
+}
+
+fn clamp01(v: f32) -> f64 {
+    f64::from(sanitize_unit_frac(v))
 }
 
 /// Maps a `0.0..=1.0` fill fraction to a 100-frame BL2 bar where frame `1` is full and frame `100`
@@ -337,6 +365,207 @@ pub fn project_turned_clip(
 }
 
 // ------------------------------------------------------------------------------------------------ Bl2HudState
+
+/// Selectable Borderlands 2 Vault Hunter class icon & active-ability HUD profile for `UI_HUD.HUD`
+/// (AI-assisted (Antigravity / Gemini 4 Neon)).
+///
+/// Verified `p1.character` frame labels in `UI_HUD.HUD` (12 frames):
+/// `1: "none"`, `2: "soldier"`, `3: "merc"`, `4: "assassin"`, `5: "siren"`, `6: "aa"`,
+/// `7..=11: "*_none"`, `12: "vehicle"`.
+///
+/// Verified `p1.activeAbility` frame labels in `UI_HUD.HUD` (12 frames):
+/// `1: "none"`, `3: "siren_action"`, `5: "soldier_action"`, `7: "assassin_action"`,
+/// `9: "merc_action"`, `11: "dlc"`.
+///
+/// **Verification status:**
+/// - `Siren` (`p1.character` frame `6` / `"aa"`, `AA-Siren.swf`, `p1.activeAbility` `"siren_action"` frame `3`):
+///   confirmed live in the running game (`docs/verification/ACTION_SKILL_HUD.md`).
+/// - `Commando`, `Gunzerker`, `Assassin`, `Mechromancer`, `Psycho`: labels, frame indices, and icon paths
+///   inspected from local `UI_HUD.HUD` + `Startup.upk` / `Tulip` / `Lilac` packages; live in-game parity
+///   remains **UNVERIFIED**.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HudVaultHunterIcon {
+    #[default]
+    Siren,
+    Commando,
+    Gunzerker,
+    Assassin,
+    Mechromancer,
+    Psycho,
+}
+
+impl HudVaultHunterIcon {
+    /// All 6 Borderlands 2 Vault Hunters in canonical order.
+    pub const fn all() -> [Self; 6] {
+        [
+            Self::Siren,
+            Self::Commando,
+            Self::Gunzerker,
+            Self::Assassin,
+            Self::Mechromancer,
+            Self::Psycho,
+        ]
+    }
+
+    /// `p1.character` frame index in `UI_HUD.HUD` (`1..=12`).
+    ///
+    /// - `Siren`: `6` (`"aa"`, confirmed live in `ACTION_SKILL_HUD.md`; `"siren"` is frame `5` with identical children).
+    /// - `Commando`: `2` (`"soldier"`, **UNVERIFIED** live).
+    /// - `Gunzerker`: `3` (`"merc"`, **UNVERIFIED** live).
+    /// - `Assassin`: `4` (`"assassin"`, **UNVERIFIED** live).
+    /// - `Mechromancer` / `Psycho`: `6` (`"aa"`, DLC generic action-skill slot in `UI_HUD.HUD`; **UNVERIFIED** live).
+    pub const fn character_frame(self) -> u32 {
+        match self {
+            Self::Siren => MAYA_CHARACTER_FRAME,
+            Self::Commando => 2,
+            Self::Gunzerker => 3,
+            Self::Assassin => 4,
+            Self::Mechromancer | Self::Psycho => 6,
+        }
+    }
+
+    /// `p1.character` frame label corresponding to [`Self::character_frame`] in `UI_HUD.HUD`.
+    pub const fn character_label(self) -> &'static str {
+        match self {
+            Self::Siren => "aa",
+            Self::Commando => "soldier",
+            Self::Gunzerker => "merc",
+            Self::Assassin => "assassin",
+            Self::Mechromancer | Self::Psycho => "aa",
+        }
+    }
+
+    /// Action-skill icon SWF path loaded into `p1.character.cooldown.icon.placeholderTexture`.
+    pub const fn skill_icon_path(self) -> &'static str {
+        match self {
+            Self::Siren => MAYA_SKILL_ICON_PATH,
+            Self::Commando => COMMANDO_SKILL_ICON_PATH,
+            Self::Gunzerker => GUNZERKER_SKILL_ICON_PATH,
+            Self::Assassin => ASSASSIN_SKILL_ICON_PATH,
+            Self::Mechromancer => MECHROMANCER_SKILL_ICON_PATH,
+            Self::Psycho => PSYCHO_SKILL_ICON_PATH,
+        }
+    }
+
+    /// `p1.activeAbility` frame label used while this class's action skill is actively draining.
+    pub const fn active_ability_label(self) -> &'static str {
+        match self {
+            Self::Siren => "siren_action",
+            Self::Commando => "soldier_action",
+            Self::Gunzerker => "merc_action",
+            Self::Assassin => "assassin_action",
+            Self::Mechromancer | Self::Psycho => "dlc",
+        }
+    }
+
+    /// `p1.activeAbility` frame index corresponding to [`Self::active_ability_label`] in `UI_HUD.HUD`.
+    pub const fn active_ability_frame(self) -> u32 {
+        match self {
+            Self::Siren => 3,
+            Self::Commando => 5,
+            Self::Assassin => 7,
+            Self::Gunzerker => 9,
+            Self::Mechromancer | Self::Psycho => 11,
+        }
+    }
+
+    /// Child clip path inside `p1.activeAbility` carrying the 100-frame draining bar (`1` full .. `100` empty),
+    /// or `None` when the frame has no bar child (`assassin_action` frame `7`).
+    pub const fn active_ability_bar_path(self) -> Option<&'static str> {
+        match self {
+            Self::Siren | Self::Commando | Self::Gunzerker => Some("p1.activeAbility.bar"),
+            Self::Assassin => None,
+            // In `UI_HUD.HUD` frame 11 (`"dlc"`), the 100-frame bar clip is named `placeholderTexture`.
+            Self::Mechromancer | Self::Psycho => Some("p1.activeAbility.placeholderTexture"),
+        }
+    }
+
+    /// Optional DLC active-ability bar SWF path for `Mechromancer` and `Psycho` (**UNVERIFIED** live).
+    pub const fn dlc_active_bar_swf_path(self) -> Option<&'static str> {
+        match self {
+            Self::Mechromancer => Some("UI_Tulip_HUD_AABar/Mechromancer.swf"),
+            Self::Psycho => Some("UI_Lilac_HUD_AABar/Psycho.swf"),
+            _ => None,
+        }
+    }
+}
+
+/// One active kill-skill or buff/debuff slot rendered into `p1.triggeredSkills.rush1..=rush5`
+/// (bounded up to [`MAX_HUD_SKILL_BUFF_SLOTS`] = 5 active slots; **UNVERIFIED** live in-game).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HudSkillBuffSlot {
+    /// Human-readable skill or buff identifier (carried for host diagnostics / future icon mapping).
+    pub label: String,
+    /// Remaining buff duration fraction in `0.0..=1.0` (`1.0` = full, `0.0` = expired; NaN/non-finite clamps to `0.0`).
+    pub remaining_frac: f32,
+    /// Optional stack counter (`0` hides `stackingText`, `1..=255` displays the numeric count).
+    pub stacks: u8,
+    /// When `true`, selects `"flaskBuff"` (frame 6) instead of `"triggeredSkills"` (frame 5) on `rushN` (**UNVERIFIED**).
+    pub is_debuff: bool,
+}
+
+impl HudSkillBuffSlot {
+    /// Constructs a new [`HudSkillBuffSlot`].
+    pub fn new(
+        label: impl Into<String>,
+        remaining_frac: f32,
+        stacks: u8,
+        is_debuff: bool,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            remaining_frac,
+            stacks,
+            is_debuff,
+        }
+    }
+
+    /// Returns `remaining_frac` clamped to `0.0..=1.0` with NaN / non-finite values mapped to `0.0`.
+    pub fn clamped_remaining_frac(&self) -> f32 {
+        sanitize_unit_frac(self.remaining_frac)
+    }
+
+    /// Maps [`Self::remaining_frac`] to `p1.triggeredSkills.rushN.cooldown` frame `1..=100`
+    /// (`1` = full remaining / no veil, `100` = expired; inspected from `UI_HUD.HUD`, **UNVERIFIED** live).
+    pub fn cooldown_frame(&self) -> u32 {
+        bar_frame_down(self.remaining_frac)
+    }
+
+    /// Target frame label on `p1.triggeredSkills.rushN` (`"triggeredSkills"` frame 5 vs `"flaskBuff"` frame 6; **UNVERIFIED** live).
+    pub const fn rush_frame_label(&self) -> &'static str {
+        if self.is_debuff {
+            "flaskBuff"
+        } else {
+            "triggeredSkills"
+        }
+    }
+
+    /// Formatted `stackingText` string (`""` when `stacks == 0`, otherwise decimal stack count).
+    pub fn stacking_text(&self) -> String {
+        if self.stacks == 0 {
+            String::new()
+        } else {
+            self.stacks.to_string()
+        }
+    }
+}
+
+/// Overlay state for 6-Vault-Hunter action-skill class switching, active-duration drain, kill-skill
+/// buff slots (capped at 5), and shield-breaking pulse (`p1.shielddown`), applied via
+/// [`Bl2HudDriver::apply_skill_class_state`] without requiring external callers to alter `Bl2HudState`
+/// construction (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live for non-Siren classes).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Bl2HudSkillClassOverlay {
+    pub class_icon: HudVaultHunterIcon,
+    /// `Some(remaining_frac)` in `0.0..=1.0` while the action skill is actively running; `None` when
+    /// ready or recharging on cooldown. NaN / non-finite values clamp cleanly to `0.0`.
+    pub action_skill_active_frac: Option<f32>,
+    /// Active kill-skill / buff slots (capped at [`MAX_HUD_SKILL_BUFF_SLOTS`] = 5).
+    pub active_buffs: Vec<HudSkillBuffSlot>,
+    /// Rising-edge (`false -> true`) trigger for `p1.shielddown` (`"go"`, frame 2).
+    pub shield_breaking_pulse: bool,
+}
 
 /// One objective row shown in `p1.MissionNotifications.Module2..6` (`HUD_PARITY.md`).
 #[non_exhaustive]
@@ -567,6 +796,8 @@ pub struct Bl2HudState {
     pub grenades_max: u32,
 
     // Character & progression
+    /// Vault Hunter class icon & active-ability HUD profile (default [`HudVaultHunterIcon::Siren`]).
+    pub class_icon: HudVaultHunterIcon,
     /// Frame of `p1.character` (`MAYA_CHARACTER_FRAME = 6` for Maya).
     pub character_frame: u32,
     /// Class action-skill icon SWF path loaded into `p1.character.cooldown.icon.placeholderTexture`.
@@ -576,11 +807,15 @@ pub struct Bl2HudState {
     pub xp_fraction: f32,
     pub class_mod_text: String,
 
-    // Action skill (Maya Phaselock)
-    /// `Some(remaining_fraction)` in `0.0..=1.0` while Phaselock actively holds a target; `None` otherwise.
+    // Action skill (Maya Phaselock / 6-class active duration)
+    /// `Some(remaining_fraction)` in `0.0..=1.0` while the class action skill is actively running; `None` otherwise.
     pub skill_active_remaining: Option<f32>,
     /// Cooldown pool remaining fraction (`0.0` = ready, `1.0` = full cooldown / active).
     pub skill_cooldown_remaining: f32,
+    /// Active kill-skill / buff slots driven on `p1.triggeredSkills.rush1..=rush5` (capped at 5; **UNVERIFIED** live).
+    pub active_buffs: Vec<HudSkillBuffSlot>,
+    /// Rising-edge trigger for `p1.shielddown` (`"go"`) when the player's shield breaks (**UNVERIFIED** live).
+    pub shield_breaking_pulse: bool,
 
     // Fight For Your Life / Second Wind
     pub down_phase: DownPhase,
@@ -632,6 +867,7 @@ impl Default for Bl2HudState {
             weapon_rarity_color: None,
             grenades: 3,
             grenades_max: 3,
+            class_icon: HudVaultHunterIcon::Siren,
             character_frame: MAYA_CHARACTER_FRAME,
             skill_icon_path: Some(MAYA_SKILL_ICON_PATH.to_string()),
             level: 8,
@@ -639,6 +875,8 @@ impl Default for Bl2HudState {
             class_mod_text: String::new(),
             skill_active_remaining: None,
             skill_cooldown_remaining: 0.0,
+            active_buffs: Vec::new(),
+            shield_breaking_pulse: false,
             down_phase: DownPhase::default(),
             bleedout_remaining: 1.0,
             ffyl_remaining_ratio: None,
@@ -890,6 +1128,47 @@ impl Bl2HudState {
             .map(UsePromptState::infer_from_prompt)
             .filter(|p| !p.text.is_empty());
     }
+
+    /// Builder helper selecting one of the 6 BL2 Vault Hunter class icon profiles and syncing
+    /// `character_frame` and `skill_icon_path` to match.
+    pub fn with_class_icon(mut self, icon: HudVaultHunterIcon) -> Self {
+        self.set_class_icon(icon);
+        self
+    }
+
+    /// Updates `class_icon`, `character_frame`, and `skill_icon_path` to match `icon`.
+    pub fn set_class_icon(&mut self, icon: HudVaultHunterIcon) {
+        self.class_icon = icon;
+        self.character_frame = icon.character_frame();
+        self.skill_icon_path = Some(icon.skill_icon_path().to_string());
+    }
+
+    /// Builder helper attaching up to [`MAX_HUD_SKILL_BUFF_SLOTS`] active kill-skill / buff slots.
+    pub fn with_active_buffs(mut self, mut buffs: Vec<HudSkillBuffSlot>) -> Self {
+        buffs.truncate(MAX_HUD_SKILL_BUFF_SLOTS);
+        self.active_buffs = buffs;
+        self
+    }
+
+    /// Builder helper setting the shield-breaking pulse flag (`p1.shielddown`).
+    pub fn with_shield_breaking_pulse(mut self, pulse: bool) -> Self {
+        self.shield_breaking_pulse = pulse;
+        self
+    }
+
+    /// Applies a [`Bl2HudSkillClassOverlay`] onto this [`Bl2HudState`] in place, clamping
+    /// `action_skill_active_frac` and capping `active_buffs` at [`MAX_HUD_SKILL_BUFF_SLOTS`].
+    pub fn apply_skill_class_overlay(&mut self, overlay: &Bl2HudSkillClassOverlay) {
+        self.set_class_icon(overlay.class_icon);
+        self.skill_active_remaining = overlay.action_skill_active_frac.map(sanitize_unit_frac);
+        self.active_buffs = overlay
+            .active_buffs
+            .iter()
+            .take(MAX_HUD_SKILL_BUFF_SLOTS)
+            .cloned()
+            .collect();
+        self.shield_breaking_pulse = overlay.shield_breaking_pulse;
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ Bl2HudDriver
@@ -908,8 +1187,16 @@ struct AppliedDown {
     tip: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedBuffSlot {
+    frame_label: &'static str,
+    cooldown_frame: u32,
+    stacks_text: String,
+}
+
 #[derive(Debug, Clone, Default)]
 struct AppliedHudCache {
+    class_icon: Option<HudVaultHunterIcon>,
     character_frame: Option<u32>,
     skill_icon_path: Option<String>,
     health_frame: Option<u32>,
@@ -926,9 +1213,11 @@ struct AppliedHudCache {
     xp_frame: Option<u32>,
     level_text: Option<String>,
     class_mod_text: Option<String>,
-    skill_emblem_active: Option<bool>,
+    skill_emblem_label: Option<&'static str>,
     skill_emblem_bar: Option<u32>,
     skill_cooldown_frame: Option<u32>,
+    buff_slots: [Option<AppliedBuffSlot>; MAX_HUD_SKILL_BUFF_SLOTS],
+    shield_breaking_pulse: bool,
     down: Option<AppliedDown>,
     second_wind_count: u32,
     second_wind_active: bool,
@@ -956,6 +1245,9 @@ struct ActiveCashDelta {
     pushed: bool,
 }
 
+/// Compatibility alias for [`Bl2HudDriver`].
+pub type Bl2HudMovieDriver = Bl2HudDriver;
+
 /// Stateful diff-pushing driver for Borderlands 2's real `UI_HUD.HUD` Scaleform movie running inside
 /// [`RuffleMoviePlayer`].
 ///
@@ -969,6 +1261,7 @@ pub struct Bl2HudDriver {
     post_boot_seconds: f32,
     p1_keys: BTreeSet<String>,
     last: AppliedHudCache,
+    skill_class_overlay: Option<Bl2HudSkillClassOverlay>,
     active_training: Option<ActiveTrainingText>,
     training_closing: bool,
     active_cash_delta: Option<ActiveCashDelta>,
@@ -987,6 +1280,7 @@ impl Bl2HudDriver {
             post_boot_seconds: 0.0,
             p1_keys: BTreeSet::new(),
             last: AppliedHudCache::default(),
+            skill_class_overlay: None,
             active_training: None,
             training_closing: false,
             active_cash_delta: None,
@@ -1018,6 +1312,64 @@ impl Bl2HudDriver {
     /// Cumulative count of AVM1 bridge calls issued by this driver (for diagnostics and diff-skip tests).
     pub fn avm_calls_total(&self) -> u64 {
         self.avm_calls_total
+    }
+
+    /// Sets the 6-Vault-Hunter action-skill class, active-duration drain, kill-skill buff slots
+    /// (capped at [`MAX_HUD_SKILL_BUFF_SLOTS`] = 5), and shield-breaking pulse overlay to push on
+    /// the next [`Self::sync_state`] / [`Self::tick`] without requiring callers to modify
+    /// [`Bl2HudState`] construction.
+    pub fn apply_skill_class_state(&mut self, state: &Bl2HudSkillClassOverlay) {
+        let buffs = state
+            .active_buffs
+            .iter()
+            .take(MAX_HUD_SKILL_BUFF_SLOTS)
+            .map(|b| HudSkillBuffSlot {
+                label: b.label.clone(),
+                remaining_frac: sanitize_unit_frac(b.remaining_frac),
+                stacks: b.stacks,
+                is_debuff: b.is_debuff,
+            })
+            .collect();
+        self.skill_class_overlay = Some(Bl2HudSkillClassOverlay {
+            class_icon: state.class_icon,
+            action_skill_active_frac: state.action_skill_active_frac.map(sanitize_unit_frac),
+            active_buffs: buffs,
+            shield_breaking_pulse: state.shield_breaking_pulse,
+        });
+    }
+
+    /// Clears any explicit [`Bl2HudSkillClassOverlay`] set via [`Self::apply_skill_class_state`],
+    /// returning to reading class/skill/buff fields directly from [`Bl2HudState`].
+    pub fn clear_skill_class_state(&mut self) {
+        self.skill_class_overlay = None;
+    }
+
+    /// Returns the active [`HudVaultHunterIcon`] (from the pending overlay if set, else the last
+    /// synced class icon, defaulting to [`HudVaultHunterIcon::Siren`]).
+    pub fn class_icon(&self) -> HudVaultHunterIcon {
+        if let Some(ref ov) = self.skill_class_overlay {
+            ov.class_icon
+        } else {
+            self.last.class_icon.unwrap_or(HudVaultHunterIcon::Siren)
+        }
+    }
+
+    /// Returns the current `p1.character` frame index (`2..=6`) driven by this HUD driver.
+    pub fn class_icon_frame(&self) -> u32 {
+        if let Some(ref ov) = self.skill_class_overlay {
+            ov.class_icon.character_frame()
+        } else {
+            self.last.character_frame.unwrap_or(MAYA_CHARACTER_FRAME)
+        }
+    }
+
+    /// Returns the number of active kill-skill / buff slots (`0..=5`) currently tracked by this driver.
+    pub fn active_buff_count(&self) -> usize {
+        if let Some(ref ov) = self.skill_class_overlay {
+            ov.active_buffs.len().min(MAX_HUD_SKILL_BUFF_SLOTS)
+        } else {
+            self.last.buff_slots.iter().filter(|s| s.is_some()).count()
+        }
     }
 
     /// Displays BL2's native left-side blue ECHO training text panel (`p1.training`, `AddTrainingText`
@@ -1177,18 +1529,54 @@ impl Bl2HudDriver {
             return Ok(());
         }
 
-        // 1. Character frame MUST come first so `p1.character.cooldown` exists on Maya's frame 6.
-        let char_frame = state.character_frame.max(1);
+        // Resolve effective class icon, character frame, icon path, active-duration drain, buffs,
+        // and shield-break pulse (explicit `apply_skill_class_state` overlay takes precedence over `state`).
+        let effective_class_icon = self
+            .skill_class_overlay
+            .as_ref()
+            .map(|ov| ov.class_icon)
+            .unwrap_or(state.class_icon);
+        let char_frame = if let Some(ref ov) = self.skill_class_overlay {
+            ov.class_icon.character_frame()
+        } else if state.class_icon != HudVaultHunterIcon::Siren
+            && state.character_frame == MAYA_CHARACTER_FRAME
+        {
+            state.class_icon.character_frame()
+        } else {
+            state.character_frame.max(1)
+        };
+        let effective_icon_path: Option<String> = if let Some(ref ov) = self.skill_class_overlay {
+            Some(ov.class_icon.skill_icon_path().to_string())
+        } else if state.class_icon != HudVaultHunterIcon::Siren
+            && state.skill_icon_path.as_deref() == Some(MAYA_SKILL_ICON_PATH)
+        {
+            Some(state.class_icon.skill_icon_path().to_string())
+        } else {
+            state.skill_icon_path.clone()
+        };
+        let effective_active_remaining = if let Some(ref ov) = self.skill_class_overlay {
+            ov.action_skill_active_frac
+        } else {
+            state.skill_active_remaining
+        };
+        let effective_shield_pulse = if let Some(ref ov) = self.skill_class_overlay {
+            ov.shield_breaking_pulse
+        } else {
+            state.shield_breaking_pulse
+        };
+
+        // 1. Character frame MUST come first so `p1.character.cooldown` exists on frames 2..=6.
         if self.last.character_frame != Some(char_frame) {
             self.goto_and_stop_frame(player, Some("p1.character"), char_frame)?;
             self.last.character_frame = Some(char_frame);
-            // Changing character frame recreates `p1.character.cooldown`, so invalidate icon & cooldown cache.
+            // Changing character frame resets `p1.character.cooldown` state, so invalidate icon & cooldown cache.
             self.last.skill_icon_path = None;
             self.last.skill_cooldown_frame = None;
         }
+        self.last.class_icon = Some(effective_class_icon);
 
-        // 2. Class action-skill icon (`UI_HUD_AAIcons/AA-Siren.swf`).
-        if let Some(ref icon_path) = state.skill_icon_path {
+        // 2. Class action-skill icon (`UI_HUD_AAIcons/AA-<Class>.swf` or DLC `AAIcon-*`).
+        if let Some(ref icon_path) = effective_icon_path {
             if self.last.skill_icon_path.as_deref() != Some(icon_path.as_str()) {
                 self.invoke_raw(
                     player,
@@ -1324,29 +1712,32 @@ impl Bl2HudDriver {
             self.last.class_mod_text = Some(state.class_mod_text.clone());
         }
 
-        // 8. Maya Action Skill / Phaselock (`ACTION_SKILL_HUD.md`).
-        match state.skill_active_remaining {
+        // 8. 6-Vault-Hunter Action Skill active duration drain & cooldown (`ACTION_SKILL_HUD.md`).
+        match effective_active_remaining {
             None => {
-                if self.last.skill_emblem_active != Some(false) {
+                if self.last.skill_emblem_label != Some("none") {
                     self.goto_and_stop_label(player, Some("p1.activeAbility"), "none")?;
-                    self.last.skill_emblem_active = Some(false);
+                    self.last.skill_emblem_label = Some("none");
                     self.last.skill_emblem_bar = None;
                 }
             }
             Some(rem) => {
-                if self.last.skill_emblem_active != Some(true) {
-                    self.goto_and_stop_label(player, Some("p1.activeAbility"), "siren_action")?;
-                    self.last.skill_emblem_active = Some(true);
+                let target_label = effective_class_icon.active_ability_label();
+                if self.last.skill_emblem_label != Some(target_label) {
+                    self.goto_and_stop_label(player, Some("p1.activeAbility"), target_label)?;
+                    self.last.skill_emblem_label = Some(target_label);
                     self.last.skill_emblem_bar = None;
                 }
-                let bar_f = action_skill_active_bar_frame(rem);
-                if self.last.skill_emblem_bar != Some(bar_f) {
-                    self.goto_and_stop_frame(player, Some("p1.activeAbility.bar"), bar_f)?;
-                    self.last.skill_emblem_bar = Some(bar_f);
+                if let Some(bar_path) = effective_class_icon.active_ability_bar_path() {
+                    let bar_f = action_skill_active_bar_frame(rem);
+                    if self.last.skill_emblem_bar != Some(bar_f) {
+                        self.goto_and_stop_frame(player, Some(bar_path), bar_f)?;
+                        self.last.skill_emblem_bar = Some(bar_f);
+                    }
                 }
             }
         }
-        let eff_cooldown = if state.skill_active_remaining.is_some() {
+        let eff_cooldown = if effective_active_remaining.is_some() {
             1.0
         } else {
             state.skill_cooldown_remaining
@@ -1356,6 +1747,76 @@ impl Bl2HudDriver {
             self.goto_and_stop_frame(player, Some("p1.character.cooldown"), cd_frame)?;
             self.last.skill_cooldown_frame = Some(cd_frame);
         }
+
+        // 8b. Kill-skill / buff slots (`p1.triggeredSkills.rush1..=rush5`, capped at 5; UNVERIFIED live).
+        let desired_buffs: [Option<AppliedBuffSlot>; MAX_HUD_SKILL_BUFF_SLOTS] = {
+            let slice: &[HudSkillBuffSlot] = match self.skill_class_overlay.as_ref() {
+                Some(ov) => &ov.active_buffs,
+                None => &state.active_buffs,
+            };
+            std::array::from_fn(|idx| {
+                slice.get(idx).map(|slot| AppliedBuffSlot {
+                    frame_label: slot.rush_frame_label(),
+                    cooldown_frame: slot.cooldown_frame(),
+                    stacks_text: slot.stacking_text(),
+                })
+            })
+        };
+        for (idx, desired) in desired_buffs.into_iter().enumerate() {
+            if self.last.buff_slots[idx] != desired {
+                if self.p1_keys.contains("triggeredSkills") {
+                    let slot_path = format!("p1.triggeredSkills.rush{}", idx + 1);
+                    match &desired {
+                        Some(slot) => {
+                            let (was_none, label_changed, cooldown_changed, stacks_changed) =
+                                match self.last.buff_slots[idx].as_ref() {
+                                    None => (true, true, true, true),
+                                    Some(prev) => {
+                                        let lc = prev.frame_label != slot.frame_label;
+                                        (
+                                            false,
+                                            lc,
+                                            lc || prev.cooldown_frame != slot.cooldown_frame,
+                                            lc || prev.stacks_text != slot.stacks_text,
+                                        )
+                                    }
+                                };
+                            if label_changed {
+                                self.goto_and_stop_label(player, Some(&slot_path), slot.frame_label)?;
+                            }
+                            if was_none {
+                                self.set_bool(player, &format!("{slot_path}._visible"), true)?;
+                            }
+                            if cooldown_changed {
+                                self.goto_and_stop_frame(
+                                    player,
+                                    Some(&format!("{slot_path}.cooldown")),
+                                    slot.cooldown_frame,
+                                )?;
+                            }
+                            if stacks_changed {
+                                self.set_text_field(
+                                    player,
+                                    &format!("{slot_path}.stackingText"),
+                                    &slot.stacks_text,
+                                )?;
+                            }
+                        }
+                        None => {
+                            self.goto_and_stop_label(player, Some(&slot_path), "none")?;
+                            self.set_bool(player, &format!("{slot_path}._visible"), false)?;
+                        }
+                    }
+                }
+                self.last.buff_slots[idx] = desired;
+            }
+        }
+
+        // 8c. Shield-breaking pulse (`p1.shielddown` rising edge -> `"go"`; UNVERIFIED live).
+        if effective_shield_pulse && !self.last.shield_breaking_pulse && self.p1_keys.contains("shielddown") {
+            self.goto_and_play_label(player, Some("p1.shielddown"), "go")?;
+        }
+        self.last.shield_breaking_pulse = effective_shield_pulse;
 
         // 9. Fight For Your Life (`p1.dying1`) & Second Wind (`p1.secondwind`).
         let is_injured = matches!(state.down_phase, DownPhase::Downed | DownPhase::BleedingOut);
