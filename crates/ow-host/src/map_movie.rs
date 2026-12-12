@@ -11,14 +11,17 @@
 //! - `docs/verification/MAP_SCREEN.md` (`StatusMenuMapGFxObject` clip paths and landmark frames)
 //!
 //! **Verification status (`AGENTS.md` rule 7):**
-//! - **Verified in live `Borderlands2.exe`** (`bl-sdk`, Maya Level 8 `Save0008.sav` in `Sanctuary_P`, 2026-12-11):
+//! - **Verified in live `Borderlands2.exe`** (`bl-sdk`, Maya Level 8 `Save0008.sav` in `Sanctuary_P`, 2026-12-11 / 2026-12-12 `tabs_live.json` & `07_real_status_map.png`):
 //!   - `StatusMenuMapGFxObject` defaults: `MinScale = 135.0`, `MaxScale = 395.0`, `PanIncrement = 0.05`,
 //!     `PanZoomFactor = 0.25`, `ZoomSpeedFactor = 0.05`, `MapYawOffset = 0`.
 //!   - Sanctuary `mapPlaceholder` projection (`movie_x = (y - cy)/128`, `movie_y = -(x - cx)/128`, centred on
 //!     Maya at scale `135.0`) matched live `MapPlaceholderClip = (-138.95, +117.90)` within `0.05 px`
 //!     (confirming `docs/verification/HUD_MINIMAP.md` on the StatusMenu Map tab as well).
-//!   - `map.header.mapName.text = "Sanctuary"`, `map._yrotation ~ 5.75 deg`, and footer `tooltips.tooltips.htmlText`
-//!     uses `COLOR="#A4E8F3"` at `SIZE="15"` (`FACE="$WillowBody"`).
+//!   - `map.header.mapName.text = "Sanctuary"` (Title Case in `Compacta Bd BT` / `$WillowCompact`),
+//!     `map._xscale = 100.0, map._yscale = 100.0`, `map._yrotation ~ 5.75 deg`, `map.crosshairs` hidden
+//!     so the bright yellow directional player arrow renders unobstructed above map landmarks, and
+//!     footer `tooltips.tooltips.htmlText` uses `COLOR="#A4E8F3"` at `SIZE="15"` (`FACE="$WillowBody"`,
+//!     `LEADING="-2"`).
 //! - **Remaining `UNVERIFIED`**: player arrow rotation sign/offset, per-step zoom (`1.2x`),
 //!   `mapRect` pan clamping, fog-blob toggle value, landmark icon frame mapping, fallback 3D tilt (`7.24 deg`),
 //!   and stage centering offsets remain **UNVERIFIED** host choices.
@@ -72,14 +75,16 @@ pub const MAP_PAN_INCREMENT: f64 = 0.05;
 /// Pan zoom-scaling blend factor (`StatusMenuMapGFxObject.PanZoomFactor`; `UNVERIFIED`).
 pub const MAP_PAN_ZOOM_FACTOR: f64 = 0.25;
 
-/// Stage centering offsets moving BL2's authored `990x665` StatusMenu Map frame cleanly into
-/// `1280x720` with the top `header` nav bar and bottom `tooltips` bar 100% unobstructed
-/// (`UNVERIFIED` host placement).
+/// Stage centering offsets and live `100%` Map clip scale (`_xscale = 100.0, _yscale = 100.0`
+/// confirmed in live `Borderlands2.exe` `tabs_live.json` & `07_real_status_map.png`, 2026-12-12)
+/// moving BL2's authored `990x665` StatusMenu Map frame cleanly into `1280x720` with the top
+/// `header` nav bar and bottom `tooltips` bar 100% unobstructed (`STAGE_CENTER_DX` / `*_DY` remain
+/// `UNVERIFIED` host placement).
 const STAGE_CENTER_DX: f64 = 145.0;
 const HEADER_CENTER_DY: f64 = -4.0;
-const MAP_CENTER_DY: f64 = 38.0;
-const MAP_STAGE_SCALE_PCT: f64 = 93.0;
-const TOOLTIPS_CENTER_DY: f64 = 48.0;
+const MAP_CENTER_DY: f64 = 24.0;
+pub const MAP_STAGE_SCALE_PCT: f64 = 100.0;
+const TOOLTIPS_CENTER_DY: f64 = 52.0;
 
 /// Resolves a Scaleform `"/ package/<Pkg>/<Movie>"` URL into a relative path from
 /// `UI_StatusMenu/StatusMenu.swf` inside Ruffle's staged virtual asset directory.
@@ -578,6 +583,9 @@ impl Bl2MapDriver {
         }
 
         if !self.entered_map {
+            // Enable `header.icon4` (Missions diamond) before entering `"map"` so `header` Frame 2
+            // (`"map"`) keeps Missions enabled instead of dimming it to `"gray"`.
+            let _ = self.set_bool(player, "bMissionLogEnabled", true);
             self.goto_and_stop_label(player, None, "map")?;
             self.entered_map = true;
             if self.boot_ticks < MAP_PREWARM_FRAMES {
@@ -686,6 +694,8 @@ impl Bl2MapDriver {
 
     fn setup_map_chrome(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
         self.set_bool(player, "ring._visible", false)?;
+        let _ = self.set_bool(player, "bMissionLogEnabled", true);
+        let _ = self.goto_and_stop_label(player, Some("header"), "map");
 
         for candidate in StatusMenuTab::ALL {
             let frame = if candidate == StatusMenuTab::Map {
@@ -699,7 +709,7 @@ impl Bl2MapDriver {
         let _ = self.set_string(player, "activeTab", StatusMenuTab::Map.frame_label());
 
         // Center BL2's `990x665` stage inside `1280x720` when running on a real movie with header bounds,
-        // keeping `header` unobstructed above the map border and `tooltips` cleanly below it.
+        // keeping `header` unobstructed above the map border and `tooltips` cleanly below it at 100% scale.
         if self.read_bounds_root(player, "header")?.is_some() {
             for (clip, dy) in [
                 ("header", HEADER_CENTER_DY),
@@ -728,6 +738,10 @@ impl Bl2MapDriver {
             if cx.is_finite() { cx } else { 0.0 },
             if cy.is_finite() { cy } else { 0.0 },
         ];
+        // Hide `map.crosshairs` (placed at depth 54 above `landmarkContainer` at depth 13 in
+        // `StatusMenu.swf` `Sprite 507`) so its opaque black hexagon never covers Maya's yellow
+        // directional player arrow (`07_real_status_map.png`, 2026-12-12).
+        let _ = self.set_bool(player, "map.crosshairs._visible", false);
 
         // Replace unresolved `$<StringAliasMap:map_bar>` and embedded `WillowBody` with `$WillowBody`.
         let existing_tip = self
@@ -737,11 +751,11 @@ impl Bl2MapDriver {
         self.set_bool(player, "tooltips.tooltips.html", true)?;
         self.set_string(player, "tooltips.tooltips.htmlText", &tip_html)?;
 
-        // Hide legend initially if the movie happened to leave it visible, and sync header map name.
+        // Sync Title-Case header map name (`Sanctuary`, matching `tabs_live.json` & `07_real_status_map.png`).
         if !self.meta.display_name.is_empty() {
-            let upper = self.meta.display_name.to_uppercase();
-            self.set_map_header_name(player, &upper)?;
-            self.displayed_name = Some(upper);
+            let title = self.meta.display_name.trim().to_string();
+            self.set_map_header_name(player, &title)?;
+            self.displayed_name = Some(title);
         }
         Ok(())
     }
@@ -749,14 +763,20 @@ impl Bl2MapDriver {
     fn set_map_header_name(
         &mut self,
         player: &mut RuffleMoviePlayer,
-        upper_name: &str,
+        display_name: &str,
     ) -> Result<(), MovieError> {
-        self.set_string(player, "map.header.mapName.text", upper_name)?;
+        // `map.header.mapName` (`EditText 499`) is authored in `Compacta Bd BT` (`$WillowCompact`,
+        // `size="32"`, `color="#a4e8f3"`) with Title Case (`"Sanctuary"` confirmed in `tabs_live.json`
+        // & `07_real_status_map.png`, 2026-12-12).
+        self.set_string(player, "map.header.mapName.text", display_name)?;
         self.set_bool(player, "map.header.mapName.html", true)?;
         self.set_string(
             player,
             "map.header.mapName.htmlText",
-            &format!("<font face=\"$WillowBody\">{}</font>", escape_flash_html(upper_name)),
+            &format!(
+                "<font face=\"$WillowCompact\" size=\"32\" color=\"{MAP_TOOLTIP_DEFAULT_HEX}\">{}</font>",
+                escape_flash_html(display_name)
+            ),
         )
     }
 
@@ -766,7 +786,7 @@ impl Bl2MapDriver {
         } else {
             view.map_name.as_str()
         };
-        raw.trim().to_uppercase()
+        raw.trim().to_string()
     }
 
     fn update_3d_tilt(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
@@ -853,32 +873,16 @@ impl Bl2MapDriver {
             self.set_number(player, "map.mapPlaceholder._y", map_y)?;
         }
 
-        // 4. Place/update Maya's arrow + bundle landmarks + any extra live `MapTabView` landmarks.
+        // 4. Place/update bundle landmarks + extra live `MapTabView` landmarks, then Maya's yellow
+        //    directional player arrow LAST so `getNextHighestDepth()` keeps it cleanly above every
+        //    vending / objective icon inside `map.landmarkContainer` (`07_real_status_map.png`).
+        let _ = self.set_bool(player, "map.crosshairs._visible", false);
         let lc_x = self.get_number(player, "map.landmarkContainer._x")?;
         let lc_y = self.get_number(player, "map.landmarkContainer._y")?;
         let offset_x = if lc_x.is_finite() { lc_x } else { 0.0 };
         let offset_y = if lc_y.is_finite() { lc_y } else { 0.0 };
 
         let mut seen = BTreeSet::new();
-
-        // Player arrow
-        let yaw_deg = if map_view.compass_heading_deg.is_finite() {
-            f64::from(map_view.compass_heading_deg)
-        } else {
-            0.0
-        };
-        let p_screen_x = map_x + player_mv[0] * scale_factor - offset_x;
-        let p_screen_y = map_y + player_mv[1] * scale_factor - offset_y;
-        self.upsert_landmark(
-            player,
-            "player",
-            "players",
-            p_screen_x,
-            p_screen_y,
-            yaw_deg,
-            "player",
-        )?;
-        seen.insert("player".to_string());
 
         // Static extracted landmarks from `TacticalMapBundle`
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -918,6 +922,25 @@ impl Bl2MapDriver {
             self.upsert_landmark(player, &key, "landmarks", lx, ly, 0.0, frame)?;
             seen.insert(key);
         }
+
+        // Player arrow placed last so it renders on top of map icons and rotates with Maya's yaw.
+        let yaw_deg = if map_view.compass_heading_deg.is_finite() {
+            f64::from(map_view.compass_heading_deg)
+        } else {
+            0.0
+        };
+        let p_screen_x = map_x + player_mv[0] * scale_factor - offset_x;
+        let p_screen_y = map_y + player_mv[1] * scale_factor - offset_y;
+        self.upsert_landmark(
+            player,
+            "player",
+            "players",
+            p_screen_x,
+            p_screen_y,
+            yaw_deg,
+            "player",
+        )?;
+        seen.insert("player".to_string());
 
         // Remove stale landmark clips no longer present.
         let stale: Vec<(String, String)> = self
@@ -989,6 +1012,9 @@ impl Bl2MapDriver {
                 AsValue::String(s) if !s.is_empty() => s,
                 _ => format!("ow_{key}"),
             };
+            // Ensure duplicated landmark/player clips are explicitly visible (`landmarkContainer`
+            // Frame 1 hides the source `players` and `landmarks` templates).
+            let _ = self.set_bool(player, &format!("map.landmarkContainer.{clip_name}._visible"), true);
             self.placed_landmarks.insert(key.to_string(), clip_name);
         }
         Ok(())
@@ -1467,6 +1493,20 @@ mod tests {
             AsValue::String("Synth_PWDA_0".to_string())
         );
         assert_eq!(driver.placed_landmark_count(), 2, "player arrow + 1 shop landmark");
+        assert_eq!(
+            player.get_variable(handle, "map.crosshairs._visible").unwrap(),
+            AsValue::Bool(false),
+            "crosshairs must stay hidden so player arrow is unobstructed"
+        );
+        assert_eq!(
+            player.get_variable(handle, "map.header.mapName.text").unwrap(),
+            AsValue::String("Synth Town".to_string()),
+            "map header title must preserve Title Case"
+        );
+        assert_eq!(
+            player.get_variable(handle, "bMissionLogEnabled").unwrap(),
+            AsValue::Bool(true)
+        );
 
         // Settle and verify 0 AVM1 calls on idle ticks!
         for _ in 0..usize::from(MAP_SETTLE_FRAMES) + 2 {

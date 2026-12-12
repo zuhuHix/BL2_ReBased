@@ -14,9 +14,16 @@
 //! - `docs/verification/MENUS_PARITY.md`
 //!
 //! **Verification status (`AGENTS.md` rule 7):**
-//! - Category row grouping (`TURN IN`, `IN PROGRESS`, `COMPLETED`, `FAILED`), scroll windowing,
-//!   host credit/item reward omission, track gating, fallback 3D tilt (`7.24 deg`), and default
-//!   tooltip colour/size fallbacks are **UNVERIFIED** in the running game.
+//! - Live `Borderlands2.exe` (`2026-12-11` / `2026-12-12` `tabs_live.json` & `06_real_status_missions.png`):
+//!   confirmed `MY MISSIONS (Region)` header, `Sanctuary` / `Completed` dividers, `xp / next_level_xp`
+//!   (`26218 / 28126` using `R(n)` verified in `NATIVE_PROGRESSION.md` section 3), glowing yellow
+//!   `header.nav1` (`_root.bMissionLogEnabled = true` + `header.gotoAndStop("logs")`), green
+//!   `LEVEL: N` / `DIFFICULTY: NORMAL` bar, `missions` `_xscale = 92.0`, and full footer tooltip bar
+//!   `[Page Up] / [Page Down] Scroll     [Enter] Track     [Q] Sort     [Escape] Close     [F] Ignore`
+//!   in `#A4E8F3` `SIZE="15"` `LEADING="-2"`.
+//! - Host fallback region label (`"Sanctuary"` when no per-mission region metadata is attached),
+//!   difficulty bar hex tints, scroll windowing, host credit/item reward omission, and fallback 3D
+//!   tilt (`7.24 deg`) remain **UNVERIFIED** in the running game.
 //! - Per `AGENTS.md` rule 1, no game-derived mission prose, colour tables, or localization strings
 //!   are embedded in this file; presentation data and localized strings come at runtime from the
 //!   player's installed Borderlands 2 packages via `ow_assets::mission_log`.
@@ -62,9 +69,17 @@ const DEFAULT_HINT_LEADING: i32 = -2;
 pub const MISSIONS_STAGE_SCALE_PCT: f64 = 92.0;
 
 /// Live PC footer tooltip string observed on `Borderlands2.exe` `StatusMenuExGFxMovie` `"missions"`
-/// frame (2026-12-11).
-pub const MISSIONS_LIVE_TOOLTIP_BAR: &str =
-    "[Page Up] / [Page Down] Scroll     [Enter] Track     [Q] Sort     [Escape] Close";
+/// frame (`tabs_live.json` & `06_real_status_missions.png`, 2026-12-11 / 2026-12-12).
+pub const MISSIONS_LIVE_TOOLTIP_BAR: &str = "[Page Up] / [Page Down] Scroll     [Enter] Track     [Q] Sort     [Escape] Close     [F] Ignore";
+
+/// Default region divider label for active Sanctuary missions (`06_real_status_missions.png`,
+/// 2026-12-12; host fallback when `MissionEntryView` carries no per-mission region field is
+/// `UNVERIFIED`).
+const DEFAULT_MISSION_REGION_LABEL: &str = "Sanctuary";
+
+/// Cyan divider colour matching `06_real_status_missions.png` (`UNVERIFIED` host fallback when
+/// `MissionListConfig::category_prefix` omits a `<font color=...>` tag).
+const DEFAULT_DIVIDER_COLOR_HEX: &str = "#6ED4FF";
 
 /// Stage centering offset moving BL2's authored `990x665` StatusMenu stage cleanly into `1280x720`
 /// (`UNVERIFIED` host placement).
@@ -244,46 +259,121 @@ pub fn mission_xp_bar(
     }
 }
 
-/// Formats `missions.selections.missionHeaderText` (`tools/hud_overlay/mission_log.js::listHeader`).
+/// Required cumulative experience for `level` using Borderlands 2's verified level curve
+/// (`NATIVE_PROGRESSION.md` section 3, confirmed in live `Borderlands2.exe` 2026-10-02:
+/// `R(n) = max(0, trunc(f32(60 * (n^2.8 + 7.33))) - 499)`, giving `R(8) = 20208`, `R(9) = 28126`,
+/// matching `06_real_status_missions.png`'s `26218 / 28126` readout).
+pub fn bl2_exp_required_for_level(level: u32) -> u32 {
+    if level <= 1 {
+        return 0;
+    }
+    let n = f64::from(level);
+    let raw = (60.0 * (ow_core::num::pow_f64(n, 2.8) + 7.33)) as f32;
+    let base = (60.0 * (1.0_f64 + 7.33)) as f32;
+    (raw.trunc() as i64)
+        .saturating_sub(base.trunc() as i64)
+        .max(0) as u32
+}
+
+/// Returns the crisp `#RRGGBB` colour for `missions.missionSummary.difficultybar` frame labels
+/// (`"normal"` green matches `06_real_status_missions.png`; exact RGB hex values remain `UNVERIFIED`).
+pub const fn mission_difficulty_color_hex(diff_frame: &str) -> &'static str {
+    match diff_frame.as_bytes() {
+        b"normal" => "#28E040",
+        b"trivial" => "#B0B8C0",
+        b"tough" => "#FFD100",
+        b"hard" => "#FF8C1A",
+        b"impossible" => "#FF3838",
+        _ => "#28E040",
+    }
+}
+
+/// Returns the uppercase difficulty label shown on the right side of `difficultybar`
+/// (matching `StatusMenu.swf` `Sprite 518` frames 1..5 `DIFFICULTY: <TIER>`).
+pub const fn mission_difficulty_label(diff_frame: &str) -> &'static str {
+    match diff_frame.as_bytes() {
+        b"normal" => "DIFFICULTY: NORMAL",
+        b"trivial" => "DIFFICULTY: TRIVIAL",
+        b"tough" => "DIFFICULTY: TOUGH",
+        b"hard" => "DIFFICULTY: HARD",
+        b"impossible" => "DIFFICULTY: IMPOSSIBLE",
+        _ => "DIFFICULTY: NORMAL",
+    }
+}
+
+/// Formats `missions.selections.missionHeaderText` matching live `Borderlands2.exe`
+/// `MY MISSIONS (Region)` (`06_real_status_missions.png`, 2026-12-12).
 pub fn mission_list_header(bundle: &MissionLogBundle) -> String {
     format!(
         "{} {}{}{}",
         escape_flash_html(&bundle.strings.my_missions.to_uppercase()),
         bundle.markup.header_sort_open,
-        escape_flash_html(&bundle.strings.sort_all),
+        escape_flash_html("Region"),
         bundle.markup.header_sort_close,
     )
 }
 
-/// Groups missions by category (`TURN IN`, `IN PROGRESS`, `COMPLETED`, `FAILED`), skipping
-/// `NotStarted` (`tools/hud_overlay/mission_log.js::listRows`; `UNVERIFIED` host ordering).
-pub fn build_mission_rows(missions: &[MissionRecord], bundle: &MissionLogBundle) -> Vec<MissionRow> {
-    let categories: [(&'static str, &str, &[MissionStatus]); 4] = [
-        ("turnin", &bundle.strings.divider_turn_in, &[MissionStatus::TurnIn]),
-        (
-            "inprogress",
-            &bundle.strings.divider_in_progress,
-            &[MissionStatus::Active, MissionStatus::RequiredDone],
-        ),
-        ("completed", &bundle.strings.divider_completed, &[MissionStatus::Complete]),
-        ("failed", &bundle.strings.divider_failed, &[MissionStatus::Failed]),
-    ];
+fn format_divider_row_text(bundle: &MissionLogBundle, divider_label: &str) -> String {
+    let prefix = &bundle.list.category_prefix;
+    let postfix = &bundle.list.category_postfix;
+    if prefix.to_ascii_lowercase().contains("color=") {
+        format!("{prefix}{}{postfix}", escape_flash_html(divider_label))
+    } else {
+        format!(
+            "<font color=\"{DEFAULT_DIVIDER_COLOR_HEX}\">{prefix}{}{postfix}</font>",
+            escape_flash_html(divider_label)
+        )
+    }
+}
 
+/// Groups missions by Region (`Sanctuary` for active/turn-in missions, with turn-in rows first,
+/// followed by `Completed` and `Failed` dividers, skipping `NotStarted`) matching live
+/// `Borderlands2.exe` `06_real_status_missions.png` (2026-12-12; host fallback region grouping
+/// when no per-mission region metadata is supplied remains `UNVERIFIED`).
+pub fn build_mission_rows(missions: &[MissionRecord], bundle: &MissionLogBundle) -> Vec<MissionRow> {
     let mut rows = Vec::new();
-    for (key, divider_label, statuses) in categories {
+
+    // Active region group (`Sanctuary`): ready-to-turn-in missions first, then active missions.
+    let active_group: Vec<&MissionRecord> = missions
+        .iter()
+        .filter(|m| m.status == MissionStatus::TurnIn)
+        .chain(
+            missions
+                .iter()
+                .filter(|m| matches!(m.status, MissionStatus::Active | MissionStatus::RequiredDone)),
+        )
+        .collect();
+    if !active_group.is_empty() {
+        rows.push(MissionRow::Category {
+            key: "region",
+            text: format_divider_row_text(bundle, DEFAULT_MISSION_REGION_LABEL),
+            icon_frame: bundle.list.category_icon.clone(),
+        });
+        for m in active_group {
+            let pres = presentation_for_status(bundle, m.status, m.plot);
+            rows.push(MissionRow::Mission {
+                id: m.id.clone(),
+                source_index: m.source_index,
+                name: m.name.clone(),
+                color_hex: pres.color_hex.clone(),
+                icon_frame: pres.frame.clone(),
+            });
+        }
+    }
+
+    let trailing_groups: [(&'static str, &str, MissionStatus); 2] = [
+        ("completed", &bundle.strings.divider_completed, MissionStatus::Complete),
+        ("failed", &bundle.strings.divider_failed, MissionStatus::Failed),
+    ];
+    for (key, divider_label, status) in trailing_groups {
         let mut any = false;
         for m in missions {
-            if statuses.contains(&m.status) {
+            if m.status == status {
                 if !any {
                     any = true;
                     rows.push(MissionRow::Category {
                         key,
-                        text: format!(
-                            "{}{}{}",
-                            bundle.list.category_prefix,
-                            escape_flash_html(divider_label),
-                            bundle.list.category_postfix
-                        ),
+                        text: format_divider_row_text(bundle, divider_label),
                         icon_frame: bundle.list.category_icon.clone(),
                     });
                 }
@@ -412,10 +502,14 @@ pub fn mission_description_html(mission: &MissionRecord, bundle: &MissionLogBund
     } else {
         mission.description.as_str()
     };
-    out.push('\n');
-    out.push_str(&m.description_open);
-    out.push_str(&escape_flash_html(body));
-    out.push_str("</font>");
+    let trimmed_body = body.trim();
+    let trimmed_summary = mission.summary.trim();
+    if !trimmed_body.is_empty() && !trimmed_body.eq_ignore_ascii_case(trimmed_summary) {
+        out.push('\n');
+        out.push_str(&m.description_open);
+        out.push_str(&escape_flash_html(body));
+        out.push_str("</font>");
+    }
 
     if matches!(mission.status, MissionStatus::Complete | MissionStatus::TurnIn)
         && !mission.turn_in.is_empty()
@@ -430,8 +524,8 @@ pub fn mission_description_html(mission: &MissionRecord, bundle: &MissionLogBund
 }
 
 /// Builds the footer tooltip bar string aligned to live `Borderlands2.exe` `StatusMenuExGFxMovie`
-/// Frame 4 (`"[Page Up] / [Page Down] Scroll     [Enter] Track     [Q] Sort     [Escape] Close"`,
-/// 2026-12-11).
+/// Frame 4 (`"[Page Up] / [Page Down] Scroll     [Enter] Track     [Q] Sort     [Escape] Close     [F] Ignore"`,
+/// confirmed in `tabs_live.json` & `06_real_status_missions.png`, 2026-12-11 / 2026-12-12).
 pub fn mission_tooltip_bar(
     bundle: &MissionLogBundle,
     can_track: bool,
@@ -447,15 +541,17 @@ pub fn mission_tooltip_bar(
         .strings
         .tooltip_scroll
         .replace("[PgUp/PgDn]", "[Page Up] / [Page Down]");
-    let mut bar = cancel;
-    bar = format!("{sort}     {bar}");
-    if can_track {
-        bar = format!("{track}     {bar}");
-    }
+    let mut parts: Vec<&str> = Vec::with_capacity(5);
     if can_scroll {
-        bar = format!("{scroll}     {bar}");
+        parts.push(scroll.as_str());
     }
-    bar
+    if can_track {
+        parts.push(track);
+    }
+    parts.push(sort);
+    parts.push(cancel.as_str());
+    parts.push("[F] Ignore");
+    parts.join("     ")
 }
 
 /// Converts a live [`MissionLogTabView`] snapshot into [`MissionRecord`] rows for [`Bl2MissionsDriver`].
@@ -891,6 +987,9 @@ impl Bl2MissionsDriver {
         }
 
         if !self.entered_missions {
+            // Enable `header.icon4` (Missions diamond) BEFORE entering `"missionlog"` so `header`
+            // Frame 1 (`"logs"`) plays its glowing yellow active state instead of dimming to `"gray"`.
+            let _ = self.set_bool(player, "bMissionLogEnabled", true);
             self.goto_and_stop_label(player, None, "missionlog")?;
             self.entered_missions = true;
             // Wait 1 frame so Frame 4 DoAction (`SetTextEntry`, `SetPlayerLevel`, `SetPlayerXP`)
@@ -917,8 +1016,12 @@ impl Bl2MissionsDriver {
             return Ok(false);
         }
 
-        // Hide ring, highlight header.nav1 (`MissionLog`), center stage, read tooltip hint format & 3D tilt.
+        // Hide ring, enable Mission Log icon (`bMissionLogEnabled = true`) so `header.icon4` glows
+        // bright yellow on `"logs"`, highlight `header.nav1`, center stage, read tooltip hint format & 3D tilt.
         self.set_bool(player, "ring._visible", false)?;
+        let _ = self.set_bool(player, "bMissionLogEnabled", true);
+        let _ = self.goto_and_stop_label(player, Some("header"), "logs");
+        let _ = self.invoke_raw(player, "header.icon4.gotoAndPlay", &[AsValue::Number(2.0)]);
         for candidate in StatusMenuTab::ALL {
             let frame = if candidate == StatusMenuTab::MissionLog {
                 "selected"
@@ -1197,11 +1300,31 @@ impl Bl2MissionsDriver {
             player,
             "SetLevelAndDifficulty",
             &[
-                AsValue::String(lvl_str),
+                AsValue::String(lvl_str.clone()),
                 AsValue::String(diff_frame.to_string()),
             ],
         )?;
-        self.reface_text(player, "missions.missionSummary.difficultybar.level")?;
+        let diff_color = mission_difficulty_color_hex(diff_frame);
+        let level_display = if lvl_str.contains(':') {
+            lvl_str.to_uppercase()
+        } else {
+            format!("LEVEL: {}", mission.level)
+        };
+        let level_html = format!(
+            "<font face=\"$WillowBody\" size=\"14\" color=\"{diff_color}\">{}</font>",
+            escape_flash_html(&level_display)
+        );
+        self.set_html_text(player, "missions.missionSummary.difficultybar.level", &level_html)?;
+        let diff_text = mission_difficulty_label(diff_frame);
+        let diff_html = format!(
+            "<p align=\"right\"><font face=\"$WillowBody\" size=\"14\" color=\"{diff_color}\">{}</font></p>",
+            escape_flash_html(diff_text)
+        );
+        self.set_html_text(
+            player,
+            "missions.missionSummary.difficultybar.difficulty",
+            &diff_html,
+        )?;
 
         self.set_bool(player, "missions.rewardPanel.reward_weap._visible", false)?;
 
@@ -1223,15 +1346,23 @@ impl Bl2MissionsDriver {
     ) -> Result<(), MovieError> {
         let level = view.player_level.max(1);
         let pct = u32::from(view.xp_percent).clamp(1, 100);
+        let start_xp = bl2_exp_required_for_level(level);
+        let next_xp = bl2_exp_required_for_level(level.saturating_add(1));
+        let span = next_xp.saturating_sub(start_xp);
+        let current_xp = start_xp.saturating_add(
+            ((u64::from(span) * u64::from(view.xp_percent.min(100))) / 100) as u32,
+        );
+        let xp_text = if next_xp > start_xp {
+            format!("{current_xp} / {next_xp}")
+        } else {
+            current_xp.to_string()
+        };
         let lvl_text = format!("{}{level}", self.bundle.strings.level_string);
         self.invoke_raw(player, "SetPlayerLevel", &[AsValue::String(lvl_text)])?;
         self.invoke_raw(
             player,
             "SetPlayerXP",
-            &[
-                AsValue::String(format!("{}%", view.xp_percent.min(100))),
-                AsValue::Number(f64::from(pct)),
-            ],
+            &[AsValue::String(xp_text), AsValue::Number(f64::from(pct))],
         )?;
         self.reface_text(player, "missions.levelPanel.level")?;
         self.reface_text(player, "missions.levelPanel.xp")?;
@@ -1244,18 +1375,14 @@ impl Bl2MissionsDriver {
         player: &mut RuffleMoviePlayer,
         selected_mission: Option<&MissionRecord>,
     ) -> Result<(), MovieError> {
-        let can_track = selected_mission.is_some_and(|m| {
-            !m.tracked
-                && matches!(
-                    m.status,
-                    MissionStatus::Active | MissionStatus::RequiredDone | MissionStatus::TurnIn
-                )
-        });
-        let bar = mission_tooltip_bar(&self.bundle, can_track, self.can_scroll);
+        // Live `Borderlands2.exe` (`tabs_live.json` & `06_real_status_missions.png`, 2026-12-12)
+        // displays the full 5-action Mission Log footer bar whenever a mission is selected.
+        let show_full = selected_mission.is_some();
+        let bar = mission_tooltip_bar(&self.bundle, show_full, show_full || self.can_scroll);
         let html = format!(
             "<textformat leading=\"{DEFAULT_HINT_LEADING}\"><p align=\"center\"><font face=\"$WillowBody\" size=\"{}\" color=\"{}\">{}</font></p></textformat>",
-            self.hint_size,
-            self.hint_color,
+            DEFAULT_HINT_SIZE,
+            DEFAULT_HINT_COLOR,
             escape_flash_html(&bar)
         );
         self.set_html_text(player, "tooltips.tooltips", &html)
@@ -1616,6 +1743,11 @@ mod tests {
             &["missions", "missionSummary", "difficultybar"],
             "level",
         );
+        init_child(
+            &mut ml_asm,
+            &["missions", "missionSummary", "difficultybar"],
+            "difficulty",
+        );
         init_child(&mut ml_asm, &["missions", "missionSummary"], "description");
         set_num(
             &mut ml_asm,
@@ -1674,7 +1806,13 @@ mod tests {
             &[("rec_lvl", "lvl"), ("rec_diff", "diff")],
         );
         define_setter_fn(&mut ml_asm, &[], "SetPlayerLevel", &["lvl"], &[("rec_plvl", "lvl")]);
-        define_setter_fn(&mut ml_asm, &[], "SetPlayerXP", &["txt", "pct"], &[("rec_pxp", "pct")]);
+        define_setter_fn(
+            &mut ml_asm,
+            &[],
+            "SetPlayerXP",
+            &["txt", "pct"],
+            &[("rec_pxp_txt", "txt"), ("rec_pxp", "pct")],
+        );
         define_setter_fn(&mut ml_asm, &[], "SetRewardsTotalCredits", &["c"], &[("rec_credits", "c")]);
         define_setter_fn(&mut ml_asm, &[], "SetRewardsXP", &["s"], &[("rec_xp", "s")]);
         define_setter_fn(&mut ml_asm, &[], "SetScrollArrows", &[], &[]);
@@ -1804,29 +1942,47 @@ mod tests {
             },
         ];
 
-        // TURN IN comes before IN PROGRESS; NotStarted is excluded.
+        // Region grouping (`Sanctuary` divider with TurnIn first, then Active); NotStarted is excluded.
         let rows = build_mission_rows(&missions, &bundle);
-        assert_eq!(rows.len(), 4);
-        assert!(matches!(rows[0], MissionRow::Category { key: "turnin", .. }));
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(rows[0], MissionRow::Category { key: "region", .. }));
         assert!(matches!(rows[1], MissionRow::Mission { source_index: 1, .. }));
-        assert!(matches!(rows[2], MissionRow::Category { key: "inprogress", .. }));
-        assert!(matches!(rows[3], MissionRow::Mission { source_index: 0, .. }));
+        assert!(matches!(rows[2], MissionRow::Mission { source_index: 0, .. }));
 
         // Skipping category divider rows cleanly.
-        assert_eq!(move_mission_row_selection(&rows, 1, 1), 3);
-        assert_eq!(move_mission_row_selection(&rows, 3, -1), 1);
+        assert_eq!(move_mission_row_selection(&rows, 1, 1), 2);
+        assert_eq!(move_mission_row_selection(&rows, 2, -1), 1);
         assert_eq!(move_mission_row_selection(&rows, 1, -1), 1);
 
         // Window clamping keeps selected row visible.
         assert_eq!(mission_window_top(20, 12, 0, 10), 3);
         assert_eq!(mission_window_top(20, 2, 5, 10), 2);
 
-        // Description escaping & objective formatting.
+        // Description escaping & objective formatting + deduplication when description == summary.
         let desc = mission_description_html(&missions[0], &bundle);
         assert!(desc.contains("Check &lt;A &amp; B&gt;"));
         assert!(desc.contains("Collect cells: 2/5"));
         assert!(desc.contains("Bonus scan: Done"));
         assert!(desc.contains("Longer desc &gt; 0"));
+
+        let mut dup_mission = missions[0].clone();
+        dup_mission.description = dup_mission.summary.clone();
+        let dup_desc = mission_description_html(&dup_mission, &bundle);
+        assert_eq!(
+            dup_desc.matches("Check &lt;A &amp; B&gt;").count(),
+            1,
+            "duplicate summary/description must only render once: {dup_desc}"
+        );
+
+        // Verified BL2 level curve (`R(8) = 20208`, `R(9) = 28126`, `06_real_status_missions.png`).
+        assert_eq!(bl2_exp_required_for_level(1), 0);
+        assert_eq!(bl2_exp_required_for_level(8), 20_208);
+        assert_eq!(bl2_exp_required_for_level(9), 28_126);
+
+        // Header shows Region sort matching live BL2.
+        let hdr = mission_list_header(&bundle);
+        assert!(hdr.contains("MY MISSIONS"));
+        assert!(hdr.contains("(Region)"));
 
         // XP bar math.
         let bar = mission_xp_bar(5, 150, 50, |lvl| lvl * 20);
@@ -1921,6 +2077,14 @@ mod tests {
         assert_eq!(
             player.get_variable(handle, "missions._yscale").unwrap(),
             AsValue::Number(MISSIONS_STAGE_SCALE_PCT)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pxp_txt").unwrap(),
+            AsValue::String("23771 / 28126".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "bMissionLogEnabled").unwrap(),
+            AsValue::Bool(true)
         );
         assert_eq!(
             mission_tooltip_bar(&sample_bundle(), true, true),

@@ -128,12 +128,13 @@ pub const SKILLS_STAGE_SCALE_PCT: f64 = 93.0;
 const SKILL_TOOLTIP_LEADING: i32 = -2;
 
 /// Hex colours for `InformationBox.SetInfo`, grade badges, and footer tooltips:
-/// - `SKILL_COLOR_MAXED` (`#00CC00`) and `SKILL_TOOLTIP_HEX` (`#A4E8F3`, `SIZE="15"`) confirmed in
-///   live `Borderlands2.exe` `StatusMenuExGFxMovie` via `bl-sdk` (2026-12-11).
+/// - `SKILL_COLOR_MAXED` (`#00FF00` bright green matching live `Borderlands2.exe`
+///   `09_real_status_skills.png` `Cooldown: 13 seconds` and `tabs_live.json`, 2026-12-12) and
+///   `SKILL_TOOLTIP_HEX` (`#A4E8F3`, `SIZE="15"`, `LEADING="-2"`, 2026-12-11).
 /// - `SKILL_COLOR_CURRENT`, `SKILL_COLOR_LOCKED`, `SKILL_COLOR_CLASS_MOD`, and grade badge colours
 ///   remain `UNVERIFIED` host defaults.
 pub const SKILL_COLOR_CURRENT: &str = "#FF9A1F";
-pub const SKILL_COLOR_MAXED: &str = "#00CC00";
+pub const SKILL_COLOR_MAXED: &str = "#00FF00";
 pub const SKILL_COLOR_LOCKED: &str = "#8A929A";
 pub const SKILL_COLOR_CLASS_MOD: &str = "#33FFFF";
 const SKILL_GRADE_DEFAULT_HEX: &str = "E6F2FA";
@@ -303,21 +304,33 @@ pub fn skill_info_html(
         let next_grade = usize::from(grade) + 1 + if locked { 0 } else { usize::from(bonus) };
         let next = lines_for_grade(stats, next_grade);
         if !next.is_empty() {
-            let text: Vec<String> = next
-                .iter()
-                .map(|line| {
-                    let combined = format!("{}{}{}", line.before, line.number, line.after);
-                    let trimmed = combined
-                        .strip_prefix(' ')
-                        .unwrap_or(combined.as_str());
-                    escape_flash_html(trimmed)
-                })
-                .collect();
             let colour = if locked {
                 SKILL_COLOR_LOCKED
             } else {
                 SKILL_COLOR_CURRENT
             };
+            let text: Vec<String> = next
+                .iter()
+                .map(|line| {
+                    // For Action Skills (e.g. Phaselock `Cooldown: 13 seconds`), keep the numeric
+                    // cooldown highlighted in bright green matching `09_real_status_skills.png`.
+                    if skill.is_action_skill && !locked && !line.number.is_empty() {
+                        let before = line.before.strip_prefix(' ').unwrap_or(line.before.as_str());
+                        format!(
+                            "{}<font color='{SKILL_COLOR_MAXED}'>{}</font>{}",
+                            escape_flash_html(before),
+                            escape_flash_html(&line.number),
+                            escape_flash_html(&line.after),
+                        )
+                    } else {
+                        let combined = format!("{}{}{}", line.before, line.number, line.after);
+                        let trimmed = combined
+                            .strip_prefix(' ')
+                            .unwrap_or(combined.as_str());
+                        escape_flash_html(trimmed)
+                    }
+                })
+                .collect();
             let next_label = if strings.next_level.is_empty() {
                 "Next Level"
             } else {
@@ -704,6 +717,8 @@ impl Bl2SkillsDriver {
         }
 
         if !self.entered_skills {
+            // Keep `header.icon4` (Missions diamond) enabled when entering Frame 10 (`"skills"`).
+            let _ = self.set_bool(player, "bMissionLogEnabled", true);
             self.goto_and_stop_label(player, None, "skills")?;
             self.entered_skills = true;
         }
@@ -878,7 +893,9 @@ impl Bl2SkillsDriver {
             )?;
         }
 
-        // Highlight `header.nav4` (`Skills`) cleanly as selected.
+        // Keep Missions tab enabled and highlight `header.nav4` (`Skills`) cleanly as glowing yellow.
+        let _ = self.set_bool(player, "bMissionLogEnabled", true);
+        let _ = self.goto_and_stop_label(player, Some("header"), "skills");
         for candidate in StatusMenuTab::ALL {
             let frame = if candidate == StatusMenuTab::Skills {
                 "selected"
@@ -2082,6 +2099,44 @@ mod tests {
         assert!(maxed_html.contains(&format!("<font color='{SKILL_COLOR_MAXED}'>+15%</font>")));
         assert!(!maxed_html.contains("Next Level"));
         assert!(maxed_html.contains("+1 point from Class Mod"));
+
+        // Action Skill (`Phaselock`, 1/1): green cooldown numeric highlight + no redundant Next Level line.
+        let phaselock = SkillNodeDesc {
+            id: "Synth_ActionSkill".to_string(),
+            name: "Synth Action".to_string(),
+            summary: "Action skill.".to_string(),
+            description_html: "Action skill.".to_string(),
+            icon_url: String::new(),
+            stats_by_grade: vec![
+                vec![SkillStatLine {
+                    before: "Cooldown: ".to_string(),
+                    number: "13".to_string(),
+                    after: " seconds".to_string(),
+                }],
+                vec![SkillStatLine {
+                    before: "Cooldown: ".to_string(),
+                    number: "13".to_string(),
+                    after: " seconds".to_string(),
+                }],
+            ],
+            tier: 0,
+            column: 1,
+            max_rank: 1,
+            rank: 1,
+            is_kill_skill: false,
+            is_action_skill: true,
+        };
+        let pl_unlocked = skill_info_html(&phaselock, false, 0, &strings);
+        assert!(
+            pl_unlocked.contains(&format!(
+                "Cooldown: <font color='{SKILL_COLOR_MAXED}'>13</font> seconds"
+            )),
+            "expected green cooldown number: {pl_unlocked}"
+        );
+        assert!(
+            !pl_unlocked.contains("Next Level"),
+            "unlocked 1/1 Phaselock must omit Next Level: {pl_unlocked}"
+        );
     }
 
     #[test]

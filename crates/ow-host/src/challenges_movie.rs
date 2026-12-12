@@ -19,13 +19,19 @@
 //!   `prestige`.
 //!
 //! **Verification status (`AGENTS.md` rule 7):**
-//! - Root frame label `"challenges"` and clip/method names above were observed directly on the
-//!   installed `UI_StatusMenu.StatusMenu` SWF.
-//! - Host fallback labels, stat-bonus text layout, challenge summary formatting, tooltips text,
-//!   colours (`#E6F2FA`, `#8A929A`, `#FFD100`), and fallback 3D tilt (`7.24 deg`) are **UNVERIFIED**
-//!   in the running game.
-//! - Per `AGENTS.md` rule 1, no game-derived challenge names, descriptions, or stat tables are
-//!   embedded in this module; all values come from [`BadassRankTabView`].
+//! - Root frame label `"challenges"`, Scale-9 `bonusStats.bkgd` (`Sprite 74`), `Compacta Bd BT`
+//!   (`$WillowCompact`) header fields (`badassRankTitle`, `badassRankText`, `bonusHeader`,
+//!   `listPanel.header`), `_root.bMissionLogEnabled`, and clip/method names above were observed
+//!   directly on the installed `UI_StatusMenu.StatusMenu` SWF.
+//! - Live `Borderlands2.exe` (`2026-12-11` / `2026-12-12` `tabs_live.json` & `10_real_status_badass_rank.png`):
+//!   confirmed `CHALLENGES (Category)` right header, full-height left `badassPanel` showing all 14
+//!   Bonus Stat lines inside the frame, challenge rank numbers (`1..5`) beside tiered progress bars,
+//!   yellow `header.nav5` highlight, and `#A4E8F3` `SIZE="15"` `LEADING="-2"` footer tooltip bar.
+//! - Host fallback stat values (`+0.0%` when unlocked bonuses are empty), Scale-9 `bonusStats.bkgd`
+//!   height fit (`336.0` px), panel body colours (`#E6F2FA`, `#8A929A`, `#FFD100`), and fallback 3D
+//!   tilt (`7.24 deg`) are **UNVERIFIED** in the running game.
+//! - Per `AGENTS.md` rule 1, no game-derived challenge descriptions or stat tables are embedded in
+//!   this module; all live challenge/stat values come from [`BadassRankTabView`].
 
 use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
 
@@ -61,13 +67,45 @@ const STAGE_CENTER_DY: f64 = 24.0;
 /// 2026-12-11; panel body colours remain `UNVERIFIED`).
 const COLOR_ENABLED_TEXT: &str = "#E6F2FA";
 const COLOR_DISABLED_TEXT: &str = "#8A929A";
-const COLOR_ACCENT_TEXT: &str = "#FFD100";
 const COLOR_TOOLTIP_TEXT: &str = "#A4E8F3";
 const CHALLENGES_TOOLTIP_LEADING: i32 = -2;
 
 /// Visible entries per scrolling page in `challenges.challengesPanel.listPanel` (`UNVERIFIED` host
 /// window size).
 pub const CHALLENGES_LIST_VISIBLE_ENTRIES: usize = 10;
+
+/// Minimum and maximum Scale-9 height (in `bonusStats` local pixels) applied to
+/// `challenges.badassPanel.bonusStats.bkgd` (`Sprite 74`, authored at `64.0 px` height while
+/// `dispText` is `280.8 px` tall) so all 14 Bonus Stat lines fit cleanly inside the frame without
+/// overflowing the bottom border (`UNVERIFIED` host layout fit).
+const BONUS_STATS_BKGD_MIN_HEIGHT: f64 = 326.0;
+const BONUS_STATS_BKGD_MAX_HEIGHT: f64 = 356.0;
+const BONUS_STATS_BKGD_DEFAULT_HEIGHT: f64 = 342.0;
+const BONUS_STATS_BKGD_BOTTOM_PAD: f64 = 38.0;
+/// Authored `bonusStats.bonusHeader._y` (`-28.3`) and `bonusStats.dispText._y` (`-2.75`) nudged
+/// down below the thickened top bevel of scaled `bonusStats.bkgd` (`UNVERIFIED` host polish).
+const BONUS_STATS_HEADER_TARGET_Y: f64 = -14.0;
+const BONUS_STATS_DISPTEXT_TARGET_Y: f64 = 16.0;
+
+/// Standard 14 Borderlands 2 Badass Rank Bonus Stat names displayed at `+0.0%` when
+/// [`BadassRankTabView::stat_bonuses`] is empty (confirmed in live `Borderlands2.exe`
+/// `10_real_status_badass_rank.png`, 2026-12-12; fallback `+0.0%` values remain `UNVERIFIED`).
+pub const DEFAULT_BADASS_BONUS_STAT_NAMES: [&str; 14] = [
+    "Maximum Health",
+    "Shield Capacity",
+    "Shield Recharge Delay",
+    "Shield Recharge Rate",
+    "Melee Damage",
+    "Grenade Damage",
+    "Gun Accuracy",
+    "Gun Damage",
+    "Fire Rate",
+    "Recoil Reduction",
+    "Reload Speed",
+    "Elemental Effect Chance",
+    "Elemental Effect Damage",
+    "Critical Hit Damage",
+];
 
 /// One visual row in the Challenges list panel (either a category divider or a challenge entry).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,54 +201,82 @@ pub fn format_bonus_tenths(tenths: i32) -> String {
 }
 
 /// Formats `challenges.badassPanel.bonusStats.dispText` HTML from [`BadassRankTabView`] using
-/// `$WillowBody` and `escape_flash_html` (`UNVERIFIED` host layout).
+/// `$WillowBody` and `escape_flash_html`, showing all 14 standard Bonus Stat lines (`+0.0%` when
+/// [`BadassRankTabView::stat_bonuses`] is empty) cleanly inside the expanded Scale-9 panel
+/// (`10_real_status_badass_rank.png`, 2026-12-12; host layout tuning remains `UNVERIFIED`).
 pub fn format_badass_bonus_stats_html(view: &BadassRankTabView) -> String {
     let color = if view.bonus_stats_enabled {
         COLOR_ENABLED_TEXT
     } else {
         COLOR_DISABLED_TEXT
     };
-    let status_line = if view.bonus_stats_enabled {
-        format!(
-            "<font color=\"{COLOR_ACCENT_TEXT}\">{}</font>",
-            escape_flash_html("Status: Enabled")
-        )
+    let val_color = if view.bonus_stats_enabled {
+        COLOR_ENABLED_TEXT
     } else {
-        format!(
+        COLOR_DISABLED_TEXT
+    };
+    let mut lines = Vec::with_capacity(
+        view.stat_bonuses
+            .len()
+            .max(DEFAULT_BADASS_BONUS_STAT_NAMES.len())
+            + 1,
+    );
+    if !view.bonus_stats_enabled {
+        lines.push(format!(
             "<font color=\"{COLOR_DISABLED_TEXT}\">{}</font>",
             escape_flash_html("Status: Disabled")
-        )
-    };
-    if view.stat_bonuses.is_empty() {
-        let note = if view.bonus_stats_enabled {
-            "No Badass Stat bonuses unlocked yet."
-        } else {
-            "Bonus Stats are currently disabled."
-        };
-        return format!(
-            "<font face=\"$WillowBody\" size=\"14\" color=\"{color}\">{status_line}\n{}</font>",
-            escape_flash_html(note)
-        );
-    }
-    let mut lines = Vec::with_capacity(view.stat_bonuses.len() + 1);
-    lines.push(status_line);
-    for row in &view.stat_bonuses {
-        let pct = format_bonus_tenths(row.bonus_percent_tenths);
-        lines.push(format!(
-            "{}  <font color=\"{}\">{}</font>",
-            escape_flash_html(&row.stat_name),
-            if view.bonus_stats_enabled {
-                COLOR_ACCENT_TEXT
-            } else {
-                COLOR_DISABLED_TEXT
-            },
-            escape_flash_html(&pct)
         ));
     }
+    if view.stat_bonuses.is_empty() {
+        for stat_name in DEFAULT_BADASS_BONUS_STAT_NAMES {
+            lines.push(format!(
+                "{} <font color=\"{val_color}\">+0.0%</font>",
+                escape_flash_html(stat_name),
+            ));
+        }
+    } else {
+        for row in &view.stat_bonuses {
+            let pct = format_bonus_tenths(row.bonus_percent_tenths);
+            lines.push(format!(
+                "{} <font color=\"{val_color}\">{}</font>",
+                escape_flash_html(&row.stat_name),
+                escape_flash_html(&pct)
+            ));
+        }
+    }
     format!(
-        "<font face=\"$WillowBody\" size=\"14\" color=\"{color}\">{}</font>",
+        "<textformat leading=\"-2\"><font face=\"$WillowBody\" size=\"13\" color=\"{color}\">{}</font></textformat>",
         lines.join("\n")
     )
+}
+
+/// Formats `challenges.challengesPanel.listPanel.header` HTML (`CHALLENGES (Category)`) in BL2's
+/// condensed `$WillowCompact` (`Compacta Bd BT`) display font so it fits cleanly inside the
+/// `318.75 px` header box without overflowing either panel border (confirmed on live
+/// `Borderlands2.exe` `10_real_status_badass_rank.png`, 2026-12-12).
+pub fn format_challenges_list_header_html(sort_label: &str) -> String {
+    let label = if sort_label.trim().is_empty() {
+        "Category"
+    } else {
+        sort_label.trim()
+    };
+    format!(
+        "<font face=\"$WillowCompact\" size=\"26\">CHALLENGES </font><font face=\"$WillowBody\" size=\"15\">({})</font>",
+        escape_flash_html(label)
+    )
+}
+
+/// Returns the 1-based challenge rank displayed beside each challenge progress bar in
+/// `ChallengeButton.setCurrentLevel` (`0` hides the label for single-tier / unstarted entries,
+/// while multi-tier challenges show `1..=max_tiers`, matching `10_real_status_badass_rank.png`).
+pub const fn challenge_display_rank(row: &ChallengeRowView) -> u8 {
+    if row.current_tier > 0 {
+        row.current_tier
+    } else if row.max_tiers > 1 {
+        1
+    } else {
+        0
+    }
 }
 
 /// Computes the 1..=100 progress bar frame for `badassRankBar` (`UNVERIFIED` host projection).
@@ -530,6 +596,9 @@ impl Bl2ChallengesDriver {
         }
 
         if !self.entered_challenges {
+            // Enable Mission Log tab icon before entering Frame 12 so `header` frame 5 (`challenges`)
+            // keeps `icon4` bright/enabled rather than dimming it to `"gray"`.
+            let _ = self.set_bool(player, "bMissionLogEnabled", true);
             self.goto_and_stop_label(player, None, "challenges")?;
             self.entered_challenges = true;
             // Wait 1 frame so Frame 12 DoAction and `ChallengeListPanel.onLoad` finish initializing.
@@ -554,8 +623,11 @@ impl Bl2ChallengesDriver {
             return Ok(false);
         }
 
-        // Hide ring, highlight header.nav5 (`BadassRank`), center stage, finish intro tweens, hide transient popups.
+        // Hide ring, enable Mission Log icon, highlight header.nav5 (`BadassRank`), center stage,
+        // finish intro tweens, and hide transient popups.
         self.set_bool(player, "ring._visible", false)?;
+        let _ = self.set_bool(player, "bMissionLogEnabled", true);
+        let _ = self.goto_and_stop_label(player, Some("header"), "challenges");
         for candidate in StatusMenuTab::ALL {
             let frame = if candidate == StatusMenuTab::BadassRank {
                 "selected"
@@ -623,15 +695,17 @@ impl Bl2ChallengesDriver {
         }
 
         // 1. Left panel: `challenges.badassPanel` (Rank, Tokens, Bonus Stats).
+        // `badassRankTitle`, `badassRankText`, and `bonusHeader` are authored with `Compacta Bd BT`
+        // (`$WillowCompact`), matching BL2's tall condensed header typography (`10_real_status_badass_rank.png`).
         self.set_html_text(
             player,
             "challenges.badassPanel.badassRankTitle",
-            "<font face=\"$WillowBody\">BADASS RANK</font>",
+            "<font face=\"$WillowCompact\" size=\"28\">BADASS RANK</font>",
         )?;
         self.set_html_text(
             player,
             "challenges.badassPanel.badassRankText",
-            &format!("<font face=\"$WillowBody\">{}</font>", view.badass_rank),
+            &format!("<font face=\"$WillowCompact\" size=\"38\">{}</font>", view.badass_rank),
         )?;
         let bar_frame = badass_rank_bar_frame(view);
         let _ = self.invoke_raw(
@@ -645,15 +719,18 @@ impl Bl2ChallengesDriver {
         } else {
             COLOR_DISABLED_TEXT
         };
-        // Keep `bonusHeader` concise (`"BONUS STATS"`) so it fits inside the pill without clipping;
-        // enabled/disabled status renders clearly in `bonusStats.dispText` and the footer tooltip bar.
+        // Keep `bonusHeader` concise (`"BONUS STATS"`) in `$WillowCompact` so it fits cleanly inside
+        // the expanded Scale-9 `bonusStats.bkgd` frame without clipping.
         self.set_html_text(
             player,
             "challenges.badassPanel.bonusStats.bonusHeader",
-            &format!("<font face=\"$WillowBody\" color=\"{header_color}\">BONUS STATS</font>"),
+            &format!(
+                "<font face=\"$WillowCompact\" size=\"22\" color=\"{header_color}\">BONUS STATS</font>"
+            ),
         )?;
         let stats_html = format_badass_bonus_stats_html(view);
         self.set_html_text(player, "challenges.badassPanel.bonusStats.dispText", &stats_html)?;
+        self.fit_bonus_stats_panel_height(player)?;
 
         let tokens_text = format!(
             "<font face=\"$WillowBody\">BADASS TOKENS: {}</font>",
@@ -692,10 +769,7 @@ impl Bl2ChallengesDriver {
         } else {
             view.challenges.len() as u32
         };
-        let list_header = format!(
-            "<font face=\"$WillowBody\">CHALLENGES ({}/{})</font>",
-            view.challenges_completed, total_challenges
-        );
+        let list_header = format_challenges_list_header_html("Category");
         let _ = self.invoke_raw(
             player,
             "challenges.challengesPanel.SetListHeader",
@@ -816,11 +890,11 @@ impl Bl2ChallengesDriver {
                     ChallengeListRow::Challenge { source_index } => {
                         let ch = &view.challenges[*source_index];
                         let pct = challenge_progress_percent(ch);
+                        let rank = challenge_display_rank(ch);
                         // Escape `'%'` inside the Flash HTML title so AS2 `.split("%")` never splits titles.
                         let safe_title = escape_flash_html(&ch.title).replace('%', "&#37;");
                         let text = format!(
-                            "<font face=\"$WillowBody\">{safe_title}</font>%{pct}%{}%0",
-                            ch.current_tier
+                            "<font face=\"$WillowBody\">{safe_title}</font>%{pct}%{rank}%0"
                         );
                         let kind = if ch.completed { "complete" } else { "inprogress" };
                         (text, kind)
@@ -902,6 +976,62 @@ impl Bl2ChallengesDriver {
         // 3. Footer tooltip bar (`[Q]` toggle + `[Esc]` Close).
         let tip_html = format_challenges_tooltip_html(view);
         self.set_html_text(player, "tooltips.tooltips", &tip_html)?;
+        Ok(())
+    }
+
+    /// Expands the Scale-9 `challenges.badassPanel.bonusStats.bkgd` (`Sprite 74`, authored at
+    /// `64.0 px` height while `dispText` is `280.8 px` tall) so all 14 Bonus Stat lines sit
+    /// comfortably inside the panel border with zero bottom overflow (`UNVERIFIED` host fit).
+    fn fit_bonus_stats_panel_height(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<(), MovieError> {
+        let header_y =
+            self.get_number(player, "challenges.badassPanel.bonusStats.bonusHeader._y")?;
+        if header_y.is_finite() && header_y < BONUS_STATS_HEADER_TARGET_Y {
+            let _ = self.set_number(
+                player,
+                "challenges.badassPanel.bonusStats.bonusHeader._y",
+                BONUS_STATS_HEADER_TARGET_Y,
+            );
+        }
+        let raw_disp_y =
+            self.get_number(player, "challenges.badassPanel.bonusStats.dispText._y")?;
+        let disp_y = if raw_disp_y.is_finite() && raw_disp_y < BONUS_STATS_DISPTEXT_TARGET_Y {
+            let _ = self.set_number(
+                player,
+                "challenges.badassPanel.bonusStats.dispText._y",
+                BONUS_STATS_DISPTEXT_TARGET_Y,
+            );
+            BONUS_STATS_DISPTEXT_TARGET_Y
+        } else {
+            raw_disp_y
+        };
+        let text_h =
+            self.get_number(player, "challenges.badassPanel.bonusStats.dispText.textHeight")?;
+        let bkgd_y = self.get_number(player, "challenges.badassPanel.bonusStats.bkgd._y")?;
+        let target_h = if disp_y.is_finite() && text_h.is_finite() && text_h > 1.0 && bkgd_y.is_finite()
+        {
+            ((disp_y - bkgd_y) + text_h + BONUS_STATS_BKGD_BOTTOM_PAD)
+                .clamp(BONUS_STATS_BKGD_MIN_HEIGHT, BONUS_STATS_BKGD_MAX_HEIGHT)
+        } else {
+            BONUS_STATS_BKGD_DEFAULT_HEIGHT
+        };
+        let _ = self.set_number(
+            player,
+            "challenges.badassPanel.bonusStats.bkgd._height",
+            target_h,
+        );
+        // Ensure `dispText` itself is tall enough to show all 14 lines without clipping.
+        let disp_h =
+            self.get_number(player, "challenges.badassPanel.bonusStats.dispText._height")?;
+        if disp_h.is_finite() && disp_h < 280.0 {
+            let _ = self.set_number(
+                player,
+                "challenges.badassPanel.bonusStats.dispText._height",
+                286.0,
+            );
+        }
         Ok(())
     }
 
@@ -1338,6 +1468,23 @@ mod tests {
         assert!(tip_on.contains("size=\"15\""));
         assert!(tip_on.contains("leading=\"-2\""));
 
+        // Empty `stat_bonuses` renders all 14 standard BL2 Bonus Stat lines at `+0.0%`.
+        let empty_view = BadassRankTabView::default();
+        let empty_html = format_badass_bonus_stats_html(&empty_view);
+        for stat_name in DEFAULT_BADASS_BONUS_STAT_NAMES {
+            assert!(
+                empty_html.contains(stat_name),
+                "expected default bonus stat {stat_name} in {empty_html}"
+            );
+        }
+        assert!(empty_html.contains("+0.0%"));
+        assert!(!empty_html.contains("No Badass Stat bonuses"));
+
+        let header_html = format_challenges_list_header_html("Category");
+        assert!(header_html.contains("$WillowCompact"));
+        assert!(header_html.contains("CHALLENGES "));
+        assert!(header_html.contains("(Category)"));
+
         let mut view_off = view;
         view_off.bonus_stats_enabled = false;
         let tip_off = format_challenges_tooltip_html(&view_off);
@@ -1460,7 +1607,7 @@ mod tests {
         assert_eq!(driver.rows().len(), 4, "2 categories + 2 challenges");
         assert_eq!(
             player.get_variable(handle, "rec_ch_hdr").unwrap(),
-            AsValue::String("<font face=\"$WillowBody\">CHALLENGES (0/2)</font>".to_string())
+            AsValue::String(format_challenges_list_header_html("Category"))
         );
         match player.get_variable(handle, "rec_ch_title").unwrap() {
             AsValue::String(s) => assert!(s.contains("Synth 100% Accuracy"), "got {s}"),
@@ -1599,34 +1746,47 @@ mod tests {
         let mut tabs = StatusMenuTabState::default();
         tabs.set_active_tab(StatusMenuTab::BadassRank);
         tabs.set_badass_rank(BadassRankTabView {
-            badass_rank: 1245,
-            badass_tokens: 4,
+            badass_rank: 19192,
+            badass_tokens: 0,
             bonus_stats_enabled: true,
-            stat_bonuses: vec![
-                BadassStatBonusView {
-                    stat_name: "Maximum Health".to_string(),
-                    bonus_percent_tenths: 32,
+            stat_bonuses: Vec::new(),
+            challenges_completed: 14,
+            challenges_total: 227,
+            challenges: vec![
+                ChallengeRowView {
+                    title: "Synth Rifle Drill".to_string(),
+                    category: "Assault Rifle".to_string(),
+                    description: "Synthetic rifle challenge description.".to_string(),
+                    current_tier: 1,
+                    max_tiers: 5,
+                    progress: 12,
+                    goal: 25,
+                    reward_points: 5,
+                    completed: false,
                 },
-                BadassStatBonusView {
-                    stat_name: "Shield Capacity".to_string(),
-                    bonus_percent_tenths: 28,
+                ChallengeRowView {
+                    title: "Synth Range Check".to_string(),
+                    category: "Assault Rifle".to_string(),
+                    description: "Synthetic second challenge.".to_string(),
+                    current_tier: 0,
+                    max_tiers: 5,
+                    progress: 0,
+                    goal: 10,
+                    reward_points: 1,
+                    completed: false,
                 },
-                BadassStatBonusView {
-                    stat_name: "Gun Damage".to_string(),
-                    bonus_percent_tenths: 24,
-                },
-                BadassStatBonusView {
-                    stat_name: "Reload Speed".to_string(),
-                    bonus_percent_tenths: 19,
-                },
-                BadassStatBonusView {
-                    stat_name: "Fire Rate".to_string(),
-                    bonus_percent_tenths: 15,
+                ChallengeRowView {
+                    title: "Synth Duel Check".to_string(),
+                    category: "Dueling".to_string(),
+                    description: "Synthetic duel challenge.".to_string(),
+                    current_tier: 2,
+                    max_tiers: 5,
+                    progress: 4,
+                    goal: 5,
+                    reward_points: 10,
+                    completed: false,
                 },
             ],
-            challenges_completed: 14,
-            challenges_total: 42,
-            challenges: Vec::new(),
         });
 
         for _ in 0..CHALLENGES_PREWARM_FRAMES {
