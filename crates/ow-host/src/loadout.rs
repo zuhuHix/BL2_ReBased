@@ -38,6 +38,12 @@
 //!   (`duration = 5.0 s`, `cooldown = 13.0 s`, `range = 2500.0 uu`, strictly hostile enemy-only targeting using
 //!   BL2's `ow_skills::phaselock` auto-aim magnetism cone with BL2's `1.0 s` `ReleaseBufferTime` `FizzleOut`
 //!   cooldown-pool drain/snap lifecycle and no fake mid-air orb; host stand-in, **UNVERIFIED**).
+//! - **Equipped non-weapon gear combat stats & Badass Rank profile (Lane WD6; `EquippedGearCombatStats`,
+//!   `EquippedShieldStats`, `EquippedGrenadeStats`, `ShieldSpecialKind`, `BadassRankProfile`, `eval_amp_shot`,
+//!   `eval_shield_break_nova`, `eval_roid_melee_bonus`)**: aggregates live combat bonuses from equipped Shield,
+//!   Grenade Mod, Class Mod, and Relic cards plus an optional toggleable 10-stat Badass Rank profile using a
+//!   diminishing-returns `tokens^0.75` stand-in curve (host stand-in, **UNVERIFIED** in the running game;
+//!   AI-assisted (Antigravity / Gemini 4 Neon)).
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -49,7 +55,7 @@ use ow_balance::types::{
     AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
 };
 use ow_core::fmt::fmt_f;
-use ow_core::num::{cos_f64, exp_f64, sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
+use ow_core::num::{cos_f64, exp_f64, pow_f64, sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::rand::{CrtRand, CrtStream, Rand15};
 use ow_core::{DetMap, DetSet, NotYet, ObjectPath, ParityMode};
 use ow_inventory::equip::natives::WEAPON_ALL_PARTS;
@@ -68,6 +74,7 @@ use ow_package::props::{self, PropValue};
 use ow_package::schema::SchemaTyper;
 use ow_skills::phaselock::{self, AutoAim, Candidate as PhaselockAimCandidate};
 
+use crate::inventory::{GearItem, GearSlotKind, InventoryItemCardView};
 use crate::sim::PhaselockHudState;
 use crate::weapon::{DEFAULT_RELOAD_COMPLETE_PERCENT, Gun, WeaponEvaluator, WeaponStats};
 
@@ -3272,7 +3279,1169 @@ impl PhaselockPlayState {
     }
 }
 
-// Compile-time Send guarantees so Wave 2 (G4) can carry loadout/feel/Phaselock state across Snapshot/thread boundaries.
+// ---------------------------------------------------------------------------------------------------------------
+// Equipped Non-Weapon Gear Combat Stats, Shield Special Helpers & Badass Rank Profile (Lane WD6; UNVERIFIED)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Default blast radius (UU) when an equipped grenade card omits a radius row or no grenade mod is equipped
+/// (host stand-in, **UNVERIFIED** in the running game).
+pub const DEFAULT_GRENADE_BLAST_RADIUS_UU: f32 = 450.0;
+
+/// Default grenade fuse time (seconds) when an equipped grenade card omits a fuse row or no grenade mod is equipped
+/// (host stand-in, **UNVERIFIED** in the running game).
+pub const DEFAULT_GRENADE_FUSE_TIME_S: f32 = 1.6;
+
+/// Default Nova shield blast radius (UU) when a Nova shield omits an explicit radius row
+/// (host stand-in, **UNVERIFIED** in the running game).
+pub const DEFAULT_SHIELD_NOVA_RADIUS_UU: f32 = 550.0;
+
+/// Diminishing-returns exponent used by [`BadassRankProfile::spend_token`] (`percent_gain = (tokens as f32).powf(0.75)`;
+/// host stand-in curve, **UNVERIFIED** in the running game).
+pub const BADASS_DIMINISHING_RETURNS_EXPONENT: f64 = 0.75;
+
+/// Finite clamping guardrails for aggregated gear and Badass Rank stats (**UNVERIFIED** host guardrails).
+const MAX_SHIELD_CAPACITY: f32 = 100_000_000.0;
+const MAX_SHIELD_RECHARGE_RATE: f32 = 100_000_000.0;
+const MAX_SHIELD_RECHARGE_DELAY_S: f32 = 60.0;
+const MAX_GEAR_DAMAGE: f32 = 100_000_000.0;
+const MAX_BLAST_RADIUS_UU: f32 = 5_000.0;
+const MIN_BLAST_RADIUS_UU: f32 = 50.0;
+const MAX_GRENADE_FUSE_TIME_S: f32 = 15.0;
+const MAX_ABSORB_CHANCE: f32 = 0.95;
+const MIN_GEAR_BONUS_FRACTION: f32 = -0.95;
+const MAX_GEAR_BONUS_FRACTION: f32 = 10.0;
+const MAX_FLAT_HEALTH_BONUS: f32 = 10_000_000.0;
+const MAX_BADASS_STAT_PCT: f32 = 500.0;
+const MAX_BADASS_BONUS_FRACTION: f32 = MAX_BADASS_STAT_PCT / 100.0;
+const AMP_FULL_SHIELD_EPS: f32 = 1e-4;
+
+fn sanitize_non_neg_f32(value: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, max)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_signed_f32(value: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        0.0
+    }
+}
+
+/// Normalizes a raw element tag or card keyword into a display element name (`"Incendiary"`, `"Shock"`,
+/// `"Corrosive"`, `"Slag"`, `"Explosive"`).
+fn pretty_gear_element_name(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "none" || lower == "non" || lower == "normal" {
+        return None;
+    }
+    if lower.contains("shock") || lower.contains("electric") || lower.contains("electrocute") || lower.contains("tesla")
+    {
+        Some("Shock")
+    } else if lower.contains("fire")
+        || lower.contains("incind")
+        || lower.contains("incend")
+        || lower.contains("burn")
+        || lower.contains("flame")
+        || lower.contains("inflammable")
+    {
+        Some("Incendiary")
+    } else if lower.contains("corros") || lower.contains("acid") || lower.contains("alkaline") {
+        Some("Corrosive")
+    } else if lower.contains("slag") {
+        Some("Slag")
+    } else if lower.contains("explos") || lower.contains("blast") {
+        Some("Explosive")
+    } else {
+        None
+    }
+}
+
+/// Special shield archetype triggered at runtime (Nova on break, Spike on melee hit, Amp on full-shield shot,
+/// Roid melee bonus while depleted, Absorb bullet chance; host stand-in, **UNVERIFIED** in the running game).
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum ShieldSpecialKind {
+    #[default]
+    None,
+    Nova {
+        damage: f32,
+        radius_uu: f32,
+        element_name: String,
+    },
+    Spike {
+        damage: f32,
+        element_name: String,
+    },
+    Amp {
+        amp_damage: f32,
+        amp_drain: f32,
+    },
+    Roid {
+        melee_bonus: f32,
+    },
+    Absorb {
+        absorb_chance: f32,
+    },
+}
+
+impl ShieldSpecialKind {
+    /// Returns a finite, bounds-clamped copy of this shield special.
+    pub fn sanitized(&self) -> Self {
+        match self {
+            ShieldSpecialKind::None => ShieldSpecialKind::None,
+            ShieldSpecialKind::Nova { damage, radius_uu, element_name } => ShieldSpecialKind::Nova {
+                damage: sanitize_non_neg_f32(*damage, MAX_GEAR_DAMAGE),
+                radius_uu: sanitize_non_neg_f32(*radius_uu, MAX_BLAST_RADIUS_UU),
+                element_name: element_name.trim().to_string(),
+            },
+            ShieldSpecialKind::Spike { damage, element_name } => ShieldSpecialKind::Spike {
+                damage: sanitize_non_neg_f32(*damage, MAX_GEAR_DAMAGE),
+                element_name: element_name.trim().to_string(),
+            },
+            ShieldSpecialKind::Amp { amp_damage, amp_drain } => ShieldSpecialKind::Amp {
+                amp_damage: sanitize_non_neg_f32(*amp_damage, MAX_GEAR_DAMAGE),
+                amp_drain: sanitize_non_neg_f32(*amp_drain, MAX_SHIELD_CAPACITY),
+            },
+            ShieldSpecialKind::Roid { melee_bonus } => ShieldSpecialKind::Roid {
+                melee_bonus: sanitize_non_neg_f32(*melee_bonus, MAX_GEAR_DAMAGE),
+            },
+            ShieldSpecialKind::Absorb { absorb_chance } => ShieldSpecialKind::Absorb {
+                absorb_chance: sanitize_non_neg_f32(*absorb_chance, MAX_ABSORB_CHANCE),
+            },
+        }
+    }
+}
+
+/// Live combat stats extracted from the player's equipped Shield card (empty shield -> `capacity = 0.0`;
+/// host stand-in, **UNVERIFIED** in the running game).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EquippedShieldStats {
+    pub capacity: f32,
+    pub recharge_rate: f32,
+    pub recharge_delay_s: f32,
+    pub elemental_resist_name: Option<String>,
+    pub special: ShieldSpecialKind,
+}
+
+impl EquippedShieldStats {
+    /// Returns a finite, bounds-clamped copy of these shield stats.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            capacity: sanitize_non_neg_f32(self.capacity, MAX_SHIELD_CAPACITY),
+            recharge_rate: sanitize_non_neg_f32(self.recharge_rate, MAX_SHIELD_RECHARGE_RATE),
+            recharge_delay_s: sanitize_non_neg_f32(self.recharge_delay_s, MAX_SHIELD_RECHARGE_DELAY_S),
+            elemental_resist_name: self
+                .elemental_resist_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            special: self.special.sanitized(),
+        }
+    }
+}
+
+/// Live combat stats extracted from the player's equipped Grenade Mod card (host stand-in,
+/// **UNVERIFIED** in the running game).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EquippedGrenadeStats {
+    pub damage: f32,
+    pub blast_radius_uu: f32,
+    pub fuse_time_s: f32,
+    pub element_name: String,
+    pub delivery_tag: String,
+    pub max_grenades_bonus: u8,
+}
+
+impl Default for EquippedGrenadeStats {
+    fn default() -> Self {
+        Self {
+            damage: 0.0,
+            blast_radius_uu: DEFAULT_GRENADE_BLAST_RADIUS_UU,
+            fuse_time_s: DEFAULT_GRENADE_FUSE_TIME_S,
+            element_name: "Explosive".to_string(),
+            delivery_tag: "Lobbed".to_string(),
+            max_grenades_bonus: 0,
+        }
+    }
+}
+
+impl EquippedGrenadeStats {
+    /// Returns a finite, bounds-clamped copy of these grenade stats.
+    pub fn sanitized(&self) -> Self {
+        let radius = if self.blast_radius_uu.is_finite() && self.blast_radius_uu > 0.0 {
+            self.blast_radius_uu.clamp(MIN_BLAST_RADIUS_UU, MAX_BLAST_RADIUS_UU)
+        } else {
+            DEFAULT_GRENADE_BLAST_RADIUS_UU
+        };
+        let fuse = if self.fuse_time_s.is_finite() && self.fuse_time_s >= 0.0 {
+            self.fuse_time_s.clamp(0.0, MAX_GRENADE_FUSE_TIME_S)
+        } else {
+            DEFAULT_GRENADE_FUSE_TIME_S
+        };
+        let element_name = if self.element_name.trim().is_empty() {
+            "Explosive".to_string()
+        } else {
+            self.element_name.trim().to_string()
+        };
+        let delivery_tag = if self.delivery_tag.trim().is_empty() {
+            "Lobbed".to_string()
+        } else {
+            self.delivery_tag.trim().to_string()
+        };
+        Self {
+            damage: sanitize_non_neg_f32(self.damage, MAX_GEAR_DAMAGE),
+            blast_radius_uu: radius,
+            fuse_time_s: fuse,
+            element_name,
+            delivery_tag,
+            max_grenades_bonus: self.max_grenades_bonus,
+        }
+    }
+}
+
+/// Live aggregated combat stats across all 4 non-weapon gear slots (Shield, Grenade Mod, Class Mod, Relic),
+/// optionally combined with a [`BadassRankProfile`] via [`Self::with_badass_rank`]
+/// (host stand-in aggregation, **UNVERIFIED** in the running game).
+///
+/// All `*_bonus` fields are additive fractional bonuses (e.g. `0.18` = `+18%`, neutral = `0.0`), except
+/// `max_health_flat_bonus` which captures flat HP modifiers from Adaptive/Turtle shields (`+45`, `-60`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EquippedGearCombatStats {
+    pub shield: EquippedShieldStats,
+    pub grenade: EquippedGrenadeStats,
+    pub gun_damage_bonus: f32,
+    pub fire_rate_bonus: f32,
+    pub reload_speed_bonus: f32,
+    pub cooldown_rate_bonus: f32,
+    pub max_health_bonus: f32,
+    pub max_health_flat_bonus: f32,
+    pub melee_damage_bonus: f32,
+    pub elemental_damage_bonus: f32,
+    pub elemental_effect_chance_bonus: f32,
+    pub critical_damage_bonus: f32,
+    pub ammo_pool_bonus: f32,
+    pub class_mod_skill_bonuses: Vec<(String, u8)>,
+}
+
+/// Borrowed view over either [`GearItem`] or [`InventoryItemCardView`] so both live inventory items and snapshot
+/// overlay cards share one deterministic parser.
+struct GearCardRowRef<'a> {
+    key: &'a str,
+    label: &'a str,
+    value: f32,
+    display: &'a str,
+}
+
+struct GearCardRef<'a> {
+    title: &'a str,
+    manufacturer: &'a str,
+    element: Option<&'a str>,
+    flavor: Option<&'a str>,
+    fun_stats_markup: Option<&'a str>,
+    stats: Vec<GearCardRowRef<'a>>,
+}
+
+impl<'a> GearCardRef<'a> {
+    fn from_gear_item(item: &'a GearItem) -> Self {
+        Self {
+            title: item.title.as_str(),
+            manufacturer: item.manufacturer.as_str(),
+            element: item.element.as_deref(),
+            flavor: item.flavor.as_deref(),
+            fun_stats_markup: item.fun_stats_markup.as_deref(),
+            stats: item
+                .stats
+                .iter()
+                .map(|r| GearCardRowRef {
+                    key: r.key.as_str(),
+                    label: r.label.as_str(),
+                    value: r.value,
+                    display: r.display.as_str(),
+                })
+                .collect(),
+        }
+    }
+
+    fn from_card_view(view: &'a InventoryItemCardView) -> Self {
+        Self {
+            title: view.title.as_str(),
+            manufacturer: view.manufacturer.as_str(),
+            element: view.element.as_deref(),
+            flavor: view.flavor.as_deref(),
+            fun_stats_markup: view.fun_stats_markup.as_deref(),
+            stats: view
+                .stats
+                .iter()
+                .map(|r| GearCardRowRef {
+                    key: r.key.as_str(),
+                    label: r.label.as_str(),
+                    value: r.value,
+                    display: r.display.as_str(),
+                })
+                .collect(),
+        }
+    }
+}
+
+fn parse_percent_row_fraction(value: f32, display: &str) -> f32 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    let frac = if display.contains('%') || value.abs() > 2.0 {
+        value / 100.0
+    } else {
+        value
+    };
+    sanitize_signed_f32(frac, MIN_GEAR_BONUS_FRACTION, MAX_GEAR_BONUS_FRACTION)
+}
+
+fn parse_positive_u8_bonus(display: &str, value: f32) -> u8 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    let cleaned = display.trim().trim_start_matches('+').trim();
+    if !cleaned.contains('%')
+        && let Ok(parsed) = cleaned.parse::<u8>()
+        && parsed > 0
+    {
+        return parsed;
+    }
+    if value >= 0.5 {
+        (value.round() as i64).clamp(1, i64::from(u8::MAX)) as u8
+    } else {
+        0
+    }
+}
+
+fn parse_class_mod_skill_name(label: &str) -> Option<&str> {
+    let trimmed = label.trim();
+    const SUFFIX: &str = " skill";
+    if trimmed.len() <= SUFFIX.len() {
+        return None;
+    }
+    let split = trimmed.len() - SUFFIX.len();
+    if !trimmed.is_char_boundary(split) {
+        return None;
+    }
+    if trimmed[split..].eq_ignore_ascii_case(SUFFIX) {
+        let name = trimmed[..split].trim();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn detect_grenade_delivery_tag(card: &GearCardRef<'_>) -> String {
+    let combined = format!(
+        "{} {} {}",
+        card.title,
+        card.flavor.unwrap_or(""),
+        card.fun_stats_markup.unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    if combined.contains("longbow") {
+        "Longbow".to_string()
+    } else if combined.contains("homing") {
+        "Homing".to_string()
+    } else if combined.contains("rubberized") {
+        "Rubberized".to_string()
+    } else if combined.contains("sticky") {
+        "Sticky".to_string()
+    } else {
+        "Lobbed".to_string()
+    }
+}
+
+fn detect_grenade_element_name(card: &GearCardRef<'_>) -> String {
+    if let Some(elem) = card.element.and_then(pretty_gear_element_name) {
+        return elem.to_string();
+    }
+    if let Some(elem) = pretty_gear_element_name(card.title) {
+        return elem.to_string();
+    }
+    if let Some(elem) = card.flavor.and_then(pretty_gear_element_name) {
+        return elem.to_string();
+    }
+    if card.manufacturer.trim().eq_ignore_ascii_case("Maliwan") {
+        "Shock".to_string()
+    } else {
+        "Explosive".to_string()
+    }
+}
+
+fn detect_shield_resist_name(card: &GearCardRef<'_>, special_is_elemental: bool) -> Option<String> {
+    let combined = format!("{} {}", card.title, card.flavor.unwrap_or("")).to_ascii_lowercase();
+    if combined.contains("adaptive")
+        || (card.manufacturer.trim().eq_ignore_ascii_case("Anshin") && combined.contains("elemental resistance"))
+    {
+        return Some("Adaptive".to_string());
+    }
+    if combined.contains("grounded") {
+        return Some("Shock".to_string());
+    }
+    if combined.contains("inflammable") {
+        return Some("Incendiary".to_string());
+    }
+    if combined.contains("alkaline") {
+        return Some("Corrosive".to_string());
+    }
+    if combined.contains("blast proof") || combined.contains("blastproof") {
+        return Some("Explosive".to_string());
+    }
+    let has_resist_cue = combined.contains("resist") || combined.contains("immun");
+    if has_resist_cue {
+        if let Some(elem) = card
+            .element
+            .and_then(pretty_gear_element_name)
+            .or_else(|| pretty_gear_element_name(&combined))
+        {
+            return Some(elem.to_string());
+        }
+    }
+    if !special_is_elemental
+        && let Some(elem) = card.element.and_then(pretty_gear_element_name)
+    {
+        return Some(elem.to_string());
+    }
+    None
+}
+
+fn parse_shield_card(card: &GearCardRef<'_>, out: &mut EquippedGearCombatStats) {
+    let mut capacity = 0.0_f32;
+    let mut recharge_rate = 0.0_f32;
+    let mut recharge_delay_s = 0.0_f32;
+
+    let mut amp_damage: Option<f32> = None;
+    let mut amp_drain: Option<f32> = None;
+    let mut nova_damage: Option<f32> = None;
+    let mut nova_radius: Option<f32> = None;
+    let mut spike_damage: Option<f32> = None;
+    let mut roid_melee: Option<f32> = None;
+    let mut absorb_chance: Option<f32> = None;
+
+    for row in &card.stats {
+        let key = row.key.trim().to_ascii_lowercase();
+        let label = row.label.trim().to_ascii_lowercase();
+        if key == "capacity" || key == "shieldcapacity" || label == "capacity" || label == "shield capacity" {
+            capacity = sanitize_non_neg_f32(row.value, MAX_SHIELD_CAPACITY);
+        } else if key == "rechargerate" || label == "recharge rate" {
+            recharge_rate = sanitize_non_neg_f32(row.value, MAX_SHIELD_RECHARGE_RATE);
+        } else if key == "rechargedelay" || label == "recharge delay" {
+            recharge_delay_s = sanitize_non_neg_f32(row.value, MAX_SHIELD_RECHARGE_DELAY_S);
+        } else if key.contains("maxhealth") || label.contains("max health") {
+            if row.display.contains('%') {
+                out.max_health_bonus += parse_percent_row_fraction(row.value, row.display);
+            } else {
+                out.max_health_flat_bonus += sanitize_signed_f32(
+                    row.value,
+                    -MAX_FLAT_HEALTH_BONUS,
+                    MAX_FLAT_HEALTH_BONUS,
+                );
+            }
+        } else if key.contains("ampdrain") || label.contains("amp shot drain") || label.contains("amp drain") {
+            amp_drain = Some(sanitize_non_neg_f32(row.value, MAX_SHIELD_CAPACITY));
+        } else if key.contains("ampdamage") || label.contains("amp shot damage") || label.contains("amp damage") {
+            amp_damage = Some(sanitize_non_neg_f32(row.value, MAX_GEAR_DAMAGE));
+        } else if key.contains("novaradius") || label.contains("nova radius") {
+            nova_radius = Some(sanitize_non_neg_f32(row.value, MAX_BLAST_RADIUS_UU));
+        } else if key.contains("novadamage") || label.contains("nova damage") {
+            nova_damage = Some(sanitize_non_neg_f32(row.value, MAX_GEAR_DAMAGE));
+        } else if key.contains("spikedamage") || label.contains("spike damage") {
+            spike_damage = Some(sanitize_non_neg_f32(row.value, MAX_GEAR_DAMAGE));
+        } else if key.contains("roiddamage")
+            || label.contains("roid damage")
+            || key.contains("meleedamage")
+            || label.contains("melee damage")
+        {
+            roid_melee = Some(sanitize_non_neg_f32(row.value, MAX_GEAR_DAMAGE));
+        } else if key.contains("absorbchance") || label.contains("absorb chance") {
+            let frac = if !row.value.is_finite() {
+                0.0
+            } else if row.display.contains('%') || row.value > 1.0 {
+                row.value / 100.0
+            } else {
+                row.value
+            };
+            absorb_chance = Some(sanitize_non_neg_f32(frac, MAX_ABSORB_CHANCE));
+        }
+    }
+
+    let combined = format!(
+        "{} {} {}",
+        card.title,
+        card.flavor.unwrap_or(""),
+        card.fun_stats_markup.unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    let card_elem = card
+        .element
+        .and_then(pretty_gear_element_name)
+        .or_else(|| pretty_gear_element_name(&combined));
+
+    let special = if let Some(dmg) = amp_damage.filter(|&d| d > 0.0) {
+        ShieldSpecialKind::Amp {
+            amp_damage: dmg,
+            amp_drain: amp_drain.unwrap_or(0.0),
+        }
+    } else if let Some(dmg) = nova_damage.filter(|&d| d > 0.0) {
+        let radius_uu = nova_radius
+            .filter(|&r| r >= MIN_BLAST_RADIUS_UU)
+            .unwrap_or(DEFAULT_SHIELD_NOVA_RADIUS_UU);
+        ShieldSpecialKind::Nova {
+            damage: dmg,
+            radius_uu,
+            element_name: card_elem.unwrap_or("Shock").to_string(),
+        }
+    } else if let Some(dmg) = spike_damage.filter(|&d| d > 0.0) {
+        ShieldSpecialKind::Spike {
+            damage: dmg,
+            element_name: card_elem.unwrap_or("Corrosive").to_string(),
+        }
+    } else if let Some(bonus) = roid_melee.filter(|&b| b > 0.0) {
+        ShieldSpecialKind::Roid { melee_bonus: bonus }
+    } else if let Some(chance) = absorb_chance.filter(|&c| c > 0.0) {
+        ShieldSpecialKind::Absorb { absorb_chance: chance }
+    } else if combined.contains("nova") {
+        ShieldSpecialKind::Nova {
+            damage: sanitize_non_neg_f32(capacity * 0.75, MAX_GEAR_DAMAGE),
+            radius_uu: DEFAULT_SHIELD_NOVA_RADIUS_UU,
+            element_name: card_elem.unwrap_or("Shock").to_string(),
+        }
+    } else if combined.contains("spike") {
+        ShieldSpecialKind::Spike {
+            damage: sanitize_non_neg_f32(capacity * 0.35, MAX_GEAR_DAMAGE),
+            element_name: card_elem.unwrap_or("Corrosive").to_string(),
+        }
+    } else if combined.contains("amp") {
+        ShieldSpecialKind::Amp {
+            amp_damage: sanitize_non_neg_f32(capacity * 0.40, MAX_GEAR_DAMAGE),
+            amp_drain: sanitize_non_neg_f32(capacity * 0.20, MAX_SHIELD_CAPACITY),
+        }
+    } else if combined.contains("roid") || combined.contains("maylay") {
+        ShieldSpecialKind::Roid {
+            melee_bonus: sanitize_non_neg_f32(capacity * 0.50, MAX_GEAR_DAMAGE),
+        }
+    } else if combined.contains("absorb") {
+        ShieldSpecialKind::Absorb { absorb_chance: 0.20 }
+    } else {
+        ShieldSpecialKind::None
+    };
+
+    let special_is_elemental = matches!(
+        special,
+        ShieldSpecialKind::Nova { .. } | ShieldSpecialKind::Spike { .. }
+    );
+    let elemental_resist_name = detect_shield_resist_name(card, special_is_elemental);
+
+    out.shield = EquippedShieldStats {
+        capacity,
+        recharge_rate,
+        recharge_delay_s,
+        elemental_resist_name,
+        special,
+    }
+    .sanitized();
+}
+
+fn parse_grenade_card(card: &GearCardRef<'_>, out: &mut EquippedGearCombatStats) {
+    let mut damage = 0.0_f32;
+    let mut blast_radius_uu = DEFAULT_GRENADE_BLAST_RADIUS_UU;
+    let mut fuse_time_s = DEFAULT_GRENADE_FUSE_TIME_S;
+    let mut max_grenades_bonus = 0u8;
+
+    for row in &card.stats {
+        let key = row.key.trim().to_ascii_lowercase();
+        let label = row.label.trim().to_ascii_lowercase();
+        if key == "damage" || key == "grenadedamage" || label == "grenade damage" || label == "damage" {
+            damage = sanitize_non_neg_f32(row.value, MAX_GEAR_DAMAGE);
+        } else if key == "blastradius" || label.contains("blast radius") {
+            if row.value.is_finite() && row.value > 0.0 {
+                blast_radius_uu = row.value.clamp(MIN_BLAST_RADIUS_UU, MAX_BLAST_RADIUS_UU);
+            }
+        } else if key == "fusetime" || label.contains("fuse time") {
+            if row.value.is_finite() && row.value >= 0.0 {
+                fuse_time_s = row.value.clamp(0.0, MAX_GRENADE_FUSE_TIME_S);
+            }
+        } else if (key.contains("grenade") || label.contains("grenade"))
+            && (key.contains("max")
+                || key.contains("cap")
+                || label.contains("max")
+                || label.contains("capacity")
+                || label.contains("count"))
+            && !row.display.contains('%')
+        {
+            max_grenades_bonus = max_grenades_bonus.saturating_add(parse_positive_u8_bonus(row.display, row.value));
+        }
+    }
+
+    out.grenade = EquippedGrenadeStats {
+        damage,
+        blast_radius_uu,
+        fuse_time_s,
+        element_name: detect_grenade_element_name(card),
+        delivery_tag: detect_grenade_delivery_tag(card),
+        max_grenades_bonus,
+    }
+    .sanitized();
+}
+
+fn accumulate_passive_gear_rows(card: &GearCardRef<'_>, is_class_mod: bool, out: &mut EquippedGearCombatStats) {
+    for row in &card.stats {
+        let key = row.key.trim().to_ascii_lowercase();
+        let label = row.label.trim().to_ascii_lowercase();
+
+        // 1. Class Mod skill rank bonuses (`"<SkillName> Skill"`, non-percent positive integer).
+        if is_class_mod && !row.display.contains('%') {
+            if let Some(skill_name) = parse_class_mod_skill_name(row.label) {
+                let bonus = parse_positive_u8_bonus(row.display, row.value);
+                if bonus > 0 {
+                    if let Some((_, existing)) = out
+                        .class_mod_skill_bonuses
+                        .iter_mut()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(skill_name))
+                    {
+                        *existing = existing.saturating_add(bonus);
+                    } else {
+                        out.class_mod_skill_bonuses.push((skill_name.to_string(), bonus));
+                    }
+                }
+                continue;
+            }
+        }
+
+        // 2. Max Grenades capacity bonus (e.g. Stockpile Relic or Grenadier Class Mod).
+        if (key.contains("grenade") || label.contains("grenade"))
+            && (key.contains("max")
+                || key.contains("cap")
+                || label.contains("max")
+                || label.contains("capacity")
+                || label.contains("count"))
+            && !row.display.contains('%')
+        {
+            out.grenade.max_grenades_bonus = out
+                .grenade
+                .max_grenades_bonus
+                .saturating_add(parse_positive_u8_bonus(row.display, row.value));
+            continue;
+        }
+
+        // 3. Passive percentage/flat stat bonuses.
+        if key.contains("cooldown") || label.contains("cooldown") || key.contains("actionskill") {
+            out.cooldown_rate_bonus += parse_percent_row_fraction(row.value, row.display);
+        } else if key.contains("firerate") || label.contains("fire rate") || key.contains("fireinterval") {
+            out.fire_rate_bonus += parse_percent_row_fraction(row.value, row.display);
+        } else if key.contains("reload") || label.contains("reload") {
+            out.reload_speed_bonus += parse_percent_row_fraction(row.value, row.display);
+        } else if key.contains("crit") || label.contains("crit") {
+            out.critical_damage_bonus += parse_percent_row_fraction(row.value, row.display);
+        } else if key.contains("melee") || label.contains("melee") {
+            out.melee_damage_bonus += parse_percent_row_fraction(row.value, row.display);
+        } else if key.contains("maxhealth") || label.contains("max health") || key.contains("healthmax") {
+            if row.display.contains('%') {
+                out.max_health_bonus += parse_percent_row_fraction(row.value, row.display);
+            } else {
+                out.max_health_flat_bonus += sanitize_signed_f32(
+                    row.value,
+                    -MAX_FLAT_HEALTH_BONUS,
+                    MAX_FLAT_HEALTH_BONUS,
+                );
+            }
+        } else if (key.contains("ammo") || label.contains("ammo") || label.contains("stockpile"))
+            && !label.contains("grenade")
+        {
+            out.ammo_pool_bonus += parse_percent_row_fraction(row.value, row.display);
+        } else if key == "elemental"
+            || key.contains("elementalchance")
+            || label.contains("elemental chance")
+            || label.contains("elemental effect")
+            || label.contains("status effect")
+        {
+            out.elemental_effect_chance_bonus += parse_percent_row_fraction(row.value, row.display);
+        } else if (key.contains("elemental")
+            || key.contains("firedamage")
+            || key.contains("shockdamage")
+            || key.contains("corrosivedamage")
+            || key.contains("explosivedamage")
+            || key.contains("slagdamage")
+            || label.contains("elemental damage")
+            || label.contains("incendiary")
+            || label.contains("shock bonus")
+            || label.contains("corrosive bonus")
+            || label.contains("explosive bonus")
+            || label.contains("slag bonus"))
+            && !label.contains("resist")
+        {
+            out.elemental_damage_bonus += parse_percent_row_fraction(row.value, row.display);
+        } else if key.contains("grenadedamage") || label.contains("grenade damage") {
+            let frac = parse_percent_row_fraction(row.value, row.display);
+            if out.grenade.damage > 0.0 {
+                let mult = (1.0 + frac).clamp(0.05, 1.0 + MAX_GEAR_BONUS_FRACTION);
+                out.grenade.damage = sanitize_non_neg_f32(out.grenade.damage * mult, MAX_GEAR_DAMAGE);
+            }
+        } else if key.contains("weapondamage")
+            || key.contains("gundamage")
+            || label.contains("gun damage")
+            || label.contains("weapon damage")
+            || (label.contains("damage")
+                && (label.contains("smg")
+                    || label.contains("pistol")
+                    || label.contains("shotgun")
+                    || label.contains("rifle")
+                    || label.contains("sniper")
+                    || label.contains("launcher")))
+        {
+            out.gun_damage_bonus += parse_percent_row_fraction(row.value, row.display);
+        } else if (key == "capacity" || key == "shieldcapacity" || label.contains("shield capacity"))
+            && out.shield.capacity > 0.0
+        {
+            let frac = parse_percent_row_fraction(row.value, row.display);
+            let mult = (1.0 + frac).clamp(0.05, 1.0 + MAX_GEAR_BONUS_FRACTION);
+            out.shield.capacity = sanitize_non_neg_f32(out.shield.capacity * mult, MAX_SHIELD_CAPACITY);
+        } else if (key == "rechargerate" || label.contains("recharge rate")) && out.shield.recharge_rate > 0.0 {
+            let frac = parse_percent_row_fraction(row.value, row.display);
+            let mult = (1.0 + frac).clamp(0.05, 1.0 + MAX_GEAR_BONUS_FRACTION);
+            out.shield.recharge_rate =
+                sanitize_non_neg_f32(out.shield.recharge_rate * mult, MAX_SHIELD_RECHARGE_RATE);
+        } else if (key == "rechargedelay" || label.contains("recharge delay")) && out.shield.recharge_delay_s > 0.0 {
+            let frac = parse_percent_row_fraction(row.value, row.display);
+            let mult = (1.0 + frac).clamp(0.1, 4.0);
+            out.shield.recharge_delay_s =
+                sanitize_non_neg_f32(out.shield.recharge_delay_s * mult, MAX_SHIELD_RECHARGE_DELAY_S);
+        }
+    }
+}
+
+impl EquippedGearCombatStats {
+    fn from_card_refs(
+        shield: Option<GearCardRef<'_>>,
+        grenade: Option<GearCardRef<'_>>,
+        class_mod: Option<GearCardRef<'_>>,
+        relic: Option<GearCardRef<'_>>,
+    ) -> Self {
+        let mut out = Self::default();
+        if let Some(card) = shield {
+            parse_shield_card(&card, &mut out);
+        }
+        if let Some(card) = grenade {
+            parse_grenade_card(&card, &mut out);
+        }
+        if let Some(card) = class_mod {
+            accumulate_passive_gear_rows(&card, true, &mut out);
+        }
+        if let Some(card) = relic {
+            accumulate_passive_gear_rows(&card, false, &mut out);
+        }
+        out.sanitized()
+    }
+
+    /// Deterministically parses live combat stats from the player's 4 equipped non-weapon gear slots
+    /// (`[Shield, GrenadeMod, ClassMod, Relic]`, matching [`crate::inventory::InventoryState::equipped_gear`]).
+    ///
+    /// Empty slots resolve to safe finite defaults (e.g. empty shield -> `capacity = 0.0`; empty grenade slot ->
+    /// Lobbed `fuse_time_s = 1.6`, `blast_radius_uu = 450.0`; starter Maliwan grenade cards without explicit
+    /// radius/fuse/element default to Lobbed Shock `1.6 s` / `450 UU`). Host stand-in (**UNVERIFIED** in game).
+    pub fn from_equipped_cards(equipped_gear: &[Option<GearItem>; 4]) -> Self {
+        Self::from_equipped_slots(
+            equipped_gear[GearSlotKind::Shield.index()].as_ref(),
+            equipped_gear[GearSlotKind::GrenadeMod.index()].as_ref(),
+            equipped_gear[GearSlotKind::ClassMod.index()].as_ref(),
+            equipped_gear[GearSlotKind::Relic.index()].as_ref(),
+        )
+    }
+
+    /// Deterministically parses live combat stats from individual equipped slot references (`Shield`, `GrenadeMod`,
+    /// `ClassMod`, `Relic`; host stand-in, **UNVERIFIED** in game).
+    pub fn from_equipped_slots(
+        shield: Option<&GearItem>,
+        grenade: Option<&GearItem>,
+        class_mod: Option<&GearItem>,
+        relic: Option<&GearItem>,
+    ) -> Self {
+        Self::from_card_refs(
+            shield.map(GearCardRef::from_gear_item),
+            grenade.map(GearCardRef::from_gear_item),
+            class_mod.map(GearCardRef::from_gear_item),
+            relic.map(GearCardRef::from_gear_item),
+        )
+    }
+
+    /// Deterministically parses live combat stats from [`crate::inventory::InventoryOverlayView::equipped_gear`]
+    /// card views (`[Shield, GrenadeMod, ClassMod, Relic]`; host stand-in, **UNVERIFIED** in game).
+    pub fn from_equipped_card_views(equipped_gear: &[Option<InventoryItemCardView>; 4]) -> Self {
+        Self::from_card_refs(
+            equipped_gear[GearSlotKind::Shield.index()]
+                .as_ref()
+                .map(GearCardRef::from_card_view),
+            equipped_gear[GearSlotKind::GrenadeMod.index()]
+                .as_ref()
+                .map(GearCardRef::from_card_view),
+            equipped_gear[GearSlotKind::ClassMod.index()]
+                .as_ref()
+                .map(GearCardRef::from_card_view),
+            equipped_gear[GearSlotKind::Relic.index()]
+                .as_ref()
+                .map(GearCardRef::from_card_view),
+        )
+    }
+
+    /// Returns a finite, bounds-clamped copy of these aggregated gear combat stats.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            shield: self.shield.sanitized(),
+            grenade: self.grenade.sanitized(),
+            gun_damage_bonus: sanitize_signed_f32(
+                self.gun_damage_bonus,
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            ),
+            fire_rate_bonus: sanitize_signed_f32(
+                self.fire_rate_bonus,
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            ),
+            reload_speed_bonus: sanitize_signed_f32(
+                self.reload_speed_bonus,
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            ),
+            cooldown_rate_bonus: sanitize_signed_f32(
+                self.cooldown_rate_bonus,
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            ),
+            max_health_bonus: sanitize_signed_f32(
+                self.max_health_bonus,
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            ),
+            max_health_flat_bonus: sanitize_signed_f32(
+                self.max_health_flat_bonus,
+                -MAX_FLAT_HEALTH_BONUS,
+                MAX_FLAT_HEALTH_BONUS,
+            ),
+            melee_damage_bonus: sanitize_signed_f32(
+                self.melee_damage_bonus,
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            ),
+            elemental_damage_bonus: sanitize_signed_f32(
+                self.elemental_damage_bonus,
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            ),
+            elemental_effect_chance_bonus: sanitize_signed_f32(
+                self.elemental_effect_chance_bonus,
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            ),
+            critical_damage_bonus: sanitize_signed_f32(
+                self.critical_damage_bonus,
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            ),
+            ammo_pool_bonus: sanitize_signed_f32(
+                self.ammo_pool_bonus,
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            ),
+            class_mod_skill_bonuses: self.class_mod_skill_bonuses.clone(),
+        }
+    }
+
+    /// Combines these equipped gear combat stats with a [`BadassRankProfile`] (`0.0` bonus across all 10 stats
+    /// whenever `!bar.enabled`; host stand-in, **UNVERIFIED** in the running game).
+    pub fn with_badass_rank(&self, bar: &BadassRankProfile) -> EquippedGearCombatStats {
+        let mut out = self.sanitized();
+        if !bar.enabled {
+            return out;
+        }
+        out.gun_damage_bonus += bar.effective_bonus_fraction(BadassStat::GunDamage);
+        out.fire_rate_bonus += bar.effective_bonus_fraction(BadassStat::FireRate);
+        out.reload_speed_bonus += bar.effective_bonus_fraction(BadassStat::ReloadSpeed);
+        out.max_health_bonus += bar.effective_bonus_fraction(BadassStat::MaxHealth);
+        out.elemental_effect_chance_bonus += bar.effective_bonus_fraction(BadassStat::ElementalEffectChance);
+        out.melee_damage_bonus += bar.effective_bonus_fraction(BadassStat::MeleeDamage);
+        out.critical_damage_bonus += bar.effective_bonus_fraction(BadassStat::CriticalDamage);
+
+        let shield_cap_mult = 1.0 + bar.effective_bonus_fraction(BadassStat::ShieldCapacity);
+        out.shield.capacity = sanitize_non_neg_f32(out.shield.capacity * shield_cap_mult, MAX_SHIELD_CAPACITY);
+
+        let shield_rate_mult = 1.0 + bar.effective_bonus_fraction(BadassStat::ShieldRechargeRate);
+        out.shield.recharge_rate =
+            sanitize_non_neg_f32(out.shield.recharge_rate * shield_rate_mult, MAX_SHIELD_RECHARGE_RATE);
+
+        let grenade_dmg_mult = 1.0 + bar.effective_bonus_fraction(BadassStat::GrenadeDamage);
+        out.grenade.damage = sanitize_non_neg_f32(out.grenade.damage * grenade_dmg_mult, MAX_GEAR_DAMAGE);
+
+        out.sanitized()
+    }
+
+    /// Computes effective max health from `base_max_health` applying fractional `max_health_bonus` plus flat
+    /// `max_health_flat_bonus` (`>= 1.0`; host stand-in formula, **UNVERIFIED** in the running game).
+    pub fn effective_max_health(&self, base_max_health: f32) -> f32 {
+        let base = if base_max_health.is_finite() && base_max_health > 0.0 {
+            base_max_health.min(MAX_FLAT_HEALTH_BONUS)
+        } else {
+            1.0
+        };
+        let pct = sanitize_signed_f32(
+            self.max_health_bonus,
+            MIN_GEAR_BONUS_FRACTION,
+            MAX_GEAR_BONUS_FRACTION,
+        );
+        let flat = sanitize_signed_f32(
+            self.max_health_flat_bonus,
+            -MAX_FLAT_HEALTH_BONUS,
+            MAX_FLAT_HEALTH_BONUS,
+        );
+        (base * (1.0 + pct) + flat).clamp(1.0, MAX_FLAT_HEALTH_BONUS)
+    }
+}
+
+/// The 10 core Borderlands 2 Badass Rank combat stats modeled by [`BadassRankProfile`]
+/// (host stand-in subset, **UNVERIFIED** in the running game).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BadassStat {
+    GunDamage,
+    FireRate,
+    ReloadSpeed,
+    ShieldCapacity,
+    ShieldRechargeRate,
+    MaxHealth,
+    ElementalEffectChance,
+    MeleeDamage,
+    GrenadeDamage,
+    CriticalDamage,
+}
+
+impl BadassStat {
+    /// All 10 core Badass Rank combat stats in canonical order.
+    pub const ALL: [BadassStat; 10] = [
+        BadassStat::GunDamage,
+        BadassStat::FireRate,
+        BadassStat::ReloadSpeed,
+        BadassStat::ShieldCapacity,
+        BadassStat::ShieldRechargeRate,
+        BadassStat::MaxHealth,
+        BadassStat::ElementalEffectChance,
+        BadassStat::MeleeDamage,
+        BadassStat::GrenadeDamage,
+        BadassStat::CriticalDamage,
+    ];
+
+    /// Human-readable Badass Rank bonus stat label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            BadassStat::GunDamage => "Gun Damage",
+            BadassStat::FireRate => "Fire Rate",
+            BadassStat::ReloadSpeed => "Reload Speed",
+            BadassStat::ShieldCapacity => "Shield Capacity",
+            BadassStat::ShieldRechargeRate => "Shield Recharge Rate",
+            BadassStat::MaxHealth => "Maximum Health",
+            BadassStat::ElementalEffectChance => "Elemental Effect Chance",
+            BadassStat::MeleeDamage => "Melee Damage",
+            BadassStat::GrenadeDamage => "Grenade Damage",
+            BadassStat::CriticalDamage => "Critical Hit Damage",
+        }
+    }
+}
+
+/// Cumulative percentage bonuses (`0.0..=500.0`, where `1.0` means `+1.0%`) accrued across the 10 core
+/// Borderlands 2 Badass Rank stats via [`BadassRankProfile::spend_token`]
+/// (host stand-in curve, **UNVERIFIED** in the running game).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BadassStatTokens {
+    pub gun_damage_pct: f32,
+    pub fire_rate_pct: f32,
+    pub reload_speed_pct: f32,
+    pub shield_capacity_pct: f32,
+    pub shield_recharge_rate_pct: f32,
+    pub max_health_pct: f32,
+    pub elemental_effect_chance_pct: f32,
+    pub melee_damage_pct: f32,
+    pub grenade_damage_pct: f32,
+    pub critical_damage_pct: f32,
+}
+
+impl BadassStatTokens {
+    /// Reads the raw stored percentage value for `stat`.
+    pub fn get_pct(&self, stat: BadassStat) -> f32 {
+        match stat {
+            BadassStat::GunDamage => self.gun_damage_pct,
+            BadassStat::FireRate => self.fire_rate_pct,
+            BadassStat::ReloadSpeed => self.reload_speed_pct,
+            BadassStat::ShieldCapacity => self.shield_capacity_pct,
+            BadassStat::ShieldRechargeRate => self.shield_recharge_rate_pct,
+            BadassStat::MaxHealth => self.max_health_pct,
+            BadassStat::ElementalEffectChance => self.elemental_effect_chance_pct,
+            BadassStat::MeleeDamage => self.melee_damage_pct,
+            BadassStat::GrenadeDamage => self.grenade_damage_pct,
+            BadassStat::CriticalDamage => self.critical_damage_pct,
+        }
+    }
+
+    /// Returns a mutable reference to the stored percentage value for `stat`.
+    pub fn get_pct_mut(&mut self, stat: BadassStat) -> &mut f32 {
+        match stat {
+            BadassStat::GunDamage => &mut self.gun_damage_pct,
+            BadassStat::FireRate => &mut self.fire_rate_pct,
+            BadassStat::ReloadSpeed => &mut self.reload_speed_pct,
+            BadassStat::ShieldCapacity => &mut self.shield_capacity_pct,
+            BadassStat::ShieldRechargeRate => &mut self.shield_recharge_rate_pct,
+            BadassStat::MaxHealth => &mut self.max_health_pct,
+            BadassStat::ElementalEffectChance => &mut self.elemental_effect_chance_pct,
+            BadassStat::MeleeDamage => &mut self.melee_damage_pct,
+            BadassStat::GrenadeDamage => &mut self.grenade_damage_pct,
+            BadassStat::CriticalDamage => &mut self.critical_damage_pct,
+        }
+    }
+}
+
+/// Toggleable account-wide Badass Rank combat profile (host stand-in, **UNVERIFIED** in the running game).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BadassRankProfile {
+    pub enabled: bool,
+    pub rank: u32,
+    pub tokens_spent: BadassStatTokens,
+}
+
+impl Default for BadassRankProfile {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rank: 0,
+            tokens_spent: BadassStatTokens::default(),
+        }
+    }
+}
+
+impl BadassRankProfile {
+    /// Creates a [`BadassRankProfile`] with explicit toggle, rank, and stat percentages.
+    pub fn new(enabled: bool, rank: u32, tokens_spent: BadassStatTokens) -> Self {
+        Self { enabled, rank, tokens_spent }
+    }
+
+    /// Evaluates the **UNVERIFIED** stand-in BL2 diminishing-returns curve
+    /// `percent_gain = (tokens as f32).powf(0.75)` clamped to `0.0..=500.0` percent.
+    pub fn total_bonus_percent_for_tokens(tokens: u32) -> f32 {
+        if tokens == 0 {
+            return 0.0;
+        }
+        let pct = pow_f64(f64::from(tokens), BADASS_DIMINISHING_RETURNS_EXPONENT) as f32;
+        sanitize_non_neg_f32(pct, MAX_BADASS_STAT_PCT)
+    }
+
+    /// Recovers the approximate integer token count invested in `stat` from its stored percentage.
+    pub fn tokens_invested(&self, stat: BadassStat) -> u32 {
+        let pct = sanitize_non_neg_f32(self.tokens_spent.get_pct(stat), MAX_BADASS_STAT_PCT);
+        if pct <= 0.0 {
+            return 0;
+        }
+        let inv = pow_f64(f64::from(pct), 1.0 / BADASS_DIMINISHING_RETURNS_EXPONENT);
+        if inv.is_finite() && inv >= 0.0 {
+            inv.round().clamp(0.0, f64::from(u32::MAX)) as u32
+        } else {
+            0
+        }
+    }
+
+    /// Returns the effective fractional bonus for `stat` (`0.0` when `!self.enabled`; finite clamped fraction in
+    /// `0.0..=5.0` when enabled, e.g. `1.0%` -> `0.01`).
+    pub fn effective_bonus_fraction(&self, stat: BadassStat) -> f32 {
+        if !self.enabled {
+            return 0.0;
+        }
+        let pct = sanitize_non_neg_f32(self.tokens_spent.get_pct(stat), MAX_BADASS_STAT_PCT);
+        sanitize_non_neg_f32(pct / 100.0, MAX_BADASS_BONUS_FRACTION)
+    }
+
+    /// Spends one Badass Token into `stat` using BL2's diminishing-returns stand-in curve
+    /// `percent_gain = (tokens as f32).powf(0.75)` (**UNVERIFIED** in the running game), updating
+    /// `self.tokens_spent` and returning the updated cumulative percentage bonus for `stat`.
+    pub fn spend_token(&mut self, stat: BadassStat) -> f32 {
+        let next_tokens = self.tokens_invested(stat).saturating_add(1);
+        let next_pct = Self::total_bonus_percent_for_tokens(next_tokens);
+        *self.tokens_spent.get_pct_mut(stat) = next_pct;
+        next_pct
+    }
+}
+
+/// Evaluates whether firing a weapon triggers an Amp Shield bonus shot.
+///
+/// If `shield.special` is [`ShieldSpecialKind::Amp`] and `current_shield` is full (`>= max_shield` within
+/// floating-point epsilon) with finite positive `max_shield`, returns `(amp_damage, amp_drain)`; otherwise
+/// returns `(0.0, 0.0)` (host stand-in, **UNVERIFIED** in the running game).
+pub fn eval_amp_shot(current_shield: f32, max_shield: f32, shield: &EquippedShieldStats) -> (f32, f32) {
+    if !current_shield.is_finite() || !max_shield.is_finite() || max_shield <= 0.0 {
+        return (0.0, 0.0);
+    }
+    if current_shield + AMP_FULL_SHIELD_EPS < max_shield {
+        return (0.0, 0.0);
+    }
+    match &shield.special {
+        ShieldSpecialKind::Amp { amp_damage, amp_drain } => {
+            let dmg = sanitize_non_neg_f32(*amp_damage, MAX_GEAR_DAMAGE);
+            if dmg <= 0.0 {
+                return (0.0, 0.0);
+            }
+            let drain = sanitize_non_neg_f32(*amp_drain, MAX_SHIELD_CAPACITY);
+            (dmg, drain)
+        }
+        _ => (0.0, 0.0),
+    }
+}
+
+/// Evaluates whether a shield damage transition triggers a Nova Shield detonation.
+///
+/// Fires **once** on the break edge (`prev_shield > 0.0 && new_shield <= 0.0`) when `shield.special` is
+/// [`ShieldSpecialKind::Nova`] with finite positive damage and radius, returning
+/// `Some((damage, radius_uu, element_name))` (host stand-in, **UNVERIFIED** in the running game).
+pub fn eval_shield_break_nova<'a>(
+    prev_shield: f32,
+    new_shield: f32,
+    shield: &'a EquippedShieldStats,
+) -> Option<(f32, f32, &'a str)> {
+    if !prev_shield.is_finite() || !new_shield.is_finite() {
+        return None;
+    }
+    if !(prev_shield > 0.0 && new_shield <= 0.0) {
+        return None;
+    }
+    match &shield.special {
+        ShieldSpecialKind::Nova { damage, radius_uu, element_name } => {
+            let dmg = sanitize_non_neg_f32(*damage, MAX_GEAR_DAMAGE);
+            let rad = sanitize_non_neg_f32(*radius_uu, MAX_BLAST_RADIUS_UU);
+            if dmg <= 0.0 || rad <= 0.0 {
+                return None;
+            }
+            Some((dmg, rad, element_name.as_str()))
+        }
+        _ => None,
+    }
+}
+
+/// Evaluates the flat Roid melee bonus granted when a Roid/Maylay shield is depleted (`current_shield <= 0.0`).
+///
+/// Returns `0.0` when `current_shield` is non-finite or `> 0.0`, or when `shield.special` is not
+/// [`ShieldSpecialKind::Roid`] (host stand-in, **UNVERIFIED** in the running game).
+pub fn eval_roid_melee_bonus(current_shield: f32, shield: &EquippedShieldStats) -> f32 {
+    if !current_shield.is_finite() || current_shield > 0.0 {
+        return 0.0;
+    }
+    match &shield.special {
+        ShieldSpecialKind::Roid { melee_bonus } => sanitize_non_neg_f32(*melee_bonus, MAX_GEAR_DAMAGE),
+        _ => 0.0,
+    }
+}
+
+// Compile-time Send guarantees so Wave 2 (G4) can carry loadout/feel/Phaselock/gear/BAR state across Snapshot/thread boundaries.
 const _: fn() = || {
     fn is_send<T: Send>() {}
     is_send::<GestaltParts>();
@@ -3280,6 +4449,13 @@ const _: fn() = || {
     is_send::<PlayLoadout>();
     is_send::<WeaponFeel>();
     is_send::<PhaselockPlayState>();
+    is_send::<ShieldSpecialKind>();
+    is_send::<EquippedShieldStats>();
+    is_send::<EquippedGrenadeStats>();
+    is_send::<EquippedGearCombatStats>();
+    is_send::<BadassStat>();
+    is_send::<BadassStatTokens>();
+    is_send::<BadassRankProfile>();
 };
 
 #[cfg(test)]
@@ -3328,5 +4504,605 @@ mod skill_tuning_tests {
         pl.apply_skill_tuning(6.0, 9.5);
         assert!(pl.is_on_cooldown());
         assert!((pl.cooldown_remaining - 9.5).abs() < 1e-4);
+    }
+}
+
+#[cfg(test)]
+mod equipped_gear_and_badass_rank_tests {
+    use super::*;
+    use crate::inventory::{GearStatRow, InventoryStatRowView, ItemMark};
+
+    fn synthetic_gear(
+        id: u64,
+        slot: GearSlotKind,
+        title: &str,
+        manufacturer: &str,
+        stats: Vec<GearStatRow>,
+        flavor: Option<&str>,
+        element: Option<&str>,
+    ) -> GearItem {
+        GearItem::new(
+            id,
+            slot,
+            title,
+            manufacturer,
+            "Rare",
+            12,
+            250,
+            stats,
+            flavor.map(str::to_string),
+        )
+        .with_element(element.map(str::to_string))
+    }
+
+    #[test]
+    fn empty_gear_defaults_are_finite_and_safe() {
+        let empty: [Option<GearItem>; 4] = [None, None, None, None];
+        let stats = EquippedGearCombatStats::from_equipped_cards(&empty);
+
+        assert_eq!(stats.shield.capacity, 0.0);
+        assert_eq!(stats.shield.recharge_rate, 0.0);
+        assert_eq!(stats.shield.recharge_delay_s, 0.0);
+        assert_eq!(stats.shield.elemental_resist_name, None);
+        assert_eq!(stats.shield.special, ShieldSpecialKind::None);
+
+        assert_eq!(stats.grenade.damage, 0.0);
+        assert!((stats.grenade.blast_radius_uu - 450.0).abs() < 1e-6);
+        assert!((stats.grenade.fuse_time_s - 1.6).abs() < 1e-6);
+        assert_eq!(stats.grenade.delivery_tag, "Lobbed");
+        assert_eq!(stats.grenade.max_grenades_bonus, 0);
+
+        assert_eq!(stats.gun_damage_bonus, 0.0);
+        assert_eq!(stats.fire_rate_bonus, 0.0);
+        assert_eq!(stats.reload_speed_bonus, 0.0);
+        assert_eq!(stats.cooldown_rate_bonus, 0.0);
+        assert_eq!(stats.max_health_bonus, 0.0);
+        assert_eq!(stats.max_health_flat_bonus, 0.0);
+        assert_eq!(stats.melee_damage_bonus, 0.0);
+        assert_eq!(stats.elemental_damage_bonus, 0.0);
+        assert_eq!(stats.elemental_effect_chance_bonus, 0.0);
+        assert_eq!(stats.critical_damage_bonus, 0.0);
+        assert_eq!(stats.ammo_pool_bonus, 0.0);
+        assert!(stats.class_mod_skill_bonuses.is_empty());
+    }
+
+    #[test]
+    fn starter_maliwan_grenade_defaults_to_lobbed_shock_1_6s_450_uu() {
+        let maliwan_grenade = synthetic_gear(
+            10,
+            GearSlotKind::GrenadeMod,
+            "Toy Maliwan Grenade",
+            "Maliwan",
+            vec![GearStatRow::new("damage", "Grenade Damage", 220.0, "220", 0, Some(true))],
+            None,
+            None,
+        );
+        let stats = EquippedGearCombatStats::from_equipped_slots(None, Some(&maliwan_grenade), None, None);
+        assert!((stats.grenade.damage - 220.0).abs() < 1e-5);
+        assert_eq!(stats.grenade.delivery_tag, "Lobbed");
+        assert_eq!(stats.grenade.element_name, "Shock");
+        assert!((stats.grenade.fuse_time_s - 1.6).abs() < 1e-5);
+        assert!((stats.grenade.blast_radius_uu - 450.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn full_four_slot_gear_aggregation_reads_all_stats_and_class_mod_skills() {
+        let shield = synthetic_gear(
+            101,
+            GearSlotKind::Shield,
+            "Toy Grounded Amp Shield",
+            "Hyperion",
+            vec![
+                GearStatRow::new("capacity", "Capacity", 640.0, "640", 0, Some(true)),
+                GearStatRow::new("rechargerate", "Recharge Rate", 120.0, "120", 0, Some(true)),
+                GearStatRow::new("rechargedelay", "Recharge Delay", 2.6, "2.6", 1, Some(false)),
+                GearStatRow::new("ampdamage", "Amp Shot Damage", 185.0, "185", 0, Some(true)),
+                GearStatRow::new("ampdrain", "Amp Shot Drain", 60.0, "60", 0, Some(false)),
+                GearStatRow::new("maxhealth", "Max Health", 55.0, "+55", 0, Some(true)),
+            ],
+            Some("Grants Shock immunity."),
+            Some("shock"),
+        );
+        let grenade = synthetic_gear(
+            102,
+            GearSlotKind::GrenadeMod,
+            "Toy Longbow Corrosive Burst",
+            "Maliwan",
+            vec![
+                GearStatRow::new("damage", "Grenade Damage", 350.0, "350", 0, Some(true)),
+                GearStatRow::new("blastradius", "Blast Radius", 480.0, "480", 0, Some(true)),
+                GearStatRow::new("fusetime", "Fuse Time", 0.9, "0.9", 1, Some(false)),
+            ],
+            None,
+            Some("corrosive"),
+        );
+        let class_mod = synthetic_gear(
+            103,
+            GearSlotKind::ClassMod,
+            "Toy Tactician Mod",
+            "Maliwan",
+            vec![
+                GearStatRow::new("cooldownrate", "Team Cooldown Rate", 18.0, "+18%", 0, Some(true)),
+                GearStatRow::new("weapondamage", "Gun Damage", 12.0, "+12%", 0, Some(true)),
+                GearStatRow::new("firerate", "Fire Rate", 9.0, "+9%", 0, Some(true)),
+                GearStatRow::new("reloadspeed", "Reload Speed", 15.0, "+15%", 0, Some(true)),
+                GearStatRow::new("critdamage", "Critical Damage", 20.0, "+20%", 0, Some(true)),
+                GearStatRow::new("alpha", "ToyAlpha Skill", 3.0, "+3", 0, Some(true)),
+                GearStatRow::new("beta", "ToyBeta Skill", 2.0, "+2", 0, Some(true)),
+            ],
+            None,
+            None,
+        );
+        let relic = synthetic_gear(
+            104,
+            GearSlotKind::Relic,
+            "Toy Multi-Stat Relic",
+            "Eridian",
+            vec![
+                GearStatRow::new("cooldownrate", "Action Skill Cooldown", 14.5, "+14.5%", 1, Some(true)),
+                GearStatRow::new("maxhealth", "Max Health", 25.0, "+25%", 0, Some(true)),
+                GearStatRow::new("meleedamage", "Melee Damage", 16.0, "+16%", 0, Some(true)),
+                GearStatRow::new("firedamage", "Incendiary Bonus", 22.0, "+22%", 0, Some(true)),
+                GearStatRow::new("maxammo", "Max Ammo", 35.0, "+35%", 0, Some(true)),
+                GearStatRow::new("maxgrenades", "Max Grenades", 2.0, "+2", 0, Some(true)),
+            ],
+            None,
+            None,
+        );
+
+        let equipped = [Some(shield), Some(grenade), Some(class_mod), Some(relic)];
+        let stats = EquippedGearCombatStats::from_equipped_cards(&equipped);
+
+        assert!((stats.shield.capacity - 640.0).abs() < 1e-4);
+        assert!((stats.shield.recharge_rate - 120.0).abs() < 1e-4);
+        assert!((stats.shield.recharge_delay_s - 2.6).abs() < 1e-4);
+        assert_eq!(stats.shield.elemental_resist_name.as_deref(), Some("Shock"));
+        assert_eq!(
+            stats.shield.special,
+            ShieldSpecialKind::Amp { amp_damage: 185.0, amp_drain: 60.0 }
+        );
+
+        assert!((stats.grenade.damage - 350.0).abs() < 1e-4);
+        assert!((stats.grenade.blast_radius_uu - 480.0).abs() < 1e-4);
+        assert!((stats.grenade.fuse_time_s - 0.9).abs() < 1e-4);
+        assert_eq!(stats.grenade.element_name, "Corrosive");
+        assert_eq!(stats.grenade.delivery_tag, "Longbow");
+        assert_eq!(stats.grenade.max_grenades_bonus, 2);
+
+        assert!((stats.gun_damage_bonus - 0.12).abs() < 1e-5);
+        assert!((stats.fire_rate_bonus - 0.09).abs() < 1e-5);
+        assert!((stats.reload_speed_bonus - 0.15).abs() < 1e-5);
+        assert!((stats.cooldown_rate_bonus - 0.325).abs() < 1e-5);
+        assert!((stats.max_health_bonus - 0.25).abs() < 1e-5);
+        assert!((stats.max_health_flat_bonus - 55.0).abs() < 1e-5);
+        assert!((stats.melee_damage_bonus - 0.16).abs() < 1e-5);
+        assert!((stats.elemental_damage_bonus - 0.22).abs() < 1e-5);
+        assert!((stats.critical_damage_bonus - 0.20).abs() < 1e-5);
+        assert!((stats.ammo_pool_bonus - 0.35).abs() < 1e-5);
+        assert_eq!(
+            stats.class_mod_skill_bonuses,
+            vec![("ToyAlpha".to_string(), 3), ("ToyBeta".to_string(), 2)]
+        );
+        // Effective health combines base * (1 + 25%) + 55 flat.
+        assert!((stats.effective_max_health(200.0) - 305.0).abs() < 1e-4);
+
+        // Verify InventoryItemCardView parity via from_equipped_card_views.
+        let card_views: [Option<InventoryItemCardView>; 4] = equipped.map(|opt| {
+            opt.map(|g| InventoryItemCardView {
+                id: g.id,
+                is_weapon: false,
+                gear_slot: Some(g.slot),
+                weapon_family: None,
+                title: g.title,
+                manufacturer: g.manufacturer,
+                item_type_label: g.slot.label().to_string(),
+                movie_type_icon: g.slot.movie_type_icon().to_string(),
+                category_header: None,
+                rarity_name: g.rarity_name,
+                rarity_color: g.rarity_color,
+                level: g.level,
+                monetary_value: g.monetary_value,
+                mark: ItemMark::None,
+                equipped: true,
+                active_weapon: false,
+                stats: g
+                    .stats
+                    .into_iter()
+                    .map(|r| InventoryStatRowView {
+                        key: r.key,
+                        label: r.label,
+                        display: r.display,
+                        value: r.value,
+                        pellets: None,
+                        decimals: r.decimals,
+                        higher_is_better: r.higher_is_better,
+                        icon: String::new(),
+                        compare: crate::inventory::CompareArrow::None,
+                    })
+                    .collect(),
+                flavor: g.flavor,
+                element: g.element,
+                fun_stats_markup: g.fun_stats_markup,
+            })
+        });
+        assert_eq!(EquippedGearCombatStats::from_equipped_card_views(&card_views), stats);
+    }
+
+    #[test]
+    fn shield_special_amp_triggers_only_at_full_shield() {
+        let amp_shield = EquippedShieldStats {
+            capacity: 500.0,
+            recharge_rate: 80.0,
+            recharge_delay_s: 3.0,
+            elemental_resist_name: None,
+            special: ShieldSpecialKind::Amp { amp_damage: 210.0, amp_drain: 65.0 },
+        };
+
+        assert_eq!(eval_amp_shot(500.0, 500.0, &amp_shield), (210.0, 65.0));
+        assert_eq!(eval_amp_shot(510.0, 500.0, &amp_shield), (210.0, 65.0));
+        // Even slight damage prevents Amp activation.
+        assert_eq!(eval_amp_shot(499.0, 500.0, &amp_shield), (0.0, 0.0));
+        assert_eq!(eval_amp_shot(0.0, 500.0, &amp_shield), (0.0, 0.0));
+        assert_eq!(eval_amp_shot(0.0, 0.0, &amp_shield), (0.0, 0.0));
+
+        // Zero-drain Amp shield (0.0 drain) still triggers its Amp damage cleanly.
+        let zero_drain = EquippedShieldStats {
+            special: ShieldSpecialKind::Amp { amp_damage: 320.0, amp_drain: 0.0 },
+            ..amp_shield.clone()
+        };
+        assert_eq!(eval_amp_shot(500.0, 500.0, &zero_drain), (320.0, 0.0));
+
+        // Non-Amp shield never triggers Amp.
+        let plain = EquippedShieldStats::default();
+        assert_eq!(eval_amp_shot(500.0, 500.0, &plain), (0.0, 0.0));
+    }
+
+    #[test]
+    fn shield_special_nova_fires_once_on_break_edge() {
+        let nova_shield = EquippedShieldStats {
+            capacity: 400.0,
+            recharge_rate: 60.0,
+            recharge_delay_s: 3.5,
+            elemental_resist_name: None,
+            special: ShieldSpecialKind::Nova {
+                damage: 480.0,
+                radius_uu: 620.0,
+                element_name: "Incendiary".to_string(),
+            },
+        };
+
+        // Crossing > 0 -> 0 triggers once.
+        assert_eq!(
+            eval_shield_break_nova(40.0, 0.0, &nova_shield),
+            Some((480.0, 620.0, "Incendiary"))
+        );
+        // Crossing > 0 -> negative overkill also triggers once.
+        assert_eq!(
+            eval_shield_break_nova(12.0, -25.0, &nova_shield),
+            Some((480.0, 620.0, "Incendiary"))
+        );
+        // Subsequent hits while already depleted MUST NOT re-fire.
+        assert_eq!(eval_shield_break_nova(0.0, 0.0, &nova_shield), None);
+        assert_eq!(eval_shield_break_nova(0.0, -10.0, &nova_shield), None);
+        assert_eq!(eval_shield_break_nova(-5.0, -20.0, &nova_shield), None);
+        // Partial damage or recharging MUST NOT fire.
+        assert_eq!(eval_shield_break_nova(400.0, 120.0, &nova_shield), None);
+        assert_eq!(eval_shield_break_nova(0.0, 80.0, &nova_shield), None);
+
+        // Non-Nova shield never fires Nova.
+        let plain = EquippedShieldStats { capacity: 400.0, ..EquippedShieldStats::default() };
+        assert_eq!(eval_shield_break_nova(50.0, 0.0, &plain), None);
+    }
+
+    #[test]
+    fn shield_special_roid_grants_melee_bonus_only_when_depleted() {
+        let roid_shield = EquippedShieldStats {
+            capacity: 300.0,
+            recharge_rate: 40.0,
+            recharge_delay_s: 5.0,
+            elemental_resist_name: None,
+            special: ShieldSpecialKind::Roid { melee_bonus: 275.0 },
+        };
+
+        assert_eq!(eval_roid_melee_bonus(0.0, &roid_shield), 275.0);
+        assert_eq!(eval_roid_melee_bonus(-1.0, &roid_shield), 275.0);
+        assert_eq!(eval_roid_melee_bonus(0.1, &roid_shield), 0.0);
+        assert_eq!(eval_roid_melee_bonus(300.0, &roid_shield), 0.0);
+
+        let plain = EquippedShieldStats::default();
+        assert_eq!(eval_roid_melee_bonus(0.0, &plain), 0.0);
+    }
+
+    #[test]
+    fn shield_card_parser_detects_nova_spike_roid_absorb_and_adaptive_variants() {
+        let nova = synthetic_gear(
+            301,
+            GearSlotKind::Shield,
+            "Toy Fire Nova Shield",
+            "Maliwan",
+            vec![
+                GearStatRow::new("capacity", "Capacity", 300.0, "300", 0, Some(true)),
+                GearStatRow::new("novadamage", "Nova Damage", 420.0, "420", 0, Some(true)),
+                GearStatRow::new("novaradius", "Nova Radius", 610.0, "610", 0, Some(true)),
+            ],
+            None,
+            Some("fire"),
+        );
+        let spike = synthetic_gear(
+            302,
+            GearSlotKind::Shield,
+            "Toy Corrosive Spike Shield",
+            "Maliwan",
+            vec![
+                GearStatRow::new("capacity", "Capacity", 280.0, "280", 0, Some(true)),
+                GearStatRow::new("spikedamage", "Spike Damage", 115.0, "115", 0, Some(true)),
+            ],
+            None,
+            Some("corrosive"),
+        );
+        let roid = synthetic_gear(
+            303,
+            GearSlotKind::Shield,
+            "Toy Maylay Shield",
+            "Bandit",
+            vec![
+                GearStatRow::new("capacity", "Capacity", 260.0, "260", 0, Some(true)),
+                GearStatRow::new("roiddamage", "Roid Damage", 190.0, "190", 0, Some(true)),
+            ],
+            None,
+            None,
+        );
+        let absorb = synthetic_gear(
+            304,
+            GearSlotKind::Shield,
+            "Toy Absorb Shield",
+            "Vladof",
+            vec![
+                GearStatRow::new("capacity", "Capacity", 310.0, "310", 0, Some(true)),
+                GearStatRow::new("absorbchance", "Absorb Chance", 32.0, "32%", 0, Some(true)),
+            ],
+            None,
+            None,
+        );
+        let adaptive = synthetic_gear(
+            305,
+            GearSlotKind::Shield,
+            "Toy Adaptive Shield",
+            "Anshin",
+            vec![GearStatRow::new("capacity", "Capacity", 340.0, "340", 0, Some(true))],
+            Some("Grants elemental resistance to the last damage type taken."),
+            None,
+        );
+
+        let nova_s = EquippedGearCombatStats::from_equipped_slots(Some(&nova), None, None, None).shield;
+        assert_eq!(
+            nova_s.special,
+            ShieldSpecialKind::Nova {
+                damage: 420.0,
+                radius_uu: 610.0,
+                element_name: "Incendiary".to_string(),
+            }
+        );
+        let spike_s = EquippedGearCombatStats::from_equipped_slots(Some(&spike), None, None, None).shield;
+        assert_eq!(
+            spike_s.special,
+            ShieldSpecialKind::Spike { damage: 115.0, element_name: "Corrosive".to_string() }
+        );
+        let roid_s = EquippedGearCombatStats::from_equipped_slots(Some(&roid), None, None, None).shield;
+        assert_eq!(roid_s.special, ShieldSpecialKind::Roid { melee_bonus: 190.0 });
+        let absorb_s = EquippedGearCombatStats::from_equipped_slots(Some(&absorb), None, None, None).shield;
+        assert_eq!(absorb_s.special, ShieldSpecialKind::Absorb { absorb_chance: 0.32 });
+        let adaptive_s = EquippedGearCombatStats::from_equipped_slots(Some(&adaptive), None, None, None).shield;
+        assert_eq!(adaptive_s.elemental_resist_name.as_deref(), Some("Adaptive"));
+        assert_eq!(adaptive_s.special, ShieldSpecialKind::None);
+    }
+
+    #[test]
+    fn badass_rank_toggle_and_diminishing_returns_curve_and_gear_combination() {
+        let mut bar = BadassRankProfile::default();
+        assert!(bar.enabled);
+        assert_eq!(bar.effective_bonus_fraction(BadassStat::GunDamage), 0.0);
+
+        // Verify strict monotonic growth with strictly diminishing marginal gains per token.
+        let mut prev_total = 0.0_f32;
+        let mut prev_delta = f32::INFINITY;
+        for step in 1..=12u32 {
+            let total = bar.spend_token(BadassStat::GunDamage);
+            let expected = pow_f64(f64::from(step), BADASS_DIMINISHING_RETURNS_EXPONENT) as f32;
+            assert!(
+                (total - expected).abs() < 1e-4,
+                "token {step}: got {total}, expected {expected}"
+            );
+            let delta = total - prev_total;
+            assert!(total > prev_total, "total must grow monotonically at token {step}");
+            assert!(delta > 0.0 && delta < prev_delta, "marginal gain must diminish at token {step}");
+            prev_total = total;
+            prev_delta = delta;
+        }
+        assert_eq!(bar.tokens_invested(BadassStat::GunDamage), 12);
+
+        // Spend tokens into the remaining 9 stats too.
+        for stat in BadassStat::ALL {
+            if stat != BadassStat::GunDamage {
+                let pct = bar.spend_token(stat);
+                assert!((pct - 1.0).abs() < 1e-5, "{stat:?} first token should yield 1.0%");
+                assert!((bar.effective_bonus_fraction(stat) - 0.01).abs() < 1e-6);
+            }
+        }
+
+        let base_gear = EquippedGearCombatStats {
+            shield: EquippedShieldStats {
+                capacity: 500.0,
+                recharge_rate: 100.0,
+                recharge_delay_s: 3.0,
+                elemental_resist_name: None,
+                special: ShieldSpecialKind::None,
+            },
+            grenade: EquippedGrenadeStats {
+                damage: 200.0,
+                ..EquippedGrenadeStats::default()
+            },
+            gun_damage_bonus: 0.10,
+            fire_rate_bonus: 0.05,
+            reload_speed_bonus: 0.08,
+            max_health_bonus: 0.15,
+            melee_damage_bonus: 0.12,
+            elemental_effect_chance_bonus: 0.04,
+            critical_damage_bonus: 0.20,
+            ..EquippedGearCombatStats::default()
+        };
+
+        let boosted = base_gear.with_badass_rank(&bar);
+        let gun_bar_frac = bar.effective_bonus_fraction(BadassStat::GunDamage);
+        assert!((boosted.gun_damage_bonus - (0.10 + gun_bar_frac)).abs() < 1e-5);
+        assert!((boosted.fire_rate_bonus - 0.06).abs() < 1e-5);
+        assert!((boosted.reload_speed_bonus - 0.09).abs() < 1e-5);
+        assert!((boosted.max_health_bonus - 0.16).abs() < 1e-5);
+        assert!((boosted.melee_damage_bonus - 0.13).abs() < 1e-5);
+        assert!((boosted.elemental_effect_chance_bonus - 0.05).abs() < 1e-5);
+        assert!((boosted.critical_damage_bonus - 0.21).abs() < 1e-5);
+        assert!((boosted.shield.capacity - 505.0).abs() < 1e-3);
+        assert!((boosted.shield.recharge_rate - 101.0).abs() < 1e-3);
+        assert!((boosted.grenade.damage - 202.0).abs() < 1e-3);
+
+        // Disabling Badass Rank zeros every effective bonus fraction and returns unboosted gear stats.
+        bar.enabled = false;
+        for stat in BadassStat::ALL {
+            assert_eq!(bar.effective_bonus_fraction(stat), 0.0);
+        }
+        assert_eq!(base_gear.with_badass_rank(&bar), base_gear);
+    }
+
+    #[test]
+    fn nan_inf_and_negative_inputs_are_sanitized_everywhere() {
+        let bad_shield = synthetic_gear(
+            201,
+            GearSlotKind::Shield,
+            "Toy Broken Shield",
+            "Hyperion",
+            vec![
+                GearStatRow::new("capacity", "Capacity", f32::NAN, "NaN", 0, Some(true)),
+                GearStatRow::new("rechargerate", "Recharge Rate", f32::INFINITY, "Inf", 0, Some(true)),
+                GearStatRow::new("rechargedelay", "Recharge Delay", f32::NEG_INFINITY, "-Inf", 1, Some(false)),
+                GearStatRow::new("ampdamage", "Amp Shot Damage", f32::NAN, "NaN", 0, Some(true)),
+                GearStatRow::new("ampdrain", "Amp Shot Drain", f32::INFINITY, "Inf", 0, Some(false)),
+                GearStatRow::new("maxhealth", "Max Health", f32::NAN, "NaN", 0, Some(true)),
+            ],
+            None,
+            None,
+        );
+        let bad_grenade = synthetic_gear(
+            202,
+            GearSlotKind::GrenadeMod,
+            "Toy Broken Grenade",
+            "Torgue",
+            vec![
+                GearStatRow::new("damage", "Grenade Damage", f32::INFINITY, "Inf", 0, Some(true)),
+                GearStatRow::new("blastradius", "Blast Radius", f32::NAN, "NaN", 0, Some(true)),
+                GearStatRow::new("fusetime", "Fuse Time", f32::NEG_INFINITY, "-Inf", 1, Some(false)),
+            ],
+            None,
+            None,
+        );
+        let bad_mod = synthetic_gear(
+            203,
+            GearSlotKind::ClassMod,
+            "Toy Broken Mod",
+            "Bandit",
+            vec![
+                GearStatRow::new("weapondamage", "Gun Damage", f32::NAN, "+NaN%", 0, Some(true)),
+                GearStatRow::new("firerate", "Fire Rate", f32::INFINITY, "+Inf%", 0, Some(true)),
+                GearStatRow::new("cooldownrate", "Cooldown Rate", -9999.0, "-9999%", 0, Some(true)),
+                GearStatRow::new("badskill", "BadSkill Skill", f32::NAN, "NaN", 0, Some(true)),
+            ],
+            None,
+            None,
+        );
+
+        let parsed = EquippedGearCombatStats::from_equipped_slots(
+            Some(&bad_shield),
+            Some(&bad_grenade),
+            Some(&bad_mod),
+            None,
+        );
+        assert!(parsed.shield.capacity.is_finite() && parsed.shield.capacity == 0.0);
+        assert!(parsed.shield.recharge_rate.is_finite() && parsed.shield.recharge_rate == 0.0);
+        assert!(parsed.shield.recharge_delay_s.is_finite() && parsed.shield.recharge_delay_s == 0.0);
+        assert!(parsed.grenade.damage.is_finite() && parsed.grenade.damage == 0.0);
+        assert!(parsed.grenade.blast_radius_uu.is_finite() && (parsed.grenade.blast_radius_uu - 450.0).abs() < 1e-6);
+        assert!(parsed.grenade.fuse_time_s.is_finite() && (parsed.grenade.fuse_time_s - 1.6).abs() < 1e-6);
+        assert!(parsed.gun_damage_bonus.is_finite() && parsed.gun_damage_bonus == 0.0);
+        assert!(parsed.fire_rate_bonus.is_finite() && parsed.fire_rate_bonus == 0.0);
+        assert!(parsed.cooldown_rate_bonus.is_finite() && parsed.cooldown_rate_bonus >= MIN_GEAR_BONUS_FRACTION);
+        assert!(parsed.max_health_flat_bonus.is_finite() && parsed.max_health_flat_bonus == 0.0);
+        assert!(parsed.class_mod_skill_bonuses.is_empty());
+
+        // BadassRankProfile with NaN/Inf/negative values sanitizes cleanly.
+        let mut bad_bar = BadassRankProfile {
+            enabled: true,
+            rank: 42,
+            tokens_spent: BadassStatTokens {
+                gun_damage_pct: f32::NAN,
+                fire_rate_pct: f32::INFINITY,
+                reload_speed_pct: f32::NEG_INFINITY,
+                shield_capacity_pct: -25.0,
+                shield_recharge_rate_pct: 99_999.0,
+                max_health_pct: f32::NAN,
+                elemental_effect_chance_pct: f32::INFINITY,
+                melee_damage_pct: -10.0,
+                grenade_damage_pct: f32::NAN,
+                critical_damage_pct: 50_000.0,
+            },
+        };
+        assert_eq!(bad_bar.effective_bonus_fraction(BadassStat::GunDamage), 0.0);
+        assert_eq!(bad_bar.effective_bonus_fraction(BadassStat::FireRate), 0.0);
+        assert_eq!(bad_bar.effective_bonus_fraction(BadassStat::ReloadSpeed), 0.0);
+        assert_eq!(bad_bar.effective_bonus_fraction(BadassStat::ShieldCapacity), 0.0);
+        assert_eq!(
+            bad_bar.effective_bonus_fraction(BadassStat::ShieldRechargeRate),
+            MAX_BADASS_BONUS_FRACTION
+        );
+        assert_eq!(
+            bad_bar.effective_bonus_fraction(BadassStat::CriticalDamage),
+            MAX_BADASS_BONUS_FRACTION
+        );
+        // Spending a token on a previously NaN stat recovers cleanly to token 1 (1.0%).
+        assert!((bad_bar.spend_token(BadassStat::GunDamage) - 1.0).abs() < 1e-5);
+
+        let combined = parsed.with_badass_rank(&bad_bar);
+        assert!(combined.gun_damage_bonus.is_finite());
+        assert!(combined.critical_damage_bonus.is_finite());
+        assert!(combined.effective_max_health(f32::NAN).is_finite());
+
+        // Runtime helpers reject NaN / Inf cleanly.
+        let nan_amp = EquippedShieldStats {
+            capacity: 100.0,
+            special: ShieldSpecialKind::Amp { amp_damage: f32::NAN, amp_drain: f32::INFINITY },
+            ..EquippedShieldStats::default()
+        };
+        assert_eq!(eval_amp_shot(f32::NAN, 100.0, &nan_amp), (0.0, 0.0));
+        assert_eq!(eval_amp_shot(100.0, f32::INFINITY, &nan_amp), (0.0, 0.0));
+        assert_eq!(eval_amp_shot(100.0, 100.0, &nan_amp), (0.0, 0.0));
+
+        let nan_nova = EquippedShieldStats {
+            capacity: 100.0,
+            special: ShieldSpecialKind::Nova {
+                damage: f32::INFINITY,
+                radius_uu: f32::NAN,
+                element_name: "Shock".to_string(),
+            },
+            ..EquippedShieldStats::default()
+        };
+        assert_eq!(eval_shield_break_nova(f32::NAN, 0.0, &nan_nova), None);
+        assert_eq!(eval_shield_break_nova(10.0, f32::NEG_INFINITY, &nan_nova), None);
+        assert_eq!(eval_shield_break_nova(10.0, 0.0, &nan_nova), None);
+
+        let nan_roid = EquippedShieldStats {
+            capacity: 100.0,
+            special: ShieldSpecialKind::Roid { melee_bonus: f32::INFINITY },
+            ..EquippedShieldStats::default()
+        };
+        assert_eq!(eval_roid_melee_bonus(f32::NAN, &nan_roid), 0.0);
+        assert_eq!(eval_roid_melee_bonus(0.0, &nan_roid), 0.0);
     }
 }
