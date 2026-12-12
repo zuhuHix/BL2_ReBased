@@ -1,21 +1,24 @@
-//! Owner: lane SK1-SIREN-SKILL-TREE-ASSETS. Pure-Rust extraction of Borderlands 2 playable
-//! class skill trees (`SkillTreeDefinition`, `SkillTreeBranchDefinition`, `SkillDefinition`,
-//! `AttributePresentationDefinition`, per-grade attribute math, UTF-16 `.int` localization,
-//! PC key-alias expansion, and icon/portrait `GFxUI.SwfMovie` conversion).
+//! Owner: lanes SK1-SIREN-SKILL-TREE-ASSETS & WC1-MULTI-VAULT-HUNTER-SKILL-TREES. Pure-Rust
+//! extraction of Borderlands 2 playable class skill trees (`SkillTreeDefinition`,
+//! `SkillTreeBranchDefinition`, `SkillDefinition`, `AttributePresentationDefinition`, per-grade
+//! attribute math, UTF-16 `.int` localization, PC key-alias expansion, and icon/portrait
+//! `GFxUI.SwfMovie` conversion) for all 6 playable Vault Hunter classes.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Clean-room pure-Rust port of the project's
 //! `tools/prepare_skill_tree.py`, `tools/skill_stats.py`, and `tools/weapon_recipe.py`
-//! (`attribute_value` / `formula_value`). Reads the player's own installed Borderlands 2 packages
-//! at runtime; no game-derived strings, tables, or colour palettes are embedded in this module
-//! (`AGENTS.md` rule 1).
+//! (`attribute_value` / `formula_value`), generalized to all 6 playable Vault Hunter classes.
+//! Reads the player's own installed Borderlands 2 packages at runtime; no game-derived strings,
+//! tables, or colour palettes are embedded in this module (`AGENTS.md` rule 1).
 //!
 //! **Verification status (`AGENTS.md` rule 7):**
 //! - Tier column placement (`1 -> [1]`, `2 -> [0, 2]`, `3 -> [0, 1, 2]`), branch child order,
 //!   `BONUS_GRADES = 7`, `[skill]...[-skill]` HTML rewrite with host default gold `#FFD100`,
 //!   fallback key-alias defaults (`Action.ActionSkill -> "F"`, `Action.Melee -> "V"`),
 //!   `SkillEffectDefinitions` / `SkillEffectPresentations` matching, `format_number` rounding and
-//!   sign rules, and `AttributeInitializationData` evaluation are **UNVERIFIED** in the running
-//!   game (observations from local UI traces and native evaluator notes, not Gearbox source).
+//!   sign rules, `AttributeInitializationData` evaluation, and the [`VaultHunterId`] 6-class
+//!   descriptor table / DLC package discovery stand-ins are **UNVERIFIED** in the running game
+//!   (observations from installed packages, local UI traces, and native evaluator notes, not
+//!   Gearbox source).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -172,14 +175,243 @@ pub struct SkillTreeSpec<'a> {
 }
 
 /// Default [`SkillTreeSpec`] for Maya (Siren) in Borderlands 2.
-pub const SIREN_SKILL_TREE_SPEC: SkillTreeSpec<'static> = SkillTreeSpec {
-    tree_path: "GD_Siren_Streaming.SkillTree.SkillTree_Siren",
-    portrait_path: "UI_CharacterPortraits.Siren",
-    skills_loc_stem: "GD_Siren_Skills",
-    class_string_key: "SkillsSirenClassString",
-    skill_package_label: "GD_Siren_Streaming_SF.upk",
-    portrait_package_label: "Startup.upk",
+pub const SIREN_SKILL_TREE_SPEC: SkillTreeSpec<'static> = VaultHunterId::Siren.skill_tree_spec();
+
+/// Playable Borderlands 2 Vault Hunter class identifier (`UNVERIFIED` host stand-in for Phase 6
+/// multi-class skill-tree extraction).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VaultHunterId {
+    Siren,
+    Commando,
+    Gunzerker,
+    Assassin,
+    Mechromancer,
+    Psycho,
+}
+
+struct VaultHunterDescriptor {
+    class_key: &'static str,
+    character_class_path: &'static str,
+    streaming_package_hints: &'static [&'static str],
+    portrait_package_hints: &'static [&'static str],
+    dlc_loc_subpath: Option<&'static str>,
+    spec: SkillTreeSpec<'static>,
+}
+
+const SIREN_DESC: VaultHunterDescriptor = VaultHunterDescriptor {
+    class_key: "siren",
+    character_class_path: "GD_Siren.Character.CharClass_Siren",
+    streaming_package_hints: &["GD_Siren_Streaming_SF.upk"],
+    portrait_package_hints: &["Startup.upk"],
+    dlc_loc_subpath: None,
+    spec: SkillTreeSpec {
+        tree_path: "GD_Siren_Streaming.SkillTree.SkillTree_Siren",
+        portrait_path: "UI_CharacterPortraits.Siren",
+        skills_loc_stem: "GD_Siren_Skills",
+        class_string_key: "SkillsSirenClassString",
+        skill_package_label: "GD_Siren_Streaming_SF.upk",
+        portrait_package_label: "Startup.upk",
+    },
 };
+
+const COMMANDO_DESC: VaultHunterDescriptor = VaultHunterDescriptor {
+    class_key: "soldier",
+    character_class_path: "GD_Soldier.Character.CharClass_Soldier",
+    streaming_package_hints: &["GD_Soldier_Streaming_SF.upk"],
+    portrait_package_hints: &["Startup.upk"],
+    dlc_loc_subpath: None,
+    spec: SkillTreeSpec {
+        tree_path: "GD_Soldier_Streaming.SkillTree.SkillTree_Soldier",
+        portrait_path: "UI_CharacterPortraits.Soldier",
+        skills_loc_stem: "GD_Soldier_Skills",
+        class_string_key: "SkillsSoldierClassString",
+        skill_package_label: "GD_Soldier_Streaming_SF.upk",
+        portrait_package_label: "Startup.upk",
+    },
+};
+
+const GUNZERKER_DESC: VaultHunterDescriptor = VaultHunterDescriptor {
+    class_key: "mercenary",
+    character_class_path: "GD_Mercenary.Character.CharClass_Mercenary",
+    streaming_package_hints: &["GD_Mercenary_Streaming_SF.upk"],
+    portrait_package_hints: &["Startup.upk"],
+    dlc_loc_subpath: None,
+    spec: SkillTreeSpec {
+        tree_path: "GD_Mercenary_Streaming.SkillTree.SkillTree_Mercenary",
+        portrait_path: "UI_CharacterPortraits.Gunzerker",
+        skills_loc_stem: "GD_Mercenary_Skills",
+        class_string_key: "SkillsHeavyClassString",
+        skill_package_label: "GD_Mercenary_Streaming_SF.upk",
+        portrait_package_label: "Startup.upk",
+    },
+};
+
+const ASSASSIN_DESC: VaultHunterDescriptor = VaultHunterDescriptor {
+    class_key: "assassin",
+    character_class_path: "GD_Assassin.Character.CharClass_Assassin",
+    streaming_package_hints: &["GD_Assassin_Streaming_SF.upk"],
+    portrait_package_hints: &["Startup.upk"],
+    dlc_loc_subpath: None,
+    spec: SkillTreeSpec {
+        tree_path: "GD_Assassin_Streaming.SkillTree.SkillTree_Assassin",
+        portrait_path: "UI_CharacterPortraits.Assassin",
+        skills_loc_stem: "GD_Assassin_Skills",
+        class_string_key: "SkillsHunterClassString",
+        skill_package_label: "GD_Assassin_Streaming_SF.upk",
+        portrait_package_label: "Startup.upk",
+    },
+};
+
+const MECHROMANCER_DESC: VaultHunterDescriptor = VaultHunterDescriptor {
+    class_key: "mechromancer",
+    character_class_path: "GD_Tulip_Mechromancer.Character.CharClass_Mechromancer",
+    streaming_package_hints: &[
+        "GD_Tulip_Mechro_Streaming_SF.upk",
+        "DLC/Tulip/Compat/Content/GD_Tulip_Mechro_Streaming_SF.upk",
+    ],
+    portrait_package_hints: &[
+        "Tulip_Startup_SF.upk",
+        "DLC/Tulip/Compat/Content/Tulip_Startup_SF.upk",
+    ],
+    dlc_loc_subpath: Some("DLC/Tulip/Compat/Localization/INT"),
+    spec: SkillTreeSpec {
+        tree_path: "GD_Tulip_Mechro_Streaming.SkillTree.SkillTree_Mechromancer",
+        portrait_path: "UI_Tulip_CharacterPortraits.Mechromancer",
+        skills_loc_stem: "GD_Tulip_Mechromancer_Skills",
+        class_string_key: "SkillsMechromancerClassString",
+        skill_package_label: "GD_Tulip_Mechro_Streaming_SF.upk",
+        portrait_package_label: "Tulip_Startup_SF.upk",
+    },
+};
+
+const PSYCHO_DESC: VaultHunterDescriptor = VaultHunterDescriptor {
+    class_key: "psycho",
+    character_class_path: "GD_Lilac_PlayerClass.Character.CharClass_LilacPlayerClass",
+    streaming_package_hints: &[
+        "GD_Lilac_Psycho_Streaming_SF.upk",
+        "DLC/Lilac/Compat/Content/GD_Lilac_Psycho_Streaming_SF.upk",
+    ],
+    portrait_package_hints: &[
+        "Lilac_Startup_SF.upk",
+        "DLC/Lilac/Compat/Content/Lilac_Startup_SF.upk",
+    ],
+    dlc_loc_subpath: Some("DLC/Lilac/Compat/Localization/INT"),
+    spec: SkillTreeSpec {
+        tree_path: "GD_Lilac_Psycho_Streaming.SkillTree.SkillTree_LilacPlayerClass",
+        portrait_path: "UI_Lilac_CharacterPortraits.Psycho",
+        skills_loc_stem: "GD_Lilac_SkillsBase",
+        class_string_key: "SkillsPsychoClassString",
+        skill_package_label: "GD_Lilac_Psycho_Streaming_SF.upk",
+        portrait_package_label: "Lilac_Startup_SF.upk",
+    },
+};
+
+impl VaultHunterId {
+    /// All 6 playable Borderlands 2 Vault Hunters in canonical deterministic order.
+    pub const ALL: &'static [VaultHunterId] = &[
+        Self::Siren,
+        Self::Commando,
+        Self::Gunzerker,
+        Self::Assassin,
+        Self::Mechromancer,
+        Self::Psycho,
+    ];
+
+    const fn descriptor(self) -> &'static VaultHunterDescriptor {
+        match self {
+            Self::Siren => &SIREN_DESC,
+            Self::Commando => &COMMANDO_DESC,
+            Self::Gunzerker => &GUNZERKER_DESC,
+            Self::Assassin => &ASSASSIN_DESC,
+            Self::Mechromancer => &MECHROMANCER_DESC,
+            Self::Psycho => &PSYCHO_DESC,
+        }
+    }
+
+    /// Lowercase internal UE3 class key (`"siren"`, `"soldier"`, `"mercenary"`, `"assassin"`,
+    /// `"mechromancer"`, `"psycho"`).
+    pub const fn class_key(self) -> &'static str {
+        self.descriptor().class_key
+    }
+
+    /// UE3 `WillowGame.PlayerClassDefinition` export path (`UNVERIFIED` in the running game;
+    /// observed in `Startup.upk`, `Tulip_Startup_SF.upk`, and `Lilac_Startup_SF.upk`).
+    pub const fn character_class_path(self) -> &'static str {
+        self.descriptor().character_class_path
+    }
+
+    /// UE3 `WillowGame.SkillTreeDefinition` export path (`UNVERIFIED` in the running game;
+    /// observed in each class's streaming `.upk`).
+    pub const fn skill_tree_def_path(self) -> &'static str {
+        self.descriptor().spec.tree_path
+    }
+
+    /// Streaming `.upk` filename / relative DLC package hints searched under `cooked_dir` and
+    /// discovered DLC content roots (`UNVERIFIED` host stand-in).
+    pub const fn streaming_package_hints(self) -> &'static [&'static str] {
+        self.descriptor().streaming_package_hints
+    }
+
+    /// Complete [`SkillTreeSpec`] for this Vault Hunter (`UNVERIFIED` host stand-in).
+    pub const fn skill_tree_spec(self) -> SkillTreeSpec<'static> {
+        let s = &self.descriptor().spec;
+        SkillTreeSpec {
+            tree_path: s.tree_path,
+            portrait_path: s.portrait_path,
+            skills_loc_stem: s.skills_loc_stem,
+            class_string_key: s.class_string_key,
+            skill_package_label: s.skill_package_label,
+            portrait_package_label: s.portrait_package_label,
+        }
+    }
+
+    /// Whether this class ships in an optional DLC package rather than base `CookedPCConsole`.
+    pub const fn is_dlc(self) -> bool {
+        self.descriptor().dlc_loc_subpath.is_some()
+    }
+
+    /// Resolves a character name, class title, internal class key, or full UE3 class/tree path
+    /// case-insensitively (`UNVERIFIED` host stand-in).
+    pub fn from_class_hint(hint: &str) -> Option<Self> {
+        let key = hint.trim().to_ascii_lowercase();
+        match key.as_str() {
+            "maya"
+            | "siren"
+            | "gd_siren.character.charclass_siren"
+            | "gd_siren_streaming.skilltree.skilltree_siren" => Some(Self::Siren),
+            "axton"
+            | "soldier"
+            | "commando"
+            | "gd_soldier.character.charclass_soldier"
+            | "gd_soldier_streaming.skilltree.skilltree_soldier" => Some(Self::Commando),
+            "salvador"
+            | "mercenary"
+            | "gunzerker"
+            | "gd_mercenary.character.charclass_mercenary"
+            | "gd_mercenary_streaming.skilltree.skilltree_mercenary" => Some(Self::Gunzerker),
+            "zer0"
+            | "zero"
+            | "assassin"
+            | "gd_assassin.character.charclass_assassin"
+            | "gd_assassin_streaming.skilltree.skilltree_assassin" => Some(Self::Assassin),
+            "gaige"
+            | "mechromancer"
+            | "mechro"
+            | "gd_tulip_mechromancer.character.charclass_mechromancer"
+            | "gd_tulip_mechro_streaming.skilltree.skilltree_mechromancer" => {
+                Some(Self::Mechromancer)
+            }
+            "krieg"
+            | "psycho"
+            | "gd_lilac_playerclass.character.charclass_lilacplayerclass"
+            | "gd_lilac_psycho_streaming.skilltree.skilltree_lilacplayerclass" => {
+                Some(Self::Psycho)
+            }
+            _ => None,
+        }
+    }
+}
 
 // ------------------------------------------------------------------------------------------------ Property decoding & schema
 
@@ -379,6 +611,12 @@ struct IntTable {
 
 impl IntTable {
     fn load_dir(dir: &Path) -> Result<Self, SwfMovieError> {
+        let mut table = Self::default();
+        table.merge_dir(dir)?;
+        Ok(table)
+    }
+
+    fn merge_dir(&mut self, dir: &Path) -> Result<(), SwfMovieError> {
         let entries = std::fs::read_dir(dir).map_err(|e| SwfMovieError::Io {
             path: dir.display().to_string(),
             message: e.to_string(),
@@ -416,16 +654,15 @@ impl IntTable {
             ap.cmp(&bp).then_with(|| an.cmp(&bn))
         });
 
-        let mut table = Self::default();
         for path in files {
             let raw = std::fs::read(&path).map_err(|e| SwfMovieError::Io {
                 path: path.display().to_string(),
                 message: e.to_string(),
             })?;
             let raw_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            table.insert_bytes(raw_stem, &raw);
+            self.insert_bytes(raw_stem, &raw);
         }
-        Ok(table)
+        Ok(())
     }
 
     fn insert_bytes(&mut self, raw_stem: &str, raw: &[u8]) {
@@ -996,8 +1233,7 @@ fn compute_skill_lines(
         };
 
         let key = localization_key(pres_path, &resolver.packages[pres_pkg].classes);
-        let text = ints
-            .get(skills_loc_stem, &key, "Description")
+        let text = lookup_object_int(ints, skills_loc_stem, pres_path, &key, "Description")
             .or_else(|| flags.get_str("Description"))
             .unwrap_or("")
             .to_string();
@@ -1109,6 +1345,29 @@ struct ExtractContext<'a> {
     notes: Vec<String>,
 }
 
+/// Looks up a localized field for `object_path` first in `primary_stem` (matching explicit
+/// [`SkillTreeSpec::skills_loc_stem`]), then falling back to the object's own leading UE3 package
+/// stem (supporting classes like Psycho whose branches live across multiple `.int` files).
+fn lookup_object_int<'a>(
+    ints: &'a IntTable,
+    primary_stem: &str,
+    object_path: &str,
+    section: &str,
+    key: &str,
+) -> Option<&'a str> {
+    if !primary_stem.is_empty()
+        && let Some(val) = ints.get(primary_stem, section, key)
+    {
+        return Some(val);
+    }
+    if let Some((pkg_stem, _)) = object_path.split_once('.')
+        && !pkg_stem.eq_ignore_ascii_case(primary_stem)
+    {
+        return ints.get(pkg_stem, section, key);
+    }
+    None
+}
+
 fn extract_skill_node(
     skill_path: &str,
     cell: u8,
@@ -1136,17 +1395,25 @@ fn extract_skill_node(
     )?;
 
     let loc_key = localization_key(skill_path, &resolver.packages[0].classes);
-    let name = ctx
-        .ints
-        .get(ctx.spec.skills_loc_stem, &loc_key, "SkillName")
-        .or_else(|| props.get_str("SkillName"))
-        .unwrap_or("")
-        .to_string();
-    let raw_desc = ctx
-        .ints
-        .get(ctx.spec.skills_loc_stem, &loc_key, "SkillDescription")
-        .or_else(|| props.get_str("SkillDescription"))
-        .unwrap_or("");
+    let name = lookup_object_int(
+        ctx.ints,
+        ctx.spec.skills_loc_stem,
+        skill_path,
+        &loc_key,
+        "SkillName",
+    )
+    .or_else(|| props.get_str("SkillName"))
+    .unwrap_or("")
+    .to_string();
+    let raw_desc = lookup_object_int(
+        ctx.ints,
+        ctx.spec.skills_loc_stem,
+        skill_path,
+        &loc_key,
+        "SkillDescription",
+    )
+    .or_else(|| props.get_str("SkillDescription"))
+    .unwrap_or("");
     let description_html = format_description_html(raw_desc, ctx.aliases);
 
     let kill_skill = props.get_str("SkillType") == Some("SKILL_TYPE_Kill");
@@ -1199,39 +1466,74 @@ pub fn extract_skill_tree_bundle_from_packages(
     extra_key_map: Option<&str>,
     spec: &SkillTreeSpec<'_>,
 ) -> Result<SkillTreeBundle, SwfMovieError> {
+    let ints = match loc_dir {
+        Some(dir) if dir.is_dir() => IntTable::load_dir(dir)?,
+        _ => IntTable::default(),
+    };
     let swf_loc_map = match loc_dir {
         Some(dir) if dir.is_dir() => swf_movie::load_localization(dir)?,
         _ => BTreeMap::new(),
     };
     extract_skill_tree_bundle_inner(
         skill_package,
-        startup_package,
+        &[startup_package],
+        Some(startup_package),
         tfc_root,
-        loc_dir,
+        &ints,
         (!swf_loc_map.is_empty()).then_some(&swf_loc_map),
         extra_key_map,
         spec,
     )
 }
 
+/// Extracts a skill tree bundle from a single already-loaded [`Package`] at `tree_def_path`
+/// without requiring a separate `Startup.upk` portrait package or on-disk localization files.
+///
+/// Useful for synthetic `PackageBuilder` unit tests and single-package inspection of any Vault
+/// Hunter's `SkillTreeDefinition`.
+pub fn extract_skill_tree_from_package(
+    pkg: &Package,
+    tree_def_path: &str,
+) -> Result<SkillTreeBundle, SwfMovieError> {
+    let spec = SkillTreeSpec {
+        tree_path: tree_def_path,
+        portrait_path: "",
+        skills_loc_stem: "",
+        class_string_key: "",
+        skill_package_label: &pkg.name,
+        portrait_package_label: "",
+    };
+    extract_skill_tree_bundle_inner(
+        pkg,
+        &[],
+        None,
+        Path::new("."),
+        &IntTable::default(),
+        None,
+        None,
+        &spec,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn extract_skill_tree_bundle_inner(
     skill_package: &Package,
-    startup_package: &Package,
+    extra_packages: &[&Package],
+    portrait_package: Option<&Package>,
     tfc_root: &Path,
-    loc_dir: Option<&Path>,
+    ints: &IntTable,
     swf_loc: Option<&BTreeMap<String, String>>,
     extra_key_map: Option<&str>,
     spec: &SkillTreeSpec<'_>,
 ) -> Result<SkillTreeBundle, SwfMovieError> {
-    let ints = match loc_dir {
-        Some(dir) if dir.is_dir() => IntTable::load_dir(dir)?,
-        _ => IntTable::default(),
-    };
-    let aliases = build_key_aliases(extra_key_map, &ints);
+    let aliases = build_key_aliases(extra_key_map, ints);
 
-    let indexed_skill = IndexedPackage::new(skill_package)?;
-    let indexed_startup = IndexedPackage::new(startup_package)?;
-    let mut resolver = Resolver::new(vec![indexed_skill, indexed_startup]);
+    let mut indexed_packages = Vec::with_capacity(1 + extra_packages.len());
+    indexed_packages.push(IndexedPackage::new(skill_package)?);
+    for pkg in extra_packages {
+        indexed_packages.push(IndexedPackage::new(pkg)?);
+    }
+    let mut resolver = Resolver::new(indexed_packages);
 
     let tree_props = resolver.packages[0]
         .props_by_path(spec.tree_path)?
@@ -1285,7 +1587,7 @@ fn extract_skill_tree_bundle_inner(
 
     let mut ctx = ExtractContext {
         tfc_root,
-        ints: &ints,
+        ints,
         swf_loc,
         aliases: &aliases,
         spec,
@@ -1310,11 +1612,16 @@ fn extract_skill_tree_bundle_inner(
             continue;
         };
         let branch_loc_key = localization_key(branch_path, &resolver.packages[0].classes);
-        let branch_name = ints
-            .get(spec.skills_loc_stem, &branch_loc_key, "BranchName")
-            .or_else(|| branch_props.get_str("BranchName"))
-            .unwrap_or("")
-            .to_string();
+        let branch_name = lookup_object_int(
+            ints,
+            spec.skills_loc_stem,
+            branch_path,
+            &branch_loc_key,
+            "BranchName",
+        )
+        .or_else(|| branch_props.get_str("BranchName"))
+        .unwrap_or("")
+        .to_string();
 
         let mut tiers = Vec::new();
         for tier_val in branch_props.get_array("Tiers") {
@@ -1351,26 +1658,36 @@ fn extract_skill_tree_bundle_inner(
         });
     }
 
-    // Convert character portrait SwfMovie from Startup.upk.
-    let portrait_swf = convert_package_movie(
-        startup_package,
-        spec.portrait_path,
-        tfc_root,
-        swf_loc,
-        None,
-    )?;
-    let portrait_vpath = movie_virtual_path(spec.portrait_path);
-    ctx.virtual_assets
-        .insert(portrait_vpath.clone(), portrait_swf.bytes);
-    ctx.movies.push(MovieConvertSummary {
-        virtual_path: portrait_vpath,
-        export_path: spec.portrait_path.to_string(),
-        source_package: spec.portrait_package_label.to_string(),
-        report: portrait_swf.report,
-    });
+    // Convert character portrait SwfMovie when a portrait package and export path are provided.
+    let portrait_url = if let Some(port_pkg) = portrait_package
+        && !spec.portrait_path.is_empty()
+    {
+        let portrait_swf = convert_package_movie(
+            port_pkg,
+            spec.portrait_path,
+            tfc_root,
+            swf_loc,
+            None,
+        )?;
+        let portrait_vpath = movie_virtual_path(spec.portrait_path);
+        ctx.virtual_assets
+            .insert(portrait_vpath.clone(), portrait_swf.bytes);
+        ctx.movies.push(MovieConvertSummary {
+            virtual_path: portrait_vpath,
+            export_path: spec.portrait_path.to_string(),
+            source_package: spec.portrait_package_label.to_string(),
+            report: portrait_swf.report,
+        });
+        movie_url(spec.portrait_path)
+    } else {
+        String::new()
+    };
 
     // Gather localized UI strings from WillowGame.int without panicking if optional keys are absent.
     let read_willow = |section: &str, key: &str| -> String {
+        if key.is_empty() {
+            return String::new();
+        }
         ints.get("WillowGame", section, key)
             .unwrap_or("")
             .to_string()
@@ -1400,7 +1717,7 @@ fn extract_skill_tree_bundle_inner(
     Ok(SkillTreeBundle {
         class_name,
         points_title,
-        portrait_url: movie_url(spec.portrait_path),
+        portrait_url,
         action_skill,
         action_skill_points,
         branches,
@@ -1425,6 +1742,141 @@ fn discover_install_subpath(cooked: &Path, rel: &str) -> Result<Option<PathBuf>,
     Ok(None)
 }
 
+/// Resolves a class package (base streaming `.upk`, DLC streaming `.upk`, or startup `.upk`) by
+/// checking:
+/// 1. Each hint directly inside `cooked` (supports base classes and flat synthetic test dirs).
+/// 2. Relative multi-component hints under `cooked`'s install ancestors (`WillowGame/` / install root).
+/// 3. Each hint's filename inside [`install::dlc_content_roots`] (supports case-folded Linux DLCs).
+fn resolve_vault_hunter_package(
+    cooked: &Path,
+    hints: &[&str],
+) -> Result<Option<PathBuf>, SwfMovieError> {
+    for hint in hints {
+        if let Some(found) = install::resolve(cooked, hint)?
+            && found.is_file()
+        {
+            return Ok(Some(found));
+        }
+    }
+    for hint in hints {
+        if hint.contains('/')
+            && let Some(found) = discover_install_subpath(cooked, hint)?
+            && found.is_file()
+        {
+            return Ok(Some(found));
+        }
+    }
+    let dlc_roots = install::dlc_content_roots(cooked);
+    for dlc_root in &dlc_roots {
+        for hint in hints {
+            let file_name = hint.rsplit('/').next().unwrap_or(hint);
+            if let Some(found) = install::resolve_child(dlc_root, file_name)?
+                && found.is_file()
+            {
+                return Ok(Some(found));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Discovers which Borderlands 2 Vault Hunters have their skill-tree streaming package present
+/// under `cooked_dir` (and adjacent DLC content roots), in deterministic [`VaultHunterId::ALL`]
+/// order (`UNVERIFIED` host stand-in).
+pub fn discover_installed_vault_hunters(cooked_dir: &Path) -> Vec<VaultHunterId> {
+    VaultHunterId::ALL
+        .iter()
+        .copied()
+        .filter(|hunter| {
+            matches!(
+                resolve_vault_hunter_package(cooked_dir, hunter.streaming_package_hints()),
+                Ok(Some(_))
+            )
+        })
+        .collect()
+}
+
+/// Loads the streaming skill package, startup/portrait package, and `.int` localization for
+/// `hunter` from the player's installed Borderlands 2 `CookedPCConsole` directory (plus DLC
+/// content/localization roots for Mechromancer and Psycho) and extracts its complete skill tree
+/// bundle. Reads no config files on disk.
+///
+/// If `loc_dir` is `None`, auto-discovers `<install>/WillowGame/Localization/INT` relative to
+/// `cooked` (matching [`swf_movie::convert_status_menu_bundle_with_loc`]), and merges the DLC
+/// class's `Localization/INT` folder when present.
+pub fn extract_vault_hunter_skill_tree_bundle(
+    cooked: &Path,
+    loc_dir: Option<&Path>,
+    hunter: VaultHunterId,
+) -> Result<SkillTreeBundle, SwfMovieError> {
+    let desc = hunter.descriptor();
+    let spec = &desc.spec;
+
+    let skill_path = match resolve_vault_hunter_package(cooked, desc.streaming_package_hints)? {
+        Some(path) => path,
+        None => install::resolve_or_join(cooked, spec.skill_package_label)?,
+    };
+    let portrait_path = match resolve_vault_hunter_package(cooked, desc.portrait_package_hints)? {
+        Some(path) => path,
+        None => install::resolve_or_join(cooked, spec.portrait_package_label)?,
+    };
+    let skill_pkg = Package::load(&skill_path)?;
+    let portrait_pkg = Package::load(&portrait_path)?;
+
+    // For DLC classes whose portrait lives in a DLC startup package, also load base `Startup.upk`
+    // when present so shared base-game attribute definitions resolve cleanly.
+    let base_startup_pkg = if hunter.is_dlc() {
+        match install::resolve(cooked, "Startup.upk")? {
+            Some(path) if path.is_file() && path != portrait_path => Some(Package::load(&path)?),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let effective_loc_dir = match loc_dir {
+        Some(dir) => Some(dir.to_path_buf()),
+        None => discover_install_subpath(cooked, "Localization/INT")?.filter(|p| p.is_dir()),
+    };
+    let mut ints = match effective_loc_dir.as_deref() {
+        Some(dir) if dir.is_dir() => IntTable::load_dir(dir)?,
+        _ => IntTable::default(),
+    };
+    if let Some(dlc_loc_rel) = desc.dlc_loc_subpath
+        && let Some(dlc_loc_dir) =
+            discover_install_subpath(cooked, dlc_loc_rel)?.filter(|p| p.is_dir())
+    {
+        ints.merge_dir(&dlc_loc_dir)?;
+    }
+
+    let swf_loc_map = load_auto_localization(cooked, effective_loc_dir.as_deref())?;
+
+    let mut extra_packages: Vec<&Package> = vec![&portrait_pkg];
+    if let Some(ref base_startup) = base_startup_pkg {
+        extra_packages.push(base_startup);
+    }
+
+    extract_skill_tree_bundle_inner(
+        &skill_pkg,
+        &extra_packages,
+        Some(&portrait_pkg),
+        cooked,
+        &ints,
+        (!swf_loc_map.is_empty()).then_some(&swf_loc_map),
+        None,
+        spec,
+    )
+}
+
+/// Convenience wrapper around [`extract_vault_hunter_skill_tree_bundle`] using auto-discovered
+/// localization relative to `cooked_dir`.
+pub fn extract_vault_hunter_skill_tree(
+    cooked_dir: &Path,
+    hunter: VaultHunterId,
+) -> Result<SkillTreeBundle, SwfMovieError> {
+    extract_vault_hunter_skill_tree_bundle(cooked_dir, None, hunter)
+}
+
 /// Loads `GD_Siren_Streaming_SF.upk`, `Startup.upk`, and `.int` localization from the player's
 /// installed Borderlands 2 `CookedPCConsole` directory and extracts Maya's complete skill tree
 /// bundle (tree structure, localized text, per-grade stat lines, icon SWFs, and character portrait
@@ -1436,26 +1888,7 @@ pub fn extract_siren_skill_tree_bundle(
     cooked: &Path,
     loc_dir: Option<&Path>,
 ) -> Result<SkillTreeBundle, SwfMovieError> {
-    let siren_path = install::resolve_or_join(cooked, "GD_Siren_Streaming_SF.upk")?;
-    let startup_path = install::resolve_or_join(cooked, "Startup.upk")?;
-    let siren_pkg = Package::load(&siren_path)?;
-    let startup_pkg = Package::load(&startup_path)?;
-
-    let effective_loc_dir = match loc_dir {
-        Some(dir) => Some(dir.to_path_buf()),
-        None => discover_install_subpath(cooked, "Localization/INT")?.filter(|p| p.is_dir()),
-    };
-    let swf_loc_map = load_auto_localization(cooked, effective_loc_dir.as_deref())?;
-
-    extract_skill_tree_bundle_inner(
-        &siren_pkg,
-        &startup_pkg,
-        cooked,
-        effective_loc_dir.as_deref(),
-        (!swf_loc_map.is_empty()).then_some(&swf_loc_map),
-        None,
-        &SIREN_SKILL_TREE_SPEC,
-    )
+    extract_vault_hunter_skill_tree_bundle(cooked, loc_dir, VaultHunterId::Siren)
 }
 
 // ------------------------------------------------------------------------------------------------ Tests
@@ -2461,6 +2894,566 @@ mod tests {
         let mut resolver = Resolver::new(vec![IndexedPackage::new(&pkg).unwrap()]);
         assert_eq!(resolver.resolve_attribute("CyclicPkg.AttrCycleA").unwrap(), None);
         assert!(resolver.unresolved.contains("CyclicPkg.AttrCycleA"));
+    }
+
+    #[test]
+    fn vault_hunter_id_metadata_uniqueness_and_siren_compat() {
+        assert_eq!(VaultHunterId::ALL.len(), 6);
+        assert_eq!(SIREN_SKILL_TREE_SPEC, VaultHunterId::Siren.skill_tree_spec());
+
+        let mut variants = BTreeSet::new();
+        let mut class_keys = BTreeSet::new();
+        let mut class_paths = BTreeSet::new();
+        let mut tree_paths = BTreeSet::new();
+        let mut portrait_paths = BTreeSet::new();
+        let mut class_string_keys = BTreeSet::new();
+        let mut pkg_labels = BTreeSet::new();
+
+        for &hunter in VaultHunterId::ALL {
+            assert!(variants.insert(hunter), "duplicate variant in ALL: {hunter:?}");
+            assert!(!hunter.class_key().is_empty());
+            assert!(
+                class_keys.insert(hunter.class_key()),
+                "duplicate class_key: {}",
+                hunter.class_key()
+            );
+            assert!(!hunter.character_class_path().is_empty());
+            assert!(
+                class_paths.insert(hunter.character_class_path()),
+                "duplicate character_class_path: {}",
+                hunter.character_class_path()
+            );
+            assert!(!hunter.skill_tree_def_path().is_empty());
+            assert!(
+                tree_paths.insert(hunter.skill_tree_def_path()),
+                "duplicate skill_tree_def_path: {}",
+                hunter.skill_tree_def_path()
+            );
+            let hints = hunter.streaming_package_hints();
+            assert!(!hints.is_empty(), "streaming_package_hints empty for {hunter:?}");
+            for hint in hints {
+                assert!(
+                    hint.to_ascii_lowercase().ends_with(".upk"),
+                    "hint {hint} for {hunter:?} must end with .upk"
+                );
+            }
+            let spec = hunter.skill_tree_spec();
+            assert_eq!(spec.tree_path, hunter.skill_tree_def_path());
+            assert!(portrait_paths.insert(spec.portrait_path));
+            assert!(class_string_keys.insert(spec.class_string_key));
+            assert!(pkg_labels.insert(spec.skill_package_label));
+        }
+
+        assert!(!VaultHunterId::Siren.is_dlc());
+        assert!(!VaultHunterId::Commando.is_dlc());
+        assert!(!VaultHunterId::Gunzerker.is_dlc());
+        assert!(!VaultHunterId::Assassin.is_dlc());
+        assert!(VaultHunterId::Mechromancer.is_dlc());
+        assert!(VaultHunterId::Psycho.is_dlc());
+    }
+
+    #[test]
+    fn vault_hunter_from_class_hint_aliases_paths_and_unknowns() {
+        let cases = [
+            ("maya", VaultHunterId::Siren),
+            ("MAYA", VaultHunterId::Siren),
+            ("  Siren  ", VaultHunterId::Siren),
+            ("axton", VaultHunterId::Commando),
+            ("Soldier", VaultHunterId::Commando),
+            ("COMMANDO", VaultHunterId::Commando),
+            ("salvador", VaultHunterId::Gunzerker),
+            ("Mercenary", VaultHunterId::Gunzerker),
+            ("gunzerker", VaultHunterId::Gunzerker),
+            ("zer0", VaultHunterId::Assassin),
+            ("ZERO", VaultHunterId::Assassin),
+            ("assassin", VaultHunterId::Assassin),
+            ("gaige", VaultHunterId::Mechromancer),
+            ("Mechromancer", VaultHunterId::Mechromancer),
+            ("mechro", VaultHunterId::Mechromancer),
+            ("krieg", VaultHunterId::Psycho),
+            ("PSYCHO", VaultHunterId::Psycho),
+        ];
+        for (hint, expected) in cases {
+            assert_eq!(
+                VaultHunterId::from_class_hint(hint),
+                Some(expected),
+                "hint={hint:?}"
+            );
+        }
+
+        for &hunter in VaultHunterId::ALL {
+            assert_eq!(
+                VaultHunterId::from_class_hint(hunter.class_key()),
+                Some(hunter)
+            );
+            assert_eq!(
+                VaultHunterId::from_class_hint(hunter.character_class_path()),
+                Some(hunter)
+            );
+            assert_eq!(
+                VaultHunterId::from_class_hint(&hunter.character_class_path().to_ascii_uppercase()),
+                Some(hunter)
+            );
+            assert_eq!(
+                VaultHunterId::from_class_hint(hunter.skill_tree_def_path()),
+                Some(hunter)
+            );
+        }
+
+        for unknown in ["", "   ", "bandit", "claptrap", "vault_hunter", "sir_hammerlock"] {
+            assert_eq!(
+                VaultHunterId::from_class_hint(unknown),
+                None,
+                "unknown hint {unknown:?} must return None"
+            );
+        }
+    }
+
+    #[test]
+    fn discover_installed_vault_hunters_handles_partial_base_and_dlc_layouts() {
+        let touch = |root: &Path, rel: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).expect("mkdir");
+            std::fs::write(&p, b"").expect("touch");
+        };
+
+        // 1. Empty directory discovers nothing.
+        let empty = make_temp_dir("discover_empty");
+        assert!(discover_installed_vault_hunters(&empty).is_empty());
+        let _ = std::fs::remove_dir_all(&empty);
+
+        // 2. Partial flat cooked dir + a directory masquerading as a .upk (must be ignored).
+        let partial = make_temp_dir("discover_partial");
+        touch(&partial, "GD_Soldier_Streaming_SF.upk");
+        touch(&partial, "GD_Siren_Streaming_SF.upk");
+        std::fs::create_dir_all(partial.join("GD_Assassin_Streaming_SF.upk"))
+            .expect("mkdir decoy");
+        assert_eq!(
+            discover_installed_vault_hunters(&partial),
+            vec![VaultHunterId::Siren, VaultHunterId::Commando]
+        );
+        let _ = std::fs::remove_dir_all(&partial);
+
+        // 3. Base-only Windows-style install -> 4 base classes, then adding Tulip DLC -> 5.
+        let win_root = make_temp_dir("discover_win");
+        let win_cooked = win_root.join("WillowGame").join("CookedPCConsole");
+        touch(&win_cooked, "GD_Siren_Streaming_SF.upk");
+        touch(&win_cooked, "GD_Soldier_Streaming_SF.upk");
+        touch(&win_cooked, "GD_Mercenary_Streaming_SF.upk");
+        touch(&win_cooked, "GD_Assassin_Streaming_SF.upk");
+        assert_eq!(
+            discover_installed_vault_hunters(&win_cooked),
+            vec![
+                VaultHunterId::Siren,
+                VaultHunterId::Commando,
+                VaultHunterId::Gunzerker,
+                VaultHunterId::Assassin,
+            ]
+        );
+        touch(
+            &win_root,
+            "DLC/Tulip/Compat/Content/GD_Tulip_Mechro_Streaming_SF.upk",
+        );
+        assert_eq!(
+            discover_installed_vault_hunters(&win_cooked),
+            vec![
+                VaultHunterId::Siren,
+                VaultHunterId::Commando,
+                VaultHunterId::Gunzerker,
+                VaultHunterId::Assassin,
+                VaultHunterId::Mechromancer,
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&win_root);
+
+        // 4. Lowercase Aspyr Linux layout with all 6 classes (base + Tulip + Lilac).
+        let linux_root = make_temp_dir("discover_linux");
+        let linux_cooked = linux_root
+            .join("steamassets")
+            .join("willowgame")
+            .join("cookedpcconsole");
+        touch(&linux_cooked, "gd_assassin_streaming_sf.upk");
+        touch(&linux_cooked, "gd_mercenary_streaming_sf.upk");
+        touch(&linux_cooked, "gd_siren_streaming_sf.upk");
+        touch(&linux_cooked, "gd_soldier_streaming_sf.upk");
+        touch(
+            &linux_root,
+            "steamassets/dlc/tulip/compat/content/gd_tulip_mechro_streaming_sf.upk",
+        );
+        touch(
+            &linux_root,
+            "steamassets/dlc/lilac/compat/content/gd_lilac_psycho_streaming_sf.upk",
+        );
+        assert_eq!(
+            discover_installed_vault_hunters(&linux_cooked),
+            VaultHunterId::ALL.to_vec()
+        );
+        let _ = std::fs::remove_dir_all(&linux_root);
+    }
+
+    /// Builds a synthetic single-package skill tree for `tree_def_path` (`Pkg.Group.TreeName`)
+    /// with 1 action skill and 2 branches (2 tiers each) exercising tier ordering, column
+    /// placement, kill-skill flag, finite stat formatting, and non-finite `NaN` filtering.
+    fn build_synthetic_single_class_package(
+        tree_def_path: &str,
+        action_name: &str,
+        branch_names: (&str, &str),
+        base_stat: f32,
+        per_grade_stat: f32,
+    ) -> Package {
+        let segs: Vec<&str> = tree_def_path.split('.').collect();
+        assert_eq!(segs.len(), 3, "expected 3-segment tree_def_path");
+
+        let mut b = PackageBuilder::new_empty();
+        let pkg_core = b.add_import("Core", "Package", 0, "Core");
+        let cls_pkg = b.add_import("Core", "Class", pkg_core, "Package");
+        let pkg_game = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_tree = b.add_import("Core", "Class", pkg_game, "SkillTreeDefinition");
+        let cls_branch = b.add_import("Core", "Class", pkg_game, "SkillTreeBranchDefinition");
+        let cls_skill = b.add_import("Core", "Class", pkg_game, "SkillDefinition");
+        let cls_pres = b.add_import("Core", "Class", pkg_game, "AttributePresentationDefinition");
+
+        let grp_root = b.add_export(cls_pkg, segs[0], Vec::new());
+        let grp_tree = b.add_export_with(Export {
+            outer: grp_root,
+            ..Export::new(cls_pkg, segs[1], Vec::new())
+        });
+
+        let add_skill = |b: &mut PackageBuilder,
+                         export_name: &str,
+                         display_name: &str,
+                         desc: &str,
+                         max_grade: i32,
+                         kill: bool,
+                         stat_pair: Option<(f32, f32)>|
+         -> i32 {
+            let skill_idx = b.add_export_with(Export {
+                outer: grp_tree,
+                ..Export::new(cls_skill, export_name, Vec::new())
+            });
+            let mut tags = vec![
+                b.str_tag("SkillName", display_name),
+                b.str_tag("SkillDescription", desc),
+                b.int_tag("MaxGrade", max_grade),
+            ];
+            if kill {
+                tags.push(b.enum_tag("SkillType", "ESkillType", "SKILL_TYPE_Kill"));
+            }
+            if let Some((base_v, per_v)) = stat_pair {
+                let p_finite_tag = b.str_tag("Description", "Synthetic Bonus");
+                let p_finite_payload = net_index_payload(&[p_finite_tag], b);
+                let p_finite = b.add_export_with(Export {
+                    outer: skill_idx,
+                    ..Export::new(cls_pres, "PresFinite", p_finite_payload)
+                });
+                let p_nan_tag = b.str_tag("Description", "Filtered NonFinite");
+                let p_nan_payload = net_index_payload(&[p_nan_tag], b);
+                let p_nan = b.add_export_with(Export {
+                    outer: skill_idx,
+                    ..Export::new(cls_pres, "PresNan", p_nan_payload)
+                });
+                let b_fin = struct_body(&[b.float_tag("BaseValueConstant", base_v)], b);
+                let p_fin = struct_body(&[b.float_tag("BaseValueConstant", per_v)], b);
+                let eff_fin = struct_body(
+                    &[
+                        b.struct_tag("BaseModifierValue", "AttributeInitializationData", &b_fin),
+                        b.struct_tag("PerGradeUpgrade", "AttributeInitializationData", &p_fin),
+                    ],
+                    b,
+                );
+                let b_overflow = struct_body(
+                    &[
+                        b.float_tag("BaseValueConstant", f32::MAX),
+                        b.float_tag("BaseValueScaleConstant", 2.0),
+                    ],
+                    b,
+                );
+                let eff_overflow = struct_body(
+                    &[b.struct_tag(
+                        "BaseModifierValue",
+                        "AttributeInitializationData",
+                        &b_overflow,
+                    )],
+                    b,
+                );
+                let mut eff_bytes = Vec::new();
+                eff_bytes.extend_from_slice(&eff_fin);
+                eff_bytes.extend_from_slice(&eff_overflow);
+                tags.push(b.array_tag("SkillEffectDefinitions", 2, &eff_bytes));
+                tags.push(b.array_tag(
+                    "SkillEffectPresentations",
+                    2,
+                    &object_array_body(&[p_finite, p_nan]),
+                ));
+            }
+            let payload = net_index_payload(&tags, b);
+            b.set_payload(skill_idx, payload);
+            skill_idx
+        };
+
+        let s_action = add_skill(
+            &mut b,
+            "Skill_Action",
+            action_name,
+            "Activate with <StringAliasMap:Action.ActionSkill> for [skill]Burst[-skill].",
+            1,
+            false,
+            Some((base_stat, per_grade_stat)),
+        );
+        let s_t1_left = add_skill(&mut b, "Skill_T1_L", "Tier1 Left", "Desc T1L", 5, false, None);
+        let s_t1_right = add_skill(&mut b, "Skill_T1_R", "Tier1 Right", "Desc T1R", 5, true, None);
+        let s_t2_cap = add_skill(
+            &mut b,
+            "Skill_T2_Cap",
+            "Tier2 Cap",
+            "Desc Cap",
+            1,
+            false,
+            Some((0.2, 0.0)),
+        );
+        let s_b2_0 = add_skill(&mut b, "Skill_B2_0", "B2 Left", "D0", 5, false, None);
+        let s_b2_1 = add_skill(&mut b, "Skill_B2_1", "B2 Mid", "D1", 5, false, None);
+        let s_b2_2 = add_skill(&mut b, "Skill_B2_2", "B2 Right", "D2", 5, false, None);
+
+        let make_tier = |b: &mut PackageBuilder, unlock: i32, skills: &[i32]| -> Vec<u8> {
+            let s_arr = b.array_tag("Skills", skills.len() as i32, &object_array_body(skills));
+            let u_tag = b.int_tag("PointsToUnlockNextTier", unlock);
+            struct_body(&[u_tag, s_arr], b)
+        };
+        let make_branch = |b: &mut PackageBuilder,
+                           export_name: &str,
+                           name: &str,
+                           tiers: &[Vec<u8>],
+                           children: &[i32]|
+         -> i32 {
+            let mut tier_bytes = Vec::new();
+            for t in tiers {
+                tier_bytes.extend_from_slice(t);
+            }
+            let mut tags = vec![
+                b.str_tag("BranchName", name),
+                b.array_tag("Tiers", tiers.len() as i32, &tier_bytes),
+            ];
+            if !children.is_empty() {
+                tags.push(b.array_tag(
+                    "Children",
+                    children.len() as i32,
+                    &object_array_body(children),
+                ));
+            }
+            let payload = net_index_payload(&tags, b);
+            b.add_export_with(Export {
+                outer: grp_tree,
+                ..Export::new(cls_branch, export_name, payload)
+            })
+        };
+
+        let b1_t0 = make_tier(&mut b, 5, &[s_t1_left, s_t1_right]);
+        let b1_t1 = make_tier(&mut b, 0, &[s_t2_cap]);
+        let br1 = make_branch(&mut b, "Branch_One", branch_names.0, &[b1_t0, b1_t1], &[]);
+
+        let b2_t0 = make_tier(&mut b, 5, &[s_b2_0, s_b2_1, s_b2_2]);
+        let br2 = make_branch(&mut b, "Branch_Two", branch_names.1, &[b2_t0], &[]);
+
+        let root_t0 = make_tier(&mut b, 1, &[s_action]);
+        let br_root = make_branch(&mut b, "Branch_Root", "Root", &[root_t0], &[br1, br2]);
+
+        let tree_payload = net_index_payload(&[b.object_tag("Root", br_root)], &mut b);
+        b.add_export_with(Export {
+            outer: grp_tree,
+            ..Export::new(cls_tree, segs[2], tree_payload)
+        });
+
+        Package::from_decoded(PathBuf::new(), segs[0].to_string(), b.build())
+            .expect("build synthetic class package")
+    }
+
+    #[test]
+    fn extract_skill_tree_from_package_synthetic_commando_and_siren() {
+        // 1. Commando synthetic tree
+        let commando_pkg = build_synthetic_single_class_package(
+            VaultHunterId::Commando.skill_tree_def_path(),
+            "Synth Turret",
+            ("Branch Alpha", "Branch Beta"),
+            0.12,
+            0.03,
+        );
+        let commando = extract_skill_tree_from_package(
+            &commando_pkg,
+            VaultHunterId::Commando.skill_tree_def_path(),
+        )
+        .expect("extract synthetic Commando tree");
+
+        assert_eq!(commando.portrait_url, "");
+        assert_eq!(commando.action_skill.name, "Synth Turret");
+        assert_eq!(commando.action_skill_points, 1);
+        assert_eq!(
+            commando.action_skill.description_html,
+            "Activate with F for <font color=\"#FFD100\"><i>Burst</i></font>."
+        );
+        // Only the finite stat line survives; NaN is filtered cleanly without panic.
+        assert_eq!(
+            commando.action_skill.stats_by_grade[1],
+            vec![SkillStatLine {
+                before: String::new(),
+                number: "+12%".to_string(),
+                after: " Synthetic Bonus".to_string(),
+            }]
+        );
+        assert_eq!(
+            commando.action_skill.stats_by_grade[2],
+            vec![SkillStatLine {
+                before: String::new(),
+                number: "+15%".to_string(),
+                after: " Synthetic Bonus".to_string(),
+            }]
+        );
+        assert_eq!(commando.branches.len(), 2);
+        assert_eq!(commando.branches[0].name, "Branch Alpha");
+        assert_eq!(commando.branches[0].tiers.len(), 2);
+        assert_eq!(commando.branches[0].tiers[0].points_to_unlock_next, 5);
+        assert_eq!(commando.branches[0].tiers[1].points_to_unlock_next, 0);
+        assert_eq!(
+            commando.branches[0].tiers[0]
+                .skills
+                .iter()
+                .map(|s| s.cell)
+                .collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+        assert!(!commando.branches[0].tiers[0].skills[0].kill_skill);
+        assert!(commando.branches[0].tiers[0].skills[1].kill_skill);
+        assert_eq!(commando.branches[0].tiers[1].skills[0].cell, 1);
+        assert_eq!(
+            commando.branches[0].tiers[1].skills[0].stats_by_grade[1],
+            vec![SkillStatLine {
+                before: String::new(),
+                number: "+20%".to_string(),
+                after: " Synthetic Bonus".to_string(),
+            }]
+        );
+        assert_eq!(commando.branches[1].name, "Branch Beta");
+        assert_eq!(
+            commando.branches[1].tiers[0]
+                .skills
+                .iter()
+                .map(|s| s.cell)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+
+        // 2. Siren synthetic tree through the same generalized entry point
+        let siren_pkg = build_synthetic_single_class_package(
+            VaultHunterId::Siren.skill_tree_def_path(),
+            "Synth Lock",
+            ("Branch Gamma", "Branch Delta"),
+            0.25,
+            0.05,
+        );
+        let siren = extract_skill_tree_from_package(
+            &siren_pkg,
+            VaultHunterId::Siren.skill_tree_def_path(),
+        )
+        .expect("extract synthetic Siren tree");
+        assert_eq!(siren.action_skill.name, "Synth Lock");
+        assert_eq!(siren.action_skill.stats_by_grade[1][0].number, "+25%");
+        assert_eq!(siren.branches[0].name, "Branch Gamma");
+        assert_eq!(siren.branches[1].name, "Branch Delta");
+
+        // 3. Missing tree path returns clean Err
+        assert!(extract_skill_tree_from_package(&siren_pkg, "MissingPkg.NoTree").is_err());
+
+        // 4. Multi-file `.int` package-stem fallback (Psycho-style split `.int` files)
+        let mut ints = IntTable::default();
+        ints.insert_bytes(
+            "SynthPrimary",
+            "[Action.Skill0]\nSkillName=Primary Action\n".as_bytes(),
+        );
+        ints.insert_bytes(
+            "SynthBranchTwo",
+            "[Tier1.SkillX]\nSkillName=Split Branch Skill\n".as_bytes(),
+        );
+        assert_eq!(
+            lookup_object_int(
+                &ints,
+                "SynthPrimary",
+                "SynthPrimary.Action.Skill0",
+                "Action.Skill0",
+                "SkillName"
+            ),
+            Some("Primary Action")
+        );
+        assert_eq!(
+            lookup_object_int(
+                &ints,
+                "SynthPrimary",
+                "SynthBranchTwo.Tier1.SkillX",
+                "Tier1.SkillX",
+                "SkillName"
+            ),
+            Some("Split Branch Skill")
+        );
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 packages"]
+    fn real_install_all_six_vault_hunters_skill_tree_bundles() {
+        let install_root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let cooked = install::cooked_or_join(&install_root).expect("resolve CookedPCConsole");
+        assert!(
+            cooked.is_dir(),
+            "installed BL2 CookedPCConsole not found at {}",
+            cooked.display()
+        );
+
+        let discovered = discover_installed_vault_hunters(&cooked);
+        assert!(
+            discovered.contains(&VaultHunterId::Siren),
+            "installed BL2 must at least discover Siren, got {discovered:?}"
+        );
+
+        for hunter in discovered {
+            let bundle = extract_vault_hunter_skill_tree(&cooked, hunter)
+                .unwrap_or_else(|e| panic!("extract_vault_hunter_skill_tree({hunter:?}) failed: {e}"));
+            let tree_skill_count: usize = bundle
+                .branches
+                .iter()
+                .flat_map(|b| &b.tiers)
+                .map(|t| t.skills.len())
+                .sum();
+            let missing_names = std::iter::once(&bundle.action_skill)
+                .chain(
+                    bundle
+                        .branches
+                        .iter()
+                        .flat_map(|b| &b.tiers)
+                        .flat_map(|t| &t.skills),
+                )
+                .filter(|s| s.name.is_empty())
+                .count();
+            // Counts only (AGENTS.md rule 1: zero game strings or skill names printed).
+            println!(
+                "VaultHunter {hunter:?}: branches={}, tree_skills={}, movies={}, virtual_assets={}, missing_names={}, unresolved_notes={}",
+                bundle.branches.len(),
+                tree_skill_count,
+                bundle.movies.len(),
+                bundle.virtual_assets.len(),
+                missing_names,
+                bundle.unresolved_notes.len(),
+            );
+            assert_eq!(bundle.branches.len(), 3, "{hunter:?} expected 3 branches");
+            assert!(tree_skill_count >= 25, "{hunter:?} expected >= 25 tree skills");
+            assert_eq!(missing_names, 0, "{hunter:?} had skills with empty name");
+            assert!(
+                bundle.resolve_asset(&bundle.portrait_url).is_some(),
+                "{hunter:?} portrait_url must resolve in virtual_assets"
+            );
+        }
     }
 
     #[test]
