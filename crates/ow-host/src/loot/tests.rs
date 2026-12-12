@@ -432,3 +432,268 @@ fn sanctuary_real_install_loot_containers_discover_open_and_spawn_beams() {
     let picked = state.collect_pickup(first_id).expect("collect pickup");
     println!("  Collected first pickup: {} ({:?})", picked.label, picked.audio_cue);
 }
+
+#[test]
+fn pickup_3d_visuals_returns_real_mesh_recipes_for_every_pickup_category() {
+    let mut state: LootState = LootState::empty();
+
+    let weapon_id = state.spawn_pickup(
+        [100.0, 0.0, 6.0],
+        LootPickupKind::Weapon {
+            slot: Box::new(synthetic_weapon("Synth Repeater", "Legendary", WeaponFamily::Pistol)),
+        },
+        None,
+    );
+    let shield_item = GearItem::new(
+        10,
+        GearSlotKind::Shield,
+        "Synth Aegis",
+        "Anshin",
+        "Rare",
+        8,
+        120,
+        Vec::new(),
+        None,
+    );
+    let gear_id = state.spawn_pickup(
+        [120.0, 0.0, 6.0],
+        LootPickupKind::Gear {
+            item: Box::new(shield_item.clone()),
+        },
+        None,
+    );
+    let ammo_smg_id = state.spawn_pickup(
+        [140.0, 0.0, 6.0],
+        LootPickupKind::Ammo {
+            family: WeaponFamily::Smg,
+            amount: 24,
+        },
+        None,
+    );
+    let grenade_id = state.spawn_grenade_pickup([160.0, 0.0, 20.0], [160.0, 20.0, 6.0], 2, None);
+    let health_id = state.spawn_pickup(
+        [180.0, 0.0, 6.0],
+        LootPickupKind::Health { amount: 25.0 },
+        None,
+    );
+    let eridium_bar_id =
+        state.spawn_eridium_pickup([200.0, 0.0, 20.0], [200.0, 20.0, 6.0], 1, false, None);
+    let eridium_box_id =
+        state.spawn_eridium_pickup([220.0, 0.0, 20.0], [220.0, 20.0, 6.0], 4, true, None);
+    let cash_id = state.spawn_pickup(
+        [240.0, 0.0, 6.0],
+        LootPickupKind::Cash { amount: 50 },
+        None,
+    );
+
+    let visuals = state.pickup_3d_visuals();
+    assert_eq!(visuals.len(), 8);
+    for v in &visuals {
+        assert!(v.position.iter().all(|c| c.is_finite()));
+        assert!(v.yaw_deg.is_finite() && (0.0..360.0).contains(&v.yaw_deg));
+        assert!(v.scale.is_finite() && v.scale > 0.0);
+    }
+
+    let by_id = |id: u64| visuals.iter().find(|v| v.id == id).expect("visual present");
+
+    match &by_id(weapon_id).kind {
+        LootPickup3dKind::Weapon { slot } => assert_eq!(slot.rarity_name, "Legendary"),
+        other => panic!("expected Weapon 3D kind, got {other:?}"),
+    }
+    match &by_id(gear_id).kind {
+        LootPickup3dKind::Gear { kind, spec, rarity_color } => {
+            assert_eq!(*kind, GearSlotKind::Shield);
+            assert!(spec.has_3d_asset());
+            assert_eq!(*rarity_color, shield_item.rarity_color);
+        }
+        other => panic!("expected Gear 3D kind, got {other:?}"),
+    }
+    match &by_id(ammo_smg_id).kind {
+        LootPickup3dKind::StaticPickup { spec, rarity_color } => {
+            assert_eq!(*spec, GearVisualSpec::ammo_pickup(WeaponFamily::Smg, false));
+            assert_eq!(*rarity_color, LOOT_BEAM_COLOR_AMMO);
+        }
+        other => panic!("expected SMG ammo StaticPickup, got {other:?}"),
+    }
+    match &by_id(grenade_id).kind {
+        LootPickup3dKind::StaticPickup { spec, rarity_color } => {
+            assert_eq!(*spec, GearVisualSpec::ammo_pickup(WeaponFamily::Pistol, true));
+            assert_eq!(*rarity_color, LOOT_BEAM_COLOR_AMMO);
+        }
+        other => panic!("expected Grenade StaticPickup, got {other:?}"),
+    }
+    match &by_id(health_id).kind {
+        LootPickup3dKind::StaticPickup { spec, rarity_color } => {
+            assert_eq!(*spec, GearVisualSpec::health_vial());
+            assert_eq!(*rarity_color, LOOT_BEAM_COLOR_HEALTH);
+        }
+        other => panic!("expected HealthVial StaticPickup, got {other:?}"),
+    }
+    match &by_id(eridium_bar_id).kind {
+        LootPickup3dKind::StaticPickup { spec, rarity_color } => {
+            assert_eq!(*spec, GearVisualSpec::eridium_bar());
+            assert_eq!(*rarity_color, LOOT_BEAM_COLOR_ERIDIUM);
+        }
+        other => panic!("expected EridiumBar StaticPickup, got {other:?}"),
+    }
+    match &by_id(eridium_box_id).kind {
+        LootPickup3dKind::StaticPickup { spec, rarity_color } => {
+            assert_eq!(*spec, GearVisualSpec::eridium_container());
+            assert_eq!(*rarity_color, LOOT_BEAM_COLOR_ERIDIUM);
+        }
+        other => panic!("expected EridiumContainer StaticPickup, got {other:?}"),
+    }
+    match &by_id(cash_id).kind {
+        LootPickup3dKind::StaticPickup { spec, rarity_color } => {
+            assert!(spec.has_3d_asset());
+            assert_eq!(*rarity_color, LOOT_BEAM_COLOR_CASH);
+        }
+        other => panic!("expected Cash StaticPickup, got {other:?}"),
+    }
+}
+
+#[test]
+fn pickup_bounce_arc_rises_to_apex_and_settles_with_zero_drift() {
+    let mut state = LootWorldState::empty();
+    let spawn_pos = [100.0, 20.0, 30.0];
+    let rest_pos = [180.0, 60.0, 10.0];
+    let pid = state.spawn_pickup_with_arc(
+        spawn_pos,
+        rest_pos,
+        LootPickupKind::Health { amount: 25.0 },
+        None,
+    );
+
+    assert!(state.pickups()[0].is_airborne());
+    assert_eq!(state.pickups()[0].position, spawn_pos);
+    assert_eq!(state.pickups()[0].rest_position(), rest_pos);
+    assert_eq!(state.loot_beams()[0].position, spawn_pos);
+    assert_eq!(state.pickup_3d_visuals()[0].position, spawn_pos);
+
+    // Midpoint (t = 0.19 s = 0.5 * 0.38 s): rises by exact 42 uu apex above linear chord midpoint.
+    state.step(DEFAULT_PICKUP_ARC_SECONDS * 0.5);
+    assert!(state.pickups()[0].is_airborne());
+    let mid_beam = state.loot_beams()[0].position;
+    let mid_vis = state.pickup_3d_visuals()[0].position;
+    assert_eq!(mid_beam, mid_vis);
+    let expected_mid = [
+        0.5 * (spawn_pos[0] + rest_pos[0]),
+        0.5 * (spawn_pos[1] + rest_pos[1]),
+        0.5 * (spawn_pos[2] + rest_pos[2]) + DEFAULT_PICKUP_ARC_APEX_UU,
+    ];
+    for k in 0..3 {
+        assert!(
+            (mid_vis[k] - expected_mid[k]).abs() < 1e-3,
+            "axis {k} expected {}, got {}",
+            expected_mid[k],
+            mid_vis[k]
+        );
+    }
+
+    // Settles cleanly onto rest_pos within 0.40 s total (0.19 + 0.21 = 0.40 s > 0.38 s).
+    state.step(0.21);
+    assert!(!state.pickups()[0].is_airborne());
+    assert_eq!(state.pickups()[0].position, rest_pos);
+    assert_eq!(state.loot_beams()[0].position, rest_pos);
+    let settled_vis = state.pickup_3d_visuals()[0].clone();
+    assert_eq!(settled_vis.id, pid);
+    assert_eq!(settled_vis.position, rest_pos);
+
+    // Additional steps produce zero drift on position and yaw.
+    for _ in 0..60 {
+        state.step(1.0 / 30.0);
+    }
+    assert_eq!(state.pickups()[0].position, rest_pos);
+    assert_eq!(state.pickup_3d_visuals()[0].position, rest_pos);
+    assert_eq!(state.pickup_3d_visuals()[0].yaw_deg, settled_vis.yaw_deg);
+}
+
+#[test]
+fn loot_beam_colors_and_rarity_heights_scale_monotonically_and_collect_removes_both() {
+    let mut state = LootWorldState::empty();
+    let bands = ["Common", "Uncommon", "Rare", "Epic", "E-Tech", "Legendary"];
+    let mut weapon_ids = Vec::new();
+    for (i, &band) in bands.iter().enumerate() {
+        let id = state.spawn_pickup(
+            [100.0 + i as f32 * 25.0, 0.0, 6.0],
+            LootPickupKind::Weapon {
+                slot: Box::new(synthetic_weapon(band, band, WeaponFamily::AssaultRifle)),
+            },
+            None,
+        );
+        weapon_ids.push(id);
+    }
+
+    let eridium_id =
+        state.spawn_eridium_pickup([300.0, 0.0, 6.0], [300.0, 0.0, 6.0], 2, false, None);
+    let ammo_id = state.spawn_pickup(
+        [325.0, 0.0, 6.0],
+        LootPickupKind::Ammo { family: WeaponFamily::Pistol, amount: 18 },
+        None,
+    );
+    let health_id = state.spawn_pickup(
+        [350.0, 0.0, 6.0],
+        LootPickupKind::Health { amount: 25.0 },
+        None,
+    );
+    let cash_id = state.spawn_pickup(
+        [375.0, 0.0, 6.0],
+        LootPickupKind::Cash { amount: 40 },
+        None,
+    );
+
+    let beams = state.loot_beams();
+    assert_eq!(beams.len(), 10);
+    assert!(beams.iter().all(LootBeamVisual::is_valid));
+
+    // Monotonic weapon beam heights and radii across Common -> Legendary.
+    for pair in beams[..bands.len()].windows(2) {
+        assert!(
+            pair[0].height < pair[1].height,
+            "beam height must scale monotonically: {} ({}) vs {} ({})",
+            pair[0].rarity_label,
+            pair[0].height,
+            pair[1].rarity_label,
+            pair[1].height
+        );
+        assert!(
+            pair[0].radius < pair[1].radius,
+            "beam radius must scale monotonically: {} ({}) vs {} ({})",
+            pair[0].rarity_label,
+            pair[0].radius,
+            pair[1].rarity_label,
+            pair[1].radius
+        );
+    }
+
+    // Legendary orange beam is tallest & brightest.
+    let legendary = &beams[bands.len() - 1];
+    assert_eq!(legendary.rarity_label, "Legendary");
+    assert!(legendary.color_rgb[0] > 1.0 && legendary.color_rgb[0] > legendary.color_rgb[2]);
+    for b in &beams[..bands.len() - 1] {
+        assert!(legendary.height > b.height);
+    }
+
+    // Non-weapon pickup beam colours match the upgraded palette.
+    let beam_of = |id: u64| {
+        let idx = state.pickups().iter().position(|p| p.id == id).unwrap();
+        state.loot_beams()[idx].clone()
+    };
+    assert_eq!(beam_of(eridium_id).color_rgb, [0.76, 0.34, 0.98]);
+    assert_eq!(beam_of(eridium_id).rarity_label, "Eridium");
+    assert_eq!(beam_of(ammo_id).color_rgb, [0.20, 0.96, 0.35]);
+    assert_eq!(beam_of(health_id).color_rgb, [0.98, 0.24, 0.28]);
+    assert_eq!(beam_of(cash_id).color_rgb, [0.98, 0.84, 0.22]);
+
+    // Collecting a pickup cleanly removes BOTH its rarity beam AND its 3D ground visual.
+    let before_count = state.pickups().len();
+    assert_eq!(state.loot_beams().len(), before_count);
+    assert_eq!(state.pickup_3d_visuals().len(), before_count);
+
+    let removed = state.collect_pickup(weapon_ids[5]).expect("collect legendary");
+    assert_eq!(removed.id, weapon_ids[5]);
+    assert_eq!(state.loot_beams().len(), before_count - 1);
+    assert_eq!(state.pickup_3d_visuals().len(), before_count - 1);
+    assert!(state.pickup_3d_visuals().iter().all(|v| v.id != weapon_ids[5]));
+    assert!(state.loot_beams().iter().all(|b| b.rarity_label != "Legendary"));
+}

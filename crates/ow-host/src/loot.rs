@@ -1,15 +1,17 @@
-//! Owner: lane I2 (`lane/i2-sanctuary-loot-vendors`). Interactive Sanctuary loot containers (chests, lockers,
-//! safes, cardboard boxes, laundry machines, dumpsters, Dahl ammo crates, and the Golden Chest), 3D ground loot
-//! pickups, and iconic Borderlands vertical rarity light beams (`ow-host --play`).
+//! Owner: lane I2 (`lane/i2-sanctuary-loot-vendors`), upgraded by lane WA4-ELEMENTAL-VFX-AND-3D-GROUND-LOOT.
+//! Interactive Sanctuary loot containers (chests, lockers, safes, cardboard boxes, laundry machines, dumpsters,
+//! Dahl ammo crates, and the Golden Chest), 3D ground loot pickups with native `GearVisualSpec` mesh recipes,
+//! parabolic pop-out bounce-arc physics, and iconic Borderlands vertical rarity light beams (`ow-host --play`).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
 //! `docs/decisions/2026-12/2026-12-08-13-sanctuary-chests-loot-and-vendors.md`.
 //!
 //! **UNVERIFIED status (AGENTS.md rule 7):** Container classification, bounding boxes for opportunity-point
-//! containers, lid-open animation, deterministic drop tables, pickup spacing, rarity beam heights/radii, and
-//! aim-cone tolerance are clean-room host stand-ins and remain **UNVERIFIED** in the running game. Ammo pickup
-//! amounts (`Pistol 18`, `SMG 24`, `AR 18`, `Shotgun 8`) and the Sanctuary `GD_Population_Treasure.*` opportunity
-//! point layout come from package data (`docs/verification/VENDORS.md` §7).
+//! containers, lid-open animation, deterministic drop tables, pickup spacing, 3D ground pickup mesh recipes,
+//! resting yaw/scale stand-ins, parabolic pop-out arc duration (`0.38 s`) and apex (`42 uu`), rarity beam
+//! colours/heights/radii, and aim-cone tolerance are clean-room host stand-ins and remain **UNVERIFIED** in the
+//! running game. Ammo pickup amounts (`Pistol 18`, `SMG 24`, `AR 18`, `Shotgun 8`) and the Sanctuary
+//! `GD_Population_Treasure.*` opportunity point layout come from package data (`docs/verification/VENDORS.md` §7).
 
 use std::path::{Path, PathBuf};
 
@@ -28,7 +30,8 @@ use ow_package::package::Package;
 use crate::doors::{mesh_local_bounds, smoothstep, transform_aabb};
 use crate::draw::world_affine;
 use crate::frame::{Affine, Placement as FramePlacement, ToEngine, rotator_axes};
-use crate::inventory::GearItem;
+use crate::gear_visuals::GearVisualSpec;
+use crate::inventory::{GearItem, GearSlotKind};
 use crate::loadout::{LoadoutSlot, WeaponFamily, rarity_color_for_band};
 use crate::sim::WorldAudioCue;
 
@@ -40,6 +43,24 @@ pub const LOOT_INTERACT_DISTANCE: f64 = PLAYER_INTERACTION_DISTANCE as f64;
 
 /// Default container opening animation duration in seconds (**UNVERIFIED** host stand-in).
 pub const DEFAULT_CONTAINER_OPEN_SECONDS: f32 = 0.45;
+
+/// Default pop-out parabolic bounce arc duration for newly spawned ground pickups in seconds (**UNVERIFIED**).
+pub const DEFAULT_PICKUP_ARC_SECONDS: f32 = 0.38;
+
+/// Default pop-out parabolic bounce arc vertical apex height above midpoint in uu (**UNVERIFIED**).
+pub const DEFAULT_PICKUP_ARC_APEX_UU: f32 = 42.0;
+
+/// Borderlands Eridium beam linear RGB colour (**UNVERIFIED** host palette).
+pub const LOOT_BEAM_COLOR_ERIDIUM: [f32; 3] = [0.76, 0.34, 0.98];
+
+/// Borderlands Ammo / Grenade beam linear RGB colour (**UNVERIFIED** host palette).
+pub const LOOT_BEAM_COLOR_AMMO: [f32; 3] = [0.20, 0.96, 0.35];
+
+/// Borderlands Health Vial beam linear RGB colour (**UNVERIFIED** host palette).
+pub const LOOT_BEAM_COLOR_HEALTH: [f32; 3] = [0.98, 0.24, 0.28];
+
+/// Borderlands Cash beam linear RGB colour (**UNVERIFIED** host palette).
+pub const LOOT_BEAM_COLOR_CASH: [f32; 3] = [0.98, 0.84, 0.22];
 
 /// Starting wallet balance in Credits so the player can immediately test Sanctuary vendors (**UNVERIFIED** host choice).
 pub const DEFAULT_STARTING_MONEY: u32 = 250;
@@ -240,17 +261,15 @@ impl LootPickupKind {
     /// Borderlands rarity beam visual style `(color_rgb, height_uu, radius_uu, rarity_label)` (**UNVERIFIED**).
     pub fn beam_style(&self) -> ([f32; 3], f32, f32, String) {
         match self {
-            LootPickupKind::Cash { .. } => ([1.0, 0.84, 0.14], 92.0, 3.2, "Cash".to_string()),
-            LootPickupKind::Ammo { .. } => ([0.20, 0.96, 0.35], 88.0, 3.0, "Ammo".to_string()),
-            LootPickupKind::Health { .. } => ([0.98, 0.18, 0.22], 88.0, 3.0, "Health".to_string()),
+            LootPickupKind::Cash { .. } => (LOOT_BEAM_COLOR_CASH, 94.0, 3.2, "Cash".to_string()),
+            LootPickupKind::Ammo { .. } => (LOOT_BEAM_COLOR_AMMO, 90.0, 3.0, "Ammo".to_string()),
+            LootPickupKind::Health { .. } => (LOOT_BEAM_COLOR_HEALTH, 90.0, 3.0, "Health".to_string()),
             LootPickupKind::Weapon { slot } => {
-                let color = rarity_color_for_band(&slot.rarity_name);
-                let (height, radius) = beam_dims_for_rarity(&slot.rarity_name);
+                let (color, height, radius) = beam_style_for_rarity(&slot.rarity_name);
                 (color, height, radius, slot.rarity_name.clone())
             }
             LootPickupKind::Gear { item } => {
-                let color = rarity_color_for_band(&item.rarity_name);
-                let (height, radius) = beam_dims_for_rarity(&item.rarity_name);
+                let (color, height, radius) = beam_style_for_rarity(&item.rarity_name);
                 (color, height, radius, item.rarity_name.clone())
             }
         }
@@ -267,15 +286,173 @@ impl LootPickupKind {
     }
 }
 
-fn beam_dims_for_rarity(rarity_name: &str) -> (f32, f32) {
-    match rarity_name.to_ascii_lowercase().as_str() {
-        "uncommon" | "green" => (132.0, 3.8),
-        "rare" | "blue" => (152.0, 4.2),
-        "epic" | "veryrare" | "very_rare" | "purple" => (172.0, 4.6),
-        "legendary" | "orange" => (202.0, 5.2),
-        "e-tech" | "etech" | "seraph" | "pearlescent" => (182.0, 4.8),
-        _ => (116.0, 3.5),
+fn beam_style_for_rarity(rarity_name: &str) -> ([f32; 3], f32, f32) {
+    let base = rarity_color_for_band(rarity_name);
+    let norm = rarity_name.trim().strip_prefix("RARITY_").unwrap_or(rarity_name.trim());
+    let (height, radius, boost) = match norm.to_ascii_lowercase().as_str() {
+        "uncommon" | "green" => (136.0, 3.9, 1.04),
+        "rare" | "blue" => (158.0, 4.3, 1.10),
+        "epic" | "veryrare" | "very_rare" | "purple" => (182.0, 4.8, 1.18),
+        "e-tech" | "etech" | "e_tech" | "magenta" | "seraph" | "pink" | "pearlescent" | "pearl" | "cyan" => {
+            (198.0, 5.2, 1.24)
+        }
+        "legendary" | "orange" | "legendaryplus" => (228.0, 5.8, 1.38),
+        _ => (118.0, 3.5, 1.00),
+    };
+    ([base[0] * boost, base[1] * boost, base[2] * boost], height, radius)
+}
+
+/// Optional static-mesh & beam flavor override for ground pickups (Ammo Boxes, Grenade Pickups, Health Vials,
+/// Eridium Bars/Containers, and Cash stacks) (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StaticPickupFlavor {
+    AmmoBox(WeaponFamily),
+    GrenadePickup,
+    HealthVial,
+    EridiumBar,
+    EridiumContainer,
+    CashStack,
+}
+
+impl StaticPickupFlavor {
+    /// Returns the native BL2 `Startup.upk` `StaticMesh` recipe for this pickup category (**UNVERIFIED**).
+    pub fn gear_visual_spec(self) -> GearVisualSpec {
+        match self {
+            StaticPickupFlavor::AmmoBox(family) => GearVisualSpec::ammo_pickup(family, false),
+            StaticPickupFlavor::GrenadePickup => GearVisualSpec::ammo_pickup(WeaponFamily::Pistol, true),
+            StaticPickupFlavor::HealthVial => GearVisualSpec::health_vial(),
+            StaticPickupFlavor::EridiumBar => GearVisualSpec::eridium_bar(),
+            StaticPickupFlavor::EridiumContainer => GearVisualSpec::eridium_container(),
+            // Clean-room stand-in using the verified Startup.upk ingot StaticMesh tinted gold (UNVERIFIED).
+            StaticPickupFlavor::CashStack => GearVisualSpec::eridium_bar(),
+        }
     }
+
+    /// Returns `(color_rgb, height_uu, radius_uu, rarity_label)` for this static pickup's light beam (**UNVERIFIED**).
+    pub const fn beam_style(self) -> ([f32; 3], f32, f32, &'static str) {
+        match self {
+            StaticPickupFlavor::AmmoBox(_) => (LOOT_BEAM_COLOR_AMMO, 90.0, 3.0, "Ammo"),
+            StaticPickupFlavor::GrenadePickup => (LOOT_BEAM_COLOR_AMMO, 96.0, 3.2, "Grenade"),
+            StaticPickupFlavor::HealthVial => (LOOT_BEAM_COLOR_HEALTH, 90.0, 3.0, "Health"),
+            StaticPickupFlavor::EridiumBar => (LOOT_BEAM_COLOR_ERIDIUM, 144.0, 4.2, "Eridium"),
+            StaticPickupFlavor::EridiumContainer => (LOOT_BEAM_COLOR_ERIDIUM, 156.0, 4.4, "Eridium"),
+            StaticPickupFlavor::CashStack => (LOOT_BEAM_COLOR_CASH, 94.0, 3.2, "Cash"),
+        }
+    }
+
+    /// Linear display tint for the 3D static pickup descriptor (**UNVERIFIED**).
+    pub const fn rarity_color(self) -> [f32; 3] {
+        self.beam_style().0
+    }
+
+    /// World-space uniform scale stand-in for this static pickup (**UNVERIFIED**).
+    pub const fn pickup_scale(self) -> f32 {
+        match self {
+            StaticPickupFlavor::CashStack => 0.85,
+            _ => 1.0,
+        }
+    }
+}
+
+/// 3D mesh recipe payload carried by [`LootPickup3dVisual`] (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum LootPickup3dKind {
+    Weapon {
+        slot: Box<LoadoutSlot>,
+    },
+    Gear {
+        kind: GearSlotKind,
+        spec: GearVisualSpec,
+        rarity_color: [f32; 3],
+    },
+    StaticPickup {
+        spec: GearVisualSpec,
+        rarity_color: [f32; 3],
+    },
+}
+
+/// Ready-to-render 3D ground pickup visual descriptor emitted by [`LootWorldState::pickup_3d_visuals`]
+/// (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct LootPickup3dVisual {
+    pub id: u64,
+    pub position: [f32; 3],
+    pub yaw_deg: f32,
+    pub scale: f32,
+    pub kind: LootPickup3dKind,
+}
+
+/// Parabolic pop-out bounce-arc state animating a newly popped ground pickup from `spawn_pos` to `rest_pos`
+/// over `duration` seconds (`0.38 s` default, `42 uu` apex), settling cleanly onto `rest_pos` with zero drift
+/// (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PickupBounceArc {
+    pub spawn_pos: [f32; 3],
+    pub rest_pos: [f32; 3],
+    pub duration: f32,
+    pub apex_uu: f32,
+    pub elapsed: f32,
+}
+
+impl PickupBounceArc {
+    pub fn new(spawn_pos: [f32; 3], rest_pos: [f32; 3], duration: f32, apex_uu: f32) -> Option<Self> {
+        if !spawn_pos.iter().all(|c| c.is_finite())
+            || !rest_pos.iter().all(|c| c.is_finite())
+            || !duration.is_finite()
+            || duration <= 0.0
+            || !apex_uu.is_finite()
+            || apex_uu < 0.0
+        {
+            return None;
+        }
+        Some(Self {
+            spawn_pos,
+            rest_pos,
+            duration,
+            apex_uu,
+            elapsed: 0.0,
+        })
+    }
+
+    pub fn progress(&self) -> f32 {
+        (self.elapsed / self.duration).clamp(0.0, 1.0)
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.elapsed >= self.duration
+    }
+
+    /// Evaluates the parabolic arc position: linear XY + chord Z plus `4 * apex * t * (1 - t)`.
+    pub fn position_at(&self) -> [f32; 3] {
+        let t = self.progress();
+        if t >= 1.0 {
+            return self.rest_pos;
+        }
+        let arc_z = 4.0 * self.apex_uu * t * (1.0 - t);
+        [
+            self.spawn_pos[0] + (self.rest_pos[0] - self.spawn_pos[0]) * t,
+            self.spawn_pos[1] + (self.rest_pos[1] - self.spawn_pos[1]) * t,
+            self.spawn_pos[2] + (self.rest_pos[2] - self.spawn_pos[2]) * t + arc_z,
+        ]
+    }
+}
+
+fn default_gear_visual_for_slot(slot: GearSlotKind) -> GearVisualSpec {
+    match slot {
+        GearSlotKind::Shield => GearVisualSpec::starter_anshin_shield(),
+        GearSlotKind::GrenadeMod => GearVisualSpec::starter_maliwan_grenade(),
+        GearSlotKind::ClassMod => GearVisualSpec::starter_siren_class_mod(),
+        GearSlotKind::Relic => GearVisualSpec::starter_proficiency_relic(),
+    }
+}
+
+fn deterministic_pickup_yaw_deg(id: u64) -> f32 {
+    let mixed = mix_u64(id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7_2722_0A95);
+    ((mixed % 3600) as f32) * 0.1
 }
 
 /// One live 3D ground loot pickup in the world.
@@ -286,15 +463,68 @@ pub struct LootPickup {
     pub position: [f32; 3],
     pub kind: LootPickupKind,
     pub source_container: Option<usize>,
+    /// Deterministic resting yaw angle on the ground in degrees (`0.0..360.0`; **UNVERIFIED**).
+    pub yaw_deg: f32,
+    /// Optional static-mesh & beam flavor override (e.g. Grenade pickup or Eridium bar/container).
+    pub flavor: Option<StaticPickupFlavor>,
+    /// Optional parabolic pop-out bounce arc active until settled (`None` when resting on the ground).
+    pub bounce_arc: Option<PickupBounceArc>,
 }
 
 impl LootPickup {
     pub fn prompt_text(&self) -> String {
-        format!("[E] Pick up {}", self.kind.display_label())
+        match (self.flavor, &self.kind) {
+            (Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer), LootPickupKind::Cash { amount }) => {
+                format!("[E] Pick up {amount} Eridium")
+            }
+            (Some(StaticPickupFlavor::GrenadePickup), LootPickupKind::Ammo { amount, .. }) => {
+                format!("[E] Pick up {amount} Grenades")
+            }
+            _ => format!("[E] Pick up {}", self.kind.display_label()),
+        }
+    }
+
+    /// True while this pickup is still travelling along its parabolic pop-out bounce arc.
+    pub fn is_airborne(&self) -> bool {
+        self.bounce_arc.is_some()
+    }
+
+    /// Final resting ground position (equals [`Self::position`] once settled).
+    pub fn rest_position(&self) -> [f32; 3] {
+        self.bounce_arc.map_or(self.position, |arc| arc.rest_pos)
+    }
+
+    /// Current live yaw in degrees (spins gently while airborne, settling cleanly onto [`Self::yaw_deg`]).
+    pub fn current_yaw_deg(&self) -> f32 {
+        if let Some(arc) = self.bounce_arc {
+            let spin = (1.0 - arc.progress()) * 180.0;
+            (self.yaw_deg + spin).rem_euclid(360.0)
+        } else {
+            self.yaw_deg
+        }
+    }
+
+    fn step_arc(&mut self, dt: f32) {
+        let Some(mut arc) = self.bounce_arc else {
+            return;
+        };
+        arc.elapsed += dt;
+        if arc.is_settled() {
+            self.position = arc.rest_pos;
+            self.bounce_arc = None;
+        } else {
+            self.position = arc.position_at();
+            self.bounce_arc = Some(arc);
+        }
     }
 
     pub fn beam_visual(&self) -> LootBeamVisual {
-        let (color_rgb, height, radius, rarity_label) = self.kind.beam_style();
+        let (color_rgb, height, radius, rarity_label) = if let Some(flavor) = self.flavor {
+            let (c, h, r, lbl) = flavor.beam_style();
+            (c, h, r, lbl.to_string())
+        } else {
+            self.kind.beam_style()
+        };
         LootBeamVisual {
             position: self.position,
             color_rgb,
@@ -303,7 +533,79 @@ impl LootPickup {
             rarity_label,
         }
     }
+
+    /// Builds a ready-to-render 3D ground mesh visual recipe for this pickup (**UNVERIFIED** host stand-in).
+    pub fn visual_3d(&self) -> Option<LootPickup3dVisual> {
+        if !self.position.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let (kind, scale) = if let Some(flavor) = self.flavor {
+            (
+                LootPickup3dKind::StaticPickup {
+                    spec: flavor.gear_visual_spec(),
+                    rarity_color: flavor.rarity_color(),
+                },
+                flavor.pickup_scale(),
+            )
+        } else {
+            match &self.kind {
+                LootPickupKind::Weapon { slot } => (LootPickup3dKind::Weapon { slot: slot.clone() }, 1.0),
+                LootPickupKind::Gear { item } => {
+                    let spec = if item.visual.has_3d_asset() {
+                        item.visual.clone()
+                    } else {
+                        default_gear_visual_for_slot(item.slot)
+                    };
+                    let rarity_color = if item.rarity_color.iter().all(|c| c.is_finite() && *c >= 0.0) {
+                        item.rarity_color
+                    } else {
+                        rarity_color_for_band(&item.rarity_name)
+                    };
+                    (
+                        LootPickup3dKind::Gear {
+                            kind: item.slot,
+                            spec,
+                            rarity_color,
+                        },
+                        1.0,
+                    )
+                }
+                LootPickupKind::Ammo { family, .. } => (
+                    LootPickup3dKind::StaticPickup {
+                        spec: GearVisualSpec::ammo_pickup(*family, false),
+                        rarity_color: LOOT_BEAM_COLOR_AMMO,
+                    },
+                    1.0,
+                ),
+                LootPickupKind::Health { .. } => (
+                    LootPickup3dKind::StaticPickup {
+                        spec: GearVisualSpec::health_vial(),
+                        rarity_color: LOOT_BEAM_COLOR_HEALTH,
+                    },
+                    1.0,
+                ),
+                LootPickupKind::Cash { .. } => (
+                    LootPickup3dKind::StaticPickup {
+                        spec: StaticPickupFlavor::CashStack.gear_visual_spec(),
+                        rarity_color: LOOT_BEAM_COLOR_CASH,
+                    },
+                    StaticPickupFlavor::CashStack.pickup_scale(),
+                ),
+            }
+        };
+
+        Some(LootPickup3dVisual {
+            id: self.id,
+            position: self.position,
+            yaw_deg: self.current_yaw_deg(),
+            scale,
+            kind,
+        })
+    }
 }
+
+/// Alias matching [`LootWorldState`] for ergonomic 3D ground loot callers.
+pub type LootState = LootWorldState;
 
 /// Active aimed loot target resolved by [`LootWorldState::update_aim`].
 #[non_exhaustive]
@@ -493,20 +795,132 @@ impl LootWorldState {
         self.active_prompt.as_deref()
     }
 
-    /// Manually spawns a 3D world pickup at `position` (uu) and returns its unique pickup ID.
+    /// Manually spawns a 3D world pickup at `position` (uu, immediately settled) and returns its unique pickup ID.
     pub fn spawn_pickup(
         &mut self,
         position: [f32; 3],
         kind: LootPickupKind,
         source_container: Option<usize>,
     ) -> u64 {
+        self.spawn_pickup_internal(position, None, kind, None, source_container)
+    }
+
+    /// Spawns a 3D world pickup that arcs parabolically from `spawn_pos` to `rest_pos` over
+    /// [`DEFAULT_PICKUP_ARC_SECONDS`] (`0.38 s`) with a [`DEFAULT_PICKUP_ARC_APEX_UU`] (`42 uu`) apex,
+    /// settling cleanly onto `rest_pos` with zero drift (**UNVERIFIED** host stand-in).
+    pub fn spawn_pickup_with_arc(
+        &mut self,
+        spawn_pos: [f32; 3],
+        rest_pos: [f32; 3],
+        kind: LootPickupKind,
+        source_container: Option<usize>,
+    ) -> u64 {
+        let arc = PickupBounceArc::new(
+            spawn_pos,
+            rest_pos,
+            DEFAULT_PICKUP_ARC_SECONDS,
+            DEFAULT_PICKUP_ARC_APEX_UU,
+        );
+        let init_pos = if arc.is_some() {
+            spawn_pos
+        } else if rest_pos.iter().all(|c| c.is_finite()) {
+            rest_pos
+        } else {
+            [0.0; 3]
+        };
+        self.spawn_pickup_internal(init_pos, arc, kind, None, source_container)
+    }
+
+    /// Spawns a 3D Eridium bar or container pickup (`GearVisualSpec::eridium_bar` / `eridium_container`) with
+    /// Borderlands purple Eridium light beam and optional parabolic pop-out arc (**UNVERIFIED** host stand-in).
+    pub fn spawn_eridium_pickup(
+        &mut self,
+        spawn_pos: [f32; 3],
+        rest_pos: [f32; 3],
+        amount: u32,
+        container_mesh: bool,
+        source_container: Option<usize>,
+    ) -> u64 {
+        let flavor = if container_mesh {
+            StaticPickupFlavor::EridiumContainer
+        } else {
+            StaticPickupFlavor::EridiumBar
+        };
+        let arc = PickupBounceArc::new(
+            spawn_pos,
+            rest_pos,
+            DEFAULT_PICKUP_ARC_SECONDS,
+            DEFAULT_PICKUP_ARC_APEX_UU,
+        );
+        let init_pos = if arc.is_some() {
+            spawn_pos
+        } else if rest_pos.iter().all(|c| c.is_finite()) {
+            rest_pos
+        } else {
+            [0.0; 3]
+        };
+        self.spawn_pickup_internal(
+            init_pos,
+            arc,
+            LootPickupKind::Cash { amount: amount.max(1) },
+            Some(flavor),
+            source_container,
+        )
+    }
+
+    /// Spawns a 3D Grenade ammo pickup (`GearVisualSpec::ammo_pickup(_, true)` -> `GrenadePickup`) with green
+    /// ammo beam and optional parabolic pop-out arc (**UNVERIFIED** host stand-in).
+    pub fn spawn_grenade_pickup(
+        &mut self,
+        spawn_pos: [f32; 3],
+        rest_pos: [f32; 3],
+        amount: i32,
+        source_container: Option<usize>,
+    ) -> u64 {
+        let arc = PickupBounceArc::new(
+            spawn_pos,
+            rest_pos,
+            DEFAULT_PICKUP_ARC_SECONDS,
+            DEFAULT_PICKUP_ARC_APEX_UU,
+        );
+        let init_pos = if arc.is_some() {
+            spawn_pos
+        } else if rest_pos.iter().all(|c| c.is_finite()) {
+            rest_pos
+        } else {
+            [0.0; 3]
+        };
+        self.spawn_pickup_internal(
+            init_pos,
+            arc,
+            LootPickupKind::Ammo {
+                family: WeaponFamily::Launcher,
+                amount: amount.max(1),
+            },
+            Some(StaticPickupFlavor::GrenadePickup),
+            source_container,
+        )
+    }
+
+    fn spawn_pickup_internal(
+        &mut self,
+        position: [f32; 3],
+        bounce_arc: Option<PickupBounceArc>,
+        kind: LootPickupKind,
+        flavor: Option<StaticPickupFlavor>,
+        source_container: Option<usize>,
+    ) -> u64 {
         let id = self.next_pickup_id;
         self.next_pickup_id = self.next_pickup_id.saturating_add(1);
+        let yaw_deg = deterministic_pickup_yaw_deg(id);
         self.pickups.push(LootPickup {
             id,
             position,
             kind,
             source_container,
+            yaw_deg,
+            flavor,
+            bounce_arc,
         });
         id
     }
@@ -549,6 +963,13 @@ impl LootWorldState {
     /// Returns all active Borderlands vertical rarity light beams for live ground pickups.
     pub fn loot_beams(&self) -> Vec<LootBeamVisual> {
         self.pickups.iter().map(LootPickup::beam_visual).collect()
+    }
+
+    /// Returns ready-to-render 3D ground pickup mesh recipes, positions, yaws, and scales for every live
+    /// ground weapon, gear item, ammo box, grenade pickup, health vial, cash stack, and Eridium bar
+    /// (**UNVERIFIED** host stand-in).
+    pub fn pickup_3d_visuals(&self) -> Vec<LootPickup3dVisual> {
+        self.pickups.iter().filter_map(LootPickup::visual_3d).collect()
     }
 
     /// Updates the aimed pickup or closed container within [`LOOT_INTERACT_DISTANCE`] (`350 uu`) with solid-wall
@@ -683,12 +1104,13 @@ impl LootWorldState {
                 frac * 44.0
             };
             let forward_dist = extent_xy + 22.0;
-            let pos = [
+            let rest_pos = [
                 center[0] + forward[0] * forward_dist + right[0] * lateral,
                 center[1] + forward[1] * forward_dist + right[1] * lateral,
                 base_z + 6.0,
             ];
-            let pid = self.spawn_pickup(pos, drop_kind, Some(idx));
+            let pop_origin = [center[0], center[1], base_z + 20.0];
+            let pid = self.spawn_pickup_with_arc(pop_origin, rest_pos, drop_kind, Some(idx));
             spawned_pickup_ids.push(pid);
         }
 
@@ -705,10 +1127,16 @@ impl LootWorldState {
         })
     }
 
-    /// Advances opening container animations by `dt` seconds and returns GPU transform updates for any dynamic
-    /// scene-placed container that moved this step.
+    /// Advances opening container animations and ground pickup pop-out bounce arcs by `dt` seconds, returning
+    /// GPU transform updates for any dynamic scene-placed container that moved this step.
     pub fn step(&mut self, dt: f32) -> Vec<LootTransformUpdate> {
-        if self.containers.is_empty() || !dt.is_finite() || dt <= 0.0 {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Vec::new();
+        }
+        for pickup in &mut self.pickups {
+            pickup.step_arc(dt);
+        }
+        if self.containers.is_empty() {
             return Vec::new();
         }
         let delta = dt / DEFAULT_CONTAINER_OPEN_SECONDS;
