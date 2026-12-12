@@ -743,6 +743,8 @@ pub fn vendor_row_section_label(
         VendorShopTheme::Health => {
             if hay.contains("class mod") {
                 "CLASS MODS"
+            } else if hay.contains("relic") || hay.contains("artifact") {
+                "RELICS"
             } else if hay.contains("shield") {
                 "SHIELDS"
             } else if hay.contains("health")
@@ -970,26 +972,72 @@ pub fn vendor_scroll_top(
     top
 }
 
-/// Formats the live-confirmed bottom tooltip bar for the vending screen (`04_real_vendor_ammo_buy.png`
-/// & `05_real_vendor_weapons_buy.png`: `[Enter] Purchase   [Delete] Sell Trash   [E] Compare
-/// [Page Up]/[Page Down] Sort   [F] Inspect   [Escape] Cancel`).
-pub fn format_vendor_tooltip_html(tab: VendorMovieTab, toast: Option<&str>) -> String {
+/// Formats the live-confirmed single-line bottom tooltip bar for the vending screen
+/// (`04_real_vendor_ammo_buy.png` & `05_real_vendor_weapons_buy.png`:
+/// `[Enter] Purchase   [Delete] Sell Trash   [E] Compare   [Page Up]/[Page Down] Sort   [F] Inspect   [Escape] Cancel`).
+///
+/// Transaction toasts are intentionally NOT prepended to the footer bar (they render on BL2's
+/// native `vendingMachine.feedback` clip instead) so the bar stays strictly single-line at 1280×720.
+pub fn format_vendor_tooltip_html(tab: VendorMovieTab, _toast: Option<&str>) -> String {
     let action_label = match tab {
         VendorMovieTab::Buy => "[Enter] Purchase",
         VendorMovieTab::BuyBack => "[Enter] Buy Back",
         VendorMovieTab::Sell => "[Enter] Sell",
     };
-    let base = format!(
+    let bar = format!(
         "{action_label}   [Delete] Sell Trash   [E] Compare   [Page Up]/[Page Down] Sort   [F] Inspect   [Escape] Cancel"
     );
-    let bar = match toast.map(str::trim).filter(|t| !t.is_empty()) {
-        Some(msg) => format!("{msg}   |   {base}"),
-        None => base,
-    };
     format!(
         "<p align=\"center\"><font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"{TOOLTIP_COLOR}\">{}</font></p>",
         escape_flash_html(&bar)
     )
+}
+
+/// Maps a host vendor toast message, error flag, and active tab to BL2's native
+/// `vendingMachine.feedback.Trigger(frame, label)` pair (`"sold"` / `"purchased"` / `"bad"` + short
+/// authentic BL2 banner label that fits without clipping over the cash counter; **UNVERIFIED**
+/// host mapping).
+pub fn format_vendor_feedback_trigger(
+    msg: &str,
+    is_error: bool,
+    active_tab: VendorMovieTab,
+) -> (&'static str, &'static str) {
+    let upper = msg.trim().to_ascii_uppercase();
+    if is_error {
+        let label = if upper.contains("SOLD OUT") {
+            "SOLD OUT"
+        } else if upper.contains("BACKPACK FULL") {
+            "BACKPACK FULL"
+        } else if upper.contains("INSUFFICIENT FUNDS") {
+            "INSUFFICIENT FUNDS"
+        } else if upper.contains("AMMO FULL") {
+            "AMMO FULL"
+        } else if upper.contains("HEALTH FULL") {
+            "HEALTH FULL"
+        } else if upper.contains("ERIDIUM") {
+            "INSUFFICIENT ERIDIUM"
+        } else if upper.contains("MAX BACKPACK") {
+            "MAX CAPACITY"
+        } else if upper.contains("CANNOT SELL") {
+            "CANNOT SELL"
+        } else if upper.contains("NO ITEMS") || upper.contains("NO WEAPONS") {
+            "NO ITEMS"
+        } else {
+            "DENIED"
+        };
+        return ("bad", label);
+    }
+
+    // Choose `"sold"` whenever `msg` starts with `"SOLD"` (excluding `"SOLD OUT"`), even if the
+    // player already switched tabs to `BuyBack` right after selling.
+    let is_sold_msg = upper.starts_with("SOLD")
+        && !upper.starts_with("SOLD OUT")
+        && upper.as_bytes().get(4).is_none_or(|b| !b.is_ascii_alphanumeric());
+    if is_sold_msg || active_tab == VendorMovieTab::Sell {
+        ("sold", "SOLD")
+    } else {
+        ("purchased", "PURCHASED")
+    }
 }
 
 /// Formats one scrollable vendor row's HTML label with rarity tint, selection highlight, and
@@ -1922,19 +1970,14 @@ impl Bl2VendorMovieDriver {
                 && self.boot_report.has_vending_machine
                 && self.clip_exists(player, "vendingMachine.feedback")?
             {
-                let fb_frame = if view.toast_is_error {
-                    "bad"
-                } else if active_tab == VendorMovieTab::Sell {
-                    "sold"
-                } else {
-                    "purchased"
-                };
+                let (fb_frame, fb_label) =
+                    format_vendor_feedback_trigger(msg, view.toast_is_error, active_tab);
                 let _ = self.invoke_raw(
                     player,
                     "vendingMachine.feedback.Trigger",
                     &[
                         AsValue::String(fb_frame.to_string()),
-                        AsValue::String(msg.to_ascii_uppercase()),
+                        AsValue::String(fb_label.to_string()),
                     ],
                 );
             }
@@ -2527,7 +2570,7 @@ impl Bl2VendorMovieDriver {
         }
         for (slot, row_idx) in (self.list_top..end).enumerate() {
             let row = &view.rows[row_idx];
-            let selected = row_idx == view.selected_index;
+            let selected = !featured_selected && row_idx == view.selected_index;
             let color_hex = rgb_f32_to_hex_u32(row.rarity_color);
             let alpha = if row.sold_out || !row.affordable {
                 UNAFFORDABLE_ROW_ALPHA
@@ -3296,6 +3339,13 @@ impl Bl2VendorMovieDriver {
             });
         }
 
+        let featured_selected = active_tab == VendorMovieTab::Buy
+            && view.featured.is_some()
+            && view
+                .rows
+                .get(view.selected_index)
+                .is_some_and(|r| r.featured);
+
         // 2. Item of the Day panel + exported `iotd_cell` slot for 3D thumbnails.
         if let Some(ref feat) = view.featured {
             let live = if self.boot_report.has_iotd {
@@ -3314,8 +3364,6 @@ impl Bl2VendorMovieDriver {
                 screen_rect: rect,
             });
             let feat_idx = view.rows.iter().position(|r| r.featured);
-            let featured_selected = active_tab == VendorMovieTab::Buy
-                && feat_idx.is_some_and(|i| i == view.selected_index);
             self.visual_layout.iotd_cell = Some(VendorCellVisualSlot {
                 row_index: feat_idx,
                 screen_rect: rect,
@@ -3374,7 +3422,7 @@ impl Bl2VendorMovieDriver {
                         row_index: Some(*row_idx),
                         screen_rect: rect,
                         rarity_color: row.rarity_color,
-                        selected: *row_idx == view.selected_index,
+                        selected: !featured_selected && *row_idx == view.selected_index,
                         affordable: row.affordable,
                         sold_out: row.sold_out,
                         featured: row.featured,
@@ -3400,7 +3448,7 @@ impl Bl2VendorMovieDriver {
                         row_index: Some(row_idx),
                         screen_rect: rect,
                         rarity_color: row.rarity_color,
-                        selected: row_idx == view.selected_index,
+                        selected: !featured_selected && row_idx == view.selected_index,
                         affordable: row.affordable,
                         sold_out: row.sold_out,
                         featured: row.featured,
@@ -4110,6 +4158,92 @@ mod tests {
         assert!(tip.contains("[F] Inspect"));
         assert!(tip.contains("[Escape] Cancel"));
 
+        // Verbose toasts must NOT be prepended onto the bottom tooltip bar (keeps single-line 1280x720 fit).
+        let tip_with_toast = format_vendor_tooltip_html(
+            VendorMovieTab::BuyBack,
+            Some("SOLD Long Hyperion Shotgun Title With Prefix (+$420)"),
+        );
+        assert_eq!(tip_with_toast, format_vendor_tooltip_html(VendorMovieTab::BuyBack, None));
+        assert!(tip_with_toast.contains("[Enter] Buy Back"));
+        assert!(!tip_with_toast.contains("SOLD"));
+        assert!(!tip_with_toast.contains('|'));
+        assert!(format_vendor_tooltip_html(VendorMovieTab::Sell, Some("SOLD ITEM")).contains("[Enter] Sell"));
+
+        // Short authentic BL2 feedback banner strings + `"sold"` frame detection across tab switches.
+        assert_eq!(
+            format_vendor_feedback_trigger(
+                "SOLD Long Hyperion Shotgun Title (+$420)",
+                false,
+                VendorMovieTab::BuyBack
+            ),
+            ("sold", "SOLD")
+        );
+        assert_eq!(
+            format_vendor_feedback_trigger("sold synth weapon", false, VendorMovieTab::Buy),
+            ("sold", "SOLD")
+        );
+        assert_eq!(
+            format_vendor_feedback_trigger("EQUIPPED Synth Rifle", false, VendorMovieTab::Buy),
+            ("purchased", "PURCHASED")
+        );
+        assert_eq!(
+            format_vendor_feedback_trigger("BOUGHT BACK Synth Rifle", false, VendorMovieTab::BuyBack),
+            ("purchased", "PURCHASED")
+        );
+        assert_eq!(
+            format_vendor_feedback_trigger("SOLD OUT", true, VendorMovieTab::Buy),
+            ("bad", "SOLD OUT")
+        );
+        assert_eq!(
+            format_vendor_feedback_trigger("BACKPACK FULL", true, VendorMovieTab::Buy),
+            ("bad", "BACKPACK FULL")
+        );
+        assert_eq!(
+            format_vendor_feedback_trigger("INSUFFICIENT FUNDS", true, VendorMovieTab::Buy),
+            ("bad", "INSUFFICIENT FUNDS")
+        );
+        assert_eq!(
+            format_vendor_feedback_trigger("AMMO FULL", true, VendorMovieTab::Buy),
+            ("bad", "AMMO FULL")
+        );
+        assert_eq!(
+            format_vendor_feedback_trigger("HEALTH FULL", true, VendorMovieTab::Buy),
+            ("bad", "HEALTH FULL")
+        );
+
+        // Dr. Zed grouped sections preserve HEALTH -> SHIELDS -> CLASS MODS -> RELICS order.
+        let mk_zed = |title: &str, sub: &str, featured: bool| VendorRowView {
+            title: title.to_string(),
+            subtitle: sub.to_string(),
+            rarity_name: "Common".to_string(),
+            rarity_color: [1.0, 1.0, 1.0],
+            price: 50,
+            currency_symbol: "$".to_string(),
+            featured,
+            sold_out: false,
+            affordable: true,
+        };
+        let zed_rows = vec![
+            mk_zed("Synth IOTD Shield", "LV 8 SHIELD", true),
+            mk_zed("Health Now!", "INSTANTLY HEALS 25%", false),
+            mk_zed("Synth Adaptive Shield", "LV 8 SHIELD", false),
+            mk_zed("Synth Siren Class Mod", "LV 8 CLASS MOD", false),
+            mk_zed("Synth Vitality Relic", "LV 8 RELIC", false),
+        ];
+        assert_eq!(
+            build_vendor_list_entries(&zed_rows, VendorShopTheme::Health, VendorMovieTab::Buy),
+            vec![
+                VendorListEntry::Header("HEALTH"),
+                VendorListEntry::Row { row_index: 1 },
+                VendorListEntry::Header("SHIELDS"),
+                VendorListEntry::Row { row_index: 2 },
+                VendorListEntry::Header("CLASS MODS"),
+                VendorListEntry::Row { row_index: 3 },
+                VendorListEntry::Header("RELICS"),
+                VendorListEntry::Row { row_index: 4 },
+            ]
+        );
+
         let mut row = make_synthetic_view(VendorTab::Buy, 0).rows.remove(0);
         row.subtitle.clear();
         row.title = "Synth Pistol".to_string();
@@ -4396,13 +4530,44 @@ mod tests {
             player.get_variable(handle, "rec_fb_frame").unwrap(),
             AsValue::String("sold".to_string())
         );
+        assert_eq!(
+            player.get_variable(handle, "rec_fb_label").unwrap(),
+            AsValue::String("SOLD".to_string())
+        );
+
+        // Switching immediately to BuyBack with a fresh `"SOLD ..."` toast must STILL trigger `"sold"` / `"SOLD"`
+        // and keep the bottom tooltip bar clean without prepending the toast string.
+        driver.set_active_tab_override(Some(VendorMovieTab::BuyBack));
+        sell_view.toast = Some("SOLD Long Synth Hyperion Repeater (+$528)".to_string());
+        assert!(driver.sync_view(&mut player, &sell_view).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "rec_fb_frame").unwrap(),
+            AsValue::String("sold".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_fb_label").unwrap(),
+            AsValue::String("SOLD".to_string())
+        );
+        match player.get_variable(handle, "rec_tooltip").unwrap() {
+            AsValue::String(s) => {
+                assert!(s.contains("[Enter] Buy Back"), "got {s}");
+                assert!(!s.contains("Hyperion"), "tooltip must not prepend toast, got {s}");
+            }
+            other => panic!("expected tooltip string, got {other:?}"),
+        }
+        driver.set_active_tab_override(None);
 
         // Same toast text with flipped `toast_is_error = true` must re-trigger `"bad"` feedback.
+        sell_view.toast = Some("SOLD OUT".to_string());
         sell_view.toast_is_error = true;
         assert!(driver.sync_view(&mut player, &sell_view).unwrap());
         assert_eq!(
             player.get_variable(handle, "rec_fb_frame").unwrap(),
             AsValue::String("bad".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_fb_label").unwrap(),
+            AsValue::String("SOLD OUT".to_string())
         );
 
         // Empty row list must hide previously visible fixed synthetic rows (`row0`, `row1`).
@@ -4473,6 +4638,45 @@ mod tests {
         assert_eq!(driver.hit_test_click(f32::NAN, 0.5), None);
         assert!(driver.visual_layout().iotd_cell.is_some());
         assert_eq!(driver.visual_layout().stock_cells.len(), 2);
+
+        // Exclusive highlight check: when IOTD (row 0, featured=true) is selected, ONLY IOTD is highlighted.
+        assert!(driver.visual_layout().iotd_cell.unwrap().selected);
+        assert!(driver.visual_layout().stock_cells.iter().all(|c| !c.selected));
+        assert_eq!(
+            player.get_variable(handle, "rec_iotd_sel").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.storagePanel.row0.selected")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // When non-featured SHOP row 1 is selected, ONLY SHOP row 1 is highlighted and IOTD is unselected!
+        let shelf_view = make_synthetic_view(VendorTab::Buy, 1);
+        assert!(driver.sync_view(&mut player, &shelf_view).unwrap());
+        assert!(!driver.visual_layout().iotd_cell.unwrap().selected);
+        assert_eq!(
+            driver
+                .visual_layout()
+                .stock_cells
+                .iter()
+                .filter(|c| c.selected)
+                .map(|c| c.row_index)
+                .collect::<Vec<_>>(),
+            vec![Some(1)]
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_iotd_sel").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "twoPanelInterface.storagePanel.row1.selected")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
     }
 
     #[test]

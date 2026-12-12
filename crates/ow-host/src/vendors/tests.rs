@@ -100,10 +100,11 @@ fn synthetic_vendors_aim_open_buy_ammo_health_weapon_sell_and_refuse_edge_cases(
             .is_none()
     );
 
-    // Re-aim and open Marcus Munitions.
+    // Re-aim and open Marcus Munitions: initial cursor highlights first non-featured SHOP row (row 1: Coach Gun).
     state.update_aim(&clear_world, [40.0, 0.0, 60.0], Rotator::default());
     assert_eq!(state.open_aimed(), Some(WorldAudioCue::VendorOpen));
     assert!(state.is_open());
+    assert_eq!(state.selected_index(), 1);
 
     let mut money = 250u32;
     let mut eridium = 8u32;
@@ -116,7 +117,6 @@ fn synthetic_vendors_aim_open_buy_ammo_health_weapon_sell_and_refuse_edge_cases(
     ]);
 
     // Buy row 1 (Uncommon Coach Gun, mv=30 -> price = trunc(30 * 5.22) = 156 <= 250).
-    state.move_selection(1, loadout.len());
     let buy_weap = state
         .confirm(&mut VendorTransactionContext {
             player_money: &mut money,
@@ -174,9 +174,11 @@ fn synthetic_vendors_aim_open_buy_ammo_health_weapon_sell_and_refuse_edge_cases(
     assert_eq!(loadout.len(), 1);
     assert_eq!(state.close(), Some(WorldAudioCue::VendorClose));
 
-    // Open Ammo Dump: SMG ammo (row 2) is full (360/360) -> refused with AMMO FULL; Pistol ammo (row 1) succeeds!
+    // Open Ammo Dump: initial cursor highlights row 1 (Pistol Ammo); moving +1 selects SMG ammo (row 2),
+    // which is full (360/360) -> refused with AMMO FULL; moving -1 back to Pistol ammo succeeds!
     assert_eq!(state.open_index(1), Some(WorldAudioCue::VendorOpen));
-    state.move_selection(2, loadout.len()); // SMG ammo row
+    assert_eq!(state.selected_index(), 1);
+    state.move_selection(1, loadout.len()); // SMG ammo row
     let ammo_full = state
         .confirm(&mut VendorTransactionContext {
             player_money: &mut money,
@@ -210,9 +212,10 @@ fn synthetic_vendors_aim_open_buy_ammo_health_weapon_sell_and_refuse_edge_cases(
     assert_eq!(ammo_ok.ammo_family_refilled, Some(WeaponFamily::Pistol));
     assert_eq!(ammo[0], 154);
 
-    // Open Dr. Zed's Meds: Health Now! (row 1) heals +25% HP (140 -> 195), then heals to 220, then refuses HEALTH FULL!
+    // Open Dr. Zed's Meds: initial cursor highlights Health Now! (row 1), which heals +25% HP (140 -> 195),
+    // then heals to 220, then refuses HEALTH FULL!
     assert_eq!(state.open_index(2), Some(WorldAudioCue::VendorOpen));
-    state.move_selection(1, loadout.len());
+    assert_eq!(state.selected_index(), 1);
     let heal1 = state
         .confirm(&mut VendorTransactionContext {
             player_money: &mut money,
@@ -329,7 +332,8 @@ fn vendor_buy_routes_to_backpack_when_loadout_full_and_sell_tab_lists_backpack_p
     let mut ammo = [100; 6];
     let caps = [200; 6];
 
-    // Buy row 0 (Shop Iron) -> goes to backpack without replacing active slot 0!
+    // Buy initial shelf row (row 1: Shop Repeater) -> goes to backpack without replacing active slot 0!
+    assert_eq!(vendors.selected_index(), 1);
     let bought = vendors
         .confirm(&mut VendorTransactionContext {
             player_money: &mut money,
@@ -413,7 +417,8 @@ fn vendor_buy_weapon_with_none_loadout_goes_to_backpack_and_refuses_when_full() 
     let mut ammo = [100; 6];
     let caps = [200; 6];
 
-    // With loadout: None, buying row 0 lands directly in inv.backpack!
+    // With loadout: None, buying initial shelf row (row 1: Overflow Repeater) lands directly in inv.backpack!
+    assert_eq!(vendors.selected_index(), 1);
     let bought = vendors
         .confirm(&mut VendorTransactionContext {
             player_money: &mut money,
@@ -430,7 +435,7 @@ fn vendor_buy_weapon_with_none_loadout_goes_to_backpack_and_refuses_when_full() 
     assert!(!bought.loadout_changed);
     assert_eq!(bought.audio_cue, WorldAudioCue::VendorBuy);
     assert_eq!(inv.used(), 1);
-    assert_eq!(inv.backpack[0].title(), "Jakobs No-Loadout Iron");
+    assert_eq!(inv.backpack[0].title(), "Jakobs Overflow Repeater");
     assert!(money < 1000);
 
     // Backpack is now full (1/1): buying row 1 with loadout: None must refuse WITHOUT taking money!
@@ -543,7 +548,8 @@ fn sanctuary_real_install_vendors_discover_stock_price_and_transact() {
         .position(|m| m.kind == ShopKind::Weapons)
         .expect("Marcus Munitions present");
     assert_eq!(vendors.open_index(marcus_idx), Some(WorldAudioCue::VendorOpen));
-    let item_price = vendors.machines()[marcus_idx].stock[0].price as u32;
+    let initial_sel = vendors.selected_index();
+    let item_price = vendors.machines()[marcus_idx].stock[initial_sel].price as u32;
     let mut money = item_price + 500;
     let mut eridium = 8u32;
     let mut health = 180.0f32;
@@ -1271,8 +1277,9 @@ fn sanctuary_real_install_vendors_roll_from_real_item_pools() {
     let expected_title = vendors.rolled_gear_for(zed_idx, shield_row_idx).unwrap().title.clone();
 
     vendors.open_index(zed_idx);
-    if shield_row_idx > 0 {
-        vendors.move_selection(shield_row_idx as i32, 0);
+    let delta = shield_row_idx as i32 - vendors.selected_index() as i32;
+    if delta != 0 {
+        vendors.move_selection(delta, 0);
     }
     let mut inv = InventoryState::new();
     let mut money = shield_price + 200;
@@ -1336,4 +1343,206 @@ fn sanctuary_real_install_vendors_roll_from_real_item_pools() {
     assert_eq!(inv.backpack.len(), 1);
     assert_eq!(inv.backpack[0].title(), expected_title);
     assert!(vendors.buy_back_entries().is_empty());
+}
+
+#[test]
+fn ammo_dump_and_dr_zed_shelf_order_preserves_rolled_gear_lockstep() {
+    // 1. Scrambled Ammo Dump stock + parallel rolled_gear sidecar ->
+    //    IOTD first, then AMMO (canonical 6 families), then GRENADES, then GRENADE MODS.
+    let gm_iotd = synthetic_rolled_gear(GearSlotKind::GrenadeMod, "Synth IOTD Frag", "ToyCorp", "Rare", 130);
+    let gm_a = synthetic_rolled_gear(GearSlotKind::GrenadeMod, "Synth Frag Alpha", "ToyCorp", "Uncommon", 70);
+    let gm_b = synthetic_rolled_gear(GearSlotKind::GrenadeMod, "Synth Frag Beta", "ToyCorp", "Common", 50);
+
+    let mut ammo_stock = vec![
+        stock_item_from_rolled_gear(&gm_a, false),
+        stock_item_from_ammo_spec(STANDARD_AMMO_SPECS[5], 8, false), // Rocket
+        stock_item_from_ammo_spec(GRENADE_AMMO_SPEC, 8, false),      // Grenades
+        stock_item_from_rolled_gear(&gm_b, false),
+        stock_item_from_rolled_gear(&gm_iotd, true),                 // Featured IOTD
+        stock_item_from_ammo_spec(STANDARD_AMMO_SPECS[3], 8, false), // Shotgun
+        stock_item_from_ammo_spec(STANDARD_AMMO_SPECS[0], 8, false), // Pistol
+        stock_item_from_ammo_spec(STANDARD_AMMO_SPECS[4], 8, false), // Sniper
+        stock_item_from_ammo_spec(STANDARD_AMMO_SPECS[1], 8, false), // SMG
+        stock_item_from_ammo_spec(STANDARD_AMMO_SPECS[2], 8, false), // AR
+    ];
+    let mut ammo_sidecar = vec![
+        Some(gm_a.clone()),
+        None,
+        None,
+        Some(gm_b.clone()),
+        Some(gm_iotd.clone()),
+        None,
+        None,
+        None,
+        None,
+        None,
+    ];
+
+    sort_vendor_stock_with_gear(ShopKind::Items, &mut ammo_stock, &mut ammo_sidecar);
+
+    assert_eq!(ammo_stock.len(), 10);
+    assert_eq!(ammo_sidecar.len(), 10);
+    assert!(ammo_stock[0].featured);
+    assert_eq!(ammo_stock[0].title, "Synth IOTD Frag");
+    assert_eq!(ammo_sidecar[0].as_ref().map(|g| g.title.as_str()), Some("Synth IOTD Frag"));
+
+    let expected_families = [
+        WeaponFamily::Pistol,
+        WeaponFamily::Smg,
+        WeaponFamily::AssaultRifle,
+        WeaponFamily::Shotgun,
+        WeaponFamily::SniperRifle,
+        WeaponFamily::Launcher,
+    ];
+    for (offset, expected_fam) in expected_families.into_iter().enumerate() {
+        let idx = 1 + offset;
+        assert!(!ammo_stock[idx].featured);
+        assert!(ammo_sidecar[idx].is_none());
+        assert!(
+            matches!(ammo_stock[idx].kind, VendorItemKind::Ammo { family, .. } if family == expected_fam),
+            "expected AMMO row {idx} to be {expected_fam:?}, got {:?}",
+            ammo_stock[idx]
+        );
+        assert!(!ammo_stock[idx].title.to_ascii_lowercase().contains("grenade"));
+    }
+    assert_eq!(ammo_stock[7].title, "Grenade Ammo (+3)");
+    assert!(ammo_sidecar[7].is_none());
+    assert_eq!(ammo_stock[8].title, "Synth Frag Alpha");
+    assert_eq!(ammo_sidecar[8].as_ref().map(|g| g.title.as_str()), Some("Synth Frag Alpha"));
+    assert_eq!(ammo_stock[9].title, "Synth Frag Beta");
+    assert_eq!(ammo_sidecar[9].as_ref().map(|g| g.title.as_str()), Some("Synth Frag Beta"));
+
+    // Fallback `roll_stock_for_kind(ShopKind::Items)` keeps IOTD at 0, 6 AMMO rows at 1..=6, GRENADE MODS after.
+    let fb_ammo = roll_stock_for_kind(ShopKind::Items, 8, 0, &[]);
+    assert!(fb_ammo[0].featured);
+    for idx in 1..=6 {
+        assert!(matches!(fb_ammo[idx].kind, VendorItemKind::Ammo { .. }));
+    }
+    for row in &fb_ammo[7..] {
+        assert!(matches!(row.kind, VendorItemKind::Gear { .. }));
+    }
+
+    // 2. Scrambled Dr. Zed stock + parallel rolled_gear sidecar ->
+    //    IOTD first, then HEALTH, then SHIELDS, then CLASS MODS, then RELICS.
+    let sh_iotd = synthetic_rolled_gear(GearSlotKind::Shield, "Synth IOTD Barrier", "ToyCorp", "Rare", 140);
+    let sh_a = synthetic_rolled_gear(GearSlotKind::Shield, "Synth Barrier A", "ToyCorp", "Uncommon", 90);
+    let sh_b = synthetic_rolled_gear(GearSlotKind::Shield, "Synth Barrier B", "ToyCorp", "Common", 60);
+    let cm_a = synthetic_rolled_gear(GearSlotKind::ClassMod, "Synth Siren Mod A", "ToyCorp", "Uncommon", 100);
+    let cm_b = synthetic_rolled_gear(GearSlotKind::ClassMod, "Synth Siren Mod B", "ToyCorp", "Common", 80);
+    let rel_a = synthetic_rolled_gear(GearSlotKind::Relic, "Synth Vitality Relic", "ToyCorp", "Rare", 110);
+
+    let mut zed_stock = vec![
+        stock_item_from_rolled_gear(&rel_a, false),
+        stock_item_from_rolled_gear(&cm_a, false),
+        stock_item_from_rolled_gear(&sh_a, false),
+        stock_item_from_rolled_gear(&sh_iotd, true),
+        stock_item_from_rolled_gear(&cm_b, false),
+        stock_item_from_health(8, false),
+        stock_item_from_rolled_gear(&sh_b, false),
+    ];
+    let mut zed_sidecar = vec![
+        Some(rel_a.clone()),
+        Some(cm_a.clone()),
+        Some(sh_a.clone()),
+        Some(sh_iotd.clone()),
+        Some(cm_b.clone()),
+        None,
+        Some(sh_b.clone()),
+    ];
+
+    sort_vendor_stock_with_gear(ShopKind::Health, &mut zed_stock, &mut zed_sidecar);
+
+    let ordered_titles: Vec<&str> = zed_stock.iter().map(|r| r.title.as_str()).collect();
+    assert_eq!(
+        ordered_titles,
+        vec![
+            "Synth IOTD Barrier",
+            "Health Now!",
+            "Synth Barrier A",
+            "Synth Barrier B",
+            "Synth Siren Mod A",
+            "Synth Siren Mod B",
+            "Synth Vitality Relic",
+        ]
+    );
+    let sidecar_titles: Vec<Option<&str>> = zed_sidecar
+        .iter()
+        .map(|g| g.as_ref().map(|item| item.title.as_str()))
+        .collect();
+    assert_eq!(
+        sidecar_titles,
+        vec![
+            Some("Synth IOTD Barrier"),
+            None,
+            Some("Synth Barrier A"),
+            Some("Synth Barrier B"),
+            Some("Synth Siren Mod A"),
+            Some("Synth Siren Mod B"),
+            Some("Synth Vitality Relic"),
+        ]
+    );
+
+    // Fallback `roll_stock_for_kind(ShopKind::Health)` puts IOTD at 0, Health Now! at 1, Shields at 2..
+    let fb_zed = roll_stock_for_kind(ShopKind::Health, 8, 0, &[]);
+    assert!(fb_zed[0].featured);
+    assert!(matches!(fb_zed[1].kind, VendorItemKind::Health { .. }));
+    for row in &fb_zed[2..] {
+        assert!(matches!(row.kind, VendorItemKind::Gear { .. }));
+    }
+}
+
+#[test]
+fn open_and_buy_tab_reset_select_first_non_featured_shelf_row_with_fallback() {
+    let pool = vec![
+        synthetic_weapon("Synth Featured", "Rare", WeaponFamily::Pistol, 50),
+        synthetic_weapon("Synth Shelf One", "Uncommon", WeaponFamily::Smg, 30),
+    ];
+    let mut iotd_only = synthetic_machine("V_IotdOnly", ShopKind::Weapons, [400.0, 0.0, 0.0], &pool);
+    iotd_only.stock.truncate(1); // Only the featured row remains.
+    let mut empty_shop = synthetic_machine("V_Empty", ShopKind::Weapons, [600.0, 0.0, 0.0], &[]);
+    empty_shop.stock.clear();
+
+    let machines = vec![
+        synthetic_machine("V_Weapons", ShopKind::Weapons, [200.0, 0.0, 0.0], &pool),
+        synthetic_machine("V_Ammo", ShopKind::Items, [300.0, 0.0, 0.0], &[]),
+        synthetic_machine("V_Health", ShopKind::Health, [350.0, 0.0, 0.0], &[]),
+        iotd_only,
+        empty_shop,
+    ];
+    let mut state = VendorsState::from_machines(machines, 20.0, 8, pool);
+
+    // Marcus, Ammo Dump, and Dr. Zed all have featured IOTD at index 0 and shelf row 0 at index 1.
+    for idx in 0..3 {
+        assert_eq!(state.open_index(idx), Some(WorldAudioCue::VendorOpen));
+        assert_eq!(state.selected_index(), 1, "machine {idx} must open on first non-featured shelf row");
+        assert!(!state.machines()[idx].stock[state.selected_index()].featured);
+
+        // Switching away and returning to Buy via set_page / set_tab / toggle_tab / cycle_tab
+        // must always highlight the first non-featured shelf row again.
+        state.set_page(VendorPage::Sell);
+        assert_eq!(state.selected_index(), 0);
+        state.set_page(VendorPage::Buy);
+        assert_eq!(state.selected_index(), 1);
+
+        state.set_tab(VendorTab::Sell);
+        assert_eq!(state.selected_index(), 0);
+        state.set_tab(VendorTab::Buy);
+        assert_eq!(state.selected_index(), 1);
+
+        state.toggle_tab(); // -> Sell
+        state.toggle_tab(); // -> Buy
+        assert_eq!(state.selected_index(), 1);
+
+        state.cycle_tab(1); // -> Sell
+        state.cycle_tab(1); // -> BuyBack
+        assert_eq!(state.selected_index(), 0);
+        state.cycle_tab(1); // -> Buy
+        assert_eq!(state.selected_index(), 1);
+    }
+
+    // Fallback to 0 when every row is featured or stock is empty.
+    assert_eq!(state.open_index(3), Some(WorldAudioCue::VendorOpen));
+    assert_eq!(state.selected_index(), 0);
+    assert_eq!(state.open_index(4), Some(WorldAudioCue::VendorOpen));
+    assert_eq!(state.selected_index(), 0);
 }
