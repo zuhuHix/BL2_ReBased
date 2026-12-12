@@ -1,15 +1,18 @@
-//! Owner: lane SM2-SKILLS-LIVE-AND-POLISH (`lane/sm2-live-maya-skill-effects-and-card-polish`).
-//! Data-driven live Maya skill effect modifiers for `ow-host --play`, computed dynamically at runtime from
-//! [`MayaSkillTreeState`] (`SkillNodeDesc::stats_by_grade` extracted from the player's installed Borderlands 2
-//! packages) and combined via clean-room `ow-skills` / `ow-attr` rules.
+//! Owner: lane SM2-SKILLS-LIVE-AND-POLISH (`lane/sm2-live-maya-skill-effects-and-card-polish`);
+//! extended by lane WC3-VAULT-HUNTER-PROFILES-AND-CLASS-MODIFIERS
+//! (`lane/wc3-vault-hunter-profiles-and-class-modifiers`).
+//! Data-driven live skill effect modifiers and multi-class [`VaultHunterCombatProfile`] baselines for
+//! `ow-host --play`, computed dynamically at runtime from [`MayaSkillTreeState`] / extracted skill
+//! tree stat descriptions (`SkillNodeDesc::stats_by_grade` extracted from the player's installed
+//! Borderlands 2 packages) and combined via clean-room `ow-skills` / `ow-attr` rules.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
 //! **Clean-room & verification status (`AGENTS.md` rules 1 & 7):**
 //! - Zero game-derived skill stat tables or descriptions are hardcoded here: [`LiveMayaSkillModifiers::from_skill_tree`]
-//!   parses every trained skill's active `stats_by_grade` entry dynamically at runtime (`grade + class_mod_bonus`),
-//!   yielding neutral (`0.0` bonus / `1.0` multiplier) modifiers whenever no skills are invested or `stats_by_grade`
-//!   is empty.
+//!   and [`compute_generic_skill_bonuses`] parse trained skill stat lines dynamically at runtime,
+//!   yielding neutral (`0.0` bonus / `1.0` multiplier) modifiers whenever no skills are invested or
+//!   stat lines are empty.
 //! - **Verified in live `Borderlands2.exe`** (`bl-sdk`, Maya Level 8 `Save0008.sav` in `Sanctuary_P`, 2026-12-11,
 //!   memory-only with `block_saves()`):
 //!   - `Ward` (`g0 -> g2 -> g5`): additive shield capacity scaling (`+5%/grade`, exact `5:2` delta ratio) and
@@ -22,16 +25,22 @@
 //!   - `Foresight` (`g5`): decreases active weapon `ReloadTime` reciprocally via reload speed bonus.
 //! - **Remaining `UNVERIFIED`**: cooldown-rate scaling (`Quicken`), `Suspension` runtime Phaselock duration,
 //!   `Wreck` Phaselock-active gating, `Elated` / `Sweet Release` healing, `Helios` / `Ruin` / `Converge` host
-//!   stand-ins, and `MIN_*`/`MAX_*` host guardrails remain **UNVERIFIED** in the running game.
+//!   stand-ins, all [`VaultHunterCombatProfile`] class baselines / [`ActionSkillArchetype`] parameters
+//!   (non-Siren action skill durations/cooldowns and level-1 base health across classes),
+//!   [`GenericSkillBonusSummary`] percentage folding, and `MIN_*`/`MAX_*` host guardrails remain
+//!   **UNVERIFIED** in the running game.
+
+use std::collections::BTreeSet;
 
 use ow_assets::skill_tree::SkillStatLine;
 use ow_attr::stack::ModifierType;
 
 use crate::inventory_movie::status_tabs::MayaSkillTreeState;
+use crate::pause_movie::VaultHunterClass;
 use crate::weapon::WeaponSkillModifiers;
 
 /// Clean-room verification record cited by this module.
-pub const RECORD: &str = "crates/ow-skills/src/phaselock.rs; docs/verification/NATIVE_ATTRIBUTES.md; lane SM2-SKILLS-LIVE-AND-POLISH";
+pub const RECORD: &str = "crates/ow-skills/src/phaselock.rs; docs/verification/NATIVE_ATTRIBUTES.md; docs/verification/NATIVE_PROGRESSION.md; lane SM2-SKILLS-LIVE-AND-POLISH; lane WC3-VAULT-HUNTER-PROFILES-AND-CLASS-MODIFIERS";
 
 /// Safe lower/upper bounds for sanitized skill multipliers (**UNVERIFIED** host guardrails).
 const MIN_STAT_MULTIPLIER: f32 = 0.1;
@@ -43,6 +52,17 @@ const MAX_PHASELOCK_DURATION_SEC: f32 = 60.0;
 const MIN_PHASELOCK_COOLDOWN_SEC: f32 = 0.5;
 const MAX_PHASELOCK_COOLDOWN_SEC: f32 = 120.0;
 const MAX_PARSED_MAGNITUDE: f32 = 1_000.0;
+
+/// Host stand-in level-1 base maximum health (`80 * 1.13^1 = 90.4`, matching Maya's recorded L1
+/// `HealthPool` in `docs/verification/NATIVE_PROGRESSION.md`; **UNVERIFIED** for other classes).
+const DEFAULT_BASE_MAX_HEALTH_LV1: f32 = 90.4;
+/// Safe lower/upper bounds for [`VaultHunterCombatProfile`] fields (**UNVERIFIED** host guardrails).
+const MIN_BASE_HEALTH: f32 = 1.0;
+const MAX_BASE_HEALTH: f32 = 1_000_000.0;
+const MIN_ACTION_DURATION_SEC: f32 = MIN_PHASELOCK_DURATION_SEC;
+const MAX_ACTION_DURATION_SEC: f32 = 120.0;
+const MIN_ACTION_COOLDOWN_SEC: f32 = MIN_PHASELOCK_COOLDOWN_SEC;
+const MAX_ACTION_COOLDOWN_SEC: f32 = 300.0;
 
 /// Live aggregated Maya skill bonuses computed dynamically from [`MayaSkillTreeState`] (`stats_by_grade` +
 /// Class Mod rank bonuses; **UNVERIFIED** host gameplay projection).
@@ -453,10 +473,479 @@ fn classify_and_accumulate(
     }
 }
 
+/// Mechanical Action Skill archetype for a playable Vault Hunter class
+/// (`UNVERIFIED` host stand-in; Phase 6 multi-class readiness).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ActionSkillArchetype {
+    #[default]
+    Phaselock,
+    DeployTurret,
+    DualWield,
+    StealthDecoy,
+    SummonCompanion,
+    MeleeRampage,
+}
+
+/// Unified data-driven combat baseline and modifier profile for any Vault Hunter class
+/// (`UNVERIFIED` host stand-in; Phase 6 multi-class readiness).
+///
+/// Gives `play.rs` a single finite, strictly bounded combat-modifier contract regardless of active
+/// [`VaultHunterClass`]: [`VaultHunterCombatProfile::for_class`] supplies clean baselines (matching
+/// Maya's live-play Phaselock constants for [`VaultHunterClass::Siren`]), and
+/// [`VaultHunterCombatProfile::with_maya_skill_modifiers`] /
+/// [`VaultHunterCombatProfile::with_generic_skill_bonuses`] fold live skill-tree bonuses into that
+/// same contract.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VaultHunterCombatProfile {
+    pub class: VaultHunterClass,
+    pub archetype: ActionSkillArchetype,
+    pub base_max_health_lv1: f32,
+    pub base_action_cooldown_sec: f32,
+    pub base_action_duration_sec: f32,
+    pub move_speed_scale: f32,
+    pub melee_damage_scale: f32,
+    pub weapon_damage_scale: f32,
+    pub shield_capacity_scale: f32,
+    pub shield_recharge_rate_scale: f32,
+    pub elemental_chance_scale: f32,
+}
+
+impl Default for VaultHunterCombatProfile {
+    fn default() -> Self {
+        Self::for_class(VaultHunterClass::Siren)
+    }
+}
+
+impl VaultHunterCombatProfile {
+    /// Returns a clean, finite, positive baseline combat profile for `class` (`UNVERIFIED` host
+    /// stand-in).
+    ///
+    /// [`VaultHunterClass::Siren`] matches Maya's live-play baselines (`13.0 s` Phaselock cooldown,
+    /// `5.0 s` Phaselock duration, `90.4` L1 max health, `1.0x` scales). The remaining five classes
+    /// carry labelled `UNVERIFIED` host stand-in Action Skill timings and neutral `1.0x` scales.
+    pub const fn for_class(class: VaultHunterClass) -> Self {
+        let (archetype, base_action_cooldown_sec, base_action_duration_sec) = match class {
+            VaultHunterClass::Siren => (
+                ActionSkillArchetype::Phaselock,
+                crate::loadout::PHASELOCK_COOLDOWN_SECONDS,
+                crate::loadout::PHASELOCK_DURATION_SECONDS,
+            ),
+            VaultHunterClass::Commando => (ActionSkillArchetype::DeployTurret, 42.0, 20.0),
+            VaultHunterClass::Gunzerker => (ActionSkillArchetype::DualWield, 42.0, 20.0),
+            VaultHunterClass::Assassin => (ActionSkillArchetype::StealthDecoy, 15.0, 5.0),
+            VaultHunterClass::Mechromancer => (ActionSkillArchetype::SummonCompanion, 60.0, 60.0),
+            VaultHunterClass::Psycho => (ActionSkillArchetype::MeleeRampage, 120.0, 15.0),
+        };
+        Self {
+            class,
+            archetype,
+            base_max_health_lv1: DEFAULT_BASE_MAX_HEALTH_LV1,
+            base_action_cooldown_sec,
+            base_action_duration_sec,
+            move_speed_scale: 1.0,
+            melee_damage_scale: 1.0,
+            weapon_damage_scale: 1.0,
+            shield_capacity_scale: 1.0,
+            shield_recharge_rate_scale: 1.0,
+            elemental_chance_scale: 1.0,
+        }
+    }
+
+    /// Folds [`LiveMayaSkillModifiers`] into this profile with strict finite/clamp guards so
+    /// `play.rs` can read one unified combat-modifier contract regardless of class (`UNVERIFIED`
+    /// host projection).
+    ///
+    /// Always-active weapon bonuses (`to_weapon_modifiers(false)`) fold into `weapon_damage_scale`
+    /// and `elemental_chance_scale`; Phaselock-gated bonuses (such as `Wreck`) remain separately
+    /// gated on active Phaselock state via [`LiveMayaSkillModifiers::to_weapon_modifiers`].
+    pub fn with_maya_skill_modifiers(&self, mods: &LiveMayaSkillModifiers) -> Self {
+        let baseline = Self::for_class(self.class);
+        let base_hp = sanitize_positive_clamped(
+            self.base_max_health_lv1,
+            baseline.base_max_health_lv1,
+            MIN_BASE_HEALTH,
+            MAX_BASE_HEALTH,
+        );
+        let base_cd = sanitize_positive_clamped(
+            self.base_action_cooldown_sec,
+            baseline.base_action_cooldown_sec,
+            MIN_ACTION_COOLDOWN_SEC,
+            MAX_ACTION_COOLDOWN_SEC,
+        );
+        let max_dur = if self.archetype == ActionSkillArchetype::Phaselock {
+            MAX_PHASELOCK_DURATION_SEC
+        } else {
+            MAX_ACTION_DURATION_SEC
+        };
+        let base_dur = sanitize_positive_clamped(
+            self.base_action_duration_sec,
+            baseline.base_action_duration_sec,
+            MIN_ACTION_DURATION_SEC,
+            max_dur,
+        );
+
+        let cd_rate = sanitize_f32(mods.cooldown_rate_bonus, 0.0).clamp(0.0, MAX_STAT_MULTIPLIER);
+        let raw_cd = base_cd / (1.0 + cd_rate);
+        let folded_cd = if raw_cd.is_finite() {
+            raw_cd.clamp(MIN_ACTION_COOLDOWN_SEC, MAX_ACTION_COOLDOWN_SEC)
+        } else {
+            base_cd
+        };
+
+        let dur_add = sanitize_f32(mods.phaselock_duration_add_sec, 0.0)
+            .clamp(-(base_dur - MIN_ACTION_DURATION_SEC).max(0.0), MAX_PHASELOCK_DURATION_SEC);
+        let raw_dur = ow_skills::phaselock::lock_duration(base_dur, &[(ModifierType::PostAdd, dur_add)]);
+        let folded_dur = if raw_dur.is_finite() {
+            raw_dur.clamp(MIN_ACTION_DURATION_SEC, max_dur)
+        } else {
+            base_dur
+        };
+
+        let weapon_mods = mods.to_weapon_modifiers(false);
+        let move_bonus = sanitize_f32(mods.move_speed_bonus, 0.0).clamp(-0.5, 2.0);
+
+        let base_move = sanitize_scale(self.move_speed_scale);
+        let base_melee = sanitize_scale(self.melee_damage_scale);
+        let base_weapon = sanitize_scale(self.weapon_damage_scale);
+        let base_shield_cap = sanitize_scale(self.shield_capacity_scale);
+        let base_shield_rate = sanitize_scale(self.shield_recharge_rate_scale);
+        let base_elem = sanitize_scale(self.elemental_chance_scale);
+
+        Self {
+            class: self.class,
+            archetype: self.archetype,
+            base_max_health_lv1: base_hp,
+            base_action_cooldown_sec: folded_cd,
+            base_action_duration_sec: folded_dur,
+            move_speed_scale: (base_move * (1.0 + move_bonus))
+                .clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER),
+            melee_damage_scale: base_melee,
+            weapon_damage_scale: (base_weapon * weapon_mods.gun_damage_mult)
+                .clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER),
+            shield_capacity_scale: (base_shield_cap * mods.shield_capacity_multiplier())
+                .clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER),
+            shield_recharge_rate_scale: (base_shield_rate * mods.shield_recharge_rate_multiplier())
+                .clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER),
+            elemental_chance_scale: (base_elem * weapon_mods.elemental_chance_mult)
+                .clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER),
+        }
+    }
+
+    /// Folds class-agnostic [`GenericSkillBonusSummary`] modifiers into this profile with strict
+    /// finite/clamp guards (`UNVERIFIED` host projection).
+    pub fn with_generic_skill_bonuses(&self, bonuses: &GenericSkillBonusSummary) -> Self {
+        let baseline = Self::for_class(self.class);
+        let base_hp = sanitize_positive_clamped(
+            self.base_max_health_lv1,
+            baseline.base_max_health_lv1,
+            MIN_BASE_HEALTH,
+            MAX_BASE_HEALTH,
+        );
+        let base_cd = sanitize_positive_clamped(
+            self.base_action_cooldown_sec,
+            baseline.base_action_cooldown_sec,
+            MIN_ACTION_COOLDOWN_SEC,
+            MAX_ACTION_COOLDOWN_SEC,
+        );
+        let max_dur = if self.archetype == ActionSkillArchetype::Phaselock {
+            MAX_PHASELOCK_DURATION_SEC
+        } else {
+            MAX_ACTION_DURATION_SEC
+        };
+        let base_dur = sanitize_positive_clamped(
+            self.base_action_duration_sec,
+            baseline.base_action_duration_sec,
+            MIN_ACTION_DURATION_SEC,
+            max_dur,
+        );
+
+        let base_move = sanitize_scale(self.move_speed_scale);
+        let base_melee = sanitize_scale(self.melee_damage_scale);
+        let base_weapon = sanitize_scale(self.weapon_damage_scale);
+        let base_shield_cap = sanitize_scale(self.shield_capacity_scale);
+        let base_shield_rate = sanitize_scale(self.shield_recharge_rate_scale);
+        let base_elem = sanitize_scale(self.elemental_chance_scale);
+
+        Self {
+            class: self.class,
+            archetype: self.archetype,
+            base_max_health_lv1: (base_hp * bonuses.max_health_multiplier())
+                .clamp(MIN_BASE_HEALTH, MAX_BASE_HEALTH),
+            base_action_cooldown_sec: bonuses.effective_cooldown(base_cd),
+            base_action_duration_sec: base_dur,
+            move_speed_scale: base_move,
+            melee_damage_scale: (base_melee * bonuses.melee_damage_multiplier())
+                .clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER),
+            weapon_damage_scale: (base_weapon * bonuses.gun_damage_multiplier())
+                .clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER),
+            shield_capacity_scale: (base_shield_cap * bonuses.shield_capacity_multiplier())
+                .clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER),
+            shield_recharge_rate_scale: base_shield_rate,
+            elemental_chance_scale: base_elem,
+        }
+    }
+}
+
+/// Aggregated class-agnostic percentage skill bonuses parsed dynamically from extracted skill tree
+/// stat descriptions (`UNVERIFIED` host stand-in; zero hardcoded skill names).
+///
+/// Every field is an additive fractional bonus defaulting to `0.0` (meaning `1.0x` neutral
+/// multiplier) and strictly sanitized to finite values in `-0.9..=9.0`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct GenericSkillBonusSummary {
+    /// Additive fractional gun / weapon damage bonus (e.g. `+0.15` for `+15% Gun Damage`).
+    pub gun_damage_bonus: f32,
+    /// Additive fractional fire rate bonus (e.g. `+0.10` for `+10% Fire Rate`).
+    pub fire_rate_bonus: f32,
+    /// Additive fractional reload speed bonus (e.g. `+0.125` for `+12.5% Reload Speed`).
+    pub reload_speed_bonus: f32,
+    /// Additive fractional maximum health bonus (e.g. `+0.20` for `+20% Max Health`).
+    pub max_health_bonus: f32,
+    /// Additive fractional shield capacity bonus (e.g. `+0.15` for `+15% Shield Capacity`).
+    pub shield_capacity_bonus: f32,
+    /// Additive fractional Action Skill cooldown-rate bonus (`+0.20` for `+20% Cooldown Rate`
+    /// or `-20% Cooldown`, applied reciprocally as `base / (1.0 + cooldown_rate_bonus)`,
+    /// **UNVERIFIED**).
+    pub cooldown_rate_bonus: f32,
+    /// Additive fractional melee damage bonus (e.g. `+0.25` for `+25% Melee Damage`).
+    pub melee_damage_bonus: f32,
+    /// Additive fractional critical hit damage bonus (e.g. `+0.18` for `+18% Critical Hit Damage`).
+    pub crit_damage_bonus: f32,
+}
+
+impl GenericSkillBonusSummary {
+    /// Multiplier applied to base gun damage (`0.1..=10.0`, **UNVERIFIED**).
+    pub fn gun_damage_multiplier(&self) -> f32 {
+        (1.0 + sanitize_f32(self.gun_damage_bonus, 0.0)).clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER)
+    }
+
+    /// Multiplier applied to base fire rate (`0.1..=10.0`, **UNVERIFIED**).
+    pub fn fire_rate_multiplier(&self) -> f32 {
+        (1.0 + sanitize_f32(self.fire_rate_bonus, 0.0)).clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER)
+    }
+
+    /// Multiplier applied to base reload speed (`0.1..=10.0`, **UNVERIFIED**).
+    pub fn reload_speed_multiplier(&self) -> f32 {
+        (1.0 + sanitize_f32(self.reload_speed_bonus, 0.0)).clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER)
+    }
+
+    /// Multiplier applied to base maximum health (`0.1..=10.0`, **UNVERIFIED**).
+    pub fn max_health_multiplier(&self) -> f32 {
+        (1.0 + sanitize_f32(self.max_health_bonus, 0.0)).clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER)
+    }
+
+    /// Multiplier applied to base shield capacity (`0.1..=10.0`, **UNVERIFIED**).
+    pub fn shield_capacity_multiplier(&self) -> f32 {
+        (1.0 + sanitize_f32(self.shield_capacity_bonus, 0.0)).clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER)
+    }
+
+    /// Multiplier applied to base melee damage (`0.1..=10.0`, **UNVERIFIED**).
+    pub fn melee_damage_multiplier(&self) -> f32 {
+        (1.0 + sanitize_f32(self.melee_damage_bonus, 0.0)).clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER)
+    }
+
+    /// Multiplier applied to base critical hit damage (`0.1..=10.0`, **UNVERIFIED**).
+    pub fn crit_damage_multiplier(&self) -> f32 {
+        (1.0 + sanitize_f32(self.crit_damage_bonus, 0.0)).clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER)
+    }
+
+    /// Computes effective Action Skill cooldown via `base / (1.0 + cooldown_rate_bonus)` clamped
+    /// to safe finite bounds (**UNVERIFIED**).
+    pub fn effective_cooldown(&self, base_cooldown_sec: f32) -> f32 {
+        let base = sanitize_positive_clamped(
+            base_cooldown_sec,
+            crate::loadout::PHASELOCK_COOLDOWN_SECONDS,
+            MIN_ACTION_COOLDOWN_SEC,
+            MAX_ACTION_COOLDOWN_SEC,
+        );
+        let rate_scale = (1.0 + sanitize_f32(self.cooldown_rate_bonus, 0.0))
+            .clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER);
+        let raw = base / rate_scale;
+        if raw.is_finite() {
+            raw.clamp(MIN_ACTION_COOLDOWN_SEC, MAX_ACTION_COOLDOWN_SEC)
+        } else {
+            base
+        }
+    }
+
+    fn sanitize_fields(&mut self) {
+        self.gun_damage_bonus = sanitize_f32(self.gun_damage_bonus, 0.0).clamp(-0.9, 9.0);
+        self.fire_rate_bonus = sanitize_f32(self.fire_rate_bonus, 0.0).clamp(-0.9, 9.0);
+        self.reload_speed_bonus = sanitize_f32(self.reload_speed_bonus, 0.0).clamp(-0.9, 9.0);
+        self.max_health_bonus = sanitize_f32(self.max_health_bonus, 0.0).clamp(-0.9, 9.0);
+        self.shield_capacity_bonus = sanitize_f32(self.shield_capacity_bonus, 0.0).clamp(-0.9, 9.0);
+        self.cooldown_rate_bonus = sanitize_f32(self.cooldown_rate_bonus, 0.0).clamp(-0.9, 9.0);
+        self.melee_damage_bonus = sanitize_f32(self.melee_damage_bonus, 0.0).clamp(-0.9, 9.0);
+        self.crit_damage_bonus = sanitize_f32(self.crit_damage_bonus, 0.0).clamp(-0.9, 9.0);
+    }
+}
+
+/// Parses data-driven percentage stat descriptions for any Vault Hunter's active allocated skills
+/// with zero hardcoded skill names and strict finite/clamp bounds (`UNVERIFIED` host stand-in).
+///
+/// - `allocated`: `(skill_id, rank)` pairs from the active skill tree; untrained entries
+///   (`rank == 0`) contribute nothing.
+/// - `stats_lines`: `(skill_id, stat_text)` pairs carrying the skill's active-grade formatted stat
+///   descriptions (e.g. `"+15% Gun Damage"`, `"-20% Cooldown"`, `"+12.5% Reload Speed"`). Only lines
+///   whose `skill_id` matches an allocated skill with `rank > 0` (ASCII case-insensitive, trimmed)
+///   and contain a finite percentage token are accumulated.
+pub fn compute_generic_skill_bonuses(
+    allocated: &[(String, u8)],
+    stats_lines: &[(&str, &str)],
+) -> GenericSkillBonusSummary {
+    let mut out = GenericSkillBonusSummary::default();
+    if allocated.is_empty() || stats_lines.is_empty() {
+        return out;
+    }
+
+    let active_skills: BTreeSet<String> = allocated
+        .iter()
+        .filter(|(id, rank)| *rank > 0 && !id.trim().is_empty())
+        .map(|(id, _)| id.trim().to_ascii_lowercase())
+        .collect();
+    if active_skills.is_empty() {
+        return out;
+    }
+
+    for &(skill_id, stat_text) in stats_lines {
+        let key = skill_id.trim().to_ascii_lowercase();
+        if !active_skills.contains(&key) {
+            continue;
+        }
+        let Some(raw_pct) = parse_first_percent_number(stat_text) else {
+            continue;
+        };
+        if !raw_pct.is_finite() {
+            continue;
+        }
+        let clamped_raw = raw_pct.clamp(-MAX_PARSED_MAGNITUDE, MAX_PARSED_MAGNITUDE);
+        let frac = clamped_raw / 100.0;
+        let label = stat_text.to_ascii_lowercase();
+        classify_generic_stat_line(&mut out, &label, frac);
+    }
+
+    out.sanitize_fields();
+    out
+}
+
+fn sanitize_positive_clamped(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value.clamp(min, max)
+    } else {
+        fallback.clamp(min, max)
+    }
+}
+
+fn sanitize_scale(value: f32) -> f32 {
+    sanitize_positive_clamped(value, 1.0, MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER)
+}
+
+/// Extracts the first standalone finite signed decimal percentage token (`[+-]?\d+(\.\d+)?\s*%`,
+/// also accepting Unicode minus `\u{2212}`) from `text`. Rejects non-percentage numbers, malformed
+/// double signs, and alphanumeric-prefixed fragments such as scientific notation overflow (`1e999%`).
+fn parse_first_percent_number(text: &str) -> Option<f32> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    while i < len {
+        let (_, ch) = chars[i];
+        let is_sign = ch == '+' || ch == '-' || ch == '\u{2212}';
+        let starts_num = ch.is_ascii_digit()
+            || (is_sign
+                && i + 1 < len
+                && (chars[i + 1].1.is_ascii_digit()
+                    || (chars[i + 1].1 == '.'
+                        && i + 2 < len
+                        && chars[i + 2].1.is_ascii_digit())))
+            || (ch == '.' && i + 1 < len && chars[i + 1].1.is_ascii_digit());
+        if !starts_num {
+            i += 1;
+            continue;
+        }
+        // Reject tokens glued onto an identifier, exponent, dot, or duplicate sign (`1e999%`, `++15%`).
+        let invalid_prefix = i > 0 && {
+            let prev = chars[i - 1].1;
+            prev.is_ascii_alphanumeric()
+                || prev == '+'
+                || prev == '-'
+                || prev == '\u{2212}'
+                || prev == '.'
+        };
+
+        let mut buf = String::new();
+        if is_sign {
+            buf.push(if ch == '+' { '+' } else { '-' });
+            i += 1;
+        }
+        let mut saw_dot = false;
+        let mut saw_digit = false;
+        while i < len {
+            let c = chars[i].1;
+            if c.is_ascii_digit() {
+                buf.push(c);
+                saw_digit = true;
+                i += 1;
+            } else if c == '.' && !saw_dot {
+                buf.push(c);
+                saw_dot = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        if !saw_digit || invalid_prefix {
+            continue;
+        }
+        let mut j = i;
+        while j < len && chars[j].1.is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < len
+            && chars[j].1 == '%'
+            && let Ok(val) = buf.parse::<f32>()
+            && val.is_finite()
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn classify_generic_stat_line(out: &mut GenericSkillBonusSummary, label: &str, frac: f32) {
+    if label.contains("critical hit damage")
+        || label.contains("critical damage")
+        || label.contains("crit damage")
+    {
+        out.crit_damage_bonus += frac;
+    } else if label.contains("melee damage") {
+        out.melee_damage_bonus += frac;
+    } else if label.contains("gun damage") || label.contains("weapon damage") {
+        out.gun_damage_bonus += frac;
+    } else if label.contains("fire rate") {
+        out.fire_rate_bonus += frac;
+    } else if label.contains("reload speed") {
+        out.reload_speed_bonus += frac;
+    } else if label.contains("max health") || label.contains("maximum health") {
+        out.max_health_bonus += frac;
+    } else if label.contains("shield capacity") || label.contains("max shield") {
+        out.shield_capacity_bonus += frac;
+    } else if label.contains("cooldown rate") {
+        out.cooldown_rate_bonus += frac;
+    } else if label.contains("cooldown") {
+        // Negative cooldown percentage (e.g. "-20% Cooldown") represents faster recharge rate.
+        out.cooldown_rate_bonus += -frac;
+    }
+}
+
 // Compile-time Send guarantee so `ActionBridge` can move modifiers across UI/sim thread boundaries.
 const _: fn() = || {
     fn is_send<T: Send>() {}
     is_send::<LiveMayaSkillModifiers>();
+    is_send::<ActionSkillArchetype>();
+    is_send::<VaultHunterCombatProfile>();
+    is_send::<GenericSkillBonusSummary>();
 };
 
 #[cfg(test)]
@@ -818,5 +1307,252 @@ mod tests {
         let mut penalty = LiveMayaSkillModifiers::default();
         penalty.shield_recharge_delay_bonus = 0.25;
         assert!((penalty.shield_recharge_delay_multiplier() - 1.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn vault_hunter_combat_profiles_cover_all_six_classes_with_distinct_archetypes_and_maya_parity() {
+        let mut archetypes = BTreeSet::new();
+        for class in VaultHunterClass::ALL {
+            let p = VaultHunterCombatProfile::for_class(class);
+            assert_eq!(p.class, class);
+            assert!(p.base_max_health_lv1.is_finite() && p.base_max_health_lv1 > 0.0);
+            assert!(p.base_action_cooldown_sec.is_finite() && p.base_action_cooldown_sec > 0.0);
+            assert!(p.base_action_duration_sec.is_finite() && p.base_action_duration_sec > 0.0);
+            assert!(p.move_speed_scale.is_finite() && p.move_speed_scale > 0.0);
+            assert!(p.melee_damage_scale.is_finite() && p.melee_damage_scale > 0.0);
+            assert!(p.weapon_damage_scale.is_finite() && p.weapon_damage_scale > 0.0);
+            assert!(p.shield_capacity_scale.is_finite() && p.shield_capacity_scale > 0.0);
+            assert!(p.shield_recharge_rate_scale.is_finite() && p.shield_recharge_rate_scale > 0.0);
+            assert!(p.elemental_chance_scale.is_finite() && p.elemental_chance_scale > 0.0);
+            assert!(archetypes.insert(p.archetype), "duplicate archetype for {class:?}");
+        }
+        assert_eq!(archetypes.len(), 6);
+
+        // Siren matches Maya's exact live-play baselines and Default.
+        let siren = VaultHunterCombatProfile::for_class(VaultHunterClass::Siren);
+        assert_eq!(VaultHunterCombatProfile::default(), siren);
+        assert_eq!(siren.archetype, ActionSkillArchetype::Phaselock);
+        assert_eq!(siren.base_action_cooldown_sec, crate::loadout::PHASELOCK_COOLDOWN_SECONDS);
+        assert_eq!(siren.base_action_duration_sec, crate::loadout::PHASELOCK_DURATION_SECONDS);
+        assert!((siren.base_max_health_lv1 - 90.4).abs() < 1e-6);
+        assert_eq!(siren.move_speed_scale, 1.0);
+        assert_eq!(siren.melee_damage_scale, 1.0);
+        assert_eq!(siren.weapon_damage_scale, 1.0);
+        assert_eq!(siren.shield_capacity_scale, 1.0);
+        assert_eq!(siren.shield_recharge_rate_scale, 1.0);
+        assert_eq!(siren.elemental_chance_scale, 1.0);
+
+        // Labelled UNVERIFIED host stand-in timings for the remaining 5 Vault Hunters.
+        let commando = VaultHunterCombatProfile::for_class(VaultHunterClass::Commando);
+        assert_eq!(commando.archetype, ActionSkillArchetype::DeployTurret);
+        assert_eq!((commando.base_action_cooldown_sec, commando.base_action_duration_sec), (42.0, 20.0));
+
+        let gunzerker = VaultHunterCombatProfile::for_class(VaultHunterClass::Gunzerker);
+        assert_eq!(gunzerker.archetype, ActionSkillArchetype::DualWield);
+        assert_eq!((gunzerker.base_action_cooldown_sec, gunzerker.base_action_duration_sec), (42.0, 20.0));
+
+        let assassin = VaultHunterCombatProfile::for_class(VaultHunterClass::Assassin);
+        assert_eq!(assassin.archetype, ActionSkillArchetype::StealthDecoy);
+        assert_eq!((assassin.base_action_cooldown_sec, assassin.base_action_duration_sec), (15.0, 5.0));
+
+        let mechromancer = VaultHunterCombatProfile::for_class(VaultHunterClass::Mechromancer);
+        assert_eq!(mechromancer.archetype, ActionSkillArchetype::SummonCompanion);
+        assert_eq!(
+            (mechromancer.base_action_cooldown_sec, mechromancer.base_action_duration_sec),
+            (60.0, 60.0)
+        );
+
+        let psycho = VaultHunterCombatProfile::for_class(VaultHunterClass::Psycho);
+        assert_eq!(psycho.archetype, ActionSkillArchetype::MeleeRampage);
+        assert_eq!((psycho.base_action_cooldown_sec, psycho.base_action_duration_sec), (120.0, 15.0));
+    }
+
+    #[test]
+    fn with_maya_skill_modifiers_folds_live_bonuses_and_clamps_non_finite_extremes() {
+        let siren = VaultHunterCombatProfile::for_class(VaultHunterClass::Siren);
+
+        // Neutral modifiers preserve the baseline profile identically.
+        assert_eq!(siren.with_maya_skill_modifiers(&LiveMayaSkillModifiers::default()), siren);
+
+        // Synthetic bonuses fold cleanly into unified profile fields (excluding Phaselock-only Wreck).
+        let mods = LiveMayaSkillModifiers {
+            cooldown_rate_bonus: 0.25,
+            phaselock_duration_add_sec: 1.5,
+            move_speed_bonus: 0.20,
+            gun_damage_bonus: 0.15,
+            wreck_gun_damage_bonus: 0.30,
+            shield_capacity_bonus: 0.30,
+            shield_recharge_rate_bonus: 0.12,
+            elemental_chance_bonus: 0.14,
+            ..LiveMayaSkillModifiers::default()
+        };
+        let folded = siren.with_maya_skill_modifiers(&mods);
+        assert_eq!(folded.class, VaultHunterClass::Siren);
+        assert_eq!(folded.archetype, ActionSkillArchetype::Phaselock);
+        assert!((folded.base_action_cooldown_sec - mods.phaselock_cooldown(13.0)).abs() < 1e-5);
+        assert!((folded.base_action_duration_sec - mods.phaselock_duration(5.0)).abs() < 1e-5);
+        assert!((folded.move_speed_scale - 1.20).abs() < 1e-5);
+        assert!((folded.melee_damage_scale - 1.0).abs() < 1e-5);
+        assert!((folded.weapon_damage_scale - 1.15).abs() < 1e-5);
+        assert!((folded.shield_capacity_scale - 1.30).abs() < 1e-5);
+        assert!((folded.shield_recharge_rate_scale - 1.12).abs() < 1e-5);
+        assert!((folded.elemental_chance_scale - 1.14).abs() < 1e-5);
+
+        // Non-finite / extreme modifiers and corrupted base profile fields are clamped safely.
+        let mut corrupted = siren;
+        corrupted.base_max_health_lv1 = f32::NAN;
+        corrupted.base_action_cooldown_sec = -5.0;
+        corrupted.base_action_duration_sec = f32::INFINITY;
+        corrupted.move_speed_scale = f32::NEG_INFINITY;
+        corrupted.melee_damage_scale = 0.0;
+        corrupted.weapon_damage_scale = 9999.0;
+        corrupted.shield_capacity_scale = f32::NAN;
+        corrupted.shield_recharge_rate_scale = -10.0;
+        corrupted.elemental_chance_scale = f32::INFINITY;
+
+        let extreme_mods = LiveMayaSkillModifiers {
+            cooldown_rate_bonus: f32::INFINITY,
+            phaselock_duration_add_sec: 99_999.0,
+            move_speed_bonus: f32::NAN,
+            gun_damage_bonus: 99_999.0,
+            shield_capacity_bonus: -99_999.0,
+            shield_recharge_rate_bonus: f32::NEG_INFINITY,
+            elemental_chance_bonus: 500.0,
+            ..LiveMayaSkillModifiers::default()
+        };
+        let safe = corrupted.with_maya_skill_modifiers(&extreme_mods);
+        assert!((safe.base_max_health_lv1 - siren.base_max_health_lv1).abs() < 1e-5);
+        assert!(
+            safe.base_action_cooldown_sec.is_finite()
+                && (MIN_ACTION_COOLDOWN_SEC..=MAX_ACTION_COOLDOWN_SEC)
+                    .contains(&safe.base_action_cooldown_sec)
+        );
+        assert!(
+            safe.base_action_duration_sec.is_finite()
+                && (MIN_ACTION_DURATION_SEC..=MAX_PHASELOCK_DURATION_SEC)
+                    .contains(&safe.base_action_duration_sec)
+        );
+        for scale in [
+            safe.move_speed_scale,
+            safe.melee_damage_scale,
+            safe.weapon_damage_scale,
+            safe.shield_capacity_scale,
+            safe.shield_recharge_rate_scale,
+            safe.elemental_chance_scale,
+        ] {
+            assert!(
+                scale.is_finite() && (MIN_STAT_MULTIPLIER..=MAX_STAT_MULTIPLIER).contains(&scale),
+                "scale out of bounds: {scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_generic_skill_bonuses_parses_synthetic_stats_and_ignores_untrained() {
+        let allocated = vec![
+            ("syn_gun".to_string(), 3),
+            ("syn_cd".to_string(), 2),
+            ("syn_reload".to_string(), 4),
+            ("syn_tank".to_string(), 5),
+            ("syn_melee".to_string(), 1),
+            ("syn_crit".to_string(), 2),
+            ("syn_untrained".to_string(), 0),
+        ];
+        let stats_lines = [
+            ("SYN_GUN", "+15% Gun Damage"),
+            ("syn_gun", "+10% Fire Rate"),
+            ("syn_cd", "-20% Cooldown"),
+            ("syn_cd", "Cooldown Rate: +25%"),
+            ("syn_cd", "\u{2212}10% Cooldown"),
+            ("syn_reload", "+12.5% Reload Speed"),
+            ("syn_tank", "+18% Max Health"),
+            ("syn_tank", "+22% Shield Capacity"),
+            ("syn_melee", "+30% Melee Damage"),
+            ("syn_crit", "+16% Critical Hit Damage"),
+            // Untrained (rank 0) and unlisted skills must be ignored.
+            ("syn_untrained", "+99% Gun Damage"),
+            ("syn_missing", "+75% Max Health"),
+        ];
+
+        let summary = compute_generic_skill_bonuses(&allocated, &stats_lines);
+        assert!((summary.gun_damage_bonus - 0.15).abs() < 1e-5);
+        assert!((summary.fire_rate_bonus - 0.10).abs() < 1e-5);
+        assert!((summary.reload_speed_bonus - 0.125).abs() < 1e-5);
+        assert!((summary.max_health_bonus - 0.18).abs() < 1e-5);
+        assert!((summary.shield_capacity_bonus - 0.22).abs() < 1e-5);
+        // -20% Cooldown (+0.20) + +25% Cooldown Rate (+0.25) + −10% Cooldown (+0.10) = +0.55.
+        assert!((summary.cooldown_rate_bonus - 0.55).abs() < 1e-5);
+        assert!((summary.melee_damage_bonus - 0.30).abs() < 1e-5);
+        assert!((summary.crit_damage_bonus - 0.16).abs() < 1e-5);
+
+        assert!((summary.gun_damage_multiplier() - 1.15).abs() < 1e-5);
+        assert!((summary.fire_rate_multiplier() - 1.10).abs() < 1e-5);
+        assert!((summary.reload_speed_multiplier() - 1.125).abs() < 1e-5);
+        assert!((summary.max_health_multiplier() - 1.18).abs() < 1e-5);
+        assert!((summary.shield_capacity_multiplier() - 1.22).abs() < 1e-5);
+        assert!((summary.melee_damage_multiplier() - 1.30).abs() < 1e-5);
+        assert!((summary.crit_damage_multiplier() - 1.16).abs() < 1e-5);
+
+        // Folding generic bonuses into a non-Siren profile scales health, cooldown, melee, weapon, shield.
+        let psycho = VaultHunterCombatProfile::for_class(VaultHunterClass::Psycho);
+        let folded = psycho.with_generic_skill_bonuses(&summary);
+        assert!((folded.base_max_health_lv1 - 90.4 * 1.18).abs() < 1e-3);
+        assert!((folded.base_action_cooldown_sec - 120.0 / 1.55).abs() < 1e-4);
+        assert!((folded.melee_damage_scale - 1.30).abs() < 1e-5);
+        assert!((folded.weapon_damage_scale - 1.15).abs() < 1e-5);
+        assert!((folded.shield_capacity_scale - 1.22).abs() < 1e-5);
+    }
+
+    #[test]
+    fn compute_generic_skill_bonuses_sanitizes_malformed_non_finite_and_overflow_inputs() {
+        assert_eq!(compute_generic_skill_bonuses(&[], &[("a", "+15% Gun Damage")]), GenericSkillBonusSummary::default());
+        assert_eq!(compute_generic_skill_bonuses(&[("a".to_string(), 1)], &[]), GenericSkillBonusSummary::default());
+
+        let allocated = vec![("syn_bad".to_string(), 3)];
+        let stats_lines = [
+            ("syn_bad", "NaN% Gun Damage"),
+            ("syn_bad", "inf% Fire Rate"),
+            ("syn_bad", "-inf% Reload Speed"),
+            ("syn_bad", "1e999% Max Health"),
+            ("syn_bad", "9999999999999999999999999999999999999999% Shield Capacity"),
+            ("syn_bad", "++15% Gun Damage"),
+            ("syn_bad", "+50 Max Health"),
+            ("syn_bad", "no digits here Fire Rate"),
+            ("syn_bad", "+99999% Melee Damage"),
+            ("syn_bad", "-99999% Critical Hit Damage"),
+            ("syn_bad", "-99999% Cooldown"),
+        ];
+
+        let summary = compute_generic_skill_bonuses(&allocated, &stats_lines);
+        assert_eq!(summary.gun_damage_bonus, 0.0);
+        assert_eq!(summary.fire_rate_bonus, 0.0);
+        assert_eq!(summary.reload_speed_bonus, 0.0);
+        assert_eq!(summary.max_health_bonus, 0.0);
+        assert_eq!(summary.shield_capacity_bonus, 0.0);
+        assert!((summary.melee_damage_bonus - 9.0).abs() < 1e-6);
+        assert!((summary.crit_damage_bonus - (-0.9)).abs() < 1e-6);
+        assert!((summary.cooldown_rate_bonus - 9.0).abs() < 1e-6);
+        assert_eq!(summary.melee_damage_multiplier(), MAX_STAT_MULTIPLIER);
+        assert!((summary.crit_damage_multiplier() - MIN_STAT_MULTIPLIER).abs() < 1e-6);
+
+        // Manually poisoned GenericSkillBonusSummary stays finite and bounded through all getters.
+        let poison = GenericSkillBonusSummary {
+            gun_damage_bonus: f32::NAN,
+            fire_rate_bonus: f32::INFINITY,
+            reload_speed_bonus: f32::NEG_INFINITY,
+            max_health_bonus: f32::NAN,
+            shield_capacity_bonus: f32::INFINITY,
+            cooldown_rate_bonus: f32::NAN,
+            melee_damage_bonus: f32::NEG_INFINITY,
+            crit_damage_bonus: f32::NAN,
+        };
+        assert_eq!(poison.gun_damage_multiplier(), 1.0);
+        assert_eq!(poison.fire_rate_multiplier(), 1.0);
+        assert_eq!(poison.reload_speed_multiplier(), 1.0);
+        assert_eq!(poison.max_health_multiplier(), 1.0);
+        assert_eq!(poison.shield_capacity_multiplier(), 1.0);
+        assert_eq!(poison.melee_damage_multiplier(), 1.0);
+        assert_eq!(poison.crit_damage_multiplier(), 1.0);
+        assert_eq!(poison.effective_cooldown(f32::NAN), crate::loadout::PHASELOCK_COOLDOWN_SECONDS);
     }
 }
