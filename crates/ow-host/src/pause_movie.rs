@@ -1,6 +1,7 @@
 //! Owner: lane MENU-VP1 (`lane/menu-vp1-native-vendor-and-pause-movies`), lane
-//! P3-PAUSE-AND-VENDOR-PARITY (`lane/p3-pause-and-vendor-parity`), and lane
-//! WB3-FRONTEND-MAIN-MENU-AND-CHARACTER-SELECT (`lane/wb3-frontend-main-menu-and-character-select`).
+//! P3-PAUSE-AND-VENDOR-PARITY (`lane/p3-pause-and-vendor-parity`), lane
+//! WB3-FRONTEND-MAIN-MENU-AND-CHARACTER-SELECT (`lane/wb3-frontend-main-menu-and-character-select`),
+//! and lane WD4 (`lane/wd4-transparent-frontend-backdrop-and-podium`).
 //! Native Borderlands 2 Scaleform `UI_FrontEnd_TitleMenusClik.TitleMenusClik` Pause Menu and
 //! Front-End Title Menu (`Continue`, `New Game`, `Select Character`, `Options`, `Quit`) driver
 //! for `ow-host` over embedded Ruffle 0.7.1 (`crate::ui::RuffleMoviePlayer`) using
@@ -11,8 +12,16 @@
 //! 2026-12-12 real-game Pause Menu capture (`local/realgame/full_parity_ref/03_real_pause_menu.png`):
 //! - Root (`1280x720`, 7 frames; frame 7 stops): places `menu` (`FrontEndMenu`).
 //! - `menu` (`FrontEndMenu`): `pauseMenuDeco` (dark vignette + scanline backdrop, visible in Pause),
-//!   `lobbyMenuDeco` (hidden in Pause), `SetDecoVisible(bLobbyDecoVisible, bPauseDecoVisible)`, and
-//!   `inner` (frame labels `"16x9"` and `"4x3"`).
+//!   `lobbyMenuDeco` (12 frames: `"on"` at frame 1 places opaque black `Shape 77` + `logo`; `"fade"`
+//!   at frame 2 hides `logo` and fades depth 1 out; `"off"` at frame 12 replaces depth 1 with
+//!   transparent `Shape 158` at `alpha = 0`), `SetDecoVisible(bLobbyDecoVisible, bPauseDecoVisible)`,
+//!   and `inner` (frame labels `"16x9"` and `"4x3"`).
+//!   Inside `lobbyMenuDeco.logo` (21 frames), depth 1 also places opaque black `Shape 77` behind
+//!   `bl2logo` (Character ID 156, imported as `"bl2 logo"` from `SharedWillowFrontEnd.swf`). To keep
+//!   the Front-End Main Menu backdrop transparent over the live 3D Sanctuary camera while preserving
+//!   the crisp native Vault logo, Front-End mode switches `lobbyMenuDeco` to `"off"`, hides
+//!   `lobbyMenuDeco.logo`, and attaches `"bl2 logo"` directly on `lobbyMenuDeco` (`owLogo`) with
+//!   the observed Sprite 157 scale/offset (`UNVERIFIED` host composition).
 //! - `menu.inner`:
 //!   - `menuHeader.menuHeaderText` (`EditText`): clean `"PAUSE"` heading above the cyan horizontal rule.
 //!   - `list` (`ScrollingListSkinned` / `WillowScrollingList`): `ClearListItems()`,
@@ -37,14 +46,16 @@
 //!   mission + `[1/4]` + host player plate with level & crown + 3 `"Invite friend..."` rows, and
 //!   bottom-right 2-line tooltips.
 //! - Observed on installed `TitleMenusClik.swf`: clip hierarchy, frame labels (`"16x9"`, `"4x3"`,
-//!   `"myParty"`, `"friendsOnly"`, `"offline"`, `"In"`), `_yrotation` (`15.0`), and AS2 method
-//!   signatures on `FrontEndMenu`, `WillowScrollingList`, and `PlayerListClip`.
+//!   `"myParty"`, `"friendsOnly"`, `"offline"`, `"In"`, `"on"`, `"fade"`, `"off"`), `_yrotation`
+//!   (`15.0`), `ImportAssets` `"bl2 logo"` (Character ID 156) and Sprite 157/159 `Shape 77` backing
+//!   plates, and AS2 method signatures on `FrontEndMenu`, `WillowScrollingList`, and `PlayerListClip`.
 //! - **UNVERIFIED** host stand-ins: `PauseMenuEntry::ALL` legacy 4-entry ordering for existing
 //!   `play.rs` tests, `NetworkMode` / `Achievements` -> `PauseMenuAction::ToggleOptionsHint` action
 //!   stand-in until Wave 2 wiring, `defaultClassIcon` empty-path class icon fallback, fallback
 //!   click rects, 3D tilt focal length `1229.0`, and all Front-End Main Menu / Character Select
-//!   state (`VaultHunterClass`, `FrontEndPage`, `FrontEndMenuEntry`, `FrontEndMenuAction`,
-//!   `FrontEndMenuState`, lobby deco / backdrop defaults, and `sync_front_end` driver wiring).
+//!   state (`VaultHunterClass`, `FrontEndPodiumPreview`, `FrontEndPage`, `FrontEndMenuEntry`,
+//!   `FrontEndMenuAction`, `FrontEndMenuState`, standalone `owLogo` transparent backdrop
+//!   composition, and `sync_front_end` driver wiring).
 //! - Per `AGENTS.md` rule 1, no game-derived menu prose or SWF bytes are embedded in this module;
 //!   unit tests use clean-room synthetic SWFs only (rule 9).
 
@@ -88,6 +99,34 @@ const DEFAULT_NETWORK_ICON_FRAME: &str = "friendsOnly";
 /// Maximum open party invite rows displayed below the host player row in `playerList`
 /// (live-confirmed 2026-12-12: 3 `"Invite friend..."` rows for a `[1/4]` solo session).
 const MAX_PLAYER_LIST_INVITE_ROWS: u8 = 3;
+
+/// Frame label on `menu.lobbyMenuDeco` (Sprite 159, frame 12) where its opaque black backing
+/// shape (`Shape 77`) is replaced with transparent `Shape 158` (`alpha = 0.0`).
+const FRONT_END_LOBBY_DECO_OFF_FRAME: &str = "off";
+
+/// Imported library linkage name for the native Borderlands 2 Vault logo in `TitleMenusClik.swf`
+/// (`ImportAssets` from `../SharedWillowFrontEnd/SharedWillowFrontEnd.swf`, Character ID 156).
+const FRONT_END_VAULT_LOGO_LINKAGE: &str = "bl2 logo";
+
+/// Dynamic MovieClip instance name attached on `menu.lobbyMenuDeco` so the native Vault logo
+/// renders without Sprite 157's opaque black `Shape 77` backing plate (`UNVERIFIED` host wiring).
+const FRONT_END_VAULT_LOGO_INSTANCE: &str = "owLogo";
+
+/// Dynamic depth used when attaching [`FRONT_END_VAULT_LOGO_INSTANCE`] onto `menu.lobbyMenuDeco`.
+const FRONT_END_VAULT_LOGO_DEPTH: f64 = 10.0;
+
+/// Native `bl2logo` uniform scale percentage observed in `TitleMenusClik.swf` Sprite 157
+/// (`Matrix { a: 0.8271484375, d: 0.8271484375 }`).
+const FRONT_END_VAULT_LOGO_SCALE_PCT: f64 = 82.71484375;
+
+/// Native `bl2logo` X/Y translation in pixels observed in `TitleMenusClik.swf` Sprite 157
+/// (`tx = 350 twips = 17.5 px`, `ty = -230 twips = -11.5 px`).
+const FRONT_END_VAULT_LOGO_X_PX: f64 = 17.5;
+const FRONT_END_VAULT_LOGO_Y_PX: f64 = -11.5;
+
+/// Opacity percentage applied to the standalone floating Vault logo over the live 3D backdrop
+/// (`UNVERIFIED` host presentation choice; Sprite 157 uses `75.0` over opaque black).
+const FRONT_END_VAULT_LOGO_ALPHA: f64 = 100.0;
 
 /// Fallback `1280x720` pause list bounding box used only when a synthetic mock SWF has no vector
 /// geometry for `getBounds(_root)` (`UNVERIFIED` host layout calibration).
@@ -327,6 +366,19 @@ pub enum VaultHunterClass {
     Psycho,
 }
 
+/// Front-End 3D character podium preview metadata for all 6 Borderlands 2 Vault Hunter classes
+/// (`UNVERIFIED` host stand-in; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrontEndPodiumPreview {
+    pub class: VaultHunterClass,
+    pub display_name: &'static str,
+    pub class_title: &'static str,
+    pub action_skill_name: &'static str,
+    pub skill_trees: [&'static str; 3],
+    pub accent_rgb: [f32; 3],
+    pub camera_yaw_offset_deg: f32,
+}
+
 impl VaultHunterClass {
     /// Ordered roster of all six Vault Hunters (`UNVERIFIED` host ordering).
     pub const ALL: [Self; 6] = [
@@ -390,6 +442,71 @@ impl VaultHunterClass {
     /// other Vault Hunters are preview-only per `AGENTS.md` vertical-slice priority; `UNVERIFIED`).
     pub const fn playable_in_vertical_slice(self) -> bool {
         matches!(self, Self::Siren)
+    }
+
+    /// Returns Front-End 3D character podium preview metadata (skill tree names, host accent RGB,
+    /// and podium camera yaw offset) for this Vault Hunter (`UNVERIFIED` host stand-in).
+    pub const fn podium_preview(self) -> FrontEndPodiumPreview {
+        match self {
+            Self::Siren => FrontEndPodiumPreview {
+                class: Self::Siren,
+                display_name: "Maya",
+                class_title: "Siren",
+                action_skill_name: "Phaselock",
+                skill_trees: ["Motion", "Harmony", "Cataclysm"],
+                accent_rgb: [0.18, 0.72, 0.96],
+                camera_yaw_offset_deg: 0.0,
+            },
+            Self::Commando => FrontEndPodiumPreview {
+                class: Self::Commando,
+                display_name: "Axton",
+                class_title: "Commando",
+                action_skill_name: "Sabre Turret",
+                skill_trees: ["Guerrilla", "Gunpowder", "Survival"],
+                accent_rgb: [0.35, 0.72, 0.34],
+                camera_yaw_offset_deg: 12.0,
+            },
+            Self::Gunzerker => FrontEndPodiumPreview {
+                class: Self::Gunzerker,
+                display_name: "Salvador",
+                class_title: "Gunzerker",
+                action_skill_name: "Gunzerking",
+                skill_trees: ["Gun Lust", "Rampage", "Brawn"],
+                accent_rgb: [0.95, 0.58, 0.14],
+                camera_yaw_offset_deg: -12.0,
+            },
+            Self::Assassin => FrontEndPodiumPreview {
+                class: Self::Assassin,
+                display_name: "Zer0",
+                class_title: "Assassin",
+                action_skill_name: "Decepti0n",
+                skill_trees: ["Sniping", "Cunning", "Bloodshed"],
+                accent_rgb: [0.76, 0.28, 0.92],
+                camera_yaw_offset_deg: 18.0,
+            },
+            Self::Mechromancer => FrontEndPodiumPreview {
+                class: Self::Mechromancer,
+                display_name: "Gaige",
+                class_title: "Mechromancer",
+                action_skill_name: "Deathtrap",
+                skill_trees: [
+                    "Best Friends Forever",
+                    "Little Big Trouble",
+                    "Ordered Chaos",
+                ],
+                accent_rgb: [0.96, 0.80, 0.16],
+                camera_yaw_offset_deg: -18.0,
+            },
+            Self::Psycho => FrontEndPodiumPreview {
+                class: Self::Psycho,
+                display_name: "Krieg",
+                class_title: "Psycho",
+                action_skill_name: "Buzz Axe Rampage",
+                skill_trees: ["Bloodlust", "Mania", "Hellborn"],
+                accent_rgb: [0.92, 0.22, 0.18],
+                camera_yaw_offset_deg: 24.0,
+            },
+        }
     }
 }
 
@@ -674,6 +791,27 @@ impl FrontEndMenuState {
         }
     }
 
+    /// Returns the currently highlighted Vault Hunter while on [`FrontEndPage::SelectCharacter`],
+    /// or [`Self::selected_class`] on all other Front-End pages (`UNVERIFIED` host stand-in).
+    pub const fn active_preview_class(&self) -> VaultHunterClass {
+        match self.page {
+            FrontEndPage::SelectCharacter => {
+                if self.selected_index < VaultHunterClass::ALL.len() {
+                    VaultHunterClass::ALL[self.selected_index]
+                } else {
+                    self.selected_class
+                }
+            }
+            FrontEndPage::Main | FrontEndPage::Options => self.selected_class,
+        }
+    }
+
+    /// Returns the [`FrontEndPodiumPreview`] for the currently displayed Vault Hunter on the
+    /// Front-End character podium (`UNVERIFIED` host stand-in).
+    pub const fn podium_preview(&self) -> FrontEndPodiumPreview {
+        self.active_preview_class().podium_preview()
+    }
+
     /// Navigates back from a sub-page (`SelectCharacter` or `Options`) to [`FrontEndPage::Main`],
     /// returning `Some(FrontEndMenuAction::BackToMain)`, or `None` when already on `Main`.
     pub fn back(&mut self) -> Option<FrontEndMenuAction> {
@@ -766,6 +904,81 @@ pub fn format_pause_slot_info(party_count: u8, party_capacity: u8) -> String {
     let cap = party_capacity.max(1);
     let count = party_count.clamp(1, cap);
     format!("[{count}/{cap}]")
+}
+
+/// Formats the top-right lobby header line in `menu.inner.playerList` for Front-End mode
+/// (`UNVERIFIED` host stand-in).
+///
+/// On [`FrontEndPage::SelectCharacter`], always emits `"<DisplayName> - <ClassTitle>"` (e.g.
+/// `"Axton - Commando"`, `"Zer0 - Assassin"`, `"Salvador - Gunzerker"`, `"Gaige - Mechromancer"`,
+/// `"Krieg - Psycho"`) so cycling all 6 Vault Hunters updates the lobby header immediately. On
+/// `Main` / `Options`, preserves `saved_character_summary` when non-empty and compatible with
+/// `selected_class`, and falls back to `"<DisplayName> - <ClassTitle>"` otherwise.
+pub fn format_front_end_lobby_header(state: &FrontEndMenuState) -> String {
+    let preview = state.podium_preview();
+    let class_banner = format!("{} - {}", preview.display_name, preview.class_title);
+    if matches!(state.page, FrontEndPage::SelectCharacter) {
+        return class_banner;
+    }
+    let summary_trimmed = state.saved_character_summary.trim();
+    if summary_trimmed.is_empty() {
+        return class_banner;
+    }
+    let summary_lower = summary_trimmed.to_ascii_lowercase();
+    if state.selected_class == VaultHunterClass::Siren
+        || summary_lower.contains(&preview.display_name.to_ascii_lowercase())
+        || summary_lower.contains(&preview.class_title.to_ascii_lowercase())
+    {
+        summary_trimmed.to_string()
+    } else {
+        class_banner
+    }
+}
+
+/// Pixel alpha & visibility summary for a rendered `RGBA8` Scaleform UI frame
+/// (`UNVERIFIED` host diagnostic helper).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrontEndFrameAlphaStats {
+    pub total_pixels: usize,
+    pub transparent_pixels: usize,
+    pub opaque_pixels: usize,
+    pub visible_color_pixels: usize,
+}
+
+impl FrontEndFrameAlphaStats {
+    /// Fraction of pixels with `alpha == 0` in `[0.0, 1.0]` (`0.0` when empty).
+    pub fn transparent_ratio(&self) -> f64 {
+        if self.total_pixels == 0 {
+            0.0
+        } else {
+            self.transparent_pixels as f64 / self.total_pixels as f64
+        }
+    }
+
+    /// Percentage of pixels with `alpha == 0` in `[0.0, 100.0]`.
+    pub fn transparent_percent(&self) -> f64 {
+        self.transparent_ratio() * 100.0
+    }
+}
+
+/// Computes [`FrontEndFrameAlphaStats`] from a tightly packed `RGBA8` pixel buffer.
+pub fn analyze_front_end_rgba_alpha(rgba: &[u8]) -> FrontEndFrameAlphaStats {
+    let mut stats = FrontEndFrameAlphaStats::default();
+    for px in rgba.chunks_exact(4) {
+        stats.total_pixels += 1;
+        let a = px[3];
+        if a == 0 {
+            stats.transparent_pixels += 1;
+        } else {
+            if a == u8::MAX {
+                stats.opaque_pixels += 1;
+            }
+            if px[0] > 80 || px[1] > 80 || px[2] > 80 {
+                stats.visible_color_pixels += 1;
+            }
+        }
+    }
+    stats
 }
 
 /// Extracts `(player_name, player_level)` from legacy `PauseMenuState::player_summary` strings
@@ -983,6 +1196,9 @@ enum TitleMenuMode {
 
 /// Backwards-compatible alias for [`Bl2PauseMovieDriver`].
 pub type Bl2PauseDriver = Bl2PauseMovieDriver;
+
+/// Backwards-compatible Front-End Title Menu driver alias for [`Bl2PauseMovieDriver`].
+pub type Bl2FrontEndMovieDriver = Bl2PauseMovieDriver;
 
 /// Stateful diff-pushing Scaleform driver for Borderlands 2's native
 /// `UI_FrontEnd_TitleMenusClik.TitleMenusClik` Pause Menu and Front-End Title Menu running inside
@@ -1458,7 +1674,9 @@ impl Bl2PauseMovieDriver {
             if !state.open {
                 return Ok(());
             }
-            // Enable the BL2 Lobby/Main Menu chrome and hide the Pause vignette (`UNVERIFIED`).
+            // Enable transparent Front-End lobby chrome (hide both opaque black `Shape 77` backing
+            // plates on `lobbyMenuDeco` frame `"on"` and `lobbyMenuDeco.logo`, and attach the
+            // native imported `"bl2 logo"` symbol cleanly over the live 3D backdrop).
             let _ = self.invoke_raw(
                 player,
                 "menu.SetDecoVisible",
@@ -1466,6 +1684,7 @@ impl Bl2PauseMovieDriver {
             );
             if self.clip_exists(player, "menu.lobbyMenuDeco")? {
                 let _ = self.set_bool(player, "menu.lobbyMenuDeco._visible", true);
+                self.configure_transparent_front_end_backdrop(player)?;
             }
             if self.clip_exists(player, "menu.pauseMenuDeco")? {
                 let _ = self.set_bool(player, "menu.pauseMenuDeco._visible", false);
@@ -1535,46 +1754,91 @@ impl Bl2PauseMovieDriver {
         Ok(())
     }
 
+    /// Strips the opaque black `Shape 77` backing plates from `menu.lobbyMenuDeco` (Sprite 159)
+    /// and `menu.lobbyMenuDeco.logo` (Sprite 157) while preserving the native Borderlands 2 Vault
+    /// logo (`"bl2 logo"` imported from `SharedWillowFrontEnd.swf`) so the live 3D Sanctuary camera
+    /// & character podium shine straight through transparent (`alpha == 0`) pixels (`UNVERIFIED`
+    /// host composition).
+    fn configure_transparent_front_end_backdrop(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<(), MovieError> {
+        // 1. Switch `menu.lobbyMenuDeco` to frame `"off"` (frame 12), replacing its depth-1
+        //    opaque black `Shape 77` with transparent `Shape 158` (`alpha = 0.0`).
+        let _ = self.invoke_raw(
+            player,
+            "menu.lobbyMenuDeco.gotoAndStop",
+            &[AsValue::String(FRONT_END_LOBBY_DECO_OFF_FRAME.to_string())],
+        );
+        // 2. Hide `menu.lobbyMenuDeco.logo` (Sprite 157), which also places opaque black
+        //    `Shape 77` at depth 1 behind `bl2logo`.
+        if self.clip_exists(player, "menu.lobbyMenuDeco.logo")? {
+            let _ = self.set_bool(player, "menu.lobbyMenuDeco.logo._visible", false);
+        }
+        // 3. Attach the native imported `"bl2 logo"` directly on `menu.lobbyMenuDeco` without
+        //    any black backing plate, applying the exact Sprite 157 `bl2logo` scale/offset.
+        let logo_path = format!("menu.lobbyMenuDeco.{FRONT_END_VAULT_LOGO_INSTANCE}");
+        if !self.clip_exists(player, &logo_path)? {
+            let _ = self.invoke_raw(
+                player,
+                "menu.lobbyMenuDeco.attachMovie",
+                &[
+                    AsValue::String(FRONT_END_VAULT_LOGO_LINKAGE.to_string()),
+                    AsValue::String(FRONT_END_VAULT_LOGO_INSTANCE.to_string()),
+                    AsValue::Number(FRONT_END_VAULT_LOGO_DEPTH),
+                ],
+            );
+        }
+        if self.clip_exists(player, &logo_path)? {
+            let _ = self.set_bool(player, &format!("{logo_path}._visible"), true);
+            let _ = self.set_number(
+                player,
+                &format!("{logo_path}._xscale"),
+                FRONT_END_VAULT_LOGO_SCALE_PCT,
+            );
+            let _ = self.set_number(
+                player,
+                &format!("{logo_path}._yscale"),
+                FRONT_END_VAULT_LOGO_SCALE_PCT,
+            );
+            let _ = self.set_number(
+                player,
+                &format!("{logo_path}._x"),
+                FRONT_END_VAULT_LOGO_X_PX,
+            );
+            let _ = self.set_number(
+                player,
+                &format!("{logo_path}._y"),
+                FRONT_END_VAULT_LOGO_Y_PX,
+            );
+            let _ = self.set_number(
+                player,
+                &format!("{logo_path}._alpha"),
+                FRONT_END_VAULT_LOGO_ALPHA,
+            );
+        }
+        Ok(())
+    }
+
     fn sync_front_end_player_list(
         &mut self,
         player: &mut RuffleMoviePlayer,
         state: &FrontEndMenuState,
     ) -> Result<(), MovieError> {
-        let display_class = match state.page {
-            FrontEndPage::SelectCharacter => VaultHunterClass::ALL
-                .get(state.selected_index)
-                .copied()
-                .unwrap_or(state.selected_class),
-            FrontEndPage::Main | FrontEndPage::Options => state.selected_class,
-        };
-        let summary_trimmed = state.saved_character_summary.trim();
-        let header_summary = if !summary_trimmed.is_empty() {
-            summary_trimmed.to_string()
-        } else {
-            format!(
-                "{} - {}",
-                display_class.display_name(),
-                display_class.class_title(),
-            )
-        };
+        let preview = state.podium_preview();
+        let display_class = preview.class;
+        let header_summary = format_front_end_lobby_header(state);
         let (_, parsed_level) = parse_pause_player_summary(&state.saved_character_summary);
         let level = if state.has_saved_session {
             parsed_level.unwrap_or(8)
         } else {
             parsed_level.unwrap_or(1)
         };
-        let player_tag = format!(
-            "{} ({})",
-            display_class.display_name(),
-            display_class.class_title(),
-        );
+        let player_tag = format!("{} ({})", preview.display_name, preview.class_title);
         let skill_line = if display_class.playable_in_vertical_slice() {
-            format!("Action Skill: {}", display_class.action_skill_name())
+            format!("Action Skill: {}", preview.action_skill_name)
         } else {
-            format!(
-                "Action Skill: {} (Preview)",
-                display_class.action_skill_name(),
-            )
+            format!("Action Skill: {} (Preview)", preview.action_skill_name)
         };
 
         let pl = "menu.inner.playerList";
@@ -2019,6 +2283,7 @@ mod tests {
         init_child(&mut asm, &[], "menu");
         init_child(&mut asm, &["menu"], "pauseMenuDeco");
         init_child(&mut asm, &["menu"], "lobbyMenuDeco");
+        init_child(&mut asm, &["menu", "lobbyMenuDeco"], "logo");
         init_child(&mut asm, &["menu"], "inner");
         set_num(&mut asm, &["menu", "inner"], "_x", 640);
         set_num(&mut asm, &["menu", "inner"], "_y", 360);
@@ -2043,6 +2308,65 @@ mod tests {
             &["snap"],
             &[("rec_menu_tween_end", "snap")],
         );
+        define_recorder(
+            &mut asm,
+            &["menu", "lobbyMenuDeco"],
+            "gotoAndStop",
+            &["frame"],
+            &[("rec_lobby_frame", "frame")],
+        );
+        {
+            // menu.lobbyMenuDeco.attachMovie(linkage, inst, depth) records args & creates child
+            let mut body = Vec::new();
+            for &(dst, param) in &[
+                ("rec_attach_linkage", "linkage"),
+                ("rec_attach_name", "inst"),
+                ("rec_attach_depth", "depth"),
+            ] {
+                push_str(&mut body, "_root");
+                body.push(OP_GET_VAR);
+                push_str(&mut body, dst);
+                push_str(&mut body, param);
+                body.push(OP_GET_VAR);
+                body.push(OP_SET_MEMBER);
+            }
+            // _root.menu.lobbyMenuDeco[inst] = {}
+            push_str(&mut body, "_root");
+            body.push(OP_GET_VAR);
+            push_str(&mut body, "menu");
+            body.push(OP_GET_MEMBER);
+            push_str(&mut body, "lobbyMenuDeco");
+            body.push(OP_GET_MEMBER);
+            push_str(&mut body, "inst");
+            body.push(OP_GET_VAR);
+            push_i32(&mut body, 0);
+            body.push(OP_INIT_OBJECT);
+            body.push(OP_SET_MEMBER);
+            body.push(OP_END);
+
+            let params = ["linkage", "inst", "depth"];
+            let mut hdr = Vec::new();
+            hdr.push(0);
+            hdr.extend_from_slice(&(params.len() as u16).to_le_bytes());
+            for p in params {
+                hdr.extend_from_slice(p.as_bytes());
+                hdr.push(0);
+            }
+            hdr.extend_from_slice(&(body.len() as u16).to_le_bytes());
+
+            push_str(&mut asm, "_root");
+            asm.push(OP_GET_VAR);
+            for seg in ["menu", "lobbyMenuDeco"] {
+                push_str(&mut asm, seg);
+                asm.push(OP_GET_MEMBER);
+            }
+            push_str(&mut asm, "attachMovie");
+            asm.push(OP_DEFINE_FUNCTION);
+            asm.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            asm.extend_from_slice(&hdr);
+            asm.extend_from_slice(&body);
+            asm.push(OP_SET_MEMBER);
+        }
         define_recorder(
             &mut asm,
             &["menu", "inner"],
@@ -3037,5 +3361,465 @@ mod tests {
             }
             other => panic!("expected invite prompt text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn front_end_podium_preview_covers_all_six_classes_and_cycles_cleanly() {
+        let expected = [
+            (
+                VaultHunterClass::Siren,
+                "Maya",
+                "Siren",
+                "Phaselock",
+                ["Motion", "Harmony", "Cataclysm"],
+            ),
+            (
+                VaultHunterClass::Commando,
+                "Axton",
+                "Commando",
+                "Sabre Turret",
+                ["Guerrilla", "Gunpowder", "Survival"],
+            ),
+            (
+                VaultHunterClass::Gunzerker,
+                "Salvador",
+                "Gunzerker",
+                "Gunzerking",
+                ["Gun Lust", "Rampage", "Brawn"],
+            ),
+            (
+                VaultHunterClass::Assassin,
+                "Zer0",
+                "Assassin",
+                "Decepti0n",
+                ["Sniping", "Cunning", "Bloodshed"],
+            ),
+            (
+                VaultHunterClass::Mechromancer,
+                "Gaige",
+                "Mechromancer",
+                "Deathtrap",
+                [
+                    "Best Friends Forever",
+                    "Little Big Trouble",
+                    "Ordered Chaos",
+                ],
+            ),
+            (
+                VaultHunterClass::Psycho,
+                "Krieg",
+                "Psycho",
+                "Buzz Axe Rampage",
+                ["Bloodlust", "Mania", "Hellborn"],
+            ),
+        ];
+
+        assert_eq!(VaultHunterClass::ALL.len(), 6);
+        let mut fe = FrontEndMenuState::new(true);
+        assert_eq!(fe.podium_preview(), VaultHunterClass::Siren.podium_preview());
+
+        // Enter Select Character and cycle through all 6 classes.
+        fe.move_selection(2);
+        assert_eq!(
+            fe.activate_selected(),
+            Some(FrontEndMenuAction::OpenSelectCharacter)
+        );
+        assert_eq!(fe.page, FrontEndPage::SelectCharacter);
+
+        for (idx, (cls, name, title, skill, trees)) in expected.into_iter().enumerate() {
+            assert_eq!(fe.selected_index, idx);
+            let direct = cls.podium_preview();
+            let live = fe.podium_preview();
+            assert_eq!(live, direct);
+            assert_eq!(live.class, cls);
+            assert_eq!(live.display_name, name);
+            assert_eq!(live.class_title, title);
+            assert_eq!(live.action_skill_name, skill);
+            assert_eq!(live.skill_trees, trees);
+            for c in live.accent_rgb {
+                assert!(c.is_finite() && (0.0..=1.0).contains(&c));
+            }
+            assert!(live.camera_yaw_offset_deg.is_finite());
+            assert_eq!(
+                format_front_end_lobby_header(&fe),
+                format!("{name} - {title}")
+            );
+            fe.move_selection(1);
+        }
+
+        // Wrapped back to Maya (index 0).
+        assert_eq!(fe.selected_index, 0);
+        assert_eq!(fe.podium_preview().class, VaultHunterClass::Siren);
+    }
+
+    #[test]
+    fn front_end_backdrop_transparency_and_lobby_header_update_on_class_switch() {
+        // Pure RGBA alpha analyzer unit checks (synthetic pixel buffers).
+        let empty = analyze_front_end_rgba_alpha(&[]);
+        assert_eq!(empty.total_pixels, 0);
+        assert_eq!(empty.transparent_ratio(), 0.0);
+        assert_eq!(empty.transparent_percent(), 0.0);
+
+        // 3 transparent pixels + 1 bright yellow opaque logo pixel = 75% transparent.
+        let synthetic_rgba: [u8; 16] = [
+            0, 0, 0, 0, // transparent
+            0, 0, 0, 0, // transparent
+            0, 0, 0, 0, // transparent
+            255, 200, 20, 255, // opaque bright Vault logo pixel
+        ];
+        let stats = analyze_front_end_rgba_alpha(&synthetic_rgba);
+        assert_eq!(stats.total_pixels, 4);
+        assert_eq!(stats.transparent_pixels, 3);
+        assert_eq!(stats.opaque_pixels, 1);
+        assert_eq!(stats.visible_color_pixels, 1);
+        assert!((stats.transparent_ratio() - 0.75).abs() < 1e-6);
+        assert!((stats.transparent_percent() - 75.0).abs() < 1e-4);
+
+        // Synthetic Bl2FrontEndMovieDriver verifies transparent lobby backdrop & 6-class lobby headers.
+        let swf = build_synthetic_pause_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
+                swf,
+            ))
+            .expect("load synthetic SWF");
+        let mut driver = Bl2FrontEndMovieDriver::new(handle);
+        let mut fe = FrontEndMenuState::new(true);
+
+        driver.sync_front_end(&mut player, &fe).expect("sync Main");
+        assert_eq!(
+            player.get_variable(handle, "rec_lobby_frame").unwrap(),
+            AsValue::String(FRONT_END_LOBBY_DECO_OFF_FRAME.to_string()),
+            "Front-End mode must advance lobbyMenuDeco to transparent 'off' frame"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "menu.lobbyMenuDeco.logo._visible")
+                .unwrap(),
+            AsValue::Bool(false),
+            "Front-End mode must hide lobbyMenuDeco.logo containing opaque black Shape 77"
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_attach_linkage").unwrap(),
+            AsValue::String(FRONT_END_VAULT_LOGO_LINKAGE.to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_attach_name").unwrap(),
+            AsValue::String(FRONT_END_VAULT_LOGO_INSTANCE.to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_attach_depth").unwrap(),
+            AsValue::Number(FRONT_END_VAULT_LOGO_DEPTH)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "menu.lobbyMenuDeco.owLogo._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "menu.lobbyMenuDeco.owLogo._alpha")
+                .unwrap(),
+            AsValue::Number(FRONT_END_VAULT_LOGO_ALPHA)
+        );
+
+        // Open Select Character and verify all 6 classes update the top-right lobby header & player row.
+        fe.move_selection(2);
+        assert_eq!(
+            fe.activate_selected(),
+            Some(FrontEndMenuAction::OpenSelectCharacter)
+        );
+        let expected_headers = [
+            ("Maya - Siren", "Maya (Siren)"),
+            ("Axton - Commando", "Axton (Commando)"),
+            ("Salvador - Gunzerker", "Salvador (Gunzerker)"),
+            ("Zer0 - Assassin", "Zer0 (Assassin)"),
+            ("Gaige - Mechromancer", "Gaige (Mechromancer)"),
+            ("Krieg - Psycho", "Krieg (Psycho)"),
+        ];
+        for (hdr, tag) in expected_headers {
+            driver
+                .sync_front_end(&mut player, &fe)
+                .expect("sync SelectCharacter class");
+            assert_eq!(
+                player.get_variable(handle, "rec_pl_mission").unwrap(),
+                AsValue::String(hdr.to_string()),
+                "top-right lobby header must update to {hdr}"
+            );
+            assert_eq!(
+                player.get_variable(handle, "rec_pl_name").unwrap(),
+                AsValue::String(tag.to_string())
+            );
+            fe.move_selection(1);
+        }
+
+        // Confirm Zer0 (index 3) and return to Main: lobby header retains "Zer0 - Assassin".
+        fe.selected_index = 3;
+        assert_eq!(
+            fe.activate_selected(),
+            Some(FrontEndMenuAction::SelectVaultHunter {
+                class: VaultHunterClass::Assassin,
+            })
+        );
+        assert_eq!(fe.back(), Some(FrontEndMenuAction::BackToMain));
+        driver
+            .sync_front_end(&mut player, &fe)
+            .expect("sync Main after selecting Zer0");
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_mission").unwrap(),
+            AsValue::String("Zer0 - Assassin".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_name").unwrap(),
+            AsValue::String("Zer0 (Assassin)".to_string())
+        );
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 packages and renders TitleMenusClik.swf via wgpu Ruffle"]
+    fn real_install_front_end_renders_transparent_backdrop_and_vault_logo() {
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+
+        let game_root = std::env::var_os("OPENWILLOW_BL2")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
+                    PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+            .expect("Borderlands 2 install not found");
+        let bundle = ow_assets::swf_movie::prepare_pause_menu_swf_bundle(&game_root)
+            .expect("prepare_pause_menu_swf_bundle");
+        let rewritten = crate::ui::rewrite_swf_stage_rect(
+            &bundle.pause_swf,
+            PAUSE_STAGE_WIDTH as u32,
+            PAUSE_STAGE_HEIGHT as u32,
+        )
+        .unwrap_or(bundle.pause_swf);
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = crate::executor::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                ..Default::default()
+            },
+        ))
+        .or_else(|_| {
+            crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+        })
+        .expect("wgpu adapter required for front-end render test");
+        let (device, queue) = crate::executor::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("front_end transparency verification"),
+                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                ..Default::default()
+            },
+        ))
+        .expect("wgpu device");
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let (w, h) = (1280u32, 720u32);
+        let mut player = RuffleMoviePlayer::new_wgpu(
+            instance,
+            adapter,
+            device.clone(),
+            queue.clone(),
+            (w, h),
+        )
+        .expect("RuffleMoviePlayer::new_wgpu");
+        let handle = player
+            .load_with_virtual_assets(
+                &MovieDescriptor::new(
+                    "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
+                    rewritten,
+                ),
+                bundle.virtual_assets,
+            )
+            .expect("load real TitleMenusClik.swf");
+        let _ = player.set_scale_mode(handle, crate::ui::UiScaleMode::ExactFit);
+
+        let mut driver = Bl2FrontEndMovieDriver::new(handle);
+        let mut fe = FrontEndMenuState::new(true);
+        driver
+            .sync_front_end(&mut player, &fe)
+            .expect("sync_front_end Main");
+        for _ in 0..usize::from(PAUSE_SETTLE_FRAMES) + 2 {
+            let _ = player.advance(handle, 1.0 / 24.0).expect("advance");
+            driver
+                .sync_front_end(&mut player, &fe)
+                .expect("settle sync_front_end");
+        }
+
+        // Verify transparent backdrop clip state on the real SWF.
+        assert_eq!(
+            player
+                .get_variable(handle, "menu.lobbyMenuDeco._currentframe")
+                .unwrap(),
+            AsValue::Number(12.0),
+            "lobbyMenuDeco must rest on frame 12 ('off') without Shape 77"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "menu.lobbyMenuDeco.logo._visible")
+                .unwrap(),
+            AsValue::Bool(false),
+            "lobbyMenuDeco.logo (with opaque Shape 77) must stay hidden"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "menu.lobbyMenuDeco.owLogo._visible")
+                .unwrap(),
+            AsValue::Bool(true),
+            "standalone native 'bl2 logo' instance must be visible"
+        );
+        let logo_bounds = player
+            .get_bounds_in(handle, "menu.lobbyMenuDeco.owLogo", "_root")
+            .unwrap()
+            .expect("owLogo must report valid stage bounds");
+        assert!(
+            logo_bounds.width() > 200.0 && logo_bounds.height() > 150.0,
+            "expected full Vault logo bounds, got {logo_bounds:?}"
+        );
+
+        // Render and read back the 1280x720 RGBA8 frame from Ruffle's wgpu texture.
+        let tex = player
+            .render_to_texture(handle)
+            .expect("render_to_texture");
+        let unpadded = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = unpadded.div_ceil(align) * align;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("front_end transparency readback"),
+            size: u64::from(padded) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(enc.finish()));
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let mapped = slice.get_mapped_range().unwrap();
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h as usize {
+            let start = y * padded as usize;
+            rgba.extend_from_slice(&mapped[start..start + unpadded as usize]);
+        }
+        drop(mapped);
+        buf.unmap();
+
+        let stats = analyze_front_end_rgba_alpha(&rgba);
+        let pct_bp = (stats.transparent_pixels * 10_000) / stats.total_pixels.max(1);
+        println!(
+            "FRONT-END RGBA STATS (1280x720): total={} transparent={} ({}.{:02}%) opaque={} visible_color={}",
+            stats.total_pixels,
+            stats.transparent_pixels,
+            pct_bp / 100,
+            pct_bp % 100,
+            stats.opaque_pixels,
+            stats.visible_color_pixels,
+        );
+        assert_eq!(stats.total_pixels, (w * h) as usize);
+        assert!(
+            stats.visible_color_pixels > 20_000,
+            "expected non-zero visible Vault logo & menu pixels, got {}",
+            stats.visible_color_pixels
+        );
+        assert!(
+            stats.transparent_ratio() >= 0.45,
+            "expected >= 45% fully transparent (alpha == 0) pixels, got {}.{:02}%",
+            pct_bp / 100,
+            pct_bp % 100
+        );
+
+        // Verify cycling all 6 classes in Select Character updates the real SWF's top-right header.
+        fe.move_selection(2);
+        assert_eq!(
+            fe.activate_selected(),
+            Some(FrontEndMenuAction::OpenSelectCharacter)
+        );
+        for expected in [
+            "Maya - Siren",
+            "Axton - Commando",
+            "Salvador - Gunzerker",
+            "Zer0 - Assassin",
+            "Gaige - Mechromancer",
+            "Krieg - Psycho",
+        ] {
+            driver
+                .sync_front_end(&mut player, &fe)
+                .expect("sync SelectCharacter");
+            let _ = player.advance(handle, 1.0 / 24.0).expect("advance");
+            match player
+                .get_variable(
+                    handle,
+                    "menu.inner.playerList.clipEntry0.headerInfo.missionName.text",
+                )
+                .unwrap()
+            {
+                AsValue::String(s) => assert!(
+                    s.contains(expected),
+                    "expected playerList header '{expected}', got '{s}'"
+                ),
+                other => {
+                    // Fallback check: verify playerInfo row updated if header text field name differs.
+                    let tag = player
+                        .get_variable(
+                            handle,
+                            "menu.inner.playerList.clipEntry1.playerInfo.playerName.text",
+                        )
+                        .unwrap();
+                    panic!("expected header text for '{expected}', got header={other:?}, player={tag:?}");
+                }
+            }
+            fe.move_selection(1);
+        }
+
+        assert!(
+            errors.lock().unwrap().is_empty(),
+            "unexpected wgpu validation errors: {:?}",
+            errors.lock().unwrap()
+        );
     }
 }
