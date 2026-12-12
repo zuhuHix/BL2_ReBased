@@ -1,7 +1,9 @@
-//! Owner: lane SL1-SANCTUARY-MISSION-LOOP (`lane/sl1-sanctuary-fire-mission-interactive`).
+//! Owner: lane SL1-SANCTUARY-MISSION-LOOP (`lane/sl1-sanctuary-fire-mission-interactive`) and
+//! lane WA1-COMBAT-AI-AND-ELEMENTAL-DOTS (`lane/wa1-combat-elemental-dots-crit-and-ai`).
 //! Self-contained interactive Sanctuary Fire Mission lifecycle and firing-range combat controller
 //! for `ow-host --play` (Wave 1 building block ready for Wave 2 wiring into `PlayWorld` and
-//! `main.rs`).
+//! `main.rs`, extended with elemental damage/DoTs, shields, critical headshots/stagger, bounded
+//! patrol/strafe/chase locomotion, floating damage events, and overhead enemy health-bar snapshots).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Clean-room host controller built from:
 //! - `ow_assets::mission_log::ExtractedMissionDef` (runtime extraction of mission text, rewards,
@@ -19,12 +21,19 @@
 //!   - Neutral own-words fallback labels used only when no `ExtractedMissionDef` is supplied.
 //!   - `require_fire` defaulting to `false` (softlock-safe fallback with fire-bonus tracking).
 //!   - Reward loot-drop offset (`60 uu` toward Maya from the mission giver).
-//!   - Range target dummy and hostile skirmisher HP, attack interval, damage, range, and strict
-//!     combatant cap (`MAX_SANCTUARY_RANGE_COMBATANTS = 16`).
+//!   - Range target dummy and hostile skirmisher HP, shield capacity/recharge delay/rate, attack
+//!     interval, damage, range, and strict combatant cap (`MAX_SANCTUARY_RANGE_COMBATANTS = 16`).
+//!   - Elemental effectiveness multipliers (Fire 1.5x Flesh / 0.75x Shield / 0.75x Armor; Shock
+//!     2.0x Shield; Corrosive 1.5x Armor / 0.75x Shield; Explosive 0.8x Shield; Slag 2.0x amp on
+//!     non-Slag hits), DoT tick cadence (`0.333 s`), durations, and RGB UI colors.
+//!   - Critical headshot zone (top 25% of pawn capsule height above `location[2]`), 2.0x critical
+//!     multiplier, and `0.22 s` headshot stagger hit-react pausing enemy windup/locomotion.
+//!   - Bounded enemy patrol/strafe/chase locomotion speed, tether radius, and floating damage
+//!     event lifetime (`1.1 s`) / cap (`64`).
 //!   - `WorldPawnSnapshot` class/archetype mapping (`WillowGame.WillowAIPawn`, `PawnRole::Enemy`).
 
 use ow_assets::mission_log::ExtractedMissionDef;
-use ow_core::num::{atan2_f64, round_half_even, sqrt_f64, trunc_i64_wrap_i32};
+use ow_core::num::{atan2_f64, cos_f64, round_half_even, sqrt_f64, trunc_i64_wrap_i32};
 use ow_core::units::Rotator;
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
 
@@ -120,6 +129,84 @@ pub const DEFAULT_SKIRMISHER_ATTACK_RANGE_UU: f64 = 1400.0;
 /// Maximum per-step delta clamped inside [`SanctuaryRangeCombatState::step`] (`UNVERIFIED` host guard).
 const MAX_COMBAT_STEP_DT_SEC: f32 = 0.25;
 
+/// Periodic elemental DoT tick interval in seconds (`UNVERIFIED` host stand-in).
+pub const DOT_TICK_INTERVAL_SEC: f32 = 0.333;
+
+/// Maximum permitted elemental DoT / Slag duration in seconds (`UNVERIFIED` host guard).
+pub const MAX_DOT_DURATION_SEC: f32 = 12.0;
+
+/// Maximum permitted elemental DoT DPS (`UNVERIFIED` host guard against non-finite / runaway inputs).
+const MAX_DOT_DPS: f64 = 1.0e6;
+
+/// Default Burn DoT duration in seconds (`UNVERIFIED` host stand-in).
+pub const DEFAULT_BURN_DURATION_SEC: f32 = 5.0;
+
+/// Default Electrocute DoT duration in seconds (`UNVERIFIED` host stand-in).
+pub const DEFAULT_ELECTROCUTE_DURATION_SEC: f32 = 2.5;
+
+/// Default Corrode DoT duration in seconds (`UNVERIFIED` host stand-in).
+pub const DEFAULT_CORRODE_DURATION_SEC: f32 = 8.0;
+
+/// Default Slag debuff duration in seconds (`UNVERIFIED` host stand-in).
+pub const DEFAULT_SLAG_DURATION_SEC: f32 = 8.0;
+
+/// Damage multiplier applied to non-Slag hits against slagged targets (`UNVERIFIED` host stand-in).
+pub const SLAG_DAMAGE_MULTIPLIER: f64 = 2.0;
+
+/// Damage multiplier applied on critical / headshot hits (`UNVERIFIED` host stand-in).
+pub const CRITICAL_HIT_MULTIPLIER: f64 = 2.0;
+
+/// Duration of the hit-react stagger triggered by a critical headshot (`UNVERIFIED` host stand-in).
+pub const DEFAULT_HEADSHOT_STAGGER_SEC: f32 = 0.22;
+
+/// Default enemy shield recharge delay in seconds after taking damage (`UNVERIFIED` host stand-in).
+pub const DEFAULT_SHIELD_RECHARGE_DELAY_SEC: f32 = 4.0;
+
+/// Default enemy shield recharge rate in shield points per second (`UNVERIFIED` host stand-in).
+pub const DEFAULT_SHIELD_RECHARGE_RATE_PER_SEC: f64 = 20.0;
+
+/// Default combatant capsule half-height in Unreal units matching `HostTargetRegistry` (`UNVERIFIED` host stand-in).
+pub const DEFAULT_COMBATANT_CAPSULE_HALF_HEIGHT_UU: f64 = 82.0;
+
+/// Default combatant capsule radius in Unreal units matching `HostTargetRegistry` (`UNVERIFIED` host stand-in).
+pub const DEFAULT_COMBATANT_CAPSULE_RADIUS_UU: f64 = 42.0;
+
+/// Top fraction of total pawn capsule height treated as the headshot/critical band (`UNVERIFIED` host stand-in).
+pub const HEADSHOT_TOP_FRACTION: f64 = 0.25;
+
+/// Vertical Z offset above the top of the pawn capsule for overhead health bars (`UNVERIFIED` host stand-in).
+pub const OVERHEAD_BAR_Z_OFFSET_UU: f64 = 24.0;
+
+/// Default combatant level reported in [`EnemyHealthBarSnapshot`] (`UNVERIFIED` host stand-in).
+pub const DEFAULT_COMBATANT_LEVEL: u32 = 8;
+
+/// Default finite tether radius around `spawn_location` for moving AI combatants (`UNVERIFIED` host stand-in).
+pub const DEFAULT_AI_TETHER_RADIUS_UU: f64 = 180.0;
+
+/// Default lateral strafe / chase speed in Unreal units per second (`UNVERIFIED` host stand-in).
+pub const DEFAULT_AI_MOVE_SPEED_UU_PER_SEC: f64 = 110.0;
+
+/// Angular frequency (rad/s) for [`EnemyAiBehavior::SkirmisherStrafe`] oscillation (`UNVERIFIED` host stand-in).
+const STRAFE_OSCILLATION_RAD_PER_SEC: f64 = 2.2;
+
+/// Minimum standoff distance in XY for [`EnemyAiBehavior::RusherChase`] (`UNVERIFIED` host stand-in).
+pub const DEFAULT_RUSHER_STANDOFF_UU: f64 = 90.0;
+
+/// Maximum live floating [`CombatDamageEvent`] entries retained by [`SanctuaryRangeCombatState`] (`UNVERIFIED` host guard).
+pub const MAX_RECENT_DAMAGE_EVENTS: usize = 64;
+
+/// Maximum lifetime in seconds for floating [`CombatDamageEvent`] entries (`UNVERIFIED` host stand-in).
+pub const DAMAGE_EVENT_LIFETIME_SEC: f32 = 1.1;
+
+/// Upward Z drift velocity (uu/s) applied to floating [`CombatDamageEvent`] positions (`UNVERIFIED` host stand-in).
+pub const DAMAGE_EVENT_RISE_SPEED_UU_PER_SEC: f32 = 42.0;
+
+/// Maximum queued [`RangeKillEvent`] entries retained from DoT / elemental kills (`UNVERIFIED` host guard).
+const MAX_PENDING_KILL_EVENTS: usize = 64;
+
+/// Fixed deterministic PRNG seed for status-effect proc rolls (`UNVERIFIED` host stand-in).
+const DEFAULT_COMBAT_RNG_SEED: u64 = 0x5A17_C0B4_7D07_19E3;
+
 // ------------------------------------------------------------------------------------------------ Geometry & float helpers
 
 fn all_finite_v3(v: [f64; 3]) -> bool {
@@ -134,6 +221,14 @@ fn sanitize_positive_f64(v: f64, fallback: f64) -> f64 {
     if v.is_finite() && v > 0.0 { v } else { fallback }
 }
 
+fn sanitize_non_negative_f64(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        fallback
+    }
+}
+
 fn sanitize_positive_f32(v: f32, fallback: f32) -> f32 {
     if v.is_finite() && v > 0.0 { v } else { fallback }
 }
@@ -144,6 +239,33 @@ fn sanitize_non_negative_f32(v: f32, fallback: f32) -> f32 {
     } else {
         fallback
     }
+}
+
+fn clamp_f64_to_non_negative_f32(v: f64) -> f32 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0.0;
+    }
+    let clamped = v.min(f64::from(f32::MAX)) as f32;
+    if clamped.is_finite() && clamped > 0.0 {
+        clamped
+    } else {
+        0.0
+    }
+}
+
+/// Deterministic xorshift64* PRNG step producing a uniform `f32` in `[0.0, 1.0)`.
+fn next_unit_f32(state: &mut u64) -> f32 {
+    let mut x = if *state == 0 {
+        DEFAULT_COMBAT_RNG_SEED
+    } else {
+        *state
+    };
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    let mixed = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    ((mixed >> 40) as u32) as f32 / ((1u32 << 24) as f32)
 }
 
 fn v3_to_f32(v: [f64; 3]) -> [f32; 3] {
@@ -851,6 +973,200 @@ impl SanctuaryFireMissionState {
 
 // ------------------------------------------------------------------------------------------------ Part 2: Range Combatants
 
+/// Elemental damage categories supported by [`SanctuaryRangeCombatState`] (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DamageElement {
+    #[default]
+    Kinetic,
+    Fire,
+    Shock,
+    Corrosive,
+    Explosive,
+    Slag,
+}
+
+impl DamageElement {
+    /// Parses a weapon-card / UI element label into a [`DamageElement`] (`UNVERIFIED` host stand-in).
+    pub fn from_card_element(opt: Option<&str>) -> Self {
+        let Some(raw) = opt else {
+            return Self::Kinetic;
+        };
+        let norm = raw.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            return Self::Kinetic;
+        }
+        if norm.contains("fire") || norm.contains("incendiary") || norm.contains("burn") {
+            Self::Fire
+        } else if norm.contains("shock") || norm.contains("electric") || norm.contains("lightning") {
+            Self::Shock
+        } else if norm.contains("corros") || norm.contains("acid") {
+            Self::Corrosive
+        } else if norm.contains("explos") || norm.contains("blast") {
+            Self::Explosive
+        } else if norm.contains("slag") {
+            Self::Slag
+        } else {
+            Self::Kinetic
+        }
+    }
+
+    /// sRGB `[0..1]` accent color used for floating damage numbers and VFX (`UNVERIFIED` host stand-in).
+    pub const fn color_rgb(self) -> [f32; 3] {
+        match self {
+            Self::Kinetic => [0.95, 0.95, 0.95],
+            Self::Fire => [1.0, 0.42, 0.12],
+            Self::Shock => [0.35, 0.72, 1.0],
+            Self::Corrosive => [0.42, 0.95, 0.25],
+            Self::Explosive => [1.0, 0.85, 0.22],
+            Self::Slag => [0.78, 0.28, 1.0],
+        }
+    }
+
+    /// Elemental effectiveness multiplier against an active enemy shield (`UNVERIFIED` host stand-in).
+    pub const fn multiplier_vs_shield(self) -> f64 {
+        match self {
+            Self::Fire => 0.75,
+            Self::Shock => 2.0,
+            Self::Corrosive => 0.75,
+            Self::Explosive => 0.8,
+            Self::Kinetic | Self::Slag => 1.0,
+        }
+    }
+
+    /// Elemental effectiveness multiplier against an enemy health surface (`UNVERIFIED` host stand-in).
+    pub const fn multiplier_vs_armor_kind(self, kind: EnemyArmorKind) -> f64 {
+        match kind {
+            EnemyArmorKind::Shielded => self.multiplier_vs_shield(),
+            EnemyArmorKind::Flesh => match self {
+                Self::Fire => 1.5,
+                Self::Kinetic | Self::Shock | Self::Corrosive | Self::Explosive | Self::Slag => 1.0,
+            },
+            EnemyArmorKind::Armored => match self {
+                Self::Fire => 0.75,
+                Self::Corrosive => 1.5,
+                Self::Kinetic | Self::Shock | Self::Explosive | Self::Slag => 1.0,
+            },
+        }
+    }
+}
+
+/// Primary defense surface of a [`SanctuaryRangeCombatant`] (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EnemyArmorKind {
+    #[default]
+    Flesh,
+    Shielded,
+    Armored,
+}
+
+/// Bounded locomotion behavior for a [`SanctuaryRangeCombatant`] during [`SanctuaryRangeCombatState::step`]
+/// (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EnemyAiBehavior {
+    /// Holds position without patrol or strafe movement (default for firing-range dummies).
+    #[default]
+    StationaryDummy,
+    /// Oscillates laterally around the line of sight to Maya within a finite tether radius.
+    SkirmisherStrafe,
+    /// Closes horizontally toward Maya up to [`DEFAULT_RUSHER_STANDOFF_UU`] within a finite tether radius.
+    RusherChase,
+}
+
+/// Active elemental damage-over-time state for one channel (Burn, Electrocute, or Corrode;
+/// `UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ActiveElementalDot {
+    pub dps: f64,
+    pub remaining_sec: f32,
+    pub tick_accum_sec: f32,
+}
+
+impl ActiveElementalDot {
+    /// True when the DoT has positive finite DPS and positive remaining duration.
+    pub fn is_active(&self) -> bool {
+        self.dps.is_finite()
+            && self.dps > 0.0
+            && self.remaining_sec.is_finite()
+            && self.remaining_sec > 0.0
+    }
+
+    /// Sanitizes DPS, remaining time, and tick accumulator to finite bounded values.
+    pub fn sanitized(self) -> Self {
+        if !self.dps.is_finite()
+            || self.dps <= 0.0
+            || !self.remaining_sec.is_finite()
+            || self.remaining_sec <= 0.0
+        {
+            return Self::default();
+        }
+        let dps = self.dps.clamp(0.0, MAX_DOT_DPS);
+        let remaining_sec = self.remaining_sec.clamp(0.0, MAX_DOT_DURATION_SEC);
+        let tick_accum_sec = if self.tick_accum_sec.is_finite() && self.tick_accum_sec >= 0.0 {
+            self.tick_accum_sec.min(DOT_TICK_INTERVAL_SEC)
+        } else {
+            0.0
+        };
+        Self {
+            dps,
+            remaining_sec,
+            tick_accum_sec,
+        }
+    }
+
+    /// Refreshes or applies a DoT channel without discarding existing tick progress.
+    fn apply_or_refresh(&mut self, dps: f64, duration_sec: f32) {
+        if !dps.is_finite() || dps <= 0.0 || !duration_sec.is_finite() || duration_sec <= 0.0 {
+            return;
+        }
+        let clean_dps = dps.clamp(0.0, MAX_DOT_DPS);
+        let clean_dur = duration_sec.clamp(0.0, MAX_DOT_DURATION_SEC);
+        if self.is_active() {
+            self.dps = self.dps.max(clean_dps);
+            self.remaining_sec = self.remaining_sec.max(clean_dur).min(MAX_DOT_DURATION_SEC);
+        } else {
+            self.dps = clean_dps;
+            self.remaining_sec = clean_dur;
+            self.tick_accum_sec = 0.0;
+        }
+    }
+}
+
+/// Floating damage event emitted by direct hits and periodic DoT ticks for HUD / `PlayDrawer`
+/// floating numbers (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CombatDamageEvent {
+    pub target_id: String,
+    pub world_pos: [f32; 3],
+    pub amount: f32,
+    pub element: DamageElement,
+    pub is_critical: bool,
+    pub is_dot: bool,
+    pub killed: bool,
+    pub shield_broken: bool,
+    pub age_sec: f32,
+}
+
+/// Overhead enemy health/shield bar and elemental status snapshot for `PlayDrawer` rendering
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnemyHealthBarSnapshot {
+    pub actor_id: String,
+    pub display_name: String,
+    pub level: u32,
+    pub world_head_pos: [f32; 3],
+    pub health_frac: f32,
+    pub shield_frac: f32,
+    pub has_shield: bool,
+    pub slagged: bool,
+    pub burning: bool,
+    pub electrocuted: bool,
+    pub corroding: bool,
+    pub phaselocked: bool,
+}
+
 /// One hostile attack emitted by an alive hostile [`SanctuaryRangeCombatant`] during
 /// [`SanctuaryRangeCombatState::step`] for Wave 2 routing into `HostPlayDownRuntime`.
 #[derive(Debug, Clone, PartialEq)]
@@ -860,7 +1176,8 @@ pub struct RangeHostileAttack {
     pub damage: f32,
 }
 
-/// Kill event returned by [`SanctuaryRangeCombatState::apply_damage_by_path`] when a combatant's
+/// Kill event returned by [`SanctuaryRangeCombatState::apply_damage_by_path`] (and queued on
+/// elemental / DoT kills via [`SanctuaryRangeCombatState::drain_kill_events`]) when a combatant's
 /// HP crosses `<= 0.0`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RangeKillEvent {
@@ -869,6 +1186,37 @@ pub struct RangeKillEvent {
     pub location: [f64; 3],
     pub was_fire: bool,
     pub spawn_loot_drop: bool,
+}
+
+/// Convenience alias for [`SanctuaryRangeCombatant`].
+pub type SanctuaryCombatant = SanctuaryRangeCombatant;
+
+/// Returns `true` when `hit_pos` falls within the top [`HEADSHOT_TOP_FRACTION`] (~25%) of
+/// `combatant`'s capsule height above `location[2]` and within its horizontal capsule radius
+/// (`UNVERIFIED` host stand-in).
+pub fn is_headshot_hit(combatant: &SanctuaryRangeCombatant, hit_pos: [f64; 3]) -> bool {
+    if !combatant.alive || !all_finite_v3(combatant.location) || !all_finite_v3(hit_pos) {
+        return false;
+    }
+    let half_h = sanitize_positive_f64(
+        combatant.capsule_half_height_uu,
+        DEFAULT_COMBATANT_CAPSULE_HALF_HEIGHT_UU,
+    );
+    let radius = sanitize_positive_f64(
+        combatant.capsule_radius_uu,
+        DEFAULT_COMBATANT_CAPSULE_RADIUS_UU,
+    );
+    let top_z = combatant.location[2] + half_h;
+    let total_height = 2.0 * half_h;
+    let head_min_z = top_z - HEADSHOT_TOP_FRACTION * total_height;
+    if hit_pos[2] < head_min_z || hit_pos[2] > top_z + 1.0e-3 {
+        return false;
+    }
+    let dx = hit_pos[0] - combatant.location[0];
+    let dy = hit_pos[1] - combatant.location[1];
+    let horiz_sq = dx * dx + dy * dy;
+    let max_r = radius + 1.0;
+    horiz_sq.is_finite() && horiz_sq <= max_r * max_r
 }
 
 /// One interactive firing-range combatant (`RangeTargetDummy` or hostile `RangeSkirmisher`;
@@ -888,15 +1236,49 @@ pub struct SanctuaryRangeCombatant {
     pub attack_damage: f32,
     pub attack_range_uu: f64,
     pub loot_dropped: bool,
+    /// Optional shield pool (`0.0` by default; opt-in via [`Self::with_shield`]; `UNVERIFIED`).
+    pub max_shield: f64,
+    pub shield: f64,
+    pub shield_recharge_delay_sec: f32,
+    pub shield_recharge_rate: f64,
+    pub shield_delay_remaining_sec: f32,
+    /// Underlying armor surface for elemental effectiveness (`UNVERIFIED`).
+    pub armor_kind: EnemyArmorKind,
+    /// Display level for overhead health bars (`UNVERIFIED`).
+    pub level: u32,
+    /// Active elemental DoTs and Slag debuff (`UNVERIFIED`).
+    pub burn_dot: ActiveElementalDot,
+    pub electrocute_dot: ActiveElementalDot,
+    pub corrode_dot: ActiveElementalDot,
+    pub slag_remaining_sec: f32,
+    /// Remaining headshot hit-react stagger pausing attack windup and locomotion (`UNVERIFIED`).
+    pub stagger_sec: f32,
+    /// When `true`, locomotion and hostile attacks are paused (`UNVERIFIED`).
+    pub phaselocked: bool,
+    /// Bounded AI locomotion profile (`UNVERIFIED`).
+    pub ai_behavior: EnemyAiBehavior,
+    /// Anchor position used to enforce [`Self::tether_radius_uu`] (`UNVERIFIED`).
+    pub spawn_location: [f64; 3],
+    /// Maximum horizontal wander radius around [`Self::spawn_location`] in Unreal units (`UNVERIFIED`).
+    pub tether_radius_uu: f64,
+    /// Horizontal strafe/chase speed in Unreal units per second (`UNVERIFIED`).
+    pub move_speed_uu_per_sec: f64,
+    /// Internal phase accumulator (seconds) for smooth strafe oscillation (`UNVERIFIED`).
+    pub ai_phase_sec: f32,
+    /// Pawn collision capsule half-height in Unreal units for headshot and overhead-bar math (`UNVERIFIED`).
+    pub capsule_half_height_uu: f64,
+    /// Pawn collision capsule radius in Unreal units for headshot math (`UNVERIFIED`).
+    pub capsule_radius_uu: f64,
 }
 
 impl SanctuaryRangeCombatant {
     /// Creates a non-hostile firing-range target dummy at `location` (`UNVERIFIED` host defaults).
     pub fn new_target_dummy(location: [f64; 3]) -> Self {
+        let loc = sanitize_v3(location, DEFAULT_RANGE_CENTER);
         Self {
             id: RANGE_TARGET_DUMMY_ID.to_string(),
             name: RANGE_TARGET_DUMMY_NAME.to_string(),
-            location: sanitize_v3(location, DEFAULT_RANGE_CENTER),
+            location: loc,
             yaw_rad: 0.0,
             hp: DEFAULT_RANGE_DUMMY_HP,
             max_hp: DEFAULT_RANGE_DUMMY_HP,
@@ -907,15 +1289,36 @@ impl SanctuaryRangeCombatant {
             attack_damage: 0.0,
             attack_range_uu: 0.0,
             loot_dropped: false,
+            max_shield: 0.0,
+            shield: 0.0,
+            shield_recharge_delay_sec: DEFAULT_SHIELD_RECHARGE_DELAY_SEC,
+            shield_recharge_rate: DEFAULT_SHIELD_RECHARGE_RATE_PER_SEC,
+            shield_delay_remaining_sec: 0.0,
+            armor_kind: EnemyArmorKind::Flesh,
+            level: DEFAULT_COMBATANT_LEVEL,
+            burn_dot: ActiveElementalDot::default(),
+            electrocute_dot: ActiveElementalDot::default(),
+            corrode_dot: ActiveElementalDot::default(),
+            slag_remaining_sec: 0.0,
+            stagger_sec: 0.0,
+            phaselocked: false,
+            ai_behavior: EnemyAiBehavior::StationaryDummy,
+            spawn_location: loc,
+            tether_radius_uu: DEFAULT_AI_TETHER_RADIUS_UU,
+            move_speed_uu_per_sec: 0.0,
+            ai_phase_sec: 0.0,
+            capsule_half_height_uu: DEFAULT_COMBATANT_CAPSULE_HALF_HEIGHT_UU,
+            capsule_radius_uu: DEFAULT_COMBATANT_CAPSULE_RADIUS_UU,
         }
     }
 
     /// Creates a hostile firing-range skirmisher at `location` (`UNVERIFIED` host defaults).
     pub fn new_hostile_skirmisher(location: [f64; 3]) -> Self {
+        let loc = sanitize_v3(location, DEFAULT_RANGE_CENTER);
         Self {
             id: RANGE_SKIRMISHER_ID.to_string(),
             name: RANGE_SKIRMISHER_NAME.to_string(),
-            location: sanitize_v3(location, DEFAULT_RANGE_CENTER),
+            location: loc,
             yaw_rad: 0.0,
             hp: DEFAULT_RANGE_SKIRMISHER_HP,
             max_hp: DEFAULT_RANGE_SKIRMISHER_HP,
@@ -926,13 +1329,101 @@ impl SanctuaryRangeCombatant {
             attack_damage: DEFAULT_SKIRMISHER_ATTACK_DAMAGE,
             attack_range_uu: DEFAULT_SKIRMISHER_ATTACK_RANGE_UU,
             loot_dropped: false,
+            max_shield: 0.0,
+            shield: 0.0,
+            shield_recharge_delay_sec: DEFAULT_SHIELD_RECHARGE_DELAY_SEC,
+            shield_recharge_rate: DEFAULT_SHIELD_RECHARGE_RATE_PER_SEC,
+            shield_delay_remaining_sec: 0.0,
+            armor_kind: EnemyArmorKind::Flesh,
+            level: DEFAULT_COMBATANT_LEVEL,
+            burn_dot: ActiveElementalDot::default(),
+            electrocute_dot: ActiveElementalDot::default(),
+            corrode_dot: ActiveElementalDot::default(),
+            slag_remaining_sec: 0.0,
+            stagger_sec: 0.0,
+            phaselocked: false,
+            ai_behavior: EnemyAiBehavior::SkirmisherStrafe,
+            spawn_location: loc,
+            tether_radius_uu: DEFAULT_AI_TETHER_RADIUS_UU,
+            move_speed_uu_per_sec: DEFAULT_AI_MOVE_SPEED_UU_PER_SEC,
+            ai_phase_sec: 0.0,
+            capsule_half_height_uu: DEFAULT_COMBATANT_CAPSULE_HALF_HEIGHT_UU,
+            capsule_radius_uu: DEFAULT_COMBATANT_CAPSULE_RADIUS_UU,
         }
+    }
+
+    /// Opt-in builder setting maximum and current shield capacity (`UNVERIFIED` host stand-in).
+    pub fn with_shield(mut self, max_shield: f64) -> Self {
+        let clean = sanitize_non_negative_f64(max_shield, 0.0);
+        self.max_shield = clean;
+        self.shield = if self.alive { clean } else { 0.0 };
+        self.shield_delay_remaining_sec = 0.0;
+        self
+    }
+
+    /// Configures shield recharge delay (seconds) and recharge rate (points/sec; `UNVERIFIED`).
+    pub fn with_shield_recharge(mut self, delay_sec: f32, rate_per_sec: f64) -> Self {
+        self.shield_recharge_delay_sec =
+            sanitize_non_negative_f32(delay_sec, DEFAULT_SHIELD_RECHARGE_DELAY_SEC);
+        self.shield_recharge_rate =
+            sanitize_non_negative_f64(rate_per_sec, DEFAULT_SHIELD_RECHARGE_RATE_PER_SEC);
+        self
+    }
+
+    /// Opt-in builder selecting the combatant's elemental armor surface (`UNVERIFIED`).
+    pub fn with_armor(mut self, kind: EnemyArmorKind) -> Self {
+        self.armor_kind = kind;
+        self
+    }
+
+    /// Opt-in builder selecting bounded AI locomotion behavior (`UNVERIFIED`).
+    pub fn with_ai_behavior(mut self, behavior: EnemyAiBehavior) -> Self {
+        self.ai_behavior = behavior;
+        if behavior != EnemyAiBehavior::StationaryDummy && self.move_speed_uu_per_sec <= 0.0 {
+            self.move_speed_uu_per_sec = DEFAULT_AI_MOVE_SPEED_UU_PER_SEC;
+        }
+        self
+    }
+
+    /// Opt-in builder setting the horizontal tether radius around `spawn_location` (`UNVERIFIED`).
+    pub fn with_tether_radius(mut self, radius_uu: f64) -> Self {
+        self.tether_radius_uu = sanitize_non_negative_f64(radius_uu, DEFAULT_AI_TETHER_RADIUS_UU);
+        self
+    }
+
+    /// Opt-in builder setting horizontal strafe/chase speed (`UNVERIFIED`).
+    pub fn with_move_speed(mut self, speed_uu_per_sec: f64) -> Self {
+        self.move_speed_uu_per_sec =
+            sanitize_non_negative_f64(speed_uu_per_sec, DEFAULT_AI_MOVE_SPEED_UU_PER_SEC);
+        self
+    }
+
+    /// Opt-in builder setting display level for overhead health bars (`UNVERIFIED`).
+    pub fn with_level(mut self, level: u32) -> Self {
+        self.level = level.max(1);
+        self
+    }
+
+    /// Opt-in builder setting initial Phaselock state (`UNVERIFIED`).
+    pub fn with_phaselocked(mut self, phaselocked: bool) -> Self {
+        self.phaselocked = self.alive && phaselocked;
+        self
+    }
+
+    fn clear_active_effects(&mut self) {
+        self.burn_dot = ActiveElementalDot::default();
+        self.electrocute_dot = ActiveElementalDot::default();
+        self.corrode_dot = ActiveElementalDot::default();
+        self.slag_remaining_sec = 0.0;
+        self.stagger_sec = 0.0;
+        self.phaselocked = false;
     }
 
     /// Sanitizes every numeric field in place so non-finite or out-of-range values never poison
     /// rendering, hit detection, or damage loops.
     pub fn sanitized(mut self) -> Self {
         self.location = sanitize_v3(self.location, DEFAULT_RANGE_CENTER);
+        self.spawn_location = sanitize_v3(self.spawn_location, self.location);
         self.yaw_rad = if self.yaw_rad.is_finite() {
             self.yaw_rad
         } else {
@@ -955,6 +1446,63 @@ impl SanctuaryRangeCombatant {
             self.alive = false;
             self.hp = 0.0;
         }
+        self.max_shield = sanitize_non_negative_f64(self.max_shield, 0.0);
+        self.shield = if !self.alive || self.max_shield <= 0.0 {
+            0.0
+        } else if self.shield.is_finite() {
+            self.shield.clamp(0.0, self.max_shield)
+        } else {
+            self.max_shield
+        };
+        self.shield_recharge_delay_sec = sanitize_non_negative_f32(
+            self.shield_recharge_delay_sec,
+            DEFAULT_SHIELD_RECHARGE_DELAY_SEC,
+        );
+        self.shield_recharge_rate = sanitize_non_negative_f64(
+            self.shield_recharge_rate,
+            DEFAULT_SHIELD_RECHARGE_RATE_PER_SEC,
+        );
+        self.shield_delay_remaining_sec =
+            sanitize_non_negative_f32(self.shield_delay_remaining_sec, 0.0)
+                .min(self.shield_recharge_delay_sec.max(MAX_DOT_DURATION_SEC));
+        self.level = self.level.max(1);
+
+        if self.alive {
+            self.burn_dot = self.burn_dot.sanitized();
+            self.electrocute_dot = self.electrocute_dot.sanitized();
+            self.corrode_dot = self.corrode_dot.sanitized();
+            self.slag_remaining_sec = sanitize_non_negative_f32(self.slag_remaining_sec, 0.0)
+                .min(MAX_DOT_DURATION_SEC);
+            self.stagger_sec =
+                sanitize_non_negative_f32(self.stagger_sec, 0.0).min(MAX_DOT_DURATION_SEC);
+        } else {
+            self.clear_active_effects();
+        }
+
+        self.tether_radius_uu =
+            sanitize_non_negative_f64(self.tether_radius_uu, DEFAULT_AI_TETHER_RADIUS_UU);
+        self.move_speed_uu_per_sec = sanitize_non_negative_f64(
+            self.move_speed_uu_per_sec,
+            if self.ai_behavior == EnemyAiBehavior::StationaryDummy {
+                0.0
+            } else {
+                DEFAULT_AI_MOVE_SPEED_UU_PER_SEC
+            },
+        );
+        self.ai_phase_sec = if self.ai_phase_sec.is_finite() {
+            self.ai_phase_sec
+        } else {
+            0.0
+        };
+        self.capsule_half_height_uu = sanitize_positive_f64(
+            self.capsule_half_height_uu,
+            DEFAULT_COMBATANT_CAPSULE_HALF_HEIGHT_UU,
+        );
+        self.capsule_radius_uu = sanitize_positive_f64(
+            self.capsule_radius_uu,
+            DEFAULT_COMBATANT_CAPSULE_RADIUS_UU,
+        );
+
         if self.hostile {
             self.attack_interval_sec = sanitize_positive_f32(
                 self.attack_interval_sec,
@@ -989,6 +1537,53 @@ impl SanctuaryRangeCombatant {
         (self.hp / self.max_hp).clamp(0.0, 1.0) as f32
     }
 
+    /// Remaining shield fraction in `0.0..=1.0` (`0.0` when dead, unshielded, or invalid).
+    pub fn shield_fraction(&self) -> f32 {
+        if !self.alive
+            || !self.shield.is_finite()
+            || !self.max_shield.is_finite()
+            || self.max_shield <= 0.0
+        {
+            return 0.0;
+        }
+        (self.shield / self.max_shield).clamp(0.0, 1.0) as f32
+    }
+
+    /// True while Slag amplification is active on this combatant.
+    pub fn is_slagged(&self) -> bool {
+        self.alive && self.slag_remaining_sec.is_finite() && self.slag_remaining_sec > 0.0
+    }
+
+    /// True while Burn DoT is active on this combatant.
+    pub fn is_burning(&self) -> bool {
+        self.alive && self.burn_dot.is_active()
+    }
+
+    /// True while Electrocute DoT is active on this combatant.
+    pub fn is_electrocuted(&self) -> bool {
+        self.alive && self.electrocute_dot.is_active()
+    }
+
+    /// True while Corrode DoT is active on this combatant.
+    pub fn is_corroding(&self) -> bool {
+        self.alive && self.corrode_dot.is_active()
+    }
+
+    /// True while headshot hit-react stagger is active on this combatant.
+    pub fn is_staggered(&self) -> bool {
+        self.alive && self.stagger_sec.is_finite() && self.stagger_sec > 0.0
+    }
+
+    /// Overhead anchor world position `[X, Y, Z]` (uu) for rendering the enemy health/shield bar.
+    pub fn world_head_pos(&self) -> [f32; 3] {
+        let loc = sanitize_v3(self.location, DEFAULT_RANGE_CENTER);
+        let half_h = sanitize_positive_f64(
+            self.capsule_half_height_uu,
+            DEFAULT_COMBATANT_CAPSULE_HALF_HEIGHT_UU,
+        );
+        v3_to_f32([loc[0], loc[1], loc[2] + half_h + OVERHEAD_BAR_Z_OFFSET_UU])
+    }
+
     /// Emits a [`WorldPawnSnapshot`] (`PawnRole::Enemy`, `PawnPoseState::Alive` or `Dead`) suitable
     /// for `PawnLayer` rendering and `HostTargetRegistry` hit registration.
     pub fn to_pawn_snapshot(&self) -> WorldPawnSnapshot {
@@ -1020,6 +1615,9 @@ impl SanctuaryRangeCombatant {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SanctuaryRangeCombatState {
     combatants: Vec<SanctuaryRangeCombatant>,
+    recent_damage_events: Vec<CombatDamageEvent>,
+    pending_kill_events: Vec<RangeKillEvent>,
+    rng_state: u64,
     revision: u64,
 }
 
@@ -1027,10 +1625,7 @@ impl SanctuaryRangeCombatState {
     /// Creates a new combat state populated with the default [`RANGE_TARGET_DUMMY_ID`] at
     /// `range_target_loc`.
     pub fn new(range_target_loc: [f64; 3]) -> Self {
-        let mut state = Self {
-            combatants: Vec::new(),
-            revision: 1,
-        };
+        let mut state = Self::empty();
         state.spawn_target_dummy(range_target_loc);
         state
     }
@@ -1039,6 +1634,9 @@ impl SanctuaryRangeCombatState {
     pub fn empty() -> Self {
         Self {
             combatants: Vec::new(),
+            recent_damage_events: Vec::new(),
+            pending_kill_events: Vec::new(),
+            rng_state: DEFAULT_COMBAT_RNG_SEED,
             revision: 1,
         }
     }
@@ -1048,13 +1646,92 @@ impl SanctuaryRangeCombatState {
         &self.combatants
     }
 
-    /// Monotonically increasing revision bumped on combatant spawn/damage/kill.
+    /// Live floating damage events (capped at [`MAX_RECENT_DAMAGE_EVENTS`], lifetime
+    /// [`DAMAGE_EVENT_LIFETIME_SEC`], rising in Z each step; `UNVERIFIED` host stand-in).
+    pub fn recent_damage_events(&self) -> &[CombatDamageEvent] {
+        &self.recent_damage_events
+    }
+
+    /// Drains any [`RangeKillEvent`]s generated by elemental / DoT kills since the previous drain.
+    pub fn drain_kill_events(&mut self) -> Vec<RangeKillEvent> {
+        std::mem::take(&mut self.pending_kill_events)
+    }
+
+    /// Overhead HUD health/shield/status bar snapshots for every alive combatant (`UNVERIFIED`).
+    pub fn enemy_health_bars(&self) -> Vec<EnemyHealthBarSnapshot> {
+        self.combatants
+            .iter()
+            .filter(|c| c.alive)
+            .map(|c| EnemyHealthBarSnapshot {
+                actor_id: c.id.clone(),
+                display_name: c.name.clone(),
+                level: c.level.max(1),
+                world_head_pos: c.world_head_pos(),
+                health_frac: c.health_fraction(),
+                shield_frac: c.shield_fraction(),
+                has_shield: c.max_shield.is_finite() && c.max_shield > 0.0,
+                slagged: c.is_slagged(),
+                burning: c.is_burning(),
+                electrocuted: c.is_electrocuted(),
+                corroding: c.is_corroding(),
+                phaselocked: c.phaselocked,
+            })
+            .collect()
+    }
+
+    /// Sets or clears Phaselock on an alive combatant by `actor_id`, pausing its locomotion and
+    /// attacks while active (`UNVERIFIED` host stand-in). Returns `true` if a live combatant matched.
+    pub fn set_phaselocked(&mut self, actor_id: &str, phaselocked: bool) -> bool {
+        let Some(target) = self
+            .combatants
+            .iter_mut()
+            .find(|c| c.alive && c.id == actor_id)
+        else {
+            return false;
+        };
+        if target.phaselocked != phaselocked {
+            target.phaselocked = phaselocked;
+            self.bump_revision();
+        }
+        true
+    }
+
+    /// Monotonically increasing revision bumped on combatant spawn/damage/kill/status updates.
     pub const fn revision(&self) -> u64 {
         self.revision
     }
 
     fn bump_revision(&mut self) {
         self.revision = self.revision.saturating_add(1);
+    }
+
+    fn push_damage_event(&mut self, ev: CombatDamageEvent) {
+        if self.recent_damage_events.len() >= MAX_RECENT_DAMAGE_EVENTS {
+            let overflow = self
+                .recent_damage_events
+                .len()
+                .saturating_sub(MAX_RECENT_DAMAGE_EVENTS - 1);
+            self.recent_damage_events.drain(0..overflow);
+        }
+        self.recent_damage_events.push(ev);
+    }
+
+    fn push_pending_kill_event(&mut self, ev: RangeKillEvent) {
+        if self.pending_kill_events.len() >= MAX_PENDING_KILL_EVENTS {
+            self.pending_kill_events.remove(0);
+        }
+        self.pending_kill_events.push(ev);
+    }
+
+    fn roll_status_proc(&mut self, status_chance: f32) -> bool {
+        if !status_chance.is_finite() || status_chance <= 0.0 {
+            return false;
+        }
+        if status_chance >= 1.0 {
+            return true;
+        }
+        let roll = next_unit_f32(&mut self.rng_state);
+        roll < status_chance
     }
 
     /// Spawns (or respawns if already present by `id`) a sanitized combatant, enforcing
@@ -1117,12 +1794,163 @@ impl SanctuaryRangeCombatState {
         }
     }
 
-    /// Steps hostile combatant orientation and attack cadence by `dt` seconds.
+    /// Applies positive finite `raw_damage` to a single combatant with elemental multipliers,
+    /// shield absorption/overflow, Slag amplification, critical multiplier, and kill handling.
+    fn apply_damage_to_combatant(
+        target: &mut SanctuaryRangeCombatant,
+        raw_damage: f64,
+        element: DamageElement,
+        is_critical: bool,
+        is_dot: bool,
+        hit_world_pos: Option<[f64; 3]>,
+    ) -> Option<(CombatDamageEvent, Option<RangeKillEvent>)> {
+        if !target.alive || !raw_damage.is_finite() || raw_damage <= 0.0 {
+            return None;
+        }
+        let fallback_hp = if target.hostile {
+            DEFAULT_RANGE_SKIRMISHER_HP
+        } else {
+            DEFAULT_RANGE_DUMMY_HP
+        };
+        target.max_hp = sanitize_positive_f64(target.max_hp, fallback_hp);
+        if !target.hp.is_finite() {
+            target.hp = target.max_hp;
+        }
+        target.max_shield = sanitize_non_negative_f64(target.max_shield, 0.0);
+        if !target.shield.is_finite() || target.max_shield <= 0.0 {
+            target.shield = 0.0;
+        } else {
+            target.shield = target.shield.clamp(0.0, target.max_shield);
+        }
+
+        let effective_crit = !is_dot
+            && (is_critical || hit_world_pos.is_some_and(|pos| is_headshot_hit(target, pos)));
+        let crit_mult = if effective_crit {
+            CRITICAL_HIT_MULTIPLIER
+        } else {
+            1.0
+        };
+        let slag_mult = if element != DamageElement::Slag && target.is_slagged() {
+            SLAG_DAMAGE_MULTIPLIER
+        } else {
+            1.0
+        };
+        let base_damage = raw_damage * crit_mult * slag_mult;
+        if !base_damage.is_finite() || base_damage <= 0.0 {
+            return None;
+        }
+
+        let mut total_applied = 0.0_f64;
+        let mut shield_broken = false;
+        let mut remaining_base = base_damage;
+
+        if target.max_shield > 0.0 && target.shield > 0.0 {
+            let shield_mult = element.multiplier_vs_shield();
+            let shield_potential = remaining_base * shield_mult;
+            if !shield_potential.is_finite() || shield_potential >= target.shield {
+                let absorbed = target.shield;
+                target.shield = 0.0;
+                shield_broken = true;
+                total_applied += absorbed;
+                let consumed_base = absorbed / shield_mult;
+                remaining_base = (remaining_base - consumed_base).max(0.0);
+            } else {
+                target.shield = (target.shield - shield_potential).max(0.0);
+                total_applied += shield_potential;
+                remaining_base = 0.0;
+            }
+        }
+
+        if remaining_base > 0.0 {
+            let hp_surface =
+                if target.max_shield > 0.0 && target.armor_kind == EnemyArmorKind::Shielded {
+                    EnemyArmorKind::Flesh
+                } else {
+                    target.armor_kind
+                };
+            let hp_mult = element.multiplier_vs_armor_kind(hp_surface);
+            let hp_damage = remaining_base * hp_mult;
+            if hp_damage.is_finite() && hp_damage > 0.0 {
+                target.hp = (target.hp - hp_damage).max(0.0);
+                total_applied += hp_damage;
+            } else if !hp_damage.is_finite() {
+                total_applied += target.hp;
+                target.hp = 0.0;
+            }
+        }
+
+        if target.max_shield > 0.0 {
+            target.shield_delay_remaining_sec = sanitize_non_negative_f32(
+                target.shield_recharge_delay_sec,
+                DEFAULT_SHIELD_RECHARGE_DELAY_SEC,
+            );
+        }
+
+        let killed = target.hp <= 0.0;
+        let kill_event = if killed {
+            target.alive = false;
+            target.hp = 0.0;
+            target.shield = 0.0;
+            target.clear_active_effects();
+            let spawn_loot_drop = !target.loot_dropped;
+            target.loot_dropped = true;
+            Some(RangeKillEvent {
+                path: target.id.clone(),
+                name: target.name.clone(),
+                location: target.location,
+                was_fire: element == DamageElement::Fire,
+                spawn_loot_drop,
+            })
+        } else {
+            if effective_crit {
+                target.stagger_sec = target
+                    .stagger_sec
+                    .max(DEFAULT_HEADSHOT_STAGGER_SEC)
+                    .min(MAX_DOT_DURATION_SEC);
+            }
+            None
+        };
+
+        let loc = sanitize_v3(target.location, DEFAULT_RANGE_CENTER);
+        let half_h = sanitize_positive_f64(
+            target.capsule_half_height_uu,
+            DEFAULT_COMBATANT_CAPSULE_HALF_HEIGHT_UU,
+        );
+        let default_pos = [loc[0], loc[1], loc[2] + half_h * 0.5];
+        let event_pos = match hit_world_pos {
+            Some(pos) if all_finite_v3(pos) => v3_to_f32(pos),
+            _ => v3_to_f32(default_pos),
+        };
+
+        let dmg_event = CombatDamageEvent {
+            target_id: target.id.clone(),
+            world_pos: event_pos,
+            amount: clamp_f64_to_non_negative_f32(total_applied),
+            element,
+            is_critical: effective_crit,
+            is_dot,
+            killed,
+            shield_broken,
+            age_sec: 0.0,
+        };
+
+        Some((dmg_event, kill_event))
+    }
+
+    /// Steps active DoTs, shield recharge, stagger decay, floating damage event decay, bounded
+    /// enemy locomotion, and hostile attack cadence by `dt` seconds (`UNVERIFIED` host stand-in).
     ///
     /// - Non-finite or non-positive `dt`, or non-finite `player_loc`, are ignored safely.
-    /// - Alive hostile combatants face `player_loc` and tick `attack_cooldown_sec` while
-    ///   `player_alive` and within `attack_range_uu`, emitting finite positive
-    ///   [`RangeHostileAttack`] events.
+    /// - Existing floating [`CombatDamageEvent`]s age, rise smoothly in Z, and expire at
+    ///   [`DAMAGE_EVENT_LIFETIME_SEC`] (`1.1 s`).
+    /// - Active Burn / Electrocute / Corrode DoTs tick every [`DOT_TICK_INTERVAL_SEC`] (`0.333 s`),
+    ///   emitting periodic [`CombatDamageEvent`]s and cleanly killing targets when HP reaches `0`.
+    /// - Shield recharge delay & rate advance when `max_shield > 0.0` and no damage occurred on the
+    ///   step.
+    /// - Staggered or Phaselocked combatants pause locomotion and attack windup.
+    /// - Alive hostile combatants face `player_loc`, move within their finite tether radius
+    ///   according to [`EnemyAiBehavior`], and tick `attack_cooldown_sec` while `player_alive` and
+    ///   within `attack_range_uu`, emitting finite positive [`RangeHostileAttack`] events.
     pub fn step(
         &mut self,
         dt: f32,
@@ -1133,12 +1961,222 @@ impl SanctuaryRangeCombatState {
             return Vec::new();
         }
         let step_dt = dt.min(MAX_COMBAT_STEP_DT_SEC);
+
+        // 1. Decay & float existing damage events upward in Z.
+        for ev in &mut self.recent_damage_events {
+            if ev.age_sec.is_finite() {
+                ev.age_sec += step_dt;
+            } else {
+                ev.age_sec = DAMAGE_EVENT_LIFETIME_SEC;
+            }
+            if ev.world_pos[2].is_finite() {
+                ev.world_pos[2] += DAMAGE_EVENT_RISE_SPEED_UU_PER_SEC * step_dt;
+            }
+        }
+        self.recent_damage_events
+            .retain(|ev| ev.age_sec.is_finite() && ev.age_sec < DAMAGE_EVENT_LIFETIME_SEC);
+
         let mut attacks = Vec::new();
+        let mut new_damage_events = Vec::new();
+        let mut new_kill_events = Vec::new();
+        let mut state_mutated = false;
 
         for c in &mut self.combatants {
-            if !c.alive || !c.hostile || !all_finite_v3(c.location) {
+            if !c.alive || !all_finite_v3(c.location) {
                 continue;
             }
+
+            // 2. Tick active elemental DoTs (Burn, Electrocute, Corrode) even while Phaselocked.
+            let mut took_dot_damage = false;
+            let dot_channels = [
+                DamageElement::Fire,
+                DamageElement::Shock,
+                DamageElement::Corrosive,
+            ];
+            for elem in dot_channels {
+                if !c.alive {
+                    break;
+                }
+                let dot_slot = match elem {
+                    DamageElement::Fire => &mut c.burn_dot,
+                    DamageElement::Shock => &mut c.electrocute_dot,
+                    DamageElement::Corrosive => &mut c.corrode_dot,
+                    _ => continue,
+                };
+                if !dot_slot.is_active() {
+                    *dot_slot = ActiveElementalDot::default();
+                    continue;
+                }
+                let clean = dot_slot.sanitized();
+                *dot_slot = clean;
+                dot_slot.tick_accum_sec += step_dt;
+                dot_slot.remaining_sec = (dot_slot.remaining_sec - step_dt).max(0.0);
+
+                let mut ticks = 0u32;
+                while dot_slot.tick_accum_sec >= DOT_TICK_INTERVAL_SEC && ticks < 4 {
+                    dot_slot.tick_accum_sec -= DOT_TICK_INTERVAL_SEC;
+                    ticks += 1;
+                }
+                let dps = dot_slot.dps;
+                if dot_slot.remaining_sec <= 0.0 {
+                    *dot_slot = ActiveElementalDot::default();
+                }
+
+                for _ in 0..ticks {
+                    if !c.alive {
+                        break;
+                    }
+                    let raw_tick = dps * f64::from(DOT_TICK_INTERVAL_SEC);
+                    if let Some((ev, kill_ev)) =
+                        Self::apply_damage_to_combatant(c, raw_tick, elem, false, true, None)
+                    {
+                        took_dot_damage = true;
+                        state_mutated = true;
+                        new_damage_events.push(ev);
+                        if let Some(k) = kill_ev {
+                            new_kill_events.push(k);
+                        }
+                    }
+                }
+            }
+
+            if !c.alive {
+                continue;
+            }
+
+            // 3. Decay Slag debuff after DoTs on this step have benefited from it.
+            if c.slag_remaining_sec.is_finite() && c.slag_remaining_sec > 0.0 {
+                c.slag_remaining_sec = (c.slag_remaining_sec - step_dt).max(0.0);
+            } else {
+                c.slag_remaining_sec = 0.0;
+            }
+
+            // 4. Advance enemy shield recharge when not damaged on this step.
+            if !took_dot_damage
+                && c.max_shield.is_finite()
+                && c.max_shield > 0.0
+                && c.shield.is_finite()
+                && c.shield < c.max_shield
+            {
+                let rate = sanitize_non_negative_f64(
+                    c.shield_recharge_rate,
+                    DEFAULT_SHIELD_RECHARGE_RATE_PER_SEC,
+                );
+                let delay_rem = sanitize_non_negative_f32(c.shield_delay_remaining_sec, 0.0);
+                if delay_rem > 0.0 {
+                    let consumed = step_dt.min(delay_rem);
+                    c.shield_delay_remaining_sec = (delay_rem - consumed).max(0.0);
+                    let recharge_dt = step_dt - consumed;
+                    if recharge_dt > 0.0 && rate > 0.0 {
+                        let next_shield =
+                            (c.shield + rate * f64::from(recharge_dt)).min(c.max_shield);
+                        if next_shield.is_finite() && next_shield > c.shield {
+                            c.shield = next_shield;
+                            state_mutated = true;
+                        }
+                    }
+                } else if rate > 0.0 {
+                    let next_shield = (c.shield + rate * f64::from(step_dt)).min(c.max_shield);
+                    if next_shield.is_finite() && next_shield > c.shield {
+                        c.shield = next_shield;
+                        state_mutated = true;
+                    }
+                }
+            }
+
+            // 5. Decay headshot hit-react stagger; pause locomotion and windup while staggered.
+            let staggered_this_step = if c.stagger_sec.is_finite() && c.stagger_sec > 0.0 {
+                c.stagger_sec = (c.stagger_sec - step_dt).max(0.0);
+                true
+            } else {
+                c.stagger_sec = 0.0;
+                false
+            };
+
+            if !c.hostile && c.ai_behavior == EnemyAiBehavior::StationaryDummy {
+                continue;
+            }
+
+            // 6. Phaselock pauses locomotion and hostile attacks completely.
+            if c.phaselocked {
+                continue;
+            }
+
+            // 7. Bounded patrol / strafe / chase locomotion when engaged and not staggered.
+            if !staggered_this_step
+                && player_alive
+                && c.ai_behavior != EnemyAiBehavior::StationaryDummy
+            {
+                let speed = sanitize_non_negative_f64(c.move_speed_uu_per_sec, 0.0);
+                let tether = sanitize_non_negative_f64(c.tether_radius_uu, 0.0);
+                let spawn_loc = sanitize_v3(c.spawn_location, c.location);
+                let eng_range = if c.hostile {
+                    sanitize_positive_f64(c.attack_range_uu, DEFAULT_SKIRMISHER_ATTACK_RANGE_UU)
+                } else {
+                    DEFAULT_SKIRMISHER_ATTACK_RANGE_UU
+                };
+                if speed > 0.0
+                    && tether > 0.0
+                    && distance_v3(c.location, player_loc).is_some_and(|d| d <= eng_range)
+                {
+                    let to_px = player_loc[0] - c.location[0];
+                    let to_py = player_loc[1] - c.location[1];
+                    let horiz_sq = to_px * to_px + to_py * to_py;
+                    if horiz_sq.is_finite() && horiz_sq > 1.0e-8 {
+                        let horiz = sqrt_f64(horiz_sq);
+                        let dir_x = to_px / horiz;
+                        let dir_y = to_py / horiz;
+                        let step_dist = speed * f64::from(step_dt);
+                        let (move_x, move_y) = match c.ai_behavior {
+                            EnemyAiBehavior::StationaryDummy => (0.0, 0.0),
+                            EnemyAiBehavior::SkirmisherStrafe => {
+                                let phase = if c.ai_phase_sec.is_finite() {
+                                    c.ai_phase_sec
+                                } else {
+                                    0.0
+                                };
+                                let osc = cos_f64(f64::from(phase) * STRAFE_OSCILLATION_RAD_PER_SEC);
+                                c.ai_phase_sec = phase + step_dt;
+                                // Tangent perpendicular to line-of-sight: (-dir_y, dir_x).
+                                (-dir_y * step_dist * osc, dir_x * step_dist * osc)
+                            }
+                            EnemyAiBehavior::RusherChase => {
+                                if horiz > DEFAULT_RUSHER_STANDOFF_UU {
+                                    let adv = step_dist.min(horiz - DEFAULT_RUSHER_STANDOFF_UU);
+                                    (dir_x * adv, dir_y * adv)
+                                } else {
+                                    (0.0, 0.0)
+                                }
+                            }
+                        };
+                        let mut nx = c.location[0] + move_x;
+                        let mut ny = c.location[1] + move_y;
+                        if nx.is_finite() && ny.is_finite() {
+                            let ox = nx - spawn_loc[0];
+                            let oy = ny - spawn_loc[1];
+                            let off_sq = ox * ox + oy * oy;
+                            if off_sq.is_finite() && off_sq > tether * tether {
+                                let off = sqrt_f64(off_sq);
+                                if off > 1.0e-9 {
+                                    let scale = tether / off;
+                                    nx = spawn_loc[0] + ox * scale;
+                                    ny = spawn_loc[1] + oy * scale;
+                                }
+                            }
+                            if nx.is_finite() && ny.is_finite() {
+                                c.location[0] = nx;
+                                c.location[1] = ny;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !c.hostile {
+                continue;
+            }
+
+            // 8. Face player_loc horizontally.
             let dx = player_loc[0] - c.location[0];
             let dy = player_loc[1] - c.location[1];
             let horiz_sq = dx * dx + dy * dy;
@@ -1149,7 +2187,7 @@ impl SanctuaryRangeCombatState {
                 }
             }
 
-            if !player_alive {
+            if !player_alive || staggered_this_step {
                 continue;
             }
 
@@ -1181,46 +2219,132 @@ impl SanctuaryRangeCombatState {
             }
         }
 
+        for ev in new_damage_events {
+            self.push_damage_event(ev);
+        }
+        for k in new_kill_events {
+            self.push_pending_kill_event(k);
+        }
+        if state_mutated {
+            self.bump_revision();
+        }
+
         attacks
+    }
+
+    /// Applies elemental damage with shield absorption, elemental effectiveness multipliers,
+    /// Slag amplification, critical / headshot detection + stagger, and deterministic status-effect
+    /// proc application (`UNVERIFIED` host stand-in).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_elemental_damage(
+        &mut self,
+        actor_id: &str,
+        raw_damage: f64,
+        element: DamageElement,
+        is_critical: bool,
+        status_dps: f64,
+        status_chance: f32,
+        hit_world_pos: Option<[f64; 3]>,
+    ) -> Option<CombatDamageEvent> {
+        if !raw_damage.is_finite() || raw_damage <= 0.0 {
+            return None;
+        }
+        let idx = self
+            .combatants
+            .iter()
+            .position(|c| c.alive && c.id == actor_id)?;
+
+        let (dmg_event, kill_event) = Self::apply_damage_to_combatant(
+            &mut self.combatants[idx],
+            raw_damage,
+            element,
+            is_critical,
+            false,
+            hit_world_pos,
+        )?;
+
+        if !dmg_event.killed && self.roll_status_proc(status_chance) {
+            let target = &mut self.combatants[idx];
+            match element {
+                DamageElement::Fire => {
+                    target
+                        .burn_dot
+                        .apply_or_refresh(status_dps, DEFAULT_BURN_DURATION_SEC);
+                }
+                DamageElement::Shock => {
+                    target
+                        .electrocute_dot
+                        .apply_or_refresh(status_dps, DEFAULT_ELECTROCUTE_DURATION_SEC);
+                }
+                DamageElement::Corrosive => {
+                    target
+                        .corrode_dot
+                        .apply_or_refresh(status_dps, DEFAULT_CORRODE_DURATION_SEC);
+                }
+                DamageElement::Slag => {
+                    target.slag_remaining_sec = target
+                        .slag_remaining_sec
+                        .max(DEFAULT_SLAG_DURATION_SEC)
+                        .min(MAX_DOT_DURATION_SEC);
+                }
+                DamageElement::Kinetic | DamageElement::Explosive => {}
+            }
+        }
+
+        if let Some(kill_ev) = kill_event {
+            self.push_pending_kill_event(kill_ev);
+        }
+        self.push_damage_event(dmg_event.clone());
+        self.bump_revision();
+        Some(dmg_event)
+    }
+
+    /// Applies non-critical [`DamageElement::Kinetic`] damage to an alive combatant by `actor_id`
+    /// (`UNVERIFIED` host stand-in).
+    pub fn apply_damage(&mut self, actor_id: &str, raw_damage: f64) -> Option<CombatDamageEvent> {
+        self.apply_elemental_damage(
+            actor_id,
+            raw_damage,
+            DamageElement::Kinetic,
+            false,
+            0.0,
+            0.0,
+            None,
+        )
     }
 
     /// Applies positive finite `damage` to an alive combatant matching `path` (`id`).
     ///
-    /// Returns `Some(RangeKillEvent)` when HP crosses `<= 0.0` (setting `spawn_loot_drop = true`
-    /// once per life and marking `loot_dropped = true`).
+    /// Delegates to [`Self::apply_elemental_damage`] with [`DamageElement::Kinetic`] and
+    /// `is_critical = false` so existing callers preserve exact HP subtraction semantics, while
+    /// preserving `was_fire` on the returned [`RangeKillEvent`] when HP crosses `<= 0.0` (setting
+    /// `spawn_loot_drop = true` once per life and marking `loot_dropped = true`).
     pub fn apply_damage_by_path(
         &mut self,
         path: &str,
         damage: f64,
         was_fire: bool,
     ) -> Option<RangeKillEvent> {
-        if !damage.is_finite() || damage <= 0.0 {
+        let ev = self.apply_elemental_damage(
+            path,
+            damage,
+            DamageElement::Kinetic,
+            false,
+            0.0,
+            0.0,
+            None,
+        )?;
+        if !ev.killed {
             return None;
         }
-        let target = self
-            .combatants
-            .iter_mut()
-            .find(|c| c.alive && c.id == path)?;
-        if !target.hp.is_finite() {
-            target.hp = sanitize_positive_f64(target.max_hp, DEFAULT_RANGE_DUMMY_HP);
-        }
-        target.hp = (target.hp - damage).max(0.0);
-        let kill_event = if target.hp <= 0.0 {
-            target.alive = false;
-            let spawn_loot_drop = !target.loot_dropped;
-            target.loot_dropped = true;
-            Some(RangeKillEvent {
-                path: target.id.clone(),
-                name: target.name.clone(),
-                location: target.location,
-                was_fire,
-                spawn_loot_drop,
-            })
-        } else {
-            None
-        };
-        self.bump_revision();
-        kill_event
+        // Pop the matching pending kill event so legacy callers receive it directly without duplication.
+        let mut kill_ev = self
+            .pending_kill_events
+            .iter()
+            .rposition(|k| k.path == path)
+            .map(|i| self.pending_kill_events.remove(i))?;
+        kill_ev.was_fire = was_fire;
+        Some(kill_ev)
     }
 
     /// Emits [`WorldPawnSnapshot`]s for every tracked combatant (`PawnRole::Enemy`,
@@ -1539,6 +2663,8 @@ mod tests {
             attack_damage: 22.0,
             attack_range_uu: 500.0,
             loot_dropped: false,
+            ai_behavior: EnemyAiBehavior::StationaryDummy,
+            ..SanctuaryRangeCombatant::new_hostile_skirmisher(DEFAULT_RANGE_CENTER)
         }));
         let s = &combat.combatants()[0];
         assert_eq!(s.location, DEFAULT_RANGE_CENTER);
@@ -1626,5 +2752,534 @@ mod tests {
         assert_eq!(tbl.len(), 2);
         assert!(tbl[0].1.is_finite() && tbl[0].2.is_finite() && tbl[0].2 == 1.0);
         assert!(tbl[1].1.is_finite() && tbl[1].2.is_finite() && tbl[1].2 == 1.0);
+    }
+
+    #[test]
+    fn shield_absorption_overflow_break_flag_and_recharge_delay_rate() {
+        let mut combat = SanctuaryRangeCombatState::empty();
+        let target = SanctuaryRangeCombatant::new_target_dummy([100.0, 0.0, 0.0])
+            .with_shield(80.0)
+            .with_shield_recharge(1.0, 40.0);
+        assert!(combat.spawn_combatant(target));
+        assert_eq!(combat.combatants()[0].shield_fraction(), 1.0);
+
+        // Partial Kinetic hit (30 dmg): absorbed fully by shield, HP untouched, shield_broken = false.
+        let ev1 = combat
+            .apply_damage(RANGE_TARGET_DUMMY_ID, 30.0)
+            .expect("kinetic hit must return CombatDamageEvent");
+        assert_eq!(ev1.element, DamageElement::Kinetic);
+        assert!(!ev1.shield_broken);
+        assert!(!ev1.killed);
+        assert!(!ev1.is_critical);
+        assert!(!ev1.is_dot);
+        assert!((ev1.amount - 30.0).abs() < 1.0e-4);
+        assert!((combat.combatants()[0].shield - 50.0).abs() < 1.0e-6);
+        assert!((combat.combatants()[0].hp - DEFAULT_RANGE_DUMMY_HP).abs() < 1.0e-6);
+
+        // Wait 0.75 s (< 1.0 s delay): shield must NOT recharge yet.
+        for _ in 0..3 {
+            combat.step(0.25, [0.0, 0.0, 0.0], true);
+        }
+        assert!((combat.combatants()[0].shield - 50.0).abs() < 1.0e-6);
+
+        // Wait 0.50 s more (0.25 s finishes delay, 0.25 s recharges at 40/s = +10 shield -> 60).
+        combat.step(0.25, [0.0, 0.0, 0.0], true);
+        combat.step(0.25, [0.0, 0.0, 0.0], true);
+        assert!((combat.combatants()[0].shield - 60.0).abs() < 1.0e-4);
+
+        // Overflow hit: 80 Kinetic breaks 60 shield and spills 20 into HP -> HP = 100, shield_broken = true.
+        let ev2 = combat
+            .apply_damage(RANGE_TARGET_DUMMY_ID, 80.0)
+            .expect("overflow hit must succeed");
+        assert!(ev2.shield_broken);
+        assert!(!ev2.killed);
+        assert!((ev2.amount - 80.0).abs() < 1.0e-4);
+        assert_eq!(combat.combatants()[0].shield, 0.0);
+        assert!((combat.combatants()[0].hp - (DEFAULT_RANGE_DUMMY_HP - 20.0)).abs() < 1.0e-6);
+
+        // After delay expires again, shield recharges smoothly and clamps at max_shield (80).
+        for _ in 0..16 {
+            combat.step(0.25, [0.0, 0.0, 0.0], true);
+        }
+        assert!((combat.combatants()[0].shield - 80.0).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn elemental_effectiveness_and_slag_amplification() {
+        // Card element parser & color palette sanity.
+        assert_eq!(DamageElement::from_card_element(None), DamageElement::Kinetic);
+        assert_eq!(
+            DamageElement::from_card_element(Some("Incendiary")),
+            DamageElement::Fire
+        );
+        assert_eq!(
+            DamageElement::from_card_element(Some("SHOCK")),
+            DamageElement::Shock
+        );
+        assert_eq!(
+            DamageElement::from_card_element(Some("Corrosive")),
+            DamageElement::Corrosive
+        );
+        assert_eq!(
+            DamageElement::from_card_element(Some("Explosive")),
+            DamageElement::Explosive
+        );
+        assert_eq!(
+            DamageElement::from_card_element(Some("Slag")),
+            DamageElement::Slag
+        );
+        for elem in [
+            DamageElement::Kinetic,
+            DamageElement::Fire,
+            DamageElement::Shock,
+            DamageElement::Corrosive,
+            DamageElement::Explosive,
+            DamageElement::Slag,
+        ] {
+            let rgb = elem.color_rgb();
+            assert!(rgb.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
+        }
+
+        // 1. Fire vs Flesh = 1.5x (20 -> 30).
+        let mut combat = SanctuaryRangeCombatState::empty();
+        let mut flesh = SanctuaryRangeCombatant::new_target_dummy([0.0, 0.0, 0.0])
+            .with_armor(EnemyArmorKind::Flesh);
+        flesh.id = "Synth.Flesh".to_string();
+        flesh.hp = 200.0;
+        flesh.max_hp = 200.0;
+        assert!(combat.spawn_combatant(flesh));
+
+        let ev_fire_flesh = combat
+            .apply_elemental_damage("Synth.Flesh", 20.0, DamageElement::Fire, false, 0.0, 0.0, None)
+            .expect("fire vs flesh");
+        assert!((ev_fire_flesh.amount - 30.0).abs() < 1.0e-4);
+        assert!((combat.combatants()[0].hp - 170.0).abs() < 1.0e-6);
+
+        // 2. Shock vs Shield = 2.0x; Fire vs Shield = 0.75x; Explosive vs Shield = 0.8x.
+        let mut shielded = SanctuaryRangeCombatant::new_target_dummy([0.0, 0.0, 0.0])
+            .with_shield(200.0)
+            .with_armor(EnemyArmorKind::Shielded);
+        shielded.id = "Synth.Shielded".to_string();
+        shielded.hp = 200.0;
+        shielded.max_hp = 200.0;
+        assert!(combat.spawn_combatant(shielded));
+
+        let ev_shock_shield = combat
+            .apply_elemental_damage("Synth.Shielded", 25.0, DamageElement::Shock, false, 0.0, 0.0, None)
+            .expect("shock vs shield");
+        assert!((ev_shock_shield.amount - 50.0).abs() < 1.0e-4);
+        let ev_fire_shield = combat
+            .apply_elemental_damage("Synth.Shielded", 40.0, DamageElement::Fire, false, 0.0, 0.0, None)
+            .expect("fire vs shield");
+        assert!((ev_fire_shield.amount - 30.0).abs() < 1.0e-4);
+        let ev_exp_shield = combat
+            .apply_elemental_damage(
+                "Synth.Shielded",
+                25.0,
+                DamageElement::Explosive,
+                false,
+                0.0,
+                0.0,
+                None,
+            )
+            .expect("explosive vs shield");
+        assert!((ev_exp_shield.amount - 20.0).abs() < 1.0e-4);
+        let shield_rem = combat
+            .combatants()
+            .iter()
+            .find(|c| c.id == "Synth.Shielded")
+            .unwrap()
+            .shield;
+        assert!((shield_rem - 100.0).abs() < 1.0e-5);
+
+        // 3. Corrosive vs Armor = 1.5x; Fire vs Armor = 0.75x.
+        let mut armored = SanctuaryRangeCombatant::new_target_dummy([0.0, 0.0, 0.0])
+            .with_armor(EnemyArmorKind::Armored);
+        armored.id = "Synth.Armored".to_string();
+        armored.hp = 200.0;
+        armored.max_hp = 200.0;
+        assert!(combat.spawn_combatant(armored));
+
+        let ev_corr_armor = combat
+            .apply_elemental_damage(
+                "Synth.Armored",
+                20.0,
+                DamageElement::Corrosive,
+                false,
+                0.0,
+                0.0,
+                None,
+            )
+            .expect("corrosive vs armor");
+        assert!((ev_corr_armor.amount - 30.0).abs() < 1.0e-4);
+        let ev_fire_armor = combat
+            .apply_elemental_damage("Synth.Armored", 40.0, DamageElement::Fire, false, 0.0, 0.0, None)
+            .expect("fire vs armor");
+        assert!((ev_fire_armor.amount - 30.0).abs() < 1.0e-4);
+
+        // 4. Slag applies debuff without self-amplifying, then amplifies subsequent Kinetic (2x)
+        //    and Fire vs Flesh (2x * 1.5x = 3x).
+        let ev_slag = combat
+            .apply_elemental_damage("Synth.Flesh", 10.0, DamageElement::Slag, false, 0.0, 1.0, None)
+            .expect("slag hit");
+        assert!((ev_slag.amount - 10.0).abs() < 1.0e-4);
+        assert!(combat.combatants()[0].is_slagged());
+
+        let ev_slag_again = combat
+            .apply_elemental_damage("Synth.Flesh", 10.0, DamageElement::Slag, false, 0.0, 1.0, None)
+            .expect("second slag hit does not self-amp");
+        assert!((ev_slag_again.amount - 10.0).abs() < 1.0e-4);
+
+        let ev_kin_slagged = combat
+            .apply_elemental_damage("Synth.Flesh", 15.0, DamageElement::Kinetic, false, 0.0, 0.0, None)
+            .expect("slagged kinetic hit");
+        assert!((ev_kin_slagged.amount - 30.0).abs() < 1.0e-4);
+
+        let ev_fire_slagged = combat
+            .apply_elemental_damage("Synth.Flesh", 10.0, DamageElement::Fire, false, 0.0, 0.0, None)
+            .expect("slagged fire vs flesh");
+        assert!((ev_fire_slagged.amount - 30.0).abs() < 1.0e-4);
+    }
+
+    #[test]
+    fn elemental_dots_tick_periodically_kill_cleanly_and_clamp_non_finite_inputs() {
+        let mut combat = SanctuaryRangeCombatState::empty();
+        let mut target = SanctuaryRangeCombatant::new_target_dummy([0.0, 0.0, 0.0])
+            .with_armor(EnemyArmorKind::Flesh);
+        target.hp = 60.0;
+        target.max_hp = 60.0;
+        assert!(combat.spawn_combatant(target));
+
+        // Non-finite / negative damage and non-finite DoT DPS must be ignored / clamped safely.
+        assert!(
+            combat
+                .apply_elemental_damage(
+                    RANGE_TARGET_DUMMY_ID,
+                    f64::NAN,
+                    DamageElement::Fire,
+                    false,
+                    30.0,
+                    1.0,
+                    None,
+                )
+                .is_none()
+        );
+        assert!(
+            combat
+                .apply_elemental_damage(
+                    RANGE_TARGET_DUMMY_ID,
+                    f64::INFINITY,
+                    DamageElement::Fire,
+                    false,
+                    30.0,
+                    1.0,
+                    None,
+                )
+                .is_none()
+        );
+        // Valid direct hit with NaN status_dps must not poison burn_dot.
+        let _ = combat
+            .apply_elemental_damage(
+                RANGE_TARGET_DUMMY_ID,
+                10.0,
+                DamageElement::Fire,
+                false,
+                f64::NAN,
+                1.0,
+                None,
+            )
+            .expect("direct hit succeeds even with NaN status_dps");
+        assert!(!combat.combatants()[0].is_burning());
+        // Fire vs Flesh: 10 * 1.5 = 15 -> 45 HP remaining.
+        assert!((combat.combatants()[0].hp - 45.0).abs() < 1.0e-5);
+
+        // Apply Burn DoT (30 DPS, 100% chance) with 10 raw direct Fire dmg (15 HP -> 30 HP left).
+        let _ = combat
+            .apply_elemental_damage(
+                RANGE_TARGET_DUMMY_ID,
+                10.0,
+                DamageElement::Fire,
+                false,
+                30.0,
+                1.0,
+                None,
+            )
+            .expect("burn application");
+        assert!(combat.combatants()[0].is_burning());
+        assert!((combat.combatants()[0].hp - 30.0).abs() < 1.0e-5);
+
+        // Step 0.20 s (< 0.333 s): no DoT tick yet.
+        combat.step(0.20, [0.0, 0.0, 0.0], true);
+        assert!((combat.combatants()[0].hp - 30.0).abs() < 1.0e-5);
+
+        // Step 0.15 s (total 0.35 s >= 0.333 s): 1 Burn tick deals 30 * 0.333 * 1.5 = 14.985 dmg!
+        combat.step(0.15, [0.0, 0.0, 0.0], true);
+        let expected_tick = 30.0 * f64::from(DOT_TICK_INTERVAL_SEC) * 1.5;
+        assert!((combat.combatants()[0].hp - (30.0 - expected_tick)).abs() < 1.0e-4);
+        assert!(
+            combat
+                .recent_damage_events()
+                .iter()
+                .any(|e| e.is_dot && e.element == DamageElement::Fire && !e.killed)
+        );
+
+        // Step enough ticks for Burn DoT to finish the target off cleanly.
+        for _ in 0..8 {
+            combat.step(0.15, [0.0, 0.0, 0.0], true);
+        }
+        assert!(!combat.combatants()[0].alive);
+        assert_eq!(combat.combatants()[0].hp, 0.0);
+        assert!(!combat.combatants()[0].is_burning());
+        assert!(
+            combat
+                .recent_damage_events()
+                .iter()
+                .any(|e| e.is_dot && e.killed && e.element == DamageElement::Fire)
+        );
+        let kills = combat.drain_kill_events();
+        assert_eq!(kills.len(), 1);
+        assert_eq!(kills[0].path, RANGE_TARGET_DUMMY_ID);
+        assert!(kills[0].was_fire);
+        assert!(kills[0].spawn_loot_drop);
+
+        // Verify Electrocute and Corrode DoTs also tick periodically on alive targets.
+        let mut multi = SanctuaryRangeCombatant::new_target_dummy([0.0, 0.0, 0.0])
+            .with_armor(EnemyArmorKind::Armored);
+        multi.id = "Synth.MultiDot".to_string();
+        multi.hp = 500.0;
+        multi.max_hp = 500.0;
+        assert!(combat.spawn_combatant(multi));
+        let _ = combat.apply_elemental_damage(
+            "Synth.MultiDot",
+            10.0,
+            DamageElement::Shock,
+            false,
+            24.0,
+            1.0,
+            None,
+        );
+        let _ = combat.apply_elemental_damage(
+            "Synth.MultiDot",
+            10.0,
+            DamageElement::Corrosive,
+            false,
+            24.0,
+            1.0,
+            None,
+        );
+        combat.step(0.20, [0.0, 0.0, 0.0], true);
+        combat.step(0.20, [0.0, 0.0, 0.0], true);
+        assert!(
+            combat
+                .recent_damage_events()
+                .iter()
+                .any(|e| e.target_id == "Synth.MultiDot" && e.is_dot && e.element == DamageElement::Shock)
+        );
+        assert!(
+            combat
+                .recent_damage_events()
+                .iter()
+                .any(|e| e.target_id == "Synth.MultiDot" && e.is_dot && e.element == DamageElement::Corrosive)
+        );
+    }
+
+    #[test]
+    fn headshot_detection_crit_multiplier_and_stagger_pauses_attack_cooldown() {
+        let loc = [300.0, 0.0, 100.0];
+        let mut skirm = SanctuaryRangeCombatant::new_hostile_skirmisher(loc)
+            .with_ai_behavior(EnemyAiBehavior::StationaryDummy);
+        skirm.attack_interval_sec = 0.40;
+        skirm.attack_cooldown_sec = 0.10;
+        skirm.attack_damage = 25.0;
+
+        // Capsule centered at Z=100, half_height=82 -> top=182, head_min=141 (top 25%).
+        let head_hit = [300.0, 0.0, 165.0];
+        let torso_hit = [300.0, 0.0, 110.0];
+        let far_hit = [450.0, 0.0, 165.0];
+        let nan_hit = [f64::NAN, 0.0, 165.0];
+        assert!(is_headshot_hit(&skirm, head_hit));
+        assert!(!is_headshot_hit(&skirm, torso_hit));
+        assert!(!is_headshot_hit(&skirm, far_hit));
+        assert!(!is_headshot_hit(&skirm, nan_hit));
+
+        let mut combat = SanctuaryRangeCombatState::empty();
+        assert!(combat.spawn_combatant(skirm));
+
+        // Torso hit (is_critical = false) deals 1x damage and does not stagger.
+        let body_ev = combat
+            .apply_elemental_damage(
+                RANGE_SKIRMISHER_ID,
+                20.0,
+                DamageElement::Kinetic,
+                false,
+                0.0,
+                0.0,
+                Some(torso_hit),
+            )
+            .expect("body hit");
+        assert!(!body_ev.is_critical);
+        assert!((body_ev.amount - 20.0).abs() < 1.0e-4);
+        assert!(!combat.combatants()[0].is_staggered());
+
+        // Headshot auto-detected via hit_world_pos deals 2x damage (40) and triggers 0.22 s stagger!
+        let head_ev = combat
+            .apply_elemental_damage(
+                RANGE_SKIRMISHER_ID,
+                20.0,
+                DamageElement::Kinetic,
+                false,
+                0.0,
+                0.0,
+                Some(head_hit),
+            )
+            .expect("headshot hit");
+        assert!(head_ev.is_critical);
+        assert!((head_ev.amount - 40.0).abs() < 1.0e-4);
+        assert!(combat.combatants()[0].is_staggered());
+        assert!((combat.combatants()[0].stagger_sec - DEFAULT_HEADSHOT_STAGGER_SEC).abs() < 1.0e-5);
+
+        // Cooldown is 0.10 s, but enemy is staggered for 0.22 s: stepping 0.15 s must NOT fire!
+        let player_loc = [0.0, 0.0, 100.0];
+        let attacks_during_stagger = combat.step(0.15, player_loc, true);
+        assert!(attacks_during_stagger.is_empty());
+        assert!((combat.combatants()[0].attack_cooldown_sec - 0.10).abs() < 1.0e-5);
+
+        // Step 0.10 s finishes the remaining 0.07 s stagger (still paused on the step stagger finishes).
+        let attacks_end_stagger = combat.step(0.10, player_loc, true);
+        assert!(attacks_end_stagger.is_empty());
+        assert!(!combat.combatants()[0].is_staggered());
+
+        // Next 0.15 s step: no longer staggered, cooldown (0.10 s) expires and enemy fires!
+        let attacks_after = combat.step(0.15, player_loc, true);
+        assert_eq!(attacks_after.len(), 1);
+        assert_eq!(attacks_after[0].damage, 25.0);
+    }
+
+    #[test]
+    fn bounded_locomotion_phaselock_pause_health_bars_and_event_decay_cap() {
+        fn assert_send_clone_eq<T: Send + Clone + PartialEq>() {}
+        assert_send_clone_eq::<CombatDamageEvent>();
+        assert_send_clone_eq::<EnemyHealthBarSnapshot>();
+
+        let mut combat = SanctuaryRangeCombatState::empty();
+
+        // 1. Default dummy is StationaryDummy; default skirmisher is SkirmisherStrafe.
+        let dummy = SanctuaryRangeCombatant::new_target_dummy([0.0, 0.0, 0.0]);
+        assert_eq!(dummy.ai_behavior, EnemyAiBehavior::StationaryDummy);
+        let skirm = SanctuaryRangeCombatant::new_hostile_skirmisher([400.0, 0.0, 100.0])
+            .with_tether_radius(60.0)
+            .with_move_speed(150.0)
+            .with_shield(50.0)
+            .with_level(11);
+        assert_eq!(skirm.ai_behavior, EnemyAiBehavior::SkirmisherStrafe);
+
+        let mut rusher = SanctuaryRangeCombatant::new_hostile_skirmisher([400.0, 200.0, 100.0])
+            .with_ai_behavior(EnemyAiBehavior::RusherChase)
+            .with_tether_radius(75.0)
+            .with_move_speed(200.0);
+        rusher.id = "SanctuarySlice.Rusher".to_string();
+        rusher.name = "Range Rusher".to_string();
+
+        assert!(combat.spawn_combatant(skirm));
+        assert!(combat.spawn_combatant(rusher));
+
+        let player_loc = [0.0, 0.0, 100.0];
+        for _ in 0..20 {
+            combat.step(0.10, player_loc, true);
+            for c in combat.combatants() {
+                let dx = c.location[0] - c.spawn_location[0];
+                let dy = c.location[1] - c.spawn_location[1];
+                let dist = sqrt_f64(dx * dx + dy * dy);
+                assert!(
+                    dist <= c.tether_radius_uu + 1.0e-6,
+                    "{} escaped tether: dist={} > {}",
+                    c.id,
+                    dist,
+                    c.tether_radius_uu
+                );
+            }
+        }
+        // Skirmisher strafed off spawn; Rusher closed toward player up to its tether cap.
+        let skirm_after = &combat.combatants()[0];
+        assert!((skirm_after.location[1] - skirm_after.spawn_location[1]).abs() > 1.0);
+        let rusher_after = &combat.combatants()[1];
+        assert!(rusher_after.location[0] < rusher_after.spawn_location[0] - 20.0);
+
+        // 2. Phaselock pauses locomotion & hostile attacks completely.
+        assert!(combat.set_phaselocked(RANGE_SKIRMISHER_ID, true));
+        let locked_pos = combat.combatants()[0].location;
+        let locked_cd = combat.combatants()[0].attack_cooldown_sec;
+        for _ in 0..5 {
+            let atks = combat.step(0.15, player_loc, true);
+            assert!(atks.iter().all(|a| a.source_id != RANGE_SKIRMISHER_ID));
+        }
+        assert_eq!(combat.combatants()[0].location, locked_pos);
+        assert_eq!(combat.combatants()[0].attack_cooldown_sec, locked_cd);
+
+        // 3. Apply Burn + Slag to skirmisher and verify EnemyHealthBarSnapshot contents.
+        let _ = combat.apply_elemental_damage(
+            RANGE_SKIRMISHER_ID,
+            10.0,
+            DamageElement::Slag,
+            false,
+            0.0,
+            1.0,
+            None,
+        );
+        let _ = combat.apply_elemental_damage(
+            RANGE_SKIRMISHER_ID,
+            10.0,
+            DamageElement::Fire,
+            false,
+            15.0,
+            1.0,
+            None,
+        );
+        let bars = combat.enemy_health_bars();
+        assert_eq!(bars.len(), 2);
+        let skirm_bar = bars
+            .iter()
+            .find(|b| b.actor_id == RANGE_SKIRMISHER_ID)
+            .expect("skirmisher bar");
+        assert_eq!(skirm_bar.display_name, RANGE_SKIRMISHER_NAME);
+        assert_eq!(skirm_bar.level, 11);
+        assert!(skirm_bar.has_shield);
+        assert!(skirm_bar.shield_frac < 1.0);
+        assert!(skirm_bar.slagged);
+        assert!(skirm_bar.burning);
+        assert!(!skirm_bar.electrocuted);
+        assert!(!skirm_bar.corroding);
+        assert!(skirm_bar.phaselocked);
+        assert!(skirm_bar.world_head_pos[2] > locked_pos[2] as f32 + 80.0);
+
+        // 4. Killing rusher removes it from enemy_health_bars() and stops its locomotion.
+        let _ = combat.apply_damage("SanctuarySlice.Rusher", 10_000.0);
+        let dead_pos = combat.combatants()[1].location;
+        combat.step(0.20, player_loc, true);
+        assert_eq!(combat.combatants()[1].location, dead_pos);
+        assert_eq!(combat.enemy_health_bars().len(), 1);
+
+        // 5. Event cap (64), rising Z drift, and 1.1 s lifetime decay.
+        let mut cap_combat = SanctuaryRangeCombatState::empty();
+        let mut sponge = SanctuaryRangeCombatant::new_target_dummy([0.0, 0.0, 0.0]);
+        sponge.hp = 10_000.0;
+        sponge.max_hp = 10_000.0;
+        assert!(cap_combat.spawn_combatant(sponge));
+        for _ in 0..80 {
+            let _ = cap_combat.apply_damage(RANGE_TARGET_DUMMY_ID, 5.0);
+        }
+        assert_eq!(cap_combat.recent_damage_events().len(), MAX_RECENT_DAMAGE_EVENTS);
+        let z0 = cap_combat.recent_damage_events()[0].world_pos[2];
+
+        cap_combat.step(0.25, [0.0, 0.0, 0.0], true);
+        let z1 = cap_combat.recent_damage_events()[0].world_pos[2];
+        assert!(z1 > z0, "floating damage numbers must rise smoothly in Z");
+        assert!((cap_combat.recent_damage_events()[0].age_sec - 0.25).abs() < 1.0e-5);
+
+        // Step past 1.1 s lifetime -> all events expire cleanly.
+        for _ in 0..4 {
+            cap_combat.step(0.25, [0.0, 0.0, 0.0], true);
+        }
+        assert!(cap_combat.recent_damage_events().is_empty());
     }
 }
