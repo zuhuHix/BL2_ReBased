@@ -1,7 +1,8 @@
 //! Owner: lane MENU-VP1 (`lane/menu-vp1-native-vendor-and-pause-movies`), lane
 //! P3-PAUSE-AND-VENDOR-PARITY (`lane/p3-pause-and-vendor-parity`), lane
 //! WB3-FRONTEND-MAIN-MENU-AND-CHARACTER-SELECT (`lane/wb3-frontend-main-menu-and-character-select`),
-//! and lane WD4 (`lane/wd4-transparent-frontend-backdrop-and-podium`).
+//! lane WD4 (`lane/wd4-transparent-frontend-backdrop-and-podium`), and lane WE3
+//! (`lane/we3-menumap-stage-extractor-and-camera`).
 //! Native Borderlands 2 Scaleform `UI_FrontEnd_TitleMenusClik.TitleMenusClik` Pause Menu and
 //! Front-End Title Menu (`Continue`, `New Game`, `Select Character`, `Options`, `Quit`) driver
 //! for `ow-host` over embedded Ruffle 0.7.1 (`crate::ui::RuffleMoviePlayer`) using
@@ -55,10 +56,23 @@
 //!   click rects, 3D tilt focal length `1229.0`, and all Front-End Main Menu / Character Select
 //!   state (`VaultHunterClass`, `FrontEndPodiumPreview`, `FrontEndPage`, `FrontEndMenuEntry`,
 //!   `FrontEndMenuAction`, `FrontEndMenuState`, standalone `owLogo` transparent backdrop
-//!   composition, and `sync_front_end` driver wiring).
+//!   composition, `sync_front_end` driver wiring, fallback camera synthesis when `CameraActor` is
+//!   absent, and `MenuStageLayout::camera_for_front_end` animated breathing sway / hero framing /
+//!   options pan).
+//! - Observed on installed `Menumap.upk`: `WillowGame.PlayerStandIn` (`bIsPrimary`, `Location`,
+//!   `Rotation`) and `Engine.CameraActor` (`Location`, `Rotation`, `FOVAngle` / `CameraComponent`)
+//!   exports decoded at documented `PropertyPrefix::PlacedActor = 26` (`UNVERIFIED` as a rule of
+//!   the running game).
 //! - Per `AGENTS.md` rule 1, no game-derived menu prose or SWF bytes are embedded in this module;
-//!   unit tests use clean-room synthetic SWFs only (rule 9).
+//!   unit tests use clean-room synthetic SWFs and synthetic `PackageBuilder` fixtures only (rule 9).
 
+use ow_assets::placement::{direction_to_rotator, normalize, rotator_axes};
+use ow_core::num::{cos_f64, round_half_even, sin_f64, sqrt_f64, trunc_i64_wrap_i32};
+use ow_core::units::{ROTATOR_UNITS_PER_DEGREE, Rotator};
+use ow_object::prefix::PropertyPrefix;
+use ow_package::package::Package;
+use ow_package::props::{self, NoArrayTypes, PropEntry, PropValue};
+use ow_package::tables::{RF_TEMPLATE_MASK, export_outer_template};
 use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
 
 use crate::inventory_movie::escape_flash_html;
@@ -86,6 +100,25 @@ pub const PAUSE_SETTLE_FRAMES: u8 = 4;
 /// Default Y-axis 3D tilt in degrees (`menu.inner.list._yrotation = 15` observed in
 /// `TitleMenusClik` Sprite 171 DoAction; `UNVERIFIED` in the running game).
 pub const DEFAULT_PAUSE_Y_ROTATION_DEG: f64 = 15.0;
+
+/// Real Borderlands 2 Front-End Main Menu map package stem (`Menumap.upk`).
+pub const FRONT_END_MENU_MAP_NAME: &str = "Menumap";
+
+/// Default live gameplay map target when transitioning out of the Front-End menu (`Sanctuary_P`).
+pub const DEFAULT_LIVE_PLAY_MAP_NAME: &str = "Sanctuary_P";
+
+/// Default camera vertical/horizontal FOV angle in degrees when a `CameraActor` omits `FOVAngle`
+/// and has no `CameraComponent` override (`UNVERIFIED` host stand-in).
+const DEFAULT_MENU_CAMERA_FOV_DEG: f64 = 55.0;
+
+/// Minimum forward-alignment dot product (`dot > 0.25`) for a `CameraActor` to count as facing
+/// the selected primary `PlayerStandIn` (`UNVERIFIED` host heuristic).
+const MENU_CAMERA_FACING_DOT_MIN: f64 = 0.25;
+
+/// Framing distance in UU used when constructing a fallback camera for a map with `PlayerStandIn`
+/// exports but no `CameraActor`, or a fallback stand-in for a camera-only map (`UNVERIFIED` host
+/// stand-in).
+const FALLBACK_MENU_CAMERA_DISTANCE_UU: f64 = 125.0;
 
 /// Universal footer tooltip text colour and size (`#A4E8F3` at `SIZE="15"`, matching StatusMenu;
 /// exact point size inside `TitleMenusClik` remains `UNVERIFIED`).
@@ -828,6 +861,440 @@ impl FrontEndMenuState {
                 Some(FrontEndMenuAction::BackToMain)
             }
         }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ menu stage extractor
+
+/// Returns `true` when `map_name` refers to Borderlands 2's Front-End Main Menu map
+/// (`Menumap` or `Menumap_P`), stripping any `/` or `\` directory prefixes and any
+/// case-insensitive `.upk` suffix.
+pub fn is_front_end_menu_map(map_name: &str) -> bool {
+    let trimmed = map_name.trim();
+    let file = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
+    let lower = file.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".upk").unwrap_or(&lower);
+    matches!(stem, "menumap" | "menumap_p")
+}
+
+/// One non-template `WillowGame.PlayerStandIn` slot extracted from a Front-End menu map package
+/// (e.g. `Menumap.upk`) at `PropertyPrefix::PlacedActor = 26`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuStandInSlot {
+    pub name: String,
+    pub is_primary: bool,
+    pub location: [f64; 3],
+    pub rotation: Rotator,
+}
+
+/// One `Engine.CameraActor` pose extracted from a Front-End menu map package at
+/// `PropertyPrefix::PlacedActor = 26` (or synthesized as a fallback when no `CameraActor` is
+/// present).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuCameraPose {
+    pub name: String,
+    pub location: [f64; 3],
+    pub rotation: Rotator,
+    pub fov_deg: f64,
+}
+
+/// Package-driven Front-End menu stage layout extracted from `Menumap.upk`: the selected camera
+/// rig, the primary Vault Hunter stand-in slot, and all non-template `PlayerStandIn` slots.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuStageLayout {
+    pub camera: MenuCameraPose,
+    pub primary_stand_in: MenuStandInSlot,
+    pub stand_ins: Vec<MenuStandInSlot>,
+}
+
+fn deg_to_rotator_units(deg: f64) -> i32 {
+    if !deg.is_finite() {
+        return 0;
+    }
+    trunc_i64_wrap_i32(round_half_even(deg * ROTATOR_UNITS_PER_DEGREE))
+}
+
+fn stage_prop_vec3_f64(entries: &[PropEntry], name: &str) -> Option<[f64; 3]> {
+    let PropValue::Struct { fields, .. } = &entries.iter().find(|e| e.name == name)?.value else {
+        return None;
+    };
+    let axis = |k: &str| match fields.iter().find(|e| e.name == k).map(|e| &e.value) {
+        Some(PropValue::Float(v)) if v.is_finite() => Some(f64::from(*v)),
+        _ => None,
+    };
+    Some([axis("X")?, axis("Y")?, axis("Z")?])
+}
+
+fn stage_prop_rotator(entries: &[PropEntry], name: &str) -> Option<Rotator> {
+    let PropValue::Struct { fields, .. } = &entries.iter().find(|e| e.name == name)?.value else {
+        return None;
+    };
+    let axis = |k: &str| match fields.iter().find(|e| e.name == k).map(|e| &e.value) {
+        Some(PropValue::Int(v)) => Some(*v),
+        _ => None,
+    };
+    Some(Rotator::new(axis("Pitch")?, axis("Yaw")?, axis("Roll")?))
+}
+
+fn stage_prop_bool(entries: &[PropEntry], name: &str) -> Option<bool> {
+    match entries.iter().find(|e| e.name == name).map(|e| &e.value) {
+        Some(PropValue::Bool(v)) => Some(*v),
+        _ => None,
+    }
+}
+
+fn stage_prop_float(entries: &[PropEntry], name: &str) -> Option<f32> {
+    match entries.iter().find(|e| e.name == name).map(|e| &e.value) {
+        Some(PropValue::Float(v)) if v.is_finite() => Some(*v),
+        _ => None,
+    }
+}
+
+fn stage_prop_object(entries: &[PropEntry], name: &str) -> Option<i32> {
+    match entries.iter().find(|e| e.name == name).map(|e| &e.value) {
+        Some(PropValue::Object(r)) if *r != 0 => Some(*r),
+        _ => None,
+    }
+}
+
+fn extract_camera_fov_deg(pkg: &Package, cam_export_idx: i32, actor_entries: &[PropEntry]) -> f64 {
+    let valid_fov = |v: f32| (v.is_finite() && v > 0.0 && v < 180.0).then_some(f64::from(v));
+
+    if let Some(fov) = stage_prop_float(actor_entries, "FOVAngle").and_then(valid_fov) {
+        return fov;
+    }
+
+    let comp_ref = stage_prop_object(actor_entries, "CameraComponent")
+        .filter(|&r| r > 0)
+        .or_else(|| {
+            let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+            (1..=count).find(|&idx| {
+                pkg.object(idx).is_ok_and(|e| {
+                    e.outer == cam_export_idx
+                        && e.class != 0
+                        && pkg
+                            .object(e.class)
+                            .ok()
+                            .is_some_and(|c| c.name.eq_ignore_ascii_case("CameraComponent"))
+                })
+            })
+        });
+
+    if let Some(comp_idx) = comp_ref
+        && let Ok(comp_tagged) = props::read_tagged(
+            pkg,
+            comp_idx,
+            PropertyPrefix::Component.bytes(),
+            &NoArrayTypes,
+        )
+        && let Some(fov) = stage_prop_float(&comp_tagged.entries, "FOVAngle")
+            .or_else(|| stage_prop_float(&comp_tagged.entries, "FieldOfView"))
+            .and_then(valid_fov)
+    {
+        return fov;
+    }
+
+    DEFAULT_MENU_CAMERA_FOV_DEG
+}
+
+fn select_menu_camera(
+    cameras: &[MenuCameraPose],
+    primary: &MenuStandInSlot,
+) -> Option<MenuCameraPose> {
+    let mut best_facing: Option<(f64, usize)> = None;
+    let mut best_any: Option<(f64, usize)> = None;
+
+    for (idx, cam) in cameras.iter().enumerate() {
+        if !cam.location.iter().all(|v| v.is_finite()) || !cam.fov_deg.is_finite() {
+            continue;
+        }
+        let dx = primary.location[0] - cam.location[0];
+        let dy = primary.location[1] - cam.location[1];
+        let dz = primary.location[2] - cam.location[2];
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        if !dist_sq.is_finite() {
+            continue;
+        }
+
+        if best_any.is_none_or(|(best_d2, _)| dist_sq < best_d2) {
+            best_any = Some((dist_sq, idx));
+        }
+
+        let dist = sqrt_f64(dist_sq);
+        if dist > 1e-6 {
+            let fwd = rotator_axes(cam.rotation)[0];
+            let dot = (fwd[0] * dx + fwd[1] * dy + fwd[2] * dz) / dist;
+            if dot.is_finite()
+                && dot > MENU_CAMERA_FACING_DOT_MIN
+                && best_facing.is_none_or(|(best_d2, _)| dist_sq < best_d2)
+            {
+                best_facing = Some((dist_sq, idx));
+            }
+        }
+    }
+
+    best_facing
+        .or(best_any)
+        .map(|(_, idx)| cameras[idx].clone())
+}
+
+fn fallback_camera_for_stand_in(primary: &MenuStandInSlot) -> MenuCameraPose {
+    let stand_in_fwd = rotator_axes(primary.rotation)[0];
+    let cam_loc = [
+        primary.location[0] + stand_in_fwd[0] * FALLBACK_MENU_CAMERA_DISTANCE_UU,
+        primary.location[1] + stand_in_fwd[1] * FALLBACK_MENU_CAMERA_DISTANCE_UU,
+        primary.location[2] + stand_in_fwd[2] * FALLBACK_MENU_CAMERA_DISTANCE_UU,
+    ];
+    let to_stand_in = [
+        (-stand_in_fwd[0]) as f32,
+        (-stand_in_fwd[1]) as f32,
+        (-stand_in_fwd[2]) as f32,
+    ];
+    MenuCameraPose {
+        name: "FallbackMenuCamera".to_string(),
+        location: cam_loc,
+        rotation: normalize(direction_to_rotator(to_stand_in)),
+        fov_deg: DEFAULT_MENU_CAMERA_FOV_DEG,
+    }
+}
+
+fn fallback_stand_in_for_camera(cam: &MenuCameraPose) -> MenuStandInSlot {
+    let cam_fwd = rotator_axes(cam.rotation)[0];
+    let stand_in_loc = [
+        cam.location[0] + cam_fwd[0] * FALLBACK_MENU_CAMERA_DISTANCE_UU,
+        cam.location[1] + cam_fwd[1] * FALLBACK_MENU_CAMERA_DISTANCE_UU,
+        cam.location[2] + cam_fwd[2] * FALLBACK_MENU_CAMERA_DISTANCE_UU,
+    ];
+    let to_cam = [(-cam_fwd[0]) as f32, (-cam_fwd[1]) as f32, (-cam_fwd[2]) as f32];
+    MenuStandInSlot {
+        name: "FallbackPlayerStandIn".to_string(),
+        is_primary: true,
+        location: stand_in_loc,
+        rotation: normalize(direction_to_rotator(to_cam)),
+    }
+}
+
+/// Extracts the Front-End menu stage layout (`WillowGame.PlayerStandIn` slots and
+/// `Engine.CameraActor` camera rig) directly from a decoded UE3 map [`Package`] (such as
+/// `Menumap.upk`) using documented `PropertyPrefix::PlacedActor = 26` and [`NoArrayTypes`].
+///
+/// Template exports (`RF_TEMPLATE_MASK` or `Default__` in the export/outer chain) and corrupt
+/// actor payloads are skipped cleanly without panicking. Returns `None` when the package contains
+/// neither valid `PlayerStandIn` nor valid `CameraActor` exports.
+pub fn extract_menu_stage_from_package(pkg: &Package) -> Option<MenuStageLayout> {
+    let mut stand_ins: Vec<MenuStandInSlot> = Vec::new();
+    let mut cameras: Vec<MenuCameraPose> = Vec::new();
+
+    for (zero_idx, export) in pkg.exports.iter().enumerate() {
+        let Ok(export_idx) = i32::try_from(zero_idx + 1) else {
+            break;
+        };
+        if export.class == 0 {
+            continue;
+        }
+        let Ok(path) = pkg.path_of(export_idx) else {
+            continue;
+        };
+        if (export.object_flags & RF_TEMPLATE_MASK) != 0
+            || export_outer_template(&pkg.exports, export_idx).unwrap_or(false)
+            || path.split('.').any(|seg| seg.starts_with("Default__"))
+        {
+            continue;
+        }
+
+        let Ok(class_obj) = pkg.object(export.class) else {
+            continue;
+        };
+        let is_stand_in = class_obj.name.eq_ignore_ascii_case("PlayerStandIn");
+        let is_camera = !is_stand_in && class_obj.name.eq_ignore_ascii_case("CameraActor");
+        if !is_stand_in && !is_camera {
+            continue;
+        }
+
+        let Ok(tagged) = props::read_tagged(
+            pkg,
+            export_idx,
+            PropertyPrefix::PlacedActor.bytes(),
+            &NoArrayTypes,
+        ) else {
+            continue;
+        };
+
+        let location = stage_prop_vec3_f64(&tagged.entries, "Location").unwrap_or([0.0; 3]);
+        if !location.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let rotation = stage_prop_rotator(&tagged.entries, "Rotation").unwrap_or_default();
+
+        if is_stand_in {
+            let is_primary = stage_prop_bool(&tagged.entries, "bIsPrimary").unwrap_or(false);
+            stand_ins.push(MenuStandInSlot {
+                name: export.name.clone(),
+                is_primary,
+                location,
+                rotation,
+            });
+        } else {
+            let fov_deg = extract_camera_fov_deg(pkg, export_idx, &tagged.entries);
+            cameras.push(MenuCameraPose {
+                name: export.name.clone(),
+                location,
+                rotation,
+                fov_deg,
+            });
+        }
+    }
+
+    if stand_ins.is_empty() && cameras.is_empty() {
+        return None;
+    }
+
+    if !stand_ins.is_empty() {
+        let primary_stand_in = stand_ins
+            .iter()
+            .find(|slot| slot.is_primary)
+            .cloned()
+            .unwrap_or_else(|| stand_ins[0].clone());
+        let camera = select_menu_camera(&cameras, &primary_stand_in)
+            .unwrap_or_else(|| fallback_camera_for_stand_in(&primary_stand_in));
+        Some(MenuStageLayout {
+            camera,
+            primary_stand_in,
+            stand_ins,
+        })
+    } else {
+        let camera = cameras[0].clone();
+        let primary_stand_in = fallback_stand_in_for_camera(&camera);
+        Some(MenuStageLayout {
+            camera,
+            primary_stand_in,
+            stand_ins,
+        })
+    }
+}
+
+impl MenuStageLayout {
+    /// Computes the live animated Front-End home-screen camera `(location, rotation, fov_deg)`
+    /// from the package-extracted stage layout (`UNVERIFIED` host stand-in; AI-assisted
+    /// (Antigravity / Gemini 4 Neon)).
+    ///
+    /// - [`FrontEndPage::Main`]: uses [`Self::camera`] with gentle breathing sway
+    ///   (`±1.5 UU`, `±0.25°`).
+    /// - [`FrontEndPage::SelectCharacter`]: shifts ~12% closer toward [`Self::primary_stand_in`]
+    ///   and applies a subtle hero-framing yaw orbit driven by `preview.camera_yaw_offset_deg` so
+    ///   cycling through all 6 Vault Hunters feels alive.
+    /// - [`FrontEndPage::Options`]: subtly widens FOV and pans slightly right so the character
+    ///   podium stays visible beside the options menu.
+    ///
+    /// Non-finite `time_s` values (NaN / ±inf) are sanitized cleanly to `0.0`.
+    pub fn camera_for_front_end(
+        &self,
+        page: FrontEndPage,
+        preview: &FrontEndPodiumPreview,
+        time_s: f64,
+    ) -> ([f64; 3], Rotator, f64) {
+        let t = if time_s.is_finite() { time_s } else { 0.0 };
+        let sanitize_v3 = |v: [f64; 3]| -> [f64; 3] {
+            [
+                if v[0].is_finite() { v[0] } else { 0.0 },
+                if v[1].is_finite() { v[1] } else { 0.0 },
+                if v[2].is_finite() { v[2] } else { 0.0 },
+            ]
+        };
+
+        let base_loc = sanitize_v3(self.camera.location);
+        let stand_in_loc = sanitize_v3(self.primary_stand_in.location);
+        let base_rot = normalize(self.camera.rotation);
+        let base_fov = if self.camera.fov_deg.is_finite()
+            && self.camera.fov_deg > 1.0
+            && self.camera.fov_deg < 179.0
+        {
+            self.camera.fov_deg
+        } else {
+            DEFAULT_MENU_CAMERA_FOV_DEG
+        };
+
+        let [_cam_fwd, cam_right, cam_up] = rotator_axes(base_rot);
+
+        // Gentle breathing sway (±1.5 UU lateral, ±0.9 UU vertical, ±0.25° yaw, ±0.15° pitch).
+        let sway_right = sin_f64(t * 0.55) * 1.5;
+        let sway_up = cos_f64(t * 0.80) * 0.9;
+        let sway_yaw_deg = sin_f64(t * 0.45) * 0.25;
+        let sway_pitch_deg = cos_f64(t * 0.65) * 0.15;
+
+        match page {
+            FrontEndPage::Main => {
+                let loc = [
+                    base_loc[0] + cam_right[0] * sway_right + cam_up[0] * sway_up,
+                    base_loc[1] + cam_right[1] * sway_right + cam_up[1] * sway_up,
+                    base_loc[2] + cam_right[2] * sway_right + cam_up[2] * sway_up,
+                ];
+                let rot = normalize(Rotator::new(
+                    base_rot.pitch.wrapping_add(deg_to_rotator_units(sway_pitch_deg)),
+                    base_rot.yaw.wrapping_add(deg_to_rotator_units(sway_yaw_deg)),
+                    base_rot.roll,
+                ));
+                (loc, rot, base_fov)
+            }
+            FrontEndPage::SelectCharacter => {
+                let raw_yaw = f64::from(preview.camera_yaw_offset_deg);
+                let hero_yaw_deg = if raw_yaw.is_finite() {
+                    raw_yaw.clamp(-45.0, 45.0) * 0.35
+                } else {
+                    0.0
+                };
+                let orbit_rad = hero_yaw_deg * (std::f64::consts::PI / 180.0);
+                let (so, co) = (sin_f64(orbit_rad), cos_f64(orbit_rad));
+
+                let scale = 1.0 - 0.12;
+                let rx = (base_loc[0] - stand_in_loc[0]) * scale;
+                let ry = (base_loc[1] - stand_in_loc[1]) * scale;
+                let rz = (base_loc[2] - stand_in_loc[2]) * scale;
+
+                let orbited_x = stand_in_loc[0] + (rx * co - ry * so);
+                let orbited_y = stand_in_loc[1] + (rx * so + ry * co);
+                let orbited_z = stand_in_loc[2] + rz;
+
+                let hero_rot = normalize(Rotator::new(
+                    base_rot.pitch.wrapping_add(deg_to_rotator_units(sway_pitch_deg)),
+                    base_rot
+                        .yaw
+                        .wrapping_add(deg_to_rotator_units(hero_yaw_deg + sway_yaw_deg)),
+                    base_rot.roll,
+                ));
+                let [_hfwd, hright, hup] = rotator_axes(hero_rot);
+                let loc = [
+                    orbited_x + hright[0] * (sway_right * 0.75) + hup[0] * (sway_up * 0.75),
+                    orbited_y + hright[1] * (sway_right * 0.75) + hup[1] * (sway_up * 0.75),
+                    orbited_z + hright[2] * (sway_right * 0.75) + hup[2] * (sway_up * 0.75),
+                ];
+                let fov = (base_fov - 2.0).clamp(25.0, 120.0);
+                (loc, hero_rot, fov)
+            }
+            FrontEndPage::Options => {
+                let right_shift_uu = 10.0 + sway_right;
+                let loc = [
+                    base_loc[0] + cam_right[0] * right_shift_uu + cam_up[0] * sway_up,
+                    base_loc[1] + cam_right[1] * right_shift_uu + cam_up[1] * sway_up,
+                    base_loc[2] + cam_right[2] * right_shift_uu + cam_up[2] * sway_up,
+                ];
+                let rot = normalize(Rotator::new(
+                    base_rot.pitch.wrapping_add(deg_to_rotator_units(sway_pitch_deg)),
+                    base_rot
+                        .yaw
+                        .wrapping_add(deg_to_rotator_units(2.5 + sway_yaw_deg)),
+                    base_rot.roll,
+                ));
+                let fov = (base_fov + 4.0).clamp(25.0, 120.0);
+                (loc, rot, fov)
+            }
+        }
+    }
+
+    /// Returns the world-space location of [`Self::primary_stand_in`] for placing the 3rd-person
+    /// Vault Hunter mesh cleanly on the podium.
+    pub fn primary_podium_feet_location(&self) -> [f64; 3] {
+        self.primary_stand_in.location
     }
 }
 
@@ -3820,6 +4287,483 @@ mod tests {
             errors.lock().unwrap().is_empty(),
             "unexpected wgpu validation errors: {:?}",
             errors.lock().unwrap()
+        );
+    }
+
+    // -------------------------------------------------------------------------------------------- WE3 menu stage tests
+
+    fn vec3_bytes(v: [f32; 3]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12);
+        for c in v {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        out
+    }
+
+    fn rotator_bytes(r: Rotator) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12);
+        out.extend_from_slice(&r.pitch.to_le_bytes());
+        out.extend_from_slice(&r.yaw.to_le_bytes());
+        out.extend_from_slice(&r.roll.to_le_bytes());
+        out
+    }
+
+    fn placed_actor_payload(b: &mut ow_package::testkit::PackageBuilder, tags: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        for tag in tags {
+            out.extend_from_slice(tag);
+        }
+        out.extend_from_slice(&b.none());
+        out
+    }
+
+    fn component_payload(b: &mut ow_package::testkit::PackageBuilder, tags: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![0u8; PropertyPrefix::Component.bytes()];
+        for tag in tags {
+            out.extend_from_slice(tag);
+        }
+        out.extend_from_slice(&b.none());
+        out
+    }
+
+    fn build_test_pkg(b: &mut ow_package::testkit::PackageBuilder, name: &str) -> Package {
+        let bytes = b.build();
+        Package::from_decoded(std::path::PathBuf::new(), name.to_string(), bytes)
+            .expect("synthetic package must parse")
+    }
+
+    #[test]
+    fn is_front_end_menu_map_matches_paths_and_case() {
+        assert_eq!(FRONT_END_MENU_MAP_NAME, "Menumap");
+        assert_eq!(DEFAULT_LIVE_PLAY_MAP_NAME, "Sanctuary_P");
+        assert!(is_front_end_menu_map(FRONT_END_MENU_MAP_NAME));
+        assert!(!is_front_end_menu_map(DEFAULT_LIVE_PLAY_MAP_NAME));
+
+        for yes in [
+            "Menumap",
+            "menumap",
+            "MENUMAP",
+            "MenuMap_P",
+            "menumap_p",
+            "path/to/Menumap.upk",
+            "path/to/menumap_p.UPK",
+            r"C:\Games\BL2\WillowGame\CookedPCConsole\MenuMap.upk",
+            "  /cooked/MenuMap.UPK  ",
+        ] {
+            assert!(is_front_end_menu_map(yes), "expected true for {yes:?}");
+        }
+
+        for no in [
+            "Sanctuary_P",
+            "Sanctuary_P.upk",
+            "",
+            "   ",
+            "Menumap/",
+            "Menumap\\",
+            "Menumap_Extra",
+            "MyMenumap.upk",
+        ] {
+            assert!(!is_front_end_menu_map(no), "expected false for {no:?}");
+        }
+    }
+
+    #[test]
+    fn extract_menu_stage_picks_primary_stand_in_and_closest_facing_camera() {
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        let mut b = PackageBuilder::new_empty();
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let pkg_willow = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_stand_in = b.add_import("Core", "Class", pkg_willow, "PlayerStandIn");
+        let cls_camera = b.add_import("Core", "Class", pkg_engine, "CameraActor");
+
+        // Template Default__ PlayerStandIn (must be skipped even with bIsPrimary = true).
+        let t_default_si = {
+            let tags = vec![
+                b.bool_tag("bIsPrimary", true),
+                b.struct_tag("Location", "Vector", &vec3_bytes([0.0, 0.0, 0.0])),
+            ];
+            placed_actor_payload(&mut b, &tags)
+        };
+        b.add_export(cls_stand_in, "Default__PlayerStandIn", t_default_si);
+
+        // Archetype flagged PlayerStandIn (must be skipped).
+        let t_arch_si = {
+            let tags = vec![
+                b.bool_tag("bIsPrimary", true),
+                b.struct_tag("Location", "Vector", &vec3_bytes([10.0, 10.0, 10.0])),
+            ];
+            placed_actor_payload(&mut b, &tags)
+        };
+        let mut arch_exp = Export::new(cls_stand_in, "PlayerStandIn_Arch", t_arch_si);
+        arch_exp.flags = RF_TEMPLATE_MASK;
+        b.add_export_with(arch_exp);
+
+        // Real stand-ins: _0 (non-primary), _1 (primary), _2 (non-primary).
+        let si0 = {
+            let tags = vec![
+                b.bool_tag("bIsPrimary", false),
+                b.struct_tag("Location", "Vector", &vec3_bytes([1000.0, 0.0, 0.0])),
+            ];
+            placed_actor_payload(&mut b, &tags)
+        };
+        let mut e_si0 = Export::new(cls_stand_in, "PlayerStandIn", si0);
+        e_si0.number = 1; // prints as PlayerStandIn_0
+        b.add_export_with(e_si0);
+
+        let si1 = {
+            let tags = vec![
+                b.bool_tag("bIsPrimary", true),
+                b.struct_tag("Location", "Vector", &vec3_bytes([200.0, 300.0, 50.0])),
+                b.struct_tag("Rotation", "Rotator", &rotator_bytes(Rotator::new(0, 16384, 0))),
+            ];
+            placed_actor_payload(&mut b, &tags)
+        };
+        let mut e_si1 = Export::new(cls_stand_in, "PlayerStandIn", si1);
+        e_si1.number = 2; // prints as PlayerStandIn_1
+        b.add_export_with(e_si1);
+
+        let si2 = {
+            let tags = vec![
+                b.bool_tag("bIsPrimary", false),
+                b.struct_tag("Location", "Vector", &vec3_bytes([240.0, 300.0, 50.0])),
+            ];
+            placed_actor_payload(&mut b, &tags)
+        };
+        let mut e_si2 = Export::new(cls_stand_in, "PlayerStandIn", si2);
+        e_si2.number = 3; // prints as PlayerStandIn_2
+        b.add_export_with(e_si2);
+
+        // Default__CameraActor right in front of primary (must be skipped).
+        let t_default_cam = {
+            let tags = vec![
+                b.struct_tag("Location", "Vector", &vec3_bytes([200.0, 310.0, 50.0])),
+                b.struct_tag("Rotation", "Rotator", &rotator_bytes(Rotator::new(0, -16384, 0))),
+                b.float_tag("FOVAngle", 40.0),
+            ];
+            placed_actor_payload(&mut b, &tags)
+        };
+        b.add_export(cls_camera, "Default__CameraActor", t_default_cam);
+
+        // CameraActor_0: closer (20 UU) but facing AWAY from primary (yaw +16384 = +Y).
+        let cam0 = {
+            let tags = vec![
+                b.struct_tag("Location", "Vector", &vec3_bytes([200.0, 320.0, 50.0])),
+                b.struct_tag("Rotation", "Rotator", &rotator_bytes(Rotator::new(0, 16384, 0))),
+                b.float_tag("FOVAngle", 80.0),
+            ];
+            placed_actor_payload(&mut b, &tags)
+        };
+        let mut e_cam0 = Export::new(cls_camera, "CameraActor", cam0);
+        e_cam0.number = 1;
+        b.add_export_with(e_cam0);
+
+        // CameraActor_1: distant (500 UU) facing primary (yaw -16384 = -Y).
+        let cam1 = {
+            let tags = vec![
+                b.struct_tag("Location", "Vector", &vec3_bytes([200.0, 800.0, 50.0])),
+                b.struct_tag("Rotation", "Rotator", &rotator_bytes(Rotator::new(0, -16384, 0))),
+                b.float_tag("FOVAngle", 70.0),
+            ];
+            placed_actor_payload(&mut b, &tags)
+        };
+        let mut e_cam1 = Export::new(cls_camera, "CameraActor", cam1);
+        e_cam1.number = 2;
+        b.add_export_with(e_cam1);
+
+        // CameraActor_2: closer facing camera (120 UU along +Y, facing -Y toward primary).
+        let cam2 = {
+            let tags = vec![
+                b.struct_tag("Location", "Vector", &vec3_bytes([200.0, 420.0, 50.0])),
+                b.struct_tag("Rotation", "Rotator", &rotator_bytes(Rotator::new(0, -16384, 0))),
+                b.float_tag("FOVAngle", 62.5),
+            ];
+            placed_actor_payload(&mut b, &tags)
+        };
+        let mut e_cam2 = Export::new(cls_camera, "CameraActor", cam2);
+        e_cam2.number = 3;
+        b.add_export_with(e_cam2);
+
+        let pkg = build_test_pkg(&mut b, "SyntheticMenumap");
+        let layout = extract_menu_stage_from_package(&pkg).expect("must extract menu stage");
+
+        assert_eq!(layout.stand_ins.len(), 3, "template stand-ins must be excluded");
+        assert_eq!(layout.primary_stand_in.name, "PlayerStandIn_1");
+        assert!(layout.primary_stand_in.is_primary);
+        assert_eq!(layout.primary_podium_feet_location(), [200.0, 300.0, 50.0]);
+        assert_eq!(layout.primary_stand_in.rotation, Rotator::new(0, 16384, 0));
+
+        assert_eq!(layout.camera.name, "CameraActor_2");
+        assert_eq!(layout.camera.location, [200.0, 420.0, 50.0]);
+        assert_eq!(layout.camera.rotation, Rotator::new(0, -16384, 0));
+        assert_eq!(layout.camera.fov_deg, 62.5);
+    }
+
+    #[test]
+    fn extract_menu_stage_handles_fallbacks_component_fov_and_empty_or_corrupt_packages() {
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        // 1. Empty package -> None.
+        let mut empty_b = PackageBuilder::new_empty();
+        let empty_pkg = build_test_pkg(&mut empty_b, "EmptyMap");
+        assert!(extract_menu_stage_from_package(&empty_pkg).is_none());
+
+        // 2. Corrupt/truncated payloads only -> None (must not panic).
+        let mut corrupt_b = PackageBuilder::new_empty();
+        let pkg_w = corrupt_b.add_import("Core", "Package", 0, "WillowGame");
+        let pkg_e = corrupt_b.add_import("Core", "Package", 0, "Engine");
+        let cls_si = corrupt_b.add_import("Core", "Class", pkg_w, "PlayerStandIn");
+        let cls_cam = corrupt_b.add_import("Core", "Class", pkg_e, "CameraActor");
+        corrupt_b.add_export(cls_si, "PlayerStandIn_Bad", vec![0u8; 8]); // < 26 bytes
+        corrupt_b.add_export(cls_cam, "CameraActor_Bad", vec![0xffu8; 40]); // invalid FName
+        let corrupt_pkg = build_test_pkg(&mut corrupt_b, "CorruptMap");
+        assert!(extract_menu_stage_from_package(&corrupt_pkg).is_none());
+
+        // 3. No bIsPrimary=true -> falls back to first stand-in; CameraComponent FOV fallback.
+        let mut comp_b = PackageBuilder::new_empty();
+        let pe = comp_b.add_import("Core", "Package", 0, "Engine");
+        let pw = comp_b.add_import("Core", "Package", 0, "WillowGame");
+        let c_si = comp_b.add_import("Core", "Class", pw, "PlayerStandIn");
+        let c_cam = comp_b.add_import("Core", "Class", pe, "CameraActor");
+        let c_comp = comp_b.add_import("Core", "Class", pe, "CameraComponent");
+
+        let si_payload = {
+            let tags = vec![comp_b.struct_tag("Location", "Vector", &vec3_bytes([0.0, 0.0, 0.0]))];
+            placed_actor_payload(&mut comp_b, &tags)
+        };
+        comp_b.add_export(c_si, "StandIn_First", si_payload);
+
+        let comp_payload = {
+            let tags = vec![comp_b.float_tag("FOVAngle", 48.0)];
+            component_payload(&mut comp_b, &tags)
+        };
+        let comp_ref = comp_b.add_export(c_comp, "CamComp_0", comp_payload);
+
+        // Camera faces away (closest fallback still picks it) and gets FOV from CameraComponent.
+        let cam_payload = {
+            let tags = vec![
+                comp_b.struct_tag("Location", "Vector", &vec3_bytes([100.0, 0.0, 0.0])),
+                comp_b.struct_tag("Rotation", "Rotator", &rotator_bytes(Rotator::new(0, 0, 0))),
+                comp_b.object_tag("CameraComponent", comp_ref),
+            ];
+            placed_actor_payload(&mut comp_b, &tags)
+        };
+        let cam_ref = comp_b.add_export(c_cam, "Camera_CompFov", cam_payload);
+        comp_b.set_outer(comp_ref, cam_ref);
+
+        let comp_pkg = build_test_pkg(&mut comp_b, "CompFovMap");
+        let layout = extract_menu_stage_from_package(&comp_pkg).expect("must extract layout");
+        assert_eq!(layout.primary_stand_in.name, "StandIn_First");
+        assert_eq!(layout.camera.name, "Camera_CompFov");
+        assert_eq!(layout.camera.fov_deg, 48.0);
+
+        // 4. Stand-in only (no CameraActor) -> constructs framing camera 125 UU in front facing back.
+        let mut si_only_b = PackageBuilder::new_empty();
+        let pw2 = si_only_b.add_import("Core", "Package", 0, "WillowGame");
+        let c_si2 = si_only_b.add_import("Core", "Class", pw2, "PlayerStandIn");
+        let si_only_payload = {
+            let tags = vec![
+                si_only_b.bool_tag("bIsPrimary", true),
+                si_only_b.struct_tag("Location", "Vector", &vec3_bytes([10.0, 20.0, 30.0])),
+                si_only_b.struct_tag("Rotation", "Rotator", &rotator_bytes(Rotator::new(0, 0, 0))),
+            ];
+            placed_actor_payload(&mut si_only_b, &tags)
+        };
+        si_only_b.add_export_with(Export::new(c_si2, "StandIn_Solo", si_only_payload));
+        let si_only_pkg = build_test_pkg(&mut si_only_b, "StandInOnlyMap");
+        let solo = extract_menu_stage_from_package(&si_only_pkg).expect("must synthesize camera");
+        assert_eq!(solo.primary_stand_in.name, "StandIn_Solo");
+        assert_eq!(solo.camera.fov_deg, DEFAULT_MENU_CAMERA_FOV_DEG);
+        let dx = solo.primary_stand_in.location[0] - solo.camera.location[0];
+        let dy = solo.primary_stand_in.location[1] - solo.camera.location[1];
+        let dz = solo.primary_stand_in.location[2] - solo.camera.location[2];
+        let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+        assert!(
+            (dist - FALLBACK_MENU_CAMERA_DISTANCE_UU).abs() < 1e-6,
+            "expected fallback camera distance 125 UU, got {dist}"
+        );
+        let fwd = rotator_axes(solo.camera.rotation)[0];
+        let dot = (fwd[0] * dx + fwd[1] * dy + fwd[2] * dz) / dist;
+        assert!(dot > 0.99, "fallback camera must face primary stand-in (dot={dot})");
+
+        // 5. Camera-only package (no PlayerStandIn) -> keeps camera and constructs fallback stand-in
+        //    125 UU in front of it, using child CameraComponent `FieldOfView` fallback.
+        let mut cam_only_b = PackageBuilder::new_empty();
+        let pe3 = cam_only_b.add_import("Core", "Package", 0, "Engine");
+        let c_cam3 = cam_only_b.add_import("Core", "Class", pe3, "CameraActor");
+        let c_comp3 = cam_only_b.add_import("Core", "Class", pe3, "CameraComponent");
+        let cam3_payload = {
+            let tags = vec![
+                cam_only_b.struct_tag("Location", "Vector", &vec3_bytes([50.0, 0.0, 20.0])),
+                cam_only_b.struct_tag("Rotation", "Rotator", &rotator_bytes(Rotator::new(0, 0, 0))),
+            ];
+            placed_actor_payload(&mut cam_only_b, &tags)
+        };
+        let cam3_ref = cam_only_b.add_export(c_cam3, "CameraActor_Solo", cam3_payload);
+        let comp3_payload = {
+            let tags = vec![cam_only_b.float_tag("FieldOfView", 64.0)];
+            component_payload(&mut cam_only_b, &tags)
+        };
+        let mut comp3_exp = Export::new(c_comp3, "CameraComponent_0", comp3_payload);
+        comp3_exp.outer = cam3_ref;
+        cam_only_b.add_export_with(comp3_exp);
+        let cam_only_pkg = build_test_pkg(&mut cam_only_b, "CameraOnlyMap");
+        let cam_only = extract_menu_stage_from_package(&cam_only_pkg).expect("must extract camera-only stage");
+        assert!(cam_only.stand_ins.is_empty());
+        assert_eq!(cam_only.camera.name, "CameraActor_Solo");
+        assert_eq!(cam_only.camera.fov_deg, 64.0);
+        assert!((cam_only.primary_stand_in.location[0] - 175.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn menu_stage_camera_for_front_end_is_finite_and_distinct_per_page_and_class() {
+        let layout = MenuStageLayout {
+            camera: MenuCameraPose {
+                name: "CameraActor_Test".to_string(),
+                location: [120.0, 0.0, 60.0],
+                rotation: Rotator::new(0, -32768, 0), // facing -X toward origin
+                fov_deg: 55.0,
+            },
+            primary_stand_in: MenuStandInSlot {
+                name: "PlayerStandIn_Test".to_string(),
+                is_primary: true,
+                location: [0.0, 0.0, 60.0],
+                rotation: Rotator::new(0, 0, 0),
+            },
+            stand_ins: Vec::new(),
+        };
+
+        assert_eq!(layout.primary_podium_feet_location(), [0.0, 0.0, 60.0]);
+
+        let maya = VaultHunterClass::Siren.podium_preview();
+        for page in [
+            FrontEndPage::Main,
+            FrontEndPage::SelectCharacter,
+            FrontEndPage::Options,
+        ] {
+            let zero_pose = layout.camera_for_front_end(page, &maya, 0.0);
+            for bad_t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let sanitized = layout.camera_for_front_end(page, &maya, bad_t);
+                assert_eq!(
+                    sanitized, zero_pose,
+                    "non-finite time_s must sanitize cleanly to 0.0 on {page:?}"
+                );
+                assert!(sanitized.0.iter().all(|v| v.is_finite()));
+                assert!(sanitized.2.is_finite());
+            }
+            for t in [0.0, 1.25, 3.75, 10.0] {
+                let (loc, _rot, fov) = layout.camera_for_front_end(page, &maya, t);
+                assert!(loc.iter().all(|v| v.is_finite()));
+                assert!(fov.is_finite() && fov > 20.0 && fov < 130.0);
+            }
+        }
+
+        // Main: gentle breathing sway around base camera, FOV preserved.
+        let (main_loc, _main_rot, main_fov) =
+            layout.camera_for_front_end(FrontEndPage::Main, &maya, 2.0);
+        assert_eq!(main_fov, 55.0);
+        let main_drift = sqrt_f64(
+            (main_loc[0] - 120.0) * (main_loc[0] - 120.0)
+                + (main_loc[1] - 0.0) * (main_loc[1] - 0.0)
+                + (main_loc[2] - 60.0) * (main_loc[2] - 60.0),
+        );
+        assert!(
+            main_drift <= 2.0,
+            "Main breathing sway must stay subtle, got {main_drift} UU"
+        );
+
+        // SelectCharacter: ~12% closer to primary stand-in and responds to each Vault Hunter's yaw offset.
+        let (sel_maya_loc, sel_maya_rot, sel_fov) =
+            layout.camera_for_front_end(FrontEndPage::SelectCharacter, &maya, 0.0);
+        let base_dist = 120.0;
+        let sel_dist = sqrt_f64(
+            sel_maya_loc[0] * sel_maya_loc[0]
+                + sel_maya_loc[1] * sel_maya_loc[1]
+                + (sel_maya_loc[2] - 60.0) * (sel_maya_loc[2] - 60.0),
+        );
+        assert!(
+            sel_dist < base_dist * 0.92 && sel_dist > base_dist * 0.84,
+            "SelectCharacter must move ~12% closer (expected ~105.6 UU, got {sel_dist})"
+        );
+        assert!(sel_fov < main_fov);
+
+        let krieg = VaultHunterClass::Psycho.podium_preview();
+        let (sel_krieg_loc, sel_krieg_rot, _) =
+            layout.camera_for_front_end(FrontEndPage::SelectCharacter, &krieg, 0.0);
+        assert_ne!(
+            sel_krieg_rot.yaw, sel_maya_rot.yaw,
+            "cycling Vault Hunters must update hero-framing yaw"
+        );
+        assert_ne!(
+            sel_krieg_loc, sel_maya_loc,
+            "cycling Vault Hunters must update hero-framing camera offset"
+        );
+
+        // Options: widens FOV and pans slightly right along camera right axis (-Y when facing -X).
+        let (opt_loc, opt_rot, opt_fov) =
+            layout.camera_for_front_end(FrontEndPage::Options, &maya, 0.0);
+        assert!(opt_fov > main_fov, "Options must subtly widen FOV");
+        assert!(
+            opt_loc[1] < -5.0,
+            "Options must pan slightly right along cam_right (-Y), got y={}",
+            opt_loc[1]
+        );
+        assert_ne!(opt_rot.yaw, layout.camera.rotation.yaw);
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 Menumap.upk"]
+    fn real_install_menumap_stage_extracts_primary_stand_in_and_camera() {
+        use std::path::PathBuf;
+
+        let game_root = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                let mut candidates = vec![
+                    PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
+                    PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
+                ];
+                if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                    candidates.push(home.join(".steam/steam/steamapps/common/Borderlands 2"));
+                    candidates.push(home.join(".local/share/Steam/steamapps/common/Borderlands 2"));
+                }
+                candidates.into_iter().find(|p| p.is_dir())
+            })
+            .expect("Borderlands 2 install not found (set OPENWILLOW_BL2)");
+
+        let cooked = ow_core::install::cooked_folder(&game_root)
+            .expect("cooked_folder check")
+            .expect("CookedPCConsole folder not found under BL2 install");
+        let menumap_path = ow_core::install::resolve_or_join(&cooked, "Menumap.upk")
+            .expect("resolve Menumap.upk");
+        let pkg = Package::load(&menumap_path).expect("load Menumap.upk");
+        let layout =
+            extract_menu_stage_from_package(&pkg).expect("extract_menu_stage_from_package");
+
+        assert!(
+            layout.stand_ins.len() >= 4,
+            "expected at least 4 PlayerStandIn slots in Menumap.upk, got {}",
+            layout.stand_ins.len()
+        );
+        assert_eq!(layout.primary_stand_in.name, "PlayerStandIn_2");
+        assert!(layout.primary_stand_in.is_primary);
+        assert_eq!(layout.camera.name, "CameraActor_2");
+
+        let dx = layout.primary_stand_in.location[0] - layout.camera.location[0];
+        let dy = layout.primary_stand_in.location[1] - layout.camera.location[1];
+        let dz = layout.primary_stand_in.location[2] - layout.camera.location[2];
+        let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+        assert!(
+            (100.0..=140.0).contains(&dist),
+            "expected CameraActor_2 within 100..=140 UU of PlayerStandIn_2, got {dist}"
+        );
+        let fwd = rotator_axes(layout.camera.rotation)[0];
+        let dot = (fwd[0] * dx + fwd[1] * dy + fwd[2] * dz) / dist;
+        assert!(
+            dot > MENU_CAMERA_FACING_DOT_MIN,
+            "expected CameraActor_2 facing PlayerStandIn_2 (dot={dot})"
         );
     }
 }
