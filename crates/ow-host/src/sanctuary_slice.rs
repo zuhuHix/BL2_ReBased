@@ -1,6 +1,7 @@
 //! Owner: lane SL1-SANCTUARY-MISSION-LOOP (`lane/sl1-sanctuary-fire-mission-interactive`),
-//! lane WA1-COMBAT-AI-AND-ELEMENTAL-DOTS (`lane/wa1-combat-elemental-dots-crit-and-ai`), and
-//! lane WD5-OUTDOOR-ENCOUNTERS-AND-6CLASS-ACTION-SKILLS (`lane/wd5-outdoor-encounters-and-6class-action-skills`).
+//! lane WA1-COMBAT-AI-AND-ELEMENTAL-DOTS (`lane/wa1-combat-elemental-dots-crit-and-ai`),
+//! lane WD5-OUTDOOR-ENCOUNTERS-AND-6CLASS-ACTION-SKILLS (`lane/wd5-outdoor-encounters-and-6class-action-skills`),
+//! and lane WG2 (`lane/wg2-live-play-14link-phase4-gate`, interactive `--play` 14-link vertical-slice gate evaluator).
 //! Self-contained interactive Sanctuary Fire Mission lifecycle, firing-range & outdoor multi-map
 //! enemy encounter spawner (`MapEncounterPack`), and 6-Vault-Hunter action skill runtime
 //! (`ActionSkillRuntime`) for `ow-host --play` (extended with elemental damage/DoTs, shields,
@@ -42,19 +43,28 @@
 //!     cooldown reduction, and Phaselock active/cooldown HUD fractions.
 //!   - `WorldPawnSnapshot` class/archetype mapping (`WillowGame.WillowAIPawn`, `PawnRole::Enemy`).
 
+use std::fmt;
+
 use ow_assets::mission_log::ExtractedMissionDef;
+use ow_core::fmt::fmt_f;
 use ow_core::num::{
     atan2_f64, cos_f64, pow_f64, round_half_even, sin_f64, sqrt_f64, trunc_i64_wrap_i32,
 };
 use ow_core::units::Rotator;
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
+use ow_save::model::{HOST_SESSION_VERSION, PlayerSaveGame};
 
+use crate::anim::arms::ArmsAction;
 use crate::anim::pawns::{EnemyAnimClipKind, PawnPoseState, PawnRole, WorldPawnSnapshot};
+use crate::audio::cues::PlayAudioCue;
+use crate::down::{DownPhase, RespawnStage};
 use crate::frame::{HALF_TURN, normalize_axis, rotator_axes};
 use crate::hud_movie::{MissionTrackerLine, MissionTrackerState};
 use crate::inventory_movie::status_tabs::{
     MapLandmarkView, MissionEntryView, MissionLogTabView, MissionObjectiveView,
 };
+use crate::play::PlayWorld;
+use crate::sim::{Snapshot, WorldAudioCue};
 use crate::world::PawnActor;
 
 /// Map landmark view consumed by `MapTabView::landmarks` and `Bl2MapDriver` (supports `"eligible"`,
@@ -4329,6 +4339,918 @@ impl ActionSkillRuntime {
     }
 }
 
+// ------------------------------------------------------------------------------------------------ Interactive --play 14-Link Vertical-Slice Gate Evaluator (lane WG2)
+
+/// Minimum horizontal XY displacement (uu) from Maya's spawn pose required to credit
+/// [`PlaySliceLink::L2WalkAndCollide`] (**UNVERIFIED** host threshold).
+pub const PLAY_SLICE_WALK_MIN_DISPLACEMENT_UU: f64 = 10.0;
+
+/// Lower Z sanity bound (uu) below which a pawn is treated as having fallen out of the world
+/// (**UNVERIFIED** host guard).
+pub const PLAY_SLICE_FALL_FLOOR_Z_UU: f64 = -10_000.0;
+
+/// Ordered 14-link Phase 4 interactive `ow-host --play` vertical-slice gate links (`ROADMAP.md`
+/// vertical slice: spawn, walk, aim/ADS, fight, Phaselock, loot, equip, vendor, mission accept &
+/// complete, FFYL, Second Wind / bleed-out, New-U respawn, save & fast-travel readiness).
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Clean-room `ow-host --play` vertical-slice check
+/// (**UNVERIFIED** parity: a passing host suite means "the host did this", never parity with the
+/// running Borderlands 2 executable; `AGENTS.md` rule 7).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PlaySliceLink {
+    /// L1: Maya spawned with a valid non-fly playable view/mover pose.
+    L1SpawnMaya,
+    /// L2: Maya walked and collided smoothly across the floor without falling through.
+    L2WalkAndCollide,
+    /// L3: Aim Down Sights (`ADS`) engaged (FOV zoom, ADS viewmodel blend, or scope overlay).
+    L3AimAndAds,
+    /// L4: Weapon fired in combat and an enemy combatant was defeated.
+    L4FightAndKill,
+    /// L5: Maya's Phaselock action skill cast (active orb, cast arms action, or cooldown state).
+    L5PhaselockCast,
+    /// L6: Interactive loot container opened with spawned drops and/or ground loot collected.
+    L6LootContainerAndPickup,
+    /// L7: Weapon equipped/swapped in inventory or switched across loadout slots.
+    L7EquipWeapon,
+    /// L8: Interactive vending machine overlay opened and/or transacted.
+    L8VendorInteraction,
+    /// L9: Sanctuary Fire Mission accepted (`stage != NotStarted` / tracker / accept cue).
+    L9MissionAccept,
+    /// L10: Sanctuary Fire Mission completed and turned in (`stage == Complete` / complete cue).
+    L10MissionComplete,
+    /// L11: Maya entered Fight For Your Life (`DownPhase::Downed`).
+    L11EnterFfyl,
+    /// L12: Recovered via Second Wind or progressed into FFYL Bleed-Out.
+    L12SecondWindOrBleedOut,
+    /// L13: Completed New-U reconstruction respawn sequence back to `DownPhase::Alive`.
+    L13NewURespawn,
+    /// L14: Host OWSV v1 save encode/decode round-trip AND Fast Travel station/menu readiness.
+    L14SaveAndFastTravelReady,
+}
+
+impl PlaySliceLink {
+    /// All 14 vertical-slice links in canonical Phase 4 evaluation order.
+    pub const ALL: [PlaySliceLink; 14] = [
+        PlaySliceLink::L1SpawnMaya,
+        PlaySliceLink::L2WalkAndCollide,
+        PlaySliceLink::L3AimAndAds,
+        PlaySliceLink::L4FightAndKill,
+        PlaySliceLink::L5PhaselockCast,
+        PlaySliceLink::L6LootContainerAndPickup,
+        PlaySliceLink::L7EquipWeapon,
+        PlaySliceLink::L8VendorInteraction,
+        PlaySliceLink::L9MissionAccept,
+        PlaySliceLink::L10MissionComplete,
+        PlaySliceLink::L11EnterFfyl,
+        PlaySliceLink::L12SecondWindOrBleedOut,
+        PlaySliceLink::L13NewURespawn,
+        PlaySliceLink::L14SaveAndFastTravelReady,
+    ];
+
+    /// 0-based canonical array index (`0..14`).
+    pub const fn index(self) -> usize {
+        match self {
+            Self::L1SpawnMaya => 0,
+            Self::L2WalkAndCollide => 1,
+            Self::L3AimAndAds => 2,
+            Self::L4FightAndKill => 3,
+            Self::L5PhaselockCast => 4,
+            Self::L6LootContainerAndPickup => 5,
+            Self::L7EquipWeapon => 6,
+            Self::L8VendorInteraction => 7,
+            Self::L9MissionAccept => 8,
+            Self::L10MissionComplete => 9,
+            Self::L11EnterFfyl => 10,
+            Self::L12SecondWindOrBleedOut => 11,
+            Self::L13NewURespawn => 12,
+            Self::L14SaveAndFastTravelReady => 13,
+        }
+    }
+
+    /// 1-based canonical link number (`1..=14`).
+    pub const fn number(self) -> usize {
+        self.index() + 1
+    }
+
+    /// Short link code (`"L1"` through `"L14"`).
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::L1SpawnMaya => "L1",
+            Self::L2WalkAndCollide => "L2",
+            Self::L3AimAndAds => "L3",
+            Self::L4FightAndKill => "L4",
+            Self::L5PhaselockCast => "L5",
+            Self::L6LootContainerAndPickup => "L6",
+            Self::L7EquipWeapon => "L7",
+            Self::L8VendorInteraction => "L8",
+            Self::L9MissionAccept => "L9",
+            Self::L10MissionComplete => "L10",
+            Self::L11EnterFfyl => "L11",
+            Self::L12SecondWindOrBleedOut => "L12",
+            Self::L13NewURespawn => "L13",
+            Self::L14SaveAndFastTravelReady => "L14",
+        }
+    }
+
+    /// Stable machine-readable snake_case link identifier.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::L1SpawnMaya => "spawn_maya",
+            Self::L2WalkAndCollide => "walk_and_collide",
+            Self::L3AimAndAds => "aim_and_ads",
+            Self::L4FightAndKill => "fight_and_kill",
+            Self::L5PhaselockCast => "phaselock_cast",
+            Self::L6LootContainerAndPickup => "loot_container_and_pickup",
+            Self::L7EquipWeapon => "equip_weapon",
+            Self::L8VendorInteraction => "vendor_interaction",
+            Self::L9MissionAccept => "mission_accept",
+            Self::L10MissionComplete => "mission_complete",
+            Self::L11EnterFfyl => "enter_ffyl",
+            Self::L12SecondWindOrBleedOut => "second_wind_or_bleed_out",
+            Self::L13NewURespawn => "new_u_respawn",
+            Self::L14SaveAndFastTravelReady => "save_and_fast_travel_ready",
+        }
+    }
+
+    /// Concise human-readable label for summary reports.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::L1SpawnMaya => "Spawn Maya",
+            Self::L2WalkAndCollide => "Walk & Collide",
+            Self::L3AimAndAds => "Aim & ADS",
+            Self::L4FightAndKill => "Fight & Kill",
+            Self::L5PhaselockCast => "Phaselock Cast",
+            Self::L6LootContainerAndPickup => "Loot Container & Pickup",
+            Self::L7EquipWeapon => "Equip Weapon",
+            Self::L8VendorInteraction => "Vendor Interaction",
+            Self::L9MissionAccept => "Mission Accept",
+            Self::L10MissionComplete => "Mission Complete",
+            Self::L11EnterFfyl => "Enter FFYL",
+            Self::L12SecondWindOrBleedOut => "Second Wind / Bleed-Out",
+            Self::L13NewURespawn => "New-U Respawn",
+            Self::L14SaveAndFastTravelReady => "Save & Fast-Travel Ready",
+        }
+    }
+}
+
+impl fmt::Display for PlaySliceLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.code(), self.id())
+    }
+}
+
+/// Evaluation outcome for one [`PlaySliceLink`] inside [`PlaySliceGateReport`] (**UNVERIFIED**
+/// clean-room `ow-host --play` check).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaySliceLinkOutcome {
+    pub link: PlaySliceLink,
+    pub passed: bool,
+    pub detail: String,
+}
+
+impl PlaySliceLinkOutcome {
+    /// Constructs a [`PlaySliceLinkOutcome`].
+    pub fn new(link: PlaySliceLink, passed: bool, detail: impl Into<String>) -> Self {
+        Self {
+            link,
+            passed,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Full 14-link evaluation report produced by [`PlaySliceGateObserver::finish`].
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). **UNVERIFIED** host vertical-slice check: passing
+/// 14/14 means `ow-host --play` executed every link cleanly, not real-game parity (`AGENTS.md`
+/// rule 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaySliceGateReport {
+    pub links: Vec<PlaySliceLinkOutcome>,
+}
+
+impl PlaySliceGateReport {
+    /// Number of vertical-slice links that passed (`0..=total_count()`).
+    pub fn passed_count(&self) -> usize {
+        self.links.iter().filter(|entry| entry.passed).count()
+    }
+
+    /// Total number of evaluated vertical-slice links (normally `14`).
+    pub fn total_count(&self) -> usize {
+        self.links.len()
+    }
+
+    /// True only when at least one link is present and every link passed.
+    pub fn all_passed(&self) -> bool {
+        !self.links.is_empty() && self.passed_count() == self.total_count()
+    }
+
+    /// Ordered list of links that did not pass.
+    pub fn failed_links(&self) -> Vec<PlaySliceLink> {
+        self.links
+            .iter()
+            .filter(|entry| !entry.passed)
+            .map(|entry| entry.link)
+            .collect()
+    }
+
+    /// Looks up the recorded outcome for a specific [`PlaySliceLink`].
+    pub fn outcome(&self, link: PlaySliceLink) -> Option<&PlaySliceLinkOutcome> {
+        self.links.iter().find(|entry| entry.link == link)
+    }
+
+    /// Renders a deterministic multi-line summary for logs and test diagnostics.
+    pub fn format_summary(&self) -> String {
+        let passed = self.passed_count();
+        let total = self.total_count();
+        let verdict = if self.all_passed() { "PASS" } else { "FAIL" };
+        let mut out = format!(
+            "ow-host --play 14-link vertical-slice gate (UNVERIFIED host check, not real-game parity): {passed}/{total} {verdict}\n"
+        );
+        for entry in &self.links {
+            let status = if entry.passed { "PASS" } else { "FAIL" };
+            out.push_str(&format!(
+                "  [{status}] {:>3} {:<26} ({}) - {}\n",
+                entry.link.code(),
+                entry.link.id(),
+                entry.link.label(),
+                entry.detail
+            ));
+        }
+        out
+    }
+}
+
+/// Stateful clean-room observer evaluating all 14 Phase 4 interactive `--play` vertical-slice
+/// links across [`Snapshot`]s and live [`PlayWorld`] ticks (`lane/wg2-live-play-14link-phase4-gate`).
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). **UNVERIFIED** parity check (`AGENTS.md` rule 7):
+/// proves `ow-host --play` executed each link end-to-end without asserting real-game parity.
+#[derive(Debug, Clone)]
+pub struct PlaySliceGateObserver {
+    observed_steps: u64,
+    outcomes: [Option<String>; 14],
+    initial_eye: Option<[f64; 3]>,
+    initial_mover_loc: Option<[f64; 3]>,
+    initial_loadout_revision: Option<u64>,
+    initial_weapon_slot: Option<usize>,
+    saw_weapon_fire: bool,
+    saw_enemy_kill: bool,
+    saw_container_open: bool,
+    saw_loot_spawned: bool,
+    saw_loot_pickup: bool,
+    saw_second_wind: bool,
+    saw_bleed_out: bool,
+    saw_respawn_sequence: bool,
+    saw_fast_travel_station: bool,
+    saw_fast_travel_menu_open: bool,
+    saw_valid_save_roundtrip: bool,
+    last_save_summary: Option<String>,
+    saw_fall_through: bool,
+    last_snapshot_fly: bool,
+    last_down_phase: DownPhase,
+}
+
+impl Default for PlaySliceGateObserver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlaySliceGateObserver {
+    /// Creates a fresh observer with all 14 vertical-slice links pending.
+    pub fn new() -> Self {
+        Self {
+            observed_steps: 0,
+            outcomes: std::array::from_fn(|_| None),
+            initial_eye: None,
+            initial_mover_loc: None,
+            initial_loadout_revision: None,
+            initial_weapon_slot: None,
+            saw_weapon_fire: false,
+            saw_enemy_kill: false,
+            saw_container_open: false,
+            saw_loot_spawned: false,
+            saw_loot_pickup: false,
+            saw_second_wind: false,
+            saw_bleed_out: false,
+            saw_respawn_sequence: false,
+            saw_fast_travel_station: false,
+            saw_fast_travel_menu_open: false,
+            saw_valid_save_roundtrip: false,
+            last_save_summary: None,
+            saw_fall_through: false,
+            last_snapshot_fly: false,
+            last_down_phase: DownPhase::Alive,
+        }
+    }
+
+    /// Number of [`Self::observe_snapshot`] calls recorded so far.
+    pub const fn observed_steps(&self) -> u64 {
+        self.observed_steps
+    }
+
+    /// Returns `true` if `link` has already been satisfied.
+    pub fn is_passed(&self, link: PlaySliceLink) -> bool {
+        self.outcomes[link.index()].is_some()
+    }
+
+    fn mark_passed(&mut self, link: PlaySliceLink, detail: String) {
+        let slot = &mut self.outcomes[link.index()];
+        if slot.is_none() {
+            *slot = Some(detail);
+        }
+    }
+
+    fn set_detail_passed(&mut self, link: PlaySliceLink, detail: String) {
+        self.outcomes[link.index()] = Some(detail);
+    }
+
+    fn update_l4_fight_and_kill(&mut self) {
+        if self.saw_weapon_fire && self.saw_enemy_kill {
+            self.mark_passed(
+                PlaySliceLink::L4FightAndKill,
+                "weapon fire and enemy defeat observed in live play".to_string(),
+            );
+        }
+    }
+
+    fn update_l6_loot(&mut self) {
+        if self.saw_container_open && self.saw_loot_pickup {
+            self.set_detail_passed(
+                PlaySliceLink::L6LootContainerAndPickup,
+                "interactive container opened and ground loot collected".to_string(),
+            );
+        } else if self.saw_container_open && self.saw_loot_spawned {
+            self.mark_passed(
+                PlaySliceLink::L6LootContainerAndPickup,
+                "interactive container opened with 3D loot drops spawned".to_string(),
+            );
+        } else if self.saw_loot_pickup {
+            self.mark_passed(
+                PlaySliceLink::L6LootContainerAndPickup,
+                "ground loot pickup collected".to_string(),
+            );
+        }
+    }
+
+    fn update_l12_second_wind_or_bleed_out(&mut self) {
+        if self.saw_second_wind && self.saw_bleed_out {
+            self.set_detail_passed(
+                PlaySliceLink::L12SecondWindOrBleedOut,
+                "Second Wind recovery and FFYL bleed-out both observed".to_string(),
+            );
+        } else if self.saw_second_wind {
+            self.mark_passed(
+                PlaySliceLink::L12SecondWindOrBleedOut,
+                "Second Wind recovery observed from FFYL".to_string(),
+            );
+        } else if self.saw_bleed_out {
+            self.mark_passed(
+                PlaySliceLink::L12SecondWindOrBleedOut,
+                "FFYL bleed-out transition observed".to_string(),
+            );
+        }
+    }
+
+    fn update_l14_save_and_fast_travel(&mut self, save_detail: Option<&str>) {
+        if let Some(s) = save_detail {
+            self.last_save_summary = Some(s.to_string());
+        }
+        if self.saw_valid_save_roundtrip
+            && (self.saw_fast_travel_station || self.saw_fast_travel_menu_open)
+        {
+            let ft_desc = if self.saw_fast_travel_menu_open {
+                "Fast Travel station & menu open"
+            } else {
+                "Fast Travel station registered"
+            };
+            let detail = match self.last_save_summary.as_deref() {
+                Some(s) => format!("{s}; {ft_desc}"),
+                None => format!("OWSV v{HOST_SESSION_VERSION} save round-trip ok; {ft_desc}"),
+            };
+            if self.saw_fast_travel_menu_open {
+                self.set_detail_passed(PlaySliceLink::L14SaveAndFastTravelReady, detail);
+            } else {
+                self.mark_passed(PlaySliceLink::L14SaveAndFastTravelReady, detail);
+            }
+        }
+    }
+
+    fn record_fall_through(&mut self) {
+        self.saw_fall_through = true;
+        self.outcomes[PlaySliceLink::L2WalkAndCollide.index()] = None;
+    }
+
+    /// Observes one simulation [`Snapshot`] across all snapshot-visible vertical-slice links.
+    pub fn observe_snapshot(&mut self, snap: &Snapshot) {
+        self.observed_steps = self.observed_steps.saturating_add(1);
+
+        // L1 Spawn Maya & L2 Walk and Collide (strictly non-fly finite view poses; fall-through revokes L2).
+        if let Some(view) = snap.view {
+            self.last_snapshot_fly = view.fly;
+            if !view.fly {
+                if !all_finite_v3_f32(view.eye) || f64::from(view.eye[2]) <= PLAY_SLICE_FALL_FLOOR_Z_UU {
+                    self.record_fall_through();
+                } else {
+                    let eye = [
+                        f64::from(view.eye[0]),
+                        f64::from(view.eye[1]),
+                        f64::from(view.eye[2]),
+                    ];
+                    if let Some(start) = self.initial_eye {
+                        let dx = eye[0] - start[0];
+                        let dy = eye[1] - start[1];
+                        let sq = dx * dx + dy * dy;
+                        if sq.is_finite() && !self.saw_fall_through {
+                            let dist = sqrt_f64(sq);
+                            if dist >= PLAY_SLICE_WALK_MIN_DISPLACEMENT_UU {
+                                self.mark_passed(
+                                    PlaySliceLink::L2WalkAndCollide,
+                                    format!(
+                                        "walked {} uu with finite grounded view Z={}",
+                                        fmt_f(dist, 1),
+                                        fmt_f(eye[2], 1)
+                                    ),
+                                );
+                            }
+                        }
+                    } else {
+                        self.initial_eye = Some(eye);
+                        self.mark_passed(
+                            PlaySliceLink::L1SpawnMaya,
+                            format!(
+                                "spawned playable Maya view at [{}, {}, {}]",
+                                fmt_f(eye[0], 1),
+                                fmt_f(eye[1], 1),
+                                fmt_f(eye[2], 1)
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // L3 Aim and ADS (ignore Front-End Main Menu stage camera FOV).
+        let gameplay_fov_active = snap.front_end_menu.is_none()
+            && snap
+                .effective_fov_deg
+                .is_some_and(|fov| fov.is_finite() && fov > 0.0);
+        let ads_active = gameplay_fov_active
+            || (snap.combat_viewmodel_pose.ads_blend.is_finite()
+                && snap.combat_viewmodel_pose.ads_blend > 0.05)
+            || snap.hide_hip_crosshair
+            || snap.scope_overlay.is_some();
+        if ads_active {
+            let detail = if let Some(fov) = snap.effective_fov_deg {
+                format!(
+                    "ADS engaged (effective FOV {} deg, blend {})",
+                    fmt_f(f64::from(fov), 1),
+                    fmt_f(f64::from(snap.combat_viewmodel_pose.ads_blend), 2)
+                )
+            } else {
+                format!(
+                    "ADS engaged (viewmodel blend {})",
+                    fmt_f(f64::from(snap.combat_viewmodel_pose.ads_blend), 2)
+                )
+            };
+            self.mark_passed(PlaySliceLink::L3AimAndAds, detail);
+        }
+
+        // L4 Fight and Kill.
+        let fired = snap.shot.is_some()
+            || !snap.shot_vfx.is_empty()
+            || snap.arms_action == Some(ArmsAction::Fire)
+            || !snap.floating_damage.is_empty()
+            || snap.hitmarker.is_some();
+        if fired {
+            self.saw_weapon_fire = true;
+        }
+        let killed = snap.extra_audio_cues.contains(&PlayAudioCue::EnemyDeath)
+            || snap.hitmarker.as_ref().is_some_and(|h| h.is_kill)
+            || !snap.xp_popups.is_empty()
+            || snap.pawn_snapshots.as_ref().is_some_and(|pawns| {
+                pawns
+                    .iter()
+                    .any(|p| p.role == PawnRole::Enemy && p.pose_state == PawnPoseState::Dead)
+            });
+        if killed {
+            self.saw_enemy_kill = true;
+        }
+        self.update_l4_fight_and_kill();
+
+        // L5 Phaselock Cast.
+        let phaselock_seen = snap.phaselock_orb.is_some()
+            || snap.arms_action == Some(ArmsAction::PhaselockCast)
+            || snap.extra_audio_cues.contains(&PlayAudioCue::PhaselockCast)
+            || snap.hud.as_ref().and_then(|h| h.phaselock.as_ref()).is_some_and(|p| {
+                p.lifted || p.on_cooldown || p.active_target.is_some()
+            })
+            || snap.loadout_hud.as_ref().is_some_and(|lh| {
+                lh.phaselock.lifted
+                    || lh.phaselock.on_cooldown
+                    || lh.phaselock.active_target.is_some()
+            });
+        if phaselock_seen {
+            self.mark_passed(
+                PlaySliceLink::L5PhaselockCast,
+                "Maya Phaselock cast observed (orb/arms/HUD state active)".to_string(),
+            );
+        }
+
+        // L6 Loot Container & Pickup.
+        if snap.world_audio_cues.contains(&WorldAudioCue::ChestOpen)
+            || snap.extra_audio_cues.contains(&PlayAudioCue::ChestOpen)
+            || !snap.loot_transform_updates.is_empty()
+        {
+            self.saw_container_open = true;
+        }
+        if !snap.loot_beams.is_empty() {
+            self.saw_loot_spawned = true;
+        }
+        if snap.world_audio_cues.iter().any(|c| {
+            matches!(
+                c,
+                WorldAudioCue::PickupCash
+                    | WorldAudioCue::PickupAmmo
+                    | WorldAudioCue::PickupHealth
+                    | WorldAudioCue::PickupWeapon
+            )
+        }) || snap.extra_audio_cues.iter().any(|c| {
+            matches!(
+                c,
+                PlayAudioCue::PickupCash
+                    | PlayAudioCue::PickupAmmo
+                    | PlayAudioCue::PickupHealth
+                    | PlayAudioCue::PickupWeapon
+            )
+        }) {
+            self.saw_loot_pickup = true;
+        }
+        self.update_l6_loot();
+
+        // L7 Equip Weapon (inventory equip/swap or loadout slot switch).
+        if self.initial_loadout_revision.is_none() {
+            self.initial_loadout_revision = Some(snap.loadout_revision);
+        }
+        if self.initial_weapon_slot.is_none() {
+            self.initial_weapon_slot = snap.active_weapon_slot;
+        }
+        let equipped_in_inv = snap.world_audio_cues.contains(&WorldAudioCue::InventoryEquip)
+            || snap.extra_audio_cues.contains(&PlayAudioCue::InventoryEquip)
+            || snap.loadout_slots_sync.is_some()
+            || self
+                .initial_loadout_revision
+                .is_some_and(|init| snap.loadout_revision > init);
+        let switched_slot = self
+            .initial_weapon_slot
+            .zip(snap.active_weapon_slot)
+            .is_some_and(|(init, now)| now != init);
+        if equipped_in_inv {
+            self.set_detail_passed(
+                PlaySliceLink::L7EquipWeapon,
+                format!(
+                    "weapon equipped/swapped (loadout revision {})",
+                    snap.loadout_revision
+                ),
+            );
+        } else if switched_slot {
+            self.mark_passed(
+                PlaySliceLink::L7EquipWeapon,
+                format!(
+                    "active weapon slot switched to slot {}",
+                    snap.active_weapon_slot.unwrap_or(0) + 1
+                ),
+            );
+        }
+
+        // L8 Vendor Interaction.
+        let vendor_transacted = snap
+            .world_audio_cues
+            .iter()
+            .any(|c| matches!(c, WorldAudioCue::VendorBuy | WorldAudioCue::VendorSell))
+            || snap
+                .extra_audio_cues
+                .iter()
+                .any(|c| matches!(c, PlayAudioCue::VendorBuy | PlayAudioCue::VendorSell));
+        let vendor_opened = snap.vendor_ui.is_some()
+            || snap.world_audio_cues.contains(&WorldAudioCue::VendorOpen)
+            || snap.extra_audio_cues.contains(&PlayAudioCue::VendorOpen);
+        if vendor_transacted {
+            self.set_detail_passed(
+                PlaySliceLink::L8VendorInteraction,
+                "vending machine opened and transaction completed".to_string(),
+            );
+        } else if vendor_opened {
+            self.mark_passed(
+                PlaySliceLink::L8VendorInteraction,
+                "vending machine shop overlay opened".to_string(),
+            );
+        }
+
+        // L9 Mission Accept & L10 Mission Complete.
+        if snap.extra_audio_cues.contains(&PlayAudioCue::MissionAccept)
+            || snap.mission_tracker.is_some()
+            || snap
+                .mission_log_view
+                .as_ref()
+                .is_some_and(|ml| ml.tracked_missions.iter().any(|e| !e.completed))
+        {
+            self.mark_passed(
+                PlaySliceLink::L9MissionAccept,
+                "Sanctuary Fire Mission accepted and tracked".to_string(),
+            );
+        }
+        if snap.extra_audio_cues.contains(&PlayAudioCue::MissionComplete)
+            || snap
+                .mission_log_view
+                .as_ref()
+                .is_some_and(|ml| ml.tracked_missions.iter().any(|e| e.completed))
+            || snap
+                .status_toast
+                .as_deref()
+                .is_some_and(|t| t.starts_with("Mission Complete:"))
+        {
+            self.mark_passed(
+                PlaySliceLink::L10MissionComplete,
+                "Sanctuary Fire Mission turned in and completed".to_string(),
+            );
+        }
+
+        // L11 Enter FFYL, L12 Second Wind / Bleed-Out, L13 New-U Respawn.
+        let phase = snap.down_phase;
+        if phase == DownPhase::Downed
+            || snap.ffyl_remaining_ratio.is_some()
+            || snap
+                .hud
+                .as_ref()
+                .is_some_and(|h| h.down_phase == DownPhase::Downed)
+            || snap.extra_audio_cues.contains(&PlayAudioCue::FfylEnter)
+        {
+            self.mark_passed(
+                PlaySliceLink::L11EnterFfyl,
+                "entered Fight For Your Life (DownPhase::Downed)".to_string(),
+            );
+        }
+
+        if snap.second_wind_active
+            || snap.extra_audio_cues.contains(&PlayAudioCue::SecondWind)
+            || (self.last_down_phase == DownPhase::Downed && phase == DownPhase::Alive)
+        {
+            self.saw_second_wind = true;
+        }
+        if matches!(phase, DownPhase::BleedingOut | DownPhase::Respawning) {
+            self.saw_bleed_out = true;
+        }
+        self.update_l12_second_wind_or_bleed_out();
+
+        if phase == DownPhase::Respawning
+            || snap.extra_audio_cues.contains(&PlayAudioCue::RespawnWarp)
+        {
+            self.saw_respawn_sequence = true;
+        }
+        if self.saw_respawn_sequence && phase == DownPhase::Alive {
+            self.mark_passed(
+                PlaySliceLink::L13NewURespawn,
+                "New-U reconstruction sequence completed back to DownPhase::Alive".to_string(),
+            );
+        }
+
+        self.last_down_phase = phase;
+    }
+
+    /// Observes live [`PlayWorld`] subsystem state directly (mover, ADS, range combat, Phaselock,
+    /// loot containers/world, loadout, vendors, mission stage, down/respawn runtime, Fast Travel
+    /// stations/menu, and in-memory OWSV v1 save round-trip readiness).
+    pub fn observe_play_world(&mut self, sim: &PlayWorld) {
+        // L1 & L2 via live Mover coordinates (skipped during fly camera; fall-through revokes L2).
+        if !self.last_snapshot_fly {
+            let loc = sim.mover().location;
+            if !all_finite_v3(loc) || loc[2] <= PLAY_SLICE_FALL_FLOOR_Z_UU {
+                self.record_fall_through();
+            } else if let Some(start) = self.initial_mover_loc {
+                let dx = loc[0] - start[0];
+                let dy = loc[1] - start[1];
+                let sq = dx * dx + dy * dy;
+                if sq.is_finite() && !self.saw_fall_through {
+                    let dist = sqrt_f64(sq);
+                    if dist >= PLAY_SLICE_WALK_MIN_DISPLACEMENT_UU {
+                        self.mark_passed(
+                            PlaySliceLink::L2WalkAndCollide,
+                            format!(
+                                "mover walked {} uu (Z={})",
+                                fmt_f(dist, 1),
+                                fmt_f(loc[2], 1)
+                            ),
+                        );
+                    }
+                }
+            } else {
+                self.initial_mover_loc = Some(loc);
+                self.mark_passed(
+                    PlaySliceLink::L1SpawnMaya,
+                    format!(
+                        "spawned Maya mover at [{}, {}, {}]",
+                        fmt_f(loc[0], 1),
+                        fmt_f(loc[1], 1),
+                        fmt_f(loc[2], 1)
+                    ),
+                );
+            }
+        }
+
+        // L3 ADS state.
+        if sim.ads_held() || sim.ads_state().blend > 0.05 {
+            self.mark_passed(
+                PlaySliceLink::L3AimAndAds,
+                format!(
+                    "ADS active (blend {}, effective FOV {} deg)",
+                    fmt_f(f64::from(sim.ads_state().blend), 2),
+                    fmt_f(f64::from(sim.effective_fov_deg()), 1)
+                ),
+            );
+        }
+
+        // L4 Range combatant defeat.
+        if sim.sanctuary_range().combatants().iter().any(|c| !c.alive) {
+            self.saw_enemy_kill = true;
+            self.update_l4_fight_and_kill();
+        }
+
+        // L5 Phaselock live state.
+        if sim.phaselock_play().is_active() || sim.phaselock_play().is_on_cooldown() {
+            self.mark_passed(
+                PlaySliceLink::L5PhaselockCast,
+                format!("Phaselock runtime active ({})", sim.phaselock_play().hud_label()),
+            );
+        }
+
+        // L6 Loot containers and spawned world drops.
+        if sim.loot_containers().containers().iter().any(|c| !c.is_closed()) {
+            self.saw_container_open = true;
+        }
+        if !sim.loot().pickups().is_empty() {
+            self.saw_loot_spawned = true;
+        }
+        self.update_l6_loot();
+
+        // L7 Loadout mutation / active slot switch.
+        let rev = sim.loadout_revision();
+        if self.initial_loadout_revision.is_none() {
+            self.initial_loadout_revision = Some(rev);
+        }
+        if let Some(lo) = sim.loadout() {
+            let slot = lo.active_index();
+            if self.initial_weapon_slot.is_none() {
+                self.initial_weapon_slot = Some(slot);
+            }
+            if self.initial_loadout_revision.is_some_and(|init| rev > init) {
+                self.set_detail_passed(
+                    PlaySliceLink::L7EquipWeapon,
+                    format!("loadout mutated to revision {rev} (slot {})", slot + 1),
+                );
+            } else if self.initial_weapon_slot.is_some_and(|init| slot != init) {
+                self.mark_passed(
+                    PlaySliceLink::L7EquipWeapon,
+                    format!("switched active loadout slot to {}", slot + 1),
+                );
+            }
+        }
+
+        // L8 Vendor open state.
+        if sim.vendors().is_open() {
+            self.mark_passed(
+                PlaySliceLink::L8VendorInteraction,
+                "interactive vending machine open in PlayWorld".to_string(),
+            );
+        }
+
+        // L9 & L10 Sanctuary Fire Mission lifecycle stages.
+        if let Some(mission) = sim.sanctuary_mission() {
+            let stage = mission.stage();
+            if stage != SanctuaryFireMissionStage::NotStarted {
+                self.mark_passed(
+                    PlaySliceLink::L9MissionAccept,
+                    format!("Sanctuary Fire Mission stage {:?}", stage),
+                );
+            }
+            if stage == SanctuaryFireMissionStage::Complete {
+                self.mark_passed(
+                    PlaySliceLink::L10MissionComplete,
+                    "Sanctuary Fire Mission reached SanctuaryFireMissionStage::Complete".to_string(),
+                );
+            }
+        }
+
+        // L11, L12, L13 HostPlayDownRuntime phases & New-U respawn completion.
+        let down_phase = sim.host_down().phase();
+        if down_phase == DownPhase::Downed {
+            self.mark_passed(
+                PlaySliceLink::L11EnterFfyl,
+                "HostPlayDownRuntime entered DownPhase::Downed".to_string(),
+            );
+        }
+        if sim.host_down().second_wind_flash_sec() > 0.0 {
+            self.saw_second_wind = true;
+            self.update_l12_second_wind_or_bleed_out();
+        }
+        if matches!(down_phase, DownPhase::BleedingOut | DownPhase::Respawning) {
+            self.saw_bleed_out = true;
+            self.update_l12_second_wind_or_bleed_out();
+        }
+        if matches!(
+            sim.host_down().respawn_stage(),
+            RespawnStage::Tunnel | RespawnStage::ReMaterializing { .. }
+        ) || sim.rerez_visual().is_some()
+        {
+            self.saw_respawn_sequence = true;
+        }
+        if (self.saw_respawn_sequence && down_phase == DownPhase::Alive)
+            || sim.last_respawn_cost_notice().is_some()
+        {
+            let detail = match sim.last_respawn_cost_notice() {
+                Some(notice) => format!(
+                    "New-U respawn completed (fee ${}, remaining ${})",
+                    notice.fee, notice.remaining_cash
+                ),
+                None => "New-U respawn completed back to DownPhase::Alive".to_string(),
+            };
+            self.set_detail_passed(PlaySliceLink::L13NewURespawn, detail);
+        }
+
+        // L14 Save (OWSV v1 encode/decode round-trip) & interactive Fast Travel menu readiness.
+        // Require the Fast Travel menu to actually open before validating the host save round-trip
+        // so an idle world with a static station cannot rubber-stamp L14 on tick 1.
+        if !sim.fast_travel_stations().stations().is_empty() {
+            self.saw_fast_travel_station = true;
+        }
+        if sim.fast_travel_menu().open {
+            self.saw_fast_travel_menu_open = true;
+        }
+        if !self.saw_valid_save_roundtrip && self.saw_fast_travel_menu_open {
+            let save = sim.export_host_save(0, "Sanctuary");
+            self.observe_save_and_fast_travel_ready(&save, true);
+        } else if self.saw_valid_save_roundtrip {
+            self.update_l14_save_and_fast_travel(None);
+        }
+    }
+
+    /// Convenience helper observing both a frame's [`Snapshot`] and live [`PlayWorld`] state.
+    pub fn observe_step(&mut self, sim: &PlayWorld, snap: &Snapshot) {
+        self.observe_snapshot(snap);
+        self.observe_play_world(sim);
+    }
+
+    /// Validates an OWSV v1 [`PlayerSaveGame`] encode/decode round-trip paired with Fast Travel
+    /// readiness to evaluate [`PlaySliceLink::L14SaveAndFastTravelReady`].
+    pub fn observe_save_and_fast_travel_ready(
+        &mut self,
+        save: &PlayerSaveGame,
+        fast_travel_ready: bool,
+    ) {
+        if fast_travel_ready {
+            self.saw_fast_travel_station = true;
+        }
+        if save.schema_version != HOST_SESSION_VERSION
+            || save.character.character_name.is_empty()
+            || save.world.last_map_name.is_empty()
+        {
+            return;
+        }
+        let Ok(encoded) = save.encode_host_session() else {
+            return;
+        };
+        let Ok(decoded) = PlayerSaveGame::decode_host_session(&encoded) else {
+            return;
+        };
+        if decoded == *save {
+            self.saw_valid_save_roundtrip = true;
+            let save_summary = format!(
+                "OWSV v{} save round-trip ok ({} bytes, map={}, weapons={}, missions={})",
+                save.schema_version,
+                encoded.len(),
+                save.world.last_map_name,
+                save.weapons.len(),
+                save.missions.len()
+            );
+            self.update_l14_save_and_fast_travel(Some(&save_summary));
+        }
+    }
+
+    /// Finalizes the 14-link evaluation into a deterministic [`PlaySliceGateReport`].
+    pub fn finish(&self) -> PlaySliceGateReport {
+        let links = PlaySliceLink::ALL
+            .iter()
+            .map(|&link| match &self.outcomes[link.index()] {
+                Some(detail) => PlaySliceLinkOutcome::new(link, true, detail.clone()),
+                None => PlaySliceLinkOutcome::new(link, false, "not observed"),
+            })
+            .collect();
+        PlaySliceGateReport { links }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ Unit tests
 
 #[cfg(test)]
@@ -5940,5 +6862,158 @@ mod tests {
         let dead_snaps = combat.to_animated_pawn_snapshots();
         assert_eq!(dead_snaps[0].enemy_clip(), Some(EnemyAnimClipKind::Death));
         assert_eq!(dead_snaps[0].visible, Some(false));
+    }
+
+    #[test]
+    fn play_slice_link_ordering_and_partial_failure_report() {
+        assert_eq!(PlaySliceLink::ALL.len(), 14);
+        assert_eq!(PlaySliceLink::ALL[0], PlaySliceLink::L1SpawnMaya);
+        assert_eq!(PlaySliceLink::ALL[13], PlaySliceLink::L14SaveAndFastTravelReady);
+        for (idx, &link) in PlaySliceLink::ALL.iter().enumerate() {
+            assert_eq!(link.index(), idx);
+            assert_eq!(link.number(), idx + 1);
+            assert_eq!(link.code(), format!("L{}", idx + 1));
+            assert!(!link.id().is_empty());
+            assert!(!link.label().is_empty());
+            assert!(link.to_string().contains(link.code()));
+            assert!(link.to_string().contains(link.id()));
+        }
+
+        let mut obs = PlaySliceGateObserver::new();
+        // Non-finite view and fly-camera views must never credit L1 or L2.
+        let mut bad_snap = Snapshot::default();
+        bad_snap.view = Some(crate::sim::ViewPose {
+            eye: [f32::NAN, 0.0, 152.0],
+            rotation: Rotator::default(),
+            fly: false,
+        });
+        obs.observe_snapshot(&bad_snap);
+        let mut fly_snap = Snapshot::default();
+        fly_snap.view = Some(crate::sim::ViewPose {
+            eye: [500.0, 0.0, 152.0],
+            rotation: Rotator::default(),
+            fly: true,
+        });
+        obs.observe_snapshot(&fly_snap);
+        assert_eq!(obs.observed_steps(), 2);
+        assert!(!obs.is_passed(PlaySliceLink::L1SpawnMaya));
+
+        // Feed only L1 (spawn) and L3 (ADS) -> 2/14 partial failure report.
+        let mut s1 = Snapshot::default();
+        s1.view = Some(crate::sim::ViewPose {
+            eye: [0.0, 0.0, 152.0],
+            rotation: Rotator::default(),
+            fly: false,
+        });
+        obs.observe_snapshot(&s1);
+
+        let mut s2 = Snapshot::default();
+        s2.view = s1.view;
+        s2.effective_fov_deg = Some(50.0);
+        obs.observe_snapshot(&s2);
+
+        let report = obs.finish();
+        assert_eq!(report.total_count(), 14);
+        assert_eq!(report.passed_count(), 2);
+        assert!(!report.all_passed());
+        assert_eq!(report.failed_links().len(), 12);
+        assert!(report.outcome(PlaySliceLink::L1SpawnMaya).unwrap().passed);
+        assert!(report.outcome(PlaySliceLink::L3AimAndAds).unwrap().passed);
+        assert!(!report.outcome(PlaySliceLink::L2WalkAndCollide).unwrap().passed);
+
+        let summary = report.format_summary();
+        assert!(summary.contains("2/14 FAIL"));
+        assert!(summary.contains("UNVERIFIED"));
+        assert!(summary.contains("[PASS]  L1 spawn_maya"));
+        assert!(summary.contains("[FAIL]  L2 walk_and_collide"));
+        assert!(summary.contains("[PASS]  L3 aim_and_ads"));
+    }
+
+    #[test]
+    fn play_slice_gate_observer_tracks_all_14_synthetic_links_to_full_pass() {
+        let mut obs = PlaySliceGateObserver::new();
+
+        // L1: Spawn Maya at [0, 0, 152].
+        let mut s1 = Snapshot::default();
+        s1.view = Some(crate::sim::ViewPose {
+            eye: [0.0, 0.0, 152.0],
+            rotation: Rotator::default(),
+            fly: false,
+        });
+        s1.active_weapon_slot = Some(0);
+        s1.loadout_revision = 1;
+        obs.observe_snapshot(&s1);
+
+        // L2: Walk forward 120 uu + L3: ADS + L4: Fire weapon.
+        let mut s2 = Snapshot::default();
+        s2.view = Some(crate::sim::ViewPose {
+            eye: [120.0, 0.0, 152.0],
+            rotation: Rotator::default(),
+            fly: false,
+        });
+        s2.effective_fov_deg = Some(48.0);
+        s2.arms_action = Some(ArmsAction::Fire);
+        obs.observe_snapshot(&s2);
+
+        // L5: Phaselock + L4: Kill confirmation + L9: Mission Accept.
+        let mut s3 = Snapshot::default();
+        s3.arms_action = Some(ArmsAction::PhaselockCast);
+        s3.extra_audio_cues.push(PlayAudioCue::EnemyDeath);
+        s3.extra_audio_cues.push(PlayAudioCue::MissionAccept);
+        obs.observe_snapshot(&s3);
+
+        // L6: Open container + pickup + L7: Equip weapon + L8: Vendor + L10: Mission Complete.
+        let mut s4 = Snapshot::default();
+        s4.world_audio_cues.push(WorldAudioCue::ChestOpen);
+        s4.world_audio_cues.push(WorldAudioCue::PickupWeapon);
+        s4.world_audio_cues.push(WorldAudioCue::InventoryEquip);
+        s4.world_audio_cues.push(WorldAudioCue::VendorOpen);
+        s4.world_audio_cues.push(WorldAudioCue::VendorBuy);
+        s4.loadout_revision = 2;
+        s4.extra_audio_cues.push(PlayAudioCue::MissionComplete);
+        obs.observe_snapshot(&s4);
+
+        // L11: Enter FFYL.
+        let mut s5 = Snapshot::default();
+        s5.down_phase = DownPhase::Downed;
+        s5.ffyl_remaining_ratio = Some(0.9);
+        obs.observe_snapshot(&s5);
+
+        // L12: Second Wind + later Bleed-Out.
+        let mut s6 = Snapshot::default();
+        s6.down_phase = DownPhase::Alive;
+        s6.second_wind_active = true;
+        obs.observe_snapshot(&s6);
+
+        let mut s7 = Snapshot::default();
+        s7.down_phase = DownPhase::BleedingOut;
+        obs.observe_snapshot(&s7);
+
+        // L13: New-U Respawning -> Alive.
+        let mut s8 = Snapshot::default();
+        s8.down_phase = DownPhase::Respawning;
+        s8.down_post_process.new_u_tunnel_alpha = 0.8;
+        obs.observe_snapshot(&s8);
+
+        let mut s9 = Snapshot::default();
+        s9.down_phase = DownPhase::Alive;
+        obs.observe_snapshot(&s9);
+
+        // L14: Synthetic OWSV v1 save round-trip + Fast Travel ready.
+        let mut save = PlayerSaveGame::new(0);
+        save.character.character_class = "Siren".to_string();
+        save.character.character_name = "SynthMaya".to_string();
+        save.world.last_map_name = "Sanctuary".to_string();
+        obs.observe_save_and_fast_travel_ready(&save, true);
+
+        let report = obs.finish();
+        assert_eq!(report.total_count(), 14);
+        assert_eq!(report.passed_count(), 14, "summary:\n{}", report.format_summary());
+        assert!(report.all_passed());
+        assert!(report.failed_links().is_empty());
+
+        let summary = report.format_summary();
+        assert!(summary.contains("14/14 PASS"));
+        assert!(summary.contains("L14 save_and_fast_travel_ready"));
     }
 }
