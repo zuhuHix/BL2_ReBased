@@ -111,11 +111,12 @@ use crate::lighting::{DynamicLight, PostProcessSettings};
 use crate::overlay::{
     DialogSubtitleView, DirectionalDamageArc, FloatingDamageView, HitmarkerOverlayState,
     LevelUpBannerState, MinimapBlip, MinimapBlipKind, MinimapOverlayState, OverheadEnemyBarView,
-    OverlayRenderer, XpPopupEntry,
+    OverlayRenderer, ScopeOverlayState, ScopeReticleStyle, XpPopupEntry,
 };
 use crate::pause_movie::{
-    FrontEndMenuAction, FrontEndMenuState, FrontEndPage, PauseMenuAction, PauseMenuEntry,
-    PauseMenuState, VaultHunterClass,
+    DEFAULT_LIVE_PLAY_MAP_NAME, FrontEndMenuAction, FrontEndMenuState, FrontEndPage,
+    MenuStageLayout, PauseMenuAction, PauseMenuEntry, PauseMenuState, VaultHunterClass,
+    is_front_end_menu_map,
 };
 use crate::postprocess::{DownPostProcessParams, InventoryBackdropParams};
 use crate::loadout::{
@@ -175,7 +176,8 @@ use crate::vendors::{
 use crate::vfx::{PhaselockOrb, VfxElement, VfxRenderer, VfxState};
 use crate::viewmodel::{CombatViewmodelPose, LoadoutVisuals, WeaponVisualSlot};
 use crate::weapon::{
-    AdsState, Gun, MeleeState, PawnTarget, RangeSource, Shot, ShotHit, WeaponSpec, WeaponStats,
+    AdsState, Gun, MeleeState, PawnTarget, RangeSource, Shot, ShotHit, WeaponOpticKind, WeaponSpec,
+    WeaponStats, infer_weapon_optic_kind,
 };
 use crate::weapon_firing_data::{
     DamageElement, ManufacturerQuirks, StatusEffectSpec, WeaponFireKind, WeaponFiringProfile,
@@ -2568,6 +2570,9 @@ pub struct PlayWorld {
     pending_map_transition: Option<MapTransitionRequest>,
     /// Native Front-End Main Menu / Character Select state (`open: false` by default; lane WAB-INT; UNVERIFIED).
     front_end_menu: FrontEndMenuState,
+    /// Package-extracted `Menumap.upk` Front-End camera & `PlayerStandIn` podium stage layout
+    /// (lane WE-INT / WE3; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    menu_stage: Option<MenuStageLayout>,
     /// Deferred `OWSV` v1 save held while booting into `--front-end`; imported only on `ContinueSession`
     /// and discarded on `StartNewGame` (lane WAB-INT; UNVERIFIED).
     pending_continue_save: Option<PlayerSaveGame>,
@@ -2599,6 +2604,9 @@ pub struct PlayWorld {
     pending_melee_roid_bonus: f32,
     /// Smooth Aim Down Sights (`RMB`) FOV, spread, and recoil controller (lane WD-INT / WD1; **UNVERIFIED**).
     ads_state: AdsState,
+    /// Tracks `(loadout_revision, active_slot_index)` last synchronized onto `ads_state` so per-tick
+    /// stepping refreshes `(family, optic)` on slot/loadout changes without clobbering overrides (lane WE-INT).
+    last_ads_weapon_key: Option<(u64, usize)>,
     /// Persistent script override for `ads_on` / `ads_off` play-script directives (lane WD-INT; **UNVERIFIED**).
     script_ads_override: Option<bool>,
     /// Map-extracted interactive loot containers registry (`E` to open + 3D pop-out drops; lane WD-INT / WD2; **UNVERIFIED**).
@@ -2979,6 +2987,7 @@ impl PlayWorld {
                 open: false,
                 ..FrontEndMenuState::new(false)
             },
+            menu_stage: None,
             pending_continue_save: None,
             entered_live_play: true,
             pending_front_end_actions: Vec::new(),
@@ -2994,6 +3003,7 @@ impl PlayWorld {
             melee_latched: false,
             pending_melee_roid_bonus: 0.0,
             ads_state: AdsState::default(),
+            last_ads_weapon_key: None,
             script_ads_override: None,
             loot_containers: LootContainerRegistry::new(),
             loot_container_open_seq: 0,
@@ -3032,6 +3042,18 @@ impl PlayWorld {
     pub fn with_save_slot(mut self, slot_id: Option<u32>) -> Self {
         self.save_slot_id = slot_id;
         self
+    }
+
+    /// Attaches a package-extracted `Menumap.upk` Front-End stage layout (camera rig & `PlayerStandIn`
+    /// podium; lane WE-INT / WE3; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn with_menu_stage(mut self, stage: Option<MenuStageLayout>) -> Self {
+        self.menu_stage = stage;
+        self
+    }
+
+    /// Read-only view of the attached `Menumap` Front-End stage layout, if any (lane WE-INT).
+    pub fn menu_stage(&self) -> Option<&MenuStageLayout> {
+        self.menu_stage.as_ref()
     }
 
     /// Configures initial Front-End Main Menu state (`--front-end`; lane WAB-INT; **UNVERIFIED**).
@@ -3273,6 +3295,7 @@ impl PlayWorld {
                             self.gun = slot.gun.clone();
                             self.pending_gun_swap = Some(slot.gun.clone());
                         }
+                        self.sync_ads_weapon_optic();
                     }
                 }
                 LoadStage::AmmoPools => {
@@ -5021,6 +5044,7 @@ impl PlayWorld {
     fn maybe_seed_outdoor_encounters(&mut self) {
         if self.outdoor_encounters_seeded
             || is_sanctuary_map_label(&self.map_label)
+            || is_front_end_menu_map(&self.map_label)
             || !self.sanctuary_range.combatants().is_empty()
         {
             return;
@@ -6315,6 +6339,7 @@ impl PlayWorld {
             self.pending_gun_swap = Some(slot.gun.clone());
         }
         self.loadout = Some(loadout);
+        self.sync_ads_weapon_optic();
         self.sync_active_weapon_skill_modifiers();
         self
     }
@@ -6325,6 +6350,59 @@ impl PlayWorld {
             .and_then(PlayLoadout::active_slot)
             .map(|s| s.weapon_type)
             .unwrap_or(WeaponFamily::Pistol)
+    }
+
+    /// Infers the active weapon slot's [`WeaponOpticKind`] (`IronSights`, `ReflexSight`, or
+    /// `MagnifyingScope`) directly from `PlayLoadout`'s active [`LoadoutSlot`] (weapon family,
+    /// Gestalt / non-Gestalt sight part hints, or title fallback; lane WE-INT / WE1; AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in presentation).
+    pub fn active_weapon_optic_kind(&self) -> WeaponOpticKind {
+        let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) else {
+            return infer_weapon_optic_kind(self.active_weapon_family(), None);
+        };
+        if matches!(slot.weapon_type, WeaponFamily::SniperRifle | WeaponFamily::Launcher) {
+            return WeaponOpticKind::MagnifyingScope;
+        }
+        let is_sight_hint = |name: &str| {
+            let lower = name.to_ascii_lowercase();
+            lower.contains("sight")
+                || lower.contains("scope")
+                || lower.contains("reflex")
+                || lower.contains("holo")
+                || lower.contains("reddot")
+                || lower.contains("red_dot")
+        };
+        let mut saw_sight_part = false;
+        let mut best = WeaponOpticKind::IronSights;
+        for part in slot
+            .gestalt_fragments
+            .iter()
+            .chain(slot.nongestalt_meshes.iter())
+        {
+            if !is_sight_hint(part) {
+                continue;
+            }
+            saw_sight_part = true;
+            match infer_weapon_optic_kind(slot.weapon_type, Some(part)) {
+                WeaponOpticKind::MagnifyingScope => return WeaponOpticKind::MagnifyingScope,
+                WeaponOpticKind::ReflexSight => best = WeaponOpticKind::ReflexSight,
+                WeaponOpticKind::IronSights => {}
+            }
+        }
+        if saw_sight_part {
+            return best;
+        }
+        infer_weapon_optic_kind(slot.weapon_type, Some(&slot.display_name))
+    }
+
+    fn sync_ads_weapon_optic(&mut self) {
+        let family = self.active_weapon_family();
+        let optic = self.active_weapon_optic_kind();
+        self.ads_state.set_weapon_family_and_optic(family, optic);
+        self.last_ads_weapon_key = self
+            .loadout
+            .as_ref()
+            .map(|lo| (self.loadout_revision, lo.active_index()));
     }
 
     fn sync_active_slot_ammo(&mut self, in_clip: Option<i32>, total_ammo: Option<i32>) {
@@ -6388,7 +6466,7 @@ impl PlayWorld {
             }
             self.gun = updated_gun.clone();
             self.pending_gun_swap = Some(updated_gun);
-            self.ads_state.set_weapon_family(fam);
+            self.sync_ads_weapon_optic();
             self.sync_active_weapon_skill_modifiers();
             self.recompute_equipped_gear_stats(true);
             self.projectile_pattern_index = 0;
@@ -7139,13 +7217,63 @@ impl PlayWorld {
         }
     }
 
+    /// Transitions out of `Menumap.upk` into live gameplay on `target_map`, exporting a carryover
+    /// `PlayerSaveGame` (preserving chosen Vault Hunter class & save state) and publishing a
+    /// cross-map [`MapTransitionRequest`] onto [`ActionBridge`] (lane WE-INT; AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    fn trigger_menumap_live_transition(&mut self, target_map: String) {
+        self.entered_live_play = true;
+        self.front_end_menu.open = false;
+        self.front_end_menu.status_hint = None;
+        self.fire = false;
+        self.fire_latched = false;
+        self.jump = false;
+        self.turn = (0, 0);
+        self.ads_held = false;
+        self.interact_held = false;
+        let target_upk_path = self
+            .cooked_dir
+            .as_deref()
+            .and_then(|dir| {
+                ow_core::install::resolve(dir, &format!("{target_map}.upk"))
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_else(|| PathBuf::from(format!("{target_map}.upk")));
+        let req = MapTransitionRequest {
+            target_map_name: target_map.clone(),
+            target_station_id: target_map.clone(),
+            target_display_name: target_map.clone(),
+            target_upk_path,
+            is_same_map: false,
+        };
+        let carryover = self.export_host_save(self.save_slot_id.unwrap_or(0), &target_map);
+        self.pending_map_transition = Some(req.clone());
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            bridge.set_session_save(carryover);
+            bridge.set_map_transition(req);
+        }
+        self.quit_requested = true;
+    }
+
     /// Applies a confirmed [`FrontEndMenuAction`] from keyboard or `Bl2PauseMovieDriver` mouse clicks
-    /// (lane WAB-INT, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    /// (lane WAB-INT / WE-INT, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     fn execute_front_end_action(&mut self, action: FrontEndMenuAction) {
         match action {
             FrontEndMenuAction::ContinueSession { .. } => {
+                let saved_target_map = self
+                    .pending_continue_save
+                    .as_ref()
+                    .map(|s| s.world.last_map_name.trim().to_string())
+                    .filter(|m| !m.is_empty() && !is_front_end_menu_map(m));
                 if let Some(save) = self.pending_continue_save.take() {
                     self.import_host_save(&save);
+                }
+                if is_front_end_menu_map(&self.map_label) {
+                    let target_map = saved_target_map
+                        .unwrap_or_else(|| DEFAULT_LIVE_PLAY_MAP_NAME.to_string());
+                    self.trigger_menumap_live_transition(target_map);
+                    return;
                 }
                 self.front_end_menu.open = false;
                 self.front_end_menu.status_hint = None;
@@ -7162,6 +7290,10 @@ impl PlayWorld {
             }
             FrontEndMenuAction::StartNewGame { .. } => {
                 self.pending_continue_save = None;
+                if is_front_end_menu_map(&self.map_label) {
+                    self.trigger_menumap_live_transition(DEFAULT_LIVE_PLAY_MAP_NAME.to_string());
+                    return;
+                }
                 self.front_end_menu.open = false;
                 self.front_end_menu.status_hint = None;
                 self.entered_live_play = true;
@@ -9100,6 +9232,7 @@ impl Simulation for PlayWorld {
                                 slot.weapon_type.label()
                             );
                         }
+                        self.sync_ads_weapon_optic();
                         self.sync_active_weapon_skill_modifiers();
                     }
                     frame_arms_action = Some(ArmsAction::Equip);
@@ -9118,7 +9251,15 @@ impl Simulation for PlayWorld {
             {
                 self.ads_held = false;
             }
-            self.ads_state.set_weapon_family(self.active_weapon_family());
+            let current_ads_key = self
+                .loadout
+                .as_ref()
+                .map(|lo| (self.loadout_revision, lo.active_index()));
+            if current_ads_key != self.last_ads_weapon_key {
+                self.sync_ads_weapon_optic();
+            } else {
+                self.ads_state.set_weapon_family(self.active_weapon_family());
+            }
             self.ads_state.set_aiming(self.ads_held);
             self.ads_state.step(DEFAULT_STEP_SECONDS);
 
@@ -10049,7 +10190,33 @@ impl Simulation for PlayWorld {
             };
             fly.advance(&controls, real_dt.as_secs_f32());
         }
-        let view = self.view(self.accumulator / dt);
+        let mut view = self.view(self.accumulator / dt);
+        let mut menu_stage_fov_deg: Option<f32> = None;
+        let mut menu_podium_avatar: Option<([f32; 3], Rotator)> = None;
+        if self.front_end_menu.open
+            && self.fly.is_none()
+            && let Some(stage) = self.menu_stage.as_ref()
+        {
+            let menu_time_s = self.sim_time.as_secs_f64();
+            let (cam_loc, cam_rot, cam_fov) = stage.camera_for_front_end(
+                self.front_end_menu.page,
+                &self.front_end_menu.podium_preview(),
+                menu_time_s,
+            );
+            view = ViewPose {
+                eye: [cam_loc[0] as f32, cam_loc[1] as f32, cam_loc[2] as f32],
+                rotation: cam_rot,
+                fly: false,
+            };
+            if cam_fov.is_finite() {
+                menu_stage_fov_deg = Some(cam_fov as f32);
+            }
+            let podium = stage.primary_podium_feet_location();
+            menu_podium_avatar = Some((
+                [podium[0] as f32, podium[1] as f32, podium[2] as f32],
+                stage.primary_stand_in.rotation,
+            ));
+        }
         let vendor_ui = self.vendors.overlay_view_with_inventory(
             self.player_money,
             self.player_eridium,
@@ -10368,7 +10535,53 @@ impl Simulation for PlayWorld {
         );
         let hud_skill_class = Some(self.build_hud_skill_class_overlay());
         let active_grenades = self.grenade_pool.active_render_positions();
-        let effective_fov_deg = (self.ads_state.blend > 1e-4).then(|| self.effective_fov_deg());
+        let modal_active = self.front_end_menu.open
+            || self.pause_menu.open
+            || self.fast_travel_menu.open
+            || self.inventory.is_open()
+            || self.vendors.is_open()
+            || self.is_in_respawn_cinematic();
+        let effective_fov_deg = menu_stage_fov_deg
+            .or_else(|| (self.ads_state.blend > 1e-4).then(|| self.effective_fov_deg()));
+        let scope_alpha = if modal_active {
+            0.0
+        } else {
+            self.ads_state.scope_overlay_alpha()
+        };
+        let scope_overlay = (scope_alpha > 0.01).then(|| {
+            let active_mfr = self
+                .loadout
+                .as_ref()
+                .and_then(PlayLoadout::active_slot)
+                .map(|s| s.manufacturer.as_str())
+                .unwrap_or("");
+            let active_elem_rgb = vfx_element_hint.and_then(|elem| match elem {
+                VfxElement::Kinetic => None,
+                VfxElement::Fire => Some([1.0, 0.42, 0.12]),
+                VfxElement::Shock => Some([0.24, 0.72, 1.0]),
+                VfxElement::Corrosive => Some([0.44, 0.96, 0.24]),
+                VfxElement::Explosive => Some([1.0, 0.78, 0.22]),
+                VfxElement::Slag => Some([0.74, 0.26, 0.98]),
+            });
+            let active_ammo_ratio = self
+                .gun
+                .ammo()
+                .and_then(|a| {
+                    (a.clip_size > 0)
+                        .then(|| (a.in_clip.max(0) as f32 / a.clip_size as f32).clamp(0.0, 1.0))
+                })
+                .unwrap_or(1.0);
+            ScopeOverlayState {
+                alpha: scope_alpha,
+                zoom_magnification: self.ads_state.zoom_magnification(self.fov_deg as f32),
+                style: ScopeReticleStyle::from_manufacturer(active_mfr),
+                element_rgb: active_elem_rgb,
+                ammo_ratio: active_ammo_ratio,
+            }
+        });
+        let hide_viewmodel_for_scope = self.front_end_menu.open
+            || (!modal_active && self.ads_state.should_hide_viewmodel());
+        let hide_hip_crosshair = !modal_active && self.ads_state.should_hide_hip_crosshair();
         let grenade_counts = Some((self.grenade_count, self.grenade_max));
         if finished
             && self.entered_live_play
@@ -10444,6 +10657,10 @@ impl Simulation for PlayWorld {
             active_grenades,
             effective_fov_deg,
             grenade_counts,
+            scope_overlay,
+            hide_viewmodel_for_scope,
+            hide_hip_crosshair,
+            menu_podium_avatar,
         })
     }
 }
@@ -11490,6 +11707,67 @@ impl RerezMayaRenderer {
             && head_gpu.skin(queue, encoder, head_palette, &world_mat).is_ok()
         {
             head_gpu.set_view(queue, vp, &rerez_lighting);
+        }
+        self.ready_to_draw = true;
+    }
+
+    /// Skins Maya's 3rd-person body + head directly at world-space `feet_pos` (local Z = 0, no
+    /// capsule half-height subtraction) facing `rotation.yaw` under natural scene `lighting`, used
+    /// for the live `Menumap.upk` Front-End podium (`PlayerStandIn`; lane WE-INT / WE3; AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_at_feet(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_format: wgpu::TextureFormat,
+        vp: &Mat4,
+        lighting: &crate::render::Lighting,
+        cooked: Option<&Path>,
+        feet_pos: [f32; 3],
+        rotation: Rotator,
+    ) {
+        self.ready_to_draw = false;
+        if !feet_pos.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        if matches!(self.state, RerezMayaState::Uninitialized) {
+            if let Some(dir) = cooked {
+                match Self::load(device, queue, scene_format, dir) {
+                    Ok(loaded) => self.state = RerezMayaState::Ready(Box::new(loaded)),
+                    Err(_) => self.state = RerezMayaState::Unavailable,
+                }
+            } else {
+                self.state = RerezMayaState::Unavailable;
+            }
+        }
+        let RerezMayaState::Ready(loaded) = &mut self.state else {
+            return;
+        };
+        let yaw_ru = frame::normalize_axis(rotation.yaw);
+        let Some(world_affine) = Placement::new(
+            feet_pos,
+            Rotator::new(0, yaw_ru, 0),
+            1.0,
+            [1.0, 1.0, 1.0],
+        )
+        .affine() else {
+            return;
+        };
+        let world_mat = world_affine.to_engine();
+        if loaded
+            .body_gpu
+            .skin(queue, encoder, &loaded.body_palette, &world_mat)
+            .is_err()
+        {
+            return;
+        }
+        loaded.body_gpu.set_view(queue, vp, lighting);
+        if let Some((_, head_palette, head_gpu)) = loaded.head.as_mut()
+            && head_gpu.skin(queue, encoder, head_palette, &world_mat).is_ok()
+        {
+            head_gpu.set_view(queue, vp, lighting);
         }
         self.ready_to_draw = true;
     }
@@ -12747,6 +13025,14 @@ pub struct PlayDrawer {
     effective_fov_deg: Option<f32>,
     /// Live player grenade count `(current, max)` for native `UI_HUD.HUD` (lane WD-INT / WD1; UNVERIFIED).
     grenade_counts: Option<(u32, u32)>,
+    /// Active full-screen magnifying scope optic overlay state (`None` when hip-firing/iron-sighting; lane WE-INT / WE2).
+    scope_overlay: Option<ScopeOverlayState>,
+    /// True when the 1st-person arms + weapon viewmodel should be suppressed (Front-End menu or magnifying scope; lane WE-INT / WE1).
+    hide_viewmodel_for_scope: bool,
+    /// True when the hip-fire crosshair should be suppressed while aiming down sights (lane WE-INT / WE1).
+    hide_hip_crosshair: bool,
+    /// Live `Menumap.upk` 3rd-person Vault Hunter podium placement `(feet_world_uu, rotation)` (lane WE-INT / WE3).
+    menu_podium_avatar: Option<([f32; 3], Rotator)>,
     /// Accumulator pacing periodic elemental status-tick VFX particles on afflicted enemies (lane WAB-INT; UNVERIFIED).
     status_vfx_accum: f32,
     /// Horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
@@ -12874,6 +13160,10 @@ impl PlayDrawer {
             hud_skill_class: None,
             effective_fov_deg: None,
             grenade_counts: None,
+            scope_overlay: None,
+            hide_viewmodel_for_scope: false,
+            hide_hip_crosshair: false,
+            menu_podium_avatar: None,
             status_vfx_accum: 0.0,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
             format: None,
@@ -13618,6 +13908,7 @@ impl PlayDrawer {
         let vendor_details = self.vendor_details.clone();
         let vendor_thumb_payload = self.vendor_thumb_payload.as_ref();
         let rerez_visual = self.rerez_visual;
+        let menu_podium_avatar = self.menu_podium_avatar;
         let rerez_maya = &mut self.rerez_maya;
         let active_respawn_notice = self.active_respawn_notice.as_ref();
         let in_respawn_cinematic = self.down_phase == DownPhase::Respawning
@@ -13648,7 +13939,8 @@ impl PlayDrawer {
         } else {
             self.inv_presentation.backdrop_for_tab(None, true)
         };
-        let hide_viewmodel = front_end_menu.is_some()
+        let hide_viewmodel = self.hide_viewmodel_for_scope
+            || front_end_menu.is_some()
             || inventory_ui.is_some()
             || vendor_ui.is_some()
             || pause_menu.is_some()
@@ -13672,7 +13964,8 @@ impl PlayDrawer {
                     || vendor_ui.is_some()
                     || pause_menu.is_some()
                     || fast_travel_menu.is_some()
-                    || rerez_visual.is_some() =>
+                    || rerez_visual.is_some()
+                    || menu_podium_avatar.is_some() =>
             {
                 crate::anim::arms::capture_with(device, queue, format, size, &mut |encoder, target| {
                     draw_world(
@@ -13697,6 +13990,7 @@ impl PlayDrawer {
                         pawns,
                         rerez_maya,
                         rerez_visual,
+                        menu_podium_avatar,
                         cooked.as_deref(),
                     )?;
                     if wants_inv_3d && let Some(inv_view) = inventory_ui {
@@ -13941,6 +14235,9 @@ impl PlayDrawer {
                 !bl2_hud_ready,
                 &vp,
             );
+            if self.hide_hip_crosshair {
+                strip_center_hip_crosshair_rects(&mut r, size.0, size.1);
+            }
             if !self.enemy_health_bars.is_empty() {
                 r.extend(crate::overlay::rects_enemy_health_bars(
                     size.0,
@@ -13961,6 +14258,9 @@ impl PlayDrawer {
                 r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
             }
             let mut wd3 = OverlayRenderer::new();
+            if let Some(ref scope) = self.scope_overlay {
+                wd3.push_scope_overlay(size, scope);
+            }
             if let Some(ref mm) = self.minimap {
                 wd3.push_minimap(size, mm);
             }
@@ -14341,9 +14641,28 @@ fn render_inspect_weapon_layer(
     );
 }
 
+/// Strips the 4 fallback 2D hip-fire crosshair ticks centered on the viewport when aiming down
+/// sights or looking through a magnifying scope (`hide_hip_crosshair = true`), while keeping any
+/// fallback status bars or ammo readout panels intact (lane WE-INT; **UNVERIFIED**).
+fn strip_center_hip_crosshair_rects(rects: &mut Vec<crate::overlay::Rect>, width: u32, height: u32) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let cx = width as f32 * 0.5;
+    let cy = height as f32 * 0.5;
+    rects.retain(|rc| {
+        let inside_center = rc.x0 >= cx - 12.0
+            && rc.x1 <= cx + 12.0
+            && rc.y0 >= cy - 12.0
+            && rc.y1 <= cy + 12.0;
+        !inside_center
+    });
+}
+
 /// The scene with pawns and glowing 3D VFX drawn inside its reverse-Z pass, followed by Maya's first-person arms and
 /// attached 3D Gestalt weapon sharing Maya's cleared first-person reverse-Z depth buffer (lanes H6-SKIN, H-PAWNS, G4).
-/// When `hide_viewmodel` is true (e.g. Inventory open), first-person arms and weapon are suppressed cleanly.
+/// When `hide_viewmodel` is true (e.g. Inventory open, Front-End menu, or magnifying scope zoom), first-person arms
+/// and weapon are suppressed cleanly.
 #[allow(clippy::too_many_arguments)]
 fn draw_world(
     device: &wgpu::Device,
@@ -14367,6 +14686,7 @@ fn draw_world(
     pawns: &mut Option<PawnLayer>,
     rerez_maya: &mut RerezMayaRenderer,
     rerez_visual: Option<RerezMayaVisual>,
+    menu_podium_avatar: Option<([f32; 3], Rotator)>,
     cooked: Option<&Path>,
 ) -> Result<(), String> {
     let mut draw_vfx = false;
@@ -14382,7 +14702,23 @@ fn draw_world(
         pawns.prepare_with_device(device, queue, encoder, vp, lighting)?;
     }
     let scene_fmt = renderer.scene_color_format();
-    rerez_maya.prepare(device, queue, encoder, scene_fmt, vp, lighting, cooked, rerez_visual);
+    if rerez_visual.is_some() {
+        rerez_maya.prepare(device, queue, encoder, scene_fmt, vp, lighting, cooked, rerez_visual);
+    } else if let Some((feet_pos, podium_rot)) = menu_podium_avatar {
+        rerez_maya.prepare_at_feet(
+            device,
+            queue,
+            encoder,
+            scene_fmt,
+            vp,
+            lighting,
+            cooked,
+            feet_pos,
+            podium_rot,
+        );
+    } else {
+        rerez_maya.ready_to_draw = false;
+    }
     let draw_rerez = rerez_maya.ready_to_draw;
     if pawns.is_some() || draw_vfx || draw_rerez {
         let vfx_ref = vfx_renderer.as_ref();
@@ -14422,17 +14758,47 @@ fn draw_world(
         );
     }
     if !hide_viewmodel {
+        let weapon_family = weapons
+            .as_ref()
+            .map(LoadoutVisuals::active_family)
+            .unwrap_or(WeaponFamily::Pistol);
         if let Some(arms) = arms.as_mut() {
+            // WE-INT Locked-Rig ADS / Melee / Grenade: compose `ads_rig_camera_offset` into
+            // `ArmsLayer`'s camera-space root offset BEFORE skinning and BEFORE extracting
+            // `R_Weapon_Bone`, while keeping `LoadoutVisuals::combat_pose` neutral whenever an
+            // arms rig drives `R_Weapon_Bone` so Maya's hands AND weapon move rigidly as ONE
+            // locked unit with zero hand detachment.
+            let pose = combat_viewmodel_pose.sanitized();
+            let locked_arms_feel = if pose.is_neutral() {
+                feel_offset
+            } else {
+                let (dpos, drot) = crate::viewmodel::ads_rig_camera_offset(weapon_family, pose);
+                let ads_damp = (1.0 - 0.8 * pose.ads_blend).clamp(0.2, 1.0);
+                let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+                (
+                    [
+                        clean(feel_offset.0[0]) * ads_damp + dpos[0],
+                        clean(feel_offset.0[1]) * ads_damp + dpos[1],
+                        clean(feel_offset.0[2]) * ads_damp + dpos[2],
+                    ],
+                    [
+                        clean(feel_offset.1[0]) * ads_damp + drot[0],
+                        clean(feel_offset.1[1]) * ads_damp + drot[1],
+                        clean(feel_offset.1[2]) * ads_damp + drot[2],
+                    ],
+                )
+            };
+            arms.set_feel_offset(locked_arms_feel);
             arms.encode(device, queue, encoder, target, size, lighting)?;
         }
         if let Some(weapons) = weapons.as_mut() {
             let bone = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::weapon_attachment);
             let native_arms = arms.as_ref().is_some_and(crate::anim::arms::ArmsLayer::has_native_clips);
-            // WD1 Viewmodel Wiring Rule (PR #1126 review): apply non-neutral `combat_pose` on
-            // `LoadoutVisuals` ONLY for camera-fallback (`bone.is_none()`) or native `.upk`
-            // AnimSequence arms (`native_arms`); keep neutral when procedural IK arms drive `bone`
-            // so the offset is never double-applied.
-            if bone.is_none() || native_arms {
+            // Apply `combat_pose` directly on `LoadoutVisuals` ONLY when no arms rig drives
+            // `R_Weapon_Bone` (`bone.is_none()`). When arms are present (native `.upk` or
+            // procedural IK), `ArmsLayer` has already moved the entire arms+weapon rig rigidly
+            // together, so `weapons` stays neutral (`0.0, 0.0, 0.0`) with zero detached hands.
+            if bone.is_none() {
                 weapons.set_combat_pose(
                     combat_viewmodel_pose.ads_blend,
                     combat_viewmodel_pose.melee_t,
@@ -14925,8 +15291,14 @@ impl Drawer for PlayDrawer {
         self.hud_skill_class = snapshot.hud_skill_class.clone();
         self.effective_fov_deg = snapshot.effective_fov_deg;
         self.grenade_counts = snapshot.grenade_counts;
+        self.scope_overlay = snapshot.scope_overlay;
+        self.hide_viewmodel_for_scope = snapshot.hide_viewmodel_for_scope;
+        self.hide_hip_crosshair = snapshot.hide_hip_crosshair;
+        self.menu_podium_avatar = snapshot.menu_podium_avatar;
         if let Some(ui) = self.ui.as_mut() {
             ui.set_hud_skill_class_overlay(self.hud_skill_class.clone());
+            ui.set_front_end_open(self.front_end_menu.is_some());
+            ui.set_hide_hip_crosshair(self.hide_hip_crosshair);
         }
         if let Some(bridge) = self.action_bridge.as_ref() {
             if let Some(hunter) = bridge.take_selected_vault_hunter()
@@ -15157,7 +15529,8 @@ impl Drawer for PlayDrawer {
         } else {
             self.inv_presentation.backdrop_for_tab(None, wants_inv_3d)
         };
-        let hide_viewmodel = self.front_end_menu.is_some()
+        let hide_viewmodel = self.hide_viewmodel_for_scope
+            || self.front_end_menu.is_some()
             || self.inventory_ui.is_some()
             || self.vendor_ui.is_some()
             || self.pause_menu.is_some()
@@ -15190,6 +15563,7 @@ impl Drawer for PlayDrawer {
             &mut self.pawns,
             &mut self.rerez_maya,
             self.rerez_visual,
+            self.menu_podium_avatar,
             self.cooked.as_deref(),
         )?;
         if wants_inv_3d
@@ -15470,6 +15844,9 @@ impl Drawer for PlayDrawer {
                     !bl2_hud_ready,
                     &vp,
                 );
+                if self.hide_hip_crosshair {
+                    strip_center_hip_crosshair_rects(&mut r, size.0, size.1);
+                }
                 if !self.enemy_health_bars.is_empty() {
                     r.extend(crate::overlay::rects_enemy_health_bars(
                         size.0,
@@ -15490,6 +15867,9 @@ impl Drawer for PlayDrawer {
                     r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
                 }
                 let mut wd3 = OverlayRenderer::new();
+                if let Some(ref scope) = self.scope_overlay {
+                    wd3.push_scope_overlay(size, scope);
+                }
                 if let Some(ref mm) = self.minimap {
                     wd3.push_minimap(size, mm);
                 }

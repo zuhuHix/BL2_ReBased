@@ -51,7 +51,7 @@ use std::path::PathBuf;
 pub const USAGE: &str = "usage: ow-host --game <Borderlands 2 install folder> [--window | --frames N [--time-limit S]] [--no-vsync]\n       \
                          [--map NAME [--size WxH] [--screenshot PATH]]\n       \
                          ow-host --game <Borderlands 2 install folder> --walk\n       \
-                         ow-host --game <Borderlands 2 install folder> --map NAME --play [--play-script FILE] [--weapon FILE] [--roll-gun QUERY]... [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-ui] [--no-world] [--fov DEG] [--save-slot N] [--front-end] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
+                         ow-host --game <Borderlands 2 install folder> [--map NAME] --play [--play-script FILE] [--weapon FILE] [--roll-gun QUERY]... [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-ui] [--no-world] [--fov DEG] [--save-slot N] [--front-end] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
                          ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE] [--roll-gun QUERY]... [--ui-swf FILE]... [--no-world] [--save-slot N] [--front-end]\n       \
                          ow-host --slice-gate [--cooked DIR | --game DIR] [--windowed [--size WxH] [--no-vsync]] [--past-errors] [--ui-swf FILE]...\n       \
                          ow-host --headless-probe";
@@ -383,7 +383,11 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     if !slice_gate && (cooked.is_some() || windowed || past_errors) {
         return Err("--cooked, --windowed and --past-errors need --slice-gate".into());
     }
-    if map.is_none() && (screenshot.is_some() || (size.is_some() && !slice_gate)) {
+    let implicit_front_end_map = play && front_end && map.is_none();
+    if map.is_none()
+        && !implicit_front_end_map
+        && (screenshot.is_some() || (size.is_some() && !slice_gate))
+    {
         return Err("--size and --screenshot need --map".into());
     }
     if probe {
@@ -454,7 +458,12 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
         return Ok(Command::Walk { game });
     }
     if play || play_script.is_some() {
-        let map = map.ok_or("--play and --play-script need --map")?;
+        let map = map
+            .or_else(|| {
+                (play && front_end)
+                    .then(|| crate::pause_movie::FRONT_END_MENU_MAP_NAME.to_string())
+            })
+            .ok_or("--play and --play-script need --map")?;
         if window || frames.is_some() || time_limit.is_some() {
             return Err("--play runs until it is closed or its script ends: no --window, --frames or --time-limit".into());
         }
@@ -897,6 +906,45 @@ mod tests {
         ] {
             assert!(p(bad).is_err(), "{bad:?} was accepted");
         }
+    }
+
+    #[test]
+    fn front_end_play_defaults_map_to_menumap_and_honors_explicit_map() {
+        assert_eq!(
+            p(&["--game", "X", "--play", "--front-end"]),
+            Ok(Command::Play {
+                game: "X".into(),
+                map: crate::pause_movie::FRONT_END_MENU_MAP_NAME.into(),
+                script: None,
+                vsync: true,
+                size: None,
+                screenshot: None,
+                weapon: None,
+                roll_guns: Vec::new(),
+                arms: None,
+                pawns: Vec::new(),
+                world: true,
+                world_pawns: Vec::new(),
+                ui_swfs: Vec::new(),
+                no_ui: false,
+                fov_deg: crate::play::PLAY_DEFAULT_FOV_DEG,
+                save_slot: None,
+                front_end: true,
+            })
+        );
+        assert!(matches!(
+            p(&[
+                "--game", "X", "--play", "--front-end", "--size", "1280x720", "--screenshot",
+                "menu.png",
+            ]),
+            Ok(Command::Play { ref map, front_end: true, size: Some((1280, 720)), screenshot: Some(_), .. })
+                if map == crate::pause_movie::FRONT_END_MENU_MAP_NAME
+        ));
+        assert!(matches!(
+            p(&["--game", "X", "--map", "Sanctuary_P", "--play", "--front-end"]),
+            Ok(Command::Play { ref map, front_end: true, .. }) if map == "Sanctuary_P"
+        ));
+        assert!(p(&["--game", "X", "--play"]).is_err());
     }
 
     #[test]
