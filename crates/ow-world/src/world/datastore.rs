@@ -1414,7 +1414,7 @@ fn int_data_type(space: &ow_object::heap::ObjectSpace, data: &Value, unit: &str)
         return Err(fill_error(unit, format!("SettingsData.Type is not a byte of {DATA_TYPE_ENUM}")));
     };
     let layout = space.classes.enum_layout(e).ok_or_else(|| fill_error(unit, "the enum of Type is undefined".to_string()))?;
-    if layout.path().as_str() != DATA_TYPE_ENUM {
+    if !layout.path().as_str().eq_ignore_ascii_case(DATA_TYPE_ENUM) {
         return Err(fill_error(unit, format!("SettingsData.Type names {}, not {DATA_TYPE_ENUM}", layout.path().as_str())));
     }
     let at = layout.values().iter().position(|n| space.names.text(*n) == INT_DATA_TYPE);

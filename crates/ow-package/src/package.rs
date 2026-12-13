@@ -113,7 +113,9 @@ pub struct Package {
 }
 
 impl Package {
-    /// Reads, decodes and parses the package file at `path` (C++ `Package::load`).
+    /// Reads, decodes and parses the package file at `path` (C++ `Package::load`), recovering canonical mixed-case
+    /// package names when a lowercase file stem (as on Linux Aspyr installs) matches a mixed-case NameTable entry or
+    /// known UE3/BL2 core script package.
     pub fn load(path: &Path) -> Result<Arc<Package>, PackageError> {
         let raw = std::fs::read(path).map_err(|_| PackageError::Open)?;
         let source = lexically_normal(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
@@ -121,7 +123,9 @@ impl Package {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        Package::from_bytes(source, name, &raw).map(Arc::new)
+        let mut pkg = Package::from_bytes(source, name, &raw)?;
+        pkg.name = canonicalize_package_name(&pkg.name, &pkg.names);
+        Ok(Arc::new(pkg))
     }
 
     /// Decodes `raw` (a package file's bytes) with `ow_container::decode_package` and parses the result.
@@ -312,6 +316,48 @@ pub(crate) fn lexically_normal(path: &Path) -> PathBuf {
         out.push(".");
     }
     PathBuf::from(out)
+}
+
+/// Well-known UE3 / Borderlands 2 core script package stems used as a fallback when a lowercase filename stem
+/// (such as on Linux Aspyr installs) has no mixed-case match in the package's NameTable.
+const CANONICAL_CORE_PACKAGE_NAMES: &[(&str, &str)] = &[
+    ("core", "Core"),
+    ("engine", "Engine"),
+    ("willowgame", "WillowGame"),
+    ("gearboxframework", "GearboxFramework"),
+    ("gameframework", "GameFramework"),
+    ("gfxui", "GFxUI"),
+    ("akaudio", "AkAudio"),
+    ("ipdrv", "IpDrv"),
+    ("onlinesubsystemsteamworks", "OnlineSubsystemSteamworks"),
+    ("onlinesubsystempc", "OnlineSubsystemPC"),
+];
+
+/// Recovers a canonical mixed-case package name for a lowercase file stem (such as Linux Aspyr `.upk` files
+/// `engine.upk`, `core.upk`, `willowgame.upk`, `sanctuary_p.upk`).
+///
+/// - If `stem` already contains any ASCII uppercase letter (e.g. `"Engine"`, `"Sanctuary_P"` on Windows), returns
+///   `stem` unchanged.
+/// - Otherwise searches `names` (the package's NameTable) for the first entry matching `stem` ignoring ASCII case
+///   that contains at least one ASCII uppercase letter.
+/// - If none is found, checks the well-known UE3/BL2 core script package fallback table.
+/// - Otherwise returns `stem` unchanged so synthetic lowercase test packages keep their stem.
+pub fn canonicalize_package_name(stem: &str, names: &[String]) -> String {
+    if stem.is_empty() || stem.bytes().any(|b| b.is_ascii_uppercase()) {
+        return stem.to_string();
+    }
+    if let Some(found) = names
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case(stem) && n.bytes().any(|b| b.is_ascii_uppercase()))
+    {
+        return found.clone();
+    }
+    for &(lower, canonical) in CANONICAL_CORE_PACKAGE_NAMES {
+        if stem == lower {
+            return canonical.to_string();
+        }
+    }
+    stem.to_string()
 }
 
 fn starts_with_folded(text: &str, prefix: &str) -> bool {
@@ -641,6 +687,79 @@ mod tests {
     fn load_reports_an_unreadable_file() {
         let missing = Path::new("this-file-does-not-exist.upk");
         assert_eq!(Package::load(missing), Err(PackageError::Open));
+    }
+
+    #[test]
+    fn canonicalize_package_name_recovers_mixed_case_stems() {
+        let names = |list: &[&str]| list.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        // Mixed-case stems (Windows installs) are returned untouched even if names holds different casing.
+        assert_eq!(
+            canonicalize_package_name("Engine", &names(&["ENGINE", "Engine"])),
+            "Engine"
+        );
+        assert_eq!(
+            canonicalize_package_name("Sanctuary_P", &names(&["SANCTUARY_P"])),
+            "Sanctuary_P"
+        );
+        assert_eq!(canonicalize_package_name("", &names(&["Engine"])), "");
+
+        // Lowercase stems recover their first mixed-case match from the NameTable.
+        assert_eq!(
+            canonicalize_package_name("sanctuary_p", &names(&["None", "sanctuary_p", "Sanctuary_P"])),
+            "Sanctuary_P"
+        );
+        assert_eq!(
+            canonicalize_package_name("menumap", &names(&["None", "MenuMap"])),
+            "MenuMap"
+        );
+        assert_eq!(
+            canonicalize_package_name("engine", &names(&["None", "Engine"])),
+            "Engine"
+        );
+
+        // Lowercase core script packages fall back to the known canonical table when absent from NameTable.
+        for &(lower, canonical) in CANONICAL_CORE_PACKAGE_NAMES {
+            assert_eq!(canonicalize_package_name(lower, &names(&["None"])), canonical);
+        }
+
+        // Unknown lowercase stems (synthetic test fixtures) stay untouched.
+        assert_eq!(canonicalize_package_name("foo", &names(&["None", "foo"])), "foo");
+        assert_eq!(canonicalize_package_name("synthetic", &names(&["None"])), "synthetic");
+    }
+
+    #[test]
+    fn load_canonicalizes_lowercase_aspyr_file_stems() {
+        let folder = std::env::temp_dir().join(format!("ow-package-aspyr-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+
+        // 1. Lowercase map stem whose NameTable carries its canonical mixed-case name.
+        let mut map_pkg = crate::testkit::PackageBuilder::new_empty();
+        map_pkg.name("Sanctuary_P");
+        map_pkg.add_export(0, "TheWorld", vec![]);
+        let map_path = folder.join("sanctuary_p.upk");
+        std::fs::write(&map_path, map_pkg.build()).unwrap();
+        let loaded_map = Package::load(&map_path).unwrap();
+        assert_eq!(loaded_map.name, "Sanctuary_P");
+
+        // 2. Lowercase core script stem without mixed-case self-entry uses fallback table.
+        let mut eng_pkg = crate::testkit::PackageBuilder::new_empty();
+        eng_pkg.add_export(0, "Texture2D", vec![]);
+        let eng_path = folder.join("engine.upk");
+        std::fs::write(&eng_path, eng_pkg.build()).unwrap();
+        let loaded_eng = Package::load(&eng_path).unwrap();
+        assert_eq!(loaded_eng.name, "Engine");
+
+        // 3. Synthetic lowercase stem stays untouched.
+        let mut synth_pkg = crate::testkit::PackageBuilder::new_empty();
+        synth_pkg.add_export(0, "Obj", vec![]);
+        let synth_path = folder.join("foo.upk");
+        std::fs::write(&synth_path, synth_pkg.build()).unwrap();
+        let loaded_synth = Package::load(&synth_path).unwrap();
+        assert_eq!(loaded_synth.name, "foo");
+
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
