@@ -14,7 +14,7 @@
 //! - `ow_mission::interactive::PLAYER_INTERACTION_DISTANCE` (`350 uu`)
 //! - `crate::inventory_movie::status_tabs::{MissionLogTabView, MissionEntryView, MissionObjectiveView, MapLandmarkView}`
 //! - `crate::hud_movie::{MissionTrackerState, MissionTrackerLine}`
-//! - `crate::anim::pawns::{WorldPawnSnapshot, PawnRole, PawnPoseState}`
+//! - `crate::anim::pawns::{EnemyAnimClipKind, WorldPawnSnapshot, PawnRole, PawnPoseState}`
 //!
 //! **Verification status (`AGENTS.md` rule 7):**
 //! - Every host stand-in rule in this module is **UNVERIFIED** in the running game:
@@ -49,7 +49,7 @@ use ow_core::num::{
 use ow_core::units::Rotator;
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
 
-use crate::anim::pawns::{PawnPoseState, PawnRole, WorldPawnSnapshot};
+use crate::anim::pawns::{EnemyAnimClipKind, PawnPoseState, PawnRole, WorldPawnSnapshot};
 use crate::frame::{HALF_TURN, normalize_axis, rotator_axes};
 use crate::hud_movie::{MissionTrackerLine, MissionTrackerState};
 use crate::inventory_movie::status_tabs::{
@@ -206,6 +206,65 @@ const PATROL_OSCILLATION_RAD_PER_SEC: f64 = 1.1;
 
 /// Minimum standoff distance in XY for [`EnemyAiBehavior::RusherChase`] (`UNVERIFIED` host stand-in).
 pub const DEFAULT_RUSHER_STANDOFF_UU: f64 = 90.0;
+
+/// Default horizontal aggro radius in Unreal units for dynamic combat AI (`UNVERIFIED` host stand-in;
+/// `COMBAT_RANGE.md` records `768 uu` proximity notice and `4665.625 uu` den threat radius).
+pub const DEFAULT_AI_AGGRO_RADIUS_UU: f64 = 1800.0;
+
+/// Default close-melee start distance in Unreal units (`UNVERIFIED` host stand-in;
+/// `NATIVE_AI_LEAP_THROW.md` 2.1 lists `0..320 uu` for regular Bullymongs, `0..384 uu` for adults/slingers).
+pub const DEFAULT_MELEE_RANGE_UU: f64 = 320.0;
+
+/// Default melee windup duration in seconds before the strike hit window opens (`UNVERIFIED` host stand-in;
+/// `COMBAT_RANGE.md` notes damage `0.41 s` after swing start).
+pub const DEFAULT_MELEE_WINDUP_SEC: f32 = 0.41;
+
+/// Default melee strike active/follow-through window duration in seconds (`UNVERIFIED` host stand-in).
+pub const DEFAULT_MELEE_STRIKE_SEC: f32 = 0.35;
+
+/// Default Bullymong run chase speed in Unreal units per second (`UNVERIFIED` host stand-in;
+/// `COMBAT_RANGE.md` acceptance row 10: regular/psycho `400 uu/s` stand-in, adult/slinger `500 uu/s`, baby `300 uu/s`).
+pub const DEFAULT_BULLYMONG_RUN_SPEED_UU_PER_SEC: f64 = 400.0;
+
+/// Minimum horizontal distance in Unreal units for a Bullymong leap (`NATIVE_AI_LEAP_THROW.md` 2.1:
+/// `1024..2048 uu` band for adult/regular; `UNVERIFIED` in game).
+pub const BULLYMONG_LEAP_MIN_RANGE_UU: f64 = 1024.0;
+
+/// Maximum horizontal distance in Unreal units for a Bullymong leap (`NATIVE_AI_LEAP_THROW.md` 2.1;
+/// `UNVERIFIED` in game).
+pub const BULLYMONG_LEAP_MAX_RANGE_UU: f64 = 2048.0;
+
+/// Default total leap duration (launch + flight) in seconds (`UNVERIFIED` host stand-in;
+/// `NATIVE_AI_LEAP_THROW.md` 3.1: `0.833 s` launch + ~`0.8 s` flight).
+pub const DEFAULT_LEAP_DURATION_SEC: f32 = 1.65;
+
+/// Default cooldown in seconds between Bullymong leaps (`UNVERIFIED` host stand-in; stock AI data has
+/// no `TimedReset` cooldown and spaces leaps via weighted draw + `AIResource_Leap`).
+pub const DEFAULT_LEAP_COOLDOWN_SEC: f32 = 6.0;
+
+/// Minimum horizontal distance in Unreal units for a Bullymong rock throw (`NATIVE_AI_LEAP_THROW.md` 2.1:
+/// adult `512..3072 uu`; `UNVERIFIED` in game).
+pub const BULLYMONG_THROW_MIN_RANGE_UU: f64 = 512.0;
+
+/// Maximum horizontal distance in Unreal units for a Bullymong rock throw (`NATIVE_AI_LEAP_THROW.md` 2.1;
+/// `UNVERIFIED` in game).
+pub const BULLYMONG_THROW_MAX_RANGE_UU: f64 = 3072.0;
+
+/// Clip time in seconds when a thrown rock releases (`NATIVE_AI_LEAP_THROW.md` 4.1: `1.064 s` on
+/// `Attack_ThrowRock_var1` at 1.25 play rate; `UNVERIFIED` in game).
+pub const DEFAULT_THROW_ROCK_RELEASE_SEC: f32 = 1.064;
+
+/// Total duration in seconds of a rock-throw attack (`NATIVE_AI_LEAP_THROW.md` 4.1: `1.733 s` clip end;
+/// `UNVERIFIED` in game).
+pub const DEFAULT_THROW_ROCK_DURATION_SEC: f32 = 1.733;
+
+/// Default cooldown in seconds between Bullymong rock throws (`UNVERIFIED` host stand-in; stock AI data
+/// spaces throws via weighted draw + `AIResource_Throw`).
+pub const DEFAULT_THROW_ROCK_COOLDOWN_SEC: f32 = 5.0;
+
+/// Default death animation duration in seconds before transitioning from [`EnemyBehaviorPhase::Dying`]
+/// to [`EnemyBehaviorPhase::Dead`] (`UNVERIFIED` host stand-in).
+pub const DEFAULT_DEATH_ANIM_DURATION_SEC: f32 = 1.4;
 
 /// Maximum per-level scaling exponent used by [`SanctuaryRangeCombatState::spawn_map_encounters`] (`UNVERIFIED`).
 const MAX_ENCOUNTER_SCALE_LEVEL: u8 = 80;
@@ -1185,6 +1244,44 @@ pub enum EnemyAiBehavior {
     Patrol,
 }
 
+/// Dynamic enemy encounter combat AI phase (`UNVERIFIED` host stand-in for BL2's stock AI tree;
+/// informed by `docs/verification/NATIVE_AI_LEAP_THROW.md` and `docs/verification/COMBAT_RANGE.md`).
+///
+/// AI-assisted (Antigravity / Gemini).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EnemyBehaviorPhase {
+    #[default]
+    Idle,
+    Chasing,
+    MeleeWindup,
+    MeleeStrike,
+    Leaping,
+    ThrowingRock,
+    Staggered,
+    PhaselockLifted,
+    Dying,
+    Dead,
+}
+
+/// Maps an [`EnemyBehaviorPhase`] onto the corresponding [`EnemyAnimClipKind`] for skeletal
+/// `AnimSequence` playback (`UNVERIFIED` host mapping).
+///
+/// AI-assisted (Antigravity / Gemini).
+pub const fn enemy_anim_clip(phase: EnemyBehaviorPhase) -> EnemyAnimClipKind {
+    match phase {
+        EnemyBehaviorPhase::Idle => EnemyAnimClipKind::Idle,
+        EnemyBehaviorPhase::Chasing => EnemyAnimClipKind::Run,
+        EnemyBehaviorPhase::MeleeWindup => EnemyAnimClipKind::MeleeWindup,
+        EnemyBehaviorPhase::MeleeStrike => EnemyAnimClipKind::MeleeStrike,
+        EnemyBehaviorPhase::Leaping => EnemyAnimClipKind::Leap,
+        EnemyBehaviorPhase::ThrowingRock => EnemyAnimClipKind::ThrowRock,
+        EnemyBehaviorPhase::Staggered => EnemyAnimClipKind::HitStagger,
+        EnemyBehaviorPhase::PhaselockLifted => EnemyAnimClipKind::PhaselockLifted,
+        EnemyBehaviorPhase::Dying | EnemyBehaviorPhase::Dead => EnemyAnimClipKind::Death,
+    }
+}
+
 /// Active elemental damage-over-time state for one channel (Burn, Electrocute, or Corrode;
 /// `UNVERIFIED` host stand-in).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -1335,6 +1432,32 @@ pub fn is_headshot_hit(combatant: &SanctuaryRangeCombatant, hit_pos: [f64; 3]) -
     horiz_sq.is_finite() && horiz_sq <= max_r * max_r
 }
 
+/// Returns `true` when `hit_pos` falls within an enemy's head/critical zone: the top
+/// [`HEADSHOT_TOP_FRACTION`] (25%) of `enemy_height` above `enemy_pos[2]` and within the horizontal
+/// critical radius (`max(DEFAULT_COMBATANT_CAPSULE_RADIUS_UU, 0.30 * enemy_height)`), with strict
+/// NaN/Inf and non-positive height guards (`UNVERIFIED` host stand-in).
+///
+/// AI-assisted (Antigravity / Gemini).
+pub fn is_crit_hit_position(enemy_pos: [f32; 3], enemy_height: f32, hit_pos: [f32; 3]) -> bool {
+    if !all_finite_v3_f32(enemy_pos)
+        || !all_finite_v3_f32(hit_pos)
+        || !enemy_height.is_finite()
+        || enemy_height <= 0.0
+    {
+        return false;
+    }
+    let dz = hit_pos[2] - enemy_pos[2];
+    let head_min_dz = enemy_height * (1.0 - HEADSHOT_TOP_FRACTION as f32);
+    if !dz.is_finite() || dz < head_min_dz || dz > enemy_height + 1.0e-3 {
+        return false;
+    }
+    let dx = hit_pos[0] - enemy_pos[0];
+    let dy = hit_pos[1] - enemy_pos[1];
+    let horiz_sq = dx * dx + dy * dy;
+    let max_r = (enemy_height * 0.30).max(DEFAULT_COMBATANT_CAPSULE_RADIUS_UU as f32);
+    horiz_sq.is_finite() && horiz_sq <= max_r * max_r
+}
+
 /// One interactive firing-range combatant (`RangeTargetDummy` or hostile `RangeSkirmisher`;
 /// `UNVERIFIED` host stand-in).
 #[derive(Debug, Clone, PartialEq)]
@@ -1385,6 +1508,41 @@ pub struct SanctuaryRangeCombatant {
     pub capsule_half_height_uu: f64,
     /// Pawn collision capsule radius in Unreal units for headshot math (`UNVERIFIED`).
     pub capsule_radius_uu: f64,
+    /// Current dynamic combat AI behavior phase (`UNVERIFIED` host stand-in).
+    pub behavior_phase: EnemyBehaviorPhase,
+    /// Elapsed seconds in [`Self::behavior_phase`], used to drive skeletal combat clip time (`UNVERIFIED`).
+    pub phase_elapsed_s: f32,
+    /// Horizontal aggro detection radius in Unreal units (`UNVERIFIED` host stand-in).
+    pub aggro_radius_uu: f64,
+    /// Instantaneous chase/leap velocity vector `[vx, vy, vz]` in uu/s (`UNVERIFIED` host stand-in).
+    pub chase_velocity: [f64; 3],
+    /// Close-melee engagement range in Unreal units (`UNVERIFIED` host stand-in).
+    pub melee_range_uu: f64,
+    /// Windup duration in seconds before transitioning to [`EnemyBehaviorPhase::MeleeStrike`] (`UNVERIFIED`).
+    pub melee_windup_sec: f32,
+    /// Active strike window duration in seconds (`UNVERIFIED` host stand-in).
+    pub melee_strike_sec: f32,
+    /// Tracks whether the current strike/leap/throw phase has already delivered its hit (`UNVERIFIED`).
+    pub strike_damage_delivered: bool,
+    /// Enables Bullymong leap attacks in [`BULLYMONG_LEAP_MIN_RANGE_UU`]..=[`BULLYMONG_LEAP_MAX_RANGE_UU`] (`UNVERIFIED`).
+    pub can_leap: bool,
+    /// Enables Bullymong rock throws in [`BULLYMONG_THROW_MIN_RANGE_UU`]..=[`BULLYMONG_THROW_MAX_RANGE_UU`] (`UNVERIFIED`).
+    pub can_throw_rock: bool,
+    /// Remaining cooldown in seconds before the next leap (`UNVERIFIED` host stand-in).
+    pub leap_cooldown_sec: f32,
+    /// Cooldown duration reset after a leap finishes (`UNVERIFIED` host stand-in).
+    pub leap_cooldown_interval_sec: f32,
+    /// Remaining cooldown in seconds before the next rock throw (`UNVERIFIED` host stand-in).
+    pub throw_rock_cooldown_sec: f32,
+    /// Cooldown duration reset after a rock throw finishes (`UNVERIFIED` host stand-in).
+    pub throw_rock_cooldown_interval_sec: f32,
+    /// Elapsed seconds since entering [`EnemyBehaviorPhase::Dying`] (`UNVERIFIED` host stand-in).
+    pub death_elapsed_s: f32,
+    /// Duration of [`EnemyBehaviorPhase::Dying`] before settling in [`EnemyBehaviorPhase::Dead`] (`UNVERIFIED`).
+    pub death_duration_sec: f32,
+    /// When `true`, drives full aggro -> chase -> melee windup/strike + Bullymong leap/throw phase machine
+    /// instead of legacy ranged skirmisher cadence (`UNVERIFIED` host stand-in).
+    pub melee_combat_ai: bool,
 }
 
 impl SanctuaryRangeCombatant {
@@ -1425,6 +1583,23 @@ impl SanctuaryRangeCombatant {
             ai_phase_sec: 0.0,
             capsule_half_height_uu: DEFAULT_COMBATANT_CAPSULE_HALF_HEIGHT_UU,
             capsule_radius_uu: DEFAULT_COMBATANT_CAPSULE_RADIUS_UU,
+            behavior_phase: EnemyBehaviorPhase::Idle,
+            phase_elapsed_s: 0.0,
+            aggro_radius_uu: 0.0,
+            chase_velocity: [0.0; 3],
+            melee_range_uu: DEFAULT_MELEE_RANGE_UU,
+            melee_windup_sec: DEFAULT_MELEE_WINDUP_SEC,
+            melee_strike_sec: DEFAULT_MELEE_STRIKE_SEC,
+            strike_damage_delivered: false,
+            can_leap: false,
+            can_throw_rock: false,
+            leap_cooldown_sec: 0.0,
+            leap_cooldown_interval_sec: DEFAULT_LEAP_COOLDOWN_SEC,
+            throw_rock_cooldown_sec: 0.0,
+            throw_rock_cooldown_interval_sec: DEFAULT_THROW_ROCK_COOLDOWN_SEC,
+            death_elapsed_s: 0.0,
+            death_duration_sec: DEFAULT_DEATH_ANIM_DURATION_SEC,
+            melee_combat_ai: false,
         }
     }
 
@@ -1465,7 +1640,48 @@ impl SanctuaryRangeCombatant {
             ai_phase_sec: 0.0,
             capsule_half_height_uu: DEFAULT_COMBATANT_CAPSULE_HALF_HEIGHT_UU,
             capsule_radius_uu: DEFAULT_COMBATANT_CAPSULE_RADIUS_UU,
+            behavior_phase: EnemyBehaviorPhase::Idle,
+            phase_elapsed_s: 0.0,
+            aggro_radius_uu: DEFAULT_AI_AGGRO_RADIUS_UU,
+            chase_velocity: [0.0; 3],
+            melee_range_uu: DEFAULT_MELEE_RANGE_UU,
+            melee_windup_sec: DEFAULT_MELEE_WINDUP_SEC,
+            melee_strike_sec: DEFAULT_MELEE_STRIKE_SEC,
+            strike_damage_delivered: false,
+            can_leap: false,
+            can_throw_rock: false,
+            leap_cooldown_sec: 0.0,
+            leap_cooldown_interval_sec: DEFAULT_LEAP_COOLDOWN_SEC,
+            throw_rock_cooldown_sec: 0.0,
+            throw_rock_cooldown_interval_sec: DEFAULT_THROW_ROCK_COOLDOWN_SEC,
+            death_elapsed_s: 0.0,
+            death_duration_sec: DEFAULT_DEATH_ANIM_DURATION_SEC,
+            melee_combat_ai: false,
         }
+    }
+
+    /// Creates a dynamic melee/Bullymong enemy combatant using the full [`EnemyBehaviorPhase`] state
+    /// machine (aggro -> chase -> melee windup/strike, leap, and rock throw; `UNVERIFIED` host stand-in).
+    ///
+    /// AI-assisted (Antigravity / Gemini).
+    pub fn new_bullymong_enemy(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        location: [f64; 3],
+    ) -> Self {
+        let mut c = Self::new_hostile_skirmisher(location)
+            .with_ai_behavior(EnemyAiBehavior::RusherChase)
+            .with_move_speed(DEFAULT_BULLYMONG_RUN_SPEED_UU_PER_SEC)
+            .with_tether_radius(0.0)
+            .with_aggro_radius(2400.0)
+            .with_bullymong_abilities(true, true)
+            .with_dynamic_combat_ai(true);
+        c.id = id.into();
+        c.name = name.into();
+        c.attack_cooldown_sec = 0.0;
+        c.attack_interval_sec = 1.222;
+        c.attack_range_uu = BULLYMONG_THROW_MAX_RANGE_UU;
+        c
     }
 
     /// Opt-in builder setting maximum and current shield capacity (`UNVERIFIED` host stand-in).
@@ -1523,7 +1739,55 @@ impl SanctuaryRangeCombatant {
     /// Opt-in builder setting initial Phaselock state (`UNVERIFIED`).
     pub fn with_phaselocked(mut self, phaselocked: bool) -> Self {
         self.phaselocked = self.alive && phaselocked;
+        if self.phaselocked {
+            self.behavior_phase = EnemyBehaviorPhase::PhaselockLifted;
+            self.phase_elapsed_s = 0.0;
+            self.chase_velocity = [0.0; 3];
+            self.strike_damage_delivered = false;
+        }
         self
+    }
+
+    /// Opt-in builder enabling the full dynamic [`EnemyBehaviorPhase`] melee/leap/throw state machine
+    /// (`UNVERIFIED` host stand-in).
+    pub fn with_dynamic_combat_ai(mut self, enabled: bool) -> Self {
+        self.melee_combat_ai = enabled;
+        if enabled && self.move_speed_uu_per_sec <= 0.0 {
+            self.move_speed_uu_per_sec = DEFAULT_BULLYMONG_RUN_SPEED_UU_PER_SEC;
+        }
+        self
+    }
+
+    /// Opt-in builder setting the horizontal aggro radius in Unreal units (`UNVERIFIED`).
+    pub fn with_aggro_radius(mut self, radius_uu: f64) -> Self {
+        self.aggro_radius_uu = sanitize_non_negative_f64(radius_uu, DEFAULT_AI_AGGRO_RADIUS_UU);
+        self
+    }
+
+    /// Opt-in builder configuring melee start range, windup duration, and strike window (`UNVERIFIED`).
+    pub fn with_melee_params(mut self, range_uu: f64, windup_sec: f32, strike_sec: f32) -> Self {
+        self.melee_range_uu = sanitize_positive_f64(range_uu, DEFAULT_MELEE_RANGE_UU);
+        self.melee_windup_sec = sanitize_positive_f32(windup_sec, DEFAULT_MELEE_WINDUP_SEC);
+        self.melee_strike_sec = sanitize_positive_f32(strike_sec, DEFAULT_MELEE_STRIKE_SEC);
+        self
+    }
+
+    /// Opt-in builder enabling Bullymong leap and/or rock-throw abilities (`UNVERIFIED`).
+    pub fn with_bullymong_abilities(mut self, can_leap: bool, can_throw_rock: bool) -> Self {
+        self.can_leap = can_leap;
+        self.can_throw_rock = can_throw_rock;
+        self
+    }
+
+    /// Opt-in builder configuring death animation duration before transitioning `Dying -> Dead` (`UNVERIFIED`).
+    pub fn with_death_duration(mut self, duration_sec: f32) -> Self {
+        self.death_duration_sec = sanitize_positive_f32(duration_sec, DEFAULT_DEATH_ANIM_DURATION_SEC);
+        self
+    }
+
+    /// Resolves the current [`EnemyAnimClipKind`] for this combatant's [`Self::behavior_phase`].
+    pub const fn enemy_anim_clip(&self) -> EnemyAnimClipKind {
+        enemy_anim_clip(self.behavior_phase)
     }
 
     fn clear_active_effects(&mut self) {
@@ -1533,6 +1797,8 @@ impl SanctuaryRangeCombatant {
         self.slag_remaining_sec = 0.0;
         self.stagger_sec = 0.0;
         self.phaselocked = false;
+        self.chase_velocity = [0.0; 3];
+        self.strike_damage_delivered = false;
     }
 
     /// Sanitizes every numeric field in place so non-finite or out-of-range values never poison
@@ -1642,6 +1908,51 @@ impl SanctuaryRangeCombatant {
             self.attack_damage = 0.0;
             self.attack_range_uu = 0.0;
         }
+
+        self.phase_elapsed_s = sanitize_non_negative_f32(self.phase_elapsed_s, 0.0);
+        self.aggro_radius_uu = sanitize_non_negative_f64(
+            self.aggro_radius_uu,
+            if self.hostile {
+                DEFAULT_AI_AGGRO_RADIUS_UU
+            } else {
+                0.0
+            },
+        );
+        self.chase_velocity = sanitize_v3(self.chase_velocity, [0.0; 3]);
+        self.melee_range_uu = sanitize_positive_f64(self.melee_range_uu, DEFAULT_MELEE_RANGE_UU);
+        self.melee_windup_sec =
+            sanitize_positive_f32(self.melee_windup_sec, DEFAULT_MELEE_WINDUP_SEC);
+        self.melee_strike_sec =
+            sanitize_positive_f32(self.melee_strike_sec, DEFAULT_MELEE_STRIKE_SEC);
+        self.leap_cooldown_interval_sec =
+            sanitize_positive_f32(self.leap_cooldown_interval_sec, DEFAULT_LEAP_COOLDOWN_SEC);
+        self.leap_cooldown_sec = sanitize_non_negative_f32(self.leap_cooldown_sec, 0.0);
+        self.throw_rock_cooldown_interval_sec = sanitize_positive_f32(
+            self.throw_rock_cooldown_interval_sec,
+            DEFAULT_THROW_ROCK_COOLDOWN_SEC,
+        );
+        self.throw_rock_cooldown_sec = sanitize_non_negative_f32(self.throw_rock_cooldown_sec, 0.0);
+        self.death_duration_sec =
+            sanitize_positive_f32(self.death_duration_sec, DEFAULT_DEATH_ANIM_DURATION_SEC);
+        self.death_elapsed_s = sanitize_non_negative_f32(self.death_elapsed_s, 0.0);
+        if !self.alive {
+            if !matches!(
+                self.behavior_phase,
+                EnemyBehaviorPhase::Dying | EnemyBehaviorPhase::Dead
+            ) {
+                self.behavior_phase = EnemyBehaviorPhase::Dead;
+            }
+            self.chase_velocity = [0.0; 3];
+            self.strike_damage_delivered = false;
+        } else if self.phaselocked {
+            self.behavior_phase = EnemyBehaviorPhase::PhaselockLifted;
+            self.chase_velocity = [0.0; 3];
+            self.strike_damage_delivered = false;
+        } else if self.stagger_sec > 0.0 {
+            self.behavior_phase = EnemyBehaviorPhase::Staggered;
+            self.chase_velocity = [0.0; 3];
+            self.strike_damage_delivered = false;
+        }
         self
     }
 
@@ -1724,6 +2035,24 @@ impl SanctuaryRangeCombatant {
             })
             .with_visible(self.alive)
     }
+
+    /// Emits a [`WorldPawnSnapshot`] carrying the resolved [`EnemyAnimClipKind`] and playback time
+    /// for this combatant's current [`Self::behavior_phase`], keeping the corpse visible while
+    /// [`EnemyBehaviorPhase::Dying`] plays out (`UNVERIFIED` host mapping).
+    pub fn to_animated_pawn_snapshot(&self) -> WorldPawnSnapshot {
+        let mut snap = self.to_pawn_snapshot();
+        let clip_time = if matches!(
+            self.behavior_phase,
+            EnemyBehaviorPhase::Dying | EnemyBehaviorPhase::Dead
+        ) {
+            self.death_elapsed_s
+        } else {
+            self.phase_elapsed_s
+        };
+        snap = snap.with_enemy_clip(self.enemy_anim_clip(), clip_time);
+        snap.visible = Some(self.alive || self.behavior_phase == EnemyBehaviorPhase::Dying);
+        snap
+    }
 }
 
 /// Manages interactive Sanctuary firing-range targets and optional hostile skirmishers (`UNVERIFIED`
@@ -1805,8 +2134,9 @@ impl SanctuaryRangeCombatState {
         self.enemy_health_bars()
     }
 
-    /// Sets or clears Phaselock on an alive combatant by `actor_id`, pausing its locomotion and
-    /// attacks while active (`UNVERIFIED` host stand-in). Returns `true` if a live combatant matched.
+    /// Sets or clears Phaselock on an alive combatant by `actor_id`, interrupting any active attack
+    /// and pausing its locomotion and attacks while active (`UNVERIFIED` host stand-in). Returns
+    /// `true` if a live combatant matched.
     pub fn set_phaselocked(&mut self, actor_id: &str, phaselocked: bool) -> bool {
         let Some(target) = self
             .combatants
@@ -1817,8 +2147,50 @@ impl SanctuaryRangeCombatState {
         };
         if target.phaselocked != phaselocked {
             target.phaselocked = phaselocked;
+            if phaselocked {
+                target.behavior_phase = EnemyBehaviorPhase::PhaselockLifted;
+                target.phase_elapsed_s = 0.0;
+                target.chase_velocity = [0.0; 3];
+                target.strike_damage_delivered = false;
+            } else if target.behavior_phase == EnemyBehaviorPhase::PhaselockLifted {
+                target.behavior_phase = if target.is_staggered() {
+                    EnemyBehaviorPhase::Staggered
+                } else {
+                    EnemyBehaviorPhase::Idle
+                };
+                target.phase_elapsed_s = 0.0;
+            }
             self.bump_revision();
         }
+        true
+    }
+
+    /// Triggers a hit-stagger interrupt on an alive, non-Phaselocked combatant by `actor_id`,
+    /// cancelling any in-progress melee windup, strike, leap, or rock throw (`UNVERIFIED` host
+    /// stand-in). Returns `true` when the combatant was staggered.
+    ///
+    /// AI-assisted (Antigravity / Gemini).
+    pub fn notify_enemy_hit_stagger(&mut self, actor_id: &str, duration_sec: f32) -> bool {
+        if !duration_sec.is_finite() || duration_sec <= 0.0 {
+            return false;
+        }
+        let Some(target) = self
+            .combatants
+            .iter_mut()
+            .find(|c| c.alive && c.id == actor_id)
+        else {
+            return false;
+        };
+        if target.phaselocked {
+            return false;
+        }
+        let clean_dur = duration_sec.min(MAX_DOT_DURATION_SEC);
+        target.stagger_sec = target.stagger_sec.max(clean_dur).min(MAX_DOT_DURATION_SEC);
+        target.behavior_phase = EnemyBehaviorPhase::Staggered;
+        target.phase_elapsed_s = 0.0;
+        target.chase_velocity = [0.0; 3];
+        target.strike_damage_delivered = false;
+        self.bump_revision();
         true
     }
 
@@ -2018,6 +2390,9 @@ impl SanctuaryRangeCombatState {
             target.hp = 0.0;
             target.shield = 0.0;
             target.clear_active_effects();
+            target.behavior_phase = EnemyBehaviorPhase::Dying;
+            target.phase_elapsed_s = 0.0;
+            target.death_elapsed_s = 0.0;
             let spawn_loot_drop = !target.loot_dropped;
             target.loot_dropped = true;
             Some(RangeKillEvent {
@@ -2033,6 +2408,12 @@ impl SanctuaryRangeCombatState {
                     .stagger_sec
                     .max(DEFAULT_HEADSHOT_STAGGER_SEC)
                     .min(MAX_DOT_DURATION_SEC);
+                if !target.phaselocked {
+                    target.behavior_phase = EnemyBehaviorPhase::Staggered;
+                    target.phase_elapsed_s = 0.0;
+                    target.chase_velocity = [0.0; 3];
+                    target.strike_damage_delivered = false;
+                }
             }
             None
         };
@@ -2108,7 +2489,25 @@ impl SanctuaryRangeCombatState {
         let mut state_mutated = false;
 
         for c in &mut self.combatants {
-            if !c.alive || !all_finite_v3(c.location) {
+            if !all_finite_v3(c.location) {
+                continue;
+            }
+            if !c.alive {
+                c.chase_velocity = [0.0; 3];
+                if c.behavior_phase == EnemyBehaviorPhase::Dying {
+                    let dur = sanitize_positive_f32(
+                        c.death_duration_sec,
+                        DEFAULT_DEATH_ANIM_DURATION_SEC,
+                    );
+                    let prev = sanitize_non_negative_f32(c.death_elapsed_s, 0.0);
+                    let next = prev + step_dt;
+                    c.death_elapsed_s = next;
+                    c.phase_elapsed_s = next;
+                    if next >= dur {
+                        c.behavior_phase = EnemyBehaviorPhase::Dead;
+                        state_mutated = true;
+                    }
+                }
                 continue;
             }
 
@@ -2219,20 +2618,332 @@ impl SanctuaryRangeCombatState {
                 false
             };
 
-            if !c.hostile && c.ai_behavior == EnemyAiBehavior::StationaryDummy {
-                continue;
-            }
-
-            // 6. Phaselock pauses locomotion and hostile attacks completely.
+            // 6. Phaselock pauses locomotion and hostile attacks completely (and suspends combat phases).
             if c.phaselocked {
+                c.behavior_phase = EnemyBehaviorPhase::PhaselockLifted;
+                c.phase_elapsed_s = sanitize_non_negative_f32(c.phase_elapsed_s, 0.0) + step_dt;
+                c.chase_velocity = [0.0; 3];
+                c.strike_damage_delivered = false;
                 continue;
             }
 
-            // 7. Bounded patrol / strafe / chase locomotion when engaged and not staggered.
-            if !staggered_this_step
-                && player_alive
-                && c.ai_behavior != EnemyAiBehavior::StationaryDummy
-            {
+            if staggered_this_step {
+                c.chase_velocity = [0.0; 3];
+                c.strike_damage_delivered = false;
+                if c.stagger_sec > 0.0 {
+                    c.behavior_phase = EnemyBehaviorPhase::Staggered;
+                    c.phase_elapsed_s = sanitize_non_negative_f32(c.phase_elapsed_s, 0.0) + step_dt;
+                } else {
+                    c.behavior_phase = EnemyBehaviorPhase::Idle;
+                    c.phase_elapsed_s = 0.0;
+                }
+                continue;
+            }
+
+            if !c.hostile && c.ai_behavior == EnemyAiBehavior::StationaryDummy {
+                c.behavior_phase = EnemyBehaviorPhase::Idle;
+                c.phase_elapsed_s = sanitize_non_negative_f32(c.phase_elapsed_s, 0.0) + step_dt;
+                c.chase_velocity = [0.0; 3];
+                continue;
+            }
+
+            // Decay Bullymong leap and rock-throw cooldown timers while active.
+            if c.leap_cooldown_sec.is_finite() && c.leap_cooldown_sec > 0.0 {
+                c.leap_cooldown_sec = (c.leap_cooldown_sec - step_dt).max(0.0);
+            } else {
+                c.leap_cooldown_sec = 0.0;
+            }
+            if c.throw_rock_cooldown_sec.is_finite() && c.throw_rock_cooldown_sec > 0.0 {
+                c.throw_rock_cooldown_sec = (c.throw_rock_cooldown_sec - step_dt).max(0.0);
+            } else {
+                c.throw_rock_cooldown_sec = 0.0;
+            }
+
+            // 6b. Dynamic enemy combat phase state machine (aggro -> chase -> melee windup/strike,
+            //     Bullymong leap & rock throw with cooldowns; UNVERIFIED host stand-in).
+            if c.hostile && c.melee_combat_ai {
+                let Some(dist) = distance_v3(c.location, player_loc) else {
+                    c.chase_velocity = [0.0; 3];
+                    continue;
+                };
+                let dx = player_loc[0] - c.location[0];
+                let dy = player_loc[1] - c.location[1];
+                let horiz_sq = dx * dx + dy * dy;
+                let horiz = if horiz_sq.is_finite() && horiz_sq > 0.0 {
+                    sqrt_f64(horiz_sq)
+                } else {
+                    0.0
+                };
+                let aggro_radius = sanitize_non_negative_f64(
+                    c.aggro_radius_uu,
+                    DEFAULT_AI_AGGRO_RADIUS_UU,
+                );
+                if !player_alive || dist > aggro_radius {
+                    if c.behavior_phase != EnemyBehaviorPhase::Idle {
+                        c.behavior_phase = EnemyBehaviorPhase::Idle;
+                        c.phase_elapsed_s = 0.0;
+                    } else {
+                        c.phase_elapsed_s =
+                            sanitize_non_negative_f32(c.phase_elapsed_s, 0.0) + step_dt;
+                    }
+                    c.chase_velocity = [0.0; 3];
+                    c.strike_damage_delivered = false;
+                    continue;
+                }
+
+                // Face player horizontally while aggroed.
+                if horiz_sq.is_finite() && horiz_sq > 1.0e-8 {
+                    let yaw = atan2_f64(dy, dx) as f32;
+                    if yaw.is_finite() {
+                        c.yaw_rad = yaw;
+                    }
+                }
+
+                let melee_range =
+                    sanitize_positive_f64(c.melee_range_uu, DEFAULT_MELEE_RANGE_UU);
+                let windup_dur =
+                    sanitize_positive_f32(c.melee_windup_sec, DEFAULT_MELEE_WINDUP_SEC);
+                let strike_dur =
+                    sanitize_positive_f32(c.melee_strike_sec, DEFAULT_MELEE_STRIKE_SEC);
+                let interval = sanitize_positive_f32(
+                    c.attack_interval_sec,
+                    DEFAULT_SKIRMISHER_ATTACK_INTERVAL_SEC,
+                );
+                let leap_cd_interval = sanitize_positive_f32(
+                    c.leap_cooldown_interval_sec,
+                    DEFAULT_LEAP_COOLDOWN_SEC,
+                );
+                let throw_cd_interval = sanitize_positive_f32(
+                    c.throw_rock_cooldown_interval_sec,
+                    DEFAULT_THROW_ROCK_COOLDOWN_SEC,
+                );
+
+                match c.behavior_phase {
+                    EnemyBehaviorPhase::MeleeWindup => {
+                        c.chase_velocity = [0.0; 3];
+                        c.phase_elapsed_s =
+                            sanitize_non_negative_f32(c.phase_elapsed_s, 0.0) + step_dt;
+                        if c.phase_elapsed_s >= windup_dur {
+                            c.behavior_phase = EnemyBehaviorPhase::MeleeStrike;
+                            c.phase_elapsed_s = 0.0;
+                            c.strike_damage_delivered = false;
+                            state_mutated = true;
+                        }
+                    }
+                    EnemyBehaviorPhase::MeleeStrike => {
+                        c.chase_velocity = [0.0; 3];
+                        if !c.strike_damage_delivered {
+                            c.strike_damage_delivered = true;
+                            if horiz <= melee_range * 1.25
+                                && c.attack_damage.is_finite()
+                                && c.attack_damage > 0.0
+                            {
+                                attacks.push(RangeHostileAttack {
+                                    source_id: c.id.clone(),
+                                    source_name: c.name.clone(),
+                                    damage: c.attack_damage,
+                                });
+                            }
+                        }
+                        c.phase_elapsed_s =
+                            sanitize_non_negative_f32(c.phase_elapsed_s, 0.0) + step_dt;
+                        if c.phase_elapsed_s >= strike_dur {
+                            c.attack_cooldown_sec = interval;
+                            c.strike_damage_delivered = false;
+                            c.behavior_phase = if horiz > melee_range {
+                                EnemyBehaviorPhase::Chasing
+                            } else {
+                                EnemyBehaviorPhase::Idle
+                            };
+                            c.phase_elapsed_s = 0.0;
+                            state_mutated = true;
+                        }
+                    }
+                    EnemyBehaviorPhase::Leaping => {
+                        let leap_speed = sanitize_non_negative_f64(
+                            c.move_speed_uu_per_sec,
+                            DEFAULT_BULLYMONG_RUN_SPEED_UU_PER_SEC,
+                        )
+                        .max(DEFAULT_BULLYMONG_RUN_SPEED_UU_PER_SEC)
+                            * 1.8;
+                        let prev_x = c.location[0];
+                        let prev_y = c.location[1];
+                        if horiz > DEFAULT_RUSHER_STANDOFF_UU && horiz > 1.0e-6 {
+                            let step_dist =
+                                (leap_speed * f64::from(step_dt)).min(horiz - DEFAULT_RUSHER_STANDOFF_UU);
+                            let mut nx = c.location[0] + (dx / horiz) * step_dist;
+                            let mut ny = c.location[1] + (dy / horiz) * step_dist;
+                            let tether = sanitize_non_negative_f64(c.tether_radius_uu, 0.0);
+                            if tether > 0.0 {
+                                let spawn_loc = sanitize_v3(c.spawn_location, c.location);
+                                let ox = nx - spawn_loc[0];
+                                let oy = ny - spawn_loc[1];
+                                let off_sq = ox * ox + oy * oy;
+                                if off_sq.is_finite() && off_sq > tether * tether {
+                                    let off = sqrt_f64(off_sq);
+                                    if off > 1.0e-9 {
+                                        let scale = tether / off;
+                                        nx = spawn_loc[0] + ox * scale;
+                                        ny = spawn_loc[1] + oy * scale;
+                                    }
+                                }
+                            }
+                            if nx.is_finite() && ny.is_finite() {
+                                c.location[0] = nx;
+                                c.location[1] = ny;
+                            }
+                        }
+                        let inv_dt = 1.0 / f64::from(step_dt);
+                        c.chase_velocity = [
+                            (c.location[0] - prev_x) * inv_dt,
+                            (c.location[1] - prev_y) * inv_dt,
+                            0.0,
+                        ];
+                        c.phase_elapsed_s =
+                            sanitize_non_negative_f32(c.phase_elapsed_s, 0.0) + step_dt;
+                        if c.phase_elapsed_s >= DEFAULT_LEAP_DURATION_SEC {
+                            let post_dx = player_loc[0] - c.location[0];
+                            let post_dy = player_loc[1] - c.location[1];
+                            let post_h = sqrt_f64((post_dx * post_dx + post_dy * post_dy).max(0.0));
+                            if !c.strike_damage_delivered
+                                && post_h <= melee_range + 200.0
+                                && c.attack_damage.is_finite()
+                                && c.attack_damage > 0.0
+                            {
+                                attacks.push(RangeHostileAttack {
+                                    source_id: c.id.clone(),
+                                    source_name: c.name.clone(),
+                                    damage: c.attack_damage,
+                                });
+                            }
+                            c.strike_damage_delivered = false;
+                            c.leap_cooldown_sec = leap_cd_interval;
+                            c.chase_velocity = [0.0; 3];
+                            c.behavior_phase = EnemyBehaviorPhase::Chasing;
+                            c.phase_elapsed_s = 0.0;
+                            state_mutated = true;
+                        }
+                    }
+                    EnemyBehaviorPhase::ThrowingRock => {
+                        c.chase_velocity = [0.0; 3];
+                        c.phase_elapsed_s =
+                            sanitize_non_negative_f32(c.phase_elapsed_s, 0.0) + step_dt;
+                        if !c.strike_damage_delivered
+                            && c.phase_elapsed_s >= DEFAULT_THROW_ROCK_RELEASE_SEC
+                        {
+                            c.strike_damage_delivered = true;
+                            if dist <= BULLYMONG_THROW_MAX_RANGE_UU
+                                && c.attack_damage.is_finite()
+                                && c.attack_damage > 0.0
+                            {
+                                attacks.push(RangeHostileAttack {
+                                    source_id: c.id.clone(),
+                                    source_name: c.name.clone(),
+                                    damage: c.attack_damage,
+                                });
+                            }
+                        }
+                        if c.phase_elapsed_s >= DEFAULT_THROW_ROCK_DURATION_SEC {
+                            c.strike_damage_delivered = false;
+                            c.throw_rock_cooldown_sec = throw_cd_interval;
+                            c.behavior_phase = EnemyBehaviorPhase::Chasing;
+                            c.phase_elapsed_s = 0.0;
+                            state_mutated = true;
+                        }
+                    }
+                    _ => {
+                        if !c.attack_cooldown_sec.is_finite() {
+                            c.attack_cooldown_sec = 0.0;
+                        }
+                        c.attack_cooldown_sec = (c.attack_cooldown_sec - step_dt).max(0.0);
+
+                        if horiz <= melee_range {
+                            c.chase_velocity = [0.0; 3];
+                            if c.attack_cooldown_sec <= 0.0 {
+                                c.behavior_phase = EnemyBehaviorPhase::MeleeWindup;
+                                c.phase_elapsed_s = 0.0;
+                                c.strike_damage_delivered = false;
+                                state_mutated = true;
+                            } else if c.behavior_phase != EnemyBehaviorPhase::Idle {
+                                c.behavior_phase = EnemyBehaviorPhase::Idle;
+                                c.phase_elapsed_s = 0.0;
+                            } else {
+                                c.phase_elapsed_s =
+                                    sanitize_non_negative_f32(c.phase_elapsed_s, 0.0) + step_dt;
+                            }
+                        } else if c.can_leap
+                            && c.leap_cooldown_sec <= 0.0
+                            && (BULLYMONG_LEAP_MIN_RANGE_UU..=BULLYMONG_LEAP_MAX_RANGE_UU)
+                                .contains(&horiz)
+                        {
+                            c.behavior_phase = EnemyBehaviorPhase::Leaping;
+                            c.phase_elapsed_s = 0.0;
+                            c.strike_damage_delivered = false;
+                            state_mutated = true;
+                        } else if c.can_throw_rock
+                            && c.throw_rock_cooldown_sec <= 0.0
+                            && (BULLYMONG_THROW_MIN_RANGE_UU..=BULLYMONG_THROW_MAX_RANGE_UU)
+                                .contains(&horiz)
+                        {
+                            c.behavior_phase = EnemyBehaviorPhase::ThrowingRock;
+                            c.phase_elapsed_s = 0.0;
+                            c.strike_damage_delivered = false;
+                            c.chase_velocity = [0.0; 3];
+                            state_mutated = true;
+                        } else {
+                            let speed = sanitize_non_negative_f64(
+                                c.move_speed_uu_per_sec,
+                                DEFAULT_BULLYMONG_RUN_SPEED_UU_PER_SEC,
+                            );
+                            let prev_x = c.location[0];
+                            let prev_y = c.location[1];
+                            if speed > 0.0 && horiz > DEFAULT_RUSHER_STANDOFF_UU && horiz > 1.0e-6 {
+                                let step_dist = (speed * f64::from(step_dt))
+                                    .min(horiz - DEFAULT_RUSHER_STANDOFF_UU);
+                                let mut nx = c.location[0] + (dx / horiz) * step_dist;
+                                let mut ny = c.location[1] + (dy / horiz) * step_dist;
+                                let tether = sanitize_non_negative_f64(c.tether_radius_uu, 0.0);
+                                if tether > 0.0 {
+                                    let spawn_loc = sanitize_v3(c.spawn_location, c.location);
+                                    let ox = nx - spawn_loc[0];
+                                    let oy = ny - spawn_loc[1];
+                                    let off_sq = ox * ox + oy * oy;
+                                    if off_sq.is_finite() && off_sq > tether * tether {
+                                        let off = sqrt_f64(off_sq);
+                                        if off > 1.0e-9 {
+                                            let scale = tether / off;
+                                            nx = spawn_loc[0] + ox * scale;
+                                            ny = spawn_loc[1] + oy * scale;
+                                        }
+                                    }
+                                }
+                                if nx.is_finite() && ny.is_finite() {
+                                    c.location[0] = nx;
+                                    c.location[1] = ny;
+                                }
+                            }
+                            let inv_dt = 1.0 / f64::from(step_dt);
+                            c.chase_velocity = [
+                                (c.location[0] - prev_x) * inv_dt,
+                                (c.location[1] - prev_y) * inv_dt,
+                                0.0,
+                            ];
+                            if c.behavior_phase != EnemyBehaviorPhase::Chasing {
+                                c.behavior_phase = EnemyBehaviorPhase::Chasing;
+                                c.phase_elapsed_s = 0.0;
+                            } else {
+                                c.phase_elapsed_s =
+                                    sanitize_non_negative_f32(c.phase_elapsed_s, 0.0) + step_dt;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // 7. Bounded patrol / strafe / chase locomotion when engaged and not staggered (legacy ranged cadence).
+            let prev_loc = c.location;
+            if player_alive && c.ai_behavior != EnemyAiBehavior::StationaryDummy {
                 let speed = sanitize_non_negative_f64(c.move_speed_uu_per_sec, 0.0);
                 let tether = sanitize_non_negative_f64(c.tether_radius_uu, 0.0);
                 let spawn_loc = sanitize_v3(c.spawn_location, c.location);
@@ -2322,6 +3033,22 @@ impl SanctuaryRangeCombatState {
                 }
             }
 
+            let inv_dt = 1.0 / f64::from(step_dt);
+            let moved_vx = (c.location[0] - prev_loc[0]) * inv_dt;
+            let moved_vy = (c.location[1] - prev_loc[1]) * inv_dt;
+            c.chase_velocity = [moved_vx, moved_vy, 0.0];
+            let next_legacy_phase = if moved_vx * moved_vx + moved_vy * moved_vy > 1.0e-4 {
+                EnemyBehaviorPhase::Chasing
+            } else {
+                EnemyBehaviorPhase::Idle
+            };
+            if c.behavior_phase != next_legacy_phase {
+                c.behavior_phase = next_legacy_phase;
+                c.phase_elapsed_s = 0.0;
+            } else {
+                c.phase_elapsed_s = sanitize_non_negative_f32(c.phase_elapsed_s, 0.0) + step_dt;
+            }
+
             if !c.hostile {
                 continue;
             }
@@ -2337,7 +3064,7 @@ impl SanctuaryRangeCombatState {
                 }
             }
 
-            if !player_alive || staggered_this_step {
+            if !player_alive {
                 continue;
             }
 
@@ -2504,6 +3231,15 @@ impl SanctuaryRangeCombatState {
         self.combatants
             .iter()
             .map(SanctuaryRangeCombatant::to_pawn_snapshot)
+            .collect()
+    }
+
+    /// Emits [`WorldPawnSnapshot`]s carrying each combatant's resolved [`EnemyAnimClipKind`] and
+    /// clip playback time for skeletal combat animation (`UNVERIFIED` host mapping).
+    pub fn to_animated_pawn_snapshots(&self) -> Vec<WorldPawnSnapshot> {
+        self.combatants
+            .iter()
+            .map(SanctuaryRangeCombatant::to_animated_pawn_snapshot)
             .collect()
     }
 
@@ -4936,5 +5672,273 @@ mod tests {
         );
         let noop = maya.step(f32::NAN, player_pos, &mut range);
         assert_eq!(noop, ActionSkillStepReport::default());
+    }
+
+    #[test]
+    fn dynamic_enemy_ai_aggro_chase_melee_windup_and_strike_window() {
+        let mut combat = SanctuaryRangeCombatState::empty();
+        // Spawn melee-only enemy at x = 600, aggro radius = 800, melee range = 300, speed = 400 uu/s.
+        let enemy = SanctuaryRangeCombatant::new_bullymong_enemy(
+            "Synth.MeleePsycho",
+            "Melee Psycho",
+            [600.0, 0.0, 0.0],
+        )
+        .with_bullymong_abilities(false, false)
+        .with_aggro_radius(800.0)
+        .with_melee_params(300.0, 0.40, 0.30);
+        assert!(combat.spawn_combatant(enemy));
+        assert_eq!(combat.combatants()[0].behavior_phase, EnemyBehaviorPhase::Idle);
+
+        // 1. Player outside aggro radius (dist = 1500 > 800) -> stays Idle with zero chase velocity.
+        let far_player = [-900.0, 0.0, 0.0];
+        assert!(combat.step(0.20, far_player, true).is_empty());
+        assert_eq!(combat.combatants()[0].behavior_phase, EnemyBehaviorPhase::Idle);
+        assert_eq!(combat.combatants()[0].chase_velocity, [0.0; 3]);
+        assert_eq!(
+            enemy_anim_clip(combat.combatants()[0].behavior_phase),
+            EnemyAnimClipKind::Idle
+        );
+
+        // 2. Player enters aggro radius at x = 0 (dist = 600 <= 800) -> Chasing toward player (-X).
+        let player = [0.0, 0.0, 0.0];
+        assert!(combat.step(0.20, player, true).is_empty());
+        let c = &combat.combatants()[0];
+        assert_eq!(c.behavior_phase, EnemyBehaviorPhase::Chasing);
+        assert!(c.chase_velocity[0] < -300.0, "expected -X chase velocity, got {:?}", c.chase_velocity);
+        assert!(c.location[0] < 600.0);
+        assert_eq!(c.enemy_anim_clip(), EnemyAnimClipKind::Run);
+
+        // 3. Continue chasing until inside melee_range_uu (300 uu) -> enters MeleeWindup.
+        let mut saw_windup = false;
+        let mut saw_strike = false;
+        let mut melee_hits = Vec::new();
+        for _ in 0..20 {
+            let atks = combat.step(0.15, player, true);
+            melee_hits.extend(atks);
+            match combat.combatants()[0].behavior_phase {
+                EnemyBehaviorPhase::MeleeWindup => {
+                    saw_windup = true;
+                    assert_eq!(
+                        enemy_anim_clip(EnemyBehaviorPhase::MeleeWindup),
+                        EnemyAnimClipKind::MeleeWindup
+                    );
+                }
+                EnemyBehaviorPhase::MeleeStrike => {
+                    saw_strike = true;
+                    assert_eq!(
+                        enemy_anim_clip(EnemyBehaviorPhase::MeleeStrike),
+                        EnemyAnimClipKind::MeleeStrike
+                    );
+                }
+                _ => {}
+            }
+            if !melee_hits.is_empty() {
+                break;
+            }
+        }
+        assert!(saw_windup, "enemy must pass through MeleeWindup before striking");
+        assert!(saw_strike, "enemy must enter MeleeStrike window");
+        assert_eq!(melee_hits.len(), 1, "strike window must deliver exactly one hit");
+        assert_eq!(melee_hits[0].source_id, "Synth.MeleePsycho");
+        assert!(melee_hits[0].damage > 0.0);
+    }
+
+    #[test]
+    fn bullymong_leap_and_rock_throw_cooldown_timers() {
+        // 1. Bullymong Leap at 1400 uu (inside 1024..=2048 leap band).
+        let mut leap_combat = SanctuaryRangeCombatState::empty();
+        let leaper = SanctuaryRangeCombatant::new_bullymong_enemy(
+            "Synth.BullymongLeaper",
+            "Adult Bullymong",
+            [1400.0, 0.0, 0.0],
+        )
+        .with_bullymong_abilities(true, false)
+        .with_aggro_radius(2500.0);
+        assert!(leap_combat.spawn_combatant(leaper));
+
+        let player = [0.0, 0.0, 0.0];
+        let _ = leap_combat.step(0.10, player, true);
+        assert_eq!(leap_combat.combatants()[0].behavior_phase, EnemyBehaviorPhase::Leaping);
+        assert_eq!(leap_combat.combatants()[0].enemy_anim_clip(), EnemyAnimClipKind::Leap);
+
+        // Step through leap duration (1.65 s) -> closes distance, completes leap, sets cooldown > 0.
+        for _ in 0..10 {
+            let _ = leap_combat.step(0.20, player, true);
+            if leap_combat.combatants()[0].behavior_phase != EnemyBehaviorPhase::Leaping {
+                break;
+            }
+        }
+        let after_leap = &leap_combat.combatants()[0];
+        assert!(after_leap.location[0] < 1000.0, "leaper must advance toward player");
+        assert!(
+            after_leap.leap_cooldown_sec > 4.0,
+            "leap cooldown must be armed after landing, got {}",
+            after_leap.leap_cooldown_sec
+        );
+
+        // 2. Bullymong Rock Throw at 1200 uu (leap disabled, throw enabled -> ThrowingRock + release hit + cooldown).
+        let mut throw_combat = SanctuaryRangeCombatState::empty();
+        let slinger = SanctuaryRangeCombatant::new_bullymong_enemy(
+            "Synth.BullymongSlinger",
+            "Bullymong Slinger",
+            [1200.0, 0.0, 0.0],
+        )
+        .with_bullymong_abilities(false, true)
+        .with_aggro_radius(2500.0);
+        assert!(throw_combat.spawn_combatant(slinger));
+
+        assert!(throw_combat.step(0.10, player, true).is_empty());
+        assert_eq!(
+            throw_combat.combatants()[0].behavior_phase,
+            EnemyBehaviorPhase::ThrowingRock
+        );
+        assert_eq!(
+            throw_combat.combatants()[0].enemy_anim_clip(),
+            EnemyAnimClipKind::ThrowRock
+        );
+
+        let mut rock_hits = Vec::new();
+        for _ in 0..12 {
+            rock_hits.extend(throw_combat.step(0.20, player, true));
+            if throw_combat.combatants()[0].behavior_phase != EnemyBehaviorPhase::ThrowingRock {
+                break;
+            }
+        }
+        assert_eq!(rock_hits.len(), 1, "rock throw must emit one hit at release time");
+        assert!(
+            throw_combat.combatants()[0].throw_rock_cooldown_sec > 3.0,
+            "rock throw cooldown must be set after clip finishes, got {}",
+            throw_combat.combatants()[0].throw_rock_cooldown_sec
+        );
+        // Stepping while on cooldown decays timer without immediately re-entering ThrowingRock.
+        let cd_before = throw_combat.combatants()[0].throw_rock_cooldown_sec;
+        let _ = throw_combat.step(0.25, player, true);
+        assert!(throw_combat.combatants()[0].throw_rock_cooldown_sec < cd_before);
+        assert_ne!(
+            throw_combat.combatants()[0].behavior_phase,
+            EnemyBehaviorPhase::ThrowingRock
+        );
+    }
+
+    #[test]
+    fn phaselock_and_hit_stagger_interrupt_active_attacks() {
+        let mut combat = SanctuaryRangeCombatState::empty();
+        let enemy = SanctuaryRangeCombatant::new_bullymong_enemy(
+            "Synth.InterruptTarget",
+            "Adult Bullymong",
+            [200.0, 0.0, 0.0],
+        )
+        .with_bullymong_abilities(false, false)
+        .with_melee_params(300.0, 0.45, 0.30);
+        assert!(combat.spawn_combatant(enemy));
+
+        let player = [0.0, 0.0, 0.0];
+        // Enter MeleeWindup immediately (distance 200 <= 300).
+        assert!(combat.step(0.10, player, true).is_empty());
+        assert_eq!(combat.combatants()[0].behavior_phase, EnemyBehaviorPhase::MeleeWindup);
+
+        // 1. Hit stagger interrupt cancels windup and suppresses attack delivery.
+        assert!(combat.notify_enemy_hit_stagger("Synth.InterruptTarget", 0.35));
+        assert!(!combat.notify_enemy_hit_stagger("Synth.InterruptTarget", f32::NAN));
+        assert!(!combat.notify_enemy_hit_stagger("Synth.InterruptTarget", -1.0));
+        assert!(!combat.notify_enemy_hit_stagger("Synth.Missing", 0.5));
+        assert_eq!(combat.combatants()[0].behavior_phase, EnemyBehaviorPhase::Staggered);
+        assert_eq!(combat.combatants()[0].enemy_anim_clip(), EnemyAnimClipKind::HitStagger);
+
+        assert!(combat.step(0.20, player, true).is_empty());
+        assert_eq!(combat.combatants()[0].behavior_phase, EnemyBehaviorPhase::Staggered);
+        assert!(combat.step(0.20, player, true).is_empty());
+        assert_eq!(combat.combatants()[0].behavior_phase, EnemyBehaviorPhase::Idle);
+
+        // Re-enter MeleeWindup, then suspend with Phaselock -> interrupts attack and holds PhaselockLifted.
+        assert!(combat.step(0.10, player, true).is_empty());
+        assert_eq!(combat.combatants()[0].behavior_phase, EnemyBehaviorPhase::MeleeWindup);
+
+        assert!(combat.set_phaselocked("Synth.InterruptTarget", true));
+        assert_eq!(
+            combat.combatants()[0].behavior_phase,
+            EnemyBehaviorPhase::PhaselockLifted
+        );
+        assert_eq!(
+            combat.combatants()[0].enemy_anim_clip(),
+            EnemyAnimClipKind::PhaselockLifted
+        );
+        // Hit stagger is ignored while suspended in Phaselock.
+        assert!(!combat.notify_enemy_hit_stagger("Synth.InterruptTarget", 0.5));
+        for _ in 0..5 {
+            assert!(combat.step(0.20, player, true).is_empty());
+            assert_eq!(
+                combat.combatants()[0].behavior_phase,
+                EnemyBehaviorPhase::PhaselockLifted
+            );
+        }
+        // Releasing Phaselock returns enemy to Idle.
+        assert!(combat.set_phaselocked("Synth.InterruptTarget", false));
+        assert_eq!(combat.combatants()[0].behavior_phase, EnemyBehaviorPhase::Idle);
+    }
+
+    #[test]
+    fn crit_hit_position_helper_and_nan_guards() {
+        let enemy_pos = [100.0_f32, 50.0, 0.0];
+        let enemy_height = 160.0_f32;
+        // Top 25% of 160 uu is [120.0 ..= 160.0], horizontal radius max(42, 48) = 48.
+        assert!(is_crit_hit_position(enemy_pos, enemy_height, [100.0, 50.0, 145.0]));
+        assert!(is_crit_hit_position(enemy_pos, enemy_height, [120.0, 60.0, 125.0]));
+        // Torso / legs are not crits.
+        assert!(!is_crit_hit_position(enemy_pos, enemy_height, [100.0, 50.0, 80.0]));
+        assert!(!is_crit_hit_position(enemy_pos, enemy_height, [100.0, 50.0, 15.0]));
+        // Above head or outside horizontal radius are not crits.
+        assert!(!is_crit_hit_position(enemy_pos, enemy_height, [100.0, 50.0, 180.0]));
+        assert!(!is_crit_hit_position(enemy_pos, enemy_height, [200.0, 50.0, 145.0]));
+        // NaN / Inf / non-positive height guards.
+        assert!(!is_crit_hit_position([f32::NAN, 0.0, 0.0], enemy_height, [0.0, 0.0, 140.0]));
+        assert!(!is_crit_hit_position(enemy_pos, f32::NAN, [100.0, 50.0, 145.0]));
+        assert!(!is_crit_hit_position(enemy_pos, 0.0, [100.0, 50.0, 0.0]));
+        assert!(!is_crit_hit_position(enemy_pos, -100.0, [100.0, 50.0, 145.0]));
+        assert!(!is_crit_hit_position(enemy_pos, enemy_height, [100.0, f32::INFINITY, 145.0]));
+    }
+
+    #[test]
+    fn death_phase_transitions_and_animated_snapshots() {
+        let mut combat = SanctuaryRangeCombatState::empty();
+        let enemy = SanctuaryRangeCombatant::new_bullymong_enemy(
+            "Synth.DyingFoe",
+            "Bullymong",
+            [400.0, 0.0, 0.0],
+        )
+        .with_death_duration(0.60);
+        assert!(combat.spawn_combatant(enemy));
+
+        // Kill enemy -> enters Dying with death_elapsed_s == 0.0 and Death clip.
+        let kill = combat.apply_damage_by_path("Synth.DyingFoe", 10_000.0, false);
+        assert!(kill.is_some());
+        assert!(!combat.combatants()[0].alive);
+        assert_eq!(combat.combatants()[0].behavior_phase, EnemyBehaviorPhase::Dying);
+        assert_eq!(combat.combatants()[0].death_elapsed_s, 0.0);
+        assert_eq!(enemy_anim_clip(EnemyBehaviorPhase::Dying), EnemyAnimClipKind::Death);
+
+        // Animated snapshot stays visible while Dying and carries Death clip + elapsed time.
+        let dying_snaps = combat.to_animated_pawn_snapshots();
+        assert_eq!(dying_snaps.len(), 1);
+        assert_eq!(dying_snaps[0].enemy_clip(), Some(EnemyAnimClipKind::Death));
+        assert_eq!(dying_snaps[0].visible, Some(true));
+
+        // Legacy to_pawn_snapshots() preserves exact PawnPoseState::Dead backwards compatibility.
+        let legacy_snaps = combat.to_pawn_snapshots();
+        assert_eq!(legacy_snaps[0].pose_state, PawnPoseState::Dead);
+
+        // Advance 0.25 s -> still Dying with death_elapsed_s == 0.25.
+        assert!(combat.step(0.25, [0.0, 0.0, 0.0], true).is_empty());
+        assert_eq!(combat.combatants()[0].behavior_phase, EnemyBehaviorPhase::Dying);
+        assert!((combat.combatants()[0].death_elapsed_s - 0.25).abs() < 1e-5);
+
+        // Advance past 0.60 s -> settles into Dead and animated snapshot hides corpse.
+        assert!(combat.step(0.25, [0.0, 0.0, 0.0], true).is_empty());
+        assert!(combat.step(0.25, [0.0, 0.0, 0.0], true).is_empty());
+        assert_eq!(combat.combatants()[0].behavior_phase, EnemyBehaviorPhase::Dead);
+        assert!(combat.combatants()[0].death_elapsed_s >= 0.60);
+        let dead_snaps = combat.to_animated_pawn_snapshots();
+        assert_eq!(dead_snaps[0].enemy_clip(), Some(EnemyAnimClipKind::Death));
+        assert_eq!(dead_snaps[0].visible, Some(false));
     }
 }
