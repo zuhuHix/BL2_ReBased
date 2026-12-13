@@ -1,7 +1,170 @@
 //! Windowed `PlayDrawer` rendering, scene draw loop, viewmodels, VFX, and inspect layer.
 //! Extracted from `play.rs` without behaviour change (AI-assisted (Antigravity / Gemini 4 Neon)).
+//!
+//! Lane PERF-UI-HUD-THROTTLE (AI-assisted (Antigravity / Gemini 4 Neon)): skips redundant per-frame
+//! static dynamic-light sorting/re-uploading when the camera moves `<= DYNAMIC_LIGHT_REUPLOAD_MOVE_UU`
+//! with no transient combat lights, adds zero-alloc fast paths in `encode`, and adds opt-in
+//! `OW_PERF_LOG=1` per-60-frame timing summaries (**UNVERIFIED** host performance heuristics).
+
+use std::sync::OnceLock;
+
+use ow_core::fmt::fmt_f;
 
 use super::*;
+
+/// Minimum camera translation in UE3 uu before re-sorting and re-uploading static dynamic lights
+/// when no transient combat lights are active or just expired (**UNVERIFIED** host performance
+/// heuristic; lane PERF-UI-HUD-THROTTLE).
+pub(super) const DYNAMIC_LIGHT_REUPLOAD_MOVE_UU: f32 = 24.0;
+
+/// Rolling window size in frames for opt-in `OW_PERF_LOG=1` frame breakdown summaries.
+const PERF_LOG_WINDOW_FRAMES: u32 = 60;
+
+/// Returns `true` when `OW_PERF_LOG=1` is set in the process environment (checked once via
+/// [`OnceLock`] so unset runs pay zero syscalls and zero overhead).
+fn perf_log_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("OW_PERF_LOG")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    })
+}
+
+/// Returns `true` when [`PlayDrawer`] should re-run `merge_frame_dynamic_lights` and re-upload the
+/// GPU dynamic-light uniform buffer for `eye` (**UNVERIFIED** host performance heuristic).
+pub(super) fn should_reupload_dynamic_lights(
+    has_static_lights: bool,
+    has_transient_lights: bool,
+    last_eye: Option<[f32; 3]>,
+    last_had_transient: bool,
+    eye: [f32; 3],
+) -> bool {
+    // Empty fast-path: zero static lights and no active/just-ended transient lights.
+    if !has_static_lights && !has_transient_lights && !last_had_transient {
+        return false;
+    }
+    // Transient combat lights (muzzle flash, elemental burst, Phaselock orb) appearing, active, or
+    // just expired always upload immediately.
+    if has_transient_lights || last_had_transient {
+        return true;
+    }
+    // First frame with static lights always uploads nearest lights around spawn.
+    let Some(prev) = last_eye else {
+        return true;
+    };
+    if !eye.iter().all(|c| c.is_finite()) || !prev.iter().all(|c| c.is_finite()) {
+        return true;
+    }
+    let dx = f64::from(eye[0]) - f64::from(prev[0]);
+    let dy = f64::from(eye[1]) - f64::from(prev[1]);
+    let dz = f64::from(eye[2]) - f64::from(prev[2]);
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    let threshold = f64::from(DYNAMIC_LIGHT_REUPLOAD_MOVE_UU);
+    !dist_sq.is_finite() || dist_sq > threshold * threshold
+}
+
+/// Per-60-frame rolling diagnostic accumulator for opt-in `OW_PERF_LOG=1` frame breakdown logging
+/// (**UNVERIFIED** host diagnostic; zero work when `OW_PERF_LOG` is unset).
+#[derive(Debug, Default)]
+pub(super) struct PlayPerfLogState {
+    frames: u32,
+    scene_encode_ms_sum: f64,
+    hud_ui_encode_ms_sum: f64,
+    total_encode_ms_sum: f64,
+    light_uploads_window: u32,
+    last_hud_hits_base: u64,
+    last_hud_misses_base: u64,
+}
+
+impl PlayPerfLogState {
+    /// Records one encoded frame and returns a formatted N6-compliant summary line every
+    /// [`PERF_LOG_WINDOW_FRAMES`] frames.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_frame(
+        &mut self,
+        visible_draws: usize,
+        culled_draws: usize,
+        scene_encode_ms: f64,
+        hud_ui_encode_ms: f64,
+        total_encode_ms: f64,
+        light_uploaded: bool,
+        last_light_count: usize,
+        hud_hits_total: u64,
+        hud_misses_total: u64,
+    ) -> Option<String> {
+        self.frames = self.frames.saturating_add(1);
+        if scene_encode_ms.is_finite() && scene_encode_ms >= 0.0 {
+            self.scene_encode_ms_sum += scene_encode_ms;
+        }
+        if hud_ui_encode_ms.is_finite() && hud_ui_encode_ms >= 0.0 {
+            self.hud_ui_encode_ms_sum += hud_ui_encode_ms;
+        }
+        if total_encode_ms.is_finite() && total_encode_ms >= 0.0 {
+            self.total_encode_ms_sum += total_encode_ms;
+        }
+        if light_uploaded {
+            self.light_uploads_window = self.light_uploads_window.saturating_add(1);
+        }
+        if self.frames < PERF_LOG_WINDOW_FRAMES {
+            return None;
+        }
+        let n = f64::from(self.frames);
+        let avg_scene = self.scene_encode_ms_sum / n;
+        let avg_ui = self.hud_ui_encode_ms_sum / n;
+        let avg_total = self.total_encode_ms_sum / n;
+        let window_hits = hud_hits_total.saturating_sub(self.last_hud_hits_base);
+        let window_misses = hud_misses_total.saturating_sub(self.last_hud_misses_base);
+        let window_hud_total = window_hits.saturating_add(window_misses);
+        let hud_hit_pct = if window_hud_total > 0 {
+            (window_hits as f64 / window_hud_total as f64) * 100.0
+        } else {
+            0.0
+        };
+        let line = format_perf_log_line(
+            self.frames,
+            visible_draws,
+            culled_draws,
+            avg_scene,
+            avg_ui,
+            hud_hit_pct,
+            self.light_uploads_window,
+            last_light_count,
+            avg_total,
+        );
+        self.frames = 0;
+        self.scene_encode_ms_sum = 0.0;
+        self.hud_ui_encode_ms_sum = 0.0;
+        self.total_encode_ms_sum = 0.0;
+        self.light_uploads_window = 0;
+        self.last_hud_hits_base = hud_hits_total;
+        self.last_hud_misses_base = hud_misses_total;
+        Some(line)
+    }
+}
+
+/// Formats one concise `OW_PERF_LOG=1` frame breakdown line using [`ow_core::fmt::fmt_f`] (N6 compliant).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn format_perf_log_line(
+    frames: u32,
+    visible_draws: usize,
+    culled_draws: usize,
+    avg_scene_ms: f64,
+    avg_ui_ms: f64,
+    hud_hit_pct: f64,
+    light_uploads: u32,
+    last_light_count: usize,
+    avg_total_ms: f64,
+) -> String {
+    let total_draws = visible_draws.saturating_add(culled_draws);
+    format!(
+        "[OW_PERF] {frames}f: draws={visible_draws}/{total_draws}(culled={culled_draws}) scene={}ms ui={}ms(hud_hit={}%) lights_up={light_uploads}/{frames}(n={last_light_count}) total={}ms",
+        fmt_f(avg_scene_ms, 2),
+        fmt_f(avg_ui_ms, 2),
+        fmt_f(hud_hit_pct, 1),
+        fmt_f(avg_total_ms, 2),
+    )
+}
 
 /// H2's scene renderer seen from the snapshot's view.
 pub struct PlayDrawer {
@@ -13,6 +176,16 @@ pub struct PlayDrawer {
     /// Per-frame transient dynamic combat lights (muzzle flash, elemental bursts, Phaselock orb;
     /// lane WFG-INT / WF4; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     pub(super) transient_lights: TransientLightPool,
+    /// Camera eye position of the last GPU dynamic-light upload (`None` before first upload;
+    /// lane PERF-UI-HUD-THROTTLE; **UNVERIFIED** host cache).
+    pub(super) last_light_upload_eye: Option<[f32; 3]>,
+    /// True if the previous GPU dynamic-light upload included any transient combat lights, so
+    /// their expiry triggers an immediate clean re-upload.
+    pub(super) last_light_upload_had_transient: bool,
+    /// Number of dynamic lights uploaded on the most recent GPU dynamic-light update.
+    pub(super) last_light_upload_count: usize,
+    /// Rolling 60-frame telemetry state for opt-in `OW_PERF_LOG=1` frame breakdown logging.
+    pub(super) perf_log: PlayPerfLogState,
     pub(super) terrain_meshes: Vec<TerrainMesh>,
     pub(super) bsp_batches: Vec<BspSurfaceBatch>,
     pub(super) bsp_materials: DetMap<String, BspMaterialPaths>,
@@ -235,6 +408,10 @@ impl PlayDrawer {
             post_process_lut: None,
             dynamic_lights: Vec::new(),
             transient_lights: TransientLightPool::new(),
+            last_light_upload_eye: None,
+            last_light_upload_had_transient: false,
+            last_light_upload_count: 0,
+            perf_log: PlayPerfLogState::default(),
             terrain_meshes: Vec::new(),
             bsp_batches: Vec::new(),
             bsp_materials: DetMap::new(),
@@ -397,7 +574,51 @@ impl PlayDrawer {
     /// Uploads dynamic point and spot lights into the scene renderer (lane V4).
     pub fn with_dynamic_lights(mut self, lights: Vec<DynamicLight>) -> PlayDrawer {
         self.dynamic_lights = lights;
+        self.last_light_upload_eye = None;
         self
+    }
+
+    /// Conditionally re-sorts and uploads frame dynamic lights to the GPU uniform buffer only when
+    /// required by [`should_reupload_dynamic_lights`]; returns `true` when an upload ran.
+    pub(super) fn sync_frame_dynamic_lights(&mut self, queue: &wgpu::Queue, eye: [f32; 3]) -> bool {
+        let has_static = !self.dynamic_lights.is_empty();
+        let has_transient = !self.transient_lights.is_empty();
+        if !should_reupload_dynamic_lights(
+            has_static,
+            has_transient,
+            self.last_light_upload_eye,
+            self.last_light_upload_had_transient,
+            eye,
+        ) {
+            return false;
+        }
+        let Some(renderer) = self.renderer.as_ref() else {
+            return false;
+        };
+        let uploaded = if has_transient {
+            let transient = self.transient_lights.active_lights();
+            let merged = merge_frame_dynamic_lights(
+                &self.dynamic_lights,
+                &transient,
+                eye,
+                crate::lighting::MAX_DYNAMIC_LIGHTS,
+            );
+            renderer.update_dynamic_lights(queue, &merged)
+        } else if has_static {
+            let merged = merge_frame_dynamic_lights(
+                &self.dynamic_lights,
+                &[],
+                eye,
+                crate::lighting::MAX_DYNAMIC_LIGHTS,
+            );
+            renderer.update_dynamic_lights(queue, &merged)
+        } else {
+            renderer.update_dynamic_lights(queue, &[])
+        };
+        self.last_light_upload_eye = Some(eye);
+        self.last_light_upload_had_transient = has_transient;
+        self.last_light_upload_count = uploaded;
+        true
     }
 
     /// Uploads decoded terrain meshes into a [`TerrainRenderer`] drawn in the main scene pass (lane V4).
@@ -1003,6 +1224,7 @@ impl PlayDrawer {
             .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG));
         let vp = view_projection_fov_render(&view, size.0, size.1, NEAR, active_fov_deg)
             .ok_or("the view's matrices are not finite")?;
+        let _ = self.sync_frame_dynamic_lights(queue, view.eye);
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         if !self.pending_door_updates.is_empty() {
             for u in self.pending_door_updates.drain(..) {
@@ -1156,13 +1378,6 @@ impl PlayDrawer {
             || matches!(self.down_phase, DownPhase::BleedingOut | DownPhase::Respawning);
         let shot_sway_yaw = self.inv_presentation.sway_yaw_deg();
         let shot_sway_pitch = self.inv_presentation.sway_pitch_deg();
-        let merged_lights = merge_frame_dynamic_lights(
-            &self.dynamic_lights,
-            &self.transient_lights.active_lights(),
-            view.eye,
-            crate::lighting::MAX_DYNAMIC_LIGHTS,
-        );
-        renderer.update_dynamic_lights(queue, &merged_lights);
         renderer
             .post_process_mut()
             .set_down_post_process(self.down_post_process);
@@ -2745,6 +2960,8 @@ impl Drawer for PlayDrawer {
         dt: Duration,
     ) -> Result<(), String> {
         self.size = Some(size);
+        let perf_log = perf_log_enabled();
+        let perf_total_start = perf_log.then(Instant::now);
         let view = self.view.ok_or("the simulation gave no view")?;
         let active_fov_deg = self
             .effective_fov_deg
@@ -2847,14 +3064,9 @@ impl Drawer for PlayDrawer {
             || self.fast_travel_menu.is_some()
             || in_respawn_cinematic
             || matches!(self.down_phase, DownPhase::BleedingOut | DownPhase::Respawning);
+        let perf_scene_start = perf_log.then(Instant::now);
+        let light_uploaded = self.sync_frame_dynamic_lights(queue, view.eye);
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
-        let merged_lights = merge_frame_dynamic_lights(
-            &self.dynamic_lights,
-            &self.transient_lights.active_lights(),
-            view.eye,
-            crate::lighting::MAX_DYNAMIC_LIGHTS,
-        );
-        renderer.update_dynamic_lights(queue, &merged_lights);
         renderer
             .post_process_mut()
             .set_down_post_process(self.down_post_process);
@@ -2885,6 +3097,12 @@ impl Drawer for PlayDrawer {
             self.active_podium_class,
             self.cooked.as_deref(),
         )?;
+        let scene_encode_ms = perf_scene_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        let (vis_draws, culled_draws) = if perf_log {
+            (renderer.last_visible_draws(), renderer.last_culled_draws())
+        } else {
+            (0, 0)
+        };
         if wants_inv_3d
             && let Some(inv_view) = self.inventory_ui.as_deref()
             && let Some(format) = self.format
@@ -2974,6 +3192,7 @@ impl Drawer for PlayDrawer {
         let mut bl2_pause_ready = false;
         let mut bl2_fast_travel_ready = false;
         let mut bl2_scope_ready = false;
+        let perf_ui_start = perf_log.then(Instant::now);
         if let Some(ui) = &mut self.ui {
             if let Some(ref fe_state) = self.front_end_menu {
                 bl2_front_end_ready =
@@ -3025,26 +3244,24 @@ impl Drawer for PlayDrawer {
                         self.inv_presentation.transition_t(),
                     );
                 }
-                let bl2_state = ui
-                    .has_bl2_hud()
-                    .then(|| {
-                        let mut st = build_bl2_hud_state_from_snapshot(
-                            self.hud.as_ref(),
-                            self.loadout_hud.as_ref(),
-                            self.mission_tracker.as_ref(),
-                            self.down_phase,
-                            self.ffyl_remaining_ratio,
-                            self.second_wind_active,
-                            self.status_toast.as_deref(),
-                            self.injured_tip.as_deref(),
-                            self.interact_prompt.as_deref(),
-                        );
-                        if let Some((cur, max)) = self.grenade_counts {
-                            st.grenades = cur.min(max);
-                            st.grenades_max = max;
-                        }
-                        st
-                    });
+                let bl2_state = (self.inventory_ui.is_none() && ui.has_bl2_hud()).then(|| {
+                    let mut st = build_bl2_hud_state_from_snapshot(
+                        self.hud.as_ref(),
+                        self.loadout_hud.as_ref(),
+                        self.mission_tracker.as_ref(),
+                        self.down_phase,
+                        self.ffyl_remaining_ratio,
+                        self.second_wind_active,
+                        self.status_toast.as_deref(),
+                        self.injured_tip.as_deref(),
+                        self.interact_prompt.as_deref(),
+                    );
+                    if let Some((cur, max)) = self.grenade_counts {
+                        st.grenades = cur.min(max);
+                        st.grenades_max = max;
+                    }
+                    st
+                });
                 if let Some(ui_snap) = ui.encode_with_bl2_ui(
                     device,
                     encoder,
@@ -3073,6 +3290,7 @@ impl Drawer for PlayDrawer {
                 }
             }
         }
+        let hud_ui_encode_ms = perf_ui_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         if bl2_vendor_ready
             && self.vendor_ui.is_some()
             && let Some(format) = self.format
@@ -3210,25 +3428,34 @@ impl Drawer for PlayDrawer {
                 if let Some(ref sub) = self.dialog_subtitle {
                     r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
                 }
-                let mut wd3 = OverlayRenderer::new();
-                if !bl2_scope_ready
-                    && let Some(ref scope) = self.scope_overlay
+                let has_wd3_scope = !bl2_scope_ready && self.scope_overlay.is_some();
+                if has_wd3_scope
+                    || self.minimap.is_some()
+                    || self.hitmarker.is_some()
+                    || !self.directional_damage.is_empty()
+                    || !self.xp_popups.is_empty()
+                    || self.level_up_banner.is_some()
                 {
-                    wd3.push_scope_overlay(size, scope);
+                    let mut wd3 = OverlayRenderer::new();
+                    if !bl2_scope_ready
+                        && let Some(ref scope) = self.scope_overlay
+                    {
+                        wd3.push_scope_overlay(size, scope);
+                    }
+                    if let Some(ref mm) = self.minimap {
+                        wd3.push_minimap(size, mm);
+                    }
+                    if let Some(ref hm) = self.hitmarker {
+                        wd3.push_hitmarker(size, hm);
+                    }
+                    if !self.directional_damage.is_empty() {
+                        wd3.push_directional_damage(size, &self.directional_damage);
+                    }
+                    if !self.xp_popups.is_empty() || self.level_up_banner.is_some() {
+                        wd3.push_xp_and_level_up(size, &self.xp_popups, self.level_up_banner.as_ref());
+                    }
+                    r.extend(wd3.into_rects());
                 }
-                if let Some(ref mm) = self.minimap {
-                    wd3.push_minimap(size, mm);
-                }
-                if let Some(ref hm) = self.hitmarker {
-                    wd3.push_hitmarker(size, hm);
-                }
-                if !self.directional_damage.is_empty() {
-                    wd3.push_directional_damage(size, &self.directional_damage);
-                }
-                if !self.xp_popups.is_empty() || self.level_up_banner.is_some() {
-                    wd3.push_xp_and_level_up(size, &self.xp_popups, self.level_up_banner.as_ref());
-                }
-                r.extend(wd3.into_rects());
                 if !bl2_hud_ready
                     && let Some(prompt) = self.interact_prompt.as_deref()
                 {
@@ -3261,6 +3488,26 @@ impl Drawer for PlayDrawer {
             };
             if !rects.is_empty() {
                 overlay.encode(queue, encoder, target, size, &rects);
+            }
+        }
+        if perf_log {
+            let total_encode_ms = perf_total_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            let (hud_hits, hud_misses) = self
+                .ui
+                .as_ref()
+                .map_or((0, 0), WindowedUiLayer::hud_cache_stats);
+            if let Some(line) = self.perf_log.record_frame(
+                vis_draws,
+                culled_draws,
+                scene_encode_ms,
+                hud_ui_encode_ms,
+                total_encode_ms,
+                light_uploaded,
+                self.last_light_upload_count,
+                hud_hits,
+                hud_misses,
+            ) {
+                eprintln!("{line}");
             }
         }
         Ok(())
@@ -3339,6 +3586,141 @@ fn npc_voice_cue_for_speaker(speaker: &str) -> Option<PlayAudioCue> {
         Some(PlayAudioCue::NpcVoiceLilith)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_light_upload_predicate_skips_when_empty_and_stationary_and_uploads_on_move_or_transient() {
+        let origin = [100.0, 200.0, 50.0];
+
+        // 0 static lights + 0 transient lights + no prior transient -> skip completely (even on first frame).
+        assert!(!should_reupload_dynamic_lights(false, false, None, false, origin));
+
+        // First frame with static lights -> upload immediately.
+        assert!(should_reupload_dynamic_lights(true, false, None, false, origin));
+
+        // Stationary or small movement (<= 24.0 uu) with no transient lights -> skip.
+        assert!(!should_reupload_dynamic_lights(
+            true,
+            false,
+            Some(origin),
+            false,
+            origin
+        ));
+        assert!(!should_reupload_dynamic_lights(
+            true,
+            false,
+            Some(origin),
+            false,
+            [origin[0] + 24.0, origin[1], origin[2]]
+        ));
+        assert!(!should_reupload_dynamic_lights(
+            true,
+            false,
+            Some(origin),
+            false,
+            [origin[0] + 12.0, origin[1] + 12.0, origin[2] + 12.0] // sqrt(432) ~ 20.78 <= 24.0
+        ));
+
+        // Movement > 24.0 uu -> upload immediately.
+        assert!(should_reupload_dynamic_lights(
+            true,
+            false,
+            Some(origin),
+            false,
+            [origin[0] + 24.1, origin[1], origin[2]]
+        ));
+        assert!(should_reupload_dynamic_lights(
+            true,
+            false,
+            Some(origin),
+            false,
+            [origin[0] + 15.0, origin[1] + 15.0, origin[2] + 15.0] // sqrt(675) ~ 25.98 > 24.0
+        ));
+
+        // Transient light appearing (muzzle flash / Phaselock orb) -> upload immediately even when stationary
+        // and even when there are no static lights.
+        assert!(should_reupload_dynamic_lights(
+            true,
+            true,
+            Some(origin),
+            false,
+            origin
+        ));
+        assert!(should_reupload_dynamic_lights(
+            false,
+            true,
+            Some(origin),
+            false,
+            origin
+        ));
+
+        // Transient light just expired (`last_had_transient == true`) -> upload immediately to clear GPU state.
+        assert!(should_reupload_dynamic_lights(
+            true,
+            false,
+            Some(origin),
+            true,
+            origin
+        ));
+        assert!(should_reupload_dynamic_lights(
+            false,
+            false,
+            Some(origin),
+            true,
+            origin
+        ));
+
+        // Non-finite camera coordinates fail safe to uploading.
+        assert!(should_reupload_dynamic_lights(
+            true,
+            false,
+            Some(origin),
+            false,
+            [f32::NAN, 0.0, 0.0]
+        ));
+    }
+
+    #[test]
+    fn perf_log_state_emits_n6_summary_every_60_frames_with_hud_hit_rate() {
+        let mut state = PlayPerfLogState::default();
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+
+        // First 59 frames accumulate silently without emitting a summary line (15 misses + 45 hits = 75.0%).
+        for i in 0..59 {
+            if i % 4 == 0 {
+                misses += 1;
+            } else {
+                hits += 1;
+            }
+            let uploaded = i == 0;
+            let emitted = state.record_frame(400, 600, 1.5, 0.5, 2.25, uploaded, 128, hits, misses);
+            assert!(emitted.is_none(), "frame {} should not emit early", i + 1);
+        }
+
+        // Frame 60 emits the concise N6-compliant summary line and resets the window.
+        hits += 1;
+        let line = state
+            .record_frame(400, 600, 1.5, 0.5, 2.25, true, 128, hits, misses)
+            .expect("60th frame must emit summary");
+        assert!(line.contains("[OW_PERF] 60f:"), "line={line}");
+        assert!(line.contains("draws=400/1000(culled=600)"), "line={line}");
+        assert!(line.contains("scene=1.50ms"), "line={line}");
+        assert!(line.contains("ui=0.50ms(hud_hit=75.0%)"), "line={line}");
+        assert!(line.contains("lights_up=2/60(n=128)"), "line={line}");
+        assert!(line.contains("total=2.25ms"), "line={line}");
+
+        // Next frame starts a fresh 60-frame window cleanly.
+        assert!(
+            state
+                .record_frame(400, 600, 1.0, 0.25, 1.5, false, 128, hits, misses)
+                .is_none()
+        );
     }
 }
 

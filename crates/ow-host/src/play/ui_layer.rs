@@ -68,11 +68,22 @@ use crate::vendor_movie::{
 };
 use crate::vendors::VendorOverlayView;
 
-/// Target cadence for advancing and rasterizing Borderlands 2's Scaleform `UI_HUD.HUD` movie
-/// (`1 / 60 s` = 60 Hz; `UI_HUD.HUD` is authored at 30 fps, so 60 Hz is 2x its native rate).
-/// Intermediate uncapped frames composite the cached offscreen GPU texture directly (**UNVERIFIED**
-/// host cadence).
+/// Legacy 60 Hz reference step interval (`1 / 60 s`); gameplay BL2 HUD rendering now uses
+/// dirty-cached two-tier pacing ([`HUD_ACTIVE_REFRESH_INTERVAL_SEC`] /
+/// [`HUD_IDLE_REFRESH_INTERVAL_SEC`]; **UNVERIFIED** host cadence).
 pub const HUD_STEP_INTERVAL_SECS: f32 = 1.0 / 60.0;
+
+/// Active continuous-motion refresh cap for Borderlands 2's Scaleform `UI_HUD.HUD` movie
+/// (`1 / 30 s` = 30 Hz, matching `UI_HUD.HUD`'s authored 30 fps timeline; **UNVERIFIED** host
+/// frame-pacing stand-in). High-priority discrete changes (health, shield, ammo, reload,
+/// Phaselock, hit arrows, prompts, FFYL) still refresh immediately on that exact frame.
+pub const HUD_ACTIVE_REFRESH_INTERVAL_SEC: f32 = 1.0 / 30.0;
+
+/// Idle refresh cap for Borderlands 2's Scaleform `UI_HUD.HUD` movie when the pushed
+/// [`Bl2HudState`] is unchanged, viewport size is unchanged, and no transient HUD animation is
+/// active (`1 / 15 s` = 15 Hz; **UNVERIFIED** host frame-pacing stand-in). Intermediate frames
+/// reuse the already-rendered cached `wgpu::Texture` directly via `UiCompositor`.
+pub const HUD_IDLE_REFRESH_INTERVAL_SEC: f32 = 1.0 / 15.0;
 
 /// Upper bound on accumulated `dt` passed into a single Ruffle HUD advance after a frame stall.
 const MAX_HUD_ADVANCE_DT_SECS: f32 = 0.25;
@@ -552,9 +563,10 @@ fn round_pool_key(value: f32) -> u64 {
 }
 
 /// Quantized discrete HUD fields whose change triggers an immediate Ruffle HUD re-render instead of
-/// waiting for the next [`HUD_STEP_INTERVAL_SECS`] tick. Smoothly-decaying floats (`crosshair_bloom`,
-/// active Phaselock countdown fraction, cooldown drain fraction, FFYL bleed-out fraction) animate at
-/// 60 Hz while discrete state transitions still update on the exact frame they occur.
+/// waiting for the next [`HUD_ACTIVE_REFRESH_INTERVAL_SEC`] / [`HUD_IDLE_REFRESH_INTERVAL_SEC`]
+/// tick. Smoothly-decaying floats (`crosshair_bloom`, active Phaselock countdown fraction,
+/// cooldown drain fraction, FFYL bleed-out fraction) animate at 30 Hz while discrete combat state
+/// transitions still update on the exact frame they occur.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DiscreteHudKey {
     health_rounded: u64,
@@ -569,6 +581,7 @@ struct DiscreteHudKey {
     reloading: bool,
     grenades: u32,
     grenades_max: u32,
+    state_class_icon: HudVaultHunterIcon,
     character_frame: u32,
     skill_icon_path: Option<String>,
     level: u32,
@@ -576,6 +589,8 @@ struct DiscreteHudKey {
     class_mod_text: String,
     skill_active: bool,
     skill_on_cooldown: bool,
+    state_active_buff_count: usize,
+    state_shield_breaking_pulse: bool,
     down_phase: DownPhase,
     bleedout_bar_frame: u32,
     injured_title: Option<String>,
@@ -645,6 +660,7 @@ impl DiscreteHudKey {
             reloading: hud.is_some_and(|h| h.reloading),
             grenades: state.grenades,
             grenades_max: state.grenades_max,
+            state_class_icon: state.class_icon,
             character_frame: state.character_frame,
             skill_icon_path: state.skill_icon_path.clone(),
             level: state.level,
@@ -653,6 +669,8 @@ impl DiscreteHudKey {
             skill_active: state.skill_active_remaining.is_some(),
             skill_on_cooldown: state.skill_cooldown_remaining.is_finite()
                 && state.skill_cooldown_remaining > 0.0,
+            state_active_buff_count: state.active_buffs.len().min(5),
+            state_shield_breaking_pulse: state.shield_breaking_pulse,
             down_phase: state.down_phase,
             bleedout_bar_frame,
             injured_title: state.injured_title.clone(),
@@ -784,16 +802,75 @@ enum HudFrameAction {
     ReuseCache,
 }
 
+/// Returns `true` when gameplay HUD state has an active transient animation or continuous float
+/// delta that warrants `30 Hz` ([`HUD_ACTIVE_REFRESH_INTERVAL_SEC`]) pacing instead of `15 Hz`
+/// idle caching ([`HUD_IDLE_REFRESH_INTERVAL_SEC`]; **UNVERIFIED** host heuristic).
+fn hud_has_active_animation(
+    state: Option<&Bl2HudState>,
+    last_state: Option<&Bl2HudState>,
+    hud: Option<&HudSnapshot>,
+    overlay: Option<&Bl2HudSkillClassOverlay>,
+    driver: Option<&Bl2HudDriver>,
+) -> bool {
+    if driver.is_some_and(|d| {
+        !d.is_3d_turn_applied()
+            || d.active_training_text().is_some()
+            || d.active_cash_delta().is_some()
+    }) {
+        return true;
+    }
+    if hud.is_some_and(|h| h.reloading) {
+        return true;
+    }
+    if overlay.is_some_and(|ov| {
+        ov.action_skill_active_frac.is_some()
+            || !ov.active_buffs.is_empty()
+            || ov.shield_breaking_pulse
+    }) {
+        return true;
+    }
+    match (state, last_state) {
+        (Some(cur), Some(prev)) if cur != prev => true,
+        (Some(cur), _) => {
+            (cur.crosshair_bloom.is_finite() && cur.crosshair_bloom > 0.0)
+                || cur.skill_active_remaining.is_some()
+                || (cur.skill_cooldown_remaining.is_finite() && cur.skill_cooldown_remaining > 0.0)
+                || !cur.active_buffs.is_empty()
+                || matches!(cur.down_phase, DownPhase::Downed | DownPhase::BleedingOut)
+                || cur.second_wind_active
+                || cur.shield_breaking_pulse
+        }
+        (None, Some(_)) => true,
+        (None, None) => false,
+    }
+}
+
 /// Scheduling policy for [`HudCadence::decide`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CadenceMode {
     /// Non-BL2 synthetic movies (`--ui-swf`, `--slice-gate --windowed`): advance and render every frame.
     EveryFrame,
-    /// Gameplay BL2 HUD (`UI_HUD.HUD`): 60 Hz periodic timer + immediate render on discrete change.
-    Periodic60Hz,
-    /// Open BL2 Inventory (`UI_StatusMenu.StatusMenu`): strictly event-driven (NO 60 Hz timer);
+    /// Gameplay BL2 HUD (`UI_HUD.HUD`): dirty-cached two-tier refresh — immediate on first frame,
+    /// deterministic `dt == 0.0` screenshot, resize, or high-priority discrete state change;
+    /// capped at 30 Hz ([`HUD_ACTIVE_REFRESH_INTERVAL_SEC`]) during smooth continuous motion /
+    /// transient HUD animations and 15 Hz ([`HUD_IDLE_REFRESH_INTERVAL_SEC`]) while idle
+    /// (**UNVERIFIED** host frame-pacing stand-in).
+    HudThrottled { active_motion: bool },
+    /// Open BL2 Inventory (`UI_StatusMenu.StatusMenu`): strictly event-driven (NO periodic timer);
     /// advances/renders ONLY on dirty, invalid cache, resize, discrete state change, or active settle frames.
     EventDriven { needs_settle: bool },
+}
+
+/// Discrete key input passed into [`HudCadence::decide`], allowing the idle gameplay HUD fast path
+/// to skip constructing [`DiscreteHudKey`] when the full [`Bl2HudState`] is byte-for-byte equal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DiscreteKeyInput {
+    /// Mode does not track discrete keys (`CadenceMode::EveryFrame`).
+    Unused,
+    /// Caller verified the pushed HUD state is identical to the last rendered frame (zero-alloc).
+    Unchanged,
+    /// Freshly computed discrete key to diff against `last_discrete_key`.
+    Key(DiscreteUiKey),
 }
 
 /// Pure, GPU-free cadence and dirty-state tracker for [`WindowedUiLayer`].
@@ -829,13 +906,17 @@ impl HudCadence {
         self.last_discrete_key = Some(key);
     }
 
+    fn has_last_key(&self) -> bool {
+        self.last_discrete_key.is_some()
+    }
+
     fn decide(
         &mut self,
         step_dt: f32,
         mode: CadenceMode,
         has_valid_cache: bool,
         size_changed: bool,
-        discrete_key: Option<DiscreteUiKey>,
+        discrete_key: DiscreteKeyInput,
     ) -> HudFrameAction {
         let clean_dt = if step_dt.is_finite() && step_dt >= 0.0 {
             step_dt
@@ -846,31 +927,55 @@ impl HudCadence {
             CadenceMode::EveryFrame => {
                 self.dt_accum = 0.0;
                 self.dirty = false;
-                self.last_discrete_key = discrete_key;
+                self.last_discrete_key = match discrete_key {
+                    DiscreteKeyInput::Key(k) => Some(k),
+                    DiscreteKeyInput::Unused | DiscreteKeyInput::Unchanged => None,
+                };
                 HudFrameAction::Render { advance_dt: clean_dt }
             }
-            CadenceMode::Periodic60Hz => {
+            CadenceMode::HudThrottled { active_motion } => {
                 let clamped_dt = clean_dt.min(MAX_HUD_ADVANCE_DT_SECS);
                 self.dt_accum = (self.dt_accum + clamped_dt).min(MAX_HUD_ADVANCE_DT_SECS);
-                let discrete_changed = discrete_key != self.last_discrete_key;
+                // Keep headless/scripted screenshots deterministic: an explicit `Duration::ZERO`
+                // (`step_dt == 0.0`, excluding NaN and negative dt) always renders immediately.
+                let deterministic_zero_dt = step_dt == 0.0;
+                let discrete_changed = match &discrete_key {
+                    DiscreteKeyInput::Unchanged => self.last_discrete_key.is_none(),
+                    DiscreteKeyInput::Unused => self.last_discrete_key.is_some(),
+                    DiscreteKeyInput::Key(k) => self.last_discrete_key.as_ref() != Some(k),
+                };
+                let refresh_interval = if active_motion {
+                    HUD_ACTIVE_REFRESH_INTERVAL_SEC
+                } else {
+                    HUD_IDLE_REFRESH_INTERVAL_SEC
+                };
                 let needs_render = self.dirty
                     || !has_valid_cache
                     || size_changed
+                    || deterministic_zero_dt
                     || discrete_changed
-                    || self.dt_accum >= HUD_STEP_INTERVAL_SECS;
+                    || self.dt_accum >= refresh_interval;
 
                 if needs_render {
                     let advance_dt = self.dt_accum;
                     self.dt_accum = 0.0;
                     self.dirty = false;
-                    self.last_discrete_key = discrete_key;
+                    match discrete_key {
+                        DiscreteKeyInput::Key(k) => self.last_discrete_key = Some(k),
+                        DiscreteKeyInput::Unused => self.last_discrete_key = None,
+                        DiscreteKeyInput::Unchanged => {}
+                    }
                     HudFrameAction::Render { advance_dt }
                 } else {
                     HudFrameAction::ReuseCache
                 }
             }
             CadenceMode::EventDriven { needs_settle } => {
-                let discrete_changed = discrete_key != self.last_discrete_key;
+                let discrete_changed = match &discrete_key {
+                    DiscreteKeyInput::Unchanged => self.last_discrete_key.is_none(),
+                    DiscreteKeyInput::Unused => self.last_discrete_key.is_some(),
+                    DiscreteKeyInput::Key(k) => self.last_discrete_key.as_ref() != Some(k),
+                };
                 let needs_render = self.dirty
                     || !has_valid_cache
                     || size_changed
@@ -885,7 +990,11 @@ impl HudCadence {
                     };
                     self.dt_accum = 0.0;
                     self.dirty = false;
-                    self.last_discrete_key = discrete_key;
+                    match discrete_key {
+                        DiscreteKeyInput::Key(k) => self.last_discrete_key = Some(k),
+                        DiscreteKeyInput::Unused => self.last_discrete_key = None,
+                        DiscreteKeyInput::Unchanged => {}
+                    }
                     HudFrameAction::Render { advance_dt }
                 } else {
                     self.dt_accum = 0.0;
@@ -942,24 +1051,31 @@ impl Default for InventoryPresentation {
     }
 }
 
-/// Cached GPU bind groups, optional per-layer 3D tilts/fades, and [`UiSnapshot`] for [`WindowedUiLayer`].
+/// Cached GPU bind groups, optional per-layer 3D tilts/fades, last rendered [`Bl2HudState`], and
+/// [`UiSnapshot`] for [`WindowedUiLayer`].
 #[derive(Default)]
 struct HudTextureCache {
     cadence: HudCadence,
     entries: Vec<CachedLayerEntry>,
     last_snapshot: Option<UiSnapshot>,
+    last_hud_render_state: Option<Bl2HudState>,
+    last_hud_reloading: bool,
 }
 
 impl HudTextureCache {
     fn invalidate(&mut self) {
         self.entries.clear();
         self.last_snapshot = None;
+        self.last_hud_render_state = None;
+        self.last_hud_reloading = false;
         self.cadence.invalidate();
     }
 
     fn reset(&mut self) {
         self.entries.clear();
         self.last_snapshot = None;
+        self.last_hud_render_state = None;
+        self.last_hud_reloading = false;
         self.cadence.reset();
     }
 
@@ -1063,6 +1179,8 @@ pub struct WindowedUiLayer {
     post_widget_init_due: bool,
     last_error: Option<String>,
     ruffle_renders_total: u64,
+    hud_cache_hits_total: u64,
+    hud_cache_misses_total: u64,
     hud_cache: HudTextureCache,
 }
 
@@ -1158,6 +1276,8 @@ impl WindowedUiLayer {
             post_widget_init_due: false,
             last_error: None,
             ruffle_renders_total: 0,
+            hud_cache_hits_total: 0,
+            hud_cache_misses_total: 0,
             hud_cache: HudTextureCache::default(),
         }
     }
@@ -2565,6 +2685,12 @@ impl WindowedUiLayer {
         self.ruffle_renders_total
     }
 
+    /// Cumulative `(hits, misses)` counts for dirty-cached gameplay HUD frames (`HudThrottled`
+    /// cache reuse vs Ruffle re-rasterization), used by opt-in `OW_PERF_LOG=1` diagnostics.
+    pub fn hud_cache_stats(&self) -> (u64, u64) {
+        (self.hud_cache_hits_total, self.hud_cache_misses_total)
+    }
+
     /// Incrementally loads and boots `StatusMenu.swf` across idle gameplay frames without blocking:
     /// - First call (when `inventory_movie` is `None`): rewrites the SWF stage rect to `1280x720`,
     ///   calls `player.load_with_virtual_assets`, and creates `Bl2InventoryDriver::new` with zero
@@ -3507,6 +3633,15 @@ impl WindowedUiLayer {
             )));
         }
 
+        let hud_reloading = hud.is_some_and(|h| h.reloading);
+        let bl2_hud_booted = self.bl2_hud.as_ref().is_some_and(Bl2HudDriver::is_booted);
+        let hud_state_identical = !inventory_open
+            && bl2_hud_booted
+            && match (bl2_state, self.hud_cache.last_hud_render_state.as_ref()) {
+                (Some(cur), Some(prev)) => cur == prev && hud_reloading == self.hud_cache.last_hud_reloading,
+                (None, None) => hud_reloading == self.hud_cache.last_hud_reloading,
+                _ => false,
+            };
         let cadence_mode = if skills_active {
             self.bl2_skills.as_ref().map_or(CadenceMode::EveryFrame, |d| {
                 CadenceMode::EventDriven {
@@ -3537,24 +3672,39 @@ impl WindowedUiLayer {
                     needs_settle: d.needs_settle_frames(),
                 }
             })
-        } else if self.bl2_hud.is_some() {
-            CadenceMode::Periodic60Hz
+        } else if bl2_hud_booted {
+            let active_motion = hud_has_active_animation(
+                bl2_state,
+                self.hud_cache.last_hud_render_state.as_ref(),
+                hud,
+                self.hud_skill_class_overlay.as_ref(),
+                self.bl2_hud.as_ref(),
+            );
+            CadenceMode::HudThrottled { active_motion }
         } else {
             CadenceMode::EveryFrame
         };
+        let is_hud_throttled = matches!(cadence_mode, CadenceMode::HudThrottled { .. });
         let cache_enabled = !matches!(cadence_mode, CadenceMode::EveryFrame);
         let has_valid_cache = self.hud_cache.has_valid_cache(&active_handles);
         let discrete_key = if !cache_enabled {
-            None
+            DiscreteKeyInput::Unused
         } else if let Some(inv_view) = inventory_ui {
-            Some(DiscreteUiKey::Inventory(
+            DiscreteKeyInput::Key(DiscreteUiKey::Inventory(
                 DiscreteInventoryKey::from_view_and_tabs(inv_view, combined_hover, &self.status_tabs),
             ))
+        } else if hud_state_identical
+            && has_valid_cache
+            && !size_changed
+            && !self.hud_cache.cadence.dirty
+            && self.hud_cache.cadence.has_last_key()
+        {
+            DiscreteKeyInput::Unchanged
         } else {
             let skill_ov = self.hud_skill_class_overlay.as_ref();
             let hide_xhair = self.hide_hip_crosshair;
             let loot_card = self.hud_ground_loot_card.as_ref();
-            Some(DiscreteUiKey::Hud(bl2_state.map(|state| {
+            DiscreteKeyInput::Key(DiscreteUiKey::Hud(bl2_state.map(|state| {
                 DiscreteHudKey::from_state_with_overlay(state, hud, skill_ov, hide_xhair, loot_card)
             })))
         };
@@ -3582,21 +3732,39 @@ impl WindowedUiLayer {
             discrete_key,
         ) {
             HudFrameAction::ReuseCache => {
-                let mut uniform_updated = false;
-                let mut cached_refs = Vec::with_capacity(self.hud_cache.entries.len());
-                for entry in &self.hud_cache.entries {
+                if is_hud_throttled {
+                    self.hud_cache_hits_total = self.hud_cache_hits_total.saturating_add(1);
+                }
+                if let [entry] = self.hud_cache.entries.as_slice() {
                     let (effective_tilt, use_tilted) = resolve_entry(entry);
-                    if use_tilted && !uniform_updated && let Some(q) = queue {
+                    if use_tilted && let Some(q) = queue {
                         let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
                         let _ = compositor.update_tilt_uniform(q, tilt, entry.right_fade);
-                        uniform_updated = true;
                     }
-                    cached_refs.push(entry.bind_group_for(use_tilted));
+                    let single_ref = [entry.bind_group_for(use_tilted)];
+                    compositor.encode_cached_layers(encoder, target, &single_ref);
+                } else {
+                    let mut uniform_updated = false;
+                    let mut cached_refs = Vec::with_capacity(self.hud_cache.entries.len());
+                    for entry in &self.hud_cache.entries {
+                        let (effective_tilt, use_tilted) = resolve_entry(entry);
+                        if use_tilted && !uniform_updated && let Some(q) = queue {
+                            let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
+                            let _ = compositor.update_tilt_uniform(q, tilt, entry.right_fade);
+                            uniform_updated = true;
+                        }
+                        cached_refs.push(entry.bind_group_for(use_tilted));
+                    }
+                    compositor.encode_cached_layers(encoder, target, &cached_refs);
                 }
-                compositor.encode_cached_layers(encoder, target, &cached_refs);
                 return Ok(self.hud_cache.last_snapshot.clone());
             }
-            HudFrameAction::Render { advance_dt } => advance_dt,
+            HudFrameAction::Render { advance_dt } => {
+                if is_hud_throttled {
+                    self.hud_cache_misses_total = self.hud_cache_misses_total.saturating_add(1);
+                }
+                advance_dt
+            }
         };
 
         self.last_error = resize_error;
@@ -3788,9 +3956,18 @@ impl WindowedUiLayer {
         if cache_enabled && next_entries.len() == active_handles.len() && self.last_error.is_none() {
             self.hud_cache.entries = next_entries;
             self.hud_cache.last_snapshot = Some(snapshot.clone());
+            if !inventory_open {
+                self.hud_cache.last_hud_render_state = bl2_state.cloned();
+                self.hud_cache.last_hud_reloading = hud_reloading;
+            } else {
+                self.hud_cache.last_hud_render_state = None;
+                self.hud_cache.last_hud_reloading = false;
+            }
         } else {
             self.hud_cache.entries.clear();
             self.hud_cache.last_snapshot = None;
+            self.hud_cache.last_hud_render_state = None;
+            self.hud_cache.last_hud_reloading = false;
             if cache_enabled {
                 self.hud_cache.cadence.invalidate();
             }
@@ -4631,50 +4808,188 @@ mod tests {
         Bl2HudState::from_play_snapshots(None, None)
     }
 
-    fn hud_key(state: &Bl2HudState, hud: Option<&HudSnapshot>) -> Option<DiscreteUiKey> {
-        Some(DiscreteUiKey::Hud(Some(DiscreteHudKey::from_state(state, hud))))
+    fn hud_key(state: &Bl2HudState, hud: Option<&HudSnapshot>) -> DiscreteKeyInput {
+        DiscreteKeyInput::Key(DiscreteUiKey::Hud(Some(DiscreteHudKey::from_state(
+            state, hud,
+        ))))
     }
 
     #[test]
-    fn hud_cadence_renders_first_frame_and_reuses_cache_until_60hz_interval() {
+    fn hud_cadence_renders_first_frame_and_throttles_idle_15hz_and_active_30hz() {
         let mut cadence = HudCadence::default();
         let mut state = sample_state();
         let key0 = hud_key(&state, None);
 
         // First frame must render immediately even with dt = 0.0.
         assert_eq!(
-            cadence.decide(0.0, CadenceMode::Periodic60Hz, false, false, key0.clone()),
+            cadence.decide(
+                0.0,
+                CadenceMode::HudThrottled { active_motion: false },
+                false,
+                false,
+                key0.clone()
+            ),
             HudFrameAction::Render { advance_dt: 0.0 }
         );
 
-        // Fast 2 ms intermediate frames with unchanged discrete state reuse the cached GPU texture,
-        // even while crosshair_bloom smoothly decays between frames.
-        for i in 1..=8 {
-            state.crosshair_bloom = (i as f32) * 0.05;
-            let key = hud_key(&state, None);
+        // Unchanged idle state at 60 fps (16 ms frames) reuses cache for 4 frames (64 ms < 1/15 s)
+        // and only re-renders once accumulated dt reaches 15 Hz (66.67 ms).
+        for i in 1..=4 {
             assert_eq!(
-                cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, key),
+                cadence.decide(
+                    0.016,
+                    CadenceMode::HudThrottled { active_motion: false },
+                    true,
+                    false,
+                    DiscreteKeyInput::Unchanged
+                ),
                 HudFrameAction::ReuseCache,
-                "frame {i} should reuse cache before 60 Hz threshold"
+                "idle frame {i} ({} ms) should reuse cache below 15 Hz threshold",
+                i * 16
             );
         }
-
-        // 9th 2 ms frame reaches 18 ms >= 1/60 s and triggers an advance with full accumulated dt.
-        match cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, key0.clone()) {
+        match cadence.decide(
+            0.016,
+            CadenceMode::HudThrottled { active_motion: false },
+            true,
+            false,
+            DiscreteKeyInput::Unchanged,
+        ) {
             HudFrameAction::Render { advance_dt } => {
                 assert!(
-                    (advance_dt - 0.018).abs() < 1e-5,
-                    "expected accumulated advance_dt ~0.018, got {advance_dt}"
+                    (advance_dt - 0.080).abs() < 1e-5,
+                    "expected accumulated idle advance_dt ~0.080, got {advance_dt}"
                 );
             }
-            HudFrameAction::ReuseCache => panic!("expected Render once accumulated dt >= 1/60s"),
+            HudFrameAction::ReuseCache => panic!("expected Render once idle dt >= 1/15 s"),
         }
 
-        // Accumulator reset cleanly: the next 2 ms frame reuses cache again.
+        // Smooth continuous motion (e.g., decaying crosshair_bloom) caps re-rasterization to 30 Hz
+        // (1/30 s = 33.33 ms): 16 ms reuses cache, 2nd 16 ms (32 ms) still reuses, 3rd (48 ms) renders.
+        state.crosshair_bloom = 0.25;
         assert_eq!(
-            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, key0),
+            cadence.decide(
+                0.016,
+                CadenceMode::HudThrottled { active_motion: true },
+                true,
+                false,
+                hud_key(&state, None)
+            ),
+            HudFrameAction::ReuseCache,
+            "16 ms smooth bloom frame must reuse cache below 30 Hz threshold"
+        );
+        state.crosshair_bloom = 0.15;
+        assert_eq!(
+            cadence.decide(
+                0.016,
+                CadenceMode::HudThrottled { active_motion: true },
+                true,
+                false,
+                hud_key(&state, None)
+            ),
+            HudFrameAction::ReuseCache,
+            "32 ms smooth bloom frame must reuse cache below 30 Hz threshold"
+        );
+        state.crosshair_bloom = 0.05;
+        match cadence.decide(
+            0.016,
+            CadenceMode::HudThrottled { active_motion: true },
+            true,
+            false,
+            hud_key(&state, None),
+        ) {
+            HudFrameAction::Render { advance_dt } => {
+                assert!(
+                    (advance_dt - 0.048).abs() < 1e-5,
+                    "expected accumulated active advance_dt ~0.048, got {advance_dt}"
+                );
+            }
+            HudFrameAction::ReuseCache => panic!("expected Render once active dt >= 1/30 s"),
+        }
+
+        // Accumulator reset cleanly: the next 16 ms frame reuses cache again.
+        assert_eq!(
+            cadence.decide(
+                0.016,
+                CadenceMode::HudThrottled { active_motion: true },
+                true,
+                false,
+                hud_key(&state, None)
+            ),
             HudFrameAction::ReuseCache
         );
+    }
+
+    #[test]
+    fn hud_cadence_zero_dt_always_renders_immediately_for_screenshot_determinism() {
+        let mut cadence = HudCadence::default();
+        let state = sample_state();
+        let key = hud_key(&state, None);
+
+        assert_eq!(
+            cadence.decide(
+                0.0,
+                CadenceMode::HudThrottled { active_motion: false },
+                false,
+                false,
+                key.clone()
+            ),
+            HudFrameAction::Render { advance_dt: 0.0 }
+        );
+        assert_eq!(
+            cadence.decide(
+                0.016,
+                CadenceMode::HudThrottled { active_motion: false },
+                true,
+                false,
+                DiscreteKeyInput::Unchanged
+            ),
+            HudFrameAction::ReuseCache
+        );
+        // Explicit `Duration::ZERO` (dt == 0.0) renders immediately even with a valid idle cache.
+        match cadence.decide(
+            0.0,
+            CadenceMode::HudThrottled { active_motion: false },
+            true,
+            false,
+            DiscreteKeyInput::Unchanged,
+        ) {
+            HudFrameAction::Render { advance_dt } => {
+                assert!((advance_dt - 0.016).abs() < 1e-5);
+            }
+            HudFrameAction::ReuseCache => {
+                panic!("dt == 0.0 must always render immediately for deterministic screenshots")
+            }
+        }
+    }
+
+    #[test]
+    fn hud_has_active_animation_distinguishes_idle_from_continuous_motion() {
+        let idle = sample_state();
+        assert!(!hud_has_active_animation(Some(&idle), Some(&idle), None, None, None));
+
+        // Any smooth float delta against last rendered state marks active motion (30 Hz).
+        let mut bloom = idle.clone();
+        bloom.crosshair_bloom = 0.35;
+        assert!(hud_has_active_animation(Some(&bloom), Some(&idle), None, None, None));
+        assert!(hud_has_active_animation(Some(&bloom), Some(&bloom), None, None, None));
+        // Returning from bloom > 0 back to 0 still marks active motion until the 0.0 frame is rendered.
+        assert!(hud_has_active_animation(Some(&idle), Some(&bloom), None, None, None));
+
+        // Active Phaselock or cooldown drain marks active motion (30 Hz).
+        let mut skill_cd = idle.clone();
+        skill_cd.skill_cooldown_remaining = 0.5;
+        assert!(hud_has_active_animation(Some(&skill_cd), Some(&skill_cd), None, None, None));
+
+        // Reloading marks active motion (30 Hz).
+        let mut hud = HudSnapshot::default();
+        hud.reloading = true;
+        assert!(hud_has_active_animation(Some(&idle), Some(&idle), Some(&hud), None, None));
+
+        // FFYL marks active motion (30 Hz).
+        let mut downed = idle.clone();
+        downed.down_phase = DownPhase::Downed;
+        assert!(hud_has_active_animation(Some(&downed), Some(&downed), None, None, None));
     }
 
     #[test]
@@ -4682,22 +4997,24 @@ mod tests {
         let mut cadence = HudCadence::default();
         let mut state = sample_state();
         let mut hud = HudSnapshot::default();
+        let idle_mode = CadenceMode::HudThrottled { active_motion: false };
+        let active_mode = CadenceMode::HudThrottled { active_motion: true };
 
         // Prime first frame.
         let key0 = hud_key(&state, Some(&hud));
         assert_eq!(
-            cadence.decide(0.0, CadenceMode::Periodic60Hz, false, false, key0.clone()),
+            cadence.decide(0.0, idle_mode, false, false, key0.clone()),
             HudFrameAction::Render { advance_dt: 0.0 }
         );
         // Unchanged 2 ms frame reuses cache.
         assert_eq!(
-            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, key0),
+            cadence.decide(0.002, idle_mode, true, false, key0),
             HudFrameAction::ReuseCache
         );
 
         // Firing decrements ammo_in_clip -> immediate re-render consuming accumulated 4 ms.
         state.ammo_in_clip -= 1;
-        match cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_key(&state, Some(&hud))) {
+        match cadence.decide(0.002, active_mode, true, false, hud_key(&state, Some(&hud))) {
             HudFrameAction::Render { advance_dt } => assert!((advance_dt - 0.004).abs() < 1e-5),
             HudFrameAction::ReuseCache => panic!("ammo change must trigger immediate render"),
         }
@@ -4705,7 +5022,29 @@ mod tests {
         // Taking health damage -> immediate re-render.
         state.health = 150.0;
         assert!(matches!(
-            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_key(&state, Some(&hud))),
+            cadence.decide(0.002, active_mode, true, false, hud_key(&state, Some(&hud))),
+            HudFrameAction::Render { .. }
+        ));
+
+        // Shield change -> immediate re-render.
+        state.shield = Some(40.0);
+        assert!(matches!(
+            cadence.decide(0.002, active_mode, true, false, hud_key(&state, Some(&hud))),
+            HudFrameAction::Render { .. }
+        ));
+
+        // Hit arrow / damage indicator -> immediate re-render.
+        state.hit_count += 1;
+        state.hit_side = Some('r');
+        assert!(matches!(
+            cadence.decide(0.002, active_mode, true, false, hud_key(&state, Some(&hud))),
+            HudFrameAction::Render { .. }
+        ));
+
+        // Interact prompt change -> immediate re-render.
+        state.set_interact_prompt_text(Some("[E] OPEN"));
+        assert!(matches!(
+            cadence.decide(0.002, active_mode, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
 
@@ -4713,42 +5052,42 @@ mod tests {
         state.skill_active_remaining = Some(1.0);
         state.skill_cooldown_remaining = 1.0;
         assert!(matches!(
-            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_key(&state, Some(&hud))),
+            cadence.decide(0.002, active_mode, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
 
-        // Smooth Phaselock active timer tick (Some(1.0) -> Some(0.99)) within 2 ms stays cached until 60 Hz.
+        // Smooth Phaselock active timer tick (Some(1.0) -> Some(0.99)) within 2 ms stays cached until 30 Hz.
         state.skill_active_remaining = Some(0.99);
         assert_eq!(
-            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_key(&state, Some(&hud))),
+            cadence.decide(0.002, active_mode, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::ReuseCache
         );
 
         // Phaselock ending (Some -> None) -> immediate re-render.
         state.skill_active_remaining = None;
         assert!(matches!(
-            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_key(&state, Some(&hud))),
+            cadence.decide(0.002, active_mode, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
 
         // Reloading flag toggle -> immediate re-render.
         hud.reloading = true;
         assert!(matches!(
-            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_key(&state, Some(&hud))),
+            cadence.decide(0.002, active_mode, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
 
         // Entering Fight For Your Life -> immediate re-render.
         state.down_phase = DownPhase::Downed;
         assert!(matches!(
-            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_key(&state, Some(&hud))),
+            cadence.decide(0.002, active_mode, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
 
         // Weapon title swap -> immediate re-render.
         state.weapon_title = Some("Vladof Resolute Dart".to_string());
         assert!(matches!(
-            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_key(&state, Some(&hud))),
+            cadence.decide(0.002, active_mode, true, false, hud_key(&state, Some(&hud))),
             HudFrameAction::Render { .. }
         ));
     }
@@ -4758,18 +5097,19 @@ mod tests {
         let mut cadence = HudCadence::default();
         let state = sample_state();
         let key = hud_key(&state, None);
+        let idle_mode = CadenceMode::HudThrottled { active_motion: false };
 
         assert_eq!(
-            cadence.decide(0.0, CadenceMode::Periodic60Hz, false, false, key.clone()),
+            cadence.decide(0.0, idle_mode, false, false, key.clone()),
             HudFrameAction::Render { advance_dt: 0.0 }
         );
         assert_eq!(
-            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, key.clone()),
+            cadence.decide(0.002, idle_mode, true, false, key.clone()),
             HudFrameAction::ReuseCache
         );
 
         // Resize forces immediate re-render and consumes accumulated 4 ms.
-        match cadence.decide(0.002, CadenceMode::Periodic60Hz, false, true, key.clone()) {
+        match cadence.decide(0.002, idle_mode, false, true, key.clone()) {
             HudFrameAction::Render { advance_dt } => assert!((advance_dt - 0.004).abs() < 1e-5),
             HudFrameAction::ReuseCache => panic!("resize must force immediate render"),
         }
@@ -4777,23 +5117,23 @@ mod tests {
         // Explicit invalidate forces immediate re-render even when cache flag is still true.
         cadence.invalidate();
         assert!(matches!(
-            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, key.clone()),
+            cadence.decide(0.002, idle_mode, true, false, key.clone()),
             HudFrameAction::Render { .. }
         ));
 
         // Non-finite and negative dt are sanitized cleanly without poisoning accumulator.
         assert_eq!(
-            cadence.decide(f32::NAN, CadenceMode::Periodic60Hz, true, false, key.clone()),
+            cadence.decide(f32::NAN, idle_mode, true, false, key.clone()),
             HudFrameAction::ReuseCache
         );
         assert_eq!(
-            cadence.decide(-1.0, CadenceMode::Periodic60Hz, true, false, key.clone()),
+            cadence.decide(-1.0, idle_mode, true, false, key.clone()),
             HudFrameAction::ReuseCache
         );
 
         // Large stall dt is clamped to MAX_HUD_ADVANCE_DT_SECS.
         assert_eq!(
-            cadence.decide(2.5, CadenceMode::Periodic60Hz, true, false, key),
+            cadence.decide(2.5, idle_mode, true, false, key),
             HudFrameAction::Render { advance_dt: MAX_HUD_ADVANCE_DT_SECS }
         );
     }
@@ -4805,23 +5145,24 @@ mod tests {
         let mut cadence = HudCadence::default();
         let hud_state = sample_state();
         let hud_k = hud_key(&hud_state, None);
+        let idle_mode = CadenceMode::HudThrottled { active_motion: false };
 
         let mut inv = InventoryState::with_starter_items(8, Vec::new());
         let _ = inv.open(Some(0));
         let view_a = inv
             .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
             .unwrap();
-        let inv_k_a = Some(DiscreteUiKey::Inventory(DiscreteInventoryKey::from_view(
-            &view_a, 0,
-        )));
+        let inv_k_a = DiscreteKeyInput::Key(DiscreteUiKey::Inventory(
+            DiscreteInventoryKey::from_view(&view_a, 0),
+        ));
 
         // Prime HUD frame, then verify cached reuse.
         assert_eq!(
-            cadence.decide(0.0, CadenceMode::Periodic60Hz, false, false, hud_k.clone()),
+            cadence.decide(0.0, idle_mode, false, false, hud_k.clone()),
             HudFrameAction::Render { advance_dt: 0.0 }
         );
         assert_eq!(
-            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_k.clone()),
+            cadence.decide(0.002, idle_mode, true, false, hud_k.clone()),
             HudFrameAction::ReuseCache
         );
 
@@ -4848,7 +5189,7 @@ mod tests {
             HudFrameAction::Render { .. }
         ));
         // Once settled (needs_settle == false), idle Inventory frames MUST return ReuseCache
-        // indefinitely even with dt > 16.67ms (60 Hz timer NEVER fires for StatusMenu!).
+        // indefinitely even with dt > 16.67ms (periodic timer NEVER fires for StatusMenu!).
         for step in 0..60 {
             assert_eq!(
                 cadence.decide(
@@ -4868,9 +5209,9 @@ mod tests {
         let view_b = inv
             .build_overlay_view(None, 250, 8, 8, &[100; 6], &[200; 6])
             .unwrap();
-        let inv_k_b = Some(DiscreteUiKey::Inventory(DiscreteInventoryKey::from_view(
-            &view_b, 0,
-        )));
+        let inv_k_b = DiscreteKeyInput::Key(DiscreteUiKey::Inventory(
+            DiscreteInventoryKey::from_view(&view_b, 0),
+        ));
         assert!(matches!(
             cadence.decide(
                 0.002,
@@ -4884,7 +5225,7 @@ mod tests {
 
         // Closing Inventory (back to HUD key) immediately invalidates cache and renders HUD.
         assert!(matches!(
-            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, hud_k),
+            cadence.decide(0.002, idle_mode, true, false, hud_k),
             HudFrameAction::Render { .. }
         ));
     }
@@ -4951,15 +5292,15 @@ mod tests {
 
         // Synthetic `--ui-swf` / `--slice-gate --windowed` movies (`CadenceMode::EveryFrame`) step every frame.
         assert_eq!(
-            cadence.decide(0.0, CadenceMode::EveryFrame, false, false, None),
+            cadence.decide(0.0, CadenceMode::EveryFrame, false, false, DiscreteKeyInput::Unused),
             HudFrameAction::Render { advance_dt: 0.0 }
         );
         assert_eq!(
-            cadence.decide(0.002, CadenceMode::EveryFrame, true, false, None),
+            cadence.decide(0.002, CadenceMode::EveryFrame, true, false, DiscreteKeyInput::Unused),
             HudFrameAction::Render { advance_dt: 0.002 }
         );
         assert_eq!(
-            cadence.decide(0.002, CadenceMode::EveryFrame, true, false, None),
+            cadence.decide(0.002, CadenceMode::EveryFrame, true, false, DiscreteKeyInput::Unused),
             HudFrameAction::Render { advance_dt: 0.002 }
         );
     }
@@ -5691,11 +6032,23 @@ mod tests {
         let k80 = DiscreteHudKey::from_state(&state, None);
         assert_eq!(k80.bleedout_bar_frame, bar_frame_down(0.80));
         assert!(matches!(
-            cadence.decide(0.0, CadenceMode::Periodic60Hz, false, false, Some(DiscreteUiKey::Hud(Some(k80.clone())))),
+            cadence.decide(
+                0.0,
+                CadenceMode::HudThrottled { active_motion: true },
+                false,
+                false,
+                DiscreteKeyInput::Key(DiscreteUiKey::Hud(Some(k80.clone())))
+            ),
             HudFrameAction::Render { .. }
         ));
         assert_eq!(
-            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, Some(DiscreteUiKey::Hud(Some(k80)))),
+            cadence.decide(
+                0.002,
+                CadenceMode::HudThrottled { active_motion: true },
+                true,
+                false,
+                DiscreteKeyInput::Key(DiscreteUiKey::Hud(Some(k80)))
+            ),
             HudFrameAction::ReuseCache
         );
 
@@ -5705,7 +6058,13 @@ mod tests {
         let k75 = DiscreteHudKey::from_state(&state, None);
         assert_ne!(k75.bleedout_bar_frame, bar_frame_down(0.80));
         assert!(matches!(
-            cadence.decide(0.002, CadenceMode::Periodic60Hz, true, false, Some(DiscreteUiKey::Hud(Some(k75)))),
+            cadence.decide(
+                0.002,
+                CadenceMode::HudThrottled { active_motion: true },
+                true,
+                false,
+                DiscreteKeyInput::Key(DiscreteUiKey::Hud(Some(k75)))
+            ),
             HudFrameAction::Render { .. }
         ));
 
