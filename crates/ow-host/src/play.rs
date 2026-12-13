@@ -261,6 +261,45 @@ pub fn view_projection_near(view: &ViewPose, width: u32, height: u32, near: f32)
     view_projection_fov(view, width, height, near, DEFAULT_FOV_DEG)
 }
 
+/// Minimum allowed horizontal field of view for ADS / scoped 3D rendering (`view_projection_fov_render`), degrees.
+pub const MIN_RENDER_FOV_DEG: f64 = 10.0;
+
+/// The vertical field of view at 16:9 for an arbitrary rendered horizontal field of view `horiz_fov_deg`,
+/// allowing ADS zoom down to [`MIN_RENDER_FOV_DEG`] (`10.0..=MAX_FOV_DEG`, e.g. Sniper `32°`, AR/SMG `45°`,
+/// Pistol `50°` confirmed in running `Borderlands2.exe` 2026-12-13):
+/// `2 atan(tan(h / 2) x 0.5625)`.
+pub fn vertical_fov_deg_for_render(horiz_fov_deg: f64) -> f64 {
+    let clamped = if horiz_fov_deg.is_finite() {
+        horiz_fov_deg.clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG)
+    } else {
+        PLAY_DEFAULT_FOV_DEG
+    };
+    let half = clamped.to_radians() / 2.0;
+    (2.0 * atan_f64(tan_f64(half) * 0.5625)).to_degrees()
+}
+
+/// Projection times view for `view` with an explicit rendered horizontal field of view `horiz_fov_deg`
+/// (clamped to `MIN_RENDER_FOV_DEG..=MAX_FOV_DEG` so ADS zooms below [`MIN_FOV_DEG`] actually tighten
+/// projection instead of saturating at `60°`, reverse-Z infinite far plane).
+pub fn view_projection_fov_render(
+    view: &ViewPose,
+    width: u32,
+    height: u32,
+    near: f32,
+    horiz_fov_deg: f64,
+) -> Option<Mat4> {
+    if width == 0 || height == 0 || !horiz_fov_deg.is_finite() {
+        return None;
+    }
+    let aspect = width as f32 / height as f32;
+    let projection = frame::perspective_reverse_z_infinite(
+        vertical_fov_deg_for_render(horiz_fov_deg) as f32,
+        aspect,
+        near,
+    )?;
+    Some(projection.mul(&frame::view_matrix(view.eye, view.rotation)?))
+}
+
 /// Projection times view for `view` with an explicit horizontal field of view `horiz_fov_deg` (clamped to
 /// `MIN_FOV_DEG..=MAX_FOV_DEG`, reverse-Z infinite far plane). Returns `None` for zero dimensions, non-finite FOV, or
 /// a view the boundary refuses.
@@ -6360,7 +6399,7 @@ impl PlayWorld {
         let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) else {
             return infer_weapon_optic_kind(self.active_weapon_family(), None);
         };
-        if matches!(slot.weapon_type, WeaponFamily::SniperRifle | WeaponFamily::Launcher) {
+        if matches!(slot.weapon_type, WeaponFamily::SniperRifle) {
             return WeaponOpticKind::MagnifyingScope;
         }
         let is_sight_hint = |name: &str| {
@@ -11519,11 +11558,26 @@ fn maya_renderer_style(hologram: bool) -> MayaRendererStyle {
     }
 }
 
-/// Converts a UE3 pawn capsule center (`Pawn.Location` / `PlayerStandIn.Location`) to grounded
+/// Confirmed in running `Borderlands2.exe` (2026-12-13 `bl-sdk` live probe on `Menumap`):
+/// `PlayerStandIn_2.SkeletalMeshComponent.Translation = [0.0, 0.0, -86.0]` (`Location.Z = 24272.836`,
+/// `feet_z_from_bounds = 24187.246`).
+const MAYA_STANDIN_MESH_OFFSET_Z: f32 = 86.0;
+
+/// Converts a UE3 pawn capsule center (`Pawn.Location`, e.g. New-U re-rez) to grounded
 /// world-space feet coordinates by subtracting Maya's 80 UU capsule half-height (`UNVERIFIED`
 /// host stand-in; matches `ow-assets/src/movement/mover.rs:90`).
 fn maya_grounded_feet_pos(capsule_center: [f32; 3]) -> [f32; 3] {
     [capsule_center[0], capsule_center[1], capsule_center[2] - 80.0]
+}
+
+/// Converts a `Menumap` `PlayerStandIn` actor location to grounded `Skel_SirenBody` feet coordinates
+/// using the live-confirmed `-86.0 UU` `SkeletalMeshComponent.Translation.Z` offset.
+fn maya_standin_feet_pos(stand_in_loc: [f32; 3]) -> [f32; 3] {
+    [
+        stand_in_loc[0],
+        stand_in_loc[1],
+        stand_in_loc[2] - MAYA_STANDIN_MESH_OFFSET_Z,
+    ]
 }
 
 struct RerezMayaRenderer {
@@ -11782,11 +11836,11 @@ impl RerezMayaRenderer {
         self.ready_to_draw = true;
     }
 
-    /// Skins Maya's 3rd-person body + head at a `PlayerStandIn` capsule center `feet_pos` (subtracting
-    /// Maya's 80 UU capsule half-height so her boots ground cleanly on the Pandora dirt) facing
-    /// `rotation.yaw` under natural scene `lighting`, used for the live `Menumap.upk` Front-End
-    /// podium (`PlayerStandIn`; lane WE-INT / WE3 / WE-POLISH; AI-assisted (Antigravity / Gemini 4
-    /// Neon); **UNVERIFIED** host stand-in).
+    /// Skins Maya's 3rd-person body + head at a `PlayerStandIn` actor location `feet_pos` (subtracting
+    /// the live-confirmed `86.0 UU` `SkeletalMeshComponent.Translation.Z` offset so her boots ground
+    /// cleanly on the Pandora dirt) facing `rotation.yaw` under natural scene `lighting`, used for the
+    /// live `Menumap.upk` Front-End podium (`PlayerStandIn`; lane WE-INT / WE3 / WE-POLISH; AI-assisted
+    /// (Antigravity / Gemini 4 Neon)).
     #[allow(clippy::too_many_arguments)]
     fn prepare_at_feet(
         &mut self,
@@ -11819,7 +11873,7 @@ impl RerezMayaRenderer {
             return;
         };
         let yaw_ru = frame::normalize_axis(rotation.yaw);
-        let grounded_pos = maya_grounded_feet_pos(feet_pos);
+        let grounded_pos = maya_standin_feet_pos(feet_pos);
         let Some(world_affine) = Placement::new(
             grounded_pos,
             Rotator::new(0, yaw_ru, 0),
@@ -13884,8 +13938,8 @@ impl PlayDrawer {
         let active_fov_deg = self
             .effective_fov_deg
             .filter(|f| f.is_finite())
-            .map_or(self.fov_deg, |f| f64::from(f).clamp(10.0, MAX_FOV_DEG));
-        let vp = view_projection_fov(&view, size.0, size.1, NEAR, active_fov_deg)
+            .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG));
+        let vp = view_projection_fov_render(&view, size.0, size.1, NEAR, active_fov_deg)
             .ok_or("the view's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         if !self.pending_door_updates.is_empty() {
@@ -15528,8 +15582,8 @@ impl Drawer for PlayDrawer {
         let active_fov_deg = self
             .effective_fov_deg
             .filter(|f| f.is_finite())
-            .map_or(self.fov_deg, |f| f64::from(f).clamp(10.0, MAX_FOV_DEG));
-        let vp = view_projection_fov(&view, size.0, size.1, NEAR, active_fov_deg)
+            .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG));
+        let vp = view_projection_fov_render(&view, size.0, size.1, NEAR, active_fov_deg)
             .ok_or("the view's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         if !self.pending_door_updates.is_empty() {
@@ -17012,9 +17066,46 @@ mod projectile_play_tests {
         assert!((natural.specular_intensity - 0.18).abs() < 1e-6);
         assert!((natural.metallic - 0.06).abs() < 1e-6);
 
-        // UE3 PlayerStandIn / Pawn capsule center sits +80 UU above boots.
+        // UE3 Pawn capsule center sits +80 UU above boots; live `Menumap` `PlayerStandIn`
+        // `SkeletalMeshComponent.Translation.Z` is confirmed at `-86.0 UU` (2026-12-13 real-game probe).
         let grounded = maya_grounded_feet_pos([1000.0, 2000.0, 3080.0]);
         assert_eq!(grounded, [1000.0, 2000.0, 3000.0]);
+        let standin_grounded = maya_standin_feet_pos([1000.0, 2000.0, 3086.0]);
+        assert_eq!(standin_grounded, [1000.0, 2000.0, 3000.0]);
+
+        // ADS render projection must NOT clamp zoomed FOVs (< 60 deg) up to MIN_FOV_DEG, while still
+        // clamping to `MIN_RENDER_FOV_DEG..=MAX_FOV_DEG` and rejecting non-finite / zero-size inputs.
+        assert!(
+            vertical_fov_deg_for_render(32.0) < vertical_fov_deg_for_render(60.0) - 10.0,
+            "32 deg Sniper ADS must narrow vertical FOV well below 60 deg floor"
+        );
+        assert!(
+            (vertical_fov_deg_for_render(1.0) - vertical_fov_deg_for_render(MIN_RENDER_FOV_DEG)).abs()
+                < 1e-12
+        );
+        assert!(
+            (vertical_fov_deg_for_render(175.0) - vertical_fov_deg_for_render(MAX_FOV_DEG)).abs()
+                < 1e-12
+        );
+        assert!(
+            (vertical_fov_deg_for_render(f64::NAN) - vertical_fov_deg_for_render(PLAY_DEFAULT_FOV_DEG))
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (vertical_fov_deg_for_render(f64::INFINITY)
+                - vertical_fov_deg_for_render(PLAY_DEFAULT_FOV_DEG))
+            .abs()
+                < 1e-12
+        );
+        let synth_view = ViewPose {
+            eye: [0.0, 0.0, 100.0],
+            rotation: Rotator::new(0, 0, 0),
+            fly: false,
+        };
+        assert!(view_projection_fov_render(&synth_view, 1280, 720, NEAR, 32.0).is_some());
+        assert!(view_projection_fov_render(&synth_view, 0, 720, NEAR, 32.0).is_none());
+        assert!(view_projection_fov_render(&synth_view, 1280, 720, NEAR, f64::NAN).is_none());
 
         let renderer = RerezMayaRenderer::new();
         assert!(!renderer.ready_to_draw);

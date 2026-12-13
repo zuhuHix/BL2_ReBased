@@ -2293,7 +2293,7 @@ impl WeaponVisualSlot {
     /// Infers this weapon slot's [`WeaponOpticKind`] from its weapon family, Gestalt sight fragments, or title
     /// (lane WE1; **UNVERIFIED** host stand-in presentation).
     pub fn optic_kind(&self) -> WeaponOpticKind {
-        if matches!(self.family, WeaponFamily::SniperRifle | WeaponFamily::Launcher) {
+        if matches!(self.family, WeaponFamily::SniperRifle) {
             return WeaponOpticKind::MagnifyingScope;
         }
         let is_sight_hint = |name: &str| {
