@@ -82,7 +82,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use ow_core::install;
-use ow_core::num::sqrt_f64;
+use ow_core::num::{pow_f64, sqrt_f64, trunc_i32_f64};
 use ow_core::units::Rotator;
 use ow_package::package::Package;
 use ow_package::props::{self, ArrayTyper, PropEntry, PropValue};
@@ -92,7 +92,9 @@ use crate::anim_seq::load_anim_set;
 use crate::animation::{AnimSet, BoundClip};
 use crate::skeletal::{Bone, BoneTransform, Influence, MAX_INFLUENCES, SkeletalMesh, SkinSection, SkinVertex, conjugate};
 use crate::skill_tree::VaultHunterId;
-use crate::texture::{AssetError, GpuTexture, check, class_name, count, read_texture_for_gpu, read_u16, real};
+use crate::texture::{
+    AssetError, GpuTexture, TextureAsset, TextureMip, check, class_name, count, read_texture_for_gpu, read_u16, real,
+};
 
 /// Standard UE3 property stream byte offset for `SkeletalMesh` and `SkeletalMeshSocket` exports.
 pub const SKELETAL_MESH_PROPERTY_OFFSET: usize = 4;
@@ -1564,8 +1566,7 @@ pub struct VaultHunterPodiumSpec {
     /// the head diffuse `Texture2D`.
     pub head_diffuse_paths: &'static [&'static str],
     /// Ordered exact UE3 export paths (falling back to case-insensitive leaf substring match) for
-    /// the head tangent-space normal `Texture2D` (empty for classes without a separate head normal
-    /// map, such as Zer0's smooth helmet).
+    /// the head tangent-space normal `Texture2D`.
     pub head_normal_paths: &'static [&'static str],
     /// Optional default skin `.upk` package hints searched as a secondary texture fallback.
     pub skin_package_hints: &'static [&'static str],
@@ -1660,7 +1661,7 @@ const ASSASSIN_PODIUM_SPEC: VaultHunterPodiumSpec = VaultHunterPodiumSpec {
     head_package_hints: &["CD_Assassin_Head_Default_SF.upk"],
     head_mesh_path: "CD_Heads_Assassin_MainGame.Skel_Zero000",
     head_diffuse_paths: &["Char_Assassin.Textures.AssassinHead_Dif"],
-    head_normal_paths: &[],
+    head_normal_paths: &["Char_Assassin.Textures.AssassinHead_Nrm"],
     skin_package_hints: &["CD_Assassin_Skin_Default_SF.upk"],
     idle_anim_candidates: &[
         ("Anim_Assassin.Base_Assassin", "Idle_Inventory"),
@@ -2037,14 +2038,650 @@ fn load_podium_texture(
     None
 }
 
-/// Loads and decodes Vault Hunter `id`'s 3rd-person podium body mesh, optional default head mesh,
-/// diffuse/normal textures (via existing `.upk` + `.tfc` helpers), and `Idle_Inventory` (or
-/// fallback idle) animation clip from `game_root` (accepting either the Borderlands 2 install root
-/// or `WillowGame/CookedPCConsole`).
+// ---------------------------------------------------------------------------------------------------------------
+// Master_Player 3-zone skin color compositing (lane POLISH-SKIN; AI-assisted (Antigravity / Gemini 4 Neon))
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Upper bound on linear RGB components accepted from cooked `Master_Player` `VectorParameterValues`
+/// (preserves HDR paint stops such as Gaige's `> 2.0` highlights while guarding against overflow).
+const MAX_LINEAR_SKIN_COLOR: f32 = 64.0;
+/// Upper bound on `p_ShadowsIntensity` / `p_HighlightsIntensity` scalar multipliers (`UNVERIFIED`).
+const MAX_SKIN_LIGHT_INTENSITY: f32 = 4.0;
+/// Default `p_ShadowsIntensity` / `p_HighlightsIntensity` on `Common_Materials.Player.Master_Player`
+/// (confirmed from `MaterialExpressionScalarParameter` defaults in installed cooked `.upk`s).
+const DEFAULT_SKIN_LIGHT_INTENSITY: f32 = 2.0;
+
+/// Three-stop linear RGB color ramp (shadow / midtone / highlight) for one `Master_Player`
+/// customizable paint zone (`A`, `B`, or `C`).
 ///
-/// Missing DLC packages (`Mechromancer` / `Tulip`, `Psycho` / `Lilac`) return a clean descriptive
-/// `Err(String)` without panicking (**UNVERIFIED** in the running game; AI-assisted (Antigravity /
-/// Gemini 4 Neon)).
+/// Parameter names (`p_{A,B,C}Color{Shadow,Midtone,Hilight}`) are confirmed from installed
+/// `CD_*_Skin_Default_SF.upk` packages; the clean-room 3-stop evaluation formula remains
+/// **UNVERIFIED** in the running game (AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerSkinZoneRamp {
+    pub shadow: [f32; 3],
+    pub midtone: [f32; 3],
+    pub hilight: [f32; 3],
+}
+
+impl Default for PlayerSkinZoneRamp {
+    fn default() -> Self {
+        Self {
+            shadow: [1.0, 1.0, 1.0],
+            midtone: [1.0, 1.0, 1.0],
+            hilight: [1.0, 1.0, 1.0],
+        }
+    }
+}
+
+impl PlayerSkinZoneRamp {
+    /// Constructs a 3-stop linear RGB ramp for one `Master_Player` paint zone.
+    pub const fn new(shadow: [f32; 3], midtone: [f32; 3], hilight: [f32; 3]) -> Self {
+        Self {
+            shadow,
+            midtone,
+            hilight,
+        }
+    }
+
+    /// Evaluates the 3-stop ramp (`Midtone -> Hilight -> Shadow`), guarding non-finite and
+    /// negative inputs (**UNVERIFIED** clean-room host approximation).
+    pub fn eval(&self, high: f32, low: f32) -> [f32; 3] {
+        let h = if high.is_finite() { high.clamp(0.0, 1.0) } else { 0.0 };
+        let l = if low.is_finite() { low.clamp(0.0, 1.0) } else { 0.0 };
+        let mid = sanitize_skin_rgb(self.midtone);
+        let hi = sanitize_skin_rgb(self.hilight);
+        let sh = sanitize_skin_rgb(self.shadow);
+        let mh = lerp3(mid, hi, h);
+        lerp3(mh, sh, l)
+    }
+}
+
+/// Decoded 3-zone (`A` / `B` / `C`) 3-stop paint parameters for a `Common_Materials.Player.Master_Player`
+/// `MaterialInstanceConstant` (`Mati_Default_Body` / `Mati_Default_Head`).
+///
+/// Parameter names (`p_{A,B,C}Color{Shadow,Midtone,Hilight}`, `p_ShadowsIntensity`,
+/// `p_HighlightsIntensity`) and `Master_Player` scalar defaults (`2.0`) are confirmed from installed
+/// cooked `.upk` packages; the clean-room compositing formula remains **UNVERIFIED** in the running
+/// game (AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerSkinPaintParams {
+    pub zone_a: PlayerSkinZoneRamp,
+    pub zone_b: PlayerSkinZoneRamp,
+    pub zone_c: PlayerSkinZoneRamp,
+    pub shadows_intensity: f32,
+    pub highlights_intensity: f32,
+}
+
+impl Default for PlayerSkinPaintParams {
+    fn default() -> Self {
+        Self {
+            zone_a: PlayerSkinZoneRamp::default(),
+            zone_b: PlayerSkinZoneRamp::default(),
+            zone_c: PlayerSkinZoneRamp::default(),
+            shadows_intensity: DEFAULT_SKIN_LIGHT_INTENSITY,
+            highlights_intensity: DEFAULT_SKIN_LIGHT_INTENSITY,
+        }
+    }
+}
+
+impl PlayerSkinPaintParams {
+    /// Constructs 3-zone `Master_Player` paint parameters.
+    pub const fn new(
+        zone_a: PlayerSkinZoneRamp,
+        zone_b: PlayerSkinZoneRamp,
+        zone_c: PlayerSkinZoneRamp,
+        shadows_intensity: f32,
+        highlights_intensity: f32,
+    ) -> Self {
+        Self {
+            zone_a,
+            zone_b,
+            zone_c,
+            shadows_intensity,
+            highlights_intensity,
+        }
+    }
+}
+
+/// Extracted `Master_Player` `MaterialInstanceConstant` skin data from a customization `.upk`
+/// (`CD_*_Skin_Default_SF.upk`): resolved `p_Diffuse`, `p_Normal`, `p_Masks` texture object paths
+/// and decoded [`PlayerSkinPaintParams`] (**UNVERIFIED** in the running game; AI-assisted
+/// (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtractedSkinMati {
+    pub material_path: String,
+    pub diffuse_path: Option<String>,
+    pub normal_path: Option<String>,
+    pub masks_path: Option<String>,
+    pub paint_params: PlayerSkinPaintParams,
+}
+
+struct SkinMatiArrayTyper;
+
+impl ArrayTyper for SkinMatiArrayTyper {
+    fn element(&self, scope: &props::ArrayScope<'_>, property: &str) -> Option<props::ElementType> {
+        if !scope.path.is_empty() {
+            return None;
+        }
+        if property.eq_ignore_ascii_case("VectorParameterValues") {
+            Some(props::ElementType::Struct("VectorParameterValue".into()))
+        } else if property.eq_ignore_ascii_case("ScalarParameterValues") {
+            Some(props::ElementType::Struct("ScalarParameterValue".into()))
+        } else if property.eq_ignore_ascii_case("TextureParameterValues") {
+            Some(props::ElementType::Struct("TextureParameterValue".into()))
+        } else {
+            None
+        }
+    }
+}
+
+fn find_skin_struct_field<'a>(fields: &'a [PropEntry], name: &str) -> Option<&'a PropValue> {
+    fields
+        .iter()
+        .find(|e| e.index == 0 && e.name.eq_ignore_ascii_case(name))
+        .map(|e| &e.value)
+}
+
+fn sanitize_skin_component(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, MAX_LINEAR_SKIN_COLOR)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_skin_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        sanitize_skin_component(rgb[0]),
+        sanitize_skin_component(rgb[1]),
+        sanitize_skin_component(rgb[2]),
+    ]
+}
+
+fn sanitize_skin_intensity(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, MAX_SKIN_LIGHT_INTENSITY)
+    } else {
+        0.0
+    }
+}
+
+fn parse_skin_linear_color(val: &PropValue) -> Option<[f32; 3]> {
+    let PropValue::Struct { fields, .. } = val else {
+        return None;
+    };
+    let comp = |k: &str| match find_skin_struct_field(fields, k) {
+        Some(PropValue::Float(v)) if v.is_finite() => Some(v.clamp(0.0, MAX_LINEAR_SKIN_COLOR)),
+        _ => None,
+    };
+    Some([comp("R")?, comp("G")?, comp("B")?])
+}
+
+fn is_zone_color_param(name: &str) -> bool {
+    const NAMES: [&str; 9] = [
+        "p_AColorShadow",
+        "p_AColorMidtone",
+        "p_AColorHilight",
+        "p_BColorShadow",
+        "p_BColorMidtone",
+        "p_BColorHilight",
+        "p_CColorShadow",
+        "p_CColorMidtone",
+        "p_CColorHilight",
+    ];
+    NAMES.iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
+/// Parses `Master_Player` 3-zone `VectorParameterValues` and `ScalarParameterValues` entries from
+/// a decoded `MaterialInstanceConstant` property list into [`PlayerSkinPaintParams`].
+///
+/// Returns `None` when no valid zone color vector (`p_{A,B,C}Color{Shadow,Midtone,Hilight}`) is
+/// present. Non-finite color/scalar entries are rejected safely, negative linear color components
+/// are clamped to `0.0`, omitted zones default to neutral `[1.0, 1.0, 1.0]` (preserving raw
+/// diffuse), and omitted `p_ShadowsIntensity` / `p_HighlightsIntensity` inherit `Master_Player`'s
+/// `2.0` default (**UNVERIFIED** in the running game; AI-assisted (Antigravity / Gemini 4 Neon)).
+pub fn parse_player_skin_paint_params(entries: &[PropEntry]) -> Option<PlayerSkinPaintParams> {
+    let mut vectors: Vec<(String, [f32; 3])> = Vec::new();
+    let mut scalars: Vec<(String, f32)> = Vec::new();
+
+    for entry in entries {
+        if entry.name.eq_ignore_ascii_case("VectorParameterValues")
+            && let PropValue::Array(items) = &entry.value
+        {
+            for item in items {
+                if let PropValue::Struct { fields, .. } = item
+                    && let Some(PropValue::Name(param_name)) =
+                        find_skin_struct_field(fields, "ParameterName")
+                    && let Some(val) = find_skin_struct_field(fields, "ParameterValue")
+                    && let Some(rgb) = parse_skin_linear_color(val)
+                {
+                    vectors.push((param_name.clone(), rgb));
+                }
+            }
+        } else if entry.name.eq_ignore_ascii_case("ScalarParameterValues")
+            && let PropValue::Array(items) = &entry.value
+        {
+            for item in items {
+                if let PropValue::Struct { fields, .. } = item
+                    && let Some(PropValue::Name(param_name)) =
+                        find_skin_struct_field(fields, "ParameterName")
+                    && let Some(PropValue::Float(v)) =
+                        find_skin_struct_field(fields, "ParameterValue")
+                    && v.is_finite()
+                {
+                    scalars.push((param_name.clone(), *v));
+                }
+            }
+        }
+    }
+
+    if !vectors.iter().any(|(n, _)| is_zone_color_param(n)) {
+        return None;
+    }
+
+    let find_vec = |name: &str, fb: [f32; 3]| -> [f32; 3] {
+        vectors
+            .iter()
+            .rev()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+            .unwrap_or(fb)
+    };
+    let find_sca = |name: &str, fb: f32| -> f32 {
+        scalars
+            .iter()
+            .rev()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+            .unwrap_or(fb)
+    };
+
+    let zone = |prefix: &str| {
+        let mid = find_vec(&format!("p_{prefix}ColorMidtone"), [1.0, 1.0, 1.0]);
+        let hi = find_vec(&format!("p_{prefix}ColorHilight"), mid);
+        let sh = find_vec(&format!("p_{prefix}ColorShadow"), mid);
+        PlayerSkinZoneRamp {
+            shadow: sh,
+            midtone: mid,
+            hilight: hi,
+        }
+    };
+
+    Some(PlayerSkinPaintParams {
+        zone_a: zone("A"),
+        zone_b: zone("B"),
+        zone_c: zone("C"),
+        shadows_intensity: find_sca("p_ShadowsIntensity", DEFAULT_SKIN_LIGHT_INTENSITY)
+            .clamp(0.0, MAX_SKIN_LIGHT_INTENSITY),
+        highlights_intensity: find_sca("p_HighlightsIntensity", DEFAULT_SKIN_LIGHT_INTENSITY)
+            .clamp(0.0, MAX_SKIN_LIGHT_INTENSITY),
+    })
+}
+
+fn parse_skin_texture_params(
+    pkg: &Package,
+    entries: &[PropEntry],
+) -> (Option<String>, Option<String>, Option<String>) {
+    let mut diffuse = None;
+    let mut normal = None;
+    let mut masks = None;
+    for entry in entries {
+        if !entry.name.eq_ignore_ascii_case("TextureParameterValues") {
+            continue;
+        }
+        let PropValue::Array(items) = &entry.value else {
+            continue;
+        };
+        for item in items {
+            let PropValue::Struct { fields, .. } = item else {
+                continue;
+            };
+            let Some(PropValue::Name(param_name)) = find_skin_struct_field(fields, "ParameterName")
+            else {
+                continue;
+            };
+            let Some(PropValue::Object(obj_ref)) = find_skin_struct_field(fields, "ParameterValue")
+            else {
+                continue;
+            };
+            if *obj_ref == 0 {
+                continue;
+            }
+            let Ok(tex_path) = pkg.path_of(*obj_ref) else {
+                continue;
+            };
+            if param_name.eq_ignore_ascii_case("p_Diffuse") {
+                diffuse = Some(tex_path);
+            } else if param_name.eq_ignore_ascii_case("p_Normal") {
+                normal = Some(tex_path);
+            } else if param_name.eq_ignore_ascii_case("p_Masks") {
+                masks = Some(tex_path);
+            }
+        }
+    }
+    (diffuse, normal, masks)
+}
+
+fn custom_skin_type_matches_hint(entries: &[PropEntry], hint_lower: &str) -> bool {
+    entries.iter().any(|e| {
+        if !e.name.eq_ignore_ascii_case("CustomSkinType") {
+            return false;
+        }
+        match &e.value {
+            PropValue::Name(s) | PropValue::Str(s) | PropValue::Enum(s) => {
+                s.to_ascii_lowercase().contains(hint_lower)
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Extracts a `Master_Player` skin `MaterialInstanceConstant` matching `body_or_head_hint` (e.g.
+/// `"body"`, `"head"`, or an explicit export path) from `pkg`, decoding `VectorParameterValues`,
+/// `ScalarParameterValues`, and `TextureParameterValues` (`p_Diffuse`, `p_Normal`, `p_Masks`).
+///
+/// Export matching ranks exact path matches first, then `Mati_Default_<hint>` / default-named
+/// exports, then path substring matches, and finally `CustomSkinType` matches so both base-game
+/// skins (`CUSTSKIN_Body`/`CUSTSKIN_Head`) and DLC skins whose `CustomSkinType` is unset (such as
+/// Mechromancer `CD_Skins_Mechro_Tulip.Mati_Default_Body`) resolve reliably (**UNVERIFIED** in
+/// the running game; AI-assisted (Antigravity / Gemini 4 Neon)).
+pub fn extract_skin_mati_from_package(
+    pkg: &Package,
+    body_or_head_hint: &str,
+) -> Option<ExtractedSkinMati> {
+    let hint_lower = body_or_head_hint.trim().to_ascii_lowercase();
+    if hint_lower.is_empty() {
+        return None;
+    }
+    let default_leaf = format!("mati_default_{hint_lower}");
+
+    let mut ranked: Vec<(u8, i32, String)> = Vec::new();
+    let mut fallback_mat_exports: Vec<(i32, String)> = Vec::new();
+    for idx in 1..=pkg.exports.len() {
+        let Ok(exp) = i32::try_from(idx) else { break };
+        let Ok(obj) = pkg.object(exp) else { continue };
+        if obj.class == 0 {
+            continue;
+        }
+        let Ok(cls) = pkg.path_of(obj.class) else { continue };
+        if !cls.ends_with("MaterialInstanceConstant") {
+            continue;
+        }
+        let Ok(path) = pkg.path_of(exp) else { continue };
+        let path_lower = path.to_ascii_lowercase();
+        let leaf_lower = path_lower.rsplit('.').next().unwrap_or(&path_lower);
+        if path_lower == hint_lower {
+            ranked.push((0, exp, path));
+        } else if leaf_lower == default_leaf
+            || (leaf_lower.contains(&hint_lower) && leaf_lower.contains("default"))
+        {
+            ranked.push((1, exp, path));
+        } else if path_lower.contains(&hint_lower) {
+            ranked.push((2, exp, path));
+        } else {
+            fallback_mat_exports.push((exp, path));
+        }
+    }
+    ranked.sort_by_key(|(tier, exp, _)| (*tier, *exp));
+
+    let try_decode = |exp: i32, path: String, require_skin_type: bool| -> Option<ExtractedSkinMati> {
+        let walked =
+            props::read_tagged(pkg, exp, SKELETAL_MESH_PROPERTY_OFFSET, &SkinMatiArrayTyper).ok()?;
+        if require_skin_type && !custom_skin_type_matches_hint(&walked.entries, &hint_lower) {
+            return None;
+        }
+        let paint_params = parse_player_skin_paint_params(&walked.entries)?;
+        let (diffuse_path, normal_path, masks_path) =
+            parse_skin_texture_params(pkg, &walked.entries);
+        Some(ExtractedSkinMati {
+            material_path: path,
+            diffuse_path,
+            normal_path,
+            masks_path,
+            paint_params,
+        })
+    };
+
+    for (_, exp, path) in ranked {
+        if let Some(extracted) = try_decode(exp, path, false) {
+            return Some(extracted);
+        }
+    }
+    for (exp, path) in fallback_mat_exports {
+        if let Some(extracted) = try_decode(exp, path, true) {
+            return Some(extracted);
+        }
+    }
+    None
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let inv = 1.0 - t;
+    [
+        a[0] * inv + b[0] * t,
+        a[1] * inv + b[1] * t,
+        a[2] * inv + b[2] * t,
+    ]
+}
+
+fn skin_srgb_u8_to_linear(v: u8) -> f32 {
+    pow_f64(f64::from(v) / 255.0, 2.2) as f32
+}
+
+fn skin_linear_to_srgb_u8(v: f32) -> u8 {
+    let clamped = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let s = pow_f64(f64::from(clamped), 1.0 / 2.2);
+    let q = trunc_i32_f64(s * 255.0 + 0.5);
+    q.clamp(0, 255) as u8
+}
+
+fn valid_mask_mip(mip: &TextureMip) -> bool {
+    if mip.width == 0 || mip.height == 0 {
+        return false;
+    }
+    (mip.width as usize)
+        .checked_mul(mip.height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .is_some_and(|need| mip.rgba.len() >= need)
+}
+
+fn select_mask_mip<'a>(mask: &'a TextureAsset, d_w: u32, d_h: u32) -> Option<&'a TextureMip> {
+    mask.mips
+        .iter()
+        .find(|m| m.width == d_w && m.height == d_h && m.width >= 2 && valid_mask_mip(m))
+        .or_else(|| {
+            mask.mips
+                .iter()
+                .filter(|m| m.width >= 2 && valid_mask_mip(m))
+                .max_by_key(|m| u64::from(m.width) * u64::from(m.height))
+        })
+        .or_else(|| {
+            mask.mips
+                .iter()
+                .filter(|m| valid_mask_mip(m))
+                .max_by_key(|m| u64::from(m.width) * u64::from(m.height))
+        })
+}
+
+/// Composites `Master_Player`'s 3-zone (`A` / `B` / `C`) 3-stop paint model onto a decoded RGBA8
+/// diffuse [`TextureAsset`] using its paired two-half side-by-side `p_Masks` [`TextureAsset`]:
+/// - Left half (`u * 0.5`): `R = highlight map`, `G = shadow map`
+/// - Right half (`u * 0.5 + 0.5`): `R = Zone A`, `G = Zone B`, `B = Zone C`
+///
+/// Unmasked pixels (`R = G = B = 0` in the right half, such as faces, hands, eyes, and bare skin)
+/// are left untouched byte-for-byte; alpha is preserved; resolution mismatches between `diffuse`
+/// and `mask` are handled via integer UV mapping; non-finite and negative color/scalar components
+/// are sanitized safely.
+///
+/// Layout and parameter names are confirmed from installed BL2 `.upk` packages across all 6 Vault
+/// Hunters; the clean-room compositing formula remains **UNVERIFIED** in the running game
+/// (AI-assisted (Antigravity / Gemini 4 Neon)).
+pub fn composite_player_skin_paint(
+    diffuse: &mut TextureAsset,
+    mask: &TextureAsset,
+    params: &PlayerSkinPaintParams,
+) {
+    let srgb_to_linear: [f32; 256] = std::array::from_fn(|i| skin_srgb_u8_to_linear(i as u8));
+    const LUT_STEPS: usize = 4096;
+    let linear_to_srgb_lut: Vec<u8> = (0..=LUT_STEPS)
+        .map(|i| skin_linear_to_srgb_u8(i as f32 / LUT_STEPS as f32))
+        .collect();
+    let to_srgb = |v: f32| -> u8 {
+        let clamped = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let q = trunc_i32_f64(f64::from(clamped) * (LUT_STEPS as f64) + 0.5);
+        let idx = q.clamp(0, LUT_STEPS as i32) as usize;
+        linear_to_srgb_lut[idx]
+    };
+
+    let hi_scale = sanitize_skin_intensity(params.highlights_intensity);
+    let lo_scale = sanitize_skin_intensity(params.shadows_intensity);
+    let sanitize_zone = |z: &PlayerSkinZoneRamp| PlayerSkinZoneRamp {
+        shadow: sanitize_skin_rgb(z.shadow),
+        midtone: sanitize_skin_rgb(z.midtone),
+        hilight: sanitize_skin_rgb(z.hilight),
+    };
+    let zone_a = sanitize_zone(&params.zone_a);
+    let zone_b = sanitize_zone(&params.zone_b);
+    let zone_c = sanitize_zone(&params.zone_c);
+    let eval_clean = |z: &PlayerSkinZoneRamp, high: f32, low: f32| -> [f32; 3] {
+        let mh = lerp3(z.midtone, z.hilight, high);
+        lerp3(mh, z.shadow, low)
+    };
+
+    for d_mip in &mut diffuse.mips {
+        if !valid_mask_mip(d_mip) {
+            continue;
+        }
+        let Some(m_mip) = select_mask_mip(mask, d_mip.width, d_mip.height) else {
+            continue;
+        };
+        let dw = d_mip.width as usize;
+        let dh = d_mip.height as usize;
+        let mw = m_mip.width as usize;
+        let mh = m_mip.height as usize;
+        let two_half = mw >= 2;
+        let half_mw = mw / 2;
+        let right_w = mw - half_mw;
+
+        for y in 0..dh {
+            let my = if mh == dh {
+                y
+            } else {
+                ((y as u64 * mh as u64) / dh as u64) as usize
+            };
+            let m_row = my * mw;
+            let d_row = y * dw;
+            for x in 0..dw {
+                let (zone_off, high, low) = if two_half {
+                    let mx_light = if half_mw == dw {
+                        x
+                    } else {
+                        ((x as u64 * half_mw as u64) / dw as u64) as usize
+                    }
+                    .min(half_mw - 1);
+                    let mx_zone = half_mw
+                        + if right_w == dw {
+                            x
+                        } else {
+                            ((x as u64 * right_w as u64) / dw as u64) as usize
+                        }
+                        .min(right_w - 1);
+                    let z_off = (m_row + mx_zone) * 4;
+                    let l_off = (m_row + mx_light) * 4;
+                    let hi = (f32::from(m_mip.rgba[l_off]) / 255.0 * hi_scale).clamp(0.0, 1.0);
+                    let lo = (f32::from(m_mip.rgba[l_off + 1]) / 255.0 * lo_scale).clamp(0.0, 1.0);
+                    (z_off, hi, lo)
+                } else {
+                    ((m_row) * 4, 0.0, 0.0)
+                };
+
+                let za_w = f32::from(m_mip.rgba[zone_off]) / 255.0;
+                let zb_w = f32::from(m_mip.rgba[zone_off + 1]) / 255.0;
+                let zc_w = f32::from(m_mip.rgba[zone_off + 2]) / 255.0;
+                if za_w <= 1e-3 && zb_w <= 1e-3 && zc_w <= 1e-3 {
+                    continue;
+                }
+
+                let mut paint = [1.0f32, 1.0, 1.0];
+                if za_w > 1e-3 {
+                    paint = lerp3(paint, eval_clean(&zone_a, high, low), za_w);
+                }
+                if zb_w > 1e-3 {
+                    paint = lerp3(paint, eval_clean(&zone_b, high, low), zb_w);
+                }
+                if zc_w > 1e-3 {
+                    paint = lerp3(paint, eval_clean(&zone_c, high, low), zc_w);
+                }
+
+                let d_off = (d_row + x) * 4;
+                let dr = srgb_to_linear[usize::from(d_mip.rgba[d_off])] * paint[0];
+                let dg = srgb_to_linear[usize::from(d_mip.rgba[d_off + 1])] * paint[1];
+                let db = srgb_to_linear[usize::from(d_mip.rgba[d_off + 2])] * paint[2];
+                d_mip.rgba[d_off] = to_srgb(dr);
+                d_mip.rgba[d_off + 1] = to_srgb(dg);
+                d_mip.rgba[d_off + 2] = to_srgb(db);
+            }
+        }
+    }
+}
+
+/// Extracts RGBA pixels for `Master_Player` skin paint compositing without discarding an already
+/// decoded compressed `GpuTexture` if `to_rgba()` fails.
+fn take_or_decode_rgba_for_skin_paint(tex: &mut Option<GpuTexture>) -> Option<TextureAsset> {
+    match tex {
+        Some(GpuTexture::Rgba(_)) => match tex.take() {
+            Some(GpuTexture::Rgba(rgba)) => Some(rgba),
+            _ => None,
+        },
+        Some(other) => other.clone().to_rgba().ok(),
+        None => None,
+    }
+}
+
+/// Applies `Master_Player` 3-zone default skin paint onto `diffuse` in place when both `mati` and
+/// its `p_Masks` texture are available; leaves `diffuse` untouched otherwise.
+fn apply_podium_skin_paint(
+    diffuse: &mut Option<GpuTexture>,
+    mati: Option<&ExtractedSkinMati>,
+    mask_pkgs: &[&Package],
+    cooked: &Path,
+) {
+    if diffuse.is_none() {
+        return;
+    }
+    let Some(mati) = mati else {
+        return;
+    };
+    let Some(masks_path) = mati.masks_path.as_deref() else {
+        return;
+    };
+    let Some(mask_gpu) = load_podium_texture(mask_pkgs, cooked, &[masks_path]) else {
+        return;
+    };
+    let Ok(mask_rgba) = mask_gpu.to_rgba() else {
+        return;
+    };
+    let Some(mut diff_rgba) = take_or_decode_rgba_for_skin_paint(diffuse) else {
+        return;
+    };
+    composite_player_skin_paint(&mut diff_rgba, &mask_rgba, &mati.paint_params);
+    *diffuse = Some(GpuTexture::Rgba(diff_rgba));
+}
+
+/// Loads and decodes Vault Hunter `id`'s 3rd-person podium body mesh, optional default head mesh,
+/// `Master_Player`-composited diffuse textures and normal maps (via existing `.upk` + `.tfc`
+/// helpers), and `Idle_Inventory` (or fallback idle) animation clip from `game_root` (accepting
+/// either the Borderlands 2 install root or `WillowGame/CookedPCConsole`).
+///
+/// When `CD_*_Skin_Default_SF.upk` and its `p_Masks` textures are present, both `body_diffuse`
+/// and `head_diffuse` are composited with [`composite_player_skin_paint`] using `Mati_Default_Body`
+/// and `Mati_Default_Head`; if absent, raw diffuse textures are kept cleanly. Missing DLC packages
+/// (`Mechromancer` / `Tulip`, `Psycho` / `Lilac`) return a clean descriptive `Err(String)` without
+/// panicking (**UNVERIFIED** in the running game; AI-assisted (Antigravity / Gemini 4 Neon)).
 pub fn load_vault_hunter_podium_mesh(
     game_root: &Path,
     id: VaultHunterId,
@@ -2084,12 +2721,38 @@ pub fn load_vault_hunter_podium_mesh(
 
     let skin_pkg = resolve_podium_package(game_root, &cooked, spec.skin_package_hints)
         .and_then(|p| Package::load(&p).ok());
+    let body_skin_mati = skin_pkg
+        .as_ref()
+        .and_then(|sp| extract_skin_mati_from_package(sp, "body"))
+        .or_else(|| extract_skin_mati_from_package(&body_pkg, "body"));
     let mut body_tex_pkgs: Vec<&Package> = vec![&body_pkg];
+    let mut body_mask_pkgs: Vec<&Package> = Vec::with_capacity(2);
     if let Some(ref sp) = skin_pkg {
         body_tex_pkgs.push(sp);
+        body_mask_pkgs.push(sp);
     }
-    let body_diffuse = load_podium_texture(&body_tex_pkgs, &cooked, spec.body_diffuse_paths);
-    let body_normal = load_podium_texture(&body_tex_pkgs, &cooked, spec.body_normal_paths);
+    body_mask_pkgs.push(&body_pkg);
+
+    let mut body_diffuse = load_podium_texture(&body_tex_pkgs, &cooked, spec.body_diffuse_paths)
+        .or_else(|| {
+            body_skin_mati
+                .as_ref()
+                .and_then(|m| m.diffuse_path.as_deref())
+                .and_then(|p| load_podium_texture(&body_tex_pkgs, &cooked, &[p]))
+        });
+    apply_podium_skin_paint(
+        &mut body_diffuse,
+        body_skin_mati.as_ref(),
+        &body_mask_pkgs,
+        &cooked,
+    );
+    let body_normal = load_podium_texture(&body_tex_pkgs, &cooked, spec.body_normal_paths)
+        .or_else(|| {
+            body_skin_mati
+                .as_ref()
+                .and_then(|m| m.normal_path.as_deref())
+                .and_then(|p| load_podium_texture(&body_tex_pkgs, &cooked, &[p]))
+        });
 
     // Load Idle_Inventory (or fallback idle) clip with bone-name-matched binding.
     let mut idle_clip = None;
@@ -2141,7 +2804,7 @@ pub fn load_vault_hunter_podium_mesh(
     }
     let body_idle_pose = podium_frame0_pose(&body_mesh.mesh, idle_clip.as_ref());
 
-    // Optional default 3rd-person head mesh + textures + bone-name master-pose map.
+    // Optional default 3rd-person head mesh + Master_Player-composited textures + bone-name master-pose map.
     let mut head_mesh = None;
     let mut head_diffuse = None;
     let mut head_normal = None;
@@ -2151,12 +2814,40 @@ pub fn load_vault_hunter_podium_mesh(
         && let Some(head_exp) = find_skeletal_mesh_export(&head_pkg, spec.head_mesh_path)
         && let Ok(decoded_head) = lod0_to_skeletal_mesh(&head_pkg, head_exp)
     {
+        let head_skin_mati = skin_pkg
+            .as_ref()
+            .and_then(|sp| extract_skin_mati_from_package(sp, "head"))
+            .or_else(|| extract_skin_mati_from_package(&head_pkg, "head"))
+            .or_else(|| extract_skin_mati_from_package(&body_pkg, "head"));
         let mut head_tex_pkgs: Vec<&Package> = vec![&head_pkg, &body_pkg];
+        let mut head_mask_pkgs: Vec<&Package> = Vec::with_capacity(3);
         if let Some(ref sp) = skin_pkg {
             head_tex_pkgs.push(sp);
+            head_mask_pkgs.push(sp);
         }
-        head_diffuse = load_podium_texture(&head_tex_pkgs, &cooked, spec.head_diffuse_paths);
-        head_normal = load_podium_texture(&head_tex_pkgs, &cooked, spec.head_normal_paths);
+        head_mask_pkgs.push(&head_pkg);
+        head_mask_pkgs.push(&body_pkg);
+
+        head_diffuse = load_podium_texture(&head_tex_pkgs, &cooked, spec.head_diffuse_paths)
+            .or_else(|| {
+                head_skin_mati
+                    .as_ref()
+                    .and_then(|m| m.diffuse_path.as_deref())
+                    .and_then(|p| load_podium_texture(&head_tex_pkgs, &cooked, &[p]))
+            });
+        apply_podium_skin_paint(
+            &mut head_diffuse,
+            head_skin_mati.as_ref(),
+            &head_mask_pkgs,
+            &cooked,
+        );
+        head_normal = load_podium_texture(&head_tex_pkgs, &cooked, spec.head_normal_paths)
+            .or_else(|| {
+                head_skin_mati
+                    .as_ref()
+                    .and_then(|m| m.normal_path.as_deref())
+                    .and_then(|p| load_podium_texture(&head_tex_pkgs, &cooked, &[p]))
+            });
         head_to_body_bone_map = build_master_pose_bone_map(&body_mesh.mesh, &decoded_head.mesh);
         head_mesh = Some(decoded_head);
     }
@@ -2318,6 +3009,380 @@ mod podium_tests {
 
         let map = build_master_pose_bone_map(&body, &head);
         assert_eq!(map, vec![Some(0), Some(2), None]);
+    }
+
+    fn synth_prop(name: &str, value: PropValue) -> PropEntry {
+        PropEntry::new(name, 0, value, None)
+    }
+
+    fn synth_vec_param(param_name: &str, rgba: [f32; 4]) -> PropValue {
+        PropValue::Struct {
+            ty: "VectorParameterValue".to_string(),
+            start: 0,
+            fields: vec![
+                synth_prop("ParameterName", PropValue::Name(param_name.to_string())),
+                synth_prop(
+                    "ParameterValue",
+                    PropValue::Struct {
+                        ty: "LinearColor".to_string(),
+                        start: 0,
+                        fields: vec![
+                            synth_prop("R", PropValue::Float(rgba[0])),
+                            synth_prop("G", PropValue::Float(rgba[1])),
+                            synth_prop("B", PropValue::Float(rgba[2])),
+                            synth_prop("A", PropValue::Float(rgba[3])),
+                        ],
+                    },
+                ),
+            ],
+        }
+    }
+
+    fn synth_scalar_param(param_name: &str, value: f32) -> PropValue {
+        PropValue::Struct {
+            ty: "ScalarParameterValue".to_string(),
+            start: 0,
+            fields: vec![
+                synth_prop("ParameterName", PropValue::Name(param_name.to_string())),
+                synth_prop("ParameterValue", PropValue::Float(value)),
+            ],
+        }
+    }
+
+    fn synth_rgba_texture(path: &str, width: u32, height: u32, rgba: Vec<u8>) -> TextureAsset {
+        TextureAsset {
+            path: path.to_string(),
+            format: crate::texture::PixelFormat::A8R8G8B8,
+            cache_name: String::new(),
+            serialized_mip_count: 1,
+            mips: vec![TextureMip {
+                index: 0,
+                flags: 0,
+                decoded_bytes: rgba.len() as u32,
+                stored_bytes: rgba.len() as u32,
+                offset: 0,
+                width,
+                height,
+                rgba,
+            }],
+        }
+    }
+
+    #[test]
+    fn parse_player_skin_paint_params_decodes_three_zones_and_guards_bad_values() {
+        // Property list without any zone color vector returns None (even with emissive).
+        let emissive_only = vec![synth_prop(
+            "VectorParameterValues",
+            PropValue::Array(vec![synth_vec_param("p_EmissiveColor", [0.2, 4.0, 8.0, 1.0])]),
+        )];
+        assert!(parse_player_skin_paint_params(&emissive_only).is_none());
+
+        // Synthetic 3-zone parameters: includes HDR > 2.0, negative clamp, NaN ignored, and
+        // omitted Zone C defaulting cleanly to [1.0, 1.0, 1.0].
+        let entries = vec![
+            synth_prop(
+                "VectorParameterValues",
+                PropValue::Array(vec![
+                    synth_vec_param("p_AColorMidtone", [0.15, 0.25, 0.85, 1.0]),
+                    synth_vec_param("p_AColorHilight", [0.40, 0.65, 2.50, 1.0]),
+                    synth_vec_param("p_AColorShadow", [-0.50, 0.05, 0.20, 1.0]),
+                    // Non-finite override after valid midtone must be ignored.
+                    synth_vec_param("p_AColorMidtone", [f32::NAN, 0.5, 0.5, 1.0]),
+                    synth_vec_param("p_BColorMidtone", [0.80, 0.20, 0.10, 1.0]),
+                    synth_vec_param("p_EmissiveColor", [0.0, 10.0, 12.0, 1.0]),
+                ]),
+            ),
+            synth_prop(
+                "ScalarParameterValues",
+                PropValue::Array(vec![
+                    synth_scalar_param("p_HighlightsIntensity", 1.5),
+                    synth_scalar_param("p_ShadowsIntensity", f32::INFINITY),
+                ]),
+            ),
+        ];
+
+        let parsed = parse_player_skin_paint_params(&entries).expect("valid skin paint params");
+        assert!((parsed.zone_a.midtone[2] - 0.85).abs() < 1e-5);
+        assert!((parsed.zone_a.hilight[2] - 2.50).abs() < 1e-5, "HDR > 2.0 preserved");
+        assert!((parsed.zone_a.shadow[0] - 0.0).abs() < 1e-5, "negative clamped to 0");
+        // Zone B shadow/hilight fall back to midtone when omitted.
+        assert_eq!(parsed.zone_b.shadow, parsed.zone_b.midtone);
+        assert_eq!(parsed.zone_b.hilight, parsed.zone_b.midtone);
+        // Omitted Zone C defaults to neutral [1.0, 1.0, 1.0].
+        assert_eq!(parsed.zone_c.midtone, [1.0, 1.0, 1.0]);
+        assert!((parsed.highlights_intensity - 1.5).abs() < 1e-5);
+        // Non-finite shadow scalar ignored -> Master_Player default 2.0.
+        assert!((parsed.shadows_intensity - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn composite_player_skin_paint_paints_rgb_zones_and_preserves_unmasked_skin() {
+        let params = PlayerSkinPaintParams::new(
+            // Zone A: vivid blue (shadow deep navy, midtone royal blue, highlight bright cyan-blue)
+            PlayerSkinZoneRamp::new([0.02, 0.04, 0.20], [0.08, 0.14, 0.80], [0.35, 0.70, 1.00]),
+            // Zone B: vivid orange-red
+            PlayerSkinZoneRamp::new([0.30, 0.05, 0.01], [0.90, 0.25, 0.04], [1.00, 0.60, 0.10]),
+            // Zone C: vivid green
+            PlayerSkinZoneRamp::new([0.02, 0.20, 0.04], [0.06, 0.75, 0.12], [0.30, 1.00, 0.35]),
+            1.0,
+            1.0,
+        );
+
+        // 4x2 diffuse:
+        // Row 0: neutral grey [180, 180, 180, 210] across all 4 columns
+        // Row 1: col0 grey, col1 grey, col2 warm skin [212, 164, 136, 255], col3 neutral grey
+        let dif_rgba = vec![
+            180, 180, 180, 210, 180, 180, 180, 210, 180, 180, 180, 210, 180, 180, 180, 210,
+            180, 180, 180, 255, 180, 180, 180, 255, 212, 164, 136, 255, 180, 180, 180, 255,
+        ];
+        let mut diff = synth_rgba_texture("Synth.Body_Dif", 4, 2, dif_rgba);
+
+        // 8x2 side-by-side mask (left half x=0..4 light map; right half x=4..8 zone mask):
+        // Row 0:
+        //   col0: light=(0,0)     zone=A(255,0,0)   -> Zone A midtone (blue)
+        //   col1: light=(255,0)   zone=A(255,0,0)   -> Zone A highlight (brighter cyan-blue)
+        //   col2: light=(0,0)     zone=B(0,255,0)   -> Zone B midtone (orange-red)
+        //   col3: light=(0,0)     zone=C(0,0,255)   -> Zone C midtone (green)
+        // Row 1:
+        //   col0: light=(0,255)   zone=A(255,0,0)   -> Zone A shadow (darker navy)
+        //   col1: light=(0,0)     zone=A(128,0,0)   -> 50% blended Zone A
+        //   col2: light=(255,255) zone=(0,0,0)      -> Unmasked skin (MUST stay untouched!)
+        //   col3: light=(0,0)     zone=(0,0,0)      -> Unmasked grey (MUST stay untouched!)
+        let mask_rgba = vec![
+            // Row 0 left half (light: R=hi, G=lo)
+            0, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+            // Row 0 right half (zones: R=A, G=B, B=C)
+            255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255,
+            // Row 1 left half
+            0, 255, 0, 255, 0, 0, 0, 255, 255, 255, 0, 255, 0, 0, 0, 255,
+            // Row 1 right half
+            255, 0, 0, 255, 128, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+        ];
+        let mask = synth_rgba_texture("Synth.Body_Msk", 8, 2, mask_rgba);
+
+        composite_player_skin_paint(&mut diff, &mask, &params);
+        let px = &diff.mips[0].rgba;
+        let at = |x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 4 + x) * 4;
+            [px[o], px[o + 1], px[o + 2], px[o + 3]]
+        };
+
+        let za_mid = at(0, 0);
+        let za_hi = at(1, 0);
+        let zb_mid = at(2, 0);
+        let zc_mid = at(3, 0);
+        let za_sh = at(0, 1);
+        let za_half = at(1, 1);
+        let unmasked_skin = at(2, 1);
+        let unmasked_grey = at(3, 1);
+
+        // Alpha preserved on painted row.
+        assert_eq!(za_mid[3], 210);
+        // Zone A is vivid blue, highlight brighter than midtone, shadow darker than midtone.
+        assert!(za_mid[2] > za_mid[0] + 60 && za_mid[2] > za_mid[1] + 50, "Zone A blue: {za_mid:?}");
+        assert!(za_hi[1] > za_mid[1] + 40 && za_hi[2] >= za_mid[2], "Zone A highlight: {za_hi:?}");
+        assert!(za_sh[2] < za_mid[2] - 40, "Zone A shadow: {za_sh:?}");
+        // Zone B is orange-red.
+        assert!(zb_mid[0] > zb_mid[1] + 40 && zb_mid[1] > zb_mid[2] + 30, "Zone B orange: {zb_mid:?}");
+        // Zone C is vivid green.
+        assert!(zc_mid[1] > zc_mid[0] + 60 && zc_mid[1] > zc_mid[2] + 50, "Zone C green: {zc_mid:?}");
+        // 50% weight lands strictly between unmasked grey [180] and full Zone A midtone.
+        assert!(
+            za_half[0] > za_mid[0] && za_half[0] < 180,
+            "partial Zone A blend: {za_half:?} vs mid {za_mid:?}"
+        );
+        // Unmasked skin and grey are preserved byte-for-byte.
+        assert_eq!(unmasked_skin, [212, 164, 136, 255], "unmasked face/skin must stay untouched");
+        assert_eq!(unmasked_grey, [180, 180, 180, 255], "unmasked grey must stay untouched");
+    }
+
+    #[test]
+    fn composite_player_skin_paint_handles_mismatched_dims_and_non_finite_params() {
+        // 1. Resolution mismatch: 8x4 diffuse paired with 4x2 mask (left=light, right=zones).
+        let mut diff_hi = synth_rgba_texture("Synth.Hi_Dif", 8, 4, vec![192, 192, 192, 255].repeat(32));
+        // 4x2 mask: left half=(0,0), right half col2=Zone A(255,0,0), col3=Unmasked(0,0,0).
+        let mask_lo = synth_rgba_texture(
+            "Synth.Lo_Msk",
+            4,
+            2,
+            vec![
+                0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 255,
+                0, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 255,
+            ],
+        );
+        let params = PlayerSkinPaintParams::new(
+            PlayerSkinZoneRamp::new([0.05, 0.05, 0.05], [0.05, 0.05, 0.05], [0.05, 0.05, 0.05]),
+            PlayerSkinZoneRamp::default(),
+            PlayerSkinZoneRamp::default(),
+            1.0,
+            1.0,
+        );
+        composite_player_skin_paint(&mut diff_hi, &mask_lo, &params);
+        // Left half of diffuse (x=0..4) maps to right-half col 2 (Zone A -> matte dark).
+        assert!(diff_hi.mips[0].rgba[0] < 70, "left half painted dark: {:?}", &diff_hi.mips[0].rgba[0..4]);
+        // Right half of diffuse (x=4..8) maps to right-half col 3 (unmasked -> 192 untouched).
+        let right_off = 4 * 4;
+        assert_eq!(&diff_hi.mips[0].rgba[right_off..right_off + 4], &[192, 192, 192, 255]);
+
+        // 2. Non-finite & negative parameters must never panic and must produce valid clamped bytes.
+        let bad_params = PlayerSkinPaintParams::new(
+            PlayerSkinZoneRamp::new(
+                [f32::NAN, f32::INFINITY, -3.0],
+                [f32::NEG_INFINITY, f32::NAN, -1.0],
+                [f32::INFINITY, -2.0, f32::NAN],
+            ),
+            PlayerSkinZoneRamp::default(),
+            PlayerSkinZoneRamp::default(),
+            f32::NAN,
+            f32::INFINITY,
+        );
+        let mut diff_bad = synth_rgba_texture("Synth.Bad_Dif", 2, 1, vec![160, 140, 120, 255, 200, 150, 110, 255]);
+        composite_player_skin_paint(&mut diff_bad, &mask_lo, &bad_params);
+        // Pixel 0 (Zone A with NaN/negative/Inf stops sanitized -> finite clamped dark/saturated output).
+        assert_eq!(diff_bad.mips[0].rgba[3], 255);
+        // Pixel 1 (unmasked) stays completely untouched.
+        assert_eq!(&diff_bad.mips[0].rgba[4..8], &[200, 150, 110, 255]);
+    }
+
+    #[test]
+    #[ignore = "requires a local Borderlands 2 installation (OW_BL2_ROOT or Steam default)"]
+    fn real_install_all_six_vault_hunters_apply_master_player_skin_paint() {
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        assert!(root.is_dir(), "BL2 install root not found at {}", root.display());
+        let cooked = resolve_podium_cooked_dir(&root);
+
+        // Computes (mean_r_x10, mean_g_x10, mean_b_x10, mean_sat_pct_x10) on the top mip using
+        // integer arithmetic so formatting obeys rule N6.
+        let rgba_stats = |tex: &TextureAsset| -> (u64, u64, u64, u64) {
+            let mip = tex.mips.first().expect("non-empty mip");
+            let px_count = (mip.width as u64) * (mip.height as u64);
+            assert!(px_count > 0);
+            let mut sr = 0u64;
+            let mut sg = 0u64;
+            let mut sb = 0u64;
+            let mut ssat = 0u64;
+            for px in mip.rgba.chunks_exact(4).take(px_count as usize) {
+                let (r, g, b) = (u64::from(px[0]), u64::from(px[1]), u64::from(px[2]));
+                sr += r;
+                sg += g;
+                sb += b;
+                let max_c = r.max(g).max(b);
+                let min_c = r.min(g).min(b);
+                if max_c > 0 {
+                    ssat += ((max_c - min_c) * 1000) / max_c;
+                }
+            }
+            (
+                (sr * 10) / px_count,
+                (sg * 10) / px_count,
+                (sb * 10) / px_count,
+                ssat / px_count,
+            )
+        };
+
+        let mean_abs_delta_x10 = |a: &TextureAsset, b: &TextureAsset| -> u64 {
+            let ma = a.mips.first().expect("mip a");
+            let mb = b.mips.first().expect("mip b");
+            assert_eq!((ma.width, ma.height), (mb.width, mb.height));
+            let px_count = (ma.width as u64) * (ma.height as u64);
+            let mut sum = 0u64;
+            for (pa, pb) in ma.rgba.chunks_exact(4).zip(mb.rgba.chunks_exact(4)).take(px_count as usize) {
+                sum += u64::from(pa[0].abs_diff(pb[0]))
+                    + u64::from(pa[1].abs_diff(pb[1]))
+                    + u64::from(pa[2].abs_diff(pb[2]));
+            }
+            (sum * 10) / (px_count * 3)
+        };
+
+        let mut verified = 0usize;
+        for &id in VaultHunterId::ALL {
+            let spec = vault_hunter_podium_spec(id);
+            let loaded = load_vault_hunter_podium_mesh(&root, id)
+                .unwrap_or_else(|e| panic!("failed to load {id:?}: {e}"));
+            let skin_pkg_path = resolve_podium_package(&root, &cooked, spec.skin_package_hints)
+                .unwrap_or_else(|| panic!("skin package missing for {id:?}"));
+            let skin_pkg = Package::load(&skin_pkg_path).expect("load skin pkg");
+            let body_pkg_path = resolve_podium_package(&root, &cooked, spec.body_package_hints)
+                .expect("body pkg path");
+            let body_pkg = Package::load(&body_pkg_path).expect("load body pkg");
+            let head_pkg_path = resolve_podium_package(&root, &cooked, spec.head_package_hints)
+                .expect("head pkg path");
+            let head_pkg = Package::load(&head_pkg_path).expect("load head pkg");
+
+            let body_mati = extract_skin_mati_from_package(&skin_pkg, "body")
+                .unwrap_or_else(|| panic!("{id:?} missing body MATI"));
+            let head_mati = extract_skin_mati_from_package(&skin_pkg, "head")
+                .unwrap_or_else(|| panic!("{id:?} missing head MATI"));
+            assert!(body_mati.masks_path.is_some(), "{id:?} body p_Masks path");
+            assert!(head_mati.masks_path.is_some(), "{id:?} head p_Masks path");
+            assert!(loaded.body_normal.is_some(), "{id:?} body normal map");
+            assert!(loaded.head_normal.is_some(), "{id:?} head normal map");
+
+            let raw_body = load_podium_texture(&[&body_pkg, &skin_pkg], &cooked, spec.body_diffuse_paths)
+                .expect("raw body diffuse")
+                .to_rgba()
+                .expect("raw body rgba");
+            let raw_head = load_podium_texture(&[&head_pkg, &body_pkg, &skin_pkg], &cooked, spec.head_diffuse_paths)
+                .expect("raw head diffuse")
+                .to_rgba()
+                .expect("raw head rgba");
+
+            let GpuTexture::Rgba(ref baked_body) = loaded.body_diffuse.expect("baked body diffuse") else {
+                panic!("{id:?} body_diffuse was not composited into GpuTexture::Rgba");
+            };
+            let GpuTexture::Rgba(ref baked_head) = loaded.head_diffuse.expect("baked head diffuse") else {
+                panic!("{id:?} head_diffuse was not composited into GpuTexture::Rgba");
+            };
+
+            let (br0, bg0, bb0, bs0) = rgba_stats(&raw_body);
+            let (br1, bg1, bb1, bs1) = rgba_stats(baked_body);
+            let b_delta = mean_abs_delta_x10(&raw_body, baked_body);
+
+            let (hr0, hg0, hb0, hs0) = rgba_stats(&raw_head);
+            let (hr1, hg1, hb1, hs1) = rgba_stats(baked_head);
+            let h_delta = mean_abs_delta_x10(&raw_head, baked_head);
+
+            eprintln!(
+                "[POLISH-SKIN] {id:?} BODY ({} | masks={}): before RGB=({}.{},{}.{},{}.{}) sat={}.{}% -> after RGB=({}.{},{}.{},{}.{}) sat={}.{}% | delta={}.{}",
+                body_mati.material_path,
+                body_mati.masks_path.as_deref().unwrap_or("NONE"),
+                br0 / 10, br0 % 10, bg0 / 10, bg0 % 10, bb0 / 10, bb0 % 10, bs0 / 10, bs0 % 10,
+                br1 / 10, br1 % 10, bg1 / 10, bg1 % 10, bb1 / 10, bb1 % 10, bs1 / 10, bs1 % 10,
+                b_delta / 10, b_delta % 10,
+            );
+            eprintln!(
+                "[POLISH-SKIN] {id:?} HEAD ({} | masks={}): before RGB=({}.{},{}.{},{}.{}) sat={}.{}% -> after RGB=({}.{},{}.{},{}.{}) sat={}.{}% | delta={}.{}",
+                head_mati.material_path,
+                head_mati.masks_path.as_deref().unwrap_or("NONE"),
+                hr0 / 10, hr0 % 10, hg0 / 10, hg0 % 10, hb0 / 10, hb0 % 10, hs0 / 10, hs0 % 10,
+                hr1 / 10, hr1 % 10, hg1 / 10, hg1 % 10, hb1 / 10, hb1 % 10, hs1 / 10, hs1 % 10,
+                h_delta / 10, h_delta % 10,
+            );
+
+            assert!(b_delta > 20, "{id:?} body paint delta too small ({b_delta})");
+            assert!(h_delta > 20, "{id:?} head paint delta too small ({h_delta})");
+
+            match id {
+                VaultHunterId::Siren => {
+                    assert!(hb1 > hg1, "Maya head must shift blue for her hair (after B={hb1} vs G={hg1})");
+                }
+                VaultHunterId::Assassin => {
+                    assert!(br1 * 2 < br0, "Zer0 body must turn matte dark (before R={br0}, after R={br1})");
+                    assert!(hr1 * 2 < hr0, "Zer0 head must turn matte dark (before R={hr0}, after R={hr1})");
+                }
+                VaultHunterId::Psycho => {
+                    assert!(bs1 > bs0, "Krieg body saturation must increase (before={bs0}, after={bs1})");
+                    assert!(br1 > bb1 + 200, "Krieg body must shift warm orange (after R={br1} vs B={bb1})");
+                }
+                _ => {}
+            }
+            verified += 1;
+        }
+        assert_eq!(verified, 6, "all 6/6 Vault Hunters must decode and composite Master_Player skin paint");
     }
 
     #[test]
