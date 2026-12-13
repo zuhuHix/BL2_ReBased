@@ -326,6 +326,12 @@ fn build_synthetic_mock_hud_swf() -> Vec<u8> {
             "frame",
         );
         a.init_child_obj(&["p1", "triggeredSkills", &rush], "stackingText");
+        a.init_child_obj(&["p1", "triggeredSkills", &rush], "placeholderTexture");
+        a.attach_recorder(
+            &["p1", "triggeredSkills", &rush, "placeholderTexture"],
+            "loadMovie",
+            "loadedUrl",
+        );
     }
     a.init_child_obj(&["p1", "dying1"], "bleedout");
     a.attach_recorder(&["p1", "dying1", "bleedout"], "gotoAndStop", "frame");
@@ -2144,5 +2150,339 @@ fn real_bl2_hud_six_vault_hunter_icons_active_drain_and_kill_skill_buffs() {
             .get_variable(handle, "p1.triggeredSkills.rush1._currentframe")
             .unwrap(),
         AsValue::Number(1.0)
+    );
+}
+
+// ------------------------------------------------------------------------------------------------ Lane WE4: 6-class AA icons & zero magenta buff placeholders
+
+#[test]
+fn kill_skill_buff_slots_load_class_icon_into_placeholder_texture_and_hide_when_none() {
+    let mut player = RuffleMoviePlayer::new_headless();
+    let handle = player
+        .load(&MovieDescriptor::new(
+            "SynthPkg.MockHudBuffPlaceholder",
+            build_synthetic_mock_hud_swf(),
+        ))
+        .unwrap();
+
+    let mut driver = Bl2HudDriver::new(handle);
+    driver.set_apply_3d_turn(false);
+    let mut state = Bl2HudState::default();
+    assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+    // 1. Active buffs on Commando load `UI_HUD_AAIcons/AA-Commando.swf` into `rush1..=rush2.placeholderTexture`.
+    driver.apply_skill_class_state(&Bl2HudSkillClassOverlay {
+        class_icon: HudVaultHunterIcon::Commando,
+        action_skill_active_frac: None,
+        active_buffs: vec![
+            HudSkillBuffSlot::new("SynthKill1", 0.85, 0, false),
+            HudSkillBuffSlot::new("SynthDebuff2", 0.50, 3, true),
+        ],
+        shield_breaking_pulse: false,
+    });
+    driver.sync_state(&mut player, &state).unwrap();
+    for slot_idx in 1..=2 {
+        let ph = format!("p1.triggeredSkills.rush{slot_idx}.placeholderTexture");
+        assert_eq!(
+            player.get_variable(handle, &format!("{ph}._visible")).unwrap(),
+            AsValue::Bool(true),
+            "slot {slot_idx}"
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{ph}.loadedUrl")).unwrap(),
+            AsValue::String(COMMANDO_SKILL_ICON_PATH.to_string()),
+            "slot {slot_idx}"
+        );
+    }
+
+    // Steady-state diff-skipping issues ZERO additional AVM1 calls.
+    let calls_after_commando = driver.avm_calls_total();
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(driver.avm_calls_total(), calls_after_commando);
+
+    // 2. Switching class to Assassin while buffs remain active refreshes `rush1.placeholderTexture` to AA-Assassin.
+    driver.apply_skill_class_state(&Bl2HudSkillClassOverlay {
+        class_icon: HudVaultHunterIcon::Assassin,
+        action_skill_active_frac: Some(0.70),
+        active_buffs: vec![HudSkillBuffSlot::new("SynthKill1", 0.85, 1, false)],
+        shield_breaking_pulse: false,
+    });
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.triggeredSkills.rush1.placeholderTexture.loadedUrl")
+            .unwrap(),
+        AsValue::String(ASSASSIN_SKILL_ICON_PATH.to_string())
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.triggeredSkills.rush2._visible")
+            .unwrap(),
+        AsValue::Bool(false)
+    );
+
+    // 3. With no icon SWF path (`skill_icon_path: None`), `rush1.placeholderTexture` is explicitly hidden
+    //    so the baked magenta placeholder square never renders.
+    driver.clear_skill_class_state();
+    state.skill_icon_path = None;
+    state.active_buffs = vec![HudSkillBuffSlot::new("SynthNoIcon", 0.60, 2, false)];
+    driver.sync_state(&mut player, &state).unwrap();
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.triggeredSkills.rush1._visible")
+            .unwrap(),
+        AsValue::Bool(true)
+    );
+    assert_eq!(
+        player
+            .get_variable(handle, "p1.triggeredSkills.rush1.placeholderTexture._visible")
+            .unwrap(),
+        AsValue::Bool(false)
+    );
+}
+
+fn find_real_bl2_cooked_dir() -> Option<PathBuf> {
+    let root = std::env::var_os("OW_BL2_ROOT")
+        .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            [
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
+                PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
+            ]
+            .into_iter()
+            .find(|p| p.is_dir())
+        })?;
+    let cooked = ow_core::install::cooked_or_join(&root).ok()?;
+    cooked.is_dir().then_some(cooked)
+}
+
+fn count_pure_magenta_pixels(rgba: &[u8]) -> usize {
+    rgba.chunks_exact(4)
+        .filter(|px| px[3] > 16 && px[0] > 220 && px[1] < 40 && px[2] > 220)
+        .count()
+}
+
+fn crop_region_rgba(rgba: &[u8], width: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(((x1 - x0) * (y1 - y0) * 4) as usize);
+    for y in y0..y1 {
+        let row_start = ((y * width + x0) * 4) as usize;
+        let row_end = ((y * width + x1) * 4) as usize;
+        out.extend_from_slice(&rgba[row_start..row_end]);
+    }
+    out
+}
+
+/// Real-install wgpu verification for Lane WE4:
+/// 1. Converts the HUD bundle via `ow_assets::swf_movie::convert_hud_bundle` (staging all 4 base
+///    Vault Hunter AA icons + optional Tulip/Lilac DLC icons).
+/// 2. Renders Commando, Assassin, Gunzerker, Siren (plus DLC classes when installed) with active
+///    `p1.triggeredSkills.rush1..=rush3` buffs on `wgpu` at 1280x720.
+/// 3. Verifies:
+///    - ZERO pure-magenta placeholder pixels (`R > 220 && G < 40 && B > 220`) anywhere on the HUD.
+///    - Each class loads its real `AA-*.swf` into `p1.character.cooldown.icon.placeholderTexture`
+///      and `p1.triggeredSkills.rush1.placeholderTexture`.
+///    - Distinct classes produce distinct rendered `p1.character` icon pixels (no shared fallback).
+///    - Missing/unset icon SWF hides `rush1.placeholderTexture` with 0 magenta pixels.
+#[test]
+#[ignore = "requires installed Borderlands 2 packages (Startup.upk, WillowGame.upk, optional DLCs)"]
+fn real_bl2_hud_renders_six_classes_and_active_buffs_with_zero_magenta_placeholders() {
+    use crate::executor::block_on;
+
+    let cooked = find_real_bl2_cooked_dir()
+        .expect("Borderlands 2 CookedPCConsole not found (set OW_BL2_ROOT or OPENWILLOW_BL2)");
+    let bundle = ow_assets::swf_movie::convert_hud_bundle(&cooked, None)
+        .expect("convert_hud_bundle must succeed on local BL2 install");
+
+    let expected_base = [
+        HudVaultHunterIcon::Siren,
+        HudVaultHunterIcon::Commando,
+        HudVaultHunterIcon::Gunzerker,
+        HudVaultHunterIcon::Assassin,
+    ];
+    for icon in expected_base {
+        assert!(
+            bundle.virtual_assets.contains_key(icon.skill_icon_path()),
+            "convert_hud_bundle must stage {}",
+            icon.skill_icon_path()
+        );
+    }
+
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .ok()
+    .or_else(|| {
+        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+        .ok()
+    })
+    .expect("no GPU or fallback adapter available");
+
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("ow-host we4 6-class hud pixel test"),
+        required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+        ..Default::default()
+    }))
+    .expect("failed to request wgpu device");
+
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&errors);
+    device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+        if let Ok(mut list) = sink.lock() {
+            list.push(e.to_string());
+        }
+    }));
+
+    let (w, h) = (1280u32, 720u32);
+    let mut player = RuffleMoviePlayer::new_wgpu(
+        instance,
+        adapter,
+        device.clone(),
+        queue.clone(),
+        (w, h),
+    )
+    .expect("new_wgpu must succeed");
+    player
+        .register_virtual_assets(bundle.virtual_assets.clone())
+        .expect("register_virtual_assets must succeed");
+
+    let handle = player
+        .load(&MovieDescriptor::new("UI_HUD/HUD.swf", bundle.hud_swf.clone()))
+        .expect("UI_HUD/HUD.swf must load cleanly");
+
+    let mut driver = Bl2HudDriver::new(handle);
+    let mut state = Bl2HudState::default();
+    state.health = 248.0;
+    state.max_health = 320.0;
+    state.shield = Some(142.0);
+    state.max_shield = Some(180.0);
+    state.level = 8;
+    state.xp_fraction = 0.68;
+
+    for _ in 0..HUD_PREWARM_FRAMES {
+        driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+    }
+    assert!(driver.is_booted(), "UI_HUD.HUD must boot");
+    assert!(driver.is_3d_turn_applied(), "3D turn must apply after prewarm");
+
+    let sample_buffs = vec![
+        HudSkillBuffSlot::new("KillSkill1", 0.85, 0, false),
+        HudSkillBuffSlot::new("KillSkill2", 0.60, 3, false),
+        HudSkillBuffSlot::new("FlaskBuff3", 0.40, 2, true),
+    ];
+
+    let mut classes_to_test: Vec<HudVaultHunterIcon> = expected_base.to_vec();
+    for dlc_icon in [HudVaultHunterIcon::Mechromancer, HudVaultHunterIcon::Psycho] {
+        if bundle.virtual_assets.contains_key(dlc_icon.skill_icon_path()) {
+            classes_to_test.push(dlc_icon);
+        }
+    }
+
+    let mut char_crops: Vec<(HudVaultHunterIcon, Vec<u8>)> = Vec::new();
+    for &icon in &classes_to_test {
+        driver.apply_skill_class_state(&Bl2HudSkillClassOverlay {
+            class_icon: icon,
+            action_skill_active_frac: None,
+            active_buffs: sample_buffs.clone(),
+            shield_breaking_pulse: false,
+        });
+        for _ in 0..3 {
+            driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+        }
+
+        let char_url = player
+            .get_variable(handle, "p1.character.cooldown.icon.placeholderTexture._url")
+            .unwrap();
+        let rush1_url = player
+            .get_variable(handle, "p1.triggeredSkills.rush1.placeholderTexture._url")
+            .unwrap();
+        let expected_leaf = icon
+            .skill_icon_path()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_ascii_lowercase();
+
+        let raw_tex = player.render_to_texture(handle).unwrap();
+        let raw_rgba = read_texture_rgba(&device, &queue, &raw_tex);
+        let magenta_total = count_pure_magenta_pixels(&raw_rgba);
+        // Bottom-left region covering `p1.character` and bottom-center covering `p1.triggeredSkills`.
+        let char_crop = crop_region_rgba(&raw_rgba, w, 0, 520, 360, 720);
+        let buff_crop = crop_region_rgba(&raw_rgba, w, 300, 520, 980, 720);
+        let magenta_char = count_pure_magenta_pixels(&char_crop);
+        let magenta_buff = count_pure_magenta_pixels(&buff_crop);
+
+        println!(
+            "WE4 wgpu {icon:?}: char_url={char_url:?} rush1_url={rush1_url:?} magenta(total={magenta_total}, char={magenta_char}, buff={magenta_buff})"
+        );
+
+        match &char_url {
+            AsValue::String(u) => assert!(
+                u.to_ascii_lowercase().ends_with(&expected_leaf),
+                "{icon:?} p1.character icon did not load {expected_leaf}, got {u}"
+            ),
+            other => panic!("{icon:?} unexpected char_url {other:?}"),
+        }
+        match &rush1_url {
+            AsValue::String(u) => assert!(
+                u.to_ascii_lowercase().ends_with(&expected_leaf),
+                "{icon:?} rush1 icon did not load {expected_leaf}, got {u}"
+            ),
+            other => panic!("{icon:?} unexpected rush1_url {other:?}"),
+        }
+        assert_eq!(
+            magenta_total, 0,
+            "{icon:?} rendered {magenta_total} pure-magenta placeholder pixels!"
+        );
+        char_crops.push((icon, char_crop));
+    }
+
+    // Verify base classes produce genuinely distinct action-skill icon pixels (no shared fallback).
+    for i in 0..expected_base.len() {
+        for j in (i + 1)..expected_base.len() {
+            let (icon_a, crop_a) = &char_crops[i];
+            let (icon_b, crop_b) = &char_crops[j];
+            let diff = crop_a
+                .chunks_exact(4)
+                .zip(crop_b.chunks_exact(4))
+                .filter(|(a, b)| a != b)
+                .count();
+            println!("WE4 icon diff {icon_a:?} vs {icon_b:?}: {diff} differing pixels");
+            assert!(
+                diff > 100,
+                "expected distinct action-skill icon pixels for {icon_a:?} vs {icon_b:?}, got only {diff}"
+            );
+        }
+    }
+
+    // Verify missing/unstaged icon SWF fallback hides `rush1.placeholderTexture` with 0 magenta pixels.
+    driver.clear_skill_class_state();
+    let mut missing_state = state.clone();
+    missing_state.skill_icon_path = Some("UI_HUD_AAIcons/AA-NonExistent.swf".to_string());
+    missing_state.active_buffs = vec![HudSkillBuffSlot::new("MissingIconBuff", 0.75, 1, false)];
+    for _ in 0..3 {
+        driver.tick(&mut player, &missing_state, 1.0 / 30.0).unwrap();
+    }
+    let missing_tex = player.render_to_texture(handle).unwrap();
+    let missing_rgba = read_texture_rgba(&device, &queue, &missing_tex);
+    let missing_magenta = count_pure_magenta_pixels(&missing_rgba);
+    println!("WE4 wgpu missing-icon fallback: magenta_total={missing_magenta}");
+    assert_eq!(
+        missing_magenta, 0,
+        "missing-icon buff fallback must render 0 pure-magenta pixels"
+    );
+
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    assert!(
+        errors.lock().unwrap().is_empty(),
+        "unexpected wgpu validation errors: {:?}",
+        errors.lock().unwrap()
     );
 }

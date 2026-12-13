@@ -1192,6 +1192,7 @@ struct AppliedBuffSlot {
     frame_label: &'static str,
     cooldown_frame: u32,
     stacks_text: String,
+    icon_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1749,6 +1750,16 @@ impl Bl2HudDriver {
         }
 
         // 8b. Kill-skill / buff slots (`p1.triggeredSkills.rush1..=rush5`, capped at 5; UNVERIFIED live).
+        // Each `rushN` clip in `UI_HUD.HUD` places a baked magenta placeholder square at
+        // `p1.triggeredSkills.rushN.placeholderTexture` on frames `respondSkills` (4),
+        // `triggeredSkills` (5), and `flaskBuff` (6). Load the active class's staged action-skill
+        // icon SWF into `placeholderTexture` (or hide `placeholderTexture` if no icon SWF loads)
+        // so the raw magenta placeholder rectangle never renders (**UNVERIFIED** live).
+        let buff_icon_path: Option<String> = effective_icon_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let desired_buffs: [Option<AppliedBuffSlot>; MAX_HUD_SKILL_BUFF_SLOTS] = {
             let slice: &[HudSkillBuffSlot] = match self.skill_class_overlay.as_ref() {
                 Some(ov) => &ov.active_buffs,
@@ -1759,6 +1770,7 @@ impl Bl2HudDriver {
                     frame_label: slot.rush_frame_label(),
                     cooldown_frame: slot.cooldown_frame(),
                     stacks_text: slot.stacking_text(),
+                    icon_path: buff_icon_path.clone(),
                 })
             })
         };
@@ -1766,26 +1778,72 @@ impl Bl2HudDriver {
             if self.last.buff_slots[idx] != desired {
                 if self.p1_keys.contains("triggeredSkills") {
                     let slot_path = format!("p1.triggeredSkills.rush{}", idx + 1);
+                    let placeholder_path = format!("{slot_path}.placeholderTexture");
                     match &desired {
                         Some(slot) => {
-                            let (was_none, label_changed, cooldown_changed, stacks_changed) =
-                                match self.last.buff_slots[idx].as_ref() {
-                                    None => (true, true, true, true),
-                                    Some(prev) => {
-                                        let lc = prev.frame_label != slot.frame_label;
-                                        (
-                                            false,
-                                            lc,
-                                            lc || prev.cooldown_frame != slot.cooldown_frame,
-                                            lc || prev.stacks_text != slot.stacks_text,
-                                        )
-                                    }
-                                };
+                            let (
+                                was_none,
+                                label_changed,
+                                cooldown_changed,
+                                stacks_changed,
+                                icon_changed,
+                            ) = match self.last.buff_slots[idx].as_ref() {
+                                None => (true, true, true, true, true),
+                                Some(prev) => {
+                                    let lc = prev.frame_label != slot.frame_label;
+                                    (
+                                        false,
+                                        lc,
+                                        lc || prev.cooldown_frame != slot.cooldown_frame,
+                                        lc || prev.stacks_text != slot.stacks_text,
+                                        lc || prev.icon_path != slot.icon_path,
+                                    )
+                                }
+                            };
                             if label_changed {
                                 self.goto_and_stop_label(player, Some(&slot_path), slot.frame_label)?;
                             }
                             if was_none {
                                 self.set_bool(player, &format!("{slot_path}._visible"), true)?;
+                            }
+                            if icon_changed {
+                                match slot.icon_path.as_deref() {
+                                    Some(icon_url) => {
+                                        self.set_bool(
+                                            player,
+                                            &format!("{placeholder_path}._visible"),
+                                            true,
+                                        )?;
+                                        self.invoke_raw(
+                                            player,
+                                            &format!("{placeholder_path}.loadMovie"),
+                                            &[AsValue::String(icon_url.to_string())],
+                                        )?;
+                                        // If `loadMovie` could not replace the baked placeholder
+                                        // (e.g. an optional DLC icon SWF was not staged), hide the
+                                        // raw magenta placeholder clip rather than rendering magenta.
+                                        if let Some(loaded_url) = self.get_string(
+                                            player,
+                                            &format!("{placeholder_path}._url"),
+                                        )? && loaded_url
+                                            .to_ascii_lowercase()
+                                            .ends_with("/hud.swf")
+                                        {
+                                            self.set_bool(
+                                                player,
+                                                &format!("{placeholder_path}._visible"),
+                                                false,
+                                            )?;
+                                        }
+                                    }
+                                    None => {
+                                        self.set_bool(
+                                            player,
+                                            &format!("{placeholder_path}._visible"),
+                                            false,
+                                        )?;
+                                    }
+                                }
                             }
                             if cooldown_changed {
                                 self.goto_and_stop_frame(
